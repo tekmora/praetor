@@ -6,6 +6,7 @@ package admission
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"strconv"
@@ -70,12 +71,12 @@ func (w Waiter) WaitLocal(ctx context.Context, label string, limit int) (Verdict
 		return Verdict{}, nil, err
 	}
 	var release func() error
-	read := func() (Verdict, error) {
-		verdict, err := w.readHost()
+	read := func(waitCtx context.Context) (Verdict, error) {
+		verdict, err := w.readHost(waitCtx)
 		if err != nil || !verdict.Admit {
 			return verdict, err
 		}
-		count, drop, err := AdmitExecutorLease(ctx, localExecutor, limit)
+		count, drop, err := AdmitExecutorLease(waitCtx, localExecutor, limit)
 		if err != nil {
 			return Verdict{}, err
 		}
@@ -86,5 +87,8 @@ func (w Waiter) WaitLocal(ctx context.Context, label string, limit int) (Verdict
 		return verdict, nil
 	}
 	verdict, err := w.wait(ctx, label, read)
+	if err != nil && release != nil {
+		return Verdict{}, nil, errors.Join(err, release())
+	}
 	return verdict, release, err
 }

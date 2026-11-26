@@ -155,6 +155,28 @@ func TestRunAdmit_RemoteTieUsesLoadPerCore(t *testing.T) {
 	f.assertClean(t)
 }
 
+// TestRunAdmit_EmptyLocalCap reaches the remote step and validates the cap only on local fallback.
+func TestRunAdmit_EmptyLocalCap(t *testing.T) {
+	f := newAdmitFixture(t)
+	t.Setenv(admitLocalLeaseEnv, "")
+	t.Setenv(admitBuilderLimitEnv, "")
+	f.inventory(t, "best")
+	out, log, code := runAdmitCaptured(t, "--", "true")
+	if code != 0 || out != "" || !strings.Contains(log, "admitted true on best") {
+		t.Fatalf("remote selection: exit %d, stdout %q, stderr %q", code, out, log)
+	}
+	f.assertClean(t)
+	f.inventory(t, "evict")
+	out, log, code = runAdmitCaptured(t, "--fallback=local", "--", "true")
+	if code == 0 || out != "" || !strings.Contains(log, "admission fallback") {
+		t.Fatalf("remote loss: exit %d, stdout %q, stderr %q", code, out, log)
+	}
+	if runtime.GOOS == "linux" && !strings.Contains(log, admitBuilderLimitEnv) {
+		t.Fatalf("local fallback accepted the empty cap: %s", log)
+	}
+	f.assertClean(t)
+}
+
 // TestRunAdmit_RemoteRefusesDownAndHeldByName proves that unresponsive or overloaded executors are refused with status 75 when wait timeout expires.
 func TestRunAdmit_RemoteRefusesDownAndHeldByName(t *testing.T) {
 	for _, name := range []string{"down", "busy", "incomplete", "slow"} {

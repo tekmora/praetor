@@ -67,17 +67,16 @@ func localAncestor(ctx context.Context, owner int) (bool, error) {
 	return false, nil
 }
 
-// localParentPID reads only the parent PID column from the system process table.
+// localParentPID reads the next ancestor from Linux procfs within the verification budget.
 func localParentPID(ctx context.Context, pid int) (int, error) {
-	out, err := util.RunCommandBytes(ctx, "", "/bin/ps", 256, "-p", strconv.Itoa(pid), "-o", "ppid=")
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	parent, err := util.ProcParentPID("/proc", pid)
 	if err != nil {
 		return 0, fmt.Errorf("admit: read parent of %d: %w", pid, err)
 	}
-	parent, err := strconv.Atoi(strings.TrimSpace(string(out.Stdout)))
-	if err != nil {
-		return 0, fmt.Errorf("admit: invalid parent of %d: %w", pid, err)
-	}
-	return parent, nil
+	return parent, ctx.Err()
 }
 
 // localOwnerHasLease checks the existing private lease files for the marker's holder.

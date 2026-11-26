@@ -13,19 +13,45 @@ import (
 	"strings"
 )
 
-// ProcStartTick extracts the start tick from a bounded proc stat record and rejects malformed or missing data.
-func ProcStartTick(root string, pid int) (uint64, error) {
+// procStatFields reads fields 3 onward, after the final parenthesis of the process name.
+func procStatFields(root string, pid int) ([]string, error) {
 	data, err := ReadFileLimited(filepath.Join(root, strconv.Itoa(pid), "stat"), 65536)
 	if err != nil {
-		return 0, fmt.Errorf("read process start tick: %w", err)
+		return nil, fmt.Errorf("read process stat: %w", err)
 	}
-	pos := strings.LastIndex(string(data), ") ")
+	record := string(data)
+	pos := strings.LastIndex(record, ") ")
 	if pos < 0 {
-		return 0, errors.New("invalid process stat")
+		return nil, errors.New("invalid process stat")
 	}
-	fields := strings.Fields(string(data)[pos+2:])
+	fields := strings.Fields(record[pos+2:])
 	if len(fields) < 20 {
-		return 0, errors.New("short process stat")
+		return nil, errors.New("short process stat")
+	}
+	return fields, nil
+}
+
+// ProcParentPID reads field 4 of a bounded Linux proc stat record.
+func ProcParentPID(root string, pid int) (int, error) {
+	fields, err := procStatFields(root, pid)
+	if err != nil {
+		return 0, err
+	}
+	parent, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return 0, fmt.Errorf("invalid process parent pid: %w", err)
+	}
+	if parent < 0 {
+		return 0, errors.New("negative process parent pid")
+	}
+	return parent, nil
+}
+
+// ProcStartTick reads field 22 of a bounded Linux proc stat record.
+func ProcStartTick(root string, pid int) (uint64, error) {
+	fields, err := procStatFields(root, pid)
+	if err != nil {
+		return 0, err
 	}
 	tick, err := strconv.ParseUint(fields[19], 10, 64)
 	if err != nil {

@@ -126,23 +126,25 @@ func (w Waiter) Wait(ctx context.Context, label string) (Verdict, error) {
 }
 
 // readHost evaluates the host policy once, failing closed on a missing reading.
-func (w Waiter) readHost() (Verdict, error) {
+func (w Waiter) readHost(ctx context.Context) (Verdict, error) {
 	stats, err := w.Read()
 	if err != nil {
 		return Verdict{}, fmt.Errorf("host reading failed, refused: %w", err)
 	}
-	return Judge(stats, w.Policy), nil
+	return Judge(stats, w.Policy), ctx.Err()
 }
 
 // wait polls one admission decision until it succeeds or the wait budget expires.
-func (w Waiter) wait(ctx context.Context, label string, read func() (Verdict, error)) (Verdict, error) {
-	deadline := time.Now().Add(w.MaxWait)
+func (w Waiter) wait(ctx context.Context, label string, read func(context.Context) (Verdict, error)) (Verdict, error) {
+	ctx, cancel := context.WithTimeout(ctx, w.MaxWait)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
 	var verdict Verdict
 	for range maxPolls {
 		if err := ctx.Err(); err != nil {
-			return verdict, fmt.Errorf("admission %s: %w (%s)", label, err, verdict.Reason)
+			return verdict, fmt.Errorf("admission %s: still held (%s): %w", label, verdict.Reason, err)
 		}
-		current, err := read()
+		current, err := read(ctx)
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) && verdict.Reason != "" {
 				return verdict, fmt.Errorf("admission %s: still held (%s): %w", label, verdict.Reason, err)
@@ -151,13 +153,24 @@ func (w Waiter) wait(ctx context.Context, label string, read func() (Verdict, er
 		}
 		verdict = current
 		if verdict.Admit {
-			return verdict, nil
+			return admittedBeforeDeadline(ctx, deadline, label, verdict)
 		}
 		if err := w.waitHeld(ctx, label, verdict, deadline); err != nil {
 			return verdict, err
 		}
 	}
 	return verdict, fmt.Errorf("admission %s: more than %d readings, refused (%s)", label, maxPolls, verdict.Reason)
+}
+
+// admittedBeforeDeadline checks the clock as well as cancellation after the last I/O.
+func admittedBeforeDeadline(ctx context.Context, deadline time.Time, label string, verdict Verdict) (Verdict, error) {
+	if err := ctx.Err(); err != nil {
+		return Verdict{}, fmt.Errorf("admission %s: %w", label, err)
+	}
+	if !time.Now().Before(deadline) {
+		return Verdict{}, fmt.Errorf("admission %s: %w", label, context.DeadlineExceeded)
+	}
+	return verdict, nil
 }
 
 // waitHeld sleeps at most the remaining budget and keeps the last refusal reason on timeout.

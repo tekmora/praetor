@@ -198,6 +198,24 @@ test "$#" -eq 1 && test -f "$1" && echo nested-one`
 	}
 }
 
+// TestLocalBuilderCap_MalformedAncestor refuses noncanonical spellings of the live outer holder.
+func TestLocalBuilderCap_MalformedAncestor(t *testing.T) {
+	localBuilderFixture(t, "1")
+	inner := localBuilderCLI(t, localBuilderArgs("300ms", "sh", "-c", "echo malformed-ran"))
+	for _, prefix := range []string{"+", "0"} {
+		t.Run(prefix, func(t *testing.T) {
+			const rewrite = `export PRAETOR_ADMIT_LOCAL_LEASE_PID="$1$PRAETOR_ADMIT_LOCAL_LEASE_PID"
+shift
+"$@"; echo unexpected-success`
+			step := append([]string{"sh", "-ec", rewrite, "judge", prefix}, inner...)
+			out, log, code := runAdmitCaptured(t, localBuilderArgs("3s", step...)...)
+			if code == 0 || strings.Contains(out, "malformed-ran") || !strings.Contains(log, "admit: local builders 1 of 1 busy") {
+				t.Fatalf("marker prefix %q: exit %d, stdout %q, stderr %q", prefix, code, out, log)
+			}
+		})
+	}
+}
+
 // abandonedLocalLease keeps the fixture's locked descriptor reachable until process exit.
 var abandonedLocalLease func() error
 
@@ -245,16 +263,18 @@ func TestLocalBuilderCap_Stale(t *testing.T) {
 
 // TestLocalBuilderCap_Invalid checks the flag, the environment default and their precedence.
 func TestLocalBuilderCap_Invalid(t *testing.T) {
+	localBuilderFixture(t, "1")
+	step := localBuilderArgs("3s", "true")
 	for _, bad := range []string{"0", "-1", "many", ""} {
 		t.Setenv(localLimitSetting, bad)
-		if _, err := parseAdmit([]string{"--", "stub"}); err == nil || !strings.Contains(err.Error(), "positive integer") {
+		if err := runAdmit(step); err == nil || !strings.Contains(err.Error(), "positive integer") {
 			t.Errorf("environment cap %q: %v", bad, err)
 		}
-		if _, err := parseAdmit([]string{"--max-local-builders=1", "--", "stub"}); err != nil {
+		if err := runAdmit(append([]string{"--max-local-builders=1"}, step...)); err != nil {
 			t.Errorf("explicit positive cap over %q: %v", bad, err)
 		}
 		t.Setenv(localLimitSetting, "3")
-		if _, err := parseAdmit([]string{"--max-local-builders=" + bad, "--", "stub"}); err == nil || !strings.Contains(err.Error(), "positive integer") {
+		if err := runAdmit(append([]string{"--max-local-builders=" + bad}, step...)); err == nil || !strings.Contains(err.Error(), "positive integer") {
 			t.Errorf("flag cap %q: %v", bad, err)
 		}
 	}

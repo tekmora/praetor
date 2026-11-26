@@ -40,7 +40,7 @@ type admitOptions struct {
 	argv         []string
 	local        bool
 	defaultLoad  bool
-	maxBuilders  int
+	builderLimit string
 	fallbackMode string
 }
 
@@ -64,28 +64,29 @@ func runAdmit(args []string) error {
 		return err
 	}
 	if nested || opts.local || mode == "local" {
-		return runLocalAdmit(opts, nested)
+		return runLocalAdmit(ctx, opts, nested)
 	}
-	return runRemoteAdmit(opts, os.Getenv(admitExecutorsEnv))
+	return runRemoteAdmit(ctx, opts, os.Getenv(admitExecutorsEnv))
 }
 
 // runLocalAdmit waits for local host admission and holds the slot until the step exits.
-func runLocalAdmit(opts admitOptions, nested bool) (resultErr error) {
+func runLocalAdmit(ctx context.Context, opts admitOptions, nested bool) (resultErr error) {
 	if err := admission.CheckLocalPlatform(); err != nil {
 		return err
 	}
-	ctx, cancel := commandContext(opts.wait)
-	defer cancel()
+	limit, err := parseLocalBuilderLimit(opts.builderLimit)
+	if err != nil {
+		return err
+	}
 	label := opts.label + " on local (named)"
 	waiter := admission.Waiter{Policy: opts.policy, MaxWait: opts.wait, Poll: opts.poll,
 		Read: admission.HostReader("."), Sleep: admission.SleepContext, Log: os.Stderr}
 	var verdict admission.Verdict
-	var err error
 	if nested {
 		verdict, err = waiter.Wait(ctx, label)
 	} else {
 		var release func() error
-		verdict, release, err = waiter.WaitLocal(ctx, label, opts.maxBuilders)
+		verdict, release, err = waiter.WaitLocal(ctx, label, limit)
 		if release != nil {
 			defer func() { resultErr = errors.Join(resultErr, release()) }()
 		}
@@ -120,7 +121,7 @@ func runLocalStep(ctx context.Context, step admission.Step, nested bool) error {
 }
 
 // runRemoteAdmit loads the remote executor list, waits for an admitted host, and executes the step remotely.
-func runRemoteAdmit(opts admitOptions, path string) error {
+func runRemoteAdmit(waitCtx context.Context, opts admitOptions, path string) error {
 	if path == "" {
 		return fmt.Errorf("%s must name the remote executor list, or use --local", admitExecutorsEnv)
 	}
@@ -138,11 +139,11 @@ func runRemoteAdmit(opts admitOptions, path string) error {
 		}
 		return err
 	}
-	return runAdmittedRemoteStep(opts, executor, info, verdict)
+	return runAdmittedRemoteStep(waitCtx, opts, executor, info, verdict)
 }
 
 // runAdmittedRemoteStep acquires an executor lease, calculates job parallelism, and executes the step on the admitted remote host.
-func runAdmittedRemoteStep(opts admitOptions, executor admission.Executor, info admission.RemoteAdmitInfo, verdict admission.Verdict) (resultErr error) {
+func runAdmittedRemoteStep(waitCtx context.Context, opts admitOptions, executor admission.Executor, info admission.RemoteAdmitInfo, verdict admission.Verdict) (resultErr error) {
 	concurrent, releaseLease, err := admission.AdmitExecutorLease(rootContext(), executor.Name, 0)
 	if err != nil {
 		return err
@@ -165,7 +166,7 @@ func runAdmittedRemoteStep(opts admitOptions, executor admission.Executor, info 
 			time.Now().Format("15:04:05"), executor.Name); werr != nil {
 			return werr
 		}
-		return errors.Join(releaseLease(), runLocalAdmit(opts, false))
+		return errors.Join(releaseLease(), runLocalAdmit(waitCtx, opts, false))
 	}
 	return admitStatus(code, err)
 }
@@ -229,12 +230,8 @@ func parseAdmit(args []string) (admitOptions, error) {
 	if *fallback != "" && *fallback != "local" {
 		return admitOptions{}, fmt.Errorf("--fallback %q is invalid, use local", *fallback)
 	}
-	maxBuilders, err := parseLocalBuilderLimit(*limitText)
-	if err != nil {
-		return admitOptions{}, err
-	}
 	opts := admitOptions{label: *label, policy: policy, limits: admission.Limits{MemoryHigh: *high, MemoryMax: *limit, MemorySwapMax: *swapMax},
-		maxBuilders: maxBuilders, wait: *wait, poll: *poll, timeout: *timeout, argv: argv, local: *local, defaultLoad: true, fallbackMode: *fallback}
+		builderLimit: *limitText, wait: *wait, poll: *poll, timeout: *timeout, argv: argv, local: *local, defaultLoad: true, fallbackMode: *fallback}
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "max-load" {
 			opts.defaultLoad = false
