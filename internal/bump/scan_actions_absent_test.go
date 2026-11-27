@@ -17,6 +17,18 @@ func TestScanWorkflowActionsCanceledMissingDirectory(t *testing.T) {
 	}
 }
 
+func TestScanWorkflowActionsCanceledEmptyDirectory(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, ".github", "workflows"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, _, err := ScanWorkflowActions(ctx, repo); !errors.Is(err, context.Canceled) {
+		t.Fatalf("scan of empty workflow directory returned %v, want cancellation", err)
+	}
+}
+
 // TestScanWorkflowActionsDistinguishesAbsentFromMisplaced covers both sides of treating a
 // missing workflow directory as "no workflows". On Windows, reading a directory whose path is
 // a regular file reports not-exist, so a misplaced .github/workflows file used to be read as an

@@ -141,20 +141,20 @@ func (dir *SnapshotDirectory) resolveEntries(ctx context.Context, names []listed
 	entries := make([]os.DirEntry, len(names))
 	for i, listed := range names {
 		if canceled := ctx.Err(); canceled != nil {
-			return nil, resolutionError(canceled, entries[:i], names[i:])
+			return nil, listingError(canceled, entries[:i], names[i:])
 		}
 		entries[i] = dir.resolveEntry(ctx, listed)
 	}
 	if canceled := ctx.Err(); canceled != nil {
-		return nil, resolutionError(canceled, entries, nil)
+		return nil, listingError(canceled, entries, nil)
 	}
 	return entries, nil
 }
 
-// resolutionError preserves errors from resolved slots and any earlier DT_UNKNOWN
-// observations in the remaining slots. It only inspects already frozen metadata.
-func resolutionError(canceled error, resolved []os.DirEntry, remaining []listedName) error {
-	failures := []error{canceled}
+// listingError combines the terminal error with failed observations already made
+// while decoding or resolving this listing. It does no new I/O.
+func listingError(terminal error, resolved []os.DirEntry, remaining []listedName) error {
+	failures := []error{terminal}
 	for _, entry := range resolved {
 		if failed, ok := entry.(failedEntry); ok {
 			failures = append(failures, failed.err)
@@ -164,6 +164,9 @@ func resolutionError(canceled error, resolved []os.DirEntry, remaining []listedN
 		if name.err != nil {
 			failures = append(failures, name.err)
 		}
+	}
+	if len(failures) == 1 {
+		return terminal
 	}
 	return errors.Join(failures...)
 }

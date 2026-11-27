@@ -179,12 +179,12 @@ func scanWorkflowActions(ctx context.Context, repoPath string) ([]PackageRef, er
 		return nil, err
 	}
 	entries, err := os.ReadDir(workflowDir)
+	absent, err := util.DirectoryAbsentContext(ctx, workflowDir, err)
 	if err != nil {
-		absent, inspectErr := util.DirectoryAbsentContext(ctx, workflowDir, err)
-		if absent {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("read workflow directory: %w", inspectErr)
+		return nil, fmt.Errorf("read workflow directory: %w", err)
+	}
+	if absent {
+		return nil, nil
 	}
 	if len(entries) > 500 {
 		return nil, fmt.Errorf("workflow directory exceeds 500 entries")

@@ -35,7 +35,8 @@ func DirectoryAbsent(dir string, err error) bool {
 }
 
 // DirectoryAbsentContext bounds the entire ancestor walk, including when the
-// caller has no deadline. A failed inspection accompanies the original open error.
+// caller has no deadline. Cancellation and a failed inspection accompany any
+// original read error. A successful read with a live context returns false, nil.
 func DirectoryAbsentContext(ctx context.Context, dir string, err error) (bool, error) {
 	return directoryAbsentContext(ctx, dir, err, os.Stat)
 }
@@ -44,6 +45,9 @@ func DirectoryAbsentContext(ctx context.Context, dir string, err error) (bool, e
 func directoryAbsentContext(ctx context.Context, dir string, openErr error, stat func(string) (os.FileInfo, error)) (bool, error) {
 	if ctx == nil {
 		return false, errors.Join(openErr, os.ErrInvalid)
+	}
+	if canceled := ctx.Err(); canceled != nil {
+		return false, errors.Join(openErr, canceled)
 	}
 	if dir == "" || !SoleNotExist(openErr) {
 		return false, openErr

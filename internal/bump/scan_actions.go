@@ -115,11 +115,7 @@ func ScanWorkflowActions(ctx context.Context, repoPath string) ([]ActionCandidat
 		return nil, nil, err
 	}
 	entries, err := os.ReadDir(workflowDir)
-	if err != nil {
-		absent, inspectErr := util.DirectoryAbsentContext(ctx, workflowDir, err)
-		if absent {
-			return nil, nil, nil
-		}
+	if absent, inspectErr := util.DirectoryAbsentContext(ctx, workflowDir, err); absent || inspectErr != nil {
 		return nil, nil, inspectErr
 	}
 

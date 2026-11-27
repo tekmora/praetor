@@ -20,6 +20,18 @@ func TestScanWorkflowActionsCanceledMissingDirectory(t *testing.T) {
 	}
 }
 
+func TestScanWorkflowActionsCanceledEmptyDirectory(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, ".github", "workflows"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := scanWorkflowActions(ctx, repo); !errors.Is(err, context.Canceled) {
+		t.Fatalf("scan of empty workflow directory returned %v, want cancellation", err)
+	}
+}
+
 // TestScanWorkflowActionsDistinguishesAbsentFromMisplaced: an absent workflow directory yields
 // no references, while a regular file where the directory belongs is an error on every host.
 func TestScanWorkflowActionsDistinguishesAbsentFromMisplaced(t *testing.T) {

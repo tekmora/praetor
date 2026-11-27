@@ -112,6 +112,17 @@ func TestDirectoryAbsent_Negative_BlockedStat(t *testing.T) {
 	})
 }
 
+func TestDirectoryAbsentContextCanceledRead(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, readErr := range []error{nil, fs.ErrPermission, errors.Join(fs.ErrNotExist, fs.ErrPermission)} {
+		absent, err := DirectoryAbsentContext(ctx, ".", readErr)
+		if absent || !errors.Is(err, context.Canceled) || (readErr != nil && !errors.Is(err, readErr)) {
+			t.Errorf("read=%v: absent=%v err=%v, want cancellation and any read error", readErr, absent, err)
+		}
+	}
+}
+
 // TestSoleCause checks wrapped and singleton joins as well as the depth limit.
 // A distinct close cause anywhere in the chain must prevent abbreviation.
 func TestSoleCause(t *testing.T) {

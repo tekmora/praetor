@@ -80,8 +80,13 @@ func (dir *SnapshotDirectory) readDirentBlock(ctx context.Context, read func(uin
 }
 
 // decodeDirents pairs each parsed name with the type byte from that same native record.
-func (dir *SnapshotDirectory) decodeDirents(ctx context.Context, buf []byte) ([]listedName, error) {
+func (dir *SnapshotDirectory) decodeDirents(ctx context.Context, buf []byte) (_ []listedName, err error) {
 	var names []listedName
+	defer func() {
+		if err != nil {
+			err = listingError(err, nil, names)
+		}
+	}()
 	// SAFETY: This compile-time offset lies in the checked native header.
 	const typeOffset = unsafe.Offsetof(unix.Dirent{}.Type)
 	for offset := 0; offset < len(buf); {
@@ -104,11 +109,10 @@ func (dir *SnapshotDirectory) decodeDirents(ctx context.Context, buf []byte) ([]
 		if len(parsed) == 0 { // Native dot entries and unused directory slots.
 			continue
 		}
-		listed := dir.observeDirent(ctx, parsed[0], record[typeOffset])
-		if listed.err != nil && ctx.Err() != nil {
-			return nil, errors.Join(listed.err, ctx.Err())
+		names = append(names, dir.observeDirent(ctx, parsed[0], record[typeOffset]))
+		if canceled := ctx.Err(); canceled != nil {
+			return nil, canceled
 		}
-		names = append(names, listed)
 	}
 	return names, nil
 }
