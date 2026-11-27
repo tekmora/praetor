@@ -25,6 +25,7 @@ type SnapshotDirectory struct {
 	*os.File
 	listingMu sync.Mutex
 	pending   []listedName // Unconsumed records from a native directory read.
+	started   bool         // The directory cursor has begun its enumeration.
 }
 
 // OpenSnapshotDirectoryIn acquires every component of rel through its pinned parent.
@@ -57,6 +58,20 @@ func OpenSnapshotDirectoryIn(ctx context.Context, root, rel string) (*SnapshotDi
 // OpenChildDirectory opens a child without following links and retains the handle it
 // checks. Listing the directory and opening its descendants use that same handle.
 func OpenChildDirectory(ctx context.Context, dir *SnapshotDirectory, name string) (*SnapshotDirectory, error) {
+	return openChildDirectory(ctx, dir, name, false, statDescriptor)
+}
+
+// OpenOptionalChildDirectory returns a nil directory when the child is absent.
+func OpenOptionalChildDirectory(ctx context.Context, dir *SnapshotDirectory, name string) (*SnapshotDirectory, error) {
+	return openChildDirectory(ctx, dir, name, true, statDescriptor)
+}
+
+// openChildDirectory accepts absence only during acquisition. Once the handle
+// exists, every inspection and cleanup failure belongs to that existing child.
+func openChildDirectory(
+	ctx context.Context, dir *SnapshotDirectory, name string, optional bool,
+	inspect func(context.Context, *os.File) (os.FileInfo, error),
+) (*SnapshotDirectory, error) {
 	if err := validateSnapshotLeaf(ctx, dir, name); err != nil {
 		return nil, err
 	}
@@ -64,14 +79,18 @@ func OpenChildDirectory(ctx context.Context, dir *SnapshotDirectory, name string
 	defer cancel()
 	child, err := openLeafAt(ctx, dir.File, name, listDirectory)
 	if err != nil {
-		return nil, errors.Join(err, ctx.Err())
+		err = errors.Join(err, ctx.Err())
+		if optional && util.SoleNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
 	}
-	info, err := statDescriptor(ctx, child)
+	info, err := inspect(ctx, child)
 	if err == nil && !info.IsDir() {
 		err = fmt.Errorf("fixture component %q must be a directory", name)
 	}
 	if err = errors.Join(err, ctx.Err()); err != nil {
-		return nil, errors.Join(err, child.Close())
+		return nil, errors.Join(err, child.Close(), ctx.Err())
 	}
 	return &SnapshotDirectory{File: child}, nil
 }
@@ -90,6 +109,32 @@ type listedName struct {
 	kind     os.FileMode
 	observed os.FileInfo
 	err      error
+}
+
+// bufferedNames delivers the pending names from one native refill at a time.
+// Empty blocks may contain dot entries or unused slots before real names or EOF.
+func (dir *SnapshotDirectory) bufferedNames(ctx context.Context, n int, refill func(first bool) ([]listedName, error)) ([]listedName, error) {
+	const maxEmptyDirentBlocks = 256
+	for i := 0; len(dir.pending) == 0 && i < maxEmptyDirentBlocks; i++ {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		default:
+		}
+		names, err := refill(!dir.started)
+		if err != nil {
+			return nil, err
+		}
+		dir.started = true
+		dir.pending = names
+	}
+	if len(dir.pending) == 0 {
+		return nil, io.ErrNoProgress
+	}
+	count := min(n, len(dir.pending))
+	names := dir.pending[:count:count]
+	dir.pending = dir.pending[count:]
+	return names, nil
 }
 
 // ReadEntries counts up to n names on the pinned cursor before resolving their identities.

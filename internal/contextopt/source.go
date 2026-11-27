@@ -113,15 +113,15 @@ func openDirectory(ctx context.Context, absolute string) (*os.Root, error) {
 	if err := validatePath(resolvedParent); err != nil {
 		return nil, err
 	}
-	resolved := filepath.Join(resolvedParent, leaf)
-	info, err := util.CheckedIO(ctx, func() (os.FileInfo, error) { return os.Lstat(resolved) })
+	root, err := openCheckedRoot(ctx, resolvedParent)
 	if err != nil {
 		return nil, err
 	}
-	if !info.IsDir() {
+	child, err := walkComponents(ctx, root, []string{leaf}, childDirectory)
+	if errors.Is(util.SoleCause(err), errNotDirectoryComponent) {
 		return nil, fmt.Errorf("confinement root must be a directory, never a symlink: %s", absolute)
 	}
-	return openCheckedRoot(ctx, resolved)
+	return child, err
 }
 
 // openCheckedRoot releases the confinement root if its acquisition finishes late.
@@ -191,39 +191,54 @@ func walkComponents[D directoryHandle](ctx context.Context, current D, parts []s
 		if parts[i] == "" || parts[i] == "." {
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, errors.Join(err, current.Close())
+		}
 		next, openErr := open(ctx, current, parts[i])
-		if err := errors.Join(openErr, current.Close()); err != nil {
+		if err := errors.Join(openErr, current.Close(), ctx.Err()); err != nil {
 			if next != nil {
-				err = errors.Join(err, next.Close())
+				err = errors.Join(err, next.Close(), ctx.Err())
 			}
 			return nil, err
 		}
 		current = next
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Join(err, current.Close())
+	}
 	return current, nil
 }
+
+var errNotDirectoryComponent = errors.New("path component must be a directory, never a symlink")
 
 func childDirectory(ctx context.Context, parent *os.Root, name string) (*os.Root, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	before, err := parent.Lstat(name)
+	before, err := util.CheckedIO(ctx, func() (os.FileInfo, error) { return parent.Lstat(name) })
 	if err != nil {
 		return nil, err
 	}
 	if !before.IsDir() {
-		return nil, fmt.Errorf("path component must be a directory, never a symlink")
+		return nil, errNotDirectoryComponent
 	}
-	child, err := parent.OpenRoot(name)
+	child, err := util.CheckedIO(ctx, func() (*os.Root, error) { return parent.OpenRoot(name) })
 	if err != nil {
+		if child != nil {
+			err = errors.Join(err, child.Close(), ctx.Err())
+		}
 		return nil, err
 	}
-	after, err := child.Stat(".")
-	if err == nil && !os.SameFile(before, after) {
-		err = fmt.Errorf("directory changed while opening")
+	after, err := util.CheckedIO(ctx, func() (os.FileInfo, error) { return child.Stat(".") })
+	if err == nil {
+		var same bool
+		same, err = util.CheckedIO(ctx, func() (bool, error) { return os.SameFile(before, after), nil })
+		if err == nil && !same {
+			err = fmt.Errorf("directory changed while opening")
+		}
 	}
 	if err != nil {
-		return nil, errors.Join(err, child.Close())
+		return nil, errors.Join(err, child.Close(), ctx.Err())
 	}
 	return child, nil
 }

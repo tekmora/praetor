@@ -24,33 +24,13 @@ const direntBlockSize = 8192
 // SAFETY: Offsetof is a compile-time ABI constant and accesses no memory.
 const direntNameOffset = int(unsafe.Offsetof(unix.Dirent{}.Name))
 
-// maxEmptyDirentBlocks limits consecutive native reads that yield only unused slots.
-const maxEmptyDirentBlocks = 256
-
 // readNames returns at most n names, retaining surplus records for the next bounded read.
 func (dir *SnapshotDirectory) readNames(ctx context.Context, n int) ([]listedName, error) {
-	// A block of tombstones or dot entries can precede ordinary names or EOF.
-	for skipped := 0; len(dir.pending) == 0 && skipped < maxEmptyDirentBlocks; skipped++ {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
-		}
-		batch, err := dir.readDirentBlock(ctx, func(fd uintptr, buf []byte) (int, error) {
+	return dir.bufferedNames(ctx, n, func(_ bool) ([]listedName, error) {
+		return dir.readDirentBlock(ctx, func(fd uintptr, buf []byte) (int, error) {
 			return readNativeDirents(ctx, fd, buf)
 		})
-		if err != nil {
-			return nil, err
-		}
-		dir.pending = batch
-	}
-	if len(dir.pending) == 0 {
-		return nil, io.ErrNoProgress
-	}
-	count := min(n, len(dir.pending))
-	names := dir.pending[:count:count]
-	dir.pending = dir.pending[count:]
-	return names, nil
+	})
 }
 
 // readDirentBlock reads one block through the held file without opening a second directory cursor.

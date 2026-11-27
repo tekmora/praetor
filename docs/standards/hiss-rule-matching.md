@@ -789,6 +789,12 @@ On Windows, listing and capture each open the file relative to the pinned parent
 either identity produces an incomplete-replay finding naming the fixture. A change after
 capture shows on the next run.
 
+An optional rule, language or bucket directory is absent only when opening it reports a
+missing path. An error inspecting or closing an acquired handle stops replay. Windows
+reads one native directory block per checked call, so cancellation can stop the cursor
+between refills. The records carry the enumerated name, attributes and reparse tag.
+[MS-FSCC §2.4.15](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/e8d926d1-3a22-4654-be9c-58317a85540b).
+
 Across all buckets, the snapshot retains at most 1 MiB of fixture backing arrays between
 reads. Further fixture bytes go to a private temporary file. Capture handles one additional
 fixture of at most 1 MiB and uses up to 32 KiB of streaming copy scratch with the pinned

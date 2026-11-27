@@ -23,7 +23,7 @@ func TestCaptureCallsUseCheckedIO(t *testing.T) {
 		"artifacts.go":                      "OpenDirectory",
 		"winfileid/query_windows.go":        "",
 		"snapshot_directory.go":             "",
-		"source.go":                         "openDirectory openCheckedRoot Read stableCopy statCopySource checkOpenedSource",
+		"source.go":                         "openDirectory openCheckedRoot childDirectory Read stableCopy statCopySource checkOpenedSource",
 	}
 	for _, pattern := range []string{"dirent_*.go", "listing_*.go", "open_*.go", "stat_*.go"} {
 		matches, err := filepath.Glob(pattern)
@@ -62,6 +62,11 @@ func capture() {
 	if got := uncheckedCaptureCalls(t, "planted.go", src, ""); len(got) != 5 {
 		t.Fatalf("wanted five unchecked native operations, found %v", got)
 	}
+	const batch = `package fixture
+func capture() { util.CheckedIO(ctx, func() { dir.Readdir(n) }) }`
+	if got := uncheckedCaptureCalls(t, "dirent_windows.go", batch, ""); len(got) != 1 {
+		t.Fatalf("wanted the unchecked refills inside Readdir, found %v", got)
+	}
 }
 
 // uncheckedCaptureCalls reports native references and injected calls in the selected functions.
@@ -80,7 +85,7 @@ func uncheckedCaptureCalls(t *testing.T, path string, src any, functions string)
 		}
 		used := make(map[*ast.FuncLit]bool)
 		ast.PreorderStack(fn.Body, nil, func(node ast.Node, stack []ast.Node) bool {
-			if uncheckedUnixStat(path, node) || nativeCaptureOperation(node) && !checkedCaptureOperation(node, stack, used) {
+			if delegatesNativeCalls(path, node) || nativeCaptureOperation(node) && !checkedCaptureOperation(node, stack, used) {
 				unchecked = append(unchecked, positions.Position(node.Pos()))
 			}
 			return true
@@ -89,11 +94,20 @@ func uncheckedCaptureCalls(t *testing.T, path string, src any, functions string)
 	return unchecked
 }
 
-// uncheckedUnixStat rejects even a wrapped os.File.Stat in the native Unix backend:
-// the Go descriptor implementation retries EINTR inside the call.
-func uncheckedUnixStat(path string, node ast.Node) bool {
+// delegatesNativeCalls rejects wrappers around library calls that can perform
+// additional native operations before returning control to the caller.
+func delegatesNativeCalls(path string, node ast.Node) bool {
 	sel, ok := node.(*ast.SelectorExpr)
-	return path == "listing_unix.go" && ok && sel.Sel.Name == "Stat"
+	if !ok {
+		return false
+	}
+	switch path {
+	case "listing_unix.go":
+		return sel.Sel.Name == "Stat"
+	case "open_windows.go", "dirent_windows.go":
+		return sel.Sel.Name == "Readdir" || sel.Sel.Name == "Readdirnames" || sel.Sel.Name == "ReadDir"
+	}
+	return false
 }
 
 // nativeCaptureOperation covers OS entry points and the injected native callbacks.

@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -17,6 +18,46 @@ import (
 	"github.com/cordanaLLM/praetor/internal/contextopt/winfileid"
 	"golang.org/x/sys/windows"
 )
+
+func TestWindowsDirectoryStatus(t *testing.T) {
+	compound := errors.Join(windows.ERROR_NO_MORE_FILES, os.ErrPermission)
+	for _, tc := range []struct {
+		first bool
+		err   error
+		want  error
+	}{
+		{true, nil, nil},
+		{true, windows.ERROR_FILE_NOT_FOUND, io.EOF},
+		{false, windows.ERROR_FILE_NOT_FOUND, windows.ERROR_FILE_NOT_FOUND},
+		{false, windows.ERROR_NO_MORE_FILES, io.EOF},
+		{true, compound, compound},
+	} {
+		if got := windowsDirectoryStatus(tc.err, tc.first); !errors.Is(got, tc.want) || IsDirectoryEOF(got) != IsDirectoryEOF(tc.want) {
+			t.Errorf("first=%v, status=%v: got %v, want %v", tc.first, tc.err, got, tc.want)
+		}
+	}
+}
+
+func TestWindowsDirectoryUnicodeName(t *testing.T) {
+	const name = "雪-🌱.txt"
+	path := contextFixture(t, map[string][]byte{name: []byte("entry")})
+	dir, err := OpenSnapshotDirectoryIn(t.Context(), path, ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := dir.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	names, err := dir.ReadEntries(t.Context(), 1)
+	if err != nil || len(names) != 1 || names[0].Name() != name || !names[0].Type().IsRegular() {
+		t.Fatalf("listed names=%v err=%v, want regular file %q", names, err, name)
+	}
+	if rest, err := dir.ReadEntries(t.Context(), 1); len(rest) != 0 || !IsDirectoryEOF(err) {
+		t.Fatalf("terminal listing returned %v, %v", rest, err)
+	}
+}
 
 // TestReadListedSnapshotRefusesReplacementReparsePoint covers Windows reparse-point
 // acquisition. Other platforms have no Windows reparse-point open to exercise.

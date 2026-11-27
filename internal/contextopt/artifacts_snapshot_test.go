@@ -126,6 +126,20 @@ func TestOpenDirectoryRejectsInvalidContextAndNonDirectory(t *testing.T) {
 	}
 }
 
+func TestOpenDirectoryVolumeRoot(t *testing.T) {
+	path := filepath.VolumeName(t.TempDir()) + string(filepath.Separator)
+	root, err := OpenDirectory(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, err := root.Stat("."); err != nil || !info.IsDir() {
+		t.Errorf("opened volume root %s: info=%v err=%v", path, info, err)
+	}
+	if err := root.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRootSnapshotRejectsLeafSymlinks(t *testing.T) {
 	dir := contextFixture(t, map[string][]byte{"file": []byte("must not follow link")})
 	root := snapshotDirectory(t, dir)

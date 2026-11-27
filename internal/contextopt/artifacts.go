@@ -16,7 +16,7 @@ import (
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
-// OpenDirectory pins a directory without following symlinks in any component.
+// OpenDirectory resolves the named directory's ancestry and pins its strict leaf.
 // The caller owns the returned handle and must close it after bounded operations.
 func OpenDirectory(ctx context.Context, path string) (*os.Root, error) {
 	if ctx == nil {

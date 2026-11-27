@@ -7,14 +7,39 @@ package hisscoverage
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/contextopt/winfileid"
 	"golang.org/x/sys/windows"
 )
+
+func TestWindowsListingChecksCancellationBetweenRefills(t *testing.T) {
+	root := t.TempDir()
+	const count = 384
+	for i := range count {
+		name := fmt.Sprintf("%s%03d", strings.Repeat("x", 96), i)
+		if err := os.Mkdir(filepath.Join(root, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := listingCursor(t, root)
+	ctx, cancel := context.WithTimeout(t.Context(), contextopt.MaxDuration)
+	defer cancel()
+	entries, err := dir.ReadEntries(&cancelAfterRead{Context: ctx, cancel: cancel}, count+1)
+	if entries != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted listing returned entries=%v err=%v", entries, err)
+	}
+	entries, err = dir.ReadEntries(t.Context(), 1)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("canceled listing consumed later directory blocks: entries=%v err=%v", entries, err)
+	}
+}
 
 // TestVerifyWindowsListedRegularReplacement checks a physical replacement and volume
 // responses that a CI filesystem cannot allocate on demand.

@@ -140,18 +140,21 @@ func TestLastLookupCancellationKeepsBothCauses(t *testing.T) {
 			t.Fatalf("unknown type: names=%v err=%v", names, err)
 		}
 	})
-	t.Run("two failed observations in one read", func(t *testing.T) {
-		first, last := unknownChildRecord(), unknownChildRecord()
-		copy(first[direntNameOffset:], "first")
-		ctx := cancelAtLookupBoundary(t, 5)
-		names, err := CollectDirectoryEntries(ctx, 2, func(int) ([]listedName, error) {
-			return dir.decodeDirents(ctx, append(first[:], last[:]...))
-		})
-		if names != nil || !errors.Is(err, context.Canceled) || !errors.Is(err, os.ErrNotExist) ||
-			!strings.Contains(err.Error(), "first") || !strings.Contains(err.Error(), "child") {
-			t.Fatalf("failed observations: names=%v err=%v, want cancellation and both paths", names, err)
-		}
+	t.Run("two failed observations in one read", func(t *testing.T) { checkTwoLookupErrors(t, dir) })
+}
+
+func checkTwoLookupErrors(t *testing.T, dir *SnapshotDirectory) {
+	t.Helper()
+	first, last := unknownChildRecord(), unknownChildRecord()
+	copy(first[direntNameOffset:], "first")
+	ctx := cancelAtLookupBoundary(t, 5)
+	names, err := CollectDirectoryEntries(ctx, 2, func(int) ([]listedName, error) {
+		return dir.decodeDirents(ctx, append(first[:], last[:]...))
 	})
+	if names != nil || !errors.Is(err, context.Canceled) || !errors.Is(err, os.ErrNotExist) ||
+		!strings.Contains(err.Error(), "first") || !strings.Contains(err.Error(), "child") {
+		t.Fatalf("failed observations: names=%v err=%v, want cancellation and both paths", names, err)
+	}
 }
 
 // lookupBoundaryContext counts synchronous status checks on the listing goroutine.

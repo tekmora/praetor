@@ -72,16 +72,6 @@ func openNativeLeaf(ctx context.Context, parent uintptr, parentName, name string
 	return file, nil
 }
 
-// readNames keeps each Windows directory record's kind for the later relative lookup.
-func (dir *SnapshotDirectory) readNames(ctx context.Context, n int) ([]listedName, error) {
-	infos, readErr := util.CheckedIO(ctx, func() ([]os.FileInfo, error) { return dir.Readdir(n) })
-	names := make([]listedName, len(infos))
-	for i, info := range infos {
-		names[i] = listedName{name: info.Name(), kind: info.Mode().Type()}
-	}
-	return names, readErr
-}
-
 // windowsListedInfo freezes the metadata and full identity from the same listing handle.
 type windowsListedInfo struct {
 	os.FileInfo

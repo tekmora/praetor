@@ -38,6 +38,70 @@ func TestListedDirectoryKind(t *testing.T) {
 	}
 }
 
+func TestOptionalChildReportsInspectionFailure(t *testing.T) {
+	dir, _, _ := listedChildDirectory(t, t.Context())
+	var inspected *os.File
+	inspectionErr := &os.PathError{Op: "stat", Path: "child", Err: os.ErrNotExist}
+	inspect := func(_ context.Context, file *os.File) (os.FileInfo, error) {
+		inspected = file
+		return nil, inspectionErr
+	}
+	if child, err := openChildDirectory(t.Context(), dir, "absent", true, inspect); child != nil || err != nil || inspected != nil {
+		t.Fatalf("absent child: handle=%v err=%v inspected=%v", child, err, inspected)
+	}
+	child, err := openChildDirectory(t.Context(), dir, "child", true, inspect)
+	if child != nil || !errors.Is(err, inspectionErr) || inspected == nil {
+		t.Fatalf("opened child: handle=%v err=%v inspected=%v, want inspection error", child, err, inspected)
+	}
+	requireFileClosed(t, inspected)
+}
+
+func requireFileClosed(t *testing.T, file *os.File) {
+	t.Helper()
+	if err := file.Close(); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("expected an already closed handle, got %v", err)
+	}
+}
+
+func TestComponentWalkRetainsCancellationAndClosesHandles(t *testing.T) {
+	t.Run("opened child", func(t *testing.T) { checkCanceledComponentWalk(t, nil) })
+	t.Run("missing child", func(t *testing.T) { checkCanceledComponentWalk(t, os.ErrNotExist) })
+}
+
+func checkCanceledComponentWalk(t *testing.T, openErr error) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "child"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	parent, err := OpenSnapshotDirectoryIn(ctx, root, ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var opened *SnapshotDirectory
+	got, err := walkComponents(ctx, parent, []string{"child"}, func(ctx context.Context, dir *SnapshotDirectory, name string) (*SnapshotDirectory, error) {
+		defer cancel()
+		if openErr != nil {
+			return nil, openErr
+		}
+		var err error
+		opened, err = OpenChildDirectory(ctx, dir, name)
+		return opened, err
+	})
+	if got != nil || !errors.Is(err, context.Canceled) || openErr != nil && !errors.Is(err, openErr) {
+		t.Errorf("open=%v: handle=%v err=%v, want cancellation and observed error", openErr, got, err)
+	}
+	requireFileClosed(t, parent.File)
+	if openErr == nil {
+		if opened == nil {
+			t.Fatalf("expected the child to open: %v", err)
+		}
+		requireFileClosed(t, opened.File)
+	}
+}
+
 // listedChildDirectory returns a pinned cursor and its native observation of a single directory.
 func listedChildDirectory(t *testing.T, ctx context.Context) (*SnapshotDirectory, listedName, string) {
 	t.Helper()

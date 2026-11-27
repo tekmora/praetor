@@ -56,12 +56,12 @@ func (store *fixtureStore) openCorpusSnapshot(ctx context.Context, rootDir strin
 
 // captureRule reads a catalog rule through its directory in the pinned corpus.
 func (corpus corpusSnapshot) captureRule(ctx context.Context, root *contextopt.SnapshotDirectory, rule *Rule, store *fixtureStore) (err error) {
-	dir, err := contextopt.OpenChildDirectory(ctx, root, rule.ID)
-	if util.SoleNotExist(err) {
-		return nil
-	}
+	dir, err := contextopt.OpenOptionalChildDirectory(ctx, root, rule.ID)
 	if err != nil {
 		return fmt.Errorf("open fixture rule %s: %w", rule.ID, err)
+	}
+	if dir == nil {
+		return nil
 	}
 	defer func() { err = errors.Join(err, dir.Close()) }()
 	var seen languageDirectories
@@ -109,12 +109,12 @@ func (seen languageDirectories) register(ctx context.Context, stage fixtureStage
 
 // captureClaim captures each bucket relative to the pinned language directory.
 func (stage fixtureStage) captureClaim(ctx context.Context, rule *contextopt.SnapshotDirectory, store *fixtureStore, seen languageDirectories) (_ claimSnapshot, err error) {
-	dir, err := contextopt.OpenChildDirectory(ctx, rule, stage.language)
-	if util.SoleNotExist(err) {
-		return nil, nil
-	}
+	dir, err := contextopt.OpenOptionalChildDirectory(ctx, rule, stage.language)
 	if err != nil {
 		return nil, escapedError{fmt.Errorf("open fixture language %s: %w", stage.language, err)}
+	}
+	if dir == nil {
+		return nil, nil
 	}
 	defer func() { err = errors.Join(err, dir.Close()) }()
 	if err := seen.register(ctx, stage, dir.Identity); err != nil {
@@ -137,12 +137,12 @@ func (stage fixtureStage) captureClaim(ctx context.Context, rule *contextopt.Sna
 // captureBucket pins one bucket for both its bounded listing and its regular file reads.
 func (stage fixtureStage) captureBucket(ctx context.Context, parent *contextopt.SnapshotDirectory, name string, store *fixtureStore) (bucket bucketSnapshot, err error) {
 	bucket.stage, bucket.store = stage, store
-	dir, err := contextopt.OpenChildDirectory(ctx, parent, name)
-	if util.SoleNotExist(err) {
-		return bucket, nil
-	}
+	dir, err := contextopt.OpenOptionalChildDirectory(ctx, parent, name)
 	if err != nil {
 		return bucket, fmt.Errorf("open fixture bucket %s: %w", name, err)
+	}
+	if dir == nil {
+		return bucket, nil
 	}
 	defer func() { err = errors.Join(err, dir.Close()) }()
 	var report Report
