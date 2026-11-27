@@ -92,36 +92,42 @@ func validatePath(path string) error {
 // walked component by component with no symlink tolerated -- see OpenDirectoryIn -- and the
 // os.Root returned here confines every subsequent open to this subtree.
 func openDirectory(ctx context.Context, absolute string) (*os.Root, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := validatePath(absolute); err != nil {
-		return nil, err
-	}
-	// Resolve the ancestry only. The named directory itself stays strict: a symlink handed in
-	// as the root is still refused, because that is the caller naming one thing and getting
-	// another. What is relaxed is the path *to* it, which the operator's platform chooses.
-	parent, leaf := filepath.Dir(absolute), filepath.Base(absolute)
-	if parent == absolute {
-		// The filesystem root has no ancestry to resolve and no leaf to check.
-		return openCheckedRoot(ctx, absolute)
-	}
-	resolvedParent, err := util.CheckedIO(ctx, func() (string, error) { return filepath.EvalSymlinks(parent) })
+	anchor, leaf, err := resolveDirectoryAnchor(ctx, absolute)
 	if err != nil {
 		return nil, err
 	}
-	if err := validatePath(resolvedParent); err != nil {
-		return nil, err
-	}
-	root, err := openCheckedRoot(ctx, resolvedParent)
-	if err != nil {
-		return nil, err
+	root, err := openCheckedRoot(ctx, anchor)
+	if err != nil || leaf == "" {
+		return root, err
 	}
 	child, err := walkComponents(ctx, root, []string{leaf}, childDirectory)
 	if errors.Is(util.SoleCause(err), errNotDirectoryComponent) {
 		return nil, fmt.Errorf("confinement root must be a directory, never a symlink: %s", absolute)
 	}
 	return child, err
+}
+
+// resolveDirectoryAnchor resolves only the operator-supplied ancestry. A filesystem
+// root is its own anchor and has no named leaf to acquire relative to it.
+func resolveDirectoryAnchor(ctx context.Context, absolute string) (anchor, leaf string, err error) {
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
+	if err := validatePath(absolute); err != nil {
+		return "", "", err
+	}
+	parent := filepath.Dir(absolute)
+	if parent == absolute {
+		return absolute, "", nil
+	}
+	anchor, err = util.CheckedIO(ctx, func() (string, error) { return filepath.EvalSymlinks(parent) })
+	if err != nil {
+		return "", "", err
+	}
+	if err := validatePath(anchor); err != nil {
+		return "", "", err
+	}
+	return anchor, filepath.Base(absolute), nil
 }
 
 // openCheckedRoot releases the confinement root if its acquisition finishes late.

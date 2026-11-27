@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -28,8 +29,9 @@ type SnapshotDirectory struct {
 	started   bool         // The directory cursor has begun its enumeration.
 }
 
-// OpenSnapshotDirectoryIn acquires every component of rel through its pinned parent.
-// The caller owns the returned descriptor.
+// OpenSnapshotDirectoryIn acquires the named root's leaf and each component of
+// rel through their pinned parents. Use "." to select root itself; an empty rel is
+// invalid. The caller owns the returned descriptor and must close it.
 func OpenSnapshotDirectoryIn(ctx context.Context, root, rel string) (*SnapshotDirectory, error) {
 	parts, err := relativeComponents(rel)
 	if err != nil {
@@ -40,19 +42,44 @@ func OpenSnapshotDirectoryIn(ctx context.Context, root, rel string) (*SnapshotDi
 	}
 	ctx, cancel := context.WithTimeout(ctx, MaxDuration)
 	defer cancel()
-	base, err := OpenDirectory(ctx, root)
+	absolute, err := util.CheckedIO(ctx, func() (string, error) { return filepath.Abs(root) })
+	if err != nil {
+		return nil, err
+	}
+	anchor, leaf, err := resolveDirectoryAnchor(ctx, absolute)
+	if err != nil {
+		return nil, err
+	}
+	current, err := openSnapshotAnchor(ctx, anchor)
+	if err != nil {
+		return nil, err
+	}
+	if leaf != "" {
+		// Acquire the named root exactly like a descendant. The handle checked
+		// by OpenChildDirectory is the one retained for listing and identity.
+		current, err = walkComponents(ctx, current, []string{leaf}, OpenChildDirectory)
+		if err != nil {
+			return nil, fmt.Errorf("open snapshot root %q: %w", absolute, err)
+		}
+	}
+	return walkComponents(ctx, current, parts, OpenChildDirectory)
+}
+
+// openSnapshotAnchor obtains the native cursor from the resolved ancestor, or
+// from the filesystem root when there is no named leaf. The os.Root is temporary.
+func openSnapshotAnchor(ctx context.Context, anchor string) (*SnapshotDirectory, error) {
+	base, err := openCheckedRoot(ctx, anchor)
 	if err != nil {
 		return nil, err
 	}
 	current, err := util.CheckedIO(ctx, func() (*os.File, error) { return base.Open(".") })
-	err = errors.Join(err, base.Close(), ctx.Err())
-	if err != nil {
+	if err = errors.Join(err, base.Close(), ctx.Err()); err != nil {
 		if current != nil {
 			err = errors.Join(err, current.Close())
 		}
 		return nil, err
 	}
-	return walkComponents(ctx, &SnapshotDirectory{File: current}, parts, OpenChildDirectory)
+	return &SnapshotDirectory{File: current}, nil
 }
 
 // OpenChildDirectory opens a child without following links and retains the handle it
