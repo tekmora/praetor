@@ -144,6 +144,163 @@ func TestSoleCause(t *testing.T) {
 	}
 }
 
+type optionalDirTestFile struct {
+	fs.ReadDirFile
+	read  func(int) ([]os.DirEntry, error)
+	close func() error
+}
+
+func (f optionalDirTestFile) ReadDir(n int) ([]os.DirEntry, error) { return f.read(n) }
+func (f optionalDirTestFile) Close() error                         { return f.close() }
+
+type optionalDirTestEntry struct {
+	os.DirEntry
+	name string
+}
+
+func (e optionalDirTestEntry) Name() string { return e.name }
+
+func TestReadOptionalDirOpenFailure(t *testing.T) {
+	root := t.TempDir()
+	if entries, err := ReadOptionalDir(t.Context(), filepath.Join(root, "missing", "leaf")); entries != nil || err != nil {
+		t.Fatalf("missing directory: entries=%v err=%v", entries, err)
+	}
+	file := filepath.Join(root, "brain.txt")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{file, filepath.Join(file, "logs")} {
+		if _, err := ReadOptionalDir(t.Context(), path); err == nil {
+			t.Errorf("misconfigured path %q was treated as absent", path)
+		}
+	}
+}
+
+// Skipping the initial open on cancellation would hide the missing-path
+// error that existing workflow scanners expect alongside cancellation.
+func TestReadOptionalDirCanceledMissingDirectory(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	openErr := &os.PathError{Op: "open", Path: "missing", Err: fs.ErrNotExist}
+	entries, err := readOptionalDir(ctx, "missing", func(string) (fs.ReadDirFile, error) {
+		return nil, openErr
+	}, func(string) (os.FileInfo, error) {
+		t.Fatal("inspected absence after cancellation")
+		return nil, nil
+	})
+	if entries != nil || !errors.Is(err, openErr) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("entries=%v err=%v, want nil entries and both the open error and cancellation", entries, err)
+	}
+}
+
+func TestReadOptionalDirSorted(t *testing.T) {
+	closes := 0
+	entries, err := readOptionalDir(t.Context(), "workflows", func(string) (fs.ReadDirFile, error) {
+		return optionalDirTestFile{
+			read: func(n int) ([]os.DirEntry, error) {
+				if n != -1 {
+					t.Fatalf("ReadDir(%d), want ReadDir(-1)", n)
+				}
+				return []os.DirEntry{
+					optionalDirTestEntry{name: "z.yaml"},
+					optionalDirTestEntry{name: "a.yaml"},
+					optionalDirTestEntry{name: "B.yaml"},
+				}, nil
+			},
+			close: func() error { closes++; return nil },
+		}, nil
+	}, nil)
+	if err != nil || len(entries) != 3 || closes != 1 {
+		t.Fatalf("entries=%v closes=%d err=%v", entries, closes, err)
+	}
+	for i, want := range []string{"B.yaml", "a.yaml", "z.yaml"} {
+		if got := entries[i].Name(); got != want {
+			t.Errorf("entry %d = %q, want %q", i, got, want)
+		}
+	}
+}
+
+func TestReadOptionalDirOpenedErrors(t *testing.T) {
+	readErr := fmt.Errorf("enumerate: %w", fs.ErrNotExist)
+	closeErr := fmt.Errorf("close: %w", fs.ErrNotExist)
+	for _, tc := range []optionalDirOpenedErrorCase{
+		{name: "enumeration missing", readErr: readErr},
+		{name: "close missing", closeErr: closeErr},
+		{name: "enumeration, close and cancellation", readErr: readErr, closeErr: closeErr, cancelOnClose: true},
+		{name: "canceled while opening", closeErr: closeErr, cancelOnOpen: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runOptionalDirOpenedErrorCase(t, tc)
+		})
+	}
+}
+
+// optionalDirOpenedErrorCase specifies the injected errors and when to cancel.
+type optionalDirOpenedErrorCase struct {
+	name                        string
+	readErr, closeErr           error
+	cancelOnOpen, cancelOnClose bool
+}
+
+// runOptionalDirOpenedErrorCase verifies that an opened file is closed once
+// and that errors and cancellation are reported rather than treated as absence.
+func runOptionalDirOpenedErrorCase(t *testing.T, tc optionalDirOpenedErrorCase) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	closes := 0
+	entries, err := readOptionalDir(ctx, "workflows", func(string) (fs.ReadDirFile, error) {
+		if tc.cancelOnOpen {
+			cancel()
+		}
+		return optionalDirTestFile{
+			read: func(int) ([]os.DirEntry, error) {
+				if tc.cancelOnOpen {
+					t.Error("enumeration ran after cancellation on open")
+				}
+				return []os.DirEntry{optionalDirTestEntry{name: "partial.yaml"}}, tc.readErr
+			},
+			close: func() error {
+				closes++
+				if tc.cancelOnClose {
+					cancel()
+				}
+				return tc.closeErr
+			},
+		}, nil
+	}, func(string) (os.FileInfo, error) {
+		t.Fatal("inspected absence after a successful open")
+		return nil, nil
+	})
+	if entries != nil || err == nil || closes != 1 {
+		t.Fatalf("entries=%v closes=%d err=%v", entries, closes, err)
+	}
+	for _, cause := range []error{tc.readErr, tc.closeErr, ctx.Err()} {
+		if cause != nil && !errors.Is(err, cause) {
+			t.Errorf("%v does not preserve %v", err, cause)
+		}
+	}
+}
+
+func TestReadOptionalDirSharedDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		closes := 0
+		_, err := readOptionalDir(t.Context(), "workflows", func(string) (fs.ReadDirFile, error) {
+			time.Sleep(3 * MaxIODuration / 5)
+			return optionalDirTestFile{
+				read: func(int) ([]os.DirEntry, error) {
+					time.Sleep(3 * MaxIODuration / 5)
+					return nil, fs.ErrPermission
+				},
+				close: func() error { closes++; return nil },
+			}, nil
+		}, nil)
+		if closes != 1 || !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, fs.ErrPermission) || t.Context().Err() != nil {
+			t.Fatalf("closes=%d err=%v parent err=%v", closes, err, t.Context().Err())
+		}
+	})
+}
+
 // TestMissingDirectoryWalkHasSharedDeadline spends most of the budget at the
 // leaf, then expires it at the parent. The third stat must never start.
 func TestMissingDirectoryWalkHasSharedDeadline(t *testing.T) {

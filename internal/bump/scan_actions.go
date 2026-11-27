@@ -6,7 +6,6 @@ package bump
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -114,9 +113,9 @@ func ScanWorkflowActions(ctx context.Context, repoPath string) ([]ActionCandidat
 	if err != nil {
 		return nil, nil, err
 	}
-	entries, err := os.ReadDir(workflowDir)
-	if absent, inspectErr := util.DirectoryAbsentContext(ctx, workflowDir, err); absent || inspectErr != nil {
-		return nil, nil, inspectErr
+	entries, err := util.ReadOptionalDir(ctx, workflowDir)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	var candidates []ActionCandidate
