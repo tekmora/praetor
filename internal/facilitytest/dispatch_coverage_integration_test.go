@@ -210,30 +210,47 @@ func assertDispatchCoverageProfile(t *testing.T, profile string) {
 	if lines[0] != "mode: atomic" {
 		t.Fatalf("unexpected profile header: %q", lines[0])
 	}
-	want := map[string]int{}
+	want := expectedDispatchCoverageBlocks()
+	for _, line := range lines[1:] {
+		assertDispatchCoverageRecord(t, line, want)
+	}
+	if len(want) != 0 {
+		t.Errorf("missing coverage blocks %v in:\n%s", want, data)
+	}
+}
+
+// expectedDispatchCoverageBlocks returns the expected statement counts keyed by file:line for
+// the fixture repairrun, sandbox, and untested packages.
+func expectedDispatchCoverageBlocks() map[string]int {
+	want := map[string]int{
+		dispatchCoverageModule + "/internal/notests/unused.go:3": 0,
+	}
 	for _, pkg := range []string{"repairrun", "sandbox"} {
 		prefix := dispatchCoverageModule + "/internal/" + pkg + "/calc.go:"
 		want[prefix+"5"] = 2
 		want[prefix+"7"] = 1
 	}
-	want[dispatchCoverageModule+"/internal/notests/unused.go:3"] = 0
-	for _, line := range lines[1:] {
-		fields := strings.Fields(line)
-		if len(fields) != 3 {
-			t.Fatalf("invalid coverage record: %q", line)
-		}
-		file, pos, _ := strings.Cut(fields[0], ":")
-		lineNo, _, _ := strings.Cut(pos, ".")
-		key := file + ":" + lineNo
-		if n, ok := want[key]; ok {
-			got, err := strconv.Atoi(fields[2])
-			if err != nil || got != n || fields[1] != "1" {
-				t.Errorf("record %q: want one statement with count %d", line, n)
-			}
-			delete(want, key)
-		}
+	return want
+}
+
+// assertDispatchCoverageRecord validates one coverage profile line and verifies and removes
+// any tracked block from want.
+func assertDispatchCoverageRecord(t *testing.T, line string, want map[string]int) {
+	t.Helper()
+	fields := strings.Fields(line)
+	if len(fields) != 3 {
+		t.Fatalf("invalid coverage record: %q", line)
 	}
-	if len(want) != 0 {
-		t.Errorf("missing coverage blocks %v in:\n%s", want, data)
+	file, pos, _ := strings.Cut(fields[0], ":")
+	lineNo, _, _ := strings.Cut(pos, ".")
+	key := file + ":" + lineNo
+	n, ok := want[key]
+	if !ok {
+		return
 	}
+	got, err := strconv.Atoi(fields[2])
+	if err != nil || got != n || fields[1] != "1" {
+		t.Errorf("record %q: want one statement with count %d", line, n)
+	}
+	delete(want, key)
 }

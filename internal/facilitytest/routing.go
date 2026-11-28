@@ -4,7 +4,9 @@
 package facilitytest
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"path"
@@ -22,18 +24,14 @@ const routingModule = gomanifest.EngineModulePath
 func planPackages(ctx context.Context, goExe string, selectors []string, full bool, stderr io.Writer) ([]string, bool, error) {
 	// Exact import paths are already resolved. Ambient Go build tags may be necessary
 	// to load one of these ordinary packages, so let the ordinary command load it.
-	if !full && routingExactOrdinary(selectors, selectors) {
+	if !full && routingExactOrdinary(selectors) {
 		return selectors, false, nil
 	}
-	pkgs, err := listCleanPackages(ctx, goExe, selectors, stderr)
+	targets, err := listCleanTargets(ctx, goExe, selectors, stderr)
 	if err != nil {
 		return nil, false, err
 	}
-	ordinary, targets := routingSplit(pkgs)
-	if !full && targets == 0 && routingExactOrdinary(selectors, pkgs) {
-		return ordinary, false, nil
-	}
-	ordinary, err = listAmbientPackages(ctx, goExe, selectors, targets, full, stderr)
+	ordinary, err := listAmbientPackages(ctx, goExe, selectors, targets, full, stderr)
 	if err != nil {
 		return nil, false, err
 	}
@@ -43,14 +41,60 @@ func planPackages(ctx context.Context, goExe string, selectors []string, full bo
 	return ordinary, targets == 3, nil
 }
 
-// listCleanPackages lists selector packages with GOFLAGS cleared and GOENV disabled.
-func listCleanPackages(ctx context.Context, goExe string, selectors []string, stderr io.Writer) ([]string, error) {
+// goListPackageArgs builds go list arguments that pin one-ImportPath-per-line package output
+// regardless of ambient GOFLAGS or GOENV settings.
+func goListPackageArgs(find, tolerateErrors bool, selectors []string) []string {
+	args := []string{
+		"list",
+		"-f={{.ImportPath}}",
+		"-json=false",
+		"-m=false",
+		"-deps=false",
+		"-test=false",
+		"-export=false",
+		"-compiled=false",
+		"-u=false",
+		"-versions=false",
+		"-retracted=false",
+		"-reuse=",
+		fmt.Sprintf("-find=%t", find),
+		fmt.Sprintf("-e=%t", tolerateErrors),
+		"--",
+	}
+	return append(args, selectors...)
+}
+
+// listCleanTargets identifies which facility packages selectors match when GOFLAGS is cleared
+// and GOENV is disabled, without requiring build-tag-gated ordinary packages to load.
+func listCleanTargets(ctx context.Context, goExe string, selectors []string, stderr io.Writer) (uint8, error) {
 	clean := util.FilterEnvironment(ChildEnvironment(), func(name string) bool { return name == "GOFLAGS" || name == "GOENV" })
 	cleanCtx, err := util.WithCommandEnvironment(ctx, append(clean, "GOFLAGS=", "GOENV=off"))
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	return listDispatchPackages(cleanCtx, goExe, selectors, stderr)
+	var out, errBuf bytes.Buffer
+	if err := dispatchCommand(cleanCtx, goExe, goListPackageArgs(true, true, selectors), &out, &errBuf); err != nil {
+		if _, werr := stderr.Write(errBuf.Bytes()); werr != nil {
+			return 0, errors.Join(err, werr)
+		}
+		return 0, err
+	}
+	_, targets := routingSplit(splitCleanLines(out.String()))
+	return targets, nil
+}
+
+// splitCleanLines splits newline-delimited go list output into trimmed lines, returning nil
+// for blank output.
+func splitCleanLines(raw string) []string {
+	text := strings.TrimSpace(raw)
+	if text == "" {
+		return nil
+	}
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		lines[i] = strings.TrimSuffix(line, "\r")
+	}
+	return lines
 }
 
 // listAmbientPackages lists packages under ambient Go settings and errors if they change
@@ -97,23 +141,30 @@ func routingSplit(pkgs []string) (ordinary []string, targets uint8) {
 	return ordinary, targets
 }
 
-// routingExactOrdinary reports whether selectors are non-empty exact, clean, non-facility
-// module import paths that match the listed packages exactly.
-func routingExactOrdinary(selectors, pkgs []string) bool {
+// routingExactOrdinary reports whether selectors is a non-empty list of unique, clean,
+// non-facility module import paths without wildcards.
+func routingExactOrdinary(selectors []string) bool {
 	if len(selectors) == 0 {
 		return false
 	}
-	listed := make(map[string]bool, len(pkgs))
-	for _, pkg := range pkgs {
-		listed[pkg] = true
-	}
+	seen := make(map[string]bool, len(selectors))
 	for _, s := range selectors {
-		if !listed[s] || path.Clean(s) != s || strings.Contains(s, "...") ||
-			(s != routingModule && !strings.HasPrefix(s, routingModule+"/")) ||
-			s == dispatchRepairPkg || s == dispatchSandboxPkg {
+		if seen[s] || !isExactOrdinaryImport(s) {
 			return false
 		}
-		delete(listed, s)
+		seen[s] = true
 	}
-	return len(listed) == 0
+	return true
+}
+
+// isExactOrdinaryImport reports whether s is a canonical non-facility package import path
+// within routingModule.
+func isExactOrdinaryImport(s string) bool {
+	if s == "" || path.Clean(s) != s || strings.Contains(s, "...") {
+		return false
+	}
+	if s != routingModule && !strings.HasPrefix(s, routingModule+"/") {
+		return false
+	}
+	return s != dispatchRepairPkg && s != dispatchSandboxPkg
 }

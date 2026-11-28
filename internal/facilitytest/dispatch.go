@@ -43,16 +43,8 @@ func RunIfSelected(ctx context.Context, runner, goExe, wrap string, requireFixtu
 	if err != nil || !selected {
 		return selected, err
 	}
-	if strings.TrimSpace(wrap) == "" {
-		return true, fmt.Errorf("a loopback test wrapper is required")
-	}
-	if err := checkDispatchRunner(runner); err != nil {
+	if err := validateDispatchExecution(runner, wrap, opts.profile); err != nil {
 		return true, err
-	}
-	if opts.profile != "" {
-		if err := validateCoveragePaths(opts.profile); err != nil {
-			return true, err
-		}
 	}
 	if err := checkOrdinary(ctx, goExe, wrap, stderr); err != nil {
 		return true, fmt.Errorf("ordinary wrapper verification: %w", err)
@@ -62,6 +54,21 @@ func RunIfSelected(ctx context.Context, runner, goExe, wrap string, requireFixtu
 	}
 	_, err = fmt.Fprintf(stderr, "Offline runner %s passed all four required namespace fixtures; ordinary loopback control passed.\n", runner)
 	return true, err
+}
+
+// validateDispatchExecution verifies the loopback wrapper, offline runner executable, and
+// optional coverage destination paths before executing any test binary.
+func validateDispatchExecution(runner, wrap, profile string) error {
+	if strings.TrimSpace(wrap) == "" {
+		return fmt.Errorf("a loopback test wrapper is required")
+	}
+	if err := checkDispatchRunner(runner); err != nil {
+		return err
+	}
+	if profile == "" {
+		return nil
+	}
+	return validateCoveragePaths(profile)
 }
 
 type dispatchParser struct {
@@ -178,11 +185,11 @@ func checkDispatchGoFlags(ctx context.Context, goExe string, stderr io.Writer) e
 	return nil
 }
 
-// listDispatchPackages runs go list on the selectors and returns the package paths, failing
-// on empty output or unsupported entries such as command-line-arguments.
+// listDispatchPackages runs go list with pinned ImportPath output on the selectors and returns
+// the package paths, failing on empty output or unsupported entries such as command-line-arguments.
 func listDispatchPackages(ctx context.Context, goExe string, selectors []string, stderr io.Writer) ([]string, error) {
 	var data bytes.Buffer
-	if err := dispatchCommand(ctx, goExe, append([]string{"list"}, selectors...), &data, stderr); err != nil {
+	if err := dispatchCommand(ctx, goExe, goListPackageArgs(false, false, selectors), &data, stderr); err != nil {
 		return nil, err
 	}
 	text := strings.TrimSpace(data.String())
