@@ -34,6 +34,19 @@ go run ./cmd/standardsctl audit
 make verify-all
 ```
 
+### Offline namespace fixtures
+
+On Linux, the native `make test` gate runs ordinary Go tests through the existing loopback wrapper. When the selected packages include the engine's repair and sandbox fixtures, set `PRAETOR_GO_TEST_FACILITY_RUNNER` to the absolute path of the operator-authorized offline runner. The selection must contain both fixture packages. The same setting applies to `make verify-all` and `TEST_COVERPROFILE`. Facility runs require an empty `GOFLAGS` in both the environment and the Go settings file, so implicit selections cannot suppress a fixture. Ordinary-only package selections retain the caller’s `GOFLAGS`. For custom Go test arguments such as `-C`, `-run`, or `-short`, use `praetorctl go test` directly. With no runner, that native selection fails and names the missing setting. CI and other hosts retain their existing Go execution path when no offline runner is requested.
+
+The runner accepts two absolute directory arguments, input and output, and the optional third argument `coverage`. The gate builds fresh race-enabled `repairrun.test` and `sandbox.test` in the input directory. The runner supplies its own disposable offline facility and trusted Go driver. Transfer only these test binaries into the facility, run as an unprivileged guest with loopback networking, and retain provisioning authority outside the guest. The runner must return a failing exit status if provisioning, fixture execution, evidence collection, or teardown fails.
+
+| Input binary | Required top-level tests |
+| --- | --- |
+| `repairrun.test` | `TestRunRealBubblewrapRepairAndReadback`, `TestRunRejectsInitExitZeroAsVerification` |
+| `sandbox.test` | `TestSandboxRealNetworkRefusal`, `TestSandboxPublishReachesContainerPorts` |
+
+For each binary the runner writes a complete Go `test2json` stream to `<name>.events` and the observed child exit code in decimal to `<name>.exit`, using the binary name without `.test`. Use the exact full package import path and the two named tests in each child. Coverage runs also return its Go binary coverage files in `<name>.cov/`. The gate checks the ordinary isolation control, each package's events and exit, and matching coverage metadata before publishing the requested profile. Packages outside these two retain their standard Go coverage, including zero-count statements in packages without tests.
+
 ### Go toolchain
 
 The `toolchain` directive in `go.mod`, repeated in `tools/go/go.mod`, names the Go release that
