@@ -12,6 +12,8 @@ import (
 	"testing"
 )
 
+// TestValidateCoveragePathsControls checks that validateCoveragePaths accepts a valid
+// destination and rejects comma-containing, missing, and non-directory paths.
 func TestValidateCoveragePathsControls(t *testing.T) {
 	root := t.TempDir()
 	if strings.Contains(root, ",") {
@@ -38,6 +40,8 @@ func TestValidateCoveragePathsControls(t *testing.T) {
 	}
 }
 
+// makeCoveragePathFixtures creates a comma-named directory and a regular file under root
+// and returns their paths.
 func makeCoveragePathFixtures(t *testing.T, root string) (comma, file string) {
 	t.Helper()
 	comma = filepath.Join(root, "a,b")
@@ -51,6 +55,8 @@ func makeCoveragePathFixtures(t *testing.T, root string) (comma, file string) {
 	return comma, file
 }
 
+// assertCoveragePathsResult asserts that validateCoveragePaths succeeds when want is empty,
+// or otherwise returns an error containing want.
 func assertCoveragePathsResult(t *testing.T, profile, want string) {
 	t.Helper()
 	err := validateCoveragePaths(profile)

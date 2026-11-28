@@ -18,6 +18,9 @@ import (
 
 const dispatchCoverageModule = "github.com/cordanaLLM/praetor"
 
+// TestRunIfSelectedCoverageIntegration exercises RunIfSelected with a fixture runner,
+// checking that coverage merges into a profile and that coverage paired with the wrong
+// package is rejected.
 func TestRunIfSelectedCoverageIntegration(t *testing.T) {
 	goExe, err := exec.LookPath("go")
 	if err != nil {
@@ -53,6 +56,8 @@ func TestRunIfSelectedCoverageIntegration(t *testing.T) {
 	})
 }
 
+// configureDispatchCoverageEnv sets a hermetic Go environment and the COVERAGE_TEST
+// variables used by the dispatch coverage test.
 func configureDispatchCoverageEnv(t *testing.T, goExe string) {
 	t.Helper()
 	for k, v := range map[string]string{
@@ -67,6 +72,8 @@ func configureDispatchCoverageEnv(t *testing.T, goExe string) {
 	}
 }
 
+// writeDispatchCoverageFile writes a file with the given mode, creating parent directories
+// and failing the test on error.
 func writeDispatchCoverageFile(t *testing.T, path, text string, mode os.FileMode) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
@@ -77,6 +84,8 @@ func writeDispatchCoverageFile(t *testing.T, path, text string, mode os.FileMode
 	}
 }
 
+// generateDispatchCoverageModule writes a fixture module with calc packages,
+// ordinary-marker test packages, and an untested package for the dispatch coverage test.
 func generateDispatchCoverageModule(t *testing.T, root string) {
 	t.Helper()
 	write := func(path, text string) {
@@ -116,6 +125,8 @@ func TestOrdinary(t *testing.T) {
 	write("internal/notests/unused.go", "package notests\n\nfunc Unused() int { return 42 }\n")
 }
 
+// dispatchOrdinaryMarkerTest returns Go test source whose named test fails unless it runs
+// under the ordinary wrapper environment.
 func dispatchOrdinaryMarkerTest(pkg, name string) string {
 	return fmt.Sprintf(`package %s
 import ("os"; "testing")
@@ -125,6 +136,9 @@ func %s(t *testing.T) {
 `, pkg, name)
 }
 
+// invokeDispatchCoverage runs RunIfSelected with race and atomic coverprofile arguments,
+// requires the fixture to be handled, and returns its error, checking ordinary-run output
+// on success.
 func invokeDispatchCoverage(t *testing.T, runner, goExe, wrap, profile string) error {
 	t.Helper()
 	var stdout, stderr bytes.Buffer
@@ -146,6 +160,8 @@ func invokeDispatchCoverage(t *testing.T, runner, goExe, wrap, profile string) e
 	return err
 }
 
+// assertDispatchCoverageMismatch asserts that a wrong-package coverage pairing is rejected
+// with a mismatch diagnostic and that the existing profile is left unchanged.
 func assertDispatchCoverageMismatch(t *testing.T, runner, goExe, wrap string) {
 	t.Helper()
 	profile := filepath.Join(t.TempDir(), "coverage.out")
@@ -166,6 +182,8 @@ func assertDispatchCoverageMismatch(t *testing.T, runner, goExe, wrap string) {
 	}
 }
 
+// isCoverageMismatchDiagnostic reports whether a lowercase message mentions cover along
+// with a mismatch marker phrase.
 func isCoverageMismatchDiagnostic(msg string) bool {
 	if !strings.Contains(msg, "cover") {
 		return false
@@ -178,6 +196,8 @@ func isCoverageMismatchDiagnostic(msg string) bool {
 	return false
 }
 
+// assertDispatchCoverageProfile asserts the profile has the atomic header and the expected
+// single-statement counts for the fixture calc and unused blocks.
 func assertDispatchCoverageProfile(t *testing.T, profile string) {
 	t.Helper()
 	data, err := os.ReadFile(profile)

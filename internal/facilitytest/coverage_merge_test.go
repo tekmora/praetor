@@ -12,6 +12,8 @@ import (
 	"testing"
 )
 
+// TestMergeCoverageChecksNativeCounters checks that mergeCoverage succeeds in pass mode and
+// fails in the missing-count and diagnostic modes.
 func TestMergeCoverageChecksNativeCounters(t *testing.T) {
 	for _, mode := range []string{"pass", "missing-count", "diagnostic"} {
 		t.Run(mode, func(t *testing.T) {
@@ -20,6 +22,8 @@ func TestMergeCoverageChecksNativeCounters(t *testing.T) {
 	}
 }
 
+// runMergeCoverageMode runs mergeCoverage with a fake go tool in the given mode, expecting
+// success only for pass, and then checks the resulting profile.
 func runMergeCoverageMode(t *testing.T, mode string) {
 	t.Helper()
 	root := t.TempDir()
@@ -37,6 +41,8 @@ func runMergeCoverageMode(t *testing.T, mode string) {
 	assertMergeCoverageProfile(t, profile, mode)
 }
 
+// writeMergeCoverageTool writes the fake go tool script used by the merge coverage test and
+// returns its path.
 func writeMergeCoverageTool(t *testing.T, root string) string {
 	t.Helper()
 	goTool := filepath.Join(root, "go")
@@ -46,6 +52,8 @@ func writeMergeCoverageTool(t *testing.T, root string) string {
 	return goTool
 }
 
+// writeMergeCoverageShards creates ordinary and guest shard directories containing metadata
+// and counter files and returns their paths.
 func writeMergeCoverageShards(t *testing.T, root string) []string {
 	t.Helper()
 	var dirs []string
@@ -60,6 +68,8 @@ func writeMergeCoverageShards(t *testing.T, root string) []string {
 	return dirs
 }
 
+// assertMergeCoverageProfile asserts the profile holds the merged coverage in pass mode and
+// the previous contents in the failure modes.
 func assertMergeCoverageProfile(t *testing.T, profile, mode string) {
 	t.Helper()
 	got, err := os.ReadFile(profile)

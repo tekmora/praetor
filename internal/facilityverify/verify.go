@@ -60,6 +60,8 @@ func Verify(expectedPackage string, r io.Reader) error {
 	return verifyFinish(&v, expectedPackage)
 }
 
+// verifyReadCheck rejects a stream over the total byte limit, an event over the per-event
+// limit, and any read error other than EOF.
 func verifyReadCheck(line, total int, data []byte, err error) error {
 	if total > maxStreamBytes {
 		return fmt.Errorf("line %d: stream exceeds %d bytes", line, maxStreamBytes)
@@ -73,6 +75,8 @@ func verifyReadCheck(line, total int, data []byte, err error) error {
 	return nil
 }
 
+// verifyAcceptLine decodes one event line and fails if it is malformed, names a different
+// package than expected, or is rejected by the verifier, with the line number in the error.
 func verifyAcceptLine(v *verifier, expectedPackage string, line int, data []byte) error {
 	e, parseErr := decodeEvent(data)
 	if parseErr != nil {
@@ -87,6 +91,7 @@ func verifyAcceptLine(v *verifier, expectedPackage string, line int, data []byte
 	return nil
 }
 
+// verifyFinish fails unless the stream contained a package start and a package pass.
 func verifyFinish(v *verifier, expectedPackage string) error {
 	if !v.started {
 		return fmt.Errorf("missing package start for %q", expectedPackage)
@@ -97,6 +102,8 @@ func verifyFinish(v *verifier, expectedPackage string) error {
 	return nil
 }
 
+// requiredTests returns the top-level test names that must pass for a supported package, or
+// nil for an unsupported package.
 func requiredTests(pkg string) []string {
 	switch pkg {
 	case RepairPackage:
@@ -131,6 +138,8 @@ type event struct {
 	action, pkg, test, failedBuild string
 }
 
+// decodeEvent parses one line as a single valid-UTF-8 JSON object with no trailing data,
+// and requires nonempty Action and Package strings.
 func decodeEvent(data []byte) (event, error) {
 	var e event
 	if !utf8.Valid(data) {
@@ -155,6 +164,8 @@ func decodeEvent(data []byte) (event, error) {
 	return e, nil
 }
 
+// decodeEventExpectDelim consumes the next JSON token and returns an error with msg unless
+// it is the wanted delimiter.
 func decodeEventExpectDelim(d *json.Decoder, want json.Delim, msg string) error {
 	tok, err := d.Token()
 	if err != nil || tok != want {
@@ -163,6 +174,8 @@ func decodeEventExpectDelim(d *json.Decoder, want json.Delim, msg string) error 
 	return nil
 }
 
+// decodeEventFields decodes the members of a JSON object into an event, rejecting
+// non-string field names and duplicate fields.
 func decodeEventFields(d *json.Decoder, e *event) error {
 	seen := make(map[string]bool)
 	for d.More() {
@@ -185,6 +198,8 @@ func decodeEventFields(d *json.Decoder, e *event) error {
 	return nil
 }
 
+// decodeEventField decodes one field value; recognized fields must be non-null and of the
+// expected type, and unrecognized fields are skipped.
 func decodeEventField(d *json.Decoder, e *event, key string) error {
 	var raw json.RawMessage
 	if err := d.Decode(&raw); err != nil {
@@ -203,6 +218,8 @@ func decodeEventField(d *json.Decoder, e *event, key string) error {
 	return nil
 }
 
+// field returns a pointer for decoding the named JSON field, or nil for an unrecognized
+// key; Output, Time and Elapsed are type-checked but their values discarded.
 func (e *event) field(key string) any {
 	switch key {
 	case "Action":
@@ -246,6 +263,8 @@ type verifier struct {
 	open      int
 }
 
+// accept applies one event to the verifier state and returns an error if the event is out
+// of order, reports failure or skip, or names an unexpected test or action.
 func (v *verifier) accept(e event) error {
 	if err := v.acceptPreflight(e); err != nil {
 		return err
@@ -270,6 +289,8 @@ func (v *verifier) accept(e event) error {
 	return v.acceptTest(e)
 }
 
+// acceptPreflight rejects any event after package pass, a package start that names a test
+// or repeats, and any event reporting a failed build.
 func (v *verifier) acceptPreflight(e event) error {
 	if v.completed {
 		return fmt.Errorf("event %q after package pass", e.action)
@@ -288,6 +309,8 @@ func (v *verifier) acceptPreflight(e event) error {
 	return nil
 }
 
+// acceptFailure always returns an error saying that the package or named test reported the
+// event's fail or skip action.
 func acceptFailure(e event) error {
 	if e.test == "" {
 		return fmt.Errorf("package reported %s", e.action)
@@ -295,6 +318,8 @@ func acceptFailure(e event) error {
 	return fmt.Errorf("test %q reported %s", e.test, e.action)
 }
 
+// acceptPackagePass accepts only a package-level pass once every required test has passed
+// and no tests remain unfinished, then marks the package completed.
 func (v *verifier) acceptPackagePass(e event) error {
 	if e.action != "pass" {
 		return fmt.Errorf("unexpected package action %q", e.action)
@@ -311,6 +336,9 @@ func (v *verifier) acceptPackagePass(e event) error {
 	return nil
 }
 
+// acceptTest validates a test-level event, requiring the top-level test to be a required
+// one and dispatching run, pause, cont and pass, with pause, cont and pass allowed only
+// after a run.
 func (v *verifier) acceptTest(e event) error {
 	root, _, _ := strings.Cut(e.test, "/")
 	if !slices.Contains(v.required, root) {
@@ -336,6 +364,8 @@ func (v *verifier) acceptTest(e event) error {
 	}
 }
 
+// acceptTestRun records the first run of a test, rejects duplicates, and requires a
+// subtest's top-level test to be active.
 func (v *verifier) acceptTestRun(e event, s *testState) error {
 	if s != nil {
 		return fmt.Errorf("duplicate run for test %q", e.test)
@@ -354,6 +384,7 @@ func (v *verifier) acceptTestRun(e event, s *testState) error {
 	return nil
 }
 
+// acceptTestPause allows a pause only for a test in the running phase.
 func acceptTestPause(e event, s *testState) error {
 	if s.phase != running {
 		return fmt.Errorf("out-of-order pause for test %q", e.test)
@@ -362,6 +393,7 @@ func acceptTestPause(e event, s *testState) error {
 	return nil
 }
 
+// acceptTestCont allows a cont only for a test that is paused.
 func acceptTestCont(e event, s *testState) error {
 	if s.phase != paused {
 		return fmt.Errorf("out-of-order cont for test %q", e.test)
@@ -370,6 +402,8 @@ func acceptTestCont(e event, s *testState) error {
 	return nil
 }
 
+// acceptTestPass marks a test passed, rejecting a duplicate pass, a pass while paused, or a
+// pass with unfinished subtests, and updates the open counts.
 func (v *verifier) acceptTestPass(e event, s *testState) error {
 	if s.phase == passed {
 		return fmt.Errorf("duplicate pass for test %q", e.test)

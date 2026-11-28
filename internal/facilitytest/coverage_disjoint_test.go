@@ -9,6 +9,9 @@ import (
 	"testing"
 )
 
+// TestStitchProfiles checks that stitching keeps zero-count ordinary blocks and succeeds
+// without an ordinary profile, and that overlap or a missing sandbox fails and leaves the
+// old output unchanged.
 func TestStitchProfiles(t *testing.T) {
 	const h = "mode: atomic\n"
 	const root = "github.com/cordanaLLM/praetor/internal/"
@@ -31,6 +34,8 @@ func TestStitchProfiles(t *testing.T) {
 	}
 }
 
+// writeStitchProfileFile writes text to a file named name in dir and returns its path,
+// failing the test on error.
 func writeStitchProfileFile(t *testing.T, dir, name, text string) string {
 	t.Helper()
 	p := filepath.Join(dir, name)
@@ -40,6 +45,8 @@ func writeStitchProfileFile(t *testing.T, dir, name, text string) string {
 	return p
 }
 
+// runStitchProfilesCase runs stitchProfiles on temporary profiles and checks whether it
+// errored as expected and that the output file holds the wanted content.
 func runStitchProfilesCase(t *testing.T, target, ordinaryText, want string, fail bool) {
 	t.Helper()
 	dir := t.TempDir()

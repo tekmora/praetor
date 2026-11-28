@@ -23,6 +23,8 @@ var dispatchCases = map[string][]string{
 	"sandbox":   {"TestSandboxRealNetworkRefusal", "TestSandboxPublishReachesContainerPorts"},
 }
 
+// dispatchWrite writes data to path with the given mode, fails the test on error, and
+// returns the path.
 func dispatchWrite(t *testing.T, path, data string, mode os.FileMode) string {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(data), mode); err != nil {
@@ -31,6 +33,8 @@ func dispatchWrite(t *testing.T, path, data string, mode os.FileMode) string {
 	return path
 }
 
+// dispatchStream writes a go test JSON event stream of passing tests for the given package
+// into dir under name.
 func dispatchStream(t *testing.T, dir, name, pkg string, tests ...string) {
 	t.Helper()
 	var b bytes.Buffer
@@ -62,6 +66,8 @@ func dispatchStream(t *testing.T, dir, name, pkg string, tests ...string) {
 	dispatchWrite(t, filepath.Join(dir, name), b.String(), 0600)
 }
 
+// TestRunDispatchPositive checks that RunIfSelected handles a selection using fake go and
+// runner executables without error and then verifies the recorded calls.
 func TestRunDispatchPositive(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("DISPATCH_DIR", dir)
@@ -85,6 +91,8 @@ func TestRunDispatchPositive(t *testing.T) {
 	dispatchCheck(t, dir, wrap)
 }
 
+// dispatchRead returns the contents of the named file in dir as a string and fails the test
+// on a read error.
 func dispatchRead(t *testing.T, dir, name string) string {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join(dir, name))
@@ -94,6 +102,8 @@ func dispatchRead(t *testing.T, dir, name string) string {
 	return string(b)
 }
 
+// dispatchWantCall builds the expected ordinary invocation record for a package, including
+// the skip pattern for packages that have fixture tests.
 func dispatchWantCall(pkg, wrap string) string {
 	want := "ordinary\t-exec=" + wrap
 	if names := dispatchCases[pkg]; len(names) != 0 {
@@ -102,6 +112,8 @@ func dispatchWantCall(pkg, wrap string) string {
 	return want
 }
 
+// dispatchCheckPackage asserts a package's recorded calls contain exactly one ordinary
+// invocation matching the expected one and the expected number of compile calls.
 func dispatchCheckPackage(t *testing.T, pkg, calls, wrap string) {
 	t.Helper()
 	want := dispatchWantCall(pkg, wrap)
@@ -125,6 +137,8 @@ func dispatchCheckPackage(t *testing.T, pkg, calls, wrap string) {
 	}
 }
 
+// dispatchCheck asserts the runner was invoked exactly once and that the recorded calls for
+// repairrun, sandbox and unrelated packages are as expected.
 func dispatchCheck(t *testing.T, dir, wrap string) {
 	t.Helper()
 	if got := dispatchRead(t, dir, "runner.calls"); got != "run\n" {

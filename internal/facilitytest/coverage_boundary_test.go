@@ -16,6 +16,7 @@ const (
 	boundaryOtherMeta = "covmeta.fedcba9876543210fedcba9876543210"
 )
 
+// writeBoundaryShard writes the given files into dir, failing the test on a write error.
 func writeBoundaryShard(t *testing.T, dir string, files map[string]string) {
 	t.Helper()
 	for name, contents := range files {
@@ -25,6 +26,8 @@ func writeBoundaryShard(t *testing.T, dir string, files map[string]string) {
 	}
 }
 
+// TestCheckShardBoundary asserts checkShard accepts only a shard with matching non-empty
+// metadata and counters files.
 func TestCheckShardBoundary(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -48,6 +51,8 @@ func TestCheckShardBoundary(t *testing.T) {
 	}
 }
 
+// TestCheckShardRejectsSymlink asserts checkShard rejects a shard whose metadata file is a
+// symlink.
 func TestCheckShardRejectsSymlink(t *testing.T) {
 	dir, target := t.TempDir(), t.TempDir()
 	writeBoundaryShard(t, dir, map[string]string{boundaryCounters: "counts"})
@@ -60,6 +65,8 @@ func TestCheckShardRejectsSymlink(t *testing.T) {
 	}
 }
 
+// TestCheckMatchingBuildBoundary asserts checkMatchingBuild accepts identical metadata and
+// rejects same-named metadata with different bytes.
 func TestCheckMatchingBuildBoundary(t *testing.T) {
 	left, right := t.TempDir(), t.TempDir()
 	for _, dir := range []string{left, right} {

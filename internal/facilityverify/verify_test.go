@@ -16,6 +16,9 @@ const (
 	rejectInit    = "TestRunRejectsInitExitZeroAsVerification"
 )
 
+// TestVerifyEvents asserts Verify accepts only the legitimate repair stream and rejects
+// missing, failed, skipped, duplicate, reordered, wrong-package, malformed-trailing and
+// oversized cases.
 func TestVerifyEvents(t *testing.T) {
 	type event struct {
 		Action  string
@@ -70,6 +73,8 @@ func TestVerifyEvents(t *testing.T) {
 	}
 }
 
+// TestFixtureFilter asserts FixtureFilter returns the anchored test-name regex for the
+// repair and sandbox packages and an empty string with an error for others.
 func TestFixtureFilter(t *testing.T) {
 	for _, tc := range []struct{ name, pkg, want string }{
 		{"repair", RepairPackage, "^(TestRunRealBubblewrapRepairAndReadback|TestRunRejectsInitExitZeroAsVerification)$"},
@@ -96,6 +101,8 @@ func TestFixtureFilter(t *testing.T) {
 	}
 }
 
+// TestVerifyOrdinaryPackage asserts Verify accepts a passing event stream for the ordinary
+// package's test.
 func TestVerifyOrdinaryPackage(t *testing.T) {
 	data := encodeEvents(t, OrdinaryPackage, passingEvents(OrdinaryTest))
 	if err := Verify(OrdinaryPackage, bytes.NewReader(data)); err != nil {

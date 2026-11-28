@@ -23,6 +23,9 @@ const (
 	maxExitFile    = 32
 )
 
+// checkOrdinary runs the ordinary race control test under the given wrapper, forwards its
+// stderr, and verifies the resulting test2json stream; it fails if the wrapper is blank or
+// the command fails.
 func checkOrdinary(ctx context.Context, goExe, wrap string, stderr io.Writer) error {
 	if strings.TrimSpace(wrap) == "" {
 		return fmt.Errorf("ordinary proof requires a test wrapper")
@@ -41,6 +44,8 @@ func checkOrdinary(ctx context.Context, goExe, wrap string, stderr io.Writer) er
 	return facilityverify.Verify(facilityverify.OrdinaryPackage, bytes.NewReader(out.Stdout))
 }
 
+// checkFacility requires an output path and verifies both fixture packages against their
+// recorded events and child exit codes.
 func checkFacility(output string) error {
 	if output == "" {
 		return fmt.Errorf("missing facility output directory")
@@ -61,6 +66,9 @@ func checkFacility(output string) error {
 	return nil
 }
 
+// readFacilityChild reads a child's .exit and .events files from dir, requires the exit
+// file to hold one integer in 0..255 with an optional newline, and returns it as a normally
+// exited Child.
 func readFacilityChild(dir, name string) (facilityverify.Child, error) {
 	var child facilityverify.Child
 	exitPath := filepath.Join(dir, name+".exit")
@@ -100,12 +108,16 @@ func readProofFile(path string, limit int64) (data []byte, err error) {
 	return readProofRootFile(root, path, filepath.Base(path), limit)
 }
 
+// closeProofHandle closes handle and, if closing fails, joins a descriptive error into
+// *err.
 func closeProofHandle(handle io.Closer, what string, err *error) {
 	if cerr := handle.Close(); cerr != nil {
 		*err = errors.Join(*err, fmt.Errorf("close %s: %w", what, cerr))
 	}
 }
 
+// readProofRootFile reads a file from root, requiring a regular file within limit and that
+// the opened file is the one that was checked.
 func readProofRootFile(root *os.Root, path, name string, limit int64) (data []byte, err error) {
 	info, err := root.Lstat(name)
 	if err != nil {
@@ -124,6 +136,8 @@ func readProofRootFile(root *os.Root, path, name string, limit int64) (data []by
 	return readOpenedProof(file, info, path, limit)
 }
 
+// readOpenedProof checks that the opened file is still the same regular file within limit
+// and reads its contents, failing if they exceed limit.
 func readOpenedProof(file *os.File, info os.FileInfo, path string, limit int64) ([]byte, error) {
 	opened, err := file.Stat()
 	if err != nil {

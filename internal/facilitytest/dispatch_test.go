@@ -42,6 +42,8 @@ type runDispatchTools struct {
 	goExe, runner, wrap string
 }
 
+// runDispatchTable returns the RunIfSelected dispatch cases covering package selection,
+// missing tools, a malformed flag and ordinary-only selections.
 func runDispatchTable() []runDispatchCase {
 	return []runDispatchCase{
 		{name: "malformed flag", discovery: ordinaryTestPackage, badFlag: true},
@@ -56,6 +58,8 @@ func runDispatchTable() []runDispatchCase {
 	}
 }
 
+// runDispatchScript writes an executable shell script with the given body into dir and
+// returns its path, failing the test on a write error.
 func runDispatchScript(t *testing.T, dir, name, body string) string {
 	t.Helper()
 	p := filepath.Join(dir, name)
@@ -65,6 +69,8 @@ func runDispatchScript(t *testing.T, dir, name, body string) string {
 	return p
 }
 
+// runDispatchSetup creates fake go, runner and wrap scripts, blanking the runner or wrap
+// path when the case requires it.
 func runDispatchSetup(t *testing.T, dir string, tc runDispatchCase) runDispatchTools {
 	t.Helper()
 	tools := runDispatchTools{
@@ -81,6 +87,8 @@ func runDispatchSetup(t *testing.T, dir string, tc runDispatchCase) runDispatchT
 	return tools
 }
 
+// runDispatchArgs builds the go test arguments for a case, adding coverage flags or an
+// invalid flag as requested.
 func runDispatchArgs(dir string, tc runDispatchCase) []string {
 	args := []string{"-v", "-race", "-timeout", "30m"}
 	if tc.cover {
@@ -92,6 +100,7 @@ func runDispatchArgs(dir string, tc runDispatchCase) []string {
 	return append(args, "./internal/...")
 }
 
+// runDispatchAbsent asserts that no trace file with the given suffix exists.
 func runDispatchAbsent(t *testing.T, trace, suffix string) {
 	t.Helper()
 	if _, err := os.Stat(trace + suffix); !os.IsNotExist(err) {
@@ -99,6 +108,8 @@ func runDispatchAbsent(t *testing.T, trace, suffix string) {
 	}
 }
 
+// runDispatchAssert checks that failing cases leave no go test trace (except the
+// both-targets case) and that ok cases are not handled and leave no go test trace.
 func runDispatchAssert(t *testing.T, trace string, tc runDispatchCase, handled bool) {
 	t.Helper()
 	if !tc.ok {
@@ -113,6 +124,8 @@ func runDispatchAssert(t *testing.T, trace string, tc runDispatchCase, handled b
 	runDispatchAbsent(t, trace, ".test")
 }
 
+// runDispatchSubtest runs RunIfSelected with fake tools and checks the expected success or
+// failure and the absence of ambient and runner traces.
 func runDispatchSubtest(t *testing.T, tc runDispatchCase) {
 	t.Helper()
 	dir := t.TempDir()
@@ -130,6 +143,7 @@ func runDispatchSubtest(t *testing.T, tc runDispatchCase) {
 	runDispatchAssert(t, trace, tc, handled)
 }
 
+// TestRunDispatch runs each dispatch table case as a subtest.
 func TestRunDispatch(t *testing.T) {
 	for _, tc := range runDispatchTable() {
 		t.Run(tc.name, func(t *testing.T) {
@@ -138,6 +152,8 @@ func TestRunDispatch(t *testing.T) {
 	}
 }
 
+// TestRunRefusesInjectedSelection asserts RunIfSelected returns an error mentioning GOFLAGS
+// when GOFLAGS injects a test selection.
 func TestRunRefusesInjectedSelection(t *testing.T) {
 	t.Setenv("GOFLAGS", "-run=^$")
 	_, err := RunIfSelected(t.Context(), "/unused", "go", "wrapper", true,

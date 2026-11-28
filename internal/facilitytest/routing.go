@@ -16,6 +16,9 @@ import (
 
 const routingModule = gomanifest.EngineModulePath
 
+// planPackages resolves selectors into ordinary packages and reports whether both facility
+// packages are targeted, returning an error for listing failures or an invalid facility
+// selection.
 func planPackages(ctx context.Context, goExe string, selectors []string, full bool, stderr io.Writer) ([]string, bool, error) {
 	// Exact import paths are already resolved. Ambient Go build tags may be necessary
 	// to load one of these ordinary packages, so let the ordinary command load it.
@@ -40,6 +43,7 @@ func planPackages(ctx context.Context, goExe string, selectors []string, full bo
 	return ordinary, targets == 3, nil
 }
 
+// listCleanPackages lists selector packages with GOFLAGS cleared and GOENV disabled.
 func listCleanPackages(ctx context.Context, goExe string, selectors []string, stderr io.Writer) ([]string, error) {
 	clean := util.FilterEnvironment(ChildEnvironment(), func(name string) bool { return name == "GOFLAGS" || name == "GOENV" })
 	cleanCtx, err := util.WithCommandEnvironment(ctx, append(clean, "GOFLAGS=", "GOENV=off"))
@@ -49,6 +53,8 @@ func listCleanPackages(ctx context.Context, goExe string, selectors []string, st
 	return listDispatchPackages(cleanCtx, goExe, selectors, stderr)
 }
 
+// listAmbientPackages lists packages under ambient Go settings and errors if they change
+// facility package membership from the clean listing.
 func listAmbientPackages(ctx context.Context, goExe string, selectors []string, targets uint8, full bool, stderr io.Writer) ([]string, error) {
 	if targets != 0 || full {
 		if err := checkDispatchGoFlags(ctx, goExe, stderr); err != nil {
@@ -66,6 +72,8 @@ func listAmbientPackages(ctx context.Context, goExe string, selectors []string, 
 	return ordinary, nil
 }
 
+// checkTargetSelection returns an error unless both facility packages are selected or
+// neither, and rejects a full gate with neither.
 func checkTargetSelection(targets uint8, full bool) error {
 	if targets == 1 || targets == 2 || (full && targets == 0) {
 		return fmt.Errorf("selection must include both facility packages or neither; full gate requires both")
@@ -73,6 +81,8 @@ func checkTargetSelection(targets uint8, full bool) error {
 	return nil
 }
 
+// routingSplit separates the repair and sandbox facility packages, returned as a bitmask,
+// from the ordinary packages.
 func routingSplit(pkgs []string) (ordinary []string, targets uint8) {
 	for _, pkg := range pkgs {
 		switch pkg {
@@ -87,6 +97,8 @@ func routingSplit(pkgs []string) (ordinary []string, targets uint8) {
 	return ordinary, targets
 }
 
+// routingExactOrdinary reports whether selectors are non-empty exact, clean, non-facility
+// module import paths that match the listed packages exactly.
 func routingExactOrdinary(selectors, pkgs []string) bool {
 	if len(selectors) == 0 {
 		return false

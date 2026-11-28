@@ -13,6 +13,7 @@ import (
 	"testing"
 )
 
+// writeBoundaryFile writes contents to path with mode 0600, failing the test on error.
 func writeBoundaryFile(t *testing.T, path, contents string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
@@ -20,6 +21,8 @@ func writeBoundaryFile(t *testing.T, path, contents string) {
 	}
 }
 
+// prepareBoundaryPath creates the path fixture for the given kind (valid, too large,
+// symlink, or FIFO), leaving the path absent for other kinds such as missing.
 func prepareBoundaryPath(t *testing.T, kind, dir, path string) {
 	t.Helper()
 	switch kind {
@@ -40,6 +43,8 @@ func prepareBoundaryPath(t *testing.T, kind, dir, path string) {
 	}
 }
 
+// checkBoundaryRead asserts that readProofFile returned "0\n" without error for the valid
+// kind and returned an error for every other kind.
 func checkBoundaryRead(t *testing.T, kind string, got []byte, err error) {
 	t.Helper()
 	if kind != "valid" {
@@ -53,6 +58,8 @@ func checkBoundaryRead(t *testing.T, kind string, got []byte, err error) {
 	}
 }
 
+// TestReadProofFileBoundary checks that readProofFile with a size limit of 2 accepts a
+// valid file and rejects oversized, missing, symlink, and FIFO paths.
 func TestReadProofFileBoundary(t *testing.T) {
 	for _, kind := range []string{"valid", "too large", "missing", "symlink", "FIFO"} {
 		t.Run(kind, func(t *testing.T) {
@@ -65,6 +72,8 @@ func TestReadProofFileBoundary(t *testing.T) {
 	}
 }
 
+// TestReadFacilityChildExitCanonical checks that readFacilityChild accepts only canonical
+// decimal exit codes from 0 to 255 with at most one trailing newline.
 func TestReadFacilityChildExitCanonical(t *testing.T) {
 	for _, tc := range []struct {
 		text string
@@ -105,6 +114,8 @@ func TestReadFacilityChildExitCanonical(t *testing.T) {
 	}
 }
 
+// TestOrdinaryFailureReportsControl checks that a failing ordinary run returns an error and
+// logs the control test name and the tool's output.
 func TestOrdinaryFailureReportsControl(t *testing.T) {
 	goTool := filepath.Join(t.TempDir(), "go")
 	if err := os.WriteFile(goTool, []byte("#!/bin/sh\nprintf 'planted control reason\\n'\nexit 23\n"), 0700); err != nil {

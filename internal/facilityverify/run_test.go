@@ -23,6 +23,8 @@ type streamEvent struct {
 	Test    string `json:",omitempty"`
 }
 
+// encodeEvents encodes events as JSON lines, filling an empty Package with pkg, and fails
+// the test on an encode error.
 func encodeEvents(t *testing.T, pkg string, events []streamEvent) []byte {
 	t.Helper()
 	var buf bytes.Buffer
@@ -38,6 +40,8 @@ func encodeEvents(t *testing.T, pkg string, events []streamEvent) []byte {
 	return buf.Bytes()
 }
 
+// passingEvents builds a start event, a run/pass pair for each named test, and a final
+// package pass event.
 func passingEvents(tests ...string) []streamEvent {
 	events := []streamEvent{{Action: "start"}}
 	for _, name := range tests {
@@ -46,20 +50,27 @@ func passingEvents(tests ...string) []streamEvent {
 	return append(events, streamEvent{Action: "pass"})
 }
 
+// exited returns a ChildExit reporting that the child exited with the given code.
 func exited(code int) ChildExit { return ChildExit{Exited: true, Code: code} }
 
+// child builds a Child whose event stream reads from data and whose exit status is exit.
 func child(data []byte, exit ChildExit) Child {
 	return Child{Events: bytes.NewReader(data), Exit: exit}
 }
 
+// repairData returns a passing event stream for the repair package covering both required
+// repair tests.
 func repairData(t *testing.T) []byte {
 	return encodeEvents(t, repairPackage, passingEvents(realRepair, rejectInit))
 }
 
+// sandboxData returns a passing event stream for the sandbox package covering both required
+// sandbox tests.
 func sandboxData(t *testing.T) []byte {
 	return encodeEvents(t, sandboxPackage, passingEvents(sandboxRefusal, sandboxPublish))
 }
 
+// TestVerifyFacility runs each VerifyFacility case as a subtest.
 func TestVerifyFacility(t *testing.T) {
 	for _, tc := range testVerifyFacilityCases() {
 		t.Run(tc.name, func(t *testing.T) {
@@ -75,6 +86,8 @@ type testVerifyFacilityCase struct {
 	wantSandbox bool // Expect a failure reported for the sandbox slot.
 }
 
+// testVerifyFacilityCheck asserts VerifyFacility reports failures for exactly the expected
+// repairrun and sandbox slots, and returns nil only when none are expected.
 func testVerifyFacilityCheck(t *testing.T, tc testVerifyFacilityCase) {
 	t.Helper()
 	repair, sandbox := tc.build(t)
@@ -94,6 +107,7 @@ func testVerifyFacilityCheck(t *testing.T, tc testVerifyFacilityCase) {
 	}
 }
 
+// testVerifyFacilityCases combines the exit, stream and event cases for VerifyFacility.
 func testVerifyFacilityCases() []testVerifyFacilityCase {
 	var cases []testVerifyFacilityCase
 	cases = append(cases, testVerifyFacilityExitCases()...)
@@ -102,6 +116,8 @@ func testVerifyFacilityCases() []testVerifyFacilityCase {
 	return cases
 }
 
+// testVerifyFacilityExitCases covers acceptance of clean exits and per-slot failures for
+// nonzero, unreported and negative exit codes.
 func testVerifyFacilityExitCases() []testVerifyFacilityCase {
 	return []testVerifyFacilityCase{
 		{"legitimate", func(t *testing.T) (Child, Child) {
@@ -128,6 +144,8 @@ func testVerifyFacilityExitCases() []testVerifyFacilityCase {
 	}
 }
 
+// testVerifyFacilityStreamCases covers per-slot failures for absent, nil, empty, swapped,
+// duplicated and concatenated event streams.
 func testVerifyFacilityStreamCases() []testVerifyFacilityCase {
 	return []testVerifyFacilityCase{
 		{"absent repair package", func(t *testing.T) (Child, Child) {
@@ -161,6 +179,8 @@ func testVerifyFacilityStreamCases() []testVerifyFacilityCase {
 	}
 }
 
+// testVerifyFacilityEventCases covers per-slot failures for missing, skipped or failed
+// required tests, duplicate runs and a duplicate package pass.
 func testVerifyFacilityEventCases() []testVerifyFacilityCase {
 	return []testVerifyFacilityCase{
 		{"repair missing required test", func(t *testing.T) (Child, Child) {

@@ -23,6 +23,8 @@ exit "$status"
 EOF
 )
 
+# run_package writes coverage and test2json events for the selected tests. The child
+# records its own exit status before returning it to test2json.
 run_package() {
     name=$1
     filter=$2

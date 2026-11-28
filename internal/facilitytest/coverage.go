@@ -22,6 +22,8 @@ import (
 var nativeName = regexp.MustCompile(`^(covmeta|covcounters)\.([0-9a-fA-F]{32})(\.[0-9]+\.[0-9]+)?$`)
 var blockLine = regexp.MustCompile(`^(.+:[0-9]+\.[0-9]+,[0-9]+\.[0-9]+ [0-9]+) ([0-9]+)$`)
 
+// checkShard validates that dir is a real coverage shard directory with well-formed, paired
+// metadata and counter files, returning an error otherwise.
 func checkShard(dir string) (err error) {
 	root, err := checkShardOpen(dir)
 	if err != nil {
@@ -60,7 +62,8 @@ func checkShardOpen(dir string) (*os.Root, error) {
 	return root, nil
 }
 
-// checkShardList returns a bounded listing of the pinned directory.
+// checkShardList lists entries from the pinned directory, rejecting empty or oversized
+// shards.
 func checkShardList(root *os.Root, dir string) (names []string, err error) {
 	d, err := root.Open(".")
 	if err != nil {
@@ -155,7 +158,8 @@ func checkShardRoot(root *os.Root, dir string) ([]string, error) {
 	return metaNames, nil
 }
 
-// checkMatchingBuild binds guest counters to the same package instrumentation used outside the guest.
+// checkMatchingBuild requires identical coverage metadata hashes from the ordinary run and
+// the offline run.
 func checkMatchingBuild(left, right string) error {
 	var fingerprint [2][32]byte
 	for i, dir := range []string{left, right} {
@@ -210,6 +214,8 @@ func checkMatchingBuildFile(root *os.Root, name string) ([32]byte, error) {
 	return sum, nil
 }
 
+// runCov runs `go tool covdata` with the given args, forwards its output to stderr, and
+// fails on command error or if it emits any stdout/stderr diagnostics.
 func runCov(ctx context.Context, exe string, stderr io.Writer, args ...string) error {
 	out, err := util.RunCommandBytes(ctx, "", exe, 65536, append([]string{"tool", "covdata"}, args...)...)
 	for _, stream := range [][]byte{out.Stdout, out.Stderr} {
@@ -228,6 +234,9 @@ func runCov(ctx context.Context, exe string, stderr io.Writer, args ...string) e
 	return nil
 }
 
+// readCoverageIn reads an atomic-mode coverage text file through root and adds its block
+// counts into counts, failing if the file is oversized, has the wrong header, or has no
+// blocks.
 func readCoverageIn(root *os.Root, name string, counts map[string]uint64) (err error) {
 	f, err := root.Open(name)
 	if err != nil {
@@ -256,6 +265,8 @@ func readCoverageIn(root *os.Root, name string, counts map[string]uint64) (err e
 	return nil
 }
 
+// readCoverageScan reads and tallies coverage blocks, rejecting invalid input and oversized
+// block or key sets.
 func readCoverageScan(s *bufio.Scanner, name string, counts map[string]uint64) (int, error) {
 	blocks := 0
 	for s.Scan() {
@@ -277,6 +288,8 @@ func readCoverageScan(s *bufio.Scanner, name string, counts map[string]uint64) (
 	return blocks, nil
 }
 
+// readCoverageAdd adds a decimal count to counts[key], failing on a parse error or uint64
+// overflow.
 func readCoverageAdd(counts map[string]uint64, key, text string) error {
 	n, err := strconv.ParseUint(text, 10, 64)
 	if err != nil {
@@ -290,6 +303,8 @@ func readCoverageAdd(counts map[string]uint64, key, text string) error {
 	return nil
 }
 
+// mergeCoverage publishes the merged profile only after its counts match the validated
+// input shards.
 func mergeCoverage(ctx context.Context, goExe, profile string, dirs []string, stderr io.Writer) (err error) {
 	if len(dirs) == 0 || len(dirs) > 256 {
 		return fmt.Errorf("invalid number of coverage shards")
@@ -314,6 +329,8 @@ func mergeCoverage(ctx context.Context, goExe, profile string, dirs []string, st
 	return os.Rename(result, profile)
 }
 
+// mergeCoverageRun merges the shards with covdata, converts the result to text, and returns
+// its path only if it matches the counts summed from the individual shards.
 func mergeCoverageRun(ctx context.Context, goExe, tmp string, dirs []string, stderr io.Writer) (result string, err error) {
 	root, err := os.OpenRoot(tmp)
 	if err != nil {
@@ -348,6 +365,8 @@ func mergeCoverageRun(ctx context.Context, goExe, tmp string, dirs []string, std
 	return result, nil
 }
 
+// mergeCoverageShards converts each shard to text with covdata and returns the block counts
+// summed across all shards.
 func mergeCoverageShards(ctx context.Context, goExe string, root *os.Root, dirs []string, stderr io.Writer) (map[string]uint64, error) {
 	want := make(map[string]uint64)
 	shard := filepath.Join(root.Name(), "shard.txt")
@@ -365,6 +384,8 @@ func mergeCoverageShards(ctx context.Context, goExe string, root *os.Root, dirs 
 	return want, nil
 }
 
+// mergeCoverageCompare returns an error unless the merged coverage has the same block set
+// and counts as the expected totals.
 func mergeCoverageCompare(want, got map[string]uint64) error {
 	if len(got) != len(want) {
 		return fmt.Errorf("merged coverage block set differs")

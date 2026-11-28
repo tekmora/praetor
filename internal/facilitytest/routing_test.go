@@ -11,6 +11,8 @@ import (
 	"testing"
 )
 
+// TestRoutingSplitExactExclusions checks that routingSplit removes exact facility package
+// selectors and counts them while keeping child and extended package paths.
 func TestRoutingSplitExactExclusions(t *testing.T) {
 	want := []string{routingModule, dispatchRepairPkg + "/child", dispatchSandboxPkg + "extra"}
 	input := []string{want[0], dispatchSandboxPkg, want[1], dispatchRepairPkg, want[2], dispatchRepairPkg}
@@ -20,6 +22,8 @@ func TestRoutingSplitExactExclusions(t *testing.T) {
 	}
 }
 
+// TestRoutingExactOrdinary checks through a table of cases when routingExactOrdinary treats
+// the selectors and listed packages as an exact ordinary selection.
 func TestRoutingExactOrdinary(t *testing.T) {
 	pkg := routingModule + "/ordinary"
 	for _, tc := range []struct {
@@ -49,6 +53,8 @@ func TestRoutingExactOrdinary(t *testing.T) {
 	}
 }
 
+// TestRoutingFixtureAliases checks that planPackages treats aliased selectors for a single
+// facility package as a partial selection error and accepts the paired aliases.
 func TestRoutingFixtureAliases(t *testing.T) {
 	goExe, err := exec.LookPath("go")
 	if err != nil {

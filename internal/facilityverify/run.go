@@ -36,7 +36,8 @@ type Child struct {
 	Exit   ChildExit // The child's exit result, as observed by the runner.
 }
 
-// VerifyFacility validates separate package streams and their independently observed exits.
+// VerifyFacility checks both named package streams and their independently observed exits,
+// returning errors from both children.
 func VerifyFacility(repairRun, sandbox Child) error {
 	return errors.Join(
 		verifyChild("repairrun slot", RepairPackage, repairRun),
@@ -44,6 +45,8 @@ func VerifyFacility(repairRun, sandbox Child) error {
 	)
 }
 
+// verifyChild accepts a child only if it exited normally with code 0, has a non-nil event
+// stream, and that stream passes Verify for pkg, with errors prefixed by slot.
 func verifyChild(slot, pkg string, c Child) error {
 	if !c.Exit.Exited {
 		return fmt.Errorf("%s: child exit result missing or child did not exit normally", slot)

@@ -70,6 +70,8 @@ type dispatchParser struct {
 	verbose, race, timeout, atomic bool
 }
 
+// parseDispatchArgs parses gate arguments into package selectors and an optional
+// coverprofile, and rejects unsupported or repeated flags and missing required flags.
 func parseDispatchArgs(args []string) (dispatchOptions, error) {
 	var p dispatchParser
 	for i := 0; i < len(args); i++ {
@@ -99,6 +101,8 @@ func (p *dispatchParser) consume(args []string, i int) (int, error) {
 	return i, nil
 }
 
+// setFlag records a first occurrence of -v, -race or -covermode=atomic and reports false
+// for any other or repeated argument.
 func (p *dispatchParser) setFlag(arg string) bool {
 	flags := map[string]*bool{"-v": &p.verbose, "-race": &p.race, "-covermode=atomic": &p.atomic}
 	flag := flags[arg]
@@ -109,6 +113,8 @@ func (p *dispatchParser) setFlag(arg string) bool {
 	return true
 }
 
+// setTimeout accepts -timeout only when followed by 30m and returns the index of the value
+// it consumed.
 func (p *dispatchParser) setTimeout(args []string, i int) (int, error) {
 	if i+1 >= len(args) || args[i+1] != "30m" {
 		return i, fmt.Errorf("the gate requires -timeout 30m")
@@ -117,6 +123,8 @@ func (p *dispatchParser) setTimeout(args []string, i int) (int, error) {
 	return i + 1, nil
 }
 
+// setProfile stores the -coverprofile path and rejects an empty path or one containing a
+// NUL byte.
 func (p *dispatchParser) setProfile(arg string) error {
 	profile := strings.TrimPrefix(arg, "-coverprofile=")
 	if profile == "" || strings.ContainsRune(profile, 0) {
@@ -126,6 +134,8 @@ func (p *dispatchParser) setProfile(arg string) error {
 	return nil
 }
 
+// finish requires -v, -race, -timeout 30m and at least one selector, requires
+// -covermode=atomic and -coverprofile to appear together, and returns the parsed options.
 func (p *dispatchParser) finish() (dispatchOptions, error) {
 	if !p.verbose || !p.race || !p.timeout || len(p.opts.selectors) == 0 {
 		return dispatchOptions{}, fmt.Errorf("the gate requires -v -race -timeout 30m and package selectors")
@@ -136,6 +146,8 @@ func (p *dispatchParser) finish() (dispatchOptions, error) {
 	return p.opts, nil
 }
 
+// checkDispatchRunner requires the runner to be an absolute path to an executable regular
+// file.
 func checkDispatchRunner(runner string) error {
 	if !filepath.IsAbs(runner) {
 		return fmt.Errorf("offline fixture runner required: set PRAETOR_GO_TEST_FACILITY_RUNNER to an absolute operator-authorized executable")
@@ -150,6 +162,8 @@ func checkDispatchRunner(runner string) error {
 	return nil
 }
 
+// checkDispatchGoFlags rejects a non-empty GOFLAGS, whether inherited from the environment
+// or reported by go env.
 func checkDispatchGoFlags(ctx context.Context, goExe string, stderr io.Writer) error {
 	if os.Getenv("GOFLAGS") != "" {
 		return fmt.Errorf("inherited GOFLAGS is not supported by the facility gate")
@@ -164,6 +178,8 @@ func checkDispatchGoFlags(ctx context.Context, goExe string, stderr io.Writer) e
 	return nil
 }
 
+// listDispatchPackages runs go list on the selectors and returns the package paths, failing
+// on empty output or unsupported entries such as command-line-arguments.
 func listDispatchPackages(ctx context.Context, goExe string, selectors []string, stderr io.Writer) ([]string, error) {
 	var data bytes.Buffer
 	if err := dispatchCommand(ctx, goExe, append([]string{"list"}, selectors...), &data, stderr); err != nil {
@@ -184,6 +200,8 @@ func listDispatchPackages(ctx context.Context, goExe string, selectors []string,
 	return pkgs, nil
 }
 
+// runDispatchFacility runs the facility dispatch in a fresh temporary work directory and
+// removes it afterwards, joining any real cleanup failure into the returned error.
 func runDispatchFacility(ctx context.Context, runner, goExe, wrap, profile string, ordinary []string, stdout, stderr io.Writer) (err error) {
 	base, err := filepath.Abs(os.TempDir())
 	if err != nil {
@@ -206,6 +224,8 @@ func removeDispatchRoot(root string, err error) error {
 	return errors.Join(err, fmt.Errorf("remove facility work directory: %w", rerr))
 }
 
+// runDispatchInRoot runs the ordinary packages, prepares the target packages, runs the
+// offline runner and, when a profile is requested, publishes merged coverage.
 func runDispatchInRoot(ctx context.Context, runner, goExe, wrap, profile, root string, ordinary []string, stdout, stderr io.Writer) error {
 	input := filepath.Join(root, "input")
 	output := filepath.Join(root, "output")
@@ -229,6 +249,8 @@ func runDispatchInRoot(ctx context.Context, runner, goExe, wrap, profile, root s
 	return publishDispatchCoverage(ctx, goExe, profile, root, ordinaryProfile, covDirs, stderr)
 }
 
+// runDispatchRunner creates a fresh output directory, runs the offline runner on the input
+// and output directories, and verifies the output with checkFacility.
 func runDispatchRunner(ctx context.Context, runner, profile, input, output string, stdout, stderr io.Writer) error {
 	if err := os.Mkdir(output, 0700); err != nil {
 		return fmt.Errorf("create fresh offline output: %w", err)
@@ -246,6 +268,8 @@ func runDispatchRunner(ctx context.Context, runner, profile, input, output strin
 	return nil
 }
 
+// publishDispatchCoverage checks that each coverage directory pair matches, merges the
+// facility coverage, and stitches it with the ordinary profile into the requested profile.
 func publishDispatchCoverage(ctx context.Context, goExe, profile, root, ordinaryProfile string, covDirs []string, stderr io.Writer) error {
 	targetProfile := filepath.Join(root, "target.out")
 	for i := 0; i < len(covDirs); i += 2 {
@@ -259,6 +283,9 @@ func publishDispatchCoverage(ctx context.Context, goExe, profile, root, ordinary
 	return stitchProfiles(profile, targetProfile, ordinaryProfile)
 }
 
+// prepareTargetPackages runs the repair and sandbox packages through the ordinary wrapper
+// with their fixture tests skipped, then compiles their race test binaries into a fresh
+// input directory and returns the coverage directory pairs.
 func prepareTargetPackages(ctx context.Context, goExe, wrap, profile, root, input, output string, stdout, stderr io.Writer) ([]string, error) {
 	targets := []struct{ pkg, name string }{
 		{dispatchRepairPkg, "repairrun"},
@@ -299,6 +326,8 @@ func prepareTargetPackages(ctx context.Context, goExe, wrap, profile, root, inpu
 	return covDirs, nil
 }
 
+// runDispatchOrdinary runs go test through the wrapper with -race and a 30m timeout, adding
+// optional skip and atomic coverage settings, and does nothing for an empty package list.
 func runDispatchOrdinary(ctx context.Context, goExe, wrap, covDir, profile, skip string, pkgs []string, stdout, stderr io.Writer) error {
 	if len(pkgs) == 0 {
 		return nil
@@ -320,6 +349,8 @@ func runDispatchOrdinary(ctx context.Context, goExe, wrap, covDir, profile, skip
 	return dispatchCommand(ctx, goExe, args, stdout, stderr)
 }
 
+// dispatchCommand runs the executable with output passed through to the given writers and
+// wraps any failure with the executable name.
 func dispatchCommand(ctx context.Context, exe string, args []string, stdout, stderr io.Writer) error {
 	if err := util.RunCommandPassthrough(ctx, "", exe, nil, stdout, stderr, args...); err != nil {
 		return fmt.Errorf("%s: %w", exe, err)
@@ -338,6 +369,8 @@ func ChildEnvironment() []string {
 	})
 }
 
+// validateCoveragePaths requires that neither the temporary directory nor the profile's
+// parent directory contains a comma and that the parent exists as a directory.
 func validateCoveragePaths(profile string) error {
 	base, err := filepath.Abs(os.TempDir())
 	if err != nil {

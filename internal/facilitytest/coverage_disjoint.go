@@ -15,6 +15,9 @@ import (
 
 const header = "mode: atomic\n"
 
+// stitchProfiles writes a combined coverage profile from the target and optional ordinary
+// profiles to a temporary stage and renames it over profile only on success, removing the
+// stage on failure.
 func stitchProfiles(profile, targetProfile, ordinaryProfile string) error {
 	out, err := os.CreateTemp(filepath.Dir(profile), ".coverage-*")
 	if err != nil {
@@ -42,6 +45,8 @@ func stitchProfilesWrite(out *os.File, targetProfile, ordinaryProfile string) er
 	return errors.Join(err, cerr)
 }
 
+// stitchProfilesFill writes the atomic header, then the target profile's blocks, requiring
+// blocks from both repairrun and sandbox, then any ordinary profile's blocks, and flushes.
 func stitchProfilesFill(out *os.File, targetProfile, ordinaryProfile string) error {
 	w := bufio.NewWriter(out)
 	if _, err := w.WriteString(header); err != nil {
@@ -72,6 +77,9 @@ func stitchProfilesDiscard(stage string, cause error) error {
 	return errors.Join(cause, fmt.Errorf("discarding coverage stage: %w", rerr))
 }
 
+// copyBlocks validates an atomic coverage profile and copies its block lines to w,
+// requiring each line's source package to match the target or ordinary role and recording
+// the repairrun and sandbox packages seen in target profiles.
 func copyBlocks(w *bufio.Writer, seen *uint8, name string, target bool) (err error) {
 	f, err := os.OpenInRoot(filepath.Dir(name), filepath.Base(name))
 	if err != nil {
@@ -108,6 +116,7 @@ func copyBlocks(w *bufio.Writer, seen *uint8, name string, target bool) (err err
 	return fmt.Errorf("too many coverage blocks in %q", name)
 }
 
+// copyBlocksHeader requires the profile's first line to be the atomic coverage header.
 func copyBlocksHeader(r *bufio.Reader, name string) error {
 	line, err := r.ReadSlice('\n')
 	if err != nil {
@@ -141,6 +150,8 @@ func copyBlocksClassify(line []byte, name string, n int, target bool) (uint8, er
 	return pkg, nil
 }
 
+// copyBlocksPackage returns 1 for a source file in the repairrun package, 2 for one in the
+// sandbox package, and 0 otherwise.
 func copyBlocksPackage(file string) uint8 {
 	slash := strings.LastIndexByte(file, '/')
 	if slash < 0 || slash >= len(file)-1 {

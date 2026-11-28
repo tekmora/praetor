@@ -13,6 +13,9 @@ import (
 	"testing"
 )
 
+// TestGoFixtureOrdinaryCommand checks that an ordinary package selection runs go test
+// directly, propagates its exit status 42, and passes the expected arguments for CI true
+// and false.
 func TestGoFixtureOrdinaryCommand(t *testing.T) {
 	const pkg = "github.com/cordanaLLM/praetor/internal/control"
 	for _, ci := range []string{"true", "false"} {
@@ -47,7 +50,8 @@ func setFacilityOrdinaryEnv(t *testing.T, dir, trace, ci string) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
-// writeFacilityOrdinaryGo writes the fake go command that validates the ordinary path.
+// writeFacilityOrdinaryGo writes a fake Go command that checks stdin, working directory and
+// environment, records the test arguments and exits 42.
 func writeFacilityOrdinaryGo(t *testing.T, dir, pkg string) {
 	t.Helper()
 	cmd := "#!/bin/sh\nset -eu\ncase $1 in\nlist) test -z \"$GOFLAGS\"; echo " + pkg + ";;\ntest) IFS= read -r input; test \"$input\" = fixture-stdin; test \"$PWD\" = \"$EXPECT_PWD\"; test \"$GOFLAGS\" = -mod=vendor; test -z \"${PRAETOR_NATIVE_FIXTURE_GATE+x}\"; test -z \"${PRAETOR_GO_TEST_FACILITY_RUNNER+x}\"; printf '%s\\n' \"$@\" > \"$TRACE\"; exit 42;;\n*) exit 43;;\nesac\n"
@@ -56,7 +60,8 @@ func writeFacilityOrdinaryGo(t *testing.T, dir, pkg string) {
 	}
 }
 
-// assertFacilityOrdinaryArgs verifies the arguments the fake go command recorded.
+// assertFacilityOrdinaryArgs checks the recorded flags and package, including the loopback
+// wrapper only outside CI.
 func assertFacilityOrdinaryArgs(t *testing.T, trace, pkg, ci string) {
 	t.Helper()
 	data, err := os.ReadFile(trace)
@@ -69,6 +74,8 @@ func assertFacilityOrdinaryArgs(t *testing.T, trace, pkg, ci string) {
 	}
 }
 
+// TestGoFixtureUnknownScope checks that an unrecognized native fixture gate scope makes
+// runGoTest return an unknown scope error.
 func TestGoFixtureUnknownScope(t *testing.T) {
 	t.Setenv("PRAETOR_NATIVE_FIXTURE_GATE", "typo")
 	if err := runGoTest(nil); err == nil || !strings.Contains(err.Error(), "unknown native fixture gate scope") {
@@ -76,6 +83,8 @@ func TestGoFixtureUnknownScope(t *testing.T) {
 	}
 }
 
+// setFacilityOrdinaryInput sets up a logical PWD symlink alias and a stdin file for the
+// test, restoring os.Stdin on cleanup.
 func setFacilityOrdinaryInput(t *testing.T, dir string) {
 	t.Helper()
 	cwd, err := os.Getwd()
