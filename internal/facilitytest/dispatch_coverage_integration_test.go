@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 const dispatchCoverageModule = "github.com/cordanaLLM/praetor"
@@ -76,7 +78,7 @@ func configureDispatchCoverageEnv(t *testing.T, goExe string) {
 // and failing the test on error.
 func writeDispatchCoverageFile(t *testing.T, path, text string, mode os.FileMode) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	if err := util.MkdirSecure(filepath.Dir(path), util.SecureDirPerm); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, []byte(text), mode); err != nil {

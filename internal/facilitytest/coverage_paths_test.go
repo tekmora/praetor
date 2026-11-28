@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // TestValidateCoveragePathsControls checks that validateCoveragePaths accepts a valid
@@ -45,7 +47,7 @@ func TestValidateCoveragePathsControls(t *testing.T) {
 func makeCoveragePathFixtures(t *testing.T, root string) (comma, file string) {
 	t.Helper()
 	comma = filepath.Join(root, "a,b")
-	if err := os.Mkdir(comma, 0700); err != nil {
+	if err := os.Mkdir(comma, util.SecureDirPerm); err != nil {
 		t.Fatal(err)
 	}
 	file = filepath.Join(root, "file")

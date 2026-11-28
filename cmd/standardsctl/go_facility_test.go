@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // TestGoFixtureOrdinaryCommand checks that an ordinary package selection runs go test
@@ -55,7 +57,7 @@ func setFacilityOrdinaryEnv(t *testing.T, dir, trace, ci string) {
 func writeFacilityOrdinaryGo(t *testing.T, dir, pkg string) {
 	t.Helper()
 	cmd := "#!/bin/sh\nset -eu\ncase $1 in\nlist) test -z \"$GOFLAGS\"; echo " + pkg + ";;\ntest) IFS= read -r input; test \"$input\" = fixture-stdin; test \"$PWD\" = \"$EXPECT_PWD\"; test \"$GOFLAGS\" = -mod=vendor; test -z \"${PRAETOR_NATIVE_FIXTURE_GATE+x}\"; test -z \"${PRAETOR_GO_TEST_FACILITY_RUNNER+x}\"; printf '%s\\n' \"$@\" > \"$TRACE\"; exit 42;;\n*) exit 43;;\nesac\n"
-	if err := os.WriteFile(filepath.Join(dir, "go"), []byte(cmd), 0700); err != nil {
+	if err := util.WriteFileExclusive(filepath.Join(dir, "go"), []byte(cmd), 0o700); err != nil {
 		t.Fatal(err)
 	}
 }

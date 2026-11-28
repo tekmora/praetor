@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // TestMergeCoverageChecksNativeCounters checks that mergeCoverage succeeds in pass mode and
@@ -46,7 +48,7 @@ func runMergeCoverageMode(t *testing.T, mode string) {
 func writeMergeCoverageTool(t *testing.T, root string) string {
 	t.Helper()
 	goTool := filepath.Join(root, "go")
-	if err := os.WriteFile(goTool, []byte(coverageToolFixture), 0700); err != nil {
+	if err := util.WriteFileExclusive(goTool, []byte(coverageToolFixture), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	return goTool
@@ -59,7 +61,7 @@ func writeMergeCoverageShards(t *testing.T, root string) []string {
 	var dirs []string
 	for _, name := range []string{"ordinary", "guest"} {
 		dir := filepath.Join(root, name)
-		if err := os.Mkdir(dir, 0700); err != nil {
+		if err := os.Mkdir(dir, util.SecureDirPerm); err != nil {
 			t.Fatal(err)
 		}
 		writeBoundaryShard(t, dir, map[string]string{boundaryMeta: "metadata", boundaryCounters: "counters"})

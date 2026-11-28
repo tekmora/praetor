@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 const fixtureScopeModule = "github.com/cordanaLLM/praetor/internal/"
@@ -86,7 +88,7 @@ case "$1" in
   *) exit 98 ;;
 esac
 `
-	if err := os.WriteFile(filepath.Join(dir, "go"), []byte(script), 0700); err != nil {
+	if err := util.WriteFileExclusive(filepath.Join(dir, "go"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 }

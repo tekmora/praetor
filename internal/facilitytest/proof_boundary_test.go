@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // writeBoundaryFile writes contents to path with mode 0600, failing the test on error.
@@ -118,7 +120,7 @@ func TestReadFacilityChildExitCanonical(t *testing.T) {
 // logs the control test name and the tool's output.
 func TestOrdinaryFailureReportsControl(t *testing.T) {
 	goTool := filepath.Join(t.TempDir(), "go")
-	if err := os.WriteFile(goTool, []byte("#!/bin/sh\nprintf 'planted control reason\\n'\nexit 23\n"), 0700); err != nil {
+	if err := util.WriteFileExclusive(goTool, []byte("#!/bin/sh\nprintf 'planted control reason\\n'\nexit 23\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	var log bytes.Buffer

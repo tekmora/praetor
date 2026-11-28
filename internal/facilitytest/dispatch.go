@@ -252,7 +252,7 @@ func runDispatchInRoot(ctx context.Context, runner, goExe, wrap, profile, root s
 // runDispatchRunner creates a fresh output directory, runs the offline runner on the input
 // and output directories, and verifies the output with checkFacility.
 func runDispatchRunner(ctx context.Context, runner, profile, input, output string, stdout, stderr io.Writer) error {
-	if err := os.Mkdir(output, 0700); err != nil {
+	if err := os.Mkdir(output, util.SecureDirPerm); err != nil {
 		return fmt.Errorf("create fresh offline output: %w", err)
 	}
 	runnerArgs := []string{input, output}
@@ -300,7 +300,7 @@ func prepareTargetPackages(ctx context.Context, goExe, wrap, profile, root, inpu
 		var covDir string
 		if profile != "" {
 			covDir = filepath.Join(root, t.name+".ordinary")
-			if err := os.Mkdir(covDir, 0700); err != nil {
+			if err := os.Mkdir(covDir, util.SecureDirPerm); err != nil {
 				return nil, err
 			}
 			covDirs = append(covDirs, covDir, filepath.Join(output, t.name+".cov"))
@@ -309,7 +309,7 @@ func prepareTargetPackages(ctx context.Context, goExe, wrap, profile, root, inpu
 			return nil, err
 		}
 	}
-	if err := os.Mkdir(input, 0700); err != nil {
+	if err := os.Mkdir(input, util.SecureDirPerm); err != nil {
 		return nil, fmt.Errorf("create fresh offline input: %w", err)
 	}
 	for _, t := range targets {
