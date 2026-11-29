@@ -18,6 +18,7 @@
 // that is how encoding/json matches a member to a struct field: {"name":"a","Name":"b"} decodes
 // into one field and the last spelling silently wins. ExactNames narrows the rule for a document
 // whose member names are case-sensitive data decoded into a Go map, which keeps both spellings.
+// ExactObjectPath selects map objects in a document that otherwise uses folded names.
 //
 // A document is strict JSON unless its caller names another Dialect. JSONC (issue #316) adds
 // line comments, block comments and trailing commas for the files VS Code documents as JSON
@@ -81,7 +82,11 @@ type Options struct {
 	UseNumber  bool      // Decode keeps a number held in an interface value as json.Number
 	Messages   Messages
 
-	ArrayLimit *ArrayLimit // optional bound on one root member
+	// ExactObjectPath selects objects whose keys are case-sensitive data. Each nonempty
+	// segment names a struct field (case-insensitive). An empty segment selects an array
+	// element. A nil or empty path leaves Names in force everywhere.
+	ExactObjectPath []string
+	ArrayLimit      *ArrayLimit // optional bound on one root member
 }
 
 // ArrayLimit bounds an array belonging to a named member of the root object. Member matches
@@ -193,9 +198,47 @@ type scan struct {
 	opts     Options
 	messages Messages
 	decoder  *jsontext.Decoder
-	names    []map[string]bool // one entry per open container; nil for an array
-	complete bool              // the first document has been read in full
-	bounded  bool              // the current root member has an array bound
+	scopes   []nameScope // one entry per open container
+	complete bool        // the first document has been read in full
+	bounded  bool        // the current root member has an array bound
+}
+
+// nameScope tracks duplicate names under one object's matching rule. Arrays have no names.
+type nameScope struct {
+	member string // most recent object key; retained for the child scope
+	seen   map[string]bool
+	match  NameMatch
+}
+
+// openScope chooses the matching rule once, when the decoder points at the new container.
+func (s *scan) openScope(kind jsontext.Kind) nameScope {
+	if kind == jsontext.KindBeginArray {
+		return nameScope{}
+	}
+	match := s.opts.Names
+	if s.atExactObjectPath() {
+		match = ExactNames
+	}
+	return nameScope{seen: make(map[string]bool), match: match}
+}
+
+// atExactObjectPath compares open containers without building a pointer string for each
+// array element. Even a long input key is stored only once as children are visited.
+func (s *scan) atExactObjectPath() bool {
+	path := s.opts.ExactObjectPath
+	if len(path) == 0 || len(path) != len(s.scopes) {
+		return false
+	}
+	for i, segment := range path { // len(s.scopes) is bounded by MaxDepth.
+		parent := s.scopes[i]
+		if segment == "" && parent.seen != nil {
+			return false // An empty segment matches an array, never an empty object key.
+		}
+		if !strings.EqualFold(parent.member, segment) {
+			return false
+		}
+	}
+	return true
 }
 
 // accept checks one token the decoder has just read.
@@ -206,13 +249,9 @@ func (s *scan) accept(token jsontext.Token) error {
 		if depth > s.opts.MaxDepth {
 			return refuse(ErrDepth, s.messages.Depth, s.opts.MaxDepth)
 		}
-		var names map[string]bool
-		if token.Kind() == jsontext.KindBeginObject {
-			names = map[string]bool{}
-		}
-		s.names = append(s.names, names)
+		s.scopes = append(s.scopes, s.openScope(token.Kind()))
 	case jsontext.KindEndObject, jsontext.KindEndArray:
-		s.names = s.names[:len(s.names)-1]
+		s.scopes = s.scopes[:len(s.scopes)-1]
 	case jsontext.KindNull:
 		if s.opts.RejectNull {
 			return refuse(ErrNull, s.messages.Null, nil)
@@ -248,20 +287,21 @@ func (s *scan) member(text string, depth int) error {
 		return nil
 	}
 	name := text
-	if s.opts.Names == FoldedNames {
-		name = foldName(text)
-	}
+	scope := &s.scopes[depth-1]
+	scope.member = text
 	if limit := s.opts.ArrayLimit; depth == 1 && limit != nil {
 		s.bounded = strings.EqualFold(text, limit.Member)
-		if s.bounded {
+		if s.bounded && scope.match == ExactNames {
 			name = limit.Member
 		}
 	}
-	names := s.names[depth-1]
-	if names[name] {
+	if scope.match == FoldedNames {
+		name = foldName(text)
+	}
+	if scope.seen[name] {
 		return refuse(ErrDuplicate, s.messages.Duplicate, text)
 	}
-	names[name] = true
+	scope.seen[name] = true
 	return nil
 }
 

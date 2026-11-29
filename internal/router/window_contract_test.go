@@ -14,6 +14,7 @@ import (
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/gomanifest"
 	"github.com/cordanaLLM/praetor/internal/testsupport"
+	"github.com/tekmora/epitrop/catalog"
 )
 
 const contractSubscription = "codex-cli/codex"
@@ -21,24 +22,49 @@ const contractSubscription = "codex-cli/codex"
 // TestWindowSnapshotZeroRecords checks the wire representations of a skip-only sync
 // and the route refusal when the task's only lane needs a subscription reading.
 func TestWindowSnapshotZeroRecords(t *testing.T) {
-	const snapshot = `{
-		"schema_version": 1,
-		"generated_at": "2026-10-13T12:00:00Z",
-		"records": [],
-		"source_runs": [{"source": "gateway", "status": "skip", "count": 0}]
-	}`
-	path := routingInput(t, snapshot)
-	t.Run("empty-array", func(t *testing.T) {
+	producer := catalog.Snapshot{
+		SchemaVersion: catalog.SnapshotSchemaVersion,
+		GeneratedAt:   windowNow,
+		SourceRuns:    []catalog.SourceRun{{Source: "litellm-gateway", Status: catalog.StatusSkip}},
+	}
+	data, err := producer.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := routingInput(t, string(data))
+	t.Run("producer-null", func(t *testing.T) {
 		requireWindowRoute(t, path, windowRecordID, windowNow, WindowUnknown, "window snapshot is empty")
+		arbiter := contractWindowArbiter(t, path, windowRecordID, windowNow)
+		route := routeTask(t, arbiter, TaskRequest{Task: "implement"})
+		if route.Model.ID != "api-model" || route.Window != nil {
+			t.Fatalf("expected ungoverned API lane, got %+v", route)
+		}
 	})
-	t.Run("null", func(t *testing.T) {
-		bad := mutateWindowFixture(t, path, `"records": []`, `"records": null`)
-		requireWindowReadError(t, bad, "at '/records': got null, want array")
+	t.Run("empty-array", func(t *testing.T) {
+		empty := mutateWindowFixture(t, path, `"records": null`, `"records": []`)
+		requireWindowRoute(t, empty, windowRecordID, windowNow, WindowUnknown, "window snapshot is empty")
 	})
 	t.Run("missing", func(t *testing.T) {
-		bad := mutateWindowFixture(t, path, `"records": [],`, "")
+		bad := mutateWindowFixture(t, path, `"records": null,`, "")
 		requireWindowReadError(t, bad, "missing property 'records'")
 	})
+}
+
+// TestWindowNullRecordsRequiresSkippedSources limits the producer exception to its skip-only shape.
+func TestWindowNullRecordsRequiresSkippedSources(t *testing.T) {
+	const prefix = `{"schema_version":1,"generated_at":"2026-10-13T12:00:00Z","records":null,"source_runs":`
+	const skip = `{"source":"gateway","status":"skip","count":0}`
+	cases := [...]struct{ name, runs string }{
+		{"no-sources", "[]"},
+		{"failed-after-skip", "[" + skip + `,{"source":"other","status":"fail","count":0}]`},
+		{"ok", `[{"source":"gateway","status":"ok","count":0}]`},
+		{"skip-with-count", `[{"source":"gateway","status":"skip","count":1}]`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			requireWindowReadError(t, routingInput(t, prefix+tc.runs+"}"), "at '/records': got null, want array")
+		})
+	}
 }
 
 // windowContractCase selects one file or generation recipe and its producer expectations.
@@ -214,6 +240,18 @@ func checkContractOutcome(t *testing.T, count int, detail string, wantCount int,
 // requireWindowRoute builds the governor from the file and selects a task whose only lane is governed.
 func requireWindowRoute(t *testing.T, path, record string, now time.Time, level WindowLevel, reason string) WindowDecision {
 	t.Helper()
+	arbiter := contractWindowArbiter(t, path, record, now)
+	decision := arbiter.Windows.Decide("max-a")
+	if decision.Level != level || !strings.Contains(decision.Reason, reason) {
+		t.Fatalf("record %s at %s: %+v, want %s (%s)", record, now, decision, level, reason)
+	}
+	route, err := arbiter.SelectForTask(testsupport.DeadlineContext(t), TaskRequest{Task: "review"})
+	return checkWindowAdmission(t, route, err, decision)
+}
+
+// contractWindowArbiter loads the producer file and governs the fixture subscription with its readings.
+func contractWindowArbiter(t *testing.T, path, record string, now time.Time) *ModelCapacityArbiter {
+	t.Helper()
 	ctx := testsupport.DeadlineContext(t)
 	snapshot, err := LoadWindowSnapshot(ctx, path)
 	if err != nil {
@@ -228,12 +266,7 @@ func requireWindowRoute(t *testing.T, path, record string, now time.Time, level 
 	}
 	arbiter := NewModelCapacityArbiter(cfg, nil)
 	arbiter.Windows = governor
-	decision := governor.Decide("max-a")
-	if decision.Level != level || !strings.Contains(decision.Reason, reason) {
-		t.Fatalf("record %s at %s: %+v, want %s (%s)", record, now, decision, level, reason)
-	}
-	route, err := arbiter.SelectForTask(ctx, TaskRequest{Task: "review"})
-	return checkWindowAdmission(t, route, err, decision)
+	return arbiter
 }
 
 // checkWindowAdmission compares the governor decision with the route actually selected.
@@ -320,10 +353,31 @@ func checkWindowEnvelope(t *testing.T, path string) {
 		{"unknown-property", `"schema_version": 1`, `"schema_version": 1, "extra": true`, "extra"},
 		{"unknown-status", `"status": "ok"`, `"status": "pending"`, "/source_runs/0/status"},
 		{"duplicate-version", `"schema_version": 1`, `"schema_version": 2, "schema_version": 1`, "duplicate"},
+		{"folded-version", `"schema_version": 1`, `"schema_version": 1, "SCHEMA_VERSION": 2`, `duplicate JSON member "SCHEMA_VERSION"`},
+		{"folded-record", `"provider": "openai"`, `"provider": "openai", "PROVIDER": "other"`, `duplicate JSON member "PROVIDER"`},
+		{"folded-provenance", `"kind": "measured"`, `"kind": "measured", "KIND": "declared"`, `duplicate JSON member "KIND"`},
+		{"folded-window", `"used_percent": 42`, `"used_percent": 42, "USED_PERCENT": 0`, `duplicate JSON member "USED_PERCENT"`},
+		{"folded-limits", `"provider": "openai"`, `"provider": "openai", "limits": {"rpm": 1, "RPM": 2}`, `duplicate JSON member "RPM"`},
+		{"folded-run", `"status": "ok"`, `"status": "ok", "\u017ftatus": "skip"`, `duplicate JSON member "ſtatus"`},
+		{"duplicate-map-key", `"absent": {`, `"absent": {"rate": "one", "rate": "two",`, `duplicate JSON member "rate"`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			requireWindowReadError(t, mutateWindowFixture(t, path, tc.before, tc.after), tc.want)
 		})
 	}
+	t.Run("distinct-map-keys", func(t *testing.T) {
+		good := mutateWindowFixture(t, path, `"absent": {`, `"absent": {"rate": "one", "RATE": "two",`)
+		snapshot, err := LoadWindowSnapshot(testsupport.DeadlineContext(t), good)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(snapshot.Records) < 2 {
+			t.Fatal("expected the gateway record in the valid contract fixture")
+		}
+		absent := snapshot.Records[1].Absent
+		if absent["rate"] != "one" || absent["RATE"] != "two" {
+			t.Fatalf("lost case-sensitive map keys: %v", absent)
+		}
+	})
 }

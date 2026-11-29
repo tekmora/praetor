@@ -105,34 +105,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Before setup-go, validate both releases against x/mod/modfile.GoVersionRE.
-          release="$(LC_ALL=C awk '
-            function refuse(reason) {
-              print "adopt: go.mod at the pull request head has " reason > "/dev/stderr"
-              exit 1
-            }
-            function check(name) {
-              if (count[name] > 1) refuse("multiple " name " directives")
-              if (count[name] && !valid[name]) refuse("invalid " name " directive")
-            }
-            { sub(/\/\/.*/, ""); sub(/\r$/, "") }
-            block { if ($1 == ")") block = 0; next }
-            /^[[:blank:]]*(module|godebug|require|exclude|replace|retract|tool|ignore)[[:blank:]]*\([[:blank:]]*$/ { block = 1; next }
-            $1 == "go" || $1 == "toolchain" {
-              count[$1]++
-              version = $2
-              if ($1 == "toolchain" && !sub(/^go/, "", version)) version = ""
-              valid[$1] = NF == 2 && version ~ /^[1-9][0-9]*\.(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))?([a-z]+[0-9]+)?$/
-              release[$1] = version
-            }
-            END {
-              check("toolchain")
-              check("go")
-              if (count["toolchain"]) print release["toolchain"]
-              else if (count["go"]) print release["go"]
-              else refuse("no go directive")
-            }
-          ' go.mod)"
+          # Parse with the runner's Go without switching to the toolchain named by the head.
+          release="$(GOTOOLCHAIN=local GOWORK=off go mod edit -json go.mod | jq -er '
+            def release: test("\\A1\\.(0|[1-9][0-9]*)(?:(?:\\.|rc|beta)(?:0|[1-9][0-9]*))?\\z");
+            if .Go != null and (.Go | release | not) then error("invalid go directive")
+            elif (.Toolchain // "default") == "default" then .Go // error("no go directive")
+            else .Toolchain | ltrimstr("go") | if release then . else error("invalid toolchain directive") end
+            end
+          ')"
           echo "go-version=$release" >> "$GITHUB_OUTPUT"
 
       # cache: "false" keeps setup-go from saving what this job built into the default

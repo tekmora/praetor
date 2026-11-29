@@ -260,7 +260,9 @@ func finiteNonnegative(value float64) bool {
 	return !math.IsNaN(value) && !math.IsInf(value, 0) && value >= 0
 }
 
-// readRoutingFile reads one stable regular file within the caller's byte limit and a five-second deadline.
+// readRoutingFile reads one stable regular file within the caller's byte limit. It checks
+// the five-second context deadline before and after I/O. A stalled filesystem call can
+// return after that deadline, at which point a successful read is discarded.
 func readRoutingFile(ctx context.Context, path string, maxBytes int64) (data []byte, err error) {
 	if ctx == nil {
 		return nil, errors.New("routing reads require a context")

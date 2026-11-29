@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/cordanaLLM/praetor/internal/ghworkflow"
+	"github.com/cordanaLLM/praetor/internal/testsupport"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -526,43 +527,58 @@ func headAnswer(repository, sha string) string { return repository + "\n" + sha 
 // TestAdoptWorkflowGoRelease exercises the shipped release resolver with the pull request's go.mod.
 func TestAdoptWorkflowGoRelease(t *testing.T) {
 	job := adoptJob(t, parseAdoptWorkflow(t), adoptCommentJob)
-	index := mustStepIndex(t, job, func(step workflowStep) bool { return step.ID == "go-release" })
-	body := "cd \"$RUNNER_TEMP\" || exit 1\n" + job.Steps[index].Run
+	call := mustStepIndex(t, job, usesPraetorAdopt)
+	producer, ok := testsupport.GoReleaseProducer(job.Steps[call], job.Steps[:call])
+	if !ok || producer.Run == "" {
+		t.Fatal("comment adoption needs a preceding release producer with a run body")
+	}
 	cases := [...]struct {
 		name, directives, release, refusal string
 	}{
 		{"comment", "go 1.27.4 // minimum", "1.27.4", ""},
 		{"whitespace", "replace (\n go => ./local\n)\n\tgo\t1.27rc1\r", "1.27rc1", ""},
-		{"malformed", "go 1..4", "", "invalid go directive"},
-		{"multiple", "go 1.27.3\ngo 1.27.4", "", "multiple go directives"},
+		{"invalid-module-directive", "go 1.27.4\nunrecognized value", "", "unknown directive: unrecognized"},
+		{"malformed", "go 1..4", "", "invalid go version"},
+		{"multiple", "go 1.27.3\ngo 1.27.4", "", "repeated go statement"},
 		{"missing", "// go 1.27.4", "", "no go directive"},
 		{"toolchain", "go 1.27.3\ntoolchain go1.27.4", "1.27.4", ""},
+		{"default", "go 1.27.4\ntoolchain default", "1.27.4", ""},
+		{"default-without-go", "toolchain default", "", "no go directive"},
+		{"minor", "go 1.27", "1.27", ""},
+		{"beta", "go 1.27.3\ntoolchain go1.28beta1", "1.28beta1", ""},
+		{"patch-rc", "go 1.27.3\ntoolchain go1.27.4rc1", "", "invalid toolchain directive"},
+		{"go-patch-rc", "go 1.27.4rc1\ntoolchain go1.28rc1", "", "invalid go directive"},
+		{"leading-zero-rc", "toolchain go1.28rc01", "", "invalid toolchain directive"},
+		{"unknown-prerelease", "toolchain go1.28preview1", "", "invalid toolchain directive"},
 		{"toolchain-comment", "go 1.27.3\ntoolchain go1.27.4 // preferred", "1.27.4", ""},
 		{"toolchain-whitespace", "\ttoolchain\tgo1.28rc1\r\ngo 1.27.3", "1.28rc1", ""},
 		{"toolchain-in-block", "go 1.27.3\nreplace (\n toolchain => ./local\n)", "1.27.3", ""},
-		{"multiple-toolchains", "go 1.27.3\ntoolchain go1.27.4\ntoolchain go1.27.5", "", "multiple toolchain directives"},
-		{"malformed-duplicate", "toolchain go1.27.4\ntoolchain", "", "multiple toolchain directives"},
+		{"multiple-toolchains", "go 1.27.3\ntoolchain go1.27.4\ntoolchain go1.27.5", "", "repeated toolchain statement"},
+		{"malformed-duplicate", "toolchain go1.27.4\ntoolchain", "", "repeated toolchain statement"},
 		{"toolchain-version", "toolchain go1.027.4", "", "invalid toolchain directive"},
-		{"toolchain-prefix", "go 1.27.3\ntoolchain 1.27.4", "", "invalid toolchain directive"},
-		{"toolchain-extra-field", "go 1.27.3\ntoolchain go1.27.4 extra", "", "invalid toolchain directive"},
-		{"multiple-go-with-toolchain", "go 1.27.3\ntoolchain go1.27.4\ngo 1.27.3", "", "multiple go directives"},
+		{"toolchain-prefix", "go 1.27.3\ntoolchain 1.27.4", "", "invalid toolchain version"},
+		{"toolchain-extra-field", "go 1.27.3\ntoolchain go1.27.4 extra", "", "toolchain directive expects exactly one argument"},
+		{"multiple-go-with-toolchain", "go 1.27.3\ntoolchain go1.27.4\ngo 1.27.3", "", "repeated go statement"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := executeShellBody(t, body, "go", func(_, temp string) []string {
-				writeForgeTestFile(t, temp, "go.mod", "module example.org/adopter\n\n"+tc.directives+"\n")
-				return nil
-			})
-			if tc.refusal != "" {
-				if got.exitCode == 0 || len(got.outputs) != 0 || !strings.Contains(got.combined, tc.refusal) {
-					t.Fatalf("want %q and no output, got exit %d, outputs %v, log %s", tc.refusal, got.exitCode, got.outputs, got.combined)
-				}
-				return
-			}
-			if got.exitCode != 0 || got.outputs["go-version"] != tc.release {
-				t.Fatalf("want release %s, got exit %d, outputs %v, log %s", tc.release, got.exitCode, got.outputs, got.combined)
-			}
+			checkGoReleaseOutput(t, producer.Run, tc.directives, tc.release, tc.refusal)
 		})
+	}
+}
+
+// checkGoReleaseOutput requires exactly one release line on success and zero bytes on refusal.
+func checkGoReleaseOutput(t *testing.T, body, directives, release, refusal string) {
+	t.Helper()
+	raw, log, code := testsupport.RunGoReleaseStep(t, body, directives)
+	if refusal != "" {
+		if code == 0 || raw != "" || !strings.Contains(log, refusal) {
+			t.Fatalf("want %q and empty output, got exit %d, output %q, log %s", refusal, code, raw, log)
+		}
+		return
+	}
+	if code != 0 || raw != "go-version="+release+"\n" {
+		t.Fatalf("want one release %s, got exit %d, output %q, log %s", release, code, raw, log)
 	}
 }
 

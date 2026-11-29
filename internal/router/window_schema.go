@@ -20,11 +20,11 @@ var windowSnapshotSchema = sync.OnceValues(func() (*jsonschema.Schema, error) {
 func windowSnapshotDocument(data []byte) (any, error) {
 	// All v1 containers fit within four levels (e.g. snapshot, records, record, usage_window).
 	options := strictjson.Options{
-		MaxBytes:   maxWindowSnapshotBytes,
-		MaxDepth:   4,
-		Names:      strictjson.ExactNames,
-		UseNumber:  true,
-		ArrayLimit: &strictjson.ArrayLimit{Member: "records", MaxItems: catalog.MaxSnapshotRecords},
+		MaxBytes:        maxWindowSnapshotBytes,
+		MaxDepth:        4,
+		ExactObjectPath: []string{"records", "", "absent"},
+		UseNumber:       true,
+		ArrayLimit:      &strictjson.ArrayLimit{Member: "records", MaxItems: catalog.MaxSnapshotRecords},
 		Messages: strictjson.Messages{
 			Items:     "record count before decode: snapshot has %d records, exceeds %d",
 			Duplicate: "duplicate JSON member %q",
@@ -35,4 +35,22 @@ func windowSnapshotDocument(data []byte) (any, error) {
 		return nil, err
 	}
 	return document, nil
+}
+
+// normalizeSkippedRecords adapts the RC's nil slice for schema validation. A missing member,
+// an empty source list, or any source that did more than skip keeps its original wire shape.
+func normalizeSkippedRecords(document any, runs []catalog.SourceRun) {
+	root, ok := document.(map[string]any)
+	if !ok || len(runs) == 0 {
+		return
+	}
+	if records, present := root["records"]; !present || records != nil {
+		return
+	}
+	for i := 0; i < len(runs); i++ { // Each run consumes bytes within maxWindowSnapshotBytes.
+		if runs[i].Status != catalog.StatusSkip || runs[i].Count != 0 {
+			return
+		}
+	}
+	root["records"] = []any{}
 }

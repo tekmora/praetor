@@ -186,6 +186,7 @@ func LoadWindowSnapshot(ctx context.Context, path string) (catalog.Snapshot, err
 	if err != nil {
 		return catalog.Snapshot{}, fmt.Errorf("window snapshot %s: %w", path, err)
 	}
+	normalizeSkippedRecords(document, snapshot.SourceRuns)
 	if err := schema.Validate(document); err != nil {
 		return catalog.Snapshot{}, fmt.Errorf("window snapshot %s: %w", path, err)
 	}

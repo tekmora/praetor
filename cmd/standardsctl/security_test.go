@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -22,7 +21,6 @@ import (
 	"github.com/cordanaLLM/praetor/internal/ghworkflow"
 	"github.com/cordanaLLM/praetor/internal/govuln"
 	"github.com/cordanaLLM/praetor/internal/testsupport"
-	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // govulnStream reads one of govulncheck v1.8.0's recorded streams (internal/govuln/testdata/scan).
@@ -389,49 +387,30 @@ func TestSecurityGovuln_Negative_GateJobsResolveGoFromGoMod(t *testing.T) {
 	}
 }
 
-// toolchainSelector matches an awk field comparison or an anchored directive pattern.
-const toolchainSelector = `(?:\$1[ \t]*==[ \t]*"toolchain"|\^toolchain\b)`
-
-// goModToolchainRead requires go.mod as the input to the parser that selects the directive.
-var goModToolchainRead = regexp.MustCompile(`(?m)\b(?:awk|sed)[ \t]+(?:-[a-zA-Z]+[ \t]+)*'[^']*` +
-	toolchainSelector + `[^']*'[ \t]+["']?(?:\./)?go\.mod["']?(?:[ \t)]|$)`)
-
-// goVersionWrite requires the command emitting the key to append to the runner's output file.
-var goVersionWrite = regexp.MustCompile(`(?m)^[ \t]*(?:echo|printf)[ \t]+["']?go-version=[^;&|<>\n]*>>[ \t]*` +
-	`(?:"\$GITHUB_OUTPUT"|\$GITHUB_OUTPUT|"\$\{GITHUB_OUTPUT\}"|\$\{GITHUB_OUTPUT\})[ \t]*$`)
-
-// publishesGoModRelease recognizes the module read and output write in a workflow run block.
-// TestAdoptWorkflowGoRelease in internal/forge exercises the shipped parser's actual selections.
-func publishesGoModRelease(run string) bool {
-	code, err := util.StripHashComments(run)
-	return err == nil && goModToolchainRead.MatchString(code) && goVersionWrite.MatchString(code)
-}
-
-// goReleaseSteps returns the IDs that publish a Go release through setup-go or the module parser.
-func goReleaseSteps(steps []ghworkflow.Step) map[string]bool {
-	ids := map[string]bool{}
-	for _, step := range steps {
-		fromSetup := strings.HasPrefix(step.Uses, "actions/setup-go@") && setsGoUpFromGoMod(step)
-		if step.ID != "" && (fromSetup || publishesGoModRelease(step.Run)) {
-			ids[step.ID] = true
+// passesResolvedGo follows the action input to its preceding producer. setup-go owns a
+// declared go-version-file input. A shell producer must publish the exact fixture release
+// on both runs, including when the first fixture happens to match a hard-coded output.
+func passesResolvedGo(t *testing.T, call ghworkflow.Step, preceding []ghworkflow.Step) bool {
+	t.Helper()
+	producer, ok := testsupport.GoReleaseProducer(call, preceding)
+	if !ok {
+		return false
+	}
+	if producer.Uses != "" {
+		return strings.HasPrefix(producer.Uses, "actions/setup-go@") && setsGoUpFromGoMod(producer)
+	}
+	if producer.Run == "" {
+		return false
+	}
+	for _, release := range [...]string{"1.27.3", "1.27.4"} {
+		directives := "go 1.27.2\ntoolchain go" + release
+		raw, log, code := testsupport.RunGoReleaseStep(t, producer.Run, directives)
+		if code != 0 || raw != "go-version="+release+"\n" {
+			t.Logf("%s with toolchain go%s: exit %d, output %q, log %s", producer.ID, release, code, raw, log)
+			return false
 		}
 	}
-	return ids
-}
-
-// passesResolvedGo reports whether a praetor-adopt call's go-version input is the go-version
-// output of one of the job's go.mod-resolving steps.
-func passesResolvedGo(step ghworkflow.Step, resolved map[string]bool) bool {
-	input, ok := step.With["go-version"].(string)
-	if !ok {
-		return false
-	}
-	id, ok := strings.CutPrefix(input, "${{ steps.")
-	if !ok {
-		return false
-	}
-	id, ok = strings.CutSuffix(id, ".outputs.go-version }}")
-	return ok && resolved[id]
+	return true
 }
 
 // adoptCallsWithoutResolvedGo parses one workflow and returns how many steps call the
@@ -447,13 +426,15 @@ func adoptCallsWithoutResolvedGo(t *testing.T, data []byte) (int, []string) {
 	calls, missing := 0, []string{}
 	for _, id := range ghworkflow.SortedJobIDs(spec.Jobs) {
 		steps := spec.Jobs[id].Steps
-		resolved := goReleaseSteps(steps)
-		for _, step := range steps {
+		if len(steps) > ghworkflow.MaxStepsPerJob {
+			t.Fatalf("job %s exceeds %d steps", id, ghworkflow.MaxStepsPerJob)
+		}
+		for i, step := range steps {
 			if step.Uses != "./.github/actions/praetor-adopt" {
 				continue
 			}
 			calls++
-			if !passesResolvedGo(step, resolved) {
+			if !passesResolvedGo(t, step, steps[:i]) {
 				missing = append(missing, id+"/"+step.Name)
 			}
 		}
@@ -515,6 +496,10 @@ func TestAdoptWorkflow_Negative_RejectsUnresolvedGoSources(t *testing.T) {
         uses: ./.github/actions/praetor-adopt
         with:
           go-version: ${{ steps.%s.outputs.go-version }}
+      - id: late
+        run: |
+          %s
+          %s
 `
 	const read = `release="$(sed -n 's/^toolchain go//p' go.mod)"`
 	const publish = `echo "go-version=$release" >> "$GITHUB_OUTPUT"`
@@ -524,16 +509,19 @@ func TestAdoptWorkflow_Negative_RejectsUnresolvedGoSources(t *testing.T) {
 		wantMissing                 []string
 	}{
 		{"resolved", read, publish, "release", nil},
+		{"fixed output after module read", read, strings.Replace(publish, "$release", "1.27.3", 1), "release", unresolved},
+		{"duplicate output", read, publish + "\n          " + publish, "release", unresolved},
 		{"different input", strings.Replace(read, "go.mod", "other.mod", 1) + " # go.mod", publish, "release", unresolved},
 		{"go directive only", strings.Replace(read, "toolchain go", "go ", 1), publish, "release", unresolved},
 		{"different output file", read, strings.Replace(publish, "GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY", 1), "release", unresolved},
 		{"redirect printed as text", read, `echo "go-version=$release >> $GITHUB_OUTPUT"`, "release", unresolved},
 		{"different output name", read, strings.Replace(publish, "go-version", "version", 1), "release", unresolved},
 		{"different step", read, publish, "unrelated", unresolved},
+		{"later producer", read, publish, "late", unresolved},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			data := fmt.Sprintf(workflow, tc.read, tc.publish, tc.source)
+			data := fmt.Sprintf(workflow, tc.read, tc.publish, tc.source, read, publish)
 			calls, missing := adoptCallsWithoutResolvedGo(t, []byte(data))
 			if calls != 1 || !slices.Equal(missing, tc.wantMissing) {
 				t.Fatalf("got %d calls and missing %q, want 1 call and missing %q", calls, missing, tc.wantMissing)
