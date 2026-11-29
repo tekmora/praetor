@@ -9,8 +9,11 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
+	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -80,10 +83,9 @@ func lockLocalFixtureDirectory(t *testing.T, ctx context.Context) (string, func(
 	return dir, localFixtureRelease(t, unlock)
 }
 
-// TestLocalBuilderCap_VerificationSharesWait spends 800 ms verifying a live parent
-// before polling a held host. The nested call must refuse at the original one-second deadline.
-func TestLocalBuilderCap_VerificationSharesWait(t *testing.T) {
-	localBuilderFixture(t, "1")
+// markLocalFixtureParent installs a locked lease with the real parent's process identity.
+func markLocalFixtureParent(t *testing.T) {
+	t.Helper()
 	parent := os.Getppid()
 	tick, err := util.ProcStartTick("/proc", parent)
 	if err != nil {
@@ -94,7 +96,14 @@ func TestLocalBuilderCap_VerificationSharesWait(t *testing.T) {
 		owner+" "+strconv.FormatUint(tick, 10))
 	lockLocalFixturePeer(t, path)
 	t.Setenv(localMarkerSetting, owner)
+}
+
+// TestLocalBuilderCap_VerificationSharesWait spends 800 ms verifying a live parent
+// before polling a held host. The nested call must refuse at the original one-second deadline.
+func TestLocalBuilderCap_VerificationSharesWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		localBuilderFixture(t, "1")
+		markLocalFixtureParent(t)
 		ctx, cancel := context.WithTimeout(rootContext(), 2*time.Second)
 		defer cancel()
 		_, unlock := lockLocalFixtureDirectory(t, ctx)
@@ -107,6 +116,132 @@ func TestLocalBuilderCap_VerificationSharesWait(t *testing.T) {
 	})
 }
 
+const localGuestArg = "local-admit-guest"
+const localGuestMeminfo = "/fixture-meminfo"
+
+// runLocalFixtureGuest runs one test with private meminfo, real process ancestry and only sh in /bin.
+func runLocalFixtureGuest(t *testing.T) {
+	t.Helper()
+	bwrap, err := exec.LookPath("bwrap")
+	if errors.Is(err, exec.ErrNotFound) {
+		t.Skip("fixture mount namespace requires bwrap")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	meminfo := writeFixtureFile(t, dir, "meminfo", "MemTotal: 2097152 kB\nMemAvailable: 1024 kB\n")
+	args := []string{"--die-with-parent", "--unshare-pid", "--dev", "/dev", "--proc", "/proc",
+		"--ro-bind", meminfo, "/proc/meminfo", "--bind", meminfo, localGuestMeminfo, "--tmpfs", "/tmp", "--chdir", "/tmp",
+		"--setenv", "TMPDIR", "/tmp", "--setenv", "PATH", "/bin", "--ro-bind", "/bin/sh", "/bin/sh"}
+	for _, lib := range []string{"/lib", "/lib64", "/usr/lib", "/usr/lib64"} {
+		args = append(args, "--ro-bind-try", lib, lib)
+	}
+	args = append(args, "--ro-bind", self, "/fixture", "--", "/fixture", "-test.v", "-test.run=^"+t.Name()+"$", "--", localGuestArg)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	ctx, err = util.WithCommandEnvironment(ctx, admitFixtureEnvironment())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := util.RunCommandBytes(ctx, "", bwrap, 64<<10, args...)
+	if err != nil {
+		msg := string(out.Stderr)
+		if localNamespaceUnavailable(msg) {
+			t.Skipf("fixture mount namespace unavailable: %s", msg)
+		}
+		t.Fatalf("fixture mount namespace: %v\n%s%s", err, out.Stdout, out.Stderr)
+	}
+	if !strings.Contains(string(out.Stdout), "--- PASS: "+t.Name()+" (") {
+		t.Fatalf("guest did not run %s: %s%s", t.Name(), out.Stdout, out.Stderr)
+	}
+}
+
+// localNamespaceUnavailable identifies bubblewrap's setup refusal before the guest starts.
+func localNamespaceUnavailable(msg string) bool {
+	return strings.HasPrefix(msg, "bwrap:") && strings.Contains(strings.ToLower(msg), "namespace") &&
+		(strings.Contains(msg, "No permissions") || strings.Contains(msg, "Operation not permitted"))
+}
+
+// TestLocalBuilderCap_NestedWithoutPS runs the cap-one shell fixture without either route to ps.
+func TestLocalBuilderCap_NestedWithoutPS(t *testing.T) {
+	if flag.Arg(0) != localGuestArg {
+		runLocalFixtureGuest(t)
+		return
+	}
+	if _, err := os.Stat("/bin/ps"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected /bin/ps to be absent: %v", err)
+	}
+	if path, err := exec.LookPath("ps"); !errors.Is(err, exec.ErrNotFound) {
+		t.Fatalf("expected PATH without ps: %q, %v", path, err)
+	}
+	assertNestedLocalBuilder(t)
+}
+
+// TestLocalBuilderCap_HeadroomAfterDeadline clears memory pressure at 1.4 s and records any step entry.
+func TestLocalBuilderCap_HeadroomAfterDeadline(t *testing.T) {
+	if flag.Arg(0) != localGuestArg {
+		runLocalFixtureGuest(t)
+		return
+	}
+	step := filepath.Join(t.TempDir(), "ran")
+	args := []string{"--wait=1s", "--poll=250ms", "--min-available-gib=1", "--min-swap-free-gib=0",
+		"--max-load=0", "--", "/bin/sh", "-ec", `echo ran > "$1"`, "step", step}
+	synctest.Test(t, func(t *testing.T) {
+		localBuilderFixture(t, "1")
+		markLocalFixtureParent(t)
+		_, unlock := lockLocalFixtureDirectory(t, rootContext())
+		cleared := make(chan error, 1)
+		go func() {
+			time.Sleep(800 * time.Millisecond)
+			unlock()
+			time.Sleep(600 * time.Millisecond)
+			cleared <- clearLocalFixtureHeadroom()
+		}()
+		start := time.Now()
+		err := runAdmit(args)
+		elapsed := time.Since(start)
+		if clearErr := <-cleared; clearErr != nil {
+			t.Fatal(clearErr)
+		}
+		if err == nil || !strings.Contains(err.Error(), "available") || elapsed != time.Second {
+			t.Errorf("nested refusal after %s: %v", elapsed, err)
+		}
+		if _, err := os.Stat(step); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("step after deadline: stat error = %v", err)
+		}
+		if err := runAdmit(args); err != nil {
+			t.Fatalf("fresh caller after headroom cleared: %v", err)
+		}
+	})
+	if got := readFixtureFile(t, filepath.Dir(step), filepath.Base(step)); got != "ran\n" {
+		t.Fatalf("fresh step wrote %q", got)
+	}
+}
+
+// clearLocalFixtureHeadroom updates only the private file mounted as the guest's memory reading.
+func clearLocalFixtureHeadroom() error {
+	meminfo, err := os.Stat("/proc/meminfo")
+	if err != nil {
+		return fmt.Errorf("identify guest memory reading: %w", err)
+	}
+	fixture, err := os.Stat(localGuestMeminfo)
+	if err != nil {
+		return fmt.Errorf("identify writable fixture: %w", err)
+	}
+	if !os.SameFile(meminfo, fixture) {
+		return errors.New("meminfo is outside the fixture")
+	}
+	if err := os.WriteFile(localGuestMeminfo, []byte("MemTotal: 2097152 kB\nMemAvailable: 2097152 kB\n"), 0o600); err != nil {
+		return fmt.Errorf("clear fixture memory pressure: %w", err)
+	}
+	return nil
+}
+
 // readyLocalWaiter keeps host readings admissible so only the reservation can block.
 func readyLocalWaiter(wait time.Duration) admission.Waiter {
 	return admission.Waiter{MaxWait: wait, Poll: time.Millisecond, Log: io.Discard, Sleep: admission.SleepContext,
@@ -116,7 +251,6 @@ func readyLocalWaiter(wait time.Duration) admission.Waiter {
 // TestLocalBuilderCap_LockDeadline requires acquisition to stop at the earlier bound,
 // while the directory remains locked until 150 ms.
 func TestLocalBuilderCap_LockDeadline(t *testing.T) {
-	localBuilderFixture(t, "1")
 	for _, tc := range []struct {
 		name         string
 		caller, wait time.Duration
@@ -126,10 +260,15 @@ func TestLocalBuilderCap_LockDeadline(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
+				localBuilderFixture(t, "1")
 				ctx, cancel := context.WithTimeout(rootContext(), tc.caller)
 				defer cancel()
 				dir, unlock := lockLocalFixtureDirectory(t, ctx)
-				time.AfterFunc(150*time.Millisecond, unlock)
+				opened := make(chan struct{})
+				time.AfterFunc(150*time.Millisecond, func() {
+					unlock()
+					close(opened)
+				})
 				start := time.Now()
 				v, release, err := readyLocalWaiter(tc.wait).WaitLocal(ctx, "lock", 1)
 				if release != nil {
@@ -138,54 +277,102 @@ func TestLocalBuilderCap_LockDeadline(t *testing.T) {
 				if v.Admit || release != nil || !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != min(tc.caller, tc.wait) {
 					t.Fatalf("reservation at %s: %+v, lease %t, err %v", time.Since(start), v, release != nil, err)
 				}
+				<-opened
+				assertNoAdmitLeaseFiles(t, dir)
+				reserveLocalFixtureSlot(t, rootContext(), 1)()
 				assertNoAdmitLeaseFiles(t, dir)
 			})
 		})
 	}
 }
 
-// TestLocalBuilderCap_ContendedLastSlot queues two builders at the same directory
-// lock with two slots occupied. The second admission must wait for the first to release.
+// reserveLocalFixtureSlot requires a live reservation and arranges its bounded fixture's cleanup.
+func reserveLocalFixtureSlot(t *testing.T, ctx context.Context, limit int) func() {
+	t.Helper()
+	v, drop, err := readyLocalWaiter(time.Second).WaitLocal(ctx, "holder", limit)
+	if err != nil || !v.Admit || drop == nil {
+		t.Fatalf("initial reservation: %+v, %v", v, err)
+	}
+	return localFixtureRelease(t, drop)
+}
+
+// localSlotResult records whether a contender received the slot and when its wait ended.
+type localSlotResult struct {
+	verdict admission.Verdict
+	release func()
+	err     error
+	at      time.Time
+}
+
+// contendForLastLocalSlot queues two live waiters behind one lock, then returns the winner and pending result.
+func contendForLastLocalSlot(t *testing.T, ctx context.Context) (func(), <-chan localSlotResult) {
+	t.Helper()
+	for range 2 {
+		reserveLocalFixtureSlot(t, ctx, 3)
+	}
+	_, unlock := lockLocalFixtureDirectory(t, ctx)
+	results := make(chan localSlotResult, 2)
+	for range 2 {
+		go func() {
+			v, drop, err := readyLocalWaiter(50*time.Millisecond).WaitLocal(ctx, "contender", 3)
+			r := localSlotResult{verdict: v, err: err, at: time.Now()}
+			if drop != nil {
+				r.release = localFixtureRelease(t, drop)
+			}
+			results <- r
+		}()
+	}
+	synctest.Wait()
+	if len(results) != 0 {
+		t.Fatalf("%d contenders returned while the directory was locked", len(results))
+	}
+	unlock()
+	synctest.Wait()
+	if len(results) != 1 {
+		t.Fatalf("%d contenders returned for the last slot", len(results))
+	}
+	winner := <-results
+	if !winner.verdict.Admit || winner.release == nil || winner.err != nil {
+		t.Fatalf("last-slot winner: %+v, %v", winner.verdict, winner.err)
+	}
+	return winner.release, results
+}
+
+// TestLocalBuilderCap_ContendedLastSlot requires one winner and admits the second only within its budget.
 func TestLocalBuilderCap_ContendedLastSlot(t *testing.T) {
-	localBuilderFixture(t, "3")
-	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(rootContext(), time.Second)
-		defer cancel()
-		waiter := readyLocalWaiter(time.Second)
-		for range 2 {
-			_, drop, err := waiter.WaitLocal(ctx, "holder", 3)
-			if err != nil || drop == nil {
-				t.Fatalf("initial reservation: %v", err)
+	t.Run("release within budget", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			localBuilderFixture(t, "3")
+			ctx, cancel := context.WithTimeout(rootContext(), time.Second)
+			defer cancel()
+			release, pending := contendForLastLocalSlot(t, ctx)
+			release()
+			second := <-pending
+			if !second.verdict.Admit || second.release == nil || second.err != nil {
+				t.Fatalf("second contender after release: %+v, %v", second.verdict, second.err)
 			}
-			localFixtureRelease(t, drop)
-		}
-		_, unlock := lockLocalFixtureDirectory(t, ctx)
-		type result struct {
-			drop func() error
-			err  error
-		}
-		results := make(chan result, 2)
-		for range 2 {
-			go func() {
-				_, drop, err := waiter.WaitLocal(ctx, "contender", 3)
-				results <- result{drop, err}
-			}()
-		}
-		synctest.Wait()
-		before := len(results)
-		unlock()
-		synctest.Wait()
-		if before != 0 || len(results) != 1 {
-			t.Errorf("admissions while locked = %d, after opening the last slot = %d", before, len(results))
-		}
-		for range 2 {
-			r := <-results
-			if r.err != nil || r.drop == nil {
-				t.Errorf("contending builder: %v", r.err)
-			} else {
-				localFixtureRelease(t, r.drop)()
+		})
+	})
+	t.Run("release after budget", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			localBuilderFixture(t, "3")
+			ctx, cancel := context.WithTimeout(rootContext(), time.Second)
+			defer cancel()
+			start := time.Now()
+			release, pending := contendForLastLocalSlot(t, ctx)
+			_, unlock := lockLocalFixtureDirectory(t, ctx)
+			// The loser's next poll must queue for the lock across its deadline.
+			time.Sleep(150 * time.Millisecond)
+			release()
+			unlock()
+			second := <-pending
+			if second.verdict.Admit || second.release != nil || !errors.Is(second.err, context.DeadlineExceeded) {
+				t.Fatalf("late contender: %+v, %v", second.verdict, second.err)
 			}
-		}
+			if elapsed := second.at.Sub(start); elapsed != 50*time.Millisecond {
+				t.Fatalf("late contender returned after %s", elapsed)
+			}
+		})
 	})
 }
 

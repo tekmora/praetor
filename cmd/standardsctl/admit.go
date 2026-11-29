@@ -57,20 +57,21 @@ func runAdmit(args []string) error {
 	if !opts.local && mode != "" && mode != "local" {
 		return fmt.Errorf("invalid %s=%q, use local or leave it unset", admitExecutorEnv, mode)
 	}
-	ctx, cancel := commandContext(opts.wait)
+	ctx := rootContext()
+	waitCtx, cancel := context.WithTimeout(ctx, opts.wait)
 	defer cancel()
-	nested, err := admission.InheritedLocalLease(ctx, os.Getenv(admitLocalLeaseEnv))
+	nested, err := admission.InheritedLocalLease(waitCtx, os.Getenv(admitLocalLeaseEnv))
 	if err != nil {
 		return err
 	}
 	if nested || opts.local || mode == "local" {
-		return runLocalAdmit(ctx, opts, nested)
+		return runLocalAdmit(ctx, waitCtx, opts, nested)
 	}
 	return runRemoteAdmit(ctx, opts, os.Getenv(admitExecutorsEnv))
 }
 
 // runLocalAdmit waits for local host admission and holds the slot until the step exits.
-func runLocalAdmit(ctx context.Context, opts admitOptions, nested bool) (resultErr error) {
+func runLocalAdmit(ctx, waitCtx context.Context, opts admitOptions, nested bool) (resultErr error) {
 	if err := admission.CheckLocalPlatform(); err != nil {
 		return err
 	}
@@ -83,10 +84,10 @@ func runLocalAdmit(ctx context.Context, opts admitOptions, nested bool) (resultE
 		Read: admission.HostReader("."), Sleep: admission.SleepContext, Log: os.Stderr}
 	var verdict admission.Verdict
 	if nested {
-		verdict, err = waiter.Wait(ctx, label)
+		verdict, err = waiter.Wait(waitCtx, label)
 	} else {
 		var release func() error
-		verdict, release, err = waiter.WaitLocal(ctx, label, limit)
+		verdict, release, err = waiter.WaitLocal(waitCtx, label, limit)
 		if release != nil {
 			defer func() { resultErr = errors.Join(resultErr, release()) }()
 		}
@@ -94,13 +95,13 @@ func runLocalAdmit(ctx context.Context, opts admitOptions, nested bool) (resultE
 	if err != nil {
 		return err
 	}
-	if err := ctx.Err(); err != nil {
+	if err := waitCtx.Err(); err != nil {
 		return fmt.Errorf("admission %s: %w", label, err)
 	}
 	if err := logAdmitted(label, verdict); err != nil {
 		return err
 	}
-	stepCtx, stepCancel := commandContext(opts.timeout)
+	stepCtx, stepCancel := context.WithTimeout(ctx, opts.timeout)
 	defer stepCancel()
 	step := admission.DefaultStep(label, opts.argv, opts.limits)
 	return runLocalStep(stepCtx, step, nested)
@@ -121,7 +122,7 @@ func runLocalStep(ctx context.Context, step admission.Step, nested bool) error {
 }
 
 // runRemoteAdmit loads the remote executor list, waits for an admitted host, and executes the step remotely.
-func runRemoteAdmit(waitCtx context.Context, opts admitOptions, path string) error {
+func runRemoteAdmit(ctx context.Context, opts admitOptions, path string) error {
 	if path == "" {
 		return fmt.Errorf("%s must name the remote executor list, or use --local", admitExecutorsEnv)
 	}
@@ -129,7 +130,6 @@ func runRemoteAdmit(waitCtx context.Context, opts admitOptions, path string) err
 	if err != nil {
 		return fmt.Errorf("load %s=%q: %w", admitExecutorsEnv, path, err)
 	}
-	ctx := rootContext()
 	waiter := admission.RemoteWaiter{Executors: executors, Policy: opts.policy, MaxWait: opts.wait, Poll: opts.poll,
 		DefaultLoad: opts.defaultLoad, Log: os.Stderr}
 	executor, info, verdict, err := waiter.Wait(ctx, opts.label)
@@ -139,12 +139,12 @@ func runRemoteAdmit(waitCtx context.Context, opts admitOptions, path string) err
 		}
 		return err
 	}
-	return runAdmittedRemoteStep(waitCtx, opts, executor, info, verdict)
+	return runAdmittedRemoteStep(ctx, opts, executor, info, verdict)
 }
 
 // runAdmittedRemoteStep acquires an executor lease, calculates job parallelism, and executes the step on the admitted remote host.
-func runAdmittedRemoteStep(waitCtx context.Context, opts admitOptions, executor admission.Executor, info admission.RemoteAdmitInfo, verdict admission.Verdict) (resultErr error) {
-	concurrent, releaseLease, err := admission.AdmitExecutorLease(rootContext(), executor.Name, 0)
+func runAdmittedRemoteStep(ctx context.Context, opts admitOptions, executor admission.Executor, info admission.RemoteAdmitInfo, verdict admission.Verdict) (resultErr error) {
+	concurrent, releaseLease, err := admission.AdmitExecutorLease(ctx, executor.Name, 0)
 	if err != nil {
 		return err
 	}
@@ -160,13 +160,15 @@ func runAdmittedRemoteStep(waitCtx context.Context, opts admitOptions, executor 
 	if err != nil {
 		return err
 	}
-	code, err := admission.RunRemote(rootContext(), executor, admission.DefaultStep(opts.label, opts.argv, opts.limits), opts.timeout, info.Jobs, memoryMax)
+	code, err := admission.RunRemote(ctx, executor, admission.DefaultStep(opts.label, opts.argv, opts.limits), opts.timeout, info.Jobs, memoryMax)
 	if errors.Is(err, admission.ErrExecutorLost) && opts.fallbackMode == "local" {
 		if _, werr := fmt.Fprintf(os.Stderr, "%s admission fallback: running on local after executor %s lost the step mid-run\n",
 			time.Now().Format("15:04:05"), executor.Name); werr != nil {
 			return werr
 		}
-		return errors.Join(releaseLease(), runLocalAdmit(waitCtx, opts, false))
+		fallbackCtx, fallbackCancel := context.WithTimeout(ctx, opts.wait)
+		defer fallbackCancel()
+		return errors.Join(releaseLease(), runLocalAdmit(ctx, fallbackCtx, opts, false))
 	}
 	return admitStatus(code, err)
 }

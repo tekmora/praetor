@@ -32,6 +32,39 @@ const (
 	admitRemoteCancelAfterCancel = 8 * time.Second
 )
 
+// TestRunAdmit_FallbackBudgetAfterLongRemoteStep proves that a remote step which ran longer than
+// --wait (but within --timeout) before the executor was lost still gets a fresh local admission
+// budget, and runs locally exactly once.
+func TestRunAdmit_FallbackBudgetAfterLongRemoteStep(t *testing.T) {
+	needShell(t)
+	if runtime.GOOS != "linux" {
+		t.Skipf("local fallback needs linux, have %s", runtime.GOOS)
+	}
+	// Configure the marker before newAdmitFixture snapshots the child environment.
+	ran := filepath.Join(t.TempDir(), "remote-ran")
+	t.Setenv("ADMIT_TEST_REMOTE_RAN", ran)
+	t.Setenv(admitLocalLeaseEnv, "")
+	t.Setenv(admitBuilderLimitEnv, "3")
+	f := newAdmitFixture(t)
+	f.inventory(t, "late-evict")
+	start := time.Now()
+	out, log, code := runAdmitCaptured(t, "--wait", "1s", "--timeout", "1m", "--poll", "10ms", "--fallback", "local",
+		"--min-available-gib", "0", "--min-swap-free-gib", "0", "--max-load", "0", "--", "sh", "-c", "echo planted-local")
+	elapsed := time.Since(start)
+	if _, err := os.Stat(ran); err != nil {
+		t.Fatalf("remote step never started: %v (exit %d, elapsed %s, stdout %q, log %q)", err, code, elapsed, out, log)
+	}
+	// The stub sleeps 2s before disconnecting; the loss must happen after --wait (1s) has elapsed.
+	if elapsed < 1900*time.Millisecond {
+		t.Fatalf("remote loss was not delayed past --wait: elapsed %s (exit %d, stdout %q, log %q)", elapsed, code, out, log)
+	}
+	if code != 0 || out != "planted-local\n" || strings.Count(log, "admission fallback: running on local") != 1 ||
+		!strings.Contains(log, "admission fallback: running on local after executor late-evict lost the step mid-run") {
+		t.Fatalf("fallback after a remote step longer than --wait: %d %q %q", code, out, log)
+	}
+	f.assertClean(t)
+}
+
 // needShell skips a test whose step is a POSIX shell command where no sh is on PATH (a Windows
 // runner without Git's usr/bin); the admission logic itself is covered by internal/admission.
 func needShell(t *testing.T) {
@@ -824,7 +857,7 @@ case "$command" in
             headroom) available=20971520; memmax=17179869184; memcur=10737418240 ;;
             unreadable-cgroup) memmax=__UNREADABLE__ ;;
             late-start|lease-eof) available=33554432; cpumax="1200000 100000" ;;
-            evict|term-evict|bad-mem|max-mem|large-mem|missing-mem) cpumax="1200000 100000" ;;
+            evict|term-evict|late-evict|bad-mem|max-mem|large-mem|missing-mem) cpumax="1200000 100000" ;;
             *) exit 99 ;;
         esac
         stub_probe "$load" "$available" "$memmax" "$memcur" "$cpumax" "$stall"
@@ -838,6 +871,7 @@ case "$command" in
             missing-mem) memmax=__UNREADABLE__ ;;
             evict) echo 'fixture mid-run disconnect' >&2; exit 255 ;;
             term-evict) echo 'fixture wrapper sigterm' >&2; exit 143 ;;
+            late-evict) : > "${ADMIT_TEST_REMOTE_RAN:?ADMIT_TEST_REMOTE_RAN missing from fixture command environment}"; sleep 2; echo 'fixture late disconnect' >&2; exit 255 ;;
             late-start) sleep 6 ;;
             lease-eof)
                 trap 'echo "fixture SSH got TERM" >&2; exit 143' TERM

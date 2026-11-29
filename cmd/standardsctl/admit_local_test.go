@@ -178,6 +178,12 @@ func TestLocalBuilderCap_CopiedMarker(t *testing.T) {
 
 // TestLocalBuilderCap_Nested reads the number of leases from inside a nested step at cap one.
 func TestLocalBuilderCap_Nested(t *testing.T) {
+	assertNestedLocalBuilder(t)
+}
+
+// assertNestedLocalBuilder checks the lease count and scope count across an intervening shell.
+func assertNestedLocalBuilder(t *testing.T) {
+	t.Helper()
 	localBuilderFixture(t, "1")
 	// The fixture captured its explicit child environment before this parent-only value.
 	t.Setenv("ADMIT_FIXTURE_PARENT_ONLY", "parent")
@@ -185,10 +191,10 @@ func TestLocalBuilderCap_Nested(t *testing.T) {
 test -n "$PRAETOR_ADMIT_LOCAL_LEASE_PID"
 set -- "$XDG_RUNTIME_DIR"/praetor-admit-leases/local/*.lock
 test "$#" -eq 1 && test -f "$1" && echo nested-one`
-	inner := localBuilderArgs("3s", "sh", "-ec", inspect)
+	inner := localBuilderArgs("3s", "/bin/sh", "-ec", inspect)
 	command := localBuilderCLI(t, inner[1:]) // The outer --local also covers a plain nested admit.
-	// Keep a judge shell between the owner and the nested CLI.
-	script := append([]string{"sh", "-ec", `"$@"; echo judge-done`, "judge"}, command...)
+	// The judge shell stays between the owner and nested CLI and exposes no tools on PATH.
+	script := append([]string{"sh", "-ec", `PATH=/dev/null "$@"; echo judge-done`, "judge"}, command...)
 	out, log, code := runAdmitCaptured(t, localBuilderArgs("2s", script...)...)
 	if code != 0 || !strings.Contains(out, "nested-one") {
 		t.Fatalf("nested admit: exit %d, stdout %q, stderr %q", code, out, log)
