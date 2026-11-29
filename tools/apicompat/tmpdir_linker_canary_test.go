@@ -67,13 +67,13 @@ func parseGoEnvVersion(t *testing.T) (semver.Version, bool) {
 	return semver.Parse(release)
 }
 
-// withoutTempEnv drops TMPDIR, TMP, TEMP and GOTMPDIR from inherited environment entries.
-func withoutTempEnv(env []string) []string {
+// linkerCanaryBaseEnv removes inherited temp and module-cache settings so the test can set its own roots.
+func linkerCanaryBaseEnv(env []string) []string {
 	out := make([]string, 0, len(env))
 	for _, entry := range env {
 		key, _, _ := strings.Cut(entry, "=")
-		switch key {
-		case "TMPDIR", "TMP", "TEMP", "GOTMPDIR":
+		switch strings.ToUpper(key) {
+		case "TMPDIR", "TMP", "TEMP", "GOTMPDIR", "GOMODCACHE":
 			continue
 		default:
 			out = append(out, entry)
@@ -82,29 +82,8 @@ func withoutTempEnv(env []string) []string {
 	return out
 }
 
-// systemTempDir returns os.TempDir() from a child process whose temp variables are unset.
-func systemTempDir(t *testing.T) string {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), goListExportTimeout)
-	defer cancel()
-	dir := t.TempDir()
-	prog := filepath.Join(dir, "tempdir.go")
-	if err := os.WriteFile(prog, []byte("package main\n\nimport (\"fmt\"; \"os\")\n\nfunc main() { fmt.Print(os.TempDir()) }\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cmdCtx, err := util.WithCommandEnvironment(ctx, withoutTempEnv(os.Environ()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	out, err := util.RunCommand(cmdCtx, dir, "go", "run", prog)
-	if err != nil {
-		t.Fatalf("child temp dir probe: %v\n%s", err, out)
-	}
-	return strings.TrimSpace(out)
-}
-
-// writeCgoSystemTempModule writes a one-package module whose cgo LDFLAGS pass -L with linkDir.
-func writeCgoSystemTempModule(t *testing.T, dir, linkDir string) string {
+// writeCgoLinkerCanaryModule writes a one-package module whose cgo LDFLAGS pass -L with linkDir.
+func writeCgoLinkerCanaryModule(t *testing.T, dir, linkDir string) string {
 	t.Helper()
 	modDir := filepath.Join(dir, "mod")
 	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission, go_file-permissions_rule-mkdir -- the fixture module tree needs owner traversal to write sibling go.mod and cgo files.
@@ -114,16 +93,14 @@ func writeCgoSystemTempModule(t *testing.T, dir, linkDir string) string {
 	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/apicompat-tmpdir-canary\n\ngo 1.22\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cgo := fmt.Sprintf("package native\n\n// #cgo LDFLAGS: -L%s\nimport \"C\"\n\nfunc N() int { return 0 }\n", linkDir)
+	cgo := fmt.Sprintf("package native\n\n// #cgo LDFLAGS: -L%q\nimport \"C\"\n\nfunc N() int { return 0 }\n", linkDir)
 	if err := os.WriteFile(filepath.Join(modDir, "native", "lib.go"), []byte(cgo), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return modDir
 }
 
-// plantLinkerTrapArchive drops an invalid _pkg_.a under linkDir so Go 1.27.4's -L scan fails.
-// linkDir is the shared system temp directory, so the trap is removed when the test ends: a
-// leftover file would fail every concurrent build on the host whose cgo passes -L with it.
+// plantLinkerTrapArchive drops an invalid _pkg_.a under the private linkDir so the local -L scan fails.
 func plantLinkerTrapArchive(t *testing.T, linkDir string) {
 	t.Helper()
 	buildDir, err := os.MkdirTemp(linkDir, "go-build")
@@ -163,27 +140,30 @@ func runGoListExport(t *testing.T, moduleDir string, extra []string) (int, strin
 	}
 }
 
-// Positive: with TMPDIR under the module tree, go list -export succeeds even when cgo passes
-// -L with the system temp directory. Negative: with TMPDIR unset, Go 1.27.4 fails with the
-// linker-input message. Boundary: skipped when cgo, a C compiler, or Go 1.27.4 is absent.
+// The same -L directory must be scanned when it is the child's temp root and must not
+// be treated as local when the child's temp root is its sibling.
 func TestGoListExportTmpdirLinkerCanary(t *testing.T) {
 	skipUnlessGo1274LinkerCheck(t)
-	systemTemp := systemTempDir(t)
-	moduleDir := writeCgoSystemTempModule(t, t.TempDir(), systemTemp)
-	plantLinkerTrapArchive(t, systemTemp)
-	isolated := filepath.Join(t.TempDir(), "gotmp")
-	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission, go_file-permissions_rule-mkdir -- go list -export needs a dedicated TMPDIR tree under the fixture.
-	if err := os.MkdirAll(isolated, 0o700); err != nil {
-		t.Fatal(err)
+	linkDir := t.TempDir()
+	otherTemp := t.TempDir()
+	fixtureDir := t.TempDir()
+	moduleDir := writeCgoLinkerCanaryModule(t, fixtureDir, linkDir)
+	plantLinkerTrapArchive(t, linkDir)
+
+	// Keep the rest of the harness environment, but keep both temp roots outside GOMODCACHE.
+	baseEnv := append(linkerCanaryBaseEnv(os.Environ()), "GOMODCACHE="+filepath.Join(fixtureDir, "modcache"))
+	tempEnv := func(dir string) []string {
+		// Windows uses TMP and TEMP rather than TMPDIR.
+		return append(baseEnv, "TMPDIR="+dir, "TMP="+dir, "TEMP="+dir)
 	}
-	if status, out := runGoListExport(t, moduleDir, []string{"TMPDIR=" + isolated}); status != 0 {
-		t.Fatalf("TMPDIR under worktree: status %d, want 0:\n%s", status, out)
-	}
-	status, out := runGoListExport(t, moduleDir, withoutTempEnv(os.Environ()))
+	status, out := runGoListExport(t, moduleDir, tempEnv(linkDir))
 	if status == 0 {
-		t.Fatalf("TMPDIR unset: status 0, want failure with %q:\n%s", linkerInputFragment, out)
+		t.Fatalf("TMPDIR=linkDir: status 0, want failure with %q:\n%s", linkerInputFragment, out)
 	}
 	if !strings.Contains(out, linkerInputFragment) {
-		t.Fatalf("TMPDIR unset: output lacks %q:\n%s", linkerInputFragment, out)
+		t.Fatalf("TMPDIR=linkDir: output lacks %q:\n%s", linkerInputFragment, out)
+	}
+	if status, out := runGoListExport(t, moduleDir, tempEnv(otherTemp)); status != 0 {
+		t.Fatalf("TMPDIR=otherTemp: status %d, want 0:\n%s", status, out)
 	}
 }
