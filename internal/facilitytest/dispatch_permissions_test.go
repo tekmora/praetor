@@ -19,8 +19,11 @@ import (
 func TestRunnerOutputPermissionsAndCollision(t *testing.T) {
 	root := t.TempDir()
 	output := filepath.Join(root, "output")
+	// With a PATHEXT extension, Windows skips the lookup and the failure surfaces
+	// as a not-exist OS error; an extensionless path yields exec.ErrNotFound.
+	runner := filepath.Join(root, "missing-runner.exe")
 	run := func() error {
-		return runDispatchRunner(t.Context(), filepath.Join(root, "missing-runner"), "", root, output, io.Discard, io.Discard)
+		return runDispatchRunner(t.Context(), runner, "", root, output, io.Discard, io.Discard)
 	}
 	if err := run(); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("missing runner: %v", err)
