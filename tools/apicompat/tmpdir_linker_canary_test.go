@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -69,17 +70,14 @@ func parseGoEnvVersion(t *testing.T) (semver.Version, bool) {
 
 // linkerCanaryBaseEnv removes inherited temp and module-cache settings so the test can set its own roots.
 func linkerCanaryBaseEnv(env []string) []string {
-	out := make([]string, 0, len(env))
-	for _, entry := range env {
-		key, _, _ := strings.Cut(entry, "=")
-		switch strings.ToUpper(key) {
+	return util.FilterEnvironment(env, func(name string) bool {
+		switch strings.ToUpper(name) {
 		case "TMPDIR", "TMP", "TEMP", "GOTMPDIR", "GOMODCACHE":
-			continue
+			return true
 		default:
-			out = append(out, entry)
+			return false
 		}
-	}
-	return out
+	})
 }
 
 // writeCgoLinkerCanaryModule writes a one-package module whose cgo LDFLAGS pass -L with linkDir.
@@ -154,7 +152,7 @@ func TestGoListExportTmpdirLinkerCanary(t *testing.T) {
 	baseEnv := append(linkerCanaryBaseEnv(os.Environ()), "GOMODCACHE="+filepath.Join(fixtureDir, "modcache"))
 	tempEnv := func(dir string) []string {
 		// Windows uses TMP and TEMP rather than TMPDIR.
-		return append(baseEnv, "TMPDIR="+dir, "TMP="+dir, "TEMP="+dir)
+		return slices.Concat(baseEnv, []string{"TMPDIR=" + dir, "TMP=" + dir, "TEMP=" + dir})
 	}
 	status, out := runGoListExport(t, moduleDir, tempEnv(linkDir))
 	if status == 0 {

@@ -67,9 +67,10 @@ const (
 // the compare step sets GOTOOLCHAIN: auto in its environment so a module go or toolchain
 // directive selects the toolchain (#1037). It also sets TMPDIR to the runner temp directory
 // so Go 1.27.4's local -L check does not treat the job's own go-build archives as linker
-// inputs when a module cgo passes -L with the system temp directory (#1907). This fixes root modules and patch-level nested
-// modules requiring a newer toolchain; a nested module whose go language version is newer than
-// the checker toolchain is not covered (docs/guides/api-compatibility.md).
+// inputs when a module cgo passes -L with the system temp directory (#1907). This fixes root
+// modules and patch-level nested modules requiring a newer toolchain; a nested module whose go
+// language version is newer than the checker toolchain is not covered
+// (docs/guides/api-compatibility.md).
 // The job keeps module and build caches of its own, keyed by its job name, instead of
 // setup-go's shared one (internal/forge/go_cache_checks.go).
 //
