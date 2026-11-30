@@ -257,7 +257,7 @@ func (e Executor) sshArgs(command string) ([]string, error) {
 		"-oServerAliveInterval=5", "-oServerAliveCountMax=2", "-oStdinNull=no", "-oEscapeChar=none",
 		"-oPermitLocalCommand=no", "-oForkAfterAuthentication=no"}
 	if pinned != "" {
-		args = append(args, `-oUserKnownHostsFile="`+pinned+`"`, "-oGlobalKnownHostsFile=/dev/null", "-oKnownHostsCommand=none")
+		args = append(args, "-oUserKnownHostsFile="+sshConfigValue(pinned), "-oGlobalKnownHostsFile=/dev/null", "-oKnownHostsCommand=none")
 	}
 	if e.SSHPort > 0 {
 		args = append(args, "-p", strconv.Itoa(e.SSHPort))

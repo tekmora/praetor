@@ -158,6 +158,20 @@ func TestKnownHosts_PortForms(t *testing.T) {
 	if _, err := e.sshArgs("true"); err == nil || !strings.Contains(err.Error(), "double quote") {
 		t.Fatalf("quoted runtime path must be refused, got %v", err)
 	}
+	percent := filepath.Join(t.TempDir(), "praetor-%h")
+	t.Setenv("XDG_RUNTIME_DIR", percent)
+	args, err = e.sshArgs("true")
+	if err != nil || !slices.Contains(args, "-oUserKnownHostsFile="+`"`+strings.ReplaceAll(pinnedFileArg(args), "%", "%%")+`"`) ||
+		!strings.Contains(pinnedFileArg(args), "praetor-%h") {
+		t.Fatalf("a %% in the runtime path must reach ssh doubled, so ssh reads it verbatim: %v %v", args, err)
+	}
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), "${HOME}"))
+	if _, err := e.sshArgs("true"); err == nil || !strings.Contains(err.Error(), "environment variable") {
+		t.Fatalf("a ${ in the runtime path must be refused, got %v", err)
+	}
+	if sshPathProblem("relative/known_hosts") == "" {
+		t.Errorf("a relative path must be refused (ssh expands a leading ~)")
+	}
 }
 
 // skipWithoutUnixRuntime skips the pinned-file half of a test where remote executors refuse (remote_lease_other.go):
@@ -173,7 +187,7 @@ func skipWithoutUnixRuntime(t *testing.T) {
 func pinnedFileArg(args []string) string {
 	for _, arg := range args {
 		if value, ok := strings.CutPrefix(arg, "-oUserKnownHostsFile="); ok {
-			return strings.Trim(value, `"`)
+			return strings.ReplaceAll(strings.Trim(value, `"`), "%%", "%")
 		}
 	}
 	return ""

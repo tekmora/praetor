@@ -195,6 +195,27 @@ func validKnownHosts(lines, host string, port int) bool {
 	return len(entries) <= maxKnownHostsLines
 }
 
+// sshPathProblem names why ssh could not read path verbatim as one UserKnownHostsFile value, "" when it can: OpenSSH
+// expands ${VAR} and a leading ~ even in a quoted value (OpenSSH 10.6p2, ssh -G), has no escape for ${, and a double
+// quote would end the quoted value. A % is escaped instead (sshConfigValue).
+func sshPathProblem(path string) string {
+	switch {
+	case !filepath.IsAbs(path):
+		return "is not absolute"
+	case strings.ContainsRune(path, '"'):
+		return "holds a double quote ssh cannot quote"
+	case strings.Contains(path, "${"):
+		return "holds ${, which ssh expands as an environment variable"
+	}
+	return ""
+}
+
+// sshConfigValue quotes path as one ssh -o value with each % doubled, so ssh reads it verbatim: OpenSSH expands %h
+// and the other tokens even inside quotes.
+func sshConfigValue(path string) string {
+	return `"` + strings.ReplaceAll(path, "%", "%%") + `"`
+}
+
 // effectiveSSHPort is the port ssh connects to: 22 when none is declared.
 func effectiveSSHPort(port int) int {
 	if port == 0 {
@@ -238,8 +259,8 @@ func (e Executor) pinnedKnownHosts() (string, error) {
 		return "", err
 	}
 	file := filepath.Join(dir, "known_hosts")
-	if strings.ContainsRune(file, '"') {
-		return "", fmt.Errorf("executor %s: known_hosts path %q holds a double quote ssh cannot quote", e.Name, file)
+	if problem := sshPathProblem(file); problem != "" {
+		return "", fmt.Errorf("executor %s: known_hosts path %q %s", e.Name, file, problem)
 	}
 	if err := util.WriteFileAtomic(file, []byte(e.pinnedLines()), 0o600); err != nil {
 		return "", fmt.Errorf("executor %s: pin known_hosts: %w", e.Name, err)
