@@ -8,7 +8,9 @@ the operator procedure is tools/figures/third_party/interfig/VENDOR.md.
   vendor.json hashes, the include list covers every file, the LICENSE hash is the recorded one,
   and the REUSE.toml MIT override is the last annotation covering every vendored file.
 - `check` is online: it compares the newest upstream commit touching hindsight-interfig/ with
-  `path_commit` and exits EXIT_DRIFT on drift, 1 on any other failure.
+  `path_commit` and exits EXIT_DRIFT on drift, 1 on any other failure. When that newest commit is the
+  recorded `retired_at` (the upstream commit that removed the directory), it prints the retirement and
+  exits 0: the vendored copy is a frozen fork from then on.
 - `update --commit <sha>` fetches the include list at <sha>, fails closed on a LICENSE change,
   an unlisted upstream file or an incompatible React peer range, swaps upstream/ and
   vendor.json in with a rollback on error, then runs the upstream tests, rebuilds the figures and
@@ -267,8 +269,17 @@ def compare_url(pinned: str, sha: str) -> str:
 
 
 def check(fetcher: Fetcher) -> None:
-    pinned = load_vendor()["path_commit"]
+    """Report drift of the newest upstream commit under the path from path_commit; the recorded retired_at
+    commit, which removed the path upstream, is reported as a retirement and is no drift."""
+    vendor = load_vendor()
+    pinned = vendor["path_commit"]
     latest = latest_path_commit(fetcher)
+    if latest != pinned and latest == vendor.get("retired_at"):
+        print(
+            f"Upstream retired: {UPSTREAM_PATH}/ was removed upstream at {latest}; the vendored copy stays "
+            f"frozen at {pinned} (see tools/figures/third_party/interfig/VENDOR.md)"
+        )
+        return
     if latest != pinned:
         raise DriftError(
             f"Drift detected: {UPSTREAM_PATH}/ moved from {pinned} to {latest}\n"
@@ -478,11 +489,13 @@ def stage_files(files: dict[str, bytes]) -> Path:
 
 
 def updated_vendor(vendor: dict, files: dict[str, bytes], sha: str) -> dict:
+    """The vendor document after vendoring sha: new pins, fetch date and file hashes, and no retired_at."""
     result = dict(vendor)
     result["commit"] = sha
     result["path_commit"] = sha
     result["fetched"] = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     result["files"] = {rel: sha256_bytes(files[rel]) for rel in sorted(files)}
+    result.pop("retired_at", None)  # an update means upstream carries the directory again
     return result
 
 
