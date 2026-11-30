@@ -163,8 +163,24 @@ func TestGate_ExceptionsLifecycle_3D(t *testing.T) {
 		}
 	})
 
-	// Order engine-secrets-category-prefix-shared-20261130: praetorctl audit accepts a category named only by the
-	// reason prefix, so the emitted gate must accept the same entry and refuse the same unknown prefix.
+	t.Run("stale entry fails", func(t *testing.T) {
+		entries := []rules.Entry{
+			{Path: "other.py", RuleID: "generic-api-key", Expires: lifecycleDate(5), Category: "C", Entered: lifecycleDate(0), Reason: "stale waiver for other file"},
+		}
+		out, exitCode := runGateLifecycleCase(t, entries)
+		if exitCode != 3 {
+			t.Fatalf("expected exit code 3 for stale entry, got %d: %s", exitCode, out)
+		}
+	})
+}
+
+// TestGate_ExceptionsReasonPrefix_3D proves the emitted gate reads a category named only by the reason prefix as
+// praetorctl audit does, and refuses an unknown prefix as uncategorized (order engine-secrets-category-prefix-shared-20261130).
+func TestGate_ExceptionsReasonPrefix_3D(t *testing.T) {
+	if _, err := exec.LookPath("gitleaks"); err != nil {
+		t.Skip("gitleaks not installed on PATH")
+	}
+
 	t.Run("reason-prefix category excuses its finding", func(t *testing.T) {
 		entries := []rules.Entry{
 			{Path: "creds.py", RuleID: "generic-api-key", Expires: lifecycleDate(5), Entered: lifecycleDate(0), Reason: "category C: prefix-only test waiver"},
@@ -185,15 +201,6 @@ func TestGate_ExceptionsLifecycle_3D(t *testing.T) {
 		}
 	})
 
-	t.Run("stale entry fails", func(t *testing.T) {
-		entries := []rules.Entry{
-			{Path: "other.py", RuleID: "generic-api-key", Expires: lifecycleDate(5), Category: "C", Entered: lifecycleDate(0), Reason: "stale waiver for other file"},
-		}
-		out, exitCode := runGateLifecycleCase(t, entries)
-		if exitCode != 3 {
-			t.Fatalf("expected exit code 3 for stale entry, got %d: %s", exitCode, out)
-		}
-	})
 }
 
 func TestGate_RefScoping_3D(t *testing.T) {
