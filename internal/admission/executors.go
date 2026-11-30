@@ -132,6 +132,14 @@ func decodeExecutors(raw []byte) ([]Executor, error) {
 
 // validate checks that the executor attributes conform to name, network, path, core, memory, and class constraints.
 func (e Executor) validate() error {
+	if err := e.validateDestination(); err != nil {
+		return err
+	}
+	return e.validateResources()
+}
+
+// validateDestination checks the name and the SSH destination: host, user, port and the pinned known_hosts line.
+func (e Executor) validateDestination() error {
 	switch {
 	case !validExecutorName(e.Name):
 		return fmt.Errorf("invalid or reserved executor name %q", e.Name)
@@ -141,6 +149,13 @@ func (e Executor) validate() error {
 		return fmt.Errorf("ssh port must be 1 to %d", maxSSHPort)
 	case !validKnownHosts(e.KnownHosts, e.SSHHost, e.SSHPort):
 		return fmt.Errorf("known_hosts line does not name host %q", e.SSHHost)
+	}
+	return nil
+}
+
+// validateResources checks the workspace, cores, memory and class of the executor.
+func (e Executor) validateResources() error {
+	switch {
 	case !validWorkspaceRoot(e.WorkspaceRoot):
 		return fmt.Errorf("workspace_root must be a clean absolute Linux directory below /")
 	case e.Cores != nil && (*e.Cores < 1 || *e.Cores > maxExecutorCores):

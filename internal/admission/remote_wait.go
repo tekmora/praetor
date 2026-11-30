@@ -214,9 +214,16 @@ func probeExecutor(ctx context.Context, e Executor) executorReading {
 	if err != nil {
 		return executorReading{err: err}
 	}
-	if bytes.Contains(sections[2], []byte("__MISSING__")) || bytes.Contains(sections[3], []byte("__MISSING__")) ||
-		bytes.Contains(sections[4], []byte("__MISSING__")) || bytes.Contains(sections[5], []byte("__MISSING__")) {
-		return executorReading{err: fmt.Errorf("executor %s: pod cgroup counters unreadable", e.Name)}
+	return readingFromSections(e, sections)
+}
+
+// readingFromSections turns the probe sections (load, meminfo, memory.max, memory.current, cpu.max, cpu.pressure)
+// into one executor reading; an unreadable cgroup counter fails closed by name.
+func readingFromSections(e Executor, sections [][]byte) executorReading {
+	for _, section := range sections[2:6] {
+		if bytes.Contains(section, []byte("__MISSING__")) {
+			return executorReading{err: fmt.Errorf("executor %s: pod cgroup counters unreadable", e.Name)}
+		}
 	}
 	stall, err := parseCPUPressureSome(sections[5])
 	if err != nil {

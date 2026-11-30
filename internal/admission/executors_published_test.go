@@ -44,12 +44,17 @@ func TestReadExecutors_PublishedList(t *testing.T) {
 	if err != nil {
 		t.Fatalf("published list: %v", err)
 	}
-	first := executors[0]
-	if len(executors) != 2 || first.Name != "build-executor-0" || first.SSHHost != "192.0.2.20" || first.SSHPort != 22 ||
-		first.SSHUser != "runner" || first.WorkspaceRoot != "/workspace" || first.MemoryGiB != 24 ||
-		!strings.HasPrefix(first.KnownHosts, "192.0.2.20 ssh-ed25519 ") {
+	want := Executor{Name: "build-executor-0", SSHHost: "192.0.2.20", SSHPort: 22, SSHUser: "runner",
+		WorkspaceRoot: "/workspace", MemoryGiB: 24, Class: "cpu-offload", KnownHosts: executors[0].KnownHosts}
+	got := executors[0]
+	got.Cores = nil
+	if len(executors) != 2 || got != want || !strings.HasPrefix(got.KnownHosts, "192.0.2.20 ssh-ed25519 ") {
 		t.Fatalf("published list mapped wrongly: %+v", executors)
 	}
+}
+
+// TestReadExecutors_PublishedRefusals proves the refused variants of the published document and its boundaries.
+func TestReadExecutors_PublishedRefusals(t *testing.T) {
 	for _, tc := range []struct{ name, old, replacement, want string }{
 		{"renamed field (contract)", `"workspaceRoot"`, `"workspace"`, "workspace"},
 		{"schema version 2", `"schemaVersion": 1`, `"schemaVersion": 2`, "schemaVersion 2 unsupported"},
@@ -64,6 +69,10 @@ func TestReadExecutors_PublishedList(t *testing.T) {
 	if got, err := ReadExecutors(writeVariant(t, `"port": 22,`, `"port": 65535,`)); err != nil || got[0].SSHPort != 65535 {
 		t.Errorf("port 65535 (boundary): %v %+v", err, got)
 	}
+}
+
+// TestReadExecutors_LegacyArrayStillLoads proves the bare array form keeps loading, without a port or pinned line.
+func TestReadExecutors_LegacyArrayStillLoads(t *testing.T) {
 	legacy := filepath.Join(t.TempDir(), "legacy.json")
 	body := `[{"name":"old-0","ssh_host":"192.0.2.30","ssh_user":"runner","workspace_root":"/workspace","memory_gib":8,"class":"cpu-offload"}]`
 	if err := os.WriteFile(legacy, []byte(body), 0o600); err != nil {
@@ -103,12 +112,7 @@ func TestSSHArgs_PinsKnownHosts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sshArgs: %v", err)
 	}
-	var pinned string
-	for _, arg := range args {
-		if value, ok := strings.CutPrefix(arg, "-oUserKnownHostsFile="); ok {
-			pinned = value
-		}
-	}
+	pinned := pinnedFileArg(args)
 	raw, err := os.ReadFile(pinned)
 	if err != nil || strings.TrimSpace(string(raw)) != line {
 		t.Fatalf("pinned file %q holds %q (%v)", pinned, raw, err)
@@ -121,6 +125,22 @@ func TestSSHArgs_PinsKnownHosts(t *testing.T) {
 		!slices.Contains(args, "-oStrictHostKeyChecking=yes") {
 		t.Fatalf("ssh arguments: %v", args)
 	}
+}
+
+// pinnedFileArg returns the file named by -oUserKnownHostsFile= in args, "" when none.
+func pinnedFileArg(args []string) string {
+	for _, arg := range args {
+		if value, ok := strings.CutPrefix(arg, "-oUserKnownHostsFile="); ok {
+			return value
+		}
+	}
+	return ""
+}
+
+// TestSSHArgs_LegacyExecutorPinsNothing proves an executor without a known_hosts line keeps the user's known_hosts
+// files and the default port.
+func TestSSHArgs_LegacyExecutorPinsNothing(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	plain, err := Executor{Name: "old-0", SSHHost: "192.0.2.30", SSHUser: "runner"}.sshArgs("true")
 	if err != nil || slices.ContainsFunc(plain, func(a string) bool { return strings.Contains(a, "KnownHostsFile") || a == "-p" }) {
 		t.Fatalf("legacy executor arguments: %v %v", plain, err)
