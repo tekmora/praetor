@@ -267,6 +267,32 @@ class TestCheck(TreeCase):
         self.assertIn("503", errout.getvalue())
         self.assertNotIn("Drift", errout.getvalue())
 
+    def test_retired_upstream_is_frozen_not_drift(self):
+        """A newest commit equal to retired_at exits 0 with the retirement notice."""
+        self.vendor["retired_at"] = "def"
+        self.write_vendor()
+        fetcher = DummyFetcher({COMMITS_URL: (commit_list("def"), 200)})
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(sync_interfig.main(["check"], fetcher), 0)
+        self.assertIn(f"Upstream retired: hindsight-interfig/ was removed upstream at def; "
+                      f"the vendored copy stays frozen at {PIN}", out.getvalue())
+
+    def test_commit_after_retirement_is_drift(self):
+        """A commit after the retirement is drift again and names its update command."""
+        self.vendor["retired_at"] = "def"
+        self.write_vendor()
+        fetcher = DummyFetcher({COMMITS_URL: (commit_list("fed"), 200)})
+        with self.assertRaises(sync_interfig.DriftError) as cm:
+            sync_interfig.check(fetcher)
+        self.assertIn("python3 scripts/sync_interfig.py update --commit fed", str(cm.exception))
+
+    def test_update_clears_retired_at(self):
+        """Vendoring a new commit drops retired_at."""
+        vendor = dict(self.vendor, retired_at="def")
+        updated = sync_interfig.updated_vendor(vendor, {"package.json": b"{}"}, "abc")
+        self.assertNotIn("retired_at", updated)
+        self.assertEqual(updated["path_commit"], "abc")
+
     def test_update_without_commit(self):
         with contextlib.redirect_stderr(io.StringIO()) as errout:
             self.assertEqual(sync_interfig.main(["update"], DummyFetcher()), 1)

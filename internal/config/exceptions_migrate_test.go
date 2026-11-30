@@ -28,26 +28,51 @@ func migrationManifest(t *testing.T, entries string) string {
 
 // TestExceptionMigrationDecodesLegacyValuesWithoutPolicyValidation pins decoding of legacy exceptions without failing policy validation.
 func TestExceptionMigrationDecodesLegacyValuesWithoutPolicyValidation(t *testing.T) {
-	today := ExceptionDay(time.Now())
-	for _, days := range []int{0, 91, 121} {
-		path := migrationManifest(t, legacyMigrationEntry(days, "legacy migration", today))
-		before, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := DecodeManifest(before); err != nil {
-			t.Fatalf("structural decoder refused legacy values: %v", err)
-		}
-		if _, err := ParseManifest(path, before); (err != nil) != (days > 90) {
-			t.Fatalf("unexpected legacy policy validation for %d days: %v", days, err)
-		}
-		_, proposals, err := PlanExceptionMigration(t.Context(), path, today)
-		if err != nil || len(proposals) != 1 {
-			t.Fatalf("legacy values never reached planning: proposals=%+v err=%v", proposals, err)
-		}
-		if (proposals[0].Unresolved != "") != (days > 120) {
-			t.Fatalf("wrong legacy outcome: %+v", proposals[0])
-		}
+	// Fixed days and the injected clock make this independent of the wall clock.
+	// UncategorizedGraceUntil is 2026-11-28: the 91/121-day cases stay before it so
+	// they reach the 90-day cap, and the two grace cases sit on and just after it.
+	for _, tc := range []struct {
+		name    string
+		today   time.Time
+		days    int
+		wantErr string
+	}{
+		{"0 days", time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC), 0, ""},
+		{"91 days", time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC), 91, "more than 90 days"},
+		{"121 days", time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC), 121, "more than 90 days"},
+		{"expires on grace date", time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC), 0, ""},
+		{"expires after grace date", time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC), 0, "category is required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			today := tc.today
+			path := migrationManifest(t, legacyMigrationEntry(tc.days, "legacy migration", today))
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			manifest, err := DecodeManifest(before)
+			if err != nil {
+				t.Fatalf("structural decoder refused legacy values: %v", err)
+			}
+			err = ValidateExceptions(manifest.Exceptions, today)
+			assertLegacyPolicyOutcome(t, tc.days, tc.wantErr, err)
+			_, proposals, err := PlanExceptionMigration(t.Context(), path, today)
+			if err != nil || len(proposals) != 1 {
+				t.Fatalf("legacy values never reached planning: proposals=%+v err=%v", proposals, err)
+			}
+			if (proposals[0].Unresolved != "") != (tc.days > 120) {
+				t.Fatalf("wrong legacy outcome: %+v", proposals[0])
+			}
+		})
+	}
+}
+
+// assertLegacyPolicyOutcome checks that ValidateExceptions accepted a legacy migration entry when wantErr is empty,
+// or rejected it with an error containing wantErr, so the legacy-day table test stays flat.
+func assertLegacyPolicyOutcome(t *testing.T, days int, wantErr string, err error) {
+	t.Helper()
+	if (wantErr == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), wantErr)) {
+		t.Fatalf("unexpected legacy policy validation for %d days: want %q, got %v", days, wantErr, err)
 	}
 }
 
@@ -55,6 +80,33 @@ func TestExceptionMigrationDecodesLegacyValuesWithoutPolicyValidation(t *testing
 func legacyMigrationEntry(days int, reason string, today time.Time) string {
 	return fmt.Sprintf("  - rule: declared-linters # entry comment\n    tool: semgrep\n    reason: %s\n    expires: %s # expiry comment\n",
 		util.YAMLScalar(reason), today.AddDate(0, 0, days).Format(ExceptionDateLayout))
+}
+
+// TestParseManifestValidatesExceptions keeps exception policy on the ParseManifest path, which validates against the
+// wall clock: the entered date fixes the expiry base, so the outcome never depends on the day the test runs.
+func TestParseManifestValidatesExceptions(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		expires string
+		wantErr string
+	}{
+		{"inside category C", "2026-07-05", ""},
+		{"on the category C bound", "2026-07-11", ""},
+		{"past the category C bound", "2026-07-12", "category C requires expires on or before 2026-07-11"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := migrationManifest(t, "  - rule: declared-linters\n    tool: semgrep\n    reason: parser path\n"+
+				"    category: C\n    entered: 2026-07-01\n    expires: "+tc.expires+"\n")
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = ParseManifest(path, data)
+			if (tc.wantErr == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("ParseManifest exception validation: want %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
 }
 
 // TestExceptionMigrationCategoryBoundaries pins category assignment boundaries across varied exception durations.
