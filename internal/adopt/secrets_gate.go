@@ -190,7 +190,7 @@ func makeSecretsEntries(raw []config.Exception) []rules.Entry {
 			Fingerprint: raw[i].Fingerprint,
 			Reason:      raw[i].Reason,
 			Expires:     raw[i].Expires,
-			Category:    raw[i].Category,
+			Category:    rules.ResolveCategory(raw[i].Category, raw[i].Reason),
 			Entered:     raw[i].Entered,
 		})
 	}

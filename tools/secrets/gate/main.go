@@ -97,7 +97,7 @@ func loadEnvironmentExceptions(today time.Time) ([]Entry, error) {
 		if prob := ValidateHISS12Target(e.Path, e.RuleID, e.Fingerprint, ""); prob != "" {
 			return nil, fmt.Errorf("entry[%d]: %s", i, prob)
 		}
-		if prob := CategoryExpiryProblem(e.Category, e.Entered, e.Expires, today); prob != "" {
+		if prob := CategoryExpiryProblem(ResolveCategory(e.Category, e.Reason), e.Entered, e.Expires, today); prob != "" {
 			return nil, fmt.Errorf("entry[%d]: %s", i, prob)
 		}
 	}

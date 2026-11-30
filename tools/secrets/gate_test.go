@@ -163,6 +163,28 @@ func TestGate_ExceptionsLifecycle_3D(t *testing.T) {
 		}
 	})
 
+	// Order engine-secrets-category-prefix-shared-20261130: praetorctl audit accepts a category named only by the
+	// reason prefix, so the emitted gate must accept the same entry and refuse the same unknown prefix.
+	t.Run("reason-prefix category excuses its finding", func(t *testing.T) {
+		entries := []rules.Entry{
+			{Path: "creds.py", RuleID: "generic-api-key", Expires: lifecycleDate(5), Entered: lifecycleDate(0), Reason: "category C: prefix-only test waiver"},
+		}
+		out, exitCode := runGateLifecycleCase(t, entries)
+		if exitCode != 0 {
+			t.Fatalf("expected exit code 0 for a reason-prefix category, got %d: %s", exitCode, out)
+		}
+	})
+
+	t.Run("unknown reason-prefix category is refused", func(t *testing.T) {
+		entries := []rules.Entry{
+			{Path: "creds.py", RuleID: "generic-api-key", Expires: lifecycleDate(5), Entered: lifecycleDate(0), Reason: "category E: unknown test waiver"},
+		}
+		out, exitCode := runGateLifecycleCase(t, entries)
+		if exitCode == 0 || !strings.Contains(out, "category is required") {
+			t.Fatalf("expected the unknown prefix refused as uncategorized, got %d: %s", exitCode, out)
+		}
+	})
+
 	t.Run("stale entry fails", func(t *testing.T) {
 		entries := []rules.Entry{
 			{Path: "other.py", RuleID: "generic-api-key", Expires: lifecycleDate(5), Category: "C", Entered: lifecycleDate(0), Reason: "stale waiver for other file"},
