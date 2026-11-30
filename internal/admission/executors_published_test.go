@@ -7,6 +7,7 @@ package admission
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -106,6 +107,7 @@ func TestReadExecutors_PublishedContract(t *testing.T) {
 // TestSSHArgs_PinsKnownHosts proves the declared known_hosts line is written to a private file that ssh is told to
 // use instead of the user's known_hosts files, with the declared port; without a line nothing is pinned.
 func TestSSHArgs_PinsKnownHosts(t *testing.T) {
+	skipWithoutUnixRuntime(t)
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	line := "192.0.2.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture build-executor-host"
 	e := Executor{Name: "build-executor-0", SSHHost: "192.0.2.20", SSHPort: 2222, SSHUser: "runner", KnownHosts: line}
@@ -144,6 +146,7 @@ func TestKnownHosts_PortForms(t *testing.T) {
 	if got := strings.TrimSpace(e.pinnedLines()); got != "192.0.2.20"+key {
 		t.Errorf("port 22 pin written as %q, want the bare host", got)
 	}
+	skipWithoutUnixRuntime(t)
 	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), "with space"))
 	args, err := e.sshArgs("true")
 	if err != nil || !slices.ContainsFunc(args, func(a string) bool {
@@ -154,6 +157,15 @@ func TestKnownHosts_PortForms(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), `with"quote`))
 	if _, err := e.sshArgs("true"); err == nil || !strings.Contains(err.Error(), "double quote") {
 		t.Fatalf("quoted runtime path must be refused, got %v", err)
+	}
+}
+
+// skipWithoutUnixRuntime skips the pinned-file half of a test where remote executors refuse (remote_lease_other.go):
+// the private runtime directory that holds the pinned file is Unix only; TestSSHArgs_PinRefusedWithoutUnix covers that.
+func skipWithoutUnixRuntime(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" || runtime.GOOS == "plan9" || runtime.GOOS == "js" || runtime.GOOS == "wasip1" {
+		t.Skip("remote executors and their pinned host keys require a Unix runtime directory")
 	}
 }
 
