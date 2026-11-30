@@ -78,6 +78,8 @@ func runGate(args []string, stdout, stderr io.Writer) int {
 	return reportGateResult(result, stdout, stderr)
 }
 
+// loadEnvironmentExceptions reads SECRETS_EXCEPTIONS and refuses any entry with an invalid target or with an expiry
+// its category (the field, or a reason prefix through ResolveCategory) does not allow on today.
 func loadEnvironmentExceptions(today time.Time) ([]Entry, error) {
 	raw := os.Getenv("SECRETS_EXCEPTIONS")
 	if strings.TrimSpace(raw) == "" {
