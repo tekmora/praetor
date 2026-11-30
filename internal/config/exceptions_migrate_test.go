@@ -82,6 +82,33 @@ func legacyMigrationEntry(days int, reason string, today time.Time) string {
 		util.YAMLScalar(reason), today.AddDate(0, 0, days).Format(ExceptionDateLayout))
 }
 
+// TestParseManifestValidatesExceptions keeps exception policy on the ParseManifest path, which validates against the
+// wall clock: the entered date fixes the expiry base, so the outcome never depends on the day the test runs.
+func TestParseManifestValidatesExceptions(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		expires string
+		wantErr string
+	}{
+		{"inside category C", "2026-07-05", ""},
+		{"on the category C bound", "2026-07-11", ""},
+		{"past the category C bound", "2026-07-12", "category C requires expires on or before 2026-07-11"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := migrationManifest(t, "  - rule: declared-linters\n    tool: semgrep\n    reason: parser path\n"+
+				"    category: C\n    entered: 2026-07-01\n    expires: "+tc.expires+"\n")
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = ParseManifest(path, data)
+			if (tc.wantErr == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("ParseManifest exception validation: want %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
 // TestExceptionMigrationCategoryBoundaries pins category assignment boundaries across varied exception durations.
 func TestExceptionMigrationCategoryBoundaries(t *testing.T) {
 	today := ExceptionDay(time.Now())
