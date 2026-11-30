@@ -131,9 +131,8 @@ func TestSSHArgs_PinsKnownHosts(t *testing.T) {
 	}
 }
 
-// TestKnownHosts_PortForms proves the bracketed pin uses the declared port (22 only when none is declared), a port-22
-// pin is written as the bare host ssh looks up, a runtime path with a space is passed as one quoted ssh value, and a
-// path with a double quote is refused.
+// TestKnownHosts_PortForms proves the bracketed pin uses the declared port (22 only when none is declared) and a
+// port-22 pin is written as the bare host ssh looks up.
 func TestKnownHosts_PortForms(t *testing.T) {
 	key := " ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture"
 	if !validKnownHosts("[192.0.2.20]:21"+key, "192.0.2.20", 21) || validKnownHosts("[192.0.2.20]:22"+key, "192.0.2.20", 21) {
@@ -146,17 +145,20 @@ func TestKnownHosts_PortForms(t *testing.T) {
 	if got := strings.TrimSpace(e.pinnedLines()); got != "192.0.2.20"+key {
 		t.Errorf("port 22 pin written as %q, want the bare host", got)
 	}
+}
+
+// TestSSHArgs_PinnedPathReadVerbatim proves the pinned path reaches ssh as one value ssh reads verbatim: a space is
+// quoted and a % is doubled.
+func TestSSHArgs_PinnedPathReadVerbatim(t *testing.T) {
 	skipWithoutUnixRuntime(t)
+	e := Executor{Name: "build-executor-0", SSHHost: "192.0.2.20", SSHPort: 22, SSHUser: "runner",
+		KnownHosts: "192.0.2.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture"}
 	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), "with space"))
 	args, err := e.sshArgs("true")
 	if err != nil || !slices.ContainsFunc(args, func(a string) bool {
 		return strings.HasPrefix(a, `-oUserKnownHostsFile="`) && strings.HasSuffix(a, `"`)
 	}) {
 		t.Fatalf("spaced runtime path: %v %v", args, err)
-	}
-	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), `with"quote`))
-	if _, err := e.sshArgs("true"); err == nil || !strings.Contains(err.Error(), "double quote") {
-		t.Fatalf("quoted runtime path must be refused, got %v", err)
 	}
 	percent := filepath.Join(t.TempDir(), "praetor-%h")
 	t.Setenv("XDG_RUNTIME_DIR", percent)
@@ -165,9 +167,19 @@ func TestKnownHosts_PortForms(t *testing.T) {
 		!strings.Contains(pinnedFileArg(args), "praetor-%h") {
 		t.Fatalf("a %% in the runtime path must reach ssh doubled, so ssh reads it verbatim: %v %v", args, err)
 	}
-	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), "${HOME}"))
-	if _, err := e.sshArgs("true"); err == nil || !strings.Contains(err.Error(), "environment variable") {
-		t.Fatalf("a ${ in the runtime path must be refused, got %v", err)
+}
+
+// TestSSHArgs_PinnedPathRefusals proves a runtime path ssh would not read verbatim is refused before anything is
+// written: a double quote ends the quoted value, ssh expands ${ without an escape, and a leading ~ on a relative path.
+func TestSSHArgs_PinnedPathRefusals(t *testing.T) {
+	skipWithoutUnixRuntime(t)
+	e := Executor{Name: "build-executor-0", SSHHost: "192.0.2.20", SSHPort: 22, SSHUser: "runner",
+		KnownHosts: "192.0.2.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture"}
+	for _, tc := range []struct{ dir, want string }{{`with"quote`, "double quote"}, {"${HOME}", "environment variable"}} {
+		t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), tc.dir))
+		if _, err := e.sshArgs("true"); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("runtime path holding %q must be refused with %q, got %v", tc.dir, tc.want, err)
+		}
 	}
 	if sshPathProblem("relative/known_hosts") == "" {
 		t.Errorf("a relative path must be refused (ssh expands a leading ~)")
