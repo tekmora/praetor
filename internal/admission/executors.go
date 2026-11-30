@@ -153,8 +153,9 @@ func (e Executor) validate() error {
 	return nil
 }
 
-// validKnownHosts reports whether every non-empty known_hosts line has a host field naming host (or [host]:port),
-// a key type and a key; an empty value means nothing is pinned.
+// validKnownHosts reports whether every non-empty known_hosts line has a host field that is exactly host (or
+// [host]:port), a key type and a key: a host list or marker would extend the pinned key's trust beyond the executor.
+// An empty value means nothing is pinned.
 func validKnownHosts(lines, host string, port int) bool {
 	if lines == "" {
 		return true
@@ -169,22 +170,11 @@ func validKnownHosts(lines, host string, port int) bool {
 		if len(fields) < 3 || strings.IndexFunc(entries[i], unicode.IsControl) != -1 {
 			return false
 		}
-		names := strings.Split(fields[0], ",")
-		if !containsString(names, host) && !containsString(names, bracketed) {
+		if fields[0] != host && fields[0] != bracketed {
 			return false
 		}
 	}
 	return len(entries) <= maxKnownHostsLines
-}
-
-// containsString reports whether values holds want.
-func containsString(values []string, want string) bool {
-	for i := 0; i < len(values) && i < maxKnownHostsLines; i++ {
-		if values[i] == want {
-			return true
-		}
-	}
-	return false
 }
 
 // pinnedKnownHosts writes the executor's known_hosts line to a private file in its runtime directory and returns the

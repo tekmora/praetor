@@ -54,6 +54,7 @@ func TestReadExecutors_PublishedList(t *testing.T) {
 		{"renamed field (contract)", `"workspaceRoot"`, `"workspace"`, "workspace"},
 		{"schema version 2", `"schemaVersion": 1`, `"schemaVersion": 2`, "schemaVersion 2 unsupported"},
 		{"known_hosts names another host", `"knownHosts": "192.0.2.20 `, `"knownHosts": "198.51.100.9 `, "known_hosts line"},
+		{"known_hosts host list extends trust", `"knownHosts": "192.0.2.20 `, `"knownHosts": "192.0.2.20,198.51.100.9 `, "known_hosts line"},
 		{"port above range", `"port": 22,`, `"port": 70000,`, "ssh port"},
 	} {
 		if _, err := ReadExecutors(writeVariant(t, tc.old, tc.replacement)); err == nil || !strings.Contains(err.Error(), tc.want) {
