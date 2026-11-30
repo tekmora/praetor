@@ -222,6 +222,10 @@ var priorDigests = map[string]string{
 	"bef335fc666fcb8561473298eb38e1cf3dbfecf678c503100535a2df41ff8bff": Directory + "/checks.mjs",
 	// checks.mjs before its Codacy path-rule suppression comments.
 	"912d4b111b3e2b9025ef8e365f19bf9adb160f86c2595fe6c5cd9dcba0cc9ea0": Directory + "/checks.mjs",
+	// vendor.json and VENDOR.md before vendor.json recorded retired_at, the upstream commit that
+	// removed hindsight-interfig/, and VENDOR.md gained its "Upstream retired" section.
+	"4b5dd2e7e951756aef8a150a2b461ef152f7fa9713219859a7c15e8da1073b82": Directory + "/third_party/interfig/vendor.json",
+	"9b6023d769b0afa2e157ce58412390aab9e45c5418c97e7bd00a41bf2f8c112f": Directory + "/third_party/interfig/VENDOR.md",
 }
 
 //go:embed core.mjs checks.mjs build.mjs types.ts third_party/interfig/vendor.json third_party/interfig/VENDOR.md third_party/interfig/upstream/LICENSE third_party/interfig/upstream/src/svg.ts third_party/interfig/upstream/src/geometry.ts third_party/interfig/upstream/src/model.ts figures.css mkdocs_hook.py astro.mjs serve.mjs eslint.figures.mjs README.md
