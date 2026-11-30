@@ -37,6 +37,8 @@ func RunGoReleaseStep(t *testing.T, body, directives string) (string, string, in
 	if runtime.GOOS == "windows" {
 		t.Skip("the adoption release producer runs in bash on an Ubuntu runner")
 	}
+	home := t.TempDir()
+	disableGoTelemetry(t, home)
 	dir := t.TempDir()
 	output := filepath.Join(t.TempDir(), "github_output")
 	if err := os.WriteFile(output, nil, 0o600); err != nil {
@@ -52,7 +54,8 @@ func RunGoReleaseStep(t *testing.T, body, directives string) (string, string, in
 	}
 	env := []string{
 		"PATH=" + filepath.Dir(goCommand) + string(os.PathListSeparator) + os.Getenv("PATH"),
-		"HOME=" + t.TempDir(), "GOENV=off", "GOWORK=off", "GOTOOLCHAIN=local", "GOPROXY=off",
+		"HOME=" + home, "XDG_CONFIG_HOME=" + filepath.Join(home, ".config"),
+		"GOENV=off", "GOWORK=off", "GOTOOLCHAIN=local", "GOPROXY=off",
 		"GITHUB_OUTPUT=" + output, "GITHUB_STEP_SUMMARY=" + filepath.Join(t.TempDir(), "summary"),
 	}
 	ctx, err := util.WithCommandEnvironment(DeadlineContext(t), env)
@@ -73,4 +76,22 @@ func RunGoReleaseStep(t *testing.T, body, directives string) (string, string, in
 		t.Fatal(err)
 	}
 	return string(raw), string(result.Stdout) + string(result.Stderr), code
+}
+
+// disableGoTelemetry writes Go's telemetry mode file as off under the user config
+// directories of the temporary home (Linux $XDG_CONFIG_HOME, macOS Library/Application
+// Support). Go telemetry otherwise writes counter files into the home while the test's
+// TempDir cleanup runs, and the cleanup fails with "directory not empty".
+func disableGoTelemetry(t *testing.T, home string) {
+	t.Helper()
+	for _, config := range []string{".config", filepath.Join("Library", "Application Support")} {
+		rel := filepath.Join(config, "go", "telemetry")
+		if err := util.MkdirConfined(home, rel, util.SecureDirPerm); err != nil {
+			t.Fatalf("create the Go telemetry directory %s: %v", rel, err)
+		}
+		dir := filepath.Join(home, rel)
+		if err := os.WriteFile(filepath.Join(dir, "mode"), []byte("off"), 0o600); err != nil {
+			t.Fatalf("turn Go telemetry off in %s: %v", dir, err)
+		}
+	}
 }
