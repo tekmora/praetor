@@ -1,0 +1,2 @@
+type: changed
+title: Admission reads the published executor inventory, pins its host keys and gates remote executors on the pod

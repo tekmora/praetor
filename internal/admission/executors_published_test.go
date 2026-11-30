@@ -1,0 +1,127 @@
+// SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+//
+// SPDX-License-Identifier: EUPL-1.2
+
+package admission
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+const publishedFixture = "testdata/published-executors.json"
+
+// writeVariant writes the published fixture with one replacement applied into a temporary file and returns its path.
+func writeVariant(t *testing.T, old, replacement string) string {
+	t.Helper()
+	raw, err := os.ReadFile(publishedFixture)
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+	text := string(raw)
+	if old != "" {
+		if !strings.Contains(text, old) {
+			t.Fatalf("fixture lacks %q", old)
+		}
+		text = strings.Replace(text, old, replacement, 1)
+	}
+	path := filepath.Join(t.TempDir(), "executors.json")
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatalf("write variant: %v", err)
+	}
+	return path
+}
+
+// TestReadExecutors_PublishedList proves the published schemaVersion 1 inventory loads with its own field names, that
+// a renamed field, another schema version, a known_hosts line for another host or an out-of-range port is refused,
+// that the highest port loads, and that the bare legacy array still loads (order
+// engine-admit-read-k8s-executor-list-20261130).
+func TestReadExecutors_PublishedList(t *testing.T) {
+	executors, err := ReadExecutors(writeVariant(t, "", ""))
+	if err != nil {
+		t.Fatalf("published list: %v", err)
+	}
+	first := executors[0]
+	if len(executors) != 2 || first.Name != "build-executor-0" || first.SSHHost != "192.0.2.20" || first.SSHPort != 22 ||
+		first.SSHUser != "runner" || first.WorkspaceRoot != "/workspace" || first.MemoryGiB != 24 ||
+		!strings.HasPrefix(first.KnownHosts, "192.0.2.20 ssh-ed25519 ") {
+		t.Fatalf("published list mapped wrongly: %+v", executors)
+	}
+	for _, tc := range []struct{ name, old, replacement, want string }{
+		{"renamed field (contract)", `"workspaceRoot"`, `"workspace"`, "workspace"},
+		{"schema version 2", `"schemaVersion": 1`, `"schemaVersion": 2`, "schemaVersion 2 unsupported"},
+		{"known_hosts names another host", `"knownHosts": "192.0.2.20 `, `"knownHosts": "198.51.100.9 `, "known_hosts line"},
+		{"port above range", `"port": 22,`, `"port": 70000,`, "ssh port"},
+	} {
+		if _, err := ReadExecutors(writeVariant(t, tc.old, tc.replacement)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: want error containing %q, got %v", tc.name, tc.want, err)
+		}
+	}
+	if got, err := ReadExecutors(writeVariant(t, `"port": 22,`, `"port": 65535,`)); err != nil || got[0].SSHPort != 65535 {
+		t.Errorf("port 65535 (boundary): %v %+v", err, got)
+	}
+	legacy := filepath.Join(t.TempDir(), "legacy.json")
+	body := `[{"name":"old-0","ssh_host":"192.0.2.30","ssh_user":"runner","workspace_root":"/workspace","memory_gib":8,"class":"cpu-offload"}]`
+	if err := os.WriteFile(legacy, []byte(body), 0o600); err != nil {
+		t.Fatalf("write legacy: %v", err)
+	}
+	if got, err := ReadExecutors(legacy); err != nil || got[0].SSHHost != "192.0.2.30" || got[0].SSHPort != 0 {
+		t.Errorf("legacy array: %v %+v", err, got)
+	}
+}
+
+// TestReadExecutors_PublishedContract loads the live published inventory when PRAETOR_EXECUTORS_CONTRACT_FILE names it
+// (lusoris/k8s apps/dev/build-executor/executors.json); the file holds cluster addresses and host keys, so the
+// repository carries a synthetic copy of its shape instead and the live check skips by name elsewhere.
+func TestReadExecutors_PublishedContract(t *testing.T) {
+	path := os.Getenv("PRAETOR_EXECUTORS_CONTRACT_FILE")
+	if path == "" {
+		t.Skip("PRAETOR_EXECUTORS_CONTRACT_FILE names no published executor inventory; the synthetic fixture covers the shape")
+	}
+	executors, err := ReadExecutors(path)
+	if err != nil {
+		t.Fatalf("published inventory %s: %v", path, err)
+	}
+	for _, e := range executors {
+		if e.KnownHosts == "" || e.SSHPort == 0 || e.Class != "cpu-offload" {
+			t.Errorf("published executor %s lacks a pinned host key, a port or the class: %+v", e.Name, e)
+		}
+	}
+}
+
+// TestSSHArgs_PinsKnownHosts proves the declared known_hosts line is written to a private file that ssh is told to
+// use instead of the user's known_hosts files, with the declared port; without a line nothing is pinned.
+func TestSSHArgs_PinsKnownHosts(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	line := "192.0.2.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture build-executor-host"
+	e := Executor{Name: "build-executor-0", SSHHost: "192.0.2.20", SSHPort: 2222, SSHUser: "runner", KnownHosts: line}
+	args, err := e.sshArgs("true")
+	if err != nil {
+		t.Fatalf("sshArgs: %v", err)
+	}
+	var pinned string
+	for _, arg := range args {
+		if value, ok := strings.CutPrefix(arg, "-oUserKnownHostsFile="); ok {
+			pinned = value
+		}
+	}
+	raw, err := os.ReadFile(pinned)
+	if err != nil || strings.TrimSpace(string(raw)) != line {
+		t.Fatalf("pinned file %q holds %q (%v)", pinned, raw, err)
+	}
+	info, err := os.Stat(pinned)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("pinned file mode: %v %v", info, err)
+	}
+	if !slices.Contains(args, "-oGlobalKnownHostsFile=/dev/null") || !slices.Contains(args, "2222") ||
+		!slices.Contains(args, "-oStrictHostKeyChecking=yes") {
+		t.Fatalf("ssh arguments: %v", args)
+	}
+	plain, err := Executor{Name: "old-0", SSHHost: "192.0.2.30", SSHUser: "runner"}.sshArgs("true")
+	if err != nil || slices.ContainsFunc(plain, func(a string) bool { return strings.Contains(a, "KnownHostsFile") || a == "-p" }) {
+		t.Fatalf("legacy executor arguments: %v %v", plain, err)
+	}
+}

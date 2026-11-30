@@ -135,7 +135,7 @@ func remoteExecutorHeadroom(name string, stats sentinel.HostStats, memoryMax, me
 func remoteProbeCommand() string {
 	return "timeout --kill-after=1s 2s sh -c '" +
 		`cgroup=${PRAETOR_ADMIT_CGROUP_DIR:-/sys/fs/cgroup}; ` +
-		`for f in /proc/loadavg /proc/meminfo "$cgroup/memory.max" "$cgroup/memory.current" "$cgroup/cpu.max"; do` +
+		`for f in /proc/loadavg /proc/meminfo "$cgroup/memory.max" "$cgroup/memory.current" "$cgroup/cpu.max" "$cgroup/cpu.pressure"; do` +
 		` cat "$f" 2>/dev/null || echo __MISSING__; echo ` + cgroupSectionEnd +
 		` done'`
 }
@@ -143,10 +143,38 @@ func remoteProbeCommand() string {
 // parseRemoteProbeSections splits probe output into sections for load, memory, and cgroup metrics.
 func parseRemoteProbeSections(out []byte) ([][]byte, error) {
 	chunks := bytes.Split(out, []byte(cgroupSectionEnd))
-	if len(chunks) < 6 {
+	if len(chunks) < 7 {
 		return nil, errorsMissing("remote probe output too short")
 	}
-	return chunks[:5], nil
+	return chunks[:6], nil
+}
+
+// parseCPUPressureSome reads the "some avg10=" share (percent of wall time some task of the pod waited for CPU) from
+// a cgroup cpu.pressure file; a missing or malformed file fails closed (the pod's contention is then unknown).
+func parseCPUPressureSome(raw []byte) (float64, error) {
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || fields[0] != "some" || !strings.HasPrefix(fields[1], "avg10=") {
+			continue
+		}
+		value, err := strconv.ParseFloat(strings.TrimPrefix(fields[1], "avg10="), 64)
+		if err != nil || value < 0 || value > 100 || math.IsNaN(value) {
+			return 0, fmt.Errorf("cpu.pressure some avg10 %q", fields[1])
+		}
+		return value, nil
+	}
+	return 0, errorsMissing("pod cpu.pressure unreadable")
+}
+
+// podCPUGate holds a remote executor whose pod CPU stall exceeds the load bound's oversubscription allowance: the
+// waiting cores (stall share times the pod's cores) may not pass (maxLoadPerCore - 1) times its cores. The node's
+// /proc/loadavg, which counts every pod on the node, does not gate a remote executor (order
+// engine-admit-remote-load-from-pod-20261130); the local host gate is unchanged.
+func podCPUGate(stallPercent float64, cores int, maxLoadPerCore float64) (bool, string) {
+	waiting := stallPercent / 100 * float64(cores)
+	allowed := max(0, maxLoadPerCore-1) * float64(cores)
+	text := fmt.Sprintf("pod cpu pressure %.1f%% (%.1f of %.1f waiting cores allowed)", stallPercent, waiting, allowed)
+	return waiting <= allowed, text
 }
 
 // StepParallelismJobs is cores divided by concurrent admitted steps, at least 1.

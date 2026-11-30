@@ -40,10 +40,41 @@ and the admission line in the output shows when the step started.
 
 ## Remote executor inventory
 
-Publish a JSON array of 1–32 entries in a regular file of at most 64 KiB. Each object requires
-`name`, `ssh_host`, `ssh_user`, `workspace_root`, `memory_gib` and `class`. The command rejects
-unknown fields, duplicate keys and repeated names. `cores` is optional when the executor pod
-publishes a `cpu.max` quota.
+The inventory is a regular file of at most 64 KiB holding 1–32 executors, in one of two forms.
+The command rejects unknown fields, duplicate keys and repeated names in both.
+
+The published form is the object a cluster repository generates, `schemaVersion` 1, with an
+`executors` array whose entries name `name`, `host`, `port`, `user`, `workspaceRoot`, `cores`,
+`memoryGiB`, `class` and `knownHosts`:
+
+```json
+{
+  "schemaVersion": 1,
+  "source": "apps/dev/build-executor/values.yaml",
+  "executors": [
+    {
+      "name": "build-executor-0",
+      "host": "192.0.2.20",
+      "port": 22,
+      "user": "runner",
+      "workspaceRoot": "/workspace",
+      "cores": 12,
+      "memoryGiB": 24,
+      "class": "cpu-offload",
+      "knownHosts": "192.0.2.20 ssh-ed25519 AAAA... build-executor-host"
+    }
+  ]
+}
+```
+
+Another `schemaVersion` is refused by name. `knownHosts` is the executor's known_hosts line: its
+host field must name `host` (or `[host]:port`), and admission writes it to a private file in the
+executor's runtime directory and passes that file to `ssh` in place of the workstation's
+known_hosts files. `port` is 1–65535.
+
+The bare form is a JSON array of entries that require `name`, `ssh_host`, `ssh_user`,
+`workspace_root`, `memory_gib` and `class`, with optional `ssh_port` and `known_hosts`. `cores` is
+optional in both forms when the executor pod publishes a `cpu.max` quota.
 
 ```json
 [
@@ -65,13 +96,21 @@ directory below `/`. `memory_gib` is a positive integer; when present, `cores` i
 the pod cgroup. `cpu-offload` is the supported class. Home executors run in a pod whose cgroup
 is the memory barrier: the pod carries a small CPU request, a memory limit equal to the step's
 `MemoryMax`, and an `emptyDir` workspace. The executor needs a POSIX login shell, Bash, Git and
-GNU coreutils over SSH. Its SSH host key must already be trusted by the workstation.
+GNU coreutils over SSH. Without a `knownHosts` line its SSH host key must already be trusted by the
+workstation.
 
 Admission reads `/proc/loadavg`, `/proc/meminfo`, and the pod cgroup counters under
-`/sys/fs/cgroup/` over SSH with a two-second bound per executor. Free memory for ranking is
-the lesser of `MemAvailable` and `memory.max` minus `memory.current`; an unreadable cgroup file
-makes that executor unusable for the wait, named on the wait line. Eligible executors are ranked
-by measured headroom above the floor, then by one-minute load per effective core. Effective
+`/sys/fs/cgroup/` (`memory.max`, `memory.current`, `cpu.max`, `cpu.pressure`) over SSH with a
+two-second bound per executor. Free memory for ranking is the lesser of `MemAvailable` and
+`memory.max` minus `memory.current`; an unreadable cgroup file makes that executor unusable for
+the wait, named on the wait line. An executor that reports no swap at all (`SwapTotal` 0, as a
+container on a swapless node does) skips the swap floor, and the admission line says so; an
+executor with swap keeps the floor. The node's load average counts every pod on the node, so it
+does not gate a remote executor: the pod's `cpu.pressure` does. The waiting cores (the `some
+avg10` share times the effective cores) may not exceed the load bound's oversubscription
+allowance, `(--max-load per core − 1)` times the effective cores (0.25 per core by default, so a
+25 % stall is the limit). Eligible executors are ranked by measured headroom above the floor, then
+by that stall share. Effective
 cores are the lesser of the inventory `cores` and the pod `cpu.max` quota (rounded down, at least
 1); one bound alone when the other is absent or `max`; neither bound refuses by name. Inventory
 order breaks exact ties. Failed probes and held executors are reported by name. When `--wait`

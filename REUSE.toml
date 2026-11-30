@@ -142,6 +142,14 @@ precedence = "override"
 SPDX-FileCopyrightText = "2026 Lusoris <lusoris@proton.me>"
 SPDX-License-Identifier = "EUPL-1.2"
 
+# The published executor inventory fixture is synthetic (TEST-NET addresses and a placeholder host key) in the
+# shape of the cluster repository's generated executors.json; JSON carries no comment header.
+[[annotations]]
+path = ["internal/admission/testdata/published-executors.json"]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Lusoris <lusoris@proton.me>"
+SPDX-License-Identifier = "EUPL-1.2"
+
 # The README presentation exemplar fixture is copied from VMAFx/vmafx (README.md),
 # which carries Netflix and Lusoris copyright under BSD-2-Clause-Patent in VMAFx's REUSE.toml.
 [[annotations]]

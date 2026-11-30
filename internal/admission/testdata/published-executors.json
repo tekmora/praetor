@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "source": "apps/dev/build-executor/values.yaml",
+  "executors": [
+    {
+      "name": "build-executor-0",
+      "host": "192.0.2.20",
+      "port": 22,
+      "user": "runner",
+      "workspaceRoot": "/workspace",
+      "cores": 12,
+      "memoryGiB": 24,
+      "class": "cpu-offload",
+      "knownHosts": "192.0.2.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixtureHostKeyForTestsOnlyNotARealKey0000 build-executor-host"
+    },
+    {
+      "name": "build-executor-1",
+      "host": "192.0.2.21",
+      "port": 22,
+      "user": "runner",
+      "workspaceRoot": "/workspace",
+      "cores": 12,
+      "memoryGiB": 24,
+      "class": "cpu-offload",
+      "knownHosts": "192.0.2.21 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixtureHostKeyForTestsOnlyNotARealKey0000 build-executor-host"
+    }
+  ]
+}

@@ -5,11 +5,14 @@
 package admission
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net/netip"
 	"path"
+	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -23,6 +26,8 @@ const (
 	maxExecutorCores      = 1 << 16
 	maxExecutorMemoryGiB  = 1 << 20
 	maxWorkspacePath      = 4096
+	maxSSHPort            = 65535
+	maxKnownHostsLines    = 16
 	executorLeasesDir     = "praetor-admit-leases"
 	maxExecutorLeaseFiles = 256
 )
@@ -36,26 +41,49 @@ var (
 	sshHostName  = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?\.?$`)
 )
 
-// Executor is one Linux SSH destination declared by the operator's inventory.
+// Executor is one Linux SSH destination declared by the operator's inventory. SSHPort 0 means 22; KnownHosts, when
+// set, is the destination's known_hosts line, which sshArgs pins instead of the user's known_hosts files.
 type Executor struct {
 	Name          string `json:"name"`
 	SSHHost       string `json:"ssh_host"`
+	SSHPort       int    `json:"ssh_port,omitempty"`
 	SSHUser       string `json:"ssh_user"`
 	WorkspaceRoot string `json:"workspace_root"`
 	Cores         *int   `json:"cores"`
 	MemoryGiB     uint64 `json:"memory_gib"`
 	Class         string `json:"class"`
+	KnownHosts    string `json:"known_hosts,omitempty"`
 }
 
-// ReadExecutors reads a bounded JSON array of distinct, validated CPU-offload destinations.
+// executorDocument is the published inventory (lusoris/k8s apps/dev/build-executor/executors.json, schemaVersion 1).
+type executorDocument struct {
+	SchemaVersion int                 `json:"schemaVersion"`
+	Source        string              `json:"source"`
+	Executors     []publishedExecutor `json:"executors"`
+}
+
+// publishedExecutor is one entry of the published inventory, in its own field names.
+type publishedExecutor struct {
+	Name          string `json:"name"`
+	Host          string `json:"host"`
+	Port          int    `json:"port"`
+	User          string `json:"user"`
+	WorkspaceRoot string `json:"workspaceRoot"`
+	Cores         *int   `json:"cores"`
+	MemoryGiB     uint64 `json:"memoryGiB"`
+	Class         string `json:"class"`
+	KnownHosts    string `json:"knownHosts"`
+}
+
+// ReadExecutors reads a bounded executor list: the published schemaVersion 1 document (an object) or the bare
+// array of Executor entries; every entry of either form is validated and names stay distinct.
 func ReadExecutors(filename string) ([]Executor, error) {
 	raw, err := util.ReadFileLimited(filename, maxExecutorListBytes)
 	if err != nil {
 		return nil, err
 	}
-	var executors []Executor
-	options := strictjson.Options{MaxBytes: maxExecutorListBytes, MaxDepth: 2, MaxTokens: 16*maxExecutors + 2, RejectNull: true}
-	if err := strictjson.Decode(raw, &executors, options); err != nil {
+	executors, err := decodeExecutors(raw)
+	if err != nil {
 		return nil, err
 	}
 	if len(executors) == 0 || len(executors) > maxExecutors {
@@ -75,6 +103,33 @@ func ReadExecutors(filename string) ([]Executor, error) {
 	return executors, nil
 }
 
+// decodeExecutors decodes the published document when the content is an object, else the bare array.
+func decodeExecutors(raw []byte) ([]Executor, error) {
+	if !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
+		var executors []Executor
+		options := strictjson.Options{MaxBytes: maxExecutorListBytes, MaxDepth: 2, MaxTokens: 20*maxExecutors + 2, RejectNull: true}
+		if err := strictjson.Decode(raw, &executors, options); err != nil {
+			return nil, err
+		}
+		return executors, nil
+	}
+	var doc executorDocument
+	options := strictjson.Options{MaxBytes: maxExecutorListBytes, MaxDepth: 3, MaxTokens: 24*maxExecutors + 8, RejectNull: true}
+	if err := strictjson.Decode(raw, &doc, options); err != nil {
+		return nil, fmt.Errorf("published executor list: %w", err)
+	}
+	if doc.SchemaVersion != 1 {
+		return nil, fmt.Errorf("executor list schemaVersion %d unsupported; want 1", doc.SchemaVersion)
+	}
+	executors := make([]Executor, 0, min(len(doc.Executors), maxExecutors))
+	for i := 0; i < len(doc.Executors) && i <= maxExecutors; i++ {
+		p := doc.Executors[i]
+		executors = append(executors, Executor{Name: p.Name, SSHHost: p.Host, SSHPort: p.Port, SSHUser: p.User,
+			WorkspaceRoot: p.WorkspaceRoot, Cores: p.Cores, MemoryGiB: p.MemoryGiB, Class: p.Class, KnownHosts: p.KnownHosts})
+	}
+	return executors, nil
+}
+
 // validate checks that the executor attributes conform to name, network, path, core, memory, and class constraints.
 func (e Executor) validate() error {
 	switch {
@@ -82,6 +137,10 @@ func (e Executor) validate() error {
 		return fmt.Errorf("invalid or reserved executor name %q", e.Name)
 	case !validSSHHost(e.SSHHost) || !executorUser.MatchString(e.SSHUser):
 		return fmt.Errorf("invalid SSH host or user")
+	case e.SSHPort < 0 || e.SSHPort > maxSSHPort:
+		return fmt.Errorf("ssh port must be 1 to %d", maxSSHPort)
+	case !validKnownHosts(e.KnownHosts, e.SSHHost, e.SSHPort):
+		return fmt.Errorf("known_hosts line does not name host %q", e.SSHHost)
 	case !validWorkspaceRoot(e.WorkspaceRoot):
 		return fmt.Errorf("workspace_root must be a clean absolute Linux directory below /")
 	case e.Cores != nil && (*e.Cores < 1 || *e.Cores > maxExecutorCores):
@@ -92,6 +151,57 @@ func (e Executor) validate() error {
 		return fmt.Errorf("unknown executor class %q", e.Class)
 	}
 	return nil
+}
+
+// validKnownHosts reports whether every non-empty known_hosts line has a host field naming host (or [host]:port),
+// a key type and a key; an empty value means nothing is pinned.
+func validKnownHosts(lines, host string, port int) bool {
+	if lines == "" {
+		return true
+	}
+	bracketed := "[" + host + "]:" + strconv.Itoa(max(port, 22))
+	entries := strings.Split(lines, "\n")
+	for i := 0; i < len(entries) && i < maxKnownHostsLines; i++ {
+		fields := strings.Fields(entries[i])
+		if len(fields) == 0 {
+			continue
+		}
+		if len(fields) < 3 || strings.IndexFunc(entries[i], unicode.IsControl) != -1 {
+			return false
+		}
+		names := strings.Split(fields[0], ",")
+		if !containsString(names, host) && !containsString(names, bracketed) {
+			return false
+		}
+	}
+	return len(entries) <= maxKnownHostsLines
+}
+
+// containsString reports whether values holds want.
+func containsString(values []string, want string) bool {
+	for i := 0; i < len(values) && i < maxKnownHostsLines; i++ {
+		if values[i] == want {
+			return true
+		}
+	}
+	return false
+}
+
+// pinnedKnownHosts writes the executor's known_hosts line to a private file in its runtime directory and returns the
+// path; "" when the inventory pins nothing (the user's known_hosts files then apply, as before).
+func (e Executor) pinnedKnownHosts() (string, error) {
+	if e.KnownHosts == "" {
+		return "", nil
+	}
+	dir, err := executorLeaseDir(e.Name)
+	if err != nil {
+		return "", err
+	}
+	file := filepath.Join(dir, "known_hosts")
+	if err := util.WriteFileAtomic(file, []byte(strings.TrimSpace(e.KnownHosts)+"\n"), 0o600); err != nil {
+		return "", fmt.Errorf("executor %s: pin known_hosts: %w", e.Name, err)
+	}
+	return file, nil
 }
 
 // validExecutorName reports whether name is an allowed alphanumeric identifier and not the reserved name local.
