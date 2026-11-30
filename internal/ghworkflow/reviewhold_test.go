@@ -312,6 +312,7 @@ case "$endpoint" in
   */actions/runs/42) cat "$FIXTURE_DIR/current-run.json" ;;
   */pulls/[12])
     cat "$FIXTURE_DIR/current-pr.json"
+    if [[ -f "$FIXTURE_DIR/current-pr-after-head.json" ]]; then mv "$FIXTURE_DIR/current-pr-after-head.json" "$FIXTURE_DIR/current-pr.json"; fi
     if [[ -f "$FIXTURE_DIR/prs-after-head.json" ]]; then cp "$FIXTURE_DIR/prs-after-head.json" "$FIXTURE_DIR/prs.json"; fi
     if [[ -f "$FIXTURE_DIR/threads-after-head.json" ]]; then cp "$FIXTURE_DIR/threads-after-head.json" "$FIXTURE_DIR/threads.json"; fi ;;
   *) echo "unexpected stub call: $*" >&2; exit 2 ;;
@@ -443,6 +444,7 @@ func reviewReleaseCalls(number string, phase int) [][]string {
 		return calls
 	}
 	calls = append(calls, reviewCountCalls(number, 1, 1, true)...)
+	calls = append(calls, []string{"api", "repos/fixture/repo/pulls/" + number})
 	return append(calls, []string{"run", "rerun", "42", "--repo", "fixture/repo"})
 }
 
@@ -678,6 +680,41 @@ func TestReviewHoldReleaseForkHeadRevalidation(t *testing.T) {
 		writeReviewFixture(t, dir, "runs.json", reviewForkRun("fixture/fork", "head"))
 		writeReviewFixture(t, dir, "current-pr.json", current)
 		assertReviewReleasePass(t, dir, "schedule", "")
+	}
+}
+
+// TestReviewHoldReleaseHeadMovesBeforeRerun re-reads the head after the recount: a push that lands
+// after the first revalidation leaves the old run alone, and an unchanged head still reruns it.
+func TestReviewHoldReleaseHeadMovesBeforeRerun(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		after string
+		rerun string
+	}{
+		{"head unchanged", `{"state":"open","head":{"sha":"head","repo":{"full_name":"fixture/fork"}}}`, "42\n"},
+		{"head moved", `{"state":"open","head":{"sha":"new-head","repo":{"full_name":"fixture/fork"}}}`, ""},
+		{"closed", `{"state":"closed","head":{"sha":"head","repo":{"full_name":"fixture/fork"}}}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := reviewFixtures(t)
+			writeReviewFixture(t, dir, "current-pr-after-head.json", tc.after)
+			out, err := runReviewScript(t, dir, reviewHoldReleaseScript)
+			if err != nil {
+				t.Fatalf("out=%s err=%v", out, err)
+			}
+			calls := reviewReleaseCalls("1", 5)
+			if tc.rerun == "" {
+				calls = calls[:len(calls)-1]
+			}
+			assertReviewCalls(t, dir, append([][]string{reviewRESTCall("pulls?state=open&sort=created&direction=asc", 1)}, calls...))
+			reruns, err := readReviewFixture(t, dir, "reruns")
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			if string(reruns) != tc.rerun {
+				t.Fatalf("reruns=%q want %q; %s", reruns, tc.rerun, out)
+			}
+		})
 	}
 }
 

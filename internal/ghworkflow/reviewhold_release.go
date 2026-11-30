@@ -93,6 +93,10 @@ review_release_pr() (
   review_count
   if ((REVIEW_THREADS > 0 || REVIEW_PENDING > 0)); then exit 0; fi
   review_release_unique_head
+  # Re-read the head after the recount and uniqueness reads: a push in between must not rerun the old run.
+  HOLD_CAUSE="head revalidation failed: $PR_NUMBER"
+  gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" > "$current_pr"
+  if [[ $(jq --binary -r '.head.sha' "$current_pr") != "$HEAD_SHA" || $(jq --binary -r '.state' "$current_pr") != open ]]; then exit 0; fi
   HOLD_CAUSE="rerun failed: $run_id"
   gh run rerun "$run_id" --repo "$GITHUB_REPOSITORY"
   printf 'Released PR %s: run %s attempt %s\n' "$PR_NUMBER" "$run_id" "$attempt" >> "$GITHUB_STEP_SUMMARY"
