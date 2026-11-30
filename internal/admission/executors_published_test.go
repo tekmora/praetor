@@ -60,7 +60,8 @@ func TestReadExecutors_PublishedRefusals(t *testing.T) {
 		{"schema version 2", `"schemaVersion": 1`, `"schemaVersion": 2`, "schemaVersion 2 unsupported"},
 		{"known_hosts names another host", `"knownHosts": "192.0.2.20 `, `"knownHosts": "198.51.100.9 `, "known_hosts line"},
 		{"known_hosts host list extends trust", `"knownHosts": "192.0.2.20 `, `"knownHosts": "192.0.2.20,198.51.100.9 `, "known_hosts line"},
-		{"port above range", `"port": 22,`, `"port": 70000,`, "ssh port"},
+		{"port above range", `"port": 22,`, `"port": 70000,`, "published port"},
+		{"published port 0", `"port": 22,`, `"port": 0,`, "published port"},
 	} {
 		if _, err := ReadExecutors(writeVariant(t, tc.old, tc.replacement)); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: want error containing %q, got %v", tc.name, tc.want, err)
@@ -114,16 +115,45 @@ func TestSSHArgs_PinsKnownHosts(t *testing.T) {
 	}
 	pinned := pinnedFileArg(args)
 	raw, err := os.ReadFile(pinned)
-	if err != nil || strings.TrimSpace(string(raw)) != line {
-		t.Fatalf("pinned file %q holds %q (%v)", pinned, raw, err)
+	want := "[192.0.2.20]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture build-executor-host"
+	if err != nil || strings.TrimSpace(string(raw)) != want {
+		t.Fatalf("pinned file %q holds %q, want the [host]:port name ssh looks up on port 2222 (%v)", pinned, raw, err)
 	}
 	info, err := os.Stat(pinned)
 	if err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("pinned file mode: %v %v", info, err)
 	}
 	if !slices.Contains(args, "-oGlobalKnownHostsFile=/dev/null") || !slices.Contains(args, "2222") ||
-		!slices.Contains(args, "-oStrictHostKeyChecking=yes") {
+		!slices.Contains(args, "-oStrictHostKeyChecking=yes") || !slices.Contains(args, "-oKnownHostsCommand=none") {
 		t.Fatalf("ssh arguments: %v", args)
+	}
+}
+
+// TestKnownHosts_PortForms proves the bracketed pin uses the declared port (22 only when none is declared), a port-22
+// pin is written as the bare host ssh looks up, a runtime path with a space is passed as one quoted ssh value, and a
+// path with a double quote is refused.
+func TestKnownHosts_PortForms(t *testing.T) {
+	key := " ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture"
+	if !validKnownHosts("[192.0.2.20]:21"+key, "192.0.2.20", 21) || validKnownHosts("[192.0.2.20]:22"+key, "192.0.2.20", 21) {
+		t.Errorf("port 21 (boundary below 22): the pin names [host]:21 only")
+	}
+	if !validKnownHosts("[192.0.2.20]:22"+key, "192.0.2.20", 0) {
+		t.Errorf("no declared port: the bracketed pin names port 22")
+	}
+	e := Executor{Name: "build-executor-0", SSHHost: "192.0.2.20", SSHPort: 22, SSHUser: "runner", KnownHosts: "[192.0.2.20]:22" + key}
+	if got := strings.TrimSpace(e.pinnedLines()); got != "192.0.2.20"+key {
+		t.Errorf("port 22 pin written as %q, want the bare host", got)
+	}
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), "with space"))
+	args, err := e.sshArgs("true")
+	if err != nil || !slices.ContainsFunc(args, func(a string) bool {
+		return strings.HasPrefix(a, `-oUserKnownHostsFile="`) && strings.HasSuffix(a, `"`)
+	}) {
+		t.Fatalf("spaced runtime path: %v %v", args, err)
+	}
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), `with"quote`))
+	if _, err := e.sshArgs("true"); err == nil || !strings.Contains(err.Error(), "double quote") {
+		t.Fatalf("quoted runtime path must be refused, got %v", err)
 	}
 }
 
@@ -131,7 +161,7 @@ func TestSSHArgs_PinsKnownHosts(t *testing.T) {
 func pinnedFileArg(args []string) string {
 	for _, arg := range args {
 		if value, ok := strings.CutPrefix(arg, "-oUserKnownHostsFile="); ok {
-			return value
+			return strings.Trim(value, `"`)
 		}
 	}
 	return ""

@@ -124,6 +124,9 @@ func decodeExecutors(raw []byte) ([]Executor, error) {
 	executors := make([]Executor, 0, min(len(doc.Executors), maxExecutors))
 	for i := 0; i < len(doc.Executors) && i <= maxExecutors; i++ {
 		p := doc.Executors[i]
+		if p.Port < 1 || p.Port > maxSSHPort {
+			return nil, fmt.Errorf("executor %q: published port must be 1 to %d", p.Name, maxSSHPort)
+		}
 		executors = append(executors, Executor{Name: p.Name, SSHHost: p.Host, SSHPort: p.Port, SSHUser: p.User,
 			WorkspaceRoot: p.WorkspaceRoot, Cores: p.Cores, MemoryGiB: p.MemoryGiB, Class: p.Class, KnownHosts: p.KnownHosts})
 	}
@@ -175,7 +178,7 @@ func validKnownHosts(lines, host string, port int) bool {
 	if lines == "" {
 		return true
 	}
-	bracketed := "[" + host + "]:" + strconv.Itoa(max(port, 22))
+	bracketed := "[" + host + "]:" + strconv.Itoa(effectiveSSHPort(port))
 	entries := strings.Split(lines, "\n")
 	for i := 0; i < len(entries) && i < maxKnownHostsLines; i++ {
 		fields := strings.Fields(entries[i])
@@ -192,8 +195,40 @@ func validKnownHosts(lines, host string, port int) bool {
 	return len(entries) <= maxKnownHostsLines
 }
 
-// pinnedKnownHosts writes the executor's known_hosts line to a private file in its runtime directory and returns the
-// path; "" when the inventory pins nothing (the user's known_hosts files then apply, as before).
+// effectiveSSHPort is the port ssh connects to: 22 when none is declared.
+func effectiveSSHPort(port int) int {
+	if port == 0 {
+		return 22
+	}
+	return port
+}
+
+// knownHostsName is the host field OpenSSH looks up for host on port: the bare host on port 22, [host]:port otherwise.
+func knownHostsName(host string, port int) string {
+	if effectiveSSHPort(port) == 22 {
+		return host
+	}
+	return "[" + host + "]:" + strconv.Itoa(effectiveSSHPort(port))
+}
+
+// pinnedLines rewrites each validated known_hosts line's host field to knownHostsName, so strict checking finds the
+// pin whichever accepted form (host or [host]:port) the inventory used.
+func (e Executor) pinnedLines() string {
+	name := knownHostsName(e.SSHHost, e.SSHPort)
+	var out []string
+	entries := strings.Split(strings.TrimSpace(e.KnownHosts), "\n")
+	for i := 0; i < len(entries) && i < maxKnownHostsLines; i++ {
+		fields := strings.Fields(entries[i])
+		if len(fields) == 0 {
+			continue
+		}
+		out = append(out, strings.Join(append([]string{name}, fields[1:]...), " "))
+	}
+	return strings.Join(out, "\n") + "\n"
+}
+
+// pinnedKnownHosts writes the executor's known_hosts lines (pinnedLines) to a private file in its runtime directory
+// and returns the path; "" when the inventory pins nothing (the user's known_hosts files then apply, as before).
 func (e Executor) pinnedKnownHosts() (string, error) {
 	if e.KnownHosts == "" {
 		return "", nil
@@ -203,7 +238,10 @@ func (e Executor) pinnedKnownHosts() (string, error) {
 		return "", err
 	}
 	file := filepath.Join(dir, "known_hosts")
-	if err := util.WriteFileAtomic(file, []byte(strings.TrimSpace(e.KnownHosts)+"\n"), 0o600); err != nil {
+	if strings.ContainsRune(file, '"') {
+		return "", fmt.Errorf("executor %s: known_hosts path %q holds a double quote ssh cannot quote", e.Name, file)
+	}
+	if err := util.WriteFileAtomic(file, []byte(e.pinnedLines()), 0o600); err != nil {
 		return "", fmt.Errorf("executor %s: pin known_hosts: %w", e.Name, err)
 	}
 	return file, nil

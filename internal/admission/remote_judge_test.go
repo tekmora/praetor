@@ -60,6 +60,11 @@ func TestJudgeRemote_PodCPU(t *testing.T) {
 	if verdict.Admit {
 		t.Errorf("explicit --max-load equal to the cores allows no waiting core: %+v", verdict)
 	}
+	fractional := RemoteWaiter{Policy: Policy{MinAvailableBytes: gib, MinSwapFreeBytes: gib, MaxLoad1: 14.4}}
+	verdict, _ = fractional.judgeRemote(e, remoteReading(0, 0, 1, 20))
+	if !verdict.Admit || !strings.Contains(verdict.Reason, "2.4 of 2.4 waiting cores allowed") {
+		t.Errorf("explicit --max-load 14.4 on 12 cores, stall exactly at the allowance (boundary): %+v", verdict)
+	}
 }
 
 // TestParseCPUPressureSome proves the some avg10 share is read and a missing or malformed file fails closed.

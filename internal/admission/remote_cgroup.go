@@ -174,8 +174,12 @@ func podCPUGate(stallPercent float64, cores int, maxLoadPerCore float64) (bool, 
 	waiting := stallPercent / 100 * float64(cores)
 	allowed := max(0, maxLoadPerCore-1) * float64(cores)
 	text := fmt.Sprintf("pod cpu pressure %.1f%% (%.1f of %.1f waiting cores allowed)", stallPercent, waiting, allowed)
-	return waiting <= allowed, text
+	return waiting <= allowed+podCPUTolerance, text
 }
+
+// podCPUTolerance absorbs binary rounding between the two sides of the inclusive allowance: with --max-load 14.4 on 12
+// cores a 20 % stall computes 2.4000000000000004 waiting against 2.3999999999999995 allowed.
+const podCPUTolerance = 1e-9
 
 // StepParallelismJobs is cores divided by concurrent admitted steps, at least 1.
 func StepParallelismJobs(cores, concurrent int) int {

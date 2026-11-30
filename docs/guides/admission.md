@@ -110,7 +110,7 @@ does not gate a remote executor: the pod's `cpu.pressure` does. The waiting core
 avg10` share times the effective cores) may not exceed the load bound's oversubscription
 allowance, `(--max-load per core − 1)` times the effective cores (0.25 per core by default, so a
 25 % stall is the limit). Eligible executors are ranked by measured headroom above the floor, then
-by that stall share. Effective
+by the node's load per core (a preference among admitted executors; it never gates one). Effective
 cores are the lesser of the inventory `cores` and the pod `cpu.max` quota (rounded down, at least
 1); one bound alone when the other is absent or `max`; neither bound refuses by name. Inventory
 order breaks exact ties. Failed probes and held executors are reported by name. When `--wait`
