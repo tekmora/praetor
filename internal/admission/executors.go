@@ -196,24 +196,25 @@ func validKnownHosts(lines, host string, port int) bool {
 }
 
 // sshPathProblem names why ssh could not read path verbatim as one UserKnownHostsFile value, "" when it can: OpenSSH
-// expands ${VAR} and a leading ~ even in a quoted value (OpenSSH 10.6p2, ssh -G), has no escape for ${, and a double
-// quote would end the quoted value. A % is escaped instead (sshConfigValue).
+// expands ${VAR} and a leading ~ even in a quoted value (OpenSSH 10.6p2, ssh -G) and has no escape for ${. A %, a
+// backslash and a double quote are escaped instead (sshConfigValue).
 func sshPathProblem(path string) string {
 	switch {
 	case !filepath.IsAbs(path):
 		return "is not absolute"
-	case strings.ContainsRune(path, '"'):
-		return "holds a double quote ssh cannot quote"
 	case strings.Contains(path, "${"):
 		return "holds ${, which ssh expands as an environment variable"
 	}
 	return ""
 }
 
-// sshConfigValue quotes path as one ssh -o value with each % doubled, so ssh reads it verbatim: OpenSSH expands %h
-// and the other tokens even inside quotes.
+// sshValueEscapes are the escapes OpenSSH applies when it reads a quoted -o value (checked with ssh -G, OpenSSH
+// 10.6p2): \\ reads as \, \" as ", and %% as %; the replacer escapes in one pass, so its own backslashes stay single.
+var sshValueEscapes = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "%", "%%")
+
+// sshConfigValue quotes path as one ssh -o value that ssh reads verbatim.
 func sshConfigValue(path string) string {
-	return `"` + strings.ReplaceAll(path, "%", "%%") + `"`
+	return `"` + sshValueEscapes.Replace(path) + `"`
 }
 
 // effectiveSSHPort is the port ssh connects to: 22 when none is declared.

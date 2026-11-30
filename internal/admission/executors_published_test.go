@@ -148,7 +148,7 @@ func TestKnownHosts_PortForms(t *testing.T) {
 }
 
 // TestSSHArgs_PinnedPathReadVerbatim proves the pinned path reaches ssh as one value ssh reads verbatim: a space is
-// quoted and a % is doubled.
+// quoted, a % is doubled, and a backslash and a double quote are escaped.
 func TestSSHArgs_PinnedPathReadVerbatim(t *testing.T) {
 	skipWithoutUnixRuntime(t)
 	e := Executor{Name: "build-executor-0", SSHHost: "192.0.2.20", SSHPort: 22, SSHUser: "runner",
@@ -163,19 +163,45 @@ func TestSSHArgs_PinnedPathReadVerbatim(t *testing.T) {
 	percent := filepath.Join(t.TempDir(), "praetor-%h")
 	t.Setenv("XDG_RUNTIME_DIR", percent)
 	args, err = e.sshArgs("true")
-	if err != nil || !slices.Contains(args, "-oUserKnownHostsFile="+`"`+strings.ReplaceAll(pinnedFileArg(args), "%", "%%")+`"`) ||
+	if err != nil || !slices.Contains(args, "-oUserKnownHostsFile="+sshConfigValue(pinnedFileArg(args))) ||
 		!strings.Contains(pinnedFileArg(args), "praetor-%h") {
 		t.Fatalf("a %% in the runtime path must reach ssh doubled, so ssh reads it verbatim: %v %v", args, err)
+	}
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), `two\\back"slash`))
+	args, err = e.sshArgs("true")
+	if err != nil {
+		t.Fatalf("a backslash and a double quote in the runtime path are escaped, not refused: %v", err)
+	}
+	if _, err := os.Stat(pinnedFileArg(args)); err != nil {
+		t.Fatalf("the escaped value names the pinned file that was written: %v %v", args, err)
+	}
+}
+
+// TestSSHConfigValue_Escapes pins the quoted -o value to what OpenSSH 10.6p2 reads back (ssh -G): a backslash, a double
+// quote and a % are escaped, two backslashes stay two, and the combined path reads back unchanged.
+func TestSSHConfigValue_Escapes(t *testing.T) {
+	for _, tc := range []struct{ path, want string }{
+		{`/run/user/1000/known_hosts`, `"/run/user/1000/known_hosts"`},
+		{`/tmp/with space/k`, `"/tmp/with space/k"`},
+		{`/tmp/a\b/k`, `"/tmp/a\\b/k"`},
+		{`/tmp/a\\b/k`, `"/tmp/a\\\\b/k"`},
+		{`/tmp/a"b/k`, `"/tmp/a\"b/k"`},
+		{`/tmp/praetor-%h/k`, `"/tmp/praetor-%%h/k"`},
+		{`/tmp/a\b"c%h\\d/k`, `"/tmp/a\\b\"c%%h\\\\d/k"`},
+	} {
+		if got := sshConfigValue(tc.path); got != tc.want {
+			t.Errorf("sshConfigValue(%q) = %q, want %q", tc.path, got, tc.want)
+		}
 	}
 }
 
 // TestSSHArgs_PinnedPathRefusals proves a runtime path ssh would not read verbatim is refused before anything is
-// written: a double quote ends the quoted value, ssh expands ${ without an escape, and a leading ~ on a relative path.
+// written: ssh expands ${ without an escape, and a leading ~ on a relative path.
 func TestSSHArgs_PinnedPathRefusals(t *testing.T) {
 	skipWithoutUnixRuntime(t)
 	e := Executor{Name: "build-executor-0", SSHHost: "192.0.2.20", SSHPort: 22, SSHUser: "runner",
 		KnownHosts: "192.0.2.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture"}
-	for _, tc := range []struct{ dir, want string }{{`with"quote`, "double quote"}, {"${HOME}", "environment variable"}} {
+	for _, tc := range []struct{ dir, want string }{{"${HOME}", "environment variable"}} {
 		t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), tc.dir))
 		if _, err := e.sshArgs("true"); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("runtime path holding %q must be refused with %q, got %v", tc.dir, tc.want, err)
@@ -199,7 +225,7 @@ func skipWithoutUnixRuntime(t *testing.T) {
 func pinnedFileArg(args []string) string {
 	for _, arg := range args {
 		if value, ok := strings.CutPrefix(arg, "-oUserKnownHostsFile="); ok {
-			return strings.ReplaceAll(strings.Trim(value, `"`), "%%", "%")
+			return strings.NewReplacer(`\\`, `\`, `\"`, `"`, "%%", "%").Replace(strings.TrimSuffix(strings.TrimPrefix(value, `"`), `"`))
 		}
 	}
 	return ""
