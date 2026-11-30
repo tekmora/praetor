@@ -137,7 +137,7 @@ func (w RemoteWaiter) choose(readings []executorReading) (Executor, RemoteAdmitI
 // judgeRemote applies the memory policy to one executor reading and gates its CPU on the pod cgroup: the node's load
 // average is not judged, the pod's cpu.pressure is (podCPUGate), and an executor without swap (SwapTotal 0, as a
 // container on a swapless node reports) skips the swap floor (order engine-admit-remote-swap-gate-20261130). The
-// verdict names both; load is the waiting cores per core, the tie-breaker among admitted executors.
+// verdict names both. The node load per core stays the tie-breaker among admitted executors: a preference, not a gate.
 func (w RemoteWaiter) judgeRemote(e Executor, reading executorReading) (Verdict, float64) {
 	policy := w.Policy
 	perCore := defaultMaxLoadPerCore
@@ -161,7 +161,7 @@ func (w RemoteWaiter) judgeRemote(e Executor, reading executorReading) (Verdict,
 	if len(notes) > 0 {
 		verdict.Reason += "; " + strings.Join(notes, "; ")
 	}
-	return verdict, reading.cpuStall / 100
+	return verdict, reading.stats.CPULoad1Min / float64(reading.cores)
 }
 
 // probeExecutors queries all configured remote executors concurrently to obtain system statistics.

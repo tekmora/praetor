@@ -131,7 +131,7 @@ exit "$3"`, "gate", f.head, f.tree, fmt.Sprint(status), "argument with 'quotes' 
 			if code != status || !strings.Contains(out, "planted gate stdout best") {
 				t.Fatalf("wanted best executor with exit %d, got %d, stdout %q, stderr %q", status, code, out, log)
 			}
-			for _, want := range []string{"admitted gate-fixture on best", "busy held: load", "down skipped: probe failed", "planted gate stderr", "GOMAXPROCS="} {
+			for _, want := range []string{"admitted gate-fixture on best", "busy held: pod cpu pressure 60.0%", "down skipped: probe failed", "planted gate stderr", "GOMAXPROCS="} {
 				if !strings.Contains(log, want) {
 					t.Errorf("stderr lacks %q: %q", want, log)
 				}
@@ -737,7 +737,7 @@ cgroup="$ADMIT_STUB_CGROUPS/$host"
 mkdir -p "$cgroup"
 export PRAETOR_ADMIT_CGROUP_DIR="$cgroup"
 write_cgroups() {
-    memmax=$1; memcur=$2; cpumax=$3
+    memmax=$1; memcur=$2; cpumax=$3; stall=${4:-0.00}
     if [ "$memmax" = __UNREADABLE__ ]; then
         rm -f "$cgroup/memory.max"
     else
@@ -745,26 +745,27 @@ write_cgroups() {
     fi
     printf '%s\n' "$memcur" > "$cgroup/memory.current"
     printf '%s\n' "$cpumax" > "$cgroup/cpu.max"
+    printf 'some avg10=%s avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n' "$stall" > "$cgroup/cpu.pressure"
 }
 stub_probe() {
-    load=$1; available=$2; memmax=$3; memcur=$4; cpumax=$5
-    write_cgroups "$memmax" "$memcur" "$cpumax"
+    load=$1; available=$2; memmax=$3; memcur=$4; cpumax=$5; stall=$6
+    write_cgroups "$memmax" "$memcur" "$cpumax" "$stall"
     printf '%s 0 0 1/10 123\n' "$load"
     printf '__PRAETOR_CGROUP_END__\n'
     printf 'MemTotal: 67108864 kB\nMemAvailable: %s kB\nSwapTotal: 33554432 kB\nSwapFree: 33554432 kB\n' "$available"
     printf '__PRAETOR_CGROUP_END__\n'
-    for f in "$cgroup/memory.max" "$cgroup/memory.current" "$cgroup/cpu.max"; do
+    for f in "$cgroup/memory.max" "$cgroup/memory.current" "$cgroup/cpu.max" "$cgroup/cpu.pressure"; do
         cat "$f" 2>/dev/null || echo __MISSING__
         printf '__PRAETOR_CGROUP_END__\n'
     done
 }
 case "$command" in
     *'for f in /proc/loadavg'*)
-        load=1 available=16777216 memmax=` + admitMemoryMaxBytes + ` memcur=0 cpumax="max 100000"
+        load=1 available=16777216 memmax=` + admitMemoryMaxBytes + ` memcur=0 cpumax="max 100000" stall=0.00
         case "$host" in
             adequate) ;;
             best) available=33554432; cpumax="1200000 100000" ;;
-            busy) available=50331648; load=11; cpumax="1200000 100000" ;;
+            busy) available=50331648; load=11; stall=60.00; cpumax="1200000 100000" ;;
             tie-small) load=2 ;;
             tie-large) load=3 ;;
             home) cpumax="1200000 100000" ;;
@@ -778,7 +779,7 @@ case "$command" in
             evict|term-evict|bad-mem|max-mem|large-mem|missing-mem) cpumax="1200000 100000" ;;
             *) exit 99 ;;
         esac
-        stub_probe "$load" "$available" "$memmax" "$memcur" "$cpumax"
+        stub_probe "$load" "$available" "$memmax" "$memcur" "$cpumax" "$stall"
         ;;
     *)
         memmax=` + admitMemoryMaxBytes + `
