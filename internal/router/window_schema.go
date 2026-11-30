@@ -39,6 +39,8 @@ func windowSnapshotDocument(data []byte) (any, error) {
 
 // normalizeSkippedRecords adapts the RC's nil slice for schema validation. A missing member,
 // an empty source list, or any source that did more than skip keeps its original wire shape.
+// TestNullRecordsAdapterExpiresWithTheProducer fails once go.mod pins an epitrop release past the one
+// that writes null: that is the trigger to remove this adapter when the producer writes [].
 func normalizeSkippedRecords(document any, runs []catalog.SourceRun) {
 	root, ok := document.(map[string]any)
 	if !ok || len(runs) == 0 {
