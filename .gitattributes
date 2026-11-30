@@ -110,6 +110,9 @@ internal/adopt/testdata/** text eol=lf
 # internal/flavor/testdata/security-prior holds the Security Scan texts earlier adoptions wrote; their
 # digests (priorGoSecurityDigests) are taken over these exact bytes, so a CRLF checkout must not touch them.
 internal/flavor/testdata/security-prior/** text eol=lf
+# internal/admission/testdata/published-executors.json is a synthetic copy of the published executor
+# inventory shape; its tests replace exact JSON fragments, so it checks out with LF everywhere
+internal/admission/testdata/published-executors.json text eol=lf
 
 # Historical CI renderings use a data extension; preserve their frozen bytes on every checkout.
 internal/flavor/testdata/ci-prior/** text eol=lf
