@@ -15,7 +15,28 @@ import (
 // Order: engine-fr-rule-checks-20261027. Old bytes remain replayable and refresh safely.
 func TestForgeText_PriorTemplate(t *testing.T) {
 	assertPriorDigestsReproduced(t, "testdata/pr-template", priorPRTemplateDigests)
-	prior := mustRead(t, "testdata/pr-template/wrapped.md.prior")
+	for _, file := range []string{"wrapped.md.prior", "standardsctl-cli.md.prior"} {
+		assertPriorTemplateRefresh(t, file)
+	}
+	if got := forge.BodyHardWrapFindings(buildPullRequestTemplate()); len(got) != 0 {
+		t.Fatal(got)
+	}
+}
+
+// Order: fae-engine-pr-template-cli-name-20261201. The checklist names the praetorctl command that
+// the generated hooks and Makefile use, not the legacy standardsctl alias.
+func TestPullRequestTemplate_NamesPraetorctl(t *testing.T) {
+	text := buildPullRequestTemplate()
+	if !strings.Contains(text, "`praetorctl compile-context --verify`") || strings.Contains(text, "standardsctl") {
+		t.Fatalf("checklist must name `praetorctl compile-context --verify`: %q", text)
+	}
+}
+
+// assertPriorTemplateRefresh replays one prior rendering under testdata/pr-template: unedited
+// (LF or CRLF) it refreshes to the current template, edited it stays as the adopter left it.
+func assertPriorTemplateRefresh(t *testing.T, file string) {
+	t.Helper()
+	prior := mustRead(t, filepath.Join("testdata", "pr-template", file))
 	for _, tc := range []struct {
 		name, text string
 		refresh    bool
@@ -24,7 +45,7 @@ func TestForgeText_PriorTemplate(t *testing.T) {
 		{"crlf", strings.ReplaceAll(prior, "\n", "\r\n"), true},
 		{"edited", prior + "Custom paragraph.\n", false},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(file+"/"+tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			path := filepath.Join(root, prTemplateFile)
 			mustWrite(t, path, tc.text)
@@ -41,9 +62,6 @@ func TestForgeText_PriorTemplate(t *testing.T) {
 				t.Fatalf("template refresh=%v: got %q", tc.refresh, got)
 			}
 		})
-	}
-	if got := forge.BodyHardWrapFindings(buildPullRequestTemplate()); len(got) != 0 {
-		t.Fatal(got)
 	}
 }
 
