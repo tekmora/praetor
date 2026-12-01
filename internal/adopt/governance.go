@@ -385,7 +385,7 @@ func reconcilePullRequestTemplate(ctx context.Context, s *adoptSession) error {
 		perm:      filePerm,
 		content:   []byte(buildPullRequestTemplate()),
 		prior:     priorPRTemplateDigests,
-		refreshed: "Refreshed the unedited pull request template to keep each paragraph on one line",
+		refreshed: "Refreshed the unedited pull request template to its current rendering",
 		created:   "Scaffolded pull request template with HISS verification checklist",
 		verified:  "Existing pull request template verified present",
 	})
@@ -607,7 +607,7 @@ func buildPullRequestTemplate() string {
 		"- [ ] Local verification passed: `make verify-all`",
 		"- [ ] No new HISS / NASA Power-of-10 infractions (functions $\\le 60$ LOC)",
 		"- [ ] 3D Tests included (Positive, Negative, Boundary) for public APIs",
-		"- [ ] Agent contexts in sync: `standardsctl compile-context --verify`",
+		"- [ ] Agent contexts in sync: `praetorctl compile-context --verify`",
 		"- [ ] Commit messages adhere to Conventional Commits format",
 	)
 }
@@ -675,4 +675,5 @@ Describe the decision taken and the architectural rationale.
 // Order: engine-fr-rule-checks-20261027. Only unedited prior renderings refresh.
 var priorPRTemplateDigests = map[string]string{
 	"68ab0cf67859f207428dea6901db7121ad32f943838b65f1fe36bf965a7770a2": "template before forge text enforcement",
+	"523db04e188480eb0d5d08d21d400a80afe3c1919de26a776696a6d6a70c8902": "template naming the legacy standardsctl CLI",
 }
