@@ -2977,10 +2977,14 @@ so delete their disable line by hand and wrap the lines it covered.
 
 An unedited pull request template matching a prior digest is refreshed automatically,
 including a CRLF checkout. The current template keeps each paragraph and list item on
-one physical line. Edited copies are preserved. `priorPRTemplateDigests` in
-`internal/adopt/governance.go` records the earlier text, replayed from
-`internal/adopt/testdata/pr-template/wrapped.md.prior`. `TestForgeText_PriorTemplate`
-covers refresh, line endings and preservation. The [forge text policy](git-hooks.md#forge-text-policy)
+one physical line, and its checklist names `praetorctl compile-context --verify`.
+Edited copies are preserved. `priorPRTemplateDigests` in
+`internal/adopt/governance.go` records the earlier texts, replayed from
+`internal/adopt/testdata/pr-template/wrapped.md.prior` (hard-wrapped paragraphs) and
+`internal/adopt/testdata/pr-template/standardsctl-cli.md.prior` (the checklist naming
+the legacy `standardsctl` alias). `TestForgeText_PriorTemplate` covers refresh, line
+endings and preservation for both; `TestPullRequestTemplate_NamesPraetorctl` covers the
+command name. The [forge text policy](git-hooks.md#forge-text-policy)
 explains body wrapping and foreign references.
 
 `internal/adopt/generated_markdown_test.go` and
