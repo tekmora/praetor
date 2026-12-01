@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 
@@ -35,6 +36,7 @@ type executorReading struct {
 	stats      sentinel.HostStats
 	cores      int
 	coreSource string
+	cpuStall   float64 // pod cpu.pressure some avg10, percent
 	err        error
 }
 
@@ -116,18 +118,12 @@ func (w RemoteWaiter) choose(readings []executorReading) (Executor, RemoteAdmitI
 			skipped = append(skipped, fmt.Sprintf("%s skipped: %q", e.Name, "no core count"))
 			continue
 		}
-		policy := w.Policy
-		if w.DefaultLoad {
-			policy.MaxLoad1 = defaultMaxLoadPerCore * float64(reading.cores)
-		}
-		verdict := Judge(reading.stats, policy)
+		verdict, load := w.judgeRemote(e, reading)
 		if !verdict.Admit {
-			skipped = append(skipped, fmt.Sprintf("%s held: %s (%s, load %s)", e.Name, verdict.Reason,
-				ReadingsText(reading.stats), loadText(reading.stats)))
+			skipped = append(skipped, fmt.Sprintf("%s held: %s (%s)", e.Name, verdict.Reason, ReadingsText(reading.stats)))
 			continue
 		}
-		memory := reading.stats.RAMFreeBytes - policy.MinAvailableBytes
-		load := reading.stats.CPULoad1Min / float64(reading.cores)
+		memory := reading.stats.RAMFreeBytes - w.Policy.MinAvailableBytes
 		if !best.Admit || memory > bestMemory || memory == bestMemory && load < bestLoad {
 			selected = e
 			best = verdict
@@ -136,6 +132,36 @@ func (w RemoteWaiter) choose(readings []executorReading) (Executor, RemoteAdmitI
 		}
 	}
 	return selected, bestInfo, best, skipped
+}
+
+// judgeRemote applies the memory policy to one executor reading and gates its CPU on the pod cgroup: the node's load
+// average is not judged, the pod's cpu.pressure is (podCPUGate), and an executor without swap (SwapTotal 0, as a
+// container on a swapless node reports) skips the swap floor (order engine-admit-remote-swap-gate-20261130). The
+// verdict names both. The node load per core stays the tie-breaker among admitted executors: a preference, not a gate.
+func (w RemoteWaiter) judgeRemote(e Executor, reading executorReading) (Verdict, float64) {
+	policy := w.Policy
+	perCore := defaultMaxLoadPerCore
+	if !w.DefaultLoad && reading.cores > 0 {
+		perCore = policy.MaxLoad1 / float64(reading.cores)
+	}
+	stats := reading.stats
+	stats.CPULoadMeasured = false
+	var notes []string
+	if stats.SwapMeasured && stats.SwapTotalBytes == 0 {
+		policy.MinSwapFreeBytes = 0
+		notes = append(notes, "swap floor skipped (executor has no swap)")
+	}
+	verdict := Judge(stats, policy)
+	cpuOK, cpuText := podCPUGate(reading.cpuStall, reading.cores, perCore)
+	notes = append(notes, cpuText)
+	if verdict.Admit && !cpuOK {
+		verdict = Verdict{Reason: cpuText + " over its allowance"}
+		notes = notes[:len(notes)-1]
+	}
+	if len(notes) > 0 {
+		verdict.Reason += "; " + strings.Join(notes, "; ")
+	}
+	return verdict, reading.stats.CPULoad1Min / float64(reading.cores)
 }
 
 // probeExecutors queries all configured remote executors concurrently to obtain system statistics.
@@ -176,8 +202,11 @@ func probeExecutor(ctx context.Context, e Executor) executorReading {
 	if err := e.validate(); err != nil {
 		return executorReading{err: err}
 	}
-	command := remoteProbeCommand()
-	out, err := util.RunCommandBytes(ctx, "", "ssh", procOutputLimit, e.sshArgs(command)...)
+	args, err := e.sshArgs(remoteProbeCommand())
+	if err != nil {
+		return executorReading{err: err}
+	}
+	out, err := util.RunCommandBytes(ctx, "", "ssh", procOutputLimit, args...)
 	if err != nil {
 		return executorReading{err: util.CommandDiagnostic(err, out.Stderr)}
 	}
@@ -185,9 +214,20 @@ func probeExecutor(ctx context.Context, e Executor) executorReading {
 	if err != nil {
 		return executorReading{err: err}
 	}
-	if bytes.Contains(sections[2], []byte("__MISSING__")) || bytes.Contains(sections[3], []byte("__MISSING__")) ||
-		bytes.Contains(sections[4], []byte("__MISSING__")) {
-		return executorReading{err: fmt.Errorf("executor %s: pod cgroup counters unreadable", e.Name)}
+	return readingFromSections(e, sections)
+}
+
+// readingFromSections turns the probe sections (load, meminfo, memory.max, memory.current, cpu.max, cpu.pressure)
+// into one executor reading; an unreadable cgroup counter fails closed by name.
+func readingFromSections(e Executor, sections [][]byte) executorReading {
+	for _, section := range sections[2:6] {
+		if bytes.Contains(section, []byte("__MISSING__")) {
+			return executorReading{err: fmt.Errorf("executor %s: pod cgroup counters unreadable", e.Name)}
+		}
+	}
+	stall, err := parseCPUPressureSome(sections[5])
+	if err != nil {
+		return executorReading{err: fmt.Errorf("executor %s: %w", e.Name, err)}
 	}
 	stats, err := sentinel.ReadLinuxAdmissionStats(bytes.NewReader(sections[0]), bytes.NewReader(sections[1]))
 	if err != nil {
@@ -202,13 +242,28 @@ func probeExecutor(ctx context.Context, e Executor) executorReading {
 	if err != nil {
 		return executorReading{err: err}
 	}
-	return executorReading{stats: stats, cores: cores, coreSource: source}
+	return executorReading{stats: stats, cores: cores, coreSource: source, cpuStall: stall}
 }
 
-// sshArgs constructs standard hardened SSH command-line arguments for remote executor execution.
-func (e Executor) sshArgs(command string) []string {
-	return []string{"-T", "-oBatchMode=yes", "-oConnectTimeout=2", "-oConnectionAttempts=1",
+// sshArgs constructs standard hardened SSH command-line arguments for remote executor execution: the inventory's
+// port, and its pinned known_hosts line in place of the user's known_hosts files when one is declared. A pinned
+// executor also turns off VerifyHostKeyDNS, so a DNSSEC-validated SSHFP record cannot stand in for the pin when the
+// user's ssh_config enables it; an unpinned executor keeps the user's settings.
+func (e Executor) sshArgs(command string) ([]string, error) {
+	pinned, err := e.pinnedKnownHosts()
+	if err != nil {
+		return nil, err
+	}
+	args := []string{"-T", "-oBatchMode=yes", "-oConnectTimeout=2", "-oConnectionAttempts=1",
 		"-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes", "-oForwardAgent=no", "-oControlPath=none",
 		"-oServerAliveInterval=5", "-oServerAliveCountMax=2", "-oStdinNull=no", "-oEscapeChar=none",
-		"-oPermitLocalCommand=no", "-oForkAfterAuthentication=no", "-l", e.SSHUser, "--", e.SSHHost, command}
+		"-oPermitLocalCommand=no", "-oForkAfterAuthentication=no"}
+	if pinned != "" {
+		args = append(args, "-oUserKnownHostsFile="+sshConfigValue(pinned), "-oGlobalKnownHostsFile=/dev/null",
+			"-oKnownHostsCommand=none", "-oVerifyHostKeyDNS=no")
+	}
+	if e.SSHPort > 0 {
+		args = append(args, "-p", strconv.Itoa(e.SSHPort))
+	}
+	return append(args, "-l", e.SSHUser, "--", e.SSHHost, command), nil
 }

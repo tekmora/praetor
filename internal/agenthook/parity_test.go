@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/testsupport"
@@ -381,6 +382,9 @@ func TestParityWithThePythonGuardOnTheEnvironment(t *testing.T) {
 	}
 }
 
+// parityBuildTimeout bounds the praetorctl build of the parity test (the same bound as buildid's binariesBuildTimeout).
+const parityBuildTimeout = 5 * time.Minute
+
 func buildParityPraetorctl(t *testing.T) string {
 	t.Helper()
 	binDir := t.TempDir()
@@ -388,7 +392,11 @@ func buildParityPraetorctl(t *testing.T) string {
 	if runtime.GOOS == "windows" {
 		binName += ".exe"
 	}
-	if _, err := util.RunCommand(context.Background(), "", "go", "build", "-o", filepath.Join(binDir, binName), "../../cmd/standardsctl"); err != nil {
+	// The build runs beside the race stage's other packages, so it gets its own bound instead of util.DefaultCommandTimeout
+	// (30 s, which a loaded pre-push race stage exceeded: "build praetorctl: signal: terminated"), as buildid's tests do.
+	ctx, cancel := context.WithTimeout(t.Context(), parityBuildTimeout)
+	defer cancel()
+	if _, err := util.RunCommand(ctx, "", "go", "build", "-o", filepath.Join(binDir, binName), "../../cmd/standardsctl"); err != nil {
 		t.Fatalf("build praetorctl: %v", err)
 	}
 	return binDir
