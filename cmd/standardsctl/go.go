@@ -5,6 +5,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cordanaLLM/praetor/internal/facilitytest"
 	"github.com/cordanaLLM/praetor/internal/gating"
 	"github.com/cordanaLLM/praetor/internal/govuln"
 	"github.com/cordanaLLM/praetor/internal/sandbox"
@@ -55,13 +57,69 @@ func runGoTest(args []string) error {
 	if _, err := fmt.Fprintln(os.Stderr, note); err != nil {
 		return err
 	}
+	ctx, cancel := commandContext(goTestAggregateTimeout)
+	defer cancel()
+	ctx, args, handled, err := prepareFixtureGate(ctx, args, execFlag)
+	if err != nil || handled {
+		return err
+	}
 	argv, err := goTestArgs(args, execFlag)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := commandContext(goTestAggregateTimeout)
-	defer cancel()
 	return childExitStatus(util.RunCommandPassthrough(ctx, "", "go", os.Stdin, os.Stdout, os.Stderr, argv...))
+}
+
+// fixtureGateRequest splits the explicit gate flag from the go test arguments.
+func fixtureGateRequest(args []string) (explicit bool, rest []string) {
+	if len(args) > 0 && args[0] == "--offline-fixture-gate" {
+		return true, args[1:]
+	}
+	return false, args
+}
+
+// prepareFixtureGate runs selected offline fixtures and sanitizes the child environment.
+func prepareFixtureGate(ctx context.Context, args []string, execFlag string) (context.Context, []string, bool, error) {
+	explicit, rest := fixtureGateRequest(args)
+	scope := os.Getenv("PRAETOR_NATIVE_FIXTURE_GATE")
+	if !explicit && scope == "" {
+		return ctx, rest, false, nil
+	}
+	if scope != "" && scope != "full" && scope != "selected" {
+		return ctx, rest, false, fmt.Errorf("unknown native fixture gate scope %q", scope)
+	}
+	handled, err := runSelectedFixtures(ctx, rest, execFlag, explicit, scope)
+	if err != nil || handled {
+		return ctx, rest, true, err
+	}
+	ctx, err = util.WithCommandEnvironment(ctx, facilitytest.ChildEnvironment())
+	return ctx, rest, false, err
+}
+
+// runSelectedFixtures reports whether a facility runner fully handled the invocation.
+func runSelectedFixtures(ctx context.Context, args []string, execFlag string, explicit bool, scope string) (bool, error) {
+	runner, requested := os.LookupEnv("PRAETOR_GO_TEST_FACILITY_RUNNER")
+	if !explicit && execFlag == "" && !requested {
+		_, err := fmt.Fprintln(os.Stderr, "offline fixture verification was not requested on this execution path")
+		return false, err
+	}
+	handled, err := facilitytest.RunIfSelected(ctx, runner, "go", execFlag, explicit || scope == "full", args, os.Stdout, os.Stderr)
+	if err != nil || handled {
+		return true, fixtureExitStatus(err)
+	}
+	return false, nil
+}
+
+// Facility commands can capture a child diagnostic, so print its context before preserving the exit code.
+func fixtureExitStatus(err error) error {
+	status := childExitStatus(err)
+	var exitStatus exitStatusError
+	if errors.As(status, &exitStatus) {
+		if _, writeErr := fmt.Fprintln(os.Stderr, err); writeErr != nil {
+			return errors.Join(status, writeErr)
+		}
+	}
+	return status
 }
 
 // goTestArgs constructs the command-line argument slice for go test, inserting the gate -exec wrapper.

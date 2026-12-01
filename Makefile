@@ -36,16 +36,18 @@ build:
 
 # -timeout replaces go test's ten-minute default per package: internal/dogfood reached
 # 600 s under -race on the CI runner and panicked mid-suite.
+# Full discovery must include both fixture packages. Explicit TEST_PACKAGES may select only ordinary tests.
+NATIVE_FIXTURE_SCOPE = $(if $(filter file,$(origin TEST_PACKAGES)),full,selected)
 test:
 	$(if $(strip $(TEST_PACKAGES)),,$(error go list selected no test packages; refusing to test a partial list))
 ifneq ($(TEST_COVERPROFILE),)
 	set -e; dir=$$(mktemp -d); tmp=; \
 		trap 'rm -rf "$$dir"; if [ -n "$$tmp" ]; then rm -f "$$tmp"; fi' 0; \
 		tmp=$$(mktemp "$(TEST_COVERPROFILE).XXXXXX"); \
-		$(GO_TEST) -v -race -timeout 30m -covermode=atomic -coverprofile="$$tmp" $(TEST_PACKAGES) ; \
+		PRAETOR_NATIVE_FIXTURE_GATE=$(NATIVE_FIXTURE_SCOPE) $(GO_TEST) -v -race -timeout 30m -covermode=atomic -coverprofile="$$tmp" $(TEST_PACKAGES) ; \
 		mv -f "$$tmp" "$(TEST_COVERPROFILE)"
 else
-	$(GO_TEST) -v -race -timeout 30m $(TEST_PACKAGES)
+	PRAETOR_NATIVE_FIXTURE_GATE=$(NATIVE_FIXTURE_SCOPE) $(GO_TEST) -v -race -timeout 30m $(TEST_PACKAGES)
 endif
 
 stress:
