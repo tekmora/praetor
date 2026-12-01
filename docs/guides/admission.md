@@ -70,7 +70,8 @@ The published form is the object a cluster repository generates, `schemaVersion`
 Another `schemaVersion` is refused by name. `knownHosts` is the executor's known_hosts line: its
 host field must name `host` (or `[host]:port`), and admission writes it to a private file in the
 executor's runtime directory and passes that file to `ssh` in place of the workstation's
-known_hosts files. `port` is 1–65535.
+known_hosts files, with `VerifyHostKeyDNS=no`, so an SSHFP record in DNS cannot stand in for the
+pinned key. `port` is 1–65535.
 
 The bare form is a JSON array of entries that require `name`, `ssh_host`, `ssh_user`,
 `workspace_root`, `memory_gib` and `class`, with optional `ssh_port` and `known_hosts`. `cores` is

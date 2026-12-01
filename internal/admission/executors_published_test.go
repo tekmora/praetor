@@ -5,12 +5,17 @@
 package admission
 
 import (
+	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 const publishedFixture = "testdata/published-executors.json"
@@ -126,7 +131,8 @@ func TestSSHArgs_PinsKnownHosts(t *testing.T) {
 		t.Fatalf("pinned file mode: %v %v", info, err)
 	}
 	if !slices.Contains(args, "-oGlobalKnownHostsFile=/dev/null") || !slices.Contains(args, "2222") ||
-		!slices.Contains(args, "-oStrictHostKeyChecking=yes") || !slices.Contains(args, "-oKnownHostsCommand=none") {
+		!slices.Contains(args, "-oStrictHostKeyChecking=yes") || !slices.Contains(args, "-oKnownHostsCommand=none") ||
+		!slices.Contains(args, "-oVerifyHostKeyDNS=no") {
 		t.Fatalf("ssh arguments: %v", args)
 	}
 }
@@ -236,7 +242,59 @@ func pinnedFileArg(args []string) string {
 func TestSSHArgs_LegacyExecutorPinsNothing(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	plain, err := Executor{Name: "old-0", SSHHost: "192.0.2.30", SSHUser: "runner"}.sshArgs("true")
-	if err != nil || slices.ContainsFunc(plain, func(a string) bool { return strings.Contains(a, "KnownHostsFile") || a == "-p" }) {
+	if err != nil || slices.ContainsFunc(plain, func(a string) bool {
+		return strings.Contains(a, "KnownHostsFile") || strings.Contains(a, "VerifyHostKeyDNS") || a == "-p"
+	}) {
 		t.Fatalf("legacy executor arguments: %v %v", plain, err)
 	}
+}
+
+// TestSSHArgs_PinOverridesDNSKeys proves with ssh -G, against an ssh_config that sets VerifyHostKeyDNS yes, that a
+// pinned executor reaches ssh with VerifyHostKeyDNS off, so a DNSSEC-validated SSHFP record cannot stand in for the
+// pin, while an unpinned executor keeps the user's setting.
+func TestSSHArgs_PinOverridesDNSKeys(t *testing.T) {
+	skipWithoutUnixRuntime(t)
+	sshPath, err := exec.LookPath("ssh")
+	if err != nil {
+		t.Skipf("the ssh -G read-back needs an OpenSSH client on PATH: %v", err)
+	}
+	config := filepath.Join(t.TempDir(), "ssh_config")
+	if err := os.WriteFile(config, []byte("Host *\n  VerifyHostKeyDNS yes\n"), 0o600); err != nil {
+		t.Fatalf("write ssh_config: %v", err)
+	}
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	pinned := Executor{Name: "build-executor-0", SSHHost: "192.0.2.20", SSHPort: 22, SSHUser: "runner",
+		KnownHosts: "192.0.2.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture"}
+	unpinned := Executor{Name: "old-0", SSHHost: "192.0.2.30", SSHUser: "runner"}
+	for _, tc := range []struct {
+		name string
+		e    Executor
+		want string
+	}{{"pinned", pinned, "verifyhostkeydns false"}, {"unpinned", unpinned, "verifyhostkeydns true"}} {
+		args, err := tc.e.sshArgs("true")
+		if err != nil {
+			t.Fatalf("%s sshArgs: %v", tc.name, err)
+		}
+		if got := sshResolvedOption(t, sshPath, config, args, "verifyhostkeydns"); got != tc.want {
+			t.Errorf("%s executor: ssh -G read %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// sshResolvedOption runs ssh -G with one ssh_config and the given arguments and returns the line of one option, "" when
+// ssh printed none.
+func sshResolvedOption(t *testing.T, sshPath, config string, args []string, option string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := util.RunCommand(ctx, "", sshPath, append([]string{"-G", "-F", config}, args...)...)
+	if err != nil {
+		t.Fatalf("ssh -G: %v", err)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, option+" ") {
+			return strings.TrimSpace(line)
+		}
+	}
+	return ""
 }

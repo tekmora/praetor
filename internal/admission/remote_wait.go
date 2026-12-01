@@ -246,7 +246,9 @@ func readingFromSections(e Executor, sections [][]byte) executorReading {
 }
 
 // sshArgs constructs standard hardened SSH command-line arguments for remote executor execution: the inventory's
-// port, and its pinned known_hosts line in place of the user's known_hosts files when one is declared.
+// port, and its pinned known_hosts line in place of the user's known_hosts files when one is declared. A pinned
+// executor also turns off VerifyHostKeyDNS, so a DNSSEC-validated SSHFP record cannot stand in for the pin when the
+// user's ssh_config enables it; an unpinned executor keeps the user's settings.
 func (e Executor) sshArgs(command string) ([]string, error) {
 	pinned, err := e.pinnedKnownHosts()
 	if err != nil {
@@ -257,7 +259,8 @@ func (e Executor) sshArgs(command string) ([]string, error) {
 		"-oServerAliveInterval=5", "-oServerAliveCountMax=2", "-oStdinNull=no", "-oEscapeChar=none",
 		"-oPermitLocalCommand=no", "-oForkAfterAuthentication=no"}
 	if pinned != "" {
-		args = append(args, "-oUserKnownHostsFile="+sshConfigValue(pinned), "-oGlobalKnownHostsFile=/dev/null", "-oKnownHostsCommand=none")
+		args = append(args, "-oUserKnownHostsFile="+sshConfigValue(pinned), "-oGlobalKnownHostsFile=/dev/null",
+			"-oKnownHostsCommand=none", "-oVerifyHostKeyDNS=no")
 	}
 	if e.SSHPort > 0 {
 		args = append(args, "-p", strconv.Itoa(e.SSHPort))
