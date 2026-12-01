@@ -35,6 +35,29 @@ func TestCategoryDays_3D(t *testing.T) {
 	}
 }
 
+// TestResolveCategory_3D proves the one category parser praetorctl audit, the adoption renderer and the emitted gate
+// share: the field wins, a "category X" reason prefix names X in any case with trailing punctuation, anything else
+// names no category (order engine-secrets-category-prefix-shared-20261130).
+func TestResolveCategory_3D(t *testing.T) {
+	cases := []struct{ name, category, reason, want string }{
+		{"field wins over the prefix", "D", "category C: fixture waiver", "D"},
+		{"field kept even when invalid (the expiry check refuses it)", "E", "category C: fixture waiver", "E"},
+		{"prefix with a colon", "", "category C: fixture waiver", "C"},
+		{"prefix in any case with a comma", "", "Category b, short waiver", "B"},
+		{"prefix after spaces with a period", "", "  CATEGORY a. stated interval", "A"},
+		{"unknown prefixed category", "", "category E: fixture waiver", ""},
+		{"prefix word alone", "", "category", ""},
+		{"prefix glued to its letter", "", "categoryC fixture waiver", ""},
+		{"prefix not first", "", "waiver category C", ""},
+		{"empty reason", "", "", ""},
+	}
+	for _, tc := range cases {
+		if got := rules.ResolveCategory(tc.category, tc.reason); got != tc.want {
+			t.Errorf("%s: ResolveCategory(%q, %q) = %q, want %q", tc.name, tc.category, tc.reason, got, tc.want)
+		}
+	}
+}
+
 func TestExpiryProblem_3D(t *testing.T) {
 	// Positive: within 90 days
 	valid := testToday.AddDate(0, 0, 30).Format(rules.DateLayout)

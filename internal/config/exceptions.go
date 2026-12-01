@@ -467,20 +467,10 @@ func (e Exception) ExpiryCategory() string {
 	return e.expiryCategory()
 }
 
-// expiryCategory prefers the field, then a case-insensitive category prefix in the reason.
+// expiryCategory prefers the field, then a case-insensitive category prefix in the reason (rules.ResolveCategory, the
+// parser the emitted secrets gate shares).
 func (e Exception) expiryCategory() string {
-	if e.Category != "" {
-		return e.Category
-	}
-	words := strings.Fields(e.Reason)
-	if len(words) < 2 || !strings.EqualFold(words[0], "category") {
-		return ""
-	}
-	category := strings.ToUpper(strings.TrimRight(words[1], ",:;."))
-	if _, valid := rules.CategoryDays(category); valid {
-		return category
-	}
-	return ""
+	return rules.ResolveCategory(e.Category, e.Reason)
 }
 
 // ExceptionCategoryDays returns the default duration for category, and whether it is valid.

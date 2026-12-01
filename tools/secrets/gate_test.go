@@ -174,6 +174,35 @@ func TestGate_ExceptionsLifecycle_3D(t *testing.T) {
 	})
 }
 
+// TestGate_ExceptionsReasonPrefix_3D proves the emitted gate reads a category named only by the reason prefix as
+// praetorctl audit does, and refuses an unknown prefix as uncategorized (order engine-secrets-category-prefix-shared-20261130).
+func TestGate_ExceptionsReasonPrefix_3D(t *testing.T) {
+	if _, err := exec.LookPath("gitleaks"); err != nil {
+		t.Skip("gitleaks not installed on PATH")
+	}
+
+	t.Run("reason-prefix category excuses its finding", func(t *testing.T) {
+		entries := []rules.Entry{
+			{Path: "creds.py", RuleID: "generic-api-key", Expires: lifecycleDate(5), Entered: lifecycleDate(0), Reason: "category C: prefix-only test waiver"},
+		}
+		out, exitCode := runGateLifecycleCase(t, entries)
+		if exitCode != 0 {
+			t.Fatalf("expected exit code 0 for a reason-prefix category, got %d: %s", exitCode, out)
+		}
+	})
+
+	t.Run("unknown reason-prefix category is refused", func(t *testing.T) {
+		entries := []rules.Entry{
+			{Path: "creds.py", RuleID: "generic-api-key", Expires: lifecycleDate(5), Entered: lifecycleDate(0), Reason: "category E: unknown test waiver"},
+		}
+		out, exitCode := runGateLifecycleCase(t, entries)
+		if exitCode == 0 || !strings.Contains(out, "category is required") {
+			t.Fatalf("expected the unknown prefix refused as uncategorized, got %d: %s", exitCode, out)
+		}
+	})
+
+}
+
 func TestGate_RefScoping_3D(t *testing.T) {
 	if _, err := exec.LookPath("gitleaks"); err != nil {
 		t.Skip("gitleaks not installed on PATH")

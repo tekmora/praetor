@@ -181,6 +181,8 @@ func (s *adoptSession) secretsExceptions(ctx context.Context) ([]config.Exceptio
 	return config.LoadExceptionsFor(ctx, s.repoPath, config.ExceptionRuleSecrets)
 }
 
+// makeSecretsEntries renders the HISS-12 exceptions into the gate's entries, each with the category the audit resolves
+// (rules.ResolveCategory), so the emitted gate judges the entry the audit accepted.
 func makeSecretsEntries(raw []config.Exception) []rules.Entry {
 	var entries []rules.Entry
 	for i := 0; i < len(raw) && i < rules.MaxJudgedEntries; i++ {
@@ -190,7 +192,7 @@ func makeSecretsEntries(raw []config.Exception) []rules.Entry {
 			Fingerprint: raw[i].Fingerprint,
 			Reason:      raw[i].Reason,
 			Expires:     raw[i].Expires,
-			Category:    raw[i].Category,
+			Category:    rules.ResolveCategory(raw[i].Category, raw[i].Reason),
 			Entered:     raw[i].Entered,
 		})
 	}
