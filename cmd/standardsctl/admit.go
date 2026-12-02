@@ -156,7 +156,12 @@ func remainingWait(waitCtx context.Context) (time.Duration, error) {
 	if !ok {
 		return 0, errors.New("admit: --wait budget has no deadline")
 	}
-	return time.Until(deadline), nil
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		// The deadline can pass before the context's timer marks it done.
+		return 0, fmt.Errorf("admit: --wait budget spent before admission: %w", context.DeadlineExceeded)
+	}
+	return remaining, nil
 }
 
 // runAdmittedRemoteStep acquires an executor lease, calculates job parallelism, and executes the step on the admitted remote host.

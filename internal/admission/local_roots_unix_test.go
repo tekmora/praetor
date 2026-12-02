@@ -277,6 +277,32 @@ func TestAdmitExecutorLease_RootReplacedBeforeLock(t *testing.T) {
 	}
 }
 
+// TestAdmitExecutorLease_RootSetKeepsMoving: a root set that changes before every lock refuses by name after
+// maxLeaseRootAttempts attempts instead of retrying without end.
+func TestAdmitExecutorLease_RootSetKeepsMoving(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("local admission requires Linux")
+	}
+	ctx, tmpBase, _ := localRootsFixture(t, true)
+	foreign := false
+	prev := lstatLeaseRoot
+	lstatLeaseRoot = func(name string) (os.FileInfo, error) {
+		info, err := prev(name)
+		if err != nil || name != tmpBase || !foreign {
+			return info, err
+		}
+		return foreignInfo{info}, nil
+	}
+	t.Cleanup(func() { lstatLeaseRoot = prev })
+	attempts := 0
+	leaseRootsResolved = func() { attempts++; foreign = !foreign }
+	t.Cleanup(func() { leaseRootsResolved = nil })
+	_, drop, err := AdmitExecutorLease(ctx, localExecutor, 3)
+	if !errors.Is(err, errLeaseRootsMoved) || drop != nil || attempts != maxLeaseRootAttempts {
+		t.Fatalf("moving root set: got (%t, %v) after %d attempts, want a refusal after %d", drop != nil, err, attempts, maxLeaseRootAttempts)
+	}
+}
+
 // TestProcessGone: an absent procfs entry and a process reaped between open and read (ESRCH) both mean the process
 // exited; any other read failure stays an error.
 func TestProcessGone(t *testing.T) {

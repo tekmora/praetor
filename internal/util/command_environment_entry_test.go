@@ -131,3 +131,17 @@ func TestWithCommandEnvironmentEntry_OverrideCap(t *testing.T) {
 		t.Fatalf("replacing an override at the cap: %v", err)
 	}
 }
+
+// TestWithCommandEnvironment_DropsEarlierOverrides: an isolated environment installed after an override starts from its
+// own entries only, so a parent's override cannot leak into it.
+func TestWithCommandEnvironment_DropsEarlierOverrides(t *testing.T) {
+	marked := markedCommandContext(t, t.Context())
+	entries := []string{"GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_CONFIG_NOSYSTEM=1", "PWD=/explicit"}
+	isolated, err := WithCommandEnvironment(marked, entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := constructedEnvironment(t, isolated, t.TempDir()); !slices.Equal(got, entries) {
+		t.Fatalf("isolated environment after an override: got %q, want %q", got, entries)
+	}
+}

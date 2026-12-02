@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -147,5 +148,15 @@ func TestRunUserDir_FailsClosed(t *testing.T) {
 				t.Fatalf("%s: got (%q, %v), want a refusal", label, got, present)
 			}
 		})
+	}
+}
+
+// TestInheritedLocalLease_OwnerExited: a marker naming a process that has exited is no inherited lease, not an error.
+func TestInheritedLocalLease_OwnerExited(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("local admission requires Linux")
+	}
+	if live, err := InheritedLocalLease(context.Background(), "999999990"); live || err != nil {
+		t.Fatalf("exited owner: got (%v, %v), want (false, nil)", live, err)
 	}
 }

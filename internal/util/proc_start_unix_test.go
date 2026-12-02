@@ -76,8 +76,8 @@ func TestProcStat_MissingPID(t *testing.T) {
 	if _, err := ProcParentPID(root, 4243); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("missing pid parent: %v", err)
 	}
-	if _, err := ProcStartTick(root, 4243); err == nil {
-		t.Fatal("missing pid start tick: no error")
+	if _, err := ProcStartTick(root, 4243); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing pid start tick: %v", err)
 	}
 }
 

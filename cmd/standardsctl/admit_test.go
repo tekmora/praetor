@@ -940,3 +940,33 @@ func TestRunRemoteAdmit_RemainingWaitBudget(t *testing.T) {
 	}
 	f.assertClean(t)
 }
+
+// staleDeadline is a context whose deadline has passed while Err still reports nil, as between the deadline and the
+// timer that marks a context done.
+type staleDeadline struct {
+	context.Context
+	at time.Time
+}
+
+// Deadline reports the planted deadline.
+func (s staleDeadline) Deadline() (time.Time, bool) { return s.at, true }
+
+// Err reports nothing yet.
+func (s staleDeadline) Err() error { return nil }
+
+// TestRemainingWait_Boundaries: a positive remainder passes; a deadline already past (before the timer fires) and a
+// context without a deadline refuse by name instead of reaching the waiter as a zero or negative budget.
+func TestRemainingWait_Boundaries(t *testing.T) {
+	live, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if got, err := remainingWait(live); err != nil || got <= 0 || got > time.Minute {
+		t.Fatalf("live budget: got (%s, %v)", got, err)
+	}
+	past := staleDeadline{Context: context.Background(), at: time.Now().Add(-time.Millisecond)}
+	if got, err := remainingWait(past); !errors.Is(err, context.DeadlineExceeded) || got != 0 {
+		t.Fatalf("deadline passed before the timer: got (%s, %v), want the spent-budget refusal", got, err)
+	}
+	if _, err := remainingWait(context.Background()); err == nil {
+		t.Fatal("a context without a deadline passed")
+	}
+}
