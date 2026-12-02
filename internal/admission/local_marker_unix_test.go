@@ -77,14 +77,11 @@ func TestLocalAncestor_MalformedStatStaysError(t *testing.T) {
 	}
 }
 
-// TestPrivateRunUserDir: only a 0700 directory owned by the caller qualifies; anything else falls back to /tmp.
-func TestPrivateRunUserDir(t *testing.T) {
+// TestPrivateRunUserDir_Qualifies: the caller's own 0700 directory qualifies (positive case).
+func TestPrivateRunUserDir_Qualifies(t *testing.T) {
 	uid := os.Getuid()
 	root := t.TempDir()
 	dir := filepath.Join(root, strconv.Itoa(uid))
-	if _, ok := privateRunUserDir(root, uid); ok {
-		t.Fatal("a missing run-user directory qualified")
-	}
 	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a fixture directory needs the owner search bit; 0o700 is least privilege
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -92,19 +89,51 @@ func TestPrivateRunUserDir(t *testing.T) {
 	if got, ok := privateRunUserDir(root, uid); !ok || got != dir {
 		t.Fatalf("private run-user directory: got (%q, %v)", got, ok)
 	}
-	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission, go_file-permissions_rule-fileperm -- planted wrong mode: the run-user directory must be refused
-	if err := os.Chmod(dir, 0o755); err != nil { // #nosec G302 -- planted wrong mode for the refusal case
+}
+
+// plantPrivateDir creates root/<uid> as the caller's 0700 directory and fails unless it qualifies on its own.
+func plantPrivateDir(t *testing.T, root string, uid int) string {
+	t.Helper()
+	dir := filepath.Join(root, strconv.Itoa(uid))
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a fixture directory needs the owner search bit; 0o700 is least privilege
+	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := privateRunUserDir(root, uid); ok {
-		t.Fatal("a 0755 run-user directory qualified")
+	if _, ok := privateRunUserDir(root, uid); !ok {
+		t.Fatal("positive control: a private run-user directory did not qualify")
 	}
-	link := t.TempDir()
-	if err := os.Symlink(dir, filepath.Join(link, strconv.Itoa(uid))); err != nil {
-		t.Fatal(err)
+	return dir
+}
+
+// TestPrivateRunUserDir_Refusals: a missing entry, a 0755 directory, a regular file and a symlink to a directory that
+// qualifies on its own each fall back to /tmp; each case changes one property of an otherwise private directory.
+func TestPrivateRunUserDir_Refusals(t *testing.T) {
+	uid := os.Getuid()
+	name := strconv.Itoa(uid)
+	cases := map[string]func(t *testing.T, root string) error{
+		"missing": func(*testing.T, string) error { return nil },
+		"mode 0755": func(t *testing.T, root string) error {
+			dir := plantPrivateDir(t, root, uid)
+			// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission, go_file-permissions_rule-fileperm -- planted wrong mode: the run-user directory must be refused
+			return os.Chmod(dir, 0o755) // #nosec G302 -- planted wrong mode for the refusal case
+		},
+		"regular file": func(_ *testing.T, root string) error {
+			return os.WriteFile(filepath.Join(root, name), nil, 0o600)
+		},
+		"symlink to a private directory": func(t *testing.T, root string) error {
+			return os.Symlink(plantPrivateDir(t, t.TempDir(), uid), filepath.Join(root, name))
+		},
 	}
-	if _, ok := privateRunUserDir(link, uid); ok {
-		t.Fatal("a symlinked run-user directory qualified")
+	for label, plant := range cases {
+		t.Run(label, func(t *testing.T) {
+			root := t.TempDir()
+			if err := plant(t, root); err != nil {
+				t.Fatal(err)
+			}
+			if got, ok := privateRunUserDir(root, uid); ok {
+				t.Fatalf("%s qualified as %q", label, got)
+			}
+		})
 	}
 }
 
