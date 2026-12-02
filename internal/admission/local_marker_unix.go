@@ -18,6 +18,9 @@ import (
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
+// localProcRoot is the procfs root the ancestry walk reads; tests point it at a fixture tree.
+var localProcRoot = "/proc"
+
 // inheritedLocalLease captures the process identity before verifying ancestry and lease ownership.
 func inheritedLocalLease(ctx context.Context, owner int) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, leaseIOTimeout)
@@ -41,7 +44,7 @@ func localProcessIdentity(ctx context.Context, pid int) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	tick, err := util.ProcStartTick("/proc", pid)
+	tick, err := util.ProcStartTick(localProcRoot, pid)
 	if err != nil {
 		return "", err
 	}
@@ -59,6 +62,10 @@ func localAncestor(ctx context.Context, owner int) (bool, error) {
 			return false, nil
 		}
 		parent, err := localParentPID(ctx, pid)
+		if errors.Is(err, os.ErrNotExist) {
+			// An intermediate ancestor exited: this process was reparented, so the owner is no longer above it.
+			return false, nil
+		}
 		if err != nil {
 			return false, err
 		}
@@ -72,7 +79,7 @@ func localParentPID(ctx context.Context, pid int) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	parent, err := util.ProcParentPID("/proc", pid)
+	parent, err := util.ProcParentPID(localProcRoot, pid)
 	if err != nil {
 		return 0, fmt.Errorf("admit: read parent of %d: %w", pid, err)
 	}

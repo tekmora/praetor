@@ -41,8 +41,11 @@ and the admission line in the output shows when the step started.
 Local admission allows three concurrent builders by default. Set
 `PRAETOR_ADMIT_MAX_LOCAL_BUILDERS` to change the default or pass `--max-local-builders N`
 for one invocation. Both accept integers from 1 through 256. Every invocation by the same
-Linux user counts slots in `/tmp/praetor-admit-<uid>/praetor-admit-leases/local`,
-including shells and services with different `XDG_RUNTIME_DIR` or `TMPDIR` settings.
+Linux user counts slots in one directory, including shells and services with different
+`XDG_RUNTIME_DIR` or `TMPDIR` settings: `/run/user/<uid>/praetor-admit/praetor-admit-leases/local`
+when `/run/user/<uid>` is a private (0700) directory of that user, otherwise
+`/tmp/praetor-admit-<uid>/praetor-admit-leases/local`. Other users cannot create a directory
+under `/run/user/<uid>`, so a directory planted in `/tmp` cannot block local admission there.
 When all slots are occupied, the caller polls until a lease is released or `--wait`
 expires. The refusal names the occupancy, for example `admit: local builders 3 of 3 busy`.
 

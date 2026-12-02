@@ -15,6 +15,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -94,6 +95,9 @@ func reserveExecutorLease(ctx context.Context, name string, root *os.Root, limit
 	return peers + 1, release, ctx.Err()
 }
 
+// localRunUserRoot is the per-UID runtime directory the local root prefers; tests point it at a fixture.
+var localRunUserRoot = "/run/user"
+
 // executorRuntimeDir selects one UID-owned local root across launch environments.
 // Remote executor accounting retains its XDG and temporary-directory policy.
 func executorRuntimeDir(ctx context.Context, name string) (string, error) {
@@ -101,6 +105,9 @@ func executorRuntimeDir(ctx context.Context, name string) (string, error) {
 	if name == localExecutor {
 		if fixture, ok := ctx.Value(localLeaseTempKey{}).(string); ok {
 			tmp = fixture
+		} else if dir, ok := privateRunUserDir(localRunUserRoot, os.Getuid()); ok {
+			base := filepath.Join(dir, "praetor-admit")
+			return base, ensurePrivateRuntimeDir(base, os.Getuid())
 		}
 	} else {
 		if xdg := os.Getenv("XDG_RUNTIME_DIR"); xdg != "" {
@@ -143,6 +150,19 @@ func executorLeaseDir(ctx context.Context, name string) (string, error) {
 		return "", fmt.Errorf("executor %s: lease directory: %w", name, err)
 	}
 	return dir, nil
+}
+
+// privateRunUserDir returns <root>/<uid> when it is a 0700 directory owned by uid. The local lease root lives there
+// before /tmp: no other user can create it, so a directory planted in /tmp cannot block local admission, and its path
+// depends on the UID alone, not on the launch environment, so every launcher of one user counts the same leases.
+func privateRunUserDir(root string, uid int) (string, bool) {
+	dir := filepath.Join(root, strconv.Itoa(uid))
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return "", false
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return dir, ok && info.IsDir() && info.Mode().Perm() == 0o700 && int(stat.Uid) == uid
 }
 
 // ensurePrivateRuntimeDir ensures that the directory exists with 0700 permissions and is owned by the specified UID.
