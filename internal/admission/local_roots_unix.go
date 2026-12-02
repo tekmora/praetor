@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"syscall"
 
@@ -38,6 +39,13 @@ func executorLeaseDirs(ctx context.Context, name string) ([]string, error) {
 	return []string{dir}, nil
 }
 
+// leaseCandidate is one possible local lease root. skipForeign marks the per-UID temporary path, which another user can
+// create first; nobody but root can create an entry under /run/user/<uid>, so a foreign entry there refuses.
+type leaseCandidate struct {
+	base        string
+	skipForeign bool
+}
+
 // localLeaseDirs returns the local lease directories in lock order. Leases are created in the first usable one: the
 // per-UID temporary root, which outlives a logout, then <run-user>/<uid>/praetor-admit when another user holds the
 // temporary path. Admission counts every usable root, so no lease escapes the cap when either root appears or goes away.
@@ -45,44 +53,77 @@ func localLeaseDirs(ctx context.Context) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return usableLocalLeaseDirs(localLeaseCandidates(ctx), os.Getuid())
+	candidates, err := localLeaseCandidates(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return usableLocalLeaseDirs(candidates, os.Getuid())
 }
 
-// localLeaseCandidates names the candidate roots in lock order. The temporary root is the literal /tmp, never TMPDIR,
-// so launchers with different environments count the same leases.
-func localLeaseCandidates(ctx context.Context) []string {
-	uid := os.Getuid()
-	tmp, runUser := "/tmp", "/run/user"
+// localTempRoot is the temporary directory local leases use: the literal /tmp, never TMPDIR, so launchers with
+// different environments count the same leases; a fixture replaces it.
+func localTempRoot(ctx context.Context) string {
 	if fixture, ok := ctx.Value(localLeaseTempKey{}).(string); ok {
-		tmp, runUser = fixture, ""
+		return fixture
+	}
+	return "/tmp"
+}
+
+// localLeaseCandidates names the candidate roots in lock order. A temporary-root fixture has no run-user root unless
+// withLocalRunUserRoot names one.
+func localLeaseCandidates(ctx context.Context) ([]leaseCandidate, error) {
+	uid := os.Getuid()
+	runUser := "/run/user"
+	if _, ok := ctx.Value(localLeaseTempKey{}).(string); ok {
+		runUser = ""
 		if dir, ok := ctx.Value(localRunUserKey{}).(string); ok {
 			runUser = dir
 		}
 	}
-	candidates := []string{filepath.Join(tmp, fmt.Sprintf("praetor-admit-%d", uid))}
-	if runUser != "" {
-		if dir, ok := privateRunUserDir(runUser, uid); ok {
-			candidates = append(candidates, filepath.Join(dir, "praetor-admit"))
-		}
+	candidates := []leaseCandidate{{base: filepath.Join(localTempRoot(ctx), fmt.Sprintf("praetor-admit-%d", uid)), skipForeign: true}}
+	if runUser == "" {
+		return candidates, nil
 	}
-	return candidates
+	dir, present, err := runUserDir(runUser, uid)
+	if err != nil || !present {
+		return candidates, err
+	}
+	return append(candidates, leaseCandidate{base: filepath.Join(dir, "praetor-admit")}), nil
 }
 
-// usableLocalLeaseDirs creates each candidate's lease directory. Only a root another user holds is skipped: it cannot
-// contain this user's leases. Any other failure refuses, since that root may hold live leases.
-func usableLocalLeaseDirs(candidates []string, uid int) ([]string, error) {
+// runUserDir reports <root>/<uid>: absent is no root; the caller's own 0700 directory is one; anything else (an
+// unreadable entry, another owner, another mode, a file or a link) refuses, since it may hold live leases.
+func runUserDir(root string, uid int) (string, bool, error) {
+	dir := filepath.Join(root, strconv.Itoa(uid))
+	info, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return dir, false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("executor local: run-user directory: %w", err)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !info.IsDir() || info.Mode().Perm() != 0o700 || int(stat.Uid) != uid {
+		return "", false, fmt.Errorf("executor local: %q must be absent or a 0700 directory owned by uid %d", dir, uid)
+	}
+	return dir, true, nil
+}
+
+// usableLocalLeaseDirs creates each candidate's lease directory. Only a temporary root another user holds is skipped:
+// it cannot contain this user's leases. Any other failure refuses, since that root may hold live leases.
+func usableLocalLeaseDirs(candidates []leaseCandidate, uid int) ([]string, error) {
 	dirs := make([]string, 0, len(candidates))
 	var foreign []error
-	for _, base := range candidates {
-		err := ensurePrivateRuntimeDir(base, uid)
-		if errors.Is(err, errForeignLeaseRoot) {
+	for _, candidate := range candidates {
+		err := ensurePrivateRuntimeDir(candidate.base, uid)
+		if candidate.skipForeign && errors.Is(err, errForeignLeaseRoot) {
 			foreign = append(foreign, err)
 			continue
 		}
 		if err != nil {
 			return nil, fmt.Errorf("executor local: lease directory: %w", err)
 		}
-		dir := filepath.Join(base, executorLeasesDir, localExecutor)
+		dir := filepath.Join(candidate.base, executorLeasesDir, localExecutor)
 		// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a lease directory needs the owner search bit; 0o700 is least privilege
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, fmt.Errorf("executor local: lease directory: %w", err)
@@ -96,16 +137,73 @@ func usableLocalLeaseDirs(candidates []string, uid int) ([]string, error) {
 	return dirs, nil
 }
 
-// privateRunUserDir returns <root>/<uid> when it is a 0700 directory owned by uid. No other user can create it, so
-// local leases move there when another user holds the per-UID temporary path.
-func privateRunUserDir(root string, uid int) (string, bool) {
-	dir := filepath.Join(root, strconv.Itoa(uid))
-	info, err := os.Lstat(dir)
-	if err != nil {
-		return "", false
+// maxLeaseRootAttempts bounds the retries when the root set changes between resolving and locking it.
+const maxLeaseRootAttempts = 4
+
+// errLeaseRootsMoved marks a root set that changed between resolution and locking.
+var errLeaseRootsMoved = errors.New("lease roots changed while locking")
+
+// leaseRootsResolved runs after the roots are opened and before they are locked; tests change the roots there.
+var leaseRootsResolved func()
+
+// withLockedLeaseRoots resolves, opens and locks the executor's lease roots in order, checks under the locks that the
+// set and each directory are still current, and runs fn on the locked roots. A root that appeared, vanished or was
+// replaced in between retries, at most maxLeaseRootAttempts times.
+func withLockedLeaseRoots(ctx context.Context, name string, fn func(roots []*os.Root) error) error {
+	for range maxLeaseRootAttempts {
+		err := lockedLeaseRootsOnce(ctx, name, fn)
+		if !errors.Is(err, errLeaseRootsMoved) {
+			return err
+		}
 	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	return dir, ok && info.IsDir() && info.Mode().Perm() == 0o700 && int(stat.Uid) == uid
+	return fmt.Errorf("executor %s: %w %d times, refused", name, errLeaseRootsMoved, maxLeaseRootAttempts)
+}
+
+// lockedLeaseRootsOnce is one attempt of withLockedLeaseRoots.
+func lockedLeaseRootsOnce(ctx context.Context, name string, fn func(roots []*os.Root) error) (resultErr error) {
+	dirs, err := executorLeaseDirs(ctx, name)
+	if err != nil {
+		return err
+	}
+	roots, closeRoots, err := openLeaseRoots(name, dirs)
+	if err != nil {
+		return err
+	}
+	defer func() { resultErr = errors.Join(resultErr, closeRoots()) }()
+	if leaseRootsResolved != nil {
+		leaseRootsResolved()
+	}
+	unlock, err := lockLeaseRoots(ctx, roots)
+	if err != nil {
+		return fmt.Errorf("admit: local builder reservation: %w", err)
+	}
+	defer func() { resultErr = errors.Join(resultErr, unlock()) }()
+	if err := leaseRootsCurrent(ctx, name, dirs, roots); err != nil {
+		return err
+	}
+	return fn(roots)
+}
+
+// leaseRootsCurrent re-resolves the root set under the locks: a different set, or a locked directory that is no longer
+// the one at its path, returns errLeaseRootsMoved.
+func leaseRootsCurrent(ctx context.Context, name string, dirs []string, roots []*os.Root) error {
+	now, err := executorLeaseDirs(ctx, name)
+	if err != nil {
+		return err
+	}
+	if !slices.Equal(now, dirs) {
+		return errLeaseRootsMoved
+	}
+	for i, root := range roots {
+		held, err := root.Stat(".")
+		if err != nil {
+			return fmt.Errorf("executor %s: lease directory: %w", name, err)
+		}
+		if at, err := os.Lstat(dirs[i]); err != nil || !os.SameFile(held, at) {
+			return errLeaseRootsMoved
+		}
+	}
+	return nil
 }
 
 // openLeaseRoots pins each lease directory; the closer releases every root it opened.

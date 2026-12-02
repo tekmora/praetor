@@ -92,31 +92,24 @@ func localParentPID(ctx context.Context, pid int) (int, error) {
 	return parent, ctx.Err()
 }
 
-// localOwnerHasLease checks the existing private lease files in every local root for the marker's holder.
-func localOwnerHasLease(ctx context.Context, owner int, identity string) (live bool, resultErr error) {
-	dirs, err := localLeaseDirs(ctx)
-	if err != nil {
-		return false, err
-	}
-	roots, closeRoots, err := openLeaseRoots(localExecutor, dirs)
-	if err != nil {
-		return false, fmt.Errorf("admit: open local lease directory: %w", err)
-	}
-	defer func() { resultErr = errors.Join(resultErr, closeRoots()) }()
-	// A stale-file scan holds an exclusive flock briefly. Exclude every such scan
-	// for the duration of the identity and liveness checks.
-	unlock, err := lockLeaseRoots(ctx, roots)
+// localOwnerHasLease checks the existing private lease files in every local root for the marker's holder. A stale-file
+// scan holds an exclusive flock briefly, so every root stays locked for the identity and liveness checks.
+func localOwnerHasLease(ctx context.Context, owner int, identity string) (bool, error) {
+	prefix, live := strconv.Itoa(owner)+"-", false
+	err := withLockedLeaseRoots(ctx, localExecutor, func(roots []*os.Root) error {
+		for _, root := range roots {
+			found, err := findLocalOwner(ctx, root, prefix, identity)
+			if found || err != nil {
+				live = found
+				return err
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return false, fmt.Errorf("admit: inspect local lease owner: %w", err)
 	}
-	defer func() { resultErr = errors.Join(resultErr, unlock()) }()
-	prefix := strconv.Itoa(owner) + "-"
-	for _, root := range roots {
-		if found, err := findLocalOwner(ctx, root, prefix, identity); found || err != nil {
-			return found, err
-		}
-	}
-	return false, nil
+	return live, nil
 }
 
 // findLocalOwner matches the ancestor's PID and process start tick to a live lease.

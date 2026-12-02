@@ -46,11 +46,14 @@ Linux user counts the same slots, including shells and services with different
 `/tmp/praetor-admit-<uid>/praetor-admit-leases/local`, which outlives a logout. When another
 user holds that path, new leases go to `/run/user/<uid>/praetor-admit/praetor-admit-leases/local`
 instead, as long as `/run/user/<uid>` is a private (0700) directory of the user; other users
-cannot create a directory there. Admission counts live leases in both directories, so a lease
-still counts when the root it was created in stops being the first choice. With neither
-directory usable, admission refuses and names the path another user holds; providing
-`/run/user/<uid>` (for example with `loginctl enable-linger`) restores it. A directory of the
-user's own with a wrong mode is refused rather than skipped, since it may hold live leases.
+cannot create a directory there. Admission locks both directories in one fixed order, checks
+under the locks that neither appeared, vanished or was replaced since it looked (and looks
+again, a few times at most, if one did), and counts live leases in both, so a lease still
+counts when the root it was created in stops being the first choice. With neither directory
+usable, admission refuses and names the path another user holds; providing `/run/user/<uid>`
+(for example with `loginctl enable-linger`) restores it. A directory of the user's own with a
+wrong mode, and any entry at `/run/user/<uid>` that is not the user's own 0700 directory or
+cannot be read, is refused rather than skipped, since it may hold live leases.
 When all slots are occupied, the caller polls until a lease is released or `--wait`
 expires. The refusal names the occupancy, for example `admit: local builders 3 of 3 busy`.
 

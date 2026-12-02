@@ -915,3 +915,28 @@ pid=$(cat "$ADMIT_STUB_SCOPES/$3")
 kill -KILL "-$pid" 2>/dev/null || :
 echo 'planted scope stopped' >&2
 `
+
+// TestRunRemoteAdmit_RemainingWaitBudget proves the remote wait gets only what the inherited-lease check left of
+// --wait: a spent budget refuses before any executor is read, and a short remainder ends a held wait long before the
+// full --wait would.
+func TestRunRemoteAdmit_RemainingWaitBudget(t *testing.T) {
+	f := newAdmitFixture(t)
+	f.inventory(t, "busy")
+	opts, err := parseAdmit([]string{"--wait", "30s", "--", "true"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spent, cancel := context.WithCancel(rootContext())
+	cancel()
+	if err := runRemoteAdmit(rootContext(), spent, opts, os.Getenv(admitExecutorsEnv)); err == nil || !strings.Contains(err.Error(), "--wait budget spent") {
+		t.Fatalf("spent budget: got %v, want a refusal naming the spent --wait budget", err)
+	}
+	short, cancelShort := context.WithTimeout(rootContext(), 300*time.Millisecond)
+	defer cancelShort()
+	start := time.Now()
+	err = runRemoteAdmit(rootContext(), short, opts, os.Getenv(admitExecutorsEnv))
+	if elapsed := time.Since(start); err == nil || elapsed > 10*time.Second {
+		t.Fatalf("remainder of 300ms: got %v after %s, want a refusal well before the 30s --wait", err, elapsed)
+	}
+	f.assertClean(t)
+}

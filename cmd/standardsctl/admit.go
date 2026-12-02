@@ -67,7 +67,7 @@ func runAdmit(args []string) error {
 	if nested || opts.local || mode == "local" {
 		return runLocalAdmit(ctx, waitCtx, opts, nested)
 	}
-	return runRemoteAdmit(ctx, opts, os.Getenv(admitExecutorsEnv))
+	return runRemoteAdmit(ctx, waitCtx, opts, os.Getenv(admitExecutorsEnv))
 }
 
 // runLocalAdmit waits for local host admission and holds the slot until the step exits.
@@ -121,8 +121,13 @@ func runLocalStep(ctx context.Context, step admission.Step, nested bool) error {
 	return childExitStatus(admission.Run(ctx, step))
 }
 
-// runRemoteAdmit loads the remote executor list, waits for an admitted host, and executes the step remotely.
-func runRemoteAdmit(ctx context.Context, opts admitOptions, path string) error {
+// runRemoteAdmit loads the remote executor list, waits for an admitted host within what is left of the --wait budget
+// in waitCtx (the inherited-lease check may have spent part of it), and executes the step remotely.
+func runRemoteAdmit(ctx, waitCtx context.Context, opts admitOptions, path string) error {
+	remaining, err := remainingWait(waitCtx)
+	if err != nil {
+		return err
+	}
 	if path == "" {
 		return fmt.Errorf("%s must name the remote executor list, or use --local", admitExecutorsEnv)
 	}
@@ -130,7 +135,7 @@ func runRemoteAdmit(ctx context.Context, opts admitOptions, path string) error {
 	if err != nil {
 		return fmt.Errorf("load %s=%q: %w", admitExecutorsEnv, path, err)
 	}
-	waiter := admission.RemoteWaiter{Executors: executors, Policy: opts.policy, MaxWait: opts.wait, Poll: opts.poll,
+	waiter := admission.RemoteWaiter{Executors: executors, Policy: opts.policy, MaxWait: remaining, Poll: opts.poll,
 		DefaultLoad: opts.defaultLoad, Log: os.Stderr}
 	executor, info, verdict, err := waiter.Wait(ctx, opts.label)
 	if err != nil {
@@ -140,6 +145,18 @@ func runRemoteAdmit(ctx context.Context, opts admitOptions, path string) error {
 		return err
 	}
 	return runAdmittedRemoteStep(ctx, opts, executor, info, verdict)
+}
+
+// remainingWait is what is left of the --wait budget in waitCtx; a spent budget refuses.
+func remainingWait(waitCtx context.Context) (time.Duration, error) {
+	if err := waitCtx.Err(); err != nil {
+		return 0, fmt.Errorf("admit: --wait budget spent before admission: %w", err)
+	}
+	deadline, ok := waitCtx.Deadline()
+	if !ok {
+		return 0, errors.New("admit: --wait budget has no deadline")
+	}
+	return time.Until(deadline), nil
 }
 
 // runAdmittedRemoteStep acquires an executor lease, calculates job parallelism, and executes the step on the admitted remote host.

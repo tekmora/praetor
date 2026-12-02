@@ -316,3 +316,21 @@ func TestPinnedKnownHosts_CancelledContext(t *testing.T) {
 		t.Fatalf("cancelled pin wrote %v (%v)", entries, err)
 	}
 }
+
+// TestPinnedKnownHosts_InvalidNameRefused proves a name outside validExecutorName cannot steer the pinned file out of
+// the runtime directory, even through the package-internal caller.
+func TestPinnedKnownHosts_InvalidNameRefused(t *testing.T) {
+	skipWithoutUnixRuntime(t)
+	runtimeDir := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+	line := "192.0.2.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture build-executor-host"
+	for _, name := range []string{"../escape", "local", ""} {
+		e := Executor{Name: name, SSHHost: "192.0.2.20", SSHUser: "runner", KnownHosts: line}
+		if file, err := e.pinnedKnownHosts(context.Background()); err == nil || file != "" {
+			t.Fatalf("name %q: got (%q, %v), want a refusal", name, file, err)
+		}
+	}
+	if entries, err := os.ReadDir(runtimeDir); err != nil || len(entries) != 0 {
+		t.Fatalf("refused names wrote %v (%v)", entries, err)
+	}
+}

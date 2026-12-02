@@ -41,6 +41,42 @@ func AdmitExecutorLease(ctx context.Context, name string, limit int) (concurrent
 	if err := checkExecutorReservation(name, limit); err != nil {
 		return 0, nil, err
 	}
+	if limit == 0 {
+		return admitUncappedLease(ctx, name)
+	}
+	// Serialize local publication and counting so simultaneous contenders cannot
+	// all count one another's tentative leases and turn away from an empty host.
+	resultErr = withLockedLeaseRoots(ctx, name, func(roots []*os.Root) error {
+		var err error
+		concurrent, release, err = reserveCappedLease(ctx, name, roots, limit)
+		return err
+	})
+	if resultErr != nil && release != nil {
+		resultErr = errors.Join(resultErr, release())
+		concurrent, release = 0, nil
+	}
+	return concurrent, release, resultErr
+}
+
+// reserveCappedLease reclaims peers in every root before publishing a reservation in the first root while the caller
+// holds every root's directory lock. When full it returns the live count and a nil release.
+func reserveCappedLease(ctx context.Context, name string, roots []*os.Root, limit int) (int, func() error, error) {
+	if len(roots) == 0 {
+		return 0, nil, fmt.Errorf("executor %s: no lease directory", name)
+	}
+	count, err := countLeaseRoots(ctx, name, "", roots)
+	if err != nil || count >= limit {
+		return count, nil, err
+	}
+	_, release, err := createExecutorLease(ctx, name, roots[0])
+	if err != nil {
+		return 0, nil, err
+	}
+	return count + 1, release, ctx.Err()
+}
+
+// admitUncappedLease publishes a remote lease first, so peers can count it, then counts its peers without a lock.
+func admitUncappedLease(ctx context.Context, name string) (concurrent int, release func() error, resultErr error) {
 	dirs, err := executorLeaseDirs(ctx, name)
 	if err != nil {
 		return 0, nil, err
@@ -56,34 +92,8 @@ func AdmitExecutorLease(ctx context.Context, name string, limit int) (concurrent
 			concurrent, release = 0, nil
 		}
 	}()
-	// Serialize local publication and counting so simultaneous contenders cannot
-	// all count one another's tentative leases and turn away from an empty host.
-	if limit > 0 {
-		unlock, err := lockLeaseRoots(ctx, roots)
-		if err != nil {
-			return 0, nil, fmt.Errorf("admit: local builder reservation: %w", err)
-		}
-		defer func() { resultErr = errors.Join(resultErr, unlock()) }()
-	}
-	return reserveExecutorLease(ctx, name, roots, limit)
-}
-
-// reserveExecutorLease reclaims peers in every root before publishing a capped reservation in the first root while
-// the directory locks are held. Uncapped remote contenders publish first so peers can count them.
-func reserveExecutorLease(ctx context.Context, name string, roots []*os.Root, limit int) (int, func() error, error) {
 	if len(roots) == 0 {
 		return 0, nil, fmt.Errorf("executor %s: no lease directory", name)
-	}
-	if limit > 0 {
-		count, err := countLeaseRoots(ctx, name, "", roots)
-		if err != nil || count >= limit {
-			return count, nil, err
-		}
-		_, release, err := createExecutorLease(ctx, name, roots[0])
-		if err != nil {
-			return 0, nil, err
-		}
-		return count + 1, release, ctx.Err()
 	}
 	ownName, release, err := createExecutorLease(ctx, name, roots[0])
 	if err != nil {
@@ -91,7 +101,7 @@ func reserveExecutorLease(ctx context.Context, name string, roots []*os.Root, li
 	}
 	peers, err := countLeaseRoots(ctx, name, ownName, roots)
 	if err != nil {
-		return 0, nil, errors.Join(err, release())
+		return 0, release, err
 	}
 	return peers + 1, release, ctx.Err()
 }
@@ -129,6 +139,9 @@ func checkExecutorReservation(name string, limit int) error {
 
 // executorLeaseDir creates the private runtime path for a validated remote executor name.
 func executorLeaseDir(ctx context.Context, name string) (string, error) {
+	if !validExecutorName(name) {
+		return "", fmt.Errorf("executor %s: invalid or reserved executor name", name)
+	}
 	base, err := executorRuntimeDir(ctx)
 	if err != nil {
 		return "", fmt.Errorf("executor %s: lease directory: %w", name, err)

@@ -77,21 +77,21 @@ func TestLocalAncestor_MalformedStatStaysError(t *testing.T) {
 	}
 }
 
-// TestPrivateRunUserDir_Qualifies: the caller's own 0700 directory qualifies (positive case).
-func TestPrivateRunUserDir_Qualifies(t *testing.T) {
+// TestRunUserDir_PresentOrAbsent: the caller's own 0700 directory is a root and an absent entry is none (positive and
+// boundary cases).
+func TestRunUserDir_PresentOrAbsent(t *testing.T) {
 	uid := os.Getuid()
 	root := t.TempDir()
-	dir := filepath.Join(root, strconv.Itoa(uid))
-	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a fixture directory needs the owner search bit; 0o700 is least privilege
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		t.Fatal(err)
+	if _, present, err := runUserDir(root, uid); present || err != nil {
+		t.Fatalf("absent run-user directory: got (%v, %v), want no root and no error", present, err)
 	}
-	if got, ok := privateRunUserDir(root, uid); !ok || got != dir {
-		t.Fatalf("private run-user directory: got (%q, %v)", got, ok)
+	dir := plantPrivateDir(t, root, uid)
+	if got, present, err := runUserDir(root, uid); !present || err != nil || got != dir {
+		t.Fatalf("private run-user directory: got (%q, %v, %v)", got, present, err)
 	}
 }
 
-// plantPrivateDir creates root/<uid> as the caller's 0700 directory and fails unless it qualifies on its own.
+// plantPrivateDir creates root/<uid> as the caller's 0700 directory and fails unless it is a root on its own.
 func plantPrivateDir(t *testing.T, root string, uid int) string {
 	t.Helper()
 	dir := filepath.Join(root, strconv.Itoa(uid))
@@ -99,19 +99,18 @@ func plantPrivateDir(t *testing.T, root string, uid int) string {
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := privateRunUserDir(root, uid); !ok {
-		t.Fatal("positive control: a private run-user directory did not qualify")
+	if _, present, err := runUserDir(root, uid); !present || err != nil {
+		t.Fatalf("positive control: a private run-user directory is no root: %v", err)
 	}
 	return dir
 }
 
-// TestPrivateRunUserDir_Refusals: a missing entry, a 0755 directory, a regular file and a symlink to a directory that
-// qualifies on its own each fall back to /tmp; each case changes one property of an otherwise private directory.
-func TestPrivateRunUserDir_Refusals(t *testing.T) {
+// TestRunUserDir_FailsClosed: a 0755 directory, a regular file, a link to a private directory and an unreadable parent
+// each refuse instead of dropping the root, since only root can create the entry and it may hold live leases.
+func TestRunUserDir_FailsClosed(t *testing.T) {
 	uid := os.Getuid()
 	name := strconv.Itoa(uid)
 	cases := map[string]func(t *testing.T, root string) error{
-		"missing": func(*testing.T, string) error { return nil },
 		"mode 0755": func(t *testing.T, root string) error {
 			dir := plantPrivateDir(t, root, uid)
 			// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission, go_file-permissions_rule-fileperm -- planted wrong mode: the run-user directory must be refused
@@ -120,18 +119,32 @@ func TestPrivateRunUserDir_Refusals(t *testing.T) {
 		"regular file": func(_ *testing.T, root string) error {
 			return os.WriteFile(filepath.Join(root, name), nil, 0o600)
 		},
-		"symlink to a private directory": func(t *testing.T, root string) error {
+		"link to a private directory": func(t *testing.T, root string) error {
 			return os.Symlink(plantPrivateDir(t, t.TempDir(), uid), filepath.Join(root, name))
+		},
+		"unreadable parent": func(t *testing.T, root string) error {
+			plantPrivateDir(t, root, uid)
+			t.Cleanup(func() {
+				// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission, go_file-permissions_rule-fileperm -- restore the fixture parent so the test cleanup can remove it
+				if err := os.Chmod(root, 0o700); err != nil { // #nosec G302 -- restores the fixture directory mode
+					t.Error(err)
+				}
+			})
+			// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission, go_file-permissions_rule-fileperm -- planted unreadable parent: the lookup must refuse, not report the root absent
+			return os.Chmod(root, 0) // #nosec G302 -- planted unreadable parent for the refusal case
 		},
 	}
 	for label, plant := range cases {
 		t.Run(label, func(t *testing.T) {
+			if label == "unreadable parent" && os.Geteuid() == 0 {
+				t.Skip("root reads a 0000 directory")
+			}
 			root := t.TempDir()
 			if err := plant(t, root); err != nil {
 				t.Fatal(err)
 			}
-			if got, ok := privateRunUserDir(root, uid); ok {
-				t.Fatalf("%s qualified as %q", label, got)
+			if got, present, err := runUserDir(root, uid); err == nil {
+				t.Fatalf("%s: got (%q, %v), want a refusal", label, got, present)
 			}
 		})
 	}

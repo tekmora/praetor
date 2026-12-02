@@ -200,13 +200,80 @@ func TestLocalOwnerHasLease_SearchesEveryRoot(t *testing.T) {
 	}
 }
 
-// TestLocalLeaseCandidates_IgnoreTMPDIR: without a fixture the temporary root is /tmp whatever TMPDIR says, so a
-// launcher with another TMPDIR counts the same leases. Only path names are computed; nothing is created.
-func TestLocalLeaseCandidates_IgnoreTMPDIR(t *testing.T) {
+// TestLocalTempRoot_IgnoresTMPDIR: without a fixture the temporary root is /tmp whatever TMPDIR says, so a launcher with
+// another TMPDIR counts the same leases.
+func TestLocalTempRoot_IgnoresTMPDIR(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
-	got := localLeaseCandidates(context.Background())
-	if want := filepath.Join("/tmp", "praetor-admit-"+strconv.Itoa(os.Getuid())); len(got) == 0 || got[0] != want {
-		t.Fatalf("candidates with TMPDIR set: got %q, want %q first", got, want)
+	if got := localTempRoot(context.Background()); got != "/tmp" {
+		t.Fatalf("temporary root with TMPDIR set: got %q, want /tmp", got)
+	}
+}
+
+// TestAdmitExecutorLease_RootSetChangesBeforeLock replays the second review's interleaving of 66c2832bf: two leases
+// in the run-user root while another user holds the temporary path; contender A resolves [run-user] and, before it
+// locks, the temporary root becomes usable and contender B takes the third slot there. A must re-resolve under its
+// locks and find the cap full; without the re-check it counts the run-user root alone and admits a fourth builder.
+func TestAdmitExecutorLease_RootSetChangesBeforeLock(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("local admission requires Linux")
+	}
+	ctx, tmpBase, _ := localRootsFixture(t, true)
+	restore := foreignOwner(t, tmpBase)
+	holdLease(t, ctx, 1)
+	holdLease(t, ctx, 2)
+	leaseRootsResolved = func() {
+		leaseRootsResolved = nil
+		restore()
+		holdLease(t, ctx, 3)
+	}
+	t.Cleanup(func() { leaseRootsResolved = nil })
+	count, drop, err := AdmitExecutorLease(ctx, localExecutor, 3)
+	if err != nil || drop != nil || count != 3 {
+		t.Fatalf("contender A after the root set changed: got (%d, %t, %v), want busy at 3", count, drop != nil, err)
+	}
+}
+
+// holdLease takes a local lease under a cap of three until the test ends and requires it to be lease number want.
+func holdLease(t *testing.T, ctx context.Context, want int) {
+	t.Helper()
+	count, release, err := AdmitExecutorLease(ctx, localExecutor, 3)
+	if err != nil || release == nil || count != want {
+		t.Errorf("lease %d: got (%d, %v)", want, count, err)
+		return
+	}
+	t.Cleanup(func() {
+		if err := release(); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+// TestAdmitExecutorLease_RootReplacedBeforeLock: a root removed and recreated between resolving and locking is a
+// different directory at the same path; the check under the locks retries on the new one, so the lease lands where
+// peers count it instead of in the unlinked directory.
+func TestAdmitExecutorLease_RootReplacedBeforeLock(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("local admission requires Linux")
+	}
+	ctx, tmpBase, _ := localRootsFixture(t, false)
+	leaseRootsResolved = func() {
+		leaseRootsResolved = nil
+		if err := os.RemoveAll(tmpBase); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { leaseRootsResolved = nil })
+	count, release, err := AdmitExecutorLease(ctx, localExecutor, 3)
+	if err != nil || release == nil || count != 1 {
+		t.Fatalf("lease after the root was replaced: got (%d, %v)", count, err)
+	}
+	t.Cleanup(func() {
+		if err := release(); err != nil {
+			t.Error(err)
+		}
+	})
+	if got := ownLeases(t, localLeaseDirUnder(tmpBase)); got != 1 {
+		t.Fatalf("recreated root holds %d own leases, want 1", got)
 	}
 }
 
