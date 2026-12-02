@@ -62,6 +62,9 @@ func runAdmit(args []string) error {
 	defer cancel()
 	nested, err := admission.InheritedLocalLease(waitCtx, os.Getenv(admitLocalLeaseEnv))
 	if err != nil {
+		if !opts.local && mode != "local" {
+			return remoteWaitStatus(ctx, waitCtx, err)
+		}
 		return err
 	}
 	if nested || opts.local || mode == "local" {
@@ -124,6 +127,9 @@ func runLocalStep(ctx context.Context, step admission.Step, nested bool) error {
 // readExecutorList loads the remote executor list; tests slow it down to plant a late admission.
 var readExecutorList = admission.ReadExecutors
 
+// admitExecutorLease reserves a remote executor lease; tests delay its return past the wait budget.
+var admitExecutorLease = admission.AdmitExecutorLease
+
 // runRemoteAdmit loads the remote executor list, then waits for an admitted host and reserves its lease within what
 // is left of the --wait budget in waitCtx (the inherited-lease check and the list read may have spent part of it), and
 // executes the step remotely under ctx.
@@ -178,13 +184,17 @@ func remainingWait(waitCtx context.Context) (time.Duration, error) {
 // runAdmittedRemoteStep acquires an executor lease within the wait budget, calculates job parallelism, and executes the
 // step on the admitted remote host under ctx.
 func runAdmittedRemoteStep(ctx, waitCtx context.Context, opts admitOptions, executor admission.Executor, info admission.RemoteAdmitInfo, verdict admission.Verdict) (resultErr error) {
-	concurrent, releaseLease, err := admission.AdmitExecutorLease(waitCtx, executor.Name, 0)
+	concurrent, releaseLease, err := admitExecutorLease(waitCtx, executor.Name, 0)
 	if err != nil {
 		return remoteWaitStatus(ctx, waitCtx, err)
 	}
 	defer func() {
 		resultErr = errors.Join(resultErr, releaseLease())
 	}()
+	// The budget can run out while the reservation closes its roots; nothing starts after it.
+	if _, err := remainingWait(waitCtx); err != nil {
+		return remoteWaitStatus(ctx, waitCtx, err)
+	}
 	info.Concurrent = concurrent
 	info.Jobs = admission.StepParallelismJobs(info.Cores, concurrent)
 	if err := logAdmittedRemote(opts.label, executor.Name, info, verdict); err != nil {

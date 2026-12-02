@@ -1005,3 +1005,55 @@ func TestRemainingWait_Boundaries(t *testing.T) {
 		t.Fatal("a context without a deadline passed")
 	}
 }
+
+// TestRunAdmittedRemoteStep_BudgetSpentDuringReservation plants a reservation whose return outlasts the --wait budget:
+// the lease is released, no step starts and the refusal keeps status 75.
+func TestRunAdmittedRemoteStep_BudgetSpentDuringReservation(t *testing.T) {
+	f := newAdmitFixture(t)
+	f.inventory(t, "best")
+	released := false
+	prev := admitExecutorLease
+	admitExecutorLease = func(ctx context.Context, name string, limit int) (int, func() error, error) {
+		concurrent, release, err := prev(ctx, name, limit)
+		time.Sleep(400 * time.Millisecond)
+		return concurrent, func() error { released = true; return release() }, err
+	}
+	t.Cleanup(func() { admitExecutorLease = prev })
+	opts, err := parseAdmit([]string{"--wait", "30s", "--", "sh", "-c", "echo reserved-ran"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitCtx, cancel := context.WithTimeout(rootContext(), 300*time.Millisecond)
+	defer cancel()
+	out, captureErr := captureStdout(t, func() error {
+		return runRemoteAdmit(rootContext(), waitCtx, opts, os.Getenv(admitExecutorsEnv))
+	})
+	if exitCodeOf(captureErr) != 75 || strings.Contains(out, "reserved-ran") || !released {
+		t.Fatalf("budget spent during the reservation: got %v, stdout %q, released %v; want status 75, no step, a released lease", captureErr, out, released)
+	}
+	f.assertClean(t)
+}
+
+// TestRemoteWaiter_CallerDeadlineKeepsBothCauses: a caller deadline shorter than MaxWait refuses with ErrNoExecutor
+// and keeps context.DeadlineExceeded in the chain.
+func TestRemoteWaiter_CallerDeadlineKeepsBothCauses(t *testing.T) {
+	f := newAdmitFixture(t)
+	f.inventory(t, "busy")
+	executors, err := admission.ReadExecutors(os.Getenv(admitExecutorsEnv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts, err := parseAdmit([]string{"--", "true"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waiter := admission.RemoteWaiter{Executors: executors, Policy: opts.policy, MaxWait: 30 * time.Second, Poll: 20 * time.Millisecond,
+		DefaultLoad: true, Log: io.Discard}
+	ctx, cancel := context.WithTimeout(rootContext(), 200*time.Millisecond)
+	defer cancel()
+	_, _, _, err = waiter.Wait(ctx, "caller-deadline")
+	if !errors.Is(err, admission.ErrNoExecutor) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("caller deadline: got %v, want both ErrNoExecutor and context.DeadlineExceeded", err)
+	}
+	f.assertClean(t)
+}

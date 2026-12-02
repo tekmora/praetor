@@ -576,3 +576,19 @@ func wonEarly(contenders []*localContender) bool {
 	}
 	return false
 }
+
+// TestRunAdmit_RemoteMarkerTimeoutKeepsStatus: on the remote-default path, a marker check that runs out of --wait
+// while the local lease directory is locked refuses with status 75, as any other spent wait budget does, not 1.
+func TestRunAdmit_RemoteMarkerTimeoutKeepsStatus(t *testing.T) {
+	f := newAdmitFixture(t)
+	f.inventory(t, "best")
+	t.Setenv(localMarkerSetting, strconv.Itoa(os.Getppid()))
+	ctx, cancel := context.WithTimeout(rootContext(), 10*time.Second)
+	defer cancel()
+	_, unlock := lockLocalFixtureDirectory(t, ctx)
+	defer unlock()
+	out, log, code := runAdmitCaptured(t, "--wait", "200ms", "--", "sh", "-c", "echo remote-ran")
+	if code != 75 || strings.Contains(out, "remote-ran") {
+		t.Fatalf("marker check past --wait on the remote path: exit %d, stdout %q, stderr %q; want 75 and no step", code, out, log)
+	}
+}

@@ -55,7 +55,7 @@ func (w RemoteWaiter) Wait(ctx context.Context, label string) (Executor, RemoteA
 		if err := ctx.Err(); err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
 				// The caller's wait budget ran out: the same refusal as this waiter's own MaxWait, with the reasons.
-				return Executor{}, RemoteAdmitInfo{}, Verdict{}, fmt.Errorf("admission %s: %w: %s", label, ErrNoExecutor, last)
+				return Executor{}, RemoteAdmitInfo{}, Verdict{}, noExecutorError(ctx, label, last)
 			}
 			return Executor{}, RemoteAdmitInfo{}, Verdict{}, fmt.Errorf("admission %s: %w", label, err)
 		}
@@ -69,7 +69,20 @@ func (w RemoteWaiter) Wait(ctx context.Context, label string) (Executor, RemoteA
 			break
 		}
 	}
-	return Executor{}, RemoteAdmitInfo{}, Verdict{}, fmt.Errorf("admission %s: %w: %s", label, ErrNoExecutor, last)
+	return Executor{}, RemoteAdmitInfo{}, Verdict{}, noExecutorError(ctx, label, last)
+}
+
+// noExecutorError refuses with ErrNoExecutor and the skip reasons, keeping the caller's context error as a second cause
+// when the caller's budget ran out.
+func noExecutorError(ctx context.Context, label, last string) error {
+	err := ctx.Err()
+	if deadline, ok := ctx.Deadline(); err == nil && ok && !time.Now().Before(deadline) {
+		err = context.DeadlineExceeded // passed before the context's timer marked it done
+	}
+	if err != nil {
+		return fmt.Errorf("admission %s: %w: %s: %w", label, ErrNoExecutor, last, err)
+	}
+	return fmt.Errorf("admission %s: %w: %s", label, ErrNoExecutor, last)
 }
 
 // RemoteAdmitInfo names how many cores and jobs the admitted step will use on the executor.

@@ -264,6 +264,9 @@ func (e Executor) pinnedKnownHosts(ctx context.Context) (string, error) {
 	if problem := sshPathProblem(file); problem != "" {
 		return "", fmt.Errorf("executor %s: known_hosts path %q %s", e.Name, file, problem)
 	}
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("executor %s: pin known_hosts: %w", e.Name, err)
+	}
 	if err := util.WriteFileAtomic(file, []byte(e.pinnedLines()), 0o600); err != nil {
 		return "", fmt.Errorf("executor %s: pin known_hosts: %w", e.Name, err)
 	}

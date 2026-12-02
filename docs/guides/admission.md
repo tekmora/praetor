@@ -66,8 +66,9 @@ Known limits of the local cap, each tracked for a follow-up change:
   session ends without lingering) while another user still holds the `/tmp` path. A
   service started with a private `/tmp` (systemd `PrivateTmp=`) counts its own leases
   apart from login shells.
-- **Host reading.** The memory, swap and load reading is not bound by `--wait`, so a
-  stalled filesystem can delay admission past it.
+- **Host and list reading.** The memory, swap and load reading and the read of the remote
+  executor list are not bound by `--wait`, so a stalled filesystem can delay admission
+  past it.
 - **Lease lifetime.** A lease ends with the `praetorctl admit` process. If that process
   dies while a step's grandchild keeps running outside a scope, the slot is free again
   while the grandchild still builds.

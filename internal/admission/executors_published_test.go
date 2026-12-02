@@ -334,3 +334,36 @@ func TestPinnedKnownHosts_InvalidNameRefused(t *testing.T) {
 		t.Fatalf("refused names wrote %v (%v)", entries, err)
 	}
 }
+
+// errAfter reports nil from Err for its first calls, then context.Canceled: a caller cancelled while the pin's
+// directory lookup ran.
+type errAfter struct {
+	context.Context
+	calls, nilCalls int
+}
+
+// Err reports cancellation once nilCalls calls have passed.
+func (c *errAfter) Err() error {
+	c.calls++
+	if c.calls > c.nilCalls {
+		return context.Canceled
+	}
+	return nil
+}
+
+// TestPinnedKnownHosts_CancelledDuringLookup proves cancellation that arrives while the runtime directory is looked
+// up still stops the write: the pin file stays absent.
+func TestPinnedKnownHosts_CancelledDuringLookup(t *testing.T) {
+	skipWithoutUnixRuntime(t)
+	runtimeDir := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+	line := "192.0.2.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture build-executor-host"
+	e := Executor{Name: "build-executor-0", SSHHost: "192.0.2.20", SSHUser: "runner", KnownHosts: line}
+	ctx := &errAfter{Context: context.Background(), nilCalls: 1}
+	if file, err := e.pinnedKnownHosts(ctx); !errors.Is(err, context.Canceled) || file != "" {
+		t.Fatalf("cancelled during lookup: got (%q, %v), want context.Canceled", file, err)
+	}
+	if _, err := os.Stat(filepath.Join(runtimeDir, executorLeasesDir, "build-executor-0", "known_hosts")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("pin file written after cancellation: %v", err)
+	}
+}

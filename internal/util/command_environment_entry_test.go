@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -127,8 +128,18 @@ func TestWithCommandEnvironmentEntry_OverrideCap(t *testing.T) {
 	if _, err := WithCommandEnvironmentEntry(ctx, "PRAETOR_OVERRIDE_EXTRA", "v"); err == nil {
 		t.Fatal("override past the cap accepted")
 	}
-	if _, err := WithCommandEnvironmentEntry(ctx, "PRAETOR_OVERRIDE_000", "w"); err != nil {
+	replaced, err := WithCommandEnvironmentEntry(ctx, "PRAETOR_OVERRIDE_000", "w")
+	if err != nil {
 		t.Fatalf("replacing an override at the cap: %v", err)
+	}
+	var entries []string
+	for _, entry := range constructedEnvironment(t, replaced, "") {
+		if strings.HasPrefix(entry, "PRAETOR_OVERRIDE_000=") {
+			entries = append(entries, entry)
+		}
+	}
+	if !slices.Equal(entries, []string{"PRAETOR_OVERRIDE_000=w"}) {
+		t.Fatalf("replaced override in the child environment: got %q, want exactly PRAETOR_OVERRIDE_000=w", entries)
 	}
 }
 
