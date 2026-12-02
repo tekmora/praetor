@@ -28,6 +28,29 @@ type ShellCodeCommand struct {
 	Words  []ShellCodeWord
 }
 
+// ShellSimpleCommand retains unwrapped argv, the preceding operator and input redirection.
+// Line is one-based. Nested marks a command in a shell substitution.
+type ShellSimpleCommand struct {
+	Words  []ShellCodeWord
+	Before string
+	Line   int
+	Input  bool
+	Nested bool
+}
+
+// ShellSimpleCommands extracts argv without expansions or redirections, and reports when
+// the command bound overflowed separately from malformed shell input.
+func ShellSimpleCommands(script string, maxLines, maxCommands int) (commands []ShellSimpleCommand, overflow, ok bool) {
+	reader, ok := newShellCodeReader(script, maxLines, false)
+	if !ok || maxCommands <= 0 {
+		return nil, false, false
+	}
+	words := shellCodeWords{views: []*shellCodeView{{}}, simpleLimit: maxCommands}
+	reader.words = &words
+	reader.read(nil)
+	return words.simple, words.overBound, reader.readable()
+}
+
 // ShellCodeCommands reads the same shell code as ShellCode and retains source text for
 // each word. The caller can mark opaque literal spans (start byte to exclusive end byte,
 // in LF-normalized source) for text substituted by the script's host before the shell
@@ -69,6 +92,7 @@ type shellCodeView struct {
 	line         int
 	removed      []int
 	origins      []shellSourceOrigin
+	nested       bool
 }
 
 // shellSourceOrigin maps one contiguous part of a command view to its script byte offset.
@@ -97,9 +121,12 @@ func (v *shellCodeView) write(raw, code string, offset int) {
 
 // shellCodeWords keeps substitution commands separate from their enclosing word.
 type shellCodeWords struct {
-	views     []*shellCodeView
-	commands  []ShellCodeCommand
-	overBound bool
+	views       []*shellCodeView
+	commands    []ShellCodeCommand
+	overBound   bool
+	simpleLimit int
+	simple      []ShellSimpleCommand
+	before      string
 }
 
 // masked writes raw source text into active views without emitting corresponding code tokens.
@@ -113,7 +140,7 @@ func (w *shellCodeWords) masked(raw string, offset int) {
 func (w *shellCodeWords) token(raw, code string, before *shellFrame, lexer *shellLexer, depth, line, offset int) {
 	if len(lexer.stack) > depth && shellReadsCommands(lexer.top()) {
 		w.masked(raw, offset)
-		w.views = append(w.views, &shellCodeView{line: line})
+		w.views = append(w.views, &shellCodeView{line: line, nested: true})
 		return
 	}
 	last := len(w.views) - 1
@@ -167,7 +194,7 @@ func (w *shellCodeWords) newline(nextLine, offset int, commands bool) {
 	}
 	last := len(w.views) - 1
 	w.flush(w.views[last])
-	w.views[last] = &shellCodeView{line: nextLine}
+	w.views[last] = &shellCodeView{line: nextLine, nested: w.views[last].nested}
 	for _, view := range w.views[:last] {
 		view.write("\n", "", offset)
 	}
@@ -175,6 +202,10 @@ func (w *shellCodeWords) newline(nextLine, offset int, commands bool) {
 
 // flush parses accumulated view code into shell commands and appends resolved commands.
 func (w *shellCodeWords) flush(view *shellCodeView) {
+	if w.simpleLimit > 0 {
+		w.flushSimple(view)
+		return
+	}
 	commands := splitShellCommands(view.code.String())
 	if len(commands) > maxShellCommands {
 		w.overBound = true
@@ -195,6 +226,47 @@ func (w *shellCodeWords) flush(view *shellCodeView) {
 			Line: view.line, Prefix: prefix, Words: words[start:],
 		})
 	}
+}
+
+// flushSimple collects source argv and keeps operators across logical lines.
+func (w *shellCodeWords) flushSimple(view *shellCodeView) {
+	if w.overBound {
+		return
+	}
+	before := w.before
+	if view.nested {
+		before = "("
+	}
+	commands, complete := splitShellCommandsBounded(view.code.String(), w.simpleLimit+1, true)
+	if !complete {
+		w.overBound = true
+		return
+	}
+	for _, cmd := range commands {
+		before = precedingShellOperator(before, cmd.sep)
+		if len(cmd.words) == 0 {
+			continue
+		}
+		if len(w.simple) >= w.simpleLimit {
+			w.overBound = true
+			return
+		}
+		w.simple = append(w.simple, ShellSimpleCommand{
+			Words: view.sourceWords(cmd, 0), Before: before, Line: view.line + 1, Input: cmd.input, Nested: view.nested,
+		})
+		before = ";"
+	}
+	if !view.nested {
+		w.before = before
+	}
+}
+
+// precedingShellOperator preserves a scope transition across a following empty segment.
+func precedingShellOperator(before, next string) string {
+	if next == "" || (next == ";" && strings.ContainsAny(before, "(){}")) {
+		return before
+	}
+	return next
 }
 
 // sourceWords builds ShellCodeWord records for command arguments by extracting matched source and values.

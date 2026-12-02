@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -30,9 +31,8 @@ import (
 // Host admission for heavy commands (#1131, docs/guides/admission.md). With
 // hooks.admission.enforce set, the pre-tool policy refuses a command that starts a recognised
 // heavy step outside an admitted form, and the refusal names the admitted form. The command
-// is read the way the shell scanner reads a script (hiss.ShellCode): quoted text, comments and
-// here-document bodies are not commands, so a commit message that mentions `make` is not a
-// heavy step. A command the reader cannot follow is refused while enforcement is on.
+// uses the HISS shell lexer to retain argv without interpreting argument data as commands.
+// A command the reader cannot follow is refused while enforcement is on.
 
 const (
 	// admissionMaxLines, admissionMaxSegments and admissionMaxWords bound the reading of one
@@ -106,12 +106,9 @@ var admissionWrappers = map[string]wrapperSpec{
 var admissionPrelude = []string{"!", "if", "then", "else", "elif", "do", "while", "until"}
 
 var (
-	assignmentWord = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
+	assignmentWord = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*\+?=`)
 	labelWord      = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,30}$`)
 	gitPushPattern = regexp.MustCompile(gitPushShape)
-	// segmentSeparators end one simple command: lists, pipes, subshells, groups and command
-	// substitutions (the lexer writes a backquoted one as $(...)).
-	segmentSeparators = regexp.MustCompile(`&&|\|\||[;&|(){}]`)
 	// A directory operand may contain shell literals, but no expansions or unquoted globbing.
 	admissionDirectoryOperand = regexp.MustCompile(`^([^\s'"\x60\\$*?\[\]{}<>()|;&]+|'[^']*'|"([^"\x60$\\]|\\[^\n])*"|\\[^\n])+$`)
 )
@@ -154,6 +151,7 @@ type admissionCheck struct {
 	scopeForm        bool
 	divisor          int
 	workDir          string
+	readScript       func(context.Context, string, string) ([]byte, error)
 	readHost         func() (sentinel.HostStats, error)
 	numCPU           func() int
 	readPullRequests PullRequestHeadReader
@@ -180,6 +178,7 @@ func newAdmissionCheck(settings config.AdmissionSettings) (*admissionCheck, erro
 		shapes:           make([]*regexp.Regexp, 0, len(sources)),
 		scopeForm:        settings.ScopeForm,
 		divisor:          divisor,
+		readScript:       readAdmissionScriptIn,
 		readHost:         admission.HostReader("."),
 		numCPU:           runtime.NumCPU,
 		readPullRequests: defaultPullRequestHeadReader,
@@ -269,28 +268,17 @@ func (c *admissionCheck) judge(command string) Verdict {
 
 // judgeInDir evaluates simple commands with workDir as the base repository directory.
 func (c *admissionCheck) judgeInDir(ctx context.Context, workDir, command string) Verdict {
+	ctx, cancel := context.WithTimeout(ctx, pushTargetTimeout)
+	defer cancel()
 	segments, err := admissionSegments(command)
 	if err != nil {
-		return Verdict{Outcome: Deny, Reason: refusal("HISS", "heavy-step check: "+err.Error())}
+		return admissionScanRefusal(err)
 	}
+	directory := newAdmissionDirectory(workDir)
+	scan := admissionScriptScan{start: workDir, read: c.readScript}
 	var notice string
-	directory := admissionScriptDirectory{current: workDir}
-	for index := 0; index < len(segments) && index < admissionMaxSegments; index++ {
-		seg := segments[index]
-		words := strings.Fields(seg.code)
-		reason, segNotice, script := c.segment(ctx, workDir, words)
-		notice = appendLaneNotice(notice, segNotice)
-		if reason != "" {
-			return Verdict{Outcome: Deny, Reason: reason, Notice: notice}
-		}
-		if workDir == "" {
-			continue
-		}
-		directory.observe(ctx, command, seg, words)
-		if script == "" {
-			continue
-		}
-		verdict := c.judgeScriptInDirectory(ctx, workDir, script, &directory)
+	for _, seg := range segments {
+		verdict := c.judgeCommandSegment(ctx, seg, &directory, &scan)
 		notice = appendLaneNotice(notice, verdict.Notice)
 		if verdict.Outcome == Deny {
 			verdict.Notice = notice
@@ -300,149 +288,213 @@ func (c *admissionCheck) judgeInDir(ctx context.Context, workDir, command string
 	return Verdict{Outcome: Allow, Notice: notice}
 }
 
-// admissionSegment is a simple command, the preceding operator and its one-based source line.
-type admissionSegment struct {
-	code, before string
-	line         int
+// judgeCommandSegment matches a command and inspects a script in its effective directory.
+func (c *admissionCheck) judgeCommandSegment(ctx context.Context, seg hiss.ShellSimpleCommand, directory *admissionScriptDirectory, scan *admissionScriptScan) Verdict {
+	inv, err := c.admissionCommand(seg)
+	if err != nil {
+		return admissionScanRefusal(err)
+	}
+	env := directory.observe(ctx, seg, inv)
+	verdict, matched := c.judgeInvocation(ctx, &inv, scan.start, nil)
+	if matched || inv.admitted || scan.start == "" {
+		return verdict
+	}
+	target, err := admissionScriptPath(inv.arguments())
+	if err != nil {
+		return admissionScanRefusal(err)
+	}
+	if target.name == "" {
+		return verdict
+	}
+	base, err := directory.effective()
+	if err != nil {
+		return admissionScanRefusal(err)
+	}
+	return c.judgeScript(ctx, scan, base, env, inv.wrappers, target)
 }
 
-// admissionSegments splits shell code into bounded simple commands with source lines.
-func admissionSegments(source string) ([]admissionSegment, error) {
-	lines, ok := hiss.ShellCode(source, admissionMaxLines)
+// admissionScanRefusal reports shell input that the admission scanner cannot follow.
+func admissionScanRefusal(err error) Verdict {
+	return Verdict{Outcome: Deny, Reason: refusal("HISS", "heavy-step check: "+err.Error())}
+}
+
+// admissionSegments reads bounded simple commands, preserving the original argv spellings.
+func admissionSegments(source string) ([]hiss.ShellSimpleCommand, error) {
+	segments, overflow, ok := hiss.ShellSimpleCommands(source, admissionMaxLines, admissionMaxSegments)
+	if overflow {
+		return nil, fmt.Errorf("over %d simple commands; split command", admissionMaxSegments)
+	}
 	if !ok {
 		return nil, errors.New("command unreadable (open quote, open here-document or over bound); split command or write it to file first")
-	}
-	var segments []admissionSegment
-	before := ""
-	for i := 0; i < len(lines) && i < admissionMaxLines; i++ {
-		remaining := admissionMaxSegments - len(segments)
-		separators := segmentSeparators.FindAllStringIndex(lines[i], remaining)
-		if len(separators) >= remaining {
-			return nil, fmt.Errorf("over %d simple commands; split command", admissionMaxSegments)
-		}
-		start := 0
-		for j := 0; j < len(separators) && j < admissionMaxSegments; j++ {
-			left, right := separators[j][0], separators[j][1]
-			segments = append(segments, admissionSegment{code: lines[i][start:left], before: before, line: i + 1})
-			start, before = right, lines[i][left:right]
-		}
-		tail := lines[i][start:]
-		segments = append(segments, admissionSegment{code: tail, before: before, line: i + 1})
-		if strings.TrimSpace(tail) != "" {
-			before = ";"
-		}
 	}
 	return segments, nil
 }
 
-// admissionScriptDirectory tracks the directory of a script in a simple command list.
-type admissionScriptDirectory struct {
-	current, change string
-	err             error
-	changes         []hiss.ShellCodeCommand
-	next            int
-	complex         bool
-	andHasCommand   bool
-	conditional     bool
+// admissionShellEnv tracks the two shell variables used for directory and script lookup.
+type admissionShellEnv struct {
+	path              string
+	pathKnown, cdpath bool
 }
 
-// observe records changes even when they are unreadable, deferring refusal until a script uses the directory.
-func (d *admissionScriptDirectory) observe(ctx context.Context, source string, seg admissionSegment, words []string) {
-	if d.err != nil {
+// assign records a shell variable without guessing the value of an expansion.
+func (e *admissionShellEnv) assign(word hiss.ShellCodeWord) {
+	name, value, ok := strings.Cut(word.Value, "=")
+	if !ok {
 		return
 	}
-	d.observeOperator(seg.before)
-	name, plain := admissionDirectoryCommand(words)
-	if !plain {
-		d.complex = true
+	switch name {
+	case "PATH", "PATH+":
+		e.path = value
+		e.pathKnown = name == "PATH" && admissionAssignmentLiteral(word.Text, name)
+	case "CDPATH", "CDPATH+":
+		e.cdpath = true
 	}
-	if name != "" {
-		d.change = name
-		d.conditional = d.conditional || d.andHasCommand
-		if !d.complex {
-			d.current, d.err = d.follow(ctx, source, seg.line)
-		}
-	} else if len(words) > 0 {
+}
+
+// admissionAssignmentLiteral checks the value at the start of an assignment expansion.
+func admissionAssignmentLiteral(text, name string) bool {
+	if raw, ok := strings.CutPrefix(text, name+"="); ok {
+		return raw == "" || admissionLiteral(raw)
+	}
+	return admissionLiteral(text)
+}
+
+// admissionScriptDirectory tracks the directory of a script in a simple command list.
+type admissionScriptDirectory struct {
+	current, change                     string
+	env                                 admissionShellEnv
+	err                                 error
+	complex, andHasCommand, conditional bool
+}
+
+// newAdmissionDirectory captures the inherited lookup variables for one command.
+func newAdmissionDirectory(workDir string) admissionScriptDirectory {
+	search, known := os.LookupEnv("PATH")
+	_, cdpath := os.LookupEnv("CDPATH")
+	return admissionScriptDirectory{current: workDir, env: admissionShellEnv{path: search, pathKnown: known, cdpath: cdpath}}
+}
+
+// observe records directory and variable changes and returns the invocation's local environment.
+func (d *admissionScriptDirectory) observe(ctx context.Context, seg hiss.ShellSimpleCommand, inv admissionInvocation) admissionShellEnv {
+	env := d.env
+	for _, word := range inv.source[:inv.prelude] {
+		env.assign(word)
+	}
+	if !seg.Nested {
+		d.observeVariables(seg, inv, env)
+	}
+	if d.current != "" && d.err == nil {
+		d.observeDirectory(ctx, seg, inv, env.cdpath)
+	}
+	return env
+}
+
+// observeDirectory applies directory builtins and keeps ambiguous transitions for later checks.
+func (d *admissionScriptDirectory) observeDirectory(ctx context.Context, seg hiss.ShellSimpleCommand, inv admissionInvocation, cdpath bool) {
+	d.observeOperator(seg.Before)
+	d.complex = d.complex || seg.Nested || inv.conditional
+	args := inv.arguments()
+	if len(args) == 0 {
+		return
+	}
+	if inv.admitted || !slices.Contains(admissionDirectoryBuiltins, args[0].Value) || !inv.shellBuiltin() {
 		d.andHasCommand = true
+		return
+	}
+	d.change = args[0].Value
+	d.conditional = d.conditional || d.andHasCommand
+	if !d.complex {
+		d.current, d.err = followAdmissionDirectory(ctx, d.current, cdpath, args)
+	}
+}
+
+var admissionDirectoryBuiltins = []string{"cd", "pushd", "popd"}
+
+// observeVariables carries assignments and declarations into following shell commands.
+func (d *admissionScriptDirectory) observeVariables(seg hiss.ShellSimpleCommand, inv admissionInvocation, env admissionShellEnv) {
+	previous := d.env
+	d.updateVariables(inv, env)
+	if !inv.conditional && (seg.Before == "" || seg.Before == ";") {
+		return
+	}
+	if previous.path != d.env.path {
+		d.env.pathKnown = false
+	}
+	d.env.cdpath = previous.cdpath || d.env.cdpath
+}
+
+// updateVariables applies assignments and declarations that affect following commands.
+func (d *admissionScriptDirectory) updateVariables(inv admissionInvocation, env admissionShellEnv) {
+	words := inv.source[inv.prelude:]
+	if len(words) == 0 {
+		d.env = env
+		return
+	}
+	switch words[0].Value {
+	case "export", "readonly", "declare", "typeset", "local":
+		for _, word := range words[1:] {
+			d.env.assign(word)
+		}
+	case "unset":
+		for _, word := range words[1:] {
+			switch word.Value {
+			case "PATH":
+				d.env.pathKnown = false
+			case "CDPATH":
+				d.env.cdpath = false
+			}
+		}
 	}
 }
 
 // observeOperator marks lists and scopes whose effect on the directory cannot be established.
 func (d *admissionScriptDirectory) observeOperator(operator string) {
 	switch operator {
-	case "":
+	case "", "&&":
 	case ";":
 		d.complex = d.complex || d.conditional
 		d.andHasCommand = false
-	case "&&":
 	default:
 		d.complex = true
 	}
 }
 
-// admissionDirectoryCommand identifies direct and built-in directory changes in a segment.
-func admissionDirectoryCommand(words []string) (name string, plain bool) {
-	i := skipPrelude(words)
-	plain = i == 0
-	if i < len(words) && slices.Contains([]string{"builtin", "command"}, words[i]) {
-		i++
+// effective refuses a directory change whose result cannot be established.
+func (d *admissionScriptDirectory) effective() (string, error) {
+	if d.change == "" || (d.err == nil && !d.complex) {
+		return d.current, nil
 	}
-	if i < len(words) && slices.Contains([]string{"cd", "pushd", "popd"}, words[i]) {
-		return words[i], plain
+	if d.err != nil {
+		return "", fmt.Errorf("%s directory change: %w", d.change, d.err)
 	}
-	return "", len(words) == 0 || !slices.Contains(admissionPrelude, words[0])
+	return "", fmt.Errorf("%s directory change: shell control flow is ambiguous", d.change)
 }
 
-// follow pairs the masked directory command with the lexer's original words.
-func (d *admissionScriptDirectory) follow(ctx context.Context, source string, line int) (string, error) {
-	if d.changes == nil {
-		commands, ok := hiss.ShellCodeCommands(source, admissionMaxLines, nil)
-		if !ok {
-			return "", errors.New("command arguments are unreadable")
-		}
-		d.changes = admissionDirectoryCommands(commands)
-	}
-	if d.next >= len(d.changes) || d.changes[d.next].Line != line-1 || d.changes[d.next].Words[0].Text != d.change {
-		return "", errors.New("command arguments could not be located")
-	}
-	words := d.changes[d.next].Words
-	d.next++
-	operand, ok := admissionLiteralDirectory(words)
-	if !ok {
-		return "", errors.New("expected one literal directory operand")
-	}
-	return resolveAdmissionDirectory(ctx, d.current, operand)
-}
-
-// admissionDirectoryCommands keeps only directory commands with source spellings.
-func admissionDirectoryCommands(commands []hiss.ShellCodeCommand) []hiss.ShellCodeCommand {
-	var changes []hiss.ShellCodeCommand
-	for i := 0; i < len(commands) && i < admissionMaxSegments; i++ {
-		cmd := commands[i]
-		if slices.Contains([]string{"cd", "pushd", "popd"}, cmd.Words[0].Value) {
-			changes = append(changes, cmd)
-		}
-	}
-	return changes
-}
-
-// admissionLiteralDirectory accepts one static operand without shell or directory stack expansions.
-func admissionLiteralDirectory(words []hiss.ShellCodeWord) (string, bool) {
+// followAdmissionDirectory follows one static directory operand.
+func followAdmissionDirectory(ctx context.Context, base string, cdpath bool, words []hiss.ShellCodeWord) (string, error) {
 	args := words[1:]
 	if len(args) == 2 && args[0].Value == "--" && words[0].Value == "cd" {
 		args = args[1:]
 	}
-	if len(args) != 1 || words[0].Value == "popd" {
-		return "", false
+	if len(args) != 1 || words[0].Value == "popd" || !admissionLiteral(args[0].Text) || strings.HasPrefix(args[0].Value, "-") || strings.HasPrefix(args[0].Value, "+") {
+		return "", errors.New("expected one literal directory operand")
 	}
-	word := args[0]
-	return word.Value, word.Value != "" && !strings.HasPrefix(word.Text, "~") &&
-		!strings.HasPrefix(word.Value, "-") && !strings.HasPrefix(word.Value, "+") &&
-		admissionDirectoryOperand.MatchString(word.Text)
+	operand := args[0].Value
+	if cdpath && !filepath.IsAbs(operand) {
+		return "", errors.New("relative operand with CDPATH set")
+	}
+	return resolveAdmissionDirectory(ctx, base, operand, true)
 }
 
-// resolveAdmissionDirectory verifies that shell logical and physical directory lookup agree.
-func resolveAdmissionDirectory(ctx context.Context, base, operand string) (string, error) {
+// resolveAdmissionDirectory verifies the directory under the filesystem I/O deadline.
+func resolveAdmissionDirectory(ctx context.Context, base, operand string, logical bool) (string, error) {
+	return awaitAdmissionIO(ctx, admissionScriptIOSlot, func() (string, error) {
+		return admissionDirectoryPath(base, operand, logical)
+	})
+}
+
+// admissionDirectoryPath verifies that shell logical and physical directory lookup agree.
+func admissionDirectoryPath(base, operand string, logical bool) (string, error) {
 	raw, err := admissionAbsolutePath(base, operand)
 	if err != nil {
 		return "", err
@@ -451,158 +503,904 @@ func resolveAdmissionDirectory(ctx context.Context, base, operand string) (strin
 	if err != nil {
 		return "", err
 	}
-	logical := operand
-	if !filepath.IsAbs(logical) {
-		logical = filepath.Join(base, logical)
+	// Stat a child component so an unsearchable or non-directory path fails.
+	if _, err := os.Stat(physical + string(filepath.Separator) + "."); err != nil {
+		return "", err
 	}
-	resolved, err := filepath.EvalSymlinks(filepath.Clean(logical))
+	if !logical {
+		return physical, nil
+	}
+	name := filepath.Clean(joinRepoDir(base, operand))
+	resolved, err := filepath.EvalSymlinks(name)
 	if err != nil {
 		return "", err
 	}
 	if resolved != physical {
 		return "", errors.New("logical and physical paths differ")
 	}
-	// Stat a child component so an unsearchable directory also fails the lookup.
-	_, err = os.Stat(physical + string(filepath.Separator) + ".")
-	if err != nil {
-		return "", err
-	}
-	return filepath.Clean(logical), ctx.Err()
+	return name, nil
 }
 
-// judgeScriptInDirectory refuses a script whose preceding directory change cannot be followed.
-func (c *admissionCheck) judgeScriptInDirectory(ctx context.Context, start, script string, d *admissionScriptDirectory) Verdict {
-	if d.change != "" && (d.err != nil || d.complex) {
-		err := d.err
-		if err == nil {
-			err = errors.New("shell control flow is ambiguous")
-		}
-		return Verdict{Outcome: Deny, Reason: refusal("HISS", fmt.Sprintf("heavy-step check: %s directory change: %v", d.change, err))}
-	}
-	return c.judgeScript(ctx, start, d.current, script)
+// admissionLiteral identifies shell words whose values need no shell expansion.
+func admissionLiteral(raw string) bool {
+	return !strings.HasPrefix(raw, "~") && admissionDirectoryOperand.MatchString(raw)
 }
 
-// segment follows wrappers and returns a refusal, a notice, or a script to inspect.
-func (c *admissionCheck) segment(ctx context.Context, workDir string, words []string) (reason, notice, script string) {
-	words = words[:min(len(words), admissionMaxWords)]
-	i := skipPrelude(words)
-	step := pushJudgement{
-		workDir:   workDir,
-		pushLabel: assignedAdmissionLabel(words[:i]),
+// admissionInvocation retains decoded argv and the wrapper prefix of a simple command.
+type admissionInvocation struct {
+	pushJudgement
+	source              []hiss.ShellCodeWord
+	words               []string
+	wrappers            []admissionWrapper
+	index, prelude      int
+	quoted, conditional bool
+}
+
+// admissionWrapper stores the arguments belonging to one wrapper, excluding the child argv.
+type admissionWrapper struct {
+	name    string
+	args    []hiss.ShellCodeWord
+	envArgs []admissionEnvArg
+}
+
+// admissionCommand decodes argv and identifies the step started by its wrapper chain.
+func (c *admissionCheck) admissionCommand(seg hiss.ShellSimpleCommand) (admissionInvocation, error) {
+	if len(seg.Words) > admissionMaxWords {
+		return admissionInvocation{}, fmt.Errorf("over %d words in a simple command", admissionMaxWords)
 	}
-	for depth := 0; i < len(words) && depth < admissionMaxWrappers; depth++ {
-		name := commandName(words[i])
-		if privilegeInvocationPattern.MatchString(strings.Join(append([]string{name}, words[i+1:]...), " ")) {
-			return refusal("HISS", evasionMessage+"; privilege escalation prohibited: "+name), "", ""
+	inv := admissionInvocation{source: seg.Words, words: make([]string, len(seg.Words))}
+	for i, word := range seg.Words {
+		inv.words[i] = word.Code
+	}
+	inv.prelude = skipPrelude(inv.words)
+	inv.conditional = admissionConditional(inv.words[:inv.prelude])
+	for i, word := range seg.Words {
+		inv.words[i] = word.Value
+	}
+	inv.index = inv.prelude
+	inv.pushLabel = assignedAdmissionLabel(inv.words[:inv.prelude])
+	for depth := 0; inv.index < len(inv.words) && depth < admissionMaxWrappers; depth++ {
+		stop, err := c.advanceInvocation(&inv)
+		if stop || err != nil {
+			return inv, err
 		}
-		if nextStep, isAdmit := admitStep(name, words, i); isAdmit {
-			if nextStep < 0 {
-				return "", "", ""
+	}
+	if inv.index < len(inv.words) {
+		return inv, errors.New("too many command wrappers")
+	}
+	return inv, nil
+}
+
+// admissionConditional reports whether any prelude word is a control-flow keyword.
+func admissionConditional(words []string) bool {
+	for _, word := range words {
+		if slices.Contains(admissionPrelude, word) {
+			return true
+		}
+	}
+	return false
+}
+
+// advanceInvocation follows one wrapper or stops at a matched command.
+func (c *admissionCheck) advanceInvocation(inv *admissionInvocation) (stop bool, err error) {
+	i := inv.index
+	name := commandName(inv.words[i])
+	inv.quoted = inv.quoted || inv.source[i].Text != inv.source[i].Code
+	if privilegeInvocationPattern.MatchString(strings.Join(append([]string{name}, inv.words[i+1:]...), " ")) {
+		return true, fmt.Errorf("%s; privilege escalation prohibited: %s", evasionMessage, name)
+	}
+	if next, admitted := admitStep(name, inv.words, i); admitted {
+		inv.admitted = true
+		if next < 0 {
+			next = len(inv.words)
+		}
+		inv.index = next
+		return false, nil
+	}
+	if shape, ok := c.shape(name, inv.words[i+1:]); ok {
+		inv.name, inv.shape, inv.args = name, shape, inv.words[i+1:]
+		return true, nil
+	}
+	spec, wrapper := admissionWrappers[name]
+	if !wrapper {
+		return true, nil
+	}
+	return false, inv.followWrapper(name, spec)
+}
+
+// followWrapper records wrapper options and locates the child command.
+func (inv *admissionInvocation) followWrapper(name string, spec wrapperSpec) error {
+	i := inv.index
+	if name == "env" {
+		args, length, err := admissionEnvPrefix(inv.source[i+1:])
+		inv.wrappers = append(inv.wrappers, admissionWrapper{name: name, envArgs: args})
+		inv.index += 1 + length
+		return err
+	}
+	if name == "systemd-run" {
+		spec = admissionSystemdWrapper(spec)
+	}
+	next := min(commandAfter(inv.words, i, spec), len(inv.words))
+	if name == "command" && slices.ContainsFunc(inv.words[i+1:next], admissionCommandQuery) {
+		inv.index = len(inv.words)
+		return nil
+	}
+	if name == "systemd-run" {
+		inv.sawSystemdRun = true
+		inv.scopeMissing = missingScopeArgs(inv.words[i+1 : next])
+	}
+	inv.wrappers = append(inv.wrappers, admissionWrapper{name: name, args: inv.source[i+1 : next]})
+	inv.index = next
+	return nil
+}
+
+// admissionCommandQuery reports whether command looks up a tool without running it.
+func admissionCommandQuery(word string) bool {
+	return strings.HasPrefix(word, "-") && strings.ContainsAny(word, "vV")
+}
+
+// arguments returns the terminal command word and its arguments.
+func (inv admissionInvocation) arguments() []hiss.ShellCodeWord {
+	return inv.source[inv.index:]
+}
+
+// shellBuiltin reports whether the command may change the invoking shell's directory.
+func (inv admissionInvocation) shellBuiltin() bool {
+	for _, w := range inv.wrappers {
+		if w.name != "builtin" && w.name != "command" {
+			return false
+		}
+	}
+	return true
+}
+
+// judgeInvocation matches the command against heavy-step shapes and checks its admission.
+func (c *admissionCheck) judgeInvocation(ctx context.Context, inv *admissionInvocation, workDir string, directory *admissionScriptDirectory) (Verdict, bool) {
+	inv.workDir = workDir
+	if inv.shape == "" {
+		return Verdict{Outcome: Allow}, false
+	}
+	if directory != nil && gitPushPattern.MatchString(inv.shape) {
+		effective, err := directory.effective()
+		if err != nil {
+			return admissionScanRefusal(err), true
+		}
+		inv.workDir = effective
+	}
+	reason := c.judgeStep(ctx, &inv.pushJudgement)
+	if reason != "" {
+		return Verdict{Outcome: Deny, Reason: reason, Notice: inv.notice}, true
+	}
+	return Verdict{Outcome: Allow, Notice: inv.notice}, true
+}
+
+// admissionScriptTarget describes a literal script operand and how its caller searches for it.
+type admissionScriptTarget struct {
+	name   string
+	search admissionScriptSearch
+}
+
+type admissionScriptSearch uint8
+
+const (
+	admissionScriptExact admissionScriptSearch = iota
+	admissionScriptOnPATH
+	admissionScriptLocalFirst
+)
+
+// admissionScriptPath identifies a shell file operand or a direct invocation with a .sh suffix.
+func admissionScriptPath(words []hiss.ShellCodeWord) (admissionScriptTarget, error) {
+	if len(words) == 0 {
+		return admissionScriptTarget{}, nil
+	}
+	name := commandName(words[0].Value)
+	switch name {
+	case "bash", "sh", "dash", "zsh":
+		return admissionShellTarget(name, words[1:])
+	default:
+		if strings.HasSuffix(words[0].Value, ".sh") {
+			return admissionTarget(words[0], admissionScriptOnPATH)
+		}
+	}
+	return admissionScriptTarget{}, nil
+}
+
+// admissionTarget rejects a script operand whose filename cannot be determined literally.
+func admissionTarget(word hiss.ShellCodeWord, search admissionScriptSearch) (admissionScriptTarget, error) {
+	if word.Value == "" || !admissionLiteral(word.Text) {
+		return admissionScriptTarget{}, fmt.Errorf("script operand %q is not literal", word.Text)
+	}
+	if strings.ContainsRune(word.Value, '/') || strings.ContainsRune(word.Value, filepath.Separator) || filepath.IsAbs(word.Value) {
+		search = admissionScriptExact
+	}
+	return admissionScriptTarget{name: word.Value, search: search}, nil
+}
+
+// admissionShellFlags collects invocation options that change the shell's input source.
+type admissionShellFlags struct {
+	code, stdin, pathScript bool
+}
+
+// admissionShellTarget separates invocation options from a shell's script filename.
+func admissionShellTarget(shell string, words []hiss.ShellCodeWord) (admissionScriptTarget, error) {
+	flags := admissionShellFlags{pathScript: shell == "bash" || shell == "sh"}
+	i, err := flags.parse(shell, words)
+	switch {
+	case err != nil:
+		return admissionScriptTarget{}, err
+	case flags.code || flags.stdin || i == len(words):
+		return admissionScriptTarget{}, nil
+	case flags.pathScript:
+		return admissionTarget(words[i], admissionScriptLocalFirst)
+	default:
+		return admissionTarget(words[i], admissionScriptExact)
+	}
+}
+
+// parse consumes a shell's invocation options without consuming script arguments.
+func (f *admissionShellFlags) parse(shell string, words []hiss.ShellCodeWord) (int, error) {
+	i := 0
+	for i < len(words) && i < admissionMaxWords {
+		word := words[i]
+		option, end := admissionShellOptionWord(shell, word)
+		if end || !option {
+			if end {
+				i++
 			}
-			step.admitted, i = true, nextStep
+			return i, nil
+		}
+		used, end, err := f.option(shell, word.Value, words[i+1:])
+		i += 1 + used
+		if err != nil {
+			return i, fmt.Errorf("cannot parse %s invocation option %q: %w", shell, word.Text, err)
+		}
+		if end {
+			return i, nil
+		}
+	}
+	return i, nil
+}
+
+// admissionShellOptionWord classifies a literal option or option terminator.
+func admissionShellOptionWord(shell string, word hiss.ShellCodeWord) (option, end bool) {
+	if !admissionLiteral(word.Text) {
+		return false, false
+	}
+	if word.Value == "--" || word.Value == "-" {
+		return true, true
+	}
+	if shell == "zsh" && (word.Value == "+" || word.Value == "+-") {
+		return true, true
+	}
+	return len(word.Value) >= 2 && strings.ContainsRune("-+", rune(word.Value[0])), false
+}
+
+// option reads a shell's long option or short option cluster.
+func (f *admissionShellFlags) option(shell, word string, rest []hiss.ShellCodeWord) (int, bool, error) {
+	if strings.HasPrefix(word, "--") || strings.HasPrefix(word, "+-") {
+		used, err := f.longOption(shell, word, rest)
+		return used, false, err
+	}
+	return f.shortOptions(shell, word, rest)
+}
+
+var admissionBashLong = []string{
+	"--debug", "--debugger", "--dump-po-strings", "--dump-strings", "--help", "--login", "--noediting",
+	"--noprofile", "--norc", "--posix", "--pretty-print", "--restricted", "--verbose", "--version",
+}
+var admissionZshOptionName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]*$`)
+
+// longOption handles long-option spellings and consumes any required value.
+func (f *admissionShellFlags) longOption(shell, word string, rest []hiss.ShellCodeWord) (int, error) {
+	if shell == "zsh" {
+		if word == "--emulate" {
+			return admissionShellRequiredArgument(rest)
+		}
+		if admissionZshOptionName.MatchString(word[2:]) {
+			f.namedOption(word[2:], word[0] == '-')
+			return 0, nil
+		}
+	}
+	if admissionBashOptions(shell) {
+		switch {
+		case word == "--init-file", word == "--rcfile":
+			return admissionShellRequiredArgument(rest)
+		case slices.Contains(admissionBashLong, word):
+			return 0, nil
+		}
+	}
+	return 0, errors.New("unknown long option")
+}
+
+// admissionBashOptions recognises Bash and the Bash-compatible sh invocation options.
+func admissionBashOptions(shell string) bool {
+	return shell == "bash" || shell == "sh"
+}
+
+// admissionShellRequiredArgument requires a separate literal option argument.
+func admissionShellRequiredArgument(rest []hiss.ShellCodeWord) (int, error) {
+	if len(rest) == 0 || !admissionLiteral(rest[0].Text) {
+		return 0, errors.New("expected a literal option argument")
+	}
+	return 1, nil
+}
+
+var admissionShellShort = map[string]string{
+	"bash": "abefhkmnptuvxBCEHPTilrsD",
+	"sh":   "abefhkmnptuvxBCEHPTilrsDImqV",
+	"dash": "aCefnuvxIilmqVEbps",
+	"zsh":  "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+}
+
+// shortOptions handles toggles, file-operand terminators and options that consume a name.
+func (f *admissionShellFlags) shortOptions(shell, word string, rest []hiss.ShellCodeWord) (int, bool, error) {
+	on, end := word[0] == '-', false
+	if len(word) > admissionMaxWords {
+		return 0, false, errors.New("option cluster exceeds the inspection bound")
+	}
+	for i := 1; i < len(word); i++ {
+		ch := word[i]
+		if ch == 'o' || (ch == 'O' && admissionBashOptions(shell)) {
+			used, err := f.optionArgument(shell, word[i+1:], rest, on)
+			return used, end, err
+		}
+		if admissionZshEndsOptions(shell, word, i) {
+			end = true
 			continue
 		}
-		if shape, ok := c.shape(name, words[i+1:]); ok {
-			step.name, step.shape, step.args = name, shape, words[i+1:]
-			return c.judgeStep(ctx, &step), step.notice, ""
+		if err := f.setShortOption(shell, ch, on); err != nil {
+			return 0, false, err
 		}
-		spec, wrapper := admissionWrappers[name]
-		if !wrapper {
-			return "", "", admissionScriptPath(words[i:], step.admitted)
-		}
-		next := commandAfter(words, i, spec)
-		if name == "systemd-run" {
-			step.sawSystemdRun = true
-			step.scopeMissing = missingScopeArgs(words[i+1 : min(next, len(words))])
-		}
-		i = next
 	}
-	return "", "", ""
+	return 0, end, nil
 }
 
-// admissionScriptPath identifies a literal path passed to a shell or invoked directly with a .sh suffix.
-func admissionScriptPath(words []string, admitted bool) string {
-	if admitted {
-		return ""
-	}
-	script := words[0]
-	switch commandName(script) {
-	case "bash", "sh", "dash", "zsh":
-		if len(words) < 2 || strings.HasPrefix(words[1], "-") {
-			return ""
-		}
-		script = words[1]
-	default:
-		if !strings.HasSuffix(script, ".sh") {
-			return ""
-		}
-	}
-	if hasUnresolvedTargetSyntax(script) || strings.ContainsAny(script, "<>") {
-		return ""
-	}
-	return script
+// admissionZshEndsOptions identifies zsh's option terminators within a short cluster.
+func admissionZshEndsOptions(shell, word string, i int) bool {
+	return shell == "zsh" && (word[i] == 'b' || (word[i] == '-' && i == len(word)-1))
 }
 
-// judgeScript checks one bounded script with the command matcher. Scripts invoked
-// from its body are never followed.
-func (c *admissionCheck) judgeScript(ctx context.Context, startDir, workDir, script string) Verdict {
-	body, resolved, err := readAdmissionScript(ctx, startDir, workDir, script)
+// setShortOption records a short option affecting executable input and rejects unknown spellings.
+func (f *admissionShellFlags) setShortOption(shell string, ch byte, on bool) error {
+	switch {
+	case ch == 'c':
+		f.code = true
+	case ch == 's':
+		f.stdin = on
+	case !strings.ContainsRune(admissionShellShort[shell], rune(ch)):
+		return errors.New("unknown short option")
+	}
+	return nil
+}
+
+// optionArgument reads an attached zsh option name or a separate literal argument.
+func (f *admissionShellFlags) optionArgument(shell, attached string, rest []hiss.ShellCodeWord, on bool) (int, error) {
+	switch {
+	case shell == "zsh" && admissionZshOptionName.MatchString(attached):
+		f.namedOption(attached, on)
+		return 0, nil
+	case attached != "":
+		return 0, errors.New("unexpected attached option argument")
+	case len(rest) == 0:
+		return 0, nil // -o by itself prints the option settings.
+	case !admissionLiteral(rest[0].Text):
+		return 0, errors.New("expected a literal option argument")
+	}
+	f.namedOption(rest[0].Value, on)
+	return 1, nil
+}
+
+// namedOption applies the option names that affect script and input selection.
+func (f *admissionShellFlags) namedOption(name string, on bool) {
+	name = strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(name, "-", ""), "_", ""))
+	if rest, negated := strings.CutPrefix(name, "no"); negated {
+		name, on = rest, !on
+	}
+	switch name {
+	case "stdin":
+		f.stdin = on
+	case "pathscript":
+		f.pathScript = on
+	}
+}
+
+// admissionScriptScan stores a worktree root and parsed scripts for a single command check.
+type admissionScriptScan struct {
+	start, root string
+	read        func(context.Context, string, string) ([]byte, error)
+	cache       map[string][]hiss.ShellSimpleCommand
+}
+
+// judgeScript resolves and checks a script in its child directory without recursing into its body.
+func (c *admissionCheck) judgeScript(ctx context.Context, scan *admissionScriptScan, base string, env admissionShellEnv, wrappers []admissionWrapper, target admissionScriptTarget) Verdict {
+	child, err := admissionWrapperContext(ctx, base, env, wrappers)
 	if err != nil {
-		return Verdict{Outcome: Deny, Reason: refusal("HISS", fmt.Sprintf("heavy-step check: script %s unreadable: %v", script, err))}
+		return admissionScanRefusal(err)
 	}
-	if resolved != "" {
-		script = resolved
-	}
-	segments, err := admissionSegments(string(body))
+	script, segments, err := scan.load(ctx, child, target)
 	if err != nil {
-		return Verdict{Outcome: Deny, Reason: refusal("HISS", fmt.Sprintf("heavy-step check: script %s: %v", script, err))}
+		return admissionScanRefusal(fmt.Errorf("script %s unreadable: %w", target.name, err))
 	}
+	directory := admissionScriptDirectory{current: child.dir, env: child.env}
 	var notice string
-	for i := 0; i < len(segments) && i < admissionMaxSegments; i++ {
-		seg := segments[i]
-		reason, segNotice, _ := c.segment(ctx, workDir, strings.Fields(seg.code))
-		notice = appendLaneNotice(notice, segNotice)
-		if reason != "" {
-			reason = fmt.Sprintf("script %s:%d: %s", script, seg.line, strings.TrimPrefix(reason, refusal("HISS", "")))
+	for _, seg := range segments {
+		verdict := c.judgeScriptSegment(ctx, seg, &directory)
+		notice = appendLaneNotice(notice, verdict.Notice)
+		if verdict.Outcome == Deny {
+			reason := fmt.Sprintf("script %s:%d: %s", script, seg.Line, strings.TrimPrefix(verdict.Reason, refusal("HISS", "")))
 			return Verdict{Outcome: Deny, Reason: refusal("HISS", reason), Notice: notice}
 		}
 	}
 	return Verdict{Outcome: Allow, Notice: notice}
 }
 
-// readAdmissionScript resolves a script against the effective directory and reads it through the starting Git root.
-func readAdmissionScript(ctx context.Context, startDir, workDir, script string) ([]byte, string, error) {
-	root, err := repositoryRoot(ctx, startDir)
-	if err != nil || root == "" {
-		return nil, "", err
-	}
-	root, err = filepath.EvalSymlinks(root)
+// judgeScriptSegment checks executable text and heavy commands without following nested scripts.
+func (c *admissionCheck) judgeScriptSegment(ctx context.Context, seg hiss.ShellSimpleCommand, directory *admissionScriptDirectory) Verdict {
+	inv, err := c.admissionCommand(seg)
 	if err != nil {
-		return nil, "", err
+		return admissionScanRefusal(err)
 	}
-	raw, err := admissionAbsolutePath(workDir, script)
+	if err := admissionExecutableText(seg, inv); err != nil {
+		return admissionScanRefusal(err)
+	}
+	directory.observe(ctx, seg, inv)
+	if err := ctx.Err(); err != nil {
+		return admissionScanRefusal(err)
+	}
+	verdict, _ := c.judgeInvocation(ctx, &inv, directory.current, directory)
+	return verdict
+}
+
+// admissionExecutableText requires admission for executable text hidden from a simple-command scan.
+func admissionExecutableText(seg hiss.ShellSimpleCommand, inv admissionInvocation) error {
+	words := inv.arguments()
+	if inv.admitted || len(words) == 0 {
+		return nil
+	}
+	if inv.quoted || (words[0].Value == "eval" && len(words) > 1) {
+		return errors.New("executable shell text requires praetorctl admit")
+	}
+	fromPipe := strings.HasPrefix(seg.Before, "|") && seg.Before != "||"
+	return admissionInterpreterText(words, seg.Input || fromPipe)
+}
+
+// admissionInterpreterText rejects command-string or redirected-stdin shell execution.
+func admissionInterpreterText(words []hiss.ShellCodeWord, redirected bool) error {
+	shell := commandName(words[0].Value)
+	switch shell {
+	case "bash", "sh", "dash", "zsh":
+	case "ash", "ksh", "mksh":
+		shell = "sh"
+	default:
+		return nil
+	}
+	flags := admissionShellFlags{}
+	i, err := flags.parse(shell, words[1:])
 	if err != nil {
-		return nil, "", err
+		return err
+	}
+	stdin := flags.stdin || i == len(words)-1
+	if flags.code || stdin && redirected {
+		return errors.New("executable shell text requires praetorctl admit")
+	}
+	return nil
+}
+
+// admissionChild describes directory and environment local to a wrapped invocation.
+type admissionChild struct {
+	dir string
+	env admissionShellEnv
+}
+
+// admissionWrapperContext follows each wrapper's literal working-directory operand in order.
+func admissionWrapperContext(ctx context.Context, base string, env admissionShellEnv, wrappers []admissionWrapper) (admissionChild, error) {
+	child := admissionChild{dir: base, env: env}
+	for _, wrapper := range wrappers {
+		if err := child.applyWrapper(ctx, wrapper); err != nil {
+			return admissionChild{}, fmt.Errorf("%s script invocation: %w", wrapper.name, err)
+		}
+	}
+	return child, nil
+}
+
+// applyWrapper applies the last directory option, relative to the wrapper's incoming directory.
+func (c *admissionChild) applyWrapper(ctx context.Context, w admissionWrapper) error {
+	var directory string
+	var err error
+	switch w.name {
+	case "env":
+		directory, err = c.env.applyEnvArgs(w.envArgs)
+	case "systemd-run":
+		directory, err = c.systemdDirectory(w)
+	case "command":
+		c.env.pathKnown = c.env.pathKnown && !slices.ContainsFunc(w.args, func(word hiss.ShellCodeWord) bool { return word.Value == "-p" })
+	}
+	if err != nil || directory == "" {
+		return err
+	}
+	c.dir, err = resolveAdmissionDirectory(ctx, c.dir, directory, false)
+	return err
+}
+
+// systemdDirectory reads the service's working-directory and environment options.
+func (c *admissionChild) systemdDirectory(w admissionWrapper) (string, error) {
+	scoped := slices.ContainsFunc(w.args, func(word hiss.ShellCodeWord) bool { return word.Value == "--scope" })
+	c.env.pathKnown = c.env.pathKnown && scoped
+	spec := admissionSystemdWrapper(admissionWrappers[w.name])
+	var directory string
+	for i := 0; i < len(w.args) && i < admissionMaxWords; i++ {
+		option, arg, next := admissionWrapperOption(w.args, spec.values, i)
+		i = next
+		dir, err := c.systemdArgument(option, arg)
+		if err != nil {
+			return "", err
+		}
+		if dir != "" {
+			directory = dir
+		}
+	}
+	if scoped && directory == "" {
+		return directory, nil
+	}
+	if !filepath.IsAbs(directory) || strings.ContainsRune(directory, '%') {
+		return "", errors.New("expected a literal absolute systemd working-directory operand")
+	}
+	return directory, nil
+}
+
+// admissionSystemdWrapper adds options needed when resolving the child's filesystem.
+func admissionSystemdWrapper(spec wrapperSpec) wrapperSpec {
+	spec.values = append(slices.Clone(spec.values), "--root-directory", "--root-image")
+	return spec
+}
+
+// admissionWrapperOption decodes a long or short option with an attached or separate operand.
+func admissionWrapperOption(args []hiss.ShellCodeWord, values []string, i int) (string, hiss.ShellCodeWord, int) {
+	word := args[i]
+	if name, _, ok := strings.Cut(word.Value, "="); ok && strings.HasPrefix(name, "--") {
+		return name, admissionWordSuffix(word, len(name)+1), i
+	}
+	if len(word.Value) > 2 && slices.Contains(values, word.Value[:2]) {
+		return word.Value[:2], admissionWordSuffix(word, 2), i
+	}
+	if slices.Contains(values, word.Value) {
+		if i+1 < len(args) {
+			return word.Value, args[i+1], i + 1
+		}
+		return word.Value, hiss.ShellCodeWord{}, i
+	}
+	return word.Value, word, i
+}
+
+// admissionWordSuffix extracts an attached operand whose option prefix is written literally.
+func admissionWordSuffix(word hiss.ShellCodeWord, from int) hiss.ShellCodeWord {
+	if from > len(word.Value) {
+		return hiss.ShellCodeWord{}
+	}
+	if len(word.Text) < from || word.Text[:from] != word.Value[:from] {
+		if admissionLiteral(word.Text) {
+			return hiss.ShellCodeWord{Value: word.Value[from:], Text: word.Text}
+		}
+		return hiss.ShellCodeWord{}
+	}
+	return hiss.ShellCodeWord{Value: word.Value[from:], Text: word.Text[from:]}
+}
+
+// systemdArgument updates the environment and locates child working-directory options.
+func (c *admissionChild) systemdArgument(option string, arg hiss.ShellCodeWord) (string, error) {
+	switch option {
+	case "-d", "--same-dir":
+		return c.dir, nil
+	case "--working-directory":
+		return admissionWrapperDirectory(arg)
+	case "-p", "--property":
+		return admissionSystemdDirectoryProperty(arg)
+	case "--root-directory", "--root-image", "-H", "--host", "-M", "--machine", "-R", "--same-root-dir":
+		return "", errors.New("cannot resolve a script through a changed root")
+	case "-E", "--setenv":
+		c.env.assign(arg)
+	}
+	return "", nil
+}
+
+// admissionSystemdDirectoryProperty handles systemd properties that affect script lookup.
+func admissionSystemdDirectoryProperty(arg hiss.ShellCodeWord) (string, error) {
+	switch name, _, _ := strings.Cut(arg.Value, "="); name {
+	case "WorkingDirectory":
+		return admissionWrapperDirectory(admissionWordSuffix(arg, len(name)+1))
+	case "RootDirectory", "RootImage":
+		return "", errors.New("cannot resolve a script through a changed root")
+	default:
+		return "", nil
+	}
+}
+
+// admissionEnvArg records an env option with its source operand.
+type admissionEnvArg struct {
+	option string
+	arg    hiss.ShellCodeWord
+}
+
+// admissionEnvPrefix parses env options and assignments up to its child argv.
+func admissionEnvPrefix(words []hiss.ShellCodeWord) ([]admissionEnvArg, int, error) {
+	var args []admissionEnvArg
+	i := 0
+	for i < len(words) && i < admissionMaxWords {
+		if words[i].Value == "--" {
+			i++
+			break
+		}
+		if !strings.HasPrefix(words[i].Value, "-") {
+			break
+		}
+		opts, next, err := admissionEnvOption(words, i)
+		if err != nil {
+			return nil, i, err
+		}
+		args = append(args, opts...)
+		i = next
+	}
+	args, i = admissionEnvAssignments(words, args, i)
+	return args, i, nil
+}
+
+// admissionEnvAssignments collects the literal argument span for env's assignments.
+func admissionEnvAssignments(words []hiss.ShellCodeWord, args []admissionEnvArg, i int) ([]admissionEnvArg, int) {
+	for i < len(words) && i < admissionMaxWords && strings.Contains(words[i].Value, "=") {
+		args = append(args, admissionEnvArg{arg: words[i]})
+		i++
+	}
+	return args, i
+}
+
+// admissionEnvOption normalizes GNU env's short clusters and long options.
+func admissionEnvOption(words []hiss.ShellCodeWord, i int) ([]admissionEnvArg, int, error) {
+	word := words[i]
+	if !admissionLiteral(word.Text) && !strings.HasPrefix(word.Text, "-") {
+		return nil, i, errors.New("env option spelling cannot be determined")
+	}
+	if strings.HasPrefix(word.Value, "--") {
+		return admissionEnvLongOption(words, i)
+	}
+	if word.Value == "-" {
+		return []admissionEnvArg{{option: "-i"}}, i + 1, nil
+	}
+	return admissionEnvShortOptions(words, i)
+}
+
+// admissionEnvLongOption extracts the value of an env long option when it takes one.
+func admissionEnvLongOption(words []hiss.ShellCodeWord, i int) ([]admissionEnvArg, int, error) {
+	word := words[i]
+	name, _, attached := strings.Cut(word.Value, "=")
+	switch name {
+	case "--split-string", "--env0-from":
+		return nil, i, errors.New("env arguments or environment cannot be determined")
+	case "--chdir", "--unset", "--argv0":
+		return admissionEnvValueOption(words, i, name, len(name)+1, attached)
+	case "--ignore-environment", "--null", "--debug", "--default-signal", "--ignore-signal", "--block-signal",
+		"--list-signal-handling", "--help", "--version":
+		return []admissionEnvArg{{option: name}}, i + 1, nil
+	default:
+		return nil, i, fmt.Errorf("cannot parse env invocation option %q", name)
+	}
+}
+
+// admissionEnvShortOptions consumes a cluster of env flags and an optional final value.
+func admissionEnvShortOptions(words []hiss.ShellCodeWord, i int) ([]admissionEnvArg, int, error) {
+	word := words[i].Value
+	if len(word) > admissionMaxWords {
+		return nil, i, errors.New("env option cluster exceeds the inspection bound")
+	}
+	var args []admissionEnvArg
+	for j := 1; j < len(word); j++ {
+		name := "-" + word[j:j+1]
+		switch word[j] {
+		case 'i', 'v', '0':
+			args = append(args, admissionEnvArg{option: name})
+		case 'C', 'u', 'a':
+			option, next, err := admissionEnvValueOption(words, i, name, j+1, j+1 < len(word))
+			return append(args, option...), next, err
+		default:
+			return nil, i, fmt.Errorf("cannot parse env invocation option %q", name)
+		}
+	}
+	return args, i + 1, nil
+}
+
+// admissionEnvValueOption consumes an attached or separate operand for one env option.
+func admissionEnvValueOption(words []hiss.ShellCodeWord, i int, name string, prefix int, attached bool) ([]admissionEnvArg, int, error) {
+	if attached {
+		return []admissionEnvArg{{option: name, arg: admissionWordSuffix(words[i], prefix)}}, i + 1, nil
+	}
+	if i+1 >= len(words) {
+		return nil, i, fmt.Errorf("%s requires an operand", name)
+	}
+	return []admissionEnvArg{{option: name, arg: words[i+1]}}, i + 2, nil
+}
+
+// applyEnvArgs applies env's changes, keeping its last working-directory option.
+func (e *admissionShellEnv) applyEnvArgs(args []admissionEnvArg) (string, error) {
+	var directory string
+	for _, option := range args {
+		dir, err := e.argument(option.option, option.arg)
+		if err != nil {
+			return "", err
+		}
+		if dir != "" {
+			directory = dir
+		}
+	}
+	return directory, nil
+}
+
+// argument decodes env directory options and lookup-variable changes.
+func (e *admissionShellEnv) argument(option string, arg hiss.ShellCodeWord) (string, error) {
+	switch option {
+	case "-C", "--chdir":
+		return admissionWrapperDirectory(arg)
+	case "-", "-i", "--ignore-environment":
+		*e = admissionShellEnv{}
+	case "-u", "--unset":
+		switch arg.Value {
+		case "PATH":
+			e.pathKnown = false
+		case "CDPATH":
+			e.cdpath = false
+		}
+	case "":
+		e.assign(arg)
+	}
+	return "", nil
+}
+
+// admissionWrapperDirectory refuses directory operands that need shell expansion.
+func admissionWrapperDirectory(arg hiss.ShellCodeWord) (string, error) {
+	if arg.Value == "" || !admissionLiteral(arg.Text) {
+		return "", errors.New("expected a literal working-directory operand")
+	}
+	return arg.Value, nil
+}
+
+// load resolves the target and caches the parsed file by its resolved path.
+func (s *admissionScriptScan) load(ctx context.Context, child admissionChild, target admissionScriptTarget) (string, []hiss.ShellSimpleCommand, error) {
+	if s.root == "" {
+		root, err := admissionScriptRoot(ctx, s.start)
+		if err != nil || root == "" {
+			return "", nil, err
+		}
+		s.root = root
+	}
+	file, err := awaitAdmissionIO(ctx, admissionScriptIOSlot, func() (admissionScriptFile, error) {
+		return resolveAdmissionScript(s.root, child, target)
+	})
+	if err != nil || file.relative == "" {
+		return "", nil, err
+	}
+	segments, err := s.parse(ctx, file)
+	return file.relative, segments, err
+}
+
+// parse reads a resolved file once while preserving the original confined opening path.
+func (s *admissionScriptScan) parse(ctx context.Context, file admissionScriptFile) ([]hiss.ShellSimpleCommand, error) {
+	if segments, ok := s.cache[file.relative]; ok {
+		return segments, nil
+	}
+	body, err := awaitAdmissionIO(ctx, admissionScriptIOSlot, func() ([]byte, error) {
+		return s.read(ctx, s.root, file.openPath)
+	})
+	if err != nil {
+		return nil, err
+	}
+	segments, err := admissionSegments(string(body))
+	if err != nil {
+		return nil, err
+	}
+	if s.cache == nil {
+		s.cache = make(map[string][]hiss.ShellSimpleCommand)
+	}
+	s.cache[file.relative] = segments
+	return segments, nil
+}
+
+// admissionScriptRoot resolves the physical worktree used to confine script reads.
+func admissionScriptRoot(ctx context.Context, start string) (string, error) {
+	return awaitAdmissionIO(ctx, admissionScriptIOSlot, func() (string, error) {
+		root, err := repositoryRoot(ctx, start)
+		if err != nil || root == "" {
+			return root, err
+		}
+		return filepath.EvalSymlinks(root)
+	})
+}
+
+// admissionScriptFile holds a cache key and the original path relative to the pinned root.
+type admissionScriptFile struct {
+	relative, openPath string
+}
+
+// resolveAdmissionScript locates a script and checks its worktree boundary.
+func resolveAdmissionScript(root string, child admissionChild, target admissionScriptTarget) (admissionScriptFile, error) {
+	raw, err := admissionScriptAbsolutePath(child, target)
+	if err != nil {
+		return admissionScriptFile{}, err
 	}
 	resolved, err := filepath.EvalSymlinks(raw)
 	if err != nil {
-		return nil, "", err
+		return admissionScriptFile{}, err
 	}
 	rel, inside := relativeToRoot(root, resolved)
 	if !inside {
 		if _, wasInside := relativeToRoot(root, raw); wasInside {
-			return nil, "", errors.New("script path leaves the worktree")
+			return admissionScriptFile{}, errors.New("script path leaves the worktree")
 		}
 		_, err := os.Stat(raw)
-		return nil, "", errors.Join(err, ctx.Err())
+		return admissionScriptFile{}, err
 	}
 	rootPrefix := strings.TrimSuffix(filepath.ToSlash(root), "/") + "/"
 	rawRel, ok := strings.CutPrefix(filepath.ToSlash(raw), rootPrefix)
 	if !ok || rawRel == "" {
-		return nil, "", errors.New("script path cannot be opened from the worktree root")
+		return admissionScriptFile{}, errors.New("script path cannot be opened from the worktree root")
 	}
-	body, err := readAdmissionScriptIn(ctx, root, filepath.FromSlash(rawRel))
-	return body, filepath.ToSlash(rel), err
+	return admissionScriptFile{relative: filepath.ToSlash(rel), openPath: filepath.FromSlash(rawRel)}, nil
+}
+
+// admissionScriptAbsolutePath chooses explicit, interpreter-local or executable PATH lookup.
+func admissionScriptAbsolutePath(child admissionChild, target admissionScriptTarget) (string, error) {
+	switch target.search {
+	case admissionScriptExact:
+		return admissionAbsolutePath(child.dir, target.name)
+	case admissionScriptLocalFirst:
+		local, err := admissionAbsolutePath(child.dir, target.name)
+		if err != nil {
+			return "", err
+		}
+		if _, err := os.Stat(local); !errors.Is(err, os.ErrNotExist) {
+			return local, err
+		}
+	}
+	return admissionSearchPath(child, target.name, target.search == admissionScriptOnPATH)
+}
+
+// admissionSearchPath resolves a script against literal PATH entries in shell search order.
+func admissionSearchPath(child admissionChild, name string, executable bool) (string, error) {
+	if !child.env.pathKnown {
+		return "", errors.New("PATH cannot be determined")
+	}
+	paths := filepath.SplitList(child.env.path)
+	if len(paths) == 0 {
+		paths = []string{""}
+	}
+	for i := 0; i < len(paths) && i < admissionMaxWords; i++ {
+		target := name
+		if paths[i] != "" {
+			target = paths[i] + string(filepath.Separator) + name
+		}
+		candidate, err := admissionAbsolutePath(child.dir, target)
+		if err != nil {
+			return "", err
+		}
+		found, err := admissionPathCandidate(candidate, executable)
+		if err != nil || found {
+			return candidate, err
+		}
+	}
+	return "", fmt.Errorf("%s not found in PATH", name)
+}
+
+// admissionPathCandidate skips entries the shell cannot execute or that do not exist.
+func admissionPathCandidate(candidate string, executable bool) (bool, error) {
+	if executable {
+		_, err := exec.LookPath(candidate)
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+			return false, nil
+		}
+		return err == nil, err
+	}
+	info, err := os.Stat(candidate)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+		return false, nil
+	}
+	return err == nil && info.Mode().IsRegular(), err
 }
 
 // admissionAbsolutePath attaches the physical base without cleaning the target's raw components.

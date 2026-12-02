@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cordanaLLM/praetor/internal/admission"
 	"github.com/cordanaLLM/praetor/internal/config"
@@ -303,6 +304,8 @@ func TestAdmission_ScriptSymlinkParent(t *testing.T) {
 	writeAdmissionScript(t, repo, "heavy.sh", "pytest tests/test_one.py\n", 0o600)
 	const cmd = "bash link/../../heavy.sh"
 	requireDeniedContaining(t, cmd, policy.CommandIn(t.Context(), cmd, repo), "heavy.sh:1", "pytest")
+	change := "cd " + strconv.Quote(filepath.ToSlash(repo)+"/link/..") + " && bash heavy.sh"
+	requireDeniedContaining(t, change, policy.CommandIn(t.Context(), change, repo), "logical and physical paths differ")
 }
 
 // TestAdmission_ScriptSkipsDirectExecutables allows direct commands without a .sh suffix.
@@ -398,6 +401,189 @@ func writeAdmissionScript(t *testing.T, dir, name, body string, mode os.FileMode
 		t.Fatal(err)
 	}
 	return path
+}
+
+// TestAdmission_ScriptReviewOperands checks shell operand spelling and wrapper directories.
+func TestAdmission_ScriptReviewOperands(t *testing.T) {
+	policy, repo := scriptAdmissionFixture(t)
+	writeAdmissionScript(t, repo, "tmp/run.sh", "pytest fixture.py\n", 0o700)
+	writeAdmissionScript(t, repo, "tmp/run x.sh", "pytest fixture.py\n", 0o700)
+	writeAdmissionScript(t, repo, "run.sh", "echo ok\n", 0o700)
+	writeAdmissionScript(t, repo, "tmp/light.sh", "echo ok\n", 0o700)
+	systemdDir := strconv.Quote(filepath.Join(repo, "tmp"))
+	for _, tc := range []struct {
+		name, path  string
+		deny, allow []string
+	}{
+		{"C01", "tmp/run.sh", []string{"bash -x tmp/run.sh", "bash -e -- tmp/run.sh", "sh -o errexit tmp/run.sh", "dash -xe tmp/run.sh", "zsh -o errexit tmp/run.sh"}, []string{"bash -ex -- tmp/light.sh", "zsh -oerrexit tmp/light.sh"}},
+		{"C02", "tmp/run.sh", []string{"bash tmp/run.sh>/dev/null", "bash 2>/dev/null tmp/run.sh"}, []string{"sh tmp/light.sh>/dev/null"}},
+		{"C03", "tmp/run x.sh", []string{`bash "tmp/run x.sh"`, `sh 'tmp/run x.sh'`, `dash tmp/run\ x.sh`}, []string{`bash "tmp/light.sh"`}},
+		{"C04", "tmp/run.sh", []string{"env -C tmp bash run.sh", "env --chdir=tmp bash run.sh", "env -Ctmp bash run.sh", "env -vC tmp bash run.sh", "systemd-run --working-directory=" + systemdDir + " bash run.sh", "systemd-run -p WorkingDirectory=" + systemdDir + " bash run.sh"}, []string{"env -C tmp bash light.sh; bash run.sh"}},
+		{"C06", "tmp/run.sh", []string{"PATH=tmp run.sh", "env PATH=tmp run.sh", "PATH=tmp; run.sh"}, []string{"PATH=tmp bash run.sh", "PATH=tmp light.sh"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, cmd := range tc.deny {
+				requireDeniedContaining(t, cmd, policy.CommandIn(t.Context(), cmd, repo), tc.path+":1", "pytest")
+			}
+			assertAdmissionCommandsAllowed(t, policy, repo, tc.allow...)
+		})
+	}
+}
+
+// TestAdmission_ScriptReviewAmbiguousOperands refuses shell and wrapper lookups it cannot resolve.
+func TestAdmission_ScriptReviewAmbiguousOperands(t *testing.T) {
+	policy, repo := scriptAdmissionFixture(t)
+	writeAdmissionScript(t, repo, "tmp/light.sh", "echo ok\n", 0o700)
+	for _, tc := range []struct{ command, reason string }{
+		{"bash -Z tmp/light.sh", "invocation option"},
+		{"dash -o \"$OPT\" tmp/light.sh", "literal option argument"},
+		{"env -C \"$DIR\" bash tmp/light.sh", "literal working-directory operand"},
+		{"systemd-run --working-directory=relative bash tmp/light.sh", "absolute systemd working-directory"},
+		{"PATH=$UNKNOWN light.sh", "PATH cannot be determined"},
+		{"PATH=missing light.sh", "not found in PATH"},
+		{"true || PATH=tmp; light.sh", "PATH cannot be determined"},
+	} {
+		requireDeniedContaining(t, tc.command, policy.CommandIn(t.Context(), tc.command, repo), tc.reason)
+	}
+}
+
+// assertAdmissionCommandsAllowed checks commands through the native hook without executing them.
+func assertAdmissionCommandsAllowed(t *testing.T, policy *Policy, repo string, commands ...string) {
+	t.Helper()
+	for _, cmd := range commands {
+		if verdict := policy.CommandIn(t.Context(), cmd, repo); verdict.Outcome != Allow {
+			t.Errorf("%q refused: %s", cmd, verdict.Reason)
+		}
+	}
+}
+
+// TestAdmission_ScriptReviewCDPath refuses relative directory changes with CDPATH set.
+func TestAdmission_ScriptReviewCDPath(t *testing.T) {
+	policy, repo := scriptAdmissionFixture(t)
+	writeAdmissionScript(t, repo, "tmp/light.sh", "echo ok\n", 0o600)
+	t.Run("C05", func(t *testing.T) {
+		requireDeniedContaining(t, "assignment", policy.CommandIn(t.Context(), "CDPATH=missing; cd tmp && bash light.sh", repo), "CDPATH")
+		requireDeniedContaining(t, "command-local", policy.CommandIn(t.Context(), "CDPATH=missing cd tmp && bash light.sh", repo), "CDPATH")
+		t.Setenv("CDPATH", "missing")
+		for _, change := range []string{"cd tmp", "pushd tmp"} {
+			cmd := change + " && bash light.sh"
+			requireDeniedContaining(t, cmd, policy.CommandIn(t.Context(), cmd, repo), "CDPATH")
+		}
+		assertAdmissionCommandsAllowed(t, policy, repo, "cd "+strconv.Quote(filepath.Join(repo, "tmp"))+" && bash light.sh", "env -C tmp bash light.sh", "unset CDPATH; cd tmp && bash light.sh")
+	})
+}
+
+// TestAdmission_ScriptReviewSegmentLimit refuses overflow on a later physical line.
+func TestAdmission_ScriptReviewSegmentLimit(t *testing.T) {
+	policy, repo := scriptAdmissionFixture(t)
+	t.Run("C07", func(t *testing.T) {
+		line := strings.Repeat("true;", 127) + "true\n"
+		atLimit := strings.Repeat(line, admissionMaxSegments/128)
+		writeAdmissionScript(t, repo, "tmp/limit.sh", atLimit, 0o600)
+		writeAdmissionScript(t, repo, "tmp/overflow.sh", atLimit+"pytest fixture.py", 0o600)
+		requireDeniedContaining(t, "overflow", policy.CommandIn(t.Context(), "sh tmp/overflow.sh", repo), "simple commands")
+		assertAdmissionCommandsAllowed(t, policy, repo, "sh tmp/limit.sh")
+	})
+}
+
+// TestAdmission_ScriptReviewDeadline refuses while the script filesystem operation is stalled.
+func TestAdmission_ScriptReviewDeadline(t *testing.T) {
+	policy, repo := scriptAdmissionFixture(t)
+	writeAdmissionScript(t, repo, "tmp/light.sh", "echo ok\n", 0o600)
+	t.Run("C08", func(t *testing.T) {
+		assertAdmissionCommandsAllowed(t, policy, repo, "sh tmp/light.sh")
+		started, release := make(chan struct{}), make(chan struct{})
+		defer close(release)
+		policy.admission.readScript = func(context.Context, string, string) ([]byte, error) {
+			close(started)
+			<-release
+			return []byte("echo ok"), nil
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		verdict := make(chan Verdict, 1)
+		go func() { verdict <- policy.CommandIn(ctx, "sh tmp/light.sh", repo) }()
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal("script read did not start before the deadline")
+		}
+		select {
+		case result := <-verdict:
+			requireDeniedContaining(t, "stalled read", result, "deadline exceeded")
+		case <-time.After(2 * time.Second):
+			t.Error("admission waited for stalled filesystem I/O after the deadline")
+		}
+	})
+}
+
+// TestAdmission_ScriptReviewCache observes the same parsed file through both of its names.
+func TestAdmission_ScriptReviewCache(t *testing.T) {
+	policy, repo := scriptAdmissionFixture(t)
+	leaseGit(t, repo, "remote", "add", "origin", "https://github.com/acme/script-fixture.git")
+	script := writeAdmissionScript(t, repo, "tmp/run.sh", "praetorctl admit -- git push origin fixture:fixture\n", 0o600)
+	if err := os.Symlink("run.sh", filepath.Join(repo, "tmp", "alias.sh")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	reads := 0
+	policy = policy.WithAdmissionPullRequests(repo, func(context.Context, PushTarget) ([]forge.PullRequestHead, error) {
+		reads++
+		if reads == 1 {
+			return nil, os.WriteFile(script, []byte("pytest fixture.py\n"), 0o600)
+		}
+		return nil, nil
+	})
+	t.Run("C09", func(t *testing.T) {
+		assertAdmissionCommandsAllowed(t, policy, repo, "bash tmp/run.sh; bash tmp/alias.sh")
+		if reads != 2 {
+			t.Errorf("push targets checked %d times, want 2", reads)
+		}
+		requireDeniedContaining(t, "new check", policy.CommandIn(t.Context(), "bash tmp/run.sh", repo), "pytest")
+	})
+}
+
+// TestAdmission_ScriptReviewBodyDirectory checks an admitted push against the script's repository.
+func TestAdmission_ScriptReviewBodyDirectory(t *testing.T) {
+	policy, repo := scriptAdmissionFixture(t)
+	sub := filepath.Join(repo, "tmp")
+	leaseGit(t, repo, "remote", "add", "origin", "https://github.com/acme/caller.git")
+	leaseGit(t, sub, "init", "-q")
+	leaseGit(t, sub, "remote", "add", "origin", "https://github.com/acme/nested.git")
+	policy = policy.WithAdmissionPullRequests(repo, func(_ context.Context, target PushTarget) ([]forge.PullRequestHead, error) {
+		if target.Remote.Repo == "nested" && target.Branch == "fixture" {
+			return []forge.PullRequestHead{{Number: 23, State: forge.PullRequestStateClosed, HeadBranch: "fixture"}}, nil
+		}
+		return nil, nil
+	})
+	t.Run("C10", func(t *testing.T) {
+		const push = "praetorctl admit -- git push origin fixture:fixture\n"
+		for _, change := range []string{"cd tmp\n", "pushd 'tmp' && "} {
+			writeAdmissionScript(t, repo, "run.sh", change+push, 0o600)
+			requireDeniedContaining(t, change, policy.CommandIn(t.Context(), "bash run.sh", repo), "#23", "CLOSED")
+		}
+		writeAdmissionScript(t, repo, "run.sh", "cd \"$WORK\"\n"+push, 0o600)
+		requireDeniedContaining(t, "dynamic cd", policy.CommandIn(t.Context(), "bash run.sh", repo), "cd", "directory")
+		writeAdmissionScript(t, repo, "run.sh", "cd tmp\n"+strings.ReplaceAll(push, ":fixture", ":new"), 0o600)
+		assertAdmissionCommandsAllowed(t, policy, repo, "bash run.sh")
+	})
+}
+
+// TestAdmission_ScriptReviewExecutableText distinguishes executable text from ordinary arguments.
+func TestAdmission_ScriptReviewExecutableText(t *testing.T) {
+	policy, repo := scriptAdmissionFixture(t)
+	t.Run("C11", func(t *testing.T) {
+		for _, body := range []string{
+			"'pytest' fixture.py", "eval 'echo ok'", "bash -xc 'echo ok'",
+			"sh -c 'echo ok'", "bash <<'END'\necho ok\nEND", "cat <<'END' | sh\necho ok\nEND",
+		} {
+			writeAdmissionScript(t, repo, "tmp/run.sh", body+"\n", 0o600)
+			requireDeniedContaining(t, body, policy.CommandIn(t.Context(), "sh tmp/run.sh", repo), "executable shell text")
+		}
+		for _, body := range []string{"echo 'pytest fixture.py'", "cat <<'END'\npytest fixture.py\nEND", "praetorctl admit -- bash -c 'echo ok'"} {
+			writeAdmissionScript(t, repo, "tmp/run.sh", body+"\n", 0o600)
+			assertAdmissionCommandsAllowed(t, policy, repo, "sh tmp/run.sh")
+		}
+	})
 }
 
 // Positive and negative (planted, order engine-hook-build-scope-gate-20261027): with scope_form
