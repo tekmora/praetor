@@ -1300,6 +1300,10 @@ It follows literal `cd` and `pushd` operands before and within scripts and wrapp
 options such as `env -C`, and refuses ambiguous changes and relative `cd` or `pushd` when `CDPATH` is set.
 It reads scripts through the worktree root, skipping confirmed outside paths and refusing links that leave the worktree.
 Within a script, executable text such as `eval`, shell command strings, quoted command words and here-documents fed to a shell requires `praetorctl admit`.
+The hook reads the script when it judges the command, so it misses changes made between that read and the shell's own open.
+The check targets cooperative agents that forget `praetorctl admit`, and the admission host-slot lock provides a second barrier
+against host load by refusing unrelated non-gate steps in `praetorctl admit` while a gate runs
+([pull request 2044](https://github.com/tekmora/praetor/pull/2044)).
 `internal/agenthook/admission_test.go`,
 `internal/agenthook/admission_manifest_test.go`, `internal/agenthook/parity_test.go` and
 `cmd/standardsctl/hook_test.go` replay refused, admitted, scoped, job-capped and unreadable

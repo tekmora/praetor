@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -221,6 +222,24 @@ func TestAdmission_ScriptBody(t *testing.T) {
 	requireDeniedContaining(t, command, policy.CommandIn(t.Context(), command, repo), "tmp/x.sh:2", "pytest")
 	if v := policy.CommandIn(t.Context(), "praetorctl admit -- "+command, repo); v.Outcome != Allow {
 		t.Errorf("admitted %q refused: %s", command, v.Reason)
+	}
+}
+
+// TestAdmission_ScriptJudgedAtInspection pins the script-body limit in docs/guides/agent-hooks.md#heavy-step-admission.
+func TestAdmission_ScriptJudgedAtInspection(t *testing.T) {
+	policy, repo := scriptAdmissionFixture(t)
+	const script = "tmp/run.sh"
+	const command = "bash " + script
+	writeAdmissionScript(t, repo, script, "echo ok\n", 0o600)
+	verdict := policy.CommandIn(t.Context(), command, repo)
+	if verdict.Outcome != Allow {
+		t.Fatalf("initial script refused: %s", verdict.Reason)
+	}
+	writeAdmissionScript(t, repo, script, "pytest tests/test_one.py\n", 0o600)
+	requireDeniedContaining(t, command, policy.CommandIn(t.Context(), command, repo), script+":1", "pytest")
+	want := Verdict{Outcome: Allow}
+	if !reflect.DeepEqual(verdict, want) {
+		t.Errorf("initial verdict after script rewrite: got %+v, want %+v", verdict, want)
 	}
 }
 
