@@ -227,12 +227,16 @@ func TestAdmission_ScriptBody(t *testing.T) {
 func TestAdmission_ScriptForms(t *testing.T) {
 	policy, repo := scriptAdmissionFixture(t)
 	writeAdmissionScript(t, repo, "tmp/heavy.sh", "# comment\necho ok; go test ./internal/agenthook/\n", 0o600)
+	writeAdmissionScript(t, repo, "tmp/x.sh", "go test ./internal/agenthook/\n", 0o600)
 	writeAdmissionScript(t, repo, "tmp/light.sh", "echo one\necho two\n", 0o600)
 	writeAdmissionScript(t, repo, "tmp/admitted.sh", "nice praetorctl admit -- pytest tests/test_one.py\n", 0o600)
 	writeAdmissionScript(t, repo, "tmp/nested.sh", "bash tmp/heavy.sh\n", 0o600)
 	writeAdmissionScript(t, repo, "tmp/no-extension", "pytest tests/test_one.py\n", 0o600)
 	for _, cmd := range []string{"./tmp/heavy.sh", "tmp/heavy.sh", "timeout 60 dash tmp/heavy.sh", "zsh tmp/heavy.sh"} {
 		requireDeniedContaining(t, cmd, policy.CommandIn(t.Context(), cmd, repo), "tmp/heavy.sh:2", "go-test")
+	}
+	for _, cmd := range []string{"./tmp/x.sh", "tmp/x.sh"} {
+		requireDeniedContaining(t, cmd, policy.CommandIn(t.Context(), cmd, repo), "tmp/x.sh:1", "go-test")
 	}
 	for _, cmd := range []string{
 		"sh tmp/light.sh", "bash tmp/admitted.sh", "bash tmp/nested.sh",
@@ -242,11 +246,32 @@ func TestAdmission_ScriptForms(t *testing.T) {
 			t.Errorf("%q refused: %s", cmd, v.Reason)
 		}
 	}
-	const noExtension = "./tmp/no-extension"
+	const noExtension = "bash ./tmp/no-extension"
 	requireDeniedContaining(t, noExtension, policy.CommandIn(t.Context(), noExtension, repo), "tmp/no-extension:1", "pytest")
 	subdir := filepath.Join(repo, "tmp")
 	const fromSubdir = "bash heavy.sh"
 	requireDeniedContaining(t, fromSubdir, policy.CommandIn(t.Context(), fromSubdir, subdir), "heavy.sh:2", "go-test")
+}
+
+// TestAdmission_ScriptSkipsDirectExecutables allows direct commands without a .sh suffix.
+func TestAdmission_ScriptSkipsDirectExecutables(t *testing.T) {
+	policy, repo := scriptAdmissionFixture(t)
+	if err := os.Mkdir(filepath.Join(repo, "bin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	binary := strings.Repeat("\x00", admissionMaxScriptBytes+1)
+	configure := "#!/bin/sh\n#" + strings.Repeat("x", admissionMaxScriptBytes)
+	for _, tc := range []struct{ name, path, body, command string }{
+		{"praetorctl", "bin/praetorctl", binary, "./bin/praetorctl state sync ."},
+		{"configure", "configure", configure, "./configure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeAdmissionScript(t, repo, tc.path, tc.body, 0o700)
+			if v := policy.CommandIn(t.Context(), tc.command, repo); v.Outcome != Allow {
+				t.Errorf("%q refused: %s", tc.command, v.Reason)
+			}
+		})
+	}
 }
 
 // TestAdmission_ScriptBounds checks the byte and line ceilings and parses the last allowed line.

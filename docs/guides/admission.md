@@ -191,10 +191,11 @@ are in [heavy-step admission](agent-hooks.md#heavy-step-admission). The hook ref
 than rewriting the command: a rewritten step that waits for room would wait inside the
 client's tool timeout, while a refused one is started again in the background.
 
-The pre-tool hook also checks unquoted script paths in the command's Git working tree when invoked as
-`bash PATH`, `sh PATH`, `dash PATH`, `zsh PATH`, `./PATH`, or directly by a path ending in
-`.sh`. It uses the same heavy-step rules and reports the script path and line. The hook
-refuses unreadable scripts, links that leave the tree, and scripts over 64 KiB or 4,096 lines.
+The pre-tool hook checks unquoted script paths in the command's Git working tree for
+`bash PATH`, `sh PATH`, `dash PATH`, and `zsh PATH`. It also checks direct invocations of
+paths ending in `.sh`, with or without a leading `./`. It uses the same heavy-step rules
+and reports the script path and line. The hook refuses unreadable scripts, links that
+leave the tree, and scripts over 64 KiB or 4,096 lines.
 `praetorctl admit -- bash PATH` admits the whole script. The hook skips paths outside the
 tree and does not follow script calls inside a script.
 

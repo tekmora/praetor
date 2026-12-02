@@ -354,7 +354,7 @@ func (c *admissionCheck) segment(ctx context.Context, workDir string, words []st
 	return "", "", ""
 }
 
-// admissionScriptPath identifies an unadmitted script invocation by its literal path.
+// admissionScriptPath identifies a literal path passed to a shell or invoked directly with a .sh suffix.
 func admissionScriptPath(words []string, admitted bool) string {
 	if admitted {
 		return ""
@@ -367,7 +367,7 @@ func admissionScriptPath(words []string, admitted bool) string {
 		}
 		script = words[1]
 	default:
-		if !strings.HasPrefix(script, "./") && !strings.HasSuffix(script, ".sh") {
+		if !strings.HasSuffix(script, ".sh") {
 			return ""
 		}
 	}

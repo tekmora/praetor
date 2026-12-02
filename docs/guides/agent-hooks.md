@@ -1292,8 +1292,9 @@ repository's own Python guard (`.config/agent/hooks/block_evasion.py`) reaches t
 check through `praetorctl admission-check` (command text on stdin, exit `0` allow or
 `2` refuse on stderr) whenever `hooks.admission.enforce` is enabled in the selected operator
 settings, and fails closed if `praetorctl` is absent; the adopted interceptor written into
-other repositories does not read operator settings. A heavy step inside a script, or in a
-string handed to `sh -c`, is not seen. `internal/agenthook/admission_test.go`,
+other repositories does not read operator settings. The native pre-tool hook also checks
+[script bodies](admission.md) for literal paths passed to `bash`, `sh`, `dash` or `zsh`
+and for direct invocations of paths ending in `.sh`. `internal/agenthook/admission_test.go`,
 `internal/agenthook/admission_manifest_test.go`, `internal/agenthook/parity_test.go` and
 `cmd/standardsctl/hook_test.go` replay refused, admitted, scoped, job-capped and unreadable
 commands.
