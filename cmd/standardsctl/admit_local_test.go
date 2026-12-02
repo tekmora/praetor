@@ -36,10 +36,33 @@ func TestLocalBuilderFixtureCLI(t *testing.T) {
 			t.Fatal("missing fixture filesystem root")
 		}
 		rootCtx = admission.WithLocalLeaseTempRoot(t.Context(), fixtureTmp)
+		awaitFixtureBarrier(t)
 		if err := runAdmit(args[1:]); err != nil {
 			t.Fatal(err)
 		}
 	}
+}
+
+// fixtureBarrierSetting names a file a child admission waits for after announcing itself, so independent contenders
+// start their admission at the same moment.
+const fixtureBarrierSetting = "ADMIT_FIXTURE_BARRIER"
+
+// awaitFixtureBarrier announces the child on stderr and waits (bounded) until the barrier file exists.
+func awaitFixtureBarrier(t *testing.T) {
+	barrier := os.Getenv(fixtureBarrierSetting)
+	if barrier == "" {
+		return
+	}
+	if _, err := os.Stderr.WriteString("barrier-ready\n"); err != nil {
+		t.Fatal(err)
+	}
+	for range 4000 {
+		if _, err := os.Stat(barrier); err == nil {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("barrier never opened")
 }
 
 // localBuilderFixture isolates the runtime directory, scope launcher and inherited settings.

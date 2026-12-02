@@ -303,6 +303,89 @@ func TestAdmitExecutorLease_RootSetKeepsMoving(t *testing.T) {
 	}
 }
 
+// TestAdmitExecutorLease_CleanupFailureNotRetried: when the root set moved and closing a root then failed, the
+// failure is returned at once instead of being hidden by a successful retry.
+func TestAdmitExecutorLease_CleanupFailureNotRetried(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("local admission requires Linux")
+	}
+	ctx, tmpBase, _ := localRootsFixture(t, true)
+	restore := foreignOwner(t, tmpBase)
+	attempts := 0
+	leaseRootsResolved = func() { attempts++; restore() }
+	t.Cleanup(func() { leaseRootsResolved = nil })
+	planted := errors.New("planted close failure")
+	prevClose := closeLeaseRoot
+	closeLeaseRoot = func(root *os.Root) error { return errors.Join(prevClose(root), planted) }
+	t.Cleanup(func() { closeLeaseRoot = prevClose })
+	_, drop, err := AdmitExecutorLease(ctx, localExecutor, 3)
+	if !errors.Is(err, planted) || drop != nil || attempts != 1 {
+		t.Fatalf("cleanup failure on a moved set: got (%t, %v) after %d attempts, want the close failure after 1", drop != nil, err, attempts)
+	}
+}
+
+// TestAdmitExecutorLease_RecheckKeepsCause: a lookup failure other than an absent path during the check under the
+// locks is returned with its cause, not read as a moved root and retried.
+func TestAdmitExecutorLease_RecheckKeepsCause(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("local admission requires Linux")
+	}
+	ctx, tmpBase, _ := localRootsFixture(t, false)
+	leaf := localLeaseDirUnder(tmpBase)
+	armed := false
+	prev := lstatLeaseRoot
+	lstatLeaseRoot = func(name string) (os.FileInfo, error) {
+		if armed && name == leaf {
+			return nil, &os.PathError{Op: "lstat", Path: name, Err: syscall.EIO}
+		}
+		return prev(name)
+	}
+	t.Cleanup(func() { lstatLeaseRoot = prev })
+	leaseRootsResolved = func() { armed = true }
+	t.Cleanup(func() { leaseRootsResolved = nil })
+	_, drop, err := AdmitExecutorLease(ctx, localExecutor, 3)
+	if !errors.Is(err, syscall.EIO) || errors.Is(err, errLeaseRootsMoved) || drop != nil {
+		t.Fatalf("I/O failure in the re-check: got (%t, %v), want the EIO cause", drop != nil, err)
+	}
+}
+
+// aliasLeaseDirs replaces the run-user root's lease folder with a link to the temporary root's, so both roots reach
+// one inode as a bind mount would make them.
+func aliasLeaseDirs(t *testing.T, tmpBase, runBase string) {
+	t.Helper()
+	if err := os.RemoveAll(filepath.Join(runBase, executorLeasesDir)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(tmpBase, executorLeasesDir), filepath.Join(runBase, executorLeasesDir)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestLocalLeaseDirs_SameInodeOnce: two roots whose lease directories are one inode (here a linked subdirectory, as a
+// bind mount would make them) are locked and counted once, so admission does not wait on its own lock.
+func TestLocalLeaseDirs_SameInodeOnce(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("local admission requires Linux")
+	}
+	ctx, tmpBase, runBase := localRootsFixture(t, true)
+	dirs, err := localLeaseDirs(ctx) // creates both roots
+	if err != nil || len(dirs) != 2 {
+		t.Fatalf("both roots: got (%q, %v)", dirs, err)
+	}
+	aliasLeaseDirs(t, tmpBase, runBase)
+	dirs, err = localLeaseDirs(ctx)
+	if err != nil || !slices.Equal(dirs, []string{localLeaseDirUnder(tmpBase)}) {
+		t.Fatalf("aliased roots: got (%q, %v), want the temporary root once", dirs, err)
+	}
+	count, release, err := AdmitExecutorLease(ctx, localExecutor, 3)
+	if err != nil || release == nil || count != 1 {
+		t.Fatalf("lease with aliased roots: got (%d, %v)", count, err)
+	}
+	if err := release(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestProcessGone: an absent procfs entry and a process reaped between open and read (ESRCH) both mean the process
 // exited; any other read failure stays an error.
 func TestProcessGone(t *testing.T) {

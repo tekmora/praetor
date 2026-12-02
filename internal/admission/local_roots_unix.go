@@ -134,7 +134,25 @@ func usableLocalLeaseDirs(candidates []leaseCandidate, uid int) ([]string, error
 		return nil, fmt.Errorf("executor local: no private lease root (%w); remove the directory another user created "+
 			"or provide /run/user/%d, for example with loginctl enable-linger", errors.Join(foreign...), uid)
 	}
-	return dirs, nil
+	return distinctDirs(dirs)
+}
+
+// distinctDirs drops a directory that is the same inode as an earlier one (a bind mount or a linked subdirectory),
+// which one launcher would otherwise lock twice and wait on its own first lock.
+func distinctDirs(dirs []string) ([]string, error) {
+	out := make([]string, 0, len(dirs))
+	seen := make([]os.FileInfo, 0, len(dirs))
+	for _, dir := range dirs {
+		info, err := os.Stat(dir)
+		if err != nil {
+			return nil, fmt.Errorf("executor local: lease directory: %w", err)
+		}
+		if slices.ContainsFunc(seen, func(earlier os.FileInfo) bool { return os.SameFile(earlier, info) }) {
+			continue
+		}
+		out, seen = append(out, dir), append(seen, info)
+	}
+	return out, nil
 }
 
 // maxLeaseRootAttempts bounds the retries when the root set changes between resolving and locking it.
@@ -148,63 +166,79 @@ var leaseRootsResolved func()
 
 // withLockedLeaseRoots resolves, opens and locks the executor's lease roots in order, checks under the locks that the
 // set and each directory are still current, and runs fn on the locked roots. A root that appeared, vanished or was
-// replaced in between retries, at most maxLeaseRootAttempts times.
+// replaced in between retries, at most maxLeaseRootAttempts times, and only after that attempt's unlock and close
+// succeeded; a cleanup failure is returned, never hidden by a later successful attempt.
 func withLockedLeaseRoots(ctx context.Context, name string, fn func(roots []*os.Root) error) error {
 	for range maxLeaseRootAttempts {
-		err := lockedLeaseRootsOnce(ctx, name, fn)
-		if !errors.Is(err, errLeaseRootsMoved) {
+		moved, err := lockedLeaseRootsOnce(ctx, name, fn)
+		if err != nil || !moved {
 			return err
 		}
 	}
 	return fmt.Errorf("executor %s: %w %d times, refused", name, errLeaseRootsMoved, maxLeaseRootAttempts)
 }
 
-// lockedLeaseRootsOnce is one attempt of withLockedLeaseRoots.
-func lockedLeaseRootsOnce(ctx context.Context, name string, fn func(roots []*os.Root) error) (resultErr error) {
+// lockedLeaseRootsOnce is one attempt of withLockedLeaseRoots: moved reports a stale root set whose locks and roots
+// were released cleanly; fn did not run then.
+func lockedLeaseRootsOnce(ctx context.Context, name string, fn func(roots []*os.Root) error) (moved bool, resultErr error) {
 	dirs, err := executorLeaseDirs(ctx, name)
 	if err != nil {
-		return err
+		return false, err
 	}
 	roots, closeRoots, err := openLeaseRoots(name, dirs)
 	if err != nil {
-		return err
+		return false, err
 	}
-	defer func() { resultErr = errors.Join(resultErr, closeRoots()) }()
+	defer func() {
+		resultErr = errors.Join(resultErr, closeRoots())
+		moved = moved && resultErr == nil
+	}()
 	if leaseRootsResolved != nil {
 		leaseRootsResolved()
 	}
 	unlock, err := lockLeaseRoots(ctx, roots)
 	if err != nil {
-		return fmt.Errorf("admit: local builder reservation: %w", err)
+		return false, fmt.Errorf("admit: local builder reservation: %w", err)
 	}
 	defer func() { resultErr = errors.Join(resultErr, unlock()) }()
-	if err := leaseRootsCurrent(ctx, name, dirs, roots); err != nil {
-		return err
+	current, err := leaseRootsCurrent(ctx, name, dirs, roots)
+	if err != nil || !current {
+		return !current && err == nil, err
 	}
-	return fn(roots)
+	return false, fn(roots)
 }
 
-// leaseRootsCurrent re-resolves the root set under the locks: a different set, or a locked directory that is no longer
-// the one at its path, returns errLeaseRootsMoved.
-func leaseRootsCurrent(ctx context.Context, name string, dirs []string, roots []*os.Root) error {
+// leaseRootsCurrent re-resolves the root set under the locks: false for a different set, or for a locked directory
+// that is no longer the one at its path (an absent path included); any other lookup failure keeps its cause.
+func leaseRootsCurrent(ctx context.Context, name string, dirs []string, roots []*os.Root) (bool, error) {
 	now, err := executorLeaseDirs(ctx, name)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !slices.Equal(now, dirs) {
-		return errLeaseRootsMoved
+		return false, nil
 	}
 	for i, root := range roots {
 		held, err := root.Stat(".")
 		if err != nil {
-			return fmt.Errorf("executor %s: lease directory: %w", name, err)
+			return false, fmt.Errorf("executor %s: lease directory: %w", name, err)
 		}
-		if at, err := os.Lstat(dirs[i]); err != nil || !os.SameFile(held, at) {
-			return errLeaseRootsMoved
+		at, err := lstatLeaseRoot(dirs[i])
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("executor %s: lease directory: %w", name, err)
+		}
+		if !os.SameFile(held, at) {
+			return false, nil
 		}
 	}
-	return nil
+	return true, nil
 }
+
+// closeLeaseRoot releases one pinned root; tests plant a failure.
+var closeLeaseRoot = (*os.Root).Close
 
 // openLeaseRoots pins each lease directory; the closer releases every root it opened.
 func openLeaseRoots(name string, dirs []string) ([]*os.Root, func() error, error) {
@@ -212,7 +246,7 @@ func openLeaseRoots(name string, dirs []string) ([]*os.Root, func() error, error
 	closeAll := func() error {
 		errs := make([]error, 0, len(roots))
 		for _, root := range roots {
-			errs = append(errs, root.Close())
+			errs = append(errs, closeLeaseRoot(root))
 		}
 		return errors.Join(errs...)
 	}

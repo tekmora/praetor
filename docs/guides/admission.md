@@ -56,6 +56,21 @@ wrong mode, and any entry at `/run/user/<uid>` that is not the user's own 0700 d
 cannot be read, is refused rather than skipped, since it may hold live leases.
 When all slots are occupied, the caller polls until a lease is released or `--wait`
 expires. The refusal names the occupancy, for example `admit: local builders 3 of 3 busy`.
+Waiters are not queued: each one polls, so a newcomer can take a slot an earlier waiter
+was waiting for, and every waiter is bounded by its own `--wait`.
+
+Known limits of the local cap, each tracked for a follow-up change:
+
+- **Lease store.** The count can split in two cases. Leases held in the
+  `/run/user/<uid>` directory are lost when that directory is removed (the user's last
+  session ends without lingering) while another user still holds the `/tmp` path. A
+  service started with a private `/tmp` (systemd `PrivateTmp=`) counts its own leases
+  apart from login shells.
+- **Host reading.** The memory, swap and load reading is not bound by `--wait`, so a
+  stalled filesystem can delay admission past it.
+- **Lease lifetime.** A lease ends with the `praetorctl admit` process. If that process
+  dies while a step's grandchild keeps running outside a scope, the slot is free again
+  while the grandchild still builds.
 
 A nested `praetorctl admit` inside a local step rechecks host headroom and runs in the
 outer step’s scope using its slot. The child environment carries the lease holder’s PID in

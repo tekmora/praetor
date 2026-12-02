@@ -928,15 +928,50 @@ func TestRunRemoteAdmit_RemainingWaitBudget(t *testing.T) {
 	}
 	spent, cancel := context.WithCancel(rootContext())
 	cancel()
-	if err := runRemoteAdmit(rootContext(), spent, opts, os.Getenv(admitExecutorsEnv)); err == nil || !strings.Contains(err.Error(), "--wait budget spent") {
-		t.Fatalf("spent budget: got %v, want a refusal naming the spent --wait budget", err)
+	if err := runRemoteAdmit(rootContext(), spent, opts, os.Getenv(admitExecutorsEnv)); exitCodeOf(err) != 75 || !strings.Contains(err.Error(), "--wait budget spent") {
+		t.Fatalf("spent budget: got %v, want status 75 naming the spent --wait budget", err)
 	}
 	short, cancelShort := context.WithTimeout(rootContext(), 300*time.Millisecond)
 	defer cancelShort()
 	start := time.Now()
 	err = runRemoteAdmit(rootContext(), short, opts, os.Getenv(admitExecutorsEnv))
-	if elapsed := time.Since(start); err == nil || elapsed > 10*time.Second {
-		t.Fatalf("remainder of 300ms: got %v after %s, want a refusal well before the 30s --wait", err, elapsed)
+	if elapsed := time.Since(start); exitCodeOf(err) != 75 || elapsed > 10*time.Second {
+		t.Fatalf("remainder of 300ms: got %v after %s, want status 75 well before the 30s --wait", err, elapsed)
+	}
+	f.assertClean(t)
+}
+
+// exitCodeOf returns the admit exit status carried by err, 0 when none.
+func exitCodeOf(err error) int {
+	var status exitStatusError
+	if errors.As(err, &status) {
+		return status.code
+	}
+	return 0
+}
+
+// TestRunRemoteAdmit_SlowInventoryNoLateSuccess plants an executor list read that outlasts the --wait budget: a healthy
+// executor must not be admitted afterwards, the step must not run, and the refusal keeps status 75.
+func TestRunRemoteAdmit_SlowInventoryNoLateSuccess(t *testing.T) {
+	f := newAdmitFixture(t)
+	f.inventory(t, "best")
+	prev := readExecutorList
+	readExecutorList = func(path string) ([]admission.Executor, error) {
+		time.Sleep(400 * time.Millisecond)
+		return prev(path)
+	}
+	t.Cleanup(func() { readExecutorList = prev })
+	opts, err := parseAdmit([]string{"--wait", "30s", "--", "sh", "-c", "echo late-ran"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitCtx, cancel := context.WithTimeout(rootContext(), 300*time.Millisecond)
+	defer cancel()
+	out, captureErr := captureStdout(t, func() error {
+		return runRemoteAdmit(rootContext(), waitCtx, opts, os.Getenv(admitExecutorsEnv))
+	})
+	if exitCodeOf(captureErr) != 75 || strings.Contains(out, "late-ran") {
+		t.Fatalf("slow list read past --wait: got %v, stdout %q, want status 75 and no step", captureErr, out)
 	}
 	f.assertClean(t)
 }

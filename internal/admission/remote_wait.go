@@ -53,6 +53,10 @@ func (w RemoteWaiter) Wait(ctx context.Context, label string) (Executor, RemoteA
 		selected, info, verdict, skipped := w.choose(probeExecutors(waitCtx, w.Executors))
 		last = strings.Join(skipped, "; ")
 		if err := ctx.Err(); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				// The caller's wait budget ran out: the same refusal as this waiter's own MaxWait, with the reasons.
+				return Executor{}, RemoteAdmitInfo{}, Verdict{}, fmt.Errorf("admission %s: %w: %s", label, ErrNoExecutor, last)
+			}
 			return Executor{}, RemoteAdmitInfo{}, Verdict{}, fmt.Errorf("admission %s: %w", label, err)
 		}
 		if verdict.Admit {

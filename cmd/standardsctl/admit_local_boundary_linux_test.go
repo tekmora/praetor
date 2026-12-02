@@ -463,3 +463,116 @@ func TestLocalBuilderCap_UnsupportedLimit(t *testing.T) {
 		t.Fatalf("maximum cap: %v", err)
 	}
 }
+
+// localContender is one independent CLI admission racing for a slot.
+type localContender struct {
+	output *localBuilderOutput
+	won    *localBuilderOutput
+	done   chan struct{}
+	err    error
+	stdin  *os.File
+}
+
+// startLocalContender starts a CLI admission that waits at the barrier, then runs a step that prints "won" and holds
+// its slot until stdin closes.
+func startLocalContender(t *testing.T, ctx context.Context, barrier string) *localContender {
+	t.Helper()
+	ctx, err := util.WithCommandEnvironmentEntry(ctx, fixtureBarrierSetting, barrier)
+	if err != nil {
+		t.Fatal(err)
+	}
+	command := localBuilderCLI(t, localBuilderArgs("2s", "sh", "-ec", "echo won; cat >/dev/null"))
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &localContender{output: &localBuilderOutput{match: "barrier-ready", seen: make(chan struct{})},
+		won: &localBuilderOutput{match: "won", seen: make(chan struct{})}, done: make(chan struct{}), stdin: writer}
+	go func() {
+		defer close(c.done)
+		c.err = util.RunCommandPassthrough(ctx, "", command[0], reader, c.won, c.output, command[1:]...)
+	}()
+	t.Cleanup(func() {
+		closeErr := writer.Close()
+		<-c.done
+		if err := errors.Join(closeErr, reader.Close()); err != nil {
+			t.Error(err)
+		}
+	})
+	return c
+}
+
+// TestLocalBuilderCap_TwoProcessesLastSlot races four independent CLI processes, released together from a shared
+// barrier, for the last of three slots while two holders keep the others. This test process holds the lease
+// directory's lock for the first 300 ms: only the interprocess flock can keep the other processes out then, so no
+// contender may win before the release; afterwards exactly one wins and the others are refused as busy.
+func TestLocalBuilderCap_TwoProcessesLastSlot(t *testing.T) {
+	localBuilderFixture(t, "3")
+	defer holdLocalBuilder(t)()
+	defer holdLocalBuilder(t)()
+	barrier := filepath.Join(t.TempDir(), "open")
+	ctx, cancel := context.WithTimeout(rootContext(), 30*time.Second)
+	defer cancel()
+	contenders := make([]*localContender, 0, 4)
+	for range 4 {
+		contenders = append(contenders, startLocalContender(t, ctx, barrier))
+	}
+	awaitContendersAtBarrier(t, ctx, contenders)
+	_, unlock := lockLocalFixtureDirectory(t, ctx)
+	if err := os.WriteFile(barrier, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for range 30 {
+		time.Sleep(10 * time.Millisecond)
+		if wonEarly(contenders) {
+			t.Fatal("a contender was admitted while another process held the lease directory lock")
+		}
+	}
+	unlock()
+	winners, refused := tallyContenders(t, ctx, contenders)
+	if winners != 1 || refused != len(contenders)-1 {
+		t.Fatalf("last slot among %d processes: %d winners, %d refused as busy, want 1 and %d", len(contenders), winners, refused, len(contenders)-1)
+	}
+}
+
+// awaitContendersAtBarrier waits until every contender announced itself at the barrier.
+func awaitContendersAtBarrier(t *testing.T, ctx context.Context, contenders []*localContender) {
+	t.Helper()
+	for _, c := range contenders {
+		select {
+		case <-c.output.seen:
+		case <-ctx.Done():
+			t.Fatalf("contender never reached the barrier: %s", c.output.log.String())
+		}
+	}
+}
+
+// tallyContenders counts contenders whose step ran and contenders refused as busy.
+func tallyContenders(t *testing.T, ctx context.Context, contenders []*localContender) (winners, refused int) {
+	t.Helper()
+	for _, c := range contenders {
+		select {
+		case <-c.won.seen:
+			winners++
+		case <-c.done:
+			if c.err != nil && strings.Contains(c.output.log.String(), localBusyMessage) {
+				refused++
+			}
+		case <-ctx.Done():
+			t.Fatal("contender neither won nor was refused")
+		}
+	}
+	return winners, refused
+}
+
+// wonEarly reports whether any contender has printed its step's line.
+func wonEarly(contenders []*localContender) bool {
+	for _, c := range contenders {
+		select {
+		case <-c.won.seen:
+			return true
+		default:
+		}
+	}
+	return false
+}

@@ -121,30 +121,41 @@ func runLocalStep(ctx context.Context, step admission.Step, nested bool) error {
 	return childExitStatus(admission.Run(ctx, step))
 }
 
-// runRemoteAdmit loads the remote executor list, waits for an admitted host within what is left of the --wait budget
-// in waitCtx (the inherited-lease check may have spent part of it), and executes the step remotely.
+// readExecutorList loads the remote executor list; tests slow it down to plant a late admission.
+var readExecutorList = admission.ReadExecutors
+
+// runRemoteAdmit loads the remote executor list, then waits for an admitted host and reserves its lease within what
+// is left of the --wait budget in waitCtx (the inherited-lease check and the list read may have spent part of it), and
+// executes the step remotely under ctx.
 func runRemoteAdmit(ctx, waitCtx context.Context, opts admitOptions, path string) error {
-	remaining, err := remainingWait(waitCtx)
-	if err != nil {
-		return err
-	}
 	if path == "" {
 		return fmt.Errorf("%s must name the remote executor list, or use --local", admitExecutorsEnv)
 	}
-	executors, err := admission.ReadExecutors(path)
+	executors, err := readExecutorList(path)
 	if err != nil {
 		return fmt.Errorf("load %s=%q: %w", admitExecutorsEnv, path, err)
 	}
+	remaining, err := remainingWait(waitCtx)
+	if err != nil {
+		return remoteWaitStatus(ctx, waitCtx, err)
+	}
 	waiter := admission.RemoteWaiter{Executors: executors, Policy: opts.policy, MaxWait: remaining, Poll: opts.poll,
 		DefaultLoad: opts.defaultLoad, Log: os.Stderr}
-	executor, info, verdict, err := waiter.Wait(ctx, opts.label)
+	executor, info, verdict, err := waiter.Wait(waitCtx, opts.label)
 	if err != nil {
-		if errors.Is(err, admission.ErrNoExecutor) && ctx.Err() == nil {
-			return admitStatus(75, err)
-		}
-		return err
+		return remoteWaitStatus(ctx, waitCtx, err)
 	}
-	return runAdmittedRemoteStep(ctx, opts, executor, info, verdict)
+	return runAdmittedRemoteStep(ctx, waitCtx, opts, executor, info, verdict)
+}
+
+// remoteWaitStatus refuses with status 75 when no executor was admitted or the wait budget ran out while the run
+// itself was not cancelled; any other error passes through.
+func remoteWaitStatus(ctx, waitCtx context.Context, err error) error {
+	if ctx.Err() == nil && (errors.Is(err, admission.ErrNoExecutor) || waitCtx.Err() != nil ||
+		errors.Is(err, context.DeadlineExceeded)) {
+		return admitStatus(75, err)
+	}
+	return err
 }
 
 // remainingWait is what is left of the --wait budget in waitCtx; a spent budget refuses.
@@ -164,11 +175,12 @@ func remainingWait(waitCtx context.Context) (time.Duration, error) {
 	return remaining, nil
 }
 
-// runAdmittedRemoteStep acquires an executor lease, calculates job parallelism, and executes the step on the admitted remote host.
-func runAdmittedRemoteStep(ctx context.Context, opts admitOptions, executor admission.Executor, info admission.RemoteAdmitInfo, verdict admission.Verdict) (resultErr error) {
-	concurrent, releaseLease, err := admission.AdmitExecutorLease(ctx, executor.Name, 0)
+// runAdmittedRemoteStep acquires an executor lease within the wait budget, calculates job parallelism, and executes the
+// step on the admitted remote host under ctx.
+func runAdmittedRemoteStep(ctx, waitCtx context.Context, opts admitOptions, executor admission.Executor, info admission.RemoteAdmitInfo, verdict admission.Verdict) (resultErr error) {
+	concurrent, releaseLease, err := admission.AdmitExecutorLease(waitCtx, executor.Name, 0)
 	if err != nil {
-		return err
+		return remoteWaitStatus(ctx, waitCtx, err)
 	}
 	defer func() {
 		resultErr = errors.Join(resultErr, releaseLease())
