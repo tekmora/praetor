@@ -116,7 +116,7 @@ func TestSSHArgs_PinsKnownHosts(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	line := "192.0.2.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture build-executor-host"
 	e := Executor{Name: "build-executor-0", SSHHost: "192.0.2.20", SSHPort: 2222, SSHUser: "runner", KnownHosts: line}
-	args, err := e.sshArgs("true")
+	args, err := e.sshArgs(context.Background(), "true")
 	if err != nil {
 		t.Fatalf("sshArgs: %v", err)
 	}
@@ -160,7 +160,7 @@ func TestSSHArgs_PinnedPathReadVerbatim(t *testing.T) {
 	e := Executor{Name: "build-executor-0", SSHHost: "192.0.2.20", SSHPort: 22, SSHUser: "runner",
 		KnownHosts: "192.0.2.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture"}
 	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), "with space"))
-	args, err := e.sshArgs("true")
+	args, err := e.sshArgs(context.Background(), "true")
 	if err != nil || !slices.ContainsFunc(args, func(a string) bool {
 		return strings.HasPrefix(a, `-oUserKnownHostsFile="`) && strings.HasSuffix(a, `"`)
 	}) {
@@ -168,13 +168,13 @@ func TestSSHArgs_PinnedPathReadVerbatim(t *testing.T) {
 	}
 	percent := filepath.Join(t.TempDir(), "praetor-%h")
 	t.Setenv("XDG_RUNTIME_DIR", percent)
-	args, err = e.sshArgs("true")
+	args, err = e.sshArgs(context.Background(), "true")
 	if err != nil || !slices.Contains(args, "-oUserKnownHostsFile="+sshConfigValue(pinnedFileArg(args))) ||
 		!strings.Contains(pinnedFileArg(args), "praetor-%h") {
 		t.Fatalf("a %% in the runtime path must reach ssh doubled, so ssh reads it verbatim: %v %v", args, err)
 	}
 	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), `two\\back"slash`))
-	args, err = e.sshArgs("true")
+	args, err = e.sshArgs(context.Background(), "true")
 	if err != nil {
 		t.Fatalf("a backslash and a double quote in the runtime path are escaped, not refused: %v", err)
 	}
@@ -209,7 +209,7 @@ func TestSSHArgs_PinnedPathRefusals(t *testing.T) {
 		KnownHosts: "192.0.2.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture"}
 	for _, tc := range []struct{ dir, want string }{{"${HOME}", "environment variable"}} {
 		t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), tc.dir))
-		if _, err := e.sshArgs("true"); err == nil || !strings.Contains(err.Error(), tc.want) {
+		if _, err := e.sshArgs(context.Background(), "true"); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("runtime path holding %q must be refused with %q, got %v", tc.dir, tc.want, err)
 		}
 	}
@@ -241,7 +241,7 @@ func pinnedFileArg(args []string) string {
 // files and the default port.
 func TestSSHArgs_LegacyExecutorPinsNothing(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-	plain, err := Executor{Name: "old-0", SSHHost: "192.0.2.30", SSHUser: "runner"}.sshArgs("true")
+	plain, err := Executor{Name: "old-0", SSHHost: "192.0.2.30", SSHUser: "runner"}.sshArgs(context.Background(), "true")
 	if err != nil || slices.ContainsFunc(plain, func(a string) bool {
 		return strings.Contains(a, "KnownHostsFile") || strings.Contains(a, "VerifyHostKeyDNS") || a == "-p"
 	}) {
@@ -271,7 +271,7 @@ func TestSSHArgs_PinOverridesDNSKeys(t *testing.T) {
 		e    Executor
 		want string
 	}{{"pinned", pinned, "verifyhostkeydns false"}, {"unpinned", unpinned, "verifyhostkeydns true"}} {
-		args, err := tc.e.sshArgs("true")
+		args, err := tc.e.sshArgs(context.Background(), "true")
 		if err != nil {
 			t.Fatalf("%s sshArgs: %v", tc.name, err)
 		}

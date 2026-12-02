@@ -6,6 +6,7 @@ package admission
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -251,11 +252,11 @@ func (e Executor) pinnedLines() string {
 
 // pinnedKnownHosts writes the executor's known_hosts lines (pinnedLines) to a private file in its runtime directory
 // and returns the path; "" when the inventory pins nothing (the user's known_hosts files then apply, as before).
-func (e Executor) pinnedKnownHosts() (string, error) {
+func (e Executor) pinnedKnownHosts(ctx context.Context) (string, error) {
 	if e.KnownHosts == "" {
 		return "", nil
 	}
-	dir, err := executorLeaseDir(e.Name)
+	dir, err := executorLeaseDir(ctx, e.Name)
 	if err != nil {
 		return "", err
 	}

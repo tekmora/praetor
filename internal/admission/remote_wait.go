@@ -202,7 +202,7 @@ func probeExecutor(ctx context.Context, e Executor) executorReading {
 	if err := e.validate(); err != nil {
 		return executorReading{err: err}
 	}
-	args, err := e.sshArgs(remoteProbeCommand())
+	args, err := e.sshArgs(ctx, remoteProbeCommand())
 	if err != nil {
 		return executorReading{err: err}
 	}
@@ -249,8 +249,8 @@ func readingFromSections(e Executor, sections [][]byte) executorReading {
 // port, and its pinned known_hosts line in place of the user's known_hosts files when one is declared. A pinned
 // executor also turns off VerifyHostKeyDNS, so a DNSSEC-validated SSHFP record cannot stand in for the pin when the
 // user's ssh_config enables it; an unpinned executor keeps the user's settings.
-func (e Executor) sshArgs(command string) ([]string, error) {
-	pinned, err := e.pinnedKnownHosts()
+func (e Executor) sshArgs(ctx context.Context, command string) ([]string, error) {
+	pinned, err := e.pinnedKnownHosts(ctx)
 	if err != nil {
 		return nil, err
 	}
