@@ -54,7 +54,8 @@ func runAdmit(args []string) error {
 		return err
 	}
 	mode := os.Getenv(admitExecutorEnv)
-	if !opts.local && mode != "" && mode != "local" {
+	local := opts.local || mode == "local"
+	if !local && mode != "" {
 		return fmt.Errorf("invalid %s=%q, use local or leave it unset", admitExecutorEnv, mode)
 	}
 	ctx := rootContext()
@@ -62,12 +63,12 @@ func runAdmit(args []string) error {
 	defer cancel()
 	nested, err := admission.InheritedLocalLease(waitCtx, os.Getenv(admitLocalLeaseEnv))
 	if err != nil {
-		if !opts.local && mode != "local" {
+		if !local && waitCtx.Err() != nil {
 			return remoteWaitStatus(ctx, waitCtx, err)
 		}
-		return err
+		return fmt.Errorf("admit: inspect inherited local lease: %w", err)
 	}
-	if nested || opts.local || mode == "local" {
+	if nested || local {
 		return runLocalAdmit(ctx, waitCtx, opts, nested)
 	}
 	return runRemoteAdmit(ctx, waitCtx, opts, os.Getenv(admitExecutorsEnv))

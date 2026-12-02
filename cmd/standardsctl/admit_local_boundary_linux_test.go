@@ -592,3 +592,36 @@ func TestRunAdmit_RemoteMarkerTimeoutKeepsStatus(t *testing.T) {
 		t.Fatalf("marker check past --wait on the remote path: exit %d, stdout %q, stderr %q; want 75 and no step", code, out, log)
 	}
 }
+
+// TestRunAdmit_RemoteMarkerInspectionTimeout holds the inspection lock past its own deadline while --wait remains live.
+func TestRunAdmit_RemoteMarkerInspectionTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		localBuilderFixture(t, "1")
+		markLocalFixtureParent(t)
+		_, unlock := lockLocalFixtureDirectory(t, rootContext())
+		defer unlock()
+		start := time.Now()
+		err := runAdmit([]string{"--wait=1h", "--", "true"})
+		var log strings.Builder
+		if code := commandExitCode(&log, err); code != 1 || !errors.Is(err, context.DeadlineExceeded) ||
+			!strings.Contains(log.String(), "inspect local lease owner") || time.Since(start) != 5*time.Second {
+			t.Fatalf("inspection at %s: exit %d, error %v, stderr %q", time.Since(start), code, err, log.String())
+		}
+	})
+}
+
+// TestRunAdmit_RemoteSignalClosesLeaseWithInheritedMarker plants a live ancestor marker at both fixture boundaries.
+func TestRunAdmit_RemoteSignalClosesLeaseWithInheritedMarker(t *testing.T) {
+	t.Setenv(admitLocalLeaseEnv, strconv.Itoa(os.Getppid()))
+	f := newAdmitFixture(t)
+	if marker := os.Getenv(admitLocalLeaseEnv); marker != "" {
+		t.Errorf("new fixture retained inherited marker %q", marker)
+	}
+	markLocalFixtureParent(t)
+	ctx, cancel := context.WithTimeout(rootContext(), time.Second)
+	defer cancel()
+	if nested, err := admission.InheritedLocalLease(ctx, os.Getenv(admitLocalLeaseEnv)); err != nil || !nested {
+		t.Fatalf("planted marker must resolve to a live ancestor: nested=%t, err=%v", nested, err)
+	}
+	assertRemoteSignalClosesLease(t, f)
+}

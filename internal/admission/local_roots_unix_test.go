@@ -18,6 +18,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 // localRootsFixture returns a context whose temporary and run-user roots are fixture directories; with withRunUser
@@ -361,9 +363,9 @@ func aliasLeaseDirs(t *testing.T, tmpBase, runBase string) {
 	}
 }
 
-// TestLocalLeaseDirs_SameInodeOnce: two roots whose lease directories are one inode (here a linked subdirectory, as a
+// TestAdmitExecutorLease_SameInodeOnce: two roots whose lease directories are one inode (here a linked subdirectory, as a
 // bind mount would make them) are locked and counted once, so admission does not wait on its own lock.
-func TestLocalLeaseDirs_SameInodeOnce(t *testing.T) {
+func TestAdmitExecutorLease_SameInodeOnce(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("local admission requires Linux")
 	}
@@ -373,10 +375,6 @@ func TestLocalLeaseDirs_SameInodeOnce(t *testing.T) {
 		t.Fatalf("both roots: got (%q, %v)", dirs, err)
 	}
 	aliasLeaseDirs(t, tmpBase, runBase)
-	dirs, err = localLeaseDirs(ctx)
-	if err != nil || !slices.Equal(dirs, []string{localLeaseDirUnder(tmpBase)}) {
-		t.Fatalf("aliased roots: got (%q, %v), want the temporary root once", dirs, err)
-	}
 	count, release, err := AdmitExecutorLease(ctx, localExecutor, 3)
 	if err != nil || release == nil || count != 1 {
 		t.Fatalf("lease with aliased roots: got (%d, %v)", count, err)
@@ -384,6 +382,62 @@ func TestLocalLeaseDirs_SameInodeOnce(t *testing.T) {
 	if err := release(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestAdmitExecutorLease_RootsAliasBeforeOpen aliases the second directory after listing returned two distinct paths.
+func TestAdmitExecutorLease_RootsAliasBeforeOpen(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("local admission requires Linux")
+	}
+	ctx, tmpBase, runBase := localRootsFixture(t, true)
+	previous := openLeaseRoot
+	aliased := false
+	openLeaseRoot = func(dir string) (*os.Root, error) {
+		if dir == localLeaseDirUnder(runBase) && !aliased {
+			aliasLeaseDirs(t, tmpBase, runBase)
+			aliased = true
+		}
+		return previous(dir)
+	}
+	t.Cleanup(func() { openLeaseRoot = previous })
+	ctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	count, release, err := AdmitExecutorLease(ctx, localExecutor, 3)
+	if !aliased || err != nil || release == nil || count != 1 {
+		t.Fatalf("lease after the second path became an alias: aliased=%t, count=%d, release=%t, err=%v", aliased, count, release != nil, err)
+	}
+	if err := release(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestAdmitExecutorLease_MkdirDeadline checks that a blocked mkdir cannot spend the wait budget or publish a lease later.
+func TestAdmitExecutorLease_MkdirDeadline(t *testing.T) {
+	runtimeDir := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+	previous := mkdirExecutorLeaseDir
+	t.Cleanup(func() { mkdirExecutorLeaseDir = previous })
+	synctest.Test(t, func(t *testing.T) {
+		finished := make(chan struct{})
+		mkdirExecutorLeaseDir = func(dir string, mode os.FileMode) error {
+			defer close(finished)
+			time.Sleep(500 * time.Millisecond)
+			return previous(dir, mode)
+		}
+		const wait = 200 * time.Millisecond
+		ctx, cancel := context.WithTimeout(t.Context(), wait)
+		defer cancel()
+		start := time.Now()
+		count, release, err := AdmitExecutorLease(ctx, "home", 0)
+		if release != nil {
+			t.Error(release())
+		}
+		if elapsed := time.Since(start); elapsed != wait || !errors.Is(err, context.DeadlineExceeded) || count != 0 || release != nil {
+			t.Fatalf("reservation at %s: count=%d, release=%t, err=%v; want deadline at %s", elapsed, count, release != nil, err, wait)
+		}
+		<-finished
+		assertNoLeaseFiles(t, filepath.Join(runtimeDir, executorLeasesDir, "home"))
+	})
 }
 
 // TestProcessGone: an absent procfs entry and a process reaped between open and read (ESRCH) both mean the process

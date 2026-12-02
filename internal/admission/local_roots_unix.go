@@ -134,25 +134,7 @@ func usableLocalLeaseDirs(candidates []leaseCandidate, uid int) ([]string, error
 		return nil, fmt.Errorf("executor local: no private lease root (%w); remove the directory another user created "+
 			"or provide /run/user/%d, for example with loginctl enable-linger", errors.Join(foreign...), uid)
 	}
-	return distinctDirs(dirs)
-}
-
-// distinctDirs drops a directory that is the same inode as an earlier one (a bind mount or a linked subdirectory),
-// which one launcher would otherwise lock twice and wait on its own first lock.
-func distinctDirs(dirs []string) ([]string, error) {
-	out := make([]string, 0, len(dirs))
-	seen := make([]os.FileInfo, 0, len(dirs))
-	for _, dir := range dirs {
-		info, err := os.Stat(dir)
-		if err != nil {
-			return nil, fmt.Errorf("executor local: lease directory: %w", err)
-		}
-		if slices.ContainsFunc(seen, func(earlier os.FileInfo) bool { return os.SameFile(earlier, info) }) {
-			continue
-		}
-		out, seen = append(out, dir), append(seen, info)
-	}
-	return out, nil
+	return dirs, nil
 }
 
 // maxLeaseRootAttempts bounds the retries when the root set changes between resolving and locking it.
@@ -164,8 +146,8 @@ var errLeaseRootsMoved = errors.New("lease roots changed while locking")
 // leaseRootsResolved runs after the roots are opened and before they are locked; tests change the roots there.
 var leaseRootsResolved func()
 
-// withLockedLeaseRoots resolves, opens and locks the executor's lease roots in order, checks under the locks that the
-// set and each directory are still current, and runs fn on the locked roots. A root that appeared, vanished or was
+// withLockedLeaseRoots resolves and opens the executor's roots, then locks each unique directory in order. It checks
+// under the locks that every path is still current, and runs fn on the locked roots. A root that appeared, vanished or was
 // replaced in between retries, at most maxLeaseRootAttempts times, and only after that attempt's unlock and close
 // succeeded; a cleanup failure is returned, never hidden by a later successful attempt.
 func withLockedLeaseRoots(ctx context.Context, name string, fn func(roots []*os.Root) error) error {
@@ -196,7 +178,11 @@ func lockedLeaseRootsOnce(ctx context.Context, name string, fn func(roots []*os.
 	if leaseRootsResolved != nil {
 		leaseRootsResolved()
 	}
-	unlock, err := lockLeaseRoots(ctx, roots)
+	distinct, err := distinctLeaseRoots(name, roots)
+	if err != nil {
+		return false, err
+	}
+	unlock, err := lockLeaseRoots(ctx, distinct)
 	if err != nil {
 		return false, fmt.Errorf("admit: local builder reservation: %w", err)
 	}
@@ -205,7 +191,7 @@ func lockedLeaseRootsOnce(ctx context.Context, name string, fn func(roots []*os.
 	if err != nil || !current {
 		return !current && err == nil, err
 	}
-	return false, fn(roots)
+	return false, fn(distinct)
 }
 
 // leaseRootsCurrent re-resolves the root set under the locks: false for a different set, or for a locked directory
@@ -240,6 +226,9 @@ func leaseRootsCurrent(ctx context.Context, name string, dirs []string, roots []
 // closeLeaseRoot releases one pinned root; tests plant a failure.
 var closeLeaseRoot = (*os.Root).Close
 
+// openLeaseRoot pins a resolved lease directory. Tests can change a path before it opens.
+var openLeaseRoot = os.OpenRoot
+
 // openLeaseRoots pins each lease directory; the closer releases every root it opened.
 func openLeaseRoots(name string, dirs []string) ([]*os.Root, func() error, error) {
 	roots := make([]*os.Root, 0, len(dirs))
@@ -251,13 +240,30 @@ func openLeaseRoots(name string, dirs []string) ([]*os.Root, func() error, error
 		return errors.Join(errs...)
 	}
 	for _, dir := range dirs {
-		root, err := os.OpenRoot(dir)
+		root, err := openLeaseRoot(dir)
 		if err != nil {
 			return nil, nil, errors.Join(fmt.Errorf("executor %s: lease directory: %w", name, err), closeAll())
 		}
 		roots = append(roots, root)
 	}
 	return roots, closeAll, nil
+}
+
+// distinctLeaseRoots identifies the opened directories so paths that became aliases after listing share one lock.
+func distinctLeaseRoots(name string, roots []*os.Root) ([]*os.Root, error) {
+	distinct := make([]*os.Root, 0, len(roots))
+	seen := make([]os.FileInfo, 0, len(roots))
+	for _, root := range roots {
+		info, err := root.Stat(".")
+		if err != nil {
+			return nil, fmt.Errorf("executor %s: lease directory: %w", name, err)
+		}
+		if slices.ContainsFunc(seen, func(earlier os.FileInfo) bool { return os.SameFile(earlier, info) }) {
+			continue
+		}
+		distinct, seen = append(distinct, root), append(seen, info)
+	}
+	return distinct, nil
 }
 
 // lockLeaseRoots takes every root's directory lock in slice order, the order every contender uses, so contenders that

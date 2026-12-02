@@ -137,11 +137,38 @@ func checkExecutorReservation(name string, limit int) error {
 	return nil
 }
 
-// executorLeaseDir creates the private runtime path for a validated remote executor name.
+// mkdirExecutorLeaseDir creates the remote lease directory and its parents. Tests can stall this call.
+var mkdirExecutorLeaseDir = os.MkdirAll
+
+// executorLeaseDir waits for directory setup within ctx. Late setup can leave an empty directory, but only the caller reserves a lease.
 func executorLeaseDir(ctx context.Context, name string) (string, error) {
 	if !validExecutorName(name) {
 		return "", fmt.Errorf("executor %s: invalid or reserved executor name", name)
 	}
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("executor %s: lease directory: %w", name, err)
+	}
+	type result struct {
+		dir string
+		err error
+	}
+	ready := make(chan result, 1)
+	go func() {
+		dir, err := prepareExecutorLeaseDir(ctx, name)
+		ready <- result{dir: dir, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+	case made := <-ready:
+		if ctx.Err() == nil {
+			return made.dir, made.err
+		}
+	}
+	return "", fmt.Errorf("executor %s: lease directory: %w", name, ctx.Err())
+}
+
+// prepareExecutorLeaseDir creates the private runtime path for a validated remote executor name.
+func prepareExecutorLeaseDir(ctx context.Context, name string) (string, error) {
 	base, err := executorRuntimeDir(ctx)
 	if err != nil {
 		return "", fmt.Errorf("executor %s: lease directory: %w", name, err)
@@ -149,7 +176,7 @@ func executorLeaseDir(ctx context.Context, name string) (string, error) {
 	dir := filepath.Join(base, executorLeasesDir, name)
 	// #nosec G703 -- name matches validExecutorName (alphanumeric, no path separators) under the user's runtime directory.
 	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a lease directory needs the owner search bit; 0o700 is least privilege
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := mkdirExecutorLeaseDir(dir, 0o700); err != nil {
 		return "", fmt.Errorf("executor %s: lease directory: %w", name, err)
 	}
 	return dir, nil

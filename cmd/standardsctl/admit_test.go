@@ -9,6 +9,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go/parser"
+	"go/token"
 	"io"
 	"os"
 	"os/exec"
@@ -21,6 +23,7 @@ import (
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/admission"
+	"github.com/cordanaLLM/praetor/internal/hiss"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -43,7 +46,6 @@ func TestRunAdmit_FallbackBudgetAfterLongRemoteStep(t *testing.T) {
 	// Configure the marker before newAdmitFixture snapshots the child environment.
 	ran := filepath.Join(t.TempDir(), "remote-ran")
 	t.Setenv("ADMIT_TEST_REMOTE_RAN", ran)
-	t.Setenv(admitLocalLeaseEnv, "")
 	t.Setenv(admitBuilderLimitEnv, "3")
 	f := newAdmitFixture(t)
 	f.inventory(t, "late-evict")
@@ -569,11 +571,18 @@ const admitSignalMarkerEnv = "ADMIT_TEST_SSH_READY"
 // TestRunAdmit_RemoteSignalClosesLease sends SIGTERM to the CLI after SSH starts reading.
 func TestRunAdmit_RemoteSignalClosesLease(t *testing.T) {
 	if os.Getenv(admitSignalMarkerEnv) != "" {
-		os.Args = []string{"praetorctl", "admit", "--", "true"}
-		main()
+		ctx := admission.WithLocalLeaseTempRoot(t.Context(), os.Getenv("ADMIT_FIXTURE_TEMP_ROOT"))
+		if err := dispatchCommandFrom(ctx, "admit", []string{"--", "true"}); err != nil {
+			os.Exit(commandExitCode(os.Stderr, err))
+		}
 		t.Fatal("signalled admit returned success")
 	}
-	f := newAdmitFixture(t)
+	assertRemoteSignalClosesLease(t, newAdmitFixture(t))
+}
+
+// assertRemoteSignalClosesLease runs the remote signal scenario with the supplied fixture environment.
+func assertRemoteSignalClosesLease(t *testing.T, f admitFixture) {
+	t.Helper()
 	f.inventory(t, "lease-eof")
 	marker := filepath.Join(t.TempDir(), "ssh-ready")
 	self, err := os.Executable()
@@ -601,6 +610,26 @@ func TestRunAdmit_RemoteSignalClosesLease(t *testing.T) {
 		t.Fatalf("admit signal after %s: stderr %q", elapsed, log.String())
 	}
 	f.assertClean(t)
+}
+
+// TestRunAdmit_CyclomaticLimit checks the entry point against the HISS-04 cap.
+func TestRunAdmit_CyclomaticLimit(t *testing.T) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "admit.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, unit := range hiss.MeasureFile(fset, file) {
+		if unit.Name == "runAdmit" {
+			count := unit.Metrics.Cyclomatic
+			t.Logf("runAdmit cyclomatic complexity = %d, limit %d", count, hiss.DefaultMaxCyclomatic)
+			if count > hiss.DefaultMaxCyclomatic {
+				t.Fail()
+			}
+			return
+		}
+	}
+	t.Fatal("runAdmit declaration missing")
 }
 
 // TestRunAdmit_ExecutorModeIsExplicit proves that remote execution requires an explicit inventory path or local flag, refusing unset configurations.
@@ -679,6 +708,7 @@ func newAdmitFixture(t *testing.T) admitFixture {
 		}
 	}
 	t.Setenv(admitExecutorEnv, "")
+	t.Setenv(admitLocalLeaseEnv, "")
 	root := filepath.Join(t.TempDir(), "remote 'workspace'")
 	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a directory the test writes files into needs the owner execute bit; 0o700 is least privilege
 	if err := os.Mkdir(root, 0o700); err != nil {
@@ -722,10 +752,10 @@ func admitFixtureGit(t *testing.T, dir string, args ...string) string {
 	return out
 }
 
-// admitFixtureEnvironment returns an isolated environment with host Git variables stripped and global Git configs redirected.
+// admitFixtureEnvironment drops inherited admission selectors and Git variables, and isolates Git config.
 func admitFixtureEnvironment() []string {
 	env := util.FilterEnvironment(os.Environ(), func(name string) bool {
-		return strings.HasPrefix(strings.ToUpper(name), "GIT_")
+		return name == admitLocalLeaseEnv || name == admitExecutorEnv || strings.HasPrefix(strings.ToUpper(name), "GIT_")
 	})
 	return append(env, "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
 }
