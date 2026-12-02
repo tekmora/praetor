@@ -15,13 +15,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
-	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -43,16 +41,16 @@ func AdmitExecutorLease(ctx context.Context, name string, limit int) (concurrent
 	if err := checkExecutorReservation(name, limit); err != nil {
 		return 0, nil, err
 	}
-	dir, err := executorLeaseDir(ctx, name)
+	dirs, err := executorLeaseDirs(ctx, name)
 	if err != nil {
 		return 0, nil, err
 	}
-	root, err := os.OpenRoot(dir)
+	roots, closeRoots, err := openLeaseRoots(name, dirs)
 	if err != nil {
-		return 0, nil, fmt.Errorf("executor %s: lease directory: %w", name, err)
+		return 0, nil, err
 	}
 	defer func() {
-		resultErr = errors.Join(resultErr, root.Close())
+		resultErr = errors.Join(resultErr, closeRoots())
 		if resultErr != nil && release != nil {
 			resultErr = errors.Join(resultErr, release())
 			concurrent, release = 0, nil
@@ -61,62 +59,54 @@ func AdmitExecutorLease(ctx context.Context, name string, limit int) (concurrent
 	// Serialize local publication and counting so simultaneous contenders cannot
 	// all count one another's tentative leases and turn away from an empty host.
 	if limit > 0 {
-		unlock, err := contextopt.LockDirectory(ctx, root)
+		unlock, err := lockLeaseRoots(ctx, roots)
 		if err != nil {
 			return 0, nil, fmt.Errorf("admit: local builder reservation: %w", err)
 		}
 		defer func() { resultErr = errors.Join(resultErr, unlock()) }()
 	}
-	return reserveExecutorLease(ctx, name, root, limit)
+	return reserveExecutorLease(ctx, name, roots, limit)
 }
 
-// reserveExecutorLease reclaims peers before publishing a capped reservation while the
-// directory lock is held. Uncapped remote contenders publish first so peers can count them.
-func reserveExecutorLease(ctx context.Context, name string, root *os.Root, limit int) (int, func() error, error) {
+// reserveExecutorLease reclaims peers in every root before publishing a capped reservation in the first root while
+// the directory locks are held. Uncapped remote contenders publish first so peers can count them.
+func reserveExecutorLease(ctx context.Context, name string, roots []*os.Root, limit int) (int, func() error, error) {
+	if len(roots) == 0 {
+		return 0, nil, fmt.Errorf("executor %s: no lease directory", name)
+	}
 	if limit > 0 {
-		count, err := countExecutorLeases(ctx, name, "", root)
+		count, err := countLeaseRoots(ctx, name, "", roots)
 		if err != nil || count >= limit {
 			return count, nil, err
 		}
-		_, release, err := createExecutorLease(ctx, name, root)
+		_, release, err := createExecutorLease(ctx, name, roots[0])
 		if err != nil {
 			return 0, nil, err
 		}
 		return count + 1, release, ctx.Err()
 	}
-	ownName, release, err := createExecutorLease(ctx, name, root)
+	ownName, release, err := createExecutorLease(ctx, name, roots[0])
 	if err != nil {
 		return 0, nil, err
 	}
-	peers, err := countExecutorLeases(ctx, name, ownName, root)
+	peers, err := countLeaseRoots(ctx, name, ownName, roots)
 	if err != nil {
 		return 0, nil, errors.Join(err, release())
 	}
 	return peers + 1, release, ctx.Err()
 }
 
-// localRunUserRoot is the per-UID runtime directory the local root prefers; tests point it at a fixture.
-var localRunUserRoot = "/run/user"
-
-// executorRuntimeDir selects one UID-owned local root across launch environments.
-// Remote executor accounting retains its XDG and temporary-directory policy.
-func executorRuntimeDir(ctx context.Context, name string) (string, error) {
-	tmp := "/tmp"
-	if name == localExecutor {
-		if fixture, ok := ctx.Value(localLeaseTempKey{}).(string); ok {
-			tmp = fixture
-		} else if dir, ok := privateRunUserDir(localRunUserRoot, os.Getuid()); ok {
-			base := filepath.Join(dir, "praetor-admit")
-			return base, ensurePrivateRuntimeDir(base, os.Getuid())
-		}
-	} else {
-		if xdg := os.Getenv("XDG_RUNTIME_DIR"); xdg != "" {
-			return xdg, nil
-		}
-		tmp = os.TempDir()
+// executorRuntimeDir selects the per-user runtime root for remote executor accounting and pinned host keys: the XDG
+// runtime directory, else a per-UID directory under the temporary directory. Local leases use localLeaseDirs.
+func executorRuntimeDir(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if xdg := os.Getenv("XDG_RUNTIME_DIR"); xdg != "" {
+		return xdg, nil
 	}
 	uid := os.Getuid()
-	base := filepath.Join(tmp, fmt.Sprintf("praetor-admit-%d", uid))
+	base := filepath.Join(os.TempDir(), fmt.Sprintf("praetor-admit-%d", uid))
 	return base, ensurePrivateRuntimeDir(base, uid)
 }
 
@@ -137,9 +127,9 @@ func checkExecutorReservation(name string, limit int) error {
 	return nil
 }
 
-// executorLeaseDir creates the private runtime path for a validated executor name.
+// executorLeaseDir creates the private runtime path for a validated remote executor name.
 func executorLeaseDir(ctx context.Context, name string) (string, error) {
-	base, err := executorRuntimeDir(ctx, name)
+	base, err := executorRuntimeDir(ctx)
 	if err != nil {
 		return "", fmt.Errorf("executor %s: lease directory: %w", name, err)
 	}
@@ -152,31 +142,28 @@ func executorLeaseDir(ctx context.Context, name string) (string, error) {
 	return dir, nil
 }
 
-// privateRunUserDir returns <root>/<uid> when it is a 0700 directory owned by uid. The local lease root lives there
-// before /tmp: no other user can create it, so a directory planted in /tmp cannot block local admission, and its path
-// depends on the UID alone, not on the launch environment, so every launcher of one user counts the same leases.
-func privateRunUserDir(root string, uid int) (string, bool) {
-	dir := filepath.Join(root, strconv.Itoa(uid))
-	info, err := os.Lstat(dir)
-	if err != nil {
-		return "", false
-	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	return dir, ok && info.IsDir() && info.Mode().Perm() == 0o700 && int(stat.Uid) == uid
-}
+// errForeignLeaseRoot marks a root path another user holds: it cannot contain this user's leases.
+var errForeignLeaseRoot = errors.New("held by another user")
+
+// lstatLeaseRoot reads a candidate root without following links; tests substitute the owner it reports.
+var lstatLeaseRoot = os.Lstat
 
 // ensurePrivateRuntimeDir ensures that the directory exists with 0700 permissions and is owned by the specified UID.
+// A path another user owns returns errForeignLeaseRoot.
 func ensurePrivateRuntimeDir(dir string, uid int) error {
 	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a private runtime directory needs the owner search bit; 0o700 is least privilege
 	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
-	info, err := os.Lstat(dir)
+	info, err := lstatLeaseRoot(dir)
 	if err != nil {
 		return err
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || !info.IsDir() || info.Mode().Perm() != 0o700 || int(stat.Uid) != uid {
+	if ok && int(stat.Uid) != uid {
+		return fmt.Errorf("%q is %w (uid %d)", dir, errForeignLeaseRoot, stat.Uid)
+	}
+	if !ok || !info.IsDir() || info.Mode().Perm() != 0o700 {
 		return fmt.Errorf("%q must be a 0700 directory owned by uid %d", dir, uid)
 	}
 	return nil

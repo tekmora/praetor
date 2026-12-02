@@ -13,10 +13,16 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 
-	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
+
+// processGone reports a procfs read of a process that has exited: the entry is absent, or the process was reaped
+// between open and read, which Linux reports as ESRCH.
+func processGone(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
+}
 
 // localProcRoot is the procfs root the ancestry walk reads; tests point it at a fixture tree.
 var localProcRoot = "/proc"
@@ -26,7 +32,7 @@ func inheritedLocalLease(ctx context.Context, owner int) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, leaseIOTimeout)
 	defer cancel()
 	identity, err := localProcessIdentity(ctx, owner)
-	if errors.Is(err, os.ErrNotExist) {
+	if processGone(err) {
 		return false, nil
 	}
 	if err != nil {
@@ -62,7 +68,7 @@ func localAncestor(ctx context.Context, owner int) (bool, error) {
 			return false, nil
 		}
 		parent, err := localParentPID(ctx, pid)
-		if errors.Is(err, os.ErrNotExist) {
+		if processGone(err) {
 			// An intermediate ancestor exited: this process was reparented, so the owner is no longer above it.
 			return false, nil
 		}
@@ -86,25 +92,31 @@ func localParentPID(ctx context.Context, pid int) (int, error) {
 	return parent, ctx.Err()
 }
 
-// localOwnerHasLease checks the existing private lease files for the marker's holder.
+// localOwnerHasLease checks the existing private lease files in every local root for the marker's holder.
 func localOwnerHasLease(ctx context.Context, owner int, identity string) (live bool, resultErr error) {
-	dir, err := executorLeaseDir(ctx, localExecutor)
+	dirs, err := localLeaseDirs(ctx)
 	if err != nil {
 		return false, err
 	}
-	root, err := os.OpenRoot(dir)
+	roots, closeRoots, err := openLeaseRoots(localExecutor, dirs)
 	if err != nil {
 		return false, fmt.Errorf("admit: open local lease directory: %w", err)
 	}
-	defer func() { resultErr = errors.Join(resultErr, root.Close()) }()
+	defer func() { resultErr = errors.Join(resultErr, closeRoots()) }()
 	// A stale-file scan holds an exclusive flock briefly. Exclude every such scan
 	// for the duration of the identity and liveness checks.
-	unlock, err := contextopt.LockDirectory(ctx, root)
+	unlock, err := lockLeaseRoots(ctx, roots)
 	if err != nil {
 		return false, fmt.Errorf("admit: inspect local lease owner: %w", err)
 	}
 	defer func() { resultErr = errors.Join(resultErr, unlock()) }()
-	return findLocalOwner(ctx, root, strconv.Itoa(owner)+"-", identity)
+	prefix := strconv.Itoa(owner) + "-"
+	for _, root := range roots {
+		if found, err := findLocalOwner(ctx, root, prefix, identity); found || err != nil {
+			return found, err
+		}
+	}
+	return false, nil
 }
 
 // findLocalOwner matches the ancestor's PID and process start tick to a live lease.

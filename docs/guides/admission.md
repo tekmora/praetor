@@ -41,11 +41,16 @@ and the admission line in the output shows when the step started.
 Local admission allows three concurrent builders by default. Set
 `PRAETOR_ADMIT_MAX_LOCAL_BUILDERS` to change the default or pass `--max-local-builders N`
 for one invocation. Both accept integers from 1 through 256. Every invocation by the same
-Linux user counts slots in one directory, including shells and services with different
-`XDG_RUNTIME_DIR` or `TMPDIR` settings: `/run/user/<uid>/praetor-admit/praetor-admit-leases/local`
-when `/run/user/<uid>` is a private (0700) directory of that user, otherwise
-`/tmp/praetor-admit-<uid>/praetor-admit-leases/local`. Other users cannot create a directory
-under `/run/user/<uid>`, so a directory planted in `/tmp` cannot block local admission there.
+Linux user counts the same slots, including shells and services with different
+`XDG_RUNTIME_DIR` or `TMPDIR` settings. Leases live in
+`/tmp/praetor-admit-<uid>/praetor-admit-leases/local`, which outlives a logout. When another
+user holds that path, new leases go to `/run/user/<uid>/praetor-admit/praetor-admit-leases/local`
+instead, as long as `/run/user/<uid>` is a private (0700) directory of the user; other users
+cannot create a directory there. Admission counts live leases in both directories, so a lease
+still counts when the root it was created in stops being the first choice. With neither
+directory usable, admission refuses and names the path another user holds; providing
+`/run/user/<uid>` (for example with `loginctl enable-linger`) restores it. A directory of the
+user's own with a wrong mode is refused rather than skipped, since it may hold live leases.
 When all slots are occupied, the caller polls until a lease is released or `--wait`
 expires. The refusal names the occupancy, for example `admit: local builders 3 of 3 busy`.
 

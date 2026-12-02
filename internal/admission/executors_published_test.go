@@ -6,6 +6,7 @@ package admission
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -297,4 +298,21 @@ func sshResolvedOption(t *testing.T, sshPath, config string, args []string, opti
 		}
 	}
 	return ""
+}
+
+// TestPinnedKnownHosts_CancelledContext proves a cancelled caller context stops the pin before any file is written.
+func TestPinnedKnownHosts_CancelledContext(t *testing.T) {
+	skipWithoutUnixRuntime(t)
+	runtimeDir := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	line := "192.0.2.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture build-executor-host"
+	e := Executor{Name: "build-executor-0", SSHHost: "192.0.2.20", SSHUser: "runner", KnownHosts: line}
+	if file, err := e.pinnedKnownHosts(ctx); !errors.Is(err, context.Canceled) || file != "" {
+		t.Fatalf("cancelled pin: got (%q, %v), want context.Canceled", file, err)
+	}
+	if entries, err := os.ReadDir(runtimeDir); err != nil || len(entries) != 0 {
+		t.Fatalf("cancelled pin wrote %v (%v)", entries, err)
+	}
 }

@@ -1,0 +1,231 @@
+// SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+//
+// SPDX-License-Identifier: EUPL-1.2
+
+//go:build unix
+
+package admission
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+)
+
+// localRootsFixture returns a context whose temporary and run-user roots are fixture directories; with withRunUser
+// the run-user directory for this UID exists and is private. It also returns both root paths.
+func localRootsFixture(t *testing.T, withRunUser bool) (ctx context.Context, tmpBase, runBase string) {
+	t.Helper()
+	uid := strconv.Itoa(os.Getuid())
+	tmp, run := t.TempDir(), t.TempDir()
+	if withRunUser {
+		// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a fixture directory needs the owner search bit; 0o700 is least privilege
+		if err := os.Mkdir(filepath.Join(run, uid), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx = withLocalRunUserRoot(WithLocalLeaseTempRoot(context.Background(), tmp), run)
+	return ctx, filepath.Join(tmp, "praetor-admit-"+uid), filepath.Join(run, uid, "praetor-admit")
+}
+
+// localLeaseDirUnder names the local lease directory under one root.
+func localLeaseDirUnder(base string) string {
+	return filepath.Join(base, executorLeasesDir, localExecutor)
+}
+
+// foreignInfo reports the wrapped file as owned by the next UID.
+type foreignInfo struct{ os.FileInfo }
+
+// Sys returns a copy of the stat record with another owner.
+func (f foreignInfo) Sys() any {
+	stat, ok := f.FileInfo.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil
+	}
+	other := *stat
+	other.Uid++
+	return &other
+}
+
+// foreignOwner makes lstatLeaseRoot report another user's ownership of path until restore or the test ends.
+func foreignOwner(t *testing.T, path string) (restore func()) {
+	t.Helper()
+	prev := lstatLeaseRoot
+	lstatLeaseRoot = func(name string) (os.FileInfo, error) {
+		info, err := prev(name)
+		if err != nil || name != path {
+			return info, err
+		}
+		return foreignInfo{info}, nil
+	}
+	restore = func() { lstatLeaseRoot = prev }
+	t.Cleanup(restore)
+	return restore
+}
+
+// ownLeases counts this process's lease files in dir.
+func ownLeases(t *testing.T, dir string) int {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix, n := strconv.Itoa(os.Getpid())+"-", 0
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), prefix) && strings.HasSuffix(entry.Name(), ".lock") {
+			n++
+		}
+	}
+	return n
+}
+
+// TestLocalLeaseDirs_Order: the temporary root comes first, then the run-user root when that directory is private.
+func TestLocalLeaseDirs_Order(t *testing.T) {
+	ctx, tmpBase, runBase := localRootsFixture(t, true)
+	dirs, err := localLeaseDirs(ctx)
+	if want := []string{localLeaseDirUnder(tmpBase), localLeaseDirUnder(runBase)}; err != nil || !slices.Equal(dirs, want) {
+		t.Fatalf("both roots: got (%q, %v), want %q", dirs, err, want)
+	}
+	ctx, tmpBase, _ = localRootsFixture(t, false)
+	dirs, err = localLeaseDirs(ctx)
+	if err != nil || !slices.Equal(dirs, []string{localLeaseDirUnder(tmpBase)}) {
+		t.Fatalf("no run-user directory: got (%q, %v), want the temporary root only", dirs, err)
+	}
+}
+
+// TestLocalLeaseDirs_SkipsForeignTempRoot: a temporary root another user holds is skipped for the run-user root; with
+// no run-user directory either, admission refuses by name instead of failing on the planted path alone.
+func TestLocalLeaseDirs_SkipsForeignTempRoot(t *testing.T) {
+	ctx, tmpBase, runBase := localRootsFixture(t, true)
+	foreignOwner(t, tmpBase)
+	dirs, err := localLeaseDirs(ctx)
+	if err != nil || !slices.Equal(dirs, []string{localLeaseDirUnder(runBase)}) {
+		t.Fatalf("foreign temporary root: got (%q, %v), want the run-user root only", dirs, err)
+	}
+	ctx, tmpBase, _ = localRootsFixture(t, false)
+	foreignOwner(t, tmpBase)
+	if _, err := localLeaseDirs(ctx); !errors.Is(err, errForeignLeaseRoot) || !strings.Contains(err.Error(), "no private lease root") {
+		t.Fatalf("foreign root and no run-user directory: got %v, want a named refusal", err)
+	}
+}
+
+// TestLocalLeaseDirs_OwnBadRootFailsClosed: an own root with a wrong mode or a link is refused, not skipped, because
+// it may hold live leases.
+func TestLocalLeaseDirs_OwnBadRootFailsClosed(t *testing.T) {
+	ctx, tmpBase, _ := localRootsFixture(t, true)
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a fixture directory needs the owner search bit; 0o700 is least privilege
+	if err := os.Mkdir(tmpBase, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission, go_file-permissions_rule-fileperm -- planted wrong mode: an own root with a wrong mode must be refused
+	if err := os.Chmod(tmpBase, 0o755); err != nil { // #nosec G302 -- planted wrong mode for the refusal case
+		t.Fatal(err)
+	}
+	if _, err := localLeaseDirs(ctx); err == nil || errors.Is(err, errForeignLeaseRoot) {
+		t.Fatalf("own 0755 root: got %v, want a refusal", err)
+	}
+	ctx, tmpBase, _ = localRootsFixture(t, true)
+	if err := os.Symlink(t.TempDir(), tmpBase); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := localLeaseDirs(ctx); err == nil || errors.Is(err, errForeignLeaseRoot) {
+		t.Fatalf("own link as root: got %v, want a refusal", err)
+	}
+}
+
+// leaseInRunUserRoot takes a local lease while the temporary root reports another owner, so the lease lands in the
+// run-user root, then makes the temporary root usable again, as when the other user's directory goes away.
+func leaseInRunUserRoot(t *testing.T) (context.Context, func() error) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("local admission requires Linux")
+	}
+	ctx, tmpBase, runBase := localRootsFixture(t, true)
+	restore := foreignOwner(t, tmpBase)
+	count, release, err := AdmitExecutorLease(ctx, localExecutor, 3)
+	if err != nil || release == nil || count != 1 {
+		t.Fatalf("lease while the temporary root is foreign: got (%d, %v)", count, err)
+	}
+	t.Cleanup(func() {
+		if err := release(); err != nil {
+			t.Error(err)
+		}
+	})
+	if got := ownLeases(t, localLeaseDirUnder(runBase)); got != 1 {
+		t.Fatalf("run-user root holds %d own leases, want 1", got)
+	}
+	restore()
+	return ctx, release
+}
+
+// TestAdmitExecutorLease_CountsEveryLocalRoot: a lease held in the run-user root still fills the cap after the
+// temporary root becomes usable again, so a root change cannot lift the cap; its release frees the slot.
+func TestAdmitExecutorLease_CountsEveryLocalRoot(t *testing.T) {
+	ctx, release := leaseInRunUserRoot(t)
+	if count, drop, err := AdmitExecutorLease(ctx, localExecutor, 1); err != nil || drop != nil || count != 1 {
+		t.Fatalf("cap of one with a lease in the run-user root: got (%d, %t, %v), want busy at 1", count, drop != nil, err)
+	}
+	if err := release(); err != nil {
+		t.Fatal(err)
+	}
+	count, drop, err := AdmitExecutorLease(ctx, localExecutor, 1)
+	if err != nil || drop == nil || count != 1 {
+		t.Fatalf("after release: got (%d, %v), want admitted", count, err)
+	}
+	if err := drop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestLocalOwnerHasLease_SearchesEveryRoot: a nested admit finds its owner's lease in the run-user root.
+func TestLocalOwnerHasLease_SearchesEveryRoot(t *testing.T) {
+	ctx, _ := leaseInRunUserRoot(t)
+	identity, err := localProcessIdentity(ctx, os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if live, err := localOwnerHasLease(ctx, os.Getpid(), identity); !live || err != nil {
+		t.Fatalf("owner lookup across roots: got (%v, %v), want (true, nil)", live, err)
+	}
+	if live, err := localOwnerHasLease(ctx, os.Getpid(), identity+"0"); live || err != nil {
+		t.Fatalf("owner with another start tick: got (%v, %v), want (false, nil)", live, err)
+	}
+}
+
+// TestLocalLeaseCandidates_IgnoreTMPDIR: without a fixture the temporary root is /tmp whatever TMPDIR says, so a
+// launcher with another TMPDIR counts the same leases. Only path names are computed; nothing is created.
+func TestLocalLeaseCandidates_IgnoreTMPDIR(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	got := localLeaseCandidates(context.Background())
+	if want := filepath.Join("/tmp", "praetor-admit-"+strconv.Itoa(os.Getuid())); len(got) == 0 || got[0] != want {
+		t.Fatalf("candidates with TMPDIR set: got %q, want %q first", got, want)
+	}
+}
+
+// TestProcessGone: an absent procfs entry and a process reaped between open and read (ESRCH) both mean the process
+// exited; any other read failure stays an error.
+func TestProcessGone(t *testing.T) {
+	cases := []struct {
+		label string
+		err   error
+		gone  bool
+	}{
+		{"absent entry", fmt.Errorf("read stat: %w", os.ErrNotExist), true},
+		{"reaped during read", fmt.Errorf("read stat: %w", &os.PathError{Op: "read", Path: "/proc/1/stat", Err: syscall.ESRCH}), true},
+		{"permission denied", fmt.Errorf("read stat: %w", syscall.EACCES), false},
+		{"no error", nil, false},
+	}
+	for _, tc := range cases {
+		if got := processGone(tc.err); got != tc.gone {
+			t.Errorf("%s: processGone = %v, want %v", tc.label, got, tc.gone)
+		}
+	}
+}

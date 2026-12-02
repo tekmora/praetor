@@ -136,25 +136,3 @@ func TestPrivateRunUserDir_Refusals(t *testing.T) {
 		})
 	}
 }
-
-// TestExecutorRuntimeDir_PrefersRunUser: with a private run-user directory the local root lives there, so a directory
-// another user planted at /tmp/praetor-admit-<uid> cannot block local admission.
-func TestExecutorRuntimeDir_PrefersRunUser(t *testing.T) {
-	uid := os.Getuid()
-	root := t.TempDir()
-	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a fixture directory needs the owner search bit; 0o700 is least privilege
-	if err := os.Mkdir(filepath.Join(root, strconv.Itoa(uid)), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	prev := localRunUserRoot
-	localRunUserRoot = root
-	t.Cleanup(func() { localRunUserRoot = prev })
-	got, err := executorRuntimeDir(context.Background(), localExecutor)
-	want := filepath.Join(root, strconv.Itoa(uid), "praetor-admit")
-	if err != nil || got != want {
-		t.Fatalf("local root: got (%q, %v), want %q", got, err, want)
-	}
-	if info, err := os.Stat(want); err != nil || info.Mode().Perm() != 0o700 {
-		t.Fatalf("local root not created private: %v %v", info, err)
-	}
-}

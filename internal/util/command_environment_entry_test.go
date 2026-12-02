@@ -91,3 +91,43 @@ func TestLeaseMarkerFullExplicit(t *testing.T) {
 		t.Fatal("full explicit environment changed or inherited ambient variables")
 	}
 }
+
+// TestWithCommandEnvironmentEntry_Refusals refuses a nil context, an empty name, a name with "=" or NUL and a value
+// with NUL, returning no context.
+func TestWithCommandEnvironmentEntry_Refusals(t *testing.T) {
+	cases := []struct {
+		label       string
+		ctx         context.Context
+		name, value string
+	}{
+		{"nil context", nil, "PRAETOR_ENTRY", "v"},
+		{"empty name", t.Context(), "", "v"},
+		{"name with equals", t.Context(), "PRAETOR=ENTRY", "v"},
+		{"name with NUL", t.Context(), "PRAETOR\x00ENTRY", "v"},
+		{"value with NUL", t.Context(), "PRAETOR_ENTRY", "a\x00b"},
+	}
+	for _, tc := range cases {
+		if got, err := WithCommandEnvironmentEntry(tc.ctx, tc.name, tc.value); err == nil || got != nil {
+			t.Errorf("%s: got (%v, %v), want a refusal", tc.label, got, err)
+		}
+	}
+}
+
+// TestWithCommandEnvironmentEntry_OverrideCap keeps 256 distinct overrides, refuses a 257th and still replaces an
+// existing name at the cap.
+func TestWithCommandEnvironmentEntry_OverrideCap(t *testing.T) {
+	ctx := t.Context()
+	for i := range maxEnvironmentEntries {
+		next, err := WithCommandEnvironmentEntry(ctx, fmt.Sprintf("PRAETOR_OVERRIDE_%03d", i), "v")
+		if err != nil {
+			t.Fatalf("override %d: %v", i, err)
+		}
+		ctx = next
+	}
+	if _, err := WithCommandEnvironmentEntry(ctx, "PRAETOR_OVERRIDE_EXTRA", "v"); err == nil {
+		t.Fatal("override past the cap accepted")
+	}
+	if _, err := WithCommandEnvironmentEntry(ctx, "PRAETOR_OVERRIDE_000", "w"); err != nil {
+		t.Fatalf("replacing an override at the cap: %v", err)
+	}
+}
