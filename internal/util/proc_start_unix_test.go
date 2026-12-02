@@ -18,6 +18,7 @@ import (
 func plantStat(t *testing.T, root string, pid int, record string) {
 	t.Helper()
 	dir := filepath.Join(root, strconv.Itoa(pid))
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a fixture directory needs the owner search bit; 0o700 is least privilege
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}

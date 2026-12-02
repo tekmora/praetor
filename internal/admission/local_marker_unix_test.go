@@ -20,6 +20,7 @@ import (
 func writeProcStat(t *testing.T, root string, pid int, record string) {
 	t.Helper()
 	dir := filepath.Join(root, strconv.Itoa(pid))
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a fixture directory needs the owner search bit; 0o700 is least privilege
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -84,12 +85,14 @@ func TestPrivateRunUserDir(t *testing.T) {
 	if _, ok := privateRunUserDir(root, uid); ok {
 		t.Fatal("a missing run-user directory qualified")
 	}
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a fixture directory needs the owner search bit; 0o700 is least privilege
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if got, ok := privateRunUserDir(root, uid); !ok || got != dir {
 		t.Fatalf("private run-user directory: got (%q, %v)", got, ok)
 	}
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission, go_file-permissions_rule-fileperm -- planted wrong mode: the run-user directory must be refused
 	if err := os.Chmod(dir, 0o755); err != nil { // #nosec G302 -- planted wrong mode for the refusal case
 		t.Fatal(err)
 	}
@@ -110,6 +113,7 @@ func TestPrivateRunUserDir(t *testing.T) {
 func TestExecutorRuntimeDir_PrefersRunUser(t *testing.T) {
 	uid := os.Getuid()
 	root := t.TempDir()
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a fixture directory needs the owner search bit; 0o700 is least privilege
 	if err := os.Mkdir(filepath.Join(root, strconv.Itoa(uid)), 0o700); err != nil {
 		t.Fatal(err)
 	}
