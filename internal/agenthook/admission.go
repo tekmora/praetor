@@ -274,11 +274,11 @@ func (c *admissionCheck) judgeInDir(ctx context.Context, workDir, command string
 	if err != nil {
 		return admissionScanRefusal(err)
 	}
-	directory := newAdmissionDirectory(workDir)
+	directories := admissionScriptDirectories{parent: newAdmissionDirectory(workDir)}
 	scan := admissionScriptScan{start: workDir, read: c.readScript}
 	var notice string
 	for _, seg := range segments {
-		verdict := c.judgeCommandSegment(ctx, seg, &directory, &scan)
+		verdict := c.judgeCommandSegment(ctx, seg, directories.forSegment(seg), &scan)
 		notice = appendLaneNotice(notice, verdict.Notice)
 		if verdict.Outcome == Deny {
 			verdict.Notice = notice
@@ -345,18 +345,55 @@ func (e *admissionShellEnv) assign(word hiss.ShellCodeWord) {
 	switch name {
 	case "PATH", "PATH+":
 		e.path = value
-		e.pathKnown = name == "PATH" && admissionAssignmentLiteral(word.Text, name)
+		e.pathKnown = name == "PATH" && admissionPathAssignmentLiteral(word)
 	case "CDPATH", "CDPATH+":
 		e.cdpath = true
 	}
 }
 
-// admissionAssignmentLiteral checks the value at the start of an assignment expansion.
-func admissionAssignmentLiteral(text, name string) bool {
-	if raw, ok := strings.CutPrefix(text, name+"="); ok {
-		return raw == "" || admissionLiteral(raw)
+// admissionPathAssignmentLiteral rejects active tilde expansion in any PATH field.
+func admissionPathAssignmentLiteral(word hiss.ShellCodeWord) bool {
+	raw := strings.TrimPrefix(word.Text, "PATH=")
+	// The lexer masks quoted and escaped colons and tildes in Code.
+	return (raw == "" || admissionLiteral(raw)) && !strings.Contains(word.Code, ":~")
+}
+
+// admissionScriptDirectories keeps isolated shell scopes from changing the parent.
+type admissionScriptDirectories struct {
+	parent, subshell, substitution admissionScriptDirectory
+	scope                          int
+	inSubstitution                 bool
+}
+
+func (d *admissionScriptDirectories) forSegment(seg hiss.ShellSimpleCommand) *admissionScriptDirectory {
+	if seg.Nested {
+		return d.forSubstitution()
 	}
-	return admissionLiteral(text)
+	d.inSubstitution = false
+	if seg.Subshell == 0 {
+		d.scope = 0
+		return &d.parent
+	}
+	if seg.Subshell != d.scope {
+		d.parent.observeOperator(seg.Before)
+		d.subshell = d.parent
+		d.subshell.complex = true
+		d.parent.andHasCommand = true
+		d.scope = seg.Subshell
+	}
+	return &d.subshell
+}
+
+func (d *admissionScriptDirectories) forSubstitution() *admissionScriptDirectory {
+	if !d.inSubstitution {
+		d.substitution = d.parent
+		if d.scope != 0 && d.subshell.change != "" {
+			d.substitution.change = d.subshell.change
+		}
+		d.substitution.complex = true
+		d.inSubstitution = true
+	}
+	return &d.substitution
 }
 
 // admissionScriptDirectory tracks the directory of a script in a simple command list.
@@ -380,7 +417,7 @@ func (d *admissionScriptDirectory) observe(ctx context.Context, seg hiss.ShellSi
 	for _, word := range inv.source[:inv.prelude] {
 		env.assign(word)
 	}
-	if !seg.Nested {
+	if !seg.Nested && !seg.Pipeline {
 		d.observeVariables(seg, inv, env)
 	}
 	if d.current != "" && d.err == nil {
@@ -397,7 +434,7 @@ func (d *admissionScriptDirectory) observeDirectory(ctx context.Context, seg his
 	if len(args) == 0 {
 		return
 	}
-	if inv.admitted || !slices.Contains(admissionDirectoryBuiltins, args[0].Value) || !inv.shellBuiltin() {
+	if seg.Pipeline || inv.admitted || !slices.Contains(admissionDirectoryBuiltins, args[0].Value) || !inv.shellBuiltin() {
 		d.andHasCommand = true
 		return
 	}
@@ -450,7 +487,7 @@ func (d *admissionScriptDirectory) updateVariables(inv admissionInvocation, env 
 // observeOperator marks lists and scopes whose effect on the directory cannot be established.
 func (d *admissionScriptDirectory) observeOperator(operator string) {
 	switch operator {
-	case "", "&&":
+	case "", "&&", "|", "|&":
 	case ";":
 		d.complex = d.complex || d.conditional
 		d.andHasCommand = false
@@ -676,8 +713,9 @@ func (c *admissionCheck) judgeInvocation(ctx context.Context, inv *admissionInvo
 
 // admissionScriptTarget describes a literal script operand and how its caller searches for it.
 type admissionScriptTarget struct {
-	name   string
-	search admissionScriptSearch
+	name      string
+	search    admissionScriptSearch
+	parseOnly bool
 }
 
 type admissionScriptSearch uint8
@@ -718,23 +756,26 @@ func admissionTarget(word hiss.ShellCodeWord, search admissionScriptSearch) (adm
 
 // admissionShellFlags collects invocation options that change the shell's input source.
 type admissionShellFlags struct {
-	code, stdin, pathScript bool
+	code, stdin, pathScript, noExec, interactive bool
 }
 
 // admissionShellTarget separates invocation options from a shell's script filename.
 func admissionShellTarget(shell string, words []hiss.ShellCodeWord) (admissionScriptTarget, error) {
 	flags := admissionShellFlags{pathScript: shell == "bash" || shell == "sh"}
 	i, err := flags.parse(shell, words)
-	switch {
-	case err != nil:
+	if err != nil {
 		return admissionScriptTarget{}, err
-	case flags.code || flags.stdin || i == len(words):
-		return admissionScriptTarget{}, nil
-	case flags.pathScript:
-		return admissionTarget(words[i], admissionScriptLocalFirst)
-	default:
-		return admissionTarget(words[i], admissionScriptExact)
 	}
+	if flags.code || flags.stdin || i == len(words) {
+		return admissionScriptTarget{}, nil
+	}
+	search := admissionScriptExact
+	if flags.pathScript {
+		search = admissionScriptLocalFirst
+	}
+	target, err := admissionTarget(words[i], search)
+	target.parseOnly = shell == "bash" && flags.noExec && !flags.interactive
+	return target, err
 }
 
 // parse consumes a shell's invocation options without consuming script arguments.
@@ -841,7 +882,7 @@ func (f *admissionShellFlags) shortOptions(shell, word string, rest []hiss.Shell
 	for i := 1; i < len(word); i++ {
 		ch := word[i]
 		if ch == 'o' || (ch == 'O' && admissionBashOptions(shell)) {
-			used, err := f.optionArgument(shell, word[i+1:], rest, on)
+			used, err := f.optionArgument(shell, word[i:], rest, on)
 			return used, end, err
 		}
 		if admissionZshEndsOptions(shell, word, i) {
@@ -867,6 +908,10 @@ func (f *admissionShellFlags) setShortOption(shell string, ch byte, on bool) err
 		f.code = true
 	case ch == 's':
 		f.stdin = on
+	case ch == 'n':
+		f.noExec = on
+	case ch == 'i':
+		f.interactive = on
 	case !strings.ContainsRune(admissionShellShort[shell], rune(ch)):
 		return errors.New("unknown short option")
 	}
@@ -874,7 +919,8 @@ func (f *admissionShellFlags) setShortOption(shell string, ch byte, on bool) err
 }
 
 // optionArgument reads an attached zsh option name or a separate literal argument.
-func (f *admissionShellFlags) optionArgument(shell, attached string, rest []hiss.ShellCodeWord, on bool) (int, error) {
+func (f *admissionShellFlags) optionArgument(shell, word string, rest []hiss.ShellCodeWord, on bool) (int, error) {
+	option, attached := word[0], word[1:]
 	switch {
 	case shell == "zsh" && admissionZshOptionName.MatchString(attached):
 		f.namedOption(attached, on)
@@ -885,6 +931,9 @@ func (f *admissionShellFlags) optionArgument(shell, attached string, rest []hiss
 		return 0, nil // -o by itself prints the option settings.
 	case !admissionLiteral(rest[0].Text):
 		return 0, errors.New("expected a literal option argument")
+	}
+	if shell == "bash" && option == 'o' && rest[0].Value == "noexec" {
+		f.noExec = on
 	}
 	f.namedOption(rest[0].Value, on)
 	return 1, nil
@@ -921,10 +970,13 @@ func (c *admissionCheck) judgeScript(ctx context.Context, scan *admissionScriptS
 	if err != nil {
 		return admissionScanRefusal(fmt.Errorf("script %s unreadable: %w", target.name, err))
 	}
-	directory := admissionScriptDirectory{current: child.dir, env: child.env}
+	if target.parseOnly {
+		return Verdict{Outcome: Allow}
+	}
+	directories := admissionScriptDirectories{parent: admissionScriptDirectory{current: child.dir, env: child.env}}
 	var notice string
 	for _, seg := range segments {
-		verdict := c.judgeScriptSegment(ctx, seg, &directory)
+		verdict := c.judgeScriptSegment(ctx, seg, directories.forSegment(seg))
 		notice = appendLaneNotice(notice, verdict.Notice)
 		if verdict.Outcome == Deny {
 			reason := fmt.Sprintf("script %s:%d: %s", script, seg.Line, strings.TrimPrefix(verdict.Reason, refusal("HISS", "")))

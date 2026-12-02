@@ -5,6 +5,7 @@
 package hiss
 
 import (
+	"math"
 	"sort"
 	"strings"
 )
@@ -30,12 +31,16 @@ type ShellCodeCommand struct {
 
 // ShellSimpleCommand retains unwrapped argv, the preceding operator and input redirection.
 // Line is one-based. Nested marks a command in a shell substitution.
+// Pipeline marks either side of a pipe. Subshell identifies the outermost
+// parenthesized subshell and is zero for commands outside one.
 type ShellSimpleCommand struct {
-	Words  []ShellCodeWord
-	Before string
-	Line   int
-	Input  bool
-	Nested bool
+	Words    []ShellCodeWord
+	Before   string
+	Line     int
+	Input    bool
+	Nested   bool
+	Pipeline bool
+	Subshell int
 }
 
 // ShellSimpleCommands extracts argv without expansions or redirections, and reports when
@@ -127,6 +132,9 @@ type shellCodeWords struct {
 	simpleLimit int
 	simple      []ShellSimpleCommand
 	before      string
+	rootLast    int // One-based index of the last command outside a substitution.
+	scopeDepth  int
+	scopeID     int
 }
 
 // masked writes raw source text into active views without emitting corresponding code tokens.
@@ -237,13 +245,21 @@ func (w *shellCodeWords) flushSimple(view *shellCodeView) {
 	if view.nested {
 		before = "("
 	}
-	commands, complete := splitShellCommandsBounded(view.code.String(), w.simpleLimit+1, true)
+	limit := w.simpleLimit
+	if limit < math.MaxInt {
+		limit++
+	}
+	commands, complete := splitShellCommandsBounded(view.code.String(), limit, true)
 	if !complete {
 		w.overBound = true
 		return
 	}
 	for _, cmd := range commands {
-		before = precedingShellOperator(before, cmd.sep)
+		operator := cmd.sep
+		if !view.nested {
+			operator = w.rootOperator(operator)
+		}
+		before = precedingShellOperator(before, operator)
 		if len(cmd.words) == 0 {
 			continue
 		}
@@ -251,14 +267,48 @@ func (w *shellCodeWords) flushSimple(view *shellCodeView) {
 			w.overBound = true
 			return
 		}
-		w.simple = append(w.simple, ShellSimpleCommand{
-			Words: view.sourceWords(cmd, 0), Before: before, Line: view.line + 1, Input: cmd.input, Nested: view.nested,
-		})
+		w.appendSimple(view, cmd, before)
 		before = ";"
 	}
 	if !view.nested {
 		w.before = before
 	}
+}
+
+// rootOperator records scope transitions even when the operator has no following argv.
+func (w *shellCodeWords) rootOperator(operator string) string {
+	switch operator {
+	case "(":
+		if w.scopeDepth == 0 {
+			w.scopeID++
+		}
+		w.scopeDepth++
+		return ""
+	case ")":
+		if w.scopeDepth > 0 {
+			w.scopeDepth--
+			return ";"
+		}
+	case "|", "|&":
+		if w.rootLast > 0 {
+			w.simple[w.rootLast-1].Pipeline = true
+		}
+	}
+	return operator
+}
+
+func (w *shellCodeWords) appendSimple(view *shellCodeView, cmd shellCmd, before string) {
+	command := ShellSimpleCommand{
+		Words: view.sourceWords(cmd, 0), Before: before, Line: view.line + 1, Input: cmd.input, Nested: view.nested,
+		Pipeline: before == "|" || before == "|&",
+	}
+	if !view.nested {
+		w.rootLast = len(w.simple) + 1
+		if w.scopeDepth > 0 {
+			command.Subshell = w.scopeID
+		}
+	}
+	w.simple = append(w.simple, command)
 }
 
 // precedingShellOperator preserves a scope transition across a following empty segment.

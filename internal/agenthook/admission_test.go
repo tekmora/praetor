@@ -296,9 +296,11 @@ func TestAdmission_ScriptDirectory(t *testing.T) {
 			cmd := change + " && bash run.sh"
 			requireDeniedContaining(t, cmd, policy.CommandIn(t.Context(), cmd, repo), "cd", "directory")
 		}
-		for _, cmd := range []string{"(cd sub); bash run.sh", "cd sub | true; bash run.sh", "false && cd sub; bash run.sh"} {
-			requireDeniedContaining(t, cmd, policy.CommandIn(t.Context(), cmd, repo), "cd", "directory")
-		}
+		const cmd = "false && cd sub; bash run.sh"
+		requireDeniedContaining(t, cmd, policy.CommandIn(t.Context(), cmd, repo), "cd", "directory")
+	})
+	t.Run("isolated", func(t *testing.T) {
+		assertAdmissionCommandsAllowed(t, policy, repo, "(cd sub); bash run.sh", "cd sub | true; bash run.sh")
 	})
 	t.Run("light", func(t *testing.T) {
 		writeAdmissionScript(t, sub, "run.sh", "echo ok\n", 0o600)
@@ -466,6 +468,61 @@ func TestAdmission_ScriptReviewAmbiguousOperands(t *testing.T) {
 	}
 }
 
+func TestAdmission_ScriptReviewPathTilde(t *testing.T) {
+	policy, repo := scriptAdmissionFixture(t)
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- fixture directories need owner traversal.
+	if err := os.Mkdir(filepath.Join(repo, "~"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeAdmissionScript(t, repo, "~/light.sh", "echo ok\n", 0o600)
+	for _, cmd := range []string{"PATH=missing:~/bin bash light.sh", "PATH=missing:~ bash light.sh"} {
+		requireDeniedContaining(t, cmd, policy.CommandIn(t.Context(), cmd, repo), "PATH cannot be determined")
+	}
+	assertAdmissionCommandsAllowed(t, policy, repo, "PATH=missing:'~' bash light.sh", `PATH=missing:"~" bash light.sh`, `PATH=missing:\~ bash light.sh`)
+}
+
+func TestAdmission_ScriptReviewPipelineDirectory(t *testing.T) {
+	policy, repo := scriptAdmissionFixture(t)
+	writeAdmissionScript(t, repo, "parent.sh", "echo parent\n", 0o600)
+	writeAdmissionScript(t, repo, "tmp/light.sh", "echo nested\n", 0o600)
+	assertAdmissionCommandsAllowed(t, policy, repo,
+		"unset CDPATH; printf x | cat; cd tmp && bash ./light.sh",
+		"unset CDPATH; printf x |\ncat; cd tmp && bash ./light.sh",
+		"unset CDPATH; cd tmp | cat; bash ./parent.sh",
+		"unset CDPATH; printf x | cd tmp; bash ./parent.sh",
+		`( cd "$UNKNOWN"; true ); bash ./parent.sh`,
+		`printf '%s' "$(cd "$UNKNOWN")"; bash ./parent.sh`,
+	)
+	for _, cmd := range []string{
+		`printf x | cat; cd "$UNKNOWN" && bash ./parent.sh`,
+		`cd "$UNKNOWN"; printf x | cat; bash ./parent.sh`,
+		`( cd "$UNKNOWN"; bash ./parent.sh )`,
+		"( cd \"$UNKNOWN\"\nprintf '%s' \"$(true)\"; bash ./parent.sh )",
+	} {
+		requireDeniedContaining(t, cmd, policy.CommandIn(t.Context(), cmd, repo), "cd directory change")
+	}
+}
+
+func TestAdmission_ScriptReviewNoExec(t *testing.T) {
+	policy, repo := scriptAdmissionFixture(t)
+	writeAdmissionScript(t, repo, "tmp/run.sh", "pytest fixture.py\n", 0o600)
+	assertAdmissionCommandsAllowed(t, policy, repo,
+		"bash -n tmp/run.sh",
+		"bash -nx tmp/run.sh",
+		"bash -o noexec tmp/run.sh",
+		"bash -n +n -n tmp/run.sh",
+	)
+	for _, cmd := range []string{
+		"bash -n -i tmp/run.sh",
+		"bash -in tmp/run.sh",
+		"bash -n +n tmp/run.sh",
+		"bash -nx +nx tmp/run.sh",
+		"bash -o noexec +o noexec tmp/run.sh",
+	} {
+		requireDeniedContaining(t, cmd, policy.CommandIn(t.Context(), cmd, repo), "tmp/run.sh:1", "pytest")
+	}
+}
+
 // assertAdmissionCommandsAllowed checks commands through the native hook without executing them.
 func assertAdmissionCommandsAllowed(t *testing.T, policy *Policy, repo string, commands ...string) {
 	t.Helper()
@@ -563,6 +620,10 @@ func TestAdmission_ScriptReviewCache(t *testing.T) {
 
 // TestAdmission_ScriptReviewBodyDirectory checks an admitted push against the script's repository.
 func TestAdmission_ScriptReviewBodyDirectory(t *testing.T) {
+	t.Setenv("CDPATH", "")
+	if err := os.Unsetenv("CDPATH"); err != nil {
+		t.Fatal(err)
+	}
 	policy, repo := scriptAdmissionFixture(t)
 	sub := filepath.Join(repo, "tmp")
 	leaseGit(t, repo, "remote", "add", "origin", "https://github.com/acme/caller.git")

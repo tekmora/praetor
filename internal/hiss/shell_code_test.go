@@ -5,10 +5,31 @@
 package hiss
 
 import (
+	"math"
 	"reflect"
 	"strings"
 	"testing"
 )
+
+func TestShellSimpleCommands_PhysicalLineBound(t *testing.T) {
+	const limit = 4096
+	script := strings.Repeat("#\n", limit-1) + "true\n"
+	commands, overflow, ok := ShellSimpleCommands(script, limit, 1)
+	if !ok || overflow || len(commands) != 1 || commands[0].Line != limit || commands[0].Words[0].Value != "true" {
+		t.Fatalf("at line limit: commands = %+v, overflow = %v, ok = %v", commands, overflow, ok)
+	}
+	commands, overflow, ok = ShellSimpleCommands(script+"\n", limit, 1)
+	if ok || overflow || len(commands) != 0 {
+		t.Fatalf("over line limit: commands = %+v, overflow = %v, ok = %v", commands, overflow, ok)
+	}
+}
+
+func TestShellSimpleCommands_MaxCommandLimit(t *testing.T) {
+	commands, overflow, ok := ShellSimpleCommands("true", 1, math.MaxInt)
+	if !ok || overflow || len(commands) != 1 || commands[0].Words[0].Value != "true" {
+		t.Fatalf("at math.MaxInt command limit: commands = %+v, overflow = %v, ok = %v", commands, overflow, ok)
+	}
+}
 
 // Positive: code stays, quoted text and comments are blanked, a here-document body comes back
 // as empty lines, and a backquoted substitution is written as $(...).
