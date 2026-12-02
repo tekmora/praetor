@@ -1036,32 +1036,79 @@ func TestRemainingWait_Boundaries(t *testing.T) {
 	}
 }
 
-// TestRunAdmittedRemoteStep_BudgetSpentDuringReservation plants a reservation whose return outlasts the --wait budget:
-// the lease is released, no step starts and the refusal keeps status 75.
+// reservationDeadline lets the reservation stub expire a wait context by canceling it.
+type reservationDeadline struct {
+	context.Context
+	expiredAt time.Time
+}
+
+// Deadline reports the planted past deadline once the stub cancels the context.
+func (r reservationDeadline) Deadline() (time.Time, bool) {
+	if errors.Is(r.Context.Err(), context.Canceled) {
+		return r.expiredAt, true
+	}
+	return r.Context.Deadline()
+}
+
+// Err reports cancellation by the reservation stub as deadline expiry.
+func (r reservationDeadline) Err() error {
+	err := r.Context.Err()
+	if errors.Is(err, context.Canceled) {
+		return context.DeadlineExceeded
+	}
+	return err
+}
+
+// TestRunAdmittedRemoteStep_BudgetSpentDuringReservation checks that expiry after reservation releases the lease
+// and refuses with status 75. A reservation error passes through with the wait budget intact. Neither case starts the step.
 func TestRunAdmittedRemoteStep_BudgetSpentDuringReservation(t *testing.T) {
-	f := newAdmitFixture(t)
-	f.inventory(t, "best")
-	released := false
-	prev := admitExecutorLease
-	admitExecutorLease = func(ctx context.Context, name string, limit int) (int, func() error, error) {
-		concurrent, release, err := prev(ctx, name, limit)
-		time.Sleep(400 * time.Millisecond)
-		return concurrent, func() error { released = true; return release() }, err
+	cases := []struct {
+		name         string
+		limit        int
+		wantStatus   int
+		wantReleased bool
+		wantWaitErr  error
+	}{
+		{name: "lease acquired", wantStatus: 75, wantReleased: true, wantWaitErr: context.DeadlineExceeded},
+		{name: "reservation failed", limit: -1},
 	}
-	t.Cleanup(func() { admitExecutorLease = prev })
-	opts, err := parseAdmit([]string{"--wait", "30s", "--", "sh", "-c", "echo reserved-ran"})
-	if err != nil {
-		t.Fatal(err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAdmitFixture(t)
+			f.inventory(t, "best")
+			opts, err := parseAdmit([]string{"--wait", "30s", "--", "sh", "-c", "echo reserved-ran"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, expire := context.WithTimeout(rootContext(), opts.wait)
+			defer expire()
+			waitCtx := reservationDeadline{Context: ctx, expiredAt: time.Now()}
+			released := false
+			wantErr := context.DeadlineExceeded
+			prev := admitExecutorLease
+			admitExecutorLease = func(ctx context.Context, name string, _ int) (int, func() error, error) {
+				concurrent, release, err := prev(ctx, name, tc.limit)
+				if err != nil {
+					wantErr = err
+					return concurrent, release, err
+				}
+				expire()
+				return concurrent, func() error { released = true; return release() }, nil
+			}
+			t.Cleanup(func() { admitExecutorLease = prev })
+			out, runErr := captureStdout(t, func() error {
+				return runRemoteAdmit(rootContext(), waitCtx, opts, os.Getenv(admitExecutorsEnv))
+			})
+			if status := exitCodeOf(runErr); status != tc.wantStatus || !errors.Is(runErr, wantErr) || out != "" || released != tc.wantReleased {
+				t.Fatalf("got status %d, error %v, stdout %q, released %v; want status %d, error %v, no step, released %v",
+					status, runErr, out, released, tc.wantStatus, wantErr, tc.wantReleased)
+			}
+			if err := waitCtx.Err(); !errors.Is(err, tc.wantWaitErr) {
+				t.Fatalf("wait context ended with %v, want %v", err, tc.wantWaitErr)
+			}
+			f.assertClean(t)
+		})
 	}
-	waitCtx, cancel := context.WithTimeout(rootContext(), 300*time.Millisecond)
-	defer cancel()
-	out, captureErr := captureStdout(t, func() error {
-		return runRemoteAdmit(rootContext(), waitCtx, opts, os.Getenv(admitExecutorsEnv))
-	})
-	if exitCodeOf(captureErr) != 75 || strings.Contains(out, "reserved-ran") || !released {
-		t.Fatalf("budget spent during the reservation: got %v, stdout %q, released %v; want status 75, no step, a released lease", captureErr, out, released)
-	}
-	f.assertClean(t)
 }
 
 // TestRemoteWaiter_CallerDeadlineKeepsBothCauses: a caller deadline shorter than MaxWait refuses with ErrNoExecutor
