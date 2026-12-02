@@ -40,6 +40,8 @@ const (
 	admissionMaxLines    = 4096
 	admissionMaxSegments = 4096
 	admissionMaxWords    = 256
+	// admissionMaxScriptBytes bounds each script the hook reads.
+	admissionMaxScriptBytes = 64 << 10
 	// admissionMaxWrappers bounds how many wrapper commands (nice, timeout, ...) are looked
 	// through to the command they run.
 	admissionMaxWrappers = 8
@@ -265,29 +267,57 @@ func (c *admissionCheck) judge(command string) Verdict {
 
 // judgeInDir evaluates simple commands with workDir as the base repository directory.
 func (c *admissionCheck) judgeInDir(ctx context.Context, workDir, command string) Verdict {
-	lines, ok := hiss.ShellCode(command, admissionMaxLines)
-	if !ok {
-		return Verdict{Outcome: Deny, Reason: refusal("HISS", "heavy-step check: command unreadable (open quote, open here-document "+
-			"or over bound); split command or write it to file first")}
-	}
-	segments := strings.Split(segmentSeparators.Replace(strings.Join(lines, "\n")), "\n")
-	if len(segments) > admissionMaxSegments {
-		return Verdict{Outcome: Deny, Reason: refusal("HISS", fmt.Sprintf("heavy-step check: over %d simple commands; split command", admissionMaxSegments))}
+	segments, err := admissionSegments(command)
+	if err != nil {
+		return Verdict{Outcome: Deny, Reason: refusal("HISS", "heavy-step check: "+err.Error())}
 	}
 	var notice string
 	for index := 0; index < len(segments) && index < admissionMaxSegments; index++ {
-		reason, segNotice := c.segment(ctx, workDir, strings.Fields(segments[index]))
+		reason, segNotice, script := c.segment(ctx, workDir, strings.Fields(segments[index].code))
 		notice = appendLaneNotice(notice, segNotice)
 		if reason != "" {
 			return Verdict{Outcome: Deny, Reason: reason, Notice: notice}
+		}
+		if script != "" && workDir != "" {
+			verdict := c.judgeScript(ctx, workDir, script)
+			notice = appendLaneNotice(notice, verdict.Notice)
+			if verdict.Outcome == Deny {
+				verdict.Notice = notice
+				return verdict
+			}
 		}
 	}
 	return Verdict{Outcome: Allow, Notice: notice}
 }
 
-// segment reports whether one simple command is a heavy step, looking through the wrappers
-// before it, or a privilege escalator, and returns the refusal and any non-blocking notice.
-func (c *admissionCheck) segment(ctx context.Context, workDir string, words []string) (string, string) {
+// admissionSegment is a simple command and its one-based source line.
+type admissionSegment struct {
+	code string
+	line int
+}
+
+// admissionSegments splits shell code into bounded simple commands with source lines.
+func admissionSegments(source string) ([]admissionSegment, error) {
+	lines, ok := hiss.ShellCode(source, admissionMaxLines)
+	if !ok {
+		return nil, errors.New("command unreadable (open quote, open here-document or over bound); split command or write it to file first")
+	}
+	var segments []admissionSegment
+	for i := 0; i < len(lines) && i < admissionMaxLines; i++ {
+		remaining := admissionMaxSegments - len(segments)
+		parts := strings.SplitN(segmentSeparators.Replace(lines[i]), "\n", remaining+1)
+		if len(parts) > remaining {
+			return nil, fmt.Errorf("over %d simple commands; split command", admissionMaxSegments)
+		}
+		for j := 0; j < len(parts) && j < admissionMaxSegments; j++ {
+			segments = append(segments, admissionSegment{code: parts[j], line: i + 1})
+		}
+	}
+	return segments, nil
+}
+
+// segment follows wrappers and returns a refusal, a notice, or a script to inspect.
+func (c *admissionCheck) segment(ctx context.Context, workDir string, words []string) (reason, notice, script string) {
 	words = words[:min(len(words), admissionMaxWords)]
 	i := skipPrelude(words)
 	step := pushJudgement{
@@ -297,22 +327,22 @@ func (c *admissionCheck) segment(ctx context.Context, workDir string, words []st
 	for depth := 0; i < len(words) && depth < admissionMaxWrappers; depth++ {
 		name := commandName(words[i])
 		if privilegeInvocationPattern.MatchString(strings.Join(append([]string{name}, words[i+1:]...), " ")) {
-			return refusal("HISS", evasionMessage+"; privilege escalation prohibited: "+name), ""
+			return refusal("HISS", evasionMessage+"; privilege escalation prohibited: "+name), "", ""
 		}
 		if nextStep, isAdmit := admitStep(name, words, i); isAdmit {
 			if nextStep < 0 {
-				return "", ""
+				return "", "", ""
 			}
 			step.admitted, i = true, nextStep
 			continue
 		}
 		if shape, ok := c.shape(name, words[i+1:]); ok {
 			step.name, step.shape, step.args = name, shape, words[i+1:]
-			return c.judgeStep(ctx, &step), step.notice
+			return c.judgeStep(ctx, &step), step.notice, ""
 		}
 		spec, wrapper := admissionWrappers[name]
 		if !wrapper {
-			return "", ""
+			return "", "", admissionScriptPath(words[i:], step.admitted)
 		}
 		next := commandAfter(words, i, spec)
 		if name == "systemd-run" {
@@ -321,7 +351,97 @@ func (c *admissionCheck) segment(ctx context.Context, workDir string, words []st
 		}
 		i = next
 	}
-	return "", ""
+	return "", "", ""
+}
+
+// admissionScriptPath identifies an unadmitted script invocation by its literal path.
+func admissionScriptPath(words []string, admitted bool) string {
+	if admitted {
+		return ""
+	}
+	script := words[0]
+	switch commandName(script) {
+	case "bash", "sh", "dash", "zsh":
+		if len(words) < 2 || strings.HasPrefix(words[1], "-") {
+			return ""
+		}
+		script = words[1]
+	default:
+		if !strings.HasPrefix(script, "./") && !strings.HasSuffix(script, ".sh") {
+			return ""
+		}
+	}
+	if hasUnresolvedTargetSyntax(script) || strings.ContainsAny(script, "<>") {
+		return ""
+	}
+	return script
+}
+
+// judgeScript checks one bounded script with the command matcher. Scripts invoked
+// from its body are never followed.
+func (c *admissionCheck) judgeScript(ctx context.Context, workDir, script string) Verdict {
+	body, err := readAdmissionScript(ctx, workDir, script)
+	if err != nil {
+		return Verdict{Outcome: Deny, Reason: refusal("HISS", fmt.Sprintf("heavy-step check: script %s unreadable: %v", script, err))}
+	}
+	segments, err := admissionSegments(string(body))
+	if err != nil {
+		return Verdict{Outcome: Deny, Reason: refusal("HISS", fmt.Sprintf("heavy-step check: script %s: %v", script, err))}
+	}
+	var notice string
+	for i := 0; i < len(segments) && i < admissionMaxSegments; i++ {
+		seg := segments[i]
+		reason, segNotice, _ := c.segment(ctx, workDir, strings.Fields(seg.code))
+		notice = appendLaneNotice(notice, segNotice)
+		if reason != "" {
+			reason = fmt.Sprintf("script %s:%d: %s", script, seg.line, strings.TrimPrefix(reason, refusal("HISS", "")))
+			return Verdict{Outcome: Deny, Reason: refusal("HISS", reason), Notice: notice}
+		}
+	}
+	return Verdict{Outcome: Allow, Notice: notice}
+}
+
+// readAdmissionScript reads a worktree script through its Git root and skips paths outside it.
+func readAdmissionScript(ctx context.Context, workDir, script string) (_ []byte, err error) {
+	root, err := repositoryRoot(ctx, workDir)
+	if err != nil || root == "" {
+		return nil, err
+	}
+	if !filepath.IsAbs(script) {
+		workDir, err = filepath.EvalSymlinks(workDir)
+		if err != nil {
+			return nil, err
+		}
+		script = workDir + string(filepath.Separator) + script
+	}
+	rel, inside := relativeToRoot(root, script)
+	if !inside {
+		return nil, nil
+	}
+	// Keep directory components for the confined open: a symlink can change where `..` lands.
+	rootPrefix := strings.TrimSuffix(filepath.ToSlash(root), "/") + "/"
+	if raw, ok := strings.CutPrefix(filepath.ToSlash(script), rootPrefix); ok && raw != "" {
+		rel = filepath.FromSlash(raw)
+	}
+	return readAdmissionScriptIn(ctx, root, rel)
+}
+
+// readAdmissionScriptIn opens one readable regular file below the pinned worktree root.
+func readAdmissionScriptIn(ctx context.Context, root, rel string) (_ []byte, err error) {
+	dir, err := contextopt.OpenDirectory(ctx, root)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, dir.Close()) }()
+	info, err := dir.Stat(rel)
+	if err != nil {
+		return nil, err
+	}
+	if util.ModeIsProtection() && info.Mode().Perm()&0o444 == 0 {
+		return nil, os.ErrPermission
+	}
+	body, err := util.ReadLimitedIn(dir, rel, admissionMaxScriptBytes)
+	return body, errors.Join(err, ctx.Err())
 }
 
 // admitStep reports whether the command at i is `praetorctl admit` and, when it is, the index of

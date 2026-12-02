@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -209,6 +210,113 @@ func requireDeniedContaining(t *testing.T, label string, v Verdict, wants ...str
 			t.Errorf("%s: %q lacks %q", label, v.Reason, want)
 		}
 	}
+}
+
+// TestAdmission_ScriptBody refuses an unadmitted heavy command inside a script.
+func TestAdmission_ScriptBody(t *testing.T) {
+	policy, repo := scriptAdmissionFixture(t)
+	writeAdmissionScript(t, repo, "tmp/x.sh", "#!/bin/sh\npytest tests/test_one.py\n", 0o600)
+	const command = "bash tmp/x.sh"
+	requireDeniedContaining(t, command, policy.CommandIn(t.Context(), command, repo), "tmp/x.sh:2", "pytest")
+	if v := policy.CommandIn(t.Context(), "praetorctl admit -- "+command, repo); v.Outcome != Allow {
+		t.Errorf("admitted %q refused: %s", command, v.Reason)
+	}
+}
+
+// TestAdmission_ScriptForms checks admission, wrappers, the invocation allow-list and scan depth.
+func TestAdmission_ScriptForms(t *testing.T) {
+	policy, repo := scriptAdmissionFixture(t)
+	writeAdmissionScript(t, repo, "tmp/heavy.sh", "# comment\necho ok; go test ./internal/agenthook/\n", 0o600)
+	writeAdmissionScript(t, repo, "tmp/light.sh", "echo one\necho two\n", 0o600)
+	writeAdmissionScript(t, repo, "tmp/admitted.sh", "nice praetorctl admit -- pytest tests/test_one.py\n", 0o600)
+	writeAdmissionScript(t, repo, "tmp/nested.sh", "bash tmp/heavy.sh\n", 0o600)
+	writeAdmissionScript(t, repo, "tmp/no-extension", "pytest tests/test_one.py\n", 0o600)
+	for _, cmd := range []string{"./tmp/heavy.sh", "tmp/heavy.sh", "timeout 60 dash tmp/heavy.sh", "zsh tmp/heavy.sh"} {
+		requireDeniedContaining(t, cmd, policy.CommandIn(t.Context(), cmd, repo), "tmp/heavy.sh:2", "go-test")
+	}
+	for _, cmd := range []string{
+		"sh tmp/light.sh", "bash tmp/admitted.sh", "bash tmp/nested.sh",
+		"bash -c 'echo ok' tmp/heavy.sh", "bash < tmp/heavy.sh", "cat tmp/heavy.sh", "source tmp/heavy.sh", "tmp/no-extension",
+	} {
+		if v := policy.CommandIn(t.Context(), cmd, repo); v.Outcome != Allow {
+			t.Errorf("%q refused: %s", cmd, v.Reason)
+		}
+	}
+	const noExtension = "./tmp/no-extension"
+	requireDeniedContaining(t, noExtension, policy.CommandIn(t.Context(), noExtension, repo), "tmp/no-extension:1", "pytest")
+	subdir := filepath.Join(repo, "tmp")
+	const fromSubdir = "bash heavy.sh"
+	requireDeniedContaining(t, fromSubdir, policy.CommandIn(t.Context(), fromSubdir, subdir), "heavy.sh:2", "go-test")
+}
+
+// TestAdmission_ScriptBounds checks the byte and line ceilings and parses the last allowed line.
+func TestAdmission_ScriptBounds(t *testing.T) {
+	policy, repo := scriptAdmissionFixture(t)
+	const size = 64 << 10
+	const heavy = "pytest tests/test_one.py"
+	atCap := "#" + strings.Repeat("x", size-len(heavy)-2) + "\n" + heavy
+	writeAdmissionScript(t, repo, "tmp/exact.sh", atCap, 0o600)
+	writeAdmissionScript(t, repo, "tmp/over.sh", atCap+" ", 0o600)
+	writeAdmissionScript(t, repo, "tmp/lines.sh", strings.Repeat("#\n", admissionMaxLines)+heavy, 0o600)
+	for _, tc := range []struct{ file, location, reason string }{
+		{"tmp/exact.sh", "tmp/exact.sh:2", "pytest"},
+		{"tmp/over.sh", "tmp/over.sh", strconv.Itoa(size) + " bytes"},
+		{"tmp/lines.sh", "tmp/lines.sh", "unreadable"},
+	} {
+		cmd := "bash " + tc.file
+		requireDeniedContaining(t, cmd, policy.CommandIn(t.Context(), cmd, repo), tc.location, tc.reason)
+	}
+}
+
+// TestAdmission_ScriptConfinement denies read failures and links out of the worktree.
+func TestAdmission_ScriptConfinement(t *testing.T) {
+	policy, repo := scriptAdmissionFixture(t)
+	outside := writeAdmissionScript(t, t.TempDir(), "outside.sh", "pytest tests/test_one.py\n", 0o600)
+	if cmd := "bash " + filepath.ToSlash(outside); policy.CommandIn(t.Context(), cmd, repo).Outcome != Allow {
+		t.Errorf("outside path %q was refused", cmd)
+	}
+	const missing = "sh tmp/missing.sh"
+	requireDeniedContaining(t, missing, policy.CommandIn(t.Context(), missing, repo), "tmp/missing.sh", "unreadable")
+	t.Run("unreadable", func(t *testing.T) {
+		if !util.ModeIsProtection() {
+			t.Skip("mode bits do not control file readability")
+		}
+		writeAdmissionScript(t, repo, "tmp/unreadable.sh", "echo ok\n", 0)
+		const cmd = "bash tmp/unreadable.sh"
+		requireDeniedContaining(t, cmd, policy.CommandIn(t.Context(), cmd, repo), "tmp/unreadable.sh", "unreadable", "permission denied")
+	})
+	t.Run("symlink", func(t *testing.T) {
+		if err := os.Symlink(outside, filepath.Join(repo, "tmp/escape.sh")); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		const cmd = "bash tmp/escape.sh"
+		requireDeniedContaining(t, cmd, policy.CommandIn(t.Context(), cmd, repo), "tmp/escape.sh", "unreadable")
+	})
+}
+
+// scriptAdmissionFixture sets up the hook and an isolated Git working tree for script tests.
+func scriptAdmissionFixture(t *testing.T) (*Policy, string) {
+	t.Helper()
+	policy, err := BuildPolicy(config.HookSettings{Admission: config.AdmissionSettings{Enforce: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := t.TempDir()
+	leaseGit(t, repo, "init", "-q")
+	if err := os.Mkdir(filepath.Join(repo, "tmp"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return policy, repo
+}
+
+// writeAdmissionScript plants a script without executing it.
+func writeAdmissionScript(t *testing.T, dir, name, body string, mode os.FileMode) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(body), mode); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
 
 // Positive and negative (planted, order engine-hook-build-scope-gate-20261027): with scope_form
