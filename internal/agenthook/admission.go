@@ -111,7 +111,9 @@ var (
 	gitPushPattern = regexp.MustCompile(gitPushShape)
 	// segmentSeparators end one simple command: lists, pipes, subshells, groups and command
 	// substitutions (the lexer writes a backquoted one as $(...)).
-	segmentSeparators = strings.NewReplacer(";", "\n", "&", "\n", "|", "\n", "(", "\n", ")", "\n", "{", "\n", "}", "\n")
+	segmentSeparators = regexp.MustCompile(`&&|\|\||[;&|(){}]`)
+	// A directory operand may contain shell literals, but no expansions or unquoted globbing.
+	admissionDirectoryOperand = regexp.MustCompile(`^([^\s'"\x60\\$*?\[\]{}<>()|;&]+|'[^']*'|"([^"\x60$\\]|\\[^\n])*"|\\[^\n])+$`)
 )
 
 const (
@@ -272,28 +274,36 @@ func (c *admissionCheck) judgeInDir(ctx context.Context, workDir, command string
 		return Verdict{Outcome: Deny, Reason: refusal("HISS", "heavy-step check: "+err.Error())}
 	}
 	var notice string
+	directory := admissionScriptDirectory{current: workDir}
 	for index := 0; index < len(segments) && index < admissionMaxSegments; index++ {
-		reason, segNotice, script := c.segment(ctx, workDir, strings.Fields(segments[index].code))
+		seg := segments[index]
+		words := strings.Fields(seg.code)
+		reason, segNotice, script := c.segment(ctx, workDir, words)
 		notice = appendLaneNotice(notice, segNotice)
 		if reason != "" {
 			return Verdict{Outcome: Deny, Reason: reason, Notice: notice}
 		}
-		if script != "" && workDir != "" {
-			verdict := c.judgeScript(ctx, workDir, script)
-			notice = appendLaneNotice(notice, verdict.Notice)
-			if verdict.Outcome == Deny {
-				verdict.Notice = notice
-				return verdict
-			}
+		if workDir == "" {
+			continue
+		}
+		directory.observe(ctx, command, seg, words)
+		if script == "" {
+			continue
+		}
+		verdict := c.judgeScriptInDirectory(ctx, workDir, script, &directory)
+		notice = appendLaneNotice(notice, verdict.Notice)
+		if verdict.Outcome == Deny {
+			verdict.Notice = notice
+			return verdict
 		}
 	}
 	return Verdict{Outcome: Allow, Notice: notice}
 }
 
-// admissionSegment is a simple command and its one-based source line.
+// admissionSegment is a simple command, the preceding operator and its one-based source line.
 type admissionSegment struct {
-	code string
-	line int
+	code, before string
+	line         int
 }
 
 // admissionSegments splits shell code into bounded simple commands with source lines.
@@ -303,17 +313,173 @@ func admissionSegments(source string) ([]admissionSegment, error) {
 		return nil, errors.New("command unreadable (open quote, open here-document or over bound); split command or write it to file first")
 	}
 	var segments []admissionSegment
+	before := ""
 	for i := 0; i < len(lines) && i < admissionMaxLines; i++ {
 		remaining := admissionMaxSegments - len(segments)
-		parts := strings.SplitN(segmentSeparators.Replace(lines[i]), "\n", remaining+1)
-		if len(parts) > remaining {
+		separators := segmentSeparators.FindAllStringIndex(lines[i], remaining)
+		if len(separators) >= remaining {
 			return nil, fmt.Errorf("over %d simple commands; split command", admissionMaxSegments)
 		}
-		for j := 0; j < len(parts) && j < admissionMaxSegments; j++ {
-			segments = append(segments, admissionSegment{code: parts[j], line: i + 1})
+		start := 0
+		for j := 0; j < len(separators) && j < admissionMaxSegments; j++ {
+			left, right := separators[j][0], separators[j][1]
+			segments = append(segments, admissionSegment{code: lines[i][start:left], before: before, line: i + 1})
+			start, before = right, lines[i][left:right]
+		}
+		tail := lines[i][start:]
+		segments = append(segments, admissionSegment{code: tail, before: before, line: i + 1})
+		if strings.TrimSpace(tail) != "" {
+			before = ";"
 		}
 	}
 	return segments, nil
+}
+
+// admissionScriptDirectory tracks the directory of a script in a simple command list.
+type admissionScriptDirectory struct {
+	current, change string
+	err             error
+	changes         []hiss.ShellCodeCommand
+	next            int
+	complex         bool
+	andHasCommand   bool
+	conditional     bool
+}
+
+// observe records changes even when they are unreadable, deferring refusal until a script uses the directory.
+func (d *admissionScriptDirectory) observe(ctx context.Context, source string, seg admissionSegment, words []string) {
+	if d.err != nil {
+		return
+	}
+	d.observeOperator(seg.before)
+	name, plain := admissionDirectoryCommand(words)
+	if !plain {
+		d.complex = true
+	}
+	if name != "" {
+		d.change = name
+		d.conditional = d.conditional || d.andHasCommand
+		if !d.complex {
+			d.current, d.err = d.follow(ctx, source, seg.line)
+		}
+	} else if len(words) > 0 {
+		d.andHasCommand = true
+	}
+}
+
+// observeOperator marks lists and scopes whose effect on the directory cannot be established.
+func (d *admissionScriptDirectory) observeOperator(operator string) {
+	switch operator {
+	case "":
+	case ";":
+		d.complex = d.complex || d.conditional
+		d.andHasCommand = false
+	case "&&":
+	default:
+		d.complex = true
+	}
+}
+
+// admissionDirectoryCommand identifies direct and built-in directory changes in a segment.
+func admissionDirectoryCommand(words []string) (name string, plain bool) {
+	i := skipPrelude(words)
+	plain = i == 0
+	if i < len(words) && slices.Contains([]string{"builtin", "command"}, words[i]) {
+		i++
+	}
+	if i < len(words) && slices.Contains([]string{"cd", "pushd", "popd"}, words[i]) {
+		return words[i], plain
+	}
+	return "", len(words) == 0 || !slices.Contains(admissionPrelude, words[0])
+}
+
+// follow pairs the masked directory command with the lexer's original words.
+func (d *admissionScriptDirectory) follow(ctx context.Context, source string, line int) (string, error) {
+	if d.changes == nil {
+		commands, ok := hiss.ShellCodeCommands(source, admissionMaxLines, nil)
+		if !ok {
+			return "", errors.New("command arguments are unreadable")
+		}
+		d.changes = admissionDirectoryCommands(commands)
+	}
+	if d.next >= len(d.changes) || d.changes[d.next].Line != line-1 || d.changes[d.next].Words[0].Text != d.change {
+		return "", errors.New("command arguments could not be located")
+	}
+	words := d.changes[d.next].Words
+	d.next++
+	operand, ok := admissionLiteralDirectory(words)
+	if !ok {
+		return "", errors.New("expected one literal directory operand")
+	}
+	return resolveAdmissionDirectory(ctx, d.current, operand)
+}
+
+// admissionDirectoryCommands keeps only directory commands with source spellings.
+func admissionDirectoryCommands(commands []hiss.ShellCodeCommand) []hiss.ShellCodeCommand {
+	var changes []hiss.ShellCodeCommand
+	for i := 0; i < len(commands) && i < admissionMaxSegments; i++ {
+		cmd := commands[i]
+		if slices.Contains([]string{"cd", "pushd", "popd"}, cmd.Words[0].Value) {
+			changes = append(changes, cmd)
+		}
+	}
+	return changes
+}
+
+// admissionLiteralDirectory accepts one static operand without shell or directory stack expansions.
+func admissionLiteralDirectory(words []hiss.ShellCodeWord) (string, bool) {
+	args := words[1:]
+	if len(args) == 2 && args[0].Value == "--" && words[0].Value == "cd" {
+		args = args[1:]
+	}
+	if len(args) != 1 || words[0].Value == "popd" {
+		return "", false
+	}
+	word := args[0]
+	return word.Value, word.Value != "" && !strings.HasPrefix(word.Text, "~") &&
+		!strings.HasPrefix(word.Value, "-") && !strings.HasPrefix(word.Value, "+") &&
+		admissionDirectoryOperand.MatchString(word.Text)
+}
+
+// resolveAdmissionDirectory verifies that shell logical and physical directory lookup agree.
+func resolveAdmissionDirectory(ctx context.Context, base, operand string) (string, error) {
+	raw, err := admissionAbsolutePath(base, operand)
+	if err != nil {
+		return "", err
+	}
+	physical, err := filepath.EvalSymlinks(raw)
+	if err != nil {
+		return "", err
+	}
+	logical := operand
+	if !filepath.IsAbs(logical) {
+		logical = filepath.Join(base, logical)
+	}
+	resolved, err := filepath.EvalSymlinks(filepath.Clean(logical))
+	if err != nil {
+		return "", err
+	}
+	if resolved != physical {
+		return "", errors.New("logical and physical paths differ")
+	}
+	// Stat a child component so an unsearchable directory also fails the lookup.
+	_, err = os.Stat(physical + string(filepath.Separator) + ".")
+	if err != nil {
+		return "", err
+	}
+	return filepath.Clean(logical), ctx.Err()
+}
+
+// judgeScriptInDirectory refuses a script whose preceding directory change cannot be followed.
+func (c *admissionCheck) judgeScriptInDirectory(ctx context.Context, start, script string, d *admissionScriptDirectory) Verdict {
+	if d.change != "" && (d.err != nil || d.complex) {
+		err := d.err
+		if err == nil {
+			err = errors.New("shell control flow is ambiguous")
+		}
+		return Verdict{Outcome: Deny, Reason: refusal("HISS", fmt.Sprintf("heavy-step check: %s directory change: %v", d.change, err))}
+	}
+	return c.judgeScript(ctx, start, d.current, script)
 }
 
 // segment follows wrappers and returns a refusal, a notice, or a script to inspect.
@@ -379,10 +545,13 @@ func admissionScriptPath(words []string, admitted bool) string {
 
 // judgeScript checks one bounded script with the command matcher. Scripts invoked
 // from its body are never followed.
-func (c *admissionCheck) judgeScript(ctx context.Context, workDir, script string) Verdict {
-	body, err := readAdmissionScript(ctx, workDir, script)
+func (c *admissionCheck) judgeScript(ctx context.Context, startDir, workDir, script string) Verdict {
+	body, resolved, err := readAdmissionScript(ctx, startDir, workDir, script)
 	if err != nil {
 		return Verdict{Outcome: Deny, Reason: refusal("HISS", fmt.Sprintf("heavy-step check: script %s unreadable: %v", script, err))}
+	}
+	if resolved != "" {
+		script = resolved
 	}
 	segments, err := admissionSegments(string(body))
 	if err != nil {
@@ -401,29 +570,51 @@ func (c *admissionCheck) judgeScript(ctx context.Context, workDir, script string
 	return Verdict{Outcome: Allow, Notice: notice}
 }
 
-// readAdmissionScript reads a worktree script through its Git root and skips paths outside it.
-func readAdmissionScript(ctx context.Context, workDir, script string) (_ []byte, err error) {
-	root, err := repositoryRoot(ctx, workDir)
+// readAdmissionScript resolves a script against the effective directory and reads it through the starting Git root.
+func readAdmissionScript(ctx context.Context, startDir, workDir, script string) ([]byte, string, error) {
+	root, err := repositoryRoot(ctx, startDir)
 	if err != nil || root == "" {
-		return nil, err
+		return nil, "", err
 	}
-	if !filepath.IsAbs(script) {
-		workDir, err = filepath.EvalSymlinks(workDir)
-		if err != nil {
-			return nil, err
-		}
-		script = workDir + string(filepath.Separator) + script
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, "", err
 	}
-	rel, inside := relativeToRoot(root, script)
+	raw, err := admissionAbsolutePath(workDir, script)
+	if err != nil {
+		return nil, "", err
+	}
+	resolved, err := filepath.EvalSymlinks(raw)
+	if err != nil {
+		return nil, "", err
+	}
+	rel, inside := relativeToRoot(root, resolved)
 	if !inside {
-		return nil, nil
+		if _, wasInside := relativeToRoot(root, raw); wasInside {
+			return nil, "", errors.New("script path leaves the worktree")
+		}
+		_, err := os.Stat(raw)
+		return nil, "", errors.Join(err, ctx.Err())
 	}
-	// Keep directory components for the confined open: a symlink can change where `..` lands.
 	rootPrefix := strings.TrimSuffix(filepath.ToSlash(root), "/") + "/"
-	if raw, ok := strings.CutPrefix(filepath.ToSlash(script), rootPrefix); ok && raw != "" {
-		rel = filepath.FromSlash(raw)
+	rawRel, ok := strings.CutPrefix(filepath.ToSlash(raw), rootPrefix)
+	if !ok || rawRel == "" {
+		return nil, "", errors.New("script path cannot be opened from the worktree root")
 	}
-	return readAdmissionScriptIn(ctx, root, rel)
+	body, err := readAdmissionScriptIn(ctx, root, filepath.FromSlash(rawRel))
+	return body, filepath.ToSlash(rel), err
+}
+
+// admissionAbsolutePath attaches the physical base without cleaning the target's raw components.
+func admissionAbsolutePath(base, target string) (string, error) {
+	if filepath.IsAbs(target) {
+		return target, nil
+	}
+	dir, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		return "", err
+	}
+	return dir + string(filepath.Separator) + target, nil
 }
 
 // readAdmissionScriptIn opens one readable regular file below the pinned worktree root.

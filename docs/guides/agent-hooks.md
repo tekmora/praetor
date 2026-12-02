@@ -1294,7 +1294,11 @@ check through `praetorctl admission-check` (command text on stdin, exit `0` allo
 settings, and fails closed if `praetorctl` is absent; the adopted interceptor written into
 other repositories does not read operator settings. The native pre-tool hook also checks
 [script bodies](admission.md) for literal paths passed to `bash`, `sh`, `dash` or `zsh`
-and for direct invocations of paths ending in `.sh`. `internal/agenthook/admission_test.go`,
+and for direct invocations of paths ending in `.sh`. It resolves relative script paths from
+preceding `cd` or `pushd` commands with one literal directory operand and refuses a directory
+change it cannot follow. It resolves symlinks before parent components, reads scripts through
+the worktree root and skips confirmed outside paths, while refusing links that leave the worktree.
+`internal/agenthook/admission_test.go`,
 `internal/agenthook/admission_manifest_test.go`, `internal/agenthook/parity_test.go` and
 `cmd/standardsctl/hook_test.go` replay refused, admitted, scoped, job-capped and unreadable
 commands.

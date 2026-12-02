@@ -253,6 +253,58 @@ func TestAdmission_ScriptForms(t *testing.T) {
 	requireDeniedContaining(t, fromSubdir, policy.CommandIn(t.Context(), fromSubdir, subdir), "heavy.sh:2", "go-test")
 }
 
+// TestAdmission_ScriptDirectory follows literal directory changes before a script.
+func TestAdmission_ScriptDirectory(t *testing.T) {
+	policy, repo := scriptAdmissionFixture(t)
+	sub := filepath.Join(repo, "sub")
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- fixture directories need owner traversal.
+	if err := os.Mkdir(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeAdmissionScript(t, repo, "run.sh", "echo ok\n", 0o600)
+	writeAdmissionScript(t, sub, "run.sh", "pytest tests/test_one.py\n", 0o600)
+	t.Run("relative-heavy", func(t *testing.T) {
+		const cmd = "cd sub && bash run.sh"
+		requireDeniedContaining(t, cmd, policy.CommandIn(t.Context(), cmd, repo), "sub/run.sh:1", "pytest")
+	})
+	t.Run("absolute-pushd", func(t *testing.T) {
+		cmd := "pushd " + strconv.Quote(filepath.ToSlash(sub)) + " && bash run.sh"
+		requireDeniedContaining(t, cmd, policy.CommandIn(t.Context(), cmd, repo), "sub/run.sh:1", "pytest")
+	})
+	t.Run("ambiguous", func(t *testing.T) {
+		for _, change := range []string{`cd "$X"`, `cd sub "$X"`, `cd $(echo sub)`, "cd s*", "cd -", "cd missing", "cd run.sh"} {
+			cmd := change + " && bash run.sh"
+			requireDeniedContaining(t, cmd, policy.CommandIn(t.Context(), cmd, repo), "cd", "directory")
+		}
+		for _, cmd := range []string{"(cd sub); bash run.sh", "cd sub | true; bash run.sh", "false && cd sub; bash run.sh"} {
+			requireDeniedContaining(t, cmd, policy.CommandIn(t.Context(), cmd, repo), "cd", "directory")
+		}
+	})
+	t.Run("light", func(t *testing.T) {
+		writeAdmissionScript(t, sub, "run.sh", "echo ok\n", 0o600)
+		for _, cmd := range []string{"bash run.sh", "cd sub && bash run.sh", "cd 'sub'\nbash run.sh", "cd sub && cd .. && bash run.sh"} {
+			if v := policy.CommandIn(t.Context(), cmd, repo); v.Outcome != Allow {
+				t.Errorf("%q refused: %s", cmd, v.Reason)
+			}
+		}
+	})
+}
+
+// TestAdmission_ScriptSymlinkParent resolves a symlink before its parent components.
+func TestAdmission_ScriptSymlinkParent(t *testing.T) {
+	policy, repo := scriptAdmissionFixture(t)
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- fixture directories need owner traversal.
+	if err := os.MkdirAll(filepath.Join(repo, "a", "b"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("a", "b"), filepath.Join(repo, "link")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	writeAdmissionScript(t, repo, "heavy.sh", "pytest tests/test_one.py\n", 0o600)
+	const cmd = "bash link/../../heavy.sh"
+	requireDeniedContaining(t, cmd, policy.CommandIn(t.Context(), cmd, repo), "heavy.sh:1", "pytest")
+}
+
 // TestAdmission_ScriptSkipsDirectExecutables allows direct commands without a .sh suffix.
 func TestAdmission_ScriptSkipsDirectExecutables(t *testing.T) {
 	policy, repo := scriptAdmissionFixture(t)
@@ -301,6 +353,8 @@ func TestAdmission_ScriptConfinement(t *testing.T) {
 	if cmd := "bash " + filepath.ToSlash(outside); policy.CommandIn(t.Context(), cmd, repo).Outcome != Allow {
 		t.Errorf("outside path %q was refused", cmd)
 	}
+	missingOutside := "bash " + filepath.ToSlash(outside) + ".missing"
+	requireDeniedContaining(t, missingOutside, policy.CommandIn(t.Context(), missingOutside, repo), "outside.sh.missing", "unreadable")
 	const missing = "sh tmp/missing.sh"
 	requireDeniedContaining(t, missing, policy.CommandIn(t.Context(), missing, repo), "tmp/missing.sh", "unreadable")
 	t.Run("unreadable", func(t *testing.T) {
