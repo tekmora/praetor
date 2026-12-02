@@ -256,6 +256,7 @@ func TestAdmission_ScriptForms(t *testing.T) {
 // TestAdmission_ScriptSkipsDirectExecutables allows direct commands without a .sh suffix.
 func TestAdmission_ScriptSkipsDirectExecutables(t *testing.T) {
 	policy, repo := scriptAdmissionFixture(t)
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- fixture directories need owner traversal.
 	if err := os.Mkdir(filepath.Join(repo, "bin"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -328,6 +329,7 @@ func scriptAdmissionFixture(t *testing.T) (*Policy, string) {
 	}
 	repo := t.TempDir()
 	leaseGit(t, repo, "init", "-q")
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- fixture directories need owner traversal.
 	if err := os.Mkdir(filepath.Join(repo, "tmp"), 0o700); err != nil {
 		t.Fatal(err)
 	}
