@@ -131,6 +131,9 @@ var readExecutorList = admission.ReadExecutors
 // admitExecutorLease reserves a remote executor lease; tests delay its return past the wait budget.
 var admitExecutorLease = admission.AdmitExecutorLease
 
+// remoteAdmitSleep lets refusal tests end polling after the first probe round.
+var remoteAdmitSleep = admission.SleepContext
+
 // runRemoteAdmit loads the remote executor list, then waits for an admitted host and reserves its lease within what
 // is left of the --wait budget in waitCtx (the inherited-lease check and the list read may have spent part of it), and
 // executes the step remotely under ctx.
@@ -147,7 +150,7 @@ func runRemoteAdmit(ctx, waitCtx context.Context, opts admitOptions, path string
 		return remoteWaitStatus(ctx, waitCtx, err)
 	}
 	waiter := admission.RemoteWaiter{Executors: executors, Policy: opts.policy, MaxWait: remaining, Poll: opts.poll,
-		DefaultLoad: opts.defaultLoad, Log: os.Stderr}
+		DefaultLoad: opts.defaultLoad, Log: os.Stderr, Sleep: remoteAdmitSleep}
 	executor, info, verdict, err := waiter.Wait(waitCtx, opts.label)
 	if err != nil {
 		return remoteWaitStatus(ctx, waitCtx, err)
