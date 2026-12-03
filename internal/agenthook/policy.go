@@ -995,12 +995,16 @@ func (p *Policy) Command(command string) Verdict {
 
 // CommandIn judges one proposed command line with the hook's working directory workDir, which
 // also serves the steps that inspect a repository checkout (such as git push target resolution).
-// Literal commit SHAs are checked only after the existing command rules allow the command.
+// Standalone ref checks run after the command rules and literal commit SHA checks.
 func (p *Policy) CommandIn(ctx context.Context, command, workDir string) Verdict {
-	return judgeLiteralCommitSHAsAfter(ctx, command, workDir, p.commandRulesIn(ctx, command, workDir))
+	verdict := judgeLiteralCommitSHAsAfter(ctx, command, workDir, p.commandRulesIn(ctx, command, workDir))
+	if verdict.Outcome == Allow && p.admission != nil && !p.admission.enforceHost {
+		return p.checkUploads(ctx, workDir, command)
+	}
+	return verdict
 }
 
-// commandRulesIn evaluates the existing rules before either forge-text or literal SHA checks.
+// commandRulesIn evaluates the deny rules, enforcing host admission and worktree policy when configured.
 func (p *Policy) commandRulesIn(ctx context.Context, command, workDir string) Verdict {
 	if p == nil {
 		return Verdict{Outcome: Deny, Reason: "[BLOCKED BY HISS] no command policy is loaded"}
@@ -1026,8 +1030,8 @@ func (p *Policy) commandRulesIn(ctx context.Context, command, workDir string) Ve
 // commandFallback applies admission and worktree checks after the deny rules pass.
 func (p *Policy) commandFallback(ctx context.Context, command, workDir string) Verdict {
 	verdict := Verdict{Outcome: Allow}
-	if p.admission != nil {
-		verdict = p.checkAdmission(ctx, workDir, command)
+	if p.admission != nil && p.admission.enforceHost {
+		verdict = p.admission.judgeInDir(ctx, workDir, command)
 		if verdict.Outcome != Allow {
 			return verdict
 		}
@@ -1038,14 +1042,6 @@ func (p *Policy) commandFallback(ctx context.Context, command, workDir string) V
 		}
 	}
 	return verdict
-}
-
-// checkAdmission returns the command's upload verdict and enforces host admission when enabled.
-func (p *Policy) checkAdmission(ctx context.Context, dir, command string) Verdict {
-	if p.admission.enforceHost {
-		return p.admission.judgeInDir(ctx, dir, command)
-	}
-	return p.admission.judgeRefUploads(ctx, dir, command, false)
 }
 
 // containsRequiredLiteral applies the declared prefilter without interpreting literals as regexes.

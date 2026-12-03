@@ -6,7 +6,6 @@ package agenthook
 
 import (
 	"context"
-	"fmt"
 	"regexp"
 	"slices"
 	"strings"
@@ -82,12 +81,12 @@ func (s *uploadScan) inspect(ctx context.Context, source uploadSource, enforceHo
 
 // unreadableUploadReason returns a refusal for unparseable shell text that appears to upload refs or requires host admission.
 func unreadableUploadReason(source string, enforceHost bool) string {
-	if unreadableUpload.MatchString(source) {
-		return uploadUnreadable("upload in unreadable shell text")
-	}
 	if enforceHost {
 		return refusal("HISS", "heavy-step check: command unreadable (open quote, open here-document "+
 			"or over bound); split command or write it to file first")
+	}
+	if unreadableUpload.MatchString(source) {
+		return uploadUnreadable("upload in unreadable shell text")
 	}
 	return ""
 }
@@ -186,10 +185,7 @@ func uploadDirectory(dir string, args []string) string {
 
 // inspectWords judges direct uploads or queues nested shell sources, returning any immediate refusal.
 func (s *uploadScan) inspectWords(ctx context.Context, dir string, words []string, enforceHost bool) string {
-	step, command, err := uploadInvocation(dir, words)
-	if err != nil {
-		return uploadUnreadable(err.Error())
-	}
+	step, command := uploadInvocation(dir, words)
 	if len(command) == 0 {
 		return ""
 	}
@@ -222,32 +218,30 @@ func (s *uploadScan) judgeUpload(ctx context.Context, step *pushJudgement, enfor
 	return reason
 }
 
-// uploadInvocation returns the unwrapped command and its admission metadata, or an error if wrappers exceed the scan limit.
-func uploadInvocation(dir string, words []string) (pushJudgement, []string, error) {
+// uploadInvocation unwraps literal commands within the word budget checked by inspectCommand.
+// Each wrapper advances past its options and operands to the command it executes.
+func uploadInvocation(dir string, words []string) (pushJudgement, []string) {
 	i := skipPrelude(words)
 	step := pushJudgement{workDir: dir, pushLabel: assignedAdmissionLabel(words[:i])}
-	for depth := 0; i < len(words) && depth < admissionMaxWrappers; depth++ {
+	for i < len(words) && i < admissionMaxWords {
 		step.name = commandName(words[i])
 		if next, admitted := admitStep(step.name, words, i); admitted {
 			if next < 0 {
-				return step, nil, nil
+				return step, nil
 			}
 			step.admitted, i = true, next
 			continue
 		}
 		wrapper, ok := admissionWrappers[step.name]
 		if !ok {
-			return step, words[i:], nil
+			return step, words[i:]
 		}
 		next := commandAfter(words, i, wrapper)
 		options := words[i+1 : min(next, len(words))]
 		step.applyUploadWrapper(options)
 		i = next
 	}
-	if i < len(words) {
-		return step, nil, fmt.Errorf("upload wrapper depth exceeds %d", admissionMaxWrappers)
-	}
-	return step, nil, nil
+	return step, nil
 }
 
 // applyUploadWrapper records the effective directory and systemd scope requirements for the upload.

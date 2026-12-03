@@ -486,9 +486,11 @@ func preferredTerminalPull(current, next forge.PullRequestHead) forge.PullReques
 type pushCommandSpec struct {
 	remote      string
 	refspecs    []string
+	targetError error
 	allBranches bool
 	tags        bool
 	delete      bool
+	dryRun      bool
 	skip        bool
 }
 
@@ -613,15 +615,14 @@ func parsePushCommand(pushArgs []string) (pushCommandSpec, error) {
 	var (
 		positionals []string
 		spec        pushCommandSpec
-		endOpts     bool
 	)
 	for i := 0; i < len(pushArgs) && i < admissionMaxWords; i++ {
 		arg := pushArgs[i]
-		if !endOpts && arg == "--" {
-			endOpts = true
-			continue
+		if arg == "--" {
+			positionals = append(positionals, pushArgs[i+1:]...)
+			break
 		}
-		if endOpts || !strings.HasPrefix(arg, "-") || arg == "-" {
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
 			positionals = append(positionals, arg)
 			continue
 		}
@@ -631,7 +632,7 @@ func parsePushCommand(pushArgs []string) (pushCommandSpec, error) {
 		}
 		i = nextI
 	}
-	if err := finalizePushCommand(&spec, positionals); err != nil {
+	if err := spec.finish(pushArgs, positionals); err != nil {
 		return pushCommandSpec{}, err
 	}
 	return spec, nil
@@ -642,9 +643,11 @@ func parsePushOption(pushArgs []string, i int, spec *pushCommandSpec) (int, erro
 	arg := pushArgs[i]
 	switch arg {
 	case "--stdin", "--stateless-rpc":
-		return i, fmt.Errorf("git send-pack %s has no literal ref list", arg)
+		spec.targetError = fmt.Errorf("git send-pack %s has no literal ref list", arg)
+		return i, nil
 	case "--mirror":
-		return i, errors.New("git push --mirror rewrites every branch on the remote; push branches one by one")
+		spec.targetError = errors.New("git push --mirror rewrites every branch on the remote; push branches one by one")
+		return i, nil
 	case "--all", "--branches":
 		spec.allBranches = true
 		return i, nil
@@ -652,51 +655,78 @@ func parsePushOption(pushArgs []string, i int, spec *pushCommandSpec) (int, erro
 		spec.tags = true
 		return i, nil
 	}
-	if isDeleteFlag(arg) {
+	short, shortValue := pushShortOptions(arg)
+	spec.dryRun = pushDryRunOption(arg, short, spec.dryRun)
+	if arg == "--delete" || strings.ContainsRune(short, 'd') {
 		spec.delete = true
 		spec.skip = true
-		return i, nil
 	}
-	return parsePushValueOption(pushArgs, i, spec)
+	return parsePushValueOption(pushArgs, i, spec, shortValue)
+}
+
+// finish skips verified dry runs before validating the refs an upload would write.
+func (spec *pushCommandSpec) finish(args, positionals []string) error {
+	// An expanded word could add a later --no-dry-run or consume a literal option.
+	if spec.dryRun && !slices.ContainsFunc(args, hasUnresolvedTargetSyntax) {
+		spec.skip = true
+		return nil
+	}
+	if spec.targetError != nil {
+		return spec.targetError
+	}
+	return finalizePushCommand(spec, positionals)
 }
 
 // parsePushValueOption parses push options that consume a value (--repo, -o, --push-option, etc.).
-func parsePushValueOption(pushArgs []string, i int, spec *pushCommandSpec) (int, error) {
-	arg := pushArgs[i]
-	if val, ok := strings.CutPrefix(arg, "--repo="); ok {
-		spec.remote = val
+func parsePushValueOption(pushArgs []string, i int, spec *pushCommandSpec, shortValue bool) (int, error) {
+	flag, value, inline := strings.Cut(pushArgs[i], "=")
+	option := pushLongValueOption(flag)
+	if option == "" && !shortValue {
 		return i, nil
 	}
-	if arg == "--repo" {
+	if !inline {
 		if i+1 >= len(pushArgs) {
-			return i, errors.New("git push --repo requires a repository argument")
+			return i, fmt.Errorf("git push %s requires an argument", flag)
 		}
-		spec.remote = pushArgs[i+1]
-		return i + 1, nil
+		i++
+		value = pushArgs[i]
 	}
-	if pushFlagTakesValue(arg) {
-		if i+1 >= len(pushArgs) {
-			return i, fmt.Errorf("git push %s requires an argument", arg)
-		}
-		return i + 1, nil
+	if option == "--repo" {
+		spec.remote = value
 	}
 	return i, nil
 }
 
-// isDeleteFlag reports whether a command-line flag denotes a delete push.
-func isDeleteFlag(arg string) bool {
-	if arg == "-d" || arg == "--delete" {
-		return true
+// pushShortOptions returns the short flags before -o and whether -o takes the next word.
+func pushShortOptions(arg string) (string, bool) {
+	if strings.HasPrefix(arg, "--") {
+		return "", false
 	}
-	if strings.HasPrefix(arg, "--") || strings.HasPrefix(arg, "-o") {
-		return false
-	}
-	return strings.ContainsRune(arg[1:], 'd')
+	flags, value, hasPushOption := strings.Cut(arg[1:], "o")
+	return flags, hasPushOption && value == ""
 }
 
-// pushFlagTakesValue reports whether a push flag consumes the following argument as its value.
-func pushFlagTakesValue(arg string) bool {
-	return arg == "-o" || arg == "--push-option" || arg == "--receive-pack" || arg == "--exec"
+// pushDryRunOption preserves the last dry-run setting, including Git's long-option abbreviations.
+func pushDryRunOption(arg, short string, previous bool) bool {
+	switch {
+	case strings.HasPrefix(arg, "--no-d") && strings.HasPrefix("--no-dry-run", arg):
+		return false
+	case strings.HasPrefix(arg, "--dr") && strings.HasPrefix("--dry-run", arg):
+		return true
+	default:
+		return previous || strings.ContainsRune(short, 'n')
+	}
+}
+
+// pushLongValueOption resolves prefixes of long options whose argument can be the next word.
+func pushLongValueOption(arg string) string {
+	options := [...]string{"--repo", "--receive-pack", "--exec", "--push-option", "--recurse-submodules", "--remote"}
+	for _, option := range options {
+		if len(arg) > 2 && strings.HasPrefix(arg, "--") && strings.HasPrefix(option, arg) {
+			return option
+		}
+	}
+	return ""
 }
 
 // finalizePushCommand derives the remote and refspecs from positional arguments and flags.
