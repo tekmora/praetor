@@ -49,7 +49,7 @@ func newUploadFixture(t *testing.T) uploadFixture {
 // writeUploadFile writes a fixture file with owner-only permissions and fails the test on a write error.
 func writeUploadFile(t *testing.T, path, body string) {
 	t.Helper()
-	if err := os.WriteFile(path, []byte(body), 0o700); err != nil {
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -67,6 +67,16 @@ func fixtureUploadHeads(_ context.Context, target PushTarget) ([]forge.PullReque
 		return nil, nil
 	}
 	return []forge.PullRequestHead{pr}, nil
+}
+
+// fixtureUploadWithoutPullRequests adds a remote and stubs the forge for tests of other policies.
+func fixtureUploadWithoutPullRequests(t *testing.T, dir string, policy *Policy) *Policy {
+	t.Helper()
+	leaseGit(t, dir, "remote", "add", "origin", "https://github.com/acme/widgets.git")
+	policy.admission = &admissionCheck{readPullRequests: func(context.Context, PushTarget) ([]forge.PullRequestHead, error) {
+		return nil, nil
+	}}
+	return policy
 }
 
 // TestRefUploadReference mirrors the lane's executable, read-only and malformed-text cases.
@@ -123,6 +133,58 @@ func uploadReferenceCases(f uploadFixture) []uploadCase {
 		{"clean_script", "bash " + filepath.Join(f.scratch, "clean.sh"), ""},
 		{"grep", "grep -c push_guard /t/notes.txt", ""},
 	}
+}
+
+// TestRefUploadDryRun allows literal dry runs and checks real uploads against ready heads.
+func TestRefUploadDryRun(t *testing.T) {
+	f := newUploadFixture(t)
+	for _, command := range []string{
+		"git push -n origin x",
+		"git push -vn origin x",
+		"git push --dry origin x",
+		"git push --no-dry-run --dry-run origin x",
+		"git push --dry-run --no-verbose origin x",
+		"git push --mirror --dry-run origin",
+		"git send-pack --dry-run origin x",
+		"git -C does-not-exist push --dry-run",
+	} {
+		if got := f.policy.Command(command); got.Outcome != Allow {
+			t.Errorf("%s: %+v", command, got)
+		}
+	}
+	for _, command := range []string{
+		"git push --no-verbose origin x",
+		"! git push origin x",
+		"git push -n --no-dry-run origin x",
+		"git push --dry-run --no-dry origin x",
+		"git push -von origin x",
+		"git push -vo --dry-run origin x",
+		"git push --rece --dry-run origin x",
+		"git push origin x -- -n",
+	} {
+		requireDeniedContaining(t, command, f.policy.Command(command), "#55 is ready for review")
+	}
+	command := `git push --dry-run "$opts" origin x`
+	requireDeniedContaining(t, command, f.policy.Command(command), "target resolution failed")
+	command = "git push --mirror --dry-run --no-dry-run origin"
+	requireDeniedContaining(t, command, f.policy.Command(command), "rewrites every branch")
+}
+
+// TestRefUploadWrapperWordBudget checks option-heavy and deeply nested literal wrappers.
+func TestRefUploadWrapperWordBudget(t *testing.T) {
+	f := newUploadFixture(t)
+	for _, prefix := range []string{
+		"nice " + strings.Repeat("-n 1 ", admissionMaxWrappers+1),
+		strings.Repeat("nice -n 1 ", admissionMaxWrappers+1),
+	} {
+		command := prefix + "git push origin x"
+		requireDeniedContaining(t, command, f.policy.Command(command), "#55 is ready for review")
+		if got := f.policy.Command(prefix + "echo sudo"); got.Outcome != Allow {
+			t.Errorf("%s: %+v", prefix, got)
+		}
+	}
+	command := strings.Repeat("env ", admissionMaxWords) + "git push origin x"
+	requireDeniedContaining(t, command, f.policy.Command(command), "too many shell words")
 }
 
 // TestRefUploadDraftAndGuardBoundaries checks that draft heads allow uploads and that guard and script limits are enforced.
