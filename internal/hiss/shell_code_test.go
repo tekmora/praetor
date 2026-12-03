@@ -11,6 +11,8 @@ import (
 	"testing"
 )
 
+// TestShellSimpleCommands_PhysicalLineBound pins that a final newline is no extra line: the
+// limit's last line still parses and one line more refuses.
 func TestShellSimpleCommands_PhysicalLineBound(t *testing.T) {
 	const limit = 4096
 	script := strings.Repeat("#\n", limit-1) + "true\n"
@@ -24,6 +26,7 @@ func TestShellSimpleCommands_PhysicalLineBound(t *testing.T) {
 	}
 }
 
+// TestShellSimpleCommands_MaxCommandLimit pins that a command bound of math.MaxInt does not wrap.
 func TestShellSimpleCommands_MaxCommandLimit(t *testing.T) {
 	commands, overflow, ok := ShellSimpleCommands("true", 1, math.MaxInt)
 	if !ok || overflow || len(commands) != 1 || commands[0].Words[0].Value != "true" {
@@ -31,6 +34,8 @@ func TestShellSimpleCommands_MaxCommandLimit(t *testing.T) {
 	}
 }
 
+// TestShellSimpleCommands_PipelineStages pins which commands are pipeline stages and which pipe
+// into the next one, across lines and |& operators.
 func TestShellSimpleCommands_PipelineStages(t *testing.T) {
 	const script = "first | middle |&\nlast; separate\n"
 	want := []struct {

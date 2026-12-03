@@ -365,6 +365,8 @@ type admissionScriptDirectories struct {
 	inSubstitution                 bool
 }
 
+// forSegment returns the directory state a segment changes: the parent shell's, the current
+// subshell's (entered from the parent and never written back), or the command substitution's.
 func (d *admissionScriptDirectories) forSegment(seg hiss.ShellSimpleCommand) *admissionScriptDirectory {
 	if seg.Nested {
 		return d.forSubstitution()
@@ -384,6 +386,8 @@ func (d *admissionScriptDirectories) forSegment(seg hiss.ShellSimpleCommand) *ad
 	return &d.subshell
 }
 
+// forSubstitution starts a command substitution from the enclosing directory once and marks it
+// complex, since its directory changes never reach the parent.
 func (d *admissionScriptDirectories) forSubstitution() *admissionScriptDirectory {
 	if !d.inSubstitution {
 		d.substitution = d.parent

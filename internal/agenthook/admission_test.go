@@ -473,6 +473,8 @@ func TestAdmission_ScriptReviewAmbiguousOperands(t *testing.T) {
 	}
 }
 
+// TestAdmission_ScriptReviewPathTilde pins that an unquoted tilde after a colon in PATH is
+// indeterminate while quoted and escaped tildes stay literal directories.
 func TestAdmission_ScriptReviewPathTilde(t *testing.T) {
 	policy, repo := scriptAdmissionFixture(t)
 	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- fixture directories need owner traversal.
@@ -486,6 +488,8 @@ func TestAdmission_ScriptReviewPathTilde(t *testing.T) {
 	assertAdmissionCommandsAllowed(t, policy, repo, "PATH=missing:'~' bash light.sh", `PATH=missing:"~" bash light.sh`, `PATH=missing:\~ bash light.sh`)
 }
 
+// TestAdmission_ScriptReviewPipelineDirectory pins that a completed pipeline leaves the parent
+// directory known, while a cd in a pipeline's last stage makes it unknown.
 func TestAdmission_ScriptReviewPipelineDirectory(t *testing.T) {
 	policy, repo := scriptAdmissionFixture(t)
 	writeAdmissionScript(t, repo, "parent.sh", "echo parent\n", 0o600)
@@ -508,6 +512,8 @@ func TestAdmission_ScriptReviewPipelineDirectory(t *testing.T) {
 	}
 }
 
+// TestAdmission_ScriptReviewNoExec pins that bash in no-execution mode only parses a script, and
+// that -i or +n brings back the judgement of its body.
 func TestAdmission_ScriptReviewNoExec(t *testing.T) {
 	policy, repo := scriptAdmissionFixture(t)
 	writeAdmissionScript(t, repo, "tmp/run.sh", "pytest fixture.py\n", 0o600)

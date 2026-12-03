@@ -301,6 +301,8 @@ func (w *shellCodeWords) rootOperator(operator string) string {
 	return operator
 }
 
+// appendSimple records one simple command with its operator, line, nesting and pipeline role,
+// and remembers the last root-level command for the operator that follows it.
 func (w *shellCodeWords) appendSimple(view *shellCodeView, cmd shellCmd, before string) {
 	command := ShellSimpleCommand{
 		Words: view.sourceWords(cmd, 0), Before: before, Line: view.line + 1, Input: cmd.input, Nested: view.nested,
