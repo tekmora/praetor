@@ -1,0 +1,96 @@
+// SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+//
+// SPDX-License-Identifier: EUPL-1.2
+
+//go:build linux
+
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/cordanaLLM/praetor/internal/util"
+)
+
+// TestLocalQueueCompletionPriority exercises class selection through the admit CLI.
+func TestLocalQueueCompletionPriority(t *testing.T) {
+	for _, tc := range []struct {
+		name, products, earlierClass, flag, env string
+		wantRun                                 bool
+	}{
+		{"configured product overtakes plain", "org/product", "plain", "--completion", "", true},
+		{"older completion goes first", "org/product", "completion", "--completion", "", false},
+		{"without configuration uses FIFO", "", "plain", "--completion", "", false},
+		{"non-product completion stays plain", "org/another", "plain", "--completion", "", false},
+		{"environment default selects completion", "org/product", "plain", "", "true", true},
+		{"flag overrides environment", "org/product", "plain", "--completion=false", "true", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("PRAETOR_ADMIT_PRODUCT_REPOS", tc.products)
+			t.Setenv("PRAETOR_ADMIT_COMPLETION", tc.env)
+			localBuilderFixture(t, "3")
+			setLocalQueueFixtureOrigin(t)
+			plantCLIQueueWaiter(t, tc.earlierClass)
+			args := localBuilderArgs("500ms", "sh", "-c", "echo ran")
+			if tc.flag != "" {
+				args = append([]string{tc.flag}, args...)
+			}
+			out, log, code := runAdmitCaptured(t, args...)
+			if tc.wantRun {
+				if code != 0 || out != "ran\n" {
+					t.Fatalf("completion did not run: exit %d, stdout %q, stderr %q", code, out, log)
+				}
+			} else if code == 0 || out != "" || !strings.Contains(log, "queue position 2/2") {
+				t.Fatalf("older waiter was bypassed: exit %d, stdout %q, stderr %q", code, out, log)
+			}
+			assertOnlyEarlierQueueWaiter(t)
+		})
+	}
+}
+
+// setLocalQueueFixtureOrigin builds a real checkout and puts the command in a subdirectory.
+func setLocalQueueFixtureOrigin(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	for _, args := range [][]string{{"init", "--quiet"}, {"remote", "add", "origin", "git@example.test:org/product.git"}} {
+		if _, err := util.RunGit(rootContext(), dir, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(filepath.Dir(writeFixtureFile(t, dir, "sub/file", "")))
+}
+
+// plantCLIQueueWaiter represents an older live process independently of the flag under test.
+func plantCLIQueueWaiter(t *testing.T, class string) {
+	t.Helper()
+	pid := os.Getpid()
+	tick, err := util.ProcStartTick("/proc", pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := os.Getenv("XDG_RUNTIME_DIR")
+	data, err := json.Marshal(map[string]any{
+		"pid": pid, "identity": fmt.Sprintf("%d %d", pid, tick),
+		"created": time.Now().Add(-time.Minute), "class": class, "label": "older", "directory": dir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFixtureFile(t, dir, fmt.Sprintf("praetor-admit-leases/local/pending-%d-fixture.json", pid), string(data))
+}
+
+// assertOnlyEarlierQueueWaiter checks admission and timeout both remove the caller's record.
+func assertOnlyEarlierQueueWaiter(t *testing.T) {
+	t.Helper()
+	dir := filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "praetor-admit-leases", "local")
+	pending, err := filepath.Glob(filepath.Join(dir, "pending-*.json"))
+	if err != nil || len(pending) != 1 || !strings.HasSuffix(pending[0], "-fixture.json") {
+		t.Fatalf("pending records after caller finished: %v, %v", pending, err)
+	}
+}

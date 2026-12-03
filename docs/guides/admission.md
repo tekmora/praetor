@@ -25,7 +25,7 @@ is under a threshold, the command prints one
 line per reading and keeps waiting:
 
 ```text
-19:04:05 admission wait verify-all on local (named): available 8.0 GiB < 12.0 GiB
+19:04:05 admission wait verify-all on local (named): available 8.0 GiB < 12.0 GiB; queue position 2/4, oldest wait 3m12s
 ```
 
 Once the host has room, it prints one admission line, runs the step and returns when the step
@@ -54,10 +54,26 @@ usable, admission refuses and names the path another user holds; providing `/run
 (for example with `loginctl enable-linger`) restores it. A directory of the user's own with a
 wrong mode, and any entry at `/run/user/<uid>` that is not the user's own 0700 directory or
 cannot be read, is refused rather than skipped, since it may hold live leases.
-When all slots are occupied, the caller polls until a lease is released or `--wait`
-expires. The refusal names the occupancy, for example `admit: local builders 3 of 3 busy`.
-Waiters are not queued: each one polls, so a newcomer can take a slot an earlier waiter
-was waiting for, and every waiter is bounded by its own `--wait`.
+An outer local admission writes its pending request beside the leases before polling.
+This queue holds up to 256 live requests per user across both lease directories. Each
+request records its process ID and kernel start tick, entry time, class, label and working
+directory in a private, atomically published file. When the request is admitted, refused,
+cancelled or times out, admission removes its record. Every queue scan drops records for
+missing processes or reused process IDs and refuses malformed or oversized records.
+
+Only the head of the queue may claim a free slot after its host thresholds pass. The
+queue orders product completions first, then the earliest entry time, then the lowest
+process ID. Each wait line shows the request's current position and the longest wait
+across both classes. When all slots are occupied, the line includes the occupancy, for
+example `admit: local builders 3 of 3 busy; queue position 2/4, oldest wait 3m12s`.
+
+Use `--completion` on a push or merge completion step. `PRAETOR_ADMIT_COMPLETION=true`
+sets the flag's default and `--completion=false` overrides it. Set
+`PRAETOR_ADMIT_PRODUCT_REPOS` to a comma-separated list of `owner/name` entries, such as
+`acme/editor,acme/renderer`. Admission compares those entries with the repository path of
+the working directory's network `origin` remote, using a local Git configuration read.
+With an unset or empty product list, the step joins the plain class. When all requests
+are plain, the queue uses entry time and process ID alone.
 
 Known limits of the local cap, each tracked for a follow-up change:
 

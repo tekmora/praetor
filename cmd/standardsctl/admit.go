@@ -19,11 +19,12 @@ import (
 )
 
 // admitUsage is the usage line `admit` prints on a malformed call.
-const admitUsage = "usage: praetorctl admit [--local] [--max-local-builders N] [--fallback MODE] [--label L] [--memory-high 16G] [--memory-max 24G] [--memory-swap-max 4G] [--min-available-gib 12] " +
+const admitUsage = "usage: praetorctl admit [--local] [--max-local-builders N] [--completion] [--fallback MODE] [--label L] [--memory-high 16G] [--memory-max 24G] [--memory-swap-max 4G] [--min-available-gib 12] " +
 	"[--min-swap-free-gib 15] [--max-load N] [--wait 6h] [--timeout 6h] -- <command> [args...]"
 
 const admitExecutorEnv = "PRAETOR_ADMIT_EXECUTOR"
 const admitExecutorsEnv = "PRAETOR_ADMIT_EXECUTORS"
+const admitCompletionEnv = "PRAETOR_ADMIT_COMPLETION"
 const admitBuilderLimitEnv = "PRAETOR_ADMIT_MAX_LOCAL_BUILDERS"
 const admitLocalLeaseEnv = "PRAETOR_ADMIT_LOCAL_LEASE_PID"
 
@@ -39,6 +40,7 @@ type admitOptions struct {
 	timeout      time.Duration
 	argv         []string
 	local        bool
+	completion   bool
 	defaultLoad  bool
 	builderLimit string
 	fallbackMode string
@@ -85,7 +87,7 @@ func runLocalAdmit(ctx, waitCtx context.Context, opts admitOptions, nested bool)
 	}
 	label := opts.label + " on local (named)"
 	waiter := admission.Waiter{Policy: opts.policy, MaxWait: opts.wait, Poll: opts.poll,
-		Read: admission.HostReader("."), Sleep: admission.SleepContext, Log: os.Stderr}
+		Read: admission.HostReader("."), Sleep: admission.SleepContext, Log: os.Stderr, LocalCompletion: opts.completion}
 	var verdict admission.Verdict
 	if nested {
 		verdict, err = waiter.Wait(waitCtx, label)
@@ -251,6 +253,8 @@ func parseAdmit(args []string) (admitOptions, error) {
 	fs := flag.NewFlagSet("admit", flag.ContinueOnError)
 	label := fs.String("label", "", "name of the step in admission lines and its scope (default: the command's name)")
 	local := fs.Bool("local", false, "run on the workstation explicitly; otherwise use "+admitExecutorsEnv)
+	defaultCompletion, completionErr := localCompletionDefault()
+	completion := fs.Bool("completion", defaultCompletion, "declare a local push or merge completion (default from "+admitCompletionEnv+")")
 	limitText := fs.String("max-local-builders", localBuilderDefault(), "maximum concurrent local builders (default from "+admitBuilderLimitEnv+")")
 	fallback := fs.String("fallback", "", "when a remote executor loses a step mid-run, run on the workstation if MODE is local")
 	high := fs.String("memory-high", "16G", "MemoryHigh of the step's scope: above it the kernel reclaims from the step")
@@ -278,12 +282,18 @@ func parseAdmit(args []string) (admitOptions, error) {
 		return admitOptions{}, fmt.Errorf("--fallback %q is invalid, use local", *fallback)
 	}
 	opts := admitOptions{label: *label, policy: policy, limits: admission.Limits{MemoryHigh: *high, MemoryMax: *limit, MemorySwapMax: *swapMax},
-		builderLimit: *limitText, wait: *wait, poll: *poll, timeout: *timeout, argv: argv, local: *local, defaultLoad: true, fallbackMode: *fallback}
+		builderLimit: *limitText, wait: *wait, poll: *poll, timeout: *timeout, argv: argv, local: *local, defaultLoad: true, fallbackMode: *fallback, completion: *completion}
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "max-load" {
+		switch f.Name {
+		case "max-load":
 			opts.defaultLoad = false
+		case "completion":
+			completionErr = nil
 		}
 	})
+	if completionErr != nil {
+		return admitOptions{}, completionErr
+	}
 	if opts.label == "" {
 		opts.label = argv[0]
 	}
@@ -308,6 +318,19 @@ func localBuilderDefault() string {
 		return value
 	}
 	return "3"
+}
+
+// localCompletionDefault reads the boolean environment default for --completion.
+func localCompletionDefault() (bool, error) {
+	text := os.Getenv(admitCompletionEnv)
+	if text == "" {
+		return false, nil
+	}
+	value, err := strconv.ParseBool(text)
+	if err != nil {
+		return false, fmt.Errorf("%s requires a boolean: %w", admitCompletionEnv, err)
+	}
+	return value, nil
 }
 
 // admitPolicy constructs an admission policy from GiB thresholds and load average, refusing values exceeding maxAdmitGiB or negative loads.

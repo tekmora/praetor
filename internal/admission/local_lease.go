@@ -6,7 +6,6 @@ package admission
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"runtime"
 	"strconv"
@@ -70,25 +69,5 @@ func (w Waiter) WaitLocal(ctx context.Context, label string, limit int) (Verdict
 	if err := CheckLocalBuilderLimit(limit); err != nil {
 		return Verdict{}, nil, err
 	}
-	var release func() error
-	read := func(waitCtx context.Context) (Verdict, error) {
-		verdict, err := w.readHost(waitCtx)
-		if err != nil || !verdict.Admit {
-			return verdict, err
-		}
-		count, drop, err := AdmitExecutorLease(waitCtx, localExecutor, limit)
-		if err != nil {
-			return Verdict{}, err
-		}
-		if drop == nil {
-			return Verdict{Reason: fmt.Sprintf("admit: local builders %d of %d busy", count, limit)}, nil
-		}
-		release = drop
-		return verdict, nil
-	}
-	verdict, err := w.wait(ctx, label, read)
-	if err != nil && release != nil {
-		return Verdict{}, nil, errors.Join(err, release())
-	}
-	return verdict, release, err
+	return w.waitLocal(ctx, label, limit)
 }
