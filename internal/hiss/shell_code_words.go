@@ -41,6 +41,10 @@ func ShellCodeCommands(script string, maxLines int, literals map[int]int) ([]She
 type ShellCommandSource struct {
 	Commands []ShellCodeCommand
 	Comments [][2]int
+	// Code holds the same masked physical lines as ShellCode.
+	Code []string
+	// HereDocumentLines are the physical lines consumed as here-document data or delimiters.
+	HereDocumentLines []int
 }
 
 // ReadShellCommandSource retains locations so a caller can account for raw text the shell reader skipped.
@@ -56,11 +60,14 @@ func readShellCommandSource(script string, maxLines int, literals map[int]int, p
 	}
 	words := shellCodeWords{views: []*shellCodeView{{}}}
 	reader.words = &words
-	reader.read(nil)
+	code := make([]string, len(reader.lines))
+	reader.read(func(line int, text string) { code[line] = text })
 	if !reader.readable() || words.overBound {
 		return ShellCommandSource{}, false
 	}
-	return ShellCommandSource{Commands: words.commands, Comments: reader.comments}, true
+	return ShellCommandSource{
+		Commands: words.commands, Comments: reader.comments, Code: code, HereDocumentLines: reader.hereDocumentLines,
+	}, true
 }
 
 // shellCodeView retains aligned code and source for the current command context.

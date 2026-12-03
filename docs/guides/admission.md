@@ -220,9 +220,13 @@ covered by `TestAdmission_IsolatedPush_*` in `internal/agenthook/admission_test.
 pre-tool payload and exit codes are covered by `TestHookClaudeIsolatedPushAdmission` in
 `cmd/standardsctl/hook_test.go`.
 
-### Merged and closed pull request heads
+### Pull request heads
 
-Every judged `git push` (`PRAETOR_ADMIT=<label> git push ...` and `praetorctl admit ... -- git push ...` alike) also checks that the destination branch is not the head of an already merged or closed pull request (`internal/agenthook/admission.go`: `judgePush`, `judgePushHead`).
+The pre-tool hook checks the destination branch of a ref upload even when host admission is disabled or the repository is ungoverned. It refuses an open pull request that is ready for review and names its number. On GitHub, convert it to draft with `gh pr ready N --undo` before pushing. Draft heads and branches with no pull request may proceed. Merged and closed heads remain blocked when there is no open pull request.
+
+The check sees `git push`, `send-pack`, their dashed forms and inline Git aliases, and `gh api` writes to `git/refs`. It follows admission wrappers, command substitutions, shell `-c` arguments, and named shell scripts within fixed bounds. Unreadable shell text with an upload line is refused.
+
+A repository can delegate this check to its own guard by setting `adoption.push_guard.path` and `adoption.push_guard.sha256` in `.standards.yaml`. The path may be absolute or relative to the repository root. Invoke the script directly by path or pass it to the shell as the script operand. The hook checks the exact file against the SHA-256 digest before allowing the invocation.
 
 The hook resolves:
 
@@ -232,7 +236,7 @@ The hook resolves:
 
 `git push --mirror` is refused because it rewrites every branch on the remote; callers push branches one by one instead. Delete pushes (`--delete`, `-d`, `:branch`) and tag pushes (`--tags`, `tag <name>`, `refs/tags/<name>`) are not judged. For branch pushes, the hook checks pull requests in this order under a 15-second context timeout:
 
-1. Query open pull requests for the head branch, starting at `page=1` with a bounded page size of `forge.HeadPullRequestsPerPage = 20`. Filter each page to the pushed repository and branch; any matching `OPEN` pull request admits the push immediately, regardless of the number of closed pull requests on that branch. If no match is found on a full raw page, request the next open page, up to `forge.HeadPullRequestsMaxPages = 5`. A short raw page ends the open results. A full fifth page without a match refuses the push with `open pull request head listing ... exceeded 5 pages of 20 items`; closed pulls are not queried when the open-page bound is reached.
+1. Query open pull requests for the head branch, starting at `page=1` with a bounded page size of `forge.HeadPullRequestsPerPage = 20`. Filter each page to the pushed repository and branch. A ready pull request blocks immediately. A draft permits the push once the open results end and every matching open pull request is a draft. After a full page, continue to the next page, up to `forge.HeadPullRequestsMaxPages = 5`. A full fifth page without a ready match refuses the push because the open results are incomplete.
 2. Only after the open results end without a matching open pull request, query the first page of closed pull requests, newest-created first. GitHub uses `state=closed&head={owner}:{branch}&sort=created&direction=desc&per_page=20&page=1`. Forgejo uses `state=closed&head={branch}&page=1&limit=20`, with `sort` omitted to select its newest-created-first default. The first terminal page decides; a full page does not trigger a history walk or a pagination-ceiling refusal.
 3. Filter each response to the destination head branch and, when present, its repository metadata. Prefer the first `MERGED` match over the first `CLOSED` match on the terminal page. No matching pull request admits the push; network, HTTP status and parsing errors refuse it.
 
@@ -244,7 +248,7 @@ When a `MERGED` or `CLOSED` pull request heads the branch and no `OPEN` pull req
 [BLOCKED BY HISS] git push to branch merged-topic on acme/widgets refused: pull request #42 is MERGED; push to a new branch instead (docs/guides/admission.md)
 ```
 
-When the target repository, remote, branch or forge pull request listing cannot be read, the check fails closed with a named refusal (`git push target resolution failed` or `git push forge pull request check failed`). A branch with no pull request or with an `OPEN` pull request passes (`TestAdmission_GitPushHead_*` in `internal/agenthook/admission_test.go`).
+When the target repository, remote, branch or forge pull request listing cannot be read, the check fails closed with a named refusal (`git push target resolution failed` or `git push forge pull request check failed`).
 
 ### Scope form and memory refusal
 
