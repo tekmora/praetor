@@ -19,6 +19,7 @@ import (
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 )
 
+// inspectShell queues shell command text and inspects named scripts, returning the first refusal.
 func (s *uploadScan) inspectShell(ctx context.Context, dir string, command []string) string {
 	index, invoked, reason := s.shellScriptOperand(dir, command)
 	if reason != "" {
@@ -32,6 +33,7 @@ func (s *uploadScan) inspectShell(ctx context.Context, dir string, command []str
 	return ""
 }
 
+// shellScriptOperand identifies the executable script operand or queues inline shell text and returns any queue refusal.
 func (s *uploadScan) shellScriptOperand(dir string, command []string) (int, bool, string) {
 	switch commandName(command[0]) {
 	case "bash", "sh", "dash", "zsh", "fish":
@@ -66,6 +68,8 @@ func shellOperand(args []string) (int, bool) {
 	return len(args), false
 }
 
+// inspectScript queues a named shell file for inspection, exempting a verified guard only when invoked.
+// It returns a refusal if the file or guard cannot be safely inspected.
 func (s *uploadScan) inspectScript(ctx context.Context, dir, name string, invoked bool) string {
 	switch filepath.Ext(name) {
 	case ".sh", ".bash":
@@ -99,6 +103,7 @@ func (s *uploadScan) inspectScript(ctx context.Context, dir, name string, invoke
 	return s.enqueue(dir, string(body))
 }
 
+// uploadScriptPath returns the absolute directory and script path, rejecting ambiguity and parent directory components.
 func uploadScriptPath(dir, name string) (string, string, error) {
 	if dir == "" {
 		return "", "", fmt.Errorf("working directory of the shell script is ambiguous")
@@ -113,6 +118,7 @@ func uploadScriptPath(dir, name string) (string, string, error) {
 	return dir, filepath.Clean(joinRepoDir(dir, name)), nil
 }
 
+// matchPushGuard reports whether the script matches the declared guard path and SHA-256, with an error on verification failure.
 func matchPushGuard(ctx context.Context, dir, path string, body []byte) (bool, error) {
 	root, err := repositoryRoot(ctx, dir)
 	if err != nil || root == "" {

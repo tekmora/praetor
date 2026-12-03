@@ -267,6 +267,7 @@ func (c *admissionCheck) judgeInDir(ctx context.Context, workDir, command string
 	return c.judgeRefUploads(ctx, workDir, command, true)
 }
 
+// judgeHeavySteps returns the first admission refusal for the shell steps and any notices collected so far.
 func (c *admissionCheck) judgeHeavySteps(ctx context.Context, workDir string, lines []string) Verdict {
 	segments := strings.Split(segmentSeparators.Replace(strings.Join(lines, "\n")), "\n")
 	if len(segments) > admissionMaxSegments {
@@ -473,6 +474,7 @@ func blockingHeadPullRequest(pulls []forge.PullRequestHead, branch string) forge
 	return terminal
 }
 
+// preferredTerminalPull returns the first terminal pull request, preferring a merged request over a closed one.
 func preferredTerminalPull(current, next forge.PullRequestHead) forge.PullRequestHead {
 	if current.Number == 0 || current.State == forge.PullRequestStateClosed && next.State == forge.PullRequestStateMerged {
 		return next
