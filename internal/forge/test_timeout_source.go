@@ -7,10 +7,12 @@ package forge
 import (
 	"errors"
 	"fmt"
+	"path"
 	"regexp"
 	"strings"
 
 	"github.com/cordanaLLM/praetor/internal/hiss"
+	"github.com/cordanaLLM/praetor/internal/managedasset/enginemk"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -106,13 +108,13 @@ func makefileTimeoutParseError(text string, err error) error {
 }
 
 // makefileTimeouts checks recipes and immediate Make expansions, keeping independent findings.
-func makefileTimeouts(text string) ([]string, error) {
+func makefileTimeouts(text string, verifiedInclude int) ([]string, error) {
 	file, err := util.MakefileRecipes(text, maxTimeoutWorkflowLines)
 	if err != nil {
 		return nil, makefileTimeoutParseError(text, err)
 	}
 	oneShell := file.Targets[".ONESHELL"] || util.MakefileHasTarget(text, ".ONESHELL")
-	source := makefileTimeoutSource(text)
+	source := makefileTimeoutSource(timeoutWrapperDefinitions(text, verifiedInclude, file.Targets))
 	if file.MayExportGOFLAGS || file.Targets[".EXPORT_ALL_VARIABLES"] {
 		source.goFlagsProblem = "cannot verify inherited GOFLAGS from Make exports"
 	}
@@ -126,6 +128,47 @@ func makefileTimeouts(text string) ([]string, error) {
 		}
 	}
 	return findings, errors.Join(failures...)
+}
+
+// timeoutWrapperDefinitions keeps the verified include opaque if a rule may remake it.
+// The recipe reader still sees the original source and its effects on the target graph.
+func timeoutWrapperDefinitions(text string, include int, targets map[string]bool) string {
+	if include < 0 {
+		return text
+	}
+	fragment := enginemk.EngineMakefilePath
+	base := path.Base(fragment)
+	for target := range targets {
+		target = path.Clean(target)
+		switch target {
+		case fragment, base, ".DEFAULT", "Makefile", "makefile", "GNUmakefile":
+			return text
+		}
+		if strings.Contains(target, "%") || util.MakefileImplicitSourceName(target, base) {
+			return text
+		}
+	}
+	definitions := text[:include] + "#" + text[include:]
+	if timeoutIncludeMayBeRemade(definitions, fragment) {
+		return text
+	}
+	return definitions
+}
+
+// timeoutIncludeMayBeRemade checks both values of the engine's portable executable suffix.
+// Other computed rule names must be resolved by the shared Makefile reader.
+func timeoutIncludeMayBeRemade(text, fragment string) bool {
+	const windowsExecutableSuffix = "$(if $(filter Windows_NT,$(OS)),.exe,)"
+	for _, suffix := range []string{"", ".exe"} {
+		projection := strings.ReplaceAll(text, windowsExecutableSuffix, suffix)
+		if util.MakefileMayDefineTarget(projection, fragment) || util.MakefileHasTarget(projection, "./"+fragment) {
+			return true
+		}
+		if projection == text {
+			break
+		}
+	}
+	return false
 }
 
 // collectMakefileCommandTimeouts appends findings and individual errors in source order.
@@ -194,7 +237,7 @@ func makefileTimeoutSource(text string) timeoutSource {
 	mark("GO_TEST")
 	uses := make(map[string][]string)
 	maxNames := 1
-	assignments, defaultDirectory := util.MakefileSimpleAssignments(text, "CURDIR", func(name, value string) {
+	assignments, builtinCURDIR := util.MakefileSimpleAssignments(text, "CURDIR", func(name, value string) {
 		maxNames++
 		if rawTestCandidate(value) != nil {
 			mark(name)
@@ -206,7 +249,7 @@ func makefileTimeoutSource(text string) timeoutSource {
 	})
 	for i := 0; i < len(names) && i < maxNames; i++ {
 		name := names[i]
-		wrappers[name] = readTimeoutWrapper(assignments[name], defaultDirectory)
+		wrappers[name] = readTimeoutWrapper(assignments[name], builtinCURDIR)
 		for _, use := range uses[name] {
 			mark(use)
 		}

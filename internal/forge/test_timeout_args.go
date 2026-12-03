@@ -98,7 +98,7 @@ type timeoutWrapper struct {
 
 // readTimeoutWrapper reads the definition once. Make references are only supported in the
 // fixed standardsctl program path. Comments and shell operators require expansion or execution.
-func readTimeoutWrapper(definition string, defaultDirectory bool) timeoutWrapper {
+func readTimeoutWrapper(definition string, builtinCURDIR bool) timeoutWrapper {
 	const sandbox = `go run "$(CURDIR)/cmd/standardsctl" `
 	head, sandboxed := strings.CutPrefix(definition, sandbox)
 	if head == "" || strings.ContainsAny(head, "$#\n") {
@@ -108,7 +108,7 @@ func readTimeoutWrapper(definition string, defaultDirectory bool) timeoutWrapper
 	if len(words) < 2 {
 		return timeoutWrapper{}
 	}
-	if sandboxed && (!defaultDirectory || words[0].Text != "go" || words[1].Text != "test") {
+	if sandboxed && (!builtinCURDIR || words[0].Text != "go" || words[1].Text != "test") {
 		return timeoutWrapper{}
 	}
 	return timeoutWrapper{args: goTestArgs(words), sandboxed: sandboxed}

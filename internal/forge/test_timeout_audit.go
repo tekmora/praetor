@@ -19,6 +19,8 @@ import (
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/ghworkflow"
 	"github.com/cordanaLLM/praetor/internal/hiss"
+	"github.com/cordanaLLM/praetor/internal/managedasset/enginemk"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // testTimeoutGate names the check in its lines.
@@ -66,7 +68,7 @@ func AuditTestTimeouts(ctx context.Context, opts TestTimeoutOptions) (string, er
 	unreadable := make(map[string]bool)
 	for _, file := range files {
 		rel := file.Name
-		long, err := fileTimeouts(file)
+		long, err := fileTimeouts(ctx, opts.Root, file)
 		if err != nil {
 			unreadable[rel] = true
 			findings = append(findings, err.Error())
@@ -103,15 +105,46 @@ func staleTimeoutEntries(entries []config.Exception, used []bool, unreadable map
 }
 
 // fileTimeouts returns the long go test timeouts in Makefile recipes or decoded workflow scripts.
-func fileTimeouts(file workflowFile) ([]string, error) {
+func fileTimeouts(ctx context.Context, root string, file workflowFile) ([]string, error) {
 	if lines := physicalLines(string(file.Data)); lines > maxTimeoutWorkflowLines {
 		return nil, unverifiableTestInvocation(file.Name, maxTimeoutWorkflowLines+1,
 			fmt.Sprintf("%s has %d lines, above the %d-line scan bound", file.Name, lines, maxTimeoutWorkflowLines))
 	}
 	if file.Name == "Makefile" {
-		return makefileTimeouts(string(file.Data))
+		text := string(file.Data)
+		return makefileTimeouts(text, verifiedTimeoutInclude(ctx, root, text))
 	}
 	return workflowTimeouts(file.Name, file.Data)
+}
+
+// verifiedTimeoutInclude locates the include adoption inserts before the first Make declaration.
+// The shipped fragment binds only engine variables and leaves GO_TEST, CURDIR and GOFLAGS alone.
+func verifiedTimeoutInclude(ctx context.Context, root, text string) int {
+	for offset := 0; offset < len(text); {
+		line, _, _ := strings.Cut(text[offset:], "\n")
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			offset += len(line) + 1
+			continue
+		}
+		if strings.TrimSuffix(line, "\r") == enginemk.EngineMakefileInclude &&
+			readTimeoutEngineFragment(ctx, root) {
+			return offset
+		}
+		break
+	}
+	return -1
+}
+
+// readTimeoutEngineFragment vouches only for the current rendering.
+func readTimeoutEngineFragment(ctx context.Context, root string) bool {
+	data, err := contextopt.ReadSnapshotLimit(ctx, filepath.Join(root, enginemk.EngineMakefilePath),
+		2*int64(len(enginemk.EngineMakefileContent)))
+	if err != nil {
+		return false
+	}
+	normalized, _, err := util.NormalizeLineEndingsStrict(string(data))
+	return err == nil && normalized == enginemk.EngineMakefileContent
 }
 
 // physicalLines counts the lines of text; a final newline ends the last line instead of starting

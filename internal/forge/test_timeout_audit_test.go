@@ -17,6 +17,7 @@ import (
 	"github.com/cordanaLLM/praetor/internal/ghworkflow"
 	"github.com/cordanaLLM/praetor/internal/gomanifest"
 	"github.com/cordanaLLM/praetor/internal/hiss"
+	"github.com/cordanaLLM/praetor/internal/managedasset/enginemk"
 	"github.com/cordanaLLM/praetor/internal/testsupport"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
@@ -815,7 +816,7 @@ func TestAuditTestTimeouts_MakefileShellReader(t *testing.T) {
 // assertMakefileTimeout parses a Makefile body and asserts that detected timeout diagnostics match the expected string.
 func assertMakefileTimeout(t *testing.T, body, want string) {
 	t.Helper()
-	got, err := makefileTimeouts(body)
+	got, err := makefileTimeouts(body, -1)
 	if err != nil {
 		got = append(got, strings.Split(err.Error(), "\n")...)
 	}
@@ -1063,6 +1064,11 @@ func assertTimeoutFile(t *testing.T, file, body, want string) {
 	t.Helper()
 	root := t.TempDir()
 	writeForgeTestFile(t, root, file, body)
+	assertTimeoutFixture(t, root, file, want)
+}
+
+func assertTimeoutFixture(t *testing.T, root, file, want string) {
+	t.Helper()
 	out, err := auditTimeouts(t, root)
 	if want == "" {
 		if err != nil || out != "[PASS] test-timeout" {
@@ -1235,6 +1241,43 @@ func TestAuditTestTimeouts_WrapperDefinition(t *testing.T) {
 	assertTimeoutFile(t, "Makefile", body+"extra:\n\t$(eval GO_TEST += -timeout=45m)\n", refused)
 	const conditional = "ifdef EXTRA\nGO_TEST := go test\nendif\ntest: ; $(GO_TEST) ./...\n"
 	assertTimeoutFile(t, "Makefile", conditional, strings.Replace(refused, ":2", ":4", 1))
+}
+
+// TestAuditTestTimeouts_AdoptedSandboxWrapper checks the managed include and the wrapper together.
+func TestAuditTestTimeouts_AdoptedSandboxWrapper(t *testing.T) {
+	const wrapper = `GO_TEST := go run "$(CURDIR)/cmd/standardsctl" go test` + "\n"
+	const refused = " unverifiable test invocation: GO_TEST needs one literal test command in a root Makefile assignment"
+	const include = enginemk.EngineMakefileInclude + "\n"
+	const recipe = "check: ; $(GO_TEST) -C tools/schemacheck -race -count=1 ./...\n"
+	const fragment = enginemk.EngineMakefileContent
+	for _, tc := range []struct{ name, fragment, definition, recipes, want string }{
+		{"fuzz package and nested module", fragment, wrapper,
+			"fuzz: ; $(GO_TEST) -fuzz=FuzzHissScan -fuzztime=5s ./internal/hiss/...\n" +
+				"credits-check: ; $(GO_TEST) -count=1 ./internal/supplychain\n" + recipe, ""},
+		{"nested timeout above bound", fragment, wrapper,
+			"check: ; $(GO_TEST) -C tools/schemacheck -timeout=45m ./...\n", ":4 sets 45m, above the 30m bound"},
+		{"computed nested directory", fragment, wrapper, "check: ; $(GO_TEST) -C $(DIR) ./...\n",
+			":4 unverifiable test invocation: unexpanded argument in test invocation"},
+		{"shell operator", fragment, strings.TrimSpace(wrapper) + " | cat\n", recipe, ":4" + refused},
+		{"second command", fragment, strings.TrimSpace(wrapper) + "; echo done\n", recipe, ":4" + refused},
+		{"missing include", "", wrapper, recipe, ":4" + refused},
+		{"edited include", fragment + "CURDIR := alternate\n", wrapper, recipe, ":4" + refused},
+		{"remade include", fragment, wrapper, recipe + "./" + enginemk.EngineMakefilePath + ": source.mk\n", ":4" + refused},
+		{"remade include through a variable", fragment, "INCLUDE := " + enginemk.EngineMakefilePath + "\n" + wrapper,
+			recipe + "$(INCLUDE): source.mk\n", ":5" + refused},
+		{"unresolved remake target", fragment, wrapper, recipe + "$(INCLUDE): source.mk\n", ":4" + refused},
+		{"additional include", fragment, "include flags.mk\n" + wrapper, recipe, ":5" + refused},
+		{"changed CURDIR", fragment, "CURDIR := alternate\n" + wrapper, recipe, ":5" + refused},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeForgeTestFile(t, root, "Makefile", "# Adoption inserts the include here.\n"+include+tc.definition+tc.recipes)
+			if tc.fragment != "" {
+				writeForgeTestFile(t, root, enginemk.EngineMakefilePath, tc.fragment)
+			}
+			assertTimeoutFixture(t, root, "Makefile", tc.want)
+		})
+	}
 }
 
 // TestAuditTestTimeouts_ProgramSpelling keeps every transformed executable visible to the candidate filter.

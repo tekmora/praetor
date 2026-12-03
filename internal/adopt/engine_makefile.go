@@ -10,22 +10,14 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/cordanaLLM/praetor/internal/managedasset/enginemk"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 const (
-	engineMakefile            = ".config/praetor/engine.mk"
-	engineMakefileIncludeLine = "-include " + engineMakefile
-	engineMakefileContent     = "# Praetor engine resolution; included by Makefiles to align $(PRAETORCTL) with the hook launcher (#906).\n" +
-		"ifneq ($(wildcard " + engineLauncherFile + "),)\n" +
-		"PRAETOR_ENGINE = $(eval PRAETOR_ENGINE := $(or $(shell sh " + engineLauncherFile + " --print-path),$(error praetor hooks: engine launcher failed to resolve praetorctl)))$(PRAETOR_ENGINE)\n" +
-		"PRAETORCTL ?= $(PRAETOR_ENGINE)\n" +
-		"endif\n\n" +
-		"praetor_engine_goal := $(.DEFAULT_GOAL)\n" +
-		".PHONY: praetor-engine-path\n" +
-		"praetor-engine-path:\n" +
-		"\t@echo $(PRAETORCTL)\n" +
-		".DEFAULT_GOAL := $(praetor_engine_goal)\n"
+	engineMakefile            = enginemk.EngineMakefilePath
+	engineMakefileIncludeLine = enginemk.EngineMakefileInclude
+	engineMakefileContent     = enginemk.EngineMakefileContent
 )
 
 // priorEngineMakefileDigests records the digests of every Praetor text at engineMakefile.

@@ -6,6 +6,8 @@ package adopt
 
 import (
 	"context"
+
+	"github.com/cordanaLLM/praetor/internal/managedasset/enginemk"
 )
 
 // engineLauncherFile is the launcher every governance job of the generated lefthook.yml and the
@@ -14,7 +16,7 @@ import (
 // under .github/workflows, installed once per pin into a cache keyed by the pin, and only where the
 // repository pins none the binary on PATH (#906). Without it a hook judged a repository pinned to
 // an older engine by whatever newer binary came first on PATH.
-const engineLauncherFile = ".config/lefthook/engine.sh"
+const engineLauncherFile = enginemk.EngineLauncherPath
 
 // priorEngineLauncherDigests are the digests (priorRendering) of every text a Praetor release wrote
 // at engineLauncherFile, keyed to what produced it; the current text is one of them. Audit does not
