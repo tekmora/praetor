@@ -6,6 +6,7 @@ package admission
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -251,17 +252,20 @@ func (e Executor) pinnedLines() string {
 
 // pinnedKnownHosts writes the executor's known_hosts lines (pinnedLines) to a private file in its runtime directory
 // and returns the path; "" when the inventory pins nothing (the user's known_hosts files then apply, as before).
-func (e Executor) pinnedKnownHosts() (string, error) {
+func (e Executor) pinnedKnownHosts(ctx context.Context) (string, error) {
 	if e.KnownHosts == "" {
 		return "", nil
 	}
-	dir, err := executorLeaseDir(e.Name)
+	dir, err := executorLeaseDir(ctx, e.Name)
 	if err != nil {
 		return "", err
 	}
 	file := filepath.Join(dir, "known_hosts")
 	if problem := sshPathProblem(file); problem != "" {
 		return "", fmt.Errorf("executor %s: known_hosts path %q %s", e.Name, file, problem)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("executor %s: pin known_hosts: %w", e.Name, err)
 	}
 	if err := util.WriteFileAtomic(file, []byte(e.pinnedLines()), 0o600); err != nil {
 		return "", fmt.Errorf("executor %s: pin known_hosts: %w", e.Name, err)

@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: fixed
+title: Local admission and remote-to-local fallback now require Linux. Linux launch environments share the three-builder default and nested admissions reuse verified parent leases.
+breaking: true
