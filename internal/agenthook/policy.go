@@ -1040,6 +1040,7 @@ func (p *Policy) commandFallback(ctx context.Context, command, workDir string) V
 	return verdict
 }
 
+// checkAdmission returns the command's upload verdict and enforces host admission when enabled.
 func (p *Policy) checkAdmission(ctx context.Context, dir, command string) Verdict {
 	if p.admission.enforceHost {
 		return p.admission.judgeInDir(ctx, dir, command)

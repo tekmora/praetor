@@ -19,6 +19,7 @@ type refAPIWrite struct {
 	fields                      bool
 }
 
+// parseRefAPIWrite returns the parsed gh api call if it writes a Git ref, or nil otherwise.
 func parseRefAPIWrite(name string, args []string) *refAPIWrite {
 	if name != "gh" || len(args) == 0 || args[0] != "api" {
 		return nil
@@ -36,6 +37,7 @@ func parseRefAPIWrite(name string, args []string) *refAPIWrite {
 	return nil
 }
 
+// refAPIOption returns the API flag, its value, and the last consumed argument index. Positional values have an empty flag.
 func refAPIOption(args []string, i int) (flag, value string, end int) {
 	flag, value, inline := strings.Cut(args[i], "=")
 	if !strings.HasPrefix(flag, "-") {
@@ -54,6 +56,7 @@ func refAPIOption(args []string, i int) (flag, value string, end int) {
 	return flag, value, i
 }
 
+// record stores the request fields used to identify a ref write and locate its destination.
 func (call *refAPIWrite) record(flag, value string) {
 	switch flag {
 	case "-X", "--method":
@@ -74,6 +77,7 @@ func (call *refAPIWrite) record(flag, value string) {
 	}
 }
 
+// writesRef reports whether the request uses a write method or supplies input with no explicit method.
 func (call *refAPIWrite) writesRef() bool {
 	switch call.method {
 	case "POST", "PATCH", "PUT", "DELETE":
@@ -85,6 +89,7 @@ func (call *refAPIWrite) writesRef() bool {
 	}
 }
 
+// splitRefAPIPath returns the repository and optional ref from a Git refs API path, with false for unsupported paths.
 func splitRefAPIPath(endpoint string) (repo, ref string, ok bool) {
 	parsed, err := url.Parse(endpoint)
 	if err != nil {
@@ -98,6 +103,7 @@ func splitRefAPIPath(endpoint string) (repo, ref string, ok bool) {
 	return repo, strings.TrimPrefix(suffix, "/"), ok
 }
 
+// targets resolves the branch destinations of a Git upload or forge API write for the pull request check.
 func (step *pushJudgement) targets(ctx context.Context, dir string) ([]PushTarget, string, bool, error) {
 	if step.api != nil {
 		return step.api.targets(dir)
@@ -105,6 +111,8 @@ func (step *pushJudgement) targets(ctx context.Context, dir string) ([]PushTarge
 	return resolvePushTargets(ctx, dir, step.args)
 }
 
+// targets returns the literal github.com branch destination or an error if it cannot be resolved.
+// Tag writes return the skip flag.
 func (call *refAPIWrite) targets(dir string) ([]PushTarget, string, bool, error) {
 	identity, ref, _ := splitRefAPIPath(call.endpoint)
 	owner, repo, _ := strings.Cut(identity, "/")
@@ -131,6 +139,7 @@ func (call *refAPIWrite) targets(dir string) ([]PushTarget, string, bool, error)
 	}}, "", false, nil
 }
 
+// getHost returns the endpoint host in preference to the hostname flag, defaulting to github.com.
 func (call *refAPIWrite) getHost() string {
 	parsed, err := url.Parse(call.endpoint)
 	if err == nil && parsed.Host != "" {

@@ -27,6 +27,7 @@ type uploadFixture struct {
 	scratch string
 }
 
+// newUploadFixture returns a test repository with a declared guard, shell scripts, and a stub pull request lookup.
 func newUploadFixture(t *testing.T) uploadFixture {
 	t.Helper()
 	policy, err := BuildPolicy(config.HookSettings{})
@@ -45,6 +46,7 @@ func newUploadFixture(t *testing.T) uploadFixture {
 	return f
 }
 
+// writeUploadFile writes a fixture file with owner-only permissions and fails the test on a write error.
 func writeUploadFile(t *testing.T, path, body string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(body), 0o700); err != nil {
@@ -52,6 +54,7 @@ func writeUploadFile(t *testing.T, path, body string) {
 	}
 }
 
+// fixtureUploadHeads returns the ready, draft, or merged fixture pull request for a known branch, or no matches.
 func fixtureUploadHeads(_ context.Context, target PushTarget) ([]forge.PullRequestHead, error) {
 	pr := forge.PullRequestHead{Number: readyUploadNumber, State: forge.PullRequestStateOpen, HeadBranch: target.Branch}
 	switch target.Branch {
@@ -85,6 +88,7 @@ func TestRefUploadReference(t *testing.T) {
 
 type uploadCase struct{ name, command, want string }
 
+// uploadReferenceCases returns representative upload commands, read-only commands, and their expected refusal text.
 func uploadReferenceCases(f uploadFixture) []uploadCase {
 	const ready = "#55 is ready for review"
 	return []uploadCase{
@@ -121,6 +125,7 @@ func uploadReferenceCases(f uploadFixture) []uploadCase {
 	}
 }
 
+// TestRefUploadDraftAndGuardBoundaries checks that draft heads allow uploads and that guard and script limits are enforced.
 func TestRefUploadDraftAndGuardBoundaries(t *testing.T) {
 	f := newUploadFixture(t)
 	writeUploadFile(t, f.guard, "# changed guard\n")
@@ -158,6 +163,7 @@ func TestRefUploadDraftAndGuardBoundaries(t *testing.T) {
 	}
 }
 
+// TestRefUploadPreToolDialects checks how each client reports a refused upload and how Claude reports malformed input.
 func TestRefUploadPreToolDialects(t *testing.T) {
 	f := newUploadFixture(t)
 	for _, tc := range []struct {
@@ -192,6 +198,7 @@ func TestRefUploadPreToolDialects(t *testing.T) {
 	}
 }
 
+// TestRefUploadUngovernedRepository verifies that pre-tool checks refuse uploads to a ready head from an ungoverned directory.
 func TestRefUploadUngovernedRepository(t *testing.T) {
 	f := newUploadFixture(t)
 	response := Run(t.Context(), Invocation{

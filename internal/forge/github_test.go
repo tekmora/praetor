@@ -362,12 +362,14 @@ func TestListPullRequestsByHead_GitHub_Positive(t *testing.T) {
 	}
 }
 
+// TestListPullRequestsByHead_DraftDoesNotHideReady verifies that a ready match on a later page wins over an earlier draft.
 func TestListPullRequestsByHead_DraftDoesNotHideReady(t *testing.T) {
 	first := fullDraftHeadPage(t)
 	assertDraftSearch(t, first, `[]`, 1, true)
 	assertDraftSearch(t, first, `[{"number":21,"state":"open","draft":false,"head":{"ref":"topic"}}]`, 21, false)
 }
 
+// fullDraftHeadPage returns a full JSON page of open pull requests with one matching draft head.
 func fullDraftHeadPage(t *testing.T) []byte {
 	t.Helper()
 	first := make([]ghPullRaw, HeadPullRequestsPerPage)
@@ -383,6 +385,7 @@ func fullDraftHeadPage(t *testing.T) []byte {
 	return fullPage
 }
 
+// assertDraftSearch checks that paginated head lookup returns the expected pull request and draft status.
 func assertDraftSearch(t *testing.T, first []byte, second string, number int, draft bool) {
 	t.Helper()
 	heads, err := collectHeadPullRequests("acme", "widgets", "topic", func(state string, page int) ([]byte, error) {

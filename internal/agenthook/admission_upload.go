@@ -50,6 +50,7 @@ func (c *admissionCheck) judgeRefUploads(ctx context.Context, dir, command strin
 	return Verdict{Outcome: Allow, Notice: scan.notice}
 }
 
+// inspect scans a shell source for ref uploads and returns the first refusal, including any required host admission failure.
 func (s *uploadScan) inspect(ctx context.Context, source uploadSource, enforceHost bool) string {
 	if len(source.text) > MaxInputBytes {
 		return uploadUnreadable("shell source exceeds the byte limit")
@@ -79,6 +80,7 @@ func (s *uploadScan) inspect(ctx context.Context, source uploadSource, enforceHo
 	return s.inspectHereDocument(source, parsed.HereDocumentLines)
 }
 
+// unreadableUploadReason returns a refusal for unparseable shell text that appears to upload refs or requires host admission.
 func unreadableUploadReason(source string, enforceHost bool) string {
 	if unreadableUpload.MatchString(source) {
 		return uploadUnreadable("upload in unreadable shell text")
@@ -90,6 +92,8 @@ func unreadableUploadReason(source string, enforceHost bool) string {
 	return ""
 }
 
+// inspectCommand returns the directory for the next command and any refusal.
+// Only a leading literal cd joined by && can establish a new directory.
 func (s *uploadScan) inspectCommand(
 	ctx context.Context, source uploadSource, commands []hiss.ShellCodeCommand, i int, dir string, enforceHost bool,
 ) (string, string) {
@@ -123,6 +127,7 @@ func (s *uploadScan) inspectHereDocument(source uploadSource, indices []int) str
 	return s.enqueue(source.dir, body.String())
 }
 
+// enqueue schedules nonempty shell text for scanning and returns a refusal if the source budget is exhausted.
 func (s *uploadScan) enqueue(dir, text string) string {
 	if text == "" {
 		return ""
@@ -134,10 +139,12 @@ func (s *uploadScan) enqueue(dir, text string) string {
 	return ""
 }
 
+// uploadUnreadable returns a refusal for a ref upload the scanner cannot verify.
 func uploadUnreadable(detail string) string {
 	return refusal("HISS", "ref upload check: "+detail+" (docs/guides/admission.md)")
 }
 
+// uploadWords returns the shell prefix and command words used for upload detection, excluding redirections and their operands.
 func uploadWords(command hiss.ShellCodeCommand) []string {
 	words := make([]string, 0, len(command.Prefix)+len(command.Words))
 	for i := 0; i < len(command.Prefix) && i < admissionMaxWords; i++ {
@@ -166,6 +173,7 @@ func leadingUploadCD(text string, command hiss.ShellCodeCommand) bool {
 	return strings.TrimSpace(text[:start]) == "" && strings.HasPrefix(strings.TrimSpace(text[end:]), "&&")
 }
 
+// uploadDirectory resolves a single literal cd destination and returns an empty string when the destination is ambiguous.
 func uploadDirectory(dir string, args []string) string {
 	if len(args) > 0 && args[0] == "--" {
 		args = args[1:]
@@ -176,6 +184,7 @@ func uploadDirectory(dir string, args []string) string {
 	return joinRepoDir(dir, args[0])
 }
 
+// inspectWords judges direct uploads or queues nested shell sources, returning any immediate refusal.
 func (s *uploadScan) inspectWords(ctx context.Context, dir string, words []string, enforceHost bool) string {
 	step, command, err := uploadInvocation(dir, words)
 	if err != nil {
@@ -192,6 +201,7 @@ func (s *uploadScan) inspectWords(ctx context.Context, dir string, words []strin
 	return s.inspectShell(ctx, step.workDir, command)
 }
 
+// judgeUpload returns a refusal if admission fails, the target cannot be checked, or a pull request blocks the upload.
 func (s *uploadScan) judgeUpload(ctx context.Context, step *pushJudgement, enforceHost bool) string {
 	if step.workDir == "" {
 		return uploadUnreadable("working directory of the upload is ambiguous")
@@ -212,6 +222,7 @@ func (s *uploadScan) judgeUpload(ctx context.Context, step *pushJudgement, enfor
 	return reason
 }
 
+// uploadInvocation returns the unwrapped command and its admission metadata, or an error if wrappers exceed the scan limit.
 func uploadInvocation(dir string, words []string) (pushJudgement, []string, error) {
 	i := skipPrelude(words)
 	step := pushJudgement{workDir: dir, pushLabel: assignedAdmissionLabel(words[:i])}
@@ -239,6 +250,7 @@ func uploadInvocation(dir string, words []string) (pushJudgement, []string, erro
 	return step, nil, nil
 }
 
+// applyUploadWrapper records the effective directory and systemd scope requirements for the upload.
 func (s *pushJudgement) applyUploadWrapper(options []string) {
 	switch s.name {
 	case "systemd-run":
@@ -250,6 +262,7 @@ func (s *pushJudgement) applyUploadWrapper(options []string) {
 	}
 }
 
+// uploadWrapperDir returns the effective directory after applying the wrapper's recognized directory options in order.
 func uploadWrapperDir(dir string, args []string, names ...string) string {
 	for i := 0; i < len(args) && i < admissionMaxWords; i++ {
 		name, value, end := directoryOption(args, i)
@@ -264,10 +277,12 @@ func uploadWrapperDir(dir string, args []string, names ...string) string {
 	return dir
 }
 
+// isGitUpload reports whether a Git subcommand is push or send-pack.
 func isGitUpload(word string) bool {
 	return word == "push" || word == "send-pack"
 }
 
+// gitUploadCommand returns the normalized Git upload name and arguments, or an empty name for unrelated commands.
 func gitUploadCommand(name string, args []string) (string, []string) {
 	switch name {
 	case "git-push", "git-send-pack":
@@ -280,6 +295,7 @@ func gitUploadCommand(name string, args []string) (string, []string) {
 	}
 }
 
+// gitUploadSubcommand returns the upload name and arguments from a git invocation, resolving inline aliases.
 func gitUploadSubcommand(args []string) (string, []string) {
 	aliases := make(map[string]string)
 	for i := 0; i < len(args) && i < admissionMaxWords; i++ {
@@ -295,6 +311,7 @@ func gitUploadSubcommand(args []string) (string, []string) {
 	return "", nil
 }
 
+// readUploadAlias records an inline Git alias under its lowercase name for upload detection.
 func readUploadAlias(aliases map[string]string, value string) {
 	key, expansion, _ := strings.Cut(value, "=")
 	alias, ok := strings.CutPrefix(strings.ToLower(key), "alias.")
@@ -303,6 +320,7 @@ func readUploadAlias(aliases map[string]string, value string) {
 	}
 }
 
+// gitUploadArgs returns the upload name and arguments after expanding a direct upload alias, or an empty name for other commands.
 func gitUploadArgs(args []string, index int, alias string) (string, []string) {
 	if isGitUpload(args[index]) {
 		return "git " + args[index], args

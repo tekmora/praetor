@@ -220,6 +220,7 @@ func evaluateCommand(ctx context.Context, canonical Canonical, root string, in I
 	return judgeLiteralCommitSHAsAfter(ctx, canonical.Command, base, forgeVerdict)
 }
 
+// checkUploads returns the upload verdict for a pre-tool command without applying host admission.
 func (p *Policy) checkUploads(ctx context.Context, canonical Canonical, workDir string) Verdict {
 	check := &admissionCheck{}
 	if p != nil && p.admission != nil {
