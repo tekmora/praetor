@@ -9,6 +9,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go/parser"
+	"go/token"
 	"io"
 	"os"
 	"os/exec"
@@ -21,6 +23,7 @@ import (
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/admission"
+	"github.com/cordanaLLM/praetor/internal/hiss"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -31,6 +34,38 @@ const (
 	admitRemoteCancelMarkerWait  = 30 * time.Second
 	admitRemoteCancelAfterCancel = 8 * time.Second
 )
+
+// TestRunAdmit_FallbackBudgetAfterLongRemoteStep proves that a remote step which ran longer than
+// --wait (but within --timeout) before the executor was lost still gets a fresh local admission
+// budget, and runs locally exactly once.
+func TestRunAdmit_FallbackBudgetAfterLongRemoteStep(t *testing.T) {
+	needShell(t)
+	if runtime.GOOS != "linux" {
+		t.Skipf("local fallback needs linux, have %s", runtime.GOOS)
+	}
+	// Configure the marker before newAdmitFixture snapshots the child environment.
+	ran := filepath.Join(t.TempDir(), "remote-ran")
+	t.Setenv("ADMIT_TEST_REMOTE_RAN", ran)
+	t.Setenv(admitBuilderLimitEnv, "3")
+	f := newAdmitFixture(t)
+	f.inventory(t, "late-evict")
+	start := time.Now()
+	out, log, code := runAdmitCaptured(t, "--wait", "1s", "--timeout", "1m", "--poll", "10ms", "--fallback", "local",
+		"--min-available-gib", "0", "--min-swap-free-gib", "0", "--max-load", "0", "--", "sh", "-c", "echo planted-local")
+	elapsed := time.Since(start)
+	if _, err := os.Stat(ran); err != nil {
+		t.Fatalf("remote step never started: %v (exit %d, elapsed %s, stdout %q, log %q)", err, code, elapsed, out, log)
+	}
+	// The stub sleeps 2s before disconnecting; the loss must happen after --wait (1s) has elapsed.
+	if elapsed < 1900*time.Millisecond {
+		t.Fatalf("remote loss was not delayed past --wait: elapsed %s (exit %d, stdout %q, log %q)", elapsed, code, out, log)
+	}
+	if code != 0 || out != "planted-local\n" || strings.Count(log, "admission fallback: running on local") != 1 ||
+		!strings.Contains(log, "admission fallback: running on local after executor late-evict lost the step mid-run") {
+		t.Fatalf("fallback after a remote step longer than --wait: %d %q %q", code, out, log)
+	}
+	f.assertClean(t)
+}
 
 // needShell skips a test whose step is a POSIX shell command where no sh is on PATH (a Windows
 // runner without Git's usr/bin); the admission logic itself is covered by internal/admission.
@@ -76,11 +111,11 @@ func TestParseAdmit_Negative_Refused(t *testing.T) {
 	}
 }
 
-// Negative (planted): a heavy step asked to start under a threshold the host cannot meet is
-// held and then refused, and the command never runs. Where the host has no memory source
-// (internal/sentinel memory_other.go, macOS among them) admission admits unjudged by design, so
-// there the step runs; the branch follows the same reading admission takes, not the system name.
+// A Linux step asked to start under an impossible memory threshold waits and then refuses.
 func TestRunAdmit_Negative_UnderThresholdRefused(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("local admission requires Linux")
+	}
 	needShell(t)
 	admitStubTools(t)
 	stats, readErr := admission.HostReader(".")()
@@ -100,6 +135,9 @@ func TestRunAdmit_Negative_UnderThresholdRefused(t *testing.T) {
 
 // Boundary: the step's own exit status comes back as praetorctl's, and a passing step returns nil.
 func TestRunAdmit_Boundary_ExitStatusPassesThrough(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("local admission requires Linux")
+	}
 	needShell(t)
 	admitStubTools(t)
 	err := runAdmit([]string{"--local", "--min-available-gib", "0", "--min-swap-free-gib", "0", "--max-load", "0", "--wait", "10s", "--",
@@ -148,6 +186,28 @@ func TestRunAdmit_RemoteTieUsesLoadPerCore(t *testing.T) {
 	out, log, code := runAdmitCaptured(t, "--", "sh", "-c", `printf '%s' "$ADMIT_STUB_HOST"`)
 	if code != 0 || out != "tie-large" || !strings.Contains(log, "on tie-large") {
 		t.Fatalf("tie result: %d %q %q", code, out, log)
+	}
+	f.assertClean(t)
+}
+
+// TestRunAdmit_EmptyLocalCap reaches the remote step and validates the cap only on local fallback.
+func TestRunAdmit_EmptyLocalCap(t *testing.T) {
+	f := newAdmitFixture(t)
+	t.Setenv(admitLocalLeaseEnv, "")
+	t.Setenv(admitBuilderLimitEnv, "")
+	f.inventory(t, "best")
+	out, log, code := runAdmitCaptured(t, "--", "true")
+	if code != 0 || out != "" || !strings.Contains(log, "admitted true on best") {
+		t.Fatalf("remote selection: exit %d, stdout %q, stderr %q", code, out, log)
+	}
+	f.assertClean(t)
+	f.inventory(t, "evict")
+	out, log, code = runAdmitCaptured(t, "--fallback=local", "--", "true")
+	if code == 0 || out != "" || !strings.Contains(log, "admission fallback") {
+		t.Fatalf("remote loss: exit %d, stdout %q, stderr %q", code, out, log)
+	}
+	if runtime.GOOS == "linux" && !strings.Contains(log, admitBuilderLimitEnv) {
+		t.Fatalf("local fallback accepted the empty cap: %s", log)
 	}
 	f.assertClean(t)
 }
@@ -289,7 +349,7 @@ func runAdmitSubprocessLeaseHolder(t *testing.T) bool {
 	if name == "" {
 		return false
 	}
-	_, release, err := admission.AdmitExecutorLease(name)
+	_, release, err := admission.AdmitExecutorLease(t.Context(), name, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -406,6 +466,10 @@ func assertEvictionAndLocalFallback(t *testing.T, host string) {
 		t.Fatalf("eviction (%s) without fallback: %d %q %q", host, code, out, log)
 	}
 	out, log, code = runAdmitCaptured(t, "--fallback", "local", "--min-available-gib", "0", "--min-swap-free-gib", "0", "--max-load", "0", "--", "sh", "-c", "echo planted-local")
+	if runtime.GOOS != "linux" {
+		assertLocalPlatformRefusal(t, out, log, code)
+		return
+	}
 	if code != 0 || out != "planted-local\n" || !strings.Contains(log, "admission fallback: running on local after executor "+host+" lost the step mid-run") {
 		t.Fatalf("eviction (%s) with fallback: %d %q %q", host, code, out, log)
 	}
@@ -507,11 +571,18 @@ const admitSignalMarkerEnv = "ADMIT_TEST_SSH_READY"
 // TestRunAdmit_RemoteSignalClosesLease sends SIGTERM to the CLI after SSH starts reading.
 func TestRunAdmit_RemoteSignalClosesLease(t *testing.T) {
 	if os.Getenv(admitSignalMarkerEnv) != "" {
-		os.Args = []string{"praetorctl", "admit", "--", "true"}
-		main()
+		ctx := admission.WithLocalLeaseTempRoot(t.Context(), os.Getenv("ADMIT_FIXTURE_TEMP_ROOT"))
+		if err := dispatchCommandFrom(ctx, "admit", []string{"--", "true"}); err != nil {
+			os.Exit(commandExitCode(os.Stderr, err))
+		}
 		t.Fatal("signalled admit returned success")
 	}
-	f := newAdmitFixture(t)
+	assertRemoteSignalClosesLease(t, newAdmitFixture(t))
+}
+
+// assertRemoteSignalClosesLease runs the remote signal scenario with the supplied fixture environment.
+func assertRemoteSignalClosesLease(t *testing.T, f admitFixture) {
+	t.Helper()
 	f.inventory(t, "lease-eof")
 	marker := filepath.Join(t.TempDir(), "ssh-ready")
 	self, err := os.Executable()
@@ -541,6 +612,26 @@ func TestRunAdmit_RemoteSignalClosesLease(t *testing.T) {
 	f.assertClean(t)
 }
 
+// TestRunAdmit_CyclomaticLimit checks the entry point against the HISS-04 cap.
+func TestRunAdmit_CyclomaticLimit(t *testing.T) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "admit.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, unit := range hiss.MeasureFile(fset, file) {
+		if unit.Name == "runAdmit" {
+			count := unit.Metrics.Cyclomatic
+			t.Logf("runAdmit cyclomatic complexity = %d, limit %d", count, hiss.DefaultMaxCyclomatic)
+			if count > hiss.DefaultMaxCyclomatic {
+				t.Fail()
+			}
+			return
+		}
+	}
+	t.Fatal("runAdmit declaration missing")
+}
+
 // TestRunAdmit_ExecutorModeIsExplicit proves that remote execution requires an explicit inventory path or local flag, refusing unset configurations.
 func TestRunAdmit_ExecutorModeIsExplicit(t *testing.T) {
 	admitStubTools(t)
@@ -566,8 +657,20 @@ func TestRunAdmit_ExecutorModeIsExplicit(t *testing.T) {
 func assertNamedLocal(t *testing.T, args []string) {
 	t.Helper()
 	out, log, code := runAdmitCaptured(t, args...)
+	if runtime.GOOS != "linux" {
+		assertLocalPlatformRefusal(t, out, log, code)
+		return
+	}
 	if code != 0 || out != "planted-local\n" || !strings.Contains(log, "on local (named)") {
 		t.Fatalf("named local: %d %q %q", code, out, log)
+	}
+}
+
+// assertLocalPlatformRefusal requires the local refusal to name the unsupported host.
+func assertLocalPlatformRefusal(t *testing.T, out, log string, code int) {
+	t.Helper()
+	if code == 0 || out != "" || !strings.Contains(log, runtime.GOOS) {
+		t.Fatalf("local admission on %s: exit %d, stdout %q, stderr %q", runtime.GOOS, code, out, log)
 	}
 }
 
@@ -605,6 +708,7 @@ func newAdmitFixture(t *testing.T) admitFixture {
 		}
 	}
 	t.Setenv(admitExecutorEnv, "")
+	t.Setenv(admitLocalLeaseEnv, "")
 	root := filepath.Join(t.TempDir(), "remote 'workspace'")
 	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a directory the test writes files into needs the owner execute bit; 0o700 is least privilege
 	if err := os.Mkdir(root, 0o700); err != nil {
@@ -648,10 +752,10 @@ func admitFixtureGit(t *testing.T, dir string, args ...string) string {
 	return out
 }
 
-// admitFixtureEnvironment returns an isolated environment with host Git variables stripped and global Git configs redirected.
+// admitFixtureEnvironment drops inherited admission selectors and Git variables, and isolates Git config.
 func admitFixtureEnvironment() []string {
 	env := util.FilterEnvironment(os.Environ(), func(name string) bool {
-		return strings.HasPrefix(strings.ToUpper(name), "GIT_")
+		return name == admitLocalLeaseEnv || name == admitExecutorEnv || strings.HasPrefix(strings.ToUpper(name), "GIT_")
 	})
 	return append(env, "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
 }
@@ -669,7 +773,14 @@ func admitStubTools(t *testing.T) {
 	writeAdmitExecutable(t, bin, "nproc", "#!/bin/sh\necho 30\n")
 	t.Setenv("ADMIT_STUB_SCOPES", t.TempDir())
 	t.Setenv("ADMIT_STUB_CGROUPS", t.TempDir())
-	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	fixtureTmp := t.TempDir()
+	t.Setenv("ADMIT_FIXTURE_TEMP_ROOT", fixtureTmp)
+	runtimeDir := filepath.Join(fixtureTmp, fmt.Sprintf("praetor-admit-%d", os.Getuid()))
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- the fixture runtime directory requires owner search access
+	if err := os.Mkdir(runtimeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	ctx, err := util.WithCommandEnvironment(t.Context(), admitFixtureEnvironment())
 	if err != nil {
@@ -677,7 +788,7 @@ func admitStubTools(t *testing.T) {
 	}
 	previous := rootCtx
 	t.Cleanup(func() { rootCtx = previous })
-	rootCtx = ctx
+	rootCtx = admission.WithLocalLeaseTempRoot(ctx, fixtureTmp)
 }
 
 // writeAdmitExecutable writes an executable script into the specified directory with 0700 permissions.
@@ -776,7 +887,7 @@ case "$command" in
             headroom) available=20971520; memmax=17179869184; memcur=10737418240 ;;
             unreadable-cgroup) memmax=__UNREADABLE__ ;;
             late-start|lease-eof) available=33554432; cpumax="1200000 100000" ;;
-            evict|term-evict|bad-mem|max-mem|large-mem|missing-mem) cpumax="1200000 100000" ;;
+            evict|term-evict|late-evict|bad-mem|max-mem|large-mem|missing-mem) cpumax="1200000 100000" ;;
             *) exit 99 ;;
         esac
         stub_probe "$load" "$available" "$memmax" "$memcur" "$cpumax" "$stall"
@@ -790,6 +901,7 @@ case "$command" in
             missing-mem) memmax=__UNREADABLE__ ;;
             evict) echo 'fixture mid-run disconnect' >&2; exit 255 ;;
             term-evict) echo 'fixture wrapper sigterm' >&2; exit 143 ;;
+            late-evict) : > "${ADMIT_TEST_REMOTE_RAN:?ADMIT_TEST_REMOTE_RAN missing from fixture command environment}"; sleep 2; echo 'fixture late disconnect' >&2; exit 255 ;;
             late-start) sleep 6 ;;
             lease-eof)
                 trap 'echo "fixture SSH got TERM" >&2; exit 143' TERM
@@ -833,3 +945,192 @@ pid=$(cat "$ADMIT_STUB_SCOPES/$3")
 kill -KILL "-$pid" 2>/dev/null || :
 echo 'planted scope stopped' >&2
 `
+
+// TestRunRemoteAdmit_RemainingWaitBudget proves the remote wait gets only what the inherited-lease check left of
+// --wait: a spent budget refuses before any executor is read, and a short remainder ends a held wait long before the
+// full --wait would.
+func TestRunRemoteAdmit_RemainingWaitBudget(t *testing.T) {
+	f := newAdmitFixture(t)
+	f.inventory(t, "busy")
+	opts, err := parseAdmit([]string{"--wait", "30s", "--", "true"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spent, cancel := context.WithCancel(rootContext())
+	cancel()
+	if err := runRemoteAdmit(rootContext(), spent, opts, os.Getenv(admitExecutorsEnv)); exitCodeOf(err) != 75 || !strings.Contains(err.Error(), "--wait budget spent") {
+		t.Fatalf("spent budget: got %v, want status 75 naming the spent --wait budget", err)
+	}
+	short, cancelShort := context.WithTimeout(rootContext(), 300*time.Millisecond)
+	defer cancelShort()
+	start := time.Now()
+	err = runRemoteAdmit(rootContext(), short, opts, os.Getenv(admitExecutorsEnv))
+	if elapsed := time.Since(start); exitCodeOf(err) != 75 || elapsed > 10*time.Second {
+		t.Fatalf("remainder of 300ms: got %v after %s, want status 75 well before the 30s --wait", err, elapsed)
+	}
+	f.assertClean(t)
+}
+
+// exitCodeOf returns the admit exit status carried by err, 0 when none.
+func exitCodeOf(err error) int {
+	var status exitStatusError
+	if errors.As(err, &status) {
+		return status.code
+	}
+	return 0
+}
+
+// TestRunRemoteAdmit_SlowInventoryNoLateSuccess plants an executor list read that outlasts the --wait budget: a healthy
+// executor must not be admitted afterwards, the step must not run, and the refusal keeps status 75.
+func TestRunRemoteAdmit_SlowInventoryNoLateSuccess(t *testing.T) {
+	f := newAdmitFixture(t)
+	f.inventory(t, "best")
+	prev := readExecutorList
+	readExecutorList = func(path string) ([]admission.Executor, error) {
+		time.Sleep(400 * time.Millisecond)
+		return prev(path)
+	}
+	t.Cleanup(func() { readExecutorList = prev })
+	opts, err := parseAdmit([]string{"--wait", "30s", "--", "sh", "-c", "echo late-ran"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitCtx, cancel := context.WithTimeout(rootContext(), 300*time.Millisecond)
+	defer cancel()
+	out, captureErr := captureStdout(t, func() error {
+		return runRemoteAdmit(rootContext(), waitCtx, opts, os.Getenv(admitExecutorsEnv))
+	})
+	if exitCodeOf(captureErr) != 75 || strings.Contains(out, "late-ran") {
+		t.Fatalf("slow list read past --wait: got %v, stdout %q, want status 75 and no step", captureErr, out)
+	}
+	f.assertClean(t)
+}
+
+// staleDeadline is a context whose deadline has passed while Err still reports nil, as between the deadline and the
+// timer that marks a context done.
+type staleDeadline struct {
+	context.Context
+	at time.Time
+}
+
+// Deadline reports the planted deadline.
+func (s staleDeadline) Deadline() (time.Time, bool) { return s.at, true }
+
+// Err reports nothing yet.
+func (s staleDeadline) Err() error { return nil }
+
+// TestRemainingWait_Boundaries: a positive remainder passes; a deadline already past (before the timer fires) and a
+// context without a deadline refuse by name instead of reaching the waiter as a zero or negative budget.
+func TestRemainingWait_Boundaries(t *testing.T) {
+	live, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if got, err := remainingWait(live); err != nil || got <= 0 || got > time.Minute {
+		t.Fatalf("live budget: got (%s, %v)", got, err)
+	}
+	past := staleDeadline{Context: context.Background(), at: time.Now().Add(-time.Millisecond)}
+	if got, err := remainingWait(past); !errors.Is(err, context.DeadlineExceeded) || got != 0 {
+		t.Fatalf("deadline passed before the timer: got (%s, %v), want the spent-budget refusal", got, err)
+	}
+	if _, err := remainingWait(context.Background()); err == nil {
+		t.Fatal("a context without a deadline passed")
+	}
+}
+
+// reservationDeadline lets the reservation stub expire a wait context by canceling it.
+type reservationDeadline struct {
+	context.Context
+	expiredAt time.Time
+}
+
+// Deadline reports the planted past deadline once the stub cancels the context.
+func (r reservationDeadline) Deadline() (time.Time, bool) {
+	if errors.Is(r.Context.Err(), context.Canceled) {
+		return r.expiredAt, true
+	}
+	return r.Context.Deadline()
+}
+
+// Err reports cancellation by the reservation stub as deadline expiry.
+func (r reservationDeadline) Err() error {
+	err := r.Context.Err()
+	if errors.Is(err, context.Canceled) {
+		return context.DeadlineExceeded
+	}
+	return err
+}
+
+// TestRunAdmittedRemoteStep_BudgetSpentDuringReservation checks that expiry after reservation releases the lease
+// and refuses with status 75. A reservation error passes through with the wait budget intact. Neither case starts the step.
+func TestRunAdmittedRemoteStep_BudgetSpentDuringReservation(t *testing.T) {
+	cases := []struct {
+		name         string
+		limit        int
+		wantStatus   int
+		wantReleased bool
+		wantWaitErr  error
+	}{
+		{name: "lease acquired", wantStatus: 75, wantReleased: true, wantWaitErr: context.DeadlineExceeded},
+		{name: "reservation failed", limit: -1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAdmitFixture(t)
+			f.inventory(t, "best")
+			opts, err := parseAdmit([]string{"--wait", "30s", "--", "sh", "-c", "echo reserved-ran"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, expire := context.WithTimeout(rootContext(), opts.wait)
+			defer expire()
+			waitCtx := reservationDeadline{Context: ctx, expiredAt: time.Now()}
+			released := false
+			wantErr := context.DeadlineExceeded
+			prev := admitExecutorLease
+			admitExecutorLease = func(ctx context.Context, name string, _ int) (int, func() error, error) {
+				concurrent, release, err := prev(ctx, name, tc.limit)
+				if err != nil {
+					wantErr = err
+					return concurrent, release, err
+				}
+				expire()
+				return concurrent, func() error { released = true; return release() }, nil
+			}
+			t.Cleanup(func() { admitExecutorLease = prev })
+			out, runErr := captureStdout(t, func() error {
+				return runRemoteAdmit(rootContext(), waitCtx, opts, os.Getenv(admitExecutorsEnv))
+			})
+			if status := exitCodeOf(runErr); status != tc.wantStatus || !errors.Is(runErr, wantErr) || out != "" || released != tc.wantReleased {
+				t.Fatalf("got status %d, error %v, stdout %q, released %v; want status %d, error %v, no step, released %v",
+					status, runErr, out, released, tc.wantStatus, wantErr, tc.wantReleased)
+			}
+			if err := waitCtx.Err(); !errors.Is(err, tc.wantWaitErr) {
+				t.Fatalf("wait context ended with %v, want %v", err, tc.wantWaitErr)
+			}
+			f.assertClean(t)
+		})
+	}
+}
+
+// TestRemoteWaiter_CallerDeadlineKeepsBothCauses: a caller deadline shorter than MaxWait refuses with ErrNoExecutor
+// and keeps context.DeadlineExceeded in the chain.
+func TestRemoteWaiter_CallerDeadlineKeepsBothCauses(t *testing.T) {
+	f := newAdmitFixture(t)
+	f.inventory(t, "busy")
+	executors, err := admission.ReadExecutors(os.Getenv(admitExecutorsEnv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts, err := parseAdmit([]string{"--", "true"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waiter := admission.RemoteWaiter{Executors: executors, Policy: opts.policy, MaxWait: 30 * time.Second, Poll: 20 * time.Millisecond,
+		DefaultLoad: true, Log: io.Discard}
+	ctx, cancel := context.WithTimeout(rootContext(), 200*time.Millisecond)
+	defer cancel()
+	_, _, _, err = waiter.Wait(ctx, "caller-deadline")
+	if !errors.Is(err, admission.ErrNoExecutor) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("caller deadline: got %v, want both ErrNoExecutor and context.DeadlineExceeded", err)
+	}
+	f.assertClean(t)
+}

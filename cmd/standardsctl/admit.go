@@ -5,22 +5,27 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"math"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/admission"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // admitUsage is the usage line `admit` prints on a malformed call.
-const admitUsage = "usage: praetorctl admit [--local] [--fallback MODE] [--label L] [--memory-high 16G] [--memory-max 24G] [--memory-swap-max 4G] [--min-available-gib 12] " +
+const admitUsage = "usage: praetorctl admit [--local] [--max-local-builders N] [--fallback MODE] [--label L] [--memory-high 16G] [--memory-max 24G] [--memory-swap-max 4G] [--min-available-gib 12] " +
 	"[--min-swap-free-gib 15] [--max-load N] [--wait 6h] [--timeout 6h] -- <command> [args...]"
 
 const admitExecutorEnv = "PRAETOR_ADMIT_EXECUTOR"
 const admitExecutorsEnv = "PRAETOR_ADMIT_EXECUTORS"
+const admitBuilderLimitEnv = "PRAETOR_ADMIT_MAX_LOCAL_BUILDERS"
+const admitLocalLeaseEnv = "PRAETOR_ADMIT_LOCAL_LEASE_PID"
 
 // maxAdmitGiB bounds the memory thresholds a call may ask for, far above any workstation.
 const maxAdmitGiB = 1 << 20
@@ -35,6 +40,7 @@ type admitOptions struct {
 	argv         []string
 	local        bool
 	defaultLoad  bool
+	builderLimit string
 	fallbackMode string
 }
 
@@ -48,65 +54,148 @@ func runAdmit(args []string) error {
 		return err
 	}
 	mode := os.Getenv(admitExecutorEnv)
-	if opts.local || mode == "local" {
-		return runLocalAdmit(opts)
-	}
-	if mode != "" {
+	local := opts.local || mode == "local"
+	if !local && mode != "" {
 		return fmt.Errorf("invalid %s=%q, use local or leave it unset", admitExecutorEnv, mode)
 	}
-	return runRemoteAdmit(opts, os.Getenv(admitExecutorsEnv))
+	ctx := rootContext()
+	waitCtx, cancel := context.WithTimeout(ctx, opts.wait)
+	defer cancel()
+	nested, err := admission.InheritedLocalLease(waitCtx, os.Getenv(admitLocalLeaseEnv))
+	if err != nil {
+		if !local && waitCtx.Err() != nil {
+			return remoteWaitStatus(ctx, waitCtx, err)
+		}
+		return fmt.Errorf("admit: inspect inherited local lease: %w", err)
+	}
+	if nested || local {
+		return runLocalAdmit(ctx, waitCtx, opts, nested)
+	}
+	return runRemoteAdmit(ctx, waitCtx, opts, os.Getenv(admitExecutorsEnv))
 }
 
-// runLocalAdmit waits for local host admission and runs the step on the workstation.
-func runLocalAdmit(opts admitOptions) error {
-	ctx, cancel := commandContext(opts.wait)
-	defer cancel()
+// runLocalAdmit waits for local host admission and holds the slot until the step exits.
+func runLocalAdmit(ctx, waitCtx context.Context, opts admitOptions, nested bool) (resultErr error) {
+	if err := admission.CheckLocalPlatform(); err != nil {
+		return err
+	}
+	limit, err := parseLocalBuilderLimit(opts.builderLimit)
+	if err != nil {
+		return err
+	}
 	label := opts.label + " on local (named)"
 	waiter := admission.Waiter{Policy: opts.policy, MaxWait: opts.wait, Poll: opts.poll,
 		Read: admission.HostReader("."), Sleep: admission.SleepContext, Log: os.Stderr}
-	verdict, err := waiter.Wait(ctx, label)
+	var verdict admission.Verdict
+	if nested {
+		verdict, err = waiter.Wait(waitCtx, label)
+	} else {
+		var release func() error
+		verdict, release, err = waiter.WaitLocal(waitCtx, label, limit)
+		if release != nil {
+			defer func() { resultErr = errors.Join(resultErr, release()) }()
+		}
+	}
 	if err != nil {
 		return err
+	}
+	if err := waitCtx.Err(); err != nil {
+		return fmt.Errorf("admission %s: %w", label, err)
 	}
 	if err := logAdmitted(label, verdict); err != nil {
 		return err
 	}
-	stepCtx, stepCancel := commandContext(opts.timeout)
+	stepCtx, stepCancel := context.WithTimeout(ctx, opts.timeout)
 	defer stepCancel()
-	return childExitStatus(admission.Run(stepCtx, admission.DefaultStep(label, opts.argv, opts.limits)))
+	step := admission.DefaultStep(label, opts.argv, opts.limits)
+	return runLocalStep(stepCtx, step, nested)
 }
 
-// runRemoteAdmit loads the remote executor list, waits for an admitted host, and executes the step remotely.
-func runRemoteAdmit(opts admitOptions, path string) error {
+// runLocalStep publishes the lease owner only to its child. Nested steps retain the
+// original owner and execute directly so their processes remain in the outer scope.
+func runLocalStep(ctx context.Context, step admission.Step, nested bool) error {
+	step.InheritScope = nested
+	if !nested {
+		marked, err := util.WithCommandEnvironmentEntry(ctx, admitLocalLeaseEnv, strconv.Itoa(os.Getpid()))
+		if err != nil {
+			return err
+		}
+		ctx = marked
+	}
+	return childExitStatus(admission.Run(ctx, step))
+}
+
+// readExecutorList loads the remote executor list; tests slow it down to plant a late admission.
+var readExecutorList = admission.ReadExecutors
+
+// admitExecutorLease reserves a remote executor lease; tests delay its return past the wait budget.
+var admitExecutorLease = admission.AdmitExecutorLease
+
+// runRemoteAdmit loads the remote executor list, then waits for an admitted host and reserves its lease within what
+// is left of the --wait budget in waitCtx (the inherited-lease check and the list read may have spent part of it), and
+// executes the step remotely under ctx.
+func runRemoteAdmit(ctx, waitCtx context.Context, opts admitOptions, path string) error {
 	if path == "" {
 		return fmt.Errorf("%s must name the remote executor list, or use --local", admitExecutorsEnv)
 	}
-	executors, err := admission.ReadExecutors(path)
+	executors, err := readExecutorList(path)
 	if err != nil {
 		return fmt.Errorf("load %s=%q: %w", admitExecutorsEnv, path, err)
 	}
-	ctx := rootContext()
-	waiter := admission.RemoteWaiter{Executors: executors, Policy: opts.policy, MaxWait: opts.wait, Poll: opts.poll,
-		DefaultLoad: opts.defaultLoad, Log: os.Stderr}
-	executor, info, verdict, err := waiter.Wait(ctx, opts.label)
+	remaining, err := remainingWait(waitCtx)
 	if err != nil {
-		if errors.Is(err, admission.ErrNoExecutor) && ctx.Err() == nil {
-			return admitStatus(75, err)
-		}
-		return err
+		return remoteWaitStatus(ctx, waitCtx, err)
 	}
-	return runAdmittedRemoteStep(opts, executor, info, verdict)
+	waiter := admission.RemoteWaiter{Executors: executors, Policy: opts.policy, MaxWait: remaining, Poll: opts.poll,
+		DefaultLoad: opts.defaultLoad, Log: os.Stderr}
+	executor, info, verdict, err := waiter.Wait(waitCtx, opts.label)
+	if err != nil {
+		return remoteWaitStatus(ctx, waitCtx, err)
+	}
+	return runAdmittedRemoteStep(ctx, waitCtx, opts, executor, info, verdict)
 }
 
-// runAdmittedRemoteStep acquires an executor lease, calculates job parallelism, and executes the step on the admitted remote host.
-func runAdmittedRemoteStep(opts admitOptions, executor admission.Executor, info admission.RemoteAdmitInfo, verdict admission.Verdict) (resultErr error) {
-	concurrent, releaseLease, err := admission.AdmitExecutorLease(executor.Name)
+// remoteWaitStatus refuses with status 75 when no executor was admitted or the wait budget ran out while the run
+// itself was not cancelled; any other error passes through.
+func remoteWaitStatus(ctx, waitCtx context.Context, err error) error {
+	if ctx.Err() == nil && (errors.Is(err, admission.ErrNoExecutor) || waitCtx.Err() != nil ||
+		errors.Is(err, context.DeadlineExceeded)) {
+		return admitStatus(75, err)
+	}
+	return err
+}
+
+// remainingWait is what is left of the --wait budget in waitCtx; a spent budget refuses.
+func remainingWait(waitCtx context.Context) (time.Duration, error) {
+	if err := waitCtx.Err(); err != nil {
+		return 0, fmt.Errorf("admit: --wait budget spent before admission: %w", err)
+	}
+	deadline, ok := waitCtx.Deadline()
+	if !ok {
+		return 0, errors.New("admit: --wait budget has no deadline")
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		// The deadline can pass before the context's timer marks it done.
+		return 0, fmt.Errorf("admit: --wait budget spent before admission: %w", context.DeadlineExceeded)
+	}
+	return remaining, nil
+}
+
+// runAdmittedRemoteStep acquires an executor lease within the wait budget, calculates job parallelism, and executes the
+// step on the admitted remote host under ctx.
+func runAdmittedRemoteStep(ctx, waitCtx context.Context, opts admitOptions, executor admission.Executor, info admission.RemoteAdmitInfo, verdict admission.Verdict) (resultErr error) {
+	concurrent, releaseLease, err := admitExecutorLease(waitCtx, executor.Name, 0)
 	if err != nil {
-		return err
+		return remoteWaitStatus(ctx, waitCtx, err)
 	}
 	defer func() {
 		resultErr = errors.Join(resultErr, releaseLease())
 	}()
+	// The budget can run out while the reservation closes its roots; nothing starts after it.
+	if _, err := remainingWait(waitCtx); err != nil {
+		return remoteWaitStatus(ctx, waitCtx, err)
+	}
 	info.Concurrent = concurrent
 	info.Jobs = admission.StepParallelismJobs(info.Cores, concurrent)
 	if err := logAdmittedRemote(opts.label, executor.Name, info, verdict); err != nil {
@@ -116,13 +205,15 @@ func runAdmittedRemoteStep(opts admitOptions, executor admission.Executor, info 
 	if err != nil {
 		return err
 	}
-	code, err := admission.RunRemote(rootContext(), executor, admission.DefaultStep(opts.label, opts.argv, opts.limits), opts.timeout, info.Jobs, memoryMax)
+	code, err := admission.RunRemote(ctx, executor, admission.DefaultStep(opts.label, opts.argv, opts.limits), opts.timeout, info.Jobs, memoryMax)
 	if errors.Is(err, admission.ErrExecutorLost) && opts.fallbackMode == "local" {
 		if _, werr := fmt.Fprintf(os.Stderr, "%s admission fallback: running on local after executor %s lost the step mid-run\n",
 			time.Now().Format("15:04:05"), executor.Name); werr != nil {
 			return werr
 		}
-		return errors.Join(releaseLease(), runLocalAdmit(opts))
+		fallbackCtx, fallbackCancel := context.WithTimeout(ctx, opts.wait)
+		defer fallbackCancel()
+		return errors.Join(releaseLease(), runLocalAdmit(ctx, fallbackCtx, opts, false))
 	}
 	return admitStatus(code, err)
 }
@@ -160,6 +251,7 @@ func parseAdmit(args []string) (admitOptions, error) {
 	fs := flag.NewFlagSet("admit", flag.ContinueOnError)
 	label := fs.String("label", "", "name of the step in admission lines and its scope (default: the command's name)")
 	local := fs.Bool("local", false, "run on the workstation explicitly; otherwise use "+admitExecutorsEnv)
+	limitText := fs.String("max-local-builders", localBuilderDefault(), "maximum concurrent local builders (default from "+admitBuilderLimitEnv+")")
 	fallback := fs.String("fallback", "", "when a remote executor loses a step mid-run, run on the workstation if MODE is local")
 	high := fs.String("memory-high", "16G", "MemoryHigh of the step's scope: above it the kernel reclaims from the step")
 	limit := fs.String("memory-max", "24G", "MemoryMax of the step's scope: above it the kernel swaps the step out")
@@ -186,7 +278,7 @@ func parseAdmit(args []string) (admitOptions, error) {
 		return admitOptions{}, fmt.Errorf("--fallback %q is invalid, use local", *fallback)
 	}
 	opts := admitOptions{label: *label, policy: policy, limits: admission.Limits{MemoryHigh: *high, MemoryMax: *limit, MemorySwapMax: *swapMax},
-		wait: *wait, poll: *poll, timeout: *timeout, argv: argv, local: *local, defaultLoad: true, fallbackMode: *fallback}
+		builderLimit: *limitText, wait: *wait, poll: *poll, timeout: *timeout, argv: argv, local: *local, defaultLoad: true, fallbackMode: *fallback}
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "max-load" {
 			opts.defaultLoad = false
@@ -196,6 +288,26 @@ func parseAdmit(args []string) (admitOptions, error) {
 		opts.label = argv[0]
 	}
 	return opts, opts.validate()
+}
+
+// parseLocalBuilderLimit applies the same scan bound to the flag and its environment default.
+func parseLocalBuilderLimit(value string) (int, error) {
+	limit, err := strconv.Atoi(value)
+	if err != nil {
+		return 0, fmt.Errorf("--max-local-builders (%s) requires a positive integer: %w", admitBuilderLimitEnv, err)
+	}
+	if err := admission.CheckLocalBuilderLimit(limit); err != nil {
+		return 0, fmt.Errorf("--max-local-builders (%s) %q: %w", admitBuilderLimitEnv, value, err)
+	}
+	return limit, nil
+}
+
+// localBuilderDefault supplies the fleet cap unless the operator configured a default.
+func localBuilderDefault() string {
+	if value, exists := os.LookupEnv(admitBuilderLimitEnv); exists {
+		return value
+	}
+	return "3"
 }
 
 // admitPolicy constructs an admission policy from GiB thresholds and load average, refusing values exceeding maxAdmitGiB or negative loads.
