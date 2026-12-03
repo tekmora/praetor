@@ -201,8 +201,7 @@ const (
 	syncReportIndex = "the cap holds the listing in memory, so report the repository's tracked-file count to the Praetor maintainers"
 )
 
-// stateGitProbes lists the Git observations the binding hashes, in binding order. Order and
-// argv are part of the binding: changing either reports every existing ledger stale once.
+// stateGitProbes lists the Git observations in the order their output is hashed.
 func stateGitProbes(gitState string) []syncGitProbe {
 	head := []string{"rev-parse", "--verify", "HEAD"}
 	if gitState == "unborn" {
@@ -211,7 +210,8 @@ func stateGitProbes(gitState string) []syncGitProbe {
 	return []syncGitProbe{
 		{label: "HEAD", limit: contextopt.MaxTotalBytes, args: head},
 		{label: "index listing", limit: syncIndexBytes, listing: true, remedy: syncReportIndex,
-			args: []string{"ls-files", "-v", "--stage", "-z", "--", ".", ":(top,exclude).workingdir", gateReceiptExclude}},
+			// Git otherwise clears skip-worktree in memory when it sees the path on disk.
+			args: []string{"-c", "core.sparseCheckout=false", "ls-files", "-v", "--stage", "-z", "--", ".", ":(top,exclude).workingdir", gateReceiptExclude}},
 		{label: "status", limit: contextopt.MaxTotalBytes, listing: true, remedy: syncShrinkChanges,
 			args: []string{"status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=all", "--", ".", ":(top,exclude).workingdir", gateReceiptExclude}},
 		{label: "staged diff", limit: contextopt.MaxTotalBytes, remedy: syncShrinkChanges,
@@ -223,6 +223,7 @@ func stateGitProbes(gitState string) []syncGitProbe {
 	}
 }
 
+// stateGitBinding validates the index before hashing the worktree observations.
 func stateGitBinding(ctx context.Context, root, gitState string) ([]string, error) {
 	probes := stateGitProbes(gitState)
 	parts := make([]string, 0, len(probes))
@@ -233,7 +234,7 @@ func stateGitBinding(ctx context.Context, root, gitState string) ([]string, erro
 			return nil, err
 		}
 		if probe.label == "index listing" {
-			indexEntries, err = validateSyncIndex(output)
+			indexEntries, _, err = validateSyncIndex(ctx, root, output)
 			if err != nil {
 				return nil, err
 			}
@@ -271,51 +272,176 @@ func runSyncProbe(ctx context.Context, root string, probe syncGitProbe, indexEnt
 		probe.label, probe.limit, read, probe.remedy, indexEntries, timeout, err)
 }
 
-// validateSyncIndex returns the validated record count. It refuses more records
-// than maxSyncRecords, a malformed record, a hidden (assume-unchanged or
-// skip-worktree) entry, or a submodule.
-func validateSyncIndex(listing string) (int, error) {
+// validateSyncIndex returns the record count and how many entries are sparse-excluded.
+func validateSyncIndex(ctx context.Context, root, listing string) (int, int, error) {
 	count := listingRecords(listing)
 	if count > maxSyncRecords {
-		return 0, fmt.Errorf("state synchronization lists %d index entries, over its bound of %d records per Git listing; "+
+		return 0, 0, fmt.Errorf("state synchronization lists %d index entries, over its bound of %d records per Git listing; "+
 			"the bound guards a loop, not the repository's size, so report the count to the Praetor maintainers", count, maxSyncRecords)
 	}
+	var skipped []string
 	for row := range strings.SplitSeq(strings.TrimSuffix(listing, "\x00"), "\x00") {
 		if row == "" {
 			continue
 		}
-		if len(row) < 2 || row[1] != ' ' {
-			return 0, fmt.Errorf("state synchronization index record is malformed")
+		name, err := skippedSyncPath(row)
+		if err != nil {
+			return 0, 0, err
 		}
-		_, name, _ := strings.Cut(row, "\t")
-		if util.GitHiddenIndexReason(row[0]) != "" {
-			return 0, fmt.Errorf("state synchronization refuses assume-unchanged or skip-worktree index entry %q", name)
-		}
-		if strings.HasPrefix(row[2:], "160000 ") {
-			return 0, fmt.Errorf("state synchronization cannot verify nested submodule worktree %q", name)
+		if name != "" {
+			skipped = append(skipped, name)
 		}
 	}
-	return count, nil
+	if err := validateSparseSyncPaths(ctx, root, skipped, count); err != nil {
+		return 0, 0, err
+	}
+	return count, len(skipped), nil
+}
+
+// skippedSyncPath returns the path of a skip-worktree record that can be checked
+// against sparse rules. A lowercase tag carries assume-unchanged, including 's'.
+func skippedSyncPath(row string) (string, error) {
+	fields, name, ok := strings.Cut(row, "\t")
+	if len(fields) < 2 || fields[1] != ' ' || !ok || name == "" {
+		return "", fmt.Errorf("state synchronization index record is malformed")
+	}
+	if strings.HasPrefix(fields[2:], "160000 ") {
+		return "", fmt.Errorf("state synchronization cannot verify nested submodule worktree %q", name)
+	}
+	if row[0] == 'S' {
+		return name, nil
+	}
+	if util.GitHiddenIndexReason(row[0]) != "" {
+		return "", refuseHiddenSyncPath(name)
+	}
+	return "", nil
+}
+
+// refuseHiddenSyncPath names an index path whose edits could be hidden from Git status.
+func refuseHiddenSyncPath(name string) error {
+	return fmt.Errorf("state synchronization refuses assume-unchanged or skip-worktree index entry %q", name)
+}
+
+// validateSparseSyncPaths requires both exclusion by Git and absence from the
+// worktree. An empty set needs no sparse-checkout configuration or matcher.
+func validateSparseSyncPaths(ctx context.Context, root string, paths []string, indexEntries int) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	enabled, err := sparseSyncConfigBool(ctx, root, "core.sparseCheckout")
+	if err != nil {
+		return err
+	}
+	if !enabled {
+		return refuseHiddenSyncPath(paths[0])
+	}
+	if err := checkSparseSyncRules(ctx, root, paths, indexEntries); err != nil {
+		return err
+	}
+	for _, name := range paths {
+		_, err := lstatSyncPath(ctx, root, name)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			continue
+		case err != nil:
+			return fmt.Errorf("inspect skip-worktree index entry %q: %w", name, err)
+		default:
+			return refuseHiddenSyncPath(name)
+		}
+	}
+	return nil
+}
+
+// sparseSyncConfigBool asks Git for the current worktree's effective boolean.
+// The repository configuration defaults to false when the setting is absent.
+func sparseSyncConfigBool(ctx context.Context, root, key string) (bool, error) {
+	out, err := util.RunGitProbe(ctx, root, contextopt.MaxSourceBytes, "config", "--type=bool", "--get", "--default=false", key)
+	if err != nil {
+		return false, fmt.Errorf("git config %s: %w", key, util.CommandDiagnostic(err, out.Stderr))
+	}
+	switch strings.TrimSpace(string(out.Stdout)) {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	default:
+		return false, fmt.Errorf("git config %s did not return a boolean", key)
+	}
+}
+
+// checkSparseSyncRules checks all skip-worktree paths in one call. Git's
+// NUL-delimited answer contains only the paths included by its sparse rules.
+func checkSparseSyncRules(ctx context.Context, root string, paths []string, indexEntries int) error {
+	cone, err := sparseSyncConfigBool(ctx, root, "core.sparseCheckoutCone")
+	if err != nil {
+		return err
+	}
+	mode := "--no-cone"
+	if cone {
+		mode = "--cone"
+	}
+	prefix, err := runSyncProbe(ctx, root, syncGitProbe{
+		label: "worktree prefix", limit: contextopt.MaxSourceBytes, args: []string{"rev-parse", "--show-prefix"},
+	}, 0)
+	if err != nil {
+		return err
+	}
+	prefix = strings.TrimSuffix(prefix, "\n")
+	stdinCtx, err := sparseSyncStdin(ctx, prefix, paths)
+	if err != nil {
+		return fmt.Errorf("git sparse-checkout check-rules input: %w", err)
+	}
+	result, err := util.RunGitProbeWithin(stdinCtx, root, syncIndexBytes, scaledSyncProbeTimeout(ctx, indexEntries),
+		"sparse-checkout", "check-rules", mode, "-z")
+	if err != nil {
+		return fmt.Errorf("git sparse-checkout check-rules: %w", util.CommandDiagnostic(err, result.Stderr))
+	}
+	if len(result.Stdout) != 0 {
+		included, _, ok := strings.Cut(string(result.Stdout), "\x00")
+		if !ok {
+			return fmt.Errorf("git sparse-checkout check-rules returned an unterminated path")
+		}
+		return refuseHiddenSyncPath(strings.TrimPrefix(included, prefix))
+	}
+	return nil
+}
+
+// sparseSyncStdin translates paths relative to root into worktree-relative paths
+// for Git's matcher. The index listing already bounds the number of paths.
+func sparseSyncStdin(ctx context.Context, prefix string, paths []string) (context.Context, error) {
+	var input strings.Builder
+	for _, name := range paths {
+		if !filepath.IsLocal(name) || name == "." {
+			return nil, fmt.Errorf("skip-worktree index path %q is not local", name)
+		}
+		if len(prefix)+len(name)+1 > util.MaxCommandStdinBytes-input.Len() {
+			return nil, fmt.Errorf("path list exceeds %d bytes", util.MaxCommandStdinBytes)
+		}
+		input.WriteString(prefix)
+		input.WriteString(name)
+		input.WriteByte(0)
+	}
+	return util.WithCommandStdin(ctx, []byte(input.String()))
 }
 
 // stateGitStatus sizes the snapshot's tree walk with the same validated listing
 // and deadline as the binding. Snapshot status runs before stateGitBinding.
-func stateGitStatus(ctx context.Context, root string) (string, error) {
+func stateGitStatus(ctx context.Context, root string) (string, int, error) {
 	probes := stateGitProbes("available")
 	listing, err := runSyncProbe(ctx, root, probes[1], 0)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
-	indexEntries, err := validateSyncIndex(listing)
+	indexEntries, sparseExcluded, err := validateSyncIndex(ctx, root, listing)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	probe := probes[2]
 	// Preserve the snapshot's line-based output and receipt visibility.
 	probe.listing = false
 	probe.args = []string{"status", "--porcelain", "--untracked-files=all", "--ignore-submodules=all", "--", ".", ":(top,exclude).workingdir"}
 	output, err := runSyncProbe(ctx, root, probe, indexEntries)
-	return strings.TrimSpace(output), err
+	return strings.TrimSpace(output), sparseExcluded, err
 }
 
 // listingRecords counts the records of one NUL-terminated (-z) Git listing; a final record
@@ -367,7 +493,7 @@ func untrackedRecord(ctx context.Context, root, name string, budget int64) (stri
 	if !filepath.IsLocal(name) || name == "." {
 		return "", 0, fmt.Errorf("state synchronization untracked path %q is not local", name)
 	}
-	info, err := lstatUntracked(ctx, root, name)
+	info, err := lstatSyncPath(ctx, root, name)
 	if err != nil {
 		return "", 0, fmt.Errorf("bind untracked path %q: %w", name, err)
 	}
@@ -381,10 +507,10 @@ func untrackedRecord(ctx context.Context, root, name string, budget int64) (stri
 	return digest, size, nil
 }
 
-// lstatUntracked inspects one untracked path without following a symlink at any component
+// lstatSyncPath inspects one path without following a symlink at any component
 // below root, through the confinement contextopt reads with. git lists an untracked nested
 // repository with a trailing slash; cleaning the name inspects the directory itself.
-func lstatUntracked(ctx context.Context, root, name string) (_ fs.FileInfo, err error) {
+func lstatSyncPath(ctx context.Context, root, name string) (_ fs.FileInfo, err error) {
 	clean := filepath.Clean(filepath.FromSlash(name))
 	dir, err := contextopt.OpenDirectoryIn(ctx, root, filepath.Dir(clean))
 	if err != nil {

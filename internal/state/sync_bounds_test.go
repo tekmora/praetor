@@ -66,13 +66,13 @@ func TestStateSyncLargeIndex_3D(t *testing.T) {
 // reach the record checks; one more fails naming the count, the bound and what to do.
 func TestValidateSyncIndexRecordBound_3D(t *testing.T) {
 	row := "H 100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\tx\x00"
-	if count, err := validateSyncIndex(strings.Repeat(row, 3)); err != nil || count != 3 {
+	if count, _, err := validateSyncIndex(t.Context(), "", strings.Repeat(row, 3)); err != nil || count != 3 {
 		t.Fatalf("valid index records: count %d, error %v; want 3, nil", count, err)
 	}
 	// The short records fail the record check, which shows the count let them through.
-	_, err := validateSyncIndex(strings.Repeat("x\x00", maxSyncRecords))
+	_, _, err := validateSyncIndex(t.Context(), "", strings.Repeat("x\x00", maxSyncRecords))
 	requireErrorContains(t, err, "index record is malformed")
-	_, err = validateSyncIndex(strings.Repeat("x\x00", maxSyncRecords+1))
+	_, _, err = validateSyncIndex(t.Context(), "", strings.Repeat("x\x00", maxSyncRecords+1))
 	requireErrorContains(t, err,
 		fmt.Sprintf("lists %d index entries, over its bound of %d records", maxSyncRecords+1, maxSyncRecords),
 		"report the count")
@@ -150,15 +150,11 @@ func TestStateUntrackedMetadataBinding_3D(t *testing.T) {
 func TestStateSyncStrayUntrackedFiles_3D(t *testing.T) {
 	root := syncFixture(t)
 	nested := filepath.Join(root, "nested")
-	if err := os.Mkdir(nested, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	makeSyncFixtureDir(t, nested)
 	stateFixtureGit(t, nested, "init", "-q")
 	stateFixtureGit(t, nested, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty", "-m", "nested")
 	media := filepath.Join(root, "media")
-	if err := os.Mkdir(media, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	makeSyncFixtureDir(t, media)
 	big := filepath.Join(media, "decoded.yuv")
 	writeIntegrityFile(t, big, strings.Repeat("\x00", 2<<20))
 	if _, err := SyncState(t.Context(), root, "stray untracked files"); err != nil {

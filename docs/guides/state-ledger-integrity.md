@@ -460,9 +460,10 @@ The sync is bounded by bytes and time, not by the size of the repository:
 | Bound | Value | Reason |
 | :--- | :--- | :--- |
 | index listing | 16 MiB (`syncIndexBytes`) | the largest cap a bounded command accepts (`util.MaxCommandOutputBytes`), which `util.RefuseGitStatusFilters` also uses for its listings of the same tracked paths |
-| every other Git output | 8 MiB each (`contextopt.MaxTotalBytes`) | these grow with uncommitted changes, not with the repository |
+| sparse rules check | 16 MiB each for stdin and output | the check can include every skip-worktree path in the index |
+| status, diff and untracked-listing output | 8 MiB each (`contextopt.MaxTotalBytes`) | these grow with uncommitted changes, not with the repository |
 | HEAD and index-listing probes | 5 seconds (`util.GitProbeTimeout`) | establish the tracked-entry count before scaling tree walks |
-| tree-wide status, staged diff, unstaged diff and untracked-listing probes | 5 seconds + 1 second per complete 1,000 index entries, capped at 60 seconds | `scaledSyncProbeTimeout` gives slow hosts time proportional to the validated index; an earlier caller deadline always wins |
+| sparse rules check, tree-wide status, staged diff, unstaged diff and untracked-listing probes | 5 seconds + 1 second per complete 1,000 index entries, capped at 60 seconds | `scaledSyncProbeTimeout` gives slow hosts time proportional to the validated index; an earlier caller deadline always wins |
 | records per Git listing | 1,048,576 (`maxSyncRecords`) | the loop bound (HISS-02); an index record is at least 54 bytes, so the 16 MiB cap admits at most 310,689 and is reached first |
 | untracked content | 1 MiB per file, 8 MiB in total | beyond either, a path is bound by metadata |
 
@@ -489,9 +490,16 @@ Every state observation runs through `util.RunGitTreeProbe`
 ([`internal/util/git_status.go`](https://github.com/cordanaLLM/praetor/blob/main/internal/util/git_status.go)), the same probe the gate's
 clean-tree check uses, so the two cannot drift to different line-ending models. State inspection
 refuses a repository whose own configuration defines a clean or process filter that the filter
-attribute of a tracked path selects, through `util.RefuseGitStatusFilters`, and refuses
-assume-unchanged and skip-worktree index entries as `util.GitHiddenIndexReason` classifies them;
-the refusals are replayed in `internal/state/sync_binding_test.go`.
+attribute of a tracked path selects, through `util.RefuseGitStatusFilters`.
+
+State sync refuses assume-unchanged entries, including entries that also carry skip-worktree.
+It accepts a skip-worktree entry only when sparse checkout is enabled for the worktree, Git's
+`sparse-checkout check-rules` excludes the path, and the path is absent on disk. State sync checks
+the stored index flags before Git can clear them for paths it sees on disk. Git 2.41 or newer is
+required to check sparse rules. A failed matcher, an included path with skip-worktree, or a
+present path with skip-worktree stops the sync. Successful syncs print the number of
+sparse-excluded entries when any are accepted. The cases are covered in
+`internal/state/sync_binding_test.go`.
 
 A defined filter that no tracked path selects never runs, so it passes. Stock Git for Windows
 defines `filter.lfs` in its system gitconfig and `git lfs install` writes it into the global

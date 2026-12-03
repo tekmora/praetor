@@ -1,0 +1,2 @@
+type: fixed
+title: Allow state sync in sparse checkouts when excluded index paths are absent

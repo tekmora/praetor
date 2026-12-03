@@ -279,3 +279,118 @@ func TestStateSyncRejectsHiddenIndexFlagsAndSubmodules(t *testing.T) {
 	_, err = SyncState(t.Context(), root, "nested worktree unsupported")
 	requireErrorContains(t, err, `submodule worktree "module"`)
 }
+
+const sparseExcludedPath = "patches/0003-lane fixture.patch"
+const sparseSecondExcludedPath = "patches/0003-second.patch"
+const sparseIncludedPath = "docs/visible.txt"
+
+// sparseSyncFixture creates tracked paths that Git omits under either rules mode.
+func sparseSyncFixture(t *testing.T, cone bool) string {
+	t.Helper()
+	root := syncFixture(t)
+	makeSyncFixtureDir(t, filepath.Join(root, "patches"))
+	makeSyncFixtureDir(t, filepath.Join(root, "docs"))
+	writeIntegrityFile(t, filepath.Join(root, sparseExcludedPath), "excluded\n")
+	writeIntegrityFile(t, filepath.Join(root, sparseSecondExcludedPath), "also excluded\n")
+	writeIntegrityFile(t, filepath.Join(root, sparseIncludedPath), "included\n")
+	stateFixtureGit(t, root, "add", ".")
+	stateFixtureGit(t, root, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "sparse fixture")
+	if cone {
+		stateFixtureGit(t, root, "sparse-checkout", "set", "--cone", "--sparse-index", "docs")
+		requireSparseFixtureAbsent(t, filepath.Join(root, "patches"))
+	} else {
+		stateFixtureGit(t, root, "sparse-checkout", "set", "--no-cone", "/*", "!/patches/0003-*")
+	}
+	requireSparseFixtureAbsent(t, filepath.Join(root, sparseExcludedPath))
+	return root
+}
+
+// requireSparseFixtureAbsent ensures the fixture exercised an actual sparse checkout.
+func requireSparseFixtureAbsent(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("want %q absent, got %v", path, err)
+	}
+}
+
+// makeSyncFixtureDir creates a private fixture directory and any missing parents.
+func makeSyncFixtureDir(t *testing.T, path string) {
+	t.Helper()
+	if err := util.MkdirAllContext(t.Context(), path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestStateSyncSparseExcluded checks the count and verifies the written ledger in both modes.
+func TestStateSyncSparseExcluded(t *testing.T) {
+	for _, mode := range []string{"non-cone", "cone"} {
+		t.Run(mode, func(t *testing.T) {
+			root := sparseSyncFixture(t, mode == "cone")
+			snap, err := SyncState(t.Context(), root, "sparse checkout")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !snap.Clean || snap.SparseExcluded != 2 {
+				t.Fatalf("want a clean checkout with two sparse exclusions, got %+v", snap)
+			}
+			if err := VerifyStateSync(t.Context(), root); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// TestStateSyncSparseSubdirectory checks that root-anchored rules also work below the root.
+func TestStateSyncSparseSubdirectory(t *testing.T) {
+	root := sparseSyncFixture(t, false)
+	subdir := filepath.Join(root, "patches")
+	makeSyncFixtureDir(t, subdir)
+	status, excluded, err := stateGitStatus(t.Context(), subdir)
+	if err != nil || status != "" || excluded != 2 {
+		t.Fatalf("subdirectory status = %q, sparse exclusions = %d, error = %v", status, excluded, err)
+	}
+}
+
+// TestStateSyncSparseRejectsHiddenPaths exercises a refusal for each missing prerequisite.
+func TestStateSyncSparseRejectsHiddenPaths(t *testing.T) {
+	t.Run("excluded path present", func(t *testing.T) {
+		root := sparseSyncFixture(t, false)
+		makeSyncFixtureDir(t, filepath.Join(root, "patches"))
+		writeIntegrityFile(t, filepath.Join(root, sparseExcludedPath), "hidden edit\n")
+		_, err := SyncState(t.Context(), root, "present excluded path")
+		requireErrorContains(t, err, `index entry "`+sparseExcludedPath+`"`)
+	})
+	t.Run("included path absent", func(t *testing.T) {
+		root := sparseSyncFixture(t, false)
+		if err := os.Remove(filepath.Join(root, sparseIncludedPath)); err != nil {
+			t.Fatal(err)
+		}
+		stateFixtureGit(t, root, "update-index", "--skip-worktree", sparseIncludedPath)
+		_, err := SyncState(t.Context(), root, "included path")
+		requireErrorContains(t, err, `index entry "`+sparseIncludedPath+`"`)
+	})
+	t.Run("both flags on excluded path", func(t *testing.T) {
+		root := sparseSyncFixture(t, false)
+		stateFixtureGit(t, root, "update-index", "--assume-unchanged", sparseExcludedPath)
+		_, err := SyncState(t.Context(), root, "assume-unchanged takes precedence")
+		requireErrorContains(t, err, `index entry "`+sparseExcludedPath+`"`)
+	})
+	t.Run("worktree sparse checkout disabled", func(t *testing.T) {
+		root := sparseSyncFixture(t, false)
+		stateFixtureGit(t, root, "config", "--worktree", "core.sparseCheckout", "false")
+		_, err := SyncState(t.Context(), root, "sparse checkout disabled")
+		requireErrorContains(t, err, `index entry "`+sparseExcludedPath+`"`)
+	})
+}
+
+// TestStateSyncSparseMatcherFailure requires Git's error when the rules file is missing.
+func TestStateSyncSparseMatcherFailure(t *testing.T) {
+	root := sparseSyncFixture(t, false)
+	rules := stateFixtureGit(t, root, "rev-parse", "--path-format=absolute", "--git-path", "info/sparse-checkout")
+	if err := os.Remove(rules); err != nil {
+		t.Fatal(err)
+	}
+	_, err := SyncState(t.Context(), root, "missing sparse rules")
+	requireErrorContains(t, err, "git sparse-checkout check-rules")
+	requireErrorContains(t, err, "unable to load existing sparse-checkout patterns")
+}

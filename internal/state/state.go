@@ -37,6 +37,8 @@ type StateSnapshot struct {
 	ArchivedEntries int `json:"archived_entries,omitempty"`
 	// HistoryArchive names the working-directory file that received the rotated entries.
 	HistoryArchive string `json:"history_archive,omitempty"`
+	// SparseExcluded counts indexed paths omitted by the active sparse checkout.
+	SparseExcluded int `json:"sparse_excluded,omitempty"`
 }
 
 // SyncState captures git HEAD and updates STATE.md with a session activity entry. Once
@@ -96,6 +98,7 @@ func InspectState(ctx context.Context, rootPath string) (*StateSnapshot, error) 
 	return snap, nil
 }
 
+// populateGitSnapshot reads branch and index state before counting worktree changes.
 func populateGitSnapshot(ctx context.Context, rootPath string, snap *StateSnapshot) error {
 	present, err := util.GitWorktreePresent(ctx, rootPath)
 	if err != nil {
@@ -117,7 +120,7 @@ func populateGitSnapshot(ctx context.Context, rootPath string, snap *StateSnapsh
 	if err != nil {
 		return fmt.Errorf("read state Git HEAD: %w", err)
 	}
-	status, err := stateGitStatus(ctx, rootPath)
+	status, sparseExcluded, err := stateGitStatus(ctx, rootPath)
 	if err != nil {
 		return fmt.Errorf("read state Git status: %w", err)
 	}
@@ -126,6 +129,7 @@ func populateGitSnapshot(ctx context.Context, rootPath string, snap *StateSnapsh
 		snap.GitState = "unborn"
 	}
 	snap.Clean = status == ""
+	snap.SparseExcluded = sparseExcluded
 	if !snap.Clean {
 		snap.DirtyCount = len(strings.Split(status, "\n"))
 	}

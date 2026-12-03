@@ -332,7 +332,7 @@ func verifyStateSync(ctx context.Context, dir string, logMsg string, resolveErr 
 	return state.VerifyStateSync(ctx, dir)
 }
 
-// printStateSyncSummary prints the branch, status, bug and rotation summary of a synchronized state snapshot.
+// printStateSyncSummary prints the state snapshot and any sparse exclusions or rotation.
 func printStateSyncSummary(snap *state.StateSnapshot) {
 	statusStr := "clean"
 	if !snap.Clean {
@@ -340,6 +340,9 @@ func printStateSyncSummary(snap *state.StateSnapshot) {
 	}
 	fmt.Printf("Synchronized state for %s (%s, %s, bugs: %d, questions: %d)\n",
 		filepath.Base(snap.RepoPath), snap.Branch, statusStr, snap.OpenBugs, snap.PendingQs)
+	if snap.SparseExcluded > 0 {
+		fmt.Printf("Sparse-excluded index entries: %d\n", snap.SparseExcluded)
+	}
 	if snap.ArchivedEntries > 0 {
 		fmt.Printf("Rotated %d oldest STATE.md entries into %s/%s\n", snap.ArchivedEntries, state.WorkingDirName, snap.HistoryArchive)
 	}
