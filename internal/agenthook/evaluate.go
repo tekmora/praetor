@@ -86,6 +86,13 @@ func evaluate(ctx context.Context, dialect Dialect, row Registration, in Invocat
 func judge(ctx context.Context, row Registration, canonical Canonical, in Invocation) Verdict {
 	root, verdict, ok := resolveGovernedRoot(ctx, row, canonical, in)
 	if !ok {
+		if verdict.Outcome == Skip && row.Event == EventPreTool && canonical.Command != "" {
+			upload := in.Policy.checkUploads(ctx, canonical, in.WorkDir)
+			if upload.Outcome == Deny {
+				return upload
+			}
+			verdict.Notice = upload.Notice
+		}
 		return verdict
 	}
 	if verdict := Environment(in.Getenv); verdict.Outcome != Allow {
@@ -202,9 +209,23 @@ func evaluateCommand(ctx context.Context, canonical Canonical, root string, in I
 	if verdict.Outcome != Allow {
 		return verdict
 	}
+	if in.Policy.admission == nil {
+		verdict = in.Policy.checkUploads(ctx, canonical, in.WorkDir)
+		if verdict.Outcome != Allow {
+			return verdict
+		}
+	}
 	forgeVerdict := evaluateForgeTextRefs(ctx, canonical, root, in)
 	forgeVerdict.Notice = appendLaneNotice(verdict.Notice, forgeVerdict.Notice)
 	return judgeLiteralCommitSHAsAfter(ctx, canonical.Command, base, forgeVerdict)
+}
+
+func (p *Policy) checkUploads(ctx context.Context, canonical Canonical, workDir string) Verdict {
+	check := &admissionCheck{}
+	if p != nil && p.admission != nil {
+		check = p.admission
+	}
+	return check.judgeRefUploads(ctx, commandBase(canonical, workDir), canonical.Command, false)
 }
 
 // noInterpreterVerdict differs per event (3.3): pre-edit and stop fail closed (deny; stop's

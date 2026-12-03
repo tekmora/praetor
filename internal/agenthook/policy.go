@@ -934,7 +934,7 @@ var builtinMessages = map[string]string{"HISS": evasionMessage, "DEV-01": topolo
 //     `git worktree add` invocations fail closed with the parse reason.
 type Policy struct {
 	rules []denyRule
-	// admission is the heavy-step check of hooks.admission; nil unless it is enforced.
+	// admission checks ref uploads and any configured host admission rules.
 	admission *admissionCheck
 	// worktrees is the git worktree add location check of hooks.worktrees; nil unless it is enforced.
 	worktrees *worktreeCheck
@@ -1009,10 +1009,10 @@ func (p *Policy) commandRulesIn(ctx context.Context, command, workDir string) Ve
 	if err != nil {
 		return Verdict{Outcome: Deny, Reason: InvalidInputRefusal + err.Error()}
 	}
-	command = joinLineContinuations(command)
-	judged := withoutReadOnlyWords(command)
+	joined := joinLineContinuations(command)
+	judged := withoutReadOnlyWords(joined)
 	for _, rule := range p.rules {
-		text := command
+		text := joined
 		if rule.readOnlyExempt {
 			text = judged
 		}
@@ -1027,7 +1027,8 @@ func (p *Policy) commandRulesIn(ctx context.Context, command, workDir string) Ve
 func (p *Policy) commandFallback(ctx context.Context, command, workDir string) Verdict {
 	verdict := Verdict{Outcome: Allow}
 	if p.admission != nil {
-		if verdict = p.admission.judgeInDir(ctx, workDir, command); verdict.Outcome != Allow {
+		verdict = p.checkAdmission(ctx, workDir, command)
+		if verdict.Outcome != Allow {
 			return verdict
 		}
 	}
@@ -1037,6 +1038,13 @@ func (p *Policy) commandFallback(ctx context.Context, command, workDir string) V
 		}
 	}
 	return verdict
+}
+
+func (p *Policy) checkAdmission(ctx context.Context, dir, command string) Verdict {
+	if p.admission.enforceHost {
+		return p.admission.judgeInDir(ctx, dir, command)
+	}
+	return p.admission.judgeRefUploads(ctx, dir, command, false)
 }
 
 // containsRequiredLiteral applies the declared prefilter without interpreting literals as regexes.

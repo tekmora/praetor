@@ -40,13 +40,14 @@ type shellCodeLine struct {
 // shellCodeReader uses the shell lexer for both the compact code and source-aligned commands.
 // A comment ends at its original physical newline, even when the input joined across it.
 type shellCodeReader struct {
-	text     string
-	code     string
-	lines    []shellCodeLine
-	physical int
-	lex      shellLexer
-	words    *shellCodeWords
-	comments [][2]int
+	text              string
+	code              string
+	lines             []shellCodeLine
+	physical          int
+	lex               shellLexer
+	words             *shellCodeWords
+	comments          [][2]int
+	hereDocumentLines []int
 }
 
 // newShellCodeReader constructs a shellCodeReader by splitting script lines and resolving backslash splices up to maxLines.
@@ -90,6 +91,9 @@ func (r *shellCodeReader) read(emit func(int, string)) {
 	for r.physical < len(r.lines) && !r.lex.misread {
 		start := r.physical
 		if len(r.lex.bodies) > 0 {
+			if r.words != nil {
+				r.hereDocumentLines = append(r.hereDocumentLines, start)
+			}
 			line := r.lines[start]
 			r.lex.bodyLine(line.raw, line.spliced)
 			r.finishLine()

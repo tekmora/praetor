@@ -15,10 +15,9 @@ import (
 
 // BuildPolicy compiles the command policy for one hooks section: the built-in rules plus
 // hooks.command_policy.deny, the merge-helper rule when hooks.merge.helper is set,
-// the heavy-step check when hooks.admission.enforce is set, and
+// the ref upload check, the heavy-step check when hooks.admission.enforce is set, and
 // the git worktree add location check when hooks.worktrees.enforce is set. A
-// zero HookSettings compiles the built-in rules alone, so a caller that has not loaded any
-// settings document still fails closed rather than nil.
+// zero HookSettings keeps the built-in command rules and the ref upload check.
 func BuildPolicy(hooks config.HookSettings) (*Policy, error) {
 	policy, err := NewPolicy(hooks.CommandPolicy.Deny)
 	if err != nil {
@@ -26,6 +25,9 @@ func BuildPolicy(hooks config.HookSettings) (*Policy, error) {
 	}
 	if policy.admission, err = newAdmissionCheck(hooks.Admission); err != nil {
 		return nil, err
+	}
+	if policy.admission == nil {
+		policy.admission = &admissionCheck{}
 	}
 	if hooks.Merge.Helper != "" {
 		policy.rules = append(policy.rules, mergeHelperRule(hooks.Merge.Helper))

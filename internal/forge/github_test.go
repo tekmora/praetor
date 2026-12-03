@@ -362,6 +362,43 @@ func TestListPullRequestsByHead_GitHub_Positive(t *testing.T) {
 	}
 }
 
+func TestListPullRequestsByHead_DraftDoesNotHideReady(t *testing.T) {
+	first := fullDraftHeadPage(t)
+	assertDraftSearch(t, first, `[]`, 1, true)
+	assertDraftSearch(t, first, `[{"number":21,"state":"open","draft":false,"head":{"ref":"topic"}}]`, 21, false)
+}
+
+func fullDraftHeadPage(t *testing.T) []byte {
+	t.Helper()
+	first := make([]ghPullRaw, HeadPullRequestsPerPage)
+	for i := 0; i < len(first) && i < HeadPullRequestsPerPage; i++ {
+		first[i].Number, first[i].State = i+1, "open"
+		first[i].Head.Ref = "other"
+	}
+	first[0].Head.Ref, first[0].Draft = "topic", true
+	fullPage, err := json.Marshal(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fullPage
+}
+
+func assertDraftSearch(t *testing.T, first []byte, second string, number int, draft bool) {
+	t.Helper()
+	heads, err := collectHeadPullRequests("acme", "widgets", "topic", func(state string, page int) ([]byte, error) {
+		if state != "open" || page < 1 || page > 2 {
+			t.Fatalf("unexpected %s page %d", state, page)
+		}
+		if page == 1 {
+			return first, nil
+		}
+		return []byte(second), nil
+	})
+	if err != nil || len(heads) != 1 || heads[0].Number != number || heads[0].Draft != draft {
+		t.Fatalf("heads = %+v, %v; want #%d draft=%t", heads, err, number, draft)
+	}
+}
+
 // TestListPullRequestsByHead_Forgejo_Positive tests Forgejo head pull request listing.
 func TestListPullRequestsByHead_Forgejo_Positive(t *testing.T) {
 	fjSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
