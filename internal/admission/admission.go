@@ -107,6 +107,8 @@ func loadText(stats sentinel.HostStats) string {
 // own. Log receives one line per held reading and must be set.
 type Waiter struct {
 	Policy Policy
+	// LocalCompletion declares a push or merge completion for local queue classification.
+	LocalCompletion bool
 	// MaxWait bounds the wait (HISS-02); a step still held then is refused.
 	MaxWait time.Duration
 	// Poll is the time between readings.
