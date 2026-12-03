@@ -685,8 +685,8 @@ func interceptorRules(t *testing.T, python, script string) [][2]string {
 	return loadInterceptorModule(t, python, script).Rules
 }
 
-// The emitted interceptor carries every declared prefilter from the Go policy
-// without changing any pattern or refusal in the previous unfiltered rendering.
+// TestInterceptorPrefiltersMatchTheGoPolicy checks the prefilters and preserves
+// every pattern and refusal from the unfiltered rendering in its original order.
 func TestInterceptorPrefiltersMatchTheGoPolicy(t *testing.T) {
 	python, script := emittedInterceptor(t)
 	want := map[string][]string{}
@@ -697,8 +697,11 @@ func TestInterceptorPrefiltersMatchTheGoPolicy(t *testing.T) {
 	}
 	current := loadInterceptorModule(t, python, script)
 	previous := renderedModule(t, python, string(readFixtureDir(t, priorEvasionFixtures)["unfiltered-privilege.block_evasion.py"]))
-	if !reflect.DeepEqual(current.Rules, previous.Rules) {
-		t.Fatal("prefilter changed the rule text or refusals")
+	oldRules := slices.DeleteFunc(current.Rules, func(rule [2]string) bool {
+		return !slices.Contains(previous.Rules, rule)
+	})
+	if !slices.Equal(oldRules, previous.Rules) {
+		t.Fatal("a rule from the unfiltered rendering changed or moved")
 	}
 	if !reflect.DeepEqual(current.Prefilters, want) || len(current.Prefilters) == 0 {
 		t.Errorf("prefilters %v, want %v", current.Prefilters, want)
@@ -1254,6 +1257,8 @@ func TestEmittedInterceptorRefusesInTheEngineWords(t *testing.T) {
 	}{
 		{"evasion flag", payload("git push --no-verify"), nil, builtin.Command("git push --no-verify").Reason + "\n"},
 		{"privilege refusal bounded", payload("sudo -n true"), nil, builtin.Command("sudo -n true").Reason + "\n"},
+		{"keyring refusal", payload("timeout 15 secret-tool search --unlock a b"), nil, builtin.Command("timeout 15 secret-tool search --unlock a b").Reason + "\n"},
+		{"keyring mention", payload(`echo 'busctl introspect org.freedesktop.secrets /foo'`), nil, ""},
 		{"dev root", payload("praetorctl adopt /srv/dev"), nil, builtin.Command("praetorctl adopt /srv/dev").Reason + "\n"},
 		{"scan bound exceeded", payload(strings.Repeat("x", agenthook.MaxScanLineChars+1)), nil, agenthook.ScanBoundRefusal() + "\n"},
 		{"scan bound exactly", payload(strings.Repeat("x", agenthook.MaxScanLineChars)), nil, ""},

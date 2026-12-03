@@ -47,6 +47,11 @@ func shellProgram(name string) string {
 // whose whole-word search intentionally includes data. Launcher option arities
 // come from admissionWrappers, so the text and act policies share that knowledge.
 func privilegeCommandRule() string {
+	return launcherCommandPrefix(shellProgram, privilegeWord) + shellProgram(privilegeInvocation)
+}
+
+// launcherCommandPrefix locates a command after assignments and known launchers.
+func launcherCommandPrefix(program func(string) string, positional string) string {
 	names := make([]string, 0, len(admissionWrappers))
 	for name := range admissionWrappers {
 		names = append(names, name)
@@ -59,16 +64,15 @@ func privilegeCommandRule() string {
 		if len(spec.values) > 0 {
 			option = `(?:` + strings.Join(spec.values, `|`) + `)` + shellBlank + privilegeValue + `|` + option
 		}
-		launcher := shellProgram(name) + `(?:` + shellBlank + `(?:` + option + `))*` + shellBlank
+		launcher := program(name) + `(?:` + shellBlank + `(?:` + option + `))*` + shellBlank
 		if spec.positional > 0 {
-			launcher += privilegeWord + shellBlank
+			launcher += positional + shellBlank
 		}
 		launchers = append(launchers, launcher)
 	}
 	assignment := `[A-Za-z_][A-Za-z0-9_]*=(?:` + privilegeWord + `)?` + shellBlank
 	position := `(?:\A|[\n;&|(\x60]|\x22` + privilegeDoubleText + `(?:\$\(|\x60))`
-	return `\A` + privilegeData + position + `[ \t]*(?:` + assignment + `|` + strings.Join(launchers, `|`) + `)*` +
-		shellProgram(privilegeInvocation)
+	return `\A` + privilegeData + position + `[ \t]*(?:` + assignment + `|` + strings.Join(launchers, `|`) + `)*`
 }
 
 // privilegeFlagExcept matches an option token except the exact flags taking a

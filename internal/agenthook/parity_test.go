@@ -271,20 +271,23 @@ func TestPythonGuardCarriesTheBuiltinEvasionList(t *testing.T) {
 	}
 }
 
-// The guard's declared prefilter must match the canonical Go rule, including its
-// binding to the last evasion pattern. Runtime replay covers the actual verdicts.
+// TestPythonGuardCarriesTheRequiredLiterals pins the prefilter and its pattern binding.
 func TestPythonGuardCarriesTheRequiredLiterals(t *testing.T) {
 	data, err := os.ReadFile(pythonGuard)
 	if err != nil {
 		t.Fatal(err)
 	}
-	quoted := make([]string, 0, len(privilegeNames))
-	for _, name := range privilegeNames {
-		quoted = append(quoted, strconv.Quote(name))
-	}
-	want := "RULE_PREFILTERS = {BLOCKED_PATTERNS[-1]: (" + strings.Join(quoted, ", ") + ")}"
-	if !strings.Contains(string(data), want) || builtinEvasion[len(builtinEvasion)-1] != privilegeCommandSource {
-		t.Fatal("guard prefilter differs from the Go privilege rule")
+	for offset, source := range []string{privilegeCommandSource, keyringCommandSource} {
+		index := len(builtinEvasion) - 1 - offset
+		rule := BuiltinRules()[index]
+		quoted := make([]string, 0, len(rule.RequiredAny))
+		for _, name := range rule.RequiredAny {
+			quoted = append(quoted, strconv.Quote(name))
+		}
+		want := "BLOCKED_PATTERNS[-" + strconv.Itoa(offset+1) + "]: (" + strings.Join(quoted, ", ") + "),"
+		if !strings.Contains(string(data), want) || rule.Source != source {
+			t.Errorf("guard prefilter must contain %s for the rule at offset %d", want, offset+1)
+		}
 	}
 }
 
