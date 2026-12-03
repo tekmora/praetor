@@ -7,6 +7,7 @@
 package admission
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -17,78 +18,199 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
+// leaseIOTimeout bounds an attempt to inspect the local runtime directory and its locks.
+const leaseIOTimeout = 5 * time.Second
+
 // AdmitExecutorLease creates and locks a per-step lease file under the user's runtime directory
 // (<dir>/praetor-admit-leases/<executor>/<pid>-<random>.lock) and returns the inclusive count of
 // live steps holding a flock lease on that executor across processes, along with a release
-// closure that unlocks and removes the lease file when the step ends.
-func AdmitExecutorLease(name string) (concurrent int, release func() error, resultErr error) {
-	dir, err := executorLeaseDir(name)
-	if err != nil {
+// closure that unlocks and removes the lease file when the step ends. A positive limit
+// makes the reservation atomic with the cap decision. When full, the result is the
+// number of other live builders and a nil release. Zero requests uncapped remote accounting.
+func AdmitExecutorLease(ctx context.Context, name string, limit int) (concurrent int, release func() error, resultErr error) {
+	ctx, cancel := context.WithTimeout(ctx, leaseIOTimeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
 		return 0, nil, err
 	}
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return 0, nil, fmt.Errorf("executor %s: lease directory: %w", name, err)
-	}
-	defer func() {
-		resultErr = errors.Join(resultErr, root.Close())
-	}()
-	ownName, releaseLease, err := createExecutorLease(name, dir, root)
-	if err != nil {
+	if err := checkExecutorReservation(name, limit); err != nil {
 		return 0, nil, err
 	}
-	count, err := countExecutorLeases(name, ownName, root)
-	if err != nil {
-		return 0, nil, errors.Join(err, releaseLease())
+	if limit == 0 {
+		return admitUncappedLease(ctx, name)
 	}
-	return count, releaseLease, nil
+	// Serialize local publication and counting so simultaneous contenders cannot
+	// all count one another's tentative leases and turn away from an empty host.
+	resultErr = withLockedLeaseRoots(ctx, name, func(roots []*os.Root) error {
+		var err error
+		concurrent, release, err = reserveCappedLease(ctx, name, roots, limit)
+		return err
+	})
+	if resultErr != nil && release != nil {
+		resultErr = errors.Join(resultErr, release())
+		concurrent, release = 0, nil
+	}
+	return concurrent, release, resultErr
 }
 
-// executorLeaseDir returns the private local runtime directory path used for holding executor lease files.
-func executorLeaseDir(name string) (string, error) {
+// reserveCappedLease reclaims peers in every root before publishing a reservation in the first root while the caller
+// holds every root's directory lock. When full it returns the live count and a nil release.
+func reserveCappedLease(ctx context.Context, name string, roots []*os.Root, limit int) (int, func() error, error) {
+	if len(roots) == 0 {
+		return 0, nil, fmt.Errorf("executor %s: no lease directory", name)
+	}
+	count, err := countLeaseRoots(ctx, name, "", roots)
+	if err != nil || count >= limit {
+		return count, nil, err
+	}
+	_, release, err := createExecutorLease(ctx, name, roots[0])
+	if err != nil {
+		return 0, nil, err
+	}
+	return count + 1, release, ctx.Err()
+}
+
+// admitUncappedLease publishes a remote lease first, so peers can count it, then counts its peers without a lock.
+func admitUncappedLease(ctx context.Context, name string) (concurrent int, release func() error, resultErr error) {
+	dirs, err := executorLeaseDirs(ctx, name)
+	if err != nil {
+		return 0, nil, err
+	}
+	roots, closeRoots, err := openLeaseRoots(name, dirs)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() {
+		resultErr = errors.Join(resultErr, closeRoots())
+		if resultErr != nil && release != nil {
+			resultErr = errors.Join(resultErr, release())
+			concurrent, release = 0, nil
+		}
+	}()
+	if len(roots) == 0 {
+		return 0, nil, fmt.Errorf("executor %s: no lease directory", name)
+	}
+	ownName, release, err := createExecutorLease(ctx, name, roots[0])
+	if err != nil {
+		return 0, nil, err
+	}
+	peers, err := countLeaseRoots(ctx, name, ownName, roots)
+	if err != nil {
+		return 0, release, err
+	}
+	return peers + 1, release, ctx.Err()
+}
+
+// executorRuntimeDir selects the per-user runtime root for remote executor accounting and pinned host keys: the XDG
+// runtime directory, else a per-UID directory under the temporary directory. Local leases use localLeaseDirs.
+func executorRuntimeDir(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if xdg := os.Getenv("XDG_RUNTIME_DIR"); xdg != "" {
+		return xdg, nil
+	}
+	uid := os.Getuid()
+	base := filepath.Join(os.TempDir(), fmt.Sprintf("praetor-admit-%d", uid))
+	return base, ensurePrivateRuntimeDir(base, uid)
+}
+
+// checkExecutorReservation validates the platform, name and cap before filesystem I/O.
+func checkExecutorReservation(name string, limit int) error {
+	if name == localExecutor {
+		if err := CheckLocalPlatform(); err != nil {
+			return err
+		}
+		return CheckLocalBuilderLimit(limit)
+	}
+	if !validExecutorName(name) {
+		return fmt.Errorf("executor %s: invalid or reserved executor name", name)
+	}
+	if limit != 0 {
+		return CheckLocalBuilderLimit(limit)
+	}
+	return nil
+}
+
+// mkdirExecutorLeaseDir creates the remote lease directory and its parents. Tests can stall this call.
+var mkdirExecutorLeaseDir = os.MkdirAll
+
+// executorLeaseDir waits for directory setup within ctx. Late setup can leave an empty directory, but only the caller reserves a lease.
+func executorLeaseDir(ctx context.Context, name string) (string, error) {
 	if !validExecutorName(name) {
 		return "", fmt.Errorf("executor %s: invalid or reserved executor name", name)
 	}
-	base := os.Getenv("XDG_RUNTIME_DIR")
-	if base == "" {
-		uid := os.Getuid()
-		base = filepath.Join(os.TempDir(), fmt.Sprintf("praetor-admit-%d", uid))
-		if err := ensurePrivateRuntimeDir(base, uid); err != nil {
-			return "", fmt.Errorf("executor %s: lease directory: %w", name, err)
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("executor %s: lease directory: %w", name, err)
+	}
+	type result struct {
+		dir string
+		err error
+	}
+	ready := make(chan result, 1)
+	go func() {
+		dir, err := prepareExecutorLeaseDir(ctx, name)
+		ready <- result{dir: dir, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+	case made := <-ready:
+		if ctx.Err() == nil {
+			return made.dir, made.err
 		}
+	}
+	return "", fmt.Errorf("executor %s: lease directory: %w", name, ctx.Err())
+}
+
+// prepareExecutorLeaseDir creates the private runtime path for a validated remote executor name.
+func prepareExecutorLeaseDir(ctx context.Context, name string) (string, error) {
+	base, err := executorRuntimeDir(ctx)
+	if err != nil {
+		return "", fmt.Errorf("executor %s: lease directory: %w", name, err)
 	}
 	dir := filepath.Join(base, executorLeasesDir, name)
 	// #nosec G703 -- name matches validExecutorName (alphanumeric, no path separators) under the user's runtime directory.
 	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a lease directory needs the owner search bit; 0o700 is least privilege
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := mkdirExecutorLeaseDir(dir, 0o700); err != nil {
 		return "", fmt.Errorf("executor %s: lease directory: %w", name, err)
 	}
 	return dir, nil
 }
 
+// errForeignLeaseRoot marks a root path another user holds: it cannot contain this user's leases.
+var errForeignLeaseRoot = errors.New("held by another user")
+
+// lstatLeaseRoot reads a candidate root without following links; tests substitute the owner it reports.
+var lstatLeaseRoot = os.Lstat
+
 // ensurePrivateRuntimeDir ensures that the directory exists with 0700 permissions and is owned by the specified UID.
+// A path another user owns returns errForeignLeaseRoot.
 func ensurePrivateRuntimeDir(dir string, uid int) error {
 	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a private runtime directory needs the owner search bit; 0o700 is least privilege
 	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
-	info, err := os.Lstat(dir)
+	info, err := lstatLeaseRoot(dir)
 	if err != nil {
 		return err
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || !info.IsDir() || info.Mode().Perm() != 0o700 || int(stat.Uid) != uid {
+	if ok && int(stat.Uid) != uid {
+		return fmt.Errorf("%q is %w (uid %d)", dir, errForeignLeaseRoot, stat.Uid)
+	}
+	if !ok || !info.IsDir() || info.Mode().Perm() != 0o700 {
 		return fmt.Errorf("%q must be a 0700 directory owned by uid %d", dir, uid)
 	}
 	return nil
 }
 
 // createExecutorLease generates and locks a unique lease file, returning its name and a release function.
-func createExecutorLease(name, dir string, root *os.Root) (string, func() error, error) {
+func createExecutorLease(ctx context.Context, name string, root *os.Root) (string, func() error, error) {
 	var token [8]byte
 	if _, err := rand.Read(token[:]); err != nil {
 		return "", nil, fmt.Errorf("executor %s: lease token: %w", name, err)
@@ -102,8 +224,8 @@ func createExecutorLease(name, dir string, root *os.Root) (string, func() error,
 	if busy {
 		return "", nil, fmt.Errorf("executor %s: lease %s already held", name, ownName)
 	}
-	ownPath := filepath.Join(dir, ownName)
-	if err := os.Rename(filepath.Join(dir, tmpName), ownPath); err != nil {
+	ownPath := filepath.Join(root.Name(), ownName)
+	if err := publishExecutorLease(ctx, name, root, tmpName, ownName); err != nil {
 		return "", nil, errors.Join(fmt.Errorf("executor %s: lease directory: %w", name, err), root.Remove(tmpName), unlock())
 	}
 	var once sync.Once
@@ -121,18 +243,33 @@ func createExecutorLease(name, dir string, root *os.Root) (string, func() error,
 	return ownName, release, nil
 }
 
+// publishExecutorLease records the local holder's Linux process start tick under its
+// exclusive lock before renaming the file into view. Remote leases need only the flock.
+func publishExecutorLease(ctx context.Context, name string, root *os.Root, tmpName, ownName string) error {
+	if name == localExecutor {
+		identity, err := localProcessIdentity(ctx, os.Getpid())
+		if err != nil {
+			return err
+		}
+		if err := root.WriteFile(tmpName, []byte(identity), 0o600); err != nil {
+			return err
+		}
+	}
+	return root.Rename(tmpName, ownName)
+}
+
 const maxExecutorLeaseDirEntries = 1024
 
 // countExecutorLeases tallies the active advisory file locks currently held for the specified
 // executor, refusing admission when lock files exceed maxExecutorLeaseFiles.
-func countExecutorLeases(name, ownName string, root *os.Root) (int, error) {
+func countExecutorLeases(ctx context.Context, name, ownName string, root *os.Root) (int, error) {
 	peers, err := peerExecutorLeaseNames(name, ownName, root)
 	if err != nil {
 		return 0, err
 	}
-	concurrent := 1
+	concurrent := 0
 	for i := 0; i < len(peers) && i < maxExecutorLeaseFiles; i++ {
-		held, err := probeExecutorLease(name, root, peers[i])
+		held, err := probeExecutorLease(ctx, name, root, peers[i])
 		if err != nil {
 			return 0, err
 		}
@@ -187,7 +324,10 @@ func readExecutorLeaseEntries(name string, root *os.Root) ([]os.DirEntry, error)
 }
 
 // probeExecutorLease tests whether a lease file is actively locked, removing stale unheld lock files.
-func probeExecutorLease(name string, root *os.Root, entryName string) (bool, error) {
+func probeExecutorLease(ctx context.Context, name string, root *os.Root, entryName string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, fmt.Errorf("executor %s: lease scan: %w", name, err)
+	}
 	unlock, busy, err := util.LockPrivateFile(root, entryName, os.O_RDONLY, "executor "+name+" lease")
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil

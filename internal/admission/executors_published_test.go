@@ -6,6 +6,7 @@ package admission
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -116,7 +117,7 @@ func TestSSHArgs_PinsKnownHosts(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	line := "192.0.2.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture build-executor-host"
 	e := Executor{Name: "build-executor-0", SSHHost: "192.0.2.20", SSHPort: 2222, SSHUser: "runner", KnownHosts: line}
-	args, err := e.sshArgs("true")
+	args, err := e.sshArgs(context.Background(), "true")
 	if err != nil {
 		t.Fatalf("sshArgs: %v", err)
 	}
@@ -160,7 +161,7 @@ func TestSSHArgs_PinnedPathReadVerbatim(t *testing.T) {
 	e := Executor{Name: "build-executor-0", SSHHost: "192.0.2.20", SSHPort: 22, SSHUser: "runner",
 		KnownHosts: "192.0.2.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture"}
 	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), "with space"))
-	args, err := e.sshArgs("true")
+	args, err := e.sshArgs(context.Background(), "true")
 	if err != nil || !slices.ContainsFunc(args, func(a string) bool {
 		return strings.HasPrefix(a, `-oUserKnownHostsFile="`) && strings.HasSuffix(a, `"`)
 	}) {
@@ -168,13 +169,13 @@ func TestSSHArgs_PinnedPathReadVerbatim(t *testing.T) {
 	}
 	percent := filepath.Join(t.TempDir(), "praetor-%h")
 	t.Setenv("XDG_RUNTIME_DIR", percent)
-	args, err = e.sshArgs("true")
+	args, err = e.sshArgs(context.Background(), "true")
 	if err != nil || !slices.Contains(args, "-oUserKnownHostsFile="+sshConfigValue(pinnedFileArg(args))) ||
 		!strings.Contains(pinnedFileArg(args), "praetor-%h") {
 		t.Fatalf("a %% in the runtime path must reach ssh doubled, so ssh reads it verbatim: %v %v", args, err)
 	}
 	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), `two\\back"slash`))
-	args, err = e.sshArgs("true")
+	args, err = e.sshArgs(context.Background(), "true")
 	if err != nil {
 		t.Fatalf("a backslash and a double quote in the runtime path are escaped, not refused: %v", err)
 	}
@@ -209,7 +210,7 @@ func TestSSHArgs_PinnedPathRefusals(t *testing.T) {
 		KnownHosts: "192.0.2.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture"}
 	for _, tc := range []struct{ dir, want string }{{"${HOME}", "environment variable"}} {
 		t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), tc.dir))
-		if _, err := e.sshArgs("true"); err == nil || !strings.Contains(err.Error(), tc.want) {
+		if _, err := e.sshArgs(context.Background(), "true"); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("runtime path holding %q must be refused with %q, got %v", tc.dir, tc.want, err)
 		}
 	}
@@ -241,7 +242,7 @@ func pinnedFileArg(args []string) string {
 // files and the default port.
 func TestSSHArgs_LegacyExecutorPinsNothing(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-	plain, err := Executor{Name: "old-0", SSHHost: "192.0.2.30", SSHUser: "runner"}.sshArgs("true")
+	plain, err := Executor{Name: "old-0", SSHHost: "192.0.2.30", SSHUser: "runner"}.sshArgs(context.Background(), "true")
 	if err != nil || slices.ContainsFunc(plain, func(a string) bool {
 		return strings.Contains(a, "KnownHostsFile") || strings.Contains(a, "VerifyHostKeyDNS") || a == "-p"
 	}) {
@@ -271,7 +272,7 @@ func TestSSHArgs_PinOverridesDNSKeys(t *testing.T) {
 		e    Executor
 		want string
 	}{{"pinned", pinned, "verifyhostkeydns false"}, {"unpinned", unpinned, "verifyhostkeydns true"}} {
-		args, err := tc.e.sshArgs("true")
+		args, err := tc.e.sshArgs(context.Background(), "true")
 		if err != nil {
 			t.Fatalf("%s sshArgs: %v", tc.name, err)
 		}
@@ -297,4 +298,72 @@ func sshResolvedOption(t *testing.T, sshPath, config string, args []string, opti
 		}
 	}
 	return ""
+}
+
+// TestPinnedKnownHosts_CancelledContext proves a cancelled caller context stops the pin before any file is written.
+func TestPinnedKnownHosts_CancelledContext(t *testing.T) {
+	skipWithoutUnixRuntime(t)
+	runtimeDir := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	line := "192.0.2.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture build-executor-host"
+	e := Executor{Name: "build-executor-0", SSHHost: "192.0.2.20", SSHUser: "runner", KnownHosts: line}
+	if file, err := e.pinnedKnownHosts(ctx); !errors.Is(err, context.Canceled) || file != "" {
+		t.Fatalf("cancelled pin: got (%q, %v), want context.Canceled", file, err)
+	}
+	if entries, err := os.ReadDir(runtimeDir); err != nil || len(entries) != 0 {
+		t.Fatalf("cancelled pin wrote %v (%v)", entries, err)
+	}
+}
+
+// TestPinnedKnownHosts_InvalidNameRefused proves a name outside validExecutorName cannot steer the pinned file out of
+// the runtime directory, even through the package-internal caller.
+func TestPinnedKnownHosts_InvalidNameRefused(t *testing.T) {
+	skipWithoutUnixRuntime(t)
+	runtimeDir := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+	line := "192.0.2.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture build-executor-host"
+	for _, name := range []string{"../escape", "local", ""} {
+		e := Executor{Name: name, SSHHost: "192.0.2.20", SSHUser: "runner", KnownHosts: line}
+		if file, err := e.pinnedKnownHosts(context.Background()); err == nil || file != "" {
+			t.Fatalf("name %q: got (%q, %v), want a refusal", name, file, err)
+		}
+	}
+	if entries, err := os.ReadDir(runtimeDir); err != nil || len(entries) != 0 {
+		t.Fatalf("refused names wrote %v (%v)", entries, err)
+	}
+}
+
+// errAfter reports nil from Err for its first calls, then context.Canceled: a caller cancelled while the pin's
+// directory lookup ran.
+type errAfter struct {
+	context.Context
+	calls, nilCalls int
+}
+
+// Err reports cancellation once nilCalls calls have passed.
+func (c *errAfter) Err() error {
+	c.calls++
+	if c.calls > c.nilCalls {
+		return context.Canceled
+	}
+	return nil
+}
+
+// TestPinnedKnownHosts_CancelledDuringLookup proves cancellation that arrives while the runtime directory is looked
+// up still stops the write: the pin file stays absent.
+func TestPinnedKnownHosts_CancelledDuringLookup(t *testing.T) {
+	skipWithoutUnixRuntime(t)
+	runtimeDir := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+	line := "192.0.2.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture build-executor-host"
+	e := Executor{Name: "build-executor-0", SSHHost: "192.0.2.20", SSHUser: "runner", KnownHosts: line}
+	ctx := &errAfter{Context: context.Background(), nilCalls: 1}
+	if file, err := e.pinnedKnownHosts(ctx); !errors.Is(err, context.Canceled) || file != "" {
+		t.Fatalf("cancelled during lookup: got (%q, %v), want context.Canceled", file, err)
+	}
+	if _, err := os.Stat(filepath.Join(runtimeDir, executorLeasesDir, "build-executor-0", "known_hosts")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("pin file written after cancellation: %v", err)
+	}
 }

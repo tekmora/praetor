@@ -149,7 +149,7 @@ func runRemoteSnapshot(ctx context.Context, executor Executor, step Step, snapsh
 	}()
 	command := remoteCommand(executor, step, snapshot, timeout, jobs, memoryMaxBytes)
 	stepErr := &remoteStepStderr{inner: step.Stderr}
-	args, err := executor.sshArgs(command)
+	args, err := executor.sshArgs(ctx, command)
 	if err != nil {
 		return 0, errors.Join(err, input.Close(), closeLease(lease), <-transfer)
 	}

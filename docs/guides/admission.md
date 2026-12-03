@@ -20,7 +20,7 @@ praetorctl admit --local --label verify-all -- make verify-all
 ```
 
 Everything after `--` is the step. `PRAETOR_ADMIT_EXECUTORS` points to the remote inventory.
-Use `--local` or `PRAETOR_ADMIT_EXECUTOR=local` to select the workstation. While the workstation
+Use `--local` or `PRAETOR_ADMIT_EXECUTOR=local` to select a Linux workstation. While the workstation
 is under a threshold, the command prints one
 line per reading and keeps waiting:
 
@@ -37,6 +37,49 @@ ends:
 
 An agent runs `praetorctl admit` as a background command. Its client then reports the step's end,
 and the admission line in the output shows when the step started.
+
+Local admission allows three concurrent builders by default. Set
+`PRAETOR_ADMIT_MAX_LOCAL_BUILDERS` to change the default or pass `--max-local-builders N`
+for one invocation. Both accept integers from 1 through 256. Every invocation by the same
+Linux user counts the same slots, including shells and services with different
+`XDG_RUNTIME_DIR` or `TMPDIR` settings. Leases live in
+`/tmp/praetor-admit-<uid>/praetor-admit-leases/local`, which outlives a logout. When another
+user holds that path, new leases go to `/run/user/<uid>/praetor-admit/praetor-admit-leases/local`
+instead, as long as `/run/user/<uid>` is a private (0700) directory of the user; other users
+cannot create a directory there. Admission locks both directories in one fixed order, checks
+under the locks that neither appeared, vanished or was replaced since it looked (and looks
+again, a few times at most, if one did), and counts live leases in both, so a lease still
+counts when the root it was created in stops being the first choice. With neither directory
+usable, admission refuses and names the path another user holds; providing `/run/user/<uid>`
+(for example with `loginctl enable-linger`) restores it. A directory of the user's own with a
+wrong mode, and any entry at `/run/user/<uid>` that is not the user's own 0700 directory or
+cannot be read, is refused rather than skipped, since it may hold live leases.
+When all slots are occupied, the caller polls until a lease is released or `--wait`
+expires. The refusal names the occupancy, for example `admit: local builders 3 of 3 busy`.
+Waiters are not queued: each one polls, so a newcomer can take a slot an earlier waiter
+was waiting for, and every waiter is bounded by its own `--wait`.
+
+Known limits of the local cap, each tracked for a follow-up change:
+
+- **Lease store.** The count can split in two cases. Leases held in the
+  `/run/user/<uid>` directory are lost when that directory is removed (the user's last
+  session ends without lingering) while another user still holds the `/tmp` path. A
+  service started with a private `/tmp` (systemd `PrivateTmp=`) counts its own leases
+  apart from login shells.
+- **Host and list reading.** The memory, swap and load reading and the read of the remote
+  executor list are not bound by `--wait`, so a stalled filesystem can delay admission
+  past it.
+- **Lease lifetime.** A lease ends with the `praetorctl admit` process. If that process
+  dies while a step's grandchild keeps running outside a scope, the slot is free again
+  while the grandchild still builds.
+
+A nested `praetorctl admit` inside a local step rechecks host headroom and runs in the
+outer step’s scope using its slot. The child environment carries the lease holder’s PID in
+`PRAETOR_ADMIT_LOCAL_LEASE_PID`. Admission verifies that an ancestor with that PID holds
+a live local lease and that the start tick recorded in the lease matches the ancestor’s
+start tick in `/proc/<pid>/stat`. The directory lock keeps this check and stale-file reclamation mutually
+exclusive. When a holder exits, Linux releases its flock and the next reservation can
+reclaim the file.
 
 ## Remote executor inventory
 
@@ -294,23 +337,20 @@ systemd-run --user --scope --quiet --collect --expand-environment=no \
 ```
 
 `--expand-environment=no` keeps systemd from rewriting `$` in the command's arguments. Before each
-step the command checks that scopes work by starting an empty one. Where that fails (no user
-manager, a container, macOS, Windows), the step runs without a scope, and a line names the reason:
+outer local step on Linux the command checks that scopes work by starting an empty one. If the
+Linux user manager is unavailable, the step retains its builder lease and logs why it runs unscoped.
 
 ```text
 admission verify-all: runs unscoped, <reason>
 ```
 
-The host readings follow what each platform reports:
+Local admission requires Linux. On macOS and Windows, explicit local selection and a
+remote-to-local fallback return an error naming the platform before polling the host or
+running a step. On macOS, select a remote Linux executor through the inventory. Windows
+also lacks the Unix advisory locks required for remote executor leasing.
 
-| Platform | Memory | Swap | Load |
-| :--- | :--- | :--- | :--- |
-| Linux | `/proc/meminfo` `MemAvailable` | `/proc/meminfo` `SwapFree` | `/proc/loadavg` |
-| Windows | `GlobalMemoryStatusEx` available physical memory | not measured | not measured |
-| macOS | not measured | not measured | not measured |
-
-A figure that is not measured is not judged, and the admission line says so. When memory itself is
-not measured, the step is admitted with `admitted unjudged`.
+On Linux, admission reads `MemAvailable` and `SwapFree` from `/proc/meminfo` and load
+from `/proc/loadavg`.
 
 ## Evidence
 

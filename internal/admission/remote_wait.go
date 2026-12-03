@@ -53,6 +53,10 @@ func (w RemoteWaiter) Wait(ctx context.Context, label string) (Executor, RemoteA
 		selected, info, verdict, skipped := w.choose(probeExecutors(waitCtx, w.Executors))
 		last = strings.Join(skipped, "; ")
 		if err := ctx.Err(); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				// The caller's wait budget ran out: the same refusal as this waiter's own MaxWait, with the reasons.
+				return Executor{}, RemoteAdmitInfo{}, Verdict{}, noExecutorError(ctx, label, last)
+			}
 			return Executor{}, RemoteAdmitInfo{}, Verdict{}, fmt.Errorf("admission %s: %w", label, err)
 		}
 		if verdict.Admit {
@@ -65,7 +69,20 @@ func (w RemoteWaiter) Wait(ctx context.Context, label string) (Executor, RemoteA
 			break
 		}
 	}
-	return Executor{}, RemoteAdmitInfo{}, Verdict{}, fmt.Errorf("admission %s: %w: %s", label, ErrNoExecutor, last)
+	return Executor{}, RemoteAdmitInfo{}, Verdict{}, noExecutorError(ctx, label, last)
+}
+
+// noExecutorError refuses with ErrNoExecutor and the skip reasons, keeping the caller's context error as a second cause
+// when the caller's budget ran out.
+func noExecutorError(ctx context.Context, label, last string) error {
+	err := ctx.Err()
+	if deadline, ok := ctx.Deadline(); err == nil && ok && !time.Now().Before(deadline) {
+		err = context.DeadlineExceeded // passed before the context's timer marked it done
+	}
+	if err != nil {
+		return fmt.Errorf("admission %s: %w: %s: %w", label, ErrNoExecutor, last, err)
+	}
+	return fmt.Errorf("admission %s: %w: %s", label, ErrNoExecutor, last)
 }
 
 // RemoteAdmitInfo names how many cores and jobs the admitted step will use on the executor.
@@ -202,7 +219,7 @@ func probeExecutor(ctx context.Context, e Executor) executorReading {
 	if err := e.validate(); err != nil {
 		return executorReading{err: err}
 	}
-	args, err := e.sshArgs(remoteProbeCommand())
+	args, err := e.sshArgs(ctx, remoteProbeCommand())
 	if err != nil {
 		return executorReading{err: err}
 	}
@@ -249,8 +266,8 @@ func readingFromSections(e Executor, sections [][]byte) executorReading {
 // port, and its pinned known_hosts line in place of the user's known_hosts files when one is declared. A pinned
 // executor also turns off VerifyHostKeyDNS, so a DNSSEC-validated SSHFP record cannot stand in for the pin when the
 // user's ssh_config enables it; an unpinned executor keeps the user's settings.
-func (e Executor) sshArgs(command string) ([]string, error) {
-	pinned, err := e.pinnedKnownHosts()
+func (e Executor) sshArgs(ctx context.Context, command string) ([]string, error) {
+	pinned, err := e.pinnedKnownHosts(ctx)
 	if err != nil {
 		return nil, err
 	}
