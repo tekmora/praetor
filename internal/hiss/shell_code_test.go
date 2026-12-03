@@ -31,6 +31,29 @@ func TestShellSimpleCommands_MaxCommandLimit(t *testing.T) {
 	}
 }
 
+func TestShellSimpleCommands_PipelineStages(t *testing.T) {
+	const script = "first | middle |&\nlast; separate\n"
+	want := []struct {
+		name                 string
+		pipeline, pipeToNext bool
+	}{
+		{"first", true, true},
+		{"middle", true, true},
+		{"last", true, false},
+		{"separate", false, false},
+	}
+	commands, overflow, ok := ShellSimpleCommands(script, 2, len(want))
+	if !ok || overflow || len(commands) != len(want) {
+		t.Fatalf("commands = %+v, overflow = %v, ok = %v", commands, overflow, ok)
+	}
+	for i, command := range commands {
+		expected := want[i]
+		if command.Words[0].Value != expected.name || command.Pipeline != expected.pipeline || command.PipeToNext != expected.pipeToNext {
+			t.Errorf("stage %d = %q (Pipeline=%v, PipeToNext=%v), want %+v", i, command.Words[0].Value, command.Pipeline, command.PipeToNext, expected)
+		}
+	}
+}
+
 // Positive: code stays, quoted text and comments are blanked, a here-document body comes back
 // as empty lines, and a backquoted substitution is written as $(...).
 func TestShellCode_Positive_BlanksQuotesCommentsAndBodies(t *testing.T) {

@@ -31,16 +31,18 @@ type ShellCodeCommand struct {
 
 // ShellSimpleCommand retains unwrapped argv, the preceding operator and input redirection.
 // Line is one-based. Nested marks a command in a shell substitution.
-// Pipeline marks either side of a pipe. Subshell identifies the outermost
-// parenthesized subshell and is zero for commands outside one.
+// Pipeline marks either side of a pipe. PipeToNext marks stages followed by a
+// pipe. Subshell identifies the outermost parenthesized subshell and is zero
+// for commands outside one.
 type ShellSimpleCommand struct {
-	Words    []ShellCodeWord
-	Before   string
-	Line     int
-	Input    bool
-	Nested   bool
-	Pipeline bool
-	Subshell int
+	Words      []ShellCodeWord
+	Before     string
+	Line       int
+	Input      bool
+	Nested     bool
+	Pipeline   bool
+	PipeToNext bool
+	Subshell   int
 }
 
 // ShellSimpleCommands extracts argv without expansions or redirections, and reports when
@@ -291,7 +293,9 @@ func (w *shellCodeWords) rootOperator(operator string) string {
 		}
 	case "|", "|&":
 		if w.rootLast > 0 {
-			w.simple[w.rootLast-1].Pipeline = true
+			command := &w.simple[w.rootLast-1]
+			command.Pipeline = true
+			command.PipeToNext = true
 		}
 	}
 	return operator

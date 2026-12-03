@@ -434,12 +434,14 @@ func (d *admissionScriptDirectory) observeDirectory(ctx context.Context, seg his
 	if len(args) == 0 {
 		return
 	}
-	if seg.Pipeline || inv.admitted || !slices.Contains(admissionDirectoryBuiltins, args[0].Value) || !inv.shellBuiltin() {
+	if seg.PipeToNext || inv.admitted || !slices.Contains(admissionDirectoryBuiltins, args[0].Value) || !inv.shellBuiltin() {
 		d.andHasCommand = true
 		return
 	}
 	d.change = args[0].Value
 	d.conditional = d.conditional || d.andHasCommand
+	// Some shells run the last pipeline stage in the current shell.
+	d.complex = d.complex || seg.Pipeline
 	if !d.complex {
 		d.current, d.err = followAdmissionDirectory(ctx, d.current, cdpath, args)
 	}

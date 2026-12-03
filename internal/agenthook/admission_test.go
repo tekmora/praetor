@@ -302,6 +302,11 @@ func TestAdmission_ScriptDirectory(t *testing.T) {
 	t.Run("isolated", func(t *testing.T) {
 		assertAdmissionCommandsAllowed(t, policy, repo, "(cd sub); bash run.sh", "cd sub | true; bash run.sh")
 	})
+	t.Run("pipeline-tail", func(t *testing.T) {
+		for _, cmd := range []string{"true | cd sub; bash run.sh", "printf x | cd sub && bash ./run.sh"} {
+			requireDeniedContaining(t, cmd, policy.CommandIn(t.Context(), cmd, repo), "cd directory change", "shell control flow is ambiguous")
+		}
+	})
 	t.Run("light", func(t *testing.T) {
 		writeAdmissionScript(t, sub, "run.sh", "echo ok\n", 0o600)
 		for _, cmd := range []string{"bash run.sh", "cd sub && bash run.sh", "cd 'sub'\nbash run.sh", "cd sub && cd .. && bash run.sh"} {
@@ -486,14 +491,14 @@ func TestAdmission_ScriptReviewPipelineDirectory(t *testing.T) {
 	writeAdmissionScript(t, repo, "parent.sh", "echo parent\n", 0o600)
 	writeAdmissionScript(t, repo, "tmp/light.sh", "echo nested\n", 0o600)
 	assertAdmissionCommandsAllowed(t, policy, repo,
-		"unset CDPATH; printf x | cat; cd tmp && bash ./light.sh",
-		"unset CDPATH; printf x |\ncat; cd tmp && bash ./light.sh",
-		"unset CDPATH; cd tmp | cat; bash ./parent.sh",
-		"unset CDPATH; printf x | cd tmp; bash ./parent.sh",
+		"printf x | cat; cd tmp && bash ./light.sh",
+		"printf x |\ncat; cd tmp && bash ./light.sh",
+		"cd tmp | cat; bash ./parent.sh",
 		`( cd "$UNKNOWN"; true ); bash ./parent.sh`,
 		`printf '%s' "$(cd "$UNKNOWN")"; bash ./parent.sh`,
 	)
 	for _, cmd := range []string{
+		"printf x | cd tmp; bash ./parent.sh",
 		`printf x | cat; cd "$UNKNOWN" && bash ./parent.sh`,
 		`cd "$UNKNOWN"; printf x | cat; bash ./parent.sh`,
 		`( cd "$UNKNOWN"; bash ./parent.sh )`,
@@ -620,10 +625,6 @@ func TestAdmission_ScriptReviewCache(t *testing.T) {
 
 // TestAdmission_ScriptReviewBodyDirectory checks an admitted push against the script's repository.
 func TestAdmission_ScriptReviewBodyDirectory(t *testing.T) {
-	t.Setenv("CDPATH", "")
-	if err := os.Unsetenv("CDPATH"); err != nil {
-		t.Fatal(err)
-	}
 	policy, repo := scriptAdmissionFixture(t)
 	sub := filepath.Join(repo, "tmp")
 	leaseGit(t, repo, "remote", "add", "origin", "https://github.com/acme/caller.git")
@@ -635,8 +636,8 @@ func TestAdmission_ScriptReviewBodyDirectory(t *testing.T) {
 		}
 		return nil, nil
 	})
+	const push = "praetorctl admit -- git push origin fixture:fixture\n"
 	t.Run("C10", func(t *testing.T) {
-		const push = "praetorctl admit -- git push origin fixture:fixture\n"
 		for _, change := range []string{"cd tmp\n", "pushd 'tmp' && "} {
 			writeAdmissionScript(t, repo, "run.sh", change+push, 0o600)
 			requireDeniedContaining(t, change, policy.CommandIn(t.Context(), "bash run.sh", repo), "#23", "CLOSED")
@@ -645,6 +646,12 @@ func TestAdmission_ScriptReviewBodyDirectory(t *testing.T) {
 		requireDeniedContaining(t, "dynamic cd", policy.CommandIn(t.Context(), "bash run.sh", repo), "cd", "directory")
 		writeAdmissionScript(t, repo, "run.sh", "cd tmp\n"+strings.ReplaceAll(push, ":fixture", ":new"), 0o600)
 		assertAdmissionCommandsAllowed(t, policy, repo, "bash run.sh")
+	})
+	t.Run("pipeline-tail", func(t *testing.T) {
+		writeAdmissionScript(t, repo, "run.sh", "true | cd tmp\n"+push, 0o600)
+		requireDeniedContaining(t, "zsh", policy.CommandIn(t.Context(), "zsh run.sh", repo), "run.sh:2", "cd directory change")
+		writeAdmissionScript(t, repo, "run.sh", "shopt -s lastpipe\ntrue | cd tmp\n"+push, 0o600)
+		requireDeniedContaining(t, "bash lastpipe", policy.CommandIn(t.Context(), "bash run.sh", repo), "run.sh:3", "cd directory change")
 	})
 }
 
