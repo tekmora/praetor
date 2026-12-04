@@ -68,6 +68,19 @@ func TestLocalQueueRejectsMalformedCompletionDefault(t *testing.T) {
 	}
 }
 
+// TestLocalQueueNestedIgnoresMalformedCompletionDefault runs a nested step on its inherited lease.
+func TestLocalQueueNestedIgnoresMalformedCompletionDefault(t *testing.T) {
+	localBuilderFixture(t, "1")
+	t.Setenv(admitCompletionEnv, "false")
+	inner := localBuilderArgs("2s", "sh", "-c", "echo nested-ran")
+	command := localBuilderCLI(t, inner[1:])
+	outer := append([]string{"sh", "-ec", `PRAETOR_ADMIT_COMPLETION=invalid "$@"`, "nested"}, command...)
+	out, log, code := runAdmitCaptured(t, localBuilderArgs("2s", outer...)...)
+	if code != 0 || !strings.Contains(out, "nested-ran\n") || strings.Count(log, "planted scope limits") != 1 {
+		t.Fatalf("nested step: exit %d, stdout %q, stderr %q", code, out, log)
+	}
+}
+
 // TestRemoteAdmitIgnoresMalformedCompletionDefault runs a remote step with an invalid local default.
 func TestRemoteAdmitIgnoresMalformedCompletionDefault(t *testing.T) {
 	f := newAdmitFixture(t)

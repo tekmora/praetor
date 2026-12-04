@@ -50,6 +50,8 @@ type pendingLocalWaiter struct {
 	Label     string             `json:"label"`
 	Directory string             `json:"directory"`
 	Schedule  *localWaitSchedule `json:"schedule,omitempty"`
+
+	invalidSchedule bool
 }
 
 // localWaitSchedule records monotonic order and expiry plus the waiter's own admission policy.
@@ -284,7 +286,7 @@ func collectLocalWaiters(ctx context.Context, root *os.Root, queue map[string]pe
 	return nil
 }
 
-// readLocalWaiter distinguishes a stale process from an unreadable or malformed live record.
+// readLocalWaiter discards foreign-boot records before looking up their owners.
 func readLocalWaiter(ctx context.Context, ticket localQueueTicket, bootID string, now time.Duration) (pendingLocalWaiter, bool, error) {
 	record, err := loadLocalWaiterRecord(ctx, ticket)
 	if errors.Is(err, os.ErrNotExist) {
@@ -293,28 +295,31 @@ func readLocalWaiter(ctx context.Context, ticket localQueueTicket, bootID string
 	if err != nil {
 		return record, false, err
 	}
-	if record.Schedule != nil && record.Schedule.BootID == "" {
-		// Pre-boot-ID records have no comparable clock.
-		record.Schedule = nil
-	}
-	expired, err := record.Schedule.expired(bootID, now)
-	if err != nil {
-		return record, false, err
-	}
-	if expired {
+	if schedule := record.Schedule; schedule != nil && schedule.BootID != "" && schedule.BootID != bootID {
 		return record, false, ticket.remove(ctx)
 	}
-	return readLiveWaiter(ctx, ticket, record)
+	return readLiveWaiter(ctx, ticket, record, now)
 }
 
-// readLiveWaiter verifies the process before trusting display fields from its record.
-func readLiveWaiter(ctx context.Context, ticket localQueueTicket, record pendingLocalWaiter) (pendingLocalWaiter, bool, error) {
+// readLiveWaiter reaps dead or reused owners before checking the schedule and display fields.
+func readLiveWaiter(ctx context.Context, ticket localQueueTicket, record pendingLocalWaiter, now time.Duration) (pendingLocalWaiter, bool, error) {
 	identity, err := localProcessIdentity(ctx, record.PID)
 	if processGone(err) || (err == nil && identity != record.Identity) {
 		return record, false, ticket.remove(ctx)
 	}
 	if err != nil {
 		return record, false, err
+	}
+	switch schedule := record.Schedule; {
+	case schedule == nil:
+	case schedule.BootID == "":
+		// Pre-boot-ID records have no comparable clock.
+		record.Schedule = nil
+	case !schedule.validAt(now):
+		record.Schedule = nil
+		record.invalidSchedule = true
+	case schedule.Until <= now:
+		return record, false, ticket.remove(ctx)
 	}
 	if !record.validDetails() {
 		return record, false, errors.New("malformed record fields")
@@ -357,41 +362,39 @@ func (record pendingLocalWaiter) validDetails() bool {
 		(record.Class == queuePlain || record.Class == queueCompletion)
 }
 
-// expired treats foreign boot IDs as stale before checking monotonic timestamps.
-func (schedule *localWaitSchedule) expired(bootID string, now time.Duration) (bool, error) {
-	if schedule == nil {
-		return false, nil
-	}
-	if schedule.BootID != bootID {
-		return true, nil
-	}
-	if schedule.Order <= 0 || schedule.Order > now+maxQueueWaiters ||
-		schedule.Until <= schedule.Order || CheckLocalBuilderLimit(schedule.Limit) != nil {
-		return false, errors.New("malformed record fields")
-	}
-	return schedule.Until <= now, nil
+// validAt checks the registration tick, expiry and cap before a same-boot schedule can enter the order.
+func (schedule *localWaitSchedule) validAt(now time.Duration) bool {
+	return schedule.Order > 0 && schedule.Order <= now+maxQueueWaiters &&
+		schedule.Until > schedule.Order && CheckLocalBuilderLimit(schedule.Limit) == nil
 }
 
-// localQueuePosition counts requests with priority over the specified ticket and finds the longest wait.
-func localQueuePosition(queue map[string]pendingLocalWaiter, name string, eligible func(pendingLocalWaiter) bool) (position int, oldest time.Duration, err error) {
+// localQueuePosition ranks scheduled waiters and describes schedules skipped from the order.
+func localQueuePosition(queue map[string]pendingLocalWaiter, name string) (position int, oldest time.Duration, skipped string, err error) {
 	current, ok := queue[name]
-	if !ok {
-		return 0, 0, fmt.Errorf("local admission queue: own record %s disappeared", name)
+	if !ok || current.Schedule == nil {
+		return 0, 0, "", fmt.Errorf("local admission queue: own record %s disappeared or has no valid schedule", name)
 	}
 	position = 1
 	earliest := current.Created
+	invalid := 0
 	for peerName, peer := range queue {
-		if compareLocalWaiters(peer, peerName, current, name) < 0 && eligible(peer) {
+		if peer.invalidSchedule {
+			invalid++
+		}
+		if peer.Schedule != nil && compareLocalWaiters(peer, peerName, current, name) < 0 {
 			position++
 		}
 		if peer.Created.Before(earliest) {
 			earliest = peer.Created
 		}
 	}
-	return position, max(0, time.Since(earliest)).Truncate(time.Second), nil
+	if invalid > 0 {
+		skipped = fmt.Sprintf("; invalid schedules skipped (%d)", invalid)
+	}
+	return position, max(0, time.Since(earliest)).Truncate(time.Second), skipped, nil
 }
 
-// compareLocalWaiters orders completions first, then monotonic registration order.
+// compareLocalWaiters orders scheduled completions first, then by registration order, PID and filename.
 func compareLocalWaiters(a pendingLocalWaiter, aName string, b pendingLocalWaiter, bName string) int {
 	if a.Class != b.Class {
 		if a.Class == queueCompletion {
@@ -399,19 +402,5 @@ func compareLocalWaiters(a pendingLocalWaiter, aName string, b pendingLocalWaite
 		}
 		return 1
 	}
-	return cmp.Or(compareSchedule(a, b), cmp.Compare(a.PID, b.PID), cmp.Compare(aName, bName))
-}
-
-// compareSchedule orders scheduled tickets by kernel tick and legacy tickets by wall time.
-func compareSchedule(a, b pendingLocalWaiter) int {
-	switch {
-	case a.Schedule == nil && b.Schedule == nil:
-		return a.Created.Compare(b.Created)
-	case a.Schedule == nil:
-		return 1
-	case b.Schedule == nil:
-		return -1
-	default:
-		return cmp.Compare(a.Schedule.Order, b.Schedule.Order)
-	}
+	return cmp.Or(cmp.Compare(a.Schedule.Order, b.Schedule.Order), cmp.Compare(a.PID, b.PID), cmp.Compare(aName, bName))
 }

@@ -31,7 +31,7 @@ func localQueueClock() (time.Duration, error) {
 	return time.Duration(tick.Nano()), nil
 }
 
-// queueWorkingDirectory reads the kernel cwd without os.Getwd's filesystem fallback.
+// queueWorkingDirectory reads the kernel cwd and preserves errors alongside an elapsed deadline.
 func queueWorkingDirectory(ctx context.Context, read func() (string, error)) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, queueDirectoryTimeout)
 	defer cancel()
@@ -39,8 +39,8 @@ func queueWorkingDirectory(ctx context.Context, read func() (string, error)) (st
 		return "", err
 	}
 	dir, err := read()
-	if err := ctx.Err(); err != nil {
-		return "", err
+	if deadlineErr := ctx.Err(); deadlineErr != nil {
+		return "", errors.Join(err, deadlineErr)
 	}
 	return dir, err
 }
