@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: EUPL-1.2
 
-//go:build unix
+//go:build linux
 
 package admission
 
@@ -13,6 +13,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -26,71 +28,109 @@ import (
 
 const (
 	productReposEnv = "PRAETOR_ADMIT_PRODUCT_REPOS"
+	maxProductRepos = 256
+	maxProductBytes = 16 << 10
+	originTimeout   = 8 * time.Second
 	queuePlain      = "plain"
 	queueCompletion = "completion"
 	queuePrefix     = "pending-"
 	queueSuffix     = ".json"
 	maxQueueWaiters = 256
 	maxQueueRecord  = 16 << 10
+	maxCreatedSkew  = 24 * time.Hour
 )
 
 // pendingLocalWaiter is the on-disk record of an outer local admission.
 type pendingLocalWaiter struct {
-	PID       int       `json:"pid"`
-	Identity  string    `json:"identity"`
-	Created   time.Time `json:"created"`
-	Class     string    `json:"class"`
-	Label     string    `json:"label"`
-	Directory string    `json:"directory"`
+	PID       int                `json:"pid"`
+	Identity  string             `json:"identity"`
+	Created   time.Time          `json:"created"`
+	Class     string             `json:"class"`
+	Label     string             `json:"label"`
+	Directory string             `json:"directory"`
+	Schedule  *localWaitSchedule `json:"schedule,omitempty"`
+}
+
+// localWaitSchedule records monotonic order and expiry plus the waiter's own admission policy.
+type localWaitSchedule struct {
+	Order time.Duration `json:"order"`
+	Until time.Duration `json:"until"`
+	Limit int           `json:"limit"`
+	Policy
 }
 
 // localQueueTicket pins the directory of an immutable record until cleanup.
 type localQueueTicket struct {
-	name string
-	root *os.Root
+	name   string
+	root   *os.Root
+	record pendingLocalWaiter
 }
 
 // joinLocalQueue reaps stale requests and atomically publishes a new request under the lease locks.
-func joinLocalQueue(ctx context.Context, label string, completion bool) (localQueueTicket, error) {
-	ctx, cancel := context.WithTimeout(ctx, leaseIOTimeout)
-	defer cancel()
-	record, err := newPendingLocalWaiter(ctx, label, completion)
+func (w Waiter) joinLocalQueue(ctx context.Context, label string, limit int) (localQueueTicket, error) {
+	dir, err := queueWorkingDirectory(ctx, os.Getwd)
+	if err != nil {
+		return localQueueTicket{}, fmt.Errorf("local admission queue: working directory: %w", err)
+	}
+	class, err := localQueueClass(ctx, dir, w.LocalCompletion, w.Log)
 	if err != nil {
 		return localQueueTicket{}, err
 	}
-	ticket := localQueueTicket{name: queuePrefix + strconv.Itoa(record.PID) + "-" + rand.Text() + queueSuffix}
+	return w.registerLocalWaiter(ctx, label, dir, class, limit)
+}
+
+// registerLocalWaiter reserves queue space and stamps order while all current roots are locked.
+func (w Waiter) registerLocalWaiter(ctx context.Context, label, dir, class string, limit int) (localQueueTicket, error) {
+	deadline, _ := ctx.Deadline()
+	ctx, cancel := context.WithTimeout(ctx, leaseIOTimeout)
+	defer cancel()
+	pid := os.Getpid()
+	identity, err := localProcessIdentity(ctx, pid)
+	if err != nil {
+		return localQueueTicket{}, fmt.Errorf("local admission queue: identify waiter: %w", err)
+	}
+	ticket := localQueueTicket{
+		name: queuePrefix + strconv.Itoa(pid) + "-" + rand.Text() + queueSuffix,
+		record: pendingLocalWaiter{PID: pid, Identity: identity, Label: cmp.Or(label, "unnamed"),
+			Directory: dir, Class: class, Schedule: &localWaitSchedule{Limit: limit, Policy: w.Policy}},
+	}
 	err = withLockedLeaseRoots(ctx, localExecutor, func(roots []*os.Root) error {
-		pending, err := readLocalQueue(ctx, roots)
+		sampledAt := time.Now()
+		now, err := localQueueClock()
 		if err != nil {
 			return err
 		}
-		if len(pending) >= maxQueueWaiters {
-			return fmt.Errorf("local admission queue is full (%d waiters)", maxQueueWaiters)
+		pending, err := readLocalQueue(ctx, roots, now)
+		if err != nil {
+			return err
 		}
-		if _, exists := pending[ticket.name]; exists {
-			return fmt.Errorf("local admission queue: pending record %s already exists", ticket.name)
+		ticket.record.Created = time.Now().UTC()
+		ticket.record.Schedule.Order = nextLocalQueueOrder(pending, now)
+		ticket.record.Schedule.Until = now + min(deadline.Sub(sampledAt), math.MaxInt64-now)
+		if ticket.record.Schedule.Until <= ticket.record.Schedule.Order {
+			return context.DeadlineExceeded
 		}
-		return ticket.publish(ctx, roots[0], record)
+		return ticket.enqueue(ctx, roots[0], pending)
 	})
 	return ticket, err
 }
 
-// newPendingLocalWaiter records the entrant before it starts polling host thresholds.
-func newPendingLocalWaiter(ctx context.Context, label string, completion bool) (pendingLocalWaiter, error) {
-	record := pendingLocalWaiter{PID: os.Getpid(), Created: time.Now().UTC(), Label: cmp.Or(label, "unnamed")}
-	var err error
-	if record.Identity, err = localProcessIdentity(ctx, record.PID); err != nil {
-		return record, fmt.Errorf("local admission queue: identify waiter: %w", err)
+// nextLocalQueueOrder breaks ties if two registrations read the same kernel tick.
+func nextLocalQueueOrder(queue map[string]pendingLocalWaiter, now time.Duration) time.Duration {
+	order := now
+	for _, peer := range queue {
+		if peer.Schedule != nil {
+			order = max(order, peer.Schedule.Order+1)
+		}
 	}
-	if record.Directory, err = os.Getwd(); err != nil {
-		return record, fmt.Errorf("local admission queue: working directory: %w", err)
-	}
-	record.Class, err = localQueueClass(ctx, record.Directory, completion)
-	return record, errors.Join(err, ctx.Err())
+	return order
 }
 
+// readLocalOrigin resolves a configured origin. Tests replace it with a controlled read.
+var readLocalOrigin = util.ReadOriginRemote
+
 // localQueueClass promotes only a declared completion in a configured origin repository.
-func localQueueClass(ctx context.Context, dir string, completion bool) (string, error) {
+func localQueueClass(ctx context.Context, dir string, completion bool, log io.Writer) (string, error) {
 	config := strings.TrimSpace(os.Getenv(productReposEnv))
 	if !completion || config == "" {
 		return queuePlain, nil
@@ -99,43 +139,58 @@ func localQueueClass(ctx context.Context, dir string, completion bool) (string, 
 	if err != nil {
 		return "", err
 	}
-	remote, err := util.ReadOriginRemote(ctx, dir)
+	originCtx, cancel := context.WithTimeout(ctx, originTimeout)
+	defer cancel()
+	remote, err := readLocalOrigin(originCtx, dir)
 	if errors.Is(err, util.ErrRepoIdentityUnresolved) {
 		return queuePlain, nil
 	}
-	if err != nil {
-		return "", fmt.Errorf("local admission queue: classify completion: %w", err)
+	if errors.Join(err, originCtx.Err()) != nil {
+		_, logErr := fmt.Fprintln(log, "local admission queue: origin read failed; using plain class")
+		return queuePlain, logErr
 	}
-	if _, ok := products[remote.Path]; ok {
-		return queueCompletion, nil
+	for _, product := range products {
+		if strings.EqualFold(product, remote.Path) {
+			return queueCompletion, nil
+		}
 	}
 	return queuePlain, nil
 }
 
 // localProductRepos validates the configured owner/name list before looking up origin.
-func localProductRepos(config string) (map[string]struct{}, error) {
-	if len(config) > maxQueueRecord {
-		return nil, fmt.Errorf("%s exceeds %d bytes", productReposEnv, maxQueueRecord)
+func localProductRepos(config string) ([]string, error) {
+	if len(config) > maxProductBytes {
+		return nil, fmt.Errorf("%s exceeds %d bytes", productReposEnv, maxProductBytes)
 	}
-	entries := strings.SplitN(config, ",", maxQueueWaiters+1)
-	if len(entries) > maxQueueWaiters {
-		return nil, fmt.Errorf("%s exceeds %d repositories", productReposEnv, maxQueueWaiters)
+	entries := strings.SplitN(config, ",", maxProductRepos+1)
+	if len(entries) > maxProductRepos {
+		return nil, fmt.Errorf("%s exceeds %d repositories", productReposEnv, maxProductRepos)
 	}
-	products := make(map[string]struct{}, len(entries))
-	for i := 0; i < len(entries) && i < maxQueueWaiters; i++ {
-		entry := strings.TrimSpace(entries[i])
+	for i, raw := range entries {
+		entry := strings.TrimSpace(raw)
 		owner, repo, ok := strings.Cut(entry, "/")
 		if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") {
 			return nil, fmt.Errorf("%s requires owner/name entries, got %q", productReposEnv, entry)
 		}
-		products[entry] = struct{}{}
+		entries[i] = entry
 	}
-	return products, nil
+	return entries, nil
+}
+
+// enqueue checks capacity before publishing a new or relocated ticket.
+func (ticket *localQueueTicket) enqueue(ctx context.Context, root *os.Root, queue map[string]pendingLocalWaiter) error {
+	if len(queue) >= maxQueueWaiters {
+		return fmt.Errorf("local admission queue is full (%d waiters)", maxQueueWaiters)
+	}
+	if _, exists := queue[ticket.name]; exists {
+		return fmt.Errorf("local admission queue: pending record %s already exists", ticket.name)
+	}
+	return ticket.publish(ctx, root)
 }
 
 // publish creates a complete record and retains a pinned cleanup handle if it was published.
-func (ticket *localQueueTicket) publish(ctx context.Context, root *os.Root, record pendingLocalWaiter) error {
-	data, err := json.Marshal(record)
+func (ticket *localQueueTicket) publish(ctx context.Context, root *os.Root) error {
+	data, err := json.Marshal(ticket.record)
 	if err != nil {
 		return fmt.Errorf("local admission queue: encode %s: %w", ticket.name, err)
 	}
@@ -147,8 +202,8 @@ func (ticket *localQueueTicket) publish(ctx context.Context, root *os.Root, reco
 		return fmt.Errorf("local admission queue: pin %s: %w", root.Name(), err)
 	}
 	created, err := contextopt.CreateRootSnapshot(ctx, pinned, ticket.name, data, 0o600)
-	if !created && err == nil {
-		return fmt.Errorf("local admission queue: publish %s: %w", ticket.name, errors.Join(os.ErrExist, pinned.Close()))
+	if !created {
+		return fmt.Errorf("local admission queue: publish %s: %w", ticket.name, errors.Join(cmp.Or(err, os.ErrExist), pinned.Close()))
 	}
 	// A publish error can arrive after the link. Retain the handle for cleanup.
 	ticket.root = pinned
@@ -173,21 +228,25 @@ func (ticket localQueueTicket) remove(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// close drops the record even after the caller cancelled, without waiting behind a lease lock.
-func (ticket localQueueTicket) close(ctx context.Context) error {
+// close drops the record under the scan lock even after the caller cancelled.
+func (ticket *localQueueTicket) close(ctx context.Context) error {
 	if ticket.root == nil {
 		return nil
 	}
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), leaseIOTimeout)
 	defer cancel()
-	return errors.Join(ticket.remove(cleanup), ticket.root.Close())
+	err := ticket.retire(cleanup)
+	if ticket.root != nil {
+		err = errors.Join(err, ticket.releaseRoot())
+	}
+	return err
 }
 
 // readLocalQueue reads and reaps pending requests across all currently usable lease roots.
-func readLocalQueue(ctx context.Context, roots []*os.Root) (map[string]pendingLocalWaiter, error) {
+func readLocalQueue(ctx context.Context, roots []*os.Root, now time.Duration) (map[string]pendingLocalWaiter, error) {
 	queue := make(map[string]pendingLocalWaiter)
 	for _, root := range roots {
-		if err := collectLocalWaiters(ctx, root, queue); err != nil {
+		if err := collectLocalWaiters(ctx, root, queue, now); err != nil {
 			return nil, err
 		}
 	}
@@ -195,7 +254,7 @@ func readLocalQueue(ctx context.Context, roots []*os.Root) (map[string]pendingLo
 }
 
 // collectLocalWaiters walks the bounded directory listing under its lease lock.
-func collectLocalWaiters(ctx context.Context, root *os.Root, queue map[string]pendingLocalWaiter) error {
+func collectLocalWaiters(ctx context.Context, root *os.Root, queue map[string]pendingLocalWaiter, now time.Duration) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -208,9 +267,9 @@ func collectLocalWaiters(ctx context.Context, root *os.Root, queue map[string]pe
 		if !strings.HasPrefix(name, queuePrefix) || !strings.HasSuffix(name, queueSuffix) {
 			continue
 		}
-		record, live, err := readLocalWaiter(ctx, localQueueTicket{name: name, root: root})
+		record, live, err := readLocalWaiter(ctx, localQueueTicket{name: name, root: root}, now)
 		if err != nil {
-			return fmt.Errorf("local admission queue: %s: %w", name, err)
+			return fmt.Errorf("local admission queue: %s: %w", filepath.Join(root.Name(), name), err)
 		}
 		if live {
 			if _, duplicate := queue[name]; duplicate || len(queue) >= maxQueueWaiters {
@@ -223,24 +282,16 @@ func collectLocalWaiters(ctx context.Context, root *os.Root, queue map[string]pe
 }
 
 // readLocalWaiter distinguishes a stale process from an unreadable or malformed live record.
-func readLocalWaiter(ctx context.Context, ticket localQueueTicket) (pendingLocalWaiter, bool, error) {
-	var record pendingLocalWaiter
-	data, err := contextopt.ReadRootSnapshot(ctx, ticket.root, ticket.name)
+func readLocalWaiter(ctx context.Context, ticket localQueueTicket, now time.Duration) (pendingLocalWaiter, bool, error) {
+	record, err := loadLocalWaiterRecord(ctx, ticket, now)
 	if errors.Is(err, os.ErrNotExist) {
-		return record, false, nil // The owner cancelled between listing and reading.
+		return record, false, nil
 	}
 	if err != nil {
 		return record, false, err
 	}
-	if len(data) > maxQueueRecord {
-		return record, false, fmt.Errorf("%w (%d bytes)", util.ErrFileTooLarge, maxQueueRecord)
-	}
-	opts := strictjson.Options{MaxBytes: maxQueueRecord, MaxDepth: 1, MaxTokens: 14, RejectNull: true}
-	if err := strictjson.Decode(data, &record, opts); err != nil {
-		return record, false, fmt.Errorf("malformed record: %w", err)
-	}
-	if !record.valid(ticket.name) {
-		return record, false, errors.New("malformed record fields")
+	if record.Schedule != nil && record.Schedule.Until <= now {
+		return record, false, ticket.remove(ctx)
 	}
 	identity, err := localProcessIdentity(ctx, record.PID)
 	if processGone(err) || (err == nil && identity != record.Identity) {
@@ -249,19 +300,50 @@ func readLocalWaiter(ctx context.Context, ticket localQueueTicket) (pendingLocal
 	return record, err == nil, err
 }
 
+// loadLocalWaiterRecord validates the entire snapshot before any stale-record removal.
+func loadLocalWaiterRecord(ctx context.Context, ticket localQueueTicket, now time.Duration) (pendingLocalWaiter, error) {
+	var record pendingLocalWaiter
+	data, err := contextopt.ReadRootSnapshot(ctx, ticket.root, ticket.name)
+	if err != nil {
+		return record, err
+	}
+	if len(data) > maxQueueRecord {
+		return record, fmt.Errorf("%w (%d bytes)", util.ErrFileTooLarge, maxQueueRecord)
+	}
+	opts := strictjson.Options{MaxBytes: maxQueueRecord, MaxDepth: 2, MaxTokens: 29, RejectNull: true}
+	if err := strictjson.Decode(data, &record, opts); err != nil {
+		return record, fmt.Errorf("malformed record: %w", err)
+	}
+	if !record.valid(ticket.name) || !record.Schedule.valid(now) {
+		return record, errors.New("malformed record fields")
+	}
+	return record, nil
+}
+
 // valid binds the filename and recorded start tick to the same positive PID.
 func (record pendingLocalWaiter) valid(name string) bool {
 	pid := strconv.Itoa(record.PID)
 	owner, tick, found := strings.Cut(record.Identity, " ")
 	_, err := strconv.ParseUint(tick, 10, 64)
 	return record.PID > 0 && found && owner == pid && err == nil &&
-		strings.HasPrefix(name, queuePrefix+pid+"-") &&
-		!record.Created.IsZero() && record.Label != "" && filepath.IsAbs(record.Directory) &&
+		strings.HasPrefix(name, queuePrefix+pid+"-") && record.validDetails()
+}
+
+// validDetails checks the display fields and the queue class.
+func (record pendingLocalWaiter) validDetails() bool {
+	return !record.Created.IsZero() && !record.Created.After(time.Now().Add(maxCreatedSkew)) &&
+		record.Label != "" && filepath.IsAbs(record.Directory) &&
 		(record.Class == queuePlain || record.Class == queueCompletion)
 }
 
+// valid accepts legacy records without a schedule and checks limits on newly published schedules.
+func (schedule *localWaitSchedule) valid(now time.Duration) bool {
+	return schedule == nil || (schedule.Order > 0 && schedule.Order <= now+maxQueueWaiters &&
+		schedule.Until > schedule.Order && CheckLocalBuilderLimit(schedule.Limit) == nil)
+}
+
 // localQueuePosition counts requests with priority over the specified ticket and finds the longest wait.
-func localQueuePosition(queue map[string]pendingLocalWaiter, name string) (position int, oldest time.Duration, err error) {
+func localQueuePosition(queue map[string]pendingLocalWaiter, name string, eligible func(pendingLocalWaiter) bool) (position int, oldest time.Duration, err error) {
 	current, ok := queue[name]
 	if !ok {
 		return 0, 0, fmt.Errorf("local admission queue: own record %s disappeared", name)
@@ -269,7 +351,7 @@ func localQueuePosition(queue map[string]pendingLocalWaiter, name string) (posit
 	position = 1
 	earliest := current.Created
 	for peerName, peer := range queue {
-		if compareLocalWaiters(peer, peerName, current, name) < 0 {
+		if compareLocalWaiters(peer, peerName, current, name) < 0 && eligible(peer) {
 			position++
 		}
 		if peer.Created.Before(earliest) {
@@ -279,7 +361,7 @@ func localQueuePosition(queue map[string]pendingLocalWaiter, name string) (posit
 	return position, max(0, time.Since(earliest)).Truncate(time.Second), nil
 }
 
-// compareLocalWaiters orders completions first, then creation times and PIDs.
+// compareLocalWaiters orders completions first, then monotonic registration order.
 func compareLocalWaiters(a pendingLocalWaiter, aName string, b pendingLocalWaiter, bName string) int {
 	if a.Class != b.Class {
 		if a.Class == queueCompletion {
@@ -287,5 +369,19 @@ func compareLocalWaiters(a pendingLocalWaiter, aName string, b pendingLocalWaite
 		}
 		return 1
 	}
-	return cmp.Or(a.Created.Compare(b.Created), cmp.Compare(a.PID, b.PID), cmp.Compare(aName, bName))
+	return cmp.Or(compareSchedule(a, b), cmp.Compare(a.PID, b.PID), cmp.Compare(aName, bName))
+}
+
+// compareSchedule keeps existing tickets ahead of newer tickets within their class.
+func compareSchedule(a, b pendingLocalWaiter) int {
+	switch {
+	case a.Schedule == nil && b.Schedule == nil:
+		return a.Created.Compare(b.Created)
+	case a.Schedule == nil:
+		return -1
+	case b.Schedule == nil:
+		return 1
+	default:
+		return cmp.Compare(a.Schedule.Order, b.Schedule.Order)
+	}
 }

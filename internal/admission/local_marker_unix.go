@@ -50,9 +50,12 @@ func localProcessIdentity(ctx context.Context, pid int) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	tick, err := util.ProcStartTick(localProcRoot, pid)
+	tick, state, err := util.ProcStartTickAndState(localProcRoot, pid)
 	if err != nil {
 		return "", err
+	}
+	if state == "Z" || state == "X" {
+		return "", syscall.ESRCH
 	}
 	return fmt.Sprintf("%d %d", pid, tick), ctx.Err()
 }

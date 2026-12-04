@@ -25,6 +25,7 @@ func TestLocalQueueCompletionPriority(t *testing.T) {
 		wantRun                                 bool
 	}{
 		{"configured product overtakes plain", "org/product", "plain", "--completion", "", true},
+		{"configured product matches origin case-insensitively", "Org/PRODUCT", "plain", "--completion", "", true},
 		{"older completion goes first", "org/product", "completion", "--completion", "", false},
 		{"without configuration uses FIFO", "", "plain", "--completion", "", false},
 		{"non-product completion stays plain", "org/another", "plain", "--completion", "", false},
@@ -58,11 +59,8 @@ func TestLocalQueueCompletionPriority(t *testing.T) {
 func setLocalQueueFixtureOrigin(t *testing.T) {
 	t.Helper()
 	dir := t.TempDir()
-	for _, args := range [][]string{{"init", "--quiet"}, {"remote", "add", "origin", "git@example.test:org/product.git"}} {
-		if _, err := util.RunGit(rootContext(), dir, args...); err != nil {
-			t.Fatal(err)
-		}
-	}
+	admitFixtureGit(t, dir, "init", "--quiet", "--template=")
+	admitFixtureGit(t, dir, "remote", "add", "origin", "git@example.test:org/product.git")
 	t.Chdir(filepath.Dir(writeFixtureFile(t, dir, "sub/file", "")))
 }
 

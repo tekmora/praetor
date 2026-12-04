@@ -7,18 +7,23 @@
 package admission
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/sentinel"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // queueFixture supplies the real per-UID store in an isolated temporary root.
@@ -35,18 +40,40 @@ func queueFixture(t *testing.T) (context.Context, string) {
 // plantQueueWaiter writes a record as a process that has already joined the queue would.
 func plantQueueWaiter(t *testing.T, dir string, pid int, identity string, created time.Time) string {
 	t.Helper()
-	name := filepath.Join(dir, fmt.Sprintf("pending-%d-fixture.json", pid))
-	data, err := json.Marshal(map[string]any{
-		"pid": pid, "identity": identity, "created": created, "class": "plain",
-		"label": "older", "directory": dir,
+	record := pendingLocalWaiter{PID: pid, Identity: identity, Created: created,
+		Class: queuePlain, Label: "older", Directory: dir}
+	return writeQueueRecord(t, dir, fmt.Sprintf("pending-%d-fixture.json", pid), record)
+}
+
+// writeQueueRecord writes a private disk fixture without passing through publication validation.
+func writeQueueRecord(t *testing.T, dir, name string, record pendingLocalWaiter) string {
+	t.Helper()
+	data, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// fixtureQueueTicket registers a real waiter with the maximum wait deadline it would use in production.
+func fixtureQueueTicket(t *testing.T, ctx context.Context, w Waiter, limit int) *localQueueTicket {
+	t.Helper()
+	waitCtx, cancel := context.WithTimeout(ctx, w.MaxWait)
+	t.Cleanup(cancel)
+	ticket, err := w.joinLocalQueue(waitCtx, "fixture", limit)
+	t.Cleanup(func() {
+		if err := ticket.close(ctx); err != nil {
+			t.Error(err)
+		}
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(name, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return name
+	return &ticket
 }
 
 // queueFixtureWaiter supplies passing host readings to isolate queue and slot policy.
@@ -100,7 +127,7 @@ func TestLocalQueueReapsStaleWaiters(t *testing.T) {
 func TestLocalQueueRejectsInvalidFiles(t *testing.T) {
 	for _, tc := range []struct{ name, data, reason string }{
 		{"malformed", "{", "malformed"},
-		{"oversized", strings.Repeat("x", 64<<10), "read limit"},
+		{"oversized", strings.Repeat("x", 16<<10+1), "util: file exceeds the read limit (16384 bytes)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, dir := queueFixture(t)
@@ -115,6 +142,133 @@ func TestLocalQueueRejectsInvalidFiles(t *testing.T) {
 				t.Fatalf("invalid record: verdict %+v, lease %t, error %v", v, drop != nil, err)
 			}
 			assertQueueFiles(t, dir, file)
+		})
+	}
+}
+
+// TestLocalQueueQueueCapacity accepts 256 waiters and distinguishes join refusal from an oversized queue on disk.
+func TestLocalQueueQueueCapacity(t *testing.T) {
+	ctx, dir := queueFixture(t)
+	first := fixtureQueueTicket(t, ctx, queueFixtureWaiter(), 3)
+	const maxWaiters = 256
+	for i := 1; i < maxWaiters; i++ {
+		name := fmt.Sprintf("pending-%d-%03d.json", first.record.PID, i)
+		writeQueueRecord(t, dir, name, first.record)
+	}
+	w := queueFixtureWaiter()
+	_, drop, err := w.WaitLocal(ctx, "queue full", 3)
+	assertQueueRelease(t, drop)
+	if err == nil || !strings.Contains(err.Error(), "local admission queue is full (256 waiters)") {
+		t.Fatalf("257th waiter: %v", err)
+	}
+	writeQueueRecord(t, dir, fmt.Sprintf("pending-%d-extra.json", first.record.PID), first.record)
+	_, drop, err = w.WaitLocal(ctx, "oversized store", 3)
+	assertQueueRelease(t, drop)
+	if err == nil || !strings.Contains(err.Error(), "or more than 256 waiters") {
+		t.Fatalf("oversized on-disk queue: %v", err)
+	}
+}
+
+// TestLocalQueueRecordByteBoundary checks the last valid size and the first refused size in both directions.
+func TestLocalQueueRecordByteBoundary(t *testing.T) {
+	ctx, dir := queueFixture(t)
+	ticket := fixtureQueueTicket(t, ctx, queueFixtureWaiter(), 3)
+	data, err := json.Marshal(ticket.record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ticket.retire(ctx); err != nil {
+		t.Fatal(err)
+	}
+	root := openQueueFixtureRoot(t, dir)
+	ticket.record.Label += strings.Repeat("a", (16<<10)-len(data))
+	if err := ticket.publish(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	if live, err := readFixtureQueueRecord(t, ctx, *ticket); err != nil || !live {
+		t.Fatalf("16 KiB record: live %v, %v", live, err)
+	}
+	if err := ticket.retire(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ticket.record.Label += "a"
+	if err := ticket.publish(ctx, root); err == nil || !strings.Contains(err.Error(), "exceeds 16384 bytes") {
+		t.Fatalf("16 KiB plus one publication: %v", err)
+	}
+	assertQueueFiles(t, dir)
+	writeQueueRecord(t, dir, ticket.name, ticket.record)
+	_, err = readFixtureQueueRecord(t, ctx, localQueueTicket{name: ticket.name, root: root})
+	if !errors.Is(err, util.ErrFileTooLarge) {
+		t.Fatalf("16 KiB plus one read: %v", err)
+	}
+}
+
+// openQueueFixtureRoot pins a directory until the test ends.
+func openQueueFixtureRoot(t *testing.T, dir string) *os.Root {
+	t.Helper()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := root.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return root
+}
+
+// readFixtureQueueRecord reads a record using the current monotonic time.
+func readFixtureQueueRecord(t *testing.T, ctx context.Context, ticket localQueueTicket) (bool, error) {
+	t.Helper()
+	now, err := localQueueClock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, live, err := readLocalWaiter(ctx, ticket, now)
+	return live, err
+}
+
+// TestLocalQueueRejectsInvalidFields exercises every identity and scheduling check with valid JSON.
+func TestLocalQueueRejectsInvalidFields(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(*pendingLocalWaiter, *string)
+	}{
+		{"nonpositive pid", func(r *pendingLocalWaiter, name *string) {
+			r.PID, r.Identity, *name = 0, "0 1", "pending-0-fixture.json"
+		}},
+		{"non-numeric tick", func(r *pendingLocalWaiter, _ *string) { r.Identity = fmt.Sprintf("%d bad", r.PID) }},
+		{"identity pid differs", func(r *pendingLocalWaiter, _ *string) { r.Identity = "1 1" }},
+		{"filename pid differs", func(_ *pendingLocalWaiter, name *string) { *name = "pending-1-fixture.json" }},
+		{"no created time", func(r *pendingLocalWaiter, _ *string) { r.Created = time.Time{} }},
+		{"future created time", func(r *pendingLocalWaiter, _ *string) { r.Created = time.Now().Add(48 * time.Hour) }},
+		{"relative directory", func(r *pendingLocalWaiter, _ *string) { r.Directory = "relative" }},
+		{"unknown class", func(r *pendingLocalWaiter, _ *string) { r.Class = "urgent" }},
+		{"empty label", func(r *pendingLocalWaiter, _ *string) { r.Label = "" }},
+		{"nonpositive order", func(r *pendingLocalWaiter, _ *string) { r.Schedule.Order = 0 }},
+		{"future order", func(r *pendingLocalWaiter, _ *string) { r.Schedule.Order = r.Schedule.Until - 1 }},
+		{"expiry precedes entry", func(r *pendingLocalWaiter, _ *string) { r.Schedule.Until = r.Schedule.Order - 1 }},
+		{"nonpositive builder cap", func(r *pendingLocalWaiter, _ *string) { r.Schedule.Limit = 0 }},
+		{"oversized builder cap", func(r *pendingLocalWaiter, _ *string) { r.Schedule.Limit = 257 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, dir := queueFixture(t)
+			w := queueFixtureWaiter()
+			w.Sleep = func(context.Context, time.Duration) error { return errors.New("invalid record held the queue") }
+			ticket := fixtureQueueTicket(t, ctx, w, 3)
+			if err := ticket.retire(ctx); err != nil {
+				t.Fatal(err)
+			}
+			record, name := ticket.record, ticket.name
+			tc.edit(&record, &name)
+			path := writeQueueRecord(t, dir, name, record)
+			_, drop, err := w.WaitLocal(ctx, "invalid field", 3)
+			assertQueueRelease(t, drop)
+			if err == nil || !strings.Contains(err.Error(), path+": malformed record fields") {
+				t.Fatalf("invalid field: %v", err)
+			}
+			assertQueueFiles(t, dir, name)
 		})
 	}
 }
@@ -141,6 +295,289 @@ func TestLocalQueueCleansUpCancelledWaiter(t *testing.T) {
 		t.Fatalf("cancelled waiter: verdict %+v, lease %t, error %v", v, drop != nil, err)
 	}
 	assertQueueFiles(t, dir)
+}
+
+// TestLocalQueueCleansUpRefusedWaiter checks that a failed host reading leaves no queue entry.
+func TestLocalQueueCleansUpRefusedWaiter(t *testing.T) {
+	ctx, dir := queueFixture(t)
+	w := queueFixtureWaiter()
+	refused := errors.New("fixture host reading failed")
+	w.Read = func() (sentinel.HostStats, error) {
+		pending, err := filepath.Glob(filepath.Join(dir, "pending-*.json"))
+		if err != nil || len(pending) != 1 {
+			t.Fatalf("record before refusal: %v, %v", pending, err)
+		}
+		return sentinel.HostStats{}, refused
+	}
+	v, drop, err := w.WaitLocal(ctx, "refused", 3)
+	assertQueueRelease(t, drop)
+	if v.Admit || drop != nil || !errors.Is(err, refused) {
+		t.Fatalf("refused waiter: verdict %+v, lease %t, error %v", v, drop != nil, err)
+	}
+	assertQueueFiles(t, dir)
+}
+
+// TestLocalQueueCleansUpTimedOutWaiter checks the real wait deadline after the record is published.
+func TestLocalQueueCleansUpTimedOutWaiter(t *testing.T) {
+	ctx, dir := queueFixture(t)
+	w := queueFixtureWaiter()
+	w.MaxWait = 500 * time.Millisecond
+	w.Policy = policy
+	w.Read = func() (sentinel.HostStats, error) { return host(1, 50, 0), nil }
+	w.Sleep = func(ctx context.Context, _ time.Duration) error {
+		pending, err := filepath.Glob(filepath.Join(dir, "pending-*.json"))
+		if err != nil || len(pending) != 1 {
+			t.Fatalf("record before deadline: %v, %v", pending, err)
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	v, drop, err := w.WaitLocal(ctx, "timed out", 3)
+	assertQueueRelease(t, drop)
+	if v.Admit || drop != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("timed-out waiter: verdict %+v, lease %t, error %v", v, drop != nil, err)
+	}
+	assertQueueFiles(t, dir)
+}
+
+// TestLocalQueueReapsStoppedWaiterAtDeadline keeps a live entry until its published deadline passes.
+func TestLocalQueueReapsStoppedWaiterAtDeadline(t *testing.T) {
+	ctx, dir := queueFixture(t)
+	ticket := fixtureQueueTicket(t, ctx, queueFixtureWaiter(), 3)
+	now, err := localQueueClock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ticket.record.Schedule.Until-now <= leaseIOTimeout {
+		t.Fatal("queue expiry did not retain the full wait budget")
+	}
+	record, live, err := readLocalWaiter(ctx, *ticket, ticket.record.Schedule.Until-1)
+	if !live || err != nil {
+		t.Fatalf("before deadline: live %v, %v", live, err)
+	}
+	if _, live, err := readLocalWaiter(ctx, *ticket, record.Schedule.Until); live || err != nil {
+		t.Fatalf("at deadline: live %v, %v", live, err)
+	}
+	assertQueueFiles(t, dir)
+}
+
+// TestLocalQueueMaximumWait keeps a maximum-duration wait representable on the monotonic clock.
+func TestLocalQueueMaximumWait(t *testing.T) {
+	ctx, _ := queueFixture(t)
+	w := queueFixtureWaiter()
+	w.MaxWait = math.MaxInt64
+	ticket := fixtureQueueTicket(t, ctx, w, 3)
+	if ticket.record.Schedule.Until != math.MaxInt64 {
+		t.Fatalf("maximum wait expires at %s", ticket.record.Schedule.Until)
+	}
+	assertQueuePoll(t, ctx, ticket, host(20, 50, 0), true)
+}
+
+// TestLocalQueueReapsDeadProcessStates exercises /proc stat with an unreaped process of the same identity.
+func TestLocalQueueReapsDeadProcessStates(t *testing.T) {
+	for _, state := range []string{"Z", "X"} {
+		t.Run(state, func(t *testing.T) {
+			proc, _ := useProcFixture(t)
+			ctx, dir := queueFixture(t)
+			const dead = 999999990
+			writeProcStat(t, proc, os.Getpid(), statWithParent(os.Getpid(), 1))
+			stat := strings.Replace(statWithParent(dead, 1), ") S ", ") "+state+" ", 1)
+			writeProcStat(t, proc, dead, stat)
+			plantQueueWaiter(t, dir, dead, fmt.Sprintf("%d 0", dead), time.Now())
+			v, drop, err := queueFixtureWaiter().WaitLocal(ctx, "live", 3)
+			assertQueueRelease(t, drop)
+			if err != nil || !v.Admit || drop == nil {
+				t.Fatalf("after %s-state process: verdict %+v, lease %t, error %v", state, v, drop != nil, err)
+			}
+			assertQueueFiles(t, dir)
+		})
+	}
+}
+
+// TestLocalQueueCleanupSharesScanLock prevents a cancelled owner from unlinking during a scan.
+func TestLocalQueueCleanupSharesScanLock(t *testing.T) {
+	ctx, dir := queueFixture(t)
+	ticket := fixtureQueueTicket(t, ctx, queueFixtureWaiter(), 3)
+	copy := *ticket
+	var err error
+	if copy.root, err = os.OpenRoot(dir); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := contextopt.LockDirectory(ctx, ticket.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := closeDuringQueueScan(t, ctx, &copy)
+	if err := unlock(); err != nil {
+		t.Fatal(err)
+	}
+	if refused == nil || !strings.Contains(refused.Error(), "snapshot directory busy") {
+		t.Fatalf("cleanup while the scan owns the lock: %v", refused)
+	}
+	assertQueueFiles(t, dir, ticket.name)
+	if err := ticket.close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertQueueFiles(t, dir)
+}
+
+// closeDuringQueueScan attempts one lock acquisition after the waiter has been cancelled.
+func closeDuringQueueScan(t *testing.T, ctx context.Context, ticket *localQueueTicket) error {
+	t.Helper()
+	ctx, err := contextopt.WithDirectoryLockBudget(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	cancel()
+	return ticket.close(ctx)
+}
+
+// TestLocalQueueRepublishesAfterRootReplacement covers a new directory inode at the same path.
+func TestLocalQueueRepublishesAfterRootReplacement(t *testing.T) {
+	ctx, dir := queueFixture(t)
+	w := queueFixtureWaiter()
+	w.Policy = policy
+	ticket := fixtureQueueTicket(t, ctx, w, 3)
+	old := dir + "-old"
+	if err := os.Rename(dir, old); err != nil {
+		t.Fatal(err)
+	}
+	v, drop, err := ticket.poll(ctx, host(1, 50, 0))
+	assertQueueRelease(t, drop)
+	if err != nil || v.Admit || drop != nil || !strings.Contains(v.Reason, "queue position 1/1") {
+		t.Fatalf("first reading after replacement: verdict %+v, lease %t, error %v", v, drop != nil, err)
+	}
+	assertQueueFiles(t, old)
+	assertQueueFiles(t, dir, ticket.name)
+	tail := fixtureQueueTicket(t, ctx, w, 3)
+	assertQueuePoll(t, ctx, tail, host(20, 50, 0), false)
+	assertQueuePoll(t, ctx, ticket, host(20, 50, 0), true)
+}
+
+// TestLocalQueueMonotonicOrder keeps an earlier waiter ahead when wall time steps back.
+func TestLocalQueueMonotonicOrder(t *testing.T) {
+	ctx, dir := queueFixture(t)
+	w := queueFixtureWaiter()
+	first := fixtureQueueTicket(t, ctx, w, 3)
+	later := fixtureQueueTicket(t, ctx, w, 3)
+	later.record.Created = first.record.Created.Add(-time.Hour)
+	writeQueueRecord(t, dir, later.name, later.record)
+	stats := host(20, 50, 0)
+	assertQueuePoll(t, ctx, later, stats, false)
+	assertQueuePoll(t, ctx, first, stats, true)
+}
+
+// TestLocalQueueSkipsIneligibleHead checks both threshold and cap holds and preserves the strict waiter's priority.
+func TestLocalQueueSkipsIneligibleHead(t *testing.T) {
+	for _, rule := range []string{"host threshold", "builder cap"} {
+		t.Run(rule, func(t *testing.T) {
+			ctx, _ := queueFixture(t)
+			w := queueFixtureWaiter()
+			reading := host(20, 50, 0)
+			unblock := func() {}
+			limit := 3
+			if rule == "host threshold" {
+				w.Policy.MinAvailableBytes = 32 * gib
+			} else {
+				limit = 1
+				holder := fixtureQueueTicket(t, ctx, w, 3)
+				release := assertQueuePoll(t, ctx, holder, reading, true)
+				unblock = func() { assertQueueRelease(t, release) }
+			}
+			head := fixtureQueueTicket(t, ctx, w, limit)
+			later := fixtureQueueTicket(t, ctx, queueFixtureWaiter(), 3)
+			assertQueuePoll(t, ctx, head, reading, false)
+			assertQueueRelease(t, assertQueuePoll(t, ctx, later, reading, true))
+			unblock()
+
+			reading = host(40, 50, 0)
+			tail := fixtureQueueTicket(t, ctx, queueFixtureWaiter(), 3)
+			assertQueuePoll(t, ctx, tail, reading, false)
+			assertQueuePoll(t, ctx, head, reading, true)
+		})
+	}
+}
+
+// assertQueuePoll checks one poll and keeps the returned lease available to the test.
+func assertQueuePoll(t *testing.T, ctx context.Context, ticket *localQueueTicket, stats sentinel.HostStats, admit bool) func() error {
+	t.Helper()
+	v, drop, err := ticket.poll(ctx, stats)
+	t.Cleanup(func() { assertQueueRelease(t, drop) })
+	if err != nil || v.Admit != admit || (drop != nil) != admit {
+		t.Fatalf("want admitted %v: verdict %+v, lease %t, error %v", admit, v, drop != nil, err)
+	}
+	return drop
+}
+
+// TestLocalQueueDirectoryDeadline returns while a planted getcwd remains blocked.
+func TestLocalQueueDirectoryDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), queueDirectoryTimeout+3*time.Second)
+	defer cancel()
+	unblock := make(chan struct{})
+	defer close(unblock)
+	dir, err := queueWorkingDirectory(ctx, func() (string, error) {
+		<-unblock
+		return "/fixture", nil
+	})
+	if dir != "" || !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+		t.Fatalf("directory deadline: %q, %v, parent %v", dir, err, ctx.Err())
+	}
+}
+
+// TestLocalQueueOriginFailureUsesPlain gives the origin read its own budget and prints the fallback.
+func TestLocalQueueOriginFailureUsesPlain(t *testing.T) {
+	t.Run("read failure", func(t *testing.T) {
+		assertOriginFailureUsesPlain(t, func(context.Context) error { return errors.New("fixture Git failure") })
+	})
+	t.Run("deadline elapsed", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			assertOriginFailureUsesPlain(t, func(ctx context.Context) error {
+				<-ctx.Done()
+				return nil
+			})
+		})
+	})
+}
+
+// assertOriginFailureUsesPlain exercises classification and registration after a failed or late origin read.
+func assertOriginFailureUsesPlain(t *testing.T, read func(context.Context) error) {
+	t.Helper()
+	ctx, dir := queueFixture(t)
+	t.Setenv(productReposEnv, "org/product")
+	prev := readLocalOrigin
+	t.Cleanup(func() { readLocalOrigin = prev })
+	readLocalOrigin = func(ctx context.Context, _ string) (util.GitRemote, error) {
+		deadline, ok := ctx.Deadline()
+		if budget := time.Until(deadline); !ok || budget <= leaseIOTimeout || budget > originTimeout {
+			t.Fatalf("origin budget = %s, expected its own %s timeout", budget, originTimeout)
+		}
+		return util.GitRemote{Path: "org/product"}, read(ctx)
+	}
+	w := queueFixtureWaiter()
+	var log bytes.Buffer
+	w.Log, w.LocalCompletion = &log, true
+	ticket := fixtureQueueTicket(t, ctx, w, 3)
+	if ticket.record.Class != queuePlain || !strings.Contains(log.String(), "origin read failed; using plain class") {
+		t.Fatalf("origin failure: class %s, log %q", ticket.record.Class, log.String())
+	}
+	assertQueuePoll(t, ctx, ticket, host(20, 50, 0), true)
+	assertQueueFiles(t, dir)
+}
+
+// TestLocalQueueProductBounds isolates repository-count and configuration-byte limits.
+func TestLocalQueueProductBounds(t *testing.T) {
+	for _, tc := range []struct{ config, reason string }{
+		{strings.Repeat("o/r,", 255) + "o/r", ""},
+		{strings.Repeat("o/r,", 256) + "o/r", "exceeds 256 repositories"},
+		{"o/" + strings.Repeat("r", (16<<10)-2), ""},
+		{"o/" + strings.Repeat("r", (16<<10)-1), "exceeds 16384 bytes"},
+	} {
+		_, err := localProductRepos(tc.config)
+		if tc.reason == "" && err != nil || tc.reason != "" && (err == nil || !strings.Contains(err.Error(), tc.reason)) {
+			t.Errorf("product list of %d bytes: %v, want %q", len(tc.config), err, tc.reason)
+		}
+	}
 }
 
 // assertQueueRelease releases any returned lease, including one admitted unexpectedly.

@@ -68,7 +68,12 @@ func reserveCappedLease(ctx context.Context, name string, roots []*os.Root, limi
 	if err != nil || count >= limit {
 		return count, nil, err
 	}
-	_, release, err := createExecutorLease(ctx, name, roots[0])
+	return reserveCountedLease(ctx, name, roots[0], count)
+}
+
+// reserveCountedLease publishes a lease after the caller has checked its count under the root locks.
+func reserveCountedLease(ctx context.Context, name string, root *os.Root, count int) (int, func() error, error) {
+	_, release, err := createExecutorLease(ctx, name, root)
 	if err != nil {
 		return 0, nil, err
 	}
