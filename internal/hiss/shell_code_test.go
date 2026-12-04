@@ -5,10 +5,59 @@
 package hiss
 
 import (
+	"math"
 	"reflect"
 	"strings"
 	"testing"
 )
+
+// TestShellSimpleCommands_PhysicalLineBound pins that a final newline is no extra line: the
+// limit's last line still parses and one line more refuses.
+func TestShellSimpleCommands_PhysicalLineBound(t *testing.T) {
+	const limit = 4096
+	script := strings.Repeat("#\n", limit-1) + "true\n"
+	commands, overflow, ok := ShellSimpleCommands(script, limit, 1)
+	if !ok || overflow || len(commands) != 1 || commands[0].Line != limit || commands[0].Words[0].Value != "true" {
+		t.Fatalf("at line limit: commands = %+v, overflow = %v, ok = %v", commands, overflow, ok)
+	}
+	commands, overflow, ok = ShellSimpleCommands(script+"\n", limit, 1)
+	if ok || overflow || len(commands) != 0 {
+		t.Fatalf("over line limit: commands = %+v, overflow = %v, ok = %v", commands, overflow, ok)
+	}
+}
+
+// TestShellSimpleCommands_MaxCommandLimit pins that a command bound of math.MaxInt does not wrap.
+func TestShellSimpleCommands_MaxCommandLimit(t *testing.T) {
+	commands, overflow, ok := ShellSimpleCommands("true", 1, math.MaxInt)
+	if !ok || overflow || len(commands) != 1 || commands[0].Words[0].Value != "true" {
+		t.Fatalf("at math.MaxInt command limit: commands = %+v, overflow = %v, ok = %v", commands, overflow, ok)
+	}
+}
+
+// TestShellSimpleCommands_PipelineStages pins which commands are pipeline stages and which pipe
+// into the next one, across lines and |& operators.
+func TestShellSimpleCommands_PipelineStages(t *testing.T) {
+	const script = "first | middle |&\nlast; separate\n"
+	want := []struct {
+		name                 string
+		pipeline, pipeToNext bool
+	}{
+		{"first", true, true},
+		{"middle", true, true},
+		{"last", true, false},
+		{"separate", false, false},
+	}
+	commands, overflow, ok := ShellSimpleCommands(script, 2, len(want))
+	if !ok || overflow || len(commands) != len(want) {
+		t.Fatalf("commands = %+v, overflow = %v, ok = %v", commands, overflow, ok)
+	}
+	for i, command := range commands {
+		expected := want[i]
+		if command.Words[0].Value != expected.name || command.Pipeline != expected.pipeline || command.PipeToNext != expected.pipeToNext {
+			t.Errorf("stage %d = %q (Pipeline=%v, PipeToNext=%v), want %+v", i, command.Words[0].Value, command.Pipeline, command.PipeToNext, expected)
+		}
+	}
+}
 
 // Positive: code stays, quoted text and comments are blanked, a here-document body comes back
 // as empty lines, and a backquoted substitution is written as $(...).

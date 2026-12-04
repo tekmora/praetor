@@ -1205,9 +1205,8 @@ true` in one of its operator layers ([operator settings](effective-policy.md#ope
 outside `praetorctl admit` ([admission for heavy local steps](admission.md)). The check is
 `internal/agenthook/admission.go` and runs after the deny rules.
 
-The command is read the way the HISS shell scanner reads a script (`hiss.ShellCode`):
-quoted text, comments and here-document bodies are not commands, so a commit message that
-mentions `make` or `git push` is not a heavy step. The code is split into simple commands at
+The HISS shell lexer preserves argument boundaries and treats comments and here-document
+bodies as data, so a commit message may mention `make` or `git push`. The code is split into simple commands at
 `;`, `&`, `|`, parentheses and braces. Each simple command is judged from its command name,
 after any variable assignments and the keywords that may stand before a command (`if`,
 `then`, `do`, `!` and the like). A wrapper command is looked through to the command it runs:
@@ -1292,8 +1291,20 @@ repository's own Python guard (`.config/agent/hooks/block_evasion.py`) reaches t
 check through `praetorctl admission-check` (command text on stdin, exit `0` allow or
 `2` refuse on stderr) whenever `hooks.admission.enforce` is enabled in the selected operator
 settings, and fails closed if `praetorctl` is absent; the adopted interceptor written into
-other repositories does not read operator settings. A heavy step inside a script, or in a
-string handed to `sh -c`, is not seen. `internal/agenthook/admission_test.go`,
+other repositories does not read operator settings.
+
+The native pre-tool hook checks
+[script bodies](admission.md) after shell options, preserves quoted and escaped filenames,
+and searches `PATH` for direct bare `.sh` commands, while Bash looks in the current directory first.
+It follows literal `cd` and `pushd` operands before and within scripts and wrapper-local directory
+options such as `env -C`, and refuses ambiguous changes and relative `cd` or `pushd` when `CDPATH` is set.
+It reads scripts through the worktree root, skipping confirmed outside paths and refusing links that leave the worktree.
+Within a script, executable text such as `eval`, shell command strings, quoted command words and here-documents fed to a shell requires `praetorctl admit`.
+The hook reads the script when it judges the command, so it misses changes made between that read and the shell's own open.
+The check targets cooperative agents that forget `praetorctl admit`, and the admission host-slot lock provides a second barrier
+against host load by refusing unrelated non-gate steps in `praetorctl admit` while a gate runs
+([pull request 2044](https://github.com/tekmora/praetor/pull/2044)).
+`internal/agenthook/admission_test.go`,
 `internal/agenthook/admission_manifest_test.go`, `internal/agenthook/parity_test.go` and
 `cmd/standardsctl/hook_test.go` replay refused, admitted, scoped, job-capped and unreadable
 commands.
