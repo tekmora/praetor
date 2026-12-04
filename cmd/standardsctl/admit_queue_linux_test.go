@@ -92,6 +92,18 @@ func TestRemoteAdmitIgnoresMalformedCompletionDefault(t *testing.T) {
 	}
 }
 
+// TestRemoteAdmitRejectsMalformedFallbackCompletionDefault refuses before starting a remote step.
+func TestRemoteAdmitRejectsMalformedFallbackCompletionDefault(t *testing.T) {
+	f := newAdmitFixture(t)
+	f.inventory(t, "best")
+	t.Setenv(admitCompletionEnv, "invalid")
+	out, log, code := runAdmitCaptured(t, "--fallback", "local", "--", "sh", "-c", "echo ran")
+	if code == 0 || out != "" || strings.Contains(log, " admitted ") ||
+		!strings.Contains(log, admitCompletionEnv+" requires a boolean") {
+		t.Fatalf("malformed fallback default: exit %d, stdout %q, stderr %q", code, out, log)
+	}
+}
+
 // setLocalQueueFixtureOrigin builds a real checkout and puts the command in a subdirectory.
 func setLocalQueueFixtureOrigin(t *testing.T) {
 	t.Helper()

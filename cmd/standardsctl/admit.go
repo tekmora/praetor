@@ -138,10 +138,15 @@ var readExecutorList = admission.ReadExecutors
 // admitExecutorLease reserves a remote executor lease; tests delay its return past the wait budget.
 var admitExecutorLease = admission.AdmitExecutorLease
 
-// runRemoteAdmit loads the remote executor list, then waits for an admitted host and reserves its lease within what
-// is left of the --wait budget in waitCtx (the inherited-lease check and the list read may have spent part of it), and
-// executes the step remotely under ctx.
+// runRemoteAdmit validates local fallback, then loads and waits for a remote executor within waitCtx.
 func runRemoteAdmit(ctx, waitCtx context.Context, opts admitOptions, path string) error {
+	if opts.fallbackMode == "local" {
+		completion, err := opts.localCompletion(false)
+		if err != nil {
+			return err
+		}
+		opts.completion, opts.completionSet = completion, true
+	}
 	if path == "" {
 		return fmt.Errorf("%s must name the remote executor list, or use --local", admitExecutorsEnv)
 	}
@@ -321,7 +326,7 @@ func localBuilderDefault() string {
 	return "3"
 }
 
-// localCompletion reads the environment default only when entering the local queue without an explicit flag.
+// localCompletion resolves the local queue default unless the step is nested or the value is already set.
 func (opts admitOptions) localCompletion(nested bool) (bool, error) {
 	if nested || opts.completionSet {
 		return opts.completion, nil
