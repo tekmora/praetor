@@ -4,7 +4,7 @@ report-error refusing to remove drifted documentation asset tools/markdownlint/p
 error refusing to remove drifted documentation asset tools/markdownlint/package.json
 file .github/workflows/praetor-docs.yml sha256:4fd5c0776345353b4265c8cf0f317cbc8ca239d559bfb698611214d955c56c50
 file tools/markdownlint/package.json sha256:814f0b111bbd33310d28e9307d3ca07556631e895002729953c06f0c1ef6859a
-file tools/markdownlint/package-lock.json sha256:b7e28257db0c8e62f2cc201531dd960a8bfbc8ace79c886e429350d7960311df
+file tools/markdownlint/package-lock.json sha256:2d44132051e329b7690c484fad0cf16fab556cb378f1fddda55515f3133a4c13
 file tools/markdownlint/markdownlint-cli2.yaml sha256:42060c67164def939447628db4fab88d58a2c706ea6cb1204e36afb1aa25eef3
 file tools/markdownlint/verify.mjs sha256:14dca640b78da39e7dbbfcd388cf86736fe116d0ef7639383cab1a918537106a
 file tools/markdownlint/no-private-scratch-links.mjs sha256:73a69096db090123ba0285999d9fa6acb7154e2652011e52a4e2de1fd083fe07
@@ -16,7 +16,7 @@ report-error refusing to remove documentation asset tools/markdownlint/package.j
 error refusing to remove documentation asset tools/markdownlint/package.json with invalid line endings: text contains mixed LF and CRLF line endings
 file .github/workflows/praetor-docs.yml sha256:4fd5c0776345353b4265c8cf0f317cbc8ca239d559bfb698611214d955c56c50
 file tools/markdownlint/package.json sha256:478075b86e983158355cb48f3fdd7630b2217b5855be6bfa69c4428b6ae58a25
-file tools/markdownlint/package-lock.json sha256:b7e28257db0c8e62f2cc201531dd960a8bfbc8ace79c886e429350d7960311df
+file tools/markdownlint/package-lock.json sha256:2d44132051e329b7690c484fad0cf16fab556cb378f1fddda55515f3133a4c13
 file tools/markdownlint/markdownlint-cli2.yaml sha256:42060c67164def939447628db4fab88d58a2c706ea6cb1204e36afb1aa25eef3
 file tools/markdownlint/verify.mjs sha256:14dca640b78da39e7dbbfcd388cf86736fe116d0ef7639383cab1a918537106a
 file tools/markdownlint/no-private-scratch-links.mjs sha256:73a69096db090123ba0285999d9fa6acb7154e2652011e52a4e2de1fd083fe07

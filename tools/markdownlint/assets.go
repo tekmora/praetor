@@ -250,6 +250,8 @@ var priorDigests = map[string]string{
 	// the markdownlint 0.42.1, re2js 2.10.0 and parse5 8.1.1 lock update.
 	"154815f5ca6f8328f4d73a473ae27717042ea71c0e2faeadb81fe6f4e8aa1624": Directory + "/package.json",
 	"d17327f29300200731db5c52e6b25bf776cd4c5ff618851eb40621fd19fb0cf7": Directory + "/package-lock.json",
+	// package-lock.json before updates to @types/estree, ansi-regex, commander and vfile-message.
+	"b7e28257db0c8e62f2cc201531dd960a8bfbc8ace79c886e429350d7960311df": Directory + "/package-lock.json",
 	// verify.mjs before changedPathsSince used git diff -z and kept deleted paths.
 	"9c1f237ab6c0103e9c1ec4825f2dcce5270cb11d1deb603672c3c1da40e7b6cc": Directory + "/verify.mjs",
 	// Outgoing review-round text; fixture: verify.review-round1.mjs.txt.
