@@ -87,7 +87,7 @@ func admitUncappedLease(ctx context.Context, name string) (concurrent int, relea
 	if err != nil {
 		return 0, nil, err
 	}
-	roots, closeRoots, err := openLeaseRoots(name, dirs)
+	roots, closeRoots, err := openLeaseRoots("executor "+name+": lease directory", dirs)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -313,13 +313,13 @@ func peerExecutorLeaseNames(ctx context.Context, name, ownName string, root *os.
 // readExecutorLeaseEntries reaps stale local snapshot stages before enforcing the directory cap.
 func readExecutorLeaseEntries(ctx context.Context, name string, root *os.Root) ([]os.DirEntry, error) {
 	cutoff := time.Now().Add(-contextopt.MaxDuration)
-	for range 2 {
+	for pass := range 3 {
 		entries, err := readLeaseDirEntries(ctx, root)
 		if err != nil {
 			return nil, fmt.Errorf("executor %s: lease directory: %w", name, err)
 		}
 		capped := len(entries) > maxExecutorLeaseDirEntries
-		if name == localExecutor {
+		if name == localExecutor && pass < 2 {
 			entries, err = reapLocalSnapshotStages(ctx, root, entries, cutoff)
 			if err != nil {
 				return nil, fmt.Errorf("executor %s: remove abandoned stage: %w", name, err)
@@ -331,7 +331,7 @@ func readExecutorLeaseEntries(ctx context.Context, name string, root *os.Root) (
 		if len(entries) > maxExecutorLeaseDirEntries {
 			break
 		}
-		// The first read may have left entries past the cap unseen. Reopen after reaping.
+		// A capped read can leave unseen entries. Verify the listing after reaping.
 	}
 	return nil, fmt.Errorf("executor %s: %w (%d)", name, ErrExecutorLeaseCap, maxExecutorLeaseFiles)
 }
