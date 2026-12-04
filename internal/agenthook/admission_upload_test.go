@@ -11,11 +11,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/forge"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 const readyUploadNumber = 55
@@ -30,26 +32,52 @@ type uploadFixture struct {
 // newUploadFixture returns a test repository with a declared guard, shell scripts, and a stub pull request lookup.
 func newUploadFixture(t *testing.T) uploadFixture {
 	t.Helper()
+	t.Setenv("GH_HOST", "github.com")
 	policy, err := BuildPolicy(config.HookSettings{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	f := uploadFixture{policy: policy, repo: defaultAdmissionRepo(t), scratch: t.TempDir()}
-	f.guard = filepath.Join(f.repo, "push_guard.sh")
-	body := "git push origin x\n"
-	writeUploadFile(t, f.guard, body)
-	writeUploadFile(t, filepath.Join(f.scratch, "pusher.sh"), body)
+	f.guard = filepath.Join(f.repo, "push_guard")
+	body := "#!/bin/sh\nif [ \"$1\" = --check ]; then printf guard-check; exit 0; fi\ngit push origin x\n"
+	writeUploadExecutable(t, f.guard, body)
+	writeUploadFile(t, filepath.Join(f.scratch, "pusher.sh"), "git push origin x\n")
 	writeUploadFile(t, filepath.Join(f.scratch, "clean.sh"), "git status --short\n")
-	declaration := fmt.Sprintf("version: 1\nadoption:\n  push_guard:\n    path: push_guard.sh\n    sha256: %x\n", sha256.Sum256([]byte(body)))
-	writeUploadFile(t, filepath.Join(f.repo, config.ManifestFileName), declaration)
+	commitUploadDeclaration(t, f.repo, guardDeclaration("push_guard", body), "main")
+	leaseGit(t, f.repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
 	f.policy.WithAdmissionPullRequests(f.repo, fixtureUploadHeads)
 	return f
+}
+
+// guardDeclaration creates a fixture digest for an explicitly named script.
+func guardDeclaration(path, body string) string {
+	return fmt.Sprintf("version: 1\nadoption:\n  push_guard:\n    path: %s\n    sha256: %x\n", path, sha256.Sum256([]byte(body)))
+}
+
+// commitUploadDeclaration writes the test manifest into a commit referenced by the fixture's origin branch.
+func commitUploadDeclaration(t *testing.T, dir, declaration, branch string) {
+	t.Helper()
+	writeUploadFile(t, filepath.Join(dir, config.ManifestFileName), declaration)
+	leaseGit(t, dir, "add", "--", config.ManifestFileName)
+	tree := leaseGit(t, dir, "write-tree")
+	commit := leaseGit(t, dir, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+		"commit-tree", tree, "-p", "HEAD", "-m", "guard fixture")
+	leaseGit(t, dir, "update-ref", "HEAD", commit)
+	leaseGit(t, dir, "update-ref", "refs/remotes/origin/"+branch, commit)
 }
 
 // writeUploadFile writes a fixture file with owner-only permissions and fails the test on a write error.
 func writeUploadFile(t *testing.T, path, body string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// writeUploadExecutable plants a shell script that can be resolved as an executable.
+func writeUploadExecutable(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(body), 0o700); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -82,9 +110,21 @@ func fixtureUploadWithoutPullRequests(t *testing.T, dir string, policy *Policy) 
 // TestRefUploadReference mirrors the lane's executable, read-only and malformed-text cases.
 func TestRefUploadReference(t *testing.T) {
 	f := newUploadFixture(t)
-	for _, tc := range uploadReferenceCases(f) {
+	assertUploadCases(t, f, uploadReferenceCases(f))
+}
+
+// assertUploadCases checks a command's disposition and, for refusals, the specific diagnostic.
+func assertUploadCases(t *testing.T, f uploadFixture, cases []uploadCase) {
+	t.Helper()
+	assertUploadDecisions(t, f.policy.Command, cases)
+}
+
+// assertUploadDecisions compares fixture commands against one layer of upload policy.
+func assertUploadDecisions(t *testing.T, judge func(string) Verdict, cases []uploadCase) {
+	t.Helper()
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := f.policy.Command(tc.command)
+			got := judge(tc.command)
 			if tc.want == "" {
 				if got.Outcome != Allow {
 					t.Fatalf("%q: %v", tc.command, got)
@@ -120,11 +160,11 @@ func uploadReferenceCases(f uploadFixture) []uploadCase {
 		{"api_method", "gh api repos/lusoris/fae/git/refs/heads/x -X PATCH -f sha=abc", ready},
 		{"api_attached_method", "gh api -XPATCH repos/lusoris/fae/git/refs/heads/x", ready},
 		{"api_create", "gh api repos/lusoris/fae/git/refs -f ref=refs/heads/y -f sha=abc", ready},
-		{"heredoc", "cat > /t/f <<'EOF'\ngit push\nEOF", ready},
+		{"heredoc_data", "cat > /t/f <<'EOF'\ngit push\nEOF", ""},
+		{"heredoc_shell", "bash <<'EOF'\ngit push\nEOF", ready},
 		{"unbalanced", "echo 'unbalanced\ngit push", "upload in unreadable shell text"},
 		{"guard", "bash " + f.guard + " " + f.repo, ""},
 		{"cd_and_timeout_guard", "cd " + f.repo + " && timeout 900 bash " + f.guard, ""},
-		{"guard_check", "bash " + f.guard + " --check", ""},
 		{"status", "git status --short", ""},
 		{"log", "git log --format=%s | head", ""},
 		{"quoted_report", `post "REPORT raw git push onto a ready PR"`, ""},
@@ -133,6 +173,214 @@ func uploadReferenceCases(f uploadFixture) []uploadCase {
 		{"clean_script", "bash " + filepath.Join(f.scratch, "clean.sh"), ""},
 		{"grep", "grep -c push_guard /t/notes.txt", ""},
 	}
+}
+
+// TestRefUploadGuardCheck verifies the fixture's check branch and upload branch using a dummy Git command.
+func TestRefUploadGuardCheck(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses the POSIX shell and executable script discovery")
+	}
+	f := newUploadFixture(t)
+	assertUploadCases(t, f, []uploadCase{{"check", "bash " + f.guard + " --check", ""}})
+	writeUploadExecutable(t, filepath.Join(f.scratch, "git"), "#!/bin/sh\nprintf stub-push\n")
+	ctx, err := util.WithCommandEnvironmentEntry(t.Context(), "PATH", f.scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ arg, want string }{{"--check", "guard-check"}, {"upload", "stub-push"}} {
+		out, err := util.RunCommand(ctx, f.repo, "sh", f.guard, tc.arg)
+		if err != nil || out != tc.want {
+			t.Fatalf("guard %s = %q, %v; want %q", tc.arg, out, err, tc.want)
+		}
+	}
+}
+
+// TestRefUploadConfiguredAliases covers local aliases, lookup after -C, shell aliases and a broken configuration.
+func TestRefUploadConfiguredAliases(t *testing.T) {
+	f := newUploadFixture(t)
+	nested := filepath.Join(f.repo, "dir")
+	leaseGit(t, f.repo, "config", "alias.publish", "push origin x")
+	leaseGit(t, nested, "config", "alias.publish", "push origin draft")
+	leaseGit(t, f.repo, "config", "alias.shellpush", "!git push")
+	leaseGit(t, f.repo, "config", "alias.showshort", "status --short")
+	leaseGit(t, f.repo, "config", "alias.status", "push origin x")
+	leaseGit(t, f.repo, "config", "alias.chain", "publish")
+	leaseGit(t, f.repo, "config", "alias.PublishExact.command", "push origin x")
+	leaseGit(t, f.repo, "config", "alias.with-option", "-c core.abbrev=12 push origin x")
+	assertUploadCases(t, f, []uploadCase{
+		{"configured", "git publish", "#55 is ready"},
+		{"different_checkout", "git -C dir publish", ""},
+		{"chained", "git chain", "#55 is ready"},
+		{"subsection", "git PublishExact", "#55 is ready"},
+		{"subsection_case", "git publishexact", ""},
+		{"alias_option", "git with-option", "#55 is ready"},
+		{"shell", "git shellpush origin x", "#55 is ready"},
+		{"inline_shell", "git -c 'alias.p=!git push origin x' p", "#55 is ready"},
+		{"read_only", "git showshort", ""},
+		{"builtin_precedes_alias", "git status", ""},
+	})
+	writeUploadFile(t, filepath.Join(f.repo, ".git", "config"), "[alias\npublish = push origin x\n")
+	assertUploadCases(t, f, []uploadCase{{"bad_config", "git publish", "cannot read Git alias publish"}})
+}
+
+// TestRefUploadRuntimeAndCwd covers runtime command positions and ambiguous directory changes.
+func TestRefUploadRuntimeAndCwd(t *testing.T) {
+	f := newUploadFixture(t)
+	assertUploadCases(t, f, []uploadCase{
+		{"variable_command", `"$client" push origin x`, "runtime command position"},
+		{"computed_command", `$(printf git) send-pack origin x`, "runtime command position"},
+		{"nonupload_expansion", `"$client" status`, ""},
+		{"cd_expansion", `cd "$target" && git push origin x`, "working directory of the upload is ambiguous"},
+		{"cd_previous", "cd -; git push origin x", "working directory of the upload is ambiguous"},
+		{"pushd", "pushd dir; git push origin x", "working directory of the upload is ambiguous"},
+		{"popd", "popd; git push origin x", "working directory of the upload is ambiguous"},
+		{"wrapped_cd", `command cd "$target"; git push origin draft`, "working directory of the upload is ambiguous"},
+		{"git_dir_override", "GIT_DIR=elsewhere git push origin x", "working directory of the upload is ambiguous"},
+		{"subshell_cd", "(cd dir); git push origin x", "working directory of the upload is ambiguous"},
+		{"literal_cd", "cd dir && git push origin x", "#55 is ready"},
+		{"conditional_cd", "cd dir && git push origin draft; git push origin x", "working directory of the upload is ambiguous"},
+		{"unreadable_splice", "git \\\npush '", "upload in unreadable shell text"},
+		{"unreadable_literal", "printf 'git push", "upload in unreadable shell text"},
+		{"parseable_literal", "printf 'git push' # git push", ""},
+	})
+}
+
+// TestRefUploadExecutableScripts distinguishes invoked scripts from arguments naming those scripts.
+func TestRefUploadExecutableScripts(t *testing.T) {
+	f := newUploadFixture(t)
+	script := filepath.Join(f.scratch, "upload-fixture")
+	writeUploadExecutable(t, script, "#!/usr/bin/env bash\ngit push origin x\n")
+	t.Setenv("PATH", f.scratch+string(os.PathListSeparator)+os.Getenv("PATH"))
+	assertUploadCases(t, f, []uploadCase{
+		{"cat_argument", "cat " + filepath.Join(f.scratch, "pusher.sh"), ""},
+		{"grep_argument", "grep git " + filepath.Join(f.scratch, "pusher.sh"), ""},
+		{"editor_argument", "editor-fixture " + filepath.Join(f.scratch, "pusher.sh"), ""},
+		{"source_script", ". " + filepath.Join(f.scratch, "pusher.sh"), "#55 is ready"},
+		{"shell_operand", "bash " + script, "#55 is ready"},
+		{"extensionless_path", script, "#55 is ready"},
+		{"extensionless_guard", f.guard, ""},
+		{"unresolved", "unknown-upload-fixture", ""},
+	})
+	if runtime.GOOS != "windows" {
+		assertUploadCases(t, f, []uploadCase{{"path_lookup", "upload-fixture", "#55 is ready"}})
+	}
+}
+
+// TestRefUploadCommittedGuard refuses a planted worktree or index declaration and accepts an origin guard.
+func TestRefUploadCommittedGuard(t *testing.T) {
+	f := newUploadFixture(t)
+	const body = "git push origin x\n"
+	path := filepath.Join(f.repo, "planted.sh")
+	writeUploadFile(t, path, body)
+	writeUploadFile(t, filepath.Join(f.repo, config.ManifestFileName), guardDeclaration("planted.sh", body))
+	assertUploadCases(t, f, []uploadCase{{"worktree_only", "bash " + path, "#55 is ready"}})
+	leaseGit(t, f.repo, "add", "--", config.ManifestFileName)
+	assertUploadCases(t, f, []uploadCase{{"index_only", "bash " + path, "#55 is ready"}})
+	assertUploadCases(t, f, []uploadCase{{"committed_guard", "bash " + f.guard, ""}})
+	leaseGit(t, f.repo, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+	base := "repository:\n  default_branch: trunk\n"
+	commitUploadDeclaration(t, f.repo, guardDeclaration("planted.sh", body)+base, "trunk")
+	assertUploadCases(t, f, []uploadCase{{"declared_committed_base", "bash " + path, ""}})
+}
+
+// TestRefUploadEvalAndStdin covers each literal source and refusal for visible uploads in opaque sources.
+func TestRefUploadEvalAndStdin(t *testing.T) {
+	f := newUploadFixture(t)
+	assertUploadCases(t, f, []uploadCase{
+		{"eval_quoted", "eval 'git push origin x'", "#55 is ready"},
+		{"eval_words", "eval git push origin x", "#55 is ready"},
+		{"eval_expansion", `eval "git push origin $branch"`, "eval input depends on shell expansion"},
+		{"eval_runtime_command", `eval "$program push origin x"`, "eval input depends on shell expansion"},
+		{"eval_status", "eval 'git status'", ""},
+		{"echo_pipe", "echo 'git push origin x' | bash -s -- arg", "#55 is ready"},
+		{"echo_option_draft", "echo -n 'git push origin draft' | sh", ""},
+		{"printf_pipe", "printf '%s\\n' 'git push origin x' | sh", "#55 is ready"},
+		{"here_string", "bash <<<'git push origin x'", "#55 is ready"},
+		{"here_string_spaced", "bash <<< 'git push origin x'", "#55 is ready"},
+		{"other_descriptor", "bash 3<<'EOF'\ngit push origin x\nEOF", ""},
+		{"different_heredoc", "cat <<'DATA'; bash <<'CODE'\ngit push origin x\nDATA\ngit status\nCODE", ""},
+		{"multiple_heredocs", "cat <<'DATA'; bash 0<<-'CODE'\ngit status\nDATA\n\tgit push origin x\n\tCODE", "#55 is ready"},
+		{"dynamic_pipe", "generate 'git push origin x' | sh", "shell stdin containing an upload is not literal"},
+		{"plain_stdin", "bash -s", ""},
+	})
+}
+
+// TestRefUploadNestedHostAdmission refuses a nested draft push that lacks an admission form.
+func TestRefUploadNestedHostAdmission(t *testing.T) {
+	f := newUploadFixture(t)
+	f.policy.admission.enforceHost = true
+	f.policy.WithAdmissionHost(stubHost(30, 80), 32)
+	assertUploadCases(t, f, []uploadCase{
+		{"nested_unadmitted", "bash -c 'git push origin draft'", "heavy step needs host admission"},
+		{"nested_admitted", "bash -c 'PRAETOR_ADMIT=git-push git push origin draft'", ""},
+	})
+}
+
+// TestRefUploadLaunchers checks wrapper options and refuses a visible upload behind an unknown launcher.
+func TestRefUploadLaunchers(t *testing.T) {
+	f := newUploadFixture(t)
+	judge := func(command string) Verdict {
+		return f.policy.admission.judgeRefUploads(t.Context(), f.repo, command, false)
+	}
+	assertUploadDecisions(t, judge, []uploadCase{
+		{"sudo", "sudo -u nobody git push origin x", "#55 is ready"},
+		{"doas", "doas -u nobody git push origin x", "#55 is ready"},
+		{"run0", "run0 --chdir dir git push origin x", "#55 is ready"},
+		{"pkexec", "pkexec --user nobody git push origin x", "#55 is ready"},
+		{"nohup", "nohup git push origin x", "#55 is ready"},
+		{"setsid", "setsid --wait git push origin x", "#55 is ready"},
+		{"stdbuf", "stdbuf -o L git push origin x", "#55 is ready"},
+		{"ionice", "ionice -c 2 git push origin x", "#55 is ready"},
+		{"env_split", "env -S 'git push' origin x", "#55 is ready"},
+		{"unknown", "unknown-launcher -- git push origin x", "unrecognized launcher"},
+		{"data_only", "echo git push origin x", ""},
+	})
+}
+
+// TestRefUploadGraphQL checks the ref mutation names, query files and a read-only query.
+func TestRefUploadGraphQL(t *testing.T) {
+	f := newUploadFixture(t)
+	queryFile := filepath.Join(f.scratch, "refs.graphql")
+	writeUploadFile(t, queryFile, "mutation($id: ID!) { alias: updateRefs(input:{repositoryId:$id,refUpdates:[]}) { clientMutationId } }")
+	assertUploadCases(t, f, []uploadCase{
+		{"create", "gh api graphql -f 'query=mutation { createRef(input:{repositoryId:\"R_1\",name:\"refs/heads/x\",oid:\"abc\"}) { clientMutationId } }'", "node IDs cannot be resolved"},
+		{"update", "gh api graphql -f 'query=mutation { updateRef(input:{refId:\"REF_1\",oid:\"abc\"}) { clientMutationId } }'", "node IDs cannot be resolved"},
+		{"delete", "gh api graphql -f 'query=mutation { deleteRef(input:{refId:\"REF_1\"}) { clientMutationId } }'", "node IDs cannot be resolved"},
+		{"query_file", "gh api graphql -F query=@" + queryFile, "node IDs cannot be resolved"},
+		{"opaque", `gh api graphql -f "query=$query"`, "GraphQL request body is not literal"},
+		{"query", "gh api graphql -f 'query=query { viewer { login } }'", ""},
+	})
+}
+
+// TestRefUploadAPIHosts checks environment, command-local and explicit API hosts without using gh authentication.
+func TestRefUploadAPIHosts(t *testing.T) {
+	f := newUploadFixture(t)
+	command := "gh api repos/lusoris/fae/git/refs/heads/draft -X PATCH"
+	t.Setenv("GH_HOST", "enterprise.example")
+	assertUploadCases(t, f, []uploadCase{
+		{"environment", command, `unsupported GitHub host "enterprise.example"`},
+		{"option_overrides_environment", command + " --hostname github.com", ""},
+		{"absolute_endpoint", "gh api https://api.github.com/repos/lusoris/fae/git/refs/heads/draft -X PATCH", ""},
+		{"command_assignment", "GH_HOST=other.example " + command, `unsupported GitHub host "other.example"`},
+		{"nested_assignment", "env GH_HOST=other.example bash -c '" + command + "'", `unsupported GitHub host "other.example"`},
+	})
+	t.Setenv("GH_HOST", "")
+	assertUploadCases(t, f, []uploadCase{{"configured_default_unknown", command, "configured default host is unknown"}})
+}
+
+// TestRefUploadPullRequestStatePerCall checks that successive commands observe fresh pull request state.
+func TestRefUploadPullRequestStatePerCall(t *testing.T) {
+	f := newUploadFixture(t)
+	draft := true
+	f.policy.WithAdmissionPullRequests(f.repo, func(_ context.Context, target PushTarget) ([]forge.PullRequestHead, error) {
+		return []forge.PullRequestHead{{
+			Number: readyUploadNumber, State: forge.PullRequestStateOpen, HeadBranch: target.Branch, Draft: draft,
+		}}, nil
+	})
+	const command = "git push origin x"
+	assertUploadCases(t, f, []uploadCase{{"draft", command, ""}})
+	draft = false
+	assertUploadCases(t, f, []uploadCase{{"now_ready", command, "#55 is ready"}})
 }
 
 // TestRefUploadDryRun allows literal dry runs and checks real uploads against ready heads.

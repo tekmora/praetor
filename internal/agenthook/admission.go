@@ -125,6 +125,7 @@ type pushJudgement struct {
 	scopeMissing  []string
 	pushLabel     string
 	notice        string
+	apiHost       string
 	api           *refAPIWrite
 }
 
