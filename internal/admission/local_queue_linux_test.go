@@ -816,41 +816,92 @@ func assertQueuePoll(t *testing.T, ctx context.Context, ticket *localQueueTicket
 	return drop
 }
 
-// TestLocalQueueDirectoryDeadlineKeepsReadError preserves the cause of a cwd failure after the deadline.
+// TestLocalQueueDirectoryDeadlineKeepsReadError preserves ENOENT when the reply and deadline are both ready.
 func TestLocalQueueDirectoryDeadlineKeepsReadError(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		worker := newQueueDirectoryWorker()
+		defer close(worker.requests)
 		ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
 		defer cancel()
-		dir, err := queueWorkingDirectory(ctx, func() (string, error) {
-			<-ctx.Done()
-			return "", syscall.ENOENT
-		})
+		if !worker.start(func() (string, error) { return "", syscall.ENOENT }) {
+			t.Fatal("idle directory worker refused read")
+		}
+		synctest.Wait()
+		<-ctx.Done()
+		dir, err := worker.wait(ctx)
 		if dir != "" || !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, syscall.ENOENT) {
-			t.Fatalf("cwd read after deadline: %q, %v", dir, err)
+			t.Fatalf("cwd error at deadline: %q, %v", dir, err)
 		}
 	})
 }
 
-// TestLocalQueueDirectoryDeadline checks that repeated expired reads leave no goroutines behind.
+// TestLocalQueueDirectoryDeadline checks deadline, busy refusal, goroutine count, and worker reuse.
 func TestLocalQueueDirectoryDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		before := runtime.NumGoroutine()
+		worker := newQueueDirectoryWorker()
+		defer close(worker.requests)
+		const stall = 2 * queueDirectoryTimeout
+		defer time.Sleep(stall)
 		read := func() (string, error) {
-			time.Sleep(2 * queueDirectoryTimeout)
+			time.Sleep(stall)
 			return "/fixture", nil
 		}
-		for range 8 {
-			ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
-			dir, err := queueWorkingDirectory(ctx, read)
-			cancel()
-			if dir != "" || !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("directory deadline: %q, %v", dir, err)
-			}
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+		dir, err := worker.workingDirectory(ctx, read)
+		cancel()
+		if dir != "" || !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != time.Millisecond {
+			t.Fatalf("stalled directory read took %s: %q, %v", time.Since(start), dir, err)
 		}
-		if after := runtime.NumGoroutine(); after > before {
-			// Give any regressed asynchronous reads time to finish inside the test.
-			time.Sleep(2 * queueDirectoryTimeout)
+		start = time.Now()
+		var refused [8]error
+		for i := range refused {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+			_, refused[i] = worker.workingDirectory(ctx, read)
+			cancel()
+		}
+		synctest.Wait()
+		if after := runtime.NumGoroutine(); after > before+1 {
 			t.Fatalf("repeated expired reads grew goroutines from %d to %d", before, after)
+		}
+		assertDirectoryReadsRefused(t, refused[:], time.Since(start))
+		time.Sleep(stall)
+		synctest.Wait()
+		dir, err = worker.workingDirectory(t.Context(), func() (string, error) { return "/fixture", nil })
+		if dir != "/fixture" || err != nil {
+			t.Fatalf("directory after stalled read completed: %q, %v", dir, err)
+		}
+	})
+}
+
+// assertDirectoryReadsRefused checks that calls never wait for the busy worker.
+func assertDirectoryReadsRefused(t *testing.T, refused []error, elapsed time.Duration) {
+	t.Helper()
+	for i, err := range refused {
+		if !errors.Is(err, errQueueDirectoryBusy) || elapsed != 0 {
+			t.Fatalf("read %d while busy: %v, total elapsed %s", i, err, elapsed)
+		}
+	}
+}
+
+// TestLocalQueueDirectoryCancellation returns even when the canceled caller's read is still running.
+func TestLocalQueueDirectoryCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		worker := newQueueDirectoryWorker()
+		defer close(worker.requests)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		release := make(chan struct{})
+		defer close(release)
+		start := time.Now()
+		dir, err := worker.workingDirectory(ctx, func() (string, error) {
+			cancel()
+			<-release
+			return "/fixture", nil
+		})
+		if dir != "" || !errors.Is(err, context.Canceled) || time.Since(start) != 0 {
+			t.Fatalf("canceled directory read took %s: %q, %v", time.Since(start), dir, err)
 		}
 	})
 }

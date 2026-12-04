@@ -327,8 +327,9 @@ func contendForLastLocalSlot(t *testing.T, ctx context.Context) (func(), <-chan 
 			}
 			results <- r
 		}()
+		// Let each same-process contender reach the held lock before starting another cwd read.
+		synctest.Wait()
 	}
-	synctest.Wait()
 	if len(results) != 0 {
 		t.Fatalf("%d contenders returned while the directory was locked", len(results))
 	}
