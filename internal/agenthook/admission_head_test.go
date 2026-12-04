@@ -35,9 +35,9 @@ func TestAdmission_GitPushHead_OpenFirst(t *testing.T) {
 	boundQueries := strings.TrimSuffix(strings.Repeat("open,", forge.HeadPullRequestsMaxPages), ",")
 	ceiling := fmt.Sprintf("open pull request head listing for %q exceeded %d pages of %d items", "topic", forge.HeadPullRequestsMaxPages, forge.HeadPullRequestsPerPage)
 	cases := []headAdmissionCase{
-		{name: "hundred_plus_closed_and_open", terminal: "closed", open: true},
-		{name: "open_on_page_two", terminal: "merged", open: true, openPage: 2, openFullPages: 1, wantQueries: "open,open"},
-		{name: "open_on_last_page", terminal: "merged", open: true, openPage: forge.HeadPullRequestsMaxPages, openFullPages: forge.HeadPullRequestsMaxPages, wantQueries: boundQueries},
+		{name: "hundred_plus_closed_and_open", terminal: "closed", open: true, want: "#122 is ready for review"},
+		{name: "open_on_page_two", terminal: "merged", open: true, openPage: 2, openFullPages: 1, wantQueries: "open,open", want: "#122 is ready for review"},
+		{name: "open_on_last_page", terminal: "merged", open: true, openPage: forge.HeadPullRequestsMaxPages, openFullPages: forge.HeadPullRequestsMaxPages, wantQueries: boundQueries, want: "#122 is ready for review"},
 		{name: "open_page_bound", terminal: "merged", openFullPages: forge.HeadPullRequestsMaxPages, want: ceiling, wantQueries: boundQueries},
 		{name: "open_exhausted_after_full_page", terminal: "merged", openFullPages: 1, want: "#121 is MERGED", wantQueries: "open,open,closed"},
 		{name: "open_exhausted_on_last_page", openFullPages: forge.HeadPullRequestsMaxPages - 1, wantQueries: strings.Repeat("open,", forge.HeadPullRequestsMaxPages) + "closed"},

@@ -81,7 +81,11 @@ func TestPolicyLeaseSHAPlanted(t *testing.T) {
 		t.Run(command, func(t *testing.T) {
 			verdict := policy(t).WithWorkDir(dir).Command(command)
 			assertLeaseSHARefusal(t, verdict, bad, dir)
-			assertLeaseHook(t, dir, command, false)
+			var reason string
+			if strings.HasPrefix(command, "git push --force-with-lease") {
+				reason = verdict.Reason
+			}
+			assertLeaseHook(t, policy(t), dir, command, false, reason)
 		})
 	}
 }
@@ -107,10 +111,10 @@ func TestPolicyLeaseSHAPlantedWindowsPath(t *testing.T) {
 }
 
 // assertLeaseHook checks the pre-tool protocol as well as the policy's decision.
-func assertLeaseHook(t *testing.T, dir, command string, allow bool) {
+func assertLeaseHook(t *testing.T, policy *Policy, dir, command string, allow bool, reason string) {
 	t.Helper()
 	response := Run(t.Context(), Invocation{
-		Client: "lefthook", Event: "pre-tool", WorkDir: dir, Policy: policy(t), Getenv: noEnvironment,
+		Client: "lefthook", Event: "pre-tool", WorkDir: dir, Policy: policy, Getenv: noEnvironment,
 		Stdin: bytes.NewReader(commandPayload(t, map[string]any{"tool_input": map[string]string{"command": command}})),
 	})
 	wantExit := 1
@@ -118,8 +122,8 @@ func assertLeaseHook(t *testing.T, dir, command string, allow bool) {
 		wantExit = 0
 	}
 	marker := bytes.Equal(response.Stdout, []byte(CommandPolicyMarker+"\n"))
-	if response.ExitCode != wantExit || marker != allow {
-		t.Fatalf("allow %v, response %s", allow, response.String())
+	if response.ExitCode != wantExit || marker != allow || !strings.Contains(string(response.Stderr), reason) {
+		t.Fatalf("allow %v, want reason %q, response %s", allow, reason, response.String())
 	}
 }
 
@@ -155,7 +159,8 @@ func TestPolicyLeaseSHAPositiveAndBoundary(t *testing.T) {
 			t.Errorf("%s: %+v", command, verdict)
 		}
 	}
-	assertLeaseHook(t, dir, "git push --force-with-lease=main:"+sha, true)
+	fixturePolicy := fixtureUploadWithoutPullRequests(t, dir, policy(t))
+	assertLeaseHook(t, fixturePolicy, dir, "git push --force-with-lease=main:"+sha+" origin main", true, "")
 }
 
 // TestPolicyLeaseSHARepositorySelection checks explicit targets and failures without fallback.
@@ -301,7 +306,7 @@ func TestPolicyLeaseSHAExistingRefusals(t *testing.T) {
 	}{
 		{"builtin", policy(t), command + " --no-verify", "verification evasion"},
 		{"operator", policy(t, "--force-with-lease"), command, "operator"},
-		{"admission", &Policy{admission: &admissionCheck{}}, command, "heavy-step check:"},
+		{"admission", &Policy{admission: &admissionCheck{enforceHost: true}}, command, "heavy-step check:"},
 		{"worktree", &Policy{worktrees: &worktreeCheck{}}, command, "git worktree add check:"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
