@@ -56,24 +56,58 @@ wrong mode, and any entry at `/run/user/<uid>` that is not the user's own 0700 d
 cannot be read, is refused rather than skipped, since it may hold live leases.
 An outer local admission writes its pending request beside the leases before polling.
 This queue holds up to 256 live requests per user across both lease directories. Each
-request records its process ID and kernel start tick, entry time, class, label and working
-directory in a private, atomically published file. When the request is admitted, refused,
-cancelled or times out, admission removes its record. Every queue scan drops records for
-missing processes or reused process IDs and refuses malformed or oversized records.
+request records its process ID and kernel start tick, entry time, deadline, class, host
+thresholds, builder cap, label and working directory in a private, atomically published
+file. Admission removes its own record on success, refusal, cancellation or timeout.
+Queue scans also remove expired requests and records with missing, exited or reused process IDs.
+Cleanup may wait up to five seconds for a scan to release the directory lock after
+`--wait` ends. The admission decision still uses the original deadline.
 
-Only the head of the queue may claim a free slot after its host thresholds pass. The
-queue orders product completions first, then the earliest entry time, then the lowest
-process ID. Each wait line shows the request's current position and the longest wait
-across both classes. When all slots are occupied, the line includes the occupancy, for
-example `admit: local builders 3 of 3 busy; queue position 2/4, oldest wait 3m12s`.
+The queue puts product completions first. Within each class it uses Linux monotonic
+registration order, with process ID and filename as tie-breakers. Wall time provides the
+displayed wait duration. Each poll can claim a slot only when no earlier request passes
+its own host thresholds and builder cap on the same reading. A skipped waiter keeps its
+place for the next reading. The wait line shows the position among eligible requests,
+the total number of pending requests, and the longest wait across both classes. When
+host thresholds pass and the caller's cap is reached, it includes the occupancy, for example
+`admit: local builders 3 of 3 busy; queue position 1/4, oldest wait 3m12s`.
+
+A live, eligible head that stops polling, including one stopped by `SIGSTOP`, holds every
+later request until it resumes, exits, or its own `--wait` expires. Another waiter removes
+the expired record on its next scan. If the stopped process also holds a directory lock,
+other scans can refuse after their lock deadline. Records written by older versions lack a stored
+deadline and remain until their owner cleans up or exits. The queue has no aging. A steady
+stream of eligible product completions can keep a plain request waiting until its own
+`--wait` expires.
+
+A full queue refuses the next entrant with `local admission queue is full (256 waiters)`.
+For malformed JSON, invalid fields or an oversized record, admission reports the path
+and one of these errors:
+
+- `local admission queue: <path>: malformed record: <JSON error>`
+- `local admission queue: <path>: malformed record fields`
+- `local admission queue: <path>: util: file exceeds the read limit (16384 bytes)`
+
+Very large files can hit the underlying snapshot reader's size limit first and report
+`source exceeds 1048576 bytes: util: file exceeds the read limit` after the path.
+Scans leave invalid records in place because they cannot verify ownership and liveness.
+Cancel the owning admission if it is still running. If the named record remains, stop
+local admission attempts, move that `pending-*.json` file out of the lease directory
+for inspection, and retry. Leave the builder lease files in place.
 
 Use `--completion` on a push or merge completion step. `PRAETOR_ADMIT_COMPLETION=true`
 sets the flag's default and `--completion=false` overrides it. Set
 `PRAETOR_ADMIT_PRODUCT_REPOS` to a comma-separated list of `owner/name` entries, such as
-`acme/editor,acme/renderer`. Admission compares those entries with the repository path of
-the working directory's network `origin` remote, using a local Git configuration read.
-With an unset or empty product list, the step joins the plain class. When all requests
-are plain, the queue uses entry time and process ID alone.
+`acme/editor,acme/renderer`. Admission compares those entries case-insensitively with the
+repository path of the working directory's network `origin` remote. The local Git read
+has an eight-second deadline within `--wait`, separate from the lease I/O budget. A read
+failure prints `local admission queue: origin read failed; using plain class`. An unset
+product list or origin, and an origin outside the product list, also yield the plain class.
+
+Queue registration and validation live in [local_queue_unix.go](../../internal/admission/local_queue_unix.go).
+Eligibility, reservation and cleanup live in [local_queue_wait_unix.go](../../internal/admission/local_queue_wait_unix.go).
+The [queue tests](../../internal/admission/local_queue_linux_test.go) cover order, expiry,
+cleanup and limits. The [CLI tests](../../cmd/standardsctl/admit_queue_linux_test.go) cover completion priority.
 
 Known limits of the local cap, each tracked for a follow-up change:
 

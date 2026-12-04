@@ -24,11 +24,6 @@ func inheritedLocalLease(context.Context, int) (bool, error) {
 	return false, CheckLocalPlatform()
 }
 
-// waitLocal refuses platforms without local admission.
-func (Waiter) waitLocal(context.Context, string, int) (Verdict, func() error, error) {
-	return Verdict{}, nil, CheckLocalPlatform()
-}
-
 // executorLeaseDir refuses on non-Unix platforms: the private runtime directory that holds leases and pinned host keys
 // is a Unix construct, and remote executors already refuse here (AdmitExecutorLease).
 func executorLeaseDir(_ context.Context, name string) (string, error) {

@@ -354,26 +354,37 @@ func TestLocalBuilderCap_ContendedLastSlot(t *testing.T) {
 		})
 	})
 	t.Run("release after budget", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			localBuilderFixture(t, "3")
-			ctx, cancel := context.WithTimeout(rootContext(), time.Second)
-			defer cancel()
-			start := time.Now()
-			release, pending := contendForLastLocalSlot(t, ctx)
-			_, unlock := lockLocalFixtureDirectory(t, ctx)
-			// The loser's next poll must queue for the lock across its deadline.
-			time.Sleep(150 * time.Millisecond)
-			release()
-			unlock()
-			second := <-pending
-			if second.verdict.Admit || second.release != nil || !errors.Is(second.err, context.DeadlineExceeded) {
-				t.Fatalf("late contender: %+v, %v", second.verdict, second.err)
-			}
-			if elapsed := second.at.Sub(start); elapsed != 50*time.Millisecond {
-				t.Fatalf("late contender returned after %s", elapsed)
-			}
-		})
+		synctest.Test(t, assertContenderTimeoutCleanup)
 	})
+}
+
+// assertContenderTimeoutCleanup holds the scan lock beyond the loser's deadline.
+func assertContenderTimeoutCleanup(t *testing.T) {
+	t.Helper()
+	localBuilderFixture(t, "3")
+	ctx, cancel := context.WithTimeout(rootContext(), time.Second)
+	defer cancel()
+	start := time.Now()
+	release, pending := contendForLastLocalSlot(t, ctx)
+	dir, unlock := lockLocalFixtureDirectory(t, ctx)
+	const held = 150 * time.Millisecond
+	time.Sleep(held)
+	synctest.Wait()
+	if len(pending) != 0 {
+		t.Fatal("late contender returned before its queue cleanup could take the lock")
+	}
+	release()
+	unlock()
+	second := <-pending
+	if second.verdict.Admit || second.release != nil || !errors.Is(second.err, context.DeadlineExceeded) {
+		t.Fatalf("late contender: %+v, %v", second.verdict, second.err)
+	}
+	if elapsed := second.at.Sub(start); elapsed != held {
+		t.Fatalf("late contender returned after %s", elapsed)
+	}
+	if records, err := filepath.Glob(filepath.Join(dir, "pending-*.json")); err != nil || len(records) != 0 {
+		t.Fatalf("pending records after timeout cleanup: %v, %v", records, err)
+	}
 }
 
 // assertLocalQueueFull requires the waiter to report occupancy and withhold the step.
