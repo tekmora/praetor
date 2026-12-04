@@ -77,6 +77,7 @@ func writeUploadFile(t *testing.T, path, body string) {
 // writeUploadExecutable plants a shell script that can be resolved as an executable.
 func writeUploadExecutable(t *testing.T, path, body string) {
 	t.Helper()
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission, go_file-permissions_rule-fileperm -- the fixture is an executable script resolved through PATH; owner-only execute is the narrowest working mode.
 	if err := os.WriteFile(path, []byte(body), 0o700); err != nil {
 		t.Fatal(err)
 	}
