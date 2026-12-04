@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -268,7 +269,7 @@ const maxExecutorLeaseDirEntries = 1024
 // countExecutorLeases tallies the active advisory file locks currently held for the specified
 // executor, refusing admission when lock files exceed maxExecutorLeaseFiles.
 func countExecutorLeases(ctx context.Context, name, ownName string, root *os.Root) (int, error) {
-	peers, err := peerExecutorLeaseNames(name, ownName, root)
+	peers, err := peerExecutorLeaseNames(ctx, name, ownName, root)
 	if err != nil {
 		return 0, err
 	}
@@ -286,8 +287,8 @@ func countExecutorLeases(ctx context.Context, name, ownName string, root *os.Roo
 }
 
 // peerExecutorLeaseNames lists peer .lock filenames in root and refuses when total .lock files exceed maxExecutorLeaseFiles.
-func peerExecutorLeaseNames(name, ownName string, root *os.Root) ([]string, error) {
-	entries, err := readExecutorLeaseEntries(name, root)
+func peerExecutorLeaseNames(ctx context.Context, name, ownName string, root *os.Root) ([]string, error) {
+	entries, err := readExecutorLeaseEntries(ctx, name, root)
 	if err != nil {
 		return nil, err
 	}
@@ -309,23 +310,83 @@ func peerExecutorLeaseNames(name, ownName string, root *os.Root) ([]string, erro
 	return peers, nil
 }
 
-// readExecutorLeaseEntries reads up to maxExecutorLeaseDirEntries plus one directory entries from the lease root.
-func readExecutorLeaseEntries(name string, root *os.Root) ([]os.DirEntry, error) {
+// readExecutorLeaseEntries reaps stale local snapshot stages before enforcing the directory cap.
+func readExecutorLeaseEntries(ctx context.Context, name string, root *os.Root) ([]os.DirEntry, error) {
+	cutoff := time.Now().Add(-contextopt.MaxDuration)
+	for range 2 {
+		entries, err := readLeaseDirEntries(ctx, root)
+		if err != nil {
+			return nil, fmt.Errorf("executor %s: lease directory: %w", name, err)
+		}
+		capped := len(entries) > maxExecutorLeaseDirEntries
+		if name == localExecutor {
+			entries, err = reapLocalSnapshotStages(ctx, root, entries, cutoff)
+			if err != nil {
+				return nil, fmt.Errorf("executor %s: remove abandoned stage: %w", name, err)
+			}
+		}
+		if !capped {
+			return entries, ctx.Err()
+		}
+		if len(entries) > maxExecutorLeaseDirEntries {
+			break
+		}
+		// The first read may have left entries past the cap unseen. Reopen after reaping.
+	}
+	return nil, fmt.Errorf("executor %s: %w (%d)", name, ErrExecutorLeaseCap, maxExecutorLeaseFiles)
+}
+
+// readLeaseDirEntries reads one entry past the cap so callers can distinguish a full listing.
+func readLeaseDirEntries(ctx context.Context, root *os.Root) ([]os.DirEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	f, err := root.Open(".")
 	if err != nil {
-		return nil, fmt.Errorf("executor %s: lease directory: %w", name, err)
+		return nil, err
 	}
 	entries, readErr := f.ReadDir(maxExecutorLeaseDirEntries + 1)
 	if errors.Is(readErr, io.EOF) {
 		readErr = nil
 	}
-	if err := errors.Join(readErr, f.Close()); err != nil {
-		return nil, fmt.Errorf("executor %s: lease directory: %w", name, err)
+	return entries, errors.Join(readErr, f.Close())
+}
+
+// reapLocalSnapshotStages removes only expired private stages while the caller owns the directory lock.
+func reapLocalSnapshotStages(ctx context.Context, root *os.Root, entries []os.DirEntry, cutoff time.Time) ([]os.DirEntry, error) {
+	kept := entries[:0]
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		reaped, err := reapLocalSnapshotStage(root, entry, cutoff)
+		if err != nil {
+			return nil, err
+		}
+		if !reaped {
+			kept = append(kept, entry)
+		}
 	}
-	if len(entries) > maxExecutorLeaseDirEntries {
-		return nil, fmt.Errorf("executor %s: %w (%d)", name, ErrExecutorLeaseCap, maxExecutorLeaseFiles)
+	return kept, nil
+}
+
+// reapLocalSnapshotStage checks the stage age without following links.
+func reapLocalSnapshotStage(root *os.Root, entry os.DirEntry, cutoff time.Time) (bool, error) {
+	if !entry.Type().IsRegular() || !contextopt.IsSnapshotStageName(entry.Name()) {
+		return false, nil
 	}
-	return entries, nil
+	info, err := root.Lstat(entry.Name())
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil || !info.Mode().IsRegular() || info.ModTime().After(cutoff) {
+		return false, err
+	}
+	err = root.Remove(entry.Name())
+	if errors.Is(err, os.ErrNotExist) {
+		err = nil
+	}
+	return err == nil, err
 }
 
 // probeExecutorLease tests whether a lease file is actively locked, removing stale unheld lock files.

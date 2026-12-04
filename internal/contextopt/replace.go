@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 )
 
 // ReplaceOptions binds a write to observed contents or explicit absence. Mode is
@@ -83,17 +84,30 @@ func replaceInRoot(ctx context.Context, root *os.Root, name string, data []byte,
 	if err != nil {
 		return err
 	}
-	stage := ".praetor-" + rand.Text() + ".pending"
+	stage := snapshotStagePrefix + rand.Text() + snapshotStageSuffix
 	file, err := stageSnapshot(ctx, root, stage, data)
+	if file != nil {
+		defer func() { err = errors.Join(err, file.Close()) }()
+	}
 	if err != nil {
 		return fmt.Errorf("stage snapshot (inspect %s): %w", stagedPath(root, stage), err)
 	}
-	defer func() { err = errors.Join(err, file.Close()) }()
 	if err := publishSnapshot(ctx, root, name, stage, file, mode, options); err != nil {
 		err = errors.Join(err, file.Chmod(0o600))
 		return fmt.Errorf("publish snapshot (inspect %s): %w", stagedPath(root, stage), err)
 	}
 	return SyncDirectory(ctx, root)
+}
+
+const (
+	snapshotStagePrefix = ".praetor-"
+	snapshotStageSuffix = ".pending"
+)
+
+// IsSnapshotStageName identifies the private staging names used by snapshot publishers.
+func IsSnapshotStageName(name string) bool {
+	return strings.HasPrefix(name, snapshotStagePrefix) && strings.HasSuffix(name, snapshotStageSuffix) &&
+		len(name) > len(snapshotStagePrefix)+len(snapshotStageSuffix)
 }
 
 // stagedPath names the staging entry the way the operator has to look for it. Every
@@ -110,7 +124,8 @@ func stagedPath(root *os.Root, stage string) string {
 // reader and no concurrent creator ever observes name holding a half-written file: it is
 // either absent or complete. It reports whether this call published it; losing the race to
 // another creator is not an error, because the file that won is the file this call would
-// have written. An existing name is left byte-for-byte alone.
+// have written. An existing name is left byte-for-byte alone. A publication can
+// return created=true with an error from stage cleanup or directory sync.
 func CreateRootSnapshot(ctx context.Context, root *os.Root, name string, data []byte, mode os.FileMode) (created bool, err error) {
 	if err := validateReplacement(ctx, data, ReplaceOptions{Mode: mode}); err != nil {
 		return false, err
@@ -123,20 +138,41 @@ func CreateRootSnapshot(ctx context.Context, root *os.Root, name string, data []
 	}
 	ctx, cancel := context.WithTimeout(ctx, MaxDuration)
 	defer cancel()
-	stage := ".praetor-" + rand.Text() + ".pending"
+	stage := snapshotStagePrefix + rand.Text() + snapshotStageSuffix
 	file, err := stageSnapshot(ctx, root, stage, data)
+	if file != nil {
+		defer func() {
+			err = errors.Join(err, file.Close())
+			if err != nil {
+				err = errors.Join(err, discardSnapshotStage(root, stage))
+			}
+		}()
+	}
 	if err != nil {
 		return false, fmt.Errorf("stage snapshot %s (inspect %s): %w", name, stagedPath(root, stage), err)
 	}
-	defer func() { err = errors.Join(err, file.Close()) }()
-	if err := sealStage(ctx, file, mode); err != nil {
+	return publishCreatedSnapshot(ctx, root, name, stage, file, mode)
+}
+
+// publishCreatedSnapshot reports whether the link took effect even when later cleanup fails.
+func publishCreatedSnapshot(ctx context.Context, root *os.Root, name, stage string, file *os.File, mode os.FileMode) (bool, error) {
+	if err := errors.Join(sealStage(ctx, file, mode), ctx.Err()); err != nil {
 		return false, fmt.Errorf("publish snapshot %s (inspect %s): %w", name, stagedPath(root, stage), err)
 	}
-	created, err = linkStagedSnapshot(root, name, stage)
+	created, err := linkStagedSnapshot(root, name, stage)
 	if err != nil {
-		return false, fmt.Errorf("publish snapshot %s (inspect %s): %w", name, stagedPath(root, stage), err)
+		return created, fmt.Errorf("publish snapshot %s (inspect %s): %w", name, stagedPath(root, stage), err)
 	}
 	return created, SyncDirectory(ctx, root)
+}
+
+// discardSnapshotStage removes an abandoned stage even when the publication context expired.
+func discardSnapshotStage(root *os.Root, stage string) error {
+	err := root.Remove(stage)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 // validateReplacement bounds both the new text and the recovery snapshot expectation.
@@ -202,6 +238,10 @@ func verifyReplacement(ctx context.Context, root *os.Root, name string, options 
 	return options.Mode & info.Mode().Perm(), nil
 }
 
+// syncSnapshotStage flushes the initial write. Tests cancel publication during this flush.
+var syncSnapshotStage = (*os.File).Sync
+
+// stageSnapshot stages bytes and returns the open file for cleanup even when writing or syncing fails.
 func stageSnapshot(ctx context.Context, root *os.Root, name string, data []byte) (*os.File, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -211,10 +251,7 @@ func stageSnapshot(ctx context.Context, root *os.Root, name string, data []byte)
 		return nil, err
 	}
 	_, writeErr := file.Write(data)
-	if err := errors.Join(writeErr, file.Sync()); err != nil {
-		return nil, errors.Join(err, file.Close())
-	}
-	return file, nil
+	return file, errors.Join(writeErr, syncSnapshotStage(file))
 }
 
 func publishSnapshot(ctx context.Context, root *os.Root, name, stage string, file *os.File, mode os.FileMode, options ReplaceOptions) error {
@@ -243,6 +280,9 @@ func sealStage(ctx context.Context, file *os.File, mode os.FileMode) error {
 	return errors.Join(ctx.Err(), file.Chmod(mode), file.Sync())
 }
 
+// removeSnapshotStage unlinks a decided stage. Tests inject an unlink error after publication.
+var removeSnapshotStage = (*os.Root).Remove
+
 // linkStagedSnapshot publishes the staged entry under name with an exclusive hard link.
 // It is the one create path ReplaceSnapshot and CreateRootSnapshot both take (HISS-19);
 // two copies of it drifted apart on exactly the two questions below.
@@ -257,7 +297,7 @@ func linkStagedSnapshot(root *os.Root, name, stage string) (bool, error) {
 	if linkErr != nil && !errors.Is(linkErr, os.ErrExist) {
 		return false, fmt.Errorf("link snapshot %s: %w", name, linkErr)
 	}
-	return linkErr == nil, root.Remove(stage)
+	return linkErr == nil, removeSnapshotStage(root, stage)
 }
 
 // SyncDirectory persists directory entry changes through an already pinned root.

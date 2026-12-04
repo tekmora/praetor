@@ -71,6 +71,12 @@ func lockLocalFixtureDirectory(t *testing.T, ctx context.Context) (string, func(
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	return dir, lockLocalFixturePath(t, ctx, dir)
+}
+
+// lockLocalFixturePath holds a pinned directory lock until the test opens it.
+func lockLocalFixturePath(t *testing.T, ctx context.Context, dir string) func() {
+	t.Helper()
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -80,7 +86,7 @@ func lockLocalFixtureDirectory(t *testing.T, ctx context.Context) (string, func(
 	if err != nil {
 		t.Fatal(err)
 	}
-	return dir, localFixtureRelease(t, unlock)
+	return localFixtureRelease(t, unlock)
 }
 
 // markLocalFixtureParent installs a locked lease with the real parent's process identity.
@@ -366,7 +372,8 @@ func assertContenderTimeoutCleanup(t *testing.T) {
 	defer cancel()
 	start := time.Now()
 	release, pending := contendForLastLocalSlot(t, ctx)
-	dir, unlock := lockLocalFixtureDirectory(t, ctx)
+	dir := cliQueueFixtureDir()
+	unlock := lockLocalFixturePath(t, ctx, dir)
 	const held = 150 * time.Millisecond
 	time.Sleep(held)
 	synctest.Wait()
