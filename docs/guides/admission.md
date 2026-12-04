@@ -25,7 +25,7 @@ is under a threshold, the command prints one
 line per reading and keeps waiting:
 
 ```text
-19:04:05 admission wait verify-all on local (named): available 8.0 GiB < 12.0 GiB
+19:04:05 admission wait verify-all on local (named): available 8.0 GiB < 12.0 GiB; queue position 2/4, oldest wait 3m12s
 ```
 
 Once the host has room, it prints one admission line, runs the step and returns when the step
@@ -54,10 +54,77 @@ usable, admission refuses and names the path another user holds; providing `/run
 (for example with `loginctl enable-linger`) restores it. A directory of the user's own with a
 wrong mode, and any entry at `/run/user/<uid>` that is not the user's own 0700 directory or
 cannot be read, is refused rather than skipped, since it may hold live leases.
-When all slots are occupied, the caller polls until a lease is released or `--wait`
-expires. The refusal names the occupancy, for example `admit: local builders 3 of 3 busy`.
-Waiters are not queued: each one polls, so a newcomer can take a slot an earlier waiter
-was waiting for, and every waiter is bounded by its own `--wait`.
+An outer local admission writes its pending request in
+`/run/user/<uid>/praetor-admit-queue` when the private runtime directory is available,
+or in `/tmp/praetor-admit-queue-<uid>` otherwise. Both queue directories require mode
+0700 and ownership by the user. When another user holds the temporary queue path,
+admission skips it and uses the private runtime directory. Admission locks and scans
+both usable queue directories together, with one order and one limit of 256 live
+requests. Waiters keep their positions when a lease directory is replaced or a second
+queue directory becomes available. The head takes the lease directory locks only
+after its host thresholds pass, while it still holds the queue locks.
+
+Each request records its process ID and kernel start tick, kernel boot ID, entry time,
+deadline, class, host thresholds, builder cap, label and working directory in a private,
+atomically published file. A caller waiting for registration returns when `--wait`
+or the five-second registration budget expires, even if a filesystem sync stalls.
+The worker holds the queue locks until the filesystem call returns and tries to remove any
+record published after the deadline before unlocking. Admission tries to remove its
+own record on success, refusal, cancellation or timeout. After registration, cleanup
+may wait up to five seconds for the queue lock after `--wait` ends. Scans remove expired
+records, records from earlier boots, and records whose
+owners have exited or whose process IDs have been reused. A scan can establish that a
+record is abandoned even if its scheduling fields have the wrong type.
+
+The queue puts product completions first. Within each class it uses Linux monotonic
+registration order, with process ID and filename as tie-breakers. Wall time provides the
+displayed wait duration. Only the live head can claim a free slot, once its own host
+thresholds and builder cap allow it. While those checks hold the head, later requests
+wait for it to reserve, exit or reach its `--wait` deadline. This protects a head with
+higher resource requirements from starvation by a stream of smaller requests. The wait
+line shows queue position, the total number of pending requests, and the longest wait across both
+classes. When the head's host thresholds pass and its cap is reached, the line includes
+the occupancy, for example
+`admit: local builders 3 of 3 busy; queue position 1/4, oldest wait 3m12s`.
+
+A live head that stops polling, including one stopped by `SIGSTOP`, holds every
+later request until it resumes, exits, or its own `--wait` expires. Another waiter removes
+the expired record on its next scan. If the stopped process also holds a directory lock,
+other scans can refuse after their lock deadline. Live records with invalid scheduling or
+display fields count toward the queue limit and are skipped for head selection. Requests
+from older writers with no schedule or boot ID also count and cannot reach the head.
+The queue has no aging. A steady
+stream of product completions can keep a plain request waiting until its own
+`--wait` expires.
+
+A full queue refuses the next entrant with `local admission queue is full (256 waiters)`.
+For unreadable JSON, invalid ownership fields or an oversized record, admission reports the path
+and one of these errors:
+
+- `local admission queue: <path>: malformed record: <JSON error>`
+- `local admission queue: <path>: malformed record fields`
+- `local admission queue: <path>: util: file exceeds the read limit (16384 bytes)`
+
+Very large files can hit the underlying snapshot reader's size limit first and report
+`source exceeds 1048576 bytes: util: file exceeds the read limit` after the path.
+Scans leave records that cause these errors in place.
+Cancel the owning admission if it is still running. If the named record remains, stop
+local admission attempts, move that `pending-*.json` file out of the queue directory
+for inspection, and retry. Leave the builder lease files in place.
+
+Use `--completion` on a push or merge completion step. `PRAETOR_ADMIT_COMPLETION=true`
+sets the flag's default for an outer local admission and `--completion=false` overrides it. Set
+`PRAETOR_ADMIT_PRODUCT_REPOS` to a comma-separated list of `owner/name` entries, such as
+`acme/editor,acme/renderer`. Admission compares those entries case-insensitively with the
+repository path of the network `origin` in the checkout's repository config. The local Git read
+has an eight-second deadline within `--wait`, separate from the lease I/O budget. A read
+failure prints `local admission queue: origin read failed; using plain class`. An unset
+product list or origin, and an origin outside the product list, also yield the plain class.
+
+Queue registration and validation live in [local_queue_unix.go](https://github.com/tekmora/praetor/blob/main/internal/admission/local_queue_unix.go).
+Eligibility, reservation and cleanup live in [local_queue_wait_unix.go](https://github.com/tekmora/praetor/blob/main/internal/admission/local_queue_wait_unix.go).
+The [queue tests](https://github.com/tekmora/praetor/blob/main/internal/admission/local_queue_linux_test.go) cover order, expiry,
+cleanup and limits. The [CLI tests](https://github.com/tekmora/praetor/blob/main/cmd/standardsctl/admit_queue_linux_test.go) cover completion priority.
 
 Known limits of the local cap, each tracked for a follow-up change:
 
