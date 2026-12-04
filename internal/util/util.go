@@ -593,7 +593,8 @@ func ReadOriginRemote(ctx context.Context, repoPath string) (GitRemote, error) {
 	return ReadGitRemote(ctx, repoPath, "origin")
 }
 
-// ReadCheckoutOriginRemote reads origin directly from the checkout's repository config.
+// ReadCheckoutOriginRemote reads the last origin URL in the checkout's repository config.
+// It excludes includes and inherited configuration so admission classifies only the checkout's own origin.
 func ReadCheckoutOriginRemote(ctx context.Context, repoPath string) (GitRemote, error) {
 	return readGitRemoteWith(ctx, repoPath, "origin", readCheckoutRemoteURL)
 }
@@ -604,15 +605,14 @@ func readCheckoutRemoteURL(ctx context.Context, repoPath, name string) (string, 
 	defer cancel()
 	deadline, _ := ctx.Deadline()
 	out, err := RunGitProbeWithin(ctx, repoPath, MaxCommandOutputBytes, time.Until(deadline),
-		"config", "--local", "--no-includes", "-z", "--get-all", "remote."+name+".url")
+		"config", "--local", "--no-includes", "-z", "--get", "remote."+name+".url")
 	if GitAnsweredUnset(ctx, err) || GitAnsweredNotARepository(out, err) {
 		return "", fmt.Errorf("%w: no local %s remote in %q", ErrRepoIdentityUnresolved, name, repoPath)
 	}
 	if err != nil {
 		return "", fmt.Errorf("util: read the local %s remote in %q: %w", name, repoPath, err)
 	}
-	first, _, _ := strings.Cut(string(out.Stdout), "\x00")
-	return strings.TrimSpace(first), nil
+	return strings.TrimSpace(strings.TrimSuffix(string(out.Stdout), "\x00")), nil
 }
 
 // ReadGitRemote reads the named git remote in repoPath (or parses remote directly when it is

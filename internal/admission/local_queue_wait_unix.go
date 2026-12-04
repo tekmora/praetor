@@ -81,6 +81,7 @@ func (ticket *localQueueTicket) pollLocked(ctx context.Context, roots []*os.Root
 	if !host.Admit {
 		return Verdict{Reason: host.Reason + "; " + status}, nil, nil
 	}
+	// Keep the live head first so a stream of smaller requests cannot starve it.
 	if position != 1 {
 		return Verdict{Reason: status + "; waiting for the head"}, nil, nil
 	}
