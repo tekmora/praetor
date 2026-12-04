@@ -39,7 +39,7 @@ func TestLocalQueueCompletionPriority(t *testing.T) {
 			t.Setenv("PRAETOR_ADMIT_PRODUCT_REPOS", tc.products)
 			t.Setenv("PRAETOR_ADMIT_COMPLETION", tc.env)
 			localBuilderFixture(t, "3")
-			setLocalQueueFixtureOrigin(t)
+			prepareLocalQueueWithoutRuntimeDir(t)
 			plantCLIQueueWaiter(t, tc.earlierClass)
 			args := localBuilderArgs("500ms", "sh", "-c", "echo ran")
 			if tc.flag != "" {
@@ -104,9 +104,12 @@ func TestRemoteAdmitRejectsMalformedFallbackCompletionDefault(t *testing.T) {
 	}
 }
 
-// setLocalQueueFixtureOrigin builds a real checkout and puts the command in a subdirectory.
-func setLocalQueueFixtureOrigin(t *testing.T) {
+// prepareLocalQueueWithoutRuntimeDir clears the runtime directory and enters a checkout's subdirectory.
+func prepareLocalQueueWithoutRuntimeDir(t *testing.T) {
 	t.Helper()
+	if err := os.Unsetenv("XDG_RUNTIME_DIR"); err != nil {
+		t.Fatal(err)
+	}
 	dir := t.TempDir()
 	admitFixtureGit(t, dir, "init", "--quiet", "--template=")
 	admitFixtureGit(t, dir, "remote", "add", "origin", "git@example.test:org/product.git")
@@ -125,7 +128,10 @@ func plantCLIQueueWaiter(t *testing.T, class string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := os.Getenv("XDG_RUNTIME_DIR")
+	dir, err := filepath.Abs(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	data, err := json.Marshal(map[string]any{
 		"pid": pid, "identity": fmt.Sprintf("%d %d", pid, tick),
 		"created": time.Now().Add(-time.Minute), "class": class, "label": "older", "directory": dir,
