@@ -49,11 +49,17 @@ type visibilityReader interface {
 // Actions reads, the branch protection read and the repository visibility read go through the
 // same driver.
 type actionsForge struct {
-	reader     forge.ActionsReader
+	reader     auditActionsReader
 	protection protectionReader
 	visibility visibilityReader
 	runs       *forge.WorkflowRunReport
 	notMade    string
+}
+
+// auditActionsReader supplies the live Actions checks and job duration measurements.
+type auditActionsReader interface {
+	forge.ActionsReader
+	forge.JobTimeoutReader
 }
 
 // openActionsForge decides whether the live forge checks may ask the forge: not with

@@ -1195,6 +1195,8 @@ func checkReleaseLevelHealth(
 	if opts.Head == "" {
 		return unmeasuredReleaseCI("release Head is empty")
 	}
+	readCtx, cancel := forge.WithWorkflowRunReadBudget(ctx)
+	defer cancel()
 	live := levelLiveHealth{
 		Status:  fmt.Sprintf("release commit CI checked for %.12s on %s", opts.Head, opts.Branch),
 		ByLevel: make(map[string]string, len(bindings)),
@@ -1204,7 +1206,7 @@ func checkReleaseLevelHealth(
 		if !ok {
 			continue
 		}
-		reason, err := checkReleaseLevelRun(ctx, opts, wf, job)
+		reason, err := checkReleaseLevelRun(readCtx, opts, wf, job)
 		if err != nil {
 			return unmeasuredReleaseCI(err.Error())
 		}

@@ -146,7 +146,8 @@ or neutral run neither extends nor ends a failure streak.
 These findings are reported and never fail the audit: the summary line ends with `reported, not
 enforced` (`TestAuditLiveActions_WorkflowRunsAreReportedNotEnforced`). The first read the forge
 refuses ends the run check with `[SKIP]`, so a report never looks complete over workflows it
-could not read.
+could not read. Workflow run reads share a separate budget of one quarter of the remaining
+time, capped at two minutes. Budget expiry also ends the run check with `[SKIP]`.
 
 ### Declaring a known state
 

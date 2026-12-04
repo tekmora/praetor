@@ -226,8 +226,15 @@ func runAuditGates(ctx context.Context, manifest *config.Manifest, opts *auditOp
 		func() error { return auditLiveForge(ctx, manifest, rootDir, &opts.effective.Policy, opts.offline) },
 		func() error { return auditExpiredExceptions(manifest, time.Now()) },
 	}
+	return runAuditGateSequence(ctx, gates)
+}
 
+// runAuditGateSequence stops on a failed gate or an exhausted audit context.
+func runAuditGateSequence(ctx context.Context, gates []func() error) error {
 	for i := 0; i < len(gates) && i < maxAuditGates; i++ {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("audit stopped before the next gate: %w", err)
+		}
 		if err := gates[i](); err != nil {
 			return err
 		}
