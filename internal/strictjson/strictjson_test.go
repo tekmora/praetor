@@ -107,6 +107,33 @@ func TestValidate_Positive_ExactNamesKeepsCaseVariants(t *testing.T) {
 	}
 }
 
+// TestValidateExactObjectPath limits case-sensitive keys to the selected array element's map.
+func TestValidateExactObjectPath(t *testing.T) {
+	opts := base
+	opts.ExactObjectPath = []string{"rows", "", "data"}
+	cases := [...]struct {
+		name, input string
+		duplicate   bool
+	}{
+		{"map", `{"ROWS":[{"Data":{"k":1,"K":2}}]}`, false},
+		{"duplicate-map-key", `{"rows":[{"data":{"k":1,"k":2}}]}`, true},
+		{"struct-after-map", `{"rows":[{"data":{"k":1,"K":2},"other":{"k":1,"K":2}}]}`, true},
+		{"object-instead-of-array", `{"rows":{"":{"data":{"k":1,"K":2}}}}`, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := Validate([]byte(tc.input), opts)
+			if tc.duplicate {
+				if !errors.Is(err, ErrDuplicate) {
+					t.Fatalf("want a duplicate refusal, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestValidate_Boundary_Bounds(t *testing.T) {
 	sized := Options{MaxBytes: 7, MaxDepth: 32}
 	if err := Validate([]byte(`{"a":1}`), sized); err != nil {
