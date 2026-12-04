@@ -80,8 +80,9 @@ The queue puts product completions first. Within each class it uses Linux monoto
 registration order, with process ID and filename as tie-breakers. Wall time provides the
 displayed wait duration. Only the live head can claim a free slot, once its own host
 thresholds and builder cap allow it. While those checks hold the head, later requests
-wait for it to reserve, exit or reach its `--wait` deadline. The wait line shows queue
-position, the total number of pending requests, and the longest wait across both
+wait for it to reserve, exit or reach its `--wait` deadline. This protects a head with
+higher resource requirements from starvation by a stream of smaller requests. The wait
+line shows queue position, the total number of pending requests, and the longest wait across both
 classes. When the head's host thresholds pass and its cap is reached, the line includes
 the occupancy, for example
 `admit: local builders 3 of 3 busy; queue position 1/4, oldest wait 3m12s`.

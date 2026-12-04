@@ -104,9 +104,25 @@ func TestRemoteAdmitRejectsMalformedFallbackCompletionDefault(t *testing.T) {
 	}
 }
 
+// TestLocalQueueRuntimeDirectoryRestored checks that the fixture only unsets the variable for its subtest.
+func TestLocalQueueRuntimeDirectoryRestored(t *testing.T) {
+	runtimeDir := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+	t.Run("without runtime directory", func(t *testing.T) {
+		prepareLocalQueueWithoutRuntimeDir(t)
+		if _, present := os.LookupEnv("XDG_RUNTIME_DIR"); present {
+			t.Fatal("fixture did not unset XDG_RUNTIME_DIR")
+		}
+	})
+	if got := os.Getenv("XDG_RUNTIME_DIR"); got != runtimeDir {
+		t.Fatalf("XDG_RUNTIME_DIR after fixture = %q, want %q", got, runtimeDir)
+	}
+}
+
 // prepareLocalQueueWithoutRuntimeDir clears the runtime directory and enters a checkout's subdirectory.
 func prepareLocalQueueWithoutRuntimeDir(t *testing.T) {
 	t.Helper()
+	t.Setenv("XDG_RUNTIME_DIR", "")
 	if err := os.Unsetenv("XDG_RUNTIME_DIR"); err != nil {
 		t.Fatal(err)
 	}
