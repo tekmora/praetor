@@ -33,17 +33,18 @@ const maxAdmitGiB = 1 << 20
 
 // admitOptions are the flags of one `admit` call.
 type admitOptions struct {
-	label        string
-	policy       admission.Policy
-	limits       admission.Limits
-	wait, poll   time.Duration
-	timeout      time.Duration
-	argv         []string
-	local        bool
-	completion   bool
-	defaultLoad  bool
-	builderLimit string
-	fallbackMode string
+	label         string
+	policy        admission.Policy
+	limits        admission.Limits
+	wait, poll    time.Duration
+	timeout       time.Duration
+	argv          []string
+	local         bool
+	completion    bool
+	completionSet bool
+	defaultLoad   bool
+	builderLimit  string
+	fallbackMode  string
 }
 
 // runAdmit is `praetorctl admit`: it holds a heavy step until the host has the memory, swap and
@@ -85,9 +86,13 @@ func runLocalAdmit(ctx, waitCtx context.Context, opts admitOptions, nested bool)
 	if err != nil {
 		return err
 	}
+	completion, err := opts.localCompletion(nested)
+	if err != nil {
+		return err
+	}
 	label := opts.label + " on local (named)"
 	waiter := admission.Waiter{Policy: opts.policy, MaxWait: opts.wait, Poll: opts.poll,
-		Read: admission.HostReader("."), Sleep: admission.SleepContext, Log: os.Stderr, LocalCompletion: opts.completion}
+		Read: admission.HostReader("."), Sleep: admission.SleepContext, Log: os.Stderr, LocalCompletion: completion}
 	var verdict admission.Verdict
 	if nested {
 		verdict, err = waiter.Wait(waitCtx, label)
@@ -253,8 +258,7 @@ func parseAdmit(args []string) (admitOptions, error) {
 	fs := flag.NewFlagSet("admit", flag.ContinueOnError)
 	label := fs.String("label", "", "name of the step in admission lines and its scope (default: the command's name)")
 	local := fs.Bool("local", false, "run on the workstation explicitly; otherwise use "+admitExecutorsEnv)
-	defaultCompletion, completionErr := localCompletionDefault()
-	completion := fs.Bool("completion", defaultCompletion, "declare a local push or merge completion (default from "+admitCompletionEnv+")")
+	completion := fs.Bool("completion", false, "declare a local push or merge completion (default from "+admitCompletionEnv+")")
 	limitText := fs.String("max-local-builders", localBuilderDefault(), "maximum concurrent local builders (default from "+admitBuilderLimitEnv+")")
 	fallback := fs.String("fallback", "", "when a remote executor loses a step mid-run, run on the workstation if MODE is local")
 	high := fs.String("memory-high", "16G", "MemoryHigh of the step's scope: above it the kernel reclaims from the step")
@@ -288,12 +292,9 @@ func parseAdmit(args []string) (admitOptions, error) {
 		case "max-load":
 			opts.defaultLoad = false
 		case "completion":
-			completionErr = nil
+			opts.completionSet = true
 		}
 	})
-	if completionErr != nil {
-		return admitOptions{}, completionErr
-	}
 	if opts.label == "" {
 		opts.label = argv[0]
 	}
@@ -320,8 +321,11 @@ func localBuilderDefault() string {
 	return "3"
 }
 
-// localCompletionDefault reads the boolean environment default for --completion.
-func localCompletionDefault() (bool, error) {
+// localCompletion reads the environment default only when entering the local queue without an explicit flag.
+func (opts admitOptions) localCompletion(nested bool) (bool, error) {
+	if nested || opts.completionSet {
+		return opts.completion, nil
+	}
 	text := os.Getenv(admitCompletionEnv)
 	if text == "" {
 		return false, nil

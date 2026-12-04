@@ -117,12 +117,12 @@ func (ticket *localQueueTicket) pollLocked(ctx context.Context, roots []*os.Root
 // eligible checks a peer against the same reading and live-builder count as the polling waiter.
 func (record pendingLocalWaiter) eligible(stats sentinel.HostStats, count int) bool {
 	schedule := record.Schedule
-	return schedule == nil || (count < schedule.Limit && Judge(stats, schedule.Policy).Admit)
+	return schedule != nil && count < schedule.Limit && Judge(stats, schedule.Policy).Admit
 }
 
 // pollQueue republishes a ticket whose former directory left the locked root set.
 func (ticket *localQueueTicket) pollQueue(ctx context.Context, roots []*os.Root, now time.Duration) (map[string]pendingLocalWaiter, error) {
-	queue, err := readLocalQueue(ctx, roots, now)
+	queue, err := readLocalQueue(ctx, roots, ticket.record.Schedule.BootID, now)
 	if err != nil || ticket.root != nil {
 		return queue, err
 	}

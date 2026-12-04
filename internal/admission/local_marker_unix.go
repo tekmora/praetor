@@ -54,7 +54,7 @@ func localProcessIdentity(ctx context.Context, pid int) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if state == "Z" || state == "X" {
+	if state == "Z" || state == "X" || state == "x" {
 		return "", syscall.ESRCH
 	}
 	return fmt.Sprintf("%d %d", pid, tick), ctx.Err()
