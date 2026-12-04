@@ -65,24 +65,26 @@ Scans also remove requests from earlier boots and records with missing, exited o
 
 The queue puts product completions first. Within each class it uses Linux monotonic
 registration order, with process ID and filename as tie-breakers. Wall time provides the
-displayed wait duration. Each poll can claim a slot only when no earlier request passes
-its own host thresholds and builder cap on the same reading. A skipped waiter keeps its
-place for the next reading. The wait line shows the position among eligible requests,
-the total number of pending requests, and the longest wait across both classes. When
-host thresholds pass and the caller's cap is reached, it includes the occupancy, for example
+displayed wait duration. Only the live head can claim a free slot, once its own host
+thresholds and builder cap allow it. While those checks hold the head, later requests
+wait for it to reserve, exit or reach its `--wait` deadline. The wait line shows queue
+position, the total number of pending requests, and the longest wait across both
+classes. When host thresholds pass and the caller's cap is reached, the line includes
+the occupancy, for example
 `admit: local builders 3 of 3 busy; queue position 1/4, oldest wait 3m12s`.
 
-A live, eligible head that stops polling, including one stopped by `SIGSTOP`, holds every
+A live head that stops polling, including one stopped by `SIGSTOP`, holds every
 later request until it resumes, exits, or its own `--wait` expires. Another waiter removes
 the expired record on its next scan. If the stopped process also holds a directory lock,
-other scans can refuse after their lock deadline. Records missing a schedule or boot ID
-stay visible until their owner cleans up or exits. They are skipped when choosing the
-head of the queue. The queue has no aging. A steady
-stream of eligible product completions can keep a plain request waiting until its own
+other scans can refuse after their lock deadline. A record with a missing or invalid
+schedule, including one missing a boot ID, stays visible until its owner cleans up or
+exits. It cannot claim the head. Admission reports how many records it skipped because
+their schedules were invalid. The queue has no aging. A steady
+stream of product completions can keep a plain request waiting until its own
 `--wait` expires.
 
 A full queue refuses the next entrant with `local admission queue is full (256 waiters)`.
-For malformed JSON, invalid fields or an oversized record, admission reports the path
+For malformed JSON, invalid identity or display fields, or an oversized record, admission reports the path
 and one of these errors:
 
 - `local admission queue: <path>: malformed record: <JSON error>`
@@ -91,7 +93,7 @@ and one of these errors:
 
 Very large files can hit the underlying snapshot reader's size limit first and report
 `source exceeds 1048576 bytes: util: file exceeds the read limit` after the path.
-Scans leave invalid records in place because they cannot verify ownership and liveness.
+Scans leave records that cause these errors in place.
 Cancel the owning admission if it is still running. If the named record remains, stop
 local admission attempts, move that `pending-*.json` file out of the lease directory
 for inspection, and retry. Leave the builder lease files in place.

@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -110,22 +111,27 @@ func TestLocalQueueOldestWaiter(t *testing.T) {
 	assertQueueFiles(t, dir, filepath.Base(old))
 }
 
-// TestLocalQueueReapsStaleWaiters covers exited and reused PIDs after the wall clock moved back.
+// TestLocalQueueReapsStaleWaiters covers exited and reused PIDs with an invalid current-boot schedule.
 func TestLocalQueueReapsStaleWaiters(t *testing.T) {
 	ctx, dir := queueFixture(t)
 	pid := os.Getpid()
 	future := time.Now().Add(48 * time.Hour)
-	gone := plantQueueWaiter(t, dir, 2147483647, "2147483647 1", future)
-	reused := plantQueueWaiter(t, dir, pid, fmt.Sprintf("%d 18446744073709551615", pid), future)
+	bootID := fixtureQueueBootID(t, ctx)
+	const dead = 2147483647
+	for _, owner := range []struct {
+		pid  int
+		tick uint64
+	}{{dead, 1}, {pid, math.MaxUint64}} {
+		writeQueueRecord(t, dir, fmt.Sprintf("pending-%d-fixture.json", owner.pid), pendingLocalWaiter{
+			PID: owner.pid, Identity: fmt.Sprintf("%d %d", owner.pid, owner.tick), Created: future,
+			Class: queuePlain, Label: "stale", Directory: dir,
+			Schedule: &localWaitSchedule{BootID: bootID, Until: math.MaxInt64, Limit: 3},
+		})
+	}
 	v, drop, err := queueFixtureWaiter().WaitLocal(ctx, "live", 3)
 	assertQueueRelease(t, drop)
 	if err != nil || !v.Admit || drop == nil {
 		t.Fatalf("live waiter: verdict %+v, lease %t, error %v", v, drop != nil, err)
-	}
-	for _, path := range []string{gone, reused} {
-		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-			t.Errorf("stale entry %s: %v", path, err)
-		}
 	}
 	assertQueueFiles(t, dir)
 }
@@ -302,7 +308,7 @@ func fixtureQueueBootID(t *testing.T, ctx context.Context) string {
 	return id
 }
 
-// TestLocalQueueRejectsInvalidFields exercises every identity and scheduling check with valid JSON.
+// TestLocalQueueRejectsInvalidFields exercises identity and display checks with valid JSON.
 func TestLocalQueueRejectsInvalidFields(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -318,11 +324,6 @@ func TestLocalQueueRejectsInvalidFields(t *testing.T) {
 		{"relative directory", func(r *pendingLocalWaiter, _ *string) { r.Directory = "relative" }},
 		{"unknown class", func(r *pendingLocalWaiter, _ *string) { r.Class = "urgent" }},
 		{"empty label", func(r *pendingLocalWaiter, _ *string) { r.Label = "" }},
-		{"nonpositive order", func(r *pendingLocalWaiter, _ *string) { r.Schedule.Order = 0 }},
-		{"future order", func(r *pendingLocalWaiter, _ *string) { r.Schedule.Order = r.Schedule.Until - 1 }},
-		{"expiry precedes entry", func(r *pendingLocalWaiter, _ *string) { r.Schedule.Until = r.Schedule.Order - 1 }},
-		{"nonpositive builder cap", func(r *pendingLocalWaiter, _ *string) { r.Schedule.Limit = 0 }},
-		{"oversized builder cap", func(r *pendingLocalWaiter, _ *string) { r.Schedule.Limit = 257 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, dir := queueFixture(t)
@@ -341,6 +342,39 @@ func TestLocalQueueRejectsInvalidFields(t *testing.T) {
 				t.Fatalf("invalid field: %v", err)
 			}
 			assertQueueFiles(t, dir, name)
+		})
+	}
+}
+
+// TestLocalQueueSkipsInvalidSchedules keeps invalid live records out of the head selection.
+func TestLocalQueueSkipsInvalidSchedules(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(*localWaitSchedule)
+	}{
+		{"nonpositive order", func(s *localWaitSchedule) { s.Order = 0 }},
+		{"future order", func(s *localWaitSchedule) { s.Order = s.Until - 1 }},
+		{"expiry precedes entry", func(s *localWaitSchedule) { s.Until = s.Order - 1 }},
+		{"nonpositive builder cap", func(s *localWaitSchedule) { s.Limit = 0 }},
+		{"oversized builder cap", func(s *localWaitSchedule) { s.Limit = 257 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, dir := queueFixture(t)
+			w := queueFixtureWaiter()
+			w.Sleep = func(context.Context, time.Duration) error { return errors.New("invalid schedule held the queue") }
+			old := fixtureQueueTicket(t, ctx, w, 3)
+			if err := old.retire(ctx); err != nil {
+				t.Fatal(err)
+			}
+			old.record.Class = queueCompletion
+			tc.edit(old.record.Schedule)
+			writeQueueRecord(t, dir, old.name, old.record)
+			v, drop, err := w.WaitLocal(ctx, "plain", 3)
+			assertQueueRelease(t, drop)
+			if err != nil || !v.Admit || drop == nil || !strings.Contains(v.Reason, "invalid schedule") {
+				t.Fatalf("after invalid schedule: verdict %+v, lease %t, error %v", v, drop != nil, err)
+			}
+			assertQueueFiles(t, dir, old.name)
 		})
 	}
 }
@@ -572,12 +606,14 @@ func TestLocalQueueMonotonicOrder(t *testing.T) {
 	assertQueuePoll(t, ctx, first, stats, true)
 }
 
-// TestLocalQueueSkipsIneligibleHead checks both threshold and cap holds and preserves the strict waiter's priority.
-func TestLocalQueueSkipsIneligibleHead(t *testing.T) {
+// TestLocalQueueWaitsForHead keeps a plain waiter behind a completion held by its threshold or cap.
+func TestLocalQueueWaitsForHead(t *testing.T) {
 	for _, rule := range []string{"host threshold", "builder cap"} {
 		t.Run(rule, func(t *testing.T) {
-			ctx, _ := queueFixture(t)
-			w := queueFixtureWaiter()
+			ctx, dir := queueFixture(t)
+			plain := queueFixtureWaiter()
+			plain.Policy.MinAvailableBytes = 12 * gib
+			w := plain
 			reading := host(20, 50, 0)
 			unblock := func() {}
 			limit := 3
@@ -589,17 +625,48 @@ func TestLocalQueueSkipsIneligibleHead(t *testing.T) {
 				release := assertQueuePoll(t, ctx, holder, reading, true)
 				unblock = func() { assertQueueRelease(t, release) }
 			}
+			follower := fixtureQueueTicket(t, ctx, plain, 3)
 			head := fixtureQueueTicket(t, ctx, w, limit)
-			later := fixtureQueueTicket(t, ctx, queueFixtureWaiter(), 3)
+			head.record.Class = queueCompletion
+			writeQueueRecord(t, dir, head.name, head.record)
 			assertQueuePoll(t, ctx, head, reading, false)
-			assertQueueRelease(t, assertQueuePoll(t, ctx, later, reading, true))
+			assertQueuePoll(t, ctx, follower, reading, false)
 			unblock()
 
 			reading = host(40, 50, 0)
-			tail := fixtureQueueTicket(t, ctx, queueFixtureWaiter(), 3)
-			assertQueuePoll(t, ctx, tail, reading, false)
+			assertQueuePoll(t, ctx, follower, reading, false)
 			assertQueuePoll(t, ctx, head, reading, true)
+			assertQueuePoll(t, ctx, follower, reading, true)
 		})
+	}
+}
+
+// TestLocalQueueBreaksOrderTiesByPID puts lexically earlier pending-10 behind pending-9.
+func TestLocalQueueBreaksOrderTiesByPID(t *testing.T) {
+	proc, _ := useProcFixture(t)
+	ctx, dir := queueFixture(t)
+	root := openQueueFixtureRoot(t, dir)
+	bootID := fixtureQueueBootID(t, ctx)
+	now, err := localQueueClock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pid := range []int{9, 10} {
+		writeProcStat(t, proc, pid, statWithParent(pid, 1))
+		writeQueueRecord(t, dir, fmt.Sprintf("pending-%d-fixture.json", pid), pendingLocalWaiter{
+			PID: pid, Identity: fmt.Sprintf("%d 0", pid), Created: time.Now(),
+			Class: queueCompletion, Label: "completion", Directory: dir,
+			Schedule: &localWaitSchedule{BootID: bootID, Order: now, Until: now + time.Minute, Limit: 3},
+		})
+	}
+	queue, err := readLocalQueue(ctx, []*os.Root{root}, bootID, now)
+	if err != nil || len(queue) != 2 {
+		t.Fatalf("want two live waiters: got %d, error %v", len(queue), err)
+	}
+	const first, second = "pending-9-fixture.json", "pending-10-fixture.json"
+	if compareLocalWaiters(queue[first], first, queue[second], second) >= 0 ||
+		compareLocalWaiters(queue[second], second, queue[first], first) <= 0 {
+		t.Fatal("PID 9 must precede PID 10 at the same class and order")
 	}
 }
 
@@ -612,6 +679,21 @@ func assertQueuePoll(t *testing.T, ctx context.Context, ticket *localQueueTicket
 		t.Fatalf("want admitted %v: verdict %+v, lease %t, error %v", admit, v, drop != nil, err)
 	}
 	return drop
+}
+
+// TestLocalQueueDirectoryDeadlineKeepsReadError preserves the cause of a cwd failure after the deadline.
+func TestLocalQueueDirectoryDeadlineKeepsReadError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+		defer cancel()
+		dir, err := queueWorkingDirectory(ctx, func() (string, error) {
+			<-ctx.Done()
+			return "", syscall.ENOENT
+		})
+		if dir != "" || !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, syscall.ENOENT) {
+			t.Fatalf("cwd read after deadline: %q, %v", dir, err)
+		}
+	})
 }
 
 // TestLocalQueueDirectoryDeadline checks that repeated expired reads leave no goroutines behind.

@@ -75,7 +75,7 @@ func (ticket *localQueueTicket) pollAttempt(ctx context.Context, stats sentinel.
 	return
 }
 
-// pollLocked lets the first eligible waiter reserve and removes its queue entry before unlocking.
+// pollLocked lets only the live head reserve after its host thresholds and cap pass.
 func (ticket *localQueueTicket) pollLocked(ctx context.Context, roots []*os.Root, stats sentinel.HostStats) (Verdict, func() error, error) {
 	now, err := localQueueClock()
 	if err != nil {
@@ -92,13 +92,11 @@ func (ticket *localQueueTicket) pollLocked(ctx context.Context, roots []*os.Root
 	if err != nil {
 		return Verdict{}, nil, err
 	}
-	position, oldest, err := localQueuePosition(queue, ticket.name, func(peer pendingLocalWaiter) bool {
-		return peer.eligible(stats, count)
-	})
+	position, oldest, skipped, err := localQueuePosition(queue, ticket.name)
 	if err != nil {
 		return Verdict{}, nil, err
 	}
-	status := fmt.Sprintf("queue position %d/%d, oldest wait %s", position, len(queue), oldest)
+	status := fmt.Sprintf("queue position %d/%d, oldest wait %s%s", position, len(queue), oldest, skipped)
 	schedule := ticket.record.Schedule
 	host := Judge(stats, schedule.Policy)
 	if !host.Admit {
@@ -111,13 +109,8 @@ func (ticket *localQueueTicket) pollLocked(ctx context.Context, roots []*os.Root
 	if err != nil {
 		return Verdict{}, release, err
 	}
+	host.Reason += skipped
 	return host, release, ticket.removePublished(ctx)
-}
-
-// eligible checks a peer against the same reading and live-builder count as the polling waiter.
-func (record pendingLocalWaiter) eligible(stats sentinel.HostStats, count int) bool {
-	schedule := record.Schedule
-	return schedule != nil && count < schedule.Limit && Judge(stats, schedule.Policy).Admit
 }
 
 // pollQueue republishes a ticket whose former directory left the locked root set.
