@@ -1,0 +1,3 @@
+type: changed
+title: "Dependencies: update dependency minimatch to v11.0.8 [security]"
+breaking: false
