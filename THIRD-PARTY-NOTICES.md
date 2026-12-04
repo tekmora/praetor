@@ -438,7 +438,7 @@ as the lock records them, copyright lines as each package's license file states 
 | Package | Version | License | Copyright |
 | :-- | :-- | :-- | :-- |
 | `@types/debug` | 4.1.13 | MIT | `Copyright (c) Microsoft Corporation.` |
-| `@types/estree` | 1.0.10 | MIT | `Copyright (c) Microsoft Corporation.` |
+| `@types/estree` | 1.0.11 | MIT | `Copyright (c) Microsoft Corporation.` |
 | `@types/estree-jsx` | 1.0.5 | MIT | `Copyright (c) Microsoft Corporation.` |
 | `@types/katex` | 0.16.8 | MIT | `Copyright (c) Microsoft Corporation.` |
 | `@types/ms` | 2.1.0 | MIT | `Copyright (c) Microsoft Corporation.` |
@@ -446,12 +446,12 @@ as the lock records them, copyright lines as each package's license file states 
 | `@types/unist` | 3.0.3 | MIT | `Copyright (c) Microsoft Corporation.` |
 | `acorn` | 8.19.0 | MIT | `Copyright (C) 2012-2022 by various contributors (see AUTHORS)` |
 | `acorn-jsx` | 5.3.2 | MIT | `Copyright (C) 2012-2017 by Ingvar Stepanyan` |
-| `ansi-regex` | 6.5.0 | MIT | `Copyright (c) Sindre Sorhus <sindresorhus@gmail.com> (https://sindresorhus.com)` |
+| `ansi-regex` | 6.6.0 | MIT | `Copyright (c) Sindre Sorhus <sindresorhus@gmail.com> (https://sindresorhus.com)` |
 | `argparse` | 3.0.4 | PSF-2.0 | `Copyright (c) 2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009, 2010, 2011, 2012, 2013, 2014, 2015, 2016, 2017, 2018, 2019, 2020 Python Software Foundation; All Rights Reserved` |
 | `character-entities` | 2.0.2 | MIT | `Copyright (c) 2015 Titus Wormer <tituswormer@gmail.com>` |
 | `character-entities-legacy` | 3.0.0 | MIT | `Copyright (c) 2015 Titus Wormer <tituswormer@gmail.com>` |
 | `character-reference-invalid` | 2.0.1 | MIT | `Copyright (c) 2015 Titus Wormer <tituswormer@gmail.com>` |
-| `commander` | 15.0.0 | MIT | `Copyright (c) 2011 TJ Holowaychuk <tj@vision-media.ca>` |
+| `commander` | 15.1.0 | MIT | `Copyright (c) 2011 TJ Holowaychuk <tj@vision-media.ca>` |
 | `debug` | 4.4.3 | MIT | `Copyright (c) 2014-2017 TJ Holowaychuk <tj@vision-media.ca>`, `Copyright (c) 2018-2021 Josh Junon` |
 | `decode-named-character-reference` | 1.3.0 | MIT | `Copyright (c) Titus Wormer <tituswormer@gmail.com>` |
 | `dequal` | 2.0.3 | MIT | `Copyright (c) Luke Edwards <luke.edwards05@gmail.com> (lukeed.com)` |
@@ -510,7 +510,7 @@ as the lock records them, copyright lines as each package's license file states 
 | `strip-ansi` | 7.2.0 | MIT | `Copyright (c) Sindre Sorhus <sindresorhus@gmail.com> (https://sindresorhus.com)` |
 | `unist-util-position-from-estree` | 2.0.0 | MIT | `Copyright (c) 2021 Titus Wormer <tituswormer@gmail.com>` |
 | `unist-util-stringify-position` | 4.0.0 | MIT | `Copyright (c) 2016 Titus Wormer <tituswormer@gmail.com>` |
-| `vfile-message` | 4.0.3 | MIT | `Copyright (c) Titus Wormer <tituswormer@gmail.com>` |
+| `vfile-message` | 4.0.4 | MIT | `Copyright (c) Titus Wormer <tituswormer@gmail.com>` |
 
 <!-- REUSE-IgnoreEnd -->
 
