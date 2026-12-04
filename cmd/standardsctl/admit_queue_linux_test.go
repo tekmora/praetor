@@ -9,6 +9,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,6 +32,8 @@ func TestLocalQueueCompletionPriority(t *testing.T) {
 		{"non-product completion stays plain", "org/another", "plain", "--completion", "", false},
 		{"environment default selects completion", "org/product", "plain", "", "true", true},
 		{"flag overrides environment", "org/product", "plain", "--completion=false", "true", false},
+		{"true flag overrides malformed environment", "org/product", "plain", "--completion", "invalid", true},
+		{"false flag overrides malformed environment", "org/product", "plain", "--completion=false", "invalid", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("PRAETOR_ADMIT_PRODUCT_REPOS", tc.products)
@@ -55,6 +58,27 @@ func TestLocalQueueCompletionPriority(t *testing.T) {
 	}
 }
 
+// TestLocalQueueRejectsMalformedCompletionDefault checks the path that needs the environment value.
+func TestLocalQueueRejectsMalformedCompletionDefault(t *testing.T) {
+	localBuilderFixture(t, "3")
+	t.Setenv(admitCompletionEnv, "invalid")
+	out, log, code := runAdmitCaptured(t, localBuilderArgs("500ms", "sh", "-c", "echo ran")...)
+	if code == 0 || out != "" || !strings.Contains(log, admitCompletionEnv+" requires a boolean") {
+		t.Fatalf("malformed default: exit %d, stdout %q, stderr %q", code, out, log)
+	}
+}
+
+// TestRemoteAdmitIgnoresMalformedCompletionDefault runs a remote step with an invalid local default.
+func TestRemoteAdmitIgnoresMalformedCompletionDefault(t *testing.T) {
+	f := newAdmitFixture(t)
+	f.inventory(t, "best")
+	t.Setenv(admitCompletionEnv, "invalid")
+	out, log, code := runAdmitCaptured(t, "--", "sh", "-c", "echo ran")
+	if code != 0 || out != "ran\n" {
+		t.Fatalf("remote step: exit %d, stdout %q, stderr %q", code, out, log)
+	}
+}
+
 // setLocalQueueFixtureOrigin builds a real checkout and puts the command in a subdirectory.
 func setLocalQueueFixtureOrigin(t *testing.T) {
 	t.Helper()
@@ -72,10 +96,15 @@ func plantCLIQueueWaiter(t *testing.T, class string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	bootID, err := util.ReadFileLimited("/proc/sys/kernel/random/boot_id", 64)
+	if err != nil {
+		t.Fatal(err)
+	}
 	dir := os.Getenv("XDG_RUNTIME_DIR")
 	data, err := json.Marshal(map[string]any{
 		"pid": pid, "identity": fmt.Sprintf("%d %d", pid, tick),
 		"created": time.Now().Add(-time.Minute), "class": class, "label": "older", "directory": dir,
+		"schedule": map[string]any{"boot_id": strings.TrimSpace(string(bootID)), "order": 1, "until": int64(math.MaxInt64), "limit": 3},
 	})
 	if err != nil {
 		t.Fatal(err)

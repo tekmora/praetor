@@ -16,6 +16,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -91,7 +92,12 @@ func TestLocalQueueOldestWaiter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := plantQueueWaiter(t, dir, os.Getpid(), identity, time.Now().Add(-time.Minute))
+	bootID := fixtureQueueBootID(t, ctx)
+	old := writeQueueRecord(t, dir, fmt.Sprintf("pending-%d-fixture.json", os.Getpid()), pendingLocalWaiter{
+		PID: os.Getpid(), Identity: identity, Created: time.Now().Add(-time.Minute),
+		Class: queuePlain, Label: "older", Directory: dir,
+		Schedule: &localWaitSchedule{BootID: bootID, Order: 1, Until: math.MaxInt64, Limit: 3},
+	})
 	w := queueFixtureWaiter()
 	held := errors.New("stop after held reading")
 	w.Sleep = func(context.Context, time.Duration) error { return held }
@@ -104,12 +110,13 @@ func TestLocalQueueOldestWaiter(t *testing.T) {
 	assertQueueFiles(t, dir, filepath.Base(old))
 }
 
-// TestLocalQueueReapsStaleWaiters covers an exited PID and a PID reused by a different process.
+// TestLocalQueueReapsStaleWaiters covers exited and reused PIDs after the wall clock moved back.
 func TestLocalQueueReapsStaleWaiters(t *testing.T) {
 	ctx, dir := queueFixture(t)
 	pid := os.Getpid()
-	gone := plantQueueWaiter(t, dir, 2147483647, "2147483647 1", time.Now().Add(-time.Hour))
-	reused := plantQueueWaiter(t, dir, pid, fmt.Sprintf("%d 18446744073709551615", pid), time.Now().Add(-time.Minute))
+	future := time.Now().Add(48 * time.Hour)
+	gone := plantQueueWaiter(t, dir, 2147483647, "2147483647 1", future)
+	reused := plantQueueWaiter(t, dir, pid, fmt.Sprintf("%d 18446744073709551615", pid), future)
 	v, drop, err := queueFixtureWaiter().WaitLocal(ctx, "live", 3)
 	assertQueueRelease(t, drop)
 	if err != nil || !v.Admit || drop == nil {
@@ -121,6 +128,60 @@ func TestLocalQueueReapsStaleWaiters(t *testing.T) {
 		}
 	}
 	assertQueueFiles(t, dir)
+}
+
+// TestLocalQueueReapsForeignBoot removes an old clock's record even when its process identity matches.
+func TestLocalQueueReapsForeignBoot(t *testing.T) {
+	ctx, dir := queueFixture(t)
+	ticket := fixtureQueueTicket(t, ctx, queueFixtureWaiter(), 3)
+	stored, err := loadLocalWaiterRecord(ctx, *ticket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Schedule == nil || stored.Schedule.BootID != fixtureQueueBootID(t, ctx) {
+		t.Fatalf("published schedule lacks current boot ID: %+v", stored.Schedule)
+	}
+	if err := ticket.retire(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ticket.record.Schedule.BootID = "00000000-0000-0000-0000-000000000000"
+	ticket.record.Schedule.Order = math.MaxInt64 - 1
+	ticket.record.Schedule.Until = math.MaxInt64
+	writeQueueRecord(t, dir, ticket.name, ticket.record)
+	verdict, drop, err := queueFixtureWaiter().WaitLocal(ctx, "current boot", 3)
+	assertQueueRelease(t, drop)
+	if err != nil || !verdict.Admit || drop == nil {
+		t.Fatalf("after foreign boot: verdict %+v, lease %t, error %v", verdict, drop != nil, err)
+	}
+	assertQueueFiles(t, dir)
+}
+
+// TestLocalQueueSkipsLegacyCompletions keeps older records visible without granting them queue priority.
+func TestLocalQueueSkipsLegacyCompletions(t *testing.T) {
+	for _, withSchedule := range []bool{false, true} {
+		t.Run(fmt.Sprintf("schedule=%t", withSchedule), func(t *testing.T) {
+			ctx, dir := queueFixture(t)
+			old := fixtureQueueTicket(t, ctx, queueFixtureWaiter(), 3)
+			if err := old.retire(ctx); err != nil {
+				t.Fatal(err)
+			}
+			old.record.Class = queueCompletion
+			if withSchedule {
+				old.record.Schedule.BootID = ""
+			} else {
+				old.record.Schedule = nil
+			}
+			writeQueueRecord(t, dir, old.name, old.record)
+			w := queueFixtureWaiter()
+			w.Sleep = func(context.Context, time.Duration) error { return errors.New("legacy record held the queue") }
+			verdict, drop, err := w.WaitLocal(ctx, "plain", 3)
+			assertQueueRelease(t, drop)
+			if err != nil || !verdict.Admit || drop == nil {
+				t.Fatalf("after legacy completion: verdict %+v, lease %t, error %v", verdict, drop != nil, err)
+			}
+			assertQueueFiles(t, dir, old.name)
+		})
+	}
 }
 
 // TestLocalQueueRejectsInvalidFiles proves corrupt and oversized records fail closed.
@@ -225,8 +286,20 @@ func readFixtureQueueRecord(t *testing.T, ctx context.Context, ticket localQueue
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, live, err := readLocalWaiter(ctx, ticket, now)
+	_, live, err := readLocalWaiter(ctx, ticket, fixtureQueueBootID(t, ctx), now)
 	return live, err
+}
+
+// fixtureQueueBootID reads the same kernel identity used for new records.
+func fixtureQueueBootID(t *testing.T, ctx context.Context) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, leaseIOTimeout)
+	defer cancel()
+	id, err := localQueueBootID(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
 }
 
 // TestLocalQueueRejectsInvalidFields exercises every identity and scheduling check with valid JSON.
@@ -242,7 +315,6 @@ func TestLocalQueueRejectsInvalidFields(t *testing.T) {
 		{"identity pid differs", func(r *pendingLocalWaiter, _ *string) { r.Identity = "1 1" }},
 		{"filename pid differs", func(_ *pendingLocalWaiter, name *string) { *name = "pending-1-fixture.json" }},
 		{"no created time", func(r *pendingLocalWaiter, _ *string) { r.Created = time.Time{} }},
-		{"future created time", func(r *pendingLocalWaiter, _ *string) { r.Created = time.Now().Add(48 * time.Hour) }},
 		{"relative directory", func(r *pendingLocalWaiter, _ *string) { r.Directory = "relative" }},
 		{"unknown class", func(r *pendingLocalWaiter, _ *string) { r.Class = "urgent" }},
 		{"empty label", func(r *pendingLocalWaiter, _ *string) { r.Label = "" }},
@@ -351,11 +423,12 @@ func TestLocalQueueReapsStoppedWaiterAtDeadline(t *testing.T) {
 	if ticket.record.Schedule.Until-now <= leaseIOTimeout {
 		t.Fatal("queue expiry did not retain the full wait budget")
 	}
-	record, live, err := readLocalWaiter(ctx, *ticket, ticket.record.Schedule.Until-1)
+	schedule := ticket.record.Schedule
+	_, live, err := readLocalWaiter(ctx, *ticket, schedule.BootID, schedule.Until-1)
 	if !live || err != nil {
 		t.Fatalf("before deadline: live %v, %v", live, err)
 	}
-	if _, live, err := readLocalWaiter(ctx, *ticket, record.Schedule.Until); live || err != nil {
+	if _, live, err := readLocalWaiter(ctx, *ticket, schedule.BootID, schedule.Until); live || err != nil {
 		t.Fatalf("at deadline: live %v, %v", live, err)
 	}
 	assertQueueFiles(t, dir)
@@ -375,7 +448,7 @@ func TestLocalQueueMaximumWait(t *testing.T) {
 
 // TestLocalQueueReapsDeadProcessStates exercises /proc stat with an unreaped process of the same identity.
 func TestLocalQueueReapsDeadProcessStates(t *testing.T) {
-	for _, state := range []string{"Z", "X"} {
+	for _, state := range []string{"Z", "X", "x"} {
 		t.Run(state, func(t *testing.T) {
 			proc, _ := useProcFixture(t)
 			ctx, dir := queueFixture(t)
@@ -398,27 +471,58 @@ func TestLocalQueueReapsDeadProcessStates(t *testing.T) {
 func TestLocalQueueCleanupSharesScanLock(t *testing.T) {
 	ctx, dir := queueFixture(t)
 	ticket := fixtureQueueTicket(t, ctx, queueFixtureWaiter(), 3)
-	copy := *ticket
-	var err error
-	if copy.root, err = os.OpenRoot(dir); err != nil {
-		t.Fatal(err)
-	}
 	unlock, err := contextopt.LockDirectory(ctx, ticket.root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	refused := closeDuringQueueScan(t, ctx, &copy)
+	pinned := ticket.root
+	refused := closeDuringQueueScan(t, ctx, ticket)
 	if err := unlock(); err != nil {
 		t.Fatal(err)
 	}
 	if refused == nil || !strings.Contains(refused.Error(), "snapshot directory busy") {
 		t.Fatalf("cleanup while the scan owns the lock: %v", refused)
 	}
+	if ticket.root != pinned {
+		t.Fatal("failed cleanup lost its pinned directory")
+	}
 	assertQueueFiles(t, dir, ticket.name)
 	if err := ticket.close(ctx); err != nil {
 		t.Fatal(err)
 	}
 	assertQueueFiles(t, dir)
+}
+
+// TestLocalQueueFailedCleanupReapedAtDeadline exercises recovery when the owner cannot take the cleanup lock.
+func TestLocalQueueFailedCleanupReapedAtDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, dir := queueFixture(t)
+		ticket := fixtureQueueTicket(t, ctx, queueFixtureWaiter(), 3)
+		unlock, err := contextopt.LockDirectory(ctx, ticket.root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := time.Now()
+		refused := ticket.close(ctx)
+		if err := unlock(); err != nil {
+			t.Fatal(err)
+		}
+		if !errors.Is(refused, context.DeadlineExceeded) || time.Since(before) != leaseIOTimeout {
+			t.Fatalf("cleanup with the scan lock held took %s: %v", time.Since(before), refused)
+		}
+		schedule := ticket.record.Schedule
+		err = withLockedLeaseRoots(ctx, localExecutor, func(roots []*os.Root) error {
+			queue, err := readLocalQueue(ctx, roots, schedule.BootID, schedule.Until)
+			if len(queue) != 0 {
+				t.Errorf("expired record still in queue: %v", queue)
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertQueueFiles(t, dir)
+	})
 }
 
 // closeDuringQueueScan attempts one lock acquisition after the waiter has been cancelled.
@@ -510,19 +614,28 @@ func assertQueuePoll(t *testing.T, ctx context.Context, ticket *localQueueTicket
 	return drop
 }
 
-// TestLocalQueueDirectoryDeadline returns while a planted getcwd remains blocked.
+// TestLocalQueueDirectoryDeadline checks that repeated expired reads leave no goroutines behind.
 func TestLocalQueueDirectoryDeadline(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), queueDirectoryTimeout+3*time.Second)
-	defer cancel()
-	unblock := make(chan struct{})
-	defer close(unblock)
-	dir, err := queueWorkingDirectory(ctx, func() (string, error) {
-		<-unblock
-		return "/fixture", nil
+	synctest.Test(t, func(t *testing.T) {
+		before := runtime.NumGoroutine()
+		read := func() (string, error) {
+			time.Sleep(2 * queueDirectoryTimeout)
+			return "/fixture", nil
+		}
+		for range 8 {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+			dir, err := queueWorkingDirectory(ctx, read)
+			cancel()
+			if dir != "" || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("directory deadline: %q, %v", dir, err)
+			}
+		}
+		if after := runtime.NumGoroutine(); after > before {
+			// Give any regressed asynchronous reads time to finish inside the test.
+			time.Sleep(2 * queueDirectoryTimeout)
+			t.Fatalf("repeated expired reads grew goroutines from %d to %d", before, after)
+		}
 	})
-	if dir != "" || !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
-		t.Fatalf("directory deadline: %q, %v, parent %v", dir, err, ctx.Err())
-	}
 }
 
 // TestLocalQueueOriginFailureUsesPlain gives the origin read its own budget and prints the fallback.
