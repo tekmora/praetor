@@ -107,7 +107,8 @@ func unreadableUploadReason(source string, enforceHost bool) string {
 }
 
 // inspectCommand returns the directory for the next command and any refusal.
-// Only a leading literal cd in a two-command && pair can establish a new directory.
+// Only a leading literal cd followed solely by && commands can establish a new directory: every
+// later command in the chain runs only after the cd succeeded, so it runs in that directory.
 func (s *uploadScan) inspectCommand(
 	ctx context.Context, source uploadSource, parsed hiss.ShellCommandSource, i int,
 ) (string, string) {
@@ -122,7 +123,7 @@ func (s *uploadScan) inspectCommand(
 	}
 	switch step.name {
 	case "cd", "pushd", "popd":
-		if i == 0 && len(parsed.Commands) == 2 && step.name == "cd" && leadingUploadCD(source.text, command) {
+		if i == 0 && step.name == "cd" && leadingUploadCD(source.text, parsed.Commands) {
 			return uploadDirectory(source.dir, argv[1:]), ""
 		}
 		return "", ""
@@ -183,11 +184,33 @@ func uploadValues(words []hiss.ShellCodeWord) []string {
 
 var uploadRedirect = regexp.MustCompile(`^[0-9]*(?:<<<|<<-?|<&|<>|<|&>>?|>>?|>&|>\|)`)
 
-// leadingUploadCD identifies the cd in a simple cd && command pair.
-func leadingUploadCD(text string, command hiss.ShellCodeCommand) bool {
-	start := command.Words[0].Span[0]
-	end := command.Words[len(command.Words)-1].Span[1]
-	return strings.TrimSpace(text[:start]) == "" && strings.HasPrefix(strings.TrimSpace(text[end:]), "&&")
+// leadingUploadCD reports whether the commands form one && chain that starts at the beginning of the text.
+// Any other separator, text before the chain, or command without words makes the directory ambiguous.
+func leadingUploadCD(text string, commands []hiss.ShellCodeCommand) bool {
+	end := 0
+	for i := 0; i < len(commands) && i < admissionMaxSegments; i++ {
+		start, stop, ok := commandSpan(commands[i])
+		if !ok || start < end || stop > len(text) {
+			return false
+		}
+		if gap := strings.TrimSpace(text[end:start]); (i == 0 && gap != "") || (i > 0 && gap != "&&") {
+			return false
+		}
+		end = stop
+	}
+	return true
+}
+
+// commandSpan returns the byte range of a command's prefix and words, or false for a command without words.
+func commandSpan(command hiss.ShellCodeCommand) (start, stop int, ok bool) {
+	if len(command.Words) == 0 {
+		return 0, 0, false
+	}
+	first := command.Words[0]
+	if len(command.Prefix) > 0 {
+		first = command.Prefix[0]
+	}
+	return first.Span[0], command.Words[len(command.Words)-1].Span[1], true
 }
 
 // uploadDirectory resolves a single literal cd destination and returns an empty string when the destination is ambiguous.
