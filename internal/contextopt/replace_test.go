@@ -13,6 +13,26 @@ import (
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
+// TestIsSnapshotStageName checks the publisher's name format and the minimum stem length.
+func TestIsSnapshotStageName(t *testing.T) {
+	for _, tc := range []struct {
+		label, name string
+		want        bool
+	}{
+		{"stage", ".praetor-ABCD2345.pending", true},
+		{"wrong prefix", ".other-ABCD2345.pending", false},
+		{"wrong suffix", ".praetor-ABCD2345.tmp", false},
+		{"empty stem", ".praetor-.pending", false},
+		{"one-byte stem", ".praetor-x.pending", true},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			if got := IsSnapshotStageName(tc.name); got != tc.want {
+				t.Errorf("IsSnapshotStageName(%q) = %t, want %t", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestReplaceSnapshotCreateUpdateAndStaleRejection(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "nested", "config")
 	if err := EnsureDirectory(t.Context(), dir, 0o755); err != nil {
