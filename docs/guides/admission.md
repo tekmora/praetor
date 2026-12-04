@@ -54,14 +54,19 @@ usable, admission refuses and names the path another user holds; providing `/run
 (for example with `loginctl enable-linger`) restores it. A directory of the user's own with a
 wrong mode, and any entry at `/run/user/<uid>` that is not the user's own 0700 directory or
 cannot be read, is refused rather than skipped, since it may hold live leases.
-An outer local admission writes its pending request beside the leases before polling.
-This queue holds up to 256 live requests per user across both lease directories. Each
-request records its process ID and kernel start tick, kernel boot ID, entry time, deadline, class, host
-thresholds, builder cap, label and working directory in a private, atomically published
-file. Admission tries to remove its own record on success, refusal, cancellation or timeout.
-Cleanup may wait up to five seconds for a scan to release the directory lock after
-`--wait` ends. A later scan can remove the record when its original deadline expires.
-Scans also remove requests from earlier boots and records with missing, exited or reused process IDs.
+An outer local admission writes its pending request in the per-user queue at
+`/tmp/praetor-admit-queue-<uid>`. The queue is a private 0700 directory and holds up to 256
+live requests. Waiters keep their positions when a lease
+directory is replaced. Admission locks the queue before it locks the lease directories to
+reserve a slot.
+
+Each request records its process ID and kernel start tick, kernel boot ID, entry time,
+deadline, class, host thresholds, builder cap, label and working directory in a private,
+atomically published file. Admission tries to remove its own record on success, refusal,
+cancellation or timeout. Cleanup may wait up to five seconds for the queue lock after
+`--wait` ends. Scans remove expired records, records from earlier boots, and records whose
+owners have exited or whose process IDs have been reused. A scan can establish that a
+record is abandoned even if its scheduling fields have the wrong type.
 
 The queue puts product completions first. Within each class it uses Linux monotonic
 registration order, with process ID and filename as tie-breakers. Wall time provides the
@@ -76,15 +81,15 @@ the occupancy, for example
 A live head that stops polling, including one stopped by `SIGSTOP`, holds every
 later request until it resumes, exits, or its own `--wait` expires. Another waiter removes
 the expired record on its next scan. If the stopped process also holds a directory lock,
-other scans can refuse after their lock deadline. A record with a missing or invalid
-schedule, including one missing a boot ID, stays visible until its owner cleans up or
-exits. It cannot claim the head. Admission reports how many records it skipped because
-their schedules were invalid. The queue has no aging. A steady
+other scans can refuse after their lock deadline. Live records with invalid scheduling or
+display fields count toward the queue limit and are skipped for head selection. Requests
+from older writers with no schedule or boot ID also count and cannot reach the head.
+The queue has no aging. A steady
 stream of product completions can keep a plain request waiting until its own
 `--wait` expires.
 
 A full queue refuses the next entrant with `local admission queue is full (256 waiters)`.
-For malformed JSON, invalid identity or display fields, or an oversized record, admission reports the path
+For unreadable JSON, invalid ownership fields or an oversized record, admission reports the path
 and one of these errors:
 
 - `local admission queue: <path>: malformed record: <JSON error>`
@@ -95,7 +100,7 @@ Very large files can hit the underlying snapshot reader's size limit first and r
 `source exceeds 1048576 bytes: util: file exceeds the read limit` after the path.
 Scans leave records that cause these errors in place.
 Cancel the owning admission if it is still running. If the named record remains, stop
-local admission attempts, move that `pending-*.json` file out of the lease directory
+local admission attempts, move that `pending-*.json` file out of the queue directory
 for inspection, and retry. Leave the builder lease files in place.
 
 Use `--completion` on a push or merge completion step. `PRAETOR_ADMIT_COMPLETION=true`

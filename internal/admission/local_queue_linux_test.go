@@ -32,11 +32,15 @@ import (
 func queueFixture(t *testing.T) (context.Context, string) {
 	t.Helper()
 	ctx := WithLocalLeaseTempRoot(t.Context(), t.TempDir())
-	dirs, err := localLeaseDirs(ctx)
+	root, err := openLocalQueue(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return ctx, dirs[0]
+	dir := root.Name()
+	if err := root.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return ctx, dir
 }
 
 // plantQueueWaiter writes a record as a process that has already joined the queue would.
@@ -140,11 +144,16 @@ func TestLocalQueueReapsStaleWaiters(t *testing.T) {
 func TestLocalQueueReapsForeignBoot(t *testing.T) {
 	ctx, dir := queueFixture(t)
 	ticket := fixtureQueueTicket(t, ctx, queueFixtureWaiter(), 3)
-	stored, err := loadLocalWaiterRecord(ctx, *ticket)
+	boot := fixtureQueueBootID(t, ctx)
+	now, err := localQueueClock()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stored.Schedule == nil || stored.Schedule.BootID != fixtureQueueBootID(t, ctx) {
+	stored, live, err := readLocalWaiter(ctx, *ticket, boot, now)
+	if err != nil || !live {
+		t.Fatalf("published record: live %t, %v", live, err)
+	}
+	if stored.Schedule == nil || stored.Schedule.BootID != boot {
 		t.Fatalf("published schedule lacks current boot ID: %+v", stored.Schedule)
 	}
 	if err := ticket.retire(ctx); err != nil {
@@ -231,8 +240,49 @@ func TestLocalQueueQueueCapacity(t *testing.T) {
 	writeQueueRecord(t, dir, fmt.Sprintf("pending-%d-extra.json", first.record.PID), first.record)
 	_, drop, err = w.WaitLocal(ctx, "oversized store", 3)
 	assertQueueRelease(t, drop)
-	if err == nil || !strings.Contains(err.Error(), "or more than 256 waiters") {
+	if err == nil || !strings.Contains(err.Error(), "more than 256 waiters") {
 		t.Fatalf("oversized on-disk queue: %v", err)
+	}
+}
+
+// TestLocalQueueReapsStagingBeforeEntryCap fills both local listings with abandoned stages.
+func TestLocalQueueReapsStagingBeforeEntryCap(t *testing.T) {
+	ctx, dir := queueFixture(t)
+	dirs, err := localLeaseDirs(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{dir, dirs[0]} {
+		plantQueueStages(t, path)
+	}
+	v, drop, err := queueFixtureWaiter().WaitLocal(ctx, "live", 3)
+	assertQueueRelease(t, drop)
+	if err != nil || !v.Admit || drop == nil {
+		t.Fatalf("admission with stale stages: verdict %+v, lease %t, error %v", v, drop != nil, err)
+	}
+	for _, path := range []string{dir, dirs[0]} {
+		stages, err := filepath.Glob(filepath.Join(path, ".praetor-*.pending"))
+		if err != nil || len(stages) != 1 || filepath.Base(stages[0]) != ".praetor-fresh.pending" {
+			t.Fatalf("remaining stages in %s: %v, %v", path, stages, err)
+		}
+	}
+}
+
+// plantQueueStages puts a fresh stage alongside enough stale ones to exceed the entry cap.
+func plantQueueStages(t *testing.T, dir string) {
+	t.Helper()
+	stale := time.Now().Add(-time.Hour)
+	for i := range maxExecutorLeaseDirEntries + 1 {
+		path := filepath.Join(dir, fmt.Sprintf(".praetor-%d.pending", i))
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, stale, stale); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".praetor-fresh.pending"), nil, 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -308,22 +358,23 @@ func fixtureQueueBootID(t *testing.T, ctx context.Context) string {
 	return id
 }
 
-// TestLocalQueueRejectsInvalidFields exercises identity and display checks with valid JSON.
+// TestLocalQueueRejectsInvalidFields rejects ambiguous owners and skips invalid live display fields.
 func TestLocalQueueRejectsInvalidFields(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		edit func(*pendingLocalWaiter, *string)
+		name   string
+		edit   func(*pendingLocalWaiter, *string)
+		refuse bool
 	}{
 		{"nonpositive pid", func(r *pendingLocalWaiter, name *string) {
 			r.PID, r.Identity, *name = 0, "0 1", "pending-0-fixture.json"
-		}},
-		{"non-numeric tick", func(r *pendingLocalWaiter, _ *string) { r.Identity = fmt.Sprintf("%d bad", r.PID) }},
-		{"identity pid differs", func(r *pendingLocalWaiter, _ *string) { r.Identity = "1 1" }},
-		{"filename pid differs", func(_ *pendingLocalWaiter, name *string) { *name = "pending-1-fixture.json" }},
-		{"no created time", func(r *pendingLocalWaiter, _ *string) { r.Created = time.Time{} }},
-		{"relative directory", func(r *pendingLocalWaiter, _ *string) { r.Directory = "relative" }},
-		{"unknown class", func(r *pendingLocalWaiter, _ *string) { r.Class = "urgent" }},
-		{"empty label", func(r *pendingLocalWaiter, _ *string) { r.Label = "" }},
+		}, true},
+		{"non-numeric tick", func(r *pendingLocalWaiter, _ *string) { r.Identity = fmt.Sprintf("%d bad", r.PID) }, true},
+		{"identity pid differs", func(r *pendingLocalWaiter, _ *string) { r.Identity = "1 1" }, true},
+		{"filename pid differs", func(_ *pendingLocalWaiter, name *string) { *name = "pending-1-fixture.json" }, true},
+		{"no created time", func(r *pendingLocalWaiter, _ *string) { r.Created = time.Time{} }, false},
+		{"relative directory", func(r *pendingLocalWaiter, _ *string) { r.Directory = "relative" }, false},
+		{"unknown class", func(r *pendingLocalWaiter, _ *string) { r.Class = "urgent" }, false},
+		{"empty label", func(r *pendingLocalWaiter, _ *string) { r.Label = "" }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, dir := queueFixture(t)
@@ -336,14 +387,73 @@ func TestLocalQueueRejectsInvalidFields(t *testing.T) {
 			record, name := ticket.record, ticket.name
 			tc.edit(&record, &name)
 			path := writeQueueRecord(t, dir, name, record)
-			_, drop, err := w.WaitLocal(ctx, "invalid field", 3)
+			v, drop, err := w.WaitLocal(ctx, "invalid field", 3)
 			assertQueueRelease(t, drop)
-			if err == nil || !strings.Contains(err.Error(), path+": malformed record fields") {
-				t.Fatalf("invalid field: %v", err)
+			if tc.refuse {
+				if err == nil || !strings.Contains(err.Error(), path+": malformed record fields") {
+					t.Fatalf("invalid owner: %v", err)
+				}
+			} else if err != nil || !v.Admit || drop == nil || !strings.Contains(v.Reason, "invalid schedules skipped (1)") {
+				t.Fatalf("invalid live record: verdict %+v, lease %t, error %v", v, drop != nil, err)
 			}
 			assertQueueFiles(t, dir, name)
 		})
 	}
+}
+
+// TestLocalQueueChecksOwnerBeforeSchedule reaps dead or foreign owners and counts invalid live schedules.
+func TestLocalQueueChecksOwnerBeforeSchedule(t *testing.T) {
+	for _, schedule := range []struct{ name, json string }{
+		{"wrong limit type", `{"boot_id":%q,"limit":"3"}`},
+		{"null limit", `{"boot_id":%q,"limit":null}`},
+		{"non-object schedule", `[%q]`},
+		{"duplicate limit", `{"boot_id":%q,"limit":3,"limit":3}`},
+	} {
+		t.Run(schedule.name, func(t *testing.T) {
+			ctx, dir := queueFixture(t)
+			boot := fixtureQueueBootID(t, ctx)
+			live := plantMalformedQueueSchedule(t, ctx, dir, os.Getpid(), "live", fmt.Sprintf(schedule.json, boot))
+			plantMalformedQueueSchedule(t, ctx, dir, 2147483647, "dead", fmt.Sprintf(schedule.json, boot))
+			plantMalformedQueueSchedule(t, ctx, dir, os.Getpid(), "foreign",
+				`{"boot_id":"00000000-0000-0000-0000-000000000000","limit":"3"}`)
+			v, drop, err := queueFixtureWaiter().WaitLocal(ctx, "live", 3)
+			assertQueueRelease(t, drop)
+			if err != nil || !v.Admit || drop == nil || !strings.Contains(v.Reason, "invalid schedules skipped (1)") {
+				t.Fatalf("admission with malformed schedules: verdict %+v, lease %t, error %v", v, drop != nil, err)
+			}
+			assertQueueFiles(t, dir, live)
+		})
+	}
+}
+
+// plantMalformedQueueSchedule attaches a raw schedule to a record with a known owner.
+func plantMalformedQueueSchedule(t *testing.T, ctx context.Context, dir string, pid int, tag, schedule string) string {
+	t.Helper()
+	identity := fmt.Sprintf("%d 1", pid)
+	if pid == os.Getpid() {
+		var err error
+		identity, err = localProcessIdentity(ctx, pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	name := fmt.Sprintf("pending-%d-%s.json", pid, tag)
+	record := struct {
+		pendingLocalWaiter
+		Schedule json.RawMessage `json:"schedule"`
+	}{
+		pendingLocalWaiter: pendingLocalWaiter{PID: pid, Identity: identity, Created: time.Now(),
+			Class: queueCompletion, Label: tag, Directory: dir},
+		Schedule: json.RawMessage(schedule),
+	}
+	data, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return name
 }
 
 // TestLocalQueueSkipsInvalidSchedules keeps invalid live records out of the head selection.
@@ -527,6 +637,36 @@ func TestLocalQueueCleanupSharesScanLock(t *testing.T) {
 	assertQueueFiles(t, dir)
 }
 
+// TestLocalQueueKeepsPinnedRootAfterUnlinkFailure retries cleanup after a failed unlink.
+func TestLocalQueueKeepsPinnedRootAfterUnlinkFailure(t *testing.T) {
+	ctx, dir := queueFixture(t)
+	ticket := fixtureQueueTicket(t, ctx, queueFixtureWaiter(), 3)
+	pinned := ticket.root
+	path := filepath.Join(dir, ticket.name)
+	if err := os.Rename(path, path+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- the fixture directory needs owner search access
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "child"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ticket.close(ctx); !errors.Is(err, syscall.ENOTEMPTY) || ticket.root != pinned {
+		t.Fatalf("cleanup with nonempty directory: retained handle %t, error %v", ticket.root == pinned, err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, leaseIOTimeout)
+	defer cancel()
+	if err := errors.Join(pinned.RemoveAll(ticket.name), pinned.Rename(ticket.name+".saved", ticket.name)); err != nil {
+		t.Fatal(err)
+	}
+	if err := ticket.close(ctx); err != nil || ticket.root != nil {
+		t.Fatalf("cleanup retry: retained handle %t, error %v", ticket.root != nil, err)
+	}
+	assertQueueFiles(t, dir)
+}
+
 // TestLocalQueueFailedCleanupReapedAtDeadline exercises recovery when the owner cannot take the cleanup lock.
 func TestLocalQueueFailedCleanupReapedAtDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -545,15 +685,9 @@ func TestLocalQueueFailedCleanupReapedAtDeadline(t *testing.T) {
 			t.Fatalf("cleanup with the scan lock held took %s: %v", time.Since(before), refused)
 		}
 		schedule := ticket.record.Schedule
-		err = withLockedLeaseRoots(ctx, localExecutor, func(roots []*os.Root) error {
-			queue, err := readLocalQueue(ctx, roots, schedule.BootID, schedule.Until)
-			if len(queue) != 0 {
-				t.Errorf("expired record still in queue: %v", queue)
-			}
-			return err
-		})
-		if err != nil {
-			t.Fatal(err)
+		queue, err := readLocalQueue(ctx, ticket.root, schedule.BootID, schedule.Until)
+		if err != nil || len(queue) != 0 {
+			t.Fatalf("expired record still in queue: %v, %v", queue, err)
 		}
 		assertQueueFiles(t, dir)
 	})
@@ -571,26 +705,27 @@ func closeDuringQueueScan(t *testing.T, ctx context.Context, ticket *localQueueT
 	return ticket.close(ctx)
 }
 
-// TestLocalQueueRepublishesAfterRootReplacement covers a new directory inode at the same path.
-func TestLocalQueueRepublishesAfterRootReplacement(t *testing.T) {
-	ctx, dir := queueFixture(t)
+// TestLocalQueueKeepsHeadAfterRootReplacement polls the younger waiter first with a slot free.
+func TestLocalQueueKeepsHeadAfterRootReplacement(t *testing.T) {
+	ctx, _ := queueFixture(t)
 	w := queueFixtureWaiter()
-	w.Policy = policy
-	ticket := fixtureQueueTicket(t, ctx, w, 3)
-	old := dir + "-old"
-	if err := os.Rename(dir, old); err != nil {
+	older := fixtureQueueTicket(t, ctx, w, 1)
+	younger := fixtureQueueTicket(t, ctx, w, 1)
+	dirs, err := localLeaseDirs(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
-	v, drop, err := ticket.poll(ctx, host(1, 50, 0))
-	assertQueueRelease(t, drop)
-	if err != nil || v.Admit || drop != nil || !strings.Contains(v.Reason, "queue position 1/1") {
-		t.Fatalf("first reading after replacement: verdict %+v, lease %t, error %v", v, drop != nil, err)
+	if err := os.Rename(dirs[0], dirs[0]+"-old"); err != nil {
+		t.Fatal(err)
 	}
-	assertQueueFiles(t, old)
-	assertQueueFiles(t, dir, ticket.name)
-	tail := fixtureQueueTicket(t, ctx, w, 3)
-	assertQueuePoll(t, ctx, tail, host(20, 50, 0), false)
-	assertQueuePoll(t, ctx, ticket, host(20, 50, 0), true)
+	stats := host(20, 50, 0)
+	v, drop, err := younger.poll(ctx, stats)
+	assertQueueRelease(t, drop)
+	if err != nil || v.Admit || drop != nil || !strings.Contains(v.Reason, "queue position 2/2") {
+		t.Fatalf("younger waiter after lease root replacement: verdict %+v, lease %t, error %v", v, drop != nil, err)
+	}
+	assertQueueRelease(t, assertQueuePoll(t, ctx, older, stats, true))
+	assertQueuePoll(t, ctx, younger, stats, true)
 }
 
 // TestLocalQueueMonotonicOrder keeps an earlier waiter ahead when wall time steps back.
@@ -659,7 +794,7 @@ func TestLocalQueueBreaksOrderTiesByPID(t *testing.T) {
 			Schedule: &localWaitSchedule{BootID: bootID, Order: now, Until: now + time.Minute, Limit: 3},
 		})
 	}
-	queue, err := readLocalQueue(ctx, []*os.Root{root}, bootID, now)
+	queue, err := readLocalQueue(ctx, root, bootID, now)
 	if err != nil || len(queue) != 2 {
 		t.Fatalf("want two live waiters: got %d, error %v", len(queue), err)
 	}
@@ -883,6 +1018,10 @@ func TestLocalQueueCapWith25Waiters(t *testing.T) {
 	ctx, dir := queueFixture(t)
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	dirs, err := localLeaseDirs(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	const count, slots = 25, 3
 	var waiters [count]queueContender
 	for i := range count {
@@ -898,7 +1037,7 @@ func TestLocalQueueCapWith25Waiters(t *testing.T) {
 			assertQueueRelease(t, previous)
 		}
 		live[i%slots] = waiters[i].take(t, ctx)
-		files, err := filepath.Glob(filepath.Join(dir, "*.lock"))
+		files, err := filepath.Glob(filepath.Join(dirs[0], "*.lock"))
 		if err != nil || len(files) != min(i+1, slots) {
 			t.Fatalf("after admission %d: leases %v, error %v", i, files, err)
 		}

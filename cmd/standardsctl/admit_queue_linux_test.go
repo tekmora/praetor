@@ -122,15 +122,24 @@ func plantCLIQueueWaiter(t *testing.T, class string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeFixtureFile(t, dir, fmt.Sprintf("praetor-admit-leases/local/pending-%d-fixture.json", pid), string(data))
+	queue := cliQueueFixtureDir()
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- the fixture queue needs owner search access
+	if err := os.Mkdir(queue, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFixtureFile(t, queue, fmt.Sprintf("pending-%d-fixture.json", pid), string(data))
 }
 
 // assertOnlyEarlierQueueWaiter checks admission and timeout both remove the caller's record.
 func assertOnlyEarlierQueueWaiter(t *testing.T) {
 	t.Helper()
-	dir := filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "praetor-admit-leases", "local")
-	pending, err := filepath.Glob(filepath.Join(dir, "pending-*.json"))
+	pending, err := filepath.Glob(filepath.Join(cliQueueFixtureDir(), "pending-*.json"))
 	if err != nil || len(pending) != 1 || !strings.HasSuffix(pending[0], "-fixture.json") {
 		t.Fatalf("pending records after caller finished: %v, %v", pending, err)
 	}
+}
+
+// cliQueueFixtureDir names the fixture's queue independently of its lease directories.
+func cliQueueFixtureDir() string {
+	return filepath.Join(os.Getenv("ADMIT_FIXTURE_TEMP_ROOT"), fmt.Sprintf("praetor-admit-queue-%d", os.Getuid()))
 }

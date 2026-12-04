@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"time"
 
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/sentinel"
@@ -44,31 +43,16 @@ func (w Waiter) waitLocal(ctx context.Context, label string, limit int) (verdict
 	return verdict, release, err
 }
 
-// poll checks queue priority and reserves a lease under the same directory locks.
-func (ticket *localQueueTicket) poll(ctx context.Context, stats sentinel.HostStats) (Verdict, func() error, error) {
+// poll takes the queue lock before the lease locks so replacement cannot hide earlier tickets.
+func (ticket *localQueueTicket) poll(ctx context.Context, stats sentinel.HostStats) (verdict Verdict, release func() error, resultErr error) {
 	ctx, cancel := context.WithTimeout(ctx, leaseIOTimeout)
 	defer cancel()
-	for range maxLeaseRootAttempts {
-		verdict, release, moved, err := ticket.pollAttempt(ctx, stats)
-		if err != nil || !moved {
-			return verdict, release, err
-		}
-		// Retire the old copy without holding any current root locks.
-		if err := ticket.retire(ctx); err != nil {
-			return Verdict{}, nil, err
-		}
+	unlock, err := lockLocalQueue(ctx, ticket.root)
+	if err != nil {
+		return Verdict{}, nil, err
 	}
-	return Verdict{}, nil, fmt.Errorf("local admission queue: %w %d times, refused", errLeaseRootsMoved, maxLeaseRootAttempts)
-}
-
-// pollAttempt checks the pinned directory's identity against the locked root set.
-func (ticket *localQueueTicket) pollAttempt(ctx context.Context, stats sentinel.HostStats) (verdict Verdict, release func() error, moved bool, err error) {
-	err = withLockedLeaseRoots(ctx, localExecutor, func(roots []*os.Root) error {
-		current, err := ticket.rootCurrent(roots)
-		if err != nil || !current {
-			moved = err == nil
-			return err
-		}
+	defer func() { resultErr = errors.Join(resultErr, unlock()) }()
+	resultErr = withLockedLeaseRoots(ctx, localExecutor, func(roots []*os.Root) error {
 		verdict, release, err = ticket.pollLocked(ctx, roots, stats)
 		return err
 	})
@@ -84,7 +68,7 @@ func (ticket *localQueueTicket) pollLocked(ctx context.Context, roots []*os.Root
 	if now >= ticket.record.Schedule.Until {
 		return Verdict{}, nil, context.DeadlineExceeded
 	}
-	queue, err := ticket.pollQueue(ctx, roots, now)
+	queue, err := readLocalQueue(ctx, ticket.root, ticket.record.Schedule.BootID, now)
 	if err != nil {
 		return Verdict{}, nil, err
 	}
@@ -111,37 +95,6 @@ func (ticket *localQueueTicket) pollLocked(ctx context.Context, roots []*os.Root
 	}
 	host.Reason += skipped
 	return host, release, ticket.removePublished(ctx)
-}
-
-// pollQueue republishes a ticket whose former directory left the locked root set.
-func (ticket *localQueueTicket) pollQueue(ctx context.Context, roots []*os.Root, now time.Duration) (map[string]pendingLocalWaiter, error) {
-	queue, err := readLocalQueue(ctx, roots, ticket.record.Schedule.BootID, now)
-	if err != nil || ticket.root != nil {
-		return queue, err
-	}
-	if err := ticket.enqueue(ctx, roots[0], queue); err != nil {
-		return nil, err
-	}
-	queue[ticket.name] = ticket.record
-	return queue, nil
-}
-
-// rootCurrent detects replacement even when the new lease directory has the same path.
-func (ticket *localQueueTicket) rootCurrent(roots []*os.Root) (bool, error) {
-	if ticket.root == nil {
-		return true, nil
-	}
-	pinned, err := ticket.root.Stat(".")
-	if err != nil {
-		return false, err
-	}
-	for _, root := range roots {
-		current, err := root.Stat(".")
-		if err != nil || os.SameFile(pinned, current) {
-			return err == nil, err
-		}
-	}
-	return false, nil
 }
 
 // retire serializes removal with any scan of the pinned root.
