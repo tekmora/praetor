@@ -40,14 +40,16 @@ type shellCodeLine struct {
 // shellCodeReader uses the shell lexer for both the compact code and source-aligned commands.
 // A comment ends at its original physical newline, even when the input joined across it.
 type shellCodeReader struct {
-	text              string
-	code              string
-	lines             []shellCodeLine
-	physical          int
-	lex               shellLexer
-	words             *shellCodeWords
-	comments          [][2]int
-	hereDocumentLines []int
+	text          string
+	code          string
+	lines         []shellCodeLine
+	physical      int
+	lex           shellLexer
+	words         *shellCodeWords
+	comments      [][2]int
+	hereDocuments []ShellHereDocument
+	bodyStart     int
+	bodyLineStart int
 }
 
 // newShellCodeReader constructs a shellCodeReader by splitting script lines and resolving backslash splices up to maxLines.
@@ -91,11 +93,7 @@ func (r *shellCodeReader) read(emit func(int, string)) {
 	for r.physical < len(r.lines) && !r.lex.misread {
 		start := r.physical
 		if len(r.lex.bodies) > 0 {
-			if r.words != nil {
-				r.hereDocumentLines = append(r.hereDocumentLines, start)
-			}
-			line := r.lines[start]
-			r.lex.bodyLine(line.raw, line.spliced)
+			r.readBodyLine(r.lines[start])
 			r.finishLine()
 		} else {
 			code := r.scanLine()
@@ -108,6 +106,29 @@ func (r *shellCodeReader) read(emit func(int, string)) {
 			}
 		}
 		r.physical++
+	}
+}
+
+// readBodyLine records body spans using the same delimiter decisions as the shell lexer.
+func (r *shellCodeReader) readBodyLine(line shellCodeLine) {
+	count := len(r.lex.bodies)
+	doc := r.lex.bodies[0]
+	if r.bodyStart == 0 {
+		r.bodyStart = line.rawStart
+	}
+	if r.bodyLineStart == 0 {
+		r.bodyLineStart = line.rawStart
+	}
+	r.lex.bodyLine(line.raw, line.spliced)
+	if len(r.lex.bodies) < count && r.words != nil {
+		r.hereDocuments = append(r.hereDocuments, ShellHereDocument{
+			Operator: doc.operator, Start: r.bodyStart, End: r.bodyLineStart,
+			Quoted: doc.quoted, StripTabs: doc.stripTabs,
+		})
+		r.bodyStart = 0
+	}
+	if !line.spliced || doc.quoted {
+		r.bodyLineStart = 0
 	}
 }
 
@@ -149,11 +170,17 @@ func (r *shellCodeReader) advanceSplices(at int) {
 // scanToken steps the lexer over the next token at index i, updating words and returning the next index.
 func (r *shellCodeReader) scanToken(text string, i int, code *strings.Builder) int {
 	depth, length, before := len(r.lex.stack), code.Len(), r.lex.top()
+	pending := len(r.lex.pending)
 	next := min(r.lex.step(text, i, code), len(text))
-	if r.words != nil {
-		part := r.lines[r.physical]
-		r.words.token(r.text[i:next], code.String()[length:], before, &r.lex, depth, r.physical, part.rawStart+i-part.start)
+	if r.words == nil {
+		return next
 	}
+	part := r.lines[r.physical]
+	offset := part.rawStart + i - part.start
+	if len(r.lex.pending) > pending {
+		r.lex.pending[pending].operator = offset
+	}
+	r.words.token(r.text[i:next], code.String()[length:], before, &r.lex, depth, r.physical, offset)
 	return next
 }
 

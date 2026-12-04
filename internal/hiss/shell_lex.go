@@ -57,6 +57,7 @@ type shellHeredoc struct {
 	stripTabs    bool
 	quoted       bool
 	commandDepth int
+	operator     int
 }
 
 // shellLexer carries the cross-line state of one script.
