@@ -17,10 +17,6 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-// workflowRunCheckTimeout bounds one AuditWorkflowRunHealth call, every forge question
-// included (HISS-02).
-const workflowRunCheckTimeout = 2 * time.Minute
-
 // WorkflowHealth classifies one workflow's runs on the default branch.
 type WorkflowHealth string
 
@@ -125,13 +121,13 @@ func AuditWorkflowRunHealth(ctx context.Context, repoPath, branch string, reader
 	if ctx == nil || reader == nil || branch == "" {
 		return WorkflowRunReport{}, errors.New("workflow run check requires a context, a forge reader and a branch")
 	}
-	ctx, cancel := context.WithTimeout(ctx, workflowRunCheckTimeout)
-	defer cancel()
 	files, err := readWorkflowFiles(ctx, repoPath)
 	if err != nil {
 		return WorkflowRunReport{}, err
 	}
-	findings, err := readWorkflowFindings(ctx, files, branch, reader, policy, runningWorkflowFile(os.Getenv("GITHUB_WORKFLOW_REF")))
+	readCtx, cancel := WithWorkflowRunReadBudget(ctx)
+	defer cancel()
+	findings, err := readWorkflowFindings(readCtx, files, branch, reader, policy, runningWorkflowFile(os.Getenv("GITHUB_WORKFLOW_REF")))
 	if err != nil {
 		return WorkflowRunReport{}, err
 	}

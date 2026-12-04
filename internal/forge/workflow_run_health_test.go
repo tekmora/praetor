@@ -21,14 +21,20 @@ type stubActionsReader struct {
 	histories map[string]WorkflowRunHistory
 	errs      map[string]error
 	asked     []string
+	stall     bool
 }
 
 func (s *stubActionsReader) WorkflowPermissions(context.Context) (LiveWorkflowPermissions, error) {
 	return LiveWorkflowPermissions{}, ErrNotImplemented
 }
 
-func (s *stubActionsReader) WorkflowRunHistory(_ context.Context, workflow, branch string) (WorkflowRunHistory, error) {
+// WorkflowRunHistory returns the fixture's history or waits for the read context to expire.
+func (s *stubActionsReader) WorkflowRunHistory(ctx context.Context, workflow, branch string) (WorkflowRunHistory, error) {
 	s.asked = append(s.asked, workflow+"@"+branch)
+	if s.stall {
+		<-ctx.Done()
+		return WorkflowRunHistory{}, ctx.Err()
+	}
 	if err := s.errs[workflow]; err != nil {
 		return WorkflowRunHistory{}, err
 	}
@@ -71,6 +77,21 @@ func auditRuns(t *testing.T, root string, reader ActionsReader, policy *config.W
 		t.Fatalf("workflow run check: %v", err)
 	}
 	return report, strings.Join(report.Lines(), "\n")
+}
+
+// TestAuditWorkflowRunHealth_ReadBudgetLeavesParentTime checks a stalled advisory run read.
+func TestAuditWorkflowRunHealth_ReadBudgetLeavesParentTime(t *testing.T) {
+	root := runHealthRepo(t, map[string]string{"stall.yml": "push", "unread.yml": "push"})
+	reader := &stubActionsReader{stall: true}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	report, err := AuditWorkflowRunHealth(ctx, root, "main", reader, nil)
+	if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+		t.Fatalf("run health: %v, parent context: %v", err, ctx.Err())
+	}
+	if len(report.Findings) != 0 || !slices.Equal(reader.asked, []string{"stall.yml@main"}) {
+		t.Fatalf("findings=%v, asks=%v", report.Findings, reader.asked)
+	}
 }
 
 // Positive (#612): every workflow whose latest decisive run on main succeeded is healthy; the

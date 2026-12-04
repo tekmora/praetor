@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"time"
 
 	"github.com/cordanaLLM/praetor/internal/util"
 )
@@ -19,6 +20,22 @@ import (
 // reads (HISS-02: one page). A failure streak longer than the window is reported as at least
 // this long.
 const workflowRunWindow = 20
+
+const (
+	workflowRunReadCap     = 2 * time.Minute
+	workflowRunReadDivisor = 4
+)
+
+// WithWorkflowRunReadBudget gives live workflow reads at most a quarter of the
+// caller's remaining time, capped at two minutes even without a parent deadline.
+func WithWorkflowRunReadBudget(ctx context.Context) (context.Context, context.CancelFunc) {
+	now := time.Now()
+	budget := workflowRunReadCap
+	if deadline, ok := ctx.Deadline(); ok {
+		budget = min(budget, deadline.Sub(now)/workflowRunReadDivisor)
+	}
+	return context.WithDeadline(ctx, now.Add(budget))
+}
 
 // ErrActionsNotReadable marks an Actions read the forge refused: 401, 403 or 404. The token is
 // missing a scope, the repository is not visible to it, or a rate limit answered; none of them
@@ -142,26 +159,39 @@ func actionsReadStatus(status int, body []byte) error {
 // forge does not know answers 404 and is returned as not Known; 401 and 403 are
 // ErrActionsNotReadable.
 func (g *GitHubDriver) WorkflowRunHistory(ctx context.Context, workflow, branch string) (WorkflowRunHistory, error) {
+	history, base, err := g.readCompletedWorkflowRuns(ctx, workflow, branch)
+	if err != nil || !history.Known || len(history.Completed) > 0 {
+		return history, err
+	}
+	return g.readRunsAnywhere(ctx, workflow, base, history)
+}
+
+// WorkflowCompletedRuns reads one page of completed branch runs. Duration audits do
+// not need the additional all-branches query used to classify workflow health.
+func (g *GitHubDriver) WorkflowCompletedRuns(ctx context.Context, workflow, branch string) ([]WorkflowRunRecord, error) {
+	history, _, err := g.readCompletedWorkflowRuns(ctx, workflow, branch)
+	return history.Completed, err
+}
+
+// readCompletedWorkflowRuns reads the shared branch-filtered runs page.
+func (g *GitHubDriver) readCompletedWorkflowRuns(ctx context.Context, workflow, branch string) (WorkflowRunHistory, string, error) {
 	if workflow == "" || branch == "" {
-		return WorkflowRunHistory{}, errors.New("read workflow runs: workflow and branch are required")
+		return WorkflowRunHistory{}, "", errors.New("read workflow runs: workflow and branch are required")
 	}
 	base, err := g.repoPath("actions/workflows/" + url.PathEscape(workflow) + "/runs")
 	if err != nil {
-		return WorkflowRunHistory{}, err
+		return WorkflowRunHistory{}, "", err
 	}
 	query := url.Values{"branch": {branch}, "status": {"completed"}, "per_page": {fmt.Sprint(workflowRunWindow)}}
 	page, known, err := g.readWorkflowRuns(ctx, base+"?"+query.Encode())
 	if err != nil || !known {
-		return WorkflowRunHistory{}, wrapRunsError(workflow, err)
+		return WorkflowRunHistory{}, "", wrapRunsError(workflow, err)
 	}
 	history := WorkflowRunHistory{Known: true, Completed: page.Runs}
 	if len(history.Completed) > workflowRunWindow {
 		history.Completed = history.Completed[:workflowRunWindow]
 	}
-	if len(history.Completed) > 0 {
-		return history, nil
-	}
-	return g.readRunsAnywhere(ctx, workflow, base, history)
+	return history, base, nil
 }
 
 // readRunsAnywhere asks base, on every branch and in every state, for one run of a workflow with
