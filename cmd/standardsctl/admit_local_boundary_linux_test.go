@@ -255,14 +255,14 @@ func readyLocalWaiter(wait time.Duration) admission.Waiter {
 }
 
 // TestLocalBuilderCap_LockDeadline requires acquisition to stop at the earlier bound,
-// while the directory remains locked until 150 ms.
+// while the directory remains locked for longer than either wait budget.
 func TestLocalBuilderCap_LockDeadline(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		caller, wait time.Duration
 	}{
-		{"waiter", time.Second, 50 * time.Millisecond},
-		{"caller", 50 * time.Millisecond, time.Second},
+		{"waiter", 2 * time.Second, 500 * time.Millisecond},
+		{"caller", 500 * time.Millisecond, 2 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -271,7 +271,7 @@ func TestLocalBuilderCap_LockDeadline(t *testing.T) {
 				defer cancel()
 				dir, unlock := lockLocalFixtureDirectory(t, ctx)
 				opened := make(chan struct{})
-				time.AfterFunc(150*time.Millisecond, func() {
+				time.AfterFunc(1500*time.Millisecond, func() {
 					unlock()
 					close(opened)
 				})
@@ -310,37 +310,40 @@ type localSlotResult struct {
 	at      time.Time
 }
 
-// contendForLastLocalSlot queues two live waiters behind one lock, then returns the winner and pending result.
+// contendForLastLocalSlot starts both callers together and waits for one reservation and one held poll.
 func contendForLastLocalSlot(t *testing.T, ctx context.Context) (func(), <-chan localSlotResult) {
 	t.Helper()
 	for range 2 {
 		reserveLocalFixtureSlot(t, ctx, 3)
 	}
-	_, unlock := lockLocalFixtureDirectory(t, ctx)
+	waiting := make(chan struct{}, 1)
 	results := make(chan localSlotResult, 2)
 	for range 2 {
 		go func() {
-			v, drop, err := readyLocalWaiter(50*time.Millisecond).WaitLocal(ctx, "contender", 3)
+			w := readyLocalWaiter(500 * time.Millisecond)
+			w.Sleep = func(ctx context.Context, d time.Duration) error {
+				select {
+				case waiting <- struct{}{}:
+				default:
+				}
+				return admission.SleepContext(ctx, d)
+			}
+			v, drop, err := w.WaitLocal(ctx, "contender", 3)
 			r := localSlotResult{verdict: v, err: err, at: time.Now()}
 			if drop != nil {
 				r.release = localFixtureRelease(t, drop)
 			}
 			results <- r
 		}()
-		// Let each same-process contender reach the held lock before starting another cwd read.
-		synctest.Wait()
-	}
-	if len(results) != 0 {
-		t.Fatalf("%d contenders returned while the directory was locked", len(results))
-	}
-	unlock()
-	synctest.Wait()
-	if len(results) != 1 {
-		t.Fatalf("%d contenders returned for the last slot", len(results))
 	}
 	winner := <-results
 	if !winner.verdict.Admit || winner.release == nil || winner.err != nil {
 		t.Fatalf("last-slot winner: %+v, %v", winner.verdict, winner.err)
+	}
+	select {
+	case <-waiting:
+	case second := <-results:
+		t.Fatalf("other contender returned before a held poll: %+v, %v", second.verdict, second.err)
 	}
 	return winner.release, results
 }
@@ -369,13 +372,13 @@ func TestLocalBuilderCap_ContendedLastSlot(t *testing.T) {
 func assertContenderTimeoutCleanup(t *testing.T) {
 	t.Helper()
 	localBuilderFixture(t, "3")
-	ctx, cancel := context.WithTimeout(rootContext(), time.Second)
+	ctx, cancel := context.WithTimeout(rootContext(), 2*time.Second)
 	defer cancel()
 	start := time.Now()
 	release, pending := contendForLastLocalSlot(t, ctx)
 	dir := cliQueueFixtureDir()
 	unlock := lockLocalFixturePath(t, ctx, dir)
-	const held = 150 * time.Millisecond
+	const held = 1500 * time.Millisecond
 	time.Sleep(held)
 	synctest.Wait()
 	if len(pending) != 0 {
@@ -550,7 +553,7 @@ func TestLocalBuilderCap_TwoProcessesLastSlot(t *testing.T) {
 	unlock()
 	winners, refused := tallyContenders(t, ctx, contenders)
 	if winners != 1 || refused != len(contenders)-1 {
-		t.Fatalf("last slot among %d processes: %d winners, %d refused as busy, want 1 and %d", len(contenders), winners, refused, len(contenders)-1)
+		t.Fatalf("last slot among %d processes: %d winners, %d refused while queued, want 1 and %d", len(contenders), winners, refused, len(contenders)-1)
 	}
 }
 
@@ -566,7 +569,7 @@ func awaitContendersAtBarrier(t *testing.T, ctx context.Context, contenders []*l
 	}
 }
 
-// tallyContenders counts contenders whose step ran and contenders refused as busy.
+// tallyContenders counts the steps that ran and the callers held by queue order or capacity.
 func tallyContenders(t *testing.T, ctx context.Context, contenders []*localContender) (winners, refused int) {
 	t.Helper()
 	for _, c := range contenders {
@@ -574,7 +577,9 @@ func tallyContenders(t *testing.T, ctx context.Context, contenders []*localConte
 		case <-c.won.seen:
 			winners++
 		case <-c.done:
-			if c.err != nil && strings.Contains(c.output.log.String(), localBusyMessage) {
+			log := c.output.log.String()
+			if c.err != nil && strings.Contains(log, "queue position") &&
+				(strings.Contains(log, localBusyMessage) || strings.Contains(log, "waiting for the head")) {
 				refused++
 			}
 		case <-ctx.Done():

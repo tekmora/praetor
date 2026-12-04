@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -73,43 +74,30 @@ type localQueueTicket struct {
 	record pendingLocalWaiter
 }
 
-// localQueueDir names the per-user queue independently of the current lease roots.
-func localQueueDir(ctx context.Context) string {
-	return filepath.Join(localTempRoot(ctx), fmt.Sprintf("praetor-admit-queue-%d", os.Getuid()))
-}
-
-// openLocalQueue opens the private queue directory so registrations and reservations share one lock.
-func openLocalQueue(ctx context.Context) (*os.Root, error) {
+// localQueueDirs resolves the two stores in lock order, independently of the lease directories.
+func localQueueDirs(ctx context.Context) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	dir := localQueueDir(ctx)
-	if err := ensurePrivateRuntimeDir(dir, os.Getuid()); err != nil {
-		return nil, fmt.Errorf("local admission queue: %w", err)
-	}
-	return contextopt.OpenDirectory(ctx, dir)
-}
-
-// lockLocalQueue checks that the locked queue is still published at its per-user path.
-func lockLocalQueue(ctx context.Context, root *os.Root) (func() error, error) {
-	unlock, err := contextopt.LockDirectory(ctx, root)
+	candidates, err := localRootCandidates(ctx, "praetor-admit-queue")
 	if err != nil {
 		return nil, err
 	}
-	pinned, pinnedErr := root.Stat(".")
-	current, pathErr := lstatLeaseRoot(localQueueDir(ctx))
-	if err := errors.Join(pinnedErr, pathErr); err != nil {
-		return nil, errors.Join(err, unlock())
-	}
-	if !os.SameFile(pinned, current) {
-		return nil, errors.Join(errors.New("local admission queue directory changed"), unlock())
-	}
-	return unlock, nil
+	return usableLocalRoots(candidates, os.Getuid(), "queue")
 }
+
+// withLockedLocalQueue locks every usable store so registrations and reservations share one order.
+func withLockedLocalQueue(ctx context.Context, fn func([]*os.Root) error) error {
+	resolve := func() ([]string, error) { return localQueueDirs(ctx) }
+	return withLockedAdmissionRoots(ctx, "local admission queue", resolve, nil, fn)
+}
+
+// readLocalWorkingDirectory returns the kernel cwd. Tests can hold the read in flight.
+var readLocalWorkingDirectory = syscall.Getwd
 
 // joinLocalQueue classifies a request before registering it under the queue lock.
 func (w Waiter) joinLocalQueue(ctx context.Context, label string, limit int) (localQueueTicket, error) {
-	dir, err := queueWorkingDirectory(ctx, syscall.Getwd)
+	dir, err := queueWorkingDirectory(ctx, readLocalWorkingDirectory)
 	if err != nil {
 		return localQueueTicket{}, fmt.Errorf("local admission queue: working directory: %w", err)
 	}
@@ -120,11 +108,51 @@ func (w Waiter) joinLocalQueue(ctx context.Context, label string, limit int) (lo
 	return w.registerLocalWaiter(ctx, label, dir, class, limit)
 }
 
-// registerLocalWaiter stamps order and publishes under the per-user queue lock.
-func (w Waiter) registerLocalWaiter(ctx context.Context, label, dir, class string, limit int) (ticket localQueueTicket, resultErr error) {
+// localQueueRegistration hands the worker's ticket to a caller whose deadline still allows it.
+type localQueueRegistration struct {
+	ticket localQueueTicket
+	err    error
+}
+
+// registerLocalWaiter bounds the caller even when the filesystem stalls inside the transaction.
+func (w Waiter) registerLocalWaiter(ctx context.Context, label, dir, class string, limit int) (localQueueTicket, error) {
 	deadline, _ := ctx.Deadline()
 	ctx, cancel := context.WithTimeout(ctx, leaseIOTimeout)
 	defer cancel()
+	ready := make(chan localQueueRegistration)
+	accepted := make(chan bool, 1)
+	go func() {
+		ticket, err := w.registerQueueRecord(ctx, label, dir, class, limit, deadline)
+		select {
+		case ready <- localQueueRegistration{ticket, err}:
+			if <-accepted {
+				return
+			}
+		case <-ctx.Done():
+		}
+		// The caller left without taking the ticket. Removal can still use the pinned root.
+		if err := ticket.close(ctx); err != nil {
+			if ticket.root != nil {
+				err = errors.Join(err, ticket.releaseRoot())
+			}
+			slog.Warn("local admission queue: abandoned registration cleanup failed", "error", err)
+		}
+	}()
+	select {
+	case result := <-ready:
+		err := ctx.Err()
+		accepted <- err == nil
+		if err == nil {
+			return result.ticket, result.err
+		}
+		return localQueueTicket{}, errors.Join(result.err, err)
+	case <-ctx.Done():
+		return localQueueTicket{}, ctx.Err()
+	}
+}
+
+// registerQueueRecord builds the ticket and publishes it while all queue roots are locked.
+func (w Waiter) registerQueueRecord(ctx context.Context, label, dir, class string, limit int, deadline time.Time) (localQueueTicket, error) {
 	pid := os.Getpid()
 	identity, err := localProcessIdentity(ctx, pid)
 	if err != nil {
@@ -134,34 +162,26 @@ func (w Waiter) registerLocalWaiter(ctx context.Context, label, dir, class strin
 	if err != nil {
 		return localQueueTicket{}, err
 	}
-	ticket = localQueueTicket{
+	ticket := localQueueTicket{
 		name: queuePrefix + strconv.Itoa(pid) + "-" + rand.Text() + queueSuffix,
 		record: pendingLocalWaiter{PID: pid, Identity: identity, Label: cmp.Or(label, "unnamed"),
 			Directory: dir, Class: class, Schedule: &localWaitSchedule{BootID: bootID, Limit: limit, Policy: w.Policy}},
 	}
-	root, err := openLocalQueue(ctx)
-	if err != nil {
-		return ticket, err
-	}
-	defer func() { resultErr = errors.Join(resultErr, root.Close()) }()
-	unlock, err := lockLocalQueue(ctx, root)
-	if err != nil {
-		return ticket, err
-	}
-	defer func() { resultErr = errors.Join(resultErr, unlock()) }()
-	err = ticket.registerLocked(ctx, root, deadline)
+	err = withLockedLocalQueue(ctx, func(roots []*os.Root) error {
+		return ticket.registerLocked(ctx, roots, deadline)
+	})
 	return ticket, err
 }
 
 // registerLocked checks queue capacity and reserves a monotonic position before the wait deadline.
-func (ticket *localQueueTicket) registerLocked(ctx context.Context, root *os.Root, deadline time.Time) error {
+func (ticket *localQueueTicket) registerLocked(ctx context.Context, roots []*os.Root, deadline time.Time) error {
 	sampledAt := time.Now()
 	now, err := localQueueClock()
 	if err != nil {
 		return err
 	}
 	schedule := ticket.record.Schedule
-	pending, err := readLocalQueue(ctx, root, schedule.BootID, now)
+	pending, err := readLocalQueues(ctx, roots, schedule.BootID, now)
 	if err != nil {
 		return err
 	}
@@ -174,7 +194,13 @@ func (ticket *localQueueTicket) registerLocked(ctx context.Context, root *os.Roo
 	if schedule.Until <= schedule.Order {
 		return context.DeadlineExceeded
 	}
-	return ticket.publish(ctx, root)
+	err = errors.Join(ticket.publish(ctx, roots[len(roots)-1]), ctx.Err())
+	if err != nil && ticket.root != nil {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), leaseIOTimeout)
+		defer cancel()
+		return errors.Join(err, ticket.removePublished(cleanup))
+	}
+	return err
 }
 
 // nextLocalQueueOrder breaks ties if two registrations read the same kernel tick.
@@ -189,7 +215,7 @@ func nextLocalQueueOrder(queue map[string]pendingLocalWaiter, now time.Duration)
 }
 
 // readLocalOrigin resolves a configured origin. Tests replace it with a controlled read.
-var readLocalOrigin = util.ReadOriginRemote
+var readLocalOrigin = util.ReadCheckoutOriginRemote
 
 // localQueueClass promotes only a declared completion in a configured origin repository.
 func localQueueClass(ctx context.Context, dir string, completion bool, log io.Writer) (string, error) {
@@ -239,6 +265,9 @@ func localProductRepos(config string) ([]string, error) {
 	return entries, nil
 }
 
+// createLocalQueueSnapshot publishes a staged record. Tests can stall the write.
+var createLocalQueueSnapshot = contextopt.CreateRootSnapshot
+
 // publish creates a complete record and retains a pinned cleanup handle if it was published.
 func (ticket *localQueueTicket) publish(ctx context.Context, root *os.Root) error {
 	data, err := json.Marshal(ticket.record)
@@ -252,7 +281,7 @@ func (ticket *localQueueTicket) publish(ctx context.Context, root *os.Root) erro
 	if err != nil {
 		return fmt.Errorf("local admission queue: pin %s: %w", root.Name(), err)
 	}
-	created, err := contextopt.CreateRootSnapshot(ctx, pinned, ticket.name, data, 0o600)
+	created, err := createLocalQueueSnapshot(ctx, pinned, ticket.name, data, 0o600)
 	if !created {
 		return fmt.Errorf("local admission queue: publish %s: %w", ticket.name, errors.Join(cmp.Or(err, os.ErrExist), pinned.Close()))
 	}
@@ -288,6 +317,27 @@ func (ticket *localQueueTicket) close(ctx context.Context) error {
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), leaseIOTimeout)
 	defer cancel()
 	return ticket.retire(cleanup)
+}
+
+// readLocalQueues merges all live records before assigning order or electing a head.
+func readLocalQueues(ctx context.Context, roots []*os.Root, bootID string, now time.Duration) (map[string]pendingLocalWaiter, error) {
+	queue := make(map[string]pendingLocalWaiter)
+	for _, root := range roots {
+		records, err := readLocalQueue(ctx, root, bootID, now)
+		if err != nil {
+			return nil, err
+		}
+		if len(queue)+len(records) > maxQueueWaiters {
+			return nil, fmt.Errorf("local admission queue: more than %d waiters", maxQueueWaiters)
+		}
+		for name, record := range records {
+			if _, duplicate := queue[name]; duplicate {
+				return nil, fmt.Errorf("local admission queue: duplicate record %s", name)
+			}
+			queue[name] = record
+		}
+	}
+	return queue, ctx.Err()
 }
 
 // readLocalQueue scans the bounded queue under its lock, reaping abandoned stages and expired owners.

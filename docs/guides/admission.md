@@ -54,17 +54,25 @@ usable, admission refuses and names the path another user holds; providing `/run
 (for example with `loginctl enable-linger`) restores it. A directory of the user's own with a
 wrong mode, and any entry at `/run/user/<uid>` that is not the user's own 0700 directory or
 cannot be read, is refused rather than skipped, since it may hold live leases.
-An outer local admission writes its pending request in the per-user queue at
-`/tmp/praetor-admit-queue-<uid>`. The queue is a private 0700 directory and holds up to 256
-live requests. Waiters keep their positions when a lease
-directory is replaced. Admission locks the queue before it locks the lease directories to
-reserve a slot.
+An outer local admission writes its pending request in
+`/run/user/<uid>/praetor-admit-queue` when the private runtime directory is available,
+or in `/tmp/praetor-admit-queue-<uid>` otherwise. Both queue directories require mode
+0700 and ownership by the user. When another user holds the temporary queue path,
+admission skips it and uses the private runtime directory. Admission locks and scans
+both usable queue directories together, with one order and one limit of 256 live
+requests. Waiters keep their positions when a lease directory is replaced or a second
+queue directory becomes available. The head takes the lease directory locks only
+after its host thresholds pass, while it still holds the queue locks.
 
 Each request records its process ID and kernel start tick, kernel boot ID, entry time,
 deadline, class, host thresholds, builder cap, label and working directory in a private,
-atomically published file. Admission tries to remove its own record on success, refusal,
-cancellation or timeout. Cleanup may wait up to five seconds for the queue lock after
-`--wait` ends. Scans remove expired records, records from earlier boots, and records whose
+atomically published file. A caller waiting for registration returns when `--wait`
+or the five-second registration budget expires, even if a filesystem sync stalls.
+The worker holds the queue locks until the filesystem call returns and tries to remove any
+record published after the deadline before unlocking. Admission tries to remove its
+own record on success, refusal, cancellation or timeout. After registration, cleanup
+may wait up to five seconds for the queue lock after `--wait` ends. Scans remove expired
+records, records from earlier boots, and records whose
 owners have exited or whose process IDs have been reused. A scan can establish that a
 record is abandoned even if its scheduling fields have the wrong type.
 
@@ -74,7 +82,7 @@ displayed wait duration. Only the live head can claim a free slot, once its own 
 thresholds and builder cap allow it. While those checks hold the head, later requests
 wait for it to reserve, exit or reach its `--wait` deadline. The wait line shows queue
 position, the total number of pending requests, and the longest wait across both
-classes. When host thresholds pass and the caller's cap is reached, the line includes
+classes. When the head's host thresholds pass and its cap is reached, the line includes
 the occupancy, for example
 `admit: local builders 3 of 3 busy; queue position 1/4, oldest wait 3m12s`.
 
@@ -107,7 +115,7 @@ Use `--completion` on a push or merge completion step. `PRAETOR_ADMIT_COMPLETION
 sets the flag's default for an outer local admission and `--completion=false` overrides it. Set
 `PRAETOR_ADMIT_PRODUCT_REPOS` to a comma-separated list of `owner/name` entries, such as
 `acme/editor,acme/renderer`. Admission compares those entries case-insensitively with the
-repository path of the working directory's network `origin` remote. The local Git read
+repository path of the network `origin` in the checkout's repository config. The local Git read
 has an eight-second deadline within `--wait`, separate from the lease I/O budget. A read
 failure prints `local admission queue: origin read failed; using plain class`. An unset
 product list or origin, and an origin outside the product list, also yield the plain class.
