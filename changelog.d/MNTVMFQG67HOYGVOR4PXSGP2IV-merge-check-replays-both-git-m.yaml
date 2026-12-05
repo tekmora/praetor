@@ -1,0 +1,2 @@
+type: fixed
+title: Merge-check replays both git merge-file steps with the histogram diff, so a correct merge that myers misaligns (lusoris/fae PR 42) is no longer refused as a dropped hunk

@@ -41,6 +41,12 @@ const (
 	maxMergeBaseBytes = 128
 )
 
+// mergeFileDiffAlgorithm is the diff algorithm of both git merge-file replays in judgeDroppedHunk. The default
+// myers placed one insertion a line apart in the two diffs of a correct main merge into lusoris/fae PR 42 and
+// re-inserted a removed line, so the gate refused the merge; histogram and patience replay it exactly (order
+// engine-merge-check-histogram-20261205). A variable so the mutant test can restore myers.
+var mergeFileDiffAlgorithm = "histogram"
+
 // Finding records one file whose changes were dropped in a merge commit.
 type Finding struct {
 	MergeSHA      string
@@ -449,7 +455,7 @@ func mergeFileBlobs(ctx context.Context, repoDir, conflictFlag string, currentBy
 	defer cancel()
 
 	cmdBytes, runErr := util.RunGitProbeWithin(opCtx, repoDir, maxBlobBytes, gitOpTimeout,
-		"merge-file", "-p", conflictFlag, currentFile, baseFile, otherFile)
+		"merge-file", "-p", "--diff-algorithm="+mergeFileDiffAlgorithm, conflictFlag, currentFile, baseFile, otherFile)
 	if runErr != nil {
 		if bytes.Contains(bytes.ToLower(cmdBytes.Stderr), []byte("binary")) {
 			return nil, true, nil
