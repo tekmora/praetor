@@ -37,6 +37,7 @@ func TestScanRepo_CompositeLiteralClones_3D(t *testing.T) {
 	}
 }
 
+// assertLiteralCloneCase asserts that report matches tc's expected pass verdict, duplicate count, LOC, and locations.
 func assertLiteralCloneCase(t *testing.T, report *dedupe.DedupeReport, tc literalCloneCase) {
 	t.Helper()
 	if report.Passed != tc.wantPassed {
@@ -58,6 +59,7 @@ func assertLiteralCloneCase(t *testing.T, report *dedupe.DedupeReport, tc litera
 	}
 }
 
+// literalShortBodyCases plants positive clone cases for function bodies under three statements that span at least 12 lines.
 func literalShortBodyCases() []literalCloneCase {
 	return []literalCloneCase{
 		{
@@ -89,6 +91,7 @@ func literalShortBodyCases() []literalCloneCase {
 	}
 }
 
+// literalEmbeddedAndNestedCases plants clone cases for composite literals inside divergent functions and nested literals.
 func literalEmbeddedAndNestedCases() []literalCloneCase {
 	return []literalCloneCase{
 		{
@@ -120,6 +123,7 @@ func literalEmbeddedAndNestedCases() []literalCloneCase {
 	}
 }
 
+// literalBoundaryCases plants floor-boundary cases for 11-line and 12-line literals and short function bodies below 12 lines.
 func literalBoundaryCases() []literalCloneCase {
 	return []literalCloneCase{
 		{
@@ -162,6 +166,7 @@ func literalBoundaryCases() []literalCloneCase {
 	}
 }
 
+// literalNormalizationCases plants cases for renamed locals with aliased imports and for distinct literal field values.
 func literalNormalizationCases() []literalCloneCase {
 	return []literalCloneCase{
 		{
@@ -205,6 +210,7 @@ func TestScanRepo_MultipleLiteralsInSameFunctionCountOnce(t *testing.T) {
 	}
 }
 
+// configStructDecl plants a Config struct declaration with the requested number of string fields.
 func configStructDecl(fields int) string {
 	var b strings.Builder
 	b.WriteString("type Config struct {\n")
@@ -215,6 +221,7 @@ func configStructDecl(fields int) string {
 	return b.String()
 }
 
+// configLiteral plants a multi-line Config composite literal with the given field count, indentation, and value prefix.
 func configLiteral(fields int, indent, prefix string) string {
 	var b strings.Builder
 	b.WriteString("Config{\n")
@@ -225,6 +232,7 @@ func configLiteral(fields int, indent, prefix string) string {
 	return b.String()
 }
 
+// singleReturnConfigFile plants a Go source file whose function fnName returns a single Config literal, optionally declaring Config.
 func singleReturnConfigFile(withType bool, fnName string, fields int, prefix string) string {
 	header := "package sample\n\n"
 	if withType {
@@ -233,6 +241,7 @@ func singleReturnConfigFile(withType bool, fnName string, fields int, prefix str
 	return header + "func " + fnName + "() Config {\n\treturn " + configLiteral(fields, "\t", prefix) + "\n}\n"
 }
 
+// longerAlphaConfigFile plants a Go source file declaring Config and BuildAlpha with an embedded Config literal and string-label steps.
 func longerAlphaConfigFile(fields int, prefix string) string {
 	return "package sample\n\n" + configStructDecl(fields) + "\n" +
 		"func BuildAlpha(tag string) (Config, string) {\n" +
@@ -243,6 +252,7 @@ func longerAlphaConfigFile(fields int, prefix string) string {
 		"}\n"
 }
 
+// longerBetaConfigFile plants a Go source file whose BuildBeta function embeds a Config literal amid arithmetic and guard statements.
 func longerBetaConfigFile(fields int, prefix string) string {
 	return "package sample\n\n" +
 		"func BuildBeta(count int) Config {\n" +
@@ -256,6 +266,7 @@ func longerBetaConfigFile(fields int, prefix string) string {
 		"}\n"
 }
 
+// switchTwelveLineFile plants a Go source file whose function fnName has a single-statement, 12-line switch body.
 func switchTwelveLineFile(fnName string) string {
 	return "package sample\n\nfunc " + fnName + "(code int) string {\n" +
 		"\tswitch code {\n" +
@@ -266,6 +277,7 @@ func switchTwelveLineFile(fnName string) string {
 		"\t}\n}\n"
 }
 
+// switchElevenLineFile plants a Go source file whose function fnName has a two-statement, 11-line body below the floor.
 func switchElevenLineFile(fnName string) string {
 	return "package sample\n\nfunc " + fnName + "(code int) string {\n" +
 		"\tswitch code {\n" +
@@ -275,6 +287,7 @@ func switchElevenLineFile(fnName string) string {
 		"\t}\n\treturn \"other\"\n}\n"
 }
 
+// nestedOuterBody plants a 20-line Outer composite literal containing a nested 12-line Inner composite literal.
 func nestedOuterBody(indent string) string {
 	var b strings.Builder
 	b.WriteString("Outer{\n")
@@ -290,6 +303,7 @@ func nestedOuterBody(indent string) string {
 	return b.String()
 }
 
+// nestedTypesDecl plants Go struct declarations for Inner and Outer used by nested literal test files.
 func nestedTypesDecl() string {
 	var b strings.Builder
 	b.WriteString("type Inner struct {\n")
@@ -304,6 +318,7 @@ func nestedTypesDecl() string {
 	return b.String()
 }
 
+// nestedLiteralAlphaFile plants a Go source file declaring Inner, Outer, and WrapAlpha around a nested Outer literal.
 func nestedLiteralAlphaFile() string {
 	return "package sample\n\n" + nestedTypesDecl() + "\n" +
 		"func WrapAlpha(tag string) (Outer, string) {\n" +
@@ -314,6 +329,7 @@ func nestedLiteralAlphaFile() string {
 		"}\n"
 }
 
+// nestedLiteralBetaFile plants a Go source file whose WrapBeta function embeds the nested Outer literal in distinct surrounding code.
 func nestedLiteralBetaFile() string {
 	return "package sample\n\n" +
 		"func WrapBeta(n int) Outer {\n" +
@@ -327,6 +343,7 @@ func nestedLiteralBetaFile() string {
 		"}\n"
 }
 
+// renamedLocalLiteralFileA plants a Go source file building a 12-line Config literal from rawHost, portText, and unaliased strings.
 func renamedLocalLiteralFileA() string {
 	var b strings.Builder
 	b.WriteString("package sample\n\nimport \"strings\"\n\n")
@@ -344,6 +361,7 @@ func renamedLocalLiteralFileA() string {
 	return b.String()
 }
 
+// renamedLocalLiteralFileB plants a Go source file building the matching Config literal with renamed parameters and an aliased strings import.
 func renamedLocalLiteralFileB() string {
 	var b strings.Builder
 	b.WriteString("package sample\n\nimport str \"strings\"\n\ntype Builder struct{}\n\n")

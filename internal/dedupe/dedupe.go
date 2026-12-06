@@ -123,6 +123,7 @@ func (r *DedupeReport) UnscannedLanguages() []string {
 	return languages
 }
 
+// recordBodyHash marks hash as the clone key of a qualifying function body, initializing bodyHashes on first use.
 func (r *DedupeReport) recordBodyHash(hash string) {
 	if r.bodyHashes == nil {
 		r.bodyHashes = make(map[string]struct{})
@@ -130,11 +131,13 @@ func (r *DedupeReport) recordBodyHash(hash string) {
 	r.bodyHashes[hash] = struct{}{}
 }
 
+// isBodyHash reports whether hash was recorded from a qualifying function body.
 func (r *DedupeReport) isBodyHash(hash string) bool {
 	_, ok := r.bodyHashes[hash]
 	return ok
 }
 
+// recordFuncSpan appends the 1-based inclusive start and end lines of a scanned function in path.
 func (r *DedupeReport) recordFuncSpan(path string, start, end int) {
 	if r.funcSpans == nil {
 		r.funcSpans = make(map[string][]funcSpan)
@@ -142,6 +145,8 @@ func (r *DedupeReport) recordFuncSpan(path string, start, end int) {
 	r.funcSpans[path] = append(r.funcSpans[path], funcSpan{start: start, end: end})
 }
 
+// enclosingFuncLine returns the start line of the first function span in path enclosing line,
+// scanning at most maxDeclsPerFile spans and returning line when none matches.
 func (r *DedupeReport) enclosingFuncLine(path string, line int) int {
 	spans := r.funcSpans[path]
 	for i := 0; i < len(spans) && i < maxDeclsPerFile; i++ {
@@ -329,6 +334,8 @@ func scanGoFile(ctx context.Context, fset *token.FileSet, path, relPath string, 
 	return scanFileLiterals(fset, node, relPath, imports, hashMap, locMap)
 }
 
+// scanFuncDecls scans up to maxDeclsPerFile declarations in node for function bodies,
+// skipping bodyless declarations and returning the first scanFuncDecl error.
 func scanFuncDecls(fset *token.FileSet, node *ast.File, relPath string, imports map[string]string, hashMap map[string][]FileLocation, locMap map[string]int, report *DedupeReport) error {
 	for i := 0; i < len(node.Decls) && i < maxDeclsPerFile; i++ {
 		fn, ok := node.Decls[i].(*ast.FuncDecl)
@@ -342,6 +349,8 @@ func scanFuncDecls(fset *token.FileSet, node *ast.File, relPath string, imports 
 	return nil
 }
 
+// scanFuncDecl counts fn, records its line span, and adds qualifying body clone keys to hashMap and locMap.
+// It returns a wrapped error when printing the normalized body fails.
 func scanFuncDecl(fset *token.FileSet, fn *ast.FuncDecl, relPath string, imports map[string]string, hashMap map[string][]FileLocation, locMap map[string]int, report *DedupeReport) error {
 	report.TotalFuncsScanned++
 	pos := fset.Position(fn.Pos())
@@ -366,6 +375,8 @@ func scanFuncDecl(fset *token.FileSet, fn *ast.FuncDecl, relPath string, imports
 	return nil
 }
 
+// qualifiesBodyClone reports whether a function body meets the clone floor: at least minCloneLines
+// when stmts reaches minCloneStatements, or at least minLiteralCloneLines for fewer statements.
 func qualifiesBodyClone(stmts, lines int) bool {
 	if stmts < minCloneStatements {
 		return lines >= minLiteralCloneLines
@@ -386,6 +397,8 @@ type literalWalker struct {
 	err      error
 }
 
+// scanFileLiterals walks function bodies across up to maxDeclsPerFile declarations in node to hash
+// qualifying outermost composite literals, returning an error if literal limits or printing fail.
 func scanFileLiterals(fset *token.FileSet, node *ast.File, relPath string, imports map[string]string, hashMap map[string][]FileLocation, locMap map[string]int) error {
 	w := literalWalker{
 		fset:    fset,
@@ -410,6 +423,8 @@ func scanFileLiterals(fset *token.FileSet, node *ast.File, relPath string, impor
 	return nil
 }
 
+// visit is the ast.Inspect callback that tracks ancestor depth and prunes traversal when an error
+// is set, depth reaches maxLiteralWalkDepth, or recordLiteral records a qualifying composite literal.
 func (w *literalWalker) visit(n ast.Node) bool {
 	if n == nil {
 		if w.depth > 0 {
@@ -429,6 +444,8 @@ func (w *literalWalker) visit(n ast.Node) bool {
 	return true
 }
 
+// recordLiteral hashes lit and records it when it spans at least minLiteralCloneLines lines,
+// setting w.err if the file exceeds maxCompositeLiteralsPerFile literals or printing fails.
 func (w *literalWalker) recordLiteral(lit *ast.CompositeLit) bool {
 	w.count++
 	if w.count > maxCompositeLiteralsPerFile {
@@ -483,6 +500,7 @@ type savedIdent struct {
 	name  string
 }
 
+// restoreIdents writes each saved identifier's original Name back in reverse order.
 func restoreIdents(saved []savedIdent) {
 	for i := len(saved) - 1; i >= 0; i-- {
 		saved[i].ident.Name = saved[i].name
@@ -505,6 +523,8 @@ func cloneKey(fset *token.FileSet, fn *ast.FuncDecl, imports map[string]string) 
 	return nodeCloneKey(fset, fn.Body, imports, localNames(fn))
 }
 
+// nodeCloneKey normalizes import selectors and local names in root, restores the AST after printing,
+// and returns the 8-byte SHA-256 hex digest and printed line count, or any printer error.
 func nodeCloneKey(fset *token.FileSet, root ast.Node, imports map[string]string, locals map[string]bool) (string, int, error) {
 	savedImports := normalizeImportSelectors(root, imports, locals)
 	savedLocals := renameLocals(root, locals)
@@ -606,6 +626,8 @@ func renameLocals(root ast.Node, locals map[string]bool) []savedIdent {
 	return saved
 }
 
+// recordMemberIdent marks selector fields and identifier keys of key-value expressions in members
+// so renameLocals leaves them unchanged, returning true when n is either expression kind.
 func recordMemberIdent(n ast.Node, members map[*ast.Ident]bool) bool {
 	switch node := n.(type) {
 	case *ast.SelectorExpr:
@@ -1031,6 +1053,8 @@ func collectDuplicates(hashMap map[string][]FileLocation, locMap map[string]int,
 	})
 }
 
+// collectBodyGroups returns the location slices of duplicate groups in hashMap whose hash came
+// from a whole function body.
 func collectBodyGroups(hashMap map[string][]FileLocation, report *DedupeReport) [][]FileLocation {
 	var groups [][]FileLocation
 	for hash, locs := range hashMap {
@@ -1041,6 +1065,8 @@ func collectBodyGroups(hashMap map[string][]FileLocation, report *DedupeReport) 
 	return groups
 }
 
+// subsumedByBodyGroup reports whether any of the first maxScoreFindings groups in bodyGroups
+// encloses every location in litLocs.
 func subsumedByBodyGroup(litLocs []FileLocation, bodyGroups [][]FileLocation) bool {
 	for i := 0; i < len(bodyGroups) && i < maxScoreFindings; i++ {
 		if groupEnclosesAll(bodyGroups[i], litLocs) {
@@ -1050,6 +1076,8 @@ func subsumedByBodyGroup(litLocs []FileLocation, bodyGroups [][]FileLocation) bo
 	return false
 }
 
+// groupEnclosesAll reports whether each location in litLocs matches a distinct enclosing span in
+// bodyLocs in scan order, inspecting at most maxScoreFindings entries per slice.
 func groupEnclosesAll(bodyLocs, litLocs []FileLocation) bool {
 	if len(litLocs) > len(bodyLocs) {
 		return false
@@ -1067,6 +1095,7 @@ func groupEnclosesAll(bodyLocs, litLocs []FileLocation) bool {
 	return true
 }
 
+// spanEncloses reports whether outer and inner share a path and outer's Line..EndLine span covers inner's.
 func spanEncloses(outer, inner FileLocation) bool {
 	return outer.Path == inner.Path && outer.Line <= inner.Line && inner.EndLine <= outer.EndLine
 }
