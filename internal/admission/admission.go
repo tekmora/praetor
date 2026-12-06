@@ -107,6 +107,8 @@ func loadText(stats sentinel.HostStats) string {
 // own. Log receives one line per held reading and must be set.
 type Waiter struct {
 	Policy Policy
+	// LocalCompletion declares a push or merge completion for local queue classification.
+	LocalCompletion bool
 	// MaxWait bounds the wait (HISS-02); a step still held then is refused.
 	MaxWait time.Duration
 	// Poll is the time between readings.
@@ -127,11 +129,20 @@ func (w Waiter) Wait(ctx context.Context, label string) (Verdict, error) {
 
 // readHost evaluates the host policy once, failing closed on a missing reading.
 func (w Waiter) readHost(ctx context.Context) (Verdict, error) {
-	stats, err := w.Read()
+	stats, err := w.readHostStats()
 	if err != nil {
-		return Verdict{}, fmt.Errorf("host reading failed, refused: %w", err)
+		return Verdict{}, err
 	}
 	return Judge(stats, w.Policy), ctx.Err()
+}
+
+// readHostStats preserves the underlying cause when a host reading fails.
+func (w Waiter) readHostStats() (sentinel.HostStats, error) {
+	stats, err := w.Read()
+	if err != nil {
+		return stats, fmt.Errorf("host reading failed, refused: %w", err)
+	}
+	return stats, nil
 }
 
 // wait polls one admission decision until it succeeds or the wait budget expires.

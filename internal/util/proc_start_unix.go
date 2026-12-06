@@ -49,13 +49,19 @@ func ProcParentPID(root string, pid int) (int, error) {
 
 // ProcStartTick reads field 22 of a bounded Linux proc stat record.
 func ProcStartTick(root string, pid int) (uint64, error) {
+	tick, _, err := ProcStartTickAndState(root, pid)
+	return tick, err
+}
+
+// ProcStartTickAndState reads fields 22 and 3 of a bounded Linux proc stat record.
+func ProcStartTickAndState(root string, pid int) (uint64, string, error) {
 	fields, err := procStatFields(root, pid)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	tick, err := strconv.ParseUint(fields[19], 10, 64)
 	if err != nil {
-		return 0, fmt.Errorf("invalid process start tick: %w", err)
+		return 0, "", fmt.Errorf("invalid process start tick: %w", err)
 	}
-	return tick, nil
+	return tick, fields[0], nil
 }

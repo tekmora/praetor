@@ -2,11 +2,14 @@ package contextopt
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 )
 
@@ -119,6 +122,47 @@ func TestCreateRootSnapshotNegativeFailedStageNamesTheStagedPath(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "LEDGER.md") {
 		t.Fatalf("a failed stage does not name the ledger it was staging: %v", err)
+	}
+}
+
+// TestCreateRootSnapshotDiscardsCancelledStage cancels after staging writes but before publication.
+func TestCreateRootSnapshotDiscardsCancelledStage(t *testing.T) {
+	root := openTestRoot(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	t.Cleanup(func() { syncSnapshotStage = (*os.File).Sync })
+	syncSnapshotStage = func(stage *os.File) error {
+		cancel()
+		return stage.Sync()
+	}
+	created, err := CreateRootSnapshot(ctx, root, "LEDGER.md", []byte("# Ledger\n"), 0o600)
+	if created || !errors.Is(err, context.Canceled) {
+		t.Fatalf("publication after cancellation: created = %v, error = %v", created, err)
+	}
+	entries, err := os.ReadDir(root.Name())
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("cancelled creation left entries: %v, %v", entries, err)
+	}
+}
+
+// TestCreateRootSnapshotReportsLinkOnUnlinkError preserves publication despite a failed stage unlink.
+func TestCreateRootSnapshotReportsLinkOnUnlinkError(t *testing.T) {
+	root := openTestRoot(t)
+	t.Cleanup(func() { removeSnapshotStage = (*os.Root).Remove })
+	removeSnapshotStage = func(*os.Root, string) error { return syscall.EIO }
+
+	want := []byte("# Ledger\n")
+	created, err := CreateRootSnapshot(t.Context(), root, "LEDGER.md", want, 0o600)
+	if !created || !errors.Is(err, syscall.EIO) {
+		t.Errorf("created = %v, error = %v after link", created, err)
+	}
+	data, err := ReadRootSnapshot(t.Context(), root, "LEDGER.md")
+	if err != nil || !bytes.Equal(data, want) {
+		t.Fatalf("snapshot after unlink error: %q, %v", data, err)
+	}
+	stages, err := filepath.Glob(filepath.Join(root.Name(), ".praetor-*.pending"))
+	if err != nil || len(stages) != 0 {
+		t.Fatalf("remaining stages: %v, %v", stages, err)
 	}
 }
 
