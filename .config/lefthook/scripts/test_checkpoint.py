@@ -1893,5 +1893,168 @@ class StopScaleAndStepMarkerTests(unittest.TestCase):
         )
 
 
+class WorktreeListingTimeoutTests(unittest.TestCase):
+    """Verify stop worktree listing uses a 10 s cap bounded by remaining stop budget."""
+
+    def setUp(self):
+        """Create sibling primary and dirty linked checkouts in one temp workspace.
+
+        Order: engine-stop-checkpoint-timeout-20261206.
+        """
+        workspace = tempfile.TemporaryDirectory(prefix="praetor-wt-timeout-")
+        self.addCleanup(workspace.cleanup)
+        base = Path(workspace.name)
+        self.root = base / "repo"
+        self.linked = base / "linked"
+        self.root.mkdir()
+        git(self.root, "init", "-q", "-b", "main")
+        git(self.root, "config", "user.name", "Checkpoint Test")
+        git(self.root, "config", "user.email", "checkpoint@example.test")
+        policy = self.root / ".config" / "agent" / "checkpoint.json"
+        policy.parent.mkdir(parents=True)
+        policy.write_text(json.dumps(CONFIG), encoding="utf-8")
+        (self.root / "README.md").write_text("initial\n", encoding="utf-8")
+        git(self.root, "add", ".")
+        git(self.root, "commit", "-q", "-m", "init")
+        git(self.root, "switch", "-q", "-c", "checkpoint/test")
+        git(
+            self.root,
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "checkpoint/slow",
+            str(self.linked),
+        )
+        (self.linked / "public.txt").write_text("unfinished\n", encoding="utf-8")
+
+    @contextlib.contextmanager
+    def _slow_worktree_git(self, delay_seconds):
+        """Prepend a stub git delaying worktree list by delay_seconds.
+
+        Order: engine-stop-checkpoint-timeout-20261206.
+        """
+        real_git = shutil.which("git")
+        self.assertIsNotNone(real_git, "git executable required on PATH")
+        with tempfile.TemporaryDirectory(prefix="praetor-slow-git-") as stub_dir:
+            driver = Path(stub_dir) / "driver.py"
+            driver.write_text(
+                "import os, sys, time\n"
+                "if sys.argv[1:3] == ['worktree', 'list']:\n"
+                f"    time.sleep({delay_seconds!r})\n"
+                f"os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])\n",
+                encoding="utf-8",
+            )
+            stub = Path(stub_dir) / "git"
+            python_q = common._shell_quote_path(sys.executable)
+            driver_q = common._shell_quote_path(driver)
+            stub.write_text(
+                f'#!/bin/sh\nexec {python_q} {driver_q} "$@"\n',
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            path_value = f"{stub_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+            with (
+                mock.patch.dict(os.environ, {"PATH": path_value}),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                yield
+
+    @unittest.skipIf(
+        os.name == "nt",
+        "POSIX executable stub; Windows resolves git only as an executable image",
+    )
+    def test_positive_slow_worktree_listing_over_one_second_is_listed(self):
+        """A git worktree list answering after 1.5 s succeeds and lists checkouts.
+
+        Order: engine-stop-checkpoint-timeout-20261206.
+        """
+        with self._slow_worktree_git(1.5):
+            result = checkpoint.inspect_checkpoint(self.root, "stop")
+        self.assertNotIn("error", result, result)
+        self.assertTrue(result["due"])
+        self.assertEqual(
+            result["unfinished_worktrees"][0]["path"], str(self.linked.resolve())
+        )
+
+    @unittest.skipIf(
+        os.name == "nt",
+        "POSIX executable stub; Windows resolves git only as an executable image",
+    )
+    def test_negative_worktree_listing_past_bound_fails_closed_with_named_limit(self):
+        """Exceeding WORKTREE_LIST_TIMEOUT fails closed naming the 10 s limit.
+
+        Order: engine-stop-checkpoint-timeout-20261206.
+        """
+        with self._slow_worktree_git(checkpoint.WORKTREE_LIST_TIMEOUT + 2):
+            result = checkpoint.inspect_checkpoint(self.root, "stop")
+        self.assertEqual(result["publication_status"], "error")
+        self.assertFalse(result["due"])
+        self.assertEqual(
+            result["error"],
+            f"checkpoint command timed out after {checkpoint.WORKTREE_LIST_TIMEOUT:g} s: "
+            "git worktree list --porcelain",
+        )
+
+    def test_boundary_worktree_listing_bound_never_exceeds_remaining_budget(self):
+        """Remaining 2 s stop budget caps git worktree list timeout at <= 2 s.
+
+        Order: engine-stop-checkpoint-timeout-20261206.
+        """
+        timeouts = []
+        real_run_bounded = common.run_bounded
+
+        def record_timeout(args, *pos, **kwargs):
+            """Record timeout passed to git worktree list and call run_bounded."""
+            if args[:3] == ["git", "worktree", "list"]:
+                timeouts.append(kwargs["timeout"])
+            return real_run_bounded(args, *pos, **kwargs)
+
+        with (
+            mock.patch.object(common, "run_bounded", side_effect=record_timeout),
+            mock.patch.object(checkpoint, "STOP_EVALUATION_BUDGET", 2.0),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            implicit = checkpoint.inspect_checkpoint(self.root, "stop")
+            explicit = checkpoint.inspect_checkpoint(
+                self.root, "stop", budget=common.HookBudget(2.0)
+            )
+        self.assertNotIn("error", implicit)
+        self.assertNotIn("error", explicit)
+        self.assertEqual(len(timeouts), 2)
+        for observed in timeouts[:4]:
+            self.assertGreater(observed, 0.0)
+            self.assertLessEqual(observed, 2.0)
+        spent = checkpoint.inspect_checkpoint(
+            self.root, "stop", budget=common.HookBudget(0.0)
+        )
+        self.assertEqual(spent["publication_status"], "error")
+        self.assertIn("native hook budget spent", spent["error"])
+
+    @unittest.skipIf(
+        os.name == "nt",
+        "POSIX executable stub; Windows resolves git only as an executable image",
+    )
+    def test_boundary_slow_git_with_two_seconds_left_times_out_at_remaining_budget(self):
+        """A 5 s stub fails closed at <= 2 s when 2 s remain in the stop budget.
+
+        Order: engine-stop-checkpoint-timeout-20261206.
+        """
+        with self._slow_worktree_git(5.0):
+            started = time.monotonic()
+            result = checkpoint.inspect_checkpoint(
+                self.root, "stop", budget=common.HookBudget(2.0)
+            )
+            elapsed = time.monotonic() - started
+        self.assertEqual(result["publication_status"], "error")
+        self.assertLess(elapsed, 4.5)
+        match = re.fullmatch(
+            r"checkpoint command timed out after ([0-9.]+) s: git worktree list --porcelain",
+            result.get("error", ""),
+        )
+        self.assertIsNotNone(match, result)
+        self.assertLessEqual(float(match.group(1)), 2.0)
+
+
 if __name__ == "__main__":
     unittest.main()
