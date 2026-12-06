@@ -91,11 +91,11 @@ func (s *uploadScan) inspectBareSourcedScript(ctx context.Context, location uplo
 	if name == "" || name == "." || name == ".." || hasUnresolvedTargetSyntax(name) {
 		return uploadUnreadable(fmt.Sprintf("shell script path %q must be literal and contain no parent component", name))
 	}
-	pathEnv, literal := effectiveUploadPath(input)
-	if !literal {
+	pathState := effectiveUploadPath(input)
+	if !pathState.literal {
 		return uploadUnreadable(fmt.Sprintf("resolve shell script %q: PATH is not literal", name))
 	}
-	resolved, found, err := lookupUploadPathEntry(ctx, location.dir, pathEnv, name, false)
+	resolved, found, err := lookupUploadPathEntry(ctx, location.dir, pathState, name, false)
 	if err != nil {
 		return uploadUnreadable(fmt.Sprintf("resolve shell script %q: %v", name, err))
 	}
@@ -197,11 +197,11 @@ func (s *uploadScan) inspectExecutable(ctx context.Context, location uploadLocat
 
 // inspectPathExecutable scans a bare command using the effective command PATH, refusing non-literal PATH values.
 func (s *uploadScan) inspectPathExecutable(ctx context.Context, location uploadLocation, name string, input uploadInput) string {
-	pathEnv, literal := effectiveUploadPath(input)
-	if !literal {
+	pathState := effectiveUploadPath(input)
+	if !pathState.literal {
 		return uploadUnreadable(fmt.Sprintf("resolve executable %q: PATH is not literal", name))
 	}
-	resolved, found, err := lookupUploadPathEntry(ctx, location.dir, pathEnv, name, true)
+	resolved, found, err := lookupUploadPathEntry(ctx, location.dir, pathState, name, true)
 	if err != nil {
 		return uploadUnreadable(fmt.Sprintf("resolve executable %q: %v", name, err))
 	}
@@ -249,36 +249,57 @@ func containsUploadInvocation(args []string) bool {
 	return false
 }
 
-// effectiveUploadPath computes the effective PATH for input.index and reports whether it is literal.
-func effectiveUploadPath(input uploadInput) (string, bool) {
-	pathEnv := os.Getenv("PATH")
-	literal := true
+// uploadPathState tracks the effective PATH string, whether PATH is set, and whether its value is literal.
+type uploadPathState struct {
+	value   string
+	set     bool
+	literal bool
+}
+
+// effectiveUploadPath computes the effective PATH state for input.index, distinguishing unset from empty.
+func effectiveUploadPath(input uploadInput) uploadPathState {
+	val, set := os.LookupEnv("PATH")
+	state := applyOuterCommandPaths(uploadPathState{value: val, set: set, literal: true}, input)
 	statements := input.list.Statements
 	limit := min(input.index, len(statements))
 	for i := 0; i < limit && i < admissionMaxSegments; i++ {
-		pathEnv, literal = applyPriorCommandPath(pathEnv, literal, statements[i].Command)
+		state = applyPriorCommandPath(state, statements[i].Command)
 	}
 	if input.index >= 0 && input.index < len(statements) {
-		pathEnv, literal = applyCurrentCommandPath(pathEnv, literal, input.source.uploadLocation, statements[input.index].Command)
+		state = applyCurrentCommandPath(state, input.source.uploadLocation, statements[input.index].Command)
 	}
-	return pathEnv, literal
+	return state
+}
+
+// applyOuterCommandPaths applies top-level PATH mutations preceding an enclosing command substitution.
+func applyOuterCommandPaths(state uploadPathState, input uploadInput) uploadPathState {
+	if input.list.Span == input.parsed.List.Span {
+		return state
+	}
+	outer := input.parsed.List.Statements
+	for i := 0; i < len(outer) && i < admissionMaxSegments; i++ {
+		if outer[i].Span[1] <= input.list.Span[0] {
+			state = applyPriorCommandPath(state, outer[i].Command)
+		}
+	}
+	return state
 }
 
 // applyPriorCommandPath updates shell PATH state for persistent assignments, export/declare, and unset.
-func applyPriorCommandPath(pathEnv string, literal bool, command hiss.ShellCodeCommand) (string, bool) {
+func applyPriorCommandPath(state uploadPathState, command hiss.ShellCodeCommand) uploadPathState {
 	words := trimUploadPrelude(uploadWords(command))
 	if len(words) == 0 {
-		return pathEnv, literal
+		return state
 	}
 	assignCount := countLeadingAssignments(words)
 	if assignCount == len(words) {
-		return applyPathAssignments(pathEnv, literal, words)
+		return applyPathAssignments(state, words)
 	}
 	rest := unwrapSimpleBuiltin(words[assignCount:])
 	if len(rest) == 0 {
-		return pathEnv, literal
+		return state
 	}
-	return applyBuiltinPathMutation(pathEnv, literal, words[:assignCount], commandName(rest[0].Value), rest[1:])
+	return applyBuiltinPathMutation(state, words[:assignCount], commandName(rest[0].Value), rest[1:])
 }
 
 // trimUploadPrelude skips leading shell control openers such as "!", "if", "then", and "do".
@@ -337,23 +358,23 @@ func stripBuiltinWrapperFlags(args []hiss.ShellCodeWord) []hiss.ShellCodeWord {
 }
 
 // applyBuiltinPathMutation updates PATH for export, readonly, declare, typeset, and unset commands.
-func applyBuiltinPathMutation(pathEnv string, literal bool, prefix []hiss.ShellCodeWord, name string, args []hiss.ShellCodeWord) (string, bool) {
+func applyBuiltinPathMutation(state uploadPathState, prefix []hiss.ShellCodeWord, name string, args []hiss.ShellCodeWord) uploadPathState {
 	switch name {
 	case "export", "readonly", "declare", "typeset":
-		pathEnv, literal = applyPathAssignments(pathEnv, literal, prefix)
-		return applyExportPathArgs(pathEnv, literal, args)
+		state = applyPathAssignments(state, prefix)
+		return applyExportPathArgs(state, args)
 	case "unset":
-		pathEnv, literal = applyPathAssignments(pathEnv, literal, prefix)
-		return applyUnsetPathArgs(pathEnv, literal, args)
+		state = applyPathAssignments(state, prefix)
+		return applyUnsetPathArgs(state, args)
 	case ":", ".", "source", "eval":
-		return applyPathAssignments(pathEnv, literal, prefix)
+		return applyPathAssignments(state, prefix)
 	default:
-		return pathEnv, literal
+		return state
 	}
 }
 
 // applyExportPathArgs processes assignment and variable arguments to export, readonly, declare, or typeset.
-func applyExportPathArgs(pathEnv string, literal bool, args []hiss.ShellCodeWord) (string, bool) {
+func applyExportPathArgs(state uploadPathState, args []hiss.ShellCodeWord) uploadPathState {
 	endOpts := false
 	for i := 0; i < len(args) && i < admissionMaxWords; i++ {
 		w := args[i]
@@ -364,9 +385,9 @@ func applyExportPathArgs(pathEnv string, literal bool, args []hiss.ShellCodeWord
 		if !endOpts && isPathBuiltinOption(w.Value) && !w.Expansion {
 			continue
 		}
-		pathEnv, literal = applyExportWord(pathEnv, literal, w)
+		state = applyExportWord(state, w)
 	}
-	return pathEnv, literal
+	return state
 }
 
 // isPathBuiltinOption reports whether raw is a short or plus option flag to export/declare/unset.
@@ -375,87 +396,84 @@ func isPathBuiltinOption(raw string) bool {
 }
 
 // applyExportWord updates PATH from one export/declare operand.
-func applyExportWord(pathEnv string, literal bool, word hiss.ShellCodeWord) (string, bool) {
+func applyExportWord(state uploadPathState, word hiss.ShellCodeWord) uploadPathState {
 	if strings.Contains(word.Value, "=") {
-		return applyPathAssignment(pathEnv, literal, word)
+		return applyPathAssignment(state, word)
 	}
 	if word.Expansion {
-		return "", false
+		return uploadPathState{}
 	}
-	return pathEnv, literal
+	return state
 }
 
 // applyUnsetPathArgs clears PATH if unset targets PATH and marks PATH non-literal if unset expands dynamically.
-func applyUnsetPathArgs(pathEnv string, literal bool, args []hiss.ShellCodeWord) (string, bool) {
+func applyUnsetPathArgs(state uploadPathState, args []hiss.ShellCodeWord) uploadPathState {
 	for i := 0; i < len(args) && i < admissionMaxWords; i++ {
 		w := args[i]
 		if w.Value == "-f" && !w.Expansion {
-			return pathEnv, literal
+			return state
 		}
 		if w.Expansion {
-			return "", false
+			return uploadPathState{}
 		}
 		if w.Value == "PATH" {
-			pathEnv, literal = "", true
+			state = uploadPathState{literal: true}
 		}
 	}
-	return pathEnv, literal
+	return state
 }
 
 // applyCurrentCommandPath applies command-local assignments and wrapper environment flags on the invoked command.
-func applyCurrentCommandPath(pathEnv string, literal bool, location uploadLocation, command hiss.ShellCodeCommand) (string, bool) {
+func applyCurrentCommandPath(state uploadPathState, location uploadLocation, command hiss.ShellCodeCommand) uploadPathState {
 	words := uploadWords(command)
 	_, argv := uploadInvocation(location, uploadValues(words))
 	prefix := words[:len(words)-len(argv)]
 	for i := 0; i < len(prefix) && i < admissionMaxWords; i++ {
 		var next int
-		pathEnv, literal, next = stepPrefixPathWord(pathEnv, literal, prefix, i)
+		state, next = stepPrefixPathWord(state, prefix, i)
 		i = next
 	}
-	return pathEnv, literal
+	return state
 }
 
 // stepPrefixPathWord updates PATH for one assignment or env/run0 option in a command prefix.
-func stepPrefixPathWord(pathEnv string, literal bool, prefix []hiss.ShellCodeWord, i int) (string, bool, int) {
+func stepPrefixPathWord(state uploadPathState, prefix []hiss.ShellCodeWord, i int) (uploadPathState, int) {
 	w := prefix[i]
 	if strings.HasPrefix(w.Value, "-") {
-		return stepPrefixEnvOption(pathEnv, literal, prefix, i)
+		return stepPrefixEnvOption(state, prefix, i)
 	}
 	if strings.Contains(w.Value, "=") {
-		p, l := applyPathAssignment(pathEnv, literal, w)
-		return p, l, i
+		return applyPathAssignment(state, w), i
 	}
-	return pathEnv, literal, i
+	return state, i
 }
 
 // stepPrefixEnvOption updates PATH for env or run0 flags such as -i, -u/--unset, --env0-from, and --setenv=.
-func stepPrefixEnvOption(pathEnv string, literal bool, prefix []hiss.ShellCodeWord, i int) (string, bool, int) {
+func stepPrefixEnvOption(state uploadPathState, prefix []hiss.ShellCodeWord, i int) (uploadPathState, int) {
 	w := prefix[i]
 	switch w.Value {
-	case "-i", "--ignore-environment":
-		return "", true, i
+	case "-", "-i", "--ignore-environment":
+		return uploadPathState{literal: true}, i
 	case "--env0-from":
-		return "", false, consumeOptionArgIfExact(prefix, i, "--env0-from")
+		return uploadPathState{}, consumeOptionArgIfExact(prefix, i, "--env0-from")
 	case "-u", "--unset":
-		return stepUnsetPrefixOption(pathEnv, literal, prefix, i)
+		return stepUnsetPrefixOption(state, prefix, i)
 	}
-	return stepPrefixAttachedOption(pathEnv, literal, w, i)
+	return stepPrefixAttachedOption(state, w, i)
 }
 
 // stepPrefixAttachedOption handles --env0-from=, --unset=, and --setenv= flags on env/run0 wrappers.
-func stepPrefixAttachedOption(pathEnv string, literal bool, w hiss.ShellCodeWord, i int) (string, bool, int) {
+func stepPrefixAttachedOption(state uploadPathState, w hiss.ShellCodeWord, i int) (uploadPathState, int) {
 	if strings.HasPrefix(w.Value, "--env0-from=") {
-		return "", false, i
+		return uploadPathState{}, i
 	}
 	if after, ok := strings.CutPrefix(w.Value, "--unset="); ok {
-		p, l := applyUnsetName(pathEnv, literal, after, w.Expansion)
-		return p, l, i
+		return applyUnsetName(state, after, w.Expansion), i
 	}
 	if after, ok := strings.CutPrefix(w.Value, "--setenv="); ok {
-		p, l := applyPathAssignment(pathEnv, literal, hiss.ShellCodeWord{Value: after, Expansion: w.Expansion})
-		return p, l, i
+		return applyPathAssignment(state, hiss.ShellCodeWord{Value: after, Expansion: w.Expansion}), i
 	}
-	return pathEnv, literal, i
+	return state, i
 }
 
 // consumeOptionArgIfExact advances past i+1 when prefix[i].Value equals exact.
@@ -467,64 +485,59 @@ func consumeOptionArgIfExact(prefix []hiss.ShellCodeWord, i int, exact string) i
 }
 
 // stepUnsetPrefixOption applies -u, --unset, or --unset= in an env wrapper prefix.
-func stepUnsetPrefixOption(pathEnv string, literal bool, prefix []hiss.ShellCodeWord, i int) (string, bool, int) {
+func stepUnsetPrefixOption(state uploadPathState, prefix []hiss.ShellCodeWord, i int) (uploadPathState, int) {
 	w := prefix[i]
 	if after, ok := strings.CutPrefix(w.Value, "--unset="); ok {
-		p, l := applyUnsetName(pathEnv, literal, after, w.Expansion)
-		return p, l, i
+		return applyUnsetName(state, after, w.Expansion), i
 	}
 	if i+1 >= len(prefix) {
-		return "", false, i
+		return uploadPathState{}, i
 	}
 	next := prefix[i+1]
-	p, l := applyUnsetName(pathEnv, literal, next.Value, next.Expansion)
-	return p, l, i + 1
+	return applyUnsetName(state, next.Value, next.Expansion), i + 1
 }
 
 // applyUnsetName updates PATH when an unset flag targets PATH or uses expansion.
-func applyUnsetName(pathEnv string, literal bool, name string, expanded bool) (string, bool) {
+func applyUnsetName(state uploadPathState, name string, expanded bool) uploadPathState {
 	if expanded {
-		return "", false
+		return uploadPathState{}
 	}
 	if name == "PATH" {
-		return "", true
+		return uploadPathState{literal: true}
 	}
-	return pathEnv, literal
+	return state
 }
 
 // applyPathAssignments applies a slice of assignment words to the tracked PATH state.
-func applyPathAssignments(pathEnv string, literal bool, words []hiss.ShellCodeWord) (string, bool) {
+func applyPathAssignments(state uploadPathState, words []hiss.ShellCodeWord) uploadPathState {
 	for i := 0; i < len(words) && i < admissionMaxWords; i++ {
-		pathEnv, literal = applyPathAssignment(pathEnv, literal, words[i])
+		state = applyPathAssignment(state, words[i])
 	}
-	return pathEnv, literal
+	return state
 }
 
 // applyPathAssignment updates PATH state for a single NAME=VALUE or NAME+=VALUE word.
-func applyPathAssignment(pathEnv string, literal bool, word hiss.ShellCodeWord) (string, bool) {
+func applyPathAssignment(state uploadPathState, word hiss.ShellCodeWord) uploadPathState {
 	lhs, rhs, ok := strings.Cut(word.Value, "=")
 	if !ok {
-		return pathEnv, literal
+		return state
 	}
 	appendMode := strings.HasSuffix(lhs, "+")
 	name := strings.TrimSuffix(lhs, "+")
 	if name != "PATH" {
 		if word.Expansion && strings.ContainsAny(name, "$`") {
-			return "", false
+			return uploadPathState{}
 		}
-		return pathEnv, literal
+		return state
 	}
 	resolved, rhsLiteral := resolveLiteralPathList(rhs, word.Expansion)
-	if !rhsLiteral {
-		return "", false
+	if !rhsLiteral || (appendMode && !state.literal) {
+		return uploadPathState{}
 	}
 	if appendMode {
-		if !literal {
-			return "", false
-		}
-		return pathEnv + resolved, true
+		return uploadPathState{value: state.value + resolved, set: true, literal: true}
 	}
-	return resolved, true
+	return uploadPathState{value: resolved, set: true, literal: true}
 }
 
 // resolveLiteralPathList expands leading user tildes on each PATH segment and rejects runtime expansions.
@@ -549,10 +562,10 @@ func resolveLiteralPathList(rhs string, expanded bool) (string, bool) {
 	return strings.Join(parts, string(os.PathListSeparator)), true
 }
 
-// lookupUploadPathEntry searches pathEnv for name under the manifest read timeout and resolves symlinks.
-func lookupUploadPathEntry(ctx context.Context, baseDir, pathEnv, name string, executableOnly bool) (string, bool, error) {
+// lookupUploadPathEntry searches pathState for name under the manifest read timeout and resolves symlinks.
+func lookupUploadPathEntry(ctx context.Context, baseDir string, pathState uploadPathState, name string, executableOnly bool) (string, bool, error) {
 	data, err := readPushManifest(ctx, name, func(_ context.Context, _ string) ([]byte, error) {
-		return searchUploadPath(baseDir, pathEnv, name, executableOnly)
+		return searchUploadPath(baseDir, pathState, name, executableOnly)
 	})
 	if errors.Is(err, exec.ErrNotFound) {
 		return "", false, nil
@@ -563,12 +576,12 @@ func lookupUploadPathEntry(ctx context.Context, baseDir, pathEnv, name string, e
 	return string(data), true, nil
 }
 
-// searchUploadPath walks bounded PATH entries in order and returns the symlink-resolved match.
-func searchUploadPath(baseDir, pathEnv, name string, executableOnly bool) ([]byte, error) {
-	if pathEnv == "" {
+// searchUploadPath walks bounded PATH entries in order, treating empty components and an empty set PATH as the working directory.
+func searchUploadPath(baseDir string, pathState uploadPathState, name string, executableOnly bool) ([]byte, error) {
+	if !pathState.set {
 		return nil, exec.ErrNotFound
 	}
-	entries := strings.Split(pathEnv, string(os.PathListSeparator))
+	entries := strings.Split(pathState.value, string(os.PathListSeparator))
 	if len(entries) > maxUploadPathEntries {
 		return nil, fmt.Errorf("PATH exceeds %d entries", maxUploadPathEntries)
 	}
