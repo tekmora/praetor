@@ -151,6 +151,7 @@ func writePrivate(ctx context.Context, root *os.Root, name string, data []byte) 
 	return ctx.Err()
 }
 
+// removeIfPresent removes name from root and treats os.ErrNotExist as success.
 func removeIfPresent(root *os.Root, name string) error {
 	err := root.Remove(name)
 	if errors.Is(err, os.ErrNotExist) {

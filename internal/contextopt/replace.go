@@ -144,7 +144,8 @@ func CreateRootSnapshot(ctx context.Context, root *os.Root, name string, data []
 		defer func() {
 			err = errors.Join(err, file.Close())
 			if err != nil {
-				err = errors.Join(err, discardSnapshotStage(root, stage))
+				// Remove an abandoned stage even when the publication context expired.
+				err = errors.Join(err, removeIfPresent(root, stage))
 			}
 		}()
 	}
@@ -164,15 +165,6 @@ func publishCreatedSnapshot(ctx context.Context, root *os.Root, name, stage stri
 		return created, fmt.Errorf("publish snapshot %s (inspect %s): %w", name, stagedPath(root, stage), err)
 	}
 	return created, SyncDirectory(ctx, root)
-}
-
-// discardSnapshotStage removes an abandoned stage even when the publication context expired.
-func discardSnapshotStage(root *os.Root, stage string) error {
-	err := root.Remove(stage)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	return err
 }
 
 // validateReplacement bounds both the new text and the recovery snapshot expectation.
