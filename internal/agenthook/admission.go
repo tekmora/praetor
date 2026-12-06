@@ -62,6 +62,7 @@ var builtinHeavyShapes = []string{
 	`^cmake --build( |$)`,
 	`^(npm|pnpm|yarn) (build|test|run build)( |$)`,
 	`^(pytest|tox|nox)( |$)`,
+	`^python(3(\.[0-9]+)?)?( (-[IBuEsSOqbdvx]+|-[XW] ?[^ ]+))* -m (pytest|tox|nox|unittest)( |$)`,
 	`^(praetorctl|standardsctl) gate run( |$)`,
 	gitPushShape,
 	`^(docker|podman|buildah) (build|bud)( |$)`,
