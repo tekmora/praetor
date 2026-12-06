@@ -99,6 +99,25 @@ func TestRunAgyPreToolGoldens(t *testing.T) {
 	}
 }
 
+// TestRunAgyProcessKillGoldens checks one allowed pgrep -af call and one refused pkill -f
+// call on the Antigravity pre-tool dialect.
+func TestRunAgyProcessKillGoldens(t *testing.T) {
+	root := repository(t, true)
+	allow := serve(t, "agy", "pre-tool", root, commandPayload(t, map[string]any{
+		"toolCall": map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": "pgrep -af worker"}},
+	}))
+	if allow.ExitCode != 0 || strings.TrimSpace(string(allow.Stdout)) != `{"decision":"allow"}` || len(allow.Stderr) != 0 {
+		t.Errorf("agy pgrep -af allow golden: %+v", allow)
+	}
+	deny := serve(t, "agy", "pre-tool", root, commandPayload(t, map[string]any{
+		"toolCall": map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": "pkill -f worker"}},
+	}))
+	if deny.ExitCode != 0 || !strings.Contains(string(deny.Stdout), `"decision":"deny"`) ||
+		!strings.Contains(string(deny.Stdout), processKillMessage) {
+		t.Errorf("agy pkill -f deny golden: %+v", deny)
+	}
+}
+
 func TestRunAgyStopGolden(t *testing.T) {
 	root := repository(t, true)
 	stop := serve(t, "agy", "stop", root, commandPayload(t, map[string]any{

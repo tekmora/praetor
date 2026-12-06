@@ -1084,7 +1084,7 @@ func interceptorRefusals() []interceptorRefusal {
 	}
 	seen := map[string]bool{}
 	for _, rule := range agenthook.BuiltinRules() {
-		if name := ruleRefusalName(rule.Invariant); !seen[name] {
+		if name := ruleRefusalName(rule.RefusalKey()); !seen[name] {
 			seen[name] = true
 			refusals = append(refusals, interceptorRefusal{name, rule.RefusalPrefix()})
 		}
@@ -1092,10 +1092,10 @@ func interceptorRefusals() []interceptorRefusal {
 	return refusals
 }
 
-// ruleRefusalName is the Python name of the refusal a rule of invariant prints ahead of its
-// pattern: HISS_REFUSAL, DEV_01_REFUSAL.
-func ruleRefusalName(invariant string) string {
-	return strings.ToUpper(strings.ReplaceAll(invariant, "-", "_")) + "_REFUSAL"
+// ruleRefusalName is the Python name of the refusal a rule of key prints ahead of its
+// pattern: HISS_REFUSAL, PROCESS_KILL_REFUSAL, DEV_01_REFUSAL.
+func ruleRefusalName(key string) string {
+	return strings.ToUpper(strings.ReplaceAll(key, "-", "_")) + "_REFUSAL"
 }
 
 // buildBlockEvasionPY renders the interceptor from the engine's command policy: the built-in
@@ -1117,7 +1117,7 @@ func buildBlockEvasionPY() string {
 	}
 	exemptCount := 0
 	for _, rule := range agenthook.BuiltinRules() {
-		rules.WriteString(pythonPairEntry(pyToken{rule.Source, pyRaw}, pyToken{ruleRefusalName(rule.Invariant), pyName}))
+		rules.WriteString(pythonPairEntry(pyToken{rule.Source, pyRaw}, pyToken{ruleRefusalName(rule.RefusalKey()), pyName}))
 		if rule.ReadOnlyExempt {
 			exemptCount++
 			name := "READ_ONLY_EXEMPT_" + strconv.Itoa(exemptCount)
@@ -1414,6 +1414,7 @@ func warnPreservedCheckpoint(s *adoptSession, ready, written bool) {
 // TestPriorEvasionHookDigests_Boundary_CurrentRenderingRecorded fails until a changed rendering
 // is recorded here, so the next release still refreshes it (evasion_prior_test.go).
 var priorEvasionHookDigests = map[string]string{
+	"cfd854547caa92dfdcecc79f8c8bd654b244070b380856b5d35939b93d03ab0e": "process-pattern kill refusal (pkill -f, pgrep -f into kill, killall -r)",
 	"6c6f93592ceb1781566f9862c45fc645c59bf8d232074797c1f27ffd3d67691c": "refuse commit/am argument lists with runtime splitting",
 	"07b82432098bf77cfbaa590d926183831786af235b577a2a8ca9f9d1e68056aa": "splitting Git option values retain uncertainty before the subcommand",
 	"48e31ba22b03e31c38f447d2f31bedb0cc7b38e65913a50d4530c9d183ac8c51": "quoted array expansions retain splitting inside data operands",

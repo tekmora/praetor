@@ -685,8 +685,8 @@ func interceptorRules(t *testing.T, python, script string) [][2]string {
 	return loadInterceptorModule(t, python, script).Rules
 }
 
-// The emitted interceptor carries every declared prefilter from the Go policy
-// without changing any pattern or refusal in the previous unfiltered rendering.
+// The emitted interceptor carries every declared prefilter from the Go policy,
+// and adding RULE_PREFILTERS kept the privilege rendering's rules and refusals unchanged.
 func TestInterceptorPrefiltersMatchTheGoPolicy(t *testing.T) {
 	python, script := emittedInterceptor(t)
 	want := map[string][]string{}
@@ -696,8 +696,10 @@ func TestInterceptorPrefiltersMatchTheGoPolicy(t *testing.T) {
 		}
 	}
 	current := loadInterceptorModule(t, python, script)
-	previous := renderedModule(t, python, string(readFixtureDir(t, priorEvasionFixtures)["unfiltered-privilege.block_evasion.py"]))
-	if !reflect.DeepEqual(current.Rules, previous.Rules) {
+	fixtures := readFixtureDir(t, priorEvasionFixtures)
+	filtered := renderedModule(t, python, string(fixtures["privilege-prefilter.block_evasion.py"]))
+	previous := renderedModule(t, python, string(fixtures["unfiltered-privilege.block_evasion.py"]))
+	if !reflect.DeepEqual(filtered.Rules, previous.Rules) {
 		t.Fatal("prefilter changed the rule text or refusals")
 	}
 	if !reflect.DeepEqual(current.Prefilters, want) || len(current.Prefilters) == 0 {
@@ -1125,6 +1127,9 @@ func scanBoundShapes() []scanShape {
 		{"separators back to back", boundLine("", "git commit -m x || ", width), 0},
 		{"separator before blanks", boundLine("git commit -m x;", blanks, width-1) + "x", 0},
 		{"read-only name after blanks", boundLine("git commit -m x;git", blanks, width-1) + "x", 0},
+		{"pkill options at bound", boundLine("pkill", " -x", width-7) + " worker", 0},
+		{"pgrep statements at bound", boundLine("", "pgrep -af worker; ", width), 0},
+		{"kill substitutions at bound", boundLine("kill", " $(echo 1)", width-14) + "; pgrep worker", 0},
 	}
 }
 
@@ -1254,6 +1259,8 @@ func TestEmittedInterceptorRefusesInTheEngineWords(t *testing.T) {
 	}{
 		{"evasion flag", payload("git push --no-verify"), nil, builtin.Command("git push --no-verify").Reason + "\n"},
 		{"privilege refusal bounded", payload("sudo -n true"), nil, builtin.Command("sudo -n true").Reason + "\n"},
+		{"process kill refusal bounded", payload("pkill -f worker"), nil, builtin.Command("pkill -f worker").Reason + "\n"},
+		{"process kill pgrep allowed", payload("pgrep -af worker"), nil, ""},
 		{"dev root", payload("praetorctl adopt /srv/dev"), nil, builtin.Command("praetorctl adopt /srv/dev").Reason + "\n"},
 		{"scan bound exceeded", payload(strings.Repeat("x", agenthook.MaxScanLineChars+1)), nil, agenthook.ScanBoundRefusal() + "\n"},
 		{"scan bound exactly", payload(strings.Repeat("x", agenthook.MaxScanLineChars)), nil, ""},

@@ -850,7 +850,18 @@ text. A command is denied when it
   `curl`/`wget` against an `api.github.com/.../pulls/<n>/merge` URL. Agent sessions act with
   the operator's forge login, which may carry a ruleset bypass; these forms would merge past
   red required checks. A plain `gh pr merge` (`--squash`, `--auto`, `--delete-branch`), reading
-  a pull request through `gh api .../pulls/<n>`, `gh pr view` and `gh pr checks` stay allowed.
+  a pull request through `gh api .../pulls/<n>`, `gh pr view` and `gh pr checks` stay allowed;
+- kills processes by command-line or regular-expression pattern: `pkill` with `-f`, `--full`
+  (including unambiguous prefixes) or `-f` inside a short flag cluster (`-9f`, `-fx`),
+  `pgrep` with `-f` / `--full` piped to `kill` or `xargs kill` or inside a `$(...)` or
+  backtick argument of `kill`, or `killall` with `-r` / `--regexp` (including unambiguous
+  prefixes). A shell tool passes the proposed command string in the calling shell's `argv`,
+  so a full-command-line pattern matches and kills the calling shell itself; record `$!` at
+  launch or inspect with `pgrep -af` and pass a literal PID to `kill`. Read-only `pgrep -af`
+  alone, exact-name `pkill` without `-f`, `kill <pid>`, `kill %1`, `kill "$pid"` and
+  mentions inside quoted data stay allowed (`TestPolicyProcessKillRules`,
+  `TestRunProcessKillGoldensPerDialect`, `TestRunAgyProcessKillGoldens` and the
+  `process-kill-` fixtures in `internal/agenthook/testdata/pre-tool/cases.json`).
 
 Before any rule runs, a backslash at the end of a line joins it with the next one (`\` before
 LF or CRLF becomes one space), the way the shell reads it, so a command split over lines is
@@ -968,8 +979,9 @@ interceptor (`internal/agenthook/testdata/pre-tool/cases.json`).
 ### Where the rules live
 
 The sources live in `internal/agenthook/policy.go` (`builtinEvasion`, `builtinDevRoot`).
-The privilege rule's generator, `internal/agenthook/policy_privilege.go`, shares launcher
-option arities with admission and skips quoted data while retaining substitutions.
+The privilege and process-pattern kill generators, `internal/agenthook/policy_privilege.go`
+and `internal/agenthook/policy_pkill.go`, share launcher option arities with admission and
+skip quoted data while retaining executable substitutions.
 `.config/agent/hooks/block_evasion.py` carries the evasion list, the dev-root rule and the
 read-only exemption byte for byte (`TestPythonGuardCarriesTheBuiltinEvasionList`,
 `TestPythonGuardCarriesTheBuiltinDevRootRule`,

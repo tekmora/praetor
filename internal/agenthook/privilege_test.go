@@ -45,13 +45,14 @@ func TestPolicyPrivilegePerClientHook(t *testing.T) {
 	}
 }
 
-func replayPrivilegeClient(t *testing.T, client, root string) {
+// replayClientPrefix runs every corpus fixture matching namePrefix through client's pre-tool entry point.
+func replayClientPrefix(t *testing.T, client, root, namePrefix, wantMessage string) {
 	t.Helper()
 	if _, err := ParseArguments(client, "pre-tool"); err != nil {
 		t.Fatal(err)
 	}
 	for _, fixture := range loadCases(t) {
-		if !strings.HasPrefix(fixture.Name, "privilege-") {
+		if !strings.HasPrefix(fixture.Name, namePrefix) {
 			continue
 		}
 		var input struct {
@@ -61,25 +62,32 @@ func replayPrivilegeClient(t *testing.T, client, root string) {
 			t.Fatal(err)
 		}
 		response := serve(t, client, "pre-tool", root, privilegePayload(t, client, root, input.ToolInput.Command))
-		checkPrivilegeResponse(t, client, fixture, response)
+		checkClientRuleResponse(t, client, fixture, response, wantMessage)
 	}
 }
 
-func checkPrivilegeResponse(t *testing.T, client string, fixture fixtureCase, response Response) {
+// replayPrivilegeClient replays every privilege-* corpus fixture through client's pre-tool entry point.
+func replayPrivilegeClient(t *testing.T, client, root string) {
+	t.Helper()
+	replayClientPrefix(t, client, root, "privilege-", evasionMessage)
+}
+
+// checkClientRuleResponse asserts that response matches fixture's expected verdict and refusal message.
+func checkClientRuleResponse(t *testing.T, client string, fixture fixtureCase, response Response, wantMessage string) {
 	t.Helper()
 	denied := response.ExitCode == 2
 	if client == "agy" {
 		denied = bytes.Contains(response.Stdout, []byte(`"decision":"deny"`))
 	}
 	if denied == fixture.Allow || (fixture.Allow && response.ExitCode != 0) ||
-		(!fixture.Allow && !bytes.Contains(append(response.Stdout, response.Stderr...), []byte(evasionMessage))) {
+		(!fixture.Allow && !bytes.Contains(append(response.Stdout, response.Stderr...), []byte(wantMessage))) {
 		t.Errorf("%s: allow %v, response %+v", fixture.Name, fixture.Allow, response)
 	}
 }
 
-// Exercise the actual compatibility adapters and their real shared Lefthook job,
-// rather than a stub that could refuse without ever reading the rule.
-func TestPolicyPrivilegeNativePythonHooks(t *testing.T) {
+// runNativePythonHookPair exercises the native compatibility Python scripts on one denied and one allowed command.
+func runNativePythonHookPair(t *testing.T, denyCommand, allowCommand, wantMessage string) {
+	t.Helper()
 	if _, err := exec.LookPath("lefthook"); err != nil {
 		t.Skip("the native Python guards run the shared Lefthook job and lefthook is not on PATH; CI installs it (HISS-21)")
 	}
@@ -93,16 +101,22 @@ func TestPolicyPrivilegeNativePythonHooks(t *testing.T) {
 		if client == "codex" {
 			script = "codex_pre_tool.py"
 		}
-		for _, command := range []string{"sudo -n true", "grep -n sudo file"} {
+		for _, command := range []string{denyCommand, allowCommand} {
 			result := runGuardScript(t, python, filepath.Join(root, ".config", "agent", "hooks", script),
 				privilegePayload(t, client, root, command), nil, guardEnvironment())
-			wantDeny := command == "sudo -n true"
+			wantDeny := command == denyCommand
 			if (result.exit == 2) != wantDeny || (!wantDeny && result.exit != 0) ||
-				(wantDeny && !bytes.Contains(result.stderr, []byte(evasionMessage))) {
+				(wantDeny && !bytes.Contains(result.stderr, []byte(wantMessage))) {
 				t.Errorf("%s %q: exit %d, stderr %s", client, command, result.exit, result.stderr)
 			}
 		}
 	}
+}
+
+// Exercise the actual compatibility adapters and their real shared Lefthook job,
+// rather than a stub that could refuse without ever reading the rule.
+func TestPolicyPrivilegeNativePythonHooks(t *testing.T) {
+	runNativePythonHookPair(t, "sudo -n true", "grep -n sudo file", evasionMessage)
 }
 
 func TestRegistrationPrivilegeAgyPlugin(t *testing.T) {
@@ -139,6 +153,8 @@ func TestRegistrationPrivilegeOpenCodeGap(t *testing.T) {
 	}
 }
 
+// TestPrivilegeRequiredLiterals checks necessary-literal prefilter matching and ensures exported
+// prefilter slices cannot alias compiled rule slices.
 func TestPrivilegeRequiredLiterals(t *testing.T) {
 	for _, tc := range []struct {
 		text     string
@@ -154,13 +170,13 @@ func TestPrivilegeRequiredLiterals(t *testing.T) {
 		}
 	}
 	rules := BuiltinRules()
-	for _, rule := range rules {
+	for index, rule := range rules {
 		if len(rule.RequiredAny) == 0 {
 			continue
 		}
-		compiled := builtinRule(rule, evasionMessage)
+		compiled := builtinRule(rule, builtinMessages[rule.RefusalKey()])
 		rule.RequiredAny[0] = "changed"
-		if compiled.requiredAny[0] == "changed" || BuiltinRules()[len(builtinEvasion)-1].RequiredAny[0] == "changed" {
+		if compiled.requiredAny[0] == "changed" || BuiltinRules()[index].RequiredAny[0] == "changed" {
 			t.Fatal("prefilter literals alias the exported list")
 		}
 	}

@@ -3999,7 +3999,8 @@ class ScopeAndGuard(unittest.TestCase):
     def test_guard_privilege_prefilter_skips_regex_without_a_literal(self):
         """Guard prefilter avoids regex execution when privilege literals are absent."""
         guard = self.guard_module()
-        pattern = guard.BLOCKED_PATTERNS[-1]
+        # The privilege rule by its prefilter literals, not by position: other rules follow it.
+        pattern = next(rule for rule, names in guard.RULE_PREFILTERS.items() if "sudo" in names)
         with mock.patch.object(guard.re, "search", side_effect=AssertionError("regex ran")):
             self.assertFalse(guard.search(pattern, "x" * guard.MAX_SCAN_CHARS))
         for name in ("sudo", "doas", "pkexec", "run0", "su"):

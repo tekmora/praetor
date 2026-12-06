@@ -144,6 +144,11 @@ func refusalCases() []struct {
 		{"scan bound exceeded", strings.Repeat("x", MaxScanLineChars+1), []byte(ScanBoundRefusal() + "\n")},
 		{"scan bound exactly", strings.Repeat("x", MaxScanLineChars), nil},
 		{"privilege refusal bounded", "sudo -n true", []byte(boundReason(rulePrefix("HISS", evasionMessage)+privilegeCommandRule()) + "\n")},
+		{"process kill pkill -f", "pkill -f worker", []byte(boundReason(rulePrefix("HISS", processKillMessage)+processKillCommandSource) + "\n")},
+		{"process kill pgrep pipe", "pgrep -af worker | xargs kill", []byte(boundReason(rulePrefix("HISS", processKillMessage)+processKillCommandSource) + "\n")},
+		{"process kill subst", "kill $(pgrep -f worker)", []byte(boundReason(rulePrefix("HISS", processKillMessage)+processKillCommandSource) + "\n")},
+		{"process kill killall -r", "killall -r worker", []byte(boundReason(rulePrefix("HISS", processKillMessage)+processKillCommandSource) + "\n")},
+		{"process kill pgrep allow", "pgrep -af worker", nil},
 		{"benign", "git status", nil},
 	}
 }
@@ -271,20 +276,33 @@ func TestPythonGuardCarriesTheBuiltinEvasionList(t *testing.T) {
 	}
 }
 
-// The guard's declared prefilter must match the canonical Go rule, including its
-// binding to the last evasion pattern. Runtime replay covers the actual verdicts.
+// pythonQuotedTuple formats names as a Python tuple literal of double-quoted strings.
+func pythonQuotedTuple(names []string) string {
+	quoted := make([]string, 0, len(names))
+	for _, name := range names {
+		quoted = append(quoted, strconv.Quote(name))
+	}
+	return "(" + strings.Join(quoted, ", ") + ")"
+}
+
+// The guard's declared prefilters and custom message must match the canonical Go rules,
+// including their bindings at the tail of BLOCKED_PATTERNS.
 func TestPythonGuardCarriesTheRequiredLiterals(t *testing.T) {
 	data, err := os.ReadFile(pythonGuard)
 	if err != nil {
 		t.Fatal(err)
 	}
-	quoted := make([]string, 0, len(privilegeNames))
-	for _, name := range privilegeNames {
-		quoted = append(quoted, strconv.Quote(name))
+	text := strings.ReplaceAll(string(data), "\r\n", "\n")
+	wantPrefilters := "RULE_PREFILTERS = {\n" +
+		"    BLOCKED_PATTERNS[-2]: " + pythonQuotedTuple(privilegeNames) + ",\n" +
+		"    BLOCKED_PATTERNS[-1]: " + pythonQuotedTuple(processKillNames) + ",\n}"
+	if !strings.Contains(text, wantPrefilters) ||
+		builtinEvasion[len(builtinEvasion)-2] != privilegeCommandSource ||
+		builtinEvasion[len(builtinEvasion)-1] != processKillCommandSource {
+		t.Fatal("guard prefilters differ from the Go privilege and process-kill rules")
 	}
-	want := "RULE_PREFILTERS = {BLOCKED_PATTERNS[-1]: (" + strings.Join(quoted, ", ") + ")}"
-	if !strings.Contains(string(data), want) || builtinEvasion[len(builtinEvasion)-1] != privilegeCommandSource {
-		t.Fatal("guard prefilter differs from the Go privilege rule")
+	if !strings.Contains(text, "RULE_MESSAGES = {\n    BLOCKED_PATTERNS[-1]: (") {
+		t.Fatal("guard message map missing process-kill entry")
 	}
 }
 

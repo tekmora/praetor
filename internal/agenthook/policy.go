@@ -177,12 +177,14 @@ func lineThroughFirstWord(words ...string) string {
 //     parser resolves any unambiguous prefix (gitcli(7)), `--no-veri` on commit, push and
 //     rebase, `--no-v` on am. A shorter prefix that collides with `--no-verbose` is rejected
 //     by Git itself, so refusing it too costs nothing.
+//
 //   - A short skip flag counts inside a bundle of flags that take no argument (`-an`,
 //     `-sn`; gitcli(7) bundles short options), and after Git's global options
 //     (`git -C dir commit -n`). A bundle whose skip letter follows an argument option
 //     (`-mn`) is a message, not a skip. `git am` has the same short flag (it skips
 //     pre-applypatch and applypatch-msg) with its own argument-free letters; its `-m` keeps
 //     the message id and takes no argument.
+//
 //   - The global options before `commit` parse one way only, because Python's re backtracks
 //     through every parse when nothing matches: a bare -C or -c is reachable through the
 //     argument alternative alone, and the options are separated by the shell's blanks (space,
@@ -190,10 +192,13 @@ func lineThroughFirstWord(words ...string) string {
 //     `-C` and `\s` separators also matched the \r, \v and Unicode spaces the tokens admit, so
 //     `git -C -C ... status` took seconds per two more options (the corpus holds both shapes).
 //     A space other than a blank does not split a shell word, so it separates no option.
+//
 //   - Lefthook is disabled by LEFTHOOK=0 and by LEFTHOOK=false (lefthook v2.1.14,
 //     internal/command/run.go).
+//
 //   - core.hooksPath is refused in any assignment form: `=`, a space-separated value, any
 //     path. Reading it (no value) stays allowed.
+//
 //   - The hooks directory is refused as the operand of a command that removes, moves,
 //     rewrites or re-permissions it, as a redirect target, and `lefthook uninstall` is
 //     refused outright. Reading it (ls, cat, sed -n, find without an action) stays allowed.
@@ -201,10 +206,12 @@ func lineThroughFirstWord(words ...string) string {
 //     its ri alias, move, ren, copy, Set-Content, Out-File, icacls, attrib), matched in any
 //     letter case as both shells do; a `cmd /c` or `powershell -c` wrapper still carries the
 //     inner command in the text.
+//
 //   - The in-place edit rule and the find rule start at the first sed or perl word, and the
 //     first find word, of a line (lineThroughFirstWord): they refuse what `\b(sed|perl)\b` and
 //     `\bfind\b` at any word did, and Python's re no longer retries them at every such word,
 //     which cost cubic time in the line length (#829).
+//
 //   - Pull request merge bypasses (cordanaLLM/praetor#1300): gh pr merge with --admin (or
 //     --admin=true) in any position, gh api calls whose path ends in pulls/<n>/merge, gh api
 //     graphql calls whose query holds mergePullRequest, and curl or wget against an
@@ -215,6 +222,12 @@ func lineThroughFirstWord(words ...string) string {
 //     rule (BuildPolicy). That rule names the helper and exempts lines whose first command
 //     matches its basename. gh api pulls/<n> reads and mentions that omit the refusal
 //     triggers stay allowed.
+//
+//   - Process-pattern kills (order engine-pkill-self-match-20261206-defence): a shell tool passes
+//     the whole command string in the calling shell's argv, so pkill with -f/--full (or -f in a
+//     short flag cluster), pgrep with -f/--full piped to or substituted into kill, and killall
+//     with -r/--regexp match the calling shell itself. Read-only pgrep -af, exact-name pkill
+//     without -f, literal/job/variable PID kills, and quoted data mentions stay allowed.
 //
 // The short skip flag rule and the skip variable rule judge the command without the words of
 // chained read-only commands (readOnlyExemptRules); every other rule judges the whole command.
@@ -234,6 +247,7 @@ var builtinEvasion = []string{
 	lineThroughFirstWord(ghWords...) + ghGraphQLTail,
 	lineThroughFirstWord(httpFetchWords...) + httpMergeTail,
 	privilegeCommandSource,
+	processKillCommandSource,
 }
 
 // readOnlyExemptRules are the built-in rules that judge the command without the words of
@@ -888,17 +902,27 @@ const builtinDevRoot = `(?i)(standardsctl|praetorctl)\s+(adopt|conform|bootstrap
 type BuiltinRule struct {
 	Source         string
 	Invariant      string
+	MessageKey     string
 	ReadOnlyExempt bool
 	// RequiredAny skips the regex unless at least one literal occurs in its input.
 	// Empty means no prefilter. Every regex match must contain one listed literal.
 	RequiredAny []string
 }
 
+// RefusalKey returns MessageKey when set, or Invariant when the rule uses its invariant's
+// shared wording.
+func (r BuiltinRule) RefusalKey() string {
+	if r.MessageKey != "" {
+		return r.MessageKey
+	}
+	return r.Invariant
+}
+
 // RefusalPrefix is the refusal a match of the rule prints ahead of its Source: the whole
 // deny reason is RefusalPrefix() + Source, bounded to MaxReasonBytes. It is empty
-// for an invariant without built-in wording.
+// for a refusal key without built-in wording.
 func (r BuiltinRule) RefusalPrefix() string {
-	message, ok := builtinMessages[r.Invariant]
+	message, ok := builtinMessages[r.RefusalKey()]
 	if !ok {
 		return ""
 	}
@@ -911,16 +935,24 @@ func BuiltinRules() []BuiltinRule {
 	rules := make([]BuiltinRule, 0, len(builtinEvasion)+1)
 	for _, source := range builtinEvasion {
 		rule := BuiltinRule{Source: source, Invariant: "HISS", ReadOnlyExempt: slices.Contains(readOnlyExemptRules, source)}
-		if source == privilegeCommandSource {
+		switch source {
+		case privilegeCommandSource:
 			rule.RequiredAny = slices.Clone(privilegeNames)
+		case processKillCommandSource:
+			rule.MessageKey = processKillMessageKey
+			rule.RequiredAny = slices.Clone(processKillNames)
 		}
 		rules = append(rules, rule)
 	}
 	return append(rules, BuiltinRule{Source: builtinDevRoot, Invariant: "DEV-01"})
 }
 
-// builtinMessages words a built-in rule's denial by the invariant it enforces.
-var builtinMessages = map[string]string{"HISS": evasionMessage, "DEV-01": topologyMessage}
+// builtinMessages words a built-in rule's denial by its refusal key.
+var builtinMessages = map[string]string{
+	"HISS":                evasionMessage,
+	"DEV-01":              topologyMessage,
+	processKillMessageKey: processKillMessage,
+}
 
 // Policy is the compiled command policy: built-in rules first, operator rules after,
 // followed by two opt-in act checks configured under hooks.*:
@@ -961,7 +993,7 @@ func NewPolicy(operatorDeny []string) (*Policy, error) {
 	builtins := BuiltinRules()
 	rules := make([]denyRule, 0, len(builtins)+len(operatorDeny))
 	for _, rule := range builtins {
-		rules = append(rules, builtinRule(rule, builtinMessages[rule.Invariant]))
+		rules = append(rules, builtinRule(rule, builtinMessages[rule.RefusalKey()]))
 	}
 	for index, source := range operatorDeny {
 		compiled, err := regexp.Compile(source)
