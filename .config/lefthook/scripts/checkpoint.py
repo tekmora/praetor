@@ -13,7 +13,13 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from common import HookBudget, HookError, prepare_checkpoint_session, run_bounded
+from common import (
+    HookBudget,
+    HookError,
+    listed_worktrees,
+    prepare_checkpoint_session,
+    run_bounded,
+)
 
 MAX_OUTPUT = 1024 * 1024
 MAX_PATHS = 10000
@@ -28,9 +34,11 @@ SESSION_HASH_RE = re.compile(r"^[0-9a-f]{16}$")
 # The hook has no session-start timestamp; recent Git admin-file activity stands in for
 # "created or changed by this session" and deliberately excludes older inventory worktrees.
 WORKTREE_ACTIVITY_WINDOW = 24 * 60 * 60
+STOP_EVALUATION_BUDGET = 30
 WORKTREE_CHECK_BUDGET = 22
 WORKTREE_CHECK_WORKERS = 8
 WORKTREE_COMMAND_TIMEOUT = 1
+WORKTREE_LIST_TIMEOUT = 10
 # Seconds per Git call of the landed-by-content check, which diffs and applies a whole branch.
 LANDED_CHECK_TIMEOUT = 5
 PULL_REQUEST_TIMEOUT = 2
@@ -424,32 +432,13 @@ def _worktree(root, timeout=None):
     return public
 
 
-def _listed_worktrees(root):
-    """Read a bounded NUL-delimited worktree listing; record fields cannot contain NUL."""
-    fields = _git(
-        root, "worktree", "list", "--porcelain", "-z", timeout=WORKTREE_COMMAND_TIMEOUT
-    ).split(b"\0")
-    entries = []
-    entry = {}
-    for raw in fields:
-        field = os.fsdecode(raw)
-        if not field:
-            if entry:
-                entries.append(entry)
-                entry = {}
-            if len(entries) >= MAX_WORKTREES:
-                break
-            continue
-        key, separator, value = field.partition(" ")
-        if key == "worktree" and separator:
-            entry["path"] = value
-        elif key in {"bare", "prunable", "detached"}:
-            entry[key] = True
-        elif key in {"HEAD", "branch"} and separator:
-            entry[key] = value
-    if entry and len(entries) < MAX_WORKTREES:
-        entries.append(entry)
-    return entries
+def _listed_worktrees(root, budget=None):
+    """List bounded worktrees (engine-stop-checkpoint-timeout-20261206)."""
+    active = HookBudget(STOP_EVALUATION_BUDGET) if budget is None else budget
+    try:
+        return listed_worktrees(root, active, cap=WORKTREE_LIST_TIMEOUT)
+    except HookError as error:
+        raise CheckpointError(str(error)) from error
 
 
 def _gitdir(path, common_dir):
@@ -821,14 +810,17 @@ def _unfinished_candidate(entry, path, *, common_dir, open_names, now, owned, pa
     return not _named_worktree(open_names, entry)
 
 
-def _recent_unnamed_worktrees(root, common_dir, open_names, now, owned=None):
+def _recent_unnamed_worktrees(
+    root, common_dir, open_names, now, *, owned=None, budget=None
+):
     """Select session worktrees, retaining abandoned gate scratch regardless of ownership."""
     root_path = Path(
         _git(root, "rev-parse", "--show-toplevel", timeout=WORKTREE_COMMAND_TIMEOUT)
         .decode()
         .strip()
     ).resolve()
-    entries = [(entry, _existing_worktree(entry)) for entry in _listed_worktrees(root)]
+    listed = _listed_worktrees(root, budget)
+    entries = [(entry, _existing_worktree(entry)) for entry in listed]
     paths = {path for _entry, path in entries if path is not None}
     candidates = []
     for entry, resolved in entries:
@@ -1093,15 +1085,16 @@ def _git_common_dir(root):
     return Path(raw).resolve()
 
 
-def _unfinished_worktree_records(root, cfg):
+def _unfinished_worktree_records(root, cfg, budget=None):
     """Observe recent worktrees; return records, skip note, unverified count."""
     _step("worktree listing")
-    deadline = time.monotonic() + WORKTREE_CHECK_BUDGET
+    active = HookBudget(WORKTREE_CHECK_BUDGET) if budget is None else budget
+    deadline = min(active.expires, time.monotonic() + WORKTREE_CHECK_BUDGET)
     common_dir = _git_common_dir(root)
     owned = _session_owned_worktrees(common_dir)
     open_names = _open_worktrees(_open_worktree_text(root))
     candidates = _recent_unnamed_worktrees(
-        root, common_dir, open_names, time.time(), owned=owned
+        root, common_dir, open_names, time.time(), owned=owned, budget=active
     )
     if candidates:
         _step("unfinished worktree scan")
@@ -1117,11 +1110,13 @@ def _unfinished_worktree_records(root, cfg):
     return unfinished, skipped, unverified_pushed
 
 
-def _add_unfinished_worktrees(root, cfg, result):
+def _add_unfinished_worktrees(root, cfg, result, budget=None):
     """Append bounded stop actions for every recent unnamed worktree with unfinished work."""
     if result.get("deferred"):
         return
-    records, skipped, unverified_pushed = _unfinished_worktree_records(root, cfg)
+    records, skipped, unverified_pushed = _unfinished_worktree_records(
+        root, cfg, budget
+    )
     result["unfinished_worktrees"] = [
         {"path": item[0]["path"], "branch": item[0]["branch"], "reasons": item[1]}
         for item in records[:MAX_UNFINISHED_WORKTREES]
@@ -1782,7 +1777,9 @@ def _validate_stability(root, head, public, result):
         )
 
 
-def _inspect_enabled_checkpoint(root, cfg, event, include_paths, result):
+def _inspect_enabled_checkpoint(
+    root, cfg, event, include_paths, result, *, budget=None
+):
     """Observe enabled checkout state, publication, and stop-only linked worktrees."""
     deferral = _detached_job_deferral(root, cfg)
     head, public = _observe_worktree(
@@ -1800,26 +1797,33 @@ def _inspect_enabled_checkpoint(root, cfg, event, include_paths, result):
         return result
     _observe_publication(root, cfg, event, result)
     if event == "stop":
-        _add_unfinished_worktrees(root, cfg, result)
+        _add_unfinished_worktrees(root, cfg, result, budget)
     result["due"] = bool(result["actions"])
     _validate_stability(root, head, public, result)
     return result
 
 
-def inspect_checkpoint(root: Path, event: str, include_paths: bool = False) -> dict:
+def inspect_checkpoint(
+    root: Path, event: str, include_paths: bool = False, *, budget=None
+) -> dict:
     """Inspect checkpoint obligations and return bounded structured diagnostics."""
     result = _empty_result(include_paths)
     if event not in {"tool", "stop"}:
         result.update(error="event must be tool or stop", publication_status="error")
         return result
+    active = budget
+    if event == "stop" and active is None:
+        active = HookBudget(STOP_EVALUATION_BUDGET)
     try:
         cfg = _config(root)
         if not cfg.get("enabled", False):
             if event == "stop":
-                _add_unfinished_worktrees(root, cfg, result)
+                _add_unfinished_worktrees(root, cfg, result, active)
                 result["due"] = bool(result["actions"])
             return result
-        return _inspect_enabled_checkpoint(root, cfg, event, include_paths, result)
+        return _inspect_enabled_checkpoint(
+            root, cfg, event, include_paths, result, budget=active
+        )
     except (CheckpointError, ValueError, OSError) as error:
         result["publication_status"] = "error"
         result["error"] = str(error)
