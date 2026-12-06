@@ -1032,12 +1032,12 @@ const (
 	PullRequestStateClosed = "CLOSED"
 )
 
-// PullRequestHead records the number, normalized state (OPEN, MERGED, CLOSED), and head
-// branch name of a pull request returned by a head-branch query.
+// PullRequestHead records the number, normalized state, draft status and head branch of a pull request.
 type PullRequestHead struct {
 	Number     int
 	State      string
 	HeadBranch string
+	Draft      bool
 }
 
 type ghPullHeadRepo struct {
@@ -1055,6 +1055,7 @@ type ghPullRaw struct {
 	Body      string  `json:"body"`
 	State     string  `json:"state"`
 	Merged    bool    `json:"merged"`
+	Draft     bool    `json:"draft"`
 	CreatedAt string  `json:"created_at"`
 	MergedAt  *string `json:"merged_at"`
 	Head      struct {
@@ -1100,6 +1101,7 @@ func parseHeadPullRequestsPage(body []byte, owner, repo, branch string) ([]PullR
 			Number:     item.Number,
 			State:      pullRequestHeadState(item),
 			HeadBranch: item.Head.Ref,
+			Draft:      item.Draft,
 		})
 	}
 	return heads, len(raw), nil
@@ -1153,7 +1155,7 @@ func headRepoOwner(headRepo *ghPullHeadRepo) string {
 }
 
 // collectHeadPullRequests exhausts bounded open pages before one newest-first closed page.
-// Each page is filtered to the target head; any matching OPEN pull ends the lookup.
+// Each page is filtered to the target head; a matching ready pull ends the lookup.
 func collectHeadPullRequests(owner, repo, branch string, fetchPage func(state string, page int) ([]byte, error)) ([]PullRequestHead, error) {
 	heads, err := collectOpenHeadPullRequests(owner, repo, branch, fetchPage)
 	if err != nil || len(heads) > 0 {
@@ -1168,8 +1170,9 @@ func collectHeadPullRequests(owner, repo, branch string, fetchPage func(state st
 }
 
 // collectOpenHeadPullRequests walks open pages up to HeadPullRequestsMaxPages, stopping
-// at a matching OPEN pull or a short raw page and failing closed at a full-page ceiling.
+// at a matching ready pull or a short raw page and failing closed at a full-page ceiling.
 func collectOpenHeadPullRequests(owner, repo, branch string, fetchPage func(state string, page int) ([]byte, error)) ([]PullRequestHead, error) {
+	var drafts []PullRequestHead
 	for page := 1; page <= HeadPullRequestsMaxPages; page++ {
 		body, err := fetchPage("open", page)
 		if err != nil {
@@ -1180,12 +1183,15 @@ func collectOpenHeadPullRequests(owner, repo, branch string, fetchPage func(stat
 			return nil, err
 		}
 		for j := 0; j < len(heads) && j < HeadPullRequestsPerPage; j++ {
-			if heads[j].State == PullRequestStateOpen {
+			switch {
+			case heads[j].State == PullRequestStateOpen && !heads[j].Draft:
 				return heads, nil
+			case heads[j].State == PullRequestStateOpen:
+				drafts = append(drafts, heads[j])
 			}
 		}
 		if rawCount < HeadPullRequestsPerPage {
-			return nil, nil
+			return drafts, nil
 		}
 	}
 	return nil, fmt.Errorf("%w: open pull request head listing for %q exceeded %d pages of %d items",
@@ -1329,8 +1335,8 @@ func resolveForgejoTokenForHost(host, declaredHost string) string {
 	return resolveForgejoToken()
 }
 
-// ReadPullRequestsByHead queries one open page for branch, then one newest-first closed
-// page only when no matching OPEN pull was found, through the selected forge driver.
+// ReadPullRequestsByHead queries bounded open pages for branch, then one newest-first closed
+// page only when no matching open pull was found, through the selected forge driver.
 func ReadPullRequestsByHead(ctx context.Context, kind config.Forge, remote util.GitRemote, branch string, declaredHostOpt ...string) ([]PullRequestHead, error) {
 	if ctx == nil {
 		return nil, errors.New("read pull requests by head: context cannot be nil")

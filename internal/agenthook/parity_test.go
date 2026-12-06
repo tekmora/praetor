@@ -97,7 +97,7 @@ func refusalDrift(name string, stderr, engine []byte) string {
 func TestParityWithThePythonGuardOnTheSuitePayloads(t *testing.T) {
 	interpreter := testsupport.PythonInterpreter(t)
 	root := repository(t, true)
-	builtin := policy(t)
+	builtin := fixtureUploadWithoutPullRequests(t, root, policy(t))
 	payloads := rawCases()
 	for _, fixture := range loadCases(t) {
 		payloads = append(payloads, rawCase{fixture.Name, fixture.Payload, fixture.Allow || fixture.Operator})

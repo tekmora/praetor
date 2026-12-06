@@ -15,6 +15,8 @@ type ShellCodeWord struct {
 	Code  string
 	Text  string
 	Value string
+	// Expansion reports runtime expansion or a dollar-quoted form the reader does not decode.
+	Expansion bool
 	// Span contains the start and exclusive end byte offsets in the LF-normalized script.
 	Span [2]int
 }
@@ -23,9 +25,11 @@ type ShellCodeWord struct {
 // line in the source. Prefix retains the words skipped by invocation resolution,
 // including command-local assignments and wrappers. Words start at the program.
 type ShellCodeCommand struct {
-	Line   int
-	Prefix []ShellCodeWord
-	Words  []ShellCodeWord
+	Line int
+	// Separator is the control operator immediately preceding this command on its logical line.
+	Separator string
+	Prefix    []ShellCodeWord
+	Words     []ShellCodeWord
 }
 
 // ShellCodeCommands reads the same shell code as ShellCode and retains source text for
@@ -41,6 +45,16 @@ func ShellCodeCommands(script string, maxLines int, literals map[int]int) ([]She
 type ShellCommandSource struct {
 	Commands []ShellCodeCommand
 	Comments [][2]int
+	// Code holds the same masked physical lines as ShellCode.
+	Code []string
+	// HereDocuments identifies each input redirection and its body, without the closing delimiter.
+	HereDocuments []ShellHereDocument
+}
+
+// ShellHereDocument locates a here-document operator and its body in LF-normalized source.
+type ShellHereDocument struct {
+	Operator, Start, End int
+	Quoted, StripTabs    bool
 }
 
 // ReadShellCommandSource retains locations so a caller can account for raw text the shell reader skipped.
@@ -56,11 +70,14 @@ func readShellCommandSource(script string, maxLines int, literals map[int]int, p
 	}
 	words := shellCodeWords{views: []*shellCodeView{{}}}
 	reader.words = &words
-	reader.read(nil)
+	code := make([]string, len(reader.lines))
+	reader.read(func(line int, text string) { code[line] = text })
 	if !reader.readable() || words.overBound {
 		return ShellCommandSource{}, false
 	}
-	return ShellCommandSource{Commands: words.commands, Comments: reader.comments}, true
+	return ShellCommandSource{
+		Commands: words.commands, Comments: reader.comments, Code: code, HereDocuments: reader.hereDocuments,
+	}, true
 }
 
 // shellCodeView retains aligned code and source for the current command context.
@@ -68,6 +85,7 @@ type shellCodeView struct {
 	code, source strings.Builder
 	line         int
 	removed      []int
+	expansions   []int
 	origins      []shellSourceOrigin
 }
 
@@ -111,6 +129,10 @@ func (w *shellCodeWords) masked(raw string, offset int) {
 
 // token dispatches a scanned token to active views, tracking nesting depth and stripped quote syntax.
 func (w *shellCodeWords) token(raw, code string, before *shellFrame, lexer *shellLexer, depth, line, offset int) {
+	if shellExpansionToken(raw, before) {
+		view := w.views[len(w.views)-1]
+		view.expansions = append(view.expansions, view.source.Len())
+	}
 	if len(lexer.stack) > depth && shellReadsCommands(lexer.top()) {
 		w.masked(raw, offset)
 		w.views = append(w.views, &shellCodeView{line: line})
@@ -132,6 +154,14 @@ func (w *shellCodeWords) token(raw, code string, before *shellFrame, lexer *shel
 		view.removed = append(view.removed, view.source.Len()+i)
 	}
 	view.write(raw, code, offset)
+}
+
+// shellExpansionToken reports expansions and dollar-quoted forms whose values are not decoded by the reader.
+func shellExpansionToken(raw string, before *shellFrame) bool {
+	if !shellReadsCommands(before) && before.ctx != shellDouble {
+		return false
+	}
+	return raw[0] == '`' || raw[0] == '$'
 }
 
 // shellWordSyntax reports the leading bytes of a token that the lexer read as quote or
@@ -192,7 +222,7 @@ func (w *shellCodeWords) flush(view *shellCodeView) {
 			prefix = words[:start:start]
 		}
 		w.commands = append(w.commands, ShellCodeCommand{
-			Line: view.line, Prefix: prefix, Words: words[start:],
+			Line: view.line, Separator: cmd.sep, Prefix: prefix, Words: words[start:],
 		})
 	}
 }
@@ -203,11 +233,13 @@ func (v *shellCodeView) sourceWords(cmd shellCmd, start int) []ShellCodeWord {
 	words := make([]ShellCodeWord, 0, len(cmd.words)-start)
 	for i := start; i < len(cmd.words); i++ {
 		code, at := cmd.words[i], cmd.at[i]
+		expansion := sort.SearchInts(v.expansions, at)
 		words = append(words, ShellCodeWord{
-			Code:  code,
-			Text:  source[at : at+len(code)],
-			Value: v.spelling(at, at+len(code)),
-			Span:  [2]int{v.offset(at), v.offset(at+len(code)-1) + 1},
+			Code:      code,
+			Text:      source[at : at+len(code)],
+			Value:     v.spelling(at, at+len(code)),
+			Expansion: expansion < len(v.expansions) && v.expansions[expansion] < at+len(code),
+			Span:      [2]int{v.offset(at), v.offset(at+len(code)-1) + 1},
 		})
 	}
 	return words

@@ -22,7 +22,6 @@ import (
 	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/forge"
-	"github.com/cordanaLLM/praetor/internal/hiss"
 	"github.com/cordanaLLM/praetor/internal/sentinel"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
@@ -30,7 +29,7 @@ import (
 // Host admission for heavy commands (#1131, docs/guides/admission.md). With
 // hooks.admission.enforce set, the pre-tool policy refuses a command that starts a recognised
 // heavy step outside an admitted form, and the refusal names the admitted form. The command
-// is read the way the shell scanner reads a script (hiss.ShellCode): quoted text, comments and
+// is read by the shared shell scanner: quoted text, comments and
 // here-document bodies are not commands, so a commit message that mentions `make` is not a
 // heavy step. A command the reader cannot follow is refused while enforcement is on.
 
@@ -47,7 +46,6 @@ const (
 	admissionShapeWords = 16
 	// admissionLabelEnv is a segment-local label for a live-judged isolated push.
 	admissionLabelEnv = "PRAETOR_ADMIT"
-	gitPushShape      = `^git( -[Cc] [^ ]+)* push( |$)`
 )
 
 // builtinHeavyShapes are the heavy steps the engine recognises: builds, test suites, gates and
@@ -63,7 +61,6 @@ var builtinHeavyShapes = []string{
 	`^(npm|pnpm|yarn) (build|test|run build)( |$)`,
 	`^(pytest|tox|nox)( |$)`,
 	`^(praetorctl|standardsctl) gate run( |$)`,
-	gitPushShape,
 	`^(docker|podman|buildah) (build|bud)( |$)`,
 	`^(bazel|bazelisk) (build|test)( |$)`,
 	`^(gradle|gradlew|mvn)( |$)`,
@@ -106,7 +103,6 @@ var admissionPrelude = []string{"!", "if", "then", "else", "elif", "do", "while"
 var (
 	assignmentWord = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
 	labelWord      = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,30}$`)
-	gitPushPattern = regexp.MustCompile(gitPushShape)
 	// segmentSeparators end one simple command: lists, pipes, subshells, groups and command
 	// substitutions (the lexer writes a backquoted one as $(...)).
 	segmentSeparators = strings.NewReplacer(";", "\n", "&", "\n", "|", "\n", "(", "\n", ")", "\n", "{", "\n", "}", "\n")
@@ -129,6 +125,8 @@ type pushJudgement struct {
 	scopeMissing  []string
 	pushLabel     string
 	notice        string
+	apiHost       string
+	api           *refAPIWrite
 }
 
 // PushTarget identifies the repository directory, parsed network remote, forge kind and
@@ -147,6 +145,7 @@ type PullRequestHeadReader func(ctx context.Context, target PushTarget) ([]forge
 // (order engine-hook-build-scope-gate-20261027).
 type admissionCheck struct {
 	shapes           []*regexp.Regexp
+	enforceHost      bool
 	scopeForm        bool
 	divisor          int
 	workDir          string
@@ -173,6 +172,7 @@ func newAdmissionCheck(settings config.AdmissionSettings) (*admissionCheck, erro
 	}
 	sources := append(slices.Clone(builtinHeavyShapes), settings.Commands...)
 	check := &admissionCheck{
+		enforceHost:      true,
 		shapes:           make([]*regexp.Regexp, 0, len(sources)),
 		scopeForm:        settings.ScopeForm,
 		divisor:          divisor,
@@ -265,11 +265,11 @@ func (c *admissionCheck) judge(command string) Verdict {
 
 // judgeInDir evaluates simple commands with workDir as the base repository directory.
 func (c *admissionCheck) judgeInDir(ctx context.Context, workDir, command string) Verdict {
-	lines, ok := hiss.ShellCode(command, admissionMaxLines)
-	if !ok {
-		return Verdict{Outcome: Deny, Reason: refusal("HISS", "heavy-step check: command unreadable (open quote, open here-document "+
-			"or over bound); split command or write it to file first")}
-	}
+	return c.judgeRefUploads(ctx, workDir, command, true)
+}
+
+// judgeHeavySteps returns the first admission refusal for the shell steps and any notices collected so far.
+func (c *admissionCheck) judgeHeavySteps(ctx context.Context, workDir string, lines []string) Verdict {
 	segments := strings.Split(segmentSeparators.Replace(strings.Join(lines, "\n")), "\n")
 	if len(segments) > admissionMaxSegments {
 		return Verdict{Outcome: Deny, Reason: refusal("HISS", fmt.Sprintf("heavy-step check: over %d simple commands; split command", admissionMaxSegments))}
@@ -343,9 +343,6 @@ func (c *admissionCheck) judgeStep(ctx context.Context, step *pushJudgement) str
 	if reason := c.jobCapRefusal(step.shape, step.args); reason != "" {
 		return reason
 	}
-	if gitPushPattern.MatchString(step.shape) {
-		return c.judgePush(ctx, step)
-	}
 	if step.admitted {
 		return ""
 	}
@@ -369,16 +366,6 @@ func assignedAdmissionLabel(prelude []string) string {
 		return ""
 	}
 	return label
-}
-
-// judgePush checks host admission for the push (via praetorctl admit, PRAETOR_ADMIT=<label>, or
-// an admitted systemd-run scope) and then verifies that the destination branch on the remote
-// forge is not headed by a MERGED or CLOSED pull request without an OPEN one.
-func (c *admissionCheck) judgePush(ctx context.Context, step *pushJudgement) string {
-	if reason := c.judgePushAdmission(step); reason != "" {
-		return reason
-	}
-	return c.judgePushHead(ctx, step)
 }
 
 // judgePushAdmission verifies whether the push command has valid host admission.
@@ -419,7 +406,7 @@ func (c *admissionCheck) judgePushHead(ctx context.Context, step *pushJudgement)
 	if baseDir == "" {
 		baseDir = c.workDir
 	}
-	targets, notice, skip, err := resolvePushTargets(ctx, baseDir, step.args)
+	targets, notice, skip, err := step.targets(ctx, baseDir)
 	step.notice = appendLaneNotice(step.notice, notice)
 	if err != nil {
 		return refusal("HISS", fmt.Sprintf("git push target resolution failed for %s: %v; "+
@@ -448,7 +435,13 @@ func checkPushTargetHead(ctx context.Context, shape string, target PushTarget, r
 			"retry when the forge is reachable (docs/guides/admission.md)",
 			shape, target.Remote.Owner, target.Remote.Repo, target.Branch, err))
 	}
-	if pr, blocked := terminalHeadPullRequest(pulls, target.Branch); blocked {
+	pr := blockingHeadPullRequest(pulls, target.Branch)
+	if pr.State == forge.PullRequestStateOpen {
+		return refusal("HISS", fmt.Sprintf("ref upload to branch %s on %s/%s refused: pull request #%d is ready for review; "+
+			"convert it to draft first (gh pr ready %d --undo) or use the repository's declared push guard (docs/guides/admission.md)",
+			target.Branch, target.Remote.Owner, target.Remote.Repo, pr.Number, pr.Number))
+	}
+	if pr.Number > 0 {
 		return refusal("HISS", fmt.Sprintf("git push to branch %s on %s/%s refused: pull request #%d is %s; "+
 			"push to a new branch instead (docs/guides/admission.md)",
 			target.Branch, target.Remote.Owner, target.Remote.Repo, pr.Number, pr.State))
@@ -456,59 +449,49 @@ func checkPushTargetHead(ctx context.Context, shape string, target PushTarget, r
 	return ""
 }
 
-// terminalHeadPullRequest finds the blocking terminal pull request (preferring MERGED over CLOSED)
-// heading branch, or reports false when an OPEN pull request heads it or no pull request was found.
-func terminalHeadPullRequest(pulls []forge.PullRequestHead, branch string) (forge.PullRequestHead, bool) {
-	var closed, merged forge.PullRequestHead
+// blockingHeadPullRequest prefers ready over merged over closed. A draft supersedes terminal history.
+func blockingHeadPullRequest(pulls []forge.PullRequestHead, branch string) forge.PullRequestHead {
+	var terminal forge.PullRequestHead
+	var draft bool
 	for i := 0; i < len(pulls) && i < forge.MaxHeadPullRequests; i++ {
 		pr := pulls[i]
 		if pr.HeadBranch != "" && pr.HeadBranch != branch {
 			continue
 		}
-		if isOpen, done := recordTerminalPull(pr, branch, &merged, &closed); done {
-			if isOpen {
-				return forge.PullRequestHead{}, false
+		pr.State = strings.ToUpper(strings.TrimSpace(pr.State))
+		switch pr.State {
+		case forge.PullRequestStateOpen:
+			if !pr.Draft {
+				return pr
 			}
+			draft = true
+		case forge.PullRequestStateMerged, forge.PullRequestStateClosed:
+			terminal = preferredTerminalPull(terminal, pr)
 		}
 	}
-	return selectTerminalPull(merged, closed)
+	if draft {
+		return forge.PullRequestHead{}
+	}
+	return terminal
 }
 
-// recordTerminalPull records the first MERGED or CLOSED pull request, or signals an OPEN pull request.
-func recordTerminalPull(pr forge.PullRequestHead, branch string, merged, closed *forge.PullRequestHead) (open, ok bool) {
-	switch strings.ToUpper(strings.TrimSpace(pr.State)) {
-	case forge.PullRequestStateOpen:
-		return true, true
-	case forge.PullRequestStateMerged:
-		if merged.Number == 0 {
-			*merged = forge.PullRequestHead{Number: pr.Number, State: forge.PullRequestStateMerged, HeadBranch: branch}
-		}
-	case forge.PullRequestStateClosed:
-		if closed.Number == 0 {
-			*closed = forge.PullRequestHead{Number: pr.Number, State: forge.PullRequestStateClosed, HeadBranch: branch}
-		}
+// preferredTerminalPull returns the first terminal pull request, preferring a merged request over a closed one.
+func preferredTerminalPull(current, next forge.PullRequestHead) forge.PullRequestHead {
+	if current.Number == 0 || current.State == forge.PullRequestStateClosed && next.State == forge.PullRequestStateMerged {
+		return next
 	}
-	return false, false
-}
-
-// selectTerminalPull returns the chosen terminal pull request, prioritizing MERGED over CLOSED.
-func selectTerminalPull(merged, closed forge.PullRequestHead) (forge.PullRequestHead, bool) {
-	if merged.Number > 0 {
-		return merged, true
-	}
-	if closed.Number > 0 {
-		return closed, true
-	}
-	return forge.PullRequestHead{}, false
+	return current
 }
 
 // pushCommandSpec holds the parsed options and positional arguments of a git push invocation.
 type pushCommandSpec struct {
 	remote      string
 	refspecs    []string
+	targetError error
 	allBranches bool
 	tags        bool
 	delete      bool
+	dryRun      bool
 	skip        bool
 }
 
@@ -523,7 +506,8 @@ func resolvePushTargets(ctx context.Context, baseDir string, gitArgs []string) (
 	if err != nil || spec.skip {
 		return nil, "", spec.skip, err
 	}
-	remoteName, branches, err := resolvePushBranches(ctx, repoDir, spec)
+	sendPack := gitArgs[len(gitArgs)-len(pushArgs)-1] == "send-pack"
+	remoteName, branches, err := resolvePushBranches(ctx, repoDir, spec, sendPack)
 	if err != nil {
 		return nil, "", false, err
 	}
@@ -547,8 +531,8 @@ func resolvePushTargets(ctx context.Context, baseDir string, gitArgs []string) (
 }
 
 // resolvePushBranches resolves the remote name and destination branch list for a parsed push command.
-func resolvePushBranches(ctx context.Context, repoDir string, spec pushCommandSpec) (string, []string, error) {
-	if spec.allBranches {
+func resolvePushBranches(ctx context.Context, repoDir string, spec pushCommandSpec, sendPack bool) (string, []string, error) {
+	if spec.allBranches || sendPack && len(spec.refspecs) == 0 {
 		branches, err := listAllLocalBranches(ctx, repoDir)
 		return spec.remote, branches, err
 	}
@@ -570,7 +554,7 @@ func parseGitPushArgs(baseDir string, gitArgs []string) (repoDir string, pushArg
 		repoDir = "."
 	}
 	for i := 0; i < len(gitArgs) && i < admissionMaxWords; i++ {
-		if gitArgs[i] == "push" {
+		if isGitUpload(gitArgs[i]) {
 			return repoDir, gitArgs[i+1:], nil
 		}
 		repoDir, i, err = stepGitOptionBeforePush(repoDir, gitArgs, i)
@@ -632,15 +616,14 @@ func parsePushCommand(pushArgs []string) (pushCommandSpec, error) {
 	var (
 		positionals []string
 		spec        pushCommandSpec
-		endOpts     bool
 	)
 	for i := 0; i < len(pushArgs) && i < admissionMaxWords; i++ {
 		arg := pushArgs[i]
-		if !endOpts && arg == "--" {
-			endOpts = true
-			continue
+		if arg == "--" {
+			positionals = append(positionals, pushArgs[i+1:]...)
+			break
 		}
-		if endOpts || !strings.HasPrefix(arg, "-") || arg == "-" {
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
 			positionals = append(positionals, arg)
 			continue
 		}
@@ -650,7 +633,7 @@ func parsePushCommand(pushArgs []string) (pushCommandSpec, error) {
 		}
 		i = nextI
 	}
-	if err := finalizePushCommand(&spec, positionals); err != nil {
+	if err := spec.finish(pushArgs, positionals); err != nil {
 		return pushCommandSpec{}, err
 	}
 	return spec, nil
@@ -659,62 +642,92 @@ func parsePushCommand(pushArgs []string) (pushCommandSpec, error) {
 // parsePushOption parses an option at index i of pushArgs, updating spec and returning the new index.
 func parsePushOption(pushArgs []string, i int, spec *pushCommandSpec) (int, error) {
 	arg := pushArgs[i]
-	if arg == "--mirror" {
-		return i, errors.New("git push --mirror rewrites every branch on the remote; push branches one by one")
-	}
-	if arg == "--all" || arg == "--branches" {
+	switch arg {
+	case "--stdin", "--stateless-rpc":
+		spec.targetError = fmt.Errorf("git send-pack %s has no literal ref list", arg)
+		return i, nil
+	case "--mirror":
+		spec.targetError = errors.New("git push --mirror rewrites every branch on the remote; push branches one by one")
+		return i, nil
+	case "--all", "--branches":
 		spec.allBranches = true
 		return i, nil
-	}
-	if arg == "--tags" {
+	case "--tags":
 		spec.tags = true
 		return i, nil
 	}
-	if isDeleteFlag(arg) {
+	short, shortValue := pushShortOptions(arg)
+	spec.dryRun = pushDryRunOption(arg, short, spec.dryRun)
+	if arg == "--delete" || strings.ContainsRune(short, 'd') {
 		spec.delete = true
 		spec.skip = true
-		return i, nil
 	}
-	return parsePushValueOption(pushArgs, i, spec)
+	return parsePushValueOption(pushArgs, i, spec, shortValue)
+}
+
+// finish skips verified dry runs before validating the refs an upload would write.
+func (spec *pushCommandSpec) finish(args, positionals []string) error {
+	// An expanded word could add a later --no-dry-run or consume a literal option.
+	if spec.dryRun && !slices.ContainsFunc(args, hasUnresolvedTargetSyntax) {
+		spec.skip = true
+		return nil
+	}
+	if spec.targetError != nil {
+		return spec.targetError
+	}
+	return finalizePushCommand(spec, positionals)
 }
 
 // parsePushValueOption parses push options that consume a value (--repo, -o, --push-option, etc.).
-func parsePushValueOption(pushArgs []string, i int, spec *pushCommandSpec) (int, error) {
-	arg := pushArgs[i]
-	if val, ok := strings.CutPrefix(arg, "--repo="); ok {
-		spec.remote = val
+func parsePushValueOption(pushArgs []string, i int, spec *pushCommandSpec, shortValue bool) (int, error) {
+	flag, value, inline := strings.Cut(pushArgs[i], "=")
+	option := pushLongValueOption(flag)
+	if option == "" && !shortValue {
 		return i, nil
 	}
-	if arg == "--repo" {
+	if !inline {
 		if i+1 >= len(pushArgs) {
-			return i, errors.New("git push --repo requires a repository argument")
+			return i, fmt.Errorf("git push %s requires an argument", flag)
 		}
-		spec.remote = pushArgs[i+1]
-		return i + 1, nil
+		i++
+		value = pushArgs[i]
 	}
-	if pushFlagTakesValue(arg) {
-		if i+1 >= len(pushArgs) {
-			return i, fmt.Errorf("git push %s requires an argument", arg)
-		}
-		return i + 1, nil
+	if option == "--repo" {
+		spec.remote = value
 	}
 	return i, nil
 }
 
-// isDeleteFlag reports whether a command-line flag denotes a delete push.
-func isDeleteFlag(arg string) bool {
-	if arg == "-d" || arg == "--delete" {
-		return true
+// pushShortOptions returns the short flags before -o and whether -o takes the next word.
+func pushShortOptions(arg string) (string, bool) {
+	if strings.HasPrefix(arg, "--") {
+		return "", false
 	}
-	if strings.HasPrefix(arg, "--") || strings.HasPrefix(arg, "-o") {
-		return false
-	}
-	return strings.ContainsRune(arg[1:], 'd')
+	flags, value, hasPushOption := strings.Cut(arg[1:], "o")
+	return flags, hasPushOption && value == ""
 }
 
-// pushFlagTakesValue reports whether a push flag consumes the following argument as its value.
-func pushFlagTakesValue(arg string) bool {
-	return arg == "-o" || arg == "--push-option" || arg == "--receive-pack" || arg == "--exec"
+// pushDryRunOption preserves the last dry-run setting, including Git's long-option abbreviations.
+func pushDryRunOption(arg, short string, previous bool) bool {
+	switch {
+	case strings.HasPrefix(arg, "--no-d") && strings.HasPrefix("--no-dry-run", arg):
+		return false
+	case strings.HasPrefix(arg, "--dr") && strings.HasPrefix("--dry-run", arg):
+		return true
+	default:
+		return previous || strings.ContainsRune(short, 'n')
+	}
+}
+
+// pushLongValueOption resolves prefixes of long options whose argument can be the next word.
+func pushLongValueOption(arg string) string {
+	options := [...]string{"--repo", "--receive-pack", "--exec", "--push-option", "--recurse-submodules", "--remote"}
+	for _, option := range options {
+		if len(arg) > 2 && strings.HasPrefix(arg, "--") && strings.HasPrefix(option, arg) {
+			return option
+		}
+	}
+	return ""
 }
 
 // finalizePushCommand derives the remote and refspecs from positional arguments and flags.
@@ -1227,7 +1240,7 @@ func stepLabel(name, shape string, args []string) string {
 // admissionRefusal names the heavy step and the remote or local admitted forms of the command.
 func admissionRefusal(shape, label string) string {
 	isolated := ""
-	if gitPushPattern.MatchString(shape) {
+	if label == "git-push" {
 		isolated = "; in a worktree-isolated session where git under a launcher is refused, run: " +
 			admissionLabelEnv + "=" + label + " git push ... (live host judgment; retry under pressure)"
 	}

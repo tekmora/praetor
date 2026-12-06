@@ -472,7 +472,14 @@ type Manifest struct {
 // set, so injecting a badge invalidates the artefact's provenance and fails the project's own
 // gate, for a badge (#145).
 type AdoptionPolicy struct {
-	Decline []string `yaml:"decline,omitempty"`
+	Decline   []string   `yaml:"decline,omitempty"`
+	PushGuard *PushGuard `yaml:"push_guard,omitempty"`
+}
+
+// PushGuard pins the exact script that may perform its own push checks.
+type PushGuard struct {
+	Path   string `yaml:"path"`
+	SHA256 string `yaml:"sha256"`
 }
 
 // ResolvedPolicy is the composite unbypassable policy produced by lattice join (supremum).

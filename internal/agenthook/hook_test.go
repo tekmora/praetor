@@ -44,9 +44,10 @@ func TestRunGoldensPerDialect(t *testing.T) {
 	}
 }
 
+// TestRunReplaysThePythonSuitePayloads checks each client against the shared fixtures with no open pull requests.
 func TestRunReplaysThePythonSuitePayloads(t *testing.T) {
 	root := repository(t, true)
-	withOperator := policy(t, organisationContainerPattern)
+	withOperator := fixtureUploadWithoutPullRequests(t, root, policy(t, organisationContainerPattern))
 	for _, client := range preToolClients {
 		for _, fixture := range loadCases(t) {
 			if client == "gemini" && bytes.Contains(fixture.Payload, []byte("hook_event_name")) {

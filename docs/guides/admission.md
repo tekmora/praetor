@@ -263,9 +263,28 @@ covered by `TestAdmission_IsolatedPush_*` in `internal/agenthook/admission_test.
 pre-tool payload and exit codes are covered by `TestHookClaudeIsolatedPushAdmission` in
 `cmd/standardsctl/hook_test.go`.
 
-### Merged and closed pull request heads
+<a id="merged-and-closed-pull-request-heads"></a>
 
-Every judged `git push` (`PRAETOR_ADMIT=<label> git push ...` and `praetorctl admit ... -- git push ...` alike) also checks that the destination branch is not the head of an already merged or closed pull request (`internal/agenthook/admission.go`: `judgePush`, `judgePushHead`).
+### Pull request heads
+
+The pre-tool hook checks the destination branch of a ref upload even when host admission is disabled or the repository is ungoverned. It refuses an open pull request that is ready for review and names its number. On GitHub, convert it to draft with `gh pr ready N --undo` before pushing. Draft heads and branches with no pull request may proceed. Merged and closed heads remain blocked when there is no open pull request. See [the head check][upload-head] and [the dialect and ungoverned-repository tests][upload-tests].
+
+The check recognizes `git push`, `git send-pack`, their dashed forms, and aliases from inline settings or the target checkout's Git configuration. It follows known launchers, command substitutions, literal `eval` arguments, shell `-c` arguments, and scripts invoked through a shell, by path, or through PATH. A direct executable is inspected when its shebang names a shell. Nested uploads remain subject to host admission when enabled. The reader bounds the scan to 256 words per command and 16 shell sources, including the original command. If the reader cannot parse a source, visible upload syntax is refused even when it could be quoted text or a comment. See [the upload scanner][upload-scan], [alias lookup][upload-alias], [script handling][upload-shell], and [the regression tests][upload-tests].
+
+A shell reading standard input can receive a literal `echo` or simple `printf` pipeline, here-string, or here-document. The hook checks that input as shell code. A here-document sent to a command such as `cat` is data. Visible uploads behind opaque shell input, runtime program names, or an ambiguous directory change are refused. A literal `cd` at the start of the command, followed only by commands joined with `&&`, sets the directory for the whole chain; a `cd` after another command, a computed destination, or any other separator (`;`, `||`, `|`, `&`) makes the directory ambiguous. See [stdin handling][upload-stdin], [the upload scanner][upload-scan], and [the literal and opaque input tests][upload-tests].
+
+The check also recognizes `gh api` writes to `git/refs` and GraphQL mutations named `createRef`, `updateRef`, `updateRefs`, or `deleteRef`, including query files. GraphQL node IDs do not identify an owner, repository and branch in the command text, so those writes are refused. Use `--hostname` or `GH_HOST` to identify the host for relative write endpoints. The hook refuses an unresolved default host or a host its reader does not support. See [API target handling][upload-api] and [the API tests][upload-tests].
+
+A repository can delegate the check to its own guard by setting `adoption.push_guard.path` and `adoption.push_guard.sha256` in the `.standards.yaml` committed to its origin default branch. The hook uses the checkout's `origin/HEAD` or the committed default branch declaration and reads the origin-tracking commit. The path may be absolute or relative to the repository root. Invoke the script directly by path or pass it as the shell's script operand. The hook hashes the bytes it reads before approving the invocation. A later script replacement or pull request state change can still occur before the command executes. See [guard verification][upload-guard], [the head check][upload-head], and [the committed guard and ready-head tests][upload-tests].
+
+[upload-head]: https://github.com/tekmora/praetor/blob/main/internal/agenthook/admission.go
+[upload-scan]: https://github.com/tekmora/praetor/blob/main/internal/agenthook/admission_upload.go
+[upload-alias]: https://github.com/tekmora/praetor/blob/main/internal/agenthook/admission_upload_alias.go
+[upload-shell]: https://github.com/tekmora/praetor/blob/main/internal/agenthook/admission_upload_shell.go
+[upload-stdin]: https://github.com/tekmora/praetor/blob/main/internal/agenthook/admission_upload_stdin.go
+[upload-api]: https://github.com/tekmora/praetor/blob/main/internal/agenthook/admission_upload_api.go
+[upload-guard]: https://github.com/tekmora/praetor/blob/main/internal/agenthook/admission_upload_guard.go
+[upload-tests]: https://github.com/tekmora/praetor/blob/main/internal/agenthook/admission_upload_test.go
 
 The hook resolves:
 
@@ -275,7 +294,7 @@ The hook resolves:
 
 `git push --mirror` is refused because it rewrites every branch on the remote; callers push branches one by one instead. Delete pushes (`--delete`, `-d`, `:branch`) and tag pushes (`--tags`, `tag <name>`, `refs/tags/<name>`) are not judged. For branch pushes, the hook checks pull requests in this order under a 15-second context timeout:
 
-1. Query open pull requests for the head branch, starting at `page=1` with a bounded page size of `forge.HeadPullRequestsPerPage = 20`. Filter each page to the pushed repository and branch; any matching `OPEN` pull request admits the push immediately, regardless of the number of closed pull requests on that branch. If no match is found on a full raw page, request the next open page, up to `forge.HeadPullRequestsMaxPages = 5`. A short raw page ends the open results. A full fifth page without a match refuses the push with `open pull request head listing ... exceeded 5 pages of 20 items`; closed pulls are not queried when the open-page bound is reached.
+1. Query open pull requests for the head branch, starting at `page=1` with a bounded page size of `forge.HeadPullRequestsPerPage = 20`. Filter each page to the pushed repository and branch. A ready pull request blocks immediately. A draft permits the push once the open results end and every matching open pull request is a draft. After a full page, continue to the next page, up to `forge.HeadPullRequestsMaxPages = 5`. A full fifth page without a ready match refuses the push because the open results are incomplete.
 2. Only after the open results end without a matching open pull request, query the first page of closed pull requests, newest-created first. GitHub uses `state=closed&head={owner}:{branch}&sort=created&direction=desc&per_page=20&page=1`. Forgejo uses `state=closed&head={branch}&page=1&limit=20`, with `sort` omitted to select its newest-created-first default. The first terminal page decides; a full page does not trigger a history walk or a pagination-ceiling refusal.
 3. Filter each response to the destination head branch and, when present, its repository metadata. Prefer the first `MERGED` match over the first `CLOSED` match on the terminal page. No matching pull request admits the push; network, HTTP status and parsing errors refuse it.
 
@@ -287,7 +306,7 @@ When a `MERGED` or `CLOSED` pull request heads the branch and no `OPEN` pull req
 [BLOCKED BY HISS] git push to branch merged-topic on acme/widgets refused: pull request #42 is MERGED; push to a new branch instead (docs/guides/admission.md)
 ```
 
-When the target repository, remote, branch or forge pull request listing cannot be read, the check fails closed with a named refusal (`git push target resolution failed` or `git push forge pull request check failed`). A branch with no pull request or with an `OPEN` pull request passes (`TestAdmission_GitPushHead_*` in `internal/agenthook/admission_test.go`).
+When the target repository, remote, branch or forge pull request listing cannot be read, the check fails closed with a named refusal (`git push target resolution failed` or `git push forge pull request check failed`).
 
 ### Scope form and memory refusal
 
