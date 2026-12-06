@@ -14,7 +14,10 @@ import (
 	"github.com/cordanaLLM/praetor/internal/hiss"
 )
 
-const maxUploadSources = 16
+const (
+	maxUploadSources   = 16
+	maxUploadWalkSteps = admissionMaxSegments * 4
+)
 
 var unreadableUpload = regexp.MustCompile(
 	`(?m)\bgit\b[^\n]*\b(push|send-pack)\b|\bgit-(push|send-pack)\b|\balias\.[^\n=]+=[^\n]*\b(push|send-pack)\b|\bgh\b[^\n]*\bapi\b[^\n]*(git/refs\b|graphql\b)`,
@@ -30,12 +33,18 @@ type uploadSource struct {
 }
 
 type uploadScan struct {
-	check       *admissionCheck
-	pending     []uploadSource
-	notice      string
-	gitBuiltins []string
-	files       int
-	enforceHost bool
+	check               *admissionCheck
+	pending             []uploadSource
+	sourceGitConfigEnv  [maxUploadSources]bool
+	gitConfigEnv        bool
+	enqueueGitConfigEnv bool
+	gitConfigOpaque     bool
+	writtenAliases      []string
+	writtenExactAliases []string
+	notice              string
+	gitBuiltins         []string
+	files               int
+	enforceHost         bool
 }
 
 // judgeRefUploads shares the shell reader, wrapper rules and push target resolver with admission.
@@ -52,6 +61,8 @@ func (c *admissionCheck) judgeRefUploads(ctx context.Context, dir, command strin
 	scan := uploadScan{check: c, enforceHost: enforceHost}
 	scan.pending = []uploadSource{{uploadLocation{dir, host}, command}}
 	for i := 0; i < len(scan.pending) && i < maxUploadSources; i++ {
+		scan.gitConfigEnv = scan.sourceGitConfigEnv[i]
+		scan.enqueueGitConfigEnv = scan.gitConfigEnv
 		if reason := scan.inspect(ctx, scan.pending[i]); reason != "" {
 			return Verdict{Outcome: Deny, Reason: reason, Notice: scan.notice}
 		}
@@ -76,20 +87,42 @@ func (s *uploadScan) inspect(ctx context.Context, source uploadSource) string {
 			return verdict.Reason
 		}
 	}
-	if len(parsed.Commands) > admissionMaxSegments {
+	if len(parsed.Commands) > admissionMaxSegments || len(parsed.List.Statements) > admissionMaxSegments {
 		return uploadUnreadable("too many shell commands")
 	}
 	return s.inspectCommands(ctx, source, parsed)
 }
 
-// inspectCommands carries the effective shell directory through the bounded list of commands.
+type uploadListFrame struct {
+	source       uploadSource
+	list         hiss.ShellCommandList
+	index        int
+	subIndex     int
+	gitConfigEnv bool
+}
+
+// inspectCommands walks statements and nested substitutions iteratively while carrying parent execution context.
 func (s *uploadScan) inspectCommands(ctx context.Context, source uploadSource, parsed hiss.ShellCommandSource) string {
-	for i := 0; i < len(parsed.Commands) && i < admissionMaxSegments; i++ {
-		next, reason := s.inspectCommand(ctx, source, parsed, i)
-		if reason != "" {
+	stack := []uploadListFrame{{source: source, list: parsed.List, gitConfigEnv: s.gitConfigEnv}}
+	for steps := 0; len(stack) > 0 && steps < maxUploadWalkSteps; steps++ {
+		top := &stack[len(stack)-1]
+		if top.index >= len(top.list.Statements) {
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		stmt := top.list.Statements[top.index]
+		if top.subIndex < len(stmt.Substitutions) {
+			sub := stmt.Substitutions[top.subIndex]
+			top.subIndex++
+			stack = append(stack, uploadListFrame{source: top.source, list: sub, gitConfigEnv: top.gitConfigEnv})
+			continue
+		}
+		if reason := s.stepListStatement(ctx, parsed, top); reason != "" {
 			return reason
 		}
-		source.dir = next
+	}
+	if len(stack) > 0 {
+		return uploadUnreadable("too many shell commands")
 	}
 	return ""
 }
@@ -106,31 +139,105 @@ func unreadableUploadReason(source string, enforceHost bool) string {
 	return ""
 }
 
-// inspectCommand returns the directory for the next command and any refusal.
-// Only a leading literal cd followed solely by && commands can establish a new directory: every
-// later command in the chain runs only after the cd succeeded, so it runs in that directory.
-func (s *uploadScan) inspectCommand(
-	ctx context.Context, source uploadSource, parsed hiss.ShellCommandSource, i int,
-) (string, string) {
-	command := parsed.Commands[i]
+// stepListStatement inspects one simple statement after its nested substitutions have been visited.
+func (s *uploadScan) stepListStatement(
+	ctx context.Context, parsed hiss.ShellCommandSource, top *uploadListFrame,
+) string {
+	idx := top.index
+	top.index++
+	top.subIndex = 0
+	command := top.list.Statements[idx].Command
 	if len(command.Words)+len(command.Prefix) > admissionMaxWords {
-		return source.dir, uploadUnreadable("too many shell words")
+		return uploadUnreadable("too many shell words")
 	}
 	words := uploadWords(command)
-	step, argv := uploadInvocation(source.uploadLocation, uploadValues(words))
-	if len(argv) == 0 {
-		return source.dir, ""
+	step, argv := uploadInvocation(top.source.uploadLocation, uploadValues(words))
+	if top.gitConfigEnv {
+		step.gitConfigEnv = true
 	}
+	s.enqueueGitConfigEnv = step.gitConfigEnv
+	if len(argv) == 0 {
+		top.applyAssignmentEffects(step)
+		return ""
+	}
+	input := uploadInput{source: top.source, parsed: parsed, list: top.list, index: idx}
+	return s.dispatchListCommand(ctx, top, command, step, words[len(words)-len(argv):], argv, input)
+}
+
+// dispatchListCommand updates shell frame state for builtins and inspects executable invocations.
+func (s *uploadScan) dispatchListCommand(
+	ctx context.Context,
+	top *uploadListFrame,
+	command hiss.ShellCodeCommand,
+	step pushJudgement,
+	cmdWords []hiss.ShellCodeWord,
+	argv []string,
+	input uploadInput,
+) string {
 	switch step.name {
 	case "cd", "pushd", "popd":
-		if i == 0 && step.name == "cd" && leadingUploadCD(source.text, parsed.Commands) {
-			return uploadDirectory(source.dir, argv[1:]), ""
-		}
-		return "", ""
+		top.source.dir = resolveListCD(top.source, top.list, command, step.name, argv[1:])
+		return ""
+	case ":":
+		top.applyAssignmentEffects(step)
+		return ""
+	case "export", "declare", "typeset", "readonly", "local":
+		top.applyBuiltinEnv(step, argv[1:])
+		return ""
 	case "eval", ".", "source":
-		return "", s.inspectWords(ctx, step, words[len(words)-len(argv):], uploadInput{source, parsed, i})
+		if step.gitConfigEnv {
+			top.gitConfigEnv = true
+		}
+		top.source.dir = ""
+		return s.inspectWords(ctx, step, cmdWords, input)
 	default:
-		return source.dir, s.inspectWords(ctx, step, words[len(words)-len(argv):], uploadInput{source, parsed, i})
+		return s.inspectWords(ctx, step, cmdWords, input)
+	}
+}
+
+// resolveListCD returns the next working directory for a directory builtin in a command list.
+// Only an unprefixed cd inside a top-level && chain resolves a new directory; all other forms become ambiguous.
+func resolveListCD(source uploadSource, list hiss.ShellCommandList, command hiss.ShellCodeCommand, name string, args []string) string {
+	if name == "cd" && len(command.Prefix) == 0 && leadingUploadCD(source.text, list) {
+		return uploadDirectory(source.dir, args)
+	}
+	return ""
+}
+
+// applyAssignmentEffects propagates shell-level environment mutations to subsequent commands in the list.
+func (f *uploadListFrame) applyAssignmentEffects(step pushJudgement) {
+	if step.gitConfigEnv {
+		f.gitConfigEnv = true
+	}
+	if step.workDir == "" {
+		f.source.dir = ""
+	}
+	f.source.host = step.apiHost
+}
+
+// applyBuiltinEnv records git-config and checkout environment variables set via shell declaration builtins.
+func (f *uploadListFrame) applyBuiltinEnv(step pushJudgement, args []string) {
+	f.applyAssignmentEffects(step)
+	for i := 0; i < len(args) && i < admissionMaxWords; i++ {
+		if strings.HasPrefix(args[i], "-") {
+			continue
+		}
+		f.recordBuiltinEnvArg(args[i])
+	}
+}
+
+// recordBuiltinEnvArg updates frame environment state for one declaration builtin operand.
+func (f *uploadListFrame) recordBuiltinEnvArg(arg string) {
+	name, value, assigned := strings.Cut(arg, "=")
+	name = strings.TrimSuffix(name, "+")
+	if isGitConfigEnv(name) {
+		f.gitConfigEnv = true
+	}
+	if name == "GIT_DIR" || name == "GIT_COMMON_DIR" || name == "GIT_WORK_TREE" {
+		f.source.dir = ""
+	}
+	if assigned && name == "GH_HOST" {
+		f.source.host = value
 	}
 }
 
@@ -147,6 +254,7 @@ func (s *uploadScan) enqueue(location uploadLocation, text string) string {
 	if len(s.pending) >= maxUploadSources {
 		return uploadUnreadable("too many nested shell sources")
 	}
+	s.sourceGitConfigEnv[len(s.pending)] = s.enqueueGitConfigEnv
 	s.pending = append(s.pending, uploadSource{location, text})
 	return ""
 }
@@ -184,33 +292,26 @@ func uploadValues(words []hiss.ShellCodeWord) []string {
 
 var uploadRedirect = regexp.MustCompile(`^[0-9]*(?:<<<|<<-?|<&|<>|<|&>>?|>>?|>&|>\|)`)
 
-// leadingUploadCD reports whether the commands form one && chain that starts at the beginning of the text.
-// Any other separator, text before the chain, or command without words makes the directory ambiguous.
-func leadingUploadCD(text string, commands []hiss.ShellCodeCommand) bool {
-	end := 0
-	for i := 0; i < len(commands) && i < admissionMaxSegments; i++ {
-		start, stop, ok := commandSpan(commands[i])
-		if !ok || start < end || stop > len(text) {
+// leadingUploadCD reports whether the statements form one && chain starting at the beginning of list.
+// Any other separator or leading syntax makes the directory ambiguous.
+func leadingUploadCD(text string, list hiss.ShellCommandList) bool {
+	end := list.Span[0]
+	for i := 0; i < len(list.Statements) && i < admissionMaxSegments; i++ {
+		span := list.Statements[i].Span
+		if span[0] < end || span[1] > list.Span[1] {
 			return false
 		}
-		if gap := strings.TrimSpace(text[end:start]); (i == 0 && gap != "") || (i > 0 && gap != "&&") {
+		want := "&&"
+		if i == 0 {
+			want = ""
+		}
+		gap := strings.TrimSpace(strings.ReplaceAll(text[end:span[0]], "\\\n", ""))
+		if gap != want {
 			return false
 		}
-		end = stop
+		end = span[1]
 	}
 	return true
-}
-
-// commandSpan returns the byte range of a command's prefix and words, or false for a command without words.
-func commandSpan(command hiss.ShellCodeCommand) (start, stop int, ok bool) {
-	if len(command.Words) == 0 {
-		return 0, 0, false
-	}
-	first := command.Words[0]
-	if len(command.Prefix) > 0 {
-		first = command.Prefix[0]
-	}
-	return first.Span[0], command.Words[len(command.Words)-1].Span[1], true
 }
 
 // uploadDirectory resolves a single literal cd destination and returns an empty string when the destination is ambiguous.
@@ -244,6 +345,9 @@ func (s *uploadScan) inspectWords(ctx context.Context, step pushJudgement, words
 
 // judgeUpload returns a refusal if admission fails, the target cannot be checked, or a pull request blocks the upload.
 func (s *uploadScan) judgeUpload(ctx context.Context, step *pushJudgement) string {
+	if step.gitConfigEnv && step.api == nil {
+		return uploadUnreadable("Git configuration from environment is ambiguous")
+	}
 	if step.workDir == "" {
 		return uploadUnreadable("working directory of the upload is ambiguous")
 	}
@@ -263,7 +367,7 @@ func (s *uploadScan) judgeUpload(ctx context.Context, step *pushJudgement) strin
 	return reason
 }
 
-// uploadInvocation unwraps literal commands within the word budget checked by inspectCommand.
+// uploadInvocation unwraps literal commands within the word budget checked by stepListStatement.
 // Each wrapper advances past its options and operands to the command it executes.
 func uploadInvocation(location uploadLocation, words []string) (pushJudgement, []string) {
 	i := skipPrelude(words)
@@ -304,41 +408,101 @@ func uploadWrapper(name string, args []string) (wrapperSpec, bool) {
 	return spec, ok
 }
 
-// applyUploadEnvironment tracks command-local variables that affect the upload target.
+// applyUploadEnvironment tracks command-local variables that affect the upload target or Git configuration.
 func (s *pushJudgement) applyUploadEnvironment(words []string) {
 	for i := 0; i < len(words) && i < admissionMaxWords; i++ {
-		name, value, _ := strings.Cut(words[i], "=")
+		name, value, assigned := strings.Cut(words[i], "=")
+		if assigned && !strings.HasPrefix(name, "-") {
+			s.recordEnvAssignment(name, value)
+			continue
+		}
 		switch name {
-		case "GH_HOST":
-			s.apiHost = value
-		case "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE":
-			s.workDir = ""
 		case "-i", "--ignore-environment", "--env0-from":
 			s.apiHost = ""
 		case "-u", "--unset":
-			if words[i] == name && i+1 < len(words) {
-				i++
-				value = words[i]
-			}
-			if value == "GH_HOST" {
-				s.apiHost = ""
-			}
+			i = s.applyUnsetEnv(words, i, name, value)
 		}
 	}
 }
 
-// applyUploadWrapper records the effective directory and systemd scope requirements for the upload.
+// recordEnvAssignment updates the judgement for one NAME=VALUE environment assignment.
+func (s *pushJudgement) recordEnvAssignment(name, value string) {
+	trimmed := strings.TrimSuffix(name, "+")
+	if isGitConfigEnv(trimmed) {
+		s.gitConfigEnv = true
+	}
+	switch trimmed {
+	case "GH_HOST":
+		s.apiHost = value
+	case "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE":
+		s.workDir = ""
+	}
+}
+
+// applyUnsetEnv consumes an env -u/--unset operand and clears GH_HOST when targeted.
+func (s *pushJudgement) applyUnsetEnv(words []string, i int, name, value string) int {
+	if words[i] == name && i+1 < len(words) {
+		i++
+		value = words[i]
+	}
+	if value == "GH_HOST" {
+		s.apiHost = ""
+	}
+	return i
+}
+
+// isGitConfigEnv reports whether name belongs to git-config(1)'s runtime configuration environment family.
+func isGitConfigEnv(name string) bool {
+	switch name {
+	case "GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS",
+		"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM":
+		return true
+	default:
+		return strings.HasPrefix(name, "GIT_CONFIG_KEY_") || strings.HasPrefix(name, "GIT_CONFIG_VALUE_")
+	}
+}
+
+// applyUploadWrapper records the effective directory, wrapper environment, and systemd scope requirements.
 func (s *pushJudgement) applyUploadWrapper(options []string) {
 	switch s.name {
 	case "systemd-run":
 		s.sawSystemdRun = true
 		s.scopeMissing = missingScopeArgs(options)
 		s.workDir = uploadWrapperDir(s.workDir, options, "--working-directory")
+		s.applySystemdEnvironment(options)
 	case "env":
 		s.workDir = uploadWrapperDir(s.workDir, options, "--chdir", "-C")
 		s.applyUploadEnvironment(options)
 	case "sudo", "run0":
 		s.workDir = uploadWrapperDir(s.workDir, options, "--chdir", "-D")
+		s.applyUploadEnvironment(options)
+	}
+}
+
+// applySystemdEnvironment inspects systemd-run -E and --setenv options for upload-relevant variables.
+func (s *pushJudgement) applySystemdEnvironment(options []string) {
+	for i := 0; i < len(options) && i < admissionMaxWords; i++ {
+		arg := options[i]
+		if (arg == "-E" || arg == "--setenv") && i+1 < len(options) {
+			i++
+			s.recordSystemdEnv(options[i])
+		} else if rest, ok := strings.CutPrefix(arg, "--setenv="); ok {
+			s.recordSystemdEnv(rest)
+		} else if rest, ok := strings.CutPrefix(arg, "-E"); ok && rest != "" {
+			s.recordSystemdEnv(rest)
+		}
+	}
+}
+
+// recordSystemdEnv updates the judgement for a systemd-run environment specification (NAME or NAME=VALUE).
+func (s *pushJudgement) recordSystemdEnv(spec string) {
+	name, value, assigned := strings.Cut(spec, "=")
+	if assigned {
+		s.recordEnvAssignment(name, value)
+		return
+	}
+	if isGitConfigEnv(name) {
+		s.gitConfigEnv = true
 	}
 }
 

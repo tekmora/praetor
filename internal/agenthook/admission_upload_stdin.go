@@ -14,6 +14,7 @@ import (
 type uploadInput struct {
 	source uploadSource
 	parsed hiss.ShellCommandSource
+	list   hiss.ShellCommandList
 	index  int
 }
 
@@ -23,29 +24,15 @@ func (s *uploadScan) inspectShellInput(location uploadLocation, input uploadInpu
 	if literal {
 		return s.enqueue(location, text)
 	}
-	if mentionsUpload(text) || mentionsUpload(input.withoutHereDocuments()) {
+	if mentionsUpload(text) || mentionsUpload(input.source.text) {
 		return uploadUnreadable("shell stdin containing an upload is not literal")
 	}
 	return ""
 }
 
-// withoutHereDocuments removes data bodies before searching the enclosing shell text for opaque input.
-func (in uploadInput) withoutHereDocuments() string {
-	var code strings.Builder
-	last := 0
-	docs := in.parsed.HereDocuments
-	for i := 0; i < len(docs) && i < admissionMaxLines; i++ {
-		doc := docs[i]
-		code.WriteString(in.source.text[last:doc.Start])
-		last = doc.End
-	}
-	code.WriteString(in.source.text[last:])
-	return code.String()
-}
-
 // shellText finds the shell's last stdin redirection, or its immediate pipeline producer.
 func (in uploadInput) shellText() (string, bool) {
-	command := in.parsed.Commands[in.index]
+	command := in.list.Statements[in.index].Command
 	words := slices.Concat(command.Prefix, command.Words)
 	for i := len(words) - 1; i >= 0 && len(words)-i <= admissionMaxWords; i-- {
 		word := words[i]
@@ -112,16 +99,11 @@ func (in uploadInput) pipeText() (string, bool) {
 	if in.index == 0 {
 		return "", false
 	}
-	prev, current := in.parsed.Commands[in.index-1], in.parsed.Commands[in.index]
-	end := prev.Words[len(prev.Words)-1].Span[1]
-	start := current.Words[0].Span[0]
-	if len(current.Prefix) > 0 {
-		start = current.Prefix[0].Span[0]
-	}
-	if end > start || !literalUploadPipe(in.source.text[end:start]) {
+	prev, current := in.list.Statements[in.index-1], in.list.Statements[in.index]
+	if prev.Span[1] > current.Span[0] || !literalUploadPipe(in.source.text[prev.Span[1]:current.Span[0]]) {
 		return "", false
 	}
-	words := uploadWords(prev)
+	words := uploadWords(prev.Command)
 	if len(words) == 0 || slices.ContainsFunc(words, expandsUploadWord) {
 		return "", false
 	}

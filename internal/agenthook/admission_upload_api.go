@@ -18,9 +18,9 @@ import (
 )
 
 type refAPIWrite struct {
-	endpoint, method, ref, host, query string
-	fields, input, queryExpansion      bool
-	opaque                             string
+	endpoint, method, ref, host, query             string
+	fields, input, methodExpansion, queryExpansion bool
+	opaque                                         string
 }
 
 // parseRefAPIWrite returns the parsed gh api call if it writes a Git ref, or nil otherwise.
@@ -68,7 +68,7 @@ func refAPIOption(args []string, i int) (flag, value string, end int) {
 func (call *refAPIWrite) record(flag, value string, expansion bool) {
 	switch flag {
 	case "-X", "--method":
-		call.method = strings.ToUpper(value)
+		call.method, call.methodExpansion = strings.ToUpper(value), expansion
 	case "-f", "-F", "--field", "--raw-field":
 		call.fields = true
 		if ref, ok := strings.CutPrefix(value, "ref="); ok {
@@ -133,8 +133,12 @@ func graphQLQuery(ctx context.Context, dir, query string) (string, error) {
 	return string(data), err
 }
 
-// writesRef reports whether the request uses a write method or supplies input with no explicit method.
+// writesRef reports whether the request uses a write method, an expanded method, or input with no explicit method.
 func (call *refAPIWrite) writesRef() bool {
+	if call.methodExpansion {
+		call.opaque = "HTTP method is not literal"
+		return true
+	}
 	switch call.method {
 	case "POST", "PATCH", "PUT", "DELETE":
 		return true
