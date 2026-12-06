@@ -41,6 +41,17 @@ const (
 	maxMergeBaseBytes = 128
 )
 
+// mergeFileDiffAlgorithm is the diff algorithm of both git merge-file replays in judgeDroppedHunk. It is the one
+// git merge's default ort strategy uses ("ort defaults to diff-algorithm=histogram", git-merge(1), git 2.56.1), so
+// the replay aligns hunks the way the merge it checks was made. merge-file's own default, myers, placed one
+// insertion a line apart in the two diffs of a correct main merge into lusoris/fae PR 42 and re-inserted a removed
+// line, so the gate refused the merge (order engine-merge-check-histogram-20261205). A variable so the mutant test
+// can restore myers.
+var mergeFileDiffAlgorithm = "histogram"
+
+// mergeFileMinGit names the first git whose merge-file takes --diff-algorithm (Git 2.44 release notes).
+const mergeFileMinGit = "2.44"
+
 // Finding records one file whose changes were dropped in a merge commit.
 type Finding struct {
 	MergeSHA      string
@@ -449,17 +460,29 @@ func mergeFileBlobs(ctx context.Context, repoDir, conflictFlag string, currentBy
 	defer cancel()
 
 	cmdBytes, runErr := util.RunGitProbeWithin(opCtx, repoDir, maxBlobBytes, gitOpTimeout,
-		"merge-file", "-p", conflictFlag, currentFile, baseFile, otherFile)
+		"merge-file", "-p", "--diff-algorithm="+mergeFileDiffAlgorithm, conflictFlag, currentFile, baseFile, otherFile)
 	if runErr != nil {
-		if bytes.Contains(bytes.ToLower(cmdBytes.Stderr), []byte("binary")) {
-			return nil, true, nil
-		}
-		return nil, false, fmt.Errorf("git merge-file: %w: %s", runErr, string(cmdBytes.Stderr))
+		return mergeFileFailure(runErr, cmdBytes.Stderr)
 	}
 	if isBinaryBlob(cmdBytes.Stdout) {
 		return nil, true, nil
 	}
 	return cmdBytes.Stdout, false, nil
+}
+
+// mergeFileFailure classifies a failed git merge-file run: a binary refusal reads as binary; a git that does not
+// know --diff-algorithm (older than mergeFileMinGit) fails by name, never falling back to the myers replay that
+// reports correct merges as dropped hunks; any other failure is wrapped with git's message.
+func mergeFileFailure(runErr error, stderr []byte) (merged []byte, isBin bool, err error) {
+	lower := bytes.ToLower(stderr)
+	if bytes.Contains(lower, []byte("unknown option")) && bytes.Contains(lower, []byte("diff-algorithm")) {
+		return nil, false, fmt.Errorf("merge-check needs git %s or later: git merge-file has no --diff-algorithm: %w: %s",
+			mergeFileMinGit, runErr, string(stderr))
+	}
+	if bytes.Contains(lower, []byte("binary")) {
+		return nil, true, nil
+	}
+	return nil, false, fmt.Errorf("git merge-file: %w: %s", runErr, string(stderr))
 }
 
 // readBlob reads raw object contents from git cat-file for the given blob SHA.

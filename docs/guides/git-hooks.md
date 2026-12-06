@@ -852,7 +852,10 @@ requiring per-hunk conflict resolution. It scans merge commits in the pushed ran
 merge-base. If first parent $P_1$ modified a file relative to merge base $B$, the merge commit $M$
 must not drop non-conflicting first-parent hunks in favor of second parent $P_2$'s blob or delete the
 file while $P_1$ preserved it. A three-way merge reconstruction (`git merge-file -p --theirs`) verifies
-whether non-conflicting first-parent work vanished from $M$. A binary file merges by taking one
+whether non-conflicting first-parent work vanished from $M$. Both replays pass `--diff-algorithm=histogram`, the
+algorithm of `git merge`'s default ort strategy, so hunks line up as the merge made them; this needs git 2.44 or
+later, and an older git fails the check by name instead of replaying with myers
+(`TestMergeCheck_HistogramReplay_*`, `TestMergeCheck_MergeFileFailure_3D`). A binary file merges by taking one
 side, so it is a finding only when $P_2$ left it as $B$ had it and $M$ took that copy, which reverts
 $P_1$'s change (`TestMergeCheck_BinaryFile_*`). When one parent deletes a file while the other
 parent modifies it, retaining the deletion drops the modifying parent's changes
