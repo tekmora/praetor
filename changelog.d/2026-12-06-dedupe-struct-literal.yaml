@@ -1,0 +1,2 @@
+type: fixed
+title: 'Dedupe hashes Go function bodies under three statements once their printed span reaches twelve lines and hashes outermost composite literals of at least twelve printed lines as clone units'

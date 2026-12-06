@@ -66,8 +66,17 @@ type SprawlItem struct {
 	Replacement string `json:"replacement"`
 }
 
+// funcSpan records the 1-based inclusive source line span of a scanned Go function declaration.
+type funcSpan struct {
+	start int
+	end   int
+}
+
 // DedupeReport summarizes codebase duplication and utility sprawl.
 type DedupeReport struct {
+	bodyHashes map[string]struct{}
+	funcSpans  map[string][]funcSpan
+
 	TotalFilesScanned     int              `json:"total_files_scanned"`
 	TotalFuncsScanned     int              `json:"total_funcs_scanned"`
 	SkippedGeneratedFiles int              `json:"skipped_generated_files,omitempty"`
@@ -112,6 +121,35 @@ func (r *DedupeReport) UnscannedLanguages() []string {
 	}
 	sort.Strings(languages)
 	return languages
+}
+
+func (r *DedupeReport) recordBodyHash(hash string) {
+	if r.bodyHashes == nil {
+		r.bodyHashes = make(map[string]struct{})
+	}
+	r.bodyHashes[hash] = struct{}{}
+}
+
+func (r *DedupeReport) isBodyHash(hash string) bool {
+	_, ok := r.bodyHashes[hash]
+	return ok
+}
+
+func (r *DedupeReport) recordFuncSpan(path string, start, end int) {
+	if r.funcSpans == nil {
+		r.funcSpans = make(map[string][]funcSpan)
+	}
+	r.funcSpans[path] = append(r.funcSpans[path], funcSpan{start: start, end: end})
+}
+
+func (r *DedupeReport) enclosingFuncLine(path string, line int) int {
+	spans := r.funcSpans[path]
+	for i := 0; i < len(spans) && i < maxDeclsPerFile; i++ {
+		if spans[i].start <= line && line <= spans[i].end {
+			return spans[i].start
+		}
+	}
+	return line
 }
 
 // ScanOptions configures a repository scan for AST clones and utility sprawl.
@@ -285,35 +323,134 @@ func scanGoFile(ctx context.Context, fset *token.FileSet, path, relPath string, 
 	}
 
 	imports := fileImports(node)
+	if err := scanFuncDecls(fset, node, relPath, imports, hashMap, locMap, report); err != nil {
+		return err
+	}
+	return scanFileLiterals(fset, node, relPath, imports, hashMap, locMap)
+}
 
-	for _, decl := range node.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
+func scanFuncDecls(fset *token.FileSet, node *ast.File, relPath string, imports map[string]string, hashMap map[string][]FileLocation, locMap map[string]int, report *DedupeReport) error {
+	for i := 0; i < len(node.Decls) && i < maxDeclsPerFile; i++ {
+		fn, ok := node.Decls[i].(*ast.FuncDecl)
 		if !ok || fn.Body == nil {
 			continue
 		}
-		report.TotalFuncsScanned++
-		if len(fn.Body.List) < minCloneStatements {
-			continue
+		if err := scanFuncDecl(fset, fn, relPath, imports, hashMap, locMap, report); err != nil {
+			return err
 		}
-
-		hashKey, lines, err := cloneKey(fset, fn, imports)
-		if err != nil {
-			return fmt.Errorf("print dedupe source %s: %w", relPath, err)
-		}
-		if lines < minCloneLines {
-			continue
-		}
-		pos := fset.Position(fn.Pos())
-
-		hashMap[hashKey] = append(hashMap[hashKey], FileLocation{
-			Path:     relPath,
-			Line:     pos.Line,
-			EndLine:  fset.Position(fn.End()).Line,
-			FuncName: fn.Name.Name,
-		})
-		locMap[hashKey] = lines
 	}
 	return nil
+}
+
+func scanFuncDecl(fset *token.FileSet, fn *ast.FuncDecl, relPath string, imports map[string]string, hashMap map[string][]FileLocation, locMap map[string]int, report *DedupeReport) error {
+	report.TotalFuncsScanned++
+	pos := fset.Position(fn.Pos())
+	endLine := fset.Position(fn.End()).Line
+	report.recordFuncSpan(relPath, pos.Line, endLine)
+
+	hashKey, lines, err := cloneKey(fset, fn, imports)
+	if err != nil {
+		return fmt.Errorf("print dedupe source %s: %w", relPath, err)
+	}
+	if !qualifiesBodyClone(len(fn.Body.List), lines) {
+		return nil
+	}
+	report.recordBodyHash(hashKey)
+	hashMap[hashKey] = append(hashMap[hashKey], FileLocation{
+		Path:     relPath,
+		Line:     pos.Line,
+		EndLine:  endLine,
+		FuncName: fn.Name.Name,
+	})
+	locMap[hashKey] = lines
+	return nil
+}
+
+func qualifiesBodyClone(stmts, lines int) bool {
+	if stmts < minCloneStatements {
+		return lines >= minLiteralCloneLines
+	}
+	return lines >= minCloneLines
+}
+
+type literalWalker struct {
+	fset     *token.FileSet
+	relPath  string
+	funcName string
+	imports  map[string]string
+	locals   map[string]bool
+	hashMap  map[string][]FileLocation
+	locMap   map[string]int
+	count    int
+	depth    int
+	err      error
+}
+
+func scanFileLiterals(fset *token.FileSet, node *ast.File, relPath string, imports map[string]string, hashMap map[string][]FileLocation, locMap map[string]int) error {
+	w := literalWalker{
+		fset:    fset,
+		relPath: relPath,
+		imports: imports,
+		hashMap: hashMap,
+		locMap:  locMap,
+	}
+	for i := 0; i < len(node.Decls) && i < maxDeclsPerFile; i++ {
+		fn, ok := node.Decls[i].(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		w.funcName = fn.Name.Name
+		w.locals = localNames(fn)
+		w.depth = 0
+		ast.Inspect(fn.Body, w.visit)
+		if w.err != nil {
+			return w.err
+		}
+	}
+	return nil
+}
+
+func (w *literalWalker) visit(n ast.Node) bool {
+	if n == nil {
+		if w.depth > 0 {
+			w.depth--
+		}
+		return true
+	}
+	if w.err != nil || w.depth >= maxLiteralWalkDepth {
+		return false
+	}
+	if lit, ok := n.(*ast.CompositeLit); ok {
+		if w.recordLiteral(lit) || w.err != nil {
+			return false
+		}
+	}
+	w.depth++
+	return true
+}
+
+func (w *literalWalker) recordLiteral(lit *ast.CompositeLit) bool {
+	w.count++
+	if w.count > maxCompositeLiteralsPerFile {
+		w.err = fmt.Errorf("too many composite literals in %s", w.relPath)
+		return false
+	}
+	hashKey, lines, err := nodeCloneKey(w.fset, lit, w.imports, w.locals)
+	if err != nil {
+		w.err = fmt.Errorf("print dedupe literal %s: %w", w.relPath, err)
+		return false
+	}
+	if lines < minLiteralCloneLines {
+		return false
+	}
+	w.hashMap[hashKey] = append(w.hashMap[hashKey], FileLocation{
+		Path:     w.relPath,
+		Line:     w.fset.Position(lit.Pos()).Line,
+		EndLine:  w.fset.Position(lit.End()).Line,
+		FuncName: w.funcName,
+	})
+	w.locMap[hashKey] = lines
+	return true
 }
 
 const (
@@ -325,7 +462,32 @@ const (
 	// verify-all, so the floor moves in its own change with those findings resolved.
 	minCloneStatements = 3
 	minCloneLines      = 5
+
+	// minLiteralCloneLines is the printed-line floor for two shapes the three-statement gate
+	// previously skipped: a function body with fewer than minCloneStatements statements whose
+	// printed span is non-trivial (such as a single return of a multi-field configuration
+	// struct), and an outermost ast.CompositeLit embedded inside a longer function whose
+	// surrounding statements differ. Starting at 12 printed lines keeps short struct
+	// initializers, error wrappers and small slice or map literals below the floor while
+	// catching multi-field configuration and table clones.
+	minLiteralCloneLines = 12
+
+	// maxCompositeLiteralsPerFile bounds the composite literals inspected in one Go file, and
+	// maxLiteralWalkDepth bounds the AST ancestor depth of the non-recursive literal walk (HISS-01, HISS-02).
+	maxCompositeLiteralsPerFile = 10000
+	maxLiteralWalkDepth         = 1024
 )
+
+type savedIdent struct {
+	ident *ast.Ident
+	name  string
+}
+
+func restoreIdents(saved []savedIdent) {
+	for i := len(saved) - 1; i >= 0; i-- {
+		saved[i].ident.Name = saved[i].name
+	}
+}
 
 // cloneKey hashes a function body with its locals renamed canonically and its imported
 // package selectors normalized, returning the key and the printed body's line count.
@@ -340,16 +502,22 @@ const (
 // identifiers on the left of selector expressions are normalised to the import path so that
 // an import alias does not hide a copy. The renamed body is only hashed, never shown.
 func cloneKey(fset *token.FileSet, fn *ast.FuncDecl, imports map[string]string) (string, int, error) {
-	locals := localNames(fn)
-	normalizeImportSelectors(fn.Body, imports, locals)
-	renameLocals(fn.Body, locals)
+	return nodeCloneKey(fset, fn.Body, imports, localNames(fn))
+}
+
+func nodeCloneKey(fset *token.FileSet, root ast.Node, imports map[string]string, locals map[string]bool) (string, int, error) {
+	savedImports := normalizeImportSelectors(root, imports, locals)
+	savedLocals := renameLocals(root, locals)
 	var buf strings.Builder
-	if err := printer.Fprint(&buf, fset, fn.Body); err != nil {
+	err := printer.Fprint(&buf, fset, root)
+	restoreIdents(savedLocals)
+	restoreIdents(savedImports)
+	if err != nil {
 		return "", 0, err
 	}
-	body := strings.TrimSpace(buf.String())
-	h := sha256.Sum256([]byte(body))
-	return hex.EncodeToString(h[:8]), strings.Count(body, "\n") + 1, nil
+	printed := strings.TrimSpace(buf.String())
+	h := sha256.Sum256([]byte(printed))
+	return hex.EncodeToString(h[:8]), strings.Count(printed, "\n") + 1, nil
 }
 
 // localNames returns the names the function declares for itself.
@@ -411,32 +579,46 @@ func (c *localCollector) visit(n ast.Node) bool {
 	return true
 }
 
-// renameLocals rewrites every use of a local in body to a placeholder numbered by first use.
+// renameLocals rewrites every use of a local in root to a placeholder numbered by first use
+// and returns the touched identifiers so the caller can restore the AST after printing.
 // The placeholder is not a valid Go identifier, so it cannot collide with a package-level name
-// the body also uses. A selector's member and a composite literal's key name a field rather
-// than a local, so they keep their names: renaming them would merge two bodies that read
+// the node also uses. A selector's member and a composite literal's key name a field rather
+// than a local, so they keep their names: renaming them would merge two nodes that read
 // different fields.
-func renameLocals(body *ast.BlockStmt, locals map[string]bool) {
-	if len(locals) == 0 {
-		return
+func renameLocals(root ast.Node, locals map[string]bool) []savedIdent {
+	if root == nil || len(locals) == 0 {
+		return nil
 	}
 	members := make(map[*ast.Ident]bool)
 	placeholders := make(map[string]string, len(locals))
-	ast.Inspect(body, func(n ast.Node) bool {
-		switch node := n.(type) {
-		case *ast.SelectorExpr:
-			members[node.Sel] = true
-		case *ast.KeyValueExpr:
-			if key, ok := node.Key.(*ast.Ident); ok {
-				members[key] = true
-			}
-		case *ast.Ident:
-			if locals[node.Name] && !members[node] {
-				node.Name = placeholder(placeholders, node.Name)
-			}
+	var saved []savedIdent
+	ast.Inspect(root, func(n ast.Node) bool {
+		if recordMemberIdent(n, members) {
+			return true
+		}
+		ident, ok := n.(*ast.Ident)
+		if ok && locals[ident.Name] && !members[ident] {
+			saved = append(saved, savedIdent{ident: ident, name: ident.Name})
+			ident.Name = placeholder(placeholders, ident.Name)
 		}
 		return true
 	})
+	return saved
+}
+
+func recordMemberIdent(n ast.Node, members map[*ast.Ident]bool) bool {
+	switch node := n.(type) {
+	case *ast.SelectorExpr:
+		members[node.Sel] = true
+		return true
+	case *ast.KeyValueExpr:
+		if key, ok := node.Key.(*ast.Ident); ok {
+			members[key] = true
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 // placeholder returns the placeholder already given to name, or the next free one.
@@ -450,12 +632,14 @@ func placeholder(assigned map[string]string, name string) string {
 }
 
 // normalizeImportSelectors replaces package identifiers on the left of selector expressions
-// with their import path, unless the identifier is shadowed by a local variable or parameter.
-func normalizeImportSelectors(body *ast.BlockStmt, imports map[string]string, locals map[string]bool) {
-	if body == nil || len(imports) == 0 {
-		return
+// with their import path, unless the identifier is shadowed by a local variable or parameter,
+// and returns the touched identifiers for restoration after printing.
+func normalizeImportSelectors(root ast.Node, imports map[string]string, locals map[string]bool) []savedIdent {
+	if root == nil || len(imports) == 0 {
+		return nil
 	}
-	ast.Inspect(body, func(n ast.Node) bool {
+	var saved []savedIdent
+	ast.Inspect(root, func(n ast.Node) bool {
 		sel, ok := n.(*ast.SelectorExpr)
 		if !ok {
 			return true
@@ -465,10 +649,12 @@ func normalizeImportSelectors(body *ast.BlockStmt, imports map[string]string, lo
 			return true
 		}
 		if importPath, ok := imports[xIdent.Name]; ok && !locals[xIdent.Name] {
+			saved = append(saved, savedIdent{ident: xIdent, name: xIdent.Name})
 			xIdent.Name = importPath
 		}
 		return true
 	})
+	return saved
 }
 
 const maxFileImports = 4096
@@ -825,8 +1011,9 @@ func reportAdopterSprawl(starts []adopterGitStart, helper adopterGitFunction, re
 
 // collectDuplicates partitions duplicate groups into report Duplicates or Excepted based on exception rules and sorts each slice by hash.
 func collectDuplicates(hashMap map[string][]FileLocation, locMap map[string]int, exceptions []config.Exception, today time.Time, used []bool, report *DedupeReport) {
+	bodyGroups := collectBodyGroups(hashMap, report)
 	for hash, locs := range hashMap {
-		if len(locs) <= 1 {
+		if len(locs) <= 1 || (!report.isBodyHash(hash) && subsumedByBodyGroup(locs, bodyGroups)) {
 			continue
 		}
 		group, allExcepted := classifyDuplicateGroup(DuplicateGroup{Hash: hash, LOC: locMap[hash], Locations: locs}, "", exceptions, today, used, false)
@@ -842,6 +1029,46 @@ func collectDuplicates(hashMap map[string][]FileLocation, locMap map[string]int,
 	sort.Slice(report.Excepted, func(i, j int) bool {
 		return report.Excepted[i].Hash < report.Excepted[j].Hash
 	})
+}
+
+func collectBodyGroups(hashMap map[string][]FileLocation, report *DedupeReport) [][]FileLocation {
+	var groups [][]FileLocation
+	for hash, locs := range hashMap {
+		if len(locs) > 1 && report.isBodyHash(hash) {
+			groups = append(groups, locs)
+		}
+	}
+	return groups
+}
+
+func subsumedByBodyGroup(litLocs []FileLocation, bodyGroups [][]FileLocation) bool {
+	for i := 0; i < len(bodyGroups) && i < maxScoreFindings; i++ {
+		if groupEnclosesAll(bodyGroups[i], litLocs) {
+			return true
+		}
+	}
+	return false
+}
+
+func groupEnclosesAll(bodyLocs, litLocs []FileLocation) bool {
+	if len(litLocs) > len(bodyLocs) {
+		return false
+	}
+	bi := 0
+	for li := 0; li < len(litLocs) && li < maxScoreFindings; li++ {
+		for bi < len(bodyLocs) && bi < maxScoreFindings && !spanEncloses(bodyLocs[bi], litLocs[li]) {
+			bi++
+		}
+		if bi >= len(bodyLocs) {
+			return false
+		}
+		bi++
+	}
+	return true
+}
+
+func spanEncloses(outer, inner FileLocation) bool {
+	return outer.Path == inner.Path && outer.Line <= inner.Line && inner.EndLine <= outer.EndLine
 }
 
 const globCharacters = "*?[]\\"
@@ -975,7 +1202,7 @@ func countFindingFunctions(report *DedupeReport) int {
 		}
 		for j := 0; j < len(locations) && j < maxScoreFindings; j++ {
 			loc := locations[j]
-			seen[key{loc.Path, loc.Line}] = struct{}{}
+			seen[key{loc.Path, report.enclosingFuncLine(loc.Path, loc.Line)}] = struct{}{}
 		}
 	}
 	for i := 0; i < len(report.SprawlItems) && i < maxScoreFindings; i++ {
