@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """Focused real-Git tests for the read-only checkpoint planner."""
 
+import contextlib
 import errno
 import importlib.util
+import io
 import json
 import os
-from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -1575,6 +1578,319 @@ class ThreadedBoundedOutput(unittest.TestCase):
     def test_boundary_output_exactly_at_the_limit_is_accepted(self):
         process = self.start("import os; os.write(1, b'x' * 512); os.write(2, b'y' * 512)")
         self.assertEqual(common._bounded_output_threaded(process, 10, 1024), b"x" * 512)
+
+
+def _oracle_name_held(open_text, name, chars):
+    """Reference per-name regex rule kept as the equivalence oracle."""
+    if not name:
+        return False
+    pattern = f"(?<![.{chars}])" + re.escape(name) + f"(?![{chars}]|\\.[{chars}])"
+    return re.search(pattern, open_text) is not None
+
+
+def _oracle_path_held(open_text, path):
+    """Reference per-path regex rule kept as the equivalence oracle."""
+    pattern = r"(?<!\S)" + re.escape(path) + r"(?![^\s.]|\.\S)"
+    return bool(path) and re.search(pattern, open_text) is not None
+
+
+def _oracle_named_worktree(open_text, entry):
+    """Reference worktree-held check built from the per-name regex oracles."""
+    branch = entry.get("branch", "").removeprefix("refs/heads/")
+    return (
+        _oracle_name_held(open_text, branch, checkpoint.BRANCH_NAME_CHARS)
+        or _oracle_name_held(
+            open_text, Path(entry["path"]).name, checkpoint.DIRECTORY_NAME_CHARS
+        )
+        or _oracle_path_held(open_text, entry["path"])
+    )
+
+
+def _compare_open_lookup(open_names, open_text, kind, candidate):
+    """Return (new helper result, legacy regex oracle result) for one lookup kind."""
+    if kind == "paths":
+        return (
+            checkpoint._held_path(open_names, candidate),
+            _oracle_path_held(open_text, candidate),
+        )
+    chars = (
+        checkpoint.BRANCH_NAME_CHARS
+        if kind == "branches"
+        else checkpoint.DIRECTORY_NAME_CHARS
+    )
+    return (
+        checkpoint._held_name(open_names, kind, candidate),
+        _oracle_name_held(open_text, candidate, chars),
+    )
+
+
+class _CountedPattern:
+    """Proxy a compiled regex and count finditer scans."""
+
+    def __init__(self, pattern):
+        """Initialize with the underlying compiled regex."""
+        self._pattern = pattern
+        self.calls = 0
+
+    def finditer(self, text):
+        """Increment scan count and delegate to compiled finditer."""
+        self.calls += 1
+        return self._pattern.finditer(text)
+
+
+EQUIVALENCE_CASES = (
+    ("plain branch hit", "active feat/x here", "branches", "feat/x", True),
+    ("plain directory hit", "active wt-dir here", "directories", "wt-dir", True),
+    ("plain path hit", "active /work/wt here", "paths", "/work/wt", True),
+    ("prefix x of x2", "active x2 here", "directories", "x", False),
+    ("old in x.old", "active x.old here", "directories", "old", False),
+    ("x in x.old", "active x.old here", "directories", "x", False),
+    ("branch feat/x in feat/x2", "branch=feat/x2", "branches", "feat/x", False),
+    ("branch feat/x in feat/x,", "branch=feat/x, next", "branches", "feat/x", True),
+    ("name at text start", "feat/x trailing", "branches", "feat/x", True),
+    ("name at text end", "leading feat/x", "branches", "feat/x", True),
+    ("name as whole text", "feat/x", "branches", "feat/x", True),
+    ("name followed by sentence dot", "see feat/x. Next.", "branches", "feat/x", True),
+    ("dir followed by sentence dot", "see wt-dir. Next.", "directories", "wt-dir", True),
+    ("name followed by .y", "see feat/x.y next", "branches", "feat/x", False),
+    ("dir followed by .y", "see wt-dir.y next", "directories", "wt-dir", False),
+    ("path with trailing dot then space", "see /work/wt. Next.", "paths", "/work/wt", True),
+    ("path with double trailing dot", "see /work/wt.. Next.", "paths", "/work/wt", False),
+    ("path followed by comma", "see /work/wt, next", "paths", "/work/wt", False),
+    ("path inside longer path suffix", "see /work/wt/sub next", "paths", "/work/wt", False),
+    ("path inside longer path prefix", "see /a/work/wt next", "paths", "/work/wt", False),
+    ("empty branch name", "feat/x /work/wt", "branches", "", False),
+    ("empty directory name", "feat/x /work/wt", "directories", "", False),
+    ("empty path", "feat/x /work/wt", "paths", "", False),
+    ("empty open text", "", "branches", "feat/x", False),
+    ("dotted name release/1.2 whole", "see release/1.2. Next", "branches", "release/1.2", True),
+    ("dotted name release/1.2 extended", "see release/1.2.3", "branches", "release/1.2", False),
+    ("dotted name preceded by dot", "see .release/1.2", "branches", "release/1.2", False),
+    ("non-char plus in branch", "branch=feat/c++ next", "branches", "feat/c++", True),
+    ("spaced path with sentence dot", "see /work/my wt. Next", "paths", "/work/my wt", True),
+    ("spaced path inside longer path", "see /work/my wt/sub", "paths", "/work/my wt", False),
+)
+
+
+class OpenWorktreeEquivalenceTests(unittest.TestCase):
+    """Verify single-pass OPEN.md token sets match the per-name regex oracle."""
+
+    def test_equivalence_table_matches_legacy_regex_oracle(self):
+        """Every positive, negative, and boundary case equals the regex oracle."""
+        for label, open_text, kind, candidate, expected in EQUIVALENCE_CASES:
+            with self.subTest(label=label):
+                open_names = checkpoint._open_worktrees(open_text)
+                actual, oracle = _compare_open_lookup(
+                    open_names, open_text, kind, candidate
+                )
+                self.assertEqual(oracle, expected)
+                self.assertEqual(actual, oracle)
+
+    def test_named_worktree_matches_oracle_across_entry_forms(self):
+        """Worktree entry matching agrees with the legacy oracle for branch, dir, and path."""
+        open_text = (
+            "- [ ] U1 branch=release/1.2 active\n"
+            "- [ ] U2 parked wt-alpha. Next.\n"
+            "- [ ] U3 /work/trees/wt-beta.\n"
+        )
+        open_names = checkpoint._open_worktrees(open_text)
+        entries = (
+            ({"path": "/other/tree", "branch": "refs/heads/release/1.2"}, True),
+            ({"path": "/other/tree", "branch": "refs/heads/release/1"}, False),
+            ({"path": "/any/wt-alpha", "branch": ""}, True),
+            ({"path": "/any/wt-alpha2", "branch": ""}, False),
+            ({"path": "/work/trees/wt-beta", "branch": "refs/heads/unlisted"}, True),
+            ({"path": "/work/trees/wt-beta/sub", "branch": "refs/heads/unlisted"}, False),
+        )
+        for entry, expected in entries:
+            with self.subTest(entry=entry):
+                oracle = _oracle_named_worktree(open_text, entry)
+                actual = checkpoint._named_worktree(open_names, entry)
+                self.assertEqual(oracle, expected)
+                self.assertEqual(actual, oracle)
+
+
+class StopScaleAndStepMarkerTests(unittest.TestCase):
+    """Verify single-pass scaling on 950 KB OPEN.md and stop step markers on stderr."""
+
+    def setUp(self):
+        """Create an isolated local Git checkout with the default checkpoint policy."""
+        self.temp = tempfile.TemporaryDirectory(prefix="praetor-stop-scale-")
+        self.root = Path(self.temp.name)
+        self.external_paths = []
+        git(self.root, "init", "-q", "-b", "main")
+        git(self.root, "config", "user.name", "Checkpoint Test")
+        git(self.root, "config", "user.email", "checkpoint@example.test")
+        cfg_dir = self.root / ".config" / "agent"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / "checkpoint.json").write_text(json.dumps(CONFIG))
+        (self.root / "README.md").write_text("initial\n")
+        git(self.root, "add", ".")
+        git(self.root, "commit", "-q", "-m", "init")
+        git(self.root, "switch", "-q", "-c", "checkpoint/test")
+
+    def tearDown(self):
+        """Remove external fixture paths and the primary temporary directory."""
+        for path in self.external_paths:
+            shutil.rmtree(path, ignore_errors=True)
+        self.temp.cleanup()
+
+    def _build_many_worktrees(self, count):
+        """Create count synthetic worktree directories sharing one fresh admin dir."""
+        container = Path(tempfile.mkdtemp(prefix="praetor-many-wt-")).resolve()
+        self.external_paths.append(container)
+        admin = container / "admin"
+        admin.mkdir()
+        (admin / "HEAD").write_text("ref: refs/heads/main\n")
+        entries = []
+        for i in range(count):
+            wt = container / f"wt-{i:04d}"
+            wt.mkdir()
+            (wt / ".git").write_text(f"gitdir: {admin}\n")
+            entries.append(
+                {"path": str(wt), "branch": f"refs/heads/checkpoint/wt-{i:04d}"}
+            )
+        return entries
+
+    def _write_large_open_ledger(self, entries):
+        """Write ~950 KB OPEN.md naming three worktrees by branch, basename, and path."""
+        state = self.root / ".workingdir" / "OPEN.md"
+        state.parent.mkdir(parents=True, exist_ok=True)
+        header = [
+            "- [ ] HELD-0 branch=checkpoint/wt-0000 active\n",
+            f"- [ ] HELD-1 dir={Path(entries[1]['path']).name}.\n",
+            f"- [ ] HELD-2 {entries[2]['path']}.\n",
+        ]
+        filler = (
+            "- [ ] PARKED-{i:05d} branch=archive/item-{i:05d} "
+            "/work/archive-{i:05d} step=hold.\n"
+        )
+        text = "".join(header) + "".join(filler.format(i=i) for i in range(12500))
+        state.write_text(text)
+        return len(text.encode("utf-8"))
+
+    def test_scan_once_on_950kb_open_ledger_and_600_worktrees(self):
+        """Scan ~950 KB OPEN.md once per character class across 600 worktrees under 3 s."""
+        entries = self._build_many_worktrees(600)
+        size = self._write_large_open_ledger(entries)
+        self.assertGreaterEqual(size, 940000)
+        self.assertLessEqual(size, checkpoint.OPEN_ITEMS_LIMIT)
+        branch_re = _CountedPattern(checkpoint.BRANCH_NAME_TOKEN_RE)
+        dir_re = _CountedPattern(checkpoint.DIRECTORY_NAME_TOKEN_RE)
+        judged = []
+
+        def fake_judge(_root, _cfg, candidates, _deadline):
+            """Capture unnamed worktree candidates without spawning per-worktree Git."""
+            judged.extend(candidates)
+            return [], []
+
+        with (
+            mock.patch.object(checkpoint, "BRANCH_NAME_TOKEN_RE", branch_re),
+            mock.patch.object(checkpoint, "DIRECTORY_NAME_TOKEN_RE", dir_re),
+            mock.patch.object(checkpoint, "_listed_worktrees", return_value=entries),
+            mock.patch.object(
+                checkpoint, "_judge_worktree_candidates", side_effect=fake_judge
+            ),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            started = time.monotonic()
+            result = checkpoint.inspect_checkpoint(self.root, "stop")
+            elapsed = time.monotonic() - started
+        self.assertNotIn("error", result)
+        self.assertEqual(branch_re.calls, 1)
+        self.assertEqual(dir_re.calls, 1)
+        self.assertEqual(len(judged), 597)
+        self.assertLess(elapsed, 3.0)
+
+    def test_stop_slow_pr_listing_leaves_step_name_on_stderr(self):
+        """Interrupting pull request listing leaves its step marker last on stderr."""
+        bare = self.root.parent / (self.root.name + "-remote.git")
+        self.external_paths.append(bare)
+        git(self.root, "init", "--bare", "-q", str(bare))
+        git(self.root, "remote", "add", "origin", str(bare))
+        git(self.root, "push", "-q", "-u", "origin", "main")
+        linked = self.root.parent / (self.root.name + "-linked")
+        self.external_paths.append(linked)
+        git(self.root, "worktree", "add", "-q", "-b", "checkpoint/orphan", str(linked))
+        (linked / "new.txt").write_text("commit\n")
+        git(linked, "add", "new.txt")
+        git(linked, "commit", "-q", "-m", "published")
+        git(linked, "push", "-q", "-u", "origin", "checkpoint/orphan")
+        git(linked, "fetch", "-q", "origin")
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(
+                checkpoint,
+                "_list_pull_requests",
+                side_effect=RuntimeError("simulated budget kill"),
+            ),
+            contextlib.redirect_stderr(stderr),
+            self.assertRaisesRegex(RuntimeError, "simulated budget kill"),
+        ):
+            checkpoint.inspect_checkpoint(self.root, "stop")
+        self.assertEqual(
+            stderr.getvalue().splitlines(),
+            [
+                "checkpoint step: worktree listing",
+                "checkpoint step: unfinished worktree scan",
+                "checkpoint step: pull request listing",
+            ],
+        )
+
+    def test_step_names_stay_silent_on_tool_and_minimal_on_clean_stop(self):
+        """Emit no step lines on tool events and only worktree listing when none match."""
+        tool_out, tool_err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(tool_out), contextlib.redirect_stderr(tool_err):
+            rc = checkpoint.main(["--root", str(self.root), "--event", "tool", "--json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(tool_err.getvalue(), "")
+        clean_err = io.StringIO()
+        with contextlib.redirect_stderr(clean_err):
+            checkpoint.inspect_checkpoint(self.root, "stop")
+        self.assertEqual(
+            clean_err.getvalue().splitlines(), ["checkpoint step: worktree listing"]
+        )
+
+    def test_step_names_cover_all_stop_phases_at_most_once(self):
+        """Emit each stop evaluation phase once in order with no timing numbers."""
+        pr_candidates = [
+            ({"path": "/w/a", "branch": "checkpoint/a"}, [], "pushed"),
+            ({"path": "/w/b", "branch": "checkpoint/b"}, [], "pushed"),
+            ({"path": "/w/c", "branch": "checkpoint/c"}, ["1 commit"], "landed"),
+        ]
+        records = [(item[0], item[1]) for item in pr_candidates]
+        states = {"checkpoint/c": {("MERGED", "0" * 40, "main")}}
+        candidates = [({}, Path("/w/a"))]
+        full_err = io.StringIO()
+        with (
+            mock.patch.object(
+                checkpoint, "_recent_unnamed_worktrees", return_value=candidates
+            ),
+            mock.patch.object(
+                checkpoint,
+                "_judge_worktree_candidates",
+                return_value=(records, pr_candidates),
+            ),
+            mock.patch.object(
+                checkpoint, "_list_pull_requests", return_value=(dict(states), "")
+            ),
+            mock.patch.object(
+                checkpoint, "_probe_one_pull_request", return_value={"OPEN"}
+            ),
+            mock.patch.object(checkpoint, "_landed_by_pull_request", return_value=True),
+            contextlib.redirect_stderr(full_err),
+        ):
+            checkpoint.inspect_checkpoint(self.root, "stop")
+        self.assertEqual(
+            full_err.getvalue().splitlines(),
+            [
+                "checkpoint step: worktree listing",
+                "checkpoint step: unfinished worktree scan",
+                "checkpoint step: pull request listing",
+                "checkpoint step: probes",
+                "checkpoint step: landed check",
+            ],
+        )
 
 
 if __name__ == "__main__":
