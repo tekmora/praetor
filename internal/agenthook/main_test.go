@@ -18,8 +18,13 @@ var testConfigRoot string
 
 // TestMain points the user configuration directory at a fresh temporary directory across
 // Linux (XDG_CONFIG_HOME/HOME), macOS (HOME), and Windows (AppData/APPDATA) so tests never touch
-// the developer's real configuration or claim keys.
+// the developer's real configuration or claim keys. It clears inherited CDPATH
+// so relative directory tests use their fixtures unless they explicitly set it.
 func TestMain(m *testing.M) {
+	if err := os.Unsetenv("CDPATH"); err != nil {
+		fmt.Fprintf(os.Stderr, "clear inherited CDPATH: %v\n", err)
+		os.Exit(2)
+	}
 	root, cleanup, err := testsupport.IsolateUserConfig()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "isolate user config: %v\n", err)
