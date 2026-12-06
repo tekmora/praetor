@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-// TestRefUploadCDChain checks that a leading literal cd covers a whole && chain and nothing else.
+// TestRefUploadCDChain checks literal cd resolution across a top-level && chain and ambiguity outside it.
 func TestRefUploadCDChain(t *testing.T) {
 	f := newUploadFixture(t)
 	const ambiguous = "working directory of the upload is ambiguous"
@@ -19,15 +19,17 @@ func TestRefUploadCDChain(t *testing.T) {
 		{"chain_env_prefix", "cd dir && GIT_TERMINAL_PROMPT=0 git push origin x", "#55 is ready"},
 		{"chain_outside_repository", "cd " + f.scratch + " && git add . && git push origin feature", "target resolution failed"},
 		{"chain_expansion", `cd "$(pwd)" && git add . && git push origin new`, ambiguous},
-		{"chain_second_cd", "cd dir && cd .. && git push origin x", ambiguous},
-		{"chain_later_cd", "cd dir && git add . && cd .. && git push origin x", ambiguous},
+		{"chain_second_cd", "cd dir && cd .. && git push origin x", "#55 is ready"},
+		{"chain_later_cd", "cd dir && git add . && cd .. && git push origin x", "#55 is ready"},
+		{"chain_second_cd_expansion", `cd dir && cd "$(pwd)" && git push origin new`, ambiguous},
 		{"chain_semicolon", "cd dir && git status; git push origin x", ambiguous},
 		{"chain_or", "cd dir && git status || git push origin x", ambiguous},
 		{"chain_pipe", "cd dir && git status | git push origin x", ambiguous},
 		{"chain_background", "cd dir && git status & git push origin x", ambiguous},
 		{"chain_substitution", "cd dir && echo $(git push origin x)", "#55 is ready"},
 		{"chain_after_other_command", "echo hi; cd dir; git push origin new", ambiguous},
-		{"chain_after_assignment", "x=1 && cd dir && git push origin new", ambiguous},
+		{"chain_after_assignment", "x=1 && cd dir && git push origin new", ""},
+		{"chain_after_assignment_ready", "x=1 && cd dir && git push origin x", "#55 is ready"},
 	})
 }
 

@@ -26,50 +26,79 @@ type gitUploadInvocation struct {
 
 // inspectGit follows Git aliases in the target checkout while retaining the caller's admission wrapper.
 func (s *uploadScan) inspectGit(ctx context.Context, step pushJudgement, args []string) string {
+	if step.gitConfigEnv {
+		return uploadUnreadable("Git configuration from environment is ambiguous")
+	}
 	for depth := 0; depth < maxUploadSources; depth++ {
-		git := gitUploadOptions(step.workDir, args)
-		if git.index >= len(args) {
-			return ""
+		next, reason, done := s.stepGitInvocation(ctx, step, args)
+		if done {
+			return reason
 		}
-		name := args[git.index]
-		if isGitUpload(name) {
-			step.shape, step.args = "git "+name, args
-			return s.judgeUpload(ctx, &step)
-		}
-		alias, err := s.lookupUploadAlias(ctx, git, name)
-		if err != nil {
-			return uploadUnreadable("cannot read Git alias " + name)
-		}
-		if alias == "" {
-			return ""
-		}
-		if shell, ok := strings.CutPrefix(alias, "!"); ok {
-			return s.inspectGitShellAlias(ctx, step, git, shell, args[git.index+1:])
-		}
-		args = expandGitUploadAlias(args, git.index, alias)
-		if len(args) == 0 || len(args) > admissionMaxWords {
-			return uploadUnreadable("Git alias arguments are unreadable or over the word bound")
-		}
+		args = next
 	}
 	return uploadUnreadable("too many Git alias expansions")
 }
 
+// stepGitInvocation inspects one Git argument layer and returns expanded arguments when an alias continues.
+func (s *uploadScan) stepGitInvocation(ctx context.Context, step pushJudgement, args []string) ([]string, string, bool) {
+	git := gitUploadOptions(step.workDir, args)
+	if git.index >= len(args) {
+		return nil, "", true
+	}
+	name := args[git.index]
+	if isGitUpload(name) {
+		step.shape, step.args = "git "+name, args
+		return nil, s.judgeUpload(ctx, &step), true
+	}
+	if name == "config" {
+		s.recordGitConfigWrite(args[git.index+1:])
+	}
+	alias, err := s.lookupUploadAlias(ctx, git, name)
+	if err != nil {
+		return nil, uploadUnreadable("cannot read Git alias " + name + ": " + err.Error()), true
+	}
+	if alias == "" {
+		return nil, "", true
+	}
+	if shell, ok := strings.CutPrefix(alias, "!"); ok {
+		return nil, s.inspectGitShellAlias(ctx, step, git, shell, args[git.index+1:]), true
+	}
+	expanded := expandGitUploadAlias(args, git.index, alias)
+	if len(expanded) == 0 || len(expanded) > admissionMaxWords {
+		return nil, uploadUnreadable("Git alias arguments are unreadable or over the word bound"), true
+	}
+	return expanded, "", false
+}
+
 // lookupUploadAlias filters aliases and lookup errors for real Git built-ins, which take precedence over aliases.
 func (s *uploadScan) lookupUploadAlias(ctx context.Context, git gitUploadInvocation, name string) (string, error) {
-	alias, err := git.alias(ctx, name)
-	if alias == "" && err == nil {
+	affected := s.writesAffectAlias(name)
+	var alias string
+	var err error
+	if !affected {
+		alias, err = git.alias(ctx, name)
+		if alias == "" && err == nil {
+			return "", nil
+		}
+	}
+	if s.isGitBuiltin(ctx, name) {
 		return "", nil
 	}
+	if affected {
+		return "", errors.New("alias depends on an earlier git config write")
+	}
+	return alias, err
+}
+
+// isGitBuiltin loads Git's built-in command list once and reports whether name is a built-in.
+func (s *uploadScan) isGitBuiltin(ctx context.Context, name string) bool {
 	if s.gitBuiltins == nil {
 		list, listErr := util.RunGitBytes(ctx, "", 8192, "--list-cmds=builtins")
 		if listErr == nil {
 			s.gitBuiltins = strings.Fields(string(list.Stdout))
 		}
 	}
-	if slices.Contains(s.gitBuiltins, name) {
-		return "", nil
-	}
-	return alias, err
+	return slices.Contains(s.gitBuiltins, name)
 }
 
 // gitUploadOptions locates the subcommand and the configuration Git would read there.
@@ -202,4 +231,181 @@ func quoteUploadArguments(args []string) string {
 		words = append(words, util.QuotePOSIXShellArg(args[i]))
 	}
 	return strings.Join(words, " ")
+}
+
+type gitConfigMode int
+
+const (
+	gitConfigDefault gitConfigMode = iota
+	gitConfigWrite
+	gitConfigRename
+	gitConfigRead
+	gitConfigEdit
+)
+
+// recordGitConfigWrite records alias, include, and edit mutations from a git config invocation.
+func (s *uploadScan) recordGitConfigWrite(args []string) {
+	mode, positionals := parseGitConfigArgs(gitConfigDefault, args)
+	mode, positionals = resolveGitConfigSubcommand(mode, positionals)
+	s.applyGitConfigPositionals(mode, positionals)
+}
+
+// resolveGitConfigSubcommand handles Git 2.46+ subcommands even when global git config flags precede them.
+func resolveGitConfigSubcommand(mode gitConfigMode, positionals []string) (gitConfigMode, []string) {
+	if mode != gitConfigDefault || len(positionals) == 0 || strings.ContainsRune(positionals[0], '.') {
+		return mode, positionals
+	}
+	switch positionals[0] {
+	case "edit":
+		return gitConfigEdit, nil
+	case "list", "get", "unset", "remove-section":
+		return gitConfigRead, nil
+	case "set":
+		return gitConfigWrite, positionals[1:]
+	case "rename-section":
+		return gitConfigRename, positionals[1:]
+	default:
+		return gitConfigEdit, nil
+	}
+}
+
+// applyGitConfigPositionals applies the parsed git config action to the collected positional operands.
+func (s *uploadScan) applyGitConfigPositionals(mode gitConfigMode, positionals []string) {
+	switch mode {
+	case gitConfigEdit:
+		s.gitConfigOpaque = true
+	case gitConfigRead:
+	case gitConfigRename:
+		if len(positionals) < 2 {
+			s.gitConfigOpaque = true
+			return
+		}
+		s.recordGitConfigSection(positionals[1])
+	case gitConfigWrite:
+		if len(positionals) == 0 {
+			s.gitConfigOpaque = true
+			return
+		}
+		s.recordGitConfigKey(positionals[0])
+	default:
+		if len(positionals) >= 2 {
+			s.recordGitConfigKey(positionals[0])
+		} else if len(positionals) == 1 && hasUnresolvedTargetSyntax(positionals[0]) {
+			s.gitConfigOpaque = true
+		}
+	}
+}
+
+// parseGitConfigArgs scans git config flags and collects positional arguments.
+func parseGitConfigArgs(mode gitConfigMode, args []string) (gitConfigMode, []string) {
+	var positionals []string
+	for i := 0; i < len(args) && i < admissionMaxWords; i++ {
+		arg := args[i]
+		if arg == "--" {
+			return mode, append(positionals, args[i+1:]...)
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			positionals = append(positionals, arg)
+			continue
+		}
+		if hasUnresolvedTargetSyntax(arg) {
+			return gitConfigEdit, nil
+		}
+		nextMode, skipNext := classifyGitConfigFlag(mode, arg, i+1 < len(args))
+		mode = nextMode
+		if skipNext {
+			i++
+		}
+	}
+	return mode, positionals
+}
+
+// classifyGitConfigFlag updates the git config mode for one option and reports whether it consumes the next word.
+func classifyGitConfigFlag(mode gitConfigMode, arg string, hasNext bool) (gitConfigMode, bool) {
+	flag, _, inline := strings.Cut(arg, "=")
+	separate := !inline && hasNext
+	switch flag {
+	case "-e", "--edit":
+		return gitConfigEdit, false
+	case "--add", "--replace-all":
+		return gitConfigWrite, false
+	case "--rename-section":
+		return gitConfigRename, false
+	case "--blob", "--get-color", "--get-colorbool":
+		return gitConfigRead, separate
+	case "-f", "--file", "-t", "--type", "--default", "--comment", "--value", "--scope":
+		return mode, separate
+	case "--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list",
+		"--unset", "--unset-all", "--remove-section", "-h", "--help":
+		return gitConfigRead, false
+	default:
+		return classifyShortGitConfigFlags(mode, arg, hasNext)
+	}
+}
+
+// classifyShortGitConfigFlags handles bundled short flags and attached or separate -f/-t operands.
+func classifyShortGitConfigFlags(mode gitConfigMode, arg string, hasNext bool) (gitConfigMode, bool) {
+	if strings.HasPrefix(arg, "--") {
+		return mode, false
+	}
+	for i := 1; i < len(arg) && i < admissionMaxWords; i++ {
+		switch arg[i] {
+		case 'e':
+			return gitConfigEdit, false
+		case 'l', 'h':
+			mode = gitConfigRead
+		case 'f', 't':
+			return mode, i+1 == len(arg) && hasNext
+		}
+	}
+	return mode, false
+}
+
+// recordGitConfigSection marks configuration opaque when a renamed section targets alias or include.
+func (s *uploadScan) recordGitConfigSection(name string) {
+	if name == "" || hasUnresolvedTargetSyntax(name) {
+		s.gitConfigOpaque = true
+		return
+	}
+	section, _, _ := strings.Cut(strings.ToLower(name), ".")
+	if section == "alias" || section == "include" || section == "includeif" {
+		s.gitConfigOpaque = true
+	}
+}
+
+// recordGitConfigKey records a written git config key under alias., include., or includeIf.
+func (s *uploadScan) recordGitConfigKey(key string) {
+	if key == "" || hasUnresolvedTargetSyntax(key) {
+		s.gitConfigOpaque = true
+		return
+	}
+	section, rest, hasDot := strings.Cut(key, ".")
+	switch strings.ToLower(section) {
+	case "include", "includeif":
+		s.gitConfigOpaque = true
+	case "alias":
+		s.recordAliasConfigKey(rest, hasDot)
+	}
+}
+
+// recordAliasConfigKey records a direct alias.<name> key or an exact-case alias.<name>.command key.
+func (s *uploadScan) recordAliasConfigKey(rest string, hasDot bool) {
+	if !hasDot || rest == "" {
+		s.gitConfigOpaque = true
+		return
+	}
+	if strings.ContainsRune(rest, '.') {
+		const suffix = ".command"
+		cut := len(rest) - len(suffix)
+		if cut > 0 && strings.EqualFold(rest[cut:], suffix) {
+			s.writtenExactAliases = append(s.writtenExactAliases, rest[:cut])
+		}
+		return
+	}
+	s.writtenAliases = append(s.writtenAliases, strings.ToLower(rest))
+}
+
+// writesAffectAlias reports whether an earlier git config write could affect alias resolution for name.
+func (s *uploadScan) writesAffectAlias(name string) bool {
+	return s.gitConfigOpaque || slices.Contains(s.writtenAliases, strings.ToLower(name)) || slices.Contains(s.writtenExactAliases, name)
 }

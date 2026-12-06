@@ -126,6 +126,7 @@ type pushJudgement struct {
 	pushLabel     string
 	notice        string
 	apiHost       string
+	gitConfigEnv  bool
 	api           *refAPIWrite
 }
 

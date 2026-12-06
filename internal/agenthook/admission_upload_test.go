@@ -298,7 +298,7 @@ func TestRefUploadEvalAndStdin(t *testing.T) {
 		{"printf_pipe", "printf '%s\\n' 'git push origin x' | sh", "#55 is ready"},
 		{"here_string", "bash <<<'git push origin x'", "#55 is ready"},
 		{"here_string_spaced", "bash <<< 'git push origin x'", "#55 is ready"},
-		{"other_descriptor", "bash 3<<'EOF'\ngit push origin x\nEOF", ""},
+		{"other_descriptor", "bash 3<<'EOF'\ngit push origin x\nEOF", "shell stdin containing an upload is not literal"},
 		{"different_heredoc", "cat <<'DATA'; bash <<'CODE'\ngit push origin x\nDATA\ngit status\nCODE", ""},
 		{"multiple_heredocs", "cat <<'DATA'; bash 0<<-'CODE'\ngit status\nDATA\n\tgit push origin x\n\tCODE", "#55 is ready"},
 		{"dynamic_pipe", "generate 'git push origin x' | sh", "shell stdin containing an upload is not literal"},

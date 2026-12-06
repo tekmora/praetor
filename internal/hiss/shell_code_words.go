@@ -49,6 +49,24 @@ type ShellCommandSource struct {
 	Code []string
 	// HereDocuments identifies each input redirection and its body, without the closing delimiter.
 	HereDocuments []ShellHereDocument
+	// List holds top-level statements, including assignment-only and redirection-only statements,
+	// in source order with nested substitutions attached to their enclosing statement.
+	List ShellCommandList
+}
+
+// ShellCommandList holds the statements of a script or substitution body in source order.
+type ShellCommandList struct {
+	// Span is the byte range of the body in LF-normalized source.
+	Span       [2]int
+	Statements []ShellStatement
+}
+
+// ShellStatement pairs one simple command, including assignment-only and redirection-only
+// statements, with its full byte span and any nested command or process substitutions.
+type ShellStatement struct {
+	Command       ShellCodeCommand
+	Span          [2]int
+	Substitutions []ShellCommandList
 }
 
 // ShellHereDocument locates a here-document operator and its body in LF-normalized source.
@@ -68,15 +86,24 @@ func readShellCommandSource(script string, maxLines int, literals map[int]int, p
 	if !ok || !reader.maskLiterals(literals) {
 		return ShellCommandSource{}, false
 	}
-	words := shellCodeWords{views: []*shellCodeView{{}}}
+	words := shellCodeWords{scopes: []*shellCodeScope{{view: &shellCodeView{}}}}
 	reader.words = &words
 	code := make([]string, len(reader.lines))
 	reader.read(func(line int, text string) { code[line] = text })
 	if !reader.readable() || words.overBound {
 		return ShellCommandSource{}, false
 	}
+	end := 0
+	if n := len(reader.lines); n > 0 {
+		last := reader.lines[n-1]
+		end = last.rawStart + len(last.raw)
+	}
 	return ShellCommandSource{
-		Commands: words.commands, Comments: reader.comments, Code: code, HereDocuments: reader.hereDocuments,
+		Commands:      words.commands,
+		Comments:      reader.comments,
+		Code:          code,
+		HereDocuments: reader.hereDocuments,
+		List:          ShellCommandList{Span: [2]int{0, end}, Statements: words.scopes[0].statements},
 	}, true
 }
 
@@ -113,47 +140,87 @@ func (v *shellCodeView) write(raw, code string, offset int) {
 	}
 }
 
+// shellSubstitution anchors a finished substitution list at its byte offset in the parent view.
+type shellSubstitution struct {
+	at   int
+	list ShellCommandList
+}
+
+// shellCodeScope accumulates statements and substitutions across physical lines of one body.
+type shellCodeScope struct {
+	view          *shellCodeView
+	bodyStart     int
+	parentAt      int
+	statements    []ShellStatement
+	substitutions []shellSubstitution
+}
+
 // shellCodeWords keeps substitution commands separate from their enclosing word.
 type shellCodeWords struct {
-	views     []*shellCodeView
+	scopes    []*shellCodeScope
 	commands  []ShellCodeCommand
 	overBound bool
 }
 
 // masked writes raw source text into active views without emitting corresponding code tokens.
 func (w *shellCodeWords) masked(raw string, offset int) {
-	for _, view := range w.views {
-		view.write(raw, "", offset)
+	for i := 0; i < len(w.scopes) && i <= maxShellNesting+1; i++ {
+		w.scopes[i].view.write(raw, "", offset)
 	}
 }
 
 // token dispatches a scanned token to active views, tracking nesting depth and stripped quote syntax.
 func (w *shellCodeWords) token(raw, code string, before *shellFrame, lexer *shellLexer, depth, line, offset int) {
+	last := len(w.scopes) - 1
+	top := w.scopes[last]
 	if shellExpansionToken(raw, before) {
-		view := w.views[len(w.views)-1]
-		view.expansions = append(view.expansions, view.source.Len())
+		top.view.expansions = append(top.view.expansions, top.view.source.Len())
 	}
 	if len(lexer.stack) > depth && shellReadsCommands(lexer.top()) {
-		w.masked(raw, offset)
-		w.views = append(w.views, &shellCodeView{line: line})
+		w.openScope(top.view.source.Len(), line, raw, offset)
 		return
 	}
-	last := len(w.views) - 1
 	if len(lexer.stack) < depth && shellReadsCommands(before) {
-		w.flush(w.views[last])
-		w.views = w.views[:last]
+		w.closeScope(offset)
 		w.masked(raw, offset)
 		return
 	}
-	for _, view := range w.views[:last] {
-		view.write(raw, "", offset)
+	for i := 0; i < last; i++ {
+		w.scopes[i].view.write(raw, "", offset)
 	}
-	view := w.views[last]
 	drop := shellWordSyntax(raw, before, lexer.top(), len(lexer.stack)-depth)
 	for i := 0; i < drop; i++ {
-		view.removed = append(view.removed, view.source.Len()+i)
+		top.view.removed = append(top.view.removed, top.view.source.Len()+i)
 	}
-	view.write(raw, code, offset)
+	top.view.write(raw, code, offset)
+}
+
+// openScope pushes a nested command or process substitution scope after masking its opening token.
+func (w *shellCodeWords) openScope(parentAt, line int, raw string, offset int) {
+	w.masked(raw, offset)
+	if len(w.scopes) > maxShellNesting {
+		w.overBound = true
+	}
+	w.scopes = append(w.scopes, &shellCodeScope{
+		view: &shellCodeView{line: line}, bodyStart: offset + len(raw), parentAt: parentAt,
+	})
+}
+
+// closeScope flushes the innermost substitution scope and attaches its list to the enclosing scope.
+func (w *shellCodeWords) closeScope(offset int) {
+	last := len(w.scopes) - 1
+	scope := w.scopes[last]
+	w.flush(scope)
+	w.scopes = w.scopes[:last]
+	parent := w.scopes[last-1]
+	if len(parent.substitutions) >= maxShellCommands {
+		w.overBound = true
+		return
+	}
+	parent.substitutions = append(parent.substitutions, shellSubstitution{
+		at:   scope.parentAt,
+		list: ShellCommandList{Span: [2]int{scope.bodyStart, offset}, Statements: scope.statements},
+	})
 }
 
 // shellExpansionToken reports expansions and dollar-quoted forms whose values are not decoded by the reader.
@@ -195,36 +262,80 @@ func (w *shellCodeWords) newline(nextLine, offset int, commands bool) {
 		w.masked("\n", offset)
 		return
 	}
-	last := len(w.views) - 1
-	w.flush(w.views[last])
-	w.views[last] = &shellCodeView{line: nextLine}
-	for _, view := range w.views[:last] {
-		view.write("\n", "", offset)
+	last := len(w.scopes) - 1
+	w.flush(w.scopes[last])
+	w.scopes[last].view = &shellCodeView{line: nextLine}
+	for i := 0; i < last; i++ {
+		w.scopes[i].view.write("\n", "", offset)
 	}
 }
 
-// flush parses accumulated view code into shell commands and appends resolved commands.
-func (w *shellCodeWords) flush(view *shellCodeView) {
+// flush parses accumulated view code into shell statements and appends resolved commands.
+func (w *shellCodeWords) flush(scope *shellCodeScope) {
+	view := scope.view
 	commands := splitShellCommands(view.code.String())
 	if len(commands) > maxShellCommands {
 		w.overBound = true
 		return
 	}
-	for _, cmd := range commands {
-		invocation := resolveInvocation(cmd.words)
-		if invocation.name == "" {
+	subIndex := 0
+	for i := 0; i < len(commands) && i < maxShellCommands; i++ {
+		stmt, hasWords, invoked := buildShellStatement(view, commands[i], scope.substitutions, &subIndex)
+		if !hasWords {
 			continue
 		}
-		start := len(cmd.words) - len(invocation.args) - 1
-		words := view.sourceWords(cmd, 0)
-		var prefix []ShellCodeWord
-		if start > 0 {
-			prefix = words[:start:start]
+		scope.statements = append(scope.statements, stmt)
+		if invoked {
+			w.commands = append(w.commands, stmt.Command)
 		}
-		w.commands = append(w.commands, ShellCodeCommand{
-			Line: view.line, Separator: cmd.sep, Prefix: prefix, Words: words[start:],
-		})
 	}
+	scope.substitutions = nil
+}
+
+// buildShellStatement pairs one simple command with its source span and nested substitutions.
+func buildShellStatement(
+	view *shellCodeView, cmd shellCmd, subs []shellSubstitution, subIndex *int,
+) (ShellStatement, bool, bool) {
+	if len(cmd.words) == 0 {
+		return ShellStatement{}, false, false
+	}
+	words := view.sourceWords(cmd, 0)
+	attached := takeCommandSubstitutions(cmd, subs, subIndex)
+	span := [2]int{words[0].Span[0], words[len(words)-1].Span[1]}
+	invocation := resolveInvocation(cmd.words)
+	if invocation.name == "" {
+		return ShellStatement{
+			Command:       ShellCodeCommand{Line: view.line, Separator: cmd.sep, Prefix: words},
+			Span:          span,
+			Substitutions: attached,
+		}, true, false
+	}
+	start := len(cmd.words) - len(invocation.args) - 1
+	var prefix []ShellCodeWord
+	if start > 0 {
+		prefix = words[:start:start]
+	}
+	return ShellStatement{
+		Command:       ShellCodeCommand{Line: view.line, Separator: cmd.sep, Prefix: prefix, Words: words[start:]},
+		Span:          span,
+		Substitutions: attached,
+	}, true, true
+}
+
+// takeCommandSubstitutions returns nested substitution lists whose anchor falls before the end of cmd.
+func takeCommandSubstitutions(cmd shellCmd, subs []shellSubstitution, subIndex *int) []ShellCommandList {
+	end := cmd.at[len(cmd.at)-1] + len(cmd.words[len(cmd.words)-1])
+	var attached []ShellCommandList
+	for step := 0; step < maxShellCommands && *subIndex < len(subs); step++ {
+		if subs[*subIndex].at >= end {
+			break
+		}
+		if subs[*subIndex].at >= cmd.at[0] {
+			attached = append(attached, subs[*subIndex].list)
+		}
+		*subIndex++
+	}
+	return attached
 }
 
 // sourceWords builds ShellCodeWord records for command arguments by extracting matched source and values.
