@@ -497,30 +497,92 @@ BRANCH_NAME_CHARS = "A-Za-z0-9_/-"
 DIRECTORY_NAME_CHARS = "A-Za-z0-9_-"
 
 
-def _name_held(open_text, name, chars):
-    """Whether open_text holds name with no name character, or dot and name character, around it."""
+def _step(name):
+    """Write one stop-evaluation step marker to stderr and flush it."""
+    print("checkpoint step: " + name, file=sys.stderr, flush=True)
+
+
+def _name_token_re(chars):
+    """Compile the single-pass OPEN.md token pattern for one name character class."""
+    return re.compile(f"(?<![.{chars}])[{chars}]+(?:\\.[{chars}]+)*")
+
+
+def _plain_name_re(chars):
+    """Compile the full-match pattern for names made of chars and internal dots."""
+    return re.compile(f"[{chars}]+(?:\\.[{chars}]+)*")
+
+
+BRANCH_NAME_TOKEN_RE = _name_token_re(BRANCH_NAME_CHARS)
+DIRECTORY_NAME_TOKEN_RE = _name_token_re(DIRECTORY_NAME_CHARS)
+PLAIN_BRANCH_NAME_RE = _plain_name_re(BRANCH_NAME_CHARS)
+PLAIN_DIRECTORY_NAME_RE = _plain_name_re(DIRECTORY_NAME_CHARS)
+NAME_SPECS = {
+    "branches": (PLAIN_BRANCH_NAME_RE, BRANCH_NAME_CHARS),
+    "directories": (PLAIN_DIRECTORY_NAME_RE, DIRECTORY_NAME_CHARS),
+}
+
+
+def _scan_names(pattern, open_text):
+    """Collect every token pattern matches in bounded OPEN.md text."""
+    return {match.group(0) for match in pattern.finditer(open_text)}
+
+
+def _held_paths(open_text):
+    """Collect whitespace-bounded words and sentence-dot stems from OPEN.md."""
+    paths = set()
+    for word in open_text.split():
+        paths.add(word)
+        stem = word.removesuffix(".")
+        if stem:
+            paths.add(stem)
+    return paths
+
+
+def _open_worktrees(open_text):
+    """Scan bounded OPEN.md text once for held branch, directory, and path tokens."""
+    return {
+        "branches": _scan_names(BRANCH_NAME_TOKEN_RE, open_text),
+        "directories": _scan_names(DIRECTORY_NAME_TOKEN_RE, open_text),
+        "paths": _held_paths(open_text),
+        "text": open_text,
+    }
+
+
+def _held_name(open_names, key, name):
+    """Whether OPEN.md holds name with no name or dot-name character around it."""
     if not name:
         return False
+    plain_re, chars = NAME_SPECS[key]
+    if plain_re.fullmatch(name):
+        return name in open_names[key]
+    text = open_names["text"]
+    if name not in text:
+        return False
     pattern = f"(?<![.{chars}])" + re.escape(name) + f"(?![{chars}]|\\.[{chars}])"
-    return re.search(pattern, open_text) is not None
+    return re.search(pattern, text) is not None
 
 
-def _path_held(open_text, path):
-    """Whether open_text holds path bounded by white space, a sentence-ending dot allowed."""
+def _held_path(open_names, path):
+    """Whether OPEN.md holds path bounded by white space, sentence dot allowed."""
+    if not path:
+        return False
+    if not any(char.isspace() for char in path):
+        return path in open_names["paths"]
+    text = open_names["text"]
+    if path not in text:
+        return False
     pattern = r"(?<!\S)" + re.escape(path) + r"(?![^\s.]|\.\S)"
-    return bool(path) and re.search(pattern, open_text) is not None
+    return re.search(pattern, text) is not None
 
 
-def _named_worktree(open_text, entry):
-    """Match branch, directory name, or whole path in bounded OPEN.md text."""
+def _named_worktree(open_names, entry):
+    """Match branch, directory name, or whole path in precomputed OPEN.md sets."""
+    branch = entry.get("branch", "").removeprefix("refs/heads/")
+    directory = Path(entry["path"]).name
     return (
-        _name_held(
-            open_text,
-            entry.get("branch", "").removeprefix("refs/heads/"),
-            BRANCH_NAME_CHARS,
-        )
-        or _name_held(open_text, Path(entry["path"]).name, DIRECTORY_NAME_CHARS)
-        or _path_held(open_text, entry["path"])
+        _held_name(open_names, "branches", branch)
+        or _held_name(open_names, "directories", directory)
+        or _held_path(open_names, entry["path"])
     )
 
 
@@ -667,6 +729,8 @@ def _probe_pull_requests(root, cfg, branches, states, deadline):
     for branch in branches:
         if branch in states or probes >= 3 or time.monotonic() >= deadline:
             continue
+        if probes == 0:
+            _step("probes")
         probes += 1
         try:
             states[branch] = _probe_one_pull_request(root, cfg, branch)
@@ -683,6 +747,7 @@ def _pull_request_states(root, cfg, branches, deadline):
         return {}, ""
     if time.monotonic() >= deadline:
         return None, "worktree check budget exhausted"
+    _step("pull request listing")
     states, error = _list_pull_requests(root, cfg, deadline)
     if error:
         return None, error
@@ -741,7 +806,7 @@ def _existing_worktree(entry):
         return None
 
 
-def _unfinished_candidate(entry, path, *, common_dir, open_text, now, owned, paths):
+def _unfinished_candidate(entry, path, *, common_dir, open_names, now, owned, paths):
     """Keep dead gate owners independently of session ownership and recent activity."""
     if _is_gate_scratch(path, paths):
         return False
@@ -753,10 +818,10 @@ def _unfinished_candidate(entry, path, *, common_dir, open_text, now, owned, pat
         owned is not None and str(path) not in owned
     ):
         return False
-    return not _named_worktree(open_text, entry)
+    return not _named_worktree(open_names, entry)
 
 
-def _recent_unnamed_worktrees(root, common_dir, open_text, now, owned=None):
+def _recent_unnamed_worktrees(root, common_dir, open_names, now, owned=None):
     """Select session worktrees, retaining abandoned gate scratch regardless of ownership."""
     root_path = Path(
         _git(root, "rev-parse", "--show-toplevel", timeout=WORKTREE_COMMAND_TIMEOUT)
@@ -777,7 +842,7 @@ def _recent_unnamed_worktrees(root, common_dir, open_text, now, owned=None):
             entry,
             resolved,
             common_dir=common_dir,
-            open_text=open_text,
+            open_names=open_names,
             now=now,
             owned=owned,
             paths=paths,
@@ -982,26 +1047,33 @@ def _judge_worktree_candidates(root, cfg, candidates, deadline):
     return records, pr_candidates
 
 
+def _apply_candidate_state(cfg, entry, reasons, kind, state):
+    """Update one worktree candidate's reasons from its branch's pull request states."""
+    if kind == "landed":
+        if state and _landed_by_pull_request(Path(entry["path"]), cfg, state):
+            reasons.clear()
+        return
+    if state is None or "UNVERIFIED" in state:
+        reasons.append("pull request state not verified")
+    elif not state.intersection({"OPEN", "MERGED"}):
+        reasons.append("pushed branch ahead of base has no open or merged pull request")
+
+
 def _apply_pull_request_states(cfg, pr_candidates, states):
     """Judge each candidate by its branch's PR states; return the unverified pushed count.
 
     A landed candidate keeps its unpublished-commit reason unless a merged pull request shows
     it landed; a failed lookup leaves that reason as it is.
     """
-    pushed = [item for item in pr_candidates if item[2] == "pushed"]
     if states is None:
-        return len(pushed)
+        return sum(1 for _entry, _reasons, kind in pr_candidates if kind == "pushed")
+    if any(
+        kind == "landed" and states.get(entry["branch"])
+        for entry, _reasons, kind in pr_candidates
+    ):
+        _step("landed check")
     for entry, reasons, kind in pr_candidates:
-        state = states.get(entry["branch"])
-        if kind == "landed":
-            if state and _landed_by_pull_request(Path(entry["path"]), cfg, state):
-                reasons.clear()
-        elif state is None or "UNVERIFIED" in state:
-            reasons.append("pull request state not verified")
-        elif not state.intersection({"OPEN", "MERGED"}):
-            reasons.append(
-                "pushed branch ahead of base has no open or merged pull request"
-            )
+        _apply_candidate_state(cfg, entry, reasons, kind, states.get(entry["branch"]))
     return 0
 
 
@@ -1023,12 +1095,16 @@ def _git_common_dir(root):
 
 def _unfinished_worktree_records(root, cfg):
     """Observe recent worktrees; return records, skip note, unverified count."""
+    _step("worktree listing")
     deadline = time.monotonic() + WORKTREE_CHECK_BUDGET
     common_dir = _git_common_dir(root)
     owned = _session_owned_worktrees(common_dir)
+    open_names = _open_worktrees(_open_worktree_text(root))
     candidates = _recent_unnamed_worktrees(
-        root, common_dir, _open_worktree_text(root), time.time(), owned=owned
+        root, common_dir, open_names, time.time(), owned=owned
     )
+    if candidates:
+        _step("unfinished worktree scan")
     records, pr_candidates = _judge_worktree_candidates(root, cfg, candidates, deadline)
     states, skipped = _pull_request_states(
         root, cfg, [item[0]["branch"] for item in pr_candidates], deadline
