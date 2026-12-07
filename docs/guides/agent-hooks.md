@@ -1660,7 +1660,12 @@ The Go post-tool and stop hooks reuse the Python adapter's session recorder thro
 payload's session ID to the first 16 hexadecimal SHA-256 characters, record touched
 linked worktrees in a bounded, atomically replaced JSON list under the Git common
 directory, and return only that hash. Go passes it as `PRAETOR_CHECKPOINT_SESSION`
-to the evaluator; another session's worktree does not block this session's stop.
+to the evaluator; another session's worktree does not block this session's stop. On
+stop, Go also passes the remaining step deadline in seconds as
+`PRAETOR_CHECKPOINT_BUDGET` (`internal/agenthook/python.go`), and
+`.config/lefthook/scripts/checkpoint.py` bounds its stop `HookBudget` to
+`min(PRAETOR_CHECKPOINT_BUDGET, 30 s) - 0.5 s` (keeping `30 s` when unset) so timed-out
+commands report before Go cancels the interpreter.
 Missing session IDs use the named `worktree ownership unknown: judged by recent
 activity` fallback. A preparation failure is reported and blocks stop.
 

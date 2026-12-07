@@ -4,9 +4,12 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/testsupport"
 )
 
@@ -174,5 +177,111 @@ func TestCheckpointSessionPreparation_CurrentEvaluatorFlowsHash(t *testing.T) {
 	}
 	if ctx == nil {
 		t.Fatal("expected non-nil context")
+	}
+}
+
+// budgetEchoStubSource sleeps 50 ms on --prepare-session and echoes PRAETOR_CHECKPOINT_BUDGET in
+// a due report on checkpoint evaluation (engine-stop-checkpoint-timeout-20261206).
+const budgetEchoStubSource = `package main
+
+import (
+	"fmt"
+	"os"
+	"slices"
+	"time"
+)
+
+func main() {
+	if slices.Contains(os.Args, "--prepare-session") {
+		time.Sleep(50 * time.Millisecond)
+		fmt.Println("PRAETOR_CHECKPOINT_SESSION=0123456789abcdef")
+		return
+	}
+	val := os.Getenv("PRAETOR_CHECKPOINT_BUDGET")
+	fmt.Printf("PRAETOR_CHECKPOINT_RESULT={\"schema_version\":1,\"enabled\":true,\"due\":true,\"actions\":[\"budget=%s\"]}\n", val)
+}
+`
+
+// parseEchoedBudget extracts the echoed PRAETOR_CHECKPOINT_BUDGET token from a verdict reason
+// (engine-stop-checkpoint-timeout-20261206).
+func parseEchoedBudget(t *testing.T, reason string) string {
+	t.Helper()
+	_, after, ok := strings.Cut(reason, "budget=")
+	if !ok {
+		t.Fatalf("missing echoed budget in %q", reason)
+	}
+	val, _, _ := strings.Cut(after, ". ")
+	return val
+}
+
+// TestEvaluateStopCheckpoint_Positive_PassesRemainingDeadlineBudget verifies Go passes the
+// remaining context deadline after --prepare-session via PRAETOR_CHECKPOINT_BUDGET
+// (engine-stop-checkpoint-timeout-20261206).
+func TestEvaluateStopCheckpoint_Positive_PassesRemainingDeadlineBudget(t *testing.T) {
+	root := repository(t, true)
+	seedCheckpointScript(t, root, loadShippedCheckpointScript(t))
+	stubPath := testsupport.BuildExecutable(t, t.TempDir(), "python3", budgetEchoStubSource)
+	in := Invocation{
+		Getenv:   os.Getenv,
+		Settings: config.HookSettings{Python: [][]string{{stubPath}}},
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	verdict := evaluateStopCheckpoint(ctx, root, Canonical{ConversationID: "session-123"}, in)
+	if verdict.Outcome != Deny {
+		t.Fatalf("expected due deny carrying echoed budget, got %+v", verdict)
+	}
+	raw := parseEchoedBudget(t, verdict.Reason)
+	got, err := strconv.ParseFloat(raw, 64)
+	if err != nil || got < 8.0 || got >= 12.0 {
+		t.Fatalf("PRAETOR_CHECKPOINT_BUDGET = %q (%v), want remaining seconds in [8.0, 12.0)", raw, err)
+	}
+}
+
+// TestCheckpointBudgetValue_Negative_ExpiredOrNonStopScrubsAmbient verifies expired stop
+// deadlines clamp to 0.000 and non-stop runs scrub ambient PRAETOR_CHECKPOINT_BUDGET
+// (engine-stop-checkpoint-timeout-20261206).
+func TestCheckpointBudgetValue_Negative_ExpiredOrNonStopScrubsAmbient(t *testing.T) {
+	expired, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	if got := checkpointBudgetValue(expired, "stop"); got != "0.000" {
+		t.Fatalf("expired stop budget = %q, want 0.000", got)
+	}
+	t.Setenv(checkpointBudgetEnv, "99.000")
+	root := repository(t, true)
+	stubPath := testsupport.BuildExecutable(t, t.TempDir(), "python3", budgetEchoStubSource)
+	in := Invocation{
+		Getenv:   os.Getenv,
+		Settings: config.HookSettings{Python: [][]string{{stubPath}}},
+	}
+	toolCtx, toolCancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer toolCancel()
+	verdict := evaluatePostTool(toolCtx, Canonical{}, root, in)
+	if verdict.Outcome != Skip || !strings.Contains(verdict.Reason, "Praetor checkpoint due: budget=") {
+		t.Fatalf("unexpected post-tool verdict: %+v", verdict)
+	}
+	if strings.Contains(verdict.Reason, "budget=99") {
+		t.Fatalf("post-tool leaked ambient %s: %q", checkpointBudgetEnv, verdict.Reason)
+	}
+}
+
+// TestCheckpointBudgetValue_Boundary_UnboundedAndThirtySecondCap verifies unbounded stop
+// contexts emit an empty value while evaluateStopCheckpoint caps at 30 s
+// (engine-stop-checkpoint-timeout-20261206).
+func TestCheckpointBudgetValue_Boundary_UnboundedAndThirtySecondCap(t *testing.T) {
+	if got := checkpointBudgetValue(context.Background(), "stop"); got != "" {
+		t.Fatalf("unbounded stop budget = %q, want empty", got)
+	}
+	root := repository(t, true)
+	stubPath := testsupport.BuildExecutable(t, t.TempDir(), "python3", budgetEchoStubSource)
+	in := Invocation{
+		Getenv:   os.Getenv,
+		Settings: config.HookSettings{Python: [][]string{{stubPath}}},
+	}
+	verdict := evaluateStopCheckpoint(context.Background(), root, Canonical{}, in)
+	raw := parseEchoedBudget(t, verdict.Reason)
+	got, err := strconv.ParseFloat(raw, 64)
+	if err != nil || got < 25.0 || got > 30.0 {
+		t.Fatalf("PRAETOR_CHECKPOINT_BUDGET = %q (%v), want seconds in [25.0, 30.0]", raw, err)
 	}
 }
