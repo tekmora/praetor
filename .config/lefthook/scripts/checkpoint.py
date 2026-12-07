@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import math
 import os
 import re
 import stat
@@ -34,7 +35,11 @@ SESSION_HASH_RE = re.compile(r"^[0-9a-f]{16}$")
 # The hook has no session-start timestamp; recent Git admin-file activity stands in for
 # "created or changed by this session" and deliberately excludes older inventory worktrees.
 WORKTREE_ACTIVITY_WINDOW = 24 * 60 * 60
+# Remaining seconds Go's stop context grants (internal/agenthook/python.go);
+# STOP_BUDGET_MARGIN reserves exit and JSON flush time before Go cancels the process.
+BUDGET_ENV = "PRAETOR_CHECKPOINT_BUDGET"
 STOP_EVALUATION_BUDGET = 30
+STOP_BUDGET_MARGIN = 0.5
 WORKTREE_CHECK_BUDGET = 22
 WORKTREE_CHECK_WORKERS = 8
 WORKTREE_COMMAND_TIMEOUT = 1
@@ -432,9 +437,27 @@ def _worktree(root, timeout=None):
     return public
 
 
+def _stop_budget():
+    """Derive stop HookBudget from Go's PRAETOR_CHECKPOINT_BUDGET or keep 30 s.
+
+    Order: engine-stop-checkpoint-timeout-20261206.
+    """
+    raw = os.environ.get(BUDGET_ENV, "").strip()
+    if not raw:
+        return HookBudget(STOP_EVALUATION_BUDGET)
+    try:
+        granted = float(raw)
+    except ValueError as error:
+        raise CheckpointError("invalid PRAETOR_CHECKPOINT_BUDGET") from error
+    if not math.isfinite(granted) or granted < 0:
+        raise CheckpointError("invalid PRAETOR_CHECKPOINT_BUDGET")
+    seconds = max(0.0, min(granted, float(STOP_EVALUATION_BUDGET)) - STOP_BUDGET_MARGIN)
+    return HookBudget(seconds)
+
+
 def _listed_worktrees(root, budget=None):
     """List bounded worktrees (engine-stop-checkpoint-timeout-20261206)."""
-    active = HookBudget(STOP_EVALUATION_BUDGET) if budget is None else budget
+    active = _stop_budget() if budget is None else budget
     try:
         return listed_worktrees(root, active, cap=WORKTREE_LIST_TIMEOUT)
     except HookError as error:
@@ -456,7 +479,7 @@ def _gitdir(path, common_dir):
     return (target if target.is_absolute() else marker.parent / target).resolve()
 
 
-def _worktree_recent(path, common_dir, now):
+def _worktree_recent(path, common_dir, now=None):
     """Use admin-directory and selected state-file mtimes as bounded activity evidence."""
     directory = _gitdir(path, common_dir)
     if directory is None:
@@ -473,8 +496,11 @@ def _worktree_recent(path, common_dir, now):
             newest = max(newest, candidate.stat().st_mtime)
         except OSError:
             continue
-    age = now - newest
-    return newest > 0 and 0 <= age <= WORKTREE_ACTIVITY_WINDOW
+    if newest <= 0:
+        return False
+    sampled = time.time() if now is None else now
+    age = sampled - newest
+    return 0 <= age <= WORKTREE_ACTIVITY_WINDOW
 
 
 # Characters that continue a name, a dot aside: a branch may hold "/", a directory name may not,
@@ -811,15 +837,16 @@ def _unfinished_candidate(entry, path, *, common_dir, open_names, now, owned, pa
 
 
 def _recent_unnamed_worktrees(
-    root, common_dir, open_names, now, *, owned=None, budget=None
+    root, common_dir, open_names, now=None, *, owned=None, budget=None
 ):
     """Select session worktrees, retaining abandoned gate scratch regardless of ownership."""
+    _step("worktree listing")
+    listed = _listed_worktrees(root, budget)
     root_path = Path(
         _git(root, "rev-parse", "--show-toplevel", timeout=WORKTREE_COMMAND_TIMEOUT)
         .decode()
         .strip()
     ).resolve()
-    listed = _listed_worktrees(root, budget)
     entries = [(entry, _existing_worktree(entry)) for entry in listed]
     paths = {path for _entry, path in entries if path is not None}
     candidates = []
@@ -1087,14 +1114,14 @@ def _git_common_dir(root):
 
 def _unfinished_worktree_records(root, cfg, budget=None):
     """Observe recent worktrees; return records, skip note, unverified count."""
-    _step("worktree listing")
     active = HookBudget(WORKTREE_CHECK_BUDGET) if budget is None else budget
     deadline = min(active.expires, time.monotonic() + WORKTREE_CHECK_BUDGET)
     common_dir = _git_common_dir(root)
     owned = _session_owned_worktrees(common_dir)
+    _step("open ledger")
     open_names = _open_worktrees(_open_worktree_text(root))
     candidates = _recent_unnamed_worktrees(
-        root, common_dir, open_names, time.time(), owned=owned, budget=active
+        root, common_dir, open_names, owned=owned, budget=active
     )
     if candidates:
         _step("unfinished worktree scan")
@@ -1258,6 +1285,7 @@ def _validate_remote(url, repository, remote="origin"):
 
 def _remote_refs(root, cfg, branch):
     """Read the remote branch and base object IDs within observation bounds."""
+    _step("publication check")
     branch_ref = f"refs/heads/{branch}"
     base_ref = f"refs/heads/{cfg['base']}"
     lines = (
@@ -1781,6 +1809,8 @@ def _inspect_enabled_checkpoint(
     root, cfg, event, include_paths, result, *, budget=None
 ):
     """Observe enabled checkout state, publication, and stop-only linked worktrees."""
+    if event == "stop":
+        _step("current checkout")
     deferral = _detached_job_deferral(root, cfg)
     head, public = _observe_worktree(
         root, cfg, event, include_paths, result, require_branch=deferral is None
@@ -1811,10 +1841,8 @@ def inspect_checkpoint(
     if event not in {"tool", "stop"}:
         result.update(error="event must be tool or stop", publication_status="error")
         return result
-    active = budget
-    if event == "stop" and active is None:
-        active = HookBudget(STOP_EVALUATION_BUDGET)
     try:
+        active = _stop_budget() if event == "stop" and budget is None else budget
         cfg = _config(root)
         if not cfg.get("enabled", False):
             if event == "stop":
