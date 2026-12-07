@@ -202,7 +202,8 @@ func (s *uploadScan) inspectGitShellAlias(ctx context.Context, step pushJudgemen
 		}
 		shell += " " + quoteUploadArguments(args)
 	}
-	return s.enqueue(uploadLocation{dir, step.apiHost}, shell)
+	path := s.launchPath
+	return s.enqueue(uploadLocation{dir: dir, host: step.apiHost, path: &path}, shell)
 }
 
 // uploadAliasRoot resolves the root Git uses for shell aliases, or retains the directory outside a checkout.
@@ -241,6 +242,9 @@ const (
 	gitConfigRename
 	gitConfigRead
 	gitConfigEdit
+	// gitConfigRemoveSection removes the section its first operand names; like an unset key it
+	// changes what a later alias lookup resolves, so it is recorded as a write.
+	gitConfigRemoveSection
 )
 
 // recordGitConfigWrite records alias, include, and edit mutations from a git config invocation.
@@ -258,10 +262,12 @@ func resolveGitConfigSubcommand(mode gitConfigMode, positionals []string) (gitCo
 	switch positionals[0] {
 	case "edit":
 		return gitConfigEdit, nil
-	case "list", "get", "unset", "remove-section":
+	case "list", "get":
 		return gitConfigRead, nil
-	case "set":
+	case "set", "unset":
 		return gitConfigWrite, positionals[1:]
+	case "remove-section":
+		return gitConfigRemoveSection, positionals[1:]
 	case "rename-section":
 		return gitConfigRename, positionals[1:]
 	default:
@@ -275,12 +281,8 @@ func (s *uploadScan) applyGitConfigPositionals(mode gitConfigMode, positionals [
 	case gitConfigEdit:
 		s.gitConfigOpaque = true
 	case gitConfigRead:
-	case gitConfigRename:
-		if len(positionals) < 2 {
-			s.gitConfigOpaque = true
-			return
-		}
-		s.recordGitConfigSection(positionals[1])
+	case gitConfigRename, gitConfigRemoveSection:
+		s.recordSectionOperands(mode, positionals)
 	case gitConfigWrite:
 		if len(positionals) == 0 {
 			s.gitConfigOpaque = true
@@ -293,6 +295,22 @@ func (s *uploadScan) applyGitConfigPositionals(mode gitConfigMode, positionals [
 		} else if len(positionals) == 1 && hasUnresolvedTargetSyntax(positionals[0]) {
 			s.gitConfigOpaque = true
 		}
+	}
+}
+
+// recordSectionOperands records the sections a rename (its source and destination) or a removal
+// names; fewer operands than the action takes make configuration opaque.
+func (s *uploadScan) recordSectionOperands(mode gitConfigMode, positionals []string) {
+	need := 1
+	if mode == gitConfigRename {
+		need = 2
+	}
+	if len(positionals) < need {
+		s.gitConfigOpaque = true
+		return
+	}
+	for i := 0; i < need; i++ {
+		s.recordGitConfigSection(positionals[i])
 	}
 }
 
@@ -327,16 +345,17 @@ func classifyGitConfigFlag(mode gitConfigMode, arg string, hasNext bool) (gitCon
 	switch flag {
 	case "-e", "--edit":
 		return gitConfigEdit, false
-	case "--add", "--replace-all":
+	case "--add", "--replace-all", "--unset", "--unset-all":
 		return gitConfigWrite, false
 	case "--rename-section":
 		return gitConfigRename, false
+	case "--remove-section":
+		return gitConfigRemoveSection, false
 	case "--blob", "--get-color", "--get-colorbool":
 		return gitConfigRead, separate
 	case "-f", "--file", "-t", "--type", "--default", "--comment", "--value", "--scope":
 		return mode, separate
-	case "--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list",
-		"--unset", "--unset-all", "--remove-section", "-h", "--help":
+	case "--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list", "-h", "--help":
 		return gitConfigRead, false
 	default:
 		return classifyShortGitConfigFlags(mode, arg, hasNext)
@@ -361,7 +380,8 @@ func classifyShortGitConfigFlags(mode gitConfigMode, arg string, hasNext bool) (
 	return mode, false
 }
 
-// recordGitConfigSection marks configuration opaque when a renamed section targets alias or include.
+// recordGitConfigSection marks configuration opaque when a renamed or removed section is, or
+// becomes, alias or include.
 func (s *uploadScan) recordGitConfigSection(name string) {
 	if name == "" || hasUnresolvedTargetSyntax(name) {
 		s.gitConfigOpaque = true
