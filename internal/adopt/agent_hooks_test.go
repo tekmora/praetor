@@ -190,9 +190,9 @@ func TestReconcileAgentHooks_Positive_JoinsExactMatcherGroup(t *testing.T) {
 func TestReconcileAgentHooks_LiteralMatcherPerClient(t *testing.T) {
 	adapter := `{"type": "command", "command": "python3", "args": [".config/agent/hooks/block_evasion.py"]}`
 	s := hookSession(t, false)
-	served := `{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [` + adapter + `]}]}}`
+	served := `{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [` + adapter + `]}, ` + questionGroups[claudeHookFile] + `]}}`
 	joined := `{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "lint.sh"}]}]}}`
-	gemini := `{"hooks": {"BeforeTool": [{"matcher": "^run_shell_command$", "hooks": [` + adapter + `]}]}}`
+	gemini := `{"hooks": {"BeforeTool": [{"matcher": "^run_shell_command$", "hooks": [` + adapter + `]}, ` + questionGroups[".gemini/settings.json"] + `]}}`
 	mustWrite(t, hookPath(s, claudeHookFile), served)
 	mustWrite(t, hookPath(s, ".codex/hooks.json"), joined)
 	mustWrite(t, hookPath(s, ".gemini/settings.json"), gemini)
@@ -217,12 +217,68 @@ func TestReconcileAgentHooks_LiteralMatcherPerClient(t *testing.T) {
 	}
 }
 
-// anchoredEngineFiles are, per native client, a hook file registering the engine's pre-tool
-// call under the anchored form of the row's matcher, the shape an adopter writes by hand.
-var anchoredEngineFiles = map[string]string{
+// questionGroups are, per native client, the group registering the engine's pre-tool call for
+// the client's structured question tool, the second pre-tool row (agenthook registrations).
+var questionGroups = map[string]string{
+	claudeHookFile:          `{"matcher": "^AskUserQuestion$", "hooks": [{"type": "command", "command": "praetorctl hook claude pre-tool", "timeout": 15}]}`,
+	".codex/hooks.json":     `{"matcher": "^request_user_input$", "hooks": [{"type": "command", "command": "praetorctl hook codex pre-tool", "timeout": 15}]}`,
+	".gemini/settings.json": `{"matcher": "^ask_user$", "hooks": [{"type": "command", "command": "praetorctl hook gemini pre-tool", "timeout": 15000}]}`,
+}
+
+// commandOnlyEngineFiles are, per native client, a hook file registering the engine's pre-tool
+// call for the command tool only, under the anchored form of the row's matcher.
+var commandOnlyEngineFiles = map[string]string{
 	claudeHookFile:          `{"hooks": {"PreToolUse": [{"matcher": "^Bash$", "hooks": [{"type": "command", "command": "praetorctl hook claude pre-tool", "timeout": 15}]}]}}`,
 	".codex/hooks.json":     `{"hooks": {"PreToolUse": [{"matcher": "^Bash$", "hooks": [{"type": "command", "command": "praetorctl hook codex pre-tool", "timeout": 15}]}]}}`,
 	".gemini/settings.json": `{"hooks": {"BeforeTool": [{"matcher": "^run_shell_command$", "hooks": [{"type": "command", "command": "praetorctl hook gemini pre-tool", "timeout": 15000}]}]}}`,
+}
+
+// anchoredEngineFiles are, per native client, a hook file registering the engine's pre-tool
+// call for both pre-tool rows under the anchored form of each row's matcher, the shape an
+// adopter writes by hand.
+var anchoredEngineFiles = map[string]string{
+	claudeHookFile:          `{"hooks": {"PreToolUse": [{"matcher": "^Bash$", "hooks": [{"type": "command", "command": "praetorctl hook claude pre-tool", "timeout": 15}]}, ` + questionGroups[claudeHookFile] + `]}}`,
+	".codex/hooks.json":     `{"hooks": {"PreToolUse": [{"matcher": "^Bash$", "hooks": [{"type": "command", "command": "praetorctl hook codex pre-tool", "timeout": 15}]}, ` + questionGroups[".codex/hooks.json"] + `]}}`,
+	".gemini/settings.json": `{"hooks": {"BeforeTool": [{"matcher": "^run_shell_command$", "hooks": [{"type": "command", "command": "praetorctl hook gemini pre-tool", "timeout": 15000}]}, ` + questionGroups[".gemini/settings.json"] + `]}}`,
+}
+
+// agentClientOf names the client whose hook file rel is.
+func agentClientOf(rel string) string {
+	switch rel {
+	case claudeHookFile:
+		return "claude"
+	case ".codex/hooks.json":
+		return "codex"
+	default:
+		return "gemini"
+	}
+}
+
+// Positive, per client: a hook file that registers the engine call for the command tool only
+// gains the question-tool group, so a worker session's question tool reaches the pre-tool
+// evaluator; the command group keeps its single handler (review of PR 2104).
+func TestReconcileAgentHooks_Positive_QuestionToolGroupAdded(t *testing.T) {
+	s := hookSession(t, false)
+	for rel, content := range commandOnlyEngineFiles {
+		mustWrite(t, hookPath(s, rel), content)
+	}
+	if err := reconcileAgentHooks(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	for rel, want := range map[string][3]string{
+		claudeHookFile:          {"PreToolUse", "^Bash$", "^AskUserQuestion$"},
+		".codex/hooks.json":     {"PreToolUse", "^Bash$", "^request_user_input$"},
+		".gemini/settings.json": {"BeforeTool", "^run_shell_command$", "^ask_user$"},
+	} {
+		got := []byte(mustRead(t, hookPath(s, rel)))
+		if handlers := registeredHandlers(t, got, want[0], want[1]); len(handlers) != 1 {
+			t.Errorf("%s command group changed:\n%s", rel, got)
+		}
+		handlers := registeredHandlers(t, got, want[0], want[2])
+		if len(handlers) != 1 || handlers[0]["command"] != "praetorctl hook "+agentClientOf(rel)+" pre-tool" {
+			t.Errorf("%s has no question-tool group:\n%s", rel, got)
+		}
+	}
 }
 
 // requireUntouchedHookFiles fails unless every file in want still holds its bytes, is reported
@@ -279,7 +335,7 @@ func TestReconcileAgentHooks_Negative_ForeignGeminiEntriesKept(t *testing.T) {
 	lint := `{"type": "command", "command": "lint.sh", "timeout": 5000}`
 	engine := `{"type": "command", "command": "praetorctl hook gemini pre-tool", "timeout": 15000}`
 	foreignGroup := `{"matcher": "^read_file$", "hooks": [{"type": "command", "command": "audit.sh"}]}`
-	served := map[string]string{rel: `{"hooks": {"BeforeTool": [` + foreignGroup + `, {"matcher": "^run_shell_command$", "hooks": [` + lint + `, ` + engine + `]}]}}`}
+	served := map[string]string{rel: `{"hooks": {"BeforeTool": [` + foreignGroup + `, {"matcher": "^run_shell_command$", "hooks": [` + lint + `, ` + engine + `]}, ` + questionGroups[rel] + `]}}`}
 	s := hookSession(t, false)
 	mustWrite(t, hookPath(s, rel), served[rel])
 	if err := reconcileAgentHooks(context.Background(), s); err != nil {
@@ -321,7 +377,7 @@ func TestReconcileAgentHooks_Boundary_BareAndAnchoredGeminiEntries(t *testing.T)
 		"both":                   {engine + ", " + guard, prefix + copyNote + againNote + "; adoption leaves"},
 	} {
 		both := map[string]string{rel: `{"hooks": {"BeforeTool": [{"matcher": "^run_shell_command$", "hooks": [` + engine + `]},` +
-			` {"matcher": "run_shell_command", "hooks": [` + tc.bare + `]}]}}`}
+			` {"matcher": "run_shell_command", "hooks": [` + tc.bare + `]}, ` + questionGroups[rel] + `]}}`}
 		for _, dryRun := range []bool{false, true} {
 			s := hookSession(t, dryRun)
 			mustWrite(t, hookPath(s, rel), both[rel])
@@ -344,7 +400,9 @@ func TestReconcileAgentHooks_Boundary_BareAndAnchoredGeminiEntries(t *testing.T)
 func TestReconcileAgentHooks_Positive_ExistingEvaluatorIsNotDuplicated(t *testing.T) {
 	s := hookSession(t, false)
 	existing := `{"hooks": {"PreToolUse": [{"matcher": "^Bash$", "hooks": [{"type": "command", "command": "python3",` +
-		` "args": ["-B", "${CLAUDE_PROJECT_DIR}/.config/agent/hooks/command_guard.py"], "timeout": 15}]}]}}`
+		` "args": ["-B", "${CLAUDE_PROJECT_DIR}/.config/agent/hooks/command_guard.py"], "timeout": 15}]},` +
+		` {"matcher": "^AskUserQuestion$", "hooks": [{"type": "command", "command": ` +
+		`"python3 -B \"${CLAUDE_PROJECT_DIR}/.config/agent/hooks/praetor_hook.py\" claude pre-tool", "timeout": 15}]}]}}`
 	mustWrite(t, hookPath(s, claudeHookFile), existing)
 	if err := reconcileAgentHooks(context.Background(), s); err != nil {
 		t.Fatal(err)

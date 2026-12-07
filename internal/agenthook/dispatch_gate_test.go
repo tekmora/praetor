@@ -128,9 +128,13 @@ func TestDispatchGateClients(t *testing.T) {
 func TestNativeHooks(t *testing.T) {
 	claudeFile, _ := NativeHookFile("claude")
 	hooks := NativeHooks("claude", claudeFile, EventPreTool)
-	if len(hooks) != 1 || hooks[0].Event != "PreToolUse" || hooks[0].Command != "praetorctl hook claude pre-tool" || hooks[0].Timeout != 15 ||
-		!hooks[0].ExactLiteral {
-		t.Fatalf("claude pre-tool handlers = %+v", hooks)
+	if len(hooks) != 2 || hooks[0].Matcher != "^Bash$" || hooks[1].Matcher != "^AskUserQuestion$" {
+		t.Fatalf("claude pre-tool handlers = %+v, want the command row and the question-tool row", hooks)
+	}
+	for _, hook := range hooks {
+		if hook.Event != "PreToolUse" || hook.Command != "praetorctl hook claude pre-tool" || hook.Timeout != 15 || !hook.ExactLiteral {
+			t.Fatalf("claude pre-tool handler = %+v", hook)
+		}
 	}
 	codexFile, _ := NativeHookFile("codex")
 	if hooks := NativeHooks("codex", codexFile, EventPreEdit); len(hooks) != 0 {

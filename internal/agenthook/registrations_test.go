@@ -16,13 +16,16 @@ import (
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
+// TestRegistrationsPerClient pins each client's registration rows in table order: the native
+// command-hook clients carry two pre-tool rows, one for the command tool and one for the
+// structured question tool, and an unknown or miscased client has none.
 func TestRegistrationsPerClient(t *testing.T) {
 	for client, events := range map[string][]Event{
-		"claude": {EventPrompt, EventPreTool, EventPreEdit, EventPostTool, EventStop, EventPreDispatch, EventDispatchReceipt,
+		"claude": {EventPrompt, EventPreTool, EventPreTool, EventPreEdit, EventPostTool, EventStop, EventPreDispatch, EventDispatchReceipt,
 			EventDispatchAbort, EventDispatchAbort, EventPreHandback, EventHandbackReceipt, EventHandbackAbort,
 			EventHandbackAbort, EventPostReturn, EventSubagentStart},
-		"codex":    {EventPrompt, EventPreTool, EventPostTool, EventStop, EventPreDispatch, EventPostReturn}, // no pre-edit row: measured fact, section 1
-		"gemini":   {EventPrompt, EventPreTool, EventPreEdit, EventPostTool, EventStop, EventPreDispatch},
+		"codex":    {EventPrompt, EventPreTool, EventPreTool, EventPostTool, EventStop, EventPreDispatch, EventPostReturn}, // no pre-edit row: measured fact, section 1
+		"gemini":   {EventPrompt, EventPreTool, EventPreTool, EventPreEdit, EventPostTool, EventStop, EventPreDispatch},
 		"lefthook": {EventPreTool, EventEnvironment}, // checkpoint rows land in H4
 		"agy":      {EventPrompt, EventPreTool, EventPreDispatch, EventStop},
 		"opencode": {EventPrompt, EventPostTool},
@@ -61,13 +64,14 @@ func TestNativePreToolRowSelectsTheCommandTool(t *testing.T) {
 			continue
 		}
 		dialect, _ := DialectFor(row.Client)
-		if len(dialect.commandTools) != 1 || row.Matcher != "^"+dialect.commandTools[0]+"$" {
-			t.Errorf("%s pre-tool matcher %q, command tools %v", row.Client, row.Matcher, dialect.commandTools)
+		question := "^" + questionTools[row.Client] + "$"
+		if len(dialect.commandTools) != 1 || row.Matcher != "^"+dialect.commandTools[0]+"$" && row.Matcher != question {
+			t.Errorf("%s pre-tool matcher %q, command tools %v, question row %q", row.Client, row.Matcher, dialect.commandTools, question)
 		}
 		checked++
 	}
-	if checked != 3 {
-		t.Fatalf("checked %d pre-tool rows, want three command-hook files", checked)
+	if checked != 6 {
+		t.Fatalf("checked %d pre-tool rows, want a command row and a question-tool row for each of three command-hook files", checked)
 	}
 }
 

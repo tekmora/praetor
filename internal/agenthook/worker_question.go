@@ -1,9 +1,12 @@
 package agenthook
 
 import (
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/cordanaLLM/praetor/internal/caveman"
 )
 
 const (
@@ -18,10 +21,12 @@ const (
 	maxAskHintScanBytes = 4096
 )
 
-// sessionRole holds the session role and cleaned ask-channel hint read once per hook invocation.
+// sessionRole holds the session role and cleaned ask-channel hint read once per hook invocation;
+// hintNote says why a set hint was not used, so the fallback channel is never silent.
 type sessionRole struct {
-	worker  bool
-	askHint string
+	worker   bool
+	askHint  string
+	hintNote string
 }
 
 // readSessionRole reads SessionRoleEnv and SessionAskHintEnv at most once from getenv.
@@ -29,10 +34,18 @@ func readSessionRole(getenv func(string) string) sessionRole {
 	if getenv == nil || getenv(SessionRoleEnv) != workerSessionRole {
 		return sessionRole{}
 	}
-	return sessionRole{
-		worker:  true,
-		askHint: cleanAskHint(getenv(SessionAskHintEnv)),
+	raw := getenv(SessionAskHintEnv)
+	role := sessionRole{worker: true}
+	switch {
+	case len(raw) > maxAskHintScanBytes:
+		role.hintNote = SessionAskHintEnv + " over " + strconv.Itoa(maxAskHintScanBytes) + " bytes, not read"
+	case raw != "":
+		role.askHint = cleanAskHint(raw)
+		if role.askHint == "" {
+			role.hintNote = SessionAskHintEnv + " blank after cleaning"
+		}
 	}
+	return role
 }
 
 // askChannel formats the destination phrase for worker questions in caveman register.
@@ -40,26 +53,31 @@ func (r sessionRole) askChannel() string {
 	if r.askHint != "" {
 		return "through " + r.askHint
 	}
+	if r.hintNote != "" {
+		return "through " + defaultAskChannel + " (" + r.hintNote + ")"
+	}
 	return "through " + defaultAskChannel
 }
 
-// isDroppedHintRune reports whether a decoded rune is an invalid UTF-8 byte or control character.
+// isDroppedHintRune reports whether a decoded rune is an invalid UTF-8 byte, a tab, or a rune
+// runtime text must not carry (caveman.IsUnsafeTextRune: controls, U+2028 and U+2029, format
+// controls such as bidi overrides and other default-ignorable runes).
 func isDroppedHintRune(r rune, width int) bool {
-	return r == utf8.RuneError && width == 1 || unicode.IsControl(r)
+	return r == utf8.RuneError && width == 1 || r == '\t' || caveman.IsUnsafeTextRune(r)
 }
 
-// cleanAskHint drops control characters and invalid UTF-8 bytes from raw and caps the result at maxAskHintChars runes.
+// cleanAskHint drops the runes isDroppedHintRune names and any leading white space from raw, so a
+// blank prefix does not use up the cap, and caps the result at maxAskHintChars runes;
+// readSessionRole refuses a hint over maxAskHintScanBytes before it reaches here.
 func cleanAskHint(raw string) string {
-	if len(raw) > maxAskHintScanBytes {
-		raw = raw[:maxAskHintScanBytes]
-	}
+	raw = raw[:min(len(raw), maxAskHintScanBytes)]
 	var out strings.Builder
 	kept := 0
 	limit := len(raw)
 	for i := 0; i < limit && kept < maxAskHintChars; {
 		r, width := utf8.DecodeRuneInString(raw[i:])
 		i += width
-		if isDroppedHintRune(r, width) {
+		if isDroppedHintRune(r, width) || kept == 0 && unicode.IsSpace(r) {
 			continue
 		}
 		out.WriteRune(r)
@@ -70,6 +88,24 @@ func cleanAskHint(raw string) string {
 		return ""
 	}
 	return cleaned
+}
+
+// evaluateWorkerOutsideRoot runs the worker-only checks judge applies where no governed root
+// resolves: the question-tool refusal at pre-tool and the closing-question refusal at stop. A
+// session that is not a worker, and every other event, is Allow, so the governed-root skip stands.
+func evaluateWorkerOutsideRoot(row Registration, canonical Canonical, in Invocation) Verdict {
+	role := readSessionRole(in.Getenv)
+	if !role.worker {
+		return Verdict{Outcome: Allow}
+	}
+	switch row.Event {
+	case EventPreTool:
+		return evaluateWorkerQuestion(row, canonical, role)
+	case EventStop:
+		return evaluateStopQuestionForRole(row, canonical, role)
+	default:
+		return Verdict{Outcome: Allow}
+	}
 }
 
 // evaluateWorkerQuestion denies a worker session's call to the client's structured question tool.

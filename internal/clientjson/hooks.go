@@ -41,7 +41,7 @@ type Hook struct {
 // write; it equals the input when Changed is false.
 type HookPlan struct {
 	Added   []string // the commands this plan registers
-	Present []string // the existing command lines that already serve a hook, one per hook
+	Present []string // the existing command lines that already serve a hook, each line once even when it serves several hooks
 	// Duplicates are the further existing command lines, in file order, that serve a hook
 	// already present. Each is a redundant entry: a copy of the present command line runs again
 	// only on a client that does not merge identical handlers, a different command line runs the
@@ -105,7 +105,9 @@ func planHook(plan *HookPlan, events Object, hook Hook) (Object, error) {
 		return nil, err
 	}
 	if lines := servingHandlers(groups, hook); len(lines) > 0 {
-		plan.Present = append(plan.Present, lines[0])
+		if !slices.Contains(plan.Present, lines[0]) {
+			plan.Present = append(plan.Present, lines[0])
+		}
 		plan.Duplicates = append(plan.Duplicates, lines[1:]...)
 		return events, nil
 	}
