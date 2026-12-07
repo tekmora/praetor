@@ -61,11 +61,12 @@ or in `/tmp/praetor-admit-queue-<uid>` otherwise. Both queue directories require
 admission skips it and uses the private runtime directory. Admission locks and scans
 both usable queue directories together, with one order and one limit of 256 live
 requests. Waiters keep their positions when a lease directory is replaced or a second
-queue directory becomes available. The head takes the lease directory locks only
+queue directory becomes available. A request takes the lease directory locks only
 after its host thresholds pass, while it still holds the queue locks.
 
 Each request records its process ID and kernel start tick, kernel boot ID, entry time,
-deadline, class, host thresholds, builder cap, label and working directory in a private,
+deadline, class, host thresholds, builder cap, label, working directory and optional hashed
+session key in a private,
 atomically published file. A caller waiting for registration returns when `--wait`
 or the five-second registration budget expires, even if a filesystem sync stalls.
 The worker holds the queue locks until the filesystem call returns and tries to remove any
@@ -86,6 +87,17 @@ line shows queue position, the total number of pending requests, and the longest
 classes. When the head's host thresholds pass and its cap is reached, the line includes
 the occupancy, for example
 `admit: local builders 3 of 3 busy; queue position 1/4, oldest wait 3m12s`.
+
+Each pending request and held local lease records a bounded SHA-256 hash of the caller's session
+identifier (`PRAETOR_SESSION_ID` when set, otherwise `CLAUDE_CODE_SESSION_ID` or
+`CLAUDE_CODE_REMOTE_SESSION_ID`; raw values are never written, and unset environments record
+none). A request whose session key already holds at least one live local lease is not admitted
+while an eligible waiter with a different session key, or with no session key, is pending;
+sessions holding no lease remain unaffected and keep completions-first and monotonic
+first-come-first-served order across sessions, while the deferred wait line ends with
+`; session already holds a lease`. Dead lease holders and dead or expired waiters are reaped
+before ranking, and if every eligible pending waiter belongs to a session that already holds a
+lease, the oldest eligible waiter in class order still proceeds so the rule never deadlocks.
 
 A live head that stops polling, including one stopped by `SIGSTOP`, holds every
 later request until it resumes, exits, or its own `--wait` expires. Another waiter removes

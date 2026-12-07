@@ -139,12 +139,13 @@ func matchesLocalHolder(ctx context.Context, root *os.Root, name, identity strin
 	if err != nil || !held {
 		return false, err
 	}
-	recorded, err := util.ReadLimitedIn(root, name, 64)
+	recorded, err := util.ReadLimitedIn(root, name, maxLocalLeaseBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil // Released since the flock check.
 	}
 	if err != nil {
 		return false, err
 	}
-	return string(recorded) == identity, ctx.Err()
+	recordedIdentity, _, ok := parseLocalLease(recorded)
+	return ok && recordedIdentity == identity, ctx.Err()
 }

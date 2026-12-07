@@ -42,18 +42,19 @@ const (
 	queueSuffix     = ".json"
 	maxQueueWaiters = 256
 	maxQueueRecord  = 16 << 10
-	maxQueueTokens  = 31
+	maxQueueTokens  = 33
 )
 
 // pendingLocalWaiter is the on-disk record of an outer local admission.
 type pendingLocalWaiter struct {
-	PID       int                `json:"pid"`
-	Identity  string             `json:"identity"`
-	Created   time.Time          `json:"created"`
-	Class     string             `json:"class"`
-	Label     string             `json:"label"`
-	Directory string             `json:"directory"`
-	Schedule  *localWaitSchedule `json:"schedule,omitempty"`
+	PID         int                `json:"pid"`
+	Identity    string             `json:"identity"`
+	Created     time.Time          `json:"created"`
+	Class       string             `json:"class"`
+	Label       string             `json:"label"`
+	Directory   string             `json:"directory"`
+	SessionHash string             `json:"session_hash,omitempty"`
+	Schedule    *localWaitSchedule `json:"schedule,omitempty"`
 
 	invalidSchedule bool
 }
@@ -165,7 +166,8 @@ func (w Waiter) registerQueueRecord(ctx context.Context, label, dir, class strin
 	ticket := localQueueTicket{
 		name: queuePrefix + strconv.Itoa(pid) + "-" + rand.Text() + queueSuffix,
 		record: pendingLocalWaiter{PID: pid, Identity: identity, Label: cmp.Or(label, "unnamed"),
-			Directory: dir, Class: class, Schedule: &localWaitSchedule{BootID: bootID, Limit: limit, Policy: w.Policy}},
+			Directory: dir, Class: class, SessionHash: currentSessionKey(),
+			Schedule: &localWaitSchedule{BootID: bootID, Limit: limit, Policy: w.Policy}},
 	}
 	err = withLockedLocalQueue(ctx, func(roots []*os.Root) error {
 		return ticket.registerLocked(ctx, roots, deadline)
@@ -501,10 +503,15 @@ func (owner localWaitOwner) validIdentity(name string) bool {
 		strings.HasPrefix(name, queuePrefix+pid+"-")
 }
 
-// validDetails checks the display fields and the queue class.
+// validDetails checks the display fields, session key hash and queue class.
 func (record pendingLocalWaiter) validDetails() bool {
 	return !record.Created.IsZero() && record.Label != "" && filepath.IsAbs(record.Directory) &&
-		(record.Class == queuePlain || record.Class == queueCompletion)
+		(record.Class == queuePlain || record.Class == queueCompletion) && validSessionKey(record.SessionHash)
+}
+
+// holdsSessionLease reports whether a waiter carries a session key that already holds a local lease.
+func (record pendingLocalWaiter) holdsSessionLease(heldSessions map[string]bool) bool {
+	return record.SessionHash != "" && heldSessions[record.SessionHash]
 }
 
 // validAt checks the registration tick, expiry and cap before a same-boot schedule can enter the order.
@@ -513,31 +520,61 @@ func (schedule *localWaitSchedule) validAt(now time.Duration) bool {
 		schedule.Until > schedule.Order && CheckLocalBuilderLimit(schedule.Limit) == nil
 }
 
+// queueRank summarizes a waiter's 1-based position, earliest entry time, skipped count and fair-share deferral.
+type queueRank struct {
+	position int
+	earliest time.Time
+	invalid  int
+	yielded  bool
+}
+
 // localQueuePosition ranks scheduled waiters and describes schedules skipped from the order.
-func localQueuePosition(queue map[string]pendingLocalWaiter, name string) (position int, oldest time.Duration, skipped string, err error) {
+func localQueuePosition(queue map[string]pendingLocalWaiter, name string, heldSessions map[string]bool) (position int, oldest time.Duration, skipped string, yielded bool, err error) {
 	current, ok := queue[name]
 	if !ok || current.Schedule == nil {
-		return 0, 0, "", fmt.Errorf("local admission queue: own record %s disappeared or has no valid schedule", name)
+		return 0, 0, "", false, fmt.Errorf("local admission queue: own record %s disappeared or has no valid schedule", name)
 	}
-	position = 1
-	earliest := current.Created
-	invalid := 0
+	rank := rankQueuePeers(queue, current, name, heldSessions)
+	if rank.invalid > 0 {
+		skipped = fmt.Sprintf("; invalid schedules skipped (%d)", rank.invalid)
+	}
+	return rank.position, max(0, time.Since(rank.earliest)).Truncate(time.Second), skipped, rank.yielded, nil
+}
+
+// rankQueuePeers compares current against every live entry in queue under heldSessions.
+func rankQueuePeers(queue map[string]pendingLocalWaiter, current pendingLocalWaiter, name string, heldSessions map[string]bool) queueRank {
+	rank := queueRank{position: 1, earliest: current.Created}
+	currentHeld := current.holdsSessionLease(heldSessions)
 	for peerName, peer := range queue {
 		if peer.invalidSchedule {
-			invalid++
+			rank.invalid++
 			continue
 		}
-		if peer.Schedule != nil && compareLocalWaiters(peer, peerName, current, name) < 0 {
-			position++
+		if peer.Created.Before(rank.earliest) {
+			rank.earliest = peer.Created
 		}
-		if peer.Created.Before(earliest) {
-			earliest = peer.Created
+		if peer.Schedule == nil {
+			continue
+		}
+		rank.yielded = rank.yielded || (currentHeld && !peer.holdsSessionLease(heldSessions))
+		if compareScheduledWaiters(peer, peerName, current, name, heldSessions) < 0 {
+			rank.position++
 		}
 	}
-	if invalid > 0 {
-		skipped = fmt.Sprintf("; invalid schedules skipped (%d)", invalid)
+	return rank
+}
+
+// compareScheduledWaiters places sessions holding no lease ahead of sessions holding a lease,
+// then applies compareLocalWaiters within each tier.
+func compareScheduledWaiters(a pendingLocalWaiter, aName string, b pendingLocalWaiter, bName string, heldSessions map[string]bool) int {
+	aHeld, bHeld := a.holdsSessionLease(heldSessions), b.holdsSessionLease(heldSessions)
+	if aHeld != bHeld {
+		if aHeld {
+			return 1
+		}
+		return -1
 	}
-	return position, max(0, time.Since(earliest)).Truncate(time.Second), skipped, nil
+	return compareLocalWaiters(a, aName, b, bName)
 }
 
 // compareLocalWaiters orders scheduled completions first, then by registration order, PID and filename.

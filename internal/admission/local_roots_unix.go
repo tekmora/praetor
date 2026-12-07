@@ -310,6 +310,25 @@ func lockLeaseRoots(ctx context.Context, roots []*os.Root) (func() error, error)
 	return unlockAll, nil
 }
 
+// leaseSnapshot summarizes live peer leases and held session keys across local lease roots.
+type leaseSnapshot struct {
+	count    int
+	sessions map[string]bool
+}
+
+// scanLocalLeaseRoots tallies live local leases and their session keys across every locked root.
+func scanLocalLeaseRoots(ctx context.Context, roots []*os.Root) (leaseSnapshot, error) {
+	snapshot := leaseSnapshot{sessions: make(map[string]bool)}
+	for _, root := range roots {
+		count, err := scanExecutorLeases(ctx, localExecutor, "", root, snapshot.sessions)
+		if err != nil {
+			return leaseSnapshot{}, err
+		}
+		snapshot.count += count
+	}
+	return snapshot, nil
+}
+
 // countLeaseRoots sums live leases across every root of one executor's accounting.
 func countLeaseRoots(ctx context.Context, name, ownName string, roots []*os.Root) (int, error) {
 	total := 0

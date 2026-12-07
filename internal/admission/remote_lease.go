@@ -69,12 +69,16 @@ func reserveCappedLease(ctx context.Context, name string, roots []*os.Root, limi
 	if err != nil || count >= limit {
 		return count, nil, err
 	}
-	return reserveCountedLease(ctx, name, roots[0], count)
+	sessionKey := ""
+	if name == localExecutor {
+		sessionKey = currentSessionKey()
+	}
+	return reserveCountedLease(ctx, name, roots[0], count, sessionKey)
 }
 
 // reserveCountedLease publishes a lease after the caller has checked its count under the root locks.
-func reserveCountedLease(ctx context.Context, name string, root *os.Root, count int) (int, func() error, error) {
-	_, release, err := createExecutorLease(ctx, name, root)
+func reserveCountedLease(ctx context.Context, name string, root *os.Root, count int, sessionKey string) (int, func() error, error) {
+	_, release, err := createExecutorLease(ctx, name, root, sessionKey)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -101,7 +105,7 @@ func admitUncappedLease(ctx context.Context, name string) (concurrent int, relea
 	if len(roots) == 0 {
 		return 0, nil, fmt.Errorf("executor %s: no lease directory", name)
 	}
-	ownName, release, err := createExecutorLease(ctx, name, roots[0])
+	ownName, release, err := createExecutorLease(ctx, name, roots[0], "")
 	if err != nil {
 		return 0, nil, err
 	}
@@ -216,7 +220,7 @@ func ensurePrivateRuntimeDir(dir string, uid int) error {
 }
 
 // createExecutorLease generates and locks a unique lease file, returning its name and a release function.
-func createExecutorLease(ctx context.Context, name string, root *os.Root) (string, func() error, error) {
+func createExecutorLease(ctx context.Context, name string, root *os.Root, sessionKey string) (string, func() error, error) {
 	var token [8]byte
 	if _, err := rand.Read(token[:]); err != nil {
 		return "", nil, fmt.Errorf("executor %s: lease token: %w", name, err)
@@ -231,7 +235,7 @@ func createExecutorLease(ctx context.Context, name string, root *os.Root) (strin
 		return "", nil, fmt.Errorf("executor %s: lease %s already held", name, ownName)
 	}
 	ownPath := filepath.Join(root.Name(), ownName)
-	if err := publishExecutorLease(ctx, name, root, tmpName, ownName); err != nil {
+	if err := publishExecutorLease(ctx, name, root, tmpName, ownName, sessionKey); err != nil {
 		return "", nil, errors.Join(fmt.Errorf("executor %s: lease directory: %w", name, err), root.Remove(tmpName), unlock())
 	}
 	var once sync.Once
@@ -249,15 +253,16 @@ func createExecutorLease(ctx context.Context, name string, root *os.Root) (strin
 	return ownName, release, nil
 }
 
-// publishExecutorLease records the local holder's Linux process start tick under its
-// exclusive lock before renaming the file into view. Remote leases need only the flock.
-func publishExecutorLease(ctx context.Context, name string, root *os.Root, tmpName, ownName string) error {
+// publishExecutorLease records the local holder's Linux process start tick and optional session key
+// under its exclusive lock before renaming the file into view. Remote leases need only the flock.
+func publishExecutorLease(ctx context.Context, name string, root *os.Root, tmpName, ownName, sessionKey string) error {
 	if name == localExecutor {
 		identity, err := localProcessIdentity(ctx, os.Getpid())
 		if err != nil {
 			return err
 		}
-		if err := root.WriteFile(tmpName, []byte(identity), 0o600); err != nil {
+		content := formatLocalLease(identity, sessionKey)
+		if err := root.WriteFile(tmpName, []byte(content), 0o600); err != nil {
 			return err
 		}
 	}
@@ -269,21 +274,48 @@ const maxExecutorLeaseDirEntries = 1024
 // countExecutorLeases tallies the active advisory file locks currently held for the specified
 // executor, refusing admission when lock files exceed maxExecutorLeaseFiles.
 func countExecutorLeases(ctx context.Context, name, ownName string, root *os.Root) (int, error) {
+	return scanExecutorLeases(ctx, name, ownName, root, nil)
+}
+
+// scanExecutorLeases counts live peer leases in root and records local session keys when sessions is non-nil.
+func scanExecutorLeases(ctx context.Context, name, ownName string, root *os.Root, sessions map[string]bool) (int, error) {
 	peers, err := peerExecutorLeaseNames(ctx, name, ownName, root)
 	if err != nil {
 		return 0, err
 	}
+	readKey := sessions != nil && name == localExecutor
 	concurrent := 0
 	for i := 0; i < len(peers) && i < maxExecutorLeaseFiles; i++ {
-		held, err := probeExecutorLease(ctx, name, root, peers[i])
+		held, key, err := inspectPeerLease(ctx, name, root, peers[i], readKey)
 		if err != nil {
 			return 0, err
 		}
-		if held {
-			concurrent++
+		if !held {
+			continue
+		}
+		concurrent++
+		if key != "" {
+			sessions[key] = true
 		}
 	}
 	return concurrent, nil
+}
+
+// inspectPeerLease probes one peer lock file and optionally reads its local session key.
+func inspectPeerLease(ctx context.Context, name string, root *os.Root, entryName string, readKey bool) (bool, string, error) {
+	held, err := probeExecutorLease(ctx, name, root, entryName)
+	if err != nil || !held || !readKey {
+		return held, "", err
+	}
+	recorded, err := util.ReadLimitedIn(root, entryName, maxLocalLeaseBytes)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, "", nil // Released since the flock check.
+	}
+	if err != nil {
+		return false, "", fmt.Errorf("executor %s: %w", name, err)
+	}
+	_, sessionKey, _ := parseLocalLease(recorded)
+	return true, sessionKey, ctx.Err()
 }
 
 // peerExecutorLeaseNames lists peer .lock filenames in root and refuses when total .lock files exceed maxExecutorLeaseFiles.
