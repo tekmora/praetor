@@ -282,8 +282,15 @@ func (c *admissionCheck) judgeInDir(ctx context.Context, workDir, command string
 		return Verdict{Outcome: Deny, Reason: refusal("HISS", fmt.Sprintf("heavy-step check: over %d simple commands; split command", admissionMaxSegments))}
 	}
 	var notice string
+	masks, next := commandWordMasks(command), 0
 	for index := 0; index < len(segments) && index < admissionMaxSegments; index++ {
-		reason, segNotice := c.segment(ctx, workDir, command, strings.Fields(segments[index]))
+		words := strings.Fields(segments[index])
+		var masked []bool
+		if len(words) > 0 {
+			masked = segmentWordMask(masks, next, len(words))
+			next++
+		}
+		reason, segNotice := c.segment(ctx, workDir, words, masked)
 		notice = appendLaneNotice(notice, segNotice)
 		if reason != "" {
 			return Verdict{Outcome: Deny, Reason: reason, Notice: notice}
@@ -293,9 +300,10 @@ func (c *admissionCheck) judgeInDir(ctx context.Context, workDir, command string
 }
 
 // segment reports whether one simple command is a heavy step, looking through the wrappers
-// before it, or a privilege escalator, and returns the refusal and any non-blocking notice. raw
-// is the whole command as written, which pythonTestShape reads a masked module word against.
-func (c *admissionCheck) segment(ctx context.Context, workDir, raw string, words []string) (string, string) {
+// before it, or a privilege escalator, and returns the refusal and any non-blocking notice.
+// masked[i] reports whether the shell reader changed words[i] (segmentWordMask), which
+// pythonTestShape reads for the module word.
+func (c *admissionCheck) segment(ctx context.Context, workDir string, words []string, masked []bool) (string, string) {
 	words = words[:min(len(words), admissionMaxWords)]
 	i := skipPrelude(words)
 	step := pushJudgement{
@@ -314,7 +322,7 @@ func (c *admissionCheck) segment(ctx context.Context, workDir, raw string, words
 			step.admitted, i = true, nextStep
 			continue
 		}
-		if shape, ok := c.shape(name, words[i+1:], raw); ok {
+		if shape, ok := c.shape(name, words[i+1:], masked[min(i+1, len(masked)):]); ok {
 			step.name, step.shape, step.args = name, shape, words[i+1:]
 			return c.judgeStep(ctx, &step), step.notice
 		}
@@ -1150,9 +1158,10 @@ func allDigits(text string) bool {
 }
 
 // shape returns the matched part of the first shape the command matches; a Python test run
-// is read by pythonTestShape over every argument word.
-func (c *admissionCheck) shape(name string, args []string, raw string) (string, bool) {
-	if shape, ok := pythonTestShape(name, args, raw); ok {
+// is read by pythonTestShape over every argument word, with masked giving each word's
+// masking evidence.
+func (c *admissionCheck) shape(name string, args []string, masked []bool) (string, bool) {
+	if shape, ok := pythonTestShape(name, args, masked); ok {
 		return shape, true
 	}
 	text := strings.Join(append([]string{name}, args[:min(len(args), admissionShapeWords)]...), " ")
@@ -1171,9 +1180,9 @@ func (c *admissionCheck) shape(name string, args []string, raw string) (string, 
 // word, and -m with the module attached (-mpytest, -Im pytest) or next. -c, a script path,
 // "-" and "--" end the options without a module. Every argument word is read, up to
 // admissionMaxWords, not only the first admissionShapeWords. A module word the shell reader
-// masked (quoted, escaped or expanded, so it does not stand as written in raw) cannot be read
-// and counts as a test runner: the check fails closed.
-func pythonTestShape(name string, args []string, raw string) (string, bool) {
+// masked (quoted, escaped or expanded: masked[i], or no evidence for it) cannot be read and
+// counts as a test runner: the check fails closed.
+func pythonTestShape(name string, args []string, masked []bool) (string, bool) {
 	if !pythonInterpreter.MatchString(name) {
 		return "", false
 	}
@@ -1184,7 +1193,8 @@ func pythonTestShape(name string, args []string, raw string) (string, bool) {
 		}
 		if found {
 			shape := strings.Join(append([]string{name}, args[:next+1]...), " ")
-			return shape, module != "" && pythonModuleRunsTests(module, raw)
+			unread := next >= len(masked) || masked[next]
+			return shape, module != "" && pythonModuleRunsTests(module, unread)
 		}
 		i = next
 	}
@@ -1237,12 +1247,44 @@ func pythonFlagCluster(args []string, i int) (module string, next int, found, st
 }
 
 // pythonModuleRunsTests reports whether a -m module word runs tests: a test-runner module, or
-// a word the shell reader changed (quotes, escapes, expansions) and so cannot be read.
-func pythonModuleRunsTests(module, raw string) bool {
-	if !pythonPlainModule.MatchString(module) || !strings.Contains(raw, module) {
+// a word the shell reader changed (unread: quotes, escapes, expansions) and so cannot be read.
+func pythonModuleRunsTests(module string, unread bool) bool {
+	if unread || !pythonPlainModule.MatchString(module) {
 		return true
 	}
 	return pythonTestModule.MatchString(module)
+}
+
+// commandWordMasks reads command with the shell reader that keeps each word's source text
+// (hiss.ShellCodeCommands) and returns, per simple command in order, whether each word was
+// changed by masking: its code differs from its text (quotes, escapes) or it holds an
+// expansion. nil when the reader refuses the command, so no word has evidence.
+func commandWordMasks(command string) [][]bool {
+	commands, ok := hiss.ShellCodeCommands(command, admissionMaxLines, nil)
+	if !ok {
+		return nil
+	}
+	masks := make([][]bool, 0, len(commands))
+	for i := 0; i < len(commands) && i < admissionMaxSegments; i++ {
+		words := append(append([]hiss.ShellCodeWord{}, commands[i].Prefix...), commands[i].Words...)
+		mask := make([]bool, 0, len(words))
+		for j := 0; j < len(words) && j < admissionMaxWords; j++ {
+			mask = append(mask, words[j].Code != words[j].Text || strings.ContainsAny(words[j].Text, "$`"))
+		}
+		masks = append(masks, mask)
+	}
+	return masks
+}
+
+// segmentWordMask returns the masking evidence of the index-th nonempty segment when the
+// reader's index-th command has the same number of words, and nil otherwise: a segment the two
+// readers split differently has no word-local evidence, and pythonTestShape then treats its
+// module word as masked.
+func segmentWordMask(masks [][]bool, index, words int) []bool {
+	if index >= len(masks) || len(masks[index]) != words {
+		return nil
+	}
+	return masks[index]
 }
 
 // skipPrelude returns the index of the first word that is neither a variable assignment nor a

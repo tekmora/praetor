@@ -304,6 +304,9 @@ func TestAdmission_PythonModuleMaskedWordsRefused(t *testing.T) {
 		`python3 -m "json.tool"`,
 		`python3 -W "error" -m pytest`,
 		`python3 -X "dev" -m unittest`,
+		`python3 -m unit\test discover # unit_est`,
+		`python3 -m pyt\est; echo pyt_st`,
+		`echo unit_est && python3 -m unit\test`,
 	} {
 		requireDeniedContaining(t, command, policy.Command(command), "heavy step needs host admission: python3")
 	}
@@ -329,6 +332,9 @@ func TestAdmission_PythonModuleOptionsLightBoundary(t *testing.T) {
 		"python3 -m pytest_cov.__main__",
 		"python3 -m pytest.__main__.x",
 		"python3" + strings.Repeat(" -B", 40) + " -m json.tool",
+		`echo 'a b' "c" && python3 -m json.tool # "pytest"`,
+		`FOO="x y" python3 -m json.tool`,
+		"python3 -m json.tool; echo $HOME",
 	} {
 		if v := policy.Command(command); v.Outcome != Allow {
 			t.Errorf("%q refused: %s", command, v.Reason)
