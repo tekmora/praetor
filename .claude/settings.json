@@ -48,6 +48,16 @@
             "timeout": 15
           }
         ]
+      },
+      {
+        "matcher": "^AskUserQuestion$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B \"${CLAUDE_PROJECT_DIR}/.config/agent/hooks/praetor_hook.py\" claude pre-tool",
+            "timeout": 15
+          }
+        ]
       }
     ],
     "PostToolUse": [

@@ -1685,10 +1685,15 @@ for `gemini`; `internal/agenthook/worker_question.go`, `internal/agenthook/evalu
 [BLOCKED BY HISS] worker session (PRAETOR_SESSION_ROLE=worker): structured question tool <tool> refused; send questions through <channel>
 ```
 
-`<channel>` comes from `PRAETOR_SESSION_ASK_HINT` with Unicode control characters and invalid
-UTF-8 bytes dropped and the remaining text capped at 200 characters (runes). When
-`PRAETOR_SESSION_ASK_HINT` is unset, empty, or blank after cleaning, `<channel>` defaults to
-`controller's ask channel`. At `stop`, `evaluateStopQuestionForRole`
+`<channel>` comes from `PRAETOR_SESSION_ASK_HINT` with leading white space, tabs, invalid
+UTF-8 bytes and every rune `caveman.IsUnsafeTextRune` names dropped (control characters,
+U+2028 and U+2029, bidi and other format controls, default-ignorable runes and variation
+selectors; `internal/caveman/check.go`), and the remaining text capped at 200 characters
+(runes). When `PRAETOR_SESSION_ASK_HINT` is unset or empty, `<channel>` is
+`controller's ask channel`. A set hint that is not used says why: over 4096 bytes it is not
+read (`controller's ask channel (PRAETOR_SESSION_ASK_HINT over 4096 bytes, not read)`), and
+blank after cleaning it reads
+`controller's ask channel (PRAETOR_SESSION_ASK_HINT blank after cleaning)`. At `stop`, `evaluateStopQuestionForRole`
 (`internal/agenthook/stop_question.go`) uses the same channel phrase instead of steering the
 worker toward the structured question tool:
 
@@ -1700,14 +1705,26 @@ Both diagnostics stay in internal Caveman register. `readSessionRole` reads
 `PRAETOR_SESSION_ROLE` and `PRAETOR_SESSION_ASK_HINT` at most once per hook invocation through
 `Invocation.Getenv`. An unset role, `controller`, or any other value leaves both `pre-tool`
 and `stop` unchanged, and a worker calling any other tool still passes to normal command
-policy. Built-in `pre-tool` rows in `internal/agenthook/registrations.go` select each client's
-command tool, so `pre-tool` enforces the refusal where a session or adopter registration
-also routes the question tool (or all tools) to `praetorctl hook <client> pre-tool`. Tests:
+policy. Each command-hook client has two built-in `pre-tool` rows in
+`internal/agenthook/registrations.go`: one selects its command tool, the other its question
+tool (`^AskUserQuestion$`, `^request_user_input$`, `^ask_user$`), so adoption registers the
+question tool with the same `praetorctl hook <client> pre-tool` call, and this repository's
+`.claude/settings.json`, `.codex/hooks.json` and `.gemini/settings.json` route it through
+`praetor_hook.py`. Claude Code fires `PreToolUse` for `AskUserQuestion`
+([hooks reference](https://code.claude.com/docs/en/hooks)); Codex builds a `PreToolUse`
+payload for every function tool (`codex-rs/core/src/tools/registry.rs`,
+`pre_tool_use_payload`); Gemini CLI's `BeforeTool` matches every tool name. Both refusals
+also apply outside a governed repository: `judge` runs them before the governed-root skip
+(`evaluateWorkerOutsideRoot`), and every other check keeps that skip. Tests:
 `TestRunWorkerQuestionGoldensPerClient`, `TestWorkerQuestion_Positive_AllowedRolesAndOtherTools`,
 `TestWorkerQuestion_Negative_CommandPolicyStillRunsForWorker`,
 `TestWorkerQuestion_Boundary_HintBoundsAndCleaning`,
 `TestWorkerQuestion_Boundary_EnvironmentReadOncePerInvocation` and
-`TestRunStopWorkerQuestionSteersToAskChannelPerClient` in
+`TestRunStopWorkerQuestionSteersToAskChannelPerClient`,
+`TestWorkerQuestion_Boundary_OverLimitHintIsStated`,
+`TestWorkerQuestion_Negative_UnsafeUnicodeDropped`,
+`TestWorkerQuestion_Positive_RefusedOutsideGovernedRoots` and
+`TestWorkerQuestion_Positive_QuestionToolHasPreToolRow` in
 `internal/agenthook/worker_question_test.go`. Order:
 `engine-worker-tab-question-refuse-20261125`.
 

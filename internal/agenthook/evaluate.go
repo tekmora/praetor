@@ -82,10 +82,18 @@ func evaluate(ctx context.Context, dialect Dialect, row Registration, in Invocat
 	return canonical, verdict
 }
 
-// judge resolves the governed root, checks the environment and dispatches the event.
+// judge resolves the governed root, checks the environment and dispatches the event. A worker
+// session's question-tool call and closing prose question are refused even where no governed
+// repository applies, since the refusal concerns the session role, not the repository.
 func judge(ctx context.Context, row Registration, canonical Canonical, in Invocation) Verdict {
 	root, verdict, ok := resolveGovernedRoot(ctx, row, canonical, in)
 	if !ok {
+		if verdict.Outcome == Deny {
+			return verdict
+		}
+		if worker := evaluateWorkerOutsideRoot(row, canonical, in); worker.Outcome == Deny {
+			return worker
+		}
 		return verdict
 	}
 	if verdict := Environment(in.Getenv); verdict.Outcome != Allow {

@@ -9,7 +9,8 @@ import (
 	"github.com/cordanaLLM/praetor/internal/caveman"
 )
 
-var questionToolClients = []string{"claude", "codex", "gemini"}
+// questionToolClients is a fixed-length array, so every loop over it has a compile-time bound (HISS-02).
+var questionToolClients = [...]string{"claude", "codex", "gemini"}
 
 // roleEnv returns an Invocation.Getenv closure backed by vars.
 func roleEnv(vars map[string]string) func(string) string {
@@ -65,14 +66,14 @@ func TestWorkerQuestion_Positive_AllowedRolesAndOtherTools(t *testing.T) {
 	root := repository(t, true)
 	for _, client := range questionToolClients {
 		tool := questionTools[client]
-		for _, role := range []string{"", "controller", "reviewer", "WORKER"} {
+		for _, role := range [...]string{"", "controller", "reviewer", "WORKER"} {
 			got := runPreToolTool(t, client, root, tool, roleEnv(map[string]string{SessionRoleEnv: role}))
 			if got.ExitCode != 0 || len(got.Stdout) != 0 || len(got.Stderr) != 0 {
 				t.Errorf("%s role=%q: got %s, want allow", client, role, got)
 			}
 		}
 		workerEnv := roleEnv(map[string]string{SessionRoleEnv: "worker"})
-		for _, otherTool := range []string{"Read", "read_file", tool + "_extra", strings.ToUpper(tool)} {
+		for _, otherTool := range [...]string{"Read", "read_file", tool + "_extra", strings.ToUpper(tool)} {
 			if got := runPreToolTool(t, client, root, otherTool, workerEnv); got.ExitCode != 0 {
 				t.Errorf("%s worker tool=%q: got %s, want allow", client, otherTool, got)
 			}
@@ -113,8 +114,8 @@ func TestWorkerQuestion_Boundary_HintBoundsAndCleaning(t *testing.T) {
 		assertWorkerPreToolGolden(t, client, root, over200, "through "+strings.Repeat("b", 200))
 		assertWorkerPreToolGolden(t, client, root, utf8Over200, "through "+wantUTF8)
 		assertWorkerPreToolGolden(t, client, root, "ask\x00-\x1bchannel\n\r\t\x7f1", "through ask-channel1")
-		assertWorkerPreToolGolden(t, client, root, "\x00\n\r\t", "through controller's ask channel")
-		assertWorkerPreToolGolden(t, client, root, "   ", "through controller's ask channel")
+		assertWorkerPreToolGolden(t, client, root, "\x00\n\r\t", blankHintChannel)
+		assertWorkerPreToolGolden(t, client, root, "   ", blankHintChannel)
 	}
 }
 
@@ -197,6 +198,88 @@ func TestRunStopWorkerQuestionSteersToAskChannelPerClient(t *testing.T) {
 		repeated.Policy = policy(t)
 		if got := Run(context.Background(), repeated); got.ExitCode != 0 || !strings.Contains(string(got.Stderr), "stop_hook_active") {
 			t.Errorf("%s worker repeated stop: %s", client, got)
+		}
+	}
+}
+
+// blankHintChannel and overLimitHintChannel are the stated fallbacks for a set hint that is not
+// used, so the refusal never falls back to the controller channel silently (review of PR 2104).
+const (
+	blankHintChannel     = "through controller's ask channel (PRAETOR_SESSION_ASK_HINT blank after cleaning)"
+	overLimitHintChannel = "through controller's ask channel (PRAETOR_SESSION_ASK_HINT over 4096 bytes, not read)"
+)
+
+// TestWorkerQuestion_Boundary_OverLimitHintIsStated verifies that a hint over maxAskHintScanBytes
+// is not read and the refusal says so, also when its destination sits after a long blank prefix,
+// while a hint of exactly the bound is still read (review of PR 2104).
+func TestWorkerQuestion_Boundary_OverLimitHintIsStated(t *testing.T) {
+	root := repository(t, true)
+	padded := strings.Repeat(" ", maxAskHintScanBytes) + "ask-bus"
+	spacesAtBound := strings.Repeat(" ", maxAskHintScanBytes-len("ask-bus")) + "ask-bus"
+	controlsAtBound := strings.Repeat("\x00", maxAskHintScanBytes-len("ask-bus")) + "ask-bus"
+	for _, client := range questionToolClients {
+		assertWorkerPreToolGolden(t, client, root, padded, overLimitHintChannel)
+		assertWorkerPreToolGolden(t, client, root, strings.Repeat("x", maxAskHintScanBytes+1), overLimitHintChannel)
+		assertWorkerPreToolGolden(t, client, root, spacesAtBound, "through ask-bus")
+		assertWorkerPreToolGolden(t, client, root, controlsAtBound, "through ask-bus")
+	}
+}
+
+// TestWorkerQuestion_Negative_UnsafeUnicodeDropped verifies that line and paragraph separators,
+// bidi and other format controls, and variation selectors are dropped from the hint, and that a
+// hint of only such runes is stated as blank (review of PR 2104).
+func TestWorkerQuestion_Negative_UnsafeUnicodeDropped(t *testing.T) {
+	root := repository(t, true)
+	for _, client := range questionToolClients {
+		assertWorkerPreToolGolden(t, client, root, "ask\u2028bus\u2029-\u202equeue\u200b\u2066main\ufe0f\u00ad", "through askbus-queuemain")
+		assertWorkerPreToolGolden(t, client, root, "\u2028\u202e\u200b", blankHintChannel)
+		assertWorkerPreToolGolden(t, client, root, "ask é bus", "through ask é bus")
+	}
+}
+
+// TestWorkerQuestion_Positive_RefusedOutsideGovernedRoots verifies that a worker's question-tool
+// call and closing prose question are refused in a repository without a manifest, where the
+// governed-root skip used to return before any worker check, and that a non-worker session there
+// keeps the skip (review of PR 2104).
+func TestWorkerQuestion_Positive_RefusedOutsideGovernedRoots(t *testing.T) {
+	root := repository(t, false)
+	worker := roleEnv(map[string]string{SessionRoleEnv: "worker"})
+	controller := roleEnv(map[string]string{SessionRoleEnv: "controller"})
+	for _, client := range questionToolClients {
+		tool := questionTools[client]
+		got := runPreToolTool(t, client, root, tool, worker)
+		if got.ExitCode != denyExit(client) || !strings.Contains(string(got.Stderr), "structured question tool "+tool+" refused") {
+			t.Errorf("%s worker question tool outside a governed root: %s", client, got)
+		}
+		if other := runPreToolTool(t, client, root, tool, controller); other.ExitCode != 0 {
+			t.Errorf("%s controller question tool outside a governed root: %s", client, other)
+		}
+		stop := Run(context.Background(), stopInvocation(client, root, worker, finalMessagePayload(t, client, "Done.\n\nShould I push?", false)))
+		if stop.ExitCode != 2 || !strings.Contains(string(stop.Stderr), "final message asks operator in prose") {
+			t.Errorf("%s worker stop question outside a governed root: %s", client, stop)
+		}
+		if clean := Run(context.Background(), stopInvocation(client, root, worker, finalMessagePayload(t, client, "Done.", false))); clean.ExitCode != 0 {
+			t.Errorf("%s worker clean stop outside a governed root: %s", client, clean)
+		}
+	}
+}
+
+// TestWorkerQuestion_Positive_QuestionToolHasPreToolRow verifies that each command-hook client
+// registers a pre-tool row selecting exactly its structured question tool, so the shipped
+// registrations route the tool to evaluateWorkerQuestion (review of PR 2104).
+func TestWorkerQuestion_Positive_QuestionToolHasPreToolRow(t *testing.T) {
+	for _, client := range questionToolClients {
+		file, ok := NativeHookFile(client)
+		if !ok {
+			t.Fatalf("%s has no native hook file", client)
+		}
+		want := "^" + questionTools[client] + "$"
+		found := false
+		for _, hook := range NativeHooks(client, file, EventPreTool) {
+			found = found || hook.Matcher == want
+		}
+		if !found {
+			t.Errorf("%s: no pre-tool row with matcher %q", client, want)
 		}
 	}
 }
