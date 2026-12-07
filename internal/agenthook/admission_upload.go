@@ -23,8 +23,13 @@ var unreadableUpload = regexp.MustCompile(
 	`(?m)\bgit\b[^\n]*\b(push|send-pack)\b|\bgit-(push|send-pack)\b|\balias\.[^\n=]+=[^\n]*\b(push|send-pack)\b|\bgh\b[^\n]*\bapi\b[^\n]*(git/refs\b|graphql\b)`,
 )
 
+// uploadLocation is where a queued shell source runs: its directory, forge host and, for a nested
+// source, the PATH its shell inherits (nil for the command itself, which runs under the hook's
+// own PATH). A nested scan resolves bare names from path, not from the hook's PATH (review of
+// PR 2095).
 type uploadLocation struct {
 	dir, host string
+	path      *uploadPathState
 }
 
 type uploadSource struct {
@@ -41,10 +46,13 @@ type uploadScan struct {
 	gitConfigOpaque     bool
 	writtenAliases      []string
 	writtenExactAliases []string
-	notice              string
-	gitBuiltins         []string
-	files               int
-	enforceHost         bool
+	// launchPath is the PATH the command being judged hands to a shell it launches, set before
+	// a Git shell alias is read, whose source inspectGitShellAlias queues with it.
+	launchPath  uploadPathState
+	notice      string
+	gitBuiltins []string
+	files       int
+	enforceHost bool
 }
 
 // judgeRefUploads shares the shell reader, wrapper rules and push target resolver with admission.
@@ -59,7 +67,7 @@ func (c *admissionCheck) judgeRefUploads(ctx context.Context, dir, command strin
 	}
 	host := os.Getenv("GH_HOST")
 	scan := uploadScan{check: c, enforceHost: enforceHost}
-	scan.pending = []uploadSource{{uploadLocation{dir, host}, command}}
+	scan.pending = []uploadSource{{uploadLocation{dir: dir, host: host}, command}}
 	for i := 0; i < len(scan.pending) && i < maxUploadSources; i++ {
 		scan.gitConfigEnv = scan.sourceGitConfigEnv[i]
 		scan.enqueueGitConfigEnv = scan.gitConfigEnv
@@ -333,6 +341,7 @@ func (s *uploadScan) inspectWords(ctx context.Context, step pushJudgement, words
 		return uploadUnreadable("runtime command position names a Git upload")
 	}
 	if step.name == "git" {
+		s.launchPath = effectiveUploadPath(input)
 		return s.inspectGit(ctx, step, args)
 	}
 	step.shape, step.args = gitDashedUpload(step.name, args)

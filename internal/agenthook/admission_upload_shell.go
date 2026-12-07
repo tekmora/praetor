@@ -37,7 +37,8 @@ var uploadLaunchers = map[string]wrapperSpec{
 
 // inspectShell routes the invoked command to the appropriate nested shell source reader.
 func (s *uploadScan) inspectShell(ctx context.Context, step pushJudgement, words []hiss.ShellCodeWord, input uploadInput) string {
-	location := uploadLocation{step.workDir, step.apiHost}
+	path := effectiveUploadPath(input)
+	location := uploadLocation{dir: step.workDir, host: step.apiHost, path: &path}
 	args := words[1:]
 	switch step.name {
 	case "eval":
@@ -256,14 +257,16 @@ type uploadPathState struct {
 	literal bool
 }
 
-// effectiveUploadPath computes the effective PATH state for input.index, distinguishing unset from empty.
+// effectiveUploadPath computes the effective PATH state for input.index, distinguishing unset from
+// empty. It starts from the PATH the source's shell inherited (uploadLocation.path), or for the
+// command itself from the hook's own PATH.
 func effectiveUploadPath(input uploadInput) uploadPathState {
-	val, set := os.LookupEnv("PATH")
-	state := applyOuterCommandPaths(uploadPathState{value: val, set: set, literal: true}, input)
+	state := inheritedUploadPath(input.source.uploadLocation)
+	state = applyOuterCommandPaths(state, input)
 	statements := input.list.Statements
 	limit := min(input.index, len(statements))
 	for i := 0; i < limit && i < admissionMaxSegments; i++ {
-		state = applyPriorCommandPath(state, statements[i].Command)
+		state = applyPriorStatementPath(state, statements, i)
 	}
 	if input.index >= 0 && input.index < len(statements) {
 		state = applyCurrentCommandPath(state, input.source.uploadLocation, statements[input.index].Command)
@@ -279,10 +282,41 @@ func applyOuterCommandPaths(state uploadPathState, input uploadInput) uploadPath
 	outer := input.parsed.List.Statements
 	for i := 0; i < len(outer) && i < admissionMaxSegments; i++ {
 		if outer[i].Span[1] <= input.list.Span[0] {
-			state = applyPriorCommandPath(state, outer[i].Command)
+			state = applyPriorStatementPath(state, outer, i)
 		}
 	}
 	return state
+}
+
+// inheritedUploadPath is the PATH a source starts from: the state recorded when it was queued, or
+// the hook's own PATH for the command itself.
+func inheritedUploadPath(location uploadLocation) uploadPathState {
+	if location.path != nil {
+		return *location.path
+	}
+	val, set := os.LookupEnv("PATH")
+	return uploadPathState{value: val, set: set, literal: true}
+}
+
+// applyPriorStatementPath applies statement i's PATH changes when the shell must run it in the
+// current shell. Behind an && or || guard, in a pipeline or sent to the background with &, it may
+// not, so the state after it covers both outcomes: one PATH both share, or a non-literal one that
+// makes the lookup refuse (review of PR 2095).
+func applyPriorStatementPath(state uploadPathState, statements []hiss.ShellStatement, i int) uploadPathState {
+	after := applyPriorCommandPath(state, statements[i].Command)
+	if uploadStatementAlwaysRuns(statements, i) || after == state {
+		return after
+	}
+	return uploadPathState{set: true}
+}
+
+// uploadStatementAlwaysRuns reports whether statement i runs in the current shell whatever the
+// statements before it return: no && or || before it and no pipe before or after it, nor & after.
+func uploadStatementAlwaysRuns(statements []hiss.ShellStatement, i int) bool {
+	if slices.Contains([]string{"&&", "||", "|", "|&"}, statements[i].Command.Separator) {
+		return false
+	}
+	return i+1 >= len(statements) || !slices.Contains([]string{"|", "|&", "&"}, statements[i+1].Command.Separator)
 }
 
 // applyPriorCommandPath updates shell PATH state for persistent assignments, export/declare, and unset.
@@ -722,8 +756,9 @@ func uploadReadFailure(name string, err error) string {
 	return uploadUnreadable(fmt.Sprintf("read shell script %q: %v", name, err))
 }
 
-// isNativeExecutable reports whether path starts with native binary magic, contains a NUL byte,
-// or declares a non-shell shebang interpreter in the first block.
+// isNativeExecutable reports whether path starts with the host's native binary magic, is a file
+// bash refuses as binary (a NUL in its first line), or declares a non-shell shebang interpreter
+// in the first block.
 func isNativeExecutable(ctx context.Context, path string) (bool, error) {
 	prefix, err := readPushManifest(ctx, path, readExecutablePrefix)
 	if err != nil {
@@ -912,15 +947,54 @@ func readExecutablePrefix(_ context.Context, path string) ([]byte, error) {
 	return util.ReadFilePrefix(path, executablePrefixBytes)
 }
 
-// isNativeBinaryBlock checks for ELF, Mach-O, or PE magic bytes, or any NUL byte in the read block.
+// isNativeBinaryBlock reports whether a shell starting the file never reads it as a script: the
+// host kernel runs its format (nativeMagicFor), or a POSIX shell refuses it as binary.
 func isNativeBinaryBlock(prefix []byte) bool {
-	if bytes.IndexByte(prefix, 0) >= 0 {
-		return true
+	return nativeMagicFor(prefix, runtime.GOOS) || shellBinarySample(prefix)
+}
+
+// nativeMagicFor reports whether the kernel of goos executes prefix's file format: Mach-O on
+// darwin, PE on windows, ELF elsewhere. Another platform's magic is not native: the kernel
+// answers ENOEXEC and the shell runs the file as a script, so the file is scanned as shell text
+// like any shebangless one (review of PR 2095: Mach-O magic and no NUL before a git push line).
+func nativeMagicFor(prefix []byte, goos string) bool {
+	switch goos {
+	case "darwin", "ios":
+		return hasMachOMagic(prefix)
+	case "windows":
+		return bytes.HasPrefix(prefix, []byte{'M', 'Z'})
+	default:
+		return bytes.HasPrefix(prefix, []byte{0x7f, 'E', 'L', 'F'})
 	}
-	if bytes.HasPrefix(prefix, []byte{0x7f, 'E', 'L', 'F'}) || bytes.HasPrefix(prefix, []byte{'M', 'Z'}) {
-		return true
+}
+
+// shellBinarySampleBytes bounds the first-line NUL check to the shortest sample a shell is known
+// to read; a NUL past it sends the file to the text scan, the side that refuses more.
+const shellBinarySampleBytes = 80
+
+// shellBinarySample reports whether bash refuses the file as binary after the kernel refused it: a
+// NUL byte in its first line (first two lines after "#!") within shellBinarySampleBytes. Measured
+// with bash 5.3.20 on 2026-12-07: a NUL in the first line stops it ("cannot execute binary file"),
+// a NUL on the third line does not, and the lines before it run, so a NUL anywhere in the block no
+// longer makes a file binary here (review of PR 2095).
+func shellBinarySample(prefix []byte) bool {
+	sample := prefix[:min(len(prefix), shellBinarySampleBytes)]
+	lines := 1
+	if bytes.HasPrefix(sample, []byte("#!")) {
+		lines = 2
 	}
-	return hasMachOMagic(prefix)
+	for i := 0; i < len(sample); i++ {
+		switch sample[i] {
+		case '\n':
+			lines--
+			if lines == 0 {
+				return false
+			}
+		case 0:
+			return true
+		}
+	}
+	return false
 }
 
 // hasMachOMagic checks 32-bit, 64-bit, and universal Mach-O headers in both byte orders.

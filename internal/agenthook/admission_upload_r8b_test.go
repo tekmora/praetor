@@ -223,7 +223,7 @@ func TestRefUploadR8BExecutableClassification(t *testing.T) {
 	writeUploadExecutable(t, filepath.Join(f.repo, "large_text"), largeText)
 	assertUploadCases(t, f, []uploadCase{
 		{"elf_fast_path", "./elf_stub", ""},
-		{"macho_fast_path", "./macho_stub", ""},
+		{"macho_fast_path", "./macho_stub", machoStubWant()},
 		{"pe_fast_path", "./pe_stub", ""},
 		{"nul_fast_path", "./nul_stub", ""},
 		{"oversized_elf_fast_path", "./large_elf", ""},
@@ -306,4 +306,14 @@ func shebangDirectCases() []uploadCase {
 		{"shell_operand_ignores_node_shebang", "bash ./env_node", "must be literal and contain no parent component"},
 		{"sourced_ignores_node_shebang", ". ./env_node", "must be literal and contain no parent component"},
 	}
+}
+
+// machoStubWant is the expectation for ./macho_stub: Mach-O magic is native only on darwin; on
+// every other kernel the file falls back to the shell, which runs its git push line, so the scan
+// reads it as text and refuses it like planted_shebangless_push (review of PR 2095).
+func machoStubWant() string {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "ios" {
+		return ""
+	}
+	return "#55 is ready"
 }

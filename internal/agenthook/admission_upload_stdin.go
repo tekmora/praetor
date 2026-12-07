@@ -100,8 +100,14 @@ func (in uploadInput) pipeText() (string, bool) {
 		return "", false
 	}
 	prev, current := in.list.Statements[in.index-1], in.list.Statements[in.index]
-	if prev.Span[1] > current.Span[0] || !literalUploadPipe(in.source.text[prev.Span[1]:current.Span[0]]) {
+	gap := in.source.text[prev.Span[1]:current.Span[0]]
+	if prev.Span[1] > current.Span[0] || !literalUploadPipe(gap) {
 		return "", false
+	}
+	if !strings.Contains(gap, "|&") {
+		if diverted, known := producerStdoutDiverted(prev.Command); diverted {
+			return "", known
+		}
 	}
 	words := uploadWords(prev.Command)
 	if len(words) == 0 || slices.ContainsFunc(words, expandsUploadWord) {
@@ -192,4 +198,32 @@ func (s *uploadScan) inspectEnvSplit(location uploadLocation, args []hiss.ShellC
 	}
 	text := "env " + quoteUploadArguments(values[:start]) + " " + value + " " + quoteUploadArguments(values[end+1:])
 	return s.enqueue(location, text)
+}
+
+// producerStdoutDiverted reports whether a redirection of the pipeline producer sends its standard
+// output away from the pipe, so the shell downstream reads none of it: to a file (>, >>, >|, &>,
+// &>>, also as 1>) or to another descriptor or closed (>&2, >&-, >&file). known is false when the
+// target of a >& diversion is an expansion, which the caller treats as opaque input. A |& pipe
+// carries standard error too, so the caller does not ask (review of PR 2095).
+func producerStdoutDiverted(command hiss.ShellCodeCommand) (diverted, known bool) {
+	words := slices.Concat(command.Prefix, command.Words)
+	for i := 0; i < len(words) && i < admissionMaxWords; i++ {
+		code := strings.TrimPrefix(words[i].Code, "1")
+		switch {
+		case strings.HasPrefix(code, ">&"):
+			target, expansion := strings.TrimPrefix(strings.TrimPrefix(words[i].Value, "1"), ">&"), words[i].Expansion
+			if target == "" && i+1 < len(words) {
+				target, expansion = words[i+1].Value, words[i+1].Expansion
+			}
+			if expansion {
+				return true, false
+			}
+			if target != "1" {
+				return true, true
+			}
+		case strings.HasPrefix(code, ">") || strings.HasPrefix(code, "&>"):
+			return true, true
+		}
+	}
+	return false, true
 }
