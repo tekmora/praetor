@@ -53,7 +53,8 @@ const (
 // builtinHeavyShapes are the heavy steps the engine recognises: builds, test suites, gates and
 // pushes, whose pre-push gate is a full verification. Each is RE2, matched against a command's
 // words joined by one space, from the command's base name on. hooks.admission.commands adds
-// shapes in the same form.
+// shapes in the same form. Python test runs (python -m pytest and the like) are read by
+// pythonTestShape, which follows the interpreter's own option rules instead of a pattern.
 var builtinHeavyShapes = []string{
 	`^(make|gmake|ninja)( |$)`,
 	`^go (build|install|test)( |$)`,
@@ -62,7 +63,6 @@ var builtinHeavyShapes = []string{
 	`^cmake --build( |$)`,
 	`^(npm|pnpm|yarn) (build|test|run build)( |$)`,
 	`^(pytest|tox|nox)( |$)`,
-	`^python(3(\.[0-9]+)?)?( (-[IBuEsSOqbdvx]+|-[XW] ?[^ ]+))* -m (pytest|tox|nox|unittest)( |$)`,
 	`^(praetorctl|standardsctl) gate run( |$)`,
 	gitPushShape,
 	`^(docker|podman|buildah) (build|bud)( |$)`,
@@ -105,9 +105,15 @@ var admissionWrappers = map[string]wrapperSpec{
 var admissionPrelude = []string{"!", "if", "then", "else", "elif", "do", "while", "until"}
 
 var (
-	assignmentWord = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
-	labelWord      = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,30}$`)
-	gitPushPattern = regexp.MustCompile(gitPushShape)
+	// pythonInterpreter names the interpreters pythonTestShape reads: python, python3, python3.N.
+	pythonInterpreter = regexp.MustCompile(`^python(3(\.[0-9]+)?)?$`)
+	// pythonTestModule is a test-runner module, whole, or its __main__ submodule.
+	pythonTestModule = regexp.MustCompile(`^(pytest|tox|nox|unittest)(\.__main__)?$`)
+	// pythonPlainModule is a module word with nothing the shell reader masks.
+	pythonPlainModule = regexp.MustCompile(`^[A-Za-z0-9_.]+$`)
+	assignmentWord    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
+	labelWord         = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,30}$`)
+	gitPushPattern    = regexp.MustCompile(gitPushShape)
 	// segmentSeparators end one simple command: lists, pipes, subshells, groups and command
 	// substitutions (the lexer writes a backquoted one as $(...)).
 	segmentSeparators = strings.NewReplacer(";", "\n", "&", "\n", "|", "\n", "(", "\n", ")", "\n", "{", "\n", "}", "\n")
@@ -277,7 +283,7 @@ func (c *admissionCheck) judgeInDir(ctx context.Context, workDir, command string
 	}
 	var notice string
 	for index := 0; index < len(segments) && index < admissionMaxSegments; index++ {
-		reason, segNotice := c.segment(ctx, workDir, strings.Fields(segments[index]))
+		reason, segNotice := c.segment(ctx, workDir, command, strings.Fields(segments[index]))
 		notice = appendLaneNotice(notice, segNotice)
 		if reason != "" {
 			return Verdict{Outcome: Deny, Reason: reason, Notice: notice}
@@ -287,8 +293,9 @@ func (c *admissionCheck) judgeInDir(ctx context.Context, workDir, command string
 }
 
 // segment reports whether one simple command is a heavy step, looking through the wrappers
-// before it, or a privilege escalator, and returns the refusal and any non-blocking notice.
-func (c *admissionCheck) segment(ctx context.Context, workDir string, words []string) (string, string) {
+// before it, or a privilege escalator, and returns the refusal and any non-blocking notice. raw
+// is the whole command as written, which pythonTestShape reads a masked module word against.
+func (c *admissionCheck) segment(ctx context.Context, workDir, raw string, words []string) (string, string) {
 	words = words[:min(len(words), admissionMaxWords)]
 	i := skipPrelude(words)
 	step := pushJudgement{
@@ -307,7 +314,7 @@ func (c *admissionCheck) segment(ctx context.Context, workDir string, words []st
 			step.admitted, i = true, nextStep
 			continue
 		}
-		if shape, ok := c.shape(name, words[i+1:]); ok {
+		if shape, ok := c.shape(name, words[i+1:], raw); ok {
 			step.name, step.shape, step.args = name, shape, words[i+1:]
 			return c.judgeStep(ctx, &step), step.notice
 		}
@@ -1142,8 +1149,12 @@ func allDigits(text string) bool {
 	return true
 }
 
-// shape returns the matched part of the first shape the command matches.
-func (c *admissionCheck) shape(name string, args []string) (string, bool) {
+// shape returns the matched part of the first shape the command matches; a Python test run
+// is read by pythonTestShape over every argument word.
+func (c *admissionCheck) shape(name string, args []string, raw string) (string, bool) {
+	if shape, ok := pythonTestShape(name, args, raw); ok {
+		return shape, true
+	}
 	text := strings.Join(append([]string{name}, args[:min(len(args), admissionShapeWords)]...), " ")
 	for index := 0; index < len(c.shapes) && index < len(builtinHeavyShapes)+config.MaxAdmissionCommands; index++ {
 		if match := c.shapes[index].FindString(text); match != "" {
@@ -1151,6 +1162,87 @@ func (c *admissionCheck) shape(name string, args []string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// pythonTestShape returns the command up to its module word ("python3 -I -m pytest") when a
+// python, python3 or python3.N command runs a test-runner module. It reads the options the way the interpreter does
+// (python3 --help, checked on CPython 3.14): flag clusters such as -IB, -W and -X with the
+// value attached or in the next word, --check-hash-based-pycs with its value in the next
+// word, and -m with the module attached (-mpytest, -Im pytest) or next. -c, a script path,
+// "-" and "--" end the options without a module. Every argument word is read, up to
+// admissionMaxWords, not only the first admissionShapeWords. A module word the shell reader
+// masked (quoted, escaped or expanded, so it does not stand as written in raw) cannot be read
+// and counts as a test runner: the check fails closed.
+func pythonTestShape(name string, args []string, raw string) (string, bool) {
+	if !pythonInterpreter.MatchString(name) {
+		return "", false
+	}
+	for i := 0; i < len(args) && i < admissionMaxWords; i++ {
+		module, next, found, stop := pythonOptionWord(args, i)
+		if stop {
+			return "", false
+		}
+		if found {
+			shape := strings.Join(append([]string{name}, args[:next+1]...), " ")
+			return shape, module != "" && pythonModuleRunsTests(module, raw)
+		}
+		i = next
+	}
+	return "", false
+}
+
+// pythonOptionWord reads the option word at args[i]: found reports -m with its module (empty
+// when -m is the last word), stop reports the end of the options without a module, and next is
+// the index of the last word the option used, so a separate -W, -X or
+// --check-hash-based-pycs value is skipped. Letters the interpreter does not know are read
+// as flags, so the scan goes on (an unknown option makes the interpreter exit anyway).
+func pythonOptionWord(args []string, i int) (module string, next int, found, stop bool) {
+	word := args[i]
+	switch {
+	case word == "-" || word == "--" || !strings.HasPrefix(word, "-"):
+		return "", i, false, true
+	case word == "--check-hash-based-pycs":
+		return "", i + 1, false, false
+	case strings.HasPrefix(word, "--"):
+		return "", i, false, false
+	}
+	return pythonFlagCluster(args, i)
+}
+
+// pythonFlagCluster reads one single-dash cluster such as -IB, -IWerror or -Impytest the way
+// pythonOptionWord describes: the first -c, -m, -W or -X in it takes the rest of the word, or
+// the next word when it ends the cluster.
+func pythonFlagCluster(args []string, i int) (module string, next int, found, stop bool) {
+	word := args[i]
+	for j := 1; j < len(word); j++ {
+		switch word[j] {
+		case 'c':
+			return "", i, false, true
+		case 'm':
+			if j+1 < len(word) {
+				return word[j+1:], i, true, false
+			}
+			if i+1 < len(args) {
+				return args[i+1], i + 1, true, false
+			}
+			return "", i, true, false
+		case 'W', 'X':
+			if j+1 == len(word) {
+				return "", i + 1, false, false
+			}
+			return "", i, false, false
+		}
+	}
+	return "", i, false, false
+}
+
+// pythonModuleRunsTests reports whether a -m module word runs tests: a test-runner module, or
+// a word the shell reader changed (quotes, escapes, expansions) and so cannot be read.
+func pythonModuleRunsTests(module, raw string) bool {
+	if !pythonPlainModule.MatchString(module) || !strings.Contains(raw, module) {
+		return true
+	}
+	return pythonTestModule.MatchString(module)
 }
 
 // skipPrelude returns the index of the first word that is neither a variable assignment nor a

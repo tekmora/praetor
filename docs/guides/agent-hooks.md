@@ -1225,7 +1225,7 @@ the base name of the command on (`builtinHeavyShapes`):
 | `cargo bench`, `build`, `check`, `clippy`, `install`, `test` | Rust builds and test runs |
 | `meson compile`, `meson test`, `cmake --build` | C and C++ builds |
 | `npm`, `pnpm`, `yarn` with `build`, `test` or `run build` | JavaScript builds and tests |
-| `pytest`, `tox`, `nox`, and `python` / `python3` / `python3.N` `-m` with `pytest`, `tox`, `nox` or `unittest`, also after single-dash interpreter flags, `-X` or `-W` | Python test runs |
+| `pytest`, `tox`, `nox`, and `python` / `python3` / `python3.N` `-m` with `pytest`, `tox`, `nox` or `unittest` (or its `.__main__`), read with the interpreter's own option rules: flag clusters, `-W` and `-X` values attached or separate, `--check-hash-based-pycs` and its value, `-m` attached; a quoted, escaped or expanded module word is refused | Python test runs |
 | `praetorctl gate run`, `standardsctl gate run` | engine gate pipeline |
 | `git push`, also after `-C dir` or `-c key=value` | the pre-push gate |
 | `docker build`, `podman build`, `buildah bud` | image builds |
