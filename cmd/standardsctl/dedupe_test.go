@@ -927,3 +927,58 @@ func TestRunDedupeScan_Planted_NotApplicableWrongStubReturnsError(t *testing.T) 
 		t.Fatal("expected not-applicable fixture with wrong stub to return error in --json mode, got nil")
 	}
 }
+
+// cliLiteralCloneFixtures returns a package-level literal file and a function-scoped literal file sharing one 12-line Config literal.
+func cliLiteralCloneFixtures() (string, string) {
+	var fields, pkgLit, fnLit strings.Builder
+	fields.WriteString("type Config struct {\n")
+	pkgLit.WriteString("Config{\n")
+	fnLit.WriteString("Config{\n")
+	for i := 1; i <= 10; i++ {
+		idx := fmt.Sprintf("%02d", i)
+		fields.WriteString("\tF" + idx + " string\n")
+		pkgLit.WriteString("\tF" + idx + ": \"cli-" + idx + "\",\n")
+		fnLit.WriteString("\t\tF" + idx + ": \"cli-" + idx + "\",\n")
+	}
+	fields.WriteString("}\n")
+	pkgLit.WriteString("}")
+	fnLit.WriteString("\t}")
+	fileA := "package sample\n\n" + fields.String() + "\nvar DefaultCfg = " + pkgLit.String() + "\n"
+	fileB := "package sample\n\nfunc BuildBeta(count int) Config {\n\ttotal := count * 2\n\ttotal++\n\tcfg := " +
+		fnLit.String() + "\n\tif total < 0 {\n\t\tcfg.F01 = \"neg\"\n\t}\n\treturn cfg\n}\n"
+	return fileA, fileB
+}
+
+// TestRunDedupeScan_LiteralClonesCLI_3D verifies CLI rendering and verdict text for unexcused, excepted, and mixed composite literal clones.
+func TestRunDedupeScan_LiteralClonesCLI_3D(t *testing.T) {
+	fileA, fileB := cliLiteralCloneFixtures()
+	dir := dedupeFixtureDir(t, "a.go", fileA)
+	writeFixtureFile(t, dir, "b.go", fileB)
+
+	out, err := captureStdout(t, func() error { return runDedupeScan([]string{dir}) })
+	mustErrContain(t, err, "0 duplicate function group(s), 1 duplicate literal group(s)")
+	mustContain(t, out, "Duplicate Literal Clones (1):", "      - a.go:16-27\n", "      - b.go:6-17 in BuildBeta()\n")
+	if strings.Contains(out, "Duplicate Function Blocks") || strings.Contains(out, "in ()") {
+		t.Fatalf("literal-only scan printed function header or empty func name:\n%s", out)
+	}
+
+	expires := time.Now().AddDate(0, 0, 30).Format(config.ExceptionDateLayout)
+	manifest := fmt.Sprintf("exceptions:\n  - rule: HISS-19\n    path: a.go\n    reason: \"Category D: cli literal fixture\"\n    expires: %s\n  - rule: HISS-19\n    path: b.go\n    reason: \"Category D: cli literal fixture\"\n    expires: %s\n", expires, expires)
+	writeFixtureFile(t, dir, config.ManifestFileName, manifest)
+	excOut, excErr := captureStdout(t, func() error { return runDedupeScan([]string{dir}) })
+	if excErr != nil {
+		t.Fatalf("excepted literal clones must pass: %v", excErr)
+	}
+	mustContain(t, excOut, "Passed:            true", "Excepted Duplicate Literal Clones (1):", "      - a.go:16-27\n", "      - b.go:6-17 in BuildBeta()\n")
+	if strings.Contains(excOut, "Excepted Duplicate Function Blocks") {
+		t.Fatalf("excepted literal clones printed as function blocks:\n%s", excOut)
+	}
+
+	if err := os.Remove(filepath.Join(dir, config.ManifestFileName)); err != nil {
+		t.Fatal(err)
+	}
+	writeFixtureFile(t, dir, "fn.go", deepCopyGeneratedClonesFixture)
+	mixedOut, mixedErr := captureStdout(t, func() error { return runDedupeScan([]string{dir}) })
+	mustErrContain(t, mixedErr, "1 duplicate function group(s), 1 duplicate literal group(s)")
+	mustContain(t, mixedOut, "Duplicate Function Blocks (1):", "Duplicate Literal Clones (1):")
+}

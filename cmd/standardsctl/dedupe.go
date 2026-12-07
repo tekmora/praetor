@@ -144,8 +144,12 @@ func printDedupeReport(dir string, report *dedupe.DedupeReport) error {
 		fmt.Printf("  Foreign Scanner:   skipped (%s)\n", report.ForeignSkipped)
 	}
 
-	printDuplicateBlocks(report.Duplicates)
-	printExceptedBlocks("Excepted Duplicate Function Blocks", report.Excepted)
+	funcDuplicates, litDuplicates := splitGoDuplicateGroups(report.Duplicates)
+	funcExcepted, litExcepted := splitGoDuplicateGroups(report.Excepted)
+	printGoDuplicateBlocks("Duplicate Function Blocks", funcDuplicates)
+	printGoDuplicateBlocks("Duplicate Literal Clones", litDuplicates)
+	printExceptedBlocks("Excepted Duplicate Function Blocks", funcExcepted)
+	printExceptedBlocks("Excepted Duplicate Literal Clones", litExcepted)
 	printExceptedBlocks("Excepted Foreign Duplicate Blocks", report.ForeignExcepted)
 	printForeignDuplicates(report)
 	printSprawlInfractions(report.SprawlItems)
@@ -244,19 +248,51 @@ func formatDedupeLocation(loc dedupe.FileLocation) string {
 	return dedupe.FormatFileLocation(loc)
 }
 
-func printDuplicateBlocks(duplicates []dedupe.DuplicateGroup) {
+// maxPrintedGroups bounds duplicate groups partitioned or rendered in one CLI report (HISS-02).
+const maxPrintedGroups = 1000000
+
+// splitGoDuplicateGroups partitions groups into function-body groups and composite-literal groups.
+func splitGoDuplicateGroups(groups []dedupe.DuplicateGroup) (functions, literals []dedupe.DuplicateGroup) {
+	for i := 0; i < len(groups) && i < maxPrintedGroups; i++ {
+		if groups[i].Kind == dedupe.CloneKindLiteral {
+			literals = append(literals, groups[i])
+		} else {
+			functions = append(functions, groups[i])
+		}
+	}
+	return functions, literals
+}
+
+// formatGoCloneLocation renders a clone location according to its group kind and enclosing function.
+func formatGoCloneLocation(kind string, loc dedupe.FileLocation) string {
+	if kind == dedupe.CloneKindLiteral {
+		span := formatDedupeLocation(loc)
+		if loc.FuncName != "" {
+			return fmt.Sprintf("%s in %s()", span, loc.FuncName)
+		}
+		return span
+	}
+	if loc.FuncName == "" {
+		return formatDedupeLocation(loc)
+	}
+	return fmt.Sprintf("%s:%d in %s()", loc.Path, loc.Line, loc.FuncName)
+}
+
+// printGoDuplicateBlocks prints unexcused Go clone groups under title with optional expired-exception notes.
+func printGoDuplicateBlocks(title string, duplicates []dedupe.DuplicateGroup) {
 	if len(duplicates) == 0 {
 		return
 	}
-	fmt.Printf("\nDuplicate Function Blocks (%d):\n", len(duplicates))
+	fmt.Printf("\n%s (%d):\n", title, len(duplicates))
 	for i, d := range duplicates {
 		fmt.Printf("  [%d] %d lines (hash: %s):\n", i+1, d.LOC, d.Hash)
 		for _, loc := range d.Locations {
+			target := formatGoCloneLocation(d.Kind, loc)
 			if loc.Expired != "" {
-				fmt.Printf("      - %s:%d in %s() (its %s exception expired on %s)\n",
-					loc.Path, loc.Line, loc.FuncName, config.ExceptionRuleDedupe, loc.Expired)
+				fmt.Printf("      - %s (its %s exception expired on %s)\n",
+					target, config.ExceptionRuleDedupe, loc.Expired)
 			} else {
-				fmt.Printf("      - %s:%d in %s()\n", loc.Path, loc.Line, loc.FuncName)
+				fmt.Printf("      - %s\n", target)
 			}
 		}
 	}
@@ -271,11 +307,7 @@ func printExceptedBlocks(title string, excepted []dedupe.DuplicateGroup) {
 	for i, d := range excepted {
 		fmt.Printf("  [%d] %d lines (hash: %s):\n", i+1, d.LOC, d.Hash)
 		for _, loc := range d.Locations {
-			if loc.FuncName == "" {
-				fmt.Printf("      - %s\n", formatDedupeLocation(loc))
-			} else {
-				fmt.Printf("      - %s:%d in %s()\n", loc.Path, loc.Line, loc.FuncName)
-			}
+			fmt.Printf("      - %s\n", formatGoCloneLocation(d.Kind, loc))
 		}
 		for _, exc := range d.Exceptions {
 			fmt.Printf("      excepted until %s by the exceptions entry (rule %s, %s): %s\n",
@@ -338,13 +370,18 @@ func dedupeVerdict(report *dedupe.DedupeReport) error {
 	if !report.Applicable && len(report.StaleExceptions) == 0 && len(report.ForeignDuplicates) == 0 {
 		return nil
 	}
+	funcGroups, litGroups := splitGoDuplicateGroups(report.Duplicates)
+	litClause := ""
+	if len(litGroups) > 0 {
+		litClause = fmt.Sprintf(", %d duplicate literal group(s)", len(litGroups))
+	}
 	foreignSuffix := dedupe.ForeignDuplicateVerdictSuffix(report.ForeignDuplicates)
 	if len(report.StaleExceptions) > 0 {
-		return fmt.Errorf("dedupe audit failed: %d duplicate function group(s), %d foreign duplicate block group(s)%s, %d utility sprawl finding(s), %d stale exception(s); cleanliness %.1f%%",
-			len(report.Duplicates), len(report.ForeignDuplicates), foreignSuffix, len(report.SprawlItems), len(report.StaleExceptions), report.CleanlinessScore)
+		return fmt.Errorf("dedupe audit failed: %d duplicate function group(s)%s, %d foreign duplicate block group(s)%s, %d utility sprawl finding(s), %d stale exception(s); cleanliness %.1f%%",
+			len(funcGroups), litClause, len(report.ForeignDuplicates), foreignSuffix, len(report.SprawlItems), len(report.StaleExceptions), report.CleanlinessScore)
 	}
-	return fmt.Errorf("dedupe audit failed: %d duplicate function group(s), %d foreign duplicate block group(s)%s, %d utility sprawl finding(s); cleanliness %.1f%%",
-		len(report.Duplicates), len(report.ForeignDuplicates), foreignSuffix, len(report.SprawlItems), report.CleanlinessScore)
+	return fmt.Errorf("dedupe audit failed: %d duplicate function group(s)%s, %d foreign duplicate block group(s)%s, %d utility sprawl finding(s); cleanliness %.1f%%",
+		len(funcGroups), litClause, len(report.ForeignDuplicates), foreignSuffix, len(report.SprawlItems), report.CleanlinessScore)
 }
 
 func runDedupeCadence(args []string) error {
