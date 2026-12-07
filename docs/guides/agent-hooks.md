@@ -855,13 +855,19 @@ text. A command is denied when it
   (including unambiguous prefixes) or `-f` inside a short flag cluster (`-9f`, `-fx`),
   `pgrep` with `-f` / `--full` piped to `kill` or `xargs kill` or inside a `$(...)` or
   backtick argument of `kill`, or `killall` with `-r` / `--regexp` (including unambiguous
-  prefixes). A shell tool passes the proposed command string in the calling shell's `argv`,
-  so a full-command-line pattern matches and kills the calling shell itself; record `$!` at
+  prefixes). The policy refuses these command shapes by syntax without checking whether the
+  pattern selects the calling shell: a shell tool passes the proposed command string in the
+  calling shell's `argv`, so a full-command-line search (`pkill -f`, `pgrep -f` into `kill`)
+  can match and kill the calling shell itself, whereas `killall -r` matches process names by
+  regular expression rather than `argv` and can kill unintended processes; record `$!` at
   launch or inspect with `pgrep -af` and pass a literal PID to `kill`. Read-only `pgrep -af`
-  alone, exact-name `pkill` without `-f`, `kill <pid>`, `kill %1`, `kill "$pid"` and
-  mentions inside quoted data stay allowed (`TestPolicyProcessKillRules`,
-  `TestRunProcessKillGoldensPerDialect`, `TestRunAgyProcessKillGoldens` and the
-  `process-kill-` fixtures in `internal/agenthook/testdata/pre-tool/cases.json`).
+  alone, exact-name `pkill` without `-f`, exact-name `killall` without `-r`, `kill <pid>`,
+  `kill %1`, `kill "$pid"`, mentions inside quoted data, and literal (quoted-delimiter)
+  here-document bodies stay allowed, while commands after the closing delimiter and
+  substitutions inside unquoted here-document bodies are still checked
+  (`TestPolicyProcessKillRules`, `TestRunProcessKillGoldensPerDialect`,
+  `TestRunAgyProcessKillGoldens` and the `process-kill-` fixtures in
+  `internal/agenthook/testdata/pre-tool/cases.json`).
 
 Before any rule runs, a backslash at the end of a line joins it with the next one (`\` before
 LF or CRLF becomes one space), the way the shell reads it, so a command split over lines is
@@ -880,7 +886,7 @@ prompt and post-tool registrations in `registrationTable`
 (`internal/agenthook/registrations.go`): the engine renders no OpenCode
 before-tool guard, so this refusal is **not enforced for OpenCode**.
 
-The text screen still scans literal here-document bodies. A quoted here-document
+The privilege text rule still scans literal here-document bodies. A quoted here-document
 containing `$(sudo true)` is therefore refused even though the shell would print
 that body without executing a substitution. Ordinary argument and quoted-string
 mentions above are covered by the replay fixtures; complete shell interpretation

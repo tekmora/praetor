@@ -10,7 +10,7 @@ const (
 	// processKillMessageKey selects the refusal wording of processKillCommandSource while
 	// keeping HISS as the reported invariant.
 	processKillMessageKey = "process-kill"
-	processKillMessage    = "process-pattern kill matches calling shell; record pid at start ($! or pgrep -a, then kill PID) or stop task by id"
+	processKillMessage    = "process-pattern kill refused: full-command-line search risks matching calling shell, killall -r selects process names by regex; record pid at start ($! or pgrep -a, then kill PID) or stop task by id"
 
 	// processPreArgWord matches one option or positional word before `--` so end-of-options
 	// stops option scanning (`pkill -- -f` and `killall -- -r` name literal processes).
@@ -48,7 +48,8 @@ func quotedOrBareFlag(core string) string {
 
 // processKillCommandRule builds the built-in pattern refusing process-pattern kills at
 // command position: pkill with -f/--full, pgrep with -f/--full piped to or substituted
-// into kill, and killall with -r/--regexp. Quoted mentions stay data via commandPositionPrefix.
+// into kill, and killall with -r/--regexp. Quoted mentions stay data via commandPositionPrefix;
+// literal here-document bodies are masked before matching via heredocCommands in policy.go.
 func processKillCommandRule() string {
 	fullFlag := quotedOrBareFlag(pkillFullCore)
 	regexFlag := quotedOrBareFlag(killallRegexCore)

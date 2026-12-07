@@ -7,6 +7,7 @@ package agenthook
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -48,21 +49,64 @@ func TestPolicyPrivilegePerClientHook(t *testing.T) {
 // replayClientPrefix runs every corpus fixture matching namePrefix through client's pre-tool entry point.
 func replayClientPrefix(t *testing.T, client, root, namePrefix, wantMessage string) {
 	t.Helper()
+	replayClientPrefixReport(t, t.Fatalf, client, root, namePrefix, wantMessage)
+}
+
+// replayClientPrefixReport replays matching fixtures and invokes fatalf when allow or deny count is zero.
+func replayClientPrefixReport(t *testing.T, fatalf func(string, ...any), client, root, namePrefix, wantMessage string) {
+	t.Helper()
 	if _, err := ParseArguments(client, "pre-tool"); err != nil {
-		t.Fatal(err)
+		fatalf("%v", err)
+		return
 	}
+	allowCount, denyCount := 0, 0
 	for _, fixture := range loadCases(t) {
 		if !strings.HasPrefix(fixture.Name, namePrefix) {
 			continue
+		}
+		if fixture.Allow {
+			allowCount++
+		} else {
+			denyCount++
 		}
 		var input struct {
 			ToolInput struct{ Command string } `json:"tool_input"`
 		}
 		if err := json.Unmarshal(fixture.Payload, &input); err != nil {
-			t.Fatal(err)
+			fatalf("%v", err)
+			return
 		}
 		response := serve(t, client, "pre-tool", root, privilegePayload(t, client, root, input.ToolInput.Command))
 		checkClientRuleResponse(t, client, fixture, response, wantMessage)
+	}
+	if allowCount == 0 || denyCount == 0 {
+		fatalf("prefix %q selected %d allow and %d deny fixtures; both must be non-zero", namePrefix, allowCount, denyCount)
+	}
+}
+
+// TestReplayClientPrefixRequiresAllowAndDenyFixtures checks positive, empty-prefix negative,
+// and single-polarity boundary fixture selections in replayClientPrefixReport.
+func TestReplayClientPrefixRequiresAllowAndDenyFixtures(t *testing.T) {
+	root := repository(t, true)
+	for _, tc := range []struct {
+		name, prefix, wantFailure string
+	}{
+		{"both allow and deny", "process-kill-", ""},
+		{"empty selection", "no-such-prefix-", "selected 0 allow and 0 deny fixtures"},
+		{"allow only", "process-kill-allow-", "and 0 deny fixtures"},
+		{"deny only", "process-kill-deny-", "selected 0 allow and"},
+	} {
+		var reported string
+		record := func(format string, args ...any) {
+			reported = fmt.Sprintf(format, args...)
+		}
+		replayClientPrefixReport(t, record, "claude", root, tc.prefix, processKillMessage)
+		if tc.wantFailure == "" && reported != "" {
+			t.Errorf("%s: unexpected failure %q", tc.name, reported)
+		}
+		if tc.wantFailure != "" && !strings.Contains(reported, tc.wantFailure) {
+			t.Errorf("%s: got %q, want substring %q", tc.name, reported, tc.wantFailure)
+		}
 	}
 }
 

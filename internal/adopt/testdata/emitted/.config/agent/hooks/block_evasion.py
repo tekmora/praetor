@@ -39,8 +39,9 @@ HISS_REFUSAL = (
     "pass verification gates; pattern: "
 )
 PROCESS_KILL_REFUSAL = (
-    "[BLOCKED BY HISS] process-pattern kill matches calling shell; record pid at start "
-    "($! or pgrep -a, then kill PID) or stop task by id; pattern: "
+    "[BLOCKED BY HISS] process-pattern kill refused: full-command-line search risks "
+    "matching calling shell, killall -r selects process names by regex; record pid at "
+    "start ($! or pgrep -a, then kill PID) or stop task by id; pattern: "
 )
 DEV_01_REFUSAL = (
     "[BLOCKED BY DEV-01] adoption or needs target: workstation dev root; repositories "
@@ -906,20 +907,55 @@ def commit_command(command, short_pattern):
     return search(domain, join_line_continuations(command))
 
 
+class CommandSegments(list):
+    """Retain raw command text alongside parsed short-flag spans."""
+
+    def __init__(self, parts, raw_command):
+        """Store short-flag spans and the unjoined source command."""
+        super().__init__(parts)
+        self.raw_command = raw_command
+
+
 def command_segments(command, short_pattern):
     """Scan executable message bodies iteratively, with no recursive parser calls."""
-    queue, parts = [(command, False)], []
+    return CommandSegments(walk_shell_queue(command, short_pattern, True), command)
+
+
+def heredoc_commands(raw_command, fallback, short_pattern):
+    """Return executable commands with literal here-document bodies masked."""
+    try:
+        commands = walk_shell_queue(raw_command, short_pattern, False)
+    except ValueError:
+        return [fallback]
+    return commands or [fallback]
+
+
+def walk_shell_queue(command, short_pattern, commit_only):
+    """Walk queued shell inputs iteratively without recursive parser calls."""
+    queue, items = [(command, False)], []
     for index in range(len(command) + 1):
         if index >= len(queue):
             break
-        spans, nested = scan_shell_input(queue[index], short_pattern)
-        parts.extend(spans)
+        produced, nested = scan_queue_entry(queue[index], short_pattern, commit_only)
+        items.extend(produced)
         queue.extend(nested)
         if len(queue) > len(command) + 1:
             raise ValueError(
                 f"invalid shell command: executable span bound exceeded: {len(command) + 1}"
             )
-    return parts
+    return items
+
+
+def scan_queue_entry(source, short_pattern, commit_only):
+    """Dispatch one queue entry to commit-span or masked-command extraction."""
+    if commit_only:
+        return scan_shell_input(source, short_pattern)
+    command, document = source
+    if document:
+        _, nested = scan_shell_input(source, short_pattern)
+        return [], nested
+    _, judged, nested = walk_command_spans(command, short_pattern)
+    return [join_line_continuations(judged)], nested
 
 
 def scan_shell_input(source, short_pattern):
@@ -944,6 +980,12 @@ def scan_command_spans(command, short_pattern):
     """Mask data operands while collecting executable message substitutions."""
     if not commit_command(command, short_pattern):
         return [(command, bool(re.search(READ_ONLY_VETO, command)))], []
+    parts, _, nested = walk_command_spans(command, short_pattern)
+    return parts, nested
+
+
+def walk_command_spans(command, short_pattern):
+    """Walk command text and return short-flag spans, masked text and nested work."""
     spans = CommandSpans(command, short_pattern)
     for _ in range(len(command)):
         if spans.position >= len(command):
@@ -954,9 +996,10 @@ def scan_command_spans(command, short_pattern):
         raise ValueError("invalid shell command: unbalanced shell stack")
     if spans.documents:
         raise ValueError("invalid shell command: unterminated here-document")
+    judged = "".join(spans.judged)
     if spans.whole:
-        return [("".join(spans.judged), True)], spans.nested
-    return spans.parts, spans.nested
+        return [(judged, True)], judged, spans.nested
+    return spans.parts, judged, spans.nested
 
 
 class CommandSpans:
@@ -966,7 +1009,7 @@ class CommandSpans:
     here_line_limit = 256
     state_start = READ_ONLY_VETO.index("(?i:")
     state_pattern = READ_ONLY_VETO[state_start:]
-    here_pattern = r"^<<(-?)[ \t]*(\"[^\"]*\"|'[^']*'|[-A-Za-z0-9_]+)"
+    here_pattern = r"^<<(-?)[ \t]*(\"[^\"]*\"|'[^']*'|\\[-A-Za-z0-9_]+|[-A-Za-z0-9_]+)"
     redirect_pattern = r"^&?[<>](?:[<>|]|&[0-9-]*)?"
     data_option_pattern = re.compile(
         r"^(--(?:message|file|reuse-message|reedit-message|author|date)(=|$)|-[mFCc])"
@@ -1293,7 +1336,7 @@ class CommandSpans:
                 raise ValueError(
                     "invalid shell command: pending here-document bound exceeded: 16"
                 )
-            delimiter = match[2].strip("\"'")
+            delimiter = match[2].strip("\"'").lstrip("\\")
             self.documents.append(
                 (
                     delimiter,
@@ -1353,9 +1396,25 @@ class CommandSpans:
         raise ValueError("invalid shell command: unterminated here-document")
 
 
+def search_process_kill(pattern, text, segments, short_pattern):
+    """Search process-kill patterns after masking literal here-document bodies."""
+    literals = RULE_PREFILTERS.get(pattern, ())
+    if not any(literal in text for literal in literals):
+        return False
+    raw = getattr(segments, "raw_command", text)
+    if "<<" not in raw:
+        return search(pattern, text)
+    for candidate in heredoc_commands(raw, text, short_pattern):
+        if search(pattern, candidate):
+            return True
+    return False
+
+
 def search_command(pattern, text, segments, short_pattern):
-    """Search short commit/am flags after each span's read-only exemption."""
+    """Search short commit/am flags and process kills with shell-span masking."""
     if pattern != short_pattern:
+        if "pkill" in RULE_PREFILTERS.get(pattern, ()):
+            return search_process_kill(pattern, text, segments, short_pattern)
         return search(pattern, text)
     for segment in segments:
         text, veto = segment

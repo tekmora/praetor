@@ -490,5 +490,8 @@
   {"name": "process-kill-allow-kill-bg-pid", "allow": true, "payload": {"tool_input": {"command": "worker & pid=$!; kill \"$pid\""}}},
   {"name": "process-kill-allow-grep-double-quoted", "allow": true, "payload": {"tool_input": {"command": "grep \"pkill -f worker\" docs/guides/agent-hooks.md"}}},
   {"name": "process-kill-allow-grep-single-quoted", "allow": true, "payload": {"tool_input": {"command": "grep 'pkill -f worker' docs/guides/agent-hooks.md"}}},
-  {"name": "process-kill-allow-single-quoted-subst", "allow": true, "payload": {"tool_input": {"command": "echo '$(pkill -f worker)'"}}}
+  {"name": "process-kill-allow-single-quoted-subst", "allow": true, "payload": {"tool_input": {"command": "echo '$(pkill -f worker)'"}}},
+  {"name": "process-kill-allow-quoted-heredoc", "allow": true, "payload": {"tool_input": {"command": "cat > run.sh <<'EOF'\npkill -f worker\nEOF"}}},
+  {"name": "process-kill-deny-unquoted-heredoc-subst", "allow": false, "payload": {"tool_input": {"command": "cat > run.sh <<EOF\n$(pkill -f x)\nEOF"}}},
+  {"name": "process-kill-deny-after-heredoc", "allow": false, "payload": {"tool_input": {"command": "cat > run.sh <<'EOF'\nsafe\nEOF\npkill -f worker"}}}
 ]

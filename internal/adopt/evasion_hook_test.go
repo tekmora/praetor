@@ -685,25 +685,61 @@ func interceptorRules(t *testing.T, python, script string) [][2]string {
 	return loadInterceptorModule(t, python, script).Rules
 }
 
-// The emitted interceptor carries every declared prefilter from the Go policy,
-// and adding RULE_PREFILTERS kept the privilege rendering's rules and refusals unchanged.
+// interceptorRulesMismatch compares rendered (source, refusal) pairs per index against
+// builtins, checking both the tuple pair and the concatenated RefusalPrefix()+Source reason.
+func interceptorRulesMismatch(rules [][2]string, builtins []agenthook.BuiltinRule) string {
+	if len(rules) != len(builtins) {
+		return fmt.Sprintf("rendered %d rules, engine has %d", len(rules), len(builtins))
+	}
+	for i, rule := range builtins {
+		want := [2]string{rule.Source, rule.RefusalPrefix()}
+		if rules[i] != want || rules[i][1]+rules[i][0] != rule.RefusalPrefix()+rule.Source {
+			return fmt.Sprintf("rule %d: got (%q, %q), want (%q, %q)", i, rules[i][0], rules[i][1], want[0], want[1])
+		}
+	}
+	return ""
+}
+
+// TestInterceptorPrefiltersMatchTheGoPolicy checks every rendered (source, refusal) pair and
+// declared prefilter against agenthook.BuiltinRules, and proves refusal or count drift fails.
 func TestInterceptorPrefiltersMatchTheGoPolicy(t *testing.T) {
 	python, script := emittedInterceptor(t)
+	builtins := agenthook.BuiltinRules()
 	want := map[string][]string{}
-	for _, rule := range agenthook.BuiltinRules() {
+	for _, rule := range builtins {
 		if len(rule.RequiredAny) > 0 {
 			want[rule.Source] = rule.RequiredAny
 		}
 	}
 	current := loadInterceptorModule(t, python, script)
+	if mismatch := interceptorRulesMismatch(current.Rules, builtins); mismatch != "" {
+		t.Fatalf("rendered rules differ from engine policy: %s", mismatch)
+	}
+	if !reflect.DeepEqual(current.Prefilters, want) || len(current.Prefilters) == 0 {
+		t.Errorf("prefilters %v, want %v", current.Prefilters, want)
+	}
+	mutated := strings.Replace(buildBlockEvasionPY(), "PROCESS_KILL_REFUSAL,\n", "HISS_REFUSAL,\n", 1)
+	if mutated == buildBlockEvasionPY() {
+		t.Fatal("refusal mutation did not alter rendered interceptor")
+	}
+	wrongRefusal := renderedModule(t, python, mutated)
+	if mismatch := interceptorRulesMismatch(wrongRefusal.Rules, builtins); !strings.Contains(mismatch, "rule 15:") {
+		t.Errorf("per-rule refusal mutation went undetected: %q", mismatch)
+	}
+	if mismatch := interceptorRulesMismatch(current.Rules[:len(current.Rules)-1], builtins); mismatch == "" {
+		t.Error("truncated rule list passed per-rule check")
+	}
+}
+
+// TestPriorPrefilterFixturePreservedRules checks the historical prefilter fixture against the
+// rendering immediately preceding it, proving RULE_PREFILTERS altered neither patterns nor refusals.
+func TestPriorPrefilterFixturePreservedRules(t *testing.T) {
+	python := testsupport.PythonInterpreter(t)
 	fixtures := readFixtureDir(t, priorEvasionFixtures)
 	filtered := renderedModule(t, python, string(fixtures["privilege-prefilter.block_evasion.py"]))
 	previous := renderedModule(t, python, string(fixtures["unfiltered-privilege.block_evasion.py"]))
 	if !reflect.DeepEqual(filtered.Rules, previous.Rules) {
 		t.Fatal("prefilter changed the rule text or refusals")
-	}
-	if !reflect.DeepEqual(current.Prefilters, want) || len(current.Prefilters) == 0 {
-		t.Errorf("prefilters %v, want %v", current.Prefilters, want)
 	}
 }
 
@@ -1261,6 +1297,9 @@ func TestEmittedInterceptorRefusesInTheEngineWords(t *testing.T) {
 		{"privilege refusal bounded", payload("sudo -n true"), nil, builtin.Command("sudo -n true").Reason + "\n"},
 		{"process kill refusal bounded", payload("pkill -f worker"), nil, builtin.Command("pkill -f worker").Reason + "\n"},
 		{"process kill pgrep allowed", payload("pgrep -af worker"), nil, ""},
+		{"process kill quoted heredoc allowed", payload("cat > run.sh <<'EOF'\npkill -f worker\nEOF"), nil, ""},
+		{"process kill unquoted heredoc subst", payload("cat > run.sh <<EOF\n$(pkill -f x)\nEOF"), nil, builtin.Command("cat > run.sh <<EOF\n$(pkill -f x)\nEOF").Reason + "\n"},
+		{"process kill after heredoc", payload("cat > run.sh <<'EOF'\nsafe\nEOF\npkill -f worker"), nil, builtin.Command("cat > run.sh <<'EOF'\nsafe\nEOF\npkill -f worker").Reason + "\n"},
 		{"dev root", payload("praetorctl adopt /srv/dev"), nil, builtin.Command("praetorctl adopt /srv/dev").Reason + "\n"},
 		{"scan bound exceeded", payload(strings.Repeat("x", agenthook.MaxScanLineChars+1)), nil, agenthook.ScanBoundRefusal() + "\n"},
 		{"scan bound exactly", payload(strings.Repeat("x", agenthook.MaxScanLineChars)), nil, ""},

@@ -149,6 +149,9 @@ func refusalCases() []struct {
 		{"process kill subst", "kill $(pgrep -f worker)", []byte(boundReason(rulePrefix("HISS", processKillMessage)+processKillCommandSource) + "\n")},
 		{"process kill killall -r", "killall -r worker", []byte(boundReason(rulePrefix("HISS", processKillMessage)+processKillCommandSource) + "\n")},
 		{"process kill pgrep allow", "pgrep -af worker", nil},
+		{"process kill quoted heredoc allow", "cat > run.sh <<'EOF'\npkill -f worker\nEOF", nil},
+		{"process kill unquoted heredoc subst", "cat > run.sh <<EOF\n$(pkill -f x)\nEOF", []byte(boundReason(rulePrefix("HISS", processKillMessage)+processKillCommandSource) + "\n")},
+		{"process kill after heredoc", "cat > run.sh <<'EOF'\nsafe\nEOF\npkill -f worker", []byte(boundReason(rulePrefix("HISS", processKillMessage)+processKillCommandSource) + "\n")},
 		{"benign", "git status", nil},
 	}
 }

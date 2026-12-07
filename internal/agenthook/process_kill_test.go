@@ -43,6 +43,12 @@ func processKillDeniedCases() []string {
 		"killall -9r '^worker'",
 		"killall -ir '^worker'",
 		"killall -u root -r '^worker'",
+		"cat > run.sh <<EOF\n$(pkill -f x)\nEOF",
+		"cat > run.sh <<EOF\n`pkill -f x`\nEOF",
+		"cat > run.sh <<EOF\n$(pgrep -f x | xargs kill)\nEOF",
+		"cat > run.sh <<'EOF'\necho ok\nEOF\npkill -f worker",
+		"cat > run.sh <<'EOF' && pkill -f worker\necho ok\nEOF",
+		"cat > run.sh <<'EOF'\npkill -f worker",
 	}
 }
 
@@ -77,6 +83,11 @@ func processKillAllowedCases() []string {
 		`grep -E "pgrep -f .* | xargs kill" internal/agenthook/policy_pkill.go`,
 		`echo '$(pkill -f worker)'`,
 		`git commit -m "fix: refuse pkill -f and killall -r"`,
+		"cat > run.sh <<'EOF'\npkill -f worker\nEOF",
+		"cat > run.sh <<\"EOF\"\npgrep -af worker | xargs kill\nkillall -r '^worker'\nEOF",
+		"cat > run.sh <<\\EOF\npkill -f worker\nEOF",
+		"cat > run.sh <<-'EOF'\n\tpkill -f worker\n\tEOF",
+		"cat > run.sh <<'EOF'\n$(pkill -f worker)\nEOF",
 	}
 }
 
@@ -130,5 +141,18 @@ func TestPolicyProcessKillMutantAdmitsPlantedRefusals(t *testing.T) {
 		if verdict := mutant.Command(command); verdict.Outcome != Allow {
 			t.Errorf("mutant without processKillCommandSource still denied %q: %+v", command, verdict)
 		}
+	}
+}
+
+// TestPolicyProcessKillHeredocMaskingMutant proves the raw pattern would refuse a quoted
+// here-document body without heredocCommands masking, while Policy.Command allows it.
+func TestPolicyProcessKillHeredocMaskingMutant(t *testing.T) {
+	const quotedHeredoc = "cat > run.sh <<'EOF'\npkill -f worker\nEOF"
+	rawRule := builtinRule(BuiltinRule{Source: processKillCommandSource, Invariant: "HISS"}, processKillMessage)
+	if !rawRule.matches(quotedHeredoc) {
+		t.Fatal("raw process-kill pattern did not match quoted heredoc fixture")
+	}
+	if verdict := policy(t).Command(quotedHeredoc); verdict.Outcome != Allow {
+		t.Fatalf("Policy.Command refused quoted heredoc: %+v", verdict)
 	}
 }
