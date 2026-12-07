@@ -10,6 +10,7 @@ import (
 	"go/parser"
 	"go/printer"
 	"go/token"
+	"go/types"
 	"os"
 	"path/filepath"
 	"slices"
@@ -154,15 +155,27 @@ func (r *DedupeReport) recordFuncSpan(path string, start, end int) {
 }
 
 // enclosingFuncLine returns the start line of the first function span in path enclosing line,
-// scanning at most maxDeclsPerFile spans and returning line when none matches.
-func (r *DedupeReport) enclosingFuncLine(path string, line int) int {
+// scanning at most maxDeclsPerFile spans; ok is false when no scanned function encloses line,
+// as for a literal in a package-level var.
+func (r *DedupeReport) enclosingFuncLine(path string, line int) (start int, ok bool) {
 	spans := r.funcSpans[path]
 	for i := 0; i < len(spans) && i < maxDeclsPerFile; i++ {
 		if spans[i].start <= line && line <= spans[i].end {
-			return spans[i].start
+			return spans[i].start, true
 		}
 	}
-	return line
+	return 0, false
+}
+
+// participantLine returns the start line of the function a clone location belongs to: the
+// enclosing scanned function, or for a function-body clone the location's own line. A literal
+// with no enclosing function (a package-level var) belongs to none, so ok is false and it is not
+// counted as a scanned function; its group still fails the scan through Duplicates.
+func (r *DedupeReport) participantLine(kind string, loc FileLocation) (start int, ok bool) {
+	if start, ok := r.enclosingFuncLine(loc.Path, loc.Line); ok {
+		return start, true
+	}
+	return loc.Line, kind != CloneKindLiteral
 }
 
 // ScanOptions configures a repository scan for AST clones and utility sprawl.
@@ -670,6 +683,10 @@ type pkgTypeSpecs struct {
 	nonStruct map[string]ast.Expr
 	aliases   []*ast.TypeSpec
 	count     int
+	// declared holds each type name's first printed declaration; ambiguous names the type names
+	// declared more than once with different types (build-variant files of one package).
+	declared  map[string]string
+	ambiguous map[string]bool
 }
 
 type scopeResolver struct {
@@ -750,9 +767,7 @@ func collectPackageNonStructTypes(ctx context.Context, repoPath string, goFiles 
 	}
 	result := make(map[pkgKey]map[string]ast.Expr, len(order))
 	for i := 0; i < len(order) && i < maxScopeEntries; i++ {
-		pkg := pkgs[order[i]]
-		resolveNonStructTypeAliases(pkg.nonStruct, pkg.aliases)
-		result[order[i]] = pkg.nonStruct
+		result[order[i]] = pkgs[order[i]].resolved()
 	}
 	return result, nil
 }
@@ -779,6 +794,7 @@ func (p *pkgTypeSpecs) collectSpecs(specs []ast.Spec) {
 			continue
 		}
 		p.count++
+		p.noteDeclaration(ts)
 		switch ts.Type.(type) {
 		case *ast.MapType, *ast.ArrayType:
 			p.nonStruct[ts.Name.Name] = ts.Type
@@ -788,12 +804,43 @@ func (p *pkgTypeSpecs) collectSpecs(specs []ast.Spec) {
 	}
 }
 
+// noteDeclaration records ts's printed type under its name and marks the name ambiguous when an
+// earlier declaration of it printed differently.
+func (p *pkgTypeSpecs) noteDeclaration(ts *ast.TypeSpec) {
+	if p.declared == nil {
+		p.declared, p.ambiguous = make(map[string]string), make(map[string]bool)
+	}
+	printed := types.ExprString(ts.Type)
+	if prior, seen := p.declared[ts.Name.Name]; seen && prior != printed {
+		p.ambiguous[ts.Name.Name] = true
+		return
+	}
+	p.declared[ts.Name.Name] = printed
+}
+
+// resolved returns the package's map and slice type table: a name declared with different types
+// in different files (build variants the scanner cannot choose between) is left out, as are the
+// identifier definitions that name it, so its literals keep their key spellings as struct
+// literals do; then identifier definitions of the remaining map and slice types are propagated.
+func (p *pkgTypeSpecs) resolved() map[string]ast.Expr {
+	aliases := make([]*ast.TypeSpec, 0, len(p.aliases))
+	for i := 0; i < len(p.aliases) && i < maxTypeSpecsPerPackage; i++ {
+		if !p.ambiguous[p.aliases[i].Name.Name] {
+			aliases = append(aliases, p.aliases[i])
+		}
+	}
+	for name := range p.ambiguous {
+		delete(p.nonStruct, name)
+	}
+	resolveNonStructTypeAliases(p.nonStruct, aliases)
+	return p.nonStruct
+}
+
 // collectNonStructTypeNames returns package-level type names declared in file as map or array/slice types.
 func collectNonStructTypeNames(file *ast.File) map[string]ast.Expr {
 	p := pkgTypeSpecs{nonStruct: make(map[string]ast.Expr)}
 	p.collectFile(file)
-	resolveNonStructTypeAliases(p.nonStruct, p.aliases)
-	return p.nonStruct
+	return p.resolved()
 }
 
 // resolveNonStructTypeAliases propagates map or slice type expressions across package-level identifier type definitions.
@@ -1117,10 +1164,23 @@ func resolveCompositeLitType(litType, inferred ast.Expr, nonStruct map[string]as
 	if litType == nil {
 		litType = inferred
 	}
-	if ident, ok := litType.(*ast.Ident); ok && nonStruct[ident.Name] != nil {
+	if ident, ok := instantiatedBase(litType).(*ast.Ident); ok && nonStruct[ident.Name] != nil {
 		return nonStruct[ident.Name]
 	}
 	return litType
+}
+
+// instantiatedBase returns the generic type an instantiation names (Table for Table[string],
+// Pair for Pair[K, V]), or expr itself when it is not an instantiation.
+func instantiatedBase(expr ast.Expr) ast.Expr {
+	switch e := expr.(type) {
+	case *ast.IndexExpr:
+		return e.X
+	case *ast.IndexListExpr:
+		return e.X
+	default:
+		return expr
+	}
 }
 
 // isNonStructCompositeType reports whether expr denotes a map or array/slice composite literal type.
@@ -1778,33 +1838,46 @@ func judgeLocation(loc *FileLocation, mainRoot, hash string, exceptions []config
 // maxScoreFindings bounds the finding records inspected when scoring.
 const maxScoreFindings = 1000000
 
+// findingFunction is one participating function: its file and declaration line.
+type findingFunction struct {
+	file string
+	line int
+}
+
 // countFindingFunctions counts each file and declaration line once across all findings.
 func countFindingFunctions(report *DedupeReport) int {
-	type key struct {
-		file string
-		line int
-	}
-	seen := make(map[key]struct{})
+	seen := make(map[findingFunction]struct{})
 	if len(report.Duplicates) > maxScoreFindings || len(report.SprawlItems) > maxScoreFindings {
 		return report.TotalFuncsScanned
 	}
 	for i := 0; i < len(report.Duplicates) && i < maxScoreFindings; i++ {
-		locations := report.Duplicates[i].Locations
-		if len(locations) > maxScoreFindings {
+		if !report.addDuplicateParticipants(report.Duplicates[i], seen) {
 			return report.TotalFuncsScanned
-		}
-		for j := 0; j < len(locations) && j < maxScoreFindings; j++ {
-			loc := locations[j]
-			seen[key{loc.Path, report.enclosingFuncLine(loc.Path, loc.Line)}] = struct{}{}
 		}
 	}
 	for i := 0; i < len(report.SprawlItems) && i < maxScoreFindings; i++ {
 		item := report.SprawlItems[i]
 		if item.funcLine > 0 {
-			seen[key{item.File, item.funcLine}] = struct{}{}
+			seen[findingFunction{item.File, item.funcLine}] = struct{}{}
 		}
 	}
 	return len(seen)
+}
+
+// addDuplicateParticipants adds the function each location of group belongs to (participantLine)
+// to seen; false when the group has more locations than maxScoreFindings, which the caller
+// scores as every scanned function.
+func (r *DedupeReport) addDuplicateParticipants(group DuplicateGroup, seen map[findingFunction]struct{}) bool {
+	if len(group.Locations) > maxScoreFindings {
+		return false
+	}
+	for j := 0; j < len(group.Locations) && j < maxScoreFindings; j++ {
+		loc := group.Locations[j]
+		if start, ok := r.participantLine(group.Kind, loc); ok {
+			seen[findingFunction{loc.Path, start}] = struct{}{}
+		}
+	}
+	return true
 }
 
 // calculateScore deducts 100 times the number of participating functions divided by scanned functions;
