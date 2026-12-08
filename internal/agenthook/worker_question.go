@@ -108,15 +108,18 @@ func evaluateWorkerOutsideRoot(row Registration, canonical Canonical, in Invocat
 	}
 }
 
+// questionToolCall reports whether a pre-tool call is the client's structured question tool.
+func questionToolCall(row Registration, canonical Canonical) bool {
+	tool, known := questionTools[row.Client]
+	return row.Event == EventPreTool && known && canonical.Tool == tool
+}
+
 // evaluateWorkerQuestion denies a worker session's call to the client's structured question tool.
 func evaluateWorkerQuestion(row Registration, canonical Canonical, role sessionRole) Verdict {
-	if !role.worker {
+	if !role.worker || !questionToolCall(row, canonical) {
 		return Verdict{Outcome: Allow}
 	}
-	tool, known := questionTools[row.Client]
-	if !known || canonical.Tool != tool {
-		return Verdict{Outcome: Allow}
-	}
+	tool := questionTools[row.Client]
 	reason := "[BLOCKED BY HISS] worker session (" + SessionRoleEnv + "=" + workerSessionRole +
 		"): structured question tool " + tool + " refused; send questions " + role.askChannel()
 	return Verdict{Outcome: Deny, Reason: reason}

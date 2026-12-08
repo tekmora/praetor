@@ -81,6 +81,27 @@ func TestWorkerQuestion_Positive_AllowedRolesAndOtherTools(t *testing.T) {
 	}
 }
 
+// TestWorkerQuestion_Positive_EvasionEnvKeepsNonWorkerQuestionTool verifies that a non-worker session whose environment
+// disables the git hooks keeps its question tool, since the question rows exist only to refuse workers (CodeRabbit on
+// PR 2104: Environment denied the tool before the role check), and that a worker is still refused for its role.
+func TestWorkerQuestion_Positive_EvasionEnvKeepsNonWorkerQuestionTool(t *testing.T) {
+	root := repository(t, true)
+	for _, client := range questionToolClients {
+		tool := questionTools[client]
+		for _, role := range [...]string{"", "controller"} {
+			env := roleEnv(map[string]string{SessionRoleEnv: role, "LEFTHOOK": "0"})
+			if got := runPreToolTool(t, client, root, tool, env); got.ExitCode != 0 || len(got.Stdout) != 0 || len(got.Stderr) != 0 {
+				t.Errorf("%s role=%q LEFTHOOK=0: got %s, want allow", client, role, got)
+			}
+		}
+		worker := roleEnv(map[string]string{SessionRoleEnv: "worker", "LEFTHOOK": "0"})
+		got := runPreToolTool(t, client, root, tool, worker)
+		if got.ExitCode != denyExit(client) || !strings.Contains(string(got.Stderr), "structured question tool "+tool+" refused") {
+			t.Errorf("%s worker LEFTHOOK=0: got %s, want the worker question refusal", client, got)
+		}
+	}
+}
+
 // TestWorkerQuestion_Negative_CommandPolicyStillRunsForWorker verifies worker sessions keep pre-tool command policy enforcement.
 func TestWorkerQuestion_Negative_CommandPolicyStillRunsForWorker(t *testing.T) {
 	root := repository(t, true)
