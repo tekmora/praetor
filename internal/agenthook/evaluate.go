@@ -86,6 +86,12 @@ func evaluate(ctx context.Context, dialect Dialect, row Registration, in Invocat
 // session's question-tool call and closing prose question are refused even where no governed
 // repository applies, since the refusal concerns the session role, not the repository.
 func judge(ctx context.Context, row Registration, canonical Canonical, in Invocation) Verdict {
+	if questionToolCall(row, canonical) {
+		// The question-tool rows exist only to refuse worker sessions; every other role keeps the
+		// tool as it was before the rows existed, so no environment or repository check runs for
+		// it (a controller session with LEFTHOOK=0 lost its question tool to Environment).
+		return evaluateWorkerQuestion(row, canonical, readSessionRole(in.Getenv))
+	}
 	root, verdict, ok := resolveGovernedRoot(ctx, row, canonical, in)
 	if !ok {
 		if verdict.Outcome == Deny {
