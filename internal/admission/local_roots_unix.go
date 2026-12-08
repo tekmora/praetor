@@ -252,17 +252,26 @@ var closeLeaseRoot = (*os.Root).Close
 // openLeaseRoot pins a resolved lease directory. Tests can change a path before it opens.
 var openLeaseRoot = os.OpenRoot
 
-// openLeaseRoots pins each lease directory; the closer releases every root it opened.
+// maxLeaseRoots bounds the lease directories one accounting opens, locks and scans (HISS-02): local
+// accounting uses the temporary root and the per-user runtime root, so two are in use.
+const maxLeaseRoots = 4
+
+// openLeaseRoots pins each lease directory; the closer releases every root it opened. More than
+// maxLeaseRoots directories are refused, so every later loop over the roots has a scalar bound.
 func openLeaseRoots(label string, dirs []string) ([]*os.Root, func() error, error) {
+	if len(dirs) > maxLeaseRoots {
+		return nil, nil, fmt.Errorf("%s: %d lease directories exceed the bound of %d", label, len(dirs), maxLeaseRoots)
+	}
 	roots := make([]*os.Root, 0, len(dirs))
 	closeAll := func() error {
 		errs := make([]error, 0, len(roots))
-		for _, root := range roots {
-			errs = append(errs, closeLeaseRoot(root))
+		for i := 0; i < len(roots) && i < maxLeaseRoots; i++ {
+			errs = append(errs, closeLeaseRoot(roots[i]))
 		}
 		return errors.Join(errs...)
 	}
-	for _, dir := range dirs {
+	for i := 0; i < len(dirs) && i < maxLeaseRoots; i++ {
+		dir := dirs[i]
 		root, err := openLeaseRoot(dir)
 		if err != nil {
 			return nil, nil, errors.Join(fmt.Errorf("%s: %w", label, err), closeAll())
@@ -276,7 +285,8 @@ func openLeaseRoots(label string, dirs []string) ([]*os.Root, func() error, erro
 func distinctLeaseRoots(label string, roots []*os.Root) ([]*os.Root, error) {
 	distinct := make([]*os.Root, 0, len(roots))
 	seen := make([]os.FileInfo, 0, len(roots))
-	for _, root := range roots {
+	for i := 0; i < len(roots) && i < maxLeaseRoots; i++ {
+		root := roots[i]
 		info, err := root.Stat(".")
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", label, err)
@@ -300,8 +310,8 @@ func lockLeaseRoots(ctx context.Context, roots []*os.Root) (func() error, error)
 		}
 		return errors.Join(errs...)
 	}
-	for _, root := range roots {
-		unlock, err := contextopt.LockDirectory(ctx, root)
+	for i := 0; i < len(roots) && i < maxLeaseRoots; i++ {
+		unlock, err := contextopt.LockDirectory(ctx, roots[i])
 		if err != nil {
 			return nil, errors.Join(err, unlockAll())
 		}
@@ -319,8 +329,11 @@ type leaseSnapshot struct {
 // scanLocalLeaseRoots tallies live local leases and their session keys across every locked root.
 func scanLocalLeaseRoots(ctx context.Context, roots []*os.Root) (leaseSnapshot, error) {
 	snapshot := leaseSnapshot{sessions: make(map[string]bool)}
-	for _, root := range roots {
-		count, err := scanExecutorLeases(ctx, localExecutor, "", root, snapshot.sessions)
+	if len(roots) > maxLeaseRoots {
+		return leaseSnapshot{}, fmt.Errorf("local lease scan: %d roots exceed the bound of %d", len(roots), maxLeaseRoots)
+	}
+	for i := 0; i < len(roots) && i < maxLeaseRoots; i++ {
+		count, err := scanExecutorLeases(ctx, localExecutor, "", roots[i], snapshot.sessions)
 		if err != nil {
 			return leaseSnapshot{}, err
 		}
@@ -332,8 +345,11 @@ func scanLocalLeaseRoots(ctx context.Context, roots []*os.Root) (leaseSnapshot, 
 // countLeaseRoots sums live leases across every root of one executor's accounting.
 func countLeaseRoots(ctx context.Context, name, ownName string, roots []*os.Root) (int, error) {
 	total := 0
-	for _, root := range roots {
-		count, err := countExecutorLeases(ctx, name, ownName, root)
+	if len(roots) > maxLeaseRoots {
+		return 0, fmt.Errorf("executor %s: %d lease roots exceed the bound of %d", name, len(roots), maxLeaseRoots)
+	}
+	for i := 0; i < len(roots) && i < maxLeaseRoots; i++ {
+		count, err := countExecutorLeases(ctx, name, ownName, roots[i])
 		if err != nil {
 			return 0, err
 		}

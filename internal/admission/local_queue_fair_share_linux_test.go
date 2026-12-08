@@ -17,6 +17,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cordanaLLM/praetor/internal/strictjson"
 )
 
 // clearSessionEnv blanks ambient session identifiers so a test starts with no session key.
@@ -207,9 +209,18 @@ func TestLocalQueueSessionFairShareReapsDeadPeers(t *testing.T) {
 		t.Fatal(err)
 	}
 	staleLease := filepath.Join(leaseDirs[0], "999999-dead.lock")
-	if err := os.WriteFile(staleLease, []byte("999999 1\n"+hashSessionKey("session-a")), 0o600); err != nil {
+	if err := os.WriteFile(staleLease, []byte("999999 1"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	staleSidecar := filepath.Join(leaseDirs[0], sessionSidecar("999999-dead.lock"))
+	if err := os.WriteFile(staleSidecar, []byte(hashSessionKey("session-a")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := os.Stat(staleSidecar); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("stale lease sidecar survived the reap: err %v", err)
+		}
+	})
 	w := queueFixtureWaiter()
 	stats := host(20, 50, 0)
 	aFirst := fixtureSessionTicket(t, ctx, dir, w, "session-a", queuePlain, 3)
@@ -237,10 +248,20 @@ func TestLocalQueueSessionKeyHashedAndPrecedence(t *testing.T) {
 	t.Setenv("CLAUDE_CODE_SESSION_ID", rawSession)
 	w := queueFixtureWaiter()
 	ticket := fixtureQueueTicket(t, ctx, w, 3)
-	wantHash := hashSessionKey(rawSession)
+	// Known SHA-256 vector, first 128 bits, computed outside the code under test (Python hashlib and sha256sum agree),
+	// so a regression of hashSessionKey to any fixed well-formed value fails (Sourcery on PR 2105).
+	const wantHash = "7cacf7f18ff01b455a799ee3fb539f10"
+	if got := hashSessionKey(rawSession); got != wantHash {
+		t.Fatalf("hashSessionKey(%q) = %q, want the SHA-256 vector %q", rawSession, got, wantHash)
+	}
 	rawWaiter, err := openQueueFixtureRoot(t, dir).ReadFile(ticket.name)
-	if err != nil || bytes.Contains(rawWaiter, []byte(rawSession)) || !bytes.Contains(rawWaiter, []byte(wantHash)) {
-		t.Fatalf("waiter disk bytes leaked or missed hash: %q, err %v", rawWaiter, err)
+	if err != nil || bytes.Contains(rawWaiter, []byte(rawSession)) || bytes.Contains(rawWaiter, []byte(wantHash)) {
+		t.Fatalf("waiter record leaked the session or kept the hash in the format released binaries read: %q, err %v", rawWaiter, err)
+	}
+	assertReleasedBinaryDecodesWaiter(t, rawWaiter)
+	sidecar, err := openQueueFixtureRoot(t, dir).ReadFile(sessionSidecar(ticket.name))
+	if err != nil || string(sidecar) != wantHash {
+		t.Fatalf("waiter session sidecar = %q, err %v, want %q", sidecar, err, wantHash)
 	}
 	assertQueuePoll(t, ctx, ticket, host(20, 50, 0), true)
 	assertKeyedLeaseAndInheritance(t, ctx, rawSession, wantHash)
@@ -255,15 +276,15 @@ func assertSessionKeyPrecedence(t *testing.T) {
 		"CLAUDE_CODE_REMOTE_SESSION_ID": "claude-remote",
 	}
 	getenv := func(k string) string { return env[k] }
-	if got := resolveSessionKey(getenv); got != hashSessionKey("praetor-override") {
+	if got := resolveSessionKey(getenv); got != "b1318035ad5a429455e2e40fa183cc83" { // SHA-256 of praetor-override
 		t.Fatalf("PRAETOR_SESSION_ID precedence: got %q", got)
 	}
 	env[praetorSessionEnv] = "   "
-	if got := resolveSessionKey(getenv); got != hashSessionKey("claude-local") {
+	if got := resolveSessionKey(getenv); got != "09df48642fb2e9f90d7b50140e2d445b" { // SHA-256 of claude-local
 		t.Fatalf("CLAUDE_CODE_SESSION_ID fallback: got %q", got)
 	}
 	delete(env, "CLAUDE_CODE_SESSION_ID")
-	if got := resolveSessionKey(getenv); got != hashSessionKey("claude-remote") {
+	if got := resolveSessionKey(getenv); got != "290b5563018d5dc2b528f874af6222b6" { // SHA-256 of claude-remote
 		t.Fatalf("CLAUDE_CODE_REMOTE_SESSION_ID fallback: got %q", got)
 	}
 	huge := strings.Repeat("s", 64<<10)
@@ -284,14 +305,80 @@ func assertKeyedLeaseAndInheritance(t *testing.T, ctx context.Context, rawSessio
 		t.Fatalf("lease files = %v, err %v", locks, err)
 	}
 	rawLease, err := openQueueFixtureRoot(t, leaseDirs[0]).ReadFile(filepath.Base(locks[0]))
-	if err != nil || bytes.Contains(rawLease, []byte(rawSession)) || !bytes.Contains(rawLease, []byte("\n"+wantHash)) {
-		t.Fatalf("lease disk bytes leaked or missed hash: %q, err %v", rawLease, err)
+	identity, idErr := localProcessIdentity(ctx, os.Getpid())
+	if err != nil || idErr != nil || string(rawLease) != identity {
+		// Released binaries compare the whole lease file with the holder identity (inheritedLocalLease), so the
+		// payload must stay the identity alone (Sourcery on PR 2105).
+		t.Fatalf("lease payload = %q, want exactly the holder identity %q (err %v, %v)", rawLease, identity, err, idErr)
 	}
-	identity, err := localProcessIdentity(ctx, os.Getpid())
-	if err != nil {
-		t.Fatal(err)
+	sidecar, err := openQueueFixtureRoot(t, leaseDirs[0]).ReadFile(sessionSidecar(filepath.Base(locks[0])))
+	if err != nil || string(sidecar) != wantHash || bytes.Contains(sidecar, []byte(rawSession)) {
+		t.Fatalf("lease session sidecar = %q, err %v, want %q", sidecar, err, wantHash)
 	}
 	if ok, err := localOwnerHasLease(ctx, os.Getpid(), identity); err != nil || !ok {
 		t.Fatalf("keyed local lease not recognized for owner: ok %t, err %v", ok, err)
+	}
+}
+
+// TestLocalQueueUnheldHeadHoldsItsSlot pins the anti-starvation rule across fair-share tiers (reply to Sourcery
+// on PR 2105): an unheld session's earlier head that fails its own memory threshold keeps its place ahead of a
+// held session's waiter that passes, so a stream of second-lease requests cannot starve it; once its threshold
+// passes it is admitted first.
+func TestLocalQueueUnheldHeadHoldsItsSlot(t *testing.T) {
+	ctx, dir := queueFixture(t)
+	w := queueFixtureWaiter()
+	stats := host(20, 50, 0)
+	aFirst := fixtureSessionTicket(t, ctx, dir, w, "session-a", queuePlain, 4)
+	assertQueuePoll(t, ctx, aFirst, stats, true)
+	strict := w
+	strict.Policy.MinAvailableBytes = 30 * gib
+	bStrict := fixtureSessionTicket(t, ctx, dir, strict, "session-b", queuePlain, 4)
+	aSecond := fixtureSessionTicket(t, ctx, dir, w, "session-a", queuePlain, 4)
+	v, drop, err := aSecond.poll(ctx, stats)
+	assertQueueRelease(t, drop)
+	if err != nil || v.Admit {
+		t.Fatalf("held session's waiter behind an unheld head that fails its threshold: verdict %+v, err %v, want queued", v, err)
+	}
+	roomy := host(40, 50, 0)
+	assertQueuePoll(t, ctx, bStrict, roomy, true)
+	assertQueuePoll(t, ctx, aSecond, roomy, true)
+}
+
+// releasedPendingWaiter mirrors the waiter record of the released binaries (before session keys), so a test can
+// decode a new record the way an older binary does during a rollout.
+type releasedPendingWaiter struct {
+	PID       int                `json:"pid"`
+	Identity  string             `json:"identity"`
+	Created   time.Time          `json:"created"`
+	Class     string             `json:"class"`
+	Label     string             `json:"label"`
+	Directory string             `json:"directory"`
+	Schedule  *localWaitSchedule `json:"schedule,omitempty"`
+}
+
+// assertReleasedBinaryDecodesWaiter decodes raw with the released record schema and strict options: a new keyed
+// record must stay valid to an older binary sharing the queue (Sourcery on PR 2105).
+func assertReleasedBinaryDecodesWaiter(t *testing.T, raw []byte) {
+	t.Helper()
+	var old releasedPendingWaiter
+	opts := strictjson.Options{MaxBytes: maxQueueRecord, MaxDepth: 2, MaxTokens: maxQueueTokens, RejectNull: true}
+	if err := strictjson.Decode(raw, &old, opts); err != nil || old.Schedule == nil {
+		t.Fatalf("released binary rejects the new waiter record: %v (record %q)", err, raw)
+	}
+}
+
+// TestLocalQueueOrphanSessionSidecarReaped verifies that a waiter sidecar whose record a released binary reaped is
+// removed on the next scan, while a sidecar with its record stays.
+func TestLocalQueueOrphanSessionSidecarReaped(t *testing.T) {
+	ctx, dir := queueFixture(t)
+	w := queueFixtureWaiter()
+	keyed := fixtureSessionTicket(t, ctx, dir, w, "session-a", queuePlain, 3)
+	orphan := filepath.Join(dir, "pending-123-gone"+sessionSidecarSuffix)
+	if err := os.WriteFile(orphan, []byte(hashSessionKey("session-z")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertQueuePoll(t, ctx, keyed, host(20, 50, 0), true)
+	if _, err := os.Stat(orphan); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("orphan sidecar survived the scan: err %v", err)
 	}
 }

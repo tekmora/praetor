@@ -47,13 +47,15 @@ const (
 
 // pendingLocalWaiter is the on-disk record of an outer local admission.
 type pendingLocalWaiter struct {
-	PID         int                `json:"pid"`
-	Identity    string             `json:"identity"`
-	Created     time.Time          `json:"created"`
-	Class       string             `json:"class"`
-	Label       string             `json:"label"`
-	Directory   string             `json:"directory"`
-	SessionHash string             `json:"session_hash,omitempty"`
+	PID       int       `json:"pid"`
+	Identity  string    `json:"identity"`
+	Created   time.Time `json:"created"`
+	Class     string    `json:"class"`
+	Label     string    `json:"label"`
+	Directory string    `json:"directory"`
+	// SessionHash lives in the record's sidecar (sessionSidecar), never in the JSON: released binaries decode
+	// records strictly and would reject an extra field (Sourcery on PR 2105).
+	SessionHash string             `json:"-"`
 	Schedule    *localWaitSchedule `json:"schedule,omitempty"`
 
 	invalidSchedule bool
@@ -283,9 +285,18 @@ func (ticket *localQueueTicket) publish(ctx context.Context, root *os.Root) erro
 	if err != nil {
 		return fmt.Errorf("local admission queue: pin %s: %w", root.Name(), err)
 	}
+	if ticket.record.SessionHash != "" {
+		// The sidecar is in place before the record appears; both land under the queue lock, so no scan sees a
+		// half-written sidecar.
+		if err := pinned.WriteFile(sessionSidecar(ticket.name), []byte(ticket.record.SessionHash), 0o600); err != nil {
+			return fmt.Errorf("local admission queue: publish %s: %w", sessionSidecar(ticket.name),
+				errors.Join(err, removeIfPresent(pinned, sessionSidecar(ticket.name)), pinned.Close()))
+		}
+	}
 	created, err := createLocalQueueSnapshot(ctx, pinned, ticket.name, data, 0o600)
 	if !created {
-		return fmt.Errorf("local admission queue: publish %s: %w", ticket.name, errors.Join(cmp.Or(err, os.ErrExist), pinned.Close()))
+		return fmt.Errorf("local admission queue: publish %s: %w", ticket.name,
+			errors.Join(cmp.Or(err, os.ErrExist), removeIfPresent(pinned, sessionSidecar(ticket.name)), pinned.Close()))
 	}
 	// A publish error can arrive after the link. Retain the handle for cleanup.
 	ticket.root = pinned
@@ -302,9 +313,9 @@ func (ticket localQueueTicket) remove(ctx context.Context) error {
 	}
 	err := ticket.root.Remove(ticket.name)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		err = nil
 	}
-	if err != nil {
+	if err = errors.Join(err, removeIfPresent(ticket.root, sessionSidecar(ticket.name))); err != nil {
 		return fmt.Errorf("local admission queue: remove %s: %w", ticket.name, err)
 	}
 	return ctx.Err()
@@ -349,6 +360,9 @@ func readLocalQueue(ctx context.Context, root *os.Root, bootID string, now time.
 		return nil, fmt.Errorf("local admission queue: %w", err)
 	}
 	queue := make(map[string]pendingLocalWaiter)
+	if err := reapOrphanSidecars(root, entries); err != nil {
+		return nil, fmt.Errorf("local admission queue: %w", err)
+	}
 	for _, entry := range entries {
 		name := entry.Name()
 		if !strings.HasPrefix(name, queuePrefix) || !strings.HasSuffix(name, queueSuffix) {
@@ -366,6 +380,26 @@ func readLocalQueue(ctx context.Context, root *os.Root, bootID string, now time.
 		}
 	}
 	return queue, ctx.Err()
+}
+
+// reapOrphanSidecars removes waiter sidecars whose record is gone, as a released binary that reaps a stale record
+// leaves its sidecar behind. The scan holds the queue lock, under which every record and sidecar is published.
+func reapOrphanSidecars(root *os.Root, entries []os.DirEntry) error {
+	names := make(map[string]bool, len(entries))
+	for i := 0; i < len(entries) && i < maxExecutorLeaseDirEntries; i++ {
+		names[entries[i].Name()] = true
+	}
+	var errs []error
+	for i := 0; i < len(entries) && i < maxExecutorLeaseDirEntries; i++ {
+		name := entries[i].Name()
+		if !strings.HasPrefix(name, queuePrefix) || !strings.HasSuffix(name, sessionSidecarSuffix) {
+			continue
+		}
+		if !names[strings.TrimSuffix(name, sessionSidecarSuffix)+queueSuffix] {
+			errs = append(errs, removeIfPresent(root, name))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // readLocalWaiter checks ownership before decoding schedule and display fields.
@@ -413,6 +447,14 @@ func readLiveWaiter(ctx context.Context, ticket localQueueTicket, data []byte, n
 	opts := strictjson.Options{MaxBytes: maxQueueRecord, MaxDepth: 2, MaxTokens: maxQueueTokens, RejectNull: true}
 	decoded := strictjson.Decode(data, &record, opts) == nil
 	if !decoded || !record.validDetails() {
+		return pendingLocalWaiter{invalidSchedule: true}, true, nil
+	}
+	sidecar, err := contextopt.ReadRootSnapshot(ctx, ticket.root, sessionSidecar(ticket.name))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return record, false, err
+	}
+	if record.SessionHash = parseSessionSidecar(sidecar); len(sidecar) > 0 && record.SessionHash == "" {
+		// A malformed key keeps the record counted but out of the order, as a malformed field does.
 		return pendingLocalWaiter{invalidSchedule: true}, true, nil
 	}
 	switch schedule := record.Schedule; {

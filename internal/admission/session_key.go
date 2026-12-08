@@ -18,8 +18,11 @@ const (
 	// sessionKeyHexLen is the bounded lowercase hex length (128 bits of SHA-256) stored on disk.
 	sessionKeyHexLen = 32
 
-	// maxLocalLeaseBytes bounds a local lease file ("<pid> <tick>\n<32-hex>" is at most 64 bytes).
+	// maxLocalLeaseBytes bounds a local lease file ("<pid> <tick>" is far below it).
 	maxLocalLeaseBytes = 128
+
+	// sessionSidecarSuffix names the file beside a lease or a waiter record that carries its hashed session key.
+	sessionSidecarSuffix = ".session"
 
 	// maxClientSessionEnvs bounds the client session variable lookup loop (HISS-02).
 	maxClientSessionEnvs = 16
@@ -75,23 +78,19 @@ func validSessionKey(key string) bool {
 	return err == nil
 }
 
-// formatLocalLease encodes the holder process identity and optional hashed session key.
-func formatLocalLease(identity, sessionKey string) string {
-	if sessionKey == "" {
-		return identity
-	}
-	return identity + "\n" + sessionKey
+// sessionSidecar names the file that carries the hashed session key of a lease ("<pid>-<token>.lock") or a waiter
+// record ("pending-<id>.json"). The lease payload and the record keep the format every released version reads: a
+// key inside them made older binaries miss an inherited lease and take a second one, and reject the record as
+// invalid (Sourcery on PR 2105). Older binaries list only .lock and pending-*.json names, so they skip the sidecar.
+func sessionSidecar(name string) string {
+	return strings.TrimSuffix(strings.TrimSuffix(name, ".lock"), ".json") + sessionSidecarSuffix
 }
 
-// parseLocalLease splits a local lease payload into its process identity and optional session key.
-// The third result reports whether any second line is a well-formed session key hash.
-func parseLocalLease(data []byte) (identity, sessionKey string, valid bool) {
-	first, rest, hasKey := strings.Cut(string(data), "\n")
-	if !hasKey {
-		return first, "", true
+// parseSessionSidecar returns the hashed session key a sidecar holds, or empty when it holds no well-formed key.
+func parseSessionSidecar(data []byte) string {
+	key := strings.TrimSpace(string(data))
+	if key == "" || !validSessionKey(key) {
+		return ""
 	}
-	if rest == "" || !validSessionKey(rest) {
-		return first, "", false
-	}
-	return first, rest, true
+	return key
 }

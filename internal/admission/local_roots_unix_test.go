@@ -485,3 +485,73 @@ func TestProcessGone(t *testing.T) {
 		}
 	}
 }
+
+// TestOpenLeaseRoots_RootBound_3D verifies the lease-root bound (HISS-02, Sourcery on PR 2105): maxLeaseRoots
+// directories open, one more is refused before any opens, and a scan or count over too many roots is refused.
+func TestOpenLeaseRoots_RootBound_3D(t *testing.T) {
+	dirs := make([]string, 0, maxLeaseRoots+1)
+	for i := 0; i <= maxLeaseRoots; i++ {
+		dirs = append(dirs, t.TempDir())
+	}
+	roots, closeRoots, err := openLeaseRoots("bound", dirs[:maxLeaseRoots])
+	if err != nil || len(roots) != maxLeaseRoots {
+		t.Fatalf("positive: %d dirs at the bound: roots=%d err=%v", maxLeaseRoots, len(roots), err)
+	}
+	if err := closeRoots(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if _, _, err := openLeaseRoots("bound", dirs); err == nil || !strings.Contains(err.Error(), "exceed the bound") {
+		t.Fatalf("negative: %d dirs past the bound: err=%v, want the bound refusal", len(dirs), err)
+	}
+	over := make([]*os.Root, maxLeaseRoots+1)
+	if _, err := scanLocalLeaseRoots(context.Background(), over); err == nil || !strings.Contains(err.Error(), "exceed the bound") {
+		t.Fatalf("boundary: scan over %d roots: err=%v, want the bound refusal", len(over), err)
+	}
+	if _, err := countLeaseRoots(context.Background(), "local", "", over); err == nil || !strings.Contains(err.Error(), "exceed the bound") {
+		t.Fatalf("boundary: count over %d roots: err=%v, want the bound refusal", len(over), err)
+	}
+}
+
+// TestScanExecutorLeases_OversizedHeldLease_3D verifies that a held local lease whose payload exceeds
+// maxLocalLeaseBytes counts as one unkeyed holder instead of failing the scan (Sourcery on PR 2105), that a
+// payload at the bound is read as before, and that an unheld oversized lease is removed as stale.
+func TestScanExecutorLeases_OversizedHeldLease_3D(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int
+		hold bool
+		want int
+	}{
+		{"positive_oversized_held_counts_unkeyed", maxLocalLeaseBytes + 1, true, 1},
+		{"boundary_payload_at_the_bound_counts", maxLocalLeaseBytes, true, 1},
+		{"negative_oversized_unheld_is_stale", maxLocalLeaseBytes + 1, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "peer.lock")
+			if err := os.WriteFile(path, []byte(strings.Repeat("x", tc.size)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.hold {
+				file, err := os.Open(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = file.Close() })
+				if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+					t.Fatal(err)
+				}
+			}
+			root, err := os.OpenRoot(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = root.Close() })
+			sessions := make(map[string]bool)
+			count, err := scanExecutorLeases(context.Background(), localExecutor, "", root, sessions)
+			if err != nil || count != tc.want || len(sessions) != 0 {
+				t.Fatalf("scan: count %d err %v sessions %v, want %d holders, no error, no key", count, err, sessions, tc.want)
+			}
+		})
+	}
+}

@@ -77,27 +77,34 @@ records, records from earlier boots, and records whose
 owners have exited or whose process IDs have been reused. A scan can establish that a
 record is abandoned even if its scheduling fields have the wrong type.
 
-The queue puts product completions first. Within each class it uses Linux monotonic
-registration order, with process ID and filename as tie-breakers. Wall time provides the
-displayed wait duration. Only the live head can claim a free slot, once its own host
-thresholds and builder cap allow it. While those checks hold the head, later requests
-wait for it to reserve, exit or reach its `--wait` deadline. This protects a head with
-higher resource requirements from starvation by a stream of smaller requests. The wait
-line shows queue position, the total number of pending requests, and the longest wait across both
-classes. When the head's host thresholds pass and its cap is reached, the line includes
-the occupancy, for example
+The queue ranks requests in two fair-share tiers, then by class and arrival: requests of
+sessions that hold no local lease come first, every other request second. Within a tier,
+product completions come first, then Linux monotonic registration order, with process ID and
+filename as tie-breakers. Session tier therefore overrides completion priority: a plain
+request of a session holding no lease ranks ahead of a completion request of a session that
+already holds one. Wall time provides the displayed wait duration. Only the live head of this
+order can claim a free slot, once its own host thresholds and builder cap allow it. While
+those checks hold the head, later requests wait for it to reserve, exit or reach its `--wait`
+deadline, whichever tier they are in. This protects a head with higher resource
+requirements from starvation by a stream of smaller requests, including second-lease
+requests of other sessions. The wait line shows queue position, the total number of pending
+requests, and the longest wait across both classes. When the head's host thresholds pass and
+its cap is reached, the line includes the occupancy, for example
 `admit: local builders 3 of 3 busy; queue position 1/4, oldest wait 3m12s`.
 
-Each pending request and held local lease records a bounded SHA-256 hash of the caller's session
-identifier (`PRAETOR_SESSION_ID` when set, otherwise `CLAUDE_CODE_SESSION_ID` or
+Each pending request and held local lease carries a bounded SHA-256 hash of the caller's
+session identifier (`PRAETOR_SESSION_ID` when set, otherwise `CLAUDE_CODE_SESSION_ID` or
 `CLAUDE_CODE_REMOTE_SESSION_ID`; raw values are never written, and unset environments record
-none). A request whose session key already holds at least one live local lease is not admitted
-while an eligible waiter with a different session key, or with no session key, is pending;
-sessions holding no lease remain unaffected and keep completions-first and monotonic
-first-come-first-served order across sessions, while the deferred wait line ends with
-`; session already holds a lease`. Dead lease holders and dead or expired waiters are reaped
-before ranking, and if every eligible pending waiter belongs to a session that already holds a
-lease, the oldest eligible waiter in class order still proceeds so the rule never deadlocks.
+none). The hash sits in a `.session` file beside the request record or lease file, so both keep
+the format that earlier releases read during a mixed-version rollout
+(`internal/admission/session_key.go`). A request whose session already holds a live local lease
+waits while a request of a session holding no lease is pending; its wait line ends with
+`; session already holds a lease`. Dead lease holders, dead or expired waiters and `.session`
+files whose record is gone are reaped before ranking. If every pending request belongs to a
+session that already holds a lease, the oldest in class order still proceeds, so the rule
+never deadlocks. The ranking is `compareScheduledWaiters` in
+`internal/admission/local_queue_unix.go`; the cases are in
+`internal/admission/local_queue_fair_share_linux_test.go`.
 
 A live head that stops polling, including one stopped by `SIGSTOP`, holds every
 later request until it resumes, exits, or its own `--wait` expires. Another waiter removes

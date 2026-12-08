@@ -146,6 +146,5 @@ func matchesLocalHolder(ctx context.Context, root *os.Root, name, identity strin
 	if err != nil {
 		return false, err
 	}
-	recordedIdentity, _, ok := parseLocalLease(recorded)
-	return ok && recordedIdentity == identity, ctx.Err()
+	return string(recorded) == identity, ctx.Err()
 }

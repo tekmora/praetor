@@ -236,8 +236,11 @@ func createExecutorLease(ctx context.Context, name string, root *os.Root, sessio
 	}
 	ownPath := filepath.Join(root.Name(), ownName)
 	if err := publishExecutorLease(ctx, name, root, tmpName, ownName, sessionKey); err != nil {
-		return "", nil, errors.Join(fmt.Errorf("executor %s: lease directory: %w", name, err), root.Remove(tmpName), unlock())
+		return "", nil, errors.Join(fmt.Errorf("executor %s: lease directory: %w", name, err), root.Remove(tmpName),
+			removeIfPresent(root, sessionSidecar(ownName)), unlock())
 	}
+	// The release outlives root, which its caller closes, so it removes by path like the lease itself.
+	sidecarPath := filepath.Join(root.Name(), sessionSidecar(ownName))
 	var once sync.Once
 	var releaseErr error
 	release := func() error {
@@ -246,24 +249,40 @@ func createExecutorLease(ctx context.Context, name string, root *os.Root, sessio
 			if errors.Is(removeErr, os.ErrNotExist) {
 				removeErr = nil
 			}
-			releaseErr = errors.Join(removeErr, unlock())
+			sidecarErr := os.Remove(sidecarPath)
+			if errors.Is(sidecarErr, os.ErrNotExist) {
+				sidecarErr = nil
+			}
+			releaseErr = errors.Join(removeErr, sidecarErr, unlock())
 		})
 		return releaseErr
 	}
 	return ownName, release, nil
 }
 
-// publishExecutorLease records the local holder's Linux process start tick and optional session key
-// under its exclusive lock before renaming the file into view. Remote leases need only the flock.
+// removeIfPresent removes name from root; a name already gone is no error.
+func removeIfPresent(root *os.Root, name string) error {
+	if err := root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// publishExecutorLease records the local holder's Linux process start tick under its exclusive lock, and the
+// optional session key in the lease's sidecar, before renaming the lease into view. Remote leases need only the flock.
 func publishExecutorLease(ctx context.Context, name string, root *os.Root, tmpName, ownName, sessionKey string) error {
 	if name == localExecutor {
 		identity, err := localProcessIdentity(ctx, os.Getpid())
 		if err != nil {
 			return err
 		}
-		content := formatLocalLease(identity, sessionKey)
-		if err := root.WriteFile(tmpName, []byte(content), 0o600); err != nil {
+		if err := root.WriteFile(tmpName, []byte(identity), 0o600); err != nil {
 			return err
+		}
+		if sessionKey != "" {
+			if err := root.WriteFile(sessionSidecar(ownName), []byte(sessionKey), 0o600); err != nil {
+				return err
+			}
 		}
 	}
 	return root.Rename(tmpName, ownName)
@@ -301,21 +320,22 @@ func scanExecutorLeases(ctx context.Context, name, ownName string, root *os.Root
 	return concurrent, nil
 }
 
-// inspectPeerLease probes one peer lock file and optionally reads its local session key.
+// inspectPeerLease probes one peer lock file and optionally reads its local session key from the lease's sidecar.
+// The flock alone decides that the slot is taken: a missing, oversized or malformed sidecar makes the holder
+// unkeyed and never fails the scan (Sourcery on PR 2105: one oversized lease failed every queue poll).
 func inspectPeerLease(ctx context.Context, name string, root *os.Root, entryName string, readKey bool) (bool, string, error) {
 	held, err := probeExecutorLease(ctx, name, root, entryName)
 	if err != nil || !held || !readKey {
 		return held, "", err
 	}
-	recorded, err := util.ReadLimitedIn(root, entryName, maxLocalLeaseBytes)
-	if errors.Is(err, os.ErrNotExist) {
-		return false, "", nil // Released since the flock check.
+	recorded, err := util.ReadLimitedIn(root, sessionSidecar(entryName), sessionKeyHexLen+1)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, util.ErrFileTooLarge) {
+		return true, "", ctx.Err()
 	}
 	if err != nil {
 		return false, "", fmt.Errorf("executor %s: %w", name, err)
 	}
-	_, sessionKey, _ := parseLocalLease(recorded)
-	return true, sessionKey, ctx.Err()
+	return true, parseSessionSidecar(recorded), ctx.Err()
 }
 
 // peerExecutorLeaseNames lists peer .lock filenames in root and refuses when total .lock files exceed maxExecutorLeaseFiles.
@@ -440,7 +460,7 @@ func probeExecutorLease(ctx context.Context, name string, root *os.Root, entryNa
 	if errors.Is(removeErr, os.ErrNotExist) {
 		removeErr = nil
 	}
-	if err := errors.Join(removeErr, unlock()); err != nil {
+	if err := errors.Join(removeErr, removeIfPresent(root, sessionSidecar(entryName)), unlock()); err != nil {
 		return false, fmt.Errorf("executor %s: remove stale lease %s: %w", name, entryName, err)
 	}
 	return false, nil

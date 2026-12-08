@@ -60,6 +60,11 @@ func writeQueueRecord(t *testing.T, dir, name string, record pendingLocalWaiter)
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if record.SessionHash != "" {
+		if err := os.WriteFile(filepath.Join(dir, sessionSidecar(name)), []byte(record.SessionHash), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return path
 }
 
