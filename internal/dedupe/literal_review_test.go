@@ -129,3 +129,66 @@ func TestScanRepo_PackageLiteralsNotCountedAsFunctions_3D(t *testing.T) {
 		}
 	})
 }
+
+// elidedChildFuncFile plants a function returning typeExpr{{fieldName: localName, S03..S11}}: one
+// slice element whose composite literal type is elided and inferred from typeExpr.
+func elidedChildFuncFile(fnName, params, preStmt, typeExpr, fieldName, localName string) string {
+	var b strings.Builder
+	b.WriteString("package sample\n\nfunc " + fnName + "(" + params + ") " + typeExpr + " {\n")
+	b.WriteString("\t" + localName + " := seed + \"!\"\n\t" + preStmt + "\n")
+	b.WriteString("\tv := " + typeExpr + "{{\n\t\t" + fieldName + ": " + localName + ",\n")
+	for i := 3; i <= 11; i++ {
+		fmt.Fprintf(&b, "\t\tS%02d: %q,\n", i, fmt.Sprintf("sv-%02d", i))
+	}
+	b.WriteString("\t}}\n\treturn v\n}\n")
+	return b.String()
+}
+
+// TestScanRepo_TruncatedTypeTable_3D verifies that a package whose type table reached the
+// type-spec cap before a build-variant struct declaration keeps struct-key behavior for every
+// literal, while a table that ends exactly at the cap still resolves (review of PR 2100).
+func TestScanRepo_TruncatedTypeTable_3D(t *testing.T) {
+	t.Run("negative_variant_struct_past_the_cap_keeps_field_names_distinct", func(t *testing.T) {
+		assertCleanScan(t, scanSources(t, map[string]string{
+			"go.mod":     plantedGoMod,
+			"types_0.go": "package sample\n\ntype PairStruct map[string]string\n",
+			"types_1.go": paddedStructTypesFile(1, 2048),
+			"types_2.go": paddedStructTypesFile(2049, 2047),
+			"types_9.go": pairStructDeclFile("sample"),
+			"a.go":       crossFileStructFuncFile("", "TruncA", "seed string", "s := seed; _ = s", "PairStruct", "F01", "F01"),
+			"b.go":       crossFileStructFuncFile("", "TruncB", "seed string, n int", "n += 2; _ = n", "PairStruct", "G01", "G01"),
+		}))
+	})
+	t.Run("boundary_table_ending_at_the_cap_still_resolves", func(t *testing.T) {
+		assertSingleDuplicateKind(t, scanSources(t, map[string]string{
+			"go.mod":     plantedGoMod,
+			"types_0.go": "package sample\n\ntype Table map[string]string\n",
+			"types_1.go": paddedStructTypesFile(1, 2048),
+			"types_2.go": paddedStructTypesFile(2049, 2047),
+			"a.go":       mapLiteralFuncFile("", "CapEndA", "aKey, bKey string", "s := aKey; _ = s", "Table", "aKey", "bKey"),
+			"b.go":       mapLiteralFuncFile("", "CapEndB", "xKey, yKey string, c int", "c += 2; _ = c", "Table", "xKey", "yKey"),
+		}), dedupe.CloneKindLiteral)
+	})
+}
+
+// TestScanRepo_GenericChildLiteralTypes_3D verifies that an elided child of an instantiated
+// generic slice is not resolved through a package type that shares the type parameter's name,
+// so struct field keys stay distinct (review of PR 2100).
+func TestScanRepo_GenericChildLiteralTypes_3D(t *testing.T) {
+	t.Run("negative_type_parameter_named_like_a_package_map_keeps_field_names", func(t *testing.T) {
+		assertCleanScan(t, scanSources(t, map[string]string{
+			"go.mod":   plantedGoMod,
+			"types.go": pairStructDeclFile("sample") + "\ntype Row map[string]string\n\ntype Batch[Row any] []Row\n",
+			"a.go":     elidedChildFuncFile("BatchA", "seed string", "s := seed; _ = s", "Batch[PairStruct]", "F01", "F01"),
+			"b.go":     elidedChildFuncFile("BatchB", "seed string, n int", "n += 2; _ = n", "Batch[PairStruct]", "G01", "G01"),
+		}))
+	})
+	t.Run("positive_generic_map_keys_still_normalize", func(t *testing.T) {
+		assertSingleDuplicateKind(t, scanSources(t, map[string]string{
+			"go.mod":   plantedGoMod,
+			"types.go": "package sample\n\ntype Row map[string]string\n\ntype Table[Row any] map[string]Row\n",
+			"a.go":     mapLiteralFuncFile("", "GenRowA", "aKey, bKey string", "s := aKey; _ = s", "Table[string]", "aKey", "bKey"),
+			"b.go":     mapLiteralFuncFile("", "GenRowB", "xKey, yKey string, c int", "c += 2; _ = c", "Table[string]", "xKey", "yKey"),
+		}), dedupe.CloneKindLiteral)
+	})
+}

@@ -687,6 +687,9 @@ type pkgTypeSpecs struct {
 	// declared more than once with different types (build-variant files of one package).
 	declared  map[string]string
 	ambiguous map[string]bool
+	// truncated is set when a type spec or declaration went unread past a collection bound: the
+	// table may then miss a build-variant struct declaration, so it is not used at all.
+	truncated bool
 }
 
 type scopeResolver struct {
@@ -772,12 +775,16 @@ func collectPackageNonStructTypes(ctx context.Context, repoPath string, goFiles 
 	return result, nil
 }
 
-// collectFile records package-level type declarations from file up to maxTypeSpecsPerPackage.
+// collectFile records package-level type declarations from file up to maxTypeSpecsPerPackage and
+// marks the table truncated when a declaration lies past a bound.
 func (p *pkgTypeSpecs) collectFile(file *ast.File) {
 	if file == nil {
 		return
 	}
-	for i := 0; i < len(file.Decls) && i < maxDeclsPerFile && p.count < maxTypeSpecsPerPackage; i++ {
+	if len(file.Decls) > maxDeclsPerFile {
+		p.truncated = true
+	}
+	for i := 0; i < len(file.Decls) && i < maxDeclsPerFile && !p.truncated; i++ {
 		gd, ok := file.Decls[i].(*ast.GenDecl)
 		if !ok || gd.Tok != token.TYPE {
 			continue
@@ -786,22 +793,104 @@ func (p *pkgTypeSpecs) collectFile(file *ast.File) {
 	}
 }
 
-// collectSpecs records map, array/slice, and identifier-alias type specs from specs up to maxTypeSpecsPerPackage.
+// collectSpecs records map, array/slice, and identifier-alias type specs from specs up to
+// maxTypeSpecsPerPackage and marks the table truncated when a type spec lies past a bound.
 func (p *pkgTypeSpecs) collectSpecs(specs []ast.Spec) {
-	for i := 0; i < len(specs) && i < maxDeclsPerFile && p.count < maxTypeSpecsPerPackage; i++ {
+	if len(specs) > maxDeclsPerFile {
+		p.truncated = true
+	}
+	for i := 0; i < len(specs) && i < maxDeclsPerFile && !p.truncated; i++ {
 		ts, ok := specs[i].(*ast.TypeSpec)
 		if !ok || ts.Name == nil {
 			continue
+		}
+		if p.count >= maxTypeSpecsPerPackage {
+			p.truncated = true
+			return
 		}
 		p.count++
 		p.noteDeclaration(ts)
 		switch ts.Type.(type) {
 		case *ast.MapType, *ast.ArrayType:
-			p.nonStruct[ts.Name.Name] = ts.Type
+			p.nonStruct[ts.Name.Name] = hideTypeParams(ts)
 		case *ast.Ident:
 			p.aliases = append(p.aliases, ts)
 		}
 	}
+}
+
+// typeParamPlaceholder stands for a generic type parameter in a stored type table entry. It is no
+// Go identifier, so an elided child literal of a parameter type never resolves to a package-level
+// type of the same name (Batch[Row any] []Row instantiated as Batch[Item]{{...}} is no Row literal).
+const typeParamPlaceholder = "<type parameter>"
+
+// maxTypeExprNodes bounds the nodes hideTypeParams copies from one type expression (HISS-02).
+const maxTypeExprNodes = 256
+
+// typeSlot is one type expression still to copy and the setter that stores its copy.
+type typeSlot struct {
+	src ast.Expr
+	set func(ast.Expr)
+}
+
+// hideTypeParams returns ts.Type, or for a generic spec a copy whose map, slice, array and pointer
+// parts name each type parameter by typeParamPlaceholder. Map keys and values stay map parts, so
+// direct generic-map key normalization is kept. The copy runs on an explicit stack (HISS-01).
+func hideTypeParams(ts *ast.TypeSpec) ast.Expr {
+	params := typeParamNames(ts)
+	if len(params) == 0 {
+		return ts.Type
+	}
+	var root ast.Expr
+	stack := []typeSlot{{src: ts.Type, set: func(e ast.Expr) { root = e }}}
+	for n := 0; len(stack) > 0; n++ {
+		if n >= maxTypeExprNodes {
+			return &ast.Ident{Name: typeParamPlaceholder}
+		}
+		slot := stack[len(stack)-1]
+		stack = append(stack[:len(stack)-1], copyTypeNode(slot, params)...)
+	}
+	return root
+}
+
+// typeParamNames returns the names of ts's type parameters.
+func typeParamNames(ts *ast.TypeSpec) map[string]bool {
+	names := make(map[string]bool)
+	if ts.TypeParams == nil {
+		return names
+	}
+	for i := 0; i < len(ts.TypeParams.List) && i < maxTypeExprNodes; i++ {
+		field := ts.TypeParams.List[i]
+		for j := 0; j < len(field.Names) && j < maxTypeExprNodes; j++ {
+			names[field.Names[j].Name] = true
+		}
+	}
+	return names
+}
+
+// copyTypeNode stores a copy of slot.src through slot.set and returns the child slots still to copy.
+func copyTypeNode(slot typeSlot, params map[string]bool) []typeSlot {
+	switch e := slot.src.(type) {
+	case *ast.Ident:
+		if params[e.Name] {
+			slot.set(&ast.Ident{NamePos: e.NamePos, Name: typeParamPlaceholder})
+			return nil
+		}
+	case *ast.MapType:
+		c := &ast.MapType{Map: e.Map}
+		slot.set(c)
+		return []typeSlot{{e.Key, func(x ast.Expr) { c.Key = x }}, {e.Value, func(x ast.Expr) { c.Value = x }}}
+	case *ast.ArrayType:
+		c := &ast.ArrayType{Lbrack: e.Lbrack, Len: e.Len}
+		slot.set(c)
+		return []typeSlot{{e.Elt, func(x ast.Expr) { c.Elt = x }}}
+	case *ast.StarExpr:
+		c := &ast.StarExpr{Star: e.Star}
+		slot.set(c)
+		return []typeSlot{{e.X, func(x ast.Expr) { c.X = x }}}
+	}
+	slot.set(slot.src)
+	return nil
 }
 
 // noteDeclaration records ts's printed type under its name and marks the name ambiguous when an
@@ -822,7 +911,11 @@ func (p *pkgTypeSpecs) noteDeclaration(ts *ast.TypeSpec) {
 // in different files (build variants the scanner cannot choose between) is left out, as are the
 // identifier definitions that name it, so its literals keep their key spellings as struct
 // literals do; then identifier definitions of the remaining map and slice types are propagated.
+// A truncated package gets an empty table, so all of its literals keep their key spellings.
 func (p *pkgTypeSpecs) resolved() map[string]ast.Expr {
+	if p.truncated {
+		return map[string]ast.Expr{}
+	}
 	aliases := make([]*ast.TypeSpec, 0, len(p.aliases))
 	for i := 0; i < len(p.aliases) && i < maxTypeSpecsPerPackage; i++ {
 		if !p.ambiguous[p.aliases[i].Name.Name] {
