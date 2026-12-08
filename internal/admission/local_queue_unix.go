@@ -38,8 +38,6 @@ const (
 	originTimeout   = 8 * time.Second
 	queuePlain      = "plain"
 	queueCompletion = "completion"
-	queuePrefix     = "pending-"
-	queueSuffix     = ".json"
 	maxQueueWaiters = 256
 	maxQueueRecord  = 16 << 10
 	maxQueueTokens  = 33

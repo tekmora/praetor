@@ -24,6 +24,12 @@ const (
 	// sessionSidecarSuffix names the file beside a lease or a waiter record that carries its hashed session key.
 	sessionSidecarSuffix = ".session"
 
+	// queuePrefix and queueSuffix name a waiter record (pending-<id>.json). The Linux queue writes the records;
+	// orphanSidecar maps a sidecar back to its record on every Unix target, so both live in this untagged file
+	// (CodeRabbit on PR 2105: the darwin build lost them when they sat in the linux-only queue file).
+	queuePrefix = "pending-"
+	queueSuffix = ".json"
+
 	// maxClientSessionEnvs bounds the client session variable lookup loop (HISS-02).
 	maxClientSessionEnvs = 16
 )
