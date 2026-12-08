@@ -304,13 +304,7 @@ func assertKeyedLeaseAndInheritance(t *testing.T, ctx context.Context, rawSessio
 	if err != nil || len(locks) != 1 {
 		t.Fatalf("lease files = %v, err %v", locks, err)
 	}
-	rawLease, err := openQueueFixtureRoot(t, leaseDirs[0]).ReadFile(filepath.Base(locks[0]))
-	identity, idErr := localProcessIdentity(ctx, os.Getpid())
-	if err != nil || idErr != nil || string(rawLease) != identity {
-		// Released binaries compare the whole lease file with the holder identity (inheritedLocalLease), so the
-		// payload must stay the identity alone (Sourcery on PR 2105).
-		t.Fatalf("lease payload = %q, want exactly the holder identity %q (err %v, %v)", rawLease, identity, err, idErr)
-	}
+	identity := assertLeasePayloadIsIdentity(t, ctx, leaseDirs[0], filepath.Base(locks[0]))
 	sidecar, err := openQueueFixtureRoot(t, leaseDirs[0]).ReadFile(sessionSidecar(filepath.Base(locks[0])))
 	if err != nil || string(sidecar) != wantHash || bytes.Contains(sidecar, []byte(rawSession)) {
 		t.Fatalf("lease session sidecar = %q, err %v, want %q", sidecar, err, wantHash)
@@ -318,6 +312,19 @@ func assertKeyedLeaseAndInheritance(t *testing.T, ctx context.Context, rawSessio
 	if ok, err := localOwnerHasLease(ctx, os.Getpid(), identity); err != nil || !ok {
 		t.Fatalf("keyed local lease not recognized for owner: ok %t, err %v", ok, err)
 	}
+}
+
+// assertLeasePayloadIsIdentity checks that the lease file holds exactly this process's identity: released binaries
+// compare the whole lease file with the holder identity (inheritedLocalLease), so the payload must stay the identity
+// alone (Sourcery on PR 2105). It returns the identity.
+func assertLeasePayloadIsIdentity(t *testing.T, ctx context.Context, dir, lockName string) string {
+	t.Helper()
+	rawLease, err := openQueueFixtureRoot(t, dir).ReadFile(lockName)
+	identity, idErr := localProcessIdentity(ctx, os.Getpid())
+	if err != nil || idErr != nil || string(rawLease) != identity {
+		t.Fatalf("lease payload = %q, want exactly the holder identity %q (err %v, %v)", rawLease, identity, err, idErr)
+	}
+	return identity
 }
 
 // TestLocalQueueUnheldHeadHoldsItsSlot pins the anti-starvation rule across fair-share tiers (reply to Sourcery

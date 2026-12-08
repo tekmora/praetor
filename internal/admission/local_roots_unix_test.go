@@ -528,30 +528,51 @@ func TestScanExecutorLeases_OversizedHeldLease_3D(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			path := filepath.Join(dir, "peer.lock")
-			if err := os.WriteFile(path, []byte(strings.Repeat("x", tc.size)), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if tc.hold {
-				file, err := os.Open(path)
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = file.Close() })
-				if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-					t.Fatal(err)
-				}
-			}
-			root, err := os.OpenRoot(dir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = root.Close() })
+			plantPeerLease(t, filepath.Join(dir, "peer.lock"), tc.size, tc.hold)
 			sessions := make(map[string]bool)
-			count, err := scanExecutorLeases(context.Background(), localExecutor, "", root, sessions)
+			count, err := scanExecutorLeases(context.Background(), localExecutor, "", openTestRoot(t, dir), sessions)
 			if err != nil || count != tc.want || len(sessions) != 0 {
 				t.Fatalf("scan: count %d err %v sessions %v, want %d holders, no error, no key", count, err, sessions, tc.want)
 			}
 		})
 	}
+}
+
+// plantPeerLease writes a lease payload of size bytes at path and, with hold, keeps an exclusive flock on it until
+// the test ends, as a live holder does.
+func plantPeerLease(t *testing.T, path string, size int, hold bool) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(strings.Repeat("x", size)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !hold {
+		return
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := file.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// openTestRoot opens dir as an os.Root closed when the test ends.
+func openTestRoot(t *testing.T, dir string) *os.Root {
+	t.Helper()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := root.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return root
 }
