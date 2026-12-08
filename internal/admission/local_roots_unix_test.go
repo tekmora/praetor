@@ -538,6 +538,107 @@ func TestScanExecutorLeases_OversizedHeldLease_3D(t *testing.T) {
 	}
 }
 
+// TestScanExecutorLeases_UnreadableSidecar_3D pins CodeRabbit's PR 2105 finding: a held lease whose sidecar cannot be
+// read counts as an unkeyed holder instead of failing the queue poll; context cancellation still fails the scan.
+func TestScanExecutorLeases_UnreadableSidecar_3D(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a mode-0 file, so the sidecar cannot be made unreadable")
+	}
+	key := strings.Repeat("a", sessionKeyHexLen)
+	for _, tc := range []struct {
+		name    string
+		mode    os.FileMode
+		cancel  bool
+		want    int
+		keyed   bool
+		wantErr bool
+	}{
+		{"positive_unreadable_sidecar_counts_unkeyed", 0, false, 1, false, false},
+		{"boundary_readable_sidecar_keeps_its_key", 0o600, false, 1, true, false},
+		{"negative_cancelled_scan_fails", 0, true, 0, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			plantPeerLease(t, filepath.Join(dir, "peer.lock"), 8, true)
+			sidecar := filepath.Join(dir, sessionSidecar("peer.lock"))
+			if err := os.WriteFile(sidecar, []byte(key), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(sidecar, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.cancel {
+				cancel()
+			}
+			sessions := make(map[string]bool)
+			count, err := scanExecutorLeases(ctx, localExecutor, "", openTestRoot(t, dir), sessions)
+			if (err != nil) != tc.wantErr || count != tc.want || sessions[key] != tc.keyed {
+				t.Fatalf("scan: count %d err %v keyed %v, want %d holders, error %v, keyed %v",
+					count, err, sessions[key], tc.want, tc.wantErr, tc.keyed)
+			}
+		})
+	}
+}
+
+// TestReadExecutorLeaseEntries_OrphanSidecars_3D pins CodeRabbit's PR 2105 finding: a sidecar whose lease or waiter
+// record is gone is reaped under the directory lock, so orphans that released binaries leave cannot fill the cap.
+func TestReadExecutorLeaseEntries_OrphanSidecars_3D(t *testing.T) {
+	planted := []string{"held.lock", "held.session", "gone.session", "pending-live.json", "pending-live.session",
+		"pending-gone.session"}
+	for _, tc := range []struct {
+		name     string
+		executor string
+		want     []string
+	}{
+		{"positive_orphans_reaped_owned_kept", localExecutor,
+			[]string{"held.lock", "held.session", "pending-live.json", "pending-live.session"}},
+		{"negative_remote_executor_keeps_every_entry", "remote", slices.Sorted(slices.Values(planted))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			plantEntries(t, dir, planted)
+			entries, err := readExecutorLeaseEntries(context.Background(), tc.executor, openTestRoot(t, dir))
+			if got := sortedEntryNames(entries); err != nil || !slices.Equal(got, tc.want) {
+				t.Fatalf("entries %v err %v, want %v", got, err, tc.want)
+			}
+		})
+	}
+	t.Run("boundary_a_full_cap_of_orphans_clears", func(t *testing.T) {
+		dir := t.TempDir()
+		orphans := make([]string, 0, maxExecutorLeaseDirEntries+1)
+		for i := range maxExecutorLeaseDirEntries {
+			orphans = append(orphans, fmt.Sprintf("orphan-%04d.session", i))
+		}
+		plantEntries(t, dir, append(orphans, "held.lock"))
+		entries, err := readExecutorLeaseEntries(context.Background(), localExecutor, openTestRoot(t, dir))
+		if got := sortedEntryNames(entries); err != nil || !slices.Equal(got, []string{"held.lock"}) {
+			t.Fatalf("entries %v err %v, want only held.lock", got, err)
+		}
+	})
+}
+
+// plantEntries creates an empty file for each name in dir.
+func plantEntries(t *testing.T, dir string, names []string) {
+	t.Helper()
+	for _, name := range names {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// sortedEntryNames returns the names of entries in lexical order.
+func sortedEntryNames(entries []os.DirEntry) []string {
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	slices.Sort(names)
+	return names
+}
+
 // plantPeerLease writes a lease payload of size bytes at path and, with hold, keeps an exclusive flock on it until
 // the test ends, as a live holder does.
 func plantPeerLease(t *testing.T, path string, size int, hold bool) {
