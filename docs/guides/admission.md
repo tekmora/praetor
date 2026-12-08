@@ -84,12 +84,17 @@ filename as tie-breakers. Session tier therefore overrides completion priority: 
 request of a session holding no lease ranks ahead of a completion request of a session that
 already holds one. Wall time provides the displayed wait duration. Only the live head of this
 order can claim a free slot, once its own host thresholds and builder cap allow it. While
-those checks hold the head, later requests wait for it to reserve, exit or reach its `--wait`
-deadline, whichever tier they are in. This protects a head with higher resource
-requirements from starvation by a stream of smaller requests, including second-lease
-requests of other sessions. The wait line shows queue position, the total number of pending
-requests, and the longest wait across both classes. When the head's host thresholds pass and
-its cap is reached, the line includes the occupancy, for example
+those checks hold the head, later requests that rank behind it wait for it to reserve, exit
+or reach its `--wait` deadline, whichever tier they are in. This protects a head with higher
+resource requirements from starvation by a stream of smaller requests, including
+second-lease requests of other sessions. A later request that ranks ahead of the head
+becomes the new head instead: a request of a session holding no lease when the head's
+session holds one, or a completion when the head is a plain request. The wait line shows
+queue position, the total number of pending requests, and the longest wait across both
+classes. While the host thresholds fail, that position is provisional: it is ranked without
+the session tiers, which need the lease directories, and the line carries no session
+suffix. When the head's host thresholds pass and its cap is reached, the line includes the
+occupancy, for example
 `admit: local builders 3 of 3 busy; queue position 1/4, oldest wait 3m12s`.
 
 Each pending request and held local lease carries a bounded SHA-256 hash of the caller's
@@ -98,9 +103,13 @@ session identifier (`PRAETOR_SESSION_ID` when set, otherwise `CLAUDE_CODE_SESSIO
 none). The hash sits in a `.session` file beside the request record or lease file, so both keep
 the format that earlier releases read during a mixed-version rollout
 (`internal/admission/session_key.go`). A request whose session already holds a live local lease
-waits while a request of a session holding no lease is pending; its wait line ends with
-`; session already holds a lease`. Dead lease holders, dead or expired waiters and `.session`
-files whose record is gone are reaped before ranking. If every pending request belongs to a
+waits while a request of a session holding no lease is pending; once the host thresholds
+pass, its wait line ends with `; session already holds a lease`. A `.session` file that is
+missing, oversized, malformed or unreadable leaves its holder unkeyed: the lease still counts
+toward the builder cap. During a mixed-version rollout a lease taken by an earlier release has
+no `.session` file, so its session cannot be recognized and that session's next request ranks
+as holding no lease. Dead lease holders, dead or expired waiters and `.session` files whose
+lease or record is gone are reaped before ranking. If every pending request belongs to a
 session that already holds a lease, the oldest in class order still proceeds, so the rule
 never deadlocks. The ranking is `compareScheduledWaiters` in
 `internal/admission/local_queue_unix.go`; the cases are in
