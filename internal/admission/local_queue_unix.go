@@ -360,9 +360,6 @@ func readLocalQueue(ctx context.Context, root *os.Root, bootID string, now time.
 		return nil, fmt.Errorf("local admission queue: %w", err)
 	}
 	queue := make(map[string]pendingLocalWaiter)
-	if err := reapOrphanSidecars(root, entries); err != nil {
-		return nil, fmt.Errorf("local admission queue: %w", err)
-	}
 	for _, entry := range entries {
 		name := entry.Name()
 		if !strings.HasPrefix(name, queuePrefix) || !strings.HasSuffix(name, queueSuffix) {
@@ -380,26 +377,6 @@ func readLocalQueue(ctx context.Context, root *os.Root, bootID string, now time.
 		}
 	}
 	return queue, ctx.Err()
-}
-
-// reapOrphanSidecars removes waiter sidecars whose record is gone, as a released binary that reaps a stale record
-// leaves its sidecar behind. The scan holds the queue lock, under which every record and sidecar is published.
-func reapOrphanSidecars(root *os.Root, entries []os.DirEntry) error {
-	names := make(map[string]bool, len(entries))
-	for i := 0; i < len(entries) && i < maxExecutorLeaseDirEntries; i++ {
-		names[entries[i].Name()] = true
-	}
-	var errs []error
-	for i := 0; i < len(entries) && i < maxExecutorLeaseDirEntries; i++ {
-		name := entries[i].Name()
-		if !strings.HasPrefix(name, queuePrefix) || !strings.HasSuffix(name, sessionSidecarSuffix) {
-			continue
-		}
-		if !names[strings.TrimSuffix(name, sessionSidecarSuffix)+queueSuffix] {
-			errs = append(errs, removeIfPresent(root, name))
-		}
-	}
-	return errors.Join(errs...)
 }
 
 // readLocalWaiter checks ownership before decoding schedule and display fields.

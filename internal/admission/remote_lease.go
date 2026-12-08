@@ -321,19 +321,17 @@ func scanExecutorLeases(ctx context.Context, name, ownName string, root *os.Root
 }
 
 // inspectPeerLease probes one peer lock file and optionally reads its local session key from the lease's sidecar.
-// The flock alone decides that the slot is taken: a missing, oversized or malformed sidecar makes the holder
-// unkeyed and never fails the scan (Sourcery on PR 2105: one oversized lease failed every queue poll).
+// The flock alone decides that the slot is taken: a missing, oversized, malformed or unreadable sidecar makes the
+// holder unkeyed and never fails the scan (Sourcery on PR 2105: one oversized lease failed every queue poll;
+// CodeRabbit on PR 2105: an unreadable sidecar failed WaitLocal). Only context cancellation propagates.
 func inspectPeerLease(ctx context.Context, name string, root *os.Root, entryName string, readKey bool) (bool, string, error) {
 	held, err := probeExecutorLease(ctx, name, root, entryName)
 	if err != nil || !held || !readKey {
 		return held, "", err
 	}
 	recorded, err := util.ReadLimitedIn(root, sessionSidecar(entryName), sessionKeyHexLen+1)
-	if errors.Is(err, os.ErrNotExist) || errors.Is(err, util.ErrFileTooLarge) {
-		return true, "", ctx.Err()
-	}
 	if err != nil {
-		return false, "", fmt.Errorf("executor %s: %w", name, err)
+		return true, "", ctx.Err()
 	}
 	return true, parseSessionSidecar(recorded), ctx.Err()
 }
@@ -372,9 +370,9 @@ func readExecutorLeaseEntries(ctx context.Context, name string, root *os.Root) (
 		}
 		capped := len(entries) > maxExecutorLeaseDirEntries
 		if name == localExecutor && pass < 2 {
-			entries, err = reapLocalSnapshotStages(ctx, root, entries, cutoff)
+			entries, err = reapLocalEntries(ctx, name, root, entries, cutoff)
 			if err != nil {
-				return nil, fmt.Errorf("executor %s: remove abandoned stage: %w", name, err)
+				return nil, err
 			}
 		}
 		if !capped {
@@ -386,6 +384,60 @@ func readExecutorLeaseEntries(ctx context.Context, name string, root *os.Root) (
 		// A capped read can leave unseen entries. Verify the listing after reaping.
 	}
 	return nil, fmt.Errorf("executor %s: %w (%d)", name, ErrExecutorLeaseCap, maxExecutorLeaseFiles)
+}
+
+// reapLocalEntries removes expired private stages and orphan session sidecars while the caller owns the directory
+// lock, so neither fills the directory cap.
+func reapLocalEntries(ctx context.Context, name string, root *os.Root, entries []os.DirEntry, cutoff time.Time) ([]os.DirEntry, error) {
+	entries, err := reapLocalSnapshotStages(ctx, root, entries, cutoff)
+	if err != nil {
+		return nil, fmt.Errorf("executor %s: remove abandoned stage: %w", name, err)
+	}
+	entries, err = reapOrphanSidecars(root, entries)
+	if err != nil {
+		return nil, fmt.Errorf("executor %s: remove orphan session sidecar: %w", name, err)
+	}
+	return entries, nil
+}
+
+// reapOrphanSidecars removes session sidecars whose lease or waiter record is gone, as a released binary that reaps
+// a stale lease or record leaves its sidecar behind (CodeRabbit on PR 2105: orphans fill the directory cap). The
+// caller holds the directory lock, under which every lease or record and its sidecar is published; each owner is
+// checked by name, so a capped listing never removes a sidecar whose owner it did not list.
+func reapOrphanSidecars(root *os.Root, entries []os.DirEntry) ([]os.DirEntry, error) {
+	kept := entries[:0]
+	for i := 0; i < len(entries) && i <= maxExecutorLeaseDirEntries; i++ {
+		name := entries[i].Name()
+		orphan, err := orphanSidecar(root, name)
+		if err != nil {
+			return nil, err
+		}
+		if !orphan {
+			kept = append(kept, entries[i])
+			continue
+		}
+		if err := removeIfPresent(root, name); err != nil {
+			return nil, err
+		}
+	}
+	return kept, nil
+}
+
+// orphanSidecar reports whether name is a session sidecar whose lease (.lock) or waiter record (.json) is absent.
+func orphanSidecar(root *os.Root, name string) (bool, error) {
+	if !strings.HasSuffix(name, sessionSidecarSuffix) {
+		return false, nil
+	}
+	base := strings.TrimSuffix(name, sessionSidecarSuffix)
+	owner := base + ".lock"
+	if strings.HasPrefix(base, queuePrefix) {
+		owner = base + queueSuffix
+	}
+	_, err := root.Lstat(owner)
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	return false, err
 }
 
 // readLeaseDirEntries reads one entry past the cap so callers can distinguish a full listing.
