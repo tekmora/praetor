@@ -60,6 +60,11 @@ func writeQueueRecord(t *testing.T, dir, name string, record pendingLocalWaiter)
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if record.SessionHash != "" {
+		if err := os.WriteFile(filepath.Join(dir, sessionSidecar(name)), []byte(record.SessionHash), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return path
 }
 
@@ -361,7 +366,7 @@ func assertQueueRecordRanked(t *testing.T, ctx context.Context, ticket localQueu
 	if err != nil {
 		t.Fatal(err)
 	}
-	position, _, skipped, err := localQueuePosition(queue, ticket.name)
+	position, _, skipped, _, err := localQueuePosition(queue, ticket.name, nil)
 	if err != nil || position != 1 || skipped != "" {
 		t.Fatalf("16 KiB record: position %d, skipped %q, err %v", position, skipped, err)
 	}
@@ -396,6 +401,7 @@ func TestLocalQueueRejectsInvalidFields(t *testing.T) {
 		{"relative directory", func(r *pendingLocalWaiter, _ *string) { r.Directory = "relative" }, false},
 		{"unknown class", func(r *pendingLocalWaiter, _ *string) { r.Class = "urgent" }, false},
 		{"empty label", func(r *pendingLocalWaiter, _ *string) { r.Label = "" }, false},
+		{"unhashed session key", func(r *pendingLocalWaiter, _ *string) { r.SessionHash = "raw-session-id" }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, dir := queueFixture(t)

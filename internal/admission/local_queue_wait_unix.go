@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/sentinel"
@@ -52,6 +53,10 @@ func (ticket *localQueueTicket) poll(ctx context.Context, stats sentinel.HostSta
 		verdict, release, err = ticket.pollLocked(ctx, roots, stats)
 		return err
 	})
+	if resultErr != nil && release != nil {
+		resultErr = errors.Join(resultErr, release())
+		verdict, release = Verdict{}, nil
+	}
 	return
 }
 
@@ -72,21 +77,22 @@ func (ticket *localQueueTicket) pollLocked(ctx context.Context, roots []*os.Root
 	if err != nil {
 		return Verdict{}, nil, err
 	}
-	position, oldest, skipped, err := localQueuePosition(queue, ticket.name)
+	position, oldest, skipped, _, err := localQueuePosition(queue, ticket.name, nil)
 	if err != nil {
 		return Verdict{}, nil, err
 	}
-	status := fmt.Sprintf("queue position %d/%d, oldest wait %s%s", position, len(queue), oldest, skipped)
+	status := formatQueueStatus(position, len(queue), oldest, skipped)
 	host := Judge(stats, schedule.Policy)
 	if !host.Admit {
 		return Verdict{Reason: host.Reason + "; " + status}, nil, nil
 	}
-	// Keep the live head first so a stream of smaller requests cannot starve it.
-	if position != 1 {
-		return Verdict{Reason: status + "; waiting for the head"}, nil, nil
-	}
 	host.Reason += skipped
-	return ticket.reserveLocalSlot(ctx, host, status)
+	return ticket.reserveLocalSlot(ctx, queue, host)
+}
+
+// formatQueueStatus formats the 1-based queue position, total count, oldest wait and skipped suffix.
+func formatQueueStatus(position, total int, oldest time.Duration, skipped string) string {
+	return fmt.Sprintf("queue position %d/%d, oldest wait %s%s", position, total, oldest, skipped)
 }
 
 // checkQueueRoot refuses to use a ticket whose pinned directory left the locked set.
@@ -107,23 +113,48 @@ func (ticket *localQueueTicket) checkQueueRoot(roots []*os.Root) error {
 	return errors.New("local admission queue directory changed")
 }
 
-// reserveLocalSlot checks the head's cap under the lease locks and retires its ticket on success.
-func (ticket *localQueueTicket) reserveLocalSlot(ctx context.Context, host Verdict, status string) (verdict Verdict, release func() error, resultErr error) {
+// reserveLocalSlot checks fair-share head order and the builder cap under the lease locks, retiring the ticket on admission.
+func (ticket *localQueueTicket) reserveLocalSlot(ctx context.Context, queue map[string]pendingLocalWaiter, host Verdict) (verdict Verdict, release func() error, resultErr error) {
 	limit := ticket.record.Schedule.Limit
 	resultErr = withLockedLeaseRoots(ctx, localExecutor, func(roots []*os.Root) error {
-		count, drop, err := reserveCappedLease(ctx, localExecutor, roots, limit)
-		release = drop
+		if len(roots) == 0 {
+			return fmt.Errorf("executor %s: no lease directory", localExecutor)
+		}
+		state, err := scanLocalLeaseRoots(ctx, roots)
 		if err != nil {
 			return err
 		}
-		if release == nil {
-			verdict.Reason = fmt.Sprintf("admit: local builders %d of %d busy; %s", count, limit, status)
+		position, oldest, skipped, yielded, err := localQueuePosition(queue, ticket.name, state.sessions)
+		if err != nil {
+			return err
+		}
+		status := formatQueueStatus(position, len(queue), oldest, skipped)
+		// Keep the live fair-share head first so neither unheld sessions nor higher-threshold heads are starved.
+		if position != 1 {
+			verdict.Reason = heldQueueReason(status, yielded)
 			return nil
+		}
+		if state.count >= limit {
+			verdict.Reason = fmt.Sprintf("admit: local builders %d of %d busy; %s", state.count, limit, status)
+			return nil
+		}
+		_, drop, err := reserveCountedLease(ctx, localExecutor, roots[0], state.count, ticket.record.SessionHash)
+		release = drop
+		if err != nil {
+			return err
 		}
 		verdict = host
 		return ticket.removePublished(ctx)
 	})
 	return
+}
+
+// heldQueueReason names session lease ownership when fair share defers the request, or the head otherwise.
+func heldQueueReason(status string, yielded bool) string {
+	if yielded {
+		return status + "; session already holds a lease"
+	}
+	return status + "; waiting for the head"
 }
 
 // retire serializes removal with any scan of the pinned root.

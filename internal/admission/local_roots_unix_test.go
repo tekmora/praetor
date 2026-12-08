@@ -485,3 +485,195 @@ func TestProcessGone(t *testing.T) {
 		}
 	}
 }
+
+// TestOpenLeaseRoots_RootBound_3D verifies the lease-root bound (HISS-02, Sourcery on PR 2105): maxLeaseRoots
+// directories open, one more is refused before any opens, and a scan or count over too many roots is refused.
+func TestOpenLeaseRoots_RootBound_3D(t *testing.T) {
+	dirs := make([]string, 0, maxLeaseRoots+1)
+	for i := 0; i <= maxLeaseRoots; i++ {
+		dirs = append(dirs, t.TempDir())
+	}
+	roots, closeRoots, err := openLeaseRoots("bound", dirs[:maxLeaseRoots])
+	if err != nil || len(roots) != maxLeaseRoots {
+		t.Fatalf("positive: %d dirs at the bound: roots=%d err=%v", maxLeaseRoots, len(roots), err)
+	}
+	if err := closeRoots(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if _, _, err := openLeaseRoots("bound", dirs); err == nil || !strings.Contains(err.Error(), "exceed the bound") {
+		t.Fatalf("negative: %d dirs past the bound: err=%v, want the bound refusal", len(dirs), err)
+	}
+	over := make([]*os.Root, maxLeaseRoots+1)
+	if _, err := scanLocalLeaseRoots(context.Background(), over); err == nil || !strings.Contains(err.Error(), "exceed the bound") {
+		t.Fatalf("boundary: scan over %d roots: err=%v, want the bound refusal", len(over), err)
+	}
+	if _, err := countLeaseRoots(context.Background(), "local", "", over); err == nil || !strings.Contains(err.Error(), "exceed the bound") {
+		t.Fatalf("boundary: count over %d roots: err=%v, want the bound refusal", len(over), err)
+	}
+}
+
+// TestScanExecutorLeases_OversizedHeldLease_3D verifies that a held local lease whose payload exceeds
+// maxLocalLeaseBytes counts as one unkeyed holder instead of failing the scan (Sourcery on PR 2105), that a
+// payload at the bound is read as before, and that an unheld oversized lease is removed as stale.
+func TestScanExecutorLeases_OversizedHeldLease_3D(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int
+		hold bool
+		want int
+	}{
+		{"positive_oversized_held_counts_unkeyed", maxLocalLeaseBytes + 1, true, 1},
+		{"boundary_payload_at_the_bound_counts", maxLocalLeaseBytes, true, 1},
+		{"negative_oversized_unheld_is_stale", maxLocalLeaseBytes + 1, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			plantPeerLease(t, filepath.Join(dir, "peer.lock"), tc.size, tc.hold)
+			sessions := make(map[string]bool)
+			count, err := scanExecutorLeases(context.Background(), localExecutor, "", openTestRoot(t, dir), sessions)
+			if err != nil || count != tc.want || len(sessions) != 0 {
+				t.Fatalf("scan: count %d err %v sessions %v, want %d holders, no error, no key", count, err, sessions, tc.want)
+			}
+		})
+	}
+}
+
+// TestScanExecutorLeases_UnreadableSidecar_3D pins CodeRabbit's PR 2105 finding: a held lease whose sidecar cannot be
+// read counts as an unkeyed holder instead of failing the queue poll; context cancellation still fails the scan.
+func TestScanExecutorLeases_UnreadableSidecar_3D(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a mode-0 file, so the sidecar cannot be made unreadable")
+	}
+	key := strings.Repeat("a", sessionKeyHexLen)
+	for _, tc := range []struct {
+		name    string
+		mode    os.FileMode
+		cancel  bool
+		want    int
+		keyed   bool
+		wantErr bool
+	}{
+		{"positive_unreadable_sidecar_counts_unkeyed", 0, false, 1, false, false},
+		{"boundary_readable_sidecar_keeps_its_key", 0o600, false, 1, true, false},
+		{"negative_cancelled_scan_fails", 0, true, 0, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			plantPeerLease(t, filepath.Join(dir, "peer.lock"), 8, true)
+			sidecar := filepath.Join(dir, sessionSidecar("peer.lock"))
+			if err := os.WriteFile(sidecar, []byte(key), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(sidecar, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.cancel {
+				cancel()
+			}
+			sessions := make(map[string]bool)
+			count, err := scanExecutorLeases(ctx, localExecutor, "", openTestRoot(t, dir), sessions)
+			if (err != nil) != tc.wantErr || count != tc.want || sessions[key] != tc.keyed {
+				t.Fatalf("scan: count %d err %v keyed %v, want %d holders, error %v, keyed %v",
+					count, err, sessions[key], tc.want, tc.wantErr, tc.keyed)
+			}
+		})
+	}
+}
+
+// TestReadExecutorLeaseEntries_OrphanSidecars_3D pins CodeRabbit's PR 2105 finding: a sidecar whose lease or waiter
+// record is gone is reaped under the directory lock, so orphans that released binaries leave cannot fill the cap.
+func TestReadExecutorLeaseEntries_OrphanSidecars_3D(t *testing.T) {
+	planted := []string{"held.lock", "held.session", "gone.session", "pending-live.json", "pending-live.session",
+		"pending-gone.session"}
+	for _, tc := range []struct {
+		name     string
+		executor string
+		want     []string
+	}{
+		{"positive_orphans_reaped_owned_kept", localExecutor,
+			[]string{"held.lock", "held.session", "pending-live.json", "pending-live.session"}},
+		{"negative_remote_executor_keeps_every_entry", "remote", slices.Sorted(slices.Values(planted))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			plantEntries(t, dir, planted)
+			entries, err := readExecutorLeaseEntries(context.Background(), tc.executor, openTestRoot(t, dir))
+			if got := sortedEntryNames(entries); err != nil || !slices.Equal(got, tc.want) {
+				t.Fatalf("entries %v err %v, want %v", got, err, tc.want)
+			}
+		})
+	}
+	t.Run("boundary_a_full_cap_of_orphans_clears", func(t *testing.T) {
+		dir := t.TempDir()
+		orphans := make([]string, 0, maxExecutorLeaseDirEntries+1)
+		for i := range maxExecutorLeaseDirEntries {
+			orphans = append(orphans, fmt.Sprintf("orphan-%04d.session", i))
+		}
+		plantEntries(t, dir, append(orphans, "held.lock"))
+		entries, err := readExecutorLeaseEntries(context.Background(), localExecutor, openTestRoot(t, dir))
+		if got := sortedEntryNames(entries); err != nil || !slices.Equal(got, []string{"held.lock"}) {
+			t.Fatalf("entries %v err %v, want only held.lock", got, err)
+		}
+	})
+}
+
+// plantEntries creates an empty file for each name in dir.
+func plantEntries(t *testing.T, dir string, names []string) {
+	t.Helper()
+	for _, name := range names {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// sortedEntryNames returns the names of entries in lexical order.
+func sortedEntryNames(entries []os.DirEntry) []string {
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	slices.Sort(names)
+	return names
+}
+
+// plantPeerLease writes a lease payload of size bytes at path and, with hold, keeps an exclusive flock on it until
+// the test ends, as a live holder does.
+func plantPeerLease(t *testing.T, path string, size int, hold bool) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(strings.Repeat("x", size)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !hold {
+		return
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := file.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// openTestRoot opens dir as an os.Root closed when the test ends.
+func openTestRoot(t *testing.T, dir string) *os.Root {
+	t.Helper()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := root.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return root
+}

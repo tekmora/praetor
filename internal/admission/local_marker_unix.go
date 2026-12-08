@@ -139,7 +139,7 @@ func matchesLocalHolder(ctx context.Context, root *os.Root, name, identity strin
 	if err != nil || !held {
 		return false, err
 	}
-	recorded, err := util.ReadLimitedIn(root, name, 64)
+	recorded, err := util.ReadLimitedIn(root, name, maxLocalLeaseBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil // Released since the flock check.
 	}
