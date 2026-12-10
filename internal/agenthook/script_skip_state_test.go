@@ -163,7 +163,8 @@ func TestScriptSkip_NoReadingBoundHidesASkip(t *testing.T) {
 
 // Positive, negative and boundary: the no-execution option counts as the shell sets it, the
 // last of -n, +n, -o noexec and +o noexec before the operand; a binary over the read bound
-// runs as a program and is not refused.
+// runs as a program and is not refused, while a script whose first line starts with a
+// binary magic but holds no NUL is read as the script bash runs.
 func TestScriptSkip_NoExecutionAndLargeBinaries(t *testing.T) {
 	hook := map[string]string{"hook.sh": "export SKIP=x\ngit commit -m x\n"}
 	runScriptCases(t, []scriptCase{
@@ -184,6 +185,18 @@ func TestScriptSkip_NoExecutionAndLargeBinaries(t *testing.T) {
 			files: map[string]string{"run.pyc": "\x6f\x0d\x0d\x0a\x00\x00SKIP"}},
 		{name: "large binary", command: "./tool status",
 			files: map[string]string{"tool": "\x7fELF\x02\x01\x01\x00" + strings.Repeat("x", maxScriptBytes+1)}},
+		{name: "large PE binary", command: "./tool status",
+			files: map[string]string{"tool": "MZ\x90\x00\x03" + strings.Repeat("x", maxScriptBytes+1)}},
+		// A magic alone makes no binary: bash runs these as scripts.
+		{name: "script starting MZ=1", command: "./tool", deny: true,
+			files: map[string]string{"tool": "MZ=1\nexport SKIP=ruff\ngit commit -m x\n"}},
+		{name: "sourced script starting MZ", command: "bash tools/commit.sh", deny: true,
+			files: map[string]string{"tools/commit.sh": "#!/bin/bash\nsource ./env.sh\ngit commit -m x\n",
+				"env.sh": "MZ=1\nexport SKIP=ruff\n", "tools/env.sh": "MZ=1\nexport SKIP=ruff\n"}},
+		{name: "fat magic then text", command: "bash tool", deny: true,
+			files: map[string]string{"tool": "\xca\xfe\xba\xbe\nexport SKIP=ruff\ngit commit -m x\n"}},
+		{name: "NUL past the first line", command: "./tool", deny: true,
+			files: map[string]string{"tool": "\x7fELF\nexport SKIP=ruff\ngit commit -m x\n\x00"}},
 	})
 }
 
