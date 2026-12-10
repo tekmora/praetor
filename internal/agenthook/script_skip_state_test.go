@@ -99,6 +99,12 @@ func TestScriptSkip_VariableStates(t *testing.T) {
 			files: map[string]string{"run.sh": "source \"${LIB:-./clean.sh}\"\n" + commit, "clean.sh": cleanEnv}},
 		{name: "never assigned takes the default", command: "bash run.sh", deny: true,
 			files: map[string]string{"run.sh": "source \"${LIB:-./bad.sh}\"\n" + commit, "bad.sh": exportSkip}},
+		{name: "bare read sets REPLY", command: "bash run.sh", notice: "$REPLY",
+			files: map[string]string{"run.sh": "REPLY=./clean.sh\nread\nsource \"$REPLY\"\n" + commit, "clean.sh": cleanEnv}},
+		{name: "single-quoted dollar is literal", command: "bash run.sh", notice: "'$CFG'",
+			files: map[string]string{"run.sh": "CFG=./clean.sh\nsource '$CFG'\n" + commit, "clean.sh": cleanEnv}},
+		{name: "escaped dollar is literal", command: "bash run.sh", notice: "$CFG",
+			files: map[string]string{"run.sh": "CFG=./clean.sh\nsource \"\\$CFG\"\n" + commit, "clean.sh": cleanEnv}},
 		{name: "relative after cd is unresolved", command: "bash run.sh", notice: "./env.sh",
 			files: map[string]string{"run.sh": "cd /\nsource ./env.sh\n" + commit, "env.sh": exportSkip}},
 	})
@@ -146,6 +152,9 @@ func TestScriptSkip_NoReadingBoundHidesASkip(t *testing.T) {
 			files: map[string]string{"run.sh": "GOFLAGS=x >/dev/null\nexport GOFLAGS\nmake commit\n"}},
 		{name: "shell then python", command: "sh shared.py; python3 shared.py", deny: true, reason: "SKIP='ruff'",
 			files: map[string]string{"shared.py": "import os\nos.environ['SKIP'] = 'ruff'\n"}},
+		{name: "prefix states that print alike", command: "A='x B:./bad.sh' bash run.sh; A=x B=./bad.sh bash run.sh", deny: true,
+			reason: "bad.sh sets", files: map[string]string{"run.sh": "source \"${B:-./clean.sh}\"\ngit commit -m x\n",
+				"clean.sh": cleanEnv, "bad.sh": exportSkip}},
 		{name: "one script two prefix states", command: "LIB=./clean.sh bash run.sh; LIB=./bad.sh bash run.sh", deny: true,
 			reason: "bad.sh sets", files: map[string]string{"run.sh": "source \"${LIB:-./clean.sh}\"\ngit commit -m x\n",
 				"clean.sh": cleanEnv, "bad.sh": exportSkip}},
@@ -165,6 +174,14 @@ func TestScriptSkip_NoExecutionAndLargeBinaries(t *testing.T) {
 		{name: "-o noexec checks only", command: "bash -o noexec hook.sh", files: hook},
 		{name: "+o noexec executes", command: "bash -o noexec +o noexec hook.sh", deny: true, files: hook},
 		{name: "+x executes", command: "bash +x hook.sh", deny: true, files: hook},
+		{name: "-nO extglob +n executes", command: "bash -nO extglob +n hook.sh", deny: true, files: hook},
+		{name: "-nO extglob checks only", command: "bash -nO extglob hook.sh", files: hook},
+		{name: "NUL in a comment is read", command: "bash run.sh", deny: true,
+			files: map[string]string{"run.sh": "#!/bin/bash\n# note \x00 here\nexport SKIP=ruff\ngit commit -m x\n"}},
+		{name: "NUL on the first line of a program", command: "./tool",
+			files: map[string]string{"tool": "x\x00y\nexport SKIP=ruff\ngit commit -m x\n"}},
+		{name: "compiled python is named", command: "python3 run.pyc", notice: "holds NUL bytes",
+			files: map[string]string{"run.pyc": "\x6f\x0d\x0d\x0a\x00\x00SKIP"}},
 		{name: "large binary", command: "./tool status",
 			files: map[string]string{"tool": "\x7fELF\x02\x01\x01\x00" + strings.Repeat("x", maxScriptBytes+1)}},
 	})
@@ -188,6 +205,7 @@ func TestScriptSkip_PythonWholeValuesAndRepositories(t *testing.T) {
 		{name: "def parameter cwd", deny: true, files: map[string]string{"run.py": "import subprocess\ndef report(cwd=None):\n    pass\n" + gitSkip}},
 		{name: "bare cwd name", deny: true, files: map[string]string{"run.py": "import subprocess\ndef report(cwd):\n    print(cwd)\n" + gitSkip}},
 		{name: "cwd keyword", files: map[string]string{"run.py": "import subprocess\nsubprocess.run(['git', 'commit', '" + noVerify + "'], cwd=tmp)\n"}},
+		{name: "parameter default", files: map[string]string{"run.py": "def render(SKIP='fast'):\n    return SKIP\n"}},
 	}
 	for i := range cases {
 		cases[i].command = "python3 run.py"
