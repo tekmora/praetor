@@ -53,7 +53,10 @@ type JobTimeoutOptions struct {
 	Today         time.Time
 	Reader        JobTimeoutReader
 	OfflineReason string
-	Branch        string
+	// Skipped marks an OfflineReason that a temporary refusal of the forge read caused, such
+	// as a gh guard wrapper while the login keyring is locked: the path line reads [SKIP].
+	Skipped bool
+	Branch  string
 }
 
 type jobTimeoutFinding struct {
@@ -160,6 +163,9 @@ func formatJobTimeoutPathInfo(canMeasure bool, opts JobTimeoutOptions, report wo
 		reason := opts.OfflineReason
 		if reason == "" {
 			reason = "no forge reader or branch available"
+		}
+		if opts.Skipped {
+			return fmt.Sprintf("[SKIP] %s: measured path not run, static path only (%s)", jobTimeoutGate, reason)
 		}
 		return fmt.Sprintf("[INFO] %s: static path only (%s)", jobTimeoutGate, reason)
 	}

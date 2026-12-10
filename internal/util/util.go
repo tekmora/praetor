@@ -749,19 +749,53 @@ func ResolveAuthToken(explicitToken string) string {
 // The gh CLI fallback inherits the context deadline, or DefaultCommandTimeout when the
 // context carries none.
 func ResolveAuthTokenContext(ctx context.Context, explicitToken string) string {
+	token, _ := ResolveAuthTokenRefusal(ctx, explicitToken)
+	return token
+}
+
+// TempFailExit is the exit status (EX_TEMPFAIL, sysexits.h) with which a gh on PATH refuses a
+// call for a temporary reason it names on its first standard error line: a guard wrapper that
+// refuses while the login keyring is locked, instead of letting gh wait on the keyring until
+// the caller's deadline.
+const TempFailExit = 75
+
+// maxRefusalBytes bounds the standard error a token lookup keeps for its refusal line.
+const maxRefusalBytes = 4096
+
+// ResolveAuthTokenRefusal resolves a token as ResolveAuthTokenContext does, and when the gh
+// CLI exits TempFailExit it also returns that refusal's first standard error line, so the
+// caller reports a skip naming the reason rather than a missing token or a deadline error. A
+// lookup that fails any other way returns no refusal.
+func ResolveAuthTokenRefusal(ctx context.Context, explicitToken string) (token, refusal string) {
 	if explicitToken != "" {
-		return explicitToken
+		return explicitToken, ""
 	}
-	if tok := os.Getenv("GITHUB_TOKEN"); tok != "" {
-		return tok
+	for _, name := range []string{"GITHUB_TOKEN", "GH_TOKEN"} {
+		if tok := os.Getenv(name); tok != "" {
+			return tok, ""
+		}
 	}
-	if tok := os.Getenv("GH_TOKEN"); tok != "" {
-		return tok
+	ctx, cancel := ensureDeadline(ctx, DefaultCommandTimeout)
+	defer cancel()
+	result, err := RunCommandBytes(ctx, "", "gh", maxRefusalBytes, "auth", "token")
+	if err == nil {
+		return strings.TrimSpace(string(result.Stdout)), ""
 	}
-	if out, err := RunCommand(ctx, "", "gh", "auth", "token"); err == nil {
-		return strings.TrimSpace(out)
+	return "", tempFailRefusal(err, result.Stderr)
+}
+
+// tempFailRefusal is the first standard error line of a command that exited TempFailExit, or a
+// line naming the exit status when it printed none; "" for any other failure.
+func tempFailRefusal(err error, stderr []byte) string {
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != TempFailExit {
+		return ""
 	}
-	return ""
+	first, _, _ := strings.Cut(strings.TrimSpace(string(stderr)), "\n")
+	if first = strings.TrimSpace(first); first != "" {
+		return first
+	}
+	return fmt.Sprintf("gh exited %d (temporary failure) and named no reason", TempFailExit)
 }
 
 // commandEnvironmentKey scopes subprocess environment to one operation tree.

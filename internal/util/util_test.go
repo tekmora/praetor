@@ -1255,3 +1255,54 @@ func TestWriteFileConfinedExclusive_Boundary_SwapAfterCheck(t *testing.T) {
 		t.Errorf("expected the root-less exclusive write to follow the swapped link, stat err = %v", err)
 	}
 }
+
+// keyringRefusalLine is the line the fleet's gh guard wrapper prints when it refuses a call
+// while the login keyring memo reads locked (tools/planning/gh_guard.py in the operator repo).
+const keyringRefusalLine = "gh_guard: keyring locked: keyring memo reads locked since 2026-12-10 04:44:25 " +
+	"(probe after gh failure); the login keyring must be unlocked by the operator; no gh call ran"
+
+// writeGHStub writes a POSIX shell gh into a fresh PATH directory and clears the token variables.
+func writeGHStub(t *testing.T, script string) {
+	t.Helper()
+	stubDir := t.TempDir()
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission, go_file-permissions_rule-fileperm -- the gh stub must be executable.
+	if err := os.WriteFile(filepath.Join(stubDir, "gh"), []byte(script), 0o700); err != nil {
+		t.Fatalf("write gh stub: %v", err)
+	}
+	t.Setenv("PATH", stubDir)
+	t.Setenv("GITHUB_TOKEN", "")
+	t.Setenv("GH_TOKEN", "")
+}
+
+// Positive, negative and boundary: a gh that exits 75 (EX_TEMPFAIL) is a refusal named by its
+// first standard error line, returned at once rather than after the deadline; a gh that exits
+// 75 silently still names the exit; any other failure is no refusal; a token wins.
+func TestResolveAuthTokenRefusal_TempFailNamesTheReason(t *testing.T) {
+	if os.PathSeparator == '\\' {
+		t.Skip("POSIX shell stub required")
+	}
+	cases := []struct {
+		name, script, token, refusal string
+	}{
+		{"guard refusal", "#!/bin/sh\necho '" + keyringRefusalLine + "' >&2\necho second line >&2\nexit 75\n", "", keyringRefusalLine},
+		{"silent temporary failure", "#!/bin/sh\nexit 75\n", "", "gh exited 75 (temporary failure) and named no reason"},
+		{"other failure", "#!/bin/sh\necho 'not logged in' >&2\nexit 1\n", "", ""},
+		{"token", "#!/bin/sh\necho gh-cli-token\n", "gh-cli-token", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			writeGHStub(t, tc.script)
+			start := time.Now()
+			token, refusal := ResolveAuthTokenRefusal(t.Context(), "")
+			if token != tc.token || refusal != tc.refusal {
+				t.Fatalf("got token %q refusal %q, want %q and %q", token, refusal, tc.token, tc.refusal)
+			}
+			if elapsed := time.Since(start); elapsed > time.Second {
+				t.Fatalf("the lookup took %v, want under a second", elapsed)
+			}
+			if got := ResolveAuthTokenContext(t.Context(), ""); got != tc.token {
+				t.Fatalf("ResolveAuthTokenContext: got %q, want %q", got, tc.token)
+			}
+		})
+	}
+}

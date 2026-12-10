@@ -186,6 +186,16 @@ func TestJobTimeout_PathNaming(t *testing.T) {
 	if !strings.Contains(offlineOut, "[INFO] job-timeout: static path only (--offline)") {
 		t.Errorf("offline output must name static path reason; got:\n%s", offlineOut)
 	}
+	skippedOut, err := AuditJobTimeouts(t.Context(), JobTimeoutOptions{
+		Root: root, Today: time.Now(), OfflineReason: "forge not read, skipped: gh refused the token read: keyring locked", Skipped: true,
+	})
+	if err != nil {
+		t.Fatalf("skipped error: %v", err)
+	}
+	wantSkip := "[SKIP] job-timeout: measured path not run, static path only (forge not read, skipped: gh refused the token read: keyring locked)"
+	if !strings.Contains(skippedOut, wantSkip) || strings.Contains(skippedOut, "[INFO] job-timeout: static path only") {
+		t.Errorf("a skipped forge read must read [SKIP] with its reason; got:\n%s", skippedOut)
+	}
 	reader := &fakeJobTimeoutReader{
 		histories: map[string]WorkflowRunHistory{
 			"a.yml": {Known: true, Completed: []WorkflowRunRecord{{ID: 10, Conclusion: "success"}}},

@@ -601,9 +601,9 @@ func auditWorkflowTriggers(ctx context.Context, manifest *config.Manifest, rootD
 	case offline:
 		notRead = "--offline"
 	default:
-		token := resolveActionsToken(ctx)
+		token, notMade, _ := actionsToken(ctx)
 		if token == "" {
-			notRead = "no forge token: set GITHUB_TOKEN or GH_TOKEN, or sign in with gh"
+			notRead = notMade
 		} else {
 			reader = forge.NewGitHubDriver(token, actionsForgeEndpoint)
 		}
@@ -647,6 +647,7 @@ func auditJobTimeouts(ctx context.Context, manifest *config.Manifest, rootDir st
 		Today:         time.Now(),
 		Reader:        live.reader,
 		OfflineReason: offlineReason,
+		Skipped:       live.skipped,
 		Branch:        branch,
 	})
 	if err != nil {

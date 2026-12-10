@@ -29,7 +29,7 @@ func TestMain(m *testing.M) {
 		os.Exit(code)
 	}
 	installManifestPath = func() (string, error) { return "", nil }
-	resolveActionsToken = func(context.Context) string { return "" }
+	resolveActionsToken = func(context.Context) (string, string) { return "", "" }
 	adoptCollaborators = nil
 	isolatedEnvs := []string{config.FleetConfigEnv, config.WorkstationConfigEnv, frameworkDirEnv}
 	if err := testsupport.UnsetCIRunnerEnv(); err != nil {
