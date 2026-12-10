@@ -146,6 +146,9 @@ func TestScriptSkip_NoReadingBoundHidesASkip(t *testing.T) {
 			files: map[string]string{"run.sh": "GOFLAGS=x >/dev/null\nexport GOFLAGS\nmake commit\n"}},
 		{name: "shell then python", command: "sh shared.py; python3 shared.py", deny: true, reason: "SKIP='ruff'",
 			files: map[string]string{"shared.py": "import os\nos.environ['SKIP'] = 'ruff'\n"}},
+		{name: "one script two prefix states", command: "LIB=./clean.sh bash run.sh; LIB=./bad.sh bash run.sh", deny: true,
+			reason: "bad.sh sets", files: map[string]string{"run.sh": "source \"${LIB:-./clean.sh}\"\ngit commit -m x\n",
+				"clean.sh": cleanEnv, "bad.sh": exportSkip}},
 	})
 }
 

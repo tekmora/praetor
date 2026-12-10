@@ -99,14 +99,17 @@ type scriptFile struct {
 	parent *shellScript
 }
 
-// key tells the reads of one file apart: a path read as shell and as Python, or sourced from
-// two scripts with their own state, is read once each; a cycle stops at maxScriptFiles.
+// key tells the reads of one file apart: a path read as shell and as Python, sourced from two
+// scripts, or run with another $0, directory or variables (LIB=./a.sh bash run.sh; LIB=./b.sh
+// bash run.sh) is read once each; a cycle in one state stops here, one that changes state at
+// maxScriptFiles. fmt prints the variable maps in key order.
 func (f scriptFile) key() string {
 	parent := ""
 	if f.parent != nil {
 		parent = f.parent.path
 	}
-	return fmt.Sprintf("%s\x00%t\x00%t\x00%s", f.path, f.python, f.direct, parent)
+	return fmt.Sprintf("%s\x00%t\x00%t\x00%s\x00%s\x00%s\x00%s\x00%v\x00%v", f.path, f.python, f.direct, parent,
+		f.zero, f.self, f.start.cwd, f.start.vars, f.start.unknown)
 }
 
 // scriptSkipRefusal judges the script files command runs from workDir and the files they
