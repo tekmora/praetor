@@ -217,6 +217,9 @@ func (s *shellScript) scriptDirValue(spelling string) string {
 // links for pwd -P; the spelling when the directory it runs in is unknown.
 func (s *shellScript) cdValue(spelling, dir string) string {
 	match := scriptDirSpelling.FindStringSubmatch(spelling)
+	if len(match) < 2 {
+		return spelling
+	}
 	abs, ok := s.absolute(filepath.Join(dir, match[1]))
 	if !ok {
 		return spelling
