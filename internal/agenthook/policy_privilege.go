@@ -71,8 +71,11 @@ func launcherCommandPrefix(program func(string) string, positional string) strin
 		launchers = append(launchers, launcher)
 	}
 	assignment := `[A-Za-z_][A-Za-z0-9_]*=(?:` + privilegeWord + `)?` + shellBlank
+	// A shell keyword before a command keeps it in command position: the 20-watts poll ran busctl as
+	// "while true; do timeout 8 busctl ...; done" (answer engine-keyring-defences-r3-20261210-scope).
+	keyword := `(?:!|if|then|else|elif|do|while|until)` + shellBlank
 	position := `(?:\A|[\n;&|(\x60]|\x22` + privilegeDoubleText + `(?:\$\(|\x60))`
-	return `\A` + privilegeData + position + `[ \t]*(?:` + assignment + `|` + strings.Join(launchers, `|`) + `)*`
+	return `\A` + privilegeData + position + `[ \t]*(?:` + assignment + `|` + keyword + `|` + strings.Join(launchers, `|`) + `)*`
 }
 
 // privilegeFlagExcept matches an option token except the exact flags taking a

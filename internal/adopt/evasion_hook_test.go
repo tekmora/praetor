@@ -697,11 +697,25 @@ func TestInterceptorPrefiltersMatchTheGoPolicy(t *testing.T) {
 	}
 	current := loadInterceptorModule(t, python, script)
 	previous := renderedModule(t, python, string(readFixtureDir(t, priorEvasionFixtures)["unfiltered-privilege.block_evasion.py"]))
-	oldRules := slices.DeleteFunc(current.Rules, func(rule [2]string) bool {
-		return !slices.Contains(previous.Rules, rule)
-	})
-	if !slices.Equal(oldRules, previous.Rules) {
-		t.Fatal("a rule from the unfiltered rendering changed or moved")
+	sources := map[string]bool{}
+	for _, rule := range agenthook.BuiltinRules() {
+		sources[rule.Source] = true
+	}
+	// The prefilter changes no rule text: every rendered pattern is an engine source, and every rule
+	// of the unfiltered rendering is rendered as it was or, where the engine policy changed its
+	// pattern since (the keyring rule and the shell-keyword command position, answer
+	// engine-keyring-defences-r3-20261210-scope), with the same refusal under an engine source.
+	for _, rule := range current.Rules {
+		if !sources[rule[0]] {
+			t.Fatalf("rendered pattern is no engine source: %.80q", rule[0])
+		}
+	}
+	for _, old := range previous.Rules {
+		if !slices.Contains(current.Rules, old) && !slices.ContainsFunc(current.Rules, func(rule [2]string) bool {
+			return rule[1] == old[1]
+		}) {
+			t.Fatalf("a rule of the unfiltered rendering lost its refusal: %.80q", old[1])
+		}
 	}
 	if !reflect.DeepEqual(current.Prefilters, want) || len(current.Prefilters) == 0 {
 		t.Errorf("prefilters %v, want %v", current.Prefilters, want)

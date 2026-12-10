@@ -10,7 +10,7 @@ const (
 	keyringInvariant = "fleet-keyring-probe-crash-20261025"
 	keyringMessage   = "Secret Service read or unlock prohibited. Read keyring memo wf/keyring-state.json in planning data folder"
 	keyringService   = "org.freedesktop.secrets"
-	keyringUnlock    = "--unlock"
+	keyringTool      = "secret-tool"
 	keyringBreak     = ` \t\r\n;&|()<>\x60`
 	keyringEnd       = `(?:[` + keyringBreak + `]|$)`
 	keyringPathChar  = keyringBreak + `\x22\x27\\`
@@ -23,7 +23,7 @@ const (
 	keyringOptionArgs = `(?:` + shellBlank + `(?:(?:` + keyringNonDash + `|-` + keyringNonDash + `|--` + keyringAtom + `)` + keyringAtom + `*|-))*`
 )
 
-var keyringLiterals = []string{keyringService, keyringUnlock}
+var keyringLiterals = []string{keyringService, keyringTool}
 
 var keyringCommandSource = keyringCommandRule()
 
@@ -38,7 +38,10 @@ func keyringLiteral(word string) string {
 	return `(?:` + word + `|\x22` + word + `\x22|\x27` + word + `\x27)`
 }
 
-// keyringCommandRule matches a D-Bus service target or the secret-tool unlock flag.
+// keyringCommandRule matches a D-Bus service target or any secret-tool run: the tool reads,
+// writes or unlocks the Secret Service whatever its subcommand (answer
+// engine-keyring-defences-r3-20261210-scope, after a session polled the Locked property in a
+// Monitor loop).
 // The anchored prefix parses quoted data in one way. At each command boundary the
 // launcher alternatives and blank-delimited argument runs have disjoint token
 // parses, bounding Python re to quadratic work across candidate boundaries.
@@ -50,8 +53,7 @@ func keyringCommandRule() string {
 	gdbus := keyringProgram("gdbus") + shellBlank + `(?:(?:call|introspect|monitor|emit|wait)` +
 		keyringOptionArgs + shellBlank + `(?:--dest|-d)(?:=|` + shellBlank + `)|wait(?:` + shellBlank + `--session)?` + shellBlank + `)` + target
 	dbusSend := keyringProgram("dbus-send") + `(?:` + shellBlank + `--` + keyringAtom + `+)*` + shellBlank + `--dest=` + target
-	secretTool := keyringProgram("secret-tool") + shellBlank + `search` + keyringOptionArgs +
-		shellBlank + keyringLiteral(keyringUnlock) + keyringEnd
+	secretTool := keyringProgram(keyringTool) + keyringEnd
 	return launcherCommandPrefix(keyringProgram, keyringValue) + `(?:` + strings.Join([]string{busctl, gdbus, dbusSend, secretTool}, `|`) + `)`
 }
 
