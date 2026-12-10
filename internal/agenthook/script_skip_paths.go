@@ -48,6 +48,7 @@ var (
 	variableSpelling  = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
 	pathAssignment    = regexp.MustCompile(`(?s)^([A-Za-z_][A-Za-z0-9_]*)=(.*)$`)
 	shellName         = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	literalExpansion  = regexp.MustCompile("'[^']*[$\x60][^']*'|\\\\[$\x60]")
 	quoteRemover      = strings.NewReplacer(`"`, "", `'`, "")
 	unresolvedLetters = "$`"
 )
@@ -134,6 +135,8 @@ func (s *shellScript) recordMutation(program string, args []string) {
 				s.state.forget(arg)
 			}
 		}
+		// read with no name operand, and select, set REPLY.
+		s.state.forget("REPLY")
 	case "printf":
 		for i := 0; i+1 < len(args); i++ {
 			if args[i] == "-v" {
@@ -162,8 +165,12 @@ func (s *shellScript) recordUnset(args []string) {
 }
 
 // expand resolves a spelled value through the allow-listed spellings; false when an
-// expansion is left.
+// expansion is left, or when a $ or a backquote is literal (single-quoted or escaped:
+// source '$CFG' reads the file named $CFG), which the quote removal would expand.
 func (s *shellScript) expand(text string) (string, bool) {
+	if literalExpansion.MatchString(text) {
+		return text, false
+	}
 	value := scriptDirSpelling.ReplaceAllStringFunc(quoteRemover.Replace(text), s.scriptDirValue)
 	if repoTopSpelling.MatchString(value) {
 		top, found := repositoryTop(s.state.cwd)

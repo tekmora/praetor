@@ -2,6 +2,7 @@ package agenthook
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -108,8 +109,12 @@ func (f scriptFile) key() string {
 	if f.parent != nil {
 		parent = f.parent.path
 	}
-	return fmt.Sprintf("%s\x00%t\x00%t\x00%s\x00%s\x00%s\x00%s\x00%v\x00%v", f.path, f.python, f.direct, parent,
-		f.zero, f.self, f.start.cwd, f.start.vars, f.start.unknown)
+	// JSON quotes every string and sorts the map keys: A='x B:./bad.sh' and A=x B=./bad.sh differ.
+	data, err := json.Marshal([]any{f.path, f.python, f.direct, parent, f.zero, f.self, f.start.cwd, f.start.vars, f.start.unknown})
+	if err != nil {
+		return fmt.Sprintf("%s\x00unencodable %p", f.path, &f)
+	}
+	return string(data)
 }
 
 // scriptSkipRefusal judges the script files command runs from workDir and the files they
@@ -215,10 +220,10 @@ func scriptOperand(values []string) (string, scriptFile) {
 	name, args := commandName(values[0]), values[1:]
 	switch {
 	case shellScriptPrograms[name]:
-		operand := interpreterOperand(args, shellValueFlags, "cs", 'n')
+		operand := interpreterOperand(args, shellOptions)
 		return operand, scriptFile{zero: operand}
 	case pythonProgram.MatchString(name):
-		return interpreterOperand(args, pythonValueFlags, "cm", 0), scriptFile{python: true}
+		return interpreterOperand(args, pythonOptions), scriptFile{python: true}
 	case name == "source" || name == ".":
 		if len(args) > 0 {
 			return args[0], scriptFile{}
@@ -229,47 +234,81 @@ func scriptOperand(values []string) (string, scriptFile) {
 	return "", scriptFile{}
 }
 
+// optionSyntax is how an interpreter reads its options: long options taking the next word,
+// short letters taking the next word (bash -O extglob, also inside -nO), letters taking the
+// rest of their cluster or the next word (python -Wignore, -W ignore), letters of a - cluster
+// that run no file (inline code, a module, standard input), and the no-execution letter.
+type optionSyntax struct {
+	valueFlags                  map[string]bool
+	nextWord, restOrNext, stops string
+	noexec                      byte
+}
+
+var (
+	shellOptions  = optionSyntax{valueFlags: shellValueFlags, nextWord: "oO", stops: "cs", noexec: 'n'}
+	pythonOptions = optionSyntax{valueFlags: pythonValueFlags, restOrNext: "WX", stops: "cm"}
+)
+
 // interpreterOperand returns an interpreter's script operand: the first word after its
-// options, "" when an option in stops (inline code, a module, standard input) runs no file or
-// the no-execution option (noexec, 0 for none) is on when the operand comes: -n and -o noexec
-// turn it on, +n and +o noexec off, the last one counting. Every word is read (the command
-// bounds them).
-func interpreterOperand(args []string, valueFlags map[string]bool, stops string, noexec byte) string {
+// options, "" when an option runs no file or the no-execution option is on when the operand
+// comes: -n and -o noexec turn it on, +n and +o noexec off, the last one counting. Every word
+// is read (the command bounds them).
+func interpreterOperand(args []string, syntax optionSyntax) string {
 	off := false
 	for i := 0; i < len(args) && i < maxScriptBytes; i++ {
-		operand, last, done := interpreterWord(args, i, valueFlags, stops)
+		operand, last, done := interpreterWord(args, i, syntax)
 		if done {
 			if off {
 				return ""
 			}
 			return operand
 		}
-		off = noexecAfter(off, args, i, noexec)
+		off = noexecAfter(off, args, i, syntax.noexec)
 		i = last
 	}
 	return ""
 }
 
-// noexecAfter is the no-execution state after the interpreter option at i.
+// clusterWord reads one option cluster (-xe, -nO, +n): a stop letter of a - cluster runs no
+// file; a next-word letter takes the next word, each one its own; a rest-or-next letter takes
+// the rest of the cluster, or the next word when it ends the cluster.
+func clusterWord(args []string, i int, syntax optionSyntax) (string, int, bool) {
+	arg, last := args[i], i
+	for j := 1; j < len(arg) && j < maxScriptBytes; j++ {
+		switch letter := arg[j]; {
+		case arg[0] == '-' && strings.IndexByte(syntax.stops, letter) >= 0 && !strings.Contains(arg, "="):
+			return "", last, true
+		case strings.IndexByte(syntax.nextWord, letter) >= 0:
+			last++
+		case strings.IndexByte(syntax.restOrNext, letter) >= 0:
+			if j == len(arg)-1 {
+				last++
+			}
+			return "", last, false
+		}
+	}
+	return "", last, false
+}
+
+// noexecAfter is the no-execution state after the interpreter option cluster at i: its
+// no-execution letter, or an o letter whose value is noexec, set by the cluster's sign.
 func noexecAfter(off bool, args []string, i int, noexec byte) bool {
 	arg := args[i]
-	switch {
-	case noexec == 0 || len(arg) < 2 || strings.HasPrefix(arg, "--"):
+	if noexec == 0 || len(arg) < 2 || arg[0] != '-' && arg[0] != '+' || arg[1] == '-' {
 		return off
-	case arg == "-o" || arg == "+o":
-		if i+1 < len(args) && args[i+1] == "noexec" {
-			return arg[0] == '-'
-		}
-		return off
-	case strings.IndexByte(arg[1:], noexec) >= 0 && (arg[0] == '-' || arg[0] == '+'):
-		return arg[0] == '-'
+	}
+	if strings.IndexByte(arg[1:], noexec) >= 0 {
+		off = arg[0] == '-'
+	}
+	if strings.IndexByte(arg[1:], 'o') >= 0 && i+1 < len(args) && args[i+1] == "noexec" {
+		off = arg[0] == '-'
 	}
 	return off
 }
 
 // interpreterWord reads the interpreter word at i: done with the operand ("" for none), or
 // the index of the last word an option consumed.
-func interpreterWord(args []string, i int, valueFlags map[string]bool, stops string) (string, int, bool) {
+func interpreterWord(args []string, i int, syntax optionSyntax) (string, int, bool) {
 	arg := args[i]
 	switch {
 	case arg == "--":
@@ -279,15 +318,13 @@ func interpreterWord(args []string, i int, valueFlags map[string]bool, stops str
 		return "", i, true
 	case arg == "-":
 		return "", i, true
-	case valueFlags[arg]:
+	case syntax.valueFlags[arg]:
 		return "", i + 1, false
 	case strings.HasPrefix(arg, "--"):
 		return "", i, false
-	case strings.HasPrefix(arg, "-"):
-		return "", i, strings.ContainsAny(arg[1:], stops) && !strings.Contains(arg, "=")
-	case strings.HasPrefix(arg, "+"):
-		// A + option turns a setting off: +c and +s run no inline code or standard input.
-		return "", i, false
+	case strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "+"):
+		// A + cluster turns settings off: +c and +s run no inline code or standard input.
+		return clusterWord(args, i, syntax)
 	}
 	return arg, i, true
 }
@@ -316,10 +353,10 @@ func scriptPath(operand, base string) (string, bool) {
 // judgeScriptFile reads one script file and judges it, returning the files a shell script
 // sources, a notice naming the ones it could not resolve, and the refusal.
 func (p *Policy) judgeScriptFile(file scriptFile) ([]scriptFile, string, string) {
-	// A binary (a NUL byte in its first binaryProbeBytes) runs no script text whatever its
-	// size: /usr/bin/git is past maxScriptBytes.
+	// A native executable runs no script text whatever its size: /usr/bin/git is past
+	// maxScriptBytes. A NUL byte alone makes no binary: bash runs a script with one in a comment.
 	prefix, err := util.ReadFilePrefix(file.path, binaryProbeBytes)
-	if err == nil && bytes.IndexByte(prefix, 0) >= 0 {
+	if err == nil && nativeExecutable(prefix) {
 		return nil, "", ""
 	}
 	data, err := util.ReadFileLimited(file.path, maxScriptBytes)
@@ -331,14 +368,44 @@ func (p *Policy) judgeScriptFile(file scriptFile) ([]scriptFile, string, string)
 	case err != nil:
 		return nil, "", fmt.Sprintf("hook skip check: cannot read %s before it runs: %v", file.path, err)
 	}
-	if bytes.IndexByte(data[:min(len(data), binaryProbeBytes)], 0) >= 0 {
-		return nil, "", ""
+	text, notice, skip := scriptText(file, data)
+	if skip || notice != "" {
+		return nil, notice, ""
 	}
-	text := string(data)
 	if file.python || file.direct && pythonShebang(text) {
 		return nil, "", pythonSkipRefusal(file.path, text)
 	}
 	return p.shellSkipRefusal(file, text)
+}
+
+// nativeMagic are the starts of the executable formats that hold no script text: ELF, Mach-O
+// (both byte orders, both widths, fat) and PE.
+var nativeMagic = [][]byte{[]byte("\x7fELF"), {0xfe, 0xed, 0xfa, 0xce}, {0xfe, 0xed, 0xfa, 0xcf}, {0xce, 0xfa, 0xed, 0xfe},
+	{0xcf, 0xfa, 0xed, 0xfe}, {0xca, 0xfe, 0xba, 0xbe}, []byte("MZ")}
+
+// nativeExecutable reports whether a file's first bytes are a native executable's.
+func nativeExecutable(prefix []byte) bool {
+	return slices.ContainsFunc(nativeMagic, func(magic []byte) bool { return bytes.HasPrefix(prefix, magic) })
+}
+
+// scriptText is a file's text as its interpreter reads it. Bash drops NUL bytes from a
+// script, so a shell or sourced file is read without them; a file started as a program with
+// no #! line and a NUL on its first line is one bash refuses to run (skip); Python refuses
+// NUL bytes in source, so a Python operand holding them is compiled or archived code the
+// check cannot read, named in the notice.
+func scriptText(file scriptFile, data []byte) (string, string, bool) {
+	text := string(data)
+	if bytes.IndexByte(data, 0) < 0 {
+		return text, "", false
+	}
+	first, _, _ := strings.Cut(text, "\n")
+	switch {
+	case file.python || file.direct && pythonShebang(text):
+		return "", fmt.Sprintf("hook skip check: %s holds NUL bytes (compiled or archived Python); not judged", file.path), false
+	case file.direct && !strings.HasPrefix(text, "#!") && strings.IndexByte(first, 0) >= 0:
+		return "", "", true
+	}
+	return strings.ReplaceAll(text, "\x00", ""), "", false
 }
 
 // pythonShebang reports whether a script's first line names a Python interpreter.

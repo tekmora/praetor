@@ -56,14 +56,15 @@ func pythonSkipRefusal(path, text string) string {
 	if !ok {
 		return fmt.Sprintf("hook skip check: the Python reader cannot read %s before it runs (open string or over %d tokens)", path, maxPythonTokens)
 	}
-	otherRepo := pythonNamesOtherRepository(tokens)
+	params := pythonDefParams(tokens)
+	otherRepo := pythonNamesOtherRepository(tokens, params)
 	depth := 0
 	for i := 0; i < len(tokens) && i < maxPythonTokens; i++ {
 		depth = pythonDepth(depth, tokens[i].text)
 		if tokens[i].str && tokens[i].known && !otherRepo && pythonGitSkipArgument(tokens[i].value) {
 			return skipRefusal(path, tokens[i].value)
 		}
-		write, found := pythonSkipWrite(tokens, i, depth)
+		write, found := pythonSkipWrite(tokens, i, depth, params[i])
 		if found && !skipValueAllowed(write.name, write.value.value, write.literal()) {
 			return skipRefusal(path, write.name+"="+write.value.text)
 		}
@@ -85,12 +86,27 @@ func pythonDepth(depth int, text string) int {
 // pythonNamesOtherRepository reports whether a file names another repository for git: a
 // "-C", "--git-dir" or "--work-tree" literal, or cwd= as a keyword argument of a call. A def's
 // parameter list is no call: def report(cwd=None) names no repository.
-func pythonNamesOtherRepository(tokens []pyToken) bool {
-	depth, params := 0, -1
+func pythonNamesOtherRepository(tokens []pyToken, params []bool) bool {
+	depth := 0
 	for i := 0; i < len(tokens) && i < maxPythonTokens; i++ {
 		if pythonRepositoryLiteral(tokens[i]) {
 			return true
 		}
+		depth = pythonDepth(depth, tokens[i].text)
+		if !params[i] && pythonCwdKeyword(tokens, i, depth) {
+			return true
+		}
+	}
+	return false
+}
+
+// pythonDefParams marks the tokens inside a def's parameter list: a default there
+// (def render(SKIP="fast")) writes no environment and a parameter named cwd names no
+// repository.
+func pythonDefParams(tokens []pyToken) []bool {
+	in := make([]bool, len(tokens))
+	depth, params := 0, -1
+	for i := 0; i < len(tokens) && i < maxPythonTokens; i++ {
 		if tokens[i].text == "(" && pyAt(tokens, i-2).text == "def" {
 			params = depth + 1
 		}
@@ -98,11 +114,9 @@ func pythonNamesOtherRepository(tokens []pyToken) bool {
 		if params > depth {
 			params = -1
 		}
-		if params < 0 && pythonCwdKeyword(tokens, i, depth) {
-			return true
-		}
+		in[i] = params >= 0
 	}
-	return false
+	return in
 }
 
 // pythonRepositoryLiteral matches a git option literal naming another repository.
@@ -126,10 +140,10 @@ func pythonGitSkipArgument(value string) bool {
 
 // pythonSkipWrite reports whether the token at i writes a hook skip variable into a mapping,
 // with the name, the value token and whether that token is the whole value.
-func pythonSkipWrite(tokens []pyToken, i, depth int) (pyWrite, bool) {
+func pythonSkipWrite(tokens []pyToken, i, depth int, inParams bool) (pyWrite, bool) {
 	token := tokens[i]
 	if !token.str {
-		if skipVariable(token.text) && depth > 0 && pyAt(tokens, i+1).text == "=" {
+		if !inParams && skipVariable(token.text) && depth > 0 && pyAt(tokens, i+1).text == "=" {
 			return pyWrite{name: token.text, value: pyAt(tokens, i+2), whole: pythonWholeValue(tokens, i+2, depth)}, true
 		}
 		return pyWrite{}, false
