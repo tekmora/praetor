@@ -5,7 +5,6 @@
 package hiss
 
 import (
-	"slices"
 	"sort"
 	"strings"
 )
@@ -39,9 +38,10 @@ func ShellCodeCommands(script string, maxLines int, literals map[int]int) ([]She
 }
 
 // ShellCommandSource pairs resolved commands with the source intervals discarded as shell comments.
-// Assignments are the statements that only assign (NAME=value, no program), each as a command
-// whose Prefix holds its assignment words and whose Words is empty: resolution starts no
-// program for them, so Commands leaves them out.
+// Assignments are the statements that only assign (NAME=value, no program; a redirection
+// beside the assignments is left out), each as a command whose Prefix holds its assignment
+// words and whose Words is empty: resolution starts no program for them, so Commands leaves
+// them out.
 type ShellCommandSource struct {
 	Commands    []ShellCodeCommand
 	Comments    [][2]int
@@ -189,8 +189,13 @@ func (w *shellCodeWords) flush(view *shellCodeView) {
 	for _, cmd := range commands {
 		invocation := resolveInvocation(cmd.words)
 		if invocation.name == "" {
-			if len(cmd.words) > 0 && !slices.ContainsFunc(cmd.words, notAssignment) {
-				w.assignments = append(w.assignments, ShellCodeCommand{Line: view.line, Prefix: view.sourceWords(cmd, 0)})
+			if kept := statementAssignments(cmd.words); len(kept) > 0 {
+				words := view.sourceWords(cmd, 0)
+				prefix := make([]ShellCodeWord, 0, len(kept))
+				for _, at := range kept {
+					prefix = append(prefix, words[at])
+				}
+				w.assignments = append(w.assignments, ShellCodeCommand{Line: view.line, Prefix: prefix})
 			}
 			continue
 		}
@@ -206,9 +211,23 @@ func (w *shellCodeWords) flush(view *shellCodeView) {
 	}
 }
 
-// notAssignment reports whether a command word is anything but a NAME=value assignment.
-func notAssignment(word string) bool {
-	return !shellAssignment.MatchString(word)
+// statementAssignments returns the indexes of the assignment words of a statement that runs
+// no program: SKIP=ruff >/dev/null assigns SKIP as SKIP=ruff does. A redirection and its
+// target are left out; a statement holding any other word, or only redirections, assigns
+// nothing and returns nil.
+func statementAssignments(words []string) []int {
+	var kept []int
+	for i := 0; i < len(words); i++ {
+		switch w := words[i]; {
+		case shellAssignment.MatchString(w):
+			kept = append(kept, i)
+		case shellRedirectionOnly.MatchString(w):
+			i++
+		case !shellRedirection.MatchString(w):
+			return nil
+		}
+	}
+	return kept
 }
 
 // sourceWords builds ShellCodeWord records for command arguments by extracting matched source and values.

@@ -23,9 +23,12 @@ import (
 // Which files are read: the operand of a shell (shellScriptPrograms) or a Python interpreter,
 // of source or ".", and a program word naming a path, each looked up past the wrappers the
 // admission check looks through, praetorctl admit's "--" included. Inside a shell script, a
-// file it sources is read too (script_skip_paths.go). A file that does not exist, is no
-// regular file or holds a NUL byte (a binary) runs no script text and is not judged; nor is
-// the operand of bash -n, which runs nothing. An operand or sourced path the reader cannot
+// file it sources is read too (script_skip_paths.go), in the sourcing script's shell: with its
+// facts, skip sets, directory and variables. A path is read once per way of reading it and
+// sourcing script. A file that does not exist, is no regular file or holds a NUL byte in its
+// first binaryProbeBytes (a binary, of any size) runs no script text and is not judged; nor is
+// the operand of a shell whose no-execution option is on when the operand comes (bash -n;
+// +n turns it off again), which runs nothing. An operand or sourced path the reader cannot
 // resolve (a loop variable, an argument, a command's output) is not read and the verdict's
 // notice names it, never silently; a file over maxScriptBytes, a script the shell reader
 // cannot read and more than maxScriptFiles files are refused.
@@ -80,12 +83,30 @@ var (
 	shellAssignWord = regexp.MustCompile(`(?s)^([A-Za-z_][A-Za-z0-9_]*)(\+?)=(.*)$`)
 )
 
-// scriptFile is one file a command runs or a script sources.
+// scriptFile is one file a command runs or a script sources, with the shell state it starts in.
 type scriptFile struct {
 	path   string
 	python bool
 	// direct is a program word naming the file: its first line decides how it is read.
 	direct bool
+	// zero and self are $0 and ${BASH_SOURCE[0]} as the shell sets them, zero "" when unknown
+	// (the session's own $0, for a file its shell sources).
+	zero, self string
+	// start is the directory and variables the file starts with: the typed command's, or the
+	// sourcing script's at its source line.
+	start shellStart
+	// parent is the script that sources the file, nil for a typed command.
+	parent *shellScript
+}
+
+// key tells the reads of one file apart: a path read as shell and as Python, or sourced from
+// two scripts with their own state, is read once each; a cycle stops at maxScriptFiles.
+func (f scriptFile) key() string {
+	parent := ""
+	if f.parent != nil {
+		parent = f.parent.path
+	}
+	return fmt.Sprintf("%s\x00%t\x00%t\x00%s", f.path, f.python, f.direct, parent)
 }
 
 // scriptSkipRefusal judges the script files command runs from workDir and the files they
@@ -98,11 +119,11 @@ func (p *Policy) scriptSkipRefusal(command, workDir string) (string, string) {
 		if i >= maxScriptFiles {
 			return "", fmt.Sprintf("hook skip check: over %d scripts and sourced files to read; run fewer at once", maxScriptFiles)
 		}
-		if seen[files[i].path] {
+		if seen[files[i].key()] {
 			continue
 		}
-		seen[files[i].path] = true
-		sourced, unread, reason := p.judgeScriptFile(files[i], workDir)
+		seen[files[i].key()] = true
+		sourced, unread, reason := p.judgeScriptFile(files[i])
 		if reason != "" {
 			return "", reason
 		}
@@ -158,7 +179,7 @@ func commandScript(values []string, workDir string) (scriptFile, string) {
 		return scriptFile{}, fmt.Sprintf("hook skip check: %s runs %s, which the check cannot resolve before it runs; not judged",
 			commandName(values[at]), operand)
 	}
-	file.path = path
+	file.path, file.self, file.start = path, operand, typedStart(values[:at], workDir)
 	return file, ""
 }
 
@@ -184,35 +205,63 @@ func programIndex(values []string) (int, bool) {
 	return i, i < len(values)
 }
 
-// scriptOperand returns the script file operand of a program and its words, "" for none.
+// scriptOperand returns the script file operand of a program and its words, "" for none; a
+// shell or a path started as a program sets $0 to it, a file the session sources keeps the
+// session's own $0.
 func scriptOperand(values []string) (string, scriptFile) {
 	name, args := commandName(values[0]), values[1:]
 	switch {
 	case shellScriptPrograms[name]:
-		return interpreterOperand(args, shellValueFlags, "csn"), scriptFile{}
+		operand := interpreterOperand(args, shellValueFlags, "cs", 'n')
+		return operand, scriptFile{zero: operand}
 	case pythonProgram.MatchString(name):
-		return interpreterOperand(args, pythonValueFlags, "cm"), scriptFile{python: true}
+		return interpreterOperand(args, pythonValueFlags, "cm", 0), scriptFile{python: true}
 	case name == "source" || name == ".":
 		if len(args) > 0 {
 			return args[0], scriptFile{}
 		}
 	case strings.ContainsAny(values[0], `/\`):
-		return values[0], scriptFile{direct: true}
+		return values[0], scriptFile{direct: true, zero: values[0]}
 	}
 	return "", scriptFile{}
 }
 
 // interpreterOperand returns an interpreter's script operand: the first word after its
-// options, "" when an option in stops (inline code, a module, standard input) runs no file.
-func interpreterOperand(args []string, valueFlags map[string]bool, stops string) string {
-	for i := 0; i < len(args) && i < admissionMaxWords; i++ {
+// options, "" when an option in stops (inline code, a module, standard input) runs no file or
+// the no-execution option (noexec, 0 for none) is on when the operand comes: -n and -o noexec
+// turn it on, +n and +o noexec off, the last one counting. Every word is read (the command
+// bounds them).
+func interpreterOperand(args []string, valueFlags map[string]bool, stops string, noexec byte) string {
+	off := false
+	for i := 0; i < len(args) && i < maxScriptBytes; i++ {
 		operand, last, done := interpreterWord(args, i, valueFlags, stops)
 		if done {
+			if off {
+				return ""
+			}
 			return operand
 		}
+		off = noexecAfter(off, args, i, noexec)
 		i = last
 	}
 	return ""
+}
+
+// noexecAfter is the no-execution state after the interpreter option at i.
+func noexecAfter(off bool, args []string, i int, noexec byte) bool {
+	arg := args[i]
+	switch {
+	case noexec == 0 || len(arg) < 2 || strings.HasPrefix(arg, "--"):
+		return off
+	case arg == "-o" || arg == "+o":
+		if i+1 < len(args) && args[i+1] == "noexec" {
+			return arg[0] == '-'
+		}
+		return off
+	case strings.IndexByte(arg[1:], noexec) >= 0 && (arg[0] == '-' || arg[0] == '+'):
+		return arg[0] == '-'
+	}
+	return off
 }
 
 // interpreterWord reads the interpreter word at i: done with the operand ("" for none), or
@@ -231,8 +280,11 @@ func interpreterWord(args []string, i int, valueFlags map[string]bool, stops str
 		return "", i + 1, false
 	case strings.HasPrefix(arg, "--"):
 		return "", i, false
-	case strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "+"):
+	case strings.HasPrefix(arg, "-"):
 		return "", i, strings.ContainsAny(arg[1:], stops) && !strings.Contains(arg, "=")
+	case strings.HasPrefix(arg, "+"):
+		// A + option turns a setting off: +c and +s run no inline code or standard input.
+		return "", i, false
 	}
 	return arg, i, true
 }
@@ -260,7 +312,13 @@ func scriptPath(operand, base string) (string, bool) {
 
 // judgeScriptFile reads one script file and judges it, returning the files a shell script
 // sources, a notice naming the ones it could not resolve, and the refusal.
-func (p *Policy) judgeScriptFile(file scriptFile, workDir string) ([]scriptFile, string, string) {
+func (p *Policy) judgeScriptFile(file scriptFile) ([]scriptFile, string, string) {
+	// A binary (a NUL byte in its first binaryProbeBytes) runs no script text whatever its
+	// size: /usr/bin/git is past maxScriptBytes.
+	prefix, err := util.ReadFilePrefix(file.path, binaryProbeBytes)
+	if err == nil && bytes.IndexByte(prefix, 0) >= 0 {
+		return nil, "", ""
+	}
 	data, err := util.ReadFileLimited(file.path, maxScriptBytes)
 	switch {
 	case errors.Is(err, os.ErrNotExist), errors.Is(err, util.ErrNotRegularFile):
@@ -277,7 +335,7 @@ func (p *Policy) judgeScriptFile(file scriptFile, workDir string) ([]scriptFile,
 	if file.python || file.direct && pythonShebang(text) {
 		return nil, "", pythonSkipRefusal(file.path, text)
 	}
-	return p.shellSkipRefusal(file.path, text, workDir)
+	return p.shellSkipRefusal(file, text)
 }
 
 // pythonShebang reports whether a script's first line names a Python interpreter.
