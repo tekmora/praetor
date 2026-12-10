@@ -182,6 +182,13 @@ func TestPrivilegeRuleAfterShellKeyword(t *testing.T) {
 		"echo then sudo id":                    false,
 		"grep -n 'do sudo' notes.md":           false,
 		"until false; do cat log; break; done": false,
+		// A "#" inside a word is no comment: the quote after it still opens (PR 2107 review).
+		"printf x#'note\nsudo id\n'": false,
+		"x #c\nsudo id":              true,
+		"x;# c\nsudo id":             true,
+		"x;# c; sudo id":             false,
+		"#a\n#b\nsudo id":            true,
+		"echo a #b\n  # c\nsudo id":  true,
 	} {
 		if got := builtin.Command(command).Outcome == Deny; got != deny {
 			t.Errorf("%q: deny %v, want %v", command, got, deny)

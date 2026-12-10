@@ -1016,3 +1016,36 @@ func redirectSegmentCases() []struct {
 		{"substitution braces", `git commit -m "$(echo ${msg})" && tail -n 1`, 0},
 	}
 }
+
+// scanBudgetText is benign multiline text that passes the privilege prefilter ("sudo") and holds
+// a "#" right after a word character several times per line: read two ways per "#", Python's re
+// took over 15 seconds on it before the privilege data was read one way only (PR 2107 review).
+var scanBudgetText = "echo sudo docs\n" + strings.Repeat("k#a#b#c#d#e\n", 10) + "x"
+
+// scanBudget is the deadline for every rule on scanBudgetText, Python's start included: the
+// rules take about 0.2 seconds; the two-way reading ran past 10 seconds on these ten lines.
+const scanBudget = 5 * time.Second
+
+// Boundary (PR 2107 review): every rule of the engine's own guard and of the rendered
+// interceptor answers the planted text through its live search, prefilter included, well inside
+// the hook's time: the command is allowed, and a backtracking pattern fails by the deadline.
+func TestPythonGuardScanBudget(t *testing.T) {
+	code := "import importlib.util, sys\n" +
+		"spec = importlib.util.spec_from_file_location('guard', sys.argv[1])\n" +
+		"guard = importlib.util.module_from_spec(spec)\n" +
+		"spec.loader.exec_module(guard)\n" +
+		"patterns = getattr(guard, 'BLOCKED_PATTERNS', None) or [rule[0] for rule in guard.RULES]\n" +
+		"hits = [p for p in patterns if guard.search(p, sys.argv[2])]\n" +
+		"print(len(hits))\n"
+	for _, guardFile := range []string{pythonGuard, filepath.Join("..", "adopt", "testdata", "emitted", ".config", "agent", "hooks", "block_evasion.py")} {
+		ctx, cancel := context.WithTimeout(t.Context(), scanBudget)
+		out, err := util.RunCommand(ctx, "", testsupport.PythonInterpreter(t), "-B", "-c", code, guardFile, scanBudgetText)
+		cancel()
+		if err != nil {
+			t.Fatalf("%s: the scan did not finish inside its %s deadline: %v", guardFile, scanBudget, err)
+		}
+		if out != "0" {
+			t.Errorf("%s: %s rules refuse benign text", guardFile, out)
+		}
+	}
+}
