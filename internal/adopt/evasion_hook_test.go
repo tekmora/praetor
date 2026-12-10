@@ -685,41 +685,88 @@ func interceptorRules(t *testing.T, python, script string) [][2]string {
 	return loadInterceptorModule(t, python, script).Rules
 }
 
-// TestInterceptorPrefiltersMatchTheGoPolicy checks the prefilters and preserves
-// every pattern and refusal from the unfiltered rendering in its original order.
+// TestInterceptorPrefiltersMatchTheGoPolicy checks the prefilters and that the prefilter changed no
+// rule text: every rendered pattern is an engine source, and every rule of the unfiltered
+// rendering is rendered as it was, except the two the engine policy changed since (the
+// privilege rule's shell-keyword command position and the keyring rule, answer
+// engine-keyring-defences-r3-20261210-scope), each matched one to one.
 func TestInterceptorPrefiltersMatchTheGoPolicy(t *testing.T) {
 	python, script := emittedInterceptor(t)
+	current := loadInterceptorModule(t, python, script)
+	previous := renderedModule(t, python, string(readFixtureDir(t, priorEvasionFixtures)["unfiltered-privilege.block_evasion.py"]))
+	assertRenderedSources(t, current.Rules)
+	privilege, keyring := changedRuleSources()
+	if reason := unfilteredRulesKept(previous.Rules, current.Rules, privilege, keyring); reason != "" {
+		t.Fatal(reason)
+	}
+	if want := requiredPrefilters(); !reflect.DeepEqual(current.Prefilters, want) || len(current.Prefilters) == 0 {
+		t.Errorf("prefilters %v, want %v", current.Prefilters, want)
+	}
+}
+
+// requiredPrefilters are the engine rules' prefilter literals by source.
+func requiredPrefilters() map[string][]string {
 	want := map[string][]string{}
 	for _, rule := range agenthook.BuiltinRules() {
 		if len(rule.RequiredAny) > 0 {
 			want[rule.Source] = rule.RequiredAny
 		}
 	}
-	current := loadInterceptorModule(t, python, script)
-	previous := renderedModule(t, python, string(readFixtureDir(t, priorEvasionFixtures)["unfiltered-privilege.block_evasion.py"]))
+	return want
+}
+
+// changedRuleSources are the engine sources this branch changed or added, found by their
+// prefilter literals: the privilege rule (sudo) and the keyring rule (secret-tool).
+func changedRuleSources() (privilege, keyring string) {
+	for _, rule := range agenthook.BuiltinRules() {
+		switch {
+		case slices.Contains(rule.RequiredAny, "sudo"):
+			privilege = rule.Source
+		case slices.Contains(rule.RequiredAny, "secret-tool"):
+			keyring = rule.Source
+		}
+	}
+	return privilege, keyring
+}
+
+// assertRenderedSources fails when a rendered pattern is no engine source.
+func assertRenderedSources(t *testing.T, rendered [][2]string) {
+	t.Helper()
 	sources := map[string]bool{}
 	for _, rule := range agenthook.BuiltinRules() {
 		sources[rule.Source] = true
 	}
-	// The prefilter changes no rule text: every rendered pattern is an engine source, and every rule
-	// of the unfiltered rendering is rendered as it was or, where the engine policy changed its
-	// pattern since (the keyring rule and the shell-keyword command position, answer
-	// engine-keyring-defences-r3-20261210-scope), with the same refusal under an engine source.
-	for _, rule := range current.Rules {
+	for _, rule := range rendered {
 		if !sources[rule[0]] {
 			t.Fatalf("rendered pattern is no engine source: %.80q", rule[0])
 		}
 	}
-	for _, old := range previous.Rules {
-		if !slices.Contains(current.Rules, old) && !slices.ContainsFunc(current.Rules, func(rule [2]string) bool {
-			return rule[1] == old[1]
-		}) {
-			t.Fatalf("a rule of the unfiltered rendering lost its refusal: %.80q", old[1])
+}
+
+// unfilteredRulesKept returns why the rendering lost or changed an older rule, "" when every
+// older rule is rendered unchanged or matched one to one by a changed rule with its own refusal,
+// and the only rule without an older twin is the keyring rule.
+func unfilteredRulesKept(previous, current [][2]string, privilege, keyring string) string {
+	var added [][2]string
+	for _, rule := range current {
+		if !slices.Contains(previous, rule) {
+			added = append(added, rule)
 		}
 	}
-	if !reflect.DeepEqual(current.Prefilters, want) || len(current.Prefilters) == 0 {
-		t.Errorf("prefilters %v, want %v", current.Prefilters, want)
+	for _, old := range previous {
+		if slices.Contains(current, old) {
+			continue
+		}
+		at := slices.IndexFunc(added, func(rule [2]string) bool { return rule[1] == old[1] && rule[0] == privilege })
+		if at < 0 {
+			return "a rule of the unfiltered rendering changed without the privilege rule's change: " + old[1][:min(len(old[1]), 80)]
+		}
+		added = slices.Delete(added, at, at+1)
 	}
+	if len(added) > 1 || len(added) == 1 && added[0][0] != keyring {
+		return "the rendering adds a rule other than the keyring rule"
+	}
+	return ""
 }
 
 // wrappedListItems returns the lines of the named list in a rendered interceptor that are not

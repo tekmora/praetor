@@ -23,7 +23,13 @@ const (
 	// Consume quoted data as complete atoms before looking for command position.
 	// A separate double-quote branch reaches substitutions that actually execute.
 	privilegeDoubleText = `(?:[^\x22\\]|\\(?s:.))*`
-	privilegeData       = `(?:[^\x22\x27\\]|\\(?s:.)|\x27[^\x27]*\x27|\x22` + privilegeDoubleText + `\x22)*`
+	// privilegeData is the text before a command position: a word, a blank, an escape or a quoted
+	// part, where a "#" inside a word or right after one of them is part of it, and a comment, a
+	// "#" that starts a word, with the rest of its line and the newline that ends it. RE2 has no
+	// atomic group, so the comment takes its newline to keep a ";" inside it from serving as a
+	// command position (": # if true; then sudo id; fi" runs nothing, PR 2107 review); a comment
+	// on the last line, with no newline, hides the rest of the text, as the shell does.
+	privilegeData = `(?:[^\x22\x27\\# \t\n]#*|[ \t\n]|\\(?s:.)#*|\x27[^\x27]*\x27#*|\x22` + privilegeDoubleText + `\x22#*|#[^\n]*\n)*`
 )
 
 // privilegeNames also declares the text rule's necessary-literal prefilter. su
@@ -64,6 +70,10 @@ func launcherCommandPrefix(program func(string) string, positional string) strin
 		if len(spec.values) > 0 {
 			option = `(?:` + strings.Join(spec.values, `|`) + `)` + shellBlank + privilegeValue + `|` + option
 		}
+		if name == "command" {
+			// command -v and -V look a name up and run nothing; -p is the one option that still runs it.
+			option = `-p`
+		}
 		launcher := program(name) + `(?:` + shellBlank + `(?:` + option + `))*` + shellBlank
 		if spec.positional > 0 {
 			launcher += positional + shellBlank
@@ -74,7 +84,8 @@ func launcherCommandPrefix(program func(string) string, positional string) strin
 	// A shell keyword before a command keeps it in command position: the 20-watts poll ran busctl as
 	// "while true; do timeout 8 busctl ...; done" (answer engine-keyring-defences-r3-20261210-scope).
 	keyword := `(?:!|if|then|else|elif|do|while|until)` + shellBlank
-	position := `(?:\A|[\n;&|(\x60]|\x22` + privilegeDoubleText + `(?:\$\(|\x60))`
+	// A comment line ends in a command position too: its newline is consumed with it.
+	position := `(?:\A|[\n;&|(\x60]|#[^\n]*\n|\x22` + privilegeDoubleText + `(?:\$\(|\x60))`
 	return `\A` + privilegeData + position + `[ \t]*(?:` + assignment + `|` + keyword + `|` + strings.Join(launchers, `|`) + `)*`
 }
 

@@ -3,6 +3,7 @@ package agenthook
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -271,24 +272,44 @@ func TestPythonGuardCarriesTheBuiltinEvasionList(t *testing.T) {
 	}
 }
 
-// TestPythonGuardCarriesTheRequiredLiterals pins the prefilter and its pattern binding.
+// TestPythonGuardCarriesTheRequiredLiterals pins the prefilter and its pattern binding: the
+// guard's live RULE_PREFILTERS map, read by loading the module, binds each rule's literals to
+// the pattern at its offset, so an entry commented out or bound to another pattern fails.
 func TestPythonGuardCarriesTheRequiredLiterals(t *testing.T) {
-	data, err := os.ReadFile(pythonGuard)
-	if err != nil {
-		t.Fatal(err)
-	}
+	active := guardPrefilters(t)
 	for offset, source := range []string{privilegeCommandSource, keyringCommandSource} {
 		index := len(builtinEvasion) - 1 - offset
 		rule := BuiltinRules()[index]
-		quoted := make([]string, 0, len(rule.RequiredAny))
-		for _, name := range rule.RequiredAny {
-			quoted = append(quoted, strconv.Quote(name))
-		}
-		want := "BLOCKED_PATTERNS[-" + strconv.Itoa(offset+1) + "]: (" + strings.Join(quoted, ", ") + "),"
-		if !strings.Contains(string(data), want) || rule.Source != source {
-			t.Errorf("guard prefilter must contain %s for the rule at offset %d", want, offset+1)
+		key := "-" + strconv.Itoa(offset+1)
+		if !slices.Equal(active[key], rule.RequiredAny) || rule.Source != source {
+			t.Errorf("guard RULE_PREFILTERS[BLOCKED_PATTERNS[%s]] = %q, want %q", key, active[key], rule.RequiredAny)
 		}
 	}
+	if len(active) != 2 {
+		t.Errorf("guard RULE_PREFILTERS binds %d patterns, want 2: %v", len(active), active)
+	}
+}
+
+// guardPrefilters loads the Python guard and returns its RULE_PREFILTERS map keyed by each
+// pattern's negative offset in BLOCKED_PATTERNS.
+func guardPrefilters(t *testing.T) map[string][]string {
+	t.Helper()
+	code := "import importlib.util, json, sys\n" +
+		"spec = importlib.util.spec_from_file_location('guard', sys.argv[1])\n" +
+		"guard = importlib.util.module_from_spec(spec)\n" +
+		"spec.loader.exec_module(guard)\n" +
+		"patterns = guard.BLOCKED_PATTERNS\n" +
+		"print(json.dumps({str(patterns.index(key) - len(patterns)): list(value) for key, value in guard.RULE_PREFILTERS.items()}))\n"
+	// -B: loading the guard writes no bytecode folder beside it.
+	out, err := util.RunCommand(t.Context(), "", testsupport.PythonInterpreter(t), "-B", "-c", code, pythonGuard)
+	if err != nil {
+		t.Fatalf("load the guard's prefilters: %v", err)
+	}
+	active := map[string][]string{}
+	if err := json.Unmarshal([]byte(out), &active); err != nil {
+		t.Fatalf("guard prefilters %q: %v", out, err)
+	}
+	return active
 }
 
 // TestPythonGuardCarriesTheBuiltinDevRootRule holds praetor's own Python guard to the engine's

@@ -6,6 +6,7 @@ package agenthook
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -52,6 +53,15 @@ func keyringCases() []keyringCase {
 		{"20-watts probe verbatim", "timeout 8 busctl --user get-property org.freedesktop.secrets /org/freedesktop/secrets/aliases/default org.freedesktop.Secret.Collection Locked", true},
 		{"20-watts loop", "while true; do timeout 8 busctl --user get-property org.freedesktop.secrets /org/freedesktop/secrets/aliases/default org.freedesktop.Secret.Collection Locked; sleep 20; done", true},
 		{"tool name as data", "grep -n secret-tool docs/guides/agent-hooks.md", false},
+		{"command lookup", "command -v secret-tool", false},
+		{"command description", "command -V secret-tool >/dev/null && echo found", false},
+		{"command runs it", "command secret-tool search service x", true},
+		{"command with default path runs it", "command -p secret-tool lookup service x", true},
+		{"keyword inside a comment", ": # if true; then secret-tool lookup service x; fi", false},
+		{"keyword branch runs it", "if true; then secret-tool lookup service x; fi", true},
+		{"comment line before a run", "# poll the keyring\nsecret-tool lookup service x", true},
+		{"command after a comment line", ": # note; ok\ntimeout 8 secret-tool lookup service x", true},
+		{"here-document substitution runs it", "cat <<EOF\n$(secret-tool lookup service x)\nEOF", true},
 		{"tool name in a message", `echo "never run secret-tool lookup"`, false},
 		{"bus listing", "busctl --user list", false},
 		{"other bus name", "busctl --user status org.freedesktop.systemd1", false},
@@ -90,11 +100,29 @@ func assertKeyringInvocation(t *testing.T, client, root string, builtin *Policy,
 	})
 	blocked, reason := response.ExitCode != 0, string(response.Stderr)
 	if client == "agy" {
-		blocked, reason = !agyStdoutAllows(t, "pre-tool", response), string(response.Stdout)
+		blocked, reason = agyDecision(t, tc, response)
 	}
 	if blocked != tc.deny || (tc.deny && !strings.Contains(reason, "[BLOCKED BY fleet-keyring-probe-crash-20261025] Secret Service read or unlock prohibited. Read keyring memo wf/keyring-state.json in planning data folder; pattern: ")) {
 		t.Errorf("%s: exit %d: %s", tc.name, response.ExitCode, reason)
 	}
+}
+
+// agyDecision reads an agy pre-tool body: its decision must say deny for a deny case and allow
+// for an allow case, a missing decision fails; the reason is read from its own field.
+func agyDecision(t *testing.T, tc keyringCase, response Response) (bool, string) {
+	t.Helper()
+	var body struct {
+		Decision string `json:"decision"`
+		Reason   string `json:"reason"`
+	}
+	if err := json.Unmarshal(response.Stdout, &body); err != nil {
+		t.Fatalf("%s: agy stdout is not JSON: %q (%v)", tc.name, response.Stdout, err)
+	}
+	want := map[bool]string{true: "deny", false: "allow"}[tc.deny]
+	if body.Decision != want {
+		t.Errorf("%s: agy decision %q, want %q", tc.name, body.Decision, want)
+	}
+	return body.Decision == "deny", body.Reason
 }
 
 // TestKeyringPolicyPythonParity compares verdicts and refusal text for the same corpus.
@@ -145,6 +173,10 @@ func TestPrivilegeRuleAfterShellKeyword(t *testing.T) {
 	builtin := policy(t)
 	for command, deny := range map[string]bool{
 		"if true; then sudo id; fi":            true,
+		": # if true; then sudo id; fi":        false,
+		"a#b; sudo id":                         true,
+		"# note\nsudo id":                      true,
+		"command sudo id":                      true,
 		"while true; do sudo -n true; done":    true,
 		"for x in a; do doas true; done":       true,
 		"echo then sudo id":                    false,

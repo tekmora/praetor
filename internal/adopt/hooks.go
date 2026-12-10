@@ -1414,7 +1414,7 @@ func warnPreservedCheckpoint(s *adoptSession, ready, written bool) {
 // TestPriorEvasionHookDigests_Boundary_CurrentRenderingRecorded fails until a changed rendering
 // is recorded here, so the next release still refreshes it (evasion_prior_test.go).
 var priorEvasionHookDigests = map[string]string{
-	"5dd32a772164338eba9dd25985fc12408301cebc3e189533025a1b2fc9d723a5": "Secret Service probes refused: busctl, gdbus and dbus-send on org.freedesktop.secrets and any secret-tool run, also after shell keywords",
+	"0900d4340012d972bfe405ac4537e56582a30a1dbfcabad60a45973aa14df24c": "Secret Service probes refused: busctl, gdbus and dbus-send on org.freedesktop.secrets and any secret-tool run; command lookups and comments run nothing",
 	"6c6f93592ceb1781566f9862c45fc645c59bf8d232074797c1f27ffd3d67691c": "refuse commit/am argument lists with runtime splitting",
 	"07b82432098bf77cfbaa590d926183831786af235b577a2a8ca9f9d1e68056aa": "splitting Git option values retain uncertainty before the subcommand",
 	"48e31ba22b03e31c38f447d2f31bedb0cc7b38e65913a50d4530c9d183ac8c51": "quoted array expansions retain splitting inside data operands",
