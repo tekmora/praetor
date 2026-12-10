@@ -237,3 +237,28 @@ func TestShellCodeCommands_OpaqueSourceSpans(t *testing.T) {
 		}
 	}
 }
+
+// Positive and boundary: (( inside a word, as in the regular expression of a [[ =~ ]] test, is
+// two plain parentheses (a hook script with ^((/usr)?/bin/)? read as an open arithmetic
+// command, so the whole script was unreadable); (( where a word starts still opens an
+// arithmetic command, after a separator, a blank or a parenthesis.
+func TestShellCode_Positive_DoubleParenInsideAWord(t *testing.T) {
+	script := "while [[ \"$w\" =~ ^((/usr)?/bin/)?(env|nice)$ ]] && ((n++ < 8)); do\n  w=x\ndone\n((i = 1))\nx=1;((y = 2))"
+	lines, ok := ShellCode(script, 10)
+	if !ok {
+		t.Fatalf("a regular expression with (( inside its word was unreadable: %q", lines)
+	}
+	if !strings.Contains(lines[0], "^((/usr)?/bin/)?(env|nice)$") || !strings.Contains(lines[0], "((n++ < 8))") {
+		t.Fatalf("the regular expression and the arithmetic command keep their text: %q", lines[0])
+	}
+	commands, ok := ShellCodeCommands(script, 10, nil)
+	if !ok || len(commands) == 0 {
+		t.Fatalf("commands of the script: %v, %v", commands, ok)
+	}
+	if _, ok := ShellCode("echo a((b", 2); !ok {
+		t.Fatal("(( after a word byte opened an arithmetic command")
+	}
+	if _, ok := ShellCode("((i = 1", 2); ok {
+		t.Fatal("an unclosed arithmetic command at a word start read as closed")
+	}
+}

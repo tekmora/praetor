@@ -5,6 +5,7 @@
 package hiss
 
 import (
+	"slices"
 	"sort"
 	"strings"
 )
@@ -38,9 +39,13 @@ func ShellCodeCommands(script string, maxLines int, literals map[int]int) ([]She
 }
 
 // ShellCommandSource pairs resolved commands with the source intervals discarded as shell comments.
+// Assignments are the statements that only assign (NAME=value, no program), each as a command
+// whose Prefix holds its assignment words and whose Words is empty: resolution starts no
+// program for them, so Commands leaves them out.
 type ShellCommandSource struct {
-	Commands []ShellCodeCommand
-	Comments [][2]int
+	Commands    []ShellCodeCommand
+	Comments    [][2]int
+	Assignments []ShellCodeCommand
 }
 
 // ReadShellCommandSource retains locations so a caller can account for raw text the shell reader skipped.
@@ -60,7 +65,7 @@ func readShellCommandSource(script string, maxLines int, literals map[int]int, p
 	if !reader.readable() || words.overBound {
 		return ShellCommandSource{}, false
 	}
-	return ShellCommandSource{Commands: words.commands, Comments: reader.comments}, true
+	return ShellCommandSource{Commands: words.commands, Comments: reader.comments, Assignments: words.assignments}, true
 }
 
 // shellCodeView retains aligned code and source for the current command context.
@@ -97,9 +102,10 @@ func (v *shellCodeView) write(raw, code string, offset int) {
 
 // shellCodeWords keeps substitution commands separate from their enclosing word.
 type shellCodeWords struct {
-	views     []*shellCodeView
-	commands  []ShellCodeCommand
-	overBound bool
+	views       []*shellCodeView
+	commands    []ShellCodeCommand
+	assignments []ShellCodeCommand
+	overBound   bool
 }
 
 // masked writes raw source text into active views without emitting corresponding code tokens.
@@ -183,6 +189,9 @@ func (w *shellCodeWords) flush(view *shellCodeView) {
 	for _, cmd := range commands {
 		invocation := resolveInvocation(cmd.words)
 		if invocation.name == "" {
+			if len(cmd.words) > 0 && !slices.ContainsFunc(cmd.words, notAssignment) {
+				w.assignments = append(w.assignments, ShellCodeCommand{Line: view.line, Prefix: view.sourceWords(cmd, 0)})
+			}
 			continue
 		}
 		start := len(cmd.words) - len(invocation.args) - 1
@@ -195,6 +204,11 @@ func (w *shellCodeWords) flush(view *shellCodeView) {
 			Line: view.line, Prefix: prefix, Words: words[start:],
 		})
 	}
+}
+
+// notAssignment reports whether a command word is anything but a NAME=value assignment.
+func notAssignment(word string) bool {
+	return !shellAssignment.MatchString(word)
 }
 
 // sourceWords builds ShellCodeWord records for command arguments by extracting matched source and values.
