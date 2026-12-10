@@ -60,6 +60,9 @@ const (
 	maxScriptCommands = 100000
 	// binaryProbeBytes is how much of a file is searched for a NUL byte.
 	binaryProbeBytes = 1024
+	// bashBinarySample is how much of a file's first line bash searches for a NUL before it
+	// refuses to run or source it as a binary (check_binary_file in bash's general.c).
+	bashBinarySample = 80
 )
 
 // gitConfigParameters carries -c settings to every git a process starts, core.hooksPath too.
@@ -112,6 +115,8 @@ func (f scriptFile) key() string {
 	// JSON quotes every string and sorts the map keys: A='x B:./bad.sh' and A=x B=./bad.sh differ.
 	data, err := json.Marshal([]any{f.path, f.python, f.direct, parent, f.zero, f.self, f.start.cwd, f.start.vars, f.start.unknown})
 	if err != nil {
+		// Never shared: an unencodable state is read again (bounded by maxScriptFiles) rather
+		// than taken for another state's read.
 		return fmt.Sprintf("%s\x00unencodable %p", f.path, &f)
 	}
 	return string(data)
@@ -383,9 +388,18 @@ func (p *Policy) judgeScriptFile(file scriptFile) ([]scriptFile, string, string)
 var nativeMagic = [][]byte{[]byte("\x7fELF"), {0xfe, 0xed, 0xfa, 0xce}, {0xfe, 0xed, 0xfa, 0xcf}, {0xce, 0xfa, 0xed, 0xfe},
 	{0xcf, 0xfa, 0xed, 0xfe}, {0xca, 0xfe, 0xba, 0xbe}, []byte("MZ")}
 
-// nativeExecutable reports whether a file's first bytes are a native executable's.
+// nativeExecutable reports whether a file's first bytes are a native executable's: one of the
+// magics and a NUL before the first newline within bashBinarySample bytes, the test bash itself
+// applies before refusing a binary. Every real header has one there (ELF padding, Mach-O
+// cputype, PE "MZ\x90\x00"); a script whose first line merely starts with a magic (MZ=1)
+// runs as a script and is read as one.
 func nativeExecutable(prefix []byte) bool {
-	return slices.ContainsFunc(nativeMagic, func(magic []byte) bool { return bytes.HasPrefix(prefix, magic) })
+	sample := prefix[:min(len(prefix), bashBinarySample)]
+	if line, _, found := bytes.Cut(sample, []byte("\n")); found {
+		sample = line
+	}
+	return bytes.IndexByte(sample, 0) >= 0 &&
+		slices.ContainsFunc(nativeMagic, func(magic []byte) bool { return bytes.HasPrefix(prefix, magic) })
 }
 
 // scriptText is a file's text as its interpreter reads it. Bash drops NUL bytes from a
