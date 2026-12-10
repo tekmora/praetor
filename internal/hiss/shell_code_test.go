@@ -262,3 +262,29 @@ func TestShellCode_Positive_DoubleParenInsideAWord(t *testing.T) {
 		t.Fatal("an unclosed arithmetic command at a word start read as closed")
 	}
 }
+
+// Positive, negative and boundary: a statement that runs no program keeps its assignment words
+// beside a redirection (SKIP=ruff >/dev/null assigns SKIP as SKIP=ruff does); a redirection
+// and its separate target are left out; a redirection-only statement assigns nothing, and an
+// assignment before a program stays that command's prefix.
+func TestShellCode_Positive_AssignmentWithRedirection(t *testing.T) {
+	source, ok := ReadShellCommandSource("SKIP=ruff >/dev/null\nA=1 2> err B=2\n>/dev/null\n> out\nC=3 echo x\n", 10, nil)
+	if !ok {
+		t.Fatal("the statements were unreadable")
+	}
+	var got [][]string
+	for _, statement := range source.Assignments {
+		var words []string
+		for _, word := range statement.Prefix {
+			words = append(words, word.Text)
+		}
+		got = append(got, words)
+	}
+	want := [][]string{{"SKIP=ruff"}, {"A=1", "B=2"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("assignment statements: got %q, want %q", got, want)
+	}
+	if len(source.Commands) != 1 || source.Commands[0].Words[0].Text != "echo" || source.Commands[0].Prefix[0].Text != "C=3" {
+		t.Fatalf("an assignment before a program stays its prefix: %+v", source.Commands)
+	}
+}

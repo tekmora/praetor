@@ -2,7 +2,7 @@ package agenthook
 
 import (
 	"fmt"
-	"path/filepath"
+	"maps"
 	"slices"
 	"strings"
 
@@ -17,39 +17,64 @@ type shellFacts struct {
 	exported                         map[string]bool
 }
 
-// skipSet is one assignment of, or read into, a hook skip variable outside the allow-list.
-// reaches is a prefix assignment or an exporting command: the value is in the environment of
-// what the command runs whatever else the script does. dynamic is a name an expansion decides.
+// clone copies the facts, for a file a script sources: it runs in the script's shell.
+func (f shellFacts) clone() shellFacts {
+	exported := maps.Clone(f.exported)
+	if exported == nil {
+		exported = map[string]bool{}
+	}
+	f.exported = exported
+	return f
+}
+
+// skipSet is one assignment of, or read into, a hook skip variable outside the allow-list, in
+// file. reaches is a prefix assignment or an exporting command: the value is in the environment
+// of what the command runs whatever else the script does. dynamic is a name an expansion decides.
 type skipSet struct {
-	name, form       string
+	file, name, form string
 	reaches, dynamic bool
 }
 
 // shellScript is one script's commands as values and as spelled, and what was found in them.
+// A sourced file runs in the sourcing script's shell: it starts with that script's facts and
+// skip sets (judged again with what the file adds) and its state at the source line.
 type shellScript struct {
-	path, dir string
-	facts     shellFacts
-	sets      []skipSet
-	gitForms  []string
-	// vars are the path variables the script assigned so far, resolved (script_skip_paths.go).
-	vars map[string]string
+	path     string
+	facts    shellFacts
+	sets     []skipSet
+	gitForms []string
+	// zero and self are $0 and ${BASH_SOURCE[0]}; state the directory and the variables so far
+	// (script_skip_paths.go).
+	zero, self string
+	state      shellStart
 	// sourced are the files it sources that resolved; unread the operands that did not.
 	sourced []scriptFile
 	unread  []string
 }
 
+// newShellScript is the script a file starts as: a typed command's, or inside its parent's shell.
+func newShellScript(file scriptFile) *shellScript {
+	script := &shellScript{path: file.path, zero: file.zero, self: file.self, state: file.start.clone(),
+		facts: shellFacts{exported: map[string]bool{}}}
+	if file.parent != nil {
+		script.facts = file.parent.facts.clone()
+		script.sets = slices.Clone(file.parent.sets)
+	}
+	return script
+}
+
 // shellSkipRefusal judges one shell script; it returns the files it sources, a notice naming
 // the sourced files it could not read, or the refusal.
-func (p *Policy) shellSkipRefusal(path, text, workDir string) ([]scriptFile, string, string) {
+func (p *Policy) shellSkipRefusal(file scriptFile, text string) ([]scriptFile, string, string) {
 	source, ok := hiss.ReadShellCommandSource(text, maxScriptLines, nil)
 	commands := scriptStatements(source)
 	if !ok || len(commands) > maxScriptCommands {
 		return nil, "", fmt.Sprintf("hook skip check: the shell reader cannot read %s before it runs (open quote, open "+
-			"here-document, over %d lines or %d commands)", path, maxScriptLines, maxScriptCommands)
+			"here-document, over %d lines or %d commands)", file.path, maxScriptLines, maxScriptCommands)
 	}
-	script := shellScript{path: path, dir: filepath.Dir(path), facts: shellFacts{exported: map[string]bool{}}, vars: map[string]string{}}
+	script := newShellScript(file)
 	for i := 0; i < len(commands) && i < maxScriptCommands; i++ {
-		p.readShellCommand(&script, commands[i], workDir)
+		p.readShellCommand(script, commands[i])
 	}
 	if reason := script.refusal(); reason != "" {
 		return nil, "", reason
@@ -78,13 +103,13 @@ func statementStart(cmd hiss.ShellCodeCommand) int {
 }
 
 // readShellCommand records what one command of a script does.
-func (p *Policy) readShellCommand(script *shellScript, cmd hiss.ShellCodeCommand, workDir string) {
+func (p *Policy) readShellCommand(script *shellScript, cmd hiss.ShellCodeCommand) {
 	values, texts := commandValues(cmd), commandTexts(cmd)
 	at, hasProgram := programIndex(values)
 	if !hasProgram {
 		at = len(values)
 	}
-	script.sets = append(script.sets, prefixSkipSets(values[:at], hasProgram)...)
+	script.addSets(prefixSkipSets(values[:at], hasProgram))
 	script.gitForms = append(script.gitForms, p.assignedGitForms(texts[:at])...)
 	if !hasProgram {
 		script.recordPaths(texts)
@@ -92,7 +117,8 @@ func (p *Policy) readShellCommand(script *shellScript, cmd hiss.ShellCodeCommand
 	}
 	program, args := commandName(values[at]), values[at+1:]
 	script.facts.observe(program, args)
-	script.sets = append(script.sets, argumentSkipSets(program, args)...)
+	script.recordMutation(program, args)
+	script.addSets(argumentSkipSets(program, args))
 	if exportingRuns[program] {
 		script.recordPaths(texts[at+1:])
 		script.gitForms = append(script.gitForms, p.assignedGitForms(texts[at+1:])...)
@@ -101,7 +127,15 @@ func (p *Policy) readShellCommand(script *shellScript, cmd hiss.ShellCodeCommand
 		script.gitForms = append(script.gitForms, form)
 	}
 	if (program == "source" || program == ".") && at+1 < len(texts) {
-		script.source(texts[at+1], workDir)
+		script.source(texts[at+1])
+	}
+}
+
+// addSets records skip sets found in this script's file.
+func (s *shellScript) addSets(sets []skipSet) {
+	for _, set := range sets {
+		set.file = s.path
+		s.sets = append(s.sets, set)
 	}
 }
 
@@ -112,10 +146,11 @@ func (s *shellScript) recordPaths(texts []string) {
 	}
 }
 
-// source resolves one sourced operand with the variables known at that line.
-func (s *shellScript) source(operand, workDir string) {
-	if path, resolved := s.sourcedPath(operand, workDir); resolved {
-		s.sourced = append(s.sourced, scriptFile{path: path})
+// source resolves one sourced operand with the state at that line; the file runs in this
+// script's shell with that state.
+func (s *shellScript) source(operand string) {
+	if path, value, resolved := s.sourcedPath(operand); resolved {
+		s.sourced = append(s.sourced, scriptFile{path: path, zero: s.zero, self: value, start: s.state.clone(), parent: s})
 		return
 	}
 	s.unread = append(s.unread, operand)
@@ -196,7 +231,9 @@ func assignmentSkipSet(word string) (skipSet, bool) {
 func argumentSkipSets(program string, args []string) []skipSet {
 	exporting := program == "export" || exportingRuns[program] && slices.ContainsFunc(args, shortFlag('x'))
 	var sets []skipSet
-	for i := 0; i < len(args) && i < admissionMaxWords; i++ {
+	// Every argument is read: the script bound (maxScriptBytes) bounds the words, and a skip
+	// assignment past any smaller bound would be no less exported.
+	for i := 0; i < len(args) && i < maxScriptBytes; i++ {
 		arg := args[i]
 		switch {
 		case exportingRuns[program]:
@@ -258,7 +295,7 @@ func namesOtherRepository(value string) bool {
 func (s *shellScript) refusal() string {
 	for _, set := range s.sets {
 		if s.setReachesHook(set) {
-			return skipRefusal(s.path, set.form)
+			return skipRefusal(set.file, set.form)
 		}
 	}
 	if len(s.gitForms) > 0 && !s.facts.changesDir {

@@ -9,11 +9,12 @@ import (
 )
 
 // scriptCase is one command run from a directory holding files, and whether the guard
-// refuses it.
+// refuses it; reason and notice, when set, are text the refusal or the notice must hold.
 type scriptCase struct {
-	name, command string
-	files         map[string]string
-	deny          bool
+	name, command  string
+	files          map[string]string
+	deny           bool
+	reason, notice string
 }
 
 // noVerify is git's verify-skipping flag, spelled once for the planted scripts.
@@ -33,6 +34,10 @@ func runScriptCases(t *testing.T, cases []scriptCase) {
 			}
 			if tc.deny && !strings.Contains(verdict.Reason, "hook skip check:") {
 				t.Fatalf("%q was refused by another rule: %q", tc.command, verdict.Reason)
+			}
+			if !strings.Contains(verdict.Reason, tc.reason) || !strings.Contains(verdict.Notice, tc.notice) {
+				t.Fatalf("%q: reason %q, notice %q; want reason with %q, notice with %q", tc.command, verdict.Reason,
+					verdict.Notice, tc.reason, tc.notice)
 			}
 		})
 	}
