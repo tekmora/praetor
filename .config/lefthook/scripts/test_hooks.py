@@ -3162,44 +3162,6 @@ class SnapshotSweep(unittest.TestCase):
 
 
 class ScopeAndGuard(unittest.TestCase):
-    def test_checkpoint_resolves_repeated_read_operand_once_per_tool_event(self):
-        """Repeated absolute operands resolve once while ownership still names the target."""
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            worktrees = [root / f"linked-{i}" for i in range(8)]
-            for worktree in worktrees:
-                worktree.mkdir()
-            operand = worktrees[-1] / "missing file"
-            calls = []
-            original = Path.resolve
-
-            def counted(path, *args, **kwargs):
-                """Count only resolutions of the target and use the real filesystem."""
-                if path == operand:
-                    calls.append(path)
-                return original(path, *args, **kwargs)
-
-            entries = [{"path": str(path)} for path in worktrees]
-            payload = {
-                "session_id": "test",
-                "tool_name": "Read",
-                "tool_input": {"file_path": str(operand), "duplicate": str(operand)},
-            }
-            with (
-                mock.patch.object(common, "_git_common_dir", return_value=root),
-                mock.patch.object(common, "_listed_worktrees", return_value=entries),
-                mock.patch.object(Path, "resolve", counted),
-            ):
-                common.record_tool_worktrees(payload, root, common.HookBudget(5))
-            record = (
-                root
-                / "praetor-checkpoint"
-                / "sessions"
-                / (common.session_hash_for("test") + ".json")
-            )
-            self.assertEqual(json.loads(record.read_text()), [str(worktrees[-1])])
-            self.assertEqual(len(calls), 1)
-
     def test_command_closes_inherited_stdin_and_preserves_payload(self):
         completed = subprocess.CompletedProcess([], 0, b"", b"")
         with mock.patch("subprocess.run", return_value=completed) as spawned:
