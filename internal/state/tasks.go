@@ -217,10 +217,10 @@ func publishTaskArchive(ctx context.Context, rootPath, openFile, commitSHA strin
 type taskArchivePlan struct {
 	lines   []string
 	archive map[int]bool
-	index   map[string][]int
+	index   archiveWorktreeRows
 }
 
-// planTaskArchive validates the shared task grammar before indexing structural record paths.
+// planTaskArchive validates the shared task grammar before indexing structural records.
 func planTaskArchive(ctx context.Context, content string, ops archiveWorktreeOps) (taskArchivePlan, error) {
 	plan := taskArchivePlan{lines: strings.Split(content, "\n"), archive: make(map[int]bool)}
 	if err := ctx.Err(); err != nil {
@@ -234,7 +234,7 @@ func planTaskArchive(ctx context.Context, content string, ops archiveWorktreeOps
 		return plan, err
 	}
 	if len(plan.archive) > 0 {
-		plan.index, err = indexWorktreeRows(ctx, rows, ops)
+		plan.index, err = indexArchiveWorktreeRows(ctx, rows, ops)
 	}
 	return plan, err
 }
