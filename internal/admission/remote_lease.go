@@ -263,7 +263,7 @@ const maxExecutorLeaseDirEntries = 1024
 // countExecutorLeases tallies the active advisory file locks currently held for the specified
 // executor, refusing admission when lock files exceed maxExecutorLeaseFiles.
 func countExecutorLeases(ctx context.Context, name, ownName string, root *os.Root) (int, error) {
-	peers, err := peerExecutorLeaseNames(name, ownName, root)
+	peers, err := peerExecutorLeaseNames(ctx, name, ownName, root)
 	if err != nil {
 		return 0, err
 	}
@@ -281,10 +281,13 @@ func countExecutorLeases(ctx context.Context, name, ownName string, root *os.Roo
 }
 
 // peerExecutorLeaseNames lists peer .lock filenames in root and refuses when total .lock files exceed maxExecutorLeaseFiles.
-func peerExecutorLeaseNames(name, ownName string, root *os.Root) ([]string, error) {
-	entries, err := readExecutorLeaseEntries(name, root)
+func peerExecutorLeaseNames(ctx context.Context, name, ownName string, root *os.Root) ([]string, error) {
+	entries, err := scanExecutorLeaseEntries(ctx, name, root)
 	if err != nil {
 		return nil, err
+	}
+	if len(entries) > maxExecutorLeaseDirEntries {
+		return nil, executorLeaseCapError(name)
 	}
 	peers := make([]string, 0, min(len(entries), maxExecutorLeaseFiles))
 	lockFiles := 0
@@ -295,7 +298,7 @@ func peerExecutorLeaseNames(name, ownName string, root *os.Root) ([]string, erro
 		}
 		lockFiles++
 		if lockFiles > maxExecutorLeaseFiles {
-			return nil, fmt.Errorf("executor %s: %w (%d)", name, ErrExecutorLeaseCap, maxExecutorLeaseFiles)
+			return nil, executorLeaseCapError(name)
 		}
 		if entryName != ownName {
 			peers = append(peers, entryName)
@@ -304,8 +307,16 @@ func peerExecutorLeaseNames(name, ownName string, root *os.Root) ([]string, erro
 	return peers, nil
 }
 
-// readExecutorLeaseEntries reads up to maxExecutorLeaseDirEntries plus one directory entries from the lease root.
-func readExecutorLeaseEntries(name string, root *os.Root) ([]os.DirEntry, error) {
+// executorLeaseCapError names the executor whose lease root holds more entries than its cap.
+func executorLeaseCapError(name string) error {
+	return fmt.Errorf("executor %s: %w (%d)", name, ErrExecutorLeaseCap, maxExecutorLeaseFiles)
+}
+
+// scanExecutorLeaseEntries reads a bounded sample, with one extra entry to detect overflow.
+func scanExecutorLeaseEntries(ctx context.Context, name string, root *os.Root) ([]os.DirEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("executor %s: lease directory: %w", name, err)
+	}
 	f, err := root.Open(".")
 	if err != nil {
 		return nil, fmt.Errorf("executor %s: lease directory: %w", name, err)
@@ -316,9 +327,6 @@ func readExecutorLeaseEntries(name string, root *os.Root) ([]os.DirEntry, error)
 	}
 	if err := errors.Join(readErr, f.Close()); err != nil {
 		return nil, fmt.Errorf("executor %s: lease directory: %w", name, err)
-	}
-	if len(entries) > maxExecutorLeaseDirEntries {
-		return nil, fmt.Errorf("executor %s: %w (%d)", name, ErrExecutorLeaseCap, maxExecutorLeaseFiles)
 	}
 	return entries, nil
 }
