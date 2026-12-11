@@ -63,6 +63,92 @@ func TestArchiveLiveWorktree(t *testing.T) {
 	}
 }
 
+// TestArchiveCheckpointWorktreeNames keeps a completed row naming a live worktree by branch or directory with
+// checkpoint.py's name boundaries, and archives rows where the name is only part of a longer word.
+func TestArchiveCheckpointWorktreeNames(t *testing.T) {
+	root, linked := archiveWorktreeFixture(t)
+	stateFixtureGit(t, root, "worktree", "add", "-b", "feat/x", filepath.Join(t.TempDir(), "x"))
+	open := filepath.Join(root, WorkingDirName, openLedgerName)
+	for _, tc := range []struct {
+		name string
+		row  string
+		keep bool
+	}{
+		{"branch-only", "fixture/linked", true},
+		{"directory-only", filepath.Base(linked), true},
+		{"branch-assignment", "branch=feat/x", true},
+		{"directory-in-path-at-sentence-end", "/worktrees/x.", true},
+		{"branch-at-sentence-end", "shipped feat/x.", true},
+		{"branch-numeric-suffix", "feat/x2", false},
+		{"branch-slash-prefix", "other/fixture/linked", false},
+		{"branch-leading-dot", ".fixture/linked", false},
+		{"directory-hyphen-prefix", "old-x", false},
+		{"directory-dot-suffix", "x.old", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := "- [DONE] " + tc.row + "\n"
+			writeIntegrityFile(t, open, row)
+			wantCount, wantOpen := 1, ""
+			if tc.keep {
+				wantCount, wantOpen = 0, row
+			}
+			if count, err := ArchiveCompletedTasks(root, "fixture"); err != nil || count != wantCount {
+				t.Fatalf("archive = %d, %v; want %d", count, err, wantCount)
+			}
+			assertIntegrityFile(t, open, wantOpen)
+		})
+	}
+}
+
+// TestArchiveCheckpointNewestWorktreeName keeps only the newest completed row across name forms, and none while an
+// unarchived row still names the worktree.
+func TestArchiveCheckpointNewestWorktreeName(t *testing.T) {
+	root, linked := archiveWorktreeFixture(t)
+	open := filepath.Join(root, WorkingDirName, openLedgerName)
+	older := "- [x] path: " + linked + " | shipped\n"
+	newest := "- [x] branch=fixture/linked\n"
+	pending := "- [ ] " + filepath.Base(linked) + " cleanup\n"
+	for _, tc := range []struct {
+		name, rows, wantOpen string
+		wantCount            int
+	}{
+		{"newest-across-name-forms", older + newest, newest, 1},
+		{"unarchived-directory-name", older + newest + pending, pending, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeIntegrityFile(t, open, tc.rows)
+			if count, err := ArchiveCompletedTasks(root, "fixture"); err != nil || count != tc.wantCount {
+				t.Fatalf("archive = %d, %v; want %d", count, err, tc.wantCount)
+			}
+			assertIntegrityFile(t, open, tc.wantOpen)
+		})
+	}
+}
+
+// TestArchiveCheckpointRootPath keeps a row naming the root path itself and archives one naming a longer path.
+func TestArchiveCheckpointRootPath(t *testing.T) {
+	root := t.TempDir()
+	if err := InitWorkingDir(root); err != nil {
+		t.Fatal(err)
+	}
+	path := string(filepath.Separator)
+	ops := archiveWorktreeOps{
+		list: func(context.Context, string) ([]worktree.WorktreeInfo, error) {
+			return []worktree.WorktreeInfo{{Path: path}}, nil
+		},
+		inspect: func(_ context.Context, name string) (archivePath, error) {
+			return archivePath{path: name, exists: name == path}, nil
+		},
+	}
+	open := filepath.Join(root, WorkingDirName, openLedgerName)
+	kept := "- [DONE] checked " + path + ". Done.\n"
+	writeIntegrityFile(t, open, kept+"- [DONE] removed "+path+"child\n")
+	if count, err := archiveCompletedTasks(t.Context(), root, "fixture", ops); err != nil || count != 1 {
+		t.Fatalf("archive = %d, %v; want one removed row", count, err)
+	}
+	assertIntegrityFile(t, open, kept)
+}
+
 // TestArchiveLeadingSpaceWorktree retains a rooted field under every completion marker.
 func TestArchiveLeadingSpaceWorktree(t *testing.T) {
 	for _, format := range []string{
@@ -113,8 +199,8 @@ func TestArchiveRemovedWorktree(t *testing.T) {
 	root, linked := archiveWorktreeFixture(t)
 	stateFixtureGit(t, root, "worktree", "remove", linked)
 	open := filepath.Join(root, WorkingDirName, "OPEN.md")
-	writeIntegrityFile(t, open, fmt.Sprintf("- [x] id: gone | path: %s | branch: fixture/linked | last: done | next: none\n", linked))
-	if count, err := ArchiveCompletedTasks(root, "fixture"); err != nil || count != 1 {
+	writeIntegrityFile(t, open, "- [x] branch=fixture/linked\n- [x] "+filepath.Base(linked)+"\n")
+	if count, err := ArchiveCompletedTasks(root, "fixture"); err != nil || count != 2 {
 		t.Fatalf("archive = %d, %v", count, err)
 	}
 	assertIntegrityFile(t, open, "")
@@ -156,8 +242,8 @@ func TestArchiveMissingRegisteredWorktree(t *testing.T) {
 		t.Fatal(err)
 	}
 	open := filepath.Join(root, WorkingDirName, "OPEN.md")
-	writeIntegrityFile(t, open, fmt.Sprintf("- [x] gone %s\n", linked))
-	if count, err := ArchiveCompletedTasks(root, "fixture"); err != nil || count != 1 {
+	writeIntegrityFile(t, open, fmt.Sprintf("- [x] gone %s\n- [x] fixture/linked\n- [x] %s\n", linked, filepath.Base(linked)))
+	if count, err := ArchiveCompletedTasks(root, "fixture"); err != nil || count != 3 {
 		t.Fatalf("archive = %d, %v", count, err)
 	}
 	assertIntegrityFile(t, open, "")
@@ -488,7 +574,7 @@ func TestArchiveWindowsNativeTooLong(t *testing.T) {
 func TestArchivePathFields(t *testing.T) {
 	root, linked := archiveWorktreeFixture(t)
 	done := fmt.Sprintf("- [x] path: %s | done\n", linked)
-	pending := fmt.Sprintf("- [ ] path: %s extra | pending\n", linked)
+	pending := fmt.Sprintf("- [ ] path: %s-extra | pending\n", linked)
 	open := filepath.Join(root, WorkingDirName, openLedgerName)
 	writeIntegrityFile(t, open, done+pending)
 	if count, err := ArchiveCompletedTasks(root, "fixture"); err != nil || count != 0 {
@@ -1366,7 +1452,11 @@ func testArchiveWindowsRelativeRetention(t *testing.T, field, want string) {
 	content := []byte(row + "\n- [x] unrelated\n")
 	open := filepath.Join(root, WorkingDirName, openLedgerName)
 	writeIntegrityFile(t, open, string(content))
-	plan := taskArchivePlan{lines: []string{row, "- [x] unrelated", ""}, archive: map[int]bool{0: true, 1: true}, index: index.rows}
+	plan := taskArchivePlan{
+		lines:   []string{row, "- [x] unrelated", ""},
+		archive: map[int]bool{0: true, 1: true},
+		index:   archiveWorktreeRows{paths: index.rows},
+	}
 	if err := retainWorktreeRows(t.Context(), root, plan.index, plan.archive, ops); err != nil {
 		t.Fatal(err)
 	}
