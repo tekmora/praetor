@@ -931,34 +931,39 @@ def _extract_tool_info(payload):
     return str(tool_name or ""), tool_input
 
 
-def _path_matches(resolved_path_str, text):
-    """Compare literal paths in tool text after resolving both filesystem spellings."""
+def _tool_path_spellings(text):
+    """Extract whole and embedded literal paths, including quoted paths with spaces."""
     # Keep quoted paths with spaces intact; also find absolute operands embedded
     # in shell commands or scripts. Never execute or expand the command text.
     pattern = r"""(?<![\w./\\-])(?:"[^"]+"|'[^']+'|(?:[A-Za-z]:[/\\]|/|\\\\)[^\s'";&|<>()]+)"""
-    candidates = [
-        text,
-        *(match.group().strip("\"'") for match in re.finditer(pattern, text)),
-    ]
-    for candidate in candidates:
-        if not Path(candidate).is_absolute():
-            continue
-        try:
-            resolved_relative_to(candidate, resolved_path_str)
-            return True
-        except (OSError, RuntimeError, ValueError):
-            continue
-    return False
+    yield text
+    for match in re.finditer(pattern, text):
+        yield match.group().strip("\"'")
 
 
-def _is_worktree_touched(resolved, tool_name, tool_input, strings):
-    """Whether worktree was touched by tool invocation."""
+def _resolved_tool_paths(strings):
+    """Resolve each distinct absolute operand once for this tool event."""
+    spellings = dict.fromkeys(
+        value for text in strings for value in _tool_path_spellings(text)
+    )
+    paths = set()
+    for value in spellings:
+        path = Path(value)
+        if path.is_absolute():
+            try:
+                paths.add(path.resolve())
+            except (OSError, RuntimeError, ValueError):
+                continue
+    return paths
+
+
+def _is_worktree_touched(resolved, tool_name, tool_input, paths):
+    """Compare the resolved tool operands with this resolved worktree."""
     if tool_name == "EnterWorktree" and isinstance(tool_input, dict):
         target = tool_input.get("name") or tool_input.get("path")
         if isinstance(target, str) and target.strip() in (resolved.name, str(resolved)):
             return True
-    path_str = str(resolved)
-    return any(_path_matches(path_str, s) for s in strings)
+    return any(path.is_relative_to(resolved) for path in paths)
 
 
 def _read_session_record(record_file):
@@ -1018,12 +1023,12 @@ def record_tool_worktrees(payload, root, budget):
     tool_name, tool_input = _extract_tool_info(payload)
     if not tool_input:
         return
-    strings = _extract_strings(tool_input)
     common_dir = _git_common_dir(root, budget)
     sessions_dir = common_dir / "praetor-checkpoint" / "sessions"
     record_file = sessions_dir / f"{session_hash}.json"
 
     worktrees = _listed_worktrees(root, budget)
+    paths = None
     touched = set()
     for entry in worktrees:
         try:
@@ -1032,7 +1037,9 @@ def record_tool_worktrees(payload, root, budget):
             continue
         if resolved == root:
             continue
-        if _is_worktree_touched(resolved, tool_name, tool_input, strings):
+        if paths is None:
+            paths = _resolved_tool_paths(_extract_strings(tool_input))
+        if _is_worktree_touched(resolved, tool_name, tool_input, paths):
             touched.add(str(resolved))
     if not touched and record_file.is_file():
         return

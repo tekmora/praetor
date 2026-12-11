@@ -726,12 +726,6 @@ def _live_gate_pid(pid):
     )
 
 
-def _is_gate_scratch(resolved, worktree_paths):
-    """Only a scratch checkout whose owning praetorctl gate is live can be skipped."""
-    pid = _gate_scratch_pid(resolved, worktree_paths)
-    return pid is not None and _live_gate_pid(pid)
-
-
 def _existing_worktree(entry):
     """Resolve only present checkout directories; broken paths remain unselected."""
     try:
@@ -743,17 +737,17 @@ def _existing_worktree(entry):
 
 def _unfinished_candidate(entry, path, *, common_dir, open_text, now, owned, paths):
     """Keep dead gate owners independently of session ownership and recent activity."""
-    if _is_gate_scratch(path, paths):
-        return False
     pid = _gate_scratch_pid(path, paths)
     if pid is not None:
+        if _live_gate_pid(pid):
+            return False
         entry["gate_reason"] = f"gate owner pid {pid} is not a live praetorctl gate run"
         return True
-    if not _worktree_recent(path, common_dir, now) or (
-        owned is not None and str(path) not in owned
-    ):
+    if owned is not None and str(path) not in owned:
         return False
-    return not _named_worktree(open_text, entry)
+    return _worktree_recent(path, common_dir, now) and not _named_worktree(
+        open_text, entry
+    )
 
 
 def _recent_unnamed_worktrees(root, common_dir, open_text, now, owned=None):

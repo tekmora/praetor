@@ -211,11 +211,50 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(result["unfinished_worktrees"][0]["path"], str(path.resolve()))
         self.assertNotIn(checkpoint.OWNERSHIP_UNKNOWN_REASON, result["unfinished_worktrees"][0]["reasons"])
 
+    def test_worktree_candidate_checks_scratch_once_and_probes_only_relevant_activity(
+        self,
+    ):
+        """Preserve gate and ownership decisions while bounding filesystem probes."""
+        path = self.root / "linked"
+        gate = self.root / ".standards" / "worktrees" / "gate-42-1"
+        cases = (
+            (path, set(), False, False, 0),
+            (path, None, False, True, 1),
+            (path, {str(path)}, False, True, 1),
+            (gate, set(), False, True, 0),
+            (gate, set(), True, False, 0),
+        )
+        for candidate, owned, live, expected, reads in cases:
+            entry = {"path": str(candidate), "branch": "topic"}
+            with (
+                self.subTest(candidate=candidate, owned=owned, live=live),
+                mock.patch.object(
+                    checkpoint, "_gate_scratch_pid", wraps=checkpoint._gate_scratch_pid
+                ) as scratch,
+                mock.patch.object(checkpoint, "_live_gate_pid", return_value=live),
+                mock.patch.object(
+                    checkpoint, "_worktree_recent", return_value=True
+                ) as recent,
+            ):
+                selected = checkpoint._unfinished_candidate(
+                    entry,
+                    candidate,
+                    common_dir=self.root / ".git",
+                    open_text="",
+                    now=0,
+                    owned=owned,
+                    paths={self.root},
+                )
+                self.assertEqual(selected, expected)
+                self.assertEqual(recent.call_count, reads)
+                self.assertEqual(scratch.call_count, 1)
+                self.assertEqual("gate_reason" in entry, candidate == gate and not live)
+
     def test_gate_pid_reused_by_other_process_is_not_skipped(self):
+        """A different process with the same PID cannot claim the gate worktree."""
         self.assertFalse(checkpoint._live_gate_pid(os.getpid()))
         path = self.root / ".standards/worktrees" / f"gate-{os.getpid()}-1"
         self.assertEqual(checkpoint._gate_scratch_pid(path, {self.root}), os.getpid())
-        self.assertFalse(checkpoint._is_gate_scratch(path, {self.root}))
         self.assertEqual(checkpoint._gate_scratch_pid(path / "nested", {self.root}), os.getpid())
         self.assertIsNone(checkpoint._gate_scratch_pid(path, {self.root / "foreign"}))
         self.assertIsNone(checkpoint._gate_scratch_pid(path.parent / "gate-x", {self.root}))
