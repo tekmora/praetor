@@ -33,6 +33,8 @@ WORKTREE_CHECK_WORKERS = 8
 WORKTREE_COMMAND_TIMEOUT = 1
 # Seconds per Git call of the landed-by-content check, which diffs and applies a whole branch.
 LANDED_CHECK_TIMEOUT = 5
+# Seconds for git check-ref-format, the judge of a remote or base name.
+REF_CHECK_TIMEOUT = 5
 PULL_REQUEST_TIMEOUT = 2
 # gh 2.100.0 requests the first 100 contexts for pr list; equality is incomplete.
 MAX_CHECKS = 100
@@ -110,6 +112,29 @@ def _run(argv, root, *, allowed=(0,), network=False, timeout=None, index=None):
 def _git(root, *args, **kwargs):
     """Run Git through the checkpoint command boundary."""
     return _run(["git", *args], root, **kwargs)
+
+
+def _valid_ref_name(name):
+    """Whether git accepts name as a branch name: git check-ref-format --branch decides, not a
+    pattern written here (order engine-checkpoint-ref-name-git-20261210: REF_NAME accepted
+    main., a.lock, a.lock/b, rel/.x, main/ and a/./b, and refused 1.0+build). --branch also
+    refuses a leading "-" (refs/heads/-x passes the plain check and would reach later git calls
+    as an option); it expands @{-N}, so the name counts only when git prints it back unchanged.
+    A name over 200 characters, a non-string or a check that fails to run is not valid.
+    """
+    if not isinstance(name, str) or not 1 <= len(name) <= 200:
+        return False
+    try:
+        out = _git(
+            Path(__file__).resolve().parent,
+            "check-ref-format",
+            "--branch",
+            name,
+            timeout=REF_CHECK_TIMEOUT,
+        )
+    except CheckpointError:
+        return False
+    return out.decode("utf-8", "replace").strip() == name
 
 
 # Descriptor-relative opens are how the policy path is confined: each component is opened
@@ -295,7 +320,7 @@ def _validate_config(value, pairs):
 
 
 def _validate_thresholds_and_refs(value):
-    """Validate checkpoint thresholds and nonempty remote references."""
+    """Validate checkpoint thresholds, and remote and base names git accepts (_valid_ref_name)."""
     if (
         type(value["commit_after_minutes"]) is not int
         or not 1 <= value["commit_after_minutes"] <= 1440
@@ -304,10 +329,7 @@ def _validate_thresholds_and_refs(value):
     ):
         raise CheckpointError("checkpoint thresholds are outside their bounds")
     if any(
-        not isinstance(value[name], str)
-        or not REF_NAME.fullmatch(value[name])
-        or ".." in value[name]
-        or "//" in value[name]
+        not isinstance(value[name], str) or not _valid_ref_name(value[name])
         for name in ("remote", "base")
     ):
         raise CheckpointError("checkpoint remote and base must be nonempty strings")
@@ -862,7 +884,7 @@ def _landed_by_pull_request(path, cfg, marks):
 
     Pull requests land on more bases than the configured one (an operations repository lands on
     its role branch), and that base may since have changed the same lines, so no reversed patch
-    applies. A base name outside REF_NAME never reaches git. Fails closed like _landed.
+    applies. A base name git check-ref-format refuses never reaches git. Fails closed like _landed.
     """
     merged = [mark[1:] for mark in marks if isinstance(mark, tuple)]
     if not merged:
@@ -872,10 +894,7 @@ def _landed_by_pull_request(path, cfg, marks):
         if head.decode().strip() in {oid for oid, _base in merged}:
             return True
         return any(
-            REF_NAME.fullmatch(base)
-            and ".." not in base
-            and "//" not in base
-            and _content_in_base(path, cfg, base)
+            _valid_ref_name(base) and _content_in_base(path, cfg, base)
             for _oid, base in merged
         )
     except (CheckpointError, ValueError, OSError):
