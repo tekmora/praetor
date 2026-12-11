@@ -9,6 +9,7 @@ package admission
 import (
 	"context"
 	"fmt"
+	"time"
 )
 
 // AdmitExecutorLease refuses on non-Unix platforms because executor leases require Unix advisory file locks.
@@ -17,6 +18,25 @@ func AdmitExecutorLease(_ context.Context, name string, _ int) (int, func() erro
 		return 0, nil, CheckLocalPlatform()
 	}
 	return 0, nil, fmt.Errorf("executor %s: executor leases require Unix advisory file locks", name)
+}
+
+// localTicket has no queue on platforms without local admission.
+type localTicket struct{}
+
+// setParked refuses platforms without local admission.
+func (*localTicket) setParked(bool) error { return CheckLocalPlatform() }
+
+// leave has nothing to release on platforms without local admission.
+func (*localTicket) leave() error { return nil }
+
+// joinLocalQueue refuses platforms without local admission.
+func joinLocalQueue(context.Context, time.Time) (*localTicket, error) {
+	return nil, CheckLocalPlatform()
+}
+
+// admitLocalInTurn refuses platforms without local admission.
+func admitLocalInTurn(context.Context, int, *localTicket) (int, int, func() error, error) {
+	return 0, 0, nil, CheckLocalPlatform()
 }
 
 // inheritedLocalLease refuses platforms without local admission.
