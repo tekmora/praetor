@@ -72,6 +72,50 @@ def setUpModule():
         os.environ.pop(key, None)
 
 
+# Remote and base names against git 2.56.1 check-ref-format --branch (order
+# engine-checkpoint-ref-name-git-20261210; lusoris/fae evidence review-lesson-7a2fd522): the old
+# pattern disagreed with git on the last seven.
+REF_NAMES = ("main", "release/v1", "main.", "a.lock", "a.lock/b", "rel/.x", "main/", "a/./b", "1.0+build")
+OLD_RULE_DISAGREES = ("main.", "a.lock", "a.lock/b", "rel/.x", "main/", "a/./b", "1.0+build")
+
+
+def git_accepts(name):
+    """git check-ref-format --branch's own answer for name, outside any repository."""
+    done = subprocess.run(["git", "check-ref-format", "--branch", name], capture_output=True, cwd=tempfile.gettempdir(),
+                          timeout=20, check=False)
+    return done.returncode == 0 and done.stdout.decode().strip() == name
+
+
+def old_rule(name):
+    """The pattern and substring checks checkpoint.py used before git judged the names."""
+    import re
+    return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}", name)) and ".." not in name and "//" not in name
+
+
+class RefNameTests(unittest.TestCase):
+    """Positive, negative and boundary: remote and base names are git's to judge."""
+
+    def test_names_agree_with_git(self):
+        for name in REF_NAMES:
+            with self.subTest(name=name):
+                self.assertEqual(checkpoint._valid_ref_name(name), git_accepts(name))
+
+    def test_old_rule_disagreed_on_the_planted_names(self):
+        self.assertEqual(tuple(n for n in REF_NAMES if old_rule(n) != git_accepts(n)), OLD_RULE_DISAGREES)
+
+    def test_config_refuses_and_accepts_by_git(self):
+        refused = dict(CONFIG, remote="main.")
+        with self.assertRaises(checkpoint.CheckpointError):
+            checkpoint._validate_thresholds_and_refs(refused)
+        checkpoint._validate_thresholds_and_refs(dict(CONFIG, base="1.0+build"))
+
+    def test_bounds(self):
+        for name in ("", "x" * 201, None, 7, "-controller", "@{-1}"):
+            with self.subTest(name=name):
+                self.assertFalse(checkpoint._valid_ref_name(name))
+        self.assertTrue(checkpoint._valid_ref_name("x" * 200))
+
+
 class CheckpointAdapterTests(unittest.TestCase):
     def test_deferred_report_is_feedback_without_a_block(self):
         report = {
@@ -464,7 +508,8 @@ class CheckpointTests(unittest.TestCase):
         for base in ("../controller", "-controller", "", "controller..main", "controller//main"):
             result, calls = self.observe_worktrees(open_prs=[self.merged_row("2" * 40, base)])
             self.assertTrue(result["due"], base)
-            git_args = [" ".join(call) for call in calls if call[0] == "git"]
+            # Only git's own name check reads it (_valid_ref_name); no other git call does.
+            git_args = [" ".join(call) for call in calls if call[0] == "git" and "check-ref-format" not in call]
             self.assertFalse(base and any(base in args for args in git_args), base)
         for field, value in (("baseRefName", 7), ("headRefOid", None)):
             row = {"headRefName": "x", "state": "MERGED", field: value}
