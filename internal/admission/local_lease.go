@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"runtime"
 	"strconv"
 	"time"
@@ -64,7 +65,8 @@ func localLeaseOwnerPID(marker string) (int, bool) {
 
 // WaitLocal waits for host headroom and a builder slot in the same polling loop, in line:
 // it holds a queue ticket for its whole wait, and a free slot goes to the oldest waiting
-// ticket first (local_queue.go). On success the caller owns release until its step finishes.
+// ticket first (local_queue.go). On success the caller owns release until its step finishes,
+// and any ticket cleanup failure goes to the admission log.
 func (w Waiter) WaitLocal(ctx context.Context, label string, limit int) (Verdict, func() error, error) {
 	if err := CheckLocalPlatform(); err != nil {
 		return Verdict{}, nil, err
@@ -80,13 +82,37 @@ func (w Waiter) WaitLocal(ctx context.Context, label string, limit int) (Verdict
 	if err != nil {
 		return Verdict{}, nil, fmt.Errorf("admission %s: queue ticket: %w", label, err)
 	}
+	return w.waitLocalInQueue(ctx, label, limit, ticket)
+}
+
+// waitLocalInQueue polls for a slot while holding ticket, leaves the queue on every path, and keeps a granted
+// lease when only the ticket cleanup fails (reported, not returned).
+func (w Waiter) waitLocalInQueue(ctx context.Context, label string, limit int, ticket *localTicket) (Verdict, func() error, error) {
 	var release func() error
 	verdict, err := w.wait(ctx, label, w.localRead(limit, ticket, &release))
-	err = errors.Join(err, ticket.leave())
-	if err != nil && release != nil {
-		return Verdict{}, nil, errors.Join(err, release())
+	leaveErr := ticket.leave()
+	if err != nil {
+		if release != nil {
+			return Verdict{}, nil, errors.Join(err, leaveErr, release())
+		}
+		return verdict, nil, errors.Join(err, leaveErr)
 	}
-	return verdict, release, err
+	if leaveErr != nil {
+		w.reportTicketCleanup(label, leaveErr)
+	}
+	return verdict, release, nil
+}
+
+// reportTicketCleanup reports a ticket failure after the wait has granted a lease.
+func (w Waiter) reportTicketCleanup(label string, leaveErr error) {
+	if w.Log != nil {
+		_, err := fmt.Fprintf(w.Log, "admission %s: queue ticket cleanup: %v\n", label, leaveErr)
+		if err == nil {
+			return
+		}
+		leaveErr = errors.Join(leaveErr, err)
+	}
+	slog.Warn("admission queue ticket cleanup", "label", label, "error", leaveErr)
 }
 
 // localRead is one poll of WaitLocal: the waiter's own host check (a failing one parks its

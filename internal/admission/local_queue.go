@@ -86,6 +86,9 @@ func joinLocalQueue(ctx context.Context, now time.Time) (*localTicket, error) {
 		ticket, err = createWaitTicket(roots[0], now)
 		return err
 	})
+	if err != nil && ticket != nil {
+		return nil, errors.Join(err, ticket.leave())
+	}
 	return ticket, err
 }
 
@@ -101,7 +104,7 @@ func createWaitTicket(root *os.Root, now time.Time) (*localTicket, error) {
 		return nil, fmt.Errorf("executor %s: queue ticket: %w", localExecutor, err)
 	}
 	if busy {
-		return nil, errors.Join(fmt.Errorf("executor %s: queue ticket %s already held", localExecutor, base), unlock())
+		return nil, fmt.Errorf("executor %s: queue ticket %s already held", localExecutor, base)
 	}
 	var once sync.Once
 	var unlockErr error
@@ -133,18 +136,17 @@ func admitLocalInTurn(ctx context.Context, limit int, ticket *localTicket) (coun
 	return count, ahead, release, resultErr
 }
 
-// reserveInTurn decides under the root locks: the live builders, then the live waiting tickets in request order; the
-// ticket gets a lease only when fewer tickets are ahead of it than slots are free.
+// reserveInTurn reclaims stale tickets before the capped lease count, even when all slots are busy.
 func reserveInTurn(ctx context.Context, roots []*os.Root, limit int, ticket *localTicket) (int, int, func() error, error) {
 	if len(roots) == 0 {
 		return 0, 0, nil, fmt.Errorf("executor %s: no lease directory", localExecutor)
 	}
+	waiting, err := liveWaitTickets(ctx, roots)
+	if err != nil {
+		return 0, 0, nil, err
+	}
 	count, err := countLeaseRoots(ctx, localExecutor, "", roots)
 	if err != nil || count >= limit {
-		return count, 0, nil, err
-	}
-	waiting, err := liveWaitTickets(ctx, roots[0])
-	if err != nil {
 		return count, 0, nil, err
 	}
 	ahead := slices.Index(waiting, ticket.name())
@@ -161,15 +163,39 @@ func reserveInTurn(ctx context.Context, roots []*os.Root, limit int, ticket *loc
 	return count + 1, ahead, release, ctx.Err()
 }
 
-// liveWaitTickets lists the waiting tickets whose waiters still hold their locks, oldest first; stale tickets, parked
-// ones included, are removed.
-func liveWaitTickets(ctx context.Context, root *os.Root) ([]string, error) {
-	entries, err := readExecutorLeaseEntries(localExecutor, root)
-	if err != nil {
-		return nil, err
-	}
+// liveWaitTickets merges request order across the locked roots, including tickets in a former primary root.
+func liveWaitTickets(ctx context.Context, roots []*os.Root) ([]string, error) {
 	var waiting []string
-	for i := 0; i < len(entries) && i < maxExecutorLeaseDirEntries; i++ {
+	for _, root := range roots {
+		names, err := scanWaitTickets(ctx, root)
+		if err != nil {
+			return nil, err
+		}
+		waiting = append(waiting, names...)
+	}
+	slices.Sort(waiting)
+	return waiting, nil
+}
+
+// scanWaitTickets requires a complete snapshot for FIFO. On overflow, a bounded reclamation pass can make room.
+func scanWaitTickets(ctx context.Context, root *os.Root) ([]string, error) {
+	for range 2 {
+		entries, err := scanExecutorLeaseEntries(ctx, localExecutor, root)
+		if err != nil {
+			return nil, err
+		}
+		waiting, err := reclaimWaitTickets(ctx, root, entries)
+		if err != nil || len(entries) <= maxExecutorLeaseDirEntries {
+			return waiting, err
+		}
+	}
+	return nil, executorLeaseCapError(localExecutor)
+}
+
+// reclaimWaitTickets removes unlocked waiting and parked tickets from one directory sample.
+func reclaimWaitTickets(ctx context.Context, root *os.Root, entries []os.DirEntry) ([]string, error) {
+	var waiting []string
+	for i := 0; i < len(entries) && i <= maxExecutorLeaseDirEntries; i++ {
 		entryName := entries[i].Name()
 		if !strings.HasSuffix(entryName, waitTicketSuffix) && !strings.HasSuffix(entryName, heldTicketSuffix) {
 			continue
@@ -182,6 +208,5 @@ func liveWaitTickets(ctx context.Context, root *os.Root) ([]string, error) {
 			waiting = append(waiting, entryName)
 		}
 	}
-	slices.Sort(waiting)
 	return waiting, nil
 }

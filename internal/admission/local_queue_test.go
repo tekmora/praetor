@@ -2,13 +2,15 @@
 //
 // SPDX-License-Identifier: EUPL-1.2
 
-//go:build unix
+//go:build linux
 
 package admission
 
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +19,125 @@ import (
 
 	"github.com/cordanaLLM/praetor/internal/sentinel"
 )
+
+// TestJoinLocalQueue_CleansUpAfterRootCloseFailure requires a failed join to leave its ticket and return none.
+func TestJoinLocalQueue_CleansUpAfterRootCloseFailure(t *testing.T) {
+	ctx, tmpBase, _ := localRootsFixture(t, false)
+	closeErr := errors.New("planted root close failure")
+	closeRoot := closeLeaseRoot
+	t.Cleanup(func() { closeLeaseRoot = closeRoot })
+	closeLeaseRoot = func(root *os.Root) error {
+		return errors.Join(closeRoot(root), closeErr)
+	}
+	ticket, err := joinLocalQueue(ctx, time.Now())
+	if ticket != nil {
+		t.Cleanup(func() {
+			if err := ticket.leave(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	if left := tickets(t, localLeaseDirUnder(tmpBase)); len(left) != 0 {
+		t.Errorf("tickets after root close failure: %v", left)
+	}
+	if ticket != nil || !errors.Is(err, closeErr) {
+		t.Fatalf("join handed over a ticket: %v, error: %v; want only root close failure", ticket != nil, err)
+	}
+}
+
+// TestLocalQueue_ReclaimsOverflowWhileBuildersBusy requires stale tickets past the entry cap to be reclaimed while
+// every builder slot is busy, and the slot to be granted once it frees.
+func TestLocalQueue_ReclaimsOverflowWhileBuildersBusy(t *testing.T) {
+	ctx, _, _ := localRootsFixture(t, true)
+	_, busy, err := AdmitExecutorLease(ctx, localExecutor, 1)
+	if err != nil || busy == nil {
+		t.Fatalf("fixture lease: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := busy(); err != nil {
+			t.Error(err)
+		}
+	})
+	ticket := queueWaiters(t, ctx, 2)[0]
+	plantStaleQueueTickets(t, ticket.dir)
+	if granted, _ := pollInTurn(t, ctx, 1, ticket); granted {
+		t.Fatal("an occupied slot was granted")
+	}
+	if left := tickets(t, ticket.dir); len(left) != 1 || left[0] != ticket.name() {
+		t.Fatalf("tickets after polling a full root: %v, want the live ticket only", left)
+	}
+	if err := busy(); err != nil {
+		t.Fatal(err)
+	}
+	if granted, ahead := pollInTurn(t, ctx, 1, ticket); !granted || ahead != 0 {
+		t.Fatalf("poll after the lease was released: granted %v, ahead %d", granted, ahead)
+	}
+}
+
+// plantStaleQueueTickets fills dir with unlocked waiting and parked tickets past the lease root's entry cap.
+func plantStaleQueueTickets(t *testing.T, dir string) {
+	t.Helper()
+	for i := range maxExecutorLeaseDirEntries + 1 {
+		suffix := waitTicketSuffix
+		if i%2 == 0 {
+			suffix = heldTicketSuffix
+		}
+		dead := filepath.Join(dir, fmt.Sprintf("%020d-1-dead%s", i, suffix))
+		if err := os.WriteFile(dead, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestLocalQueue_CountsOlderWaitersAcrossRoots requires a ticket in a former primary root to keep its turn.
+func TestLocalQueue_CountsOlderWaitersAcrossRoots(t *testing.T) {
+	ctx, tmpBase, runBase := localRootsFixture(t, true)
+	restore := foreignOwner(t, tmpBase)
+	older := queueWaiters(t, ctx, 1)[0]
+	restore()
+	newer := queueWaiters(t, ctx, 2)[0]
+	if older.dir != localLeaseDirUnder(runBase) || newer.dir != localLeaseDirUnder(tmpBase) {
+		t.Fatalf("tickets joined in unexpected roots: %q, %q", older.dir, newer.dir)
+	}
+	if granted, ahead := pollInTurn(t, ctx, 1, newer); granted || ahead != 1 {
+		t.Fatalf("the newer waiter: granted %v, ahead %d; want held behind 1", granted, ahead)
+	}
+	if granted, ahead := pollInTurn(t, ctx, 1, older); !granted || ahead != 0 {
+		t.Fatalf("the older waiter: granted %v, ahead %d; want granted first", granted, ahead)
+	}
+}
+
+// TestWaitLocal_KeepsGrantedLeaseAfterTicketUnlockFailure requires a granted lease to survive a ticket unlock error.
+func TestWaitLocal_KeepsGrantedLeaseAfterTicketUnlockFailure(t *testing.T) {
+	ctx, _, _ := localRootsFixture(t, false)
+	ticket := queueWaiters(t, ctx, 1)[0]
+	unlockErr := errors.New("planted ticket unlock failure")
+	unlock := ticket.unlock
+	ticket.unlock = func() error { return errors.Join(unlock(), unlockErr) }
+	t.Cleanup(func() { ticket.unlock = unlock })
+	var log bytes.Buffer
+	w := pollingWaiter(time.Millisecond)
+	w.Log = &log
+	verdict, release, err := w.waitLocalInQueue(ctx, "cleanup", 1, ticket)
+	if err != nil || !verdict.Admit || release == nil {
+		t.Fatalf("admission: admitted %v, release %v, err %v", verdict.Admit, release != nil, err)
+	}
+	t.Cleanup(func() {
+		if err := release(); err != nil {
+			t.Error(err)
+		}
+	})
+	if !strings.Contains(log.String(), unlockErr.Error()) {
+		t.Errorf("ticket unlock failure missing from admission log: %q", log.String())
+	}
+	count, drop, err := AdmitExecutorLease(ctx, localExecutor, 1)
+	if err != nil || drop != nil || count != 1 {
+		if drop != nil {
+			err = errors.Join(err, drop())
+		}
+		t.Fatalf("granted lease was not held: count %d, err %v", count, err)
+	}
+}
 
 // queueWaiters joins one ticket per request time, in order, and leaves them when the test ends.
 func queueWaiters(t *testing.T, ctx context.Context, times ...int64) []*localTicket {

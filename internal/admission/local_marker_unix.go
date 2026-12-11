@@ -114,7 +114,7 @@ func localOwnerHasLease(ctx context.Context, owner int, identity string) (bool, 
 
 // findLocalOwner matches the ancestor's PID and process start tick to a live lease.
 func findLocalOwner(ctx context.Context, root *os.Root, prefix, identity string) (bool, error) {
-	names, err := peerExecutorLeaseNames(localExecutor, "", root)
+	names, err := peerExecutorLeaseNames(ctx, localExecutor, "", root)
 	if err != nil {
 		return false, err
 	}
