@@ -170,23 +170,88 @@ func TestAdoptCheckpointBundleRunsActualEvaluator(t *testing.T) {
 	}
 }
 
-// Positive: beside a canonical hook policy, --force keeps the vendored checkpoint script that
-// differs from the source bundle, so the policy and its scripts stay one version, and still
-// installs a script the vendored bundle lacks (BUG-858).
+// Positive: beside a canonical hook policy, --force keeps a complete vendored checkpoint bundle
+// whose scripts differ from the source bundle, so policy and scripts stay one version (BUG-858).
 func TestAdoptCheckpointBundle_Positive_VendoredScriptsSurviveForce(t *testing.T) {
 	session := checkpointSession(t, checkpointSourceFixture(t, true))
 	session.opts.Force = true
-	vendored := "#!/usr/bin/env python3\nprint('vendored')\n"
-	mustWrite(t, filepath.Join(session.repoPath, filepath.FromSlash(checkpointScript)), vendored)
+	writeCheckpointBundle(t, session.repoPath)
+	vendoredScript := "#!/usr/bin/env python3\nprint('vendored')\n"
+	vendoredCommon := "class HookError(Exception):\n    pass\n# vendored\n"
+	mustWrite(t, filepath.Join(session.repoPath, filepath.FromSlash(checkpointScript)), vendoredScript)
+	mustWrite(t, filepath.Join(session.repoPath, filepath.FromSlash(checkpointCommon)), vendoredCommon)
 	ready, err := reconcileCheckpointBundle(context.Background(), session, true)
 	if err != nil || !ready {
 		t.Fatalf("vendored bundle: ready=%v err=%v", ready, err)
 	}
-	if got := mustRead(t, filepath.Join(session.repoPath, filepath.FromSlash(checkpointScript))); got != vendored {
+	if got := mustRead(t, filepath.Join(session.repoPath, filepath.FromSlash(checkpointScript))); got != vendoredScript {
 		t.Fatalf("--force replaced the vendored checkpoint script:\n%s", got)
 	}
-	if got := mustRead(t, filepath.Join(session.repoPath, filepath.FromSlash(checkpointCommon))); !strings.Contains(got, "HookError") {
-		t.Fatalf("missing vendored script not installed: %q", got)
+	if got := mustRead(t, filepath.Join(session.repoPath, filepath.FromSlash(checkpointCommon))); got != vendoredCommon {
+		t.Fatalf("--force replaced the vendored common script:\n%s", got)
+	}
+}
+
+// Negative: on the vendored path, a kept script paired with a missing bundle file is refused
+// before any missing file or policy is written, preventing a mismatched checkpoint.py/common.py
+// pair (engine-stop-checkpoint-timeout-20261206).
+func TestAdoptCheckpointBundle_Negative_VendoredRefusesMissingBesideKept(t *testing.T) {
+	cases := []struct {
+		name, keptRel, keptText, missingRel string
+	}{
+		{"edited common without checkpoint", checkpointCommon, "class HookError(Exception):\n    pass\n# lacks listed_worktrees\n", checkpointScript},
+		{"edited checkpoint without common", checkpointScript, "#!/usr/bin/env python3\nprint('vendored')\n", checkpointCommon},
+		{"prior common without checkpoint", checkpointCommon, firstPriorCheckpointText(t, checkpointCommon), checkpointScript},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			session := checkpointSession(t, checkpointSourceFixture(t, true))
+			session.opts.Force = true
+			keptPath := filepath.Join(session.repoPath, filepath.FromSlash(tc.keptRel))
+			mustWrite(t, keptPath, tc.keptText)
+			ready, err := reconcileCheckpointBundle(t.Context(), session, true)
+			if err == nil || ready || !strings.Contains(err.Error(), tc.keptRel) || !strings.Contains(err.Error(), tc.missingRel) {
+				t.Fatalf("ready=%v err=%v, want refusal naming %s and %s", ready, err, tc.keptRel, tc.missingRel)
+			}
+			if got := mustRead(t, keptPath); got != tc.keptText {
+				t.Fatalf("kept file %s was modified:\n%s", tc.keptRel, got)
+			}
+			for _, absent := range []string{tc.missingRel, checkpointPolicy} {
+				if fileExists(filepath.Join(session.repoPath, filepath.FromSlash(absent))) {
+					t.Errorf("%s was written beside a kept %s", absent, tc.keptRel)
+				}
+			}
+		})
+	}
+}
+
+// Boundary: on the vendored path, missing files are still installed when nothing is kept (all
+// absent, or remaining files match the verified source), while an unverified symlink refuses
+// (engine-stop-checkpoint-timeout-20261206).
+func TestAdoptCheckpointBundle_Boundary_VendoredInstallsWhenNothingKeptAndRefusesSymlink(t *testing.T) {
+	session := checkpointSession(t, checkpointSourceFixture(t, true))
+	for _, rel := range []string{checkpointCommon, checkpointLauncher} {
+		mustWrite(t, filepath.Join(session.repoPath, filepath.FromSlash(rel)), checkpointFixtureTexts[rel])
+	}
+	if ready, err := reconcileCheckpointBundle(t.Context(), session, true); err != nil || !ready {
+		t.Fatalf("missing checkpoint.py beside current bundle: ready=%v err=%v", ready, err)
+	}
+	if got := mustRead(t, filepath.Join(session.repoPath, filepath.FromSlash(checkpointScript))); got != checkpointFixtureTexts[checkpointScript] {
+		t.Fatalf("missing checkpoint.py not installed: %q", got)
+	}
+	linked := checkpointSession(t, checkpointSourceFixture(t, true))
+	writeCheckpointBundle(t, linked.repoPath)
+	commonPath := filepath.Join(linked.repoPath, filepath.FromSlash(checkpointCommon))
+	if err := os.Remove(commonPath); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "outside.py")
+	mustWrite(t, target, checkpointFixtureTexts[checkpointCommon])
+	if err := os.Symlink(target, commonPath); err != nil {
+		t.Skipf("symlink unsupported on this host: %v", err)
+	}
+	if ready, err := reconcileCheckpointBundle(t.Context(), linked, true); err == nil || ready {
+		t.Fatalf("symlinked vendored common.py accepted: ready=%v err=%v", ready, err)
 	}
 }
 

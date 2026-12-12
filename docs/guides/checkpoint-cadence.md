@@ -127,7 +127,7 @@ To keep a worktree visible without blocking this turn, name it in
 name counts when nothing on either side continues it: `branch=feat/x`,
 `.../worktrees/x` and a sentence ending in `x.` name the worktree, while
 `feat/x2`, `old-x` and `x.old` do not. Include an id, branch, last step, and next step so the next turn
-can resume it. The evaluator reads this ledger only and does not change it.
+can resume it. The evaluator reads this ledger only and does not change it. It scans `.workingdir/OPEN.md` once per evaluation across all listed worktrees.
 The optional backward-compatible `enforce_batch_scope` field enables native
 file-tool admission once due: Claude `Edit`/`Write` and Gemini `replace`/
 `write_file` must name one target path, which is allowed only when it is already

@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """Focused real-Git tests for the read-only checkpoint planner."""
 
+import contextlib
 import errno
 import importlib.util
+import io
 import json
 import os
-from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -59,6 +62,7 @@ DETACHED_ENV_KEYS = {
     "GITHUB_TOKEN",
     "GIT_SSH_COMMAND",
     "GIT_TERMINAL_PROMPT",
+    "PRAETOR_CHECKPOINT_BUDGET",
     "PRAETOR_DETACHED_JOB",
 }
 
@@ -1575,6 +1579,768 @@ class ThreadedBoundedOutput(unittest.TestCase):
     def test_boundary_output_exactly_at_the_limit_is_accepted(self):
         process = self.start("import os; os.write(1, b'x' * 512); os.write(2, b'y' * 512)")
         self.assertEqual(common._bounded_output_threaded(process, 10, 1024), b"x" * 512)
+
+
+def _oracle_name_held(open_text, name, chars):
+    """Reference per-name regex rule kept as the equivalence oracle."""
+    if not name:
+        return False
+    pattern = f"(?<![.{chars}])" + re.escape(name) + f"(?![{chars}]|\\.[{chars}])"
+    return re.search(pattern, open_text) is not None
+
+
+def _oracle_path_held(open_text, path):
+    """Reference per-path regex rule kept as the equivalence oracle."""
+    pattern = r"(?<!\S)" + re.escape(path) + r"(?![^\s.]|\.\S)"
+    return bool(path) and re.search(pattern, open_text) is not None
+
+
+def _oracle_named_worktree(open_text, entry):
+    """Reference worktree-held check built from the per-name regex oracles."""
+    branch = entry.get("branch", "").removeprefix("refs/heads/")
+    return (
+        _oracle_name_held(open_text, branch, checkpoint.BRANCH_NAME_CHARS)
+        or _oracle_name_held(
+            open_text, Path(entry["path"]).name, checkpoint.DIRECTORY_NAME_CHARS
+        )
+        or _oracle_path_held(open_text, entry["path"])
+    )
+
+
+def _compare_open_lookup(open_names, open_text, kind, candidate):
+    """Return (new helper result, legacy regex oracle result) for one lookup kind."""
+    if kind == "paths":
+        return (
+            checkpoint._held_path(open_names, candidate),
+            _oracle_path_held(open_text, candidate),
+        )
+    chars = (
+        checkpoint.BRANCH_NAME_CHARS
+        if kind == "branches"
+        else checkpoint.DIRECTORY_NAME_CHARS
+    )
+    return (
+        checkpoint._held_name(open_names, kind, candidate),
+        _oracle_name_held(open_text, candidate, chars),
+    )
+
+
+class _CountedPattern:
+    """Proxy a compiled regex and count finditer scans."""
+
+    def __init__(self, pattern):
+        """Initialize with the underlying compiled regex."""
+        self._pattern = pattern
+        self.calls = 0
+
+    def finditer(self, text):
+        """Increment scan count and delegate to compiled finditer."""
+        self.calls += 1
+        return self._pattern.finditer(text)
+
+
+EQUIVALENCE_CASES = (
+    ("plain branch hit", "active feat/x here", "branches", "feat/x", True),
+    ("plain directory hit", "active wt-dir here", "directories", "wt-dir", True),
+    ("plain path hit", "active /work/wt here", "paths", "/work/wt", True),
+    ("prefix x of x2", "active x2 here", "directories", "x", False),
+    ("old in x.old", "active x.old here", "directories", "old", False),
+    ("x in x.old", "active x.old here", "directories", "x", False),
+    ("branch feat/x in feat/x2", "branch=feat/x2", "branches", "feat/x", False),
+    ("branch feat/x in feat/x,", "branch=feat/x, next", "branches", "feat/x", True),
+    ("name at text start", "feat/x trailing", "branches", "feat/x", True),
+    ("name at text end", "leading feat/x", "branches", "feat/x", True),
+    ("name as whole text", "feat/x", "branches", "feat/x", True),
+    ("name followed by sentence dot", "see feat/x. Next.", "branches", "feat/x", True),
+    ("dir followed by sentence dot", "see wt-dir. Next.", "directories", "wt-dir", True),
+    ("name followed by .y", "see feat/x.y next", "branches", "feat/x", False),
+    ("dir followed by .y", "see wt-dir.y next", "directories", "wt-dir", False),
+    ("path with trailing dot then space", "see /work/wt. Next.", "paths", "/work/wt", True),
+    ("path with double trailing dot", "see /work/wt.. Next.", "paths", "/work/wt", False),
+    ("path followed by comma", "see /work/wt, next", "paths", "/work/wt", False),
+    ("path inside longer path suffix", "see /work/wt/sub next", "paths", "/work/wt", False),
+    ("path inside longer path prefix", "see /a/work/wt next", "paths", "/work/wt", False),
+    ("empty branch name", "feat/x /work/wt", "branches", "", False),
+    ("empty directory name", "feat/x /work/wt", "directories", "", False),
+    ("empty path", "feat/x /work/wt", "paths", "", False),
+    ("empty open text", "", "branches", "feat/x", False),
+    ("dotted name release/1.2 whole", "see release/1.2. Next", "branches", "release/1.2", True),
+    ("dotted name release/1.2 extended", "see release/1.2.3", "branches", "release/1.2", False),
+    ("dotted name preceded by dot", "see .release/1.2", "branches", "release/1.2", False),
+    ("non-char plus in branch", "branch=feat/c++ next", "branches", "feat/c++", True),
+    ("spaced path with sentence dot", "see /work/my wt. Next", "paths", "/work/my wt", True),
+    ("spaced path inside longer path", "see /work/my wt/sub", "paths", "/work/my wt", False),
+)
+
+
+class OpenWorktreeEquivalenceTests(unittest.TestCase):
+    """Verify single-pass OPEN.md token sets match the per-name regex oracle."""
+
+    def test_equivalence_table_matches_legacy_regex_oracle(self):
+        """Every positive, negative, and boundary case equals the regex oracle."""
+        for label, open_text, kind, candidate, expected in EQUIVALENCE_CASES:
+            with self.subTest(label=label):
+                open_names = checkpoint._open_worktrees(open_text)
+                actual, oracle = _compare_open_lookup(
+                    open_names, open_text, kind, candidate
+                )
+                self.assertEqual(oracle, expected)
+                self.assertEqual(actual, oracle)
+
+    def test_named_worktree_matches_oracle_across_entry_forms(self):
+        """Worktree entry matching agrees with the legacy oracle for branch, dir, and path."""
+        open_text = (
+            "- [ ] U1 branch=release/1.2 active\n"
+            "- [ ] U2 parked wt-alpha. Next.\n"
+            "- [ ] U3 /work/trees/wt-beta.\n"
+        )
+        open_names = checkpoint._open_worktrees(open_text)
+        entries = (
+            ({"path": "/other/tree", "branch": "refs/heads/release/1.2"}, True),
+            ({"path": "/other/tree", "branch": "refs/heads/release/1"}, False),
+            ({"path": "/any/wt-alpha", "branch": ""}, True),
+            ({"path": "/any/wt-alpha2", "branch": ""}, False),
+            ({"path": "/work/trees/wt-beta", "branch": "refs/heads/unlisted"}, True),
+            ({"path": "/work/trees/wt-beta/sub", "branch": "refs/heads/unlisted"}, False),
+        )
+        for entry, expected in entries:
+            with self.subTest(entry=entry):
+                oracle = _oracle_named_worktree(open_text, entry)
+                actual = checkpoint._named_worktree(open_names, entry)
+                self.assertEqual(oracle, expected)
+                self.assertEqual(actual, oracle)
+
+
+class StopScaleAndStepMarkerTests(unittest.TestCase):
+    """Verify single-pass scaling on 950 KB OPEN.md and stop step markers on stderr."""
+
+    def setUp(self):
+        """Create an isolated local Git checkout with the default checkpoint policy."""
+        self.temp = tempfile.TemporaryDirectory(prefix="praetor-stop-scale-")
+        self.root = Path(self.temp.name)
+        self.external_paths = []
+        git(self.root, "init", "-q", "-b", "main")
+        git(self.root, "config", "user.name", "Checkpoint Test")
+        git(self.root, "config", "user.email", "checkpoint@example.test")
+        cfg_dir = self.root / ".config" / "agent"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / "checkpoint.json").write_text(json.dumps(CONFIG))
+        (self.root / "README.md").write_text("initial\n")
+        git(self.root, "add", ".")
+        git(self.root, "commit", "-q", "-m", "init")
+        git(self.root, "switch", "-q", "-c", "checkpoint/test")
+
+    def tearDown(self):
+        """Remove external fixture paths and the primary temporary directory."""
+        for path in self.external_paths:
+            shutil.rmtree(path, ignore_errors=True)
+        self.temp.cleanup()
+
+    def _build_many_worktrees(self, count):
+        """Create count synthetic worktree directories sharing one fresh admin dir."""
+        container = Path(tempfile.mkdtemp(prefix="praetor-many-wt-")).resolve()
+        self.external_paths.append(container)
+        admin = container / "admin"
+        admin.mkdir()
+        (admin / "HEAD").write_text("ref: refs/heads/main\n")
+        entries = []
+        for i in range(count):
+            wt = container / f"wt-{i:04d}"
+            wt.mkdir()
+            (wt / ".git").write_text(f"gitdir: {admin}\n")
+            entries.append(
+                {"path": str(wt), "branch": f"refs/heads/checkpoint/wt-{i:04d}"}
+            )
+        return entries
+
+    def _write_large_open_ledger(self, entries):
+        """Write ~950 KB OPEN.md naming three worktrees by branch, basename, and path."""
+        state = self.root / ".workingdir" / "OPEN.md"
+        state.parent.mkdir(parents=True, exist_ok=True)
+        header = [
+            "- [ ] HELD-0 branch=checkpoint/wt-0000 active\n",
+            f"- [ ] HELD-1 dir={Path(entries[1]['path']).name}.\n",
+            f"- [ ] HELD-2 {entries[2]['path']}.\n",
+        ]
+        filler = (
+            "- [ ] PARKED-{i:05d} branch=archive/item-{i:05d} "
+            "/work/archive-{i:05d} step=hold.\n"
+        )
+        text = "".join(header) + "".join(filler.format(i=i) for i in range(12500))
+        state.write_text(text)
+        return len(text.encode("utf-8"))
+
+    def test_scan_once_on_950kb_open_ledger_and_600_worktrees(self):
+        """Scan ~950 KB OPEN.md once per character class across 600 worktrees."""
+        entries = self._build_many_worktrees(600)
+        size = self._write_large_open_ledger(entries)
+        self.assertGreaterEqual(size, 940000)
+        self.assertLessEqual(size, checkpoint.OPEN_ITEMS_LIMIT)
+        branch_re = _CountedPattern(checkpoint.BRANCH_NAME_TOKEN_RE)
+        dir_re = _CountedPattern(checkpoint.DIRECTORY_NAME_TOKEN_RE)
+        judged = []
+
+        def fake_judge(_root, _cfg, candidates, _deadline):
+            """Capture unnamed worktree candidates without spawning per-worktree Git."""
+            judged.extend(candidates)
+            return [], []
+
+        with (
+            mock.patch.object(checkpoint, "BRANCH_NAME_TOKEN_RE", branch_re),
+            mock.patch.object(checkpoint, "DIRECTORY_NAME_TOKEN_RE", dir_re),
+            mock.patch.object(checkpoint, "_listed_worktrees", return_value=entries),
+            mock.patch.object(
+                checkpoint, "_judge_worktree_candidates", side_effect=fake_judge
+            ),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            result = checkpoint.inspect_checkpoint(self.root, "stop")
+        self.assertNotIn("error", result)
+        self.assertEqual(branch_re.calls, 1)
+        self.assertEqual(dir_re.calls, 1)
+        self.assertEqual(len(judged), 597)
+
+    def test_stop_slow_pr_listing_leaves_step_name_on_stderr(self):
+        """Interrupting pull request listing leaves its step marker last on stderr."""
+        bare = self.root.parent / (self.root.name + "-remote.git")
+        self.external_paths.append(bare)
+        git(self.root, "init", "--bare", "-q", str(bare))
+        git(self.root, "remote", "add", "origin", str(bare))
+        git(self.root, "push", "-q", "-u", "origin", "main")
+        linked = self.root.parent / (self.root.name + "-linked")
+        self.external_paths.append(linked)
+        git(self.root, "worktree", "add", "-q", "-b", "checkpoint/orphan", str(linked))
+        (linked / "new.txt").write_text("commit\n")
+        git(linked, "add", "new.txt")
+        git(linked, "commit", "-q", "-m", "published")
+        git(linked, "push", "-q", "-u", "origin", "checkpoint/orphan")
+        git(linked, "fetch", "-q", "origin")
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(
+                checkpoint,
+                "_list_pull_requests",
+                side_effect=RuntimeError("simulated budget kill"),
+            ),
+            contextlib.redirect_stderr(stderr),
+            self.assertRaisesRegex(RuntimeError, "simulated budget kill"),
+        ):
+            checkpoint.inspect_checkpoint(self.root, "stop")
+        self.assertEqual(
+            stderr.getvalue().splitlines(),
+            [
+                "checkpoint step: current checkout",
+                "checkpoint step: open ledger",
+                "checkpoint step: worktree listing",
+                "checkpoint step: unfinished worktree scan",
+                "checkpoint step: pull request listing",
+            ],
+        )
+
+    def test_step_names_stay_silent_on_tool_and_minimal_on_clean_stop(self):
+        """Emit no step lines on tool events and minimal phase markers on clean stop."""
+        tool_out, tool_err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(tool_out), contextlib.redirect_stderr(tool_err):
+            rc = checkpoint.main(["--root", str(self.root), "--event", "tool", "--json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(tool_err.getvalue(), "")
+        clean_err = io.StringIO()
+        with contextlib.redirect_stderr(clean_err):
+            checkpoint.inspect_checkpoint(self.root, "stop")
+        self.assertEqual(
+            clean_err.getvalue().splitlines(),
+            [
+                "checkpoint step: current checkout",
+                "checkpoint step: open ledger",
+                "checkpoint step: worktree listing",
+            ],
+        )
+        disabled = dict(CONFIG, enabled=False)
+        (self.root / ".config" / "agent" / "checkpoint.json").write_text(
+            json.dumps(disabled)
+        )
+        disabled_err = io.StringIO()
+        with contextlib.redirect_stderr(disabled_err):
+            checkpoint.inspect_checkpoint(self.root, "stop")
+        self.assertEqual(
+            disabled_err.getvalue().splitlines(),
+            [
+                "checkpoint step: open ledger",
+                "checkpoint step: worktree listing",
+            ],
+        )
+
+    def test_step_names_cover_all_stop_phases_at_most_once(self):
+        """Emit each stop evaluation phase once in order with no timing numbers."""
+        published_cfg = dict(CONFIG, publish=True)
+        (self.root / ".config" / "agent" / "checkpoint.json").write_text(
+            json.dumps(published_cfg)
+        )
+        git(self.root, "remote", "add", "origin", "https://github.com/acme/demo.git")
+        head = git(self.root, "rev-parse", "HEAD").stdout.decode().strip()
+        ls_remote = (
+            f"{head}\trefs/heads/main\n{head}\trefs/heads/checkpoint/test\n".encode()
+        )
+        entries = self._build_many_worktrees(1)
+        pr_candidates = [
+            ({"path": "/w/a", "branch": "checkpoint/a"}, [], "pushed"),
+            ({"path": "/w/b", "branch": "checkpoint/b"}, [], "pushed"),
+            ({"path": "/w/c", "branch": "checkpoint/c"}, ["1 commit"], "landed"),
+        ]
+        records = [(item[0], item[1]) for item in pr_candidates]
+        states = {"checkpoint/c": {("MERGED", "0" * 40, "main")}}
+        real_run_bounded = checkpoint.run_bounded
+
+        def fake_run_bounded(args, *pos, **kwargs):
+            """Stub git ls-remote while running local git commands normally."""
+            if args[:2] == ["git", "ls-remote"]:
+                return ls_remote
+            return real_run_bounded(args, *pos, **kwargs)
+
+        full_err = io.StringIO()
+        with (
+            mock.patch.object(checkpoint, "run_bounded", side_effect=fake_run_bounded),
+            mock.patch.object(checkpoint, "_listed_worktrees", return_value=entries),
+            mock.patch.object(
+                checkpoint,
+                "_judge_worktree_candidates",
+                return_value=(records, pr_candidates),
+            ),
+            mock.patch.object(
+                checkpoint, "_list_pull_requests", return_value=(dict(states), "")
+            ),
+            mock.patch.object(
+                checkpoint, "_probe_one_pull_request", return_value={"OPEN"}
+            ),
+            mock.patch.object(checkpoint, "_landed_by_pull_request", return_value=True),
+            contextlib.redirect_stderr(full_err),
+        ):
+            result = checkpoint.inspect_checkpoint(self.root, "stop")
+        self.assertNotIn("error", result, result)
+        self.assertEqual(
+            full_err.getvalue().splitlines(),
+            [
+                "checkpoint step: current checkout",
+                "checkpoint step: publication check",
+                "checkpoint step: open ledger",
+                "checkpoint step: worktree listing",
+                "checkpoint step: unfinished worktree scan",
+                "checkpoint step: pull request listing",
+                "checkpoint step: probes",
+                "checkpoint step: landed check",
+            ],
+        )
+
+    def _assert_stall_leaves(self, patcher, expected, message="stalled"):
+        """Run a stop evaluation under patcher; stderr must hold exactly the expected markers.
+
+        Order: engine-stop-checkpoint-timeout-20261206.
+        """
+        stderr = io.StringIO()
+        with (
+            patcher,
+            contextlib.redirect_stderr(stderr),
+            self.assertRaisesRegex(RuntimeError, message),
+        ):
+            checkpoint.inspect_checkpoint(self.root, "stop")
+        self.assertEqual(stderr.getvalue().splitlines(), expected)
+
+    def _published_stall_cases(self):
+        """Publish the fixture and return checkout and ls-remote stall patchers with their markers.
+
+        Order: engine-stop-checkpoint-timeout-20261206.
+        """
+        published_cfg = dict(CONFIG, publish=True)
+        (self.root / ".config" / "agent" / "checkpoint.json").write_text(
+            json.dumps(published_cfg)
+        )
+        git(self.root, "remote", "add", "origin", "https://github.com/acme/demo.git")
+        real_run_bounded = checkpoint.run_bounded
+
+        def stall_ls_remote(args, *pos, **kwargs):
+            """Simulate a stalled git ls-remote call."""
+            if args[:2] == ["git", "ls-remote"]:
+                raise RuntimeError("stalled ls-remote")
+            return real_run_bounded(args, *pos, **kwargs)
+
+        return [
+            (
+                mock.patch.object(
+                    checkpoint,
+                    "_observe_worktree",
+                    side_effect=RuntimeError("stalled checkout"),
+                ),
+                ["checkpoint step: current checkout"],
+            ),
+            (
+                mock.patch.object(checkpoint, "run_bounded", side_effect=stall_ls_remote),
+                [
+                    "checkpoint step: current checkout",
+                    "checkpoint step: publication check",
+                ],
+            ),
+        ]
+
+    def test_negative_stalled_stop_phases_leave_exact_active_marker_on_stderr(self):
+        """Stalling checkout, ls-remote, OPEN.md, or listing names that exact step.
+
+        Order: engine-stop-checkpoint-timeout-20261206.
+        """
+        for patcher, expected in self._published_stall_cases():
+            self._assert_stall_leaves(patcher, expected)
+        (self.root / ".config" / "agent" / "checkpoint.json").write_text(
+            json.dumps(CONFIG)
+        )
+        for target, expected in (
+            (
+                "_open_worktree_text",
+                [
+                    "checkpoint step: current checkout",
+                    "checkpoint step: open ledger",
+                ],
+            ),
+            (
+                "listed_worktrees",
+                [
+                    "checkpoint step: current checkout",
+                    "checkpoint step: open ledger",
+                    "checkpoint step: worktree listing",
+                ],
+            ),
+        ):
+            patcher = mock.patch.object(
+                checkpoint, target, side_effect=RuntimeError("stalled " + target)
+            )
+            self._assert_stall_leaves(patcher, expected, "stalled " + target)
+
+
+class WorktreeListingTimeoutTests(unittest.TestCase):
+    """Verify stop worktree listing uses a 10 s cap bounded by remaining stop budget."""
+
+    def setUp(self):
+        """Create sibling primary and dirty linked checkouts in one temp workspace.
+
+        Order: engine-stop-checkpoint-timeout-20261206.
+        """
+        workspace = tempfile.TemporaryDirectory(prefix="praetor-wt-timeout-")
+        self.addCleanup(workspace.cleanup)
+        base = Path(workspace.name)
+        self.root = base / "repo"
+        self.linked = base / "linked"
+        self.root.mkdir()
+        git(self.root, "init", "-q", "-b", "main")
+        git(self.root, "config", "user.name", "Checkpoint Test")
+        git(self.root, "config", "user.email", "checkpoint@example.test")
+        policy = self.root / ".config" / "agent" / "checkpoint.json"
+        policy.parent.mkdir(parents=True)
+        policy.write_text(json.dumps(CONFIG), encoding="utf-8")
+        (self.root / "README.md").write_text("initial\n", encoding="utf-8")
+        git(self.root, "add", ".")
+        git(self.root, "commit", "-q", "-m", "init")
+        git(self.root, "switch", "-q", "-c", "checkpoint/test")
+        git(
+            self.root,
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "checkpoint/slow",
+            str(self.linked),
+        )
+        (self.linked / "public.txt").write_text("unfinished\n", encoding="utf-8")
+
+    @contextlib.contextmanager
+    def _slow_worktree_git(self, delay_seconds):
+        """Prepend a stub git delaying worktree list by delay_seconds.
+
+        Order: engine-stop-checkpoint-timeout-20261206.
+        """
+        real_git = shutil.which("git")
+        self.assertIsNotNone(real_git, "git executable required on PATH")
+        with tempfile.TemporaryDirectory(prefix="praetor-slow-git-") as stub_dir:
+            driver = Path(stub_dir) / "driver.py"
+            driver.write_text(
+                "import os, sys, time\n"
+                "if sys.argv[1:3] == ['worktree', 'list']:\n"
+                f"    time.sleep({delay_seconds!r})\n"
+                f"os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])\n",
+                encoding="utf-8",
+            )
+            stub = Path(stub_dir) / "git"
+            python_q = common._shell_quote_path(sys.executable)
+            driver_q = common._shell_quote_path(driver)
+            stub.write_text(
+                f'#!/bin/sh\nexec {python_q} {driver_q} "$@"\n',
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            path_value = f"{stub_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+            with (
+                mock.patch.dict(os.environ, {"PATH": path_value}),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                yield
+
+    @unittest.skipIf(
+        os.name == "nt",
+        "POSIX executable stub; Windows resolves git only as an executable image",
+    )
+    def test_positive_slow_worktree_listing_over_one_second_is_listed(self):
+        """A git worktree list answering after 1.5 s succeeds and lists checkouts.
+
+        Order: engine-stop-checkpoint-timeout-20261206.
+        """
+        with self._slow_worktree_git(1.5):
+            result = checkpoint.inspect_checkpoint(self.root, "stop")
+        self.assertNotIn("error", result, result)
+        self.assertTrue(result["due"])
+        self.assertEqual(
+            result["unfinished_worktrees"][0]["path"], str(self.linked.resolve())
+        )
+
+    def test_negative_worktree_listing_past_bound_fails_closed_with_named_limit(self):
+        """Exceeding the 10 s listing bound fails closed naming 10 s literally.
+
+        Order: engine-stop-checkpoint-timeout-20261206.
+        """
+        observed_timeouts = []
+        real_run_bounded = common.run_bounded
+
+        def timeout_worktree_list(args, *pos, **kwargs):
+            """Fail git worktree list with _command_timeout using the received cap."""
+            if args[:3] == ["git", "worktree", "list"]:
+                observed_timeouts.append(kwargs["timeout"])
+                raise common._command_timeout(args, kwargs["timeout"])
+            return real_run_bounded(args, *pos, **kwargs)
+
+        with (
+            mock.patch.object(common.time, "monotonic", return_value=100.0),
+            mock.patch.object(common, "run_bounded", side_effect=timeout_worktree_list),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            result = checkpoint.inspect_checkpoint(self.root, "stop")
+        self.assertEqual(observed_timeouts, [10.0])
+        self.assertEqual(result["publication_status"], "error")
+        self.assertFalse(result["due"])
+        self.assertEqual(
+            result["error"],
+            "checkpoint command timed out after 10 s: git worktree list --porcelain",
+        )
+
+    def test_boundary_worktree_listing_bound_never_exceeds_remaining_budget(self):
+        """Pass exactly 10.0 with > 10 s left and cap at <= 2 s when 2 s remain.
+
+        Order: engine-stop-checkpoint-timeout-20261206.
+        """
+        timeouts = []
+        real_run_bounded = common.run_bounded
+
+        def record_timeout(args, *pos, **kwargs):
+            """Record timeout passed to git worktree list and call run_bounded."""
+            if args[:3] == ["git", "worktree", "list"]:
+                timeouts.append(kwargs["timeout"])
+            return real_run_bounded(args, *pos, **kwargs)
+
+        with (
+            mock.patch.object(common.time, "monotonic", return_value=100.0),
+            mock.patch.object(common, "run_bounded", side_effect=record_timeout),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            ample_implicit = checkpoint.inspect_checkpoint(self.root, "stop")
+            ample_explicit = checkpoint.inspect_checkpoint(
+                self.root, "stop", budget=common.HookBudget(25.0)
+            )
+        self.assertNotIn("error", ample_implicit)
+        self.assertNotIn("error", ample_explicit)
+        self.assertEqual(timeouts, [10.0, 10.0])
+        timeouts.clear()
+        with (
+            mock.patch.object(common, "run_bounded", side_effect=record_timeout),
+            mock.patch.object(checkpoint, "STOP_EVALUATION_BUDGET", 2.0),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            implicit = checkpoint.inspect_checkpoint(self.root, "stop")
+            explicit = checkpoint.inspect_checkpoint(
+                self.root, "stop", budget=common.HookBudget(2.0)
+            )
+        self.assertNotIn("error", implicit)
+        self.assertNotIn("error", explicit)
+        self.assertEqual(len(timeouts), 2)
+        for observed in timeouts[:4]:
+            self.assertGreater(observed, 0.0)
+            self.assertLessEqual(observed, 2.0)
+        spent = checkpoint.inspect_checkpoint(
+            self.root, "stop", budget=common.HookBudget(0.0)
+        )
+        self.assertEqual(spent["publication_status"], "error")
+        self.assertIn("native hook budget spent", spent["error"])
+
+    def test_positive_go_deadline_env_caps_stop_budget_with_margin(self):
+        """Derive stop HookBudget as min(PRAETOR_CHECKPOINT_BUDGET, 30) - 0.5 s.
+
+        Order: engine-stop-checkpoint-timeout-20261206.
+        """
+        timeouts = []
+        real_run_bounded = common.run_bounded
+
+        def record_timeout(args, *pos, **kwargs):
+            """Record timeout passed to git worktree list and call run_bounded."""
+            if args[:3] == ["git", "worktree", "list"]:
+                timeouts.append(kwargs["timeout"])
+            return real_run_bounded(args, *pos, **kwargs)
+
+        with (
+            mock.patch.dict(os.environ, {checkpoint.BUDGET_ENV: "6.000"}),
+            mock.patch.object(common.time, "monotonic", return_value=100.0),
+            mock.patch.object(common, "run_bounded", side_effect=record_timeout),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            result = checkpoint.inspect_checkpoint(self.root, "stop")
+        self.assertNotIn("error", result, result)
+        self.assertEqual(timeouts, [5.5])
+
+    def test_negative_invalid_or_spent_go_deadline_env_fails_closed(self):
+        """Reject malformed PRAETOR_CHECKPOINT_BUDGET values and spent margins.
+
+        Order: engine-stop-checkpoint-timeout-20261206.
+        """
+        for bad in ("not-a-number", "nan", "inf", "-1"):
+            with (
+                mock.patch.dict(os.environ, {checkpoint.BUDGET_ENV: bad}),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                result = checkpoint.inspect_checkpoint(self.root, "stop")
+            self.assertEqual(result["publication_status"], "error")
+            self.assertEqual(result["error"], "invalid PRAETOR_CHECKPOINT_BUDGET")
+        for exhausted in ("0.000", "0.250", "0.500"):
+            with (
+                mock.patch.dict(os.environ, {checkpoint.BUDGET_ENV: exhausted}),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                result = checkpoint.inspect_checkpoint(self.root, "stop")
+            self.assertEqual(result["publication_status"], "error")
+            self.assertIn("native hook budget spent", result["error"])
+
+    def test_boundary_absent_or_large_go_deadline_env_caps_at_thirty_seconds(self):
+        """Keep 30 s when unset and cap larger Go deadlines at 30 s minus margin.
+
+        Order: engine-stop-checkpoint-timeout-20261206.
+        """
+        with mock.patch.object(common.time, "monotonic", return_value=100.0):
+            for raw, expected in (("", 130.0), ("30.000", 129.5), ("45.000", 129.5)):
+                with mock.patch.dict(os.environ, {checkpoint.BUDGET_ENV: raw}):
+                    self.assertEqual(checkpoint._stop_budget().expires, expected)
+
+    def _set_linked_admin_mtimes(self, mtime):
+        """Set all linked-worktree Git admin mtimes to mtime, directory last.
+
+        Order: engine-stop-checkpoint-timeout-20261206.
+        """
+        common_dir = checkpoint._git_common_dir(self.root)
+        admin = checkpoint._gitdir(self.linked, common_dir)
+        self.assertIsNotNone(admin)
+        for rel in ("HEAD", "index", "logs/HEAD"):
+            target = admin / rel
+            if target.exists():
+                os.utime(target, (mtime, mtime))
+        os.utime(admin, (mtime, mtime))
+        return common_dir, admin
+
+    def test_positive_worktree_index_written_during_listing_is_selected(self):
+        """Select a linked worktree whose index mtime advances during listing.
+
+        Order: engine-stop-checkpoint-timeout-20261206.
+        """
+        _common_dir, admin = self._set_linked_admin_mtimes(990.0)
+        listed_done = []
+        real_listed = checkpoint._listed_worktrees
+
+        def listing_updates_index(root, budget=None):
+            """Simulate an index write landing mid-listing after start clock."""
+            entries = real_listed(root, budget)
+            os.utime(admin / "index", (1005.0, 1005.0))
+            listed_done.append(True)
+            return entries
+
+        def controlled_wall_clock():
+            """Return 1000.0 before listing finishes and 1006.0 once mtimes exist."""
+            return 1006.0 if listed_done else 1000.0
+
+        with (
+            mock.patch.object(
+                checkpoint, "_listed_worktrees", side_effect=listing_updates_index
+            ),
+            mock.patch.object(
+                checkpoint.time, "time", side_effect=controlled_wall_clock
+            ),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            result = checkpoint.inspect_checkpoint(self.root, "stop")
+        self.assertNotIn("error", result, result)
+        self.assertTrue(result["due"])
+        self.assertEqual(
+            result["unfinished_worktrees"][0]["path"], str(self.linked.resolve())
+        )
+
+    def test_negative_worktree_future_or_expired_mtime_after_sample_is_rejected(self):
+        """Reject admin mtimes still in the future after sampling or past 24 h.
+
+        Order: engine-stop-checkpoint-timeout-20261206.
+        """
+        common_dir, _admin = self._set_linked_admin_mtimes(1060.0)
+        with (
+            mock.patch.object(checkpoint.time, "time", return_value=1000.0),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertFalse(checkpoint._worktree_recent(self.linked, common_dir))
+            future_res = checkpoint.inspect_checkpoint(self.root, "stop")
+        self.assertEqual(future_res["unfinished_worktrees"], [])
+        self._set_linked_admin_mtimes(
+            1000.0 - checkpoint.WORKTREE_ACTIVITY_WINDOW - 1.0
+        )
+        with mock.patch.object(checkpoint.time, "time", return_value=1000.0):
+            self.assertFalse(checkpoint._worktree_recent(self.linked, common_dir))
+
+    def test_boundary_worktree_recent_exact_zero_and_window_edges(self):
+        """Accept exact zero age and 24 h window edge; reject missing gitdir.
+
+        Order: engine-stop-checkpoint-timeout-20261206.
+        """
+        # A base above the window keeps the edge mtime positive; a non-positive mtime reads as no evidence.
+        base = 10.0 * checkpoint.WORKTREE_ACTIVITY_WINDOW
+        common_dir, _admin = self._set_linked_admin_mtimes(base)
+        with mock.patch.object(checkpoint.time, "time", return_value=base):
+            self.assertTrue(checkpoint._worktree_recent(self.linked, common_dir))
+        self._set_linked_admin_mtimes(base - checkpoint.WORKTREE_ACTIVITY_WINDOW)
+        with mock.patch.object(checkpoint.time, "time", return_value=base):
+            self.assertTrue(checkpoint._worktree_recent(self.linked, common_dir))
+        self.assertFalse(
+            checkpoint._worktree_recent(self.root / "missing-worktree", common_dir)
+        )
+
+    @unittest.skipIf(
+        os.name == "nt",
+        "POSIX executable stub; Windows resolves git only as an executable image",
+    )
+    def test_boundary_slow_git_with_two_seconds_left_times_out_at_remaining_budget(self):
+        """A 5 s stub fails closed at <= 2 s when 2 s remain in the stop budget.
+
+        Order: engine-stop-checkpoint-timeout-20261206.
+        """
+        with self._slow_worktree_git(5.0):
+            started = time.monotonic()
+            result = checkpoint.inspect_checkpoint(
+                self.root, "stop", budget=common.HookBudget(2.0)
+            )
+            elapsed = time.monotonic() - started
+        self.assertEqual(result["publication_status"], "error")
+        self.assertLess(elapsed, 4.5)
+        match = re.fullmatch(
+            r"checkpoint command timed out after ([0-9.]+) s: git worktree list --porcelain",
+            result.get("error", ""),
+        )
+        self.assertIsNotNone(match, result)
+        self.assertLessEqual(float(match.group(1)), 2.0)
 
 
 if __name__ == "__main__":

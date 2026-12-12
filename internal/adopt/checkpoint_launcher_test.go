@@ -83,6 +83,7 @@ func TestCheckpointLauncher_Boundary_EditedOneIsKept(t *testing.T) {
 		t.Error("checkpoint.py was installed beside a kept launcher")
 	}
 	vendored := checkpointSession(t, checkpointSourceFixture(t, true))
+	writeCheckpointBundle(t, vendored.repoPath)
 	kept := filepath.Join(vendored.repoPath, filepath.FromSlash(checkpointLauncher))
 	mustWrite(t, kept, edited)
 	if ready, err := reconcileCheckpointBundle(context.Background(), vendored, true); err != nil || !ready {

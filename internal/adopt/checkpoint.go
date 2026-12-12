@@ -61,9 +61,11 @@ var priorCheckpointDigests = map[string]map[string]string{
 		"2c08cd616a4a2d53bcbdc2a4e3bb8a4fc235a718dd0913c53d95f9943b53eb6c": "stop checkpoint finds recent unnamed worktrees",
 		"d3b85026905c9006b1ddd063550d673db0fd0e46639a499943f8934b79b89192": "checkpoint evaluator passes ruff PLR rules",
 		"80a0a2da3dc2222e12b5c70ab7bc442fae586f1d06d5bdcb0516df3c20a144ca": "stop checkpoint counts session-owned worktrees and ignores gate scratch",
+		"51a2826d684916ad31851759c29358442f88ff35308758bc1af3b328124edfe3": "stop checkpoint reads OPEN.md once and bounds the worktree listing by the stop budget",
 	},
 	checkpointCommon: {
 		"c1c74e9d3ecfc87e3afb9b6db19500a961c8e8235a1d38540a4a54b04f1cd278": "checkpoint timeouts name bounded command and limit (#1983)",
+		"8a3d3c78cbe08bc7cf286502c3effed496ca481af0b2da9bbf822933567ccb6e": "one worktree listing reader bounded by the caller budget",
 		"a8d89c11f41cb3a5ca6497e84ec5dd66e38cb83c9916b56f0985f9fd8a9d854f": "missing hook tools name their restore command",
 		"385b25fdbb89d0d8a4d1e6ee2a3dbf570e2a058c8c308a2363aaf77b0871b7b1": "complete emitted docstrings and explained empty handlers",
 		"12ef141c8cf1857650c9f4653653472278caf24c226371927021618743ca94b5": "pre-push commit message check skips published commits",
@@ -96,7 +98,8 @@ var priorCheckpointDigests = map[string]map[string]string{
 // earlier Praetor text of it is refreshed (installCheckpointSources). With vendored set, the
 // repository's lefthook.yml extends the canonical policy, whose scripts are vendored from one
 // reviewed Praetor commit with it: existing scripts stay as they are, never refreshed, so
-// policy and scripts never mix versions (BUG-858), and only missing ones are installed.
+// policy and scripts never mix versions (BUG-858), and missing ones are installed, except a
+// missing checkpoint.py or common.py beside the other one kept at another text.
 func reconcileCheckpointBundle(ctx context.Context, s *adoptSession, vendored bool) (bool, error) {
 	if s.opts.LockSourceRoot == "" {
 		return false, errors.New("no explicit verified checkpoint source root")
@@ -128,9 +131,15 @@ func reconcileCheckpointBundle(ctx context.Context, s *adoptSession, vendored bo
 // installCheckpointSources installs every evaluator file. Without vendored the bundle is one
 // unit: a file adoption keeps (keptCheckpointSource) is found before any file is written,
 // reported, and leaves the lifecycle unavailable, so no file of the bundle is installed or
-// refreshed beside one that stays. With vendored set, each file goes on its own.
+// refreshed beside one that stays. With vendored set, existing scripts stay as they are and
+// missing ones are installed, except a missing checkpoint.py or common.py beside the other one
+// kept at another text, so the two never form a mismatched pair.
 func installCheckpointSources(ctx context.Context, s *adoptSession, sources []checkpointSource, vendored bool) error {
-	if !vendored {
+	if vendored {
+		if err := checkVendoredCheckpointBundle(ctx, s, sources); err != nil {
+			return err
+		}
+	} else {
 		kept, err := keptCheckpointSource(ctx, s, sources)
 		if err != nil {
 			return err
@@ -143,6 +152,82 @@ func installCheckpointSources(ctx context.Context, s *adoptSession, sources []ch
 		if err := installCheckpointSource(ctx, s, sources[i], vendored); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+type vendoredBundleState struct {
+	unverified int
+	kept       int
+	missing    int
+}
+
+// observeVendoredSources classifies each bundle file on disk before any vendored write runs
+// (engine-stop-checkpoint-timeout-20261206).
+func observeVendoredSources(ctx context.Context, s *adoptSession, sources []checkpointSource) (vendoredBundleState, error) {
+	state := vendoredBundleState{unverified: -1, kept: -1, missing: -1}
+	for i := 0; i < len(sources) && i < maxCheckpointSources; i++ {
+		full, err := repoFile(s.repoPath, sources[i].path)
+		if err != nil {
+			return state, err
+		}
+		actual, exists, readErr := contextopt.ObserveSnapshot(ctx, full)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return state, ctxErr
+		}
+		recordVendoredSource(&state, i, actual, exists, readErr, sources[i])
+	}
+	return state, nil
+}
+
+// recordVendoredSource updates state for one observed bundle file
+// (engine-stop-checkpoint-timeout-20261206).
+func recordVendoredSource(state *vendoredBundleState, index int, actual []byte, exists bool, readErr error, source checkpointSource) {
+	if readErr != nil {
+		if state.unverified < 0 {
+			state.unverified = index
+		}
+		return
+	}
+	if !pairedCheckpointFile(source.path) {
+		return
+	}
+	if !exists {
+		if state.missing < 0 {
+			state.missing = index
+		}
+		return
+	}
+	current, err := util.CanonicalTextEquivalent(actual, source.data)
+	if (err != nil || !current) && state.kept < 0 {
+		state.kept = index
+	}
+}
+
+// pairedCheckpointFile reports whether path is checkpoint.py or common.py: the planner imports
+// common.py, so those two must never mix versions, while the launcher and other bundle files
+// install on their own (engine-stop-checkpoint-timeout-20261206).
+func pairedCheckpointFile(path string) bool {
+	return path == checkpointScript || path == checkpointCommon
+}
+
+// checkVendoredCheckpointBundle refuses unverified files, or a missing checkpoint.py or common.py
+// beside the other one kept at another text, before any file is installed
+// (engine-stop-checkpoint-timeout-20261206).
+func checkVendoredCheckpointBundle(ctx context.Context, s *adoptSession, sources []checkpointSource) error {
+	state, err := observeVendoredSources(ctx, s, sources)
+	if err != nil {
+		return err
+	}
+	if state.unverified >= 0 {
+		return installCheckpointSource(ctx, s, sources[state.unverified], false)
+	}
+	if state.kept >= 0 && state.missing >= 0 {
+		if err := installCheckpointSource(ctx, s, sources[state.kept], true); err != nil {
+			return err
+		}
+		return fmt.Errorf("existing %s differs from the verified checkpoint evaluator; refusing to install missing %s beside it",
+			sources[state.kept].path, sources[state.missing].path)
 	}
 	return nil
 }
@@ -219,14 +304,14 @@ func installCheckpointSource(ctx context.Context, s *adoptSession, source checkp
 		sc.prior = priorCheckpointDigests[source.path]
 	}
 	state, err := s.scaffoldFile(ctx, sc)
-	if err != nil || vendored {
+	if err != nil {
 		return err
 	}
-	switch state {
-	case scaffoldDrifted:
-		return fmt.Errorf("existing %s differs from the verified checkpoint evaluator", source.path)
-	case scaffoldUnverified:
+	if state == scaffoldUnverified {
 		return fmt.Errorf("existing %s could not be compared with the verified checkpoint evaluator", source.path)
+	}
+	if !vendored && state == scaffoldDrifted {
+		return fmt.Errorf("existing %s differs from the verified checkpoint evaluator", source.path)
 	}
 	return nil
 }

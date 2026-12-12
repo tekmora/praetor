@@ -1255,8 +1255,9 @@ func (s *adoptSession) renderLefthook(ctx context.Context, target lefthookTarget
 // bundle owns both (BUG-858). Outside that policy the checkpoint bundle is refreshed as one unit
 // while every file is absent, current or an earlier Praetor text, the copies AuditCheckpointBundle
 // reports; once the kept configuration runs a copy of its own (keptConfigOwnsCheckpoint), each
-// file stays as it is and only absent ones are installed. When the kept configuration does not
-// call the launcher yet, adoption reports the prefix to use (#1172).
+// file stays as it is and absent ones are installed, except a missing checkpoint.py or common.py
+// beside the other one kept at another text. When the kept configuration does not call the
+// launcher yet, adoption reports the prefix to use (#1172).
 func keepLefthookConfig(ctx context.Context, s *adoptSession, identity lefthookIdentity, existing []byte) error {
 	vendored := identity.canonical || keptConfigOwnsCheckpoint(ctx, s)
 	if _, err := reconcileCheckpointLifecycle(ctx, s, vendored); err != nil {

@@ -103,6 +103,7 @@ func TestReconcileCheckpointBundle_Negative_NoHalfRefreshBesideAKeptFile(t *test
 // bundle and is kept, never refreshed.
 func TestReconcileCheckpointBundle_Boundary_VendoredPriorScriptKept(t *testing.T) {
 	session := checkpointSession(t, checkpointSourceFixture(t, true))
+	writeCheckpointBundle(t, session.repoPath)
 	prior := firstPriorCheckpointText(t, checkpointScript)
 	mustWrite(t, filepath.Join(session.repoPath, filepath.FromSlash(checkpointScript)), prior)
 	if ready, err := reconcileCheckpointBundle(context.Background(), session, true); err != nil || !ready {
