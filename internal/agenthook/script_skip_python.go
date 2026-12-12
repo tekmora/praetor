@@ -2,6 +2,9 @@ package agenthook
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -14,9 +17,9 @@ import (
 // call) is refused. Reads (get, in, pop, a tuple of names) write nothing. A string literal that
 // is a whole git skip argument, the verify-skipping flag or an abbreviation git accepts, or a
 // core.hooksPath= setting, is refused unless the file names another repository (a "-C",
-// "--git-dir" or "--work-tree" literal, or a cwd= keyword argument of a call; a parameter
-// named cwd is none): test files build fixture repositories that way. A key a variable holds
-// (for k, v in pairs: env[k] = v) is not followed.
+// "--git-dir" or "--work-tree" literal) or the argument belongs to a subprocess launch
+// with a literal absolute cwd outside the current worktree. Keys held in variables are
+// not followed.
 
 const (
 	// maxPythonTokens bounds the tokens read from one Python file.
@@ -51,20 +54,21 @@ func (w pyWrite) literal() bool {
 }
 
 // pythonSkipRefusal judges one Python file, "" when it sets no hook skip form.
-func pythonSkipRefusal(path, text string) string {
+func pythonSkipRefusal(path, text, cwd string) string {
 	tokens, ok := pythonTokens(text)
 	if !ok {
 		return fmt.Sprintf("hook skip check: the Python reader cannot read %s before it runs (open string or over %d tokens)", path, maxPythonTokens)
 	}
-	params := pythonParameterBindings(tokens)
-	otherRepo := pythonNamesOtherRepository(tokens, params)
+	scopes := pythonScopes(tokens)
+	launches := pythonLaunches{tokens: tokens, scopes: scopes, workDir: cwd, outside: map[int]bool{}}
+	otherRepo := slices.ContainsFunc(tokens, pythonRepositoryLiteral)
 	depth := 0
 	for i := 0; i < len(tokens) && i < maxPythonTokens; i++ {
 		depth = pythonDepth(depth, tokens[i].text)
-		if tokens[i].str && tokens[i].known && !otherRepo && pythonGitSkipArgument(tokens[i].value) {
+		if !otherRepo && pythonSkipToken(tokens[i]) && !launches.exempts(i) {
 			return skipRefusal(path, tokens[i].value)
 		}
-		write, found := pythonSkipWrite(tokens, i, depth, params[i])
+		write, found := pythonSkipWrite(tokens, i, depth, scopes[i].parameter)
 		if found && !skipValueAllowed(write.name, write.value.value, write.literal()) {
 			return skipRefusal(path, write.name+"="+write.value.text)
 		}
@@ -83,20 +87,16 @@ func pythonDepth(depth int, text string) int {
 	return depth
 }
 
-// pythonNamesOtherRepository reports whether a file names another repository for git: a
-// "-C", "--git-dir" or "--work-tree" literal, or cwd= as a keyword argument of a call.
-func pythonNamesOtherRepository(tokens []pyToken, params []bool) bool {
-	depth := 0
-	for i := 0; i < len(tokens) && i < maxPythonTokens; i++ {
-		if pythonRepositoryLiteral(tokens[i]) {
-			return true
-		}
-		depth = pythonDepth(depth, tokens[i].text)
-		if !params[i] && pythonCwdKeyword(tokens, i, depth) {
-			return true
-		}
-	}
-	return false
+// pythonSkipToken matches a known literal with a git hook-skip argument.
+func pythonSkipToken(token pyToken) bool {
+	return token.str && token.known && pythonGitSkipArgument(token.value)
+}
+
+// pythonScope records a token's enclosing bracket, matching close if it opens a bracket,
+// and whether it is a parameter binding. A top-level token has parent -1.
+type pythonScope struct {
+	parent, close int
+	parameter     bool
 }
 
 // pythonParams is one open def or lambda signature: its bracket depth and the token that ends it.
@@ -105,12 +105,11 @@ type pythonParams struct {
 	end   string
 }
 
-// pythonParameterBindings marks the token before a parameter's default assignment in
-// def and lambda signatures. Calls nested in default expressions stay visible.
-func pythonParameterBindings(tokens []pyToken) []bool {
-	bindings := make([]bool, len(tokens))
+// pythonScopes indexes bracket pairs and default parameter assignments in one token walk.
+func pythonScopes(tokens []pyToken) []pythonScope {
+	scopes := make([]pythonScope, len(tokens))
 	params := []pythonParams{}
-	depth := 0
+	depth, parent := 0, -1
 	for i := 0; i < len(tokens) && i < maxPythonTokens; i++ {
 		token := tokens[i].text
 		switch {
@@ -123,22 +122,173 @@ func pythonParameterBindings(tokens []pyToken) []bool {
 			if token == params[n-1].end {
 				params = params[:n-1]
 			} else {
-				bindings[i] = pyAt(tokens, i+1).text == "="
+				scopes[i].parameter = pyAt(tokens, i+1).text == "="
 			}
 		}
 		depth = pythonDepth(depth, token)
+		scopes[i].parent = parent
+		parent = pythonBracket(tokens, scopes, i, parent)
 	}
-	return bindings
+	return scopes
 }
+
+// pythonBracket tracks the enclosing bracket and records its close when the pair matches.
+func pythonBracket(tokens []pyToken, scopes []pythonScope, i, parent int) int {
+	switch token := tokens[i].text; token {
+	case "(", "[", "{":
+		return i
+	case ")", "]", "}":
+		if parent >= 0 && pythonClosers[tokens[parent].text] == token {
+			scopes[parent].close = i
+			return scopes[parent].parent
+		}
+		return -1
+	}
+	return parent
+}
+
+// pythonClosers pairs each opening bracket with its closer.
+var pythonClosers = map[string]string{"(": ")", "[": "]", "{": "}"}
 
 // pythonRepositoryLiteral matches a git option literal naming another repository.
 func pythonRepositoryLiteral(token pyToken) bool {
 	return token.str && (token.value == "-C" || token.value == "--git-dir" || token.value == "--work-tree")
 }
 
-// pythonCwdKeyword matches cwd= inside brackets once the caller has ruled out a parameter binding.
-func pythonCwdKeyword(tokens []pyToken, i, depth int) bool {
-	return !tokens[i].str && tokens[i].text == "cwd" && pyAt(tokens, i+1).text == "=" && depth > 0
+// pythonLaunches caches directory checks for argv literals that contain a git skip argument.
+type pythonLaunches struct {
+	tokens        []pyToken
+	scopes        []pythonScope
+	workDir, root string
+	rootChecked   bool
+	outside       map[int]bool
+}
+
+// exempts checks the argv literal containing i and caches its launch's cwd verdict.
+func (p *pythonLaunches) exempts(i int) bool {
+	argv := p.scopes[i].parent
+	if argv < 0 || p.tokens[i-1].text != "," || !p.argEnds(i) {
+		return false
+	}
+	if outside, checked := p.outside[argv]; checked {
+		return outside
+	}
+	call := p.scopes[argv].parent
+	if !p.gitArgv(argv, call) {
+		return false
+	}
+	if len(p.outside) >= maxWorkspaces {
+		return false
+	}
+	outside := p.outsideWorktree(p.launchCwd(call, argv))
+	p.outside[argv] = outside
+	return outside
+}
+
+// argEnds reports whether the token at i ends an argument or an argv element.
+func (p *pythonLaunches) argEnds(i int) bool {
+	switch pyAt(p.tokens, i+1).text {
+	case ",", ")", "]":
+		return true
+	}
+	return false
+}
+
+// pythonSubprocessCalls lists subprocess functions that accept an argv and cwd.
+var pythonSubprocessCalls = map[string]bool{"run": true, "Popen": true, "call": true, "check_call": true, "check_output": true}
+
+// gitArgv recognizes a literal git argv supplied as a subprocess call's first argument.
+func (p *pythonLaunches) gitArgv(argv, call int) bool {
+	close := p.scopes[argv].close
+	first := pyAt(p.tokens, argv+1)
+	return p.isSubprocessCall(call) && p.argvPosition(argv, call) &&
+		(p.tokens[argv].text == "[" || p.tokens[argv].text == "(") &&
+		close > argv && p.argEnds(close) &&
+		first.str && first.known && first.value == "git" && pyAt(p.tokens, argv+2).text == ","
+}
+
+// isSubprocessCall reports whether the bracket starts a supported subprocess launch.
+func (p *pythonLaunches) isSubprocessCall(call int) bool {
+	return call >= 3 && p.tokens[call].text == "(" && p.scopes[call].close > call &&
+		pythonSubprocessCalls[p.tokens[call-1].text] &&
+		p.tokens[call-2].text == "." && p.tokens[call-3].text == "subprocess" &&
+		pyAt(p.tokens, call-4).text != "."
+}
+
+// argvPosition accepts a first positional argument or its named args= spelling.
+func (p *pythonLaunches) argvPosition(argv, call int) bool {
+	return argv == call+1 || argv == call+3 && p.tokens[call+1].text == "args" && p.tokens[call+2].text == "="
+}
+
+// launchCwd reads cwd among a launch's own keywords and skips nested expressions.
+func (p *pythonLaunches) launchCwd(call, argv int) string {
+	cwd := ""
+	end := p.scopes[call].close
+	for i := p.scopes[argv].close + 1; i+1 < end && i < maxPythonTokens; i++ {
+		if close := p.scopes[i].close; close > i {
+			i = close
+			continue
+		}
+		if p.tokens[i].text != "," {
+			continue
+		}
+		switch p.launchKeyword(i + 1) {
+		case "", "args", "executable", "shell":
+			return ""
+		case "cwd":
+			value := pyAt(p.tokens, i+3)
+			if !value.str || !value.known || !p.argEnds(i+3) {
+				return ""
+			}
+			cwd = value.value
+		}
+	}
+	return cwd
+}
+
+// launchKeyword reads the name of a keyword argument, excluding lambda parameters.
+func (p *pythonLaunches) launchKeyword(i int) string {
+	if p.tokens[i].str || p.scopes[i].parameter || pyAt(p.tokens, i+1).text != "=" {
+		return ""
+	}
+	return p.tokens[i].text
+}
+
+// outsideWorktree compares physical directories. Relative cwd values can depend on chdir in
+// the Python script, so only absolute literals can establish an exemption.
+func (p *pythonLaunches) outsideWorktree(cwd string) bool {
+	if !filepath.IsAbs(cwd) {
+		return false
+	}
+	if !p.rootChecked {
+		p.root, p.rootChecked = pythonWorktree(p.workDir), true
+	}
+	if p.root == "" {
+		return false
+	}
+	dir, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		return false
+	}
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	rel, err := filepath.Rel(p.root, dir)
+	return err == nil && (rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// pythonWorktree finds the closest repository marker above the physical launch directory.
+func pythonWorktree(dir string) string {
+	if !filepath.IsAbs(dir) {
+		return ""
+	}
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return ""
+	}
+	root, _ := repositoryTop(resolved)
+	return root
 }
 
 // pythonGitSkipArgument reports whether a whole literal is a git skip argument.

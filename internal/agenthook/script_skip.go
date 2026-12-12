@@ -26,10 +26,9 @@ import (
 // admission check looks through, praetorctl admit's "--" included. Inside a shell script, a
 // file it sources is read too (script_skip_paths.go), in the sourcing script's shell: with its
 // facts, skip sets, directory and variables. A path is read once per way of reading it and
-// sourcing script. A file that does not exist, is no regular file or holds a NUL byte in its
-// first binaryProbeBytes (a binary, of any size) runs no script text and is not judged; nor is
-// the operand of a shell whose no-execution option is on when the operand comes (bash -n;
-// +n turns it off again), which runs nothing. An operand or sourced path the reader cannot
+// sourcing script. Missing files, non-regular files and directly invoked native executables
+// are skipped. A shell operand is skipped when noexec is on at the operand and interactivity
+// was not forced (bash -n; +n turns it off again). An operand or sourced path the reader cannot
 // resolve (a loop variable, an argument, a command's output) is not read and the verdict's
 // notice names it, never silently; a file over maxScriptBytes, a script the shell reader
 // cannot read and more than maxScriptFiles files are refused.
@@ -58,10 +57,9 @@ const (
 	maxScriptLines = 50000
 	// maxScriptCommands bounds the commands judged in one script.
 	maxScriptCommands = 100000
-	// binaryProbeBytes is how much of a file is searched for a NUL byte.
+	// binaryProbeBytes bounds the prefix read for direct native executable recognition.
 	binaryProbeBytes = 1024
-	// bashBinarySample is how much of a file's first line bash searches for a NUL before it
-	// refuses to run or source it as a binary (check_binary_file in bash's general.c).
+	// bashBinarySample caps Bash's first-line NUL check (check_binary_file in general.c).
 	bashBinarySample = 80
 )
 
@@ -242,28 +240,31 @@ func scriptOperand(values []string) (string, scriptFile) {
 // optionSyntax is how an interpreter reads its options: long options taking the next word,
 // short letters taking the next word (bash -O extglob, also inside -nO), letters taking the
 // rest of their cluster or the next word (python -Wignore, -W ignore), letters of a - cluster
-// that run no file (inline code, a module, standard input), and the no-execution letter.
+// that run no file (inline code, a module, standard input), and execution-mode letters.
 type optionSyntax struct {
 	valueFlags                  map[string]bool
 	nextWord, restOrNext, stops string
-	noexec                      byte
+	noexec, interactive         byte
 }
 
 var (
-	shellOptions  = optionSyntax{valueFlags: shellValueFlags, nextWord: "oO", stops: "cs", noexec: 'n'}
+	shellOptions  = optionSyntax{valueFlags: shellValueFlags, nextWord: "oO", stops: "cs", noexec: 'n', interactive: 'i'}
 	pythonOptions = optionSyntax{valueFlags: pythonValueFlags, restOrNext: "WX", stops: "cm"}
 )
 
-// interpreterOperand returns an interpreter's script operand: the first word after its
-// options, "" when an option runs no file or the no-execution option is on when the operand
-// comes: -n and -o noexec turn it on, +n and +o noexec off, the last one counting. Every word
-// is read (the command bounds them).
+// interpreterState tracks the options that decide whether a shell executes its script operand.
+type interpreterState struct {
+	noexec, interactive bool
+}
+
+// interpreterOperand returns the first word after the interpreter options, or "" when the
+// options select another input or noexec is on without forced interactivity.
 func interpreterOperand(args []string, syntax optionSyntax) string {
-	noexec := false
+	var state interpreterState
 	for i := 0; i < len(args) && i < maxScriptBytes; i++ {
-		operand, last, done := interpreterWord(args, i, syntax, &noexec)
+		operand, last, done := interpreterWord(args, i, syntax, &state)
 		if done {
-			if noexec {
+			if state.noexec && !state.interactive {
 				return ""
 			}
 			return operand
@@ -275,9 +276,8 @@ func interpreterOperand(args []string, syntax optionSyntax) string {
 
 // clusterWord reads one option cluster (-xe, -nO, +n): a stop letter of a - cluster runs no
 // file; a next-word letter takes the next word, each one its own; a rest-or-next letter takes
-// the rest of the cluster, or the next word when it ends the cluster. Each noexec option
-// sets the execution state as it is consumed.
-func clusterWord(args []string, i int, syntax optionSyntax, noexec *bool) (string, int, bool) {
+// the rest of the cluster, or the next word when it ends the cluster.
+func clusterWord(args []string, i int, syntax optionSyntax, state *interpreterState) (string, int, bool) {
 	arg, last := args[i], i
 	for j := 1; j < len(arg) && j < maxScriptBytes; j++ {
 		switch letter := arg[j]; {
@@ -286,18 +286,28 @@ func clusterWord(args []string, i int, syntax optionSyntax, noexec *bool) (strin
 		case strings.IndexByte(syntax.nextWord, letter) >= 0:
 			last++
 			if namedNoexec(args, last, letter) {
-				*noexec = arg[0] == '-'
+				state.noexec = arg[0] == '-'
 			}
 		case strings.IndexByte(syntax.restOrNext, letter) >= 0:
 			if j == len(arg)-1 {
 				last++
 			}
 			return "", last, false
-		case syntax.noexec != 0 && letter == syntax.noexec:
-			*noexec = arg[0] == '-'
+		default:
+			state.apply(syntax, arg[0], letter)
 		}
 	}
 	return "", last, false
+}
+
+// apply records the short options that affect whether a shell executes its operand.
+func (s *interpreterState) apply(syntax optionSyntax, sign, letter byte) {
+	switch {
+	case syntax.noexec != 0 && letter == syntax.noexec:
+		s.noexec = sign == '-'
+	case syntax.interactive != 0 && letter == syntax.interactive && sign == '-':
+		s.interactive = true
+	}
 }
 
 // clusterStops reports whether letter in a - cluster runs no file (a stop letter), unless the word carries a value.
@@ -312,7 +322,7 @@ func namedNoexec(args []string, at int, letter byte) bool {
 
 // interpreterWord reads the interpreter word at i: done with the operand ("" for none), or
 // the index of the last word an option consumed.
-func interpreterWord(args []string, i int, syntax optionSyntax, noexec *bool) (string, int, bool) {
+func interpreterWord(args []string, i int, syntax optionSyntax, state *interpreterState) (string, int, bool) {
 	arg := args[i]
 	switch {
 	case arg == "--":
@@ -328,7 +338,7 @@ func interpreterWord(args []string, i int, syntax optionSyntax, noexec *bool) (s
 		return "", i, false
 	case strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "+"):
 		// A + cluster turns settings off: +c and +s run no inline code or standard input.
-		return clusterWord(args, i, syntax, noexec)
+		return clusterWord(args, i, syntax, state)
 	}
 	return arg, i, true
 }
@@ -357,10 +367,7 @@ func scriptPath(operand, base string) (string, bool) {
 // judgeScriptFile reads one script file and judges it, returning the files a shell script
 // sources, a notice naming the ones it could not resolve, and the refusal.
 func (p *Policy) judgeScriptFile(file scriptFile) ([]scriptFile, string, string) {
-	// A native executable runs no script text whatever its size: /usr/bin/git is past
-	// maxScriptBytes. A NUL byte alone makes no binary: bash runs a script with one in a comment.
-	prefix, err := util.ReadFilePrefix(file.path, binaryProbeBytes)
-	if err == nil && nativeExecutable(prefix) {
+	if file.direct && directNativeExecutable(file.path) {
 		return nil, "", ""
 	}
 	data, err := util.ReadFileLimited(file.path, maxScriptBytes)
@@ -377,9 +384,28 @@ func (p *Policy) judgeScriptFile(file scriptFile) ([]scriptFile, string, string)
 		return nil, notice, ""
 	}
 	if file.python || file.direct && pythonShebang(text) {
-		return nil, "", pythonSkipRefusal(file.path, text)
+		return nil, "", pythonSkipRefusal(file.path, text, file.start.cwd)
 	}
 	return p.shellSkipRefusal(file, text)
+}
+
+// directNativeExecutable checks a program's prefix before applying the script read limit.
+func directNativeExecutable(path string) bool {
+	prefix, err := util.ReadFilePrefix(path, binaryProbeBytes)
+	switch {
+	case err != nil:
+		return false
+	case nativeExecutable(prefix):
+		return true
+	case !bytes.HasPrefix(prefix, []byte("\x7fELF")):
+		return false
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	size := info.Size()
+	return size >= 0 && executableELF(prefix, uint64(size))
 }
 
 // nativeMagic are the starts of the executable formats that hold no script text: ELF, Mach-O
@@ -387,11 +413,8 @@ func (p *Policy) judgeScriptFile(file scriptFile) ([]scriptFile, string, string)
 var nativeMagic = [][]byte{[]byte("\x7fELF"), {0xfe, 0xed, 0xfa, 0xce}, {0xfe, 0xed, 0xfa, 0xcf}, {0xce, 0xfa, 0xed, 0xfe},
 	{0xcf, 0xfa, 0xed, 0xfe}, {0xca, 0xfe, 0xba, 0xbe}, []byte("MZ")}
 
-// nativeExecutable reports whether a file's first bytes are a native executable's: one of the
-// magics and a NUL before the first newline within bashBinarySample bytes, the test bash itself
-// applies before refusing a binary. Every real header has one there (ELF padding, Mach-O
-// cputype, PE "MZ\x90\x00"); a script whose first line merely starts with a magic (MZ=1)
-// runs as a script and is read as one.
+// nativeExecutable recognizes a native magic with a NUL within Bash's binary sample for
+// direct program fallback.
 func nativeExecutable(prefix []byte) bool {
 	sample := prefix[:min(len(prefix), bashBinarySample)]
 	if line, _, found := bytes.Cut(sample, []byte("\n")); found {

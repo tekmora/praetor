@@ -1,6 +1,8 @@
 package agenthook
 
 import (
+	"debug/elf"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"strings"
@@ -221,9 +223,57 @@ func TestScriptSkip_NoExecutionAndLargeBinaries(t *testing.T) {
 	})
 }
 
+// TestScriptSkip_InteractiveShellOperands covers noexec with and without forced interactivity.
+func TestScriptSkip_InteractiveShellOperands(t *testing.T) {
+	hook := map[string]string{"hook.sh": "git commit " + noVerify + " -m x\n"}
+	runScriptCases(t, []scriptCase{
+		{name: "bash syntax check", command: "bash -n hook.sh", files: hook},
+		{name: "bash interactive then noexec", command: "bash -in hook.sh", deny: true, reason: noVerify, files: hook},
+		{name: "bash noexec then interactive", command: "bash -ni hook.sh", deny: true, reason: noVerify, files: hook},
+		{name: "bash interactive and named noexec", command: "bash -i -o noexec hook.sh", deny: true, reason: noVerify, files: hook},
+	})
+}
+
+// TestScriptSkip_BinaryHeaderOperands checks text passed to a shell and direct native execution.
+func TestScriptSkip_BinaryHeaderOperands(t *testing.T) {
+	text := map[string]string{"tool": "MZ\x00=1\nexport SKIP=ruff\ngit commit -m x\n"}
+	elfImage := largeELFFixture(t, 10)
+	malformedELF := elfImage[:elf.EI_CLASS] + "\x03" + elfImage[elf.EI_CLASS+1:]
+	runScriptCases(t, []scriptCase{
+		{name: "dash reads MZ header as text", command: "dash ./tool", deny: true, reason: "SKIP=ruff", files: text},
+		{name: "source reads MZ header as text", command: ". ./tool", deny: true, reason: "SKIP=ruff", files: text},
+		{name: "ELF OSABI newline", command: "./tool", files: map[string]string{"tool": elfImage}},
+		{name: "ELF newline as shell input", command: "sh ./tool", deny: true, reason: "too large", files: map[string]string{"tool": elfImage}},
+		{name: "malformed ELF OSABI newline", command: "./tool", deny: true, reason: "too large", files: map[string]string{"tool": malformedELF}},
+	})
+}
+
+// largeELFFixture builds a static ELF64 image with a file-backed executable load segment.
+func largeELFFixture(t *testing.T, osABI byte) string {
+	t.Helper()
+	data := make([]byte, maxScriptBytes+1)
+	const base = 0x400000
+	hdr := elf.Header64{
+		Ident: [elf.EI_NIDENT]byte{0x7f, 'E', 'L', 'F', byte(elf.ELFCLASS64), byte(elf.ELFDATA2LSB), byte(elf.EV_CURRENT), osABI},
+		Type:  uint16(elf.ET_EXEC), Machine: uint16(elf.EM_X86_64), Version: uint32(elf.EV_CURRENT),
+		Entry: base + 120, Phoff: 64, Ehsize: 64, Phentsize: 56, Phnum: 1,
+	}
+	prog := elf.Prog64{
+		Type: uint32(elf.PT_LOAD), Flags: uint32(elf.PF_R | elf.PF_X), Vaddr: base, Paddr: base,
+		Filesz: uint64(len(data)), Memsz: uint64(len(data)), Align: 4096,
+	}
+	if _, err := binary.Encode(data, binary.LittleEndian, hdr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := binary.Encode(data[hdr.Phoff:], binary.LittleEndian, prog); err != nil {
+		t.Fatal(err)
+	}
+	data[120] = 0xc3 // RET marks the start of the fixture's text segment.
+	return string(data)
+}
+
 // Positive, negative and boundary: a Python write of a hook skip variable is allowed only
-// when one allowed literal is the whole value; a parameter named cwd names no repository,
-// a cwd= keyword argument does.
+// when one allowed literal is the whole value. Parameters named cwd name no repository.
 func TestScriptSkip_PythonWholeValuesAndRepositories(t *testing.T) {
 	gitSkip := "subprocess.run(['git', 'commit', '" + noVerify + "'])\n"
 	cases := []scriptCase{
@@ -241,7 +291,6 @@ func TestScriptSkip_PythonWholeValuesAndRepositories(t *testing.T) {
 		{name: "nested lambda parameter cwd", deny: true, files: map[string]string{
 			"run.py": "import subprocess\nf = (lambda callback=lambda: None, cwd=None: None)\n" + gitSkip}},
 		{name: "bare cwd name", deny: true, files: map[string]string{"run.py": "import subprocess\ndef report(cwd):\n    print(cwd)\n" + gitSkip}},
-		{name: "cwd keyword", files: map[string]string{"run.py": "import subprocess\nsubprocess.run(['git', 'commit', '" + noVerify + "'], cwd=tmp)\n"}},
 		{name: "parameter default", files: map[string]string{"run.py": "def render(SKIP='ruff'):\n    return SKIP\n"}},
 		{name: "lambda parameter default", files: map[string]string{"run.py": "f = (lambda SKIP='ruff': SKIP)\n"}},
 		{name: "environment update in parameter default", deny: true, reason: "SKIP='ruff'", files: map[string]string{
@@ -253,4 +302,36 @@ func TestScriptSkip_PythonWholeValuesAndRepositories(t *testing.T) {
 		cases[i].command = "python3 run.py"
 	}
 	runScriptCases(t, cases)
+}
+
+// TestScriptSkip_PythonLaunchDirectory checks that each cwd exemption belongs to one launch.
+func TestScriptSkip_PythonLaunchDirectory(t *testing.T) {
+	argv := "['git', 'commit', '" + noVerify + "']"
+	launch := "subprocess.run(" + argv
+	outside := "'" + filepath.ToSlash(t.TempDir()) + "'"
+	dir := repository(t, false)
+	inside := "'" + filepath.ToSlash(dir) + "'"
+	fixtureLaunch := launch + ", cwd=" + outside + ")\n"
+	cases := []struct {
+		name, text string
+		deny       bool
+	}{
+		{"cwd in default expression", "def f(x=dict(cwd=None)): pass\n" + launch + ")\n", true},
+		{"cwd in nested argument", launch + ", env=dict(cwd=" + outside + "))\n", true},
+		{"cwd in adjacent launch", fixtureLaunch + launch + ")\n", true},
+		{"cwd variable", launch + ", cwd=tmp)\n", true},
+		{"cwd relative", launch + ", cwd='.')\n", true},
+		{"cwd in working tree", launch + ", cwd=" + inside + ")\n", true},
+		{"cwd outside working tree", fixtureLaunch, false},
+		{"cwd with named argv", "subprocess.run(args=" + argv + ", cwd=" + outside + ", check=True)\n", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			writeScriptFiles(t, dir, map[string]string{"run.py": "import subprocess\n" + tc.text})
+			verdict := policy(t).CommandIn(t.Context(), "python3 run.py", dir)
+			if (verdict.Outcome == Deny) != tc.deny || tc.deny && !strings.Contains(verdict.Reason, noVerify) {
+				t.Fatalf("deny = %v, want %v (reason %q)", verdict.Outcome == Deny, tc.deny, verdict.Reason)
+			}
+		})
+	}
 }
