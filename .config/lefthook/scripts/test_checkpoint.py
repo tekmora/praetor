@@ -28,12 +28,8 @@ CONFIG = {
 
 
 def git(root, *args, check=True):
-    env = dict(os.environ)
-    for key in tuple(env):
-        if key.startswith("GIT_CONFIG_"):
-            env.pop(key)
-    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"):
-        env.pop(key, None)
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
     result = subprocess.run(["git", *args], cwd=root, env=env,
                             capture_output=True, timeout=20, check=False)
     if check and result.returncode:
@@ -70,6 +66,71 @@ def setUpModule():
     every test that expects a due checkpoint must not see. The detached-job tests set their own."""
     for key in DETACHED_ENV_KEYS:
         os.environ.pop(key, None)
+
+
+# Base names against git 2.56.1 check-ref-format --branch (order
+# engine-checkpoint-ref-name-git-20261210; lusoris/fae evidence review-lesson-7a2fd522): the old
+# pattern disagreed with git on the last seven.
+REF_NAMES = ("main", "release/v1", "main.", "a.lock", "a.lock/b", "rel/.x", "main/", "a/./b", "1.0+build")
+OLD_RULE_DISAGREES = ("main.", "a.lock", "a.lock/b", "rel/.x", "main/", "a/./b", "1.0+build")
+
+
+def git_accepts(name):
+    """git check-ref-format --branch's own answer for name, outside any repository."""
+    done = git(tempfile.gettempdir(), "check-ref-format", "--branch", name, check=False)
+    return done.returncode == 0 and done.stdout.decode().removesuffix("\n") == name
+
+
+def old_rule(name):
+    """The pattern and substring checks checkpoint.py used before git judged the names."""
+    import re
+    return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}", name)) and ".." not in name and "//" not in name
+
+
+class RefNameTests(unittest.TestCase):
+    """Positive, negative and boundary: remote and base names are git's to judge."""
+
+    def test_names_agree_with_git(self):
+        for name in REF_NAMES:
+            with self.subTest(name=name):
+                self.assertEqual(checkpoint._valid_ref_name(name), git_accepts(name))
+
+    def test_old_rule_disagreed_on_the_planted_names(self):
+        self.assertEqual(tuple(n for n in REF_NAMES if old_rule(n) != git_accepts(n)), OLD_RULE_DISAGREES)
+
+    def test_config_refuses_and_accepts_by_git(self):
+        refused = dict(CONFIG, base="main.")
+        with self.assertRaises(checkpoint.CheckpointError):
+            checkpoint._validate_thresholds_and_refs(refused)
+        checkpoint._validate_thresholds_and_refs(dict(CONFIG, base="1.0+build"))
+
+    def test_policy_checks_remote_names_in_remote_tracking_refs(self):
+        """Remote names follow git remote add (HEAD and main. accepted, a leading dash refused); base keeps --branch."""
+        # Git 2.56.1 accepted the first group with remote add -- <name> .
+        # It refused the second group. Checkpoint also refuses a leading dash.
+        for name in ("HEAD", "main.", "release/v1", "1.0+build"):
+            with self.subTest(remote=name):
+                checkpoint._validate_thresholds_and_refs(dict(CONFIG, remote=name))
+        for name in ("a.lock", "rel/.x", "main/", "a..b", "a//b", "-controller"):
+            with self.subTest(remote=name), self.assertRaises(checkpoint.CheckpointError):
+                checkpoint._validate_thresholds_and_refs(dict(CONFIG, remote=name))
+        for name in ("HEAD", "main."):
+            with self.subTest(base=name), self.assertRaises(checkpoint.CheckpointError):
+                checkpoint._validate_thresholds_and_refs(dict(CONFIG, base=name))
+
+    def test_branch_validation_preserves_git_output_characters(self):
+        """Only git's trailing LF is removed: a leading U+00A0 stays, an expanded @{-1} still fails."""
+        name = "\u00a0release"
+        self.assertTrue(git_accepts(name))
+        self.assertTrue(checkpoint._valid_ref_name(name))
+        with mock.patch.object(checkpoint, "_git", return_value=b"main\n"):
+            self.assertFalse(checkpoint._valid_ref_name("@{-1}"))
+
+    def test_bounds(self):
+        for name in ("", "x" * 201, None, 7, "-controller", "@{-1}"):
+            with self.subTest(name=name):
+                self.assertFalse(checkpoint._valid_ref_name(name))
+        self.assertTrue(checkpoint._valid_ref_name("x" * 200))
 
 
 class CheckpointAdapterTests(unittest.TestCase):
@@ -136,6 +197,22 @@ class CheckpointTests(unittest.TestCase):
         path = self.root / ".config" / "agent"
         path.mkdir(parents=True, exist_ok=True)
         (path / "checkpoint.json").write_text(json.dumps(value or CONFIG))
+
+    def test_policy_reports_bounded_ref_check_process_failures(self):
+        """A missing git or a timed-out name check names the process failure, not a bad name."""
+        for error, expected in (
+            (FileNotFoundError("private launch detail"),
+             "git checkpoint process failed (FileNotFoundError)"),
+            (subprocess.TimeoutExpired("git", 5, stderr=b"private command output"),
+             "checkpoint command timed out after 5 s: git check-ref-format"),
+        ):
+            with self.subTest(error=type(error).__name__), mock.patch.object(
+                common, "_spawn_bounded", side_effect=error
+            ):
+                result = checkpoint.inspect_checkpoint(self.root, "tool")
+                self.assertEqual(result["publication_status"], "error")
+                self.assertIn(expected, result["error"])
+                self.assertNotIn("private", result["error"])
 
     def add_linked_worktree(self, branch="checkpoint/orphan"):
         suffix = "-linked-worktree" if branch == "checkpoint/orphan" else f"-linked-worktree-{branch.replace('/', '-')}"
@@ -375,6 +452,18 @@ class CheckpointTests(unittest.TestCase):
         listing = next(call for call in calls if call[:3] == ["gh", "pr", "list"])
         self.assertIn("headRefName,state,headRefOid,baseRefName", listing)
 
+    def test_stop_merged_pr_nul_base_does_not_hide_later_landing(self):
+        """A NUL in an earlier merged base is refused before git and does not hide a later base that landed."""
+        self.landed_elsewhere(base_line="landed\n")
+        # A set of marks can visit either base first. Pass the bad mark first to
+        # reproduce the failure deterministically while keeping real content checks.
+        marks = [("MERGED", "1" * 40, "a\x00b"), ("MERGED", "2" * 40, "controller")]
+        path = self.external_paths[-1]
+        with mock.patch.object(checkpoint, "_git", wraps=checkpoint._git) as calls:
+            self.assertTrue(checkpoint._landed_by_pull_request(path, CONFIG, marks))
+        self.assertTrue(any("controller" in call.args for call in calls.call_args_list))
+        self.assertFalse(any("a\x00b" in call.args for call in calls.call_args_list))
+
     def test_stop_worktree_head_of_a_merged_pr_landed_whatever_its_base_did_later(self):
         # controller changed the landed line afterwards, so no reversed patch applies, but the
         # merged pull request carried exactly this HEAD.
@@ -464,7 +553,8 @@ class CheckpointTests(unittest.TestCase):
         for base in ("../controller", "-controller", "", "controller..main", "controller//main"):
             result, calls = self.observe_worktrees(open_prs=[self.merged_row("2" * 40, base)])
             self.assertTrue(result["due"], base)
-            git_args = [" ".join(call) for call in calls if call[0] == "git"]
+            # Only git's own name check reads it (_valid_ref_name); no other git call does.
+            git_args = [" ".join(call) for call in calls if call[0] == "git" and "check-ref-format" not in call]
             self.assertFalse(base and any(base in args for args in git_args), base)
         for field, value in (("baseRefName", 7), ("headRefOid", None)):
             row = {"headRefName": "x", "state": "MERGED", field: value}
