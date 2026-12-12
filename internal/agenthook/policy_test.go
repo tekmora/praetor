@@ -100,8 +100,12 @@ func TestBuiltinRules(t *testing.T) {
 	exempt := 0
 	for index, rule := range rules[:len(builtinEvasion)] {
 		want := BuiltinRule{Source: builtinEvasion[index], Invariant: "HISS", ReadOnlyExempt: slices.Contains(readOnlyExemptRules, rule.Source)}
-		if rule.Source == privilegeCommandSource {
+		switch rule.Source {
+		case privilegeCommandSource:
 			want.RequiredAny = privilegeNames
+		case processKillCommandSource:
+			want.MessageKey = processKillMessageKey
+			want.RequiredAny = processKillNames
 		}
 		if !reflect.DeepEqual(rule, want) {
 			t.Errorf("rule %d: %+v", index, rule)
@@ -117,8 +121,8 @@ func TestBuiltinRules(t *testing.T) {
 		if strings.ContainsAny(rule.Source, "\"\n") || strings.HasSuffix(rule.Source, `\`) {
 			t.Errorf("rule %q cannot be written as a Python raw string", rule.Source)
 		}
-		if _, ok := builtinMessages[rule.Invariant]; !ok {
-			t.Errorf("rule %q has no message for %s", rule.Source, rule.Invariant)
+		if _, ok := builtinMessages[rule.RefusalKey()]; !ok {
+			t.Errorf("rule %q has no message for %s", rule.Source, rule.RefusalKey())
 		}
 	}
 	rules[0].Source = "changed"

@@ -3999,7 +3999,8 @@ class ScopeAndGuard(unittest.TestCase):
     def test_guard_privilege_prefilter_skips_regex_without_a_literal(self):
         """Guard prefilter avoids regex execution when privilege literals are absent."""
         guard = self.guard_module()
-        pattern = guard.BLOCKED_PATTERNS[-1]
+        # The privilege rule by its prefilter literals, not by position: other rules follow it.
+        pattern = next(rule for rule, names in guard.RULE_PREFILTERS.items() if "sudo" in names)
         with mock.patch.object(guard.re, "search", side_effect=AssertionError("regex ran")):
             self.assertFalse(guard.search(pattern, "x" * guard.MAX_SCAN_CHARS))
         for name in ("sudo", "doas", "pkexec", "run0", "su"):
@@ -4012,6 +4013,23 @@ class ScopeAndGuard(unittest.TestCase):
         with mock.patch.object(guard.re, "search", return_value=True) as search:
             self.assertTrue(guard.search("custom", "x"))
             search.assert_called_once_with("custom", "x")
+
+    def test_guard_process_kill_heredoc_boundaries(self):
+        """Guard skips literal heredoc bodies for process-kill while refusing executable spans."""
+        cases = {
+            "quoted_heredoc": ("cat > run.sh <<'EOF'\npkill -f worker\nEOF", True),
+            "backslash_heredoc": ("cat > run.sh <<\\EOF\npkill -f worker\nEOF", True),
+            "unquoted_subst": ("cat > run.sh <<EOF\n$(pkill -f x)\nEOF", False),
+            "after_delimiter": ("cat > run.sh <<'EOF'\nsafe\nEOF\npkill -f worker", False),
+        }
+        want = b"full-command-line search risks matching calling shell"
+        for name, (command, allowed) in cases.items():
+            with self.subTest(name=name):
+                result, _ = self.guard_command(command)
+                self.assertEqual(result.returncode == 0, allowed, result.stderr)
+                if not allowed:
+                    self.assertIn(want, result.stderr)
+                    self.assertIn(b"kill PID", result.stderr)
 
     def test_guard_search_answers_like_re_search(self):
         """search() answers re.search for every rule, the option-run rule walked once (#1283)."""

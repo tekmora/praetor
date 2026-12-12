@@ -850,7 +850,24 @@ text. A command is denied when it
   `curl`/`wget` against an `api.github.com/.../pulls/<n>/merge` URL. Agent sessions act with
   the operator's forge login, which may carry a ruleset bypass; these forms would merge past
   red required checks. A plain `gh pr merge` (`--squash`, `--auto`, `--delete-branch`), reading
-  a pull request through `gh api .../pulls/<n>`, `gh pr view` and `gh pr checks` stay allowed.
+  a pull request through `gh api .../pulls/<n>`, `gh pr view` and `gh pr checks` stay allowed;
+- kills processes by command-line or regular-expression pattern: `pkill` with `-f`, `--full`
+  (including unambiguous prefixes) or `-f` inside a short flag cluster (`-9f`, `-fx`),
+  `pgrep` with `-f` / `--full` piped to `kill` or `xargs kill` or inside a `$(...)` or
+  backtick argument of `kill`, or `killall` with `-r` / `--regexp` (including unambiguous
+  prefixes). The policy refuses these command shapes by syntax without checking whether the
+  pattern selects the calling shell: a shell tool passes the proposed command string in the
+  calling shell's `argv`, so a full-command-line search (`pkill -f`, `pgrep -f` into `kill`)
+  can match and kill the calling shell itself, whereas `killall -r` matches process names by
+  regular expression rather than `argv` and can kill unintended processes; record `$!` at
+  launch or inspect with `pgrep -af` and pass a literal PID to `kill`. Read-only `pgrep -af`
+  alone, exact-name `pkill` without `-f`, exact-name `killall` without `-r`, `kill <pid>`,
+  `kill %1`, `kill "$pid"`, mentions inside quoted data, and literal (quoted-delimiter)
+  here-document bodies stay allowed, while commands after the closing delimiter and
+  substitutions inside unquoted here-document bodies are still checked
+  (`TestPolicyProcessKillRules`, `TestRunProcessKillGoldensPerDialect`,
+  `TestRunAgyProcessKillGoldens` and the `process-kill-` fixtures in
+  `internal/agenthook/testdata/pre-tool/cases.json`).
 
 Before any rule runs, a backslash at the end of a line joins it with the next one (`\` before
 LF or CRLF becomes one space), the way the shell reads it, so a command split over lines is
@@ -869,7 +886,7 @@ prompt and post-tool registrations in `registrationTable`
 (`internal/agenthook/registrations.go`): the engine renders no OpenCode
 before-tool guard, so this refusal is **not enforced for OpenCode**.
 
-The text screen still scans literal here-document bodies. A quoted here-document
+The privilege text rule still scans literal here-document bodies. A quoted here-document
 containing `$(sudo true)` is therefore refused even though the shell would print
 that body without executing a substitution. Ordinary argument and quoted-string
 mentions above are covered by the replay fixtures; complete shell interpretation
@@ -968,8 +985,9 @@ interceptor (`internal/agenthook/testdata/pre-tool/cases.json`).
 ### Where the rules live
 
 The sources live in `internal/agenthook/policy.go` (`builtinEvasion`, `builtinDevRoot`).
-The privilege rule's generator, `internal/agenthook/policy_privilege.go`, shares launcher
-option arities with admission and skips quoted data while retaining substitutions.
+The privilege and process-pattern kill generators, `internal/agenthook/policy_privilege.go`
+and `internal/agenthook/policy_pkill.go`, share launcher option arities with admission and
+skip quoted data while retaining executable substitutions.
 `.config/agent/hooks/block_evasion.py` carries the evasion list, the dev-root rule and the
 read-only exemption byte for byte (`TestPythonGuardCarriesTheBuiltinEvasionList`,
 `TestPythonGuardCarriesTheBuiltinDevRootRule`,
