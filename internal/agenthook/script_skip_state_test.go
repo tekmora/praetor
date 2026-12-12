@@ -110,6 +110,25 @@ func TestScriptSkip_VariableStates(t *testing.T) {
 	})
 }
 
+// An explicit unset takes the default, including in a sourced file. An untouched HOME
+// keeps the process home, and a later assignment supplies the new path.
+func TestScriptSkip_HomeVariableStates(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	writeScriptFiles(t, home, map[string]string{"env.sh": exportSkip})
+	runScriptCases(t, []scriptCase{
+		{name: "unset HOME takes the default", command: "bash run.sh", deny: true, reason: "bad.sh sets SKIP=ruff",
+			files: map[string]string{"run.sh": "unset HOME\nsource ./helper.sh\n", "bad.sh": exportSkip,
+				"helper.sh": "source \"${HOME:-./bad.sh}\"\ngit commit -m x\n"}},
+		{name: "untouched HOME uses the process home", command: "bash run.sh", deny: true, reason: "env.sh sets SKIP=ruff",
+			files: map[string]string{"run.sh": "source \"${HOME:-.}/env.sh\"\ngit commit -m x\n", "env.sh": cleanEnv}},
+		{name: "assignment after unset supplies HOME", command: "bash run.sh", deny: true, reason: "env.sh sets SKIP=ruff",
+			files: map[string]string{"run.sh": "unset HOME\nHOME=./local\nsource \"${HOME:-.}/env.sh\"\ngit commit -m x\n",
+				"local/env.sh": exportSkip, "env.sh": cleanEnv}},
+	})
+}
+
 // Positive and negative: a sourced file runs in its sourcing script's shell: set -a there
 // exports the file's assignment, an export or a hook there reaches the file's skip value, and
 // the sourcing script's skip value meets an export or a hook in the file. Data variables that
@@ -174,6 +193,8 @@ func TestScriptSkip_NoExecutionAndLargeBinaries(t *testing.T) {
 		{name: "-xn checks only", command: "bash -xn hook.sh", files: hook},
 		{name: "-o noexec checks only", command: "bash -o noexec hook.sh", files: hook},
 		{name: "+o noexec executes", command: "bash -o noexec +o noexec hook.sh", deny: true, files: hook},
+		{name: "clustered +o noexec executes", command: "bash -n +Oo extglob noexec hook.sh", deny: true, files: hook},
+		{name: "trailing -n checks only", command: "bash -n +Oo extglob noexec -n hook.sh", files: hook},
 		{name: "+x executes", command: "bash +x hook.sh", deny: true, files: hook},
 		{name: "-nO extglob +n executes", command: "bash -nO extglob +n hook.sh", deny: true, files: hook},
 		{name: "-nO extglob checks only", command: "bash -nO extglob hook.sh", files: hook},
@@ -216,9 +237,17 @@ func TestScriptSkip_PythonWholeValuesAndRepositories(t *testing.T) {
 		{name: "whole value then statement", files: map[string]string{"run.py": "import os\nos.environ['SKIP'] = ''; x = 1\n"}},
 		{name: "whole entry", files: map[string]string{"run.py": "env = {\n    \"SKIP\": \"\",\n    \"LEFTHOOK\": \"1\"\n}\n"}},
 		{name: "def parameter cwd", deny: true, files: map[string]string{"run.py": "import subprocess\ndef report(cwd=None):\n    pass\n" + gitSkip}},
+		{name: "lambda parameter cwd", deny: true, files: map[string]string{"run.py": "import subprocess\nf = (lambda cwd=None: None)\n" + gitSkip}},
+		{name: "nested lambda parameter cwd", deny: true, files: map[string]string{
+			"run.py": "import subprocess\nf = (lambda callback=lambda: None, cwd=None: None)\n" + gitSkip}},
 		{name: "bare cwd name", deny: true, files: map[string]string{"run.py": "import subprocess\ndef report(cwd):\n    print(cwd)\n" + gitSkip}},
 		{name: "cwd keyword", files: map[string]string{"run.py": "import subprocess\nsubprocess.run(['git', 'commit', '" + noVerify + "'], cwd=tmp)\n"}},
-		{name: "parameter default", files: map[string]string{"run.py": "def render(SKIP='fast'):\n    return SKIP\n"}},
+		{name: "parameter default", files: map[string]string{"run.py": "def render(SKIP='ruff'):\n    return SKIP\n"}},
+		{name: "lambda parameter default", files: map[string]string{"run.py": "f = (lambda SKIP='ruff': SKIP)\n"}},
+		{name: "environment update in parameter default", deny: true, reason: "SKIP='ruff'", files: map[string]string{
+			"run.py": "import os\ndef render(value=os.environ.update(SKIP='ruff')):\n    pass\n"}},
+		{name: "clean environment update in parameter default", files: map[string]string{
+			"run.py": "import os\ndef render(value=os.environ.update(SKIP='')):\n    pass\n"}},
 	}
 	for i := range cases {
 		cases[i].command = "python3 run.py"

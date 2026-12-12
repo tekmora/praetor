@@ -75,7 +75,7 @@ var gitSkipRuleSources = []string{noVerifyRule, shortSkipFlagRule, hooksPathRule
 var (
 	shellScriptPrograms = map[string]bool{"sh": true, "bash": true, "dash": true, "ash": true, "zsh": true, "ksh": true, "mksh": true}
 	// shellValueFlags and pythonValueFlags are the interpreter options whose value is the next word.
-	shellValueFlags  = map[string]bool{"-o": true, "+o": true, "-O": true, "+O": true, "--rcfile": true, "--init-file": true}
+	shellValueFlags  = map[string]bool{"--rcfile": true, "--init-file": true}
 	pythonValueFlags = map[string]bool{"-W": true, "-X": true}
 	pythonProgram    = regexp.MustCompile(`^python[0-9.]*$`)
 	hookPrograms     = map[string]bool{"git": true, "pre-commit": true, "lefthook": true}
@@ -259,16 +259,15 @@ var (
 // comes: -n and -o noexec turn it on, +n and +o noexec off, the last one counting. Every word
 // is read (the command bounds them).
 func interpreterOperand(args []string, syntax optionSyntax) string {
-	off := false
+	noexec := false
 	for i := 0; i < len(args) && i < maxScriptBytes; i++ {
-		operand, last, done := interpreterWord(args, i, syntax)
+		operand, last, done := interpreterWord(args, i, syntax, &noexec)
 		if done {
-			if off {
+			if noexec {
 				return ""
 			}
 			return operand
 		}
-		off = noexecAfter(off, args, i, syntax.noexec)
 		i = last
 	}
 	return ""
@@ -276,44 +275,44 @@ func interpreterOperand(args []string, syntax optionSyntax) string {
 
 // clusterWord reads one option cluster (-xe, -nO, +n): a stop letter of a - cluster runs no
 // file; a next-word letter takes the next word, each one its own; a rest-or-next letter takes
-// the rest of the cluster, or the next word when it ends the cluster.
-func clusterWord(args []string, i int, syntax optionSyntax) (string, int, bool) {
+// the rest of the cluster, or the next word when it ends the cluster. Each noexec option
+// sets the execution state as it is consumed.
+func clusterWord(args []string, i int, syntax optionSyntax, noexec *bool) (string, int, bool) {
 	arg, last := args[i], i
 	for j := 1; j < len(arg) && j < maxScriptBytes; j++ {
 		switch letter := arg[j]; {
-		case arg[0] == '-' && strings.IndexByte(syntax.stops, letter) >= 0 && !strings.Contains(arg, "="):
+		case clusterStops(arg, letter, syntax.stops):
 			return "", last, true
 		case strings.IndexByte(syntax.nextWord, letter) >= 0:
 			last++
+			if namedNoexec(args, last, letter) {
+				*noexec = arg[0] == '-'
+			}
 		case strings.IndexByte(syntax.restOrNext, letter) >= 0:
 			if j == len(arg)-1 {
 				last++
 			}
 			return "", last, false
+		case syntax.noexec != 0 && letter == syntax.noexec:
+			*noexec = arg[0] == '-'
 		}
 	}
 	return "", last, false
 }
 
-// noexecAfter is the no-execution state after the interpreter option cluster at i: its
-// no-execution letter, or an o letter whose value is noexec, set by the cluster's sign.
-func noexecAfter(off bool, args []string, i int, noexec byte) bool {
-	arg := args[i]
-	if noexec == 0 || len(arg) < 2 || arg[0] != '-' && arg[0] != '+' || arg[1] == '-' {
-		return off
-	}
-	if strings.IndexByte(arg[1:], noexec) >= 0 {
-		off = arg[0] == '-'
-	}
-	if strings.IndexByte(arg[1:], 'o') >= 0 && i+1 < len(args) && args[i+1] == "noexec" {
-		off = arg[0] == '-'
-	}
-	return off
+// clusterStops reports whether letter in a - cluster runs no file (a stop letter), unless the word carries a value.
+func clusterStops(arg string, letter byte, stops string) bool {
+	return arg[0] == '-' && strings.IndexByte(stops, letter) >= 0 && !strings.Contains(arg, "=")
+}
+
+// namedNoexec matches the o letter and the word it consumes. O reads a shopt name.
+func namedNoexec(args []string, at int, letter byte) bool {
+	return letter == 'o' && at < len(args) && args[at] == "noexec"
 }
 
 // interpreterWord reads the interpreter word at i: done with the operand ("" for none), or
 // the index of the last word an option consumed.
-func interpreterWord(args []string, i int, syntax optionSyntax) (string, int, bool) {
+func interpreterWord(args []string, i int, syntax optionSyntax, noexec *bool) (string, int, bool) {
 	arg := args[i]
 	switch {
 	case arg == "--":
@@ -329,7 +328,7 @@ func interpreterWord(args []string, i int, syntax optionSyntax) (string, int, bo
 		return "", i, false
 	case strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "+"):
 		// A + cluster turns settings off: +c and +s run no inline code or standard input.
-		return clusterWord(args, i, syntax)
+		return clusterWord(args, i, syntax, noexec)
 	}
 	return arg, i, true
 }
