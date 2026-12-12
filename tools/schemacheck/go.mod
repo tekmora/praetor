@@ -2,7 +2,7 @@ module github.com/cordanaLLM/praetor/tools/schemacheck
 
 go 1.27
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
 	github.com/cordanaLLM/praetor v0.0.0
