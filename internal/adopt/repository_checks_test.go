@@ -159,8 +159,8 @@ func TestEditorSelectionUsesIndexedOwnership(t *testing.T) {
 func TestEditorSelectionNestedRootAndUnreadableIndex(t *testing.T) {
 	root := t.TempDir()
 	initTestGit(t, root)
-	nested := filepath.Join(root, "nested")
-	if err := os.Mkdir(nested, 0o700); err != nil {
+	nested, err := os.MkdirTemp(root, "nested-")
+	if err != nil {
 		t.Fatal(err)
 	}
 	const name = "CLAUDE.md"
