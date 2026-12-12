@@ -114,27 +114,31 @@ def _git(root, *args, **kwargs):
     return _run(["git", *args], root, **kwargs)
 
 
-def _valid_ref_name(name):
-    """Whether git accepts name as a branch name: git check-ref-format --branch decides, not a
-    pattern written here (order engine-checkpoint-ref-name-git-20261210: REF_NAME accepted
-    main., a.lock, a.lock/b, rel/.x, main/ and a/./b, and refused 1.0+build). --branch also
-    refuses a leading "-" (refs/heads/-x passes the plain check and would reach later git calls
-    as an option); it expands @{-N}, so the name counts only when git prints it back unchanged.
-    A name over 200 characters, a non-string or a check that fails to run is not valid.
+def _valid_ref_name(name, *, remote=False):
+    """Check a literal branch name or the namespace of a remote-tracking ref.
+
+    A leading dash could reach later Git calls as an option. A NUL cannot be
+    passed as an argument. Branch shorthand must round-trip without expansion.
     """
-    if not isinstance(name, str) or not 1 <= len(name) <= 200:
+    if (
+        not isinstance(name, str)
+        or not 1 <= len(name) <= 200
+        or name.startswith("-")
+        or "\x00" in name
+    ):
         return False
-    try:
-        out = _git(
-            Path(__file__).resolve().parent,
-            "check-ref-format",
-            "--branch",
-            name,
-            timeout=REF_CHECK_TIMEOUT,
-        )
-    except CheckpointError:
-        return False
-    return out.decode("utf-8", "replace").strip() == name
+    # Git's refusal status (1 for a ref, 128 for --branch) is an allowed exit with no output;
+    # a launch failure or timeout still raises the bounded CheckpointError.
+    expected = f"refs/remotes/{name}/x" if remote else name
+    args = ("--normalize", expected) if remote else ("--branch", name)
+    out = _git(
+        Path(__file__).resolve().parent,
+        "check-ref-format",
+        *args,
+        allowed=(0, 1 if remote else 128),
+        timeout=REF_CHECK_TIMEOUT,
+    )
+    return out.decode("utf-8", "replace").removesuffix("\n") == expected
 
 
 # Descriptor-relative opens are how the policy path is confined: each component is opened
@@ -320,7 +324,7 @@ def _validate_config(value, pairs):
 
 
 def _validate_thresholds_and_refs(value):
-    """Validate checkpoint thresholds, and remote and base names git accepts (_valid_ref_name)."""
+    """Validate checkpoint thresholds and check remote and base names in Git."""
     if (
         type(value["commit_after_minutes"]) is not int
         or not 1 <= value["commit_after_minutes"] <= 1440
@@ -328,11 +332,9 @@ def _validate_thresholds_and_refs(value):
         or not 1 <= value["commit_after_files"] <= 1000
     ):
         raise CheckpointError("checkpoint thresholds are outside their bounds")
-    if any(
-        not isinstance(value[name], str) or not _valid_ref_name(value[name])
-        for name in ("remote", "base")
-    ):
-        raise CheckpointError("checkpoint remote and base must be nonempty strings")
+    for field in ("remote", "base"):
+        if not _valid_ref_name(value[field], remote=field == "remote"):
+            raise CheckpointError(f"checkpoint {field} is not a valid Git name")
 
 
 def _validate_repository(repo, prefixes):
@@ -884,7 +886,8 @@ def _landed_by_pull_request(path, cfg, marks):
 
     Pull requests land on more bases than the configured one (an operations repository lands on
     its role branch), and that base may since have changed the same lines, so no reversed patch
-    applies. A base name git check-ref-format refuses never reaches git. Fails closed like _landed.
+    applies. Only a base that passes Git's name check reaches the remote-ref
+    lookup and patch check. A process failure leaves the worktree unfinished.
     """
     merged = [mark[1:] for mark in marks if isinstance(mark, tuple)]
     if not merged:
