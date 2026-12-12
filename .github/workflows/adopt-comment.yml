@@ -94,7 +94,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # The head's go.mod toolchain directive names the Go release, as in the adopt job above.
+      # Use the head's preferred toolchain when specified, otherwise its required Go release.
       # The action runs its own setup-go with check-latest, which resolves a range through the
       # lagging setup-go manifest; an exact release missing there is downloaded from go.dev.
       # This job keeps no Go cache, so it reads the release from go.mod instead of running a
@@ -105,11 +105,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          release="$(sed -n 's/^toolchain go\([0-9][0-9a-z.]*\)$/\1/p' go.mod)"
-          if [ -z "$release" ]; then
-            echo "adopt: go.mod at the pull request head names no toolchain directive" >&2
-            exit 1
-          fi
+          # Parse with the runner's Go without switching to the toolchain named by the head.
+          release="$(GOTOOLCHAIN=local GOWORK=off go mod edit -json go.mod | jq -er '
+            def release: test("\\A1\\.(0|[1-9][0-9]*)(?:(?:\\.|rc|beta)(?:0|[1-9][0-9]*))?\\z");
+            if .Go != null and (.Go | release | not) then error("invalid go directive")
+            elif (.Toolchain // "default") == "default" then .Go // error("no go directive")
+            else .Toolchain | ltrimstr("go") | if release then . else error("invalid toolchain directive") end
+            end
+          ')"
           echo "go-version=$release" >> "$GITHUB_OUTPUT"
 
       # cache: "false" keeps setup-go from saving what this job built into the default
