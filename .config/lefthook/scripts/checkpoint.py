@@ -1143,7 +1143,7 @@ def _unfinished_worktree_records(root, cfg):
 
 
 def _unverified_pull_request_action(branches, cause):
-    """Name sorted, unique heads within the 128-head and 32 KiB action caps."""
+    """Name sorted, unique heads within the 128-head and 2 KiB action caps."""
     count = len(branches)
     prefix = (
         f"{PULL_REQUEST_ACTION_PREFIX}{cause}): {count} pushed branch(es) unverified: "
