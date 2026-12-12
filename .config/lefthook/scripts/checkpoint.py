@@ -35,6 +35,7 @@ WORKTREE_COMMAND_TIMEOUT = 1
 LANDED_CHECK_TIMEOUT = 5
 # Seconds for git check-ref-format, the judge of a remote or base name.
 REF_CHECK_TIMEOUT = 5
+MAX_REF_DIAGNOSTIC_BYTES = 512
 PULL_REQUEST_TIMEOUT = 2
 # gh 2.100.0 requests the first 100 contexts for pr list; equality is incomplete.
 MAX_CHECKS = 100
@@ -79,8 +80,8 @@ class CheckpointError(Exception):
     """A bounded, actionable planner failure."""
 
 
-def _run(argv, root, *, allowed=(0,), network=False, timeout=None, index=None):
-    """Run a bounded command with repository selection isolated from the caller."""
+def _command_env(index, ref_check):
+    """Isolate repository selection and use untranslated Git diagnostics for ref checks."""
     env = dict(os.environ)
     for key in (
         "GIT_DIR",
@@ -96,6 +97,22 @@ def _run(argv, root, *, allowed=(0,), network=False, timeout=None, index=None):
     )
     if index is not None:
         env["GIT_INDEX_FILE"] = str(index)
+    if ref_check:
+        env["LC_ALL"] = "C"  # Match Git's untranslated branch refusal diagnostic.
+    return env
+
+
+def _run(
+    argv,
+    root,
+    *,
+    allowed=(0,),
+    network=False,
+    timeout=None,
+    index=None,
+    ref_check=False,
+):
+    """Run a bounded command, retaining exit status and stderr for ref checks."""
     try:
         return run_bounded(
             argv,
@@ -103,10 +120,12 @@ def _run(argv, root, *, allowed=(0,), network=False, timeout=None, index=None):
             timeout=timeout if timeout is not None else (15 if network else TIMEOUT),
             max_output=MAX_OUTPUT,
             allowed=allowed,
-            env=env,
+            env=_command_env(index, ref_check),
+            capture_result=ref_check,
         )
     except HookError as error:
-        raise CheckpointError(str(error)) from error
+        prefix = "Git name check failed: " if ref_check else ""
+        raise CheckpointError(prefix + str(error)) from error
 
 
 def _git(root, *args, **kwargs):
@@ -127,18 +146,36 @@ def _valid_ref_name(name, *, remote=False):
         or "\x00" in name
     ):
         return False
-    # Git's refusal status (1 for a ref, 128 for --branch) is an allowed exit with no output;
-    # a launch failure or timeout still raises the bounded CheckpointError.
     expected = f"refs/remotes/{name}/x" if remote else name
     args = ("--normalize", expected) if remote else ("--branch", name)
-    out = _git(
+    result = _git(
         Path(__file__).resolve().parent,
         "check-ref-format",
         *args,
-        allowed=(0, 1 if remote else 128),
         timeout=REF_CHECK_TIMEOUT,
+        ref_check=True,
     )
-    return out.decode("utf-8", "replace").removesuffix("\n") == expected
+    expected_bytes = os.fsencode(expected)
+    if result.returncode == 0:
+        return result.stdout.removesuffix(b"\n") == expected_bytes
+    if _ref_check_refused(result, expected_bytes, remote):
+        return False
+    diagnostic = result.stderr.partition(b"\n")[0][:MAX_REF_DIAGNOSTIC_BYTES]
+    detail = diagnostic.decode("utf-8", "replace")
+    raise CheckpointError(
+        f"Git name check failed: git check-ref-format exited {result.returncode}"
+        + (f": {detail}" if detail else "")
+    )
+
+
+def _ref_check_refused(result, expected, remote):
+    """Recognize Git's silent ref refusal and its explicit branch refusal."""
+    if result.stdout:
+        return False
+    if remote:
+        return result.returncode == 1 and not result.stderr
+    refusal = b"fatal: '%s' is not a valid branch name\n" % expected
+    return result.returncode == 128 and result.stderr == refusal
 
 
 # Descriptor-relative opens are how the policy path is confined: each component is opened
