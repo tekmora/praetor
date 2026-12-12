@@ -50,9 +50,12 @@ func localProcessIdentity(ctx context.Context, pid int) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	tick, err := util.ProcStartTick(localProcRoot, pid)
+	tick, state, err := util.ProcStartTickAndState(localProcRoot, pid)
 	if err != nil {
 		return "", err
+	}
+	if state == "Z" || state == "X" || state == "x" {
+		return "", syscall.ESRCH
 	}
 	return fmt.Sprintf("%d %d", pid, tick), ctx.Err()
 }
@@ -114,7 +117,7 @@ func localOwnerHasLease(ctx context.Context, owner int, identity string) (bool, 
 
 // findLocalOwner matches the ancestor's PID and process start tick to a live lease.
 func findLocalOwner(ctx context.Context, root *os.Root, prefix, identity string) (bool, error) {
-	names, err := peerExecutorLeaseNames(localExecutor, "", root)
+	names, err := peerExecutorLeaseNames(ctx, localExecutor, "", root)
 	if err != nil {
 		return false, err
 	}

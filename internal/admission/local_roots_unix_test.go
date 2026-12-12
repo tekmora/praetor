@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -20,6 +21,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/cordanaLLM/praetor/internal/sentinel"
 )
 
 // localRootsFixture returns a context whose temporary and run-user roots are fixture directories; with withRunUser
@@ -112,10 +115,33 @@ func TestLocalLeaseDirs_SkipsForeignTempRoot(t *testing.T) {
 	if err != nil || !slices.Equal(dirs, []string{localLeaseDirUnder(runBase)}) {
 		t.Fatalf("foreign temporary root: got (%q, %v), want the run-user root only", dirs, err)
 	}
+	if runtime.GOOS == "linux" {
+		assertWaitLocalSkipsForeignTempQueue(t, ctx, tmpBase)
+	}
 	ctx, tmpBase, _ = localRootsFixture(t, false)
 	foreignOwner(t, tmpBase)
 	if _, err := localLeaseDirs(ctx); !errors.Is(err, errForeignLeaseRoot) || !strings.Contains(err.Error(), "no private lease root") {
 		t.Fatalf("foreign root and no run-user directory: got %v, want a named refusal", err)
+	}
+}
+
+// assertWaitLocalSkipsForeignTempQueue checks outer admission through the protected runtime root.
+func assertWaitLocalSkipsForeignTempQueue(t *testing.T, ctx context.Context, tmpBase string) {
+	t.Helper()
+	dir := filepath.Join(filepath.Dir(tmpBase), fmt.Sprintf("praetor-admit-queue-%d", os.Getuid()))
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- private fixture requires owner search access
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	foreignOwner(t, dir)
+	w := Waiter{MaxWait: time.Second, Poll: time.Millisecond, Log: io.Discard, Sleep: SleepContext,
+		Read: func() (sentinel.HostStats, error) { return host(20, 50, 0), nil }}
+	v, drop, err := w.WaitLocal(ctx, "runtime recovery", 3)
+	if err != nil || !v.Admit || drop == nil {
+		t.Fatalf("outer admission with foreign temporary roots: verdict %+v, lease %t, error %v", v, drop != nil, err)
+	}
+	if err := drop(); err != nil {
+		t.Fatal(err)
 	}
 }
 

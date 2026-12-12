@@ -442,6 +442,56 @@ func TestReadOriginRemote_Positive_HostAndPath(t *testing.T) {
 	}
 }
 
+// TestReadCheckoutOriginRemote_3D covers a direct origin, an inherited origin, and duplicate local values.
+func TestReadCheckoutOriginRemote_3D(t *testing.T) {
+	requireGit(t)
+	const first = "https://example.test/acme/first.git"
+	const last = "https://example.test/acme/last.git"
+	want := GitRemote{Host: "example.test", Path: "acme/last", Owner: "acme", Repo: "last"}
+	for _, tc := range []struct {
+		name    string
+		config  string
+		want    GitRemote
+		wantErr error
+	}{
+		{"direct origin", "[remote \"origin\"]\n\turl = " + last + "\n", want, nil},
+		{"include only", "[include]\n\tpath = origin.inc\n", GitRemote{}, ErrRepoIdentityUnresolved},
+		{"multiple local URLs", "[remote \"origin\"]\n\turl = " + first + "\n\turl = " + last + "\n", want, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := checkoutOriginFixture(t, tc.config)
+			got, err := ReadCheckoutOriginRemote(t.Context(), repo)
+			if got != tc.want || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("ReadCheckoutOriginRemote = %+v, %v, want %+v, %v", got, err, tc.want, tc.wantErr)
+			}
+		})
+	}
+}
+
+// checkoutOriginFixture creates a checkout with a synthetic local config and an available include.
+func checkoutOriginFixture(t *testing.T, config string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	ctx, err := WithGitProbeEnvironment(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := t.TempDir()
+	if _, err := RunGit(ctx, repo, "init", "--quiet", "--template="); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []struct{ name, content string }{
+		{"config", config},
+		{"origin.inc", "[remote \"origin\"]\n\turl = https://example.test/acme/included.git\n"},
+	} {
+		if err := os.WriteFile(filepath.Join(repo, ".git", file.name), []byte(file.content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return repo
+}
+
 func TestReadGitRemote_Positive(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
