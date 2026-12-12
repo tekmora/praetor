@@ -1,0 +1,2 @@
+type: fixed
+title: 'Admission tests: the no-cores refusal no longer races the wait deadline under load'
