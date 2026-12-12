@@ -170,7 +170,7 @@
 		/>
 	</div>
 	{#if data.signinRequired}
-		<p class="signin" role="alert" aria-label="Sign-in required">
+		<p class="signin alert-surface" role="alert" aria-label="Sign-in required">
 			Signed out: <a href={location.href.split('#')[0]} data-sveltekit-reload>sign in again</a
 			>
 		</p>
@@ -318,15 +318,6 @@
 
 	.search {
 		margin-block: var(--space-2);
-	}
-
-	.signin {
-		border: 1px solid var(--color-destructive);
-		border-inline-start-width: 4px;
-		border-radius: var(--radius-card);
-		padding: var(--space-3) var(--space-4);
-		margin-block: var(--space-3);
-		background: var(--color-card);
 	}
 
 	.search :global(input) {

@@ -12,7 +12,7 @@ which stays on screen below it) or, when all is well, when the producer generate
 </script>
 
 {#if slot.error}
-	<div class="error" role="alert" data-testid="file-error">
+	<div class="alert-surface" role="alert" data-testid="file-error">
 		<p class="title">Could not update {slot.name}.json</p>
 		<p class="message">{slot.error.message}</p>
 		<p class="last">
@@ -33,15 +33,6 @@ which stays on screen below it) or, when all is well, when the producer generate
 {/if}
 
 <style>
-	.error {
-		border: 1px solid var(--color-destructive);
-		border-inline-start-width: 4px;
-		border-radius: var(--radius-card);
-		padding: var(--space-3) var(--space-4);
-		margin-block: var(--space-3);
-		background: var(--color-card);
-	}
-
 	.title {
 		margin: 0;
 		font-weight: 600;
