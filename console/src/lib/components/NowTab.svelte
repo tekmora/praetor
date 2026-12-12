@@ -10,10 +10,15 @@ Operator cards, filtered and grouped by state or place, in the order the produce
 	import CardItem from './CardItem.svelte';
 	import FileStatus from './FileStatus.svelte';
 	import Select from './Select.svelte';
+	import type { RunnerSession } from '#lib/view/runner-session.svelte.ts';
 	import RunnerActions from './RunnerActions.svelte';
 	import Skeleton from './Skeleton.svelte';
 
-	let { slot, view }: { slot: FileSlot<'cards'>; view: ViewState } = $props();
+	let {
+		slot,
+		view,
+		runnerSession
+	}: { slot: FileSlot<'cards'>; view: ViewState; runnerSession: RunnerSession } = $props();
 
 	const any = { value: '', label: 'Any' };
 	const stateOptions = [any, ...CARD_STATES.map((s) => ({ value: s, label: s }))];
@@ -53,7 +58,7 @@ Operator cards, filtered and grouped by state or place, in the order the produce
 	/>
 </div>
 
-<RunnerActions />
+<RunnerActions session={runnerSession} />
 
 <FileStatus {slot} />
 

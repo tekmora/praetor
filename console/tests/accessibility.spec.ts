@@ -224,6 +224,10 @@ test('Now previews a registered action and reads back its result before offering
 	await page.getByRole('button', { name: 'Preview Check service' }).click();
 	await expect(page.getByText(id)).toBeVisible();
 	await expect(page.getByRole('button', { name: /^Apply / })).toHaveCount(0);
+	await page.locator('#tab-fleet').click();
+	await expect(page.getByRole('button', { name: 'Refresh request' })).toHaveCount(0);
+	await page.locator('#tab-now').click();
+	await expect(page.getByText(id)).toBeVisible();
 	await page.getByRole('button', { name: 'Refresh request' }).click();
 	await expect(page.getByText('service healthy')).toBeVisible();
 	await expect(

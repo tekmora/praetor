@@ -9,6 +9,7 @@ import { FileSlot } from './data/store.svelte.ts';
 import type { CardsFile } from './data/types.ts';
 import { safeStorage } from './view/storage.ts';
 import { ViewState } from './view/state.svelte.ts';
+import { RunnerSession } from './view/runner-session.svelte.ts';
 
 function toggleOf(container: HTMLElement, id: string): HTMLButtonElement {
 	const button = container.querySelector<HTMLButtonElement>(
@@ -39,7 +40,7 @@ test('expanded cards, filters and the tab survive a live data update', async () 
 	await slot.refresh({ fetchImpl });
 	const view = new ViewState({ storage: safeStorage(() => null) });
 	view.restore(new URLSearchParams('tab=now&where=anywhere'));
-	const { container } = render(NowTab, { slot, view });
+	const { container } = render(NowTab, { slot, view, runnerSession: new RunnerSession() });
 
 	const toggle = toggleOf(container, 'C1');
 	await fireEvent.click(toggle);
@@ -66,7 +67,7 @@ test('a failed update keeps the cards on screen with an inline error', async () 
 	const slot = new FileSlot('cards');
 	await slot.refresh({ fetchImpl });
 	const view = new ViewState({ storage: safeStorage(() => null) });
-	const { container } = render(NowTab, { slot, view });
+	const { container } = render(NowTab, { slot, view, runnerSession: new RunnerSession() });
 	await slot.refresh({ fetchImpl });
 	flushSync();
 	expect(screen.getByRole('alert').textContent).toContain('cards.json answered HTTP 500');
@@ -77,6 +78,6 @@ test('a failed update keeps the cards on screen with an inline error', async () 
 test('before the first answer a skeleton shows, never an empty list', () => {
 	const slot = new FileSlot('cards');
 	const view = new ViewState({ storage: safeStorage(() => null) });
-	render(NowTab, { slot, view });
+	render(NowTab, { slot, view, runnerSession: new RunnerSession() });
 	expect(screen.getByTestId('skeleton')).toBeTruthy();
 });
