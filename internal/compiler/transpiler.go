@@ -56,6 +56,17 @@ func (t *Transpiler) targetWriter() func(ctx context.Context, root, rel string, 
 	return writeConfinedText
 }
 
+func (t *Transpiler) guardedCompileWriter() *Transpiler {
+	if t == nil {
+		t = NewTranspiler()
+	}
+	clone := *t
+	if clone.writeTarget == nil {
+		clone.writeTarget = writeCompiledTarget
+	}
+	return &clone
+}
+
 func (t *Transpiler) targetReader() func(ctx context.Context, root, rel string) ([]byte, error) {
 	if t != nil && t.readTarget != nil {
 		return t.readTarget

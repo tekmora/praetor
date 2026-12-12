@@ -1,0 +1,4 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+type: fixed
+title: The editor-selection audit accepts authored context files for unselected clients, and compilation preserves authored files when their clients are selected.

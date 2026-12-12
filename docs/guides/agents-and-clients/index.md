@@ -36,18 +36,9 @@ repository policy from the client-specific adapters the other pages configure.
 
 ## Keep tracked context within the selected clients
 
-The `agent_clients` list in `.standards.yaml` selects the context projections to generate
-and verify. The `editor-selection` gate in `praetorctl audit` refuses a Git-tracked context
-file belonging to an unselected client. Delete the tracked file, or add that client to
-`agent_clients`. An untracked local copy passes. Omitting `agent_clients` selects every
-supported client; an explicit empty list selects none. A client's size cap (for example
-`.windsurfrules` at 12000 characters) applies only to a selected client; see
-[editor capabilities](../editor-capabilities.md#selecting-agent-clients).
+The `agent_clients` list in `.standards.yaml` selects which client files Praetor generates and verifies. To maintain a client file yourself, exclude its client from the list and commit the authored file. The editor-selection audit checks the indexed file for Praetor’s generated notice. If a generated file belongs to an excluded client, remove it from Git or select that client again. An explicit empty list selects no clients. Omitting the list selects every supported client.
 
-Adoption reports each tracked excluded context file as an action requiring deletion and
-leaves the file available for review. The authoritative paths come from
-`internal/agentcontext/render.go` (`VendorTargets`); the gate and adoption share
-`internal/agentcontext/selection.go`. `TestRepositoryChecksEditorSelection` and
-`TestExcludedContextAdoptionAction` in `internal/adopt/` exercise these cases.
+Ordinary compilation preserves an authored file at a selected output path and reports a conflict. Explicit adoption can fold that file into the canonical instructions before generating its projection. Adoption reports a stale indexed projection for an excluded client as an action requiring review. A client’s size cap applies to selected projections. See [editor capabilities](../editor-capabilities.md#selecting-agent-clients).
+
 
 The separate `editors` list selects IDE settings and does not select agent-context files.

@@ -84,9 +84,21 @@ def fixture_checks(client, root):
     compiled_context(root, projections)
     negatives = invalid_context_checks(root, projections)
     tool_text(client.call("standards_compile_context", {"verify_only": True}))
-    (root / "CLAUDE.md").write_text("drift\n")
-    tool_text(client.call("standards_compile_context", {"verify_only": True}), error=True)
-    require((root / "CLAUDE.md").read_text() == "drift\n", "verify_only changed content")
+    claude_path = root / "CLAUDE.md"
+    original_bytes = claude_path.read_bytes()
+    authored_bytes = b"drift\n"
+    try:
+        claude_path.write_bytes(authored_bytes)
+        tool_text(client.call("standards_compile_context", {"verify_only": True}), error=True)
+        require(claude_path.read_bytes() == authored_bytes, "verify_only changed content")
+        compile_error = tool_text(client.call("standards_compile_context", {}), error=True)
+        require(
+            "refusing to overwrite authored vendor context" in compile_error and "CLAUDE.md" in compile_error,
+            "compile did not refuse to overwrite authored vendor context",
+        )
+        require(claude_path.read_bytes() == authored_bytes, "compile changed authored content")
+    finally:
+        claude_path.write_bytes(original_bytes)
     tool_text(client.call("standards_inspect_symbols", {"path": 42}), error=True)
     tool_text(client.call("standards_inspect_symbols", {"path": "../"}), error=True)
     return negatives + ["fixture symbol read", "registry-declared compiled outputs read back",

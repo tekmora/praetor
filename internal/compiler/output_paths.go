@@ -7,9 +7,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"time"
 
+	"github.com/cordanaLLM/praetor/internal/agentcontext"
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 )
 
@@ -97,6 +99,36 @@ func writeConfinedText(ctx context.Context, root, rel string, data []byte) error
 	return contextopt.WriteSnapshotIn(ctx, root, filepath.FromSlash(rel), data, projectedFilePerm)
 }
 
+// vendorSnapshot binds replacement to the observed generated content or to initial absence.
+func vendorSnapshot(ctx context.Context, root, rel string) (contextopt.ReplaceOptions, error) {
+	opts := contextopt.ReplaceOptions{Mode: projectedFilePerm}
+	data, err := readConfinedText(ctx, root, rel)
+	switch {
+	case err == nil:
+		if !agentcontext.IsCompiledProjection(string(data)) {
+			return contextopt.ReplaceOptions{}, fmt.Errorf("vendor target %s: refusing to overwrite authored vendor context", rel)
+		}
+		opts.Exists = true
+		opts.Expected = data
+	case errors.Is(err, os.ErrNotExist):
+		return opts, nil
+	default:
+		return contextopt.ReplaceOptions{}, fmt.Errorf("vendor target %s: read: %w", rel, err)
+	}
+	return opts, nil
+}
+
+func writeCompiledTarget(ctx context.Context, root, rel string, data []byte) error {
+	if !slices.Contains(agentcontext.VendorTargetPaths(), rel) {
+		return writeConfinedText(ctx, root, rel, data)
+	}
+	options, err := vendorSnapshot(ctx, root, rel)
+	if err != nil {
+		return err
+	}
+	return contextopt.ReplaceSnapshotIn(ctx, root, filepath.FromSlash(rel), data, options)
+}
+
 // projectionFile is one compiled output or persona or skill copy: the declared slash path it
 // is written to below the target directory, and the bytes it receives.
 type projectionFile struct {
@@ -117,6 +149,18 @@ func checkProjectionFilesBounded(ctx context.Context, bound time.Duration, root 
 		}
 		if err := targetStepError(ctx, bound, file.rel, checkOutputPath(ctx, root, file.rel)); err != nil {
 			return err
+		}
+	}
+
+	return nil
+}
+
+func checkAuthoredVendorTargets(ctx context.Context, bound time.Duration, root string, files []projectionFile) error {
+	for _, file := range files {
+		if slices.Contains(agentcontext.VendorTargetPaths(), file.rel) {
+			if _, err := vendorSnapshot(ctx, root, file.rel); err != nil {
+				return targetStepError(ctx, bound, file.rel, err)
+			}
 		}
 	}
 	return nil

@@ -261,13 +261,16 @@ func writeCompiledSource(ctx context.Context, w io.Writer, tr *Transpiler, sourc
 	if err := checkProjectionFiles(ctx, targetDir, files); err != nil {
 		return fmt.Errorf("failed to write compiled files: %w", err)
 	}
+	if err := checkAuthoredVendorTargets(ctx, tr.bound(), targetDir, files); err != nil {
+		return fmt.Errorf("failed to write compiled files: %w", err)
+	}
 	if compiled.changed {
 		if err := contextopt.WriteSnapshot(ctx, source, []byte(compiled.spliced), 0o644); err != nil {
 			return fmt.Errorf("compilation failed: text register: failed to write %s: %w", source, err)
 		}
 		sw.printf("  [SPLICED] %s text register\n", source)
 	}
-	if err := tr.WriteOutputsContext(ctx, compiled.result, targetDir); err != nil {
+	if err := tr.guardedCompileWriter().WriteOutputsContext(ctx, compiled.result, targetDir); err != nil {
 		return fmt.Errorf("failed to write compiled files: %w", err)
 	}
 	for _, f := range compiled.result.Files {

@@ -12,7 +12,7 @@ import (
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
-// TrackedExcluded returns tracked context files outside clients, in registry order.
+// TrackedExcluded returns indexed compiled projections outside clients, in registry order.
 // Order: engine-fr-rule-checks-20261027; an untracked local copy is outside the gate.
 func TrackedExcluded(ctx context.Context, root string, clients []string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -39,8 +39,16 @@ func TrackedExcluded(ctx context.Context, root string, clients []string) ([]stri
 	}
 	var found []string
 	for i := 0; i < len(excluded) && i < len(vendorTargets); i++ {
-		if tracked[excluded[i]] {
-			found = append(found, excluded[i])
+		path := excluded[i]
+		if !tracked[path] {
+			continue
+		}
+		blob, err := util.RunGitProbe(ctx, root, maxImportBytes, "cat-file", "blob", ":./"+path)
+		if err != nil {
+			return nil, fmt.Errorf("read indexed agent context %s: %w", path, err)
+		}
+		if IsCompiledProjection(string(blob.Stdout)) {
+			found = append(found, path)
 		}
 	}
 	return found, nil
