@@ -364,11 +364,13 @@ func (l *shellLexer) heredoc(text string, i int) int {
 	return i + width
 }
 
-// paren reads a parenthesis: (( opens an arithmetic command, and inside a command substitution
-// the parentheses are counted so its own closing one is found.
+// paren reads a parenthesis: (( opens an arithmetic command where a word starts, and inside a
+// command substitution the parentheses are counted so its own closing one is found. Inside a
+// word, such as the regular expression ^((/usr)?/bin/)? of a [[ =~ ]] test, (( is two plain
+// parentheses: bash starts an arithmetic command only where a command can begin.
 func (l *shellLexer) paren(text string, i int, b *strings.Builder) int {
 	frame := l.top()
-	if text[i] == '(' && strings.HasPrefix(text[i+1:], "(") {
+	if text[i] == '(' && strings.HasPrefix(text[i+1:], "(") && (i == 0 || strings.IndexByte(" \t\n;&|(", text[i-1]) >= 0) {
 		l.push(shellArithCommand)
 		b.WriteString("((")
 		return i + 2
