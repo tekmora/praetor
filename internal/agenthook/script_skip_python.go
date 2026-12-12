@@ -56,7 +56,7 @@ func pythonSkipRefusal(path, text string) string {
 	if !ok {
 		return fmt.Sprintf("hook skip check: the Python reader cannot read %s before it runs (open string or over %d tokens)", path, maxPythonTokens)
 	}
-	params := pythonDefParams(tokens)
+	params := pythonParameterBindings(tokens)
 	otherRepo := pythonNamesOtherRepository(tokens, params)
 	depth := 0
 	for i := 0; i < len(tokens) && i < maxPythonTokens; i++ {
@@ -84,8 +84,7 @@ func pythonDepth(depth int, text string) int {
 }
 
 // pythonNamesOtherRepository reports whether a file names another repository for git: a
-// "-C", "--git-dir" or "--work-tree" literal, or cwd= as a keyword argument of a call. A def's
-// parameter list is no call: def report(cwd=None) names no repository.
+// "-C", "--git-dir" or "--work-tree" literal, or cwd= as a keyword argument of a call.
 func pythonNamesOtherRepository(tokens []pyToken, params []bool) bool {
 	depth := 0
 	for i := 0; i < len(tokens) && i < maxPythonTokens; i++ {
@@ -100,23 +99,36 @@ func pythonNamesOtherRepository(tokens []pyToken, params []bool) bool {
 	return false
 }
 
-// pythonDefParams marks the tokens inside a def's parameter list: a default there
-// (def render(SKIP="fast")) writes no environment and a parameter named cwd names no
-// repository.
-func pythonDefParams(tokens []pyToken) []bool {
-	in := make([]bool, len(tokens))
-	depth, params := 0, -1
+// pythonParams is one open def or lambda signature: its bracket depth and the token that ends it.
+type pythonParams struct {
+	depth int
+	end   string
+}
+
+// pythonParameterBindings marks the token before a parameter's default assignment in
+// def and lambda signatures. Calls nested in default expressions stay visible.
+func pythonParameterBindings(tokens []pyToken) []bool {
+	bindings := make([]bool, len(tokens))
+	params := []pythonParams{}
+	depth := 0
 	for i := 0; i < len(tokens) && i < maxPythonTokens; i++ {
-		if tokens[i].text == "(" && pyAt(tokens, i-2).text == "def" {
-			params = depth + 1
+		token := tokens[i].text
+		switch {
+		case token == "(" && pyAt(tokens, i-2).text == "def":
+			params = append(params, pythonParams{depth: depth + 1, end: ")"})
+		case token == "lambda":
+			params = append(params, pythonParams{depth: depth, end: ":"})
 		}
-		depth = pythonDepth(depth, tokens[i].text)
-		if params > depth {
-			params = -1
+		if n := len(params); n > 0 && params[n-1].depth == depth {
+			if token == params[n-1].end {
+				params = params[:n-1]
+			} else {
+				bindings[i] = pyAt(tokens, i+1).text == "="
+			}
 		}
-		in[i] = params >= 0
+		depth = pythonDepth(depth, token)
 	}
-	return in
+	return bindings
 }
 
 // pythonRepositoryLiteral matches a git option literal naming another repository.
@@ -124,8 +136,7 @@ func pythonRepositoryLiteral(token pyToken) bool {
 	return token.str && (token.value == "-C" || token.value == "--git-dir" || token.value == "--work-tree")
 }
 
-// pythonCwdKeyword matches cwd= inside brackets: a keyword argument once a def's parameter
-// list is ruled out.
+// pythonCwdKeyword matches cwd= inside brackets once the caller has ruled out a parameter binding.
 func pythonCwdKeyword(tokens []pyToken, i, depth int) bool {
 	return !tokens[i].str && tokens[i].text == "cwd" && pyAt(tokens, i+1).text == "=" && depth > 0
 }
@@ -140,10 +151,10 @@ func pythonGitSkipArgument(value string) bool {
 
 // pythonSkipWrite reports whether the token at i writes a hook skip variable into a mapping,
 // with the name, the value token and whether that token is the whole value.
-func pythonSkipWrite(tokens []pyToken, i, depth int, inParams bool) (pyWrite, bool) {
+func pythonSkipWrite(tokens []pyToken, i, depth int, parameter bool) (pyWrite, bool) {
 	token := tokens[i]
 	if !token.str {
-		if !inParams && skipVariable(token.text) && depth > 0 && pyAt(tokens, i+1).text == "=" {
+		if !parameter && skipVariable(token.text) && depth > 0 && pyAt(tokens, i+1).text == "=" {
 			return pyWrite{name: token.text, value: pyAt(tokens, i+2), whole: pythonWholeValue(tokens, i+2, depth)}, true
 		}
 		return pyWrite{}, false
