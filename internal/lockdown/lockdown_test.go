@@ -23,6 +23,7 @@ import (
 // Distillation 3D Tests
 // =========================================================================
 
+// setupBasicDistillFixtures creates a source file and a SARIF report that points into it.
 func setupBasicDistillFixtures(t *testing.T, tmpDir string) []byte {
 	sourceFile := filepath.Join(tmpDir, "example.go")
 	fileContent := "package main\n\nfunc calculate(a, b int) int {\n\t// Line 4\n\tx := a + b\n\t// Line 6\n\treturn x\n}\n"
@@ -199,6 +200,7 @@ func sarifWithLocation(t *testing.T, ruleID, uri string, startLine int) []byte {
 	return data
 }
 
+// TestDistill_Negative_MalformedJSONOrMissingSource checks malformed input and a diagnostic whose source file cannot be read.
 func TestDistill_Negative_MalformedJSONOrMissingSource(t *testing.T) {
 	ctx := context.Background()
 	tmpDir := t.TempDir()
@@ -250,6 +252,7 @@ func TestDistill_Negative_MalformedJSONOrMissingSource(t *testing.T) {
 	}
 }
 
+// TestDistill_Boundary_ZeroResultsAndHeavyVolumeCapping checks empty reports and the excerpt bound on a high-volume report.
 func TestDistill_Boundary_ZeroResultsAndHeavyVolumeCapping(t *testing.T) {
 	tmpDir := t.TempDir()
 	ctx := context.Background()
@@ -297,6 +300,7 @@ func TestDistill_Boundary_ZeroResultsAndHeavyVolumeCapping(t *testing.T) {
 	}
 }
 
+// TestDistill_Boundary_TruncationActuallyTriggers exercises the token limit with three long messages.
 func TestDistill_Boundary_TruncationActuallyTriggers(t *testing.T) {
 	tmpDir := t.TempDir()
 
@@ -339,6 +343,7 @@ func TestDistill_Boundary_TruncationActuallyTriggers(t *testing.T) {
 	}
 }
 
+// TestDistill_Boundary_LevelDefaultsAndSeveritySelection checks rule defaults and which severity classes enter the excerpt.
 func TestDistill_Boundary_LevelDefaultsAndSeveritySelection(t *testing.T) {
 	tmpDir := t.TempDir()
 

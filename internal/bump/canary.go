@@ -198,6 +198,7 @@ func executeCanaryTest(ctx context.Context, wtPath string, opts CanaryOptions, r
 	return errors.Join(fmt.Errorf("%w: test command: %w", ErrCanaryFailed, err), diagnosticErr)
 }
 
+// distillBreakage records the failed canary output as a SARIF diagnostic and attaches its distilled evidence to the result.
 func distillBreakage(ctx context.Context, repoPath, output string, res *CanaryResult) error {
 	log := sarif.Sarif{Version: "2.1.0", Runs: []sarif.Run{{
 		Tool:    sarif.Tool{Driver: sarif.ToolComponent{Name: "bump-canary"}},

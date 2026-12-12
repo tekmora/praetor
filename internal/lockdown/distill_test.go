@@ -17,6 +17,7 @@ import (
 
 var evidencePointerLine = regexp.MustCompile(`^evidence: .+ sha256:[0-9a-f]{12} lines:\d+$`)
 
+// verboseSARIF encodes error diagnostics whose messages exceed the excerpt budget.
 func verboseSARIF(t *testing.T, results int) []byte {
 	t.Helper()
 	items := make([]sarif.Result, 0, results)
