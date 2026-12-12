@@ -161,3 +161,81 @@ async function assertNoMotion(page: Page): Promise<void> {
 	);
 	expect(moving).toEqual([]);
 }
+
+/** Serve a synthetic runner and record request methods and paths for browser assertions. */
+async function mockActionService(page: Page) {
+	const id = '0199f000-0000-7000-8000-000000000001';
+	const sha256 = 'a'.repeat(64);
+	const spec = { title: 'Check service', sha256, inputs: {}, secret_targets: [] };
+	const calls: string[] = [];
+	await page.route('**/api/v1/**', async (route) => {
+		const request = route.request();
+		const path = new URL(request.url()).pathname;
+		calls.push(`${request.method()} ${path}`);
+		const data = { id, action: 'check', runner: 'workstation', sha256, phase: 'dry-run' };
+		if (path.endsWith('/runners'))
+			return route.fulfill({
+				json: [
+					{
+						name: 'workstation',
+						accepted: true,
+						manifest: {
+							runner: 'workstation',
+							actions: { check: spec, private: { ...spec, secret_targets: ['credential'] } }
+						}
+					},
+					{
+						name: 'other',
+						accepted: false,
+						manifest: { runner: 'other', actions: { check: spec } }
+					}
+				]
+			});
+		if (path.endsWith('/requests')) {
+			expect(request.postDataJSON()).toEqual({
+				runner: 'workstation',
+				action: 'check',
+				inputs: {},
+				sealed: {}
+			});
+			return route.fulfill({ status: 201, json: { ...data, state: 'queued' } });
+		}
+		if (path.endsWith(`/${id}`))
+			return route.fulfill({
+				json: {
+					...data,
+					state: 'dry-run-done',
+					dry_run_result: { status: 'ok', exit_code: 0, output_tail: 'service healthy' }
+				}
+			});
+		return route.abort();
+	});
+	return { id, calls };
+}
+
+test('Now previews a registered action and reads back its result before offering apply', async ({
+	page
+}) => {
+	const { id, calls } = await mockActionService(page);
+	await ready(page, 'now');
+	expect(calls).toEqual([]);
+	await page.getByRole('button', { name: 'Show available actions' }).click();
+	await expect(page.getByRole('button', { name: /^Preview / })).toHaveCount(1);
+	await page.getByRole('button', { name: 'Preview Check service' }).click();
+	await expect(page.getByText(id)).toBeVisible();
+	await expect(page.getByRole('button', { name: /^Apply / })).toHaveCount(0);
+	await page.locator('#tab-fleet').click();
+	await expect(page.getByRole('button', { name: 'Refresh request' })).toHaveCount(0);
+	await page.locator('#tab-now').click();
+	await expect(page.getByText(id)).toBeVisible();
+	await page.getByRole('button', { name: 'Refresh request' }).click();
+	await expect(page.getByText('service healthy')).toBeVisible();
+	await expect(
+		page.getByRole('button', { name: 'Apply Check service with passkey' })
+	).toBeVisible();
+	expect(calls).toEqual([
+		'GET /api/v1/runners',
+		'POST /api/v1/requests',
+		`GET /api/v1/requests/${id}`
+	]);
+});

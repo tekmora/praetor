@@ -12,6 +12,7 @@
 	import { applyMode, storedMode } from '#lib/theme.ts';
 	import { TABS, type Tab } from '#lib/view/state.svelte.ts';
 	import TabBar from '#lib/components/TabBar.svelte';
+	import { RunnerSession } from '#lib/view/runner-session.svelte.ts';
 	import NowTab from '#lib/components/NowTab.svelte';
 	import DecisionsTab from '#lib/components/DecisionsTab.svelte';
 	import FleetTab from '#lib/components/FleetTab.svelte';
@@ -24,6 +25,7 @@
 		refreshSeconds: import.meta.env.VITE_CONSOLE_REFRESH_SECONDS
 	});
 	const { data, view } = app;
+	const runnerSession = new RunnerSession();
 
 	let paletteOpen = $state(false);
 	let mode = $state<ThemeMode>('system');
@@ -168,7 +170,7 @@
 		/>
 	</div>
 	{#if data.signinRequired}
-		<p class="signin" role="alert" aria-label="Sign-in required">
+		<p class="signin alert-surface" role="alert" aria-label="Sign-in required">
 			Signed out: <a href={location.href.split('#')[0]} data-sveltekit-reload>sign in again</a
 			>
 		</p>
@@ -188,7 +190,7 @@
 	>
 		<h2 class="sr-only">{TAB_LABELS[view.tab]}</h2>
 		{#if view.tab === 'now'}
-			<NowTab slot={data.cards} {view} />
+			<NowTab slot={data.cards} {view} {runnerSession} />
 		{:else if view.tab === 'decisions'}
 			<DecisionsTab slot={data.status} {view} />
 		{:else if view.tab === 'fleet'}
@@ -316,15 +318,6 @@
 
 	.search {
 		margin-block: var(--space-2);
-	}
-
-	.signin {
-		border: 1px solid var(--color-destructive);
-		border-inline-start-width: 4px;
-		border-radius: var(--radius-card);
-		padding: var(--space-3) var(--space-4);
-		margin-block: var(--space-3);
-		background: var(--color-card);
 	}
 
 	.search :global(input) {
