@@ -363,10 +363,14 @@ test('an adopted integration without player files injects no loader', () => with
   // Import the shipped modules at an adopter path: no player/ exists beside astro.mjs.
   const adoptedFigures = await adoptedFiguresModule(dir);
   const scripts = [];
-  adoptedFigures().hooks['astro:config:setup']({
+  const warnings = [];
+  await adoptedFigures().hooks['astro:config:setup']({
     config: { base: '/preset/' }, updateConfig: () => {}, injectScript: (...args) => scripts.push(args),
+    logger: { warn: (line) => warnings.push(line) },
   });
   assert.deepEqual(scripts, []);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /player\.lock\.json is missing/);
 }));
 
 /** Constructs an in-memory gzipped tar archive from fixture file entries. */
