@@ -18,10 +18,12 @@ export interface Preview extends RunnerAction {
 	status: string;
 }
 
+/** Narrow an untrusted JSON value to a record before inspecting its fields. */
 function object(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Read or submit JSON through the same-origin action service under a bounded deadline. */
 async function request(path: string, body?: unknown): Promise<unknown> {
 	const response = await fetch(`/api/v1/${path}`, {
 		method: body === undefined ? 'GET' : 'POST',
@@ -40,6 +42,7 @@ async function request(path: string, body?: unknown): Promise<unknown> {
 	return response.json();
 }
 
+/** Distinguish sign-in, missing-service and invalid-response errors before decoding a body. */
 function checkResponse(response: Response) {
 	if (response.status === 401 || response.status === 403 || response.type === 'opaqueredirect')
 		throw new Error('Sign in with an operator account to access runner actions.');
@@ -49,14 +52,17 @@ function checkResponse(response: Response) {
 		throw new Error('The runner service did not return JSON.');
 }
 
+/** Accept only an explicit empty input declaration from the runner manifest. */
 function noInputs(inputs: unknown): boolean {
 	return inputs === null || (object(inputs) && Object.keys(inputs).length === 0);
 }
 
+/** Accept only a manifest declaration with no destinations for sealed inputs. */
 function noSecretTargets(targets: unknown): boolean {
 	return targets === null || (Array.isArray(targets) && targets.length === 0);
 }
 
+/** Expose an action only when its digest is valid and the browser can supply every input. */
 function manifestAction(runner: string, action: string, spec: unknown): RunnerAction[] {
 	if (!object(spec) || typeof spec.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(spec.sha256))
 		return [];
@@ -71,6 +77,7 @@ function manifestAction(runner: string, action: string, spec: unknown): RunnerAc
 	];
 }
 
+/** Read actions from an accepted runner whose manifest identifies the same runner. */
 function runnerActions(runner: unknown): RunnerAction[] {
 	if (!object(runner) || runner.accepted !== true || typeof runner.name !== 'string') return [];
 	const { name, manifest } = runner;
@@ -80,16 +87,19 @@ function runnerActions(runner: unknown): RunnerAction[] {
 	);
 }
 
+/** Discover actions that an operator can preview without entering arguments or secrets. */
 export async function listActions(): Promise<RunnerAction[]> {
 	const runners = await request('runners');
 	if (!Array.isArray(runners)) throw new Error('The runner directory is invalid.');
 	return runners.flatMap(runnerActions);
 }
 
+/** Validate the service request identifier before using it as a resource path. */
 function isRequestId(id: unknown): id is string {
 	return typeof id === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id);
 }
 
+/** Bind a response to the expected runner, action, manifest digest and optional request ID. */
 function sameRecord(data: Record<string, unknown>, action: RunnerAction, id?: string): boolean {
 	return (
 		(id === undefined || data.id === id) &&
@@ -99,6 +109,7 @@ function sameRecord(data: Record<string, unknown>, action: RunnerAction, id?: st
 	);
 }
 
+/** Extract the runner output and require both a successful status and a zero exit code. */
 function resultView(result: unknown) {
 	if (!object(result)) return { success: false, output: '', status: '' };
 	return {
@@ -108,6 +119,7 @@ function resultView(result: unknown) {
 	};
 }
 
+/** Validate the service response and select the result for the current request phase. */
 function preview(data: unknown, action: RunnerAction, id?: string): Preview {
 	if (!object(data) || !isRequestId(data.id) || !sameRecord(data, action, id))
 		throw new Error('The runner returned a different or invalid request.');
@@ -129,6 +141,7 @@ function preview(data: unknown, action: RunnerAction, id?: string): Preview {
 	};
 }
 
+/** Create a dry-run request and verify its response against the selected manifest action. */
 export async function queuePreview(action: RunnerAction): Promise<Preview> {
 	return preview(
 		await request('requests', {
@@ -141,16 +154,19 @@ export async function queuePreview(action: RunnerAction): Promise<Preview> {
 	);
 }
 
+/** Reload one request and verify that the service returned the same action and request ID. */
 export async function refreshPreview(current: Preview): Promise<Preview> {
 	return preview(await request(`requests/${encodeURIComponent(current.id)}`), current, current.id);
 }
 
+/** Decode unpadded base64url fields from the service for the WebAuthn browser API. */
 function bytes(encoded: string): ArrayBuffer {
 	return Uint8Array.from(atob(encoded.replaceAll('-', '+').replaceAll('_', '/')), (c) =>
 		c.charCodeAt(0)
 	).buffer;
 }
 
+/** Serialize binary credential fields using the unpadded base64url format the service expects. */
 function encode(buffer: ArrayBuffer): string {
 	return btoa(Array.from(new Uint8Array(buffer), (b) => String.fromCharCode(b)).join(''))
 		.replaceAll('+', '-')
@@ -158,6 +174,7 @@ function encode(buffer: ArrayBuffer): string {
 		.replace(/=+$/, '');
 }
 
+/** Bind the assertion challenge to this console host, request and enrolled credentials. */
 function passkeyOptions(challenge: unknown, id: string): PublicKeyCredentialRequestOptions {
 	if (
 		!object(challenge) ||
@@ -182,6 +199,7 @@ function passkeyOptions(challenge: unknown, id: string): PublicKeyCredentialRequ
 	};
 }
 
+/** Request a passkey assertion for a successful preview and submit it for server verification. */
 export async function confirmAction(current: Preview): Promise<Preview> {
 	if (!current.canApply && current.state !== 'awaiting-confirm')
 		throw new Error('Refresh the successful preview before applying.');
@@ -210,6 +228,7 @@ export async function confirmAction(current: Preview): Promise<Preview> {
 	return preview(await request(`${path}/confirm`, { assertion }), current, current.id);
 }
 
+/** Validate the registration challenge and require user verification for the new credential. */
 function registrationOptions(challenge: unknown): PublicKeyCredentialCreationOptions {
 	if (
 		!object(challenge) ||
@@ -237,6 +256,7 @@ function registrationOptions(challenge: unknown): PublicKeyCredentialCreationOpt
 	};
 }
 
+/** Register a browser credential and return the fingerprint confirmed by the service. */
 export async function registerPasskey(): Promise<string> {
 	if (!window.isSecureContext || !navigator.credentials)
 		throw new Error('A secure browser with passkey support is required.');
@@ -266,6 +286,7 @@ export interface RecentRequest {
 	status: string;
 }
 
+/** Read and validate the twenty most recent request summaries for the history view. */
 export async function listRecentRequests(): Promise<RecentRequest[]> {
 	const records = await request('requests');
 	if (!Array.isArray(records)) throw new Error('The request history is invalid.');

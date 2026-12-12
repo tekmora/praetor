@@ -162,6 +162,7 @@ async function assertNoMotion(page: Page): Promise<void> {
 	expect(moving).toEqual([]);
 }
 
+/** Serve a synthetic runner and record request methods and paths for browser assertions. */
 async function mockActionService(page: Page) {
 	const id = '0199f000-0000-7000-8000-000000000001';
 	const sha256 = 'a'.repeat(64);

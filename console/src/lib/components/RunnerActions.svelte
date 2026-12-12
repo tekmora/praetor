@@ -16,6 +16,7 @@
 	let problem = $state('');
 	let fingerprint = $state('');
 	let recent = $state<RecentRequest[] | undefined>(undefined);
+	/** Allow one action at a time and surface its service or browser error in the panel. */
 	async function run(operation: () => Promise<void>) {
 		if (busy) return;
 		busy = true;
