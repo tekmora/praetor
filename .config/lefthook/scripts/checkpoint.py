@@ -40,8 +40,12 @@ WORKTREE_CHECK_WORKERS = 8
 WORKTREE_COMMAND_TIMEOUT = 1
 # Seconds per Git call of the landed-by-content check, which diffs and applies a whole branch.
 LANDED_CHECK_TIMEOUT = 5
-# gh pr list follows repository cursors until the row bound or the end of the listing.
-PULL_REQUEST_ROW_LIMIT = 5000
+# Per repository: at most two non-overlapping listing pages plus
+# ceil(missing heads / alias cap) GraphQL requests. gh can refill duplicate
+# listing rows from further pages, within the same subprocess deadline.
+PULL_REQUEST_ROW_LIMIT = 200
+PULL_REQUEST_ALIAS_CAP = 32
+PULL_REQUEST_HEAD_ROWS = 10
 PULL_REQUEST_STOP_GRACE = 0.2
 PULL_REQUEST_MARGIN = 0.5
 PULL_REQUEST_REASON_BYTES = 512
@@ -100,17 +104,8 @@ def _pacing_failure(code, stderr):
     return f"gh paced: {reason}" if reason else "gh paced (exit 75)"
 
 
-def _run(
-    argv,
-    root,
-    *,
-    allowed=(0,),
-    network=False,
-    timeout=None,
-    index=None,
-    gh_deadline=None,
-):
-    """Run a bounded command with isolated repository selection and optional forge pacing."""
+def _command_environment(index, gh_deadline, timeout):
+    """Isolate repository selection and export pacing bounds for a budgeted forge call."""
     env = dict(os.environ)
     for key in (
         "GIT_DIR",
@@ -129,6 +124,20 @@ def _run(
     if gh_deadline is not None:
         env["PRAETOR_GH_DEADLINE_MONOTONIC"] = str(gh_deadline)
         env["PRAETOR_GH_MAX_WAIT_S"] = str(timeout)
+    return env
+
+
+def _run(
+    argv,
+    root,
+    *,
+    allowed=(0,),
+    network=False,
+    timeout=None,
+    index=None,
+    gh_deadline=None,
+):
+    """Run a bounded command with isolated repository selection and optional forge pacing."""
     try:
         return run_bounded(
             argv,
@@ -136,7 +145,7 @@ def _run(
             timeout=timeout if timeout is not None else (15 if network else TIMEOUT),
             max_output=MAX_OUTPUT,
             allowed=allowed,
-            env=env,
+            env=_command_environment(index, gh_deadline, timeout),
             grace=PULL_REQUEST_STOP_GRACE if gh_deadline is not None else None,
             failure_detail=_pacing_failure if gh_deadline is not None else None,
         )
@@ -622,7 +631,7 @@ def _pull_request_argv(cfg):
         "pr",
         "list",
         "--repo",
-        cfg["repository"],
+        f"github.com/{cfg['repository']}",
         "--state",
         "all",
         "--limit",
@@ -632,21 +641,29 @@ def _pull_request_argv(cfg):
     ]
 
 
-def _pull_request_rows(raw, kind):
-    """Decode a bounded PR listing and reject unknown row shapes or states."""
-    rows = json.loads(raw)
-    if not isinstance(rows, list) or len(rows) > PULL_REQUEST_ROW_LIMIT:
+def _checked_pull_request_rows(rows, kind, limit, ref_defaults):
+    """Validate bounded PR rows from a repository listing or a head connection."""
+    if not isinstance(rows, list) or len(rows) > limit:
         raise CheckpointError(f"pull request {kind} is malformed")
     if any(
         not isinstance(row, dict)
-        or not isinstance(row.get("headRefName"), str)
-        or row.get("state") not in {"OPEN", "CLOSED", "MERGED"}
-        or not isinstance(row.get("headRefOid", ""), str)
-        or not isinstance(row.get("baseRefName", ""), str)
+        or row.get("state") not in ("OPEN", "CLOSED", "MERGED")
+        or any(
+            not isinstance(row.get(field, default), str)
+            for field, default in ref_defaults.items()
+        )
         for row in rows
     ):
         raise CheckpointError(f"pull request {kind} is malformed")
     return rows
+
+
+def _pull_request_rows(raw, kind):
+    """Decode and validate the repository listing."""
+    refs = {"headRefName": None, "headRefOid": "", "baseRefName": ""}
+    return _checked_pull_request_rows(
+        json.loads(raw), kind, PULL_REQUEST_ROW_LIMIT, refs
+    )
 
 
 def _row_marks(row):
@@ -656,23 +673,101 @@ def _row_marks(row):
     return {"MERGED", ("MERGED", row.get("headRefOid", ""), row.get("baseRefName", ""))}
 
 
-def _list_pull_requests(root, cfg, deadline):
-    """Read one bounded repository listing, reserving time to stop a stalled process."""
+def _run_pull_request_query(root, argv, deadline):
+    """Read bounded PR data with time reserved to stop a stalled process."""
     call_deadline = deadline - PULL_REQUEST_MARGIN
     remaining = call_deadline - time.monotonic()
     if remaining <= 0:
-        return None, "worktree check budget exhausted"
+        raise CheckpointError("worktree check budget exhausted")
+    return _run(argv, root, timeout=remaining, gh_deadline=call_deadline)
+
+
+def _list_pull_requests(root, cfg, deadline):
+    """Read the repository window, reporting an unavailable listing with its reason."""
     try:
-        raw = _run(
-            _pull_request_argv(cfg), root, timeout=remaining, gh_deadline=call_deadline
-        )
+        raw = _run_pull_request_query(root, _pull_request_argv(cfg), deadline)
         return _pull_request_rows(raw, "listing"), ""
     except (CheckpointError, ValueError, TypeError) as error:
         return None, str(error)
 
 
+def _graphql_argv(query, variables, *, hostname=None):
+    """Pass a GraphQL query and literal string variables to gh."""
+    command = ["gh", "api", "graphql"]
+    if hostname:
+        command.extend(("--hostname", hostname))
+    command.extend(("-f", f"query={query}"))
+    for key, value in variables.items():
+        command.extend(("-f", f"{key}={value}"))
+    return command
+
+
+def _batch_pull_request_argv(cfg, heads):
+    """Build one head connection per alias, with all repository and ref names in variables."""
+    owner, name = cfg["repository"].split("/", 1)
+    declarations = ["$owner: String!", "$name: String!"]
+    fields = []
+    for alias in heads:
+        declarations.append(f"${alias}: String!")
+        fields.append(
+            f"{alias}: pullRequests(headRefName: ${alias},"
+            f" states: [OPEN, CLOSED, MERGED], first: {PULL_REQUEST_HEAD_ROWS})"
+            " { nodes { state headRefOid baseRefName } pageInfo { hasNextPage } }"
+        )
+    query = (
+        f"query({', '.join(declarations)}) {{ repository(owner: $owner, name: $name) "
+        f"{{ {' '.join(fields)} }} }}"
+    )
+    return _graphql_argv(
+        query, {"owner": owner, "name": name, **heads}, hostname="github.com"
+    )
+
+
+def _batch_reply(data, heads):
+    """Map complete head connections to marks, including empty sets for verified absences."""
+    states = {}
+    refs = {"headRefOid": None, "baseRefName": None}
+    try:
+        if data.get("errors"):
+            raise CheckpointError("pull request batch returned GraphQL errors")
+        repository = data["data"]["repository"]
+        for alias, head in heads.items():
+            connection = repository[alias]
+            rows = _checked_pull_request_rows(
+                connection["nodes"], "batch", PULL_REQUEST_HEAD_ROWS, refs
+            )
+            more = connection["pageInfo"]["hasNextPage"]
+            if type(more) is not bool:
+                raise CheckpointError("pull request batch is malformed")
+            if not more:
+                states[head] = set().union(*map(_row_marks, rows))
+    except (AttributeError, KeyError, TypeError) as error:
+        raise CheckpointError("pull request batch is malformed") from error
+    return states
+
+
+def _missing_pull_request_states(root, cfg, missing, deadline):
+    """Resolve missing heads in bounded batches and keep results from successful batches."""
+    branches = sorted(missing)
+    states = {}
+    failure = ""
+    for start in range(0, len(branches), PULL_REQUEST_ALIAS_CAP):
+        end = start + PULL_REQUEST_ALIAS_CAP
+        batch = branches[start:end]
+        heads = {f"h{index}": head for index, head in enumerate(batch)}
+        try:
+            argv = _batch_pull_request_argv(cfg, heads)
+            data = json.loads(_run_pull_request_query(root, argv, deadline))
+            states.update(_batch_reply(data, heads))
+        except (CheckpointError, ValueError) as error:
+            failure = failure or str(error)
+    if not failure and len(states) < len(missing):
+        failure = "pull request head connection has more rows"
+    return states, failure
+
+
 def _pull_request_states(root, cfg, branches, deadline):
-    """Join one repository listing to candidate heads, leaving unknown heads unset."""
+    """Join the recent listing and older head batches, leaving unknown heads unset."""
     if not cfg.get("enabled") or not cfg.get("repository"):
         return {}, "checkpoint config disabled or repository missing"
     if not branches:
@@ -689,12 +784,10 @@ def _pull_request_states(root, cfg, branches, deadline):
     missing = candidates.difference(states)
     if len(rows) < PULL_REQUEST_ROW_LIMIT:
         states.update(dict.fromkeys(missing, frozenset()))
-    elif missing:
-        return (
-            states,
-            f"repository listing reached its {PULL_REQUEST_ROW_LIMIT}-row limit",
-        )
-    return states, ""
+        return states, ""
+    older, error = _missing_pull_request_states(root, cfg, missing, deadline)
+    states.update(older)
+    return states, error
 
 
 GATE_SCRATCH_RE = re.compile(r"gate-([1-9][0-9]{0,9})-[0-9]{1,20}")
@@ -1508,9 +1601,7 @@ def _draft_gate_checks(root, cfg, pr, checks):
         return frozenset()
     owner, name = cfg["repository"].split("/", 1)
     variables = {"owner": owner, "name": name, "oid": pr["headRefOid"]}
-    command = ["gh", "api", "graphql", "-f", "query=" + DRAFT_GATE_QUERY]
-    for key, value in variables.items():
-        command += ["-f", f"{key}={value}"]
+    command = _graphql_argv(DRAFT_GATE_QUERY, variables)
     raw = _run(command, root, network=True)
     try:
         data = json.loads(raw)
