@@ -12,6 +12,8 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / ".config/lefthook/scripts"))
 from common import (
     MAX_WORKTREES,
+    PULL_REQUEST_ACTION_BYTES,
+    PULL_REQUEST_ACTION_PREFIX,
     SESSION_ENV,
     HookBudget,
     HookError,
@@ -75,6 +77,41 @@ def verify_state(root=ROOT, budget=None):
         raise ValueError("shared state job did not verify ledger freshness")
 
 
+def _valid_action(action):
+    """Keep the per-action bound, with room for a repository's unverified PR heads."""
+    if not isinstance(action, str):
+        return False
+    if action.startswith(PULL_REQUEST_ACTION_PREFIX):
+        return len(action.encode()) <= PULL_REQUEST_ACTION_BYTES
+    return len(action) <= 1024
+
+
+def _valid_checkpoint_shape(report):
+    """Validate marker fields, action bounds, and the deferred disposition."""
+    if (
+        not isinstance(report, dict)
+        or report.get("schema_version") != 1
+        or type(report.get("enabled")) is not bool
+        or type(report.get("due")) is not bool
+    ):
+        return False
+    actions = report.get("actions")
+    if not (
+        isinstance(actions, list)
+        and len(actions) <= 16
+        and all(map(_valid_action, actions))
+    ):
+        return False
+    return report.get("deferred") is not True or not any(
+        (
+            report["due"],
+            actions,
+            not isinstance(report.get("deferral"), str),
+            not report.get("deferral"),
+        )
+    )
+
+
 def checkpoint(event, root=ROOT, budget=None, env=None):
     """Require execution of the configured shared job, not just exit zero."""
     budget = HookBudget(HOOK_BUDGET) if budget is None else budget
@@ -104,26 +141,7 @@ def checkpoint(event, root=ROOT, budget=None, env=None):
     if len(rows) != 1:
         raise ValueError("shared checkpoint job returned no unique execution result")
     report = json.loads(rows[0])
-    if (
-        not isinstance(report, dict)
-        or report.get("schema_version") != 1
-        or type(report.get("enabled")) is not bool
-        or type(report.get("due")) is not bool
-        or not isinstance(report.get("actions"), list)
-        or len(report["actions"]) > 16
-        or not all(
-            isinstance(item, str) and len(item) <= 1024 for item in report["actions"]
-        )
-        or (
-            report.get("deferred") is True
-            and (
-                report["due"]
-                or report["actions"]
-                or not isinstance(report.get("deferral"), str)
-                or not report["deferral"]
-            )
-        )
-    ):
+    if not _valid_checkpoint_shape(report):
         raise ValueError("shared checkpoint job returned an invalid result")
     if report["due"] and not report["actions"]:
         raise ValueError("due checkpoint has no actionable disposition")
