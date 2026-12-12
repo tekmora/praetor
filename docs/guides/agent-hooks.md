@@ -253,7 +253,8 @@ guard by one byte. `TestRegistrationTableMatchesTheTrackedClientFiles` and
    type is an error, never a silent default.
 4. **Classify.** A tool in the dialect's command-tool list needs a nonempty
    `tool_input.command`. A payload without `tool_name` is treated as a command tool,
-   because the registration matcher already selected it. Any other tool is allowed. The
+   because the registration matcher already selected it. Any other tool carries no command
+   and is allowed unless step 7 refuses a worker session's structured question tool. The
    `lefthook` dialect treats every tool as a command tool, as the Python guard does. `agy`
    decodes and encodes a different shape entirely; see
    [The agy (Antigravity) dialect](#the-agy-antigravity-dialect).
@@ -278,7 +279,7 @@ guard by one byte. `TestRegistrationTableMatchesTheTrackedClientFiles` and
    expansions, missing targets and target probe errors are ignored; more than 16 directory
    operands fails closed (`internal/agenthook/command_targets.go`). Under `hooks.scope: all`
    a `pre-tool` command outside any repository is judged too (`judgedEverywhere`).
-7. **Judge.** The process environment first, then the command policy, then the forge-text foreign-reference guard ([Forge-text foreign-reference guard](#forge-text-foreign-reference-guard)).
+7. **Judge.** The process environment first, then the worker question-tool check when `PRAETOR_SESSION_ROLE=worker` ([Worker session question refusal](#worker-session-question-refusal)), then the command policy, then the forge-text foreign-reference guard ([Forge-text foreign-reference guard](#forge-text-foreign-reference-guard)).
 8. **Encode.** The verdict in the client's dialect.
 
 The native command policy also resolves literal commit guards before execution (`internal/agenthook/lease_sha.go`, `TestPolicyLeaseSHAPlanted`): 7–40 hex digits in `--force-with-lease=<ref>:<sha>` (or its space-separated form), the second positional argument of `squash_merge.sh`, and `gh pr merge --match-head-commit` (space or equals). Read filters require resolution only for full 40-digit names: `gh run list --commit`, commit names embedded in `gh api` paths, and positional names in `git log` or `git show` before `--`. Variables and command substitutions remain runtime values; leases without an explicit SHA and short read prefixes pass untouched. The check runs isolated `git cat-file -e <sha>^{commit}` through `util.RunGitProbeWithin`, with a shared three-second deadline, in the hook working directory adjusted by leading `cd` and Git's successive `-C` options. Missing commits, unresolved repositories and Git failures or timeouts refuse with `[BLOCKED BY HISS]`, naming the operand, its source and repository. This repository-aware rule runs in the native Go policy; the legacy Python adapter's static regex list remains unchanged.
@@ -1639,7 +1640,10 @@ paragraphs. The block-once skip bounds either false positive to one turn.
 The deny reason names the client's question tool, tells the agent to re-ask the same
 choices through it, then end the turn, and adds that a client without a structured question
 tool in its current mode (Codex outside the modes that offer `request_user_input`) should
-restate the choice as a decision or a statement without a question.
+restate the choice as a decision or a statement without a question. In a worker session
+(`PRAETOR_SESSION_ROLE=worker`), `stop` omits the structured question tool and directs the
+session to the ask channel instead; see
+[Worker session question refusal](#worker-session-question-refusal).
 
 A stop that is still denied on the repeated pass (`stop_hook_active` set, for a ledger or
 checkpoint the agent cannot clear) is answered with `{"continue": false, "stopReason": ...,
@@ -1669,6 +1673,60 @@ only when `/proc/<pid>/cmdline` identifies `praetorctl gate` for the PID in
 `.standards/worktrees/gate-<pid>-<n>`. Dead or unverifiable owner PIDs remain
 blocking with an explicit reason, including scratch outside the session record.
 The real Go hook regressions are in `scripts/test_checkpoint_hooks.py`.
+
+## Worker session question refusal
+
+When `PRAETOR_SESSION_ROLE` equals `worker` (exact match), `praetorctl hook <client> pre-tool`
+denies any call whose `tool_name` matches that client's structured question tool in
+`questionTools` (`AskUserQuestion` for `claude`, `request_user_input` for `codex`, `ask_user`
+for `gemini`; `internal/agenthook/worker_question.go`, `internal/agenthook/evaluate.go`):
+
+```text
+[BLOCKED BY HISS] worker session (PRAETOR_SESSION_ROLE=worker): structured question tool <tool> refused; send questions through <channel>
+```
+
+`<channel>` comes from `PRAETOR_SESSION_ASK_HINT` with leading white space, tabs, invalid
+UTF-8 bytes and every rune `caveman.IsUnsafeTextRune` names dropped (control characters,
+U+2028 and U+2029, bidi and other format controls, default-ignorable runes and variation
+selectors; `internal/caveman/check.go`), and the remaining text capped at 200 characters
+(runes). When `PRAETOR_SESSION_ASK_HINT` is unset or empty, `<channel>` is
+`controller's ask channel`. A set hint that is not used says why: over 4096 bytes it is not
+read (`controller's ask channel (PRAETOR_SESSION_ASK_HINT over 4096 bytes, not read)`), and
+blank after cleaning it reads
+`controller's ask channel (PRAETOR_SESSION_ASK_HINT blank after cleaning)`. At `stop`, `evaluateStopQuestionForRole`
+(`internal/agenthook/stop_question.go`) uses the same channel phrase instead of steering the
+worker toward the structured question tool:
+
+```text
+[BLOCKED BY HISS] worker session (PRAETOR_SESSION_ROLE=worker): final message asks operator in prose; send questions through <channel>, or restate without question mark
+```
+
+Both diagnostics stay in internal Caveman register. `readSessionRole` reads
+`PRAETOR_SESSION_ROLE` and `PRAETOR_SESSION_ASK_HINT` at most once per hook invocation through
+`Invocation.Getenv`. An unset role, `controller`, or any other value leaves both `pre-tool`
+and `stop` unchanged, and a worker calling any other tool still passes to normal command
+policy. Each command-hook client has two built-in `pre-tool` rows in
+`internal/agenthook/registrations.go`: one selects its command tool, the other its question
+tool (`^AskUserQuestion$`, `^request_user_input$`, `^ask_user$`), so adoption registers the
+question tool with the same `praetorctl hook <client> pre-tool` call, and this repository's
+`.claude/settings.json`, `.codex/hooks.json` and `.gemini/settings.json` route it through
+`praetor_hook.py`. Claude Code fires `PreToolUse` for `AskUserQuestion`
+([hooks reference](https://code.claude.com/docs/en/hooks)); Codex builds a `PreToolUse`
+payload for every function tool (`codex-rs/core/src/tools/registry.rs`,
+`pre_tool_use_payload`); Gemini CLI's `BeforeTool` matches every tool name. Both refusals
+also apply outside a governed repository: `judge` runs them before the governed-root skip
+(`evaluateWorkerOutsideRoot`), and every other check keeps that skip. Tests:
+`TestRunWorkerQuestionGoldensPerClient`, `TestWorkerQuestion_Positive_AllowedRolesAndOtherTools`,
+`TestWorkerQuestion_Negative_CommandPolicyStillRunsForWorker`,
+`TestWorkerQuestion_Boundary_HintBoundsAndCleaning`,
+`TestWorkerQuestion_Boundary_EnvironmentReadOncePerInvocation` and
+`TestRunStopWorkerQuestionSteersToAskChannelPerClient`,
+`TestWorkerQuestion_Boundary_OverLimitHintIsStated`,
+`TestWorkerQuestion_Negative_UnsafeUnicodeDropped`,
+`TestWorkerQuestion_Positive_RefusedOutsideGovernedRoots` and
+`TestWorkerQuestion_Positive_QuestionToolHasPreToolRow` in
+`internal/agenthook/worker_question_test.go`. Order:
+`engine-worker-tab-question-refuse-20261125`.
 
 ## Platform notes
 

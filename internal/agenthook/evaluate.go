@@ -82,10 +82,24 @@ func evaluate(ctx context.Context, dialect Dialect, row Registration, in Invocat
 	return canonical, verdict
 }
 
-// judge resolves the governed root, checks the environment and dispatches the event.
+// judge resolves the governed root, checks the environment and dispatches the event. A worker
+// session's question-tool call and closing prose question are refused even where no governed
+// repository applies, since the refusal concerns the session role, not the repository.
 func judge(ctx context.Context, row Registration, canonical Canonical, in Invocation) Verdict {
+	if questionToolCall(row, canonical) {
+		// The question-tool rows exist only to refuse worker sessions; every other role keeps the
+		// tool as it was before the rows existed, so no environment or repository check runs for
+		// it (a controller session with LEFTHOOK=0 lost its question tool to Environment).
+		return evaluateWorkerQuestion(row, canonical, readSessionRole(in.Getenv))
+	}
 	root, verdict, ok := resolveGovernedRoot(ctx, row, canonical, in)
 	if !ok {
+		if verdict.Outcome == Deny {
+			return verdict
+		}
+		if worker := evaluateWorkerOutsideRoot(row, canonical, in); worker.Outcome == Deny {
+			return worker
+		}
 		return verdict
 	}
 	if verdict := Environment(in.Getenv); verdict.Outcome != Allow {
@@ -168,16 +182,17 @@ func checkpointWired(client string) bool {
 }
 
 // dispatch routes an evaluated hook invocation to the agent-traffic, stop, pre-edit,
-// post-tool or command evaluator for row.Client and row.Event.
+// post-tool or pre-tool evaluator for row.Client and row.Event.
 func dispatch(ctx context.Context, row Registration, canonical Canonical, root string, in Invocation) Verdict {
 	if agentTrafficEvent(row.Event) {
 		return evaluateAgentTraffic(ctx, row, canonical, root, in)
 	}
+	role := readSessionRole(in.Getenv)
 	if !checkpointWired(row.Client) {
 		if row.Event == EventStop {
-			return mergeStopChecks(evaluateStopQuestion(row, canonical), evaluateStopReviewThreads(ctx, root))
+			return mergeStopChecks(evaluateStopQuestionForRole(row, canonical, role), evaluateStopReviewThreads(ctx, root))
 		}
-		return evaluateCommand(ctx, canonical, root, in)
+		return evaluatePreTool(ctx, row, canonical, root, in, role)
 	}
 	switch row.Event {
 	case EventPreEdit:
@@ -185,10 +200,20 @@ func dispatch(ctx context.Context, row Registration, canonical Canonical, root s
 	case EventPostTool:
 		return evaluatePostTool(ctx, canonical, root, in)
 	case EventStop:
-		return evaluateStop(ctx, row, root, canonical, in)
+		return evaluateStopWithRole(ctx, row, root, canonical, in, role)
 	default:
-		return evaluateCommand(ctx, canonical, root, in)
+		return evaluatePreTool(ctx, row, canonical, root, in, role)
 	}
+}
+
+// evaluatePreTool checks worker question-tool restrictions on pre-tool calls before running command policy.
+func evaluatePreTool(ctx context.Context, row Registration, canonical Canonical, root string, in Invocation, role sessionRole) Verdict {
+	if row.Event == EventPreTool {
+		if verdict := evaluateWorkerQuestion(row, canonical, role); verdict.Outcome != Allow {
+			return verdict
+		}
+	}
+	return evaluateCommand(ctx, canonical, root, in)
 }
 
 // evaluateCommand runs the existing command policy and forge-text guard before checking SHAs.
@@ -268,16 +293,21 @@ func evaluatePostTool(ctx context.Context, canonical Canonical, root string, in 
 	return Verdict{Outcome: Skip, Reason: "Praetor checkpoint due: " + strings.Join(report.Actions, "; ")}
 }
 
-// evaluateStop runs every stop check on each pass: the prose-question check
+// evaluateStop runs every stop check on each pass, reading the session role from in.Getenv.
+func evaluateStop(ctx context.Context, row Registration, root string, canonical Canonical, in Invocation) Verdict {
+	return evaluateStopWithRole(ctx, row, root, canonical, in, readSessionRole(in.Getenv))
+}
+
+// evaluateStopWithRole runs every stop check on each pass: the prose-question check
 // (stop_question.go, no I/O), own PR reviews, the state ledger verify and the checkpoint (3.3: a stale or
 // unverifiable ledger blocks on its own, independent of whether a checkpoint is due). On the
 // first pass one deny lists each failing check, so the single continuation a block-once stop
 // grants is not spent on the question alone. On the repeated pass (StopActive) the question
 // is a stated skip and a still-failing ledger or checkpoint halts, naming what remains.
 // The question's stated skip survives an otherwise clean stop.
-func evaluateStop(ctx context.Context, row Registration, root string, canonical Canonical, in Invocation) Verdict {
+func evaluateStopWithRole(ctx context.Context, row Registration, root string, canonical Canonical, in Invocation, role sessionRole) Verdict {
 	reviews := evaluateStopReviewThreads(ctx, root)
-	question := evaluateStopQuestion(row, canonical)
+	question := evaluateStopQuestionForRole(row, canonical, role)
 	ledger := evaluateStopLedger(ctx, root, canonical)
 	checkpoint := evaluateStopCheckpoint(ctx, root, canonical, in)
 	return mergeStopChecks(question, ledger, checkpoint, reviews)

@@ -51,10 +51,16 @@ var (
 	tableRowLine = regexp.MustCompile(`^\s*\|`)
 )
 
-// evaluateStopQuestion judges the final message of a stop. Deny only for a closing prose
-// question; every other outcome is a Skip with the reason stated, or Allow for a message
-// that is judged and clean.
+// evaluateStopQuestion judges the final message of a stop for a non-worker session.
 func evaluateStopQuestion(row Registration, canonical Canonical) Verdict {
+	return evaluateStopQuestionForRole(row, canonical, sessionRole{})
+}
+
+// evaluateStopQuestionForRole judges the final message of a stop. Deny only for a closing prose
+// question; every other outcome is a Skip with the reason stated, or Allow for a message
+// that is judged and clean. A worker session is directed to the ask channel instead of the
+// client's structured question tool.
+func evaluateStopQuestionForRole(row Registration, canonical Canonical, role sessionRole) Verdict {
 	tool, known := questionTools[row.Client]
 	switch {
 	case !known:
@@ -67,11 +73,21 @@ func evaluateStopQuestion(row Registration, canonical Canonical) Verdict {
 	if !closesWithQuestion(canonical.Return) {
 		return Verdict{Outcome: Allow}
 	}
-	return Verdict{Outcome: Deny, Reason: "[BLOCKED BY HISS] The final message asks the operator in prose. " +
+	return Verdict{Outcome: Deny, Reason: stopQuestionRefusal(tool, role)}
+}
+
+// stopQuestionRefusal renders the closing-question refusal for a worker or controller session.
+func stopQuestionRefusal(tool string, role sessionRole) string {
+	if role.worker {
+		return "[BLOCKED BY HISS] worker session (" + SessionRoleEnv + "=" + workerSessionRole +
+			"): final message asks operator in prose; send questions " + role.askChannel() +
+			", or restate without question mark"
+	}
+	return "[BLOCKED BY HISS] The final message asks the operator in prose. " +
 		"Ask every question that offers a choice through the structured question tool (" + tool +
 		", or the client's own equivalent): re-ask the same choices there, then end the turn. " +
 		"When the client offers no structured question tool in this mode, restate the choice as a " +
-		"decision or a statement without a question."}
+		"decision or a statement without a question."
 }
 
 // closesWithQuestion reports whether the closing paragraph of text contains a sentence that

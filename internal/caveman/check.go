@@ -413,6 +413,13 @@ func isDefaultIgnorableRune(r rune) bool {
 		unicode.Is(unicode.Variation_Selector, r)
 }
 
+// IsUnsafeTextRune reports whether runtime text must not carry r: a Unicode line or paragraph
+// separator, a default-ignorable rune (isDefaultIgnorableRune) or a control character other than
+// tab. checkLineControls refuses the same runes in a line.
+func IsUnsafeTextRune(r rune) bool {
+	return r == '\u2028' || r == '\u2029' || isDefaultIgnorableRune(r) || isUnsafeControlRune(r)
+}
+
 func isUnsafeControlRune(r rune) bool {
 	return r != '\t' && unicode.IsControl(r)
 }
