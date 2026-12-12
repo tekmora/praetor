@@ -1,0 +1,2 @@
+type: fixed
+title: 'Dedupe hashes Go function bodies under three statements once their printed span reaches twelve lines and hashes outermost composite literals of at least twelve printed lines as clone units. Upgrade note: the lexical renaming changes the native hash of groups whose bodies shadow a local or key a map or slice literal by a local name; run praetorctl dedupe scan --json . after upgrading and update each HISS-19 fingerprint that no longer prefixes a reported native hash (path-only and lines-only entries are unaffected)'
