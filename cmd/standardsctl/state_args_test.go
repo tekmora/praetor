@@ -4,7 +4,6 @@
 package main
 
 import (
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -133,9 +132,6 @@ func TestStateHistoryCommandListsBothLayouts(t *testing.T) {
 	const leaf = "STATE.history-20260926T101500.123456789Z.md"
 	working := filepath.Join(dir, state.WorkingDirName)
 	archive := filepath.Join(working, "archive")
-	if err := os.Mkdir(archive, 0o700); err != nil {
-		t.Fatal(err)
-	}
 	writeFixtureFile(t, working, leaf, "legacy\n")
 	writeFixtureFile(t, archive, leaf, "new\n")
 	out, err := captureStdout(t, func() error {
