@@ -5,11 +5,14 @@ package adopt
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/cordanaLLM/praetor/internal/agentcontext"
 	"github.com/cordanaLLM/praetor/internal/config"
+	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/testsupport"
 )
 
@@ -29,7 +32,7 @@ func TestRepositoryChecksEditorSelection(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			initTestGit(t, root)
-			mustWrite(t, filepath.Join(root, ".windsurfrules"), "stale\n")
+			mustWrite(t, filepath.Join(root, ".windsurfrules"), agentcontext.ProjectionFrame(".windsurfrules")+"stale\n")
 			if tc.tracked {
 				checkGit(t, root, "add", ".windsurfrules")
 			}
@@ -127,5 +130,51 @@ func TestRepositoryChecksRustMSRV(t *testing.T) {
 				t.Fatalf("missing %q: %s %v", tc.want, line, err)
 			}
 		})
+	}
+}
+
+// TestEditorSelectionUsesIndexedOwnership checks ownership against the staged snapshot even when working bytes differ.
+func TestEditorSelectionUsesIndexedOwnership(t *testing.T) {
+	root := t.TempDir()
+	initTestGit(t, root)
+	name := "CLAUDE.md"
+	file := filepath.Join(root, name)
+	generated := agentcontext.ProjectionFrame(name)
+	for _, tc := range []struct {
+		staged, working string
+		fail            bool
+	}{
+		{"authored\n", generated, false},
+		{generated, "authored\n", true},
+	} {
+		mustWrite(t, file, tc.staged)
+		checkGit(t, root, "add", name)
+		mustWrite(t, file, tc.working)
+		line, err := AuditEditorSelection(t.Context(), &config.Manifest{AgentClients: []string{}}, root)
+		checkRepositoryVerdict(t, line, err, tc.fail, "editor-selection")
+	}
+}
+
+// TestEditorSelectionNestedRootAndUnreadableIndex checks repository-relative index lookups and bounded error reporting.
+func TestEditorSelectionNestedRootAndUnreadableIndex(t *testing.T) {
+	root := t.TempDir()
+	initTestGit(t, root)
+	nested, err := os.MkdirTemp(root, "nested-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "CLAUDE.md"
+	manifest := &config.Manifest{AgentClients: []string{}}
+	mustWrite(t, filepath.Join(root, name), agentcontext.ProjectionFrame(name))
+	checkGit(t, root, "add", name)
+	mustWrite(t, filepath.Join(nested, name), "nested authored text")
+	checkGit(t, nested, "add", name)
+	line, err := AuditEditorSelection(t.Context(), manifest, nested)
+	checkRepositoryVerdict(t, line, err, false, "editor-selection")
+	mustWrite(t, filepath.Join(nested, name), strings.Repeat("x", contextopt.MaxSourceBytes+1))
+	checkGit(t, nested, "add", name)
+	_, err = AuditEditorSelection(t.Context(), manifest, nested)
+	if err == nil || !strings.Contains(err.Error(), "read indexed agent context CLAUDE.md") {
+		t.Fatalf("expected named error on oversized index blob, got %v", err)
 	}
 }

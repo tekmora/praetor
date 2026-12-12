@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cordanaLLM/praetor/internal/agentcontext"
 	"github.com/cordanaLLM/praetor/internal/clientjson"
 	"github.com/cordanaLLM/praetor/internal/config"
 )
@@ -156,10 +157,11 @@ func TestRenovateEngineUnsafeInputs(t *testing.T) {
 	}
 }
 
+// TestExcludedContextAdoptionAction checks that adoption names stale generated context and preserves excluded authored files.
 func TestExcludedContextAdoptionAction(t *testing.T) {
 	root := t.TempDir()
 	initTestGit(t, root)
-	mustWrite(t, filepath.Join(root, ".windsurfrules"), "stale\n")
+	mustWrite(t, filepath.Join(root, ".windsurfrules"), agentcontext.ProjectionFrame(".windsurfrules")+"stale\n")
 	checkGit(t, root, "add", ".windsurfrules")
 	s := &adoptSession{repoPath: root, report: &AdoptReport{}}
 	if err := reportExcludedContext(t.Context(), s, []string{"claude"}, []string{".windsurfrules"}); err != nil {
@@ -171,7 +173,7 @@ func TestExcludedContextAdoptionAction(t *testing.T) {
 	if len(s.report.Warnings) != 1 || !strings.Contains(s.report.Warnings[0], "delete tracked .windsurfrules") {
 		t.Fatalf("CLI/MCP warning missing deletion action: %+v", s.report.Warnings)
 	}
-	if got := mustRead(t, filepath.Join(root, ".windsurfrules")); got != "stale\n" {
+	if got := mustRead(t, filepath.Join(root, ".windsurfrules")); got != agentcontext.ProjectionFrame(".windsurfrules")+"stale\n" {
 		t.Fatal("adoption deleted an operator file")
 	}
 }

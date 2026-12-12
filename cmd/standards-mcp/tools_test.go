@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/adopt"
+	"github.com/cordanaLLM/praetor/internal/agentcontext"
 	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/docdistill"
 	"github.com/cordanaLLM/praetor/internal/hindsight"
@@ -104,7 +105,7 @@ func TestServer_CompileContextCavemanLint(t *testing.T) {
 		"and extend the code that is already there. Two implementations of one behavior are a defect: they " +
 		"drift, and the second one stops matching the first.\n"
 	writeFixtureFile(t, root, "AGENTS.md", string(agents)+prose)
-	writeFixtureFile(t, root, "CLAUDE.md", "stale projection\n")
+	writeFixtureFile(t, root, "CLAUDE.md", agentcontext.ProjectionFrame("CLAUDE.md")+"stale projection\n")
 	expectError(t, "prose compile", callTool(t, srv, "standards_compile_context", nil), "context written, but compile-context --verify will fail")
 	if claude, err := os.ReadFile(filepath.Join(root, "CLAUDE.md")); err != nil || !strings.Contains(string(claude), "@AGENTS.md") || strings.Contains(string(claude), "Two implementations") {
 		t.Fatalf("a prose compile must still write the targets: %v", err)

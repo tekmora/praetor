@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cordanaLLM/praetor/internal/agentcontext"
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 )
 
@@ -289,5 +290,45 @@ func TestCheckOutputPathAppliesTheWritersContentRefusals(t *testing.T) {
 				t.Fatalf("refuse=%t, got %v", tc.refuse, err)
 			}
 		})
+	}
+}
+
+// TestAuthoredVendorRefusalPreservesWholeCompile checks that an authored target prevents changes to earlier projection outputs.
+func TestAuthoredVendorRefusalPreservesWholeCompile(t *testing.T) {
+	root := skillFixture(t)
+	source := filepath.Join(root, "AGENTS.md")
+	writeCanonicalFixture(t, source, fixtureSource)
+	const original = "Authored project rules\n"
+	name := filepath.Join(root, ".codex", "rules.md")
+	writeOutputFixture(t, name, original)
+	err := compileFixture(t, root)
+	if err == nil || !strings.Contains(err.Error(), "refusing to overwrite authored vendor context") || !strings.Contains(err.Error(), ".codex/rules.md") {
+		t.Fatalf("expected named authored target refusal, got %v", err)
+	}
+	expectOutputFixture(t, source, fixtureSource)
+	expectOutputFixture(t, name, original)
+	if _, err := os.Stat(filepath.Join(root, "CLAUDE.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("earlier output changed: %v", err)
+	}
+}
+
+// TestVendorSnapshotRefusesNewAuthoredBytesAtPublication checks that ownership changes between inspection and replacement are rejected.
+func TestVendorSnapshotRefusesNewAuthoredBytesAtPublication(t *testing.T) {
+	root := t.TempDir()
+	const name = "CLAUDE.md"
+	file := filepath.Join(root, name)
+	for _, present := range []bool{false, true} {
+		if present {
+			writeOutputFixture(t, file, agentcontext.ProjectionFrame(name))
+		}
+		options, err := vendorSnapshot(t.Context(), root, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeOutputFixture(t, file, "authored while compiling\n")
+		if err := contextopt.ReplaceSnapshotIn(t.Context(), root, name, []byte(agentcontext.ProjectionFrame(name)), options); err == nil {
+			t.Fatal("replaced authored content added after observation")
+		}
+		expectOutputFixture(t, file, "authored while compiling\n")
 	}
 }

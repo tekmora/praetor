@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"github.com/cordanaLLM/praetor/internal/agentcontext"
 	"os"
 	"path/filepath"
 	"testing"
@@ -150,10 +151,10 @@ func TestCompileContextWritesRealOutputDescendants(t *testing.T) {
 				targetArg = out
 			}
 			stale := filepath.Join(out, ".codex", "rules.md")
-			writePathFixture(t, stale, "replace me\n")
+			writePathFixture(t, stale, agentcontext.ProjectionFrame(".codex/rules.md")+"replace me\n")
 			written := callTool(t, srv, "standards_compile_context", map[string]any{"target_dir": targetArg})
 			expectText(t, "real output directory", written, "[COMPILED] .codex/rules.md")
-			if got := readPathFixture(t, stale); got == "replace me\n" {
+			if got := readPathFixture(t, stale); got == agentcontext.ProjectionFrame(".codex/rules.md")+"replace me\n" {
 				t.Errorf("%s was not rewritten", stale)
 			}
 			verified := callTool(t, srv, "standards_compile_context", map[string]any{"target_dir": targetArg, "verify_only": true})
