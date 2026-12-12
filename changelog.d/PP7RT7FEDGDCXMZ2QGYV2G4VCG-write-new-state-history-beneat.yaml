@@ -1,3 +1,4 @@
 type: changed
-title: Write new state history beneath the archive directory and list both current and legacy archives with state history.
+title: State sync writes new history under .workingdir/archive/. Use praetorctl state history to list both current and legacy paths.
+breaking: true
 issue: '#2119'
