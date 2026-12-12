@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,24 +25,30 @@ type fakeJobTimeoutReader struct {
 	historyErrs map[string]error
 	jobs        map[int64][]WorkflowJobRecord
 	jobsErrs    map[int64]error
+	blockedRun  int64
+	mu          sync.Mutex
 	jobsCalls   []int64
 }
 
-func (f *fakeJobTimeoutReader) WorkflowPermissions(context.Context) (LiveWorkflowPermissions, error) {
-	return LiveWorkflowPermissions{}, ErrNotImplemented
-}
-
-func (f *fakeJobTimeoutReader) WorkflowRunHistory(_ context.Context, workflow, _ string) (WorkflowRunHistory, error) {
+// WorkflowCompletedRuns returns the fixture's branch history for workflow.
+func (f *fakeJobTimeoutReader) WorkflowCompletedRuns(_ context.Context, workflow, _ string) ([]WorkflowRunRecord, error) {
 	if f.historyErrs != nil {
 		if err := f.historyErrs[workflow]; err != nil {
-			return WorkflowRunHistory{}, err
+			return nil, err
 		}
 	}
-	return f.histories[workflow], nil
+	return f.histories[workflow].Completed, nil
 }
 
-func (f *fakeJobTimeoutReader) WorkflowRunJobs(_ context.Context, runID int64) ([]WorkflowJobRecord, error) {
+// WorkflowRunJobs returns the configured jobs or stalls the configured run until cancellation.
+func (f *fakeJobTimeoutReader) WorkflowRunJobs(ctx context.Context, runID int64) ([]WorkflowJobRecord, error) {
+	f.mu.Lock()
 	f.jobsCalls = append(f.jobsCalls, runID)
+	f.mu.Unlock()
+	if runID == f.blockedRun {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	if f.jobsErrs != nil {
 		if err := f.jobsErrs[runID]; err != nil {
 			return nil, err
@@ -179,6 +186,16 @@ func TestJobTimeout_PathNaming(t *testing.T) {
 	if !strings.Contains(offlineOut, "[INFO] job-timeout: static path only (--offline)") {
 		t.Errorf("offline output must name static path reason; got:\n%s", offlineOut)
 	}
+	skippedOut, err := AuditJobTimeouts(t.Context(), JobTimeoutOptions{
+		Root: root, Today: time.Now(), OfflineReason: "forge not read, skipped: gh refused the token read: keyring locked", Skipped: true,
+	})
+	if err != nil {
+		t.Fatalf("skipped error: %v", err)
+	}
+	wantSkip := "[SKIP] job-timeout: measured path not run, static path only (forge not read, skipped: gh refused the token read: keyring locked)"
+	if !strings.Contains(skippedOut, wantSkip) || strings.Contains(skippedOut, "[INFO] job-timeout: static path only") {
+		t.Errorf("a skipped forge read must read [SKIP] with its reason; got:\n%s", skippedOut)
+	}
 	reader := &fakeJobTimeoutReader{
 		histories: map[string]WorkflowRunHistory{
 			"a.yml": {Known: true, Completed: []WorkflowRunRecord{{ID: 10, Conclusion: "success"}}},
@@ -292,7 +309,7 @@ func TestJobMatches_MatrixAndPrefix(t *testing.T) {
 	}
 }
 
-// When WorkflowRunHistory fails: the job is static and [INFO] line names "could not be read" with error text.
+// When the completed runs listing fails, the job is static and the INFO line includes the error.
 func TestJobTimeout_Unreadable_HistoryFailsJobStatic(t *testing.T) {
 	root := t.TempDir()
 	writeWorkflow(t, root, "ci.yml", "on: push\njobs:\n  j:\n    timeout-minutes: 10\n    steps:\n      - run: echo 1\n")
@@ -404,7 +421,7 @@ func liveJobTimeoutException(rel, reason string) []config.Exception {
 	}}
 }
 
-// singleRunJobTimeoutReader builds a fake ActionsReader with one successful run on workflow and jobs.
+// singleRunJobTimeoutReader builds a reader with one successful run on workflow and jobs.
 func singleRunJobTimeoutReader(workflow string, jobs ...WorkflowJobRecord) *fakeJobTimeoutReader {
 	return &fakeJobTimeoutReader{
 		histories: map[string]WorkflowRunHistory{
@@ -416,7 +433,7 @@ func singleRunJobTimeoutReader(workflow string, jobs ...WorkflowJobRecord) *fake
 
 // assertExcusedJobTimeoutPass writes workflow name, runs AuditJobTimeouts under a live exception,
 // and checks that the [PASS] line carries wantPass with no [WARN] lines.
-func assertExcusedJobTimeoutPass(t *testing.T, name, content string, reader ActionsReader, offlineReason, reason, wantPass string) {
+func assertExcusedJobTimeoutPass(t *testing.T, name, content string, reader JobTimeoutReader, offlineReason, reason, wantPass string) {
 	t.Helper()
 	root := t.TempDir()
 	writeWorkflow(t, root, name, content)
@@ -613,4 +630,142 @@ func TestJobTimeout_ExcusedKind_Boundary_UnusedException(t *testing.T) {
 	if strings.Contains(out, "; excuses ") || strings.Contains(out, "excuses job ") || strings.Contains(out, "excepted until") {
 		t.Errorf("zero-finding workflow must print no excused-job text; got:\n%s", out)
 	}
+}
+
+// TestJobTimeout_ReadBudgetRetainsMeasurements checks a partial history and the fallback-name limit.
+func TestJobTimeout_ReadBudgetRetainsMeasurements(t *testing.T) {
+	root := t.TempDir()
+	var content strings.Builder
+	content.WriteString("on: push\njobs:\n  measured:\n    timeout-minutes: 10\n    steps:\n      - run: echo 1\n")
+	const fallbackJobs = maxJobTimeoutFallbackNames + 2
+	for i := 0; i < fallbackJobs; i++ {
+		fmt.Fprintf(&content, "  unmeasured-%02d:\n    timeout-minutes: 121\n    steps:\n      - run: echo 1\n", i)
+	}
+	writeWorkflow(t, root, "partial.yml", content.String())
+	reader := singleRunJobTimeoutReader("partial.yml", jobDurationRecord("measured", 20))
+	history := reader.histories["partial.yml"]
+	history.Completed = append(history.Completed, WorkflowRunRecord{ID: 2, Conclusion: "success"})
+	reader.histories["partial.yml"] = history
+	reader.blockedRun = 2
+	for i := 0; i < jobTimeoutReadWorkers; i++ {
+		name := fmt.Sprintf("stall-%d.yml", i)
+		writeWorkflow(t, root, name, "on: push\njobs:\n  queued:\n    timeout-minutes: 121\n    steps:\n      - run: echo 1\n")
+		reader.histories[name] = WorkflowRunHistory{Completed: []WorkflowRunRecord{{ID: reader.blockedRun, Conclusion: "success"}}}
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	out, err := AuditJobTimeouts(ctx, JobTimeoutOptions{Root: root, Reader: reader, Branch: "main"})
+	if err != nil || ctx.Err() != nil {
+		t.Fatalf("audit: %v, parent context: %v", err, ctx.Err())
+	}
+	for _, want := range []string{
+		"measured path for 1 jobs",
+		"job measured: timeout-minutes 10 is below 1.25 x measured duration 20.0m (cancel risk)",
+		"job unmeasured-09: timeout-minutes 121 is above 120m bound",
+		fmt.Sprintf("forge read budget expired (jobs using static path: %d): partial.yml/unmeasured-00", fallbackJobs+jobTimeoutReadWorkers),
+		"partial.yml/unmeasured-07",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "partial.yml/unmeasured-08") || strings.Contains(out, "partial.yml/measured") {
+		t.Errorf("fallback names must be bounded and omit measured jobs:\n%s", out)
+	}
+	if strings.Count(out, "job queued: timeout-minutes 121 is above 120m bound") != jobTimeoutReadWorkers ||
+		len(reader.jobsCalls) != jobTimeoutReadWorkers+1 {
+		t.Errorf("expected static findings even for the workflow whose jobs were never requested, calls=%v:\n%s", reader.jobsCalls, out)
+	}
+}
+
+type concurrentJobTimeoutReader struct {
+	*fakeJobTimeoutReader
+	started  chan struct{}
+	release  chan struct{}
+	listings map[string]int
+	active   int
+	peak     int
+}
+
+// WorkflowCompletedRuns counts simultaneous listings and holds them until the test releases them.
+func (r *concurrentJobTimeoutReader) WorkflowCompletedRuns(ctx context.Context, workflow, branch string) ([]WorkflowRunRecord, error) {
+	r.mu.Lock()
+	r.listings[workflow]++
+	r.active++
+	r.peak = max(r.peak, r.active)
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		r.active--
+		r.mu.Unlock()
+	}()
+	select {
+	case r.started <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	select {
+	case <-r.release:
+		return r.fakeJobTimeoutReader.WorkflowCompletedRuns(ctx, workflow, branch)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// TestJobTimeout_ConcurrentListingsOncePerWorkflow checks the worker bound and full measurement.
+func TestJobTimeout_ConcurrentListingsOncePerWorkflow(t *testing.T) {
+	const workflows = jobTimeoutReadWorkers + 2
+	root := t.TempDir()
+	reader := &concurrentJobTimeoutReader{
+		fakeJobTimeoutReader: &fakeJobTimeoutReader{
+			histories: make(map[string]WorkflowRunHistory),
+			jobs:      map[int64][]WorkflowJobRecord{1: {jobDurationRecord("one", 8), jobDurationRecord("two", 8)}},
+		},
+		started: make(chan struct{}, workflows), release: make(chan struct{}), listings: make(map[string]int),
+	}
+	for i := 0; i < workflows; i++ {
+		name := fmt.Sprintf("w-%02d.yml", i)
+		writeWorkflow(t, root, name, "on: push\njobs:\n  one:\n    timeout-minutes: 10\n    steps:\n      - run: echo 1\n"+
+			"  two:\n    timeout-minutes: 10\n    steps:\n      - run: echo 2\n")
+		reader.histories[name] = WorkflowRunHistory{Completed: []WorkflowRunRecord{{ID: 1, Conclusion: "success"}}}
+	}
+	releaseJobTimeoutListings(t, reader)
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	out, err := AuditJobTimeouts(ctx, JobTimeoutOptions{Root: root, Reader: reader, Branch: "main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reader.peak != jobTimeoutReadWorkers || len(reader.listings) != workflows || len(reader.jobsCalls) != workflows {
+		t.Fatalf("peak=%d, listings=%v, jobs calls=%v", reader.peak, reader.listings, reader.jobsCalls)
+	}
+	for name, calls := range reader.listings {
+		if calls != 1 {
+			t.Errorf("%s listed %d times, want one", name, calls)
+		}
+	}
+	if !strings.Contains(out, fmt.Sprintf("measured path for %d jobs (forge runs of main), static path for 0 jobs", 2*workflows)) {
+		t.Fatalf("expected all jobs measured:\n%s", out)
+	}
+}
+
+// releaseJobTimeoutListings waits for the full worker batch with a bounded wait.
+func releaseJobTimeoutListings(t *testing.T, reader *concurrentJobTimeoutReader) {
+	t.Helper()
+	done := make(chan struct{})
+	t.Cleanup(func() { <-done })
+	go func() {
+		defer close(done)
+		defer close(reader.release)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		for i := 0; i < jobTimeoutReadWorkers; i++ {
+			select {
+			case <-reader.started:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
 }

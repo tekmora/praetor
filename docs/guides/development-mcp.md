@@ -609,8 +609,12 @@ is exempt; an expression value (`${{ ... }}`) is reported as not judged, by name
 the static path warns on any declared value above 120 minutes; when the forge is readable, the
 measured path reads up to the latest 3 successful runs on the default branch and warns on a
 declared value below 1.25 x slowest run S (cancel risk) or above max(30, 4 x S) (runaway),
-falling back to the static path for jobs without measurements. During warn-only rollout, findings
-emit `[WARN]` lines and the gate passes, silenced by a dated `job-timeout` exception. The excused
+falling back to the static path for jobs without measurements. The CLI audit lists completed runs
+once per workflow, with up to four workers and at most 100 jobs read per run. These reads share a
+budget of one quarter of the remaining audit time, capped at two minutes. If it expires, the
+gate keeps the measurements it has and reports the total number of jobs that fell back due to
+expiry, with up to eight workflow/job names in file and job order. During warn-only rollout,
+findings emit `[WARN]` lines and the gate passes, silenced by a dated `job-timeout` exception. The excused
 `[PASS]` line names each excused job and its kind (`cancel-risk`, `runaway`, `static-ceiling`,
 `missing-timeout` or `unreadable-timeout`), so an exception never hides which risk it covers.
 

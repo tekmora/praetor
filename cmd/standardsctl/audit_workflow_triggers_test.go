@@ -160,7 +160,7 @@ func TestAuditWorkflowTriggers_CLI_ExternalReusable(t *testing.T) {
 	t.Cleanup(func() { actionsForgeEndpoint, resolveActionsToken = origEndpoint, origToken })
 	actionsForgeEndpoint = server.URL
 	token := "test-token"
-	resolveActionsToken = func(context.Context) string { return token }
+	resolveActionsToken = func(context.Context) (string, string) { return token, "" }
 
 	root := t.TempDir()
 	writeFixtureFile(t, root, ".github/workflows/ci.yml", "on:\n  pull_request:\n"+

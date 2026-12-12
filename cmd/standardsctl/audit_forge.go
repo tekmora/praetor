@@ -34,10 +34,30 @@ var (
 	// at a stand-in forge; nothing else changes it.
 	actionsForgeEndpoint = util.DefaultGitHubAPIBase
 	// resolveActionsToken finds the token the live forge checks read with: GITHUB_TOKEN,
-	// GH_TOKEN, then the gh CLI session. TestMain replaces it, so no test reads the operator's
-	// credential or asks the real forge.
-	resolveActionsToken = func(ctx context.Context) string { return util.ResolveAuthTokenContext(ctx, "") }
+	// GH_TOKEN, then the gh CLI session, and the reason a gh on PATH refused the read for a
+	// temporary cause (util.ResolveAuthTokenRefusal). TestMain replaces it, so no test reads
+	// the operator's credential or asks the real forge.
+	resolveActionsToken = func(ctx context.Context) (string, string) { return util.ResolveAuthTokenRefusal(ctx, "") }
 )
+
+// missingForgeLogin is the reason a live forge check gives when no token was found.
+const missingForgeLogin = "no forge token: set GITHUB_TOKEN or GH_TOKEN, or sign in with gh"
+
+// actionsToken resolves the live forge checks' token, or the reason they are not made: a gh
+// that refused the token read for a temporary cause, such as a guard wrapper while the login
+// keyring is locked, is a skip naming that refusal (skipped), reported at once instead of after
+// the forge deadline and never as a pass; no token at all is missingForgeLogin.
+func actionsToken(ctx context.Context) (token, notMade string, skipped bool) {
+	token, refusal := resolveActionsToken(ctx)
+	switch {
+	case refusal != "":
+		return "", "forge not read, skipped: gh refused the token read: " + refusal, true
+	case token == "":
+		return "", missingForgeLogin, false
+	default:
+		return token, "", false
+	}
+}
 
 // visibilityReader reads what visibility the repository has on the forge: forge.GitHubDriver,
 // or a stand-in in tests.
@@ -49,11 +69,19 @@ type visibilityReader interface {
 // Actions reads, the branch protection read and the repository visibility read go through the
 // same driver.
 type actionsForge struct {
-	reader     forge.ActionsReader
+	reader     auditActionsReader
 	protection protectionReader
 	visibility visibilityReader
 	runs       *forge.WorkflowRunReport
 	notMade    string
+	// skipped marks a notMade that a temporary refusal caused (actionsToken).
+	skipped bool
+}
+
+// auditActionsReader supplies the live Actions checks and job duration measurements.
+type auditActionsReader interface {
+	forge.ActionsReader
+	forge.JobTimeoutReader
 }
 
 // openActionsForge decides whether the live forge checks may ask the forge: not with
@@ -70,9 +98,9 @@ func openActionsForge(ctx context.Context, rootDir string, repo config.Repositor
 	if err := verifyOriginIdentity(ctx, rootDir, actionsForgeHost, repo.Owner, repo.Name); err != nil {
 		return actionsForge{notMade: err.Error()}
 	}
-	token := resolveActionsToken(ctx)
+	token, notMade, skipped := actionsToken(ctx)
 	if token == "" {
-		return actionsForge{notMade: "no forge token: set GITHUB_TOKEN or GH_TOKEN, or sign in with gh"}
+		return actionsForge{notMade: notMade, skipped: skipped}
 	}
 	driver := forge.NewGitHubDriver(token, actionsForgeEndpoint)
 	driver.SetRepository(repo.Owner, repo.Name)

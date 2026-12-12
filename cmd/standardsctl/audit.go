@@ -226,8 +226,15 @@ func runAuditGates(ctx context.Context, manifest *config.Manifest, opts *auditOp
 		func() error { return auditLiveForge(ctx, manifest, rootDir, &opts.effective.Policy, opts.offline) },
 		func() error { return auditExpiredExceptions(manifest, time.Now()) },
 	}
+	return runAuditGateSequence(ctx, gates)
+}
 
+// runAuditGateSequence stops on a failed gate or an exhausted audit context.
+func runAuditGateSequence(ctx context.Context, gates []func() error) error {
 	for i := 0; i < len(gates) && i < maxAuditGates; i++ {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("audit stopped before the next gate: %w", err)
+		}
 		if err := gates[i](); err != nil {
 			return err
 		}
@@ -594,9 +601,9 @@ func auditWorkflowTriggers(ctx context.Context, manifest *config.Manifest, rootD
 	case offline:
 		notRead = "--offline"
 	default:
-		token := resolveActionsToken(ctx)
+		token, notMade, _ := actionsToken(ctx)
 		if token == "" {
-			notRead = "no forge token: set GITHUB_TOKEN or GH_TOKEN, or sign in with gh"
+			notRead = notMade
 		} else {
 			reader = forge.NewGitHubDriver(token, actionsForgeEndpoint)
 		}
@@ -640,6 +647,7 @@ func auditJobTimeouts(ctx context.Context, manifest *config.Manifest, rootDir st
 		Today:         time.Now(),
 		Reader:        live.reader,
 		OfflineReason: offlineReason,
+		Skipped:       live.skipped,
 		Branch:        branch,
 	})
 	if err != nil {

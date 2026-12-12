@@ -154,6 +154,19 @@ func TestWorkflowRunHistory_Positive_CompletedRunsOnBranch(t *testing.T) {
 	}
 }
 
+// TestWorkflowCompletedRuns_EmptyPage checks that duration reads stop after an empty branch page.
+func TestWorkflowCompletedRuns_EmptyPage(t *testing.T) {
+	gh, fake := runsForge(t, respond(t, http.StatusOK, runsBody(0)))
+	runs, err := gh.WorkflowCompletedRuns(t.Context(), "ci.yml", "main")
+	if err != nil || len(runs) != 0 {
+		t.Fatalf("completed runs = %v, err = %v", runs, err)
+	}
+	if len(fake.requests) != 1 || fake.requests[0].Path != ciRunsPath ||
+		fake.requests[0].Query != "branch=main&per_page=20&status=completed" {
+		t.Fatalf("requests = %+v, want one completed branch listing", fake.requests)
+	}
+}
+
 // TestWorkflowRunHistory_HeadSHADecodes preserves commit identity from the live runs response.
 func TestWorkflowRunHistory_HeadSHADecodes(t *testing.T) {
 	const head = "1234567890abcdef1234567890abcdef12345678"

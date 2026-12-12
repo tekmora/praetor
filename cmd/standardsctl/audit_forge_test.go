@@ -59,7 +59,7 @@ func pointLiveChecksAt(t *testing.T, url string) {
 	t.Helper()
 	endpoint, token := actionsForgeEndpoint, resolveActionsToken
 	actionsForgeEndpoint = url
-	resolveActionsToken = func(context.Context) string { return "stub-token" }
+	resolveActionsToken = func(context.Context) (string, string) { return "stub-token", "" }
 	t.Cleanup(func() { actionsForgeEndpoint, resolveActionsToken = endpoint, token })
 }
 
@@ -431,8 +431,20 @@ func TestAuditLiveBranchProtection_Boundary_NotComparedIsNamed(t *testing.T) {
 	if n := unprotected.requestCount(); n != 0 {
 		t.Fatalf("--offline asked the forge %d times", n)
 	}
-	resolveActionsToken = func(context.Context) string { return "" }
+	resolveActionsToken = func(context.Context) (string, string) { return "", "" }
 	mustContain(t, audit(f), "[SKIP] Live branch protection not compared with the forge: no forge token")
+
+	// A gh guard wrapper refusing the token read while the login keyring is locked (exit 75,
+	// util.ResolveAuthTokenRefusal) is a skip naming its line, reported without asking the forge.
+	locked := "gh_guard: keyring locked: keyring memo reads locked since 2026-12-10 04:44:25 (probe after gh failure)"
+	lockedFixture := protectedFixture(t, false, "", unprotected)
+	resolveActionsToken = func(context.Context) (string, string) { return "", locked }
+	lockedOut := audit(lockedFixture)
+	mustContain(t, lockedOut,
+		"[SKIP] Live branch protection not compared with the forge: forge not read, skipped: gh refused the token read: "+locked)
+	if n := unprotected.requestCount(); n != 0 {
+		t.Fatalf("a refused token read asked the forge %d times", n)
+	}
 
 	refused := &forgeStub{rulesStatus: http.StatusForbidden}
 	mustContain(t, audit(protectedFixture(t, false, "", refused)),

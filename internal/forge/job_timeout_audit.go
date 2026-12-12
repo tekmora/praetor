@@ -10,6 +10,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -33,7 +34,15 @@ const (
 	runawayMultiplier           = 4.0
 	cancelRiskMultiplier        = 1.25
 	maxWorkflowRuns             = 3
+	jobTimeoutReadWorkers       = 4
+	maxJobTimeoutFallbackNames  = 8
 )
+
+// JobTimeoutReader supplies the completed branch runs and per-run jobs used to measure durations.
+type JobTimeoutReader interface {
+	WorkflowCompletedRuns(ctx context.Context, workflow, branch string) ([]WorkflowRunRecord, error)
+	WorkflowRunJobs(ctx context.Context, runID int64) ([]WorkflowJobRecord, error)
+}
 
 // JobTimeoutOptions is what AuditJobTimeouts reads: the repository root, the manifest's
 // exceptions list (the check reads the entries of config.ExceptionRuleJobTimeout), the day
@@ -42,9 +51,12 @@ type JobTimeoutOptions struct {
 	Root          string
 	Exceptions    []config.Exception
 	Today         time.Time
-	Reader        ActionsReader
+	Reader        JobTimeoutReader
 	OfflineReason string
-	Branch        string
+	// Skipped marks an OfflineReason that a temporary refusal of the forge read caused, such
+	// as a gh guard wrapper while the login keyring is locked: the path line reads [SKIP].
+	Skipped bool
+	Branch  string
 }
 
 type jobTimeoutFinding struct {
@@ -63,9 +75,9 @@ type jobVerdict struct {
 }
 
 type workflowRunMetrics struct {
-	slowest      map[string]float64
-	hadReadError bool
-	readErr      string
+	slowest       map[string]float64
+	readErr       string
+	budgetExpired bool
 }
 
 type workflowAuditResult struct {
@@ -75,6 +87,9 @@ type workflowAuditResult struct {
 	noSuccessCount  int
 	unreadableCount int
 	readErr         string
+	fallbackCount   int
+	fallbackNames   []string
+	err             error
 }
 
 // AuditJobTimeouts checks workflow jobs for timeout-minutes declarations and duration limits.
@@ -83,59 +98,98 @@ func AuditJobTimeouts(ctx context.Context, opts JobTimeoutOptions) (string, erro
 	if err != nil {
 		return "", err
 	}
-	if len(files) > maxWorkflowFiles {
-		files = files[:maxWorkflowFiles]
-	}
 	canMeasure := opts.Reader != nil && opts.OfflineReason == "" && opts.Branch != ""
-	entries := config.ExceptionsFor(opts.Exceptions, config.ExceptionRuleJobTimeout)
-	var allFindings []jobTimeoutFinding
-	var infoLines []string
-	measuredCount, noSuccessCount, unreadableCount := 0, 0, 0
-	var firstReadErr string
-	for _, file := range files {
-		res, err := auditWorkflowJobTimeouts(ctx, file, opts, canMeasure)
-		if err != nil {
-			return "", err
+	readCtx, cancel := WithWorkflowRunReadBudget(ctx)
+	defer cancel()
+	results := auditJobTimeoutWorkflows(readCtx, files, opts, canMeasure)
+	var report workflowAuditResult
+	for i := 0; i < len(results) && i < maxWorkflowFiles; i++ {
+		if results[i].err != nil {
+			return "", results[i].err
 		}
-		allFindings = append(allFindings, res.findings...)
-		infoLines = append(infoLines, res.infos...)
-		measuredCount += res.measuredCount
-		noSuccessCount += res.noSuccessCount
-		unreadableCount += res.unreadableCount
-		if firstReadErr == "" && res.readErr != "" {
-			firstReadErr = res.readErr
-		}
+		report.merge(results[i])
 	}
-	staticCount := noSuccessCount + unreadableCount
-	pathInfo := formatJobTimeoutPathInfo(canMeasure, opts, measuredCount, staticCount, noSuccessCount, unreadableCount, firstReadErr)
-	var lines []string
-	lines = append(lines, pathInfo)
-	lines = append(lines, infoLines...)
-	lines = append(lines, applyExceptions(allFindings, entries, opts.Today)...)
+	entries := config.ExceptionsFor(opts.Exceptions, config.ExceptionRuleJobTimeout)
+	lines := []string{formatJobTimeoutPathInfo(canMeasure, opts, report)}
+	lines = append(lines, report.infos...)
+	lines = append(lines, applyExceptions(report.findings, entries, opts.Today)...)
 	lines = append(lines, "[PASS] "+jobTimeoutGate)
 	return strings.Join(lines, "\n"), nil
 }
 
-func formatJobTimeoutPathInfo(canMeasure bool, opts JobTimeoutOptions, measured, static, noSuccess, unreadable int, readErr string) string {
+// auditJobTimeoutWorkflows bounds concurrent requests and keeps results in file order.
+func auditJobTimeoutWorkflows(ctx context.Context, files []workflowFile, opts JobTimeoutOptions, canMeasure bool) []workflowAuditResult {
+	count := min(len(files), maxWorkflowFiles)
+	results := make([]workflowAuditResult, count)
+	pending := make(chan int, count)
+	for i := 0; i < count; i++ {
+		pending <- i
+	}
+	close(pending)
+	var workers sync.WaitGroup
+	for i := 0; i < min(jobTimeoutReadWorkers, count); i++ {
+		workers.Go(func() {
+			for j := 0; j < count; j++ {
+				index, ok := <-pending
+				if !ok {
+					return
+				}
+				results[index] = auditWorkflowJobTimeouts(ctx, files[index], opts, canMeasure)
+			}
+		})
+	}
+	workers.Wait()
+	return results
+}
+
+// merge combines verdicts in file order and retains the first bounded set of fallback names.
+func (res *workflowAuditResult) merge(other workflowAuditResult) {
+	res.findings = append(res.findings, other.findings...)
+	res.infos = append(res.infos, other.infos...)
+	res.measuredCount += other.measuredCount
+	res.noSuccessCount += other.noSuccessCount
+	res.unreadableCount += other.unreadableCount
+	res.fallbackCount += other.fallbackCount
+	room := maxJobTimeoutFallbackNames - len(res.fallbackNames)
+	res.fallbackNames = append(res.fallbackNames, other.fallbackNames[:min(room, len(other.fallbackNames))]...)
+	if res.readErr == "" {
+		res.readErr = other.readErr
+	}
+}
+
+// formatJobTimeoutPathInfo reports measured jobs and the reasons for static evaluation.
+func formatJobTimeoutPathInfo(canMeasure bool, opts JobTimeoutOptions, report workflowAuditResult) string {
 	if !canMeasure {
 		reason := opts.OfflineReason
 		if reason == "" {
 			reason = "no forge reader or branch available"
 		}
+		if opts.Skipped {
+			return fmt.Sprintf("[SKIP] %s: measured path not run, static path only (%s)", jobTimeoutGate, reason)
+		}
 		return fmt.Sprintf("[INFO] %s: static path only (%s)", jobTimeoutGate, reason)
 	}
-	if unreadable > 0 {
-		return fmt.Sprintf("[INFO] %s: measured path for %d jobs (forge runs of %s), static path for %d jobs: %d without a successful run, %d whose runs could not be read (%s)",
-			jobTimeoutGate, measured, opts.Branch, static, noSuccess, unreadable, readErr)
+	static := report.noSuccessCount + report.unreadableCount + report.fallbackCount
+	line := fmt.Sprintf("[INFO] %s: measured path for %d jobs (forge runs of %s), static path for %d jobs",
+		jobTimeoutGate, report.measuredCount, opts.Branch, static)
+	if report.unreadableCount == 0 && report.fallbackCount == 0 {
+		return line + " (no successful run)"
 	}
-	return fmt.Sprintf("[INFO] %s: measured path for %d jobs (forge runs of %s), static path for %d jobs (no successful run)",
-		jobTimeoutGate, measured, opts.Branch, static)
+	line += fmt.Sprintf(": %d without a successful run", report.noSuccessCount)
+	if report.unreadableCount > 0 {
+		line += fmt.Sprintf(", %d whose runs could not be read (%s)", report.unreadableCount, report.readErr)
+	}
+	if report.fallbackCount > 0 {
+		line += fmt.Sprintf(", forge read budget expired (jobs using static path: %d): %s", report.fallbackCount, strings.Join(report.fallbackNames, ", "))
+	}
+	return line
 }
 
-func auditWorkflowJobTimeouts(ctx context.Context, file workflowFile, opts JobTimeoutOptions, canMeasure bool) (workflowAuditResult, error) {
+// auditWorkflowJobTimeouts uses available measurements and judges the other jobs statically.
+func auditWorkflowJobTimeouts(ctx context.Context, file workflowFile, opts JobTimeoutOptions, canMeasure bool) workflowAuditResult {
 	spec, err := ghworkflow.Parse(file.Data)
 	if err != nil {
-		return workflowAuditResult{}, err
+		return workflowAuditResult{err: err}
 	}
 	rel := ghworkflow.Dir + "/" + file.Name
 	keyLines := workflowJobKeyLines(file.Data)
@@ -144,35 +198,40 @@ func auditWorkflowJobTimeouts(ctx context.Context, file workflowFile, opts JobTi
 		metrics = readWorkflowSlowestJobs(ctx, opts.Reader, file.Name, opts.Branch, &spec)
 	}
 	var res workflowAuditResult
-	for _, jobID := range ghworkflow.SortedJobIDs(spec.Jobs) {
+	jobIDs := ghworkflow.SortedJobIDs(spec.Jobs)
+	for i := 0; i < len(jobIDs) && i < ghworkflow.MaxJobsPerFile; i++ {
+		jobID := jobIDs[i]
 		job := spec.Jobs[jobID]
 		s, hasS := metrics.slowest[jobID]
 		v := judgeJob(rel, jobID, job, keyLines[jobID], hasS, s)
-		accumulateJobVerdict(&res, v, metrics.hadReadError)
+		res.addVerdict(v, metrics, file.Name, jobID)
 	}
-	if res.unreadableCount > 0 {
-		res.readErr = metrics.readErr
-	}
-	return res, nil
+	return res
 }
 
-func accumulateJobVerdict(res *workflowAuditResult, v jobVerdict, hadReadError bool) {
+// addVerdict counts each job once and lists only jobs judged statically after budget expiry.
+func (res *workflowAuditResult) addVerdict(v jobVerdict, metrics workflowRunMetrics, workflow, jobID string) {
 	if v.finding != nil {
 		res.findings = append(res.findings, *v.finding)
 	}
 	if v.info != "" {
 		res.infos = append(res.infos, v.info)
 	}
-	if v.isMeasured {
+	switch {
+	case v.isMeasured:
 		res.measuredCount++
+	case !v.isStatic:
 		return
-	}
-	if v.isStatic {
-		if hadReadError {
-			res.unreadableCount++
-		} else {
-			res.noSuccessCount++
+	case metrics.budgetExpired:
+		res.fallbackCount++
+		if len(res.fallbackNames) < maxJobTimeoutFallbackNames {
+			res.fallbackNames = append(res.fallbackNames, auditJobID(workflow)+"/"+auditJobID(jobID))
 		}
+	case metrics.readErr != "":
+		res.unreadableCount++
+		res.readErr = metrics.readErr
+	default:
+		res.noSuccessCount++
 	}
 }
 
@@ -305,43 +364,49 @@ func formatExcusedFindings(wFindings []jobTimeoutFinding) string {
 	return strings.Join(parts, ", ")
 }
 
-func readWorkflowSlowestJobs(ctx context.Context, reader ActionsReader, workflow, branch string, spec *ghworkflow.Spec) workflowRunMetrics {
-	history, err := reader.WorkflowRunHistory(ctx, workflow, branch)
-	if err != nil {
-		return workflowRunMetrics{hadReadError: true, readErr: historyReadError(err)}
+// readWorkflowSlowestJobs reads one run listing and keeps measurements from each jobs page read.
+func readWorkflowSlowestJobs(ctx context.Context, reader JobTimeoutReader, workflow, branch string, spec *ghworkflow.Spec) workflowRunMetrics {
+	if ctx.Err() != nil {
+		return workflowRunMetrics{budgetExpired: true}
 	}
-	slowest := make(map[string]float64)
+	runs, err := reader.WorkflowCompletedRuns(ctx, workflow, branch)
+	if err != nil {
+		return workflowRunMetrics{readErr: err.Error(), budgetExpired: ctx.Err() != nil}
+	}
+	metrics := workflowRunMetrics{slowest: make(map[string]float64)}
 	successfulCount := 0
-	var firstErr string
-	hadErr := false
-	for i := 0; i < len(history.Completed) && successfulCount < maxWorkflowRuns; i++ {
-		run := history.Completed[i]
+	for i := 0; i < min(len(runs), workflowRunWindow) && successfulCount < maxWorkflowRuns; i++ {
+		run := runs[i]
 		if run.Conclusion != "success" {
 			continue
 		}
 		successfulCount++
-		if run.ID == 0 {
-			hadErr = true
-			if firstErr == "" {
-				firstErr = "run without ID"
-			}
-			continue
+		if ctx.Err() != nil {
+			metrics.budgetExpired = true
+			break
 		}
-		jobs, err := reader.WorkflowRunJobs(ctx, run.ID)
-		if err != nil {
-			hadErr = true
-			if firstErr == "" {
-				firstErr = jobsReadError(err)
-			}
-			continue
-		}
-		updateSlowestJobs(slowest, jobs, spec)
+		readJobTimeoutRun(ctx, reader, run.ID, spec, &metrics)
 	}
-	return workflowRunMetrics{slowest: slowest, hadReadError: hadErr, readErr: firstErr}
+	return metrics
 }
 
-func historyReadError(err error) string {
-	return err.Error()
+// readJobTimeoutRun adds measurements from one run and records the first read error.
+func readJobTimeoutRun(ctx context.Context, reader JobTimeoutReader, runID int64, spec *ghworkflow.Spec, metrics *workflowRunMetrics) {
+	if runID == 0 {
+		if metrics.readErr == "" {
+			metrics.readErr = "run without ID"
+		}
+		return
+	}
+	jobs, err := reader.WorkflowRunJobs(ctx, runID)
+	if err != nil {
+		metrics.budgetExpired = ctx.Err() != nil
+		if metrics.readErr == "" {
+			metrics.readErr = jobsReadError(err)
+		}
+		return
+	}
+	updateSlowestJobs(metrics.slowest, jobs, spec)
 }
 
 func jobsReadError(err error) string {
