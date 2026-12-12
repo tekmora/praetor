@@ -236,6 +236,18 @@ entries:
     use: "Statically linked into every binary"
     paths:
       - "go.mod"
+  - name: "go-sarif (Go types for the Static Analysis Results Interchange Format)"
+    url: "https://github.com/haya14busa/go-sarif"
+    section: "shipped"
+    kind: "dependency"
+    relation: "shipped"
+    license: "MIT"
+    notice: "© 2020 haya14busa"
+    use: "Writes canary diagnostics and reads SARIF tool metadata and rule severities"
+    paths:
+      - "go.mod"
+    packages:
+      - "go:github.com/haya14busa/go-sarif"
   - name: "go-toml v2 (Go TOML parser; pronounced go tee-oh-em-el)"
     url: "https://github.com/pelletier/go-toml"
     detail: "(`github.com/pelletier/go-toml/v2` v2.4.3)"

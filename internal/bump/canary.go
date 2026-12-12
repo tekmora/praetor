@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/haya14busa/go-sarif/sarif"
+
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/lockdown"
 	"github.com/cordanaLLM/praetor/internal/util"
@@ -196,10 +198,11 @@ func executeCanaryTest(ctx context.Context, wtPath string, opts CanaryOptions, r
 	return errors.Join(fmt.Errorf("%w: test command: %w", ErrCanaryFailed, err), diagnosticErr)
 }
 
+// distillBreakage records the failed canary output as a SARIF diagnostic and attaches its distilled evidence to the result.
 func distillBreakage(ctx context.Context, repoPath, output string, res *CanaryResult) error {
-	log := lockdown.SarifLog{Version: "2.1.0", Runs: []lockdown.SarifRun{{
-		Tool:    lockdown.SarifTool{Driver: lockdown.SarifDriver{Name: "bump-canary"}},
-		Results: []lockdown.SarifResult{{RuleID: "CANARY-BREAK", Level: "error", Message: lockdown.SarifMessage{Text: output}}},
+	log := sarif.Sarif{Version: "2.1.0", Runs: []sarif.Run{{
+		Tool:    sarif.Tool{Driver: sarif.ToolComponent{Name: "bump-canary"}},
+		Results: []sarif.Result{{RuleID: sarif.String("CANARY-BREAK"), Level: sarif.Error.Ptr(), Message: sarif.Message{Text: sarif.String(output)}}},
 	}}}
 	sarifJSON, err := json.Marshal(log)
 	if err != nil {

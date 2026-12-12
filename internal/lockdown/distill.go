@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/haya14busa/go-sarif/sarif"
+
 	"github.com/cordanaLLM/praetor/internal/caveman"
 	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/util"
@@ -52,79 +54,6 @@ var (
 	// otherwise pull arbitrary file content into the distilled summary.
 	ErrAbsoluteArtifactURI = errors.New("sarif artifactLocation.uri must be relative to the source root")
 )
-
-// SarifLog represents the top-level SARIF 2.1.0 log structure.
-type SarifLog struct {
-	Version string     `json:"version"`
-	Schema  string     `json:"$schema,omitempty"`
-	Runs    []SarifRun `json:"runs"`
-}
-
-// SarifRun describes a single static analysis run.
-type SarifRun struct {
-	Tool    SarifTool     `json:"tool"`
-	Results []SarifResult `json:"results"`
-}
-
-// SarifTool contains metadata about the analysis tool.
-type SarifTool struct {
-	Driver SarifDriver `json:"driver"`
-}
-
-// SarifDriver describes the tool driver name, version and rule descriptors.
-type SarifDriver struct {
-	Name    string                     `json:"name"`
-	Version string                     `json:"version,omitempty"`
-	Rules   []SarifReportingDescriptor `json:"rules,omitempty"`
-}
-
-// SarifReportingDescriptor is a rule descriptor (SARIF 2.1.0 3.49).
-type SarifReportingDescriptor struct {
-	ID                   string                      `json:"id"`
-	DefaultConfiguration SarifReportingConfiguration `json:"defaultConfiguration,omitempty"`
-}
-
-// SarifReportingConfiguration carries a rule's default severity (SARIF 2.1.0 3.50).
-type SarifReportingConfiguration struct {
-	Level string `json:"level,omitempty"`
-}
-
-// SarifResult represents an individual diagnostic emitted by an analyzer.
-type SarifResult struct {
-	RuleID    string          `json:"ruleId"`
-	Level     string          `json:"level,omitempty"`
-	Message   SarifMessage    `json:"message"`
-	Locations []SarifLocation `json:"locations,omitempty"`
-}
-
-// SarifMessage contains the diagnostic message text.
-type SarifMessage struct {
-	Text string `json:"text"`
-}
-
-// SarifLocation indicates the location of a diagnostic.
-type SarifLocation struct {
-	PhysicalLocation SarifPhysicalLocation `json:"physicalLocation"`
-}
-
-// SarifPhysicalLocation describes the file and code region.
-type SarifPhysicalLocation struct {
-	ArtifactLocation SarifArtifactLocation `json:"artifactLocation"`
-	Region           SarifRegion           `json:"region"`
-}
-
-// SarifArtifactLocation specifies the relative or absolute URI of the file.
-type SarifArtifactLocation struct {
-	URI string `json:"uri"`
-}
-
-// SarifRegion specifies the 1-based text coordinates of the diagnostic.
-type SarifRegion struct {
-	StartLine   int `json:"startLine"`
-	StartColumn int `json:"startColumn,omitempty"`
-	EndLine     int `json:"endLine,omitempty"`
-	EndColumn   int `json:"endColumn,omitempty"`
-}
 
 // DiagnosticPointer holds extracted diagnostic metadata with source context.
 type DiagnosticPointer struct {
@@ -293,45 +222,57 @@ func levelRank(level string) int {
 	}
 }
 
-// rankResults returns results ordered by descending severity, preserving the original
-// order within a severity so the selection is deterministic.
-func rankResults(results []SarifResult) []SarifResult {
-	ranked := make([]SarifResult, len(results))
-	copy(ranked, results)
-	sort.SliceStable(ranked, func(i, j int) bool {
-		return levelRank(ranked[i].Level) < levelRank(ranked[j].Level)
-	})
-	return ranked
+// sarifInput projects the hot result array onto only the fields rendered below.
+// Runs share the producer's upstream tool and rule descriptors. Decoding the full
+// upstream result model allocates unused artifacts, regions and optional fields.
+type sarifInput struct {
+	Version string `json:"version"`
+	Schema  string `json:"$schema"`
+	Runs    []struct {
+		Tool    sarif.Tool    `json:"tool"`
+		Results []resultInput `json:"results"`
+	} `json:"runs"`
 }
 
-// extractTopFailures extracts up to maxCount root-cause failure pointers with context,
-// selecting the most severe diagnostics rather than the first ones in file order.
-func extractTopFailures(results []SarifResult, sourceRoot string, maxCount int) []DiagnosticPointer {
-	ranked := rankResults(results)
-	failures := make([]DiagnosticPointer, 0, maxCount)
-	for i := 0; i < len(ranked) && len(failures) < maxCount && i < MaxLoopLimit; i++ {
-		failures = append(failures, buildPointer(ranked[i], sourceRoot))
-	}
-	return failures
+type resultInput struct {
+	RuleID  string      `json:"ruleId"`
+	Level   sarif.Level `json:"level"`
+	Message struct {
+		Text string `json:"text"`
+	} `json:"message"`
+	Locations []struct {
+		PhysicalLocation struct {
+			ArtifactLocation struct {
+				URI string `json:"uri"`
+			} `json:"artifactLocation"`
+			Region struct {
+				StartLine   int `json:"startLine"`
+				StartColumn int `json:"startColumn"`
+				EndLine     int `json:"endLine"`
+				EndColumn   int `json:"endColumn"`
+			} `json:"region"`
+		} `json:"physicalLocation"`
+	} `json:"locations"`
+}
+
+// diagnostic keeps a reference to the upstream result and its effective severity.
+type diagnostic struct {
+	result *resultInput
+	level  string
 }
 
 // buildPointer converts a single SARIF result into a diagnostic pointer, attaching
 // confined source context when the result carries a location.
-func buildPointer(res SarifResult, sourceRoot string) DiagnosticPointer {
-	dp := DiagnosticPointer{
-		RuleID:  res.RuleID,
-		Level:   res.Level,
-		Message: res.Message.Text,
-	}
+func buildPointer(d diagnostic, sourceRoot string) DiagnosticPointer {
+	res := d.result
+	dp := DiagnosticPointer{RuleID: res.RuleID, Level: d.level, Message: res.Message.Text}
 	if len(res.Locations) == 0 {
 		return dp
 	}
-
 	loc := res.Locations[0].PhysicalLocation
 	dp.URI = loc.ArtifactLocation.URI
 	dp.StartLine = loc.Region.StartLine
 	dp.StartColumn = loc.Region.StartColumn
-
 	targetFile, err := resolveDiagnosticPath(sourceRoot, dp.URI)
 	if err != nil {
 		dp.ContextLines = []string{"[source context unavailable]"}
@@ -370,54 +311,88 @@ func capSummary(rawLines []string, pointer string) (string, int, int) {
 	return res, len(finalLines), caveman.EstimateTokens(res)
 }
 
-// resolveLevel implements SARIF 2.1.0 3.27.10: an absent result.level defaults to the
-// rule descriptor's defaultConfiguration.level and, failing that, to "warning".
-func resolveLevel(run SarifRun, res SarifResult) string {
-	if lvl := strings.TrimSpace(res.Level); lvl != "" {
-		return lvl
-	}
-	rules := run.Tool.Driver.Rules
+// ruleLevels indexes the first descriptor for each rule. SARIF 2.1.0 section 3.27.10
+// defaults an absent result severity to the descriptor's default, then to warning.
+func ruleLevels(rules []sarif.ReportingDescriptor) map[string]string {
+	levels := make(map[string]string)
 	for i := 0; i < len(rules) && i < MaxLoopLimit; i++ {
-		if rules[i].ID != res.RuleID {
+		rule := &rules[i]
+		if _, exists := levels[rule.ID]; exists {
 			continue
 		}
-		if lvl := strings.TrimSpace(rules[i].DefaultConfiguration.Level); lvl != "" {
-			return lvl
+		level := ""
+		if cfg := rule.DefaultConfiguration; cfg != nil && cfg.Level != nil {
+			level = strings.TrimSpace(string(*cfg.Level))
 		}
-		break
+		levels[rule.ID] = level
 	}
-	return LevelWarning
+	return levels
 }
 
-// aggregateDiagnostics collects results with resolved levels, category tallies, and the
-// count of genuine errors.
-func aggregateDiagnostics(log SarifLog) ([]SarifResult, map[string]int, int) {
-	categories := make(map[string]int)
-	allResults := make([]SarifResult, 0)
-	totalErrors := 0
+// diagnosticSummary retains at most three results at each severity. Input order
+// within a severity is the tie breaker used by the report.
+type diagnosticSummary struct {
+	count, errors int
+	categories    map[string]int
+	byRank        [4][]diagnostic
+}
 
-	for _, run := range log.Runs {
-		for _, res := range run.Results {
-			res.Level = resolveLevel(run, res)
-			allResults = append(allResults, res)
-			cat := res.RuleID
-			if cat == "" {
-				cat = "unknown"
-			}
-			categories[cat]++
-			if res.Level == LevelError {
-				totalErrors++
-			}
+// record counts every result, including locationless failures.
+func (s *diagnosticSummary) record(res *resultInput, defaults map[string]string) {
+	id := res.RuleID
+	level := strings.TrimSpace(string(res.Level))
+	if level == "" {
+		level = defaults[id]
+	}
+	if level == "" {
+		level = LevelWarning
+	}
+	if id == "" {
+		id = "unknown"
+	}
+	s.count++
+	s.categories[id]++
+	if level == LevelError {
+		s.errors++
+	}
+	rank := levelRank(level)
+	if len(s.byRank[rank]) < 3 {
+		s.byRank[rank] = append(s.byRank[rank], diagnostic{res, level})
+	}
+}
+
+// aggregateDiagnostics computes category totals and the stable severity ranking in one pass.
+func aggregateDiagnostics(log *sarifInput) diagnosticSummary {
+	summary := diagnosticSummary{categories: make(map[string]int)}
+	for i := range log.Runs {
+		run := &log.Runs[i]
+		defaults := ruleLevels(run.Tool.Driver.Rules)
+		for j := range run.Results {
+			summary.record(&run.Results[j], defaults)
 		}
 	}
-	return allResults, categories, totalErrors
+	return summary
+}
+
+// topFailures reads source context only for the selected results.
+func (s *diagnosticSummary) topFailures(sourceRoot string) []DiagnosticPointer {
+	top := make([]DiagnosticPointer, 0, 3)
+	for _, group := range s.byRank {
+		for _, d := range group {
+			if len(top) == cap(top) {
+				return top
+			}
+			top = append(top, buildPointer(d, sourceRoot))
+		}
+	}
+	return top
 }
 
 // buildSummaryLines constructs formatted lines for the distillation summary.
-func buildSummaryLines(allResults []SarifResult, totalErrors int, categories map[string]int, topFailures []DiagnosticPointer, pointer string) []string {
+func buildSummaryLines(totalResults int, totalErrors int, categories map[string]int, topFailures []DiagnosticPointer, pointer string) []string {
 	lines := make([]string, 0, 40)
 	lines = append(lines, "=== SARIF Diagnostic Distillation ===")
-	lines = append(lines, fmt.Sprintf("Total Diagnostics: %d (Errors: %d)", len(allResults), totalErrors))
+	lines = append(lines, fmt.Sprintf("Total Diagnostics: %d (Errors: %d)", totalResults, totalErrors))
 	lines = append(lines, fmt.Sprintf("Categories: %s", formatCategories(categories)))
 	lines = append(lines, "")
 
@@ -448,7 +423,7 @@ func DistillSARIF(ctx context.Context, sarifJSON []byte, sourceRoot string, ephe
 	default:
 	}
 
-	var log SarifLog
+	var log sarifInput
 	if err := json.Unmarshal(sarifJSON, &log); err != nil {
 		return nil, fmt.Errorf("failed to parse SARIF JSON: %w", err)
 	}
@@ -463,17 +438,17 @@ func DistillSARIF(ctx context.Context, sarifJSON []byte, sourceRoot string, ephe
 		return nil, err
 	}
 
-	allResults, categories, totalErrors := aggregateDiagnostics(log)
-	topFailures := extractTopFailures(allResults, sourceRoot, 3)
-	lines := buildSummaryLines(allResults, totalErrors, categories, topFailures, pointer)
+	summary := aggregateDiagnostics(&log)
+	topFailures := summary.topFailures(sourceRoot)
+	lines := buildSummaryLines(summary.count, summary.errors, summary.categories, topFailures, pointer)
 	summaryText, lineCount, tokenEst := capSummary(lines, pointer)
 
 	return &DistillResult{
 		Summary:        summaryText,
 		FullReportPath: ephemeralPath,
-		TotalResults:   len(allResults),
-		TotalErrors:    totalErrors,
-		Categories:     categories,
+		TotalResults:   summary.count,
+		TotalErrors:    summary.errors,
+		Categories:     summary.categories,
 		TopFailures:    topFailures,
 		LineCount:      lineCount,
 		TokenEstimate:  tokenEst,
