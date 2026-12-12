@@ -54,7 +54,8 @@ var (
 )
 
 // shellStart is the state a shell script starts in: the directory it runs in ("" when
-// unknown) and its variables, known and unknown.
+// unknown) and its variables. An entry in unknown is true for an unknown value and
+// false for an explicit unset.
 type shellStart struct {
 	cwd     string
 	vars    map[string]string
@@ -100,7 +101,7 @@ func (st *shellStart) forget(name string) {
 // unset makes a variable unset.
 func (st *shellStart) unset(name string) {
 	delete(st.vars, name)
-	delete(st.unknown, name)
+	st.unknown[name] = false
 }
 
 // recordPath records a NAME=value assignment as spelled: known when its value resolves,
@@ -286,12 +287,12 @@ func (s *shellScript) variableValue(spelling string) string {
 }
 
 // knownValue is a variable's resolved value: one the script or the typed command assigned,
-// or the user's home.
+// or the process home if HOME was untouched.
 func (s *shellScript) knownValue(name string) (string, bool) {
 	if value, known := s.state.vars[name]; known {
 		return value, true
 	}
-	if name == "HOME" && !s.state.unknown[name] {
+	if _, recorded := s.state.unknown[name]; name == "HOME" && !recorded {
 		home, err := os.UserHomeDir()
 		return home, err == nil && home != ""
 	}
