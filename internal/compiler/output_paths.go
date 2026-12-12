@@ -118,6 +118,7 @@ func vendorSnapshot(ctx context.Context, root, rel string) (contextopt.ReplaceOp
 	return opts, nil
 }
 
+// writeCompiledTarget revalidates vendor output ownership at replacement and writes other confined targets normally.
 func writeCompiledTarget(ctx context.Context, root, rel string, data []byte) error {
 	if !slices.Contains(agentcontext.VendorTargetPaths(), rel) {
 		return writeConfinedText(ctx, root, rel, data)
@@ -142,6 +143,7 @@ func checkProjectionFiles(ctx context.Context, root string, files []projectionFi
 	return checkProjectionFilesBounded(ctx, DefaultAgentBound, root, files)
 }
 
+// checkProjectionFilesBounded validates every relative output path before any projection is written.
 func checkProjectionFilesBounded(ctx context.Context, bound time.Duration, root string, files []projectionFile) error {
 	for _, file := range files {
 		if _, err := projectionPath(root, file.rel); err != nil {
@@ -155,6 +157,7 @@ func checkProjectionFilesBounded(ctx context.Context, bound time.Duration, root 
 	return nil
 }
 
+// checkAuthoredVendorTargets checks all selected vendor files for authored content before compilation publishes any output.
 func checkAuthoredVendorTargets(ctx context.Context, bound time.Duration, root string, files []projectionFile) error {
 	for _, file := range files {
 		if slices.Contains(agentcontext.VendorTargetPaths(), file.rel) {

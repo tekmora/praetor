@@ -157,6 +157,7 @@ func TestRenovateEngineUnsafeInputs(t *testing.T) {
 	}
 }
 
+// TestExcludedContextAdoptionAction checks that adoption names stale generated context and preserves excluded authored files.
 func TestExcludedContextAdoptionAction(t *testing.T) {
 	root := t.TempDir()
 	initTestGit(t, root)

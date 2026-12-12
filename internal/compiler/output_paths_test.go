@@ -293,6 +293,7 @@ func TestCheckOutputPathAppliesTheWritersContentRefusals(t *testing.T) {
 	}
 }
 
+// TestAuthoredVendorRefusalPreservesWholeCompile checks that an authored target prevents changes to earlier projection outputs.
 func TestAuthoredVendorRefusalPreservesWholeCompile(t *testing.T) {
 	root := skillFixture(t)
 	source := filepath.Join(root, "AGENTS.md")
@@ -311,6 +312,7 @@ func TestAuthoredVendorRefusalPreservesWholeCompile(t *testing.T) {
 	}
 }
 
+// TestVendorSnapshotRefusesNewAuthoredBytesAtPublication checks that ownership changes between inspection and replacement are rejected.
 func TestVendorSnapshotRefusesNewAuthoredBytesAtPublication(t *testing.T) {
 	root := t.TempDir()
 	const name = "CLAUDE.md"

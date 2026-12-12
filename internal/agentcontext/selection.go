@@ -24,18 +24,9 @@ func TrackedExcluded(ctx context.Context, root string, clients []string) ([]stri
 	if len(excluded) == 0 {
 		return nil, ctx.Err()
 	}
-	args := append([]string{"ls-files", "--cached", "-z", "--"}, excluded...)
-	result, err := util.RunGitProbe(ctx, root, 64*1024, args...)
+	tracked, err := trackedContextPaths(ctx, root, excluded)
 	if err != nil {
-		return nil, fmt.Errorf("read tracked agent context: %w", err)
-	}
-	tracked := map[string]bool{}
-	names := strings.Split(string(result.Stdout), "\x00")
-	if len(names) > len(vendorTargets)+1 {
-		return nil, fmt.Errorf("tracked context listing exceeds %d files", len(vendorTargets))
-	}
-	for i := 0; i < len(names) && i <= len(vendorTargets); i++ {
-		tracked[names[i]] = true
+		return nil, err
 	}
 	var found []string
 	for i := 0; i < len(excluded) && i < len(vendorTargets); i++ {
@@ -52,6 +43,24 @@ func TrackedExcluded(ctx context.Context, root string, clients []string) ([]stri
 		}
 	}
 	return found, nil
+}
+
+// trackedContextPaths reads the index membership for the bounded client registry.
+func trackedContextPaths(ctx context.Context, root string, excluded []string) (map[string]bool, error) {
+	args := append([]string{"ls-files", "--cached", "-z", "--"}, excluded...)
+	result, err := util.RunGitProbe(ctx, root, 64*1024, args...)
+	if err != nil {
+		return nil, fmt.Errorf("read tracked agent context: %w", err)
+	}
+	tracked := map[string]bool{}
+	names := strings.Split(string(result.Stdout), "\x00")
+	if len(names) > len(vendorTargets)+1 {
+		return nil, fmt.Errorf("tracked context listing exceeds %d files", len(vendorTargets))
+	}
+	for i := 0; i < len(names) && i <= len(vendorTargets); i++ {
+		tracked[names[i]] = true
+	}
+	return tracked, nil
 }
 
 func excludedVendorPaths(clients []string) ([]string, error) {

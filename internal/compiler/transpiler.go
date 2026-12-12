@@ -56,6 +56,7 @@ func (t *Transpiler) targetWriter() func(ctx context.Context, root, rel string, 
 	return writeConfinedText
 }
 
+// guardedCompileWriter copies the transpiler and supplies the ownership-aware default writer when needed.
 func (t *Transpiler) guardedCompileWriter() *Transpiler {
 	if t == nil {
 		t = NewTranspiler()

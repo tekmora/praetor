@@ -133,6 +133,7 @@ func TestRepositoryChecksRustMSRV(t *testing.T) {
 	}
 }
 
+// TestEditorSelectionUsesIndexedOwnership checks ownership against the staged snapshot even when working bytes differ.
 func TestEditorSelectionUsesIndexedOwnership(t *testing.T) {
 	root := t.TempDir()
 	initTestGit(t, root)
@@ -154,6 +155,7 @@ func TestEditorSelectionUsesIndexedOwnership(t *testing.T) {
 	}
 }
 
+// TestEditorSelectionNestedRootAndUnreadableIndex checks repository-relative index lookups and bounded error reporting.
 func TestEditorSelectionNestedRootAndUnreadableIndex(t *testing.T) {
 	root := t.TempDir()
 	initTestGit(t, root)

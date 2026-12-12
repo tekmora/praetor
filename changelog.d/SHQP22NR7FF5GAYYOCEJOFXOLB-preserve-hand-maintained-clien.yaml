@@ -1,0 +1,2 @@
+type: fixed
+title: Preserve hand-maintained client instructions and reject stale indexed projections for excluded clients.
