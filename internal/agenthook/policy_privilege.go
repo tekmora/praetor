@@ -23,7 +23,21 @@ const (
 	// Consume quoted data as complete atoms before looking for command position.
 	// A separate double-quote branch reaches substitutions that actually execute.
 	privilegeDoubleText = `(?:[^\x22\\]|\\(?s:.))*`
-	privilegeData       = `(?:[^\x22\x27\\]|\\(?s:.)|\x27[^\x27]*\x27|\x22` + privilegeDoubleText + `\x22)*`
+	// privilegeBreak ends a word: a blank or a shell operator. A "#" right after one, or at the
+	// start of the text, starts a comment; anywhere else it is part of the word.
+	privilegeBreak = `[ \t\n;&|()\x60]`
+	// privilegeComment is a comment with the newline that ends it. RE2 has no atomic group, so the
+	// comment takes its newline to keep a ";" inside it from serving as a command position
+	// (": # if true; then sudo id; fi" runs nothing, PR 2107 review); a comment on the last line,
+	// with no newline, hides the rest of the text, as the shell does.
+	privilegeComment = `#[^\n]*\n`
+	// privilegeData is the text before a command position, read in one way only: Python's re
+	// retries every other way of reading a text that does not match, and two ways per "#" made
+	// a 124-character text take over 15 seconds (PR 2107 review). No atom starts with "#": a word
+	// character or a quoted part takes the "#" characters after it, and a comment comes only
+	// with the break before it or at the start of the text, so each "#" has one reading.
+	privilegeData = `(?:` + privilegeComment + `)*(?:[^\x22\x27\\# \t\n;&|()\x60]#*|` + privilegeBreak + `(?:` +
+		privilegeComment + `)*|\\(?s:.)#*|\x27[^\x27]*\x27#*|\x22` + privilegeDoubleText + `\x22#*)*`
 )
 
 // privilegeNames also declares the text rule's necessary-literal prefilter. su
@@ -47,6 +61,11 @@ func shellProgram(name string) string {
 // whose whole-word search intentionally includes data. Launcher option arities
 // come from admissionWrappers, so the text and act policies share that knowledge.
 func privilegeCommandRule() string {
+	return launcherCommandPrefix(shellProgram, privilegeWord) + shellProgram(privilegeInvocation)
+}
+
+// launcherCommandPrefix locates a command after assignments and known launchers.
+func launcherCommandPrefix(program func(string) string, positional string) string {
 	names := make([]string, 0, len(admissionWrappers))
 	for name := range admissionWrappers {
 		names = append(names, name)
@@ -59,16 +78,25 @@ func privilegeCommandRule() string {
 		if len(spec.values) > 0 {
 			option = `(?:` + strings.Join(spec.values, `|`) + `)` + shellBlank + privilegeValue + `|` + option
 		}
-		launcher := shellProgram(name) + `(?:` + shellBlank + `(?:` + option + `))*` + shellBlank
+		if name == "command" {
+			// command -v and -V look a name up and run nothing; -p is the one option that still runs it.
+			option = `-p`
+		}
+		launcher := program(name) + `(?:` + shellBlank + `(?:` + option + `))*` + shellBlank
 		if spec.positional > 0 {
-			launcher += privilegeWord + shellBlank
+			launcher += positional + shellBlank
 		}
 		launchers = append(launchers, launcher)
 	}
 	assignment := `[A-Za-z_][A-Za-z0-9_]*=(?:` + privilegeWord + `)?` + shellBlank
-	position := `(?:\A|[\n;&|(\x60]|\x22` + privilegeDoubleText + `(?:\$\(|\x60))`
-	return `\A` + privilegeData + position + `[ \t]*(?:` + assignment + `|` + strings.Join(launchers, `|`) + `)*` +
-		shellProgram(privilegeInvocation)
+	// A shell keyword before a command keeps it in command position: the 20-watts poll ran busctl as
+	// "while true; do timeout 8 busctl ...; done" (answer engine-keyring-defences-r3-20261210-scope).
+	keyword := `(?:!|if|then|else|elif|do|while|until)` + shellBlank
+	// A comment line ends in a command position too: its newline is consumed with it, and its "#"
+	// follows a break or starts the text, as in privilegeData.
+	position := `(?:\A(?:` + privilegeComment + `)*|[\n;&|(\x60]|` + privilegeBreak + `(?:` + privilegeComment + `)+|\x22` +
+		privilegeDoubleText + `(?:\$\(|\x60))`
+	return `\A` + privilegeData + position + `[ \t]*(?:` + assignment + `|` + keyword + `|` + strings.Join(launchers, `|`) + `)*`
 }
 
 // privilegeFlagExcept matches an option token except the exact flags taking a

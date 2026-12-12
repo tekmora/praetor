@@ -1,0 +1,2 @@
+type: fixed
+title: Agent command hooks block direct Secret Service reads over D-Bus and every secret-tool run.
