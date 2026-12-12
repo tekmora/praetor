@@ -1,4 +1,5 @@
 # SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
 type: fixed
-title: The editor-selection audit accepts authored context files for unselected clients, and compilation preserves authored files when their clients are selected.
+breaking: true
+title: Compilation now reports a conflict when a selected client file contains authored instructions. To maintain the file yourself, exclude its client from agent_clients and commit the authored file.
