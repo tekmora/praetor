@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Focused real-Git tests for the read-only checkpoint planner."""
 
+import contextlib
 import errno
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -27,9 +29,16 @@ CONFIG = {
 }
 
 
-def git(root, *args, check=True):
+def git_fixture_env():
+    """Keep fixture Git independent of inherited Git settings and external config."""
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    return env
+
+
+def git(root, *args, check=True):
+    """Run Git with inherited GIT_* cleared and system and global config disabled."""
+    env = git_fixture_env()
     result = subprocess.run(["git", *args], cwd=root, env=env,
                             capture_output=True, timeout=20, check=False)
     if check and result.returncode:
@@ -99,8 +108,11 @@ class RefNameTests(unittest.TestCase):
         self.assertEqual(tuple(n for n in REF_NAMES if old_rule(n) != git_accepts(n)), OLD_RULE_DISAGREES)
 
     def test_config_refuses_and_accepts_by_git(self):
+        """Report Git's branch refusal as an invalid base and accept a valid base."""
         refused = dict(CONFIG, base="main.")
-        with self.assertRaises(checkpoint.CheckpointError):
+        with self.assertRaisesRegex(
+            checkpoint.CheckpointError, "checkpoint base is not a valid Git name"
+        ):
             checkpoint._validate_thresholds_and_refs(refused)
         checkpoint._validate_thresholds_and_refs(dict(CONFIG, base="1.0+build"))
 
@@ -123,8 +135,18 @@ class RefNameTests(unittest.TestCase):
         name = "\u00a0release"
         self.assertTrue(git_accepts(name))
         self.assertTrue(checkpoint._valid_ref_name(name))
-        with mock.patch.object(checkpoint, "_git", return_value=b"main\n"):
+        expanded = subprocess.CompletedProcess([], 0, b"main\n", b"")
+        with mock.patch.object(checkpoint, "_git", return_value=expanded):
             self.assertFalse(checkpoint._valid_ref_name("@{-1}"))
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX byte arguments")
+    def test_branch_validation_preserves_surrogate_escaped_byte(self):
+        """Accept a branch whose raw filesystem byte Git echoes unchanged."""
+        name = "release-\udcff"
+        done = git(tempfile.gettempdir(), "check-ref-format", "--branch", name)
+        self.assertEqual(done.stdout, b"release-\xff\n")
+        with mock.patch.dict(os.environ, git_fixture_env(), clear=True):
+            self.assertTrue(checkpoint._valid_ref_name(name))
 
     def test_bounds(self):
         for name in ("", "x" * 201, None, 7, "-controller", "@{-1}"):
@@ -213,6 +235,26 @@ class CheckpointTests(unittest.TestCase):
                 self.assertEqual(result["publication_status"], "error")
                 self.assertIn(expected, result["error"])
                 self.assertNotIn("private", result["error"])
+
+    def test_malformed_script_checkout_config_blocks_stop_with_git_error(self):
+        """A broken Git config fails the stop without blaming the valid policy base."""
+        checkout = self.root / "script-checkout"
+        checkout.mkdir()
+        git(checkout, "init", "-q")
+        (checkout / ".git" / "config").write_text("[broken\n", encoding="utf-8")
+        output = io.StringIO()
+        with (
+            mock.patch.object(checkpoint, "__file__", str(checkout / "checkpoint.py")),
+            mock.patch.dict(os.environ, git_fixture_env(), clear=True),
+            contextlib.redirect_stdout(output),
+        ):
+            status = checkpoint.main(["--event", "stop", "--root", str(self.root), "--json"])
+        report = json.loads(output.getvalue())
+        self.assertEqual(status, 1)
+        self.assertEqual(report["publication_status"], "error")
+        self.assertNotIn("not a valid Git name", report["error"])
+        self.assertIn("git check-ref-format exited 128", report["error"])
+        self.assertIn("bad config line 1", report["error"])
 
     def add_linked_worktree(self, branch="checkpoint/orphan"):
         suffix = "-linked-worktree" if branch == "checkpoint/orphan" else f"-linked-worktree-{branch.replace('/', '-')}"
@@ -1650,9 +1692,10 @@ class ThreadedBoundedOutput(unittest.TestCase):
         process.stdout.close()
         process.stderr.close()
 
-    def test_positive_collects_stdout_and_bounds_both_streams(self):
+    def test_positive_collects_both_streams(self):
+        """Keep stdout and stderr distinct when both fit the limit."""
         process = self.start("import os; os.write(1, b'pass'); os.write(2, b'note')")
-        self.assertEqual(common._bounded_output_threaded(process, 10, 8), b"pass")
+        self.assertEqual(common._bounded_output_threaded(process, 10, 8), (b"pass", b"note"))
 
     def test_negative_limit_and_deadline_are_raised_while_running(self):
         process = self.start("import os, time; os.write(1, b'x' * 4096); time.sleep(30)")
@@ -1663,8 +1706,9 @@ class ThreadedBoundedOutput(unittest.TestCase):
             common._bounded_output_threaded(process, 0.2, 1024)
 
     def test_boundary_output_exactly_at_the_limit_is_accepted(self):
+        """Accept two streams that together fill the output limit exactly."""
         process = self.start("import os; os.write(1, b'x' * 512); os.write(2, b'y' * 512)")
-        self.assertEqual(common._bounded_output_threaded(process, 10, 1024), b"x" * 512)
+        self.assertEqual(common._bounded_output_threaded(process, 10, 1024), (b"x" * 512, b"y" * 512))
 
 
 if __name__ == "__main__":
