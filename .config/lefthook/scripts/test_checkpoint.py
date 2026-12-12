@@ -10,7 +10,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from textwrap import indent
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -64,14 +66,6 @@ DETACHED_ENV_KEYS = {
 
 
 
-def setUpModule():
-    """Run every test without the detached-job environment of the process running them: a cheap-lane
-    job sets PRAETOR_DETACHED_JOB and disables push transport, and the checkpoint then defers, which
-    every test that expects a due checkpoint must not see. The detached-job tests set their own."""
-    for key in DETACHED_ENV_KEYS:
-        os.environ.pop(key, None)
-
-
 class CheckpointAdapterTests(unittest.TestCase):
     def test_deferred_report_is_feedback_without_a_block(self):
         report = {
@@ -114,6 +108,12 @@ class CheckpointAdapterTests(unittest.TestCase):
 
 
 class CheckpointTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        """Isolate detached-job fixtures from the invoking session's settings."""
+        for key in DETACHED_ENV_KEYS:
+            os.environ.pop(key, None)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="praetor-checkpoint-")
         self.root = Path(self.temp.name)
@@ -401,8 +401,7 @@ class CheckpointTests(unittest.TestCase):
         self.assertFalse(any("pushed branch(es) unverified" in item for item in result["actions"]))
 
     def test_stop_detached_worktree_with_unpublished_commit_looks_up_no_pull_request(self):
-        # A detached HEAD names no branch, so a lookup could only run a second unfiltered
-        # listing and spend a probe (review-1695-checkpoint-r1 finding 1).
+        """A detached HEAD names no branch to look up in the repository listing."""
         bare = self.root.parent / (self.root.name + "-remote.git")
         self.external_paths.append(bare)
         git(self.root, "init", "--bare", "-q", str(bare))
@@ -418,10 +417,8 @@ class CheckpointTests(unittest.TestCase):
         self.assertIn("not on any remote", " ".join(result["unfinished_worktrees"][0]["reasons"]))
         self.assertFalse(any(call[:3] == ["gh", "pr", "list"] for call in calls))
 
-    def test_stop_landed_candidates_leave_the_probes_to_pushed_branches(self):
-        # Three local-only branches and one pushed branch whose merged pull request is older
-        # than the listing: the pushed branch is probed first and passes, as before the landed
-        # lookup existed (review-1695-checkpoint-r1 finding 2).
+    def test_stop_one_listing_distinguishes_landed_and_pushed_candidates(self):
+        """One listing finds the pushed branch while local-only branches stay unfinished."""
         bare = self.root.parent / (self.root.name + "-remote.git")
         self.external_paths.append(bare)
         git(self.root, "init", "--bare", "-q", str(bare))
@@ -438,21 +435,10 @@ class CheckpointTests(unittest.TestCase):
         git(pushed, "commit", "-q", "-m", "pushed")
         git(pushed, "push", "-q", "-u", "origin", "checkpoint/pushed")
         git(pushed, "fetch", "-q", "origin")
-        original, probed = checkpoint._run, []
-
-        def fake_run(argv, root, **kwargs):
-            if argv[:3] == ["gh", "pr", "list"]:
-                if "--head" not in argv:
-                    return b"[]"
-                branch = argv[argv.index("--head") + 1]
-                probed.append(branch)
-                rows = [{"headRefName": branch, "state": "MERGED"}] if branch == "checkpoint/pushed" else []
-                return json.dumps(rows).encode()
-            return original(argv, root, **kwargs)
-
-        with mock.patch.object(checkpoint, "_run", side_effect=fake_run):
-            result = checkpoint.inspect_checkpoint(self.root, "stop")
-        self.assertEqual(probed[0], "checkpoint/pushed")
+        row = {"headRefName": "checkpoint/pushed", "state": "MERGED"}
+        result, calls = self.observe_worktrees(open_prs=[row])
+        listings = [call for call in calls if call[:3] == ["gh", "pr", "list"]]
+        self.assertEqual(len(listings), 1)
         flagged = {item["branch"] for item in result.get("unfinished_worktrees", [])}
         self.assertNotIn("checkpoint/pushed", flagged)
         self.assertEqual(flagged, {f"checkpoint/local-{i}" for i in range(3)})
@@ -520,40 +506,6 @@ class CheckpointTests(unittest.TestCase):
         self.assertIn("1", result["actions"][0])
         self.assertEqual(result.get("pull_request_check_skipped"), "fake gh unavailable")
 
-    def test_stop_worktree_pr_listing_retry_succeeds_without_unfinished_record(self):
-        bare = self.root.parent / (self.root.name + "-remote.git")
-        self.external_paths.append(bare)
-        git(self.root, "init", "--bare", "-q", str(bare))
-        git(self.root, "remote", "add", "origin", str(bare))
-        git(self.root, "push", "-q", "-u", "origin", "main")
-        path = self.add_linked_worktree()
-        (path / "new.txt").write_text("commit\n")
-        git(path, "add", "new.txt")
-        git(path, "commit", "-q", "-m", "published")
-        git(path, "push", "-q", "-u", "origin", "checkpoint/orphan")
-        git(path, "fetch", "-q", "origin")
-        attempts = [0]
-        original = checkpoint._run
-
-        def fake_run(argv, root, **kwargs):
-            if argv[:3] == ["gh", "pr", "list"] and "--head" not in argv:
-                attempts[0] += 1
-                if attempts[0] < 3:
-                    raise checkpoint.CheckpointError("transient listing failure")
-                return json.dumps([{"headRefName": "checkpoint/orphan", "state": "MERGED"}]).encode()
-            return original(argv, root, **kwargs)
-
-        with mock.patch.object(checkpoint, "_run", side_effect=fake_run), mock.patch.object(
-            checkpoint.time, "sleep"
-        ) as sleep_mock:
-            result = checkpoint.inspect_checkpoint(self.root, "stop")
-        self.assertEqual(attempts[0], 3)
-        delays = [call.args[0] for call in sleep_mock.call_args_list if call.args and call.args[0] in (1, 2)]
-        self.assertEqual(delays, [1, 2])
-        self.assertEqual(result.get("unfinished_worktrees", []), [])
-        self.assertEqual(result.get("actions", []), [])
-        self.assertFalse(result["due"])
-
     def test_stop_worktree_pr_listing_failure_names_error_once_with_count(self):
         bare = self.root.parent / (self.root.name + "-remote.git")
         self.external_paths.append(bare)
@@ -587,46 +539,13 @@ class CheckpointTests(unittest.TestCase):
             self.assertNotIn("pull request", " ".join(item.get("reasons", [])))
         self.assertEqual(result.get("unfinished_worktrees", []), [])
 
-    def test_stop_worktree_pr_listing_spent_deadline_no_retry_sleep(self):
-        cfg = {"enabled": True, "repository": "acme/demo"}
-        with mock.patch.object(
-            checkpoint,
-            "_run",
-            side_effect=checkpoint.CheckpointError("listing deadline error"),
-        ), mock.patch.object(checkpoint.time, "sleep") as sleep_mock:
-            states, error = checkpoint._list_pull_requests(
-                self.root, cfg, deadline=time.monotonic() + 0.5
-            )
-        self.assertFalse(any(call.args and call.args[0] in (1, 2) for call in sleep_mock.call_args_list))
-        self.assertIsNone(states)
-        self.assertEqual(error, "listing deadline error")
-
-    def test_stop_worktree_probe_failure_keeps_unverified_unfinished(self):
-        bare = self.root.parent / (self.root.name + "-remote.git")
-        self.external_paths.append(bare)
-        git(self.root, "init", "--bare", "-q", str(bare))
-        git(self.root, "remote", "add", "origin", str(bare))
-        git(self.root, "push", "-q", "-u", "origin", "main")
-        path = self.add_linked_worktree()
-        (path / "new.txt").write_text("commit\n")
-        git(path, "add", "new.txt")
-        git(path, "commit", "-q", "-m", "published")
-        git(path, "push", "-q", "-u", "origin", "checkpoint/orphan")
-        git(path, "fetch", "-q", "origin")
-        original = checkpoint._run
-
-        def fake_run(argv, root, **kwargs):
-            if argv[:3] == ["gh", "pr", "list"]:
-                if "--head" in argv:
-                    raise checkpoint.CheckpointError("probe failure")
-                return b"[]"
-            return original(argv, root, **kwargs)
-
-        with mock.patch.object(checkpoint, "_run", side_effect=fake_run):
-            result = checkpoint.inspect_checkpoint(self.root, "stop")
-        self.assertTrue(result["due"])
-        self.assertEqual(len(result["unfinished_worktrees"]), 1)
-        self.assertIn("pull request state not verified", " ".join(result["unfinished_worktrees"][0]["reasons"]))
+    def test_stop_worktree_pr_listing_spent_deadline_does_not_invoke_gh(self):
+        """No subprocess starts once the listing's step deadline is spent."""
+        with mock.patch.object(checkpoint, "_run") as run:
+            rows, error = checkpoint._list_pull_requests(self.root, CONFIG, time.monotonic())
+        run.assert_not_called()
+        self.assertIsNone(rows)
+        self.assertEqual(error, "worktree check budget exhausted")
 
     def test_stop_old_worktree_admin_is_not_judged(self):
         path = self.add_linked_worktree()
@@ -1561,8 +1480,9 @@ class ThreadedBoundedOutput(unittest.TestCase):
         process.stderr.close()
 
     def test_positive_collects_stdout_and_bounds_both_streams(self):
+        """Capture both streams under a shared byte bound."""
         process = self.start("import os; os.write(1, b'pass'); os.write(2, b'note')")
-        self.assertEqual(common._bounded_output_threaded(process, 10, 8), b"pass")
+        self.assertEqual(common._bounded_output_threaded(process, 10, 8), (b"pass", b"note"))
 
     def test_negative_limit_and_deadline_are_raised_while_running(self):
         process = self.start("import os, time; os.write(1, b'x' * 4096); time.sleep(30)")
@@ -1573,8 +1493,255 @@ class ThreadedBoundedOutput(unittest.TestCase):
             common._bounded_output_threaded(process, 0.2, 1024)
 
     def test_boundary_output_exactly_at_the_limit_is_accepted(self):
+        """Accept both streams when their combined length equals the byte bound."""
         process = self.start("import os; os.write(1, b'x' * 512); os.write(2, b'y' * 512)")
-        self.assertEqual(common._bounded_output_threaded(process, 10, 1024), b"x" * 512)
+        self.assertEqual(common._bounded_output_threaded(process, 10, 1024), (b"x" * 512, b"y" * 512))
+
+
+@unittest.skipIf(os.name == "nt", "POSIX executable stub; Windows has no shebang execution")
+class WorktreePullRequestTests(unittest.TestCase):
+    """Observe Stop with a real subprocess and simulated worktree classifications."""
+
+    def setUp(self):
+        """Set up an isolated local checkout and a forge stub on PATH."""
+        temp = tempfile.TemporaryDirectory(prefix="checkpoint-listing-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        for args in (
+            ["init", "-q", "-b", "checkpoint/test"],
+            ["config", "user.name", "Checkpoint Fixture"],
+            ["config", "user.email", "checkpoint@example.test"],
+        ):
+            subprocess.run(["git", *args], cwd=self.root, env=env, check=True, timeout=5)
+        policy = self.root / ".config/agent/checkpoint.json"
+        policy.parent.mkdir(parents=True)
+        policy.write_text(json.dumps(CONFIG))
+        for args in (["add", ".config/agent/checkpoint.json"], ["commit", "-qm", "policy"]):
+            subprocess.run(["git", *args], cwd=self.root, env=env, check=True, timeout=5)
+        bin_path = self.root / ".config/bin"
+        bin_path.mkdir()
+        self.script = bin_path / "gh"
+        self.calls = self.root / ".config/calls.jsonl"
+        env["PATH"] = os.pathsep.join((str(bin_path), env["PATH"]))
+        env["PRAETOR_DETACHED_JOB"] = ""
+        process_os = SimpleNamespace(**{**vars(os), "environ": env})
+        patch = mock.patch.object(checkpoint, "os", process_os)
+        patch.start()
+        self.addCleanup(patch.stop)
+        info = self.root / ".git/info/exclude"
+        with info.open("a") as stream:
+            stream.write("\n/.config/bin/\n/.config/calls.jsonl\n")
+
+    def observe(self, branches, body, budget=5, *, batch=None):
+        """Run Stop under a smaller step budget and record each forge invocation."""
+        self.script.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys, time\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "with Path('.config/calls.jsonl').open('a') as calls:\n"
+            "    print(json.dumps(args), file=calls)\n"
+            "if args[:2] == ['pr', 'list']:\n"
+            + indent(body, "    ")
+            + "else:\n"
+            + indent(batch or "raise AssertionError(args)\n", "    ")
+        )
+        self.script.chmod(0o755)
+        candidates = [
+            ({"branch": branch, "path": str(self.root)}, [], "pushed")
+            for branch in branches
+        ]
+        records = [(entry, reasons) for entry, reasons, _ in candidates]
+        with mock.patch.object(
+            checkpoint, "_judge_worktree_candidates", return_value=(records, candidates)
+        ), mock.patch.object(checkpoint, "WORKTREE_CHECK_BUDGET", budget):
+            result = checkpoint.inspect_checkpoint(self.root, "stop")
+        self.assertNotIn("error", result)
+        return result, [
+            json.loads(line) for line in self.calls.read_text().splitlines()
+        ]
+
+    def test_pacing_wait_inside_budget(self):
+        """A three-second pacing wait fits and receives the same step deadline."""
+        branch = "checkpoint/paced"
+        result, calls = self.observe([branch], (
+            "time.sleep(3)\n"
+            "deadline = float(os.environ['PRAETOR_GH_DEADLINE_MONOTONIC'])\n"
+            "max_wait = float(os.environ['PRAETOR_GH_MAX_WAIT_S'])\n"
+            "assert 0 < deadline - time.monotonic() < max_wait - 2, (deadline, max_wait)\n"
+            "assert 3 < max_wait < 5, max_wait\n"
+            f"print(json.dumps([{{'headRefName': {branch!r}, 'state': 'OPEN'}}]))\n"
+        ))
+        self.assertFalse(result["due"], result["actions"])
+        self.assertEqual(len(calls), 1)
+
+    def observe_window(
+        self, recent, older, *, missing=(), hanging=(), truncated=(), budget=5
+    ):
+        """Serve the newest 200 rows and filtered head connections from a larger forge stub."""
+        listing = (
+            "assert args[args.index('--state') + 1] == 'all'\n"
+            "assert '--head' not in args\n"
+            "limit = int(args[args.index('--limit') + 1])\n"
+            f"heads = {recent!r} + [f'other-{{i}}' for i in range({200 - len(recent)})]\n"
+            f"heads += {older!r} + [f'old-{{i}}' for i in range(2100)]\n"
+            "print(json.dumps([{'headRefName': head, 'state': 'OPEN'} for head in heads[:limit]]))\n"
+        )
+        batch = (
+            "assert args[:4] == ['api', 'graphql', '--hostname', 'github.com'], args\n"
+            "assert all(flag == '-f' for flag in args[4::2]), args\n"
+            "variables = dict(field.split('=', 1) for field in args[5::2])\n"
+            "query = variables.pop('query')\n"
+            "assert (variables.pop('owner'), variables.pop('name')) == ('acme', 'demo')\n"
+            "assert 'repository(owner: $owner, name: $name)' in query\n"
+            "deadline = float(os.environ['PRAETOR_GH_DEADLINE_MONOTONIC'])\n"
+            "max_wait = float(os.environ['PRAETOR_GH_MAX_WAIT_S'])\n"
+            f"assert 0 < deadline - time.monotonic() <= max_wait < {budget}, (deadline, max_wait)\n"
+            "response = {}\n"
+            "for index, (alias, head) in enumerate(variables.items()):\n"
+            "    assert alias == f'h{index}' and head not in query\n"
+            "    assert f'${alias}: String!' in query\n"
+            "    assert f'{alias}: pullRequests(headRefName: ${alias},' in query\n"
+            "    assert 'states: [OPEN, CLOSED, MERGED], first: 10' in query\n"
+            "    assert 'nodes { state headRefOid baseRefName }' in query\n"
+            "    assert 'pageInfo { hasNextPage }' in query\n"
+            f"    assert head in {[*older, *missing, *hanging, *truncated]!r}, head\n"
+            f"    if head in {hanging!r}:\n"
+            "        time.sleep(60)\n"
+            "    nodes = [{'state': 'OPEN', 'headRefOid': 'a' * 40, 'baseRefName': 'main'}]\n"
+            f"    response[alias] = {{'nodes': [] if head in {missing!r} else nodes,\n"
+            f"                       'pageInfo': {{'hasNextPage': head in {truncated!r}}}}}\n"
+            "print(json.dumps({'data': {'repository': response}}))\n"
+        )
+        return self.observe(
+            [*recent, *older, *missing, *hanging, *truncated],
+            listing,
+            budget,
+            batch=batch,
+        )
+
+    def test_one_listing_and_one_batch_decide_47_branches(self):
+        """Seven older heads need one request beyond the two-page listing window."""
+        branches = [f"checkpoint/pushed-{i:02}" for i in range(47)]
+        result, calls = self.observe_window(branches[:40], branches[40:])
+        self.assertEqual(calls[0][calls[0].index("--limit") + 1], "200")
+        self.assertEqual(calls[0][calls[0].index("--repo") + 1], "github.com/acme/demo")
+        self.assertEqual(
+            [call[:2] for call in calls], [["pr", "list"], ["api", "graphql"]]
+        )
+        self.assertEqual(
+            calls[1][11::2], [f"h{i}={head}" for i, head in enumerate(branches[40:])]
+        )
+        self.assertFalse(result["due"], result["actions"])
+        self.assertEqual(result["unfinished_worktrees"], [])
+
+    def test_empty_batch_connection_verifies_absence(self):
+        """An empty connection leaves the branch due for a PR with verified state."""
+        branch = "checkpoint/no-pr"
+        result, calls = self.observe_window(
+            ["checkpoint/recent"], [], missing=(branch,)
+        )
+        self.assertEqual(len(calls), 2, calls)
+        self.assertTrue(result["due"])
+        self.assertEqual(
+            [record["branch"] for record in result["unfinished_worktrees"]], [branch]
+        )
+        self.assertIn("no open or merged pull request", result["actions"][0])
+        self.assertNotIn("pull_request_check_skipped", result)
+
+    def test_timed_out_batch_names_only_its_heads(self):
+        """A full successful batch and a listing match survive a later batch timeout."""
+        older = [f"checkpoint/older-{i:02}" for i in range(32)]
+        hanging = ("checkpoint/timeout-a", "checkpoint/timeout-b")
+        result, calls = self.observe_window(
+            ["checkpoint/recent"], older, hanging=hanging, budget=2
+        )
+        self.assertEqual(len(calls), 3, calls)
+        self.assertEqual(
+            calls[1][11::2], [f"h{i}={head}" for i, head in enumerate(older)]
+        )
+        self.assertEqual(
+            calls[2][11::2], [f"h{i}={head}" for i, head in enumerate(hanging)]
+        )
+        self.assertTrue(result["due"])
+        self.assertEqual(
+            [record["branch"] for record in result["unfinished_worktrees"]],
+            list(hanging),
+        )
+        action = result["actions"][-1]
+        self.assertIn("timed out", action)
+        self.assertIn("2 pushed branch(es) unverified: " + ", ".join(hanging), action)
+
+    def test_truncated_head_connection_keeps_other_head_verified(self):
+        """Only the truncated head stays unverified when its sibling connection is complete."""
+        branch = "checkpoint/truncated"
+        result, calls = self.observe_window(
+            [], ["checkpoint/older"], truncated=(branch,)
+        )
+        self.assertEqual(len(calls), 2, calls)
+        self.assertTrue(result["due"])
+        self.assertEqual(
+            [record["branch"] for record in result["unfinished_worktrees"]], [branch]
+        )
+        self.assertIn(
+            f"1 pushed branch(es) unverified: {branch}", result["actions"][-1]
+        )
+
+    def test_timed_out_listing_names_every_pushed_branch(self):
+        """A hung listing keeps Stop due and names sorted, unique branches."""
+        branches = [f"checkpoint/{i:02}-" + "x" * 100 for i in range(47)]
+        result, calls = self.observe([*reversed(branches), branches[0]], (
+            "time.sleep(60)\n"
+        ), budget=1)
+        action, = result["actions"]
+        self.assertTrue(result["due"])
+        self.assertEqual(len(calls), 1)
+        self.assertIn("timed out", action)
+        self.assertIn("47 pushed branch(es) unverified", action)
+        self.assertIn(", ".join(branches), action)
+        self.assertEqual(sum(action.count(branch) for branch in branches), 47)
+        marker = ADAPTER.MARKER + json.dumps(result)
+        with mock.patch.object(ADAPTER, "require_tool"), mock.patch.object(
+            ADAPTER, "run_bounded", return_value=marker.encode()
+        ):
+            self.assertEqual(ADAPTER.checkpoint("stop", self.root)["actions"], [action])
+
+    def test_pacing_refusal_reports_bounded_reason(self):
+        """An exit 75 keeps Stop due and carries a bounded, single-line reason."""
+        result, calls = self.observe(["checkpoint/refused"], (
+            "print('pacing wait exceeds step budget\\n' + 'x' * 2000, file=sys.stderr)\n"
+            "sys.exit(75)\n"
+        ))
+        action, = result["actions"]
+        self.assertTrue(result["due"])
+        self.assertIn("paced", action)
+        self.assertIn("pacing wait exceeds step budget", action)
+        self.assertIn("checkpoint/refused", action)
+        self.assertLess(len(action.encode()), 1024)
+        self.assertNotIn("\n", action)
+        self.assertEqual(len(calls), 1)
+
+    def test_complete_listing_verifies_absence(self):
+        """An absent head in a complete listing keeps the existing missing-PR reason."""
+        result, _ = self.observe(["checkpoint/absent"], "print('[]')\n")
+        self.assertTrue(result["due"])
+        reasons = result["unfinished_worktrees"][0]["reasons"]
+        self.assertIn("pushed branch ahead of base has no open or merged pull request", reasons)
+        self.assertNotIn("pull_request_check_skipped", result)
+
+    def test_unverified_action_byte_and_branch_caps(self):
+        """Expose the exact omitted count when either cap is reached."""
+        for width, count, omitted in ((1, 129, 1), (250, 128, 65)):
+            branches = {f"checkpoint/{i:03}-" + "é" * width for i in range(count)}
+            with self.subTest(width=width, count=count):
+                result, _ = self.observe(branches, "sys.exit(75)\n")
+                action, = result["actions"]
+                self.assertLessEqual(len(action.encode()), 32 * 1024)
+                self.assertTrue(action.endswith(f" and {omitted} more; retry or name in .workingdir/OPEN.md"),
+                                action[-100:])
+                self.assertTrue(min(branches) in action, action[:150])
 
 
 if __name__ == "__main__":

@@ -13,7 +13,14 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from common import HookBudget, HookError, prepare_checkpoint_session, run_bounded
+from common import (
+    PULL_REQUEST_ACTION_BYTES,
+    PULL_REQUEST_ACTION_PREFIX,
+    HookBudget,
+    HookError,
+    prepare_checkpoint_session,
+    run_bounded,
+)
 
 MAX_OUTPUT = 1024 * 1024
 MAX_PATHS = 10000
@@ -33,7 +40,16 @@ WORKTREE_CHECK_WORKERS = 8
 WORKTREE_COMMAND_TIMEOUT = 1
 # Seconds per Git call of the landed-by-content check, which diffs and applies a whole branch.
 LANDED_CHECK_TIMEOUT = 5
-PULL_REQUEST_TIMEOUT = 2
+# Per repository: at most two non-overlapping listing pages plus
+# ceil(missing heads / alias cap) GraphQL requests. gh can refill duplicate
+# listing rows from further pages, within the same subprocess deadline.
+PULL_REQUEST_ROW_LIMIT = 200
+PULL_REQUEST_ALIAS_CAP = 32
+PULL_REQUEST_HEAD_ROWS = 10
+PULL_REQUEST_STOP_GRACE = 0.2
+PULL_REQUEST_MARGIN = 0.5
+PULL_REQUEST_REASON_BYTES = 512
+PULL_REQUEST_ACTION_BRANCHES = 128
 # gh 2.100.0 requests the first 100 contexts for pr list; equality is incomplete.
 MAX_CHECKS = 100
 # GitHub reports check-run start times in UTC with second precision.
@@ -77,8 +93,19 @@ class CheckpointError(Exception):
     """A bounded, actionable planner failure."""
 
 
-def _run(argv, root, *, allowed=(0,), network=False, timeout=None, index=None):
-    """Run a bounded command with repository selection isolated from the caller."""
+def _pacing_failure(code, stderr):
+    """Report the pacing wrapper's temporary refusal on one bounded line."""
+    if code != 75:
+        return ""
+    text = stderr[:PULL_REQUEST_REASON_BYTES].decode(errors="ignore")
+    reason = " ".join(
+        "".join(char if char.isprintable() else " " for char in text).split()
+    )
+    return f"gh paced: {reason}" if reason else "gh paced (exit 75)"
+
+
+def _command_environment(index, gh_deadline, timeout):
+    """Isolate repository selection and export pacing bounds for a budgeted forge call."""
     env = dict(os.environ)
     for key in (
         "GIT_DIR",
@@ -94,6 +121,23 @@ def _run(argv, root, *, allowed=(0,), network=False, timeout=None, index=None):
     )
     if index is not None:
         env["GIT_INDEX_FILE"] = str(index)
+    if gh_deadline is not None:
+        env["PRAETOR_GH_DEADLINE_MONOTONIC"] = str(gh_deadline)
+        env["PRAETOR_GH_MAX_WAIT_S"] = str(timeout)
+    return env
+
+
+def _run(
+    argv,
+    root,
+    *,
+    allowed=(0,),
+    network=False,
+    timeout=None,
+    index=None,
+    gh_deadline=None,
+):
+    """Run a bounded command with isolated repository selection and optional forge pacing."""
     try:
         return run_bounded(
             argv,
@@ -101,7 +145,9 @@ def _run(argv, root, *, allowed=(0,), network=False, timeout=None, index=None):
             timeout=timeout if timeout is not None else (15 if network else TIMEOUT),
             max_output=MAX_OUTPUT,
             allowed=allowed,
-            env=env,
+            env=_command_environment(index, gh_deadline, timeout),
+            grace=PULL_REQUEST_STOP_GRACE if gh_deadline is not None else None,
+            failure_detail=_pacing_failure if gh_deadline is not None else None,
         )
     except HookError as error:
         raise CheckpointError(str(error)) from error
@@ -578,35 +624,46 @@ def _worktree_base_ahead(path, cfg):
     )
 
 
-def _pull_request_argv(cfg, branch=None):
-    """Build the bounded repository listing or one explicit-head PR probe."""
-    argv = ["gh", "pr", "list", "--repo", cfg["repository"], "--state", "all"]
-    if branch:
-        argv.extend(("--head", branch))
+def _pull_request_argv(cfg):
+    """Build one paginated listing for the configured repository."""
     return [
-        *argv,
+        "gh",
+        "pr",
+        "list",
+        "--repo",
+        f"github.com/{cfg['repository']}",
+        "--state",
+        "all",
         "--limit",
-        "200",
+        str(PULL_REQUEST_ROW_LIMIT),
         "--json",
         "headRefName,state,headRefOid,baseRefName",
     ]
 
 
-def _pull_request_rows(raw, kind):
-    """Decode a bounded PR listing and reject unknown row shapes or states."""
-    rows = json.loads(raw)
-    if not isinstance(rows, list) or len(rows) > 200:
+def _checked_pull_request_rows(rows, kind, limit, ref_defaults):
+    """Validate bounded PR rows from a repository listing or a head connection."""
+    if not isinstance(rows, list) or len(rows) > limit:
         raise CheckpointError(f"pull request {kind} is malformed")
     if any(
         not isinstance(row, dict)
-        or not isinstance(row.get("headRefName"), str)
-        or row.get("state") not in {"OPEN", "CLOSED", "MERGED"}
-        or not isinstance(row.get("headRefOid", ""), str)
-        or not isinstance(row.get("baseRefName", ""), str)
+        or row.get("state") not in ("OPEN", "CLOSED", "MERGED")
+        or any(
+            not isinstance(row.get(field, default), str)
+            for field, default in ref_defaults.items()
+        )
         for row in rows
     ):
         raise CheckpointError(f"pull request {kind} is malformed")
     return rows
+
+
+def _pull_request_rows(raw, kind):
+    """Decode and validate the repository listing."""
+    refs = {"headRefName": None, "headRefOid": "", "baseRefName": ""}
+    return _checked_pull_request_rows(
+        json.loads(raw), kind, PULL_REQUEST_ROW_LIMIT, refs
+    )
 
 
 def _row_marks(row):
@@ -616,77 +673,121 @@ def _row_marks(row):
     return {"MERGED", ("MERGED", row.get("headRefOid", ""), row.get("baseRefName", ""))}
 
 
+def _run_pull_request_query(root, argv, deadline):
+    """Read bounded PR data with time reserved to stop a stalled process."""
+    call_deadline = deadline - PULL_REQUEST_MARGIN
+    remaining = call_deadline - time.monotonic()
+    if remaining <= 0:
+        raise CheckpointError("worktree check budget exhausted")
+    return _run(argv, root, timeout=remaining, gh_deadline=call_deadline)
+
+
 def _list_pull_requests(root, cfg, deadline):
-    """Return validated states from repository PR listing with bounded retry."""
-    last_error = ""
-    backoffs = (1, 2)
-    for attempt in range(3):
-        if time.monotonic() >= deadline:
-            break
-        try:
-            raw = _run(
-                _pull_request_argv(cfg),
-                root,
-                network=True,
-                allowed=(0,),
-                timeout=PULL_REQUEST_TIMEOUT,
+    """Read the repository window, reporting an unavailable listing with its reason."""
+    try:
+        raw = _run_pull_request_query(root, _pull_request_argv(cfg), deadline)
+        return _pull_request_rows(raw, "listing"), ""
+    except (CheckpointError, ValueError, TypeError) as error:
+        return None, str(error)
+
+
+def _graphql_argv(query, variables, *, hostname=None):
+    """Pass a GraphQL query and literal string variables to gh."""
+    command = ["gh", "api", "graphql"]
+    if hostname:
+        command.extend(("--hostname", hostname))
+    command.extend(("-f", f"query={query}"))
+    for key, value in variables.items():
+        command.extend(("-f", f"{key}={value}"))
+    return command
+
+
+def _batch_pull_request_argv(cfg, heads):
+    """Build one head connection per alias, with all repository and ref names in variables."""
+    owner, name = cfg["repository"].split("/", 1)
+    declarations = ["$owner: String!", "$name: String!"]
+    fields = []
+    for alias in heads:
+        declarations.append(f"${alias}: String!")
+        fields.append(
+            f"{alias}: pullRequests(headRefName: ${alias},"
+            f" states: [OPEN, CLOSED, MERGED], first: {PULL_REQUEST_HEAD_ROWS})"
+            " { nodes { state headRefOid baseRefName } pageInfo { hasNextPage } }"
+        )
+    query = (
+        f"query({', '.join(declarations)}) {{ repository(owner: $owner, name: $name) "
+        f"{{ {' '.join(fields)} }} }}"
+    )
+    return _graphql_argv(
+        query, {"owner": owner, "name": name, **heads}, hostname="github.com"
+    )
+
+
+def _batch_reply(data, heads):
+    """Map complete head connections to marks, including empty sets for verified absences."""
+    states = {}
+    refs = {"headRefOid": None, "baseRefName": None}
+    try:
+        if data.get("errors"):
+            raise CheckpointError("pull request batch returned GraphQL errors")
+        repository = data["data"]["repository"]
+        for alias, head in heads.items():
+            connection = repository[alias]
+            rows = _checked_pull_request_rows(
+                connection["nodes"], "batch", PULL_REQUEST_HEAD_ROWS, refs
             )
-            rows = _pull_request_rows(raw, "listing")
-            states = {}
-            for row in rows:
-                states.setdefault(row["headRefName"], set()).update(_row_marks(row))
-            return states, ""
-        except (CheckpointError, ValueError, TypeError) as error:
-            last_error = str(error)
-            if attempt < len(backoffs):
-                delay = backoffs[attempt]
-                if time.monotonic() + delay > deadline:
-                    break
-                time.sleep(delay)
-    return None, last_error or "worktree check budget exhausted"
-
-
-def _probe_one_pull_request(root, cfg, branch):
-    """Return the validated states for one explicit branch-head query."""
-    raw = _run(
-        _pull_request_argv(cfg, branch),
-        root,
-        network=True,
-        allowed=(0,),
-        timeout=PULL_REQUEST_TIMEOUT,
-    )
-    rows = _pull_request_rows(raw, "probe")
-    return set().union(
-        *(_row_marks(row) for row in rows if row["headRefName"] == branch)
-    )
-
-
-def _probe_pull_requests(root, cfg, branches, states, deadline):
-    """Probe at most three absent branches; unavailable state stays explicitly unverified."""
-    probes = 0
-    for branch in branches:
-        if branch in states or probes >= 3 or time.monotonic() >= deadline:
-            continue
-        probes += 1
-        try:
-            states[branch] = _probe_one_pull_request(root, cfg, branch)
-        except (CheckpointError, ValueError, TypeError, KeyError):
-            states[branch] = {"UNVERIFIED"}
+            more = connection["pageInfo"]["hasNextPage"]
+            if type(more) is not bool:
+                raise CheckpointError("pull request batch is malformed")
+            if not more:
+                states[head] = set().union(*map(_row_marks, rows))
+    except (AttributeError, KeyError, TypeError) as error:
+        raise CheckpointError("pull request batch is malformed") from error
     return states
 
 
+def _missing_pull_request_states(root, cfg, missing, deadline):
+    """Resolve missing heads in bounded batches and keep results from successful batches."""
+    branches = sorted(missing)
+    states = {}
+    failure = ""
+    for start in range(0, len(branches), PULL_REQUEST_ALIAS_CAP):
+        end = start + PULL_REQUEST_ALIAS_CAP
+        batch = branches[start:end]
+        heads = {f"h{index}": head for index, head in enumerate(batch)}
+        try:
+            argv = _batch_pull_request_argv(cfg, heads)
+            data = json.loads(_run_pull_request_query(root, argv, deadline))
+            states.update(_batch_reply(data, heads))
+        except (CheckpointError, ValueError) as error:
+            failure = failure or str(error)
+    if not failure and len(states) < len(missing):
+        failure = "pull request head connection has more rows"
+    return states, failure
+
+
 def _pull_request_states(root, cfg, branches, deadline):
-    """Read all PR heads once, then probe at most three absent branches."""
+    """Join the recent listing and older head batches, leaving unknown heads unset."""
     if not cfg.get("enabled") or not cfg.get("repository"):
         return {}, "checkpoint config disabled or repository missing"
     if not branches:
         return {}, ""
-    if time.monotonic() >= deadline:
-        return None, "worktree check budget exhausted"
-    states, error = _list_pull_requests(root, cfg, deadline)
-    if error:
+    rows, error = _list_pull_requests(root, cfg, deadline)
+    if rows is None:
         return None, error
-    return _probe_pull_requests(root, cfg, branches, states, deadline), ""
+    candidates = set(branches)
+    states = {}
+    for row in rows:
+        branch = row["headRefName"]
+        if branch in candidates:
+            states.setdefault(branch, set()).update(_row_marks(row))
+    missing = candidates.difference(states)
+    if len(rows) < PULL_REQUEST_ROW_LIMIT:
+        states.update(dict.fromkeys(missing, frozenset()))
+        return states, ""
+    older, error = _missing_pull_request_states(root, cfg, missing, deadline)
+    states.update(older)
+    return states, error
 
 
 GATE_SCRATCH_RE = re.compile(r"gate-([1-9][0-9]{0,9})-[0-9]{1,20}")
@@ -966,11 +1067,7 @@ def _ordered_map(fn, items):
 
 
 def _judge_worktree_candidates(root, cfg, candidates, deadline):
-    """Separate unfinished records from branches requiring bounded PR state reads.
-
-    Pushed candidates come first, so landed ones never take the three explicit-head probes a
-    pushed branch outside the listing needs; a detached HEAD names no branch to look up.
-    """
+    """Separate unfinished records from branches requiring PR state."""
     jobs = [(cfg, entry, path, deadline) for entry, path in candidates]
     results = _ordered_map(lambda job: _judge_worktree(root, *job), jobs)
     records = [(entry, reasons) for entry, reasons, _ in results]
@@ -978,31 +1075,35 @@ def _judge_worktree_candidates(root, cfg, candidates, deadline):
     for entry, _reasons, needs_pr in results:
         if needs_pr == "pushed" or (needs_pr == "landed" and entry.get("branch")):
             pr_candidates.append((entry, _reasons, needs_pr))
-    pr_candidates.sort(key=lambda item: item[2] != "pushed")
     return records, pr_candidates
 
 
 def _apply_pull_request_states(cfg, pr_candidates, states):
-    """Judge each candidate by its branch's PR states; return the unverified pushed count.
+    """Judge each candidate by its branch's PR states and return unverified pushed heads.
 
     A landed candidate keeps its unpublished-commit reason unless a merged pull request shows
     it landed; a failed lookup leaves that reason as it is.
     """
-    pushed = [item for item in pr_candidates if item[2] == "pushed"]
     if states is None:
-        return len(pushed)
+        return {
+            entry["branch"]
+            for entry, _reasons, kind in pr_candidates
+            if kind == "pushed"
+        }
+    unverified = set()
     for entry, reasons, kind in pr_candidates:
         state = states.get(entry["branch"])
         if kind == "landed":
             if state and _landed_by_pull_request(Path(entry["path"]), cfg, state):
                 reasons.clear()
-        elif state is None or "UNVERIFIED" in state:
+        elif state is None:
             reasons.append("pull request state not verified")
+            unverified.add(entry["branch"])
         elif not state.intersection({"OPEN", "MERGED"}):
             reasons.append(
                 "pushed branch ahead of base has no open or merged pull request"
             )
-    return 0
+    return unverified
 
 
 def _git_common_dir(root):
@@ -1022,7 +1123,7 @@ def _git_common_dir(root):
 
 
 def _unfinished_worktree_records(root, cfg):
-    """Observe recent worktrees; return records, skip note, unverified count."""
+    """Observe recent worktrees and return records, a skip note, and unverified pushed heads."""
     deadline = time.monotonic() + WORKTREE_CHECK_BUDGET
     common_dir = _git_common_dir(root)
     owned = _session_owned_worktrees(common_dir)
@@ -1039,6 +1140,25 @@ def _unfinished_worktree_records(root, cfg):
         for _entry, reasons in unfinished:
             reasons.append(OWNERSHIP_UNKNOWN_REASON)
     return unfinished, skipped, unverified_pushed
+
+
+def _unverified_pull_request_action(branches, cause):
+    """Name sorted, unique heads within the 128-head and 32 KiB action caps."""
+    count = len(branches)
+    prefix = (
+        f"{PULL_REQUEST_ACTION_PREFIX}{cause}): {count} pushed branch(es) unverified: "
+    )
+    suffix = "; retry or name in .workingdir/OPEN.md"
+    more = f" and {count} more"
+    remaining = PULL_REQUEST_ACTION_BYTES - len((prefix + more + suffix).encode())
+    names = []
+    for branch in sorted(branches)[:PULL_REQUEST_ACTION_BRANCHES]:
+        remaining -= len(branch.encode()) + 2
+        if remaining < 0:
+            break
+        names.append(branch)
+    more = f" and {count - len(names)} more" if len(names) < count else ""
+    return prefix + ", ".join(names) + more + suffix
 
 
 def _add_unfinished_worktrees(root, cfg, result):
@@ -1069,8 +1189,7 @@ def _add_unfinished_worktrees(root, cfg, result):
         )
     if unverified_pushed:
         result["actions"].append(
-            f"Pull request lookup failed ({skipped}): {unverified_pushed} pushed "
-            "branch(es) unverified; retry or name in .workingdir/OPEN.md"
+            _unverified_pull_request_action(unverified_pushed, skipped)
         )
 
 
@@ -1482,9 +1601,7 @@ def _draft_gate_checks(root, cfg, pr, checks):
         return frozenset()
     owner, name = cfg["repository"].split("/", 1)
     variables = {"owner": owner, "name": name, "oid": pr["headRefOid"]}
-    command = ["gh", "api", "graphql", "-f", "query=" + DRAFT_GATE_QUERY]
-    for key, value in variables.items():
-        command += ["-f", f"{key}={value}"]
+    command = _graphql_argv(DRAFT_GATE_QUERY, variables)
     raw = _run(command, root, network=True)
     try:
         data = json.loads(raw)
