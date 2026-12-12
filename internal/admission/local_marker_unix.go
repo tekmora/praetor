@@ -112,8 +112,12 @@ func localOwnerHasLease(ctx context.Context, owner int, identity string) (bool, 
 	return live, nil
 }
 
-// findLocalOwner matches the ancestor's PID and process start tick to a live lease.
+// findLocalOwner reclaims stale wait tickets under the caller's root lock before matching the ancestor's PID and
+// process start tick to a live lease.
 func findLocalOwner(ctx context.Context, root *os.Root, prefix, identity string) (bool, error) {
+	if _, err := scanWaitTickets(ctx, root); err != nil {
+		return false, err
+	}
 	names, err := peerExecutorLeaseNames(ctx, localExecutor, "", root)
 	if err != nil {
 		return false, err
