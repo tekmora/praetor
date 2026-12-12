@@ -35,13 +35,14 @@ type StateSnapshot struct {
 	// ArchivedEntries counts the oldest STATE.md entries this sync rotated into
 	// HistoryArchive; zero when the log stayed within its rotation triggers.
 	ArchivedEntries int `json:"archived_entries,omitempty"`
-	// HistoryArchive names the working-directory file that received the rotated entries.
+	// HistoryArchive is the slash-separated path under the working directory that
+	// received the rotated entries.
 	HistoryArchive string `json:"history_archive,omitempty"`
 }
 
 // SyncState captures git HEAD and updates STATE.md with a session activity entry. Once
 // the log crosses its rotation trigger, the oldest entries move verbatim into a new
-// STATE.history-*.md file beside it before the entry is appended.
+// archive/STATE.history-*.md file before the entry is appended.
 func SyncState(ctx context.Context, rootPath string, sessionSummary string) (*StateSnapshot, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("state sync requires a context")

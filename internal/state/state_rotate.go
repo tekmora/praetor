@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"strings"
 	"time"
 
@@ -23,7 +24,9 @@ const (
 	// maxStateEntryBytes bounds one rendered entry, so a single --log text can never
 	// exceed the bound rotation keeps the log under.
 	maxStateEntryBytes = 16 << 10
-	// stateHistoryPrefix names the archive files in the working directory.
+	// stateHistoryDir holds newly published archives under the working directory.
+	stateHistoryDir = "archive"
+	// stateHistoryPrefix names the archive files in both layouts.
 	stateHistoryPrefix = "STATE.history-"
 	// stateHistoryStamp is the UTC timestamp in an archive name; it carries no ':' so
 	// the name is valid on Windows too.
@@ -99,22 +102,34 @@ func firstKeptEntry(size int, starts []int) int {
 	return first
 }
 
-// archiveStateHistory publishes the rotated entries under a fresh name in the working
-// directory and returns that name. The name is claimed exclusively: an existing file is
-// never replaced, so archived history is only ever added, never overwritten or deleted.
+// archiveStateHistory durably publishes rotated entries under the archive directory and
+// returns the slash-separated path relative to the working directory.
 func archiveStateHistory(ctx context.Context, rootPath, archived string, now time.Time) (name string, err error) {
-	root, err := contextopt.OpenDirectoryIn(ctx, ledgerRoot(ctx, rootPath), WorkingDirName)
+	ctx, cancel := context.WithTimeout(ctx, contextopt.MaxDuration)
+	defer cancel()
+	working, err := contextopt.OpenDirectoryIn(ctx, rootPath, WorkingDirName)
 	if err != nil {
 		return "", fmt.Errorf("open %s for the STATE.md history archive: %w", WorkingDirName, err)
 	}
+	defer func() { err = errors.Join(err, working.Close()) }()
+	root, err := contextopt.EnsureRootChildDirectory(ctx, working, stateHistoryDir, 0o700)
+	if err != nil {
+		return "", fmt.Errorf("open STATE.md history archive directory: %w", err)
+	}
 	defer func() { err = errors.Join(err, root.Close()) }()
-	name = stateHistoryPrefix + now.UTC().Format(stateHistoryStamp) + ".md"
-	created, err := contextopt.CreateRootSnapshot(ctx, root, name, []byte(archived), 0o600)
+	leaf := stateHistoryPrefix + now.UTC().Format(stateHistoryStamp) + ".md"
+	name = path.Join(stateHistoryDir, leaf)
+	created, err := contextopt.CreateRootSnapshot(ctx, root, leaf, []byte(archived), 0o600)
 	if err != nil {
 		return "", fmt.Errorf("archive STATE.md history to %s: %w", name, err)
 	}
 	if !created {
 		return "", fmt.Errorf("STATE.md history archive %s already exists; nothing was rotated", name)
+	}
+	// The archive publisher syncs the child. Persist its link in .workingdir
+	// too, before STATE.md can be replaced.
+	if err := contextopt.SyncDirectory(ctx, working); err != nil {
+		return "", fmt.Errorf("sync parent of STATE.md history archive %s: %w", name, err)
 	}
 	return name, nil
 }
