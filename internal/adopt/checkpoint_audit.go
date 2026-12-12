@@ -20,7 +20,7 @@ import (
 // an earlier release left behind. TestCurrentCheckpointDigests_Boundary_MatchShippedBundle
 // fails until a changed script is recorded in both.
 var currentCheckpointDigests = map[string]string{
-	checkpointScript:   "d349ff13d1e73bd1a2142c4f4249a2ccaf5f9b9523de25c47ab9ac193147246a",
+	checkpointScript:   "f9f2c99b7a70b33b4d431ba179dc19bc9a43e65e767a180da33a1a0adf260877",
 	checkpointCommon:   "5e3fbc6acf8ad6e19369aed671ea53bc65129de3ab14ab8b19c508be550f9bda",
 	checkpointLauncher: "577b85ce8fa4eb90aae8fa84b251ed828315baf5a20f5f249e346b74f49df622",
 }

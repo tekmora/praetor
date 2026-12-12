@@ -44,6 +44,7 @@ type checkpointSource struct {
 // recorded here (checkpoint_prior_test.go).
 var priorCheckpointDigests = map[string]map[string]string{
 	checkpointScript: {
+		"f9f2c99b7a70b33b4d431ba179dc19bc9a43e65e767a180da33a1a0adf260877": "stop checkpoint batches PR lookups for heads outside the recent window",
 		"d349ff13d1e73bd1a2142c4f4249a2ccaf5f9b9523de25c47ab9ac193147246a": "stop checkpoint pages one PR listing and names unverified pushed branches",
 		"f83bd89938ab00581becbc160d59c1df866f2bcf01f7ab4b8103a6dba05746a2": "checkpoint remote mismatch names the organization move repair",
 		"6d22fbcab1cdd08efcb0975ad0c09cfc46107346365e16a05e06b2ce9b565691": "complete emitted docstrings and explained empty handlers",
