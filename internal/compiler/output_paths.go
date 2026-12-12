@@ -4,10 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/contextopt"
@@ -65,29 +63,9 @@ func removeConfinedFile(ctx context.Context, root, rel string) (err error) {
 	return nil
 }
 
-// readConfinedDir lists the directory rel below root without following a symlink at any
-// component of rel, bounded by contextopt.MaxDuration (HISS-02). It reads at most limit+1
-// entries, so a caller can refuse a directory above its cap, and returns them by name. A
-// component that does not exist is os.ErrNotExist; one that is a symlink or a file is refused.
-func readConfinedDir(ctx context.Context, root, rel string, limit int) (entries []os.DirEntry, err error) {
-	ctx, cancel := context.WithTimeout(ctx, contextopt.MaxDuration)
-	defer cancel()
-	dir, err := contextopt.OpenDirectoryIn(ctx, root, filepath.FromSlash(rel))
-	if err != nil {
-		return nil, err
-	}
-	defer func() { err = errors.Join(err, dir.Close()) }()
-	listing, err := dir.Open(".")
-	if err != nil {
-		return nil, err
-	}
-	defer func() { err = errors.Join(err, listing.Close()) }()
-	entries, err = listing.ReadDir(limit + 1)
-	if err != nil && !errors.Is(err, io.EOF) {
-		return nil, err
-	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
-	return entries, nil
+// readConfinedDir lists a declared slash path beneath the projection root.
+func readConfinedDir(ctx context.Context, root, rel string, limit int) ([]os.DirEntry, error) {
+	return contextopt.ReadDirectoryIn(ctx, root, filepath.FromSlash(rel), limit)
 }
 
 // writeConfinedText writes rel below root through contextopt.WriteSnapshotIn, which creates and

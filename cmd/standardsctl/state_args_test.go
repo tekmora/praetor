@@ -4,6 +4,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -122,5 +124,28 @@ func TestProvenanceFlags_AnyOrderAndStrayPositional(t *testing.T) {
 	_, err = parseProvenanceFlags([]string{"--builder=b", "--", "--file=a.tar.gz"})
 	if err == nil || !strings.Contains(err.Error(), `"--file=a.tar.gz"`) {
 		t.Fatalf("boundary: after -- a flag-shaped token is a positional, got %v", err)
+	}
+}
+
+// TestStateHistoryCommandListsBothLayouts checks command dispatch, exact archive paths and rejected extra arguments.
+func TestStateHistoryCommandListsBothLayouts(t *testing.T) {
+	dir := initStateFixture(t)
+	const leaf = "STATE.history-20260926T101500.123456789Z.md"
+	working := filepath.Join(dir, state.WorkingDirName)
+	archive := filepath.Join(working, "archive")
+	if err := os.Mkdir(archive, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFixtureFile(t, working, leaf, "legacy\n")
+	writeFixtureFile(t, archive, leaf, "new\n")
+	out, err := captureStdout(t, func() error {
+		return dispatchCommand("state", []string{"history", "--dir=" + dir})
+	})
+	want := ".workingdir/" + leaf + "\n.workingdir/archive/" + leaf + "\n"
+	if err != nil || out != want {
+		t.Fatalf("history output = %q, %v; want %q", out, err, want)
+	}
+	if err := dispatchCommand("state", []string{"history", dir, "../escape"}); err == nil {
+		t.Fatal("history accepted an archive path argument")
 	}
 }

@@ -24,6 +24,7 @@ const stateCommandTimeout = 30 * time.Second
 var stateCommands = map[string]func([]string) error{
 	"init":         runStateInit,
 	"sync":         runStateSync,
+	"history":      runStateHistory,
 	"status":       runStateStatus,
 	"audit":        runStateAudit,
 	"compact":      runStateCompact,
@@ -46,11 +47,13 @@ func runState(args []string) error {
 	return run(args[1:])
 }
 
+// printStateUsage lists the state commands and their supported arguments.
 func printStateUsage() {
 	fmt.Println("Usage: praetorctl state <subcommand> [args]")
 	fmt.Println("\nSubcommands:")
 	fmt.Println("  init [dir|--dir=.] [--if-absent] Initialize private state; --if-absent creates or seeds, never repairs a ledger")
 	fmt.Println("  sync [dir|--dir=.] [--log=\"message\"] [--verify] Synchronize state, or verify its freshness without writes")
+	fmt.Println("  history [dir|--dir=.]          List published STATE.md history archives (read-only)")
 	fmt.Println("  status [dir|--dir=.]           Inspect active session state and backlog caps (read-only; never writes)")
 	fmt.Println("  batch [dir|--dir=.] [--date=YYYY-MM-DD] Write a batch file per category over its backlog cap")
 	fmt.Println("  audit [dir|--dir=.]            Audit .workingdir/ for required files and P0 blockers")
@@ -343,6 +346,33 @@ func printStateSyncSummary(snap *state.StateSnapshot) {
 	if snap.ArchivedEntries > 0 {
 		fmt.Printf("Rotated %d oldest STATE.md entries into %s/%s\n", snap.ArchivedEntries, state.WorkingDirName, snap.HistoryArchive)
 	}
+}
+
+// runStateHistory prints the working-directory paths of published archives for the resolved ledger.
+func runStateHistory(args []string) error {
+	dirFlag, rest, err := stateArgs("state history", args, nil)
+	if err != nil {
+		return err
+	}
+	if len(rest) > 1 {
+		return fmt.Errorf("state history: unexpected argument %q", rest[1])
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), stateCommandTimeout)
+	defer cancel()
+	loc, err := resolveStateDir(ctx, stateDir(dirFlag, rest, 0))
+	if err != nil {
+		return fmt.Errorf("state history: %w", err)
+	}
+	archives, err := state.ListStateHistory(ctx, loc.RepoDir)
+	if err != nil {
+		return err
+	}
+	for _, archive := range archives {
+		if _, err := fmt.Printf("%s/%s\n", state.WorkingDirName, archive); err != nil {
+			return fmt.Errorf("print state history: %w", err)
+		}
+	}
+	return nil
 }
 
 func runStateStatus(args []string) error {

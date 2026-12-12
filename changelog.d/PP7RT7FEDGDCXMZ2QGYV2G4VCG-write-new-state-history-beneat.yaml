@@ -1,0 +1,3 @@
+type: changed
+title: Write new state history beneath the archive directory and list both current and legacy archives with state history.
+issue: '#2119'
