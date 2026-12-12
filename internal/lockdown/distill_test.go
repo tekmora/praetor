@@ -100,3 +100,28 @@ func TestDistillRejectsUnwritableEphemeralDir(t *testing.T) {
 		t.Fatal("an ephemeral directory below a regular file must be an error")
 	}
 }
+
+// TestDistillStableRunDefaults retains locationless diagnostics and the first rule
+// descriptor when rules repeat, and keeps equal-severity excerpts in input order.
+func TestDistillStableRunDefaults(t *testing.T) {
+	wire := []byte(`{"version":"2.1.0","runs":[
+		{"tool":{"driver":{"name":"first","rules":[{"id":"R"},{"id":"R","defaultConfiguration":{"level":"error"}}]}},
+		 "results":[{"ruleId":"R","message":{"text":"warning"}}]},
+		{"tool":{"driver":{"name":"second","rules":[{"id":"R","defaultConfiguration":{"level":"error"}}]}},
+		 "results":[{"ruleId":"R","message":{"text":"one"}},{"ruleId":"R","message":{"text":"two"}},
+		            {"ruleId":"R","message":{"text":"three"}},{"ruleId":"R","message":{"text":"four"}}]}
+	]}`)
+	dir := t.TempDir()
+	got, err := DistillSARIF(t.Context(), wire, dir, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.TotalResults != 5 || got.TotalErrors != 4 || got.Categories["R"] != 5 || len(got.TopFailures) != 3 {
+		t.Fatalf("unexpected totals or excerpts: %+v", got)
+	}
+	for i, want := range []string{"one", "two", "three"} {
+		if got.TopFailures[i].Message != want || got.TopFailures[i].Level != LevelError {
+			t.Fatalf("excerpt %d = %+v, want %s at error severity", i, got.TopFailures[i], want)
+		}
+	}
+}
