@@ -934,7 +934,7 @@ var builtinMessages = map[string]string{"HISS": evasionMessage, "DEV-01": topolo
 //     `git worktree add` invocations fail closed with the parse reason.
 type Policy struct {
 	rules []denyRule
-	// admission is the heavy-step check of hooks.admission; nil unless it is enforced.
+	// admission checks ref uploads and any configured host admission rules.
 	admission *admissionCheck
 	// worktrees is the git worktree add location check of hooks.worktrees; nil unless it is enforced.
 	worktrees *worktreeCheck
@@ -995,12 +995,16 @@ func (p *Policy) Command(command string) Verdict {
 
 // CommandIn judges one proposed command line with the hook's working directory workDir, which
 // also serves the steps that inspect a repository checkout (such as git push target resolution).
-// Literal commit SHAs are checked only after the existing command rules allow the command.
+// Standalone ref checks run after the command rules and literal commit SHA checks.
 func (p *Policy) CommandIn(ctx context.Context, command, workDir string) Verdict {
-	return judgeLiteralCommitSHAsAfter(ctx, command, workDir, p.commandRulesIn(ctx, command, workDir))
+	verdict := judgeLiteralCommitSHAsAfter(ctx, command, workDir, p.commandRulesIn(ctx, command, workDir))
+	if verdict.Outcome == Allow && p.admission != nil && !p.admission.enforceHost {
+		return p.checkUploads(ctx, workDir, command)
+	}
+	return verdict
 }
 
-// commandRulesIn evaluates the existing rules before either forge-text or literal SHA checks.
+// commandRulesIn evaluates the deny rules, enforcing host admission and worktree policy when configured.
 func (p *Policy) commandRulesIn(ctx context.Context, command, workDir string) Verdict {
 	if p == nil {
 		return Verdict{Outcome: Deny, Reason: "[BLOCKED BY HISS] no command policy is loaded"}
@@ -1009,10 +1013,10 @@ func (p *Policy) commandRulesIn(ctx context.Context, command, workDir string) Ve
 	if err != nil {
 		return Verdict{Outcome: Deny, Reason: InvalidInputRefusal + err.Error()}
 	}
-	command = joinLineContinuations(command)
-	judged := withoutReadOnlyWords(command)
+	joined := joinLineContinuations(command)
+	judged := withoutReadOnlyWords(joined)
 	for _, rule := range p.rules {
-		text := command
+		text := joined
 		if rule.readOnlyExempt {
 			text = judged
 		}
@@ -1026,8 +1030,9 @@ func (p *Policy) commandRulesIn(ctx context.Context, command, workDir string) Ve
 // commandFallback applies admission and worktree checks after the deny rules pass.
 func (p *Policy) commandFallback(ctx context.Context, command, workDir string) Verdict {
 	verdict := Verdict{Outcome: Allow}
-	if p.admission != nil {
-		if verdict = p.admission.judgeInDir(ctx, workDir, command); verdict.Outcome != Allow {
+	if p.admission != nil && p.admission.enforceHost {
+		verdict = p.admission.judgeInDir(ctx, workDir, command)
+		if verdict.Outcome != Allow {
 			return verdict
 		}
 	}
