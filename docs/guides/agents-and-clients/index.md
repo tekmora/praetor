@@ -40,5 +40,4 @@ The `agent_clients` list in `.standards.yaml` selects which client files Praetor
 
 Ordinary compilation preserves an authored file at a selected output path and reports a conflict. Explicit adoption can fold that file into the canonical instructions before generating its projection. Adoption reports a stale indexed projection for an excluded client as an action requiring review. A client’s size cap applies to selected projections. See [editor capabilities](../editor-capabilities.md#selecting-agent-clients).
 
-
 The separate `editors` list selects IDE settings and does not select agent-context files.
