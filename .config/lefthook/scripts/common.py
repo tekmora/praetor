@@ -23,7 +23,11 @@ class HookError(Exception):
 
 
 PULL_REQUEST_ACTION_PREFIX = "Pull request lookup failed ("
-PULL_REQUEST_ACTION_BYTES = 32 * 1024
+# The native hook cuts the whole stop reason at MaxReasonBytes (4096 bytes,
+# internal/agenthook/event.go) after evaluate.go adds about 400 bytes around the
+# joined actions, so this action must leave room for both.
+PULL_REQUEST_ACTION_BYTES = 2 * 1024
+NATIVE_REASON_BYTES = 4096
 
 
 # The bootstrap and failure diagnostics use the same repository-owned Lefthook pin.

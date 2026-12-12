@@ -1689,8 +1689,8 @@ class WorktreePullRequestTests(unittest.TestCase):
             f"1 pushed branch(es) unverified: {branch}", result["actions"][-1]
         )
 
-    def test_timed_out_listing_names_every_pushed_branch(self):
-        """A hung listing keeps Stop due and names sorted, unique branches."""
+    def test_timed_out_listing_names_sorted_branches_within_the_cap(self):
+        """A hung listing keeps Stop due, names sorted unique branches within the cap and counts the rest."""
         branches = [f"checkpoint/{i:02}-" + "x" * 100 for i in range(47)]
         result, calls = self.observe([*reversed(branches), branches[0]], (
             "time.sleep(60)\n"
@@ -1700,8 +1700,13 @@ class WorktreePullRequestTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertIn("timed out", action)
         self.assertIn("47 pushed branch(es) unverified", action)
-        self.assertIn(", ".join(branches), action)
-        self.assertEqual(sum(action.count(branch) for branch in branches), 47)
+        listed = [b for b in branches if b in action]
+        shown = len(listed)
+        self.assertEqual(listed, branches[:shown])
+        self.assertIn(", ".join(listed), action)
+        self.assertTrue(all(action.count(branch) == 1 for branch in listed))
+        self.assertLessEqual(len(action.encode()), common.PULL_REQUEST_ACTION_BYTES)
+        self.assertTrue(action.endswith(f" and {47 - len(listed)} more; retry or name in .workingdir/OPEN.md"))
         marker = ADAPTER.MARKER + json.dumps(result)
         with mock.patch.object(ADAPTER, "require_tool"), mock.patch.object(
             ADAPTER, "run_bounded", return_value=marker.encode()
@@ -1732,17 +1737,30 @@ class WorktreePullRequestTests(unittest.TestCase):
         self.assertNotIn("pull_request_check_skipped", result)
 
     def test_unverified_action_byte_and_branch_caps(self):
-        """Expose the exact omitted count when either cap is reached."""
-        for width, count, omitted in ((1, 129, 1), (250, 128, 65)):
-            branches = {f"checkpoint/{i:03}-" + "é" * width for i in range(count)}
-            with self.subTest(width=width, count=count):
+        """Expose the exact omitted count when either cap is reached, inside the native reason budget."""
+        cases = (("c{:03}", 0, 129, "names"), ("checkpoint/{:03}-", 250, 128, "bytes"))
+        for pattern, width, count, cap in cases:
+            branches = {pattern.format(i) + "é" * width for i in range(count)}
+            with self.subTest(cap=cap):
                 result, _ = self.observe(branches, "sys.exit(75)\n")
                 action, = result["actions"]
-                self.assertLessEqual(len(action.encode()), 32 * 1024)
+                self.assertLessEqual(len(action.encode()), common.PULL_REQUEST_ACTION_BYTES)
+                listed = action.split(" pushed branch(es) unverified: ", 1)[1].rsplit(" and ", 1)[0].split(", ")
+                omitted = count - len(listed)
+                self.assertEqual(omitted, 1 if cap == "names" else omitted)
+                self.assertGreater(omitted, 0)
                 self.assertTrue(action.endswith(f" and {omitted} more; retry or name in .workingdir/OPEN.md"),
                                 action[-100:])
                 self.assertTrue(min(branches) in action, action[:150])
 
+    def test_unverified_action_fits_the_native_reason_budget(self):
+        """The native hook keeps 4096 bytes of the whole reason; the action cap leaves room for its wrapper text."""
+        self.assertLessEqual(common.PULL_REQUEST_ACTION_BYTES + 1024, common.NATIVE_REASON_BYTES)
+        branches = {"checkpoint/{:03}-".format(i) + "x" * 100 for i in range(47)}
+        result, _ = self.observe(branches, "sys.exit(75)\n")
+        action, = result["actions"]
+        self.assertLessEqual(len(action.encode()) + 1024, common.NATIVE_REASON_BYTES)
+        self.assertTrue(action.endswith("more; retry or name in .workingdir/OPEN.md"), action[-80:])
 
 if __name__ == "__main__":
     unittest.main()
