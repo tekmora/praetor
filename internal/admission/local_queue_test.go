@@ -89,6 +89,97 @@ func plantStaleQueueTickets(t *testing.T, dir string) {
 	}
 }
 
+// TestLocalOwner_ReclaimsParkedTicketOverflow verifies that stale parked tickets cannot hide the inherited owner.
+func TestLocalOwner_ReclaimsParkedTicketOverflow(t *testing.T) {
+	ctx, dir, identity := localOwnerQueueFixture(t)
+	liveTicket := plantParkedQueueOverflow(t, dir, false)
+
+	found, err := localOwnerHasLease(ctx, os.Getpid(), identity)
+	if !found || err != nil {
+		t.Errorf("inherited lease: found %v, error %v; want a live owner", found, err)
+	}
+	if left := tickets(t, dir); len(left) != 1 || left[0] != liveTicket {
+		t.Fatalf("parked tickets after owner lookup: %d; want only %s", len(left), liveTicket)
+	}
+}
+
+// TestLocalOwner_RefusesLiveTicketOverflow verifies that locked parked tickets still count toward the cap.
+func TestLocalOwner_RefusesLiveTicketOverflow(t *testing.T) {
+	ctx, dir, identity := localOwnerQueueFixture(t)
+	plantParkedQueueOverflow(t, dir, true)
+
+	found, err := localOwnerHasLease(ctx, os.Getpid(), identity)
+	if found || !errors.Is(err, ErrExecutorLeaseCap) {
+		t.Fatalf("inherited lease: found %v, error %v; want lease cap error", found, err)
+	}
+	if left := len(tickets(t, dir)); left != maxExecutorLeaseDirEntries+2 {
+		t.Fatalf("parked tickets after refused lookup: %d; want %d", left, maxExecutorLeaseDirEntries+2)
+	}
+}
+
+// localOwnerQueueFixture publishes one live lease in an isolated root and returns its owner's identity.
+func localOwnerQueueFixture(t *testing.T) (context.Context, string, string) {
+	t.Helper()
+	ctx, tmpBase, _ := localRootsFixture(t, false)
+	_, release, err := AdmitExecutorLease(ctx, localExecutor, 1)
+	if err != nil || release == nil {
+		t.Fatalf("fixture lease: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := release(); err != nil {
+			t.Error(err)
+		}
+	})
+	identity, err := localProcessIdentity(ctx, os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ctx, localLeaseDirUnder(tmpBase), identity
+}
+
+// plantParkedQueueOverflow parks tickets beyond the root's cap and returns the first ticket's name.
+// The first ticket always stays locked. With allLive, every ticket stays locked.
+func plantParkedQueueOverflow(t *testing.T, dir string, allLive bool) string {
+	t.Helper()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := root.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	first := parkFixtureTicket(t, root, 0)
+	for i := 1; i <= maxExecutorLeaseDirEntries+1; i++ {
+		ticket := parkFixtureTicket(t, root, i)
+		if !allLive {
+			if err := ticket.unlock(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return first.name()
+}
+
+// parkFixtureTicket creates a locked parked ticket whose file and lock are cleaned up when the test ends.
+func parkFixtureTicket(t *testing.T, root *os.Root, at int) *localTicket {
+	t.Helper()
+	ticket, err := createWaitTicket(root, time.Unix(0, int64(at)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := ticket.leave(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := ticket.setParked(true); err != nil {
+		t.Fatal(err)
+	}
+	return ticket
+}
+
 // TestLocalQueue_CountsOlderWaitersAcrossRoots requires a ticket in a former primary root to keep its turn.
 func TestLocalQueue_CountsOlderWaitersAcrossRoots(t *testing.T) {
 	ctx, tmpBase, runBase := localRootsFixture(t, true)
