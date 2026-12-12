@@ -14,6 +14,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/haya14busa/go-sarif/sarif"
+
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -28,27 +30,27 @@ func setupBasicDistillFixtures(t *testing.T, tmpDir string) []byte {
 		t.Fatalf("failed to write test source: %v", err)
 	}
 
-	sarifPayload := SarifLog{
+	sarifPayload := sarif.Sarif{
 		Version: "2.1.0",
-		Runs: []SarifRun{
+		Runs: []sarif.Run{
 			{
-				Tool: SarifTool{
-					Driver: SarifDriver{Name: "hiss-scanner", Version: "1.0.0"},
+				Tool: sarif.Tool{
+					Driver: sarif.ToolComponent{Name: "hiss-scanner", Version: sarif.String("1.0.0")},
 				},
-				Results: []SarifResult{
+				Results: []sarif.Result{
 					{
-						RuleID: "HISS-04-complexity",
-						Level:  "error",
-						Message: SarifMessage{
-							Text: "Function calculate exceeds cognitive complexity threshold",
+						RuleID: sarif.String("HISS-04-complexity"),
+						Level:  sarif.Error.Ptr(),
+						Message: sarif.Message{
+							Text: sarif.String("Function calculate exceeds cognitive complexity threshold"),
 						},
-						Locations: []SarifLocation{
+						Locations: []sarif.Location{
 							{
-								PhysicalLocation: SarifPhysicalLocation{
-									ArtifactLocation: SarifArtifactLocation{URI: "example.go"},
-									Region: SarifRegion{
-										StartLine:   5,
-										StartColumn: 2,
+								PhysicalLocation: &sarif.PhysicalLocation{
+									ArtifactLocation: &sarif.ArtifactLocation{URI: sarif.String("example.go")},
+									Region: &sarif.Region{
+										StartLine:   sarif.Int64(5),
+										StartColumn: sarif.Int64(2),
 									},
 								},
 							},
@@ -146,7 +148,7 @@ func TestDistill_Positive_ContextBeyondLegacyLoopLimit(t *testing.T) {
 }
 
 // mustMarshalSarif marshals a SARIF fixture or fails the test.
-func mustMarshalSarif(t *testing.T, log SarifLog) []byte {
+func mustMarshalSarif(t *testing.T, log sarif.Sarif) []byte {
 	t.Helper()
 	data, err := json.Marshal(log)
 	if err != nil {
@@ -168,20 +170,20 @@ func mustKeyPair(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey) {
 // sarifWithLocation builds a single-result SARIF log pointing at uri:startLine.
 func sarifWithLocation(t *testing.T, ruleID, uri string, startLine int) []byte {
 	t.Helper()
-	payload := SarifLog{
+	payload := sarif.Sarif{
 		Version: "2.1.0",
-		Runs: []SarifRun{
+		Runs: []sarif.Run{
 			{
-				Results: []SarifResult{
+				Results: []sarif.Result{
 					{
-						RuleID:  ruleID,
-						Level:   "error",
-						Message: SarifMessage{Text: "diagnostic"},
-						Locations: []SarifLocation{
+						RuleID:  sarif.String(ruleID),
+						Level:   sarif.Error.Ptr(),
+						Message: sarif.Message{Text: sarif.String("diagnostic")},
+						Locations: []sarif.Location{
 							{
-								PhysicalLocation: SarifPhysicalLocation{
-									ArtifactLocation: SarifArtifactLocation{URI: uri},
-									Region:           SarifRegion{StartLine: startLine},
+								PhysicalLocation: &sarif.PhysicalLocation{
+									ArtifactLocation: &sarif.ArtifactLocation{URI: sarif.String(uri)},
+									Region:           &sarif.Region{StartLine: sarif.Int64(int64(startLine))},
 								},
 							},
 						},
@@ -208,20 +210,20 @@ func TestDistill_Negative_MalformedJSONOrMissingSource(t *testing.T) {
 	}
 
 	// 2. Missing source file (should gracefully degrade without error)
-	sarifPayload := SarifLog{
+	sarifPayload := sarif.Sarif{
 		Version: "2.1.0",
-		Runs: []SarifRun{
+		Runs: []sarif.Run{
 			{
-				Results: []SarifResult{
+				Results: []sarif.Result{
 					{
-						RuleID:  "HISS-01",
-						Level:   "error",
-						Message: SarifMessage{Text: "recursion detected"},
-						Locations: []SarifLocation{
+						RuleID:  sarif.String("HISS-01"),
+						Level:   sarif.Error.Ptr(),
+						Message: sarif.Message{Text: sarif.String("recursion detected")},
+						Locations: []sarif.Location{
 							{
-								PhysicalLocation: SarifPhysicalLocation{
-									ArtifactLocation: SarifArtifactLocation{URI: "nonexistent.go"},
-									Region:           SarifRegion{StartLine: 10},
+								PhysicalLocation: &sarif.PhysicalLocation{
+									ArtifactLocation: &sarif.ArtifactLocation{URI: sarif.String("nonexistent.go")},
+									Region:           &sarif.Region{StartLine: sarif.Int64(10)},
 								},
 							},
 						},
@@ -253,7 +255,7 @@ func TestDistill_Boundary_ZeroResultsAndHeavyVolumeCapping(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. Boundary: 0 results
-	emptySarif := SarifLog{Version: "2.1.0"}
+	emptySarif := sarif.Sarif{Version: "2.1.0"}
 	emptyBytes := mustMarshalSarif(t, emptySarif)
 	emptyRes, err := DistillSARIF(ctx, emptyBytes, tmpDir, tmpDir)
 	if err != nil {
@@ -264,17 +266,17 @@ func TestDistill_Boundary_ZeroResultsAndHeavyVolumeCapping(t *testing.T) {
 	}
 
 	// 2. Boundary: 500 results (stress-test capping <= 58 lines and <= 1500 tokens)
-	manyResults := make([]SarifResult, 0, 500)
+	manyResults := make([]sarif.Result, 0, 500)
 	for i := 0; i < 500; i++ {
-		manyResults = append(manyResults, SarifResult{
-			RuleID:  "HISS-07-unwrap",
-			Level:   "error",
-			Message: SarifMessage{Text: "Illegal direct unwrap call in production code"},
+		manyResults = append(manyResults, sarif.Result{
+			RuleID:  sarif.String("HISS-07-unwrap"),
+			Level:   sarif.Error.Ptr(),
+			Message: sarif.Message{Text: sarif.String("Illegal direct unwrap call in production code")},
 		})
 	}
-	heavySarif := SarifLog{
+	heavySarif := sarif.Sarif{
 		Version: "2.1.0",
-		Runs: []SarifRun{
+		Runs: []sarif.Run{
 			{Results: manyResults},
 		},
 	}
@@ -301,15 +303,15 @@ func TestDistill_Boundary_TruncationActuallyTriggers(t *testing.T) {
 	// Three verbose diagnostics: DistillSARIF renders at most three top failures, so the
 	// token budget has to be exceeded by their messages for the cap to engage.
 	verbose := strings.TrimSpace(strings.Repeat("diagnostic detail ", 400))
-	results := make([]SarifResult, 0, 3)
+	results := make([]sarif.Result, 0, 3)
 	for i := 0; i < 3; i++ {
-		results = append(results, SarifResult{
-			RuleID:  fmt.Sprintf("HISS-0%d-verbose", i+1),
-			Level:   "error",
-			Message: SarifMessage{Text: verbose},
+		results = append(results, sarif.Result{
+			RuleID:  sarif.String(fmt.Sprintf("HISS-0%d-verbose", i+1)),
+			Level:   sarif.Error.Ptr(),
+			Message: sarif.Message{Text: sarif.String(verbose)},
 		})
 	}
-	payload, err := json.Marshal(SarifLog{Version: "2.1.0", Runs: []SarifRun{{Results: results}}})
+	payload, err := json.Marshal(sarif.Sarif{Version: "2.1.0", Runs: []sarif.Run{{Results: results}}})
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
@@ -342,22 +344,22 @@ func TestDistill_Boundary_LevelDefaultsAndSeveritySelection(t *testing.T) {
 
 	// SARIF 2.1.0 3.27.10: an absent level defaults to the rule's defaultConfiguration
 	// and otherwise to "warning" - never to "error".
-	log := SarifLog{
+	log := sarif.Sarif{
 		Version: "2.1.0",
-		Runs: []SarifRun{
+		Runs: []sarif.Run{
 			{
-				Tool: SarifTool{Driver: SarifDriver{
+				Tool: sarif.Tool{Driver: sarif.ToolComponent{
 					Name: "hiss-scanner",
-					Rules: []SarifReportingDescriptor{
-						{ID: "RULE-DEFAULT-ERROR", DefaultConfiguration: SarifReportingConfiguration{Level: "error"}},
+					Rules: []sarif.ReportingDescriptor{
+						{ID: "RULE-DEFAULT-ERROR", DefaultConfiguration: &sarif.ReportingConfiguration{Level: sarif.Error.Ptr()}},
 					},
 				}},
-				Results: []SarifResult{
-					{RuleID: "NOTE-1", Level: "note", Message: SarifMessage{Text: "n1"}},
-					{RuleID: "NOTE-2", Level: "note", Message: SarifMessage{Text: "n2"}},
-					{RuleID: "NO-LEVEL", Message: SarifMessage{Text: "defaults to warning"}},
-					{RuleID: "RULE-DEFAULT-ERROR", Message: SarifMessage{Text: "defaults to error"}},
-					{RuleID: "REAL-ERROR", Level: "error", Message: SarifMessage{Text: "the real failure"}},
+				Results: []sarif.Result{
+					{RuleID: sarif.String("NOTE-1"), Level: sarif.Note.Ptr(), Message: sarif.Message{Text: sarif.String("n1")}},
+					{RuleID: sarif.String("NOTE-2"), Level: sarif.Note.Ptr(), Message: sarif.Message{Text: sarif.String("n2")}},
+					{RuleID: sarif.String("NO-LEVEL"), Message: sarif.Message{Text: sarif.String("defaults to warning")}},
+					{RuleID: sarif.String("RULE-DEFAULT-ERROR"), Message: sarif.Message{Text: sarif.String("defaults to error")}},
+					{RuleID: sarif.String("REAL-ERROR"), Level: sarif.Error.Ptr(), Message: sarif.Message{Text: sarif.String("the real failure")}},
 				},
 			},
 		},

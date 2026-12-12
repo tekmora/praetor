@@ -10,6 +10,7 @@ go_version: "1.27"
 capabilities:
     required:
         - telemetry.logging
+        - custom.github_com_haya14busa_go_sarif
         - config.toml
         - custom.github_com_santhosh_tekuri_jsonschema_v6
         - config.yaml
@@ -103,6 +104,13 @@ capabilities:
         - ast.analyzer
         - telemetry.logging
 dependencies:
+    - package: github.com/haya14busa/go-sarif
+      version: v0.0.0-20240630170108-a3ba8d79599f
+      language: go
+      ecosystem: go
+      capability: custom.github_com_haya14busa_go_sarif
+      status: gap
+      notes: Third-party package without a target framework equivalent
     - package: github.com/pelletier/go-toml/v2
       version: v2.4.3
       language: go
@@ -708,7 +716,7 @@ standard_library_imports:
 readiness:
     basis: not-configured
     score: 0
-    total_third_party_deps: 85
+    total_third_party_deps: 86
     covered_deps: 0
-    gap_deps: 85
-updated_at: 2026-11-15T21:35:35.768635607Z
+    gap_deps: 86
+updated_at: 2026-12-12T12:52:30.906376959Z

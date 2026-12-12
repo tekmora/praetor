@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/haya14busa/go-sarif/sarif"
+
 	"github.com/cordanaLLM/praetor/internal/config"
 )
 
@@ -17,15 +19,15 @@ var evidencePointerLine = regexp.MustCompile(`^evidence: .+ sha256:[0-9a-f]{12} 
 
 func verboseSARIF(t *testing.T, results int) []byte {
 	t.Helper()
-	items := make([]SarifResult, 0, results)
+	items := make([]sarif.Result, 0, results)
 	for i := 0; i < results; i++ {
-		items = append(items, SarifResult{
-			RuleID:  fmt.Sprintf("HISS-%02d", i+1),
-			Level:   LevelError,
-			Message: SarifMessage{Text: strings.Repeat("an overlong diagnostic message ", 400)},
+		items = append(items, sarif.Result{
+			RuleID:  sarif.String(fmt.Sprintf("HISS-%02d", i+1)),
+			Level:   sarif.Error.Ptr(),
+			Message: sarif.Message{Text: sarif.String(strings.Repeat("an overlong diagnostic message ", 400))},
 		})
 	}
-	payload, err := json.Marshal(SarifLog{Version: "2.1.0", Runs: []SarifRun{{Results: items}}})
+	payload, err := json.Marshal(sarif.Sarif{Version: "2.1.0", Runs: []sarif.Run{{Results: items}}})
 	if err != nil {
 		t.Fatalf("marshal SARIF: %v", err)
 	}
