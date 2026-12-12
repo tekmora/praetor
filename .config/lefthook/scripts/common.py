@@ -22,6 +22,10 @@ class HookError(Exception):
     """An actionable local gate failure."""
 
 
+PULL_REQUEST_ACTION_PREFIX = "Pull request lookup failed ("
+PULL_REQUEST_ACTION_BYTES = 32 * 1024
+
+
 # The bootstrap and failure diagnostics use the same repository-owned Lefthook pin.
 LEFTHOOK_MODULE = "tools/lefthook"
 LEFTHOOK = "github.com/evilmartians/lefthook/v2"
@@ -342,11 +346,11 @@ def _bounded_output_threaded(process, timeout, maximum):
         if not done:
             raise _command_timeout(process.args, timeout)
     process.wait(timeout=max(0.001, deadline - time.monotonic()))
-    return bytes(bound.output["stdout"])
+    return bytes(bound.output["stdout"]), bytes(bound.output["stderr"])
 
 
 def _bounded_output(process, timeout, maximum):
-    """Collect process output within a shared byte limit and deadline."""
+    """Collect stdout and stderr within a shared byte limit and deadline."""
     if os.name == "nt":
         return _bounded_output_threaded(process, timeout, maximum)
     deadline = time.monotonic() + timeout
@@ -359,7 +363,7 @@ def _bounded_output(process, timeout, maximum):
         for _ in range(maximum + 3):
             if not selector.get_map():
                 process.wait(timeout=max(0.001, deadline - time.monotonic()))
-                return bytes(output["stdout"])
+                return bytes(output["stdout"]), bytes(output["stderr"])
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise _command_timeout(process.args, timeout)
@@ -400,24 +404,28 @@ def run_bounded(
     env=None,
     allowed=(0,),
     grace=None,
+    failure_detail=None,
 ):
-    """Bound both streams during capture; never copy credential-bearing diagnostics.
+    """Return bounded stdout, with stderr diagnostics opt-in via ``failure_detail``.
 
-    ``grace`` bounds the stop of a child that overran (see ``_stop_bounded``); by default the
-    child gets ``STOP_GRACE`` to release what it holds.
+    ``grace`` bounds each wait during shutdown (see ``_stop_bounded``).
     """
     if not 0 < timeout <= 60 or not 0 < max_output <= 1024 * 1024:
         raise HookError("invalid checkpoint process bounds")
     try:
         with _spawn_bounded(args, cwd, env) as process:
             try:
-                stdout = _bounded_output(process, timeout, max_output)
+                stdout, stderr = _bounded_output(process, timeout, max_output)
             except BaseException:
                 _stop_bounded(process, grace)
                 raise
             if process.returncode not in allowed:
+                detail = (
+                    failure_detail(process.returncode, stderr) if failure_detail else ""
+                )
                 raise HookError(
-                    f"{args[0]} exited {process.returncode}; checkpoint unverified"
+                    detail
+                    or f"{args[0]} exited {process.returncode}; checkpoint unverified"
                 )
             return stdout
     except (OSError, subprocess.TimeoutExpired) as error:
