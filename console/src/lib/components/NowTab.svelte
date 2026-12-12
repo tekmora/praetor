@@ -10,6 +10,7 @@ Operator cards, filtered and grouped by state or place, in the order the produce
 	import CardItem from './CardItem.svelte';
 	import FileStatus from './FileStatus.svelte';
 	import Select from './Select.svelte';
+	import RunnerActions from './RunnerActions.svelte';
 	import Skeleton from './Skeleton.svelte';
 
 	let { slot, view }: { slot: FileSlot<'cards'>; view: ViewState } = $props();
@@ -51,6 +52,8 @@ Operator cards, filtered and grouped by state or place, in the order the produce
 		onchange={(v) => view.setFilter('group', v as typeof view.filters.group)}
 	/>
 </div>
+
+<RunnerActions />
 
 <FileStatus {slot} />
 
