@@ -8,11 +8,14 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/cordanaLLM/praetor/internal/hisscatalog"
 )
@@ -872,22 +875,134 @@ func TestVerifyKeepsPinnedCorpusAfterAncestorRename(t *testing.T) {
 	}
 }
 
-// replaceCorpusAncestor swaps an already checked corpus directory for a symlink to link, skipping where Windows holds the tree.
+// replaceCorpusAncestor swaps an already checked corpus directory for link, skipping where Windows holds the tree.
 func replaceCorpusAncestor(t *testing.T, ancestor, link string) {
 	t.Helper()
-	err := os.Rename(ancestor, ancestor+"-moved")
-	// Windows can hold the original tree in place by denying the rename. Verify should
-	// still report the original fixture in that case.
+	replaceCorpusAncestorWith(t, runtime.GOOS, os.Rename, ancestor, link)
+}
+
+// replaceCorpusAncestorWith executes the ancestor rename using the supplied OS name and rename function.
+func replaceCorpusAncestorWith(tb testing.TB, goos string, rename func(string, string) error, ancestor, link string) {
+	tb.Helper()
+	err := rename(ancestor, ancestor+"-moved")
+	// Windows can hold the original tree in place by denying the rename.
 	const sharingViolation syscall.Errno = 32 // Windows ERROR_SHARING_VIOLATION
-	if runtime.GOOS == "windows" && (errors.Is(err, fs.ErrPermission) || errors.Is(err, sharingViolation)) {
-		t.Logf("open directory handle prevented renaming its ancestor: %v", err)
-		return
+	if goos == "windows" && (errors.Is(err, fs.ErrPermission) || errors.Is(err, sharingViolation)) {
+		tb.Skipf("open directory handle prevented renaming its ancestor: %v", err)
 	}
 	if err != nil {
-		t.Fatalf("move fixture ancestor: %v", err)
+		tb.Fatalf("move fixture ancestor: %v", err)
 	}
-	if err := os.Rename(link, ancestor); err != nil {
-		t.Fatalf("move fixture link into place: %v", err)
+	if err := rename(link, ancestor); err != nil {
+		tb.Fatalf("move fixture link into place: %v", err)
+	}
+}
+
+// TestReplaceCorpusAncestorSkipsWhenWindowsRefusesRename verifies that Windows open-handle rename
+// denials skip the test explicitly with a reason rather than returning as a silent pass.
+func TestReplaceCorpusAncestorSkipsWhenWindowsRefusesRename(t *testing.T) {
+	const sharingViolation syscall.Errno = 32
+	for _, denied := range []error{fs.ErrPermission, sharingViolation} {
+		var skipped, continued bool
+		t.Run(denied.Error(), func(t *testing.T) {
+			defer func() { skipped = t.Skipped() }()
+			replaceCorpusAncestorWith(t, "windows", func(string, string) error {
+				return denied
+			}, "ancestor", "link")
+			continued = true
+		})
+		if !skipped || continued {
+			t.Fatalf("denied=%v: skipped=%t continued=%t, want explicit skip", denied, skipped, continued)
+		}
+	}
+}
+
+// postPinContext runs act once on the first Err or Deadline call after pinCalls Err checks complete,
+// firing strictly between openCorpus returning the pinned handle and replay reading its first fixture.
+type postPinContext struct {
+	context.Context
+	errCalls atomic.Int64
+	pinCalls int64
+	once     sync.Once
+	fired    atomic.Bool
+	act      func()
+}
+
+// Err counts cancellation checks and fires act once openCorpus's checks have completed.
+func (c *postPinContext) Err() error {
+	if c.errCalls.Add(1) > c.pinCalls {
+		c.once.Do(func() {
+			c.act()
+			c.fired.Store(true)
+		})
+	}
+	return c.Context.Err()
+}
+
+// Deadline fires act when replay wraps ctx in context.WithTimeout after openCorpus has completed.
+func (c *postPinContext) Deadline() (time.Time, bool) {
+	if c.errCalls.Load() >= c.pinCalls {
+		c.once.Do(func() {
+			c.act()
+			c.fired.Store(true)
+		})
+	}
+	return c.Context.Deadline()
+}
+
+// TestVerifyReplaysPinnedCorpusAfterReplacement replaces the corpus directory after openCorpus
+// pins it and before replay reads fixtures, verifying that replay still reads the pinned corpus
+// rather than certifying a claim against the replacement directory.
+func TestVerifyReplaysPinnedCorpusAfterReplacement(t *testing.T) {
+	root := corpusRoot(t, "HISS-01", "go", bucketPositive, "notrecursive.go", cleanGo)
+	probe := &checkpointContext{Context: t.Context()}
+	pinned, err := openCorpus(probe, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pinned.Close(); err != nil {
+		t.Fatal(err)
+	}
+	replacement := filepath.Join(root, "replacement")
+	writeCorpusFixture(t, replacement, "HISS-01", "go", bucketPositive, "notrecursive.go", recursiveGo)
+	corpusPath := filepath.Join(root, filepath.FromSlash(FixtureDir))
+	replacementCorpus := filepath.Join(replacement, filepath.FromSlash(FixtureDir))
+	ctx := &postPinContext{Context: t.Context(), pinCalls: probe.calls.Load() + 1, act: func() {
+		replaceCorpusAncestor(t, corpusPath, replacementCorpus)
+	}}
+	report, err := Verify(ctx, root, catalogFor("HISS-01", "go", StateEnforced))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ctx.fired.Load() || report.Passed() || len(report.Findings) != 1 ||
+		!strings.Contains(report.Findings[0].Detail, "not reported") {
+		t.Fatalf("fired=%t findings=%+v: replay read replacement corpus instead of pinned corpus",
+			ctx.fired.Load(), report.Findings)
+	}
+}
+
+// TestLoadCatalogRejectsCancelledContext verifies that hisscoverage is an internal package and
+// that LoadCatalog (called before Verify by the CLI) already rejects a pre-cancelled context.
+func TestLoadCatalogRejectsCancelledContext(t *testing.T) {
+	if pkg := reflect.TypeFor[Catalog]().PkgPath(); !strings.Contains(pkg, "/internal/") {
+		t.Fatalf("package path = %q, want internal package outside public module API", pkg)
+	}
+	root := t.TempDir()
+	catalogPath := filepath.Join(root, filepath.FromSlash(CatalogFile))
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- config directory needs owner execute bit
+	if err := os.MkdirAll(filepath.Dir(catalogPath), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	body := "version: 1\nrules:\n  - id: HISS-01\n    coverage:\n      - language: go\n        state: unsupported\n        rationale: measured\n"
+	if err := os.WriteFile(catalogPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, dir := range []string{root, t.TempDir()} {
+		if catalog, err := LoadCatalog(ctx, dir); !errors.Is(err, context.Canceled) || catalog != nil {
+			t.Fatalf("dir=%s: got catalog=%+v err=%v, want context.Canceled", dir, catalog, err)
+		}
 	}
 }
 

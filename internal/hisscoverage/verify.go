@@ -15,7 +15,6 @@ import (
 
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/hiss"
-	"github.com/cordanaLLM/praetor/internal/util"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -210,7 +209,7 @@ func Verify(ctx context.Context, rootDir string, catalog *Catalog) (*Report, err
 	return report, nil
 }
 
-// verifyCatalog pins the corpus before replay and uses that handle for the ownership walk.
+// verifyCatalog pins the corpus once and uses that handle for both replay and the ownership walk.
 func verifyCatalog(ctx context.Context, rootDir string, catalog *Catalog, report *Report) (err error) {
 	corpus, err := openCorpus(ctx, rootDir)
 	if err != nil {
@@ -221,15 +220,11 @@ func verifyCatalog(ctx context.Context, rootDir string, catalog *Catalog, report
 			err = errors.Join(err, corpus.Close())
 		}
 	}()
-	if err := verifyClaims(ctx, rootDir, catalog, report); err != nil {
+	if err := verifyClaims(ctx, corpus, catalog, report); err != nil {
 		return err
 	}
-	// A previously absent corpus may have appeared during replay.
 	if corpus == nil {
-		corpus, err = openCorpus(ctx, rootDir)
-		if err != nil || corpus == nil {
-			return err
-		}
+		return ctx.Err()
 	}
 	return newCorpusChecker(catalog, report).walk(ctx, corpus)
 }
@@ -246,12 +241,12 @@ func openCorpus(ctx context.Context, rootDir string) (*os.Root, error) {
 	return corpus, nil
 }
 
-// verifyClaims replays each declared rule and language cell.
-func verifyClaims(ctx context.Context, rootDir string, catalog *Catalog, report *Report) error {
+// verifyClaims replays each declared rule and language cell against the pinned corpus.
+func verifyClaims(ctx context.Context, corpus *os.Root, catalog *Catalog, report *Report) error {
 	for i := 0; i < len(catalog.Rules); i++ {
 		rule := &catalog.Rules[i]
 		for j := 0; j < len(rule.Coverage); j++ {
-			if err := verifyClaim(ctx, rootDir, rule.ID, &rule.Coverage[j], report); err != nil {
+			if err := verifyClaim(ctx, corpus, rule.ID, &rule.Coverage[j], report); err != nil {
 				return err
 			}
 		}
@@ -259,68 +254,78 @@ func verifyClaims(ctx context.Context, rootDir string, catalog *Catalog, report 
 	return nil
 }
 
-// verifyClaim replays one rule/language claim against its fixture buckets.
-func verifyClaim(ctx context.Context, rootDir, ruleID string, cov *Coverage, report *Report) error {
+// openOptionalCorpusChild pins name below parent when it is a real directory, or returns nil when
+// name is absent, a symlink, or a non-directory entry (which the corpus ownership walk reports).
+func openOptionalCorpusChild(ctx context.Context, parent *os.Root, name string) (*os.Root, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if parent == nil {
+		return nil, nil
+	}
+	info, err := parent.Lstat(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read fixtures %s: %w", name, err)
+	}
+	if !info.IsDir() {
+		return nil, nil
+	}
+	child, err := contextopt.OpenChildDirectory(ctx, parent, name)
+	if err != nil {
+		return nil, fmt.Errorf("read fixtures %s: %w", name, err)
+	}
+	return child, nil
+}
+
+// openClaimLanguage pins FixtureDir/<ruleID>/<lang> below corpus when both segments are real directories.
+func openClaimLanguage(ctx context.Context, corpus *os.Root, ruleID, lang string) (*os.Root, error) {
+	ruleRoot, err := openOptionalCorpusChild(ctx, corpus, ruleID)
+	if err != nil || ruleRoot == nil {
+		return nil, err
+	}
+	langRoot, openErr := openOptionalCorpusChild(ctx, ruleRoot, lang)
+	if closeErr := ruleRoot.Close(); openErr != nil || closeErr != nil {
+		if langRoot != nil {
+			closeErr = errors.Join(closeErr, langRoot.Close())
+		}
+		return nil, errors.Join(openErr, closeErr)
+	}
+	return langRoot, nil
+}
+
+// verifyClaim replays one rule/language claim against its pinned fixture buckets.
+func verifyClaim(ctx context.Context, corpus *os.Root, ruleID string, cov *Coverage, report *Report) (err error) {
 	report.Claims++
-	base := filepath.Join(rootDir, filepath.FromSlash(FixtureDir), ruleID, cov.Language)
-	if err := verifyMeasured(ctx, rootDir, base, ruleID, cov, report); err != nil {
+	langRoot, err := openClaimLanguage(ctx, corpus, ruleID, cov.Language)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if langRoot != nil {
+			err = errors.Join(err, langRoot.Close())
+		}
+	}()
+	if err := verifyMeasured(ctx, langRoot, ruleID, cov, report); err != nil {
 		return err
 	}
 	if !cov.ReplayedHere() {
-		return verifyDelegatedClaim(ctx, rootDir, base, ruleID, cov, report)
+		return verifyDelegatedClaim(ctx, langRoot, ruleID, cov, report)
 	}
-	if err := verifyPositiveBucket(ctx, rootDir, base, ruleID, cov, report); err != nil {
+	if err := verifyPositiveBucket(ctx, langRoot, ruleID, cov, report); err != nil {
 		return err
 	}
-	if err := verifyNegativeBucket(ctx, rootDir, base, ruleID, cov, report); err != nil {
+	if err := verifyNegativeBucket(ctx, langRoot, ruleID, cov, report); err != nil {
 		return err
 	}
-	return verifyGapBucket(ctx, rootDir, base, ruleID, cov, report)
-}
-
-// replayClaimBucket replays bucket under base unless any component below FixtureDir is a symlink
-// (which verifyCorpus reports without entering) or escapes rootDir.
-func replayClaimBucket(ctx context.Context, rootDir, base, bucket, ruleID string, report *Report) ([]fixtureResult, error) {
-	blocked, err := claimBucketBlockedBySymlink(rootDir, ruleID, filepath.Base(base), bucket)
-	if err != nil || blocked {
-		return nil, err
-	}
-	return replayBucket(ctx, base, bucket, ruleID, report)
-}
-
-// claimBucketBlockedBySymlink checks each component of FixtureDir/<rule>/<lang>/<bucket> with
-// checkBelowRoot and os.Lstat so replayBucket never follows a symlink inside the corpus.
-func claimBucketBlockedBySymlink(rootDir, ruleID, lang, bucket string) (bool, error) {
-	corpusDir := filepath.Join(rootDir, filepath.FromSlash(FixtureDir))
-	steps := [...]string{
-		filepath.Join(corpusDir, ruleID),
-		filepath.Join(corpusDir, ruleID, lang),
-		filepath.Join(corpusDir, ruleID, lang, bucket),
-	}
-	for i := 0; i < len(steps); i++ {
-		if err := checkBelowRoot(rootDir, steps[i]); err != nil {
-			return false, err
-		}
-		info, err := os.Lstat(steps[i])
-		if errors.Is(err, fs.ErrNotExist) {
-			return false, nil
-		}
-		if err != nil {
-			return false, fmt.Errorf("read fixtures %s: %w", steps[i], err)
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return true, nil
-		}
-		if !info.IsDir() && i < len(steps)-1 {
-			return true, nil
-		}
-	}
-	return false, nil
+	return verifyGapBucket(ctx, langRoot, ruleID, cov, report)
 }
 
 // verifyPositiveBucket replays the positive bucket of a HISS-replayed claim.
-func verifyPositiveBucket(ctx context.Context, rootDir, base, ruleID string, cov *Coverage, report *Report) error {
-	positives, err := replayClaimBucket(ctx, rootDir, base, bucketPositive, ruleID, report)
+func verifyPositiveBucket(ctx context.Context, langRoot *os.Root, ruleID string, cov *Coverage, report *Report) error {
+	positives, err := replayPinnedBucket(ctx, langRoot, cov.Language, bucketPositive, ruleID, report)
 	if err != nil {
 		return err
 	}
@@ -341,8 +346,8 @@ func verifyPositiveBucket(ctx context.Context, rootDir, base, ruleID string, cov
 
 // verifyNegativeBucket replays the negative bucket of a HISS-replayed claim: every fixture must
 // be completely scanned in the claim's language and yield neither a violation nor a measurement.
-func verifyNegativeBucket(ctx context.Context, rootDir, base, ruleID string, cov *Coverage, report *Report) error {
-	negatives, err := replayClaimBucket(ctx, rootDir, base, bucketNegative, ruleID, report)
+func verifyNegativeBucket(ctx context.Context, langRoot *os.Root, ruleID string, cov *Coverage, report *Report) error {
+	negatives, err := replayPinnedBucket(ctx, langRoot, cov.Language, bucketNegative, ruleID, report)
 	if err != nil {
 		return err
 	}
@@ -357,8 +362,8 @@ func verifyNegativeBucket(ctx context.Context, rootDir, base, ruleID string, cov
 // verifyGapBucket replays the gap bucket of a HISS-replayed claim: every unmarked fixture must
 // be completely scanned in the claim's language and go undetected, while a fixture explicitly
 // marked unparsed or unexamined must still exhibit that non-analysed state.
-func verifyGapBucket(ctx context.Context, rootDir, base, ruleID string, cov *Coverage, report *Report) error {
-	gaps, err := replayClaimBucket(ctx, rootDir, base, bucketGap, ruleID, report)
+func verifyGapBucket(ctx context.Context, langRoot *os.Root, ruleID string, cov *Coverage, report *Report) error {
+	gaps, err := replayPinnedBucket(ctx, langRoot, cov.Language, bucketGap, ruleID, report)
 	if err != nil {
 		return err
 	}
@@ -372,8 +377,8 @@ func verifyGapBucket(ctx context.Context, rootDir, base, ruleID string, cov *Cov
 // completely scanned in the claim's language, yield a measurement for the rule, and yield no
 // violation. Together with the negative bucket, whose fixtures sit exactly at the limits and
 // must yield no measurement, this pins the limits from both sides.
-func verifyMeasured(ctx context.Context, rootDir, base, ruleID string, cov *Coverage, report *Report) error {
-	results, err := replayClaimBucket(ctx, rootDir, base, bucketMeasured, ruleID, report)
+func verifyMeasured(ctx context.Context, langRoot *os.Root, ruleID string, cov *Coverage, report *Report) error {
+	results, err := replayPinnedBucket(ctx, langRoot, cov.Language, bucketMeasured, ruleID, report)
 	if err != nil {
 		return err
 	}
@@ -397,7 +402,7 @@ func verifyMeasured(ctx context.Context, rootDir, base, ruleID string, cov *Cove
 // The delegation itself is recorded so a reader can see which claims this gate proves and
 // which it only attributes. An unreplayed claim that passes silently would be indistinguishable
 // from a verified one, which is the state this whole mechanism replaced.
-func verifyDelegatedClaim(ctx context.Context, rootDir, base, ruleID string, cov *Coverage, report *Report) error {
+func verifyDelegatedClaim(ctx context.Context, langRoot *os.Root, ruleID string, cov *Coverage, report *Report) error {
 	note := fmt.Sprintf("%s/%s is decided by %s, not replayed here", ruleID, cov.Language, cov.Runner)
 	if !scannerLanguages[cov.Language] {
 		note += fmt.Sprintf(" (no HISS scanner reads %s)", cov.Language)
@@ -405,7 +410,7 @@ func verifyDelegatedClaim(ctx context.Context, rootDir, base, ruleID string, cov
 	report.Delegated = append(report.Delegated, note)
 	buckets := [...]string{bucketPositive, bucketNegative, bucketGap}
 	for i := 0; i < len(buckets); i++ {
-		results, err := replayClaimBucket(ctx, rootDir, base, buckets[i], ruleID, report)
+		results, err := replayPinnedBucket(ctx, langRoot, cov.Language, buckets[i], ruleID, report)
 		if err != nil {
 			return err
 		}
@@ -580,26 +585,63 @@ func markedGapDetail(r fixtureResult, lang string) string {
 	return ""
 }
 
-// replayBucket scans every fixture in one bucket and reports whether the rule fired on it.
-// An absent bucket is not an error: a claim may legitimately have no negative or gap case.
-// base is the claim's directory, <FixtureDir>/<rule>/<language>, so its name is the language
-// the fixtures are staged as (hiss.FixturePath).
-func replayBucket(ctx context.Context, base, bucket, ruleID string, report *Report) ([]fixtureResult, error) {
-	dir := filepath.Join(base, bucket)
-	staged := fixtureStage{ruleID: ruleID, language: filepath.Base(base)}
-	entries, err := os.ReadDir(dir)
+// replayBucket opens base as a confinement root and replays bucket through replayPinnedBucket.
+func replayBucket(ctx context.Context, base, bucket, ruleID string, report *Report) (_ []fixtureResult, err error) {
+	langRoot, err := contextopt.OpenDirectory(ctx, base)
 	if err != nil {
-		if util.DirectoryAbsent(dir, err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("read fixtures %s: %w", dir, err)
+		return nil, err
 	}
+	defer func() { err = errors.Join(err, langRoot.Close()) }()
+	return replayPinnedBucket(ctx, langRoot, filepath.Base(base), bucket, ruleID, report)
+}
+
+// openReplayBucket pins bucket below langRoot, skipping absent or symlinked buckets and refusing a non-directory file.
+func openReplayBucket(ctx context.Context, langRoot *os.Root, bucket string) (*os.Root, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if langRoot == nil {
+		return nil, nil
+	}
+	info, err := langRoot.Lstat(bucket)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read fixtures %s: %w", bucket, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, nil
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("read fixtures %s: not a directory", bucket)
+	}
+	bucketRoot, err := contextopt.OpenChildDirectory(ctx, langRoot, bucket)
+	if err != nil {
+		return nil, fmt.Errorf("read fixtures %s: %w", bucket, err)
+	}
+	return bucketRoot, nil
+}
+
+// replayPinnedBucket scans every fixture in bucket below langRoot and reports whether ruleID fired.
+// An absent or symlinked bucket returns nil without error (symlinks are reported by corpusChecker).
+func replayPinnedBucket(ctx context.Context, langRoot *os.Root, language, bucket, ruleID string, report *Report) (_ []fixtureResult, err error) {
+	bucketRoot, err := openReplayBucket(ctx, langRoot, bucket)
+	if err != nil || bucketRoot == nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, bucketRoot.Close()) }()
+	entries, err := readPinnedDir(ctx, bucketRoot, slashpath.Join(ruleID, language, bucket))
+	if err != nil {
+		return nil, err
+	}
+	staged := fixtureStage{ruleID: ruleID, language: language}
 	results := make([]fixtureResult, 0, len(entries))
 	for i := 0; i < len(entries) && i < maxFixturesPerBucket; i++ {
 		if entries[i].IsDir() {
 			continue
 		}
-		result, err := staged.reported(ctx, dir, entries[i].Name())
+		result, err := staged.reported(ctx, bucketRoot, entries[i].Name())
 		if err != nil {
 			return nil, err
 		}
@@ -616,17 +658,17 @@ type fixtureStage struct {
 	language string
 }
 
-// reported scans one fixture in isolation and propagates scan completion and language
-// examination into the fixtureResult before recording rule violations or measurements.
+// reported scans one fixture from the pinned bucket directory in isolation and propagates scan
+// completion and language examination into the fixtureResult before recording rule violations.
 //
 // Each fixture is scanned alone in a temporary directory so a finding cannot be attributed
 // to a neighbouring file, and so a fixture that fails to parse cannot silently suppress the
 // rest of its bucket. It is staged where the scan reads its language (hiss.FixturePath): a
 // GitHub Actions workflow in .github/workflows, any other fixture at the root. An archive
 // fixture (archive.go) is staged as the files it holds, each at its own path.
-func (stage fixtureStage) reported(ctx context.Context, dir, name string) (result fixtureResult, err error) {
+func (stage fixtureStage) reported(ctx context.Context, dir *os.Root, name string) (result fixtureResult, err error) {
 	result.name = name
-	data, err := contextopt.ReadSnapshot(ctx, filepath.Join(dir, name))
+	data, err := contextopt.ReadRootSnapshot(ctx, dir, name)
 	if err != nil {
 		return result, fmt.Errorf("read fixture %s: %w", name, err)
 	}
@@ -864,8 +906,18 @@ func newCorpusChecker(catalog *Catalog, report *Report) *corpusChecker {
 	return c
 }
 
+// readPinnedDir lists a pinned directory in bounded chunks under ctx.
+func readPinnedDir(ctx context.Context, dir *os.Root, label string) (entries []fs.DirEntry, err error) {
+	f, err := dir.Open(".")
+	if err != nil {
+		return nil, fmt.Errorf("read fixture corpus %s: %w", label, err)
+	}
+	defer func() { err = errors.Join(err, f.Close()) }()
+	return readDirChunks(ctx, f, label)
+}
+
 // readDirBounded lists the pinned directory itself, charging it once to the walk budget.
-func (c *corpusChecker) readDirBounded(ctx context.Context, dir *os.Root) (entries []fs.DirEntry, err error) {
+func (c *corpusChecker) readDirBounded(ctx context.Context, dir *os.Root) ([]fs.DirEntry, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -873,12 +925,7 @@ func (c *corpusChecker) readDirBounded(ctx context.Context, dir *os.Root) (entri
 		return nil, fmt.Errorf("fixture corpus exceeds %d directories", maxCorpusDirs)
 	}
 	c.dirsLeft--
-	f, err := dir.Open(".")
-	if err != nil {
-		return nil, fmt.Errorf("read fixture corpus %s: %w", dir.Name(), err)
-	}
-	defer func() { err = errors.Join(err, f.Close()) }()
-	return readDirChunks(ctx, f, dir.Name())
+	return readPinnedDir(ctx, dir, dir.Name())
 }
 
 // readDirChunks reads entries from f in corpusReadChunk batches up to maxCorpusEntries+1,
