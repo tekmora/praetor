@@ -212,26 +212,47 @@ func stopReviewBatchFailure(err error) Verdict {
 		if next.err == nil {
 			continue
 		}
-		if joined, ok := next.err.(interface{ Unwrap() []error }); ok {
-			children := joined.Unwrap()
-			if len(children) > maxStopReviewReadErrors-len(pending) {
-				return mergeStopChecks(failure, overflow)
-			}
-			for _, child := range children {
-				pending = append(pending, stopReviewReadError{child, child})
-			}
+		children, verdict, fits := stopReviewWalkStep(next, prefix, maxStopReviewReadErrors-len(pending))
+		if !fits {
+			return mergeStopChecks(failure, overflow)
+		}
+		if verdict != nil {
+			failure = mergeStopChecks(failure, *verdict)
 			continue
 		}
-		if child := errors.Unwrap(next.err); child != nil {
-			pending = append(pending, stopReviewReadError{child, next.diagnostic})
-			continue
-		}
-		failure = mergeStopChecks(failure, stopReviewReadFailure(next.diagnostic, prefix))
+		pending = append(pending, children...)
 	}
 	if len(pending) > 0 {
 		return mergeStopChecks(failure, overflow)
 	}
 	return failure
+}
+
+// stopReviewWalkStep classifies one walked node. A node that is itself a rate-limit failure, or a leaf, yields
+// its verdict; a joined node yields its children, each its own diagnostic, unless they exceed capacity (fits false);
+// a single wrapper yields its cause under the outer diagnostic. The rate-limit check comes first because a paced
+// gh read wraps a joined command error (#2130), whose bare children would otherwise read as ordinary failures.
+func stopReviewWalkStep(next stopReviewReadError, prefix string, capacity int) ([]stopReviewReadError, *Verdict, bool) {
+	if _, limited := next.err.(*forge.ErrRateLimited); limited { //nolint:errorlint // #2130: this node itself; errors.As would also match inside a join
+		verdict := stopReviewReadFailure(next.diagnostic, prefix)
+		return nil, &verdict, true
+	}
+	if joined, ok := next.err.(interface{ Unwrap() []error }); ok {
+		children := joined.Unwrap()
+		if len(children) > capacity {
+			return nil, nil, false
+		}
+		steps := make([]stopReviewReadError, 0, len(children))
+		for _, child := range children {
+			steps = append(steps, stopReviewReadError{child, child})
+		}
+		return steps, nil, true
+	}
+	if child := errors.Unwrap(next.err); child != nil {
+		return []stopReviewReadError{{child, next.diagnostic}}, nil, true
+	}
+	verdict := stopReviewReadFailure(next.diagnostic, prefix)
+	return nil, &verdict, true
 }
 
 // stopReviewReadFailure denies ordinary errors and reports rate-limit metadata with an explicit unknown reset.

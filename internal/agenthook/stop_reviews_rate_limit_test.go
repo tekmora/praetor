@@ -177,6 +177,40 @@ func TestStopReviewJoinedRateLimits(t *testing.T) {
 	}
 }
 
+// TestStopReviewPacedJoinedCommandError plants the shape GHReviewReader.call builds for a paced read (#2130):
+// ErrRateLimited over the gh wrapper over a joined exit error. It defers like a plain rate limit, and an
+// ordinary failure beside it still denies.
+func TestStopReviewPacedJoinedCommandError(t *testing.T) {
+	paced := &forge.ErrRateLimited{Cause: fmt.Errorf("gh review read: %w: %s", errors.Join(errors.New("exit status 75")), "paced")}
+	ordinary := fmt.Errorf("read example/widget#9: %w", errors.Join(errors.New("exit status 1")))
+	const notice = "review inventory deferred: GitHub rate limited: gh review read: exit status 75: paced"
+	for _, tc := range []struct {
+		name    string
+		failure error
+		outcome Outcome
+		reason  string
+	}{
+		{"paced-pull-request-read", fmt.Errorf("read example/widget#8: %w", paced), Allow, ""},
+		{"paced-batch-call", fmt.Errorf("read review batch: %w", paced), Allow, ""},
+		{"paced-beside-ordinary", errors.Join(fmt.Errorf("read example/widget#8: %w", paced), ordinary), Deny, "exit status 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := &rateLimitedStopReviews{stopReviewFixture: reviewFixture()}
+			fixture.numbers = []int{7, 8, 9}
+			fixture.snapshot.Threads[0].Resolved = true // only the planted read failures may decide the verdict
+			fixture.batchSnapshots = map[int]forge.ReviewSnapshot{7: fixture.snapshot}
+			fixture.err = tc.failure
+			verdict := readStopReviews(t.Context(), fixture, "example/widget", time.Now())
+			if verdict.Outcome != tc.outcome || !strings.Contains(verdict.Notice, notice) || !strings.Contains(verdict.Reason, tc.reason) {
+				t.Fatalf("paced joined command error misread: %+v", verdict)
+			}
+			if tc.outcome == Allow && strings.Contains(verdict.Reason, "exit status 75") {
+				t.Fatalf("paced read denied as an ordinary failure: %+v", verdict)
+			}
+		})
+	}
+}
+
 // TestStopReviewErrorWalkBound refuses oversized joined errors instead of hiding unread failures.
 func TestStopReviewErrorWalkBound(t *testing.T) {
 	failures := make([]error, 4*forge.MaxReviewPullRequests+1)
