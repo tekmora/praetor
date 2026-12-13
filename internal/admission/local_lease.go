@@ -8,8 +8,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"runtime"
 	"strconv"
+	"time"
 )
 
 const localExecutor = "local"
@@ -61,8 +63,10 @@ func localLeaseOwnerPID(marker string) (int, bool) {
 	return owner, err == nil
 }
 
-// WaitLocal waits for host headroom and a builder slot in the same polling loop.
-// On success the caller owns release until its step finishes.
+// WaitLocal waits for host headroom and a builder slot in the same polling loop, in line:
+// it holds a queue ticket for its whole wait, and a free slot goes to the oldest waiting
+// ticket first (local_queue.go). On success the caller owns release until its step finishes,
+// and any ticket cleanup failure goes to the admission log.
 func (w Waiter) WaitLocal(ctx context.Context, label string, limit int) (Verdict, func() error, error) {
 	if err := CheckLocalPlatform(); err != nil {
 		return Verdict{}, nil, err
@@ -70,25 +74,73 @@ func (w Waiter) WaitLocal(ctx context.Context, label string, limit int) (Verdict
 	if err := CheckLocalBuilderLimit(limit); err != nil {
 		return Verdict{}, nil, err
 	}
+	// The wait budget starts before the queue join: a locked lease directory spends it too,
+	// so joining never stretches the wait past MaxWait (TestLocalBuilderCap_LockDeadline).
+	ctx, cancel := context.WithTimeout(ctx, w.MaxWait)
+	defer cancel()
+	ticket, err := joinLocalQueue(ctx, time.Now())
+	if err != nil {
+		return Verdict{}, nil, fmt.Errorf("admission %s: queue ticket: %w", label, err)
+	}
+	return w.waitLocalInQueue(ctx, label, limit, ticket)
+}
+
+// waitLocalInQueue polls for a slot while holding ticket, leaves the queue on every path, and keeps a granted
+// lease when only the ticket cleanup fails (reported, not returned).
+func (w Waiter) waitLocalInQueue(ctx context.Context, label string, limit int, ticket *localTicket) (Verdict, func() error, error) {
 	var release func() error
-	read := func(waitCtx context.Context) (Verdict, error) {
+	verdict, err := w.wait(ctx, label, w.localRead(limit, ticket, &release))
+	leaveErr := ticket.leave()
+	if err != nil {
+		if release != nil {
+			return Verdict{}, nil, errors.Join(err, leaveErr, release())
+		}
+		return verdict, nil, errors.Join(err, leaveErr)
+	}
+	if leaveErr != nil {
+		w.reportTicketCleanup(label, leaveErr)
+	}
+	return verdict, release, nil
+}
+
+// reportTicketCleanup reports a ticket failure after the wait has granted a lease.
+func (w Waiter) reportTicketCleanup(label string, leaveErr error) {
+	if w.Log != nil {
+		_, err := fmt.Fprintf(w.Log, "admission %s: queue ticket cleanup: %v\n", label, leaveErr)
+		if err == nil {
+			return
+		}
+		leaveErr = errors.Join(leaveErr, err)
+	}
+	slog.Warn("admission queue ticket cleanup", "label", label, "error", leaveErr)
+}
+
+// localRead is one poll of WaitLocal: the waiter's own host check (a failing one parks its
+// ticket, so it holds no one up), then a slot in turn; a granted lease lands in release.
+func (w Waiter) localRead(limit int, ticket *localTicket, release *func() error) func(context.Context) (Verdict, error) {
+	return func(waitCtx context.Context) (Verdict, error) {
 		verdict, err := w.readHost(waitCtx)
 		if err != nil || !verdict.Admit {
-			return verdict, err
+			return verdict, errors.Join(err, ticket.setParked(true))
 		}
-		count, drop, err := AdmitExecutorLease(waitCtx, localExecutor, limit)
-		if err != nil {
+		if err := ticket.setParked(false); err != nil {
 			return Verdict{}, err
 		}
-		if drop == nil {
-			return Verdict{Reason: fmt.Sprintf("admit: local builders %d of %d busy", count, limit)}, nil
+		count, ahead, drop, err := admitLocalInTurn(waitCtx, limit, ticket)
+		if err != nil || drop == nil {
+			return Verdict{Reason: localBusyReason(count, ahead, limit)}, err
 		}
-		release = drop
+		*release = drop
 		return verdict, nil
 	}
-	verdict, err := w.wait(ctx, label, read)
-	if err != nil && release != nil {
-		return Verdict{}, nil, errors.Join(err, release())
+}
+
+// localBusyReason names a held slot: the builders busy and, when slots are free but owed,
+// the earlier waiters going first.
+func localBusyReason(count, ahead, limit int) string {
+	reason := fmt.Sprintf("admit: local builders %d of %d busy", count, limit)
+	if ahead > 0 {
+		reason += fmt.Sprintf("; %d earlier waiters first", ahead)
 	}
-	return verdict, release, err
+	return reason
 }
