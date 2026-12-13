@@ -62,6 +62,9 @@ var builtinHeavyShapes = []string{
 	`^cmake --build( |$)`,
 	`^(npm|pnpm|yarn) (build|test|run build)( |$)`,
 	`^(pytest|tox|nox)( |$)`,
+	// A script's selftest verb runs its whole test suite (python3 -B tools/planning/gh_call.py selftest); runs
+	// outside admission passed this guard until 2026-12-13 (FACT engine-session-breach-selftests-outside-admit-20261213).
+	`^python3?(\.[0-9]+)?( -[A-Za-z]+)* [^ ]+\.py (selftest|--selftest)( |$)`,
 	`^(praetorctl|standardsctl) gate run( |$)`,
 	gitPushShape,
 	`^(docker|podman|buildah) (build|bud)( |$)`,
