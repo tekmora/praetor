@@ -44,7 +44,7 @@ func TestRunRemoteSnapshot_CancelClosesLease(t *testing.T) {
 	var stderr bytes.Buffer
 	executor := Executor{Name: "fixture", SSHHost: "fixture", SSHUser: "fixture"}
 	step := Step{Stdout: cancelOnSSHReady(cancel), Stderr: &stderr}
-	code, err := runRemoteSnapshot(ctx, executor, step, gitSnapshot{}, bundle, time.Minute, 1, 1)
+	code, err := runRemoteSnapshot(ctx, executor, step, gitSnapshot{}, bundle, time.Minute, 1, 1, 1)
 	if code != 0 || !errors.Is(err, context.Canceled) || stderr.String() != "remote cleanup complete\n" {
 		t.Fatalf("cancelled SSH = (%d, %v), stderr %q", code, err, stderr.String())
 	}
@@ -142,7 +142,7 @@ func runWorkspaceFixture(t *testing.T, script, step string) {
 	}
 	var output bytes.Buffer
 	err = util.RunCommandPassthrough(ctx, "", "sh", input, &output, &output, "-c", workspaceFixtureDriver,
-		"driver", "git() { :; }\n"+script, "workspace", "fixture", root, "0", "sha1", "head", "tree", ".", "1", "1",
+		"driver", "git() { :; }\n"+script, "workspace", "fixture", root, "0", "sha1", "head", "tree", ".", "1", "1", "1",
 		"sh", "-c", step)
 	if files, err := os.ReadDir(root); err != nil || len(files) != 0 {
 		t.Fatalf("workspace was not cleaned: %v, %v", files, err)
