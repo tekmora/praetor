@@ -7,6 +7,7 @@
 package admission
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -29,6 +30,11 @@ import (
 // goes only to the oldest waiting tickets, as many as there are free slots. A waiter whose own host check fails (its
 // memory or swap bound) parks its ticket, keeping name and lock, so it holds no one up, and takes its place back by
 // its request time once its check passes.
+//
+// Fair share (PR 2105): a ticket names its session's hashed key (session_key.go) and a granted lease keeps the key in a
+// sidecar, so the queue ranks in two tiers before request time: tickets of sessions that hold no local lease first,
+// every other ticket second. A ticket without a session key ranks in the first tier, as no lease can name its session.
+// One session with many steps no longer takes every builder while other sessions wait.
 
 const (
 	waitTicketSuffix = ".wait"
@@ -38,6 +44,7 @@ const (
 // localTicket is one waiter's place in the local builder queue.
 type localTicket struct {
 	dir, base string
+	session   string
 	parked    bool
 	unlock    func() error
 }
@@ -83,7 +90,7 @@ func joinLocalQueue(ctx context.Context, now time.Time) (*localTicket, error) {
 			return fmt.Errorf("executor %s: no lease directory", localExecutor)
 		}
 		var err error
-		ticket, err = createWaitTicket(roots[0], now)
+		ticket, err = createWaitTicket(roots[0], now, currentSessionKey())
 		return err
 	})
 	if err != nil && ticket != nil {
@@ -92,13 +99,22 @@ func joinLocalQueue(ctx context.Context, now time.Time) (*localTicket, error) {
 	return ticket, err
 }
 
-// createWaitTicket creates and locks a ticket file named <request time in ns>-<pid>-<random>.wait.
-func createWaitTicket(root *os.Root, now time.Time) (*localTicket, error) {
+// createWaitTicket creates and locks a ticket file named <request time in ns>-<pid>-<random>-<session>.wait, where
+// <session> is ticketSessionPrefix and the hashed session key, or unkeyedTicketSession; the request time still leads, so
+// name order stays request order.
+func createWaitTicket(root *os.Root, now time.Time, session string) (*localTicket, error) {
+	if !validSessionKey(session) {
+		return nil, fmt.Errorf("executor %s: queue ticket: malformed session key", localExecutor)
+	}
 	var token [4]byte
 	if _, err := rand.Read(token[:]); err != nil {
 		return nil, fmt.Errorf("executor %s: queue ticket: %w", localExecutor, err)
 	}
-	base := fmt.Sprintf("%020d-%d-%s", now.UnixNano(), os.Getpid(), hex.EncodeToString(token[:]))
+	segment := unkeyedTicketSession
+	if session != "" {
+		segment = ticketSessionPrefix + session
+	}
+	base := fmt.Sprintf("%020d-%d-%s-%s", now.UnixNano(), os.Getpid(), hex.EncodeToString(token[:]), segment)
 	unlock, busy, err := util.LockPrivateFile(root, base+waitTicketSuffix, os.O_RDWR|os.O_CREATE|os.O_EXCL, "executor "+localExecutor+" queue")
 	if err != nil {
 		return nil, fmt.Errorf("executor %s: queue ticket: %w", localExecutor, err)
@@ -112,7 +128,43 @@ func createWaitTicket(root *os.Root, now time.Time) (*localTicket, error) {
 		once.Do(func() { unlockErr = unlock() })
 		return unlockErr
 	}
-	return &localTicket{dir: root.Name(), base: base, unlock: release}, nil
+	return &localTicket{dir: root.Name(), base: base, session: session, unlock: release}, nil
+}
+
+const (
+	// ticketSessionPrefix leads the last name segment of a ticket that carries a session key.
+	ticketSessionPrefix = "s"
+	// unkeyedTicketSession is the last name segment of a ticket without a session key.
+	unkeyedTicketSession = "u"
+)
+
+// ticketSession returns the session key a ticket name carries, or "" for an unkeyed ticket and for a ticket of a
+// release that wrote no session segment (its last segment is the random token).
+func ticketSession(name string) string {
+	base := strings.TrimSuffix(strings.TrimSuffix(name, waitTicketSuffix), heldTicketSuffix)
+	last := base[strings.LastIndexByte(base, '-')+1:]
+	key, ok := strings.CutPrefix(last, ticketSessionPrefix)
+	if !ok || key == "" || !validSessionKey(key) {
+		return ""
+	}
+	return key
+}
+
+// rankWaitTickets orders waiting tickets in the two fair-share tiers, each in request (name) order: tickets whose
+// session holds no local lease first, then tickets of sessions in held.
+func rankWaitTickets(waiting []string, held map[string]bool) []string {
+	slices.SortStableFunc(waiting, func(a, b string) int {
+		return cmp.Or(cmp.Compare(ticketTier(a, held), ticketTier(b, held)), strings.Compare(a, b))
+	})
+	return waiting
+}
+
+// ticketTier is 1 when the ticket's session holds a local lease, else 0.
+func ticketTier(name string, held map[string]bool) int {
+	if key := ticketSession(name); key != "" && held[key] {
+		return 1
+	}
+	return 0
 }
 
 // admitLocalInTurn reserves a local builder slot for the waiter holding ticket when a slot is free and no older
@@ -145,18 +197,19 @@ func reserveInTurn(ctx context.Context, roots []*os.Root, limit int, ticket *loc
 	if err != nil {
 		return 0, 0, nil, err
 	}
-	count, err := countLeaseRoots(ctx, localExecutor, "", roots)
+	snapshot, err := scanLocalLeaseRoots(ctx, roots)
+	count := snapshot.count
 	if err != nil || count >= limit {
 		return count, 0, nil, err
 	}
-	ahead := slices.Index(waiting, ticket.name())
+	ahead := slices.Index(rankWaitTickets(waiting, snapshot.sessions), ticket.name())
 	if ahead < 0 {
 		ahead = len(waiting)
 	}
 	if ahead >= limit-count {
 		return count, ahead, nil, nil
 	}
-	_, release, err := createExecutorLease(ctx, localExecutor, roots[0], currentSessionKey())
+	_, release, err := createExecutorLease(ctx, localExecutor, roots[0], ticket.session)
 	if err != nil {
 		return 0, ahead, nil, err
 	}
