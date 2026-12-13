@@ -76,7 +76,7 @@ func TestMCPVerifyLintsPersonasAndSkills(t *testing.T) {
 			srv, root := newFixtureServer(t)
 			writePluginFixture(t, root)
 			path := filepath.Join(root, rel)
-			writePathFixture(t, path, readPathFixture(t, path)+prose)
+			trackNested(t, root, filepath.ToSlash(rel), readPathFixture(t, path)+prose)
 			written := callTool(t, srv, "standards_compile_context", nil)
 			expectError(t, "prose "+name+" write", written, "context written, but compile-context --verify will fail")
 			expectError(t, "prose "+name+" write label", written, rel)
@@ -184,6 +184,7 @@ func TestMCPWriteRefusesSymlinkedPluginTargets(t *testing.T) {
 			victim := filepath.Join(root, "victim.md")
 			writePathFixture(t, victim, "protected\n")
 			link := filepath.Join(root, filepath.FromSlash(tc.link))
+			// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a fixture directory needs the owner search bit; 0o700 is least privilege
 			if err := os.MkdirAll(filepath.Dir(link), 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -257,6 +258,7 @@ func relocateBehindLink(t *testing.T, root, rel string, outside bool) string {
 		parent = t.TempDir()
 	}
 	moved := filepath.Join(parent, filepath.Base(rel))
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a fixture directory needs the owner search bit; 0o700 is least privilege
 	if err := os.MkdirAll(parent, 0o700); err != nil {
 		t.Fatal(err)
 	}

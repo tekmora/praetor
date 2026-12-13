@@ -785,9 +785,13 @@ Tests: `internal/compiler/caveman_nested_test.go` (enumerator bounds), the neste
 `SurfaceContext` covers more than AGENTS.md by its own doc comment: "AGENTS.md, the
 compiled vendor files, personas and skills" (`internal/config/register.go`). The CLI's
 `compile-context --verify` and `audit` (`cmd/standardsctl`) therefore also run the caveman
-lint, plus a 600-prose-word ceiling (`compiler.AgentTextCeiling`), over every file under
-`.agents/agents/*.md` and every `.agents/skills/*/SKILL.md` (`compiler.LintAgentText`,
-`internal/compiler/caveman_gate.go`). No opt-out, same as AGENTS.md itself: personas and
+lint, plus a 600-prose-word ceiling (`compiler.AgentTextCeiling`), over every tracked file
+under `.agents/agents/*.md` and every tracked `.agents/skills/*/SKILL.md` (`compiler.LintAgentText`,
+`internal/compiler/caveman_gate.go`). Like `compiler.ListNestedContextFiles`, inside a Git work tree
+`compiler.LintCanonicalPersonas` and `compiler.LintCanonicalSkillFiles` ask the index (`git ls-files
+--cached` through `util.RunGitProbe`), so untracked and ignored leftovers are skipped and a tracked
+file deleted from the working tree without staging is not counted; outside a Git work tree they fall
+back to the directory walk. No opt-out, same as AGENTS.md itself: personas and
 skills are agent-only text under `SurfaceContext`, not an emission surface a manifest can
 turn off. The gate shares one run with the nested AGENTS.md lint above, and a pass prints
 both counts:
