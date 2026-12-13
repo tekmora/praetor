@@ -30,6 +30,16 @@
             "timeout": 15000
           }
         ]
+      },
+      {
+        "matcher": "^ask_user$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B .config/agent/hooks/praetor_hook.py gemini pre-tool",
+            "timeout": 15000
+          }
+        ]
       }
     ],
     "AfterTool": [

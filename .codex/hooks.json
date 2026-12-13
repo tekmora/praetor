@@ -22,6 +22,17 @@
             "timeout": 15
           }
         ]
+      },
+      {
+        "matcher": "^request_user_input$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B \"$(git rev-parse --show-toplevel)/.config/agent/hooks/praetor_hook.py\" codex pre-tool",
+            "commandWindows": "(for /f \"delims=\" %r in ('git rev-parse --show-toplevel') do @python3 -B \"%r/.config/agent/hooks/praetor_hook.py\" codex pre-tool) || exit 2",
+            "timeout": 15
+          }
+        ]
       }
     ],
     "PostToolUse": [
