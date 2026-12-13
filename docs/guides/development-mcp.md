@@ -568,9 +568,9 @@ The audit checks explicit Go test timeouts in these sources.
 
 | Test flag spellings | Accepted arguments | Additional accepted spellings |
 | --- | --- | --- |
-| `-json`, `-race`, `-short`, `-v` | Switch alone or with an attached Go boolean such as `=false`. Verbose mode also accepts `=test2json`. | `-test.short`, `-test.v` |
+| `-cover`, `-json`, `-race`, `-short`, `-v` | Switch alone or with an attached Go boolean such as `=false`. Verbose mode also accepts `=test2json`. | `-test.short`, `-test.v` |
 | `-count`, `-coverprofile`, `-fuzz`, `-fuzztime`, `-run`, `-skip` | One value, separate or attached with `=`. | `-test.count`, `-test.coverprofile`, `-test.fuzz`, `-test.fuzztime`, `-test.run`, `-test.skip` |
-| `-covermode`, `-exec`, `-mod`, `-p`, `-tags`, `-vet` | One value, separate or attached with `=`. | |
+| `-covermode`, `-coverpkg`, `-exec`, `-mod`, `-p`, `-tags`, `-vet` | One value, separate or attached with `=`. | |
 | `-timeout` | One duration, separate or attached with `=`. The effective deadline must be positive and no greater than 30 minutes. | `-test.timeout` |
 | `-update-harness-golden` | A switch in the final argument position when the first test argument is `./internal/adopt`. | |
 

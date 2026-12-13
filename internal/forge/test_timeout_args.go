@@ -32,7 +32,9 @@ var timeoutTestFlags = map[string]struct {
 	forwarded bool
 }{
 	"count":                 {valueFlag, true},
+	"cover":                 {switchFlag, false}, // #2134: a build flag, as covermode and coverpkg
 	"covermode":             {valueFlag, false},
+	"coverpkg":              {valueFlag, false},
 	"coverprofile":          {valueFlag, true},
 	"exec":                  {valueFlag, false},
 	"fuzz":                  {valueFlag, true},
