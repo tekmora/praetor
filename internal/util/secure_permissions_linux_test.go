@@ -38,6 +38,24 @@ func TestSecurePermissions_RestrictiveUmask(t *testing.T) {
 	assertSecureMode(t, nested, 0o700)
 }
 
+// TestWriteFileNoFollow_RestrictiveUmask plants issue 2131: under umask 077, the remote build
+// executors' umask, the write keeps the umasked mode and the shared positive check still holds.
+func TestWriteFileNoFollow_RestrictiveUmask(t *testing.T) {
+	const marker = "PRAETOR_TEST_NOFOLLOW_UMASK"
+	if os.Getenv(marker) != "1" {
+		executable, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		runPermissionTestChild(t, executable, t.Name(), marker+"=1", nil)
+		return
+	}
+	// This test runs alone in a subprocess: umask never changes the parent suite.
+	previous := syscall.Umask(0o077)
+	defer syscall.Umask(previous)
+	assertWriteFileNoFollowCreatesAndReplaces(t)
+}
+
 func TestWriteFileSecure_MetadataFailurePreservesContent(t *testing.T) {
 	const marker = "PRAETOR_TEST_SECURE_FOREIGN_DIR"
 	if root := os.Getenv(marker); root != "" {

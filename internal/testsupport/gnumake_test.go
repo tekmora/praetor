@@ -158,3 +158,24 @@ func TestRequireGNUMakeShell_SkipsOnlyWhereCmdWouldRun(t *testing.T) {
 		}
 	}
 }
+
+// TestGNUMakeMeasured plants issue 2131: only GNU Make 4.4 or a later 4.x counts as measured, so the
+// remote build executors' GNU Make 4.3 skips the replay instead of failing rows measured on 4.4.1.
+func TestGNUMakeMeasured(t *testing.T) {
+	for version, want := range map[string]bool{
+		"GNU Make 4.4.1\nBuilt for x86_64-pc-linux-gnu": true,
+		"GNU Make 4.4":  true,
+		"GNU Make 4.10": true,
+		"GNU Make 4.3\nBuilt for x86_64-pc-linux-gnu": false,
+		"GNU Make 4.2.1": false,
+		"GNU Make 3.81":  false,
+		"GNU Make 5.0":   false,
+		"GNU Make 4.":    false,
+		"make 4.4.1":     false,
+		"":               false,
+	} {
+		if got := gnuMakeMeasured(version); got != want {
+			t.Errorf("gnuMakeMeasured(%q) = %v, want %v", version, got, want)
+		}
+	}
+}
