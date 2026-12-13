@@ -573,7 +573,7 @@ dependencies:
       status: gap
       notes: External npm dependency requiring a target framework adapter or evaluation
     - package: vscode-languageclient
-      version: 11.0.0
+      version: 12.0.0
       language: typescript
       ecosystem: npm
       capability: ui.external.vscode_languageclient
@@ -711,4 +711,4 @@ readiness:
     total_third_party_deps: 85
     covered_deps: 0
     gap_deps: 85
-updated_at: 2026-11-15T21:35:35.768635607Z
+updated_at: 2026-12-12T23:14:17.722601687Z

@@ -35,15 +35,21 @@ const MCP_API_FLOOR = [1, 101, 0];
 const WHEN_CLAUSE_FLOOR = [1, 105, 0];
 // Antigravity IDE reports VS Code 1.107.0; a floor above it stops the fork receiving the extension.
 const TRAILING_FORK_HOST = [1, 107, 0];
+// minimatch below 11.0.8 carries a security advisory; vscode-languageclient 12 requires ^11.0.9.
+const MINIMATCH_ADVISORY_FLOOR = [11, 0, 8];
+const MAX_LOCK_PACKAGES = 4096;
 const compareVersions = (left: number[], right: number[]): number => {
   const index = left.findIndex((part, position) => part !== right[position]);
   return index === -1 ? 0 : left[index] - right[index];
 };
-// caretFloor reads the lowest version a `^major.minor.patch` engines range admits.
-const caretFloor = (range: string | undefined): number[] | undefined => {
-  const floor = /^\^(\d+)\.(\d+)\.(\d+)$/.exec(range ?? "");
-  return floor ? floor.slice(1).map(Number) : undefined;
+// exactVersion reads a plain `major.minor.patch` version as numbers, undefined for any other form.
+const exactVersion = (version: string | undefined): number[] | undefined => {
+  const parts = /^(\d+)\.(\d+)\.(\d+)$/.exec(version ?? "");
+  return parts ? parts.slice(1).map(Number) : undefined;
 };
+// caretFloor reads the lowest version a `^major.minor.patch` engines range admits.
+const caretFloor = (range: string | undefined): number[] | undefined =>
+  range?.startsWith("^") ? exactVersion(range.slice(1)) : undefined;
 const extensionSource = (): string => fs.readFileSync(path.resolve(__dirname, "..", "src", "extension.ts"), "utf8");
 
 // Settings the extension reads from its configuration section: `.get<T>("key", fallback)` and
@@ -247,6 +253,34 @@ test("the locked language client supports every host the engine floor admits", (
   assert.ok(compareVersions([host[0], host[1] + 1, 0], host) > 0);
   assert.equal(caretFloor(">=1.91.0"), undefined);
   assert.equal(caretFloor(undefined), undefined);
+});
+
+// minimatchViolations names every locked minimatch copy below the advisory floor, or the missing entry, reading at most
+// MAX_LOCK_PACKAGES lock entries.
+function minimatchViolations(packages: Record<string, { version?: string }>, floor = MINIMATCH_ADVISORY_FLOOR): string[] {
+  const entries = Object.entries(packages).slice(0, MAX_LOCK_PACKAGES)
+    .filter(([key]) => key === "node_modules/minimatch" || key.endsWith("/node_modules/minimatch"));
+  if (entries.length === 0) return ["node_modules/minimatch is missing from package-lock.json"];
+  return entries.flatMap(([key, pkg]) => {
+    const parsed = exactVersion(pkg.version);
+    return !parsed || compareVersions(parsed, floor) < 0 ? [`${key}@${pkg.version ?? "missing"}`] : [];
+  });
+}
+
+test("every locked minimatch copy meets the 11.0.8 security floor", () => {
+  // Positive: the committed lock installs minimatch at or above the advisory floor.
+  assert.deepEqual(minimatchViolations(readLock().packages), []);
+  // Boundary: 11.0.8 passes; 11.0.7, one patch below, fails.
+  assert.deepEqual(minimatchViolations({ "node_modules/minimatch": { version: "11.0.8" } }), []);
+  assert.deepEqual(minimatchViolations({ "node_modules/minimatch": { version: "11.0.7" } }), ["node_modules/minimatch@11.0.7"]);
+  // Negative: the prior 10.2.6 lock, a nested vulnerable copy, a non-SemVer version, or a missing entry fails.
+  assert.deepEqual(minimatchViolations({ "node_modules/minimatch": { version: "10.2.6" } }), ["node_modules/minimatch@10.2.6"]);
+  assert.deepEqual(minimatchViolations({
+    "node_modules/minimatch": { version: "11.0.13" },
+    "node_modules/vscode-languageclient/node_modules/minimatch": { version: "10.2.6" },
+  }), ["node_modules/vscode-languageclient/node_modules/minimatch@10.2.6"]);
+  assert.deepEqual(minimatchViolations({ "node_modules/minimatch": { version: "latest" } }), ["node_modules/minimatch@latest"]);
+  assert.deepEqual(minimatchViolations({ "node_modules/minimatch-extra": { version: "0.0.1" } }), ["node_modules/minimatch is missing from package-lock.json"]);
 });
 
 // Since 10.0 the client publishes only package `exports` (no main/typings); tsconfig resolves them
