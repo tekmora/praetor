@@ -78,18 +78,26 @@ func runTargetCommand(t *testing.T, cwd, command string) Response {
 	return serve(t, "claude", "pre-tool", cwd, payload)
 }
 
+// TestRunCommandTargetControls checks governed scope and the upload guard for an ungoverned checkout.
 func TestRunCommandTargetControls(t *testing.T) {
 	governed, plain := repository(t, true), repository(t, false)
-	for _, tc := range []struct{ name, command, stderr string }{
-		{"plain", "git -C " + plain + " push --no-verify", "praetor hook: workspace not governed, skipped\n"},
-		{"read-only", "git -C " + governed + " status", ""},
-		{"variable", `git -C "$X" push --no-verify`, "praetor hook: workspace not governed, skipped\n"},
-		{"missing", "git -C /does/not/exist push --no-verify", "praetor hook: workspace not governed, skipped\n"},
-		{"argument-not-command", "echo cd " + governed + " --no-verify", "praetor hook: workspace not governed, skipped\n"},
+	const skipped = "praetor hook: workspace not governed, skipped\n"
+	for _, tc := range []struct {
+		name, command, stderr string
+		exit                  int
+	}{
+		{"plain", "git -C " + plain + " push --no-verify origin main", "no origin remote", 2},
+		{"read-only", "git -C " + governed + " status", "", 0},
+		{"variable", `git -C "$X" push --no-verify`, "does not exist", 2},
+		{"missing", "git -C /does/not/exist push --no-verify", "does not exist", 2},
+		{"dry-run", "git -C " + plain + " push -n --no-verify", skipped, 0},
+		{"argument-not-command", "echo cd " + governed + " --no-verify", skipped, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			response := runTargetCommand(t, plain, tc.command)
-			if response.ExitCode != 0 || string(response.Stderr) != tc.stderr {
+			stderr := string(response.Stderr)
+			matches := stderr == tc.stderr || tc.exit != 0 && strings.Contains(stderr, tc.stderr)
+			if response.ExitCode != tc.exit || !matches {
 				t.Fatalf("control: %+v", response)
 			}
 		})
@@ -191,7 +199,7 @@ func TestCommandTargetsEmptyCommand(t *testing.T) {
 func TestCommandTargetForms(t *testing.T) {
 	governed, plain := repository(t, true), repository(t, false)
 	nested := filepath.Join(governed, "nested space")
-	if err := os.Mkdir(nested, 0o700); err != nil {
+	if err := util.MkdirAllContext(testsupport.DeadlineContext(t), nested, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	for _, command := range []string{

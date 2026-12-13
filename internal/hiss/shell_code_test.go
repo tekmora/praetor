@@ -170,7 +170,7 @@ func TestShellCodeCommands_SourceWords(t *testing.T) {
 			{Code: "x", Text: "x", Value: "x", Span: [2]int{14, 15}},
 		}},
 		{Line: 0, Prefix: []ShellCodeWord{
-			{Code: "NOTE=___________#tag", Text: "NOTE=$(printf x)#tag", Value: "NOTE=$(printf x)#tag", Span: [2]int{0, 20}},
+			{Code: "NOTE=___________#tag", Text: "NOTE=$(printf x)#tag", Value: "NOTE=$(printf x)#tag", Expansion: true, Span: [2]int{0, 20}},
 		}, Words: []ShellCodeWord{
 			{Code: "go", Text: "go", Value: "go", Span: [2]int{21, 23}},
 			{Code: "test", Text: "test", Value: "test", Span: [2]int{24, 28}},
@@ -181,6 +181,22 @@ func TestShellCodeCommands_SourceWords(t *testing.T) {
 	}
 	if !ok || !reflect.DeepEqual(commands, want) {
 		t.Fatalf("ShellCodeCommands = %+v, %v; want %+v", commands, ok, want)
+	}
+}
+
+// TestShellCommandSourceHereDocuments checks separate operator and body spans for quoted and joined delimiters.
+func TestShellCommandSourceHereDocuments(t *testing.T) {
+	script := "cat <<'DATA'; sh 0<<-END\ntext\nDATA\n\tline\n\tE\\\nND\n"
+	source, ok := ReadShellCommandSource(script, 8, nil)
+	if !ok || len(source.HereDocuments) != 2 {
+		t.Fatalf("read here-documents = %+v, %v", source.HereDocuments, ok)
+	}
+	first, second := source.HereDocuments[0], source.HereDocuments[1]
+	if script[first.Operator:first.Operator+2] != "<<" || script[first.Start:first.End] != "text\n" || !first.Quoted {
+		t.Fatalf("quoted here-document = %+v", first)
+	}
+	if script[second.Operator:second.Operator+3] != "<<-" || script[second.Start:second.End] != "\tline\n" || !second.StripTabs {
+		t.Fatalf("tab-stripped here-document = %+v", second)
 	}
 }
 

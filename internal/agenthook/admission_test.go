@@ -417,7 +417,7 @@ func TestAdmission_GitPushHead_Planted_MergedAndClosedRefused(t *testing.T) {
 	}
 }
 
-// Planted positive: pushing to a branch headed by an OPEN pull request (even when an older
+// Planted positive: pushing to a branch headed by a draft pull request (even when an older
 // MERGED or CLOSED pull request used the same branch name) or to a new branch with no pull
 // request passes on both admission paths.
 func TestAdmission_GitPushHead_Planted_OpenAndNewBranchPass(t *testing.T) {
@@ -426,7 +426,7 @@ func TestAdmission_GitPushHead_Planted_OpenAndNewBranchPass(t *testing.T) {
 		if target.Branch == "open-topic" {
 			return []forge.PullRequestHead{
 				{Number: 42, State: forge.PullRequestStateMerged, HeadBranch: "open-topic"},
-				{Number: 55, State: forge.PullRequestStateOpen, HeadBranch: "open-topic"},
+				{Number: 55, State: forge.PullRequestStateOpen, HeadBranch: "open-topic", Draft: true},
 			}, nil
 		}
 		return nil, nil
