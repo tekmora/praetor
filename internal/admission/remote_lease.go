@@ -491,14 +491,6 @@ func readExecutorLeaseEntries(ctx context.Context, name string, root *os.Root) (
 	if err := errors.Join(readErr, f.Close()); err != nil {
 		return nil, fmt.Errorf("executor %s: lease directory: %w", name, err)
 	}
-	if name != localExecutor {
-		return entries, nil
-	}
-	// Every caller of a local scan holds the directory lock, so reaping here cannot race a lease being published.
-	entries, err = reapOrphanSidecars(root, entries)
-	if err != nil {
-		return nil, fmt.Errorf("executor %s: remove orphan session sidecar: %w", name, err)
-	}
 	return entries, nil
 }
 

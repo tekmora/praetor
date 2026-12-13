@@ -613,6 +613,33 @@ func TestScanExecutorLeaseEntries_OrphanSidecars_3D(t *testing.T) {
 	})
 }
 
+// TestScanExecutorLeaseEntries_ReapKeepsOverflowVisible pins CodeRabbit's PR 2105 finding: a directory past the cap
+// whose first page held orphan sidecars still reads as past the cap after the reap, so callers refuse instead of
+// counting a page that shrank below the cap; a directory the reap brings below the cap reads complete.
+func TestScanExecutorLeaseEntries_ReapKeepsOverflowVisible(t *testing.T) {
+	plant := func(t *testing.T, orphans, leases int) string {
+		t.Helper()
+		dir := t.TempDir()
+		names := make([]string, 0, orphans+leases)
+		for i := range orphans {
+			names = append(names, fmt.Sprintf("orphan-%04d.session", i))
+		}
+		for i := range leases {
+			names = append(names, fmt.Sprintf("live-%04d.lock", i))
+		}
+		plantEntries(t, dir, names)
+		return dir
+	}
+	entries, err := scanExecutorLeaseEntries(context.Background(), localExecutor, openTestRoot(t, plant(t, 1100, 1100)))
+	if err != nil || len(entries) <= maxExecutorLeaseDirEntries {
+		t.Fatalf("planted: 1100 live leases past the cap read as %d entries (err %v); want a full page", len(entries), err)
+	}
+	entries, err = scanExecutorLeaseEntries(context.Background(), localExecutor, openTestRoot(t, plant(t, 1100, 600)))
+	if err != nil || len(entries) != 600 {
+		t.Fatalf("600 live leases behind 1100 orphans read as %d entries (err %v); want all 600 after the reap", len(entries), err)
+	}
+}
+
 // plantEntries creates an empty file for each name in dir.
 func plantEntries(t *testing.T, dir string, names []string) {
 	t.Helper()
