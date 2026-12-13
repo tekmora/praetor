@@ -110,6 +110,7 @@ func TestVerifyAgentContext_PersonaDriftAndLint(t *testing.T) {
 	root := contextVerificationFixture(t, false)
 	canonical := compiler.CanonicalAgentsRel + "/custom-helper.md"
 	mustWrite(t, filepath.Join(root, filepath.FromSlash(canonical)), customHelperText+strings.Repeat(nestedContextProse, 8))
+	testsupport.RunFixtureGit(t, root, []string{"add", "--", canonical})
 	if _, err := compiler.CompileAgentSurfaces(t.Context(), io.Discard, root); err != nil {
 		t.Fatal(err)
 	}

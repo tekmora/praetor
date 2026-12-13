@@ -839,7 +839,7 @@ files were written behind it.
 Tests: `internal/adopt/agent_surface_preflight_test.go`,
 `internal/adopt/plugin_projection_test.go`.
 
-`standards_audit` runs the persona, skill and nested `AGENTS.md` caveman lint the CLI audit
+`standards_audit` runs the tracked persona, skill and nested `AGENTS.md` caveman lint the CLI audit
 runs (`compiler.AuditAgentSources`), but it does not verify persona or skill projections yet;
 see [the persona and skill gate](text-register.md#the-persona-and-skill-gate).
 

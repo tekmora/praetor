@@ -46,7 +46,7 @@ func TestMCPAuditNestedContext_Negative(t *testing.T) {
 	expectError(t, "prose nested verify label", verify, label)
 
 	srv, root = newFixtureServer(t)
-	writePersona(t, root, "reviewer.md", fixturePersona+nestedProse)
+	trackNested(t, root, compiler.CanonicalAgentsRel+"/reviewer.md", fixturePersona+nestedProse)
 	expectError(t, "prose persona audit", callTool(t, srv, "standards_audit", nil), "agent text fails the caveman lint")
 }
 
