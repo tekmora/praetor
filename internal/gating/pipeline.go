@@ -822,7 +822,8 @@ func invalidSettingsClause(rep *flavor.FlavorAuditReport) string {
 }
 
 // runTestStage runs each language's test suite against HEAD in an isolated worktree: the Go
-// race detector, and Cargo and Node suites where their lockfiles are present (withOtherLanguages).
+// race detector, Cargo and Node suites where their lockfiles are present, and the Lua checks a .busted or
+// .luacheckrc declares (lua.go; withOtherLanguages).
 // Any declared gate.test_prepare and gate.test_wrapper settings are loaded once into cfg.
 func runTestStage(ctx context.Context, cfg *stageConfig) (string, error) {
 	if _, err := cfg.loadTestStagePolicy(ctx); err != nil {
@@ -835,6 +836,7 @@ func runTestStage(ctx context.Context, cfg *stageConfig) (string, error) {
 	return withOtherLanguages(ctx, cfg, languagePart{language: languageGo, msg: msg, err: err},
 		nonGoPart{language: languageCargo, present: hasCargo, run: runCargoTests},
 		nonGoPart{language: languageNode, present: hasNode, run: runNodeTests},
+		nonGoPart{language: languageLua, present: hasLua, run: runLuaTests},
 	)
 }
 

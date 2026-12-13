@@ -1489,6 +1489,27 @@ Tests:
 which runs the acceptance fixtures (a `pyproject.toml` root whose `verify-all` exits 1, exits 0, or
 is not declared) through the real pipeline with GNU Make.
 
+### Lua checks come from `.busted` and `.luacheckrc`
+
+A repository written in Lua earns a receipt the same way a Go, Cargo or Node repository does: the
+test stage runs its checks against `HEAD` in the isolated test worktree, and a pass marks Lua
+verified. The gate reads only the Lua ecosystem's own files, so nothing is configured per
+repository in Praetor ([`internal/gating/lua.go`](../../internal/gating/lua.go)):
+
+- **`.luacheckrc` at the root** runs `luacheck .`, which reads that file itself.
+- **`.busted` at the root** runs [busted](https://lunarmodules.github.io/busted/). A `.busted` file
+  returns a table of tasks; a task's `lua` key names the interpreter busted runs under, and `_all`
+  supplies it to tasks that name none. Each task that names an interpreter runs as
+  `busted -r <task>`, so a repository tested under Lua 5.1 and LuaJIT declares two tasks. A
+  `.busted` whose tasks name no interpreter runs plain `busted` once. The task list is read with
+  the first of `lua`, `lua5.4`, `lua5.3`, `lua5.2`, `lua5.1` or `luajit` on `PATH`.
+
+A declared tool or interpreter missing from `PATH` fails the stage by name (`luacheck`, `busted`,
+the interpreter a task names, or a Lua interpreter to read `.busted`): an interpreter that is not
+there is a test run that did not happen, never a pass. Install the tools with
+`luarocks install busted` and `luarocks install luacheck`. Either file also counts as a toolchain
+marker, so `--admit-unsupported` cannot admit such a repository when its checks did not run.
+
 ### A receipt is signed only by the pinned key
 
 When `.standards.yaml` pins `receipt.public_key`, the receipt stage signs only with that key's

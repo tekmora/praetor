@@ -23,8 +23,9 @@ const (
 	languageGo    = "go"
 	languageCargo = "cargo"
 	languageNode  = "node"
+	languageLua   = "lua"
 	// supportedLanguages names them with their markers for the refusal message.
-	supportedLanguages = "Go (go.mod), Cargo (Cargo.lock) and Node (package.json with package-lock.json, pnpm-lock.yaml or yarn.lock)"
+	supportedLanguages = "Go (go.mod), Cargo (Cargo.lock), Node (package.json with package-lock.json, pnpm-lock.yaml or yarn.lock) and Lua (.busted or .luacheckrc)"
 	// AdmitUnsupportedFlag names the `gate run` flag (RunOptions.AdmitUnsupported) the pre-push
 	// hook adoption renders passes (internal/adopt/hooks.go), so a rename changes both.
 	AdmitUnsupportedFlag = "admit-unsupported"
@@ -236,7 +237,7 @@ func requireVerification(ctx context.Context, cfg *stageConfig) error {
 }
 
 // toolchainMarkers returns the names of the toolchain markers present at the repository, in fixed order:
-// go.mod, Cargo.lock, package.json with one lockfile.
+// go.mod, Cargo.lock, package.json with one lockfile, .busted or .luacheckrc.
 func toolchainMarkers(ctx context.Context, cfg *stageConfig) ([]string, error) {
 	if ctx == nil && !cfg.modulesDiscovered {
 		return nil, fmt.Errorf("%w: marker check has no discovery context", ErrModuleDiscoveryMissing)
@@ -245,7 +246,7 @@ func toolchainMarkers(ctx context.Context, cfg *stageConfig) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	markers := make([]string, 0, 3)
+	markers := make([]string, 0, 4)
 	if len(modules) > 0 {
 		markers = append(markers, "go.mod")
 	}
@@ -255,11 +256,15 @@ func toolchainMarkers(ctx context.Context, cfg *stageConfig) ([]string, error) {
 	if hasSingleNodeLockfile(cfg.repoDir) {
 		markers = append(markers, "package.json with one lockfile")
 	}
+	if hasLua(cfg.repoDir) {
+		markers = append(markers, BustedConfigFile+" or "+LuacheckConfigFile)
+	}
 	return markers, nil
 }
 
 // holdsToolchainMarker reports whether the repository root holds the marker of a language whose
-// toolchain the gate runs: go.mod for Go, Cargo.lock for Cargo, package.json with exactly one lockfile for Node.
+// toolchain the gate runs: go.mod for Go, Cargo.lock for Cargo, package.json with exactly one lockfile for Node,
+// .busted or .luacheckrc for Lua.
 func holdsToolchainMarker(ctx context.Context, cfg *stageConfig) (bool, error) {
 	markers, err := toolchainMarkers(ctx, cfg)
 	if err != nil {
@@ -272,12 +277,15 @@ func holdsToolchainMarker(ctx context.Context, cfg *stageConfig) (bool, error) {
 // languages at the repository root the gate runs no toolchain for, or that it recognises none.
 func nothingVerifiedError(cfg *stageConfig) error {
 	repoDir := cfg.repoDir
-	notes := make([]string, 0, 3)
+	notes := make([]string, 0, 4)
 	if util.FileExists(filepath.Join(repoDir, CargoLockFile)) {
 		notes = append(notes, "Cargo.lock is present, but no Cargo stage ran here; each stage's reason says why")
 	}
 	if hasSingleNodeLockfile(repoDir) {
 		notes = append(notes, "package.json and its lockfile are present, but no Node stage ran here; each stage's reason says why")
+	}
+	if hasLua(repoDir) {
+		notes = append(notes, BustedConfigFile+" or "+LuacheckConfigFile+" is present, but no Lua stage ran here; each stage's reason says why")
 	}
 	if unsupported := unsupportedLanguages(repoDir); len(unsupported) > 0 {
 		notes = append(notes, "unsupported languages at the repository root: "+strings.Join(unsupported, ", "))
