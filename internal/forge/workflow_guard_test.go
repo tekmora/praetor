@@ -265,8 +265,9 @@ func TestPortabilityFollowsTheRepositoryVariable(t *testing.T) {
 		t.Fatalf("parse portability.yml: %v", err)
 	}
 	runs := renovateBranchSkip + " && (" + repositoryGuard(identity) + " || " + portabilityVariable + ")"
-	gateRuns := renovateBranchSkip + " && !cancelled() && (" + repositoryGuard(identity) + " || " + portabilityVariable + ")"
-	shardRuns := "!cancelled() && " + runs
+	gateRuns := renovateBranchSkip + " && !cancelled() && " + reviewEventSkip + " && (" + repositoryGuard(identity) + " || " + portabilityVariable + ")"
+	shardRuns := "!cancelled() && " + reviewEventSkip + " && " + runs
+	windowsRuns := renovateBranchSkip + " && " + reviewEventSkip + " && (" + repositoryGuard(identity) + " || " + portabilityVariable + ") && always()"
 	if got := spec.Jobs["review-gate"].If; got != runs {
 		t.Errorf("review-gate condition = %q, want %q", got, runs)
 	}
@@ -276,8 +277,8 @@ func TestPortabilityFollowsTheRepositoryVariable(t *testing.T) {
 	if got := spec.Jobs["windows-shard"].If; got != shardRuns {
 		t.Errorf("windows-shard condition = %q, want %q", got, shardRuns)
 	}
-	if got := spec.Jobs["windows"].If; got != runs+" && always()" {
-		t.Errorf("windows condition = %q, want %q", got, runs+" && always()")
+	if got := spec.Jobs["windows"].If; got != windowsRuns {
+		t.Errorf("windows condition = %q, want %q", got, windowsRuns)
 	}
 	if got := spec.Jobs["skipped"].If; got != "!("+runs+")" {
 		t.Errorf("skipped condition = %q, want the exact negation of the harness condition", got)
@@ -368,6 +369,7 @@ func conditionFacts(identity string, run pullRequestRun) *strings.Replacer {
 		repositoryGuard(identity), "true",
 		portabilityVariable, "false",
 		pullRequestRunTerm, "true",
+		reviewEventSkip, "true",
 		"always()", "true",
 		"!cancelled()", "true",
 	)
@@ -446,7 +448,8 @@ func TestRenovateSkipRequiresTheRenovateAuthor(t *testing.T) {
 }
 
 // Positive, negative and boundary coverage for withoutRenovateBranchSkip: a leading term is
-// removed with the group it is joined to; a term elsewhere, a negated term or a rest whose ||
+// removed with the group it is joined to, and with a cancel guard and a review-event skip after
+// it; a term elsewhere, a negated term, another event skip or a rest whose ||
 // would bind around the conjunction is left in place; the term alone leaves nothing.
 func TestWithoutRenovateBranchSkip(t *testing.T) {
 	guard := repositoryGuard("acme/engine")
@@ -456,6 +459,11 @@ func TestWithoutRenovateBranchSkip(t *testing.T) {
 		{"positive simple rest", renovateBranchSkip + " && " + guard, guard},
 		{"positive enclosed group", renovateBranchSkip + " && (" + guard + " || " + portabilityVariable + ")", guard + " || " + portabilityVariable},
 		{"positive surrounding space", "  " + renovateBranchSkip + " && ( " + pullRequestRunTerm + " )  ", pullRequestRunTerm},
+		{"positive review-event skip", renovateBranchSkip + " && " + reviewEventSkip + " && (" + guard + ")", guard},
+		{"positive cancel guard then review-event skip", renovateBranchSkip + " && !cancelled() && " + reviewEventSkip + " && " + guard, guard},
+		{"negative review-event skip without the term", reviewEventSkip + " && " + guard, reviewEventSkip + " && " + guard},
+		{"negative other event skip", renovateBranchSkip + " && github.event_name != 'push' && " + guard, "github.event_name != 'push' && " + guard},
+		{"boundary review-event skip before the cancel guard", renovateBranchSkip + " && " + reviewEventSkip + " && !cancelled() && " + guard, "!cancelled() && " + guard},
 		{"negative no term", guard, guard},
 		{"negative term last", guard + " && " + renovateBranchSkip, guard + " && " + renovateBranchSkip},
 		{"negative term in a disjunction", renovateBranchSkip + " || " + guard, renovateBranchSkip + " || " + guard},

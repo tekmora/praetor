@@ -84,6 +84,8 @@ A dedicated `review-gate` job runs the review-hold polling barrier once for the 
 
 Matrix legs (harness for Linux/macOS, windows-shard for Windows) depend on `review-gate` through `needs: [review-gate]`. Each carries a step-level gate check: a `review-check` step that always runs on non-draft PRs (`ReviewCheckCondition`), reads `needs.review-gate.result` from an environment variable, exits 0 on success and exits 1 with an annotation on failure. Every heavy step then requires `steps.review-check.outcome == 'success'` (`ReviewHoldGateCheck`, fail closed): a skipped, errored or failed review-check blocks all heavy steps. The `!cancelled()` job-level condition keeps the matrix leg running so it emits the held annotation rather than silently skipping. The `windows` aggregate depends only on `windows-shard` (transitive hold, no direct `review-gate` dependency). Push, merge-group and manual runs retain their existing behavior.
 
+A review event runs the `Review gate` job only. `harness`, `windows-shard` and the `windows` aggregate carry the job condition term `github.event_name != 'pull_request_review'`, so a submitted or dismissed review re-evaluates the required `Review gate` context (`ghworkflow.ReviewHoldCondition`) without starting a second macOS and Windows matrix. The legs' verdict stays the `pull_request` run's: branch protection reads that run, and the audit keeps the legs required because the term holds on every `pull_request` run (`withoutReviewEventSkip` in `internal/forge/workflow_guard.go`); an aggregate that skips review events covers only needs that skip them too (`coversNeed`). A held review-event run is released like a held `pull_request` run (below).
+
 `internal/ghworkflow/reviewhold.go` owns the shared GraphQL thread query, Bash counter and
 `ReviewHoldBots` pattern: CodeRabbit, Codacy Static Code Analysis and sourcery-ai, matched without
 case sensitivity through check names/app slugs and status contexts/creator logins. The counter
@@ -102,9 +104,12 @@ like schedule and workflow dispatch, run only from the workflow file on the defa
 that adds or changes the release workflow is released by hand (`gh run rerun --failed`) until it lands.
 The job condition restricts runs on `check_run` and `status` events to review bots declared in
 `ReviewHoldBots`, ignoring unrelated checks and pending statuses. For each open PR within the same page
-bound, it inspects the newest `portability.yml` PR run on that head and its current attempt's failed-job
+bound, it inspects the newest completed `portability.yml` run of each of two events on that head, `pull_request`
+and `pull_request_review` (one shared scan, `review_release_run`), and the current attempt's failed-job
 annotations. It reruns a completed failed run only when the hold title is present and the shared counter
-now returns zero for both counts. It rechecks the run attempt and PR head immediately before rerunning;
+now returns zero for both counts. It rechecks the run attempt, the PR head, the open state and that the
+PR is no draft immediately before rerunning. A cancelled run is left alone: since review events have a
+concurrency group of their own, none of them cancels a `pull_request` run (issue 2089);
 unrelated failures are left alone. Rerunning the workflow also reruns its other jobs. Each pull request's
 release scan now runs isolated: a read failure fails only that pull request (no rerun for it), prints
 `Review hold release read failed` naming it, the scan continues for the others, and the job exits 1 at the end.
@@ -674,7 +679,11 @@ the same pull request, and a push, scheduled or dispatched run is grouped by its
 to its end, so every main commit gets a verdict. `ci.yml`, `codeql.yml`, `console.yml` and
 `security.yml` follow the same rule. The group reads the pull request number from
 `github.event.pull_request.number`, which review payloads carry too. Of these workflows, only
-`portability.yml` declares a `pull_request_review` trigger: a review submitted or dismissed
-starts a portability run in that pull request's group and replaces the older run, where the
-earlier `github.event.number` key gave each review run a group of its own (52 queued runs on
-2026-11-15).
+`portability.yml` declares a `pull_request_review` trigger. A review submitted or dismissed
+starts a portability run in a group of its own for that pull request, the number with a
+`-review` suffix: it replaces an older review-event run of the same pull request and never the
+`pull_request` run. The earlier `github.event.number` key gave each review run a group of its
+own run id (52 queued runs on 2026-11-15); the shared group that replaced it let a review cancel
+the `pull_request` run, which left the pull request BLOCKED with every check green until
+somebody reran that run by hand (issue 2089, PR 2105 on 2026-12-14). A review-event run runs
+the `Review gate` job only (see Review hold before heavy work).

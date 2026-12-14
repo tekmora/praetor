@@ -38,13 +38,14 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # Pull request runs replace an older run of the same pull request; a push or scheduled run
-  # gets its own group and is never cancelled, so every main commit gets its verdict (#1566:
-  # a run per merge cancelled the 60 to 100 minute Windows job of the commit before).
-  # pull_request_review events cancel a held run so the fresh review state is evaluated.
+  # A pull_request run replaces the older one of its pull request. A review event has a -review
+  # group per pull request, so it never cancels the pull_request run branch protection reads
+  # (issue 2089). Push, merge-group and dispatch runs get a run-id group and are never cancelled
+  # (#1566: a run per merge cancelled the 60 to 100 minute Windows job of the commit before).
   group: >-
     ${{ github.workflow }}-${{ github.event.pull_request.number ||
-    github.run_id }}
+    github.run_id }}${{ github.event_name == 'pull_request_review' &&
+    '-review' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_review' }}
 
 permissions:
@@ -68,7 +69,7 @@ jobs:
   # signed-off branch whose own pull request runs the three legs, and a rebase of every open
   # Renovate branch would otherwise fill every runner. A person's branch named renovate/... runs it.
   # HISS-21 forbids a silent skip, so the job below, whose condition is the exact negation of the
-  # matrix's, states the reason on one Linux runner instead of leaving three legs quietly absent.
+  # review gate's, states the reason on one Linux runner instead of leaving three legs quietly absent.
   skipped:
     name: Platform Neutrality skipped (fork without PRAETOR_FORK_PORTABILITY=enabled, or a Renovate pull request)
     if: "!(!(startsWith(github.head_ref, 'renovate/') && github.event.pull_request.user.login == 'renovate[bot]') && (github.repository == (vars.PRAETOR_CANONICAL_REPOSITORY || 'tekmora/praetor') || vars.PRAETOR_FORK_PORTABILITY == 'enabled'))"
@@ -107,12 +108,9 @@ jobs:
           echo "::notice title=Platform Neutrality skipped::${reason}"
           echo "${reason}" >> "${GITHUB_STEP_SUMMARY}"
 
-  # The review gate runs the review hold on a single cheap ubuntu runner instead of inside
-  # each matrix leg. macOS runners are billed at 10x and Windows at 2x; a 10-minute review
-  # hold poll on every leg wastes up to 150 billed minutes per held push. With the gate, the
-  # heavy legs see the gate's result in under a second and fail immediately when held, so the
-  # expensive runner is allocated for seconds, not minutes. The release workflow
-  # (review-hold-release.yml) re-runs the whole workflow once the review clears.
+  # The review gate runs the review hold once on a cheap ubuntu runner instead of inside each
+  # leg (macOS bills 10x, Windows 2x): held legs fail within a second. A review event runs this
+  # job only; review-hold-release.yml reruns a held run of either event once review clears.
   review-gate:
     name: Review gate
     if: "!(startsWith(github.head_ref, 'renovate/') && github.event.pull_request.user.login == 'renovate[bot]') && (github.repository == (vars.PRAETOR_CANONICAL_REPOSITORY || 'tekmora/praetor') || vars.PRAETOR_FORK_PORTABILITY == 'enabled')"
@@ -270,8 +268,9 @@ jobs:
     # leading Renovate term keeps them required (renovateBranchSkip in
     # internal/forge/workflow_guard.go), and on a Renovate pull request no leg reports at all.
     # !cancelled() lets the job run when review-gate fails so it can produce the held
-    # annotation on the required status context instead of silently skipping.
-    if: "!(startsWith(github.head_ref, 'renovate/') && github.event.pull_request.user.login == 'renovate[bot]') && !cancelled() && (github.repository == (vars.PRAETOR_CANONICAL_REPOSITORY || 'tekmora/praetor') || vars.PRAETOR_FORK_PORTABILITY == 'enabled')"
+    # annotation on the required status context instead of silently skipping. The review-event
+    # term skips review events and keeps the leg required (forge withoutReviewEventSkip).
+    if: "!(startsWith(github.head_ref, 'renovate/') && github.event.pull_request.user.login == 'renovate[bot]') && !cancelled() && github.event_name != 'pull_request_review' && (github.repository == (vars.PRAETOR_CANONICAL_REPOSITORY || 'tekmora/praetor') || vars.PRAETOR_FORK_PORTABILITY == 'enabled')"
     runs-on: ${{ matrix.os }}
     # windows-2025 needed 55 to 80 minutes for the whole job in October 2026 (go test 41 to 63,
     # the harness self-tests 12 to 13), against 12 on Linux and 19 on macOS; a slow runner took
@@ -814,7 +813,7 @@ jobs:
     # !cancelled() first: the shard is internal (the aggregate is the required context), so the
     # leading cancel guard keeps it out of the guard analysis chain (reportsOnEveryPullRequest).
     # It runs after review-gate failure to produce the held annotation on the shard status.
-    if: "!cancelled() && !(startsWith(github.head_ref, 'renovate/') && github.event.pull_request.user.login == 'renovate[bot]') && (github.repository == (vars.PRAETOR_CANONICAL_REPOSITORY || 'tekmora/praetor') || vars.PRAETOR_FORK_PORTABILITY == 'enabled')"
+    if: "!cancelled() && github.event_name != 'pull_request_review' && !(startsWith(github.head_ref, 'renovate/') && github.event.pull_request.user.login == 'renovate[bot]') && (github.repository == (vars.PRAETOR_CANONICAL_REPOSITORY || 'tekmora/praetor') || vars.PRAETOR_FORK_PORTABILITY == 'enabled')"
     runs-on: windows-2025
     timeout-minutes: 180
     strategy:
@@ -1172,14 +1171,14 @@ jobs:
   # (windows-shard needs review-gate), so the aggregate waits for it without a direct need.
   # Keeping review-gate out of needs lets provenAggregateNeeds cover the shard matrix without
   # also covering review-gate, which stays a separate required context.
-  # The Renovate skip and repository guard match windows-shard's guards (after its leading
-  # !cancelled()), so coversNeed accepts the coverage. Shards are skipped only where the
-  # aggregate's own guard is false, so failing on failure, cancelled or skipped is stricter
-  # and never fires on a normal run.
+  # The Renovate skip, review-event term and repository guard match windows-shard's guards
+  # (after its leading !cancelled()), so coversNeed accepts the coverage. Shards are skipped
+  # only where the aggregate's own guard is false, so failing on failure, cancelled or skipped
+  # is stricter and never fires on a normal run.
   windows:
     name: Platform Neutrality (Windows)
     needs: windows-shard
-    if: "!(startsWith(github.head_ref, 'renovate/') && github.event.pull_request.user.login == 'renovate[bot]') && (github.repository == (vars.PRAETOR_CANONICAL_REPOSITORY || 'tekmora/praetor') || vars.PRAETOR_FORK_PORTABILITY == 'enabled') && always()"
+    if: "!(startsWith(github.head_ref, 'renovate/') && github.event.pull_request.user.login == 'renovate[bot]') && github.event_name != 'pull_request_review' && (github.repository == (vars.PRAETOR_CANONICAL_REPOSITORY || 'tekmora/praetor') || vars.PRAETOR_FORK_PORTABILITY == 'enabled') && always()"
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:

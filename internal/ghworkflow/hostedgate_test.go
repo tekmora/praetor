@@ -192,19 +192,214 @@ func checkEngineWorkflowConcurrency(t *testing.T, workflows fs.FS, name string) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	if problem := engineConcurrencyProblem(&spec); problem != "" {
+		t.Error(problem)
+	}
+}
+
+// reviewEventConcurrencyGroup is the group of an engine workflow that also triggers on
+// pull_request_review: the hosted gate group with a -review suffix on review events, so a review
+// run replaces only an older review run of the same pull request and never the pull_request run
+// branch protection reads (issue 2089).
+const reviewEventConcurrencyGroup = HostedGateConcurrencyGroup +
+	"${{ github.event_name == 'pull_request_review' && '-review' || '' }}"
+
+// reviewEventConcurrencyCancel cancels an older run of the group on both pull request events.
+const reviewEventConcurrencyCancel = "${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_review' }}"
+
+// engineConcurrencyProblem returns how spec departs from the engine's pull request concurrency
+// policy, or "": a pull_request workflow carries the hosted gate group and cancel rule, and one
+// that also triggers on pull_request_review the separated review group.
+func engineConcurrencyProblem(spec *Spec) string {
 	if util.YAMLMappingValue(&spec.On, "pull_request") == nil {
-		return
+		return ""
 	}
-	if got := scalarValue(&spec.Concurrency, "group"); got != HostedGateConcurrencyGroup {
-		t.Errorf("group = %q, want %q", got, HostedGateConcurrencyGroup)
-	}
-	want := HostedGateConcurrencyCancel
+	group, cancel := HostedGateConcurrencyGroup, HostedGateConcurrencyCancel
 	if util.YAMLMappingValue(&spec.On, "pull_request_review") != nil {
-		want = "${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_review' }}"
+		group, cancel = reviewEventConcurrencyGroup, reviewEventConcurrencyCancel
 	}
-	if got := scalarValue(&spec.Concurrency, "cancel-in-progress"); got != want {
-		t.Errorf("cancel-in-progress = %q, want %q", got, want)
+	if got := scalarValue(&spec.Concurrency, "group"); got != group {
+		return fmt.Sprintf("group = %q, want %q", got, group)
 	}
+	if got := scalarValue(&spec.Concurrency, "cancel-in-progress"); got != cancel {
+		return fmt.Sprintf("cancel-in-progress = %q, want %q", got, cancel)
+	}
+	return ""
+}
+
+// Positive: a workflow with a review trigger passes with the separated group, one without it
+// with the hosted gate group. Negative: the former shared group under a review trigger, and the
+// separated group without one, are refused. Boundary: a workflow without pull_request needs none.
+func TestEngineConcurrencyReviewGroup(t *testing.T) {
+	const pullRequest = "on:\n  pull_request:\n"
+	const review = pullRequest + "  pull_request_review:\n    types: [submitted, dismissed]\n"
+	cases := []struct {
+		name, on, group, cancel string
+		ok                      bool
+	}{
+		{"review trigger, separated group", review, reviewEventConcurrencyGroup, reviewEventConcurrencyCancel, true},
+		{"review trigger, shared group", review, HostedGateConcurrencyGroup, reviewEventConcurrencyCancel, false},
+		{"pull_request only, hosted group", pullRequest, HostedGateConcurrencyGroup, HostedGateConcurrencyCancel, true},
+		{"pull_request only, separated group", pullRequest, reviewEventConcurrencyGroup, HostedGateConcurrencyCancel, false},
+		{"no pull_request trigger", "on: [push]\n", "", "", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := tc.on
+			if tc.group != "" {
+				doc += "concurrency:\n  group: \"" + tc.group + "\"\n  cancel-in-progress: \"" + tc.cancel + "\"\n"
+			}
+			spec, err := Parse([]byte(doc + gateJob + gateStep))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if problem := engineConcurrencyProblem(&spec); (problem == "") != tc.ok {
+				t.Errorf("problem = %q, want ok=%t", problem, tc.ok)
+			}
+		})
+	}
+}
+
+// TestPortabilityReviewEventGroups resolves the committed portability.yml group for webhook
+// payloads. Positive: two reviews of one pull request share a group. Negative: a pull_request run
+// and a review of one pull request, and two pull requests, get different groups. Boundary: push,
+// merge_group and dispatch runs get a run-id group each.
+func TestPortabilityReviewEventGroups(t *testing.T) {
+	spec := loadPortabilityWorkflow(t)
+	group := scalarValue(&spec.Concurrency, "group")
+	cases := []struct{ name, event, payload, runID, want string }{
+		{"pull_request 42", "pull_request", `{"number":42,"pull_request":{"number":42}}`, "1001", "PN-42"},
+		{"review 42", "pull_request_review", `{"action":"submitted","pull_request":{"number":42}}`, "1002", "PN-42-review"},
+		{"second review 42", "pull_request_review", `{"action":"dismissed","pull_request":{"number":42}}`, "1003", "PN-42-review"},
+		{"review 43", "pull_request_review", `{"action":"submitted","pull_request":{"number":43}}`, "1004", "PN-43-review"},
+		{"pull_request 43", "pull_request", `{"number":43,"pull_request":{"number":43}}`, "1005", "PN-43"},
+		{"push", "push", `{"ref":"refs/heads/main"}`, "1006", "PN-1006"},
+		{"merge_group", "merge_group", `{"merge_group":{"head_ref":"refs/heads/gh-readonly-queue/main/pr-42"}}`, "1007", "PN-1007"},
+		{"workflow_dispatch", "workflow_dispatch", `{"inputs":{}}`, "1008", "PN-1008"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := eventConcurrencyGroup(t, group, tc.event, tc.payload, tc.runID, "PN"); got != tc.want {
+				t.Errorf("group = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// eventConcurrencyGroup evaluates a group whose pull request key may be followed by one event
+// suffix expression for a run of event: the event name compared with ==, then && with a quoted
+// suffix, then || with the empty string. Any other suffix shape fails the test instead of passing
+// silently.
+func eventConcurrencyGroup(t *testing.T, group, event, payload, runID, workflow string) string {
+	t.Helper()
+	base, suffix, split := strings.Cut(group, "}}${{")
+	if !split {
+		return concurrencyPayloadGroup(t, group, payload, runID, workflow)
+	}
+	key := concurrencyPayloadGroup(t, base+"}}", payload, runID, workflow)
+	body, closed := UnwrapExpression("${{" + suffix)
+	comparison, found := strings.CutPrefix(body, "github.event_name == '")
+	name, rest, named := strings.Cut(comparison, "' && '")
+	value, tail, valued := strings.Cut(rest, "'")
+	if !closed || !found || !named || !valued || tail != " || ''" {
+		t.Fatalf("unsupported group suffix: %q", suffix)
+	}
+	if event == name {
+		return key + value
+	}
+	return key
+}
+
+// Positive: harness, windows-shard and windows run on pull_request, push, merge_group and
+// workflow_dispatch, review-gate on pull_request_review too. Negative: the three heavy jobs do not
+// run on pull_request_review. Boundary: a conjunct reading the event in another shape fails.
+func TestPortabilityJobsOnReviewEvents(t *testing.T) {
+	spec := loadPortabilityWorkflow(t)
+	events := []string{"pull_request", "pull_request_review", "push", "merge_group", "workflow_dispatch"}
+	for _, id := range []string{"harness", "windows-shard", "windows", "review-gate"} {
+		for _, event := range events {
+			want := id == "review-gate" || event != "pull_request_review"
+			if got := jobRunsOnEvent(t, spec.Jobs[id].If, event); got != want {
+				t.Errorf("%s on %s: runs = %t, want %t", id, event, got, want)
+			}
+		}
+	}
+}
+
+// jobRunsOnEvent reports whether a job condition can hold on a run of event: every top-level
+// conjunct that reads github.event_name is one comparison with a quoted event name, and no other
+// conjunct depends on the event. A top-level || or an unreadable event conjunct fails the test.
+func jobRunsOnEvent(t *testing.T, condition, event string) bool {
+	t.Helper()
+	expression, closed := UnwrapExpression(condition)
+	conjuncts := topLevelConjuncts(expression)
+	if !closed || conjuncts == nil {
+		t.Fatalf("unreadable job condition: %q", condition)
+	}
+	runs := true
+	for i := 0; i < len(conjuncts) && i < MaxStepsPerJob; i++ {
+		if strings.Contains(conjuncts[i], "github.event_name") {
+			name, negated := eventComparison(t, conjuncts[i])
+			runs = runs && (event == name) != negated
+		}
+	}
+	return runs
+}
+
+// eventComparison reads github.event_name == '<name>' or != '<name>'; negated is true for !=.
+func eventComparison(t *testing.T, conjunct string) (name string, negated bool) {
+	t.Helper()
+	for _, operator := range []string{" != '", " == '"} {
+		rest, found := strings.CutPrefix(conjunct, "github.event_name"+operator)
+		value, closed := strings.CutSuffix(rest, "'")
+		if found && closed && value != "" && !strings.ContainsAny(value, "' ") {
+			return value, operator == " != '"
+		}
+	}
+	t.Fatalf("unreadable event conjunct: %q", conjunct)
+	return "", false
+}
+
+// maxConditionBytes bounds the bytes topLevelConjuncts reads from one condition (HISS-02).
+const maxConditionBytes = 4096
+
+// topLevelConjuncts splits expression at && outside parentheses and single-quoted strings, or
+// returns nil when it holds a top-level ||, which would bind around the conjunction, or exceeds
+// maxConditionBytes.
+func topLevelConjuncts(expression string) []string {
+	if len(expression) > maxConditionBytes {
+		return nil
+	}
+	parts := []string{}
+	depth, quoted, start := 0, false, 0
+	for i := 0; i < len(expression) && i < maxConditionBytes; i++ {
+		if expression[i] == '\'' {
+			quoted = !quoted
+		}
+		if quoted {
+			continue
+		}
+		depth += parenDepthChange(expression[i])
+		if depth == 0 && strings.HasPrefix(expression[i:], "||") {
+			return nil
+		}
+		if depth == 0 && strings.HasPrefix(expression[i:], "&&") {
+			parts = append(parts, strings.TrimSpace(expression[start:i]))
+			start = i + 2
+		}
+	}
+	return append(parts, strings.TrimSpace(expression[start:]))
+}
+
+// parenDepthChange returns how one byte changes the parenthesis depth: +1, -1 or 0.
+func parenDepthChange(c byte) int {
+	switch c {
+	case '(':
+		return 1
+	case ')':
+		return -1
+	}
+	return 0
 }
 
 // checkoutStep checks out the source with the given with: block, empty for none.

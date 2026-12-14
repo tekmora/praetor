@@ -82,8 +82,10 @@ const renovateBranchSkip = "!(" + renovateHeadBranch + " && " + renovateAuthor +
 // withoutRenovateBranchSkip returns condition with a leading renovateBranchSkip conjunct removed,
 // so the rest is judged as if the job had no such skip. Only the exact two-fact term counts: a
 // looser skip, such as the head branch test alone, stays in place and makes the job conditional.
-// The result is "" for the term alone, the inside of one parenthesised group that encloses the
-// whole rest, or a rest without a top-level disjunction (topLevelDisjunction). Any other shape,
+// A leading !cancelled() and then a leading reviewEventSkip after the term go with it: neither
+// skips a pull_request run. The result is "" for the term alone, the inside of one parenthesised
+// group that encloses the whole rest, or a rest without a top-level disjunction
+// (topLevelDisjunction). Any other shape,
 // such as a rest whose top-level || would bind around the conjunction or whose parentheses do not
 // pair, returns condition unchanged, and its && then makes the job conditional.
 func withoutRenovateBranchSkip(condition string) string {
@@ -96,7 +98,7 @@ func withoutRenovateBranchSkip(condition string) string {
 		return condition
 	}
 	rest = strings.TrimSpace(rest)
-	rest = withoutLeadingCancelGuard(rest)
+	rest = withoutReviewEventSkip(withoutLeadingCancelGuard(rest))
 	if inner, enclosed := enclosedGroup(rest); enclosed {
 		return inner
 	}
@@ -114,6 +116,36 @@ func withoutLeadingCancelGuard(condition string) string {
 		return strings.TrimSpace(rest)
 	}
 	return condition
+}
+
+// reviewEventSkip is the job condition conjunct that skips a job on a pull_request_review run
+// only. It holds on every pull_request, push, merge_group and dispatch run, so a job that carries
+// it still reports on every pull request run, and the review-event run reports the job as skipped
+// beside it. Branch protection keeps reading the pull_request run there: on PR 2105 (2026-12-14)
+// a cancelled pull_request run kept the pull request BLOCKED while every required check of the
+// newer review-event run was green, until the pull_request run was rerun.
+const reviewEventSkip = "github.event_name != 'pull_request_review'"
+
+// withoutReviewEventSkip strips a leading reviewEventSkip conjunct from a condition rest, which
+// is then judged as if the job ran on review events too.
+func withoutReviewEventSkip(condition string) string {
+	rest, found := strings.CutPrefix(strings.TrimSpace(condition), reviewEventSkip+" && ")
+	if found {
+		return strings.TrimSpace(rest)
+	}
+	return condition
+}
+
+// skipsReviewEvents reports whether a job condition carries reviewEventSkip where
+// withoutRenovateBranchSkip and coversNeed strip it: after an optional leading Renovate skip and
+// an optional leading !cancelled().
+func skipsReviewEvents(condition string) bool {
+	rest := strings.TrimSpace(condition)
+	if after, found := strings.CutPrefix(rest, renovateBranchSkip+" && "); found {
+		rest = after
+	}
+	rest = withoutLeadingCancelGuard(rest)
+	return withoutReviewEventSkip(rest) != rest
 }
 
 // topLevelDisjunction reports whether expression holds a || outside parenthesised groups and

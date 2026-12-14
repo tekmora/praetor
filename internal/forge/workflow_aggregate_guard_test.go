@@ -58,6 +58,11 @@ func TestRequiredStatusContexts_Positive_GuardedAggregateCoversMatchingNeed(t *t
 			renovateBranchSkip + " && " + repositoryGuard("acme/engine"),
 			renovateBranchSkip + " && (" + repositoryGuard("acme/engine") + ") && always()",
 		},
+		{
+			"review-event skip on aggregate and need",
+			"!cancelled() && " + reviewEventSkip + " && " + renovateBranchSkip + " && (" + guard + ")",
+			renovateBranchSkip + " && " + reviewEventSkip + " && (" + guard + ") && always()",
+		},
 	}
 	for i := 0; i < len(cases); i++ {
 		tc := cases[i]
@@ -94,6 +99,7 @@ func TestRequiredStatusContexts_Negative_GuardedAggregateRefusesMismatchedNeedOr
 		{"need without guard", renovateBranchSkip, gateIf, bothShardsAndGate},
 		{"unconditional need", "", "(" + guard + ") && always()", bothShardsAndGate},
 		{"need missing renovate skip", guard, gateIf, bothShardsAndGate},
+		{"need runs on review events", renovateBranchSkip + " && (" + guard + ")", renovateBranchSkip + " && " + reviewEventSkip + " && (" + guard + ") && always()", bothShardsAndGate},
 		{"need with narrower guard", renovateBranchSkip + " && " + repositoryGuard("acme/engine"), gateIf, bothShardsAndGate},
 		{
 			"need with another repo guard",

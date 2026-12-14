@@ -42,10 +42,12 @@ func aggregateCoveredJobs(spec *workflowSpec, ids []string) map[string]bool {
 	return covered
 }
 
-// aggregateGuard is the leading Renovate skip and repository guard an aggregate's condition
-// carries before always(), so coversNeed requires any covered need to carry the same guards.
+// aggregateGuard is the leading Renovate skip, review-event skip and repository guard an
+// aggregate's condition carries before always(), so coversNeed requires any covered need to carry
+// the same guards.
 type aggregateGuard struct {
 	renovate   bool
+	review     bool
 	repository string
 }
 
@@ -82,9 +84,13 @@ func provenAggregateNeeds(spec *workflowSpec, job *workflowJob) []string {
 // and so does not run there either. A need that still runs there stays required, or a failure of
 // it would merge. A leading !cancelled() on the need's condition is transparent to the guard
 // comparison: it lets the need run on every non-cancelled run, which the aggregate's always()
-// already covers.
+// already covers. An aggregate that skips review events (reviewEventSkip) is skipped on every
+// pull_request_review run, so it covers only a need that skips them too.
 func coversNeed(spec *workflowSpec, steps []gateStep, needs []string, need string, guard aggregateGuard) bool {
-	needIf := withoutLeadingCancelGuard(spec.Jobs[need].If)
+	if guard.review && !skipsReviewEvents(spec.Jobs[need].If) {
+		return false
+	}
+	needIf := withoutReviewEventSkip(withoutLeadingCancelGuard(spec.Jobs[need].If))
 	if guard.renovate && !carriesRenovateBranchSkip(needIf) {
 		return false
 	}
@@ -121,6 +127,7 @@ func aggregateShape(spec *workflowSpec, job *workflowJob) (steps []gateStep, gua
 func aggregateCondition(condition string) (guard aggregateGuard, always bool) {
 	rest := withoutRenovateBranchSkip(condition)
 	guard.renovate = rest != strings.TrimSpace(condition)
+	guard.review = guard.renovate && skipsReviewEvents(condition)
 	if inner := withoutTrailingAlways(rest); inner != rest &&
 		strings.Contains(inner, "github.repository == (vars."+canonicalRepositoryVariable+" || '") &&
 		!strings.Contains(inner, "&&") && !strings.Contains(inner, "!(") {
