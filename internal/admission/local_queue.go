@@ -156,7 +156,7 @@ func reserveInTurn(ctx context.Context, roots []*os.Root, limit int, ticket *loc
 	if ahead >= limit-count {
 		return count, ahead, nil, nil
 	}
-	_, release, err := createExecutorLease(ctx, localExecutor, roots[0])
+	_, release, err := createExecutorLease(ctx, localExecutor, roots[0], currentSessionKey())
 	if err != nil {
 		return 0, ahead, nil, err
 	}

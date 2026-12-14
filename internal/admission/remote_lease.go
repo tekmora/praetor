@@ -13,8 +13,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -68,7 +70,16 @@ func reserveCappedLease(ctx context.Context, name string, roots []*os.Root, limi
 	if err != nil || count >= limit {
 		return count, nil, err
 	}
-	_, release, err := createExecutorLease(ctx, name, roots[0])
+	sessionKey := ""
+	if name == localExecutor {
+		sessionKey = currentSessionKey()
+	}
+	return reserveCountedLease(ctx, name, roots[0], count, sessionKey)
+}
+
+// reserveCountedLease publishes a lease after the caller has checked its count under the root locks.
+func reserveCountedLease(ctx context.Context, name string, root *os.Root, count int, sessionKey string) (int, func() error, error) {
+	_, release, err := createExecutorLease(ctx, name, root, sessionKey)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -95,7 +106,7 @@ func admitUncappedLease(ctx context.Context, name string) (concurrent int, relea
 	if len(roots) == 0 {
 		return 0, nil, fmt.Errorf("executor %s: no lease directory", name)
 	}
-	ownName, release, err := createExecutorLease(ctx, name, roots[0])
+	ownName, release, err := createExecutorLease(ctx, name, roots[0], "")
 	if err != nil {
 		return 0, nil, err
 	}
@@ -210,7 +221,7 @@ func ensurePrivateRuntimeDir(dir string, uid int) error {
 }
 
 // createExecutorLease generates and locks a unique lease file, returning its name and a release function.
-func createExecutorLease(ctx context.Context, name string, root *os.Root) (string, func() error, error) {
+func createExecutorLease(ctx context.Context, name string, root *os.Root, sessionKey string) (string, func() error, error) {
 	var token [8]byte
 	if _, err := rand.Read(token[:]); err != nil {
 		return "", nil, fmt.Errorf("executor %s: lease token: %w", name, err)
@@ -225,9 +236,12 @@ func createExecutorLease(ctx context.Context, name string, root *os.Root) (strin
 		return "", nil, fmt.Errorf("executor %s: lease %s already held", name, ownName)
 	}
 	ownPath := filepath.Join(root.Name(), ownName)
-	if err := publishExecutorLease(ctx, name, root, tmpName, ownName); err != nil {
-		return "", nil, errors.Join(fmt.Errorf("executor %s: lease directory: %w", name, err), root.Remove(tmpName), unlock())
+	if err := publishExecutorLease(ctx, name, root, tmpName, ownName, sessionKey); err != nil {
+		return "", nil, errors.Join(fmt.Errorf("executor %s: lease directory: %w", name, err), root.Remove(tmpName),
+			removeIfPresent(root, sessionSidecar(ownName)), unlock())
 	}
+	// The release outlives root, which its caller closes, so it removes by path like the lease itself.
+	sidecarPath := filepath.Join(root.Name(), sessionSidecar(ownName))
 	var once sync.Once
 	var releaseErr error
 	release := func() error {
@@ -236,16 +250,28 @@ func createExecutorLease(ctx context.Context, name string, root *os.Root) (strin
 			if errors.Is(removeErr, os.ErrNotExist) {
 				removeErr = nil
 			}
-			releaseErr = errors.Join(removeErr, unlock())
+			sidecarErr := os.Remove(sidecarPath)
+			if errors.Is(sidecarErr, os.ErrNotExist) {
+				sidecarErr = nil
+			}
+			releaseErr = errors.Join(removeErr, sidecarErr, unlock())
 		})
 		return releaseErr
 	}
 	return ownName, release, nil
 }
 
-// publishExecutorLease records the local holder's Linux process start tick under its
-// exclusive lock before renaming the file into view. Remote leases need only the flock.
-func publishExecutorLease(ctx context.Context, name string, root *os.Root, tmpName, ownName string) error {
+// removeIfPresent removes name from root; a name already gone is no error.
+func removeIfPresent(root *os.Root, name string) error {
+	if err := root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// publishExecutorLease records the local holder's Linux process start tick under its exclusive lock, and the
+// optional session key in the lease's sidecar, before renaming the lease into view. Remote leases need only the flock.
+func publishExecutorLease(ctx context.Context, name string, root *os.Root, tmpName, ownName, sessionKey string) error {
 	if name == localExecutor {
 		identity, err := localProcessIdentity(ctx, os.Getpid())
 		if err != nil {
@@ -253,6 +279,11 @@ func publishExecutorLease(ctx context.Context, name string, root *os.Root, tmpNa
 		}
 		if err := root.WriteFile(tmpName, []byte(identity), 0o600); err != nil {
 			return err
+		}
+		if sessionKey != "" {
+			if err := root.WriteFile(sessionSidecar(ownName), []byte(sessionKey), 0o600); err != nil {
+				return err
+			}
 		}
 	}
 	return root.Rename(tmpName, ownName)
@@ -263,21 +294,85 @@ const maxExecutorLeaseDirEntries = 1024
 // countExecutorLeases tallies the active advisory file locks currently held for the specified
 // executor, refusing admission when lock files exceed maxExecutorLeaseFiles.
 func countExecutorLeases(ctx context.Context, name, ownName string, root *os.Root) (int, error) {
+	return scanExecutorLeases(ctx, name, ownName, root, nil)
+}
+
+// scanExecutorLeases counts live peer leases in root and records local session keys when sessions is non-nil.
+func scanExecutorLeases(ctx context.Context, name, ownName string, root *os.Root, sessions map[string]bool) (int, error) {
 	peers, err := peerExecutorLeaseNames(ctx, name, ownName, root)
 	if err != nil {
 		return 0, err
 	}
+	readKey := sessions != nil && name == localExecutor
 	concurrent := 0
 	for i := 0; i < len(peers) && i < maxExecutorLeaseFiles; i++ {
-		held, err := probeExecutorLease(ctx, name, root, peers[i])
+		held, key, err := inspectPeerLease(ctx, name, root, peers[i], readKey)
 		if err != nil {
 			return 0, err
 		}
-		if held {
-			concurrent++
+		if !held {
+			continue
+		}
+		concurrent++
+		if key != "" {
+			sessions[key] = true
 		}
 	}
 	return concurrent, nil
+}
+
+const maxOversizedLeaseWarnings = 256
+
+// oversizedLeaseWarnings deduplicates warnings for oversized held lease payloads and sidecars.
+type oversizedLeaseWarnings struct {
+	mu   sync.Mutex
+	seen map[string]struct{}
+	ring [maxOversizedLeaseWarnings]string
+	next int
+}
+
+var reportedOversizedLeases = oversizedLeaseWarnings{seen: make(map[string]struct{})}
+
+// warnOnce logs an oversized held lease payload or sidecar at most once per active path within a 256-entry ring.
+func (w *oversizedLeaseWarnings) warnOnce(path string, err error) {
+	w.mu.Lock()
+	_, dup := w.seen[path]
+	if !dup {
+		if evicted := w.ring[w.next]; evicted != "" {
+			delete(w.seen, evicted)
+		}
+		w.ring[w.next] = path
+		w.next = (w.next + 1) % maxOversizedLeaseWarnings
+		w.seen[path] = struct{}{}
+	}
+	w.mu.Unlock()
+	if !dup {
+		slog.Warn("local admission: oversized held lease counted without session key", "path", path, "error", err)
+	}
+}
+
+// inspectPeerLease probes one peer lock file and optionally reads its local session key from the lease's sidecar.
+// The flock alone decides that the slot is taken: an oversized lease payload or a missing, oversized, malformed
+// or unreadable sidecar makes the holder unkeyed and never fails the scan (Sourcery and CodeRabbit on PR 2105).
+// Oversized held lease payloads and sidecars are reported once; only context cancellation propagates.
+func inspectPeerLease(ctx context.Context, name string, root *os.Root, entryName string, readKey bool) (bool, string, error) {
+	held, err := probeExecutorLease(ctx, name, root, entryName)
+	if err != nil || !held || !readKey {
+		return held, "", err
+	}
+	if _, leaseErr := util.ReadLimitedIn(root, entryName, maxLocalLeaseBytes); errors.Is(leaseErr, util.ErrFileTooLarge) {
+		reportedOversizedLeases.warnOnce(filepath.Join(root.Name(), entryName), leaseErr)
+		return true, "", ctx.Err()
+	}
+	recorded, err := util.ReadLimitedIn(root, sessionSidecar(entryName), sessionKeyHexLen+1)
+	if errors.Is(err, util.ErrFileTooLarge) {
+		reportedOversizedLeases.warnOnce(filepath.Join(root.Name(), sessionSidecar(entryName)), err)
+		return true, "", ctx.Err()
+	}
+	if err != nil {
+		return true, "", ctx.Err()
+	}
+	return true, parseSessionSidecar(recorded), ctx.Err()
 }
 
 // peerExecutorLeaseNames lists peer .lock filenames in root and refuses when total .lock files exceed maxExecutorLeaseFiles.
@@ -307,13 +402,81 @@ func peerExecutorLeaseNames(ctx context.Context, name, ownName string, root *os.
 	return peers, nil
 }
 
+// reapOrphanSidecars removes local session sidecars whose lease is gone: a released binary that reaps a stale lease
+// leaves its sidecar behind (CodeRabbit on PR 2105: orphans fill the directory cap). The caller holds the directory
+// lock, under which every lease and its sidecar is published; each owner is checked by name, so a capped listing never
+// removes a sidecar whose owner it did not list. Waiting tickets carry their session in their name and have no sidecar.
+func reapOrphanSidecars(root *os.Root, entries []os.DirEntry) ([]os.DirEntry, error) {
+	kept := entries[:0]
+	for i := 0; i < len(entries) && i <= maxExecutorLeaseDirEntries; i++ {
+		name := entries[i].Name()
+		orphan, err := orphanSidecar(root, name)
+		if err != nil {
+			return nil, err
+		}
+		if !orphan {
+			kept = append(kept, entries[i])
+			continue
+		}
+		if err := removeIfPresent(root, name); err != nil {
+			return nil, err
+		}
+	}
+	return kept, nil
+}
+
+// orphanSidecar reports whether name is a session sidecar whose lease (.lock) is absent.
+func orphanSidecar(root *os.Root, name string) (bool, error) {
+	if !strings.HasSuffix(name, sessionSidecarSuffix) {
+		return false, nil
+	}
+	_, err := root.Lstat(strings.TrimSuffix(name, sessionSidecarSuffix) + ".lock")
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	return false, err
+}
+
 // executorLeaseCapError names the executor whose lease root holds more entries than its cap.
 func executorLeaseCapError(name string) error {
 	return fmt.Errorf("executor %s: %w (%d)", name, ErrExecutorLeaseCap, maxExecutorLeaseFiles)
 }
 
-// scanExecutorLeaseEntries reads a bounded sample, with one extra entry to detect overflow.
+// scanExecutorLeaseEntries reads a bounded sample, with one extra entry to detect overflow. A local scan reaps orphan
+// session sidecars; every caller of a local scan holds the directory lock, so reaping cannot race a lease being
+// published. A full page (one entry past the cap) may hide entries the read did not return, so reaping its orphans must
+// not make it look complete: after a reap of a full page the directory is read again, at most maxLeaseEntryReads times,
+// and a page still full is returned whole, so the caller refuses on the cap (CodeRabbit on PR 2105).
 func scanExecutorLeaseEntries(ctx context.Context, name string, root *os.Root) ([]os.DirEntry, error) {
+	entries, err := readExecutorLeaseEntries(ctx, name, root)
+	if err != nil || name != localExecutor {
+		return entries, err
+	}
+	for read := 1; read <= maxLeaseEntryReads; read++ {
+		full := len(entries) > maxExecutorLeaseDirEntries
+		listed := len(entries)
+		kept, err := reapOrphanSidecars(root, slices.Clone(entries))
+		if err != nil {
+			return nil, fmt.Errorf("executor %s: remove orphan session sidecar: %w", name, err)
+		}
+		if !full {
+			return kept, nil
+		}
+		if len(kept) == listed || read == maxLeaseEntryReads {
+			return entries, nil
+		}
+		if entries, err = readExecutorLeaseEntries(ctx, name, root); err != nil {
+			return nil, err
+		}
+	}
+	return entries, nil
+}
+
+// maxLeaseEntryReads bounds the reads of one local scan whose full pages shrink as orphans are reaped (HISS-02).
+const maxLeaseEntryReads = 3
+
+// readExecutorLeaseEntries reads one page of at most one entry past the cap.
+func readExecutorLeaseEntries(ctx context.Context, name string, root *os.Root) ([]os.DirEntry, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("executor %s: lease directory: %w", name, err)
 	}
@@ -350,7 +513,7 @@ func probeExecutorLease(ctx context.Context, name string, root *os.Root, entryNa
 	if errors.Is(removeErr, os.ErrNotExist) {
 		removeErr = nil
 	}
-	if err := errors.Join(removeErr, unlock()); err != nil {
+	if err := errors.Join(removeErr, removeIfPresent(root, sessionSidecar(entryName)), unlock()); err != nil {
 		return false, fmt.Errorf("executor %s: remove stale lease %s: %w", name, entryName, err)
 	}
 	return false, nil
