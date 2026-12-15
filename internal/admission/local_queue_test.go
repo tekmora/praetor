@@ -351,8 +351,8 @@ func tickets(t *testing.T, dir string) []string {
 	return names
 }
 
-// Positive and negative: WaitLocal behind an older waiter is refused at its deadline naming the earlier waiter, and
-// once that waiter left the line it is admitted; it leaves no ticket of its own behind either way.
+// TestWaitLocal_WaitsInLine checks that WaitLocal names the older waiter on timeout, succeeds once that
+// waiter leaves, and removes its ticket on either outcome.
 func TestWaitLocal_WaitsInLine(t *testing.T) {
 	ctx, _, _ := localRootsFixture(t, true)
 	older := queueWaiters(t, ctx, 1)[0]
@@ -372,9 +372,7 @@ func TestWaitLocal_WaitsInLine(t *testing.T) {
 	if err != nil || release == nil {
 		t.Fatalf("WaitLocal first in line: release %v, err %v", release != nil, err)
 	}
-	if err := release(); err != nil {
-		t.Fatal(err)
-	}
+	cleanupLease(t, release)
 	if left := tickets(t, older.dir); len(left) != 0 {
 		t.Fatalf("tickets after an admitted wait: %v", left)
 	}

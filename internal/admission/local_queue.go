@@ -145,8 +145,8 @@ func admitLocalInTurn(ctx context.Context, limit int, ticket *localTicket) (stat
 	return status, release, resultErr
 }
 
-// localTurnChoice records which lease suffix ("" when none) a queued ticket wins, how many waiters go before it, and
-// how many queued short steps hold a long step back.
+// localTurnChoice records the winning lease suffix ("" when none), earlier waiters in the same class,
+// and queued short steps that take priority over a long step.
 type localTurnChoice struct {
 	leaseSuffix string
 	ahead       int
@@ -177,9 +177,9 @@ func queuePosition(queue []string, target string) int {
 // occupancy (long plus short leases) never exceeds limit; queued short steps take the free slots first, oldest first;
 // long steps share what the queued short steps leave, oldest first, and while any short step is queued long steps
 // hold at most limit-1 slots, so the next freed slot goes to a short step.
-func chooseLocalSlotTurn(waiting []string, ticket *localTicket, limit, longBusy, shortBusy int) localTurnChoice {
+func chooseLocalSlotTurn(waiting []string, ticket *localTicket, limit, busy int) localTurnChoice {
 	shortQueue, longQueue := splitWaiting(waiting)
-	free := max(0, limit-longBusy-shortBusy)
+	free := max(0, limit-busy)
 	if ticket.short {
 		pos := queuePosition(shortQueue, ticket.name())
 		return pickLocalTurn(pos < free, shortLeaseSuffix, pos, 0)
@@ -188,7 +188,7 @@ func chooseLocalSlotTurn(waiting []string, ticket *localTicket, limit, longBusy,
 	// any short step waits.
 	pos := queuePosition(longQueue, ticket.name())
 	room := free - len(shortQueue)
-	return pickLocalTurn(pos < room, ordinaryLeaseSuffix, len(shortQueue)+pos, len(shortQueue))
+	return pickLocalTurn(pos < room, ordinaryLeaseSuffix, pos, len(shortQueue))
 }
 
 // pickLocalTurn builds the choice: the lease suffix only when the ticket wins a slot.
@@ -199,7 +199,7 @@ func pickLocalTurn(wins bool, suffix string, ahead, heldShort int) localTurnChoi
 	return localTurnChoice{leaseSuffix: suffix, ahead: ahead, heldShort: heldShort}
 }
 
-// reserveInTurn reclaims stale tickets before counting every lease and the short-step leases across all roots.
+// reserveInTurn reclaims stale tickets and counts all live leases across the locked roots.
 func reserveInTurn(ctx context.Context, roots []*os.Root, limit int, ticket *localTicket) (localSlotStatus, func() error, error) {
 	if len(roots) == 0 {
 		return localSlotStatus{}, nil, fmt.Errorf("executor %s: no lease directory", localExecutor)
@@ -212,11 +212,7 @@ func reserveInTurn(ctx context.Context, roots []*os.Root, limit int, ticket *loc
 	if err != nil {
 		return localSlotStatus{}, nil, err
 	}
-	shortBusy, err := countLeaseRootsWithSuffix(ctx, localExecutor, "", shortLeaseSuffix, roots, nil)
-	if err != nil {
-		return localSlotStatus{}, nil, err
-	}
-	choice := chooseLocalSlotTurn(waiting, ticket, limit, busy-shortBusy, shortBusy)
+	choice := chooseLocalSlotTurn(waiting, ticket, limit, busy)
 	status := localSlotStatus{busy: busy, ahead: choice.ahead, heldShort: choice.heldShort, short: ticket.short}
 	if choice.leaseSuffix == "" {
 		return status, nil, nil

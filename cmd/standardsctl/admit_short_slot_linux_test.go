@@ -18,12 +18,6 @@ import (
 	"github.com/cordanaLLM/praetor/internal/hiss"
 )
 
-// localStepArgs builds local admit CLI arguments with an explicit step timeout and poll interval.
-func localStepArgs(wait, poll, timeout string, argv ...string) []string {
-	return append([]string{"--local", "--min-available-gib=0", "--min-swap-free-gib=0", "--max-load=0",
-		"--poll=" + poll, "--wait=" + wait, "--timeout=" + timeout, "--"}, argv...)
-}
-
 // startLocalStepWithTimeout starts a child admit process with explicit wait, poll, and timeout bounds,
 // waits until match appears in its output, and returns its output buffer and a stop closure.
 func startLocalStepWithTimeout(t *testing.T, wait, poll, timeout, match string, argv ...string) (*localBuilderOutput, func()) {
@@ -130,8 +124,10 @@ func TestLocalShortSlot_HISS04AndDocstrings(t *testing.T) {
 		"admit_short_slot_linux_test.go",
 		"../../internal/admission/local_lease.go",
 		"../../internal/admission/local_queue.go",
+		"../../internal/admission/local_queue_test.go",
 		"../../internal/admission/local_marker_unix.go",
 		"../../internal/admission/local_roots_unix.go",
+		"../../internal/admission/local_roots_unix_test.go",
 		"../../internal/admission/remote_lease.go",
 		"../../internal/admission/remote_lease_other.go",
 		"../../internal/admission/local_short_slot_test.go",

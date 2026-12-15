@@ -83,10 +83,15 @@ func localBuilderFixture(t *testing.T, limit string) {
 	admitStubTools(t)
 }
 
-// localBuilderArgs bypasses host thresholds in the fixture and bounds wait and runtime above the short-step bound.
-func localBuilderArgs(wait string, argv ...string) []string {
+// localStepArgs builds local admit CLI arguments with an explicit step timeout and poll interval.
+func localStepArgs(wait, poll, timeout string, argv ...string) []string {
 	return append([]string{"--local", "--min-available-gib=0", "--min-swap-free-gib=0", "--max-load=0",
-		"--poll=15ms", "--wait=" + wait, "--timeout=30m", "--"}, argv...)
+		"--poll=" + poll, "--wait=" + wait, "--timeout=" + timeout, "--"}, argv...)
+}
+
+// localBuilderArgs builds arguments for a long step with the fixture's usual poll interval.
+func localBuilderArgs(wait string, argv ...string) []string {
+	return localStepArgs(wait, "15ms", "30m", argv...)
 }
 
 // localBuilderCLI returns the test binary and fixed dispatch arguments for a child admission.

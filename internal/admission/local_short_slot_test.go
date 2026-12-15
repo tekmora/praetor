@@ -64,30 +64,30 @@ func TestChooseLocalSlotTurn_WithinLimit(t *testing.T) {
 		return names
 	}
 	cases := []struct {
-		name                       string
-		waiting                    []string
-		ticket                     *localTicket
-		limit, longBusy, shortBusy int
-		wantSuffix                 string
-		wantAhead, wantHeld        int
+		name                string
+		waiting             []string
+		ticket              *localTicket
+		limit, busy         int
+		wantSuffix          string
+		wantAhead, wantHeld int
 	}{
-		{"three long holding, short queued: no fourth slot", queue(short1), short1, 3, 3, 0, "", 0, 0},
-		{"two long holding: short takes the free slot", queue(long1, short1), short1, 3, 2, 0, shortLeaseSuffix, 0, 0},
-		{"two long holding: older long waiter held for the short", queue(long1, short1), long1, 3, 2, 0, "", 1, 1},
-		{"no short queued: long takes the last slot", queue(long1), long1, 3, 2, 0, ordinaryLeaseSuffix, 0, 0},
-		{"empty host: three long waiters all start", queue(long1, long2, long3), long3, 3, 0, 0, ordinaryLeaseSuffix, 2, 0},
-		{"empty host: a fourth long waiter waits", queue(long1, long2, long3, long4), long4, 3, 0, 0, "", 3, 0},
-		{"short queued: long steps stop at limit-1", queue(long1, long2, short1), long2, 3, 1, 0, "", 2, 1},
-		{"short queued, room left: oldest long still starts", queue(long1, short1), long1, 3, 0, 0, ordinaryLeaseSuffix, 1, 1},
-		{"short holding a slot counts against the limit", queue(long1), long1, 3, 2, 1, "", 0, 0},
-		{"two shorts, one free slot: the oldest short wins", queue(short1, short2), short2, 3, 2, 0, "", 1, 0},
-		{"two shorts, one free slot: oldest short", queue(short1, short2), short1, 3, 2, 0, shortLeaseSuffix, 0, 0},
-		{"limit one: long never starts while a short waits", queue(long1, short1), long1, 1, 0, 0, "", 1, 1},
-		{"limit one: the short starts on the free slot", queue(long1, short1), short1, 1, 0, 0, shortLeaseSuffix, 0, 0},
-		{"limit one, held by a long step: the short waits", queue(short1), short1, 1, 1, 0, "", 0, 0},
+		{"three busy, short queued: no fourth slot", queue(short1), short1, 3, 3, "", 0, 0},
+		{"two busy: short takes the free slot", queue(long1, short1), short1, 3, 2, shortLeaseSuffix, 0, 0},
+		{"two busy: older long waiter held for the short", queue(long1, short1), long1, 3, 2, "", 0, 1},
+		{"no short queued: long takes the last slot", queue(long1), long1, 3, 2, ordinaryLeaseSuffix, 0, 0},
+		{"empty host: three long waiters all start", queue(long1, long2, long3), long3, 3, 0, ordinaryLeaseSuffix, 2, 0},
+		{"empty host: a fourth long waiter waits", queue(long1, long2, long3, long4), long4, 3, 0, "", 3, 0},
+		{"short queued: long steps stop at limit-1", queue(long1, long2, short1), long2, 3, 1, "", 1, 1},
+		{"short queued, room left: oldest long still starts", queue(long1, short1), long1, 3, 0, ordinaryLeaseSuffix, 0, 1},
+		{"full host: long waits", queue(long1), long1, 3, 3, "", 0, 0},
+		{"two shorts, one free slot: the oldest short wins", queue(short1, short2), short2, 3, 2, "", 1, 0},
+		{"two shorts, one free slot: oldest short", queue(short1, short2), short1, 3, 2, shortLeaseSuffix, 0, 0},
+		{"limit one: long never starts while a short waits", queue(long1, short1), long1, 1, 0, "", 0, 1},
+		{"limit one: the short starts on the free slot", queue(long1, short1), short1, 1, 0, shortLeaseSuffix, 0, 0},
+		{"limit one, occupied: the short waits", queue(short1), short1, 1, 1, "", 0, 0},
 	}
 	for _, tc := range cases {
-		got := chooseLocalSlotTurn(tc.waiting, tc.ticket, tc.limit, tc.longBusy, tc.shortBusy)
+		got := chooseLocalSlotTurn(tc.waiting, tc.ticket, tc.limit, tc.busy)
 		want := localTurnChoice{leaseSuffix: tc.wantSuffix, ahead: tc.wantAhead, heldShort: tc.wantHeld}
 		if got != want {
 			t.Errorf("%s: got %+v, want %+v", tc.name, got, want)
@@ -95,22 +95,20 @@ func TestChooseLocalSlotTurn_WithinLimit(t *testing.T) {
 	}
 }
 
-// TestChooseLocalSlotTurn_NeverExceedsLimit sweeps every occupancy and queue shape up to the limit and proves no
-// grant takes total occupancy past it (the planted "3 long plus 1 short never run 4 at once" generalised).
+// TestChooseLocalSlotTurn_NeverExceedsLimit checks the grants for a mixed queue at every occupancy up to the limit.
 func TestChooseLocalSlotTurn_NeverExceedsLimit(t *testing.T) {
 	const limit = 3
-	for longBusy := 0; longBusy <= limit; longBusy++ {
-		for shortBusy := 0; longBusy+shortBusy <= limit; shortBusy++ {
-			waiting := []string{turnTicket(1, false).name(), turnTicket(2, true).name(), turnTicket(3, false).name()}
-			granted := 0
-			for _, ticket := range []*localTicket{turnTicket(1, false), turnTicket(2, true), turnTicket(3, false)} {
-				if chooseLocalSlotTurn(waiting, ticket, limit, longBusy, shortBusy).leaseSuffix != "" {
-					granted++
-				}
+	tickets := []*localTicket{turnTicket(1, false), turnTicket(2, true), turnTicket(3, false)}
+	waiting := []string{tickets[0].name(), tickets[1].name(), tickets[2].name()}
+	for busy := 0; busy <= limit; busy++ {
+		granted := 0
+		for _, ticket := range tickets {
+			if chooseLocalSlotTurn(waiting, ticket, limit, busy).leaseSuffix != "" {
+				granted++
 			}
-			if longBusy+shortBusy+granted > limit {
-				t.Errorf("long %d short %d: %d grants exceed limit %d", longBusy, shortBusy, granted, limit)
-			}
+		}
+		if busy+granted > limit {
+			t.Errorf("%d busy: %d grants exceed limit %d", busy, granted, limit)
 		}
 	}
 }
@@ -250,15 +248,22 @@ func queueShortWaiter(t *testing.T, ctx context.Context, at int64) *localTicket 
 }
 
 // TestLocalQueue_ShortStepGoesBeforeOlderLongWaiter holds two long leases under a limit of three, queues an older long
-// waiter and a newer short waiter, and proves the long waiter is held for the short one, which takes the slot.
+// waiter and a newer short waiter, and checks the wait line counts the short waiter once before it takes the slot.
 func TestLocalQueue_ShortStepGoesBeforeOlderLongWaiter(t *testing.T) {
 	ctx, _, _ := localRootsFixture(t, true)
 	holdLease(t, ctx, 1)
 	holdLease(t, ctx, 2)
 	olderLong := queueWaiters(t, ctx, 1)[0]
 	newerShort := queueShortWaiter(t, ctx, 2)
-	if granted, ahead := pollInTurn(t, ctx, 3, olderLong); granted || ahead != 1 {
-		t.Fatalf("older long waiter with a short queued: granted %v, ahead %d; want held behind 1", granted, ahead)
+	var release func() error
+	verdict, err := pollingWaiter(time.Millisecond).localRead(3, olderLong, &release)(ctx)
+	if release != nil {
+		cleanupLease(t, release)
+		t.Fatal("older long waiter took the short step's slot")
+	}
+	const want = "admit: local builders 2 of 3 busy; long step held for 1 queued short steps"
+	if err != nil || verdict.Admit || verdict.Reason != want {
+		t.Fatalf("older long waiter: %+v, err %v, want %q", verdict, err, want)
 	}
 	if granted, ahead := pollInTurn(t, ctx, 3, newerShort); !granted || ahead != 0 {
 		t.Fatalf("newer short waiter: granted %v, ahead %d; want the free slot", granted, ahead)
@@ -321,7 +326,7 @@ func TestWaitLocal_ShortWaitersKeepFIFOForFreedSlot(t *testing.T) {
 func TestInheritedLocalLease_ShortLeaseAcrossRoots(t *testing.T) {
 	ctx, tmpBase, _ := localRootsFixture(t, true)
 	restore := foreignOwner(t, tmpBase)
-	holdReleaseableLease(t, ctx, 2)
+	releaseLong := holdReleaseableLease(t, ctx, 2)
 	_, short, err := shortPollingWaiter(time.Millisecond, time.Second).WaitLocal(ctx, "short-run-user", 2)
 	if err != nil || short == nil {
 		t.Fatalf("short lease in run-user root: %v", err)
@@ -329,19 +334,24 @@ func TestInheritedLocalLease_ShortLeaseAcrossRoots(t *testing.T) {
 	cleanupLease(t, short)
 	restore()
 
-	identity, err := localProcessIdentity(ctx, os.Getpid())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if live, err := localOwnerHasLease(ctx, os.Getpid(), identity); !live || err != nil {
-		t.Fatalf("owner lookup for a short lease across roots: (%v, %v)", live, err)
-	}
 	var log bytes.Buffer
 	second := shortPollingWaiter(5*time.Millisecond, 25*time.Millisecond)
 	second.Log = &log
 	if _, drop, err := second.WaitLocal(ctx, "short-contender", 2); err == nil || drop != nil ||
 		!strings.Contains(log.String(), "admit: local builders 2 of 2 busy") {
 		t.Fatalf("second short step across roots: drop=%v, err=%v, log %q", drop != nil, err, log.String())
+	}
+
+	// Only the short lease may satisfy the owner lookup for this PID.
+	releaseLong()
+	ctx, cancel := context.WithTimeout(ctx, leaseIOTimeout)
+	defer cancel()
+	identity, err := localProcessIdentity(ctx, os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if live, err := localOwnerHasLease(ctx, os.Getpid(), identity); !live || err != nil {
+		t.Fatalf("owner lookup for a short lease across roots: (%v, %v)", live, err)
 	}
 }
 

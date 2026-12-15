@@ -156,8 +156,8 @@ func (w Waiter) localRead(limit int, ticket *localTicket, release *func() error)
 	}
 }
 
-// localBusyReason names a held slot: the builders busy (short steps included), a long step held back for queued
-// short steps, and any waiters going first.
+// localBusyReason reports busy builders, queued short steps holding back a long step,
+// and earlier waiters in the requesting step's own class.
 func localBusyReason(status localSlotStatus, limit int) string {
 	reason := fmt.Sprintf("admit: local builders %d of %d busy", status.busy, limit)
 	if status.short {
