@@ -30,8 +30,12 @@ func OpenDirectory(ctx context.Context, path string) (*os.Root, error) {
 	return openDirectory(ctx, abs)
 }
 
+// readRootSnapshot is the pinned read behind ReadRootSnapshot; tests replace it to observe the read's context.
+var readRootSnapshot = snapshotRoot
+
 // ReadRootSnapshot reads a bounded regular UTF-8 file from a pinned directory.
 // A flat name is required; symlinks and changes during the read are rejected.
+// Each read is bounded by MaxDuration like ReadSnapshot; an earlier caller deadline is kept.
 func ReadRootSnapshot(ctx context.Context, root *os.Root, name string) ([]byte, error) {
 	if ctx == nil || root == nil || !filepath.IsLocal(name) || filepath.Base(name) != name || name == "." {
 		return nil, fmt.Errorf("context, directory and flat filename required")
@@ -39,7 +43,9 @@ func ReadRootSnapshot(ctx context.Context, root *os.Root, name string) ([]byte, 
 	if err := validatePath(name); err != nil {
 		return nil, err
 	}
-	return snapshotRoot(ctx, root, name)
+	ctx, cancel := context.WithTimeout(ctx, MaxDuration)
+	defer cancel()
+	return readRootSnapshot(ctx, root, name)
 }
 
 // ReadSnapshot reads one immutable regular UTF-8 file using the same bounded,
