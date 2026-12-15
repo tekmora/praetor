@@ -38,10 +38,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # A pull_request run replaces the older one of its pull request. A review event has a -review
-  # group per pull request, so it never cancels the pull_request run branch protection reads
-  # (issue 2089). Push, merge-group and dispatch runs get a run-id group and are never cancelled
-  # (#1566: a run per merge cancelled the 60 to 100 minute Windows job of the commit before).
+  # A pull_request run replaces its older run; a review event's -review group never cancels it
+  # (issue 2089). Push, merge-group and dispatch runs get a run-id group, never cancelled (#1566).
   group: >-
     ${{ github.workflow }}-${{ github.event.pull_request.number ||
     github.run_id }}${{ github.event_name == 'pull_request_review' &&
@@ -108,9 +106,8 @@ jobs:
           echo "::notice title=Platform Neutrality skipped::${reason}"
           echo "${reason}" >> "${GITHUB_STEP_SUMMARY}"
 
-  # The review gate runs the review hold once on a cheap ubuntu runner instead of inside each
-  # leg (macOS bills 10x, Windows 2x): held legs fail within a second. A review event runs this
-  # job only; review-hold-release.yml reruns a held run of either event once review clears.
+  # The review gate runs the review hold once on ubuntu, not in each leg (macOS bills 10x, Windows
+  # 2x). A review event runs this job only; review-hold-release.yml reruns a held run once clear.
   review-gate:
     name: Review gate
     if: "!(startsWith(github.head_ref, 'renovate/') && github.event.pull_request.user.login == 'renovate[bot]') && (github.repository == (vars.PRAETOR_CANONICAL_REPOSITORY || 'tekmora/praetor') || vars.PRAETOR_FORK_PORTABILITY == 'enabled')"
@@ -259,6 +256,10 @@ jobs:
           done
           printf 'clear=true\n' >> "$GITHUB_OUTPUT"
           printf '%s\n' "$HOLD_CAUSE" >> "$GITHUB_STEP_SUMMARY"
+      - name: Name the jobs a review skips
+        if: "!cancelled() && github.event.pull_request.draft != true && github.event_name == 'pull_request_review'"
+        shell: bash
+        run: echo "::notice::harness (Linux, macOS), windows-shard and windows skip on a review; the pull_request run of this head covers them" | tee -a "$GITHUB_STEP_SUMMARY"
 
   harness:
     name: Platform Neutrality (${{ matrix.name }})

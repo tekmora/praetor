@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -324,6 +325,46 @@ func TestPortabilityJobsOnReviewEvents(t *testing.T) {
 			}
 		}
 	}
+}
+
+// Positive: review-gate holds a step that runs on pull_request_review only, also after a held review, names every job the
+// review event skips, names the pull_request run as their coverage and writes the step summary.
+// Negative: a job skipped on review events but missing from the step fails. Boundary: the step
+// stays off every other event.
+func TestPortabilityReviewEventNamesSkippedJobs(t *testing.T) {
+	spec := loadPortabilityWorkflow(t)
+	step := reviewSkipStep(t, spec)
+	if step.If != "!cancelled() && "+HostedGateNotDraft+" && github.event_name == 'pull_request_review'" {
+		t.Errorf("the naming step runs on %q, want the review event alone, also after a held review", step.If)
+	}
+	for _, want := range []string{"pull_request run of this head covers them", "GITHUB_STEP_SUMMARY"} {
+		if !strings.Contains(step.Run, want) {
+			t.Errorf("the naming step lacks %q", want)
+		}
+	}
+	for id, job := range spec.Jobs {
+		if id != "skipped" && !jobRunsOnEvent(t, job.If, "pull_request_review") && !namesJob(step.Run, id) {
+			t.Errorf("job %s is skipped on a review event and not named in the review-gate step", id)
+		}
+	}
+}
+
+// reviewSkipStep returns the review-gate step that names the jobs a review event skips, failing the test without one.
+func reviewSkipStep(t *testing.T, spec Spec) *Step {
+	t.Helper()
+	steps := spec.Jobs["review-gate"].Steps
+	for i := 0; i < len(steps) && i < MaxStepsPerJob; i++ {
+		if steps[i].Name == "Name the jobs a review skips" {
+			return &steps[i]
+		}
+	}
+	t.Fatal("review-gate has no step that names the jobs a review event skips")
+	return nil
+}
+
+// namesJob reports whether text names the job id as a whole word: harness does not name harness-shard.
+func namesJob(text, id string) bool {
+	return regexp.MustCompile(`(^|[^\w-])` + regexp.QuoteMeta(id) + `([^\w-]|$)`).MatchString(text)
 }
 
 // jobRunsOnEvent reports whether a job condition can hold on a run of event: every top-level
