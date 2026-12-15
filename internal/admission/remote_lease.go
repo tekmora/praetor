@@ -220,13 +220,24 @@ func ensurePrivateRuntimeDir(dir string, uid int) error {
 	return nil
 }
 
-// createExecutorLease generates and locks a unique lease file, returning its name and a release function.
+// Every lease ends in .lock so older binaries count short steps against the same builder limit.
+const (
+	ordinaryLeaseSuffix = ".lock"
+	shortLeaseSuffix    = shortTicketTag + ordinaryLeaseSuffix
+)
+
+// createExecutorLease generates and locks a unique ordinary lease file, returning its name and a release function.
 func createExecutorLease(ctx context.Context, name string, root *os.Root, sessionKey string) (string, func() error, error) {
+	return createExecutorLeaseWithSuffix(ctx, name, root, ordinaryLeaseSuffix, sessionKey)
+}
+
+// createExecutorLeaseWithSuffix locks and publishes a unique lease and its optional local session sidecar.
+func createExecutorLeaseWithSuffix(ctx context.Context, name string, root *os.Root, suffix, sessionKey string) (string, func() error, error) {
 	var token [8]byte
 	if _, err := rand.Read(token[:]); err != nil {
 		return "", nil, fmt.Errorf("executor %s: lease token: %w", name, err)
 	}
-	ownName := fmt.Sprintf("%d-%s.lock", os.Getpid(), hex.EncodeToString(token[:]))
+	ownName := fmt.Sprintf("%d-%s%s", os.Getpid(), hex.EncodeToString(token[:]), suffix)
 	tmpName := "." + ownName + ".tmp"
 	unlock, busy, err := util.LockPrivateFile(root, tmpName, os.O_RDWR|os.O_CREATE|os.O_EXCL, "executor "+name+" lease")
 	if err != nil {
@@ -291,15 +302,14 @@ func publishExecutorLease(ctx context.Context, name string, root *os.Root, tmpNa
 
 const maxExecutorLeaseDirEntries = 1024
 
-// countExecutorLeases tallies the active advisory file locks currently held for the specified
-// executor, refusing admission when lock files exceed maxExecutorLeaseFiles.
-func countExecutorLeases(ctx context.Context, name, ownName string, root *os.Root) (int, error) {
-	return scanExecutorLeases(ctx, name, ownName, root, nil)
+// countExecutorLeasesWithSuffix counts live peer locks with suffix and optionally collects their local session keys.
+func countExecutorLeasesWithSuffix(ctx context.Context, name, ownName, suffix string, root *os.Root, sessions map[string]bool) (int, error) {
+	return scanExecutorLeases(ctx, name, ownName, suffix, root, sessions)
 }
 
-// scanExecutorLeases counts live peer leases in root and records local session keys when sessions is non-nil.
-func scanExecutorLeases(ctx context.Context, name, ownName string, root *os.Root, sessions map[string]bool) (int, error) {
-	peers, err := peerExecutorLeaseNames(ctx, name, ownName, root)
+// scanExecutorLeases counts matching live peer leases in root and records local session keys when sessions is non-nil.
+func scanExecutorLeases(ctx context.Context, name, ownName, suffix string, root *os.Root, sessions map[string]bool) (int, error) {
+	peers, err := peerExecutorLeaseNamesWithSuffix(ctx, name, ownName, suffix, root)
 	if err != nil {
 		return 0, err
 	}
@@ -375,8 +385,8 @@ func inspectPeerLease(ctx context.Context, name string, root *os.Root, entryName
 	return true, parseSessionSidecar(recorded), ctx.Err()
 }
 
-// peerExecutorLeaseNames lists peer .lock filenames in root and refuses when total .lock files exceed maxExecutorLeaseFiles.
-func peerExecutorLeaseNames(ctx context.Context, name, ownName string, root *os.Root) ([]string, error) {
+// peerExecutorLeaseNamesWithSuffix lists peer lease filenames carrying suffix in root and refuses when matching files exceed maxExecutorLeaseFiles.
+func peerExecutorLeaseNamesWithSuffix(ctx context.Context, name, ownName, suffix string, root *os.Root) ([]string, error) {
 	entries, err := scanExecutorLeaseEntries(ctx, name, root)
 	if err != nil {
 		return nil, err
@@ -388,7 +398,7 @@ func peerExecutorLeaseNames(ctx context.Context, name, ownName string, root *os.
 	lockFiles := 0
 	for i := 0; i < len(entries) && i < maxExecutorLeaseDirEntries; i++ {
 		entryName := entries[i].Name()
-		if !strings.HasSuffix(entryName, ".lock") {
+		if !strings.HasSuffix(entryName, suffix) {
 			continue
 		}
 		lockFiles++

@@ -287,11 +287,16 @@ func lockLeaseRoots(ctx context.Context, roots []*os.Root) (func() error, error)
 	return unlockAll, nil
 }
 
-// countLeaseRoots sums live leases across every root of one executor's accounting.
+// countLeaseRoots sums all live leases across the executor's roots, including short steps.
 func countLeaseRoots(ctx context.Context, name, ownName string, roots []*os.Root) (int, error) {
+	return countLeaseRootsWithSuffix(ctx, name, ownName, ordinaryLeaseSuffix, roots, nil)
+}
+
+// countLeaseRootsWithSuffix sums matching live leases and optionally collects local sessions across roots.
+func countLeaseRootsWithSuffix(ctx context.Context, name, ownName, suffix string, roots []*os.Root, sessions map[string]bool) (int, error) {
 	total := 0
 	for _, root := range roots {
-		count, err := countExecutorLeases(ctx, name, ownName, root)
+		count, err := countExecutorLeasesWithSuffix(ctx, name, ownName, suffix, root, sessions)
 		if err != nil {
 			return 0, err
 		}

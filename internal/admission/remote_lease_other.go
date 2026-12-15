@@ -30,13 +30,13 @@ func (*localTicket) setParked(bool) error { return CheckLocalPlatform() }
 func (*localTicket) leave() error { return nil }
 
 // joinLocalQueue refuses platforms without local admission.
-func joinLocalQueue(context.Context, time.Time) (*localTicket, error) {
+func joinLocalQueue(context.Context, time.Time, bool) (*localTicket, error) {
 	return nil, CheckLocalPlatform()
 }
 
 // admitLocalInTurn refuses platforms without local admission.
-func admitLocalInTurn(context.Context, int, *localTicket) (int, int, func() error, error) {
-	return 0, 0, nil, CheckLocalPlatform()
+func admitLocalInTurn(context.Context, int, *localTicket) (localSlotStatus, func() error, error) {
+	return localSlotStatus{}, nil, CheckLocalPlatform()
 }
 
 // inheritedLocalLease refuses platforms without local admission.

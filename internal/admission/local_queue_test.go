@@ -29,7 +29,7 @@ func TestJoinLocalQueue_CleansUpAfterRootCloseFailure(t *testing.T) {
 	closeLeaseRoot = func(root *os.Root) error {
 		return errors.Join(closeRoot(root), closeErr)
 	}
-	ticket, err := joinLocalQueue(ctx, time.Now())
+	ticket, err := joinLocalQueue(ctx, time.Now(), false)
 	if ticket != nil {
 		t.Cleanup(func() {
 			if err := ticket.leave(); err != nil {
@@ -165,7 +165,7 @@ func plantParkedQueueOverflow(t *testing.T, dir string, allLive bool) string {
 // parkFixtureTicket creates a locked parked ticket whose file and lock are cleaned up when the test ends.
 func parkFixtureTicket(t *testing.T, root *os.Root, at int) *localTicket {
 	t.Helper()
-	ticket, err := createWaitTicket(root, time.Unix(0, int64(at)))
+	ticket, err := createWaitTicket(root, time.Unix(0, int64(at)), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +235,7 @@ func queueWaiters(t *testing.T, ctx context.Context, times ...int64) []*localTic
 	t.Helper()
 	tickets := make([]*localTicket, 0, len(times))
 	for _, at := range times {
-		ticket, err := joinLocalQueue(ctx, time.Unix(0, at))
+		ticket, err := joinLocalQueue(ctx, time.Unix(0, at), false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -252,7 +252,7 @@ func queueWaiters(t *testing.T, ctx context.Context, times ...int64) []*localTic
 // pollInTurn polls one ticket and reports whether it got a lease; the lease is released when the test ends.
 func pollInTurn(t *testing.T, ctx context.Context, limit int, ticket *localTicket) (granted bool, ahead int) {
 	t.Helper()
-	_, ahead, release, err := admitLocalInTurn(ctx, limit, ticket)
+	status, release, err := admitLocalInTurn(ctx, limit, ticket)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +263,7 @@ func pollInTurn(t *testing.T, ctx context.Context, limit int, ticket *localTicke
 			}
 		})
 	}
-	return release != nil, ahead
+	return release != nil, status.ahead
 }
 
 // Positive and negative (order engine-admit-fifo-20261210): with one free slot and three waiters, the newer pollers

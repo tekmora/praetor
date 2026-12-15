@@ -56,8 +56,14 @@ wrong mode, and any entry at `/run/user/<uid>` that is not the user's own 0700 d
 cannot be read, is refused rather than skipped, since it may hold live leases.
 When all slots are occupied, the caller polls until a lease is released or `--wait`
 expires. The refusal names the occupancy, for example `admit: local builders 3 of 3 busy`.
-Waiters are not queued: each one polls, so a newcomer can take a slot an earlier waiter
-was waiting for, and every waiter is bounded by its own `--wait`.
+
+Each waiter holds a ticket in the lease directory until admission or its own `--wait` expires.
+A positive `--timeout` of at most 15 minutes qualifies a step for priority. Short steps get
+first claim on free slots, in request order. Long steps take the remaining slots in request
+order. If all three builders are busy, a queued short step waits for the next release.
+Its lease ends in `-short.lock` so older engines count it toward the same limit. Both kinds
+of lease record the session key in a `.session` file when a session is available.
+A waiter that fails a host check keeps its place but lets others proceed until the check passes.
 
 Known limits of the local cap, each tracked for a follow-up change:
 

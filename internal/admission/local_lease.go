@@ -16,6 +16,26 @@ import (
 
 const localExecutor = "local"
 
+// LocalShortStepMaxTimeout bounds the declared --timeout of a short local step (15m):
+// pre-commit parallel checks cap at 600s (10m) and package race checks at 5m (.config/lefthook/scripts/checks.py:81,561),
+// measured loaded runs take 4-7m for adopters and 9-10m (10m5s) for the engine below the 20m race stage bound
+// (internal/gating/race_bound_test.go:132-133, docs/guides/adoption-verification.md:2041-2043), and review-hold
+// judge steps cap at 15m (internal/ghworkflow/reviewhold.go:22-29, docs/standards/hiss-21-platform-neutrality.md:83).
+const LocalShortStepMaxTimeout = 15 * time.Minute
+
+// IsShortLocalStep reports whether a positive step timeout qualifies the step for short-step priority.
+func IsShortLocalStep(timeout time.Duration) bool {
+	return timeout > 0 && timeout <= LocalShortStepMaxTimeout
+}
+
+// localSlotStatus summarizes local occupancy (every lease, short ones included) when a poll must wait.
+type localSlotStatus struct {
+	busy      int
+	ahead     int
+	heldShort int
+	short     bool
+}
+
 // CheckLocalPlatform refuses a local step before any host reading or nested exemption.
 func CheckLocalPlatform() error {
 	if runtime.GOOS != "linux" {
@@ -63,10 +83,11 @@ func localLeaseOwnerPID(marker string) (int, bool) {
 	return owner, err == nil
 }
 
-// WaitLocal waits for host headroom and a builder slot in the same polling loop, in line:
-// it holds a queue ticket for its whole wait, and a free slot goes to the oldest waiting
-// ticket first (local_queue.go). On success the caller owns release until its step finishes,
-// and any ticket cleanup failure goes to the admission log.
+// WaitLocal waits for host headroom and a local slot in the same polling loop, in line:
+// it holds a queue ticket for its whole wait; free slots under limit go to queued short steps
+// (IsShortLocalStep) first, oldest first, then to long steps oldest first, and while a short
+// step is queued long steps hold at most limit-1 slots (local_queue.go). On success the caller
+// owns release until its step finishes, and any ticket cleanup failure goes to the admission log.
 func (w Waiter) WaitLocal(ctx context.Context, label string, limit int) (Verdict, func() error, error) {
 	if err := CheckLocalPlatform(); err != nil {
 		return Verdict{}, nil, err
@@ -78,7 +99,7 @@ func (w Waiter) WaitLocal(ctx context.Context, label string, limit int) (Verdict
 	// so joining never stretches the wait past MaxWait (TestLocalBuilderCap_LockDeadline).
 	ctx, cancel := context.WithTimeout(ctx, w.MaxWait)
 	defer cancel()
-	ticket, err := joinLocalQueue(ctx, time.Now())
+	ticket, err := joinLocalQueue(ctx, time.Now(), IsShortLocalStep(w.StepTimeout))
 	if err != nil {
 		return Verdict{}, nil, fmt.Errorf("admission %s: queue ticket: %w", label, err)
 	}
@@ -126,21 +147,26 @@ func (w Waiter) localRead(limit int, ticket *localTicket, release *func() error)
 		if err := ticket.setParked(false); err != nil {
 			return Verdict{}, err
 		}
-		count, ahead, drop, err := admitLocalInTurn(waitCtx, limit, ticket)
+		status, drop, err := admitLocalInTurn(waitCtx, limit, ticket)
 		if err != nil || drop == nil {
-			return Verdict{Reason: localBusyReason(count, ahead, limit)}, err
+			return Verdict{Reason: localBusyReason(status, limit)}, err
 		}
 		*release = drop
 		return verdict, nil
 	}
 }
 
-// localBusyReason names a held slot: the builders busy and, when slots are free but owed,
-// the earlier waiters going first.
-func localBusyReason(count, ahead, limit int) string {
-	reason := fmt.Sprintf("admit: local builders %d of %d busy", count, limit)
-	if ahead > 0 {
-		reason += fmt.Sprintf("; %d earlier waiters first", ahead)
+// localBusyReason names a held slot: the builders busy (short steps included), a long step held back for queued
+// short steps, and any waiters going first.
+func localBusyReason(status localSlotStatus, limit int) string {
+	reason := fmt.Sprintf("admit: local builders %d of %d busy", status.busy, limit)
+	if status.short {
+		reason += "; short step"
+	} else if status.heldShort > 0 {
+		reason += fmt.Sprintf("; long step held for %d queued short steps", status.heldShort)
+	}
+	if status.ahead > 0 {
+		reason += fmt.Sprintf("; %d earlier waiters first", status.ahead)
 	}
 	return reason
 }

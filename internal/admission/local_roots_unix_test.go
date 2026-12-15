@@ -492,7 +492,7 @@ func TestScanExecutorLeases_OversizedHeldLease_3D(t *testing.T) {
 			dir := t.TempDir()
 			plantPeerLease(t, filepath.Join(dir, "peer.lock"), tc.size, tc.hold)
 			sessions := make(map[string]bool)
-			count, err := scanExecutorLeases(context.Background(), localExecutor, "", openTestRoot(t, dir), sessions)
+			count, err := scanExecutorLeases(context.Background(), localExecutor, "", ordinaryLeaseSuffix, openTestRoot(t, dir), sessions)
 			if err != nil || count != tc.want || len(sessions) != 0 || strings.Count(warnings.String(), "level=WARN") != tc.wantWarn {
 				t.Fatalf("scan: count %d err %v sessions %v warnings %q, want %d holders, %d warnings",
 					count, err, sessions, warnings.String(), tc.want, tc.wantWarn)
@@ -540,7 +540,7 @@ func TestScanExecutorLeases_UnreadableSidecar_3D(t *testing.T) {
 				cancel()
 			}
 			sessions := make(map[string]bool)
-			count, err := scanExecutorLeases(ctx, localExecutor, "", openTestRoot(t, dir), sessions)
+			count, err := scanExecutorLeases(ctx, localExecutor, "", ordinaryLeaseSuffix, openTestRoot(t, dir), sessions)
 			if (err != nil) != tc.wantErr || count != tc.want || sessions[key] != tc.keyed {
 				t.Fatalf("scan: count %d err %v keyed %v, want %d holders, error %v, keyed %v",
 					count, err, sessions[key], tc.want, tc.wantErr, tc.keyed)
