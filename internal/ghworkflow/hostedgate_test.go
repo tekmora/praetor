@@ -328,7 +328,8 @@ func TestPortabilityJobsOnReviewEvents(t *testing.T) {
 }
 
 // Positive: review-gate holds a step that runs on pull_request_review only, also after a held review, names every job the
-// review event skips, names the pull_request run as their coverage and writes the step summary.
+// review event skips, names the pull_request run as their coverage only for a base that run exists for (reviewCoverageFaults)
+// and writes the step summary.
 // Negative: a job skipped on review events but missing from the step fails. Boundary: the step
 // stays off every other event.
 func TestPortabilityReviewEventNamesSkippedJobs(t *testing.T) {
@@ -337,10 +338,8 @@ func TestPortabilityReviewEventNamesSkippedJobs(t *testing.T) {
 	if step.If != "!cancelled() && "+HostedGateNotDraft+" && github.event_name == 'pull_request_review'" {
 		t.Errorf("the naming step runs on %q, want the review event alone, also after a held review", step.If)
 	}
-	for _, want := range []string{"pull_request run of this head covers them", "GITHUB_STEP_SUMMARY"} {
-		if !strings.Contains(step.Run, want) {
-			t.Errorf("the naming step lacks %q", want)
-		}
+	for _, fault := range reviewCoverageFaults(spec, step) {
+		t.Error(fault)
 	}
 	for id, job := range spec.Jobs {
 		if id != "skipped" && !jobRunsOnEvent(t, job.If, "pull_request_review") && !namesJob(step.Run, id) {

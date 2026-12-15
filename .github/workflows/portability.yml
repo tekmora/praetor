@@ -259,7 +259,12 @@ jobs:
       - name: Name the jobs a review skips
         if: "!cancelled() && github.event.pull_request.draft != true && github.event_name == 'pull_request_review'"
         shell: bash
-        run: echo "::notice::harness (Linux, macOS), windows-shard and windows skip on a review; the pull_request run of this head covers them" | tee -a "$GITHUB_STEP_SUMMARY"
+        env:
+          BASE: ${{ github.event.pull_request.base.ref }}
+        run: >-
+          case "$BASE" in main|lts-*) c="the pull_request run of this head covers them";;
+          *) c="no run covers them: base $BASE is outside the pull_request branches";; esac;
+          echo "::notice::harness (Linux, macOS), windows-shard and windows skip on a review; $c" | tee -a "$GITHUB_STEP_SUMMARY"
 
   harness:
     name: Platform Neutrality (${{ matrix.name }})
@@ -468,10 +473,8 @@ jobs:
           go mod download -modfile=tools/go/go.mod
           go build -modfile=tools/go/go.mod -o "$RUNNER_TEMP/pinned-tools/" golang.org/x/vuln/cmd/govulncheck github.com/securego/gosec/v2/cmd/gosec github.com/zricethezav/gitleaks/v8
 
-      # Not -race here. The race detector needs a host C toolchain, and whether one exists
-      # on each runner image is exactly the kind of thing this matrix is meant to discover
-      # rather than assume. The Linux race legs already run in the main CI gate, so nothing
-      # is lost by keeping this job about portability alone. The explicit -timeout replaces
+      # Not -race here: the race detector needs a host C toolchain, which this matrix is meant to
+      # discover rather than assume; the Linux race legs run in the main CI gate. The explicit -timeout replaces
       # go test's 10-minute default per package: on windows-latest internal/operationalsync
       # alone took 557 s, most of it a nested go test over a repository copy, so the default
       # was one slow runner away from a panic that names no failing test.
