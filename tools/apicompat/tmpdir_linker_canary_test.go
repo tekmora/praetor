@@ -33,8 +33,8 @@ func skipUnlessGo1274LinkerCheck(t *testing.T) {
 	if _, err := exec.LookPath("go"); err != nil {
 		t.Skipf("go command absent: %v", err)
 	}
-	if os.Getenv("CGO_ENABLED") == "0" {
-		t.Skip("CGO_ENABLED=0")
+	if cgoDisabled(t) {
+		t.Skip("go env CGO_ENABLED=0 (the environment or the GOENV file)")
 	}
 	if cc := os.Getenv("CC"); cc != "" {
 		if _, err := exec.LookPath(cc); err != nil {
@@ -56,6 +56,25 @@ func skipUnlessGo1274LinkerCheck(t *testing.T) {
 }
 
 // parseGoEnvVersion reads go env GOVERSION and parses its release triple (before experiment suffix).
+// goEnvValue reads one effective go env value, the environment and the GOENV file together; a variable so a test can plant
+// the answer.
+var goEnvValue = func(ctx context.Context, key string) (string, error) {
+	return util.RunCommand(ctx, "", "go", "env", key)
+}
+
+// cgoDisabled reports whether the toolchain builds without cgo: go env CGO_ENABLED is 0. The environment alone misses a
+// go env -w CGO_ENABLED=0, and the canary's import "C" fixture then lists no package and reads as a pass.
+func cgoDisabled(t *testing.T) bool {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	raw, err := goEnvValue(ctx, "CGO_ENABLED")
+	if err != nil {
+		t.Skipf("go env CGO_ENABLED: %v", err)
+	}
+	return strings.TrimSpace(raw) == "0"
+}
+
 func parseGoEnvVersion(t *testing.T) (semver.Version, bool) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -163,5 +182,51 @@ func TestGoListExportTmpdirLinkerCanary(t *testing.T) {
 	}
 	if status, out := runGoListExport(t, moduleDir, tempEnv(otherTemp)); status != 0 {
 		t.Fatalf("TMPDIR=otherTemp: status %d, want 0:\n%s", status, out)
+	}
+}
+
+// Negative: an effective CGO_ENABLED=0, set by go env -w, skips the canary although the environment holds none.
+// Positive: an effective 1 keeps the guard open. Boundary: a go env that cannot answer skips by name.
+func TestCgoDisabledReadsTheEffectiveSetting(t *testing.T) {
+	t.Setenv("CGO_ENABLED", "")
+	saved := goEnvValue
+	t.Cleanup(func() { goEnvValue = saved })
+	answer := func(out string, err error) func(context.Context, string) (string, error) {
+		return func(_ context.Context, key string) (string, error) {
+			if key != "CGO_ENABLED" {
+				t.Errorf("go env %s asked, want CGO_ENABLED", key)
+			}
+			return out, err
+		}
+	}
+	goEnvValue = answer("0\n", nil)
+	if !cgoDisabled(t) {
+		t.Error("go env CGO_ENABLED=0 with an empty environment must read as disabled")
+	}
+	goEnvValue = answer("1\n", nil)
+	if cgoDisabled(t) {
+		t.Error("go env CGO_ENABLED=1 must keep the canary enabled")
+	}
+	goEnvValue = answer("", errors.New("planted go env failure"))
+	var skipped bool
+	t.Run("unanswered", func(sub *testing.T) {
+		defer func() { skipped = sub.Skipped() }()
+		cgoDisabled(sub)
+	})
+	if !skipped {
+		t.Error("a go env that cannot answer must skip by name")
+	}
+	var asked []string
+	goEnvValue = func(_ context.Context, key string) (string, error) {
+		asked = append(asked, key)
+		return "0\n", nil
+	}
+	skipped = false
+	t.Run("guard", func(sub *testing.T) {
+		defer func() { skipped = sub.Skipped() }()
+		skipUnlessGo1274LinkerCheck(sub)
+	})
+	if !skipped || !slices.Contains(asked, "CGO_ENABLED") {
+		t.Errorf("the canary guard must ask go env CGO_ENABLED and skip on 0: skipped %v, asked %v", skipped, asked)
 	}
 }
