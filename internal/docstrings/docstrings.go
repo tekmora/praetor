@@ -23,6 +23,7 @@ import (
 const (
 	maxSourceBytes       = 16 << 20
 	maxAttributeLines    = 32
+	maxSignatureLines    = 32
 	maxCommentBlockLines = 256
 	maxPythonHeaderLines = 32
 	maxPythonScanLines   = 256
@@ -340,14 +341,15 @@ func HasDocstring(rel string, data []byte, lines []string, fn hiss.FunctionSpan)
 }
 
 // hasCommentAbove checks for a //, ///, /* */, or /** */ comment ending directly above startLine,
-// skipping intervening attributes and decorators.
+// skipping intervening attributes and decorators. A span that starts at a lone brace first steps
+// back over its signature, which may run over several lines.
 func hasCommentAbove(lines []string, startLine int) bool {
 	if startLine <= 1 || startLine-1 > len(lines) {
 		return false
 	}
 	idx := startLine - 2
-	if strings.TrimSpace(lines[startLine-1]) == "{" && idx >= 1 {
-		idx--
+	if strings.TrimSpace(lines[startLine-1]) == "{" {
+		idx = skipSignatureLines(lines, idx)
 	}
 	for steps := 0; steps < maxAttributeLines && idx >= 0; steps++ {
 		if !isAttributeOrDecorator(strings.TrimSpace(lines[idx])) {
@@ -366,6 +368,37 @@ func hasCommentAbove(lines []string, startLine int) bool {
 		return hasBlockCommentStart(lines, idx)
 	}
 	return false
+}
+
+// skipSignatureLines walks back from idx over at most maxSignatureLines signature lines and returns
+// the index of the first line above them. A blank line, a comment, a preprocessor line or the end of
+// another declaration ends the signature, so a comment split off by one of them is not its docstring.
+func skipSignatureLines(lines []string, idx int) int {
+	for steps := 0; steps < maxSignatureLines && idx >= 0; steps++ {
+		if !isSignatureLine(strings.TrimSpace(lines[idx])) {
+			break
+		}
+		idx--
+	}
+	return idx
+}
+
+// isSignatureLine reports whether a trimmed line can be part of a function signature.
+func isSignatureLine(trimmed string) bool {
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		return false
+	}
+	for _, marker := range []string{"//", "/*", "*"} {
+		if strings.HasPrefix(trimmed, marker) {
+			return false
+		}
+	}
+	for _, end := range []string{"*/", ";", "}", "{"} {
+		if strings.HasSuffix(trimmed, end) {
+			return false
+		}
+	}
+	return true
 }
 
 // isAttributeOrDecorator reports whether a trimmed line is an attribute or decorator annotation.

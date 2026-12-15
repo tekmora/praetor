@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/docstrings"
+	"github.com/cordanaLLM/praetor/internal/hiss"
 	"github.com/cordanaLLM/praetor/internal/testsupport"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
@@ -475,5 +476,42 @@ func TestParsePrePushStdin_Deadline_3D(t *testing.T) {
 	}
 	if _, err := docstrings.ParsePrePushStdin(t.Context(), strings.NewReader(exactMax+"\n")); err == nil || !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("ParsePrePushStdin 1 MiB + 1 byte boundary: got err=%v, want exceeds error", err)
+	}
+}
+
+// TestHasDocstring_MultiLineSignature_3D plants the shape of order
+// engine-docstring-gate-multiline-signature-20261215: a C block comment above a signature over
+// three lines whose span starts at the lone brace below it.
+func TestHasDocstring_MultiLineSignature_3D(t *testing.T) {
+	comment := []string{"/**", " * Parse one dispatch record.", " */"}
+	signature := []string{"int gpu_dispatch_parse(const char *buf,", "                       size_t len,", "                       struct dispatch *out)"}
+	body := []string{"{", "    return 0;", "}"}
+	join := func(parts ...[]string) []string {
+		var out []string
+		for _, part := range parts {
+			out = append(out, part...)
+		}
+		return out
+	}
+	cases := []struct {
+		name  string
+		lines []string
+		want  bool
+	}{
+		{"positive: block comment above a three-line signature", join(comment, signature, body), true},
+		{"positive: block comment above a one-line signature", join(comment, []string{"int gpu_dispatch_count(void)"}, body), true},
+		{"negative: three-line signature without a comment, at the top of the file", join(signature, body), false},
+		{"boundary: comment split off by a blank line", join(comment, []string{""}, signature, body), false},
+		{"boundary: comment split off by another declaration", join(comment, []string{"int other_value;"}, signature, body), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			start := len(tc.lines) - len(body) + 1
+			span := hiss.FunctionSpan{Name: "gpu_dispatch_parse", Start: start, End: len(tc.lines)}
+			got := docstrings.HasDocstring("core/src/gpu_dispatch_parse.h", []byte(strings.Join(tc.lines, "\n")), tc.lines, span)
+			if got != tc.want {
+				t.Fatalf("HasDocstring = %v, want %v for lines %q", got, tc.want, tc.lines)
+			}
+		})
 	}
 }
