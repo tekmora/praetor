@@ -1157,6 +1157,72 @@ func TestArchiveStalledStatPreservesRows(t *testing.T) {
 	}
 }
 
+// TestArchiveNameLookupNeedsNoTextSearch is the planted case of the name index: 4000 worktrees named by branch,
+// directory and path are matched without one whole-text search; the old search ran three per worktree and broke the
+// 10 s bound on the slower CI runners (macOS stopped at worktree 1052).
+func TestArchiveNameLookupNeedsNoTextSearch(t *testing.T) {
+	const count = 4000
+	rows := make([]string, 0, count+1)
+	for i := 0; i < count; i++ {
+		rows = append(rows, fmt.Sprintf("- [x] branch topic/b-%d dir topic-%d path /w/topic-%d done", i, i, i))
+	}
+	rows = append(rows, "- [ ] pending")
+	ctx := t.Context()
+	index, err := indexArchiveWorktreeRows(ctx, rows, archiveWorktreeOps{inspect: func(_ context.Context, path string) (archivePath, error) {
+		return archivePath{path: path, exists: true}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := map[int]bool{}
+	for i := 0; i < count; i++ {
+		archive[i] = true
+	}
+	for i := 0; i < count; i++ {
+		entry := worktree.WorktreeInfo{Path: fmt.Sprintf("/w/topic-%d", i), Branch: fmt.Sprintf("topic/b-%d", i)}
+		if row, err := index.retainedRow(ctx, entry, "/canonical/none", archive); err != nil || row != i {
+			t.Fatalf("worktree %d: row %d, %v", i, row, err)
+		}
+	}
+	if *index.scans != 0 {
+		t.Fatalf("whole-text searches = %d; want 0: the name lookup must not scan the text per worktree", *index.scans)
+	}
+}
+
+// TestArchiveNameIndexMatchesSearch: the index finds exactly the rows the text search finds for names at every boundary
+// form: a run end, one '.' before a space or the end, two dots, a name character after the dot, a name inside a longer
+// name, a multibyte space before a path, and a name with whitespace, which falls back to the search.
+func TestArchiveNameIndexMatchesSearch(t *testing.T) {
+	rows := []string{
+		"- [x] topic-1 ended. topic-2.. topic-3.x",
+		"- [x] in fix/topic-1/more and topic-12 and .topic-4",
+		"- [x] path /w/a b\u00a0/w/c. and /w/d.e",
+		"- [x] wt-name. trailing and release-1.2 and release-1.2.x",
+	}
+	index, err := indexArchiveWorktreeRows(t.Context(), rows, archiveWorktreeOps{inspect: func(_ context.Context, path string) (archivePath, error) {
+		return archivePath{path: path, exists: true}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := map[int]bool{0: true, 1: true, 2: true, 3: true}
+	names := []string{"topic-1", "topic-2", "topic-3", "topic-12", "topic-4", ".topic-4", "fix/topic-1", "topic-1/more", "/w/c",
+		"/w/d.e", "/w/d", "/w/a", "/w/a b", "wt-name", "release-1.2", "release-1", "absent"}
+	for _, chars := range [...]string{archiveBranchNameChars, archiveDirectoryNameChars, ""} {
+		for _, name := range names {
+			got, gotPending, err := index.retainedNamedRow(t.Context(), name, chars, archive)
+			want, wantPending, werr := index.searchedNamedRow(t.Context(), name, chars, archive)
+			if err != nil || werr != nil || got != want || gotPending != wantPending {
+				t.Errorf("class %q name %q: index (%d, %v, %v), search (%d, %v, %v)", chars, name, got, gotPending, err, want, wantPending, werr)
+			}
+		}
+	}
+	delete(archive, 1)
+	if _, pending, err := index.retainedNamedRow(t.Context(), "topic-12", archiveDirectoryNameChars, archive); err != nil || !pending {
+		t.Errorf("a name held by an unarchived row must report pending: pending %v, %v", pending, err)
+	}
+}
+
 // TestArchiveManyWorktreesIndexesRows bounds work by unique paths plus listings, not rows times worktrees.
 func TestArchiveManyWorktreesIndexesRows(t *testing.T) {
 	const count = 4000
