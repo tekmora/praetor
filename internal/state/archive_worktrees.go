@@ -447,7 +447,15 @@ type archiveWorktreeRows struct {
 	paths  map[string][]int
 	text   string
 	starts []int
+	// names maps each name class (archiveBranchNameChars, archiveDirectoryNameChars, "" for paths) to the rows that
+	// hold each name at that class's boundary, built in one pass per class; scans counts whole-text searches, which
+	// only a name with whitespace still needs.
+	names map[string]archiveNameIndex
+	scans *int
 }
+
+// archiveNameIndex maps a name to the rows that hold it at a name boundary, ascending, each row once.
+type archiveNameIndex map[string][]int
 
 // indexArchiveWorktreeRows indexes the rows' worktree paths and the byte offset where each row starts in the joined
 // text, so a name match maps back to its row; the scan stops at maxScannedLines and on context cancellation.
@@ -463,7 +471,79 @@ func indexArchiveWorktreeRows(ctx context.Context, rows []string, ops archiveWor
 		}
 		starts[row] = starts[row-1] + len(rows[row-1]) + 1
 	}
-	return archiveWorktreeRows{paths: paths, text: strings.Join(rows, "\n"), starts: starts}, ctx.Err()
+	index := archiveWorktreeRows{paths: paths, text: strings.Join(rows, "\n"), starts: starts, names: map[string]archiveNameIndex{}, scans: new(int)}
+	for _, chars := range [...]string{archiveBranchNameChars, archiveDirectoryNameChars, ""} {
+		names, err := index.nameIndex(ctx, chars)
+		if err != nil {
+			return archiveWorktreeRows{}, err
+		}
+		index.names[chars] = names
+	}
+	return index, ctx.Err()
+}
+
+// nameIndex reads every name the text holds at a boundary of one class in one pass: a name starts a run of name
+// characters (with '.') and ends at the run's end or at a '.' that ends the run or comes before another '.', the
+// boundary archiveNameBoundary checks. A run of the path class is any run without whitespace.
+func (rows archiveWorktreeRows) nameIndex(ctx context.Context, chars string) (archiveNameIndex, error) {
+	names := archiveNameIndex{}
+	for start := 0; start < len(rows.text) && start < maxArchiveRecoveryBytes; {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		in, size := archiveRunRune(rows.text, start, chars)
+		if !in {
+			start += size
+			continue
+		}
+		end := start
+		for end < len(rows.text) && end < maxArchiveRecoveryBytes {
+			in, size := archiveRunRune(rows.text, end, chars)
+			if !in {
+				break
+			}
+			end += size
+		}
+		rows.addRunNames(names, start, end, chars)
+		start = end
+	}
+	return names, ctx.Err()
+}
+
+// archiveRunRune reports whether the rune at i belongs to a name run of the class, and its width: for a named class a
+// name character or '.', one byte each; for the path class any rune that is not whitespace (checkpointSpace).
+func archiveRunRune(text string, i int, chars string) (bool, int) {
+	if chars == "" {
+		r, size := utf8.DecodeRuneInString(text[i:])
+		return !checkpointSpace(r), size
+	}
+	return text[i] == '.' || strings.IndexByte(chars, text[i]) >= 0, 1
+}
+
+// addRunNames indexes each prefix of the run [start, end) that ends at a name boundary under the run's row.
+func (rows archiveWorktreeRows) addRunNames(names archiveNameIndex, start, end int, chars string) {
+	row := sort.SearchInts(rows.starts, start+1) - 1
+	for stop := start + 1; stop <= end && stop-start <= maxTaskLineBytes; stop++ {
+		if stop < end && !archiveRunNameEnd(rows.text, stop, end, chars) {
+			continue
+		}
+		name := rows.text[start:stop]
+		if held := names[name]; len(held) == 0 || held[len(held)-1] != row {
+			names[name] = append(held, row)
+		}
+	}
+}
+
+// archiveRunNameEnd reports whether a name may end before position stop inside a run ending at end: the text there is
+// one '.' that ends the run or is followed by a byte that is no name character (archiveNameBoundary trims one '.').
+func archiveRunNameEnd(text string, stop, end int, chars string) bool {
+	if text[stop] != '.' {
+		return false
+	}
+	if chars == "" {
+		return stop+1 == end
+	}
+	return stop+1 == end || strings.IndexByte(chars, text[stop+1]) < 0
 }
 
 const (
@@ -500,11 +580,44 @@ func (rows archiveWorktreeRows) retainedRow(ctx context.Context, entry worktree.
 	return newest, nil
 }
 
-// retainedNamedRow searches the bounded text directly and checks each matching row once.
+// retainedNamedRow looks the name up in its class's index and checks each row that holds it once, ascending; a name
+// with a character outside its class's runs (archiveIndexable) falls back to the bounded text search.
 func (rows archiveWorktreeRows) retainedNamedRow(ctx context.Context, name, chars string, archive map[int]bool) (int, bool, error) {
 	newest := -1
 	if name == "" || strings.ContainsRune(name, '\n') {
 		return newest, false, nil
+	}
+	if index, ok := rows.names[chars]; ok && archiveIndexable(name, chars) {
+		held := index[name]
+		for i := 0; i < len(held) && i < maxScannedLines; i++ {
+			if !archive[held[i]] {
+				return -1, true, nil
+			}
+			newest = held[i]
+		}
+		return newest, false, ctx.Err()
+	}
+	return rows.searchedNamedRow(ctx, name, chars, archive)
+}
+
+// archiveIndexable reports whether every rune of the name belongs to its class's runs, the names nameIndex holds: a
+// name with another character (a directory name with '/', a path with whitespace) is found by the text search.
+func archiveIndexable(name, chars string) bool {
+	for i := 0; i < len(name); {
+		in, size := archiveRunRune(name, i, chars)
+		if !in {
+			return false
+		}
+		i += size
+	}
+	return true
+}
+
+// searchedNamedRow searches the bounded text directly and checks each matching row once.
+func (rows archiveWorktreeRows) searchedNamedRow(ctx context.Context, name, chars string, archive map[int]bool) (int, bool, error) {
+	newest := -1
+	if rows.scans != nil {
+		*rows.scans++
 	}
 	for offset := 0; offset < len(rows.text) && offset < maxArchiveRecoveryBytes; {
 		if err := ctx.Err(); err != nil {
