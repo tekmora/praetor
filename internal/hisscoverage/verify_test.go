@@ -611,6 +611,29 @@ func TestFindingStringEscapesControlCharacters(t *testing.T) {
 	}
 }
 
+// TestFindingStringPreservesUnicodeAndEscapesInvalidBytes proves a finding prints printable Unicode as is and escapes invalid UTF-8 bytes.
+func TestFindingStringPreservesUnicodeAndEscapesInvalidBytes(t *testing.T) {
+	finding := Finding{Rule: "HISS-01", Language: "go", Bucket: bucketGap, Fixture: "雪\xff�\x80.go", Detail: "café"}
+	if got, want := finding.String(), `HISS-01/go gap/雪\xff�\x80.go: café`; got != want {
+		t.Fatalf("finding = %q, want %q", got, want)
+	}
+}
+
+// TestVerifyEscapesIntentionalGapReason proves the reason of an intentional gap prints its control characters escaped.
+func TestVerifyEscapesIntentionalGapReason(t *testing.T) {
+	root := corpusRoot(t, "HISS-01", "go", bucketPositive, "backed.go", recursiveGo)
+	body := strings.Replace(markedUnparsedGo, "partial syntax recovery gap", "partial\tgap\x1b[31m", 1)
+	writeCorpusFixture(t, root, "HISS-01", "go", bucketGap, "partial.go", body)
+	report, err := Verify(t.Context(), root, catalogFor("HISS-01", "go", StatePartial))
+	if err != nil || !report.Passed() {
+		t.Fatalf("marked gap: report=%+v err=%v", report, err)
+	}
+	const want = `HISS-01/go gap/partial.go: intentionally unparsed (partial\tgap\x1b[31m)`
+	if len(report.Unexamined) != 1 || report.Unexamined[0] != want {
+		t.Fatalf("unexamined = %q, want %q", report.Unexamined, want)
+	}
+}
+
 // TestClassifyBucketEntryEscapesStatError checks both copies of a listed name and the filesystem cause.
 func TestClassifyBucketEntryEscapesStatError(t *testing.T) {
 	const name = "bad\nname.go"

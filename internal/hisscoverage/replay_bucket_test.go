@@ -2,7 +2,9 @@ package hisscoverage
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -74,7 +76,7 @@ func TestVerifyBucketControlThreeRegularFilesPasses(t *testing.T) {
 // TestVerifyBucketBoundaryAt256RegularFilesPasses is the upper pass boundary: a bucket with
 // exactly maxFixturesPerBucket (256) regular files replays every fixture and passes.
 func TestVerifyBucketBoundaryAt256RegularFilesPasses(t *testing.T) {
-	verifyPassingBucketCount(t, maxFixturesPerBucket)
+	verifyPassingBucketCount(t, 256)
 }
 
 // TestVerifyBucketPast256RegularFilesIsIncomplete is the negative overflow boundary: a 257th
@@ -82,7 +84,7 @@ func TestVerifyBucketBoundaryAt256RegularFilesPasses(t *testing.T) {
 // replay finding naming the bucket rather than certifying a truncated scan.
 func TestVerifyBucketPast256RegularFilesIsIncomplete(t *testing.T) {
 	root := t.TempDir()
-	stageNumberedFixtures(t, bucketPath(root, "HISS-01", "go", bucketPositive), "rec", recursiveGo, maxFixturesPerBucket+1)
+	stageNumberedFixtures(t, bucketPath(root, "HISS-01", "go", bucketPositive), "rec", recursiveGo, 257)
 
 	report, err := Verify(t.Context(), root, catalogFor("HISS-01", "go", StateEnforced))
 	if err != nil {
@@ -90,6 +92,9 @@ func TestVerifyBucketPast256RegularFilesIsIncomplete(t *testing.T) {
 	}
 	if report.Passed() {
 		t.Fatal("a 257-file bucket must fail Verify as an incomplete, non-certifying replay")
+	}
+	if report.Fixtures != 256 {
+		t.Fatalf("replayed %d fixtures before overflow, want 256", report.Fixtures)
 	}
 	if len(report.Findings) != 1 {
 		t.Fatalf("Findings = %+v, want 1 incomplete-replay finding", report.Findings)
@@ -108,7 +113,7 @@ func TestVerifyBucketPast256RegularFilesIsIncomplete(t *testing.T) {
 func TestVerifyBucketDirectoriesDoNotConsumeFixtureBound(t *testing.T) {
 	root := corpusRoot(t, "HISS-01", "go", bucketPositive, "backed.go", recursiveGo)
 	negDir := bucketPath(root, "HISS-01", "go", bucketNegative)
-	stageNumberedSubdirs(t, negDir, "dir", maxFixturesPerBucket+4)
+	stageNumberedSubdirs(t, negDir, "dir", 260)
 	nested := filepath.Join(negDir, "dir-000", "nested.go")
 	if err := os.WriteFile(nested, []byte(recursiveGo), 0o600); err != nil {
 		t.Fatalf("write nested file: %v", err)
@@ -165,13 +170,98 @@ func TestVerifyBucketDirectoryEntryBoundary(t *testing.T) {
 			if reads == 1 {
 				return entries[:min(len(entries), maxTestBucketEntries)], nil
 			}
-			return entries, nil
+			return splitOverflowListing(t, ctx, entries)
 		}
 		requireDirectoryOverflow(t, withBucketReader(t.Context(), reader), root, sentinel)
 		if reads != 2 {
 			t.Fatalf("negative bucket reads = %d, want 2", reads)
 		}
 	})
+}
+
+// splitOverflowListing simulates a vanished entry consuming the last slot of a ReadDir call.
+func splitOverflowListing(t *testing.T, ctx context.Context, entries []os.DirEntry) ([]os.DirEntry, error) {
+	t.Helper()
+	if len(entries) != maxTestBucketEntries+1 {
+		t.Fatalf("test listing has %d entries, want 4097", len(entries))
+	}
+	return readBucketBatches(ctx, func(n int) ([]os.DirEntry, error) {
+		if n != len(entries) || n <= 0 {
+			t.Fatalf("ReadDir(%d), want remaining budget %d", n, len(entries))
+		}
+		batch := entries[:min(n, maxTestBucketEntries)]
+		entries = entries[len(batch):]
+		return batch, nil
+	})
+}
+
+// TestVerifyCanceledDuringFinalGapRead proves a cancellation during the final gap-bucket re-read refuses certification instead of passing.
+func TestVerifyCanceledDuringFinalGapRead(t *testing.T) {
+	root := corpusRoot(t, "HISS-01", "go", bucketPositive, "backed.go", recursiveGo)
+	gap := bucketPath(root, "HISS-01", "go", bucketGap)
+	stageNumberedSubdirs(t, gap, "dir", 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	reads := 0
+	reader := func(ctx context.Context, dir string) ([]os.DirEntry, error) {
+		entries, err := readBucketEntries(ctx, dir)
+		if err != nil || dir != gap {
+			return entries, err
+		}
+		reads++
+		if reads == 2 {
+			if _, ok := ctx.Deadline(); !ok {
+				t.Error("final listing has no acquisition deadline")
+			}
+			cancel()
+		}
+		return entries, nil
+	}
+	report, err := Verify(withBucketReader(ctx, reader), root, catalogFor("HISS-01", "go", StateEnforced))
+	if reads != 2 || !errors.Is(err, context.Canceled) || report != nil {
+		t.Fatalf("gap reads=%d report=%+v err=%v, want cancellation on second read", reads, report, err)
+	}
+}
+
+// TestListBucketEntriesEscapesReadError proves a listing error keeps its filesystem cause and prints the bucket and entry names escaped.
+func TestListBucketEntriesEscapesReadError(t *testing.T) {
+	cause := &os.PathError{Op: "fstatat", Path: "bad\nname.go", Err: fs.ErrPermission}
+	ctx := withBucketReader(t.Context(), func(ctx context.Context, _ string) ([]os.DirEntry, error) {
+		return readBucketBatches(ctx, func(int) ([]os.DirEntry, error) { return nil, cause })
+	})
+	_, err := listBucketEntries(ctx, "gap\tbucket")
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) || pathErr != cause || !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("listing error lost filesystem cause: %v", err)
+	}
+	if want := "read fixtures gap\\tbucket: fstatat bad\\nname.go: " + fs.ErrPermission.Error(); err.Error() != want {
+		t.Fatalf("listing error = %q, want %q", err.Error(), want)
+	}
+}
+
+// TestReadBucketBatchesRejectsNoProgress proves a reader that returns empty batches without EOF fails within the listing bound.
+func TestReadBucketBatchesRejectsNoProgress(t *testing.T) {
+	reads := 0
+	_, err := readBucketBatches(t.Context(), func(int) ([]os.DirEntry, error) {
+		reads++
+		return nil, nil
+	})
+	if !errors.Is(err, io.ErrNoProgress) || reads > maxTestBucketEntries+1 {
+		t.Fatalf("stalled listing: reads=%d err=%v, want bounded failure", reads, err)
+	}
+}
+
+// TestReadBucketBatchesCanceledAtEOF proves a cancellation that arrives with EOF is reported, not read as a complete listing.
+func TestReadBucketBatchesCanceledAtEOF(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, err := readBucketBatches(ctx, func(int) ([]os.DirEntry, error) {
+		cancel()
+		return nil, io.EOF
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled ReadDir at EOF: got %v", err)
+	}
 }
 
 // requireDirectoryOverflow checks that Verify identifies the first excess directory in the negative bucket.
@@ -282,7 +372,7 @@ func TestVerifyBucketNonRegularEntryIsSkippedAndNamed(t *testing.T) {
 func TestVerifyBucketUnknownTypeRegularFilesRespectBound(t *testing.T) {
 	root := t.TempDir()
 	posDir := bucketPath(root, "HISS-01", "go", bucketPositive)
-	stageNumberedFixtures(t, posDir, "rec", recursiveGo, maxFixturesPerBucket+1)
+	stageNumberedFixtures(t, posDir, "rec", recursiveGo, 257)
 
 	ctx := withBucketReader(t.Context(), wrapEntriesWithMode(posDir, fs.ModeIrregular))
 	report, err := Verify(ctx, root, catalogFor("HISS-01", "go", StateEnforced))

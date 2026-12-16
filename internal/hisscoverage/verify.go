@@ -230,6 +230,9 @@ func Verify(ctx context.Context, rootDir string, catalog *Catalog) (*Report, err
 	sort.Slice(report.Findings, func(a, b int) bool {
 		return report.Findings[a].String() < report.Findings[b].String()
 	})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return report, nil
 }
 
@@ -542,12 +545,20 @@ func bucketReaderFrom(ctx context.Context) bucketEntryReader {
 
 // listBucketEntries reads and name-sorts up to maxBucketEntries+1 entries from dir.
 func listBucketEntries(ctx context.Context, dir string) ([]os.DirEntry, error) {
+	ctx, cancel := context.WithTimeout(ctx, contextopt.MaxDuration)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	entries, err := bucketReaderFrom(ctx)(ctx, dir)
 	if err != nil {
+		return nil, escapedError{fmt.Errorf("read fixtures %s: %w", dir, err)}
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	sort.Slice(entries, func(a, b int) bool { return entries[a].Name() < entries[b].Name() })
-	return entries, nil
+	return entries, ctx.Err()
 }
 
 // replayBucket scans up to maxFixturesPerBucket regular files in one bucket and reports whether
@@ -637,6 +648,9 @@ func replayOneEntry(
 // classifyBucketEntry classifies one bucket entry without following symlinks. An entry whose
 // type bits are unknown (fs.ModeIrregular) or zero is inspected with one os.Lstat under ctx.
 func classifyBucketEntry(ctx context.Context, dir string, entry os.DirEntry) (entryClass, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if entry.IsDir() {
 		return entryDirectory, nil
 	}
@@ -644,10 +658,15 @@ func classifyBucketEntry(ctx context.Context, dir string, entry os.DirEntry) (en
 	if typ != 0 && typ != fs.ModeIrregular {
 		return entryNonRegular, nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, contextopt.MaxDuration)
+	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 	info, err := os.Lstat(filepath.Join(dir, entry.Name()))
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return 0, escapedError{errors.Join(ctxErr, err)}
+	}
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return entryChanged, nil
@@ -745,29 +764,49 @@ func mismatchAt(name string, replayed []fixtureResult, pos int) (string, bool) {
 	return "", false
 }
 
-// readBucketEntries reads at most maxBucketEntries+1 entries from dir in name order, returning
+// readBucketEntries reads at most maxBucketEntries+1 entries from dir in directory order, returning
 // nil without error when dir is genuinely absent (util.DirectoryAbsent).
 func readBucketEntries(ctx context.Context, dir string) ([]os.DirEntry, error) {
 	root, err := contextopt.OpenDirectory(ctx, dir)
 	if err != nil {
-		if util.DirectoryAbsent(dir, err) {
-			return nil, nil
+		if ctx.Err() == nil && util.DirectoryAbsent(dir, err) {
+			return nil, ctx.Err()
 		}
-		return nil, fmt.Errorf("read fixtures %s: %w", dir, err)
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Join(err, root.Close())
 	}
 	listing, openErr := root.Open(".")
 	if openErr != nil {
-		return nil, fmt.Errorf("read fixtures %s: %w", dir, errors.Join(openErr, root.Close()))
+		return nil, errors.Join(openErr, root.Close())
 	}
-	entries, readErr := listing.ReadDir(maxBucketEntries + 1)
-	if errors.Is(readErr, io.EOF) {
-		readErr = nil
+	entries, readErr := readBucketBatches(ctx, listing.ReadDir)
+	return entries, errors.Join(readErr, listing.Close(), root.Close())
+}
+
+// readBucketBatches stops only at EOF or the overflow entry. A vanished entry can
+// consume a ReadDir slot without appearing in the returned batch.
+func readBucketBatches(ctx context.Context, readDir func(int) ([]os.DirEntry, error)) ([]os.DirEntry, error) {
+	const limit = maxBucketEntries + 1
+	var entries []os.DirEntry
+	for reads := 0; reads < limit; reads++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		batch, err := readDir(limit - len(entries))
+		entries = append(entries, batch...)
+		if errors.Is(err, io.EOF) {
+			return entries, ctx.Err()
+		}
+		if err := errors.Join(err, ctx.Err()); err != nil {
+			return nil, err
+		}
+		if len(entries) >= limit {
+			return entries, nil
+		}
 	}
-	if closeErr := errors.Join(readErr, listing.Close(), root.Close()); closeErr != nil {
-		return nil, fmt.Errorf("read fixtures %s: %w", dir, closeErr)
-	}
-	sort.Slice(entries, func(a, b int) bool { return entries[a].Name() < entries[b].Name() })
-	return entries, nil
+	return nil, io.ErrNoProgress
 }
 
 // recordIncompleteBucket records a non-certifying finding when a fixture bucket exceeds its
