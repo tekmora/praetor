@@ -1,0 +1,3 @@
+type: fixed
+title: HISS coverage checks up to 256 regular files per bucket, skips subdirectories, rejects canceled or incomplete listings and escapes control characters in listing errors
+issue: "2051"

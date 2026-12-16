@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/hiss"
@@ -27,12 +30,16 @@ const (
 	FixtureDir = ".config/hiss/testdata"
 	// maxCatalogBytes bounds the catalog read (HISS-02).
 	maxCatalogBytes = 256 * 1024
-	// maxFixturesPerBucket bounds one positive, negative, gap or measured directory (HISS-02).
+	// maxFixturesPerBucket bounds the regular files replayed in one positive, negative, gap or
+	// measured directory (HISS-02). A regular file past it makes the replay incomplete.
 	maxFixturesPerBucket = 256
 	// maxFixtureMarkerLines bounds the leading comment lines inspected for a hiss-fixture marker (HISS-02).
 	maxFixtureMarkerLines = 32
 	// fixtureMarkerPrefix introduces an intentional gap marker inside a leading fixture comment.
 	fixtureMarkerPrefix = "hiss-fixture:"
+	// maxBucketEntries is the largest bucket listing replay can certify (HISS-02).
+	// The reader requests one extra entry to detect overflow.
+	maxBucketEntries = 4096
 )
 
 // Bucket names within a fixture directory. A measured fixture holds a shape the scanner
@@ -116,9 +123,52 @@ type Finding struct {
 	Detail   string
 }
 
-// String renders a finding for a terminal report.
+// hexDigits formats invalid UTF-8 bytes as lowercase \xNN sequences in escapeControl.
+const hexDigits = "0123456789abcdef"
+
+// String renders a finding for a terminal report with control characters escaped.
 func (f Finding) String() string {
-	return fmt.Sprintf("%s/%s %s/%s: %s", f.Rule, f.Language, f.Bucket, f.Fixture, f.Detail)
+	return fmt.Sprintf("%s/%s %s/%s: %s",
+		escapeControl(f.Rule), escapeControl(f.Language), escapeControl(f.Bucket),
+		escapeControl(f.Fixture), escapeControl(f.Detail))
+}
+
+// escapeControl renders non-printable runes and invalid UTF-8 bytes with Go
+// backslash escapes while leaving printable text unchanged.
+func escapeControl(s string) string {
+	if utf8.ValidString(s) && !strings.ContainsFunc(s, isNonPrint) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 4)
+	pos := 0
+	for step := 0; step < len(s) && pos < len(s); step++ {
+		r, width := utf8.DecodeRuneInString(s[pos:])
+		appendEscapedRune(&b, r, width, s[pos])
+		pos += width
+	}
+	return b.String()
+}
+
+// isNonPrint reports whether r is non-printable in terminal output.
+func isNonPrint(r rune) bool {
+	return !strconv.IsPrint(r)
+}
+
+// appendEscapedRune writes one decoded rune or invalid UTF-8 byte with controls escaped.
+func appendEscapedRune(b *strings.Builder, r rune, width int, raw byte) {
+	if r == utf8.RuneError && width == 1 {
+		b.WriteString(`\x`)
+		b.WriteByte(hexDigits[raw>>4])
+		b.WriteByte(hexDigits[raw&0x0f])
+		return
+	}
+	if !strconv.IsPrint(r) {
+		quoted := strconv.QuoteRune(r)
+		b.WriteString(quoted[1 : len(quoted)-1])
+		return
+	}
+	b.WriteRune(r)
 }
 
 // Report is the outcome of replaying the corpus against the catalog.
@@ -145,7 +195,8 @@ func (r *Report) Passed() bool {
 	return r != nil && len(r.Findings) == 0
 }
 
-// Verify replays the fixture corpus and reports every claim the corpus contradicts.
+// Verify replays the fixture corpus and reports every claim the corpus contradicts or leaves
+// incompletely replayed.
 //
 // The check runs in both directions. A state claiming detection must report each of its
 // positive fixtures, and a state claiming none must leave its gap fixtures undetected. The
@@ -153,6 +204,13 @@ func (r *Report) Passed() bool {
 // gains coverage, the gap fixture it was supposed to miss now fires and the catalog must be
 // updated to say so. An incomplete (unparsed or truncated) or zero-file fixture scan never
 // certifies a negative, gap, measured, positive or delegated claim.
+// Each bucket replays up to maxFixturesPerBucket (256) regular files;
+// nested directories are skipped without being entered or consuming that bound, non-regular
+// entries (such as symlinks or devices) are skipped and reported as findings, and a bucket
+// past the regular-file or directory-entry bound records an incomplete-replay finding so the
+// report fails rather than certifying a partial scan. The fixture tree must not change during
+// verification: each bucket is re-read after replay, and any change to its set of regular
+// files is detected as an incomplete-replay finding rather than silently accepted.
 func Verify(ctx context.Context, rootDir string, catalog *Catalog) (*Report, error) {
 	if ctx == nil {
 		return nil, errors.New("hisscoverage: verify requires a context")
@@ -172,6 +230,9 @@ func Verify(ctx context.Context, rootDir string, catalog *Catalog) (*Report, err
 	sort.Slice(report.Findings, func(a, b int) bool {
 		return report.Findings[a].String() < report.Findings[b].String()
 	})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return report, nil
 }
 
@@ -391,7 +452,9 @@ func appendUncertified(report *Report, ruleID, lang, bucket, runner string, resu
 		}
 		if r.marked != intentionalNone {
 			report.Unexamined = append(report.Unexamined,
-				fmt.Sprintf("%s/%s %s/%s: intentionally %s (%s)", ruleID, lang, bucket, r.name, r.marked, r.markedReason))
+				fmt.Sprintf("%s/%s %s/%s: intentionally %s (%s)",
+					escapeControl(ruleID), escapeControl(lang), escapeControl(bucket),
+					escapeControl(r.name), escapeControl(string(r.marked)), escapeControl(r.markedReason)))
 		}
 	}
 }
@@ -456,33 +519,334 @@ func markedGapDetail(r fixtureResult, lang string) string {
 	return ""
 }
 
-// replayBucket scans every fixture in one bucket and reports whether the rule fired on it.
-// An absent bucket is not an error: a claim may legitimately have no negative or gap case.
-// base is the claim's directory, <FixtureDir>/<rule>/<language>, so its name is the language
-// the fixtures are staged as (hiss.FixturePath).
+// bucketEntryReader lists up to maxBucketEntries+1 entries of dir, or nil when dir is absent.
+type bucketEntryReader func(ctx context.Context, dir string) ([]os.DirEntry, error)
+
+// bucketReaderKey carries an optional bucketEntryReader on a test context.
+type bucketReaderKey struct{}
+
+// entryClass describes a bucket entry's observed kind or a change since listing.
+type entryClass uint8
+
+const (
+	entryDirectory entryClass = iota
+	entryRegularFile
+	entryNonRegular
+	entryChanged
+)
+
+// bucketReaderFrom returns the test bucket reader attached to ctx, or readBucketEntries.
+func bucketReaderFrom(ctx context.Context) bucketEntryReader {
+	if reader, ok := ctx.Value(bucketReaderKey{}).(bucketEntryReader); ok && reader != nil {
+		return reader
+	}
+	return readBucketEntries
+}
+
+// listBucketEntries reads and name-sorts up to maxBucketEntries+1 entries from dir.
+func listBucketEntries(ctx context.Context, dir string) ([]os.DirEntry, error) {
+	ctx, cancel := context.WithTimeout(ctx, contextopt.MaxDuration)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	entries, err := bucketReaderFrom(ctx)(ctx, dir)
+	if err != nil {
+		return nil, escapedError{fmt.Errorf("read fixtures %s: %w", dir, err)}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	sort.Slice(entries, func(a, b int) bool { return entries[a].Name() < entries[b].Name() })
+	return entries, ctx.Err()
+}
+
+// replayBucket scans up to maxFixturesPerBucket regular files in one bucket and reports whether
+// the rule fired on each. Subdirectories (including entries whose unknown type bits os.Lstat
+// classifies as directories) do not consume maxFixturesPerBucket and are skipped without
+// recursive replay or findings; multi-file fixtures use .txtar archives (archive.go). Non-regular
+// entries such as symlinks or devices are skipped and named as findings. A 257th regular file, a
+// directory listing past maxBucketEntries, or a bucket whose set of regular files changes before
+// the post-replay re-read records an incomplete-replay finding naming the bucket so Report.Passed
+// is false rather than certifying a truncated or mutated scan. An absent bucket is not an error:
+// a claim may legitimately have no negative or gap case. base is <FixtureDir>/<rule>/<language>.
 func replayBucket(ctx context.Context, base, bucket, ruleID string, report *Report) ([]fixtureResult, error) {
 	dir := filepath.Join(base, bucket)
 	staged := fixtureStage{ruleID: ruleID, language: filepath.Base(base)}
-	entries, err := os.ReadDir(dir)
+	entries, err := listBucketEntries(ctx, dir)
 	if err != nil {
-		if util.DirectoryAbsent(dir, err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("read fixtures %s: %w", dir, err)
+		return nil, err
 	}
-	results := make([]fixtureResult, 0, len(entries))
-	for i := 0; i < len(entries) && i < maxFixturesPerBucket; i++ {
-		if entries[i].IsDir() {
-			continue
-		}
-		result, err := staged.reported(ctx, dir, entries[i].Name())
-		if err != nil {
-			return nil, err
-		}
-		report.Fixtures++
-		results = append(results, result)
+	results, complete, err := replayEntries(ctx, dir, bucket, staged, entries, report)
+	if err != nil || !complete {
+		return results, err
+	}
+	if err := verifyBucketUnchanged(ctx, dir, bucket, staged, results, report); err != nil {
+		return nil, err
 	}
 	return results, nil
+}
+
+// replayEntries replays the regular files of entries up to maxFixturesPerBucket and reports
+// whether all entries were processed without hitting a bound or detecting a bucket change.
+func replayEntries(
+	ctx context.Context, dir, bucket string, staged fixtureStage, entries []os.DirEntry, report *Report,
+) ([]fixtureResult, bool, error) {
+	results := make([]fixtureResult, 0, min(len(entries), maxFixturesPerBucket))
+	for i := 0; i < len(entries) && i < maxBucketEntries; i++ {
+		stop, err := replayOneEntry(ctx, dir, bucket, staged, entries[i], &results, report)
+		if err != nil {
+			return nil, false, err
+		}
+		if stop {
+			return results, false, nil
+		}
+	}
+	if len(entries) > maxBucketEntries {
+		recordIncompleteBucket(report, staged.ruleID, staged.language, bucket,
+			entries[maxBucketEntries].Name(), maxBucketEntries, "directory entries")
+		return results, false, nil
+	}
+	return results, true, nil
+}
+
+// replayOneEntry classifies and processes one bucket entry, returning stop=true when an overflow
+// or a changed entry makes the bucket replay incomplete.
+func replayOneEntry(
+	ctx context.Context, dir, bucket string, staged fixtureStage, entry os.DirEntry,
+	results *[]fixtureResult, report *Report,
+) (bool, error) {
+	name := entry.Name()
+	class, err := classifyBucketEntry(ctx, dir, entry)
+	if err != nil {
+		return false, err
+	}
+	switch class {
+	case entryDirectory:
+		return false, nil
+	case entryNonRegular:
+		recordNonRegularEntry(report, staged.ruleID, staged.language, bucket, name)
+		return false, nil
+	case entryChanged:
+		recordChangedBucket(report, staged.ruleID, staged.language, bucket, name)
+		return true, nil
+	}
+	if len(*results) >= maxFixturesPerBucket {
+		recordIncompleteBucket(report, staged.ruleID, staged.language, bucket, name,
+			maxFixturesPerBucket, "regular files")
+		return true, nil
+	}
+	result, err := staged.reported(ctx, dir, name, contextopt.ReadSnapshot)
+	if err != nil {
+		return false, err
+	}
+	report.Fixtures++
+	*results = append(*results, result)
+	return false, nil
+}
+
+// classifyBucketEntry classifies one bucket entry without following symlinks. An entry whose
+// type bits are unknown (fs.ModeIrregular) or zero is inspected with one os.Lstat under ctx.
+func classifyBucketEntry(ctx context.Context, dir string, entry os.DirEntry) (entryClass, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if entry.IsDir() {
+		return entryDirectory, nil
+	}
+	typ := entry.Type() & fs.ModeType
+	if typ != 0 && typ != fs.ModeIrregular {
+		return entryNonRegular, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, contextopt.MaxDuration)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	info, err := os.Lstat(filepath.Join(dir, entry.Name()))
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return 0, escapedError{errors.Join(ctxErr, err)}
+	}
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return entryChanged, nil
+		}
+		return 0, escapedError{fmt.Errorf("stat fixture %s: %w", entry.Name(), err)}
+	}
+	return modeClass(typ, info.Mode()), nil
+}
+
+// escapedError renders the full diagnostic safely while retaining its error chain.
+type escapedError struct{ cause error }
+
+// Error escapes control characters in both the fixture context and the underlying error.
+func (e escapedError) Error() string { return escapeControl(e.cause.Error()) }
+
+// Unwrap exposes the original diagnostic for errors.Is and errors.As.
+func (e escapedError) Unwrap() error { return e.cause }
+
+// modeClass classifies the observed mode, detecting when a listed regular file changed kind.
+func modeClass(listedType, mode os.FileMode) entryClass {
+	if mode.IsRegular() {
+		return entryRegularFile
+	}
+	if listedType.IsRegular() {
+		return entryChanged
+	}
+	if mode.IsDir() {
+		return entryDirectory
+	}
+	return entryNonRegular
+}
+
+// verifyBucketUnchanged re-reads dir after replay and records an incomplete-replay finding
+// when the listing exceeds maxBucketEntries or its regular-file set differs from replayed.
+func verifyBucketUnchanged(
+	ctx context.Context, dir, bucket string, staged fixtureStage, replayed []fixtureResult, report *Report,
+) error {
+	after, err := listBucketEntries(ctx, dir)
+	if err != nil {
+		return err
+	}
+	if len(after) > maxBucketEntries {
+		recordIncompleteBucket(report, staged.ruleID, staged.language, bucket,
+			after[maxBucketEntries].Name(), maxBucketEntries, "directory entries")
+		return nil
+	}
+	changed, diff, err := regularSetDiffers(ctx, dir, after, replayed)
+	if err != nil {
+		return err
+	}
+	if diff {
+		recordChangedBucket(report, staged.ruleID, staged.language, bucket, changed)
+	}
+	return nil
+}
+
+// regularSetDiffers reports the first regular-file name added to or removed from replayed
+// in the sorted directory listing after.
+func regularSetDiffers(
+	ctx context.Context, dir string, after []os.DirEntry, replayed []fixtureResult,
+) (string, bool, error) {
+	pos := 0
+	for i := 0; i < len(after) && i < maxBucketEntries; i++ {
+		name := after[i].Name()
+		class, err := classifyBucketEntry(ctx, dir, after[i])
+		if err != nil {
+			return "", false, err
+		}
+		if class == entryChanged {
+			return name, true, nil
+		}
+		if class != entryRegularFile {
+			continue
+		}
+		if changed, diff := mismatchAt(name, replayed, pos); diff {
+			return changed, true, nil
+		}
+		pos++
+	}
+	if pos < len(replayed) {
+		return replayed[pos].name, true, nil
+	}
+	return "", false, nil
+}
+
+// mismatchAt compares the next regular file name against replayed[pos], returning the
+// added or removed fixture name when they differ.
+func mismatchAt(name string, replayed []fixtureResult, pos int) (string, bool) {
+	if pos >= len(replayed) || name < replayed[pos].name {
+		return name, true
+	}
+	if name > replayed[pos].name {
+		return replayed[pos].name, true
+	}
+	return "", false
+}
+
+// readBucketEntries reads at most maxBucketEntries+1 entries from dir in directory order, returning
+// nil without error when dir is genuinely absent (util.DirectoryAbsent).
+func readBucketEntries(ctx context.Context, dir string) ([]os.DirEntry, error) {
+	root, err := contextopt.OpenDirectory(ctx, dir)
+	if err != nil {
+		if ctx.Err() == nil && util.DirectoryAbsent(dir, err) {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Join(err, root.Close())
+	}
+	listing, openErr := root.Open(".")
+	if openErr != nil {
+		return nil, errors.Join(openErr, root.Close())
+	}
+	entries, readErr := readBucketBatches(ctx, listing.ReadDir)
+	return entries, errors.Join(readErr, listing.Close(), root.Close())
+}
+
+// readBucketBatches stops only at EOF or the overflow entry. A vanished entry can
+// consume a ReadDir slot without appearing in the returned batch.
+func readBucketBatches(ctx context.Context, readDir func(int) ([]os.DirEntry, error)) ([]os.DirEntry, error) {
+	const limit = maxBucketEntries + 1
+	var entries []os.DirEntry
+	for reads := 0; reads < limit; reads++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		batch, err := readDir(limit - len(entries))
+		entries = append(entries, batch...)
+		if errors.Is(err, io.EOF) {
+			return entries, ctx.Err()
+		}
+		if err := errors.Join(err, ctx.Err()); err != nil {
+			return nil, err
+		}
+		if len(entries) >= limit {
+			return entries, nil
+		}
+	}
+	return nil, io.ErrNoProgress
+}
+
+// recordIncompleteBucket records a non-certifying finding when a fixture bucket exceeds its
+// regular-file or directory-entry bound before every entry has been replayed.
+func recordIncompleteBucket(report *Report, ruleID, lang, bucket, fixture string, bound int, kind string) {
+	report.Findings = append(report.Findings, Finding{
+		Rule:     ruleID,
+		Language: lang,
+		Bucket:   bucket,
+		Fixture:  fixture,
+		Detail: fmt.Sprintf(
+			"incomplete replay: bucket %s/%s/%s exceeds %d %s; report is non-certifying",
+			ruleID, lang, bucket, bound, kind),
+	})
+}
+
+// recordChangedBucket records a non-certifying finding when a bucket's set of regular files
+// changes between its initial listing and the post-replay verification read.
+func recordChangedBucket(report *Report, ruleID, lang, bucket, fixture string) {
+	report.Findings = append(report.Findings, Finding{
+		Rule:     ruleID,
+		Language: lang,
+		Bucket:   bucket,
+		Fixture:  fixture,
+		Detail: fmt.Sprintf(
+			"incomplete replay: bucket %s/%s/%s changed during verification; report is non-certifying",
+			ruleID, lang, bucket),
+	})
+}
+
+// recordNonRegularEntry records a finding for a bucket entry that is neither a directory
+// nor a regular fixture file, such as a symbolic link or device node.
+func recordNonRegularEntry(report *Report, ruleID, lang, bucket, fixture string) {
+	report.Findings = append(report.Findings, Finding{
+		Rule:     ruleID,
+		Language: lang,
+		Bucket:   bucket,
+		Fixture:  fixture,
+		Detail:   fmt.Sprintf("entry %s is not a regular fixture file; skipped without replay", fixture),
+	})
 }
 
 // fixtureStage is the rule a bucket's fixtures are replayed for and the language they are
@@ -500,11 +864,13 @@ type fixtureStage struct {
 // rest of its bucket. It is staged where the scan reads its language (hiss.FixturePath): a
 // GitHub Actions workflow in .github/workflows, any other fixture at the root. An archive
 // fixture (archive.go) is staged as the files it holds, each at its own path.
-func (stage fixtureStage) reported(ctx context.Context, dir, name string) (result fixtureResult, err error) {
+func (stage fixtureStage) reported(
+	ctx context.Context, dir, name string, read func(context.Context, string) ([]byte, error),
+) (result fixtureResult, err error) {
 	result.name = name
-	data, err := contextopt.ReadSnapshot(ctx, filepath.Join(dir, name))
+	data, err := read(ctx, filepath.Join(dir, name))
 	if err != nil {
-		return result, fmt.Errorf("read fixture %s: %w", name, err)
+		return result, escapedError{fmt.Errorf("read fixture %s: %w", name, err)}
 	}
 	result.marked, result.markedReason, result.markerErr = parseFixtureMarker(data)
 	tmp, err := os.MkdirTemp("", "hiss-fixture-")

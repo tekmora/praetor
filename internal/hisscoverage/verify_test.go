@@ -1,11 +1,14 @@
 package hisscoverage
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"github.com/cordanaLLM/praetor/internal/hisscatalog"
 )
@@ -576,4 +579,103 @@ func TestVerifyIntentionalGapMarkerContract(t *testing.T) {
 	writeCorpusFixture(t, noReason, "HISS-01", "go", bucketGap, "no-reason.go", markedReasonlessGo)
 	requireFinding(t, "marker without reason", noReason, catalogFor("HISS-01", "go", StatePartial),
 		"no-reason.go", "reason")
+}
+
+// TestFindingStringEscapesControlCharacters verifies that terminal control sequences and
+// newlines in fixture names and details are escaped in Finding.String while raw fields stay
+// intact for JSON serialization.
+func TestFindingStringEscapesControlCharacters(t *testing.T) {
+	const rawName = "bad\x1b[31m\nnext.go"
+	var overflow Report
+	recordIncompleteBucket(&overflow, "HISS-01", "go", bucketPositive, rawName, maxFixturesPerBucket, "regular files")
+	assertEscapedFinding(t, overflow.Findings[0], rawName)
+
+	detailFinding := Finding{
+		Rule: "HISS-01", Language: "go", Bucket: bucketPositive, Fixture: rawName,
+		Detail: "entry " + rawName + " is not a regular fixture file; skipped without replay",
+	}
+	assertEscapedFinding(t, detailFinding, rawName)
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+	// The snapshot reader refuses a fixture path with control characters, so Verify fails with an
+	// error; that error names the fixture escaped, never with the raw terminal controls.
+	root := corpusRoot(t, "HISS-01", "go", bucketPositive, rawName, cleanGo)
+	_, err := Verify(t.Context(), root, catalogFor("HISS-01", "go", StateEnforced))
+	if err == nil {
+		t.Fatal("verify accepted a fixture path with control characters")
+	}
+	if strings.ContainsAny(err.Error(), "\x1b\n") || !strings.Contains(err.Error(), escapeControl(rawName)) {
+		t.Fatalf("verify error %q must name the fixture escaped", err.Error())
+	}
+}
+
+// TestFindingStringPreservesUnicodeAndEscapesInvalidBytes proves a finding prints printable Unicode as is and escapes invalid UTF-8 bytes.
+func TestFindingStringPreservesUnicodeAndEscapesInvalidBytes(t *testing.T) {
+	finding := Finding{Rule: "HISS-01", Language: "go", Bucket: bucketGap, Fixture: "雪\xff�\x80.go", Detail: "café"}
+	if got, want := finding.String(), `HISS-01/go gap/雪\xff�\x80.go: café`; got != want {
+		t.Fatalf("finding = %q, want %q", got, want)
+	}
+}
+
+// TestVerifyEscapesIntentionalGapReason proves the reason of an intentional gap prints its control characters escaped.
+func TestVerifyEscapesIntentionalGapReason(t *testing.T) {
+	root := corpusRoot(t, "HISS-01", "go", bucketPositive, "backed.go", recursiveGo)
+	body := strings.Replace(markedUnparsedGo, "partial syntax recovery gap", "partial\tgap\x1b[31m", 1)
+	writeCorpusFixture(t, root, "HISS-01", "go", bucketGap, "partial.go", body)
+	report, err := Verify(t.Context(), root, catalogFor("HISS-01", "go", StatePartial))
+	if err != nil || !report.Passed() {
+		t.Fatalf("marked gap: report=%+v err=%v", report, err)
+	}
+	const want = `HISS-01/go gap/partial.go: intentionally unparsed (partial\tgap\x1b[31m)`
+	if len(report.Unexamined) != 1 || report.Unexamined[0] != want {
+		t.Fatalf("unexamined = %q, want %q", report.Unexamined, want)
+	}
+}
+
+// TestClassifyBucketEntryEscapesStatError checks both copies of a listed name and the filesystem cause.
+func TestClassifyBucketEntryEscapesStatError(t *testing.T) {
+	const name = "bad\nname.go"
+	listing := fstest.MapFS{name: {}}
+	entries, err := listing.ReadDir(".")
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("list fixture: entries=%v err=%v", entries, err)
+	}
+	// A NUL in the parent forces Lstat to fail even when running with elevated privileges.
+	dir := filepath.Join(t.TempDir(), "parent\x00")
+	_, err = classifyBucketEntry(t.Context(), dir, entries[0])
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) || pathErr.Path != filepath.Join(dir, name) {
+		t.Fatalf("stat error must retain the original path error: %v", err)
+	}
+	if !errors.Is(err, pathErr.Err) {
+		t.Fatalf("stat error must retain the filesystem cause: %v", err)
+	}
+	if want := escapeControl("stat fixture " + name + ": " + pathErr.Error()); err.Error() != want {
+		t.Fatalf("stat error = %q, want %q", err.Error(), want)
+	}
+}
+
+// assertEscapedFinding checks that f.String escapes ESC and LF while JSON keeps f.Fixture raw.
+func assertEscapedFinding(t *testing.T, f Finding, wantRawFixture string) {
+	t.Helper()
+	rendered := f.String()
+	if strings.ContainsAny(rendered, "\x1b\n\r") {
+		t.Fatalf("Finding.String leaked raw control bytes: %q", rendered)
+	}
+	if !strings.Contains(rendered, `bad\x1b[31m\nnext.go`) {
+		t.Fatalf("Finding.String = %q, want escaped fixture name", rendered)
+	}
+	encoded, err := json.Marshal(f)
+	if err != nil {
+		t.Fatalf("marshal finding: %v", err)
+	}
+	var roundTrip Finding
+	if err := json.Unmarshal(encoded, &roundTrip); err != nil {
+		t.Fatalf("unmarshal finding: %v", err)
+	}
+	if roundTrip.Fixture != wantRawFixture {
+		t.Fatalf("JSON round-trip Fixture = %q, want raw %q", roundTrip.Fixture, wantRawFixture)
+	}
 }
