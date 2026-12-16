@@ -65,15 +65,6 @@ func OpenSnapshotDirectoryIn(ctx context.Context, root, rel string) (*SnapshotDi
 	return walkComponents(ctx, current, parts, OpenChildDirectory)
 }
 
-// openSnapshotAnchor retains the directory handle checked during acquisition.
-func openSnapshotAnchor(ctx context.Context, anchor string) (*SnapshotDirectory, error) {
-	file, err := util.OpenDirectoryFile(ctx, nil, anchor, true)
-	if err != nil {
-		return nil, err
-	}
-	return &SnapshotDirectory{File: file}, nil
-}
-
 // missingComponent marks only a failed child acquisition, never inspection or cleanup.
 type missingComponent struct{ error }
 

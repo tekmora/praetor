@@ -16,3 +16,12 @@ import (
 func statDescriptor(ctx context.Context, file *os.File) (os.FileInfo, error) {
 	return util.CheckedIO(ctx, file.Stat)
 }
+
+// openSnapshotAnchor retains the directory handle checked during acquisition.
+func openSnapshotAnchor(ctx context.Context, anchor string) (*SnapshotDirectory, error) {
+	file, err := util.OpenDirectoryFile(ctx, nil, anchor, true)
+	if err != nil {
+		return nil, err
+	}
+	return &SnapshotDirectory{File: file}, nil
+}

@@ -15,9 +15,3 @@ func directoryFlags(noFollow bool) int {
 	}
 	return DirectoryOpenFlags
 }
-
-// Go 1.27 OpenRoot takes no flags or descriptor. Make the last lookup "." so
-// the kernel (or Root's intermediate O_DIRECTORY lookup) refuses a swapped FIFO.
-func directoryRootName(path string) string {
-	return path + "/."
-}

@@ -148,3 +148,10 @@ func TestAuditSkillsConfiguredAliasMissingAndBackupOverflow(t *testing.T) {
 		t.Fatalf("backup overflow accepted: %+v %v", report, err)
 	}
 }
+
+func TestOptionalSkillRootJoinedMissing(t *testing.T) {
+	status := skillRootResult(skillRoot{}, errors.Join(os.ErrNotExist, context.Canceled))
+	if status.Status != "failed" || status.Error == "" {
+		t.Fatalf("lost optional root failure: %+v", status)
+	}
+}

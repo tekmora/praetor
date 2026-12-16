@@ -66,15 +66,6 @@ func windowsDirectoryStatus(err error, first bool) error {
 	return err
 }
 
-// MS-FSCC 2.4.15 places the UTF-16 name after two ULONGs, six 64-bit
-// timestamps and sizes, and three ULONGs for attributes, name length and EA size.
-const (
-	windowsDirAttributes = 2*4 + 6*8
-	windowsDirNameLength = windowsDirAttributes + 4
-	windowsDirReparseTag = windowsDirNameLength + 4
-	windowsDirNameStart  = windowsDirReparseTag + 4
-)
-
 func decodeWindowsDirectoryBlock(block []byte) ([]listedName, error) {
 	var names []listedName
 	for remaining := len(block)/windowsDirNameStart + 1; len(block) != 0 && remaining > 0; remaining-- {
@@ -83,10 +74,11 @@ func decodeWindowsDirectoryBlock(block []byte) ([]listedName, error) {
 			return nil, err
 		}
 		block = rest
-		name, err := windowsDirectoryName(record)
+		units, err := windowsDirectoryNameUnits(record)
 		if err != nil {
 			return nil, err
 		}
+		name := windows.UTF16ToString(units)
 		if name != "." && name != ".." {
 			attrs := binary.LittleEndian.Uint32(record[windowsDirAttributes:])
 			tag := binary.LittleEndian.Uint32(record[windowsDirReparseTag:])
@@ -97,34 +89,6 @@ func decodeWindowsDirectoryBlock(block []byte) ([]listedName, error) {
 		return nil, io.ErrNoProgress
 	}
 	return names, nil
-}
-
-// splitWindowsDirectoryRecord confines the name and attributes to one native record.
-func splitWindowsDirectoryRecord(block []byte) (record, rest []byte, err error) {
-	if len(block) < windowsDirNameStart {
-		return nil, nil, io.ErrUnexpectedEOF
-	}
-	next := binary.LittleEndian.Uint32(block)
-	if next == 0 {
-		return block, nil, nil
-	}
-	if next < windowsDirNameStart || next%8 != 0 || int64(next) > int64(len(block))-windowsDirNameStart {
-		return nil, nil, io.ErrUnexpectedEOF
-	}
-	return block[:next], block[next:], nil
-}
-
-func windowsDirectoryName(record []byte) (string, error) {
-	size := binary.LittleEndian.Uint32(record[windowsDirNameLength:])
-	if size == 0 || size%2 != 0 || int64(size) > int64(len(record))-windowsDirNameStart {
-		return "", io.ErrUnexpectedEOF
-	}
-	name := record[windowsDirNameStart:][:size]
-	units := make([]uint16, len(name)/2)
-	for i := range units {
-		units[i] = binary.LittleEndian.Uint16(name[2*i:])
-	}
-	return windows.UTF16ToString(units), nil
 }
 
 // windowsDirectoryKind uses the enumeration's attributes and reparse tag,

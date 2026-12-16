@@ -33,7 +33,7 @@ func ValidateCatalogProjectionContext(ctx context.Context, targetRoot string, ar
 		return err
 	}
 	for _, rel := range []string{archetypeDirName, filepath.Join(archetypeDirName, facetDirName)} {
-		if _, err := indexArchetypesWithSnapshots(ctx, root, filepath.Join(root, rel), snapshots, true); err != nil {
+		if _, err := indexArchetypesWithSnapshots(ctx, root, filepath.Join(root, rel), snapshots); err != nil {
 			return err
 		}
 	}

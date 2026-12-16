@@ -45,11 +45,7 @@ func acquireDirectory(check func() error, parent *os.Root, path string, noFollow
 			return nil, nil, err
 		}
 	}
-	open := os.OpenFile
-	if parent != nil {
-		open = parent.OpenFile
-	}
-	file, err := checkedCall(check, func() (*os.File, error) { return open(path, directoryFlags(noFollow), 0) })
+	file, err := openDirectoryHandle(check, parent, path, directoryFlags(noFollow))
 	if file == nil {
 		return nil, nil, err
 	}
@@ -61,6 +57,14 @@ func acquireDirectory(check func() error, parent *os.Root, path string, noFollow
 		return nil, nil, AfterOpen(errors.Join(err, file.Close(), check()))
 	}
 	return file, info, nil
+}
+
+func openDirectoryHandle(check func() error, parent *os.Root, path string, flags int) (*os.File, error) {
+	if parent == nil {
+		// #nosec G304 -- path is the caller's chosen directory boundary. Confined lookups use parent below.
+		return checkedCall(check, func() (*os.File, error) { return os.OpenFile(path, flags, 0) })
+	}
+	return checkedCall(check, func() (*os.File, error) { return parent.OpenFile(path, flags, 0) })
 }
 
 func inspectDirectory(check func() error, file *os.File, expected os.FileInfo) (os.FileInfo, error) {
@@ -104,11 +108,7 @@ func directoryRoot(check func() error, parent *os.Root, path string, noFollow bo
 	if err != nil {
 		return nil, err
 	}
-	open := os.OpenRoot
-	if parent != nil {
-		open = parent.OpenRoot
-	}
-	root, err := checkedCall(check, func() (*os.Root, error) { return open(directoryRootName(path)) })
+	root, err := openNamedRoot(check, parent, path)
 	if err == nil {
 		var after os.FileInfo
 		after, err = checkedCall(check, func() (os.FileInfo, error) { return root.Stat(".") })
@@ -123,6 +123,13 @@ func directoryRoot(check func() error, parent *os.Root, path string, noFollow bo
 		return nil, AfterOpen(err)
 	}
 	return root, nil
+}
+
+func openNamedRoot(check func() error, parent *os.Root, path string) (*os.Root, error) {
+	if parent == nil {
+		return checkedCall(check, func() (*os.Root, error) { return os.OpenRoot(path) })
+	}
+	return checkedCall(check, func() (*os.Root, error) { return parent.OpenRoot(path) })
 }
 
 // AfterOpen keeps a missing descriptor or failed close distinct from a missing

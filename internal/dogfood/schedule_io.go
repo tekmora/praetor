@@ -82,7 +82,7 @@ func readBoundedScheduleFile(r io.Reader, limit int64) ([]byte, error) {
 
 func openScheduleState(ctx context.Context, path string, create bool) (*os.Root, error) {
 	root, err := openSuiteDirectory(ctx, path)
-	if errors.Is(err, os.ErrNotExist) && create {
+	if util.SoleNotExist(err) && create {
 		if _, err = createSuiteRun(ctx, path); err != nil {
 			return nil, err
 		}
@@ -100,7 +100,7 @@ func openScheduleState(ctx context.Context, path string, create bool) (*os.Root,
 		}
 	}
 	if err != nil {
-		return nil, errors.Join(err, root.Close())
+		return nil, util.AfterOpen(errors.Join(err, root.Close()))
 	}
 	return root, nil
 }
@@ -163,7 +163,7 @@ func readScheduleState(ctx context.Context, root *os.Root) (*scheduleState, erro
 	if err := json.Unmarshal(data, &state); err != nil {
 		return nil, errors.New("invalid schedule state types")
 	}
-	return &state, validateScheduleState(&state, root.Name())
+	return &state, validateScheduleState(&state, filepath.Clean(root.Name()))
 }
 
 func validateScheduleState(state *scheduleState, dir string) error {

@@ -39,6 +39,28 @@ func retryInterrupted(ctx context.Context, call func() (int, error)) (int, error
 	return n, last
 }
 
+// openSnapshotAnchor uses the same bounded native attempts as the child walk.
+func openSnapshotAnchor(ctx context.Context, anchor string) (*SnapshotDirectory, error) {
+	return openUnixAnchor(ctx, anchor, unix.Openat, unix.Fstat)
+}
+
+func openUnixAnchor(ctx context.Context, anchor string, openat func(int, string, int, uint32) (int, error),
+	fstat func(int, *unix.Stat_t) error,
+) (*SnapshotDirectory, error) {
+	file, err := openUnixAt(ctx, unix.AT_FDCWD, "", anchor, listDirectory, openat)
+	if err != nil {
+		return nil, err
+	}
+	info, err := statUnixDescriptor(ctx, file, fstat)
+	if err == nil && !info.IsDir() {
+		err = util.ErrNotDirectoryComponent
+	}
+	if err = errors.Join(err, ctx.Err()); err != nil {
+		return nil, util.AfterOpen(errors.Join(err, file.Close(), ctx.Err()))
+	}
+	return &SnapshotDirectory{File: file}, nil
+}
+
 // openNativeLeaf acquires a flat leaf relative to a live descriptor. A directory lookup
 // refuses other types in the kernel, and a substituted FIFO cannot block either kind.
 func openNativeLeaf(ctx context.Context, parent uintptr, parentName, name string, access leafAccess) (*os.File, error) {
@@ -49,14 +71,20 @@ func openNativeLeaf(ctx context.Context, parent uintptr, parentName, name string
 func openUnixLeaf(ctx context.Context, parent uintptr, parentName, name string, access leafAccess,
 	openat func(int, string, int, uint32) (int, error),
 ) (*os.File, error) {
+	if parent > math.MaxInt {
+		return nil, &os.PathError{Op: "openat", Path: name, Err: unix.EBADF}
+	}
+	return openUnixAt(ctx, int(parent), parentName, name, access, openat)
+}
+
+// openUnixAt accepts AT_FDCWD for an absolute anchor or a checked parent descriptor.
+func openUnixAt(ctx context.Context, parentFD int, parentName, name string, access leafAccess,
+	openat func(int, string, int, uint32) (int, error),
+) (*os.File, error) {
 	flags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NONBLOCK | unix.O_NOFOLLOW
 	if access == listDirectory {
 		flags = util.DirectoryOpenFlags | unix.O_NOFOLLOW
 	}
-	if parent > math.MaxInt {
-		return nil, &os.PathError{Op: "openat", Path: name, Err: unix.EBADF}
-	}
-	parentFD := int(parent)
 	owned := -1
 	fd, err := retryInterrupted(ctx, func() (int, error) {
 		fd, err := openat(parentFD, name, flags, 0)

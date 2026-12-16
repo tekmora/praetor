@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cordanaLLM/praetor/internal/util"
 	"golang.org/x/sys/unix"
 )
 
@@ -318,5 +319,45 @@ func TestFinalNativeAttemptCancellation(t *testing.T) {
 		if calls != 8 || !errors.Is(err, last) || !errors.Is(err, context.Canceled) {
 			t.Errorf("attempt eight returning %v: calls=%d err=%v", final, calls, err)
 		}
+	}
+}
+
+func TestUnixAnchorInterruptedAcquisition(t *testing.T) {
+	anchor, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	opens, stats := 0, 0
+	open := func(fd int, path string, flags int, mode uint32) (int, error) {
+		opens++
+		if fd != unix.AT_FDCWD || path != anchor || flags != util.DirectoryOpenFlags|unix.O_NOFOLLOW {
+			t.Fatalf("anchor open: fd=%d path=%q flags=%#x", fd, path, flags)
+		}
+		if opens == 1 {
+			return -1, unix.EINTR
+		}
+		return unix.Openat(fd, path, flags, mode)
+	}
+	dir, err := openUnixAnchor(ctx, anchor, open, func(int, *unix.Stat_t) error {
+		stats++
+		cancel()
+		return unix.EINTR
+	})
+	if dir != nil || opens != 2 {
+		t.Fatalf("unexpected anchor=%v opens=%d err=%v", dir, opens, err)
+	}
+	requireCanceledInterruption(t, stats, err)
+}
+
+func TestUnixAnchorOpenAttemptBound(t *testing.T) {
+	calls := 0
+	dir, err := openUnixAnchor(t.Context(), t.TempDir(), func(int, string, int, uint32) (int, error) {
+		calls++
+		return -1, unix.EINTR
+	}, unix.Fstat)
+	if dir != nil || calls != maxNativeAttempts || !errors.Is(err, unix.EINTR) {
+		t.Fatalf("anchor=%v calls=%d err=%v", dir, calls, err)
 	}
 }

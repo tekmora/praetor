@@ -238,3 +238,13 @@ func TestStableCopy_ExceededByteBoundSentinel(t *testing.T) {
 		t.Fatalf("expected stableCopy over limit to wrap util.ErrFileTooLarge, got %v", copyErr)
 	}
 }
+
+func TestOpenDirectoryPreservesRootName(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := snapshotDirectory(t, dir).Name(); got != dir {
+		t.Fatalf("root name = %q, want %q", got, dir)
+	}
+}

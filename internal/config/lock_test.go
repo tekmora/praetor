@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -388,5 +389,34 @@ func TestReadLockPinnedVersion_3D(t *testing.T) {
 	noPinRoot, _ := writeConfigLockFixture(t, noPinDoc)
 	if got, ok := ReadLockPinnedVersion(t.Context(), noPinRoot); ok || got != "" {
 		t.Errorf("ReadLockPinnedVersion on unpinned lock = (%q, %v), want (\"\", false)", got, ok)
+	}
+}
+
+// Move the catalog at the listing's final context check, before any file read.
+// Match the caller so unrelated context checks cannot change the timing.
+type moveListedCatalog struct {
+	context.Context
+	path  string
+	moved bool
+}
+
+func (c *moveListedCatalog) Err() error {
+	pc, _, _, ok := runtime.Caller(1)
+	if !c.moved && ok && strings.HasSuffix(runtime.FuncForPC(pc).Name(), ".readArchetypeEntries") {
+		if err := os.Rename(c.path, c.path+".moved"); err != nil {
+			return err
+		}
+		c.moved = true
+	}
+	return c.Context.Err()
+}
+
+func TestOptionalArchetypeIndexDisappearsAfterListing(t *testing.T) {
+	root := t.TempDir()
+	writeLockTestCatalog(t, root, "framework.yaml", lockTestSource)
+	ctx := &moveListedCatalog{Context: t.Context(), path: filepath.Join(root, archetypeDirName)}
+	index, err := optionalArchetypeIndex(ctx, root, archetypeDirName)
+	if !ctx.moved || index != nil || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("listed catalog disappeared: moved=%v index=%v err=%v", ctx.moved, index, err)
 	}
 }

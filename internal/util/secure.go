@@ -738,7 +738,7 @@ func MkdirSecure(path string, perm os.FileMode) error {
 // restrictOpened opens a directory a private writer created and applies restrictFileAccess
 // to it, then closes it.
 func restrictOpened(parent *os.Root, path string, perm os.FileMode) (err error) {
-	dir, _, err := acquireDirectory(directoryDeadline(), parent, path, parent == nil)
+	dir, _, err := acquireDirectory(directoryDeadline(), parent, path, false)
 	if err != nil {
 		return fmt.Errorf("util: open directory to restrict it: %w", err)
 	}

@@ -74,13 +74,7 @@ func checkSnapshotDirectoryAcquisition(t *testing.T, ctx context.Context, root, 
 }
 
 func TestSnapshotDirectoryFilesystemRoot(t *testing.T) {
-	root, err := filepath.Abs(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for filepath.Dir(root) != root {
-		root = filepath.Dir(root)
-	}
+	root := filepath.VolumeName(t.TempDir()) + string(filepath.Separator)
 	dir, err := OpenSnapshotDirectoryIn(context.Background(), root, ".")
 	if err != nil {
 		t.Fatal(err)

@@ -1,2 +1,2 @@
 type: fixed
-title: HISS coverage and workflow readers refuse blocking named pipes and preserve cancellation, inspection and cleanup errors when a path disappears
+title: HISS and workflow readers refuse named pipes, bound interrupted snapshot opens and preserve errors after acquisition. Schedules reopen saved state, and MkdirSecure follows directory links.

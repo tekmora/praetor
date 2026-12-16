@@ -35,7 +35,7 @@ func DiscoverGoModules(ctx context.Context, repoPath string) []string {
 // DiscoverGoModulesChecked finds bounded modules and reports incomplete discovery.
 func DiscoverGoModulesChecked(ctx context.Context, repoPath string) ([]string, error) {
 	dirs, err := parseGoWork(ctx, filepath.Join(repoPath, "go.work"))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err != nil && !util.SoleNotExist(err) {
 		return nil, err
 	}
 	modules, err := existingGoModules(repoPath, dirs)
