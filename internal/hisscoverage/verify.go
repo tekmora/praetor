@@ -636,7 +636,7 @@ func replayOneEntry(
 			maxFixturesPerBucket, "regular files")
 		return true, nil
 	}
-	result, err := staged.reported(ctx, dir, name)
+	result, err := staged.reported(ctx, dir, name, contextopt.ReadSnapshot)
 	if err != nil {
 		return false, err
 	}
@@ -864,11 +864,13 @@ type fixtureStage struct {
 // rest of its bucket. It is staged where the scan reads its language (hiss.FixturePath): a
 // GitHub Actions workflow in .github/workflows, any other fixture at the root. An archive
 // fixture (archive.go) is staged as the files it holds, each at its own path.
-func (stage fixtureStage) reported(ctx context.Context, dir, name string) (result fixtureResult, err error) {
+func (stage fixtureStage) reported(
+	ctx context.Context, dir, name string, read func(context.Context, string) ([]byte, error),
+) (result fixtureResult, err error) {
 	result.name = name
-	data, err := contextopt.ReadSnapshot(ctx, filepath.Join(dir, name))
+	data, err := read(ctx, filepath.Join(dir, name))
 	if err != nil {
-		return result, fmt.Errorf("read fixture %s: %w", escapeControl(name), err)
+		return result, escapedError{fmt.Errorf("read fixture %s: %w", name, err)}
 	}
 	result.marked, result.markedReason, result.markerErr = parseFixtureMarker(data)
 	tmp, err := os.MkdirTemp("", "hiss-fixture-")

@@ -239,6 +239,38 @@ func TestListBucketEntriesEscapesReadError(t *testing.T) {
 	}
 }
 
+// TestListBucketEntriesEscapesRootNewline checks the root in both the bucket path and the listing cause.
+func TestListBucketEntriesEscapesRootNewline(t *testing.T) {
+	dir := bucketPath("root\nname", "HISS-01", "go", bucketPositive)
+	ctx := withBucketReader(t.Context(), func(_ context.Context, path string) ([]os.DirEntry, error) {
+		return nil, &os.PathError{Op: "open", Path: path, Err: fs.ErrPermission}
+	})
+	_, err := listBucketEntries(ctx, dir)
+	escaped := bucketPath(`root\nname`, "HISS-01", "go", bucketPositive)
+	want := "read fixtures " + escaped + ": open " + escaped + ": " + fs.ErrPermission.Error()
+	if err == nil || err.Error() != want {
+		t.Fatalf("listing error = %q, want %q", err, want)
+	}
+}
+
+// TestReportedEscapesUnreadableFixture checks both copies of the line separator and the original permission error.
+func TestReportedEscapesUnreadableFixture(t *testing.T) {
+	const name = "bad\u2028name.go"
+	read := func(_ context.Context, path string) ([]byte, error) {
+		return nil, &os.PathError{Op: "open", Path: path, Err: fs.ErrPermission}
+	}
+	_, err := (fixtureStage{}).reported(t.Context(), bucketPositive, name, read)
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) || pathErr.Path != filepath.Join(bucketPositive, name) || !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("read error lost filesystem cause: %v", err)
+	}
+	const escaped = `bad\u2028name.go`
+	want := "read fixture " + escaped + ": open " + filepath.Join(bucketPositive, escaped) + ": " + fs.ErrPermission.Error()
+	if err.Error() != want {
+		t.Fatalf("read error = %q, want %q", err.Error(), want)
+	}
+}
+
 // TestReadBucketBatchesRejectsNoProgress proves a reader that returns empty batches without EOF fails within the listing bound.
 func TestReadBucketBatchesRejectsNoProgress(t *testing.T) {
 	reads := 0
