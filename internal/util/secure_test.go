@@ -927,6 +927,7 @@ func TestValidateExecArg_3D(t *testing.T) {
 func TestMkdirSecureFollowsLeafSymlink(t *testing.T) {
 	root := t.TempDir()
 	target, link := filepath.Join(root, "real"), filepath.Join(root, "cache")
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission, go_file-permissions_rule-mkdir -- the link target keeps 0o755 so the test proves MkdirSecure does not change a followed target's mode
 	if err := os.Mkdir(target, 0o755); err != nil {
 		t.Fatal(err)
 	}

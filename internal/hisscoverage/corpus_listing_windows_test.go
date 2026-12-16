@@ -24,6 +24,7 @@ func TestWindowsListingChecksCancellationBetweenRefills(t *testing.T) {
 	const count = 384
 	for i := range count {
 		name := fmt.Sprintf("%s%03d", strings.Repeat("x", 96), i)
+		// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a fixture directory needs the owner search bit; 0o700 is least privilege
 		if err := os.Mkdir(filepath.Join(root, name), 0o700); err != nil {
 			t.Fatal(err)
 		}

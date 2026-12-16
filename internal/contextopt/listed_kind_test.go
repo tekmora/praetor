@@ -73,6 +73,7 @@ func checkCanceledComponentWalk(t *testing.T, openErr error) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	root := t.TempDir()
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a fixture directory needs the owner search bit; 0o700 is least privilege
 	if err := os.Mkdir(filepath.Join(root, "child"), 0o700); err != nil {
 		t.Fatal(err)
 	}

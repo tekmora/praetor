@@ -22,6 +22,7 @@ func TestScanWorkflowActionsCanceledMissingDirectory(t *testing.T) {
 
 func TestScanWorkflowActionsCanceledEmptyDirectory(t *testing.T) {
 	repo := t.TempDir()
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a fixture directory needs the owner search bit; 0o700 is least privilege
 	if err := os.MkdirAll(filepath.Join(repo, ".github", "workflows"), 0o700); err != nil {
 		t.Fatal(err)
 	}

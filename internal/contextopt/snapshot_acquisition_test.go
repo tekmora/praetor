@@ -16,6 +16,7 @@ func TestSnapshotDirectoryAcquisition(t *testing.T) {
 	ctx := context.Background()
 	parent := t.TempDir()
 	root := filepath.Join(parent, "fixtures")
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a fixture directory needs the owner search bit; 0o700 is least privilege
 	if err := os.Mkdir(root, 0o700); err != nil {
 		t.Fatal(err)
 	}
