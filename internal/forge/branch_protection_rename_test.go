@@ -7,10 +7,43 @@ package forge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 )
+
+// TestInFlightWorkflowContexts compares all producers even when only the checkout runs a merge queue.
+func TestInFlightWorkflowContexts(t *testing.T) {
+	root, base := committedWorkflowRepo(t, map[string]string{".github/workflows/ci.yml": prWorkflow("CI")})
+	queued := strings.Replace(prWorkflow("CI"), "on:\n  pull_request:", "on: [pull_request, merge_group]", 1)
+	writeWorkflowFixture(t, root, "ci.yml", queued+"  extra:\n    name: Extra\n")
+	added, err := AddedWorkflowContexts(t.Context(), root, base, "acme/widgets")
+	if err != nil || !slices.Equal(added, []string{"Extra"}) {
+		t.Fatalf("changed trigger and new job = %q, %v", added, err)
+	}
+	writeWorkflowFixture(t, root, "ci.yml", prWorkflow("Replacement"))
+	if added, err := AddedWorkflowContexts(t.Context(), root, base, "acme/widgets"); err != nil || len(added) != 0 {
+		t.Fatalf("replacement treated as addition = %q, %v", added, err)
+	}
+}
+
+// TestInFlightInventory keeps the check past the 256-entry ruleset reference limit.
+func TestInFlightInventory(t *testing.T) {
+	root, base := committedWorkflowRepo(t, nil)
+	for file := 0; file < 5; file++ {
+		var jobs strings.Builder
+		jobs.WriteString("on: pull_request\njobs:\n")
+		for job := 0; job < maxJobsPerFile; job++ {
+			fmt.Fprintf(&jobs, "  check_%d_%d: {}\n", file, job)
+		}
+		writeWorkflowFixture(t, root, fmt.Sprintf("ci%d.yml", file), jobs.String())
+	}
+	added, err := AddedWorkflowContexts(t.Context(), root, base, "acme/widgets")
+	if err != nil || len(added) != 5*maxJobsPerFile {
+		t.Fatalf("got %d additions, %v", len(added), err)
+	}
+}
 
 func TestStatusCheckRenameAllowance(t *testing.T) {
 	rename := StatusContextRename{Old: "Old", New: "New"}
@@ -30,7 +63,8 @@ func TestStatusCheckRenameAllowance(t *testing.T) {
 		{"multiple windows", []string{"New"}, map[string][]string{"Old": {"ruleset"}}, []StatusContextRename{rename, {Old: "Other", New: "Another"}}, ProtectionDrift},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			finding := checksFindingWithRenames(tc.declared, tc.live, tc.renames)
+			e := liveEnforcement{checks: tc.live}
+			finding := e.statusFindings(tc.declared, tc.renames, nil)[0]
 			if finding.Verdict != tc.want {
 				t.Fatalf("finding = %+v, want %s", finding, tc.want)
 			}

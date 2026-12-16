@@ -149,6 +149,24 @@ func contextDifference(left, right []string) []string {
 	return slices.DeleteFunc(slices.Clone(left), func(name string) bool { return slices.Contains(right, name) })
 }
 
+// AddedWorkflowContexts returns pure additions relative to the fetched default branch.
+// Compare all producers before queue selection, without injecting policy-only names.
+// A replacement needs the existing rename proof and cannot qualify as an addition.
+func AddedWorkflowContexts(ctx context.Context, root, commit, repository string) ([]string, error) {
+	before, err := RequiredStatusContextsAt(ctx, root, commit, repository)
+	if err != nil {
+		return nil, err
+	}
+	after, err := RequiredStatusContextsIn(ctx, root, repository)
+	if err != nil {
+		return nil, err
+	}
+	if len(contextDifference(before, after)) != 0 {
+		return nil, nil
+	}
+	return contextDifference(after, before), nil
+}
+
 // UnreportedStatusContexts returns the required status contexts declared in root that the
 // default branch does not report yet, either because the fetched default-branch commit does not
 // declare them in a workflow that removed no existing check, or because report shows their

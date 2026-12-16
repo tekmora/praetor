@@ -1282,3 +1282,131 @@ func TestAuditRepositoryVisibility_Boundary_ForgeReadErrorSkips(t *testing.T) {
 		t.Fatalf("a forge read error reported pass or fail:\n%s", out)
 	}
 }
+
+const windowsJob = "  windows:\n    name: Windows transport errors\n    runs-on: windows-latest\n    steps:\n      - run: make\n"
+
+// inFlightFixture records a default branch with a completed CI run, then changes its jobs locally.
+func inFlightFixture(t *testing.T, before, after string, extra map[string]string, live ...string) *auditFixture {
+	t.Helper()
+	stub := &forgeStub{
+		rulesets: liveRuleset(t, declaredProtection(false), live, "active"),
+		runs:     map[string]map[string]any{"ci.yml": completedMainRunsPage()},
+	}
+	f := protectedFixture(t, false, "", stub)
+	if before != ciWorkflow {
+		f.commitWorkflows(t, map[string]string{"ci.yml": before})
+	}
+	f.recordOriginMain(t)
+	runFixtureGitOutput(t, f.dir, f.gitEnv, "checkout", "-b", "feature")
+	workflows := map[string]string{"ci.yml": after}
+	for name, content := range extra {
+		workflows[name] = content
+	}
+	f.commitWorkflows(t, workflows)
+	return f
+}
+
+// trackFeature records the feature branch as of the given revision without contacting a remote.
+func (f *auditFixture) trackFeature(t *testing.T, revision string) {
+	t.Helper()
+	runFixtureGitOutput(t, f.dir, f.gitEnv, "update-ref", "refs/remotes/origin/feature", revision)
+}
+
+// TestAuditLiveBranchProtection_InFlight checks the pending line and keeps unrelated drift blocking.
+func TestAuditLiveBranchProtection_InFlight(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		extra map[string]string
+		live  []string
+		drift string
+	}{
+		{"one new job", nil, []string{"CI"}, ""},
+		{"two workflows", map[string]string{"other.yml": prJobWorkflow("Other")}, []string{"CI"}, ""},
+		{"missing existing check", nil, nil, "missing: CI"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := inFlightFixture(t, ciWorkflow, ciWorkflow+windowsJob, tc.extra, tc.live...)
+			f.trackFeature(t, "HEAD")
+			out, err := f.audit(t)
+			if tc.drift != "" {
+				mustErrContain(t, err, tc.drift)
+			} else if err != nil {
+				t.Fatalf("pushed addition failed: %v", err)
+			}
+			const prefix = "[INFO] Live branch protection of main:"
+			if strings.Count(out, prefix) != 1 || strings.Contains(out, "pending rename window") {
+				t.Fatalf("want one pending addition report: %s", out)
+			}
+			_, rest, _ := strings.Cut(out, prefix)
+			line, _, _ := strings.Cut(rest, "\n")
+			mustContain(t, line, "Windows transport errors", "after merge", "praetorctl sync --remote")
+			if tc.extra != nil {
+				mustContain(t, line, "Other")
+			}
+		})
+	}
+}
+
+// TestAuditLiveBranchProtection_InFlightGuards keeps missing checks blocking without proof of a pushed addition.
+func TestAuditLiveBranchProtection_InFlightGuards(t *testing.T) {
+	for _, tc := range []struct {
+		name, tracking string
+		before, after  string
+	}{
+		{"default branch", "", ciWorkflow, ciWorkflow + windowsJob},
+		{"detached", "HEAD", ciWorkflow, ciWorkflow + windowsJob},
+		{"unpublished", "", ciWorkflow, ciWorkflow + windowsJob},
+		{"tracking behind", "origin/main", ciWorkflow, ciWorkflow + windowsJob},
+		{"already on main", "HEAD", ciWorkflow + windowsJob, ciWorkflow + windowsJob + "\n"},
+		{"removed live job", "HEAD", ciWorkflow, "on: pull_request\njobs:\n" + windowsJob},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := inFlightFixture(t, tc.before, tc.after, nil, "CI")
+			if tc.tracking != "" {
+				f.trackFeature(t, tc.tracking)
+			}
+			switch tc.name {
+			case "default branch":
+				// Keep HEAD at origin/main so only the branch name rules out the allowance.
+				runFixtureGitOutput(t, f.dir, f.gitEnv, "checkout", "main")
+				writeFixtureFile(t, f.dir, ".github/workflows/ci.yml", tc.after)
+				writeDeclaredRuleset(t, f.dir, declaredProtection(false))
+			case "detached":
+				runFixtureGitOutput(t, f.dir, f.gitEnv, "checkout", "--detach")
+			}
+			_, err := f.audit(t)
+			mustErrContain(t, err, "missing: Windows transport errors")
+		})
+	}
+}
+
+// TestAuditLiveBranchProtection_InFlightMixed keeps an explicit check and a non-status property strict.
+func TestAuditLiveBranchProtection_InFlightMixed(t *testing.T) {
+	f := inFlightFixture(t, ciWorkflow, ciWorkflow+windowsJob, nil, "CI")
+	f.trackFeature(t, "HEAD")
+	manifest, err := config.LoadManifest(f.manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := openActionsForge(t.Context(), f.dir, manifest.Repository, false)
+	live.runs = auditWorkflowRuns(t.Context(), manifest, f.dir, live)
+	for _, tc := range []struct {
+		name, drift string
+		signed      bool
+		declared    []string
+	}{
+		{"unprovided", "missing: external/check", false, []string{"external/check"}},
+		{"signed commits", "Signed commits: declared required", true, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := config.DefaultPolicy()
+			policy.BranchProtection = declaredProtection(tc.signed)
+			policy.BranchProtection.StatusContexts = tc.declared
+			out, err := captureStdout(t, func() error {
+				return auditLiveBranchProtection(t.Context(), manifest, f.dir, policy, live)
+			})
+			mustErrContain(t, err, tc.drift)
+			mustContain(t, out, "Windows transport errors", "praetorctl sync --remote")
+		})
+	}
+}

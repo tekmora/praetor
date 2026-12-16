@@ -272,6 +272,14 @@ and still compares with the report (`TestAuditLiveBranchProtection_NoCommonAnces
 A check that the default branch does report and the live protection lacks fails the audit
 (`TestAuditLiveBranchProtection_Negative_NewCheckWithoutRenameFails`).
 
+On a pushed feature branch, the audit reports new required checks missing from live protection
+together on one `[INFO]` line. The branch must be checked out by name, with `HEAD` equal to
+`origin/<feature branch>`. The checkout's workflows must produce the new checks and retain
+the checks produced by `origin/<default branch>`. This covers a job added to a workflow that
+already runs on the default branch. Other drift still fails the audit. After merge, run
+`praetorctl plan --remote` and then `praetorctl sync --remote` from an up-to-date checkout of
+the default branch (`TestAuditLiveBranchProtection_InFlight`).
+
 One pending context rename may pass while the forge still requires its old name. The fetched
 default branch must prove that the same workflow path and job ID changed one required context
 into another, or that the same workflow wrapped its sole changed context in a reusable caller

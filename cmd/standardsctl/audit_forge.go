@@ -200,6 +200,13 @@ func auditProtectionTarget(ctx context.Context, rootDir string, manifest *config
 	if commit == "" {
 		return pendingProtectionRenames(ctx, rootDir, "", ref, target, nil, report)
 	}
+	target.additions, err = pushedWorkflowAdditions(ctx, rootDir, commit, target)
+	if errors.Is(err, forge.ErrCommittedWorkflowAbsent) {
+		return target, absentWorkflowNote(ref, err), nil
+	}
+	if err != nil {
+		return protectionTarget{}, nil, fmt.Errorf("discover added status checks since %s: %w", ref, err)
+	}
 	ancestor, err := util.RunGitProbe(ctx, rootDir, 128, "merge-base", "HEAD", commit)
 	if err != nil {
 		note := fmt.Sprintf("[INFO] Pending status check renames not evaluated: no common ancestor of HEAD and %s (%v).", ref, err)
@@ -215,6 +222,27 @@ func auditProtectionTarget(ctx context.Context, rootDir string, manifest *config
 		return protectionTarget{}, nil, fmt.Errorf("discover pending status check renames from %s: %w", ref, err)
 	}
 	return pendingProtectionRenames(ctx, rootDir, commit, ref, target, renamed, report)
+}
+
+// pushedWorkflowAdditions requires a named feature branch at its exact origin tip.
+func pushedWorkflowAdditions(ctx context.Context, rootDir, commit string, target protectionTarget) ([]string, error) {
+	ref, status, err := util.RunGitProbeStatus(ctx, rootDir, 4096, "symbolic-ref", "--quiet", "HEAD")
+	if err != nil || status != 0 {
+		return nil, err
+	}
+	branch, named := strings.CutPrefix(strings.TrimSpace(string(ref.Stdout)), "refs/heads/")
+	if !named || branch == target.branch {
+		return nil, nil
+	}
+	tracking, err := util.ResolveGitCommit(ctx, rootDir, "refs/remotes/origin/"+branch)
+	if err != nil || tracking == "" {
+		return nil, err
+	}
+	head, err := util.ResolveGitCommit(ctx, rootDir, "HEAD")
+	if err != nil || tracking != head {
+		return nil, err
+	}
+	return forge.AddedWorkflowContexts(ctx, rootDir, commit, target.repository)
 }
 
 // firstRunReport returns the first workflow run report in runs, or nil if runs is empty.
@@ -249,6 +277,8 @@ func pendingProtectionRenames(ctx context.Context, rootDir, commit, ref string, 
 	if err != nil {
 		return protectionTarget{}, nil, fmt.Errorf("read unreported status checks from %s: %w", ref, err)
 	}
+	// Keep pushed additions in the full app-aware comparison, even for an unreported file.
+	unreported = slices.DeleteFunc(unreported, func(name string) bool { return slices.Contains(target.additions, name) })
 	target, notes = excuseUnreportedChecks(commit, ref, target, unreported, report != nil, notes)
 	return target, notes, nil
 }
@@ -383,33 +413,36 @@ func liveProtectionVerdict(target protectionTarget, live *forge.LiveBranchProtec
 		return nil
 	}
 	var drift []string
+	var additions, rename bool
 	for _, finding := range findings {
-		if finding.Verdict == forge.ProtectionDrift {
+		switch finding.Verdict {
+		case forge.ProtectionDrift:
 			drift = append(drift, "  "+describeProtectionFinding(finding))
-		}
-	}
-	for _, finding := range findings {
-		if finding.Verdict == forge.ProtectionPending {
-			fmt.Printf("[INFO] Live branch protection of %s: %s\n", target.branch, describeProtectionFinding(finding))
-		}
-		if finding.Verdict == forge.ProtectionStricter {
+		case forge.ProtectionPending:
+			line := describeProtectionFinding(finding)
+			if finding.Property == forge.InFlightStatusChecks {
+				additions = true
+				line += fmt.Sprintf(". Run 'praetorctl plan --remote' then 'praetorctl sync --remote' after merge from an up-to-date checkout of %s.", target.branch)
+			} else {
+				rename = true
+			}
+			fmt.Printf("[INFO] Live branch protection of %s: %s\n", target.branch, line)
+		case forge.ProtectionStricter:
 			fmt.Printf("[PASS] Live branch protection of %s: live is stricter than declared: %s declared %s, live %s\n",
 				target.branch, finding.Property, finding.Declared, finding.Live)
 		}
 	}
-	if len(drift) == 0 {
-		for _, finding := range findings {
-			if finding.Verdict == forge.ProtectionPending {
-				fmt.Printf("[PASS] Live branch protection of %s: declared policy satisfied within one pending rename window (%s).\n", target.branch, describeMechanisms(live))
-				return nil
-			}
-		}
+	switch {
+	case len(drift) != 0:
+		return fmt.Errorf("[FAIL] Live branch protection of %s on GitHub does not match the declared policy (%s):\n%s\n%s",
+			target.branch, describeMechanisms(live), strings.Join(drift, "\n"), fmt.Sprintf(liveProtectionReconcileHint, target.branch))
+	case rename:
+		fmt.Printf("[PASS] Live branch protection of %s: declared policy satisfied within one pending rename window (%s).\n", target.branch, describeMechanisms(live))
+	case !additions:
 		fmt.Printf("[PASS] Live branch protection of %s compared with the forge: GitHub enforces every declared property (%s).\n",
 			target.branch, describeMechanisms(live))
-		return nil
 	}
-	return fmt.Errorf("[FAIL] Live branch protection of %s on GitHub does not match the declared policy (%s):\n%s\n%s",
-		target.branch, describeMechanisms(live), strings.Join(drift, "\n"), fmt.Sprintf(liveProtectionReconcileHint, target.branch))
+	return nil
 }
 
 // auditActionsPermissions prints the permission check and returns the failure of a drifted one.

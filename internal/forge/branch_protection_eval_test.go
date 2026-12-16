@@ -330,6 +330,35 @@ func TestEvaluateBranchProtection_StatusChecksApp_PositiveAndNegativeDrift(t *te
 	}
 }
 
+// TestInFlightAppBinding distinguishes an absent check from one required under the wrong app.
+func TestInFlightAppBinding(t *testing.T) {
+	policy := declaredHighSecurity()
+	policy.StatusChecksApp = "github-actions"
+	contexts := []string{"CI", "New"}
+	for _, tc := range []struct {
+		name string
+		live *LiveBranchProtection
+	}{
+		{"ruleset", matchingRuleset(t)},
+		{"legacy", &LiveBranchProtection{Legacy: &LegacyBranchProtection{
+			RequiredStatusChecks: &LegacyStatusChecks{Contexts: []string{"CI"}},
+		}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			findings, err := EvaluateBranchProtectionWithPending(policy, contexts, tc.live, nil, contexts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checks := findingOf(t, findings, "Required status checks")
+			pending := findingOf(t, findings, InFlightStatusChecks)
+			if checks.Verdict != ProtectionDrift || !strings.Contains(checks.Live, "missing: CI") ||
+				pending.Verdict != ProtectionPending || pending.Declared != "New" {
+				t.Fatalf("wrong app or absent check misclassified: %+v, %+v", checks, pending)
+			}
+		})
+	}
+}
+
 // Positive: planted live-only require_extra_approval_for_unattributed_changes true with
 // nothing declared passes as stricter finding, not drift.
 func TestEvaluateBranchProtection_Positive_LiveOnlyExtraApprovalStricter(t *testing.T) {

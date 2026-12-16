@@ -15,6 +15,9 @@ import (
 // ProtectionVerdict classifies one declared branch protection property against the branch.
 type ProtectionVerdict string
 
+// InFlightStatusChecks identifies the pending additions that need a post-merge sync.
+const InFlightStatusChecks = "In-flight status checks"
+
 const (
 	// ProtectionEnforced means the branch enforces the property as declared.
 	ProtectionEnforced ProtectionVerdict = "enforced"
@@ -27,7 +30,7 @@ const (
 	ProtectionStricter ProtectionVerdict = "stricter"
 	// ProtectionNotRequired means the property is neither declared nor enforced.
 	ProtectionNotRequired ProtectionVerdict = "not-required"
-	// ProtectionPending means one renamed context still requires its previous name live.
+	// ProtectionPending marks a proven rename or a pushed addition awaiting protection.
 	ProtectionPending ProtectionVerdict = "pending"
 )
 
@@ -77,6 +80,7 @@ type liveEnforcement struct {
 	deletionBlocked, forcePushBlocked    liveFlag
 	reviews                              liveCount
 	checks                               map[string][]string
+	wrongApp                             map[string]bool
 	integrationID                        int
 }
 
@@ -98,7 +102,7 @@ func collectEnforcement(live *LiveBranchProtection) (*liveEnforcement, error) {
 }
 
 func collectEnforcementWithApp(live *LiveBranchProtection, integrationID int) (*liveEnforcement, error) {
-	e := &liveEnforcement{checks: map[string][]string{}, integrationID: integrationID}
+	e := &liveEnforcement{checks: map[string][]string{}, wrongApp: map[string]bool{}, integrationID: integrationID}
 	if len(live.Rules) > maxBranchRules {
 		return nil, fmt.Errorf("branch %s carries more than %d active rules", live.Branch, maxBranchRules)
 	}
@@ -179,7 +183,9 @@ func (e *liveEnforcement) addReviews(count int, dismissStale, codeOwner bool, by
 
 // addCheck records that by requires the status check when its integration_id matches.
 func (e *liveEnforcement) addCheck(check StatusCheckRef, by string) {
-	if check.Context != "" && (e.integrationID == 0 || check.IntegrationID == e.integrationID) {
+	if e.integrationID != 0 && check.IntegrationID != e.integrationID {
+		e.wrongApp[check.Context] = true
+	} else if check.Context != "" {
 		e.checks[check.Context] = appendMissing(e.checks[check.Context], []string{by})
 	}
 }
@@ -247,6 +253,12 @@ func EvaluateBranchProtection(policy config.BranchProtectionPolicy, contexts []s
 // still required live. Other missing checks and policy drift remain failures. Callers must
 // obtain renames from RequiredStatusContextRenames; plans and writes use the strict evaluator.
 func EvaluateBranchProtectionWithRenames(policy config.BranchProtectionPolicy, contexts []string, live *LiveBranchProtection, renames []StatusContextRename) ([]ProtectionFinding, error) {
+	return EvaluateBranchProtectionWithPending(policy, contexts, live, renames, nil)
+}
+
+// EvaluateBranchProtectionWithPending also reports missing checks introduced by a pushed
+// branch. Only the live audit supplies additions. Plans and writes compare strictly.
+func EvaluateBranchProtectionWithPending(policy config.BranchProtectionPolicy, contexts []string, live *LiveBranchProtection, renames []StatusContextRename, additions []string) ([]ProtectionFinding, error) {
 	if live == nil {
 		return nil, errors.New("evaluate branch protection: no live protection was read")
 	}
@@ -278,8 +290,8 @@ func EvaluateBranchProtectionWithRenames(policy config.BranchProtectionPolicy, c
 		flagFinding("Linear history", policy.EnforceLinearHistory, e.linearHistory),
 		flagFinding("Deletion blocked", true, e.deletionBlocked),
 		flagFinding("Force pushes blocked", true, e.forcePushBlocked),
-		checksFindingWithRenames(contexts, e.checks, renames),
 	}
+	findings = append(findings, e.statusFindings(contexts, renames, additions)...)
 	if finding, compared := rulesetEnforcementFinding(live); compared {
 		findings = append(findings, finding)
 	}
@@ -291,25 +303,55 @@ func EvaluateBranchProtectionWithRenames(policy config.BranchProtectionPolicy, c
 	return append(findings, MergeQueueRulesetFindings(policy, live)...), nil
 }
 
-// checksFindingWithRenames retains the declared names while reporting a single pending rename.
+// statusFindings judges every declared check before separating genuinely absent additions.
+// Renames retain their own proof requirements, including the live predecessor.
+func (e *liveEnforcement) statusFindings(contexts []string, renames []StatusContextRename, additions []string) []ProtectionFinding {
+	live, rename := checksWithRename(contexts, e.checks, renames)
+	finding, missing := checksFinding(contexts, live)
+	var pending, drift []string
+	for i := 0; i < len(missing) && i < maxRulesetContexts; i++ {
+		name := missing[i]
+		if !e.wrongApp[name] && slices.Contains(additions, name) &&
+			!slices.ContainsFunc(renames, func(r StatusContextRename) bool { return r.New == name }) {
+			pending = append(pending, name)
+		} else {
+			drift = append(drift, name)
+		}
+	}
+	if len(drift) > 0 {
+		finding.Live += "; missing: " + strings.Join(drift, ", ")
+		finding.Verdict = ProtectionDrift
+	} else if rename != "" {
+		finding.Verdict = ProtectionPending
+	}
+	finding.Live += rename
+	if len(pending) == 0 {
+		return []ProtectionFinding{finding}
+	}
+	info := ProtectionFinding{
+		Property: InFlightStatusChecks, Declared: strings.Join(pending, ", "),
+		Live: "not yet required", Verdict: ProtectionPending,
+	}
+	if finding.Verdict == ProtectionEnforced {
+		return []ProtectionFinding{info}
+	}
+	return []ProtectionFinding{finding, info}
+}
+
+// checksWithRename retains the declared names while reporting a single pending rename.
 // A removed old requirement never covers a new check; neither does a still-declared old name.
-func checksFindingWithRenames(contexts []string, live map[string][]string, renames []StatusContextRename) ProtectionFinding {
+func checksWithRename(contexts []string, live map[string][]string, renames []StatusContextRename) (map[string][]string, string) {
 	if len(renames) != 1 {
-		return checksFinding(contexts, live)
+		return live, ""
 	}
 	rename := renames[0]
 	if len(live[rename.Old]) == 0 || len(live[rename.New]) > 0 ||
 		!slices.Contains(contexts, rename.New) || slices.Contains(contexts, rename.Old) {
-		return checksFinding(contexts, live)
+		return live, ""
 	}
 	aliased := maps.Clone(live)
 	aliased[rename.New] = live[rename.Old]
-	finding := checksFinding(contexts, aliased)
-	finding.Live += fmt.Sprintf("; pending required status check rename: %q -> %q", rename.Old, rename.New)
-	if finding.Verdict == ProtectionEnforced {
-		finding.Verdict = ProtectionPending
-	}
-	return finding
+	return aliased, fmt.Sprintf("; pending required status check rename: %q -> %q", rename.Old, rename.New)
 }
 
 // rulesetEnforcementFinding compares the enforcement of the ruleset praetor writes
@@ -375,7 +417,7 @@ func countFinding(property string, declared int, declaredText string, live liveC
 // checksFinding compares the required status checks: every declared context must be required
 // by some mechanism. A live check the declaration does not list is not judged here; sync
 // --remote reports the checks it leaves off itself.
-func checksFinding(contexts []string, live map[string][]string) ProtectionFinding {
+func checksFinding(contexts []string, live map[string][]string) (ProtectionFinding, []string) {
 	var missing, by []string
 	for i := 0; i < len(contexts) && i < maxRulesetContexts; i++ {
 		mechanisms, required := live[contexts[i]]
@@ -392,15 +434,11 @@ func checksFinding(contexts []string, live map[string][]string) ProtectionFindin
 		EnforcedBy: by,
 		Verdict:    ProtectionEnforced,
 	}
-	switch {
-	case len(missing) > 0:
-		finding.Live += "; missing: " + strings.Join(missing, ", ")
-		finding.Verdict = ProtectionDrift
-	case len(contexts) == 0:
+	if len(contexts) == 0 {
 		finding.Declared, finding.Live = "none", "not compared"
 		finding.Verdict = ProtectionNotRequired
 	}
-	return finding
+	return finding, missing
 }
 
 // ProtectionDrifts returns the properties of findings the branch does not enforce as declared.

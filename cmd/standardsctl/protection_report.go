@@ -26,6 +26,7 @@ type protectionTarget struct {
 	policy     config.BranchProtectionPolicy
 	contexts   []string
 	renames    []forge.StatusContextRename
+	additions  []string
 }
 
 // protectionReader reads what the forge enforces on a branch: forge.GitHubDriver, or a stand-in
@@ -69,7 +70,7 @@ func compareLiveProtection(ctx context.Context, reader protectionReader, target 
 	if err != nil {
 		return nil, nil, &forgeReadError{err: fmt.Errorf("read the live branch protection of %s: %w", target.branch, err)}
 	}
-	findings, err := forge.EvaluateBranchProtectionWithRenames(target.policy, target.contexts, live, target.renames)
+	findings, err := forge.EvaluateBranchProtectionWithPending(target.policy, target.contexts, live, target.renames, target.additions)
 	if err != nil {
 		return nil, nil, fmt.Errorf("compare the live branch protection of %s: %w", target.branch, err)
 	}
