@@ -50,7 +50,7 @@ func TestOptionalChildReportsInspectionFailure(t *testing.T) {
 		t.Fatalf("absent child: handle=%v err=%v inspected=%v", child, err, inspected)
 	}
 	child, err := openChildDirectory(t.Context(), dir, "child", true, inspect)
-	if child != nil || !errors.Is(err, inspectionErr) || inspected == nil {
+	if child != nil || !errors.Is(err, inspectionErr) || inspected == nil || MissingSnapshotComponent(err) {
 		t.Fatalf("opened child: handle=%v err=%v inspected=%v, want inspection error", child, err, inspected)
 	}
 	requireFileClosed(t, inspected)
@@ -124,4 +124,17 @@ func listedChildDirectory(t *testing.T, ctx context.Context) (*SnapshotDirectory
 		t.Fatalf("list child directory: %v, %v", names, err)
 	}
 	return dir, names[0], path
+}
+
+func TestMissingSnapshotComponent(t *testing.T) {
+	dir, _, _ := listedChildDirectory(t, t.Context())
+	_, missing := OpenChildDirectory(t.Context(), dir, "absent")
+	if !MissingSnapshotComponent(missing) || !errors.Is(missing, os.ErrNotExist) {
+		t.Fatalf("missing child: %v", missing)
+	}
+	for _, err := range []error{os.ErrNotExist, errors.Join(missing, os.ErrPermission), errors.Join(missing, context.Canceled)} {
+		if MissingSnapshotComponent(err) {
+			t.Errorf("accepted unmarked or compound failure: %v", err)
+		}
+	}
 }

@@ -9,7 +9,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -19,6 +18,7 @@ import (
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/ghworkflow"
 	"github.com/cordanaLLM/praetor/internal/hiss"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // testTimeoutGate names the check in its lines.
@@ -159,7 +159,7 @@ func readTestTimeoutFiles(ctx context.Context, root string) ([]workflowFile, err
 		files[i].Name = ghworkflow.Dir + "/" + files[i].Name
 	}
 	data, err := contextopt.ReadSnapshot(ctx, filepath.Join(root, "Makefile"))
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return files, nil
 	}
 	if err != nil {

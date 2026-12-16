@@ -26,17 +26,26 @@ func CheckedIO[T any](ctx context.Context, call func() (T, error)) (T, error) {
 		ctx, cancel = context.WithTimeout(ctx, MaxIODuration)
 		defer cancel()
 	}
-	select {
-	case <-ctx.Done():
+	return checkedCall(func() error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+			return nil
+		}
+	}, call)
+}
+
+// checkedCall preserves both an operation's result and a late cancellation.
+// The caller supplies the cancellation or deadline check for this operation.
+func checkedCall[T any](check func() error, call func() (T, error)) (T, error) {
+	if err := check(); err != nil {
 		var zero T
-		return zero, ctx.Err()
-	default:
+		return zero, err
 	}
 	value, err := call()
-	select {
-	case <-ctx.Done():
-		return value, errors.Join(err, ctx.Err())
-	default:
-		return value, err
+	if canceled := check(); canceled != nil {
+		return value, errors.Join(err, canceled)
 	}
+	return value, err
 }

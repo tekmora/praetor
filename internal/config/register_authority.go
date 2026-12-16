@@ -6,11 +6,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/router"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 const registerManifestName = ".standards.yaml"
@@ -41,7 +41,7 @@ func LoadRegisterAuthority(ctx context.Context, root string) (RegisterAuthority,
 	}
 	path := filepath.Join(root, registerManifestName)
 	data, err := contextopt.ReadSnapshot(ctx, path)
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return registerAuthority(nil, false, path)
 	}
 	if err != nil {

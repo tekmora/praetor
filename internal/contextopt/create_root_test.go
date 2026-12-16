@@ -114,7 +114,7 @@ func TestCreateRootSnapshotNegativeFailedStageNamesTheStagedPath(t *testing.T) {
 	if created || err == nil {
 		t.Fatalf("staging into an unwritable directory succeeded: created=%v, %v", created, err)
 	}
-	if !strings.Contains(err.Error(), root.Name()) || !strings.Contains(err.Error(), ".pending") {
+	if !strings.Contains(err.Error(), filepath.Clean(root.Name())) || !strings.Contains(err.Error(), ".pending") {
 		t.Fatalf("a failed stage does not name the staged path: %v", err)
 	}
 	if !strings.Contains(err.Error(), "LEDGER.md") {

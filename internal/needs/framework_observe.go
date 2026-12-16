@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/cordanaLLM/praetor/internal/contextopt"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 const maxFrameworkPackages = 512
@@ -82,7 +83,7 @@ func configuredCheckoutContract(ctx context.Context, path, module string) (*fram
 
 func frameworkModule(ctx context.Context, root *os.Root) (string, error) {
 	raw, err := contextopt.ReadRootSnapshot(ctx, root, "go.mod")
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return "", nil
 	}
 	if err != nil {

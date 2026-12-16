@@ -96,12 +96,12 @@ func openDirectory(ctx context.Context, absolute string) (*os.Root, error) {
 	if err != nil {
 		return nil, err
 	}
-	root, err := openCheckedRoot(ctx, anchor)
+	root, err := util.OpenDirectoryRoot(ctx, nil, anchor, true)
 	if err != nil || leaf == "" {
 		return root, err
 	}
 	child, err := walkComponents(ctx, root, []string{leaf}, childDirectory)
-	if errors.Is(util.SoleCause(err), errNotDirectoryComponent) {
+	if errors.Is(util.SoleCause(err), util.ErrNotDirectoryComponent) {
 		return nil, fmt.Errorf("confinement root must be a directory, never a symlink: %s", absolute)
 	}
 	return child, err
@@ -130,15 +130,6 @@ func resolveDirectoryAnchor(ctx context.Context, absolute string) (anchor, leaf 
 	return anchor, filepath.Base(absolute), nil
 }
 
-// openCheckedRoot releases the confinement root if its acquisition finishes late.
-func openCheckedRoot(ctx context.Context, path string) (*os.Root, error) {
-	root, err := util.CheckedIO(ctx, func() (*os.Root, error) { return os.OpenRoot(path) })
-	if err != nil && root != nil {
-		return nil, errors.Join(err, root.Close())
-	}
-	return root, err
-}
-
 // OpenDirectoryIn pins root/rel, with root as the confinement boundary.
 //
 // The root's ancestry is resolved once; every component of rel is then walked strictly, so a
@@ -158,7 +149,7 @@ func OpenDirectoryIn(ctx context.Context, root, rel string) (*os.Root, error) {
 	if err != nil {
 		return nil, err
 	}
-	absRoot, err := filepath.Abs(root)
+	absRoot, err := util.CheckedIO(ctx, func() (string, error) { return filepath.Abs(root) })
 	if err != nil {
 		return nil, err
 	}
@@ -201,7 +192,7 @@ func walkComponents[D directoryHandle](ctx context.Context, current D, parts []s
 			return nil, errors.Join(err, current.Close())
 		}
 		next, openErr := open(ctx, current, parts[i])
-		if err := errors.Join(openErr, current.Close(), ctx.Err()); err != nil {
+		if err := errors.Join(openErr, util.AfterOpen(current.Close()), ctx.Err()); err != nil {
 			if next != nil {
 				err = errors.Join(err, next.Close(), ctx.Err())
 			}
@@ -215,38 +206,8 @@ func walkComponents[D directoryHandle](ctx context.Context, current D, parts []s
 	return current, nil
 }
 
-var errNotDirectoryComponent = errors.New("path component must be a directory, never a symlink")
-
 func childDirectory(ctx context.Context, parent *os.Root, name string) (*os.Root, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	before, err := util.CheckedIO(ctx, func() (os.FileInfo, error) { return parent.Lstat(name) })
-	if err != nil {
-		return nil, err
-	}
-	if !before.IsDir() {
-		return nil, errNotDirectoryComponent
-	}
-	child, err := util.CheckedIO(ctx, func() (*os.Root, error) { return parent.OpenRoot(name) })
-	if err != nil {
-		if child != nil {
-			err = errors.Join(err, child.Close(), ctx.Err())
-		}
-		return nil, err
-	}
-	after, err := util.CheckedIO(ctx, func() (os.FileInfo, error) { return child.Stat(".") })
-	if err == nil {
-		var same bool
-		same, err = util.CheckedIO(ctx, func() (bool, error) { return os.SameFile(before, after), nil })
-		if err == nil && !same {
-			err = fmt.Errorf("directory changed while opening")
-		}
-	}
-	if err != nil {
-		return nil, errors.Join(err, child.Close(), ctx.Err())
-	}
-	return child, nil
+	return util.OpenDirectoryRoot(ctx, parent, name, true)
 }
 
 func snapshots(ctx context.Context, options Options) ([][]byte, error) {
@@ -274,7 +235,7 @@ func snapshot(ctx context.Context, absolute string) (data []byte, err error) {
 	if err != nil {
 		return nil, err
 	}
-	defer func() { err = errors.Join(err, root.Close()) }()
+	defer func() { err = errors.Join(err, util.AfterOpen(root.Close()), ctx.Err()) }()
 	name := filepath.Base(absolute)
 	return snapshotRoot(ctx, root, name)
 }
@@ -309,7 +270,7 @@ func snapshotRootCopy(ctx context.Context, root *os.Root, name string, dst io.Wr
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	before, err := root.Lstat(name)
+	before, err := util.CheckedIO(ctx, func() (os.FileInfo, error) { return root.Lstat(name) })
 	if err != nil {
 		return 0, err
 	}
@@ -317,12 +278,12 @@ func snapshotRootCopy(ctx context.Context, root *os.Root, name string, dst io.Wr
 	if err != nil {
 		return 0, err
 	}
-	defer func() { err = errors.Join(err, file.Close()) }()
+	defer func() { err = util.AfterOpen(errors.Join(err, file.Close(), ctx.Err())) }()
 	size, err = stableCopy(ctx, dst, file, before, limit)
 	if err != nil {
 		return 0, err
 	}
-	linked, err := root.Lstat(name)
+	linked, err := util.CheckedIO(ctx, func() (os.FileInfo, error) { return root.Lstat(name) })
 	if err != nil || !os.SameFile(before, linked) {
 		return 0, errors.Join(fmt.Errorf("source replaced during snapshot"), err)
 	}
@@ -334,14 +295,14 @@ func openSource(ctx context.Context, root *os.Root, name string) (*os.File, erro
 	if err := ValidateLeafName(name); err != nil {
 		return nil, &os.PathError{Op: "openat", Path: name, Err: err}
 	}
-	parent, err := root.Open(".")
+	parent, err := util.OpenDirectoryFile(ctx, root, ".", true)
 	if err != nil {
 		return nil, err
 	}
 	file, openErr := openLeafAt(ctx, parent, name, readLeafData)
-	if err := parent.Close(); err != nil {
+	if err := errors.Join(util.AfterOpen(parent.Close()), ctx.Err()); err != nil {
 		if file != nil {
-			err = errors.Join(err, file.Close())
+			err = errors.Join(err, util.AfterOpen(file.Close()), ctx.Err())
 		}
 		return nil, errors.Join(openErr, err)
 	}
@@ -356,7 +317,7 @@ func openListedSource(ctx context.Context, root *os.Root, name string, listed os
 	file, err := openSource(ctx, root, name)
 	if err != nil {
 		// A refused replacement link or device has platform-specific open errors.
-		current, statErr := root.Lstat(name)
+		current, statErr := util.CheckedIO(ctx, func() (os.FileInfo, error) { return root.Lstat(name) })
 		if statErr == nil && !current.Mode().IsRegular() {
 			return nil, errors.Join(ErrSourceNotRegular, err)
 		}

@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"path"
 	"path/filepath"
 	"slices"
@@ -245,7 +244,7 @@ func lintNestedContext(ctx context.Context, rootDir, rel string) (present bool, 
 		return false, "", err
 	}
 	data, err := readConfinedText(ctx, rootDir, rel)
-	if errors.Is(err, fs.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return false, "", nil
 	}
 	if err != nil {

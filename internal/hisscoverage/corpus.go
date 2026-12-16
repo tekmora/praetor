@@ -30,19 +30,29 @@ type bucketSnapshot struct {
 	findings []Finding
 }
 
+// corpusOpenerKey lets a test return a descriptor inspection failure after acquisition.
+type corpusOpenerKey struct{}
+
 // openCorpusSnapshot pins the corpus once, captures the catalog's buckets, then closes all
 // source directory handles before replay. Further consumers, including ownership checks, share this snapshot.
 func (store *fixtureStore) openCorpusSnapshot(ctx context.Context, rootDir string, catalog *Catalog) (_ corpusSnapshot, err error) {
 	corpus := make(corpusSnapshot)
-	root, err := contextopt.OpenSnapshotDirectoryIn(ctx, rootDir, filepath.FromSlash(FixtureDir))
+	open := contextopt.OpenSnapshotDirectoryIn
+	if stub, ok := ctx.Value(corpusOpenerKey{}).(func(context.Context, string, string) (*contextopt.SnapshotDirectory, error)); ok {
+		open = stub
+	}
+	root, err := open(ctx, rootDir, filepath.FromSlash(FixtureDir))
 	if err != nil {
+		if !contextopt.MissingSnapshotComponent(err) {
+			return nil, fmt.Errorf("open fixture corpus: %w", err)
+		}
 		absent, inspectErr := util.DirectoryAbsentContext(ctx, filepath.Join(rootDir, filepath.FromSlash(FixtureDir)), err)
 		if absent {
 			return corpus, nil
 		}
 		return nil, fmt.Errorf("open fixture corpus: %w", inspectErr)
 	}
-	defer func() { err = errors.Join(err, root.Close()) }()
+	defer func() { err = errors.Join(err, root.Close(), ctx.Err()) }()
 	for i := 0; i < len(catalog.Rules); i++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -63,7 +73,7 @@ func (corpus corpusSnapshot) captureRule(ctx context.Context, root *contextopt.S
 	if dir == nil {
 		return nil
 	}
-	defer func() { err = errors.Join(err, dir.Close()) }()
+	defer func() { err = errors.Join(err, dir.Close(), ctx.Err()) }()
 	var seen languageDirectories
 	if len(rule.Coverage) > 1 {
 		seen = make(languageDirectories, len(rule.Coverage))
@@ -116,7 +126,7 @@ func (stage fixtureStage) captureClaim(ctx context.Context, rule *contextopt.Sna
 	if dir == nil {
 		return nil, nil
 	}
-	defer func() { err = errors.Join(err, dir.Close()) }()
+	defer func() { err = errors.Join(err, dir.Close(), ctx.Err()) }()
 	if err := seen.register(ctx, stage, dir.Identity); err != nil {
 		return nil, err
 	}
@@ -144,7 +154,7 @@ func (stage fixtureStage) captureBucket(ctx context.Context, parent *contextopt.
 	if dir == nil {
 		return bucket, nil
 	}
-	defer func() { err = errors.Join(err, dir.Close()) }()
+	defer func() { err = errors.Join(err, dir.Close(), ctx.Err()) }()
 	var report Report
 	entries, err := readBucketEntries(ctx, dir)
 	if errors.Is(util.SoleCause(err), contextopt.ErrUnionDirectory) {
@@ -180,7 +190,10 @@ func (stage fixtureStage) listedFixtures(ctx context.Context, bucket string, ent
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		listed := stage.regularFixture(ctx, bucket, entry, report)
+		listed, err := stage.regularFixture(ctx, bucket, entry, report)
+		if err != nil {
+			return nil, err
+		}
 		if listed != nil && i < maxBucketEntries && len(files) <= maxFixturesPerBucket {
 			files = append(files, listed)
 		}
@@ -194,21 +207,24 @@ func (stage fixtureStage) listedFixtures(ctx context.Context, bucket string, ent
 }
 
 // regularFixture returns one regular file's frozen identity or records its listing finding.
-func (stage fixtureStage) regularFixture(ctx context.Context, bucket string, entry os.DirEntry, report *Report) os.FileInfo {
+func (stage fixtureStage) regularFixture(ctx context.Context, bucket string, entry os.DirEntry, report *Report) (os.FileInfo, error) {
 	class, listed, err := classifyBucketEntry(ctx, entry)
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return nil, err
+	}
 	if err != nil {
 		stage.recordFixtureError(report, bucket, entry.Name(), err)
-		return nil
+		return nil, nil
 	}
 	switch class {
 	case entryRegularFile:
-		return listed
+		return listed, nil
 	case entryNonRegular:
 		recordNonRegularEntry(report, stage.ruleID, stage.language, bucket, entry.Name())
 	case entryChanged:
 		recordChangedBucket(report, stage.ruleID, stage.language, bucket, entry.Name())
 	}
-	return nil
+	return nil, nil
 }
 
 // recordFixtureError names a fixture whose listing or open could not supply its identity.
@@ -231,7 +247,9 @@ func (b *bucketSnapshot) captureFile(
 	name := listed.Name()
 	bounded, cancel := context.WithTimeout(ctx, contextopt.MaxDuration)
 	defer cancel()
-	data, err := dir.ReadListedSnapshot(bounded, name, listed)
+	data, err := util.CheckedIO(bounded, func() ([]byte, error) {
+		return dir.ReadListedSnapshot(bounded, name, listed)
+	})
 	if err != nil {
 		return b.stage.recordCaptureFailure(report, bucket, name, err)
 	}
@@ -246,6 +264,9 @@ func (b *bucketSnapshot) captureFile(
 // recordCaptureFailure abbreviates an isolated kind change or disappearance.
 // A second cause, including a failed close, remains in the fixture's diagnostic.
 func (stage fixtureStage) recordCaptureFailure(report *Report, bucket, name string, err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
 	cause := util.SoleCause(err)
 	switch {
 	case errors.Is(cause, os.ErrNotExist), cause != nil && errors.Is(err, contextopt.ErrSourceNotRegular):
@@ -320,7 +341,7 @@ func classifyBucketEntry(ctx context.Context, entry os.DirEntry) (entryClass, os
 	if err := ctx.Err(); err != nil {
 		return 0, nil, err
 	}
-	info, err := entry.Info()
+	info, err := util.CheckedIO(ctx, entry.Info)
 	if util.SoleNotExist(err) {
 		return entryChanged, nil, nil
 	}

@@ -786,7 +786,7 @@ func loadRepositoryWorkflows(ctx context.Context, repoPath string) (_ []parsedWo
 		return nil, "", fmt.Errorf("read workflows: %w", err)
 	}
 	root, err := contextopt.OpenDirectoryIn(ctx, repoPath, filepath.Join(".github", "workflows"))
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return nil, loadAuxBuildScripts(ctx, repoPath), nil
 	}
 	if err != nil {

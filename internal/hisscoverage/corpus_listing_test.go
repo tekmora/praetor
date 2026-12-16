@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/contextopt"
+	"github.com/cordanaLLM/praetor/internal/testsupport"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // TestLanguageIdentityDeadline rejects a late second language while its parent is live.
@@ -377,5 +379,130 @@ func TestVerifyUnionBucketIsIncomplete(t *testing.T) {
 	if finding.Bucket != bucketNegative || !strings.Contains(finding.Detail, "MNT_UNION") ||
 		!strings.Contains(finding.Detail, bucketNegative) || report.Passed() {
 		t.Fatalf("union-mounted bucket: %+v", report)
+	}
+}
+
+func TestCatalogFIFOParent(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, ".config")
+	err := readWithFIFO(t, path, func(ctx context.Context) error {
+		_, err := LoadCatalog(ctx, root)
+		return err
+	})
+	if err == nil || errors.Is(err, ErrCatalogAbsent) || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("FIFO parent: %v, want immediate refusal", err)
+	}
+}
+
+func TestWorkflowFIFO(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".github", "workflows")
+	if err := contextopt.EnsureDirectory(t.Context(), filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	err := readWithFIFO(t, path, func(ctx context.Context) error {
+		ctx, cancel := context.WithCancel(ctx)
+		cancel()
+		_, err := util.ReadOptionalDir(ctx, path)
+		return err
+	})
+	if !errors.Is(util.SoleCause(err), context.Canceled) {
+		t.Fatalf("workflow FIFO: %v, want cancellation", err)
+	}
+}
+
+func TestLiveWorkflowFIFO(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "workflows")
+	err := readWithFIFO(t, path, func(ctx context.Context) error {
+		_, err := util.ReadOptionalDir(ctx, path)
+		return err
+	})
+	if err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("workflow FIFO: %v, want immediate refusal", err)
+	}
+}
+
+// readWithFIFO releases a blocked reader on regression and waits for it to exit.
+func readWithFIFO(t *testing.T, path string, read func(context.Context) error) error {
+	t.Helper()
+	testsupport.MakeFIFO(t, path)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- read(ctx) }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		writer, err := os.OpenFile(path, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := <-done
+		if err := writer.Close(); err != nil {
+			t.Error(err)
+		}
+		t.Fatalf("blocked on FIFO %q until writer attached: %v", path, result)
+		return nil
+	}
+}
+
+func TestVerifyCorpusDescriptorMissing(t *testing.T) {
+	requireNativeReplay(t)
+	root := t.TempDir()
+	path := filepath.Join(root, filepath.FromSlash(FixtureDir))
+	if err := contextopt.EnsureDirectory(t.Context(), path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	inspection := &os.PathError{Op: "fstat", Path: path, Err: os.ErrNotExist}
+	open := func(ctx context.Context, base, rel string) (*contextopt.SnapshotDirectory, error) {
+		dir, err := contextopt.OpenSnapshotDirectoryIn(ctx, base, rel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(dir.Close(), os.Remove(path)); err != nil {
+			t.Fatal(err)
+		}
+		return nil, errors.Join(inspection)
+	}
+	ctx := context.WithValue(t.Context(), corpusOpenerKey{}, open)
+	report, err := Verify(ctx, root, catalogFor("HISS-01", "go", StateEnforced))
+	if report != nil || !errors.Is(err, inspection) {
+		t.Fatalf("lost descriptor failure after corpus disappeared: report=%v err=%v", report, err)
+	}
+}
+
+type canceledCapture struct{ cancel context.CancelFunc }
+
+func (r canceledCapture) ReadListedSnapshot(ctx context.Context, _ string, _ os.FileInfo) ([]byte, error) {
+	r.cancel()
+	return nil, errors.Join(os.ErrNotExist, ctx.Err())
+}
+
+func TestCaptureFailurePreservesCancellation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "child.go")
+	if err := os.WriteFile(path, []byte(cleanGo), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	listed, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var bucket bucketSnapshot
+	var report Report
+	err = bucket.captureFile(ctx, canceledCapture{cancel}, bucketNegative, listed, &report)
+	if !errors.Is(err, os.ErrNotExist) || !errors.Is(err, context.Canceled) || len(report.Findings) != 0 {
+		t.Fatalf("lost canceled fixture open: err=%v findings=%v", err, report.Findings)
+	}
+}
+
+func TestCatalogJoinedMissing(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := LoadCatalog(testsupport.MissingCancellation{Context: ctx}, t.TempDir())
+	if !errors.Is(err, os.ErrNotExist) || !errors.Is(err, context.Canceled) || errors.Is(err, ErrCatalogAbsent) {
+		t.Fatalf("lost joined catalog failure: %v", err)
 	}
 }

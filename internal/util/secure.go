@@ -617,7 +617,8 @@ func inParentDirectory(path string, fn func(dir *os.Root, name string) error) er
 // sub through the handle follows a link only while it stays inside dir, so a component of
 // sub swapped for an escaping link at any point before the open is refused, not followed.
 func inRoot(dir, sub string, fn func(pinned *os.Root) error) (err error) {
-	base, err := os.OpenRoot(dir)
+	check := directoryDeadline()
+	base, err := directoryRoot(check, nil, dir, false)
 	if err != nil {
 		return fmt.Errorf("util: open directory %q: %w", dir, err)
 	}
@@ -625,7 +626,7 @@ func inRoot(dir, sub string, fn func(pinned *os.Root) error) (err error) {
 	if sub == "." {
 		return fn(base)
 	}
-	pinned, err := base.OpenRoot(sub)
+	pinned, err := directoryRoot(check, base, sub, false)
 	if err != nil {
 		return fmt.Errorf("util: open directory %q below %q: %w", sub, dir, err)
 	}
@@ -634,10 +635,10 @@ func inRoot(dir, sub string, fn func(pinned *os.Root) error) (err error) {
 }
 
 // closePinned closes a handle opened by inRoot and reports a close failure through err
-// unless an earlier error is already being returned.
+// alongside any earlier failure.
 func closePinned(pinned *os.Root, err *error) {
-	if cerr := pinned.Close(); cerr != nil && *err == nil {
-		*err = fmt.Errorf("util: close directory %q: %w", pinned.Name(), cerr)
+	if cerr := pinned.Close(); cerr != nil {
+		*err = errors.Join(*err, fmt.Errorf("util: close directory %q: %w", pinned.Name(), cerr))
 	}
 }
 
@@ -731,21 +732,19 @@ func MkdirSecure(path string, perm os.FileMode) error {
 	if err := tightenMode(path, info, perm, func(mode os.FileMode) error { return os.Chmod(path, mode) }); err != nil {
 		return err
 	}
-	// #nosec G304 -- path is the directory MkdirAll created above; it is opened only to restrict
-	// its access, and nothing is read from it.
-	return restrictOpened(func() (*os.File, error) { return os.Open(path) }, perm)
+	return restrictOpened(nil, path, perm)
 }
 
 // restrictOpened opens a directory a private writer created and applies restrictFileAccess
 // to it, then closes it.
-func restrictOpened(open func() (*os.File, error), perm os.FileMode) (err error) {
-	dir, err := open()
+func restrictOpened(parent *os.Root, path string, perm os.FileMode) (err error) {
+	dir, _, err := acquireDirectory(directoryDeadline(), parent, path, parent == nil)
 	if err != nil {
 		return fmt.Errorf("util: open directory to restrict it: %w", err)
 	}
 	defer func() {
-		if cerr := dir.Close(); cerr != nil && err == nil {
-			err = fmt.Errorf("util: close %q: %w", dir.Name(), cerr)
+		if cerr := dir.Close(); cerr != nil {
+			err = errors.Join(err, fmt.Errorf("util: close %q: %w", dir.Name(), cerr))
 		}
 	}()
 	return restrictFileAccess(dir, perm)
@@ -822,7 +821,7 @@ func mkdirConfined(absRoot, inside string, perm os.FileMode) error {
 		}); err != nil {
 			return err
 		}
-		return restrictOpened(func() (*os.File, error) { return base.Open(inside) }, perm)
+		return restrictOpened(base, inside, perm)
 	}))
 }
 

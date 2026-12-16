@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // ReplaceOptions binds a write to observed contents or explicit absence. Mode is
@@ -268,7 +270,7 @@ func SyncDirectory(ctx context.Context, root *os.Root) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	dir, err := root.Open(".")
+	dir, err := util.OpenDirectoryFile(ctx, root, ".", true)
 	if err != nil {
 		return err
 	}
@@ -277,7 +279,7 @@ func SyncDirectory(ctx context.Context, root *os.Root) error {
 	// Windows commit. Closing is the whole contract there: NTFS metadata durability does not
 	// depend on a caller-issued directory flush the way a POSIX filesystem's does.
 	if runtime.GOOS == "windows" {
-		return dir.Close()
+		return errors.Join(dir.Close(), ctx.Err())
 	}
-	return errors.Join(dir.Sync(), dir.Close())
+	return errors.Join(dir.Sync(), dir.Close(), ctx.Err())
 }

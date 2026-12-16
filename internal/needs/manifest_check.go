@@ -5,11 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/cordanaLLM/praetor/internal/contextopt"
+	"github.com/cordanaLLM/praetor/internal/util"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -51,7 +51,7 @@ func ReadCommittedManifest(ctx context.Context, repoPath string) ([]byte, error)
 		return nil, errors.New("needs: reading the committed manifest requires a context")
 	}
 	committed, err := contextopt.ReadSnapshot(ctx, filepath.Join(repoPath, NeedsManifestName))
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return nil, ErrNeedsManifestMissing
 	}
 	if err != nil {

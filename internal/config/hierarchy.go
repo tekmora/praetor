@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 
 	"github.com/cordanaLLM/praetor/internal/contextopt"
@@ -103,7 +102,7 @@ func LoadCascadingRunnerConfigContext(ctx context.Context, rootDir, orgName stri
 
 func mergeRunnerConfig(ctx context.Context, path string, target *RunnerPolicy) error {
 	data, err := contextopt.ReadSnapshot(ctx, path)
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return nil
 	}
 	if err != nil {

@@ -411,7 +411,7 @@ func hasLiteralMakeTarget(ctx context.Context, path, target string) (bool, error
 	defer cancel()
 	data, err := contextopt.ReadSnapshot(ctx, path)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if util.SoleNotExist(err) {
 			return false, nil
 		}
 		return false, fmt.Errorf("read Makefile command capabilities: %w", err)

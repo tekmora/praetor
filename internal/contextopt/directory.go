@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // EnsureDirectory creates absent directories through pinned parents, rejecting a symlink at
@@ -42,7 +44,7 @@ func ensureDirectoryPath(ctx context.Context, abs string, mode os.FileMode) erro
 	if err != nil {
 		return err
 	}
-	root, err := os.OpenRoot(base)
+	root, err := util.OpenDirectoryRoot(ctx, nil, base, true)
 	if err != nil {
 		return err
 	}
@@ -109,8 +111,8 @@ func ensureChildDirectory(ctx context.Context, root *os.Root, name string, mode 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	info, err := root.Lstat(name)
-	if errors.Is(err, os.ErrNotExist) {
+	info, err := util.CheckedIO(ctx, func() (os.FileInfo, error) { return root.Lstat(name) })
+	if util.SoleNotExist(err) {
 		if err := root.Mkdir(name, mode); err != nil && !errors.Is(err, os.ErrExist) {
 			return err
 		}

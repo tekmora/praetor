@@ -16,6 +16,7 @@ import (
 
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/hiss"
+	"github.com/cordanaLLM/praetor/internal/util"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -73,7 +74,7 @@ func readCatalogFile(ctx context.Context, rootDir string) ([]byte, error) {
 	path := filepath.Join(rootDir, filepath.FromSlash(CatalogFile))
 	data, err := contextopt.ReadSnapshot(ctx, path)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if util.SoleNotExist(err) {
 			return nil, fmt.Errorf("%w at %s", ErrCatalogAbsent, CatalogFile)
 		}
 		return nil, fmt.Errorf("read coverage catalog: %w", err)

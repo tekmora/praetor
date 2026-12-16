@@ -8,12 +8,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 
 	"github.com/cordanaLLM/praetor/internal/clientid"
 	"github.com/cordanaLLM/praetor/internal/clientsetup"
 	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/contextopt"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // StatusOptions configures Status. Checkout and BinDir are optional: status still reports
@@ -84,7 +84,7 @@ func resolveStatusManifestPath(opts StatusOptions) (StatusOptions, error) {
 
 func fillManifestStatus(ctx context.Context, report *StatusReport, path string) error {
 	data, err := contextopt.ReadSnapshot(ctx, path)
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return nil
 	}
 	if err != nil {

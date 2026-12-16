@@ -2,9 +2,7 @@ package state
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -63,7 +61,7 @@ func ListBacklogTasksContext(ctx context.Context, rootPath string) ([]TaskItem, 
 // listLedgerTasks reads one task ledger of the working directory; an absent ledger holds no row.
 func listLedgerTasks(ctx context.Context, rootPath, name string) ([]TaskItem, error) {
 	content, err := readTaskLedger(ctx, filepath.Join(ledgerRoot(ctx, rootPath), WorkingDirName, name))
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return []TaskItem{}, nil
 	}
 	if err != nil {
@@ -170,7 +168,7 @@ func ArchiveCompletedTasks(rootPath, commitSHA string) (int, error) {
 func archiveCompletedTasks(ctx context.Context, rootPath, commitSHA string, ops archiveWorktreeOps) (int, error) {
 	openFile := filepath.Join(ledgerRoot(ctx, rootPath), WorkingDirName, openLedgerName)
 	content, err := readArchiveOpen(ctx, openFile)
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return 0, nil
 	}
 	if err != nil {
@@ -274,8 +272,8 @@ func appendCompletedTasks(ctx context.Context, rootPath, commitSHA string, compl
 	backlogFile := filepath.Join(ledgerRoot(ctx, rootPath), WorkingDirName, "BACKLOG.md")
 	backlogContent, err := contextopt.ReadSnapshot(ctx, backlogFile)
 	expected := append([]byte{}, backlogContent...)
-	exists := !errors.Is(err, os.ErrNotExist)
-	if errors.Is(err, os.ErrNotExist) {
+	exists := !util.SoleNotExist(err)
+	if util.SoleNotExist(err) {
 		backlogContent = []byte(defaultBacklogMD())
 	} else if err != nil {
 		return fmt.Errorf("read BACKLOG.md: %w", err)

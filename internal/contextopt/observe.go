@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // ObserveSnapshot distinguishes initial absence from failure after observation.
@@ -16,7 +18,7 @@ func ObserveSnapshot(ctx context.Context, path string) ([]byte, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
-	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+	if _, err := util.CheckedIO(ctx, func() (os.FileInfo, error) { return os.Lstat(path) }); util.SoleNotExist(err) {
 		return nil, false, nil
 	} else if err != nil {
 		return nil, false, err
@@ -32,7 +34,7 @@ func ObserveRootSnapshot(ctx context.Context, root *os.Root, name string) ([]byt
 	if ctx == nil || root == nil {
 		return nil, false, errors.New("snapshot observation requires a context and pinned directory")
 	}
-	if _, err := root.Lstat(name); errors.Is(err, os.ErrNotExist) {
+	if _, err := util.CheckedIO(ctx, func() (os.FileInfo, error) { return root.Lstat(name) }); util.SoleNotExist(err) {
 		return nil, false, nil
 	} else if err != nil {
 		return nil, false, err
@@ -54,12 +56,12 @@ func ObserveSnapshotIn(ctx context.Context, root, rel string) (data []byte, exis
 	ctx, cancel := context.WithTimeout(ctx, MaxDuration)
 	defer cancel()
 	dir, err := OpenDirectoryIn(ctx, root, filepath.Dir(rel))
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return nil, false, nil
 	}
 	if err != nil {
 		return nil, false, err
 	}
-	defer func() { err = errors.Join(err, dir.Close()) }()
+	defer func() { err = errors.Join(err, util.AfterOpen(dir.Close()), ctx.Err()) }()
 	return ObserveRootSnapshot(ctx, dir, filepath.Base(rel))
 }

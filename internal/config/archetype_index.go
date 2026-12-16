@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/cordanaLLM/praetor/internal/contextopt"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // One extra directory entry permits the facets directory alongside 256 profiles.
@@ -20,7 +21,7 @@ const maxArchetypeDirectoryEntries = maxLockEntries + 1
 // Snapshot keys are absolute paths, selected and validated by the projection API.
 func indexArchetypesWithSnapshots(ctx context.Context, root, dir string, snapshots map[string][]byte, missingOK bool) (map[string]string, error) {
 	entries, err := readArchetypeEntries(ctx, dir)
-	if err != nil && (!missingOK || !errors.Is(err, os.ErrNotExist)) {
+	if err != nil && (!missingOK || !util.SoleNotExist(err)) {
 		return nil, err
 	}
 	if err := validateProspectiveEntryCount(dir, entries, snapshots); err != nil {

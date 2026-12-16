@@ -41,7 +41,7 @@ type pendingLink struct{ name, target string }
 // written (HISS-02). It is the one tar extractor: devsync restores archives through it and the
 // gate unpacks the pinned Node release through it (internal/devcontainer).
 func ExtractTarGz(ctx context.Context, r io.Reader, dir string, maxEntries int) (err error) {
-	root, err := os.OpenRoot(dir)
+	root, err := OpenDirectoryRoot(ctx, nil, dir, false)
 	if err != nil {
 		return err
 	}

@@ -3,9 +3,7 @@ package dedupe
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -221,7 +219,7 @@ func getCommitCount(ctx context.Context, repoPath string) (int, error) {
 func loadCadence(ctx context.Context, repoPath string) (*CadenceState, error) {
 	cadencePath := filepath.Join(repoPath, ".workingdir", CadenceFileName)
 	data, err := contextopt.ReadSnapshot(ctx, cadencePath)
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return nil, nil
 	}
 	if err != nil {
@@ -241,7 +239,7 @@ func saveCadence(ctx context.Context, repoPath string, state *CadenceState) erro
 	}
 	cadencePath := filepath.Join(wDir, CadenceFileName)
 	before, err := contextopt.ReadSnapshot(ctx, cadencePath)
-	exists := !errors.Is(err, os.ErrNotExist)
+	exists := !util.SoleNotExist(err)
 	if err != nil && exists {
 		return err
 	}

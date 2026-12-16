@@ -51,7 +51,7 @@ func openUnixLeaf(ctx context.Context, parent uintptr, parentName, name string, 
 ) (*os.File, error) {
 	flags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NONBLOCK | unix.O_NOFOLLOW
 	if access == listDirectory {
-		flags |= unix.O_DIRECTORY
+		flags = util.DirectoryOpenFlags | unix.O_NOFOLLOW
 	}
 	if parent > math.MaxInt {
 		return nil, &os.PathError{Op: "openat", Path: name, Err: unix.EBADF}

@@ -12,7 +12,7 @@ func TestScanWorkflowActionsCanceledMissingDirectory(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	_, _, err := ScanWorkflowActions(ctx, t.TempDir())
-	if !errors.Is(err, context.Canceled) || !errors.Is(err, os.ErrNotExist) {
+	if !errors.Is(err, context.Canceled) || errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("missing workflow directory under cancellation: %v", err)
 	}
 }

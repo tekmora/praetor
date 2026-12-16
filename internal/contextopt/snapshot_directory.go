@@ -65,21 +65,24 @@ func OpenSnapshotDirectoryIn(ctx context.Context, root, rel string) (*SnapshotDi
 	return walkComponents(ctx, current, parts, OpenChildDirectory)
 }
 
-// openSnapshotAnchor obtains the native cursor from the resolved ancestor, or
-// from the filesystem root when there is no named leaf. The os.Root is temporary.
+// openSnapshotAnchor retains the directory handle checked during acquisition.
 func openSnapshotAnchor(ctx context.Context, anchor string) (*SnapshotDirectory, error) {
-	base, err := openCheckedRoot(ctx, anchor)
+	file, err := util.OpenDirectoryFile(ctx, nil, anchor, true)
 	if err != nil {
 		return nil, err
 	}
-	current, err := util.CheckedIO(ctx, func() (*os.File, error) { return base.Open(".") })
-	if err = errors.Join(err, base.Close(), ctx.Err()); err != nil {
-		if current != nil {
-			err = errors.Join(err, current.Close())
-		}
-		return nil, err
-	}
-	return &SnapshotDirectory{File: current}, nil
+	return &SnapshotDirectory{File: file}, nil
+}
+
+// missingComponent marks only a failed child acquisition, never inspection or cleanup.
+type missingComponent struct{ error }
+
+func (e missingComponent) Unwrap() error { return e.error }
+
+// MissingSnapshotComponent permits an absence check only for an isolated open failure.
+func MissingSnapshotComponent(err error) bool {
+	var missing missingComponent
+	return util.SoleNotExist(err) && errors.As(err, &missing)
 }
 
 // OpenChildDirectory opens a child without following links and retains the handle it
@@ -107,8 +110,11 @@ func openChildDirectory(
 	child, err := openLeafAt(ctx, dir.File, name, listDirectory)
 	if err != nil {
 		err = errors.Join(err, ctx.Err())
-		if optional && util.SoleNotExist(err) {
-			return nil, nil
+		if util.SoleNotExist(err) {
+			if optional {
+				return nil, nil
+			}
+			return nil, missingComponent{err}
 		}
 		return nil, err
 	}
@@ -339,7 +345,7 @@ func (dir *SnapshotDirectory) ReadListedSnapshot(ctx context.Context, name strin
 	if err != nil {
 		return nil, err
 	}
-	defer func() { err = errors.Join(err, file.Close()) }()
+	defer func() { err = errors.Join(err, file.Close(), ctx.Err()) }()
 	data, err := stableRead(ctx, file, pinnedListing{listed})
 	if err != nil {
 		return nil, &os.PathError{Op: "snapshot", Path: name, Err: err}

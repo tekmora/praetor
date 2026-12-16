@@ -72,8 +72,7 @@ func directoryAbsentContext(ctx context.Context, dir string, openErr error, stat
 // ReadOptionalDir returns directory entries sorted by name, like os.ReadDir.
 // A genuinely absent directory returns nil, nil if the context remains live.
 // Only an open failure can establish absence; errors from an opened directory
-// are always reported. While the deadline is still live, the initial open is
-// attempted even after cancellation so its error can accompany cancellation.
+// are always reported. Cancellation prevents starting a new open.
 func ReadOptionalDir(ctx context.Context, dir string) ([]os.DirEntry, error) {
 	return readOptionalDir(ctx, dir, nil, nil)
 }
@@ -87,13 +86,7 @@ func readOptionalDir(ctx context.Context, dir string, open func(string) (fs.Read
 	ctx, cancel := context.WithTimeout(ctx, MaxIODuration)
 	defer cancel()
 
-	// The first open must still observe a missing path after explicit
-	// cancellation, but it must not start after the shared deadline expires.
-	deadline, _ := ctx.Deadline()
-	openCtx, cancelOpen := context.WithDeadline(context.WithoutCancel(ctx), deadline)
-	defer cancelOpen()
-	file, err := openOptionalDir(openCtx, dir, open)
-	cancelOpen()
+	file, err := openOptionalDir(ctx, dir, open)
 	if file == nil {
 		return nil, optionalDirOpenError(ctx, dir, err, stat)
 	}
@@ -125,18 +118,16 @@ func readOptionalDir(ctx context.Context, dir string, open func(string) (fs.Read
 }
 
 // openOptionalDir runs the supplied or native opener inside CheckedIO.
-// A nil *os.File from os.Open is returned as a nil fs.ReadDirFile interface.
+// Do not return a typed nil through the directory interface.
 func openOptionalDir(ctx context.Context, dir string, open func(string) (fs.ReadDirFile, error)) (fs.ReadDirFile, error) {
-	if open == nil {
-		return CheckedIO(ctx, func() (fs.ReadDirFile, error) {
-			f, err := os.Open(dir)
-			if f == nil {
-				return nil, err
-			}
-			return f, err
-		})
+	if open != nil {
+		return CheckedIO(ctx, func() (fs.ReadDirFile, error) { return open(dir) })
 	}
-	return CheckedIO(ctx, func() (fs.ReadDirFile, error) { return open(dir) })
+	file, err := OpenDirectoryFile(ctx, nil, dir, false)
+	if err != nil {
+		return nil, err
+	}
+	return file, nil
 }
 
 // closeOptionalDir closes file exactly once and joins any close error with the

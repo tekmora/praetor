@@ -2,9 +2,12 @@ package contextopt
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/cordanaLLM/praetor/internal/testsupport"
 )
 
 // Positive: ObserveSnapshotIn reads a regular file below root and reports it as existing.
@@ -69,5 +72,14 @@ func TestObserveSnapshotIn_Boundary_AbsenceCreatesNothing(t *testing.T) {
 	}
 	if data, exists, err := ObserveSnapshotIn(t.Context(), root, "hooks.json"); err != nil || !exists || len(data) != 0 {
 		t.Fatalf("empty root file = %q, %v, %v", data, exists, err)
+	}
+}
+
+func TestObserveSnapshotInJoinedMissing(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, exists, err := ObserveSnapshotIn(testsupport.MissingCancellation{Context: ctx}, t.TempDir(), "missing/leaf")
+	if exists || !errors.Is(err, os.ErrNotExist) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("lost joined parent failure: exists=%v err=%v", exists, err)
 	}
 }

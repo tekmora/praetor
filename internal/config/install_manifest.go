@@ -299,7 +299,7 @@ func SelectOperatorSettings(ctx context.Context, request SettingsRequest) (Setti
 // fillFromManifest takes each document not chosen explicitly from the install manifest.
 func (s *SettingsSelection) fillFromManifest(ctx context.Context, path string) error {
 	manifest, err := ReadInstallManifest(ctx, path)
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return nil
 	}
 	if err != nil {

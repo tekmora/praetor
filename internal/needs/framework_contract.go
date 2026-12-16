@@ -95,7 +95,7 @@ func (c *frameworkContract) ecosystem() string {
 // validate against the module identity the checkout's go.mod declares.
 func loadFrameworkContract(ctx context.Context, root *os.Root, module string) (contract *frameworkContract, found bool, err error) {
 	raw, err := contextopt.ReadRootSnapshot(ctx, root, FrameworkContractFile)
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return nil, false, nil
 	}
 	if err != nil {
@@ -349,7 +349,7 @@ func observeContractFramework(ctx context.Context, index *FrameworkIndex, contra
 func observeContractPackage(ctx context.Context, index *FrameworkIndex, pkg *contractPackage, total *int) (present bool, err error) {
 	relative := contractRelative(pkg.Import, index.Name)
 	root, err := contextopt.OpenDirectory(ctx, filepath.Join(index.RootPath, filepath.FromSlash(relative)))
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return false, nil
 	}
 	if err != nil {

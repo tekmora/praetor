@@ -176,14 +176,24 @@ func TestReadOptionalDirOpenFailure(t *testing.T) {
 	}
 }
 
-// Skipping the initial open on cancellation would hide the missing-path
-// error that existing workflow scanners expect alongside cancellation.
-func TestReadOptionalDirCanceledMissingDirectory(t *testing.T) {
+func TestReadOptionalDirCanceledBeforeOpen(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
+	entries, err := readOptionalDir(ctx, ".github/workflows", func(string) (fs.ReadDirFile, error) {
+		t.Fatal("started directory open after cancellation")
+		return nil, nil
+	}, nil)
+	if entries != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("entries=%v err=%v, want cancellation", entries, err)
+	}
+}
 
+func TestReadOptionalDirCanceledDuringOpen(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	openErr := &os.PathError{Op: "open", Path: "missing", Err: fs.ErrNotExist}
 	entries, err := readOptionalDir(ctx, "missing", func(string) (fs.ReadDirFile, error) {
+		cancel()
 		return nil, openErr
 	}, func(string) (os.FileInfo, error) {
 		t.Fatal("inspected absence after cancellation")
@@ -320,4 +330,17 @@ func TestMissingDirectoryWalkHasSharedDeadline(t *testing.T) {
 			t.Fatalf("ancestor walk lost a cause or canceled its parent: %v", err)
 		}
 	})
+}
+
+func TestAfterOpenPreservesOrigin(t *testing.T) {
+	missing := &os.PathError{Op: "fstat", Path: "testdata", Err: os.ErrNotExist}
+	for _, err := range []error{missing, errors.Join(missing, context.Canceled), os.ErrPermission} {
+		got := AfterOpen(err)
+		if SoleNotExist(got) || !errors.Is(got, err) {
+			t.Errorf("after open: %v, want failure preserving %v", got, err)
+		}
+	}
+	if err := AfterOpen(nil); err != nil {
+		t.Fatalf("successful inspection: %v", err)
+	}
 }

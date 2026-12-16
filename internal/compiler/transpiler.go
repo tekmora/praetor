@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"path"
 	"path/filepath"
 	"strings"
@@ -204,7 +203,7 @@ func largestNestedProjectDocChain(ctx context.Context, root string) (projectDocS
 	sizes := make(map[string]projectDocSize, len(paths))
 	for i := 0; i < len(paths) && i < MaxNestedContextFiles; i++ {
 		data, err := readConfinedText(ctx, root, paths[i])
-		if errors.Is(err, fs.ErrNotExist) {
+		if util.SoleNotExist(err) {
 			continue
 		}
 		if err != nil {

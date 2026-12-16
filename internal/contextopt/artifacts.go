@@ -143,7 +143,7 @@ func copyBinarySnapshot(ctx context.Context, path string, dst io.Writer, limit i
 	if err != nil {
 		return 0, err
 	}
-	defer func() { err = errors.Join(err, root.Close()) }()
+	defer func() { err = errors.Join(err, util.AfterOpen(root.Close()), ctx.Err()) }()
 	return snapshotRootCopy(ctx, root, filepath.Base(abs), dst, limit)
 }
 

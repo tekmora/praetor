@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -450,7 +449,7 @@ func WriteDevContainer(ctx context.Context, path string, dc *DevContainer) error
 	}
 
 	before, err := contextopt.ReadSnapshot(ctx, path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err != nil && !util.SoleNotExist(err) {
 		return err
 	}
 	// The generated configuration remains publicly readable; existing stricter modes stay intact.

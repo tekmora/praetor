@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -531,7 +530,7 @@ type templateTarget struct {
 // exactly the bytes that were read.
 func readTemplateTarget(ctx context.Context, destPath, rel string, force bool) (templateTarget, error) {
 	before, err := contextopt.ReadSnapshot(ctx, destPath)
-	exists := !errors.Is(err, os.ErrNotExist)
+	exists := !util.SoleNotExist(err)
 	if err != nil && exists {
 		return templateTarget{}, fmt.Errorf("read %s: %w", rel, err)
 	}

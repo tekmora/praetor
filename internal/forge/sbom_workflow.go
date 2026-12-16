@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -12,6 +11,7 @@ import (
 
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/ghworkflow"
+	"github.com/cordanaLLM/praetor/internal/util"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -347,7 +347,7 @@ func readGoreleaserConfig(ctx context.Context, repoPath, rel string) (config gor
 		return goreleaserConfig{}, false, nil
 	}
 	data, err := contextopt.ReadSnapshot(ctx, filepath.Join(repoPath, filepath.FromSlash(rel)))
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return goreleaserConfig{}, false, nil
 	}
 	if err != nil {

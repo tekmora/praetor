@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -266,7 +265,7 @@ func loadProfileArchetype(ctx context.Context, root, profile string) (Archetype,
 				return arch, decErr == nil, decErr
 			}
 			localArch, foundLocal = arch, true
-		} else if !errors.Is(err, os.ErrNotExist) {
+		} else if !util.SoleNotExist(err) {
 			return Archetype{}, false, err
 		}
 	}
