@@ -189,6 +189,16 @@ func UnreportedStatusContexts(ctx context.Context, root, commit, repository stri
 	return additions.withInFlightJobs(ctx, root, report, unreported)
 }
 
+// appendStatusContexts adds distinct checks in discovery order up to the ruleset limit.
+func appendStatusContexts(base, extra []string) []string {
+	for i := 0; i < len(extra) && i < maxRulesetContexts && len(base) < maxRulesetContexts; i++ {
+		if !slices.Contains(base, extra[i]) {
+			base = append(base, extra[i])
+		}
+	}
+	return base
+}
+
 // workflowAdditions separates new files from new contexts in workflows already on the base.
 type workflowAdditions struct {
 	files []string
@@ -215,7 +225,7 @@ func (a workflowAdditions) withInFlightJobs(ctx context.Context, root string, re
 		return nil, err
 	}
 	if inFlight {
-		return appendMissing(unreported, a.jobs), nil
+		return appendStatusContexts(unreported, a.jobs), nil
 	}
 	return contextDifference(unreported, a.jobs), nil
 }
@@ -246,7 +256,8 @@ func unreportedContextsAtCommit(ctx context.Context, root, commit, repository st
 	}
 	// Policy entries alone prove neither a job in the checkout nor one in the base.
 	options.declared = nil
-	committed, err := selectContexts(before, newCalledWorkflows(before), repository, options)
+	inventory := newCalledWorkflows(before)
+	committed, err := selectContexts(before, inventory, repository, options)
 	if err != nil {
 		return workflowAdditions{}, err
 	}
@@ -265,10 +276,11 @@ func unreportedContextsAtCommit(ctx context.Context, root, commit, repository st
 			continue
 		}
 		added := contextDifference(newJobs[name].names, committed)
-		if _, exists := oldJobs[name]; exists {
-			additions.jobs = appendMissing(additions.jobs, added)
+		// Queue selection can omit a committed file that previously ran only on pull requests.
+		if _, exists := inventory.data[name]; exists {
+			additions.jobs = appendStatusContexts(additions.jobs, added)
 		} else {
-			additions.files = appendMissing(additions.files, added)
+			additions.files = appendStatusContexts(additions.files, added)
 		}
 	}
 	return additions, nil
@@ -307,7 +319,7 @@ func unreportedContextsInRuns(after []workflowFile, repository string, report *W
 	if err != nil {
 		return nil, err
 	}
-	return contextDifference(appendMissing(fromCommit, contextDifference(declared, reported)), positive), nil
+	return contextDifference(appendStatusContexts(fromCommit, contextDifference(declared, reported)), positive), nil
 }
 
 // workflowUnreportedOnDefaultBranch reports whether a workflow's health status indicates it has not yet reported runs on the default branch.

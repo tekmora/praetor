@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -269,5 +270,67 @@ func TestLiveRequiredStatusContexts(t *testing.T) {
 	live.Rules = []LiveBranchRule{{Type: "required_status_checks", Parameters: []byte("{")}}
 	if got, err := live.RequiredStatusContexts(); err == nil || got != nil {
 		t.Fatalf("malformed status rule = %v, %v", got, err)
+	}
+}
+
+// TestUnreportedStatusContexts_ExistingWorkflowJoinsQueue distinguishes a new trigger from a new file.
+func TestUnreportedStatusContexts_ExistingWorkflowJoinsQueue(t *testing.T) {
+	root, base := committedWorkflowRepo(t, map[string]string{".github/workflows/ci.yml": prWorkflow("CI")})
+	testsupport.RunFixtureGit(t, root, []string{"branch", "-M", "main"})
+	testsupport.RecordOriginHead(t, root, "main")
+	queued := strings.Replace(prWorkflow("CI"), "  pull_request:", "  pull_request:\n  merge_group:", 1)
+	writeWorkflowFixture(t, root, "ci.yml", queued+"  windows:\n    name: Windows\n")
+	testsupport.RunFixtureGit(t, root, []string{"add", "-A"}, []string{"commit", "-m", "join queue"})
+	for _, checkout := range []string{"main", "--detach"} {
+		testsupport.RunFixtureGit(t, root, []string{"switch", checkout})
+		got, err := UnreportedStatusContexts(t.Context(), root, base, "acme/widgets", nil, ForMergeQueue(true))
+		if err != nil || len(got) != 0 {
+			t.Errorf("%s excused existing workflow checks %v, %v", checkout, got, err)
+		}
+	}
+}
+
+// TestUnreportedStatusContexts_UnpushedHead requires a named branch pushed at the checkout commit.
+func TestUnreportedStatusContexts_UnpushedHead(t *testing.T) {
+	root, base := committedWorkflowRepo(t, map[string]string{".github/workflows/ci.yml": prWorkflow("CI")})
+	testsupport.RunFixtureGit(t, root, []string{"switch", "-c", "feature"})
+	writeWorkflowFixture(t, root, "ci.yml", prWorkflow("CI")+"  windows:\n    name: Windows\n")
+	testsupport.RunFixtureGit(t, root, []string{"add", "-A"}, []string{"commit", "-m", "add Windows"},
+		[]string{"update-ref", "refs/remotes/origin/feature", base})
+	report := &WorkflowRunReport{Branch: "main"}
+	got, err := UnreportedStatusContexts(t.Context(), root, base, "acme/widgets", report)
+	if err != nil || len(got) != 0 {
+		t.Errorf("tracking ref behind HEAD excused %v, %v", got, err)
+	}
+	testsupport.RunFixtureGit(t, root, []string{"update-ref", "refs/remotes/origin/feature", "HEAD"},
+		[]string{"switch", "--detach"})
+	got, err = UnreportedStatusContexts(t.Context(), root, base, "acme/widgets", report)
+	if err != nil || len(got) != 0 {
+		t.Errorf("detached HEAD excused %v, %v", got, err)
+	}
+}
+
+// TestUnreportedStatusContexts_MatrixBoundary covers additions across two existing workflows.
+func TestUnreportedStatusContexts_MatrixBoundary(t *testing.T) {
+	for _, total := range []int{256, 257, 258} {
+		t.Run(strconv.Itoa(total), func(t *testing.T) {
+			root, base := committedWorkflowRepo(t, map[string]string{
+				".github/workflows/a.yml": prWorkflow("A"),
+				".github/workflows/b.yml": prWorkflow("B"),
+			})
+			testsupport.RunFixtureGit(t, root, []string{"switch", "-c", "feature"})
+			for name, legs := range map[string]int{"A": total / 2, "B": total - total/2} {
+				body := prWorkflow(name) + "  matrix:\n    name: " + name + " ${{ matrix.os }}\n" +
+					"    strategy:\n      matrix:\n        os: " + axisValues(legs) + "\n"
+				writeWorkflowFixture(t, root, strings.ToLower(name)+".yml", body)
+			}
+			testsupport.RunFixtureGit(t, root, []string{"add", "-A"}, []string{"commit", "-m", "add matrix jobs"},
+				[]string{"update-ref", "refs/remotes/origin/feature", "HEAD"})
+			report := &WorkflowRunReport{Branch: "main"}
+			got, err := UnreportedStatusContexts(t.Context(), root, base, "acme/widgets", report)
+			if err != nil || len(got) != total || !slices.Contains(got, "B v"+strconv.Itoa(total-total/2-1)) {
+				t.Fatalf("got %d additions, %v; want %d including last B leg", len(got), err, total)
+			}
+		})
 	}
 }

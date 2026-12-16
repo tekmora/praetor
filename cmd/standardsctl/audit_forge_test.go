@@ -498,6 +498,16 @@ func (f *auditFixture) commitWorkflows(t *testing.T, workflows map[string]string
 	gitCommitAll(t, f.dir, f.gitEnv, "change the workflows")
 }
 
+// fixtureProtectionTarget resolves a checkout without a live requirement or a run report.
+func fixtureProtectionTarget(t *testing.T, dir string, manifest *config.Manifest, policy config.BranchProtectionPolicy) (protectionTarget, []string, error) {
+	t.Helper()
+	target, err := liveProtectionTarget(t.Context(), dir, manifest, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return auditProtectionTarget(t.Context(), dir, target, nil)
+}
+
 func TestAuditLiveBranchProtection_PendingContextRename(t *testing.T) {
 	stub := &forgeStub{rulesets: liveRuleset(t, declaredProtection(false), []string{"CI", "REUSE lint"}, "active")}
 	f := protectedFixture(t, false, "", stub)
@@ -508,7 +518,7 @@ func TestAuditLiveBranchProtection_PendingContextRename(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	target, _, err := auditProtectionTarget(t.Context(), f.dir, manifest, declaredProtection(false))
+	target, _, err := fixtureProtectionTarget(t, f.dir, manifest, declaredProtection(false))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -598,7 +608,7 @@ func TestAuditProtectionTarget_RenameMergeQueueSelection(t *testing.T) {
 			}
 			policy := declaredProtection(false)
 			policy.MergeQueue = tc.mergeQueue
-			target, _, err := auditProtectionTarget(t.Context(), f.dir, manifest, policy)
+			target, _, err := fixtureProtectionTarget(t, f.dir, manifest, policy)
 			if err != nil || len(target.renames) != tc.want {
 				t.Fatalf("renames = %+v, %v; want %d", target.renames, err, tc.want)
 			}
@@ -768,7 +778,7 @@ func TestAuditProtectionTarget_CommitOnlyUnreportedChecks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load fixture manifest: %v", err)
 	}
-	target, notes, err := auditProtectionTarget(t.Context(), f.dir, manifest, declaredProtection(false))
+	target, notes, err := fixtureProtectionTarget(t, f.dir, manifest, declaredProtection(false))
 	if err != nil || !slices.Equal(target.contexts, []string{"CI"}) {
 		t.Fatalf("commit-only contexts = %v, %v; want [CI]", target.contexts, err)
 	}

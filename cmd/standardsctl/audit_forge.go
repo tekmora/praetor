@@ -142,11 +142,11 @@ func auditLiveForge(ctx context.Context, manifest *config.Manifest, rootDir stri
 // auditLiveBranchProtection compares the branch protection the default branch enforces on the
 // forge, from its rulesets and its legacy protection object alike, with the declared policy and
 // the status checks rendered from this checkout's declaration (auditProtectionTarget), through the
-// comparison plan --remote prints (compareLiveProtection). The committed ruleset gate reads only the file
+// comparison plan --remote prints (evaluateLiveProtection). The committed ruleset gate reads only the file
 // (adopt.AuditBranchProtectionWithPolicy), so a ruleset GitHub never applied passed it (#159).
-// Drift fails the audit and names every property that differs; a setting stricter than declared
-// passes. Like the committed ruleset gate, it compares nothing when adoption.decline declines
-// the branch-ruleset step or the policy requires no ruleset. A read the forge did not answer is a
+// Drift fails the audit. Stricter settings pass except for undeclared checks outside the rename
+// window. The audit skips comparison when adoption.decline declines the branch-ruleset step
+// or the policy requires no ruleset. A read the forge did not answer is a
 // check not made ([SKIP]); a comparison that cannot be evaluated, such as an invalid review
 // requirement or more required checks than a ruleset holds, is a local defect and fails.
 func auditLiveBranchProtection(ctx context.Context, manifest *config.Manifest, rootDir string, policy *config.ResolvedPolicy, live actionsForge) error {
@@ -166,32 +166,34 @@ func auditLiveBranchProtection(ctx context.Context, manifest *config.Manifest, r
 		fmt.Println(skip)
 		return nil
 	}
-	target, notes, err := auditProtectionTarget(ctx, rootDir, manifest, policy.BranchProtection, live.runs)
+	target, err := liveProtectionTarget(ctx, rootDir, manifest, policy.BranchProtection)
 	if err != nil {
 		return fmt.Errorf("[FAIL] Live branch protection audit failed: %w", err)
 	}
-	protection, findings, err := compareLiveProtection(ctx, live.protection, target)
-	var unread *forgeReadError
-	switch {
-	case errors.As(err, &unread):
+	protection, err := readLiveProtection(ctx, live.protection, target.branch)
+	if err != nil {
 		fmt.Printf("[SKIP] Live branch protection not compared with the forge: %v\n", err)
 		return nil
-	case err != nil:
+	}
+	target.required, err = protection.RequiredStatusContexts()
+	if err != nil {
+		return fmt.Errorf("[FAIL] Live branch protection audit failed: read live required checks: %w", err)
+	}
+	target, notes, err := auditProtectionTarget(ctx, rootDir, target, live.runs)
+	if err != nil {
+		return fmt.Errorf("[FAIL] Live branch protection audit failed: %w", err)
+	}
+	findings, err := evaluateLiveProtection(target, protection)
+	if err != nil {
 		return fmt.Errorf("[FAIL] Live branch protection audit failed: %w", err)
 	}
 	printLines(notes)
 	return errors.Join(liveProtectionVerdict(target, protection, findings), liveMergeQueueVerdict(ctx, rootDir, target, protection))
 }
 
-// auditProtectionTarget uses the same declared checks as plan and ruleset apply, less any check
-// that the default branch does not report yet (from origin/<branch> or the forge workflow-run
-// report). The fetched default branch also supplies evidence of a pending rename.
-func auditProtectionTarget(ctx context.Context, rootDir string, manifest *config.Manifest, policy config.BranchProtectionPolicy, runs ...*forge.WorkflowRunReport) (protectionTarget, []string, error) {
-	target, err := liveProtectionTarget(ctx, rootDir, manifest, policy)
-	if err != nil {
-		return protectionTarget{}, nil, err
-	}
-	report := firstRunReport(runs)
+// auditProtectionTarget applies the pending rename window and defers only missing checks
+// that the default branch does not report yet.
+func auditProtectionTarget(ctx context.Context, rootDir string, target protectionTarget, report *forge.WorkflowRunReport) (protectionTarget, []string, error) {
 	ref := "origin/" + target.branch
 	commit, err := util.ResolveGitCommit(ctx, rootDir, "refs/remotes/"+ref)
 	if err != nil {
@@ -207,7 +209,7 @@ func auditProtectionTarget(ctx context.Context, rootDir string, manifest *config
 		return target, append([]string{note}, notes...), pendingErr
 	}
 	renamed, err := forge.RequiredStatusContextRenames(ctx, rootDir, strings.TrimSpace(string(ancestor.Stdout)),
-		target.repository, forge.ForMergeQueue(policy.MergeQueue))
+		target.repository, forge.ForMergeQueue(target.policy.MergeQueue))
 	if errors.Is(err, forge.ErrCommittedWorkflowAbsent) {
 		return target, absentWorkflowNote(ref, err), nil
 	}
@@ -215,14 +217,6 @@ func auditProtectionTarget(ctx context.Context, rootDir string, manifest *config
 		return protectionTarget{}, nil, fmt.Errorf("discover pending status check renames from %s: %w", ref, err)
 	}
 	return pendingProtectionRenames(ctx, rootDir, commit, ref, target, renamed, report)
-}
-
-// firstRunReport returns the first workflow run report in runs, or nil if runs is empty.
-func firstRunReport(runs []*forge.WorkflowRunReport) *forge.WorkflowRunReport {
-	if len(runs) == 0 {
-		return nil
-	}
-	return runs[0]
 }
 
 // A squash or rebase merge can leave HEAD's merge-base before an already landed rename.
@@ -273,13 +267,16 @@ func absentWorkflowNote(ref string, err error) []string {
 	return []string{fmt.Sprintf("[INFO] Pending status check renames not evaluated: %s (%v); declared checks remain compared.", ref, err)}
 }
 
-// excuseUnreportedChecks excludes status checks that ref does not report yet, recording informational notes on target.
+// excuseUnreportedChecks keeps every live name in the app-aware comparison, even when
+// the default branch does not report its job yet.
 func excuseUnreportedChecks(commit, ref string, target protectionTarget, unreported []string, hasRuns bool, notes []string) (protectionTarget, []string) {
 	if commit == "" && hasRuns {
 		notes = append(notes, fmt.Sprintf("[INFO] Live branch protection of %s: %s is not in this checkout, so status checks are compared with the ones the forge default branch (%s) reports.",
 			target.branch, ref, target.branch))
 	}
-	excused := slices.DeleteFunc(slices.Clone(target.contexts), func(check string) bool { return !slices.Contains(unreported, check) })
+	excused := slices.DeleteFunc(slices.Clone(target.contexts), func(check string) bool {
+		return !slices.Contains(unreported, check) || slices.Contains(target.required, check)
+	})
 	if len(excused) == 0 {
 		return target, notes
 	}
@@ -289,7 +286,6 @@ func excuseUnreportedChecks(commit, ref string, target protectionTarget, unrepor
 	}
 	notes = append(notes, fmt.Sprintf("[INFO] Live branch protection of %s: not compared yet, as %s does not report them: %s. "+
 		"After the merge, run 'praetorctl plan --remote' then 'praetorctl sync --remote' from %s.", target.branch, ref, strings.Join(excused, ", "), target.branch))
-	target.excused = excused
 	target.contexts = slices.DeleteFunc(slices.Clone(target.contexts), func(check string) bool { return slices.Contains(excused, check) })
 	return target, notes
 }
@@ -373,11 +369,7 @@ const liveProtectionReconcileHint = "To reconcile it, run 'praetorctl plan --rem
 	"  Both read the token from --token, GITHUB_TOKEN or GH_TOKEN, never from the gh session."
 
 // liveProtectionDrift reports missing protections and live checks the declaration dropped.
-func liveProtectionDrift(target protectionTarget, live *forge.LiveBranchProtection, findings []forge.ProtectionFinding) ([]string, error) {
-	required, err := live.RequiredStatusContexts()
-	if err != nil {
-		return nil, fmt.Errorf("read live required checks: %w", err)
-	}
+func liveProtectionDrift(target protectionTarget, findings []forge.ProtectionFinding) []string {
 	var drift []string
 	var pendingOld string
 	for i := 0; i < len(findings); i++ {
@@ -389,14 +381,13 @@ func liveProtectionDrift(target protectionTarget, live *forge.LiveBranchProtecti
 			pendingOld = target.renames[0].Old
 		}
 	}
-	removed := slices.DeleteFunc(required, func(check string) bool {
-		return slices.Contains(target.contexts, check) || slices.Contains(target.excused, check) ||
-			check == pendingOld
+	removed := slices.DeleteFunc(slices.Clone(target.required), func(check string) bool {
+		return slices.Contains(target.contexts, check) || check == pendingOld
 	})
 	if len(removed) > 0 {
 		drift = append(drift, "  Required status checks no longer declared: "+strings.Join(removed, ", "))
 	}
-	return drift, nil
+	return drift
 }
 
 // liveProtectionVerdict passes a branch that enforces every declared property and fails one that
@@ -410,10 +401,7 @@ func liveProtectionVerdict(target protectionTarget, live *forge.LiveBranchProtec
 			"the rulesets that target it require.\n", target.branch)
 		return nil
 	}
-	drift, err := liveProtectionDrift(target, live, findings)
-	if err != nil {
-		return fmt.Errorf("[FAIL] Live branch protection audit failed: %w", err)
-	}
+	drift := liveProtectionDrift(target, findings)
 	for _, finding := range findings {
 		if finding.Verdict == forge.ProtectionPending {
 			fmt.Printf("[INFO] Live branch protection of %s: %s\n", target.branch, describeProtectionFinding(finding))

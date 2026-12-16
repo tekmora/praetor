@@ -197,7 +197,7 @@ evaluate mode, or legacy branch protection that requires other checks all passed
 (#159). So the audit also reads the branch protection of the default branch
 (`forge.RepositoryDefaultBranch`) and compares it with the declared policy
 (`auditLiveBranchProtection` in `cmd/standardsctl/audit_forge.go`). The read and the comparison
-are the ones `praetorctl plan --remote` prints (`compareLiveProtection` in
+are the ones `praetorctl plan --remote` prints (`readLiveProtection` and `evaluateLiveProtection` in
 `cmd/standardsctl/protection_report.go`):
 
 - Both mechanisms are read: the active rules of every ruleset that targets the branch, the
@@ -217,13 +217,14 @@ are the ones `praetorctl plan --remote` prints (`compareLiveProtection` in
   listing.
 
 A property the branch does not enforce fails the audit, and the failure names each one with its
-declared and live value. A branch whose legacy protection requires other checks than the
-declared one, and no signed commits, reads:
+declared and live value. In this example, legacy protection requires `Lint`, the declaration requires
+`CI`, and the branch does not enforce signed commits. The audit reports all three differences.
 
 ```text
 [FAIL] Live branch protection of main on GitHub does not match the declared policy (protected by branch protection):
   Signed commits: declared required, live not enforced
-  Required status checks: declared 1, live 0 of 1 required; missing: CI Gate
+  Required status checks: declared 1, live 0 of 1 required; missing: CI
+  Required status checks no longer declared: Lint
 To reconcile it, run 'praetorctl plan --remote' and then 'praetorctl sync --remote' from an up-to-date checkout of main, not from another branch:
   both require the status checks of the workflows of the checkout they run in, and sync keeps every check it finds required, so a sync from another branch requires its jobs that main does not run, and they block every pull request until removed by hand.
   sync --remote also writes the labels in .config/labels.yaml and the repository description, homepage and topics; plan --remote previews only the branch protection, so review those first.
@@ -234,8 +235,9 @@ The remedy names the default branch because `sync --remote` merges the checks it
 the live ruleset and never drops one (`unionStatusChecks` in `internal/forge/ruleset_merge.go`):
 a check only a feature branch runs, once required, blocks every pull request that lacks it.
 
-A live setting stricter than declared passes; `plan --remote` lists it as `[STRICTER]`
-(`TestAuditLiveBranchProtection_Positive_MatchingProtectionPasses`,
+Stricter settings such as a higher review count pass and appear as `[STRICTER]` in
+`plan --remote`. Extra required status checks fail the audit unless the pending rename window
+covers the old name (`TestLiveProtectionGuideDrift`,
 `TestAuditLiveBranchProtection_Negative_DriftFailsNamingEachProperty`).
 
 Every live check runs whatever an earlier one found: drifted workflow permissions and drifted
@@ -258,15 +260,17 @@ Nothing is compared, and the audit says why, in four cases:
 
 The declared status checks come from the checkout's workflows, using the same rendering as
 `plan --remote` and ruleset apply (`auditProtectionTarget`, `liveProtectionTarget`), less any
-declared check that the default branch does not report yet (`forge.UnreportedStatusContexts`).
-With a workflow-run report (`forge.AuditWorkflowRunHealth`), a check whose workflow has no
-completed run on the default branch is not compared yet
+declared check that the default branch does not report yet and the forge does not already
+require (`forge.UnreportedStatusContexts`). A check already required live must match the
+declared `status_checks_app` even when its job is new.
+With a workflow-run report (`forge.AuditWorkflowRunHealth`), the audit defers a missing check
+whose workflow has no completed run on the default branch
 (`TestAuditLiveBranchProtection_UnreportedDefaultBranchChecks`,
 `TestAuditLiveBranchProtection_Boundary_NoOriginMainForgeReadDecides`).
 
 On a pushed feature branch, a completed run of an existing workflow does not prove that its
 new jobs ran on the default branch. When `HEAD` matches `origin/<feature branch>`, the audit
-lists new required checks as `[INFO]` if the checkout supplies them, no workflow on the fetched
+lists missing new checks as `[INFO]` if the checkout supplies them, no workflow on the fetched
 default branch supplies them, and the changed workflow drops no required check. For example,
 a Windows job added to `ci.yml` can merge while the existing Linux job remains required.
 After the merge, run `praetorctl plan --remote` then `praetorctl sync --remote` from the updated

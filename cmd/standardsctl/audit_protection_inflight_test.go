@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/forge"
 )
 
@@ -87,5 +88,52 @@ func TestAuditLiveBranchProtection_InFlightDrift(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestAuditLiveBranchProtection_InFlightApp checks the binding of a job already required live.
+func TestAuditLiveBranchProtection_InFlightApp(t *testing.T) {
+	policy := config.DefaultPolicy()
+	policy.BranchProtection = declaredProtection(false)
+	policy.BranchProtection.StatusChecksApp = "github-actions"
+	const windows = "Windows transport errors"
+	for _, tc := range []struct {
+		name   string
+		pinned []string
+		legacy map[string]any
+	}{
+		{"unpinned Windows", []string{"CI"}, classicProtection(windows)},
+		{"pinned Windows", []string{"CI", windows}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &forgeStub{rulesets: liveRuleset(t, policy.BranchProtection, tc.pinned, "active"), legacy: tc.legacy}
+			f := protectedFixture(t, false, "", stub)
+			f.recordOriginMain(t)
+			runFixtureGitOutput(t, f.dir, f.gitEnv, "switch", "-c", "feature")
+			f.commitWorkflows(t, map[string]string{"ci.yml": ciWorkflow + windowsJob})
+			runFixtureGitOutput(t, f.dir, f.gitEnv, "update-ref", "refs/remotes/origin/feature", "HEAD")
+			out, err := liveProtectionAudit(t, f, policy)
+			if tc.legacy != nil {
+				mustErrContain(t, err, "Required status checks: declared 2, live 1 of 2 required; missing: "+windows)
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(out, "not compared yet") {
+				t.Fatalf("already required job excused:\n%s", out)
+			}
+		})
+	}
+}
+
+// TestLiveProtectionGuideDrift keeps the legacy protection example aligned with both drift directions.
+func TestLiveProtectionGuideDrift(t *testing.T) {
+	f := protectedFixture(t, true, "", &forgeStub{legacy: classicProtection("Lint")})
+	policy := config.DefaultPolicy()
+	policy.BranchProtection = declaredProtection(true)
+	_, err := liveProtectionAudit(t, f, policy)
+	mustErrContain(t, err, "Required status checks no longer declared: Lint")
+	guide := readFixtureFile(t, "../..", "docs/guides/actions-live-checks.md")
+	if !strings.Contains(guide, err.Error()) {
+		t.Fatalf("guide missing live protection diagnostic:\n%v", err)
 	}
 }

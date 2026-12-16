@@ -1,2 +1,2 @@
 type: fixed
-title: Allow a pushed feature branch to add required jobs to an existing workflow before the default branch runs them.
+title: Defer missing checks added to existing workflows on pushed feature branches, including large matrices and new merge queue triggers, while enforcing app bindings for checks already required live.

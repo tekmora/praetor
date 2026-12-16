@@ -25,7 +25,7 @@ type protectionTarget struct {
 	branch     string
 	policy     config.BranchProtectionPolicy
 	contexts   []string
-	excused    []string // Still declared, but not yet expected live by the audit.
+	required   []string // Live names before app filtering, used only by the audit.
 	renames    []forge.StatusContextRename
 }
 
@@ -52,29 +52,32 @@ func liveProtectionTarget(ctx context.Context, rootDir string, manifest *config.
 	return protectionTarget{repository: repository, branch: branch, policy: policy, contexts: contexts}, nil
 }
 
-// forgeReadError marks a compareLiveProtection failure in which the forge did not answer the read,
-// apart from a comparison that could not be evaluated: the audit reports the first as a check not
-// made and fails on the second. Its text is the wrapped error's.
-type forgeReadError struct{ err error }
-
-func (e *forgeReadError) Error() string { return e.err.Error() }
-
-func (e *forgeReadError) Unwrap() error { return e.err }
-
-// compareLiveProtection reads what the forge enforces on the target branch through reader, from
-// its rulesets and its legacy protection object alike (forge.GitHubDriver.ReadBranchProtection),
-// and compares it with the declared policy property by property (forge.EvaluateBranchProtection).
-// A failed read is a *forgeReadError; a failed comparison is not.
-func compareLiveProtection(ctx context.Context, reader protectionReader, target protectionTarget) (*forge.LiveBranchProtection, []forge.ProtectionFinding, error) {
-	live, err := reader.ReadBranchProtection(ctx, target.branch)
+// readLiveProtection reads both ruleset and legacy protection for the target branch.
+func readLiveProtection(ctx context.Context, reader protectionReader, branch string) (*forge.LiveBranchProtection, error) {
+	live, err := reader.ReadBranchProtection(ctx, branch)
 	if err != nil {
-		return nil, nil, &forgeReadError{err: fmt.Errorf("read the live branch protection of %s: %w", target.branch, err)}
+		return nil, fmt.Errorf("read the live branch protection of %s: %w", branch, err)
 	}
+	return live, nil
+}
+
+// compareLiveProtection compares the full declaration with the protection read from the forge.
+func compareLiveProtection(ctx context.Context, reader protectionReader, target protectionTarget) (*forge.LiveBranchProtection, []forge.ProtectionFinding, error) {
+	live, err := readLiveProtection(ctx, reader, target.branch)
+	if err != nil {
+		return nil, nil, err
+	}
+	findings, err := evaluateLiveProtection(target, live)
+	return live, findings, err
+}
+
+// evaluateLiveProtection compares the target's checks and policy with one live snapshot.
+func evaluateLiveProtection(target protectionTarget, live *forge.LiveBranchProtection) ([]forge.ProtectionFinding, error) {
 	findings, err := forge.EvaluateBranchProtectionWithRenames(target.policy, target.contexts, live, target.renames)
 	if err != nil {
-		return nil, nil, fmt.Errorf("compare the live branch protection of %s: %w", target.branch, err)
+		return nil, fmt.Errorf("compare the live branch protection of %s: %w", target.branch, err)
 	}
-	return live, findings, nil
+	return findings, nil
 }
 
 // reportLiveProtection compares the live branch protection of the target branch with the
