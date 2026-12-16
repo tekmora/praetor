@@ -1,10 +1,34 @@
 package bump
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestScanWorkflowActionsCanceledMissingDirectory(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, _, err := ScanWorkflowActions(ctx, t.TempDir())
+	if !errors.Is(err, context.Canceled) || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing workflow directory under cancellation: %v", err)
+	}
+}
+
+func TestScanWorkflowActionsCanceledEmptyDirectory(t *testing.T) {
+	repo := t.TempDir()
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a fixture directory needs the owner search bit; 0o700 is least privilege
+	if err := os.MkdirAll(filepath.Join(repo, ".github", "workflows"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, _, err := ScanWorkflowActions(ctx, repo); !errors.Is(err, context.Canceled) {
+		t.Fatalf("scan of empty workflow directory returned %v, want cancellation", err)
+	}
+}
 
 // TestScanWorkflowActionsDistinguishesAbsentFromMisplaced covers both sides of treating a
 // missing workflow directory as "no workflows". On Windows, reading a directory whose path is

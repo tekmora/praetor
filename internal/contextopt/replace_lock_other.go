@@ -3,6 +3,7 @@
 package contextopt
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -27,9 +28,14 @@ const (
 // process's id, so a waiting writer can name the holder. A writer that was interrupted leaves
 // its claim behind for review, and LockDirectory then fails after its budget naming that
 // process; removing the claim once that process is gone frees the directory.
-func tryLockSnapshotDirectory(root *os.Root) (release func() error, busy bool, err error) {
-	file, err := root.OpenFile(directoryClaimName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if util.LockFileContended(err, runtime.GOOS) {
+func tryLockSnapshotDirectory(ctx context.Context, root *os.Root) (release func() error, busy bool, err error) {
+	file, err := util.CheckedIO(ctx, func() (*os.File, error) {
+		return root.OpenFile(directoryClaimName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	})
+	if err != nil && file != nil {
+		return nil, false, errors.Join(err, file.Close(), root.Remove(directoryClaimName))
+	}
+	if util.LockFileContended(util.SoleCause(err), runtime.GOOS) {
 		return nil, true, nil
 	}
 	if err != nil {

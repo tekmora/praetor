@@ -33,7 +33,7 @@ type Report struct {
 // loadLedgerRows reads and parses the bug ledger rows, returning nil if the ledger does not exist.
 func loadLedgerRows(ctx context.Context, repoPath string) ([]Row, error) {
 	data, err := readLedger(ctx, repoPath)
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return nil, nil
 	}
 	if err != nil {

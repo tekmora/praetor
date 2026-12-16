@@ -46,7 +46,7 @@ func SaveLocalCacheContext(ctx context.Context, repoPath string, facts []MemoryF
 		return err
 	}
 	before, err := contextopt.ReadSnapshot(ctx, path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err != nil && !util.SoleNotExist(err) {
 		return err
 	}
 	return contextopt.ReplaceSnapshot(ctx, path, data, contextopt.ReplaceOptions{Expected: before, Exists: err == nil, Mode: 0600})

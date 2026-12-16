@@ -126,6 +126,20 @@ func TestOpenDirectoryRejectsInvalidContextAndNonDirectory(t *testing.T) {
 	}
 }
 
+func TestOpenDirectoryVolumeRoot(t *testing.T) {
+	path := filepath.VolumeName(t.TempDir()) + string(filepath.Separator)
+	root, err := OpenDirectory(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, err := root.Stat("."); err != nil || !info.IsDir() {
+		t.Errorf("opened volume root %s: info=%v err=%v", path, info, err)
+	}
+	if err := root.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRootSnapshotRejectsLeafSymlinks(t *testing.T) {
 	dir := contextFixture(t, map[string][]byte{"file": []byte("must not follow link")})
 	root := snapshotDirectory(t, dir)
@@ -222,5 +236,15 @@ func TestStableCopy_ExceededByteBoundSentinel(t *testing.T) {
 	_, copyErr := stableCopy(context.Background(), &buf, file, info, 5)
 	if !errors.Is(copyErr, util.ErrFileTooLarge) {
 		t.Fatalf("expected stableCopy over limit to wrap util.ErrFileTooLarge, got %v", copyErr)
+	}
+}
+
+func TestOpenDirectoryPreservesRootName(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := snapshotDirectory(t, dir).Name(); got != dir {
+		t.Fatalf("root name = %q, want %q", got, dir)
 	}
 }

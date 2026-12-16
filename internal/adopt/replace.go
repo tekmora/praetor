@@ -199,7 +199,7 @@ func checkBackupRoot(ctx context.Context, repoPath string) error {
 	ctx, cancel := context.WithTimeout(ctx, contextopt.MaxDuration)
 	defer cancel()
 	dir, err := contextopt.OpenDirectoryIn(ctx, repoPath, filepath.FromSlash(adoptBackupRoot))
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return nil
 	}
 	if err != nil {

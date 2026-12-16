@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/contextopt"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // projectedFilePerm is the mode ceiling of every compiled output and persona or skill copy.
@@ -52,7 +53,7 @@ func removeConfinedFile(ctx context.Context, root, rel string) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, contextopt.MaxDuration)
 	defer cancel()
 	dir, leaf, err := openOutputParent(ctx, root, rel)
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return nil
 	}
 	if err != nil {
@@ -174,7 +175,7 @@ func checkOutputPath(ctx context.Context, root, rel string) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, contextopt.MaxDuration)
 	defer cancel()
 	dir, leaf, err := openOutputParent(ctx, root, rel)
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return nil
 	}
 	if err != nil {

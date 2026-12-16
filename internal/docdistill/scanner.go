@@ -6,7 +6,6 @@ package docdistill
 import (
 	"bufio"
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -62,7 +61,7 @@ func readDocumentationFile(ctx context.Context, root, name string) ([]byte, erro
 
 func scanGoDependencies(ctx context.Context, repoPath string, includeTransitive bool) ([]PackageRef, error) {
 	data, err := readDocumentationFile(ctx, repoPath, "go.mod")
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return nil, nil
 	}
 	if err != nil {
@@ -138,7 +137,7 @@ func scanNodeDependencies(ctx context.Context, repoPath string) ([]PackageRef, e
 // scanOneNodeManifest reads the dependency maps of a single package.json.
 func scanOneNodeManifest(ctx context.Context, repoPath, manifest string) ([]PackageRef, error) {
 	data, err := readDocumentationFile(ctx, repoPath, manifest)
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return nil, nil
 	}
 	if err != nil {
@@ -178,10 +177,7 @@ func scanWorkflowActions(ctx context.Context, repoPath string) ([]PackageRef, er
 	if err != nil {
 		return nil, err
 	}
-	entries, err := os.ReadDir(workflowDir)
-	if util.DirectoryAbsent(workflowDir, err) {
-		return nil, nil
-	}
+	entries, err := util.ReadOptionalDir(ctx, workflowDir)
 	if err != nil {
 		return nil, fmt.Errorf("read workflow directory: %w", err)
 	}

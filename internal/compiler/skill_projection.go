@@ -44,7 +44,7 @@ func listCanonicalSkills(ctx context.Context, rootDir string) ([]string, error) 
 // through. An absent directory holds none.
 func listSkillDir(ctx context.Context, rootDir, dir string) ([]string, error) {
 	entries, err := readConfinedDir(ctx, rootDir, dir, maxSkillProjections)
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return nil, nil
 	}
 	if err != nil {

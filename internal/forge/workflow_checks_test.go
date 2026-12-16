@@ -2,11 +2,15 @@ package forge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/cordanaLLM/praetor/internal/contextopt"
+	"github.com/cordanaLLM/praetor/internal/testsupport"
 )
 
 func writeWorkflowFixture(t *testing.T, root, name, content string) string {
@@ -232,5 +236,50 @@ func TestWorkflowContextsAcceptEveryStepEnvShape(t *testing.T) {
 				t.Fatalf("go cache audit: %v", err)
 			}
 		})
+	}
+}
+
+func TestOptionalTreeJoinedMissing(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	failure := testsupport.MissingCancellation{Context: ctx}
+	_, treeErr := readActionFiles(failure, t.TempDir())
+	_, _, configErr := readGoreleaserConfig(failure, t.TempDir(), ".goreleaser.yaml")
+	for _, err := range []error{treeErr, configErr} {
+		if !errors.Is(err, os.ErrNotExist) || !errors.Is(err, context.Canceled) {
+			t.Errorf("lost joined failure: tree=%v config=%v", treeErr, configErr)
+		}
+	}
+}
+
+// workflowBoundary counts the preflight checks before the optional workflow open.
+type workflowBoundary struct {
+	context.Context
+	checks int
+	failAt int
+}
+
+func (c *workflowBoundary) Err() error {
+	c.checks++
+	if c.checks == c.failAt {
+		return errors.Join(os.ErrNotExist, context.Canceled)
+	}
+	return c.Context.Err()
+}
+
+func TestWorkflowJoinedMissing(t *testing.T) {
+	root := t.TempDir()
+	ctx := &workflowBoundary{Context: t.Context()}
+	dir, err := contextopt.OpenDirectory(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dir.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ctx.failAt, ctx.checks = ctx.checks+1, 0
+	_, err = readWorkflowFiles(ctx, root)
+	if !errors.Is(err, os.ErrNotExist) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("lost joined workflow open failure: %v", err)
 	}
 }

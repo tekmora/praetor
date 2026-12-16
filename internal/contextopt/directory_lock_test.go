@@ -45,7 +45,7 @@ func pinnedDirectory(t *testing.T) (*os.Root, string) {
 // release, which the test's cleanup also runs.
 func holdPlatformLock(t *testing.T, root *os.Root) func() {
 	t.Helper()
-	release, busy, err := tryLockSnapshotDirectory(root)
+	release, busy, err := tryLockSnapshotDirectory(t.Context(), root)
 	if err != nil || busy {
 		t.Fatalf("hold platform lock: busy=%v err=%v", busy, err)
 	}

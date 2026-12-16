@@ -112,7 +112,7 @@ func Export(ctx context.Context, repoRoot, outDir string) (Report, error) {
 func collectExportReport(ctx context.Context, repo string) (report Report, err error) {
 	report = Report{Written: []string{}, Skipped: []string{"README.md", "0000-template.md"}}
 	root, err := contextopt.OpenDirectoryIn(ctx, repo, adr.RecordDirectory)
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return report, nil
 	}
 	if err != nil {
@@ -148,7 +148,7 @@ func readExportedRecord(ctx context.Context, source *os.Root, name string) (*exp
 
 func exportRecords(ctx context.Context, repo, outDir string) (err error) {
 	source, err := contextopt.OpenDirectoryIn(ctx, repo, adr.RecordDirectory)
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return rebuildCorpus(ctx, outDir, nil)
 	}
 	if err != nil {

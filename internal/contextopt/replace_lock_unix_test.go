@@ -68,18 +68,18 @@ func TestFailedPublicationRetainsPrivateStagedText(t *testing.T) {
 // its release (it does against a close-only release), and a second release is reported.
 func TestLockSnapshotDirectoryReleaseDropsLockHeldByForkedCopy(t *testing.T) {
 	root, dir := pinnedDirectory(t)
-	release, busy, err := tryLockSnapshotDirectory(root)
+	release, busy, err := tryLockSnapshotDirectory(t.Context(), root)
 	if err != nil || busy {
 		t.Fatalf("first writer: busy=%v err=%v", busy, err)
 	}
-	if second, busy, err := tryLockSnapshotDirectory(root); err != nil || !busy || second != nil {
+	if second, busy, err := tryLockSnapshotDirectory(t.Context(), root); err != nil || !busy || second != nil {
 		t.Fatalf("second writer: busy=%v err=%v", busy, err)
 	}
 	testsupport.CopyDescriptorsOf(t, dir)
 	if err := release(); err != nil {
 		t.Fatal(err)
 	}
-	again, busy, err := tryLockSnapshotDirectory(root)
+	again, busy, err := tryLockSnapshotDirectory(t.Context(), root)
 	if err != nil || busy {
 		t.Fatalf("lock still held by a descriptor copy after release: busy=%v err=%v", busy, err)
 	}

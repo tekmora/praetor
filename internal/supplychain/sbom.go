@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -72,7 +71,7 @@ func GenerateCycloneDX(ctx context.Context, repoDir string, opts SBOMOptions) (*
 
 	goModPath := filepath.Join(repoDir, "go.mod")
 	data, err := contextopt.ReadSnapshot(ctx, goModPath)
-	if errors.Is(err, fs.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		// The raw error was "read go.mod: statat go.mod: no such file or directory", which
 		// does not tell the reader that nothing but a Go module can be catalogued (#573).
 		return nil, fmt.Errorf("no go.mod in %s (%w: run it on a Go module root, "+

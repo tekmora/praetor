@@ -4,13 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 
 	"github.com/cordanaLLM/praetor/internal/contextopt"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // One extra directory entry permits the facets directory alongside 256 profiles.
@@ -18,9 +18,19 @@ const maxArchetypeDirectoryEntries = maxLockEntries + 1
 
 // The same bounded index validates on-disk catalogs and prospective replacements.
 // Snapshot keys are absolute paths, selected and validated by the projection API.
-func indexArchetypesWithSnapshots(ctx context.Context, root, dir string, snapshots map[string][]byte, missingOK bool) (map[string]string, error) {
-	entries, err := readArchetypeEntries(ctx, dir)
-	if err != nil && (!missingOK || !errors.Is(err, os.ErrNotExist)) {
+func indexArchetypesWithSnapshots(ctx context.Context, root, dir string, snapshots map[string][]byte) (map[string]string, error) {
+	directory, err := contextopt.OpenDirectory(ctx, dir)
+	var entries []os.DirEntry
+	if err != nil {
+		absent, inspectErr := util.DirectoryAbsentContext(ctx, dir, err)
+		if !absent {
+			return nil, fmt.Errorf("read archetype directory %s: %w", dir, inspectErr)
+		}
+		// A projection may introduce the first entries of a new catalog.
+		if snapshots == nil {
+			return nil, nil
+		}
+	} else if entries, err = readArchetypeEntries(ctx, directory); err != nil {
 		return nil, err
 	}
 	if err := validateProspectiveEntryCount(dir, entries, snapshots); err != nil {
@@ -53,11 +63,7 @@ func indexArchetypeFiles(ctx context.Context, root, dir string, names []string, 
 	return index, nil
 }
 
-func readArchetypeEntries(ctx context.Context, path string) (entries []os.DirEntry, err error) {
-	root, err := contextopt.OpenDirectory(ctx, path)
-	if err != nil {
-		return nil, fmt.Errorf("read archetype directory %s: %w", path, err)
-	}
+func readArchetypeEntries(ctx context.Context, root *os.Root) (entries []os.DirEntry, err error) {
 	defer func() { err = errors.Join(err, root.Close()) }()
 	directory, err := root.Open(".")
 	if err != nil {
@@ -65,7 +71,7 @@ func readArchetypeEntries(ctx context.Context, path string) (entries []os.DirEnt
 	}
 	defer func() { err = errors.Join(err, directory.Close()) }()
 	entries, err = directory.ReadDir(maxArchetypeDirectoryEntries + 1)
-	if err != nil && !errors.Is(err, io.EOF) {
+	if err != nil && !contextopt.IsDirectoryEOF(err) {
 		return nil, err
 	}
 	if len(entries) > maxArchetypeDirectoryEntries {

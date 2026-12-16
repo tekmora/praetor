@@ -61,7 +61,7 @@ func TestReplaceRootSnapshotRejectsStaleAndInvalidArguments(t *testing.T) {
 	if err != nil || string(data) != "kept" {
 		t.Fatalf("content after refusals = (%q, %v), want kept", data, err)
 	}
-	if _, err := os.Stat(filepath.Join(filepath.Dir(root.Name()), "LEDGER.md")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(filepath.Dir(filepath.Clean(root.Name())), "LEDGER.md")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("parent name wrote outside the pinned directory: %v", err)
 	}
 }

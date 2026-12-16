@@ -9,7 +9,6 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"os"
 	"path"
 	"path/filepath"
 	"slices"
@@ -333,7 +332,7 @@ func bootstrapSourceAvailable(ctx context.Context, root string) (bool, error) {
 		return false, err
 	}
 	module, err := contextopt.ReadSnapshot(ctx, filepath.Join(root, "go.mod"))
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return false, nil
 	}
 	if err != nil {

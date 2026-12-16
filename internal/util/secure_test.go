@@ -923,3 +923,19 @@ func TestValidateExecArg_3D(t *testing.T) {
 		t.Errorf(`ValidateExecArg("-") = %v, want ErrExecArgOption`, err)
 	}
 }
+
+func TestMkdirSecureFollowsLeafSymlink(t *testing.T) {
+	root := t.TempDir()
+	target, link := filepath.Join(root, "real"), filepath.Join(root, "cache")
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission, go_file-permissions_rule-mkdir -- the link target keeps 0o755 so the test proves MkdirSecure does not change a followed target's mode
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := MkdirSecure(link, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	assertSecureMode(t, target, 0o700)
+}

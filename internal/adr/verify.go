@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/contextopt"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 const (
@@ -70,7 +71,7 @@ func Verify(ctx context.Context, repoPath string) (*Report, error) {
 // loadConstraints reads every decision record and returns the constraints they declare.
 func loadConstraints(ctx context.Context, repoPath string) (_ []Constraint, records int, err error) {
 	root, err := contextopt.OpenDirectoryIn(ctx, repoPath, RecordDirectory)
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return nil, 0, nil
 	}
 	if err != nil {

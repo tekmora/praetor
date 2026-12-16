@@ -1,0 +1,2 @@
+type: fixed
+title: HISS and workflow readers refuse named pipes, bound interrupted snapshot opens and preserve errors after acquisition. Schedules reopen saved state, and MkdirSecure follows directory links.

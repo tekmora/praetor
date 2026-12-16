@@ -21,10 +21,21 @@ func symlinkedAncestor(t *testing.T) (linked, real string) {
 		t.Fatal(err)
 	}
 	link := filepath.Join(base, "var")
-	if err := os.Symlink(filepath.Join(base, "private"), link); err != nil {
+	makeFixtureDirectoryLink(t, filepath.Join(base, "private"), link)
+	return filepath.Join(link, "tree"), real
+}
+
+// Remove each directory link while its target still exists, before TempDir traverses the fixture.
+func makeFixtureDirectoryLink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
 		t.Skipf("symlinks unavailable here: %v", err)
 	}
-	return filepath.Join(link, "tree"), real
+	t.Cleanup(func() {
+		if err := os.Remove(link); err != nil {
+			t.Error(err)
+		}
+	})
 }
 
 // Positive: a confinement root reached through a symlinked ancestor opens. Before #109 this
@@ -45,9 +56,7 @@ func TestOpenDirectoryAcceptsASymlinkedAncestor(t *testing.T) {
 func TestOpenDirectoryInRejectsASymlinkInsideTheRoot(t *testing.T) {
 	linked, real := symlinkedAncestor(t)
 	outside := t.TempDir()
-	if err := os.Symlink(outside, filepath.Join(real, "escape")); err != nil {
-		t.Skipf("symlinks unavailable here: %v", err)
-	}
+	makeFixtureDirectoryLink(t, outside, filepath.Join(real, "escape"))
 
 	if _, err := OpenDirectoryIn(t.Context(), linked, "escape"); err == nil {
 		t.Error("a symlinked component under the root must be rejected")

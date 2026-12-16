@@ -8,7 +8,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -985,7 +984,7 @@ func resolvePushForge(ctx context.Context, repoDir string, remote util.GitRemote
 func declaredManifestForge(ctx context.Context, repoDir string) (config.Forge, error) {
 	manifestPath := filepath.Clean(filepath.Join(repoDir, config.ManifestFileName))
 	data, err := readPushManifest(ctx, manifestPath, contextopt.ReadSnapshot)
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return "", nil
 	}
 	if err != nil {

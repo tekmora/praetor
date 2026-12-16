@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -177,7 +176,7 @@ func CurrentGoModVersion(ctx context.Context, repoPath, pkg string) (version, mo
 func requiredVersionIn(ctx context.Context, repoPath, moduleRel, pkg string) (string, error) {
 	name := filepath.Join(moduleRel, "go.mod")
 	data, err := readManifest(ctx, repoPath, name)
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return "", nil
 	}
 	if err != nil {

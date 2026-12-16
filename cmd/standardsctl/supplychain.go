@@ -13,6 +13,7 @@ import (
 
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/supplychain"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // sbomUsage heads `sbom -h`. The generator reads a Go module's go.mod and nothing else, which
@@ -308,7 +309,7 @@ func subjectSummary(subjects []supplychain.Subject) string {
 // stale observations, symlinks, and partial writes through the shared snapshot publisher.
 func writeCommandArtifact(ctx context.Context, path string, data []byte, mode os.FileMode) error {
 	before, err := contextopt.ReadSnapshot(ctx, path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err != nil && !util.SoleNotExist(err) {
 		return err
 	}
 	return contextopt.ReplaceSnapshot(ctx, path, data, contextopt.ReplaceOptions{Expected: before, Exists: err == nil, Mode: mode})

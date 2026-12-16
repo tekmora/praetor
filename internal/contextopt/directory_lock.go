@@ -180,7 +180,7 @@ func waitForDirectoryLock(ctx context.Context, root *os.Root, wait lockWait) (fu
 	pause := lockPauseFor(ctx)
 	delay := lockRetryFirst
 	for attempt := 0; attempt < maxLockAttempts; attempt++ {
-		release, busy, err := tryLockSnapshotDirectory(root)
+		release, busy, err := tryLockSnapshotDirectory(ctx, root)
 		if err != nil || !busy {
 			return release, err
 		}
@@ -196,7 +196,7 @@ func waitForDirectoryLock(ctx context.Context, root *os.Root, wait lockWait) (fu
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("snapshot directory busy: %s holds the lock on %s: %w", directoryLockHolder(root), root.Name(), err)
 	}
-	release, busy, err := tryLockSnapshotDirectory(root)
+	release, busy, err := tryLockSnapshotDirectory(ctx, root)
 	if err != nil || !busy {
 		return release, err
 	}

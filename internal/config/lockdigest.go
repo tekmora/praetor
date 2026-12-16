@@ -266,11 +266,7 @@ func optionalArchetypeIndex(ctx context.Context, root, rel string) (map[string]s
 	if err != nil {
 		return nil, err
 	}
-	index, err := indexArchetypesWithSnapshots(ctx, root, path, nil, false)
-	if util.DirectoryAbsent(path, err) {
-		return nil, nil
-	}
-	return index, err
+	return indexArchetypesWithSnapshots(ctx, root, path, nil)
 }
 
 // readLockSource refuses nonregular inputs before opening them, bounds the read,

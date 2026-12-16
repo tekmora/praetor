@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/buildid"
+	"github.com/cordanaLLM/praetor/internal/testsupport"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -880,5 +881,14 @@ func TestSchedulePruneOldestResumesAnInterruptedPrune(t *testing.T) {
 	}
 	if _, err := os.Stat(leftover); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("leftover run-000001 not removed: %v", err)
+	}
+}
+
+func TestScheduleStatusJoinedMissingRoot(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	root, err := openScheduleRoot(testsupport.MissingCancellation{Context: ctx}, t.TempDir(), false)
+	if root != nil || !errors.Is(err, os.ErrNotExist) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("lost state directory failure: root=%v err=%v", root, err)
 	}
 }

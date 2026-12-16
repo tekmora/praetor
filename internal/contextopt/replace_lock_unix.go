@@ -3,6 +3,7 @@
 package contextopt
 
 import (
+	"context"
 	"os"
 
 	"github.com/cordanaLLM/praetor/internal/util"
@@ -13,8 +14,8 @@ import (
 // every writer that goes through LockDirectory. Locking the existing directory inode leaves no
 // disposable lock path that could split writers. The release unlocks before it closes, so a
 // subprocess holding a copy of the descriptor cannot keep the lock alive.
-func tryLockSnapshotDirectory(root *os.Root) (release func() error, busy bool, err error) {
-	file, err := root.Open(".")
+func tryLockSnapshotDirectory(ctx context.Context, root *os.Root) (release func() error, busy bool, err error) {
+	file, err := util.OpenDirectoryFile(ctx, root, ".", true)
 	if err != nil {
 		return nil, false, err
 	}

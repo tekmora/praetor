@@ -17,6 +17,7 @@ import (
 	"github.com/cordanaLLM/praetor/internal/ghworkflow"
 	"github.com/cordanaLLM/praetor/internal/gomanifest"
 	"github.com/cordanaLLM/praetor/internal/semver"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 const (
@@ -633,7 +634,7 @@ func readTreeFiles(
 	ctx context.Context, repoPath, directory, inventory string, keep func(os.DirEntry) bool,
 ) (_ []workflowFile, err error) {
 	root, err := contextopt.OpenDirectoryIn(ctx, repoPath, filepath.FromSlash(directory))
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return nil, nil
 	}
 	if err != nil {

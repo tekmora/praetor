@@ -162,7 +162,7 @@ func listPersonaDir(ctx context.Context, rootDir, dir string) ([]string, error) 
 // reports whether it exists. A directory above the cap is an error.
 func readPersonaDir(ctx context.Context, rootDir, dir string) ([]os.DirEntry, bool, error) {
 	entries, err := readConfinedDir(ctx, rootDir, dir, maxAgentProjections)
-	if errors.Is(err, os.ErrNotExist) {
+	if util.SoleNotExist(err) {
 		return nil, false, nil
 	}
 	if err != nil {

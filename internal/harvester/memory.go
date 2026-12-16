@@ -47,11 +47,8 @@ func ExtractMemoryInsights(ctx context.Context, transcriptsRoot string) ([]Memor
 		return insights, nil
 	}
 
-	entries, err := os.ReadDir(transcriptsRoot)
+	entries, err := util.ReadOptionalDir(ctx, transcriptsRoot)
 	if err != nil {
-		if util.DirectoryAbsent(transcriptsRoot, err) {
-			return insights, nil
-		}
 		return nil, fmt.Errorf("read transcripts root %s: %w", transcriptsRoot, err)
 	}
 

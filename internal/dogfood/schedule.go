@@ -11,6 +11,7 @@ import (
 	"github.com/cordanaLLM/praetor/internal/admission"
 	"github.com/cordanaLLM/praetor/internal/buildid"
 	"github.com/cordanaLLM/praetor/internal/sentinel"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // MaxScheduleDuration leaves one minute for bookkeeping around the finite suite.
@@ -102,7 +103,7 @@ func scheduleTickWithinRoot(ctx context.Context, path, inputRoot string, execute
 // openScheduleRoot opens the state directory, returning nil when nonexistent on dry run.
 func openScheduleRoot(ctx context.Context, stateDir string, execute bool) (*os.Root, error) {
 	root, err := openScheduleState(ctx, stateDir, execute)
-	if errors.Is(err, os.ErrNotExist) && !execute {
+	if util.SoleNotExist(err) && !execute {
 		return nil, nil
 	}
 	return root, err

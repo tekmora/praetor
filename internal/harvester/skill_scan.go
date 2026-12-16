@@ -4,13 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 
 	"github.com/cordanaLLM/praetor/internal/contextopt"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 var errSkillEntryBound = errors.New("skill directory exceeds entry bound")
@@ -21,14 +21,14 @@ func readSkillEntries(ctx context.Context, path string) (entries []os.DirEntry, 
 	if err != nil {
 		return nil, err
 	}
-	defer func() { err = errors.Join(err, root.Close()) }()
+	defer func() { err = util.AfterOpen(errors.Join(err, root.Close())) }()
 	dir, err := root.Open(".")
 	if err != nil {
 		return nil, err
 	}
 	defer func() { err = errors.Join(err, dir.Close()) }()
 	entries, err = dir.ReadDir(MaxSkillsScan + 1)
-	if errors.Is(err, io.EOF) {
+	if contextopt.IsDirectoryEOF(err) {
 		err = nil
 	}
 	if err != nil {
@@ -50,7 +50,7 @@ func skillRootResult(root skillRoot, err error) SkillRootStatus {
 		return status
 	}
 	status.Status, status.Error = "failed", err.Error()
-	if errors.Is(err, os.ErrNotExist) && !root.configured {
+	if util.SoleNotExist(err) && !root.configured {
 		status.Status, status.Error = "not_applicable", ""
 	}
 	if errors.Is(err, errSkillEntryBound) {

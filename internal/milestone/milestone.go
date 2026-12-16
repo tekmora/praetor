@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -348,7 +347,7 @@ func observeBacklog(ctx context.Context, rootPath string) (data []byte, exists b
 		data, exists, readErr = contextopt.ObserveRootSnapshot(ctx, dir, BacklogFile)
 		return readErr
 	})
-	if !opened && errors.Is(err, fs.ErrNotExist) {
+	if !opened && util.SoleNotExist(err) {
 		return nil, false, nil
 	}
 	return data, exists, err

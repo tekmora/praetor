@@ -64,7 +64,7 @@ func TestLockDirectory_Positive_WaitsForPendingDeleteClaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	closeHandle := markClaimPendingDelete(t, dir)
-	if _, _, err := tryLockSnapshotDirectory(root); err != nil {
+	if _, _, err := tryLockSnapshotDirectory(t.Context(), root); err != nil {
 		t.Fatalf("pending-delete claim is an error, not a busy directory: %v", err)
 	}
 	go func() {
