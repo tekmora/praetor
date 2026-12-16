@@ -209,8 +209,8 @@ are the ones `praetorctl plan --remote` prints (`compareLiveProtection` in
   `internal/forge/branch_protection_eval.go`): pull requests, the approving review count,
   code-owner review, stale review dismissal, signed commits, linear history, deletion and force
   pushes blocked, and the required status checks: the jobs that report on every pull request in
-  that repository, read from the workflows of `origin/<default branch>` as the checkout last
-  fetched it (`forge.RequiredStatusContextsAt`, `auditProtectionTarget`).
+  that repository, read from the checkout and compared with the last fetched
+  `origin/<default branch>` (`liveProtectionTarget`, `auditProtectionTarget`).
 - When the repository has the ruleset praetor writes, `praetor-main-protection`, its enforcement
   must be `active`. GitHub applies no rule of a ruleset in `evaluate` or `disabled` mode and
   leaves its rules out of the branch's rule list, so the audit reads the mode from the ruleset
@@ -262,11 +262,27 @@ declared check that the default branch does not report yet (`forge.UnreportedSta
 With a workflow-run report (`forge.AuditWorkflowRunHealth`), a check whose workflow has no
 completed run on the default branch is not compared yet
 (`TestAuditLiveBranchProtection_UnreportedDefaultBranchChecks`,
-`TestAuditLiveBranchProtection_Boundary_NoOriginMainForgeReadDecides`). A check whose workflow
-the report shows with a completed run on the default branch is compared even when a stale
-`origin/<default branch>` lacks it (`TestAuditLiveBranchProtection_StaleOriginMainReportedChecks`).
-Without a report, `origin/<default branch>` alone decides: a check absent from a workflow that
-removed no existing check is not compared yet (`TestAuditProtectionTarget_CommitOnlyUnreportedChecks`).
+`TestAuditLiveBranchProtection_Boundary_NoOriginMainForgeReadDecides`).
+
+On a pushed feature branch, a completed run of an existing workflow does not prove that its
+new jobs ran on the default branch. When `HEAD` matches `origin/<feature branch>`, the audit
+lists new required checks as `[INFO]` if the checkout supplies them, no workflow on the fetched
+default branch supplies them, and the changed workflow drops no required check. For example,
+a Windows job added to `ci.yml` can merge while the existing Linux job remains required.
+After the merge, run `praetorctl plan --remote` then `praetorctl sync --remote` from the updated
+default branch. Requiring the Windows job earlier would block other pull requests.
+
+The exception does not apply on the default branch. A completed run there still outweighs
+a stale tracking ref (`TestAuditLiveBranchProtection_StaleOriginMainReportedChecks`).
+A missing check declared only in `status_contexts`, a live check removed from the declaration
+outside the rename window, and other protection drift still fail the audit
+(`TestAuditLiveBranchProtection_InFlightJob`, `TestAuditLiveBranchProtection_InFlightDrift`).
+Review removed checks separately because sync retains live requirements.
+
+Without a run report, the audit still defers checks from entirely new workflow files absent
+from `origin/<default branch>` (`TestAuditProtectionTarget_CommitOnlyUnreportedChecks`).
+New jobs in an existing file still need a pushed feature branch
+(`TestUnreportedStatusContexts_InFlightJob`).
 When HEAD shares no ancestor with `origin/<default branch>`, the audit skips rename discovery
 and still compares with the report (`TestAuditLiveBranchProtection_NoCommonAncestorUnreportedChecks`).
 A check that the default branch does report and the live protection lacks fails the audit

@@ -25,6 +25,7 @@ type protectionTarget struct {
 	branch     string
 	policy     config.BranchProtectionPolicy
 	contexts   []string
+	excused    []string // Still declared, but not yet expected live by the audit.
 	renames    []forge.StatusContextRename
 }
 

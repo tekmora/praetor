@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/cordanaLLM/praetor/internal/config"
+	"github.com/cordanaLLM/praetor/internal/util"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -152,8 +153,8 @@ func contextDifference(left, right []string) []string {
 // UnreportedStatusContexts returns the required status contexts declared in root that the
 // default branch does not report yet, either because the fetched default-branch commit does not
 // declare them in a workflow that removed no existing check, or because report shows their
-// workflow is not on the forge default branch yet or has no completed run on it. Positive
-// report evidence overrides absence from a potentially stale fetched commit.
+// workflow is not on the forge default branch yet or has no completed run on it. On a
+// pushed topic branch a completed workflow run cannot prove that a new job ran.
 func UnreportedStatusContexts(ctx context.Context, root, commit, repository string, report *WorkflowRunReport, opts ...ContextOption) ([]string, error) {
 	if ctx == nil {
 		return nil, errors.New("unreported status context discovery requires a context")
@@ -171,49 +172,106 @@ func UnreportedStatusContexts(ctx context.Context, root, commit, repository stri
 		return nil, err
 	}
 	options := newContextOptions(opts)
-	var unreported []string
+	var additions workflowAdditions
 	if commit != "" {
-		unreported, err = unreportedContextsAtCommit(ctx, root, commit, repository, after, options)
+		additions, err = unreportedContextsAtCommit(ctx, root, commit, repository, after, options)
 		if err != nil {
 			return nil, err
 		}
 	}
+	unreported := additions.files
 	if report != nil {
 		unreported, err = unreportedContextsInRuns(after, repository, report, options, unreported)
 		if err != nil {
 			return nil, err
 		}
 	}
-	return unreported, nil
+	return additions.withInFlightJobs(ctx, root, report, unreported)
+}
+
+// workflowAdditions separates new files from new contexts in workflows already on the base.
+type workflowAdditions struct {
+	files []string
+	jobs  []string
+}
+
+// withInFlightJobs defers new jobs only on a pushed branch distinct from the default.
+func (a workflowAdditions) withInFlightJobs(ctx context.Context, root string, report *WorkflowRunReport, unreported []string) ([]string, error) {
+	if len(a.jobs) == 0 {
+		return unreported, nil
+	}
+	var branch string
+	if report != nil {
+		branch = report.Branch
+	} else {
+		var err error
+		branch, err = RepositoryDefaultBranch(ctx, root, nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+	inFlight, err := pushedTopicBranch(ctx, root, branch)
+	if err != nil {
+		return nil, err
+	}
+	if inFlight {
+		return appendMissing(unreported, a.jobs), nil
+	}
+	return contextDifference(unreported, a.jobs), nil
+}
+
+// pushedTopicBranch checks local tracking refs only when the commit comparison found additions.
+func pushedTopicBranch(ctx context.Context, root, branch string) (bool, error) {
+	out, err := util.RunGitProbe(ctx, root, 4096, "branch", "--show-current")
+	if err != nil {
+		return false, fmt.Errorf("read checkout branch: %w", err)
+	}
+	current := strings.TrimSpace(string(out.Stdout))
+	if branch == "" || current == "" || current == branch {
+		return false, nil
+	}
+	pushed, err := util.ResolveGitCommit(ctx, root, "refs/remotes/origin/"+current)
+	if err != nil || pushed == "" {
+		return false, err
+	}
+	head, err := util.ResolveGitCommit(ctx, root, "HEAD")
+	return pushed == head, err
 }
 
 // unreportedContextsAtCommit computes status contexts declared in after that are not yet present in commit.
-func unreportedContextsAtCommit(ctx context.Context, root, commit, repository string, after []workflowFile, options contextOptions) ([]string, error) {
+func unreportedContextsAtCommit(ctx context.Context, root, commit, repository string, after []workflowFile, options contextOptions) (workflowAdditions, error) {
 	before, err := readCommittedWorkflowFiles(ctx, root, commit)
 	if err != nil {
-		return nil, err
+		return workflowAdditions{}, err
 	}
+	// Policy entries alone prove neither a job in the checkout nor one in the base.
+	options.declared = nil
 	committed, err := selectContexts(before, newCalledWorkflows(before), repository, options)
 	if err != nil {
-		return nil, err
+		return workflowAdditions{}, err
 	}
 	oldJobs, err := requiredContextJobs(before, repository, options)
 	if err != nil {
-		return nil, err
+		return workflowAdditions{}, err
 	}
 	newJobs, err := requiredContextJobs(after, repository, options)
 	if err != nil {
-		return nil, err
+		return workflowAdditions{}, err
 	}
-	var unreported []string
+	var additions workflowAdditions
 	for i := 0; i < len(after) && i < maxWorkflowFiles; i++ {
 		name := after[i].Name
 		if len(contextDifference(oldJobs[name].names, newJobs[name].names)) > 0 {
 			continue
 		}
-		unreported = appendMissing(unreported, contextDifference(newJobs[name].names, committed))
+		added := contextDifference(newJobs[name].names, committed)
+		if _, exists := oldJobs[name]; exists {
+			additions.jobs = appendMissing(additions.jobs, added)
+		} else {
+			additions.files = appendMissing(additions.files, added)
+		}
 	}
-	return unreported, nil
+	return additions, nil
 }
 
 // workflowFilesReportedInRuns selects workflows without negative run evidence; positiveOnly

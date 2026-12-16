@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/cordanaLLM/praetor/internal/testsupport"
 )
 
 func TestStatusCheckRenameAllowance(t *testing.T) {
@@ -212,5 +214,60 @@ func TestUnreportedStatusContexts_AbsentObject(t *testing.T) {
 	removeLooseObject(t, root, base, ".github/workflows/ci.yml")
 	if got, err := UnreportedStatusContexts(t.Context(), root, base, "acme/widgets", nil); !errors.Is(err, ErrCommittedWorkflowAbsent) || got != nil {
 		t.Fatalf("absent committed workflow = %v, %v; want ErrCommittedWorkflowAbsent", got, err)
+	}
+}
+
+// TestUnreportedStatusContexts_InFlightJob compares job names across all default-branch workflows.
+func TestUnreportedStatusContexts_InFlightJob(t *testing.T) {
+	root, base := committedWorkflowRepo(t, map[string]string{
+		".github/workflows/ci.yml":    prWorkflow("CI"),
+		".github/workflows/other.yml": prWorkflow("Shared"),
+	})
+	testsupport.RunFixtureGit(t, root, []string{"switch", "-c", "feature"})
+	writeWorkflowFixture(t, root, "ci.yml", prWorkflow("CI")+"  shared:\n    name: Shared\n  windows:\n    name: Windows\n")
+	testsupport.RunFixtureGit(t, root, []string{"add", "-A"}, []string{"commit", "-m", "add jobs"},
+		[]string{"update-ref", "refs/remotes/origin/feature", "HEAD"})
+	report := &WorkflowRunReport{Branch: "main", Findings: []WorkflowRunFinding{
+		{Workflow: "ci.yml", Health: WorkflowHealthy},
+		{Workflow: "other.yml", Health: WorkflowHealthy},
+	}}
+	got, err := UnreportedStatusContexts(t.Context(), root, base, "acme/widgets", report,
+		WithDeclaredStatusContexts([]string{"Windows", "external"}))
+	if err != nil || !slices.Equal(got, []string{"Windows"}) {
+		t.Fatalf("unreported = %v, %v; want only Windows", got, err)
+	}
+	report.Branch = "feature"
+	got, err = UnreportedStatusContexts(t.Context(), root, base, "acme/widgets", report)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("default branch excused %v, %v", got, err)
+	}
+	testsupport.RecordOriginHead(t, root, "feature")
+	got, err = UnreportedStatusContexts(t.Context(), root, base, "acme/widgets", nil)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("default branch without run evidence excused %v, %v", got, err)
+	}
+	report.Branch = "main"
+	testsupport.RunFixtureGit(t, root, []string{"switch", "-c", "local-only"})
+	got, err = UnreportedStatusContexts(t.Context(), root, base, "acme/widgets", report)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("unpushed checkout excused %v, %v", got, err)
+	}
+}
+
+// TestLiveRequiredStatusContexts covers the exact live union used by the audit and merge queue.
+func TestLiveRequiredStatusContexts(t *testing.T) {
+	live := matchingRuleset(t)
+	live.Legacy = &LegacyBranchProtection{RequiredStatusChecks: &LegacyStatusChecks{Contexts: []string{"CI", "Build"}}}
+	got, err := live.RequiredStatusContexts()
+	if err != nil || !slices.Equal(got, []string{"Build", "CI"}) {
+		t.Fatalf("live union = %v, %v", got, err)
+	}
+	live = &LiveBranchProtection{}
+	if got, err := live.RequiredStatusContexts(); err != nil || len(got) != 0 {
+		t.Fatalf("unprotected branch = %v, %v", got, err)
+	}
+	live.Rules = []LiveBranchRule{{Type: "required_status_checks", Parameters: []byte("{")}}
+	if got, err := live.RequiredStatusContexts(); err == nil || got != nil {
+		t.Fatalf("malformed status rule = %v, %v", got, err)
 	}
 }

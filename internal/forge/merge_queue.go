@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -280,6 +281,15 @@ func (l *LiveBranchProtection) HasActiveRule(ruleType string) bool {
 	return false
 }
 
+// RequiredStatusContexts returns the sorted union of checks enforced by all live mechanisms.
+func (l *LiveBranchProtection) RequiredStatusContexts() ([]string, error) {
+	enforcement, err := collectEnforcement(l)
+	if err != nil {
+		return nil, err
+	}
+	return slices.Sorted(maps.Keys(enforcement.checks)), nil
+}
+
 // LiveMergeQueueFindings lists, for a branch protected live by a merge queue, the workflows of
 // the repository at repoPath that lack merge_group while one of their contexts is a status
 // check the branch requires: no group ever reports it, so every queued group waits for it until
@@ -288,15 +298,10 @@ func LiveMergeQueueFindings(ctx context.Context, repoPath string, live *LiveBran
 	if live == nil || !live.HasActiveRule(MergeQueueRule) {
 		return nil, nil
 	}
-	enforcement, err := collectEnforcement(live)
+	required, err := live.RequiredStatusContexts()
 	if err != nil {
 		return nil, err
 	}
-	required := make([]string, 0, len(enforcement.checks))
-	for check := range enforcement.checks {
-		required = append(required, check)
-	}
-	slices.Sort(required)
 	findings, err := MergeQueueFindings(ctx, repoPath, nil)
 	if err != nil {
 		return nil, err

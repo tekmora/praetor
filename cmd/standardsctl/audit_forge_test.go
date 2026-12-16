@@ -715,7 +715,7 @@ func TestAuditLiveBranchProtection_UnreportedDefaultBranchChecks(t *testing.T) {
 		mustContain(t, out,
 			"[INFO] Workflow codeql.yml: the forge has no workflow of this file name; it is not on the default branch yet",
 			"[INFO] Live branch protection of main: status checks compared with the ones origin/main (",
-			"[INFO] Live branch protection of main: not compared yet, as origin/main does not report them: analyze (python), analyze (actions). Once they are on main, 'praetorctl sync --remote' requires them.",
+			"[INFO] Live branch protection of main: not compared yet, as origin/main does not report them: analyze (python), analyze (actions). After the merge, run 'praetorctl plan --remote' then 'praetorctl sync --remote' from main.",
 			"[PASS] Live branch protection of main compared with the forge")
 	})
 
@@ -816,7 +816,7 @@ func TestAuditLiveBranchProtection_Boundary_NoOriginMainForgeReadDecides(t *test
 	mustContain(t, out,
 		"[INFO] Workflow codeql.yml: the forge has no workflow of this file name; it is not on the default branch yet",
 		"[INFO] Live branch protection of main: origin/main is not in this checkout, so status checks are compared with the ones the forge default branch (main) reports.",
-		"[INFO] Live branch protection of main: not compared yet, as origin/main does not report them: analyze (python), analyze (actions). Once they are on main, 'praetorctl sync --remote' requires them.",
+		"[INFO] Live branch protection of main: not compared yet, as origin/main does not report them: analyze (python), analyze (actions). After the merge, run 'praetorctl plan --remote' then 'praetorctl sync --remote' from main.",
 		"[PASS] Live branch protection of main compared with the forge")
 
 	reported := &forgeStub{

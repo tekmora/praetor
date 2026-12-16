@@ -288,7 +288,8 @@ func excuseUnreportedChecks(commit, ref string, target protectionTarget, unrepor
 			target.branch, ref, shortHead(commit)))
 	}
 	notes = append(notes, fmt.Sprintf("[INFO] Live branch protection of %s: not compared yet, as %s does not report them: %s. "+
-		"Once they are on %s, 'praetorctl sync --remote' requires them.", target.branch, ref, strings.Join(excused, ", "), target.branch))
+		"After the merge, run 'praetorctl plan --remote' then 'praetorctl sync --remote' from %s.", target.branch, ref, strings.Join(excused, ", "), target.branch))
+	target.excused = excused
 	target.contexts = slices.DeleteFunc(slices.Clone(target.contexts), func(check string) bool { return slices.Contains(excused, check) })
 	return target, notes
 }
@@ -371,6 +372,33 @@ const liveProtectionReconcileHint = "To reconcile it, run 'praetorctl plan --rem
 	"plan --remote previews only the branch protection, so review those first.\n" +
 	"  Both read the token from --token, GITHUB_TOKEN or GH_TOKEN, never from the gh session."
 
+// liveProtectionDrift reports missing protections and live checks the declaration dropped.
+func liveProtectionDrift(target protectionTarget, live *forge.LiveBranchProtection, findings []forge.ProtectionFinding) ([]string, error) {
+	required, err := live.RequiredStatusContexts()
+	if err != nil {
+		return nil, fmt.Errorf("read live required checks: %w", err)
+	}
+	var drift []string
+	var pendingOld string
+	for i := 0; i < len(findings); i++ {
+		finding := findings[i]
+		if finding.Verdict == forge.ProtectionDrift {
+			drift = append(drift, "  "+describeProtectionFinding(finding))
+		}
+		if finding.Verdict == forge.ProtectionPending && len(target.renames) == 1 {
+			pendingOld = target.renames[0].Old
+		}
+	}
+	removed := slices.DeleteFunc(required, func(check string) bool {
+		return slices.Contains(target.contexts, check) || slices.Contains(target.excused, check) ||
+			check == pendingOld
+	})
+	if len(removed) > 0 {
+		drift = append(drift, "  Required status checks no longer declared: "+strings.Join(removed, ", "))
+	}
+	return drift, nil
+}
+
 // liveProtectionVerdict passes a branch that enforces every declared property and fails one that
 // does not, naming each differing property with its declared and live value and the remedy
 // (liveProtectionReconcileHint). A default branch GitHub does not have yet enforces nothing, so
@@ -382,11 +410,9 @@ func liveProtectionVerdict(target protectionTarget, live *forge.LiveBranchProtec
 			"the rulesets that target it require.\n", target.branch)
 		return nil
 	}
-	var drift []string
-	for _, finding := range findings {
-		if finding.Verdict == forge.ProtectionDrift {
-			drift = append(drift, "  "+describeProtectionFinding(finding))
-		}
+	drift, err := liveProtectionDrift(target, live, findings)
+	if err != nil {
+		return fmt.Errorf("[FAIL] Live branch protection audit failed: %w", err)
 	}
 	for _, finding := range findings {
 		if finding.Verdict == forge.ProtectionPending {
