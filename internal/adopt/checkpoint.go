@@ -61,7 +61,7 @@ var priorCheckpointDigests = map[string]map[string]string{
 		"2c08cd616a4a2d53bcbdc2a4e3bb8a4fc235a718dd0913c53d95f9943b53eb6c": "stop checkpoint finds recent unnamed worktrees",
 		"d3b85026905c9006b1ddd063550d673db0fd0e46639a499943f8934b79b89192": "checkpoint evaluator passes ruff PLR rules",
 		"80a0a2da3dc2222e12b5c70ab7bc442fae586f1d06d5bdcb0516df3c20a144ca": "stop checkpoint counts session-owned worktrees and ignores gate scratch",
-		"c88de4265bb828296c7e9c916030d08164d784f40a17c6651e83cdb28038ea1c": "checkpoint remote and base names judged by git check-ref-format",
+		"b7f004afc885d4344ee24f22e1d67f9fe3c0e09c5ced7ea2fd394bb69c8afb4f": "checkpoint remote and base names judged by git check-ref-format",
 	},
 	checkpointCommon: {
 		"850d83674f95e0b6ddcb66ed4acfa0b390734ded4969e5cb382b2193c9237092": "checkpoint name checks retain bounded Git diagnostics",
