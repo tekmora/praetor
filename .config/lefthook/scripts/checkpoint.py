@@ -467,6 +467,8 @@ def _validate_thresholds_and_refs(value):
     for field in ("remote", "base"):
         if not _valid_ref_name(value[field], remote=field == "remote"):
             raise CheckpointError(f"checkpoint {field} is not a valid Git name")
+        # JSON can spell the same Git bytes in two ways; keep the one Git answers are read in.
+        value[field] = os.fsdecode(os.fsencode(value[field]))
 
 
 def _validate_repository(repo, prefixes):
