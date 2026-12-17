@@ -368,7 +368,7 @@ class CheckpointTests(unittest.TestCase):
         self.assertTrue(report["error"].endswith("git check-ref-format exited 128: fatal: failure"))
 
     def test_disabled_policy_survives_a_name_check_without_answer(self):
-        """A disabled policy uses neither name, so only a name Git refuses stops it."""
+        """A disabled policy publishes nothing, so only a name Git refuses stops it."""
         failed = subprocess.CompletedProcess([], 128, b"", b"fatal: failure\n")
         refused = subprocess.CompletedProcess([], 1, b"", b"")
         for enabled, answer, stops in (
@@ -1745,6 +1745,15 @@ class CheckpointTests(unittest.TestCase):
                 self.assertEqual(refs, {branch_ref: head, base_ref: head})
                 status, _ = checkpoint._branch_publication(self.root, head, refs.get(branch_ref))
                 self.assertNotEqual(status, "due_push")
+
+    def test_remote_refs_refuse_a_record_with_two_tabs(self):
+        """A malformed record is no tail match, although its text ends like a request."""
+        raw = b"1" * 40 + b"\trefs/heads/a\tb/refs/heads/main\n"
+        with (
+            mock.patch.object(checkpoint, "_git", return_value=raw),
+            self.assertRaisesRegex(checkpoint.CheckpointError, "malformed"),
+        ):
+            checkpoint._remote_refs(self.root, dict(CONFIG, base="main"), "topic")
 
     def test_remote_refs_refuse_a_requested_name_twice(self):
         """A repeated exact record is refused, also where the names end in each other."""
