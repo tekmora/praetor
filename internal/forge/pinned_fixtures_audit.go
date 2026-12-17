@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -151,12 +150,13 @@ func scanTestFiles(root string, tracked []string) ([]string, map[string]string, 
 // by repository test files.
 func findPinnedFixtures(root string, tracked []string, testFiles []string, testContents map[string]string, pinnedHashes map[string]string) ([]pinnedFixture, error) {
 	var pinned []pinnedFixture
+	names := indexFixtureNames(testFiles, testContents)
 	for i := 0; i < len(tracked) && i < maxTrackedFiles; i++ {
 		f := tracked[i]
 		if IsTestFile(root, f) {
 			continue
 		}
-		if match, ok := matchFixture(root, f, testFiles, testContents, pinnedHashes); ok {
+		if match, ok := matchFixture(root, f, names, pinnedHashes); ok {
 			pinned = append(pinned, match)
 		}
 	}
@@ -166,7 +166,7 @@ func findPinnedFixtures(root string, tracked []string, testFiles []string, testC
 // matchFixture excludes empty files, which have no line endings a checkout can convert. Emptiness
 // comes from the file size, so a zero-byte file that cannot be read is excluded too; any other read
 // error (a fixture over the read limit, a permission error) keeps path matching and fails closed.
-func matchFixture(root, f string, testFiles []string, testContents map[string]string, pinnedHashes map[string]string) (pinnedFixture, bool) {
+func matchFixture(root, f string, names *fixtureNames, pinnedHashes map[string]string) (pinnedFixture, bool) {
 	full := filepath.Join(root, f)
 	if info, statErr := os.Stat(full); statErr == nil && info.Mode().IsRegular() && info.Size() == 0 {
 		return pinnedFixture{}, false
@@ -183,7 +183,7 @@ func matchFixture(root, f string, testFiles []string, testContents map[string]st
 		}
 	}
 	if isFixtureCandidate(f) {
-		if test := findTestNamingPath(f, testFiles, testContents); test != "" {
+		if test := names.naming(f); test != "" {
 			return pinnedFixture{path: f, testFile: test}, true
 		}
 	}
@@ -194,43 +194,6 @@ func isFixtureCandidate(rel string) bool {
 	return strings.HasSuffix(rel, ".golden") ||
 		strings.HasPrefix(rel, "testdata/") || strings.Contains(rel, "/testdata/") ||
 		strings.HasPrefix(rel, "fixtures/") || strings.Contains(rel, "/fixtures/")
-}
-
-func findTestNamingPath(fixture string, testFiles []string, testContents map[string]string) string {
-	subpath := fixtureSubpath(fixture)
-	isGolden := strings.HasSuffix(fixture, ".golden")
-	baseGolden := path.Base(fixture)
-
-	for i := 0; i < len(testFiles) && i < maxTrackedFiles; i++ {
-		tf := testFiles[i]
-		content := testContents[tf]
-		if testNamesPath(content, tf, fixture, subpath, baseGolden, isGolden) {
-			return tf
-		}
-	}
-	return ""
-}
-
-func testNamesPath(content, testPath, fixture, subpath, baseGolden string, isGolden bool) bool {
-	if strings.Contains(content, fixture) ||
-		(subpath != "" && strings.Contains(content, subpath)) ||
-		(isGolden && strings.Contains(content, baseGolden)) {
-		return true
-	}
-	rel, err := filepath.Rel(filepath.Dir(testPath), fixture)
-	if err == nil && !strings.HasPrefix(rel, "..") {
-		return strings.Contains(content, filepath.ToSlash(rel))
-	}
-	return false
-}
-
-func fixtureSubpath(rel string) string {
-	for _, marker := range []string{"testdata/", "fixtures/"} {
-		if idx := strings.Index(rel, marker); idx >= 0 {
-			return rel[idx:]
-		}
-	}
-	return ""
 }
 
 // checkAttributes returns the pinned fixtures git does not keep byte-stable on checkout: neither text unset
