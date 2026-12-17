@@ -101,6 +101,14 @@ four command words, for example `checkpoint command timed out after 1 s: git -C 
 (`run_bounded` in `.config/lefthook/scripts/common.py`; no environment is printed). The rules and the naming forms are in the
 [checkpoint cadence guide](checkpoint-cadence.md).
 
+The planner asks `git check-ref-format` to validate the configured remote and base and each
+merged pull request's base. It skips invalid PR bases and reports Git configuration errors.
+Ref checks and reads ignore Git trace variables so trace lines cannot obscure those diagnostics.
+The planner compares the ref names from `git ls-remote` byte for byte, including nonbreaking
+spaces. Each Git call that checks whether a change landed uses the remaining worktree budget.
+If time runs out, the worktree stays unfinished. See `_landed_by_pull_request` and
+`_remote_refs` in `.config/lefthook/scripts/checkpoint.py`.
+
 `make verify-all` also runs `make hooks-lint` (`scripts/test_emitted_hook_lint.py`). It lints
 the Praetor-owned canonical hook sources: `.config/lefthook/scripts/checkpoint.py` and
 `common.py`, which adoption copies into a repository, and `.config/lefthook/praetor.yml`, the
@@ -414,6 +422,11 @@ on the next adoption from a source bundle, and the launcher is installed in the 
 (`TestAdopt_Boundary_Python3ByNameRenderingMigratesToTheLauncher`). A source root without the
 launcher installs no part of the bundle and enables no checkpoint job
 (`TestCheckpointLauncher_Negative_SourceWithoutItInstallsNothing`).
+
+If adoption stops between script updates, the planner can report that `common.py` lacks
+`capture_result`. Resolve the original write error and rerun `praetorctl adopt` with the same
+verified source root to refresh the bundle. See `test_old_common_reports_incompatible_checkpoint_bundle`
+in `.config/lefthook/scripts/test_checkpoint.py`.
 
 An unedited `checkpoint.py` from an earlier release is refreshed on the next adoption, because
 every text a release shipped is recorded with its digest (`priorCheckpointDigests` in

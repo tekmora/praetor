@@ -99,6 +99,19 @@ def old_rule(name):
 class RefNameTests(unittest.TestCase):
     """Positive, negative and boundary: remote and base names are git's to judge."""
 
+    def test_trace_does_not_change_git_refusals(self):
+        env = git_fixture_env()
+        env.update(GIT_TRACE="1", GIT_TRACE2_EVENT="1", GIT_TRACE_PERFORMANCE="1")
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertFalse(checkpoint._valid_ref_name("a.lock", remote=True))
+            self.assertFalse(checkpoint._valid_ref_name("controller..main"))
+            self.assertTrue(checkpoint._valid_ref_name("controller"))
+            self.assertEqual(os.environ["GIT_TRACE"], "1")
+            for command in ("ls-remote", "rev-parse", "symbolic-ref"):
+                child = checkpoint._command_env(None, ["git", command])
+                self.assertFalse(any(key.startswith("GIT_TRACE") for key in child))
+            self.assertEqual(checkpoint._command_env(None, ["git", "diff"])["GIT_TRACE"], "1")
+
     def test_names_agree_with_git(self):
         for name in REF_NAMES:
             with self.subTest(name=name):
@@ -236,6 +249,21 @@ class CheckpointTests(unittest.TestCase):
                 self.assertIn(expected, result["error"])
                 self.assertNotIn("private", result["error"])
 
+    def test_old_common_reports_incompatible_checkpoint_bundle(self):
+        """A partial adoption reports how to repair the mismatched pair before spawning Git."""
+        def earlier(args, cwd=None, *, timeout=10, max_output=1024, env=None, allowed=(0,)):
+            self.fail("the old runner cannot capture ref diagnostics")
+
+        with mock.patch.object(checkpoint, "run_bounded", earlier):
+            result = checkpoint.inspect_checkpoint(self.root, "stop")
+            self.assertEqual(result["publication_status"], "error")
+            self.assertIn("common.py", result["error"])
+            self.assertIn("capture_result", result["error"])
+            self.assertIn("adopt", result["error"])
+            with self.assertRaisesRegex(checkpoint.CheckpointError, "common.py"):
+                checkpoint._git(self.root, "rev-parse", "HEAD")
+        self.assertTrue(checkpoint._valid_ref_name("controller"))
+
     def test_malformed_script_checkout_config_blocks_stop_with_git_error(self):
         """A broken Git config fails the stop without blaming the valid policy base."""
         checkout = self.root / "script-checkout"
@@ -245,7 +273,7 @@ class CheckpointTests(unittest.TestCase):
         output = io.StringIO()
         with (
             mock.patch.object(checkpoint, "__file__", str(checkout / "checkpoint.py")),
-            mock.patch.dict(os.environ, git_fixture_env(), clear=True),
+            mock.patch.dict(os.environ, dict(git_fixture_env(), GIT_TRACE="1"), clear=True),
             contextlib.redirect_stdout(output),
         ):
             status = checkpoint.main(["--event", "stop", "--root", str(self.root), "--json"])
@@ -502,9 +530,82 @@ class CheckpointTests(unittest.TestCase):
         marks = [("MERGED", "1" * 40, "a\x00b"), ("MERGED", "2" * 40, "controller")]
         path = self.external_paths[-1]
         with mock.patch.object(checkpoint, "_git", wraps=checkpoint._git) as calls:
-            self.assertTrue(checkpoint._landed_by_pull_request(path, CONFIG, marks))
+            budget = common.HookBudget(checkpoint.WORKTREE_CHECK_BUDGET)
+            self.assertTrue(checkpoint._landed_by_pull_request(path, CONFIG, marks, budget))
         self.assertTrue(any("controller" in call.args for call in calls.call_args_list))
         self.assertFalse(any("a\x00b" in call.args for call in calls.call_args_list))
+
+    def test_traced_invalid_base_does_not_hide_later_landing(self):
+        self.landed_elsewhere(base_line="landed\n")
+        marks = [("MERGED", "1" * 40, "controller..main"), ("MERGED", "2" * 40, "controller")]
+        with mock.patch.dict(os.environ, dict(git_fixture_env(), GIT_TRACE="1"), clear=True):
+            budget = common.HookBudget(checkpoint.WORKTREE_CHECK_BUDGET)
+            path = self.external_paths[-1]
+            self.assertTrue(checkpoint._landed_by_pull_request(path, CONFIG, marks, budget))
+
+    def test_expired_merged_base_budget_starts_no_git(self):
+        marks = [("MERGED", "1" * 40, "controller")]
+        with mock.patch.object(common, "_spawn_bounded") as spawn:
+            budget = common.HookBudget(0)
+            self.assertFalse(checkpoint._landed_by_pull_request(self.root, CONFIG, marks, budget))
+            spawn.assert_not_called()
+
+    def test_reverse_patch_draws_from_same_budget_with_per_command_cap(self):
+        calls = []
+
+        def git_step(args, *, timeout, capture_result=False, **kwargs):
+            calls.append((args[1], timeout))
+            clock.return_value += timeout - 0.125
+            return b""
+
+        with (
+            mock.patch.object(time, "monotonic", return_value=100) as clock,
+            mock.patch.object(checkpoint, "run_bounded", git_step),
+        ):
+            cap = checkpoint.LANDED_CHECK_TIMEOUT
+            budget = common.HookBudget(cap + 0.25)
+            self.assertTrue(checkpoint._reverse_applies(self.root, "base", b"patch", budget))
+        self.assertEqual(calls, [("read-tree", cap), ("apply", 0.375)])
+
+    def test_merged_base_spends_only_remaining_worktree_time(self):
+        """Simulate a slow diff returning success exactly at expiry after the PR read."""
+        entry = {"branch": "topic", "path": str(self.root)}
+        reasons = ["1 commit(s) not on any remote"]
+        marks = [("MERGED", "1" * 40, "1.0+build"), ("MERGED", "2" * 40, "controller")]
+        calls = []
+
+        def listing(root, cfg, branches, deadline):
+            clock.return_value = deadline - 0.5
+            return {"topic": marks}, ""
+
+        def slow_git(args, *, timeout, capture_result=False, **kwargs):
+            calls.append((args[1], timeout))
+            if capture_result:
+                return subprocess.CompletedProcess(args, 0, os.fsencode(args[-1]) + b"\n", b"")
+            if args[1] == "merge-base":
+                clock.return_value += 0.25
+            if args[1] == "diff":
+                clock.return_value += timeout
+                return b""
+            return b"0" * 40 + b"\n"
+
+        judged = ([(entry, reasons)], [(entry, reasons, "landed")])
+        with (
+            mock.patch.object(time, "monotonic", return_value=100) as clock,
+            mock.patch.object(checkpoint, "_git_common_dir", return_value=self.root),
+            mock.patch.object(checkpoint, "_recent_unnamed_worktrees", return_value=[]),
+            mock.patch.object(checkpoint, "_judge_worktree_candidates", return_value=judged),
+            mock.patch.object(checkpoint, "_pull_request_states", side_effect=listing),
+            mock.patch.object(checkpoint, "run_bounded", slow_git),
+        ):
+            unfinished, _, _ = checkpoint._unfinished_worktree_records(self.root, CONFIG)
+        self.assertEqual(calls, [
+            ("rev-parse", 0.5), ("check-ref-format", 0.5), ("rev-parse", 0.5),
+            ("merge-base", 0.5), ("diff", 0.25),
+        ])
+        self.assertEqual(clock.return_value, 100 + checkpoint.WORKTREE_CHECK_BUDGET)
+        self.assertEqual(unfinished, [(entry, reasons)])
+        self.assertIn("not on any remote", reasons[0])
 
     def test_stop_worktree_head_of_a_merged_pr_landed_whatever_its_base_did_later(self):
         # controller changed the landed line afterwards, so no reversed patch applies, but the
@@ -1092,6 +1193,39 @@ class CheckpointTests(unittest.TestCase):
                 checkpoint._publication(self.root, CONFIG, "checkpoint/test", head)
         self.assertIsNotNone(checkpoint.OID.fullmatch("a" * 64))
         self.assertIsNone(checkpoint.OID.fullmatch("a" * 41))
+
+    def test_remote_refs_preserve_git_name_bytes(self):
+        """Git advertises non-ASCII whitespace as part of the name."""
+        head = git(self.root, "rev-parse", "HEAD").stdout.decode().strip()
+        for name in ("\u00a0release", "release\u2028next"):
+            with self.subTest(name=name), mock.patch.dict(os.environ, git_fixture_env(), clear=True):
+                git(self.root, "branch", name)
+                cfg = dict(CONFIG, base=name, remote=".")
+                refs, branch, base = checkpoint._remote_refs(self.root, cfg, "checkpoint/test")
+                self.assertEqual(base, "refs/heads/" + name)
+                self.assertEqual(refs, {branch: head, base: head})
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX byte arguments")
+    def test_remote_refs_preserve_non_utf8_bytes(self):
+        oid = b"a" * 40
+        cfg = dict(CONFIG, base="release-\udcff")
+        raw = oid + b"\trefs/heads/release-\xff\n"
+        with mock.patch.object(checkpoint, "_git", return_value=raw):
+            refs, _, base = checkpoint._remote_refs(self.root, cfg, "topic")
+        self.assertEqual(refs[base], oid.decode())
+
+    def test_remote_refs_require_git_delimiters_and_exact_oids(self):
+        oid, ref = b"a" * 64, b"refs/heads/main"
+        record = oid + b"\t" + ref + b"\n"
+        for raw in (oid + b" " + ref + b"\n", oid + b"\t\t" + ref + b"\n",
+                    b"z" * 40 + b"\t" + ref + b"\n", record * 2, record + b"\n",
+                    record[:-1], record.replace(b"main", b"other")):
+            with self.subTest(raw=raw), mock.patch.object(checkpoint, "_git", return_value=raw):
+                with self.assertRaises(checkpoint.CheckpointError):
+                    checkpoint._remote_refs(self.root, CONFIG, "topic")
+        for raw, expected in ((b"", {}), (record, {"refs/heads/main": oid.decode()})):
+            with mock.patch.object(checkpoint, "_git", return_value=raw):
+                self.assertEqual(checkpoint._remote_refs(self.root, CONFIG, "topic")[0], expected)
 
     def review_fixture(self):
         head, base = self.publication_fixture()
