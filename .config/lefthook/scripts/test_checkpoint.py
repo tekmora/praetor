@@ -203,6 +203,19 @@ class RefNameTests(unittest.TestCase):
                     self.assertFalse(checkpoint._valid_ref_name("a" + char))
             run.assert_not_called()
 
+    def test_byte_escapes_are_refused_where_names_are_no_bytes(self):
+        """Windows would replace the escape and ask Git about another ref."""
+        with (
+            mock.patch.object(checkpoint, "POSIX", False),
+            mock.patch.object(checkpoint, "_git") as run,
+        ):
+            run.return_value = subprocess.CompletedProcess([], 0, b"", b"")
+            for name in ("release-\udc80", "release-\udcff"):
+                with self.subTest(name=ascii(name)):
+                    self.assertFalse(checkpoint._valid_ref_name(name))
+            run.assert_not_called()
+            self.assertTrue(checkpoint._valid_ref_name("release-\u00e9"))
+
     def test_filesystem_encoding_failure_never_reaches_git(self):
         """A name the platform cannot encode is refused before Git starts."""
         error = UnicodeEncodeError("ascii", "é", 0, 1, "outside ASCII")
@@ -695,6 +708,26 @@ class CheckpointTests(unittest.TestCase):
                     if call.args[1] in {"merge-base", "diff", "read-tree", "apply"}:
                         self.assertNotIn(ref, call.args)
                         self.assertNotIn("HEAD", call.args)
+
+    def test_commit_made_during_the_landing_check_is_no_proof(self):
+        """The proof covers the commit it read; a newer HEAD leaves the worktree unfinished."""
+        self.landed_elsewhere(base_line="landed\n")
+        path, real = self.external_paths[-1], checkpoint._reverse_applies
+        marks = [("MERGED", "2" * 40, "controller")]
+
+        def advance(*args):
+            """Commit while the landing patch is being checked."""
+            (path / "late.txt").write_text("late\n", encoding="utf-8")
+            git(path, "add", "late.txt")
+            git(path, "commit", "-q", "-m", "late")
+            return real(*args)
+
+        budget = common.HookBudget(checkpoint.WORKTREE_CHECK_BUDGET)
+        self.assertTrue(checkpoint._landed_by_pull_request(path, CONFIG, marks, budget))
+        with mock.patch.object(checkpoint, "_reverse_applies", side_effect=advance) as late:
+            budget = common.HookBudget(checkpoint.WORKTREE_CHECK_BUDGET)
+            self.assertFalse(checkpoint._landed_by_pull_request(path, CONFIG, marks, budget))
+        late.assert_called_once()
 
     def test_first_diff_exhausts_budget_and_stops_judgement(self):
         """A first diff that uses the whole budget ends the judgement, with or without an error."""

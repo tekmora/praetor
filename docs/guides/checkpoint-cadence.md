@@ -122,13 +122,15 @@ an operations repository's role branch.
 Before calling Git, the evaluator skips any base that is not a string of 1–200
 characters, starts with a dash, equals `HEAD`, contains a NUL or cannot be passed
 as a process argument. It rejects surrogates outside U+DC80–U+DCFF even on
-systems that can encode them. It checks each remaining base literally with
+systems that can encode them, and every surrogate on Windows, where names are no
+bytes. It checks each remaining base literally with
 `git check-ref-format refs/heads/<base>`. A silent exit of 0 accepts the base.
 A silent exit of 1 skips it and lets the evaluator check the next merged base.
 Any output or other status means the check failed.
 
 For an accepted base, the evaluator resolves the exact remote-tracking ref with
-`git show-ref --verify --hash` and checks the content by object ID. A missing ref
+`git show-ref --verify --hash` and checks the content by object ID. The proof
+counts only while `HEAD` is still the commit it was made for. A missing ref
 or failed lookup leaves the finding in place. If the worktree check runs out of
 time, the finding includes the exhausted budget.
 If checkpoint publication is disabled or has no configured

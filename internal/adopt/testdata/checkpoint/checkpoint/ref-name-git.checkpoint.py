@@ -217,6 +217,10 @@ def _git_flag(command, raw):
     return raw == b"true\n"
 
 
+# Windows has no raw byte names: it would replace a byte escape and ask Git about another ref.
+POSIX = os.name == "posix"
+
+
 def _valid_ref_argument(name):
     """Keep option-like names and unrepresentable arguments out of Git calls."""
     if (
@@ -228,7 +232,7 @@ def _valid_ref_argument(name):
         return False
     try:
         # Restrict surrogates to byte escapes even where fsencode uses surrogatepass.
-        name.encode("utf-8", "surrogateescape")
+        name.encode("utf-8", "surrogateescape" if POSIX else "strict")
         os.fsencode(name)
     except UnicodeEncodeError:
         return False
@@ -982,7 +986,9 @@ def _content_in_base(path, cfg, budget, base=None, head=None):
     limits = {"timeout": LANDED_CHECK_TIMEOUT, "budget": budget}
     fork = _git_oid("merge-base", _git(path, "merge-base", base_oid, head, **limits))
     patch = _git(path, "diff", "--binary", *WORKTREE_DIFF, fork, head, "--", **limits)
-    return not patch or _reverse_applies(path, base_oid, patch, budget)
+    landed = not patch or _reverse_applies(path, base_oid, patch, budget)
+    # A commit made meanwhile is not part of the proof.
+    return landed and _resolve_ref(path, "HEAD", budget) == head
 
 
 def _reverse_applies(path, base_oid, patch, budget):
@@ -1343,6 +1349,8 @@ def _remote_repair(remote, repository):
         return ""
     target = shlex.quote(f"git@github.com:{repository}.git")
     name = shlex.quote(remote)
+    if not POSIX and name != remote:  # shlex quotes for a POSIX shell only
+        return ""
     return f"; update {name} with: git remote set-url {name} {target}"
 
 

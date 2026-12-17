@@ -134,15 +134,17 @@ class CheckpointRemote(unittest.TestCase):
             ("team$HOME", "'team$HOME'"),
             ("team's", "'team'\"'\"'s'"),
         ):
-            with self.subTest(remote=remote):
-                with self.assertRaises(PLANNER.CheckpointError) as failure:
+            hint = f"git remote set-url {quoted} git@github.com:new/demo.git"
+            for posix in (True, False):
+                with (
+                    self.subTest(remote=remote, posix=posix),
+                    mock.patch.object(PLANNER, "POSIX", posix),
+                    self.assertRaises(PLANNER.CheckpointError) as failure,
+                ):
                     PLANNER._validate_remote(
                         "git@github.com:old/demo.git", "new/demo", remote
                     )
-                self.assertIn(
-                    f"git remote set-url {quoted} git@github.com:new/demo.git",
-                    str(failure.exception),
-                )
+                self.assertEqual(hint in str(failure.exception), posix)
 
     def test_exact_origin_accepted(self):
         """The configured repository itself passes."""
