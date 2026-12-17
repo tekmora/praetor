@@ -79,6 +79,13 @@ class CheckpointError(Exception):
     """A bounded, actionable planner failure."""
 
 
+class _BudgetExhausted(Exception):
+    """Stop the whole judgement, including checks that recover from Git errors."""
+
+
+BUDGET_REASON = "pull request state not verified (worktree check budget exhausted)"
+
+
 def _command_env(index, argv):
     """Isolate repository selection and keep Git trace output out of ref diagnostics."""
     env = dict(os.environ)
@@ -100,12 +107,22 @@ def _command_env(index, argv):
         "check-ref-format",
         "rev-parse",
         "symbolic-ref",
+        "show-ref",
+        "config",
         "ls-remote",
     }:
         env = {k: v for k, v in env.items() if not k.startswith("GIT_TRACE")}
-        if argv[1] == "check-ref-format":
-            env["LC_ALL"] = "C"  # Match Git's untranslated branch refusal diagnostic.
+        if argv[1] in {"check-ref-format", "show-ref"}:
+            env["LC_ALL"] = "C"  # Match Git's untranslated ref diagnostics.
     return env
+
+
+def _require_capture_result():
+    """Reject partial adoptions with an older common.py before starting a command."""
+    if "capture_result" not in (run_bounded.__kwdefaults__ or {}):
+        raise HookError(
+            "common.py lacks run_bounded capture_result. Rerun praetorctl adopt."
+        )
 
 
 def _run(
@@ -121,32 +138,84 @@ def _run(
 ):
     """Run a bounded command, retaining exit status and stderr for ref checks."""
     try:
-        # A partial adoption can leave the preceding common.py beside this planner.
-        if "capture_result" not in (run_bounded.__kwdefaults__ or {}):
-            raise HookError(
-                "common.py lacks run_bounded capture_result. Rerun praetorctl adopt."
-            )
+        _require_capture_result()
         limit = timeout if timeout is not None else (15 if network else TIMEOUT)
-        result = run_bounded(
+        env = _command_env(index, argv)
+        return run_bounded(
             argv,
             cwd=root,
             timeout=budget.timeout(limit) if budget else limit,
             max_output=MAX_OUTPUT,
             allowed=allowed,
-            env=_command_env(index, argv),
+            env=env,
             capture_result=ref_check,
         )
-        if budget and time.monotonic() >= budget.expires:
-            raise HookError("worktree check budget exhausted")
-        return result
     except HookError as error:
-        prefix = "Git name check failed: " if ref_check else ""
+        prefix = (
+            "Git name check failed: " if argv[:2] == ["git", "check-ref-format"] else ""
+        )
         raise CheckpointError(prefix + str(error)) from error
+    finally:
+        # Both a timed-out child and a late success consume the shared deadline.
+        if budget and time.monotonic() >= budget.expires:
+            raise _BudgetExhausted(BUDGET_REASON)
 
 
 def _git(root, *args, **kwargs):
     """Run Git through the checkpoint command boundary."""
     return _run(["git", *args], root, **kwargs)
+
+
+def _git_text(command, raw, *, path=False, allow_empty=False):
+    """Remove exactly Git's record LF. Only a filesystem path can contain another LF."""
+    value = raw[:-1]
+    if (
+        not raw.endswith(b"\n")
+        or (not value and not allow_empty)
+        or b"\0" in value
+        or (not path and b"\n" in value)
+    ):
+        raise CheckpointError(f"git {command} returned malformed text")
+    try:
+        return os.fsdecode(value)
+    except UnicodeError as error:
+        raise CheckpointError(f"git {command} returned undecodable text") from error
+
+
+def _optional_git_text(command, result, *, allow_empty=False):
+    """Distinguish a missing value (status 1) from a truncated successful answer."""
+    if result.returncode == 1 and not result.stdout and not result.stderr:
+        return None
+    if result.returncode:
+        raise CheckpointError(f"git {command} exited {result.returncode}")
+    return _git_text(command, result.stdout, allow_empty=allow_empty)
+
+
+def _git_oid(command, raw):
+    """Require one full lowercase SHA-1 or SHA-256 object ID and its LF."""
+    oid = _git_text(command, raw)
+    if not raw.isascii() or not OID.fullmatch(oid):
+        raise CheckpointError(f"git {command} returned a malformed object ID")
+    return oid
+
+
+def _git_numbers(command, raw, count=1):
+    """Read Git's unsigned decimal fields, tab-separated in left/right counts."""
+    fields = _git_text(command, raw).split("\t")
+    if (
+        not raw.isascii()
+        or len(fields) != count
+        or any(not re.fullmatch("[0-9]{1,20}", field) for field in fields)
+    ):
+        raise CheckpointError(f"git {command} returned a malformed count")
+    return tuple(map(int, fields))
+
+
+def _git_flag(command, raw):
+    """Read a literal Git boolean."""
+    if raw not in (b"true\n", b"false\n"):
+        raise CheckpointError(f"git {command} returned a malformed flag")
+    return raw == b"true\n"
 
 
 def _valid_ref_name(name, *, remote=False, budget=None):
@@ -163,6 +232,10 @@ def _valid_ref_name(name, *, remote=False, budget=None):
     ):
         return False
     expected = f"refs/remotes/{name}/x" if remote else name
+    try:
+        expected_bytes = os.fsencode(expected)
+    except UnicodeEncodeError:
+        return False
     args = ("--normalize", expected) if remote else ("--branch", name)
     result = _git(
         Path(__file__).resolve().parent,
@@ -172,9 +245,14 @@ def _valid_ref_name(name, *, remote=False, budget=None):
         ref_check=True,
         budget=budget,
     )
-    expected_bytes = os.fsencode(expected)
+    return _ref_check_answer(result, expected_bytes, remote)
+
+
+def _ref_check_answer(result, expected_bytes, remote):
+    """Distinguish a literal echo, a Git refusal and an unexpected command failure."""
     if result.returncode == 0:
-        return result.stdout.removesuffix(b"\n") == expected_bytes
+        echoed = _git_text("check-ref-format", result.stdout)
+        return os.fsencode(echoed) == expected_bytes
     if _ref_check_refused(result, expected_bytes, remote):
         return False
     diagnostic = result.stderr.partition(b"\n")[0][:MAX_REF_DIAGNOSTIC_BYTES]
@@ -465,30 +543,23 @@ WORKTREE_DIFF = ("--no-ext-diff", "--no-textconv", "--ignore-submodules=all")
 NAME_ONLY = ("--name-only", "-z", "--no-renames")
 
 
-def _diff_names(root, *options, timeout=None):
+def _diff_names(root, *options, **limits):
     """Read changed paths with external diff and text conversion disabled."""
-    return _paths(_git(root, "diff", *WORKTREE_DIFF, *options, timeout=timeout))
+    return _paths(_git(root, "diff", *WORKTREE_DIFF, *options, **limits))
 
 
-def _worktree(root, timeout=None):
+def _worktree(root, timeout=None, budget=None):
     """Collect tracked and untracked public worktree changes."""
-    tracked = _diff_names(root, *NAME_ONLY, "--", timeout=timeout)
+    limits = {"timeout": timeout, "budget": budget}
+    tracked = _diff_names(root, *NAME_ONLY, "--", **limits)
     untracked = _paths(
-        _git(
-            root,
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-            "-z",
-            "--",
-            timeout=timeout,
-        )
+        _git(root, "ls-files", "--others", "--exclude-standard", "-z", "--", **limits)
     )
-    staged = _diff_names(root, "--cached", *NAME_ONLY, "--", timeout=timeout)
+    staged = _diff_names(root, "--cached", *NAME_ONLY, "--", **limits)
     private_writes = _diff_names(
-        root, "--cached", *NAME_ONLY, "--diff-filter=ACMRTUXB", "--", timeout=timeout
+        root, "--cached", *NAME_ONLY, "--diff-filter=ACMRTUXB", "--", **limits
     )
-    conflicts = _paths(_git(root, "ls-files", "-u", "-z", timeout=timeout))
+    conflicts = _paths(_git(root, "ls-files", "-u", "-z", **limits))
     public = {name for name in tracked | staged | untracked if _public(name)}
     if len(public) > MAX_PATHS:
         raise CheckpointError(f"changed public path count exceeds {MAX_PATHS}")
@@ -614,19 +685,31 @@ def _open_worktree_text(root):
     return raw.decode("utf-8", errors="replace")
 
 
-def _remote_ref_exists(path, ref, budget=None):
-    """Whether a remote-tracking ref exists locally, with a bounded Git call."""
-    raw = _run(
-        ["git", "rev-parse", "--verify", "--quiet", ref],
+def _resolve_ref(path, ref, budget=None):
+    """Resolve HEAD or a full ref exactly, returning empty only for a missing ref."""
+    result = _git(
         path,
-        allowed=(0, 1),
-        timeout=WORKTREE_COMMAND_TIMEOUT,
+        "show-ref",
+        "--verify",
+        "--hash",
+        ref,
+        timeout=WORKTREE_COMMAND_TIMEOUT if budget else TIMEOUT,
         budget=budget,
+        ref_check=True,
     )
-    return bool(raw.strip())
+    if result.returncode == 0:
+        return _git_oid("show-ref", result.stdout)
+    # Without --quiet Git can die (128) for a missing ref. Match only that diagnostic.
+    missing = b"fatal: '%s' - not a valid ref\n" % os.fsencode(ref)
+    if not result.stdout and (
+        (result.returncode == 1 and not result.stderr)
+        or (result.returncode == 128 and result.stderr == missing)
+    ):
+        return ""
+    raise CheckpointError(f"git show-ref exited {result.returncode}")
 
 
-def _rev_list_count(path, *refs):
+def _rev_list_count(path, *refs, budget=None):
     """Count HEAD commits outside refs, with a bounded Git call."""
     raw = _git(
         path,
@@ -636,24 +719,25 @@ def _rev_list_count(path, *refs):
         "--not",
         *refs,
         timeout=WORKTREE_COMMAND_TIMEOUT,
+        budget=budget,
     )
-    return int(raw.decode().strip())
+    return _git_numbers("rev-list", raw)[0]
 
 
-def _worktree_base_ahead(path, cfg):
+def _worktree_base_ahead(path, cfg, budget):
     """Return whether this branch is pushed to its configured remote and ahead of base."""
-    branch = _branch(path, timeout=WORKTREE_COMMAND_TIMEOUT)
+    branch = _branch(path, timeout=WORKTREE_COMMAND_TIMEOUT, budget=budget)
     if not branch:
         return False
     remote = cfg["remote"]
-    branch_ref = f"refs/remotes/{remote}/{branch}"
-    base_ref = f"refs/remotes/{remote}/{cfg['base']}"
-    if not _remote_ref_exists(path, branch_ref) or not _remote_ref_exists(
-        path, base_ref
-    ):
+    tip = _resolve_ref(path, f"refs/remotes/{remote}/{branch}", budget)
+    if not tip:
         return False
+    base = _resolve_ref(path, f"refs/remotes/{remote}/{cfg['base']}", budget)
     return (
-        _rev_list_count(path, branch_ref) == 0 and _rev_list_count(path, base_ref) > 0
+        bool(base)
+        and _rev_list_count(path, tip, budget=budget) == 0
+        and _rev_list_count(path, base, budget=budget) > 0
     )
 
 
@@ -837,11 +921,8 @@ def _unfinished_candidate(entry, path, *, common_dir, open_text, now, owned, pat
 
 def _recent_unnamed_worktrees(root, common_dir, open_text, now, owned=None):
     """Select session worktrees, retaining abandoned gate scratch regardless of ownership."""
-    root_path = Path(
-        _git(root, "rev-parse", "--show-toplevel", timeout=WORKTREE_COMMAND_TIMEOUT)
-        .decode()
-        .strip()
-    ).resolve()
+    raw = _git(root, "rev-parse", "--show-toplevel", timeout=WORKTREE_COMMAND_TIMEOUT)
+    root_path = Path(_git_text("rev-parse", raw, path=True)).resolve()
     entries = [(entry, _existing_worktree(entry)) for entry in _listed_worktrees(root)]
     paths = {path for _entry, path in entries if path is not None}
     candidates = []
@@ -886,16 +967,16 @@ def _session_owned_worktrees(common_dir):
         return None
 
 
-def _public_change_reason(path):
+def _public_change_reason(path, budget):
     """Return public dirty-path count or the existing worktree reader's failure."""
     try:
-        public = _worktree(path, timeout=WORKTREE_COMMAND_TIMEOUT)
+        public = _worktree(path, timeout=WORKTREE_COMMAND_TIMEOUT, budget=budget)
         return [f"{len(public)} public change(s)"] if public else []
     except (CheckpointError, OSError) as error:
         return [str(error)]
 
 
-def _content_in_base(path, cfg, budget, base=None):
+def _content_in_base(path, cfg, budget, base=None, head=None):
     """Whether the worktree's net change since its merge base is already in the remote base.
 
     A branch that landed through a squash or a train has neither a remote copy of its commits
@@ -904,24 +985,20 @@ def _content_in_base(path, cfg, budget, base=None):
     the index lives in a temporary folder outside the repository.
     """
     remote, base = cfg.get("remote") or "origin", base or cfg.get("base") or "main"
-    base_ref = f"refs/remotes/{remote}/{base}"
-    if not _remote_ref_exists(path, base_ref, budget):
+    base_oid = _resolve_ref(path, f"refs/remotes/{remote}/{base}", budget)
+    if not base_oid:
         return False
-    fork = _git(
-        path,
-        "merge-base",
-        base_ref,
-        "HEAD",
-        timeout=LANDED_CHECK_TIMEOUT,
-        budget=budget,
-    )
-    diff = ["diff", "--binary", *WORKTREE_DIFF, fork.decode().strip(), "HEAD"]
-    patch = _git(path, *diff, timeout=LANDED_CHECK_TIMEOUT, budget=budget)
-    return not patch.strip() or _reverse_applies(path, base_ref, patch, budget)
+    head = head or _resolve_ref(path, "HEAD", budget)
+    if not head:
+        return False
+    limits = {"timeout": LANDED_CHECK_TIMEOUT, "budget": budget}
+    fork = _git_oid("merge-base", _git(path, "merge-base", base_oid, head, **limits))
+    patch = _git(path, "diff", "--binary", *WORKTREE_DIFF, fork, head, "--", **limits)
+    return not patch or _reverse_applies(path, base_oid, patch, budget)
 
 
-def _reverse_applies(path, base_ref, patch, budget):
-    """Whether patch applies in reverse to base_ref, on an index in a temporary folder."""
+def _reverse_applies(path, base_oid, patch, budget):
+    """Whether patch applies in reverse to the resolved base on a temporary index."""
     with tempfile.TemporaryDirectory(prefix="praetor-landed-") as scratch:
         index = Path(scratch) / "index"
         change = Path(scratch) / "change.patch"
@@ -929,7 +1006,7 @@ def _reverse_applies(path, base_ref, patch, budget):
         _git(
             path,
             "read-tree",
-            base_ref,
+            base_oid,
             index=index,
             timeout=LANDED_CHECK_TIMEOUT,
             budget=budget,
@@ -962,26 +1039,21 @@ def _landed_by_pull_request(path, cfg, marks, budget):
     if not merged:
         return False
     try:
-        head = _git(
-            path, "rev-parse", "HEAD", timeout=WORKTREE_COMMAND_TIMEOUT, budget=budget
-        )
-        if head.decode().strip() in {oid for oid, _base in merged}:
+        head = _resolve_ref(path, "HEAD", budget)
+        if not head:
+            return False
+        if head in {oid for oid, _base in merged}:
             return True
         return any(
             _valid_ref_name(base, budget=budget)
-            and _content_in_base(path, cfg, budget, base)
+            and _content_in_base(path, cfg, budget, base, head)
             for _oid, base in merged
         )
     except (CheckpointError, ValueError, OSError):
         return False
 
 
-def _worktree_unpublished_count(path):
-    """Count HEAD commits unreachable from every remote, using the canonical criterion."""
-    return _rev_list_count(path, "--remotes")
-
-
-def _worktree_pr_needed(path, cfg, reasons):
+def _worktree_pr_needed(path, cfg, reasons, budget):
     """Check unpublished commits and base ahead; append reasons and return the PR check kind.
 
     "pushed": the branch is pushed and ahead of base, so it needs an open or merged pull
@@ -989,7 +1061,7 @@ def _worktree_pr_needed(path, cfg, reasons):
     pull request of its head may show it landed (_landed_by_pull_request). "": no PR check.
     """
     try:
-        count = _worktree_unpublished_count(path)
+        count = _rev_list_count(path, "--remotes", budget=budget)
     except (CheckpointError, ValueError, OSError) as error:
         reasons.append(f"commit state not verified ({error})")
         return ""
@@ -1001,7 +1073,7 @@ def _worktree_pr_needed(path, cfg, reasons):
     if not enabled:
         return ""
     try:
-        return "pushed" if _worktree_base_ahead(path, cfg) else ""
+        return "pushed" if _worktree_base_ahead(path, cfg, budget) else ""
     except (CheckpointError, ValueError, OSError) as error:
         reasons.append(f"pull request state not verified ({error})")
         return ""
@@ -1009,19 +1081,18 @@ def _worktree_pr_needed(path, cfg, reasons):
 
 def _judge_worktree(root, cfg, entry, path, budget):
     """Return one worktree's unfinished reasons and the kind of PR check it needs."""
-    if time.monotonic() >= budget.expires:
-        return (
-            entry,
-            ["pull request state not verified (worktree check budget exhausted)"],
-            "",
-        )
-    reasons = _public_change_reason(path)
-    if entry.get("gate_reason"):
-        reasons.append(entry["gate_reason"])
-    if not reasons and _landed(path, cfg, budget):
-        return entry, [], ""
-    needs_pr = _worktree_pr_needed(path, cfg, reasons)
-    return entry, reasons, needs_pr
+    reasons = []
+    try:
+        reasons.extend(_public_change_reason(path, budget))
+        if entry.get("gate_reason"):
+            reasons.append(entry["gate_reason"])
+        if not reasons and _landed(path, cfg, budget):
+            return entry, [], ""
+        needs_pr = _worktree_pr_needed(path, cfg, reasons, budget)
+        return entry, reasons, needs_pr
+    except _BudgetExhausted as error:
+        reasons.append(str(error))
+        return entry, reasons, ""
 
 
 def _ordered_map(fn, items):
@@ -1088,10 +1159,13 @@ def _apply_pull_request_states(cfg, pr_candidates, states, budget):
     for entry, reasons, kind in pr_candidates:
         state = states.get(entry["branch"])
         if kind == "landed":
-            if state and _landed_by_pull_request(
-                Path(entry["path"]), cfg, state, budget
-            ):
-                reasons.clear()
+            try:
+                if state and _landed_by_pull_request(
+                    Path(entry["path"]), cfg, state, budget
+                ):
+                    reasons.clear()
+            except _BudgetExhausted as error:
+                reasons.append(str(error))
         elif state is None or "UNVERIFIED" in state:
             reasons.append("pull request state not verified")
         elif not state.intersection({"OPEN", "MERGED"}):
@@ -1103,18 +1177,14 @@ def _apply_pull_request_states(cfg, pr_candidates, states, budget):
 
 def _git_common_dir(root):
     """Resolve repository common Git directory."""
-    raw = (
-        _git(
-            root,
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-common-dir",
-            timeout=WORKTREE_COMMAND_TIMEOUT,
-        )
-        .decode()
-        .strip()
+    raw = _git(
+        root,
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-common-dir",
+        timeout=WORKTREE_COMMAND_TIMEOUT,
     )
-    return Path(raw).resolve()
+    return Path(_git_text("rev-parse", raw, path=True)).resolve()
 
 
 def _unfinished_worktree_records(root, cfg):
@@ -1170,23 +1240,29 @@ def _add_unfinished_worktrees(root, cfg, result):
         )
 
 
-def _branch(root, timeout=None):
-    """Read the current branch, returning an empty name on detached HEAD."""
-    return (
-        _run(
-            ["git", "symbolic-ref", "--quiet", "--short", "HEAD"],
-            root,
-            allowed=(0, 1),
-            timeout=timeout,
-        )
-        .decode()
-        .strip()
+def _branch(root, timeout=None, budget=None):
+    """Read the full symbolic target. Shortening can add heads/ for an ambiguous name."""
+    result = _git(
+        root,
+        "symbolic-ref",
+        "--quiet",
+        "HEAD",
+        timeout=timeout,
+        budget=budget,
+        ref_check=True,
     )
+    ref = _optional_git_text("symbolic-ref", result)
+    if ref is None:
+        return ""
+    prefix = "refs/heads/"
+    if not ref.startswith(prefix) or ref == prefix:
+        raise CheckpointError("git symbolic-ref returned a malformed branch")
+    return ref.removeprefix(prefix)
 
 
 def _remote_url(root, remote):
     """Read the configured URL of the selected Git remote."""
-    return _git(root, "remote", "get-url", remote).decode().strip()
+    return _git_text("remote get-url", _git(root, "remote", "get-url", remote))
 
 
 def _ssh_transport_disabled(url):
@@ -1209,12 +1285,8 @@ def _push_transport_disabled(root, cfg):
         return _ssh_transport_disabled(url)
     if urlsplit(url).scheme != "https" or os.environ.get("GIT_TERMINAL_PROMPT") != "0":
         return False
-    helper = (
-        _git(root, "config", "--get", "credential.helper", allowed=(0, 1))
-        .decode()
-        .strip()
-    )
-    return not helper
+    result = _git(root, "config", "--get", "credential.helper", ref_check=True)
+    return not _optional_git_text("config", result, allow_empty=True)
 
 
 def _forge_token_absent():
@@ -1270,11 +1342,20 @@ def _validate_remote(url, repository, remote="origin"):
         and REPO_PART.fullmatch(owner)
         and name in {expected_name, f"{expected_name}.git"}
     ):
-        mismatch += (
-            f"; update {remote} with: git remote set-url {remote} "
-            f"git@github.com:{repository}.git"
-        )
+        mismatch += _remote_repair(remote, repository)
     raise CheckpointError(mismatch)
+
+
+def _remote_repair(remote, repository):
+    """Offer the repair only where Python can quote both shell arguments."""
+    try:
+        import shlex
+    except ModuleNotFoundError:
+        # Minimal Python lacks shlex. Keep the refusal without a command.
+        return ""
+    target = shlex.quote(f"git@github.com:{repository}.git")
+    name = shlex.quote(remote)
+    return f"; update {name} with: git remote set-url {name} {target}"
 
 
 def _remote_refs(root, cfg, branch):
@@ -1287,16 +1368,18 @@ def _remote_refs(root, cfg, branch):
     expected = {os.fsencode(ref): ref for ref in (branch_ref, base_ref)}
     lines = raw.split(b"\n")
     if lines.pop():  # A nonempty tail is a truncated record.
-        raise CheckpointError("remote branch/base response is malformed")
+        raise CheckpointError("git ls-remote branch/base response is malformed")
     refs = {}
     for line in lines:
         raw_oid, tab, name = line.partition(b"\t")
-        oid = raw_oid.decode("ascii", "replace")
-        if not tab or not OID.fullmatch(oid) or name not in expected:
-            raise CheckpointError("remote branch/base response is malformed")
+        oid = _git_oid("ls-remote", raw_oid + b"\n")
+        if not tab or name not in expected:
+            raise CheckpointError("git ls-remote branch/base response is malformed")
         ref = expected[name]
         if ref in refs:
-            raise CheckpointError("remote branch/base response contains duplicate refs")
+            raise CheckpointError(
+                "git ls-remote branch/base response contains duplicate refs"
+            )
         refs[ref] = oid
     return refs, branch_ref, base_ref
 
@@ -1313,18 +1396,12 @@ def _branch_publication(root, head, remote_oid):
         raise CheckpointError(
             "live branch object is unavailable locally; fetch the configured remote"
         ) from error
-    if _git(root, "rev-parse", "--is-shallow-repository").decode().strip() != "false":
+    if _git_flag("rev-parse", _git(root, "rev-parse", "--is-shallow-repository")):
         raise CheckpointError(
             "branch ancestry is unverified in shallow history; fetch missing history and review"
         )
-    counts = (
-        _git(root, "rev-list", "--left-right", "--count", f"{head}...{remote_oid}")
-        .decode()
-        .split()
-    )
-    if len(counts) != 2 or any(not value.isdecimal() for value in counts):
-        raise CheckpointError("branch ancestry count is malformed")
-    local_only, remote_only = map(int, counts)
+    counts = _git(root, "rev-list", "--left-right", "--count", f"{head}...{remote_oid}")
+    local_only, remote_only = _git_numbers("rev-list", counts, count=2)
     if remote_only == 0:
         return "due_push", [PUSH_ACTION]
     if local_only == 0:
@@ -1354,9 +1431,9 @@ def _publication(root, cfg, branch, head, observation=None):
     status, actions = _branch_publication(root, head, refs.get(branch_ref))
     if status in {"remote_ahead", "diverged"}:
         return status, actions
-    ahead = int(
-        _git(root, "rev-list", "--count", f"{base_oid}..{head}").decode().strip()
-    )
+    ahead = _git_numbers(
+        "rev-list", _git(root, "rev-list", "--count", f"{base_oid}..{head}")
+    )[0]
     if ahead <= 0:
         return "not_ahead", []
     if status == "due_push":
@@ -1693,21 +1770,14 @@ def _observe_worktree(root, cfg, event, include_paths, result, *, require_branch
 
 def _verified_head(root):
     """Read HEAD and reject a malformed Git object ID."""
-    head = (
-        _git(root, "rev-parse", "--verify", "--quiet", "HEAD", allowed=(0, 1))
-        .decode()
-        .strip()
-    )
-    if head and not OID.fullmatch(head):
-        raise CheckpointError("HEAD is not a valid Git object ID")
-    return head
+    return _resolve_ref(root, "HEAD")
 
 
 def _commit_due(root, cfg, event, head, public):
     """Determine whether age, file count or the stop event requires a commit."""
     age = (
         time.time()
-        - int(_git(root, "show", "-s", "--format=%ct", "HEAD").decode().strip())
+        - _git_numbers("show", _git(root, "show", "-s", "--format=%ct", head))[0]
         if head
         else cfg["commit_after_minutes"] * 60
     )
@@ -1774,13 +1844,7 @@ def _observe_base(root, cfg, result):
 
 def _validate_stability(root, head, public, result):
     """Refuse observations whose branch, head or public changes moved mid-check."""
-    if (
-        _branch(root) != result["branch"]
-        or _git(root, "rev-parse", "--verify", "--quiet", "HEAD", allowed=(0, 1))
-        .decode()
-        .strip()
-        != head
-    ):
+    if _branch(root) != result["branch"] or _verified_head(root) != head:
         raise CheckpointError(
             "branch or HEAD changed during checkpoint observation; retry"
         )

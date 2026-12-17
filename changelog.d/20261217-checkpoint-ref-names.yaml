@@ -1,0 +1,3 @@
+type: fixed
+title: "Checkpoints validate names with Git, preserve protected branch names, require exact tracking refs for landing checks, report expired worktree checks and quote remote repair commands"
+breaking: false
