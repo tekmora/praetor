@@ -34,10 +34,8 @@ build:
 	@ln -sf praetor-lsp$(EXE_SUFFIX) $(STANDARDS_LSP)
 	go build -v -o $(TRIBUNUSCTL) ./tribunus/cmd/tribunusctl
 
-# -timeout replaces go test's ten-minute default per package: internal/dogfood reached
-# 600 s under -race on the CI runner and panicked mid-suite.
-# Issue 1381: the category C test-timeout exception for Makefile expires 2026-11-30.
-# The separate adopt invocation goes away with the exception when the speedup unit lands.
+# The per-package limit is raised above go test's ten-minute default: internal/dogfood
+# reached 600 s under -race on the CI runner and panicked mid-suite.
 test:
 	$(if $(strip $(TEST_PACKAGES)),,$(error go list selected no test packages; refusing to test a partial list))
 ifneq ($(TEST_COVERPROFILE),)
@@ -45,12 +43,12 @@ ifneq ($(TEST_COVERPROFILE),)
 		trap 'rm -rf "$$dir"; if [ -n "$$tmp" ]; then rm -f "$$tmp"; fi' 0; \
 		tmp=$$(mktemp "$(TEST_COVERPROFILE).XXXXXX"); \
 		$(GO_TEST) -v -race -timeout 30m -covermode=atomic -coverprofile="$$dir/rest" $(TEST_PACKAGES); \
-		$(GO_TEST) -v -race -timeout 45m -covermode=atomic -coverprofile="$$dir/adopt" ./internal/adopt/; \
+		$(GO_TEST) -v -race -timeout 30m -covermode=atomic -coverprofile="$$dir/adopt" ./internal/adopt/; \
 		awk 'FNR == 1 && NR != 1 { next } { print }' "$$dir/rest" "$$dir/adopt" > "$$tmp"; \
 		mv -f "$$tmp" "$(TEST_COVERPROFILE)"
 else
 	$(GO_TEST) -v -race -timeout 30m $(TEST_PACKAGES)
-	$(GO_TEST) -v -race -timeout 45m ./internal/adopt/
+	$(GO_TEST) -v -race -timeout 30m ./internal/adopt/
 endif
 
 stress:
