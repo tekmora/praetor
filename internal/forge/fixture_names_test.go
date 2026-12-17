@@ -89,8 +89,7 @@ func rootName(last string) string {
 	return marker + strings.Repeat("z", maxFixtureNameBytes-len(marker)-len(last)) + last
 }
 
-// TestRelativeName pins what counts as beside a test. A folder that is the fixture itself cannot exist in a checkout; the
-// full search used to accept it for any text with a dot.
+// TestRelativeName pins what counts as beside a test.
 func TestRelativeName(t *testing.T) {
 	for _, c := range []struct {
 		dir, fixture, want string
@@ -98,12 +97,30 @@ func TestRelativeName(t *testing.T) {
 	}{
 		{"a/testdata", "a/testdata/x.txt", "x.txt", true},
 		{".", "testdata/x.txt", "testdata/x.txt", true},
-		{"a/testdata/x.txt", "a/testdata/x.txt", "", false},
+		{"a/testdata/x.txt", "a/testdata/x.txt", ".", true},
 		{"a/b", "a/testdata/x.txt", "", false},
 		{"a/testdata", "a/testdata/..x.txt", "", false},
 	} {
 		if got, ok := relativeName(filepath.FromSlash(c.dir), c.fixture); got != c.want || ok != c.ok {
 			t.Errorf("relativeName(%q, %q) = %q, %v, want %q, %v", c.dir, c.fixture, got, ok, c.want, c.ok)
+		}
+	}
+}
+
+// TestFixtureNamesFixtureAsFolder pins an oddity of the full search that the index keeps: a folder that filepath.Rel takes
+// for the fixture itself names it by a single dot. A checkout can hold that only on a case-sensitive Windows folder.
+func TestFixtureNamesFixtureAsFolder(t *testing.T) {
+	testFiles := []string{"a.golden/y_test.go", "testdata/case/a_test.go"}
+	names := indexFixtureNames(testFiles, map[string]string{testFiles[0]: "a.b", testFiles[1]: `open("../other")`})
+	folded := ""
+	if runtime.GOOS == "windows" {
+		folded = testFiles[1]
+	}
+	for fixture, want := range map[string]string{
+		"testdata/case": testFiles[1], "testdata/Case": folded, "testdata/cas": "", "a.golden": testFiles[0],
+	} {
+		if got := names.naming(fixture); got != want {
+			t.Errorf("naming(%q) = %q, want %q", fixture, got, want)
 		}
 	}
 }

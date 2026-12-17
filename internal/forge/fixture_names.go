@@ -178,7 +178,7 @@ func (n *fixtureNames) naming(fixture string) string {
 	return n.testFiles[first]
 }
 
-// besideFolder is a folder that holds the fixture, the fixture's path from there and the tests not read yet.
+// besideFolder is a folder that holds the fixture, the fixture's path from there and its tests not read yet, at least one.
 type besideFolder struct {
 	rel   string
 	tests []int
@@ -189,42 +189,45 @@ type besideFolder struct {
 // folder holds the fixture. So it never does more than that search did.
 func (n *fixtureNames) firstBeside(fixture, subpath string, first int) int {
 	shallow, deep := besideDepths(fixture, subpath)
-	if shallow > deep {
-		return first
-	}
 	var around []besideFolder
 	unseen := n.folders
 	for range len(n.folders) + len(n.testFiles) {
 		next, due := earliest(around, first)
 		if len(unseen) > 0 && unseen[0].tests[0] < due {
-			folder := unseen[0]
+			if folder := unseen[0]; folder.depth >= shallow && folder.depth <= deep {
+				around = n.appendBeside(around, folder, fixture)
+			}
 			unseen = unseen[1:]
-			if folder.depth < shallow || folder.depth > deep {
-				continue
-			}
-			n.compared++
-			if rel, ok := relativeName(folder.dir, fixture); ok {
-				around = append(around, besideFolder{rel, folder.tests})
-			}
 			continue
 		}
 		if due == first {
 			return first
 		}
-		around[next].tests = around[next].tests[1:]
 		n.searched++
 		if strings.Contains(n.contents[n.testFiles[due]], around[next].rel) {
 			return due
 		}
+		if around[next].tests = around[next].tests[1:]; len(around[next].tests) == 0 {
+			around = slices.Delete(around, next, next+1)
+		}
 	}
 	return first
+}
+
+// appendBeside adds folder to around when it holds fixture.
+func (n *fixtureNames) appendBeside(around []besideFolder, folder *testFolder, fixture string) []besideFolder {
+	n.compared++
+	if rel, ok := relativeName(folder.dir, fixture); ok {
+		return append(around, besideFolder{rel, folder.tests})
+	}
+	return around
 }
 
 // earliest returns the folder with the smallest test not read yet and that test, or limit when no test is below it.
 func earliest(around []besideFolder, limit int) (int, int) {
 	next, due := -1, limit
 	for i := range around {
-		if len(around[i].tests) > 0 && around[i].tests[0] < due {
+		if around[i].tests[0] < due {
 			next, due = i, around[i].tests[0]
 		}
 	}
@@ -233,10 +236,11 @@ func earliest(around []besideFolder, limit int) (int, int) {
 
 // besideDepths returns the depths of the folders that can name fixture by a path the marker index does not know. Such a
 // path is an end of fixture. One that is at least as long as subpath ends in subpath, so the marker index has found it.
+// The deepest is the fixture itself taken for a folder, which filepath.Rel does on Windows when only case differs.
 func besideDepths(fixture, subpath string) (shallow, deep int) {
-	deep = strings.Count(fixture, "/")
+	deep = strings.Count(fixture, "/") + 1
 	rest := fixture
-	for shallow = 1; shallow <= deep; shallow++ {
+	for shallow = 1; shallow < deep; shallow++ {
 		_, rest, _ = strings.Cut(rest, "/")
 		if len(rest) < len(subpath) {
 			break
@@ -270,10 +274,10 @@ func testNamesPath(content, testPath, fixture, subpath string) bool {
 }
 
 // relativeName returns the path of fixture from dir with forward slashes, and whether dir holds fixture. A path that starts
-// with two dots counts as outside, and so does the folder itself: its path is a single dot, which any text holds.
+// with two dots counts as outside.
 func relativeName(dir, fixture string) (string, bool) {
 	rel, err := filepath.Rel(dir, fixture)
-	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+	if err != nil || strings.HasPrefix(rel, "..") {
 		return "", false
 	}
 	return filepath.ToSlash(rel), true
