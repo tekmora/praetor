@@ -110,10 +110,13 @@ type Waiter struct {
 	// MaxWait bounds the wait (HISS-02); a step still held then is refused.
 	MaxWait time.Duration
 	// Poll is the time between readings.
-	Poll  time.Duration
-	Read  func() (sentinel.HostStats, error)
-	Sleep func(context.Context, time.Duration) error
-	Log   io.Writer
+	Poll time.Duration
+	// StepTimeout is the step's declared execution timeout; positive values at or under
+	// LocalShortStepMaxTimeout give the step short-step priority inside the local builder limit.
+	StepTimeout time.Duration
+	Read        func() (sentinel.HostStats, error)
+	Sleep       func(context.Context, time.Duration) error
+	Log         io.Writer
 }
 
 // maxPolls bounds the wait loop however small Poll is (HISS-02).

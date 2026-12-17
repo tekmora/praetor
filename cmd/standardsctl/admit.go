@@ -85,7 +85,7 @@ func runLocalAdmit(ctx, waitCtx context.Context, opts admitOptions, nested bool)
 	}
 	label := opts.label + " on local (named)"
 	waiter := admission.Waiter{Policy: opts.policy, MaxWait: opts.wait, Poll: opts.poll,
-		Read: admission.HostReader("."), Sleep: admission.SleepContext, Log: os.Stderr}
+		StepTimeout: opts.timeout, Read: admission.HostReader("."), Sleep: admission.SleepContext, Log: os.Stderr}
 	var verdict admission.Verdict
 	if nested {
 		verdict, err = waiter.Wait(waitCtx, label)

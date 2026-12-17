@@ -83,10 +83,15 @@ func localBuilderFixture(t *testing.T, limit string) {
 	admitStubTools(t)
 }
 
-// localBuilderArgs bypasses host thresholds in the fixture and bounds both wait and runtime.
-func localBuilderArgs(wait string, argv ...string) []string {
+// localStepArgs builds local admit CLI arguments with an explicit step timeout and poll interval.
+func localStepArgs(wait, poll, timeout string, argv ...string) []string {
 	return append([]string{"--local", "--min-available-gib=0", "--min-swap-free-gib=0", "--max-load=0",
-		"--poll=15ms", "--wait=" + wait, "--timeout=30s", "--"}, argv...)
+		"--poll=" + poll, "--wait=" + wait, "--timeout=" + timeout, "--"}, argv...)
+}
+
+// localBuilderArgs builds arguments for a long step with the fixture's usual poll interval.
+func localBuilderArgs(wait string, argv ...string) []string {
+	return localStepArgs(wait, "15ms", "30m", argv...)
 }
 
 // localBuilderCLI returns the test binary and fixed dispatch arguments for a child admission.
@@ -116,15 +121,15 @@ func (o *localBuilderOutput) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// startLocalBuilder waits for readiness over the child's output and releases its stdin on demand.
-func startLocalBuilder(t *testing.T, match string, argv ...string) func() {
+// startLocalStep launches a child admit process with explicit CLI args, waits until match appears, and returns output and stop.
+func startLocalStep(t *testing.T, deadline time.Duration, args []string, match string) (*localBuilderOutput, func()) {
 	t.Helper()
-	command := localBuilderCLI(t, localBuilderArgs("20s", argv...))
+	command := localBuilderCLI(t, args)
 	reader, writer, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(rootContext(), 40*time.Second)
+	ctx, cancel := context.WithTimeout(rootContext(), deadline)
 	output := &localBuilderOutput{match: match, seen: make(chan struct{})}
 	done := make(chan struct{})
 	var runErr error
@@ -148,6 +153,13 @@ func startLocalBuilder(t *testing.T, match string, argv ...string) func() {
 	case <-ctx.Done():
 		t.Fatalf("waiting for %q: %v", match, ctx.Err())
 	}
+	return output, stop
+}
+
+// startLocalBuilder waits for readiness over the child's output and releases its stdin on demand.
+func startLocalBuilder(t *testing.T, match string, argv ...string) func() {
+	t.Helper()
+	_, stop := startLocalStep(t, 40*time.Second, localBuilderArgs("20s", argv...), match)
 	return stop
 }
 
