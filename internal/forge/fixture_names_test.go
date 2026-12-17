@@ -146,11 +146,46 @@ func TestFixtureNamesReadBesideInOrder(t *testing.T) {
 			t.Fatalf("fixture %d named by %q", i, got)
 		}
 	}
-	if names.searched != fixtures {
-		t.Errorf("%d fixtures searched %d test files, want one each", fixtures, names.searched)
+	if names.searched != fixtures || names.compared != fixtures {
+		t.Errorf("%d fixtures: %d test files searched and %d folders compared, want one each", fixtures, names.searched, names.compared)
 	}
-	if got := names.naming("a/testdata/gen/none.txt"); got != "" || names.searched != fixtures+len(testFiles) {
-		t.Errorf("an unnamed fixture: %q after %d searches, want every test around it once", got, names.searched-fixtures)
+	if got := names.naming("a/testdata/gen/none.txt"); got != "" || names.searched != fixtures+len(testFiles) || names.compared != fixtures+2 {
+		t.Errorf("an unnamed fixture: %q after %d searches and %d comparisons, want every test and folder around it once",
+			got, names.searched-fixtures, names.compared-fixtures)
+	}
+}
+
+// scanPlaces is the plain answer: the smallest test of all places that start with prefix, or none.
+func scanPlaces(places []namedText, prefix string, none int) int {
+	for _, place := range places {
+		if strings.HasPrefix(place.text, prefix) {
+			none = min(none, place.test)
+		}
+	}
+	return none
+}
+
+// TestNamedIndexFirst compares the tree with a plain scan over many overlapping texts. The test numbers of the places are
+// wiped before the questions, so an answer that visits the places is wrong.
+func TestNamedIndexFirst(t *testing.T) {
+	var places []namedText
+	for i := range 300 {
+		places = append(places, namedText{strings.Repeat("a", i%17) + strings.Repeat("b", i%5), (i*7919 + 13) % 1000})
+	}
+	for count := range len(places) {
+		index := newNamedIndex(slices.Clone(places[:count]))
+		want := map[string]int{}
+		for _, prefix := range []string{"", "a", "aaaa", "aaaaaaaaaaaaaaaa", "ab", "b", "bbbb", "c", "aaaaaaaaaaaaaaaaaa"} {
+			want[prefix] = scanPlaces(index.places, prefix, 1000)
+		}
+		for i := range index.places {
+			index.places[i].test = -1
+		}
+		for prefix, test := range want {
+			if got := index.first(prefix, 1000); got != test {
+				t.Fatalf("%d places, prefix %q: test %d, want %d", count, prefix, got, test)
+			}
+		}
 	}
 }
 
@@ -223,7 +258,7 @@ func TestFixtureNamesStayCheapOnDenseInput(t *testing.T) {
 	names := indexFixtureNames([]string{"a_test.go"}, map[string]string{"a_test.go": dense})
 	runtime.ReadMemStats(&after)
 	if grown := after.TotalAlloc - before.TotalAlloc; grown > 64<<20 {
-		t.Errorf("a file of %d bytes with %d suffixes took %d bytes", len(dense), len(names.goldens), grown)
+		t.Errorf("a file of %d bytes with %d suffixes took %d bytes", len(dense), len(names.goldens.places), grown)
 	}
 	if got := names.naming("any/x.golden"); got != "a_test.go" {
 		t.Errorf("dense golden names give %q", got)
@@ -239,7 +274,6 @@ func TestFixtureNamesStayCheapOnDenseInput(t *testing.T) {
 		if got := names.naming(fmt.Sprintf("p%04d/testdata/input.json", i)); got != testFiles[0] {
 			t.Fatalf("fixture %d named by %q", i, got)
 		}
-		names.tails = nil // the first answer is kept: later ones read no place again
 	}
 }
 
@@ -256,8 +290,8 @@ func TestFixtureNamesReadEachTestFileOnce(t *testing.T) {
 		contents[name] = fmt.Sprintf("testdata/f%04d.txt", i)
 	}
 	names := indexFixtureNames(testFiles, contents)
-	if len(names.tails) != len(testFiles) {
-		t.Fatalf("index holds %d places for %d test files", len(names.tails), len(testFiles))
+	if len(names.tails.places) != len(testFiles) {
+		t.Fatalf("index holds %d places for %d test files", len(names.tails.places), len(testFiles))
 	}
 	var all strings.Builder
 	for i := range fixtures {

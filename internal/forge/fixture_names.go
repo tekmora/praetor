@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 )
 
@@ -32,65 +33,69 @@ type namedText struct {
 	test int
 }
 
+// namedIndex holds places in the order of their text, and in mins a tree of the smallest test of every range of them.
+type namedIndex struct {
+	places []namedText
+	mins   []int
+}
+
 // fixtureNames answers which test file names a fixture.
 type fixtureNames struct {
 	testFiles []string
 	contents  map[string]string
-	tails     []namedText
-	goldens   []namedText
-	// folders holds the folders with test files per depth: a test below a marker names a fixture beside it by a path that
-	// holds no marker.
-	folders map[int][]*testFolder
-	// firstTail and firstGolden keep the answer per name, since many packages hold a fixture of the same name.
-	firstTail, firstGolden map[string]int
-	// searched counts the test files searched for a fixture beside them, the only work that still reads their text.
-	searched int
+	tails     namedIndex
+	goldens   namedIndex
+	// folders holds the folders with test files in the order of their first test: a test below a marker names a fixture
+	// beside it by a path that holds no marker.
+	folders []*testFolder
+	// compared and searched count the folders compared with a fixture and the test files searched for it.
+	compared, searched int
 }
 
-// testFolder is one folder and the test files in it, in the order of testFiles.
+// testFolder is one folder, its number of path components and the test files in it, in the order of testFiles.
 type testFolder struct {
 	dir   string
+	depth int
 	tests []int
 }
 
 // indexFixtureNames reads every test file once.
 func indexFixtureNames(testFiles []string, contents map[string]string) *fixtureNames {
-	names := &fixtureNames{testFiles: testFiles, contents: contents, folders: map[int][]*testFolder{},
-		firstTail: map[string]int{}, firstGolden: map[string]int{}}
+	names := &fixtureNames{testFiles: testFiles, contents: contents}
 	byDir := map[string]*testFolder{}
+	var tails, goldens []namedText
 	for i := 0; i < len(testFiles) && i < maxTrackedFiles; i++ {
 		content := contents[testFiles[i]]
 		for _, marker := range fixtureMarkers {
 			for _, at := range occurrences(content, marker) {
-				names.tails = append(names.tails, namedText{content[at:min(len(content), at+maxFixtureNameBytes)], i})
+				tails = append(tails, namedText{content[at:min(len(content), at+maxFixtureNameBytes)], i})
 			}
 		}
-		names.addGoldens(content, i)
+		goldens = appendGoldens(goldens, content, i)
 		dir := filepath.Dir(testFiles[i])
 		if byDir[dir] == nil {
-			byDir[dir] = &testFolder{dir: dir}
-			depth := strings.Count(testFiles[i], "/")
-			names.folders[depth] = append(names.folders[depth], byDir[dir])
+			byDir[dir] = &testFolder{dir: dir, depth: strings.Count(testFiles[i], "/")}
+			names.folders = append(names.folders, byDir[dir])
 		}
 		byDir[dir].tests = append(byDir[dir].tests, i)
 	}
-	sortNamed(names.tails)
-	sortNamed(names.goldens)
+	names.tails, names.goldens = newNamedIndex(tails), newNamedIndex(goldens)
 	return names
 }
 
-// addGoldens keeps the places that end in a golden suffix. They share one reversed copy of the file, so a generated file
-// full of suffixes costs its own size once.
-func (n *fixtureNames) addGoldens(content string, test int) {
+// appendGoldens keeps the places that end in a golden suffix. They share one reversed copy of the file, so a generated
+// file full of suffixes costs its own size once.
+func appendGoldens(goldens []namedText, content string, test int) []namedText {
 	found := occurrences(content, goldenSuffix)
 	if len(found) == 0 {
-		return
+		return goldens
 	}
 	backwards := reversed(content)
 	for _, at := range found {
 		start := len(content) - at - len(goldenSuffix)
-		n.goldens = append(n.goldens, namedText{backwards[start:min(len(backwards), start+maxFixtureNameBytes)], test})
+		goldens = append(goldens, namedText{backwards[start:min(len(backwards), start+maxFixtureNameBytes)], test})
 	}
+	return goldens
 }
 
 // occurrences returns every index of part in text, overlapping ones included.
@@ -107,14 +112,43 @@ func occurrences(text, part string) []int {
 	return found
 }
 
-// sortNamed orders places by text, then by test file.
-func sortNamed(places []namedText) {
+// newNamedIndex orders places by text, then by test file, and builds the minimum tree over them.
+func newNamedIndex(places []namedText) namedIndex {
 	slices.SortFunc(places, func(a, b namedText) int {
 		if order := strings.Compare(a.text, b.text); order != 0 {
 			return order
 		}
 		return a.test - b.test
 	})
+	count := len(places)
+	mins := make([]int, 2*count)
+	for i := range places {
+		mins[count+i] = places[i].test
+	}
+	for i := count - 1; i > 0; i-- {
+		mins[i] = min(mins[2*i], mins[2*i+1])
+	}
+	return namedIndex{places, mins}
+}
+
+// first returns the smallest test of the places that start with prefix, or none. Those places stand side by side, and the
+// tree answers their range in as many steps as the index has doublings.
+func (x namedIndex) first(prefix string, none int) int {
+	count := len(x.places)
+	start := sort.Search(count, func(i int) bool { return x.places[i].text >= prefix })
+	size := sort.Search(count-start, func(i int) bool { return !strings.HasPrefix(x.places[start+i].text, prefix) })
+	first := none
+	for low, high := count+start, count+start+size; low < high; low, high = low/2, high/2 {
+		if low%2 == 1 {
+			first = min(first, x.mins[low])
+			low++
+		}
+		if high%2 == 1 {
+			high--
+			first = min(first, x.mins[high])
+		}
+	}
+	return first
 }
 
 // reversed returns text with its bytes in reverse order, so a common end becomes a common start.
@@ -132,10 +166,10 @@ func (n *fixtureNames) naming(fixture string) string {
 	first := len(n.testFiles)
 	subpath := fixtureSubpath(fixture)
 	if subpath != "" {
-		first = min(first, firstWithPrefix(n.tails, subpath, n.firstTail, len(n.testFiles)))
+		first = n.tails.first(subpath, first)
 	}
 	if strings.HasSuffix(fixture, goldenSuffix) {
-		first = min(first, firstWithPrefix(n.goldens, reversed(path.Base(fixture)), n.firstGolden, len(n.testFiles)))
+		first = n.goldens.first(reversed(path.Base(fixture)), first)
 	}
 	first = n.firstBeside(fixture, subpath, first)
 	if first == len(n.testFiles) {
@@ -150,68 +184,65 @@ type besideFolder struct {
 	tests []int
 }
 
-// firstBeside looks for the path of fixture from the folder of a test. It reads the tests of all folders around fixture in
-// the order of the full search and ends at the first answer, so it never reads more of them than that search did.
+// firstBeside looks for the path of fixture from the folder of a test. It goes through the tests in the order of the full
+// search and ends at the first answer: a folder is compared when its first test is due, a test file is searched when its
+// folder holds the fixture. So it never does more than that search did.
 func (n *fixtureNames) firstBeside(fixture, subpath string, first int) int {
-	around := n.foldersAround(fixture, subpath, first)
-	for range n.testFiles {
-		next := -1
-		for i := range around {
-			if len(around[i].tests) > 0 && (next < 0 || around[i].tests[0] < around[next].tests[0]) {
-				next = i
-			}
-		}
-		if next < 0 || around[next].tests[0] >= first {
-			return first
-		}
-		test := around[next].tests[0]
-		around[next].tests = around[next].tests[1:]
-		n.searched++
-		if strings.Contains(n.contents[n.testFiles[test]], around[next].rel) {
-			return test
-		}
+	shallow, deep := besideDepths(fixture, subpath)
+	if shallow > deep {
+		return first
 	}
-	return first
-}
-
-// foldersAround returns the folders that hold fixture and a test before first. The path from there is an end of fixture.
-// One that is at least as long as subpath ends in subpath, so the marker index has found it; only folders deep enough for
-// a shorter one are left. Whether a folder holds the fixture is decided by relativeName alone, for Windows too.
-func (n *fixtureNames) foldersAround(fixture, subpath string, first int) []besideFolder {
 	var around []besideFolder
-	rest := fixture
-	for depth := 1; depth <= strings.Count(fixture, "/"); depth++ {
-		_, rest, _ = strings.Cut(rest, "/")
-		if len(rest) >= len(subpath) {
-			continue
-		}
-		for _, folder := range n.folders[depth] {
-			if folder.tests[0] >= first {
-				break // folders come in the order of their first test: none of the rest holds an earlier one
+	unseen := n.folders
+	for range len(n.folders) + len(n.testFiles) {
+		next, due := earliest(around, first)
+		if len(unseen) > 0 && unseen[0].tests[0] < due {
+			folder := unseen[0]
+			unseen = unseen[1:]
+			if folder.depth < shallow || folder.depth > deep {
+				continue
 			}
+			n.compared++
 			if rel, ok := relativeName(folder.dir, fixture); ok {
 				around = append(around, besideFolder{rel, folder.tests})
 			}
+			continue
+		}
+		if due == first {
+			return first
+		}
+		around[next].tests = around[next].tests[1:]
+		n.searched++
+		if strings.Contains(n.contents[n.testFiles[due]], around[next].rel) {
+			return due
 		}
 	}
-	return around
+	return first
 }
 
-// firstWithPrefix returns the smallest test index of the places that start with prefix, or none. Each prefix is looked up
-// once.
-func firstWithPrefix(places []namedText, prefix string, known map[string]int, none int) int {
-	if first, ok := known[prefix]; ok {
-		return first
+// earliest returns the folder with the smallest test not read yet and that test, or limit when no test is below it.
+func earliest(around []besideFolder, limit int) (int, int) {
+	next, due := -1, limit
+	for i := range around {
+		if len(around[i].tests) > 0 && around[i].tests[0] < due {
+			next, due = i, around[i].tests[0]
+		}
 	}
-	first := none
-	start, _ := slices.BinarySearchFunc(places, prefix, func(place namedText, want string) int {
-		return strings.Compare(place.text, want)
-	})
-	for i := start; i < len(places) && strings.HasPrefix(places[i].text, prefix); i++ {
-		first = min(first, places[i].test)
+	return next, due
+}
+
+// besideDepths returns the depths of the folders that can name fixture by a path the marker index does not know. Such a
+// path is an end of fixture. One that is at least as long as subpath ends in subpath, so the marker index has found it.
+func besideDepths(fixture, subpath string) (shallow, deep int) {
+	deep = strings.Count(fixture, "/")
+	rest := fixture
+	for shallow = 1; shallow <= deep; shallow++ {
+		_, rest, _ = strings.Cut(rest, "/")
+		if len(rest) < len(subpath) {
+			break
+		}
 	}
-	known[prefix] = first
-	return first
+	return shallow, deep
 }
 
 // findTestNamingPath searches every test file for fixture: the definition the index is tested against, and the way for a
