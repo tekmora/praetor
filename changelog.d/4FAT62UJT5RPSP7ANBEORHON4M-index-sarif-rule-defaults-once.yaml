@@ -1,0 +1,2 @@
+type: changed
+title: Index SARIF rule defaults once per run and keep stable severity ordering for the three diagnostic excerpts.
