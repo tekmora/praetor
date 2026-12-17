@@ -458,8 +458,9 @@ def _validate_config(value, pairs):
 def _accepted_policy_name(value, field):
     """Whether Git accepts the remote or base name of the policy.
 
-    A disabled policy uses neither name. There a check that cannot answer refuses nothing, so
-    Stop still checks the linked worktrees; a name Git refuses stays refused.
+    A disabled policy publishes nothing. Stop still reads both names for its linked worktrees, as
+    one full ref that has to exist, and an unknown ref proves no landing. A check that cannot
+    answer therefore stops nothing there; a name Git refuses stays refused.
     """
     try:
         return _valid_ref_name(value[field], remote=field == "remote")
@@ -1411,9 +1412,9 @@ def _remote_refs(root, cfg, branch):
     for line in lines:
         raw_oid, tab, name = line.partition(b"\t")
         oid = _git_oid("ls-remote", raw_oid + b"\n")
-        if tab and name.endswith(tuple(b"/" + ref for ref in expected)):
-            continue  # ls-remote matches the tail of a ref name, too.
         if not tab or name not in expected:
+            if tab and name.endswith(tuple(b"/" + ref for ref in expected)):
+                continue  # ls-remote matches the tail of a ref name, too.
             raise CheckpointError("git ls-remote branch/base response is malformed")
         ref = expected[name]
         if ref in refs:
