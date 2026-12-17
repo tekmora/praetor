@@ -1,0 +1,3 @@
+type: fixed
+title: The Astro figures integration no longer tests a promise for being there, so CodeQL reports no js/missing-await on the adopted tools/figures/astro.mjs
+issue: '#1845'

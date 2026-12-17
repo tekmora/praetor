@@ -8,7 +8,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { readFileSync, readdirSync, unlinkSync } from 'node:fs';
+import { readFileSync, readdirSync, rmSync, unlinkSync } from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import { join } from 'node:path';
@@ -754,6 +754,36 @@ test('an adopted integration with a released player.lock.json injects the loader
     }),
     /SHA-256 mismatch/,
   );
+}));
+
+// resolveLockedPlayer is async, so the hook hands Astro a promise for every lock, and only a resolved player
+// decides about the loader (js/missing-await on a test of the promise itself, engine-astro-missing-await-941-20261121).
+test('an adopted integration returns a promise for every player.lock.json and injects the loader only when the player is ready', () => withTempDir(async (dir) => {
+  const archive = buildTarGz(['loader.js', 'player.js', 'THIRD-PARTY-LICENSES.txt'].map((name) => ({ name, body: `${name}\n` })));
+  const locked = { asset: 'figures-player.tar.gz', sha256: sha256(archive), release: 'v1.4.0' };
+  const lockPath = join(dir, 'tools/figures/player.lock.json');
+  const cases = [
+    { name: 'released', lock: locked, download: async () => archive, scripts: 1, logged: 0 },
+    { name: 'missing', lock: undefined, download: () => assert.fail('no download expected'), scripts: 0, logged: 1 },
+    { name: 'unreleased', lock: { ...locked, release: '' }, download: () => assert.fail('no download expected'), scripts: 0, logged: 1 },
+    { name: 'offline', lock: locked, download: async () => { throw new Error('offline'); }, scripts: 0, logged: 1 },
+  ];
+  const adoptedFigures = await adoptedFiguresModule(dir);
+  for (const { name, lock, download, scripts, logged } of cases) {
+    rmSync(lockPath, { force: true });
+    if (lock) write(lockPath, JSON.stringify(lock));
+    const injected = [];
+    const lines = [];
+    const returned = adoptedFigures({ root: dir, download }).hooks['astro:config:setup']({
+      config: { base: '/docs/' }, updateConfig: () => {}, injectScript: (...args) => injected.push(args),
+      logger: { info: (line) => lines.push(line), warn: (line) => lines.push(line) },
+    });
+    assert.ok(returned instanceof Promise, `${name}: the hook returns a promise`);
+    assert.deepEqual(injected, [], `${name}: nothing is injected before the player is ready`);
+    assert.equal(await returned, undefined, name);
+    assert.deepEqual(injected, scripts ? [['head-inline', loaderScript('/docs/')]] : [], name);
+    assert.equal(lines.length, logged, `${name}: ${lines.join(' | ')}`);
+  }
 }));
 
 test('an adopted integration refuses an oversized player.lock.json naming the archive limit', () => withTempDir(async (dir) => {
