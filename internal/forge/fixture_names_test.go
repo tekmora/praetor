@@ -40,6 +40,8 @@ func TestFixtureNamesMatchTheFullSearch(t *testing.T) {
 		"w/TestData/case_test.go":   `open("cased.txt")`,
 		"w/testdata/ς/fold_test.go": `open("sigma.txt")`,
 		"w/testdata/İ/dot_test.go":  `open("dotted.txt")`,
+		"v/bytes_test.go":           "open(\"\xff.golden\") testdata/\xfe\xff.txt",
+		"v/bound_test.go":           boundName(-1) + " " + boundName(0) + " " + boundName(1),
 	}
 	testFiles := make([]string, 0, len(contents))
 	for name := range contents {
@@ -54,7 +56,8 @@ func TestFixtureNamesMatchTheFullSearch(t *testing.T) {
 		"b/testdata/testdata/testdata/x", "testdata/none.txt", "b/testdata/ONE.yml", "y/testdata/..sample", "y/testdata/..deep/x.txt",
 		"y/testdata/shared.txt", "y/testdata/sub/shared.txt", "a.golden", "x/a.golden", "y/testdata/a.golden",
 		"w/testdata/cased.txt", "W/testdata/cased.txt", "w/testdata/σ/sigma.txt", "w/testdata/ς/sigma.txt", "w/testdata/i/dotted.txt",
-		"w/testdata/İ/dotted.txt",
+		"w/testdata/İ/dotted.txt", "v/\xff.golden", "v/\xfe.golden", "v/testdata/\xfe\xff.txt", "v/testdata/\xff\xfe.txt",
+		"v/" + boundName(-1), "v/" + boundName(0), "v/" + boundName(1), "v/" + boundName(2),
 	}
 	names := indexFixtureNames(testFiles, contents)
 	named := 0
@@ -69,6 +72,53 @@ func TestFixtureNamesMatchTheFullSearch(t *testing.T) {
 	}
 	if named < 14 || named == len(fixtures) {
 		t.Fatalf("%d of %d fixtures are named: the table must hold both answers", named, len(fixtures))
+	}
+}
+
+// boundName returns a name below testdata whose path in folder v is longer than the index's bound by over bytes.
+func boundName(over int) string {
+	const marker = "testdata/"
+	return marker + strings.Repeat("y", maxFixtureNameBytes+over-len("v/"+marker))
+}
+
+// TestRelativeName pins what counts as beside a test. A folder that is the fixture itself cannot exist in a checkout; the
+// full search used to accept it for any text with a dot.
+func TestRelativeName(t *testing.T) {
+	for _, c := range []struct {
+		dir, fixture, want string
+		ok                 bool
+	}{
+		{"a/testdata", "a/testdata/x.txt", "x.txt", true},
+		{".", "testdata/x.txt", "testdata/x.txt", true},
+		{"a/testdata/x.txt", "a/testdata/x.txt", "", false},
+		{"a/b", "a/testdata/x.txt", "", false},
+		{"a/testdata", "a/testdata/..x.txt", "", false},
+	} {
+		if got, ok := relativeName(filepath.FromSlash(c.dir), c.fixture); got != c.want || ok != c.ok {
+			t.Errorf("relativeName(%q, %q) = %q, %v, want %q, %v", c.dir, c.fixture, got, ok, c.want, c.ok)
+		}
+	}
+}
+
+// TestFixtureNamesStopAtTheFirstTest plants many folders as deep as the fixtures behind a first test that names them all:
+// no folder can hold an earlier test, so none is compared.
+func TestFixtureNamesStopAtTheFirstTest(t *testing.T) {
+	const folders, fixtures = 1000, 200
+	testFiles := []string{"a_test.go"}
+	contents := map[string]string{"a_test.go": `open("testdata/input.json")`}
+	for i := range folders {
+		testFiles = append(testFiles, fmt.Sprintf("p%04d/sub/a_test.go", i))
+	}
+	names := indexFixtureNames(testFiles, contents)
+	allocated := testing.AllocsPerRun(1, func() {
+		for i := range fixtures {
+			if got := names.naming(fmt.Sprintf("p%04d/testdata/input.json", i)); got != testFiles[0] {
+				t.Fatalf("fixture %d named by %q", i, got)
+			}
+		}
+	})
+	if allocated > fixtures*10 {
+		t.Errorf("%d fixtures took %.0f allocations: folders behind the answer were compared", fixtures, allocated)
 	}
 }
 

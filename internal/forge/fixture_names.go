@@ -153,6 +153,9 @@ func (n *fixtureNames) firstBeside(fixture, subpath string, first int) int {
 			continue
 		}
 		for _, folder := range n.folders[depth] {
+			if folder.tests[0] >= first {
+				break // folders come in the order of their first test: none of the rest holds an earlier one
+			}
 			if rel, ok := relativeName(folder.dir, fixture); ok {
 				first = n.firstNaming(folder.tests, rel, first)
 			}
@@ -216,10 +219,10 @@ func testNamesPath(content, testPath, fixture, subpath string) bool {
 }
 
 // relativeName returns the path of fixture from dir with forward slashes, and whether dir holds fixture. A path that starts
-// with two dots counts as outside.
+// with two dots counts as outside, and so does the folder itself: its path is a single dot, which any text holds.
 func relativeName(dir, fixture string) (string, bool) {
 	rel, err := filepath.Rel(dir, fixture)
-	if err != nil || strings.HasPrefix(rel, "..") {
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
 		return "", false
 	}
 	return filepath.ToSlash(rel), true
