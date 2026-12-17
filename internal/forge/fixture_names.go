@@ -43,6 +43,8 @@ type fixtureNames struct {
 	folders map[int][]*testFolder
 	// firstTail and firstGolden keep the answer per name, since many packages hold a fixture of the same name.
 	firstTail, firstGolden map[string]int
+	// searched counts the test files searched for a fixture beside them, the only work that still reads their text.
+	searched int
 }
 
 // testFolder is one folder and the test files in it, in the order of testFiles.
@@ -142,10 +144,41 @@ func (n *fixtureNames) naming(fixture string) string {
 	return n.testFiles[first]
 }
 
-// firstBeside looks for the path of fixture from the folder of a test. Such a path is an end of fixture. One that is at
-// least as long as subpath ends in subpath, so the marker index has found it; only folders deep enough for a shorter one
-// are left. Whether a folder holds the fixture is decided by relativeName alone, for Windows too.
+// besideFolder is a folder that holds the fixture, the fixture's path from there and the tests not read yet.
+type besideFolder struct {
+	rel   string
+	tests []int
+}
+
+// firstBeside looks for the path of fixture from the folder of a test. It reads the tests of all folders around fixture in
+// the order of the full search and ends at the first answer, so it never reads more of them than that search did.
 func (n *fixtureNames) firstBeside(fixture, subpath string, first int) int {
+	around := n.foldersAround(fixture, subpath, first)
+	for range n.testFiles {
+		next := -1
+		for i := range around {
+			if len(around[i].tests) > 0 && (next < 0 || around[i].tests[0] < around[next].tests[0]) {
+				next = i
+			}
+		}
+		if next < 0 || around[next].tests[0] >= first {
+			return first
+		}
+		test := around[next].tests[0]
+		around[next].tests = around[next].tests[1:]
+		n.searched++
+		if strings.Contains(n.contents[n.testFiles[test]], around[next].rel) {
+			return test
+		}
+	}
+	return first
+}
+
+// foldersAround returns the folders that hold fixture and a test before first. The path from there is an end of fixture.
+// One that is at least as long as subpath ends in subpath, so the marker index has found it; only folders deep enough for
+// a shorter one are left. Whether a folder holds the fixture is decided by relativeName alone, for Windows too.
+func (n *fixtureNames) foldersAround(fixture, subpath string, first int) []besideFolder {
+	var around []besideFolder
 	rest := fixture
 	for depth := 1; depth <= strings.Count(fixture, "/"); depth++ {
 		_, rest, _ = strings.Cut(rest, "/")
@@ -157,24 +190,11 @@ func (n *fixtureNames) firstBeside(fixture, subpath string, first int) int {
 				break // folders come in the order of their first test: none of the rest holds an earlier one
 			}
 			if rel, ok := relativeName(folder.dir, fixture); ok {
-				first = n.firstNaming(folder.tests, rel, first)
+				around = append(around, besideFolder{rel, folder.tests})
 			}
 		}
 	}
-	return first
-}
-
-// firstNaming returns the first of tests whose file holds name, or first when no earlier one does.
-func (n *fixtureNames) firstNaming(tests []int, name string, first int) int {
-	for _, test := range tests {
-		if test >= first {
-			break
-		}
-		if strings.Contains(n.contents[n.testFiles[test]], name) {
-			return test
-		}
-	}
-	return first
+	return around
 }
 
 // firstWithPrefix returns the smallest test index of the places that start with prefix, or none. Each prefix is looked up

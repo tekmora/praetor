@@ -42,6 +42,7 @@ func TestFixtureNamesMatchTheFullSearch(t *testing.T) {
 		"w/testdata/İ/dot_test.go":  `open("dotted.txt")`,
 		"v/bytes_test.go":           "open(\"\xff.golden\") testdata/\xfe\xff.txt",
 		"v/bound_test.go":           boundName(-1) + " " + boundName(0) + " " + boundName(1),
+		"v/root_test.go":            rootName("a"),
 	}
 	testFiles := make([]string, 0, len(contents))
 	for name := range contents {
@@ -58,6 +59,7 @@ func TestFixtureNamesMatchTheFullSearch(t *testing.T) {
 		"w/testdata/cased.txt", "W/testdata/cased.txt", "w/testdata/σ/sigma.txt", "w/testdata/ς/sigma.txt", "w/testdata/i/dotted.txt",
 		"w/testdata/İ/dotted.txt", "v/\xff.golden", "v/\xfe.golden", "v/testdata/\xfe\xff.txt", "v/testdata/\xff\xfe.txt",
 		"v/" + boundName(-1), "v/" + boundName(0), "v/" + boundName(1), "v/" + boundName(2),
+		rootName("a"), rootName("b"),
 	}
 	names := indexFixtureNames(testFiles, contents)
 	named := 0
@@ -79,6 +81,12 @@ func TestFixtureNamesMatchTheFullSearch(t *testing.T) {
 func boundName(over int) string {
 	const marker = "testdata/"
 	return marker + strings.Repeat("y", maxFixtureNameBytes+over-len("v/"+marker))
+}
+
+// rootName returns a fixture at the root whose whole path is as long as the index's bound and ends in last.
+func rootName(last string) string {
+	const marker = "testdata/"
+	return marker + strings.Repeat("z", maxFixtureNameBytes-len(marker)-len(last)) + last
 }
 
 // TestRelativeName pins what counts as beside a test. A folder that is the fixture itself cannot exist in a checkout; the
@@ -119,6 +127,30 @@ func TestFixtureNamesStopAtTheFirstTest(t *testing.T) {
 	})
 	if allocated > fixtures*10 {
 		t.Errorf("%d fixtures took %.0f allocations: folders behind the answer were compared", fixtures, allocated)
+	}
+}
+
+// TestFixtureNamesReadBesideInOrder plants a first test two folders deep that names every fixture, and many later ones one
+// folder up that name nothing. The full search ends at the first test, so the index must search no other.
+func TestFixtureNamesReadBesideInOrder(t *testing.T) {
+	const fixtures = 200
+	testFiles := []string{"a/testdata/gen/a_test.go"}
+	var first strings.Builder
+	for i := range fixtures {
+		fmt.Fprintf(&first, "f%03d.txt ", i)
+		testFiles = append(testFiles, fmt.Sprintf("a/testdata/z%04d_test.go", i))
+	}
+	names := indexFixtureNames(testFiles, map[string]string{testFiles[0]: first.String()})
+	for i := range fixtures {
+		if got := names.naming(fmt.Sprintf("a/testdata/gen/f%03d.txt", i)); got != testFiles[0] {
+			t.Fatalf("fixture %d named by %q", i, got)
+		}
+	}
+	if names.searched != fixtures {
+		t.Errorf("%d fixtures searched %d test files, want one each", fixtures, names.searched)
+	}
+	if got := names.naming("a/testdata/gen/none.txt"); got != "" || names.searched != fixtures+len(testFiles) {
+		t.Errorf("an unnamed fixture: %q after %d searches, want every test around it once", got, names.searched-fixtures)
 	}
 }
 
