@@ -42,7 +42,7 @@ def git(root, *args, check=True):
     result = subprocess.run(["git", *args], cwd=root, env=env,
                             capture_output=True, timeout=20, check=False)
     if check and result.returncode:
-        raise AssertionError(result.stderr.decode())
+        raise AssertionError(result.stderr.decode(errors="backslashreplace"))
     return result
 
 
@@ -1315,8 +1315,15 @@ class CheckpointTests(unittest.TestCase):
     def test_current_branch_preserves_non_utf8_bytes(self):
         """A branch name that is no UTF-8 is read back unchanged."""
         name = os.fsdecode(b"checkpoint/release-\xff")
-        git(self.root, "switch", "-q", "-c", name)
+        # macOS refuses a file of that name, so only HEAD holds it, as on an unborn branch.
+        git(self.root, "symbolic-ref", "HEAD", f"refs/heads/{name}")
         self.assertEqual(checkpoint._branch(self.root), name)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX byte arguments")
+    def test_failed_fixture_command_shows_non_utf8_text(self):
+        """A fixture command that fails on such a name reports Git's message, not a decoding error."""
+        with self.assertRaisesRegex(AssertionError, r"missing-(\\xff|\\377)"):
+            git(self.root, "switch", "-q", os.fsdecode(b"missing-\xff"))
 
     def test_current_branch_ignores_ambiguous_short_name(self):
         """A tag of the same name does not change the current branch."""
