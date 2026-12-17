@@ -61,7 +61,7 @@ var priorCheckpointDigests = map[string]map[string]string{
 		"2c08cd616a4a2d53bcbdc2a4e3bb8a4fc235a718dd0913c53d95f9943b53eb6c": "stop checkpoint finds recent unnamed worktrees",
 		"d3b85026905c9006b1ddd063550d673db0fd0e46639a499943f8934b79b89192": "checkpoint evaluator passes ruff PLR rules",
 		"80a0a2da3dc2222e12b5c70ab7bc442fae586f1d06d5bdcb0516df3c20a144ca": "stop checkpoint counts session-owned worktrees and ignores gate scratch",
-		"f2c8c8fb7186237c55315204c53a98b04279b5c72738cda7d72ee9bb687041b4": "checkpoint remote and base names judged by git check-ref-format",
+		"5ed75c4b0a89d44a44861986f11c602350c39ef1f7f51ee0634deef0a675de51": "checkpoint remote and base names judged by git check-ref-format",
 	},
 	checkpointCommon: {
 		"850d83674f95e0b6ddcb66ed4acfa0b390734ded4969e5cb382b2193c9237092": "checkpoint name checks retain bounded Git diagnostics",
@@ -98,7 +98,8 @@ var priorCheckpointDigests = map[string]map[string]string{
 // earlier Praetor text of it is refreshed (installCheckpointSources). With vendored set, the
 // repository's lefthook.yml extends the canonical policy, whose scripts are vendored from one
 // reviewed Praetor commit with it: existing scripts stay as they are, never refreshed, so
-// policy and scripts never mix versions (BUG-858), and only missing ones are installed.
+// policy and scripts never mix versions (BUG-858), and only missing ones are installed, the
+// evaluator not beside an older helper (vendoredHelperFits).
 func reconcileCheckpointBundle(ctx context.Context, s *adoptSession, vendored bool) (bool, error) {
 	if s.opts.LockSourceRoot == "" {
 		return false, errors.New("no explicit verified checkpoint source root")
@@ -130,7 +131,8 @@ func reconcileCheckpointBundle(ctx context.Context, s *adoptSession, vendored bo
 // installCheckpointSources installs every evaluator file. Without vendored the bundle is one
 // unit: a file adoption keeps (keptCheckpointSource) is found before any file is written,
 // reported, and leaves the lifecycle unavailable, so no file of the bundle is installed or
-// refreshed beside one that stays. With vendored set, each file goes on its own.
+// refreshed beside one that stays. With vendored set, each file goes on its own unless the
+// kept helper is too old for the evaluator (vendoredHelperFits).
 func installCheckpointSources(ctx context.Context, s *adoptSession, sources []checkpointSource, vendored bool) error {
 	if !vendored {
 		kept, err := keptCheckpointSource(ctx, s, sources)
@@ -140,6 +142,8 @@ func installCheckpointSources(ctx context.Context, s *adoptSession, sources []ch
 		if kept >= 0 {
 			return installCheckpointSource(ctx, s, sources[kept], false)
 		}
+	} else if err := vendoredHelperFits(ctx, s, sources); err != nil {
+		return err
 	}
 	for i := 0; i < len(sources) && i < maxCheckpointSources; i++ {
 		if err := installCheckpointSource(ctx, s, sources[i], vendored); err != nil {
@@ -147,6 +151,38 @@ func installCheckpointSources(ctx context.Context, s *adoptSession, sources []ch
 		}
 	}
 	return nil
+}
+
+// vendoredHelperFits refuses to install checkpoint.py beside an older vendored common.py. The
+// evaluator calls functions of its helper, so it would fail at its first run, and another
+// adoption would keep the older helper again: the owner brings both from one Praetor commit. An
+// older evaluator beside a new helper runs, since the helper keeps what it already offered.
+func vendoredHelperFits(ctx context.Context, s *adoptSession, sources []checkpointSource) error {
+	script, err := repoFile(s.repoPath, checkpointScript)
+	if err != nil {
+		return err
+	}
+	if _, exists, readErr := contextopt.ObserveSnapshot(ctx, script); exists || readErr != nil {
+		return ctx.Err()
+	}
+	helper, err := repoFile(s.repoPath, checkpointCommon)
+	if err != nil {
+		return err
+	}
+	actual, exists, readErr := contextopt.ObserveSnapshot(ctx, helper)
+	if ctxErr := ctx.Err(); ctxErr != nil || (!exists && readErr == nil) {
+		return ctxErr
+	}
+	for i := 0; i < len(sources) && i < maxCheckpointSources; i++ {
+		if sources[i].path != checkpointCommon {
+			continue
+		}
+		if current, err := util.CanonicalTextEquivalent(actual, sources[i].data); readErr == nil && err == nil && current {
+			return nil
+		}
+	}
+	return fmt.Errorf("%s is missing, and the kept %s is not the text it runs with: "+
+		"restore both from the Praetor commit the vendored policy names, then adopt again", checkpointScript, checkpointCommon)
 }
 
 // keptConfigOwnsCheckpoint reports whether the checkpoint bundle beside a kept lefthook.yml

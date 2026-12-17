@@ -933,7 +933,10 @@ Beside a `lefthook.yml` that extends the canonical policy, the interceptor and t
 scripts belong to that vendored bundle and are never refreshed
 (`TestReconcileEvasionHook_Boundary_VendoredPriorKeptAndUnreadableUnverified`,
 `TestReconcileCheckpointBundle_Boundary_VendoredPriorScriptKept`,
-`TestAdopt_Boundary_CanonicalLefthookKeepsEarlierCheckpoint`). Beside any other kept
+`TestAdopt_Boundary_CanonicalLefthookKeepsEarlierCheckpoint`). A missing script is installed,
+except `checkpoint.py` beside an older `common.py`: it would call functions the helper lacks, so
+adoption installs nothing and names both files. Restore both from the Praetor commit the vendored
+policy names (`TestVendoredHelper_OlderOneStopsANewEvaluator`). Beside any other kept
 `lefthook.yml`, the checkpoint row above applies, except that an edited copy leaves every bundle
 file as it is without failing the lifecycle, since the kept file may run its own scripts. The
 audit then names the edited file in its warning instead of a plain adopt run, which would not

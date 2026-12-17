@@ -367,6 +367,24 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(report["publication_status"], "error")
         self.assertTrue(report["error"].endswith("git check-ref-format exited 128: fatal: failure"))
 
+    def test_disabled_policy_survives_a_name_check_without_answer(self):
+        """A disabled policy uses neither name, so only a name Git refuses stops it."""
+        failed = subprocess.CompletedProcess([], 128, b"", b"fatal: failure\n")
+        refused = subprocess.CompletedProcess([], 1, b"", b"")
+        for enabled, answer, stops in (
+            (False, failed, False),
+            (True, failed, True),
+            (False, refused, True),
+            (True, refused, True),
+        ):
+            with (
+                self.subTest(enabled=enabled, status=answer.returncode),
+                mock.patch.object(checkpoint, "_git", return_value=answer),
+            ):
+                expected = self.assertRaises(checkpoint.CheckpointError) if stops else contextlib.nullcontext()
+                with expected:
+                    checkpoint._validate_thresholds_and_refs(dict(CONFIG, enabled=enabled))
+
     def add_linked_worktree(self, branch="checkpoint/orphan"):
         suffix = "-linked-worktree" if branch == "checkpoint/orphan" else f"-linked-worktree-{branch.replace('/', '-')}"
         path = self.root.parent / (self.root.name + suffix)

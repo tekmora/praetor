@@ -125,3 +125,52 @@ func TestAdopt_Boundary_Python3ByNameRenderingMigratesToTheLauncher(t *testing.T
 		t.Errorf("want a reconcile and no replace: %+v", rep.ActionDetails)
 	}
 }
+
+// Negative: beside an older vendored common.py a missing checkpoint.py is not installed, nor is
+// any other file, and the error names both files and the remedy. Positive: beside the verified
+// helper it is installed. Boundary: an older evaluator still gets the missing helper, and a
+// complete older pair stays as it is.
+func TestVendoredHelper_OlderOneStopsANewEvaluator(t *testing.T) {
+	const older = "# older text\n"
+	place := func(s *adoptSession, name, text string) {
+		mustWrite(t, filepath.Join(s.repoPath, filepath.FromSlash(name)), text)
+	}
+	installed := func(s *adoptSession, name string) bool {
+		return fileExists(filepath.Join(s.repoPath, filepath.FromSlash(name)))
+	}
+	broken := checkpointSession(t, checkpointSourceFixture(t, true))
+	place(broken, checkpointCommon, checkpointFixtureTexts[checkpointCommon]+older)
+	ready, err := reconcileCheckpointBundle(t.Context(), broken, true)
+	if err == nil || ready || !strings.Contains(err.Error(), checkpointScript+" is missing") ||
+		!strings.Contains(err.Error(), "the kept "+checkpointCommon) || !strings.Contains(err.Error(), "restore both") {
+		t.Fatalf("ready=%v err=%v, want both files and the remedy named", ready, err)
+	}
+	for _, name := range []string{checkpointScript, checkpointLauncher, checkpointPolicy} {
+		if installed(broken, name) {
+			t.Errorf("%s was installed beside an older helper", name)
+		}
+	}
+	for _, kept := range []map[string]string{
+		{checkpointCommon: checkpointFixtureTexts[checkpointCommon]},
+		{checkpointScript: checkpointFixtureTexts[checkpointScript] + older},
+		{checkpointScript: checkpointFixtureTexts[checkpointScript] + older, checkpointCommon: checkpointFixtureTexts[checkpointCommon] + older},
+	} {
+		fits := checkpointSession(t, checkpointSourceFixture(t, true))
+		for name, text := range kept {
+			place(fits, name, text)
+		}
+		if ready, err := reconcileCheckpointBundle(t.Context(), fits, true); err != nil || !ready {
+			t.Fatalf("%d kept files: ready=%v err=%v", len(kept), ready, err)
+		}
+		for name, text := range kept {
+			if got := mustRead(t, filepath.Join(fits.repoPath, filepath.FromSlash(name))); got != text {
+				t.Errorf("the vendored %s was replaced", name)
+			}
+		}
+		for _, name := range checkpointBundle {
+			if !installed(fits, name) {
+				t.Errorf("%s was not installed", name)
+			}
+		}
+	}
+}
