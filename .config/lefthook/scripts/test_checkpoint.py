@@ -1086,6 +1086,18 @@ class CheckpointTests(unittest.TestCase):
         self.assertIn("protected", result["error"])
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX byte arguments")
+    def test_protected_base_matches_in_either_json_spelling(self):
+        """The surrogate-escaped bytes of a name are the name: both spellings protect the same branch."""
+        name = "checkpoint/\u00e9"
+        git(self.root, "switch", "-q", "-c", name)
+        for base in (name, "checkpoint/\udcc3\udca9"):
+            with self.subTest(base=ascii(base)):
+                self.write_config(dict(CONFIG, base=base))
+                result = checkpoint.inspect_checkpoint(self.root, "tool")
+                self.assertEqual(result["branch"], name)
+                self.assertIn("protected", result["error"])
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX byte arguments")
     def test_current_branch_preserves_non_utf8_bytes(self):
         name = os.fsdecode(b"checkpoint/release-\xff")
         git(self.root, "switch", "-q", "-c", name)
