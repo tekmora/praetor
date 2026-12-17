@@ -246,18 +246,20 @@ class RefNameTests(unittest.TestCase):
 
 
 class CheckpointAdapterTests(unittest.TestCase):
-    def stop_answers(self, report):
-        """Yield each client's stop payload with the adapter's answer to this report."""
-        for payload in (
-            {"hook_event_name": "Stop"},
-            {"hook_event_name": "AfterAgent", "stop_hook_active": True},
+    STOP_PAYLOADS = (
+        {"hook_event_name": "Stop"},
+        {"hook_event_name": "AfterAgent", "stop_hook_active": True},
+    )
+
+    def stop_answer(self, payload, report):
+        """The adapter's answer to one client's stop payload and this checkpoint report."""
+        with mock.patch.object(ADAPTER, "verify_state"), mock.patch.object(
+            ADAPTER, "checkpoint", return_value=report
         ):
-            with mock.patch.object(ADAPTER, "verify_state"), mock.patch.object(
-                ADAPTER, "checkpoint", return_value=report
-            ):
-                yield payload, ADAPTER.respond(payload)
+            return ADAPTER.respond(payload)
 
     def test_deferred_report_is_feedback_without_a_block(self):
+        """A deferred checkpoint is told to the client and blocks nothing."""
         report = {
             "enabled": True,
             "due": False,
@@ -266,8 +268,9 @@ class CheckpointAdapterTests(unittest.TestCase):
             "deferral": "detached job lane-1: no push transport, no forge token; "
             "the launching session commits",
         }
-        for payload, result in self.stop_answers(report):
+        for payload in self.STOP_PAYLOADS:
             with self.subTest(payload=payload):
+                result = self.stop_answer(payload, report)
                 self.assertEqual(
                     result,
                     {"systemMessage": "Praetor checkpoint deferred: " + report["deferral"]},
@@ -276,9 +279,11 @@ class CheckpointAdapterTests(unittest.TestCase):
                 self.assertNotIn("continue", result)
 
     def test_due_report_still_blocks(self):
+        """A due checkpoint blocks the stop in the form each client reads."""
         report = {"enabled": True, "due": True, "actions": ["commit"]}
-        for payload, result in self.stop_answers(report):
+        for payload in self.STOP_PAYLOADS:
             with self.subTest(payload=payload):
+                result = self.stop_answer(payload, report)
                 if payload.get("stop_hook_active"):
                     self.assertIs(result["continue"], False)
                 else:
@@ -509,6 +514,7 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(result["unfinished_worktrees"][0]["path"], expected)
 
     def test_stop_linked_public_change_is_detected_when_head_is_remote_clean(self):
+        """An uncommitted public file in a pushed worktree is unfinished work."""
         self.add_remote()
         path = self.add_linked_worktree()
         git(path, "fetch", "-q", "origin")
@@ -521,6 +527,7 @@ class CheckpointTests(unittest.TestCase):
         )
 
     def test_stop_unowned_worktree_does_not_block(self):
+        """A worktree no session recorded as its own stays out of the stop."""
         path = self.add_linked_worktree()
         (path / "public.txt").write_text("unfinished\n")
         result = self.observe_as_session([])
@@ -528,6 +535,7 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(result.get("unfinished_worktrees", []), [])
 
     def test_stop_owned_worktree_blocks_as_today(self):
+        """A worktree the session recorded keeps the stop due."""
         path = self.add_linked_worktree()
         (path / "public.txt").write_text("unfinished\n")
         result = self.observe_as_session([path])
@@ -631,6 +639,7 @@ class CheckpointTests(unittest.TestCase):
             self.assertTrue(result["due"], line)
 
     def test_stop_branch_whose_change_landed_by_squash_is_not_due(self):
+        """A branch whose change landed by squash is finished."""
         # A train or squash merge lands the change under another commit: the branch keeps commits
         # on no remote and has no pull request of its own head, yet nothing of it is unfinished.
         self.add_remote()
@@ -1041,6 +1050,7 @@ class CheckpointTests(unittest.TestCase):
         self.assertFalse(any("pushed branch(es) unverified" in item for item in result["actions"]))
 
     def test_stop_detached_worktree_with_unpublished_commit_looks_up_no_pull_request(self):
+        """A detached head is unfinished without a pull request lookup."""
         # A detached HEAD names no branch, so a lookup could only run a second unfiltered
         # listing and spend a probe (review-1695-checkpoint-r1 finding 1).
         self.add_remote()
@@ -1055,6 +1065,7 @@ class CheckpointTests(unittest.TestCase):
         self.assertFalse(any(call[:3] == ["gh", "pr", "list"] for call in calls))
 
     def test_stop_landed_candidates_leave_the_probes_to_pushed_branches(self):
+        """Landed branches spend none of the bounded lookups."""
         # Three local-only branches and one pushed branch whose merged pull request is older
         # than the listing: the pushed branch is probed first and passes, as before the landed
         # lookup existed (review-1695-checkpoint-r1 finding 2).
@@ -1114,6 +1125,7 @@ class CheckpointTests(unittest.TestCase):
         self.assertIn("commit", " ".join(result["unfinished_worktrees"][0]["reasons"]))
 
     def test_stop_pushed_ahead_branch_without_pr_blocks_but_merged_pr_passes(self):
+        """A pushed branch needs an open or merged pull request."""
         self.add_remote()
         self.publish_orphan()
         result, _ = self.observe_worktrees()
@@ -1125,6 +1137,7 @@ class CheckpointTests(unittest.TestCase):
             self.assertFalse(result["due"], state)
 
     def test_stop_worktree_gh_failure_is_unverified_unfinished(self):
+        """A failing lookup leaves the branch unverified, never finished."""
         self.add_remote()
         self.publish_orphan()
         result, _ = self.observe_worktrees(fail_gh=True)
@@ -1136,6 +1149,7 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(result.get("pull_request_check_skipped"), "fake gh unavailable")
 
     def test_stop_worktree_pr_listing_retry_succeeds_without_unfinished_record(self):
+        """The listing is tried again before a branch counts as unfinished."""
         self.add_remote()
         self.publish_orphan()
         attempts = [0]
@@ -1161,6 +1175,7 @@ class CheckpointTests(unittest.TestCase):
         self.assertFalse(result["due"])
 
     def test_stop_worktree_pr_listing_failure_names_error_once_with_count(self):
+        """One listing failure is named once for all branches it leaves open."""
         self.add_remote()
         for i in range(4):
             path = self.add_linked_worktree(f"checkpoint/orphan-{i}")
@@ -1204,6 +1219,7 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(error, "listing deadline error")
 
     def test_stop_worktree_probe_failure_keeps_unverified_unfinished(self):
+        """A failing single lookup keeps its branch unverified and due."""
         self.add_remote()
         self.publish_orphan()
         original = checkpoint._run
@@ -1233,6 +1249,7 @@ class CheckpointTests(unittest.TestCase):
         self.assertFalse(result["due"])
 
     def test_stop_clean_remote_equal_worktree_is_not_due_and_root_is_omitted(self):
+        """A worktree equal to its remote is finished and the root is not listed."""
         self.add_remote()
         path = self.add_linked_worktree()
         git(path, "push", "-q", "-u", "origin", "checkpoint/orphan")
@@ -1425,6 +1442,7 @@ class CheckpointTests(unittest.TestCase):
                 checkpoint._validate_remote(url, "acme/demo")
 
     def test_clean_ahead_checks_live_refs_and_requests_push(self):
+        """A commit the live remote lacks asks for a push."""
         git(self.root, "remote", "add", "origin", "https://github.com/acme/demo.git")
         self.write_config({**CONFIG, "publish": True, "require_pr": False})
         _, base = self.commit_ahead()
@@ -1435,6 +1453,7 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(result["actions"], [checkpoint.PUSH_ACTION])
 
     def test_clean_pushed_exact_pr_is_present(self):
+        """A pull request on the exact pushed head satisfies the publication."""
         git(self.root, "remote", "add", "origin", "git@github.com:acme/demo.git")
         self.write_config({**CONFIG, "publish": True})
         (self.root / "ahead.txt").write_text("ahead\n")
