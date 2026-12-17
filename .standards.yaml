@@ -1195,6 +1195,18 @@ exceptions:
     reason: "category D: figures and markdownlint Node runners share boilerplate pending extraction (#161)"
     entered: "2026-11-22"
     expires: "2027-03-22"
+  - rule: "S603"
+    path: ".agents/plugins/praetor/launch.py"
+    category: "D"
+    reason: "category D: ruff S603 flags the one process start of the hook launcher; hook commands come from tracked hook code as an argument list with no shell, and the call carries the one dated noqa line (answer engine-ruff-s603-generic-launch-20261217)"
+    entered: "2026-12-17"
+    expires: "2027-04-16"
+  - rule: "S603"
+    path: ".config/lefthook/scripts/launch.py"
+    category: "D"
+    reason: "category D: ruff S603 flags the one process start of the hook launcher; hook commands come from tracked hook code as an argument list with no shell, and the call carries the one dated noqa line (answer engine-ruff-s603-generic-launch-20261217)"
+    entered: "2026-12-17"
+    expires: "2027-04-16"
 
 # Text register per audience surface and task class (ADR-0010). Task keys are target_tasks
 # labels of .config/models/routing.yaml; every label without a row writes in the register

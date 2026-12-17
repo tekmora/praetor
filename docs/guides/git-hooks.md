@@ -430,8 +430,15 @@ launcher installs no part of the bundle and enables no checkpoint job
 (`TestCheckpointLauncher_Negative_SourceWithoutItInstallsNothing`).
 
 The Python hooks start processes through `launch.py`. It hands the command and its options to
-`subprocess` unchanged, so the operating system finds the program exactly as it did before: the
-module has no program lookup of its own, and it refuses `shell=True` and `executable=`. Only the
+`subprocess.Popen` unchanged, so the operating system finds the program exactly as it did before: the
+module has no program lookup of its own, and it refuses `shell=True` and `executable=`. `popen` is
+the module's one process start; `run` waits on it with the `subprocess.run` rules for `input`,
+`capture_output`, `timeout`, `check` and the stream arguments. That call carries the module's only
+`# noqa: S603` line, dated and citing the operator answer, and one `.standards.yaml` exception
+entry per copy backs it. `test_launch_starts_one_process_under_one_waiver` in `test_hooks.py`
+holds both copies to one start and one waiver, and `TestRuffS603WaiversHaveLiveEntries` in
+`internal/config` fails on a tracked Python file whose `noqa` line has no live entry, on an expired
+entry and on an entry whose file holds no such line. Only the
 Windows tree killer is chosen by the module, as `SystemRoot/System32/taskkill.exe`, never as a name
 looked up on `PATH`. `LaunchTests` in `.config/lefthook/scripts/test_checkpoint.py` starts each
 kind of program (relative and empty `PATH` entries, the child's directory, `..` before a missing

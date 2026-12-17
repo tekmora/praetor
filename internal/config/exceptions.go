@@ -116,6 +116,15 @@ const ExceptionRuleCodespell = "codespell"
 // a missing ui.input_latency_source when a categorized exception names the owner who supplies it.
 const ExceptionRuleUILatencySource = "ui-latency-source"
 
+// ExceptionRuleRuffS603 is the ruff rule S603 (subprocess call, check for execution of untrusted
+// input): an entry names one hook launcher copy whose one process start carries the dated
+// "# noqa: S603" line, so the waiver has a reviewed record with an expiry in this list.
+// TestRuffS603WaiversHaveLiveEntries (ruff_s603_waivers_test.go) reads the entries: every tracked
+// Python file with such a noqa comment needs a live entry for its path, so an expired or missing
+// entry fails like any other exception, and an entry for a path without the comment is stale and
+// fails too. Ruff itself decides whether a call is flagged; the entry records and bounds the waiver.
+const ExceptionRuleRuffS603 = "S603"
+
 // exceptionRules lists rules an exceptions entry may name. HISS IDs come from the single HISS
 // registry; the other entries are the non-HISS gates that read this list.
 var exceptionRules = append(hisscatalog.RuleIDs(),
@@ -123,6 +132,7 @@ var exceptionRules = append(hisscatalog.RuleIDs(),
 	ExceptionRuleRootLicenseNotice, ExceptionRuleReuseAnnotationOrder, ExceptionRuleDeclaredLinters, ExceptionRuleReleaseToken, ExceptionRuleTestTimeout, ExceptionRuleJobTimeout, ExceptionRuleMutants,
 	ExceptionRuleBacklogCapsDefects, ExceptionRuleBacklogCapsTasks, ExceptionRuleBacklogCapsQuestions, ExceptionRuleBacklogCapsForgeAlerts,
 	ExceptionRuleCodespell, ExceptionRuleGosec, ExceptionRuleNodeAudit, ExceptionRuleUILatencySource, ExceptionRuleGoTestNetns,
+	ExceptionRuleRuffS603,
 )
 
 // workflowRuleExamples maps workflow-scoped rules to the example workflow a refusal names.
