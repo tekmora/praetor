@@ -230,11 +230,11 @@ func pushedWorkflowAdditions(ctx context.Context, rootDir, commit string, target
 	if err != nil || status != 0 {
 		return nil, err
 	}
-	branch, named := strings.CutPrefix(strings.TrimSpace(string(ref.Stdout)), "refs/heads/")
+	branch, named := strings.CutPrefix(strings.TrimSuffix(string(ref.Stdout), "\n"), "refs/heads/")
 	if !named || branch == target.branch {
 		return nil, nil
 	}
-	tracking, err := util.ResolveGitCommit(ctx, rootDir, "refs/remotes/origin/"+branch)
+	tracking, err := originBranchTip(ctx, rootDir, branch)
 	if err != nil || tracking == "" {
 		return nil, err
 	}
@@ -243,6 +243,25 @@ func pushedWorkflowAdditions(ctx context.Context, rootDir, commit string, target
 		return nil, err
 	}
 	return forge.AddedWorkflowContexts(ctx, rootDir, commit, target.repository)
+}
+
+// originBranchTip returns the exact tracking ref's object ID, or empty if the ref is absent.
+// Revision lookup can resolve a tag named refs/remotes/origin/<branch> instead.
+func originBranchTip(ctx context.Context, rootDir, branch string) (string, error) {
+	if _, err := util.RunGitProbe(ctx, rootDir, 4096, "check-ref-format", "--branch", branch); err != nil {
+		return "", fmt.Errorf("validate branch %q: %w", branch, err)
+	}
+	ref := "refs/remotes/origin/" + branch
+	// Only the quiet form distinguishes a missing ref (exit 1) from a fatal read error.
+	_, status, err := util.RunGitProbeStatus(ctx, rootDir, 4096, "show-ref", "--verify", "--quiet", "--", ref)
+	if err != nil || status != 0 {
+		return "", err
+	}
+	tip, err := util.RunGitProbe(ctx, rootDir, 128, "show-ref", "--verify", "--hash", "--", ref)
+	if err != nil {
+		return "", fmt.Errorf("read tracking ref %q: %w", ref, err)
+	}
+	return strings.TrimSuffix(string(tip.Stdout), "\n"), nil
 }
 
 // firstRunReport returns the first workflow run report in runs, or nil if runs is empty.

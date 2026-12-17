@@ -1347,6 +1347,22 @@ func TestAuditLiveBranchProtection_InFlight(t *testing.T) {
 	}
 }
 
+// TestAuditLiveBranchProtection_InFlightDeclared covers a required job produced by the pushed workflow.
+func TestAuditLiveBranchProtection_InFlightDeclared(t *testing.T) {
+	for _, branch := range []string{"fix/windows(transport)", "feature\u00a0"} {
+		t.Run(branch, func(t *testing.T) {
+			f := inFlightFixture(t, ciWorkflow, ciWorkflow+windowsJob, nil, "CI")
+			runFixtureGitOutput(t, f.dir, f.gitEnv, "branch", "-m", branch)
+			runFixtureGitOutput(t, f.dir, f.gitEnv, "update-ref", "refs/remotes/origin/"+branch, "HEAD")
+			out, err := f.auditInFlightPolicy(t, false, []string{"Windows transport errors"})
+			if err != nil {
+				t.Fatalf("pushed declared job failed: %v", err)
+			}
+			mustContain(t, out, "[INFO] Live branch protection of main:", "Windows transport errors", "after merge", "praetorctl sync --remote")
+		})
+	}
+}
+
 // TestAuditLiveBranchProtection_InFlightGuards keeps missing checks blocking without proof of a pushed addition.
 func TestAuditLiveBranchProtection_InFlightGuards(t *testing.T) {
 	for _, tc := range []struct {
@@ -1356,6 +1372,7 @@ func TestAuditLiveBranchProtection_InFlightGuards(t *testing.T) {
 		{"default branch", "", ciWorkflow, ciWorkflow + windowsJob},
 		{"detached", "HEAD", ciWorkflow, ciWorkflow + windowsJob},
 		{"unpublished", "", ciWorkflow, ciWorkflow + windowsJob},
+		{"colliding tag", "", ciWorkflow, ciWorkflow + windowsJob},
 		{"tracking behind", "origin/main", ciWorkflow, ciWorkflow + windowsJob},
 		{"already on main", "HEAD", ciWorkflow + windowsJob, ciWorkflow + windowsJob + "\n"},
 		{"removed live job", "HEAD", ciWorkflow, "on: pull_request\njobs:\n" + windowsJob},
@@ -1373,6 +1390,8 @@ func TestAuditLiveBranchProtection_InFlightGuards(t *testing.T) {
 				writeDeclaredRuleset(t, f.dir, declaredProtection(false))
 			case "detached":
 				runFixtureGitOutput(t, f.dir, f.gitEnv, "checkout", "--detach")
+			case "colliding tag":
+				runFixtureGitOutput(t, f.dir, f.gitEnv, "tag", "refs/remotes/origin/feature", "HEAD")
 			}
 			_, err := f.audit(t)
 			mustErrContain(t, err, "missing: Windows transport errors")
@@ -1384,12 +1403,6 @@ func TestAuditLiveBranchProtection_InFlightGuards(t *testing.T) {
 func TestAuditLiveBranchProtection_InFlightMixed(t *testing.T) {
 	f := inFlightFixture(t, ciWorkflow, ciWorkflow+windowsJob, nil, "CI")
 	f.trackFeature(t, "HEAD")
-	manifest, err := config.LoadManifest(f.manifestPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	live := openActionsForge(t.Context(), f.dir, manifest.Repository, false)
-	live.runs = auditWorkflowRuns(t.Context(), manifest, f.dir, live)
 	for _, tc := range []struct {
 		name, drift string
 		signed      bool
@@ -1399,14 +1412,26 @@ func TestAuditLiveBranchProtection_InFlightMixed(t *testing.T) {
 		{"signed commits", "Signed commits: declared required", true, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			policy := config.DefaultPolicy()
-			policy.BranchProtection = declaredProtection(tc.signed)
-			policy.BranchProtection.StatusContexts = tc.declared
-			out, err := captureStdout(t, func() error {
-				return auditLiveBranchProtection(t.Context(), manifest, f.dir, policy, live)
-			})
+			out, err := f.auditInFlightPolicy(t, tc.signed, tc.declared)
 			mustErrContain(t, err, tc.drift)
 			mustContain(t, out, "Windows transport errors", "praetorctl sync --remote")
 		})
 	}
+}
+
+// auditInFlightPolicy compares an explicit branch policy with the fixture's live protection.
+func (f *auditFixture) auditInFlightPolicy(t *testing.T, signed bool, declared []string) (string, error) {
+	t.Helper()
+	manifest, err := config.LoadManifest(f.manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := openActionsForge(t.Context(), f.dir, manifest.Repository, false)
+	live.runs = auditWorkflowRuns(t.Context(), manifest, f.dir, live)
+	policy := config.DefaultPolicy()
+	policy.BranchProtection = declaredProtection(signed)
+	policy.BranchProtection.StatusContexts = declared
+	return captureStdout(t, func() error {
+		return auditLiveBranchProtection(t.Context(), manifest, f.dir, policy, live)
+	})
 }

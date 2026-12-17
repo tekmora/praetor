@@ -1,3 +1,3 @@
 type: fixed
-title: The live protection audit reports new workflow checks on a pushed feature branch as pending until they can be required after merge.
+title: The live protection audit reports new workflow checks on a pushed feature branch as pending until they can be required after merge, when the branch matches its exact origin tracking ref.
 breaking: false
