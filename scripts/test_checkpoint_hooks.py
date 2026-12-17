@@ -128,6 +128,21 @@ class CheckpointRemote(unittest.TestCase):
                     str(failure.exception),
                 )
 
+    def test_migration_hint_quotes_literal_remote_names(self):
+        for remote, quoted in (
+            ("team$HOME", "'team$HOME'"),
+            ("team's", "'team'\"'\"'s'"),
+        ):
+            with self.subTest(remote=remote):
+                with self.assertRaises(PLANNER.CheckpointError) as failure:
+                    PLANNER._validate_remote(
+                        "git@github.com:old/demo.git", "new/demo", remote
+                    )
+                self.assertIn(
+                    f"git remote set-url {quoted} git@github.com:new/demo.git",
+                    str(failure.exception),
+                )
+
     def test_exact_origin_accepted(self):
         """The configured repository itself passes."""
         PLANNER._validate_remote("git@github.com:tekmora/praetor.git", "tekmora/praetor")
