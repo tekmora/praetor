@@ -102,12 +102,12 @@ func runAudit(args []string) error {
 }
 
 // auditDeadlineError says that the whole audit ran out of time when it did. The gate running at that moment reports the
-// deadline as its own fault, although the gates before it spent the time (red main on 2026-12-17).
+// deadline as its own, and on 2026-12-17 a red main was read as a fault of git check-attr for that reason.
 func auditDeadlineError(ctx context.Context, err error) error {
 	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return err
 	}
-	return fmt.Errorf("the audit passed its deadline of %s; the gates before this one spent it, this one was only running then: %w", auditTimeout, err)
+	return fmt.Errorf("the audit passed its deadline of %s, which all gates share, so the gate named here need not be at fault: %w", auditTimeout, err)
 }
 
 // parseAuditOptions parses the audit flags and anchors every companion path on the

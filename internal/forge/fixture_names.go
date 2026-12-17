@@ -7,6 +7,7 @@ package forge
 import (
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 )
@@ -38,14 +39,25 @@ type fixtureNames struct {
 	contents  map[string]string
 	tails     []namedText
 	goldens   []namedText
-	// insideMarker lists, per folder below a marker, the test files in it: such a test names a fixture beside it by a path
-	// that holds no marker.
+	// insideMarker lists, per folder below a marker (folderKey), the test files in it: such a test names a fixture beside it
+	// by a path that holds no marker.
 	insideMarker map[string][]int
+	// firstTail and firstGolden keep the answer per name, since many packages hold a fixture of the same name.
+	firstTail, firstGolden map[string]int
+}
+
+// folderKey makes two spellings of a folder equal where filepath.Rel takes them for equal: on Windows, case aside.
+func folderKey(dir string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(dir)
+	}
+	return dir
 }
 
 // indexFixtureNames reads every test file once.
 func indexFixtureNames(testFiles []string, contents map[string]string) *fixtureNames {
-	names := &fixtureNames{testFiles: testFiles, contents: contents, insideMarker: map[string][]int{}}
+	names := &fixtureNames{testFiles: testFiles, contents: contents, insideMarker: map[string][]int{},
+		firstTail: map[string]int{}, firstGolden: map[string]int{}}
 	for i := 0; i < len(testFiles) && i < maxTrackedFiles; i++ {
 		content := contents[testFiles[i]]
 		for _, marker := range fixtureMarkers {
@@ -53,17 +65,28 @@ func indexFixtureNames(testFiles []string, contents map[string]string) *fixtureN
 				names.tails = append(names.tails, namedText{content[at:min(len(content), at+maxFixtureNameBytes)], i})
 			}
 		}
-		for _, at := range occurrences(content, goldenSuffix) {
-			end := at + len(goldenSuffix)
-			names.goldens = append(names.goldens, namedText{reversed(content[max(0, end-maxFixtureNameBytes):end]), i})
-		}
+		names.addGoldens(content, i)
 		if dir := path.Dir(testFiles[i]) + "/"; fixtureSubpath(dir) != "" {
-			names.insideMarker[dir] = append(names.insideMarker[dir], i)
+			names.insideMarker[folderKey(dir)] = append(names.insideMarker[folderKey(dir)], i)
 		}
 	}
 	sortNamed(names.tails)
 	sortNamed(names.goldens)
 	return names
+}
+
+// addGoldens keeps the places that end in a golden suffix. They share one reversed copy of the file, so a generated file
+// full of suffixes costs its own size once.
+func (n *fixtureNames) addGoldens(content string, test int) {
+	found := occurrences(content, goldenSuffix)
+	if len(found) == 0 {
+		return
+	}
+	backwards := reversed(content)
+	for _, at := range found {
+		start := len(content) - at - len(goldenSuffix)
+		n.goldens = append(n.goldens, namedText{backwards[start:min(len(backwards), start+maxFixtureNameBytes)], test})
+	}
 }
 
 // occurrences returns every index of part in text, overlapping ones included.
@@ -104,33 +127,50 @@ func (n *fixtureNames) naming(fixture string) string {
 	}
 	first := len(n.testFiles)
 	if subpath := fixtureSubpath(fixture); subpath != "" {
-		first = firstWithPrefix(n.tails, subpath, first)
+		first = min(first, firstWithPrefix(n.tails, subpath, n.firstTail, len(n.testFiles)))
 	}
 	if strings.HasSuffix(fixture, goldenSuffix) {
-		first = firstWithPrefix(n.goldens, reversed(path.Base(fixture)), first)
+		first = min(first, firstWithPrefix(n.goldens, reversed(path.Base(fixture)), n.firstGolden, len(n.testFiles)))
 	}
-	for dir := path.Dir(fixture); dir != "." && dir != "/"; dir = path.Dir(dir) {
-		for _, test := range n.insideMarker[dir+"/"] {
-			if test < first && strings.Contains(n.contents[n.testFiles[test]], strings.TrimPrefix(fixture, dir+"/")) {
-				first = test
-			}
-		}
-	}
+	first = n.firstBeside(fixture, first)
 	if first == len(n.testFiles) {
 		return ""
 	}
 	return n.testFiles[first]
 }
 
-// firstWithPrefix returns the smallest test index of the places that start with prefix, or limit when none is smaller.
-func firstWithPrefix(places []namedText, prefix string, limit int) int {
+// firstBeside looks in the test files of fixture's own folders below a marker for its path from there. A path that starts
+// with two dots counts as outside the folder, as in testNamesPath.
+func (n *fixtureNames) firstBeside(fixture string, first int) int {
+	for dir := path.Dir(fixture); dir != "." && dir != "/"; dir = path.Dir(dir) {
+		rel := strings.TrimPrefix(fixture, dir+"/")
+		if strings.HasPrefix(rel, "..") {
+			continue
+		}
+		for _, test := range n.insideMarker[folderKey(dir+"/")] {
+			if test < first && strings.Contains(n.contents[n.testFiles[test]], rel) {
+				first = test
+			}
+		}
+	}
+	return first
+}
+
+// firstWithPrefix returns the smallest test index of the places that start with prefix, or none. Each prefix is looked up
+// once.
+func firstWithPrefix(places []namedText, prefix string, known map[string]int, none int) int {
+	if first, ok := known[prefix]; ok {
+		return first
+	}
+	first := none
 	start, _ := slices.BinarySearchFunc(places, prefix, func(place namedText, want string) int {
 		return strings.Compare(place.text, want)
 	})
 	for i := start; i < len(places) && strings.HasPrefix(places[i].text, prefix); i++ {
-		limit = min(limit, places[i].test)
+		first = min(first, places[i].test)
 	}
-	return limit
+	known[prefix] = first
+	return first
 }
 
 // findTestNamingPath searches every test file for fixture: the definition the index is tested against, and the way for a

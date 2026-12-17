@@ -6,6 +6,7 @@ package forge
 
 import (
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -28,6 +29,9 @@ func TestFixtureNamesMatchTheFullSearch(t *testing.T) {
 		"b/golden_at_start_test.go":    ".golden",
 		"b/unicode_names_test.go":      "testdata/straße.txt testdata/two words.txt",
 		"b/overlapping_marker_test.go": "testdata/testdata/testdata/x",
+		"y/testdata/dots_test.go":      `open("..sample"); open("..deep/x.txt")`,
+		"y/testdata/low_test.go":       `open("shared.txt") open("a.golden")`,
+		"y/testdata/more_test.go":      `open("shared.txt") open("a.golden")`,
 	}
 	testFiles := make([]string, 0, len(contents))
 	for name := range contents {
@@ -39,7 +43,8 @@ func TestFixtureNamesMatchTheFullSearch(t *testing.T) {
 		"a/testdata/up.txt", "b/fixtures/three.txt", "c/fixtures/three.txt", "report.golden", "out/report.golden", "prefixed.golden",
 		"x/report.golden.txt", "b/testdata/testdata/nested.txt", "b/fixtures/testdata/mixed.txt", "z/testdata/one.yml", "fixtures/top/near.txt",
 		"q/testdata/" + strings.Repeat("x", 5000) + "/far.txt", "b/testdata/last.txt", "b/testdata/las", "b/testdata/straße.txt", "b/testdata/two words.txt",
-		"b/testdata/testdata/testdata/x", "testdata/none.txt", "b/testdata/ONE.yml",
+		"b/testdata/testdata/testdata/x", "testdata/none.txt", "b/testdata/ONE.yml", "y/testdata/..sample", "y/testdata/..deep/x.txt",
+		"y/testdata/shared.txt", "y/testdata/sub/shared.txt", "a.golden", "x/a.golden", "y/testdata/a.golden",
 	}
 	names := indexFixtureNames(testFiles, contents)
 	named := 0
@@ -70,8 +75,11 @@ func TestFixtureNamesOfThisRepository(t *testing.T) {
 	}
 	names := indexFixtureNames(testFiles, contents)
 	checked := 0
-	for i := 0; i < len(tracked); i += 101 { // a sample: the full search is what made the audit slow
-		if !isFixtureCandidate(tracked[i]) {
+	for i := 0; i < len(tracked); i++ {
+		// Every golden file and every fixture outside testdata, and a sample of the rest: the full search of them all is what
+		// made the audit slow.
+		rare := strings.HasSuffix(tracked[i], goldenSuffix) || !strings.Contains(tracked[i], "testdata/")
+		if !isFixtureCandidate(tracked[i]) || IsTestFile(root, tracked[i]) || (!rare && i%101 != 0) {
 			continue
 		}
 		checked++
@@ -79,8 +87,38 @@ func TestFixtureNamesOfThisRepository(t *testing.T) {
 			t.Errorf("naming(%q) = %q, the full search says %q", tracked[i], got, want)
 		}
 	}
-	if checked == 0 {
-		t.Fatal("no fixture of this repository was checked")
+	if checked < 20 {
+		t.Fatalf("%d fixtures of this repository were checked, want each kind", checked)
+	}
+}
+
+// TestFixtureNamesStayCheapOnDenseInput plants the two inputs that made the first index expensive: a generated test file
+// full of golden suffixes, and one fixture name held by many packages.
+func TestFixtureNamesStayCheapOnDenseInput(t *testing.T) {
+	dense := strings.Repeat("x.golden\n", 1<<16)
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	names := indexFixtureNames([]string{"a_test.go"}, map[string]string{"a_test.go": dense})
+	runtime.ReadMemStats(&after)
+	if grown := after.TotalAlloc - before.TotalAlloc; grown > 64<<20 {
+		t.Errorf("a file of %d bytes with %d suffixes took %d bytes", len(dense), len(names.goldens), grown)
+	}
+	if got := names.naming("any/x.golden"); got != "a_test.go" {
+		t.Errorf("dense golden names give %q", got)
+	}
+
+	contents, testFiles := map[string]string{}, []string{}
+	for i := range 2000 {
+		name := fmt.Sprintf("p%04d/a_test.go", i)
+		testFiles, contents[name] = append(testFiles, name), `open("testdata/input.json")`
+	}
+	names = indexFixtureNames(testFiles, contents)
+	for i := range 2000 {
+		if got := names.naming(fmt.Sprintf("p%04d/testdata/input.json", i)); got != testFiles[0] {
+			t.Fatalf("fixture %d named by %q", i, got)
+		}
+		names.tails = nil // the first answer is kept: later ones read no place again
 	}
 }
 
