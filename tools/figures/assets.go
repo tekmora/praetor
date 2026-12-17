@@ -226,6 +226,8 @@ var priorDigests = map[string]string{
 	// removed hindsight-interfig/, and VENDOR.md gained its "Upstream retired" section.
 	"4b5dd2e7e951756aef8a150a2b461ef152f7fa9713219859a7c15e8da1073b82": Directory + "/third_party/interfig/vendor.json",
 	"9b6023d769b0afa2e157ce58412390aab9e45c5418c97e7bd00a41bf2f8c112f": Directory + "/third_party/interfig/VENDOR.md",
+	// astro.mjs while the setup hook tested the promise of resolveLockedPlayer for being there.
+	"3ee224e817ef4ac89bfa8234a02284392746fcbd2063acfaf9c05277a4ba7dfd": Directory + "/astro.mjs",
 }
 
 //go:embed core.mjs checks.mjs build.mjs types.ts third_party/interfig/vendor.json third_party/interfig/VENDOR.md third_party/interfig/upstream/LICENSE third_party/interfig/upstream/src/svg.ts third_party/interfig/upstream/src/geometry.ts third_party/interfig/upstream/src/model.ts figures.css mkdocs_hook.py astro.mjs serve.mjs eslint.figures.mjs README.md
