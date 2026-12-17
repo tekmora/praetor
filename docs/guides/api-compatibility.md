@@ -80,7 +80,11 @@ check on the same head commit and replaces the failure; until it reports, the fa
 the pull request from merging.
 
 The compare step sets `GOTOOLCHAIN: auto`: the gate downloads the toolchain a module's `go` or
-`toolchain` directive names.
+`toolchain` directive names. It also sets `TMPDIR: ${{ runner.temp }}`: Go 1.27.4 checks every
+lib-like file under a cgo `-L` directory it treats as local and counts the temp directory as
+local, so with TMPDIR unset a module whose cgo passes `-L` with the system temp directory fails
+`go list -export` on the job's own go-build archives (#1907,
+`TestGoListExportTmpdirLinkerCanary` in `tools/apicompat/tmpdir_linker_canary_test.go`).
 
 `hosted_gates.draft: skip` in `.standards.yaml` opts in to a job-level draft skip instead, which
 the audit accepts only behind a result job that reports `Go API Compatibility`, needs the gate
