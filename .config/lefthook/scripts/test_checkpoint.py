@@ -2292,72 +2292,166 @@ MINIMAL_PYTHON_MODULES = frozenset(
 )
 
 
+# One row per way the operating system finds or misses a program: label, program, PATH entries,
+# the directory the child starts in (below the fixture root), and what the start does, either
+# ("ran", status) or (exception name, errno). An "@" prefix names a path below the fixture root,
+# left as written so that ".." is not collapsed; any other entry is relative, "" is empty.
+NOT_FOUND = ("FileNotFoundError", errno.ENOENT)
+NOT_PERMITTED = ("PermissionError", errno.EACCES)
+LOOKUP_ROWS = (
+    ("absolute path", "@bin/tool", (), "child", ("ran", 7)),
+    ("bare name on an absolute entry", "tool", ("@bin",), "child", ("ran", 7)),
+    ("first entry wins", "tool", ("@other", "@bin"), "child", ("ran", 8)),
+    ("later entry after a missing directory", "tool", ("@nowhere", "@bin"), "child", ("ran", 7)),
+    ("relative entry belongs to the child", "tool", ("bin",), "child", ("ran", 11)),
+    ("relative entry, child at the root", "tool", ("bin",), ".", ("ran", 7)),
+    ("empty entry is the child directory", "tool", ("", "@nowhere"), "child", ("ran", 10)),
+    ("empty PATH is the child directory", "tool", ("",), "child", ("ran", 10)),
+    ("child directory is not searched", "tool", ("@nowhere",), "child", NOT_FOUND),
+    ("separator name belongs to the child", "bin/tool", ("@other",), "child", ("ran", 11)),
+    ("dot slash name", "./tool", ("@bin",), "child", ("ran", 10)),
+    ("dot dot name", "../bin/tool", ("@other",), "child", ("ran", 7)),
+    ("dot dot after a missing folder, name", "missing/../bin/tool", (), ".", NOT_FOUND),
+    ("dot dot after a missing folder, entry", "tool", ("@missing/../bin",), "child", NOT_FOUND),
+    ("file without execute permission", "tool", ("@plain",), "child", NOT_PERMITTED),
+    ("executable after a plain file", "tool", ("@plain", "@bin"), "child", ("ran", 7)),
+    ("directory of that name", "tool", ("@dir",), "child", NOT_PERMITTED),
+    ("absolute path without permission", "@plain/tool", (), "child", NOT_PERMITTED),
+    ("missing program", "absent", ("@bin",), "child", NOT_FOUND),
+    ("missing PATH directory", "tool", ("@nowhere",), ".", NOT_FOUND),
+)
+# The fixture programs: relative path, exit status, mode. Exit statuses tell which one started.
+# The test process itself stands in decoy/, which holds programs of the same relative names: a
+# lookup that used the parent's directory instead of the child's would start those.
+LOOKUP_PROGRAMS = (
+    ("bin/tool", 7, 0o755), ("other/tool", 8, 0o755), ("plain/tool", 9, 0o644),
+    ("child/tool", 10, 0o755), ("child/bin/tool", 11, 0o755),
+    ("decoy/tool", 12, 0o755), ("decoy/bin/tool", 13, 0o755),
+)
+START_ERRORS = (OSError, ValueError, IndexError, TypeError)
+
+
+def run_status(start, argv, **options):
+    """Exit status of argv started by a run-like function."""
+    return start(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=20,
+                 check=False, **options).returncode
+
+
+def popen_status(start, argv, **options):
+    """Exit status of argv started by a Popen-like function."""
+    with start(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+               stderr=subprocess.PIPE, **options) as child:
+        child.communicate(timeout=20)
+        return child.returncode
+
+
+def started(measure, start, argv, **options):
+    """What one start did: ("ran", status), or the exception name, errno and file name."""
+    try:
+        return ("ran", measure(start, argv, **options))
+    except START_ERRORS as error:
+        return (type(error).__name__, getattr(error, "errno", None), getattr(error, "filename", None))
+
+
+# The standard library start and the launch module's start of the same kind, side by side.
+STARTERS = (
+    ("run", run_status, subprocess.run, launch.run),
+    ("popen", popen_status, subprocess.Popen, launch.popen),
+)
+
+
 class LaunchTests(unittest.TestCase):
-    """Check resolution before a command or a Windows tree kill is dispatched."""
+    """The launch module starts what subprocess starts; only the Windows tree killer is chosen."""
 
     def setUp(self):
-        """Keep PATH and the system folder entirely inside the fixture."""
+        """Keep every program, directory and PATH entry inside one fixture directory."""
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
-        self.env = {"PATH": str(self.root), "SystemRoot": str(self.root), "PATHEXT": ".EXE;.CMD"}
+        self.root = Path(temp.name).resolve()
+        for relative, status, mode in LOOKUP_PROGRAMS:
+            path = self.root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"#!/bin/sh\nexit {status}\n", encoding="utf-8")
+            path.chmod(mode)
+        (self.root / "dir/tool").mkdir(parents=True)
+        origin = os.getcwd()
+        self.addCleanup(os.chdir, origin)
+        os.chdir(self.root / "decoy")
 
-    def executable(self, name):
-        """Create a regular candidate for resolution without executing it."""
-        path = self.root / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.touch()
-        path.chmod(0o755)
-        return str(path)
+    def place(self, text):
+        """A path below the fixture root for an @name, otherwise the text as written."""
+        return os.path.join(str(self.root), text[1:]) if text.startswith("@") else text
 
-    def test_absolute_and_path(self):
-        """Pass absolute paths through and resolve bare names in the child's PATH."""
-        name = "fixture.exe" if os.name == "nt" else "fixture"
-        path = self.executable(name)
-        self.assertEqual(launch.resolve(path, self.env), path)
-        self.assertEqual(launch.resolve(name, self.env), path)
-        with mock.patch.object(launch.subprocess, "Popen") as start:
-            launch.popen([name, "a b"], env=self.env)
-        start.assert_called_once_with([path, "a b"], env=self.env)
+    def child(self, entries, cwd):
+        """The directory and the PATH-only environment one row starts its child with."""
+        return {"cwd": str(self.root / cwd), "env": {"PATH": os.pathsep.join(map(self.place, entries))}}
 
-    def test_rejected_programs(self):
-        """A missing program, directory or relative path cannot become an unchecked start."""
-        name = "fixture.exe" if os.name == "nt" else "fixture"
-        self.executable(name)
-        for program in ("missing", str(self.root), "./" + name, "part/" + name):
-            with self.subTest(program=program), self.assertRaises(FileNotFoundError) as failure:
-                launch.run([program], env=self.env, timeout=1)
-            self.assertEqual(failure.exception.filename, program)
+    def compare(self, label, argv, **options):
+        """Start argv both ways and return what the standard library start did."""
+        for kind, measure, old, new in STARTERS:
+            with self.subTest(row=label, start=kind):
+                before = started(measure, old, argv, **options)
+                self.assertEqual(started(measure, new, argv, **options), before)
+        return before
+
+    @unittest.skipIf(os.name == "nt", "the rows are execve lookups of shell programs")
+    def test_lookup_matches_the_operating_system(self):
+        """Relative and empty entries, the child's directory, dot-dot, permissions: no difference."""
+        for label, program, entries, cwd, expected in LOOKUP_ROWS:
+            argv = [self.place(program)]
+            before = self.compare(label, argv, **self.child(entries, cwd))
+            with self.subTest(row=label, check="expected"):
+                self.assertEqual(before[:2], expected)
+
+    @unittest.skipIf(os.name == "nt", "the rows are execve lookups of shell programs")
+    def test_environment_and_argument_shapes(self):
+        """An unset PATH, an inherited one, and every argv shape subprocess accepts or refuses."""
+        tool = self.place("@bin/tool")
+        options = {"cwd": str(self.root / "child")}
+        shapes = (
+            ("string argv", tool, ("ran", 7)), ("path-like program", [Path(tool)], ("ran", 7)),
+            ("bytes program", [os.fsencode(tool)], ("ran", 7)), ("no program", [], ("IndexError", None)),
+            ("NUL in the name", ["to\0ol"], ("ValueError", None)),
+            ("program with arguments", [tool, "a b", ""], ("ran", 7)),
+        )
+        for label, argv, expected in shapes:
+            self.assertEqual(self.compare(label, argv, **options)[:2], expected)
+        self.assertEqual(self.compare("unset PATH", ["sh"], env={}, **options)[:2], ("ran", 0))
+        with mock.patch.dict(os.environ, {"PATH": self.place("@bin")}):
+            self.assertEqual(self.compare("inherited PATH", ["tool"], **options)[:2], ("ran", 7))
+
+    def test_arguments_pass_through_unchanged(self):
+        """The same argv object and the same options reach subprocess, on every platform."""
+        argv = ["tool", "a b"]
+        options = {"cwd": str(self.root), "env": {"PATH": "x"}, "start_new_session": True}
+        for name, start in (("run", launch.run), ("Popen", launch.popen)):
+            with self.subTest(start=name), mock.patch.object(launch.subprocess, name) as stdlib:
+                self.assertIs(start(argv, **options), stdlib.return_value)
+            self.assertEqual(len(stdlib.call_args.args), 1)
+            self.assertIs(stdlib.call_args.args[0], argv)
+            self.assertEqual(stdlib.call_args.kwargs, options)
+
+    @unittest.skipIf(os.name == "nt", "CreateProcess reports no file name for a missing program")
+    def test_missing_tool_keeps_its_name(self):
+        """A program the operating system cannot find reaches the caller as its own bare name."""
+        for start in (launch.run, launch.popen):
+            with self.subTest(start=start.__name__), self.assertRaises(FileNotFoundError) as failure:
+                start(["lefthook"], cwd=str(self.root), env={"PATH": str(self.root)})
+            self.assertEqual(failure.exception.filename, "lefthook")
         with self.assertRaises(common.HookError) as failure:
-            common.run_bounded(["lefthook"], env={"PATH": ""})
+            common.run_bounded(["lefthook"], cwd=str(self.root), env={"PATH": str(self.root)})
         self.assertEqual(str(failure.exception), common.missing_tool_line("lefthook"))
-
-    @unittest.skipIf(os.name == "nt", "Windows uses PATHEXT instead of POSIX execute bits")
-    def test_non_executable(self):
-        """Even an absolute path must be executable."""
-        path = self.root / "denied"
-        path.touch(mode=0o600)
-        with self.assertRaises(FileNotFoundError) as failure:
-            launch.resolve(str(path), self.env)
-        self.assertEqual(failure.exception.filename, str(path))
-
-    def test_windows_extensions(self):
-        """Use PATHEXT order and reject a relative Windows path, including a drive prefix."""
-        self.executable("tool.CMD")
-        first = self.executable("tool.EXE")
-        with mock.patch.object(launch, "WINDOWS", True):
-            self.assertEqual(launch.resolve("tool", self.env), first)
-            self.assertEqual(launch.resolve("tool.EXE", self.env), first)
-            for program in ("tool", r".\tool", "C:tool", self.executable("tool.bad")):
-                with self.subTest(program=program), self.assertRaises(FileNotFoundError):
-                    launch.resolve(program, {**self.env, "PATHEXT": ".COM"})
 
     def test_tree_killer_ignores_path(self):
         """Only SystemRoot supplies taskkill, even when PATH offers an executable."""
-        self.executable("taskkill.exe")
-        system = self.executable("System32/taskkill.exe")
-        with mock.patch.dict(os.environ, self.env), mock.patch.object(launch, "run") as run:
+        env = {"PATH": str(self.root), "SystemRoot": str(self.root)}
+        for relative in ("taskkill.exe", "System32/taskkill.exe"):
+            path = self.root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        with mock.patch.dict(os.environ, env), mock.patch.object(launch, "run") as run:
             common._kill_process_tree(mock.Mock(pid=123), 0.5)
+            system = os.path.join(str(self.root), "System32", "taskkill.exe")
             self.assertEqual(run.call_args.args[0], [system, "/F", "/T", "/PID", "123"])
             self.assertEqual(run.call_args.kwargs["timeout"], 0.5)
             run.reset_mock()
@@ -2367,32 +2461,13 @@ class LaunchTests(unittest.TestCase):
             child.kill.assert_called_once_with()
             run.assert_not_called()
 
-    def test_installed_plugin_uses_its_own_helper(self):
-        """An outside plugin denies a missing helper even when no engine is installed."""
-        plugin = Path(__file__).resolve().parents[3] / ".agents/plugins/praetor"
-        script = self.root / "praetor_hook.py"
-        shutil.copyfile(plugin / script.name, script)
-        for installed, decision in ((False, "deny"), (True, "allow")):
-            if installed:
-                shutil.copyfile(plugin / "launch.py", self.root / "launch.py")
-            result = subprocess.run(
-                [sys.executable, "-B", str(script), "agy", "pre-tool"],
-                cwd=self.root, env={**git_fixture_env(), "PATH": ""}, input=b"{}",
-                capture_output=True, timeout=10, check=False,
-            )
-            with self.subTest(installed=installed):
-                self.assertEqual(result.returncode, 0, result.stderr)
-                answer = json.loads(result.stdout)
-                self.assertEqual(answer["decision"], decision)
-                if not installed:
-                    self.assertIn("launch.py", answer["reason"])
-                self.assertNotIn(b"Traceback", result.stderr)
-
     def test_cannot_override_checked_executable(self):
-        """A keyword cannot replace the resolved program or route it through a shell."""
+        """A keyword cannot replace the program or route it through a shell."""
         for options in ({"shell": True}, {"executable": sys.executable}):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 launch.run(["missing"], **options)
+            with self.subTest(options=options, start="popen"), self.assertRaises(ValueError):
+                launch.popen(["missing"], **options)
 
     def test_missing_launch_refuses_guard(self):
         """A partial installation must not produce an approval marker or a traceback."""
@@ -2400,8 +2475,9 @@ class LaunchTests(unittest.TestCase):
         scripts = self.root / ".config/lefthook/scripts"
         scripts.mkdir(parents=True)
         shutil.copyfile(Path(common.__file__), scripts / "common.py")
-        for name, args in (("block_evasion.py", ["git", "status"]), ("command_guard.py", []),
-                           ("praetor_hook.py", ["codex", "pre-tool"])):
+        started = (("block_evasion.py", ["git", "status"]), ("command_guard.py", []),
+                   ("checkpoint.py", []), ("cloud_bootstrap.py", []))
+        for name, args in started:
             relative = Path(".config/agent/hooks") / name
             target = self.root / relative
             target.parent.mkdir(parents=True, exist_ok=True)

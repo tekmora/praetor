@@ -16,8 +16,13 @@ payloads (see [Parity](#parity-with-the-python-guard)).
 The subagent text rows are tracked now. `.claude/settings.json`, `.codex/hooks.json` and
 `.gemini/settings.json` reach this entrypoint through the skew guard
 `.config/agent/hooks/praetor_hook.py`; `.agents/plugins/praetor/hooks.json` reaches it
-through the guard's copy in the plugin directory. Both use `launch.py` to check the
-executable before starting a process. A missing helper refuses the guarded call by name.
+through the guard's copy in the plugin directory. Both start the engine through `launch.py`,
+which hands the command to the operating system unchanged. A missing helper refuses the guarded
+call by name, in the form the event reads: AGY gets a `deny` for `pre-tool` and `pre-dispatch`, a
+`continue` for the first `stop` and `{}` for a repeated one, and the message as an injected step
+for `prompt`; Claude Code, Codex and Gemini CLI get exit 2 with the reason on stderr, a repeated
+`stop` gets the `continue: false` halt, and a repeated `post-return` is not blocked again
+(`MissingLaunchModule` in `scripts/test_praetor_hook.py`).
 The guard exists so that an engine older
 than a row can never block a client ([Rollout](#rollout-engine-skew-never-blocks-a-client)).
 

@@ -26,12 +26,17 @@ a decision object on stdout, so the launcher prints the one the engine's agy enc
 for a skip. The gate is then not enforced, and the reason says so. A version-skewed or
 missing engine never blocks the client. docs/guides/agent-hooks.md describes the rollout.
 
+A missing launch.py beside this file is a broken installation, not skew: the call is refused
+in the form its event reads (refusal), with the reason on stderr.
+
 The AGY plugin carries a byte-identical copy of this file at
 .agents/plugins/praetor/praetor_hook.py: AGY runs a plugin's hooks from the plugin directory,
 and an installed plugin directory may sit outside any checkout. Both copies sit three
 directories below the checkout root. TestPluginLauncherIsTheTrackedLauncher pins them equal.
 """
 
+import importlib
+import json
 import os
 from pathlib import Path
 import re
@@ -47,17 +52,134 @@ ROOT = HERE.parents[3] if len(HERE.parents) > 3 else HERE.parent
 SCRIPTS = HERE.parent
 if HERE.parent == ROOT / ".config/agent/hooks":
     SCRIPTS = ROOT / ".config/lefthook/scripts"
-if not (SCRIPTS / "launch.py").is_file():
-    sys.stderr.write("praetor hook: launch.py missing, call refused\n")
-    if sys.argv[1:2] == ["agy"]:
-        sys.stdout.write('{"decision":"deny","reason":"launch.py missing"}\n')
-        sys.exit(0)
-    sys.exit(2)
-sys.path.insert(0, str(SCRIPTS))
-import launch
 
 # The engine's own argument grammar (internal/agenthook argumentShape).
 ARGUMENT = re.compile(r"[a-z-]+")
+# The engine reads at most 1 MiB + 1 byte of payload (agenthook.MaxInputBytes).
+DRAIN_LIMIT = 1024 * 1024 + 1
+DRAIN_CHUNK = 64 * 1024
+DRAIN_TIMEOUT = 2
+# What a client needs on stdout to go on when no engine gives a verdict. The native clients
+# go on after exit 0 with nothing on stdout. AGY's contract always wants a JSON object: the
+# one the engine prints for a skip (agyEncodePreTool, agyEncodeStop and the prompt row in
+# internal/agenthook/dialect_agy.go). An agy event missing here has no known answer shape.
+PROCEED = {
+    ("agy", "pre-tool"): '{"decision":"allow"}\n',
+    ("agy", "pre-dispatch"): '{"decision":"allow"}\n',
+    ("agy", "prompt"): "{}\n",
+    ("agy", "stop"): "{}\n",
+}
+REFUSED = "praetor hook: launch.py missing, call refused"
+
+
+def read_stdin(limit):
+    """Read the payload from descriptor 0, never through sys.stdin.buffer.
+
+    A reader still blocked when the drain gives up would hold the buffer's lock while the
+    interpreter shuts down, and CPython then aborts the process (exit 134) instead of
+    exiting 0. os.read holds no such lock."""
+    return os.read(0, limit)
+
+
+def drain(read, limit=DRAIN_LIMIT, timeout=DRAIN_TIMEOUT):
+    """Consume the payload no engine will read, so the client's write never breaks a pipe.
+
+    read(n) returns at most n bytes, and b"" at the end of the input. The reader is a daemon
+    thread, so a client that holds stdin open past the timeout cannot hold the launcher. What
+    it read so far is returned."""
+    received = bytearray()
+
+    def consume():
+        """Read until the end of the input, the limit or an unreadable descriptor."""
+        remaining = limit
+        for _ in range(limit):  # every read returns at least one byte before the end
+            try:
+                chunk = read(min(remaining, DRAIN_CHUNK))
+            except (OSError, ValueError):
+                return
+            received.extend(chunk)
+            remaining -= len(chunk)
+            if not chunk or remaining <= 0:
+                return
+
+    reader = threading.Thread(target=consume, daemon=True)
+    reader.start()
+    reader.join(timeout)
+    return bytes(received)
+
+
+def well_formed(argv):
+    """The engine's argument grammar; an agy event also needs a known answer shape."""
+    if len(argv) != 2 or not all(ARGUMENT.fullmatch(value) for value in argv):
+        return False
+    return argv[0] != "agy" or tuple(argv) in PROCEED
+
+
+def continued(pair, payload):
+    """Whether a stop or return payload says a stop hook already continued the turn: the
+    native clients' stop_hook_active, AGY's executionNum above its first execution."""
+    try:
+        document = json.loads(payload.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(document, dict):
+        return False
+    if pair[0] == "agy":
+        step = document.get("executionNum")
+        return isinstance(step, int) and not isinstance(step, bool) and step > 1
+    return document.get("stop_hook_active") is True
+
+
+def refusal(pair, payload):
+    """(stdout, exit code) of a call refused for lack of launch.py, in the form its event reads.
+
+    The forms are the engine's own refusals (internal/agenthook). AGY always answers on stdout
+    with exit 0: a pre-tool or pre-dispatch deny, a stop that continues the agent only once
+    (agyEncodeStop), a prompt that injects the message (agyEncode). The native clients read
+    exit 2 and the reason on stderr; a repeated stop is halted once by continue:false
+    (haltStop), and a repeated return is not blocked again."""
+    client, event = pair
+    if client == "agy":
+        if event == "stop":
+            body = {} if continued(pair, payload) else {"decision": "continue", "reason": REFUSED}
+        elif event == "prompt":
+            body = {"injectSteps": [{"ephemeralMessage": REFUSED}]}
+        else:
+            body = {"decision": "deny", "reason": REFUSED}
+        return json.dumps(body, separators=(",", ":")) + "\n", 0
+    if event == "stop" and continued(pair, payload):
+        halt = {"continue": False, "stopReason": REFUSED, "systemMessage": REFUSED}
+        return json.dumps(halt, separators=(",", ":")) + "\n", 0
+    repeated_return = event == "post-return" and continued(pair, payload)
+    return "", 0 if repeated_return else 2
+
+
+def emit(answer):
+    """Write the answer a client reads on stdout."""
+    sys.stdout.write(answer)  # caveman:not-applicable structured-protocol
+    sys.stdout.flush()
+
+
+def refuse_missing_launch(argv):
+    """Answer a call whose launch.py is missing: the reason on stderr, the answer of its event
+    on stdout; a malformed registration fails closed. The exit code."""
+    sys.stderr.write(REFUSED + "\n")
+    if not well_formed(argv):
+        return 2
+    answer, code = refusal(tuple(argv), drain(read_stdin))
+    emit(answer)
+    return code
+
+
+def load_launch():
+    """The launch module beside this file's helpers, or None when launch.py is missing."""
+    if not (SCRIPTS / "launch.py").is_file():
+        return None
+    sys.path.insert(0, str(SCRIPTS))
+    return importlib.import_module("launch")
+
+
+launch = load_launch()
 SUFFIX = ".exe" if os.name == "nt" else ""
 PROBE_TIMEOUT = 5
 PROBE_LIMIT = 64 * 1024
@@ -77,20 +199,6 @@ STOP_RUN_TIMEOUT = 60
 # the client sees exit 1, a non-blocking fault, instead of the block. Both probes plus this
 # wait still end before the 90 s client timeout. TestStopLauncherTimeouts pins both bounds.
 STOP_FALLBACK_TIMEOUT = 70
-# The engine reads at most 1 MiB + 1 byte of payload (agenthook.MaxInputBytes).
-DRAIN_LIMIT = 1024 * 1024 + 1
-DRAIN_CHUNK = 64 * 1024
-DRAIN_TIMEOUT = 2
-# What a client needs on stdout to go on when no engine gives a verdict. The native clients
-# go on after exit 0 with nothing on stdout. AGY's contract always wants a JSON object: the
-# one the engine prints for a skip (agyEncodePreTool, agyEncodeStop and the prompt row in
-# internal/agenthook/dialect_agy.go). An agy event missing here has no known answer shape.
-PROCEED = {
-    ("agy", "pre-tool"): '{"decision":"allow"}\n',
-    ("agy", "pre-dispatch"): '{"decision":"allow"}\n',
-    ("agy", "prompt"): "{}\n",
-    ("agy", "stop"): "{}\n",
-}
 
 
 def candidates(root, which=shutil.which):
@@ -114,8 +222,9 @@ def same_file(first, second):
         return False
 
 
-def serves(engine, pair, run=launch.run):
+def serves(engine, pair, run=None):
     """Whether engine lists `praetorctl hook <client> <event>` among the pairs it serves."""
+    run = launch.run if run is None else run
     try:
         result = run([engine, "hook"], stdin=subprocess.DEVNULL, capture_output=True,
                      timeout=PROBE_TIMEOUT, check=False)
@@ -126,9 +235,10 @@ def serves(engine, pair, run=launch.run):
     return any(line.strip() == wanted for line in listing.decode("utf-8", "replace").splitlines())
 
 
-def serve(engine, pair, run=launch.run, argv=None):
+def serve(engine, pair, run=None, argv=None):
     """Run the engine (or, for the stop fallback, argv) on the inherited streams and return
     its exit code unchanged."""
+    run = launch.run if run is None else run
     limit = STOP_RUN_TIMEOUT if pair[-1] == "stop" else RUN_TIMEOUT
     if argv:
         limit = STOP_FALLBACK_TIMEOUT
@@ -149,39 +259,8 @@ def proceed(pair, code):
     answer = PROCEED.get(tuple(pair))
     if answer is None:
         return code
-    sys.stdout.write(answer)  # caveman:not-applicable structured-protocol
-    sys.stdout.flush()
+    emit(answer)
     return 0
-
-
-def read_stdin(limit):
-    """Read the payload from descriptor 0, never through sys.stdin.buffer.
-
-    A reader still blocked when the drain gives up would hold the buffer's lock while the
-    interpreter shuts down, and CPython then aborts the process (exit 134) instead of
-    exiting 0. os.read holds no such lock."""
-    return os.read(0, limit)
-
-
-def drain(read, limit=DRAIN_LIMIT, timeout=DRAIN_TIMEOUT):
-    """Consume the payload no engine will read, so the client's write never breaks a pipe.
-
-    read(n) returns at most n bytes, and b"" at the end of the input. The reader is a daemon
-    thread, so a client that holds stdin open past the timeout cannot hold the launcher."""
-    def consume():
-        remaining = limit
-        for _ in range(limit):  # every read returns at least one byte before the end
-            try:
-                chunk = read(min(remaining, DRAIN_CHUNK))
-            except (OSError, ValueError):
-                return
-            remaining -= len(chunk)
-            if not chunk or remaining <= 0:
-                return
-
-    reader = threading.Thread(target=consume, daemon=True)
-    reader.start()
-    reader.join(timeout)
 
 
 def skip(pair, engines):
@@ -204,7 +283,7 @@ def stop_fallback(pair, root):
     return adapter
 
 
-def main(argv, root=ROOT, which=shutil.which, run=launch.run, stdin=None):
+def main(argv, root=ROOT, which=shutil.which, run=None, stdin=None):
     if not well_formed(argv):
         # A malformed registration is not skew; it fails closed, as the engine does.
         sys.stderr.write("praetor hook: usage: praetor_hook.py <client> <event>\n")
@@ -226,12 +305,12 @@ def main(argv, root=ROOT, which=shutil.which, run=launch.run, stdin=None):
     return skip(argv, engines)
 
 
-def well_formed(argv):
-    """The engine's argument grammar; an agy event also needs a known answer shape."""
-    if len(argv) != 2 or not all(ARGUMENT.fullmatch(value) for value in argv):
-        return False
-    return argv[0] != "agy" or tuple(argv) in PROCEED
+def entry(argv):
+    """The exit code of one call: refused when launch.py is missing, else the launcher's own."""
+    if launch is None:
+        return refuse_missing_launch(argv)
+    return main(argv)
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(entry(sys.argv[1:]))
