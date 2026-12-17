@@ -99,7 +99,9 @@ func linkerCanaryBaseEnv(env []string) []string {
 	})
 }
 
-// writeCgoLinkerCanaryModule writes a one-package module whose cgo LDFLAGS pass -L with linkDir.
+// writeCgoLinkerCanaryModule writes a one-package module whose cgo LDFLAGS pass -L with linkDir. The path has forward
+// slashes: go/build refuses a backslash in a #cgo line as a malformed argument, so on Windows the linker-input check
+// under test was never reached. That check cleans the path itself.
 func writeCgoLinkerCanaryModule(t *testing.T, dir, linkDir string) string {
 	t.Helper()
 	modDir := filepath.Join(dir, "mod")
@@ -110,7 +112,7 @@ func writeCgoLinkerCanaryModule(t *testing.T, dir, linkDir string) string {
 	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/apicompat-tmpdir-canary\n\ngo 1.22\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cgo := fmt.Sprintf("package native\n\n// #cgo LDFLAGS: -L%q\nimport \"C\"\n\nfunc N() int { return 0 }\n", linkDir)
+	cgo := fmt.Sprintf("package native\n\n// #cgo LDFLAGS: -L%q\nimport \"C\"\n\nfunc N() int { return 0 }\n", filepath.ToSlash(linkDir))
 	if err := os.WriteFile(filepath.Join(modDir, "native", "lib.go"), []byte(cgo), 0o600); err != nil {
 		t.Fatal(err)
 	}
