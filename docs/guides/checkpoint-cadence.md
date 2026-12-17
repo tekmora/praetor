@@ -130,7 +130,7 @@ Any output or other status means the check failed.
 
 For an accepted base, the evaluator resolves the exact remote-tracking ref with
 `git show-ref --verify --hash` and checks the content by object ID. The proof
-counts only while `HEAD` is still the commit it was made for. A missing ref
+counts only while `HEAD` and the tracking ref still name the commits it was made for. A missing ref
 or failed lookup leaves the finding in place. If the worktree check runs out of
 time, the finding includes the exhausted budget.
 If checkpoint publication is disabled or has no configured

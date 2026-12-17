@@ -709,6 +709,24 @@ class CheckpointTests(unittest.TestCase):
                         self.assertNotIn(ref, call.args)
                         self.assertNotIn("HEAD", call.args)
 
+    def test_base_moved_during_the_landing_check_is_no_proof(self):
+        """A fetched revert of the landed change leaves the worktree unfinished."""
+        self.landed_elsewhere(base_line="landed\n")
+        path, real = self.external_paths[-1], checkpoint._reverse_applies
+        ref = "refs/remotes/origin/controller"
+        landed = git(path, "rev-parse", ref).stdout.decode().strip()
+        marks = [("MERGED", "2" * 40, "controller")]
+
+        def fetch(*args):
+            """Move the tracking ref while the landing patch is being checked."""
+            git(path, "update-ref", ref, f"{landed}~1")
+            return real(*args)
+
+        with mock.patch.object(checkpoint, "_reverse_applies", side_effect=fetch) as late:
+            budget = common.HookBudget(checkpoint.WORKTREE_CHECK_BUDGET)
+            self.assertFalse(checkpoint._landed_by_pull_request(path, CONFIG, marks, budget))
+        late.assert_called_once()
+
     def test_commit_made_during_the_landing_check_is_no_proof(self):
         """The proof covers the commit it read; a newer HEAD leaves the worktree unfinished."""
         self.landed_elsewhere(base_line="landed\n")
