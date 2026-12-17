@@ -293,7 +293,7 @@ dependencies:
       status: gap
       notes: External npm dependency requiring a target framework adapter or evaluation
     - package: vite
-      version: 8.3.5
+      version: 8.4.4
       language: typescript
       ecosystem: npm
       capability: ui.external.vite
