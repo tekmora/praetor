@@ -105,10 +105,12 @@ func TestMakefileHasTargetIssue304Forms(t *testing.T) {
 }
 
 // clearMakeEnvironment empties the variables the rows reference, since Make imports the
-// environment as variables and a caller's SRCS, PREFIX or MAKEFLAGS would change what they expand to.
+// environment as variables and a caller's SRCS, PREFIX or MAKEFLAGS would change what they expand to;
+// MAKEFLAGS, MFLAGS and MAKELEVEL also carry a parent make run's state (issue 2131: remote admission
+// steps run with MAKEFLAGS=-jN).
 func clearMakeEnvironment(t *testing.T) {
 	t.Helper()
-	for _, name := range []string{"A", "B", "N", "P", "R", "T", "V", "X", "GATE", "NAME", "VAR", "PREFIX", "SRCS", "CFLAGS", "HELP", "MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKEFILES"} {
+	for _, name := range []string{"A", "B", "N", "P", "R", "T", "V", "X", "GATE", "NAME", "VAR", "PREFIX", "SRCS", "CFLAGS", "HELP", "MAKEFLAGS", "MFLAGS", "MAKELEVEL", "GNUMAKEFLAGS", "MAKEFILES"} {
 		t.Setenv(name, "")
 	}
 }

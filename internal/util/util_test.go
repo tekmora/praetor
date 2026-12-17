@@ -884,6 +884,14 @@ func TestResolveAuthTokenContext_Boundary_CancelledContext(t *testing.T) {
 // ============================================================================
 
 func TestWriteFileNoFollow_Positive_CreatesAndReplaces(t *testing.T) {
+	assertWriteFileNoFollowCreatesAndReplaces(t)
+}
+
+// assertWriteFileNoFollowCreatesAndReplaces writes, replaces and reads back one file, and checks it
+// keeps the mode a fresh 0644 file gets under the process umask (TestWriteFileNoFollow_RestrictiveUmask
+// runs it under umask 077).
+func assertWriteFileNoFollowCreatesAndReplaces(t *testing.T) {
+	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "ledger.json")
 
@@ -906,9 +914,28 @@ func TestWriteFileNoFollow_Positive_CreatesAndReplaces(t *testing.T) {
 	if err != nil {
 		t.Fatalf("lstat: %v", err)
 	}
-	if ModeIsProtection() && info.Mode().Perm() != 0o644 {
-		t.Errorf("unexpected mode %v", info.Mode().Perm())
+	if want := umaskedMode(t, dir, 0o644); ModeIsProtection() && info.Mode().Perm() != want {
+		t.Errorf("unexpected mode %v, want %v", info.Mode().Perm(), want)
 	}
+}
+
+// umaskedMode returns the permission a fresh file created with perm gets in dir under the process
+// umask, so a mode check holds on any host umask (issue 2131: the remote build executors run umask 077).
+func umaskedMode(t *testing.T, dir string, perm os.FileMode) os.FileMode {
+	t.Helper()
+	reference := filepath.Join(dir, "umask-reference")
+	file, err := os.OpenFile(reference, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(reference)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.Mode().Perm()
 }
 
 func TestWriteFileNoFollow_Negative_RefusesSymlinkAndBadPerm(t *testing.T) {
