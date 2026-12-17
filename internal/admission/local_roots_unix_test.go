@@ -462,6 +462,35 @@ func TestProcessGone(t *testing.T) {
 	}
 }
 
+// TestOpenLeaseRoots_RootBound_3D verifies the lease-root bound (HISS-02, Sourcery on PR 2105): maxLeaseRoots
+// directories open, one more is refused before any opens, and a scan or count over too many roots is refused.
+func TestOpenLeaseRoots_RootBound_3D(t *testing.T) {
+	dirs := make([]string, 0, maxLeaseRoots+1)
+	for i := 0; i <= maxLeaseRoots; i++ {
+		dirs = append(dirs, t.TempDir())
+	}
+	roots, closeRoots, err := openLeaseRoots("bound", dirs[:maxLeaseRoots])
+	if err != nil || len(roots) != maxLeaseRoots {
+		t.Fatalf("positive: %d dirs at the bound: roots=%d err=%v", maxLeaseRoots, len(roots), err)
+	}
+	if err := closeRoots(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if _, _, err := openLeaseRoots("bound", dirs); err == nil ||
+		!strings.Contains(err.Error(), fmt.Sprintf("%d lease directories exceed the bound of %d", len(dirs), maxLeaseRoots)) {
+		t.Fatalf("negative: %d dirs past the bound: err=%v, want the bound refusal naming count", len(dirs), err)
+	}
+	over := make([]*os.Root, maxLeaseRoots+1)
+	if _, err := scanLocalLeaseRoots(context.Background(), over); err == nil ||
+		!strings.Contains(err.Error(), fmt.Sprintf("%d roots exceed the bound of %d", len(over), maxLeaseRoots)) {
+		t.Fatalf("boundary: scan over %d roots: err=%v, want the bound refusal naming count", len(over), err)
+	}
+	if _, err := countLeaseRoots(context.Background(), "local", "", over); err == nil ||
+		!strings.Contains(err.Error(), fmt.Sprintf("%d lease roots exceed the bound of %d", len(over), maxLeaseRoots)) {
+		t.Fatalf("boundary: count over %d roots: err=%v, want the bound refusal naming count", len(over), err)
+	}
+}
+
 // captureSlogWarnings routes the default slog logger to a buffer for the duration of t.
 func captureSlogWarnings(t *testing.T) *bytes.Buffer {
 	t.Helper()

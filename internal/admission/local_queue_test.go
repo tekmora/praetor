@@ -165,7 +165,7 @@ func plantParkedQueueOverflow(t *testing.T, dir string, allLive bool) string {
 // parkFixtureTicket creates a locked parked ticket whose file and lock are cleaned up when the test ends.
 func parkFixtureTicket(t *testing.T, root *os.Root, at int) *localTicket {
 	t.Helper()
-	ticket, err := createWaitTicket(root, time.Unix(0, int64(at)))
+	ticket, err := createWaitTicket(root, time.Unix(0, int64(at)), "")
 	if err != nil {
 		t.Fatal(err)
 	}

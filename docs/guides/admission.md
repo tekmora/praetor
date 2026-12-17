@@ -56,8 +56,26 @@ wrong mode, and any entry at `/run/user/<uid>` that is not the user's own 0700 d
 cannot be read, is refused rather than skipped, since it may hold live leases.
 When all slots are occupied, the caller polls until a lease is released or `--wait`
 expires. The refusal names the occupancy, for example `admit: local builders 3 of 3 busy`.
-Waiters are not queued: each one polls, so a newcomer can take a slot an earlier waiter
-was waiting for, and every waiter is bounded by its own `--wait`.
+Waiters queue: each holds a ticket in the first lease directory, named by its request time
+and locked while it waits (`internal/admission/local_queue.go`). A free slot goes only to
+the first waiting tickets in queue order, as many as slots are free; a newer waiter that
+polls first is held with the number of tickets ahead of it. A dead waiter's ticket is
+removed, and a waiter whose own host check fails parks its ticket, holding no one up, and
+takes its place back by request time once the check passes. Every waiter is still bounded
+by its own `--wait`.
+
+The queue order has two fair-share tiers before request time: tickets of sessions that
+hold no local lease come first, every other ticket second, each tier in request order. A
+session is the client session the step runs in: `PRAETOR_SESSION_ID` when set, else the
+client's exported session variable (`CLAUDE_CODE_SESSION_ID`, then
+`CLAUDE_CODE_REMOTE_SESSION_ID`), stored only as the first 128 bits of its SHA-256
+(`internal/admission/session_key.go`). The ticket name carries that key; a granted lease
+keeps it in a `.session` file beside the lease, which a stale lease takes along when it is
+removed. A ticket without a session key ranks in the first tier even if its session already
+holds a lease, since no lease can name it. A session alone in the queue still takes every
+free slot: the tiers order waiters and reserve nothing. A lease whose payload or session
+file is oversized or unreadable counts as a held slot of no session, and an oversized one is
+logged once.
 
 Known limits of the local cap, each tracked for a follow-up change:
 
