@@ -455,6 +455,20 @@ def _validate_config(value, pairs):
     return value
 
 
+def _accepted_policy_name(value, field):
+    """Whether Git accepts the remote or base name of the policy.
+
+    A disabled policy uses neither name. There a check that cannot answer refuses nothing, so
+    Stop still checks the linked worktrees; a name Git refuses stays refused.
+    """
+    try:
+        return _valid_ref_name(value[field], remote=field == "remote")
+    except CheckpointError:
+        if value["enabled"]:
+            raise
+        return True
+
+
 def _validate_thresholds_and_refs(value):
     """Validate checkpoint thresholds and check remote and base names in Git."""
     if (
@@ -465,7 +479,7 @@ def _validate_thresholds_and_refs(value):
     ):
         raise CheckpointError("checkpoint thresholds are outside their bounds")
     for field in ("remote", "base"):
-        if not _valid_ref_name(value[field], remote=field == "remote"):
+        if not _accepted_policy_name(value, field):
             raise CheckpointError(f"checkpoint {field} is not a valid Git name")
         # JSON can spell the same Git bytes in two ways; keep the one Git answers are read in.
         value[field] = os.fsdecode(os.fsencode(value[field]))
