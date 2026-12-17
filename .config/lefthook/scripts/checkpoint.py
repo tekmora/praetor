@@ -34,7 +34,6 @@ WORKTREE_COMMAND_TIMEOUT = 1
 LANDED_CHECK_TIMEOUT = 5
 # Seconds for git check-ref-format, the judge of a remote or base name.
 REF_CHECK_TIMEOUT = 5
-MAX_REF_DIAGNOSTIC_BYTES = 512
 PULL_REQUEST_TIMEOUT = 2
 # gh 2.100.0 requests the first 100 contexts for pr list; equality is incomplete.
 MAX_CHECKS = 100
@@ -112,7 +111,7 @@ def _command_env(index, argv):
         "ls-remote",
     }:
         env = {k: v for k, v in env.items() if not k.startswith("GIT_TRACE")}
-        if argv[1] in {"check-ref-format", "show-ref"}:
+        if argv[1] == "show-ref":
             env["LC_ALL"] = "C"  # Match Git's untranslated ref diagnostics.
     return env
 
@@ -218,64 +217,45 @@ def _git_flag(command, raw):
     return raw == b"true\n"
 
 
-# git check-ref-format, rule 4: no byte below \040 and no DEL. Git prints them as "?" in its
-# refusal, so the refusal could not be recognized by the name.
-REF_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
-
-
-def _valid_ref_name(name, *, remote=False, budget=None):
-    """Check a literal branch name or the namespace of a remote-tracking ref.
-
-    A leading dash could reach later Git calls as an option. Control characters
-    are never valid. Branch shorthand must round-trip without expansion.
-    """
+def _valid_ref_argument(name):
+    """Keep option-like names and unrepresentable arguments out of Git calls."""
     if (
         not isinstance(name, str)
         or not 1 <= len(name) <= 200
         or name.startswith("-")
-        or REF_CONTROL.search(name)
+        or "\0" in name
     ):
         return False
-    expected = f"refs/remotes/{name}/x" if remote else name
     try:
-        expected_bytes = os.fsencode(expected)
+        # Restrict surrogates to byte escapes even where fsencode uses surrogatepass.
+        name.encode("utf-8", "surrogateescape")
+        os.fsencode(name)
     except UnicodeEncodeError:
         return False
-    args = ("--normalize", expected) if remote else ("--branch", name)
+    return True
+
+
+def _valid_ref_name(name, *, remote=False, budget=None):
+    """Check a literal full ref without expanding branch shorthand."""
+    if not _valid_ref_argument(name) or (not remote and name == "HEAD"):
+        return False
+    ref = f"refs/remotes/{name}/x" if remote else f"refs/heads/{name}"
     result = _git(
         Path(__file__).resolve().parent,
         "check-ref-format",
-        *args,
+        ref,
         timeout=REF_CHECK_TIMEOUT,
         ref_check=True,
         budget=budget,
     )
-    return _ref_check_answer(result, expected_bytes, remote)
-
-
-def _ref_check_answer(result, expected_bytes, remote):
-    """Distinguish a literal echo, a Git refusal and an unexpected command failure."""
-    if result.returncode == 0:
-        echoed = _git_text("check-ref-format", result.stdout)
-        return os.fsencode(echoed) == expected_bytes
-    if _ref_check_refused(result, expected_bytes, remote):
-        return False
-    diagnostic = result.stderr.partition(b"\n")[0][:MAX_REF_DIAGNOSTIC_BYTES]
+    if result.returncode in (0, 1) and not result.stdout and not result.stderr:
+        return result.returncode == 0
+    diagnostic = result.stderr[:512].partition(b"\n")[0]
     detail = diagnostic.decode("utf-8", "replace")
     raise CheckpointError(
         f"Git name check failed: git check-ref-format exited {result.returncode}"
         + (f": {detail}" if detail else "")
     )
-
-
-def _ref_check_refused(result, expected, remote):
-    """Recognize Git's silent ref refusal and its explicit branch refusal."""
-    if result.stdout:
-        return False
-    if remote:
-        return result.returncode == 1 and not result.stderr
-    refusal = b"fatal: '%s' is not a valid branch name\n" % expected
-    return result.returncode == 128 and result.stderr == refusal
 
 
 # Descriptor-relative opens are how the policy path is confined: each component is opened

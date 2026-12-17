@@ -129,6 +129,7 @@ class CheckpointRemote(unittest.TestCase):
                 )
 
     def test_migration_hint_quotes_literal_remote_names(self):
+        """The repair command quotes a remote name the shell would expand."""
         for remote, quoted in (
             ("team$HOME", "'team$HOME'"),
             ("team's", "'team'\"'\"'s'"),
