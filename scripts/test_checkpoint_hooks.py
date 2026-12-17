@@ -133,6 +133,7 @@ class CheckpointRemote(unittest.TestCase):
         for remote, quoted in (
             ("team$HOME", "'team$HOME'"),
             ("team's", "'team'\"'\"'s'"),
+            ("%USERNAME%", "%USERNAME%"),
         ):
             hint = f"git remote set-url {quoted} git@github.com:new/demo.git"
             for posix in (True, False):
@@ -145,6 +146,7 @@ class CheckpointRemote(unittest.TestCase):
                         "git@github.com:old/demo.git", "new/demo", remote
                     )
                 self.assertEqual(hint in str(failure.exception), posix)
+                self.assertEqual("set-url" in str(failure.exception), posix)
 
     def test_exact_origin_accepted(self):
         """The configured repository itself passes."""

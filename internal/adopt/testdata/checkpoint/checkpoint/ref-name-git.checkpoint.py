@@ -977,7 +977,8 @@ def _content_in_base(path, cfg, budget, base=None, head=None):
     the index lives in a temporary folder outside the repository.
     """
     remote, base = cfg.get("remote") or "origin", base or cfg.get("base") or "main"
-    base_oid = _resolve_ref(path, f"refs/remotes/{remote}/{base}", budget)
+    base_ref = f"refs/remotes/{remote}/{base}"
+    base_oid = _resolve_ref(path, base_ref, budget)
     if not base_oid:
         return False
     head = head or _resolve_ref(path, "HEAD", budget)
@@ -987,8 +988,12 @@ def _content_in_base(path, cfg, budget, base=None, head=None):
     fork = _git_oid("merge-base", _git(path, "merge-base", base_oid, head, **limits))
     patch = _git(path, "diff", "--binary", *WORKTREE_DIFF, fork, head, "--", **limits)
     landed = not patch or _reverse_applies(path, base_oid, patch, budget)
-    # A commit made meanwhile is not part of the proof.
-    return landed and _resolve_ref(path, "HEAD", budget) == head
+    # A commit or fetch made meanwhile is not part of the proof.
+    return (
+        landed
+        and _resolve_ref(path, base_ref, budget) == base_oid
+        and _resolve_ref(path, "HEAD", budget) == head
+    )
 
 
 def _reverse_applies(path, base_oid, patch, budget):
@@ -1349,7 +1354,8 @@ def _remote_repair(remote, repository):
         return ""
     target = shlex.quote(f"git@github.com:{repository}.git")
     name = shlex.quote(remote)
-    if not POSIX and name != remote:  # shlex quotes for a POSIX shell only
+    # shlex quotes for a POSIX shell only; cmd expands %NAME% even inside quotes.
+    if not POSIX and not re.fullmatch(r"[A-Za-z0-9._/-]+", remote):
         return ""
     return f"; update {name} with: git remote set-url {name} {target}"
 
