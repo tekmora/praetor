@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Read-only periodic checkpoint and draft-publication planner."""
 
 import argparse
@@ -80,8 +79,8 @@ class CheckpointError(Exception):
     """A bounded, actionable planner failure."""
 
 
-def _command_env(index, ref_check):
-    """Isolate repository selection and use untranslated Git diagnostics for ref checks."""
+def _command_env(index, argv):
+    """Isolate repository selection and keep Git trace output out of ref diagnostics."""
     env = dict(os.environ)
     for key in (
         "GIT_DIR",
@@ -97,8 +96,15 @@ def _command_env(index, ref_check):
     )
     if index is not None:
         env["GIT_INDEX_FILE"] = str(index)
-    if ref_check:
-        env["LC_ALL"] = "C"  # Match Git's untranslated branch refusal diagnostic.
+    if argv[0] == "git" and argv[1] in {
+        "check-ref-format",
+        "rev-parse",
+        "symbolic-ref",
+        "ls-remote",
+    }:
+        env = {k: v for k, v in env.items() if not k.startswith("GIT_TRACE")}
+        if argv[1] == "check-ref-format":
+            env["LC_ALL"] = "C"  # Match Git's untranslated branch refusal diagnostic.
     return env
 
 
@@ -111,18 +117,28 @@ def _run(
     timeout=None,
     index=None,
     ref_check=False,
+    budget=None,
 ):
     """Run a bounded command, retaining exit status and stderr for ref checks."""
     try:
-        return run_bounded(
+        # A partial adoption can leave the preceding common.py beside this planner.
+        if "capture_result" not in (run_bounded.__kwdefaults__ or {}):
+            raise HookError(
+                "common.py lacks run_bounded capture_result. Rerun praetorctl adopt."
+            )
+        limit = timeout if timeout is not None else (15 if network else TIMEOUT)
+        result = run_bounded(
             argv,
             cwd=root,
-            timeout=timeout if timeout is not None else (15 if network else TIMEOUT),
+            timeout=budget.timeout(limit) if budget else limit,
             max_output=MAX_OUTPUT,
             allowed=allowed,
-            env=_command_env(index, ref_check),
+            env=_command_env(index, argv),
             capture_result=ref_check,
         )
+        if budget and time.monotonic() >= budget.expires:
+            raise HookError("worktree check budget exhausted")
+        return result
     except HookError as error:
         prefix = "Git name check failed: " if ref_check else ""
         raise CheckpointError(prefix + str(error)) from error
@@ -133,7 +149,7 @@ def _git(root, *args, **kwargs):
     return _run(["git", *args], root, **kwargs)
 
 
-def _valid_ref_name(name, *, remote=False):
+def _valid_ref_name(name, *, remote=False, budget=None):
     """Check a literal branch name or the namespace of a remote-tracking ref.
 
     A leading dash could reach later Git calls as an option. A NUL cannot be
@@ -154,6 +170,7 @@ def _valid_ref_name(name, *, remote=False):
         *args,
         timeout=REF_CHECK_TIMEOUT,
         ref_check=True,
+        budget=budget,
     )
     expected_bytes = os.fsencode(expected)
     if result.returncode == 0:
@@ -597,13 +614,14 @@ def _open_worktree_text(root):
     return raw.decode("utf-8", errors="replace")
 
 
-def _remote_ref_exists(path, ref):
+def _remote_ref_exists(path, ref, budget=None):
     """Whether a remote-tracking ref exists locally, with a bounded Git call."""
     raw = _run(
         ["git", "rev-parse", "--verify", "--quiet", ref],
         path,
         allowed=(0, 1),
         timeout=WORKTREE_COMMAND_TIMEOUT,
+        budget=budget,
     )
     return bool(raw.strip())
 
@@ -877,7 +895,7 @@ def _public_change_reason(path):
         return [str(error)]
 
 
-def _content_in_base(path, cfg, base=None):
+def _content_in_base(path, cfg, budget, base=None):
     """Whether the worktree's net change since its merge base is already in the remote base.
 
     A branch that landed through a squash or a train has neither a remote copy of its commits
@@ -887,38 +905,52 @@ def _content_in_base(path, cfg, base=None):
     """
     remote, base = cfg.get("remote") or "origin", base or cfg.get("base") or "main"
     base_ref = f"refs/remotes/{remote}/{base}"
-    if not _remote_ref_exists(path, base_ref):
+    if not _remote_ref_exists(path, base_ref, budget):
         return False
-    fork = _git(path, "merge-base", base_ref, "HEAD", timeout=LANDED_CHECK_TIMEOUT)
+    fork = _git(
+        path,
+        "merge-base",
+        base_ref,
+        "HEAD",
+        timeout=LANDED_CHECK_TIMEOUT,
+        budget=budget,
+    )
     diff = ["diff", "--binary", *WORKTREE_DIFF, fork.decode().strip(), "HEAD"]
-    patch = _git(path, *diff, timeout=LANDED_CHECK_TIMEOUT)
-    return not patch.strip() or _reverse_applies(path, base_ref, patch)
+    patch = _git(path, *diff, timeout=LANDED_CHECK_TIMEOUT, budget=budget)
+    return not patch.strip() or _reverse_applies(path, base_ref, patch, budget)
 
 
-def _reverse_applies(path, base_ref, patch):
+def _reverse_applies(path, base_ref, patch, budget):
     """Whether patch applies in reverse to base_ref, on an index in a temporary folder."""
     with tempfile.TemporaryDirectory(prefix="praetor-landed-") as scratch:
         index = Path(scratch) / "index"
         change = Path(scratch) / "change.patch"
         change.write_bytes(patch)
-        _git(path, "read-tree", base_ref, index=index, timeout=LANDED_CHECK_TIMEOUT)
+        _git(
+            path,
+            "read-tree",
+            base_ref,
+            index=index,
+            timeout=LANDED_CHECK_TIMEOUT,
+            budget=budget,
+        )
         check = ["apply", "--check", "--reverse", "--cached", str(change)]
         try:
-            _git(path, *check, index=index, timeout=LANDED_CHECK_TIMEOUT)
+            _git(path, *check, index=index, timeout=LANDED_CHECK_TIMEOUT, budget=budget)
         except CheckpointError:
             return False
     return True
 
 
-def _landed(path, cfg):
+def _landed(path, cfg, budget):
     """_content_in_base, failing closed: a check that cannot run leaves the worktree judged."""
     try:
-        return _content_in_base(path, cfg)
+        return _content_in_base(path, cfg, budget)
     except (CheckpointError, ValueError, OSError):
         return False
 
 
-def _landed_by_pull_request(path, cfg, marks):
+def _landed_by_pull_request(path, cfg, marks, budget):
     """Whether a merged pull request carried this HEAD, or put its change into the PR's base.
 
     Pull requests land on more bases than the configured one (an operations repository lands on
@@ -930,11 +962,14 @@ def _landed_by_pull_request(path, cfg, marks):
     if not merged:
         return False
     try:
-        head = _git(path, "rev-parse", "HEAD", timeout=WORKTREE_COMMAND_TIMEOUT)
+        head = _git(
+            path, "rev-parse", "HEAD", timeout=WORKTREE_COMMAND_TIMEOUT, budget=budget
+        )
         if head.decode().strip() in {oid for oid, _base in merged}:
             return True
         return any(
-            _valid_ref_name(base) and _content_in_base(path, cfg, base)
+            _valid_ref_name(base, budget=budget)
+            and _content_in_base(path, cfg, budget, base)
             for _oid, base in merged
         )
     except (CheckpointError, ValueError, OSError):
@@ -972,9 +1007,9 @@ def _worktree_pr_needed(path, cfg, reasons):
         return ""
 
 
-def _judge_worktree(root, cfg, entry, path, deadline):
+def _judge_worktree(root, cfg, entry, path, budget):
     """Return one worktree's unfinished reasons and the kind of PR check it needs."""
-    if time.monotonic() >= deadline:
+    if time.monotonic() >= budget.expires:
         return (
             entry,
             ["pull request state not verified (worktree check budget exhausted)"],
@@ -983,7 +1018,7 @@ def _judge_worktree(root, cfg, entry, path, deadline):
     reasons = _public_change_reason(path)
     if entry.get("gate_reason"):
         reasons.append(entry["gate_reason"])
-    if not reasons and _landed(path, cfg):
+    if not reasons and _landed(path, cfg, budget):
         return entry, [], ""
     needs_pr = _worktree_pr_needed(path, cfg, reasons)
     return entry, reasons, needs_pr
@@ -1024,13 +1059,13 @@ def _ordered_map(fn, items):
     return results
 
 
-def _judge_worktree_candidates(root, cfg, candidates, deadline):
+def _judge_worktree_candidates(root, cfg, candidates, budget):
     """Separate unfinished records from branches requiring bounded PR state reads.
 
     Pushed candidates come first, so landed ones never take the three explicit-head probes a
     pushed branch outside the listing needs; a detached HEAD names no branch to look up.
     """
-    jobs = [(cfg, entry, path, deadline) for entry, path in candidates]
+    jobs = [(cfg, entry, path, budget) for entry, path in candidates]
     results = _ordered_map(lambda job: _judge_worktree(root, *job), jobs)
     records = [(entry, reasons) for entry, reasons, _ in results]
     pr_candidates = []
@@ -1041,7 +1076,7 @@ def _judge_worktree_candidates(root, cfg, candidates, deadline):
     return records, pr_candidates
 
 
-def _apply_pull_request_states(cfg, pr_candidates, states):
+def _apply_pull_request_states(cfg, pr_candidates, states, budget):
     """Judge each candidate by its branch's PR states; return the unverified pushed count.
 
     A landed candidate keeps its unpublished-commit reason unless a merged pull request shows
@@ -1053,7 +1088,9 @@ def _apply_pull_request_states(cfg, pr_candidates, states):
     for entry, reasons, kind in pr_candidates:
         state = states.get(entry["branch"])
         if kind == "landed":
-            if state and _landed_by_pull_request(Path(entry["path"]), cfg, state):
+            if state and _landed_by_pull_request(
+                Path(entry["path"]), cfg, state, budget
+            ):
                 reasons.clear()
         elif state is None or "UNVERIFIED" in state:
             reasons.append("pull request state not verified")
@@ -1082,17 +1119,17 @@ def _git_common_dir(root):
 
 def _unfinished_worktree_records(root, cfg):
     """Observe recent worktrees; return records, skip note, unverified count."""
-    deadline = time.monotonic() + WORKTREE_CHECK_BUDGET
+    budget = HookBudget(WORKTREE_CHECK_BUDGET)
     common_dir = _git_common_dir(root)
     owned = _session_owned_worktrees(common_dir)
     candidates = _recent_unnamed_worktrees(
         root, common_dir, _open_worktree_text(root), time.time(), owned=owned
     )
-    records, pr_candidates = _judge_worktree_candidates(root, cfg, candidates, deadline)
+    records, pr_candidates = _judge_worktree_candidates(root, cfg, candidates, budget)
     states, skipped = _pull_request_states(
-        root, cfg, [item[0]["branch"] for item in pr_candidates], deadline
+        root, cfg, [item[0]["branch"] for item in pr_candidates], budget.expires
     )
-    unverified_pushed = _apply_pull_request_states(cfg, pr_candidates, states)
+    unverified_pushed = _apply_pull_request_states(cfg, pr_candidates, states, budget)
     unfinished = [(entry, reasons) for entry, reasons in records if reasons]
     if owned is None:
         for _entry, reasons in unfinished:
@@ -1168,11 +1205,7 @@ def _push_transport_disabled(root, cfg):
         url = _remote_url(root, cfg["remote"])
     except CheckpointError:
         return False
-    if (
-        url.startswith("git@")
-        or url.startswith("ssh://")
-        or urlsplit(url).scheme == "ssh"
-    ):
+    if url.startswith(("git@", "ssh://")) or urlsplit(url).scheme == "ssh":
         return _ssh_transport_disabled(url)
     if urlsplit(url).scheme != "https" or os.environ.get("GIT_TERMINAL_PROMPT") != "0":
         return False
@@ -1248,31 +1281,23 @@ def _remote_refs(root, cfg, branch):
     """Read the remote branch and base object IDs within observation bounds."""
     branch_ref = f"refs/heads/{branch}"
     base_ref = f"refs/heads/{cfg['base']}"
-    lines = (
-        _git(
-            root,
-            "ls-remote",
-            "--heads",
-            cfg["remote"],
-            branch_ref,
-            base_ref,
-            network=True,
-        )
-        .decode()
-        .splitlines()
+    raw = _git(
+        root, "ls-remote", "--heads", cfg["remote"], branch_ref, base_ref, network=True
     )
+    expected = {os.fsencode(ref): ref for ref in (branch_ref, base_ref)}
+    lines = raw.split(b"\n")
+    if lines.pop():  # A nonempty tail is a truncated record.
+        raise CheckpointError("remote branch/base response is malformed")
     refs = {}
     for line in lines:
-        fields = line.split()
-        if (
-            len(fields) != 2
-            or not OID.fullmatch(fields[0])
-            or fields[1] not in {branch_ref, base_ref}
-        ):
+        raw_oid, tab, name = line.partition(b"\t")
+        oid = raw_oid.decode("ascii", "replace")
+        if not tab or not OID.fullmatch(oid) or name not in expected:
             raise CheckpointError("remote branch/base response is malformed")
-        if fields[1] in refs:
+        ref = expected[name]
+        if ref in refs:
             raise CheckpointError("remote branch/base response contains duplicate refs")
-        refs[fields[1]] = fields[0]
+        refs[ref] = oid
     return refs, branch_ref, base_ref
 
 
