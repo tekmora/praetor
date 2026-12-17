@@ -385,6 +385,25 @@ class CheckpointTests(unittest.TestCase):
                 with expected:
                     checkpoint._validate_thresholds_and_refs(dict(CONFIG, enabled=enabled))
 
+    def test_disabled_policy_without_name_answer_still_checks_linked_worktrees(self):
+        """Stop names unfinished work of a linked worktree although no name check answers."""
+        path = self.add_linked_worktree()
+        (path / "work.txt").write_text("open\n", encoding="utf-8")
+        git(path, "add", "work.txt")
+        git(path, "commit", "-q", "-m", "unpublished work")
+        self.write_config(dict(CONFIG, enabled=False))
+        original = checkpoint._git
+
+        def fake(root, *args, **kwargs):
+            if args[0] == "check-ref-format":
+                return subprocess.CompletedProcess([], 128, b"", b"fatal: failure\n")
+            return original(root, *args, **kwargs)
+
+        with mock.patch.object(checkpoint, "_git", side_effect=fake):
+            result, _ = self.observe_worktrees()
+        self.assertEqual(result["publication_status"], "disabled")
+        self.assertEqual(result["unfinished_worktrees"][0]["path"], str(path.resolve()))
+
     def add_linked_worktree(self, branch="checkpoint/orphan"):
         suffix = "-linked-worktree" if branch == "checkpoint/orphan" else f"-linked-worktree-{branch.replace('/', '-')}"
         path = self.root.parent / (self.root.name + suffix)
@@ -1712,6 +1731,30 @@ class CheckpointTests(unittest.TestCase):
                       git(self.root, "ls-remote", "--heads", ".", "refs/heads/main").stdout)
         refs, _, base = checkpoint._remote_refs(self.root, cfg, "topic")
         self.assertEqual(list(refs), [base])
+
+    def test_remote_refs_keep_a_requested_name_that_ends_like_the_other(self):
+        """The tail rule never drops the branch or base itself, whichever one ends in the other."""
+        head = git(self.root, "rev-parse", "HEAD").stdout.decode().strip()
+        nested = "checkpoint/refs/heads/main"
+        for name in (nested, "archive/refs/heads/main"):
+            git(self.root, "branch", name, "HEAD")
+        for branch, base in ((nested, "main"), ("main", nested)):
+            with self.subTest(branch=branch, base=base):
+                cfg = dict(CONFIG, remote=str(self.root), base=base)
+                refs, branch_ref, base_ref = checkpoint._remote_refs(self.root, cfg, branch)
+                self.assertEqual(refs, {branch_ref: head, base_ref: head})
+                status, _ = checkpoint._branch_publication(self.root, head, refs.get(branch_ref))
+                self.assertNotEqual(status, "due_push")
+
+    def test_remote_refs_refuse_a_requested_name_twice(self):
+        """A repeated exact record is refused, also where the names end in each other."""
+        nested, oid = b"refs/heads/checkpoint/refs/heads/main", b"1" * 40
+        raw = b"".join(oid + b"\t" + name + b"\n" for name in (nested, b"refs/heads/main", nested))
+        with (
+            mock.patch.object(checkpoint, "_git", return_value=raw),
+            self.assertRaisesRegex(checkpoint.CheckpointError, "duplicate refs"),
+        ):
+            checkpoint._remote_refs(self.root, dict(CONFIG, base="main"), "checkpoint/refs/heads/main")
 
     def review_fixture(self):
         head, base = self.publication_fixture()
