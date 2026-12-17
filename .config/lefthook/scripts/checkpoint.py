@@ -218,17 +218,22 @@ def _git_flag(command, raw):
     return raw == b"true\n"
 
 
+# git check-ref-format, rule 4: no byte below \040 and no DEL. Git prints them as "?" in its
+# refusal, so the refusal could not be recognized by the name.
+REF_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+
 def _valid_ref_name(name, *, remote=False, budget=None):
     """Check a literal branch name or the namespace of a remote-tracking ref.
 
-    A leading dash could reach later Git calls as an option. A NUL cannot be
-    passed as an argument. Branch shorthand must round-trip without expansion.
+    A leading dash could reach later Git calls as an option. Control characters
+    are never valid. Branch shorthand must round-trip without expansion.
     """
     if (
         not isinstance(name, str)
         or not 1 <= len(name) <= 200
         or name.startswith("-")
-        or "\x00" in name
+        or REF_CONTROL.search(name)
     ):
         return False
     expected = f"refs/remotes/{name}/x" if remote else name
@@ -720,6 +725,7 @@ def _rev_list_count(path, *refs, budget=None):
         "HEAD",
         "--not",
         *refs,
+        "--",
         timeout=WORKTREE_COMMAND_TIMEOUT,
         budget=budget,
     )
@@ -1779,7 +1785,7 @@ def _commit_due(root, cfg, event, head, public):
     """Determine whether age, file count or the stop event requires a commit."""
     age = (
         time.time()
-        - _git_numbers("show", _git(root, "show", "-s", "--format=%ct", head))[0]
+        - _git_numbers("show", _git(root, "show", "-s", "--format=%ct", head, "--"))[0]
         if head
         else cfg["commit_after_minutes"] * 60
     )

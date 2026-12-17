@@ -100,6 +100,14 @@ def git_accepts(name):
     raise AssertionError(f"unexpected git check-ref-format answer: {done!r}")
 
 
+def git_accepts_bytes_of(name):
+    """Whether git check-ref-format accepts name below refs/heads, by exit status alone."""
+    with tempfile.TemporaryDirectory() as folder:
+        git(folder, "init", "-q")
+        done = git(folder, "check-ref-format", f"refs/heads/{name}", check=False)
+    return done.returncode == 0
+
+
 def old_rule(name):
     """The pattern and substring checks checkpoint.py used before git judged the names."""
     import re
@@ -569,6 +577,26 @@ class CheckpointTests(unittest.TestCase):
             self.assertTrue(checkpoint._landed_by_pull_request(path, CONFIG, marks, budget))
         self.assertTrue(any("controller" in call.args for call in calls.call_args_list))
         self.assertFalse(any("a\x00b" in call.args for call in calls.call_args_list))
+
+    def test_control_characters_in_merged_base_do_not_hide_later_landing(self):
+        """Git's refusal prints them as "?", so it cannot be matched by name: they are refused before Git."""
+        self.landed_elsewhere(base_line="landed\n")
+        for bad in ("bad\rname", "bad\x1bname", "bad\x7fname", "bad\nname"):
+            marks = [("MERGED", "1" * 40, bad), ("MERGED", "2" * 40, "controller")]
+            budget = common.HookBudget(checkpoint.WORKTREE_CHECK_BUDGET)
+            with self.subTest(bad=ascii(bad)):
+                self.assertFalse(git_accepts_bytes_of(bad))
+                self.assertTrue(
+                    checkpoint._landed_by_pull_request(self.external_paths[-1], CONFIG, marks, budget)
+                )
+        self.assertTrue(checkpoint._valid_ref_name("a~b".replace("~", "\x80")))
+
+    def test_file_named_like_the_head_commit_is_no_revision(self):
+        head = git(self.root, "rev-parse", "HEAD").stdout.decode().strip()
+        (self.root / head).write_text("a path, not a commit\n")
+        result = checkpoint.inspect_checkpoint(self.root, "stop")
+        self.assertNotIn("error", result)
+        self.assertEqual(checkpoint._rev_list_count(self.root, head), 0)
 
     def test_unencodable_merged_base_does_not_hide_later_landing(self):
         self.landed_elsewhere(base_line="landed\n")
