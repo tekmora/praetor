@@ -709,6 +709,63 @@ class CheckpointTests(unittest.TestCase):
                         self.assertNotIn(ref, call.args)
                         self.assertNotIn("HEAD", call.args)
 
+    def test_base_without_common_history_does_not_hide_a_landing(self):
+        """Merged bases are judged one by one: an unrelated one is no match, a failing Git is no proof."""
+        self.landed_elsewhere(base_line="landed\n")
+        path = self.external_paths[-1]
+        orphan = git(path, "commit-tree", "-m", "unrelated", "HEAD^{tree}").stdout.decode().strip()
+        git(path, "update-ref", "refs/remotes/origin/release/\u00e9", orphan)
+        marks = [("MERGED", "1" * 40, "release/\u00e9"), ("MERGED", "2" * 40, "controller")]
+        for order in (marks, marks[::-1]):
+            budget = common.HookBudget(checkpoint.WORKTREE_CHECK_BUDGET)
+            self.assertTrue(checkpoint._landed_by_pull_request(path, CONFIG, order, budget))
+        budget = common.HookBudget(checkpoint.WORKTREE_CHECK_BUDGET)
+        self.assertFalse(checkpoint._landed_by_pull_request(path, CONFIG, marks[:1], budget))
+        real = checkpoint._git
+
+        def broken(root, *args, **kwargs):
+            """Fail merge-base the way a damaged repository does."""
+            if args[0] == "merge-base":
+                return subprocess.CompletedProcess(args, 128, b"", b"fatal: bad object\n")
+            return real(root, *args, **kwargs)
+
+        with mock.patch.object(checkpoint, "_git", side_effect=broken):
+            budget = common.HookBudget(checkpoint.WORKTREE_CHECK_BUDGET)
+            self.assertFalse(checkpoint._landed_by_pull_request(path, CONFIG, marks[1:], budget))
+
+    def test_fetch_during_the_pull_request_check_is_not_verified(self):
+        """A tracking ref that moves between the counts leaves the worktree unfinished."""
+        head = git(self.root, "rev-parse", "HEAD").stdout.decode().strip()
+        branch = checkpoint._branch(self.root)
+        later = git(self.root, "commit-tree", "-p", head, "-m", "later", "HEAD^{tree}").stdout.decode().strip()
+        for moved in (branch, "main"):
+            for name in (branch, "main"):
+                git(self.root, "update-ref", f"refs/remotes/origin/{name}", head)
+            real = checkpoint._rev_list_count
+
+            def fetch(path, *refs, moved=moved, **kwargs):
+                """Move one tracking ref while the commits are counted."""
+                git(self.root, "update-ref", f"refs/remotes/origin/{moved}", later)
+                return real(path, *refs, **kwargs)
+
+            budget = common.HookBudget(checkpoint.WORKTREE_CHECK_BUDGET)
+            cfg = dict(CONFIG, remote="origin", base="main")
+            self.assertFalse(checkpoint._worktree_base_ahead(self.root, cfg, budget))
+            with (
+                self.subTest(moved=moved),
+                mock.patch.object(checkpoint, "_rev_list_count", side_effect=fetch),
+                self.assertRaisesRegex(checkpoint.CheckpointError, "moved during the worktree check"),
+            ):
+                checkpoint._worktree_base_ahead(self.root, cfg, budget)
+
+    def test_head_moved_after_its_merged_pull_request_matched_is_no_proof(self):
+        """A merged pull request proves the HEAD it carried, not a commit made after the match."""
+        head, marks = "1" * 40, [("MERGED", "1" * 40, "controller")]
+        budget = common.HookBudget(checkpoint.WORKTREE_CHECK_BUDGET)
+        for answers, landed in (([head, head], True), ([head, "2" * 40], False)):
+            with mock.patch.object(checkpoint, "_resolve_ref", side_effect=answers):
+                self.assertIs(checkpoint._landed_by_pull_request(self.root, CONFIG, marks, budget), landed)
+
     def test_base_moved_during_the_landing_check_is_no_proof(self):
         """A fetched revert of the landed change leaves the worktree unfinished."""
         self.landed_elsewhere(base_line="landed\n")
@@ -865,11 +922,11 @@ class CheckpointTests(unittest.TestCase):
 
         def slow_git(args, *, timeout, capture_result=False, **kwargs):
             calls.append((args[1], timeout))
+            if args[1] == "merge-base":
+                clock.return_value += 0.25
             if capture_result:
                 value = b"" if args[1] == "check-ref-format" else b"0" * 40 + b"\n"
                 return subprocess.CompletedProcess(args, 0, value, b"")
-            if args[1] == "merge-base":
-                clock.return_value += 0.25
             if args[1] == "diff":
                 clock.return_value += timeout
                 return b""
@@ -1623,9 +1680,20 @@ class CheckpointTests(unittest.TestCase):
             with self.subTest(raw=raw), mock.patch.object(checkpoint, "_git", return_value=raw):
                 with self.assertRaises(checkpoint.CheckpointError):
                     checkpoint._remote_refs(self.root, CONFIG, "topic")
-        for raw, expected in ((b"", {}), (record, {"refs/heads/main": oid.decode()})):
+        tail = oid + b"\trefs/heads/archive/refs/heads/main\n"
+        for raw, expected in ((b"", {}), (record, {"refs/heads/main": oid.decode()}), (tail, {}),
+                              (tail + record, {"refs/heads/main": oid.decode()})):
             with mock.patch.object(checkpoint, "_git", return_value=raw):
                 self.assertEqual(checkpoint._remote_refs(self.root, CONFIG, "topic")[0], expected)
+
+    def test_remote_refs_skip_names_that_only_end_like_the_request(self):
+        """Git itself answers a request with every ref whose name ends in it."""
+        git(self.root, "branch", "archive/refs/heads/main", "HEAD")
+        cfg = dict(CONFIG, remote=str(self.root), base="main")
+        self.assertIn(b"refs/heads/archive/refs/heads/main\n",
+                      git(self.root, "ls-remote", "--heads", ".", "refs/heads/main").stdout)
+        refs, _, base = checkpoint._remote_refs(self.root, cfg, "topic")
+        self.assertEqual(list(refs), [base])
 
     def review_fixture(self):
         head, base = self.publication_fixture()
@@ -2018,6 +2086,31 @@ class CheckpointTests(unittest.TestCase):
         )
         self.assertFalse(due["deferred"])
         self.assertTrue(due["due"])
+
+
+class ConfigValueTests(unittest.TestCase):
+    """The reader of one `git config --null` value."""
+
+    def test_multiline_credential_helper_is_a_value(self):
+        """Git returns a helper of several lines whole; unset and empty stay apart from it."""
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, git_fixture_env(), clear=True):
+            git(root, "init", "-q")
+
+            def read():
+                """Ask Git the way the transport check does."""
+                return checkpoint._config_value(
+                    checkpoint._git(root, "config", "--null", "--get", "credential.helper", ref_check=True))
+
+            self.assertIsNone(read())
+            for value in ("", "store", "!f() {\n  echo username=x\n}; f"):
+                git(root, "config", "credential.helper", value)
+                self.assertEqual(read(), value.encode())
+
+    def test_malformed_config_answers_are_refused(self):
+        """A cut value, two values or a failing Git are errors, not a missing helper."""
+        for code, out, err in ((0, b"store", b""), (0, b"", b""), (0, b"a\0b\0", b""), (1, b"", b"fatal\n"), (128, b"", b"fatal\n")):
+            with self.subTest(code=code, out=out), self.assertRaises(checkpoint.CheckpointError):
+                checkpoint._config_value(subprocess.CompletedProcess([], code, out, err))
 
 
 class PolicyRoot(unittest.TestCase):

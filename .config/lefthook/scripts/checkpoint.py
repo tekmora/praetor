@@ -109,6 +109,7 @@ def _command_env(index, argv):
         "show-ref",
         "config",
         "ls-remote",
+        "merge-base",
     }:
         env = {k: v for k, v in env.items() if not k.startswith("GIT_TRACE")}
         if argv[1] == "show-ref":
@@ -188,6 +189,16 @@ def _optional_git_text(command, result, *, allow_empty=False):
     if result.returncode:
         raise CheckpointError(f"git {command} exited {result.returncode}")
     return _git_text(command, result.stdout, allow_empty=allow_empty)
+
+
+def _config_value(result):
+    """Read one `git config --null` value, which may hold line feeds; None when it is unset."""
+    if result.returncode == 1 and not result.stdout and not result.stderr:
+        return None
+    value = result.stdout[:-1]
+    if result.returncode or not result.stdout.endswith(b"\0") or b"\0" in value:
+        raise CheckpointError("git config returned a malformed value")
+    return value
 
 
 def _git_oid(command, raw):
@@ -700,6 +711,14 @@ def _resolve_ref(path, ref, budget=None):
     raise CheckpointError(f"git show-ref exited {result.returncode}")
 
 
+def _unmoved(path, refs, budget):
+    """Whether every ref still names the commit a judgement used.
+
+    A commit or fetch made while the check runs is not part of what it proved.
+    """
+    return all(_resolve_ref(path, ref, budget) == oid for ref, oid in refs.items())
+
+
 def _rev_list_count(path, *refs, budget=None):
     """Count HEAD commits outside refs, with a bounded Git call."""
     raw = _git(
@@ -721,16 +740,20 @@ def _worktree_base_ahead(path, cfg, budget):
     branch = _branch(path, timeout=WORKTREE_COMMAND_TIMEOUT, budget=budget)
     if not branch:
         return False
-    remote = cfg["remote"]
-    tip = _resolve_ref(path, f"refs/remotes/{remote}/{branch}", budget)
+    tracking = f"refs/remotes/{cfg['remote']}/"
+    tip = _resolve_ref(path, tracking + branch, budget)
     if not tip:
         return False
-    base = _resolve_ref(path, f"refs/remotes/{remote}/{cfg['base']}", budget)
-    return (
+    base = _resolve_ref(path, tracking + cfg["base"], budget)
+    ahead = (
         bool(base)
         and _rev_list_count(path, tip, budget=budget) == 0
         and _rev_list_count(path, base, budget=budget) > 0
     )
+    used = {tracking + branch: tip, tracking + cfg["base"]: base}
+    if not _unmoved(path, used, budget):
+        raise CheckpointError("a tracking ref moved during the worktree check")
+    return ahead
 
 
 def _pull_request_argv(cfg, branch=None):
@@ -985,15 +1008,13 @@ def _content_in_base(path, cfg, budget, base=None, head=None):
     if not head:
         return False
     limits = {"timeout": LANDED_CHECK_TIMEOUT, "budget": budget}
-    fork = _git_oid("merge-base", _git(path, "merge-base", base_oid, head, **limits))
+    result = _git(path, "merge-base", base_oid, head, ref_check=True, **limits)
+    if _optional_git_text("merge-base", result) is None:
+        return False  # Unrelated histories share no base; another one may still match.
+    fork = _git_oid("merge-base", result.stdout)
     patch = _git(path, "diff", "--binary", *WORKTREE_DIFF, fork, head, "--", **limits)
     landed = not patch or _reverse_applies(path, base_oid, patch, budget)
-    # A commit or fetch made meanwhile is not part of the proof.
-    return (
-        landed
-        and _resolve_ref(path, base_ref, budget) == base_oid
-        and _resolve_ref(path, "HEAD", budget) == head
-    )
+    return landed and _unmoved(path, {base_ref: base_oid, "HEAD": head}, budget)
 
 
 def _reverse_applies(path, base_oid, patch, budget):
@@ -1042,7 +1063,7 @@ def _landed_by_pull_request(path, cfg, marks, budget):
         if not head:
             return False
         if head in {oid for oid, _base in merged}:
-            return True
+            return _unmoved(path, {"HEAD": head}, budget)
         return any(
             _valid_ref_name(base, budget=budget)
             and _content_in_base(path, cfg, budget, base, head)
@@ -1284,8 +1305,9 @@ def _push_transport_disabled(root, cfg):
         return _ssh_transport_disabled(url)
     if urlsplit(url).scheme != "https" or os.environ.get("GIT_TERMINAL_PROMPT") != "0":
         return False
-    result = _git(root, "config", "--get", "credential.helper", ref_check=True)
-    return not _optional_git_text("config", result, allow_empty=True)
+    return not _config_value(
+        _git(root, "config", "--null", "--get", "credential.helper", ref_check=True)
+    )
 
 
 def _forge_token_absent():
@@ -1375,6 +1397,8 @@ def _remote_refs(root, cfg, branch):
     for line in lines:
         raw_oid, tab, name = line.partition(b"\t")
         oid = _git_oid("ls-remote", raw_oid + b"\n")
+        if tab and name.endswith(tuple(b"/" + ref for ref in expected)):
+            continue  # ls-remote matches the tail of a ref name, too.
         if not tab or name not in expected:
             raise CheckpointError("git ls-remote branch/base response is malformed")
         ref = expected[name]
