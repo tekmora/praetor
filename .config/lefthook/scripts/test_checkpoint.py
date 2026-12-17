@@ -19,6 +19,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).parent))
 import checkpoint
 import common
+import launch
 
 
 CONFIG = {
@@ -2291,6 +2292,130 @@ MINIMAL_PYTHON_MODULES = frozenset(
 )
 
 
+class LaunchTests(unittest.TestCase):
+    """Check resolution before a command or a Windows tree kill is dispatched."""
+
+    def setUp(self):
+        """Keep PATH and the system folder entirely inside the fixture."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.env = {"PATH": str(self.root), "SystemRoot": str(self.root), "PATHEXT": ".EXE;.CMD"}
+
+    def executable(self, name):
+        """Create a regular candidate for resolution without executing it."""
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+        path.chmod(0o755)
+        return str(path)
+
+    def test_absolute_and_path(self):
+        """Pass absolute paths through and resolve bare names in the child's PATH."""
+        name = "fixture.exe" if os.name == "nt" else "fixture"
+        path = self.executable(name)
+        self.assertEqual(launch.resolve(path, self.env), path)
+        self.assertEqual(launch.resolve(name, self.env), path)
+        with mock.patch.object(launch.subprocess, "Popen") as start:
+            launch.popen([name, "a b"], env=self.env)
+        start.assert_called_once_with([path, "a b"], env=self.env)
+
+    def test_rejected_programs(self):
+        """A missing program, directory or relative path cannot become an unchecked start."""
+        name = "fixture.exe" if os.name == "nt" else "fixture"
+        self.executable(name)
+        for program in ("missing", str(self.root), "./" + name, "part/" + name):
+            with self.subTest(program=program), self.assertRaises(FileNotFoundError) as failure:
+                launch.run([program], env=self.env, timeout=1)
+            self.assertEqual(failure.exception.filename, program)
+        with self.assertRaises(common.HookError) as failure:
+            common.run_bounded(["lefthook"], env={"PATH": ""})
+        self.assertEqual(str(failure.exception), common.missing_tool_line("lefthook"))
+
+    @unittest.skipIf(os.name == "nt", "Windows uses PATHEXT instead of POSIX execute bits")
+    def test_non_executable(self):
+        """Even an absolute path must be executable."""
+        path = self.root / "denied"
+        path.touch(mode=0o600)
+        with self.assertRaises(FileNotFoundError) as failure:
+            launch.resolve(str(path), self.env)
+        self.assertEqual(failure.exception.filename, str(path))
+
+    def test_windows_extensions(self):
+        """Use PATHEXT order and reject a relative Windows path, including a drive prefix."""
+        self.executable("tool.CMD")
+        first = self.executable("tool.EXE")
+        with mock.patch.object(launch, "WINDOWS", True):
+            self.assertEqual(launch.resolve("tool", self.env), first)
+            self.assertEqual(launch.resolve("tool.EXE", self.env), first)
+            for program in ("tool", r".\tool", "C:tool", self.executable("tool.bad")):
+                with self.subTest(program=program), self.assertRaises(FileNotFoundError):
+                    launch.resolve(program, {**self.env, "PATHEXT": ".COM"})
+
+    def test_tree_killer_ignores_path(self):
+        """Only SystemRoot supplies taskkill, even when PATH offers an executable."""
+        self.executable("taskkill.exe")
+        system = self.executable("System32/taskkill.exe")
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(launch, "run") as run:
+            common._kill_process_tree(mock.Mock(pid=123), 0.5)
+            self.assertEqual(run.call_args.args[0], [system, "/F", "/T", "/PID", "123"])
+            self.assertEqual(run.call_args.kwargs["timeout"], 0.5)
+            run.reset_mock()
+            os.environ["SystemRoot"] = ""
+            child = mock.Mock(pid=123)
+            common._kill_process_tree(child)
+            child.kill.assert_called_once_with()
+            run.assert_not_called()
+
+    def test_installed_plugin_uses_its_own_helper(self):
+        """An outside plugin denies a missing helper even when no engine is installed."""
+        plugin = Path(__file__).resolve().parents[3] / ".agents/plugins/praetor"
+        script = self.root / "praetor_hook.py"
+        shutil.copyfile(plugin / script.name, script)
+        for installed, decision in ((False, "deny"), (True, "allow")):
+            if installed:
+                shutil.copyfile(plugin / "launch.py", self.root / "launch.py")
+            result = subprocess.run(
+                [sys.executable, "-B", str(script), "agy", "pre-tool"],
+                cwd=self.root, env={**git_fixture_env(), "PATH": ""}, input=b"{}",
+                capture_output=True, timeout=10, check=False,
+            )
+            with self.subTest(installed=installed):
+                self.assertEqual(result.returncode, 0, result.stderr)
+                answer = json.loads(result.stdout)
+                self.assertEqual(answer["decision"], decision)
+                if not installed:
+                    self.assertIn("launch.py", answer["reason"])
+                self.assertNotIn(b"Traceback", result.stderr)
+
+    def test_cannot_override_checked_executable(self):
+        """A keyword cannot replace the resolved program or route it through a shell."""
+        for options in ({"shell": True}, {"executable": sys.executable}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                launch.run(["missing"], **options)
+
+    def test_missing_launch_refuses_guard(self):
+        """A partial installation must not produce an approval marker or a traceback."""
+        root = Path(__file__).resolve().parents[3]
+        scripts = self.root / ".config/lefthook/scripts"
+        scripts.mkdir(parents=True)
+        shutil.copyfile(Path(common.__file__), scripts / "common.py")
+        for name, args in (("block_evasion.py", ["git", "status"]), ("command_guard.py", []),
+                           ("praetor_hook.py", ["codex", "pre-tool"])):
+            relative = Path(".config/agent/hooks") / name
+            target = self.root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(root / relative, target)
+            result = subprocess.run([sys.executable, "-B", str(target), *args], input=b"{}",
+                                    capture_output=True, timeout=10, check=False)
+            with self.subTest(name=name):
+                self.assertEqual(result.returncode, 2, result)
+                self.assertIn(b"launch.py", result.stderr)
+                self.assertNotIn(b"Traceback", result.stderr)
+                self.assertNotIn(b"allow", result.stdout)
+                self.assertNotIn(b"PRAETOR_COMMAND_POLICY_OK", result.stdout)
+
+
 class MinimalPythonBundle(unittest.TestCase):
     """The checkpoint bundle imports only modules python3-minimal provides, and runs its checks
     in parallel without concurrent.futures."""
@@ -2321,10 +2446,10 @@ class MinimalPythonBundle(unittest.TestCase):
                 found |= {alias.name.split(".")[0] for alias in node.names}
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
                 found.add(node.module.split(".")[0])
-        return found - {"checkpoint", "common"}
+        return found - {"checkpoint", "common", "checkpoint_session", "launch"}
 
     def test_bundle_imports_only_minimal_python_modules(self):
-        for name in ("checkpoint.py", "common.py"):
+        for name in ("checkpoint.py", "common.py", "checkpoint_session.py", "launch.py"):
             with self.subTest(name=name):
                 extra = self.bundle_imports(name) - MINIMAL_PYTHON_MODULES
                 self.assertFalse(extra, f"{name} imports modules python3-minimal lacks: {sorted(extra)}")

@@ -24,6 +24,20 @@ import (
 // exactly as long as that file: the change that deletes the adapters deletes this test.
 var pythonGuard = filepath.Join("..", "..", ".config", "agent", "hooks", "block_evasion.py")
 
+// guardFixture writes a modified engine guard with its actual process launcher.
+func guardFixture(t *testing.T, data []byte) string {
+	t.Helper()
+	root := t.TempDir()
+	const guard = ".config/agent/hooks/block_evasion.py"
+	helper, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(launchModule)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeHookFile(t, root, launchModule, string(helper))
+	writeHookFile(t, root, guard, string(data))
+	return filepath.Join(root, filepath.FromSlash(guard))
+}
+
 // guardEnvironment is the child environment of the Python guard: enough to start an
 // interpreter on every OS, and none of the Lefthook variables the guard itself judges.
 func guardEnvironment(extra ...string) []string {
@@ -216,10 +230,7 @@ func TestRefusalDriftFailsOnAChangedWord(t *testing.T) {
 	if bytes.Equal(drifted, source) {
 		t.Fatal("the guard no longer carries the evasion refusal this test changes")
 	}
-	script := filepath.Join(t.TempDir(), "block_evasion.py")
-	if err := os.WriteFile(script, drifted, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	script := guardFixture(t, drifted)
 	evasion := refusalCases()[0]
 	python := runGuardScript(t, interpreter, script, commandPayload(t, map[string]any{"tool_input": map[string]string{"command": evasion.command}}), nil, guardEnvironment())
 	if python.exit == 0 || refusalDrift(evasion.name, python.stderr, evasion.want) == "" {
@@ -839,10 +850,7 @@ func TestParityEvasionArgumentUncertaintyMutant(t *testing.T) {
 			if mutant == string(source) {
 				t.Fatal("argument uncertainty mutation did not change the guard")
 			}
-			script := filepath.Join(t.TempDir(), "mutant_block_evasion.py")
-			if err := os.WriteFile(script, []byte(mutant), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			script := guardFixture(t, []byte(mutant))
 			payload := commandPayload(t, map[string]any{"tool_input": map[string]string{"command": tc.command}})
 			fixed := runGuardScript(t, interpreter, pythonGuard, payload, nil, guardEnvironment())
 			planted := runGuardScript(t, interpreter, script, payload, nil, guardEnvironment())
@@ -866,10 +874,7 @@ func TestParityEvasionUnknownArgumentsMutant(t *testing.T) {
 	if mutant == string(source) {
 		t.Fatal("unknown argument refusal mutation did not change the guard")
 	}
-	script := filepath.Join(t.TempDir(), "mutant_block_evasion.py")
-	if err := os.WriteFile(script, []byte(mutant), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	script := guardFixture(t, []byte(mutant))
 	for _, tc := range roundTenSegmentCases()[:2] {
 		t.Run(tc.name, func(t *testing.T) {
 			payload := commandPayload(t, map[string]any{"tool_input": map[string]string{"command": tc.command}})

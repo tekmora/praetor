@@ -151,7 +151,7 @@ class StagedSpelling(unittest.TestCase):
         self.stage("notes.md", "Clean text.\n")
         self.check("notes.md")
         with (
-            mock.patch("common.subprocess.Popen", side_effect=FileNotFoundError("missing")),
+            mock.patch("common.launch.popen", side_effect=FileNotFoundError("missing")),
             self.assertRaisesRegex(HookError, r"codespell(?:\.exe)?: missing"),
         ):
             checks.text_checks(self.export, ["notes.md"])
@@ -162,7 +162,7 @@ class StagedSpelling(unittest.TestCase):
         self.check("notes.md")
         with (
             mock.patch("toolchain.on_path", return_value=r"C:\bin\codespell.exe"),
-            mock.patch("common.subprocess.Popen", side_effect=FileNotFoundError("missing")),
+            mock.patch("common.launch.popen", side_effect=FileNotFoundError("missing")),
             self.assertRaisesRegex(HookError, r"codespell(?:\.exe)?: missing"),
         ):
             checks.text_checks(self.export, ["notes.md"])

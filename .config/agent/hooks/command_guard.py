@@ -13,6 +13,7 @@ from common import (
     SESSION_GIT_GRACE,
     HookBudget,
     HookError,
+    launch,
     missing_tool_line,
     refuse_after,
     require_tool,
@@ -72,7 +73,7 @@ def run_job(payload: bytes, job: str, marker: bytes, budget: HookBudget) -> int:
     try:
         cwd = session_root(ROOT, payload_cwd(payload), budget)
         with tempfile.TemporaryFile() as output:
-            result = subprocess.run(
+            result = launch.run(
                 ["lefthook", "run", job, "--no-tty", "--no-auto-install"],
                 cwd=cwd, input=payload, stdout=output, stderr=subprocess.STDOUT,
                 timeout=budget.timeout(GUARD_JOB_TIMEOUT), check=False,

@@ -14,8 +14,10 @@ import (
 )
 
 const (
-	checkpointScript = ".config/lefthook/scripts/checkpoint.py"
-	checkpointCommon = ".config/lefthook/scripts/common.py"
+	checkpointScript      = ".config/lefthook/scripts/checkpoint.py"
+	checkpointCommon      = ".config/lefthook/scripts/common.py"
+	checkpointLaunch      = ".config/lefthook/scripts/launch.py"
+	checkpointSessionFile = ".config/lefthook/scripts/checkpoint_session.py"
 	// checkpointLauncher starts the interpreter of the checkpoint jobs. It is the canonical
 	// policy's launcher: it tries a fixed list of candidates and runs the first that answers a
 	// version probe as Python 3 (#339). The generated lefthook.yml calls it by this path
@@ -24,9 +26,10 @@ const (
 	checkpointPolicy   = ".config/agent/checkpoint.json"
 )
 
-// checkpointBundle lists the files adoption copies from the verified source root, in the
-// order it installs them.
-var checkpointBundle = []string{checkpointScript, checkpointCommon, checkpointLauncher}
+// Install dependencies before the files that import them. An interrupted upgrade leaves
+// the previous evaluator usable until its new helpers are in place.
+var checkpointHelpers = []string{checkpointLaunch, checkpointSessionFile}
+var checkpointBundle = slices.Concat(checkpointHelpers, []string{checkpointCommon, checkpointScript, checkpointLauncher})
 
 var checkpointBranchPrefixes = []string{"checkpoint/", "audit/", "fix/", "feat/", "chore/", "docs/", "refactor/", "test/", "ci/"}
 
@@ -64,6 +67,7 @@ var priorCheckpointDigests = map[string]map[string]string{
 		"4d59e27c706b22d727038f98761485607de76e096822027b37506ccd9fe6074e": "checkpoint remote and base names judged by git check-ref-format",
 	},
 	checkpointCommon: {
+		"75bbec923112ffb0848e8bfc8ce2ca272881c076e5b969a1702fe6773378fc2d": "shared hook process launcher and session helpers",
 		"850d83674f95e0b6ddcb66ed4acfa0b390734ded4969e5cb382b2193c9237092": "checkpoint name checks retain bounded Git diagnostics",
 		"c1c74e9d3ecfc87e3afb9b6db19500a961c8e8235a1d38540a4a54b04f1cd278": "checkpoint timeouts name bounded command and limit (#1983)",
 		"a8d89c11f41cb3a5ca6497e84ec5dd66e38cb83c9916b56f0985f9fd8a9d854f": "missing hook tools name their restore command",
@@ -84,6 +88,12 @@ var priorCheckpointDigests = map[string]map[string]string{
 		"f5e11ef5e868e8799d47d9cf845dbcd5ad7f36f51d2dc34f759993a1dc0c07b2": "clean import order under adopter ruff",
 		"b42948bf8e9281d0e93f69aa3590e974929c9bc3dcfa73c83996f65423b59606": "process signal bound above 1",
 		"dfe0975c01017ee575fdd57ecd28cb8963e253e4ccc698f83e63f3b1b3375a07": "snapshots of killed hooks swept after three hours",
+	},
+	checkpointLaunch: {
+		"c81b9e1f4f08ca7bae71ecb68ee64a0e17332ea6bf51b374901fcc82a021d5a4": "shared hook process launcher and session helpers",
+	},
+	checkpointSessionFile: {
+		"73eda2692b4aabf92f2f83b35cabbb7c71e9da63f1c756df27e5a32e373e0fdc": "shared hook process launcher and session helpers",
 	},
 	checkpointLauncher: {
 		"8b6266ea16912a362c2e26d9a936887ca955ecf68f69744c935f2259d1a2c8dc": "proven interpreter candidates (#339)",
@@ -140,7 +150,7 @@ func installCheckpointSources(ctx context.Context, s *adoptSession, sources []ch
 			return err
 		}
 		if kept >= 0 {
-			return installCheckpointSource(ctx, s, sources[kept], false)
+			return reportKeptCheckpoint(ctx, s, sources, kept)
 		}
 	} else if err := vendoredHelperFits(ctx, s, sources); err != nil {
 		return err
@@ -151,6 +161,21 @@ func installCheckpointSources(ctx context.Context, s *adoptSession, sources []ch
 		}
 	}
 	return nil
+}
+
+// reportKeptCheckpoint names missing dependencies when a local edit prevents an upgrade.
+func reportKeptCheckpoint(ctx context.Context, s *adoptSession, sources []checkpointSource, kept int) error {
+	refusal := installCheckpointSource(ctx, s, sources[kept], false)
+	for _, rel := range checkpointHelpers {
+		state, err := bundleFileStateOf(ctx, s, sources, rel)
+		if err != nil {
+			return errors.Join(refusal, err)
+		}
+		if state == bundleFileMissing {
+			refusal = errors.Join(refusal, fmt.Errorf("%s is missing", rel))
+		}
+	}
+	return refusal
 }
 
 // vendoredHelperFits refuses to install checkpoint.py beside an older vendored common.py. The

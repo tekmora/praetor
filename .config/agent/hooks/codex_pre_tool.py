@@ -3,7 +3,7 @@
 
 import sys
 
-from command_guard import check, main, subprocess
+from command_guard import check, main
 
 
 if __name__ == "__main__":

@@ -43,6 +43,19 @@ import threading
 HERE = Path(__file__).resolve()
 # The checkout root, for both tracked copies (.config/agent/hooks/, .agents/plugins/praetor/).
 ROOT = HERE.parents[3] if len(HERE.parents) > 3 else HERE.parent
+# Installed plugins carry the helper beside this script, outside any checkout.
+SCRIPTS = HERE.parent
+if HERE.parent == ROOT / ".config/agent/hooks":
+    SCRIPTS = ROOT / ".config/lefthook/scripts"
+if not (SCRIPTS / "launch.py").is_file():
+    sys.stderr.write("praetor hook: launch.py missing, call refused\n")
+    if sys.argv[1:2] == ["agy"]:
+        sys.stdout.write('{"decision":"deny","reason":"launch.py missing"}\n')
+        sys.exit(0)
+    sys.exit(2)
+sys.path.insert(0, str(SCRIPTS))
+import launch
+
 # The engine's own argument grammar (internal/agenthook argumentShape).
 ARGUMENT = re.compile(r"[a-z-]+")
 SUFFIX = ".exe" if os.name == "nt" else ""
@@ -101,7 +114,7 @@ def same_file(first, second):
         return False
 
 
-def serves(engine, pair, run=subprocess.run):
+def serves(engine, pair, run=launch.run):
     """Whether engine lists `praetorctl hook <client> <event>` among the pairs it serves."""
     try:
         result = run([engine, "hook"], stdin=subprocess.DEVNULL, capture_output=True,
@@ -113,7 +126,7 @@ def serves(engine, pair, run=subprocess.run):
     return any(line.strip() == wanted for line in listing.decode("utf-8", "replace").splitlines())
 
 
-def serve(engine, pair, run=subprocess.run, argv=None):
+def serve(engine, pair, run=launch.run, argv=None):
     """Run the engine (or, for the stop fallback, argv) on the inherited streams and return
     its exit code unchanged."""
     limit = STOP_RUN_TIMEOUT if pair[-1] == "stop" else RUN_TIMEOUT
@@ -191,7 +204,7 @@ def stop_fallback(pair, root):
     return adapter
 
 
-def main(argv, root=ROOT, which=shutil.which, run=subprocess.run, stdin=None):
+def main(argv, root=ROOT, which=shutil.which, run=launch.run, stdin=None):
     if not well_formed(argv):
         # A malformed registration is not skew; it fails closed, as the engine does.
         sys.stderr.write("praetor hook: usage: praetor_hook.py <client> <event>\n")

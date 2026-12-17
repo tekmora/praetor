@@ -129,7 +129,7 @@ class CloudBootstrap(unittest.TestCase):
                          "only a refusal names a host")
         self.assertEqual(BOOTSTRAP.refused_hosts(""), [])
         result = mock.Mock(returncode=1, stderr=stderr + "x" * 400)
-        with mock.patch.object(BOOTSTRAP.subprocess, "run", lambda *_a, **_k: result):
+        with mock.patch.object(BOOTSTRAP.launch, "run", lambda *_a, **_k: result):
             line = BOOTSTRAP.run_step("praetorctl build", ["go", "build"], 1)
         self.assertTrue(line.startswith("praetorctl build exit 1 (the network refuses sum.golang.org, "
                                         "storage.googleapis.com; allow it in the cloud environment): "), line)

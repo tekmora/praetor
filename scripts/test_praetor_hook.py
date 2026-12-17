@@ -51,6 +51,14 @@ NEW_LISTING = OLD_LISTING + (b"  praetorctl hook claude pre-dispatch\n  praetorc
                              b"  praetorctl hook agy pre-dispatch\n")
 
 
+def copy_launcher(root):
+    """Install both files used by a repository-scoped registration."""
+    helper = Path(".config/lefthook/scripts/launch.py")
+    (root / helper.parent).mkdir(parents=True, exist_ok=True)
+    shutil.copy(ROOT / helper, root / helper)
+    shutil.copy(ROOT / SCRIPT, root / SCRIPT)
+
+
 class FakeEngines:
     """subprocess.run stand-in: each engine path answers the probe with its listing and a
     served call with its exit code; every call is recorded."""
@@ -319,7 +327,7 @@ class Launcher(unittest.TestCase):
         # shutdown with exit 134 here instead of exiting 0.
         script = self.root / "tree" / SCRIPT
         script.parent.mkdir(parents=True)
-        shutil.copy(ROOT / SCRIPT, script)
+        copy_launcher(self.root / "tree")
         python = Path(sys.executable)
         if (python.parent / ("praetorctl" + EXE)).exists():
             self.skipTest("python3 shares a directory with an installed praetorctl")
@@ -359,7 +367,7 @@ class TrackedRegistrations(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.tree = Path(temp.name) / "checkout"
         (self.tree / SCRIPT.parent).mkdir(parents=True)
-        shutil.copy(ROOT / SCRIPT, self.tree / SCRIPT)
+        copy_launcher(self.tree)
         self.copy_plugin(self.tree / PLUGIN)
         subprocess.run(["git", "init", "-q", str(self.tree)], capture_output=True, timeout=20, check=True)
         self.temp = Path(temp.name)
@@ -389,7 +397,7 @@ class TrackedRegistrations(unittest.TestCase):
     @staticmethod
     def copy_plugin(target):
         target.mkdir(parents=True)
-        for name in ("hooks.json", "praetor_hook.py"):
+        for name in ("hooks.json", "praetor_hook.py", "launch.py"):
             shutil.copy(ROOT / PLUGIN / name, target / name)
 
     def run_agy_row(self, plugin, payload):

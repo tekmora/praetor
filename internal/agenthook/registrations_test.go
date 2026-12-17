@@ -270,6 +270,7 @@ func TestGeminiLauncherRowNeedsNoSubstitution(t *testing.T) {
 
 // launcherScript hands a tracked row to an engine that serves it and skips with the reason
 // when none does, so an engine older than the row never blocks the client.
+const launchModule = ".config/lefthook/scripts/launch.py"
 const launcherScript = ".config/agent/hooks/praetor_hook.py"
 
 // pluginLauncher is the AGY plugin's copy of launcherScript. AGY runs a plugin's hooks from
@@ -400,16 +401,19 @@ func TestTrackedLauncherIsInTheTree(t *testing.T) {
 // TestPluginLauncherIsTheTrackedLauncher pins the AGY plugin's launcher to the canonical one
 // byte for byte, so the two copies cannot drift into two behaviours (HISS-19).
 func TestPluginLauncherIsTheTrackedLauncher(t *testing.T) {
-	canonical, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(launcherScript)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	plugin, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(pluginLauncher)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(canonical) == 0 || !bytes.Equal(plugin, canonical) {
-		t.Fatalf("%s differs from %s: copy the canonical launcher over it", pluginLauncher, launcherScript)
+	for _, rel := range []string{launcherScript, launchModule} {
+		canonical, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		copyPath := filepath.Join(filepath.Dir(filepath.FromSlash(pluginLauncher)), filepath.Base(rel))
+		plugin, err := os.ReadFile(filepath.Join("..", "..", copyPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(canonical) == 0 || !bytes.Equal(plugin, canonical) {
+			t.Fatalf("%s differs from %s: copy the canonical file over it", copyPath, rel)
+		}
 	}
 }
 
