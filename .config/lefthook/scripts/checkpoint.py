@@ -1413,7 +1413,8 @@ def _remote_refs(root, cfg, branch):
         raw_oid, tab, name = line.partition(b"\t")
         oid = _git_oid("ls-remote", raw_oid + b"\n")
         if not tab or name not in expected:
-            if tab and name.endswith(tuple(b"/" + ref for ref in expected)):
+            tail = tab and b"\t" not in name
+            if tail and name.endswith(tuple(b"/" + ref for ref in expected)):
                 continue  # ls-remote matches the tail of a ref name, too.
             raise CheckpointError("git ls-remote branch/base response is malformed")
         ref = expected[name]
