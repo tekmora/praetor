@@ -2353,6 +2353,16 @@ def started(measure, start, argv, **options):
         return (type(error).__name__, getattr(error, "errno", None), getattr(error, "filename", None))
 
 
+def finished(start, argv, **options):
+    """What run-like start did: the completed process, or the failure with what it carries."""
+    try:
+        done = start(argv, **options)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        carried = [getattr(error, name, None) for name in ("returncode", "output", "stderr")]
+        return (type(error).__name__, str(error), *carried)
+    return ("done", done.args, done.returncode, done.stdout, done.stderr)
+
+
 # The standard library start and the launch module's start of the same kind, side by side.
 STARTERS = (
     ("run", run_status, subprocess.run, launch.run),
@@ -2425,11 +2435,72 @@ class LaunchTests(unittest.TestCase):
         argv = ["tool", "a b"]
         options = {"cwd": str(self.root), "env": {"PATH": "x"}, "start_new_session": True}
         for name, start in (("run", launch.run), ("Popen", launch.popen)):
-            with self.subTest(start=name), mock.patch.object(launch.subprocess, name) as stdlib:
-                self.assertIs(start(argv, **options), stdlib.return_value)
+            with self.subTest(start=name), mock.patch.object(launch.subprocess, "Popen") as stdlib:
+                child = stdlib.return_value.__enter__.return_value
+                child.communicate.return_value = (None, None)
+                child.poll.return_value = 0
+                result = start(argv, **options)
+            if name == "Popen":
+                self.assertIs(result, stdlib.return_value)
+            else:
+                self.assertIs(result.args, child.args)
+                self.assertEqual(result.returncode, 0)
             self.assertEqual(len(stdlib.call_args.args), 1)
             self.assertIs(stdlib.call_args.args[0], argv)
             self.assertEqual(stdlib.call_args.kwargs, options)
+
+    @unittest.skipIf(os.name == "nt", "the rows start shell programs")
+    def test_run_options_match_the_standard_library(self):
+        """input, capture_output, text, check, timeout and a stream set twice end as in subprocess.run."""
+        both = "echo out; echo err >&2"
+        waits = 'printf partial; echo $$ > "$1"; exec sleep 60'
+        pid = self.root / "pid"
+        rows = (
+            ("input bytes", ["cat"], {"input": b"in", "capture_output": True}),
+            ("input text", ["cat"], {"input": "in", "text": True, "capture_output": True}),
+            ("empty input", ["cat"], {"input": b"", "capture_output": True}),
+            ("input with stdin", ["cat"], {"input": b"x", "stdin": subprocess.DEVNULL}),
+            ("capture with stdout", ["cat"], {"capture_output": True, "stdout": subprocess.PIPE}),
+            ("capture with stderr", ["cat"], {"capture_output": True, "stderr": subprocess.PIPE}),
+            ("one stream piped", ["sh", "-c", both], {"stdout": subprocess.DEVNULL, "stderr": subprocess.PIPE}),
+            ("failure unchecked", ["sh", "-c", both + "; exit 3"], {"capture_output": True}),
+            ("failure checked", ["sh", "-c", both + "; exit 3"], {"check": True, "capture_output": True}),
+            ("success checked", ["sh", "-c", both], {"check": True, "capture_output": True, "text": True}),
+            ("timeout keeps output", ["sh", "-c", waits, "sh", str(pid)], {"timeout": 1.5, "capture_output": True}),
+        )
+        for label, argv, options in rows:
+            options = {**options, "cwd": str(self.root)}
+            results = []
+            for start in (subprocess.run, launch.run):
+                with self.subTest(row=label, start=start.__module__):
+                    begun = time.monotonic()
+                    results.append(finished(start, argv, **options))
+                    self.assertLess(time.monotonic() - begun, 30, "the child was left running")
+                    if label == "timeout keeps output":
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(int(pid.read_text(encoding="utf-8")), 0)
+            with self.subTest(row=label, check="same result"):
+                self.assertEqual(results[0], results[1])
+        self.assertEqual(results[0][0], "TimeoutExpired")
+        self.assertEqual(results[0][3], b"partial")
+
+    @unittest.skipIf(os.name == "nt", "the row starts a shell program")
+    def test_run_kills_the_child_when_waiting_is_interrupted(self):
+        """An interrupt while waiting kills the child and reaches the caller, as in subprocess.run."""
+        for start in (subprocess.run, launch.run):
+            seen = []
+
+            def interrupted(process, *args, **options):
+                """Stand in for communicate: note the child, then interrupt the wait."""
+                seen.append(process.pid)
+                raise KeyboardInterrupt
+
+            with self.subTest(start=start.__module__):
+                with mock.patch.object(subprocess.Popen, "communicate", interrupted):
+                    with self.assertRaises(KeyboardInterrupt):
+                        start(["sleep", "30"], cwd=str(self.root))
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(seen[0], 0)
 
     @unittest.skipIf(os.name == "nt", "CreateProcess reports no file name for a missing program")
     def test_missing_tool_keeps_its_name(self):

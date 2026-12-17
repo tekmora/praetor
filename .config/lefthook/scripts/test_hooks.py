@@ -462,6 +462,23 @@ class HookSourceTests(unittest.TestCase):
             with self.subTest(path=path.relative_to(ROOT)):
                 self.assertEqual(list(process_references(path.read_text(encoding="utf-8"))), [])
 
+    def test_launch_starts_one_process_under_one_waiver(self):
+        """launch.py holds one start, and the one ruff S603 waiver, dated and cited, sits on it."""
+        answer = "engine-ruff-s603-generic-launch-20261217"
+        self.assertTrue((HOOK_SCRIPTS / "launch.py").is_file())
+        for path in (HOOK_SCRIPTS / "launch.py", PLUGIN / "launch.py"):
+            if not path.is_file():
+                continue  # an adopter copy of the suite has no plugin directory
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(path=path.relative_to(ROOT)):
+                self.assertEqual([name for _, name in process_references(text)], ["subprocess.Popen"])
+                waived = [number for number, line in enumerate(text.splitlines(), 1) if "noqa" in line]
+                self.assertEqual(waived, [line for line, _ in process_references(text)])
+                waiver = text.splitlines()[waived[0] - 1].split("# ", 1)[1]
+                self.assertTrue(waiver.startswith("noqa: S603 2026-12-17 " + answer), waiver)
+                planted = text + "\nsubprocess.run([])\n"
+                self.assertEqual(len(list(process_references(planted))), 2)
+
     def test_planted_starters(self):
         """Every way to name a starter function is found, and a constant is not."""
         for name in ("subprocess.run", "subprocess.Popen", "os.system", "os.popen", "os.execv",
