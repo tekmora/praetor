@@ -103,7 +103,7 @@ four command words, for example `checkpoint command timed out after 1 s: git -C 
 
 The configured remote, configured base and each merged pull request's base must be strings of
 1–200 characters. Before calling Git, the planner rejects leading dashes, NULs, surrogates
-outside U+DC80–U+DCFF and names it cannot pass as process arguments. It rejects `HEAD` as a
+outside U+DC80–U+DCFF (on Windows every surrogate) and names it cannot pass as process arguments. It rejects `HEAD` as a
 base but allows it as a remote.
 
 The planner runs `git check-ref-format` on `refs/heads/<base>` or `refs/remotes/<remote>/x`.
