@@ -22,10 +22,10 @@ try:
         prepare_checkpoint_session,
     )
 except ModuleNotFoundError as error:
-    sys.stderr.write(
-        f"Praetor: missing {error.name}.py, call refused. Rerun praetorctl adopt.\n"
-    )
-    sys.exit(2)
+    raise ModuleNotFoundError(
+        f"Praetor: missing {error.name}.py, call refused. Rerun praetorctl adopt.",
+        name=error.name,
+    ) from None
 
 # The evaluator, including earlier vendored copies, imports this entry point here.
 __all__ = ["prepare_checkpoint_session"]

@@ -1,3 +1,3 @@
 type: fixed
-title: "Python hooks check executables before starting them, use the Windows system directory for process cleanup and report missing checkpoint helpers during upgrades"
+title: "Python hooks start every process through one module that leaves the program lookup to the operating system, take the Windows tree killer from the system directory, refuse a call without that module in the form of its event and report missing or older helpers during upgrades"
 breaking: false

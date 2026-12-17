@@ -429,9 +429,14 @@ on the next adoption from a source bundle, and the launcher is installed in the 
 launcher installs no part of the bundle and enables no checkpoint job
 (`TestCheckpointLauncher_Negative_SourceWithoutItInstallsNothing`).
 
-The Python hooks start processes through `launch.py`. It accepts an absolute executable
-path or looks up a bare name on `PATH`. Windows lookup uses `PATHEXT`, and the tree
-killer comes from `SystemRoot/System32/taskkill.exe`. The standalone interceptor
+The Python hooks start processes through `launch.py`. It hands the command and its options to
+`subprocess` unchanged, so the operating system finds the program exactly as it did before: the
+module has no program lookup of its own, and it refuses `shell=True` and `executable=`. Only the
+Windows tree killer is chosen by the module, as `SystemRoot/System32/taskkill.exe`, never as a name
+looked up on `PATH`. `LaunchTests` in `.config/lefthook/scripts/test_checkpoint.py` starts each
+kind of program (relative and empty `PATH` entries, the child's directory, `..` before a missing
+folder, a file without execute permission) both through `subprocess` and through `launch.py`, and
+requires the same result or the same exception type and errno. The standalone interceptor
 rendered by `blockEvasionTemplate` runs no child process and needs no checkpoint files.
 
 A plain adoption upgrades an unedited bundle and installs the new helpers. If a local
@@ -943,9 +948,12 @@ scripts belong to that vendored bundle and are never refreshed
 (`TestReconcileEvasionHook_Boundary_VendoredPriorKeptAndUnreadableUnverified`,
 `TestReconcileCheckpointBundle_Boundary_VendoredPriorScriptKept`,
 `TestAdopt_Boundary_CanonicalLefthookKeepsEarlierCheckpoint`). A missing script is installed,
-except `checkpoint.py` beside an older `common.py`: it would call functions the helper lacks, so
-adoption installs nothing and names both files. Restore both from the Praetor commit the vendored
-policy names (`TestVendoredHelper_OlderOneStopsANewEvaluator`). Beside any other kept
+except one that imports a kept helper that is not the verified text: `common.py` beside an older
+`launch.py` or `checkpoint_session.py`, and `checkpoint.py` beside an older `common.py`. It would
+call functions the helper lacks, so adoption installs nothing, reports the checkpoint lifecycle
+unavailable and names the missing script and the kept helper. Restore both from the Praetor commit
+the vendored policy names (`TestVendoredHelper_OlderOneStopsANewEvaluator`,
+`TestVendoredHelper_OlderHelpersStopANewCommon`). Beside any other kept
 `lefthook.yml`, the checkpoint row above applies, except that an edited copy leaves every bundle
 file as it is without failing the lifecycle, since the kept file may run its own scripts. The
 audit then names the edited file in its warning instead of a plain adopt run, which would not

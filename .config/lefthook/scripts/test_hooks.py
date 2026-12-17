@@ -366,20 +366,68 @@ def starts_process(name):
     return name == "pty.spawn" or (module == "asyncio" and function.startswith("create_subprocess_"))
 
 
+SCOPES = (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+
+def own_nodes(scope):
+    """Every node that runs in scope itself, leaving out the bodies of nested scopes."""
+    stack = list(ast.iter_child_nodes(scope))
+    while stack:
+        node = stack.pop()
+        yield node
+        if not isinstance(node, SCOPES):
+            stack.extend(ast.iter_child_nodes(node))
+
+
+def scope_names(scope):
+    """What the names bound directly in scope mean: imports and, for a function, its parameters."""
+    names = {}
+    if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        arguments = scope.args
+        for argument in (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs,
+                         arguments.vararg, arguments.kwarg):
+            if argument is not None:
+                names[argument.arg] = argument.arg
+    for node in own_nodes(scope):
+        if isinstance(node, ast.ImportFrom):
+            prefix = node.module + "." if node.module else ""
+            names.update({alias.asname or alias.name: prefix + alias.name for alias in node.names})
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                names[alias.asname or alias.name.split(".")[0]] = alias.name if alias.asname else alias.name.split(".")[0]
+    return names
+
+
+def enclosing_scopes(node, parents):
+    """The scopes whose code runs node, innermost first; decorators, defaults and bases belong
+    to the scope around a definition."""
+    scopes, child, current = [], node, parents.get(node)
+    while current is not None:
+        if isinstance(current, SCOPES) and child in current.body:
+            scopes.append(current)
+        child, current = current, parents.get(current)
+    return scopes
+
+
+def qualified(node, name, parents, tables):
+    """What name means where node uses it: the nearest enclosing scope that binds it, with a
+    class body seen only by the code written directly in it, else the name itself."""
+    for depth, scope in enumerate(enclosing_scopes(node, parents)):
+        if (depth == 0 or not isinstance(scope, ast.ClassDef)) and name in tables[scope]:
+            return tables[scope][name]
+    return name
+
+
 def process_references(source):
     """Reject starter references even when passed as defaults or stored for later calls."""
-    nodes = list(ast.walk(ast.parse(source)))
-    names = {}
-    for node in nodes:
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            prefix = node.module + "." if isinstance(node, ast.ImportFrom) and node.module else ""
-            for alias in node.names:
-                names[alias.asname or alias.name] = prefix + alias.name
-    for node in nodes:
+    tree = ast.parse(source)
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    tables = {scope: scope_names(scope) for scope in ast.walk(tree) if isinstance(scope, SCOPES)}
+    for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-            name = names.get(node.value.id, node.value.id) + "." + node.attr
+            name = qualified(node, node.value.id, parents, tables) + "." + node.attr
         elif isinstance(node, ast.Name):
-            name = names.get(node.id, node.id)
+            name = qualified(node, node.id, parents, tables)
         else:
             continue
         if starts_process(name):
@@ -407,6 +455,7 @@ class HookSourceTests(unittest.TestCase):
     """Keep process creation centralized and the shipped helpers within review limits."""
 
     def test_only_launch_starts_processes(self):
+        """No hook source starts a process except through launch.py."""
         for path in hook_sources():
             if path in (HOOK_SCRIPTS / "launch.py", PLUGIN / "launch.py"):
                 continue
@@ -414,6 +463,7 @@ class HookSourceTests(unittest.TestCase):
                 self.assertEqual(list(process_references(path.read_text(encoding="utf-8"))), [])
 
     def test_planted_starters(self):
+        """Every way to name a starter function is found, and a constant is not."""
         for name in ("subprocess.run", "subprocess.Popen", "os.system", "os.popen", "os.execv",
                      "os.spawnlp", "os.posix_spawnp", "pty.spawn", "asyncio.create_subprocess_exec",
                      "asyncio.create_subprocess_shell"):
@@ -427,13 +477,31 @@ class HookSourceTests(unittest.TestCase):
                     self.assertEqual(list(process_references(source)), [(2, name)])
         self.assertEqual(list(process_references("import subprocess as s\nx = s.PIPE")), [])
 
+    def test_imports_are_kept_per_scope(self):
+        """A name imported in one function means nothing in another, nor outside it."""
+        first, second = "from subprocess import run", "from lib import run"
+        for source, expected in (
+            (f"def f():\n    {first}\n    run([])\ndef g():\n    {second}\n    run([])\n", [(3, "subprocess.run")]),
+            (f"def f():\n    {second}\n    run([])\ndef g():\n    {first}\n    run([])\n", [(6, "subprocess.run")]),
+            ("def f():\n    import subprocess as s\n    s.run([])\ndef g():\n    s.run([])\n", [(3, "subprocess.run")]),
+            (f"{first}\ndef f(run):\n    run([])\nrun([])\n", [(4, "subprocess.run")]),
+            (f"def f():\n    {first}\n    def g():\n        run([])\n", [(4, "subprocess.run")]),
+            (f"{first}\ndef f():\n    {second}\n    run([])\nrun([])\n", [(5, "subprocess.run")]),
+            (f"class C:\n    {first}\n    started = run\n    def m(self):\n        run([])\n", [(3, "subprocess.run")]),
+            (f"{first}\ndef f(run=run):\n    pass\n", [(2, "subprocess.run")]),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(list(process_references(source)), expected)
+
     def test_helper_limits(self):
+        """The helper modules stay within 500 lines of code and 8 parameters."""
         for path in hook_sources():
             if path.name in {"common.py", "launch.py", "checkpoint_session.py", "git_snapshot.py"}:
                 with self.subTest(path=path.relative_to(ROOT)):
                     self.assertEqual(list(hook_limits(path.read_text(encoding="utf-8"))), [])
 
     def test_planted_limit_violations(self):
+        """The limits are exact: 500 lines and 8 parameters pass, one more does not."""
         self.assertEqual(list(hook_limits("# comment\n\n" + "pass\n" * 500)), [])
         self.assertEqual(list(hook_limits("pass\n" * 501)), ["501 lines of code"])
         self.assertEqual(list(hook_limits("def f(a,b,c,d,e,f,*,g,h): pass")), [])

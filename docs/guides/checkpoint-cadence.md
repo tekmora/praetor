@@ -92,8 +92,8 @@ remote check requests.
 
 On stop, the evaluator checks linked worktrees. The Go hook and native Python
 adapter share the session helpers in `.config/lefthook/scripts/checkpoint_session.py`.
-In the same directory, `common.py` bounds Git commands and `launch.py` checks each
-executable before starting it. Both adapters write an ownership record on tool events (`PostToolUse`, `AfterTool`) into
+In the same directory, `common.py` bounds Git commands and `launch.py` starts each
+process through `subprocess`, so the operating system finds the program. Both adapters write an ownership record on tool events (`PostToolUse`, `AfterTool`) into
 `<git common dir>/praetor-checkpoint/sessions/<sha256(session_id)[:16]>.json`,
 recording worktrees whose resolved paths are named as whole paths or entered via
 `EnterWorktree`. On `Stop` and `AfterAgent`, both paths pass `PRAETOR_CHECKPOINT_SESSION`

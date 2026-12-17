@@ -165,6 +165,80 @@ func TestVendoredHelper_OlderOneStopsANewEvaluator(t *testing.T) {
 	}
 }
 
+// Negative: beside a kept launch.py or checkpoint_session.py that is not the verified text, a
+// missing common.py is not installed, nor is any other file: common.py imports both and would
+// fail at its first run. The report says which file is kept and which is missing, and the
+// lifecycle is not ready.
+func TestVendoredHelper_OlderHelpersStopANewCommon(t *testing.T) {
+	for _, kept := range []string{checkpointLaunch, checkpointSessionFile} {
+		t.Run(filepath.Base(kept), func(t *testing.T) { assertOlderHelperStopsCommon(t, kept) })
+	}
+}
+
+// assertOlderHelperStopsCommon places an older text of the helper kept in a vendored repository
+// and checks that adoption warns, installs nothing and leaves the kept text as it was.
+func assertOlderHelperStopsCommon(t *testing.T, kept string) {
+	t.Helper()
+	session := checkpointSession(t, checkpointSourceFixture(t, true))
+	older := checkpointFixtureTexts[kept] + olderBundleText
+	placeBundleFiles(t, session, map[string]string{kept: older})
+	ready, err := reconcileCheckpointLifecycle(t.Context(), session, true)
+	if err != nil || ready {
+		t.Fatalf("ready=%v err=%v, want a warning and no readiness", ready, err)
+	}
+	warnings := strings.Join(session.report.Warnings, "\n")
+	for _, want := range []string{"checkpoint lifecycle unavailable", checkpointCommon + " is missing", "the kept " + kept, "restore both"} {
+		if !strings.Contains(warnings, want) {
+			t.Errorf("warnings %q lack %q", warnings, want)
+		}
+	}
+	if got := mustRead(t, filepath.Join(session.repoPath, filepath.FromSlash(kept))); got != older {
+		t.Errorf("the kept %s was replaced", kept)
+	}
+	absent := slices.DeleteFunc(slices.Clone(checkpointBundle), func(name string) bool { return name == kept })
+	if got := missingBundleFiles(session, slices.Concat(absent, []string{checkpointPolicy})...); len(got) != len(absent)+1 {
+		t.Errorf("only %q are missing, want nothing installed beside an older %s", got, kept)
+	}
+}
+
+// Boundary: both older helpers refuse together, each named once, and a complete older set of
+// helpers with its importers stays as it is.
+func TestVendoredHelper_EveryOlderHelperIsNamed(t *testing.T) {
+	session := checkpointSession(t, checkpointSourceFixture(t, true))
+	placeBundleFiles(t, session, map[string]string{
+		checkpointLaunch:      checkpointFixtureTexts[checkpointLaunch] + olderBundleText,
+		checkpointSessionFile: checkpointFixtureTexts[checkpointSessionFile] + olderBundleText,
+	})
+	err := vendoredHelperFits(t.Context(), session, mustReadCheckpointSources(t, session))
+	if err == nil {
+		t.Fatal("older launch.py and checkpoint_session.py were accepted")
+	}
+	for _, kept := range []string{checkpointLaunch, checkpointSessionFile} {
+		if got := strings.Count(err.Error(), "the kept "+kept); got != 1 {
+			t.Errorf("%s named %d times in %q, want once", kept, got, err)
+		}
+	}
+	complete := checkpointSession(t, checkpointSourceFixture(t, true))
+	older := map[string]string{}
+	for _, name := range checkpointBundle {
+		older[name] = checkpointFixtureTexts[name] + olderBundleText
+	}
+	placeBundleFiles(t, complete, older)
+	if ready, err := reconcileCheckpointBundle(t.Context(), complete, true); err != nil || !ready {
+		t.Fatalf("a complete older set: ready=%v err=%v", ready, err)
+	}
+}
+
+// mustReadCheckpointSources reads the verified bundle of the session's source root.
+func mustReadCheckpointSources(t *testing.T, s *adoptSession) []checkpointSource {
+	t.Helper()
+	sources, err := readCheckpointSources(t.Context(), s.opts.LockSourceRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sources
+}
+
 // Positive: beside the verified helper a missing checkpoint.py is installed. Boundary: an older
 // evaluator still gets the missing helper, and a complete older pair stays as it is.
 func TestVendoredHelper_FittingOnesAreCompleted(t *testing.T) {
