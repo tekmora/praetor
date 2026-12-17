@@ -11,18 +11,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / ".config/lefthook/scripts"))
 from common import (
-    MAX_WORKTREES,
-    SESSION_ENV,
     HookBudget,
     HookError,
-    _write_session_record,
     prepare_checkpoint_session,
     refuse_after,
     require_tool,
     run_bounded,
-    session_hash_for,
     session_root,
 )
+from checkpoint_session import MAX_WORKTREES, SESSION_ENV, _write_session_record, session_hash_for
 
 __all__ = ["MAX_WORKTREES", "_write_session_record", "session_hash_for"]
 

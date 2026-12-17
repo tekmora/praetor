@@ -116,8 +116,8 @@ If time runs out, the worktree stays unfinished. See `_landed_by_pull_request` a
 `_remote_refs` in `.config/lefthook/scripts/checkpoint.py`.
 
 `make verify-all` also runs `make hooks-lint` (`scripts/test_emitted_hook_lint.py`). It lints
-the Praetor-owned canonical hook sources: `.config/lefthook/scripts/checkpoint.py` and
-`common.py`, which adoption copies into a repository, and `.config/lefthook/praetor.yml`, the
+the checkpoint bundle under `.config/lefthook/scripts/` (`checkpoint.py`, `common.py`,
+`checkpoint_session.py` and `launch.py`) and `.config/lefthook/praetor.yml`, the
 vendorable canonical policy. Adoption does not write `praetor.yml`; an adopter vendors it by
 hand with its scripts and extends it from their own `lefthook.yml`, as
 `.config/lefthook/README.md` describes. These files must pass the linters an adopter's own
@@ -428,6 +428,15 @@ on the next adoption from a source bundle, and the launcher is installed in the 
 (`TestAdopt_Boundary_Python3ByNameRenderingMigratesToTheLauncher`). A source root without the
 launcher installs no part of the bundle and enables no checkpoint job
 (`TestCheckpointLauncher_Negative_SourceWithoutItInstallsNothing`).
+
+The Python hooks start processes through `launch.py`. It accepts an absolute executable
+path or looks up a bare name on `PATH`. Windows lookup uses `PATHEXT`, and the tree
+killer comes from `SystemRoot/System32/taskkill.exe`. The standalone interceptor
+rendered by `blockEvasionTemplate` runs no child process and needs no checkpoint files.
+
+A plain adoption upgrades an unedited bundle and installs the new helpers. If a local
+edit to `common.py` blocks the upgrade, adoption preserves it and names the missing
+helpers. Audit reports those gaps too (`TestCheckpointSplitUpgrade`).
 
 If adoption stops between script updates, the planner can report that `common.py` lacks
 `capture_result`. Resolve the original write error and rerun `praetorctl adopt` with the same
@@ -925,7 +934,7 @@ in its own line endings. An edited one is kept, `--force` included, with a warni
 | File | Unedited earlier text | Edited copy | Tests (`internal/adopt`) |
 | --- | --- | --- | --- |
 | `.config/agent/hooks/block_evasion.py` | refreshed to the current rendering (`priorEvasionHookDigests`, `testdata/evasion`) | kept | `TestAdopt_Positive_PriorEvasionHookRefreshedOnPlainRun`, `TestAdopt_Negative_EditedEvasionHookKeptUnderForce` |
-| `.config/lefthook/scripts/checkpoint.py` and `common.py`, and `.config/lefthook/python.sh` | refreshed to the `--lock-source-root` bundle (`priorCheckpointDigests`, `testdata/checkpoint`) | kept; the checkpoint lifecycle is unavailable and no other bundle file is written | `TestReconcileCheckpointBundle_Positive_PriorScriptRefreshedOnPlainRun`, `TestReconcileCheckpointBundle_Negative_NoHalfRefreshBesideAKeptFile`, `TestAdopt_Boundary_ForceKeepsDriftedCheckpointScriptLifecycleUnavailable` |
+| `.config/lefthook/scripts/checkpoint.py`, `common.py`, `checkpoint_session.py`, `launch.py` and `.config/lefthook/python.sh` | refreshed to the `--lock-source-root` bundle (`priorCheckpointDigests`, `testdata/checkpoint`) | kept; the checkpoint lifecycle is unavailable and no other bundle file is written | `TestReconcileCheckpointBundle_Positive_PriorScriptRefreshedOnPlainRun`, `TestReconcileCheckpointBundle_Negative_NoHalfRefreshBesideAKeptFile`, `TestAdopt_Boundary_ForceKeepsDriftedCheckpointScriptLifecycleUnavailable` |
 | `.config/lefthook/engine.sh` ([the engine the hooks run](#the-engine-the-hooks-run)) | refreshed to the current text (`priorEngineLauncherDigests`) | kept | `TestAdopt_EngineLauncher_InstalledAndRefreshed`, `TestAdopt_EngineLauncher_EditedCopyKept`, `TestPriorEngineLauncherDigests_Boundary_CurrentTextRecorded`, `TestEngineMakefile_Positive_KeptCustomLefthookInstallsLauncherAndEngineMk`, `TestEngineMakefile_Boundary_KeptCustomLefthookKeepsEditedLauncherWithWarning` |
 | the `pre-commit` hook in the directory git reports, written only when lefthook cannot install | not applicable | a hook praetor did not write is kept; the audit accepts it only when lefthook or the pre-commit framework wrote it ([the hook runner the audit accepts](#the-hook-runner-the-audit-accepts)) | `TestAdopt_Hooks_ForeignPreCommitKeptWithAndWithoutForce` |
 
@@ -1116,7 +1125,8 @@ one-off setting cannot change the bytes a gate checks. Commit-time exports keep
 `git commit -a` and `git commit -- <path>` are checked against the index they
 record, not the stale `.git/index`. Ref-backed snapshots use a fully clean
 environment. `.config/lefthook/scripts/common.py` (`index_env`, `clean_env`)
-implements this, and `.config/lefthook/scripts/test_hooks.py` covers both paths.
+builds these environments for `git_snapshot.py`. The tests in
+`.config/lefthook/scripts/test_hooks.py` cover both paths.
 
 After reviewing and staging your work, run `praetorctl state sync .`, then
 `git commit -s -m 'fix(scope): describe the change'`. Task, bug, question, staged,

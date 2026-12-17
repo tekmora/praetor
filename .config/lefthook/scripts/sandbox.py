@@ -8,7 +8,8 @@ import tempfile
 import uuid
 
 sys.dont_write_bytecode = True
-from common import HookError, clean_env, git, run, snapshot
+from common import HookError, clean_env, git, run
+from git_snapshot import snapshot
 
 
 def user_arguments(host=os):

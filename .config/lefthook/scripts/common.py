@@ -1,21 +1,34 @@
-"""Bounded process execution and isolated Git snapshots for local checks."""
+"""Bounded process execution and Git access for local checks."""
 
-import contextlib
-import hashlib
-import json
 import math
 import os
-import re
 import selectors
 import shutil
 import signal
-import stat
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
+
+try:
+    if not Path(__file__).with_name("launch.py").is_file():
+        raise ModuleNotFoundError(name="launch")
+    import launch
+    from checkpoint_session import (
+        SESSION_GIT_GRACE,
+        SESSION_GIT_OUTPUT,
+        SESSION_GIT_TIMEOUT,
+        prepare_checkpoint_session,
+    )
+except ModuleNotFoundError as error:
+    sys.stderr.write(
+        f"Praetor: missing {error.name}.py, call refused. Rerun praetorctl adopt.\n"
+    )
+    sys.exit(2)
+
+# The evaluator, including earlier vendored copies, imports this entry point here.
+__all__ = ["prepare_checkpoint_session"]
 
 
 class HookError(Exception):
@@ -121,30 +134,12 @@ KILL_TREE_TIMEOUT = 10
 # group is killed.
 STOP_GRACE = 10
 STOP_POLL = 0.05
-SNAPSHOT_GIT_CONFIG = ("-c", "core.autocrlf=false")
-# A commit snapshot clones without checkout or hardlinks; the source keeps a remote name of
-# its own so the adopter's origin can be restored under "origin".
-SNAPSHOT_CLONE = (
-    "git",
-    "clone",
-    "--quiet",
-    "--no-hardlinks",
-    "--no-checkout",
-    "--origin",
-    "praetor-snapshot",
-)
 # The operating system already bounds a process environment, but the hook applies a lower
 # deterministic ceiling before scanning it. Git propagates command-line `-c` values to hooks
 # through GIT_CONFIG_COUNT plus indexed key/value variables or through GIT_CONFIG_PARAMETERS.
 # Those settings select the outer push transport; they are not policy for nested fixture
 # repositories and must not cross the isolated gate boundary.
 MAX_PROCESS_ENV_ENTRIES = 4096
-# One `git rev-parse` per checkout identity: two absolute paths, answered from local metadata.
-# Both calls run inside a native hook's budget (see HookBudget), so each is capped low and
-# stopped with a short grace: nothing they start holds a lock that needs time to release.
-SESSION_GIT_TIMEOUT = 2
-SESSION_GIT_GRACE = 0.5
-SESSION_GIT_OUTPUT = 16 * 1024
 # Git exits 128 from die(): no repository it can open from that directory.
 GIT_FATAL = 128
 TRANSIENT_GIT_CONFIG_KEYS = ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS")
@@ -245,8 +240,8 @@ def _await_group_exit(process, grace):
 def _kill_process_tree(process, timeout=KILL_TREE_TIMEOUT):
     """Kill a child and its descendants where no process group exists to signal."""
     try:
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+        launch.run(
+            [launch.taskkill(), "/F", "/T", "/PID", str(process.pid)],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -378,7 +373,7 @@ def _bounded_output(process, timeout, maximum):
 
 def _spawn_bounded(args, cwd, env):
     """Start args in a session of its own, stdin closed and both streams piped."""
-    return subprocess.Popen(
+    return launch.popen(
         args,
         cwd=cwd,
         env=env,
@@ -441,7 +436,7 @@ def run(
     settings = dict(os.environ if env is None else env)
     settings["PYTHONDONTWRITEBYTECODE"] = MANAGED_PROCESS_ENV["PYTHONDONTWRITEBYTECODE"]
     try:
-        with subprocess.Popen(
+        with launch.popen(
             args,
             cwd=cwd,
             env=settings,
@@ -698,131 +693,6 @@ def clean_env():
     return env
 
 
-# A snapshot whose hook was killed (a timeout, a cancelled push) keeps its directory: a commit
-# snapshot holds a full clone, 0.6-0.7 GB. Before a new snapshot, the directories of this prefix
-# that this user owns and nobody touched for SNAPSHOT_STALE_S are removed; no hook runs that long.
-SNAPSHOT_PREFIX = "praetor-hook-"
-SNAPSHOT_STALE_S = 3 * 60 * 60
-MAX_STALE_SNAPSHOTS = 256
-MAX_SNAPSHOT_REFS = 4096
-
-
-def _writable_retry(function, path, _exc):
-    """rmtree onexc: make the parent and the entry writable, then retry the removal once."""
-    for target in (os.path.dirname(path), path):
-        with contextlib.suppress(OSError):
-            os.chmod(target, os.stat(target).st_mode | stat.S_IWUSR | stat.S_IXUSR)
-    function(path)
-
-
-def sweep_stale_snapshots(root=None, now=None):
-    """Remove leaked snapshot directories in root (the temporary directory); the count removed."""
-    root = Path(root or tempfile.gettempdir())
-    now = time.time() if now is None else now
-    removed = 0
-    for entry in sorted(root.glob(SNAPSHOT_PREFIX + "*"))[:MAX_STALE_SNAPSHOTS]:
-        with contextlib.suppress(OSError):
-            info = entry.lstat()
-            if (
-                not stat.S_ISDIR(info.st_mode)
-                or now - info.st_mtime < SNAPSHOT_STALE_S
-                or (hasattr(os, "getuid") and info.st_uid != os.getuid())
-            ):
-                continue
-            if sys.version_info >= (3, 12):
-                shutil.rmtree(entry, onexc=_writable_retry)
-            else:  # Python 3.10 and 3.11 (the hooks' floor) name the callback onerror
-                shutil.rmtree(
-                    entry, onerror=_writable_retry
-                )  # pylint: disable=deprecated-argument
-            removed += 1
-    return removed
-
-
-@contextlib.contextmanager
-def snapshot(ref=None):
-    """Export the exact index or commit; never stash, stage, or edit the source. Leaked snapshots of
-    killed hooks are swept first (sweep_stale_snapshots)."""
-    sweep_stale_snapshots()
-    with tempfile.TemporaryDirectory(prefix=SNAPSHOT_PREFIX) as directory:
-        dest = Path(directory)
-        env = clean_env()
-        if ref is None:
-            _export_index(dest, env)
-        else:
-            _export_commit(dest, ref, env)
-        yield dest
-
-
-def _export_index(dest, env):
-    """Write the index the commit will record into dest, as a repository of its own."""
-    # Snapshot checks consume repository bytes, not the operator's checkout
-    # preference. Without this pin, Windows' core.autocrlf=true rewrites LF
-    # shell/YAML blobs to CRLF and the isolated gate rejects bytes absent from
-    # the index it claims to inspect. The export reads the index the commit will
-    # record (index_env), never the stale .git/index clean_env would select.
-    git(
-        *SNAPSHOT_GIT_CONFIG,
-        "checkout-index",
-        "--all",
-        "--force",
-        f"--prefix={dest}/",
-        env=index_env(),
-    )
-    # Lefthook's validator requires a repository even though it only
-    # validates configuration. This metadata belongs solely to the export.
-    run(["git", "init", "--quiet", str(dest)], env=env)
-
-
-def _snapshot_ref_updates(refs):
-    """Build one Git stdin transaction, refusing remote refs beyond the snapshot bound."""
-    entries = refs.decode().splitlines()
-    if len(entries) > MAX_SNAPSHOT_REFS:
-        raise HookError(f"origin exceeds {MAX_SNAPSHOT_REFS} remote-tracking refs")
-    updates = []
-    for line in entries[:MAX_SNAPSHOT_REFS]:
-        fields = line.split(maxsplit=2)
-        if len(fields) != 2:
-            raise HookError(
-                f"origin snapshot (limit {MAX_SNAPSHOT_REFS} remote-tracking refs): "
-                f"malformed ref line {line[:200]!r}"
-            )
-        oid, name = fields
-        updates.append(f"update {name} {oid}\n")
-    return "".join(updates).encode()
-
-
-def _export_commit(dest, ref, env):
-    """Clone this repository into dest with origin and its refs, detached at ref."""
-    source = git("rev-parse", "--show-toplevel", env=env).decode().strip()
-    origin = (
-        run(
-            ["git", "config", "--get", "remote.origin.url"],
-            env=env,
-            allowed=(0, 1),
-        )
-        .decode()
-        .strip()
-    )
-    refs = git(
-        "for-each-ref",
-        "--format=%(objectname) %(refname)",
-        "refs/remotes/origin/",
-        env=env,
-    )
-    updates = _snapshot_ref_updates(refs)
-    run([*SNAPSHOT_CLONE, source, str(dest)], env=env)
-    if origin:
-        run(["git", "remote", "add", "origin", origin], cwd=dest, env=env)
-    if updates:
-        run(["git", "update-ref", "--stdin"], cwd=dest, env=env, data=updates)
-    run(
-        ["git", *SNAPSHOT_GIT_CONFIG, "checkout", "--quiet", "--detach", ref],
-        cwd=dest,
-        env=env,
-    )
-
-
 def present_files(directory, names):
     """Select existing regular files while refusing changed symbolic links."""
     files = []
@@ -833,223 +703,3 @@ def present_files(directory, names):
         if path.is_file():
             files.append(name)
     return files
-
-
-# Shared native checkpoint session records: Python adapters and the Go hook caller.
-SESSION_ENV = "PRAETOR_CHECKPOINT_SESSION"
-SESSION_INPUT_LIMIT = 1024 * 1024
-MAX_WORKTREES = 512
-MAX_RECORD_BYTES = 512 * 1024
-
-
-def extract_session_id(payload):
-    """Read session ID from agent payload without guessing."""
-    if not isinstance(payload, dict):
-        return None
-    session_id = payload.get("session_id")
-    if isinstance(session_id, str) and session_id.strip():
-        return session_id.strip()
-    conv_id = payload.get("conversationId")
-    if isinstance(conv_id, str) and conv_id.strip():
-        return conv_id.strip()
-    return None
-
-
-def session_hash_for(session_id):
-    """Return first 16 hex chars of SHA256 of session ID. Never store raw ID."""
-    return hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:16]
-
-
-def _git_common_dir(root, budget):
-    """Resolve repository common Git directory."""
-    raw = run_bounded(
-        ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
-        cwd=root,
-        env=clean_env(),
-        timeout=budget.timeout(SESSION_GIT_TIMEOUT),
-        max_output=SESSION_GIT_OUTPUT,
-        grace=SESSION_GIT_GRACE,
-    )
-    return Path(raw.decode().strip()).resolve()
-
-
-def _listed_worktrees(root, budget):
-    """Read bounded NUL-delimited worktree listing."""
-    raw = run_bounded(
-        ["git", "worktree", "list", "--porcelain", "-z"],
-        cwd=root,
-        env=clean_env(),
-        timeout=budget.timeout(SESSION_GIT_TIMEOUT),
-        max_output=SESSION_INPUT_LIMIT,
-        grace=SESSION_GIT_GRACE,
-    )
-    entries, entry = [], {}
-    for part in raw.split(b"\0"):
-        field = os.fsdecode(part)
-        if not field:
-            if entry and "path" in entry:
-                entries.append(entry)
-                entry = {}
-            if len(entries) >= MAX_WORKTREES:
-                break
-            continue
-        key, sep, val = field.partition(" ")
-        if key == "worktree" and sep:
-            entry["path"] = val
-    if entry and "path" in entry and len(entries) < MAX_WORKTREES:
-        entries.append(entry)
-    return entries
-
-
-MAX_EXTRACT_NODES = 256
-
-
-def _extract_strings(data):
-    """Extract string values iteratively from tool input under a scalar bound."""
-    result = []
-    stack = [data]
-    for _ in range(MAX_EXTRACT_NODES):
-        if not stack:
-            break
-        item = stack.pop()
-        if isinstance(item, str):
-            result.append(item)
-        elif isinstance(item, dict):
-            stack.extend(item.values())
-        elif isinstance(item, (list, tuple)):
-            stack.extend(item)
-    return result
-
-
-def _extract_tool_info(payload):
-    """Extract tool name and tool input from payload."""
-    tool_name = payload.get("tool_name")
-    tool_input = payload.get("tool_input")
-    if not tool_name and isinstance(payload.get("toolCall"), dict):
-        call = payload["toolCall"]
-        tool_name = call.get("name")
-        tool_input = call.get("args")
-    return str(tool_name or ""), tool_input
-
-
-def _path_matches(resolved_path_str, text):
-    """Compare literal paths in tool text after resolving both filesystem spellings."""
-    # Keep quoted paths with spaces intact; also find absolute operands embedded
-    # in shell commands or scripts. Never execute or expand the command text.
-    pattern = r"""(?<![\w./\\-])(?:"[^"]+"|'[^']+'|(?:[A-Za-z]:[/\\]|/|\\\\)[^\s'";&|<>()]+)"""
-    candidates = [
-        text,
-        *(match.group().strip("\"'") for match in re.finditer(pattern, text)),
-    ]
-    for candidate in candidates:
-        if not Path(candidate).is_absolute():
-            continue
-        try:
-            resolved_relative_to(candidate, resolved_path_str)
-            return True
-        except (OSError, RuntimeError, ValueError):
-            continue
-    return False
-
-
-def _is_worktree_touched(resolved, tool_name, tool_input, strings):
-    """Whether worktree was touched by tool invocation."""
-    if tool_name == "EnterWorktree" and isinstance(tool_input, dict):
-        target = tool_input.get("name") or tool_input.get("path")
-        if isinstance(target, str) and target.strip() in (resolved.name, str(resolved)):
-            return True
-    path_str = str(resolved)
-    return any(_path_matches(path_str, s) for s in strings)
-
-
-def _read_session_record(record_file):
-    """Read existing worktree paths from session record file."""
-    try:
-        with record_file.open("rb") as stream:
-            raw = stream.read(MAX_RECORD_BYTES + 1)
-        if len(raw) > MAX_RECORD_BYTES:
-            return set()
-        data = json.loads(raw)
-        if isinstance(data, list):
-            return {str(Path(p).resolve()) for p in data if isinstance(p, str)}
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-        # Missing or malformed optional session records contribute no worktree paths.
-        pass
-    return set()
-
-
-def _write_session_record(sessions_dir, record_file, paths):
-    """Atomically write sorted bounded worktree paths to session record."""
-    sessions_dir.mkdir(parents=True, exist_ok=True)
-    sorted_paths = sorted(paths)[:MAX_WORKTREES]
-    payload = json.dumps(sorted_paths).encode("utf-8")
-    if len(payload) > MAX_RECORD_BYTES:
-        raise ValueError("checkpoint session record exceeds byte bound")
-    tmp = None
-    try:
-        with tempfile.NamedTemporaryFile(dir=sessions_dir, delete=False) as handle:
-            tmp = Path(handle.name)
-            handle.write(payload)
-        os.replace(tmp, record_file)
-        tmp = None
-    finally:
-        if tmp is not None:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                # Best-effort cleanup must preserve the original atomic-write failure.
-                pass
-
-
-def ensure_session_record(root, session_hash, budget):
-    """Ensure session record file exists before running stop checkpoint."""
-    common_dir = _git_common_dir(root, budget)
-    sessions_dir = common_dir / "praetor-checkpoint" / "sessions"
-    record_file = sessions_dir / f"{session_hash}.json"
-    if not record_file.is_file():
-        _write_session_record(sessions_dir, record_file, set())
-
-
-def record_tool_worktrees(payload, root, budget):
-    """Record any worktree paths touched by tool event."""
-    session_id = extract_session_id(payload)
-    if not session_id:
-        return
-    session_hash = session_hash_for(session_id)
-    tool_name, tool_input = _extract_tool_info(payload)
-    if not tool_input:
-        return
-    strings = _extract_strings(tool_input)
-    common_dir = _git_common_dir(root, budget)
-    sessions_dir = common_dir / "praetor-checkpoint" / "sessions"
-    record_file = sessions_dir / f"{session_hash}.json"
-
-    worktrees = _listed_worktrees(root, budget)
-    touched = set()
-    for entry in worktrees:
-        try:
-            resolved = Path(entry["path"]).resolve(strict=True)
-        except (OSError, RuntimeError):
-            continue
-        if resolved == root:
-            continue
-        if _is_worktree_touched(resolved, tool_name, tool_input, strings):
-            touched.add(str(resolved))
-    if not touched and record_file.is_file():
-        return
-    existing = _read_session_record(record_file) if record_file.is_file() else set()
-    if touched - existing or not record_file.is_file():
-        _write_session_record(sessions_dir, record_file, existing | touched)
-
-
-def prepare_checkpoint_session(payload, root, budget, stopping):
-    """Prepare one shared ownership record and return its hashed identity."""
-    session_id = extract_session_id(payload)
-    if not session_id:
-        return ""
-    session_hash = session_hash_for(session_id)
-    if stopping:
-        ensure_session_record(root, session_hash, budget)
-    else:
-        record_tool_worktrees(payload, root, budget)
-    return session_hash

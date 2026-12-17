@@ -170,9 +170,10 @@ func TestVendoredHelper_OlderOneStopsANewEvaluator(t *testing.T) {
 func TestVendoredHelper_FittingOnesAreCompleted(t *testing.T) {
 	script, helper := checkpointFixtureTexts[checkpointScript]+olderBundleText, checkpointFixtureTexts[checkpointCommon]
 	for name, kept := range map[string]map[string]string{
-		"verified helper": {checkpointCommon: helper},
-		"older evaluator": {checkpointScript: script},
-		"older pair":      {checkpointScript: script, checkpointCommon: helper + olderBundleText},
+		"verified helper":      {checkpointCommon: helper},
+		"verified CRLF helper": {checkpointCommon: crlfText(helper)},
+		"older evaluator":      {checkpointScript: script},
+		"older pair":           {checkpointScript: script, checkpointCommon: helper + olderBundleText},
 	} {
 		t.Run(name, func(t *testing.T) {
 			session := checkpointSession(t, checkpointSourceFixture(t, true))

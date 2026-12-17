@@ -16,9 +16,11 @@ import (
 
 // checkpointFixtureTexts are stand-in texts for every file of the checkpoint bundle.
 var checkpointFixtureTexts = map[string]string{
-	checkpointScript:   "#!/usr/bin/env python3\nprint('shared')\n",
-	checkpointCommon:   "class HookError(Exception):\n    pass\n",
-	checkpointLauncher: "#!/bin/sh\nexec python3 \"$@\"\n",
+	checkpointLaunch:      "# hook process launcher\n",
+	checkpointSessionFile: "# worktree ownership\n",
+	checkpointScript:      "#!/usr/bin/env python3\nprint('shared')\n",
+	checkpointCommon:      "class HookError(Exception):\n    pass\n",
+	checkpointLauncher:    "#!/bin/sh\nexec python3 \"$@\"\n",
 }
 
 // writeCheckpointBundle writes a stand-in for every file of the checkpoint bundle under root.
@@ -79,7 +81,7 @@ func TestAdoptCheckpointBundleAddsJobsAndLocalPolicy(t *testing.T) {
 	if err != nil || !ready {
 		t.Fatalf("complete source was not installed: ready=%v err=%v", ready, err)
 	}
-	for _, name := range []string{checkpointScript, checkpointCommon, checkpointLauncher, checkpointPolicy} {
+	for _, name := range slices.Concat(checkpointBundle, []string{checkpointPolicy}) {
 		if _, err := os.Stat(filepath.Join(session.repoPath, filepath.FromSlash(name))); err != nil {
 			t.Fatalf("missing installed checkpoint file %s: %v", name, err)
 		}

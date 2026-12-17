@@ -12,6 +12,13 @@ from pathlib import Path
 import shutil
 import subprocess
 
+SCRIPTS = Path(__file__).resolve().parents[2] / "lefthook/scripts"
+if not (SCRIPTS / "launch.py").is_file():
+    sys.stderr.write("[BLOCKED BY HISS] launch.py missing, call refused.\n")
+    sys.exit(2)
+sys.path.insert(0, str(SCRIPTS))
+import launch
+
 MAX_INPUT_BYTES = 1 << 20
 MAX_REASON_BYTES = 4096
 # agenthook.MaxScanChars and MaxScanLineChars (TestPythonGuardCarriesTheScanBounds): re
@@ -765,7 +772,7 @@ def admission_env(isolate_manifest):
 def run_admission_check(binary, command_str, child_env):
     """(verdict, reason): True allows, False refuses, None means this binary predates the check."""
     try:
-        result = subprocess.run(
+        result = launch.run(
             [binary, "admission-check"],
             input=command_str.encode("utf-8"),
             env=child_env,

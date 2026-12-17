@@ -2,7 +2,7 @@
 
 import subprocess
 
-from common import HookError, git
+from common import HookError, git, launch
 
 MAX_PRIVATE_COMMITS = 1000
 PRIVATE_STATE_ERROR = ("Private .workingdir content must stay untracked. "
@@ -15,7 +15,7 @@ def private_diff(*args):
                "--no-renames", "--ignore-submodules=none", "--diff-filter=ACMRTUXB",
                "--", ".workingdir"]
     try:
-        result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        result = launch.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 timeout=60, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise HookError(f"Git private-state inspection failed: {error}") from error

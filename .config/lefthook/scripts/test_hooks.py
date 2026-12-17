@@ -15,12 +15,16 @@ import subprocess
 import sys
 import tempfile
 import time
+import tokenize
 import unittest
 from pathlib import Path
 from unittest import mock
 
 import checks
 import common
+import checkpoint_session
+import git_snapshot
+import launch
 from checks import (
     Command,
     HOOK_LINT_BIN_ENV,
@@ -67,9 +71,9 @@ from common import (
     HookError,
     clean_env,
     run,
-    snapshot,
     stop_process_group,
 )
+from git_snapshot import snapshot
 from hooks import (
     new_branch_base,
     pre_push,
@@ -95,7 +99,7 @@ LOCALE_ENV = {"LC_ALL": "C", "LANGUAGE": "C"}
 # windows-latest's git defaults core.autocrlf=true (the same runner default #282 pinned
 # .gitattributes eol=lf against for the real tree's *.go and archetype yaml files). Every
 # fixture repo this file builds is its own throwaway git repository with no .gitattributes
-# of its own, so `git checkout-index` inside common.snapshot() -- the pre-commit hook's own
+# of its own, so `git checkout-index` inside git_snapshot.snapshot() -- the pre-commit hook's own
 # export step -- reintroduced CRLF into a fixture-committed .go file before gofmt ever saw
 # it, and gofmt reports any CRLF file as unformatted. That masked
 # test_vet_checks_staged_go_package's intended "go vet: wrong type" assertion behind
@@ -103,7 +107,7 @@ LOCALE_ENV = {"LC_ALL": "C", "LANGUAGE": "C"}
 # autocrlf off for every git invocation this suite makes itself (env, not a per-repo
 # `git config`). It does not reach the hook's nested Git: common.index_env() and clean_env()
 # strip GIT_CONFIG_COUNT and its indexed keys at the gate boundary, so each nested checkout in
-# common.snapshot() passes SNAPSHOT_GIT_CONFIG (-c core.autocrlf=false) itself, matching how
+# git_snapshot.snapshot() passes SNAPSHOT_GIT_CONFIG (-c core.autocrlf=false) itself, matching how
 # internal/bump pins the same flag (#282).
 # test_snapshot_pins_autocrlf_against_persistent_configuration replays that pin.
 NO_AUTOCRLF_ENV = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.autocrlf",
@@ -335,6 +339,105 @@ def run_fixture(args, *, check=False, **kwargs):
         print(f"FIXTURE TIMEOUT: {fixture_test_id()}: {args!r} exceeded {FIXTURE_TIMEOUT_S} s",
               file=sys.stderr, flush=True)
         raise
+
+
+HOOK_SCRIPTS = ROOT / ".config/lefthook/scripts"
+PLUGIN = ROOT / ".agents/plugins/praetor"
+EMITTED = ROOT / "internal/adopt/testdata/emitted"
+
+
+def hook_sources():
+    """Include engine hooks, the installed plugin and the adopter's separate rendering."""
+    for directory in (HOOK_SCRIPTS, GUARD.parent, PLUGIN, EMITTED):
+        for path in directory.rglob("*.py"):
+            if not path.name.startswith("test_"):
+                yield path
+
+
+def starts_process(name):
+    """Recognize process functions, leaving subprocess constants and exceptions usable."""
+    module, _, function = name.rpartition(".")
+    if module == "subprocess":
+        return function in {
+            "Popen", "run", "call", "check_call", "check_output", "getoutput", "getstatusoutput",
+        }
+    if module == "os":
+        return function in {"system", "popen"} or function.startswith(("exec", "spawn", "posix_spawn"))
+    return name == "pty.spawn" or (module == "asyncio" and function.startswith("create_subprocess_"))
+
+
+def process_references(source):
+    """Reject starter references even when passed as defaults or stored for later calls."""
+    nodes = list(ast.walk(ast.parse(source)))
+    names = {}
+    for node in nodes:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            prefix = node.module + "." if isinstance(node, ast.ImportFrom) and node.module else ""
+            for alias in node.names:
+                names[alias.asname or alias.name] = prefix + alias.name
+    for node in nodes:
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            name = names.get(node.value.id, node.value.id) + "." + node.attr
+        elif isinstance(node, ast.Name):
+            name = names.get(node.id, node.id)
+        else:
+            continue
+        if starts_process(name):
+            yield node.lineno, name
+
+
+def hook_limits(source):
+    """Count physical token lines once and all declared parameters, including keyword-only."""
+    tokens = tokenize.generate_tokens(io.StringIO(source).readline)
+    ignored = {tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE, tokenize.INDENT,
+               tokenize.DEDENT, tokenize.ENDMARKER}
+    lines = len({token.start[0] for token in tokens if token.type not in ignored})
+    if lines > 500:
+        yield f"{lines} lines of code"
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            args = node.args
+            count = len(args.posonlyargs + args.args + args.kwonlyargs)
+            count += int(args.vararg is not None) + int(args.kwarg is not None)
+            if count > 8:
+                yield f"line {node.lineno}: {count} parameters"
+
+
+class HookSourceTests(unittest.TestCase):
+    """Keep process creation centralized and the shipped helpers within review limits."""
+
+    def test_only_launch_starts_processes(self):
+        for path in hook_sources():
+            if path in (HOOK_SCRIPTS / "launch.py", PLUGIN / "launch.py"):
+                continue
+            with self.subTest(path=path.relative_to(ROOT)):
+                self.assertEqual(list(process_references(path.read_text(encoding="utf-8"))), [])
+
+    def test_planted_starters(self):
+        for name in ("subprocess.run", "subprocess.Popen", "os.system", "os.popen", "os.execv",
+                     "os.spawnlp", "os.posix_spawnp", "pty.spawn", "asyncio.create_subprocess_exec",
+                     "asyncio.create_subprocess_shell"):
+            module, function = name.split(".")
+            for source in (f"import {module}\n{name}([])",
+                           f"import {module} as m\nm.{function}([])",
+                           f"from {module} import {function} as start\nstart([])",
+                           f"from {module} import {function}\n{function}([])",
+                           f"import {module}\ndef f(run={name}): pass"):
+                with self.subTest(source=source):
+                    self.assertEqual(list(process_references(source)), [(2, name)])
+        self.assertEqual(list(process_references("import subprocess as s\nx = s.PIPE")), [])
+
+    def test_helper_limits(self):
+        for path in hook_sources():
+            if path.name in {"common.py", "launch.py", "checkpoint_session.py", "git_snapshot.py"}:
+                with self.subTest(path=path.relative_to(ROOT)):
+                    self.assertEqual(list(hook_limits(path.read_text(encoding="utf-8"))), [])
+
+    def test_planted_limit_violations(self):
+        self.assertEqual(list(hook_limits("# comment\n\n" + "pass\n" * 500)), [])
+        self.assertEqual(list(hook_limits("pass\n" * 501)), ["501 lines of code"])
+        self.assertEqual(list(hook_limits("def f(a,b,c,d,e,f,*,g,h): pass")), [])
+        self.assertEqual(list(hook_limits("def f(a,b,c,d,e,f,*,g,h,i): pass")), ["line 1: 9 parameters"])
 
 
 class FixtureCommands(unittest.TestCase):
@@ -1315,12 +1418,12 @@ print("fixture hook self-tests passed")
             with self.assertRaises(HookError):
                 check_private_history("f" * 40, base)
             with (
-                mock.patch("privacy.subprocess.run", return_value=subprocess.CompletedProcess([], 2)),
+                mock.patch("privacy.launch.run", return_value=subprocess.CompletedProcess([], 2)),
                 self.assertRaisesRegex(HookError, "inspection failed"),
             ):
                 check_private_index()
             with (
-                mock.patch("privacy.subprocess.run", side_effect=subprocess.TimeoutExpired("git", 60)),
+                mock.patch("privacy.launch.run", side_effect=subprocess.TimeoutExpired("git", 60)),
                 self.assertRaisesRegex(HookError, "inspection failed"),
             ):
                 check_private_index()
@@ -3036,17 +3139,17 @@ class SnapshotRefs(unittest.TestCase):
         for line in ("onlyone", "a b c", ""):
             with self.subTest(line=line):
                 with self.assertRaises(HookError) as refused:
-                    common._snapshot_ref_updates((line + "\n").encode())
+                    git_snapshot._snapshot_ref_updates((line + "\n").encode())
                 message = str(refused.exception)
                 self.assertIn(repr(line), message)
                 self.assertIn("origin", message)
-                self.assertIn(f"{common.MAX_SNAPSHOT_REFS} remote-tracking refs", message)
+                self.assertIn(f"{git_snapshot.MAX_SNAPSHOT_REFS} remote-tracking refs", message)
 
     def test_malformed_remote_ref_diagnostic_truncates_the_line(self):
         """A long malformed ref contributes at most its first 200 characters."""
         line = "x" * 200 + "SECRET_SUFFIX"
         with self.assertRaises(HookError) as refused:
-            common._snapshot_ref_updates((line + "\n").encode())
+            git_snapshot._snapshot_ref_updates((line + "\n").encode())
         self.assertIn(repr(line[:200]), str(refused.exception))
         self.assertNotIn("SECRET_SUFFIX", str(refused.exception))
 
@@ -3054,7 +3157,7 @@ class SnapshotRefs(unittest.TestCase):
         """Each two-field ref preserves its name, object ID and input order."""
         refs = b"a refs/remotes/origin/main\nb refs/remotes/origin/topic\n"
         self.assertEqual(
-            common._snapshot_ref_updates(refs),
+            git_snapshot._snapshot_ref_updates(refs),
             b"update refs/remotes/origin/main a\nupdate refs/remotes/origin/topic b\n",
         )
 
@@ -3062,13 +3165,13 @@ class SnapshotRefs(unittest.TestCase):
         """Exactly MAX_SNAPSHOT_REFS lines render without truncation."""
         refs = b"".join(
             f"a refs/remotes/origin/branch-{n}\n".encode()
-            for n in range(common.MAX_SNAPSHOT_REFS)
+            for n in range(git_snapshot.MAX_SNAPSHOT_REFS)
         )
         expected = b"".join(
             f"update refs/remotes/origin/branch-{n} a\n".encode()
-            for n in range(common.MAX_SNAPSHOT_REFS)
+            for n in range(git_snapshot.MAX_SNAPSHOT_REFS)
         )
-        self.assertEqual(common._snapshot_ref_updates(refs), expected)
+        self.assertEqual(git_snapshot._snapshot_ref_updates(refs), expected)
 
     def test_remote_refs_are_batched_at_the_limit_and_empty_is_skipped(self):
         """Zero refs skip updates; the exact limit uses one stdin update."""
@@ -3079,11 +3182,11 @@ class SnapshotRefs(unittest.TestCase):
             )
             with (
                 self.subTest(count=count),
-                mock.patch.object(common, "MAX_SNAPSHOT_REFS", 2, create=True),
-                mock.patch("common.git", side_effect=[b"/source\n", refs]),
-                mock.patch("common.run", return_value=b"") as execute,
+                mock.patch.object(git_snapshot, "MAX_SNAPSHOT_REFS", 2),
+                mock.patch("git_snapshot.git", side_effect=[b"/source\n", refs]),
+                mock.patch("git_snapshot.run", return_value=b"") as execute,
             ):
-                common._export_commit(Path("/snapshot"), "HEAD", {})
+                git_snapshot._export_commit(Path("/snapshot"), "HEAD", {})
                 updates = [
                     call
                     for call in execute.call_args_list
@@ -3108,12 +3211,12 @@ class SnapshotRefs(unittest.TestCase):
             for n in range(3)
         )
         with (
-            mock.patch.object(common, "MAX_SNAPSHOT_REFS", 2, create=True),
-            mock.patch("common.git", side_effect=[b"/source\n", refs]),
-            mock.patch("common.run", return_value=b"") as execute,
+            mock.patch.object(git_snapshot, "MAX_SNAPSHOT_REFS", 2),
+            mock.patch("git_snapshot.git", side_effect=[b"/source\n", refs]),
+            mock.patch("git_snapshot.run", return_value=b"") as execute,
             self.assertRaisesRegex(HookError, "2 remote-tracking refs"),
         ):
-            common._export_commit(Path("/snapshot"), "HEAD", {})
+            git_snapshot._export_commit(Path("/snapshot"), "HEAD", {})
         self.assertEqual(execute.call_count, 1)
 
     def test_repository_identity_ignores_inherited_git_dir(self):
@@ -3124,10 +3227,10 @@ class SnapshotRefs(unittest.TestCase):
                 run(["git", "init", "--quiet", str(repo)], env=clean_env())
             budget = common.HookBudget(10)
             with mock.patch.dict(os.environ, {"GIT_DIR": str(other / ".git")}):
-                for reader in (common._git_common_dir, common._listed_worktrees):
+                for reader in (checkpoint_session._git_common_dir, checkpoint_session._listed_worktrees):
                     with self.subTest(reader=reader.__name__):
                         result = reader(root, budget)
-                        if reader == common._git_common_dir:
+                        if reader == checkpoint_session._git_common_dir:
                             self.assertEqual(result, (root / ".git").resolve())
                         else:
                             self.assertEqual(
@@ -3150,15 +3253,15 @@ class SnapshotSweep(unittest.TestCase):
             (stale / "objects").chmod(0o555)  # read-only like a packed object store
             now = time.time()
             for directory in (stale, other):
-                os.utime(directory, (now - common.SNAPSHOT_STALE_S - 60,) * 2)
-            removed = common.sweep_stale_snapshots(root, now)
+                os.utime(directory, (now - git_snapshot.SNAPSHOT_STALE_S - 60,) * 2)
+            removed = git_snapshot.sweep_stale_snapshots(root, now)
             self.assertEqual(removed, 1)
             self.assertFalse(stale.exists(), "a stale snapshot must be removed, read-only parts included")
             self.assertTrue(fresh.exists() and other.exists(), "a fresh snapshot and another name stay")
 
     def test_sweep_of_an_empty_root_removes_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertEqual(common.sweep_stale_snapshots(tmp), 0)
+            self.assertEqual(git_snapshot.sweep_stale_snapshots(tmp), 0)
 
 
 class ScopeAndGuard(unittest.TestCase):
@@ -4099,7 +4202,7 @@ class ScopeAndGuard(unittest.TestCase):
         for failure in (FileNotFoundError("missing fixture executable"),
                         subprocess.TimeoutExpired([sys.executable, "block_evasion.py"], 10)):
             with self.subTest(failure=type(failure).__name__), \
-                    mock.patch.object(adapter.subprocess, "run", side_effect=failure), \
+                    mock.patch.object(launch, "run", side_effect=failure), \
                     contextlib.redirect_stderr(io.StringIO()) as diagnostic:
                 self.assertEqual(adapter.check(payload), 2)
                 self.assertIn("unavailable", diagnostic.getvalue())
@@ -4110,7 +4213,7 @@ class ScopeAndGuard(unittest.TestCase):
         def skipped_guard(*_args, **kwargs):
             kwargs["stdout"].write(b"guard process completed without checking policy\n")
             return subprocess.CompletedProcess([sys.executable, "block_evasion.py"], 0)
-        with mock.patch.object(adapter.subprocess, "run", side_effect=skipped_guard), \
+        with mock.patch.object(launch, "run", side_effect=skipped_guard), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(adapter.check(payload), 2)
 
@@ -4128,7 +4231,7 @@ class ScopeAndGuard(unittest.TestCase):
             kwargs["stdout"].write(b"MARKER\n")
             return subprocess.CompletedProcess(["lefthook"], 0)
         with mock.patch.object(guard, "session_root", return_value=Path("/session/tree")) as select, \
-                mock.patch.object(guard.subprocess, "run", side_effect=shared_job):
+                mock.patch.object(guard.launch, "run", side_effect=shared_job):
             self.assertEqual(guard.check_job(b'{"cwd":"/session/tree/sub"}', "job", b"MARKER"), 0)
             self.assertEqual(guard.check_job(b"{", "job", b"MARKER"), 0)
         self.assertEqual(select.call_args_list, [mock.call(guard.ROOT, "/session/tree/sub", mock.ANY),
@@ -4149,7 +4252,7 @@ class ScopeAndGuard(unittest.TestCase):
             kwargs["stdout"].write(b"MARKER\n")
             return subprocess.CompletedProcess(["lefthook"], 0)
         with mock.patch.object(guard, "session_root", return_value=Path("/session/tree")), \
-                mock.patch.object(guard.subprocess, "run", side_effect=shared_job):
+                mock.patch.object(guard.launch, "run", side_effect=shared_job):
             self.assertEqual(guard.check_job(b"{}", "job", b"MARKER"), 0)
         self.assertEqual(len(timeouts), 1)
         self.assertTrue(0 < timeouts[0] <= guard.GUARD_JOB_TIMEOUT)
@@ -4157,7 +4260,7 @@ class ScopeAndGuard(unittest.TestCase):
                     "budget spent": {"GUARD_BUDGET": 0}}
         for reason, patches in failures.items():
             with self.subTest(reason=reason), mock.patch.multiple(guard, **patches), \
-                    mock.patch.object(guard.subprocess, "run", side_effect=shared_job) as job, \
+                    mock.patch.object(guard.launch, "run", side_effect=shared_job) as job, \
                     contextlib.redirect_stderr(io.StringIO()) as diagnostic:
                 self.assertEqual(guard.check_job(b"{}", "job", b"MARKER"), 2)
                 self.assertIn("policy unavailable", diagnostic.getvalue())
@@ -4896,7 +4999,7 @@ exit 1
 
         `go list`, run the way `run()` invokes it (subprocess.Popen with no $PWD override), loses
         its caller's spelling and reports each package's Dir through the syscall-resolved real
-        path once cwd is a symlink -- exactly what common.snapshot()'s
+        path once cwd is a symlink -- exactly what git_snapshot.snapshot()'s
         tempfile.TemporaryDirectory(prefix="praetor-hook-") sits under on macOS's own
         /var -> /private/var. `Path(pkg["Dir"]).relative_to(directory)` then raised for every
         touched package inside a pre-commit/pre-push snapshot (#135 second pass; #282 collapsed
@@ -5009,11 +5112,12 @@ exit 1
         """
         with (
             mock.patch("common.os", _WithoutProcessGroup()),
-            mock.patch("common.subprocess.run") as tree,
+            mock.patch.dict(os.environ, {"SystemRoot": str(ROOT)}),
+            mock.patch("common.launch.run") as tree,
             self.assertRaises(HookError),
         ):
             run([sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.05)
-        self.assertEqual(tree.call_args.args[0][:3], ["taskkill", "/F", "/T"])
+        self.assertEqual(tree.call_args.args[0][:3], [str(ROOT / "System32/taskkill.exe"), "/F", "/T"])
 
     @unittest.skipUnless(hasattr(os, "killpg"), "Windows has no process group; _kill_bounded "
                          "asks taskkill for the tree there, as the case above proves")
@@ -5101,7 +5205,8 @@ exit 1
             self.assertLess(time.monotonic() - started, 0.5 + 2 * 0.3 + 1.5)
         with (
             mock.patch("common.os", _WithoutProcessGroup()),
-            mock.patch("common.subprocess.run") as tree,
+            mock.patch.dict(os.environ, {"SystemRoot": str(ROOT)}),
+            mock.patch("common.launch.run") as tree,
             self.assertRaises(HookError),
         ):
             common.run_bounded([sys.executable, "-c", "import time; time.sleep(10)"],

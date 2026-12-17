@@ -16,7 +16,9 @@ payloads (see [Parity](#parity-with-the-python-guard)).
 The subagent text rows are tracked now. `.claude/settings.json`, `.codex/hooks.json` and
 `.gemini/settings.json` reach this entrypoint through the skew guard
 `.config/agent/hooks/praetor_hook.py`; `.agents/plugins/praetor/hooks.json` reaches it
-through the guard's copy in the plugin directory. The guard exists so that an engine older
+through the guard's copy in the plugin directory. Both use `launch.py` to check the
+executable before starting a process. A missing helper refuses the guarded call by name.
+The guard exists so that an engine older
 than a row can never block a client ([Rollout](#rollout-engine-skew-never-blocks-a-client)).
 
 ## Registrations in use today
@@ -231,11 +233,11 @@ AGY binary). A plugin found in a workspace runs from `.agents/plugins/praetor/`;
 installed for a user is a copy under the AGY configuration root, outside any checkout
 (`~/.gemini/config/plugins/praetor/`, measured on a Linux host with AGY 1.2.11, whose
 changelog resolves plugin variables to "the final installation directory"). So the plugin
-carries its own copy of the guard, `.agents/plugins/praetor/praetor_hook.py`, and its row
-names that file relative to the plugin directory. Both copies sit three directories below the checkout root,
+ships `praetor_hook.py` and `launch.py` together beside `hooks.json`. The repository guard
+uses `.config/lefthook/scripts/launch.py`. Both tracked guards sit three directories below the checkout root,
 so inside a checkout the plugin copy finds the same `bin/praetorctl`.
-`TestPluginLauncherIsTheTrackedLauncher` fails when the copy differs from the canonical
-guard by one byte. `TestRegistrationTableMatchesTheTrackedClientFiles` and
+`TestPluginLauncherIsTheTrackedLauncher` compares both plugin files byte for byte with their
+canonical sources. `TestRegistrationTableMatchesTheTrackedClientFiles` and
 `TestAgyDispatchRegistrationMatchesTrackedPlugin` pin each tracked string to its form.
 
 ## One invocation

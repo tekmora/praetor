@@ -20,7 +20,7 @@ from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / ".config/lefthook/scripts"))
-from common import LEFTHOOK, LEFTHOOK_MODULE
+from common import LEFTHOOK, LEFTHOOK_MODULE, launch
 
 # Claude Code registers this hook with a 600 s timeout (.claude/settings.json). The steps below share
 # BOOTSTRAP_BUDGET, a step that overruns is killed within BOOTSTRAP_STOP, and BOOTSTRAP_LIMIT stays under the
@@ -49,7 +49,7 @@ def target_dir(path_value):
 def go_env(name):
     """One `go env` value, or "" when go cannot answer."""
     try:
-        result = subprocess.run(["go", "env", name], capture_output=True, text=True, timeout=ENV_TIMEOUT,
+        result = launch.run(["go", "env", name], capture_output=True, text=True, timeout=ENV_TIMEOUT,
                                 check=False)
     except (OSError, subprocess.TimeoutExpired):
         return ""
@@ -69,7 +69,7 @@ def refused_hosts(text):
 def run_step(name, command, timeout):
     """Run one named step in the checkout; "" on success, else one line naming the failure."""
     try:
-        result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=timeout, check=False)
+        result = launch.run(command, cwd=ROOT, capture_output=True, text=True, timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         return f"{name} failed: {error}"
     if result.returncode == 0:

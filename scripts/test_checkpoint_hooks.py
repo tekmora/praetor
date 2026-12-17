@@ -169,7 +169,7 @@ class MissingHookTools(unittest.TestCase):
         with (
             mock.patch.object(GUARD, "require_tool"),
             mock.patch.object(GUARD, "session_root", return_value=ROOT),
-            mock.patch.object(GUARD.subprocess, "run", side_effect=error),
+            mock.patch.object(GUARD.launch, "run", side_effect=error),
             contextlib.redirect_stderr(diagnostic),
         ):
             self.assertEqual(GUARD.check(b"{}"), 2)
@@ -213,7 +213,7 @@ class MissingHookTools(unittest.TestCase):
         with (
             mock.patch.dict(os.environ, {"PATH": ""}),
             mock.patch.object(GUARD, "session_root", return_value=ROOT),
-            mock.patch.object(GUARD.subprocess, "run") as run,
+            mock.patch.object(GUARD.launch, "run") as run,
             mock.patch.object(ADAPTER, "run_bounded") as bounded,
         ):
             self.assertEqual(GUARD.check(b"{}"), 2)
@@ -1280,13 +1280,13 @@ class NativeLefthook(unittest.TestCase):
 
     def test_session_record_byte_bound_preserves_previous_record(self):
         """Oversized session record write is refused and preserves existing record on disk."""
-        from common import _write_session_record
+        from checkpoint_session import _write_session_record
         sessions = self.root / ".git/praetor-checkpoint/sessions"
         record = sessions / "0123456789abcdef.json"
         _write_session_record(sessions, record, {"/existing"})
         previous = record.read_bytes()
         with (
-            mock.patch("common.MAX_RECORD_BYTES", 16),
+            mock.patch("checkpoint_session.MAX_RECORD_BYTES", 16),
             self.assertRaisesRegex(ValueError, "exceeds byte bound"),
         ):
             _write_session_record(sessions, record, {"/" + "a" * 16})

@@ -29,8 +29,8 @@ from common import (
     paths,
     refuse_after,
     run,
-    snapshot,
 )
+from git_snapshot import snapshot
 from privacy import check_private_history, check_private_index
 from toolchain import make_program
 
