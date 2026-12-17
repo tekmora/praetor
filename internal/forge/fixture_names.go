@@ -7,7 +7,6 @@ package forge
 import (
 	"path"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 )
@@ -39,25 +38,24 @@ type fixtureNames struct {
 	contents  map[string]string
 	tails     []namedText
 	goldens   []namedText
-	// insideMarker lists, per folder below a marker (folderKey), the test files in it: such a test names a fixture beside it
-	// by a path that holds no marker.
-	insideMarker map[string][]int
+	// folders holds the folders with test files per depth: a test below a marker names a fixture beside it by a path that
+	// holds no marker.
+	folders map[int][]*testFolder
 	// firstTail and firstGolden keep the answer per name, since many packages hold a fixture of the same name.
 	firstTail, firstGolden map[string]int
 }
 
-// folderKey makes two spellings of a folder equal where filepath.Rel takes them for equal: on Windows, case aside.
-func folderKey(dir string) string {
-	if runtime.GOOS == "windows" {
-		return strings.ToLower(dir)
-	}
-	return dir
+// testFolder is one folder and the test files in it, in the order of testFiles.
+type testFolder struct {
+	dir   string
+	tests []int
 }
 
 // indexFixtureNames reads every test file once.
 func indexFixtureNames(testFiles []string, contents map[string]string) *fixtureNames {
-	names := &fixtureNames{testFiles: testFiles, contents: contents, insideMarker: map[string][]int{},
+	names := &fixtureNames{testFiles: testFiles, contents: contents, folders: map[int][]*testFolder{},
 		firstTail: map[string]int{}, firstGolden: map[string]int{}}
+	byDir := map[string]*testFolder{}
 	for i := 0; i < len(testFiles) && i < maxTrackedFiles; i++ {
 		content := contents[testFiles[i]]
 		for _, marker := range fixtureMarkers {
@@ -66,9 +64,13 @@ func indexFixtureNames(testFiles []string, contents map[string]string) *fixtureN
 			}
 		}
 		names.addGoldens(content, i)
-		if dir := path.Dir(testFiles[i]) + "/"; fixtureSubpath(dir) != "" {
-			names.insideMarker[folderKey(dir)] = append(names.insideMarker[folderKey(dir)], i)
+		dir := filepath.Dir(testFiles[i])
+		if byDir[dir] == nil {
+			byDir[dir] = &testFolder{dir: dir}
+			depth := strings.Count(testFiles[i], "/")
+			names.folders[depth] = append(names.folders[depth], byDir[dir])
 		}
+		byDir[dir].tests = append(byDir[dir].tests, i)
 	}
 	sortNamed(names.tails)
 	sortNamed(names.goldens)
@@ -126,31 +128,47 @@ func (n *fixtureNames) naming(fixture string) string {
 		return findTestNamingPath(fixture, n.testFiles, n.contents)
 	}
 	first := len(n.testFiles)
-	if subpath := fixtureSubpath(fixture); subpath != "" {
+	subpath := fixtureSubpath(fixture)
+	if subpath != "" {
 		first = min(first, firstWithPrefix(n.tails, subpath, n.firstTail, len(n.testFiles)))
 	}
 	if strings.HasSuffix(fixture, goldenSuffix) {
 		first = min(first, firstWithPrefix(n.goldens, reversed(path.Base(fixture)), n.firstGolden, len(n.testFiles)))
 	}
-	first = n.firstBeside(fixture, first)
+	first = n.firstBeside(fixture, subpath, first)
 	if first == len(n.testFiles) {
 		return ""
 	}
 	return n.testFiles[first]
 }
 
-// firstBeside looks in the test files of fixture's own folders below a marker for its path from there. A path that starts
-// with two dots counts as outside the folder, as in testNamesPath.
-func (n *fixtureNames) firstBeside(fixture string, first int) int {
-	for dir := path.Dir(fixture); dir != "." && dir != "/"; dir = path.Dir(dir) {
-		rel := strings.TrimPrefix(fixture, dir+"/")
-		if strings.HasPrefix(rel, "..") {
+// firstBeside looks for the path of fixture from the folder of a test. Such a path is an end of fixture. One that is at
+// least as long as subpath ends in subpath, so the marker index has found it; only folders deep enough for a shorter one
+// are left. Whether a folder holds the fixture is decided by relativeName alone, for Windows too.
+func (n *fixtureNames) firstBeside(fixture, subpath string, first int) int {
+	rest := fixture
+	for depth := 1; depth <= strings.Count(fixture, "/"); depth++ {
+		_, rest, _ = strings.Cut(rest, "/")
+		if len(rest) >= len(subpath) {
 			continue
 		}
-		for _, test := range n.insideMarker[folderKey(dir+"/")] {
-			if test < first && strings.Contains(n.contents[n.testFiles[test]], rel) {
-				first = test
+		for _, folder := range n.folders[depth] {
+			if rel, ok := relativeName(folder.dir, fixture); ok {
+				first = n.firstNaming(folder.tests, rel, first)
 			}
+		}
+	}
+	return first
+}
+
+// firstNaming returns the first of tests whose file holds name, or first when no earlier one does.
+func (n *fixtureNames) firstNaming(tests []int, name string, first int) int {
+	for _, test := range tests {
+		if test >= first {
+			break
+		}
+		if strings.Contains(n.contents[n.testFiles[test]], name) {
+			return test
 		}
 	}
 	return first
@@ -193,11 +211,18 @@ func testNamesPath(content, testPath, fixture, subpath string) bool {
 		(strings.HasSuffix(fixture, goldenSuffix) && strings.Contains(content, path.Base(fixture))) {
 		return true
 	}
-	rel, err := filepath.Rel(filepath.Dir(testPath), fixture)
-	if err == nil && !strings.HasPrefix(rel, "..") {
-		return strings.Contains(content, filepath.ToSlash(rel))
+	rel, ok := relativeName(filepath.Dir(testPath), fixture)
+	return ok && strings.Contains(content, rel)
+}
+
+// relativeName returns the path of fixture from dir with forward slashes, and whether dir holds fixture. A path that starts
+// with two dots counts as outside.
+func relativeName(dir, fixture string) (string, bool) {
+	rel, err := filepath.Rel(dir, fixture)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		return "", false
 	}
-	return false
+	return filepath.ToSlash(rel), true
 }
 
 // fixtureSubpath returns rel from its first folder marker on, or "".

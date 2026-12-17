@@ -2,4 +2,4 @@
 # SPDX-License-Identifier: EUPL-1.2
 
 type: fixed
-title: The pinned fixture check of the audit reads each test file once, so an audit of a large repository no longer spends its deadline on it.
+title: The pinned fixture check of the audit looks fixtures up in an index of the test files instead of searching every test file for every fixture (74 s to 8 s on this repository under the race detector)

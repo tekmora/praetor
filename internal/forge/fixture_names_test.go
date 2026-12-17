@@ -5,7 +5,11 @@
 package forge
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -32,6 +36,10 @@ func TestFixtureNamesMatchTheFullSearch(t *testing.T) {
 		"y/testdata/dots_test.go":      `open("..sample"); open("..deep/x.txt")`,
 		"y/testdata/low_test.go":       `open("shared.txt") open("a.golden")`,
 		"y/testdata/more_test.go":      `open("shared.txt") open("a.golden")`,
+		// Folders that differ in case only are one folder for filepath.Rel on Windows and two elsewhere.
+		"w/TestData/case_test.go":   `open("cased.txt")`,
+		"w/testdata/ς/fold_test.go": `open("sigma.txt")`,
+		"w/testdata/İ/dot_test.go":  `open("dotted.txt")`,
 	}
 	testFiles := make([]string, 0, len(contents))
 	for name := range contents {
@@ -45,6 +53,8 @@ func TestFixtureNamesMatchTheFullSearch(t *testing.T) {
 		"q/testdata/" + strings.Repeat("x", 5000) + "/far.txt", "b/testdata/last.txt", "b/testdata/las", "b/testdata/straße.txt", "b/testdata/two words.txt",
 		"b/testdata/testdata/testdata/x", "testdata/none.txt", "b/testdata/ONE.yml", "y/testdata/..sample", "y/testdata/..deep/x.txt",
 		"y/testdata/shared.txt", "y/testdata/sub/shared.txt", "a.golden", "x/a.golden", "y/testdata/a.golden",
+		"w/testdata/cased.txt", "W/testdata/cased.txt", "w/testdata/σ/sigma.txt", "w/testdata/ς/sigma.txt", "w/testdata/i/dotted.txt",
+		"w/testdata/İ/dotted.txt",
 	}
 	names := indexFixtureNames(testFiles, contents)
 	named := 0
@@ -62,12 +72,44 @@ func TestFixtureNamesMatchTheFullSearch(t *testing.T) {
 	}
 }
 
+// TestFixtureNamesBesideTheTest pins the answers for a fixture beside its test. The index and the full search share
+// relativeName, so comparing the two says nothing about its rule.
+func TestFixtureNamesBesideTheTest(t *testing.T) {
+	names := indexFixtureNames([]string{"a/testdata/gen/gen_test.go", "y/testdata/dots_test.go", "y/testdata/low_test.go"}, map[string]string{
+		"a/testdata/gen/gen_test.go": `open("beside.txt"); open("sub/below.txt"); open("../up.txt")`,
+		"y/testdata/dots_test.go":    `open("..sample"); open("..deep/x.txt")`,
+		"y/testdata/low_test.go":     `open("shared.txt")`,
+	})
+	for fixture, want := range map[string]string{
+		"a/testdata/gen/beside.txt":    "a/testdata/gen/gen_test.go",
+		"a/testdata/gen/sub/below.txt": "a/testdata/gen/gen_test.go",
+		"y/testdata/shared.txt":        "y/testdata/low_test.go",
+		"a/testdata/up.txt":            "",
+		"y/testdata/..sample":          "",
+		"y/testdata/..deep/x.txt":      "",
+	} {
+		if got := names.naming(fixture); got != want {
+			t.Errorf("naming(%q) = %q, want %q", fixture, got, want)
+		}
+	}
+}
+
+// comparedFixture picks every golden file, every fixture outside testdata and a sample of the rest: the full search of them
+// all is what made the audit slow.
+func comparedFixture(tracked string, at int) bool {
+	rare := strings.HasSuffix(tracked, goldenSuffix) || !strings.Contains(tracked, "testdata/")
+	return isFixtureCandidate(tracked) && (rare || at%101 == 0)
+}
+
 // TestFixtureNamesOfThisRepository compares both answers on the real tree, the input the audit gets here.
 func TestFixtureNamesOfThisRepository(t *testing.T) {
 	const root = "../.."
+	if _, err := os.Stat(filepath.Join(root, ".git")); errors.Is(err, fs.ErrNotExist) {
+		t.Skip("the sources are no Git checkout")
+	}
 	tracked, err := listTrackedFiles(t.Context(), root)
 	if err != nil {
-		t.Skipf("no Git checkout to list: %v", err)
+		t.Fatal(err)
 	}
 	testFiles, contents, _, err := scanTestFiles(root, tracked)
 	if err != nil {
@@ -76,10 +118,7 @@ func TestFixtureNamesOfThisRepository(t *testing.T) {
 	names := indexFixtureNames(testFiles, contents)
 	checked := 0
 	for i := 0; i < len(tracked); i++ {
-		// Every golden file and every fixture outside testdata, and a sample of the rest: the full search of them all is what
-		// made the audit slow.
-		rare := strings.HasSuffix(tracked[i], goldenSuffix) || !strings.Contains(tracked[i], "testdata/")
-		if !isFixtureCandidate(tracked[i]) || IsTestFile(root, tracked[i]) || (!rare && i%101 != 0) {
+		if !comparedFixture(tracked[i], i) || IsTestFile(root, tracked[i]) {
 			continue
 		}
 		checked++
@@ -123,38 +162,35 @@ func TestFixtureNamesStayCheapOnDenseInput(t *testing.T) {
 }
 
 // TestFixtureNamesReadEachTestFileOnce plants the slow scan of 2026-12-17: the work for a fixture must not grow with the
-// number and size of the test files. Four times the fixtures over 24 MB of test files stay far below one full search each.
+// number and size of the test files. Once the index stands, every test file claims every fixture, so an answer that reads
+// one of them again is wrong.
 func TestFixtureNamesReadEachTestFileOnce(t *testing.T) {
-	filler := strings.Repeat("no fixture is named in this line of a test file\n", 1<<10)
+	const fixtures = 2000
 	contents := map[string]string{}
 	var testFiles []string
 	for i := range 500 {
 		name := fmt.Sprintf("pkg%03d/a_test.go", i)
 		testFiles = append(testFiles, name)
-		contents[name] = filler + fmt.Sprintf("testdata/f%03d.txt", i)
+		contents[name] = fmt.Sprintf("testdata/f%04d.txt", i)
 	}
 	names := indexFixtureNames(testFiles, contents)
 	if len(names.tails) != len(testFiles) {
 		t.Fatalf("index holds %d places for %d test files", len(names.tails), len(testFiles))
 	}
-	allocated := testing.AllocsPerRun(1, func() {
-		for i := range 2000 {
-			want := ""
-			if i < len(testFiles) {
-				want = testFiles[i]
-			}
-			if got := names.naming(fmt.Sprintf("any/testdata/f%03d.txt", i)); got != want {
-				t.Fatalf("fixture %d named by %q, want %q", i, got, want)
-			}
+	var all strings.Builder
+	for i := range fixtures {
+		fmt.Fprintf(&all, "testdata/f%04d.txt ", i)
+	}
+	for _, name := range testFiles {
+		contents[name] = all.String()
+	}
+	for i := range fixtures {
+		want := ""
+		if i < len(testFiles) {
+			want = testFiles[i]
 		}
-	})
-	if allocated > 2000*8 {
-		t.Errorf("2000 fixtures took %.0f allocations", allocated)
-	}
-	for i := range testFiles {
-		contents[testFiles[i]] = "" // the contents are not read again
-	}
-	if got := names.naming("any/testdata/f007.txt"); got != "pkg007/a_test.go" {
-		t.Errorf("a fixture searched the test files again: %q", got)
+		if got := names.naming(fmt.Sprintf("any/testdata/f%04d.txt", i)); got != want {
+			t.Fatalf("fixture %d named by %q, want %q", i, got, want)
+		}
 	}
 }
