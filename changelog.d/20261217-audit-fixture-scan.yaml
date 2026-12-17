@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: fixed
+title: The pinned fixture check of the audit reads each test file once, so an audit of a large repository no longer spends its deadline on it.
