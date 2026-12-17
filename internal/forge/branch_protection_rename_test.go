@@ -75,6 +75,16 @@ func TestStatusCheckRenameAllowance(t *testing.T) {
 	}
 }
 
+// TestMissingRenamePredecessor rejects an addition that would bypass rename proof.
+func TestMissingRenamePredecessor(t *testing.T) {
+	var e liveEnforcement
+	renames := []StatusContextRename{{Old: "Old", New: "New"}}
+	findings := e.statusFindings([]string{"New"}, renames, []string{"New"})
+	if len(findings) != 1 || findings[0].Verdict != ProtectionDrift {
+		t.Fatalf("rename without live Old = %+v, want drift", findings)
+	}
+}
+
 func TestRequiredStatusContextRenamesInvalidInputs(t *testing.T) {
 	var missing context.Context
 	if _, err := RequiredStatusContextRenames(missing, t.TempDir(), "HEAD", "acme/widgets"); err == nil {

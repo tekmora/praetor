@@ -193,7 +193,7 @@ func auditProtectionTarget(ctx context.Context, rootDir string, manifest *config
 	}
 	report := firstRunReport(runs)
 	ref := "origin/" + target.branch
-	commit, err := util.ResolveGitCommit(ctx, rootDir, "refs/remotes/"+ref)
+	commit, err := originBranchTip(ctx, rootDir, target.branch)
 	if err != nil {
 		return protectionTarget{}, nil, err
 	}
@@ -230,7 +230,8 @@ func pushedWorkflowAdditions(ctx context.Context, rootDir, commit string, target
 	if err != nil || status != 0 {
 		return nil, err
 	}
-	branch, named := strings.CutPrefix(strings.TrimSuffix(string(ref.Stdout), "\n"), "refs/heads/")
+	localRef := strings.TrimSuffix(string(ref.Stdout), "\n")
+	branch, named := strings.CutPrefix(localRef, "refs/heads/")
 	if !named || branch == target.branch {
 		return nil, nil
 	}
@@ -238,7 +239,7 @@ func pushedWorkflowAdditions(ctx context.Context, rootDir, commit string, target
 	if err != nil || tracking == "" {
 		return nil, err
 	}
-	head, err := util.ResolveGitCommit(ctx, rootDir, "HEAD")
+	head, err := exactRefTip(ctx, rootDir, localRef)
 	if err != nil || tracking != head {
 		return nil, err
 	}
@@ -246,12 +247,16 @@ func pushedWorkflowAdditions(ctx context.Context, rootDir, commit string, target
 }
 
 // originBranchTip returns the exact tracking ref's object ID, or empty if the ref is absent.
-// Revision lookup can resolve a tag named refs/remotes/origin/<branch> instead.
 func originBranchTip(ctx context.Context, rootDir, branch string) (string, error) {
 	if _, err := util.RunGitProbe(ctx, rootDir, 4096, "check-ref-format", "--branch", branch); err != nil {
 		return "", fmt.Errorf("validate branch %q: %w", branch, err)
 	}
-	ref := "refs/remotes/origin/" + branch
+	return exactRefTip(ctx, rootDir, "refs/remotes/origin/"+branch)
+}
+
+// exactRefTip reads only the given full ref. Revision lookup can substitute a tag
+// named after a missing local branch or remote-tracking ref.
+func exactRefTip(ctx context.Context, rootDir, ref string) (string, error) {
 	// Only the quiet form distinguishes a missing ref (exit 1) from a fatal read error.
 	_, status, err := util.RunGitProbeStatus(ctx, rootDir, 4096, "show-ref", "--verify", "--quiet", "--", ref)
 	if err != nil || status != 0 {
@@ -259,7 +264,7 @@ func originBranchTip(ctx context.Context, rootDir, branch string) (string, error
 	}
 	tip, err := util.RunGitProbe(ctx, rootDir, 128, "show-ref", "--verify", "--hash", "--", ref)
 	if err != nil {
-		return "", fmt.Errorf("read tracking ref %q: %w", ref, err)
+		return "", fmt.Errorf("read ref %q: %w", ref, err)
 	}
 	return strings.TrimSuffix(string(tip.Stdout), "\n"), nil
 }
@@ -393,7 +398,7 @@ func unadoptedDefaultBranchNote(ctx context.Context, rootDir string, manifest *c
 // so no second forge read is made. An origin ref this checkout does not hold is an error, not an
 // absent manifest.
 func defaultBranchHasManifest(ctx context.Context, rootDir, branch string) (bool, error) {
-	commit, err := util.ResolveGitCommit(ctx, rootDir, "refs/remotes/origin/"+branch)
+	commit, err := originBranchTip(ctx, rootDir, branch)
 	if err != nil {
 		return false, err
 	}

@@ -1372,7 +1372,7 @@ func TestAuditLiveBranchProtection_InFlightGuards(t *testing.T) {
 		{"default branch", "", ciWorkflow, ciWorkflow + windowsJob},
 		{"detached", "HEAD", ciWorkflow, ciWorkflow + windowsJob},
 		{"unpublished", "", ciWorkflow, ciWorkflow + windowsJob},
-		{"colliding tag", "", ciWorkflow, ciWorkflow + windowsJob},
+		{"feature tracking tag", "", ciWorkflow, ciWorkflow + windowsJob},
 		{"tracking behind", "origin/main", ciWorkflow, ciWorkflow + windowsJob},
 		{"already on main", "HEAD", ciWorkflow + windowsJob, ciWorkflow + windowsJob + "\n"},
 		{"removed live job", "HEAD", ciWorkflow, "on: pull_request\njobs:\n" + windowsJob},
@@ -1390,13 +1390,66 @@ func TestAuditLiveBranchProtection_InFlightGuards(t *testing.T) {
 				writeDeclaredRuleset(t, f.dir, declaredProtection(false))
 			case "detached":
 				runFixtureGitOutput(t, f.dir, f.gitEnv, "checkout", "--detach")
-			case "colliding tag":
+			case "feature tracking tag":
 				runFixtureGitOutput(t, f.dir, f.gitEnv, "tag", "refs/remotes/origin/feature", "HEAD")
 			}
 			_, err := f.audit(t)
 			mustErrContain(t, err, "missing: Windows transport errors")
 		})
 	}
+}
+
+// TestAuditLiveBranchProtection_InFlightDefaultTags rejects tag evidence for both
+// the workflow comparison and the first-adoption manifest check.
+func TestAuditLiveBranchProtection_InFlightDefaultTags(t *testing.T) {
+	for _, tc := range []struct {
+		name, tag string
+	}{
+		{"fetched workflows", "refs/remotes/origin/main"},
+		{"unadopted manifest", "refs/remotes/origin/main"},
+		{"local default", "refs/heads/main"},
+		{"origin HEAD", "refs/remotes/origin/HEAD"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := inFlightFixture(t, ciWorkflow, ciWorkflow+windowsJob, nil, "CI")
+			f.trackFeature(t, "HEAD")
+			if tc.name == "unadopted manifest" {
+				f.recordUnadoptedOriginMain(t)
+			}
+			runFixtureGitOutput(t, f.dir, f.gitEnv, "tag", tc.tag, "refs/remotes/origin/main")
+			runFixtureGitOutput(t, f.dir, f.gitEnv, "update-ref", "-d", "refs/remotes/origin/main")
+			runFixtureGitOutput(t, f.dir, f.gitEnv, "update-ref", "-d", "refs/heads/main")
+			out, err := f.audit(t)
+			mustErrContain(t, err, "missing: Windows transport errors")
+			mustContain(t, out, "could not read whether origin/main carries .standards.yaml")
+		})
+	}
+}
+
+// TestAuditLiveBranchProtection_InFlightUnborn rejects both spellings of a
+// missing local feature tip even when a tag matches the pushed commit.
+func TestAuditLiveBranchProtection_InFlightUnborn(t *testing.T) {
+	for _, tag := range []string{"HEAD", "refs/heads/feature"} {
+		t.Run(tag, func(t *testing.T) {
+			f := inFlightFixture(t, ciWorkflow, ciWorkflow+windowsJob, nil, "CI")
+			f.trackFeature(t, "HEAD")
+			runFixtureGitOutput(t, f.dir, f.gitEnv, "update-ref", "refs/tags/"+tag, "HEAD")
+			runFixtureGitOutput(t, f.dir, f.gitEnv, "update-ref", "-d", "refs/heads/feature")
+			_, err := f.auditInFlightPolicy(t, false, nil)
+			mustErrContain(t, err, "missing: Windows transport errors")
+		})
+	}
+}
+
+// TestAuditLiveBranchProtection_InFlightObjectTag keeps a fetched commit's
+// existing job required even if a tag named for its full ID points further back.
+func TestAuditLiveBranchProtection_InFlightObjectTag(t *testing.T) {
+	f := inFlightFixture(t, ciWorkflow+windowsJob, ciWorkflow+windowsJob+"\n", nil, "CI")
+	f.trackFeature(t, "HEAD")
+	base := strings.TrimSpace(string(runFixtureGitOutput(t, f.dir, f.gitEnv, "show-ref", "--verify", "--hash", "refs/remotes/origin/main")))
+	runFixtureGitOutput(t, f.dir, f.gitEnv, "tag", base, base+"^")
+	_, err := f.audit(t)
+	mustErrContain(t, err, "missing: Windows transport errors")
 }
 
 // TestAuditLiveBranchProtection_InFlightMixed keeps an explicit check and a non-status property strict.
