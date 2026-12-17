@@ -39,8 +39,6 @@ def git_fixture_env():
 def git(root, *args, check=True):
     """Run Git with inherited GIT_* cleared and system and global config disabled."""
     env = git_fixture_env()
-    if args[0] == "check-ref-format":
-        env["LC_ALL"] = "C"
     result = subprocess.run(["git", *args], cwd=root, env=env,
                             capture_output=True, timeout=20, check=False)
     if check and result.returncode:
@@ -79,7 +77,7 @@ def setUpModule():
         os.environ.pop(key, None)
 
 
-# Base names against git 2.56.1 check-ref-format --branch (order
+# Base names against git 2.56.1 check-ref-format (order
 # engine-checkpoint-ref-name-git-20261210; lusoris/fae evidence review-lesson-7a2fd522): the old
 # pattern disagreed with git on the last seven.
 REF_NAMES = ("main", "release/v1", "main.", "a.lock", "a.lock/b", "rel/.x", "main/", "a/./b", "1.0+build")
@@ -88,23 +86,13 @@ OLD_RULE_DISAGREES = ("main.", "a.lock", "a.lock/b", "rel/.x", "main/", "a/./b",
 
 def git_accepts(name):
     """Ask Git inside its own repository. An infrastructure failure is no refusal."""
+    if name == "HEAD" or name.startswith("-"):
+        return False
     with tempfile.TemporaryDirectory() as root:
         git(root, "init", "-q")
-        done = git(root, "check-ref-format", "--branch", name, check=False)
-    expected = os.fsencode(name)
-    if done.returncode == 0 and done.stdout == expected + b"\n" and not done.stderr:
-        return True
-    refusal = b"fatal: '%s' is not a valid branch name\n" % expected
-    if done.returncode == 128 and not done.stdout and done.stderr == refusal:
-        return False
-    raise AssertionError(f"unexpected git check-ref-format answer: {done!r}")
-
-
-def git_accepts_bytes_of(name):
-    """Whether git check-ref-format accepts name below refs/heads, by exit status alone."""
-    with tempfile.TemporaryDirectory() as folder:
-        git(folder, "init", "-q")
-        done = git(folder, "check-ref-format", f"refs/heads/{name}", check=False)
+        done = git(root, "check-ref-format", f"refs/heads/{name}", check=False)
+    if done.returncode not in (0, 1) or done.stdout or done.stderr:
+        raise AssertionError(f"unexpected git check-ref-format answer: {done!r}")
     return done.returncode == 0
 
 
@@ -118,6 +106,7 @@ class RefNameTests(unittest.TestCase):
     """Positive, negative and boundary: remote and base names are git's to judge."""
 
     def test_trace_does_not_change_git_refusals(self):
+        """Inherited GIT_TRACE variables neither change an answer nor reach the ref readers."""
         env = git_fixture_env()
         env.update(GIT_TRACE="1", GIT_TRACE2_EVENT="1", GIT_TRACE_PERFORMANCE="1")
         with mock.patch.dict(os.environ, env, clear=True):
@@ -130,25 +119,8 @@ class RefNameTests(unittest.TestCase):
                 self.assertFalse(any(key.startswith("GIT_TRACE") for key in child))
             self.assertEqual(checkpoint._command_env(None, ["git", "diff"])["GIT_TRACE"], "1")
 
-    def test_oracle_ignores_broken_checkout_above_tmpdir(self):
-        with tempfile.TemporaryDirectory() as checkout:
-            git(checkout, "init", "-q")
-            (Path(checkout) / ".git/config").write_text("[broken\n", encoding="utf-8")
-            with (
-                mock.patch.dict(os.environ, TMPDIR=checkout),
-                mock.patch.object(tempfile, "tempdir", None),
-            ):
-                old = git(
-                    tempfile.gettempdir(),
-                    "check-ref-format",
-                    "--branch",
-                    "main",
-                    check=False,
-                )
-                self.assertEqual(old.returncode, 128)
-                self.assertTrue(git_accepts("main"))
-
     def test_oracle_raises_on_unexpected_git_failure(self):
+        """The oracle reports a failing Git instead of counting it as a refusal."""
         failed = subprocess.CompletedProcess([], 128, b"", b"fatal: bad config\n")
         with (
             mock.patch.object(sys.modules[__name__], "git", return_value=failed),
@@ -157,11 +129,13 @@ class RefNameTests(unittest.TestCase):
             git_accepts("main")
 
     def test_names_agree_with_git(self):
-        for name in REF_NAMES:
+        """Every planted name gets the answer Git gives."""
+        for name in (*REF_NAMES, "HEAD", "-controller", "@{-1}", "\u00a0release"):
             with self.subTest(name=name):
                 self.assertEqual(checkpoint._valid_ref_name(name), git_accepts(name))
 
     def test_old_rule_disagreed_on_the_planted_names(self):
+        """The replaced pattern fails exactly the names listed for it."""
         self.assertEqual(tuple(n for n in REF_NAMES if old_rule(n) != git_accepts(n)), OLD_RULE_DISAGREES)
 
     def test_config_refuses_and_accepts_by_git(self):
@@ -174,7 +148,7 @@ class RefNameTests(unittest.TestCase):
         checkpoint._validate_thresholds_and_refs(dict(CONFIG, base="1.0+build"))
 
     def test_policy_checks_remote_names_in_remote_tracking_refs(self):
-        """Remote names follow git remote add (HEAD and main. accepted, a leading dash refused); base keeps --branch."""
+        """HEAD and main. are valid remote names but invalid base names."""
         # Git 2.56.1 accepted the first group with remote add -- <name> .
         # It refused the second group. Checkpoint also refuses a leading dash.
         for name in ("HEAD", "main.", "release/v1", "1.0+build"):
@@ -187,27 +161,74 @@ class RefNameTests(unittest.TestCase):
             with self.subTest(base=name), self.assertRaises(checkpoint.CheckpointError):
                 checkpoint._validate_thresholds_and_refs(dict(CONFIG, base=name))
 
-    def test_branch_validation_preserves_git_output_characters(self):
-        """Only git's trailing LF is removed: a leading U+00A0 stays, an expanded @{-1} still fails."""
-        name = "\u00a0release"
-        self.assertTrue(git_accepts(name))
-        self.assertTrue(checkpoint._valid_ref_name(name))
-        expanded = subprocess.CompletedProcess([], 0, b"main\n", b"")
-        with mock.patch.object(checkpoint, "_git", return_value=expanded):
-            self.assertFalse(checkpoint._valid_ref_name("@{-1}"))
+    def test_literal_refs_use_plain_check_with_no_output(self):
+        """Bases are checked below refs/heads, remotes as a remote-tracking namespace."""
+        for remote, ref in ((False, "refs/heads/topic"), (True, "refs/remotes/topic/x")):
+            with self.subTest(remote=remote), mock.patch.object(checkpoint, "_git") as run:
+                run.return_value = subprocess.CompletedProcess([], 0, b"", b"")
+                self.assertTrue(checkpoint._valid_ref_name("topic", remote=remote))
+                self.assertEqual(run.call_args.args[1:], ("check-ref-format", ref))
+
+    def test_unexpected_ref_status_or_output_is_a_process_failure(self):
+        """Only a silent 0 or 1 is an answer; anything else is reported with its status."""
+        for code, out, err in (
+            (0, b"refs/heads/topic\n", b""),
+            (0, b"", b"warning\n"),
+            (1, b"unexpected", b""),
+            (1, b"", b"failure\n"),
+            (2, b"", b""),
+            (128, b"", b"fatal: 'topic' is not a valid branch name\n"),
+        ):
+            result = subprocess.CompletedProcess([], code, out, err)
+            with (
+                self.subTest(result=result),
+                mock.patch.object(checkpoint, "_git", return_value=result),
+                self.assertRaisesRegex(checkpoint.CheckpointError, f"check-ref-format exited {code}"),
+            ):
+                checkpoint._valid_ref_name("topic")
+
+    def test_surrogates_refused_even_when_filesystem_accepts_them(self):
+        """Windows encodes lone surrogates, so the refusal cannot rely on os.fsencode."""
+        def surrogatepass(name):
+            """Encode as Windows Python does."""
+            return name.encode("utf-8", "surrogatepass")
+
+        with (
+            mock.patch.object(os, "fsencode", side_effect=surrogatepass),
+            mock.patch.object(checkpoint, "_git") as run,
+        ):
+            run.return_value = subprocess.CompletedProcess([], 0, b"", b"")
+            for char in ("\ud800", "\udbff", "\udc00", "\udc7f", "\udd00", "\udfff"):
+                with self.subTest(char=ascii(char)):
+                    self.assertFalse(checkpoint._valid_ref_name("a" + char))
+            run.assert_not_called()
+
+    def test_filesystem_encoding_failure_never_reaches_git(self):
+        """A name the platform cannot encode is refused before Git starts."""
+        error = UnicodeEncodeError("ascii", "é", 0, 1, "outside ASCII")
+        with (
+            mock.patch.object(os, "fsencode", side_effect=error),
+            mock.patch.object(checkpoint, "_git") as run,
+        ):
+            self.assertFalse(checkpoint._valid_ref_name("é", remote=True))
+            run.assert_not_called()
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX byte arguments")
     def test_branch_validation_preserves_surrogate_escaped_byte(self):
-        """Accept a branch whose raw filesystem byte Git echoes unchanged."""
-        name = "release-\udcff"
-        self.assertTrue(git_accepts(name))
-        with mock.patch.dict(os.environ, git_fixture_env(), clear=True):
-            self.assertTrue(checkpoint._valid_ref_name(name))
+        """Pass both ends of the surrogate-escape range through to Git."""
+        for name in ("release-\udc80", "release-\udcff"):
+            with self.subTest(name=ascii(name)), mock.patch.dict(os.environ, git_fixture_env(), clear=True):
+                self.assertTrue(git_accepts(name))
+                self.assertTrue(checkpoint._valid_ref_name(name))
 
     def test_bounds(self):
-        for name in ("", "x" * 201, None, 7, "-controller", "@{-1}"):
-            with self.subTest(name=name):
-                self.assertFalse(checkpoint._valid_ref_name(name))
+        """Empty, long, non-text, option-like, HEAD and NUL names never reach Git."""
+        with mock.patch.object(checkpoint, "_git") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, b"", b"")
+            for name in ("", "x" * 201, None, 7, "-controller", "HEAD", "a\0b"):
+                with self.subTest(name=name):
+                    self.assertFalse(checkpoint._valid_ref_name(name))
+            run.assert_not_called()
         self.assertTrue(checkpoint._valid_ref_name("x" * 200))
 
 
@@ -307,25 +328,31 @@ class CheckpointTests(unittest.TestCase):
                 checkpoint._git(self.root, "rev-parse", "HEAD")
         self.assertTrue(checkpoint._valid_ref_name("controller"))
 
-    def test_malformed_script_checkout_config_blocks_stop_with_git_error(self):
-        """A broken Git config fails the stop without blaming the valid policy base."""
-        checkout = self.root / "script-checkout"
-        checkout.mkdir()
-        git(checkout, "init", "-q")
-        (checkout / ".git" / "config").write_text("[broken\n", encoding="utf-8")
+    def test_name_check_ignores_malformed_script_checkout_config(self):
+        """A broken configuration beside the script does not disturb the name check."""
+        with tempfile.TemporaryDirectory() as checkout:
+            git(checkout, "init", "-q")
+            (Path(checkout) / ".git/config").write_text("[broken\n", encoding="utf-8")
+            with (
+                mock.patch.object(checkpoint, "__file__", str(Path(checkout) / "checkpoint.py")),
+                mock.patch.dict(os.environ, git_fixture_env(), clear=True),
+            ):
+                self.assertTrue(checkpoint._valid_ref_name("controller"))
+                self.assertFalse(checkpoint._valid_ref_name("missing@{upstream}"))
+
+    def test_name_check_failure_blocks_stop_with_first_error_line(self):
+        """A failing name check keeps the stop due and shows only Git's first line."""
+        failed = subprocess.CompletedProcess([], 128, b"", b"fatal: failure\nsecond line\n")
         output = io.StringIO()
         with (
-            mock.patch.object(checkpoint, "__file__", str(checkout / "checkpoint.py")),
-            mock.patch.dict(os.environ, dict(git_fixture_env(), GIT_TRACE="1"), clear=True),
+            mock.patch.object(checkpoint, "_git", return_value=failed),
             contextlib.redirect_stdout(output),
         ):
             status = checkpoint.main(["--event", "stop", "--root", str(self.root), "--json"])
         report = json.loads(output.getvalue())
         self.assertEqual(status, 1)
         self.assertEqual(report["publication_status"], "error")
-        self.assertNotIn("not a valid Git name", report["error"])
-        self.assertIn("git check-ref-format exited 128", report["error"])
-        self.assertIn("bad config line 1", report["error"])
+        self.assertTrue(report["error"].endswith("git check-ref-format exited 128: fatal: failure"))
 
     def add_linked_worktree(self, branch="checkpoint/orphan"):
         suffix = "-linked-worktree" if branch == "checkpoint/orphan" else f"-linked-worktree-{branch.replace('/', '-')}"
@@ -575,23 +602,47 @@ class CheckpointTests(unittest.TestCase):
         with mock.patch.object(checkpoint, "_git", wraps=checkpoint._git) as calls:
             budget = common.HookBudget(checkpoint.WORKTREE_CHECK_BUDGET)
             self.assertTrue(checkpoint._landed_by_pull_request(path, CONFIG, marks, budget))
-        self.assertTrue(any("controller" in call.args for call in calls.call_args_list))
-        self.assertFalse(any("a\x00b" in call.args for call in calls.call_args_list))
+        self.assertTrue(any("refs/heads/controller" in call.args for call in calls.call_args_list))
+        self.assertFalse(any("a\x00b" in arg for call in calls.call_args_list for arg in call.args[1:]))
 
-    def test_control_characters_in_merged_base_do_not_hide_later_landing(self):
-        """Git's refusal prints them as "?", so it cannot be matched by name: they are refused before Git."""
+    def test_invalid_merged_bases_do_not_hide_later_landing(self):
+        """Git rejects literal shorthand and control characters before the landed base."""
         self.landed_elsewhere(base_line="landed\n")
-        for bad in ("bad\rname", "bad\x1bname", "bad\x7fname", "bad\nname"):
+        for bad in ("missing@{upstream}", "bad\rname", "bad\x1bname", "bad\x7fname", "bad\nname"):
             marks = [("MERGED", "1" * 40, bad), ("MERGED", "2" * 40, "controller")]
             budget = common.HookBudget(checkpoint.WORKTREE_CHECK_BUDGET)
-            with self.subTest(bad=ascii(bad)):
-                self.assertFalse(git_accepts_bytes_of(bad))
+            # Run inside a repository so Git would try to resolve upstream shorthand.
+            with (
+                self.subTest(bad=ascii(bad)),
+                mock.patch.object(checkpoint, "__file__", str(self.root / "checkpoint.py")),
+                mock.patch.dict(os.environ, git_fixture_env(), clear=True),
+            ):
+                self.assertFalse(git_accepts(bad))
                 self.assertTrue(
                     checkpoint._landed_by_pull_request(self.external_paths[-1], CONFIG, marks, budget)
                 )
-        self.assertTrue(checkpoint._valid_ref_name("a~b".replace("~", "\x80")))
+        self.assertTrue(checkpoint._valid_ref_name("a\x80b"))
+
+    def test_merged_base_name_check_timeout_keeps_stop_due(self):
+        """A name check that times out leaves the worktree unfinished."""
+        self.landed_elsewhere(base_line="landed\n")
+        spawn = common._spawn_bounded
+
+        def timeout_controller(args, *rest):
+            """Time out only the name check of the merged base."""
+            if args == ["git", "check-ref-format", "refs/heads/controller"]:
+                raise subprocess.TimeoutExpired(args, 5)
+            return spawn(args, *rest)
+
+        with mock.patch.object(common, "_spawn_bounded", side_effect=timeout_controller) as run:
+            result, _ = self.observe_worktrees(open_prs=[self.merged_row("1" * 40)])
+        self.assertIn(["git", "check-ref-format", "refs/heads/controller"],
+                      [call.args[0] for call in run.call_args_list])
+        self.assertTrue(result["due"])
+        self.assertEqual(result["unfinished_worktrees"][0]["branch"], "checkpoint/orphan")
 
     def test_file_named_like_the_head_commit_is_no_revision(self):
+        """A file named like a commit ID does not make the revision ambiguous."""
         head = git(self.root, "rev-parse", "HEAD").stdout.decode().strip()
         (self.root / head).write_text("a path, not a commit\n")
         result = checkpoint.inspect_checkpoint(self.root, "stop")
@@ -599,6 +650,7 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(checkpoint._rev_list_count(self.root, head), 0)
 
     def test_unencodable_merged_base_does_not_hide_later_landing(self):
+        """A base that cannot be encoded is skipped; the next merged base still proves the landing."""
         self.landed_elsewhere(base_line="landed\n")
         marks = [("MERGED", "1" * 40, "\ud800"), ("MERGED", "2" * 40, "controller")]
         budget = common.HookBudget(checkpoint.WORKTREE_CHECK_BUDGET)
@@ -608,9 +660,10 @@ class CheckpointTests(unittest.TestCase):
                     self.external_paths[-1], CONFIG, marks, budget
                 )
             )
-        self.assertFalse(any("\ud800" in call.args for call in calls.call_args_list))
+        self.assertFalse(any("\ud800" in arg for call in calls.call_args_list for arg in call.args[1:]))
 
     def test_unencodable_policy_names_refused_by_field(self):
+        """A configured name that cannot be encoded is refused and named by its field."""
         for field in ("remote", "base"):
             with self.subTest(field=field):
                 self.write_config(dict(CONFIG, **{field: "\ud800"}))
@@ -620,6 +673,7 @@ class CheckpointTests(unittest.TestCase):
                 )
 
     def test_landing_requires_exact_tracking_ref_even_with_shadow_tag(self):
+        """A tag named like the tracking ref is no proof; Git compares object IDs only."""
         cfg = dict(CONFIG, base="1.0+build")
         ref = "refs/remotes/origin/1.0+build"
         (self.root / "new.txt").write_text("unpublished\n")
@@ -643,14 +697,17 @@ class CheckpointTests(unittest.TestCase):
                         self.assertNotIn("HEAD", call.args)
 
     def test_first_diff_exhausts_budget_and_stops_judgement(self):
+        """A first diff that uses the whole budget ends the judgement, with or without an error."""
         for command_error in (False, True):
             with self.subTest(command_error=command_error):
                 self.check_first_diff_expiry(command_error)
 
     def check_first_diff_expiry(self, command_error):
+        """Judge a worktree whose first diff takes all the time there is."""
         calls = []
 
         def slow_git(args, *, timeout, capture_result=False, **kwargs):
+            """Spend the whole timeout of every call."""
             calls.append((args[1], timeout))
             clock.return_value += timeout
             if command_error:
@@ -673,9 +730,11 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(calls, [("diff", 0.25)])
 
     def test_landing_diff_expiry_does_not_start_commit_count(self):
+        """Once the landing diff has used the budget no further Git call starts."""
         calls = []
 
         def slow_git(args, *, timeout, capture_result=False, **kwargs):
+            """Answer every reader at once and spend the timeout of the landing diff."""
             calls.append(args[1])
             if args[1] == "diff" and "--binary" in args:
                 clock.return_value += timeout
@@ -705,6 +764,7 @@ class CheckpointTests(unittest.TestCase):
         self.assertNotIn("rev-list", calls)
 
     def test_traced_invalid_base_does_not_hide_later_landing(self):
+        """Trace output does not turn an invalid base into a failure."""
         self.landed_elsewhere(base_line="landed\n")
         marks = [("MERGED", "1" * 40, "controller..main"), ("MERGED", "2" * 40, "controller")]
         with mock.patch.dict(os.environ, dict(git_fixture_env(), GIT_TRACE="1"), clear=True):
@@ -713,6 +773,7 @@ class CheckpointTests(unittest.TestCase):
             self.assertTrue(checkpoint._landed_by_pull_request(path, CONFIG, marks, budget))
 
     def test_expired_merged_base_budget_starts_no_git(self):
+        """An expired budget starts no process."""
         marks = [("MERGED", "1" * 40, "controller")]
         with mock.patch.object(common, "_spawn_bounded") as spawn:
             budget = common.HookBudget(0)
@@ -723,6 +784,7 @@ class CheckpointTests(unittest.TestCase):
             spawn.assert_not_called()
 
     def test_reverse_patch_draws_from_same_budget_with_per_command_cap(self):
+        """Each step gets the smaller of its own cap and the time left."""
         calls = []
 
         def git_step(args, *, timeout, capture_result=False, **kwargs):
@@ -753,12 +815,8 @@ class CheckpointTests(unittest.TestCase):
         def slow_git(args, *, timeout, capture_result=False, **kwargs):
             calls.append((args[1], timeout))
             if capture_result:
-                value = (
-                    os.fsencode(args[-1])
-                    if args[1] == "check-ref-format"
-                    else b"0" * 40
-                )
-                return subprocess.CompletedProcess(args, 0, value + b"\n", b"")
+                value = b"" if args[1] == "check-ref-format" else b"0" * 40 + b"\n"
+                return subprocess.CompletedProcess(args, 0, value, b"")
             if args[1] == "merge-base":
                 clock.return_value += 0.25
             if args[1] == "diff":
@@ -874,7 +932,7 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(flagged, {f"checkpoint/local-{i}" for i in range(3)})
 
     def test_stop_merged_pr_base_outside_ref_names_is_not_read(self):
-        # Boundary: a base name that is no plain ref name never reaches git, and the worktree
+        # Boundary: an invalid base never reaches a ref lookup, and the worktree
         # stays judged; a listing row whose head or base is no string is malformed.
         self.landed_elsewhere(base_line="landed\n")
         for base in ("../controller", "-controller", "", "controller..main", "controller//main"):
@@ -1106,6 +1164,7 @@ class CheckpointTests(unittest.TestCase):
         self.assertFalse(stop["due"])
 
     def test_protected_base_keeps_trailing_nonbreaking_space(self):
+        """A trailing U+00A0 belongs to the branch name, so the base stays protected."""
         name = "checkpoint/release\u00a0"
         git(self.root, "switch", "-q", "-c", name)
         self.write_config(dict(CONFIG, base=name))
@@ -1127,15 +1186,18 @@ class CheckpointTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX byte arguments")
     def test_current_branch_preserves_non_utf8_bytes(self):
+        """A branch name that is no UTF-8 is read back unchanged."""
         name = os.fsdecode(b"checkpoint/release-\xff")
         git(self.root, "switch", "-q", "-c", name)
         self.assertEqual(checkpoint._branch(self.root), name)
 
     def test_current_branch_ignores_ambiguous_short_name(self):
+        """A tag of the same name does not change the current branch."""
         git(self.root, "update-ref", "refs/tags/checkpoint/test", "HEAD")
         self.assertEqual(checkpoint._branch(self.root), "checkpoint/test")
 
     def test_text_readers_keep_whitespace_and_reject_truncation(self):
+        """Only Git's final newline is removed; a cut or repeated record is refused."""
         with mock.patch.object(checkpoint, "_git", return_value=b" address \n"):
             self.assertEqual(checkpoint._remote_url(self.root, "origin"), " address ")
         path = self.root / "folder \u00a0"
@@ -1154,6 +1216,7 @@ class CheckpointTests(unittest.TestCase):
                 checkpoint._remote_url(self.root, "origin")
 
     def test_show_ref_failure_is_not_an_unborn_head(self):
+        """A failing show-ref is an error, not a repository without commits."""
         failed = subprocess.CompletedProcess([], 128, b"", b"fatal: bad config\n")
         with (
             mock.patch.object(checkpoint, "_git", return_value=failed),
@@ -1164,9 +1227,11 @@ class CheckpointTests(unittest.TestCase):
             checkpoint._verified_head(self.root)
 
     def test_malformed_git_scalar_answers_are_refused(self):
+        """Object IDs, counts and flags must have Git's exact form."""
         for raw in (b" " + b"a" * 40 + b"\n", b"a" * 40, b"A" * 64 + b"\n", b""):
 
             def answer(args, *, capture_result=False, value=raw, **kwargs):
+                """Return the malformed answer in the form the caller asked for."""
                 return (
                     subprocess.CompletedProcess(args, 0, value, b"")
                     if capture_result
@@ -1489,6 +1554,7 @@ class CheckpointTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX byte arguments")
     def test_remote_refs_preserve_non_utf8_bytes(self):
+        """A remote branch name that is no UTF-8 still matches the configured base."""
         oid = b"a" * 40
         cfg = dict(CONFIG, base="release-\udcff")
         raw = oid + b"\trefs/heads/release-\xff\n"
@@ -1497,6 +1563,7 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(refs[base], oid.decode())
 
     def test_remote_refs_require_git_delimiters_and_exact_oids(self):
+        """A listing with another delimiter, a bad ID or a repeated ref is refused."""
         oid, ref = b"a" * 64, b"refs/heads/main"
         record = oid + b"\t" + ref + b"\n"
         for raw in (oid + b" " + ref + b"\n", oid + b"\t\t" + ref + b"\n",
@@ -2050,6 +2117,7 @@ class MinimalPythonBundle(unittest.TestCase):
     in parallel without concurrent.futures."""
 
     def bundle_imports(self, name):
+        """Return the modules a bundled script imports, without the optional shlex import."""
         import ast
 
         tree = ast.parse((Path(__file__).parent / name).read_text())
@@ -2083,6 +2151,7 @@ class MinimalPythonBundle(unittest.TestCase):
                 self.assertFalse(extra, f"{name} imports modules python3-minimal lacks: {sorted(extra)}")
 
     def test_minimal_python_refuses_mismatch_without_unsafe_advice(self):
+        """Without shlex the refusal carries no repair command."""
         with (
             mock.patch.dict(sys.modules, {"shlex": None}),
             self.assertRaises(checkpoint.CheckpointError) as failure,

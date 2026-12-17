@@ -101,9 +101,15 @@ four command words, for example `checkpoint command timed out after 1 s: git -C 
 (`run_bounded` in `.config/lefthook/scripts/common.py`; no environment is printed). The rules and the naming forms are in the
 [checkpoint cadence guide](checkpoint-cadence.md).
 
-The planner asks `git check-ref-format` to validate the configured remote and base and each
-merged pull request's base. It skips invalid PR bases and reports Git configuration errors.
-Ref checks and reads ignore Git trace variables so trace lines cannot obscure those diagnostics.
+The configured remote, configured base and each merged pull request's base must be strings of
+1–200 characters. Before calling Git, the planner rejects leading dashes, NULs, surrogates
+outside U+DC80–U+DCFF and names it cannot pass as process arguments. It rejects `HEAD` as a
+base but allows it as a remote.
+
+The planner runs `git check-ref-format` on `refs/heads/<base>` or `refs/remotes/<remote>/x`.
+With no output, exit status 0 accepts the name and 1 rejects it. The planner reports an
+invalid configured name and skips an invalid merged base. Any output or other exit status
+means the check failed. Ref checks and reads ignore Git trace variables.
 The planner compares the ref names from `git ls-remote` byte for byte, including nonbreaking
 spaces. Each Git call that checks whether a change landed uses the remaining worktree budget.
 If time runs out, the worktree stays unfinished. See `_landed_by_pull_request` and
