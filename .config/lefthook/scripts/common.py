@@ -320,7 +320,7 @@ def _command_timeout(args, timeout):
 
 
 def _bounded_output_threaded(process, timeout, maximum):
-    """Collect bounded output where select() cannot wait on pipes.
+    """Collect both bounded output streams where select() cannot wait on pipes.
 
     On Windows ``selectors`` accepts only sockets, so registering a child's pipes raised
     ``OSError`` and every bounded command failed before it produced a byte -- including each git
@@ -342,13 +342,11 @@ def _bounded_output_threaded(process, timeout, maximum):
         if not done:
             raise _command_timeout(process.args, timeout)
     process.wait(timeout=max(0.001, deadline - time.monotonic()))
-    return bytes(bound.output["stdout"])
+    return bytes(bound.output["stdout"]), bytes(bound.output["stderr"])
 
 
 def _bounded_output(process, timeout, maximum):
-    """Collect process output within a shared byte limit and deadline."""
-    if os.name == "nt":
-        return _bounded_output_threaded(process, timeout, maximum)
+    """Collect both streams under a shared limit and deadline using a selector."""
     deadline = time.monotonic() + timeout
     output = {"stdout": bytearray(), "stderr": bytearray()}
     total = 0
@@ -359,7 +357,7 @@ def _bounded_output(process, timeout, maximum):
         for _ in range(maximum + 3):
             if not selector.get_map():
                 process.wait(timeout=max(0.001, deadline - time.monotonic()))
-                return bytes(output["stdout"])
+                return bytes(output["stdout"]), bytes(output["stderr"])
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise _command_timeout(process.args, timeout)
@@ -400,25 +398,28 @@ def run_bounded(
     env=None,
     allowed=(0,),
     grace=None,
+    capture_result=False,
 ):
-    """Bound both streams during capture; never copy credential-bearing diagnostics.
+    """Return bounded stdout and enforce allowed statuses by default.
 
-    ``grace`` bounds the stop of a child that overran (see ``_stop_bounded``); by default the
-    child gets ``STOP_GRACE`` to release what it holds.
+    ``capture_result`` exposes status and both streams for local checks with safe stderr.
+    ``grace`` bounds cleanup when a child overruns.
     """
     if not 0 < timeout <= 60 or not 0 < max_output <= 1024 * 1024:
         raise HookError("invalid checkpoint process bounds")
+    collect = _bounded_output_threaded if os.name == "nt" else _bounded_output
     try:
         with _spawn_bounded(args, cwd, env) as process:
             try:
-                stdout = _bounded_output(process, timeout, max_output)
+                stdout, stderr = collect(process, timeout, max_output)
             except BaseException:
                 _stop_bounded(process, grace)
                 raise
-            if process.returncode not in allowed:
-                raise HookError(
-                    f"{args[0]} exited {process.returncode}; checkpoint unverified"
-                )
+            status = process.returncode
+            if capture_result:
+                return subprocess.CompletedProcess(args, status, stdout, stderr)
+            if status not in allowed:
+                raise HookError(f"{args[0]} exited {status}; checkpoint unverified")
             return stdout
     except (OSError, subprocess.TimeoutExpired) as error:
         raise _process_error(args, timeout, error) from error

@@ -116,10 +116,25 @@ landed through a squash or a train is finished without a pull request of its own
 head. A clean worktree whose only finding is commits not on a remote is also looked
 up in the bounded pull request listing: it is finished when a merged pull request
 carried its exact HEAD, or when its net change is in the base that pull request
-names. Pull requests that land on another base than the configured one (an
-operations repository's role branch, for example) therefore no longer keep it due;
-a base name outside the ref-name pattern is never passed to Git, and a failed lookup
-keeps the finding. If checkpoint publication is disabled or has no configured
+names. This also covers a pull request that landed on another branch, such as
+an operations repository's role branch.
+
+Before calling Git, the evaluator skips any base that is not a string of 1–200
+characters, starts with a dash, equals `HEAD`, contains a NUL or cannot be passed
+as a process argument. It rejects surrogates outside U+DC80–U+DCFF even on
+systems that can encode them, and every surrogate on Windows, where names are no
+bytes. It checks each remaining base literally with
+`git check-ref-format refs/heads/<base>`. A silent exit of 0 accepts the base.
+A silent exit of 1 skips it and lets the evaluator check the next merged base.
+Any output or other status means the check failed.
+
+For an accepted base, the evaluator resolves the exact remote-tracking ref with
+`git show-ref --verify --hash` and checks the content by object ID. The proof
+counts only while `HEAD` and the tracking ref still name the commits it was made for.
+Merged bases without a common ancestor are no match, and the next one is checked. A missing ref
+or failed lookup leaves the finding in place. If the worktree check runs out of
+time, the finding includes the exhausted budget.
+If checkpoint publication is disabled or has no configured
 repository, PR state is skipped and reported.
 
 To keep a worktree visible without blocking this turn, name it in
