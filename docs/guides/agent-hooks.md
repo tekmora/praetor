@@ -33,10 +33,16 @@ client starts under `.config/agent/hooks/` (`command_guard.py`, `codex_pre_tool.
 entry block. It runs `helper_guard.py` from the script's own folder by its file path (`runpy`),
 never by a search of `sys.path`: a `helper_guard.py` of another checkout on `PYTHONPATH` must not
 judge this one, and a missing file is a refusal. The guard then puts its own folder and
-`.config/lefthook/scripts` first on `sys.path` (`PYTHONSAFEPATH`, `-P` and `-I` leave them off). The
+`.config/lefthook/scripts` at the front of `sys.path`, in front of anything `PYTHONPATH` put there
+and even when `PYTHONSAFEPATH`, `-P` or `-I` left them off, and takes each helper (`praetor_hook.py`,
+`launch.py`, `checkpoint_session.py`, `common.py`, and `command_guard.py` where a script imports it)
+only from that file of this checkout: a module of the same name that comes from another folder, or
+that was imported before the guard ran, is a refusal naming the helper. The
 block calls it under a catch-all for `Exception` before the script imports anything from
-`.config/lefthook/scripts`. When `launch.py`, `checkpoint_session.py` or
-`common.py` is missing, empty, cut short or broken, when `launch.py` cannot run one process
+`.config/lefthook/scripts`. When `praetor_hook.py` (the guard's own launcher, which judges the smoke
+call and gives the answer of a refusal), `launch.py`, `checkpoint_session.py` or
+`common.py` is missing, empty, cut short or broken, when `launch.py` lacks `taskkill` (`common.py`
+calls it on a timeout under Windows), when `launch.py` cannot run one process
 (`helper_guard.py` starts the interpreter once as a smoke test; a `run` that raises or exits with
 `SystemExit` fails it), when `command_guard.py` is missing or broken for the two scripts that
 import it, or when `helper_guard.py` itself is missing, cut short or raises, the script exits 2 with
@@ -49,7 +55,9 @@ the same halt as above instead of exit 2, so the turn cannot loop
 tests run each script once per broken helper
 (`test_missing_launch_refuses_guard`, `test_missing_command_guard_refuses_its_importers`,
 `test_missing_helper_guard_refuses_every_script`,
-`test_a_helper_guard_of_another_checkout_never_stands_in` and
+`test_a_helper_guard_of_another_checkout_never_stands_in`,
+`test_a_launcher_of_another_checkout_never_stands_in`,
+`test_helpers_of_another_checkout_never_stand_in` and
 `test_a_script_folder_missing_from_the_path_does_not_open_the_guard`), and
 `test_every_registered_script_refuses_a_broken_installation` in `scripts/test_checkpoint_hooks.py`
 holds every registered script to the entry block. A `helper_guard.py` that exits the interpreter

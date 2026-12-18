@@ -4,10 +4,12 @@ Every script a client starts under .config/agent/hooks/ (except praetor_hook.py,
 alone) imports helpers from .config/lefthook/scripts: launch.py starts every process,
 checkpoint_session.py owns the session records and common.py bounds the work between them. An
 import error that nothing catches exits 1, which a client reads as "go on", so a partial
-installation would let the guarded call through. Each script's entry block puts its own folder
-first on sys.path, calls refusal() before its own imports and exits with the code it returns;
-an exception of any kind before or inside that call refuses the call with exit 2 as well. This
-library never exits.
+installation would let the guarded call through. Each script's entry block calls refusal() before
+its own imports and exits with the code it returns; an exception of any kind before or inside
+that call refuses the call with exit 2 as well. refusal() puts this checkout's two script folders
+first on sys.path, whatever PYTHONPATH holds or the interpreter left off, and takes each helper
+only from the file of this checkout it named: a module of the same name from anywhere else, or
+one that was imported before the guard ran, is a refusal. This library never exits.
 
 A refused stop must not trap the agent: a client that reads exit 2 as "continue the turn"
 stops again after the next turn, so the refusal of a repeated stop is the halt that
@@ -21,15 +23,17 @@ from pathlib import Path
 
 HOOKS = Path(__file__).resolve().parent
 SCRIPTS = HOOKS.parents[1] / "lefthook" / "scripts"
-# Imported in dependency order: common.py imports the other two.
-HELPERS = ("launch", "checkpoint_session", "common")
-# The one helper that sits beside the scripts: codex_pre_tool.py and checkpoint_scope.py ask for it.
-FOLDERS = {"command_guard": HOOKS}
+# Imported in dependency order: praetor_hook.py judges the smoke call of launch.py and gives every
+# refusal its answer, and common.py imports the other two.
+HELPERS = ("praetor_hook", "launch", "checkpoint_session", "common")
+# The helpers that sit beside the scripts: codex_pre_tool.py and checkpoint_scope.py ask for
+# command_guard, and this guard asks for praetor_hook.
+FOLDERS = {"command_guard": HOOKS, "praetor_hook": HOOKS}
 # What the hook scripts take from a helper beyond the import itself: a file cut short, or empty,
 # imports cleanly and still lacks these. test_checkpoint.py checks that every name the hook
 # scripts import from a helper is listed.
 CALLS = {
-    "launch": ("run", "popen"),
+    "launch": ("popen", "run", "taskkill"),
     "checkpoint_session": (
         "prepare_checkpoint_session",
         "session_hash_for",
@@ -48,6 +52,7 @@ CALLS = {
         "session_root",
     ),
     "command_guard": ("check", "check_job", "main"),
+    "praetor_hook": ("drain", "emit", "read_stdin", "refusal", "smoke"),
 }
 VALUES = {
     "checkpoint_session": (
@@ -65,22 +70,55 @@ DETAIL_LIMIT = 300
 STOPPING = ("Stop", "AfterAgent")
 
 
-def unusable_reason(name):
-    """Why the helper called name cannot serve a hook, or "" when it can."""
-    # The file itself must be there: another module of the same name on sys.path is no helper.
-    if not (FOLDERS.get(name, SCRIPTS) / f"{name}.py").is_file():
-        return "file not found"
+def pin_paths():
+    """Put this checkout's script folders first on sys.path, ahead of whatever PYTHONPATH holds.
+
+    An entry for either folder that sits further back is taken out first, so no other folder
+    stands between it and the front; -P, -I and PYTHONSAFEPATH leave both folders off, and this
+    puts them on. The scripts folder ends first: its helpers outrank a same-named script here."""
+    for folder in (HOOKS, SCRIPTS):
+        sys.path[:] = [entry for entry in sys.path if entry != str(folder)]
+        sys.path.insert(0, str(folder))
+
+
+def load(name):
+    """(module, "") for the helper called name, or (None, why) when this checkout cannot serve it.
+
+    The file of this checkout must be there, and the import must come from that very file: a
+    module of the same name from another folder of sys.path, or one that is in sys.modules
+    already, is no helper."""
+    file = FOLDERS.get(name, SCRIPTS) / f"{name}.py"
+    if not file.is_file():
+        return None, "file not found"
     try:
         module = importlib.import_module(name)
+        origin = Path(module.__file__).resolve()
+        wanted = file.resolve()
     # An unreadable helper raises whatever its text raises, and SystemExit would end the hook
     # with the exit code of the helper's own choosing: each one means the call is not served.
     except (Exception, SystemExit) as error:  # noqa: BLE001  the refusal below names the error
-        return f"{type(error).__name__}: {error}"[:DETAIL_LIMIT]
+        return None, f"{type(error).__name__}: {error}"[:DETAIL_LIMIT]
+    if origin != wanted:
+        return None, f"imported from {origin}, not from {wanted}"[:DETAIL_LIMIT]
+    return module, ""
+
+
+def smoke_reason(module):
+    """Why module (launch) cannot start a process, by the smoke call of this checkout's launcher."""
+    launcher, reason = load("praetor_hook")
+    return f"praetor_hook.py: {reason}" if launcher is None else launcher.smoke(module)
+
+
+def unusable_reason(name):
+    """Why the helper called name cannot serve a hook, or "" when it can."""
+    module, reason = load(name)
+    if module is None:
+        return reason
     problems = [f"no {item}" for item in VALUES.get(name, ()) if not hasattr(module, item)]
     problems += [f"{item} is not callable" for item in CALLS.get(name, ())
                  if not callable(getattr(module, item, None))]
     if not problems and name == "launch":
-        problems.append(importlib.import_module("praetor_hook").smoke(module))
+        problems.append(smoke_reason(module))
     return ", ".join(problem for problem in problems if problem)[:DETAIL_LIMIT]
 
 
@@ -99,8 +137,12 @@ def answer(line):
     The payload is read here, after the refusal is certain: the script never reads it. The
     forms are praetor_hook.py's own (refusal): the native clients read exit 2 and stderr, and a
     stop that already continued once is ended by continue:false, so the turn cannot loop."""
+    # The launcher of this checkout alone answers: a refusal that another module formed could
+    # read as an approval.
+    praetor_hook, _ = load("praetor_hook")
+    if praetor_hook is None:
+        return REFUSED
     try:
-        praetor_hook = importlib.import_module("praetor_hook")
         payload = praetor_hook.drain(praetor_hook.read_stdin)
         event = "stop" if stopping(payload) else "pre-tool"
         body, code = praetor_hook.refusal(("claude", event), payload, line)
@@ -123,9 +165,7 @@ def refusal(script, *siblings):
 
     script is the file name of the caller, for the reason line; siblings name modules of this
     folder the script imports as well (command_guard)."""
-    for folder in (SCRIPTS, HOOKS):
-        if str(folder) not in sys.path:
-            sys.path.insert(0, str(folder))
+    pin_paths()
     for name in (*HELPERS, *siblings):
         reason = unusable_reason(name)
         if reason:
