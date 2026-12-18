@@ -1248,8 +1248,8 @@ register:
   # deleting one value or selector fails the gate.
   sources:
     expected: 309
-    not_applicable: 143
-    sha256: "sha256:b70c307c7fdde7b575d5062878d64cbbd138445ee5e6a4e5667bd398bc73dd5c"
+    not_applicable: 144
+    sha256: "sha256:0eea1063ad88158948732513ab01ee16da5845ab8130f5cc69d4f7692f9f148d"
     inputs:
       - path: ".paperclip/harness.json"
         surface: prompts
