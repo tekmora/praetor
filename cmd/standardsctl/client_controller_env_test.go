@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -346,18 +347,123 @@ func TestLazyControllerEnvOut_Boundary(t *testing.T) {
 	if _, err := os.Stat(base); err == nil {
 		t.Fatal("the directory exists before the first client asked")
 	}
-	first, err := out(clientsetup.Claude)
+	settings := filepath.Join(t.TempDir(), "settings.json")
+	first, err := out(clientsetup.Claude, settings)
 	if err != nil || first != filepath.Join(base, "claude") {
 		t.Fatalf("first = %q, %v", first, err)
 	}
-	if second, err := out(clientsetup.Codex); err != nil || second != filepath.Join(base, "codex") {
+	if second, err := out(clientsetup.Codex, settings); err != nil || second != filepath.Join(base, "codex") {
 		t.Fatalf("second = %q, %v", second, err)
 	}
-	if _, err := lazyControllerEnvOut(t.Context(), base, true)(clientsetup.Claude); err == nil {
+	if _, err := lazyControllerEnvOut(t.Context(), base, true)(clientsetup.Claude, settings); err == nil {
 		t.Error("an existing backup directory was reused")
 	}
-	if _, err := lazyControllerEnvOut(t.Context(), filepath.Join(t.TempDir(), "absent", "stamp"), false)(clientsetup.Claude); err == nil {
+	if _, err := lazyControllerEnvOut(t.Context(), filepath.Join(t.TempDir(), "absent", "stamp"), false)(clientsetup.Claude, settings); err == nil {
 		t.Error("a missing parent was created without parents")
+	}
+}
+
+// TestLazyControllerEnvOut_Negative_OverlapIsRefusedBeforeCreation verifies that a base that
+// is, holds or lies inside a client's settings file is refused on the ask, with parents or not,
+// and that nothing was created: the home below which the settings would live stays absent.
+func TestLazyControllerEnvOut_Negative_OverlapIsRefusedBeforeCreation(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	settings := filepath.Join(home, ".claude", "settings.json")
+	for name, base := range map[string]string{
+		"the settings file":       settings,
+		"below the settings file": filepath.Join(settings, "plan"),
+		"the settings folder":     filepath.Dir(settings),
+		"the home of the folder":  home,
+	} {
+		for _, parents := range [...]bool{false, true} {
+			if _, err := lazyControllerEnvOut(t.Context(), base, parents)(clientsetup.Claude, settings); err == nil || !strings.Contains(err.Error(), "overlaps") {
+				t.Errorf("%s (parents %v): err = %v; want an overlap refusal", name, parents, err)
+			}
+		}
+	}
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+		t.Fatalf("a refused overlap created %v (%v)", entries, err)
+	}
+}
+
+// assertNothingCreated fails unless the fixture's settings file is still absent and the
+// settings folder (made by the test, empty) still holds nothing: a refused run left no folder
+// at the settings path and no plan or backup beside it.
+func (f controllerEnvFixture) assertNothingCreated(t *testing.T, label string) {
+	t.Helper()
+	if _, err := os.Lstat(f.settings); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("%s: the settings path exists after a refused run: %v", label, err)
+	}
+	if entries, err := os.ReadDir(filepath.Dir(f.settings)); err != nil || len(entries) != 0 {
+		t.Errorf("%s: the settings folder holds %v (%v)", label, entries, err)
+	}
+}
+
+// TestClientControllerEnv_Negative_OutOverlappingSettingsIsRefusedBeforeCreation verifies that
+// --out naming the settings file, a path below it, the settings folder or the home that holds
+// it is refused for plan and apply, with the overlap in the row, while the settings folder
+// exists and the settings file does not: nothing is created, least of all a folder at the
+// settings path that a plan would then fill and report as success.
+func TestClientControllerEnv_Negative_OutOverlappingSettingsIsRefusedBeforeCreation(t *testing.T) {
+	for name, out := range map[string]func(controllerEnvFixture) string{
+		"the settings file":       func(f controllerEnvFixture) string { return f.settings },
+		"below the settings file": func(f controllerEnvFixture) string { return filepath.Join(f.settings, "plan") },
+		"the settings folder":     func(f controllerEnvFixture) string { return filepath.Dir(f.settings) },
+		"the home":                func(f controllerEnvFixture) string { return f.home },
+	} {
+		for _, action := range [...]string{controllerEnvPlan, controllerEnvApply} {
+			fixture := newControllerEnvFixture(t, true)
+			if err := os.Mkdir(filepath.Dir(fixture.settings), util.SecureDirPerm); err != nil {
+				t.Fatal(err)
+			}
+			label := action + " --out " + name
+			report, err := fixture.run(t, action, "--out", out(fixture))
+			row := controllerEnvRowFor(t, report, clientsetup.Claude)
+			if err == nil || report.Status != controllerEnvFailed || row.Status != controllerEnvFailed || !strings.Contains(row.Detail, "overlaps") {
+				t.Errorf("%s: report = %+v, err = %v; want a failed row naming the overlap", label, report, err)
+			}
+			fixture.assertNothingCreated(t, label)
+		}
+	}
+}
+
+// TestClientControllerEnv_Negative_OutThroughSymlinkAliasIsRefused verifies that the overlap is
+// judged on resolved locations: --out spelled through a symlink to the home resolves to the
+// settings file and is refused before anything is created.
+func TestClientControllerEnv_Negative_OutThroughSymlinkAliasIsRefused(t *testing.T) {
+	fixture := newControllerEnvFixture(t, true)
+	if err := os.Mkdir(filepath.Dir(fixture.settings), util.SecureDirPerm); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(fixture.root, "home-alias")
+	if err := os.Symlink(fixture.home, alias); err != nil {
+		t.Skipf("symlinks unavailable on this leg: %v", err)
+	}
+	out := filepath.Join(alias, ".claude", "settings.json")
+	report, err := fixture.run(t, "plan", "--out", out)
+	if row := controllerEnvRowFor(t, report, clientsetup.Claude); err == nil || row.Status != controllerEnvFailed || !strings.Contains(row.Detail, "overlaps") {
+		t.Errorf("plan --out through an alias: report = %+v, err = %v; want a failed row naming the overlap", report, err)
+	}
+	fixture.assertNothingCreated(t, "alias")
+}
+
+// TestClientControllerEnv_Positive_OutBesideSettingsFileStaysValid verifies that a separate new
+// directory is still valid when it lies inside the settings folder next to the settings file:
+// the plan is written there and the settings file keeps its bytes.
+func TestClientControllerEnv_Positive_OutBesideSettingsFileStaysValid(t *testing.T) {
+	fixture := newControllerEnvFixture(t, true)
+	writeFixtureFile(t, fixture.home, ".claude/settings.json", controllerEnvBefore)
+	out := filepath.Join(filepath.Dir(fixture.settings), "plan-out")
+	report, err := fixture.run(t, "plan", "--out", out)
+	if err != nil || report.Status != controllerEnvPlanned {
+		t.Fatalf("plan --out beside the settings file = %+v, %v", report, err)
+	}
+	if got := readFixtureFile(t, fixture.home, ".claude/settings.json"); got != controllerEnvBefore {
+		t.Errorf("planning changed the settings file: %s", got)
+	}
+	if candidate := readFixtureFile(t, out, "claude/claude-settings.json"); !strings.Contains(candidate, config.ControllerCheckoutEnv) {
+		t.Errorf("the plan lacks the variable: %s", candidate)
 	}
 }
 

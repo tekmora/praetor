@@ -2,10 +2,11 @@ package agenthook
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
-	"runtime"
-	"strings"
 
 	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/util"
@@ -96,7 +97,7 @@ func controllerCheckoutMismatch(ctx context.Context, declared, root string, root
 	case root == "":
 		return "no repository, checkout differs from " + ControllerCheckoutEnv
 	}
-	same, err := sameCheckout(ctx, runtime.GOOS, declared, root)
+	same, err := sameCheckout(ctx, declared, root)
 	switch {
 	case err != nil:
 		return "checkout comparison failed"
@@ -123,7 +124,7 @@ func DeclarationNotice(ctx context.Context, declared string) string {
 	case root == "":
 		return "declared checkout is not inside a git repository" + declarationConsequence
 	}
-	same, err := sameCheckout(ctx, runtime.GOOS, declared, root)
+	same, err := sameCheckout(ctx, declared, root)
 	switch {
 	case err != nil:
 		return "declared checkout cannot be compared with its repository root" + declarationConsequence
@@ -134,24 +135,39 @@ func DeclarationNotice(ctx context.Context, declared string) string {
 }
 
 // sameCheckout reports whether two absolute paths name one checkout: each resolved through
-// symlinks (util.ResolveExistingPath), then compared exactly, or ignoring case where the
-// operating system's default file system does (windows and darwin).
-func sameCheckout(ctx context.Context, goos, first, second string) (bool, error) {
-	left, err := util.ResolveExistingPath(ctx, first)
+// symlinks (util.ResolveExistingPath), then compared by file identity (os.SameFile over
+// os.Stat), never by spelling. Folder names that differ only in case are one checkout on a
+// case-insensitive file system and two on a case-sensitive one (a macOS volume formatted case
+// sensitive, or Linux), and symlink aliases of one folder are one; the file system decides.
+// A path that does not exist names no checkout, so it is a mismatch, not an error.
+func sameCheckout(ctx context.Context, first, second string) (bool, error) {
+	left, err := checkoutIdentity(ctx, first)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
 	if err != nil {
 		return false, fmt.Errorf("resolve controller checkout: %w", err)
 	}
-	right, err := util.ResolveExistingPath(ctx, second)
+	right, err := checkoutIdentity(ctx, second)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
 	if err != nil {
 		return false, fmt.Errorf("resolve repository root: %w", err)
 	}
-	if caseInsensitiveHost(goos) {
-		return strings.EqualFold(left, right), nil
-	}
-	return left == right, nil
+	return os.SameFile(left, right), nil
 }
 
-// caseInsensitiveHost reports the operating systems whose default file system ignores case.
-func caseInsensitiveHost(goos string) bool {
-	return goos == "windows" || goos == "darwin"
+// checkoutIdentity resolves path through symlinks and returns the identity of the folder it
+// reaches; a missing path returns an error wrapping fs.ErrNotExist.
+func checkoutIdentity(ctx context.Context, path string) (os.FileInfo, error) {
+	resolved, err := util.ResolveExistingPath(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return nil, fmt.Errorf("stat checkout: %w", err)
+	}
+	return info, nil
 }

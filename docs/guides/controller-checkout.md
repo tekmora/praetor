@@ -47,7 +47,7 @@ client's question tool (`internal/agenthook/controller_checkout.go`, `evaluateCo
 
 | Variable | Session's repository root | Result |
 | --- | --- | --- |
-| set | the same location as the variable (both resolved through symlinks; compared exactly on Linux, ignoring case on Windows and macOS) | allowed |
+| set | the same location as the variable (both resolved through symlinks, then compared by file identity: folders whose names differ only in case are two checkouts where the file system keeps case apart, such as Linux or a case-sensitive macOS volume, and one where it folds case, such as Windows or the default macOS volume) | allowed |
 | set | any other root, no repository, or an unresolvable root | refused |
 | set | the value is not an absolute path | refused |
 | unset | any | allowed; where the checkout holds `.config/fleet-topology.yaml` (the fleet marker, `config.FleetTopologyFile`) the allow carries a notice naming the missing variable |
@@ -63,9 +63,12 @@ an ASK or DECISION line to the controller:
 [BLOCKED BY HISS] question tool <tool> refused: checkout differs from PRAETOR_CONTROLLER_CHECKOUT; send questions as ASK or DECISION lines to controller
 ```
 
-The `stop` event follows the same comparison (`confineSessionRole`, same file). A closing prose
-question in a checkout other than the controller's is denied once with the same channel and not
-the question tool, which that checkout refuses:
+The `stop` event follows the same comparison (`confineSessionRole`, same file), in governed
+repositories only: the stop row skips a repository without `.standards.yaml`, so a non-worker
+session in an ungoverned repository gets no stop-time channel message (the question-tool refusal
+above still applies there, because it runs before the governed-root skip). A closing prose
+question in a governed checkout other than the controller's is denied once with the same channel
+and not the question tool, which that checkout refuses:
 
 ```text
 [BLOCKED BY HISS] checkout differs from PRAETOR_CONTROLLER_CHECKOUT: final message asks operator in prose; send questions as ASK or DECISION lines to controller, or restate without question mark
@@ -108,10 +111,14 @@ and merge function there, and the projection, the report and `controller-env ver
 - Writer: `clientsetup.PlanControllerEnv` merges strict JSON through the same `clientjson`
   surgery as the MCP projection: other members and variables keep their bytes, an equal value
   returns the original bytes, a different value of this variable is replaced, JSONC and
-  duplicate keys are refused (`internal/clientsetup/controller_env.go`).
+  duplicate keys are refused, and a candidate over the 1 MiB input limit is refused, so a
+  second plan over a candidate always returns the same bytes (`internal/clientsetup/controller_env.go`).
 - Publication: the snapshot, backup, compare-and-swap replacement and readback of
   `clients apply`; a changed file keeps its backup below `<install manifest directory>/controller-env/<UTC time>/<client>/`,
   and a run that changes nothing leaves nothing behind (`cmd/standardsctl/client_controller_env.go`).
+  `--out` must be a new directory that is not the client's settings file, does not hold it and
+  does not lie inside it, judged on locations resolved through symlinks (`refuseOutputOverlap`);
+  an overlap is refused before anything is created, so no folder appears at the settings path.
   The read contract of `clients apply` holds: a settings file that is a symlink or not UTF-8
   text is refused and reported, never replaced. The same holds for the folder that holds it
   (`~/.claude` as a symlink). `clients controller-env` reports such a client as `failed` with
@@ -125,12 +132,17 @@ and merge function there, and the projection, the report and `controller-env ver
 - Tests: `TestControllerCheckout_Negative_OtherRootRefused`, `TestControllerCheckout_Positive_ControllerRootAllowed`,
   `TestControllerCheckout_Boundary_UnsetChangesNothing`, `TestControllerCheckout_Boundary_FleetMarkerNamesMissingVariable`,
   `TestControllerCheckout_Negative_UnresolvableRefusalNamesNoPath`, `TestDeclarationNotice`,
-  `TestSameCheckout` (`internal/agenthook/controller_checkout_test.go`);
-  `TestControllerCheckout_Negative_StopOutsideNamesChannelNotTool`, `TestControllerCheckout_Positive_StopAtControllerRootOrUnsetKeepsSteering`
+  `TestSameCheckout`, `TestSameCheckout_Positive_SymlinkAliasIsTheSameCheckout`,
+  `TestSameCheckout_Boundary_CaseFollowsTheFileSystem`, `TestControllerCheckout_Negative_CaseDistinctCheckoutIsAnotherCheckout`
+  (`internal/agenthook/controller_checkout_test.go`);
+  `TestControllerCheckout_Negative_StopOutsideNamesChannelNotTool`, `TestControllerCheckout_Positive_StopAtControllerRootOrUnsetKeepsSteering`,
+  `TestControllerCheckout_Boundary_StopInUngovernedRepositoryIsNotJudged`
   (`internal/agenthook/controller_checkout_stop_test.go`);
   `TestPlanControllerEnv_Positive_WritesVariableAndKeepsForeignKeys`, `TestPlanControllerEnv_Positive_SecondRunIsByteIdentical`,
-  `TestPlanControllerEnv_Negative_UnsupportedClientsNameTheirFinding` (`internal/clientsetup/controller_env_test.go`);
+  `TestPlanControllerEnv_Negative_UnsupportedClientsNameTheirFinding`, `TestPlanControllerEnv_Boundary_CandidateStaysWithinInputLimit`
+  (`internal/clientsetup/controller_env_test.go`);
   `TestClientControllerEnv_Positive_PlanApplyVerify`, `TestWorkstationRefresh_Positive_ReconcilesControllerEnvironment`,
+  `TestClientControllerEnv_Negative_OutOverlappingSettingsIsRefusedBeforeCreation`, `TestLazyControllerEnvOut_Negative_OverlapIsRefusedBeforeCreation`,
   `TestClientControllerEnv_Negative_SymlinkedSettingsStayRefused`, `TestWorkstationInstall_Negative_SymlinkedSettingsAreStatedNotFailed`,
   `TestReportWorkstationInstall_Boundary_ExpiredInstallDeadlineStillReconciles`, `TestControllerEnv_Boundary_DeclaredPathWithoutRepositoryRootIsNamed`
   (`cmd/standardsctl/client_controller_env_test.go`).

@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/cordanaLLM/praetor/internal/config"
+	"github.com/cordanaLLM/praetor/internal/testsupport"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // controllerEnv returns a Getenv holding ControllerCheckoutEnv and the extra pairs.
@@ -289,27 +291,116 @@ func TestControllerCheckout_Boundary_EnvironmentReadOncePerInvocation(t *testing
 	}
 }
 
-// TestSameCheckout covers the comparison: exact on linux, case-folded on windows and darwin,
-// cleaned, and an unresolvable path is an error rather than a mismatch.
+// folderPair makes two empty folders in a fresh temp directory whose names differ only in
+// case ("Controller" and "controller") and returns their paths. caseFolds is true when the
+// temp directory's file system folds case: the second name then is the first folder, no second
+// one exists, and the pair is one location spelled twice.
+func folderPair(t *testing.T) (upper, lower string, caseFolds bool) {
+	t.Helper()
+	parent, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	upper, lower = filepath.Join(parent, "Controller"), filepath.Join(parent, "controller")
+	if err := os.Mkdir(upper, util.SecureDirPerm); err != nil {
+		t.Fatal(err)
+	}
+	err = os.Mkdir(lower, util.SecureDirPerm)
+	if errors.Is(err, os.ErrExist) {
+		return upper, lower, true
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return upper, lower, false
+}
+
+// TestSameCheckout covers the comparison by file identity: a path and its unclean spelling are
+// one checkout, parent and child and two siblings are not, a symlink alias is one, folders
+// named alike except for case are one location only where the file system folds case, a
+// missing path is a mismatch, and a cancelled context is an error.
 func TestSameCheckout(t *testing.T) {
 	ctx := context.Background()
-	root := filepath.Join(string(filepath.Separator), "praetor-case-test-A", "Repo")
-	folded := filepath.Join(string(filepath.Separator), "praetor-case-test-a", "repo")
-	for goos, want := range map[string]bool{"linux": false, "freebsd": false, "windows": true, "darwin": true} {
-		got, err := sameCheckout(ctx, goos, root, folded)
-		if err != nil || got != want {
-			t.Errorf("sameCheckout(%s, case-folded pair) = %v, %v; want %v", goos, got, err, want)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, sibling := filepath.Join(root, "child"), filepath.Join(root, "sibling")
+	for _, dir := range []string{child, sibling} {
+		if err := os.Mkdir(dir, util.SecureDirPerm); err != nil {
+			t.Fatal(err)
 		}
-		if same, err := sameCheckout(ctx, goos, root, root+string(filepath.Separator)+"."); err != nil || !same {
-			t.Errorf("sameCheckout(%s, unclean pair) = %v, %v; want true", goos, same, err)
-		}
-		if other, err := sameCheckout(ctx, goos, root, filepath.Join(root, "child")); err != nil || other {
-			t.Errorf("sameCheckout(%s, parent and child) = %v, %v; want false", goos, other, err)
+	}
+	for name, tc := range map[string]struct {
+		first, second string
+		want          bool
+	}{
+		"unclean pair":       {root, root + string(filepath.Separator) + ".", true},
+		"parent and child":   {root, child, false},
+		"siblings":           {child, sibling, false},
+		"missing second":     {root, filepath.Join(root, "absent"), false},
+		"missing first":      {filepath.Join(root, "absent"), root, false},
+		"missing both alike": {filepath.Join(root, "absent"), filepath.Join(root, "absent"), false},
+	} {
+		if got, err := sameCheckout(ctx, tc.first, tc.second); err != nil || got != tc.want {
+			t.Errorf("%s: sameCheckout = %v, %v; want %v", name, got, err, tc.want)
 		}
 	}
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	if same, err := sameCheckout(cancelled, "linux", root, root); err == nil || same {
+	if same, err := sameCheckout(cancelled, root, root); err == nil || same {
 		t.Errorf("sameCheckout(cancelled context) = %v, %v; want an error", same, err)
+	}
+}
+
+// TestSameCheckout_Positive_SymlinkAliasIsTheSameCheckout verifies that a symlink to a folder
+// is the same checkout as the folder, in either argument order.
+func TestSameCheckout_Positive_SymlinkAliasIsTheSameCheckout(t *testing.T) {
+	root := repository(t, false)
+	link := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(root, link); err != nil {
+		t.Skipf("symlinks unavailable on this leg: %v", err)
+	}
+	for name, pair := range map[string][2]string{"alias first": {link, root}, "alias second": {root, link}} {
+		if got, err := sameCheckout(context.Background(), pair[0], pair[1]); err != nil || !got {
+			t.Errorf("%s: sameCheckout = %v, %v; want true", name, got, err)
+		}
+	}
+}
+
+// TestSameCheckout_Boundary_CaseFollowsTheFileSystem verifies that two spellings of one folder
+// that differ only in case are compared by what the file system says, not by string folding:
+// two folders where the file system keeps the cases apart (Linux, a case-sensitive macOS
+// volume) are two checkouts, one folder spelled twice where it folds case (Windows, the
+// default macOS volume) is one.
+func TestSameCheckout_Boundary_CaseFollowsTheFileSystem(t *testing.T) {
+	upper, lower, caseFolds := folderPair(t)
+	got, err := sameCheckout(context.Background(), upper, lower)
+	if err != nil || got != caseFolds {
+		t.Errorf("sameCheckout(%q, %q) = %v, %v; want %v (file system folds case: %v)", upper, lower, got, err, caseFolds, caseFolds)
+	}
+}
+
+// TestControllerCheckout_Negative_CaseDistinctCheckoutIsAnotherCheckout verifies the guard on
+// two git checkouts whose folder names differ only in case: where the file system keeps them
+// apart, a session in one is refused when the other is declared and allowed in its own; where
+// it folds case, the other spelling of the declared folder is that checkout and allowed.
+func TestControllerCheckout_Negative_CaseDistinctCheckoutIsAnotherCheckout(t *testing.T) {
+	requireGit(t)
+	upper, lower, caseFolds := folderPair(t)
+	testsupport.RunFixtureGit(t, upper, []string{"init", "-q"})
+	if !caseFolds {
+		testsupport.RunFixtureGit(t, lower, []string{"init", "-q"})
+	}
+	for _, client := range questionToolClients {
+		tool := questionTools[client]
+		assertQuestionAllowed(t, client+" own checkout", runPreToolTool(t, client, upper, tool, controllerEnv(upper, nil)))
+		got := runPreToolTool(t, client, upper, tool, controllerEnv(lower, nil))
+		if caseFolds {
+			assertQuestionAllowed(t, client+" other spelling of the folder", got)
+			continue
+		}
+		assertQuestionRefused(t, client, "as ASK or DECISION lines to controller", got)
+		assertQuestionAllowed(t, client+" lower own checkout", runPreToolTool(t, client, lower, tool, controllerEnv(lower, nil)))
 	}
 }

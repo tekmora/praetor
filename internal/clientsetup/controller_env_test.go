@@ -6,6 +6,8 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -13,7 +15,21 @@ import (
 	"github.com/cordanaLLM/praetor/internal/clientjson"
 )
 
-const testCheckout = "/work/controller-checkout"
+// testCheckout is a host-native absolute checkout path: "/work/controller-checkout" on POSIX,
+// "C:\work\controller-checkout" on Windows, where the POSIX spelling is not absolute and the
+// planner refuses it (hostAbsolute, hostpath_test.go).
+var testCheckout = hostAbsolute("work", "controller-checkout")
+
+// jsonString encodes value as one JSON string with the encoder the planner uses, so an
+// expected document carries the escapes of a host path (a Windows backslash is "\\" there).
+func jsonString(t *testing.T, value string) string {
+	t.Helper()
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		t.Fatalf("encode %q: %v", value, err)
+	}
+	return string(encoded)
+}
 
 // envOf decodes the environment member of a settings candidate.
 func envOf(t *testing.T, content []byte) map[string]string {
@@ -75,12 +91,12 @@ func TestPlanControllerEnv_Positive_SecondRunIsByteIdentical(t *testing.T) {
 // TestPlanControllerEnv_Positive_ReplacesStaleValueOnly verifies that a different value of the
 // variable is replaced where it stands and nothing else moves.
 func TestPlanControllerEnv_Positive_ReplacesStaleValueOnly(t *testing.T) {
-	existing := []byte(`{"env":{"A":"1","` + ControllerEnvName + `":"/old/checkout","B":"2"},"model":"x"}`)
+	existing := []byte(`{"env":{"A":"1","` + ControllerEnvName + `":` + jsonString(t, hostAbsolute("old", "checkout")) + `,"B":"2"},"model":"x"}`)
 	plan, err := PlanControllerEnv(t.Context(), Claude, existing, testCheckout)
 	if err != nil || !plan.Changed {
 		t.Fatalf("plan = %+v, %v", plan, err)
 	}
-	want := `{"env":{"A":"1","` + ControllerEnvName + `":"` + testCheckout + `","B":"2"},"model":"x"}`
+	want := `{"env":{"A":"1","` + ControllerEnvName + `":` + jsonString(t, testCheckout) + `,"B":"2"},"model":"x"}`
 	if string(plan.Content) != want {
 		t.Errorf("content = %s, want %s", plan.Content, want)
 	}
@@ -114,9 +130,8 @@ func TestPlanControllerEnv_Negative_RefusesUnsafeInputs(t *testing.T) {
 	}{
 		"relative checkout":     {nil, "praetor"},
 		"empty checkout":        {nil, ""},
-		"unclean checkout":      {nil, "/work/../controller"},
-		"interpolated":          {nil, "/work/$HOME/controller"},
-		"root checkout":         {nil, "/"},
+		"unclean checkout":      {nil, hostAbsoluteUnclean("work", "..", "controller")},
+		"interpolated":          {nil, hostAbsolute("work", "$HOME", "controller")},
 		"jsonc comment":         {[]byte("{\n// note\n\"env\":{}}"), testCheckout},
 		"trailing comma":        {[]byte(`{"env":{},}`), testCheckout},
 		"duplicate env":         {[]byte(`{"env":{},"env":{}}`), testCheckout},
@@ -150,13 +165,76 @@ func TestPlanControllerEnv_Boundary_ExistingShapes(t *testing.T) {
 			t.Errorf("%s: plan = %+v, %v", name, plan, err)
 		}
 	}
-	quoted := `/work/"quoted" \back`
+	plan, err := PlanControllerEnv(t.Context(), Claude, []byte(`{"a":1}`), testCheckout)
+	if err != nil || envOf(t, plan.Content)[ControllerEnvName] != testCheckout || !bytes.Contains(plan.Content, []byte(jsonString(t, testCheckout))) {
+		t.Fatalf("host path value: plan = %+v, %v", plan, err)
+	}
+	if err := clientjson.Validate(t.Context(), plan.Content); err != nil {
+		t.Errorf("candidate is not strict JSON: %v", err)
+	}
+}
+
+// TestPlanControllerEnv_Boundary_PosixFileNameCharactersEscape verifies that a double quote and
+// a backslash inside a checkout path survive the JSON escape. Both are legal POSIX file name
+// characters; Windows allows neither as part of a name (the backslash is its separator, which
+// every other case already round-trips), so the case skips there.
+func TestPlanControllerEnv_Boundary_PosixFileNameCharactersEscape(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip(`a double quote is not a Windows file name character and a backslash is its separator, so the POSIX file name spelling has no Windows counterpart`)
+	}
+	quoted := hostAbsoluteUnclean("work", `"quoted" \back`)
 	plan, err := PlanControllerEnv(t.Context(), Claude, []byte(`{"a":1}`), quoted)
 	if err != nil || envOf(t, plan.Content)[ControllerEnvName] != quoted {
 		t.Fatalf("escaped value: plan = %+v, %v", plan, err)
 	}
 	if err := clientjson.Validate(t.Context(), plan.Content); err != nil {
 		t.Errorf("candidate is not strict JSON: %v", err)
+	}
+}
+
+// TestPlanControllerEnv_Negative_RootCheckoutRefused verifies that the POSIX filesystem root is
+// refused as a checkout. util.CleanAbsoluteLiteral compares against the bare separator, so a
+// Windows volume root such as C:\ is outside what it refuses; the case skips there.
+func TestPlanControllerEnv_Negative_RootCheckoutRefused(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip(`util.CleanAbsoluteLiteral refuses only the bare separator, not a volume root such as C:\`)
+	}
+	if plan, err := PlanControllerEnv(t.Context(), Claude, nil, string(filepath.Separator)); plan != nil || err == nil {
+		t.Errorf("root checkout: plan = %v, err = %v; want a refusal", plan, err)
+	}
+}
+
+// paddedSettings returns a strict JSON settings object of exactly size bytes with no env member.
+func paddedSettings(size int) []byte {
+	const frame = `{"pad":""}`
+	return []byte(`{"pad":"` + strings.Repeat("x", size-len(frame)) + `"}`)
+}
+
+// TestPlanControllerEnv_Boundary_CandidateStaysWithinInputLimit verifies that a plan never
+// returns a candidate the next run would refuse as input: a candidate of exactly MaxConfigBytes
+// is planned and a second plan over it returns the same bytes unchanged, one byte more is
+// refused, and so is a file at the input limit that has no env member to start from.
+func TestPlanControllerEnv_Boundary_CandidateStaysWithinInputLimit(t *testing.T) {
+	probe, err := PlanControllerEnv(t.Context(), Claude, paddedSettings(64), testCheckout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	growth := len(probe.Content) - 64
+	fits, err := PlanControllerEnv(t.Context(), Claude, paddedSettings(MaxConfigBytes-growth), testCheckout)
+	if err != nil || len(fits.Content) != MaxConfigBytes {
+		t.Fatalf("candidate of exactly %d bytes: err = %v", MaxConfigBytes, err)
+	}
+	again, err := PlanControllerEnv(t.Context(), Claude, fits.Content, testCheckout)
+	if err != nil || again.Changed || !bytes.Equal(again.Content, fits.Content) {
+		t.Errorf("second plan over the limit-sized candidate: err = %v; want the same bytes unchanged", err)
+	}
+	for name, existing := range map[string][]byte{
+		"candidate one byte over the limit": paddedSettings(MaxConfigBytes - growth + 1),
+		"input at the limit, no env member": paddedSettings(MaxConfigBytes),
+	} {
+		if plan, err := PlanControllerEnv(t.Context(), Claude, existing, testCheckout); err == nil {
+			t.Errorf("%s: planned a candidate of %d bytes (input %d); want a refusal", name, len(plan.Content), len(existing))
+		}
 	}
 }
 

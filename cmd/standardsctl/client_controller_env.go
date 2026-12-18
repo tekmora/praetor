@@ -62,12 +62,13 @@ type controllerEnvReport struct {
 }
 
 // controllerEnvRun is one projection run: what to do, the declared checkout, the host the
-// user-level settings are resolved on, and where each client's retained plan and backup go.
+// user-level settings are resolved on, and where each client's retained plan and backup go
+// (outDir takes the client and its settings file, and refuses a directory that overlaps it).
 type controllerEnvRun struct {
 	action   string
 	checkout string
 	env      clientsetup.Env
-	outDir   func(clientsetup.Client) (string, error)
+	outDir   func(client clientsetup.Client, settingsFile string) (string, error)
 	// statedRefusal makes a settings path the engine refuses to write through (a symlink) a
 	// listed controllerEnvRefused row that leaves the run's error nil, so a workstation install
 	// keeps its exit code; unset, the refusal is an error like any other failed row.
@@ -205,7 +206,7 @@ func (r controllerEnvRun) act(ctx context.Context, row controllerEnvRow, plan *c
 		row.Status = controllerEnvUnchanged
 		return row, nil
 	}
-	out, err := r.outDir(plan.Client)
+	out, err := r.outDir(plan.Client, row.Target)
 	if err != nil {
 		return row, err
 	}
@@ -220,10 +221,14 @@ func (r controllerEnvRun) act(ctx context.Context, row controllerEnvRow, plan *c
 
 // lazyControllerEnvOut returns the per-client directory below base, creating base (a new
 // private directory; with parents set also its missing parents) on first use, so a run that
-// changes nothing leaves nothing behind.
-func lazyControllerEnvOut(ctx context.Context, base string, parents bool) func(clientsetup.Client) (string, error) {
+// changes nothing leaves nothing behind. Each ask names the client's settings file and is
+// refused, before anything is created, when base and that file overlap (refuseOutputOverlap).
+func lazyControllerEnvOut(ctx context.Context, base string, parents bool) func(clientsetup.Client, string) (string, error) {
 	created := false
-	return func(client clientsetup.Client) (string, error) {
+	return func(client clientsetup.Client, settingsFile string) (string, error) {
+		if err := refuseOutputOverlap(ctx, base, settingsFile); err != nil {
+			return "", err
+		}
 		if !created {
 			if err := createControllerEnvBase(ctx, base, parents); err != nil {
 				return "", err
@@ -232,6 +237,27 @@ func lazyControllerEnvOut(ctx context.Context, base string, parents bool) func(c
 		}
 		return filepath.Join(base, string(client)), nil
 	}
+}
+
+// refuseOutputOverlap fails when the plan and backup directory base and a client's settings
+// file are one location or one lies inside the other, both resolved through symlinks as far as
+// they exist: creating base would then make a folder at the settings path (a plan written
+// below it reports success while the real file never changes), or, for a directory that holds
+// the settings file, mix a run's plan and backups with the client's own files. A separate new
+// directory, also one inside the settings folder, is valid.
+func refuseOutputOverlap(ctx context.Context, base, settingsFile string) error {
+	out, err := util.ResolveExistingPath(ctx, base)
+	if err != nil {
+		return fmt.Errorf("resolve controller environment output directory: %w", err)
+	}
+	settings, err := util.ResolveExistingPath(ctx, settingsFile)
+	if err != nil {
+		return fmt.Errorf("resolve controller environment settings path: %w", err)
+	}
+	if util.WithinRoot(out, settings) || util.WithinRoot(settings, out) {
+		return fmt.Errorf("output directory %s overlaps the client settings file %s; give a new directory that neither holds nor lies inside it", base, settingsFile)
+	}
+	return nil
 }
 
 // createControllerEnvBase makes base as a new directory the owner alone can use; an existing

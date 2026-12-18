@@ -97,8 +97,11 @@ func ControllerEnvSupportFor(client Client) (EnvSupport, bool) {
 // client's user-level settings, held in memory only: existing is the file as read ("" or nil
 // for none) and the plan carries the candidate. Every other member and every other variable
 // keeps its bytes, an equal value returns the original bytes with Changed false, and a
-// different value of this variable is replaced. A client without a documented user-level
-// environment setting returns an error wrapping ErrEnvUnsupported that names the finding.
+// different value of this variable is replaced. The candidate obeys the input limit
+// (MaxConfigBytes), so planning over it again always succeeds and returns the same bytes: an
+// existing file whose candidate would grow past the limit is refused. A client without a
+// documented user-level environment setting returns an error wrapping ErrEnvUnsupported that
+// names the finding.
 func PlanControllerEnv(ctx context.Context, client Client, existing []byte, checkout string) (*Plan, error) {
 	support, ok := controllerEnvSupport[client]
 	switch {
@@ -115,8 +118,8 @@ func PlanControllerEnv(ctx context.Context, client Client, existing []byte, chec
 	if err != nil {
 		return nil, fmt.Errorf("merge %s environment: %w", client, err)
 	}
-	if len(content) > MaxOutputBytes {
-		return nil, errors.New("client candidate exceeds 2 MiB")
+	if len(content) > MaxConfigBytes {
+		return nil, errors.New("client candidate exceeds 1 MiB: the next run reads it back under the input limit")
 	}
 	plan := &Plan{Client: client, Mode: "environment", RelativePath: support.File, ExportName: string(client) + "-settings.json",
 		SourceSHA256: digest(existing), Content: content, Documentation: support.Source, Changed: changed}

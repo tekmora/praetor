@@ -2,6 +2,8 @@ package agenthook
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -121,6 +123,53 @@ func TestControllerCheckout_Boundary_StopEnvironmentReadOncePerInvocation(t *tes
 			_ = runStopQuestion(t, client, root, getenv, proseQuestion, false)
 			if counts[ControllerCheckoutEnv] != 1 || counts[SessionRoleEnv] != 1 || counts[SessionAskHintEnv] != 1 {
 				t.Errorf("%s role=%q stop env reads: %v", client, role, counts)
+			}
+		}
+	}
+}
+
+// TestControllerCheckout_Boundary_StopInUngovernedRepositoryIsNotJudged pins what the guides
+// state about the stop event: a non-worker session in a repository without .standards.yaml
+// outside the controller checkout gets no stop-time channel message (the stop row skips an
+// ungoverned workspace), while the question-tool refusal still applies there.
+func TestControllerCheckout_Boundary_StopInUngovernedRepositoryIsNotJudged(t *testing.T) {
+	root := repository(t, false)
+	other := t.TempDir()
+	_, base := buildStub(t, "python3")
+	stubStdout(t, cleanReport)
+	outside := overlayEnv(base, map[string]string{ControllerCheckoutEnv: other})
+	for _, client := range questionToolClients {
+		got := runStopQuestion(t, client, root, outside, proseQuestion, false)
+		if stderr := string(got.Stderr); got.ExitCode != 0 || strings.Contains(stderr, "checkout differs") || strings.Contains(stderr, "ASK or DECISION") {
+			t.Errorf("%s ungoverned stop: got %s, want a stop with no channel message", client, got)
+		}
+		refused := runPreToolTool(t, client, root, questionTools[client], controllerEnv(other, nil))
+		assertQuestionRefused(t, client, "as ASK or DECISION lines to controller", refused)
+	}
+}
+
+// TestControllerCheckout_Boundary_GuidesLimitStopGuaranteeToGovernedRepositories keeps both
+// guides' stop-event paragraph in line with the test above: the one paragraph of each guide
+// that names confineSessionRole says the stop-time channel message applies in governed
+// repositories and that an ungoverned repository gets none.
+func TestControllerCheckout_Boundary_GuidesLimitStopGuaranteeToGovernedRepositories(t *testing.T) {
+	for _, guide := range [...]string{"controller-checkout.md", "agent-hooks.md"} {
+		raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "guides", guide))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var named []string
+		for _, paragraph := range strings.Split(string(raw), "\n\n") {
+			if strings.Contains(paragraph, "`confineSessionRole`") {
+				named = append(named, strings.Join(strings.Fields(paragraph), " "))
+			}
+		}
+		if len(named) != 1 {
+			t.Fatalf("%s: %d paragraphs name confineSessionRole, want the one stop-event paragraph", guide, len(named))
+		}
+		for _, want := range [...]string{"governed repository", "ungoverned repository", "no stop-time channel message"} {
+			if !strings.Contains(named[0], want) {
+				t.Errorf("%s: the stop-event paragraph does not say %q: %s", guide, want, named[0])
 			}
 		}
 	}

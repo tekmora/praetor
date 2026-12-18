@@ -1734,9 +1734,11 @@ When `PRAETOR_CONTROLLER_CHECKOUT` is set, the same `pre-tool` row refuses the c
 question tool in every repository root other than that checkout, for any session role, and names the
 channel from `PRAETOR_SESSION_ASK_HINT` or, without one, an ASK or DECISION line to the controller
 (`evaluateControllerCheckout`, `internal/agenthook/controller_checkout.go`). An unset variable changes
-nothing; in a checkout that holds the fleet marker the allow names the missing variable. At `stop`, a
-closing prose question outside the controller checkout names the same channel instead of the question
-tool (`confineSessionRole`); the controller root and an unset variable keep the current steering. The setting
+nothing; in a checkout that holds the fleet marker the allow names the missing variable. At `stop`, in a
+governed repository, a closing prose question outside the controller checkout names the same channel
+instead of the question tool (`confineSessionRole`); the controller root and an unset variable keep the
+current steering. A non-worker session in an ungoverned repository gets no stop-time channel message,
+because the stop row skips it; the question-tool refusal still applies there. The setting
 that declares the checkout, the projection into each client's user-level settings, and the clients
 that cannot carry the variable are in [Controller checkout and the question tool](controller-checkout.md).
 

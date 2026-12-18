@@ -75,7 +75,9 @@ The [client bootstrap guide](../../docs/guides/client-bootstrap.md) holds the ta
 
 Bounds are 32 servers, 64 arguments per server, 4096 bytes per command/argument,
 256 KiB of registry values, 1 MiB of input configuration and 32 nesting levels.
-Candidates are bounded to 2 MiB; callers with a smaller file-write ceiling must
+Candidates are bounded to 2 MiB, except the controller-checkout environment candidate
+(`PlanControllerEnv`), which stays within the 1 MiB input limit so that a later plan can read it
+back; callers with a smaller file-write ceiling must
 reject larger candidates before mutation. Codex is the only native plan. It
 does not know current client state and therefore marks `Changed` true; inspect
 and compare that state before running its commands. These artifacts configure tool availability. They do not
