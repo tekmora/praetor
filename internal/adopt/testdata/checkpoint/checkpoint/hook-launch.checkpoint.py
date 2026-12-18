@@ -24,7 +24,9 @@ SESSION_ENV = "PRAETOR_CHECKPOINT_SESSION"
 MAX_RECORD_BYTES = 512 * 1024
 # Beside a session's record, an empty file with this suffix says the record is incomplete: a tool
 # event the hook guard refused never recorded its worktree (.config/agent/hooks/helper_guard.py
-# writes it, and test_checkpoint.py holds both spellings equal). A stop reads no owned set then.
+# writes it, and .config/agent/hooks/checkpoint.py when the guard is the file it cannot load;
+# test_checkpoint.py holds the spellings equal). Each refusal touches the marker. A stop reads no
+# owned set while it stands, and drops it only when it returns not due (_clear_incomplete_marker).
 INCOMPLETE_SUFFIX = ".incomplete"
 OWNERSHIP_UNKNOWN_REASON = "worktree ownership unknown: judged by recent activity"
 SESSION_HASH_RE = re.compile(r"^[0-9a-f]{16}$")
@@ -1013,15 +1015,47 @@ def _session_owned_worktrees(common_dir):
         return None
 
 
-def _clear_incomplete_marker(common_dir):
-    """Drop the session's incomplete marker once a stop judged every worktree and none is due."""
-    files = _session_files(common_dir)
+def _marker_stamp(path):
+    """(modification time in ns, inode) of the marker file at path, or None without one.
+
+    The guard touches the marker on every refused tool event, so the stamp changes with each.
+    """
     try:
-        if files is not None:
-            files[1].unlink(missing_ok=True)
+        info = path.stat()
+    except OSError:
+        return None
+    return (info.st_mtime_ns, info.st_ino) if path.is_file() else None
+
+
+def _clear_incomplete_marker(marker, stamp):
+    """Drop the incomplete marker unless a refused tool event touched it since stamp was read.
+
+    The marker is claimed by an atomic rename first: a refusal from then on leaves a new marker,
+    and one that touched the old marker earlier shows in the claim's stamp, which puts the marker
+    back. Clearing by path alone would lose a refusal that arrived while the stop judged the
+    worktrees. A marker that stays only keeps the next stop conservative."""
+    claim = marker.with_name(marker.name + ".clear")
+    try:
+        os.replace(marker, claim)
+        if _marker_stamp(claim) == stamp:
+            claim.unlink()
+        else:
+            os.replace(claim, marker)
     except OSError:
         # A marker that stays only keeps the next stop conservative.
         pass
+
+
+def _marker_release(common_dir):
+    """A function that drops the session's incomplete marker as the stop read it, or None.
+
+    Read before the worktrees are judged, so a refusal during the judging changes the stamp.
+    """
+    files = _session_files(common_dir)
+    stamp = _marker_stamp(files[1]) if files is not None else None
+    if stamp is None:
+        return None
+    return lambda: _clear_incomplete_marker(files[1], stamp)
 
 
 def _public_change_reason(path, budget):
@@ -1250,10 +1284,15 @@ def _git_common_dir(root):
 
 
 def _unfinished_worktree_records(root, cfg):
-    """Observe recent worktrees; return records, skip note, unverified count."""
+    """Observe recent worktrees; return records, skip note, unverified count, marker release.
+
+    The release is a function that drops the session's incomplete marker, or None. It is given
+    only for a clean conservative scan (every recent worktree judged, none unfinished or
+    unverified); the caller runs it once the whole stop returned and is not due."""
     budget = HookBudget(WORKTREE_CHECK_BUDGET)
     common_dir = _git_common_dir(root)
     owned = _session_owned_worktrees(common_dir)
+    release = _marker_release(common_dir) if owned is None else None
     candidates = _recent_unnamed_worktrees(
         root, common_dir, _open_worktree_text(root), time.time(), owned=owned
     )
@@ -1266,16 +1305,18 @@ def _unfinished_worktree_records(root, cfg):
     if owned is None:
         for _entry, reasons in unfinished:
             reasons.append(OWNERSHIP_UNKNOWN_REASON)
-        if not unfinished and not unverified_pushed:
-            _clear_incomplete_marker(common_dir)
-    return unfinished, skipped, unverified_pushed
+    if unfinished or unverified_pushed:
+        release = None
+    return unfinished, skipped, unverified_pushed, release
 
 
 def _add_unfinished_worktrees(root, cfg, result):
-    """Append bounded stop actions for every recent unnamed worktree with unfinished work."""
+    """Append bounded stop actions for every recent unnamed worktree with unfinished work.
+
+    Returns the marker release of _unfinished_worktree_records, or None."""
     if result.get("deferred"):
-        return
-    records, skipped, unverified_pushed = _unfinished_worktree_records(root, cfg)
+        return None
+    records, skipped, unverified, release = _unfinished_worktree_records(root, cfg)
     result["unfinished_worktrees"] = [
         {"path": item[0]["path"], "branch": item[0]["branch"], "reasons": item[1]}
         for item in records[:MAX_UNFINISHED_WORKTREES]
@@ -1297,11 +1338,18 @@ def _add_unfinished_worktrees(root, cfg, result):
         result["actions"].append(
             f"Unfinished worktrees: and {more} more; name them in .workingdir/OPEN.md"
         )
-    if unverified_pushed:
+    if unverified:
         result["actions"].append(
-            f"Pull request lookup failed ({skipped}): {unverified_pushed} pushed "
+            f"Pull request lookup failed ({skipped}): {unverified} pushed "
             "branch(es) unverified; retry or name in .workingdir/OPEN.md"
         )
+    return release
+
+
+def _finish_stop(result, release):
+    """Drop the incomplete marker once the whole stop returned and is not due."""
+    if release is not None and not result["due"]:
+        release()
 
 
 def _branch(root, timeout=None, budget=None):
@@ -1942,10 +1990,10 @@ def _inspect_enabled_checkpoint(root, cfg, event, include_paths, result):
         _validate_stability(root, head, public, result)
         return result
     _observe_publication(root, cfg, event, result)
-    if event == "stop":
-        _add_unfinished_worktrees(root, cfg, result)
+    release = _add_unfinished_worktrees(root, cfg, result) if event == "stop" else None
     result["due"] = bool(result["actions"])
     _validate_stability(root, head, public, result)
+    _finish_stop(result, release)
     return result
 
 
@@ -1959,8 +2007,9 @@ def inspect_checkpoint(root: Path, event: str, include_paths: bool = False) -> d
         cfg = _config(root)
         if not cfg.get("enabled", False):
             if event == "stop":
-                _add_unfinished_worktrees(root, cfg, result)
+                release = _add_unfinished_worktrees(root, cfg, result)
                 result["due"] = bool(result["actions"])
+                _finish_stop(result, release)
             return result
         return _inspect_enabled_checkpoint(root, cfg, event, include_paths, result)
     except (CheckpointError, ValueError, OSError) as error:

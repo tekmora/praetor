@@ -59,32 +59,52 @@ the same halt as above instead of exit 2, so the turn cannot loop
 the answer takes, or replaced in `sys.modules` by another checkout's), no launcher can form the
 answer, and the guard reads the payload from descriptor 0 itself (at most 1 MiB and 2 seconds) and
 writes the same `continue: false` line for a repeated stop; every other call, a first stop included,
-is refused with exit 2 (`test_a_repeated_stop_is_halted_when_the_launcher_is_unusable`). The
-guard's copies of the launcher's drain bounds and halt form are pinned equal to the launcher's
-(`test_helper_guard_drains_and_halts_as_the_launcher_does`). When the refused helper is
-`praetor_hook.py` or `launch.py` and the call is the receipt of a Claude Agent launch (`PostToolUse`
-of the `Agent` tool), the receipt row of the engine, which compares the launch prompt with the
-read-only projection, did not run: the guard adds one stderr line saying the launch is unchecked
-against its projected context, naming the agent by its description (its `tool_use_id` without one,
-printable and cut to 80 characters) and telling the parent to stop that agent when its brief asked
-for read-only work. The exit code and every other event stay as they were
-(`test_a_dispatch_receipt_refused_without_a_launcher_names_the_unchecked_launch`). A refused tool
-event (`PostToolUse`, `AfterTool`) of a session also leaves the incomplete-record marker that makes
-the next stop judge every recent worktree instead of trusting that session's owned set
-([checkpoint cadence](checkpoint-cadence.md);
-`test_a_refused_tool_event_keeps_the_next_stop_conservative`). The
-tests run each script once per broken helper
-(`test_missing_launch_refuses_guard`, `test_missing_command_guard_refuses_its_importers`,
-`test_missing_helper_guard_refuses_every_script`,
-`test_a_helper_guard_of_another_checkout_never_stands_in`,
-`test_a_launcher_of_another_checkout_never_stands_in`,
-`test_helpers_of_another_checkout_never_stand_in` and
-`test_a_script_folder_missing_from_the_path_does_not_open_the_guard`), and
-`test_every_registered_script_refuses_a_broken_installation` in `scripts/test_checkpoint_hooks.py`
-holds every registered script to the entry block. A `helper_guard.py` that exits the interpreter at
-import or in `refusal` with its own code (`sys.exit(0)`, `raise SystemExit(1)`) is refused like any
-other broken guard, with exit 2 and the reason line
-(`test_missing_helper_guard_refuses_every_script`).
+is refused with exit 2 (`test_a_repeated_stop_is_halted_when_the_launcher_is_unusable`). A launcher
+that passes that check and then raises, after it drained the payload, leaves stdin spent: the guard
+halts a repeated stop from the payload it was handed and records the refusal once, never exit 2
+(`test_a_launcher_that_raises_still_halts_a_repeated_stop`,
+`test_a_refusal_is_recorded_once_whichever_answer_forms_it`). A helper's error text is put on one
+line, line breaks and other non-printable characters turned into spaces, where it leaves for stderr
+and the answers (`test_a_helper_error_with_a_line_break_stays_one_reason_line`). The guard's copies
+of the launcher's drain bounds and halt form are pinned equal to the launcher's
+(`test_helper_guard_drains_and_halts_as_the_launcher_does`).
+
+The receipt of a Claude `Agent` launch (`claude dispatch-receipt`) is where the engine compares the
+launch prompt with the read-only projection. Only `praetor_hook.py` knows that it did not run, so
+only it says so: when `launch.py` is missing or unusable the launcher refuses the receipt as before
+and adds one stderr line naming the launch as unchecked against its projected context, by the
+agent's description (its `tool_use_id` without one) and the native `agentId` of the receipt, each
+printable and cut to 80 output characters, and telling the parent to stop that agent if its brief
+asked for read-only work (`test_a_receipt_the_launcher_cannot_run_names_the_unchecked_launch`). The
+checkpoint guard never says it: it cannot tell whether the receipt ran, and a `launch.py` that only
+the guard refuses (no `taskkill`) leaves the launcher serving the receipt
+(`test_the_guard_never_claims_an_unrun_receipt`).
+
+The launcher that cannot run the release of a correlation row marks the row for the engine. The
+abort of a dispatch (`claude dispatch-abort`) and the return of an agent (`claude post-return`)
+free their row; with `launch.py` unusable the row stays, and a returned agent's binding would
+outlive it by up to 24 hours. `praetor_hook.py` then asks the `helper_guard.py` beside it to leave
+`doomed-<sha256 of client, session and id joined by NUL bytes>.mark` in the correlation store,
+named by the payload's `session_id` and `tool_use_id` (abort) or `agent_id` (return): the digest
+in the row's own name. A payload without a usable session or id gets no marker, and a stderr line
+says so: no row is guessed. With no store there is no row to mark, and an installed plugin copy,
+which sits beside no guard, says it marked nothing
+(`test_a_launcher_that_cannot_release_a_row_marks_it_doomed`). The engine evicts doomed rows first
+and removes a marker with its row (see below).
+
+A refused tool event (`PostToolUse`, `AfterTool`) of a session also leaves the incomplete-record
+marker that makes the next stop judge every recent worktree instead of trusting that session's
+owned set ([checkpoint cadence](checkpoint-cadence.md);
+`test_a_refused_tool_event_keeps_the_next_stop_conservative`). When `helper_guard.py` is the file
+that is missing or broken, `checkpoint.py` leaves the same marker itself with the standard library
+alone, and a test holds the two writers equal
+(`test_a_missing_guard_still_leaves_the_marker_of_a_refused_tool_event`,
+`test_the_adapter_leaves_the_marker_the_guard_leaves`; the guard spells `RECORDING` as the adapter's
+events less its stops, `test_helper_guard_spells_the_events_as_the_adapter_does`). A session id
+that has no UTF-8 form names no marker and does not stop the guard from halting a repeated stop
+(`test_a_repeated_stop_is_halted_for_a_session_id_with_no_utf8_form`), and a `.git` pointer file
+is read as Git reads it, so a path with U+2028 or a line break in it keeps its full
+length (`test_helper_guard_reads_a_git_pointer_as_git_does`). The
 The guard exists so that an engine older
 than a row can never block a client ([Rollout](#rollout-engine-skew-never-blocks-a-client)).
 
@@ -550,11 +570,18 @@ minutes; an active agent row expires after 24 hours.
 The store holds at most 128 rows (`MaxCorrelationEntries`,
 `internal/agenthook/correlation.go`). A launch at that cap evicts rows instead of refusing, so
 bindings leaked by agents killed before `SubagentStop` never shut off later launches. It evicts
-reservations (rows without a launch receipt, which a failed launcher leaves behind when it
-runs between the reservation and the receipt or abort) before bound rows, the least recently
-written first within each class, so one failed launch never costs an unrelated live agent its
-binding; a bound row goes only when no reservation is left. An evicted agent is unowned, so its
-return is a stated skip.
+stale reservations (rows without a launch receipt that are older than the two-minute grace of a
+launch in flight, which a failed launcher leaves behind when it runs between the reservation and
+the receipt or abort) before every other row, the least recently written first, so one failed
+launch never costs an unrelated live agent its binding; a bound row goes only when no stale
+reservation is left. A reservation inside the grace is a launch whose receipt has not run yet
+(parallel `Agent` calls reserve before either receipt) and ranks by age with the bound rows, so
+it never goes before a binding a killed agent leaked. An evicted agent is unowned, so its return
+is a stated skip.
+A row a refused release left behind (see the doomed markers above) is the first to go, before any
+other row, and its marker goes with it; a marker whose row is gone, or older than 24 hours, is
+removed by the next sweep (`TestCorrelationStoreEvictsDoomedRowsFirst`,
+`TestCorrelationStoreSweepsDoomedMarkers`, `TestCorrelationRowNamesAreTheOnesTheHookScriptsSpell`).
 Each sweep also removes an atomic-write temporary file older than the two-minute lock lease,
 which a writer killed mid-write leaves behind. Only rows count against the cap: temporary
 files and entries Praetor did not write do not, and the sweep leaves the latter alone. One
@@ -564,8 +591,10 @@ by hand, delete the `praetor/agenthook-correlations` directory under the path
 `git rev-parse --git-common-dir` prints. Every bound agent then reports as unowned, and the
 next launch creates the directory again (`TestCorrelationStoreEvictsOldestAtCapacity`,
 `TestCorrelationStoreEvictsReservationsBeforeBindings`,
+`TestCorrelationStoreRanksAReservationByTheGrace`,
 `TestCorrelationStoreFullOfRowsSurvivesDebris`, `TestCorrelationStoreScanBoundIsNotTheRowCap`,
-`TestClaudeDispatchSurvivesAFullStoreOfLeakedBindings`).
+`TestClaudeDispatchSurvivesAFullStoreOfLeakedBindings`,
+`TestClaudeParallelLaunchesAtCapacityKeepTheirReceipts`).
 
 Every store operation takes the lock file `.lock` in that directory for one sweep and one
 atomic write, so parallel launches queue on it. A hook waits up to five seconds for the lock
