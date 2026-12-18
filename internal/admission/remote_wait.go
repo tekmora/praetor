@@ -30,6 +30,7 @@ type RemoteWaiter struct {
 	DefaultLoad   bool // use the default load limit per executor core when --max-load was omitted
 	MaxWait, Poll time.Duration
 	Log           io.Writer
+	Sleep         func(context.Context, time.Duration) error // defaults to SleepContext
 }
 
 type executorReading struct {
@@ -65,7 +66,7 @@ func (w RemoteWaiter) Wait(ctx context.Context, label string) (Executor, RemoteA
 		if err := logExecutorWait(w.Log, label, last); err != nil {
 			return Executor{}, RemoteAdmitInfo{}, Verdict{}, err
 		}
-		if !waitForNextReading(waitCtx, w.Poll) {
+		if !w.waitForNextReading(waitCtx) {
 			break
 		}
 	}
@@ -102,10 +103,14 @@ func (w RemoteWaiter) validate() error {
 }
 
 // waitForNextReading sleeps for the polling interval or until context cancellation, reporting whether time remains.
-func waitForNextReading(ctx context.Context, poll time.Duration) bool {
+func (w RemoteWaiter) waitForNextReading(ctx context.Context) bool {
+	sleep := w.Sleep
+	if sleep == nil {
+		sleep = SleepContext
+	}
 	deadline, _ := ctx.Deadline()
 	remaining := time.Until(deadline)
-	return remaining > 0 && SleepContext(ctx, min(poll, remaining)) == nil && time.Until(deadline) > 0
+	return remaining > 0 && sleep(ctx, min(w.Poll, remaining)) == nil && time.Until(deadline) > 0
 }
 
 // logExecutorWait writes formatted admission retry reasons to the provided log writer.

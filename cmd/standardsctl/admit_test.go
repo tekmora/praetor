@@ -212,15 +212,21 @@ func TestRunAdmit_EmptyLocalCap(t *testing.T) {
 	f.assertClean(t)
 }
 
-// TestRunAdmit_RemoteRefusesDownAndHeldByName proves that unresponsive or overloaded executors are refused with status 75 when wait timeout expires.
+// TestRunAdmit_RemoteRefusesDownAndHeldByName checks each probe outcome and the final refusal status.
 func TestRunAdmit_RemoteRefusesDownAndHeldByName(t *testing.T) {
-	for _, name := range []string{"down", "busy", "incomplete", "slow"} {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct{ name, reason string }{
+		{"down", "fixture connection refused"},
+		{"busy", "held: pod cpu pressure 60.0%"},
+		{"incomplete", "remote probe output too short"},
+		{"slow", "context deadline exceeded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			f := newAdmitFixture(t)
-			f.inventory(t, name)
-			out, log, code := runAdmitCaptured(t, "--wait", "150ms", "--", "sh", "-c", "echo ran")
-			if code != 75 || out != "" || !strings.Contains(log, name) || !strings.Contains(log, "no remote executor admitted") {
-				t.Fatalf("refusal for %s: %d %q %q", name, code, out, log)
+			f.inventory(t, tc.name)
+			out, log, code := runAdmitRefusal(t)
+			if code != 75 || out != "" || !strings.Contains(log, "no remote executor admitted: "+tc.name) ||
+				!strings.Contains(log, tc.reason) {
+				t.Fatalf("refusal for %s: %d %q %q", tc.name, code, out, log)
 			}
 			f.assertClean(t)
 		})
@@ -412,7 +418,7 @@ func startAdmitSubprocessLeaseHolder(t *testing.T, executor string) func() {
 func TestRunAdmit_RemoteNoCoresRefused(t *testing.T) {
 	f := newAdmitFixture(t)
 	f.inventoryRaw(t, `{"name":"no-cores","ssh_host":"no-cores","ssh_user":"fixture","workspace_root":"`+f.root+`","memory_gib":64,"class":"cpu-offload"}`)
-	out, log, code := runAdmitCaptured(t, "--wait", "150ms", "--", "sh", "-c", "echo ran")
+	out, log, code := runAdmitRefusal(t)
 	if code != 75 || out != "" || !strings.Contains(log, "executor no-cores: no core count (list cores missing, cpu.max unlimited)") {
 		t.Fatalf("no cores: %d %q %q", code, out, log)
 	}
@@ -479,12 +485,12 @@ func assertEvictionAndLocalFallback(t *testing.T, host string) {
 func TestRunAdmit_RemoteHeadroomUsesPodCgroup(t *testing.T) {
 	f := newAdmitFixture(t)
 	f.inventory(t, "headroom", "unreadable-cgroup")
-	out, log, code := runAdmitCaptured(t, "--wait", "150ms", "--", "sh", "-c", "echo ran")
+	out, log, code := runAdmitRefusal(t)
 	if code != 75 || out != "" || !strings.Contains(log, "headroom held: available 6.0 GiB < 12.0 GiB") ||
 		!strings.Contains(log, "unreadable-cgroup skipped: probe failed: \"executor unreadable-cgroup: pod cgroup counters unreadable\"") {
 		t.Fatalf("pod headroom hold: %d %q %q", code, out, log)
 	}
-	_ = f
+	f.assertClean(t)
 }
 
 type remoteCancelPoll struct {
@@ -672,6 +678,15 @@ func assertLocalPlatformRefusal(t *testing.T, out, log string, code int) {
 	if code == 0 || out != "" || !strings.Contains(log, runtime.GOOS) {
 		t.Fatalf("local admission on %s: exit %d, stdout %q, stderr %q", runtime.GOOS, code, out, log)
 	}
+}
+
+// runAdmitRefusal stops retries after the first probe round. The wait budget only guards the fixture.
+func runAdmitRefusal(t *testing.T) (stdout, stderr string, code int) {
+	t.Helper()
+	previous := remoteAdmitSleep
+	remoteAdmitSleep = func(context.Context, time.Duration) error { return context.Canceled }
+	t.Cleanup(func() { remoteAdmitSleep = previous })
+	return runAdmitCaptured(t, "--wait", "10s", "--", "sh", "-c", "echo ran")
 }
 
 // runAdmitCaptured dispatches the admit command with the provided arguments and captures stdout, stderr, and the resulting exit code.
@@ -880,7 +895,7 @@ case "$command" in
             tie-small) load=2 ;;
             tie-large) load=3 ;;
             home) cpumax="1200000 100000" ;;
-            no-cores) cpumax="max 100000" ;;
+            no-cores) sleep 0.3 ;; # Longer than the original 150ms admission budget.
             down) echo 'fixture connection refused' >&2; exit 255 ;;
             incomplete) printf '1 0 0\n__PRAETOR_CGROUP_END__\n'; exit 0 ;;
             slow) exec sleep 15 ;;
