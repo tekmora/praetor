@@ -237,7 +237,7 @@ func ruffS603Body(body []byte) func(t *testing.T, dir string) string {
 func ruffS603Folder(t *testing.T, dir string) string {
 	t.Helper()
 	path := filepath.Join(dir, "folder.py")
-	if err := os.Mkdir(path, 0o700); err != nil {
+	if err := os.Mkdir(path, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return path
