@@ -50,8 +50,12 @@ calls it on a timeout under Windows), when `launch.py` cannot run one process
 `SystemExit` fails it), when `command_guard.py` is missing or broken for the two scripts that
 import it, or when `helper_guard.py` itself is missing, cut short or raises, the script exits 2 with
 one reason line naming the file and no traceback, because an uncaught import error exits 1 and every
-client reads that as "go on". A repeated `Stop` or `AfterAgent` that `helper_guard.py` refuses gets
-the same halt as above instead of exit 2, so the turn cannot loop
+client reads that as "go on". Every script's entry block puts the error text of a guard that raises
+on that one line, printable and cut to 300 characters, whatever its length and line breaks
+(`test_every_guarded_script_names_a_guard_error_on_one_bounded_line`,
+`test_the_adapter_names_a_guard_error_on_one_bounded_line`). A repeated `Stop` or `AfterAgent`
+that `helper_guard.py` refuses gets the same halt as above instead of exit 2, so the turn cannot
+loop
 (`test_a_repeated_stop_is_halted_when_a_helper_is_missing` and
 `test_a_repeated_stop_is_halted_when_the_guard_itself_is_missing` in
 `.config/lefthook/scripts/test_checkpoint.py` run `praetor_hook.py ... stop` with no engine). When
@@ -70,14 +74,18 @@ of the launcher's drain bounds and halt form are pinned equal to the launcher's
 (`test_helper_guard_drains_and_halts_as_the_launcher_does`).
 
 The receipt of a Claude `Agent` launch (`claude dispatch-receipt`) is where the engine compares the
-launch prompt with the read-only projection. Only `praetor_hook.py` knows that it did not run, so
-only it says so: when `launch.py` is missing or unusable the launcher refuses the receipt as before
-and adds one stderr line naming the launch as unchecked against its projected context, by the
+launch prompt with the read-only projection. `praetor_hook.py` knows when the receipt did not run
+for want of `launch.py`: when that file is missing or unusable the launcher refuses the receipt as
+before and adds one stderr line naming the launch as unchecked against its projected context, by the
 agent's description (its `tool_use_id` without one) and the native `agentId` of the receipt, each
 printable and cut to 80 output characters, and telling the parent to stop that agent if its brief
-asked for read-only work (`test_a_receipt_the_launcher_cannot_run_names_the_unchecked_launch`). The
-checkpoint guard never says it: it cannot tell whether the receipt ran, and a `launch.py` that only
-the guard refuses (no `taskkill`) leaves the launcher serving the receipt
+asked for read-only work (`test_a_receipt_the_launcher_cannot_run_names_the_unchecked_launch`). When
+`praetor_hook.py` is itself the file the checkpoint guard cannot serve, the receipt row that runs
+through it cannot have run, and the guard says the same line for every guarded script that sees the
+receipt (`test_a_receipt_the_launcher_file_cannot_serve_is_named_unchecked_by_the_guard`); its copy
+of the line is held equal to the launcher's
+(`test_helper_guard_says_the_unchecked_launch_the_launcher_says`). For a `launch.py` that only the
+guard refuses (no `taskkill`) the launcher still serves the receipt, so the guard says nothing
 (`test_the_guard_never_claims_an_unrun_receipt`).
 
 The launcher that cannot run the release of a correlation row marks the row for the engine. The
@@ -86,11 +94,24 @@ free their row; with `launch.py` unusable the row stays, and a returned agent's 
 outlive it by up to 24 hours. `praetor_hook.py` then asks the `helper_guard.py` beside it to leave
 `doomed-<sha256 of client, session and id joined by NUL bytes>.mark` in the correlation store,
 named by the payload's `session_id` and `tool_use_id` (abort) or `agent_id` (return): the digest
-in the row's own name. A payload without a usable session or id gets no marker, and a stderr line
-says so: no row is guessed. With no store there is no row to mark, and an installed plugin copy,
-which sits beside no guard, says it marked nothing
-(`test_a_launcher_that_cannot_release_a_row_marks_it_doomed`). The engine evicts doomed rows first
-and removes a marker with its row (see below).
+in the row's own name. The abort is marked at once; a return only when it is the agent's repeated
+one (`stop_hook_active` true), because the first refused return exits 2 and keeps the agent running
+with its row in use (`test_a_first_return_of_an_agent_marks_no_row`). A payload without a usable
+session or id gets no marker, and a stderr line says so: no row is guessed. A marker is left only
+for a row that exists, in any of its three states, and at most 128 stand at once (`DOOMED_LIMIT`,
+the engine's row cap): a row that is gone needs none, and a store of markers would only fill it
+(`test_a_marker_is_left_only_for_a_row_that_exists_and_never_past_the_cap`). With no store there is
+no row to mark, and an installed plugin copy, which sits beside no guard, says it marked nothing
+(`test_a_launcher_that_cannot_release_a_row_marks_it_doomed`,
+`test_a_marker_without_a_store_or_a_guard_is_said_not_written`). What the refusal leaves undone is
+said on a best-effort basis: a notice or marker that raises (a `.git` pointer file naming a path
+with a NUL) is one stderr line, and the answer the client reads is given all the same, never exit 1
+(`test_a_refusal_notice_that_fails_never_changes_the_answer`). The engine evicts doomed rows first
+and removes a marker with its row (see below). The marker's prefix, suffix, store folder, row kinds
+and bounds are literals in `helper_guard.py`, and `TestDoomedMarkerSpellingIsThePythonOne` holds
+each equal to the engine's, so a spelling the engine would not read fails a test instead of
+marking nothing; `TestLauncherReleasesNameTheRowsTheEngineFrees` does the same for the two rows
+the launcher marks and the payload members that name them.
 
 A refused tool event (`PostToolUse`, `AfterTool`) of a session also leaves the incomplete-record
 marker that makes the next stop judge every recent worktree instead of trusting that session's
@@ -585,8 +606,11 @@ removed by the next sweep (`TestCorrelationStoreEvictsDoomedRowsFirst`,
 Each sweep also removes an atomic-write temporary file older than the two-minute lock lease,
 which a writer killed mid-write leaves behind. Only rows count against the cap: temporary
 files and entries Praetor did not write do not, and the sweep leaves the latter alone. One
-sweep reads at most 1,024 directory entries (`correlationScanLimit`); a directory with more
-fails closed with that bound in the error rather than being read in part. To reset the store
+sweep reads at most 1,024 directory entries that are no doomed marker (`correlationScanLimit`),
+and up to 1,024 more for markers (`correlationMarkerLimit`): a directory with more fails closed
+with that bound in the error rather than being read in part, while markers whose rows are gone are
+Praetor's own and are swept, so they never refuse a launch before the sweep removes them
+(`TestCorrelationStoreTakesALaunchPastAMarkerFlood`). To reset the store
 by hand, delete the `praetor/agenthook-correlations` directory under the path
 `git rev-parse --git-common-dir` prints. Every bound agent then reports as unowned, and the
 next launch creates the directory again (`TestCorrelationStoreEvictsOldestAtCapacity`,
