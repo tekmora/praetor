@@ -69,6 +69,9 @@ func scanPythonCall(item discoveredInput, text string, starts []int, index int) 
 	return callEnd, &source, nil
 }
 
+// pythonOutputCallName names the output call whose identifier is text[start:end] and returns the
+// end of its name, or an empty name when the identifier is no output call: a method of another
+// object, or the definition of the say writer.
 func pythonOutputCallName(text string, start, end int) (string, int) {
 	name := text[start:end]
 	if pythonAttributeCall(text, start) {
@@ -76,6 +79,11 @@ func pythonOutputCallName(text string, start, end int) (string, int) {
 	}
 	switch name {
 	case "print", "agent_message":
+		return name, end
+	case "say", "say_text":
+		if pythonDefinition(text, start) {
+			return "", end
+		}
 		return name, end
 	case "stream":
 		if callEnd, ok := pythonAttributeChain(text, end, ".write"); ok {
@@ -116,7 +124,12 @@ func pythonAttributeChain(text string, start int, chain string) (int, bool) {
 	return index, true
 }
 
+// parsePythonOutput decodes the call named name that opens at open: its text, the end of the call,
+// its not-applicable classification if one stands beside it, or an error when the output is unverified.
 func parsePythonOutput(text string, open int, name string) (string, int, string, error) {
+	if name == "say" || name == "say_text" {
+		return parsePythonSay(text, open)
+	}
 	argument, tail, callEnd, err := pythonFirstArgument(text, open)
 	if err != nil {
 		return "", 0, "", err
@@ -138,6 +151,98 @@ func parsePythonOutput(text string, open int, name string) (string, int, string,
 		return "", 0, "", err
 	}
 	return "", 0, "", errors.New("computed output requires an adjacent caveman:not-applicable classification")
+}
+
+// parsePythonSay decodes a call of a hook script's stderr writer, say(head, detail, tail) or
+// say_text(text): the writer puts its arguments after one another on one stream, so the value is
+// the text of every argument in order, a literal as it reads and any other argument as {value}.
+// A call with no literal in it is computed output and needs the same adjacent classification a
+// computed print does.
+func parsePythonSay(text string, open int) (string, int, string, error) {
+	arguments, callEnd, err := pythonCallArguments(text, open)
+	if err != nil {
+		return "", 0, "", err
+	}
+	var value strings.Builder
+	static := false
+	for _, argument := range arguments {
+		part, literal, parseErr := parsePythonTemplate(argument)
+		if parseErr != nil {
+			return "", 0, "", parseErr
+		}
+		if literal {
+			value.WriteString(part)
+			static = true
+			continue
+		}
+		value.WriteString("{value}")
+	}
+	if classification := pythonNotApplicable(text, callEnd); classification != "" {
+		return strings.TrimSpace(strings.Join(arguments, ", ")), callEnd, classification, nil
+	}
+	if !static {
+		return "", 0, "", errors.New("computed output requires an adjacent caveman:not-applicable classification")
+	}
+	return value.String(), callEnd, "", nil
+}
+
+// pythonCallArguments splits the call that opens at open into its top-level arguments, and
+// returns the index after its closing parenthesis.
+func pythonCallArguments(text string, open int) ([]string, int, error) {
+	list := pythonArgumentList{start: open + 1}
+	for index := open + 1; index < len(text); index++ {
+		if pythonStringAt(text, index) {
+			end, err := skipPythonString(text, index)
+			if err != nil {
+				return nil, 0, err
+			}
+			index = end - 1
+			continue
+		}
+		if list.observe(text, index) {
+			return list.arguments, index + 1, nil
+		}
+	}
+	return nil, 0, errors.New("unterminated call")
+}
+
+// pythonArgumentList collects the top-level arguments of a call, one character at a time.
+type pythonArgumentList struct {
+	arguments []string
+	depth     int
+	start     int
+}
+
+// observe reads the character at index of the call's text and reports whether it closes the call.
+func (l *pythonArgumentList) observe(text string, index int) bool {
+	switch text[index] {
+	case '(', '[', '{':
+		l.depth++
+	case ']', '}':
+		if l.depth > 0 {
+			l.depth--
+		}
+	case ')':
+		if l.depth == 0 {
+			l.arguments = appendPythonArgument(l.arguments, text[l.start:index])
+			return true
+		}
+		l.depth--
+	case ',':
+		if l.depth == 0 {
+			l.arguments = appendPythonArgument(l.arguments, text[l.start:index])
+			l.start = index + 1
+		}
+	}
+	return false
+}
+
+// appendPythonArgument appends the argument to arguments, trimmed, unless it is empty.
+func appendPythonArgument(arguments []string, argument string) []string {
+	if argument = strings.TrimSpace(argument); argument != "" {
+		return append(arguments, argument)
+	}
+	return arguments
 }
 
 func pythonFirstArgument(text string, open int) (string, string, int, error) {
@@ -561,11 +666,27 @@ func scanPythonIdentifier(text string, start int) int {
 	return end
 }
 
+// pythonAttributeCall reports whether the identifier at start is an attribute, one a dot comes before.
 func pythonAttributeCall(text string, start int) bool {
-	for index := start - 1; index >= 0 && (text[index] == ' ' || text[index] == '\t'); index-- {
-		return text[index] == '.'
+	index := start - 1
+	for index >= 0 && (text[index] == ' ' || text[index] == '\t') {
+		index--
 	}
-	return false
+	return index >= 0 && text[index] == '.'
+}
+
+// pythonDefinition reports whether the identifier at start is the name a def statement defines.
+func pythonDefinition(text string, start int) bool {
+	index := start - 1
+	for index >= 0 && (text[index] == ' ' || text[index] == '\t') {
+		index--
+	}
+	return index >= 2 && text[index-2:index+1] == "def" && (index == 2 || !pythonIdentifierPart(text[index-3]))
+}
+
+// pythonIdentifierPart reports whether value may stand in an identifier after its first byte.
+func pythonIdentifierPart(value byte) bool {
+	return pythonIdentifierStart(value) || value >= '0' && value <= '9'
 }
 
 func pythonPrefix(value byte) bool {

@@ -91,8 +91,9 @@ standards, compliance and security gates. Local-only repositories perform no
 remote check requests.
 
 On stop, the evaluator checks linked worktrees. The Go hook and native Python
-adapter share the session helpers in `.config/lefthook/scripts/common.py` and
-write an ownership record on tool events (`PostToolUse`, `AfterTool`) into
+adapter share the session helpers in `.config/lefthook/scripts/checkpoint_session.py`.
+In the same directory, `common.py` bounds Git commands and `launch.py` starts each
+process through `subprocess`, so the operating system finds the program. Both adapters write an ownership record on tool events (`PostToolUse`, `AfterTool`) into
 `<git common dir>/praetor-checkpoint/sessions/<sha256(session_id)[:16]>.json`,
 recording worktrees whose resolved paths are named as whole paths or entered via
 `EnterWorktree`. On `Stop` and `AfterAgent`, both paths pass `PRAETOR_CHECKPOINT_SESSION`
@@ -103,7 +104,77 @@ beneath every linked checkout of the same repository. A dead, reused, or
 unreadable PID keeps the scratch worktree due with a named owner-PID reason,
 even outside the session record. Systems without `/proc` retain those worktrees.
 Session records are bounded and atomically replaced; raw session IDs are never
-stored. When the session environment variable is absent or no readable session
+stored. A tool event the hook guard refuses (a missing or unusable helper; see
+[Agent hooks](agent-hooks.md)) exits before `checkpoint.py` records the worktree the tool touched,
+so the record would miss it. The guard then leaves an empty marker,
+`<sha256(session_id)[:16]>.incomplete`, beside the record, written with the standard library alone
+(`test_helper_guard_marks_only_a_refused_tool_event_of_a_session`,
+`test_helper_guard_spells_the_marker_as_the_evaluator_reads_it`). The marker is written in two
+refusals, and in no other call:
+
+- the guard runs, refuses a missing or unusable helper and writes the marker (the cases above);
+- `helper_guard.py` is itself missing or broken: the adapter `.config/agent/hooks/checkpoint.py`
+  refuses the event and leaves the same marker with the standard library alone, read from the
+  payload it still holds on stdin (`test_a_missing_guard_still_leaves_the_marker_of_a_refused_tool_event`,
+  `test_the_adapter_leaves_the_marker_the_guard_leaves`);
+- no marker: a call with no session id (nothing names a record), a session id that has no UTF-8
+  form, an event that is no recording event, and a checkout where no Git directory can be found
+  or written; a marker that could not be written is said on stderr.
+
+While the marker stands, the stop reads no owned set from that session: it judges every recent
+linked worktree, as it does without a record, and names `worktree ownership unknown: judged by
+recent activity` on each finding. The marker is dropped only by a stop that returned not due after
+judging every worktree and finding none unfinished: a stop that is due (for a worktree, or for a
+public change of the current checkout), one that failed, and one whose final stability check
+rejected the observation keep it. The stop reads the marker's modification time first; the guard
+touches the marker on every refusal, and the stop claims it by an atomic rename before it clears
+it, so a refusal that arrived while the stop was judging keeps the marker
+(`test_the_marker_is_dropped_only_by_a_stop_that_returns_not_due`,
+`test_a_refused_tool_event_keeps_the_next_stop_conservative`). The stop holds a lock for the whole
+claim: it creates the lock file exclusively before the rename and removes it once the claim is
+unlinked or the marker is back, so a stop that finds the lock held leaves the marker for the next
+and two stops of one session never claim at once (`test_overlapping_stops_never_lose_a_newer_refusal`).
+The claim is named for that one call (the marker's name, `.clear`, the process and a nonce). The lock,
+the claims and a generation counter stand in a `claims` folder below the sessions folder, so the
+session records never count against the 65536 entries read to find a claim, and a folder that
+cannot be read whole is named as the cause on the finding
+(`test_session_records_never_count_against_the_claim_scan`,
+`test_the_reason_of_a_stop_names_why_the_claims_could_not_be_read`). Readers treat the marker, any
+claim and the lock alike, as unresolved ownership, and read the generation around those three reads:
+the stop makes it odd before it renames the marker and even again, one step further, after the marker is
+back, so a reader whose reads overlapped any part of a claim sees it differ or odd and trusts nothing
+(`test_a_reader_never_trusts_a_record_while_a_stop_has_the_marker_away`,
+`test_a_reader_racing_stops_that_claim_and_restore_never_trusts_the_record`). A stop interrupted
+after the rename, or one that could not put a touched marker back, leaves a claim, a lock or an odd
+generation: the stop that follows judges every recent worktree, and it puts the marker back before it
+reads the record, removing a lock whose owner process is gone (where a process can be asked) or that is
+older than the longest stop, 90 seconds, so a clean stop with no newer refusal clears it as usual
+(`test_a_claimed_marker_stays_visible_until_a_stop_settles_it`,
+`test_a_lock_of_a_stop_that_is_gone_is_recovered_by_the_next_stop`). A claim goes back as the marker with
+a hard link, never over a marker that a newer refusal made meanwhile: that marker stays and the claim goes,
+and a link that fails for any other reason leaves the claim, which the next recovery puts back
+(`test_a_restore_never_puts_an_older_marker_over_a_newer_refusal`,
+`test_a_recovery_never_puts_a_claim_over_a_newer_marker`). A lock dated in the future is as stale as
+an old one on every platform (`test_a_lock_dated_in_the_future_is_stale_on_every_platform`), so the clock is
+read after the lock: a live stop's lock made in between is never dated in the future
+(`test_the_age_of_a_lock_is_judged_by_a_clock_read_after_the_lock_was`); a lock token
+nobody can read (undecodable bytes, no number, a number no process has) is judged by its age alone, and the
+stop that meets it finishes with its verdict (`test_a_lock_token_nobody_can_read_is_judged_by_its_age`,
+`test_a_stop_that_meets_a_lock_nobody_can_read_still_gives_its_verdict`). A process id is the id of one
+process namespace, so a stop of another namespace that shares the Git directory (a container) reads as gone
+while it lives: where stops run in more than one namespace, the 90 seconds are the bound that holds. A
+generation file that holds no number (empty, a letter, more than 20 digits) is written again with a fresh
+even number by the recovery once no live stop holds the lock, so it cannot leave the marker unresolved for
+good (`test_a_generation_file_that_holds_no_number_is_written_again`). The claim folder is shared by every
+session, so the stop that unlinks a claim, and the recovery of every stop, remove what nothing reads any
+more: the temporary file of a generation write that was killed (once it is 90 seconds old), and the
+generation file of a marker that does not stand (once nobody touched it for a day), at most 256 entries
+at a time
+(`test_a_thousand_claim_cycles_leave_the_claim_folder_bounded`,
+`test_what_nothing_reads_any_more_leaves_the_claim_folder_by_age`). A generation file is not removed with
+the claim itself: a reader that read it absent before a claim and absent again after it could not tell
+that a claim ran between its reads, and a file that is written again after a removal starts at a number
+no earlier file held. When the session environment variable is absent or no readable session
 record exists (such as during manual stop runs or for clients without a session
 id), the evaluator falls back to judging linked worktrees with Git admin-file
 activity in the last 24 hours, and reports `worktree ownership unknown: judged by

@@ -49,9 +49,11 @@ func TestAuditCheckpointBundle_Negative_PriorScriptWarns(t *testing.T) {
 	prior := firstPriorCheckpointText(t, checkpointScript)
 	for style, text := range map[string]string{"lf": prior, "crlf": crlfText(prior)} {
 		root := checkpointAuditRepo(t, map[string]string{
-			checkpointScript:   text,
-			checkpointCommon:   shippedCheckpointText(t, checkpointCommon),
-			checkpointLauncher: shippedCheckpointText(t, checkpointLauncher),
+			checkpointScript:      text,
+			checkpointCommon:      shippedCheckpointText(t, checkpointCommon),
+			checkpointLauncher:    shippedCheckpointText(t, checkpointLauncher),
+			checkpointLaunch:      shippedCheckpointText(t, checkpointLaunch),
+			checkpointSessionFile: shippedCheckpointText(t, checkpointSessionFile),
 		})
 		lines := auditCheckpointLines(t, root)
 		if len(lines) != 1 {
@@ -72,9 +74,11 @@ func TestAuditCheckpointBundle_Positive_QuietCases(t *testing.T) {
 	prior := firstPriorCheckpointText(t, checkpointScript)
 	cases := map[string]map[string]string{
 		"current": {
-			checkpointScript:   shippedCheckpointText(t, checkpointScript),
-			checkpointCommon:   shippedCheckpointText(t, checkpointCommon),
-			checkpointLauncher: shippedCheckpointText(t, checkpointLauncher),
+			checkpointScript:      shippedCheckpointText(t, checkpointScript),
+			checkpointCommon:      shippedCheckpointText(t, checkpointCommon),
+			checkpointLauncher:    shippedCheckpointText(t, checkpointLauncher),
+			checkpointLaunch:      shippedCheckpointText(t, checkpointLaunch),
+			checkpointSessionFile: shippedCheckpointText(t, checkpointSessionFile),
 		},
 		"edited":  {checkpointScript: prior + "# local edit\n"},
 		"missing": {},
@@ -98,8 +102,11 @@ func TestAuditCheckpointBundle_Positive_QuietCases(t *testing.T) {
 func TestAuditCheckpointBundle_AfterAdoptFromSelectedSource(t *testing.T) {
 	source := newAdoptLockSource(t)
 	for _, rel := range checkpointBundle {
-		text := firstPriorCheckpointText(t, rel)
-		if rel == checkpointLauncher {
+		text := shippedCheckpointText(t, rel)
+		switch rel {
+		case checkpointCommon, checkpointScript:
+			text = firstPriorCheckpointText(t, rel)
+		case checkpointLauncher:
 			text = mustRead(t, filepath.Join(checkpointFixtureDir(rel), "proven-339.python.sh"))
 		}
 		if text == "" {
@@ -113,7 +120,7 @@ func TestAuditCheckpointBundle_AfterAdoptFromSelectedSource(t *testing.T) {
 	if err != nil || len(lines) != 0 {
 		t.Fatalf("freshly adopted source bundle warned: %q / %v", lines, err)
 	}
-	if lines := auditCheckpointLines(t, repo); len(lines) != len(checkpointBundle) {
+	if lines := auditCheckpointLines(t, repo); len(lines) != len(checkpointBundle)-len(checkpointHelpers) {
 		t.Fatalf("running-release comparison lost stale warnings: %q", lines)
 	}
 	if err := os.Remove(filepath.Join(source, filepath.FromSlash(checkpointCommon))); err != nil {
@@ -143,9 +150,11 @@ func TestCurrentCheckpointDigests_Boundary_MatchShippedBundle(t *testing.T) {
 
 func TestAuditCheckpointBundle_SourceRemedy(t *testing.T) {
 	source := checkpointAuditRepo(t, map[string]string{
-		checkpointScript:   shippedCheckpointText(t, checkpointScript),
-		checkpointCommon:   shippedCheckpointText(t, checkpointCommon),
-		checkpointLauncher: shippedCheckpointText(t, checkpointLauncher),
+		checkpointScript:      shippedCheckpointText(t, checkpointScript),
+		checkpointCommon:      shippedCheckpointText(t, checkpointCommon),
+		checkpointLauncher:    shippedCheckpointText(t, checkpointLauncher),
+		checkpointLaunch:      shippedCheckpointText(t, checkpointLaunch),
+		checkpointSessionFile: shippedCheckpointText(t, checkpointSessionFile),
 	})
 	edited := shippedCheckpointText(t, checkpointCommon) + "# local edit\n"
 	commonLF, _ := util.NormalizeLineEndings(shippedCheckpointText(t, checkpointCommon))
@@ -165,6 +174,9 @@ func TestAuditCheckpointBundle_SourceRemedy(t *testing.T) {
 			texts := map[string]string{checkpointScript: firstPriorCheckpointText(t, checkpointScript)}
 			if tc.common != "" {
 				texts[checkpointCommon] = tc.common
+				for _, rel := range checkpointHelpers {
+					texts[rel] = shippedCheckpointText(t, rel)
+				}
 			}
 			lines, err := AuditCheckpointBundleWithSource(t.Context(), checkpointAuditRepo(t, texts), tc.root)
 			if err != nil || len(lines) != 1 {

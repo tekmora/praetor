@@ -89,6 +89,29 @@ func TestWindowsNewlinePythonTranslatesTextStreamsOnly(t *testing.T) {
 	}
 }
 
+// TestWindowsNewlinePythonImportsFromTheScriptFolder runs a script that imports the module
+// beside it, directly and through the launcher: both find it, as the interpreter's own script
+// start does. Without the script's folder on sys.path the launched run fails with
+// ModuleNotFoundError while the direct one succeeds, so the comparison would prove nothing.
+func TestWindowsNewlinePythonImportsFromTheScriptFolder(t *testing.T) {
+	interpreter := PythonInterpreter(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "sibling.py"), []byte("WORD = b\"found\\n\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(dir, "probe.py")
+	source := "import sys\nimport sibling\nif __name__ == \"__main__\":\n    sys.stdout.buffer.write(sibling.WORD)\n"
+	if err := os.WriteFile(script, []byte(source), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, path := range map[string]string{"direct": script, "launched": WindowsNewlinePython(t, script)} {
+		stdout, _ := runPython(t, interpreter, path)
+		if string(stdout) != "found\n" {
+			t.Errorf("%s: stdout %q, want the sibling module's word", name, stdout)
+		}
+	}
+}
+
 func TestWindowsNewlinePythonFailsForAMissingScript(t *testing.T) {
 	interpreter := PythonInterpreter(t)
 	launcher := WindowsNewlinePython(t, filepath.Join(t.TempDir(), "absent.py"))

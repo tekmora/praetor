@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -127,6 +128,311 @@ func TestCorrelationStoreEvictsOldestAtCapacity(t *testing.T) {
 		if _, err := os.Lstat(correlationPath(t, dir, "pending", kept)); err != nil {
 			t.Fatalf("%s was evicted instead of the oldest row: %v", kept, err)
 		}
+	}
+}
+
+// fillBoundRows reserves and binds count agents, aged so that index 0 is the oldest of them and
+// all are older than any reservation fillReservations writes.
+func fillBoundRows(t *testing.T, store correlationStore, count int) {
+	t.Helper()
+	resolution := config.Resolution{Register: config.TextRegisterInternal, Source: "surfaces.agent"}
+	for index := 0; index < count; index++ {
+		tool, agent := fmt.Sprintf("bound-tool-%03d", index), fmt.Sprintf("bound-%03d", index)
+		if err := store.reserve(t.Context(), "claude", "session", tool, resolution, ""); err != nil {
+			t.Fatalf("reserve %d: %v", index, err)
+		}
+		if _, err := store.promote(t.Context(), "claude", "session", tool, agent); err != nil {
+			t.Fatalf("promote %d: %v", index, err)
+		}
+		stamp := time.Now().Add(-time.Hour + time.Duration(index)*time.Second)
+		if err := os.Chtimes(correlationPath(t, store.dir, "active", agent), stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// fillReservations writes count reservations that never got a receipt or an abort, index 0 the
+// oldest, every one newer than every bound row of fillBoundRows and older than the grace of a
+// launch in flight (correlationReservationGrace), yet inside the pending lifetime the sweep
+// keeps. The rows are written past reserve, which would evict: a store over the cap is what a
+// crash between launches leaves.
+func fillReservations(t *testing.T, store correlationStore, count int) {
+	t.Helper()
+	resolution := config.Resolution{Register: config.TextRegisterInternal, Source: "surfaces.agent"}
+	for index := 0; index < count; index++ {
+		tool := fmt.Sprintf("aborted-tool-%03d", index)
+		name, err := correlationName("pending", "claude", "session", tool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.write(name, correlationEntry{Resolution: resolution, CreatedAt: time.Now().UTC().Unix()}); err != nil {
+			t.Fatalf("write reservation %d: %v", index, err)
+		}
+		stamp := time.Now().Add(-correlationReservationGrace - time.Minute + time.Duration(index)*time.Second)
+		if err := os.Chtimes(filepath.Join(store.dir, name), stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestCorrelationStoreEvictsReservationsBeforeBindings: at the cap a launch evicts rows that have
+// no launch receipt and are older than a launch in flight (a reservation whose receipt or abort
+// never ran, because the launcher failed between them) before any bound agent, oldest first
+// inside each class, so one failed launch never makes an unrelated live agent's return unowned.
+// A bound row goes only when no stale reservation is left, which an over-full store reaches last.
+func TestCorrelationStoreEvictsReservationsBeforeBindings(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		bound, reserved            int
+		goneBound, goneReservation []int
+	}{
+		{"an unaborted reservation, newest row of the store, goes first", MaxCorrelationEntries - 1, 1, nil, []int{0}},
+		{"the oldest reservation goes, not the newer one", MaxCorrelationEntries - 2, 2, nil, []int{0}},
+		{"without a reservation the oldest binding goes", MaxCorrelationEntries, 0, []int{0}, nil},
+		{"an over-full store loses reservations, then the oldest binding", MaxCorrelationEntries, 2, []int{0}, []int{0, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			store, err := newCorrelationStore(t.Context(), "", dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fillBoundRows(t, store, tc.bound)
+			fillReservations(t, store, tc.reserved)
+			resolution := config.Resolution{Register: config.TextRegisterInternal, Source: "surfaces.agent"}
+			if err := store.reserve(t.Context(), "claude", "session", "overflow", resolution, ""); err != nil {
+				t.Fatalf("reservation at capacity refused: %v", err)
+			}
+			requireStoreRows(t, dir, tc.bound+tc.reserved-len(tc.goneBound)-len(tc.goneReservation)+1)
+			for index := 0; index < tc.bound; index++ {
+				requireRow(t, correlationPath(t, dir, "active", fmt.Sprintf("bound-%03d", index)), !slices.Contains(tc.goneBound, index),
+					fmt.Sprintf("bound row %d", index))
+			}
+			for index := 0; index < tc.reserved; index++ {
+				requireRow(t, correlationPath(t, dir, "pending", fmt.Sprintf("aborted-tool-%03d", index)),
+					!slices.Contains(tc.goneReservation, index), fmt.Sprintf("reservation %d", index))
+			}
+			requireRow(t, correlationPath(t, dir, "pending", "overflow"), true, "the new reservation")
+		})
+	}
+}
+
+// TestCorrelationStoreRanksAReservationByTheGrace: a reservation written within the grace of a
+// launch in flight ranks by age with the bound rows, so an older binding goes first and the
+// launch keeps its row; one past the grace is a stale reservation and goes before any binding.
+func TestCorrelationStoreRanksAReservationByTheGrace(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		age             time.Duration
+		goneBound, gone bool
+	}{
+		{"just inside the grace, the oldest binding goes", correlationReservationGrace - 10*time.Second, true, false},
+		{"just past the grace, the reservation goes", correlationReservationGrace + 10*time.Second, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			store, err := newCorrelationStore(t.Context(), "", dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fillBoundRows(t, store, MaxCorrelationEntries-1)
+			name, err := correlationName("pending", "claude", "session", "in-flight")
+			if err != nil {
+				t.Fatal(err)
+			}
+			resolution := config.Resolution{Register: config.TextRegisterInternal, Source: "surfaces.agent"}
+			if err := store.write(name, correlationEntry{Resolution: resolution, CreatedAt: time.Now().UTC().Unix()}); err != nil {
+				t.Fatal(err)
+			}
+			stamp := time.Now().Add(-tc.age)
+			if err := os.Chtimes(filepath.Join(dir, name), stamp, stamp); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.reserve(t.Context(), "claude", "session", "overflow", resolution, ""); err != nil {
+				t.Fatalf("reservation at capacity refused: %v", err)
+			}
+			requireRow(t, correlationPath(t, dir, "active", "bound-000"), !tc.goneBound, "the oldest binding")
+			requireRow(t, correlationPath(t, dir, "active", "bound-001"), true, "the next binding")
+			requireRow(t, filepath.Join(dir, name), !tc.gone, "the reservation")
+			requireRow(t, correlationPath(t, dir, "pending", "overflow"), true, "the new reservation")
+		})
+	}
+}
+
+// doomedMarkerPath is the path of the marker a refused hook call leaves for the row of kind named by
+// identifier: doomed-<digest of the row's name>.mark, written by praetor_hook.py and
+// helper_guard.py with the standard library alone.
+func doomedMarkerPath(t *testing.T, dir, kind, identifier string) string {
+	t.Helper()
+	row := filepath.Base(correlationPath(t, dir, kind, identifier))
+	digest, ok := correlationRowDigest(row)
+	if !ok {
+		t.Fatalf("%s is no row name", row)
+	}
+	return filepath.Join(dir, correlationDoomedPrefix+digest+correlationDoomedSuffix)
+}
+
+// markDoomed leaves the doomed marker of the row, as the hook scripts do when they cannot run
+// the release of the row.
+func markDoomed(t *testing.T, dir, kind, identifier string) string {
+	t.Helper()
+	path := doomedMarkerPath(t, dir, kind, identifier)
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// TestCorrelationRowNamesAreTheOnesTheHookScriptsSpell pins the digest of a row name to the one
+// the hook scripts compute for a doomed marker (test_checkpoint.py repeats these literals):
+// sha256 of client, session and identifier joined by NUL bytes, in lower-case hex.
+func TestCorrelationRowNamesAreTheOnesTheHookScriptsSpell(t *testing.T) {
+	for _, tc := range []struct{ kind, identifier, digest string }{
+		{"active", "agent-a", "f880cb46a3452bc8e53ba6798c83a7938d9b0adfe78369f68a0ea5782ae234cb"},
+		{"pending", "tool-a", "dbdcc53ee2fd5059d38d951b718177b71fdcbb6955ef4c008477f75d15f61ed8"},
+	} {
+		got, err := correlationName(tc.kind, "claude", "session-a", tc.identifier)
+		if err != nil || got != tc.kind+"-"+tc.digest+".json" {
+			t.Errorf("%s row = %q, %v; want digest %s", tc.kind, got, err, tc.digest)
+		}
+		if digest, ok := correlationRowDigest(got); !ok || digest != tc.digest {
+			t.Errorf("%s: digest %q (%v), want %s", got, digest, ok, tc.digest)
+		}
+		marker := correlationDoomedPrefix + tc.digest + correlationDoomedSuffix
+		if digest, ok := doomedMarkerDigest(marker); !ok || digest != tc.digest {
+			t.Errorf("%s: digest %q (%v), want %s", marker, digest, ok, tc.digest)
+		}
+	}
+	for _, name := range []string{"active-xyz.json", "other-" + strings.Repeat("a", 64) + ".json",
+		"active-" + strings.Repeat("A", 64) + ".json", "active-" + strings.Repeat("a", 64)} {
+		if _, ok := correlationRowDigest(name); ok {
+			t.Errorf("%q is no row name", name)
+		}
+	}
+}
+
+// TestCorrelationStoreEvictsDoomedRowsFirst: a row whose release a refused hook call could not run
+// (the doomed marker) goes before every other row at the cap: before an older live binding when
+// the launcher failed at the agent's return (the completed agent's binding is bound, so the
+// reservation class cannot name it), and before an older launch still in flight when an abort
+// was refused (the newer reservation of the failed launch). The marker leaves with its row.
+func TestCorrelationStoreEvictsDoomedRowsFirst(t *testing.T) {
+	t.Run("a completed agent's binding goes before the oldest live binding", evictsDoomedBindingFirst)
+	t.Run("a refused abort's reservation goes before an older launch in flight", evictsRefusedAbortFirst)
+	t.Run("a doomed row goes before a stale reservation", evictsDoomedBeforeStale)
+}
+
+// doomedStore is a store holding bound bound-rows (aged an hour, index 0 the oldest) and its directory.
+func doomedStore(t *testing.T, bound int) (correlationStore, string) {
+	t.Helper()
+	dir := t.TempDir()
+	store, err := newCorrelationStore(t.Context(), "", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fillBoundRows(t, store, bound)
+	return store, dir
+}
+
+// reserveAged writes the reservation of tool, aged by age, past reserve (which would evict).
+func reserveAged(t *testing.T, store correlationStore, tool string, age time.Duration) {
+	t.Helper()
+	resolution := config.Resolution{Register: config.TextRegisterInternal, Source: "surfaces.agent"}
+	name, err := correlationName("pending", "claude", "session", tool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.write(name, correlationEntry{Resolution: resolution, CreatedAt: time.Now().UTC().Unix()}); err != nil {
+		t.Fatal(err)
+	}
+	stamp := time.Now().Add(-age)
+	if err := os.Chtimes(filepath.Join(store.dir, name), stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// reserveOverflow makes one reservation at the cap, which evicts one row.
+func reserveOverflow(t *testing.T, store correlationStore) {
+	t.Helper()
+	resolution := config.Resolution{Register: config.TextRegisterInternal, Source: "surfaces.agent"}
+	if err := store.reserve(t.Context(), "claude", "session", "overflow", resolution, ""); err != nil {
+		t.Fatalf("reservation at capacity refused: %v", err)
+	}
+}
+
+func evictsDoomedBindingFirst(t *testing.T) {
+	store, dir := doomedStore(t, MaxCorrelationEntries)
+	marker := markDoomed(t, dir, "active", "bound-077")
+	reserveOverflow(t, store)
+	requireStoreRows(t, dir, MaxCorrelationEntries)
+	requireRow(t, correlationPath(t, dir, "active", "bound-077"), false, "the doomed binding")
+	requireRow(t, correlationPath(t, dir, "active", "bound-000"), true, "the oldest live binding")
+	requireRow(t, marker, false, "the marker of the evicted row")
+}
+
+func evictsRefusedAbortFirst(t *testing.T) {
+	store, dir := doomedStore(t, MaxCorrelationEntries-2)
+	reserveAged(t, store, "in-flight", 20*time.Second)
+	reserveAged(t, store, "failed-launch", 5*time.Second)
+	marker := markDoomed(t, dir, "pending", "failed-launch")
+	reserveOverflow(t, store)
+	requireRow(t, correlationPath(t, dir, "pending", "failed-launch"), false, "the reservation of the failed launch")
+	requireRow(t, correlationPath(t, dir, "pending", "in-flight"), true, "the older launch in flight")
+	requireRow(t, correlationPath(t, dir, "active", "bound-000"), true, "the oldest live binding")
+	requireRow(t, marker, false, "the marker of the evicted row")
+}
+
+func evictsDoomedBeforeStale(t *testing.T) {
+	store, dir := doomedStore(t, MaxCorrelationEntries-1)
+	reserveAged(t, store, "stale", correlationReservationGrace+time.Minute)
+	markDoomed(t, dir, "active", "bound-050")
+	reserveOverflow(t, store)
+	requireRow(t, correlationPath(t, dir, "active", "bound-050"), false, "the doomed binding")
+	requireRow(t, correlationPath(t, dir, "pending", "stale"), true, "the stale reservation, the next to go")
+}
+
+// TestCorrelationStoreSweepsDoomedMarkers: a marker lives while its row does. One whose row is
+// gone (released, evicted, expired) is removed by the next sweep, so a marker never outlives
+// its row to doom a later row of the same name; one that outlived the longest a row lives goes
+// too; a marker whose row lives is kept, and so is a file that only looks like one.
+func TestCorrelationStoreSweepsDoomedMarkers(t *testing.T) {
+	dir := t.TempDir()
+	store, err := newCorrelationStore(t.Context(), "", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fillBoundRows(t, store, 3)
+	kept := markDoomed(t, dir, "active", "bound-001")
+	orphan := markDoomed(t, dir, "active", "never-bound")
+	expired := markDoomed(t, dir, "active", "bound-002")
+	old := time.Now().Add(-correlationActiveTTL - time.Minute)
+	if err := os.Chtimes(expired, old, old); err != nil {
+		t.Fatal(err)
+	}
+	lookalike := filepath.Join(dir, correlationDoomedPrefix+"not-a-digest"+correlationDoomedSuffix)
+	if err := os.WriteFile(lookalike, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resolution := config.Resolution{Register: config.TextRegisterInternal, Source: "surfaces.agent"}
+	if err := store.reserve(t.Context(), "claude", "session", "tool", resolution, ""); err != nil {
+		t.Fatal(err)
+	}
+	requireRow(t, kept, true, "the marker of a live row")
+	requireRow(t, orphan, false, "the marker of a row that is gone")
+	requireRow(t, expired, false, "a marker older than the longest row")
+	requireRow(t, lookalike, true, "a file that is no marker")
+	requireRow(t, correlationPath(t, dir, "active", "bound-001"), true, "the doomed row, below the cap")
+}
+
+// requireRow fails unless the row at path exists exactly when want says so.
+func requireRow(t *testing.T, path string, want bool, label string) {
+	t.Helper()
+	_, err := os.Lstat(path)
+	if want && err != nil {
+		t.Fatalf("%s was evicted: %v", label, err)
+	}
+	if !want && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("%s survived eviction: %v", label, err)
 	}
 }
 

@@ -112,3 +112,48 @@ func TestReconcileCheckpointBundle_Boundary_VendoredPriorScriptKept(t *testing.T
 		t.Error("a vendored checkpoint.py was refreshed")
 	}
 }
+
+// TestCheckpointSplitUpgrade exercises a real pre-split bundle, with and without a local edit.
+func TestCheckpointSplitUpgrade(t *testing.T) {
+	for _, edit := range []string{"", "# local edit\n"} {
+		session := checkpointSession(t, shippedCheckpointLockSource(t))
+		old := mustRead(t, filepath.Join(checkpointFixtureDir(checkpointCommon), "ref-name-git.common.py.txt")) + edit
+		placeBundleFiles(t, session, map[string]string{
+			checkpointCommon: old, checkpointScript: shippedCheckpointText(t, checkpointScript),
+			checkpointLauncher: shippedCheckpointText(t, checkpointLauncher),
+		})
+		ready, err := reconcileCheckpointBundle(t.Context(), session, false)
+		if edit != "" {
+			assertKeptSplitBundle(t, session, old, ready, err)
+			continue
+		}
+		if err != nil || !ready {
+			t.Fatalf("plain upgrade: ready=%v err=%v", ready, err)
+		}
+		for _, rel := range checkpointBundle {
+			if got := mustRead(t, filepath.Join(session.repoPath, filepath.FromSlash(rel))); got != shippedCheckpointText(t, rel) {
+				t.Errorf("upgrade left %s missing or stale", rel)
+			}
+		}
+		if lines := auditCheckpointLines(t, session.repoPath); len(lines) != 0 {
+			t.Errorf("upgraded bundle: %q", lines)
+		}
+	}
+}
+
+// assertKeptSplitBundle verifies that adoption and audit both explain an incomplete upgrade.
+func assertKeptSplitBundle(t *testing.T, session *adoptSession, old string, ready bool, err error) {
+	t.Helper()
+	if ready || err == nil || !strings.Contains(err.Error(), checkpointCommon) {
+		t.Fatalf("edited helper: ready=%v err=%v", ready, err)
+	}
+	if got := mustRead(t, filepath.Join(session.repoPath, filepath.FromSlash(checkpointCommon))); got != old {
+		t.Fatal("edited common.py changed")
+	}
+	warnings := strings.Join(auditCheckpointLines(t, session.repoPath), "\n")
+	for _, rel := range checkpointHelpers {
+		if !strings.Contains(err.Error(), rel+" is missing") || !strings.Contains(warnings, rel+" is missing") {
+			t.Errorf("missing %s unnamed: adoption=%v audit=%s", rel, err, warnings)
+		}
+	}
+}

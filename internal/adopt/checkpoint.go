@@ -14,8 +14,10 @@ import (
 )
 
 const (
-	checkpointScript = ".config/lefthook/scripts/checkpoint.py"
-	checkpointCommon = ".config/lefthook/scripts/common.py"
+	checkpointScript      = ".config/lefthook/scripts/checkpoint.py"
+	checkpointCommon      = ".config/lefthook/scripts/common.py"
+	checkpointLaunch      = ".config/lefthook/scripts/launch.py"
+	checkpointSessionFile = ".config/lefthook/scripts/checkpoint_session.py"
 	// checkpointLauncher starts the interpreter of the checkpoint jobs. It is the canonical
 	// policy's launcher: it tries a fixed list of candidates and runs the first that answers a
 	// version probe as Python 3 (#339). The generated lefthook.yml calls it by this path
@@ -24,9 +26,10 @@ const (
 	checkpointPolicy   = ".config/agent/checkpoint.json"
 )
 
-// checkpointBundle lists the files adoption copies from the verified source root, in the
-// order it installs them.
-var checkpointBundle = []string{checkpointScript, checkpointCommon, checkpointLauncher}
+// Install dependencies before the files that import them. An interrupted upgrade leaves
+// the previous evaluator usable until its new helpers are in place.
+var checkpointHelpers = []string{checkpointLaunch, checkpointSessionFile}
+var checkpointBundle = slices.Concat(checkpointHelpers, []string{checkpointCommon, checkpointScript, checkpointLauncher})
 
 var checkpointBranchPrefixes = []string{"checkpoint/", "audit/", "fix/", "feat/", "chore/", "docs/", "refactor/", "test/", "ci/"}
 
@@ -62,8 +65,10 @@ var priorCheckpointDigests = map[string]map[string]string{
 		"d3b85026905c9006b1ddd063550d673db0fd0e46639a499943f8934b79b89192": "checkpoint evaluator passes ruff PLR rules",
 		"80a0a2da3dc2222e12b5c70ab7bc442fae586f1d06d5bdcb0516df3c20a144ca": "stop checkpoint counts session-owned worktrees and ignores gate scratch",
 		"4d59e27c706b22d727038f98761485607de76e096822027b37506ccd9fe6074e": "checkpoint remote and base names judged by git check-ref-format",
+		"88d5d3eb9f134511ecef5b86400eb11a532f553bdfea564289e2d9b5b5161576": "a refused tool event leaves the session record marked incomplete, the stop judges every recent worktree and drops the marker only when it returns not due, under a lock and a generation counter that no reader reads around, its claims in a folder of their own, and a claim or lock an interrupted stop left stands for the marker",
 	},
 	checkpointCommon: {
+		"d52e3bd6ef25b5dd8753cbf163ecf8053bbaa30a8559165b8531baf791485054": "shared hook process launcher and session helpers",
 		"850d83674f95e0b6ddcb66ed4acfa0b390734ded4969e5cb382b2193c9237092": "checkpoint name checks retain bounded Git diagnostics",
 		"c1c74e9d3ecfc87e3afb9b6db19500a961c8e8235a1d38540a4a54b04f1cd278": "checkpoint timeouts name bounded command and limit (#1983)",
 		"a8d89c11f41cb3a5ca6497e84ec5dd66e38cb83c9916b56f0985f9fd8a9d854f": "missing hook tools name their restore command",
@@ -85,6 +90,12 @@ var priorCheckpointDigests = map[string]map[string]string{
 		"b42948bf8e9281d0e93f69aa3590e974929c9bc3dcfa73c83996f65423b59606": "process signal bound above 1",
 		"dfe0975c01017ee575fdd57ecd28cb8963e253e4ccc698f83e63f3b1b3375a07": "snapshots of killed hooks swept after three hours",
 	},
+	checkpointLaunch: {
+		"67b29f0d5e67a027dfb0b8f16f4c7a734527fa18164c903f8f6677d9478875bd": "shared hook process launcher and session helpers",
+	},
+	checkpointSessionFile: {
+		"73eda2692b4aabf92f2f83b35cabbb7c71e9da63f1c756df27e5a32e373e0fdc": "shared hook process launcher and session helpers",
+	},
 	checkpointLauncher: {
 		"8b6266ea16912a362c2e26d9a936887ca955ecf68f69744c935f2259d1a2c8dc": "proven interpreter candidates (#339)",
 		"28f19d46625ce26a3eeafd16d88abbc7fda68f46c677bcb6566cf8dc6c70f8fd": "drop Git repository selection before starting interpreter",
@@ -98,8 +109,8 @@ var priorCheckpointDigests = map[string]map[string]string{
 // earlier Praetor text of it is refreshed (installCheckpointSources). With vendored set, the
 // repository's lefthook.yml extends the canonical policy, whose scripts are vendored from one
 // reviewed Praetor commit with it: existing scripts stay as they are, never refreshed, so
-// policy and scripts never mix versions (BUG-858), and only missing ones are installed, the
-// evaluator not beside an older helper (vendoredHelperFits).
+// policy and scripts never mix versions (BUG-858), and only missing ones are installed, none
+// beside an older helper it imports (vendoredHelperFits).
 func reconcileCheckpointBundle(ctx context.Context, s *adoptSession, vendored bool) (bool, error) {
 	if s.opts.LockSourceRoot == "" {
 		return false, errors.New("no explicit verified checkpoint source root")
@@ -131,8 +142,8 @@ func reconcileCheckpointBundle(ctx context.Context, s *adoptSession, vendored bo
 // installCheckpointSources installs every evaluator file. Without vendored the bundle is one
 // unit: a file adoption keeps (keptCheckpointSource) is found before any file is written,
 // reported, and leaves the lifecycle unavailable, so no file of the bundle is installed or
-// refreshed beside one that stays. With vendored set, each file goes on its own unless the
-// kept helper is too old for the evaluator (vendoredHelperFits).
+// refreshed beside one that stays. With vendored set, each file goes on its own unless a
+// kept helper is too old for the file that imports it (vendoredHelperFits).
 func installCheckpointSources(ctx context.Context, s *adoptSession, sources []checkpointSource, vendored bool) error {
 	if !vendored {
 		kept, err := keptCheckpointSource(ctx, s, sources)
@@ -140,7 +151,7 @@ func installCheckpointSources(ctx context.Context, s *adoptSession, sources []ch
 			return err
 		}
 		if kept >= 0 {
-			return installCheckpointSource(ctx, s, sources[kept], false)
+			return reportKeptCheckpoint(ctx, s, sources, kept)
 		}
 	} else if err := vendoredHelperFits(ctx, s, sources); err != nil {
 		return err
@@ -153,21 +164,68 @@ func installCheckpointSources(ctx context.Context, s *adoptSession, sources []ch
 	return nil
 }
 
-// vendoredHelperFits refuses to install checkpoint.py beside an older vendored common.py. The
-// evaluator calls functions of its helper, so it would fail at its first run, and another
-// adoption would keep the older helper again: the owner brings both from one Praetor commit. An
-// older evaluator beside a new helper runs, since the helper keeps what it already offered.
+// reportKeptCheckpoint names missing dependencies when a local edit prevents an upgrade.
+func reportKeptCheckpoint(ctx context.Context, s *adoptSession, sources []checkpointSource, kept int) error {
+	refusal := installCheckpointSource(ctx, s, sources[kept], false)
+	for _, rel := range checkpointHelpers {
+		state, err := bundleFileStateOf(ctx, s, sources, rel)
+		if err != nil {
+			return errors.Join(refusal, err)
+		}
+		if state == bundleFileMissing {
+			refusal = errors.Join(refusal, fmt.Errorf("%s is missing", rel))
+		}
+	}
+	return refusal
+}
+
+// checkpointImports lists the imports among the bundle's Python files, importer first. A file
+// adoption installs beside an older copy of one it imports fails at its first run.
+var checkpointImports = []struct{ importer, helper string }{
+	{checkpointCommon, checkpointLaunch},
+	{checkpointCommon, checkpointSessionFile},
+	{checkpointScript, checkpointCommon},
+}
+
+// vendoredHelperFits refuses a vendored bundle whose importer would run beside a kept helper that
+// is not the text it runs with (checkpointImports): common.py beside an older launch.py or
+// checkpoint_session.py, checkpoint.py beside an older common.py. It checks the helper when the
+// importer is missing (about to be installed) and when it is the verified text (an importer that
+// is present and verified runs with the helper it loads): the importer calls functions of its
+// helper, so it would fail at its first run, and another adoption would keep the helper again, so
+// the owner brings both from one Praetor commit. An importer that is an older Praetor text or an
+// edited copy is skipped: it ran with the helper it was written for, and the helper keeps what it
+// already offered. Each refusal names the importer and its state (missing, or the verified text)
+// and the kept helper; nothing is installed.
 func vendoredHelperFits(ctx context.Context, s *adoptSession, sources []checkpointSource) error {
-	script, err := bundleFileStateOf(ctx, s, sources, checkpointScript)
-	if err != nil || script != bundleFileMissing {
-		return err
+	var refusal error
+	for _, link := range checkpointImports {
+		importer, err := bundleFileStateOf(ctx, s, sources, link.importer)
+		if err != nil {
+			return err
+		}
+		if importer == bundleFileOther {
+			continue
+		}
+		helper, err := bundleFileStateOf(ctx, s, sources, link.helper)
+		if err != nil {
+			return err
+		}
+		if helper == bundleFileOther {
+			refusal = errors.Join(refusal, fmt.Errorf("%s %s, and the kept %s is not the text it runs with: "+
+				"restore both from the Praetor commit the vendored policy names, then adopt again",
+				link.importer, importerStateText(importer), link.helper))
+		}
 	}
-	helper, err := bundleFileStateOf(ctx, s, sources, checkpointCommon)
-	if err != nil || helper != bundleFileOther {
-		return err
+	return refusal
+}
+
+// importerStateText says in a refusal how the importer stands: absent, or present as its verified text.
+func importerStateText(state bundleFileState) string {
+	if state == bundleFileMissing {
+		return "is missing"
 	}
-	return fmt.Errorf("%s is missing, and the kept %s is not the text it runs with: "+
-		"restore both from the Praetor commit the vendored policy names, then adopt again", checkpointScript, checkpointCommon)
+	return "is the verified text"
 }
 
 // bundleFileState says how a bundle file of the repository compares with its verified source.

@@ -270,6 +270,7 @@ func TestGeminiLauncherRowNeedsNoSubstitution(t *testing.T) {
 
 // launcherScript hands a tracked row to an engine that serves it and skips with the reason
 // when none does, so an engine older than the row never blocks the client.
+const launchModule = ".config/lefthook/scripts/launch.py"
 const launcherScript = ".config/agent/hooks/praetor_hook.py"
 
 // pluginLauncher is the AGY plugin's copy of launcherScript. AGY runs a plugin's hooks from
@@ -400,16 +401,19 @@ func TestTrackedLauncherIsInTheTree(t *testing.T) {
 // TestPluginLauncherIsTheTrackedLauncher pins the AGY plugin's launcher to the canonical one
 // byte for byte, so the two copies cannot drift into two behaviours (HISS-19).
 func TestPluginLauncherIsTheTrackedLauncher(t *testing.T) {
-	canonical, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(launcherScript)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	plugin, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(pluginLauncher)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(canonical) == 0 || !bytes.Equal(plugin, canonical) {
-		t.Fatalf("%s differs from %s: copy the canonical launcher over it", pluginLauncher, launcherScript)
+	for _, rel := range []string{launcherScript, launchModule} {
+		canonical, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		copyPath := filepath.Join(filepath.Dir(filepath.FromSlash(pluginLauncher)), filepath.Base(rel))
+		plugin, err := os.ReadFile(filepath.Join("..", "..", copyPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(canonical) == 0 || !bytes.Equal(plugin, canonical) {
+			t.Fatalf("%s differs from %s: copy the canonical file over it", copyPath, rel)
+		}
 	}
 }
 
@@ -430,11 +434,8 @@ func launcherSeconds(t *testing.T, name string) time.Duration {
 // scriptSeconds reads the integer seconds constant name from the repository script path.
 func scriptSeconds(t *testing.T, path, name string) time.Duration {
 	t.Helper()
-	source, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(path)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	seconds, err := launcherConstant(source, name)
+	source := readPythonSource(t, filepath.Join("..", "..", filepath.FromSlash(path)))
+	seconds, err := launcherConstant([]byte(source.lf), name)
 	if err != nil {
 		t.Fatalf("%s: %v", path, err)
 	}
@@ -447,19 +448,40 @@ func scriptSeconds(t *testing.T, path, name string) time.Duration {
 // LF text; mixed endings and a lone carriage return stay an error
 // (util.NormalizeLineEndingsStrict), never a match.
 func launcherConstant(source []byte, name string) (time.Duration, error) {
-	text, _, err := util.NormalizeLineEndingsStrict(string(source))
+	value, err := pythonAssignment(source, name)
 	if err != nil {
 		return 0, err
 	}
-	match := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(name) + ` = (\d+)$`).FindStringSubmatch(text)
-	if match == nil {
-		return 0, fmt.Errorf("no %s = <seconds> line", name)
+	if !regexp.MustCompile(`^\d+$`).MatchString(value) {
+		return 0, fmt.Errorf("%s = %s is no <seconds> value", name, value)
 	}
-	seconds, err := strconv.Atoi(match[1])
+	seconds, err := strconv.Atoi(value)
 	if err != nil {
 		return 0, fmt.Errorf("%s: %w", name, err)
 	}
 	return time.Duration(seconds) * time.Second, nil
+}
+
+// pythonAssignment reads the text after `name = ` of the module-level line of Python source that
+// assigns name: the one reader of the hook scripts' constants (launcherConstant takes seconds from
+// it, TestDoomedMarkerSpellingIsThePythonOne the spellings the engine shares). The source is read
+// from its LF text, as launcherConstant documents; the assignment sits on one line, from the
+// start of the line to its end, and a name that only shares a prefix with another is not it. The
+// name is declared exactly once: Python takes the last of two assignments, so reading the first
+// would check a value the script does not run with.
+func pythonAssignment(source []byte, name string) (string, error) {
+	text, _, err := util.NormalizeLineEndingsStrict(string(source))
+	if err != nil {
+		return "", err
+	}
+	matches := regexp.MustCompile(`(?m)^`+regexp.QuoteMeta(name)+` = (.+)$`).FindAllStringSubmatch(text, -1)
+	switch len(matches) {
+	case 0:
+		return "", fmt.Errorf("no %s = <value> line", name)
+	case 1:
+		return matches[0][1], nil
+	}
+	return "", fmt.Errorf("%s is assigned %d times, and Python runs with the last", name, len(matches))
 }
 
 // TestLauncherConstantReadsEitherCheckoutLineEnding: the tracked launcher's constants read the
@@ -467,15 +489,8 @@ func launcherConstant(source []byte, name string) (time.Duration, error) {
 // carriage return are errors (negative); a last line without a newline, a zero value and a
 // longer name sharing the prefix are read exactly (boundary).
 func TestLauncherConstantReadsEitherCheckoutLineEnding(t *testing.T) {
-	source, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(launcherScript)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	lf, _, err := util.NormalizeLineEndingsStrict(string(source))
-	if err != nil {
-		t.Fatalf("%s: %v", launcherScript, err)
-	}
-	crlf := util.RestoreLineEndings(lf, true)
+	source := readPythonSource(t, filepath.Join("..", "..", filepath.FromSlash(launcherScript)))
+	lf, crlf := source.lf, string(checkoutEndings[1].spell(source.lf))
 	for _, name := range []string{"RUN_TIMEOUT", "PROBE_TIMEOUT"} {
 		fromLF, lfErr := launcherConstant([]byte(lf), name)
 		fromCRLF, crlfErr := launcherConstant([]byte(crlf), name)
@@ -498,6 +513,8 @@ func TestLauncherConstantReadsEitherCheckoutLineEnding(t *testing.T) {
 		{"  RUN_TIMEOUT = 45\n", 0, false},
 		{"A = 1\nRUN_TIMEOUT = 45\r\n", 0, false},
 		{"A = 1\rRUN_TIMEOUT = 45\r", 0, false},
+		{"RUN_TIMEOUT = 45\nRUN_TIMEOUT = 30\n", 0, false},
+		{"RUN_TIMEOUT = 45\nRUN_TIMEOUT_MAX = 9\nRUN_TIMEOUT = 45\n", 0, false},
 	} {
 		got, err := launcherConstant([]byte(tc.source), "RUN_TIMEOUT")
 		if (err == nil) != tc.ok || got != tc.want {
@@ -551,6 +568,11 @@ func TestLauncherTimeoutsOutwaitEngineBudgets(t *testing.T) {
 	run, probe := launcherSeconds(t, "RUN_TIMEOUT"), launcherSeconds(t, "PROBE_TIMEOUT")
 	if problems := launcherTimeoutProblems(run, probe); len(problems) != 0 {
 		t.Fatalf("%s timing: %q", launcherScript, problems)
+	}
+	// The smoke start of an unusable launch module runs before the call's budget: it stays in the
+	// start-up margin every row leaves.
+	if smoke := launcherSeconds(t, "SMOKE_TIMEOUT"); smoke <= 0 || smoke > launcherTimingMargin {
+		t.Errorf("%s SMOKE_TIMEOUT %s: want above zero and within the %s start-up margin", launcherScript, smoke, launcherTimingMargin)
 	}
 	shortest := returnBudget + launcherTimingMargin
 	longest := longestLauncherRow() - launcherCandidates*probe - launcherTimingMargin

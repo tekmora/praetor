@@ -19,8 +19,31 @@ import sys
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(ROOT / ".config/lefthook/scripts"))
-from common import LEFTHOOK, LEFTHOOK_MODULE
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lefthook/scripts"))
+if __name__ == "__main__":  # an uncaught import error exits 1, which a client reads as "go on"
+    try:
+        import runpy
+
+        # This folder's own guard, run from its path: another checkout's helper_guard.py that
+        # sys.path finds (PYTHONPATH) must never judge this one, and a missing file is a refusal.
+        helper_guard = runpy.run_path(str(Path(__file__).resolve().with_name("helper_guard.py")))
+        code = helper_guard["refusal"]("cloud_bootstrap.py")
+    except (Exception, SystemExit) as error:  # noqa: BLE001  a guard that cannot load names no helper
+        # One printable line of at most 300 characters in all, whatever the error holds: the
+        # fixed text is reserved before the error is cut.
+        head = "Praetor: helper_guard.py missing or unusable ("
+        tail = "); call refused. Rerun praetorctl adopt."
+        shown = "".join(ch if ch.isprintable() else " " for ch in str(error)[:1024])
+        detail = " ".join(shown.split())[:300 - len(head) - len(tail)]
+        try:
+            sys.stderr.write(head + detail + tail + "\n")
+            sys.stderr.flush()
+        except (OSError, ValueError, AttributeError):  # a stderr that cannot take it takes none
+            sys.stderr = None  # dropped: its flush at exit would fail again (exit 120, not 2)
+        code = 2
+    if code is not None:
+        sys.exit(code)
+from common import LEFTHOOK, LEFTHOOK_MODULE, launch
 
 # Claude Code registers this hook with a 600 s timeout (.claude/settings.json). The steps below share
 # BOOTSTRAP_BUDGET, a step that overruns is killed within BOOTSTRAP_STOP, and BOOTSTRAP_LIMIT stays under the
@@ -49,7 +72,7 @@ def target_dir(path_value):
 def go_env(name):
     """One `go env` value, or "" when go cannot answer."""
     try:
-        result = subprocess.run(["go", "env", name], capture_output=True, text=True, timeout=ENV_TIMEOUT,
+        result = launch.run(["go", "env", name], capture_output=True, text=True, timeout=ENV_TIMEOUT,
                                 check=False)
     except (OSError, subprocess.TimeoutExpired):
         return ""
@@ -69,7 +92,7 @@ def refused_hosts(text):
 def run_step(name, command, timeout):
     """Run one named step in the checkout; "" on success, else one line naming the failure."""
     try:
-        result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=timeout, check=False)
+        result = launch.run(command, cwd=ROOT, capture_output=True, text=True, timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         return f"{name} failed: {error}"
     if result.returncode == 0:

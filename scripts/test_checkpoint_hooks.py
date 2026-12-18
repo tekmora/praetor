@@ -169,7 +169,7 @@ class MissingHookTools(unittest.TestCase):
         with (
             mock.patch.object(GUARD, "require_tool"),
             mock.patch.object(GUARD, "session_root", return_value=ROOT),
-            mock.patch.object(GUARD.subprocess, "run", side_effect=error),
+            mock.patch.object(GUARD.launch, "run", side_effect=error),
             contextlib.redirect_stderr(diagnostic),
         ):
             self.assertEqual(GUARD.check(b"{}"), 2)
@@ -213,7 +213,7 @@ class MissingHookTools(unittest.TestCase):
         with (
             mock.patch.dict(os.environ, {"PATH": ""}),
             mock.patch.object(GUARD, "session_root", return_value=ROOT),
-            mock.patch.object(GUARD.subprocess, "run") as run,
+            mock.patch.object(GUARD.launch, "run") as run,
             mock.patch.object(ADAPTER, "run_bounded") as bounded,
         ):
             self.assertEqual(GUARD.check(b"{}"), 2)
@@ -604,6 +604,64 @@ class NativeLefthook(unittest.TestCase):
                     self.assertLessEqual(limit + STARTUP_MARGIN, action["timeout"] / unit)
                 checked.add(script)
         self.assertEqual(checked, set(BUDGETS))
+
+    def test_every_registered_script_refuses_a_broken_installation(self):
+        """A script a client registers calls helper_guard in its entry block, or is the launcher
+        that refuses in the form of its event; `test_missing_launch_refuses_guard` in
+        .config/lefthook/scripts/test_checkpoint.py then runs each of them without a helper."""
+        registered = set()
+        for settings in TIMEOUT_UNITS:
+            hooks = json.loads((ROOT / settings).read_text())["hooks"]
+            for groups in hooks.values():
+                for group in groups:
+                    for action in group["hooks"]:
+                        line = " ".join([action["command"], *action.get("args", [])])
+                        registered.update(re.findall(r"\.config/agent/hooks/([a-z_]+\.py)", line))
+        self.assertLessEqual({"checkpoint_scope.py", "codex_pre_tool.py", "command_guard.py",
+                              "praetor_hook.py"}, registered)
+        for name in sorted(registered):
+            source = (ROOT / ".config/agent/hooks" / name).read_text(encoding="utf-8")
+            with self.subTest(script=name):
+                if name == "praetor_hook.py":
+                    self.assertIn("refuse_missing_launch", source)
+                else:
+                    self.assertIn('if __name__ == "__main__":', source)
+                    # The guard of the script's own folder, run from its file path and never found by
+                    # a search of sys.path (another checkout's helper_guard.py could answer), under a
+                    # catch-all for Exception and SystemExit (a guard that exits 0 must not pass the
+                    # call) that refuses with exit 2, then the exit. helper_guard.py itself puts
+                    # the folders first on sys.path (PYTHONSAFEPATH, -P and -I leave them off).
+                    self.assertRegex(source, r"\nif __name__ == \"__main__\":[^\n]*\n"
+                                     r"    try:\n        import runpy\n\n"
+                                     r"(        #[^\n]*\n)*"
+                                     r'        helper_guard = runpy\.run_path\(str\(Path\(__file__\)\.resolve\(\)\.with_name\("helper_guard\.py"\)\)\)\n'
+                                     r'        code = helper_guard\["refusal"\]\("' + re.escape(name) + r'"[^)]*\)\n'
+                                     r"    except \(Exception, SystemExit\) as error:[^\n]*\n"
+                                     # The error of a guard that cannot load is named on one bounded
+                                     # line (detail, or the adapter's one_line), never as it is, and
+                                     # the fixed words of the line (head, tail) are reserved before
+                                     # the error is cut: the whole line is bounded.
+                                     r"(        #[^\n]*\n)*"
+                                     r"(        (head|tail|room|shown|detail) = [^\n]*\n)*"
+                                     # The line is written by the script's own try (a stderr that
+                                     # cannot take it takes none and is dropped, so that its flush at
+                                     # exit cannot end the call with 120, and exit 2 stays), or, in
+                                     # the adapter, by its say, which does the same.
+                                     r"(        try:\n            sys\.stderr\.write\(head \+ detail \+ tail \+ "
+                                     r'"\\n"\)\n'
+                                     r"            sys\.stderr\.flush\(\)\n"
+                                     r"        except \(OSError, ValueError, AttributeError\):[^\n]*\n"
+                                     r"            sys\.stderr = None[^\n]*\n"
+                                     r'|        say\("Praetor: helper_guard\.py missing or unusable \(", error,\n'
+                                     r'            "\); call refused\. Rerun praetorctl adopt\."\)\n)'
+                                     r"(        mark_without_guard\(\)\n)?"
+                                     r"        code = 2\n    if code is not None:\n        sys\.exit\(code\)\n")
+                    if name == "checkpoint.py":  # the one script that records a tool event's worktree
+                        self.assertIn("        mark_without_guard()\n        code = 2\n", source)
+                    else:
+                        self.assertNotIn("mark_without_guard", source)
+                    self.assertNotIn("BaseException", source)
+                    self.assertNotRegex(source, r"(?m)^\s*(import helper_guard|from helper_guard import)")
 
     def test_claude_and_gemini_registrations_need_no_shell_substitution(self):
         claude = json.loads((ROOT / ".claude/settings.json").read_text())["hooks"]
@@ -1280,13 +1338,13 @@ class NativeLefthook(unittest.TestCase):
 
     def test_session_record_byte_bound_preserves_previous_record(self):
         """Oversized session record write is refused and preserves existing record on disk."""
-        from common import _write_session_record
+        from checkpoint_session import _write_session_record
         sessions = self.root / ".git/praetor-checkpoint/sessions"
         record = sessions / "0123456789abcdef.json"
         _write_session_record(sessions, record, {"/existing"})
         previous = record.read_bytes()
         with (
-            mock.patch("common.MAX_RECORD_BYTES", 16),
+            mock.patch("checkpoint_session.MAX_RECORD_BYTES", 16),
             self.assertRaisesRegex(ValueError, "exceeds byte bound"),
         ):
             _write_session_record(sessions, record, {"/" + "a" * 16})

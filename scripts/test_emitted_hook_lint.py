@@ -116,6 +116,8 @@ RENDERED = "internal/adopt/testdata/emitted"
 EMITTED_CONSTANTS = (
     ("internal/adopt/checkpoint.go", "checkpointScript", ""),
     ("internal/adopt/checkpoint.go", "checkpointCommon", ""),
+    ("internal/adopt/checkpoint.go", "checkpointLaunch", ""),
+    ("internal/adopt/checkpoint.go", "checkpointSessionFile", ""),
     ("internal/adopt/checkpoint.go", "checkpointLauncher", ""),
     ("internal/adopt/lefthook_identity.go", "canonicalLefthookPolicy", ""),
     ("internal/adopt/hooks.go", "lefthookFile", RENDERED),

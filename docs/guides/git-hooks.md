@@ -116,8 +116,8 @@ If time runs out, the worktree stays unfinished. See `_landed_by_pull_request` a
 `_remote_refs` in `.config/lefthook/scripts/checkpoint.py`.
 
 `make verify-all` also runs `make hooks-lint` (`scripts/test_emitted_hook_lint.py`). It lints
-the Praetor-owned canonical hook sources: `.config/lefthook/scripts/checkpoint.py` and
-`common.py`, which adoption copies into a repository, and `.config/lefthook/praetor.yml`, the
+the checkpoint bundle under `.config/lefthook/scripts/` (`checkpoint.py`, `common.py`,
+`checkpoint_session.py` and `launch.py`) and `.config/lefthook/praetor.yml`, the
 vendorable canonical policy. Adoption does not write `praetor.yml`; an adopter vendors it by
 hand with its scripts and extends it from their own `lefthook.yml`, as
 `.config/lefthook/README.md` describes. These files must pass the linters an adopter's own
@@ -428,6 +428,57 @@ on the next adoption from a source bundle, and the launcher is installed in the 
 (`TestAdopt_Boundary_Python3ByNameRenderingMigratesToTheLauncher`). A source root without the
 launcher installs no part of the bundle and enables no checkpoint job
 (`TestCheckpointLauncher_Negative_SourceWithoutItInstallsNothing`).
+
+The Python hooks start processes through `launch.py`. It hands the command and its options to
+`subprocess.Popen` unchanged, so the operating system finds the program exactly as it did before: the
+module has no program lookup of its own, and it refuses `shell=True` and `executable=`. `popen` is
+the module's one process start; `run` waits on it with the `subprocess.run` rules for `input`,
+`capture_output`, `timeout`, `check` and the stream arguments. That call carries the module's only
+`# noqa: S603` line, dated and with no other text (the file ships to every adopter repository, so it
+cites no private record), and one `.standards.yaml` exception entry per copy backs it and names
+the reason. `test_launch_starts_one_process_under_one_waiver` in `test_hooks.py`
+holds both copies to one start and one waiver, and `TestRuffS603WaiversHaveLiveEntries` in
+`internal/config` fails on a tracked Python file whose `noqa` line has no live entry, on an expired
+entry and on an entry whose file holds no such line. It reads comment text, not tokens. The forms
+ruff reads as a waiver of S603 count, as the version the hook lint pins (0.17.2,
+`.config/hook-lint/requirements.txt`) and 0.17.6 read them alike, probed with
+`ruff check --isolated --select S603`: the named form in any case (`# NOQA: S603`, `#noqa:S603`),
+among other codes, also joined without a separator (`# noqa: E501S603`, which ruff warns about and
+honours); the bare `# noqa` that suppresses every rule on its line, a `#` or a line end (LF or a
+lone CR) right after the word; and any Unicode white space (the `White_Space` property, such as a
+no-break space) where ruff skips white space. The file-level directives count too, wherever they
+stand in the file: `# ruff: noqa` and `# flake8: noqa`, bare or with S603 in the code list
+(`# ruff: noqa: S603`), with the same code-list and white-space rules, a lower-case `ruff` or
+`flake8` and `noqa` in any case. So do the range comments `# ruff: disable[S603]` and
+`# ruff: ignore[S603]` (`# ruff:ignore[S603, E501]`, `# ruff: ignore [S603]`). A code list ruff
+refuses as invalid, a longer code (`# noqa: AS603`, `# noqa: S6030`) and a directive for other
+codes (`# ruff: noqa: E501`) do not count. A few lines that ruff does not read as a waiver
+(`# noqa: E501 explain S603`, `# noqa: S603.`, a file-level directive after code on its line) still
+match and then demand an entry, the safe side. Its known limit (a string that holds the comment
+form matches) and each form it probes are in its doc comment, in `TestRuffS603WaiverPattern`,
+`TestRuffS603WaiverPatternFileLevel` and `TestRuffS603WaiverPatternRange`. The scan keeps each
+tracked name as git lists it, byte for byte: on a POSIX host `.config\lefthook\scripts\launch.py`
+is a file of its own, not the launcher's slash path, and with no entry (an entry path holds no
+backslash) it fails by its own name (`TestTrackedRuffS603PathsKeepsBackslashNames`). An S603 entry
+names one file by path, never a glob, like a HISS-11 entry (`ValidateExceptions` refuses it). Only the
+Windows tree killer is chosen by the module: the system directory Windows names
+(`GetSystemDirectoryW` through `ctypes`), or `SystemRoot/System32` where Windows cannot answer,
+never a name looked up on `PATH`; with neither, the caller kills the direct child alone.
+`LaunchTests` in `.config/lefthook/scripts/test_checkpoint.py` starts each
+kind of program (relative and empty `PATH` entries, the child's directory, `..` before a missing
+folder, a file without execute permission) both through `subprocess` and through `launch.py`, and
+requires the same result or the same exception type and errno. The standalone interceptor
+rendered by `blockEvasionTemplate` runs no child process and needs no checkpoint files. A script of
+`.config/agent/hooks/` that imports these helpers refuses the call, with exit 2, when one of them is
+missing or unusable: `helper_guard.py` is the one place that checks them (see
+[agent hooks](agent-hooks.md)). The one exception is a repeated `Stop` or `AfterAgent`, one with
+`stop_hook_active` true: a client that reads exit 2 as "continue the turn" would stop again after
+every turn, so the refusal of that stop is exit 0 with `continue:false` on stdout, which ends the
+turn (`test_a_repeated_stop_is_halted_when_a_helper_is_missing`).
+
+A plain adoption upgrades an unedited bundle and installs the new helpers. If a local
+edit to `common.py` blocks the upgrade, adoption preserves it and names the missing
+helpers. Audit reports those gaps too (`TestCheckpointSplitUpgrade`).
 
 If adoption stops between script updates, the planner can report that `common.py` lacks
 `capture_result`. Resolve the original write error and rerun `praetorctl adopt` with the same
@@ -925,7 +976,7 @@ in its own line endings. An edited one is kept, `--force` included, with a warni
 | File | Unedited earlier text | Edited copy | Tests (`internal/adopt`) |
 | --- | --- | --- | --- |
 | `.config/agent/hooks/block_evasion.py` | refreshed to the current rendering (`priorEvasionHookDigests`, `testdata/evasion`) | kept | `TestAdopt_Positive_PriorEvasionHookRefreshedOnPlainRun`, `TestAdopt_Negative_EditedEvasionHookKeptUnderForce` |
-| `.config/lefthook/scripts/checkpoint.py` and `common.py`, and `.config/lefthook/python.sh` | refreshed to the `--lock-source-root` bundle (`priorCheckpointDigests`, `testdata/checkpoint`) | kept; the checkpoint lifecycle is unavailable and no other bundle file is written | `TestReconcileCheckpointBundle_Positive_PriorScriptRefreshedOnPlainRun`, `TestReconcileCheckpointBundle_Negative_NoHalfRefreshBesideAKeptFile`, `TestAdopt_Boundary_ForceKeepsDriftedCheckpointScriptLifecycleUnavailable` |
+| `.config/lefthook/scripts/checkpoint.py`, `common.py`, `checkpoint_session.py`, `launch.py` and `.config/lefthook/python.sh` | refreshed to the `--lock-source-root` bundle (`priorCheckpointDigests`, `testdata/checkpoint`) | kept; the checkpoint lifecycle is unavailable and no other bundle file is written | `TestReconcileCheckpointBundle_Positive_PriorScriptRefreshedOnPlainRun`, `TestReconcileCheckpointBundle_Negative_NoHalfRefreshBesideAKeptFile`, `TestAdopt_Boundary_ForceKeepsDriftedCheckpointScriptLifecycleUnavailable` |
 | `.config/lefthook/engine.sh` ([the engine the hooks run](#the-engine-the-hooks-run)) | refreshed to the current text (`priorEngineLauncherDigests`) | kept | `TestAdopt_EngineLauncher_InstalledAndRefreshed`, `TestAdopt_EngineLauncher_EditedCopyKept`, `TestPriorEngineLauncherDigests_Boundary_CurrentTextRecorded`, `TestEngineMakefile_Positive_KeptCustomLefthookInstallsLauncherAndEngineMk`, `TestEngineMakefile_Boundary_KeptCustomLefthookKeepsEditedLauncherWithWarning` |
 | the `pre-commit` hook in the directory git reports, written only when lefthook cannot install | not applicable | a hook praetor did not write is kept; the audit accepts it only when lefthook or the pre-commit framework wrote it ([the hook runner the audit accepts](#the-hook-runner-the-audit-accepts)) | `TestAdopt_Hooks_ForeignPreCommitKeptWithAndWithoutForce` |
 
@@ -934,9 +985,18 @@ scripts belong to that vendored bundle and are never refreshed
 (`TestReconcileEvasionHook_Boundary_VendoredPriorKeptAndUnreadableUnverified`,
 `TestReconcileCheckpointBundle_Boundary_VendoredPriorScriptKept`,
 `TestAdopt_Boundary_CanonicalLefthookKeepsEarlierCheckpoint`). A missing script is installed,
-except `checkpoint.py` beside an older `common.py`: it would call functions the helper lacks, so
-adoption installs nothing and names both files. Restore both from the Praetor commit the vendored
-policy names (`TestVendoredHelper_OlderOneStopsANewEvaluator`). Beside any other kept
+except one that imports a kept helper that is not the verified text: `common.py` beside an older
+`launch.py` or `checkpoint_session.py`, and `checkpoint.py` beside an older `common.py`. A script
+that is present and is the verified text is held to the same rule: it calls functions the kept
+helper may lack, so a verified `common.py` beside an edited `checkpoint_session.py` is not ready
+either. Adoption compares the kept helper's text with the verified text and inspects no function
+of it, so even an edit of comments alone makes the helper one that is not the verified text. Adoption installs nothing, reports the checkpoint lifecycle unavailable and names the
+script (missing, or the verified text) and the kept helper. Restore both from the Praetor commit
+the vendored policy names (`TestVendoredHelper_OlderOneStopsANewEvaluator`,
+`TestVendoredHelper_OlderHelpersStopANewCommon`,
+`TestVendoredHelper_VerifiedImporterBesideAnEditedHelperIsRefused`). A script that is an older
+Praetor text or an edited copy is left as it is: it runs with the helper it was written for.
+Beside any other kept
 `lefthook.yml`, the checkpoint row above applies, except that an edited copy leaves every bundle
 file as it is without failing the lifecycle, since the kept file may run its own scripts. The
 audit then names the edited file in its warning instead of a plain adopt run, which would not
@@ -1116,7 +1176,8 @@ one-off setting cannot change the bytes a gate checks. Commit-time exports keep
 `git commit -a` and `git commit -- <path>` are checked against the index they
 record, not the stale `.git/index`. Ref-backed snapshots use a fully clean
 environment. `.config/lefthook/scripts/common.py` (`index_env`, `clean_env`)
-implements this, and `.config/lefthook/scripts/test_hooks.py` covers both paths.
+builds these environments for `git_snapshot.py`. The tests in
+`.config/lefthook/scripts/test_hooks.py` cover both paths.
 
 After reviewing and staging your work, run `praetorctl state sync .`, then
 `git commit -s -m 'fix(scope): describe the change'`. Task, bug, question, staged,

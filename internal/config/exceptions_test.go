@@ -998,6 +998,56 @@ func TestValidateExceptionsCodespell(t *testing.T) {
 	}
 }
 
+// Positive: a ruff S603 entry naming one hook launcher copy with category D passes. Negative: the
+// neighbouring ruff rule S607 is no known rule, a missing category is refused, and so is a glob
+// target (alone, a glob without wildcards, or beside a path), which would excuse every file it
+// matches under one reason and one expiry. Boundary: D allows 120 days from the entered date and
+// refuses the 121st.
+func TestValidateExceptionsRuffS603(t *testing.T) {
+	today := time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC)
+	valid := Exception{
+		Rule:     ExceptionRuleRuffS603,
+		Path:     ".config/lefthook/scripts/launch.py",
+		Reason:   "the hook launcher's one process start carries the dated noqa line",
+		Category: "D",
+		Entered:  "2026-12-17",
+		Expires:  "2027-04-16",
+	}
+	if err := ValidateExceptions([]Exception{valid}, today); err != nil {
+		t.Fatalf("valid S603 exception refused: %v", err)
+	}
+
+	other := valid
+	other.Rule = "S607"
+	if err := ValidateExceptions([]Exception{other}, today); err == nil || !strings.Contains(err.Error(), "is not a rule any gate reads") {
+		t.Fatalf("S607 exception accepted: %v", err)
+	}
+
+	noCat := valid
+	noCat.Category = ""
+	if err := ValidateExceptions([]Exception{noCat}, today); err == nil || !strings.Contains(err.Error(), "category is required") {
+		t.Fatalf("uncategorized S603 exception accepted: %v", err)
+	}
+
+	for name, target := range map[string]Exception{
+		"glob over every launcher": {Glob: "**/launch.py"},
+		"glob without wildcards":   {Glob: ".config/lefthook/scripts/launch.py"},
+		"glob beside a path":       {Path: ".config/lefthook/scripts/launch.py", Glob: "**/launch.py"},
+	} {
+		globbed := valid
+		globbed.Path, globbed.Glob = target.Path, target.Glob
+		if err := ValidateExceptions([]Exception{globbed}, today); err == nil || !strings.Contains(err.Error(), "rule S603 must name one file by path, not a glob") {
+			t.Fatalf("%s: S603 glob exception accepted: %v", name, err)
+		}
+	}
+
+	late := valid
+	late.Expires = "2027-04-17"
+	if err := ValidateExceptions([]Exception{late}, today); err == nil || !strings.Contains(err.Error(), "requires expires") {
+		t.Fatalf("S603 exception past its 120 days accepted: %v", err)
+	}
+}
+
 func TestValidateExceptionsDedupeScope(t *testing.T) {
 	cases := []struct{ name, scope, want string }{
 		{"unscoped", "", ""},

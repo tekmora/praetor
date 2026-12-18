@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -51,15 +52,60 @@ NEW_LISTING = OLD_LISTING + (b"  praetorctl hook claude pre-dispatch\n  praetorc
                              b"  praetorctl hook agy pre-dispatch\n")
 
 
+def copy_launcher(root):
+    """Install both files used by a repository-scoped registration."""
+    helper = Path(".config/lefthook/scripts/launch.py")
+    (root / helper.parent).mkdir(parents=True, exist_ok=True)
+    shutil.copy(ROOT / helper, root / helper)
+    shutil.copy(ROOT / SCRIPT, root / SCRIPT)
+
+
+# The client files that hand a row to the launcher, and the pair each row names, so the cases
+# below follow the registrations and no list kept here.
+CLIENT_FILES = (".claude/settings.json", ".codex/hooks.json", ".gemini/settings.json",
+                ".agents/plugins/praetor/hooks.json")
+TRACKED_ROW = re.compile(r'praetor_hook\.py\\?"? ([a-z-]+) ([a-z-]+)')
+REFUSED = "praetor hook: launch.py missing or unusable, call refused"
+# Texts of a launch.py that sits beside the launcher and cannot serve it.
+UNUSABLE_LAUNCH = {
+    "empty": "",
+    "syntax error": "def run(:\n",
+    "no popen": "def run(*args, **options):\n    return None\n",
+    "popen is not callable": "def run(*args, **options):\n    return None\n\npopen = None\n",
+    "run is not callable": "run = 1\n\ndef popen(*args, **options):\n    return None\n",
+    "raises on import": 'raise RuntimeError("cut short")\n',
+    "exits on import": "import sys\nsys.exit(0)\n",
+    "run exits": "def run(*args, **options):\n    raise SystemExit(1)\n\ndef popen(*args, **options):\n    return None\n",
+    "run returns none": "def run(*args, **options):\n    return None\n\ndef popen(*args, **options):\n    return None\n",
+}
+# What each AGY event reads when the launcher cannot run: the engine's own refusal of it.
+AGY_REFUSALS = {
+    "pre-tool": {"decision": "deny", "reason": REFUSED},
+    "pre-dispatch": {"decision": "deny", "reason": REFUSED},
+    "stop": {"decision": "continue", "reason": REFUSED},
+    "prompt": {"injectSteps": [{"ephemeralMessage": REFUSED}]},
+}
+
+
+def tracked_pairs():
+    """Every (client, event) the tracked client files hand to the launcher."""
+    found = set()
+    for name in CLIENT_FILES:
+        found.update(TRACKED_ROW.findall((ROOT / name).read_text(encoding="utf-8")))
+    return sorted(found)
+
+
 class FakeEngines:
     """subprocess.run stand-in: each engine path answers the probe with its listing and a
     served call with its exit code; every call is recorded."""
 
     def __init__(self, listings, exits=None, errors=None):
         self.listings, self.exits, self.errors, self.calls = listings, exits or {}, errors or {}, []
+        self.inputs = []
 
     def __call__(self, argv, **kwargs):
         self.calls.append(list(argv))
+        self.inputs.append(kwargs.get("input"))
         error = self.errors.get((argv[0], len(argv)))
         if error is not None:
             raise error
@@ -174,6 +220,27 @@ class Launcher(unittest.TestCase):
                     self.assertEqual(stderr.count("\n"), 1, stderr)
                     self.assertIn("falling back to checkpoint.py", stderr)
                     self.assertEqual(self.stdout, "")
+
+    def test_a_repeated_stop_the_adapter_refuses_is_halted_not_looped(self):
+        """The adapter exits 2 on a first stop (the client continues the turn once) and the launcher
+        halts the stop after it, whatever the adapter's reason; the adapter reads the payload the
+        launcher passes it, and a stop that is not repeated or an exit other than 2 is untouched."""
+        self.adapter()
+        for pair in (["claude", "stop"], ["codex", "stop"], ["gemini", "stop"]):
+            with self.subTest(pair=pair):
+                engines = FakeEngines({self.installed: NO_STOP}, exits={sys.executable: 2})
+                code, _ = self.launch(pair, engines, stdin=b'{"stop_hook_active": false}')
+                self.assertEqual((code, self.stdout), (2, ""))
+                code, stderr = self.launch(pair, engines, stdin=b'{"stop_hook_active": true}')
+                self.assertEqual(code, 0, stderr)
+                halt = json.loads(self.stdout)
+                self.assertIs(halt["continue"], False)
+                self.assertIn("refused a repeated stop", halt["stopReason"])
+                self.assertEqual(engines.inputs[-1], b'{"stop_hook_active": true}')
+                for exit_code in (0, 1):
+                    engines = FakeEngines({self.installed: NO_STOP}, exits={sys.executable: exit_code})
+                    code, _ = self.launch(pair, engines, stdin=b'{"stop_hook_active": true}')
+                    self.assertEqual(code, exit_code)
 
     def test_stop_fallback_waits_for_the_adapters_own_backstop(self):
         seen = []
@@ -319,7 +386,7 @@ class Launcher(unittest.TestCase):
         # shutdown with exit 134 here instead of exiting 0.
         script = self.root / "tree" / SCRIPT
         script.parent.mkdir(parents=True)
-        shutil.copy(ROOT / SCRIPT, script)
+        copy_launcher(self.root / "tree")
         python = Path(sys.executable)
         if (python.parent / ("praetorctl" + EXE)).exists():
             self.skipTest("python3 shares a directory with an installed praetorctl")
@@ -335,6 +402,140 @@ class Launcher(unittest.TestCase):
         self.assertEqual(code, 0, stderr)
         self.assertIn(b"no praetorctl is built or installed", stderr)
         self.assertNotIn(b"Fatal Python error", stderr)
+
+
+class MissingLaunchModule(unittest.TestCase):
+    """A launcher without its launch.py refuses in the form of the event that asked."""
+
+    def setUp(self):
+        """Put the plugin's launcher alone in a directory: no launch.py beside it."""
+        temp = tempfile.TemporaryDirectory(prefix="praetor-launcher-alone-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.script = self.root / "praetor_hook.py"
+        shutil.copy(ROOT / PLUGIN / "praetor_hook.py", self.script)
+
+    def call(self, pair, payload=b"{}"):
+        """The launcher run on its own, as an installed plugin without its helper runs it."""
+        return subprocess.run([sys.executable, "-B", str(self.script), *pair], cwd=self.root,
+                              env=dict(os.environ, PATH=""), input=payload, capture_output=True,
+                              timeout=30, check=False)
+
+    def test_tracked_rows_are_found(self):
+        """The client files name the rows these cases walk; none is missed by the pattern."""
+        pairs = set(tracked_pairs())
+        self.assertEqual({client for client, _ in pairs}, {"agy", "claude", "codex", "gemini"})
+        for client in ("claude", "codex", "gemini"):
+            self.assertLessEqual({(client, "pre-tool"), (client, "pre-dispatch"), (client, "stop")}, pairs)
+        self.assertLessEqual({("claude", "post-return"), ("codex", "post-return"),
+                              ("agy", "pre-tool"), ("agy", "pre-dispatch")}, pairs)
+
+    def test_every_tracked_event_is_refused_in_its_own_form(self):
+        """AGY reads a JSON decision with exit 0; every other client reads exit 2 and stderr."""
+        self.assert_every_event_refused()
+
+    def test_an_unusable_launch_module_is_refused_in_the_same_form(self):
+        """A launch.py that is empty, does not parse, raises, exits on import or lacks a callable
+        run or popen is no better than none: no traceback, no exit 1 that a client reads as go on."""
+        for label, text in UNUSABLE_LAUNCH.items():
+            (self.root / "launch.py").write_text(text, encoding="utf-8")
+            with self.subTest(launch=label):
+                self.assert_every_event_refused()
+
+    def assert_every_event_refused(self):
+        """Run every tracked pair against the launcher as it stands and check its own form."""
+        for client, event in tracked_pairs():
+            with self.subTest(pair=(client, event)):
+                result = self.call([client, event])
+                self.assertIn(REFUSED.encode(), result.stderr)
+                self.assertNotIn(b"Traceback", result.stderr)
+                if client == "agy":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout), AGY_REFUSALS[event])
+                else:
+                    self.assertEqual((result.returncode, result.stdout), (2, b""), result.stderr)
+
+    def test_every_agy_event_has_its_own_answer(self):
+        """Each event the launcher knows for AGY, tracked or not, gets the engine's refusal."""
+        self.assertEqual({pair[1] for pair in LAUNCHER.PROCEED if pair[0] == "agy"}, set(AGY_REFUSALS))
+        for event, answer in AGY_REFUSALS.items():
+            with self.subTest(event=event):
+                result = self.call(["agy", event], b'{"executionNum": 1}')
+                self.assertEqual((result.returncode, json.loads(result.stdout)), (0, answer))
+                self.assertTrue(result.stdout.endswith(b"}\n"))
+
+    def test_a_repeated_stop_is_not_continued_again(self):
+        """Block once, as the engine does: a second stop must not trap the agent in a loop."""
+        agy = self.call(["agy", "stop"], b'{"executionNum": 2}')
+        self.assertEqual((agy.returncode, json.loads(agy.stdout)), (0, {}))
+        for client in ("claude", "codex", "gemini"):
+            with self.subTest(client=client):
+                first = self.call([client, "stop"], b'{"stop_hook_active": false}')
+                self.assertEqual((first.returncode, first.stdout), (2, b""))
+                again = self.call([client, "stop"], b'{"stop_hook_active": true}')
+                self.assertEqual(again.returncode, 0, again.stderr)
+                halt = json.loads(again.stdout)
+                self.assertEqual((halt["continue"], halt["stopReason"]), (False, REFUSED))
+        for client in ("claude", "codex"):
+            with self.subTest(client=client, event="post-return"):
+                again = self.call([client, "post-return"], b'{"stop_hook_active": true}')
+                self.assertEqual((again.returncode, again.stdout), (0, b""))
+                self.assertIn(REFUSED.encode(), again.stderr)
+
+    def test_an_unreadable_continuation_flag_counts_as_a_first_stop(self):
+        """Only a JSON true, or an executionNum above 1, marks a repeat; anything else blocks."""
+        for payload in (b"", b"{", b"[]", b"\xff", b'{"stop_hook_active": "true"}',
+                        b'{"stop_hook_active": 1}', b"[" * 100000):
+            with self.subTest(payload=payload[:16]):
+                result = self.call(["claude", "stop"], payload)
+                self.assertEqual((result.returncode, result.stdout), (2, b""), result.stderr)
+                self.assertNotIn(b"Traceback", result.stderr)
+        for payload in (b'{"executionNum": true}', b'{"executionNum": "2"}', b'{"executionNum": 0}'):
+            with self.subTest(payload=payload):
+                answer = json.loads(self.call(["agy", "stop"], payload).stdout)
+                self.assertEqual(answer["decision"], "continue")
+
+    def test_a_malformed_registration_fails_closed(self):
+        """A pair outside the engine's grammar, or an AGY event with no answer shape, exits 2."""
+        for argv in ([], ["claude"], ["claude", "pre-tool", "x"], ["Claude", "pre-tool"],
+                     ["claude", "pre_tool"], ["agy", "post-tool"], ["agy", ""]):
+            with self.subTest(argv=argv):
+                result = self.call(argv)
+                self.assertEqual((result.returncode, result.stdout), (2, b""), result.stderr)
+                self.assertIn(REFUSED.encode(), result.stderr)
+
+    def test_installed_plugin_uses_its_own_helper(self):
+        """An outside plugin denies a missing helper even when no engine is installed."""
+        for installed, decision in ((False, "deny"), (True, "allow")):
+            if installed:
+                shutil.copyfile(ROOT / PLUGIN / "launch.py", self.root / "launch.py")
+            result = self.call(["agy", "pre-tool"])
+            with self.subTest(installed=installed):
+                self.assertEqual(result.returncode, 0, result.stderr)
+                answer = json.loads(result.stdout)
+                self.assertEqual(answer["decision"], decision)
+                if not installed:
+                    self.assertIn("launch.py", answer["reason"])
+                self.assertNotIn(b"Traceback", result.stderr)
+
+
+class EmittedSuites(unittest.TestCase):
+    """The suites that travel with the hook policy pass where this repository's plugin is absent."""
+
+    SUITES = ((".config/lefthook/scripts/test_checkpoint.py", []),
+              (".config/lefthook/scripts/test_hooks.py", ["HookSourceTests"]))
+
+    def test_suites_pass_in_a_copy_without_the_plugin_directory(self):
+        """Copy .config without .agents and run the suites there: an adopter has no plugin."""
+        with tempfile.TemporaryDirectory(prefix="praetor-emitted-suites-") as temp:
+            tree = Path(temp) / "adopter"
+            shutil.copytree(ROOT / ".config", tree / ".config", ignore=shutil.ignore_patterns("__pycache__"))
+            self.assertFalse((tree / PLUGIN).exists())
+            for suite, selection in self.SUITES:
+                with self.subTest(suite=suite):
+                    result = subprocess.run([sys.executable, "-B", str(tree / suite), *selection],
+                                            cwd=tree, capture_output=True, timeout=900, check=False)
+                    self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace")[-3000:])
 
 
 class TrackedRegistrations(unittest.TestCase):
@@ -359,7 +560,7 @@ class TrackedRegistrations(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.tree = Path(temp.name) / "checkout"
         (self.tree / SCRIPT.parent).mkdir(parents=True)
-        shutil.copy(ROOT / SCRIPT, self.tree / SCRIPT)
+        copy_launcher(self.tree)
         self.copy_plugin(self.tree / PLUGIN)
         subprocess.run(["git", "init", "-q", str(self.tree)], capture_output=True, timeout=20, check=True)
         self.temp = Path(temp.name)
@@ -389,7 +590,7 @@ class TrackedRegistrations(unittest.TestCase):
     @staticmethod
     def copy_plugin(target):
         target.mkdir(parents=True)
-        for name in ("hooks.json", "praetor_hook.py"):
+        for name in ("hooks.json", "praetor_hook.py", "launch.py"):
             shutil.copy(ROOT / PLUGIN / name, target / name)
 
     def run_agy_row(self, plugin, payload):

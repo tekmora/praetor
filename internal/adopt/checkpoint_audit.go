@@ -7,6 +7,7 @@ package adopt
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"go.yaml.in/yaml/v3"
 
@@ -20,9 +21,11 @@ import (
 // an earlier release left behind. TestCurrentCheckpointDigests_Boundary_MatchShippedBundle
 // fails until a changed script is recorded in both.
 var currentCheckpointDigests = map[string]string{
-	checkpointScript:   "4d59e27c706b22d727038f98761485607de76e096822027b37506ccd9fe6074e",
-	checkpointCommon:   "850d83674f95e0b6ddcb66ed4acfa0b390734ded4969e5cb382b2193c9237092",
-	checkpointLauncher: "577b85ce8fa4eb90aae8fa84b251ed828315baf5a20f5f249e346b74f49df622",
+	checkpointSessionFile: "73eda2692b4aabf92f2f83b35cabbb7c71e9da63f1c756df27e5a32e373e0fdc",
+	checkpointLaunch:      "67b29f0d5e67a027dfb0b8f16f4c7a734527fa18164c903f8f6677d9478875bd",
+	checkpointCommon:      "d52e3bd6ef25b5dd8753cbf163ecf8053bbaa30a8559165b8531baf791485054",
+	checkpointScript:      "88d5d3eb9f134511ecef5b86400eb11a532f553bdfea564289e2d9b5b5161576",
+	checkpointLauncher:    "577b85ce8fa4eb90aae8fa84b251ed828315baf5a20f5f249e346b74f49df622",
 }
 
 // AuditCheckpointBundle returns one warning line per checkpoint bundle file of the repository
@@ -32,8 +35,8 @@ var currentCheckpointDigests = map[string]string{
 // lefthook.yml too, unless another bundle file holds an edited copy: adoption keeps the bundle
 // as one unit then, so the line names that file instead of adopt.
 //
-// A missing file, the current text and an edited copy are not reported: adoption installs
-// the first and keeps the other two. A repository whose lefthook.yml extends the canonical
+// A present common.py needs both helper modules. Report missing helpers even when a
+// local edit prevents automatic refresh. A repository whose lefthook.yml extends the canonical
 // policy vendors its scripts from one reviewed commit and keeps them on purpose (BUG-858), so
 // nothing is reported there either.
 func AuditCheckpointBundle(ctx context.Context, rootDir string) ([]string, error) {
@@ -80,6 +83,9 @@ func checkpointWarningLines(digests, current map[string]string, sourceRoot, reme
 	}
 	for i := 0; i < len(checkpointBundle) && i < maxCheckpointSources; i++ {
 		rel := checkpointBundle[i]
+		if digests[checkpointCommon] != "" && digests[rel] == "" && slices.Contains(checkpointHelpers, rel) {
+			lines = append(lines, fmt.Sprintf("[WARN] %s is missing beside %s; %s", rel, checkpointCommon, remedy))
+		}
 		if release, ok := priorCheckpointDigests[rel][digests[rel]]; ok && digests[rel] != current[rel] {
 			lines = append(lines, fmt.Sprintf("[WARN] %s holds the checkpoint evaluator Praetor shipped with %s, not %s; %s",
 				rel, release, reference, remedy))

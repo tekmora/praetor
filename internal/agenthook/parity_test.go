@@ -24,6 +24,39 @@ import (
 // exactly as long as that file: the change that deletes the adapters deletes this test.
 var pythonGuard = filepath.Join("..", "..", ".config", "agent", "hooks", "block_evasion.py")
 
+// hookTreeFolders hold every Python file a client-started hook script imports at run time: the
+// guard runs helper_guard from its folder by path and imports launch, checkpoint_session and
+// common from the Lefthook scripts; helper_guard imports praetor_hook beside it.
+var hookTreeFolders = []string{".config/agent/hooks", ".config/lefthook/scripts"}
+
+// guardFixture writes a modified engine guard beside the helpers it imports at run time, as a
+// checkout lays them out: a fixture with only some of them runs into the guard's refusal (exit
+// 2) or an import error, never into the policy the test means to exercise.
+func guardFixture(t *testing.T, data []byte) string {
+	t.Helper()
+	root := t.TempDir()
+	const guard = ".config/agent/hooks/block_evasion.py"
+	for _, folder := range hookTreeFolders {
+		names, err := filepath.Glob(filepath.Join("..", "..", filepath.FromSlash(folder), "*.py"))
+		if err != nil || len(names) == 0 {
+			t.Fatalf("list %s: %v (%d files)", folder, err, len(names))
+		}
+		for _, name := range names {
+			base := filepath.Base(name)
+			if strings.HasPrefix(base, "test_") {
+				continue
+			}
+			body, err := os.ReadFile(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeHookFile(t, root, folder+"/"+base, string(body))
+		}
+	}
+	writeHookFile(t, root, guard, string(data))
+	return filepath.Join(root, filepath.FromSlash(guard))
+}
+
 // guardEnvironment is the child environment of the Python guard: enough to start an
 // interpreter on every OS, and none of the Lefthook variables the guard itself judges.
 func guardEnvironment(extra ...string) []string {
@@ -208,21 +241,18 @@ func TestParityRefusalTextSurvivesTheWindowsNewline(t *testing.T) {
 // silent where the engine refuses, while unreadable input only has to share the prefix.
 func TestRefusalDriftFailsOnAChangedWord(t *testing.T) {
 	interpreter := testsupport.PythonInterpreter(t)
-	source, err := os.ReadFile(pythonGuard)
-	if err != nil {
-		t.Fatal(err)
-	}
-	drifted := bytes.Replace(source, []byte("verification evasion prohibited"), []byte("verification evasion refused"), 1)
-	if bytes.Equal(drifted, source) {
-		t.Fatal("the guard no longer carries the evasion refusal this test changes")
-	}
-	script := filepath.Join(t.TempDir(), "block_evasion.py")
-	if err := os.WriteFile(script, drifted, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	source := readPythonSource(t, pythonGuard)
+	drifted := []byte(source.mutant(t, "verification evasion prohibited", "verification evasion refused"))
+	script := guardFixture(t, drifted)
 	evasion := refusalCases()[0]
 	python := runGuardScript(t, interpreter, script, commandPayload(t, map[string]any{"tool_input": map[string]string{"command": evasion.command}}), nil, guardEnvironment())
-	if python.exit == 0 || refusalDrift(evasion.name, python.stderr, evasion.want) == "" {
+	// The drift must come from the changed word, not from a guard that failed to start: a
+	// traceback or an exit other than the guard's own refusal would fail this comparison for
+	// the wrong reason, as it did while the fixture lacked the helpers.
+	if bytes.Contains(python.stderr, []byte("Traceback")) || !bytes.Contains(python.stderr, []byte("verification evasion refused")) {
+		t.Fatalf("the changed guard did not run to its refusal: exit %d, stderr %q", python.exit, python.stderr)
+	}
+	if python.exit != 1 || refusalDrift(evasion.name, python.stderr, evasion.want) == "" {
 		t.Errorf("a changed refusal word passed the comparison: exit %d, stderr %q", python.exit, python.stderr)
 	}
 	if refusalDrift("silent", nil, evasion.want) == "" {
@@ -240,12 +270,8 @@ var pythonRawString = regexp.MustCompile(`(?m)^\s*r"([^"\n]*)",\s*$`)
 // pythonPatternList returns the r"..." entries of the named list in the Python guard.
 func pythonPatternList(t *testing.T, name string) []string {
 	t.Helper()
-	data, err := os.ReadFile(pythonGuard)
-	if err != nil {
-		t.Fatal(err)
-	}
 	// A Windows checkout under core.autocrlf writes CRLF; the committed blob is LF.
-	text := strings.ReplaceAll(string(data), "\r\n", "\n")
+	text := readPythonSource(t, pythonGuard).lf
 	_, rest, found := strings.Cut(text, "\n"+name+" = [\n")
 	body, _, closed := strings.Cut(rest, "\n]\n")
 	if !found || !closed {
@@ -274,16 +300,13 @@ func TestPythonGuardCarriesTheBuiltinEvasionList(t *testing.T) {
 // The guard's declared prefilter must match the canonical Go rule, including its
 // binding to the last evasion pattern. Runtime replay covers the actual verdicts.
 func TestPythonGuardCarriesTheRequiredLiterals(t *testing.T) {
-	data, err := os.ReadFile(pythonGuard)
-	if err != nil {
-		t.Fatal(err)
-	}
+	text := readPythonSource(t, pythonGuard).lf
 	quoted := make([]string, 0, len(privilegeNames))
 	for _, name := range privilegeNames {
 		quoted = append(quoted, strconv.Quote(name))
 	}
 	want := "RULE_PREFILTERS = {BLOCKED_PATTERNS[-1]: (" + strings.Join(quoted, ", ") + ")}"
-	if !strings.Contains(string(data), want) || builtinEvasion[len(builtinEvasion)-1] != privilegeCommandSource {
+	if !strings.Contains(text, want) || builtinEvasion[len(builtinEvasion)-1] != privilegeCommandSource {
 		t.Fatal("guard prefilter differs from the Go privilege rule")
 	}
 }
@@ -301,15 +324,12 @@ func TestPythonGuardCarriesTheBuiltinDevRootRule(t *testing.T) {
 // pythonRawConstant returns the text of a top-level `NAME = r"..."` line of the Python guard.
 func pythonRawConstant(t *testing.T, name string) string {
 	t.Helper()
-	data, err := os.ReadFile(pythonGuard)
-	if err != nil {
-		t.Fatal(err)
-	}
-	match := regexp.MustCompile(`(?m)^` + name + ` = r"([^"\n]*)"\r?$`).FindSubmatch(data)
+	text := readPythonSource(t, pythonGuard).lf
+	match := regexp.MustCompile(`(?m)^` + name + ` = r"([^"\n]*)"$`).FindStringSubmatch(text)
 	if match == nil {
 		t.Fatalf("%s has no raw string constant %s", pythonGuard, name)
 	}
-	return string(match[1])
+	return match[1]
 }
 
 // TestPythonGuardCarriesTheReadOnlyExemption holds praetor's own Python guard to the engine's
@@ -330,15 +350,12 @@ func TestPythonGuardCarriesTheReadOnlyExemption(t *testing.T) {
 // pythonIntConstant returns the value of a top-level `NAME = <digits>` line of the Python guard.
 func pythonIntConstant(t *testing.T, name string) string {
 	t.Helper()
-	data, err := os.ReadFile(pythonGuard)
-	if err != nil {
-		t.Fatal(err)
-	}
-	match := regexp.MustCompile(`(?m)^` + name + ` = ([0-9]+)\r?$`).FindSubmatch(data)
+	text := readPythonSource(t, pythonGuard).lf
+	match := regexp.MustCompile(`(?m)^` + name + ` = ([0-9]+)$`).FindStringSubmatch(text)
 	if match == nil {
 		t.Fatalf("%s has no integer constant %s", pythonGuard, name)
 	}
-	return string(match[1])
+	return match[1]
 }
 
 // TestPythonGuardCarriesTheScanBounds holds praetor's own Python guard to the scan bounds the
@@ -822,10 +839,7 @@ func TestEvasionArgumentUncertaintyMutant(t *testing.T) {
 // TestParityEvasionArgumentUncertaintyMutant proves canonical masking needs splitting state.
 func TestParityEvasionArgumentUncertaintyMutant(t *testing.T) {
 	interpreter := testsupport.PythonInterpreter(t)
-	source, err := os.ReadFile(pythonGuard)
-	if err != nil {
-		t.Fatal(err)
-	}
+	source := readPythonSource(t, pythonGuard)
 	for _, tc := range []struct {
 		name, replacement, command string
 	}{
@@ -833,16 +847,10 @@ func TestParityEvasionArgumentUncertaintyMutant(t *testing.T) {
 		{"pre-subcommand uncertainty", "bool(self.git_command) and self.word_splitting", roundNineSegmentCases()[0].command},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mutant := strings.Replace(string(source),
+			mutant := source.mutant(t,
 				"self.arguments_uncertain |= self.command_word_seen and self.word_splitting",
-				"self.arguments_uncertain |= "+tc.replacement, 1)
-			if mutant == string(source) {
-				t.Fatal("argument uncertainty mutation did not change the guard")
-			}
-			script := filepath.Join(t.TempDir(), "mutant_block_evasion.py")
-			if err := os.WriteFile(script, []byte(mutant), 0o600); err != nil {
-				t.Fatal(err)
-			}
+				"self.arguments_uncertain |= "+tc.replacement)
+			script := guardFixture(t, []byte(mutant))
 			payload := commandPayload(t, map[string]any{"tool_input": map[string]string{"command": tc.command}})
 			fixed := runGuardScript(t, interpreter, pythonGuard, payload, nil, guardEnvironment())
 			planted := runGuardScript(t, interpreter, script, payload, nil, guardEnvironment())
@@ -857,19 +865,9 @@ func TestParityEvasionArgumentUncertaintyMutant(t *testing.T) {
 // TestParityEvasionUnknownArgumentsMutant proves both exact examples need explicit refusal.
 func TestParityEvasionUnknownArgumentsMutant(t *testing.T) {
 	interpreter := testsupport.PythonInterpreter(t)
-	source, err := os.ReadFile(pythonGuard)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mutant := strings.Replace(string(source),
-		"if self.git_command and self.arguments_uncertain and not self.stack:", "if False:", 1)
-	if mutant == string(source) {
-		t.Fatal("unknown argument refusal mutation did not change the guard")
-	}
-	script := filepath.Join(t.TempDir(), "mutant_block_evasion.py")
-	if err := os.WriteFile(script, []byte(mutant), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	source := readPythonSource(t, pythonGuard)
+	mutant := source.mutant(t, "if self.git_command and self.arguments_uncertain and not self.stack:", "if False:")
+	script := guardFixture(t, []byte(mutant))
 	for _, tc := range roundTenSegmentCases()[:2] {
 		t.Run(tc.name, func(t *testing.T) {
 			payload := commandPayload(t, map[string]any{"tool_input": map[string]string{"command": tc.command}})

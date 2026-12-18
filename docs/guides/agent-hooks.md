@@ -16,7 +16,169 @@ payloads (see [Parity](#parity-with-the-python-guard)).
 The subagent text rows are tracked now. `.claude/settings.json`, `.codex/hooks.json` and
 `.gemini/settings.json` reach this entrypoint through the skew guard
 `.config/agent/hooks/praetor_hook.py`; `.agents/plugins/praetor/hooks.json` reaches it
-through the guard's copy in the plugin directory. The guard exists so that an engine older
+through the guard's copy in the plugin directory. Both start the engine through `launch.py`,
+which hands the command to the operating system unchanged. A missing or unusable `launch.py` (one
+that does not import, lacks a callable `run` or `popen`, or cannot start a process and report its
+exit) refuses the guarded call by name, in the
+form the event reads: AGY gets a `deny` for `pre-tool` and `pre-dispatch`, a
+`continue` for the first `stop` and `{}` for a repeated one, and the message as an injected step
+for `prompt`; Claude Code, Codex and Gemini CLI get exit 2 with the reason on stderr, a repeated
+`stop` gets the `continue: false` halt, and a repeated `post-return` is not blocked again
+(`MissingLaunchModule` in `scripts/test_praetor_hook.py`). When no engine serves `stop` and the
+launcher hands it to `checkpoint.py`, the launcher reads the payload itself and passes it on, and
+halts a repeated `stop` that the adapter refuses with exit 2, whatever the reason
+(`test_a_repeated_stop_the_adapter_refuses_is_halted_not_looped`). The other Python scripts a
+client starts under `.config/agent/hooks/` (`command_guard.py`, `codex_pre_tool.py`,
+`checkpoint_scope.py`, `checkpoint.py`, `cloud_bootstrap.py` and `block_evasion.py`) share one
+entry block. It runs `helper_guard.py` from the script's own folder by its file path (`runpy`),
+never by a search of `sys.path`: a `helper_guard.py` of another checkout on `PYTHONPATH` must not
+judge this one, and a missing file is a refusal. The guard then puts its own folder and
+`.config/lefthook/scripts` at the front of `sys.path`, in front of anything `PYTHONPATH` put there
+and even when `PYTHONSAFEPATH`, `-P` or `-I` left them off, and takes each helper (`praetor_hook.py`,
+`launch.py`, `checkpoint_session.py`, `common.py`, and `command_guard.py` where a script imports it)
+only from that file of this checkout: the folder that holds the helper is put first as the helper
+is imported, so a same-named file in the other folder never outranks it
+(`test_a_same_named_file_in_the_other_folder_never_outranks_a_helper`), and a module of the same name
+that comes from another folder, or that was imported before the guard ran, is a refusal naming the
+helper. The block calls it under a catch-all for `Exception` and `SystemExit` (a guard that ends the
+interpreter with `sys.exit(0)` would otherwise pass the call) before the script imports anything from
+`.config/lefthook/scripts`. When `praetor_hook.py` (the guard's own launcher, which judges the smoke
+call and gives the answer of a refusal), `launch.py`, `checkpoint_session.py` or
+`common.py` is missing, empty, cut short or broken, when `launch.py` lacks `taskkill` (`common.py`
+calls it on a timeout under Windows), when `launch.py` cannot run one process
+(`helper_guard.py` starts the interpreter once as a smoke test; a `run` that raises or exits with
+`SystemExit` fails it), when `command_guard.py` is missing or broken for the two scripts that
+import it, or when `helper_guard.py` itself is missing, cut short or raises, the script exits 2 with
+one reason line naming the file and no traceback, because an uncaught import error exits 1 and every
+client reads that as "go on". Every script's entry block puts the error text of a guard that raises
+on that one line, printable, whatever its length and line breaks, the whole line at most 300
+characters (the fixed words of the line are reserved before the error is cut)
+(`test_every_guarded_script_names_a_guard_error_on_one_bounded_line`,
+`test_the_adapter_names_a_guard_error_on_one_bounded_line`). A repeated `Stop` or `AfterAgent`
+that `helper_guard.py` refuses gets the same halt as above instead of exit 2, so the turn cannot
+loop
+(`test_a_repeated_stop_is_halted_when_a_helper_is_missing` and
+`test_a_repeated_stop_is_halted_when_the_guard_itself_is_missing` in
+`.config/lefthook/scripts/test_checkpoint.py` run `praetor_hook.py ... stop` with no engine). When
+`praetor_hook.py` is the file the guard cannot serve (missing, broken, empty, cut before the names
+the answer takes, or replaced in `sys.modules` by another checkout's), no launcher can form the
+answer, and the guard reads the payload from descriptor 0 itself (at most 1 MiB and 2 seconds) and
+writes the same `continue: false` line for a repeated stop; every other call, a first stop included,
+is refused with exit 2 (`test_a_repeated_stop_is_halted_when_the_launcher_is_unusable`). A launcher
+that passes that check and then raises, after it drained the payload, leaves stdin spent: the guard
+halts a repeated stop from the payload it was handed and records the refusal once, never exit 2
+(`test_a_launcher_that_raises_still_halts_a_repeated_stop`,
+`test_a_refusal_is_recorded_once_whichever_answer_forms_it`). A helper's error text is put on one
+line, line breaks and other non-printable characters turned into spaces, where it leaves for stderr
+and the answers (`test_a_helper_error_with_a_line_break_stays_one_reason_line`). Every line a refusal
+writes (the stderr line of each guarded script and of the launcher, a notice that a marker or a launch
+could not be handled) and every `stopReason` and `systemMessage` of a halt is one printable line of at
+most 300 characters in all: the fixed words stay whole and the error text is cut to the room they
+leave (`test_every_line_of_a_refusal_is_one_line_of_at_most_300_characters`, which holds the bound
+exactly, no slack). The launcher's other lines (the usage line, a skip, the fall back to the checkpoint
+adapter, an engine that did not answer) are written by the same function, so they are one bounded line too
+(`test_every_line_the_launcher_writes_is_one_bounded_line`). A stderr that cannot take a line, closed as
+`2>&-` closes it or a pipe whose reader is gone, takes none and is dropped, so that the flush at exit of the
+bytes it refused cannot end the process with exit 120 instead of the exit the call chose: the exit code
+and the answer on stdout stay the refusal's, in every script and in the launcher
+(`test_a_stderr_that_is_closed_never_changes_the_answer_of_a_refusal`,
+`test_a_stderr_whose_reader_is_gone_never_changes_the_answer_of_a_refusal`, which start every guarded
+script and the launcher on a real pipe whose read end is closed, with a helper, the guard or the launcher
+missing; `test_the_usage_line_and_a_skip_never_change_the_exit_of_a_call` holds the usage line and a skip
+to it). Every other line a hook script writes to stderr goes through a writer with the same property,
+and none is cut or put on one line: the diagnostic of the shared job that rejected a call (`command_guard.py`,
+which `codex_pre_tool.py` and `checkpoint_scope.py` share), the block text of `block_evasion.py`, the
+diagnostics of the checkpoint adapter (`say_text`), and the lines of `detect_loop.py` and
+`pre_agent_dispatch.py` are the reason the agent reads
+(`test_the_lines_of_command_guard_never_change_the_exit_of_a_refused_call`,
+`test_the_other_writers_of_the_guarded_hooks_keep_their_exit_when_stderr_cannot_take_a_line`, which start
+each of them on a closed descriptor 2 and on a pipe whose reader is gone, and
+`test_no_hook_script_writes_to_stderr_outside_its_writer`, which finds a `sys.stderr.write` or a
+`print(file=sys.stderr)` outside a writer in any script of `.config/agent/hooks`). The guard's copies
+of the launcher's drain bounds and halt form are pinned equal to the launcher's
+(`test_helper_guard_drains_and_halts_as_the_launcher_does`).
+
+The receipt of a Claude `Agent` launch (`claude dispatch-receipt`) is where the engine compares the
+launch prompt with the read-only projection. When it cannot be run through the launcher, the guarded
+scripts and the launcher say one thing, in one wording: the launch is unconfirmed and its receipt run
+unknown, never that the receipt did not run. `praetor_hook.py` says it when `launch.py` is missing or
+unusable: the launcher refuses the receipt as before and adds one stderr line naming the launch by the
+agent's description (its `tool_use_id` without one) and the native `agentId` of the receipt, each
+printable and bounded to 40 output characters once quoted (the bound is on the escaped text, so a
+backslash or a quote in it counts as two; an astral character is one), and telling the parent to
+stop that agent if its brief asked for read-only work; with both names at their bound the line is
+299 characters, so no part of it is cut by the 300-character bound
+(`test_a_receipt_the_launcher_cannot_run_names_the_unchecked_launch`).
+When `praetor_hook.py` is itself the file the checkpoint guard refuses, in any state (missing, a
+syntax error, raising as it imports, empty, cut at a statement boundary so that it loads and lacks
+names, or older than the names the guard asks for), the guard cannot tell whether the receipt ran:
+the receipt row starts that file directly, the guard's own import can be rejected for a file that is
+intact (a module of the same name that another checkout's `sitecustomize` loaded first), and a
+launcher that lacks a name may still serve the receipt. So the guard says the same line, word for
+word, for every guarded script that sees the receipt
+(`test_a_receipt_the_launcher_file_cannot_serve_is_named_unconfirmed_by_the_guard`,
+`test_a_receipt_the_guard_cannot_confirm_is_never_called_unrun`,
+`test_a_launcher_that_loads_and_lacks_names_still_serves_the_receipt_it_is_asked`;
+`test_helper_guard_says_the_unchecked_launch_the_launcher_says` holds the whole line equal, with a
+description that begins past the scan bound and one whose characters the quoting doubles, which both
+copies cut on the escaped text). The guard says nothing for a `launch.py` that only the guard refuses
+(no `taskkill`), which the launcher still serves, nor for a helper the receipt row does not run
+through (`test_the_guard_never_claims_an_unrun_receipt`).
+
+The launcher that cannot run the release of a correlation row marks the row for the engine. The
+abort of a dispatch (`claude dispatch-abort`) and the return of an agent (`claude post-return`)
+free their row; with `launch.py` unusable the row stays, and a returned agent's binding would
+outlive it by up to 24 hours. `praetor_hook.py` then asks the `helper_guard.py` beside it to leave
+`doomed-<sha256 of client, session and id joined by NUL bytes>.mark` in the correlation store,
+named by the payload's `session_id` and `tool_use_id` (abort) or `agent_id` (return): the digest
+in the row's own name. The abort is marked at once; a return only when it is the agent's repeated
+one (`stop_hook_active` true), because the first refused return exits 2 and keeps the agent running
+with its row in use (`test_a_first_return_of_an_agent_marks_no_row`). A payload without a usable
+session or id gets no marker, and a stderr line says so: no row is guessed. A marker is left only
+for a row that exists, in any of its three states, and at most 128 stand at once (`DOOMED_LIMIT`,
+the engine's row cap): a row that is gone needs none, and a store of markers would only fill it
+(`test_a_marker_is_left_only_for_a_row_that_exists_and_never_past_the_cap`). A row with no
+marker finds the cap reached before it writes and leaves none, so a full store is never written to
+and a refusal that says it did not mark never leaves a marker standing for a moment
+(`test_refusals_at_a_full_cap_report_a_marker_only_if_one_stands`); the marker is left and the count
+taken again after, and a refusal that finds the cap passed takes its own marker back, so refusals that
+run at once cannot all pass a count made before any wrote
+(`test_refusals_that_run_at_once_never_leave_the_marker_cap_passed`). What the call returns is whether
+the marker stands once it is done, read again after the count, so a marker another refusal took back is
+never reported standing (`test_a_marker_that_another_refusal_takes_back_is_never_reported_standing`). A row whose marker
+stands already is marked and its marker refreshed (touched), whatever the count: the cap rules the
+creation of a marker and a marker that stands takes no new slot
+(`test_the_marker_of_a_row_counts_for_it_never_against_it`). With no store there is
+no row to mark, and an installed plugin copy, which sits beside no guard, says it marked nothing
+(`test_a_launcher_that_cannot_release_a_row_marks_it_doomed`,
+`test_a_marker_without_a_store_or_a_guard_is_said_not_written`). What the refusal leaves undone is
+said on a best-effort basis: a notice or marker that raises (a `.git` pointer file naming a path
+with a NUL) is one stderr line of at most 300 characters, printable, with the line breaks of the
+error text turned into spaces, and the answer the client reads is given all the same, never exit 1
+(`test_a_refusal_notice_that_fails_never_changes_the_answer`). The adapter's own marker writer
+also catches the `RuntimeError` that `Path.resolve` raises on a symlink loop before Python 3.13
+(`OSError` after it), so a `.git` pointer that loops cannot turn a refusal into exit 1
+(`test_a_symlink_loop_in_the_git_pointer_never_changes_the_exit_of_a_missing_guard`). The engine evicts doomed rows first
+and removes a marker with its row (see below). The marker's prefix, suffix, store folder, row kinds
+and bounds are literals in `helper_guard.py`, and `TestDoomedMarkerSpellingIsThePythonOne` holds
+each equal to the engine's, so a spelling the engine would not read fails a test instead of
+marking nothing; `TestLauncherReleasesNameTheRowsTheEngineFrees` does the same for the two rows
+the launcher marks and the payload members that name them.
+
+A refused tool event (`PostToolUse`, `AfterTool`) of a session also leaves the incomplete-record
+marker that makes the next stop judge every recent worktree instead of trusting that session's
+owned set ([checkpoint cadence](checkpoint-cadence.md);
+`test_a_refused_tool_event_keeps_the_next_stop_conservative`). When `helper_guard.py` is the file
+that is missing or broken, `checkpoint.py` leaves the same marker itself with the standard library
+alone, and a test holds the two writers equal
+(`test_a_missing_guard_still_leaves_the_marker_of_a_refused_tool_event`,
+`test_the_adapter_leaves_the_marker_the_guard_leaves`; the guard spells `RECORDING` as the adapter's
+events less its stops, `test_helper_guard_spells_the_events_as_the_adapter_does`). A session id
+that has no UTF-8 form names no marker and does not stop the guard from halting a repeated stop
+(`test_a_repeated_stop_is_halted_for_a_session_id_with_no_utf8_form`), and a `.git` pointer file
+is read as Git reads it, so a path with U+2028 or a line break in it keeps its full
+length (`test_helper_guard_reads_a_git_pointer_as_git_does`). The
+The guard exists so that an engine older
 than a row can never block a client ([Rollout](#rollout-engine-skew-never-blocks-a-client)).
 
 ## Registrations in use today
@@ -231,11 +393,11 @@ AGY binary). A plugin found in a workspace runs from `.agents/plugins/praetor/`;
 installed for a user is a copy under the AGY configuration root, outside any checkout
 (`~/.gemini/config/plugins/praetor/`, measured on a Linux host with AGY 1.2.11, whose
 changelog resolves plugin variables to "the final installation directory"). So the plugin
-carries its own copy of the guard, `.agents/plugins/praetor/praetor_hook.py`, and its row
-names that file relative to the plugin directory. Both copies sit three directories below the checkout root,
+ships `praetor_hook.py` and `launch.py` together beside `hooks.json`. The repository guard
+uses `.config/lefthook/scripts/launch.py`. Both tracked guards sit three directories below the checkout root,
 so inside a checkout the plugin copy finds the same `bin/praetorctl`.
-`TestPluginLauncherIsTheTrackedLauncher` fails when the copy differs from the canonical
-guard by one byte. `TestRegistrationTableMatchesTheTrackedClientFiles` and
+`TestPluginLauncherIsTheTrackedLauncher` compares both plugin files byte for byte with their
+canonical sources. `TestRegistrationTableMatchesTheTrackedClientFiles` and
 `TestAgyDispatchRegistrationMatchesTrackedPlugin` pin each tracked string to its form.
 
 ## One invocation
@@ -479,19 +641,39 @@ denied launches remove their pending row. A pending row otherwise expires after 
 minutes; an active agent row expires after 24 hours.
 
 The store holds at most 128 rows (`MaxCorrelationEntries`,
-`internal/agenthook/correlation.go`). A launch at that cap evicts the least recently
-written row instead of refusing, so bindings leaked by agents killed before `SubagentStop`
-never shut off later launches. An evicted agent is unowned, so its return is a stated skip.
+`internal/agenthook/correlation.go`). A launch at that cap evicts rows instead of refusing, so
+bindings leaked by agents killed before `SubagentStop` never shut off later launches. It evicts
+stale reservations (rows without a launch receipt that are older than the two-minute grace of a
+launch in flight, which a failed launcher leaves behind when it runs between the reservation and
+the receipt or abort) before every other row, the least recently written first, so one failed
+launch never costs an unrelated live agent its binding; a bound row goes only when no stale
+reservation is left. A reservation inside the grace is a launch whose receipt has not run yet
+(parallel `Agent` calls reserve before either receipt). The grace keeps it out of the stale
+class, which goes first; it is no promise that the reservation survives: it ranks by age with the
+bound rows no marker names, at the same priority, so at the cap an older reservation can still go
+before a newer binding a killed agent leaked, and its receipt then finds no row. An evicted agent
+is unowned, so its return is a stated skip.
+A row a refused release left behind (see the doomed markers above) is the first to go, before any
+other row, and its marker goes with it; a marker whose row is gone, or older than 24 hours, is
+removed by the next sweep (`TestCorrelationStoreEvictsDoomedRowsFirst`,
+`TestCorrelationStoreSweepsDoomedMarkers`, `TestCorrelationRowNamesAreTheOnesTheHookScriptsSpell`).
 Each sweep also removes an atomic-write temporary file older than the two-minute lock lease,
 which a writer killed mid-write leaves behind. Only rows count against the cap: temporary
 files and entries Praetor did not write do not, and the sweep leaves the latter alone. One
-sweep reads at most 1,024 directory entries (`correlationScanLimit`); a directory with more
-fails closed with that bound in the error rather than being read in part. To reset the store
+sweep reads at most 1,024 directory entries that are no doomed marker (`correlationScanLimit`),
+and up to 1,024 more for markers (`correlationMarkerLimit`): a directory with more fails closed
+with that bound in the error, which names both what can pass it (files Praetor did not write, and
+doomed markers), rather than being read in part, while markers whose rows are gone are
+Praetor's own and are swept, so they never refuse a launch before the sweep removes them
+(`TestCorrelationStoreTakesALaunchPastAMarkerFlood`). To reset the store
 by hand, delete the `praetor/agenthook-correlations` directory under the path
 `git rev-parse --git-common-dir` prints. Every bound agent then reports as unowned, and the
 next launch creates the directory again (`TestCorrelationStoreEvictsOldestAtCapacity`,
+`TestCorrelationStoreEvictsReservationsBeforeBindings`,
+`TestCorrelationStoreRanksAReservationByTheGrace`,
 `TestCorrelationStoreFullOfRowsSurvivesDebris`, `TestCorrelationStoreScanBoundIsNotTheRowCap`,
-`TestClaudeDispatchSurvivesAFullStoreOfLeakedBindings`).
+`TestClaudeDispatchSurvivesAFullStoreOfLeakedBindings`,
+`TestClaudeParallelLaunchesAtCapacityKeepTheirReceipts`).
 
 Every store operation takes the lock file `.lock` in that directory for one sweep and one
 atomic write, so parallel launches queue on it. A hook waits up to five seconds for the lock

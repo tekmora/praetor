@@ -22,6 +22,66 @@ MAX_WORKTREE_ACTIONS = 10
 OPEN_ITEMS_LIMIT = 1024 * 1024
 SESSION_ENV = "PRAETOR_CHECKPOINT_SESSION"
 MAX_RECORD_BYTES = 512 * 1024
+# Beside a session's record, an empty file with this suffix says the record is incomplete: a tool
+# event the hook guard refused never recorded its worktree (.config/agent/hooks/helper_guard.py
+# writes it, and .config/agent/hooks/checkpoint.py when the guard is the file it cannot load;
+# test_checkpoint.py holds the spellings equal). Each refusal touches the marker. A stop reads no
+# owned set while it stands, and drops it only when it returns not due (_clear_incomplete_marker).
+# A stop drops the marker under the lock of that marker: it creates the lock (exclusively) before it
+# renames the marker to a claim, named for that call alone (the marker's name, CLAIM_SUFFIX, the
+# process and a nonce), and removes the lock once it has unlinked the claim or put the marker
+# back. Overlapping stops never share a claim: the one that finds the lock held leaves the marker
+# for the next. The lock, the claims and a generation counter stand in a folder of their own below
+# the sessions folder (CLAIM_FOLDER), so the session records never count against CLAIM_SCAN_LIMIT.
+# A reader takes the marker for unresolved while the marker, a claim of it, or the lock stands, read
+# in that order and the lock last: the lock outlives every moment at which the marker is away. The
+# three reads are not one instant, so the reader also reads the generation around them: the stop
+# makes it odd (a claim is in progress) before it renames the marker and even again, one step
+# further, after the marker is back, so a reader whose reads overlapped any part of a claim sees the
+# generation differ or odd, and takes the marker for unresolved (_marker_stands). A claim or a
+# lock that stays (an interruption, a failed restore) stands for the marker; the next stop puts the
+# marker back before it reads the record, and removes a lock whose owner is gone or that is older
+# than LOCK_MAX_AGE (_recover_marker_claim). A lock dated in the future is as stale as an old one, a
+# lock token nobody can read (undecodable bytes, no number, a number no process has) is judged by
+# its age alone, and a generation file that holds no number is written again with a fresh even one
+# once no live stop holds the lock (_settle_generation). Claim folder entries nobody reads any more
+# (the generation file of a marker that does not stand, the temporary file of a killed write) are
+# removed once they are idle for GENERATION_MAX_AGE (LOCK_MAX_AGE for the temporary file), as the
+# claim of a stop is unlinked and by every stop's recovery (_prune_claim_files). A generation file
+# is never removed with the claim: a reader that read it absent before a claim, and absent again
+# after the claim cleared the marker, could not tell that a claim ran between its reads.
+INCOMPLETE_SUFFIX = ".incomplete"
+CLAIM_SUFFIX = ".clear"
+CLAIM_FOLDER = "claims"
+LOCK_SUFFIX = ".lock"
+GENERATION_SUFFIX = ".generation"
+# How often a reader looks again when a stop's claim overlapped its reads, before it reads the
+# marker as unresolved.
+READ_ATTEMPTS = 3
+# The longest a stop runs is its client's timeout (90 s); a lock older than that has no live owner.
+LOCK_MAX_AGE = 90
+# The most entries of the claim folder read to find the claims of a marker; more is unresolved.
+CLAIM_SCAN_LIMIT = 65536
+# A generation file holds one to this many ASCII digits (a stop adds two per claim, and a number a
+# recovery writes is the clock's seconds doubled: twenty digits hold them all); anything else
+# (empty, a letter, a longer run, which int() refuses past 4300 digits) holds no number.
+GENERATION_DIGITS = 20
+# A lock token is read from at most this many bytes: the token a stop writes is under forty.
+LOCK_TOKEN_LIMIT = 256
+# A claim folder entry nobody reads any more goes after this many seconds untouched
+# (_prune_claim_files): the generation file of a marker that does not stand, as long as the window
+# a stop looks back on, and the temporary file of a generation write that was killed after
+# LOCK_MAX_AGE, longer than any write.
+GENERATION_MAX_AGE = 24 * 60 * 60
+# The most entries one stop removes from the claim folder.
+PRUNE_LIMIT = 256
+# The names of a claim folder's own files: <marker>.generation, its temporary files
+# (<marker>.generation.<pid>-<nonce>), and the claims and the lock of a marker (group 1 is the
+# marker).
+GENERATION_FILE_RE = re.compile(
+    r"([0-9a-f]{16}\.incomplete)\.generation(\.[0-9]+-[0-9a-f]{8})?"
+)
+CLAIMING_FILE_RE = re.compile(r"([0-9a-f]{16}\.incomplete)(?:\.clear|\.lock)")
 OWNERSHIP_UNKNOWN_REASON = "worktree ownership unknown: judged by recent activity"
 SESSION_HASH_RE = re.compile(r"^[0-9a-f]{16}$")
 # The hook has no session-start timestamp; recent Git admin-file activity stands in for
@@ -976,16 +1036,22 @@ def _recent_unnamed_worktrees(root, common_dir, open_text, now, owned=None):
     return candidates
 
 
-def _session_owned_worktrees(common_dir):
-    """Return set of resolved worktree paths owned by session, or None if unknown."""
+def _session_files(common_dir):
+    """(record file, incomplete marker) of the session this stop runs for, or None without one."""
     session_hash = os.environ.get(SESSION_ENV, "").strip().lower()
     if not SESSION_HASH_RE.fullmatch(session_hash):
         return None
-    record_file = (
-        common_dir / "praetor-checkpoint" / "sessions" / f"{session_hash}.json"
+    sessions = common_dir / "praetor-checkpoint" / "sessions"
+    return (
+        sessions / f"{session_hash}.json",
+        sessions / f"{session_hash}{INCOMPLETE_SUFFIX}",
     )
+
+
+def _read_session_record(record):
+    """The set of resolved worktree paths the record file names, or None when it cannot be read."""
     try:
-        with record_file.open("rb") as stream:
+        with record.open("rb") as stream:
             raw = stream.read(MAX_RECORD_BYTES + 1)
         if len(raw) > MAX_RECORD_BYTES:
             return None
@@ -995,6 +1061,426 @@ def _session_owned_worktrees(common_dir):
         return {str(Path(p).resolve()) for p in data if isinstance(p, str)}
     except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return None
+
+
+def _session_ownership(common_dir):
+    """(set of resolved worktree paths owned by the session or None if unknown, cause).
+
+    A session whose record is marked incomplete owns nothing the record can name: the stop judges
+    every recent worktree instead, as it does without a record. The cause is "" unless the folder
+    of the claims cannot be read whole, which the reason of the stop names (_unreadable_cause).
+    """
+    files = _session_files(common_dir)
+    if files is None:
+        return None, ""
+    try:
+        if _marker_stands(files[1]):
+            return None, ""
+    except OSError as error:
+        return None, _unreadable_cause(error)
+    return _read_session_record(files[0]), ""
+
+
+def _session_owned_worktrees(common_dir):
+    """Return set of resolved worktree paths owned by session, or None if unknown."""
+    return _session_ownership(common_dir)[0]
+
+
+def _marker_stamp(path):
+    """(modification time in ns, inode) of the marker file at path, or None without one.
+
+    The guard touches the marker on every refused tool event, so the stamp changes with each.
+    """
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return (info.st_mtime_ns, info.st_ino) if path.is_file() else None
+
+
+def _claim_folder(marker):
+    """The folder of marker's claims and lock: below the sessions folder, apart from the records."""
+    return marker.parent / CLAIM_FOLDER
+
+
+def _lock_path(marker):
+    """The lock a stop holds while it claims marker."""
+    return _claim_folder(marker) / (marker.name + LOCK_SUFFIX)
+
+
+def _new_claim(marker):
+    """A claim name for marker that no other call shares: CLAIM_SUFFIX, this process, a nonce."""
+    folder = _claim_folder(marker)
+    folder.mkdir(exist_ok=True)
+    return folder / f"{marker.name}{CLAIM_SUFFIX}-{os.getpid()}-{os.urandom(4).hex()}"
+
+
+def _stands(path):
+    """Whether path stands. Raises OSError for any failure but its absence, so that a path that
+    cannot be told reads as unresolved, never as absent."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _marker_claims(marker):
+    """The claim files of marker that stand, by name. Raises OSError when the claim folder cannot
+    be read whole (unreadable, or more than CLAIM_SCAN_LIMIT entries): the caller then reads it as
+    an unresolved marker. A folder that does not exist holds no claim."""
+    folder = _claim_folder(marker)
+    names = []
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                names.append(entry.name)
+                if len(names) > CLAIM_SCAN_LIMIT:
+                    raise OSError(f"more than {CLAIM_SCAN_LIMIT} entries in {folder}")
+    except FileNotFoundError:
+        return []
+    prefix = marker.name + CLAIM_SUFFIX
+    return [folder / name for name in sorted(names) if name.startswith(prefix)]
+
+
+def _generation_path(marker):
+    """The file that holds the generation of marker's claims."""
+    return _claim_folder(marker) / (marker.name + GENERATION_SUFFIX)
+
+
+def _fresh_generation():
+    """An even generation number that no number of an earlier generation file equals: the clock's
+    seconds, doubled. A file that was removed or written again starts here, never at a number a
+    reader may have read before, so a reader cannot take the new file for the old one.
+    """
+    return 2 * int(time.time())
+
+
+def _generation(marker):
+    """The generation of marker's claims: 0 before any stop claimed it, odd while a stop claims it.
+    Raises OSError when the file is there and holds no number: anything but one to GENERATION_DIGITS
+    ASCII digits, read from at most one byte more."""
+    try:
+        with _generation_path(marker).open("rb") as stream:
+            raw = stream.read(GENERATION_DIGITS + 1)
+    except FileNotFoundError:
+        return 0
+    if not raw.isdigit() or len(raw) > GENERATION_DIGITS:
+        raise OSError("generation file holds no number")
+    return int(raw)
+
+
+def _write_generation(marker, value):
+    """Set the generation of marker's claims to value, atomically: a reader sees the old number or
+    the new one, never a part. The caller holds the lock of marker."""
+    target = _generation_path(marker)
+    temporary = target.with_name(f"{target.name}.{os.getpid()}-{os.urandom(4).hex()}")
+    try:
+        temporary.write_text(
+            str(value), encoding="ascii"
+        )  # caveman:not-applicable protocol-marker
+        os.replace(temporary, target)
+    except OSError:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _marker_stands(marker):
+    """Whether the session's marker stands for ownership that is unresolved: the marker itself, a
+    claim of it (a stop is dropping it, was interrupted, or could not put it back), or the lock of
+    a stop that is claiming it, read in that order, the lock last (the lock is created before the
+    marker goes away and removed after it is back), between two reads of the generation. A claim
+    that overlaps the reads makes the generation odd or different: the reads are made again, and
+    after READ_ATTEMPTS the marker stands. Raises OSError when the claim folder cannot be read
+    whole; the caller reads that as unresolved too."""
+    for _ in range(READ_ATTEMPTS):
+        before = _generation(marker)
+        stands = (
+            marker.is_file()
+            or bool(_marker_claims(marker))
+            or _stands(_lock_path(marker))
+        )
+        if before % 2 == 0 and _generation(marker) == before:
+            return stands
+    return True
+
+
+def _unreadable_cause(error):
+    """The cause the stop's reason names when the claim folder could not be read whole."""
+    text = str(error)
+    if text.startswith("more than"):
+        return f"claim folder holds {text.split(' in ')[0]}"
+    return f"claim folder unreadable: {type(error).__name__}"
+
+
+def _take_lock(marker):
+    """Create the lock of marker, exclusively, and return its token; None when another stop holds
+    it or the folder cannot be written (the marker then stays for the next stop)."""
+    token = f"{os.getpid()} {os.urandom(4).hex()}\n"
+    lock = _lock_path(marker)
+    try:
+        _claim_folder(marker).mkdir(exist_ok=True)
+        descriptor = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(token)  # caveman:not-applicable protocol-marker
+    except OSError:
+        lock.unlink(missing_ok=True)
+        return None
+    return token
+
+
+def _read_lock(lock):
+    """The token the lock file holds: at most LOCK_TOKEN_LIMIT bytes, read as text whatever they are
+    (an undecodable byte is a replacement character, so a token nobody wrote still equals itself).
+    """
+    with lock.open("rb") as stream:
+        return stream.read(LOCK_TOKEN_LIMIT).decode("utf-8", errors="replace")
+
+
+def _drop_lock(marker, token):
+    """Remove the lock of marker if it still holds token: one a recovery took over is another's."""
+    lock = _lock_path(marker)
+    try:
+        if _read_lock(lock) == token:
+            lock.unlink()
+    except OSError:
+        pass  # a lock that stays stands for the marker until a stop finds it stale
+
+
+def _owner_gone(token):
+    """Whether the process a lock token names no longer exists. Windows has no signal 0 (os.kill
+    would end the process): there only the age of the lock tells, and so it does for a token that
+    names no process (no number, or one no process id can be: ValueError, OverflowError).
+
+    A process id is the id of this host's process namespace: a stop of another namespace that shares
+    the Git directory (a container) reads as gone while it lives, so its lock is judged by its owner
+    alone only where one namespace runs every stop; LOCK_MAX_AGE is the bound that holds elsewhere.
+    """
+    if os.name == "nt":
+        return False
+    try:
+        pid = int(token.split()[0])
+        if pid > 0:
+            os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except (ValueError, IndexError, OverflowError, OSError):
+        return False  # no process id (PermissionError: the owner lives)
+    return False
+
+
+def _lock_holder(marker):
+    """(token, stale) of the lock of marker, or None when none stands. Stale: its owner is gone, it
+    is older than LOCK_MAX_AGE, or it is dated in the future (a clock that was set back, a folder on
+    a host that runs ahead): a negative age is stale on every platform, where the owner of a lock
+    cannot be asked (Windows) as much as where it can."""
+    lock = _lock_path(marker)
+    try:
+        info = lock.stat()
+        token = _read_lock(lock)
+    except FileNotFoundError:
+        return None
+    # The clock is read after the lock was: a lock made in between would read as dated in the
+    # future, and a live stop's lock would be taken for stale.
+    age = time.time() - info.st_mtime
+    return token, age < 0 or age > LOCK_MAX_AGE or _owner_gone(token)
+
+
+def _put_back(claim, marker):
+    """Put the marker back from its claim, and never over a marker a refusal made meanwhile.
+
+    A hard link names the claim's file as the marker only where no marker stands (os.link fails
+    with FileExistsError otherwise), and the claim is unlinked after it. A marker that stands is
+    newer than the claim and is the refusal's own evidence: it stays as it is. Replacing it would
+    put back the older file, whose stamp another stop may have read, and that stop would then
+    clear it: the newer refusal would be lost. Any other OSError leaves the claim, which stands
+    for the marker until the next stop settles it."""
+    try:
+        os.link(claim, marker)
+    except FileExistsError:
+        pass  # a newer marker stands: the claim has served
+    claim.unlink()
+
+
+def _settle_claim(claim, marker):
+    """Drop a claim that stands beside its marker, else put the marker back from it."""
+    try:
+        _put_back(claim, marker)
+    except OSError:
+        pass  # the claim stays visible; the next stop settles it
+
+
+def _settled_generation(marker):
+    """The number the generation file of marker is to hold, or None when it holds the right one: the
+    next even number for an odd one, a fresh even number for a file that holds no number.
+    """
+    try:
+        generation = _generation(marker)
+    except OSError:
+        return _fresh_generation()
+    return generation + 1 if generation % 2 else None
+
+
+def _settle_generation(marker):
+    """Make the generation even again after a stop that was interrupted inside its claim, or whose
+    last step failed: no stop holds a live lock here, the claims it left are settled and the marker
+    is back. A generation file that holds no number (empty, a letter, too many digits) is written
+    again with a fresh even number: left alone it would leave every reader of the session with an
+    unresolved marker, and every stop unable to clear it."""
+    try:
+        number = _settled_generation(marker)
+        if number is not None:
+            _write_generation(marker, number)
+    except OSError:
+        pass  # an odd generation stays: readers take the marker for unresolved
+
+
+def _idle_claim_file(entry, claiming, sessions):
+    """Whether entry of the claim folder is a file nothing reads any more: the temporary file of a
+    generation write older than LOCK_MAX_AGE (a killed stop left it), or the generation file of a
+    marker that does not stand (claiming: the markers that have a claim or a lock; sessions: the
+    folder the markers stand in) that nobody touched for GENERATION_MAX_AGE. A file dated that far
+    in the future is as old as any; one dated a little ahead (a file a live stop makes while this
+    runs, a host whose clock runs ahead) is not touched, unlike a lock (_lock_holder), because no
+    stop waits for what this removes."""
+    found = GENERATION_FILE_RE.fullmatch(entry.name)
+    if found is None:
+        return False
+    try:
+        modified = entry.stat(follow_symlinks=False).st_mtime
+    except OSError:
+        return False
+    age = time.time() - modified
+    if found.group(2):
+        return abs(age) > LOCK_MAX_AGE
+    stem = found.group(1)
+    standing = stem in claiming or (sessions / stem).exists()
+    return not standing and abs(age) > GENERATION_MAX_AGE
+
+
+def _claim_folder_entries(marker):
+    """The entries of the claim folder of marker, at most CLAIM_SCAN_LIMIT of them; [] for a folder
+    that cannot be read."""
+    found = []
+    try:
+        with os.scandir(_claim_folder(marker)) as entries:
+            for entry in entries:
+                found.append(entry)
+                if len(found) >= CLAIM_SCAN_LIMIT:
+                    break
+    except OSError:
+        return []
+    return found
+
+
+def _prune_claim_files(marker):
+    """Remove from the claim folder of marker the entries nothing reads any more (_idle_claim_file),
+    at most PRUNE_LIMIT of them: the folder is shared by every session, so what a session that is
+    done left must not fill it. Best effort: a folder that cannot be read, or an entry that cannot
+    be removed, stays for the next stop."""
+    found = _claim_folder_entries(marker)
+    matched = (CLAIMING_FILE_RE.match(entry.name) for entry in found)
+    claiming = {name.group(1) for name in matched if name}
+    sessions, removed = marker.parent, 0
+    for entry in found:
+        if removed >= PRUNE_LIMIT:
+            return
+        if _idle_claim_file(entry, claiming, sessions):
+            try:
+                os.unlink(entry.path)
+                removed += 1
+            except OSError:
+                continue  # it stays for the next stop
+
+
+def _recover_marker_claim(common_dir):
+    """Put the session's marker back when a stop claimed it and did not finish with it.
+
+    A claim that stands without its marker is a stop interrupted after the rename, or one that
+    could not restore a marker a refusal had touched: either way a refusal may have been lost, so
+    the marker is back before the record is read and the next clean stop drops it as usual. A
+    claim beside a marker (a refusal left a new one meanwhile) is dropped: the marker stands for
+    it. A claim that cannot be settled stays, and the readers take it for the marker. A lock that
+    a stop holds now keeps its claim: that stop settles it. A lock whose owner is gone, or that is
+    older than LOCK_MAX_AGE, is a stop interrupted: its claim is settled and the lock removed.
+    """
+    files = _session_files(common_dir)
+    if files is None:
+        return
+    try:
+        holder = _lock_holder(files[1])
+        if holder is not None and not holder[1]:
+            return
+        claims = _marker_claims(files[1])
+    except OSError:
+        return  # unresolved: _session_ownership says so to the readers
+    for claim in claims:
+        _settle_claim(claim, files[1])
+    if holder is not None:
+        _drop_lock(files[1], holder[0])
+    _settle_generation(files[1])
+    _prune_claim_files(files[1])
+
+
+def _clear_incomplete_marker(marker, stamp):
+    """Drop the incomplete marker unless a refused tool event touched it since stamp was read.
+
+    The stop holds the lock of the marker for the whole claim: it creates the lock first, and
+    removes it once the claim is unlinked or the marker is back. A stop that finds the lock held
+    leaves the marker for the next. The marker is claimed by an atomic rename, to a name this call
+    alone holds: a refusal from then on leaves a new marker, and one that touched the old marker
+    earlier shows in the claim's stamp, which puts the marker back. Clearing by path alone would
+    lose a refusal that arrived while the stop judged the worktrees. A claim that stays (an
+    interruption, a failed restore) stands for the marker: the next stop puts the marker back.
+    """
+    token = _take_lock(marker)
+    if token is None:
+        return
+    try:
+        generation = _generation(marker) or _fresh_generation()
+        _write_generation(
+            marker, generation + 1 - generation % 2
+        )  # odd: a claim is in progress
+        _claim_and_clear(marker, stamp)
+        _write_generation(
+            marker, generation + 2 - generation % 2
+        )  # even: a further step
+        # What nothing reads any more goes with the claim, but never this marker's generation file:
+        # a reader that read it absent before the claim and finds it absent again after it would
+        # take the two reads for one quiet moment (the generation check could not see the claim).
+        _prune_claim_files(marker)
+    except OSError:
+        pass  # a claim or an odd generation that stays stands for the marker: the next stop settles
+    finally:
+        _drop_lock(marker, token)
+
+
+def _claim_and_clear(marker, stamp):
+    """Rename marker to a claim of this call alone, then unlink the claim if its stamp is the one
+    read, else put the marker back (_put_back: never over a newer refusal's marker). Raises OSError
+    when a step fails: the claim stays.
+    """
+    claim = _new_claim(marker)
+    os.replace(marker, claim)
+    if _marker_stamp(claim) == stamp:
+        claim.unlink()
+    else:
+        _put_back(claim, marker)
+
+
+def _marker_release(common_dir):
+    """A function that drops the session's incomplete marker as the stop read it, or None.
+
+    Read before the worktrees are judged, so a refusal during the judging changes the stamp.
+    """
+    files = _session_files(common_dir)
+    stamp = _marker_stamp(files[1]) if files is not None else None
+    if stamp is None:
+        return None
+    return lambda: _clear_incomplete_marker(files[1], stamp)
 
 
 def _public_change_reason(path, budget):
@@ -1223,10 +1709,16 @@ def _git_common_dir(root):
 
 
 def _unfinished_worktree_records(root, cfg):
-    """Observe recent worktrees; return records, skip note, unverified count."""
+    """Observe recent worktrees; return records, skip note, unverified count, marker release.
+
+    The release is a function that drops the session's incomplete marker, or None. It is given
+    only for a clean conservative scan (every recent worktree judged, none unfinished or
+    unverified); the caller runs it once the whole stop returned and is not due."""
     budget = HookBudget(WORKTREE_CHECK_BUDGET)
     common_dir = _git_common_dir(root)
-    owned = _session_owned_worktrees(common_dir)
+    _recover_marker_claim(common_dir)
+    owned, cause = _session_ownership(common_dir)
+    release = _marker_release(common_dir) if owned is None else None
     candidates = _recent_unnamed_worktrees(
         root, common_dir, _open_worktree_text(root), time.time(), owned=owned
     )
@@ -1239,14 +1731,20 @@ def _unfinished_worktree_records(root, cfg):
     if owned is None:
         for _entry, reasons in unfinished:
             reasons.append(OWNERSHIP_UNKNOWN_REASON)
-    return unfinished, skipped, unverified_pushed
+            if cause:
+                reasons.append(cause)
+    if unfinished or unverified_pushed:
+        release = None
+    return unfinished, skipped, unverified_pushed, release
 
 
 def _add_unfinished_worktrees(root, cfg, result):
-    """Append bounded stop actions for every recent unnamed worktree with unfinished work."""
+    """Append bounded stop actions for every recent unnamed worktree with unfinished work.
+
+    Returns the marker release of _unfinished_worktree_records, or None."""
     if result.get("deferred"):
-        return
-    records, skipped, unverified_pushed = _unfinished_worktree_records(root, cfg)
+        return None
+    records, skipped, unverified, release = _unfinished_worktree_records(root, cfg)
     result["unfinished_worktrees"] = [
         {"path": item[0]["path"], "branch": item[0]["branch"], "reasons": item[1]}
         for item in records[:MAX_UNFINISHED_WORKTREES]
@@ -1268,11 +1766,18 @@ def _add_unfinished_worktrees(root, cfg, result):
         result["actions"].append(
             f"Unfinished worktrees: and {more} more; name them in .workingdir/OPEN.md"
         )
-    if unverified_pushed:
+    if unverified:
         result["actions"].append(
-            f"Pull request lookup failed ({skipped}): {unverified_pushed} pushed "
+            f"Pull request lookup failed ({skipped}): {unverified} pushed "
             "branch(es) unverified; retry or name in .workingdir/OPEN.md"
         )
+    return release
+
+
+def _finish_stop(result, release):
+    """Drop the incomplete marker once the whole stop returned and is not due."""
+    if release is not None and not result["due"]:
+        release()
 
 
 def _branch(root, timeout=None, budget=None):
@@ -1913,10 +2418,10 @@ def _inspect_enabled_checkpoint(root, cfg, event, include_paths, result):
         _validate_stability(root, head, public, result)
         return result
     _observe_publication(root, cfg, event, result)
-    if event == "stop":
-        _add_unfinished_worktrees(root, cfg, result)
+    release = _add_unfinished_worktrees(root, cfg, result) if event == "stop" else None
     result["due"] = bool(result["actions"])
     _validate_stability(root, head, public, result)
+    _finish_stop(result, release)
     return result
 
 
@@ -1930,8 +2435,9 @@ def inspect_checkpoint(root: Path, event: str, include_paths: bool = False) -> d
         cfg = _config(root)
         if not cfg.get("enabled", False):
             if event == "stop":
-                _add_unfinished_worktrees(root, cfg, result)
+                release = _add_unfinished_worktrees(root, cfg, result)
                 result["due"] = bool(result["actions"])
+                _finish_stop(result, release)
             return result
         return _inspect_enabled_checkpoint(root, cfg, event, include_paths, result)
     except (CheckpointError, ValueError, OSError) as error:
