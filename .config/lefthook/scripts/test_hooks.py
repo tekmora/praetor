@@ -207,6 +207,20 @@ class _WithoutProcessGroup:
         if name == "killpg":
             raise AttributeError(name)
         return getattr(os, name)
+
+
+@contextlib.contextmanager
+def windows_tree_kill():
+    """Run as on Windows: no process group, the system directory named, and the tree killer
+    replaced by the mock this yields, so the case asserts what was requested."""
+    with (
+        mock.patch("common.os", _WithoutProcessGroup()),
+        mock.patch.dict(os.environ, {"SystemRoot": str(ROOT)}),
+        mock.patch("common.launch.run") as tree,
+    ):
+        yield tree
+
+
 # The CLI a fixture carries, named as hooks.praetorctl_path() looks for it: with the host's
 # executable suffix. The fixture used to link an extensionless bin/praetorctl, which the hooks
 # never found on Windows.
@@ -5195,12 +5209,7 @@ exit 1
         ``taskkill`` is replaced so the assertion is about what was requested; the direct kill
         underneath it still reaps the real child this test started.
         """
-        with (
-            mock.patch("common.os", _WithoutProcessGroup()),
-            mock.patch.dict(os.environ, {"SystemRoot": str(ROOT)}),
-            mock.patch("common.launch.run") as tree,
-            self.assertRaises(HookError),
-        ):
+        with windows_tree_kill() as tree, self.assertRaises(HookError):
             run([sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.05)
         self.assertEqual(tree.call_args.args[0][:3], [str(ROOT / "System32/taskkill.exe"), "/F", "/T"])
 
@@ -5288,12 +5297,7 @@ exit 1
                 common.run_bounded([sys.executable, "-c", STUBBORN_CLI, temp],
                                    timeout=0.5, grace=0.3)
             self.assertLess(time.monotonic() - started, 0.5 + 2 * 0.3 + 1.5)
-        with (
-            mock.patch("common.os", _WithoutProcessGroup()),
-            mock.patch.dict(os.environ, {"SystemRoot": str(ROOT)}),
-            mock.patch("common.launch.run") as tree,
-            self.assertRaises(HookError),
-        ):
+        with windows_tree_kill() as tree, self.assertRaises(HookError):
             common.run_bounded([sys.executable, "-c", "import time; time.sleep(10)"],
                                timeout=0.05, grace=0.3)
         self.assertEqual(tree.call_args.kwargs["timeout"], 0.3)

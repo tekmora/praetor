@@ -7,6 +7,11 @@ import sys
 ROOT = Path(__file__).resolve().parents[3]
 LIMIT = 1024 * 1024
 sys.path.insert(0, str(ROOT / ".config/agent/hooks"))
+if __name__ == "__main__":  # command_guard cannot refuse while it is only being imported
+    import helper_guard
+
+    if code := helper_guard.refusal():
+        sys.exit(code)
 from command_guard import check_job
 
 

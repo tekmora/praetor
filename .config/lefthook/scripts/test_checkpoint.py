@@ -59,6 +59,44 @@ ADAPTER = importlib.util.module_from_spec(ADAPTER_SPEC)
 ADAPTER_SPEC.loader.exec_module(ADAPTER)
 
 
+def helper_guard():
+    """The shared guard of the hook scripts, loaded from its file for the cases that call it."""
+    spec = importlib.util.spec_from_file_location(
+        "helper_guard", ROOT / ".config/agent/hooks/helper_guard.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# Each helper text a hook script must refuse, by file: None deletes the file. A file cut short
+# imports cleanly and still lacks the names the scripts take, so the empty and partial texts are
+# the boundary of what the import alone would pass.
+BROKEN_HELPERS = {
+    "launch.py": {
+        "missing": None,
+        "empty": "",
+        "syntax error": "def run(:\n",
+        "no popen": "def run(*args, **options):\n    return None\n",
+        "popen is not callable": "def run(*args, **options):\n    return None\n\npopen = None\n",
+        "raises on import": 'raise RuntimeError("cut short")\n',
+        "exits on import": "import sys\nsys.exit(0)\n",
+    },
+    "checkpoint_session.py": {
+        "missing": None,
+        "empty": "",
+        "syntax error": "def session_hash_for(:\n",
+        "cut short": "SESSION_ENV = 'PRAETOR_CHECKPOINT_SESSION'\n",
+    },
+    "common.py": {
+        "missing": None,
+        "empty": "",
+        "syntax error": "def run(:\n",
+        "cut short": "class HookError(Exception):\n    pass\n",
+    },
+}
+
+
 DETACHED_ENV_KEYS = {
     "GH_CONFIG_DIR",
     "GH_TOKEN",
@@ -2540,27 +2578,106 @@ class LaunchTests(unittest.TestCase):
             with self.subTest(options=options, start="popen"), self.assertRaises(ValueError):
                 launch.popen(["missing"], **options)
 
+    def hook_tree(self):
+        """A copy of the hook and helper scripts a client starts, with no test file."""
+        for relative in (".config/agent/hooks", ".config/lefthook/scripts"):
+            shutil.copytree(ROOT / relative, self.root / relative,
+                            ignore=shutil.ignore_patterns("test_*", "__pycache__"))
+        return self.root / ".config"
+
+    def guarded_scripts(self):
+        """The scripts under .config/agent/hooks that call helper_guard before their imports."""
+        found = {path.name for path in (self.root / ".config/agent/hooks").glob("*.py")
+                 if "import helper_guard" in path.read_text(encoding="utf-8")}
+        # scripts/test_checkpoint_hooks.py holds each registered script to this set.
+        self.assertLessEqual({"block_evasion.py", "checkpoint.py", "checkpoint_scope.py",
+                              "cloud_bootstrap.py", "codex_pre_tool.py", "command_guard.py"}, found)
+        return found
+
+    def refusals(self, scripts):
+        """Start each script on a payload that would pass the guard; map name to the process."""
+        payload = b'{"tool_name":"Bash","tool_input":{"command":"git status"},"cwd":"/"}'
+        return {
+            name: subprocess.run([sys.executable, "-B", str(self.root / ".config/agent/hooks" / name)],
+                                 input=payload, capture_output=True, timeout=20, check=False)
+            for name in scripts
+        }
+
+    def assert_refused(self, name, result, helper):
+        """Exit 2, the helper named, no traceback and no approval on stdout."""
+        with self.subTest(script=name, helper=helper):
+            self.assertEqual(result.returncode, 2, result)
+            self.assertIn(helper.encode(), result.stderr)
+            self.assertNotIn(b"Traceback", result.stderr)
+            self.assertNotIn(b"allow", result.stdout)
+            self.assertNotIn(b"PRAETOR_COMMAND_POLICY_OK", result.stdout)
+            self.assertNotIn(b"PRAETOR_CHECKPOINT_SCOPE_OK", result.stdout)
+
     def test_missing_launch_refuses_guard(self):
-        """A partial installation must not produce an approval marker or a traceback."""
-        root = Path(__file__).resolve().parents[3]
-        scripts = self.root / ".config/lefthook/scripts"
-        scripts.mkdir(parents=True)
-        shutil.copyfile(Path(common.__file__), scripts / "common.py")
-        started = (("block_evasion.py", ["git", "status"]), ("command_guard.py", []),
-                   ("checkpoint.py", []), ("cloud_bootstrap.py", []))
-        for name, args in started:
-            relative = Path(".config/agent/hooks") / name
-            target = self.root / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(root / relative, target)
-            result = subprocess.run([sys.executable, "-B", str(target), *args], input=b"{}",
-                                    capture_output=True, timeout=10, check=False)
-            with self.subTest(name=name):
+        """Every script a client starts refuses, with exit 2 and the helper named, when a helper
+        is missing, empty, cut short or broken; no case ends in a traceback or an approval."""
+        self.hook_tree()
+        scripts = self.guarded_scripts()
+        for name, result in self.refusals(scripts).items():
+            with self.subTest(script=name, case="intact"):
+                self.assertNotIn(b"hook helper", result.stderr)
+        for helper, cases in BROKEN_HELPERS.items():
+            path = self.root / ".config/lefthook/scripts" / helper
+            original = path.read_bytes()
+            self.addCleanup(path.write_bytes, original)
+            for label, text in cases.items():
+                if text is None:
+                    path.unlink()
+                else:
+                    path.write_text(text, encoding="utf-8")
+                with self.subTest(helper=helper, case=label):
+                    for name, result in self.refusals(scripts).items():
+                        self.assert_refused(name, result, helper)
+                path.write_bytes(original)
+
+    def test_checkout_launcher_refuses_a_broken_launch_module(self):
+        """praetor_hook.py of the checkout refuses a launch.py that is missing, empty or broken in
+        the form of its event (exit 2 for Claude Code), never with a traceback."""
+        self.hook_tree()
+        path = self.root / ".config/lefthook/scripts/launch.py"
+        original = path.read_bytes()
+        self.addCleanup(path.write_bytes, original)
+        launcher = self.root / ".config/agent/hooks/praetor_hook.py"
+        for label, text in BROKEN_HELPERS["launch.py"].items():
+            if text is None:
+                path.unlink()
+            else:
+                path.write_text(text, encoding="utf-8")
+            result = subprocess.run([sys.executable, "-B", str(launcher), "claude", "pre-tool"],
+                                    input=b"{}", capture_output=True, timeout=20, check=False)
+            with self.subTest(case=label):
                 self.assertEqual(result.returncode, 2, result)
                 self.assertIn(b"launch.py", result.stderr)
                 self.assertNotIn(b"Traceback", result.stderr)
-                self.assertNotIn(b"allow", result.stdout)
-                self.assertNotIn(b"PRAETOR_COMMAND_POLICY_OK", result.stdout)
+            path.write_bytes(original)
+
+    def test_helper_names_are_the_names_the_hooks_import(self):
+        """helper_guard lists what the scripts take from checkpoint_session and common: a name a
+        script imports and the list lacks would let a cut-short file through to a traceback."""
+        import ast
+
+        guard = helper_guard()
+        for path in (*(ROOT / ".config/agent/hooks").glob("*.py"), ROOT / ".config/lefthook/scripts/common.py"):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module in ("checkpoint_session", "common"):
+                    listed = set(guard.VALUES.get(node.module, ())) | set(guard.CALLS[node.module])
+                    with self.subTest(path=path.name, module=node.module):
+                        self.assertLessEqual({alias.name for alias in node.names}, listed)
+
+    def test_helper_guard_passes_the_tracked_helpers(self):
+        """Positive and boundary: the tracked helpers pass, and the check writes nothing."""
+        guard = helper_guard()
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            self.assertEqual(guard.refusal(), 0)
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(guard.HELPERS[-1], "common")  # the importer comes after what it imports
 
 
 class MinimalPythonBundle(unittest.TestCase):

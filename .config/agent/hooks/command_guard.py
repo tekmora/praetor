@@ -7,14 +7,14 @@ import sys
 import tempfile
 from pathlib import Path
 
+if __name__ == "__main__":  # an uncaught import error exits 1, which a client reads as "go on"
+    import helper_guard
+
+    if code := helper_guard.refusal():
+        sys.exit(code)
+
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / ".config/lefthook/scripts"))
-if __name__ == "__main__":
-    try:  # an uncaught import error exits 1, which a client reads as "go on"
-        import common  # noqa: F401
-    except ModuleNotFoundError as error:
-        sys.stderr.write(f"{error}\n")
-        sys.exit(2)
 from common import (
     SESSION_GIT_GRACE,
     HookBudget,

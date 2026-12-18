@@ -605,6 +605,29 @@ class NativeLefthook(unittest.TestCase):
                 checked.add(script)
         self.assertEqual(checked, set(BUDGETS))
 
+    def test_every_registered_script_refuses_a_broken_installation(self):
+        """A script a client registers calls helper_guard in its entry block, or is the launcher
+        that refuses in the form of its event; `test_missing_launch_refuses_guard` in
+        .config/lefthook/scripts/test_checkpoint.py then runs each of them without a helper."""
+        registered = set()
+        for settings in TIMEOUT_UNITS:
+            hooks = json.loads((ROOT / settings).read_text())["hooks"]
+            for groups in hooks.values():
+                for group in groups:
+                    for action in group["hooks"]:
+                        line = " ".join([action["command"], *action.get("args", [])])
+                        registered.update(re.findall(r"\.config/agent/hooks/([a-z_]+\.py)", line))
+        self.assertLessEqual({"checkpoint_scope.py", "codex_pre_tool.py", "command_guard.py",
+                              "praetor_hook.py"}, registered)
+        for name in sorted(registered):
+            source = (ROOT / ".config/agent/hooks" / name).read_text(encoding="utf-8")
+            with self.subTest(script=name):
+                if name == "praetor_hook.py":
+                    self.assertIn("refuse_missing_launch", source)
+                else:
+                    self.assertIn('if __name__ == "__main__":', source)
+                    self.assertRegex(source, r"import helper_guard\n\n\s+if code := helper_guard\.refusal\(\):\n\s+sys\.exit\(code\)")
+
     def test_claude_and_gemini_registrations_need_no_shell_substitution(self):
         claude = json.loads((ROOT / ".claude/settings.json").read_text())["hooks"]
         gemini = json.loads((ROOT / ".gemini/settings.json").read_text())["hooks"]

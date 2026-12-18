@@ -17,12 +17,23 @@ The subagent text rows are tracked now. `.claude/settings.json`, `.codex/hooks.j
 `.gemini/settings.json` reach this entrypoint through the skew guard
 `.config/agent/hooks/praetor_hook.py`; `.agents/plugins/praetor/hooks.json` reaches it
 through the guard's copy in the plugin directory. Both start the engine through `launch.py`,
-which hands the command to the operating system unchanged. A missing helper refuses the guarded
-call by name, in the form the event reads: AGY gets a `deny` for `pre-tool` and `pre-dispatch`, a
+which hands the command to the operating system unchanged. A missing or unusable `launch.py` (one
+that does not import, or lacks a callable `run` or `popen`) refuses the guarded call by name, in the
+form the event reads: AGY gets a `deny` for `pre-tool` and `pre-dispatch`, a
 `continue` for the first `stop` and `{}` for a repeated one, and the message as an injected step
 for `prompt`; Claude Code, Codex and Gemini CLI get exit 2 with the reason on stderr, a repeated
 `stop` gets the `continue: false` halt, and a repeated `post-return` is not blocked again
-(`MissingLaunchModule` in `scripts/test_praetor_hook.py`).
+(`MissingLaunchModule` in `scripts/test_praetor_hook.py`). The other Python scripts a client starts
+under `.config/agent/hooks/` (`command_guard.py`, `codex_pre_tool.py`, `checkpoint_scope.py`,
+`checkpoint.py`, `cloud_bootstrap.py` and `block_evasion.py`) call `helper_guard.py` in their entry
+block before they import anything from `.config/lefthook/scripts`. When `launch.py`,
+`checkpoint_session.py` or `common.py` is missing, empty, cut short or broken, the script exits 2
+with the helper named and no traceback, because an uncaught import error exits 1 and every client
+reads that as "go on" (`test_missing_launch_refuses_guard` in
+`.config/lefthook/scripts/test_checkpoint.py` runs each script once per broken helper;
+`test_every_registered_script_refuses_a_broken_installation` in `scripts/test_checkpoint_hooks.py`
+holds every registered script to the guard). The guard module itself is the one file whose absence
+the scripts cannot answer.
 The guard exists so that an engine older
 than a row can never block a client ([Rollout](#rollout-engine-skew-never-blocks-a-client)).
 
