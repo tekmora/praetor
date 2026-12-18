@@ -33,6 +33,8 @@ def load_routing_config() -> dict:
     return {}
 
 def audit_dispatch(requested_model: str, requested_role: str, active_agents: list) -> bool:
+    """Return False, with a reason, when MAX_CONCURRENT_SAME_MODEL active agents already run the
+    requested model; else True."""
     # Count how many active agents are already running the identical model
     count = sum(1 for a in active_agents if a.get("model") == requested_model)
     if count >= MAX_CONCURRENT_SAME_MODEL:

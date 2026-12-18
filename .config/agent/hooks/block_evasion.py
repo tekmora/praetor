@@ -111,6 +111,7 @@ def say(text):
 # character: TestParityRefusalTextWithThePythonGuard compares this guard's full stderr with
 # the engine's for each case, so the two cannot drift apart.
 def scannable(command_str: str) -> bool:
+    """Return True when the command is within the scan bounds; else say so and return False."""
     if len(command_str) <= MAX_SCAN_CHARS:
         if max(len(line) for line in command_str.split("\n")) <= MAX_SCAN_LINE_CHARS:
             return True
@@ -649,6 +650,8 @@ def search(pattern, text):
 
 
 def audit_command(command_str: str) -> bool:
+    """Return True when no evasion or topology pattern blocks the command and the admission check
+    passes; else say why and return False."""
     raw_command = command_str
     command_str = join_line_continuations(command_str)
     if not scannable(command_str):
@@ -831,6 +834,8 @@ def run_admission_check(binary, command_str, child_env):
 
 
 def check_admission(command_str: str) -> bool:
+    """Return True when admission is not enforced or the host admission check allows the command;
+    else say why and return False, also when no usable praetorctl answers."""
     enforce, isolate_manifest, err = admission_enforcement_state()
     if err:
         say(err + "\n")
@@ -860,6 +865,8 @@ def check_admission(command_str: str) -> bool:
 
 
 def audit_environment() -> bool:
+    """Return True unless the environment disables or excludes hooks (LEFTHOOK, LEFTHOOK_EXCLUDE,
+    LEFTHOOK_SKIP); else say so and return False."""
     value = os.environ.get("LEFTHOOK")
     if value in LEFTHOOK_DISABLED:
         say(
@@ -889,6 +896,8 @@ def read_json_command(stream) -> str:
 
 
 def main():
+    """Exit 0 when the environment and the command pass the policy; exit 1 when either is refused
+    or the input is invalid."""
     if not audit_environment():
         sys.exit(1)
 

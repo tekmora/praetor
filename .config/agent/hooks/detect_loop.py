@@ -49,6 +49,8 @@ def compute_state_hash(diff_content: str, error_category: str) -> str:
     return hasher.hexdigest()
 
 def record_and_evaluate(diff_content: str, error_category: str) -> bool:
+    """Record the state hash of this failure in the rolling history; return False, with a reason,
+    once the last MAX_REPEATS entries are identical, else True."""
     state_hash = compute_state_hash(diff_content, error_category)
     state = load_state()
     history = state.get("history", [])

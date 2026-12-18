@@ -85,6 +85,7 @@ def say(text: str) -> None:
 
 
 def overrun() -> int:
+    """Say that the shared hook policy gave no answer in time; return 2, a refused call."""
     say(f"Praetor: shared hook policy gave no answer within {GUARD_LIMIT} s; call refused.\n")
     return 2
 
