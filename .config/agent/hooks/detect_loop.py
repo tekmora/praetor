@@ -13,6 +13,17 @@ from typing import Dict, Any
 STATE_FILE = os.environ.get("STANDARDS_LOOP_STATE_FILE", "/tmp/standards_agent_loop_state.json")
 MAX_REPEATS = 3
 
+def say(text):
+    """Write text to stderr, best effort: a stderr that cannot take it takes none, and is dropped
+    (sys.stderr is None) so that neither an exception nor the flush at exit changes the exit code.
+    HISS-19: command_guard.py's say, for a script that does not import it."""
+    try:
+        sys.stderr.write(text)  # caveman:not-applicable untrusted-passthrough
+        sys.stderr.flush()
+    except (OSError, ValueError, AttributeError):
+        sys.stderr = None
+
+
 def load_state() -> Dict[str, Any]:
     if os.path.exists(STATE_FILE):
         try:
@@ -53,7 +64,7 @@ def record_and_evaluate(diff_content: str, error_category: str) -> bool:
     if len(history) >= MAX_REPEATS:
         recent = history[-MAX_REPEATS:]
         if all(h == state_hash for h in recent):
-            sys.stderr.write(
+            say(
                 f"\n[LOOP INTERCEPTOR ACTIVATED - EXIT CODE 42]\n"
                 f"loop: repeated failure; identical_cycles: {MAX_REPEATS}.\n"
                 f"Error Category: {error_category}\n"

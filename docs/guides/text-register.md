@@ -1254,7 +1254,11 @@ output, and exact trailing `>&2` or `1>&2` redirection. Shell expansion and
 interpolated here-documents fail as unverified instead of disappearing.
 
 `python` recognizes `print`, `agent_message`, `sys.stderr.write`,
-`sys.stdout.write`, `sys.stdout.buffer.write`, and `stream.write`. It decodes
+`sys.stdout.write`, `sys.stdout.buffer.write`, and `stream.write`, and the
+stderr writers of the hook scripts, `say(...)` and `say_text(...)`, which put
+all their arguments on one stream: the value is the text of each argument in
+order, a literal as written and any other argument as `{value}`. A `def say`
+and a method call `x.say(...)` are no call. It decodes
 Python escapes, joins adjacent or `+`-concatenated text, and replaces f-string
 expressions and dynamic concatenation terms with `{value}`. A template must
 contain agent-owned static text. An entirely computed value requires one exact

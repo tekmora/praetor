@@ -41,7 +41,15 @@ MAX_RECORD_BYTES = 512 * 1024
 # generation differ or odd, and takes the marker for unresolved (_marker_stands). A claim or a
 # lock that stays (an interruption, a failed restore) stands for the marker; the next stop puts the
 # marker back before it reads the record, and removes a lock whose owner is gone or that is older
-# than LOCK_MAX_AGE (_recover_marker_claim).
+# than LOCK_MAX_AGE (_recover_marker_claim). A lock dated in the future is as stale as an old one, a
+# lock token nobody can read (undecodable bytes, no number, a number no process has) is judged by
+# its age alone, and a generation file that holds no number is written again with a fresh even one
+# once no live stop holds the lock (_settle_generation). Claim folder entries nobody reads any more
+# (the generation file of a marker that does not stand, the temporary file of a killed write) are
+# removed once they are idle for GENERATION_MAX_AGE (LOCK_MAX_AGE for the temporary file), as the
+# claim of a stop is unlinked and by every stop's recovery (_prune_claim_files). A generation file
+# is never removed with the claim: a reader that read it absent before a claim, and absent again
+# after the claim cleared the marker, could not tell that a claim ran between its reads.
 INCOMPLETE_SUFFIX = ".incomplete"
 CLAIM_SUFFIX = ".clear"
 CLAIM_FOLDER = "claims"
@@ -54,6 +62,26 @@ READ_ATTEMPTS = 3
 LOCK_MAX_AGE = 90
 # The most entries of the claim folder read to find the claims of a marker; more is unresolved.
 CLAIM_SCAN_LIMIT = 65536
+# A generation file holds one to this many ASCII digits (a stop adds two per claim, and a number a
+# recovery writes is the clock's seconds doubled: twenty digits hold them all); anything else
+# (empty, a letter, a longer run, which int() refuses past 4300 digits) holds no number.
+GENERATION_DIGITS = 20
+# A lock token is read from at most this many bytes: the token a stop writes is under forty.
+LOCK_TOKEN_LIMIT = 256
+# A claim folder entry nobody reads any more goes after this many seconds untouched
+# (_prune_claim_files): the generation file of a marker that does not stand, as long as the window
+# a stop looks back on, and the temporary file of a generation write that was killed after
+# LOCK_MAX_AGE, longer than any write.
+GENERATION_MAX_AGE = 24 * 60 * 60
+# The most entries one stop removes from the claim folder.
+PRUNE_LIMIT = 256
+# The names of a claim folder's own files: <marker>.generation, its temporary files
+# (<marker>.generation.<pid>-<nonce>), and the claims and the lock of a marker (group 1 is the
+# marker).
+GENERATION_FILE_RE = re.compile(
+    r"([0-9a-f]{16}\.incomplete)\.generation(\.[0-9]+-[0-9a-f]{8})?"
+)
+CLAIMING_FILE_RE = re.compile(r"([0-9a-f]{16}\.incomplete)(?:\.clear|\.lock)")
 OWNERSHIP_UNKNOWN_REASON = "worktree ownership unknown: judged by recent activity"
 SESSION_HASH_RE = re.compile(r"^[0-9a-f]{16}$")
 # The hook has no session-start timestamp; recent Git admin-file activity stands in for
@@ -1120,18 +1148,26 @@ def _generation_path(marker):
     return _claim_folder(marker) / (marker.name + GENERATION_SUFFIX)
 
 
+def _fresh_generation():
+    """An even generation number that no number of an earlier generation file equals: the clock's
+    seconds, doubled. A file that was removed or written again starts here, never at a number a
+    reader may have read before, so a reader cannot take the new file for the old one.
+    """
+    return 2 * int(time.time())
+
+
 def _generation(marker):
     """The generation of marker's claims: 0 before any stop claimed it, odd while a stop claims it.
-    Raises OSError when the file is there and holds no number."""
+    Raises OSError when the file is there and holds no number: anything but one to GENERATION_DIGITS
+    ASCII digits, read from at most one byte more."""
     try:
-        text = _generation_path(marker).read_text(encoding="ascii")
+        with _generation_path(marker).open("rb") as stream:
+            raw = stream.read(GENERATION_DIGITS + 1)
     except FileNotFoundError:
         return 0
-    except UnicodeDecodeError as error:
-        raise OSError("generation file holds no number") from error
-    if not text.isdigit():
+    if not raw.isdigit() or len(raw) > GENERATION_DIGITS:
         raise OSError("generation file holds no number")
-    return int(text)
+    return int(raw)
 
 
 def _write_generation(marker, value):
@@ -1196,11 +1232,19 @@ def _take_lock(marker):
     return token
 
 
+def _read_lock(lock):
+    """The token the lock file holds: at most LOCK_TOKEN_LIMIT bytes, read as text whatever they are
+    (an undecodable byte is a replacement character, so a token nobody wrote still equals itself).
+    """
+    with lock.open("rb") as stream:
+        return stream.read(LOCK_TOKEN_LIMIT).decode("utf-8", errors="replace")
+
+
 def _drop_lock(marker, token):
     """Remove the lock of marker if it still holds token: one a recovery took over is another's."""
     lock = _lock_path(marker)
     try:
-        if lock.read_text(encoding="utf-8") == token:
+        if _read_lock(lock) == token:
             lock.unlink()
     except OSError:
         pass  # a lock that stays stands for the marker until a stop finds it stale
@@ -1208,53 +1252,148 @@ def _drop_lock(marker, token):
 
 def _owner_gone(token):
     """Whether the process a lock token names no longer exists. Windows has no signal 0 (os.kill
-    would end the process): there only the age of the lock tells."""
+    would end the process): there only the age of the lock tells, and so it does for a token that
+    names no process (no number, or one no process id can be: ValueError, OverflowError).
+
+    A process id is the id of this host's process namespace: a stop of another namespace that shares
+    the Git directory (a container) reads as gone while it lives, so its lock is judged by its owner
+    alone only where one namespace runs every stop; LOCK_MAX_AGE is the bound that holds elsewhere.
+    """
     if os.name == "nt":
         return False
     try:
         pid = int(token.split()[0])
         if pid > 0:
             os.kill(pid, 0)
-    except (ValueError, IndexError, PermissionError):
-        return False
     except ProcessLookupError:
         return True
+    except (ValueError, IndexError, OverflowError, OSError):
+        return False  # no process id (PermissionError: the owner lives)
     return False
 
 
 def _lock_holder(marker):
-    """(token, stale) of the lock of marker, or None when none stands. Stale: its owner is gone, or
-    it is older than LOCK_MAX_AGE."""
+    """(token, stale) of the lock of marker, or None when none stands. Stale: its owner is gone, it
+    is older than LOCK_MAX_AGE, or it is dated in the future (a clock that was set back, a folder on
+    a host that runs ahead): a negative age is stale on every platform, where the owner of a lock
+    cannot be asked (Windows) as much as where it can."""
     lock = _lock_path(marker)
     try:
         info = lock.stat()
-        token = lock.read_text(encoding="utf-8")
+        token = _read_lock(lock)
     except FileNotFoundError:
         return None
-    return token, time.time() - info.st_mtime > LOCK_MAX_AGE or _owner_gone(token)
+    # The clock is read after the lock was: a lock made in between would read as dated in the
+    # future, and a live stop's lock would be taken for stale.
+    age = time.time() - info.st_mtime
+    return token, age < 0 or age > LOCK_MAX_AGE or _owner_gone(token)
+
+
+def _put_back(claim, marker):
+    """Put the marker back from its claim, and never over a marker a refusal made meanwhile.
+
+    A hard link names the claim's file as the marker only where no marker stands (os.link fails
+    with FileExistsError otherwise), and the claim is unlinked after it. A marker that stands is
+    newer than the claim and is the refusal's own evidence: it stays as it is. Replacing it would
+    put back the older file, whose stamp another stop may have read, and that stop would then
+    clear it: the newer refusal would be lost. Any other OSError leaves the claim, which stands
+    for the marker until the next stop settles it."""
+    try:
+        os.link(claim, marker)
+    except FileExistsError:
+        pass  # a newer marker stands: the claim has served
+    claim.unlink()
 
 
 def _settle_claim(claim, marker):
     """Drop a claim that stands beside its marker, else put the marker back from it."""
     try:
-        if marker.is_file():
-            claim.unlink(missing_ok=True)
-        else:
-            os.replace(claim, marker)
+        _put_back(claim, marker)
     except OSError:
         pass  # the claim stays visible; the next stop settles it
+
+
+def _settled_generation(marker):
+    """The number the generation file of marker is to hold, or None when it holds the right one: the
+    next even number for an odd one, a fresh even number for a file that holds no number.
+    """
+    try:
+        generation = _generation(marker)
+    except OSError:
+        return _fresh_generation()
+    return generation + 1 if generation % 2 else None
 
 
 def _settle_generation(marker):
     """Make the generation even again after a stop that was interrupted inside its claim, or whose
     last step failed: no stop holds a live lock here, the claims it left are settled and the marker
-    is back."""
+    is back. A generation file that holds no number (empty, a letter, too many digits) is written
+    again with a fresh even number: left alone it would leave every reader of the session with an
+    unresolved marker, and every stop unable to clear it."""
     try:
-        generation = _generation(marker)
-        if generation % 2:
-            _write_generation(marker, generation + 1)
+        number = _settled_generation(marker)
+        if number is not None:
+            _write_generation(marker, number)
     except OSError:
         pass  # an odd generation stays: readers take the marker for unresolved
+
+
+def _idle_claim_file(entry, claiming, sessions):
+    """Whether entry of the claim folder is a file nothing reads any more: the temporary file of a
+    generation write older than LOCK_MAX_AGE (a killed stop left it), or the generation file of a
+    marker that does not stand (claiming: the markers that have a claim or a lock; sessions: the
+    folder the markers stand in) that nobody touched for GENERATION_MAX_AGE. A file dated that far
+    in the future is as old as any; one dated a little ahead (a file a live stop makes while this
+    runs, a host whose clock runs ahead) is not touched, unlike a lock (_lock_holder), because no
+    stop waits for what this removes."""
+    found = GENERATION_FILE_RE.fullmatch(entry.name)
+    if found is None:
+        return False
+    try:
+        modified = entry.stat(follow_symlinks=False).st_mtime
+    except OSError:
+        return False
+    age = time.time() - modified
+    if found.group(2):
+        return abs(age) > LOCK_MAX_AGE
+    stem = found.group(1)
+    standing = stem in claiming or (sessions / stem).exists()
+    return not standing and abs(age) > GENERATION_MAX_AGE
+
+
+def _claim_folder_entries(marker):
+    """The entries of the claim folder of marker, at most CLAIM_SCAN_LIMIT of them; [] for a folder
+    that cannot be read."""
+    found = []
+    try:
+        with os.scandir(_claim_folder(marker)) as entries:
+            for entry in entries:
+                found.append(entry)
+                if len(found) >= CLAIM_SCAN_LIMIT:
+                    break
+    except OSError:
+        return []
+    return found
+
+
+def _prune_claim_files(marker):
+    """Remove from the claim folder of marker the entries nothing reads any more (_idle_claim_file),
+    at most PRUNE_LIMIT of them: the folder is shared by every session, so what a session that is
+    done left must not fill it. Best effort: a folder that cannot be read, or an entry that cannot
+    be removed, stays for the next stop."""
+    found = _claim_folder_entries(marker)
+    matched = (CLAIMING_FILE_RE.match(entry.name) for entry in found)
+    claiming = {name.group(1) for name in matched if name}
+    sessions, removed = marker.parent, 0
+    for entry in found:
+        if removed >= PRUNE_LIMIT:
+            return
+        if _idle_claim_file(entry, claiming, sessions):
+            try:
+                os.unlink(entry.path)
+                removed += 1
+            except OSError:
+                continue  # it stays for the next stop
 
 
 def _recover_marker_claim(common_dir):
@@ -1283,6 +1422,7 @@ def _recover_marker_claim(common_dir):
     if holder is not None:
         _drop_lock(files[1], holder[0])
     _settle_generation(files[1])
+    _prune_claim_files(files[1])
 
 
 def _clear_incomplete_marker(marker, stamp):
@@ -1300,7 +1440,7 @@ def _clear_incomplete_marker(marker, stamp):
     if token is None:
         return
     try:
-        generation = _generation(marker)
+        generation = _generation(marker) or _fresh_generation()
         _write_generation(
             marker, generation + 1 - generation % 2
         )  # odd: a claim is in progress
@@ -1308,6 +1448,10 @@ def _clear_incomplete_marker(marker, stamp):
         _write_generation(
             marker, generation + 2 - generation % 2
         )  # even: a further step
+        # What nothing reads any more goes with the claim, but never this marker's generation file:
+        # a reader that read it absent before the claim and finds it absent again after it would
+        # take the two reads for one quiet moment (the generation check could not see the claim).
+        _prune_claim_files(marker)
     except OSError:
         pass  # a claim or an odd generation that stays stands for the marker: the next stop settles
     finally:
@@ -1316,14 +1460,15 @@ def _clear_incomplete_marker(marker, stamp):
 
 def _claim_and_clear(marker, stamp):
     """Rename marker to a claim of this call alone, then unlink the claim if its stamp is the one
-    read, else put the marker back. Raises OSError when a step fails: the claim stays.
+    read, else put the marker back (_put_back: never over a newer refusal's marker). Raises OSError
+    when a step fails: the claim stays.
     """
     claim = _new_claim(marker)
     os.replace(marker, claim)
     if _marker_stamp(claim) == stamp:
         claim.unlink()
     else:
-        os.replace(claim, marker)
+        _put_back(claim, marker)
 
 
 def _marker_release(common_dir):

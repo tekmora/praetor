@@ -65,7 +65,7 @@ var priorCheckpointDigests = map[string]map[string]string{
 		"d3b85026905c9006b1ddd063550d673db0fd0e46639a499943f8934b79b89192": "checkpoint evaluator passes ruff PLR rules",
 		"80a0a2da3dc2222e12b5c70ab7bc442fae586f1d06d5bdcb0516df3c20a144ca": "stop checkpoint counts session-owned worktrees and ignores gate scratch",
 		"4d59e27c706b22d727038f98761485607de76e096822027b37506ccd9fe6074e": "checkpoint remote and base names judged by git check-ref-format",
-		"8faeec906f69279d3d80f5190946457cf58d3cfac3d40d861f941ca228a833b6": "a refused tool event leaves the session record marked incomplete, the stop judges every recent worktree and drops the marker only when it returns not due, under a lock and a generation counter that no reader reads around, its claims in a folder of their own, and a claim or lock an interrupted stop left stands for the marker",
+		"88d5d3eb9f134511ecef5b86400eb11a532f553bdfea564289e2d9b5b5161576": "a refused tool event leaves the session record marked incomplete, the stop judges every recent worktree and drops the marker only when it returns not due, under a lock and a generation counter that no reader reads around, its claims in a folder of their own, and a claim or lock an interrupted stop left stands for the marker",
 	},
 	checkpointCommon: {
 		"d52e3bd6ef25b5dd8753cbf163ecf8053bbaa30a8559165b8531baf791485054": "shared hook process launcher and session helpers",

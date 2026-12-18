@@ -75,9 +75,26 @@ writes (the stderr line of each guarded script and of the launcher, a notice tha
 could not be handled) and every `stopReason` and `systemMessage` of a halt is one printable line of at
 most 300 characters in all: the fixed words stay whole and the error text is cut to the room they
 leave (`test_every_line_of_a_refusal_is_one_line_of_at_most_300_characters`, which holds the bound
-exactly, no slack). A stderr that cannot take a line, closed as `2>&-` closes it or a broken pipe, takes
-none: the exit code and the answer on stdout stay the refusal's, in every script and in the launcher
-(`test_a_stderr_that_is_closed_never_changes_the_answer_of_a_refusal`). The guard's copies
+exactly, no slack). The launcher's other lines (the usage line, a skip, the fall back to the checkpoint
+adapter, an engine that did not answer) are written by the same function, so they are one bounded line too
+(`test_every_line_the_launcher_writes_is_one_bounded_line`). A stderr that cannot take a line, closed as
+`2>&-` closes it or a pipe whose reader is gone, takes none and is dropped, so that the flush at exit of the
+bytes it refused cannot end the process with exit 120 instead of the exit the call chose: the exit code
+and the answer on stdout stay the refusal's, in every script and in the launcher
+(`test_a_stderr_that_is_closed_never_changes_the_answer_of_a_refusal`,
+`test_a_stderr_whose_reader_is_gone_never_changes_the_answer_of_a_refusal`, which start every guarded
+script and the launcher on a real pipe whose read end is closed, with a helper, the guard or the launcher
+missing; `test_the_usage_line_and_a_skip_never_change_the_exit_of_a_call` holds the usage line and a skip
+to it). Every other line a hook script writes to stderr goes through a writer with the same property,
+and none is cut or put on one line: the diagnostic of the shared job that rejected a call (`command_guard.py`,
+which `codex_pre_tool.py` and `checkpoint_scope.py` share), the block text of `block_evasion.py`, the
+diagnostics of the checkpoint adapter (`say_text`), and the lines of `detect_loop.py` and
+`pre_agent_dispatch.py` are the reason the agent reads
+(`test_the_lines_of_command_guard_never_change_the_exit_of_a_refused_call`,
+`test_the_other_writers_of_the_guarded_hooks_keep_their_exit_when_stderr_cannot_take_a_line`, which start
+each of them on a closed descriptor 2 and on a pipe whose reader is gone, and
+`test_no_hook_script_writes_to_stderr_outside_its_writer`, which finds a `sys.stderr.write` or a
+`print(file=sys.stderr)` outside a writer in any script of `.config/agent/hooks`). The guard's copies
 of the launcher's drain bounds and halt form are pinned equal to the launcher's
 (`test_helper_guard_drains_and_halts_as_the_launcher_does`).
 

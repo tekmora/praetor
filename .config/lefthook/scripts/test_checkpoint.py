@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Focused real-Git tests for the read-only checkpoint planner."""
 
+import ast
 import contextlib
 import errno
 import hashlib
@@ -826,14 +827,14 @@ class CheckpointTests(unittest.TestCase):
         stamp = checkpoint._marker_stamp(marker)
         if label == "restore failed":
             os.utime(marker, None)  # a refusal touched the marker after the stop read its stamp
-            real = os.replace
+            real = os.link
 
             def restore_fails(source, target):
                 if Path(target) == marker:  # the claim does not go back to the marker
                     raise OSError("restore failed")
                 return real(source, target)
 
-            with mock.patch.object(os, "replace", restore_fails):
+            with mock.patch.object(os, "link", restore_fails):
                 checkpoint._clear_incomplete_marker(marker, stamp)
         else:
             os.replace(marker, checkpoint._new_claim(marker))
@@ -1031,13 +1032,7 @@ class CheckpointTests(unittest.TestCase):
                     self.assertFalse(marker.exists(), "a live stop's claim was taken from it")
                     self.assertTrue(claim.is_file() and checkpoint._lock_path(marker).is_file())
                     self.assertIsNone(self.owned_by(digest)[0])
-            # leave the fixture as it was for the next case
-            for leftover in (*self.claims(marker),):
-                (marker.parent / checkpoint.CLAIM_FOLDER / leftover).unlink()
-            checkpoint._lock_path(marker).unlink(missing_ok=True)
-            checkpoint._write_generation(marker, 0)
-            marker.unlink(missing_ok=True)
-            marker.write_bytes(b"")
+            self.reset_claims(marker)  # the fixture as it was, for the next case
         self.assertEqual(self.owned_by(digest)[0], None)
 
     def test_session_records_never_count_against_the_claim_scan(self):
@@ -1085,6 +1080,344 @@ class CheckpointTests(unittest.TestCase):
             reasons = self.observe_stop(digest)["unfinished_worktrees"][0]["reasons"]
         self.assertIn("claim folder unreadable: PermissionError", reasons)
         self.assertEqual(self.observe_stop(digest)["unfinished_worktrees"], [])  # owned: nothing due
+
+    def plant_claim_file(self, path, content, age=0):
+        """The file at path holding content (text or bytes), its modification time age seconds ago."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content if isinstance(content, bytes) else content.encode("ascii"))
+        aged = time.time() - age
+        os.utime(path, (aged, aged))
+        return path
+
+    def reset_claims(self, marker):
+        """Leave the fixture as a stop that never ran leaves it: no claim, no lock, an even
+        generation, and the marker of a refusal."""
+        for leftover in self.claims(marker):
+            (marker.parent / checkpoint.CLAIM_FOLDER / leftover).unlink()
+        checkpoint._lock_path(marker).unlink(missing_ok=True)
+        checkpoint._write_generation(marker, 0)
+        marker.unlink(missing_ok=True)
+        marker.write_bytes(b"")
+
+    def recover(self, digest):
+        """The recovery a stop of the session whose hash is digest runs before it reads the record."""
+        with mock.patch.dict(os.environ, {checkpoint.SESSION_ENV: digest}):
+            checkpoint._recover_marker_claim(self.root / ".git")
+
+    def test_a_generation_file_that_holds_no_number_is_written_again(self):
+        """Negative: a generation file that is empty, holds a letter, a line break, two numbers, a
+        number of 21 digits or of 5000 digits (int() refuses it with a ValueError, which no caller
+        caught), or bytes that are no text, never recovered: the ownership of the session stayed
+        unknown for good, the marker was never cleared, and the 5000 digits ended every stop in an
+        exception. The recovery of the next stop writes the file again with a fresh even number:
+        the record is trusted once more (no marker), and a marker is cleared by the stop that
+        follows. Positive: a number of exactly GENERATION_DIGITS digits is a number. Boundary: a
+        stop that holds the lock keeps the file as it is, and a reader then reads the marker as
+        unresolved, without raising."""
+        digest, marker = self.marker_fixture()
+        marker.unlink()
+        (marker.parent / f"{digest}.json").write_text(json.dumps([str(self.root)]))
+        generation = checkpoint._generation_path(marker)
+        digits = checkpoint.GENERATION_DIGITS
+        self.plant_claim_file(generation, "2" + "0" * (digits - 1))
+        self.assertEqual(checkpoint._generation(marker), 2 * 10 ** (digits - 1))
+        for label, content in (("empty", ""), ("a letter", "x"), ("a line break", "\n"),
+                               ("two numbers", "2 4"), ("21 digits", "2" * (digits + 1)),
+                               ("5000 digits", "9" * 5000), ("not text", b"\xff\xfe")):
+            with self.subTest(case=label):
+                self.plant_claim_file(generation, content)
+                with self.assertRaises(OSError):
+                    checkpoint._generation(marker)
+                self.recover(digest)
+                number = checkpoint._generation(marker)
+                self.assertTrue(number > 0 and number % 2 == 0, number)
+                self.assertEqual(self.owned_by(digest), ({str(self.root.resolve())}, ""))
+                marker.write_bytes(b"")  # a refusal left a marker, and the next stop is clean
+                self.plant_claim_file(generation, content)
+                self.recover(digest)
+                checkpoint._clear_incomplete_marker(marker, checkpoint._marker_stamp(marker))
+                self.assertFalse(marker.exists(), "the marker of a corrupt generation stayed")
+                self.assertEqual(checkpoint._generation(marker) % 2, 0)
+        with self.subTest(case="a lock that stands"):
+            marker.write_bytes(b"")
+            self.plant_claim_file(generation, "9" * 5000)
+            token = checkpoint._take_lock(marker)
+            self.assertIsNotNone(token)
+            self.recover(digest)
+            self.assertEqual(generation.read_text(), "9" * 5000)
+            self.assertIsNone(self.owned_by(digest)[0])
+            checkpoint._drop_lock(marker, token)
+
+    def test_a_lock_token_nobody_can_read_is_judged_by_its_age(self):
+        """Negative: a lock whose token is bytes that are no text, 20 digits where a pid stands (no
+        process has it: os.kill raises OverflowError), 5000 digits, or no pid at all ended every
+        stop in a UnicodeDecodeError, an OverflowError or a traceback, and was never removed. A
+        fresh one stands, as any lock does, without an exception: the marker is unresolved. One
+        older than LOCK_MAX_AGE is stale: the stop puts the marker back, removes the lock, and
+        makes the generation even, and a whole stop that meets it finishes with a verdict and
+        names no error. Positive: a pid that is gone still makes a lock stale at once (POSIX)."""
+        digest, marker = self.marker_fixture()
+        (marker.parent / f"{digest}.json").write_text(json.dumps([str(self.root)]))
+        old = checkpoint.LOCK_MAX_AGE + 30
+        for label, raw in (("not text", b"\xff\xfe\n"), ("a 20-digit pid", b"99999999999999999999 ab\n"),
+                           ("5000 digits", b"9" * 5000), ("a line break", b"\n"), ("empty", b""),
+                           ("a negative pid", b"-5 ab\n"), ("pid 0", b"0 ab\n")):
+            for age, stale in ((0, False), (old, True)):
+                token, claim = self.stop_mid_claim(marker)
+                lock = self.plant_claim_file(checkpoint._lock_path(marker), raw, age)
+                with self.subTest(case=label, age=age):
+                    holder = checkpoint._lock_holder(marker)
+                    self.assertEqual(holder[1], stale, holder)
+                    self.recover(digest)
+                    if stale:
+                        self.assertTrue(marker.is_file(), "the marker was not put back")
+                        self.assertFalse(lock.exists(), "the lock stays")
+                        self.assertEqual((self.claims(marker), checkpoint._generation(marker) % 2), ([], 0))
+                    else:
+                        self.assertTrue(lock.is_file() and claim.is_file())
+                        self.assertIsNone(self.owned_by(digest)[0])
+                self.reset_claims(marker)
+        if os.name != "nt":
+            exited = subprocess.Popen([sys.executable, "-c", "pass"])
+            exited.wait()
+            self.assertTrue(checkpoint._owner_gone(f"{exited.pid} ab\n"))
+        self.assertFalse(checkpoint._owner_gone("99999999999999999999 ab\n"))
+
+    def test_a_stop_that_meets_a_lock_nobody_can_read_still_gives_its_verdict(self):
+        """Negative: with the lock of an interrupted stop holding bytes that are no text and older
+        than LOCK_MAX_AGE, a whole stop (the evaluator, not the recovery alone) puts the marker
+        back, names the due worktree with the unknown owner, and reports no error of the recovery
+        (it named a decoding error on every stop, and the lock stayed)."""
+        path, digest, sessions, marker = self.refused_session()
+        sessions.mkdir(parents=True, exist_ok=True)
+        (sessions / f"{digest}.json").write_text("[]")
+        marker.write_bytes(b"")  # the refusal the interrupted stop was clearing the marker of
+        token, claim = self.stop_mid_claim(marker)
+        lock = self.plant_claim_file(checkpoint._lock_path(marker), b"\xff\xfe\n",
+                                     checkpoint.LOCK_MAX_AGE + 30)
+        due = self.observe_stop(digest)
+        self.assertTrue(due["due"], due)
+        self.assertIn(checkpoint.OWNERSHIP_UNKNOWN_REASON, due["unfinished_worktrees"][0]["reasons"])
+        self.assertNotIn("error", json.dumps(due).lower())
+        self.assertTrue(marker.is_file() and not lock.exists() and not claim.exists())
+
+    def test_a_lock_dated_in_the_future_is_stale_on_every_platform(self):
+        """Negative: a lock whose modification time is a day ahead (a clock set back, a folder on a
+        host that runs ahead), held by a process that lives (this one), is stale: its age is
+        negative, and it stood until the clock caught up with it wherever the owner of a lock
+        cannot be asked (Windows; modelled here by an owner check that never says gone). Positive:
+        the same lock dated now is not stale, and neither is one dated a moment ago. The stop's
+        recovery then puts the marker back and removes the lock."""
+        digest, marker = self.marker_fixture()
+        (marker.parent / f"{digest}.json").write_text(json.dumps([str(self.root)]))
+        for label, age in (("now", 0), ("a moment ago", 5), ("a day ahead", -86400),
+                           ("a second ahead", -1)):
+            token, claim = self.stop_mid_claim(marker)
+            lock = self.plant_claim_file(checkpoint._lock_path(marker), f"{os.getpid()} ab\n", age)
+            stale = {"asked": checkpoint._lock_holder(marker)[1]}  # the owner, this process, lives
+            with mock.patch.object(checkpoint, "_owner_gone", return_value=False):
+                stale["not asked (Windows)"] = checkpoint._lock_holder(marker)[1]
+            for owner, judged in stale.items():
+                with self.subTest(case=label, owner=owner):
+                    self.assertEqual(judged, age < 0)
+            with self.subTest(case=label, step="recovery"):
+                self.recover(digest)
+                self.assertEqual(lock.exists(), age >= 0)
+                self.assertEqual(marker.is_file(), age < 0)
+            self.reset_claims(marker)
+
+    def test_the_age_of_a_lock_is_judged_by_a_clock_read_after_the_lock_was(self):
+        """Negative: a stop that makes its lock between the moment the recovery reads the clock and
+        the moment it reads the lock sees a lock dated in the future; with the clock read first,
+        the live lock of that stop read as stale (a negative age), the recovery took the claim of a
+        live stop, and a refusal was lost (4 rounds of 1350 in the end-state probe under load). The
+        clock is read after the lock: a clock that is ten seconds early before the lock is read
+        does not make a live lock stale. Positive: the same lock is stale when it is dated ahead of
+        a clock read after it."""
+        digest, marker = self.marker_fixture()
+        token, claim = self.stop_mid_claim(marker)
+        lock = checkpoint._lock_path(marker)
+        self.plant_claim_file(lock, f"{os.getpid()} ab\n")
+        order, real_stat, real_time = [], Path.stat, time.time
+
+        def stat(path, *arguments, **options):
+            if path == lock:
+                order.append("stat")
+            return real_stat(path, *arguments, **options)
+
+        def clock():
+            """The time, ten seconds early for a read made before the lock was read."""
+            return real_time() if "stat" in order else real_time() - 10
+
+        with mock.patch.object(Path, "stat", stat), mock.patch.object(checkpoint.time, "time", clock):
+            self.assertFalse(checkpoint._lock_holder(marker)[1])
+        self.plant_claim_file(lock, f"{os.getpid()} ab\n", -60)
+        self.assertTrue(checkpoint._lock_holder(marker)[1])
+
+    def test_a_restore_never_puts_an_older_marker_over_a_newer_refusal(self):
+        """Negative: stop A claims the marker, finds its stamp changed by an earlier refusal, and puts
+        the claim back; a second refusal made a new marker in between. The claim went back with
+        os.replace over that marker: the older file returned, with the stamp stop B had read after
+        the first refusal, and B cleared it, so the second refusal was lost (tools replay in
+        fix16/clobber.py; the end-state probe flagged it under load). The new marker stays, the claim
+        goes, and B finds its stamp changed and puts the marker back. A claim the link cannot put
+        back (an error that is no FileExistsError) stays, and the next recovery puts it back.
+        Positive: with no refusal between, the claim returns as the marker, claim gone."""
+        guard = helper_guard()
+        digest, marker = self.marker_fixture()
+        stamp_a = checkpoint._marker_stamp(marker)
+        time.sleep(0.01)
+        os.utime(marker, None)  # the first refusal, after stop A read its stamp
+        stamp_b = checkpoint._marker_stamp(marker)  # stop B read its own after it
+        real = checkpoint._marker_stamp
+        arrived = []
+
+        def second_refusal(path):
+            if ".clear-" in path.name and not arrived:
+                arrived.append(guard.leave_marker(marker))  # a new marker, after A's claim
+            return real(path)
+
+        with mock.patch.object(checkpoint, "_marker_stamp", second_refusal):
+            checkpoint._clear_incomplete_marker(marker, stamp_a)
+        self.assertEqual(self.claims(marker), [], "the claim stayed beside a newer marker")
+        newer = marker.stat()
+        self.assertNotEqual(checkpoint._marker_stamp(marker), stamp_b, "the older marker came back")
+        checkpoint._clear_incomplete_marker(marker, stamp_b)
+        self.assertTrue(marker.is_file(), "the second refusal was lost")
+        self.assertEqual(marker.stat().st_ino, newer.st_ino)
+        self.assertEqual(self.claims(marker), [])
+        with self.subTest(case="a link that fails"), mock.patch.object(
+                os, "link", side_effect=PermissionError("no")):
+            os.utime(marker, None)
+            checkpoint._clear_incomplete_marker(marker, ("older", 0))
+            self.assertFalse(marker.exists())
+            self.assertEqual(len(self.claims(marker)), 1)
+            self.assertIsNone(self.owned_by(digest)[0])
+        self.recover(digest)
+        self.assertTrue(marker.is_file(), "the next recovery did not put the marker back")
+        self.assertEqual(self.claims(marker), [])
+        with self.subTest(case="no refusal between"):
+            checkpoint._clear_incomplete_marker(marker, ("older", 0))
+            self.assertTrue(marker.is_file())
+            self.assertEqual(self.claims(marker), [])
+
+    def test_a_recovery_never_puts_a_claim_over_a_newer_marker(self):
+        """Negative: a refusal that makes its marker as the recovery puts a claim back (the marker
+        is made just before the claim goes to it, whichever call that is) leaves that marker as it
+        is, and the claim goes: replacing it would drop the refusal. Positive: with no marker, the recovery puts
+        the claim's own file back; with one, it stays."""
+        guard = helper_guard()
+        digest, marker = self.marker_fixture()
+        for label in ("a marker made as the claim goes back", "a marker that stands"):
+            claim = checkpoint._new_claim(marker)
+            os.replace(marker, claim)
+            kept = []
+            if label.startswith("a marker made"):
+                def refused_first(real):
+                    def put_back(source, target):
+                        if Path(target) == marker and not kept:  # the refusal comes as the claim goes
+                            guard.leave_marker(marker)
+                            kept.append(marker.stat().st_ino)
+                        return real(source, target)
+                    return put_back
+                patched = contextlib.ExitStack()
+                for name in ("replace", "link"):  # whichever the recovery puts a claim back with
+                    patched.enter_context(mock.patch.object(os, name, refused_first(getattr(os, name))))
+            else:
+                guard.leave_marker(marker)
+                kept.append(marker.stat().st_ino)
+                patched = contextlib.nullcontext()
+            with self.subTest(case=label), patched:
+                checkpoint._settle_claim(claim, marker)
+                self.assertEqual(marker.stat().st_ino, kept[0], "the newer marker was replaced")
+                self.assertFalse(claim.exists())
+            marker.unlink()
+            marker.write_bytes(b"")
+        claim = checkpoint._new_claim(marker)
+        original = marker.stat().st_ino
+        os.replace(marker, claim)
+        checkpoint._settle_claim(claim, marker)
+        self.assertEqual((marker.stat().st_ino, claim.exists()), (original, False))
+
+    def claim_folder_names(self, marker):
+        """The names of the entries of the claim folder of marker, sorted."""
+        folder = marker.parent / checkpoint.CLAIM_FOLDER
+        return sorted(entry.name for entry in os.scandir(folder)) if folder.is_dir() else []
+
+    def test_a_thousand_claim_cycles_leave_the_claim_folder_bounded(self):
+        """Negative: a thousand sessions whose marker a stop claims and clears, each a day after the
+        one before (every file of the folder is aged by GENERATION_MAX_AGE between them), leave
+        the folder with the files of the last session or two, not a generation file for each
+        (1000 of them stayed, and the folder is read whole at every stop up to CLAIM_SCAN_LIMIT).
+        Positive: a generation file stays with the claim that cleared it (a reader that read it
+        before the claim and finds it absent after could not tell that a claim ran), and holds an
+        even number."""
+        sessions = (self.root / ".git/praetor-checkpoint/sessions").resolve()
+        sessions.mkdir(parents=True, exist_ok=True)
+        folder = sessions / checkpoint.CLAIM_FOLDER
+        for index in range(1000):
+            marker = sessions / f"{index:016x}{checkpoint.INCOMPLETE_SUFFIX}"
+            marker.write_bytes(b"")
+            checkpoint._clear_incomplete_marker(marker, checkpoint._marker_stamp(marker))
+            self.assertFalse(marker.exists())
+            if index == 0:
+                self.assertEqual(checkpoint._generation(marker) % 2, 0)
+                self.assertGreater(checkpoint._generation(marker), 0)
+                self.assertEqual(self.claim_folder_names(marker), [marker.name + checkpoint.GENERATION_SUFFIX])
+            aged = time.time() - checkpoint.GENERATION_MAX_AGE - 60
+            for entry in os.scandir(folder):
+                os.utime(entry.path, (aged, aged))
+        self.assertLessEqual(len(self.claim_folder_names(marker)), 2, self.claim_folder_names(marker))
+
+    def test_what_nothing_reads_any_more_leaves_the_claim_folder_by_age(self):
+        """Negative: the temporary file of a generation write that was killed (older than
+        LOCK_MAX_AGE), the generation file of a marker that does not stand and nobody touched for
+        GENERATION_MAX_AGE, and those dated further ahead than that (a temporary file: than
+        LOCK_MAX_AGE) go at the next claim, and at the recovery of any stop, at most PRUNE_LIMIT of
+        them at a time. Positive: a temporary file of a write in
+        progress (fresh, or dated a little ahead: a stop that makes it while the folder is pruned
+        reads as ahead of a clock that was read first), the generation file of a session that is
+        done a moment ago, one whose
+        marker stands, one whose claim or lock stands, files whose name is no generation name, and
+        the claim folder's other files stay."""
+        digest, marker = self.marker_fixture()
+        sessions = marker.parent
+        folder = sessions / checkpoint.CLAIM_FOLDER
+        folder.mkdir(exist_ok=True)
+        idle = checkpoint.GENERATION_MAX_AGE + 60
+        stale_write = checkpoint.LOCK_MAX_AGE + 30
+
+        def planted(name, age, content="2"):
+            return self.plant_claim_file(folder / name, content, age)
+
+        gone = [planted("1111111111111111.incomplete.generation", idle),
+                planted("2222222222222222.incomplete.generation", -2 * idle),
+                planted("3333333333333333.incomplete.generation.1234-0123abcd", stale_write),
+                planted("4444444444444444.incomplete.generation.99-aaaaaaaa", -stale_write)]
+        kept = [planted("5555555555555555.incomplete.generation", 10),
+                planted("6666666666666666.incomplete.generation.1234-0123abcd", 10),
+                planted("bbbbbbbbbbbbbbbb.incomplete.generation.7-bbbbbbbb", -10),
+                planted("cccccccccccccccc.incomplete.generation", -3600),
+                planted("7777777777777777.incomplete.generation", idle),  # its marker stands, below
+                planted("8888888888888888.incomplete.generation", idle),  # its claim stands, below
+                planted("9999999999999999.incomplete.generation", idle),  # its lock stands, below
+                planted("notes.generation", idle), planted("0123456789abcdef.incomplete.generation.tmp", idle),
+                planted("aaaaaaaaaaaaaaaa.incomplete.generation.x-y", idle)]
+        (sessions / "7777777777777777.incomplete").write_bytes(b"")
+        planted("8888888888888888.incomplete.clear-1-aaaaaaaa", 0, "")
+        planted("9999999999999999.incomplete.lock", 0, "")
+        self.recover(digest)
+        for path in gone:
+            with self.subTest(removed=path.name):
+                self.assertFalse(path.exists())
+        for path in kept:
+            with self.subTest(kept=path.name):
+                self.assertTrue(path.exists())
+        for index in range(checkpoint.PRUNE_LIMIT + 10):
+            planted(f"{index:016x}.incomplete.generation", idle)
+        before = len(self.claim_folder_names(marker))
+        self.recover(digest)
+        self.assertEqual(before - len(self.claim_folder_names(marker)), checkpoint.PRUNE_LIMIT)
 
     @unittest.skipUnless((ROOT / "docs/guides/git-hooks.md").is_file(), "no guide in this tree")
     def test_the_hook_guide_names_the_halt_of_a_repeated_stop(self):
@@ -4616,9 +4949,87 @@ class LaunchTests(unittest.TestCase):
     def run_closed_stderr(self, argv, payload, extra_environment=None):
         """argv started as a shell starts it with `2>&-`: descriptor 2 closed, so that
         sys.stderr is None in the child; the process, stdout and the exit code come back."""
-        environment = dict(os.environ, PATH="", **(extra_environment or {}))
+        environment = {**os.environ, "PATH": "", **(extra_environment or {})}
         return subprocess.run(["/bin/sh", "-c", 'exec "$@" 2>&-', "sh", *argv], input=payload,
                               stdout=subprocess.PIPE, env=environment, timeout=60, check=False)
+
+    def run_unread_stderr(self, argv, payload, extra_environment=None):
+        """argv started with descriptor 2 a pipe whose read end is closed: every write to it fails
+        with a broken pipe, as for a client that closed its end before the hook ended, and the
+        bytes of a failed write stay in the stream's buffer. No mock: the process, stdout and the
+        exit code come back."""
+        environment = {**os.environ, "PATH": "", **(extra_environment or {})}
+        reader, writer = os.pipe()
+        os.close(reader)
+        try:
+            return subprocess.run(argv, input=payload, stdout=subprocess.PIPE, stderr=writer,
+                                  env=environment, timeout=60, check=False)
+        finally:
+            os.close(writer)
+
+    def assert_refusals_ignore_stderr(self, start):
+        """Every guarded script refuses a call whose helper (the shared helper, the guard, or the
+        launcher) is missing with exit 2, halts a repeated stop with exit 0 and continue:false on
+        stdout where it can, and the launcher with launch.py missing keeps the exit and the
+        answer of its event, whatever the stderr start gives the process: the same exit codes and
+        answers as a stderr that works, never exit 1 ("go on") or 120 (the flush at exit)."""
+        self.hook_tree()
+        hooks = self.root / ".config/agent/hooks"
+        files = {"a helper": self.root / ".config/lefthook/scripts/common.py",
+                 "the guard": hooks / "helper_guard.py", "the launcher": hooks / "praetor_hook.py"}
+        originals = {name: path.read_bytes() for name, path in files.items()}
+        for name, path in files.items():
+            self.addCleanup(path.write_bytes, originals[name])
+        for broken, missing in files.items():
+            for name, path in files.items():
+                path.write_bytes(originals[name])
+            missing.unlink()
+            self.assert_scripts_refuse_as_with_a_working_stderr(start, broken)
+        for name, path in files.items():
+            path.write_bytes(originals[name])
+        self.assert_launcher_refuses_as_with_a_working_stderr(start)
+
+    def assert_scripts_refuse_as_with_a_working_stderr(self, start, broken):
+        """Each guarded script, on a tool event and on a repeated stop, with the file `broken`
+        names missing: the process start gives equals the one with a stderr that works."""
+        hooks = self.root / ".config/agent/hooks"
+        tool = json.dumps({"hook_event_name": "PostToolUse", "session_id": "s"}).encode()
+        repeated = json.dumps({"hook_event_name": "Stop", "stop_hook_active": True}).encode()
+        for script in sorted(self.guarded_scripts()):
+            for label, payload in (("a tool event", tool), ("a repeated stop", repeated)):
+                argv = [sys.executable, "-B", str(hooks / script)]
+                result = start(argv, payload)
+                working = subprocess.run(argv, input=payload, capture_output=True, timeout=60,
+                                         check=False, env=dict(os.environ, PATH=""))
+                with self.subTest(script=script, broken=broken, call=label):
+                    self.assertEqual((result.returncode, result.stdout),
+                                     (working.returncode, working.stdout), result)
+                    self.assertNotIn(result.returncode, (1, 120))
+                    if label == "a tool event":
+                        self.assertEqual(result.returncode, 2)
+                    elif broken != "the guard":
+                        self.assertEqual(result.returncode, 0, result)
+                    if working.returncode == 0 and label == "a repeated stop":
+                        self.assertFalse(json.loads(result.stdout)["continue"])
+
+    def assert_launcher_refuses_as_with_a_working_stderr(self, start):
+        """The launcher with launch.py missing keeps the exit and the answer of its event."""
+        self.broken_launch(None)
+        launcher = [sys.executable, "-B", str(self.root / ".config/agent/hooks/praetor_hook.py")]
+        tool = json.dumps({"hook_event_name": "PostToolUse", "session_id": "s"}).encode()
+        repeated = json.dumps({"hook_event_name": "Stop", "stop_hook_active": True}).encode()
+        for pair, payload, code, answer in (
+                (("claude", "pre-tool"), tool, 2, b""),
+                (("claude", "stop"), repeated, 0, "halt"),
+                (("agy", "pre-tool"), b"{}", 0, b'{"decision":"deny","reason":"praetor hook: launch.py '
+                                                b'missing or unusable, call refused"}\n')):
+            result = start([*launcher, *pair], payload)
+            with self.subTest(pair=pair):
+                self.assertEqual(result.returncode, code, result)
+                if answer == "halt":
+                    self.assertFalse(json.loads(result.stdout)["continue"])
+                else:
+                    self.assertEqual(result.stdout, answer)
 
     @unittest.skipUnless(os.name == "posix" and Path("/bin/sh").is_file(),
                          "a closed descriptor 2 is started by a POSIX shell (2>&-)")
@@ -4626,51 +5037,213 @@ class LaunchTests(unittest.TestCase):
         """Negative: with descriptor 2 closed (`2>&-`: sys.stderr is None) every guarded script
         refuses a call whose helper is missing with exit 2 (not exit 1, which a client reads as "go
         on", nor 120), halts a repeated stop with exit 0 and its continue:false answer on stdout,
-        and names a missing guard with exit 2 as well; the launcher with launch.py missing keeps
-        the exit and the answer of its event on stdout, AGY's included. Positive: the same calls
-        with a stderr that works give the same exit codes and answers."""
+        and names a missing guard or launcher with exit 2 as well; the launcher with launch.py
+        missing keeps the exit and the answer of its event on stdout, AGY's included. Positive:
+        the same calls with a stderr that works give the same exit codes and answers."""
+        self.assert_refusals_ignore_stderr(self.run_closed_stderr)
+
+    @unittest.skipUnless(os.name == "posix", "a pipe whose reader is gone breaks on a POSIX write")
+    def test_a_stderr_whose_reader_is_gone_never_changes_the_answer_of_a_refusal(self):
+        """Negative: with descriptor 2 a real pipe whose read end is closed (every write breaks, and
+        the bytes of the failed line stay in the buffer: the flush at exit used to fail again and
+        end the process with exit 120, so a refused call went on) every guarded script refuses a
+        call whose helper, guard or launcher is missing with exit 2, halts a repeated stop with exit
+        0 and continue:false on stdout, and the launcher with launch.py missing keeps the exit and
+        the answer of its event. Positive: the same calls with a stderr that works give the same
+        exit codes and answers (docs/guides/agent-hooks.md)."""
+        self.assert_refusals_ignore_stderr(self.run_unread_stderr)
+
+    def unwritable_stderr_starts(self):
+        """The ways to start a call whose stderr cannot take a line: descriptor 2 closed (when a
+        POSIX shell can close it), and a pipe whose read end is closed."""
+        starts = [self.run_unread_stderr]
+        if Path("/bin/sh").is_file():
+            starts.append(self.run_closed_stderr)
+        return starts
+
+    @unittest.skipUnless(os.name == "posix", "a pipe whose reader is gone breaks on a POSIX write")
+    def test_the_usage_line_and_a_skip_never_change_the_exit_of_a_call(self):
+        """Negative: a malformed registration (praetor_hook.py bogus) whose stderr cannot take the
+        usage line, closed or a pipe whose reader is gone, still exits 2 (it ended in a traceback,
+        exit 1, which a client reads as "go on", so a fail-closed refusal went on), and a call no
+        engine serves is still a skip: exit 0 and the answer of its event on stdout, never 120.
+        Positive: with a stderr that works the usage line is one line, and the skip names why in
+        one printable line of at most 300 characters whose advice is whole."""
         self.hook_tree()
-        common = self.root / ".config/lefthook/scripts/common.py"
-        guard = self.root / ".config/agent/hooks/helper_guard.py"
-        common_original, guard_original = common.read_bytes(), guard.read_bytes()
-        self.addCleanup(common.write_bytes, common_original)
-        self.addCleanup(guard.write_bytes, guard_original)
-        tool = json.dumps({"hook_event_name": "PostToolUse", "session_id": "s"}).encode()
-        repeated = json.dumps({"hook_event_name": "Stop", "stop_hook_active": True}).encode()
+        launcher = [sys.executable, "-B", str(self.root / ".config/agent/hooks/praetor_hook.py")]
+        tool = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash"}).encode()
+        calls = (([*launcher, "bogus"], b"", 2, b""),
+                 ([*launcher, "claude", "pre-tool"], tool, 0, b""),
+                 ([*launcher, "agy", "pre-tool"], b"{}", 0, b'{"decision":"allow"}\n'))
+        for start in self.unwritable_stderr_starts():
+            for argv, payload, code, answer in calls:
+                result = start(argv, payload)
+                with self.subTest(start=start.__name__, argv=argv[3:]):
+                    self.assertEqual((result.returncode, result.stdout), (code, answer), result)
+        usage = subprocess.run(calls[0][0], input=b"", capture_output=True, timeout=60, check=False,
+                               env=dict(os.environ, PATH=""))
+        self.assertEqual((usage.returncode, usage.stderr),
+                         (2, b"praetor hook: usage: praetor_hook.py <client> <event>\n"))
+        skipped = subprocess.run(calls[1][0], input=tool, capture_output=True, timeout=60, check=False,
+                                 env=dict(os.environ, PATH=""))
+        line = skipped.stderr.decode()
+        self.assertEqual((skipped.returncode, line.count("\n")), (0, 1), skipped)
+        self.assertTrue(line.rstrip("\n").isprintable() and len(line) <= 301, line)
+        self.assertIn("no engine serves claude pre-tool (no praetorctl is built or installed); "
+                      "gate unenforced until bin/praetorctl rebuilt (make hook-cli) or engine "
+                      "reinstalled (make dev-install), skipped", line)
+
+    def test_every_line_the_launcher_writes_is_one_bounded_line(self):
+        """Negative: an engine that could not start (its error holds line breaks and thousands of
+        characters), a skip that names a candidate path of 5000 characters, and a fall back to an
+        adapter whose name is 5000 characters each write one printable line of at most 300
+        characters (they wrote the text as it was, over lines and over the bound). Positive: the
+        advice of the skip and of the fall back stays whole, and a short reason is kept."""
+        launcher = launcher_module()
+        pair = ("claude", "pre-tool")
+        failing = mock.Mock(side_effect=OSError("first line\nsecond line " * 500))
+        quiet = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
+        cases = (
+            ("serve", lambda: launcher.serve("engine", pair, failing), "praetor hook: ", ""),
+            ("skip", lambda: launcher.skip(pair, ["/long/" * 800]), "praetor hook: no engine serves "
+             "claude pre-tool (", "(make dev-install), skipped"),
+            ("fall back", lambda: launcher.fall_back(
+                ["claude", "stop"], Path("/" + "a" * 5000), quiet, io.BytesIO(b"{}")),
+             "praetor hook: no engine serves claude stop; falling back to ",
+             " (checkpoint and ledger only, prose questions not judged)"),
+        )
+        for label, call, head, tail in cases:
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors), mock.patch.object(launcher, "emit"):
+                call()
+            lines = errors.getvalue().splitlines()
+            with self.subTest(line=label):
+                self.assertEqual(len(lines), 1, errors.getvalue())
+                self.assertTrue(lines[0].isprintable() and len(lines[0]) <= 300, lines[0])
+                self.assertTrue(lines[0].startswith(head) and lines[0].endswith(tail), lines[0])
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            launcher.serve("engine", pair, mock.Mock(side_effect=OSError("denied")))
+        self.assertEqual(errors.getvalue(), "praetor hook: engine could not start: denied\n")
+
+    @unittest.skipUnless(os.name == "posix", "a pipe whose reader is gone breaks on a POSIX write")
+    def test_the_lines_of_command_guard_never_change_the_exit_of_a_refused_call(self):
+        """Negative: the scripts that run the shared command policy (codex_pre_tool.py, and
+        checkpoint_scope.py through the same functions) refuse a call that finds no lefthook, and
+        codex_pre_tool.py one with no input, and one whose policy job rejects it (a lefthook that
+        prints no marker: the diagnostic keeps its lines), with exit 2 and nothing on stdout
+        whatever the stderr: closed, or a pipe whose reader is gone (a BrokenPipeError ended the
+        call with a traceback, exit 1, so the refused call went on). Positive: with a stderr that
+        works the same calls give exit 2 and the line."""
+        self.hook_tree()
         hooks = self.root / ".config/agent/hooks"
-        for broken in ("a helper", "the guard"):
-            common.write_bytes(common_original)
-            guard.write_bytes(guard_original)
-            (common if broken == "a helper" else guard).unlink()
-            for name in sorted(self.guarded_scripts()):
-                for label, payload, code in (("a tool event", tool, 2), ("a repeated stop", repeated,
-                                             2 if broken == "the guard" and name != "checkpoint.py" else 0)):
-                    argv = [sys.executable, "-B", str(hooks / name)]
-                    closed = self.run_closed_stderr(argv, payload)
-                    working = subprocess.run(argv, input=payload, capture_output=True, timeout=60,
-                                             check=False, env=dict(os.environ, PATH=""))
-                    with self.subTest(script=name, broken=broken, call=label):
-                        self.assertEqual((closed.returncode, closed.stdout),
-                                         (working.returncode, working.stdout), closed)
-                        self.assertNotIn(closed.returncode, (1, 120))
-                        if working.returncode == 0:
-                            self.assertFalse(json.loads(closed.stdout)["continue"])
-        common.write_bytes(common_original)
-        guard.write_bytes(guard_original)
-        self.broken_launch(None)
-        launcher = [sys.executable, "-B", str(hooks / "praetor_hook.py")]
-        for pair, payload, code, answer in (
-                (("claude", "pre-tool"), tool, 2, b""),
-                (("claude", "stop"), repeated, 0, "halt"),
-                (("agy", "pre-tool"), b"{}", 0, b'{"decision":"deny","reason":"praetor hook: launch.py '
-                                                b'missing or unusable, call refused"}\n')):
-            closed = self.run_closed_stderr([*launcher, *pair], payload)
-            with self.subTest(pair=pair):
-                self.assertEqual(closed.returncode, code, closed)
-                if answer == "halt":
-                    self.assertFalse(json.loads(closed.stdout)["continue"])
-                else:
-                    self.assertEqual(closed.stdout, answer)
+        stub = self.root / "stub-bin"
+        stub.mkdir()
+        (stub / "lefthook").write_text("#!/bin/sh\necho policy says no\necho and why\n", encoding="utf-8")
+        (stub / "lefthook").chmod(0o755)
+        call = b'{"tool_name":"Bash","tool_input":{"command":"git status"},"cwd":"/"}'
+        bare = b'{"tool_name":"Bash","tool_input":{"command":"git status"}}'
+        for script, payload, path, line in (
+                ("codex_pre_tool.py", call, "", b"lefthook"),
+                ("checkpoint_scope.py", call, "", b"lefthook"),
+                ("codex_pre_tool.py", b"", "", b"Praetor: missing or oversized before-tool input."),
+                ("codex_pre_tool.py", bare, str(stub), b"rejected this tool call.\npolicy says no\nand why")):
+            argv = [sys.executable, "-B", str(hooks / script)]
+            working = subprocess.run(argv, input=payload, capture_output=True, timeout=60,
+                                     check=False, env=dict(os.environ, PATH=path))
+            with self.subTest(script=script, input=payload[:10], stderr="working"):
+                self.assertEqual((working.returncode, working.stdout), (2, b""), working)
+                self.assertIn(line, working.stderr)
+            for start in self.unwritable_stderr_starts():
+                result = start(argv, payload, {"PATH": path})
+                with self.subTest(script=script, input=payload[:10], stderr=start.__name__):
+                    self.assertEqual((result.returncode, result.stdout), (2, b""), result)
+
+    def test_no_hook_script_writes_to_stderr_outside_its_writer(self):
+        """Negative: a hook script that writes to stderr outside the writer it carries (say, or the
+        adapter's say_text) or the guard's entry block (which drops the stream it failed on) ends
+        with exit 1 or 120 when stderr cannot take the line: sys.stderr.write(...) and
+        print(..., file=sys.stderr) in any function but those are found, in every script of
+        .config/agent/hooks, the sites no real call reaches here (the admission lines of
+        block_evasion.py) among them. Positive: each writer is there, and carries the drop."""
+        writers = {"say", "say_text"}
+        found, carried = [], set()
+        for path in sorted((ROOT / ".config/agent/hooks").glob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call) or not self.writes_to_stderr(node):
+                    continue
+                owner = parents[node]
+                while owner is not tree and not (
+                        isinstance(owner, ast.FunctionDef) and owner.name in writers
+                        or isinstance(owner, ast.If) and ast.unparse(owner.test) == "__name__ == '__main__'"):
+                    owner = parents[owner]
+                if owner is tree:
+                    found.append(f"{path.name}:{node.lineno}")
+                elif isinstance(owner, ast.FunctionDef):
+                    carried.add(path.name)
+        self.assertEqual(found, [])
+        self.assertLessEqual({"block_evasion.py", "checkpoint.py", "command_guard.py", "detect_loop.py",
+                              "helper_guard.py", "praetor_hook.py", "pre_agent_dispatch.py"}, carried)
+
+    @staticmethod
+    def writes_to_stderr(call):
+        """Whether call is sys.stderr.write(...) or print(..., file=sys.stderr)."""
+        text = ast.unparse(call.func)
+        if text == "sys.stderr.write":
+            return True
+        return text == "print" and any(
+            keyword.arg == "file" and ast.unparse(keyword.value) == "sys.stderr"
+            for keyword in call.keywords)
+
+    @unittest.skipUnless(os.name == "posix", "a pipe whose reader is gone breaks on a POSIX write")
+    def test_the_other_writers_of_the_guarded_hooks_keep_their_exit_when_stderr_cannot_take_a_line(self):
+        """Negative: the scripts that did not go through a writer (block_evasion.py: an evasion
+        flag, a topology target, a command over the scan bound, the disabled-hooks variable, a
+        hook exclusion, no praetorctl for the admission check, unreadable input; the adapter and
+        checkpoint_scope.py: no input, no lefthook; detect_loop.py on its third identical failure;
+        pre_agent_dispatch.py on a third agent of one model) end with the exit and the stdout they
+        give a working stderr when stderr is closed or a pipe whose reader is gone: never the
+        traceback's exit 1 (for those that exit 2 or 42) nor 120. Positive: with a stderr that
+        works each gives its exit and its line."""
+        hooks = ROOT / ".config/agent/hooks"
+        stub = self.root / "stub"
+        stub.mkdir()
+        (stub / "yaml.py").write_text("def safe_load(stream):\n    return {}\n", encoding="utf-8")
+        loop = {"STANDARDS_LOOP_STATE_FILE": str(self.root / "loop.json")}
+        crowded = {"PYTHONPATH": str(stub), "ACTIVE_SUBAGENTS_JSON": json.dumps([{"model": "m"}] * 2)}
+        stop = json.dumps({"hook_event_name": "Stop", "session_id": "s"}).encode()
+        evasion = "git commit --no-" + "verify -m x"
+        disabled = {"LEFT" + "HOOK": "0"}
+        cases = (
+            ("block_evasion.py", [evasion], b"", {}, 1, b"verification evasion prohibited"),
+            ("block_evasion.py", ["praetorctl adopt dev"], b"", {}, 1, b"BLOCKED BY DEV-01"),
+            ("block_evasion.py", ["echo " + "x" * 70000], b"", {}, 1, b"exceeds scan bound"),
+            ("block_evasion.py", ["echo hi"], b"", {}, 1, b"praetorctl not found"),
+            ("block_evasion.py", [], b"", {}, 1, b"Invalid hook input"),
+            ("block_evasion.py", ["echo hi"], b"", disabled, 1, b"Evasion prohibited"),
+            ("block_evasion.py", ["echo hi"], b"", {"LEFTHOOK_EXCLUDE": "1"}, 1, b"exclusions: prohibited"),
+            ("checkpoint_scope.py", [], b"", {}, 2, b"Praetor batch scope bridge:"),
+            ("checkpoint.py", [], stop, {}, 2, b"Praetor checkpoint adapter:"),
+            ("checkpoint.py", [], b"", {}, 2, b"Praetor checkpoint adapter:"),
+            ("detect_loop.py", ["Error"], b"same diff", loop, 42, b"LOOP INTERCEPTOR"),
+            ("pre_agent_dispatch.py", ["m"], b"", crowded, 1, b"MONO-MODEL SPAMMING"),
+        )
+        for script, arguments, payload, extra, code, line in cases:
+            argv = [sys.executable, "-B", str(hooks / script), *arguments]
+            environment = {**os.environ, "PATH": "", **extra}
+            for _ in range(2 if script == "detect_loop.py" else 0):  # the history of earlier failures
+                subprocess.run(argv, input=payload, capture_output=True, timeout=60, env=environment, check=False)
+            working = subprocess.run(argv, input=payload, capture_output=True, timeout=60,
+                                     env=environment, check=False)
+            with self.subTest(script=script, arguments=arguments[:1], stderr="working"):
+                self.assertEqual(working.returncode, code, working)
+                self.assertIn(line, working.stderr)
+            for start in self.unwritable_stderr_starts():
+                result = start(argv, payload, extra)
+                with self.subTest(script=script, arguments=arguments[:1], stderr=start.__name__):
+                    self.assertEqual((result.returncode, result.stdout), (code, working.stdout), result)
 
     def test_every_line_of_a_refusal_is_one_line_of_at_most_300_characters(self):
         """Negative: with a helper whose import raises an error of 1000 characters and many lines,

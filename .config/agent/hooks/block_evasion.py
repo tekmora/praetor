@@ -29,8 +29,9 @@ if __name__ == "__main__":  # an uncaught import error exits 1, which a client r
         detail = " ".join(shown.split())[:300 - len(head) - len(tail)]
         try:
             sys.stderr.write(head + detail + tail + "\n")
+            sys.stderr.flush()
         except (OSError, ValueError, AttributeError):  # a stderr that cannot take it takes none
-            pass
+            sys.stderr = None  # dropped: its flush at exit would fail again (exit 120, not 2)
         code = 2
     if code is not None:
         sys.exit(code)
@@ -90,6 +91,22 @@ TOPOLOGY_PATTERNS = [
 ]
 
 
+def say(text):
+    """Write text to stderr, best effort: the exit code of a refusal never depends on it.
+
+    A stderr that cannot take it (closed, so that sys.stderr is None, or a broken pipe) takes none,
+    and the stream that failed is dropped (sys.stderr is None): left in place, the exception would
+    end the call with exit 1, which a client reads as "go on", and the flush at exit of its
+    unwritten bytes with exit 120. HISS-19: command_guard.py's say, for a script that does not
+    import it.
+    """
+    try:
+        sys.stderr.write(text)  # caveman:not-applicable untrusted-passthrough
+        sys.stderr.flush()
+    except (OSError, ValueError, AttributeError):
+        sys.stderr = None
+
+
 # Every refusal below is agenthook's wording (internal/agenthook/policy.go), character for
 # character: TestParityRefusalTextWithThePythonGuard compares this guard's full stderr with
 # the engine's for each case, so the two cannot drift apart.
@@ -97,7 +114,7 @@ def scannable(command_str: str) -> bool:
     if len(command_str) <= MAX_SCAN_CHARS:
         if max(len(line) for line in command_str.split("\n")) <= MAX_SCAN_LINE_CHARS:
             return True
-    sys.stderr.write(
+    say(
         f"[BLOCKED BY HISS] command exceeds scan bound: at most {MAX_SCAN_CHARS} characters, "
         f"{MAX_SCAN_LINE_CHARS} per line; split command or write long content to file first\n"
     )
@@ -639,7 +656,7 @@ def audit_command(command_str: str) -> bool:
     try:
         segments = command_segments(raw_command, READ_ONLY_EXEMPT_PATTERNS[0])
     except ValueError as error:
-        sys.stderr.write("[BLOCKED BY HISS] Invalid hook input: " + str(error) + "\n")
+        say("[BLOCKED BY HISS] Invalid hook input: " + str(error) + "\n")
         return False
     judged = without_read_only_words(command_str)
     for pattern in BLOCKED_PATTERNS:
@@ -649,14 +666,14 @@ def audit_command(command_str: str) -> bool:
                 f"[BLOCKED BY HISS] verification evasion prohibited; commits, pushes and tool "
                 f"calls pass verification gates; pattern: {pattern}"
             )
-            sys.stderr.write(
+            say(
                 reason.encode()[:MAX_REASON_BYTES].decode(errors="ignore") + "\n"
             )
             return False
 
     for pattern in TOPOLOGY_PATTERNS:
         if re.search(pattern, command_str):
-            sys.stderr.write(
+            say(
                 f"[BLOCKED BY DEV-01] adoption or needs target: workstation dev root; repositories "
                 f"live inside organization folders as leaf Git repositories; pattern: {pattern}\n"
             )
@@ -816,7 +833,7 @@ def run_admission_check(binary, command_str, child_env):
 def check_admission(command_str: str) -> bool:
     enforce, isolate_manifest, err = admission_enforcement_state()
     if err:
-        sys.stderr.write(err + "\n")
+        say(err + "\n")
         return False
     if not enforce:
         return True
@@ -827,16 +844,16 @@ def check_admission(command_str: str) -> bool:
         if verdict is None:
             continue
         if not verdict:
-            sys.stderr.write(reason + "\n")
+            say(reason + "\n")
         return verdict
     if candidates:
-        sys.stderr.write(
+        say(
             "[BLOCKED BY HISS] heavy-step admission check unavailable: praetorctl too old at "
             + ", ".join(candidates)
             + "; update PATH engine or remove bin/praetorctl\n"
         )
     else:
-        sys.stderr.write(
+        say(
             "[BLOCKED BY HISS] heavy-step admission check unavailable: praetorctl not found\n"
         )
     return False
@@ -845,12 +862,12 @@ def check_admission(command_str: str) -> bool:
 def audit_environment() -> bool:
     value = os.environ.get("LEFTHOOK")
     if value in LEFTHOOK_DISABLED:
-        sys.stderr.write(
+        say(
             f"[BLOCKED BY HISS] LEFTHOOK={value} detected in environment. Evasion prohibited.\n"
         )
         return False
     if os.environ.get("LEFTHOOK_EXCLUDE") or os.environ.get("LEFTHOOK_SKIP"):
-        sys.stderr.write("[BLOCKED BY HISS] hook exclusions: prohibited.\n")
+        say("[BLOCKED BY HISS] hook exclusions: prohibited.\n")
         return False
     return True
 
@@ -885,10 +902,10 @@ def main():
             cmd = read_json_command(sys.stdin.buffer)
             json_input = True
         except (ValueError, OSError, RecursionError) as error:
-            sys.stderr.write(f"[BLOCKED BY HISS] Invalid hook input: {error}\n")
+            say(f"[BLOCKED BY HISS] Invalid hook input: {error}\n")
             sys.exit(1)
     else:
-        sys.stderr.write(
+        say(
             "input: command, PreToolUse JSON, or --environment required.\n"
         )
         sys.exit(1)
