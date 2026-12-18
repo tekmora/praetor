@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -24,13 +25,14 @@ func runClients(args []string) error {
 		"connect": prepareConnections, "bind-memory": bindClientMemory,
 		"apply": applyClientConfig, "prepare": prepareClientConfig,
 		"capabilities": reportClientCapabilities, "permissions": runClientPermissions,
+		"controller-env": runClientControllerEnv,
 	}
 	if len(args) > 0 {
 		if command, ok := commands[args[0]]; ok {
 			return command(args[1:])
 		}
 	}
-	return errors.New("usage: praetorctl clients <connect|prepare|apply|bind-memory|capabilities|permissions> [options]")
+	return errors.New("usage: praetorctl clients <connect|prepare|apply|bind-memory|capabilities|permissions|controller-env> [options]")
 }
 
 func prepareClientConfig(args []string) error {
@@ -90,6 +92,12 @@ func applyClientConfig(args []string) error {
 }
 
 func publishClientPlan(ctx context.Context, plan *clientsetup.Plan, target, output string, before []byte, exists bool) error {
+	return publishClientPlanTo(ctx, os.Stdout, plan, target, output, before, exists)
+}
+
+// publishClientPlanTo is publishClientPlan with its one-line result written to w, so a caller
+// that reports through its own structure keeps standard output to itself.
+func publishClientPlanTo(ctx context.Context, w io.Writer, plan *clientsetup.Plan, target, output string, before []byte, exists bool) error {
 	if err := validateClientPublication(ctx, plan, target, output, before); err != nil {
 		return err
 	}
@@ -97,7 +105,7 @@ func publishClientPlan(ctx context.Context, plan *clientsetup.Plan, target, outp
 		return err
 	}
 	if !plan.Changed {
-		return confirmUnchangedClientPlan(ctx, plan, target, output, before, exists)
+		return confirmUnchangedClientPlanTo(ctx, w, plan, target, output, before, exists)
 	}
 	if err := contextopt.EnsureDirectory(ctx, filepath.Dir(target), 0o700); err != nil {
 		return err
@@ -113,13 +121,18 @@ func publishClientPlan(ctx context.Context, plan *clientsetup.Plan, target, outp
 	if !bytes.Equal(actual, plan.Content) {
 		return errors.New("client configuration changed after publication; inspect retained plan and current file")
 	}
-	_, err = fmt.Fprintf(os.Stdout, "Configured %s at %s; backup and plan: %s. Native trust and tool execution remain unverified.\n", plan.Client, target, output)
+	_, err = fmt.Fprintf(w, "Configured %s at %s; backup and plan: %s. Native trust and tool execution remain unverified.\n", plan.Client, target, output)
 	return err
 }
 
 // confirmUnchangedClientPlan leaves the target untouched when the plan changes
 // nothing, but still proves the file matches the snapshot the plan was built from.
 func confirmUnchangedClientPlan(ctx context.Context, plan *clientsetup.Plan, target, output string, before []byte, exists bool) error {
+	return confirmUnchangedClientPlanTo(ctx, os.Stdout, plan, target, output, before, exists)
+}
+
+// confirmUnchangedClientPlanTo is confirmUnchangedClientPlan with its result written to w.
+func confirmUnchangedClientPlanTo(ctx context.Context, w io.Writer, plan *clientsetup.Plan, target, output string, before []byte, exists bool) error {
 	actual, actualExists, err := contextopt.ObserveSnapshot(ctx, target)
 	if err != nil {
 		return err
@@ -127,7 +140,7 @@ func confirmUnchangedClientPlan(ctx context.Context, plan *clientsetup.Plan, tar
 	if actualExists != exists || !bytes.Equal(actual, before) {
 		return errors.New("client configuration changed after planning; inspect retained plan and current file")
 	}
-	_, err = fmt.Fprintf(os.Stdout, "Configuration for %s at %s already matches the plan; backup and plan: %s. Native trust and tool execution remain unverified.\n", plan.Client, target, output)
+	_, err = fmt.Fprintf(w, "Configuration for %s at %s already matches the plan; backup and plan: %s. Native trust and tool execution remain unverified.\n", plan.Client, target, output)
 	return err
 }
 
@@ -189,10 +202,27 @@ func separatedClientPublicationPathsWithResolver(ctx context.Context, target, ou
 	if err != nil {
 		return "", "", fmt.Errorf("resolve client artifact path: %w", err)
 	}
-	if contextopt.Overlaps(resolvedTarget, resolvedOutput) {
+	overlap, err := clientPathsOverlap(ctx, resolvedTarget, resolvedOutput)
+	if err != nil {
+		return "", "", fmt.Errorf("compare client target and artifact paths: %w", err)
+	}
+	if overlap {
 		return "", "", errors.New("client target and artifact directory must not contain each other")
 	}
 	return targetPath, outputPath, nil
+}
+
+// clientPathsOverlap is the one overlap judgement of a client target and its artifact
+// directory, both resolved through symlinks: by spelling first (contextopt.Overlaps, which
+// folds case where filepath.Rel does), then by what exists on disk (util.OverlapsOnDisk), which
+// sees one place spelled through a bind mount, through another Windows volume name (a drive made
+// by subst, a mapped network drive), or an absent settings file named in another letter case,
+// that a spelling compare cannot.
+func clientPathsOverlap(ctx context.Context, target, output string) (bool, error) {
+	if contextopt.Overlaps(target, output) {
+		return true, nil
+	}
+	return util.OverlapsOnDisk(ctx, target, output, util.SameFile)
 }
 
 func validateClientPlanTarget(target, actual string) error {
@@ -280,6 +310,11 @@ func clientPlanArtifacts(plan *clientsetup.Plan) (map[string][]byte, error) {
 }
 
 func writeClientPlan(ctx context.Context, output string, plan *clientsetup.Plan) error {
+	return writeClientPlanTo(ctx, os.Stdout, output, plan)
+}
+
+// writeClientPlanTo is writeClientPlan with its one-line result written to w.
+func writeClientPlanTo(ctx context.Context, w io.Writer, output string, plan *clientsetup.Plan) error {
 	files, err := clientPlanArtifacts(plan)
 	if err != nil {
 		return err
@@ -287,6 +322,6 @@ func writeClientPlan(ctx context.Context, output string, plan *clientsetup.Plan)
 	if err := contextopt.WriteArtifacts(ctx, output, files); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(os.Stdout, "Prepared %s client artifacts in %s; native configuration, trust and tool execution are not yet verified.\n", plan.Client, output)
+	_, err = fmt.Fprintf(w, "Prepared %s client artifacts in %s; native configuration, trust and tool execution are not yet verified.\n", plan.Client, output)
 	return err
 }

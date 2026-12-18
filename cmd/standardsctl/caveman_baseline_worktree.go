@@ -138,7 +138,7 @@ func splitGitNames(out []byte) []string {
 // The tracked spellings come from one bounded listing taken at the top of the repository,
 // where a pathspec is matched without regard to case over its whole length
 // (`git ls-files --cached --with-tree=<commit> -- :(icase,literal)<path>`). A spelling counts
-// only when it names the very file path names (os.SameFile), so where case is distinguished
+// only when it names the very file path names (util.SameFile), so where case is distinguished
 // README.md and readme.md stay two files, and the second is a row without a base side.
 func baselineCaseVariant(ctx context.Context, commit, path, dir, rest string) error {
 	top, prefix, err := baselineLocation(ctx, dir)
@@ -156,11 +156,26 @@ func baselineCaseVariant(ctx context.Context, commit, path, dir, rest string) er
 	}
 	spellings := caseVariants(named, splitGitNames(result.Stdout))
 	for i := 0; i < len(spellings) && i < maxBaselineSpellings; i++ {
-		if sameWorktreeFile(path, filepath.Join(top, filepath.FromSlash(spellings[i]))) {
+		same, err := sameTrackedFile(ctx, path, filepath.Join(top, filepath.FromSlash(spellings[i])))
+		if err != nil {
+			return err
+		}
+		if same {
 			return baselineSpellingError(path, spellings[i])
 		}
 	}
 	return nil
+}
+
+// sameTrackedFile reports whether a spelling git tracks reaches the very file path names
+// (util.SameFile). A spelling that cannot be read reaches nothing; an ended context is an
+// error, not a miss.
+func sameTrackedFile(ctx context.Context, path, tracked string) (bool, error) {
+	same, err := util.SameFile(ctx, path, tracked)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return false, ctxErr
+	}
+	return err == nil && same, nil
 }
 
 // baselineSpellingError names the spelling git tracks a path under.
@@ -201,18 +216,4 @@ func caseVariants(named string, listing []string) []string {
 		}
 	}
 	return variants
-}
-
-// sameWorktreeFile reports whether two spellings reach one file or directory. A spelling that
-// cannot be read reaches nothing.
-func sameWorktreeFile(path, other string) bool {
-	// #nosec G703 -- both are spellings of a path the operator names on the command line, one
-	// as typed and one as git tracks it; they are compared, never opened.
-	first, err := os.Stat(path)
-	if err != nil {
-		return false
-	}
-	// #nosec G703 -- the tracked spelling of that same named path; compared, never opened.
-	second, err := os.Stat(other)
-	return err == nil && os.SameFile(first, second)
 }

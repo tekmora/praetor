@@ -22,7 +22,8 @@ import "os"
 // exist is not the same directory as anything. Callers relying on that refusal are refusing
 // an escape, so a missing path must never read as a match.
 //
-// This is the one implementation (HISS-19). It replaces internal/harvester.sameDirectory and
+// This is the one directory implementation (HISS-19), SameFile with the context-free stat its
+// callers have. It replaces internal/harvester.sameDirectory and
 // internal/adopt.samePath, which answered the same question two ways: the latter compared
 // filepath.EvalSymlinks output as strings and fell back to the unresolved spelling when
 // resolution failed, so it could still report two different directories as one.
@@ -30,13 +31,6 @@ func SameDirectory(left, right string) bool {
 	if left == "" || right == "" {
 		return false
 	}
-	leftInfo, err := os.Stat(left)
-	if err != nil {
-		return false
-	}
-	rightInfo, err := os.Stat(right)
-	if err != nil {
-		return false
-	}
-	return os.SameFile(leftInfo, rightInfo)
+	same, err := sameFileBy(left, right, os.Stat)
+	return err == nil && same
 }

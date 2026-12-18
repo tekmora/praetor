@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -171,4 +173,27 @@ func TestResolveStatusOptionsAbsolutizesBinDirAndManifest(t *testing.T) {
 // wiring test can assert on lock cleanup without exporting installation internals.
 func lockPathForTest(binDir string) string {
 	return filepath.Join(binDir, ".praetor-workstation-install.lock")
+}
+
+// TestWorkstationUsage_Boundary_NamesEveryInstallFlag verifies that the usage line names every
+// flag `workstation install` registers, in the install part of the line (`workstation status`
+// takes some of the same flags): the flag set's own help lists them, so a flag added without a
+// usage entry fails here.
+func TestWorkstationUsage_Boundary_NamesEveryInstallFlag(t *testing.T) {
+	help, err := captureStderr(t, func() error {
+		return runWorkstationInstall(context.Background(), []string{"-h"})
+	})
+	if !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("install -h = %v, want flag.ErrHelp", err)
+	}
+	names := regexp.MustCompile(`(?m)^\s+-([a-z][a-z-]*)`).FindAllStringSubmatch(help, -1)
+	if len(names) < 7 {
+		t.Fatalf("install help lists %d flags, want at least 7:\n%s", len(names), help)
+	}
+	installUsage, _, _ := strings.Cut(workstationUsage, "workstation status")
+	for _, name := range names {
+		if !strings.Contains(installUsage, "--"+name[1]) {
+			t.Errorf("the install part of workstationUsage does not name --%s", name[1])
+		}
+	}
 }

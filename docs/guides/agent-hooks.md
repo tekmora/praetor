@@ -254,7 +254,7 @@ guard by one byte. `TestRegistrationTableMatchesTheTrackedClientFiles` and
 4. **Classify.** A tool in the dialect's command-tool list needs a nonempty
    `tool_input.command`. A payload without `tool_name` is treated as a command tool,
    because the registration matcher already selected it. Any other tool carries no command
-   and is allowed unless step 7 refuses a worker session's structured question tool. The
+   and is allowed unless step 7 refuses the structured question tool (a worker session, or a checkout other than the controller's). The
    `lefthook` dialect treats every tool as a command tool, as the Python guard does. `agy`
    decodes and encodes a different shape entirely; see
    [The agy (Antigravity) dialect](#the-agy-antigravity-dialect).
@@ -279,7 +279,7 @@ guard by one byte. `TestRegistrationTableMatchesTheTrackedClientFiles` and
    expansions, missing targets and target probe errors are ignored; more than 16 directory
    operands fails closed (`internal/agenthook/command_targets.go`). Under `hooks.scope: all`
    a `pre-tool` command outside any repository is judged too (`judgedEverywhere`).
-7. **Judge.** The process environment first, then the worker question-tool check when `PRAETOR_SESSION_ROLE=worker` ([Worker session question refusal](#worker-session-question-refusal)), then the command policy, then the forge-text foreign-reference guard ([Forge-text foreign-reference guard](#forge-text-foreign-reference-guard)).
+7. **Judge.** The process environment first, then the worker question-tool check when `PRAETOR_SESSION_ROLE=worker` ([Worker session question refusal](#worker-session-question-refusal)), then the controller-checkout check of the question tool when `PRAETOR_CONTROLLER_CHECKOUT` is set ([Question tool outside the controller checkout](#question-tool-outside-the-controller-checkout)), then the command policy, then the forge-text foreign-reference guard ([Forge-text foreign-reference guard](#forge-text-foreign-reference-guard)).
 8. **Encode.** The verdict in the client's dialect.
 
 The native command policy also resolves literal commit guards before execution (`internal/agenthook/lease_sha.go`, `TestPolicyLeaseSHAPlanted`): 7–40 hex digits in `--force-with-lease=<ref>:<sha>` (or its space-separated form), the second positional argument of `squash_merge.sh`, and `gh pr merge --match-head-commit` (space or equals). Read filters require resolution only for full 40-digit names: `gh run list --commit`, commit names embedded in `gh api` paths, and positional names in `git log` or `git show` before `--`. Variables and command substitutions remain runtime values; leases without an explicit SHA and short read prefixes pass untouched. The check runs isolated `git cat-file -e <sha>^{commit}` through `util.RunGitProbeWithin`, with a shared three-second deadline, in the hook working directory adjusted by leading `cd` and Git's successive `-C` options. Missing commits, unresolved repositories and Git failures or timeouts refuse with `[BLOCKED BY HISS]`, naming the operand, its source and repository. This repository-aware rule runs in the native Go policy; the legacy Python adapter's static regex list remains unchanged.
@@ -1436,11 +1436,13 @@ arguments. The `pre-dispatch` row answers a read-only dispatch with `overwrite`
 Response `{"decision": "continue", "reason": "..."}` blocks the stop and re-enters the
 loop; any other value (this entrypoint always answers `{}`) lets the agent stop. The
 checkpoint evaluators below (state-ledger verify, then the due check) are wired for
-claude, codex and gemini's `stop`, not for agy's (agy's `stop` runs only the prose-question
-check, which states a skip because the payload has no message text): `checkpointWired` in
-`internal/agenthook/evaluate.go` names the three clients it covers, so the only way
-`agy stop` denies today is still a payload the entrypoint could not read or a workspace
-it could not resolve — and per the rollout spec's verdict-rules table (3.4), that only blocks **once**
+claude, codex and gemini's `stop`, not for agy's (agy's `stop` runs the prose-question
+check, which states a skip because the payload has no message text, and the review-thread check,
+`evaluateStopReviewThreads`): `checkpointWired` in `internal/agenthook/evaluate.go` names the
+three clients it covers, so `agy stop` denies today only for a payload the entrypoint could not
+read, a workspace it could not resolve, or the review state of its own open pull requests
+(an unresolved review thread, `internal/agenthook/stop_reviews.go`) — and per the rollout spec's
+verdict-rules table (3.4), that only blocks **once**
 per conversation: `Canonical.StopActive` is `executionNum > 1`, and a Stop verdict answers
 `{"decision":"continue",...}` only while `StopActive` is false. A skip (ungoverned
 workspace) is neutral and always answers `{}`, never blocks.
@@ -1727,6 +1729,28 @@ also apply outside a governed repository: `judge` runs them before the governed-
 `TestWorkerQuestion_Positive_QuestionToolHasPreToolRow` in
 `internal/agenthook/worker_question_test.go`. Order:
 `engine-worker-tab-question-refuse-20261125`.
+
+## Question tool outside the controller checkout
+
+When `PRAETOR_CONTROLLER_CHECKOUT` is set, the same `pre-tool` row refuses the client's structured
+question tool in every repository root other than that checkout, for any session role, and names the
+channel from `PRAETOR_SESSION_ASK_HINT` or, without one, an ASK or DECISION line to the controller
+(`evaluateControllerCheckout`, `internal/agenthook/controller_checkout.go`). An unset variable changes
+nothing; in a checkout that holds the fleet marker the allow names the missing variable. At `stop`, in a
+governed repository, a closing prose question outside the controller checkout names the same channel
+instead of the question tool (`confineSessionRole`); the controller root and an unset variable keep the
+current steering. The check reads the final message the client hands its stop hook, so it reaches
+Claude Code, Codex and Gemini CLI only. The Antigravity stop payload carries no message text, so in
+a governed checkout its prose-question check is a stated skip (`agy stop payload carries no final
+message, prose questions not judged`); the same stop row still denies on unresolved review threads
+of the session's own pull requests (`internal/agenthook/stop_reviews.go`), and in an ungoverned
+checkout it skips the whole row (`workspace not governed`). The check also runs only where the
+client's stop row is registered, and adoption registers pre-tool rows only
+(`internal/adopt/agent_hooks.go`), so a client without a registered stop row gets no stop-time
+check at all. A non-worker session in an ungoverned repository gets no stop-time channel message,
+because the stop row skips it; the question-tool refusal still applies there. The setting
+that declares the checkout, the projection into each client's user-level settings, and the clients
+that cannot carry the variable are in [Controller checkout and the question tool](controller-checkout.md).
 
 ## Platform notes
 
