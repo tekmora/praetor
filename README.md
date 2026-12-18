@@ -13,6 +13,7 @@
   [![Protocol: MCP](https://img.shields.io/badge/Protocol-MCP_Server-10B981?style=for-the-badge)](https://modelcontextprotocol.io)
   [![Dual-Surface Docs](https://img.shields.io/badge/llms.txt-Enabled-06B6D4?style=for-the-badge)](https://tekmora.github.io/praetor/llms.txt)
   [![License: EUPL 1.2](https://img.shields.io/badge/License-EUPL_1.2-blue.svg?style=for-the-badge)](LICENSES/EUPL-1.2.txt)
+  [![Discord](https://img.shields.io/badge/Discord-join-8b5cf6.svg?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/xrNmh56vb7)
   <!-- praetor:funding-badges:start -->
   <!-- praetor:funding-badges:end -->
 
