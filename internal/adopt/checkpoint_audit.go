@@ -22,7 +22,7 @@ import (
 // fails until a changed script is recorded in both.
 var currentCheckpointDigests = map[string]string{
 	checkpointSessionFile: "73eda2692b4aabf92f2f83b35cabbb7c71e9da63f1c756df27e5a32e373e0fdc",
-	checkpointLaunch:      "2ff55bb9b351a8dabfe15b2ca0bef2e3e62a6dd5a2b6f51f8729c45978cb1c5b",
+	checkpointLaunch:      "5333e193a5f27145d246cb2f635722090a36f479e88660fd29fffddd7cb94fa0",
 	checkpointCommon:      "d52e3bd6ef25b5dd8753cbf163ecf8053bbaa30a8559165b8531baf791485054",
 	checkpointScript:      "4d59e27c706b22d727038f98761485607de76e096822027b37506ccd9fe6074e",
 	checkpointLauncher:    "577b85ce8fa4eb90aae8fa84b251ed828315baf5a20f5f249e346b74f49df622",

@@ -477,8 +477,8 @@ class HookSourceTests(unittest.TestCase):
                 self.assertEqual(list(process_references(path.read_text(encoding="utf-8"))), [])
 
     def test_launch_starts_one_process_under_one_waiver(self):
-        """launch.py holds one start, and the one ruff S603 waiver, dated and cited, sits on it."""
-        answer = "engine-ruff-s603-generic-launch-20261217"
+        """launch.py (shipped to adopters) holds one start and one dated S603 waiver, citing no ledger id."""
+        private = re.compile(r"\b(?:answer|ledger|option one)\b|\b[a-z]+(?:-[a-z0-9]+)*-20\d{6}\b")
         self.assertTrue((HOOK_SCRIPTS / "launch.py").is_file())
         for path in (HOOK_SCRIPTS / "launch.py", PLUGIN / "launch.py"):
             if not path.is_file():
@@ -489,7 +489,7 @@ class HookSourceTests(unittest.TestCase):
                 waived = [number for number, line in enumerate(text.splitlines(), 1) if "noqa" in line]
                 self.assertEqual(waived, [line for line, _ in process_references(text)])
                 waiver = text.splitlines()[waived[0] - 1].split("# ", 1)[1]
-                self.assertTrue(waiver.startswith("noqa: S603 2026-12-17 " + answer), waiver)
+                self.assertEqual((waiver, private.search(text)), ("noqa: S603 2026-12-17", None))
                 planted = text + "\nsubprocess.run([])\n"
                 self.assertEqual(len(list(process_references(planted))), 2)
 

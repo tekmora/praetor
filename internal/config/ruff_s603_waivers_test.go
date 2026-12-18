@@ -20,8 +20,13 @@ import (
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
-// ruffS603Waiver matches a ruff noqa comment that names S603, alone or among other codes. Only
-// the comment form counts: the same words inside a string or a document are no waiver.
+// ruffS603Waiver matches a ruff noqa comment that names S603, alone or among other codes. It
+// reads text, not Python tokens, and its limits are known: the words without the hash (a
+// document, a string without "#") are no waiver, but a string literal that holds the whole
+// comment form still matches and then needs an entry like a real waiver (a finding for a file
+// that holds none), and the file-level form `# ruff: noqa: S603` does not match at all, so a
+// file waived that way is not seen. launch.py's waiver is the line form, and this repository
+// holds no string of the comment form.
 var ruffS603Waiver = regexp.MustCompile(`(?m)#[ \t]*noqa[ \t]*:[^#\r\n]*\bS603\b`)
 
 const (
@@ -194,6 +199,10 @@ func TestRuffS603WaiverPattern(t *testing.T) {
 		{"x = f()  # noqa", false},
 		{"x = f()  # noqa: E501  # S603 elsewhere", false},
 		{`"noqa: S603"`, false},
+		// The known limits of reading text: a string holding the comment form matches, and the
+		// file-level form does not.
+		{`x = "# noqa: S603"`, true},
+		{"# ruff: noqa: S603", false},
 	}
 	for _, tc := range cases {
 		if got := ruffS603Waiver.MatchString(tc.line); got != tc.want {

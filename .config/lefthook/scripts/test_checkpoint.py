@@ -97,6 +97,20 @@ BROKEN_HELPERS = {
 }
 
 
+# launch.py cut at a statement boundary: valid syntax, run and popen defined, and run returns None.
+CUT_LAUNCH = (ROOT / ".config/lefthook/scripts/launch.py").read_text(encoding="utf-8").partition(
+    "    _routed(options, data, capture)\n")
+BROKEN_HELPERS["launch.py"]["cut at a statement boundary"] = CUT_LAUNCH[0] + CUT_LAUNCH[1]
+# command_guard.py is the one helper beside the scripts; only the scripts that import it refuse.
+BROKEN_GUARD = {
+    "missing": None,
+    "empty": "",
+    "syntax error": "def check(:\n",
+    "cut short": "def check(payload):\n    return 0\n",
+}
+IMPORTS_COMMAND_GUARD = ("checkpoint_scope.py", "codex_pre_tool.py")
+
+
 DETACHED_ENV_KEYS = {
     "GH_CONFIG_DIR",
     "GH_TOKEN",
@@ -2594,12 +2608,13 @@ class LaunchTests(unittest.TestCase):
                               "cloud_bootstrap.py", "codex_pre_tool.py", "command_guard.py"}, found)
         return found
 
-    def refusals(self, scripts):
+    def refusals(self, scripts, environment=None, flags=("-B",), payload=None):
         """Start each script on a payload that would pass the guard; map name to the process."""
-        payload = b'{"tool_name":"Bash","tool_input":{"command":"git status"},"cwd":"/"}'
+        payload = payload or b'{"tool_name":"Bash","tool_input":{"command":"git status"},"cwd":"/"}'
         return {
-            name: subprocess.run([sys.executable, "-B", str(self.root / ".config/agent/hooks" / name)],
-                                 input=payload, capture_output=True, timeout=20, check=False)
+            name: subprocess.run([sys.executable, *flags, str(self.root / ".config/agent/hooks" / name)],
+                                 input=payload, capture_output=True, timeout=20, check=False,
+                                 env=environment)
             for name in scripts
         }
 
@@ -2635,6 +2650,132 @@ class LaunchTests(unittest.TestCase):
                         self.assert_refused(name, result, helper)
                 path.write_bytes(original)
 
+    def test_missing_command_guard_refuses_its_importers(self):
+        """codex_pre_tool.py and checkpoint_scope.py import command_guard.py: with it missing,
+        empty, cut short or broken each refuses with exit 2, the file named and no traceback; a
+        script that does not import it is not refused for it."""
+        self.hook_tree()
+        path = self.root / ".config/agent/hooks/command_guard.py"
+        original = path.read_bytes()
+        self.addCleanup(path.write_bytes, original)
+        others = sorted(self.guarded_scripts() - {"command_guard.py", *IMPORTS_COMMAND_GUARD})
+        for label, text in BROKEN_GUARD.items():
+            if text is None:
+                path.unlink()
+            else:
+                path.write_text(text, encoding="utf-8")
+            with self.subTest(case=label):
+                for name, result in self.refusals(IMPORTS_COMMAND_GUARD).items():
+                    self.assert_refused(name, result, "command_guard")
+                for name, result in self.refusals(others).items():
+                    with self.subTest(script=name):
+                        self.assertNotIn(b"command_guard", result.stderr)
+            path.write_bytes(original)
+
+    def test_missing_helper_guard_refuses_every_script(self):
+        """The guard module itself is missing, empty, cut short or broken: each script refuses
+        with exit 2 and one reason line naming it, never with a traceback that exits 1."""
+        self.hook_tree()
+        path = self.root / ".config/agent/hooks/helper_guard.py"
+        original = path.read_bytes()
+        self.addCleanup(path.write_bytes, original)
+        cases = {
+            "missing": None,
+            "empty": "",
+            "syntax error": "def refusal(:\n",
+            "raises on import": 'raise RuntimeError("cut short")\n',
+            "cut short": "def other():\n    return None\n",
+            "refusal raises": "def refusal(*arguments):\n    raise OSError('cut short')\n",
+        }
+        for label, text in cases.items():
+            if text is None:
+                path.unlink()
+            else:
+                path.write_text(text, encoding="utf-8")
+            with self.subTest(case=label):
+                for name, result in self.refusals(self.guarded_scripts()).items():
+                    self.assert_refused(name, result, "helper_guard.py")
+                    self.assertEqual(result.stderr.count(b"\n"), 1, result.stderr)
+            path.write_bytes(original)
+
+    def test_a_script_folder_missing_from_the_path_does_not_open_the_guard(self):
+        """PYTHONSAFEPATH, -P and -I leave the script's folder off sys.path: the entry block puts
+        it first, so an intact tree is served, and a broken helper still refuses with exit 2."""
+        self.hook_tree()
+        scripts = self.guarded_scripts()
+        intact = self.refusals(scripts, dict(os.environ, PYTHONSAFEPATH="1"))
+        for name, result in intact.items():
+            with self.subTest(script=name, case="PYTHONSAFEPATH intact"):
+                self.assertNotIn(b"ModuleNotFoundError", result.stderr)
+                self.assertNotIn(b"hook helper", result.stderr)
+        path = self.root / ".config/lefthook/scripts/common.py"
+        original = path.read_bytes()
+        self.addCleanup(path.write_bytes, original)
+        path.unlink()
+        for label, environment, flags in (("PYTHONSAFEPATH", dict(os.environ, PYTHONSAFEPATH="1"), ("-B",)),
+                                          ("-I", None, ("-B", "-I"))):
+            for name, result in self.refusals(scripts, environment, flags).items():
+                with self.subTest(script=name, case=label):
+                    self.assert_refused(name, result, "common")
+        path.write_bytes(original)
+
+    def stop_call(self, client, event, active):
+        """praetor_hook.py of the copied tree on one stop payload, no engine anywhere."""
+        payload = json.dumps({"hook_event_name": event, "stop_hook_active": active}).encode()
+        launcher = self.root / ".config/agent/hooks/praetor_hook.py"
+        return subprocess.run([sys.executable, "-B", str(launcher), client, "stop"], input=payload,
+                              env=dict(os.environ, PATH=""), capture_output=True, timeout=60, check=False)
+
+    def assert_one_blocked_then_halted(self, helper):
+        """A first stop is refused with exit 2; the stop after it is halted, so the turn ends."""
+        for client, event in (("claude", "Stop"), ("codex", "Stop"), ("gemini", "AfterAgent")):
+            with self.subTest(client=client, helper=helper, active=False):
+                first = self.stop_call(client, event, False)
+                self.assertEqual((first.returncode, first.stdout), (2, b""), first.stderr)
+                self.assertNotIn(b"Traceback", first.stderr)
+            with self.subTest(client=client, helper=helper, active=True):
+                again = self.stop_call(client, event, True)
+                self.assertEqual(again.returncode, 0, again.stderr)
+                self.assertNotIn(b"Traceback", again.stderr)
+                halt = json.loads(again.stdout)
+                self.assertIs(halt["continue"], False)
+                self.assertIn(helper, halt["stopReason"])
+
+    def test_a_repeated_stop_is_halted_when_a_helper_is_missing(self):
+        """No engine serves stop, so praetor_hook.py hands it to checkpoint.py; with common.py
+        missing the guard refuses the first stop and halts the repeated one, never a loop."""
+        self.hook_tree()
+        path = self.root / ".config/lefthook/scripts/common.py"
+        original = path.read_bytes()
+        self.addCleanup(path.write_bytes, original)
+        path.unlink()
+        self.assert_one_blocked_then_halted("common.py")
+        path.write_bytes(original)
+
+    def test_a_repeated_stop_is_halted_when_the_guard_itself_is_missing(self):
+        """The launcher is the second barrier: checkpoint.py cannot name a missing guard, and the
+        launcher still halts the stop that already continued once."""
+        self.hook_tree()
+        path = self.root / ".config/agent/hooks/helper_guard.py"
+        original = path.read_bytes()
+        self.addCleanup(path.write_bytes, original)
+        path.unlink()
+        self.assert_one_blocked_then_halted("praetor hook")
+        path.write_bytes(original)
+
+    def test_a_refused_call_that_is_not_a_stop_is_never_halted(self):
+        """stop_hook_active on a tool event does not end the session: exit 2, no halt answer."""
+        self.hook_tree()
+        path = self.root / ".config/lefthook/scripts/common.py"
+        original = path.read_bytes()
+        self.addCleanup(path.write_bytes, original)
+        path.unlink()
+        payload = b'{"hook_event_name": "PostToolUse", "stop_hook_active": true}'
+        for name, result in self.refusals(("checkpoint.py", "command_guard.py"), payload=payload).items():
+            with self.subTest(script=name):
+                self.assertEqual((result.returncode, result.stdout), (2, b""), result.stderr)
+        path.write_bytes(original)
+
     def test_checkout_launcher_refuses_a_broken_launch_module(self):
         """praetor_hook.py of the checkout refuses a launch.py that is missing, empty or broken in
         the form of its event (exit 2 for Claude Code), never with a traceback."""
@@ -2665,7 +2806,7 @@ class LaunchTests(unittest.TestCase):
         for path in (*(ROOT / ".config/agent/hooks").glob("*.py"), ROOT / ".config/lefthook/scripts/common.py"):
             tree = ast.parse(path.read_text(encoding="utf-8"))
             for node in ast.walk(tree):
-                if isinstance(node, ast.ImportFrom) and node.module in ("checkpoint_session", "common"):
+                if isinstance(node, ast.ImportFrom) and node.module in ("checkpoint_session", "common", "command_guard"):
                     listed = set(guard.VALUES.get(node.module, ())) | set(guard.CALLS[node.module])
                     with self.subTest(path=path.name, module=node.module):
                         self.assertLessEqual({alias.name for alias in node.names}, listed)
@@ -2675,9 +2816,33 @@ class LaunchTests(unittest.TestCase):
         guard = helper_guard()
         errors = io.StringIO()
         with contextlib.redirect_stderr(errors):
-            self.assertEqual(guard.refusal(), 0)
+            self.assertIsNone(guard.refusal("checkpoint.py"))
+            self.assertIsNone(guard.refusal("codex_pre_tool.py", "command_guard"))
         self.assertEqual(errors.getvalue(), "")
         self.assertEqual(guard.HELPERS[-1], "common")  # the importer comes after what it imports
+
+    def test_helper_guard_names_the_script_and_the_helper_it_refuses(self):
+        """Negative: a sibling that is not there is refused with the script and the helper named,
+        in one line, and the exit code is the plain refusal for a payload that is no stop."""
+        guard = helper_guard()
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors), mock.patch("os.read", return_value=b""):
+            code = guard.refusal("codex_pre_tool.py", "no_such_helper")
+        self.assertEqual(code, guard.REFUSED)
+        line = errors.getvalue()
+        self.assertEqual(line.count("\n"), 1, line)
+        self.assertIn("codex_pre_tool.py: hook helper no_such_helper.py missing or unusable", line)
+
+    def test_helper_guard_tells_a_stop_from_other_events(self):
+        """Boundary: only a Stop or AfterAgent payload counts; garbage and non-objects do not."""
+        guard = helper_guard()
+        for payload, expected in ((b'{"hook_event_name": "Stop"}', True),
+                                  (b'{"hook_event_name": "AfterAgent"}', True),
+                                  (b'{"hook_event_name": "PostToolUse"}', False),
+                                  (b'{"hook_event_name": 1}', False), (b"[]", False), (b"{", False),
+                                  (b"\xff", False), (b"", False), (b"[" * 100000, False)):
+            with self.subTest(payload=payload[:24]):
+                self.assertIs(guard.stopping(payload), expected)
 
 
 class MinimalPythonBundle(unittest.TestCase):

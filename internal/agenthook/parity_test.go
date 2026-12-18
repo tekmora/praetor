@@ -24,16 +24,35 @@ import (
 // exactly as long as that file: the change that deletes the adapters deletes this test.
 var pythonGuard = filepath.Join("..", "..", ".config", "agent", "hooks", "block_evasion.py")
 
-// guardFixture writes a modified engine guard with its actual process launcher.
+// hookTreeFolders hold every Python file a client-started hook script imports at run time: the
+// guard imports helper_guard and praetor_hook beside it, and they import launch,
+// checkpoint_session and common from the Lefthook scripts.
+var hookTreeFolders = []string{".config/agent/hooks", ".config/lefthook/scripts"}
+
+// guardFixture writes a modified engine guard beside the helpers it imports at run time, as a
+// checkout lays them out: a fixture with only some of them runs into the guard's refusal (exit
+// 2) or an import error, never into the policy the test means to exercise.
 func guardFixture(t *testing.T, data []byte) string {
 	t.Helper()
 	root := t.TempDir()
 	const guard = ".config/agent/hooks/block_evasion.py"
-	helper, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(launchModule)))
-	if err != nil {
-		t.Fatal(err)
+	for _, folder := range hookTreeFolders {
+		names, err := filepath.Glob(filepath.Join("..", "..", filepath.FromSlash(folder), "*.py"))
+		if err != nil || len(names) == 0 {
+			t.Fatalf("list %s: %v (%d files)", folder, err, len(names))
+		}
+		for _, name := range names {
+			base := filepath.Base(name)
+			if strings.HasPrefix(base, "test_") {
+				continue
+			}
+			body, err := os.ReadFile(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeHookFile(t, root, folder+"/"+base, string(body))
+		}
 	}
-	writeHookFile(t, root, launchModule, string(helper))
 	writeHookFile(t, root, guard, string(data))
 	return filepath.Join(root, filepath.FromSlash(guard))
 }
@@ -233,7 +252,13 @@ func TestRefusalDriftFailsOnAChangedWord(t *testing.T) {
 	script := guardFixture(t, drifted)
 	evasion := refusalCases()[0]
 	python := runGuardScript(t, interpreter, script, commandPayload(t, map[string]any{"tool_input": map[string]string{"command": evasion.command}}), nil, guardEnvironment())
-	if python.exit == 0 || refusalDrift(evasion.name, python.stderr, evasion.want) == "" {
+	// The drift must come from the changed word, not from a guard that failed to start: a
+	// traceback or an exit other than the guard's own refusal would fail this comparison for
+	// the wrong reason, as it did while the fixture lacked the helpers.
+	if bytes.Contains(python.stderr, []byte("Traceback")) || !bytes.Contains(python.stderr, []byte("verification evasion refused")) {
+		t.Fatalf("the changed guard did not run to its refusal: exit %d, stderr %q", python.exit, python.stderr)
+	}
+	if python.exit != 1 || refusalDrift(evasion.name, python.stderr, evasion.want) == "" {
 		t.Errorf("a changed refusal word passed the comparison: exit %d, stderr %q", python.exit, python.stderr)
 	}
 	if refusalDrift("silent", nil, evasion.want) == "" {

@@ -626,7 +626,15 @@ class NativeLefthook(unittest.TestCase):
                     self.assertIn("refuse_missing_launch", source)
                 else:
                     self.assertIn('if __name__ == "__main__":', source)
-                    self.assertRegex(source, r"import helper_guard\n\n\s+if code := helper_guard\.refusal\(\):\n\s+sys\.exit\(code\)")
+                    # The folder first on sys.path (PYTHONSAFEPATH, -P and -I leave it off), then
+                    # the guard under a catch-all that refuses with exit 2, then the exit.
+                    self.assertRegex(source, r"\n    sys\.path\.insert\(0, str\(Path\(__file__\)\.resolve\(\)\.parent\)\)\n"
+                                     r"    try:\n        import helper_guard\n\n"
+                                     r'        code = helper_guard\.refusal\("' + re.escape(name) + r'"[^)]*\)\n'
+                                     r"    except Exception as error:[^\n]*\n"
+                                     r"        sys\.stderr\.write\(f\"Praetor: helper_guard\.py missing or unusable[^\n]*\n"
+                                     r"[^\n]*\n        code = 2\n    if code is not None:\n        sys\.exit\(code\)\n")
+                    self.assertNotIn("BaseException", source)
 
     def test_claude_and_gemini_registrations_need_no_shell_substitution(self):
         claude = json.loads((ROOT / ".claude/settings.json").read_text())["hooks"]

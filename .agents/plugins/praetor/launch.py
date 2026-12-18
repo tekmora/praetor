@@ -24,12 +24,9 @@ def popen(args, **options):
     """Start a child whose caller controls its streams and process group.
 
     This is the only place in the hook sources that starts a process. The argument list comes
-    from tracked hook code and no shell runs it, so ruff S603 is waived on the one call below
-    (operator answer engine-ruff-s603-generic-launch-20261217, option one).
+    from tracked hook code and no shell runs it, so ruff S603 is waived on the one call below.
     """
-    return subprocess.Popen(  # noqa: S603 2026-12-17 engine-ruff-s603-generic-launch-20261217
-        _direct(args, options), **options
-    )
+    return subprocess.Popen(_direct(args, options), **options)  # noqa: S603 2026-12-17
 
 
 def _routed(options, data, capture):

@@ -18,22 +18,38 @@ The subagent text rows are tracked now. `.claude/settings.json`, `.codex/hooks.j
 `.config/agent/hooks/praetor_hook.py`; `.agents/plugins/praetor/hooks.json` reaches it
 through the guard's copy in the plugin directory. Both start the engine through `launch.py`,
 which hands the command to the operating system unchanged. A missing or unusable `launch.py` (one
-that does not import, or lacks a callable `run` or `popen`) refuses the guarded call by name, in the
+that does not import, lacks a callable `run` or `popen`, or cannot start a process and report its
+exit) refuses the guarded call by name, in the
 form the event reads: AGY gets a `deny` for `pre-tool` and `pre-dispatch`, a
 `continue` for the first `stop` and `{}` for a repeated one, and the message as an injected step
 for `prompt`; Claude Code, Codex and Gemini CLI get exit 2 with the reason on stderr, a repeated
 `stop` gets the `continue: false` halt, and a repeated `post-return` is not blocked again
-(`MissingLaunchModule` in `scripts/test_praetor_hook.py`). The other Python scripts a client starts
-under `.config/agent/hooks/` (`command_guard.py`, `codex_pre_tool.py`, `checkpoint_scope.py`,
-`checkpoint.py`, `cloud_bootstrap.py` and `block_evasion.py`) call `helper_guard.py` in their entry
-block before they import anything from `.config/lefthook/scripts`. When `launch.py`,
-`checkpoint_session.py` or `common.py` is missing, empty, cut short or broken, the script exits 2
-with the helper named and no traceback, because an uncaught import error exits 1 and every client
-reads that as "go on" (`test_missing_launch_refuses_guard` in
-`.config/lefthook/scripts/test_checkpoint.py` runs each script once per broken helper;
+(`MissingLaunchModule` in `scripts/test_praetor_hook.py`). When no engine serves `stop` and the
+launcher hands it to `checkpoint.py`, the launcher reads the payload itself and passes it on, and
+halts a repeated `stop` that the adapter refuses with exit 2, whatever the reason
+(`test_a_repeated_stop_the_adapter_refuses_is_halted_not_looped`). The other Python scripts a
+client starts under `.config/agent/hooks/` (`command_guard.py`, `codex_pre_tool.py`,
+`checkpoint_scope.py`, `checkpoint.py`, `cloud_bootstrap.py` and `block_evasion.py`) share one
+entry block. It puts the script's own folder first on `sys.path` (`PYTHONSAFEPATH`, `-P` and `-I`
+leave it off), and calls `helper_guard.py` under a catch-all for `Exception` before the script
+imports anything from `.config/lefthook/scripts`. When `launch.py`, `checkpoint_session.py` or
+`common.py` is missing, empty, cut short or broken, when `launch.py` cannot run one process
+(`helper_guard.py` starts the interpreter once as a smoke test), when `command_guard.py` is
+missing or broken for the two scripts that import it, or when `helper_guard.py` itself is missing,
+cut short or raises, the script exits 2 with one reason line naming the file and no traceback,
+because an uncaught import error exits 1 and every client reads that as "go on". A repeated `Stop`
+or `AfterAgent` that `helper_guard.py` refuses gets the same halt as above instead of exit 2, so
+the turn cannot loop (`test_a_repeated_stop_is_halted_when_a_helper_is_missing` and
+`test_a_repeated_stop_is_halted_when_the_guard_itself_is_missing` in
+`.config/lefthook/scripts/test_checkpoint.py` run `praetor_hook.py ... stop` with no engine). The
+tests run each script once per broken helper
+(`test_missing_launch_refuses_guard`, `test_missing_command_guard_refuses_its_importers`,
+`test_missing_helper_guard_refuses_every_script` and
+`test_a_script_folder_missing_from_the_path_does_not_open_the_guard`), and
 `test_every_registered_script_refuses_a_broken_installation` in `scripts/test_checkpoint_hooks.py`
-holds every registered script to the guard). The guard module itself is the one file whose absence
-the scripts cannot answer.
+holds every registered script to the entry block. A `helper_guard.py` that exits the interpreter
+at import with its own code is the one case no entry block can answer: it would have to catch
+`SystemExit`, which this block leaves alone.
 The guard exists so that an engine older
 than a row can never block a client ([Rollout](#rollout-engine-skew-never-blocks-a-client)).
 

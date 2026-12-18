@@ -11,9 +11,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / ".config/lefthook/scripts"))
 if __name__ == "__main__":  # an uncaught import error exits 1, which a client reads as "go on"
-    import helper_guard
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import helper_guard
 
-    if code := helper_guard.refusal():
+        code = helper_guard.refusal("checkpoint.py")
+    except Exception as error:  # noqa: BLE001  a guard that cannot load names no helper
+        sys.stderr.write(f"Praetor: helper_guard.py missing or unusable ({error}); "
+                         "call refused. Rerun praetorctl adopt.\n")
+        code = 2
+    if code is not None:
         sys.exit(code)
 from common import (
     HookBudget,

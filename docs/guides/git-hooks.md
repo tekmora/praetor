@@ -434,11 +434,14 @@ The Python hooks start processes through `launch.py`. It hands the command and i
 module has no program lookup of its own, and it refuses `shell=True` and `executable=`. `popen` is
 the module's one process start; `run` waits on it with the `subprocess.run` rules for `input`,
 `capture_output`, `timeout`, `check` and the stream arguments. That call carries the module's only
-`# noqa: S603` line, dated and citing the operator answer, and one `.standards.yaml` exception
-entry per copy backs it. `test_launch_starts_one_process_under_one_waiver` in `test_hooks.py`
+`# noqa: S603` line, dated and with no other text (the file ships to every adopter repository, so it
+cites no private record), and one `.standards.yaml` exception entry per copy backs it and names
+the reason. `test_launch_starts_one_process_under_one_waiver` in `test_hooks.py`
 holds both copies to one start and one waiver, and `TestRuffS603WaiversHaveLiveEntries` in
 `internal/config` fails on a tracked Python file whose `noqa` line has no live entry, on an expired
-entry and on an entry whose file holds no such line. Only the
+entry and on an entry whose file holds no such line; it reads comment text, not tokens, and its two
+known limits (a string that holds the comment form matches, the file-level `# ruff: noqa: S603`
+form does not) are stated in its doc comment. Only the
 Windows tree killer is chosen by the module, as `SystemRoot/System32/taskkill.exe`, never as a name
 looked up on `PATH`. `LaunchTests` in `.config/lefthook/scripts/test_checkpoint.py` starts each
 kind of program (relative and empty `PATH` entries, the child's directory, `..` before a missing
