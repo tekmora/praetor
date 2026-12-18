@@ -117,8 +117,11 @@ and merge function there, and the projection, the report and `controller-env ver
   `clients apply`; a changed file keeps its backup below `<install manifest directory>/controller-env/<UTC time>/<client>/`,
   and a run that changes nothing leaves nothing behind (`cmd/standardsctl/client_controller_env.go`).
   `--out` must be a new directory that is not the client's settings file, does not hold it and
-  does not lie inside it, judged on locations resolved through symlinks (`refuseOutputOverlap`);
-  an overlap is refused before anything is created, so no folder appears at the settings path.
+  does not lie inside it, judged by the one overlap check of every client publication
+  (`separatedClientPublicationPaths`): on locations resolved through symlinks, then by file
+  identity (`util.OverlapsOnDisk`), so a bind mount of the settings folder counts, and an absent
+  settings file named in another letter case counts as the settings file. An overlap is refused
+  before anything is created, so no folder appears at the settings path.
   The read contract of `clients apply` holds: a settings file that is a symlink or not UTF-8
   text is refused and reported, never replaced. The same holds for the folder that holds it
   (`~/.claude` as a symlink). `clients controller-env` reports such a client as `failed` with

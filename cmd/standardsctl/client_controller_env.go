@@ -222,12 +222,16 @@ func (r controllerEnvRun) act(ctx context.Context, row controllerEnvRow, plan *c
 // lazyControllerEnvOut returns the per-client directory below base, creating base (a new
 // private directory; with parents set also its missing parents) on first use, so a run that
 // changes nothing leaves nothing behind. Each ask names the client's settings file and is
-// refused, before anything is created, when base and that file overlap (refuseOutputOverlap).
+// refused, before anything is created, when base and that file overlap: the one overlap
+// judgement of every client publication (separatedClientPublicationPaths). Creating base would
+// otherwise make a folder at the settings path (a plan written below it reports success while
+// the real file never changes) or mix a run's plan and backups with the client's own files. A
+// separate new directory, also one inside the settings folder, is valid.
 func lazyControllerEnvOut(ctx context.Context, base string, parents bool) func(clientsetup.Client, string) (string, error) {
 	created := false
 	return func(client clientsetup.Client, settingsFile string) (string, error) {
-		if err := refuseOutputOverlap(ctx, base, settingsFile); err != nil {
-			return "", err
+		if _, _, err := separatedClientPublicationPaths(ctx, settingsFile, base); err != nil {
+			return "", fmt.Errorf("controller environment output directory %s and settings file %s: %w; give a new directory that neither holds nor lies inside it", base, settingsFile, err)
 		}
 		if !created {
 			if err := createControllerEnvBase(ctx, base, parents); err != nil {
@@ -237,27 +241,6 @@ func lazyControllerEnvOut(ctx context.Context, base string, parents bool) func(c
 		}
 		return filepath.Join(base, string(client)), nil
 	}
-}
-
-// refuseOutputOverlap fails when the plan and backup directory base and a client's settings
-// file are one location or one lies inside the other, both resolved through symlinks as far as
-// they exist: creating base would then make a folder at the settings path (a plan written
-// below it reports success while the real file never changes), or, for a directory that holds
-// the settings file, mix a run's plan and backups with the client's own files. A separate new
-// directory, also one inside the settings folder, is valid.
-func refuseOutputOverlap(ctx context.Context, base, settingsFile string) error {
-	out, err := util.ResolveExistingPath(ctx, base)
-	if err != nil {
-		return fmt.Errorf("resolve controller environment output directory: %w", err)
-	}
-	settings, err := util.ResolveExistingPath(ctx, settingsFile)
-	if err != nil {
-		return fmt.Errorf("resolve controller environment settings path: %w", err)
-	}
-	if util.WithinRoot(out, settings) || util.WithinRoot(settings, out) {
-		return fmt.Errorf("output directory %s overlaps the client settings file %s; give a new directory that neither holds nor lies inside it", base, settingsFile)
-	}
-	return nil
 }
 
 // createControllerEnvBase makes base as a new directory the owner alone can use; an existing
@@ -282,7 +265,7 @@ type controllerEnvOptions struct {
 const controllerEnvUsage = "usage: praetorctl clients controller-env <plan|apply|verify> [--fleet-config=<path>] [--workstation-config=<path>] [--manifest=<path>] [--home=<path>] [--out=<new-directory>]"
 
 func parseControllerEnvOptions(args []string) (controllerEnvOptions, error) {
-	if len(args) == 0 || args[0] != controllerEnvPlan && args[0] != controllerEnvApply && args[0] != controllerEnvVerify {
+	if len(args) == 0 || !knownControllerEnvAction(args[0]) {
 		return controllerEnvOptions{}, errors.New(controllerEnvUsage)
 	}
 	opts := controllerEnvOptions{action: args[0]}
@@ -293,15 +276,30 @@ func parseControllerEnvOptions(args []string) (controllerEnvOptions, error) {
 	if _, err := parseInterspersed(flags, args[1:]); err != nil {
 		return controllerEnvOptions{}, err
 	}
-	switch {
-	case flags.NArg() != 0:
-		return controllerEnvOptions{}, errors.New("clients controller-env accepts no positional arguments")
-	case opts.action != controllerEnvVerify && opts.out == "":
-		return controllerEnvOptions{}, errors.New("plan and apply require --out")
-	case opts.action == controllerEnvVerify && opts.out != "":
-		return controllerEnvOptions{}, errors.New("verify does not accept --out")
+	if err := checkControllerEnvOptions(opts, flags.NArg()); err != nil {
+		return controllerEnvOptions{}, err
 	}
 	return opts, nil
+}
+
+// knownControllerEnvAction reports whether action is one `clients controller-env` runs.
+func knownControllerEnvAction(action string) bool {
+	return action == controllerEnvPlan || action == controllerEnvApply || action == controllerEnvVerify
+}
+
+// checkControllerEnvOptions refuses the flag combinations the action does not take: a
+// positional argument, plan or apply without --out, verify with it. positional is the count
+// of arguments left after flag parsing.
+func checkControllerEnvOptions(opts controllerEnvOptions, positional int) error {
+	switch {
+	case positional != 0:
+		return errors.New("clients controller-env accepts no positional arguments")
+	case opts.action != controllerEnvVerify && opts.out == "":
+		return errors.New("plan and apply require --out")
+	case opts.action == controllerEnvVerify && opts.out != "":
+		return errors.New("verify does not accept --out")
+	}
+	return nil
 }
 
 // runClientControllerEnv is `clients controller-env`: it renders hooks.controller_checkout

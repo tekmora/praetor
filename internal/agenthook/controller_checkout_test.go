@@ -354,7 +354,9 @@ func TestSameCheckout(t *testing.T) {
 }
 
 // TestSameCheckout_Positive_SymlinkAliasIsTheSameCheckout verifies that a symlink to a folder
-// is the same checkout as the folder, in either argument order.
+// is the same checkout as the folder, in either argument order. It is a host-native check: the
+// symlink is resolved before the comparison, so it holds under a comparison by spelling as
+// well; the identity itself is held by controller_checkout_identity_test.go.
 func TestSameCheckout_Positive_SymlinkAliasIsTheSameCheckout(t *testing.T) {
 	root := repository(t, false)
 	link := filepath.Join(t.TempDir(), "alias")
@@ -372,7 +374,9 @@ func TestSameCheckout_Positive_SymlinkAliasIsTheSameCheckout(t *testing.T) {
 // that differ only in case are compared by what the file system says, not by string folding:
 // two folders where the file system keeps the cases apart (Linux, a case-sensitive macOS
 // volume) are two checkouts, one folder spelled twice where it folds case (Windows, the
-// default macOS volume) is one.
+// default macOS volume) is one. It is a host-native check that can fail only on a host whose
+// file system disagrees with the old case folding (a case-sensitive macOS volume, a casefold
+// folder); the identity itself is held by controller_checkout_identity_test.go.
 func TestSameCheckout_Boundary_CaseFollowsTheFileSystem(t *testing.T) {
 	upper, lower, caseFolds := folderPair(t)
 	got, err := sameCheckout(context.Background(), upper, lower)
@@ -384,7 +388,8 @@ func TestSameCheckout_Boundary_CaseFollowsTheFileSystem(t *testing.T) {
 // TestControllerCheckout_Negative_CaseDistinctCheckoutIsAnotherCheckout verifies the guard on
 // two git checkouts whose folder names differ only in case: where the file system keeps them
 // apart, a session in one is refused when the other is declared and allowed in its own; where
-// it folds case, the other spelling of the declared folder is that checkout and allowed.
+// it folds case, the other spelling of the declared folder is that checkout and allowed. It is
+// a host-native check, as TestSameCheckout_Boundary_CaseFollowsTheFileSystem is.
 func TestControllerCheckout_Negative_CaseDistinctCheckoutIsAnotherCheckout(t *testing.T) {
 	requireGit(t)
 	upper, lower, caseFolds := folderPair(t)

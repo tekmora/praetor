@@ -11,7 +11,7 @@ import (
 
 // Evaluation budgets (3.3 of the rollout spec), each inside its registration's own timeout
 // (registrations.go). Stop runs review, state and checkpoint under one outer deadline,
-// stopTotalBudget, each step also capped by its own budget; the question check performs no I/O.
+// stopTotalBudget, each step also capped by its own budget; the question check performs no I/O of its own.
 const (
 	preToolBudget     = 10 * time.Second
 	preEditBudget     = 10 * time.Second
@@ -303,7 +303,8 @@ func evaluateStop(ctx context.Context, row Registration, root string, canonical 
 }
 
 // evaluateStopWithRole runs every stop check on each pass: the prose-question check
-// (stop_question.go, no I/O), own PR reviews, the state ledger verify and the checkpoint (3.3: a stale or
+// (stop_question.go, no I/O of its own: role was settled before, outside a declared controller
+// checkout by a file identity stat in confineSessionRole), own PR reviews, the state ledger verify and the checkpoint (3.3: a stale or
 // unverifiable ledger blocks on its own, independent of whether a checkpoint is due). On the
 // first pass one deny lists each failing check, so the single continuation a block-once stop
 // grants is not spent on the question alone. On the repeated pass (StopActive) the question

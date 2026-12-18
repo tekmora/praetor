@@ -202,10 +202,26 @@ func separatedClientPublicationPathsWithResolver(ctx context.Context, target, ou
 	if err != nil {
 		return "", "", fmt.Errorf("resolve client artifact path: %w", err)
 	}
-	if contextopt.Overlaps(resolvedTarget, resolvedOutput) {
+	overlap, err := clientPathsOverlap(ctx, resolvedTarget, resolvedOutput)
+	if err != nil {
+		return "", "", fmt.Errorf("compare client target and artifact paths: %w", err)
+	}
+	if overlap {
 		return "", "", errors.New("client target and artifact directory must not contain each other")
 	}
 	return targetPath, outputPath, nil
+}
+
+// clientPathsOverlap is the one overlap judgement of a client target and its artifact
+// directory, both resolved through symlinks: by spelling first (contextopt.Overlaps, which
+// folds case where filepath.Rel does), then by what exists on disk (util.OverlapsOnDisk), which
+// sees one place spelled through a bind mount, or an absent settings file named in another
+// letter case, that a spelling compare cannot.
+func clientPathsOverlap(ctx context.Context, target, output string) (bool, error) {
+	if contextopt.Overlaps(target, output) {
+		return true, nil
+	}
+	return util.OverlapsOnDisk(ctx, target, output, util.SameFile)
 }
 
 func validateClientPlanTarget(target, actual string) error {

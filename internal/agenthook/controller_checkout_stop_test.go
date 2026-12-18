@@ -151,9 +151,14 @@ func TestControllerCheckout_Boundary_StopInUngovernedRepositoryIsNotJudged(t *te
 // TestControllerCheckout_Boundary_GuidesLimitStopGuaranteeToGovernedRepositories keeps both
 // guides' stop-event paragraph in line with the test above: the one paragraph of each guide
 // that names confineSessionRole says the stop-time channel message applies in governed
-// repositories and that an ungoverned repository gets none.
+// repositories only and that an ungoverned repository gets none. The qualifier is each
+// guide's own phrase, one no "ungoverned repository" sentence contains: a needle that is a
+// substring of "ungoverned repository" holds with the qualifier removed.
 func TestControllerCheckout_Boundary_GuidesLimitStopGuaranteeToGovernedRepositories(t *testing.T) {
-	for _, guide := range [...]string{"controller-checkout.md", "agent-hooks.md"} {
+	for guide, qualifier := range map[string]string{
+		"controller-checkout.md": "in governed repositories only",
+		"agent-hooks.md":         "in a governed repository,",
+	} {
 		raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "guides", guide))
 		if err != nil {
 			t.Fatal(err)
@@ -167,7 +172,7 @@ func TestControllerCheckout_Boundary_GuidesLimitStopGuaranteeToGovernedRepositor
 		if len(named) != 1 {
 			t.Fatalf("%s: %d paragraphs name confineSessionRole, want the one stop-event paragraph", guide, len(named))
 		}
-		for _, want := range [...]string{"governed repository", "ungoverned repository", "no stop-time channel message"} {
+		for _, want := range [...]string{qualifier, "ungoverned repository", "no stop-time channel message"} {
 			if !strings.Contains(named[0], want) {
 				t.Errorf("%s: the stop-event paragraph does not say %q: %s", guide, want, named[0])
 			}

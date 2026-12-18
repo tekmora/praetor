@@ -9,7 +9,9 @@ import (
 
 // Rule 4 of the agent harness (ask in a popup, never in prose) enforced at the stop event.
 // The check reads the final assistant message the client hands the stop hook, so it needs no
-// I/O and runs before any other stop check. The deny is block-once: a repeated stop
+// I/O of its own and runs before any other stop check. The session role it is judged under is
+// settled before it, and outside a declared controller checkout that settling compares
+// checkouts by file identity (confineSessionRole), a stat. The deny is block-once: a repeated stop
 // (stop_hook_active, agy's executionNum) is a stated skip, so a false positive costs one
 // extra turn and can never loop.
 //

@@ -18,6 +18,10 @@ import (
 	"github.com/cordanaLLM/praetor/internal/workstation"
 )
 
+// overlapRefusal is the text of the one overlap refusal every client publication shares
+// (separatedClientPublicationPaths).
+const overlapRefusal = "must not contain each other"
+
 const controllerEnvBefore = "{\n  \"theme\": \"dark\",\n  \"env\": {\n    \"API_TIMEOUT_MS\": \"1200000\"\n  },\n  \"permissions\": {\"allow\": [\"Bash(git status)\"]}\n}\n"
 
 // controllerEnvFixture is a temp host: a home directory below root, a workstation settings
@@ -377,13 +381,40 @@ func TestLazyControllerEnvOut_Negative_OverlapIsRefusedBeforeCreation(t *testing
 		"the home of the folder":  home,
 	} {
 		for _, parents := range [...]bool{false, true} {
-			if _, err := lazyControllerEnvOut(t.Context(), base, parents)(clientsetup.Claude, settings); err == nil || !strings.Contains(err.Error(), "overlaps") {
-				t.Errorf("%s (parents %v): err = %v; want an overlap refusal", name, parents, err)
+			if _, err := lazyControllerEnvOut(t.Context(), base, parents)(clientsetup.Claude, settings); err == nil || !strings.Contains(err.Error(), overlapRefusal) {
+				t.Errorf("%s (parents %v): err = %v; want the overlap refusal", name, parents, err)
 			}
 		}
 	}
 	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
 		t.Fatalf("a refused overlap created %v (%v)", entries, err)
+	}
+}
+
+// TestLazyControllerEnvOut_Negative_CaseVariantLeafIsRefusedBeforeCreation verifies that a base
+// that spells the absent settings file in another letter case, or lies below that spelling, is
+// refused on the ask, with parents or not, and that nothing was created in the settings folder:
+// where the file system folds case (Windows, the default macOS volume) the folder created there
+// would be the settings path itself, and a spelling compare of the two paths cannot tell.
+func TestLazyControllerEnvOut_Negative_CaseVariantLeafIsRefusedBeforeCreation(t *testing.T) {
+	claude := filepath.Join(t.TempDir(), "home", ".claude")
+	if err := os.MkdirAll(claude, util.SecureDirPerm); err != nil {
+		t.Fatal(err)
+	}
+	settings := filepath.Join(claude, "settings.json")
+	for name, base := range map[string]string{
+		"upper-case leaf":         filepath.Join(claude, "SETTINGS.JSON"),
+		"mixed-case leaf":         filepath.Join(claude, "Settings.json"),
+		"below a mixed-case leaf": filepath.Join(claude, "Settings.json", "plan"),
+	} {
+		for _, parents := range [...]bool{false, true} {
+			if _, err := lazyControllerEnvOut(t.Context(), base, parents)(clientsetup.Claude, settings); err == nil || !strings.Contains(err.Error(), overlapRefusal) {
+				t.Errorf("%s (parents %v): err = %v; want the overlap refusal", name, parents, err)
+			}
+		}
+	}
+	if entries, err := os.ReadDir(claude); err != nil || len(entries) != 0 {
+		t.Fatalf("a refused case variant created %v (%v)", entries, err)
 	}
 }
 
@@ -420,11 +451,30 @@ func TestClientControllerEnv_Negative_OutOverlappingSettingsIsRefusedBeforeCreat
 			label := action + " --out " + name
 			report, err := fixture.run(t, action, "--out", out(fixture))
 			row := controllerEnvRowFor(t, report, clientsetup.Claude)
-			if err == nil || report.Status != controllerEnvFailed || row.Status != controllerEnvFailed || !strings.Contains(row.Detail, "overlaps") {
+			if err == nil || report.Status != controllerEnvFailed || row.Status != controllerEnvFailed || !strings.Contains(row.Detail, overlapRefusal) {
 				t.Errorf("%s: report = %+v, err = %v; want a failed row naming the overlap", label, report, err)
 			}
 			fixture.assertNothingCreated(t, label)
 		}
+	}
+}
+
+// TestClientControllerEnv_Negative_OutCaseVariantOfSettingsIsRefusedBeforeCreation verifies that
+// --out naming the absent settings file in another letter case is refused for plan and apply,
+// with the overlap in the row, and that nothing is created in the settings folder.
+func TestClientControllerEnv_Negative_OutCaseVariantOfSettingsIsRefusedBeforeCreation(t *testing.T) {
+	for _, action := range [...]string{controllerEnvPlan, controllerEnvApply} {
+		fixture := newControllerEnvFixture(t, true)
+		if err := os.Mkdir(filepath.Dir(fixture.settings), util.SecureDirPerm); err != nil {
+			t.Fatal(err)
+		}
+		label := action + " --out SETTINGS.JSON"
+		report, err := fixture.run(t, action, "--out", filepath.Join(filepath.Dir(fixture.settings), "SETTINGS.JSON"))
+		row := controllerEnvRowFor(t, report, clientsetup.Claude)
+		if err == nil || report.Status != controllerEnvFailed || row.Status != controllerEnvFailed || !strings.Contains(row.Detail, overlapRefusal) {
+			t.Errorf("%s: report = %+v, err = %v; want a failed row naming the overlap", label, report, err)
+		}
+		fixture.assertNothingCreated(t, label)
 	}
 }
 
@@ -442,7 +492,7 @@ func TestClientControllerEnv_Negative_OutThroughSymlinkAliasIsRefused(t *testing
 	}
 	out := filepath.Join(alias, ".claude", "settings.json")
 	report, err := fixture.run(t, "plan", "--out", out)
-	if row := controllerEnvRowFor(t, report, clientsetup.Claude); err == nil || row.Status != controllerEnvFailed || !strings.Contains(row.Detail, "overlaps") {
+	if row := controllerEnvRowFor(t, report, clientsetup.Claude); err == nil || row.Status != controllerEnvFailed || !strings.Contains(row.Detail, overlapRefusal) {
 		t.Errorf("plan --out through an alias: report = %+v, err = %v; want a failed row naming the overlap", report, err)
 	}
 	fixture.assertNothingCreated(t, "alias")
@@ -673,4 +723,40 @@ func TestControllerEnv_Boundary_DeclaredPathWithoutRepositoryRootIsNamed(t *test
 	assertDeclaredPathNotice(t, "folder inside a repository", sub, true)
 	assertDeclaredPathNotice(t, "folder outside any repository", t.TempDir(), true)
 	assertDeclaredPathNotice(t, "missing folder", filepath.Join(repo, "absent"), true)
+}
+
+// TestParseControllerEnvOptions pins what the option parser accepts and refuses, each row by its
+// error text: no action and an unknown one get the usage line, plan and apply need --out, verify
+// takes none, and a positional argument is refused for every action. The accepted rows keep the
+// action and --out they were given.
+func TestParseControllerEnvOptions(t *testing.T) {
+	for name, tc := range map[string]struct {
+		args    []string
+		wantErr string
+		action  string
+		out     string
+	}{
+		"no arguments":             {args: nil, wantErr: controllerEnvUsage},
+		"unknown action":           {args: []string{"apply-all", "--out", "x"}, wantErr: controllerEnvUsage},
+		"empty action":             {args: []string{""}, wantErr: controllerEnvUsage},
+		"plan without --out":       {args: []string{controllerEnvPlan}, wantErr: "plan and apply require --out"},
+		"apply without --out":      {args: []string{controllerEnvApply}, wantErr: "plan and apply require --out"},
+		"verify with --out":        {args: []string{controllerEnvVerify, "--out", "x"}, wantErr: "verify does not accept --out"},
+		"plan with a positional":   {args: []string{controllerEnvPlan, "--out", "x", "extra"}, wantErr: "accepts no positional arguments"},
+		"verify with a positional": {args: []string{controllerEnvVerify, "extra"}, wantErr: "accepts no positional arguments"},
+		"plan with --out":          {args: []string{controllerEnvPlan, "--out", "x"}, action: controllerEnvPlan, out: "x"},
+		"apply with --out":         {args: []string{controllerEnvApply, "--out=y"}, action: controllerEnvApply, out: "y"},
+		"verify alone":             {args: []string{controllerEnvVerify}, action: controllerEnvVerify},
+	} {
+		opts, err := parseControllerEnvOptions(tc.args)
+		if tc.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("%s: err = %v; want %q", name, err, tc.wantErr)
+			}
+			continue
+		}
+		if err != nil || opts.action != tc.action || opts.out != tc.out {
+			t.Errorf("%s: opts = %+v, err = %v; want action %q out %q", name, opts, err, tc.action, tc.out)
+		}
+	}
 }

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
 
 	"github.com/cordanaLLM/praetor/internal/config"
@@ -135,39 +134,42 @@ func DeclarationNotice(ctx context.Context, declared string) string {
 }
 
 // sameCheckout reports whether two absolute paths name one checkout: each resolved through
-// symlinks (util.ResolveExistingPath), then compared by file identity (os.SameFile over
-// os.Stat), never by spelling. Folder names that differ only in case are one checkout on a
-// case-insensitive file system and two on a case-sensitive one (a macOS volume formatted case
-// sensitive, or Linux), and symlink aliases of one folder are one; the file system decides.
-// A path that does not exist names no checkout, so it is a mismatch, not an error.
+// symlinks (util.ResolveExistingPath), then compared by file identity (util.SameFile, os.SameFile
+// over a stat bounded by ctx), never by spelling. Folder names that differ only in case are one
+// checkout on a case-insensitive file system and two on a case-sensitive one (a macOS volume
+// formatted case sensitive, or Linux), and symlink aliases of one folder are one; the file
+// system decides. A path that does not exist names no checkout, so it is a mismatch, not an
+// error. Both paths go through filepath.Abs first, so `..` is read lexically, not by the kernel
+// (`link/..`): a declared path is a hand-set environment value, and its lexical meaning is the
+// one intended.
 func sameCheckout(ctx context.Context, first, second string) (bool, error) {
-	left, err := checkoutIdentity(ctx, first)
+	return sameCheckoutBy(ctx, first, second, util.SameFile)
+}
+
+// sameCheckoutBy is sameCheckout over the given file identity, so a test can state the
+// identities a host cannot produce (two spellings of one folder that no symlink joins, and one
+// spelling that reaches two folders).
+func sameCheckoutBy(ctx context.Context, first, second string, same util.SameFileFunc) (bool, error) {
+	left, err := util.ResolveExistingPath(ctx, first)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}
 	if err != nil {
 		return false, fmt.Errorf("resolve controller checkout: %w", err)
 	}
-	right, err := checkoutIdentity(ctx, second)
+	right, err := util.ResolveExistingPath(ctx, second)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}
 	if err != nil {
 		return false, fmt.Errorf("resolve repository root: %w", err)
 	}
-	return os.SameFile(left, right), nil
-}
-
-// checkoutIdentity resolves path through symlinks and returns the identity of the folder it
-// reaches; a missing path returns an error wrapping fs.ErrNotExist.
-func checkoutIdentity(ctx context.Context, path string) (os.FileInfo, error) {
-	resolved, err := util.ResolveExistingPath(ctx, path)
-	if err != nil {
-		return nil, err
+	identical, err := same(ctx, left, right)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
 	}
-	info, err := os.Stat(resolved)
 	if err != nil {
-		return nil, fmt.Errorf("stat checkout: %w", err)
+		return false, fmt.Errorf("compare controller checkout with repository root: %w", err)
 	}
-	return info, nil
+	return identical, nil
 }
