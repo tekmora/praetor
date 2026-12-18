@@ -872,32 +872,42 @@ def _git_common_dir(root, budget):
     return Path(raw.decode().strip()).resolve()
 
 
-def _listed_worktrees(root, budget):
-    """Read bounded NUL-delimited worktree listing."""
+def _record_worktree_field(entry, field):
+    """Record one porcelain line (engine-stop-checkpoint-timeout-20261206)."""
+    key, sep, val = field.partition(" ")
+    if sep and key == "worktree":
+        entry["path"] = val
+    elif sep and key in {"HEAD", "branch"}:
+        entry[key] = val
+    elif key in {"bare", "prunable", "detached"}:
+        entry[key] = True
+
+
+def listed_worktrees(root, budget, *, cap=SESSION_GIT_TIMEOUT):
+    """Read bounded worktrees (engine-stop-checkpoint-timeout-20261206)."""
     raw = run_bounded(
         ["git", "worktree", "list", "--porcelain", "-z"],
         cwd=root,
         env=clean_env(),
-        timeout=budget.timeout(SESSION_GIT_TIMEOUT),
+        timeout=budget.timeout(cap),
         max_output=SESSION_INPUT_LIMIT,
         grace=SESSION_GIT_GRACE,
     )
     entries, entry = [], {}
-    for part in raw.split(b"\0"):
+    for part in (*raw.split(b"\0")[:SESSION_INPUT_LIMIT], b""):
         field = os.fsdecode(part)
-        if not field:
-            if entry and "path" in entry:
-                entries.append(entry)
-                entry = {}
+        if field:
+            _record_worktree_field(entry, field)
+            continue
+        if "path" in entry:
+            entries.append(entry)
             if len(entries) >= MAX_WORKTREES:
                 break
-            continue
-        key, sep, val = field.partition(" ")
-        if key == "worktree" and sep:
-            entry["path"] = val
-    if entry and "path" in entry and len(entries) < MAX_WORKTREES:
-        entries.append(entry)
+        entry = {}
     return entries
+
+
+_listed_worktrees = listed_worktrees
 
 
 MAX_EXTRACT_NODES = 256
@@ -1023,7 +1033,7 @@ def record_tool_worktrees(payload, root, budget):
     sessions_dir = common_dir / "praetor-checkpoint" / "sessions"
     record_file = sessions_dir / f"{session_hash}.json"
 
-    worktrees = _listed_worktrees(root, budget)
+    worktrees = listed_worktrees(root, budget)
     touched = set()
     for entry in worktrees:
         try:

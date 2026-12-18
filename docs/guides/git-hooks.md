@@ -98,7 +98,11 @@ the worktree check budget; a listing that still fails keeps the stop due with on
 lookup error and the count of pushed branches left unverified, instead of one finding per
 worktree. A Git or forge command that overruns its limit is reported with the limit and at most
 four command words, for example `checkpoint command timed out after 1 s: git -C <path> status`
-(`run_bounded` in `.config/lefthook/scripts/common.py`; no environment is printed). The rules and the naming forms are in the
+(`run_bounded` in `.config/lefthook/scripts/common.py`; no environment is printed). On stop,
+these limits, the `git worktree list --porcelain -z` listing included, come from one stop budget:
+the remaining deadline the Go hook passes as `PRAETOR_CHECKPOINT_BUDGET`, at most 30 s, less
+0.5 s to write the report (`_stop_budget` in `.config/lefthook/scripts/checkpoint.py`), and
+`.workingdir/OPEN.md` is read once per evaluation for every judged worktree. The rules and the naming forms are in the
 [checkpoint cadence guide](checkpoint-cadence.md).
 
 `make verify-all` also runs `make hooks-lint` (`scripts/test_emitted_hook_lint.py`). It lints

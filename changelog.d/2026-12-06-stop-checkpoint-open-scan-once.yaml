@@ -1,0 +1,2 @@
+type: fixed
+title: 'Stop checkpoint scans .workingdir/OPEN.md once per evaluation instead of once per worktree name and writes the active checkpoint step to stderr before checkout, publication, ledger, and linked-worktree stop observations'
