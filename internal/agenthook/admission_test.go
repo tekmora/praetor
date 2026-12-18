@@ -174,6 +174,201 @@ func TestAdmission_GateRunOnly(t *testing.T) {
 	}
 }
 
+// TestAdmission_PythonModuleRunnersRefused verifies that python, python3 and python3.N -m test
+// runner invocations are refused outside admission across interpreter flags and wrappers.
+func TestAdmission_PythonModuleRunnersRefused(t *testing.T) {
+	policy := admissionPolicy(t)
+	for _, tc := range []struct {
+		command, label string
+	}{
+		{"python -m pytest", "python-pytest"},
+		{"python -m tox", "python-tox"},
+		{"python -m nox", "python-nox"},
+		{"python -m unittest", "python-unittest"},
+		{"python3 -m pytest", "python3-pytest"},
+		{"python3 -m tox", "python3-tox"},
+		{"python3 -m nox", "python3-nox"},
+		{"python3 -m unittest", "python3-unittest"},
+		{"python3.13 -m pytest", "python3.13-pytest"},
+		{"python3.13 -m tox", "python3.13-tox"},
+		{"python3.13 -m nox", "python3.13-nox"},
+		{"python3.13 -m unittest", "python3.13-unittest"},
+		{"python3 -m pytest -q tests", "python3-pytest"},
+		{"python3.13 -m unittest discover", "python3.13-unittest"},
+		{"python3 -I -B -m unittest discover", "python3-unittest"},
+		{"python3 -IB -m pytest", "python3-pytest"},
+		{"python3 -u -E -s -S -O -OO -m pytest", "python3-pytest"},
+		{"python3 -q -b -bb -d -v -x -m unittest", "python3-unittest"},
+		{"python -X dev -m pytest", "python-pytest"},
+		{"python -Xdev -m unittest", "python-unittest"},
+		{"python -W error -m pytest", "python-pytest"},
+		{"python -Werror -m unittest", "python-unittest"},
+		{"env PYTHONPATH=. python3 -m pytest", "python3-pytest"},
+		{"nice -n 10 python3 -m unittest", "python3-unittest"},
+		{"ionice -c 3 time python3 -I -B -m unittest discover", "python3-unittest"},
+	} {
+		requireDeniedContaining(t, tc.command, policy.Command(tc.command),
+			"PRAETOR_ADMIT_EXECUTORS=<executor list> praetorctl admit --label "+tc.label+" -- <command>",
+			"praetorctl admit --local --label "+tc.label+" -- <command>")
+	}
+	if v, err := CheckAdmission(config.AdmissionSettings{Enforce: true}, "python3 -I -B -m unittest discover"); err != nil || v.Outcome != Deny {
+		t.Fatalf("CheckAdmission python -m negative: %v %v", v, err)
+	}
+}
+
+// TestAdmission_PythonModuleAdmittedAndLightBoundary verifies that admitted python -m test
+// runners, light python invocations, and module names with an underscore or dot suffix pass.
+func TestAdmission_PythonModuleAdmittedAndLightBoundary(t *testing.T) {
+	policy := admissionPolicy(t)
+	for _, command := range []string{
+		"praetorctl admit --label python3-unittest -- python3 -I -B -m unittest discover",
+		"praetorctl admit --local --label python3-pytest -- python3 -m pytest -q",
+		"PRAETOR_ADMIT_EXECUTORS=/etc/praetor/executors.json praetorctl admit --label python-tox -- env PYTHONPATH=. python -X dev -W error -m tox",
+		`git commit -s -m "python3 -I -B -m unittest discover"`,
+		"grep -n unittest Makefile # python3 -m pytest",
+		"python -m json.tool",
+		"python -m http.server",
+		"python -c 'pass'",
+		"python script.py",
+		"python3 -m pip install x",
+		"python3 -m pip install pytest",
+		"python3 -m venv .venv",
+		"python -m pytest_cov",
+		"python3 -m tox_ini",
+		"python3 -m nox_poetry",
+		"python3.13 -m unittest_helper",
+		"python3 -m pytest.main",
+		"python2 -m unittest",
+		"python3. -m unittest",
+		"python -c 'pass' -m pytest",
+		"python script.py -m unittest",
+	} {
+		if v := policy.Command(command); v.Outcome != Allow {
+			t.Errorf("%q refused: %s", command, v.Reason)
+		}
+	}
+	const scoped = "systemd-run --user --scope -p MemoryHigh=8G --expand-environment=no python3 -I -B -m unittest discover"
+	if v := scopeAdmissionPolicy(t, 30, 80, 32).Command(scoped); v.Outcome != Allow {
+		t.Errorf("healthy scope refused: %s", v.Reason)
+	}
+	requireDeniedContaining(t, "low memory python -m scope", scopeAdmissionPolicy(t, 8, 80, 32).Command(scoped), "8.0 GiB", "80.0 GiB")
+}
+
+// TestAdmission_PythonModuleOptionsAliasesAndLengthRefused verifies that python -m test runners
+// are refused after every interpreter option CPython reads (-P, -i, --check-hash-based-pycs and
+// its value, attached -W and -m values, letters it does not know), as unittest.__main__ or
+// pytest.__main__, and with -m past the first admissionShapeWords words (review of PR 2103).
+func TestAdmission_PythonModuleOptionsAliasesAndLengthRefused(t *testing.T) {
+	policy := admissionPolicy(t)
+	long := "python3" + strings.Repeat(" -B", 40) + " -m pytest -q"
+	for _, tc := range []struct {
+		command, label string
+	}{
+		{"python3 -P -m pytest", "python3-pytest"},
+		{"python3 -i -m unittest discover", "python3-unittest"},
+		{"python3 --check-hash-based-pycs always -m pytest", "python3-pytest"},
+		{"python3 -I --check-hash-based-pycs never -P -m tox", "python3-tox"},
+		{"python3 -IWerror -m pytest", "python3-pytest"},
+		{"python3 -IXdev -m nox", "python3-nox"},
+		{"python3 -R -m unittest", "python3-unittest"},
+		{"python3 -Im pytest", "python3-pytest"},
+		{"python3 -mpytest", "python3"},
+		{"python3 -IBmunittest discover", "python3-discover"},
+		{"python3 -m unittest.__main__ discover", "python3-unittest.__main__"},
+		{"python -m pytest.__main__ -q", "python-pytest.__main__"},
+		{long, "python3-pytest"},
+		{"env PYTHONPATH=. " + long, "python3-pytest"},
+	} {
+		requireDeniedContaining(t, tc.command, policy.Command(tc.command),
+			"praetorctl admit --local --label "+tc.label+" -- <command>")
+	}
+}
+
+// TestAdmission_PythonModuleMaskedWordsRefused verifies that a module word the shell reader
+// masks (quoted, escaped, expanded or substituted) cannot be read and is refused, and that a
+// quoted -W or -X value no longer hides the module after it (review of PR 2103).
+func TestAdmission_PythonModuleMaskedWordsRefused(t *testing.T) {
+	policy := admissionPolicy(t)
+	for _, command := range []string{
+		`python3 -m "unittest" discover`,
+		`python3 -m 'pytest'`,
+		`python3 -m 'py'test`,
+		`python3 -m py"test"`,
+		`python3 -m pyt\est`,
+		`python3 -m"pytest"`,
+		`python3 -m $MOD`,
+		`python3 -m "$MOD"`,
+		`python3 -m ${MOD:-pytest}`,
+		`python3 -m "$(echo pytest)"`,
+		"python3 -m `echo pytest`",
+		`python3 -m "json.tool"`,
+		`python3 -W "error" -m pytest`,
+		`python3 -X "dev" -m unittest`,
+		`python3 -m unit\test discover # unit_est`,
+		`python3 -m pyt\est; echo pyt_st`,
+		`echo unit_est && python3 -m unit\test`,
+	} {
+		requireDeniedContaining(t, command, policy.Command(command), "heavy step needs host admission: python3")
+	}
+}
+
+// TestAdmission_PythonModuleOptionsLightBoundary verifies that python commands whose options end
+// without a test-runner module stay light: -c in a cluster, "-" and "--", a script after
+// --check-hash-based-pycs takes "-m" as its value, -m as the last word, attached light modules
+// and module names that only extend a runner's name.
+func TestAdmission_PythonModuleOptionsLightBoundary(t *testing.T) {
+	policy := admissionPolicy(t)
+	for _, command := range []string{
+		"python3 -mjson.tool",
+		"python3 -I -P -m json.tool",
+		"python3 -Ic 'pass' -m pytest",
+		"python3 -- -m pytest",
+		"python3 - -m pytest",
+		"python3 --check-hash-based-pycs -m pytest",
+		"python3 -W -m pytest",
+		"python3 -m",
+		"python3 -I -m",
+		"python3 -m unittest.__main__x",
+		"python3 -m pytest_cov.__main__",
+		"python3 -m pytest.__main__.x",
+		"python3" + strings.Repeat(" -B", 40) + " -m json.tool",
+		`echo 'a b' "c" && python3 -m json.tool # "pytest"`,
+		`FOO="x y" python3 -m json.tool`,
+		"python3 -m json.tool; echo $HOME",
+	} {
+		if v := policy.Command(command); v.Outcome != Allow {
+			t.Errorf("%q refused: %s", command, v.Reason)
+		}
+	}
+}
+
+// TestAdmission_PreToolGolden_PythonModuleRefused verifies that pre-tool refuses an unadmitted
+// python3 -I -B -m unittest discover invocation across dialects when hooks.admission.enforce is on.
+func TestAdmission_PreToolGolden_PythonModuleRefused(t *testing.T) {
+	ctx := t.Context()
+	root := repository(t, true)
+	pol := admissionPolicy(t)
+	const cmd = "python3 -I -B -m unittest discover"
+	const wantPrefix = "[BLOCKED BY HISS] heavy step needs host admission: python3 -I -B -m unittest;"
+	denied := commandPayload(t, map[string]any{"tool_input": map[string]any{"command": cmd}})
+	for _, client := range preToolClients {
+		deny := Run(ctx, Invocation{
+			Client: client, Event: "pre-tool", Stdin: strings.NewReader(string(denied)),
+			Getenv: noEnvironment, WorkDir: root, Policy: pol,
+		})
+		stderr := string(deny.Stderr)
+		if deny.ExitCode != denyExit(client) || len(deny.Stdout) != 0 ||
+			!strings.HasPrefix(stderr, wantPrefix) || !strings.HasSuffix(stderr, "\n") {
+			t.Errorf("%s admission deny golden: %+v", client, deny)
+		}
+	}
+	agyDeny := runAgyPreToolWithPolicy(t, pol, root, []string{root}, cmd)
+	if agyDeny.ExitCode != 0 || agyStdoutAllows(t, "pre-tool", agyDeny) ||
+		!strings.Contains(string(agyDeny.Stdout), wantPrefix) {
+		t.Errorf("agy admission deny golden: %+v", agyDeny)
+	}
+}
+
 // Boundary: without enforcement nothing is judged, an unreadable command is refused while
 // enforcement is on, and a shape that does not compile fails the policy build.
 func TestAdmission_Boundary_OffUnreadableAndBadShape(t *testing.T) {
