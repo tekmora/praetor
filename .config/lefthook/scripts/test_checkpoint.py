@@ -706,6 +706,16 @@ class CheckpointTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {checkpoint.SESSION_ENV: digest}):
             return self.observe_worktrees()[0]
 
+    def refused_session(self):
+        """(linked worktree with a public change, session hash, sessions folder, marker) of the
+        session "session-one", in a tree that holds copies of the hook scripts."""
+        self.copy_hook_scripts()
+        path = self.add_linked_worktree()
+        (path / "public.txt").write_text("unfinished\n")
+        digest = ADAPTER.session_hash_for("session-one")
+        sessions = (self.root / ".git/praetor-checkpoint/sessions").resolve()
+        return path, digest, sessions, sessions / (digest + checkpoint.INCOMPLETE_SUFFIX)
+
     def test_a_refused_tool_event_keeps_the_next_stop_conservative(self):
         """Positive: a PostToolUse the hook guard refuses (common.py missing) leaves the session's
         incomplete marker, and the stop after the helper is repaired, with an empty record that
@@ -713,12 +723,7 @@ class CheckpointTests(unittest.TestCase):
         is unknown; a stop that finds nothing due clears the marker, and the next stop trusts the
         record again (an unowned worktree stays out of it). Negative: a due stop keeps the marker, and a session whose tool event was
         not refused has no marker and its unowned worktree stays out of the stop."""
-        self.copy_hook_scripts()
-        path = self.add_linked_worktree()
-        (path / "public.txt").write_text("unfinished\n")
-        digest = ADAPTER.session_hash_for("session-one")
-        sessions = (self.root / ".git/praetor-checkpoint/sessions").resolve()
-        marker = sessions / (digest + checkpoint.INCOMPLETE_SUFFIX)
+        path, digest, sessions, marker = self.refused_session()
         helper = self.root / ".config/lefthook/scripts/common.py"
         original = helper.read_bytes()
         helper.unlink()
@@ -769,7 +774,7 @@ class CheckpointTests(unittest.TestCase):
             with self.subTest(case=label), mock.patch.object(guard, "CHECKOUT", self.root), \
                     mock.patch("os.read", lambda _fd, size, stream=stream: stream.read(size)), \
                     contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(guard.answer("hook helper refused", False), 2)
+                self.assertEqual(guard.answer("hook helper refused"), 2)
             made = (set(sessions.glob("*")) if sessions.exists() else set()) - before
             self.assertEqual({item.name for item in made},
                              set() if expected is None
@@ -781,6 +786,186 @@ class CheckpointTests(unittest.TestCase):
                 guard.mark_incomplete({"hook_event_name": "PostToolUse", "session_id": "s-5"})
             self.assertIn("checkpoint ownership marker not written", errors.getvalue())
             self.assertEqual(errors.getvalue().count("\n"), 1)
+
+    def marker_fixture(self):
+        """(session hash, marker) of a session whose tool event the guard refused, aged ten minutes."""
+        digest = "0123456789abcdef"
+        sessions = (self.root / ".git/praetor-checkpoint/sessions").resolve()
+        sessions.mkdir(parents=True, exist_ok=True)
+        marker = sessions / (digest + checkpoint.INCOMPLETE_SUFFIX)
+        marker.write_bytes(b"")
+        aged = time.time() - 600
+        os.utime(marker, (aged, aged))
+        return digest, marker
+
+    def test_the_marker_is_dropped_only_by_a_stop_that_returns_not_due(self):
+        """Positive: a clean conservative stop with nothing due clears the marker. Negative: a stop
+        that is due for a public change in the current checkout (no linked worktree is due) keeps
+        it, and so does one whose final stability check fails. Boundary: a refusal that touches the
+        marker while the stop judges the worktrees keeps it, with no claim file left behind, and the
+        next stop, which finds it untouched, clears it."""
+        digest, marker = self.marker_fixture()
+        (self.root / "public.txt").write_text("unfinished\n")
+        due = self.observe_stop(digest)
+        self.assertTrue(due["due"], due)
+        self.assertTrue(marker.is_file(), "a stop that returned due dropped the marker")
+        (self.root / "public.txt").unlink()
+        with mock.patch.object(checkpoint, "_validate_stability",
+                               side_effect=checkpoint.CheckpointError("moved during the check")):
+            failed = self.observe_stop(digest)
+        self.assertIn("moved during the check", failed["error"])
+        self.assertTrue(marker.is_file(), "a stop whose stability check failed dropped the marker")
+        original = checkpoint._judge_worktree_candidates
+
+        def refused_meanwhile(*arguments):
+            os.utime(marker, None)  # the guard refuses a tool event while the stop judges
+            return original(*arguments)
+
+        with mock.patch.object(checkpoint, "_judge_worktree_candidates", refused_meanwhile):
+            meanwhile = self.observe_stop(digest)
+        self.assertFalse(meanwhile["due"], meanwhile)
+        self.assertTrue(marker.is_file(), "a refusal during the stop was lost with the marker")
+        self.assertFalse(marker.with_name(marker.name + ".clear").exists())
+        self.assertFalse(self.observe_stop(digest)["due"])
+        self.assertFalse(marker.exists(), "a clean stop left the marker")
+        self.assertFalse(marker.with_name(marker.name + ".clear").exists())
+
+    def test_a_missing_guard_still_leaves_the_marker_of_a_refused_tool_event(self):
+        """Positive: with helper_guard.py missing, cut short or raising, the adapter refuses a
+        PostToolUse with exit 2 and still leaves the empty incomplete marker of the session, with
+        the standard library alone, so the stop after the repair judges every recent worktree.
+        Negative: a Stop, a PreToolUse and a call without a session leave none."""
+        path, digest, sessions, marker = self.refused_session()
+        guard = self.root / ".config/agent/hooks/helper_guard.py"
+        original = guard.read_bytes()
+        adapter = str(self.root / ".config/agent/hooks/checkpoint.py")
+        cases = (("missing", None), ("syntax error", "def refusal(:\n"),
+                 ("refusal raises", "def refusal(*arguments):\n    raise OSError('cut short')\n"))
+        for label, text in cases:
+            marker.unlink(missing_ok=True)
+            guard.unlink() if text is None else guard.write_text(text, encoding="utf-8")
+            refused = subprocess.run([sys.executable, "-B", adapter], input=self.tool_event("session-one", path),
+                                     capture_output=True, timeout=30, check=False)
+            with self.subTest(case=label):
+                self.assertEqual((refused.returncode, refused.stdout), (2, b""), refused)
+                self.assertNotIn(b"Traceback", refused.stderr)
+                self.assertTrue(marker.is_file(), refused.stderr)
+                self.assertEqual(marker.stat().st_size, 0)
+        for label, document in (("a stop", {"hook_event_name": "Stop", "session_id": "session-one"}),
+                                ("a pre-tool event", {"hook_event_name": "PreToolUse", "session_id": "session-one"}),
+                                ("no session", {"hook_event_name": "PostToolUse"})):
+            marker.unlink(missing_ok=True)
+            refused = subprocess.run([sys.executable, "-B", adapter], input=json.dumps(document).encode(),
+                                     capture_output=True, timeout=30, check=False)
+            with self.subTest(case=label):
+                self.assertEqual(refused.returncode, 2, refused)
+                self.assertFalse(marker.exists())
+        guard.write_bytes(original)
+        marker.write_bytes(b"")
+        sessions.mkdir(parents=True, exist_ok=True)
+        (sessions / f"{digest}.json").write_text("[]")
+        due = self.observe_stop(digest)
+        self.assertTrue(due["due"], due)
+        self.assertIn(checkpoint.OWNERSHIP_UNKNOWN_REASON, due["unfinished_worktrees"][0]["reasons"])
+
+    def leave_after_a_claim(self, leave, claims):
+        """Run leave(marker) on a marker that a stop claims (renames away) just before the first
+        `claims` touches land; return (marker stands, touches made, error or None)."""
+        with tempfile.TemporaryDirectory() as raw:
+            marker = Path(raw) / "session.incomplete"
+            marker.write_bytes(b"")
+            touches = []
+            real = os.utime
+
+            def claiming(path, times=None):
+                touches.append(path)
+                if len(touches) <= claims and Path(path).exists():
+                    os.replace(path, Path(raw) / f"claimed-{len(touches)}")
+                return real(path, times)
+
+            error = None
+            with mock.patch("os.utime", claiming):
+                try:
+                    leave(marker)
+                except OSError as caught:
+                    error = caught
+            return marker.is_file(), len(touches), error
+
+    def test_a_marker_claimed_between_open_and_touch_is_left_again(self):
+        """Positive: a refusal whose touch finds the marker claimed by a stop (renamed away) leaves
+        a new marker, in the guard and in the adapter's copy. Boundary: it asks again up to
+        MARKER_ATTEMPTS times. Negative: a marker claimed on every attempt is an error, not a
+        silent success."""
+        guard = helper_guard()
+        for who, leave in (("guard", guard.leave_marker), ("adapter", ADAPTER.leave_marker)):
+            with self.subTest(who=who, case="claimed once"):
+                self.assertEqual(self.leave_after_a_claim(leave, 1), (True, 2, None))
+            with self.subTest(who=who, case="not claimed"):
+                self.assertEqual(self.leave_after_a_claim(leave, 0), (True, 1, None))
+            with self.subTest(who=who, case="claimed every time"):
+                stands, touches, error = self.leave_after_a_claim(leave, guard.MARKER_ATTEMPTS)
+                self.assertEqual((stands, touches), (False, guard.MARKER_ATTEMPTS))
+                self.assertIsInstance(error, OSError)
+
+    def test_the_adapter_leaves_the_marker_the_guard_leaves(self):
+        """HISS-19: the adapter repeats the guard's marker spelling with the standard library alone
+        (mark_without_guard), because the guard may be the file it cannot load. The constants are
+        equal, and on the same payloads both leave the same files: the events, the sessions, the
+        name, the empty file, for a checkout and for a linked worktree of it; both touch a marker
+        that stands, and neither marks a call that records nothing or a lone surrogate id."""
+        guard = helper_guard()
+        self.assertEqual((ADAPTER.RECORDING, ADAPTER.SESSION_FOLDER, ADAPTER.MARKER_SUFFIX,
+                          ADAPTER.GIT_FILE_LIMIT, ADAPTER.PAYLOAD_LIMIT, ADAPTER.MARKER_ATTEMPTS),
+                         (guard.RECORDING, guard.SESSION_FOLDER, guard.MARKER_SUFFIX,
+                          guard.GIT_FILE_LIMIT, guard.PAYLOAD_LIMIT, guard.MARKER_ATTEMPTS))
+        linked = self.add_linked_worktree()
+        payloads = [json.dumps(document).encode() for document in (
+            {"hook_event_name": "PostToolUse", "session_id": "s-1"},
+            {"hook_event_name": "AfterTool", "conversationId": "c-1"},
+            {"hook_event_name": "PostToolUse", "session_id": " s-2 "},
+            {"hook_event_name": "PreToolUse", "session_id": "s-3"},
+            {"hook_event_name": "Stop", "session_id": "s-4"},
+            {"hook_event_name": "PostToolUse"},
+            {"hook_event_name": "PostToolUse", "session_id": 5},
+            {"hook_event_name": "PostToolUse", "session_id": "\ud800"})] + [b"[]", b"{", b""]
+        shared = self.root / ".git/praetor-checkpoint"
+        for checkout in (self.root, linked):
+            for payload in payloads:
+                left = {}
+                for who in ("guard", "adapter"):
+                    shutil.rmtree(shared, ignore_errors=True)
+                    stream = io.BytesIO(payload)
+                    with mock.patch("os.read", lambda _fd, size, stream=stream: stream.read(size)), \
+                            contextlib.redirect_stderr(io.StringIO()):
+                        if who == "guard":
+                            with mock.patch.object(guard, "CHECKOUT", checkout):
+                                guard.record_refusal(payload)
+                        else:
+                            with mock.patch.object(ADAPTER, "ROOT", checkout):
+                                ADAPTER.mark_without_guard()
+                    left[who] = sorted(f"{path.relative_to(shared)}:{path.stat().st_size}"
+                                       for path in shared.rglob("*") if path.is_file())
+                with self.subTest(checkout=checkout.name, payload=payload):
+                    self.assertEqual(left["guard"], left["adapter"])
+        shutil.rmtree(shared, ignore_errors=True)
+        for who in ("guard", "adapter"):
+            document = {"hook_event_name": "PostToolUse", "session_id": "s-6"}
+            marker = shared / "sessions" / (guard.session_hash(document) + guard.MARKER_SUFFIX)
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_bytes(b"")
+            os.utime(marker, (1_000_000_000, 1_000_000_000))
+            stream = io.BytesIO(json.dumps(document).encode())
+            with mock.patch("os.read", lambda _fd, size, stream=stream: stream.read(size)):
+                if who == "guard":
+                    with mock.patch.object(guard, "CHECKOUT", self.root):
+                        guard.record_refusal(json.dumps(document).encode())
+                else:
+                    with mock.patch.object(ADAPTER, "ROOT", self.root):
+                        ADAPTER.mark_without_guard()
+            with self.subTest(who=who, check="touch"):
+                self.assertGreater(marker.stat().st_mtime, 1_000_000_000 + 1000)
+        for checkout in (self.root, linked):
+            self.assertEqual(ADAPTER.common_git_dir(checkout), guard.common_git_dir(checkout))
 
     def test_helper_guard_spells_the_marker_as_the_evaluator_reads_it(self):
         """The guard cannot import the helpers it may be refusing, so its copies must not drift: the
@@ -1229,7 +1414,7 @@ class CheckpointTests(unittest.TestCase):
             mock.patch.object(checkpoint, "_pull_request_states", side_effect=listing),
             mock.patch.object(checkpoint, "run_bounded", slow_git),
         ):
-            unfinished, _, _ = checkpoint._unfinished_worktree_records(self.root, CONFIG)
+            unfinished, _, _, _ = checkpoint._unfinished_worktree_records(self.root, CONFIG)
         self.assertEqual(
             calls,
             [
@@ -2908,13 +3093,24 @@ class LaunchTests(unittest.TestCase):
 
     def refusals(self, scripts, environment=None, flags=("-B",), payload=None):
         """Start each script on a payload that would pass the guard; map name to the process."""
-        payload = payload or b'{"tool_name":"Bash","tool_input":{"command":"git status"},"cwd":"/"}'
+        if payload is None:  # b"" is a payload too: the end of the input at once
+            payload = b'{"tool_name":"Bash","tool_input":{"command":"git status"},"cwd":"/"}'
         return {
             name: subprocess.run([sys.executable, *flags, str(self.root / ".config/agent/hooks" / name)],
                                  input=payload, capture_output=True, timeout=20, check=False,
                                  env=environment)
             for name in scripts
         }
+
+    def test_the_refusals_helper_sends_an_empty_payload_as_empty(self):
+        """The helper that starts each script substitutes its default call only when it is given no
+        payload at all: b"" is a payload, the end of the input at once, and the cases that send it
+        (no payload for a receipt, the repeated-stop matrix) must reach the script as that."""
+        with mock.patch.object(subprocess, "run") as run:
+            self.refusals(("checkpoint.py",), payload=b"")
+            self.assertEqual(run.call_args.kwargs["input"], b"")
+            self.refusals(("checkpoint.py",))
+            self.assertIn(b"git status", run.call_args.kwargs["input"])
 
     def assert_refused(self, name, result, helper):
         """Exit 2, the helper named, no traceback and no approval on stdout."""
@@ -3231,88 +3427,297 @@ class LaunchTests(unittest.TestCase):
                 self.assertEqual((result.returncode, result.stdout), (2, b""), result.stderr)
         path.write_bytes(original)
 
-    def assert_unchecked_launch(self, name, result, label):
-        """Exit 2 with nothing on stdout, and the line that says the launch is unchecked, names the
-        agent (as the payload's JSON string) and tells the parent to stop it."""
-        with self.subTest(script=name, label=label):
-            self.assertEqual((result.returncode, result.stdout), (2, b""), result)
-            self.assertNotIn(b"Traceback", result.stderr)
-            lines = [line for line in result.stderr.decode().splitlines() if "unchecked against" in line]
-            self.assertEqual(len(lines), 1, result.stderr)
-            self.assertIn(f"launch of agent {json.dumps(label)} unchecked against projected context",
-                          lines[0])
-            self.assertIn("stop that agent", lines[0])
+    def launcher_call(self, pair, payload, folder=None):
+        """praetor_hook.py of the copied tree (or of folder) on one payload, no engine anywhere."""
+        launcher = (folder or self.root / ".config/agent/hooks") / "praetor_hook.py"
+        return subprocess.run([sys.executable, "-B", str(launcher), *pair], input=payload,
+                              env=dict(os.environ, PATH=""), capture_output=True, timeout=60, check=False)
 
-    def test_a_dispatch_receipt_refused_without_a_launcher_names_the_unchecked_launch(self):
-        """Positive: with launch.py unusable in every way the cases hold, or praetor_hook.py missing,
-        empty or cut short, the receipt of a Claude Agent launch (PostToolUse of Agent) is refused
-        with exit 2 as before, and stderr names the launch as unchecked against its projected
-        context, the agent by its description (its tool_use_id without one) and the stop to make.
-        Negative: another tool, another event, and a helper the receipt does not need add no line.
-        Boundary: a description of control characters and 5000 characters is cut and printable."""
+    def unchecked_lines(self, result):
+        """The lines of stderr that call a launch unchecked against its projected context."""
+        return [line for line in result.stderr.decode().splitlines() if "unchecked against" in line]
+
+    def broken_launch(self, text):
+        """Replace launch.py of the copied tree with text (None deletes it); put back after the test."""
+        path = self.root / ".config/lefthook/scripts/launch.py"
+        if not hasattr(self, "launch_original"):
+            self.launch_original = path.read_bytes()
+            self.addCleanup(path.write_bytes, self.launch_original)
+        if text is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_text(text, encoding="utf-8")
+
+    def test_a_receipt_the_launcher_cannot_run_names_the_unchecked_launch(self):
+        """Positive: with launch.py unusable in every way the cases hold, praetor_hook.py refuses the
+        receipt of a Claude Agent launch with exit 2 as before, and stderr names the launch as
+        unchecked against its projected context: the agent by its description (its tool_use_id
+        without one) and its native agentId, and the stop to make if its brief asked read-only work.
+        Negative: another row, client, tool or event, a payload that is no object and an empty one
+        add no line. Boundary: control characters become one printable line, and 80 astral
+        characters, or 5000, stay a bounded line of output characters."""
         self.hook_tree()
-        scripts = self.guarded_scripts()
-        launch_path = self.root / ".config/lefthook/scripts/launch.py"
-        original = launch_path.read_bytes()
-        self.addCleanup(launch_path.write_bytes, original)
+        receipt = ("claude", "dispatch-receipt")
         for label, text in BROKEN_HELPERS["launch.py"].items():
-            if text is None:
-                launch_path.unlink()
-            else:
-                launch_path.write_text(text, encoding="utf-8")
-            for name, result in self.refusals(scripts, payload=agent_receipt()).items():
-                self.assert_unchecked_launch(name, result, "Audit the parser")
-            launch_path.write_bytes(original)
-        launch_path.write_text(BROKEN_HELPERS["launch.py"]["run exits"], encoding="utf-8")
-        named = {"tool_input": {"description": None}}, {"tool_input": []}, {"tool_input": {"description": " \n\t "}}
-        for changes in named:
-            for name, result in self.refusals(("checkpoint.py",), payload=agent_receipt(**changes)).items():
-                self.assert_unchecked_launch(name, result, "toolu_01Receipt")
-        noisy = "A\x1b[31m\nB\r\n\u2028" + "x" * 5000
-        result = self.refusals(("checkpoint.py",), payload=agent_receipt(tool_input={"description": noisy}))
-        lines = [line for line in result["checkpoint.py"].stderr.decode().splitlines() if "unchecked against" in line]
-        self.assertEqual(len(lines), 1, result["checkpoint.py"].stderr)
-        line = lines[0]
-        self.assertTrue(line.isascii() and line.isprintable(), line)
-        self.assertLess(len(line), 300, line)
-        self.assertIn('launch of agent "A [31m B', line)
-        for label, payload in (("another tool", agent_receipt(tool_name="Bash")),
-                               ("another event", agent_receipt(hook_event_name="PreToolUse")),
-                               ("no object", b"[]"), ("no payload", b"")):
-            for name, result in self.refusals(scripts, payload=payload).items():
-                with self.subTest(script=name, case=label):
-                    self.assertEqual((result.returncode, result.stdout), (2, b""), result)
-                    self.assertNotIn(b"unchecked", result.stderr)
-        launch_path.write_bytes(original)
-        self.refused_helper_without_receipt_line("common.py", scripts)
-        self.praetor_hook_unusable_names_the_unchecked_launch(scripts)
-
-    def refused_helper_without_receipt_line(self, helper, scripts):
-        """Negative: a refused helper the receipt row does not need adds no unchecked-launch line."""
-        path = self.root / ".config/lefthook/scripts" / helper
-        original = path.read_bytes()
-        self.addCleanup(path.write_bytes, original)
-        path.unlink()
-        for name, result in self.refusals(scripts, payload=agent_receipt()).items():
-            self.assert_refused(name, result, helper)
-            with self.subTest(script=name, helper=helper):
+            self.broken_launch(text)
+            result = self.launcher_call(receipt, agent_receipt())
+            with self.subTest(case=label):
+                self.assertEqual((result.returncode, result.stdout), (2, b""), result)
+                lines = self.unchecked_lines(result)
+                self.assertEqual(len(lines), 1, result.stderr)
+                self.assertIn('launch of agent "Audit the parser" (agentId "agent-receipt") unchecked '
+                              "against projected context", lines[0])
+                self.assertIn("If its brief asked read-only work, stop that agent", lines[0])
+        self.broken_launch(BROKEN_HELPERS["launch.py"]["run exits"])
+        for changes in ({"tool_input": {"description": None}}, {"tool_input": []},
+                        {"tool_input": {"description": " \n\t "}}):
+            with self.subTest(changes=changes):
+                lines = self.unchecked_lines(self.launcher_call(receipt, agent_receipt(**changes)))
+                self.assertEqual(len(lines), 1)
+                self.assertIn('launch of agent "toolu_01Receipt"', lines[0])
+        self.assert_unchecked_label_is_bounded(receipt)
+        for label, pair, payload in (
+                ("another row", ("claude", "pre-dispatch"), agent_receipt()),
+                ("another client", ("codex", "dispatch-receipt"), agent_receipt()),
+                ("another tool", receipt, agent_receipt(tool_name="Bash")),
+                ("another event", receipt, agent_receipt(hook_event_name="PreToolUse")),
+                ("no object", receipt, b"[]"), ("an empty payload", receipt, b"")):
+            with self.subTest(case=label):
+                result = self.launcher_call(pair, payload)
+                self.assertEqual((result.returncode, result.stdout), (2, b""), result)
                 self.assertNotIn(b"unchecked", result.stderr)
-        path.write_bytes(original)
 
-    def praetor_hook_unusable_names_the_unchecked_launch(self, scripts):
-        """The launcher answers no refusal when it is missing, empty or cut short: the guard reads the
-        payload itself and says the same."""
-        path = self.root / ".config/agent/hooks/praetor_hook.py"
-        original = path.read_bytes()
-        self.addCleanup(path.write_bytes, original)
-        for label, text in (("missing", None), ("empty", ""), ("syntax error", "def refusal(:\n")):
-            if text is None:
-                path.unlink()
-            else:
-                path.write_text(text, encoding="utf-8")
-            for name, result in self.refusals(scripts, payload=agent_receipt()).items():
-                self.assert_unchecked_launch(name, result, "Audit the parser")
-            path.write_bytes(original)
+    def assert_unchecked_label_is_bounded(self, receipt):
+        """The line of a receipt whose description is hostile or long is one bounded printable line."""
+        noisy = "A\x1b[31m\nB\r\n\u2028" + "x" * 5000
+        for label, description, shown in (
+                ("control characters", noisy, 'launch of agent "A [31m B x'),
+                ("a lone surrogate", "a\ud800b", 'launch of agent "a b"'),
+                ("quotes", 'say "hi" \\', 'launch of agent "say \\"hi\\" \\\\"'),
+                ("80 astral characters", "\U0001F600" * 80, 'launch of agent "' + "\U0001F600" * 80 + '"'),
+                ("5000 astral characters", "\U0001F600" * 5000, 'launch of agent "' + "\U0001F600" * 80 + '"')):
+            payload = agent_receipt(tool_input={"description": description})
+            lines = self.unchecked_lines(self.launcher_call(receipt, payload))
+            with self.subTest(case=label):
+                self.assertEqual(len(lines), 1)
+                self.assertTrue(lines[0].isprintable(), lines[0])
+                self.assertLess(len(lines[0]), 300, lines[0])
+                self.assertIn(shown, lines[0])
+
+    def test_the_guard_never_claims_an_unrun_receipt(self):
+        """Negative: the guard of checkpoint.py cannot know whether the dispatch receipt ran, so its
+        refusal of a receipt payload says nothing about an unchecked launch, in any state it refuses
+        launch.py. Positive: with launch.py in a state only the guard refuses (no taskkill) the
+        launcher still serves the receipt, so a claim that it did not run would be false."""
+        self.hook_tree()
+        guard_only = GUARD_ONLY["launch.py"]["no taskkill"]
+        for label, text in {**BROKEN_HELPERS["launch.py"], "no taskkill": guard_only}.items():
+            self.broken_launch(text)
+            result = self.refusals(("checkpoint.py",), payload=agent_receipt())["checkpoint.py"]
+            with self.subTest(case=label):
+                self.assert_refused("checkpoint.py", result, "launch")
+                self.assertNotIn(b"unchecked", result.stderr)
+        self.broken_launch(guard_only)
+        served = self.launcher_call(("claude", "dispatch-receipt"), agent_receipt())
+        self.assertEqual(served.returncode, 0, served)
+        self.assertNotIn(b"unchecked", served.stderr)
+        self.assertIn(b"no engine serves", served.stderr)
+
+    def test_a_repeated_stop_is_halted_for_a_session_id_with_no_utf8_form(self):
+        """Negative: a Stop that already continued, with a session id JSON allows and UTF-8 cannot
+        encode (a lone surrogate), is halted (exit 0, continue:false) with common.py missing, as
+        with any other id, not refused again. Boundary: a first stop and a tool event of such a
+        session are refused with exit 2, no traceback, and leave no marker: no record the evaluator
+        could read is named by that id."""
+        self.hook_tree()
+        git(self.root, "init", "-q")
+        (self.root / ".config/lefthook/scripts/common.py").unlink()
+        stop = b'{"hook_event_name":"Stop","stop_hook_active":true,"session_id":"\\ud800"}'
+        result = self.refusals(("checkpoint.py",), payload=stop)["checkpoint.py"]
+        self.assertEqual(result.returncode, 0, result)
+        self.assertIs(json.loads(result.stdout)["continue"], False)
+        self.assertNotIn(b"Traceback", result.stderr)
+        for payload in (b'{"hook_event_name":"Stop","session_id":"\\ud800"}',
+                        b'{"hook_event_name":"PostToolUse","session_id":"\\ud800"}',
+                        b'{"hook_event_name":"PostToolUse","conversationId":"\\udfff"}'):
+            result = self.refusals(("checkpoint.py",), payload=payload)["checkpoint.py"]
+            with self.subTest(payload=payload):
+                self.assertEqual((result.returncode, result.stdout), (2, b""), result)
+                self.assertNotIn(b"Traceback", result.stderr)
+        self.assertEqual(list((self.root / ".git").rglob("*.incomplete")), [])
+
+    def test_helper_guard_spells_the_events_as_the_adapter_does(self):
+        """The guard cannot import the adapter, so its event lists must not drift from it: a tool
+        event the adapter records and the guard does not mark leaves no marker, silently. Positive:
+        RECORDING is the adapter's EVENTS less STOPPING, and STOPPING is its STOPPING. Negative: the
+        guard keeps no constant nothing reads."""
+        guard = helper_guard()
+        self.assertEqual(set(guard.RECORDING), ADAPTER.EVENTS - ADAPTER.STOPPING)
+        self.assertEqual(set(guard.STOPPING), ADAPTER.STOPPING)
+        self.assertEqual(set(ADAPTER.RECORDING), set(guard.RECORDING))
+        self.assertFalse(hasattr(guard, "CHECKOUT_DEPTH"))
+
+    def test_a_helper_error_with_a_line_break_stays_one_reason_line(self):
+        """Negative: a helper whose import raises an error with line breaks inside (LF, CRLF and
+        U+2028) is named on one stderr line and answered with one reason line, the details kept."""
+        self.hook_tree()
+        self.broken_launch('raise RuntimeError("first line\\nsecond line\\u2028third\\r\\nfourth")\n')
+        for name, result in self.refusals(self.guarded_scripts()).items():
+            self.assert_refused(name, result, "launch.py")
+            with self.subTest(script=name):
+                self.assertEqual(result.stderr.count(b"\n"), 1, result.stderr)
+                self.assertIn(b"first line second line third fourth", result.stderr)
+        stop = b'{"hook_event_name":"Stop","stop_hook_active":true}'
+        halt = json.loads(self.refusals(("checkpoint.py",), payload=stop)["checkpoint.py"].stdout)
+        self.assertEqual(halt["stopReason"].splitlines(), [halt["stopReason"]])
+        self.assertIn("first line second line third fourth", halt["stopReason"])
+
+    def test_helper_guard_reads_a_git_pointer_as_git_does(self):
+        """Positive: the path after `gitdir: ` keeps every character, U+2028 and a line break inside
+        it included, less the trailing CR and LF; a commondir file names its folder the same way.
+        Negative: a file without the prefix, with an empty path, or longer than the bound is no
+        pointer: an incomplete read is never taken as a path. Boundary: exactly the bound is read."""
+        guard = helper_guard()
+        with tempfile.TemporaryDirectory() as raw:
+            folder = Path(raw)
+            limit = guard.GIT_FILE_LIMIT
+            for label, content, expected in (
+                    ("U+2028 in the path", "gitdir: primary\u2028checkout/.git\n".encode(),
+                     folder / "primary\u2028checkout/.git"),
+                    ("CRLF", b"gitdir: a/.git\r\n", folder / "a/.git"),
+                    ("a line break in the path", b"gitdir: a\nb/.git\n", folder / "a\nb/.git"),
+                    ("no final newline", b"gitdir: a/.git", folder / "a/.git"),
+                    ("no prefix", b"a/.git\n", None), ("an empty path", b"gitdir: \n", None),
+                    ("not text", b"gitdir: \xff/.git\n", folder / os.fsdecode(b"\xff/.git")),
+                    ("past the bound", b"gitdir: " + b"a" * limit + b"\n", None),
+                    ("exactly the bound", b"gitdir: " + b"a" * (limit - 9) + b"\n",
+                     folder / ("a" * (limit - 9))),
+                    ("a missing file", None, None)):
+                pointer = folder / "pointer"
+                pointer.unlink(missing_ok=True)
+                if content is not None:
+                    pointer.write_bytes(content)
+                with self.subTest(case=label):
+                    found = guard.pointed_directory(pointer, "gitdir: ")
+                    self.assertEqual(found, None if expected is None else expected.resolve())
+            (folder / "commondir").write_bytes(b"../..\n")
+            self.assertEqual(guard.pointed_directory(folder / "commondir", ""), (folder / "../..").resolve())
+
+    def test_a_launcher_that_raises_still_halts_a_repeated_stop(self):
+        """Negative: praetor_hook.py that passes the guard's name check and raises when it forms the
+        refusal leaves the payload read and stdin spent; a Stop that already continued is halted
+        (exit 0, continue:false) from the payload the guard read, in every script, instead of exit
+        2, which a client reads as the block that loops. A first stop and a tool event stay refused
+        with exit 2."""
+        self.hook_tree()
+        launcher = self.root / ".config/agent/hooks/praetor_hook.py"
+        original = launcher.read_bytes()
+        self.addCleanup(launcher.write_bytes, original)
+        head = "def refusal(pair, payload, reason=REFUSED):\n"
+        self.assertIn(head, original.decode("utf-8"))
+        launcher.write_text(original.decode("utf-8").replace(head, head + "    raise RuntimeError('cut')\n", 1),
+                            encoding="utf-8")
+        self.broken_launch(None)
+        scripts = self.guarded_scripts()
+        for name, result in self.refusals(scripts, payload=b'{"hook_event_name":"Stop","stop_hook_active":true}').items():
+            with self.subTest(script=name, case="repeated stop"):
+                self.assertEqual(result.returncode, 0, result)
+                self.assertIs(json.loads(result.stdout)["continue"], False)
+                self.assertNotIn(b"Traceback", result.stderr)
+        for payload in (b'{"hook_event_name":"Stop","stop_hook_active":false}',
+                        b'{"hook_event_name":"PostToolUse","stop_hook_active":true}'):
+            for name, result in self.refusals(scripts, payload=payload).items():
+                with self.subTest(script=name, payload=payload):
+                    self.assertEqual((result.returncode, result.stdout), (2, b""), result)
+
+    def test_a_refusal_is_recorded_once_whichever_answer_forms_it(self):
+        """Positive: when the launcher raises after it drained the payload, the guard records the
+        refusal once (the marker of a refused tool event, and any line a record writes) and halts a
+        repeated stop from the payload it holds, without reading stdin again."""
+        guard = helper_guard()
+        payload = b'{"hook_event_name":"Stop","stop_hook_active":true}'
+        launcher = mock.Mock()
+        launcher.drain.return_value = payload
+        launcher.refusal.side_effect = RuntimeError("cut")
+        output = io.StringIO()
+        with mock.patch.object(guard, "load", return_value=(launcher, "")), \
+                mock.patch.object(guard, "lacking", return_value=[]), \
+                mock.patch.object(guard, "record_refusal") as record, \
+                mock.patch.object(guard, "read_payload", return_value=b"") as read, \
+                contextlib.redirect_stdout(output):
+            code = guard.answer("checkpoint.py: hook helper launch.py missing or unusable; call refused")
+        self.assertEqual(code, 0)
+        record.assert_called_once_with(payload)
+        read.assert_not_called()
+        self.assertIs(json.loads(output.getvalue())["continue"], False)
+
+    def release_fixture(self):
+        """A copied tree in a Git repository with a correlation store, launch.py unusable."""
+        self.hook_tree()
+        git(self.root, "init", "-q")
+        store = self.root / ".git/praetor/agenthook-correlations"
+        store.mkdir(parents=True)
+        self.broken_launch(None)
+        return store
+
+    def test_a_launcher_that_cannot_release_a_row_marks_it_doomed(self):
+        """Positive: with launch.py unusable, the abort of a Claude dispatch and the return of an
+        agent leave doomed-<digest>.mark in the correlation store, the digest the engine names the
+        row with (internal/agenthook TestCorrelationRowNamesAreTheOnesTheHookScriptsSpell holds the
+        same two literals), and the refusal is the one it was. Negative: another row, a payload
+        without a session or without the member that names the row, and an id over the bound leave
+        no marker, and the stderr line says why (no stable id is guessed); with no store, or with
+        no helper_guard.py to write it, none, and the second says so. Boundary: an id of exactly
+        the bound is marked."""
+        store = self.release_fixture()
+        abort = ("claude", "dispatch-abort")
+        giveback = ("claude", "post-return")
+        abort_payload = {"hook_event_name": "PostToolUseFailure", "tool_name": "Agent",
+                         "session_id": "session-a", "tool_use_id": "tool-a"}
+        return_payload = {"hook_event_name": "SubagentStop", "session_id": "session-a", "agent_id": "agent-a"}
+        marks = {abort: ("dbdcc53ee2fd5059d38d951b718177b71fdcbb6955ef4c008477f75d15f61ed8", abort_payload),
+                 giveback: ("f880cb46a3452bc8e53ba6798c83a7938d9b0adfe78369f68a0ea5782ae234cb", return_payload)}
+        for pair, (digest, document) in marks.items():
+            result = self.launcher_call(pair, json.dumps(document).encode())
+            with self.subTest(pair=pair):
+                self.assertEqual((result.returncode, result.stdout), (2, b""), result)
+                self.assertEqual(sorted(path.name for path in store.iterdir()), [f"doomed-{digest}.mark"])
+                self.assertEqual((store / f"doomed-{digest}.mark").stat().st_size, 0)
+            (store / f"doomed-{digest}.mark").unlink()
+        for label, pair, document, note in (
+                ("another row", ("claude", "pre-dispatch"), abort_payload, b""),
+                ("no agent id", giveback, {**return_payload, "agent_id": None}, b"agent_id"),
+                ("a blank session", giveback, {**return_payload, "session_id": " "}, b"session_id"),
+                ("no tool use id", abort, {**abort_payload, "tool_use_id": 7}, b"tool_use_id"),
+                ("an id over the bound", giveback, {**return_payload, "agent_id": "a" * 1025}, b"agent_id"),
+                ("a lone surrogate", giveback, {**return_payload, "agent_id": "\ud800"}, b"agent_id")):
+            result = self.launcher_call(pair, json.dumps(document).encode())
+            with self.subTest(case=label):
+                self.assertEqual(result.returncode, 2, result)
+                self.assertEqual(list(store.iterdir()), [])
+                self.assertEqual(b"no usable session_id" in result.stderr, bool(note), result.stderr)
+                self.assertIn(note, result.stderr)
+        longest = self.launcher_call(giveback, json.dumps({**return_payload, "agent_id": "a" * 1024}).encode())
+        self.assertEqual(longest.returncode, 2, longest)
+        self.assertEqual(len(list(store.iterdir())), 1)
+        for child in store.iterdir():
+            child.unlink()
+        store.rmdir()
+        result = self.launcher_call(giveback, json.dumps(return_payload).encode())
+        self.assertEqual(result.returncode, 2, result)
+        self.assertFalse(store.exists(), "a refused release created the store")
+        store.mkdir()
+        (self.root / ".config/agent/hooks/helper_guard.py").unlink()
+        result = self.launcher_call(giveback, json.dumps(return_payload).encode())
+        self.assertEqual(result.returncode, 2, result)
+        self.assertIn(b"not marked doomed: helper_guard.py missing or unusable", result.stderr)
+        self.assertEqual(list(store.iterdir()), [])
+        plugin = self.root / "plugin"  # a launcher with no guard, and no launch.py, beside it
+        plugin.mkdir()
+        shutil.copy2(self.root / ".config/agent/hooks/praetor_hook.py", plugin / "praetor_hook.py")
+        result = self.launcher_call(giveback, json.dumps(return_payload).encode(), folder=plugin)
+        self.assertEqual(result.returncode, 2, result)
+        self.assertIn(b"not marked doomed", result.stderr)
 
     def test_checkout_launcher_refuses_a_broken_launch_module(self):
         """praetor_hook.py of the checkout refuses a launch.py that is missing, empty or broken in

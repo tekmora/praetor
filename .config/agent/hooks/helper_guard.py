@@ -21,11 +21,14 @@ A refused tool event (PostToolUse, AfterTool) exits before checkpoint.py records
 tool touched, and a stop that reads that session's record afterwards would take the gap for an
 owned set: the refusal leaves an empty marker beside the session's record (mark_incomplete), and
 the stop judges every recent worktree while the marker stands (checkpoint.py INCOMPLETE_SUFFIX).
+checkpoint.py leaves the same marker itself, with the standard library alone, when this file is
+the one it cannot load (mark_without_guard there; test_checkpoint.py holds both writers equal).
 
-A refusal that leaves the dispatch receipt of a Claude Agent launch unrun (PostToolUse of the Agent
-tool: praetor_hook.py or launch.py unusable) says so: the receipt is where the engine compares the
-launch prompt with the read-only projection, so the launch is unchecked and the parent is told to
-stop an agent whose brief asked for read-only work (unchecked_launch).
+The launcher that cannot run the release of a correlation row (praetor_hook.py: the abort of a
+dispatch, the return of an agent) asks this file to mark the row doomed (mark_doomed), so the
+engine evicts it before an unrelated live agent's binding. The dispatch receipt warning, which
+says a launch went unchecked, is the launcher's own (praetor_hook.py): only it knows the receipt
+did not run.
 """
 
 import hashlib
@@ -83,25 +86,29 @@ VALUES = {
 }
 REFUSED = 2
 DETAIL_LIMIT = 300
-# The helpers the dispatch receipt of the engine needs: without either, praetorctl is never asked.
-RECEIPT_HELPERS = ("praetor_hook", "launch")
-# The launched agent's name in the unchecked-launch line, cut to this many characters.
-LABEL_LIMIT = 80
 # The events checkpoint.py serves as a stop (its STOPPING).
 STOPPING = ("Stop", "AfterAgent")
 # The tool events on which checkpoint.py records the worktrees a tool touched, and what the marker
 # of a refused one is called and holds: the suffix is the evaluator's INCOMPLETE_SUFFIX, the folder
 # and the 16 hex characters of the session hash are the ones checkpoint_session.py writes the
-# record under. test_checkpoint.py holds every spelling equal to the helpers', which this guard
-# cannot import: any of them may be the one it refuses.
+# record under. test_checkpoint.py holds every spelling equal to the helpers' (and RECORDING to
+# the adapter's EVENTS less STOPPING), which this guard cannot import: any of them may be the one
+# it refuses.
 RECORDING = ("PostToolUse", "AfterTool")
 SESSION_FOLDER = ("praetor-checkpoint", "sessions")
 MARKER_SUFFIX = ".incomplete"
 SESSION_HASH_LENGTH = 16
-# How far the checkout lookup climbs, and the most it reads of the file that points a linked
-# worktree at its Git directory.
-CHECKOUT_DEPTH = 64
+MARKER_ATTEMPTS = 3
+# The most it reads of the file that points a linked worktree at its Git directory.
 GIT_FILE_LIMIT = 4096
+# The correlation store of the engine below the shared Git directory, and the marker a refused
+# release leaves in it for a row: doomed-<sha256 of client, session, id joined by NUL>.mark, the
+# digest of the row's own name (internal/agenthook correlationName); the pairs are the launcher
+# rows whose release frees a row, with the payload member that names it.
+CORRELATION_FOLDER = ("praetor", "agenthook-correlations")
+DOOMED_PREFIX = "doomed-"
+DOOMED_SUFFIX = ".mark"
+CORRELATION_ID_LIMIT = 1024
 # What answer_alone reads of the payload: the bound praetor_hook.py drains, one more byte than the
 # largest payload it keeps, in reads of one pipe buffer, and how long the read may take.
 PAYLOAD_LIMIT = 1024 * 1024 + 1
@@ -195,24 +202,35 @@ def session_hash(document):
     """The 16 hex characters of the session the payload names, or "" when it names none.
 
     The same session checkpoint_session.py reads (session_id, else conversationId) and hashes
-    (sha256, first 16 hex characters); the raw id is never stored."""
+    (sha256, first 16 hex characters); the raw id is never stored. An id with no UTF-8 form (a
+    lone surrogate, which JSON allows) names no record the evaluator could read: "" as well."""
     for key in ("session_id", "conversationId"):
         value = document.get(key)
         if isinstance(value, str) and value.strip():
-            return hashlib.sha256(value.strip().encode("utf-8")).hexdigest()[:SESSION_HASH_LENGTH]
+            try:
+                return hashlib.sha256(value.strip().encode("utf-8")).hexdigest()[:SESSION_HASH_LENGTH]
+            except UnicodeEncodeError:
+                return ""
     return ""
 
 
 def pointed_directory(file, prefix):
-    """The directory the first line of file names after prefix, or None; read at most GIT_FILE_LIMIT bytes."""
+    """The directory file names after prefix, as Git reads a pointer file, or None.
+
+    Git takes the file less its trailing CR and LF as the path (read_gitfile_gently), so the path
+    keeps every character, U+2028 and a line break inside it included, which splitlines() would
+    cut. At most GIT_FILE_LIMIT bytes are read; a longer file is an incomplete read and names no
+    path."""
     try:
         with open(file, "rb") as stream:
-            line = stream.read(GIT_FILE_LIMIT).decode("utf-8").splitlines()[0].strip()
-    except (OSError, UnicodeDecodeError, IndexError):
+            raw = stream.read(GIT_FILE_LIMIT + 1)
+    except OSError:
         return None
-    if not line.startswith(prefix) or not line[len(prefix):]:
+    if len(raw) > GIT_FILE_LIMIT:
         return None
-    return (file.parent / line[len(prefix):]).resolve()
+    text = os.fsdecode(raw).rstrip("\r\n")
+    path = text[len(prefix):].lstrip(" \t") if text.startswith(prefix) else ""
+    return (file.parent / path).resolve() if path else None
 
 
 def common_git_dir(checkout):
@@ -230,6 +248,30 @@ def common_git_dir(checkout):
     return pointed_directory(own / "commondir", "") or own
 
 
+def marker_note(subject, error):
+    """Say on stderr that the marker of subject was not written, and why."""
+    sys.stderr.write(f"Praetor: {subject} not written: {error}"[:DETAIL_LIMIT] + "\n")
+    sys.stderr.flush()
+
+
+def leave_marker(path):
+    """Create the empty file at path, and touch it when it stands.
+
+    The stop that judges the session reads the marker's modification time first and keeps a marker
+    touched since, so a refusal that lands while it judges is never lost. The stop claims the
+    marker by renaming it before it clears it: a touch that then finds no file at path means the
+    marker was claimed between the two calls, and a new one is left (at most MARKER_ATTEMPTS
+    times)."""
+    for _ in range(MARKER_ATTEMPTS):
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT, 0o600))
+        try:
+            os.utime(path, None)
+        except FileNotFoundError:
+            continue
+        return
+    raise OSError("the marker was claimed again and again")
+
+
 def mark_incomplete(document):
     """Leave the marker that the session's ownership record misses this refused tool event.
 
@@ -237,8 +279,10 @@ def mark_incomplete(document):
     already uses: the stop that reads the record afterwards judges every recent worktree
     (checkpoint.py), and clears the marker once none is due. A call that is no recording event, or
     names no session, leaves nothing; a marker that cannot be written is said on stderr."""
+    if document.get("hook_event_name") not in RECORDING:
+        return
     digest = session_hash(document)
-    if document.get("hook_event_name") not in RECORDING or not digest:
+    if not digest:
         return
     try:
         git_dir = common_git_dir(CHECKOUT)
@@ -246,52 +290,58 @@ def mark_incomplete(document):
             raise OSError("no Git directory found")
         folder = git_dir.joinpath(*SESSION_FOLDER)
         folder.mkdir(parents=True, exist_ok=True)
-        os.close(os.open(folder / (digest + MARKER_SUFFIX), os.O_WRONLY | os.O_CREAT, 0o600))
+        leave_marker(folder / (digest + MARKER_SUFFIX))
     except OSError as error:
-        sys.stderr.write(f"Praetor: checkpoint ownership marker not written: {error}"[:DETAIL_LIMIT] + "\n")
-        sys.stderr.flush()
+        marker_note("checkpoint ownership marker", error)
 
 
-def launch_label(document):
-    """The launched agent as a bounded, printable JSON string: its description, else its tool_use_id.
-
-    The payload is the client's, so nothing in it reaches the line as it is: control characters and
-    line breaks become spaces, the text is cut to LABEL_LIMIT characters, and JSON quotes it."""
-    tool_input = document.get("tool_input")
-    described = tool_input.get("description") if isinstance(tool_input, dict) else None
-    for value in (described, document.get("tool_use_id")):
-        if isinstance(value, str):
-            text = " ".join("".join(ch if ch.isprintable() else " " for ch in value[:LABEL_LIMIT]).split())
-            if text:
-                return json.dumps(text)
-    return json.dumps("unnamed")
-
-
-def unchecked_launch(payload):
-    """The line for a refused Claude Agent dispatch receipt (PostToolUse of the Agent tool), or "".
-
-    The receipt compares the prompt the agent launched with against the rewritten read-only prompt;
-    a refusal that leaves it unrun leaves that launch unchecked, and only the parent can stop an
-    agent whose brief asked for read-only work without its projected context."""
-    document = payload_document(payload)
-    if document.get("hook_event_name") != "PostToolUse" or document.get("tool_name") != "Agent":
+def doomed_digest(client, session, identifier):
+    """The hex digest in the name of the correlation row of client, session and identifier, or ""
+    when one of them is no bounded nonempty text: no row can exist for it, and none is guessed."""
+    parts = (client, session, identifier)
+    try:
+        encoded = [part.encode("utf-8") for part in parts if isinstance(part, str) and part.strip()]
+    except UnicodeEncodeError:
         return ""
-    return (f"Praetor: launch of agent {launch_label(document)} unchecked against projected context; "
-            "dispatch receipt not run. Brief asked read-only work: stop that agent, read-only "
-            "projection possibly missing.")
+    if len(encoded) != len(parts) or any(len(part) > CORRELATION_ID_LIMIT for part in encoded):
+        return ""
+    return hashlib.sha256(b"\x00".join(encoded)).hexdigest()
 
 
-def record_refusal(payload, receipt):
+def mark_doomed(client, session, identifier, name):
+    """Leave the doomed marker of the correlation row that client's session and identifier name.
+
+    The row's release (the abort of a dispatch, the return of an agent) did not run, so nothing
+    holds the row; the engine evicts a doomed row before any other, and removes the marker with
+    the row. name is the payload member that held identifier, for the note. A payload without a
+    usable session_id or identifier gets no marker: no stable id names a row, and none is
+    guessed. With no correlation store there is no row to mark. Returns whether a marker stands."""
+    digest = doomed_digest(client, session, identifier)
+    if not digest:
+        marker_note("doomed correlation marker", f"the payload names no usable session_id and {name}")
+        return False
+    try:
+        git_dir = common_git_dir(CHECKOUT)
+        folder = None if git_dir is None else git_dir.joinpath(*CORRELATION_FOLDER)
+        if folder is None or not folder.is_dir():
+            return False
+        leave_marker(folder / (DOOMED_PREFIX + digest + DOOMED_SUFFIX))
+    except OSError as error:
+        marker_note("doomed correlation marker", error)
+        return False
+    return True
+
+
+def record_refusal(payload):
     """What a refused call leaves behind besides its exit code, from the payload it carried.
 
     A refused tool event never reaches checkpoint.py's ownership record: it leaves the marker
-    (mark_incomplete). A refused dispatch receipt left its launch unchecked: the line on stderr
-    says so; receipt is whether the refused helper is one the receipt needs (RECEIPT_HELPERS)."""
-    mark_incomplete(payload_document(payload))
-    line = unchecked_launch(payload) if receipt else ""
-    if line:
-        sys.stderr.write(line + "\n")
-        sys.stderr.flush()
+    (mark_incomplete). Nothing it does may cost the answer a repeated stop is owed, so an error
+    of the marker is said and goes no further."""
+    try:
+        mark_incomplete(payload_document(payload))
+    except Exception as error:  # noqa: BLE001  a marker that cannot be left must not cost the halt
+        marker_note("checkpoint ownership marker", f"{type(error).__name__}: {error}")
 
 
 def read_payload(limit=PAYLOAD_LIMIT, timeout=PAYLOAD_TIMEOUT):
@@ -318,20 +368,18 @@ def read_payload(limit=PAYLOAD_LIMIT, timeout=PAYLOAD_TIMEOUT):
     return bytes(received)
 
 
-def answer_alone(line, receipt=False):
-    """The exit code of a call refused with line when praetor_hook.py cannot give the answer.
+def halt_answer(line, payload):
+    """The exit code of a call refused with line, from the payload (bytes) it carried.
 
     The exit code is 2, as for any refused call, and 0 for a stop that already continued once:
     the client then reads continue:false and ends the turn, in praetor_hook.py's own halt form, so
     a checkout without a usable launcher cannot trap the agent in a stop loop."""
+    document = payload_document(payload)
+    if document.get("hook_event_name") not in STOPPING or document.get("stop_hook_active") is not True:
+        return REFUSED
+    halt = {"continue": False, "stopReason": line, "systemMessage": line}
+    body = json.dumps(halt, separators=(",", ":")) + "\n"
     try:
-        payload = read_payload()
-        record_refusal(payload, receipt)
-        document = payload_document(payload)
-        if document.get("hook_event_name") not in STOPPING or document.get("stop_hook_active") is not True:
-            return REFUSED
-        halt = {"continue": False, "stopReason": line, "systemMessage": line}
-        body = json.dumps(halt, separators=(",", ":")) + "\n"
         sys.stdout.write(body)  # caveman:not-applicable structured-protocol
         sys.stdout.flush()
     except (OSError, ValueError):
@@ -339,36 +387,58 @@ def answer_alone(line, receipt=False):
     return 0
 
 
-def answer(line, receipt=False):
+def answer_alone(line):
+    """The exit code of a call refused with line when praetor_hook.py cannot give the answer: the
+    guard reads the payload itself, records the refusal and halts a repeated stop (halt_answer)."""
+    payload = read_payload()
+    record_refusal(payload)
+    return halt_answer(line, payload)
+
+
+def answer(line):
     """The exit code of a call refused with line: 2, or 0 after the halt a repeated stop gets.
 
     The payload is read here, after the refusal is certain: the script never reads it. The
     forms are praetor_hook.py's own (refusal): the native clients read exit 2 and stderr, and a
-    stop that already continued once is ended by continue:false, so the turn cannot loop.
-    receipt is whether the refused helper is one the dispatch receipt needs (record_refusal)."""
+    stop that already continued once is ended by continue:false, so the turn cannot loop. A
+    launcher that raises after it drained the payload leaves the payload read: the halt is formed
+    from it here (halt_answer), because stdin is spent and exit 2 would block the repeated stop
+    again. The refusal is recorded once, before either answer."""
     # The launcher of this checkout alone answers: a refusal that another module formed could
     # read as an approval, and one that is empty or cut short cannot form any (the payload would
     # be read for nothing): either hands the answer to answer_alone, which reads it itself.
-    praetor_hook, _ = load("praetor_hook")
-    if praetor_hook is None or lacking("praetor_hook", praetor_hook):
-        return answer_alone(line, receipt)
+    launcher, _ = load("praetor_hook")
+    if launcher is None or lacking("praetor_hook", launcher):
+        return answer_alone(line)
     try:
-        payload = praetor_hook.drain(praetor_hook.read_stdin)
-        record_refusal(payload, receipt)
-        event = "stop" if stopping(payload) else "pre-tool"
-        body, code = praetor_hook.refusal(("claude", event), payload, line)
-        praetor_hook.emit(body)
+        payload = launcher.drain(launcher.read_stdin)
     except Exception:  # noqa: BLE001  a refusal that cannot read its payload is still a refusal
         return REFUSED
+    record_refusal(payload)
+    try:
+        event = "stop" if stopping(payload) else "pre-tool"
+        body, code = launcher.refusal(("claude", event), payload, line)
+        launcher.emit(body)
+    except Exception:  # noqa: BLE001  a launcher that fails here still owes the halt
+        return halt_answer(line, payload)
     return code
 
 
+def one_line(text):
+    """text on one printable line: every line break and other non-printable character is a space,
+    and runs of spaces are one, so a message that holds a line break cannot split a reason line."""
+    return " ".join("".join(ch if ch.isprintable() else " " for ch in str(text)).split())
+
+
 def refuse(script, name, reason):
-    """Say on stderr which helper the call lacks and why; the exit code the call ends with."""
-    line = f"{script}: hook helper {name}.py missing or unusable ({reason})"
+    """Say on stderr which helper the call lacks and why; the exit code the call ends with.
+
+    The reason (an exception text of a broken helper, which may span lines) is put on one line
+    here, where it leaves for stderr and the answers."""
+    line = f"{script}: hook helper {name}.py missing or unusable ({one_line(reason)})"
     sys.stderr.write(f"Praetor: {line}; call refused. Rerun praetorctl adopt.\n")
     sys.stderr.flush()
-    return answer(line + "; call refused", name in RECEIPT_HELPERS)
+    return answer(line + "; call refused")
 
 
 def refusal(script, *siblings):

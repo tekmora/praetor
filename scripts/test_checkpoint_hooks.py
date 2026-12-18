@@ -638,7 +638,12 @@ class NativeLefthook(unittest.TestCase):
                                      r'        code = helper_guard\["refusal"\]\("' + re.escape(name) + r'"[^)]*\)\n'
                                      r"    except \(Exception, SystemExit\) as error:[^\n]*\n"
                                      r"        sys\.stderr\.write\(f\"Praetor: helper_guard\.py missing or unusable[^\n]*\n"
-                                     r"[^\n]*\n        code = 2\n    if code is not None:\n        sys\.exit\(code\)\n")
+                                     r"[^\n]*\n(        mark_without_guard\(\)\n)?"
+                                     r"        code = 2\n    if code is not None:\n        sys\.exit\(code\)\n")
+                    if name == "checkpoint.py":  # the one script that records a tool event's worktree
+                        self.assertIn("        mark_without_guard()\n        code = 2\n", source)
+                    else:
+                        self.assertNotIn("mark_without_guard", source)
                     self.assertNotIn("BaseException", source)
                     self.assertNotRegex(source, r"(?m)^\s*(import helper_guard|from helper_guard import)")
 

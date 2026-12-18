@@ -28,7 +28,13 @@ missing engine never blocks the client. docs/guides/agent-hooks.md describes the
 
 A missing or unusable launch.py beside this file (one that does not import, lacks a callable
 run or popen, or cannot start a process and report its exit) is a broken installation, not skew:
-the call is refused in the form its event reads (refusal), with the reason on stderr.
+the call is refused in the form its event reads (refusal), with the reason on stderr. The refusal
+says what it left undone, because only this launcher knows: the dispatch receipt of a Claude Agent
+launch is the engine's comparison of the launch prompt with the read-only projection, so a
+refused receipt names the launch as unchecked (unchecked_launch); the abort of a dispatch and the
+return of an agent are what free their correlation row, so a refused one asks helper_guard.py,
+beside this file in a checkout, to mark the row doomed (leave_doomed_marker) and the engine evicts
+it before any live agent's binding.
 
 The AGY plugin carries a byte-identical copy of this file at
 .agents/plugins/praetor/praetor_hook.py: AGY runs a plugin's hooks from the plugin directory,
@@ -37,6 +43,7 @@ directories below the checkout root. TestPluginLauncherIsTheTrackedLauncher pins
 """
 
 import importlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -75,6 +82,14 @@ REFUSED = "praetor hook: launch.py missing or unusable, call refused"
 # the timing checks leave (TestLauncherTimeoutsOutwaitEngineBudgets pins SMOKE_TIMEOUT to it).
 SMOKE_TIMEOUT = 2
 SMOKE_DETAIL = 300
+# The launcher rows whose refusal leaves a launch unchecked or a correlation row held: the
+# dispatch receipt, and the release rows with the payload member that names the row they free.
+RECEIPT = ("claude", "dispatch-receipt")
+RELEASES = {("claude", "dispatch-abort"): "tool_use_id", ("claude", "post-return"): "agent_id"}
+# The launched agent's name in the unchecked-launch line is cut to this many output characters,
+# from at most LABEL_SCAN characters of the payload's text.
+LABEL_LIMIT = 80
+LABEL_SCAN = 1024
 
 
 def read_stdin(limit):
@@ -120,15 +135,19 @@ def well_formed(argv):
     return argv[0] != "agy" or tuple(argv) in PROCEED
 
 
-def continued(pair, payload):
-    """Whether a stop or return payload says a stop hook already continued the turn: the
-    native clients' stop_hook_active, AGY's executionNum above its first execution."""
+def payload_object(payload):
+    """The JSON object the payload (bytes) holds, or {} when it is anything else."""
     try:
         document = json.loads(payload.decode("utf-8"))
     except (ValueError, RecursionError):
-        return False
-    if not isinstance(document, dict):
-        return False
+        return {}
+    return document if isinstance(document, dict) else {}
+
+
+def continued(pair, payload):
+    """Whether a stop or return payload says a stop hook already continued the turn: the
+    native clients' stop_hook_active, AGY's executionNum above its first execution."""
+    document = payload_object(payload)
     if pair[0] == "agy":
         step = document.get("executionNum")
         return isinstance(step, int) and not isinstance(step, bool) and step > 1
@@ -166,13 +185,105 @@ def emit(answer):
     sys.stdout.flush()
 
 
+def printable(value):
+    """value (text) on one printable line, cut to LABEL_LIMIT characters, and "" for anything else.
+
+    The payload is the client's, so nothing in it reaches a line as it is: control characters and
+    line breaks become spaces."""
+    if not isinstance(value, str):
+        return ""
+    text = "".join(ch if ch.isprintable() else " " for ch in value[:LABEL_SCAN])
+    return " ".join(text.split())[:LABEL_LIMIT]
+
+
+def launch_label(document):
+    """The launched agent as a JSON string: its description, else its tool_use_id, else "unnamed".
+
+    The string is cut before it is quoted and quoted without \\u escapes, so the line is bounded
+    in output characters (an astral character is one, not twelve), and every character in it is
+    printable."""
+    tool_input = document.get("tool_input")
+    described = tool_input.get("description") if isinstance(tool_input, dict) else None
+    for value in (described, document.get("tool_use_id")):
+        if printable(value):
+            return json.dumps(printable(value), ensure_ascii=False)
+    return json.dumps("unnamed")
+
+
+def unchecked_launch(pair, payload):
+    """The stderr line for a Claude Agent dispatch receipt this launcher cannot hand to the engine.
+
+    The receipt is where the engine compares the prompt the agent launched with against the
+    rewritten read-only prompt; with it unrun the launch is unchecked, and only the parent can
+    stop an agent whose brief asked for read-only work without its projected context. The line
+    names the agent by its description (its tool_use_id without one) and by the native agentId of
+    the launch receipt when the payload holds it. "" for any other row, tool or event."""
+    document = payload_object(payload)
+    if tuple(pair) != RECEIPT or document.get("tool_name") != "Agent":
+        return ""
+    if document.get("hook_event_name") != "PostToolUse":
+        return ""
+    response = document.get("tool_response")
+    native = printable(response.get("agentId")) if isinstance(response, dict) else ""
+    named = f" (agentId {json.dumps(native, ensure_ascii=False)})" if native else ""
+    return (f"praetor hook: launch of agent {launch_label(document)}{named} unchecked against "
+            "projected context; dispatch receipt not run. If its brief asked read-only work, "
+            "stop that agent: its read-only projection may be missing.")
+
+
+def load_guard():
+    """The helper_guard module beside this file in a checkout, or None.
+
+    Read from this file's own folder by path, never through sys.path: a plugin copy sits outside
+    any checkout and holds none, and another checkout's guard must not stand in for this one."""
+    path = HERE.parent / "helper_guard.py"
+    if not path.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("praetor_helper_guard", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    # A broken guard raises whatever its text raises, and SystemExit would end this refusal with
+    # an exit code of its own choosing: either means no marker, said on stderr by the caller.
+    except (Exception, SystemExit):  # noqa: BLE001  the caller names the missing marker
+        return None
+    return module if callable(getattr(module, "mark_doomed", None)) else None
+
+
+def leave_doomed_marker(pair, payload):
+    """Mark the correlation row a refused abort or return would have freed as doomed.
+
+    The engine did not run, so the row stays; the marker lets the engine evict it before the
+    binding of an unrelated live agent (internal/agenthook doomed rows). The row is named by the
+    payload's session_id and the member RELEASES gives, never guessed. A guard that cannot be
+    loaded leaves no marker, and the line says so."""
+    key = RELEASES.get(tuple(pair))
+    if key is None:
+        return
+    guard = load_guard()
+    if guard is None:
+        sys.stderr.write("praetor hook: correlation row not marked doomed: helper_guard.py "
+                         "missing or unusable\n")
+        return
+    document = payload_object(payload)
+    guard.mark_doomed(pair[0], document.get("session_id"), document.get(key), key)
+
+
 def refuse_missing_launch(argv):
     """Answer a call whose launch.py is missing or unusable: the reason on stderr, the answer of its
-    event on stdout; a malformed registration fails closed. The exit code."""
+    event on stdout; a malformed registration fails closed. The exit code.
+
+    The reason line is followed by what the refusal left undone (unchecked_launch for a receipt,
+    leave_doomed_marker for the release of a row)."""
     sys.stderr.write(REFUSED + "\n")
     if not well_formed(argv):
         return 2
-    answer, code = refusal(tuple(argv), drain(read_stdin))
+    payload = drain(read_stdin)
+    answer, code = refusal(tuple(argv), payload)
+    line = unchecked_launch(argv, payload)
+    if line:
+        sys.stderr.write(line + "\n")
+    leave_doomed_marker(argv, payload)
     emit(answer)
     return code
 

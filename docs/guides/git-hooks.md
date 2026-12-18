@@ -983,11 +983,16 @@ scripts belong to that vendored bundle and are never refreshed
 `TestReconcileCheckpointBundle_Boundary_VendoredPriorScriptKept`,
 `TestAdopt_Boundary_CanonicalLefthookKeepsEarlierCheckpoint`). A missing script is installed,
 except one that imports a kept helper that is not the verified text: `common.py` beside an older
-`launch.py` or `checkpoint_session.py`, and `checkpoint.py` beside an older `common.py`. It would
-call functions the helper lacks, so adoption installs nothing, reports the checkpoint lifecycle
-unavailable and names the missing script and the kept helper. Restore both from the Praetor commit
+`launch.py` or `checkpoint_session.py`, and `checkpoint.py` beside an older `common.py`. A script
+that is present and is the verified text is held to the same rule: it calls functions the kept
+helper lacks, so a verified `common.py` beside an edited `checkpoint_session.py` is not ready
+either. Adoption installs nothing, reports the checkpoint lifecycle unavailable and names the
+script (missing, or the verified text) and the kept helper. Restore both from the Praetor commit
 the vendored policy names (`TestVendoredHelper_OlderOneStopsANewEvaluator`,
-`TestVendoredHelper_OlderHelpersStopANewCommon`). Beside any other kept
+`TestVendoredHelper_OlderHelpersStopANewCommon`,
+`TestVendoredHelper_VerifiedImporterBesideAnEditedHelperIsRefused`). A script that is an older
+Praetor text or an edited copy is left as it is: it runs with the helper it was written for.
+Beside any other kept
 `lefthook.yml`, the checkpoint row above applies, except that an edited copy leaves every bundle
 file as it is without failing the lifecycle, since the kept file may run its own scripts. The
 audit then names the edited file in its warning instead of a plain adopt run, which would not

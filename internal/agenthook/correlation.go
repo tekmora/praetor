@@ -39,6 +39,20 @@ const (
 	// correlationLockName is the lock file's name inside the store.
 	correlationLockName   = ".lock"
 	correlationPendingTTL = 5 * time.Minute
+	// correlationReservationGrace is how long a reservation counts as a launch in flight. The
+	// handshake from the pre-launch row to the async receipt runs under dispatchBudget, a
+	// fraction of the lock lease, so a reservation older than the lease lost its receipt or
+	// abort. Eviction takes only those first; a younger one ranks by age with the bound rows,
+	// because parallel launches reserve before any receipt and a reservation that is still
+	// bound to run must not go before a binding a killed agent leaked.
+	correlationReservationGrace = correlationLockTTL
+	// correlationDoomedPrefix and correlationDoomedSuffix name the marker a refused hook call
+	// leaves for a row whose release it could not run: doomed-<64 hex>.mark, the digest being
+	// the one in the row's own name (correlationName). The hook scripts write it with the
+	// standard library alone (praetor_hook.py and helper_guard.py), because the engine is what
+	// they could not start.
+	correlationDoomedPrefix = "doomed-"
+	correlationDoomedSuffix = ".mark"
 	// correlationPendingPrefix starts the name of a reservation: a dispatch row that has no
 	// launch receipt yet. Every other row is bound to an agent.
 	correlationPendingPrefix = "pending-"
@@ -101,11 +115,13 @@ func newCorrelationStore(ctx context.Context, root, override string) (correlatio
 }
 
 // reserve stores the pending row of one gated dispatch. At MaxCorrelationEntries it evicts
-// rows instead of refusing, reservations before bindings: a leaked binding (an agent killed
-// before SubagentStop) must not shut off every later launch until its TTL runs out, and a
-// reservation that never got its receipt or abort (the launcher failed between them) must not
-// cost an unrelated live agent its binding. An evicted agent's text is then unowned, a stated
-// skip, never a hold.
+// rows instead of refusing, doomed rows and stale reservations before the rest: a leaked
+// binding (an agent killed before SubagentStop) must not shut off every later launch until its
+// TTL runs out, a reservation that never got its receipt or abort (the launcher failed between
+// them) and a row whose release a refused hook call could not run (a doomed marker) must not
+// cost an unrelated live agent its binding, and a launch still in flight (reserved within
+// correlationReservationGrace) must not lose its row to a binding that outlived its agent. An
+// evicted agent's text is then unowned, a stated skip, never a hold.
 func (s correlationStore) reserve(ctx context.Context, client, session, toolID string, resolution config.Resolution, launchDigest string) error {
 	return s.reserveEntry(ctx, client, session, toolID, correlationEntry{Resolution: resolution, LaunchDigest: launchDigest})
 }
@@ -448,6 +464,9 @@ func removeStaleCorrelationLock(root *os.Root, name string, now time.Time) error
 type correlationFile struct {
 	name     string
 	modified time.Time
+	// doomed is set when a doomed marker names the row: its release (an abort or a return)
+	// was refused, so no launch or agent holds it any longer.
+	doomed bool
 }
 
 // correlationFileState classifies one directory entry for the sweep.
@@ -457,6 +476,7 @@ const (
 	correlationOther correlationFileState = iota // the lock, a fresh temporary file, or a foreign file: left alone
 	correlationLive
 	correlationStale
+	correlationMarker // a doomed marker: kept while its row lives
 )
 
 // cleanup removes expired rows and abandoned temporary files, and returns the live rows.
@@ -471,6 +491,7 @@ func (s correlationStore) cleanup() ([]correlationFile, error) {
 	}
 	now := time.Now().UTC()
 	live := make([]correlationFile, 0, min(len(entries), MaxCorrelationEntries+1))
+	var markers []os.FileInfo
 	for index := 0; index < len(entries) && index < correlationScanLimit; index++ {
 		entry := entries[index]
 		switch correlationFileStateOf(entry, now) {
@@ -480,10 +501,84 @@ func (s correlationStore) cleanup() ([]correlationFile, error) {
 			if err := os.Remove(filepath.Join(s.dir, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return nil, fmt.Errorf("remove stale correlation: %w", err)
 			}
+		case correlationMarker:
+			markers = append(markers, entry)
 		case correlationOther:
 		}
 	}
+	return s.applyDoomedMarkers(live, markers, now)
+}
+
+// applyDoomedMarkers flags the live rows a doomed marker names and removes every marker whose
+// row is gone (released, evicted or expired) or that outlived correlationActiveTTL, the longest
+// a row lives. The markers are the ones the sweep read, so the walk is bounded by
+// correlationScanLimit (HISS-02).
+func (s correlationStore) applyDoomedMarkers(live []correlationFile, markers []os.FileInfo, now time.Time) ([]correlationFile, error) {
+	rows := correlationRowIndex(live)
+	for _, marker := range markers {
+		digest, _ := doomedMarkerDigest(marker.Name())
+		indexes := rows[digest]
+		if len(indexes) > 0 && !marker.ModTime().Before(now.Add(-correlationActiveTTL)) {
+			for _, index := range indexes {
+				live[index].doomed = true
+			}
+			continue
+		}
+		if err := s.removeDoomedMarker(digest); err != nil {
+			return nil, err
+		}
+	}
 	return live, nil
+}
+
+// correlationRowIndex maps the digest in each live row's name to the rows that carry it.
+func correlationRowIndex(live []correlationFile) map[string][]int {
+	rows := make(map[string][]int, len(live))
+	for index, file := range live {
+		if digest, ok := correlationRowDigest(file.name); ok {
+			rows[digest] = append(rows[digest], index)
+		}
+	}
+	return rows
+}
+
+// removeDoomedMarker deletes the marker of digest; one that is already gone is no error.
+func (s correlationStore) removeDoomedMarker(digest string) error {
+	name := correlationDoomedPrefix + digest + correlationDoomedSuffix
+	if err := os.Remove(filepath.Join(s.dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove doomed marker: %w", err)
+	}
+	return nil
+}
+
+// correlationRowDigest is the 64 hex characters of a row name (<kind>-<digest>.json), and
+// whether name is one; the kind is pending, active or delivered.
+func correlationRowDigest(name string) (string, bool) {
+	for _, kind := range []string{"pending", "active", "delivered"} {
+		digest, found := strings.CutPrefix(name, kind+"-")
+		if !found {
+			continue
+		}
+		digest, found = strings.CutSuffix(digest, ".json")
+		return digest, found && validCorrelationRowDigest(digest)
+	}
+	return "", false
+}
+
+// doomedMarkerDigest is the digest a doomed marker name carries, and whether name is one.
+func doomedMarkerDigest(name string) (string, bool) {
+	digest, found := strings.CutPrefix(name, correlationDoomedPrefix)
+	if !found {
+		return "", false
+	}
+	digest, found = strings.CutSuffix(digest, correlationDoomedSuffix)
+	return digest, found && validCorrelationRowDigest(digest)
+}
+
+// validCorrelationRowDigest accepts exactly the lower-case hex of a SHA-256 digest, the form
+// correlationName writes.
+func validCorrelationRowDigest(digest string) bool {
+	return len(digest) == 2*sha256.Size && strings.ToLower(digest) == digest && validCorrelationDigest(digest)
 }
 
 // list reads at most correlationScanLimit entries of the store directory.
@@ -506,19 +601,26 @@ func (s correlationStore) list() ([]os.FileInfo, error) {
 	return entries, nil
 }
 
-// evictOldest removes rows until one more row fits under MaxCorrelationEntries: reservations
-// (rows without a launch receipt) first, then bound rows, the least recently written first
-// within each class. A bound row goes only when no reservation remains, so a reservation
-// that was never aborted cannot make an unrelated live agent's return unowned. Ties break by
-// name, so the choice does not depend on the directory order or the file system's timestamp
+// evictOldest removes rows until one more row fits under MaxCorrelationEntries, in three
+// classes, the least recently written first within each:
+//
+//  1. doomed rows, whose release a refused hook call could not run (an abort that failed, or a
+//     return whose launcher was unusable): nothing holds them, and the agent they bind is done;
+//  2. stale reservations (rows without a launch receipt, older than correlationReservationGrace);
+//  3. every other row.
+//
+// A launch still in flight ranks by age with the bound rows, so it does not go before a leaked
+// binding; a stale reservation or a doomed row goes before any live agent's binding. Ties break
+// by name, so the choice does not depend on the directory order or the file system's timestamp
 // resolution.
 func (s correlationStore) evictOldest(live []correlationFile) error {
 	excess := len(live) - MaxCorrelationEntries + 1
 	if excess <= 0 {
 		return nil
 	}
+	now := time.Now().UTC()
 	slices.SortFunc(live, func(a, b correlationFile) int {
-		if order := cmp.Compare(a.evictionClass(), b.evictionClass()); order != 0 {
+		if order := cmp.Compare(a.evictionClass(now), b.evictionClass(now)); order != 0 {
 			return order
 		}
 		if order := a.modified.Compare(b.modified); order != 0 {
@@ -527,19 +629,36 @@ func (s correlationStore) evictOldest(live []correlationFile) error {
 		return strings.Compare(a.name, b.name)
 	})
 	for index := 0; index < excess && index < len(live); index++ {
-		if err := os.Remove(filepath.Join(s.dir, live[index].name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("evict correlation: %w", err)
+		if err := s.evict(live[index]); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// evictionClass is 0 for a reservation and 1 for a bound row; lower classes go first.
-func (f correlationFile) evictionClass() int {
-	if strings.HasPrefix(f.name, correlationPendingPrefix) {
-		return 0
+// evict removes one row and, with it, the doomed marker that named it.
+func (s correlationStore) evict(file correlationFile) error {
+	if err := os.Remove(filepath.Join(s.dir, file.name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("evict correlation: %w", err)
 	}
-	return 1
+	if !file.doomed {
+		return nil
+	}
+	digest, _ := correlationRowDigest(file.name)
+	return s.removeDoomedMarker(digest)
+}
+
+// evictionClass is 0 for a doomed row, 1 for a stale reservation and 2 for every other row;
+// lower classes go first. A reservation written within correlationReservationGrace of now is
+// a launch whose receipt has not run yet, so it stays in the class of the bound rows.
+func (f correlationFile) evictionClass(now time.Time) int {
+	switch {
+	case f.doomed:
+		return 0
+	case strings.HasPrefix(f.name, correlationPendingPrefix) && f.modified.Before(now.Add(-correlationReservationGrace)):
+		return 1
+	}
+	return 2
 }
 
 // correlationFileStateOf classifies entry. A temporary file older than the lock lease was
@@ -550,6 +669,11 @@ func correlationFileStateOf(entry os.FileInfo, now time.Time) correlationFileSta
 	case strings.HasPrefix(name, util.AtomicTempPrefix):
 		if entry.ModTime().Before(now.Add(-correlationLockTTL)) {
 			return correlationStale
+		}
+		return correlationOther
+	case filepath.Ext(name) == correlationDoomedSuffix:
+		if _, ok := doomedMarkerDigest(name); ok {
+			return correlationMarker
 		}
 		return correlationOther
 	case filepath.Ext(name) != ".json":

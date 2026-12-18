@@ -189,6 +189,41 @@ func TestClaudeDispatchSurvivesAFullStoreOfLeakedBindings(t *testing.T) {
 		"[BLOCKED BY HISS] subagent text register")
 }
 
+// TestClaudeParallelLaunchesAtCapacityKeepTheirReceipts: parallel Agent calls run both pre-launch
+// rows before either receipt. In a store full of leaked bindings, the second reservation must
+// not evict the first, which is a launch in flight: the oldest leaked binding goes instead, and
+// both receipts bind their agents.
+func TestClaudeParallelLaunchesAtCapacityKeepTheirReceipts(t *testing.T) {
+	root, state := repository(t, true), t.TempDir()
+	store, err := newCorrelationStore(t.Context(), root, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fillBoundRows(t, store, MaxCorrelationEntries)
+	input := map[string]any{"prompt": validBrief, "run_in_background": true}
+	receipt := func(agent string) map[string]any { return map[string]any{"status": "async_launched", "agentId": agent} }
+	pre := map[string][]byte{
+		"pre A": nativePayload(t, "PreToolUse", "session-new", "Agent", "tool-a", input, nil),
+		"pre B": nativePayload(t, "PreToolUse", "session-new", "Agent", "tool-b", input, nil),
+	}
+	post := map[string][]byte{
+		"receipt A": nativePayload(t, "PostToolUse", "session-new", "Agent", "tool-a", map[string]any{"prompt": validBrief}, receipt("agent-a")),
+		"receipt B": nativePayload(t, "PostToolUse", "session-new", "Agent", "tool-b", map[string]any{"prompt": validBrief}, receipt("agent-b")),
+	}
+	for _, label := range []string{"pre A", "pre B"} {
+		if response := runAgentHook(t, root, state, "claude", EventPreDispatch, pre[label]); response.ExitCode != 0 {
+			t.Fatalf("%s: %+v", label, response)
+		}
+	}
+	for _, label := range []string{"receipt A", "receipt B"} {
+		if response := runAgentHook(t, root, state, "claude", EventDispatchReceipt, post[label]); response.ExitCode != 0 {
+			t.Errorf("%s: exit %d stderr %q", label, response.ExitCode, response.Stderr)
+		}
+	}
+	requireRow(t, correlationPath(t, state, "active", "bound-000"), false, "the oldest leaked binding")
+	requireRow(t, correlationPath(t, state, "active", "bound-002"), true, "a younger leaked binding")
+}
+
 // requireStoreRows counts the correlation rows (JSON files) in the store directory.
 func requireStoreRows(t *testing.T, dir string, want int) {
 	t.Helper()

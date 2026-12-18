@@ -109,11 +109,28 @@ stored. A tool event the hook guard refuses (a missing or unusable helper; see
 so the record would miss it. The guard then leaves an empty marker,
 `<sha256(session_id)[:16]>.incomplete`, beside the record, written with the standard library alone
 (`test_helper_guard_marks_only_a_refused_tool_event_of_a_session`,
-`test_helper_guard_spells_the_marker_as_the_evaluator_reads_it`). While the marker stands, the
-stop reads no owned set from that session: it judges every recent linked worktree, as it does
-without a record, and names `worktree ownership unknown: judged by recent activity` on each
-finding. A stop that finds nothing due clears the marker; a due stop keeps it
-(`test_a_refused_tool_event_keeps_the_next_stop_conservative`). When the session environment variable is absent or no readable session
+`test_helper_guard_spells_the_marker_as_the_evaluator_reads_it`). The marker is written in two
+refusals, and in no other call:
+
+- the guard runs, refuses a missing or unusable helper and writes the marker (the cases above);
+- `helper_guard.py` is itself missing or broken: the adapter `.config/agent/hooks/checkpoint.py`
+  refuses the event and leaves the same marker with the standard library alone, read from the
+  payload it still holds on stdin (`test_a_missing_guard_still_leaves_the_marker_of_a_refused_tool_event`,
+  `test_the_adapter_leaves_the_marker_the_guard_leaves`);
+- no marker: a call with no session id (nothing names a record), a session id that has no UTF-8
+  form, an event that is no recording event, and a checkout where no Git directory can be found
+  or written; a marker that could not be written is said on stderr.
+
+While the marker stands, the stop reads no owned set from that session: it judges every recent
+linked worktree, as it does without a record, and names `worktree ownership unknown: judged by
+recent activity` on each finding. The marker is dropped only by a stop that returned not due after
+judging every worktree and finding none unfinished: a stop that is due (for a worktree, or for a
+public change of the current checkout), one that failed, and one whose final stability check
+rejected the observation keep it. The stop reads the marker's modification time first; the guard
+touches the marker on every refusal, and the stop claims it by an atomic rename before it clears
+it, so a refusal that arrived while the stop was judging keeps the marker
+(`test_the_marker_is_dropped_only_by_a_stop_that_returns_not_due`,
+`test_a_refused_tool_event_keeps_the_next_stop_conservative`). When the session environment variable is absent or no readable session
 record exists (such as during manual stop runs or for clients without a session
 id), the evaluator falls back to judging linked worktrees with Git admin-file
 activity in the last 24 hours, and reports `worktree ownership unknown: judged by

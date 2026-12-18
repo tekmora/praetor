@@ -201,6 +201,57 @@ func assertOlderHelperStopsCommon(t *testing.T, kept string) {
 	}
 }
 
+// Negative: a verified importer beside a kept helper that is not the verified text is refused as a
+// missing one is: nothing the refusal names is installed, the kept helper stays, and the error
+// names the importer as the verified text, the kept helper and the remedy. Boundary: a verified
+// importer beside a missing helper, or beside the verified helper, is fine; an older or edited
+// importer beside an edited helper is skipped, as before.
+func TestVendoredHelper_VerifiedImporterBesideAnEditedHelperIsRefused(t *testing.T) {
+	for _, link := range checkpointImports {
+		t.Run(filepath.Base(link.importer)+" beside "+filepath.Base(link.helper), func(t *testing.T) {
+			assertVerifiedImporterRefused(t, link.importer, link.helper)
+		})
+	}
+	for name, kept := range map[string]map[string]string{
+		"verified importer, missing helper": {checkpointCommon: checkpointFixtureTexts[checkpointCommon]},
+		"older importers, edited helpers": {
+			checkpointScript:      checkpointFixtureTexts[checkpointScript] + olderBundleText,
+			checkpointCommon:      checkpointFixtureTexts[checkpointCommon] + olderBundleText,
+			checkpointSessionFile: checkpointFixtureTexts[checkpointSessionFile] + olderBundleText,
+			checkpointLaunch:      checkpointFixtureTexts[checkpointLaunch] + olderBundleText,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			session := checkpointSession(t, checkpointSourceFixture(t, true))
+			placeBundleFiles(t, session, kept)
+			if err := vendoredHelperFits(t.Context(), session, mustReadCheckpointSources(t, session)); err != nil {
+				t.Fatalf("refused: %v", err)
+			}
+		})
+	}
+}
+
+// assertVerifiedImporterRefused places the verified importer beside an edited copy of its helper
+// and checks the refusal, and that the edited helper stays as it was.
+func assertVerifiedImporterRefused(t *testing.T, importer, helper string) {
+	t.Helper()
+	session := checkpointSession(t, checkpointSourceFixture(t, true))
+	edited := checkpointFixtureTexts[helper] + olderBundleText
+	placeBundleFiles(t, session, map[string]string{importer: checkpointFixtureTexts[importer], helper: edited})
+	ready, err := reconcileCheckpointBundle(t.Context(), session, true)
+	if err == nil || ready {
+		t.Fatalf("ready=%v err=%v, want a refusal", ready, err)
+	}
+	for _, want := range []string{importer + " is the verified text", "the kept " + helper, "restore both"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q lacks %q", err, want)
+		}
+	}
+	if got := mustRead(t, filepath.Join(session.repoPath, filepath.FromSlash(helper))); got != edited {
+		t.Errorf("the kept %s was replaced", helper)
+	}
+}
+
 // Boundary: both older helpers refuse together, each named once, and a complete older set of
 // helpers with its importers stays as it is.
 func TestVendoredHelper_EveryOlderHelperIsNamed(t *testing.T) {

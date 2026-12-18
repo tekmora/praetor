@@ -65,7 +65,7 @@ var priorCheckpointDigests = map[string]map[string]string{
 		"d3b85026905c9006b1ddd063550d673db0fd0e46639a499943f8934b79b89192": "checkpoint evaluator passes ruff PLR rules",
 		"80a0a2da3dc2222e12b5c70ab7bc442fae586f1d06d5bdcb0516df3c20a144ca": "stop checkpoint counts session-owned worktrees and ignores gate scratch",
 		"4d59e27c706b22d727038f98761485607de76e096822027b37506ccd9fe6074e": "checkpoint remote and base names judged by git check-ref-format",
-		"3344fff1b2ee18e5526cfc460f671e597d564bb9c34ddc7de5ee1a5dd0c93a87": "a refused tool event leaves the session record marked incomplete and the stop judges every recent worktree",
+		"ecdabff8cc193d68b79a4bd641c328e532751da1b2e5fabf586ce594674298f6": "a refused tool event leaves the session record marked incomplete, the stop judges every recent worktree and drops the marker only when it returns not due",
 	},
 	checkpointCommon: {
 		"d52e3bd6ef25b5dd8753cbf163ecf8053bbaa30a8559165b8531baf791485054": "shared hook process launcher and session helpers",
@@ -187,13 +187,16 @@ var checkpointImports = []struct{ importer, helper string }{
 	{checkpointScript, checkpointCommon},
 }
 
-// vendoredHelperFits refuses to install a missing importer beside a kept helper that is not the
-// text it runs with (checkpointImports): common.py beside an older launch.py or
-// checkpoint_session.py, checkpoint.py beside an older common.py. The importer calls functions of
-// its helper, so it would fail at its first run, and another adoption would keep the older helper
-// again: the owner brings both from one Praetor commit. Each refusal names the missing importer
-// and the kept helper; nothing is installed. An older importer beside a new helper runs, since
-// the helper keeps what it already offered.
+// vendoredHelperFits refuses a vendored bundle whose importer would run beside a kept helper that
+// is not the text it runs with (checkpointImports): common.py beside an older launch.py or
+// checkpoint_session.py, checkpoint.py beside an older common.py. It checks the helper when the
+// importer is missing (about to be installed) and when it is the verified text (an importer that
+// is present and verified runs with the helper it loads): the importer calls functions of its
+// helper, so it would fail at its first run, and another adoption would keep the helper again, so
+// the owner brings both from one Praetor commit. An importer that is an older Praetor text or an
+// edited copy is skipped: it ran with the helper it was written for, and the helper keeps what it
+// already offered. Each refusal names the importer and its state (missing, or the verified text)
+// and the kept helper; nothing is installed.
 func vendoredHelperFits(ctx context.Context, s *adoptSession, sources []checkpointSource) error {
 	var refusal error
 	for _, link := range checkpointImports {
@@ -201,7 +204,7 @@ func vendoredHelperFits(ctx context.Context, s *adoptSession, sources []checkpoi
 		if err != nil {
 			return err
 		}
-		if importer != bundleFileMissing {
+		if importer == bundleFileOther {
 			continue
 		}
 		helper, err := bundleFileStateOf(ctx, s, sources, link.helper)
@@ -209,11 +212,20 @@ func vendoredHelperFits(ctx context.Context, s *adoptSession, sources []checkpoi
 			return err
 		}
 		if helper == bundleFileOther {
-			refusal = errors.Join(refusal, fmt.Errorf("%s is missing, and the kept %s is not the text it runs with: "+
-				"restore both from the Praetor commit the vendored policy names, then adopt again", link.importer, link.helper))
+			refusal = errors.Join(refusal, fmt.Errorf("%s %s, and the kept %s is not the text it runs with: "+
+				"restore both from the Praetor commit the vendored policy names, then adopt again",
+				link.importer, importerStateText(importer), link.helper))
 		}
 	}
 	return refusal
+}
+
+// importerStateText says in a refusal how the importer stands: absent, or present as its verified text.
+func importerStateText(state bundleFileState) string {
+	if state == bundleFileMissing {
+		return "is missing"
+	}
+	return "is the verified text"
 }
 
 // bundleFileState says how a bundle file of the repository compares with its verified source.
