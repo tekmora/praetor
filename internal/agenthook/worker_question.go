@@ -22,9 +22,12 @@ const (
 )
 
 // sessionRole holds the session role and cleaned ask-channel hint read once per hook invocation;
-// hintNote says why a set hint was not used, so the fallback channel is never silent.
+// hintNote says why a set hint was not used, so the fallback channel is never silent. outside
+// marks a session whose repository root differs from the checkout named by ControllerCheckoutEnv:
+// its question tool is refused, so the stop check must not steer toward it.
 type sessionRole struct {
 	worker   bool
+	outside  bool
 	askHint  string
 	hintNote string
 }
@@ -34,8 +37,16 @@ func readSessionRole(getenv func(string) string) sessionRole {
 	if getenv == nil || getenv(SessionRoleEnv) != workerSessionRole {
 		return sessionRole{}
 	}
+	role := readAskChannel(getenv)
+	role.worker = true
+	return role
+}
+
+// readAskChannel reads SessionAskHintEnv once from getenv, whatever the session role, and
+// answers the cleaned hint or the note saying why a set hint was not used.
+func readAskChannel(getenv func(string) string) sessionRole {
+	var role sessionRole
 	raw := getenv(SessionAskHintEnv)
-	role := sessionRole{worker: true}
 	switch {
 	case len(raw) > maxAskHintScanBytes:
 		role.hintNote = SessionAskHintEnv + " over " + strconv.Itoa(maxAskHintScanBytes) + " bytes, not read"
@@ -57,6 +68,19 @@ func (r sessionRole) askChannel() string {
 		return "through " + defaultAskChannel + " (" + r.hintNote + ")"
 	}
 	return "through " + defaultAskChannel
+}
+
+// lineChannel formats the destination phrase for a question refused outside the controller
+// checkout: the hint when one is set, else the generic ASK or DECISION line, with the note of
+// a hint that was set but not used.
+func (r sessionRole) lineChannel() string {
+	if r.askHint != "" {
+		return "through " + r.askHint
+	}
+	if r.hintNote != "" {
+		return genericQuestionChannel + " (" + r.hintNote + ")"
+	}
+	return genericQuestionChannel
 }
 
 // isDroppedHintRune reports whether a decoded rune is an invalid UTF-8 byte, a tab, or a rune

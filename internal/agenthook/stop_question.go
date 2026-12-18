@@ -76,11 +76,18 @@ func evaluateStopQuestionForRole(row Registration, canonical Canonical, role ses
 	return Verdict{Outcome: Deny, Reason: stopQuestionRefusal(tool, role)}
 }
 
-// stopQuestionRefusal renders the closing-question refusal for a worker or controller session.
+// stopQuestionRefusal renders the closing-question refusal for a worker, a session outside the
+// controller checkout, or a controller session. The first two name the ask channel, never the
+// question tool, which the pre-tool row refuses them.
 func stopQuestionRefusal(tool string, role sessionRole) string {
 	if role.worker {
 		return "[BLOCKED BY HISS] worker session (" + SessionRoleEnv + "=" + workerSessionRole +
 			"): final message asks operator in prose; send questions " + role.askChannel() +
+			", or restate without question mark"
+	}
+	if role.outside {
+		return "[BLOCKED BY HISS] checkout differs from " + ControllerCheckoutEnv +
+			": final message asks operator in prose; send questions " + role.lineChannel() +
 			", or restate without question mark"
 	}
 	return "[BLOCKED BY HISS] The final message asks the operator in prose. " +

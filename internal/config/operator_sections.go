@@ -91,7 +91,21 @@ type HookSettings struct {
 	Admission     AdmissionSettings     `json:"admission,omitzero"`
 	Merge         MergeSettings         `json:"merge,omitzero"`
 	Worktrees     WorktreeSettings      `json:"worktrees,omitzero"`
+	// ControllerCheckout is the one checkout whose sessions may use a client's structured
+	// question tool. It is host data (workstation layer only). The engine renders it into the
+	// user-level settings of each client that documents environment settings, as
+	// ControllerCheckoutEnv; the pre-tool hook refuses the tool elsewhere. Empty declares none.
+	ControllerCheckout string `json:"controller_checkout,omitzero"`
 }
+
+// ControllerCheckoutEnv names the environment variable that carries hooks.controller_checkout
+// into a client session. The pre-tool hook reads it; the client projection writes it.
+const ControllerCheckoutEnv = "PRAETOR_CONTROLLER_CHECKOUT"
+
+// FleetTopologyFile is the operator-supplied description of the fleet this engine governs,
+// relative to a repository root. It is the fleet marker: a checkout that holds it belongs to
+// an operational fork, so a missing ControllerCheckoutEnv there is worth a stated notice.
+const FleetTopologyFile = ".config/fleet-topology.yaml"
 
 // MergeSettings names the operator's merge helper. Empty leaves direct merges allowed.
 type MergeSettings struct {

@@ -16,6 +16,15 @@ Idempotent merges return the original bytes. JSON inputs must be strict JSON;
 JSONC comments, YAML aliases, duplicate keys and multiple documents are rejected
 explicitly. Do not silently convert an existing JSONC configuration to JSON.
 
+`PlanControllerEnv` is the one projection that writes an environment value: it merges
+`PRAETOR_CONTROLLER_CHECKOUT` into the `env` member of a client's user-level settings, for the
+clients whose documentation shows a user-level environment setting that reaches their hook
+processes (`ControllerEnvSupports`, today Claude Code only). Other members and variables keep
+their bytes, an equal value returns the original bytes, JSONC and duplicate keys are refused,
+and a client without such a setting returns `ErrEnvUnsupported` with its finding. The registry
+itself still holds no environment values. See the
+[controller checkout guide](../../docs/guides/controller-checkout.md).
+
 `PlanAGYPermissions` is the separate native-settings projection for AGY 1.2.7.
 It appends exact operator-declared `permissions.allow` rules, preserves unknown
 root and permission keys plus existing allow/ask/deny entries, and returns a

@@ -87,10 +87,11 @@ func evaluate(ctx context.Context, dialect Dialect, row Registration, in Invocat
 // repository applies, since the refusal concerns the session role, not the repository.
 func judge(ctx context.Context, row Registration, canonical Canonical, in Invocation) Verdict {
 	if questionToolCall(row, canonical) {
-		// The question-tool rows exist only to refuse worker sessions; every other role keeps the
-		// tool as it was before the rows existed, so no environment or repository check runs for
-		// it (a controller session with LEFTHOOK=0 lost its question tool to Environment).
-		return evaluateWorkerQuestion(row, canonical, readSessionRole(in.Getenv))
+		// The question-tool rows exist only to refuse worker sessions and sessions outside the
+		// controller checkout (ControllerCheckoutEnv); every other call keeps the tool as it was
+		// before the rows existed, so no environment check runs for it (a controller session
+		// with LEFTHOOK=0 lost its question tool to Environment).
+		return evaluateQuestionTool(ctx, row, canonical, in)
 	}
 	root, verdict, ok := resolveGovernedRoot(ctx, row, canonical, in)
 	if !ok {
@@ -188,6 +189,9 @@ func dispatch(ctx context.Context, row Registration, canonical Canonical, root s
 		return evaluateAgentTraffic(ctx, row, canonical, root, in)
 	}
 	role := readSessionRole(in.Getenv)
+	if row.Event == EventStop {
+		role = confineSessionRole(ctx, role, root, in.Getenv)
+	}
 	if !checkpointWired(row.Client) {
 		if row.Event == EventStop {
 			return mergeStopChecks(evaluateStopQuestionForRole(row, canonical, role), evaluateStopReviewThreads(ctx, root))

@@ -13,6 +13,9 @@ repository policy from the client-specific adapters the other pages configure.
   `AGENTS.md` that keep the compiled files a stable prompt prefix, and `--verify-stable`.
 - [Agent hooks](../agent-hooks.md): the single `praetorctl hook <client> <event>` entrypoint
   and the native hook coverage of each client.
+- [Controller checkout](../controller-checkout.md): `hooks.controller_checkout` confines a client's
+  structured question tool to one checkout, and `praetorctl clients controller-env` renders the
+  variable the hook reads into each client that documents an environment setting.
 - [Issue claims](../issue-claims.md): `praetorctl issue claim`, `status` and `release` report
   which session works an issue and at which stage; the dispatch gate refuses an issue another
   live session holds.

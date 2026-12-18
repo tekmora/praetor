@@ -1728,6 +1728,18 @@ also apply outside a governed repository: `judge` runs them before the governed-
 `internal/agenthook/worker_question_test.go`. Order:
 `engine-worker-tab-question-refuse-20261125`.
 
+## Question tool outside the controller checkout
+
+When `PRAETOR_CONTROLLER_CHECKOUT` is set, the same `pre-tool` row refuses the client's structured
+question tool in every repository root other than that checkout, for any session role, and names the
+channel from `PRAETOR_SESSION_ASK_HINT` or, without one, an ASK or DECISION line to the controller
+(`evaluateControllerCheckout`, `internal/agenthook/controller_checkout.go`). An unset variable changes
+nothing; in a checkout that holds the fleet marker the allow names the missing variable. At `stop`, a
+closing prose question outside the controller checkout names the same channel instead of the question
+tool (`confineSessionRole`); the controller root and an unset variable keep the current steering. The setting
+that declares the checkout, the projection into each client's user-level settings, and the clients
+that cannot carry the variable are in [Controller checkout and the question tool](controller-checkout.md).
+
 ## Platform notes
 
 The command is one Go binary and needs `git` on `PATH`; nothing else. It does not need a
