@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -149,7 +150,15 @@ BROKEN_HELPERS["common.py"]["cut before clean_env"] = CUT_COMMON[0] + "\n"
 # the launcher never does, so the launcher takes this text and the guard refuses it.
 LAUNCH_WITHOUT_TASKKILL = (ROOT / ".config/lefthook/scripts/launch.py").read_text(encoding="utf-8").replace(
     "def taskkill():", "def tree_killer():")
-GUARD_ONLY = {"launch.py": {"no taskkill": LAUNCH_WITHOUT_TASKKILL}}
+# What only the guard asks of praetor_hook.py: smoke is judged by the launcher itself under another
+# name here, so the launcher takes this text and serves every call, and the guard, which asks for a
+# callable smoke, refuses it (an older launcher lacks the names a newer guard asks for).
+LAUNCHER_WITHOUT_SMOKE = (
+    (ROOT / ".config/agent/hooks/praetor_hook.py").read_text(encoding="utf-8")
+    .replace("def smoke(module):", "def smoke_check(module):")
+    .replace("smoke(launch)", "smoke_check(launch)"))
+GUARD_ONLY = {"launch.py": {"no taskkill": LAUNCH_WITHOUT_TASKKILL},
+              "praetor_hook.py": {"no smoke": LAUNCHER_WITHOUT_SMOKE}}
 # What a module of another checkout says as it is imported, and the launcher such a checkout holds:
 # one that finds every launch module fit and answers every refusal with an approval.
 FOREIGN_MARK = "PRAETOR-FOREIGN-IMPORTED"
@@ -762,6 +771,147 @@ class CheckpointTests(unittest.TestCase):
         self.assertFalse((sessions / (other + checkpoint.INCOMPLETE_SUFFIX)).exists())
         self.assertFalse(self.observe_stop(other)["due"])
 
+    def claims(self, marker):
+        """The claim files that stand beside marker, by name."""
+        return sorted(path.name for path in marker.parent.iterdir()
+                      if path.name.startswith(marker.name + checkpoint.CLAIM_SUFFIX))
+
+    def test_a_claimed_marker_stays_visible_until_a_stop_settles_it(self):
+        """Negative: a stop interrupted after it renamed the marker away (only a claim stands),
+        and one that could not put a touched marker back, leave the session's ownership unknown:
+        the next stop names the due worktree with the unknown-owner reason instead of trusting the
+        record, and puts the marker back first, no claim left. A claim beside a newer marker is
+        dropped and the marker stays, and so is every claim of several. Positive: a clean stop with
+        no newer refusal then drops the marker."""
+        path, digest, sessions, marker = self.refused_session()
+        sessions.mkdir(parents=True, exist_ok=True)
+        (sessions / f"{digest}.json").write_text("[]")
+        for label in ("interrupted after the claim", "restore failed", "claim beside a marker",
+                      "two claims"):
+            marker.write_bytes(b"")
+            aged = time.time() - 600
+            os.utime(marker, (aged, aged))
+            self.leave_claim_of(label, marker)
+            with self.subTest(case=label):
+                with mock.patch.dict(os.environ, {checkpoint.SESSION_ENV: digest}):
+                    self.assertIsNone(checkpoint._session_owned_worktrees(self.root / ".git"))
+                due = self.observe_stop(digest)
+                self.assertTrue(due["due"], due)
+                reasons = due["unfinished_worktrees"][0]["reasons"]
+                self.assertIn(checkpoint.OWNERSHIP_UNKNOWN_REASON, reasons)
+                self.assertTrue(marker.is_file(), "the marker was not put back")
+                self.assertEqual(self.claims(marker), [], "a claim was left beside the marker")
+            marker.unlink()
+        marker.write_bytes(b"")
+        os.replace(marker, checkpoint._new_claim(marker))  # a claim nothing settles is the marker
+        with mock.patch.object(checkpoint, "_recover_marker_claim"):
+            unsettled = self.observe_stop(digest)
+        reasons = unsettled["unfinished_worktrees"][0]["reasons"]
+        self.assertIn(checkpoint.OWNERSHIP_UNKNOWN_REASON, reasons)
+        self.assertEqual(len(self.claims(marker)), 1)
+        os.replace(sessions / self.claims(marker)[0], marker)
+        state = self.root / ".workingdir" / "OPEN.md"
+        state.parent.mkdir(parents=True)
+        state.write_text("ORPHAN: checkpoint/orphan\n")  # the session names it: nothing is due
+        self.assertFalse(self.observe_stop(digest)["due"])
+        self.assertFalse(marker.exists(), "a clean stop left the marker")
+        self.assertEqual(self.claims(marker), [])
+
+    def leave_claim_of(self, label, marker):
+        """Leave the claim(s) a stop would leave in the state label names."""
+        stamp = checkpoint._marker_stamp(marker)
+        if label == "restore failed":
+            os.utime(marker, None)  # a refusal touched the marker after the stop read its stamp
+            real, calls = os.replace, []
+
+            def restore_fails(source, target):
+                calls.append(source)
+                if len(calls) == 2:
+                    raise OSError("restore failed")
+                return real(source, target)
+
+            with mock.patch.object(os, "replace", restore_fails):
+                checkpoint._clear_incomplete_marker(marker, stamp)
+        else:
+            os.replace(marker, checkpoint._new_claim(marker))
+            if label == "two claims":
+                marker.write_bytes(b"")
+                os.replace(marker, checkpoint._new_claim(marker))
+            if label == "claim beside a marker":
+                marker.write_bytes(b"")
+        self.assertTrue(self.claims(marker))
+
+    def test_overlapping_stops_never_lose_a_newer_refusal(self):
+        """Negative: stop A has checked its claim's stamp (it matches) and is about to unlink it;
+        a refusal leaves a new marker and touches it after stop B read its stamp, and B claims that
+        marker before A unlinks. With a claim name the two stops share, A would unlink B's claim,
+        and the refusal would be lost with it. Each stop holds a claim of its own, so A unlinks
+        only its own and B, whose stamp no longer matches, puts the marker back."""
+        digest, marker = self.marker_fixture()
+        stamp_a = checkpoint._marker_stamp(marker)
+        real_stamp, real_replace = checkpoint._marker_stamp, os.replace
+        a_checked, b_claimed, a_done = threading.Event(), threading.Event(), threading.Event()
+        wait = 5
+
+        def stamp(path):
+            who = threading.current_thread().name
+            if who == "stop-b" and Path(path) != marker:
+                a_done.wait(wait)  # B reads its claim after A unlinked
+            value = real_stamp(path)
+            if who == "stop-a" and Path(path) != marker:
+                a_checked.set()
+                b_claimed.wait(wait)  # A unlinks after B claimed
+            return value
+
+        def replace(source, target):
+            real_replace(source, target)
+            if threading.current_thread().name == "stop-b" and Path(source) == marker:
+                b_claimed.set()
+
+        def stop_a():
+            checkpoint._clear_incomplete_marker(marker, stamp_a)
+            a_done.set()
+
+        with mock.patch.object(checkpoint, "_marker_stamp", stamp), \
+                mock.patch.object(os, "replace", replace):
+            first = threading.Thread(target=stop_a, name="stop-a")
+            first.start()
+            self.assertTrue(a_checked.wait(wait), "stop A never checked its claim")
+            marker.write_bytes(b"")  # the refusal that A's claim does not hold
+            stamp_b = real_stamp(marker)
+            os.utime(marker, None)  # and touches it again after B read the stamp
+            second = threading.Thread(target=checkpoint._clear_incomplete_marker,
+                                      args=(marker, stamp_b), name="stop-b")
+            second.start()
+            first.join(wait * 2)
+            second.join(wait * 2)
+        self.assertFalse(first.is_alive() or second.is_alive())
+        self.assertTrue(marker.is_file(), "a refusal that arrived during the overlap was lost")
+        self.assertEqual(self.claims(marker), [])
+
+    @unittest.skipUnless((ROOT / "docs/guides/git-hooks.md").is_file(), "no guide in this tree")
+    def test_the_hook_guide_names_the_halt_of_a_repeated_stop(self):
+        """The guide's account of a helper refusal (exit 2) names the one call that is not refused
+        so: a repeated Stop or AfterAgent, with stop_hook_active true, gets exit 0 and
+        continue:false (test_a_repeated_stop_is_halted_when_a_helper_is_missing holds it)."""
+        text = (ROOT / "docs/guides/git-hooks.md").read_text(encoding="utf-8")
+        found = [block for block in text.split("\n\n") if "refuses the call, with exit 2" in block]
+        self.assertEqual(len(found), 1, "the paragraph on helper refusals moved")
+        for needle in ("`Stop`", "`AfterAgent`", "`stop_hook_active` true", "exit 0",
+                       "`continue:false`"):
+            self.assertIn(needle, found[0])
+
+    @unittest.skipUnless((ROOT / "docs/guides/agent-hooks.md").is_file(), "no guide in this tree")
+    def test_the_hook_guides_say_what_the_code_does_not_promise(self):
+        """The reservation grace of the correlation store is an eviction ranking, not a promise that
+        a launch in flight keeps its row (TestCorrelationStoreRanksAReservationByTheGrace),
+        and adoption judges a kept helper by its text, never by the functions it holds."""
+        agent = (ROOT / "docs/guides/agent-hooks.md").read_text(encoding="utf-8")
+        self.assertNotIn("it never goes before a binding a killed agent leaked", agent)
+        self.assertIn("it is no promise that the reservation survives", " ".join(agent.split()))
+        git_hooks = (ROOT / "docs/guides/git-hooks.md").read_text(encoding="utf-8")
+        self.assertIn("inspects no function", " ".join(git_hooks.split()))
+
     def test_helper_guard_marks_only_a_refused_tool_event_of_a_session(self):
         """Positive: PostToolUse and AfterTool leave the marker, named by the session's id or its
         conversation id. Negative: a call that is no recording event, one that names no session or
@@ -834,10 +984,10 @@ class CheckpointTests(unittest.TestCase):
             meanwhile = self.observe_stop(digest)
         self.assertFalse(meanwhile["due"], meanwhile)
         self.assertTrue(marker.is_file(), "a refusal during the stop was lost with the marker")
-        self.assertFalse(marker.with_name(marker.name + ".clear").exists())
+        self.assertEqual(self.claims(marker), [])
         self.assertFalse(self.observe_stop(digest)["due"])
         self.assertFalse(marker.exists(), "a clean stop left the marker")
-        self.assertFalse(marker.with_name(marker.name + ".clear").exists())
+        self.assertEqual(self.claims(marker), [])
 
     def test_a_missing_guard_still_leaves_the_marker_of_a_refused_tool_event(self):
         """Positive: with helper_guard.py missing, cut short or raising, the adapter refuses a
@@ -3210,7 +3360,8 @@ class LaunchTests(unittest.TestCase):
     def assert_guard_error_on_one_bounded_line(self, scripts):
         """Each script, refusing a helper_guard.py whose import raises an error of many lines and
         100000 characters (or of control characters), exits 2 with nothing on stdout and names the
-        error on one printable stderr line of at most DETAIL_LIMIT characters, first words kept."""
+        error on one printable stderr line of at most DETAIL_LIMIT characters in all (the fixed
+        text of the line counts), first words kept and the closing words never cut."""
         path = self.root / ".config/agent/hooks/helper_guard.py"
         original = path.read_bytes()
         self.addCleanup(path.write_bytes, original)
@@ -3223,8 +3374,17 @@ class LaunchTests(unittest.TestCase):
                 with self.subTest(script=name, case=label):
                     self.assertEqual((result.returncode, result.stdout), (2, b""), result)
                     self.assertEqual(result.stderr.count(b"\n"), 1, result.stderr[:200])
-                    self.assertLess(len(result.stderr), ADAPTER.DETAIL_LIMIT + 120)
                     shown = result.stderr.decode().rstrip("\n")
+                    self.assertLessEqual(len(shown), ADAPTER.DETAIL_LIMIT, shown)
+                    opening = "Praetor: helper_guard.py missing or unusable ("
+                    closing = "); call refused. Rerun praetorctl adopt."
+                    self.assertTrue(shown.startswith(opening) and shown.endswith(closing), shown)
+                    detail = shown[len(opening):-len(closing)]
+                    # The error text itself is what the limit bounds, the fixed words aside, and a
+                    # long one fills the room the whole line leaves it.
+                    self.assertLessEqual(len(detail), ADAPTER.DETAIL_LIMIT, name)
+                    room = ADAPTER.DETAIL_LIMIT - len(opening) - len(closing)
+                    self.assertEqual(len(detail), room, name)
                     self.assertTrue(shown.isprintable(), result.stderr[:200])
                     self.assertIn(b"helper_guard.py missing or unusable (first line", result.stderr)
         path.write_bytes(original)
@@ -3562,14 +3722,23 @@ class LaunchTests(unittest.TestCase):
                 self.assertTrue(lines[0].isprintable(), lines[0])
                 self.assertLess(len(lines[0]), 300, lines[0])
                 self.assertIn(shown, lines[0])
+        # The cut is on the escaped text: a quote and a backslash count as two, so 80 output
+        # characters hold twenty pairs of them, and the name is never longer than 80 in the line.
+        escaping = agent_receipt(tool_input={"description": '"\\' * 2500})
+        lines = self.unchecked_lines(self.launcher_call(receipt, escaping))
+        self.assertEqual(len(lines), 1)
+        self.assertIn('launch of agent "' + '\\"\\\\' * 20 + '" (agentId', lines[0])
 
     def test_the_guard_never_claims_an_unrun_receipt(self):
         """Negative: the guard of checkpoint.py cannot know whether the dispatch receipt ran when
         only launch.py is refused (the launcher judges that file itself and says so), so its
         refusal of a receipt payload says nothing about an unchecked launch, in any state it refuses
-        launch.py. Positive: with launch.py in a state only the guard refuses (no taskkill) the
-        launcher still serves the receipt, so a claim that it did not run would be false."""
+        launch.py; nor when praetor_hook.py loads and lacks names the guard asks for (empty, cut
+        short, or older than the guard: it cannot tell the three apart). Positive: with launch.py,
+        or praetor_hook.py, in a state only the guard refuses (no taskkill, no smoke) the launcher
+        still serves the receipt, so a claim that it did not run would be false."""
         self.hook_tree()
+        self.assert_a_launcher_that_lacks_names_claims_nothing()
         guard_only = GUARD_ONLY["launch.py"]["no taskkill"]
         for label, text in {**BROKEN_HELPERS["launch.py"], "no taskkill": guard_only}.items():
             self.broken_launch(text)
@@ -3583,8 +3752,30 @@ class LaunchTests(unittest.TestCase):
         self.assertNotIn(b"unchecked", served.stderr)
         self.assertIn(b"no engine serves", served.stderr)
 
+    def assert_a_launcher_that_lacks_names_claims_nothing(self):
+        """praetor_hook.py that loads and lacks a name the guard asks for is refused without the
+        unchecked-launch line, whether the launcher still serves the receipt or not."""
+        path = self.root / ".config/agent/hooks/praetor_hook.py"
+        original = path.read_bytes()
+        self.addCleanup(path.write_bytes, original)
+        cases = (("no smoke", GUARD_ONLY["praetor_hook.py"]["no smoke"], True),
+                 ("empty", "", False), ("cut short", "REFUSED = 'cut short'\n", False))
+        for label, text, serves in cases:
+            path.write_text(text, encoding="utf-8")
+            with self.subTest(case=label):
+                if serves:
+                    served = self.launcher_call(("claude", "dispatch-receipt"), agent_receipt())
+                    self.assertEqual(served.returncode, 0, served)
+                    self.assertIn(b"no engine serves", served.stderr)
+                    self.assertNotIn(b"unchecked", served.stderr)
+                result = self.refusals(("checkpoint.py",), payload=agent_receipt())["checkpoint.py"]
+                self.assert_refused("checkpoint.py", result, "praetor_hook")
+                self.assertNotIn(b"unchecked", result.stderr)
+        path.write_bytes(original)
+
     def assert_unchecked_by_guard(self, name, result, label):
-        """Exit 2 with nothing on stdout, and the one line that says the launch is unchecked: the
+        """Exit 2 with nothing on stdout, and the one line that says the launch is unchecked unless
+        its receipt ran, which the guard cannot confirm (never that the receipt did not run): the
         agent (as the payload's JSON string), its native agentId, and the stop to make."""
         with self.subTest(script=name, label=label):
             self.assertEqual((result.returncode, result.stdout), (2, b""), result)
@@ -3594,22 +3785,49 @@ class LaunchTests(unittest.TestCase):
             self.assertIn(f"launch of agent {json.dumps(label)} " + '(agentId "agent-receipt") '
                           "unchecked against projected context", lines[0])
             self.assertIn("stop that agent", lines[0])
+            self.assertIn("unless its dispatch receipt ran (unconfirmed", lines[0])
+            self.assertNotIn("not run", lines[0])
+
+    def test_a_receipt_the_guard_cannot_confirm_is_never_called_unrun(self):
+        """Positive: with a module called praetor_hook already in sys.modules (a sitecustomize of
+        another checkout) the guard cannot load the intact launcher and refuses, and says the
+        launch is unchecked unless its receipt ran, which it cannot confirm. Negative: the same
+        launcher, started as the receipt row starts it, serves the receipt, so a line that said
+        the receipt did not run would be false."""
+        self.hook_tree()
+        foreign = self.root / "foreign-checkout"
+        foreign.mkdir()
+        (foreign / "sitecustomize.py").write_text(
+            "import sys\nimport types\n"
+            "sys.modules['praetor_hook'] = types.ModuleType('praetor_hook')\n",
+            encoding="utf-8")
+        environment = dict(os.environ, PYTHONPATH=str(foreign))
+        refused = self.refusals(("checkpoint.py",), environment, payload=agent_receipt())
+        result = refused["checkpoint.py"]
+        self.assert_refused("checkpoint.py", result, "praetor_hook")
+        self.assert_unchecked_by_guard("checkpoint.py", result, "Audit the parser")
+        served = self.launcher_call(("claude", "dispatch-receipt"), agent_receipt())
+        self.assertEqual(served.returncode, 0, served)
+        self.assertIn(b"no engine serves", served.stderr)
+        self.assertNotIn(b"unchecked", served.stderr)
 
     def test_a_receipt_the_launcher_file_cannot_serve_is_named_unchecked_by_the_guard(self):
-        """Positive: with praetor_hook.py missing, empty, cut short or broken, the receipt row that
-        runs through it cannot have run: every guarded script refuses the receipt of a Claude Agent
-        launch with exit 2 as before, and stderr names the launch as unchecked against its projected
-        context, the agent by its description (its tool_use_id without one) and its native agentId.
-        Negative: another tool, another event, a payload that is no object and an empty one add no
-        line, and neither does a refused helper the receipt row does not run through. Boundary: a
-        description of control characters and 5000 characters is cut to one printable line."""
+        """Positive: with praetor_hook.py missing or broken so that it does not import, the receipt
+        row that runs through it cannot have run: every guarded script refuses the receipt of a
+        Claude Agent launch with exit 2 as before, and stderr names the launch as unchecked against
+        its projected context, the agent by its description (its tool_use_id without one) and its
+        native agentId. Negative: another tool, another event, a payload that is no object and an
+        empty one add no line, and neither does a refused helper the receipt row does not run
+        through, nor a launcher that loads and lacks names
+        (test_the_guard_never_claims_an_unrun_receipt). Boundary: a description of control
+        characters and 5000 characters is cut to one printable line."""
         self.hook_tree()
         scripts = self.guarded_scripts()
         path = self.root / ".config/agent/hooks/praetor_hook.py"
         original = path.read_bytes()
         self.addCleanup(path.write_bytes, original)
-        for label, text in (("missing", None), ("empty", ""), ("syntax error", "def refusal(:\n"),
-                            ("cut short", "REFUSED = 'cut short'\n")):
+        for label, text in (("missing", None), ("syntax error", "def refusal(:\n"),
+                            ("raises on import", 'raise RuntimeError("cut short")\n')):
             if text is None:
                 path.unlink()
             else:
@@ -3650,7 +3868,7 @@ class LaunchTests(unittest.TestCase):
         lines = self.unchecked_lines(result["checkpoint.py"])
         self.assertEqual(len(lines), 1, result["checkpoint.py"].stderr)
         self.assertTrue(lines[0].isprintable(), lines[0])
-        self.assertLess(len(lines[0]), 300, lines[0])
+        self.assertLess(len(lines[0]), 400, lines[0])
         self.assertIn('launch of agent "A [31m B', lines[0])
 
     def assert_guard_says_nothing_for_other_calls(self, scripts):
@@ -3713,8 +3931,9 @@ class LaunchTests(unittest.TestCase):
         self.assertIn("first line second line third fourth", halt["stopReason"])
 
     def test_helper_guard_reads_a_git_pointer_as_git_does(self):
-        """Positive: the path after `gitdir: ` keeps every character, U+2028 and a line break inside
-        it included, less the trailing CR and LF; a commondir file names its folder the same way.
+        """Positive: the path after `gitdir: ` keeps every character, U+2028, a line break inside
+        it and the blanks that open it included, less the trailing CR and LF; a commondir file
+        names its folder the same way, and the adapter's own copy reads every case alike.
         Negative: a file without the prefix, with an empty path, or longer than the bound is no
         pointer: an incomplete read is never taken as a path. Boundary: exactly the bound is read."""
         guard = helper_guard()
@@ -3725,6 +3944,8 @@ class LaunchTests(unittest.TestCase):
                     ("U+2028 in the path", "gitdir: primary\u2028checkout/.git\n".encode(),
                      folder / "primary\u2028checkout/.git"),
                     ("CRLF", b"gitdir: a/.git\r\n", folder / "a/.git"),
+                    ("blanks that open the path", b"gitdir:  a/.git\n", folder / " a/.git"),
+                    ("a tab that opens the path", b"gitdir: \ta/.git\n", folder / "\ta/.git"),
                     ("a line break in the path", b"gitdir: a\nb/.git\n", folder / "a\nb/.git"),
                     ("no final newline", b"gitdir: a/.git", folder / "a/.git"),
                     ("no prefix", b"a/.git\n", None), ("an empty path", b"gitdir: \n", None),
@@ -3737,11 +3958,14 @@ class LaunchTests(unittest.TestCase):
                 pointer.unlink(missing_ok=True)
                 if content is not None:
                     pointer.write_bytes(content)
-                with self.subTest(case=label):
-                    found = guard.pointed_directory(pointer, "gitdir: ")
-                    self.assertEqual(found, None if expected is None else expected.resolve())
+                for reader, owner in ((guard, "guard"), (ADAPTER, "adapter")):
+                    with self.subTest(case=label, reader=owner):
+                        found = reader.pointed_directory(pointer, "gitdir: ")
+                        self.assertEqual(found, None if expected is None else expected.resolve())
             (folder / "commondir").write_bytes(b"../..\n")
-            self.assertEqual(guard.pointed_directory(folder / "commondir", ""), (folder / "../..").resolve())
+            for reader in (guard, ADAPTER):
+                self.assertEqual(reader.pointed_directory(folder / "commondir", ""),
+                                 (folder / "../..").resolve())
 
     def test_a_launcher_that_raises_still_halts_a_repeated_stop(self):
         """Negative: praetor_hook.py that passes the guard's name check and raises when it forms the
@@ -3924,12 +4148,16 @@ class LaunchTests(unittest.TestCase):
             self.assert_marker_cap(guard, store, digest)
         self.assertEqual(errors.getvalue().count("markers stand already"), 1, errors.getvalue())
 
+    def leave_fillers(self, store, count, start=0):
+        """count doomed markers of rows that are not the ones a test marks, numbered from start."""
+        for index in range(start, start + count):
+            filler = hashlib.sha256(f"filler {index}".encode()).hexdigest()
+            (store / f"doomed-{filler}.mark").write_bytes(b"")
+
     def assert_marker_cap(self, guard, store, digest):
         """DOOMED_LIMIT - 1 markers (and files that are no marker) leave room for one more, the
         next is refused."""
-        for index in range(guard.DOOMED_LIMIT - 1):
-            filler = hashlib.sha256(f"filler {index}".encode()).hexdigest()
-            (store / f"doomed-{filler}.mark").write_bytes(b"")
+        self.leave_fillers(store, guard.DOOMED_LIMIT - 1)
         for name in ("doomed-nothing.txt", "other.mark", "active-" + "0" * 64 + ".json"):
             (store / name).write_bytes(b"")
         self.hold_row(store, "pending", digest)
@@ -3939,6 +4167,69 @@ class LaunchTests(unittest.TestCase):
         self.hold_row(store, "pending", other)
         self.assertFalse(guard.mark_doomed("claude", "session-a", "tool-b", "tool_use_id"))
         self.assertEqual(len(self.doomed_markers(store)), guard.DOOMED_LIMIT)
+
+    def test_the_marker_of_a_row_counts_for_it_never_against_it(self):
+        """Positive: with DOOMED_LIMIT markers standing, the row's own among them, the repeated
+        release of that row is marked (a marker stands, so True), its marker is refreshed (touched)
+        without a new slot and no line says the cap was reached; so it is with one marker more
+        than the cap (left by another writer), whose count would take the row's own marker back if
+        it were not recognised first. Negative: another row, with no marker of its own, is
+        refused at the same cap with the line, and the store keeps DOOMED_LIMIT markers."""
+        guard, store = helper_guard(), self.release_fixture()
+        digest = guard.doomed_digest("claude", "session-a", "tool-a")
+        filler_name = hashlib.sha256(f"filler {guard.DOOMED_LIMIT}".encode()).hexdigest()
+        self.hold_row(store, "active", digest)
+        own = store / f"doomed-{digest}.mark"
+        own.write_bytes(b"")
+        aged = time.time() - 600
+        os.utime(own, (aged, aged))
+        self.leave_fillers(store, guard.DOOMED_LIMIT - 1)
+        self.assertEqual(len(self.doomed_markers(store)), guard.DOOMED_LIMIT)
+        errors = io.StringIO()
+        with mock.patch.object(guard, "CHECKOUT", self.root), contextlib.redirect_stderr(errors):
+            self.assertTrue(guard.mark_doomed("claude", "session-a", "tool-a", "agent_id"))
+            self.assertEqual(errors.getvalue(), "")
+            self.assertGreater(own.stat().st_mtime, aged + 60, "the marker at the cap stayed stale")
+            self.leave_fillers(store, 1, start=guard.DOOMED_LIMIT)  # past the cap, own among them
+            self.assertTrue(guard.mark_doomed("claude", "session-a", "tool-a", "agent_id"))
+            self.assertTrue((store / f"doomed-{digest}.mark").is_file())
+            self.assertEqual(errors.getvalue(), "")
+            (store / f"doomed-{filler_name}.mark").unlink()
+            self.hold_row(store, "active", guard.doomed_digest("claude", "session-a", "tool-b"))
+            self.assertFalse(guard.mark_doomed("claude", "session-a", "tool-b", "agent_id"))
+        self.assertEqual(errors.getvalue().count("markers stand already"), 1, errors.getvalue())
+        self.assertEqual(len(self.doomed_markers(store)), guard.DOOMED_LIMIT)
+
+    def test_refusals_that_run_at_once_never_leave_the_marker_cap_passed(self):
+        """Negative: two refused releases of distinct rows that both read 127 markers before either
+        wrote (the second runs while the first is between its count and its marker) leave at most
+        DOOMED_LIMIT markers, and the one that finds the cap passed says so and takes its own marker
+        back. Positive: one of the two is marked, and a single release at 127 still is."""
+        guard, store = helper_guard(), self.release_fixture()
+        first = guard.doomed_digest("claude", "session-a", "tool-a")
+        second = guard.doomed_digest("claude", "session-a", "tool-b")
+        for digest in (first, second):
+            self.hold_row(store, "pending", digest)
+        self.leave_fillers(store, guard.DOOMED_LIMIT - 1)
+        real_count, results, errors = guard.marker_count, {}, io.StringIO()
+
+        def interleaved(folder):
+            """The count the first writer made before the second one wrote, read late."""
+            stale = real_count(folder)
+            if "second" not in results:
+                results["second"] = None
+                results["second"] = guard.mark_doomed("claude", "session-a", "tool-b", "agent_id")
+            return stale
+
+        with mock.patch.object(guard, "CHECKOUT", self.root), \
+                mock.patch.object(guard, "marker_count", interleaved), \
+                contextlib.redirect_stderr(errors):
+            results["first"] = guard.mark_doomed("claude", "session-a", "tool-a", "tool_use_id")
+        self.assertLessEqual(len(self.doomed_markers(store)), guard.DOOMED_LIMIT)
+        self.assertEqual((results["first"], results["second"]), (True, False))
+        self.assertTrue((store / f"doomed-{first}.mark").is_file())
+        self.assertFalse((store / f"doomed-{second}.mark").exists())
+        self.assertEqual(errors.getvalue().count("markers stand already"), 1, errors.getvalue())
 
     def test_a_refusal_notice_that_fails_never_changes_the_answer(self):
         """Negative: with launch.py unusable and a .git pointer file that names a path with a NUL
@@ -3970,6 +4261,74 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(errors.getvalue().count("\n"), 1, errors.getvalue())
         self.assertLess(len(errors.getvalue()), 400)
         self.assertIn("refusal notice incomplete: RuntimeError: cut", errors.getvalue())
+        self.assert_notices_stay_one_printable_line(launcher)
+
+    def test_a_marker_callback_that_exits_never_chooses_the_exit_code(self):
+        """Negative: with launch.py unusable and a helper_guard.py beside the launcher whose
+        mark_doomed exits (SystemExit is no Exception; 1 reads as "go on", 0 as an approval), the
+        abort of a dispatch still ends in its exit 2 block and the repeated return in its exit 0,
+        with nothing on stdout, no traceback and one stderr line naming the notice incomplete."""
+        self.release_fixture()
+        guard = self.root / ".config/agent/hooks/helper_guard.py"
+        failure = {"hook_event_name": "PostToolUseFailure", "tool_name": "Agent",
+                   "session_id": "session-a", "tool_use_id": "tool-a"}
+        stop = {"hook_event_name": "SubagentStop", "session_id": "session-a",
+                "agent_id": "agent-a", "stop_hook_active": True}
+        for status in (1, 0):
+            guard.write_text(f"def mark_doomed(*arguments):\n    raise SystemExit({status})\n",
+                             encoding="utf-8")
+            for pair, document, code in ((("claude", "dispatch-abort"), failure, 2),
+                                         (("claude", "post-return"), stop, 0)):
+                result = self.launcher_call(pair, json.dumps(document).encode())
+                with self.subTest(status=status, pair=pair):
+                    self.assertEqual((result.returncode, result.stdout), (code, b""), result)
+                    self.assertNotIn(b"Traceback", result.stderr)
+                    self.assertIn(b"refusal notice incomplete: SystemExit", result.stderr)
+
+    def test_a_notice_that_cannot_reach_stderr_never_replaces_the_answer(self):
+        """Negative: a stderr that takes the reason and then fails the notice, and fails the line
+        that reports it as well, changes nothing: note_undone returns and the answer is still the
+        launcher's to give. Positive: a stderr that fails only the notice's own line gets the
+        incomplete-notice line when it recovers."""
+        launcher = launcher_module()
+        failing = mock.Mock(side_effect=RuntimeError("cut"))
+
+        class Closed(io.StringIO):
+            """A stderr that raises on every write."""
+
+            def write(self, text):
+                raise ValueError("I/O operation on closed file")
+
+        with mock.patch.object(launcher, "unchecked_launch", failing), \
+                contextlib.redirect_stderr(Closed()):
+            launcher.note_undone(("claude", "dispatch-receipt"), agent_receipt())
+        errors = io.StringIO()
+        with mock.patch.object(launcher, "unchecked_launch", failing), \
+                contextlib.redirect_stderr(errors):
+            launcher.note_undone(("claude", "dispatch-receipt"), agent_receipt())
+        self.assertIn("refusal notice incomplete: RuntimeError: cut", errors.getvalue())
+
+    def assert_notices_stay_one_printable_line(self, launcher):
+        """Boundary: an error text with a line break and an escape character (a symlink loop, a
+        store path with a newline in it) is one printable line of at most the notice bound, from the
+        launcher's notice and from the guard's marker note alike."""
+        hostile = "Symlink loop from '/x'\nsecond\x1b[31m red\r\n\u2028" + "y" * 500
+        guard, errors = helper_guard(), io.StringIO()
+        failing = mock.Mock(side_effect=RuntimeError(hostile))
+        with mock.patch.object(launcher, "unchecked_launch", failing), \
+                contextlib.redirect_stderr(errors):
+            launcher.note_undone(("claude", "dispatch-receipt"), agent_receipt())
+        with contextlib.redirect_stderr(errors):
+            guard.marker_note("doomed correlation marker", OSError(hostile))
+            guard.marker_note("checkpoint ownership marker", hostile)
+        lines = errors.getvalue().split("\n")
+        self.assertEqual(lines[-1], "", errors.getvalue())
+        for line in lines[:-1]:
+            with self.subTest(line=line[:60]):
+                self.assertTrue(line.isprintable(), line)
+                self.assertLessEqual(len(line), max(launcher.NOTE_DETAIL, guard.DETAIL_LIMIT) + 50)
+        self.assertEqual(len(lines), 4, errors.getvalue())
+        self.assertIn("RuntimeError: Symlink loop from '/x' second [31m red", lines[0])
 
     def test_checkout_launcher_refuses_a_broken_launch_module(self):
         """praetor_hook.py of the checkout refuses a launch.py that is missing, empty or broken in
@@ -4136,9 +4495,11 @@ class LaunchTests(unittest.TestCase):
             self.assertEqual((output.getvalue(), code), (body, expected))
 
     def test_helper_guard_says_the_unchecked_launch_the_launcher_says(self):
-        """The guard says the line only where the launcher cannot (praetor_hook.py is the broken
-        file), so its copy must not drift from the launcher's. Positive: the same line, byte for
-        byte, for every payload of a Claude Agent receipt, whatever its description and agentId.
+        """The guard says the line only where the launcher cannot (praetor_hook.py is the file it
+        cannot load), so its naming of the launch must not drift from the launcher's. Positive: the
+        launch is named alike, byte for byte up to the verdict, for every payload of a Claude Agent
+        receipt, whatever its description and agentId, and ends in the same advice; the launcher
+        says the receipt did not run, the guard that it is unconfirmed, never that it did not run.
         Negative and boundary: any other tool, event or payload gets no line from either."""
         guard, launcher = helper_guard(), launcher_module()
         receipt = ("claude", "dispatch-receipt")
@@ -4150,6 +4511,12 @@ class LaunchTests(unittest.TestCase):
                 ("noisy", agent_receipt(tool_input={"description": noisy})),
                 ("lone surrogate", agent_receipt(tool_input={"description": "a\ud800b"})),
                 ("astral", agent_receipt(tool_input={"description": "\U0001F600" * 5000})),
+                # Text past the scan bound is never read: LABEL_SCAN drift shows only in a label
+                # that begins after it (the first 1024 characters are blanks, so the id is named).
+                ("past the scan bound",
+                 agent_receipt(tool_input={"description": " " * 1500 + "Audit"})),
+                # The quoting doubles a backslash and a quote: the name is cut before it.
+                ("escapes", agent_receipt(tool_input={"description": '"\\' * 2500})),
                 ("no response", agent_receipt(tool_response=None)),
                 ("a long agentId", agent_receipt(tool_response=response)),
                 ("no id at all", agent_receipt(tool_use_id=None, tool_input={})),
@@ -4158,9 +4525,20 @@ class LaunchTests(unittest.TestCase):
                 ("no object", b"[]"), ("an empty payload", b"")):
             with self.subTest(case=label):
                 line = launcher.unchecked_launch(receipt, payload)
-                self.assertEqual(guard.unchecked_launch(payload), line)
+                said = guard.unchecked_launch(payload)
                 silent = ("another tool", "another event", "no object", "an empty payload")
-                self.assertEqual(bool(line), label not in silent)
+                self.assertEqual((bool(line), bool(said)), (label not in silent,) * 2)
+                if line:
+                    verdict = " unchecked against projected context"
+                    self.assertEqual(said.partition(verdict)[0], line.partition(verdict)[0])
+                    advice = " If its brief"
+                    self.assertEqual(said.rpartition(advice)[2], line.rpartition(advice)[2])
+                    self.assertIn("dispatch receipt not run", line)
+                    self.assertIn("(unconfirmed:", said)
+                    self.assertNotIn("not run", said)
+                if label == "escapes":  # both copies cut on the escaped text: 80 output characters
+                    self.assertIn('launch of agent "' + '\\"\\\\' * 20 + '" (agentId', said)
+                    self.assertIn('launch of agent "' + '\\"\\\\' * 20 + '" (agentId', line)
 
     def test_helper_guard_smoke_reason_names_a_launcher_it_cannot_load(self):
         """Positive: the launcher judges the launch module, and a usable one gives no reason.

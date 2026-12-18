@@ -24,8 +24,8 @@ MARKER_SUFFIX = ".incomplete"
 GIT_FILE_LIMIT = 4096
 MARKER_ATTEMPTS = 3
 PAYLOAD_LIMIT = 1024 * 1024 + 1
-# The error of a guard that cannot load is named on one line of at most DETAIL_LIMIT characters,
-# read from at most DETAIL_SCAN of its text (helper_guard.py refuse bounds its reason the same way).
+# The error of a guard that cannot load is named on one line of at most DETAIL_LIMIT characters in
+# all, the fixed text of the line included, read from at most DETAIL_SCAN of its text.
 DETAIL_LIMIT = 300
 DETAIL_SCAN = 1024
 
@@ -68,7 +68,8 @@ def pointed_directory(file, prefix):
     if len(raw) > GIT_FILE_LIMIT:
         return None
     text = os.fsdecode(raw).rstrip("\r\n")
-    path = text[len(prefix) :].lstrip(" \t") if text.startswith(prefix) else ""
+    start = len(prefix)
+    path = text[start:] if text.startswith(prefix) else ""
     return (file.parent / path).resolve() if path else None
 
 
@@ -140,8 +141,10 @@ if __name__ == "__main__":  # an uncaught import error exits 1, which a client r
         helper_guard = runpy.run_path(str(Path(__file__).resolve().with_name("helper_guard.py")))
         code = helper_guard["refusal"]("checkpoint.py")
     except (Exception, SystemExit) as error:  # noqa: BLE001  a guard that cannot load names no helper
-        sys.stderr.write(f"Praetor: helper_guard.py missing or unusable ({one_line(error)}); "
-                         "call refused. Rerun praetorctl adopt.\n")
+        head = "Praetor: helper_guard.py missing or unusable ("
+        tail = "); call refused. Rerun praetorctl adopt."
+        room = DETAIL_LIMIT - len(head) - len(tail)
+        sys.stderr.write(head + one_line(error)[:room] + tail + "\n")
         mark_without_guard()
         code = 2
     if code is not None:

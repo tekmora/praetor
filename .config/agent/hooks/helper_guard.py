@@ -30,9 +30,12 @@ engine evicts it before an unrelated live agent's binding. A marker is left only
 exists, and at most DOOMED_LIMIT of them stand, so a flood of calls cannot fill the store.
 
 The dispatch receipt warning, which says a launch went unchecked, is the launcher's own
-(praetor_hook.py). When praetor_hook.py is the file this checkout cannot serve, the receipt row
-that runs through it cannot have run, and this guard says the same line (unchecked_launch); a
-launch.py that only this guard refuses leaves the receipt served, so the guard says nothing then.
+(praetor_hook.py). When praetor_hook.py is the file this guard cannot load (missing, or one that
+does not import here), the receipt row, which runs the file directly and not through this import,
+may or may not have run: the guard says so (unchecked_launch: the receipt is unconfirmed, never
+that it did not run) and the parent decides. A launcher that loads but lacks names the guard asks
+for may still serve the receipt (an older one), and a launch.py that only this guard refuses
+leaves it served: the guard says nothing then.
 """
 
 import hashlib
@@ -121,8 +124,9 @@ ROW_SUFFIX = ".json"
 # the entries the engine reads of its store (correlationScanLimit + correlationMarkerLimit).
 DOOMED_LIMIT = 128
 CORRELATION_READ_LIMIT = 2048
-# The launched agent's name in the unchecked-launch line is cut to this many output characters,
-# from at most LABEL_SCAN characters of the payload's text (praetor_hook.py spells the same two).
+# The launched agent's name in the unchecked-launch line is cut to this many output characters once
+# quoted (a backslash or a quote in it is escaped, and counts as two), from at most LABEL_SCAN
+# characters of the payload's text (praetor_hook.py spells the same two).
 LABEL_LIMIT = 80
 LABEL_SCAN = 1024
 # What answer_alone reads of the payload: the bound praetor_hook.py drains, one more byte than the
@@ -234,9 +238,9 @@ def pointed_directory(file, prefix):
     """The directory file names after prefix, as Git reads a pointer file, or None.
 
     Git takes the file less its trailing CR and LF as the path (read_gitfile_gently), so the path
-    keeps every character, U+2028 and a line break inside it included, which splitlines() would
-    cut. At most GIT_FILE_LIMIT bytes are read; a longer file is an incomplete read and names no
-    path."""
+    keeps every character, U+2028, a line break and the blanks that open it included, which
+    splitlines() and strip() would cut. At most GIT_FILE_LIMIT bytes are read; a longer file is
+    an incomplete read and names no path."""
     try:
         with open(file, "rb") as stream:
             raw = stream.read(GIT_FILE_LIMIT + 1)
@@ -245,7 +249,7 @@ def pointed_directory(file, prefix):
     if len(raw) > GIT_FILE_LIMIT:
         return None
     text = os.fsdecode(raw).rstrip("\r\n")
-    path = text[len(prefix):].lstrip(" \t") if text.startswith(prefix) else ""
+    path = text[len(prefix):] if text.startswith(prefix) else ""
     return (file.parent / path).resolve() if path else None
 
 
@@ -265,8 +269,9 @@ def common_git_dir(checkout):
 
 
 def marker_note(subject, error):
-    """Say on stderr that the marker of subject was not written, and why."""
-    sys.stderr.write(f"Praetor: {subject} not written: {error}"[:DETAIL_LIMIT] + "\n")
+    """Say on one stderr line, bounded by DETAIL_LIMIT, that the marker of subject was not written,
+    and why: the error text (a path with a line break in it) never splits the line."""
+    sys.stderr.write(one_line(f"Praetor: {subject} not written: {error}"[:DETAIL_LIMIT]) + "\n")
     sys.stderr.flush()
 
 
@@ -352,8 +357,12 @@ def mark_doomed(client, session, identifier, name):
     a usable session_id or identifier gets no marker: no stable id names a row, and none is
     guessed. With no correlation store, or no row in it for the digest (released, evicted or
     never reserved), there is nothing to mark: a marker without a row only fills the store. At
-    most DOOMED_LIMIT markers stand; one more is said on stderr and not written. Returns whether
-    a marker stands."""
+    most DOOMED_LIMIT markers stand, and the cap rules only the creation of a marker: the marker
+    is left first and the count taken after, so refusals that run at once cannot all pass a count
+    made before any of them wrote, and one that finds the cap passed takes its own new marker
+    back, says so on stderr and returns False (several at once may each take theirs back, none
+    leaves the cap passed). A marker that stands already takes no new slot: it is refreshed
+    (touched) and stands, whatever the count. Returns whether a marker stands."""
     digest = doomed_digest(client, session, identifier)
     if not digest:
         marker_note("doomed correlation marker", f"the payload names no usable session_id and {name}")
@@ -362,10 +371,13 @@ def mark_doomed(client, session, identifier, name):
         folder = correlation_folder()
         if folder is None or not has_row(folder, digest):
             return False
-        if marker_count(folder) >= DOOMED_LIMIT:
+        marker = folder / (DOOMED_PREFIX + digest + DOOMED_SUFFIX)
+        standing = marker.is_file()
+        leave_marker(marker)
+        if not standing and marker_count(folder) > DOOMED_LIMIT:
+            marker.unlink(missing_ok=True)
             marker_note("doomed correlation marker", f"{DOOMED_LIMIT} markers stand already")
             return False
-        leave_marker(folder / (DOOMED_PREFIX + digest + DOOMED_SUFFIX))
     except OSError as error:
         marker_note("doomed correlation marker", error)
         return False
@@ -377,9 +389,9 @@ def record_refusal(payload, receipt=False):
 
     A refused tool event never reaches checkpoint.py's ownership record: it leaves the marker
     (mark_incomplete). A refused dispatch receipt that praetor_hook.py could not have run
-    (receipt: the refused helper is praetor_hook) says its launch is unchecked. Nothing it does
-    may cost the answer a repeated stop is owed, so an error of the marker is said and goes no
-    further."""
+    (receipt: the refused helper is praetor_hook, and it does not load) says its launch may be
+    unchecked. Nothing it does may cost the answer a repeated stop is owed, so an error of the
+    marker is said and goes no further."""
     line = unchecked_launch(payload) if receipt else ""
     if line:
         sys.stderr.write(line + "\n")
@@ -436,7 +448,7 @@ def halt_answer(line, payload):
 def answer_alone(line, receipt=False):
     """The exit code of a call refused with line when praetor_hook.py cannot give the answer: the
     guard reads the payload itself, records the refusal and halts a repeated stop (halt_answer).
-    receipt is whether the refused helper is praetor_hook (record_refusal)."""
+    receipt is whether the refused helper is praetor_hook and does not load (record_refusal)."""
     payload = read_payload()
     record_refusal(payload, receipt)
     return halt_answer(line, payload)
@@ -451,7 +463,8 @@ def answer(line, receipt=False):
     launcher that raises after it drained the payload leaves the payload read: the halt is formed
     from it here (halt_answer), because stdin is spent and exit 2 would block the repeated stop
     again. The refusal is recorded once, before either answer. receipt is whether the refused
-    helper is praetor_hook, the file the dispatch receipt runs through (record_refusal)."""
+    helper is praetor_hook, the file the dispatch receipt runs through, and does not load
+    (receipt_unconfirmed, record_refusal)."""
     # The launcher of this checkout alone answers: a refusal that another module formed could
     # read as an approval, and one that is empty or cut short cannot form any (the payload would
     # be read for nothing): either hands the answer to answer_alone, which reads it itself.
@@ -479,49 +492,79 @@ def one_line(text):
 
 
 def printable(value):
-    """value (text) on one printable line cut to LABEL_LIMIT characters, "" for anything else."""
-    return one_line(value[:LABEL_SCAN])[:LABEL_LIMIT] if isinstance(value, str) else ""
+    """value (text) on one printable line, read from at most LABEL_SCAN characters of it, and ""
+    for anything else."""
+    return one_line(value[:LABEL_SCAN]) if isinstance(value, str) else ""
+
+
+def quoted_label(text):
+    """text as a JSON string, quoted without \\u escapes, whose escaped text is at most
+    LABEL_LIMIT output characters (praetor_hook.py quoted_label): cut one character at a time on
+    the escaped form, so a quote or a backslash counts as two and an astral character as one."""
+    pieces, size = [], 0
+    for ch in text[:LABEL_SCAN]:
+        piece = json.dumps(ch, ensure_ascii=False)[1:-1]
+        if size + len(piece) > LABEL_LIMIT:
+            break
+        pieces.append(piece)
+        size += len(piece)
+    return '"' + "".join(pieces) + '"'
 
 
 def launch_label(document):
     """The launched agent as a JSON string: its description, else its tool_use_id, else "unnamed".
 
-    Cut before it is quoted, quoted without \\u escapes: the line is bounded in output characters
-    and every character in it is printable (praetor_hook.py launch_label)."""
+    The name is bounded on its escaped text (quoted_label: at most LABEL_LIMIT output characters,
+    an astral one counts as one, a backslash or a quote as two), and every character in the line
+    is printable (praetor_hook.py launch_label)."""
     tool_input = document.get("tool_input")
     described = tool_input.get("description") if isinstance(tool_input, dict) else None
     for value in (described, document.get("tool_use_id")):
-        if printable(value):
-            return json.dumps(printable(value), ensure_ascii=False)
+        text = printable(value)
+        if text:
+            return quoted_label(text)
     return json.dumps("unnamed")
 
 
 def unchecked_launch(payload):
-    """The stderr line for a Claude Agent dispatch receipt (PostToolUse of Agent) that cannot run,
-    or "" for any other tool or event: praetor_hook.py unchecked_launch says the same line when it
-    is the file that cannot hand the receipt to the engine, and test_checkpoint.py holds the two
-    equal. Used only when praetor_hook.py is itself the file this checkout cannot serve."""
+    """The stderr line for a Claude Agent dispatch receipt (PostToolUse of Agent) that may not have
+    run, or "" for any other tool or event. The launcher's unchecked_launch (praetor_hook.py) says
+    the launch is unchecked, because it knows the receipt did not run; the guard, used only when
+    praetor_hook.py cannot be loaded here, does not know: the receipt row runs that file directly,
+    and an import this guard rejects (a module of the same name preloaded, an unreadable file in
+    this process) may leave the file intact. The line names the same launch and ends in the same
+    advice, and says the receipt is unconfirmed; test_checkpoint.py holds the shared part equal."""
     document = payload_document(payload)
     if document.get("tool_name") != "Agent" or document.get("hook_event_name") != "PostToolUse":
         return ""
     response = document.get("tool_response")
     native = printable(response.get("agentId")) if isinstance(response, dict) else ""
-    named = f" (agentId {json.dumps(native, ensure_ascii=False)})" if native else ""
+    named = f" (agentId {quoted_label(native)})" if native else ""
     return (f"praetor hook: launch of agent {launch_label(document)}{named} unchecked against "
-            "projected context; dispatch receipt not run. If its brief asked read-only work, "
-            "stop that agent: its read-only projection may be missing.")
+            "projected context unless its dispatch receipt ran (unconfirmed: praetor_hook.py does "
+            "not load in the checkpoint guard). If its brief asked read-only work, stop that "
+            "agent: its read-only projection may be missing.")
+
+
+def receipt_unconfirmed(name):
+    """Whether the refusal of helper name leaves the dispatch receipt unconfirmed: name is
+    praetor_hook, and this guard cannot load it (missing, or it does not import here). A
+    launcher that loads and only lacks names this guard asks for (an older one) may still serve
+    the receipt, so the guard says nothing then; and one it cannot load may still run as the
+    receipt row starts it, so what it says is that the receipt is unconfirmed."""
+    return name == "praetor_hook" and load(name)[0] is None
 
 
 def refuse(script, name, reason):
     """Say on stderr which helper the call lacks and why; the exit code the call ends with.
 
     The reason (an exception text of a broken helper, which may span lines) is put on one line
-    here, where it leaves for stderr and the answers. A refused praetor_hook.py is the one helper
-    that leaves a dispatch receipt unrun (record_refusal)."""
+    here, where it leaves for stderr and the answers. A praetor_hook.py that does not load is the
+    one helper that leaves a dispatch receipt unconfirmed (receipt_unconfirmed, record_refusal)."""
     line = f"{script}: hook helper {name}.py missing or unusable ({one_line(reason)})"
     sys.stderr.write(f"Praetor: {line}; call refused. Rerun praetorctl adopt.\n")
     sys.stderr.flush()
-    return answer(line + "; call refused", name == "praetor_hook")
+    return answer(line + "; call refused", receipt_unconfirmed(name))
 
 
 def refusal(script, *siblings):
