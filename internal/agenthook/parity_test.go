@@ -3,6 +3,7 @@ package agenthook
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -271,21 +272,44 @@ func TestPythonGuardCarriesTheBuiltinEvasionList(t *testing.T) {
 	}
 }
 
-// The guard's declared prefilter must match the canonical Go rule, including its
-// binding to the last evasion pattern. Runtime replay covers the actual verdicts.
+// TestPythonGuardCarriesTheRequiredLiterals pins the prefilter and its pattern binding: the
+// guard's live RULE_PREFILTERS map, read by loading the module, binds each rule's literals to
+// the pattern at its offset, so an entry commented out or bound to another pattern fails.
 func TestPythonGuardCarriesTheRequiredLiterals(t *testing.T) {
-	data, err := os.ReadFile(pythonGuard)
+	active := guardPrefilters(t)
+	for offset, source := range []string{privilegeCommandSource, keyringCommandSource} {
+		index := len(builtinEvasion) - 1 - offset
+		rule := BuiltinRules()[index]
+		key := "-" + strconv.Itoa(offset+1)
+		if !slices.Equal(active[key], rule.RequiredAny) || rule.Source != source {
+			t.Errorf("guard RULE_PREFILTERS[BLOCKED_PATTERNS[%s]] = %q, want %q", key, active[key], rule.RequiredAny)
+		}
+	}
+	if len(active) != 2 {
+		t.Errorf("guard RULE_PREFILTERS binds %d patterns, want 2: %v", len(active), active)
+	}
+}
+
+// guardPrefilters loads the Python guard and returns its RULE_PREFILTERS map keyed by each
+// pattern's negative offset in BLOCKED_PATTERNS.
+func guardPrefilters(t *testing.T) map[string][]string {
+	t.Helper()
+	code := "import importlib.util, json, sys\n" +
+		"spec = importlib.util.spec_from_file_location('guard', sys.argv[1])\n" +
+		"guard = importlib.util.module_from_spec(spec)\n" +
+		"spec.loader.exec_module(guard)\n" +
+		"patterns = guard.BLOCKED_PATTERNS\n" +
+		"print(json.dumps({str(patterns.index(key) - len(patterns)): list(value) for key, value in guard.RULE_PREFILTERS.items()}))\n"
+	// -B: loading the guard writes no bytecode folder beside it.
+	out, err := util.RunCommand(t.Context(), "", testsupport.PythonInterpreter(t), "-B", "-c", code, pythonGuard)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("load the guard's prefilters: %v", err)
 	}
-	quoted := make([]string, 0, len(privilegeNames))
-	for _, name := range privilegeNames {
-		quoted = append(quoted, strconv.Quote(name))
+	active := map[string][]string{}
+	if err := json.Unmarshal([]byte(out), &active); err != nil {
+		t.Fatalf("guard prefilters %q: %v", out, err)
 	}
-	want := "RULE_PREFILTERS = {BLOCKED_PATTERNS[-1]: (" + strings.Join(quoted, ", ") + ")}"
-	if !strings.Contains(string(data), want) || builtinEvasion[len(builtinEvasion)-1] != privilegeCommandSource {
-		t.Fatal("guard prefilter differs from the Go privilege rule")
-	}
+	return active
 }
 
 // TestPythonGuardCarriesTheBuiltinDevRootRule holds praetor's own Python guard to the engine's
@@ -990,5 +1014,38 @@ func redirectSegmentCases() []struct {
 		{"heredoc pending past bound", "git commit -F -" + strings.Repeat(" <<EOF", 17) + "\n" + strings.Repeat("EOF\n", 17) + "tail -n 1", 2},
 		// Parameter expansions within message data preserve segmentation.
 		{"substitution braces", `git commit -m "$(echo ${msg})" && tail -n 1`, 0},
+	}
+}
+
+// scanBudgetText is benign multiline text that passes the privilege prefilter ("sudo") and holds
+// a "#" right after a word character several times per line: read two ways per "#", Python's re
+// took over 15 seconds on it before the privilege data was read one way only (PR 2107 review).
+var scanBudgetText = "echo sudo docs\n" + strings.Repeat("k#a#b#c#d#e\n", 10) + "x"
+
+// scanBudget is the deadline for every rule on scanBudgetText, Python's start included: the
+// rules take about 0.2 seconds; the two-way reading ran past 10 seconds on these ten lines.
+const scanBudget = 5 * time.Second
+
+// Boundary (PR 2107 review): every rule of the engine's own guard and of the rendered
+// interceptor answers the planted text through its live search, prefilter included, well inside
+// the hook's time: the command is allowed, and a backtracking pattern fails by the deadline.
+func TestPythonGuardScanBudget(t *testing.T) {
+	code := "import importlib.util, sys\n" +
+		"spec = importlib.util.spec_from_file_location('guard', sys.argv[1])\n" +
+		"guard = importlib.util.module_from_spec(spec)\n" +
+		"spec.loader.exec_module(guard)\n" +
+		"patterns = getattr(guard, 'BLOCKED_PATTERNS', None) or [rule[0] for rule in guard.RULES]\n" +
+		"hits = [p for p in patterns if guard.search(p, sys.argv[2])]\n" +
+		"print(len(hits))\n"
+	for _, guardFile := range []string{pythonGuard, filepath.Join("..", "adopt", "testdata", "emitted", ".config", "agent", "hooks", "block_evasion.py")} {
+		ctx, cancel := context.WithTimeout(t.Context(), scanBudget)
+		out, err := util.RunCommand(ctx, "", testsupport.PythonInterpreter(t), "-B", "-c", code, guardFile, scanBudgetText)
+		cancel()
+		if err != nil {
+			t.Fatalf("%s: the scan did not finish inside its %s deadline: %v", guardFile, scanBudget, err)
+		}
+		if out != "0" {
+			t.Errorf("%s: %s rules refuse benign text", guardFile, out)
+		}
 	}
 }
