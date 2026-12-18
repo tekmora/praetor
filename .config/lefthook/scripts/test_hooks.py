@@ -215,7 +215,7 @@ def windows_tree_kill():
     replaced by the mock this yields, so the case asserts what was requested."""
     with (
         mock.patch("common.os", _WithoutProcessGroup()),
-        mock.patch.dict(os.environ, {"SystemRoot": str(ROOT)}),
+        mock.patch.dict(os.environ, {"SystemRoot": str(ROOT)}), mock.patch("common.launch._windows_system_directory", return_value=""),
         mock.patch("common.launch.run") as tree,
     ):
         yield tree

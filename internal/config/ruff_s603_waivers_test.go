@@ -23,20 +23,28 @@ import (
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
-// ruffS603Waiver matches a ruff noqa comment that names S603, alone or among other codes. It
-// reads text, not Python tokens, and its limits are known: the words without the hash (a
-// document, a string without "#") are no waiver, but a string literal that holds the whole
-// comment form still matches and then needs an entry like a real waiver (a finding for a file
-// that holds none), and the file-level form `# ruff: noqa: S603` does not match at all, so a
-// file waived that way is not seen. launch.py's waiver is the line form, and this repository
-// holds no string of the comment form.
-var ruffS603Waiver = regexp.MustCompile(`(?m)#[ \t]*noqa[ \t]*:[^#\r\n]*\bS603\b`)
+// ruffS603Waiver matches a ruff noqa comment that suppresses S603, as ruff 0.17 reads it: the named
+// form alone or among other codes, separated by commas or spaces, in any case of "noqa"
+// ("# NOQA: S603", "#noqa:S603", "# noqa : S603"); and the bare form, which suppresses every rule on
+// its line ("# noqa", "#noqa", "# type: ignore  # noqa", "# noqa because"). A code list that ruff
+// refuses as invalid suppresses nothing and does not match: an empty one ("# noqa:"), a code in lower
+// case ("# noqa: s603"), and a separator other than a colon ("# noqa; S603", "# noqa-S603"). It reads
+// text, not Python tokens, and its limits are known: the words without the hash (a document, a string
+// without "#") are no waiver, but a string literal that holds the whole comment form still matches
+// and then needs an entry like a real waiver (a finding for a file that holds none), and the
+// file-level form `# ruff: noqa: S603` does not match at all, so a file waived that way is not seen.
+// launch.py's waiver is the line form, and this repository holds no string of the comment form.
+var ruffS603Waiver = regexp.MustCompile(`(?m)#[ \t]*(?i:noqa)(?:[ \t]*:[^#\r\n]*\bS603\b|[ \t]*\r?$|[ \t]+[^: \t\r\n])`)
 
 const (
 	// maxRuffS603Files bounds the tracked Python files the reader lists and reads (HISS-02).
 	maxRuffS603Files = 100000
 	// maxRuffS603Bytes bounds one Python file the reader reads; a larger one fails the reader.
 	maxRuffS603Bytes = 8 << 20
+	// maxRuffS603ListBytes bounds the git listing at the most RunGitBytes allows, 16 MiB: about 160
+	// bytes of name for each of maxRuffS603Files files. A longer listing fails the scan, and no
+	// part of it is read as the whole.
+	maxRuffS603ListBytes = 16 << 20
 	// ruffS603GitTimeout bounds the one git listing.
 	ruffS603GitTimeout = time.Minute
 )
@@ -84,21 +92,21 @@ func readRuffS603File(path string) ([]byte, error) {
 // trackedRuffS603Paths returns how many tracked Python files root holds and the slash paths among
 // them that carry a noqa S603 comment. A listing that fails is an error, never an empty answer.
 func trackedRuffS603Paths(ctx context.Context, root string) (int, []string, error) {
-	// RunGit is the audited exec entry point: it carries the context deadline and the hardened
-	// git environment.
-	listing, err := util.RunGit(ctx, root, "ls-files", "-z", "--", "*.py")
+	// RunGitBytes is the audited exec entry point that keeps the bytes: it carries the context
+	// deadline and the hardened git environment, and cancels at the bound instead of cutting the
+	// listing short. RunGit trims its output, which would drop the leading space of a tracked name
+	// such as " a.py" and read another file in its place.
+	listing, err := util.RunGitBytes(ctx, root, maxRuffS603ListBytes, "ls-files", "-z", "--", "*.py")
 	if err != nil {
-		return 0, nil, fmt.Errorf("list tracked Python files: %w", err)
+		return 0, nil, fmt.Errorf("list tracked Python files: %w", util.CommandDiagnostic(err, listing.Stderr))
 	}
-	names := strings.Split(strings.TrimRight(listing, "\x00"), "\x00")
+	// Split at NUL alone: a tracked name keeps every other byte, and no empty field is a file.
+	names := strings.FieldsFunc(string(listing.Stdout), func(r rune) bool { return r == 0 })
 	if len(names) > maxRuffS603Files {
 		return 0, nil, fmt.Errorf("repository exceeds %d tracked Python files", maxRuffS603Files)
 	}
 	var waived []string
 	for index := 0; index < len(names) && index < maxRuffS603Files; index++ {
-		if names[index] == "" {
-			continue
-		}
 		body, err := readRuffS603File(filepath.Join(root, filepath.FromSlash(names[index])))
 		if err != nil {
 			return 0, nil, err
@@ -209,9 +217,14 @@ func TestRuffS603FindingsEachDirection(t *testing.T) {
 	}
 }
 
-// Positive: the comment forms ruff reads (a lone code, among codes, no spaces) match. Negative: a
-// string, a document form without the hash, another code and a longer code do not. Boundary: S603
-// at the end of the line matches, S6030 does not.
+// Positive: every comment form ruff 0.17 reads as a waiver of S603 matches (checked with a probe of
+// ruff 0.17.6 on a call it flags): a lone code, among codes with commas or spaces, no spaces, a
+// space before the colon, "noqa" in any case, and the bare form, alone, with words after it and after
+// another comment. Negative: a string, a document form without the hash, another code, a longer
+// code, and the forms ruff refuses as invalid and then ignores (an empty list, a lower-case code,
+// a separator other than the colon) do not. Boundary: S603 at the end of the line matches, S6030
+// does not; the bare form at the end of a CRLF line and of the text matches, "noqa" glued to
+// letters does not.
 func TestRuffS603WaiverPattern(t *testing.T) {
 	cases := []struct {
 		line string
@@ -220,12 +233,33 @@ func TestRuffS603WaiverPattern(t *testing.T) {
 		{"x = f()  # noqa: S603", true},
 		{"x = f()  # noqa: S603 2026-12-17 answer-id", true},
 		{"x = f()  # noqa: E501, S603", true},
+		{"x = f()  # noqa: E501 S603", true},
 		{"x = f()  #noqa:S603", true},
+		{"x = f()  # noqa : S603", true},
+		{"x = f()  # noqa  : S603", true},
+		{"x = f()  # NOQA: S603", true},
+		{"x = f()  # NoQa:S603", true},
+		{"x = f()  # noqa", true},
+		{"x = f()  #noqa", true},
+		{"x = f()  # NOQA", true},
+		{"x = f()  # noqa some words", true},
+		{"x = f()  # noqa  # another comment", true},
+		{"x = f()  # type: ignore  # noqa", true},
+		{"x = f()  # noqa  \ny = 1\n", true},
+		{"x = f()  # noqa\r\ny = 1\r\n", true},
+		{"x = f()  # noqa: S603\r\n", true},
 		{"x = f()  # noqa: S607", false},
 		{"x = f()  # noqa: S6030", false},
-		{"x = f()  # noqa", false},
+		{"x = f()  # noqa: E501", false},
 		{"x = f()  # noqa: E501  # S603 elsewhere", false},
+		{"x = f()  # noqa:", false},
+		{"x = f()  # noqa: s603", false},
+		{"x = f()  # noqa; S603", false},
+		{"x = f()  # noqa-S603", false},
+		{"x = f()  # noqax", false},
+		{"x = f()  # nonoqa", false},
 		{`"noqa: S603"`, false},
+		{`"noqa"`, false},
 		// The known limits of reading text: a string holding the comment form matches, and the
 		// file-level form does not.
 		{`x = "# noqa: S603"`, true},
@@ -339,21 +373,28 @@ const ruffS603ScanFiles = 3
 // Python file. Every file is regular, on disk and in the index; a test then changes x.py on disk.
 func ruffS603ScanRepo(t *testing.T) string {
 	t.Helper()
-	root := t.TempDir()
-	testsupport.InitGitRepoWithOrigin(t, root, "")
-	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a folder the test writes files into needs the owner execute bit; 0o700 is least privilege
-	if err := os.Mkdir(filepath.Join(root, "sub"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	files := [][2]string{
+	return ruffS603RepoWith(t, [][2]string{
 		{"sub/a.py", ruffS603WaiverLine},
 		{"sub/b.py", "y = 1\n"},
 		{"x.py", "z = 2\n"},
 		{"notes.txt", ruffS603WaiverLine},
-	}
+	})
+}
+
+// ruffS603RepoWith makes a git repository that tracks files, each a slash path and a body; the
+// folders of a path are made. Every file is regular, on disk and in the index.
+func ruffS603RepoWith(t *testing.T, files [][2]string) string {
+	t.Helper()
+	root := t.TempDir()
+	testsupport.InitGitRepoWithOrigin(t, root, "")
 	add := []string{"add", "--"}
 	for index := 0; index < len(files); index++ {
-		ruffS603PlantBody([]byte(files[index][1]))(t, filepath.Join(root, filepath.FromSlash(files[index][0])))
+		path := filepath.Join(root, filepath.FromSlash(files[index][0]))
+		// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a folder the test writes files into needs the owner execute bit; 0o700 is least privilege
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		ruffS603PlantBody([]byte(files[index][1]))(t, path)
 		add = append(add, files[index][0])
 	}
 	testsupport.RunFixtureGit(t, root, add)
@@ -400,6 +441,9 @@ func TestTrackedRuffS603Paths(t *testing.T) {
 	cases := []ruffS603ScanCase{
 		{"regular files list the waived one", ruffS603PlantBody([]byte("z = 3\n")), nil, ruffS603ScanFiles, only},
 		{"regular file with a waiver is listed after it", ruffS603PlantBody(waiver), nil, ruffS603ScanFiles, []string{"sub/a.py", "x.py"}},
+		{"upper-case waiver is listed", ruffS603PlantBody([]byte("x = f()  # NOQA: S603\n")), nil, ruffS603ScanFiles, []string{"sub/a.py", "x.py"}},
+		{"bare noqa is listed", ruffS603PlantBody([]byte("x = f()  # noqa\n")), nil, ruffS603ScanFiles, []string{"sub/a.py", "x.py"}},
+		{"noqa for another code is not listed", ruffS603PlantBody([]byte("x = f()  # noqa: E501\n")), nil, ruffS603ScanFiles, only},
 		{"file of exactly the bound is read", ruffS603PlantBody(atBound), nil, ruffS603ScanFiles, only},
 		{"file deleted on disk holds no waiver", nil, nil, ruffS603ScanFiles, only},
 		{"link whose target is gone holds no waiver", ruffS603PlantDanglingLink, nil, ruffS603ScanFiles, only},
@@ -422,6 +466,58 @@ func TestTrackedRuffS603Paths(t *testing.T) {
 			})
 			if !errors.Is(err, tc.wantErr) {
 				t.Errorf("error = %v, want one wrapping %v", err, tc.wantErr)
+			}
+			if count != tc.wantCount || !slices.Equal(waived, tc.wantWaived) {
+				t.Errorf("count = %d, waived = %q, want %d and %q", count, waived, tc.wantCount, tc.wantWaived)
+			}
+		})
+	}
+}
+
+// ruffS603NameCase is one row of TestTrackedRuffS603PathsKeepsFilenameBytes: the tracked files
+// (path and body), the Python files the scan counts and the slash paths it lists as waived.
+type ruffS603NameCase struct {
+	name       string
+	files      [][2]string
+	wantCount  int
+	wantWaived []string
+}
+
+// Positive: a tracked name keeps its leading space, first in git's listing or not, so its own file
+// is read and its waiver listed, and a twin without the space is a file of its own. Negative: a
+// name that only looks like a waived one lists nothing for it. Boundary: a repository that tracks
+// no Python file counts none, so the reader's "scan that reads nothing" check can fire; the text
+// file holding the same line is not counted.
+func TestTrackedRuffS603PathsKeepsFilenameBytes(t *testing.T) {
+	probe := filepath.Join(t.TempDir(), " probe.py")
+	if err := os.WriteFile(probe, nil, 0o600); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("this Windows host refuses a file name with a leading space: %v", err)
+		}
+		t.Fatal(err)
+	}
+	waiver := ruffS603WaiverLine
+	cases := []ruffS603NameCase{
+		{"leading space is the first name", [][2]string{{" a.py", waiver}, {"b.py", "y = 1\n"}}, 2, []string{" a.py"}},
+		{"leading space beside a twin without it", [][2]string{{" a.py", waiver}, {"a.py", "x = 1\n"}}, 2, []string{" a.py"}},
+		{"twin without the space holds the waiver", [][2]string{{" a.py", "x = 1\n"}, {"a.py", waiver}}, 2, []string{"a.py"}},
+		{"leading and inner spaces below a folder", [][2]string{{"sub/ a b.py", waiver}, {"sub/b.py", "y = 1\n"}}, 2, []string{"sub/ a b.py"}},
+		{"no tracked Python file counts none", [][2]string{{"notes.txt", waiver}}, 0, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := ruffS603RepoWith(t, tc.files)
+			ctx, cancel := context.WithTimeout(t.Context(), ruffS603GitTimeout)
+			defer cancel()
+			var count int
+			var waived []string
+			err := testsupport.RunWithin(t, ruffS603WithinLimit, func() error {
+				var scanErr error
+				count, waived, scanErr = trackedRuffS603Paths(ctx, root)
+				return scanErr
+			})
+			if err != nil {
+				t.Fatal(err)
 			}
 			if count != tc.wantCount || !slices.Equal(waived, tc.wantWaived) {
 				t.Errorf("count = %d, waived = %q, want %d and %q", count, waived, tc.wantCount, tc.wantWaived)

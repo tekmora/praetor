@@ -4,13 +4,38 @@ import errno
 import os
 import subprocess
 
+# Room for a system directory path (MAX_PATH), counted in characters with the final NUL.
+SYSTEM_DIRECTORY_CHARS = 260
+
+
+def _windows_system_directory():
+    """Ask Windows for its system directory; empty where Windows names none."""
+    try:
+        import ctypes
+    # python3-minimal has no ctypes; only Windows has the library this calls.
+    except ImportError:
+        return ""
+    buffer = ctypes.create_unicode_buffer(SYSTEM_DIRECTORY_CHARS)
+    try:
+        size = ctypes.windll.kernel32.GetSystemDirectoryW(buffer, len(buffer))
+    except (AttributeError, OSError):  # ctypes.windll exists on Windows only
+        return ""
+    return buffer.value if 0 < size < len(buffer) else ""
+
 
 def taskkill():
-    """Only the Windows system directory can supply the process tree killer."""
-    root = os.environ.get("SystemRoot", "")
-    if not os.path.isabs(root):
+    """Only the Windows system directory can supply the process tree killer.
+
+    Windows names the directory first. The inherited SystemRoot answers where Windows cannot, and
+    no lookup on PATH ever does: a caller that gets the error kills the direct child alone.
+    """
+    folder = _windows_system_directory()
+    if not folder:
+        root = os.environ.get("SystemRoot", "")
+        folder = os.path.join(root, "System32") if os.path.isabs(root) else ""
+    if not os.path.isabs(folder):
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), "taskkill.exe")
-    return os.path.join(root, "System32", "taskkill.exe")
+    return os.path.join(folder, "taskkill.exe")
 
 
 def _direct(args, options):

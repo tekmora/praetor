@@ -38,10 +38,12 @@ CALLS = {
     "common": (
         "HookBudget",
         "HookError",
+        "clean_env",
         "missing_tool_line",
         "prepare_checkpoint_session",
         "refuse_after",
         "require_tool",
+        "resolved_relative_to",
         "run_bounded",
         "session_root",
     ),
