@@ -1,0 +1,3 @@
+type: fixed
+title: 'A review on a pull request no longer cancels its Platform Neutrality run or starts a second macOS and Windows matrix: a review event runs the Review gate only, in a concurrency group of its own, and the review-hold release reruns a held run of either event'
+issue: '#2089'

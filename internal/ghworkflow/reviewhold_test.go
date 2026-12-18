@@ -412,13 +412,23 @@ func reviewCountCalls(number string, threadPages, checkPages int, statuses bool)
 	return calls
 }
 
-// reviewReleaseCalls describes each phase reached after listing open pull requests.
+// reviewReleaseCalls describes each phase of the pull_request run's scan reached after listing
+// open pull requests, followed by the run lookup of the pull_request_review scan.
 func reviewReleaseCalls(number string, phase int) [][]string {
-	calls := [][]string{reviewRESTCall("actions/workflows/portability.yml/runs?event=pull_request&head_sha=head", 1)}
+	return append(reviewRunCalls(number, "pull_request", phase, true), reviewRunCalls(number, "pull_request_review", 0, true)...)
+}
+
+// reviewRunCalls describes each phase of one event's run scan: the run lookup (0), the held-run
+// job and annotation reads (1, failed runs only), the recount (2), both revalidations (3, 4) and
+// the rerun (5).
+func reviewRunCalls(number, event string, phase int, failed bool) [][]string {
+	calls := [][]string{reviewRESTCall("actions/workflows/portability.yml/runs?event="+event+"&head_sha=head", 1)}
 	if phase == 0 {
 		return calls
 	}
-	calls = append(calls, reviewRESTCall("actions/runs/42/attempts/1/jobs", 1), reviewRESTCall("check-runs/7/annotations", 1))
+	if failed {
+		calls = append(calls, reviewRESTCall("actions/runs/42/attempts/1/jobs", 1), reviewRESTCall("check-runs/7/annotations", 1))
+	}
 	if phase == 1 {
 		return calls
 	}
@@ -566,6 +576,51 @@ func TestReviewHoldRelease(t *testing.T) {
 	}
 }
 
+// reviewEventRun builds the newest portability run of event on the fixture head for pull request 1.
+func reviewEventRun(event, conclusion string, attempt int) string {
+	return `{"workflow_runs":[{"id":42,"run_number":8,"run_attempt":` + strconv.Itoa(attempt) +
+		`,"head_sha":"head","event":"` + event + `","status":"completed","conclusion":"` + conclusion +
+		`","pull_requests":[{"number":1}]}]}`
+}
+
+// TestReviewHoldReleaseEvents covers the two scanned events and the cancelled-run bound.
+// Positive: a held review-event run, a held pull_request run and a cancelled pull_request run of
+// attempt 1 with zero counts are rerun. Negative: the cancelled run at attempt 2, with an open
+// thread or on a draft, and a green run, are not. Boundary: a cancelled review-event run is not.
+func TestReviewHoldReleaseEvents(t *testing.T) {
+	openThread := `{"data":{"repository":{"pullRequest":{"headRefOid":"head","reviewThreads":{"nodes":[{"isResolved":false}],"pageInfo":{"hasNextPage":false}}}}}}`
+	cases := []struct {
+		name                 string
+		files                map[string]string
+		rerun, prFailed      bool
+		prPhase, reviewPhase int
+	}{
+		{"held review-event run", map[string]string{"runs.json": reviewEventRun("pull_request_review", "failure", 1)}, true, true, 0, 5},
+		{"held pull_request run", map[string]string{"runs.json": reviewEventRun("pull_request", "failure", 1)}, true, true, 5, 0},
+		{"held, open thread", map[string]string{"runs.json": reviewEventRun("pull_request_review", "failure", 1), "threads.json": openThread}, false, true, 0, 2},
+		{"held, now a draft", map[string]string{"runs.json": reviewEventRun("pull_request", "failure", 1), "current-pr.json": `{"state":"open","draft":true,"head":{"sha":"head"}}`}, false, true, 4, 0},
+		{"green run", map[string]string{"runs.json": reviewEventRun("pull_request", "success", 1)}, false, false, 0, 0},
+		{"cancelled pull_request run", map[string]string{"runs.json": reviewEventRun("pull_request", "cancelled", 1)}, false, false, 0, 0},
+		{"cancelled review-event run", map[string]string{"runs.json": reviewEventRun("pull_request_review", "cancelled", 1)}, false, false, 0, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := reviewFixtures(t)
+			for name, data := range tc.files {
+				writeReviewFixture(t, dir, name, data)
+			}
+			want := append([][]string{reviewRESTCall("pulls?state=open&sort=created&direction=asc", 1)}, reviewRunCalls("1", "pull_request", tc.prPhase, tc.prFailed)...)
+			want = append(want, reviewRunCalls("1", "pull_request_review", tc.reviewPhase, true)...)
+			reruns := ""
+			if tc.rerun {
+				reruns = "42\n"
+			}
+			assertReviewReleasePass(t, dir, "schedule", reruns)
+			assertReviewCalls(t, dir, want)
+		})
+	}
+}
+
 // reviewForkRun builds a failed fork run without a pull-request association.
 func reviewForkRun(repository, sha string) string {
 	return `{"workflow_runs":[{"id":42,"run_number":8,"run_attempt":1,"head_sha":"` + sha +
@@ -621,7 +676,7 @@ func TestReviewHoldReleaseLargePayload(t *testing.T) {
 	}
 	out, err := runReviewScript(t, dir, reviewHoldReleaseScript)
 	want := [][]string{reviewRESTCall("pulls?state=open&sort=created&direction=asc", 1)}
-	want = append(want, reviewReleaseCalls("1", 1)...)
+	want = append(want, reviewRunCalls("1", "pull_request", 1, true)...)
 	want = append(want, reviewCountCalls("1", 1, 2, true)...)
 	want = append(want, reviewReleaseCalls("1", 5)[6:]...)
 	assertReviewCalls(t, dir, want)
@@ -689,7 +744,8 @@ func updateReviewHoldPortability(t *testing.T, data []byte) []byte {
 	if matches := pattern.FindAll(data, -1); len(matches) != 1 {
 		t.Fatalf("rendered barrier steps=%d; want 1 (review-gate only)", len(matches))
 	}
-	updated := pattern.ReplaceAllString(string(data), RenderReviewHoldStep(false))
+	// Literal: the rendered step holds $owner and $name, which ReplaceAllString expands as groups.
+	updated := pattern.ReplaceAllLiteralString(string(data), RenderReviewHoldStep(false))
 	if err := os.WriteFile("../../.github/workflows/portability.yml", []byte(updated), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -766,7 +822,7 @@ func TestReviewHoldReleaseReadFailure(t *testing.T) {
 	dir := reviewFixtures(t)
 	writeReviewFixture(t, dir, "read-error", "")
 	out, err := runReviewScript(t, dir, reviewHoldReleaseScript)
-	want := append([][]string{reviewRESTCall("pulls?state=open&sort=created&direction=asc", 1)}, reviewReleaseCalls("1", 1)...)
+	want := append([][]string{reviewRESTCall("pulls?state=open&sort=created&direction=asc", 1)}, reviewRunCalls("1", "pull_request", 1, true)...)
 	want = append(want, reviewCountCalls("1", 1, 0, false)...)
 	assertReviewCalls(t, dir, want)
 	if err == nil || !strings.Contains(out, "thread read failed") {
