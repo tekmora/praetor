@@ -110,14 +110,45 @@ func trackedRuffS603Paths(ctx context.Context, root string) (int, []string, erro
 	return len(names), waived, nil
 }
 
+// ruffS603HoldsGitEntry reports whether root holds a .git entry of its own, a folder (a checkout)
+// or a file (a linked worktree or a submodule). Only root is asked, never a parent, so a checkout
+// that encloses a copy cannot answer for it. The entry is read with Lstat, so a link whose target
+// is gone still counts: git then fails on it, and the scan reports that failure. A lookup that
+// fails for any reason but a missing entry is an error, never "no entry", since a caller that
+// skipped on it would pass a checkout it could not read. util.GitWorktreePresent is no fit: it
+// walks the ancestors and skips a folder without a HEAD, where this answers for root alone.
+func ruffS603HoldsGitEntry(root string) (bool, error) {
+	_, err := os.Lstat(filepath.Join(root, ".git"))
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, fs.ErrNotExist):
+		return false, nil
+	default:
+		return false, fmt.Errorf("look for the .git entry of %s: %w", root, err)
+	}
+}
+
 // TestRuffS603WaiversHaveLiveEntries is the reader of the S603 exception entries: it reads this
 // repository's manifest and tracked Python files, and fails on a noqa S603 comment without a live
 // entry, on an expired entry and on a stale entry. When it fails after an entry's expires day, the
 // waiver needs review: renew the entry with a new answer or remove the noqa comment.
+//
+// The scan lists the tracked files through git, so it needs a checkout. The owner overlay replay
+// (internal/operationalsync) runs this package in a copy of the tracked files without a .git
+// entry; there the test skips and says why, and the run in the real checkout reads the files. A
+// root with a .git entry always scans, and every git error then fails the test.
 func TestRuffS603WaiversHaveLiveEntries(t *testing.T) {
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatal(err)
+	}
+	hasGit, err := ruffS603HoldsGitEntry(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasGit {
+		t.Skipf("%s holds no .git entry: it is a copy of the tracked files (the owner overlay replay copies tracked files only), not a checkout, so git cannot list them; the run in the real checkout scans them", root)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), ruffS603GitTimeout)
 	defer cancel()
@@ -396,6 +427,82 @@ func TestTrackedRuffS603Paths(t *testing.T) {
 				t.Errorf("count = %d, waived = %q, want %d and %q", count, waived, tc.wantCount, tc.wantWaived)
 			}
 		})
+	}
+}
+
+// ruffS603GitEntryCase is one row of TestRuffS603HoldsGitEntry; plant puts the .git entry at the
+// path it is given (nil leaves none) and want is the answer for the root that holds it.
+type ruffS603GitEntryCase struct {
+	name  string
+	plant ruffS603Plant
+	want  bool
+}
+
+// Positive: a .git folder (a checkout) and a .git file (a linked worktree or a submodule) each
+// count as an entry. Negative: a root without a .git entry holds none, the shape of the copied
+// tree in the owner overlay replay. Boundary: the entry is read with Lstat, so a link whose target
+// is gone is still an entry; git then fails on it and the scan reports that, never skips it.
+func TestRuffS603HoldsGitEntry(t *testing.T) {
+	cases := []ruffS603GitEntryCase{
+		{".git folder is an entry", ruffS603PlantFolder, true},
+		{".git file is an entry", ruffS603PlantBody([]byte("gitdir: /elsewhere/.git/worktrees/x\n")), true},
+		{"link whose target is gone is an entry", ruffS603PlantDanglingLink, true},
+		{"no .git entry is none", nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			if tc.plant != nil {
+				tc.plant(t, filepath.Join(root, ".git"))
+			}
+			got, err := ruffS603HoldsGitEntry(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Errorf("holds a .git entry = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Boundary: only the root is asked. A .git entry in the folder above a copy does not make the copy
+// a checkout, so an enclosing checkout cannot hide that the copy has none.
+func TestRuffS603HoldsGitEntryIgnoresParents(t *testing.T) {
+	parent := t.TempDir()
+	ruffS603PlantFolder(t, filepath.Join(parent, ".git"))
+	root := filepath.Join(parent, "copy")
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a folder whose .git entry is looked up needs the owner search bit; 0o700 is least privilege
+	if err := os.Mkdir(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ruffS603HoldsGitEntry(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got {
+		t.Error("a .git entry above the root was read as the root's own")
+	}
+}
+
+// Negative: a lookup that fails for a reason other than a missing entry is an error, not "no
+// entry". The root is a folder without the search bit (mode 0o600, as ruffS603PlantFolder makes
+// it), so Lstat of its .git entry is refused; a skip on that answer would pass a checkout the test
+// could not read. A host that does not enforce folder modes (root, or ACL protection on Windows)
+// skips with its reason, since the refusal cannot be provoked there.
+func TestRuffS603HoldsGitEntryLookupFails(t *testing.T) {
+	testsupport.SkipIfDirectoryModeUnenforced(t)
+	root := filepath.Join(t.TempDir(), "root")
+	ruffS603PlantFolder(t, root)
+	got, err := ruffS603HoldsGitEntry(root)
+	if err == nil {
+		t.Fatal("a lookup that was refused returned no error")
+	}
+	if got {
+		t.Error("a lookup that was refused reported an entry")
+	}
+	if !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("error = %v, want one wrapping %v", err, fs.ErrPermission)
 	}
 }
 
