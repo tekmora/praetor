@@ -5,12 +5,15 @@
 package config
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -63,8 +66,11 @@ func ruffS603Findings(waived []string, entries []Exception, today time.Time) []s
 }
 
 // readRuffS603File returns the body of one tracked file through util.ReadFileLimited, which
-// refuses a file larger than the bound and joins the close error into its answer. A tracked file
-// that is gone from the working tree (a staged deletion) holds no waiver.
+// refuses a file larger than the bound (util.ErrFileTooLarge) and a file that is not regular, such
+// as a folder, a FIFO or a device (util.ErrNotRegularFile, before any open, so a named pipe cannot
+// block the reader), and joins the close error into its answer. A tracked file that is gone from
+// the working tree (a staged deletion, or a link whose target is gone) holds no waiver: no body
+// and no error.
 func readRuffS603File(path string) ([]byte, error) {
 	body, err := util.ReadFileLimited(path, maxRuffS603Bytes)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -196,5 +202,127 @@ func TestRuffS603WaiverPattern(t *testing.T) {
 		if got := ruffS603Waiver.MatchString(tc.line); got != tc.want {
 			t.Errorf("%q matches = %v, want %v", tc.line, got, tc.want)
 		}
+	}
+}
+
+// ruffS603ReadCase is one row of TestReadRuffS603File. setup builds the path to read below dir
+// and skips the row, with its reason, where the platform cannot build it. want is the body the
+// reader must return (nil where it must return none), wantErr the sentinel its error must wrap
+// (nil where it must return no error).
+type ruffS603ReadCase struct {
+	name    string
+	setup   func(t *testing.T, dir string) string
+	want    []byte
+	wantErr error
+}
+
+// ruffS603Absent names a path below dir that no file holds.
+func ruffS603Absent(_ *testing.T, dir string) string {
+	return filepath.Join(dir, "absent.py")
+}
+
+// ruffS603Body returns a setup that writes body to a regular file below dir and names it.
+func ruffS603Body(body []byte) func(t *testing.T, dir string) string {
+	return func(t *testing.T, dir string) string {
+		t.Helper()
+		path := filepath.Join(dir, "body.py")
+		if err := os.WriteFile(path, body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+}
+
+// ruffS603Folder names a folder below dir.
+func ruffS603Folder(t *testing.T, dir string) string {
+	t.Helper()
+	path := filepath.Join(dir, "folder.py")
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// ruffS603FIFO names a named pipe below dir. A FIFO cannot sit at a filesystem path on Windows,
+// so the row is skipped there with that reason (HISS-21); the folder row still covers the refusal
+// of a non-regular file on every platform. A mkfifo that is missing or that does not create a
+// named pipe skips the row as well, never passes it.
+func ruffS603FIFO(t *testing.T, dir string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("a FIFO cannot sit at a filesystem path on Windows; the folder row covers the refusal of a non-regular file there")
+	}
+	path := filepath.Join(dir, "pipe.py")
+	if _, err := util.RunCommand(t.Context(), "", "mkfifo", path); err != nil {
+		t.Skipf("mkfifo unavailable on this platform: %v", err)
+	}
+	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeNamedPipe == 0 {
+		t.Skipf("mkfifo did not create a named pipe on this platform (%v)", err)
+	}
+	return path
+}
+
+// ruffS603DanglingLink names a symbolic link below dir whose target does not exist.
+func ruffS603DanglingLink(t *testing.T, dir string) string {
+	t.Helper()
+	path := filepath.Join(dir, "dangling.py")
+	if err := os.Symlink(filepath.Join(dir, "gone.py"), path); err != nil {
+		t.Skipf("symbolic links unavailable on this platform: %v", err)
+	}
+	return path
+}
+
+// readRuffS603Within runs readRuffS603File on its own goroutine and fails the test when it does
+// not return in time, so a reader that opens a FIFO fails here at the limit and does not hang the
+// test binary (HISS-02).
+func readRuffS603Within(t *testing.T, path string) ([]byte, error) {
+	t.Helper()
+	const limit = 10 * time.Second
+	type answer struct {
+		body []byte
+		err  error
+	}
+	done := make(chan answer, 1)
+	go func() {
+		body, err := readRuffS603File(path)
+		done <- answer{body, err}
+	}()
+	select {
+	case got := <-done:
+		return got.body, got.err
+	case <-time.After(limit):
+		t.Fatalf("readRuffS603File(%q) did not return within %s", path, limit)
+		return nil, nil
+	}
+}
+
+// Positive: a small regular file and one of exactly the bound return their body. Negative: a file
+// one byte over the bound, a folder and a FIFO each fail with their util sentinel and return no
+// body. Boundary: maxRuffS603Bytes passes and maxRuffS603Bytes+1 fails; an absent file (a staged
+// deletion) and a link whose target is gone return no body and no error, since they hold no
+// waiver, and that answer must not swallow the other refusals.
+func TestReadRuffS603File(t *testing.T) {
+	small := []byte("x = f()  # noqa: S603\n")
+	atBound := bytes.Repeat([]byte("a"), maxRuffS603Bytes)
+	overBound := bytes.Repeat([]byte("a"), maxRuffS603Bytes+1)
+	cases := []ruffS603ReadCase{
+		{"small regular file returns its body", ruffS603Body(small), small, nil},
+		{"file of exactly the bound returns its body", ruffS603Body(atBound), atBound, nil},
+		{"file one byte over the bound is refused", ruffS603Body(overBound), nil, util.ErrFileTooLarge},
+		{"absent file holds no waiver", ruffS603Absent, nil, nil},
+		{"link whose target is gone holds no waiver", ruffS603DanglingLink, nil, nil},
+		{"folder is refused", ruffS603Folder, nil, util.ErrNotRegularFile},
+		{"FIFO is refused without opening it", ruffS603FIFO, nil, util.ErrNotRegularFile},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := readRuffS603Within(t, tc.setup(t, t.TempDir()))
+			if !errors.Is(err, tc.wantErr) {
+				t.Errorf("error = %v, want one wrapping %v", err, tc.wantErr)
+			}
+			if (got == nil) != (tc.want == nil) || !bytes.Equal(got, tc.want) {
+				t.Errorf("body = %d bytes (nil: %v), want %d bytes (nil: %v)", len(got), got == nil, len(tc.want), tc.want == nil)
+			}
+		})
 	}
 }
