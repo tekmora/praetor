@@ -26,8 +26,9 @@ a decision object on stdout, so the launcher prints the one the engine's agy enc
 for a skip. The gate is then not enforced, and the reason says so. A version-skewed or
 missing engine never blocks the client. docs/guides/agent-hooks.md describes the rollout.
 
-A missing launch.py beside this file is a broken installation, not skew: the call is refused
-in the form its event reads (refusal), with the reason on stderr.
+A missing or unusable launch.py beside this file (one that does not import, or lacks a callable
+run or popen) is a broken installation, not skew: the call is refused in the form its event
+reads (refusal), with the reason on stderr.
 
 The AGY plugin carries a byte-identical copy of this file at
 .agents/plugins/praetor/praetor_hook.py: AGY runs a plugin's hooks from the plugin directory,
@@ -69,7 +70,7 @@ PROCEED = {
     ("agy", "prompt"): "{}\n",
     ("agy", "stop"): "{}\n",
 }
-REFUSED = "praetor hook: launch.py missing, call refused"
+REFUSED = "praetor hook: launch.py missing or unusable, call refused"
 
 
 def read_stdin(limit):
@@ -131,7 +132,7 @@ def continued(pair, payload):
 
 
 def refusal(pair, payload):
-    """(stdout, exit code) of a call refused for lack of launch.py, in the form its event reads.
+    """(stdout, exit code) of a call refused for lack of a usable launch.py, as its event reads it.
 
     The forms are the engine's own refusals (internal/agenthook). AGY always answers on stdout
     with exit 0: a pre-tool or pre-dispatch deny, a stop that continues the agent only once
@@ -161,8 +162,8 @@ def emit(answer):
 
 
 def refuse_missing_launch(argv):
-    """Answer a call whose launch.py is missing: the reason on stderr, the answer of its event
-    on stdout; a malformed registration fails closed. The exit code."""
+    """Answer a call whose launch.py is missing or unusable: the reason on stderr, the answer of its
+    event on stdout; a malformed registration fails closed. The exit code."""
     sys.stderr.write(REFUSED + "\n")
     if not well_formed(argv):
         return 2
@@ -172,11 +173,20 @@ def refuse_missing_launch(argv):
 
 
 def load_launch():
-    """The launch module beside this file's helpers, or None when launch.py is missing."""
+    """The launch module beside this file's helpers, or None when launch.py is missing or unusable.
+
+    Unusable is a file that does not import, or one that lacks a callable run or popen."""
     if not (SCRIPTS / "launch.py").is_file():
         return None
     sys.path.insert(0, str(SCRIPTS))
-    return importlib.import_module("launch")
+    try:
+        module = importlib.import_module("launch")
+    # A broken launch.py raises whatever its text raises, and SystemExit would end the hook with
+    # an exit code of its own choosing: each one means the call is refused, never a traceback.
+    except (Exception, SystemExit):  # noqa: BLE001  refuse_missing_launch names the file
+        return None
+    needed = ("run", "popen")
+    return module if all(callable(getattr(module, name, None)) for name in needed) else None
 
 
 launch = load_launch()
@@ -306,7 +316,7 @@ def main(argv, root=ROOT, which=shutil.which, run=None, stdin=None):
 
 
 def entry(argv):
-    """The exit code of one call: refused when launch.py is missing, else the launcher's own."""
+    """The exit code of one call: refused without a usable launch.py, else the launcher's own."""
     if launch is None:
         return refuse_missing_launch(argv)
     return main(argv)

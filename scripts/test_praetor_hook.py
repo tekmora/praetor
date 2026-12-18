@@ -65,7 +65,17 @@ def copy_launcher(root):
 CLIENT_FILES = (".claude/settings.json", ".codex/hooks.json", ".gemini/settings.json",
                 ".agents/plugins/praetor/hooks.json")
 TRACKED_ROW = re.compile(r'praetor_hook\.py\\?"? ([a-z-]+) ([a-z-]+)')
-REFUSED = "praetor hook: launch.py missing, call refused"
+REFUSED = "praetor hook: launch.py missing or unusable, call refused"
+# Texts of a launch.py that sits beside the launcher and cannot serve it.
+UNUSABLE_LAUNCH = {
+    "empty": "",
+    "syntax error": "def run(:\n",
+    "no popen": "def run(*args, **options):\n    return None\n",
+    "popen is not callable": "def run(*args, **options):\n    return None\n\npopen = None\n",
+    "run is not callable": "run = 1\n\ndef popen(*args, **options):\n    return None\n",
+    "raises on import": 'raise RuntimeError("cut short")\n',
+    "exits on import": "import sys\nsys.exit(0)\n",
+}
 # What each AGY event reads when the launcher cannot run: the engine's own refusal of it.
 AGY_REFUSALS = {
     "pre-tool": {"decision": "deny", "reason": REFUSED},
@@ -397,6 +407,18 @@ class MissingLaunchModule(unittest.TestCase):
 
     def test_every_tracked_event_is_refused_in_its_own_form(self):
         """AGY reads a JSON decision with exit 0; every other client reads exit 2 and stderr."""
+        self.assert_every_event_refused()
+
+    def test_an_unusable_launch_module_is_refused_in_the_same_form(self):
+        """A launch.py that is empty, does not parse, raises, exits on import or lacks a callable
+        run or popen is no better than none: no traceback, no exit 1 that a client reads as go on."""
+        for label, text in UNUSABLE_LAUNCH.items():
+            (self.root / "launch.py").write_text(text, encoding="utf-8")
+            with self.subTest(launch=label):
+                self.assert_every_event_refused()
+
+    def assert_every_event_refused(self):
+        """Run every tracked pair against the launcher as it stands and check its own form."""
         for client, event in tracked_pairs():
             with self.subTest(pair=(client, event)):
                 result = self.call([client, event])

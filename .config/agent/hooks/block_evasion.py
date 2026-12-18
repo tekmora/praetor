@@ -4,7 +4,6 @@ PreToolUse & Local Git Hook Evasion Blocker
 Enforces HISS by intercepting attempts to bypass Git hooks, linters, or verification gates.
 """
 
-import importlib
 import sys
 import os
 import re
@@ -13,18 +12,14 @@ from pathlib import Path
 import shutil
 import subprocess
 
-SCRIPTS = Path(__file__).resolve().parents[2] / "lefthook/scripts"
+if __name__ == "__main__":  # an uncaught import error exits 1, which a client reads as "go on"
+    import helper_guard
 
+    if code := helper_guard.refusal():
+        sys.exit(code)
 
-def load_launch():
-    """The launch module of the lefthook scripts, or None when launch.py is missing."""
-    if not (SCRIPTS / "launch.py").is_file():
-        return None
-    sys.path.insert(0, str(SCRIPTS))
-    return importlib.import_module("launch")
-
-
-launch = load_launch()
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lefthook/scripts"))
+import launch
 
 MAX_INPUT_BYTES = 1 << 20
 MAX_REASON_BYTES = 4096
@@ -860,9 +855,6 @@ def read_json_command(stream) -> str:
 
 
 def main():
-    if launch is None:
-        sys.stderr.write("[BLOCKED BY HISS] launch.py missing, call refused.\n")
-        sys.exit(2)
     if not audit_environment():
         sys.exit(1)
 

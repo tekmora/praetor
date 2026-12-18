@@ -444,7 +444,10 @@ looked up on `PATH`. `LaunchTests` in `.config/lefthook/scripts/test_checkpoint.
 kind of program (relative and empty `PATH` entries, the child's directory, `..` before a missing
 folder, a file without execute permission) both through `subprocess` and through `launch.py`, and
 requires the same result or the same exception type and errno. The standalone interceptor
-rendered by `blockEvasionTemplate` runs no child process and needs no checkpoint files.
+rendered by `blockEvasionTemplate` runs no child process and needs no checkpoint files. A script of
+`.config/agent/hooks/` that imports these helpers refuses the call, with exit 2, when one of them is
+missing or unusable: `helper_guard.py` is the one place that checks them (see
+[agent hooks](agent-hooks.md)).
 
 A plain adoption upgrades an unedited bundle and installs the new helpers. If a local
 edit to `common.py` blocks the upgrade, adoption preserves it and names the missing
