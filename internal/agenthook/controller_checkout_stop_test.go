@@ -200,20 +200,39 @@ var stopClientsWithoutMessage = map[string]string{"agy": "Antigravity"}
 func TestControllerCheckout_Boundary_GuidesNameStopClientsWithoutAFinalMessage(t *testing.T) {
 	for _, guide := range [...]string{"controller-checkout.md", "agent-hooks.md"} {
 		paragraph := stopEventParagraph(t, guide)
-		for _, row := range registrationTable {
-			if _, judged := questionTools[row.Client]; row.Event != EventStop || judged {
-				continue
-			}
-			name, ok := stopClientsWithoutMessage[row.Client]
-			if !ok {
-				t.Fatalf("%s has a stop row and no final message: name it in stopClientsWithoutMessage and the guides", row.Client)
-			}
-			reason := evaluateStopQuestionForRole(row, Canonical{Return: proseQuestion}, sessionRole{outside: true}).Reason
-			for _, want := range [...]string{name, "`" + reason + "`"} {
-				if reason == "" || !strings.Contains(paragraph, want) {
-					t.Errorf("%s: the stop-event paragraph does not say %q (reason %q): %s", guide, want, reason, paragraph)
-				}
-			}
+		for _, row := range stopRowsWithoutMessage() {
+			assertParagraphNamesStopSkip(t, guide, paragraph, row)
+		}
+	}
+}
+
+// stopRowsWithoutMessage returns the registered stop rows of the clients that have no
+// structured question tool, so no final message to judge.
+func stopRowsWithoutMessage() []Registration {
+	var rows []Registration
+	for _, row := range registrationTable {
+		if _, judged := questionTools[row.Client]; row.Event == EventStop && !judged {
+			rows = append(rows, row)
+		}
+	}
+	return rows
+}
+
+// assertParagraphNamesStopSkip fails unless paragraph of guide names the client of row by its
+// display name and quotes the skip reason the engine returns for that row.
+func assertParagraphNamesStopSkip(t *testing.T, guide, paragraph string, row Registration) {
+	t.Helper()
+	name, ok := stopClientsWithoutMessage[row.Client]
+	if !ok {
+		t.Fatalf("%s has a stop row and no final message: name it in stopClientsWithoutMessage and the guides", row.Client)
+	}
+	reason := evaluateStopQuestionForRole(row, Canonical{Return: proseQuestion}, sessionRole{outside: true}).Reason
+	if reason == "" {
+		t.Fatalf("%s: the stop row of %s states no skip reason", guide, row.Client)
+	}
+	for _, want := range [...]string{name, "`" + reason + "`"} {
+		if !strings.Contains(paragraph, want) {
+			t.Errorf("%s: the stop-event paragraph does not say %q (reason %q): %s", guide, want, reason, paragraph)
 		}
 	}
 }
