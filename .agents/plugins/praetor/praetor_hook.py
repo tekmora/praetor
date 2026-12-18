@@ -32,9 +32,11 @@ the call is refused in the form its event reads (refusal), with the reason on st
 says what it left undone, because only this launcher knows: the dispatch receipt of a Claude Agent
 launch is the engine's comparison of the launch prompt with the read-only projection, so a
 refused receipt names the launch as unchecked (unchecked_launch); the abort of a dispatch and the
-return of an agent are what free their correlation row, so a refused one asks helper_guard.py,
+return of an agent are what free their correlation row, so a refused abort, and a refused return
+that is the agent's second (the first keeps the agent running, its row held), ask helper_guard.py,
 beside this file in a checkout, to mark the row doomed (leave_doomed_marker) and the engine evicts
-it before any live agent's binding.
+it before any live agent's binding. What a refusal leaves undone is said on a best-effort basis: a
+notice or a marker that fails is one stderr line, never a change of the answer (note_undone).
 
 The AGY plugin carries a byte-identical copy of this file at
 .agents/plugins/praetor/praetor_hook.py: AGY runs a plugin's hooks from the plugin directory,
@@ -86,6 +88,11 @@ SMOKE_DETAIL = 300
 # dispatch receipt, and the release rows with the payload member that names the row they free.
 RECEIPT = ("claude", "dispatch-receipt")
 RELEASES = {("claude", "dispatch-abort"): "tool_use_id", ("claude", "post-return"): "agent_id"}
+# The return of an agent frees its row only as the agent's last: a refused first return (exit 2)
+# keeps the agent running and its row in use, so it is the repeated return that is doomed.
+RETURN = ("claude", "post-return")
+# The most a notice of an error in note_undone says on stderr.
+NOTE_DETAIL = 300
 # The launched agent's name in the unchecked-launch line is cut to this many output characters,
 # from at most LABEL_SCAN characters of the payload's text.
 LABEL_LIMIT = 80
@@ -217,7 +224,11 @@ def unchecked_launch(pair, payload):
     rewritten read-only prompt; with it unrun the launch is unchecked, and only the parent can
     stop an agent whose brief asked for read-only work without its projected context. The line
     names the agent by its description (its tool_use_id without one) and by the native agentId of
-    the launch receipt when the payload holds it. "" for any other row, tool or event."""
+    the launch receipt when the payload holds it. "" for any other row, tool or event.
+
+    When this file is itself the one a hook script cannot load, helper_guard.py says the same line
+    (its unchecked_launch repeats this one with the standard library alone); test_checkpoint.py
+    (test_helper_guard_says_the_unchecked_launch_the_launcher_says) holds the two equal."""
     document = payload_object(payload)
     if tuple(pair) != RECEIPT or document.get("tool_name") != "Agent":
         return ""
@@ -255,10 +266,11 @@ def leave_doomed_marker(pair, payload):
 
     The engine did not run, so the row stays; the marker lets the engine evict it before the
     binding of an unrelated live agent (internal/agenthook doomed rows). The row is named by the
-    payload's session_id and the member RELEASES gives, never guessed. A guard that cannot be
+    payload's session_id and the member RELEASES gives, never guessed. A return that is the
+    agent's first leaves none: the agent runs on and its row is live. A guard that cannot be
     loaded leaves no marker, and the line says so."""
     key = RELEASES.get(tuple(pair))
-    if key is None:
+    if key is None or (tuple(pair) == RETURN and not continued(pair, payload)):
         return
     guard = load_guard()
     if guard is None:
@@ -269,21 +281,35 @@ def leave_doomed_marker(pair, payload):
     guard.mark_doomed(pair[0], document.get("session_id"), document.get(key), key)
 
 
+def note_undone(pair, payload):
+    """Say what the refusal of pair left undone: the unchecked launch of a receipt
+    (unchecked_launch), the doomed row of a release (leave_doomed_marker).
+
+    Best effort: whatever raises here (a .git pointer with a NUL in it, a store that cannot be
+    read) is one stderr line, because the answer the client reads must still be given: an
+    exception that escaped would end the call with exit 1, which a client reads as "go on"."""
+    try:
+        line = unchecked_launch(pair, payload)
+        if line:
+            sys.stderr.write(line + "\n")
+        leave_doomed_marker(pair, payload)
+    except Exception as error:  # noqa: BLE001  the answer is owed whatever the notice costs
+        detail = f"{type(error).__name__}: {error}"[:NOTE_DETAIL]
+        sys.stderr.write(f"praetor hook: refusal notice incomplete: {detail}\n")
+
+
 def refuse_missing_launch(argv):
     """Answer a call whose launch.py is missing or unusable: the reason on stderr, the answer of its
     event on stdout; a malformed registration fails closed. The exit code.
 
-    The reason line is followed by what the refusal left undone (unchecked_launch for a receipt,
-    leave_doomed_marker for the release of a row)."""
+    The reason line is followed by what the refusal left undone (note_undone), and the answer is
+    given whatever that costs."""
     sys.stderr.write(REFUSED + "\n")
     if not well_formed(argv):
         return 2
     payload = drain(read_stdin)
     answer, code = refusal(tuple(argv), payload)
-    line = unchecked_launch(argv, payload)
-    if line:
-        sys.stderr.write(line + "\n")
-    leave_doomed_marker(argv, payload)
+    note_undone(argv, payload)
     emit(answer)
     return code
 

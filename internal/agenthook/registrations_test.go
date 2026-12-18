@@ -451,19 +451,35 @@ func scriptSeconds(t *testing.T, path, name string) time.Duration {
 // LF text; mixed endings and a lone carriage return stay an error
 // (util.NormalizeLineEndingsStrict), never a match.
 func launcherConstant(source []byte, name string) (time.Duration, error) {
-	text, _, err := util.NormalizeLineEndingsStrict(string(source))
+	value, err := pythonAssignment(source, name)
 	if err != nil {
 		return 0, err
 	}
-	match := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(name) + ` = (\d+)$`).FindStringSubmatch(text)
-	if match == nil {
-		return 0, fmt.Errorf("no %s = <seconds> line", name)
+	if !regexp.MustCompile(`^\d+$`).MatchString(value) {
+		return 0, fmt.Errorf("%s = %s is no <seconds> value", name, value)
 	}
-	seconds, err := strconv.Atoi(match[1])
+	seconds, err := strconv.Atoi(value)
 	if err != nil {
 		return 0, fmt.Errorf("%s: %w", name, err)
 	}
 	return time.Duration(seconds) * time.Second, nil
+}
+
+// pythonAssignment reads the text after `name = ` of the module-level line of Python source that
+// assigns name: the one reader of the hook scripts' constants (launcherConstant takes seconds from
+// it, TestDoomedMarkerSpellingIsThePythonOne the spellings the engine shares). The source is read
+// from its LF text, as launcherConstant documents; the assignment sits on one line, from the
+// start of the line to its end, and a name that only shares a prefix with another is not it.
+func pythonAssignment(source []byte, name string) (string, error) {
+	text, _, err := util.NormalizeLineEndingsStrict(string(source))
+	if err != nil {
+		return "", err
+	}
+	match := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(name) + ` = (.+)$`).FindStringSubmatch(text)
+	if match == nil {
+		return "", fmt.Errorf("no %s = <value> line", name)
+	}
+	return match[1], nil
 }
 
 // TestLauncherConstantReadsEitherCheckoutLineEnding: the tracked launcher's constants read the

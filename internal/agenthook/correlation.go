@@ -50,21 +50,36 @@ const (
 	// leaves for a row whose release it could not run: doomed-<64 hex>.mark, the digest being
 	// the one in the row's own name (correlationName). The hook scripts write it with the
 	// standard library alone (praetor_hook.py and helper_guard.py), because the engine is what
-	// they could not start.
+	// they could not start; TestDoomedMarkerSpellingIsThePythonOne holds this spelling, the row
+	// names, the store folder and the bounds equal to the constants helper_guard.py carries.
 	correlationDoomedPrefix = "doomed-"
 	correlationDoomedSuffix = ".mark"
+	// correlationRowSuffix ends the name of every row: <kind>-<64 hex>.json (correlationName).
+	correlationRowSuffix = ".json"
 	// correlationPendingPrefix starts the name of a reservation: a dispatch row that has no
 	// launch receipt yet. Every other row is bound to an agent.
 	correlationPendingPrefix = "pending-"
 	correlationActiveTTL     = 24 * time.Hour
 	correlationDirRel        = "praetor/agenthook-correlations"
-	// correlationScanLimit bounds one sweep's directory read (HISS-02). Only live rows count
-	// against MaxCorrelationEntries, and eviction keeps them there; the rest of the bound is
-	// room for the lock, temporary files the sweep removes once stale, and entries Praetor
-	// did not write, which the sweep leaves alone. More entries than this fail closed with
-	// the bound named instead of being read in part.
+	// correlationScanLimit bounds the entries of one sweep's directory read that are not doomed
+	// markers (HISS-02). Only live rows count against MaxCorrelationEntries, and eviction keeps
+	// them there; the rest of the bound is room for the lock, temporary files the sweep removes
+	// once stale, and entries Praetor did not write, which the sweep leaves alone. More entries
+	// than this fail closed with the bound named instead of being read in part.
 	correlationScanLimit = 1024
+	// correlationMarkerLimit is the room the read has for doomed markers on top of
+	// correlationScanLimit: a marker is Praetor's own, the sweep removes it once its row is gone,
+	// so a store full of markers whose rows left must take the next launch instead of refusing
+	// it (the hook scripts leave at most MaxCorrelationEntries of them, and none without a row).
+	correlationMarkerLimit = 1024
+	// correlationReadLimit bounds the directory read: the entries counted by correlationScanLimit
+	// and the markers of correlationMarkerLimit.
+	correlationReadLimit = correlationScanLimit + correlationMarkerLimit
 )
+
+// correlationRowKinds are the states a row name carries: <kind>-<64 hex>.json. A reservation is
+// pending, a launched agent's binding active, and a binding whose handback was delivered delivered.
+var correlationRowKinds = []string{"pending", "active", "delivered"}
 
 // errNoCorrelation reports an agent without a Praetor-owned dispatch binding: launched
 // without a gated brief, already completed, or expired. Its text is not a Praetor-owned
@@ -480,10 +495,11 @@ const (
 )
 
 // cleanup removes expired rows and abandoned temporary files, and returns the live rows.
-// The directory read is bounded by correlationScanLimit, not by the row cap: abandoned
-// temporary files and foreign entries never count against MaxCorrelationEntries, so they
-// cannot wedge the store below the scan bound, and the sweep removes the stale ones before
-// the caller evicts or reserves.
+// The directory read is bounded by correlationScanLimit (and correlationMarkerLimit for doomed
+// markers), not by the row cap: abandoned temporary files and foreign entries never count
+// against MaxCorrelationEntries, so they cannot wedge the store below the scan bound, and the
+// sweep removes the stale ones, and every marker whose row is gone, before the caller evicts or
+// reserves.
 func (s correlationStore) cleanup() ([]correlationFile, error) {
 	entries, err := s.list()
 	if err != nil {
@@ -492,7 +508,7 @@ func (s correlationStore) cleanup() ([]correlationFile, error) {
 	now := time.Now().UTC()
 	live := make([]correlationFile, 0, min(len(entries), MaxCorrelationEntries+1))
 	var markers []os.FileInfo
-	for index := 0; index < len(entries) && index < correlationScanLimit; index++ {
+	for index := 0; index < len(entries) && index < correlationReadLimit; index++ {
 		entry := entries[index]
 		switch correlationFileStateOf(entry, now) {
 		case correlationLive:
@@ -512,7 +528,7 @@ func (s correlationStore) cleanup() ([]correlationFile, error) {
 // applyDoomedMarkers flags the live rows a doomed marker names and removes every marker whose
 // row is gone (released, evicted or expired) or that outlived correlationActiveTTL, the longest
 // a row lives. The markers are the ones the sweep read, so the walk is bounded by
-// correlationScanLimit (HISS-02).
+// correlationReadLimit (HISS-02).
 func (s correlationStore) applyDoomedMarkers(live []correlationFile, markers []os.FileInfo, now time.Time) ([]correlationFile, error) {
 	rows := correlationRowIndex(live)
 	for _, marker := range markers {
@@ -554,12 +570,12 @@ func (s correlationStore) removeDoomedMarker(digest string) error {
 // correlationRowDigest is the 64 hex characters of a row name (<kind>-<digest>.json), and
 // whether name is one; the kind is pending, active or delivered.
 func correlationRowDigest(name string) (string, bool) {
-	for _, kind := range []string{"pending", "active", "delivered"} {
+	for _, kind := range correlationRowKinds {
 		digest, found := strings.CutPrefix(name, kind+"-")
 		if !found {
 			continue
 		}
-		digest, found = strings.CutSuffix(digest, ".json")
+		digest, found = strings.CutSuffix(digest, correlationRowSuffix)
 		return digest, found && validCorrelationRowDigest(digest)
 	}
 	return "", false
@@ -581,13 +597,15 @@ func validCorrelationRowDigest(digest string) bool {
 	return len(digest) == 2*sha256.Size && strings.ToLower(digest) == digest && validCorrelationDigest(digest)
 }
 
-// list reads at most correlationScanLimit entries of the store directory.
+// list reads at most correlationReadLimit entries of the store directory: correlationScanLimit
+// of them that are no doomed marker, and the markers on top, counted apart so that markers whose
+// rows are gone never refuse a launch before the sweep can remove them.
 func (s correlationStore) list() ([]os.FileInfo, error) {
 	dir, err := os.Open(s.dir)
 	if err != nil {
 		return nil, fmt.Errorf("open correlation store: %w", err)
 	}
-	entries, readErr := dir.Readdir(correlationScanLimit + 1)
+	entries, readErr := dir.Readdir(correlationReadLimit + 1)
 	closeErr := dir.Close()
 	if readErr != nil && !errors.Is(readErr, io.EOF) {
 		return nil, errors.Join(fmt.Errorf("read correlation store: %w", readErr), closeErr)
@@ -595,10 +613,26 @@ func (s correlationStore) list() ([]os.FileInfo, error) {
 	if closeErr != nil {
 		return nil, fmt.Errorf("close correlation store: %w", closeErr)
 	}
-	if len(entries) > correlationScanLimit {
-		return nil, fmt.Errorf("correlation store %s holds more than %d entries; remove what Praetor did not write there, or reset the store", s.dir, correlationScanLimit)
+	if bound, over := correlationOverBound(entries); over {
+		return nil, fmt.Errorf("correlation store %s holds more than %d entries; remove what Praetor did not write there, or reset the store", s.dir, bound)
 	}
 	return entries, nil
+}
+
+// correlationOverBound reports whether the entries read of a store pass its bounds, and the bound
+// they pass: correlationReadLimit for the whole read, and correlationScanLimit for the entries
+// that are no doomed marker.
+func correlationOverBound(entries []os.FileInfo) (int, bool) {
+	if len(entries) > correlationReadLimit {
+		return correlationReadLimit, true
+	}
+	others := 0
+	for _, entry := range entries {
+		if _, marker := doomedMarkerDigest(entry.Name()); !marker {
+			others++
+		}
+	}
+	return correlationScanLimit, others > correlationScanLimit
 }
 
 // evictOldest removes rows until one more row fits under MaxCorrelationEntries, in three
@@ -676,7 +710,7 @@ func correlationFileStateOf(entry os.FileInfo, now time.Time) correlationFileSta
 			return correlationMarker
 		}
 		return correlationOther
-	case filepath.Ext(name) != ".json":
+	case filepath.Ext(name) != correlationRowSuffix:
 		return correlationOther
 	case correlationExpired(entry, now):
 		return correlationStale
@@ -762,5 +796,5 @@ func correlationName(kind, client, session, identifier string) (string, error) {
 		}
 	}
 	digest := sha256.Sum256([]byte(client + "\x00" + session + "\x00" + identifier))
-	return kind + "-" + hex.EncodeToString(digest[:]) + ".json", nil
+	return kind + "-" + hex.EncodeToString(digest[:]) + correlationRowSuffix, nil
 }

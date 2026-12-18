@@ -637,7 +637,12 @@ class NativeLefthook(unittest.TestCase):
                                      r'        helper_guard = runpy\.run_path\(str\(Path\(__file__\)\.resolve\(\)\.with_name\("helper_guard\.py"\)\)\)\n'
                                      r'        code = helper_guard\["refusal"\]\("' + re.escape(name) + r'"[^)]*\)\n'
                                      r"    except \(Exception, SystemExit\) as error:[^\n]*\n"
-                                     r"        sys\.stderr\.write\(f\"Praetor: helper_guard\.py missing or unusable[^\n]*\n"
+                                     # The error of a guard that cannot load is named on one bounded
+                                     # line (detail, or the adapter's one_line), never as it is.
+                                     r"(        #[^\n]*\n)*"
+                                     r"(        (shown|detail) = [^\n]*\n)*"
+                                     r'        sys\.stderr\.write\(f"Praetor: helper_guard\.py missing or unusable '
+                                     r"\(\{(detail|one_line\(error\))\}\)[^\n]*\n"
                                      r"[^\n]*\n(        mark_without_guard\(\)\n)?"
                                      r"        code = 2\n    if code is not None:\n        sys\.exit\(code\)\n")
                     if name == "checkpoint.py":  # the one script that records a tool event's worktree

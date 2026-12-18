@@ -25,14 +25,19 @@ checkpoint.py leaves the same marker itself, with the standard library alone, wh
 the one it cannot load (mark_without_guard there; test_checkpoint.py holds both writers equal).
 
 The launcher that cannot run the release of a correlation row (praetor_hook.py: the abort of a
-dispatch, the return of an agent) asks this file to mark the row doomed (mark_doomed), so the
-engine evicts it before an unrelated live agent's binding. The dispatch receipt warning, which
-says a launch went unchecked, is the launcher's own (praetor_hook.py): only it knows the receipt
-did not run.
+dispatch, the last return of an agent) asks this file to mark the row doomed (mark_doomed), so the
+engine evicts it before an unrelated live agent's binding. A marker is left only for a row that
+exists, and at most DOOMED_LIMIT of them stand, so a flood of calls cannot fill the store.
+
+The dispatch receipt warning, which says a launch went unchecked, is the launcher's own
+(praetor_hook.py). When praetor_hook.py is the file this checkout cannot serve, the receipt row
+that runs through it cannot have run, and this guard says the same line (unchecked_launch); a
+launch.py that only this guard refuses leaves the receipt served, so the guard says nothing then.
 """
 
 import hashlib
 import importlib
+import itertools
 import json
 import os
 import sys
@@ -109,6 +114,17 @@ CORRELATION_FOLDER = ("praetor", "agenthook-correlations")
 DOOMED_PREFIX = "doomed-"
 DOOMED_SUFFIX = ".mark"
 CORRELATION_ID_LIMIT = 1024
+# A marker names a row that exists: <kind>-<the same digest>.json, one kind per state of a row.
+ROW_KINDS = ("pending", "active", "delivered")
+ROW_SUFFIX = ".json"
+# At most as many markers as the engine keeps rows (MaxCorrelationEntries), counted over at most
+# the entries the engine reads of its store (correlationScanLimit + correlationMarkerLimit).
+DOOMED_LIMIT = 128
+CORRELATION_READ_LIMIT = 2048
+# The launched agent's name in the unchecked-launch line is cut to this many output characters,
+# from at most LABEL_SCAN characters of the payload's text (praetor_hook.py spells the same two).
+LABEL_LIMIT = 80
+LABEL_SCAN = 1024
 # What answer_alone reads of the payload: the bound praetor_hook.py drains, one more byte than the
 # largest payload it keeps, in reads of one pipe buffer, and how long the read may take.
 PAYLOAD_LIMIT = 1024 * 1024 + 1
@@ -308,22 +324,46 @@ def doomed_digest(client, session, identifier):
     return hashlib.sha256(b"\x00".join(encoded)).hexdigest()
 
 
+def correlation_folder():
+    """The correlation store of this checkout's repository, or None when there is none."""
+    git_dir = common_git_dir(CHECKOUT)
+    folder = None if git_dir is None else git_dir.joinpath(*CORRELATION_FOLDER)
+    return folder if folder is not None and folder.is_dir() else None
+
+
+def has_row(folder, digest):
+    """Whether folder holds a correlation row, in any state, that the digest names."""
+    return any((folder / f"{kind}-{digest}{ROW_SUFFIX}").is_file() for kind in ROW_KINDS)
+
+
+def marker_count(folder):
+    """How many doomed markers stand in folder, among at most CORRELATION_READ_LIMIT entries."""
+    with os.scandir(folder) as entries:
+        names = [entry.name for entry in itertools.islice(entries, CORRELATION_READ_LIMIT)]
+    return sum(name.startswith(DOOMED_PREFIX) and name.endswith(DOOMED_SUFFIX) for name in names)
+
+
 def mark_doomed(client, session, identifier, name):
     """Leave the doomed marker of the correlation row that client's session and identifier name.
 
-    The row's release (the abort of a dispatch, the return of an agent) did not run, so nothing
-    holds the row; the engine evicts a doomed row before any other, and removes the marker with
-    the row. name is the payload member that held identifier, for the note. A payload without a
-    usable session_id or identifier gets no marker: no stable id names a row, and none is
-    guessed. With no correlation store there is no row to mark. Returns whether a marker stands."""
+    The row's release (the abort of a dispatch, the last return of an agent) did not run, so
+    nothing holds the row; the engine evicts a doomed row before any other, and removes the marker
+    with the row. name is the payload member that held identifier, for the note. A payload without
+    a usable session_id or identifier gets no marker: no stable id names a row, and none is
+    guessed. With no correlation store, or no row in it for the digest (released, evicted or
+    never reserved), there is nothing to mark: a marker without a row only fills the store. At
+    most DOOMED_LIMIT markers stand; one more is said on stderr and not written. Returns whether
+    a marker stands."""
     digest = doomed_digest(client, session, identifier)
     if not digest:
         marker_note("doomed correlation marker", f"the payload names no usable session_id and {name}")
         return False
     try:
-        git_dir = common_git_dir(CHECKOUT)
-        folder = None if git_dir is None else git_dir.joinpath(*CORRELATION_FOLDER)
-        if folder is None or not folder.is_dir():
+        folder = correlation_folder()
+        if folder is None or not has_row(folder, digest):
+            return False
+        if marker_count(folder) >= DOOMED_LIMIT:
+            marker_note("doomed correlation marker", f"{DOOMED_LIMIT} markers stand already")
             return False
         leave_marker(folder / (DOOMED_PREFIX + digest + DOOMED_SUFFIX))
     except OSError as error:
@@ -332,12 +372,18 @@ def mark_doomed(client, session, identifier, name):
     return True
 
 
-def record_refusal(payload):
+def record_refusal(payload, receipt=False):
     """What a refused call leaves behind besides its exit code, from the payload it carried.
 
     A refused tool event never reaches checkpoint.py's ownership record: it leaves the marker
-    (mark_incomplete). Nothing it does may cost the answer a repeated stop is owed, so an error
-    of the marker is said and goes no further."""
+    (mark_incomplete). A refused dispatch receipt that praetor_hook.py could not have run
+    (receipt: the refused helper is praetor_hook) says its launch is unchecked. Nothing it does
+    may cost the answer a repeated stop is owed, so an error of the marker is said and goes no
+    further."""
+    line = unchecked_launch(payload) if receipt else ""
+    if line:
+        sys.stderr.write(line + "\n")
+        sys.stderr.flush()
     try:
         mark_incomplete(payload_document(payload))
     except Exception as error:  # noqa: BLE001  a marker that cannot be left must not cost the halt
@@ -387,15 +433,16 @@ def halt_answer(line, payload):
     return 0
 
 
-def answer_alone(line):
+def answer_alone(line, receipt=False):
     """The exit code of a call refused with line when praetor_hook.py cannot give the answer: the
-    guard reads the payload itself, records the refusal and halts a repeated stop (halt_answer)."""
+    guard reads the payload itself, records the refusal and halts a repeated stop (halt_answer).
+    receipt is whether the refused helper is praetor_hook (record_refusal)."""
     payload = read_payload()
-    record_refusal(payload)
+    record_refusal(payload, receipt)
     return halt_answer(line, payload)
 
 
-def answer(line):
+def answer(line, receipt=False):
     """The exit code of a call refused with line: 2, or 0 after the halt a repeated stop gets.
 
     The payload is read here, after the refusal is certain: the script never reads it. The
@@ -403,18 +450,19 @@ def answer(line):
     stop that already continued once is ended by continue:false, so the turn cannot loop. A
     launcher that raises after it drained the payload leaves the payload read: the halt is formed
     from it here (halt_answer), because stdin is spent and exit 2 would block the repeated stop
-    again. The refusal is recorded once, before either answer."""
+    again. The refusal is recorded once, before either answer. receipt is whether the refused
+    helper is praetor_hook, the file the dispatch receipt runs through (record_refusal)."""
     # The launcher of this checkout alone answers: a refusal that another module formed could
     # read as an approval, and one that is empty or cut short cannot form any (the payload would
     # be read for nothing): either hands the answer to answer_alone, which reads it itself.
     launcher, _ = load("praetor_hook")
     if launcher is None or lacking("praetor_hook", launcher):
-        return answer_alone(line)
+        return answer_alone(line, receipt)
     try:
         payload = launcher.drain(launcher.read_stdin)
     except Exception:  # noqa: BLE001  a refusal that cannot read its payload is still a refusal
         return REFUSED
-    record_refusal(payload)
+    record_refusal(payload, receipt)
     try:
         event = "stop" if stopping(payload) else "pre-tool"
         body, code = launcher.refusal(("claude", event), payload, line)
@@ -430,15 +478,50 @@ def one_line(text):
     return " ".join("".join(ch if ch.isprintable() else " " for ch in str(text)).split())
 
 
+def printable(value):
+    """value (text) on one printable line cut to LABEL_LIMIT characters, "" for anything else."""
+    return one_line(value[:LABEL_SCAN])[:LABEL_LIMIT] if isinstance(value, str) else ""
+
+
+def launch_label(document):
+    """The launched agent as a JSON string: its description, else its tool_use_id, else "unnamed".
+
+    Cut before it is quoted, quoted without \\u escapes: the line is bounded in output characters
+    and every character in it is printable (praetor_hook.py launch_label)."""
+    tool_input = document.get("tool_input")
+    described = tool_input.get("description") if isinstance(tool_input, dict) else None
+    for value in (described, document.get("tool_use_id")):
+        if printable(value):
+            return json.dumps(printable(value), ensure_ascii=False)
+    return json.dumps("unnamed")
+
+
+def unchecked_launch(payload):
+    """The stderr line for a Claude Agent dispatch receipt (PostToolUse of Agent) that cannot run,
+    or "" for any other tool or event: praetor_hook.py unchecked_launch says the same line when it
+    is the file that cannot hand the receipt to the engine, and test_checkpoint.py holds the two
+    equal. Used only when praetor_hook.py is itself the file this checkout cannot serve."""
+    document = payload_document(payload)
+    if document.get("tool_name") != "Agent" or document.get("hook_event_name") != "PostToolUse":
+        return ""
+    response = document.get("tool_response")
+    native = printable(response.get("agentId")) if isinstance(response, dict) else ""
+    named = f" (agentId {json.dumps(native, ensure_ascii=False)})" if native else ""
+    return (f"praetor hook: launch of agent {launch_label(document)}{named} unchecked against "
+            "projected context; dispatch receipt not run. If its brief asked read-only work, "
+            "stop that agent: its read-only projection may be missing.")
+
+
 def refuse(script, name, reason):
     """Say on stderr which helper the call lacks and why; the exit code the call ends with.
 
     The reason (an exception text of a broken helper, which may span lines) is put on one line
-    here, where it leaves for stderr and the answers."""
+    here, where it leaves for stderr and the answers. A refused praetor_hook.py is the one helper
+    that leaves a dispatch receipt unrun (record_refusal)."""
     line = f"{script}: hook helper {name}.py missing or unusable ({one_line(reason)})"
     sys.stderr.write(f"Praetor: {line}; call refused. Rerun praetorctl adopt.\n")
     sys.stderr.flush()
-    return answer(line + "; call refused")
+    return answer(line + "; call refused", name == "praetor_hook")
 
 
 def refusal(script, *siblings):
