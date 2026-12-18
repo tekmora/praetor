@@ -218,6 +218,13 @@ console/fixtures/* text eol=lf
 # A11Y-CHECK1 test schema bytes and data fixtures remain stable across checkouts.
 internal/flavor/testdata/a11y-matrix/*.json text eol=lf
 
+# internal/agenthook's guide tests (controller_checkout_stop_test.go) read docs/guides/*.md as raw
+# bytes and judge its paragraphs, split on blank lines. Under "* text=auto" a Windows checkout with
+# core.autocrlf writes these guides CRLF; the tests fold CRLF themselves (guideText), and this rule
+# is the second barrier at checkout, so a checkout that honours .gitattributes never writes CRLF.
+# The blobs are already LF; this only pins how they are written out (HISS-21).
+docs/guides/*.md text eol=lf
+
 # BEGIN praetor managed attributes (praetorctl adopt)
 # praetorctl audit hashes these files; keep their checkout bytes the same on every platform.
 .devcontainer/Dockerfile.praetor text eol=lf

@@ -97,10 +97,42 @@ func TestOverlapsOnDisk_Negative_NearbyLocationsAreDisjoint(t *testing.T) {
 
 // extendedLengthSpelling is the Windows spelling of a folder under another volume name:
 // \\?\C:\x names the folder C:\x, and filepath.VolumeName reads `\\?\C:` and `C:` as two
-// volumes. A SUBST drive or a mapped network drive is the same case, but needs a host that can
-// make one; this spelling needs only the folder.
+// volumes. A UNC path \\server\share\x (a TEMP on a network share) is spelled
+// \\?\UNC\server\share\x, never \\?\\\server\share\x, which names no folder. A path that is
+// already extended is returned as it is. A SUBST drive or a mapped network drive is the same
+// case, but needs a host that can make one; this spelling needs only the folder, and is a pure
+// string function, so every host can run it.
 func extendedLengthSpelling(path string) string {
-	return `\\?\` + path
+	switch {
+	case strings.HasPrefix(path, `\\?\`):
+		return path
+	case strings.HasPrefix(path, `\\`):
+		return `\\?\UNC\` + strings.TrimPrefix(path, `\\`)
+	default:
+		return `\\?\` + path
+	}
+}
+
+// Boundary: the extended-length spelling of a drive path, a UNC path and a path already in that
+// spelling, each as a string on any host: the drive path takes the prefix, the UNC path keeps
+// its server and share under \\?\UNC\ (not a doubled backslash after the prefix), and an
+// extended path, drive or UNC, is returned unchanged, so spelling twice is spelling once.
+func TestExtendedLengthSpelling_Boundary_DriveUncAndExtendedPaths(t *testing.T) {
+	for name, tc := range map[string]struct{ path, want string }{
+		"drive path":          {`C:\Users\user\Temp\run`, `\\?\C:\Users\user\Temp\run`},
+		"drive root":          {`C:\`, `\\?\C:\`},
+		"UNC path":            {`\\server\share\Temp\run`, `\\?\UNC\server\share\Temp\run`},
+		"UNC share only":      {`\\server\share`, `\\?\UNC\server\share`},
+		"extended drive path": {`\\?\C:\Users\user\Temp\run`, `\\?\C:\Users\user\Temp\run`},
+		"extended UNC path":   {`\\?\UNC\server\share\Temp\run`, `\\?\UNC\server\share\Temp\run`},
+	} {
+		if got := extendedLengthSpelling(tc.path); got != tc.want {
+			t.Errorf("%s: extendedLengthSpelling(%q) = %q; want %q", name, tc.path, got, tc.want)
+		}
+		if again := extendedLengthSpelling(extendedLengthSpelling(tc.path)); again != tc.want {
+			t.Errorf("%s: spelling twice gave %q; want %q", name, again, tc.want)
+		}
+	}
 }
 
 // volumeAware wraps same and counts the questions it was asked about two paths whose volume

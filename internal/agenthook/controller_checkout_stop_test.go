@@ -2,9 +2,10 @@ package agenthook
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -177,29 +178,38 @@ func TestControllerCheckout_Boundary_GuidesLimitStopGuaranteeToGovernedRepositor
 // guideFiles are the two guides whose stop-event text the tests below judge.
 var guideFiles = [...]string{"controller-checkout.md", "agent-hooks.md"}
 
+// guideDir is where the committed guides live, relative to this package.
+var guideDir = filepath.Join("..", "..", "docs", "guides")
+
 // guideText returns the text of a guide as read from raw bytes with CRLF line ends folded to LF,
-// so every guide reader of this file judges the same paragraphs on every host. A Windows checkout
-// under core.autocrlf writes docs/guides/*.md with CRLF (text=auto in .gitattributes, no eol
-// rule for them); the committed blobs are LF.
+// so every guide reader of this file judges the same paragraphs on every host. The committed
+// blobs are LF and .gitattributes pins docs/guides/*.md to eol=lf, so a checkout that honours
+// the rule writes LF (the second barrier); this fold is the first, for a copy that never passed
+// through the rule: a checkout that ignores .gitattributes, an archive, an editor that saves CRLF.
 func guideText(raw []byte) string {
 	return strings.ReplaceAll(string(raw), "\r\n", "\n")
 }
 
-// readGuide returns docs/guides/<guide> through guideText, the one guide reader of this file.
-func readGuide(t *testing.T, guide string) string {
+// readGuideAt returns <dir>/<guide> through guideText, the one guide reader of this file: the tests
+// read the committed guides with dir = guideDir, the CRLF test reads its planted copies the same way.
+func readGuideAt(t *testing.T, dir, guide string) string {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "guides", guide))
+	raw, err := os.ReadFile(filepath.Join(dir, guide))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return guideText(raw)
 }
 
-// namingParagraphs returns the blank-line separated paragraphs of text that contain marker once
-// their whitespace is collapsed, each with its whitespace collapsed.
+// paragraphBreak ends a paragraph of folded guide text: a newline, any spaces or tabs, a newline.
+// A blank line that holds spaces is still a blank line in Markdown.
+var paragraphBreak = regexp.MustCompile(`\n[ \t]*\n`)
+
+// namingParagraphs returns the blank-line separated paragraphs of folded text (paragraphBreak)
+// that contain marker once their whitespace is collapsed, each with its whitespace collapsed.
 func namingParagraphs(text, marker string) []string {
 	var named []string
-	for _, paragraph := range strings.Split(text, "\n\n") {
+	for _, paragraph := range paragraphBreak.Split(text, -1) {
 		if flat := strings.Join(strings.Fields(paragraph), " "); strings.Contains(flat, marker) {
 			named = append(named, flat)
 		}
@@ -221,7 +231,7 @@ func stopEventParagraphIn(t *testing.T, guide, text string) string {
 // stopEventParagraph returns the stop-event paragraph of a guide as committed.
 func stopEventParagraph(t *testing.T, guide string) string {
 	t.Helper()
-	return stopEventParagraphIn(t, guide, readGuide(t, guide))
+	return stopEventParagraphIn(t, guide, readGuideAt(t, guideDir, guide))
 }
 
 // stopClientsWithoutMessage names the display name both guides use for each
@@ -359,73 +369,114 @@ func fourthClientProblems(paragraph string) (noName, notNamed, stale []string) {
 		stopQuestionClientProblems(paragraph, questionTools, withName)
 }
 
+// plantedClientProblems runs the three planted cases of fourthClientProblems against one
+// stop-event paragraph and lists each case that does not give its one problem naming the plant:
+// the client with no display name ("opencode"), the display name the paragraph lacks
+// ("OpenCode") and the display name of a client with no question tool.
+func plantedClientProblems(paragraph string) []string {
+	noName, notNamed, stale := fourthClientProblems(paragraph)
+	var problems []string
+	if len(noName) != 1 || !strings.Contains(noName[0], "opencode") {
+		problems = append(problems, fmt.Sprintf("a fourth question-tool client gave %q, want one problem naming it", noName))
+	}
+	if len(notNamed) != 1 || !strings.Contains(notNamed[0], `"OpenCode"`) {
+		problems = append(problems, fmt.Sprintf("a fourth client with a display name the guide lacks gave %q, want one problem naming it", notNamed))
+	}
+	if len(stale) != 1 || !strings.Contains(stale[0], "no question tool") {
+		problems = append(problems, fmt.Sprintf("a stale display name gave %q, want one problem naming it", stale))
+	}
+	return problems
+}
+
 // TestControllerCheckout_Negative_StopClientCheckCatchesAFourthClient plants a fourth client in
 // the question-tool table, and a stale display name: the guide check names each, against the
 // real stop-event paragraphs that pass without them.
 func TestControllerCheckout_Negative_StopClientCheckCatchesAFourthClient(t *testing.T) {
 	for _, guide := range guideFiles {
-		noName, notNamed, stale := fourthClientProblems(stopEventParagraph(t, guide))
-		if len(noName) != 1 || !strings.Contains(noName[0], "opencode") {
-			t.Errorf("%s: a fourth question-tool client gave %q, want one problem naming it", guide, noName)
-		}
-		if len(notNamed) != 1 || !strings.Contains(notNamed[0], `"OpenCode"`) {
-			t.Errorf("%s: a fourth client with a display name the guide lacks gave %q, want one problem naming it", guide, notNamed)
-		}
-		if len(stale) != 1 || !strings.Contains(stale[0], "no question tool") {
-			t.Errorf("%s: a stale display name gave %q, want one problem naming it", guide, stale)
+		for _, problem := range plantedClientProblems(stopEventParagraph(t, guide)) {
+			t.Errorf("%s: %s", guide, problem)
 		}
 	}
 }
 
-// crlfGuide returns guide as a Windows checkout under core.autocrlf writes it (CRLF), through
-// the guide reader.
-func crlfGuide(t *testing.T, guide string) string {
+// crlfCopies writes every guide of guideFiles into a new directory as a Windows checkout under
+// core.autocrlf writes it, every line end CRLF, and returns the directory. The copy is built from
+// the committed bytes and checked to hold no bare LF, so a reader that leaves it unfolded is
+// judging CRLF text.
+func crlfCopies(t *testing.T) string {
 	t.Helper()
-	return guideText([]byte(strings.ReplaceAll(readGuide(t, guide), "\n", "\r\n")))
+	dir := t.TempDir()
+	for _, guide := range guideFiles {
+		raw, err := os.ReadFile(filepath.Join(guideDir, guide))
+		if err != nil {
+			t.Fatal(err)
+		}
+		crlf := strings.ReplaceAll(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n", "\r\n")
+		if !strings.Contains(crlf, "\r\n") || strings.Contains(strings.ReplaceAll(crlf, "\r\n", ""), "\n") {
+			t.Fatalf("%s: the planted copy is not CRLF throughout", guide)
+		}
+		if err := os.WriteFile(filepath.Join(dir, guide), []byte(crlf), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
 }
 
-// crlfCopyProblems lists where the guide readers differ between a CRLF copy of guide and the LF
-// guide: the text itself, the stop-event paragraph, the paragraphs that say what agy's stop runs
-// and the known-gap bullet.
-func crlfCopyProblems(t *testing.T, guide string) []string {
+// guideCopyProblems lists what the guide checks of this file find wrong with the text of guide as
+// the guide reader returned it: the stop-event paragraph against the question-tool clients, the
+// three planted fourth-client cases, and the check each guide carries alone (the agy stop
+// paragraph of agent-hooks.md, the known-gap bullet of controller-checkout.md).
+func guideCopyProblems(t *testing.T, guide, text string) []string {
 	t.Helper()
-	lf, crlf := readGuide(t, guide), crlfGuide(t, guide)
-	var problems []string
-	if crlf != lf {
-		problems = append(problems, "the reader left a CRLF copy different from the LF guide")
-	}
-	const agyStop = "agy's `stop` runs"
-	if !slices.Equal(namingParagraphs(crlf, agyStop), namingParagraphs(lf, agyStop)) {
-		problems = append(problems, "the paragraphs that say what agy's stop runs differ")
-	}
-	if markdownBullet(crlf, "- Known gap:") != markdownBullet(lf, "- Known gap:") {
-		problems = append(problems, "the known-gap bullet differs")
-	}
-	if paragraph, want := stopEventParagraphIn(t, guide, crlf), stopEventParagraph(t, guide); paragraph != want {
-		problems = append(problems, "the stop-event paragraph is "+strconv.Itoa(len(paragraph))+" bytes, want "+strconv.Itoa(len(want)))
+	paragraph := stopEventParagraphIn(t, guide, text)
+	problems := stopQuestionClientProblems(paragraph, questionTools, questionClientNames)
+	problems = append(problems, plantedClientProblems(paragraph)...)
+	switch guide {
+	case "agent-hooks.md":
+		problems = append(problems, agyStopParagraphProblems(text)...)
+	case "controller-checkout.md":
+		problems = append(problems, knownGapProblems(text)...)
 	}
 	return problems
 }
 
 // TestControllerCheckout_Negative_GuideReadersJudgeACRLFCopyLikeTheLFGuide plants each guide as a
-// Windows checkout writes it (docs/guides/*.md is text=auto in .gitattributes, so CRLF under
-// core.autocrlf) and feeds it through the guide reader: every reader returns what it returns for
-// the LF guide, the real guide check finds nothing wrong with the paragraph, and each planted
-// fourth-client case still gets its one problem. On CRLF text a split on "\n\n" finds no blank
-// line, the whole document reads as the one paragraph, and a display name found anywhere in it
-// hides the plant.
+// Windows checkout writes it (CRLF, as docs/guides/*.md was before .gitattributes pinned it to
+// eol=lf), reads the copies in a temporary directory through the real guide reader (readGuideAt),
+// and runs the paragraph, bullet and stop-event readers on what it returns: the text must equal
+// the LF guide, and every check of the LF tests (the real guide check, the fourth-client
+// cases with their opencode, "OpenCode" and "no question tool" problems, the agy paragraph, the
+// known-gap bullet) must find nothing wrong. A reader that skips the fold hands CRLF text to a
+// split on blank lines, which finds none: the whole document reads as one paragraph.
 func TestControllerCheckout_Negative_GuideReadersJudgeACRLFCopyLikeTheLFGuide(t *testing.T) {
+	dir := crlfCopies(t)
 	for _, guide := range guideFiles {
-		for _, problem := range crlfCopyProblems(t, guide) {
+		text := readGuideAt(t, dir, guide)
+		if text != readGuideAt(t, guideDir, guide) {
+			t.Errorf("%s: the guide reader left a CRLF copy different from the LF guide", guide)
+		}
+		for _, problem := range guideCopyProblems(t, guide, text) {
 			t.Errorf("%s: a CRLF copy: %s", guide, problem)
 		}
-		paragraph := stopEventParagraphIn(t, guide, crlfGuide(t, guide))
-		if problems := stopQuestionClientProblems(paragraph, questionTools, questionClientNames); len(problems) != 0 {
-			t.Errorf("%s: the CRLF copy fails the real guide check: %q", guide, problems)
-		}
-		noName, notNamed, stale := fourthClientProblems(paragraph)
-		if len(noName) != 1 || len(notNamed) != 1 || len(stale) != 1 {
-			t.Errorf("%s: a CRLF copy gave %q, %q, %q for the three planted cases, want one problem each", guide, noName, notNamed, stale)
+	}
+}
+
+// TestControllerCheckout_Negative_ParagraphSplitHonoursABlankLineHoldingSpaces plants a blank
+// line that holds spaces or a tab, in LF text and in text folded from CRLF: the stop-event
+// paragraph is still the one paragraph that names confineSessionRole, not the three around it.
+func TestControllerCheckout_Negative_ParagraphSplitHonoursABlankLineHoldingSpaces(t *testing.T) {
+	const marker = "`confineSessionRole`"
+	for name, raw := range map[string]string{
+		"spaces":         "p1\n  \n" + marker + " in p2\n \np3",
+		"tab":            "p1\n\t\n" + marker + " in p2\n\t \np3",
+		"crlf spaces":    "p1\r\n  \r\n" + marker + " in p2\r\n \r\np3",
+		"crlf plain":     "p1\r\n\r\n" + marker + " in p2\r\n\r\np3",
+		"crlf trailing":  "p1\r\n\r\n" + marker + " in p2\r\n \t\r\np3\r\n",
+		"mixed line end": "p1\r\n\n" + marker + " in p2\n\r\np3",
+	} {
+		found := namingParagraphs(guideText([]byte(raw)), marker)
+		if len(found) != 1 || found[0] != marker+" in p2" {
+			t.Errorf("%s: the paragraphs naming %s are %q, want only %q", name, marker, found, marker+" in p2")
 		}
 	}
 }
@@ -484,19 +535,44 @@ func markdownBullet(raw, prefix string) string {
 	return strings.Join(strings.Fields(strings.Join(item, " ")), " ")
 }
 
+// knownGapProblems lists what the known-gap bullet of the controller guide text gets wrong: it
+// is missing, or does not name the stop row and the adoption limit.
+func knownGapProblems(text string) []string {
+	bullet := markdownBullet(text, "- Known gap:")
+	if bullet == "" {
+		return []string{"there is no Known gap bullet"}
+	}
+	var problems []string
+	for _, want := range [...]string{"stop row", adoptionLimit} {
+		if !strings.Contains(bullet, want) {
+			problems = append(problems, "the known-gap bullet does not say "+strconv.Quote(want)+": "+strconv.Quote(bullet))
+		}
+	}
+	return problems
+}
+
+// agyStopParagraphProblems lists what the agent-hooks guide text gets wrong about the one
+// paragraph that says what agy's stop runs: not exactly one such paragraph, or one that misses a
+// fact agyStopDenyProblems names.
+func agyStopParagraphProblems(text string) []string {
+	found := namingParagraphs(text, "agy's `stop` runs")
+	if len(found) != 1 {
+		return []string{strconv.Itoa(len(found)) + " paragraphs say what agy's stop runs, want one"}
+	}
+	var problems []string
+	for _, problem := range agyStopDenyProblems(found[0]) {
+		problems = append(problems, "the agy stop paragraph "+problem+": "+found[0])
+	}
+	return problems
+}
+
 // TestControllerCheckout_Boundary_GuideKnownGapNamesTheStopRow keeps the known-gap bullet of the
 // controller guide in line with the adoption limit
 // (TestPreToolHooks_Boundary_AdoptionRegistersNoStopRow): it names the stop row and that
 // adoption registers pre-tool rows only, not the question-tool row alone.
 func TestControllerCheckout_Boundary_GuideKnownGapNamesTheStopRow(t *testing.T) {
-	text := markdownBullet(readGuide(t, "controller-checkout.md"), "- Known gap:")
-	if text == "" {
-		t.Fatal("controller-checkout.md has no Known gap bullet")
-	}
-	for _, want := range [...]string{"stop row", adoptionLimit} {
-		if !strings.Contains(text, want) {
-			t.Errorf("controller-checkout.md: the known-gap bullet does not say %q: %q", want, text)
-		}
+	for _, problem := range knownGapProblems(readGuideAt(t, guideDir, "controller-checkout.md")) {
+		t.Errorf("controller-checkout.md: %s", problem)
 	}
 }
 
@@ -533,12 +609,8 @@ func agyStopDenyProblems(paragraph string) []string {
 // that says what agy's stop runs names the review-thread check, so "the prose-question check
 // only" is not the whole row.
 func TestControllerCheckout_Boundary_AgentHooksAgyStopParagraphNamesTheReviewDeny(t *testing.T) {
-	found := namingParagraphs(readGuide(t, "agent-hooks.md"), "agy's `stop` runs")
-	if len(found) != 1 {
-		t.Fatalf("agent-hooks.md: %d paragraphs say what agy's stop runs, want one", len(found))
-	}
-	for _, problem := range agyStopDenyProblems(found[0]) {
-		t.Errorf("agent-hooks.md: the agy stop paragraph %s: %s", problem, found[0])
+	for _, problem := range agyStopParagraphProblems(readGuideAt(t, guideDir, "agent-hooks.md")) {
+		t.Errorf("agent-hooks.md: %s", problem)
 	}
 }
 
