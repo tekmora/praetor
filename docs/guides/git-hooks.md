@@ -471,7 +471,10 @@ requires the same result or the same exception type and errno. The standalone in
 rendered by `blockEvasionTemplate` runs no child process and needs no checkpoint files. A script of
 `.config/agent/hooks/` that imports these helpers refuses the call, with exit 2, when one of them is
 missing or unusable: `helper_guard.py` is the one place that checks them (see
-[agent hooks](agent-hooks.md)).
+[agent hooks](agent-hooks.md)). The one exception is a repeated `Stop` or `AfterAgent`, one with
+`stop_hook_active` true: a client that reads exit 2 as "continue the turn" would stop again after
+every turn, so the refusal of that stop is exit 0 with `continue:false` on stdout, which ends the
+turn (`test_a_repeated_stop_is_halted_when_a_helper_is_missing`).
 
 A plain adoption upgrades an unedited bundle and installs the new helpers. If a local
 edit to `common.py` blocks the upgrade, adoption preserves it and names the missing
@@ -985,8 +988,9 @@ scripts belong to that vendored bundle and are never refreshed
 except one that imports a kept helper that is not the verified text: `common.py` beside an older
 `launch.py` or `checkpoint_session.py`, and `checkpoint.py` beside an older `common.py`. A script
 that is present and is the verified text is held to the same rule: it calls functions the kept
-helper lacks, so a verified `common.py` beside an edited `checkpoint_session.py` is not ready
-either. Adoption installs nothing, reports the checkpoint lifecycle unavailable and names the
+helper may lack, so a verified `common.py` beside an edited `checkpoint_session.py` is not ready
+either. Adoption compares the kept helper's text with the verified text and inspects no function
+of it, so even an edit of comments alone makes the helper one that is not the verified text. Adoption installs nothing, reports the checkpoint lifecycle unavailable and names the
 script (missing, or the verified text) and the kept helper. Restore both from the Praetor commit
 the vendored policy names (`TestVendoredHelper_OlderOneStopsANewEvaluator`,
 `TestVendoredHelper_OlderHelpersStopANewCommon`,

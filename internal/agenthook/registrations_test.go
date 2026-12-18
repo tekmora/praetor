@@ -469,17 +469,22 @@ func launcherConstant(source []byte, name string) (time.Duration, error) {
 // assigns name: the one reader of the hook scripts' constants (launcherConstant takes seconds from
 // it, TestDoomedMarkerSpellingIsThePythonOne the spellings the engine shares). The source is read
 // from its LF text, as launcherConstant documents; the assignment sits on one line, from the
-// start of the line to its end, and a name that only shares a prefix with another is not it.
+// start of the line to its end, and a name that only shares a prefix with another is not it. The
+// name is declared exactly once: Python takes the last of two assignments, so reading the first
+// would check a value the script does not run with.
 func pythonAssignment(source []byte, name string) (string, error) {
 	text, _, err := util.NormalizeLineEndingsStrict(string(source))
 	if err != nil {
 		return "", err
 	}
-	match := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(name) + ` = (.+)$`).FindStringSubmatch(text)
-	if match == nil {
+	matches := regexp.MustCompile(`(?m)^`+regexp.QuoteMeta(name)+` = (.+)$`).FindAllStringSubmatch(text, -1)
+	switch len(matches) {
+	case 0:
 		return "", fmt.Errorf("no %s = <value> line", name)
+	case 1:
+		return matches[0][1], nil
 	}
-	return match[1], nil
+	return "", fmt.Errorf("%s is assigned %d times, and Python runs with the last", name, len(matches))
 }
 
 // TestLauncherConstantReadsEitherCheckoutLineEnding: the tracked launcher's constants read the
@@ -518,6 +523,8 @@ func TestLauncherConstantReadsEitherCheckoutLineEnding(t *testing.T) {
 		{"  RUN_TIMEOUT = 45\n", 0, false},
 		{"A = 1\nRUN_TIMEOUT = 45\r\n", 0, false},
 		{"A = 1\rRUN_TIMEOUT = 45\r", 0, false},
+		{"RUN_TIMEOUT = 45\nRUN_TIMEOUT = 30\n", 0, false},
+		{"RUN_TIMEOUT = 45\nRUN_TIMEOUT_MAX = 9\nRUN_TIMEOUT = 45\n", 0, false},
 	} {
 		got, err := launcherConstant([]byte(tc.source), "RUN_TIMEOUT")
 		if (err == nil) != tc.ok || got != tc.want {

@@ -638,12 +638,15 @@ class NativeLefthook(unittest.TestCase):
                                      r'        code = helper_guard\["refusal"\]\("' + re.escape(name) + r'"[^)]*\)\n'
                                      r"    except \(Exception, SystemExit\) as error:[^\n]*\n"
                                      # The error of a guard that cannot load is named on one bounded
-                                     # line (detail, or the adapter's one_line), never as it is.
+                                     # line (detail, or the adapter's one_line), never as it is, and
+                                     # the fixed words of the line (head, tail) are reserved before
+                                     # the error is cut: the whole line is bounded.
                                      r"(        #[^\n]*\n)*"
-                                     r"(        (shown|detail) = [^\n]*\n)*"
-                                     r'        sys\.stderr\.write\(f"Praetor: helper_guard\.py missing or unusable '
-                                     r"\(\{(detail|one_line\(error\))\}\)[^\n]*\n"
-                                     r"[^\n]*\n(        mark_without_guard\(\)\n)?"
+                                     r"(        (head|tail|room|shown|detail) = [^\n]*\n)*"
+                                     r"        sys\.stderr\.write\(head \+ "
+                                     r"(detail|one_line\(error\)\[[^\n]*\]) "
+                                     r'\+ tail \+ "\\n"\)\n'
+                                     r"(        mark_without_guard\(\)\n)?"
                                      r"        code = 2\n    if code is not None:\n        sys\.exit\(code\)\n")
                     if name == "checkpoint.py":  # the one script that records a tool event's worktree
                         self.assertIn("        mark_without_guard()\n        code = 2\n", source)

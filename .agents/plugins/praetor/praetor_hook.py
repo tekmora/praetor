@@ -93,8 +93,9 @@ RELEASES = {("claude", "dispatch-abort"): "tool_use_id", ("claude", "post-return
 RETURN = ("claude", "post-return")
 # The most a notice of an error in note_undone says on stderr.
 NOTE_DETAIL = 300
-# The launched agent's name in the unchecked-launch line is cut to this many output characters,
-# from at most LABEL_SCAN characters of the payload's text.
+# The launched agent's name in the unchecked-launch line is cut to this many output characters once
+# quoted (a backslash or a quote in it is escaped, and counts as two), from at most LABEL_SCAN
+# characters of the payload's text.
 LABEL_LIMIT = 80
 LABEL_SCAN = 1024
 
@@ -192,28 +193,49 @@ def emit(answer):
     sys.stdout.flush()
 
 
+def one_line(text):
+    """text on one printable line: every line break and other non-printable character is a space,
+    and runs of spaces are one, so a message that holds a line break cannot split a line."""
+    return " ".join("".join(ch if ch.isprintable() else " " for ch in str(text)).split())
+
+
 def printable(value):
-    """value (text) on one printable line, cut to LABEL_LIMIT characters, and "" for anything else.
+    """value (text) on one printable line, read from at most LABEL_SCAN characters of it, and ""
+    for anything else.
 
     The payload is the client's, so nothing in it reaches a line as it is: control characters and
     line breaks become spaces."""
-    if not isinstance(value, str):
-        return ""
-    text = "".join(ch if ch.isprintable() else " " for ch in value[:LABEL_SCAN])
-    return " ".join(text.split())[:LABEL_LIMIT]
+    return one_line(value[:LABEL_SCAN]) if isinstance(value, str) else ""
+
+
+def quoted_label(text):
+    """text as a JSON string, quoted without \\u escapes, whose escaped text is at most
+    LABEL_LIMIT output characters.
+
+    The text is cut on its escaped form, one character at a time, so a quote or a backslash in it
+    (two characters once escaped) counts as two, and an astral character as one."""
+    pieces, size = [], 0
+    for ch in text[:LABEL_SCAN]:
+        piece = json.dumps(ch, ensure_ascii=False)[1:-1]
+        if size + len(piece) > LABEL_LIMIT:
+            break
+        pieces.append(piece)
+        size += len(piece)
+    return '"' + "".join(pieces) + '"'
 
 
 def launch_label(document):
     """The launched agent as a JSON string: its description, else its tool_use_id, else "unnamed".
 
-    The string is cut before it is quoted and quoted without \\u escapes, so the line is bounded
-    in output characters (an astral character is one, not twelve), and every character in it is
-    printable."""
+    The name is bounded on its escaped text (quoted_label: at most LABEL_LIMIT output characters,
+    an astral character one, not twelve, and a backslash or a quote two), and every character in
+    the line is printable."""
     tool_input = document.get("tool_input")
     described = tool_input.get("description") if isinstance(tool_input, dict) else None
     for value in (described, document.get("tool_use_id")):
-        if printable(value):
-            return json.dumps(printable(value), ensure_ascii=False)
+        text = printable(value)
+        if text:
+            return quoted_label(text)
     return json.dumps("unnamed")
 
 
@@ -236,7 +258,7 @@ def unchecked_launch(pair, payload):
         return ""
     response = document.get("tool_response")
     native = printable(response.get("agentId")) if isinstance(response, dict) else ""
-    named = f" (agentId {json.dumps(native, ensure_ascii=False)})" if native else ""
+    named = f" (agentId {quoted_label(native)})" if native else ""
     return (f"praetor hook: launch of agent {launch_label(document)}{named} unchecked against "
             "projected context; dispatch receipt not run. If its brief asked read-only work, "
             "stop that agent: its read-only projection may be missing.")
@@ -286,16 +308,23 @@ def note_undone(pair, payload):
     (unchecked_launch), the doomed row of a release (leave_doomed_marker).
 
     Best effort: whatever raises here (a .git pointer with a NUL in it, a store that cannot be
-    read) is one stderr line, because the answer the client reads must still be given: an
-    exception that escaped would end the call with exit 1, which a client reads as "go on"."""
+    read, a marker callback that exits) is one stderr line of at most NOTE_DETAIL characters, with
+    no line break or control character of the error in it, because the answer the client reads
+    must still be given: an exception that escaped would end the call with exit 1, which a client
+    reads as "go on". That line is best effort as well: a stderr that cannot take it takes none."""
     try:
         line = unchecked_launch(pair, payload)
         if line:
             sys.stderr.write(line + "\n")
         leave_doomed_marker(pair, payload)
-    except Exception as error:  # noqa: BLE001  the answer is owed whatever the notice costs
-        detail = f"{type(error).__name__}: {error}"[:NOTE_DETAIL]
-        sys.stderr.write(f"praetor hook: refusal notice incomplete: {detail}\n")
+    # SystemExit is no Exception: a guard whose mark_doomed exits would end the hook with its own
+    # exit code, and 1 is the one a client reads as "go on".
+    except (Exception, SystemExit) as error:  # noqa: BLE001  the answer is owed whatever it costs
+        detail = one_line(f"{type(error).__name__}: {error}"[:NOTE_DETAIL])
+        try:
+            sys.stderr.write(f"praetor hook: refusal notice incomplete: {detail}\n")
+        except (OSError, ValueError):  # noqa: BLE001  a stderr that failed the notice fails this
+            return
 
 
 def refuse_missing_launch(argv):

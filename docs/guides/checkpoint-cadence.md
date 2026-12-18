@@ -130,7 +130,15 @@ rejected the observation keep it. The stop reads the marker's modification time 
 touches the marker on every refusal, and the stop claims it by an atomic rename before it clears
 it, so a refusal that arrived while the stop was judging keeps the marker
 (`test_the_marker_is_dropped_only_by_a_stop_that_returns_not_due`,
-`test_a_refused_tool_event_keeps_the_next_stop_conservative`). When the session environment variable is absent or no readable session
+`test_a_refused_tool_event_keeps_the_next_stop_conservative`). The claim is named for that one
+call (the marker's name, `.clear`, the process and a nonce) and held until the call has unlinked
+it, so two stops of one session that overlap never share a claim, and a stop that has checked its
+claim cannot unlink the newer marker another stop claimed
+(`test_overlapping_stops_never_lose_a_newer_refusal`). Readers treat the marker and any claim
+alike, as unresolved ownership: a stop interrupted after the rename, or one that could not put a
+touched marker back, leaves a claim, the stop that follows judges every recent worktree, and it
+puts the marker back before it reads the record, so a clean stop with no newer refusal clears it
+as usual (`test_a_claimed_marker_stays_visible_until_a_stop_settles_it`). When the session environment variable is absent or no readable session
 record exists (such as during manual stop runs or for clients without a session
 id), the evaluator falls back to judging linked worktrees with Git admin-file
 activity in the last 24 hours, and reports `worktree ownership unknown: judged by

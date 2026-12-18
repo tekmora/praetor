@@ -614,7 +614,7 @@ func (s correlationStore) list() ([]os.FileInfo, error) {
 		return nil, fmt.Errorf("close correlation store: %w", closeErr)
 	}
 	if bound, over := correlationOverBound(entries); over {
-		return nil, fmt.Errorf("correlation store %s holds more than %d entries; remove what Praetor did not write there, or reset the store", s.dir, bound)
+		return nil, fmt.Errorf("correlation store %s holds more than %d entries; remove what Praetor did not write there and the doomed-*.mark markers, or reset the store", s.dir, bound)
 	}
 	return entries, nil
 }

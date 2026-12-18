@@ -27,7 +27,16 @@ MAX_RECORD_BYTES = 512 * 1024
 # writes it, and .config/agent/hooks/checkpoint.py when the guard is the file it cannot load;
 # test_checkpoint.py holds the spellings equal). Each refusal touches the marker. A stop reads no
 # owned set while it stands, and drops it only when it returns not due (_clear_incomplete_marker).
+# The marker a stop is dropping is renamed to a claim beside it, named for that call alone (the
+# marker's name, CLAIM_SUFFIX, the process and a nonce) and kept until the call has unlinked it, so
+# overlapping stops never share a claim. A claim stands for the marker as long as it exists: a stop
+# that was interrupted, or could not put a touched marker back, leaves it, readers take it for an
+# unresolved marker, and the next stop puts the marker back before it reads the record
+# (_recover_marker_claim).
 INCOMPLETE_SUFFIX = ".incomplete"
+CLAIM_SUFFIX = ".clear"
+# The most entries of the sessions folder read to find the claims of a marker; more is unresolved.
+CLAIM_SCAN_LIMIT = 65536
 OWNERSHIP_UNKNOWN_REASON = "worktree ownership unknown: judged by recent activity"
 SESSION_HASH_RE = re.compile(r"^[0-9a-f]{16}$")
 # The hook has no session-start timestamp; recent Git admin-file activity stands in for
@@ -1000,7 +1009,7 @@ def _session_owned_worktrees(common_dir):
     A session whose record is marked incomplete owns nothing the record can name: the stop judges
     every recent worktree instead, as it does without a record."""
     files = _session_files(common_dir)
-    if files is None or files[1].is_file():
+    if files is None or _marker_unresolved(files[1]):
         return None
     try:
         with files[0].open("rb") as stream:
@@ -1027,14 +1036,77 @@ def _marker_stamp(path):
     return (info.st_mtime_ns, info.st_ino) if path.is_file() else None
 
 
+def _new_claim(marker):
+    """A claim name for marker that no other call shares: CLAIM_SUFFIX, this process, a nonce."""
+    return marker.with_name(
+        f"{marker.name}{CLAIM_SUFFIX}-{os.getpid()}-{os.urandom(4).hex()}"
+    )
+
+
+def _marker_claims(marker):
+    """The claim files of marker that stand, by name. Raises OSError when the folder cannot be read
+    whole (unreadable, or more than CLAIM_SCAN_LIMIT entries): the caller then reads it as an
+    unresolved marker."""
+    names = []
+    with os.scandir(marker.parent) as entries:
+        for entry in entries:
+            names.append(entry.name)
+            if len(names) > CLAIM_SCAN_LIMIT:
+                raise OSError(
+                    f"more than {CLAIM_SCAN_LIMIT} entries in {marker.parent}"
+                )
+    prefix = marker.name + CLAIM_SUFFIX
+    return [marker.parent / name for name in sorted(names) if name.startswith(prefix)]
+
+
+def _marker_unresolved(marker):
+    """Whether the session's ownership is unresolved: the marker stands, or a claim of it does (a
+    stop is dropping it, was interrupted, or could not put it back), or the folder cannot be read
+    to tell."""
+    try:
+        return marker.is_file() or bool(_marker_claims(marker))
+    except OSError:
+        return True
+
+
+def _recover_marker_claim(common_dir):
+    """Put the session's marker back when a stop claimed it and did not finish with it.
+
+    A claim that stands without its marker is a stop interrupted after the rename, or one that
+    could not restore a marker a refusal had touched: either way a refusal may have been lost, so
+    the marker is back before the record is read and the next clean stop drops it as usual. A
+    claim beside a marker (a refusal left a new one meanwhile) is dropped: the marker stands for
+    it. A claim that cannot be settled stays, and the readers take it for the marker. A claim a
+    stop that runs at the same time still holds is settled the same way: its owner then finds it
+    gone, and the marker stays for the next stop."""
+    files = _session_files(common_dir)
+    if files is None:
+        return
+    try:
+        claims = _marker_claims(files[1])
+    except OSError:
+        return  # unresolved: _marker_unresolved says so to the readers
+    for claim in claims:
+        try:
+            if files[1].is_file():
+                claim.unlink(missing_ok=True)
+            else:
+                os.replace(claim, files[1])
+        except OSError:
+            pass  # the claim stays visible; the next stop settles it
+
+
 def _clear_incomplete_marker(marker, stamp):
     """Drop the incomplete marker unless a refused tool event touched it since stamp was read.
 
-    The marker is claimed by an atomic rename first: a refusal from then on leaves a new marker,
-    and one that touched the old marker earlier shows in the claim's stamp, which puts the marker
-    back. Clearing by path alone would lose a refusal that arrived while the stop judged the
-    worktrees. A marker that stays only keeps the next stop conservative."""
-    claim = marker.with_name(marker.name + ".clear")
+    The marker is claimed by an atomic rename first, to a name this call alone holds until it has
+    unlinked it: a refusal from then on leaves a new marker, and one that touched the old marker
+    earlier shows in the claim's stamp, which puts the marker back. Clearing by path alone would
+    lose a refusal that arrived while the stop judged the worktrees, and a claim name shared with
+    an overlapping stop would let one stop unlink the marker the other had just claimed. A claim
+    that stays (an interruption, a failed restore) stands for the marker: the next stop puts the
+    marker back."""
+    claim = _new_claim(marker)
     try:
         os.replace(marker, claim)
         if _marker_stamp(claim) == stamp:
@@ -1042,7 +1114,7 @@ def _clear_incomplete_marker(marker, stamp):
         else:
             os.replace(claim, marker)
     except OSError:
-        # A marker that stays only keeps the next stop conservative.
+        # A claim that stays stands for the marker: the next stop puts the marker back.
         pass
 
 
@@ -1291,6 +1363,7 @@ def _unfinished_worktree_records(root, cfg):
     unverified); the caller runs it once the whole stop returned and is not due."""
     budget = HookBudget(WORKTREE_CHECK_BUDGET)
     common_dir = _git_common_dir(root)
+    _recover_marker_claim(common_dir)
     owned = _session_owned_worktrees(common_dir)
     release = _marker_release(common_dir) if owned is None else None
     candidates = _recent_unnamed_worktrees(
