@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -33,10 +34,10 @@ func rotationLedger(t *testing.T, body string) (root, path string) {
 	return root, path
 }
 
-// historyArchives returns the rotation archives in the ledger directory.
+// historyArchives returns newly published rotation archives.
 func historyArchives(t *testing.T, root string) []string {
 	t.Helper()
-	matches, err := filepath.Glob(filepath.Join(root, WorkingDirName, stateHistoryPrefix+"*.md"))
+	matches, err := filepath.Glob(filepath.Join(root, WorkingDirName, stateHistoryDir, stateHistoryPrefix+"*.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,11 +55,11 @@ func TestSyncStateRotatesHistoryPastTheTrigger(t *testing.T) {
 		t.Fatal(err)
 	}
 	archived := stateRotateEntries + 1 - stateKeepEntries
-	if snap.ArchivedEntries != archived || !strings.HasPrefix(snap.HistoryArchive, stateHistoryPrefix) {
+	if snap.ArchivedEntries != archived || !strings.HasPrefix(snap.HistoryArchive, stateHistoryDir+"/"+stateHistoryPrefix) {
 		t.Fatalf("rotation not reported on the snapshot: %+v", snap)
 	}
 	archives := historyArchives(t, root)
-	if len(archives) != 1 || filepath.Base(archives[0]) != snap.HistoryArchive {
+	if len(archives) != 1 || archives[0] != filepath.Join(root, WorkingDirName, filepath.FromSlash(snap.HistoryArchive)) {
 		t.Fatalf("expected one archive named %q, got %v", snap.HistoryArchive, archives)
 	}
 	moved, err := os.ReadFile(archives[0])
@@ -138,11 +139,15 @@ func TestSyncStateRefusesOversizedEntryAndArchiveCollision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := archiveStateHistory(t.Context(), root, "second\n", stamp); err == nil || !strings.Contains(err.Error(), "already exists") {
+	body = syntheticLog(stateRotateEntries + 1)
+	writeIntegrityFile(t, path, body)
+	snap := &StateSnapshot{LastUpdated: stamp}
+	if err := appendStateLog(t.Context(), root, snap, "rotate"); err == nil || !strings.Contains(err.Error(), "already exists") {
 		t.Fatalf("an existing archive was not refused: %v", err)
 	}
+	assertIntegrityFile(t, path, body)
 	assertIntegrityFile(t, filepath.Join(root, WorkingDirName, name), "first\n")
-	if strings.ContainsAny(name, `:\/`) {
+	if strings.ContainsAny(filepath.Base(filepath.FromSlash(name)), `:\/`) {
 		t.Fatalf("archive name %q is not a portable flat filename", name)
 	}
 }
@@ -166,5 +171,117 @@ func TestPlanStateRotation(t *testing.T) {
 	}
 	if got := strings.Count(plan.body, "\n### ["); got != stateKeepEntries {
 		t.Fatalf("plan keeps %d entries", got)
+	}
+}
+
+// TestStateHistoryDiscoversLegacyAndCurrentArchives checks that matching basenames from both layouts remain independently discoverable.
+func TestStateHistoryDiscoversLegacyAndCurrentArchives(t *testing.T) {
+	root, stateFile := rotationLedger(t, defaultStateMD())
+	working := filepath.Join(root, WorkingDirName)
+	stamp := time.Date(2026, 9, 26, 10, 0, 0, 1, time.UTC)
+	legacy := stateHistoryPrefix + stamp.Format(stateHistoryStamp) + ".md"
+	writeIntegrityFile(t, filepath.Join(working, legacy), "legacy\n")
+	assertStateHistory(t, root, legacy)
+	if _, err := os.Lstat(filepath.Join(working, stateHistoryDir)); !os.IsNotExist(err) {
+		t.Fatalf("listing created an archive directory: %v", err)
+	}
+
+	current, err := archiveStateHistory(t.Context(), root, "current\n", stamp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeIntegrityFile(t, filepath.Join(working, stateHistoryDir, ".praetor-fixture.pending"), "partial")
+	writeIntegrityFile(t, filepath.Join(working, stateHistoryDir, "STATE.history-unrelated.md"), "other")
+	assertStateHistory(t, root, legacy, current)
+	assertStateHistory(t, root, legacy, current)
+	assertIntegrityFile(t, filepath.Join(working, legacy), "legacy\n")
+	assertIntegrityFile(t, filepath.Join(working, filepath.FromSlash(current)), "current\n")
+	assertIntegrityFile(t, stateFile, defaultStateMD())
+}
+
+// TestStateHistorySurvivesInterruptedRotation checks archived bytes and retry after the live ledger changes during publication.
+func TestStateHistorySurvivesInterruptedRotation(t *testing.T) {
+	body := syntheticLog(stateRotateEntries + 1)
+	root, stateFile := rotationLedger(t, body)
+	snap := &StateSnapshot{LastUpdated: time.Date(2026, 9, 26, 10, 0, 0, 1, time.UTC)}
+	base, summary, err := rotateStateHistory(t.Context(), root, body, snap, "rotate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Another writer changes the live file after history is published.
+	newBody := body + "\nextra activity\n"
+	writeIntegrityFile(t, stateFile, newBody)
+	if _, err := writeStateEntry(t.Context(), stateFile, []byte(body), base, snap, summary); err == nil ||
+		!strings.Contains(err.Error(), "snapshot changed before replacement") {
+		t.Fatalf("expected a stale replacement failure, got %v", err)
+	}
+	assertIntegrityFile(t, stateFile, newBody)
+	assertStateHistory(t, root, snap.HistoryArchive)
+	original, err := planStateRotation(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := filepath.Join(root, WorkingDirName, filepath.FromSlash(snap.HistoryArchive))
+	assertIntegrityFile(t, first, original.archived)
+
+	retry, err := SyncState(t.Context(), root, "retry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{snap.HistoryArchive, retry.HistoryArchive}
+	slices.Sort(want)
+	assertStateHistory(t, root, want...)
+	assertIntegrityFile(t, first, original.archived)
+	assertIntegrityFile(t, filepath.Join(root, WorkingDirName, filepath.FromSlash(retry.HistoryArchive)), original.archived)
+	if _, err := SyncState(t.Context(), root, "after retry"); err != nil {
+		t.Fatal(err)
+	}
+	assertStateHistory(t, root, want...)
+}
+
+// TestStateHistoryRejectsArchiveDirectorySymlink checks that a redirected archive directory prevents rotation.
+func TestStateHistoryRejectsArchiveDirectorySymlink(t *testing.T) {
+	body := syntheticLog(stateRotateEntries + 1)
+	root, stateFile := rotationLedger(t, body)
+	outside := t.TempDir()
+	link := filepath.Join(root, WorkingDirName, stateHistoryDir)
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, err := SyncState(t.Context(), root, ""); err == nil {
+		t.Fatal("rotation accepted an archive directory symlink")
+	}
+	if _, err := ListStateHistory(t.Context(), root); err == nil {
+		t.Fatal("inventory accepted an archive directory symlink")
+	}
+	assertIntegrityFile(t, stateFile, body)
+	entries, err := os.ReadDir(outside)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("rotation wrote outside the ledger: %v, %v", entries, err)
+	}
+}
+
+// TestStateHistoryIgnoresSymlinkArchive checks that an archive-shaped symlink is excluded from discovery.
+func TestStateHistoryIgnoresSymlinkArchive(t *testing.T) {
+	root, _ := rotationLedger(t, defaultStateMD())
+	working := filepath.Join(root, WorkingDirName)
+	stamp := time.Date(2026, 9, 26, 10, 0, 0, 1, time.UTC)
+	name := stateHistoryPrefix + stamp.Format(stateHistoryStamp) + ".md"
+	outside := filepath.Join(t.TempDir(), "outside.md")
+	writeIntegrityFile(t, outside, "outside\n")
+	link := filepath.Join(working, name)
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	assertStateHistory(t, root)
+	assertIntegrityFile(t, outside, "outside\n")
+}
+
+// assertStateHistory compares the ordered history inventory with its exact expected relative paths.
+func assertStateHistory(t *testing.T, root string, want ...string) {
+	t.Helper()
+	got, err := ListStateHistory(t.Context(), root)
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("history = %q, %v; want %q", got, err, want)
 	}
 }

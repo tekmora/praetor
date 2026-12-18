@@ -4,10 +4,39 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
+
+// ReadDirectoryIn reads at most limit+1 entries, sorted by name, from a confined
+// directory. Callers must check the extra entry before using the inventory.
+func ReadDirectoryIn(ctx context.Context, root, rel string, limit int) (entries []os.DirEntry, err error) {
+	if ctx == nil || limit <= 0 || limit == math.MaxInt {
+		return nil, errors.New("directory inventory requires a context and a positive limit with room for an extra entry")
+	}
+	ctx, cancel := context.WithTimeout(ctx, MaxDuration)
+	defer cancel()
+	dir, err := OpenDirectoryIn(ctx, root, rel)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, dir.Close()) }()
+	listing, err := dir.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, listing.Close()) }()
+	entries, err = listing.ReadDir(limit + 1)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	return entries, ctx.Err()
+}
 
 // EnsureDirectory creates absent directories through pinned parents, rejecting a symlink at
 // any component this call creates. Existing directory permissions are left unchanged.
@@ -90,10 +119,7 @@ func ensureComponents(ctx context.Context, root *os.Root, parts []string, mode o
 		if name == "" || name == "." {
 			continue
 		}
-		if err := ensureChildDirectory(ctx, root, name, mode); err != nil {
-			return nil, errors.Join(err, root.Close())
-		}
-		next, err := childDirectory(ctx, root, name)
+		next, err := EnsureRootChildDirectory(ctx, root, name, mode)
 		if err != nil {
 			return nil, errors.Join(err, root.Close())
 		}
@@ -103,6 +129,26 @@ func ensureComponents(ctx context.Context, root *os.Root, parts []string, mode o
 		root = next
 	}
 	return root, nil
+}
+
+// EnsureRootChildDirectory creates or opens a real child directory under a pinned
+// parent. The caller closes the child and syncs the parent if durability is needed.
+func EnsureRootChildDirectory(ctx context.Context, root *os.Root, name string, mode os.FileMode) (*os.Root, error) {
+	if ctx == nil || root == nil || mode == 0 || mode&^0o755 != 0 {
+		return nil, errors.New("directory creation requires a context, pinned parent and nonzero permissions at most 0755")
+	}
+	if !filepath.IsLocal(name) || filepath.Base(name) != name || name == "." {
+		return nil, errors.New("directory creation requires a flat child name")
+	}
+	if err := validatePath(name); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, MaxDuration)
+	defer cancel()
+	if err := ensureChildDirectory(ctx, root, name, mode); err != nil {
+		return nil, err
+	}
+	return childDirectory(ctx, root, name)
 }
 
 func ensureChildDirectory(ctx context.Context, root *os.Root, name string, mode os.FileMode) error {
