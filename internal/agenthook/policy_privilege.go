@@ -43,17 +43,14 @@ func shellProgram(name string) string {
 	return `(?:[^ \t\n;&|()\x60\x22\x27]*/)?(?:` + name + `)`
 }
 
-// privilegeCommandRule requires command position, unlike lineThroughFirstWord,
-// whose whole-word search intentionally includes data. Launcher option arities
-// come from admissionWrappers, so the text and act policies share that knowledge.
-func privilegeCommandRule() string {
-	names := make([]string, 0, len(admissionWrappers))
-	for name := range admissionWrappers {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	launchers := make([]string, 0, len(names))
-	for _, name := range names {
+const shellAssignment = `[A-Za-z_][A-Za-z0-9_]*=(?:` + privilegeWord + `)?` + shellBlank
+
+// commandLaunchers renders the option-aware launcher patterns for names in sorted order.
+func commandLaunchers(names []string) []string {
+	sorted := slices.Clone(names)
+	slices.Sort(sorted)
+	launchers := make([]string, 0, len(sorted))
+	for _, name := range sorted {
 		spec := admissionWrappers[name]
 		option := privilegeFlagExcept(spec.values)
 		if len(spec.values) > 0 {
@@ -65,10 +62,25 @@ func privilegeCommandRule() string {
 		}
 		launchers = append(launchers, launcher)
 	}
-	assignment := `[A-Za-z_][A-Za-z0-9_]*=(?:` + privilegeWord + `)?` + shellBlank
+	return launchers
+}
+
+// commandPositionPrefix matches from the start of a command string up to an executable
+// command position, consuming quoted data atoms and unwrapping assignments and launchers.
+func commandPositionPrefix() string {
+	names := make([]string, 0, len(admissionWrappers))
+	for name := range admissionWrappers {
+		names = append(names, name)
+	}
 	position := `(?:\A|[\n;&|(\x60]|\x22` + privilegeDoubleText + `(?:\$\(|\x60))`
-	return `\A` + privilegeData + position + `[ \t]*(?:` + assignment + `|` + strings.Join(launchers, `|`) + `)*` +
-		shellProgram(privilegeInvocation)
+	return `\A` + privilegeData + position + `[ \t]*(?:` + shellAssignment + `|` + strings.Join(commandLaunchers(names), `|`) + `)*`
+}
+
+// privilegeCommandRule requires command position, unlike lineThroughFirstWord,
+// whose whole-word search intentionally includes data. Launcher option arities
+// come from admissionWrappers, so the text and act policies share that knowledge.
+func privilegeCommandRule() string {
+	return commandPositionPrefix() + shellProgram(privilegeInvocation)
 }
 
 // privilegeFlagExcept matches an option token except the exact flags taking a
