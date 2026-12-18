@@ -13,12 +13,15 @@ one that was imported before the guard ran, is a refusal. This library never exi
 
 A refused stop must not trap the agent: a client that reads exit 2 as "continue the turn"
 stops again after the next turn, so the refusal of a repeated stop is the halt that
-praetor_hook.py gives (refusal there), and only the first one blocks.
+praetor_hook.py gives (refusal there), and only the first one blocks. When praetor_hook.py is the
+file this checkout cannot serve, the guard gives the same halt line itself (answer_alone).
 """
 
 import importlib
 import json
+import os
 import sys
+import threading
 from pathlib import Path
 
 HOOKS = Path(__file__).resolve().parent
@@ -68,17 +71,30 @@ REFUSED = 2
 DETAIL_LIMIT = 300
 # The events checkpoint.py serves as a stop (its STOPPING).
 STOPPING = ("Stop", "AfterAgent")
+# What answer_alone reads of the payload: the bound praetor_hook.py drains, one more byte than the
+# largest payload it keeps, in reads of one pipe buffer, and how long the read may take.
+PAYLOAD_LIMIT = 1024 * 1024 + 1
+PAYLOAD_CHUNK = 64 * 1024
+PAYLOAD_TIMEOUT = 2
+
+
+def pin(folder):
+    """Put folder first on sys.path, ahead of whatever PYTHONPATH holds.
+
+    An entry for it that sits further back is taken out first, so no other folder stands between
+    it and the front; -P, -I and PYTHONSAFEPATH leave it off, and this puts it on."""
+    sys.path[:] = [entry for entry in sys.path if entry != str(folder)]
+    sys.path.insert(0, str(folder))
 
 
 def pin_paths():
-    """Put this checkout's script folders first on sys.path, ahead of whatever PYTHONPATH holds.
+    """Put both of this checkout's script folders first on sys.path.
 
-    An entry for either folder that sits further back is taken out first, so no other folder
-    stands between it and the front; -P, -I and PYTHONSAFEPATH leave both folders off, and this
-    puts them on. The scripts folder ends first: its helpers outrank a same-named script here."""
+    load() puts the folder of the helper it imports ahead of the other, so a same-named file in
+    the other folder never outranks the helper; this leaves both ahead of PYTHONPATH for the
+    script's own imports, which find every helper in sys.modules by then."""
     for folder in (HOOKS, SCRIPTS):
-        sys.path[:] = [entry for entry in sys.path if entry != str(folder)]
-        sys.path.insert(0, str(folder))
+        pin(folder)
 
 
 def load(name):
@@ -87,9 +103,11 @@ def load(name):
     The file of this checkout must be there, and the import must come from that very file: a
     module of the same name from another folder of sys.path, or one that is in sys.modules
     already, is no helper."""
-    file = FOLDERS.get(name, SCRIPTS) / f"{name}.py"
+    folder = FOLDERS.get(name, SCRIPTS)
+    file = folder / f"{name}.py"
     if not file.is_file():
         return None, "file not found"
+    pin(folder)
     try:
         module = importlib.import_module(name)
         origin = Path(module.__file__).resolve()
@@ -122,13 +140,61 @@ def unusable_reason(name):
     return ", ".join(problem for problem in problems if problem)[:DETAIL_LIMIT]
 
 
-def stopping(payload):
-    """Whether the payload (bytes) names an event that ends a turn."""
+def payload_document(payload):
+    """The JSON object the payload (bytes) holds, or {} when it is anything else."""
     try:
         document = json.loads(payload.decode("utf-8"))
     except (ValueError, RecursionError):
-        return False
-    return isinstance(document, dict) and document.get("hook_event_name") in STOPPING
+        return {}
+    return document if isinstance(document, dict) else {}
+
+
+def stopping(payload):
+    """Whether the payload (bytes) names an event that ends a turn."""
+    return payload_document(payload).get("hook_event_name") in STOPPING
+
+
+def read_payload(limit=PAYLOAD_LIMIT, timeout=PAYLOAD_TIMEOUT):
+    """The bytes descriptor 0 yields within timeout seconds, at most limit of them.
+
+    The read runs on a daemon thread, so a client that holds stdin open cannot hold the hook; what
+    arrived so far is returned. os.read holds no buffer lock (praetor_hook.py read_stdin)."""
+    received = bytearray()
+
+    def consume():
+        """Read until the end of the input, the limit or an unreadable descriptor."""
+        for _ in range(limit):  # every read returns at least one byte before the end
+            try:
+                chunk = os.read(0, min(limit - len(received), PAYLOAD_CHUNK))
+            except (OSError, ValueError):
+                return
+            received.extend(chunk)
+            if not chunk or len(received) >= limit:
+                return
+
+    reader = threading.Thread(target=consume, daemon=True)
+    reader.start()
+    reader.join(timeout)
+    return bytes(received)
+
+
+def answer_alone(line):
+    """The exit code of a call refused with line when praetor_hook.py cannot give the answer.
+
+    The exit code is 2, as for any refused call, and 0 for a stop that already continued once:
+    the client then reads continue:false and ends the turn, in praetor_hook.py's own halt form, so
+    a checkout without a usable launcher cannot trap the agent in a stop loop."""
+    try:
+        document = payload_document(read_payload())
+        if document.get("hook_event_name") not in STOPPING or document.get("stop_hook_active") is not True:
+            return REFUSED
+        halt = {"continue": False, "stopReason": line, "systemMessage": line}
+        body = json.dumps(halt, separators=(",", ":")) + "\n"
+        sys.stdout.write(body)  # caveman:not-applicable structured-protocol
+        sys.stdout.flush()
+    except (OSError, ValueError):
+        return REFUSED
+    return 0
 
 
 def answer(line):
@@ -141,7 +207,7 @@ def answer(line):
     # read as an approval.
     praetor_hook, _ = load("praetor_hook")
     if praetor_hook is None:
-        return REFUSED
+        return answer_alone(line)
     try:
         payload = praetor_hook.drain(praetor_hook.read_stdin)
         event = "stop" if stopping(payload) else "pre-tool"

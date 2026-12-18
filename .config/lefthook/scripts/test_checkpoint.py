@@ -2445,16 +2445,53 @@ STARTERS = (
 )
 
 
-def helper_names_used(tree):
-    """(module, name) pairs a parsed script takes from the helpers: `from X import name` for the
-    helpers it imports names from, and `launch.name` for the module it imports whole."""
+HELPER_MODULES = ("checkpoint_session", "common", "command_guard", "launch", "praetor_hook")
+
+
+def loaded_helper(value):
+    """The helper a `load("X")` or `import_module("X")` call names, or None for any other node."""
     import ast
 
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module in ("checkpoint_session", "common", "command_guard"):
-            yield from ((node.module, alias.name) for alias in node.names)
-        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "launch":
-            yield "launch", node.attr
+    if not isinstance(value, ast.Call) or not value.args:
+        return None
+    callee = value.func.attr if isinstance(value.func, ast.Attribute) else getattr(value.func, "id", "")
+    first = value.args[0]
+    named = isinstance(first, ast.Constant) and first.value in HELPER_MODULES
+    return first.value if callee in ("load", "import_module") and named else None
+
+
+def helper_aliases(nodes):
+    """name -> helper for each name a parsed script uses for a helper module: the module's own
+    name, `import X as alias`, and the variable that takes `load("X")` or `import_module("X")`
+    (`launcher, reason = load("praetor_hook")`, helper_guard.py)."""
+    import ast
+
+    aliases = {module: module for module in HELPER_MODULES}
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            aliases.update({(item.asname or item.name): item.name for item in node.names
+                            if item.name in HELPER_MODULES})
+        elif isinstance(node, ast.Assign) and loaded_helper(node.value):
+            target = node.targets[0]
+            target = target.elts[0] if isinstance(target, ast.Tuple) else target
+            if isinstance(target, ast.Name):
+                aliases[target.id] = loaded_helper(node.value)
+    return aliases
+
+
+def helper_names_used(tree):
+    """(module, name) pairs a parsed script takes from the helpers: `from X import name` (aliased
+    or not), and `X.name` through every name the module goes by (`import X`, `import X as alias`,
+    a variable that holds `load("X")`)."""
+    import ast
+
+    nodes = list(ast.walk(tree))
+    aliases = helper_aliases(nodes)
+    for node in nodes:
+        if isinstance(node, ast.ImportFrom) and node.module in HELPER_MODULES:
+            yield from ((node.module, item.name) for item in node.names)
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in aliases:
+            yield aliases[node.value.id], node.attr
 
 
 class LaunchTests(unittest.TestCase):
@@ -2787,8 +2824,9 @@ class LaunchTests(unittest.TestCase):
             path.write_bytes(original)
 
     def test_missing_helper_guard_refuses_every_script(self):
-        """The guard module itself is missing, empty, cut short or broken: each script refuses
-        with exit 2 and one reason line naming it, never with a traceback that exits 1."""
+        """The guard module itself is missing, empty, cut short or broken, or ends the interpreter
+        with exit 0 or 1 as it loads or runs: each script refuses with exit 2 and one reason line
+        naming it, never with a traceback that exits 1 and never with the guard's own exit code."""
         self.hook_tree()
         path = self.root / ".config/agent/hooks/helper_guard.py"
         original = path.read_bytes()
@@ -2800,6 +2838,11 @@ class LaunchTests(unittest.TestCase):
             "raises on import": 'raise RuntimeError("cut short")\n',
             "cut short": "def other():\n    return None\n",
             "refusal raises": "def refusal(*arguments):\n    raise OSError('cut short')\n",
+            # SystemExit is no Exception: an entry block that left it alone would exit with the
+            # guard's own code, and exit 0 passes the call.
+            "exits 0 at import": "import sys\nsys.exit(0)\n",
+            "exits 1 at import": "raise SystemExit(1)\n",
+            "refusal exits 0": "def refusal(*arguments):\n    raise SystemExit(0)\n",
         }
         for label, text in cases.items():
             if text is None:
@@ -2958,6 +3001,71 @@ class LaunchTests(unittest.TestCase):
         self.assert_one_blocked_then_halted("praetor hook")
         path.write_bytes(original)
 
+    def test_a_repeated_stop_is_halted_when_the_launcher_is_unusable(self):
+        """Negative: with praetor_hook.py missing, cut short, or replaced in sys.modules by a module
+        of another checkout, no launcher answers the refusal, and the guard halts the stop that
+        already continued once (exit 0, continue:false naming the launcher) in every script,
+        instead of exit 2 on every call. Boundary: a first stop, a repeated event that is no stop,
+        and a payload that is no object are refused with exit 2 and an empty stdout."""
+        self.hook_tree()
+        path = self.root / ".config/agent/hooks/praetor_hook.py"
+        original = path.read_bytes()
+        self.addCleanup(path.write_bytes, original)
+        foreign = self.root / "foreign-checkout"
+        foreign.mkdir()
+        (foreign / "sitecustomize.py").write_text(
+            "import sys\nimport types\nsys.modules['praetor_hook'] = types.ModuleType('praetor_hook')\n",
+            encoding="utf-8")
+        scripts = self.guarded_scripts()
+        cases = (("missing", None, None), ("syntax error", "def refusal(:\n", None),
+                 ("preloaded foreign module", None, dict(os.environ, PYTHONPATH=str(foreign))))
+        halts = ((b'{"hook_event_name":"Stop","stop_hook_active":true}', "Stop"),
+                 (b'{"hook_event_name":"AfterAgent","stop_hook_active":true}', "AfterAgent"))
+        blocks = (b'{"hook_event_name":"Stop","stop_hook_active":false}',
+                  b'{"hook_event_name":"Stop"}',
+                  b'{"hook_event_name":"PostToolUse","stop_hook_active":true}',
+                  b'{"hook_event_name":"Stop","stop_hook_active":"true"}', b"{", b"[]", b"")
+        for label, text, environment in cases:
+            if label == "missing":
+                path.unlink()
+            elif text is not None:
+                path.write_text(text, encoding="utf-8")
+            for payload, event in halts:
+                for name, result in self.refusals(scripts, environment, payload=payload).items():
+                    with self.subTest(case=label, script=name, event=event):
+                        self.assertEqual(result.returncode, 0, result)
+                        self.assertNotIn(b"Traceback", result.stderr)
+                        halt = json.loads(result.stdout)
+                        self.assertIs(halt["continue"], False)
+                        self.assertIn("praetor_hook.py", halt["stopReason"])
+            for payload in blocks:
+                for name, result in self.refusals(scripts, environment, payload=payload).items():
+                    with self.subTest(case=label, script=name, payload=payload):
+                        self.assertEqual((result.returncode, result.stdout), (2, b""), result)
+                        self.assertIn(b"praetor_hook.py", result.stderr)
+            path.write_bytes(original)
+
+    def test_a_same_named_file_in_the_other_folder_never_outranks_a_helper(self):
+        """Negative: a stray copy of each helper in the folder that does not hold it (the launcher
+        and command_guard.py among the scripts, the lefthook helpers among the hooks), each raising
+        as it is imported, serves nothing: every helper comes from the folder it lives in and no
+        call is refused. The two folders stand in either order on sys.path, and the helper's own
+        folder is put first as it is imported."""
+        self.hook_tree()
+        hooks = self.root / ".config/agent/hooks"
+        scripts_folder = self.root / ".config/lefthook/scripts"
+        strays = [(scripts_folder, name) for name in ("command_guard", "praetor_hook")]
+        strays += [(hooks, name) for name in ("launch", "checkpoint_session", "common")]
+        for folder, name in strays:
+            (folder / f"{name}.py").write_text(
+                f"import sys\nsys.stderr.write('{FOREIGN_MARK} {name}\\n')\nraise RuntimeError('stray')\n",
+                encoding="utf-8")
+        for name, result in self.refusals(self.guarded_scripts()).items():
+            with self.subTest(script=name):
+                self.assertNotIn(FOREIGN_MARK.encode(), result.stderr)
+                self.assertNotIn(b"hook helper", result.stderr)
+                self.assertNotIn(b"Traceback", result.stderr)
+
     def test_a_refused_call_that_is_not_a_stop_is_never_halted(self):
         """stop_hook_active on a tool event does not end the session: exit 2, no halt answer."""
         self.hook_tree()
@@ -3025,6 +3133,38 @@ class LaunchTests(unittest.TestCase):
                 with self.subTest(path=path.name, module=module, name=name):
                     self.assertIn(name, listed)
 
+    def test_helper_names_used_sees_every_import_form(self):
+        """Positive: `from X import name`, with or without an alias, `X.name`, `import X as alias`
+        and a variable that holds `load("X")` or `import_module("X")` each yield the pair.
+        Negative: the same shapes for a module that is no helper, and a name of another variable,
+        yield none. Boundary: a tuple target takes its first name only."""
+        import ast
+
+        source = (
+            "from launch import taskkill\n"
+            "from launch import popen as start\n"
+            "from praetor_hook import emit\n"
+            "import launch as process\n"
+            "import common\n"
+            "launcher, reason = load('praetor_hook')\n"
+            "guard = importlib.import_module('command_guard')\n"
+            "process.run(1)\n"
+            "common.clean_env()\n"
+            "launcher.smoke(1)\n"
+            "guard.check()\n"
+            "reason.refusal\n"
+            "from os import path\n"
+            "import json as j\n"
+            "j.dumps(1)\n"
+            "other = load('os')\n"
+            "other.getcwd()\n"
+            "plain = 1\n"
+            "plain.real\n"
+        )
+        self.assertEqual(sorted(helper_names_used(ast.parse(source))), sorted([
+            ("launch", "taskkill"), ("launch", "popen"), ("praetor_hook", "emit"), ("launch", "run"),
+            ("common", "clean_env"), ("praetor_hook", "smoke"), ("command_guard", "check")]))
+
     def test_helper_guard_passes_the_tracked_helpers(self):
         """Positive and boundary: the tracked helpers pass, and the check writes nothing."""
         guard = helper_guard()
@@ -3046,6 +3186,28 @@ class LaunchTests(unittest.TestCase):
         line = errors.getvalue()
         self.assertEqual(line.count("\n"), 1, line)
         self.assertIn("codex_pre_tool.py: hook helper no_such_helper.py missing or unusable", line)
+
+    def test_helper_guard_reads_a_payload_within_its_bounds(self):
+        """Positive: a payload that ends is returned whole. Boundary: at most limit bytes come back,
+        and a descriptor that stays open returns what arrived when the timeout is spent. Negative: an
+        unreadable descriptor returns nothing, and no case raises."""
+        guard = helper_guard()
+        real_read = os.read
+        for label, data, keep_open, limit, expected in (
+                ("ends", b"abc", False, 100, b"abc"), ("limit", b"0123456789", False, 4, b"0123"),
+                ("exactly the limit", b"0123", False, 4, b"0123"),
+                ("stays open", b"abc", True, 100, b"abc"), ("empty", b"", False, 100, b"")):
+            reader, writer = os.pipe()
+            self.addCleanup(os.close, reader)
+            os.write(writer, data)
+            if not keep_open:
+                os.close(writer)
+            else:
+                self.addCleanup(os.close, writer)
+            with self.subTest(case=label), mock.patch("os.read", lambda _fd, size: real_read(reader, size)):
+                self.assertEqual(guard.read_payload(limit=limit, timeout=0.3), expected)
+        with self.subTest(case="unreadable"), mock.patch("os.read", side_effect=OSError("closed")):
+            self.assertEqual(guard.read_payload(limit=100, timeout=0.3), b"")
 
     def test_helper_guard_tells_a_stop_from_other_events(self):
         """Boundary: only a Stop or AfterAgent payload counts; garbage and non-objects do not."""

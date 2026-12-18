@@ -440,15 +440,27 @@ the reason. `test_launch_starts_one_process_under_one_waiver` in `test_hooks.py`
 holds both copies to one start and one waiver, and `TestRuffS603WaiversHaveLiveEntries` in
 `internal/config` fails on a tracked Python file whose `noqa` line has no live entry, on an expired
 entry and on an entry whose file holds no such line. It reads comment text, not tokens. The forms
-ruff 0.17.6 reads as a waiver of S603 count: the named form in any case (`# NOQA: S603`,
-`#noqa:S603`), the bare `# noqa` that suppresses every rule on its line, a `#` or a line end (LF or a
-lone CR) right after the word, and any Unicode white space (the `White_Space` property, such as a
-no-break space) where ruff skips white space. A code list ruff refuses as invalid does not count. A
-few lines that ruff does not read as a waiver (`# noqa: E501 explain S603`, `# noqa: S603.`) still
-match and then demand an entry, the safe side. Its two known limits (a string that holds the comment
-form matches, the file-level `# ruff: noqa: S603` form does not) and each form it probes are in its
-doc comment and in `TestRuffS603WaiverPattern`. An S603 entry names one file by path, never a glob,
-like a HISS-11 entry (`ValidateExceptions` refuses it). Only the
+ruff reads as a waiver of S603 count, as the version the hook lint pins (0.17.2,
+`.config/hook-lint/requirements.txt`) and 0.17.6 read them alike, probed with
+`ruff check --isolated --select S603`: the named form in any case (`# NOQA: S603`, `#noqa:S603`),
+among other codes, also joined without a separator (`# noqa: E501S603`, which ruff warns about and
+honours); the bare `# noqa` that suppresses every rule on its line, a `#` or a line end (LF or a
+lone CR) right after the word; and any Unicode white space (the `White_Space` property, such as a
+no-break space) where ruff skips white space. The file-level directives count too, wherever they
+stand in the file: `# ruff: noqa` and `# flake8: noqa`, bare or with S603 in the code list
+(`# ruff: noqa: S603`), with the same code-list and white-space rules, a lower-case `ruff` or
+`flake8` and `noqa` in any case. So do the range comments `# ruff: disable[S603]` and
+`# ruff: ignore[S603]` (`# ruff:ignore[S603, E501]`, `# ruff: ignore [S603]`). A code list ruff
+refuses as invalid, a longer code (`# noqa: AS603`, `# noqa: S6030`) and a directive for other
+codes (`# ruff: noqa: E501`) do not count. A few lines that ruff does not read as a waiver
+(`# noqa: E501 explain S603`, `# noqa: S603.`, a file-level directive after code on its line) still
+match and then demand an entry, the safe side. Its known limit (a string that holds the comment
+form matches) and each form it probes are in its doc comment, in `TestRuffS603WaiverPattern`,
+`TestRuffS603WaiverPatternFileLevel` and `TestRuffS603WaiverPatternRange`. The scan keeps each
+tracked name as git lists it, byte for byte: on a POSIX host `.config\lefthook\scripts\launch.py`
+is a file of its own, not the launcher's slash path, and with no entry (an entry path holds no
+backslash) it fails by its own name (`TestTrackedRuffS603PathsKeepsBackslashNames`). An S603 entry
+names one file by path, never a glob, like a HISS-11 entry (`ValidateExceptions` refuses it). Only the
 Windows tree killer is chosen by the module: the system directory Windows names
 (`GetSystemDirectoryW` through `ctypes`), or `SystemRoot/System32` where Windows cannot answer,
 never a name looked up on `PATH`; with neither, the caller kills the direct child alone.
