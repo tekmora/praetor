@@ -75,6 +75,7 @@ UNUSABLE_LAUNCH = {
     "run is not callable": "run = 1\n\ndef popen(*args, **options):\n    return None\n",
     "raises on import": 'raise RuntimeError("cut short")\n',
     "exits on import": "import sys\nsys.exit(0)\n",
+    "run exits": "def run(*args, **options):\n    raise SystemExit(1)\n\ndef popen(*args, **options):\n    return None\n",
     "run returns none": "def run(*args, **options):\n    return None\n\ndef popen(*args, **options):\n    return None\n",
 }
 # What each AGY event reads when the launcher cannot run: the engine's own refusal of it.

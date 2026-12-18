@@ -205,7 +205,9 @@ def smoke(module):
         result = module.run([sys.executable, "-I", "-S", "-c", "pass"], input=b"",
                             capture_output=True, timeout=SMOKE_TIMEOUT, check=False)
         code = result.returncode
-    except Exception as error:  # noqa: BLE001  whatever a cut-short run raises, the call is refused
+    # SystemExit is no Exception: a run that exits would end the hook with its own exit code, and
+    # 1 is the one a client reads as "go on".
+    except (Exception, SystemExit) as error:  # noqa: BLE001  whatever run raises is a refusal
         return f"run: {type(error).__name__}: {error}"[:SMOKE_DETAIL]
     return "" if code == 0 else f"run: the smoke process exited {code}"
 

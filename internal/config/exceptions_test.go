@@ -999,8 +999,10 @@ func TestValidateExceptionsCodespell(t *testing.T) {
 }
 
 // Positive: a ruff S603 entry naming one hook launcher copy with category D passes. Negative: the
-// neighbouring ruff rule S607 is no known rule, and a missing category is refused. Boundary: D allows
-// 120 days from the entered date and refuses the 121st.
+// neighbouring ruff rule S607 is no known rule, a missing category is refused, and so is a glob
+// target (alone, a glob without wildcards, or beside a path), which would excuse every file it
+// matches under one reason and one expiry. Boundary: D allows 120 days from the entered date and
+// refuses the 121st.
 func TestValidateExceptionsRuffS603(t *testing.T) {
 	today := time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC)
 	valid := Exception{
@@ -1025,6 +1027,18 @@ func TestValidateExceptionsRuffS603(t *testing.T) {
 	noCat.Category = ""
 	if err := ValidateExceptions([]Exception{noCat}, today); err == nil || !strings.Contains(err.Error(), "category is required") {
 		t.Fatalf("uncategorized S603 exception accepted: %v", err)
+	}
+
+	for name, target := range map[string]Exception{
+		"glob over every launcher": {Glob: "**/launch.py"},
+		"glob without wildcards":   {Glob: ".config/lefthook/scripts/launch.py"},
+		"glob beside a path":       {Path: ".config/lefthook/scripts/launch.py", Glob: "**/launch.py"},
+	} {
+		globbed := valid
+		globbed.Path, globbed.Glob = target.Path, target.Glob
+		if err := ValidateExceptions([]Exception{globbed}, today); err == nil || !strings.Contains(err.Error(), "rule S603 must name one file by path, not a glob") {
+			t.Fatalf("%s: S603 glob exception accepted: %v", name, err)
+		}
 	}
 
 	late := valid

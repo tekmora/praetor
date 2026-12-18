@@ -25,8 +25,8 @@ import (
 var pythonGuard = filepath.Join("..", "..", ".config", "agent", "hooks", "block_evasion.py")
 
 // hookTreeFolders hold every Python file a client-started hook script imports at run time: the
-// guard imports helper_guard and praetor_hook beside it, and they import launch,
-// checkpoint_session and common from the Lefthook scripts.
+// guard runs helper_guard from its folder by path and imports launch, checkpoint_session and
+// common from the Lefthook scripts; helper_guard imports praetor_hook beside it.
 var hookTreeFolders = []string{".config/agent/hooks", ".config/lefthook/scripts"}
 
 // guardFixture writes a modified engine guard beside the helpers it imports at run time, as a

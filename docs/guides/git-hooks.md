@@ -439,11 +439,16 @@ cites no private record), and one `.standards.yaml` exception entry per copy bac
 the reason. `test_launch_starts_one_process_under_one_waiver` in `test_hooks.py`
 holds both copies to one start and one waiver, and `TestRuffS603WaiversHaveLiveEntries` in
 `internal/config` fails on a tracked Python file whose `noqa` line has no live entry, on an expired
-entry and on an entry whose file holds no such line; it reads comment text, not tokens, and its two
+entry and on an entry whose file holds no such line; it reads comment text, not tokens, and the
+forms ruff reads as a waiver of S603 all count (`# NOQA: S603`, `#noqa:S603`, and the bare `# noqa`
+that suppresses every rule on its line), while a code list ruff refuses as invalid does not; its two
 known limits (a string that holds the comment form matches, the file-level `# ruff: noqa: S603`
-form does not) are stated in its doc comment. Only the
-Windows tree killer is chosen by the module, as `SystemRoot/System32/taskkill.exe`, never as a name
-looked up on `PATH`. `LaunchTests` in `.config/lefthook/scripts/test_checkpoint.py` starts each
+form does not) are stated in its doc comment. An S603 entry names one file by path, never a glob,
+like a HISS-11 entry (`ValidateExceptions` refuses it). Only the
+Windows tree killer is chosen by the module: the system directory Windows names
+(`GetSystemDirectoryW` through `ctypes`), or `SystemRoot/System32` where Windows cannot answer,
+never a name looked up on `PATH`; with neither, the caller kills the direct child alone.
+`LaunchTests` in `.config/lefthook/scripts/test_checkpoint.py` starts each
 kind of program (relative and empty `PATH` entries, the child's directory, `..` before a missing
 folder, a file without execute permission) both through `subprocess` and through `launch.py`, and
 requires the same result or the same exception type and errno. The standalone interceptor

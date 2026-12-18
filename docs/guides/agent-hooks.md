@@ -30,21 +30,26 @@ halts a repeated `stop` that the adapter refuses with exit 2, whatever the reaso
 (`test_a_repeated_stop_the_adapter_refuses_is_halted_not_looped`). The other Python scripts a
 client starts under `.config/agent/hooks/` (`command_guard.py`, `codex_pre_tool.py`,
 `checkpoint_scope.py`, `checkpoint.py`, `cloud_bootstrap.py` and `block_evasion.py`) share one
-entry block. It puts the script's own folder first on `sys.path` (`PYTHONSAFEPATH`, `-P` and `-I`
-leave it off), and calls `helper_guard.py` under a catch-all for `Exception` before the script
-imports anything from `.config/lefthook/scripts`. When `launch.py`, `checkpoint_session.py` or
+entry block. It runs `helper_guard.py` from the script's own folder by its file path (`runpy`),
+never by a search of `sys.path`: a `helper_guard.py` of another checkout on `PYTHONPATH` must not
+judge this one, and a missing file is a refusal. The guard then puts its own folder and
+`.config/lefthook/scripts` first on `sys.path` (`PYTHONSAFEPATH`, `-P` and `-I` leave them off). The
+block calls it under a catch-all for `Exception` before the script imports anything from
+`.config/lefthook/scripts`. When `launch.py`, `checkpoint_session.py` or
 `common.py` is missing, empty, cut short or broken, when `launch.py` cannot run one process
-(`helper_guard.py` starts the interpreter once as a smoke test), when `command_guard.py` is
-missing or broken for the two scripts that import it, or when `helper_guard.py` itself is missing,
-cut short or raises, the script exits 2 with one reason line naming the file and no traceback,
-because an uncaught import error exits 1 and every client reads that as "go on". A repeated `Stop`
-or `AfterAgent` that `helper_guard.py` refuses gets the same halt as above instead of exit 2, so
-the turn cannot loop (`test_a_repeated_stop_is_halted_when_a_helper_is_missing` and
+(`helper_guard.py` starts the interpreter once as a smoke test; a `run` that raises or exits with
+`SystemExit` fails it), when `command_guard.py` is missing or broken for the two scripts that
+import it, or when `helper_guard.py` itself is missing, cut short or raises, the script exits 2 with
+one reason line naming the file and no traceback, because an uncaught import error exits 1 and every
+client reads that as "go on". A repeated `Stop` or `AfterAgent` that `helper_guard.py` refuses gets
+the same halt as above instead of exit 2, so the turn cannot loop
+(`test_a_repeated_stop_is_halted_when_a_helper_is_missing` and
 `test_a_repeated_stop_is_halted_when_the_guard_itself_is_missing` in
 `.config/lefthook/scripts/test_checkpoint.py` run `praetor_hook.py ... stop` with no engine). The
 tests run each script once per broken helper
 (`test_missing_launch_refuses_guard`, `test_missing_command_guard_refuses_its_importers`,
-`test_missing_helper_guard_refuses_every_script` and
+`test_missing_helper_guard_refuses_every_script`,
+`test_a_helper_guard_of_another_checkout_never_stands_in` and
 `test_a_script_folder_missing_from_the_path_does_not_open_the_guard`), and
 `test_every_registered_script_refuses_a_broken_installation` in `scripts/test_checkpoint_hooks.py`
 holds every registered script to the entry block. A `helper_guard.py` that exits the interpreter

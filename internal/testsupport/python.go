@@ -55,7 +55,7 @@ func PythonText(stream []byte) ([]byte, error) {
 // sys.stdout and sys.stderr translating "\n" to "\r\n", as CPython's standard streams do on
 // Windows. Bytes written through the streams' .buffer stay untranslated, as they do there. The
 // script's folder goes first on sys.path, as the interpreter puts it for a script it starts: a
-// script that imports a module beside it (the hook guards import helper_guard) finds it.
+// script that imports a module beside it (codex_pre_tool.py imports command_guard) finds it.
 const windowsNewlineLauncher = `import os
 import runpy
 import sys

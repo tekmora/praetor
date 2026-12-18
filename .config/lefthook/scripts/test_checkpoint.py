@@ -81,6 +81,9 @@ BROKEN_HELPERS = {
         "popen is not callable": "def run(*args, **options):\n    return None\n\npopen = None\n",
         "raises on import": 'raise RuntimeError("cut short")\n',
         "exits on import": "import sys\nsys.exit(0)\n",
+        # SystemExit is no Exception: the smoke call of praetor_hook.py must refuse it too.
+        "run exits": ("def run(*args, **options):\n    raise SystemExit(1)\n\n"
+                      "def popen(*args, **options):\n    return None\n"),
     },
     "checkpoint_session.py": {
         "missing": None,
@@ -101,6 +104,10 @@ BROKEN_HELPERS = {
 CUT_LAUNCH = (ROOT / ".config/lefthook/scripts/launch.py").read_text(encoding="utf-8").partition(
     "    _routed(options, data, capture)\n")
 BROKEN_HELPERS["launch.py"]["cut at a statement boundary"] = CUT_LAUNCH[0] + CUT_LAUNCH[1]
+# common.py cut at the statement before clean_env: it still holds every name helper_guard listed
+# before clean_env joined the list, and checkpoint_session.py's lazy import of clean_env fails.
+CUT_COMMON = (ROOT / ".config/lefthook/scripts/common.py").read_text(encoding="utf-8").partition("\ndef clean_env")
+BROKEN_HELPERS["common.py"]["cut before clean_env"] = CUT_COMMON[0] + "\n"
 # command_guard.py is the one helper beside the scripts; only the scripts that import it refuse.
 BROKEN_GUARD = {
     "missing": None,
@@ -2566,13 +2573,13 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(str(failure.exception), common.missing_tool_line("lefthook"))
 
     def test_tree_killer_ignores_path(self):
-        """Only SystemRoot supplies taskkill, even when PATH offers an executable."""
-        env = {"PATH": str(self.root), "SystemRoot": str(self.root)}
+        """Where Windows names no folder, only SystemRoot supplies taskkill, even when PATH offers one."""
         for relative in ("taskkill.exe", "System32/taskkill.exe"):
             path = self.root / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch()
-        with mock.patch.dict(os.environ, env), mock.patch.object(launch, "run") as run:
+        # Windows answers first; where it cannot (no Windows, no ctypes) SystemRoot supplies the folder.
+        with self.tree_killer_host({"SystemRoot": str(self.root)}, "") as run:
             common._kill_process_tree(mock.Mock(pid=123), 0.5)
             system = os.path.join(str(self.root), "System32", "taskkill.exe")
             self.assertEqual(run.call_args.args[0], [system, "/F", "/T", "/PID", "123"])
@@ -2583,6 +2590,85 @@ class LaunchTests(unittest.TestCase):
             common._kill_process_tree(child)
             child.kill.assert_called_once_with()
             run.assert_not_called()
+
+    @contextlib.contextmanager
+    def tree_killer_host(self, environment, system):
+        """A host whose environment is PATH (the fixture folder) and environment, and whose Windows
+        names the folder system ("" for none); yields the mock that stands for launch.run."""
+        env = {"PATH": str(self.root), **environment}
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(launch, "_windows_system_directory", return_value=system),
+            mock.patch.object(launch, "run") as run,
+        ):
+            yield run
+
+    def test_tree_killer_is_found_through_windows_without_systemroot(self):
+        """Positive: SystemRoot unset, empty or relative, the system directory Windows names
+        supplies taskkill and the tree is asked for, never a PATH entry. Boundary: Windows' answer
+        wins over an inherited SystemRoot that names another folder."""
+        system = os.path.join(str(self.root), "windows", "System32")
+        killer = os.path.join(system, "taskkill.exe")
+        for label, extra in (("unset", {}), ("empty", {"SystemRoot": ""}),
+                             ("relative", {"SystemRoot": "windows"}),
+                             ("elsewhere", {"SystemRoot": str(self.root / "elsewhere")})):
+            with self.subTest(systemroot=label), self.tree_killer_host(extra, system) as run:
+                self.assertEqual(launch.taskkill(), killer)
+                common._kill_process_tree(mock.Mock(pid=123), 0.5)
+                self.assertEqual(run.call_args.args[0], [killer, "/F", "/T", "/PID", "123"])
+
+    def test_tree_killer_without_windows_or_systemroot_is_a_missing_file(self):
+        """Negative: neither Windows nor a usable SystemRoot names the folder, and PATH offers a
+        taskkill: the locator raises FileNotFoundError for taskkill.exe and the direct child is
+        killed alone, with no tree request."""
+        (self.root / "taskkill.exe").touch()
+        for label, extra in (("unset", {}), ("empty", {"SystemRoot": ""}), ("relative", {"SystemRoot": "windows"})):
+            with self.subTest(systemroot=label), self.tree_killer_host(extra, "") as run:
+                with self.assertRaises(FileNotFoundError) as failure:
+                    launch.taskkill()
+                self.assertEqual((failure.exception.errno, failure.exception.filename), (errno.ENOENT, "taskkill.exe"))
+                child = mock.Mock(pid=123)
+                common._kill_process_tree(child)
+                child.kill.assert_called_once_with()
+                run.assert_not_called()
+
+    def test_windows_system_directory_answers_are_judged(self):
+        """GetSystemDirectoryW answers with a length: a path shorter than the buffer is taken, a
+        failure (0), a path that fills the buffer, an OSError, a ctypes without windll and no
+        ctypes at all each give an empty answer, so the caller falls back to SystemRoot."""
+        import ctypes
+        import types
+
+        limit = launch.SYSTEM_DIRECTORY_CHARS
+        folder = "C:\\Windows\\System32"
+        for label, answer, text, expected in (
+            ("a path", len(folder), folder, folder),
+            ("the longest path the buffer holds", limit - 1, "a" * (limit - 1), "a" * (limit - 1)),
+            ("a path that fills the buffer", limit, "a" * limit, ""),
+            ("a larger size than the buffer", limit + 40, "", ""),
+            ("a failure", 0, "", ""),
+        ):
+            kernel = mock.Mock()
+            kernel.GetSystemDirectoryW.side_effect = lambda buffer, size, text=text, answer=answer: (
+                setattr(buffer, "value", text[: size - 1]), answer)[1]
+            with self.subTest(case=label), mock.patch.object(ctypes, "windll", mock.Mock(kernel32=kernel), create=True):
+                self.assertEqual(launch._windows_system_directory(), expected)
+                self.assertEqual(kernel.GetSystemDirectoryW.call_args.args[1], limit)
+        failing = mock.Mock()
+        failing.GetSystemDirectoryW.side_effect = OSError("no kernel32")
+        with self.subTest(case="an OSError"), mock.patch.object(ctypes, "windll", mock.Mock(kernel32=failing), create=True):
+            self.assertEqual(launch._windows_system_directory(), "")
+        without_windll = types.SimpleNamespace(create_unicode_buffer=ctypes.create_unicode_buffer)
+        with self.subTest(case="no windll"), mock.patch.dict(sys.modules, {"ctypes": without_windll}):
+            self.assertEqual(launch._windows_system_directory(), "")
+        with self.subTest(case="no ctypes"), mock.patch.dict(sys.modules, {"ctypes": None}):
+            self.assertEqual(launch._windows_system_directory(), "")
+
+    @unittest.skipUnless(os.name == "nt", "only Windows names its system directory")
+    def test_windows_names_the_tree_killer_without_systemroot(self):
+        """On Windows itself, with SystemRoot gone from the environment the tree killer is found."""
+        with mock.patch.dict(os.environ, {"PATH": str(self.root)}, clear=True):
+            self.assertTrue(os.path.isfile(launch.taskkill()), launch.taskkill())
 
     def test_cannot_override_checked_executable(self):
         """A keyword cannot replace the program or route it through a shell."""
@@ -2602,7 +2688,7 @@ class LaunchTests(unittest.TestCase):
     def guarded_scripts(self):
         """The scripts under .config/agent/hooks that call helper_guard before their imports."""
         found = {path.name for path in (self.root / ".config/agent/hooks").glob("*.py")
-                 if "import helper_guard" in path.read_text(encoding="utf-8")}
+                 if 'helper_guard["refusal"](' in path.read_text(encoding="utf-8")}
         # scripts/test_checkpoint_hooks.py holds each registered script to this set.
         self.assertLessEqual({"block_evasion.py", "checkpoint.py", "checkpoint_scope.py",
                               "cloud_bootstrap.py", "codex_pre_tool.py", "command_guard.py"}, found)
@@ -2698,9 +2784,35 @@ class LaunchTests(unittest.TestCase):
                     self.assertEqual(result.stderr.count(b"\n"), 1, result.stderr)
             path.write_bytes(original)
 
+    def test_a_helper_guard_of_another_checkout_never_stands_in(self):
+        """Negative: with this tree's helper_guard.py missing, another checkout's helper_guard.py
+        on PYTHONPATH cannot judge the call, even one that passes every call: each script refuses
+        with exit 2 and names the file. Positive: with the sibling there, the foreign one never
+        runs, even one that would refuse every call."""
+        self.hook_tree()
+        foreign = self.root / "foreign-checkout"
+        foreign.mkdir()
+        guard = foreign / "helper_guard.py"
+        environment = dict(os.environ, PYTHONPATH=str(foreign))
+        path = self.root / ".config/agent/hooks/helper_guard.py"
+        original = path.read_bytes()
+        self.addCleanup(path.write_bytes, original)
+        scripts = self.guarded_scripts()
+        guard.write_text("def refusal(*arguments):\n    return None\n", encoding="utf-8")
+        path.unlink()
+        for name, result in self.refusals(scripts, environment).items():
+            self.assert_refused(name, result, "helper_guard.py")
+        path.write_bytes(original)
+        guard.write_text("import sys\n\ndef refusal(*arguments):\n    sys.stderr.write('foreign guard ran')\n"
+                         "    return 2\n", encoding="utf-8")
+        for name, result in self.refusals(scripts, environment).items():
+            with self.subTest(script=name, case="sibling present"):
+                self.assertNotIn(b"foreign guard ran", result.stderr)
+                self.assertNotIn(b"hook helper", result.stderr)
+
     def test_a_script_folder_missing_from_the_path_does_not_open_the_guard(self):
-        """PYTHONSAFEPATH, -P and -I leave the script's folder off sys.path: the entry block puts
-        it first, so an intact tree is served, and a broken helper still refuses with exit 2."""
+        """PYTHONSAFEPATH, -P and -I leave the script's folder off sys.path: the guard puts it
+        first, so an intact tree is served, and a broken helper still refuses with exit 2."""
         self.hook_tree()
         scripts = self.guarded_scripts()
         intact = self.refusals(scripts, dict(os.environ, PYTHONSAFEPATH="1"))
@@ -2803,7 +2915,11 @@ class LaunchTests(unittest.TestCase):
         import ast
 
         guard = helper_guard()
-        for path in (*(ROOT / ".config/agent/hooks").glob("*.py"), ROOT / ".config/lefthook/scripts/common.py"):
+        scripts = ROOT / ".config/lefthook/scripts"
+        # common.py and checkpoint_session.py import from each other, the latter lazily (clean_env,
+        # resolved_relative_to, run_bounded): a name taken inside a function counts as well.
+        for path in (*(ROOT / ".config/agent/hooks").glob("*.py"), scripts / "common.py",
+                     scripts / "checkpoint_session.py"):
             tree = ast.parse(path.read_text(encoding="utf-8"))
             for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom) and node.module in ("checkpoint_session", "common", "command_guard"):
@@ -2854,18 +2970,20 @@ class MinimalPythonBundle(unittest.TestCase):
         import ast
 
         tree = ast.parse((Path(__file__).parent / name).read_text())
-        # Only the optional migration hint can run without shlex. Exercise its
-        # refusal below, and still reject any unconditional import of shlex.
+        # Only the optional migration hint can run without shlex, and only the Windows system
+        # directory lookup of launch.py needs ctypes (python3-minimal has none): each import sits
+        # alone in a try that catches the missing module. Exercise those refusals below, and
+        # still reject any unconditional import of either.
         optional = {
             node.body[0]
             for node in ast.walk(tree)
             if isinstance(node, ast.Try)
             and len(node.body) == 1
             and isinstance(node.body[0], ast.Import)
-            and [alias.name for alias in node.body[0].names] == ["shlex"]
+            and [alias.name for alias in node.body[0].names] in (["shlex"], ["ctypes"])
             and any(
                 isinstance(handler.type, ast.Name)
-                and handler.type.id == "ModuleNotFoundError"
+                and handler.type.id in ("ModuleNotFoundError", "ImportError")
                 for handler in node.handlers
             )
         }

@@ -626,15 +626,20 @@ class NativeLefthook(unittest.TestCase):
                     self.assertIn("refuse_missing_launch", source)
                 else:
                     self.assertIn('if __name__ == "__main__":', source)
-                    # The folder first on sys.path (PYTHONSAFEPATH, -P and -I leave it off), then
-                    # the guard under a catch-all that refuses with exit 2, then the exit.
-                    self.assertRegex(source, r"\n    sys\.path\.insert\(0, str\(Path\(__file__\)\.resolve\(\)\.parent\)\)\n"
-                                     r"    try:\n        import helper_guard\n\n"
-                                     r'        code = helper_guard\.refusal\("' + re.escape(name) + r'"[^)]*\)\n'
+                    # The guard of the script's own folder, run from its file path and never found by
+                    # a search of sys.path (another checkout's helper_guard.py could answer), under a
+                    # catch-all that refuses with exit 2, then the exit. helper_guard.py itself puts
+                    # the folders first on sys.path (PYTHONSAFEPATH, -P and -I leave them off).
+                    self.assertRegex(source, r"\nif __name__ == \"__main__\":[^\n]*\n"
+                                     r"    try:\n        import runpy\n\n"
+                                     r"(        #[^\n]*\n)*"
+                                     r'        helper_guard = runpy\.run_path\(str\(Path\(__file__\)\.resolve\(\)\.with_name\("helper_guard\.py"\)\)\)\n'
+                                     r'        code = helper_guard\["refusal"\]\("' + re.escape(name) + r'"[^)]*\)\n'
                                      r"    except Exception as error:[^\n]*\n"
                                      r"        sys\.stderr\.write\(f\"Praetor: helper_guard\.py missing or unusable[^\n]*\n"
                                      r"[^\n]*\n        code = 2\n    if code is not None:\n        sys\.exit\(code\)\n")
                     self.assertNotIn("BaseException", source)
+                    self.assertNotRegex(source, r"(?m)^\s*(import helper_guard|from helper_guard import)")
 
     def test_claude_and_gemini_registrations_need_no_shell_substitution(self):
         claude = json.loads((ROOT / ".claude/settings.json").read_text())["hooks"]
