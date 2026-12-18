@@ -8,10 +8,12 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cordanaLLM/praetor/internal/clientid"
 	"github.com/cordanaLLM/praetor/internal/clientsetup"
 	"github.com/cordanaLLM/praetor/internal/config"
+	"github.com/cordanaLLM/praetor/internal/util"
 	"github.com/cordanaLLM/praetor/internal/workstation"
 )
 
@@ -357,4 +359,212 @@ func TestLazyControllerEnvOut_Boundary(t *testing.T) {
 	if _, err := lazyControllerEnvOut(t.Context(), filepath.Join(t.TempDir(), "absent", "stamp"), false)(clientsetup.Claude); err == nil {
 		t.Error("a missing parent was created without parents")
 	}
+}
+
+// symlinkSettings makes the fixture's claude settings a symlink to a real copy of
+// controllerEnvBefore below the fixture root: the settings file itself, or with folder the
+// folder that holds it. It returns the real file and skips the test where symlinks are
+// unavailable.
+func (f controllerEnvFixture) symlinkSettings(t *testing.T, folder bool) string {
+	t.Helper()
+	realFile := writeFixtureFile(t, f.root, "real-claude/settings.json", controllerEnvBefore)
+	link, target := f.settings, realFile
+	if folder {
+		link, target = filepath.Dir(f.settings), filepath.Dir(realFile)
+	} else if err := os.MkdirAll(filepath.Dir(link), util.SecureDirPerm); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable on this leg: %v", err)
+	}
+	return realFile
+}
+
+// assertSymlinkLeftAlone fails unless the real settings file kept its bytes and the fixture's
+// settings path (the file or its folder) is still a symlink.
+func (f controllerEnvFixture) assertSymlinkLeftAlone(t *testing.T, label, realFile string, folder bool) {
+	t.Helper()
+	link := f.settings
+	if folder {
+		link = filepath.Dir(f.settings)
+	}
+	if got, err := os.ReadFile(realFile); err != nil || string(got) != controllerEnvBefore {
+		t.Errorf("%s: the file behind the symlink changed: %q (%v)", label, got, err)
+	}
+	if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("%s: the symlink was replaced: %v (%v)", label, info, err)
+	}
+}
+
+// assertRefusalRow fails unless row states the symlink refusal with the manual step: the
+// variable and the declared checkout.
+func (f controllerEnvFixture) assertRefusalRow(t *testing.T, label string, row controllerEnvRow) {
+	t.Helper()
+	for _, want := range []string{"symlink", "by hand", config.ControllerCheckoutEnv + "=" + f.checkout} {
+		if !strings.Contains(row.Detail, want) {
+			t.Errorf("%s: row detail %q lacks %q", label, row.Detail, want)
+		}
+	}
+}
+
+// TestClientControllerEnv_Negative_SymlinkedSettingsStayRefused verifies that a settings file
+// or folder that is a symlink is never written through by `clients controller-env`: apply and
+// verify fail with a non-zero exit, the row states the manual step, and neither the file behind
+// the symlink nor the symlink changes.
+func TestClientControllerEnv_Negative_SymlinkedSettingsStayRefused(t *testing.T) {
+	for name, folder := range map[string]bool{"settings file symlink": false, "settings folder symlink": true} {
+		fixture := newControllerEnvFixture(t, true)
+		realFile := fixture.symlinkSettings(t, folder)
+		outDir := filepath.Join(fixture.root, "apply")
+		report, err := fixture.run(t, "apply", "--out", outDir)
+		row := controllerEnvRowFor(t, report, clientsetup.Claude)
+		if err == nil || report.Status != controllerEnvFailed || row.Status != controllerEnvFailed {
+			t.Errorf("%s: apply = %+v, %v; want a failed row and an error", name, report, err)
+		}
+		fixture.assertRefusalRow(t, name, row)
+		if _, statErr := os.Stat(outDir); statErr == nil {
+			t.Errorf("%s: a refused apply left a backup directory", name)
+		}
+		if _, verifyErr := fixture.run(t, "verify"); verifyErr == nil {
+			t.Errorf("%s: verify over a symlinked settings path exited zero", name)
+		}
+		fixture.assertSymlinkLeftAlone(t, name, realFile, folder)
+	}
+}
+
+// TestWorkstationInstall_Negative_SymlinkedSettingsAreStatedNotFailed verifies that a workstation
+// install and a refresh list a symlinked settings file or folder as a refused row with the
+// manual step, write nothing, and keep the exit code of the install.
+func TestWorkstationInstall_Negative_SymlinkedSettingsAreStatedNotFailed(t *testing.T) {
+	for name, folder := range map[string]bool{"settings file symlink": false, "settings folder symlink": true} {
+		fixture := newControllerEnvFixture(t, true)
+		realFile := fixture.symlinkSettings(t, folder)
+		result := workstation.Result{ManifestPath: filepath.Join(fixture.root, "config", "install.json"),
+			Manifest: config.InstallManifest{Version: config.InstallManifestVersion}}
+		out, err := captureStdout(t, func() error {
+			return reportWorkstationInstall(context.Background(), result, operatorSettingsFlags{workstation: fixture.common[1]}, fixture.home)
+		})
+		var report workstationInstallReport
+		if err != nil || json.Unmarshal([]byte(out), &report) != nil || report.ControllerEnv == nil {
+			t.Fatalf("%s: install report = %v\n%s; want the install's exit code kept", name, err, out)
+		}
+		row := controllerEnvRowFor(t, *report.ControllerEnv, clientsetup.Claude)
+		if report.ControllerEnv.Status != controllerEnvRefused || row.Status != controllerEnvRefused {
+			t.Errorf("%s: controller_env = %+v, want a refused report and row", name, report.ControllerEnv)
+		}
+		fixture.assertRefusalRow(t, name, row)
+		assertControllerEnvBackups(t, result.ManifestPath, 0)
+		fixture.assertSymlinkLeftAlone(t, name, realFile, folder)
+	}
+	dir, head, manifestPath := refreshFixture(t)
+	writeManifestAt(t, manifestPath, head)
+	fixture := newControllerEnvFixture(t, true)
+	realFile := fixture.symlinkSettings(t, true)
+	refreshed := fixture.refresh(t, dir)
+	if refreshed.ControllerEnv == nil || controllerEnvRowFor(t, *refreshed.ControllerEnv, clientsetup.Claude).Status != controllerEnvRefused {
+		t.Fatalf("refresh = %+v, want a refused claude row and the refresh's exit code kept", refreshed)
+	}
+	fixture.assertSymlinkLeftAlone(t, "refresh", realFile, true)
+}
+
+// expiredContext is a context whose deadline passed a minute ago, as a build that used the
+// whole install bound leaves it.
+func expiredContext(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Minute))
+	t.Cleanup(cancel)
+	return ctx
+}
+
+// TestReportWorkstationInstall_Boundary_ExpiredInstallDeadlineStillReconciles verifies that the
+// controller-environment step has its own bound: with the install's deadline already spent, the
+// install path and the refresh path (reconcileControllerEnv) still render the variable and exit
+// zero.
+func TestReportWorkstationInstall_Boundary_ExpiredInstallDeadlineStillReconciles(t *testing.T) {
+	installed := newControllerEnvFixture(t, true)
+	result := workstation.Result{ManifestPath: filepath.Join(installed.root, "config", "install.json"),
+		Manifest: config.InstallManifest{Version: config.InstallManifestVersion}}
+	out, err := captureStdout(t, func() error {
+		return reportWorkstationInstall(expiredContext(t), result, operatorSettingsFlags{workstation: installed.common[1]}, installed.home)
+	})
+	var report workstationInstallReport
+	if err != nil || json.Unmarshal([]byte(out), &report) != nil || report.ControllerEnv == nil ||
+		controllerEnvRowFor(t, *report.ControllerEnv, clientsetup.Claude).Status != controllerEnvConfigured {
+		t.Fatalf("install over an expired deadline = %v\n%s; want the step done under its own bound", err, out)
+	}
+	if !strings.Contains(readFixtureFile(t, installed.home, ".claude/settings.json"), config.ControllerCheckoutEnv) {
+		t.Error("the install step did not render the variable")
+	}
+	refreshed := newControllerEnvFixture(t, true)
+	settings := config.DefaultOperatorSettings()
+	settings.Hooks.ControllerCheckout = refreshed.checkout
+	manifestPath := filepath.Join(refreshed.root, "config", "install.json")
+	got, err := reconcileControllerEnv(expiredContext(t), settings, refreshed.home, manifestPath, time.Now())
+	if err != nil || got == nil || controllerEnvRowFor(t, *got, clientsetup.Claude).Status != controllerEnvConfigured {
+		t.Fatalf("reconcile over an expired deadline = %+v, %v; want the step done under its own bound", got, err)
+	}
+}
+
+// declaring returns the fixture with its workstation document declaring checkout.
+func (f controllerEnvFixture) declaring(t *testing.T, checkout string) controllerEnvFixture {
+	t.Helper()
+	writeFixtureFile(t, f.root, "workstation.yaml", "hooks:\n  controller_checkout: "+strconv.Quote(checkout)+"\n")
+	f.checkout = checkout
+	return f
+}
+
+// verifyDrift runs `clients controller-env verify` over a host whose settings lack the variable
+// and fails unless it exits non-zero with a drifted report; it returns the report.
+func (f controllerEnvFixture) verifyDrift(t *testing.T) controllerEnvReport {
+	t.Helper()
+	report, err := f.run(t, "verify")
+	if err == nil || report.Status != controllerEnvDrifted {
+		t.Fatalf("verify over a host without the variable = %+v, %v; want drift and an error", report, err)
+	}
+	return report
+}
+
+// assertDeclaredPathNotice runs `clients controller-env verify` and a workstation install for a
+// fixture declaring declared, and fails unless both name a notice exactly when want, and the
+// install still renders the variable.
+func assertDeclaredPathNotice(t *testing.T, name, declared string, want bool) {
+	t.Helper()
+	fixture := newControllerEnvFixture(t, true).declaring(t, declared)
+	verified := fixture.verifyDrift(t)
+	result := workstation.Result{ManifestPath: filepath.Join(fixture.root, "config", "install.json"),
+		Manifest: config.InstallManifest{Version: config.InstallManifestVersion}}
+	out, err := captureStdout(t, func() error {
+		return reportWorkstationInstall(context.Background(), result, operatorSettingsFlags{workstation: fixture.common[1]}, fixture.home)
+	})
+	var installed workstationInstallReport
+	if err != nil || json.Unmarshal([]byte(out), &installed) != nil || installed.ControllerEnv == nil {
+		t.Fatalf("%s: install report = %v\n%s", name, err, out)
+	}
+	for label, notice := range map[string]string{"verify": verified.Notice, "install": installed.ControllerEnv.Notice} {
+		if (notice != "") != want || want && !strings.Contains(notice, "declared checkout") {
+			t.Errorf("%s, %s: notice %q, want one: %v", name, label, notice, want)
+		}
+	}
+	if !strings.Contains(readFixtureFile(t, fixture.home, ".claude/settings.json"), config.ControllerCheckoutEnv) {
+		t.Errorf("%s: the notice must not stop the projection", name)
+	}
+}
+
+// TestControllerEnv_Boundary_DeclaredPathWithoutRepositoryRootIsNamed verifies that `clients
+// controller-env verify` and a workstation install name a declared checkout the hook can never
+// match (a folder inside a repository, outside any, or missing) in the report's notice, still
+// project it, and stay silent for a repository root.
+func TestControllerEnv_Boundary_DeclaredPathWithoutRepositoryRootIsNamed(t *testing.T) {
+	repo := t.TempDir()
+	if _, err := runGitFixture(t, repo, "init", "-q"); err != nil {
+		t.Skipf("git unavailable on this leg: %v", err)
+	}
+	sub := filepath.Join(repo, "internal")
+	if err := os.Mkdir(sub, util.SecureDirPerm); err != nil {
+		t.Fatal(err)
+	}
+	assertDeclaredPathNotice(t, "repository root", repo, false)
+	assertDeclaredPathNotice(t, "folder inside a repository", sub, true)
+	assertDeclaredPathNotice(t, "folder outside any repository", t.TempDir(), true)
+	assertDeclaredPathNotice(t, "missing folder", filepath.Join(repo, "absent"), true)
 }

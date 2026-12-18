@@ -2,6 +2,7 @@ package agenthook
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -121,6 +122,85 @@ func TestControllerCheckout_Negative_RelativeDeclarationRefused(t *testing.T) {
 		stderr := assertQuestionRefused(t, client, "as ASK or DECISION lines to controller", got)
 		if !strings.Contains(stderr, ControllerCheckoutEnv+" needs absolute path") {
 			t.Errorf("%s: refusal %q must name the relative value", client, stderr)
+		}
+	}
+}
+
+// assertFixedRefusalText fails unless a refusal text starts its reason with the fixed reason and
+// carries none of the forbidden fragments (a path, text of the error behind the reason).
+func assertFixedRefusalText(t *testing.T, label, stderr, reason string, forbidden ...string) {
+	t.Helper()
+	if !strings.Contains(stderr, reason+";") {
+		t.Errorf("%s: refusal %q lacks the fixed reason %q", label, stderr, reason)
+	}
+	for _, fragment := range forbidden {
+		if strings.Contains(stderr, fragment) {
+			t.Errorf("%s: refusal %q carries %q", label, stderr, fragment)
+		}
+	}
+}
+
+// TestControllerCheckout_Negative_UnresolvableRefusalNamesNoPath verifies that a refusal whose
+// cause is a path the guard could not resolve (a symlink loop as the declaration, a root lookup
+// that failed on a workspace path) is fixed text: it carries neither path nor resolver error
+// text, and still names the channel.
+func TestControllerCheckout_Negative_UnresolvableRefusalNamesNoPath(t *testing.T) {
+	other := repository(t, true)
+	loops := t.TempDir()
+	first, second := filepath.Join(loops, "loopa"), filepath.Join(loops, "loopb")
+	if err := os.Symlink(second, first); err != nil {
+		t.Skipf("symlinks unavailable on this leg: %v", err)
+	}
+	if err := os.Symlink(first, second); err != nil {
+		t.Fatal(err)
+	}
+	const workspaceMarker = "workspace-path-marker"
+	const channel = "as ASK or DECISION lines to controller"
+	previous := resolveWorkspaceRoot
+	t.Cleanup(func() { resolveWorkspaceRoot = previous })
+	for _, client := range questionToolClients {
+		tool := questionTools[client]
+		resolveWorkspaceRoot = previous
+		loop := assertQuestionRefused(t, client, channel, runPreToolTool(t, client, other, tool, controllerEnv(first, nil)))
+		assertFixedRefusalText(t, client+" symlink loop", loop, "checkout comparison failed", loops, "loopa", "too many links")
+		resolveWorkspaceRoot = func(context.Context, []string, string) (string, error) {
+			return "", errors.New("resolve workspace root: " + workspaceMarker + " " + other)
+		}
+		lookup := assertQuestionRefused(t, client, channel, runPreToolTool(t, client, other, tool, controllerEnv(other, nil)))
+		assertFixedRefusalText(t, client+" unresolved root", lookup, "repository root unresolved", workspaceMarker, other)
+	}
+}
+
+// TestDeclarationNotice covers the finding for a declared checkout the guard can never match:
+// silent for a repository root (also through a symlink), named for a folder inside a
+// repository, a folder outside any repository, a missing folder and a relative value.
+func TestDeclarationNotice(t *testing.T) {
+	ctx := context.Background()
+	root := repository(t, true)
+	sub := filepath.Join(root, "internal", "pkg")
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- the fixture directory needs the owner search bit; 0o700 is least privilege
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got := DeclarationNotice(ctx, root); got != "" {
+		t.Errorf("repository root: notice %q, want none", got)
+	}
+	link := filepath.Join(t.TempDir(), "controller-link")
+	if err := os.Symlink(root, link); err == nil {
+		if got := DeclarationNotice(ctx, link); got != "" {
+			t.Errorf("symlink to the repository root: notice %q, want none", got)
+		}
+	}
+	cases := map[string]struct{ declared, want string }{
+		"subfolder of a repository": {sub, "folder inside the git repository " + root + ", declare that root instead"},
+		"no repository":             {t.TempDir(), "not inside a git repository"},
+		"missing folder":            {filepath.Join(root, "absent"), "does not resolve to a git repository root"},
+		"relative value":            {"praetor", "does not resolve to a git repository root"},
+	}
+	for name, tc := range cases {
+		got := DeclarationNotice(ctx, tc.declared)
+		if !strings.Contains(got, tc.want) || !strings.HasSuffix(got, declarationConsequence) {
+			t.Errorf("%s: notice %q, want %q and the consequence", name, got, tc.want)
 		}
 	}
 }

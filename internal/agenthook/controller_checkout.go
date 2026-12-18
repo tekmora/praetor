@@ -84,22 +84,51 @@ func missingControllerCheckout(root string, rootErr error) Verdict {
 
 // controllerCheckoutMismatch answers why a call is refused, or "" when root is the declared
 // checkout. A value that is not an absolute path, an unresolved root and a comparison that
-// cannot resolve a path all refuse: the guard fails closed.
+// cannot resolve a path all refuse: the guard fails closed. The answer is fixed text: it
+// carries neither a path nor the text of the error behind it (a resolver error quotes the
+// path it failed on, and a refusal names no path).
 func controllerCheckoutMismatch(ctx context.Context, declared, root string, rootErr error) string {
 	switch {
 	case !filepath.IsAbs(declared):
 		return ControllerCheckoutEnv + " needs absolute path"
 	case rootErr != nil:
-		return "repository root unresolved: " + boundReason(rootErr.Error())
+		return "repository root unresolved"
 	case root == "":
 		return "no repository, checkout differs from " + ControllerCheckoutEnv
 	}
 	same, err := sameCheckout(ctx, runtime.GOOS, declared, root)
 	switch {
 	case err != nil:
-		return "checkout comparison failed: " + boundReason(err.Error())
+		return "checkout comparison failed"
 	case !same:
 		return "checkout differs from " + ControllerCheckoutEnv
+	}
+	return ""
+}
+
+// declarationConsequence ends every DeclarationNotice: what the operator gets from the finding.
+const declarationConsequence = "; the question-tool guard compares git repository roots, so it refuses every session, the controller's included"
+
+// DeclarationNotice answers why a declared checkout can never match a session's repository
+// root, or "" when it is the root of a repository: the guard compares the git toplevel of the
+// session's folder with the declared path (controllerCheckoutMismatch, same root lookup and
+// same comparison), so a declared folder that holds no repository, or lies inside one, refuses
+// the controller's own session. It is operator-facing text for the settings projection, not the
+// hook's refusal, so it may name the repository root to declare instead.
+func DeclarationNotice(ctx context.Context, declared string) string {
+	root, err := ResolveRoot(ctx, nil, declared)
+	switch {
+	case err != nil:
+		return "declared checkout does not resolve to a git repository root" + declarationConsequence
+	case root == "":
+		return "declared checkout is not inside a git repository" + declarationConsequence
+	}
+	same, err := sameCheckout(ctx, runtime.GOOS, declared, root)
+	switch {
+	case err != nil:
+		return "declared checkout cannot be compared with its repository root" + declarationConsequence
+	case !same:
+		return "declared checkout is a folder inside the git repository " + root + ", declare that root instead" + declarationConsequence
 	}
 	return ""
 }

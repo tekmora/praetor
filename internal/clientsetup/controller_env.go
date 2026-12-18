@@ -49,8 +49,8 @@ type EnvSupport struct {
 // user-level environment setting that its hook commands inherit.
 var controllerEnvSupport = map[Client]EnvSupport{
 	Claude: {Client: Claude, Supported: true, File: "settings.json", Member: controllerEnvMember,
-		Detail: "settings.json env object sets variables for every session and for the subprocesses Claude Code starts from it; the user file is <global root>/settings.json (CLAUDE_CONFIG_DIR moves the root)",
-		Source: "https://code.claude.com/docs/en/settings-reference.md (env) and https://code.claude.com/docs/en/env-vars.md (Set variables in settings files), read 2026-12-18; Claude Code 2.1.352"},
+		Detail: "settings.json env object: the settings reference (section env) says it sets environment variables for every session and for the subprocesses Claude Code starts from it; that a hook command inherits them is inferred (env-vars.md lists hooks among the subprocesses Claude Code starts) and not exercised under the client; the user file is <global root>/settings.json (CLAUDE_CONFIG_DIR moves the root)",
+		Source: "https://code.claude.com/docs/en/settings-reference.md (env) and https://code.claude.com/docs/en/env-vars.md (Set variables in settings files, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB), read 2026-12-18; Claude Code 2.1.352"},
 	ClaudeLocal: {Client: ClaudeLocal,
 		Detail: "shares the user-level settings file of claude, so the claude row covers it",
 		Source: "https://code.claude.com/docs/en/settings.md (User scope), read 2026-12-18"},
@@ -160,11 +160,13 @@ func appendControllerEnvBlock(existing []byte, name string, encoded jsontext.Val
 	if err != nil {
 		return nil, false, err
 	}
-	updated, err := clientjson.AppendMember(existing, controllerEnvMember, bytes.TrimSpace(block))
+	updated, err := updateJSONMember(existing, controllerEnvMember, bytes.TrimSpace(block), false)
 	return updated, true, err
 }
 
-// setControllerEnvValue sets name in the existing environment object block of the document.
+// setControllerEnvValue sets name in the existing environment object block of the document: the
+// variable and the block are each appended or replaced by updateJSONMember (json.go), the one
+// append-or-replace the client projections share.
 func setControllerEnvValue(existing, block []byte, name, value string, encoded jsontext.Value) ([]byte, bool, error) {
 	current, hasVariable, err := objectMember(block, name)
 	if err != nil {
@@ -173,14 +175,10 @@ func setControllerEnvValue(existing, block []byte, name, value string, encoded j
 	if hasVariable && clientjson.StringValue(current) == value {
 		return slices.Clone(existing), false, nil
 	}
-	update := clientjson.AppendMember
-	if hasVariable {
-		update = clientjson.ReplaceMember
-	}
-	changedBlock, err := update(block, name, encoded)
+	changedBlock, err := updateJSONMember(block, name, encoded, hasVariable)
 	if err != nil {
 		return nil, false, err
 	}
-	updated, err := clientjson.ReplaceMember(existing, controllerEnvMember, changedBlock)
+	updated, err := updateJSONMember(existing, controllerEnvMember, changedBlock, true)
 	return updated, true, err
 }

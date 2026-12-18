@@ -16,7 +16,7 @@ import (
 )
 
 const workstationUsage = "usage: workstation install --source PATH [--bin-dir PATH] [--manifest PATH] [--if-stale] " +
-	"[--fleet-config PATH] [--workstation-config PATH] | " +
+	"[--fleet-config PATH] [--workstation-config PATH] [--home PATH] | " +
 	"workstation status [--source PATH] [--bin-dir PATH] [--manifest PATH] [--home PATH]"
 
 // workstationTimeout bounds a workstation install or status run, including the build.
@@ -79,9 +79,14 @@ type workstationInstallReport struct {
 // reportWorkstationInstall reconciles the declared controller checkout into the clients'
 // user-level settings (hooks.controller_checkout, reconcileControllerEnv) from the settings
 // the install just recorded, then prints the install result with that step's report. A
-// failed step prints its rows and returns the error, so the install never reads as clean.
+// failed step prints its rows and returns the error, so the install never reads as clean. The
+// step runs under its own bound, not what the build left of the install's (controllerEnvStepContext):
+// the binaries are in place by then, and an expired install deadline must not turn the step into
+// a failure that touched nothing.
 func reportWorkstationInstall(ctx context.Context, result workstation.Result, flags operatorSettingsFlags, homeFlag string) error {
-	_, settings, err := loadWorkstationSettings(ctx, flags, result.ManifestPath)
+	loadCtx, cancel := controllerEnvStepContext(ctx)
+	defer cancel()
+	_, settings, err := loadWorkstationSettings(loadCtx, flags, result.ManifestPath)
 	if err != nil {
 		return errors.Join(printJSON(result), fmt.Errorf("workstation install: load settings for the controller environment: %w", err))
 	}

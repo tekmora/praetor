@@ -17,11 +17,20 @@ engine hands it to each client, what the hook refuses, and which clients cannot 
      controller_checkout: /absolute/path/to/the/controller/checkout
    ```
 
+   Declare the root of the repository: the hook compares git repository roots (below). A path
+   that holds no repository, or lies inside one, can never match, so the controller's own
+   session would be refused too. The projection still runs, and `controller-env verify` and
+   every workstation install name the finding in the `notice` member of the JSON result.
+
 2. Install or refresh the workstation as usual: `praetorctl workstation install --source <engine checkout> --workstation-config <document>`,
    or the scheduled `workstation install --if-stale` run ([workstation update](workstation-update.md)). Each run
    renders the variable `PRAETOR_CONTROLLER_CHECKOUT` into the user-level settings of every
    client that documents an environment setting, and reports every other client with the
-   reason it was left out (`controller_env` in the JSON result).
+   reason it was left out (`controller_env` in the JSON result). After editing the document,
+   run `workstation install --source <engine checkout> --workstation-config <document>` once:
+   the scheduled run reads the document the install manifest recorded, pinned by its digest,
+   and stops at a mismatch with that command as the repair
+   ([refresh](workstation-update.md#refresh-a-lagging-install)).
 
 3. Check it without installing: `praetorctl clients controller-env verify`. It exits non-zero
    and reports `drifted` when a client's settings lack the variable. `plan` and `apply` take
@@ -43,9 +52,12 @@ client's question tool (`internal/agenthook/controller_checkout.go`, `evaluateCo
 | set | the value is not an absolute path | refused |
 | unset | any | allowed; where the checkout holds `.config/fleet-topology.yaml` (the fleet marker, `config.FleetTopologyFile`) the allow carries a notice naming the missing variable |
 
-A refusal names no path. It names the destination from `PRAETOR_SESSION_ASK_HINT` when that
-is set (cleaned and capped as for [worker sessions](agent-hooks.md#worker-session-question-refusal)),
-else sends the question as an ASK or DECISION line to the controller:
+A refusal names no path and carries no error text from the file system: a declaration or root
+that cannot be resolved (a symlink loop, a failed lookup) gives the fixed reason
+`checkout comparison failed` or `repository root unresolved`. It names the destination from
+`PRAETOR_SESSION_ASK_HINT` when that is set (cleaned and capped as for
+[worker sessions](agent-hooks.md#worker-session-question-refusal)), else sends the question as
+an ASK or DECISION line to the controller:
 
 ```text
 [BLOCKED BY HISS] question tool <tool> refused: checkout differs from PRAETOR_CONTROLLER_CHECKOUT; send questions as ASK or DECISION lines to controller
@@ -74,7 +86,7 @@ user-level setting that the client's hook processes inherit counts.
 
 | Client | Carries it | Finding | Source |
 | --- | --- | --- | --- |
-| Claude Code | yes | `~/.claude/settings.json` (moved by `CLAUDE_CONFIG_DIR`), member `env`: "Set environment variables for every session and for the subprocesses Claude Code starts from it" | [settings reference, env](https://code.claude.com/docs/en/settings-reference.md); [env vars, settings files](https://code.claude.com/docs/en/env-vars.md); Claude Code 2.1.352 |
+| Claude Code | yes, hook inheritance inferred | `~/.claude/settings.json` (moved by `CLAUDE_CONFIG_DIR`), member `env`. The settings reference section `env` says: "Set environment variables for every session and for the subprocesses Claude Code starts from it" (its summary table words it shorter: "for every session and its subprocesses"). No Claude page says a hook command sees the variable; the env vars reference lists hooks among "the subprocesses Claude Code starts" (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`), so that a hook inherits it is an inference, not exercised under the real client | [settings reference, env](https://code.claude.com/docs/en/settings-reference.md); [env vars](https://code.claude.com/docs/en/env-vars.md); Claude Code 2.1.352 |
 | Codex | no | `config.toml` has no key that sets the Codex process environment. `shell_environment_policy.set` reaches the subprocesses of model shell tools only, and a command hook has no `env` field and runs with the environment snapshot of the Codex process | [config reference](https://learn.chatgpt.com/docs/config-file/config-reference); `codex-rs/protocol/src/hooks.rs`, `codex-rs/hooks/src/registry.rs` and `engine/command_runner.rs` on `main`; codex-cli 0.169.1 not exercised |
 | Gemini CLI | no | The settings schema has no user-level environment member (`env` exists on MCP servers and in a repository hook registration only). The `.env` file in the `.gemini` folder of the home directory is read only when no nearer `.env` file (project or `.gemini` folder) exists and the workspace is trusted, and it is a dotenv file, not a settings member | `packages/cli/src/config/settingsSchema.ts`, `settings.ts` (`findEnvFile`), `packages/core/src/hooks/hookRunner.ts` on `main`; not installed here |
 | Antigravity | no | `settings.json` documents no environment key, and hooks never load from it | [settings](https://antigravity.google/docs/settings); agy 1.6.0 |
@@ -101,16 +113,24 @@ and merge function there, and the projection, the report and `controller-env ver
   `clients apply`; a changed file keeps its backup below `<install manifest directory>/controller-env/<UTC time>/<client>/`,
   and a run that changes nothing leaves nothing behind (`cmd/standardsctl/client_controller_env.go`).
   The read contract of `clients apply` holds: a settings file that is a symlink or not UTF-8
-  text is refused and reported, never replaced.
+  text is refused and reported, never replaced. The same holds for the folder that holds it
+  (`~/.claude` as a symlink). `clients controller-env` reports such a client as `failed` with
+  a non-zero exit. A workstation install or refresh lists it as `refused`, with the manual step
+  (set the variable in the `env` member of the file the symlink points to, or replace the
+  symlink with a regular file) in the row's `detail`, and keeps the exit code of the install:
+  a host that keeps its settings behind a symlink is a stated decision, not a failing schedule.
 - Known gap: the hook runs only where the question-tool row is registered, which adoption does
   per repository ([agent hooks](agent-hooks.md#worker-session-question-refusal)); a checkout that
   has not adopted it keeps the tool.
 - Tests: `TestControllerCheckout_Negative_OtherRootRefused`, `TestControllerCheckout_Positive_ControllerRootAllowed`,
   `TestControllerCheckout_Boundary_UnsetChangesNothing`, `TestControllerCheckout_Boundary_FleetMarkerNamesMissingVariable`,
+  `TestControllerCheckout_Negative_UnresolvableRefusalNamesNoPath`, `TestDeclarationNotice`,
   `TestSameCheckout` (`internal/agenthook/controller_checkout_test.go`);
   `TestControllerCheckout_Negative_StopOutsideNamesChannelNotTool`, `TestControllerCheckout_Positive_StopAtControllerRootOrUnsetKeepsSteering`
   (`internal/agenthook/controller_checkout_stop_test.go`);
   `TestPlanControllerEnv_Positive_WritesVariableAndKeepsForeignKeys`, `TestPlanControllerEnv_Positive_SecondRunIsByteIdentical`,
   `TestPlanControllerEnv_Negative_UnsupportedClientsNameTheirFinding` (`internal/clientsetup/controller_env_test.go`);
-  `TestClientControllerEnv_Positive_PlanApplyVerify`, `TestWorkstationRefresh_Positive_ReconcilesControllerEnvironment`
+  `TestClientControllerEnv_Positive_PlanApplyVerify`, `TestWorkstationRefresh_Positive_ReconcilesControllerEnvironment`,
+  `TestClientControllerEnv_Negative_SymlinkedSettingsStayRefused`, `TestWorkstationInstall_Negative_SymlinkedSettingsAreStatedNotFailed`,
+  `TestReportWorkstationInstall_Boundary_ExpiredInstallDeadlineStillReconciles`, `TestControllerEnv_Boundary_DeclaredPathWithoutRepositoryRootIsNamed`
   (`cmd/standardsctl/client_controller_env_test.go`).

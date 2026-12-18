@@ -254,7 +254,7 @@ guard by one byte. `TestRegistrationTableMatchesTheTrackedClientFiles` and
 4. **Classify.** A tool in the dialect's command-tool list needs a nonempty
    `tool_input.command`. A payload without `tool_name` is treated as a command tool,
    because the registration matcher already selected it. Any other tool carries no command
-   and is allowed unless step 7 refuses a worker session's structured question tool. The
+   and is allowed unless step 7 refuses the structured question tool (a worker session, or a checkout other than the controller's). The
    `lefthook` dialect treats every tool as a command tool, as the Python guard does. `agy`
    decodes and encodes a different shape entirely; see
    [The agy (Antigravity) dialect](#the-agy-antigravity-dialect).
@@ -279,7 +279,7 @@ guard by one byte. `TestRegistrationTableMatchesTheTrackedClientFiles` and
    expansions, missing targets and target probe errors are ignored; more than 16 directory
    operands fails closed (`internal/agenthook/command_targets.go`). Under `hooks.scope: all`
    a `pre-tool` command outside any repository is judged too (`judgedEverywhere`).
-7. **Judge.** The process environment first, then the worker question-tool check when `PRAETOR_SESSION_ROLE=worker` ([Worker session question refusal](#worker-session-question-refusal)), then the command policy, then the forge-text foreign-reference guard ([Forge-text foreign-reference guard](#forge-text-foreign-reference-guard)).
+7. **Judge.** The process environment first, then the worker question-tool check when `PRAETOR_SESSION_ROLE=worker` ([Worker session question refusal](#worker-session-question-refusal)), then the controller-checkout check of the question tool when `PRAETOR_CONTROLLER_CHECKOUT` is set ([Question tool outside the controller checkout](#question-tool-outside-the-controller-checkout)), then the command policy, then the forge-text foreign-reference guard ([Forge-text foreign-reference guard](#forge-text-foreign-reference-guard)).
 8. **Encode.** The verdict in the client's dialect.
 
 The native command policy also resolves literal commit guards before execution (`internal/agenthook/lease_sha.go`, `TestPolicyLeaseSHAPlanted`): 7–40 hex digits in `--force-with-lease=<ref>:<sha>` (or its space-separated form), the second positional argument of `squash_merge.sh`, and `gh pr merge --match-head-commit` (space or equals). Read filters require resolution only for full 40-digit names: `gh run list --commit`, commit names embedded in `gh api` paths, and positional names in `git log` or `git show` before `--`. Variables and command substitutions remain runtime values; leases without an explicit SHA and short read prefixes pass untouched. The check runs isolated `git cat-file -e <sha>^{commit}` through `util.RunGitProbeWithin`, with a shared three-second deadline, in the hook working directory adjusted by leading `cd` and Git's successive `-C` options. Missing commits, unresolved repositories and Git failures or timeouts refuse with `[BLOCKED BY HISS]`, naming the operand, its source and repository. This repository-aware rule runs in the native Go policy; the legacy Python adapter's static regex list remains unchanged.

@@ -17,7 +17,11 @@ import (
 // every change (BUG-1004). Whenever the run reached the operator settings (an install
 // manifest exists and --source is the engine's checkout), it also reconciles the declared
 // controller checkout into the clients' user-level settings, refreshed or not: the step is
-// idempotent, so a settings change reaches the clients on the next run.
+// idempotent, so a run changes a client's settings only when they lag the declaration. The
+// declaration is read from the settings documents the manifest recorded, each pinned by its
+// digest: after an edit, a run that relies on the manifest stops at config.ErrSettingsChanged
+// before the step and names the repair, `workstation install --source <engine checkout>
+// --workstation-config <document>`, which records the edited document and applies it.
 func runWorkstationRefresh(ctx context.Context, settings operatorSettingsFlags, sourceFlag, binDirFlag, homeFlag string) error {
 	if sourceFlag == "" {
 		return errors.New("workstation install: --source is required")

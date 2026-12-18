@@ -10,14 +10,18 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/cordanaLLM/praetor/internal/agenthook"
 	"github.com/cordanaLLM/praetor/internal/clientsetup"
 	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/contextopt"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // Statuses of one client row and of the whole report. A client without a documented
 // user-level environment setting is always listed, as controllerEnvUnsupported with its
-// finding and source, never skipped.
+// finding and source, never skipped. A settings file or folder that is a symlink is never
+// written through: a workstation run lists it as controllerEnvRefused with the manual step and
+// keeps its exit code, `clients controller-env` reports it as controllerEnvFailed.
 const (
 	controllerEnvUndeclared  = "undeclared"
 	controllerEnvConfigured  = "configured"
@@ -26,6 +30,7 @@ const (
 	controllerEnvDrifted     = "drifted"
 	controllerEnvUnsupported = "unsupported"
 	controllerEnvFailed      = "failed"
+	controllerEnvRefused     = "refused"
 
 	controllerEnvPlan   = "plan"
 	controllerEnvApply  = "apply"
@@ -47,10 +52,13 @@ type controllerEnvRow struct {
 
 // controllerEnvReport is the machine-readable result of one projection run.
 type controllerEnvReport struct {
-	Version  int                `json:"version"`
-	Variable string             `json:"variable"`
-	Status   string             `json:"status"`
-	Clients  []controllerEnvRow `json:"clients,omitempty"`
+	Version  int    `json:"version"`
+	Variable string `json:"variable"`
+	Status   string `json:"status"`
+	// Notice names why the declared checkout can never match a session's repository root
+	// (agenthook.DeclarationNotice); the run still projects it.
+	Notice  string             `json:"notice,omitempty"`
+	Clients []controllerEnvRow `json:"clients,omitempty"`
 }
 
 // controllerEnvRun is one projection run: what to do, the declared checkout, the host the
@@ -60,6 +68,10 @@ type controllerEnvRun struct {
 	checkout string
 	env      clientsetup.Env
 	outDir   func(clientsetup.Client) (string, error)
+	// statedRefusal makes a settings path the engine refuses to write through (a symlink) a
+	// listed controllerEnvRefused row that leaves the run's error nil, so a workstation install
+	// keeps its exit code; unset, the refusal is an error like any other failed row.
+	statedRefusal bool
 }
 
 // report projects the declared checkout into every supported client's user-level settings
@@ -70,31 +82,46 @@ func (r controllerEnvRun) report(ctx context.Context) (controllerEnvReport, erro
 	if r.checkout == "" {
 		return report, nil
 	}
+	report.Notice = agenthook.DeclarationNotice(ctx, r.checkout)
 	var failures []error
-	drifted := 0
 	for _, support := range clientsetup.ControllerEnvSupports() {
 		row, err := r.row(ctx, support)
 		if err != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", support.Client, err))
-			if row.Status == controllerEnvDrifted {
-				drifted++
-			} else {
+			if row.Status != controllerEnvDrifted {
 				row.Status = controllerEnvFailed
 			}
 			row.Detail = err.Error()
 		}
 		report.Clients = append(report.Clients, row)
 	}
-	report.Status = controllerEnvConfigured
-	switch {
-	case len(failures) > drifted:
-		report.Status = controllerEnvFailed
-	case drifted > 0:
-		report.Status = controllerEnvDrifted
-	case r.action == controllerEnvPlan:
-		report.Status = controllerEnvPlanned
-	}
+	report.Status = r.reportStatus(report.Clients, len(failures))
 	return report, errors.Join(failures...)
+}
+
+// reportStatus is the status of a whole run: failed when a row failed for any reason but drift,
+// else drifted, else refused, else planned or configured by the action.
+func (r controllerEnvRun) reportStatus(rows []controllerEnvRow, failures int) string {
+	drifted, refused := 0, 0
+	for _, row := range rows {
+		switch row.Status {
+		case controllerEnvDrifted:
+			drifted++
+		case controllerEnvRefused:
+			refused++
+		}
+	}
+	switch {
+	case failures > drifted:
+		return controllerEnvFailed
+	case drifted > 0:
+		return controllerEnvDrifted
+	case refused > 0:
+		return controllerEnvRefused
+	case r.action == controllerEnvPlan:
+		return controllerEnvPlanned
+	}
+	return controllerEnvConfigured
 }
 
 // row handles one client: an unsupported one is listed, a supported one is planned against
@@ -110,6 +137,13 @@ func (r controllerEnvRun) row(ctx context.Context, support clientsetup.EnvSuppor
 		return row, fmt.Errorf("resolve settings root: %w", err)
 	}
 	row.Target = filepath.Join(root, support.File)
+	link, err := symlinkedSettings(ctx, row.Target)
+	if err != nil {
+		return row, fmt.Errorf("observe settings: %w", err)
+	}
+	if link != "" {
+		return r.refuseSymlink(row, link)
+	}
 	before, exists, err := contextopt.ObserveSnapshot(ctx, row.Target)
 	if err != nil {
 		return row, fmt.Errorf("observe settings: %w", err)
@@ -120,6 +154,40 @@ func (r controllerEnvRun) row(ctx context.Context, support clientsetup.EnvSuppor
 	}
 	plan.Target = row.Target
 	return r.act(ctx, row, plan, before, exists)
+}
+
+// symlinkedSettings returns the symlink among a settings file and the folder that holds it, ""
+// when neither is one. The engine's read and replace refuse both (a symlink as the leaf or as
+// the confinement root), so the refusal is named here before either is tried.
+func symlinkedSettings(ctx context.Context, target string) (string, error) {
+	for _, path := range [...]string{target, filepath.Dir(target)} {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		info, err := os.Lstat(path)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			continue
+		case err != nil:
+			return "", err
+		case info.Mode()&os.ModeSymlink != 0:
+			return path, nil
+		}
+	}
+	return "", nil
+}
+
+// refuseSymlink answers a settings path that is a symlink: nothing is written, and the row
+// states why and the manual step. A run with statedRefusal lists the row as refused and
+// returns no error; any other run returns the same text as an error.
+func (r controllerEnvRun) refuseSymlink(row controllerEnvRow, link string) (controllerEnvRow, error) {
+	row.Detail = fmt.Sprintf("%s is a symlink and the engine never writes through one; set %s=%s in the env member of the file it points to by hand, or replace the symlink with a regular file or folder",
+		link, clientsetup.ControllerEnvName, r.checkout)
+	if r.statedRefusal {
+		row.Status = controllerEnvRefused
+		return row, nil
+	}
+	return row, errors.New(row.Detail)
 }
 
 // act carries out the run's action for one planned client. A verify that finds drift, and an
@@ -170,12 +238,11 @@ func lazyControllerEnvOut(ctx context.Context, base string, parents bool) func(c
 // one is refused, so a run never mixes its backups with another's.
 func createControllerEnvBase(ctx context.Context, base string, parents bool) error {
 	if parents {
-		if err := contextopt.EnsureDirectory(ctx, filepath.Dir(base), 0o700); err != nil {
+		if err := contextopt.EnsureDirectory(ctx, filepath.Dir(base), util.SecureDirPerm); err != nil {
 			return fmt.Errorf("create controller environment backup parent: %w", err)
 		}
 	}
-	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a private backup directory needs the owner search bit; 0o700 is least privilege
-	if err := os.Mkdir(base, 0o700); err != nil {
+	if err := os.Mkdir(base, util.SecureDirPerm); err != nil {
 		return fmt.Errorf("create controller environment backup directory: %w", err)
 	}
 	return nil
@@ -241,21 +308,32 @@ func runClientControllerEnv(args []string) error {
 	return errors.Join(printJSON(report), runErr)
 }
 
+// controllerEnvStepContext bounds the controller-environment step of a workstation install or
+// refresh by controllerEnvTimeout on its own, as `clients controller-env` is: a parent whose
+// deadline the build already used must not fail a step that has touched nothing yet, so only
+// the parent's values carry over, not its deadline.
+func controllerEnvStepContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(parent), controllerEnvTimeout)
+}
+
 // reconcileControllerEnv is the workstation install and refresh step: it applies the declared
 // checkout to every supported client's user-level settings, retaining a backup below
-// <manifest directory>/controller-env/<UTC time> only when a file changes. An undeclared
-// checkout returns a nil report.
+// <manifest directory>/controller-env/<UTC time> only when a file changes, under its own
+// bound (controllerEnvStepContext). A settings symlink is a stated refused row, not an error.
+// An undeclared checkout returns a nil report.
 func reconcileControllerEnv(ctx context.Context, settings config.OperatorSettings, homeFlag, manifestPath string, now time.Time) (*controllerEnvReport, error) {
 	if settings.Hooks.ControllerCheckout == "" {
 		return nil, nil
 	}
+	ctx, cancel := controllerEnvStepContext(ctx)
+	defer cancel()
 	home, err := resolveHomeSubdir(homeFlag, "--home")
 	if err != nil {
 		return nil, fmt.Errorf("controller environment: %w", err)
 	}
 	base := filepath.Join(filepath.Dir(manifestPath), "controller-env", now.UTC().Format("20060102T150405Z"))
 	run := controllerEnvRun{action: controllerEnvApply, checkout: settings.Hooks.ControllerCheckout,
-		env: hostClientEnv(home, homeFlag != ""), outDir: lazyControllerEnvOut(ctx, base, true)}
+		env: hostClientEnv(home, homeFlag != ""), outDir: lazyControllerEnvOut(ctx, base, true), statedRefusal: true}
 	report, err := run.report(ctx)
 	return &report, err
 }
