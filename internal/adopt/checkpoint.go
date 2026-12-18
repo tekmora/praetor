@@ -65,6 +65,7 @@ var priorCheckpointDigests = map[string]map[string]string{
 		"d3b85026905c9006b1ddd063550d673db0fd0e46639a499943f8934b79b89192": "checkpoint evaluator passes ruff PLR rules",
 		"80a0a2da3dc2222e12b5c70ab7bc442fae586f1d06d5bdcb0516df3c20a144ca": "stop checkpoint counts session-owned worktrees and ignores gate scratch",
 		"4d59e27c706b22d727038f98761485607de76e096822027b37506ccd9fe6074e": "checkpoint remote and base names judged by git check-ref-format",
+		"3344fff1b2ee18e5526cfc460f671e597d564bb9c34ddc7de5ee1a5dd0c93a87": "a refused tool event leaves the session record marked incomplete and the stop judges every recent worktree",
 	},
 	checkpointCommon: {
 		"d52e3bd6ef25b5dd8753cbf163ecf8053bbaa30a8559165b8531baf791485054": "shared hook process launcher and session helpers",

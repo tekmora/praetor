@@ -22,6 +22,10 @@ MAX_WORKTREE_ACTIONS = 10
 OPEN_ITEMS_LIMIT = 1024 * 1024
 SESSION_ENV = "PRAETOR_CHECKPOINT_SESSION"
 MAX_RECORD_BYTES = 512 * 1024
+# Beside a session's record, an empty file with this suffix says the record is incomplete: a tool
+# event the hook guard refused never recorded its worktree (.config/agent/hooks/helper_guard.py
+# writes it, and test_checkpoint.py holds both spellings equal). A stop reads no owned set then.
+INCOMPLETE_SUFFIX = ".incomplete"
 OWNERSHIP_UNKNOWN_REASON = "worktree ownership unknown: judged by recent activity"
 SESSION_HASH_RE = re.compile(r"^[0-9a-f]{16}$")
 # The hook has no session-start timestamp; recent Git admin-file activity stands in for
@@ -976,16 +980,28 @@ def _recent_unnamed_worktrees(root, common_dir, open_text, now, owned=None):
     return candidates
 
 
-def _session_owned_worktrees(common_dir):
-    """Return set of resolved worktree paths owned by session, or None if unknown."""
+def _session_files(common_dir):
+    """(record file, incomplete marker) of the session this stop runs for, or None without one."""
     session_hash = os.environ.get(SESSION_ENV, "").strip().lower()
     if not SESSION_HASH_RE.fullmatch(session_hash):
         return None
-    record_file = (
-        common_dir / "praetor-checkpoint" / "sessions" / f"{session_hash}.json"
+    sessions = common_dir / "praetor-checkpoint" / "sessions"
+    return (
+        sessions / f"{session_hash}.json",
+        sessions / f"{session_hash}{INCOMPLETE_SUFFIX}",
     )
+
+
+def _session_owned_worktrees(common_dir):
+    """Return set of resolved worktree paths owned by session, or None if unknown.
+
+    A session whose record is marked incomplete owns nothing the record can name: the stop judges
+    every recent worktree instead, as it does without a record."""
+    files = _session_files(common_dir)
+    if files is None or files[1].is_file():
+        return None
     try:
-        with record_file.open("rb") as stream:
+        with files[0].open("rb") as stream:
             raw = stream.read(MAX_RECORD_BYTES + 1)
         if len(raw) > MAX_RECORD_BYTES:
             return None
@@ -995,6 +1011,17 @@ def _session_owned_worktrees(common_dir):
         return {str(Path(p).resolve()) for p in data if isinstance(p, str)}
     except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return None
+
+
+def _clear_incomplete_marker(common_dir):
+    """Drop the session's incomplete marker once a stop judged every worktree and none is due."""
+    files = _session_files(common_dir)
+    try:
+        if files is not None:
+            files[1].unlink(missing_ok=True)
+    except OSError:
+        # A marker that stays only keeps the next stop conservative.
+        pass
 
 
 def _public_change_reason(path, budget):
@@ -1239,6 +1266,8 @@ def _unfinished_worktree_records(root, cfg):
     if owned is None:
         for _entry, reasons in unfinished:
             reasons.append(OWNERSHIP_UNKNOWN_REASON)
+        if not unfinished and not unverified_pushed:
+            _clear_incomplete_marker(common_dir)
     return unfinished, skipped, unverified_pushed
 
 

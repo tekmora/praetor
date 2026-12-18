@@ -55,11 +55,24 @@ the same halt as above instead of exit 2, so the turn cannot loop
 (`test_a_repeated_stop_is_halted_when_a_helper_is_missing` and
 `test_a_repeated_stop_is_halted_when_the_guard_itself_is_missing` in
 `.config/lefthook/scripts/test_checkpoint.py` run `praetor_hook.py ... stop` with no engine). When
-`praetor_hook.py` is the file the guard cannot serve (missing, broken, or replaced in `sys.modules`
-by another checkout's), no launcher can form the answer, and the guard reads the payload from
-descriptor 0 itself (at most 1 MiB and 2 seconds) and writes the same `continue: false` line for a
-repeated stop; every other call, a first stop included, is refused with exit 2
-(`test_a_repeated_stop_is_halted_when_the_launcher_is_unusable`). The
+`praetor_hook.py` is the file the guard cannot serve (missing, broken, empty, cut before the names
+the answer takes, or replaced in `sys.modules` by another checkout's), no launcher can form the
+answer, and the guard reads the payload from descriptor 0 itself (at most 1 MiB and 2 seconds) and
+writes the same `continue: false` line for a repeated stop; every other call, a first stop included,
+is refused with exit 2 (`test_a_repeated_stop_is_halted_when_the_launcher_is_unusable`). The
+guard's copies of the launcher's drain bounds and halt form are pinned equal to the launcher's
+(`test_helper_guard_drains_and_halts_as_the_launcher_does`). When the refused helper is
+`praetor_hook.py` or `launch.py` and the call is the receipt of a Claude Agent launch (`PostToolUse`
+of the `Agent` tool), the receipt row of the engine, which compares the launch prompt with the
+read-only projection, did not run: the guard adds one stderr line saying the launch is unchecked
+against its projected context, naming the agent by its description (its `tool_use_id` without one,
+printable and cut to 80 characters) and telling the parent to stop that agent when its brief asked
+for read-only work. The exit code and every other event stay as they were
+(`test_a_dispatch_receipt_refused_without_a_launcher_names_the_unchecked_launch`). A refused tool
+event (`PostToolUse`, `AfterTool`) of a session also leaves the incomplete-record marker that makes
+the next stop judge every recent worktree instead of trusting that session's owned set
+([checkpoint cadence](checkpoint-cadence.md);
+`test_a_refused_tool_event_keeps_the_next_stop_conservative`). The
 tests run each script once per broken helper
 (`test_missing_launch_refuses_guard`, `test_missing_command_guard_refuses_its_importers`,
 `test_missing_helper_guard_refuses_every_script`,
@@ -535,9 +548,13 @@ denied launches remove their pending row. A pending row otherwise expires after 
 minutes; an active agent row expires after 24 hours.
 
 The store holds at most 128 rows (`MaxCorrelationEntries`,
-`internal/agenthook/correlation.go`). A launch at that cap evicts the least recently
-written row instead of refusing, so bindings leaked by agents killed before `SubagentStop`
-never shut off later launches. An evicted agent is unowned, so its return is a stated skip.
+`internal/agenthook/correlation.go`). A launch at that cap evicts rows instead of refusing, so
+bindings leaked by agents killed before `SubagentStop` never shut off later launches. It evicts
+reservations (rows without a launch receipt, which a failed launcher leaves behind when it
+runs between the reservation and the receipt or abort) before bound rows, the least recently
+written first within each class, so one failed launch never costs an unrelated live agent its
+binding; a bound row goes only when no reservation is left. An evicted agent is unowned, so its
+return is a stated skip.
 Each sweep also removes an atomic-write temporary file older than the two-minute lock lease,
 which a writer killed mid-write leaves behind. Only rows count against the cap: temporary
 files and entries Praetor did not write do not, and the sweep leaves the latter alone. One
@@ -546,6 +563,7 @@ fails closed with that bound in the error rather than being read in part. To res
 by hand, delete the `praetor/agenthook-correlations` directory under the path
 `git rev-parse --git-common-dir` prints. Every bound agent then reports as unowned, and the
 next launch creates the directory again (`TestCorrelationStoreEvictsOldestAtCapacity`,
+`TestCorrelationStoreEvictsReservationsBeforeBindings`,
 `TestCorrelationStoreFullOfRowsSurvivesDebris`, `TestCorrelationStoreScanBoundIsNotTheRowCap`,
 `TestClaudeDispatchSurvivesAFullStoreOfLeakedBindings`).
 
