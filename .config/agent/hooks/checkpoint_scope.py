@@ -15,7 +15,7 @@ if __name__ == "__main__":  # command_guard cannot refuse while it is only being
         # sys.path finds (PYTHONPATH) must never judge this one, and a missing file is a refusal.
         helper_guard = runpy.run_path(str(Path(__file__).resolve().with_name("helper_guard.py")))
         code = helper_guard["refusal"]("checkpoint_scope.py", "command_guard")
-    except Exception as error:  # noqa: BLE001  a guard that cannot load names no helper
+    except (Exception, SystemExit) as error:  # noqa: BLE001  a guard that cannot load names no helper
         sys.stderr.write(f"Praetor: helper_guard.py missing or unusable ({error}); "
                          "call refused. Rerun praetorctl adopt.\n")
         code = 2

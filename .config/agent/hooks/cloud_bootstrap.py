@@ -28,7 +28,7 @@ if __name__ == "__main__":  # an uncaught import error exits 1, which a client r
         # sys.path finds (PYTHONPATH) must never judge this one, and a missing file is a refusal.
         helper_guard = runpy.run_path(str(Path(__file__).resolve().with_name("helper_guard.py")))
         code = helper_guard["refusal"]("cloud_bootstrap.py")
-    except Exception as error:  # noqa: BLE001  a guard that cannot load names no helper
+    except (Exception, SystemExit) as error:  # noqa: BLE001  a guard that cannot load names no helper
         sys.stderr.write(f"Praetor: helper_guard.py missing or unusable ({error}); "
                          "call refused. Rerun praetorctl adopt.\n")
         code = 2

@@ -36,9 +36,12 @@ judge this one, and a missing file is a refusal. The guard then puts its own fol
 `.config/lefthook/scripts` at the front of `sys.path`, in front of anything `PYTHONPATH` put there
 and even when `PYTHONSAFEPATH`, `-P` or `-I` left them off, and takes each helper (`praetor_hook.py`,
 `launch.py`, `checkpoint_session.py`, `common.py`, and `command_guard.py` where a script imports it)
-only from that file of this checkout: a module of the same name that comes from another folder, or
-that was imported before the guard ran, is a refusal naming the helper. The
-block calls it under a catch-all for `Exception` before the script imports anything from
+only from that file of this checkout: the folder that holds the helper is put first as the helper
+is imported, so a same-named file in the other folder never outranks it
+(`test_a_same_named_file_in_the_other_folder_never_outranks_a_helper`), and a module of the same name
+that comes from another folder, or that was imported before the guard ran, is a refusal naming the
+helper. The block calls it under a catch-all for `Exception` and `SystemExit` (a guard that ends the
+interpreter with `sys.exit(0)` would otherwise pass the call) before the script imports anything from
 `.config/lefthook/scripts`. When `praetor_hook.py` (the guard's own launcher, which judges the smoke
 call and gives the answer of a refusal), `launch.py`, `checkpoint_session.py` or
 `common.py` is missing, empty, cut short or broken, when `launch.py` lacks `taskkill` (`common.py`
@@ -51,7 +54,12 @@ client reads that as "go on". A repeated `Stop` or `AfterAgent` that `helper_gua
 the same halt as above instead of exit 2, so the turn cannot loop
 (`test_a_repeated_stop_is_halted_when_a_helper_is_missing` and
 `test_a_repeated_stop_is_halted_when_the_guard_itself_is_missing` in
-`.config/lefthook/scripts/test_checkpoint.py` run `praetor_hook.py ... stop` with no engine). The
+`.config/lefthook/scripts/test_checkpoint.py` run `praetor_hook.py ... stop` with no engine). When
+`praetor_hook.py` is the file the guard cannot serve (missing, broken, or replaced in `sys.modules`
+by another checkout's), no launcher can form the answer, and the guard reads the payload from
+descriptor 0 itself (at most 1 MiB and 2 seconds) and writes the same `continue: false` line for a
+repeated stop; every other call, a first stop included, is refused with exit 2
+(`test_a_repeated_stop_is_halted_when_the_launcher_is_unusable`). The
 tests run each script once per broken helper
 (`test_missing_launch_refuses_guard`, `test_missing_command_guard_refuses_its_importers`,
 `test_missing_helper_guard_refuses_every_script`,
@@ -60,9 +68,10 @@ tests run each script once per broken helper
 `test_helpers_of_another_checkout_never_stand_in` and
 `test_a_script_folder_missing_from_the_path_does_not_open_the_guard`), and
 `test_every_registered_script_refuses_a_broken_installation` in `scripts/test_checkpoint_hooks.py`
-holds every registered script to the entry block. A `helper_guard.py` that exits the interpreter
-at import with its own code is the one case no entry block can answer: it would have to catch
-`SystemExit`, which this block leaves alone.
+holds every registered script to the entry block. A `helper_guard.py` that exits the interpreter at
+import or in `refusal` with its own code (`sys.exit(0)`, `raise SystemExit(1)`) is refused like any
+other broken guard, with exit 2 and the reason line
+(`test_missing_helper_guard_refuses_every_script`).
 The guard exists so that an engine older
 than a row can never block a client ([Rollout](#rollout-engine-skew-never-blocks-a-client)).
 

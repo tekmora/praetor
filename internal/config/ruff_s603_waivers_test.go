@@ -28,8 +28,19 @@ import (
 // --select S603`) without the line ends \r and \n, which end the comment. That is tab, VT, FF, NEL
 // and the Z categories (space, no-break space, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F,
 // U+205F, U+3000). U+180E, U+200B, U+FEFF and the controls U+001C to U+001F are none, and ruff
-// treats them as text.
+// treats them as text. Every form these tests read was probed with ruff 0.17.6 and with ruff 0.17.2,
+// the version .config/hook-lint/requirements.txt pins for the hook lint run; the two read each form
+// alike.
 const ruffS603Space = `\t\x0b\x0c\x{85}\p{Z}`
+
+// ruffS603Code is the code S603 inside the code list of a noqa comment, after its colon, as ruff 0.17.6
+// reads the list: the list stops at a "#" or a line end, and codes may be joined without a separator
+// ("# noqa: E501S603", "# noqa: S603E501": ruff warns "Missing or joined rule code(s)" and still
+// suppresses S603). So S603 counts when no letter or underscore stands before it (a longer code such
+// as AS603 is another code) and no digit, lower-case letter or underscore after it (S6030 and S603x
+// are other codes). The list inside the brackets of "# ruff: ignore[...]" is no such list: ruff reads
+// no joined code there, and its pattern keeps the word boundary.
+const ruffS603Code = `(?:[^#\r\n]*[^A-Za-z_#\r\n])?S603(?:[^0-9a-z_]|\z)`
 
 // ruffS603Waiver matches a ruff noqa comment that suppresses S603, as ruff 0.17.6 reads it: the
 // named form alone or among other codes, separated by commas or spaces, in any case of "noqa"
@@ -44,11 +55,25 @@ const ruffS603Space = `\t\x0b\x0c\x{85}\p{Z}`
 // the safe side. It reads text, not Python tokens, and its limits are known: the words without the
 // hash (a document, a string without "#") are no waiver, but a string literal that holds the whole
 // comment form still matches and then needs an entry like a real waiver (a finding for a file that
-// holds none), and the file-level form `# ruff: noqa: S603` does not match at all, so a file waived
-// that way is not seen. launch.py's waiver is the line form, and this repository holds no string of
-// the comment form.
-var ruffS603Waiver = regexp.MustCompile(strings.NewReplacer("{space}", ruffS603Space).Replace(
-	`#[{space}]*(?i:noqa)(?:[{space}]*:[^#\r\n]*\bS603\b|[{space}]*(?:[\r\n#]|\z)|[{space}]+[^:\r\n{space}])`))
+// holds none). launch.py's waiver is the line form, and this repository holds no string of the
+// comment form.
+//
+// The pattern also reads the other comments by which ruff 0.17.6 stops reporting S603 for more than
+// one line, each probed the same way (ruffS603FileLevelRows): the file-level directive, which
+// ruff reads on a line of its own and anywhere in the file, as "# ruff: noqa" or "# flake8: noqa",
+// bare for every rule or with a code list, and with the same code-list and white-space rules as the
+// line form ("# ruff: noqa: S603", "#flake8:noqa", "# ruff : NOQA : E501, S603"); the prefix is
+// lower case only ("# RUFF: NOQA" and "# Flake8: noqa" waive nothing) and "noqa" is read in any
+// case. Another "#" may stand before it ("# why # ruff: noqa"). The range comments "# ruff:
+// disable[S603]" and "# ruff: ignore[S603]" (the code among others, in brackets, "disable" and
+// "ignore" in lower case) waive S603 below the comment or on its line. A directive that ruff
+// refuses and ignores, such as a trailing "x = f()  # ruff: noqa" (ruff warns that the file-level
+// form needs a line of its own), still matches when its text is a waiver: the safe side, as above.
+var ruffS603Waiver = regexp.MustCompile(strings.NewReplacer("{space}", ruffS603Space, "{code}", ruffS603Code).Replace(
+	`#[{space}]*(?:` +
+		`(?:(?:ruff|flake8)[{space}]*:[{space}]*)?(?i:noqa)(?:[{space}]*:{code}|[{space}]*(?:[\r\n#]|\z)|[{space}]+[^:\r\n{space}])` +
+		`|ruff[{space}]*:[{space}]*(?:disable|ignore)[{space}]*\[[^\]\r\n]*\bS603\b[^\]\r\n]*\]` +
+		`)`))
 
 const (
 	// maxRuffS603Files bounds the tracked Python files the reader lists and reads (HISS-02).
@@ -103,8 +128,12 @@ func readRuffS603File(path string) ([]byte, error) {
 	return body, err
 }
 
-// trackedRuffS603Paths returns how many tracked Python files root holds and the slash paths among
-// them that carry a noqa S603 comment. A listing that fails is an error, never an empty answer.
+// trackedRuffS603Paths returns how many tracked Python files root holds and the paths among them
+// that carry a noqa S603 comment, each name exactly as git lists it. A name is never rewritten: git
+// keeps every byte but NUL on a POSIX host, so ".config\lefthook\scripts\launch.py" is a file of
+// its own, not the slash path that has an exception entry, and it fails as a waiver without an
+// entry (an entry's path holds no backslash, ValidateExceptions). A listing that fails is an error,
+// never an empty answer.
 func trackedRuffS603Paths(ctx context.Context, root string) (int, []string, error) {
 	// RunGitBytes is the audited exec entry point that keeps the bytes: it carries the context
 	// deadline and the hardened git environment, and cancels at the bound instead of cutting the
@@ -126,7 +155,7 @@ func trackedRuffS603Paths(ctx context.Context, root string) (int, []string, erro
 			return 0, nil, err
 		}
 		if ruffS603Waiver.Match(body) {
-			waived = append(waived, util.NormalizeSlashes(names[index]))
+			waived = append(waived, names[index])
 		}
 	}
 	return len(names), waived, nil
@@ -231,23 +260,19 @@ func TestRuffS603FindingsEachDirection(t *testing.T) {
 	}
 }
 
-// Positive: every comment form ruff 0.17 reads as a waiver of S603 matches (checked with a probe of
-// ruff 0.17.6 on a call it flags): a lone code, among codes with commas or spaces, no spaces, a
-// space before the colon, "noqa" in any case, and the bare form, alone, with words after it and after
-// another comment. Negative: a string, a document form without the hash, another code, a longer
-// code, and the forms ruff refuses as invalid and then ignores (an empty list, a lower-case code,
-// a separator other than the colon) do not. Boundary: S603 at the end of the line matches, S6030
-// does not; the bare form at the end of a CRLF line and of the text matches, "noqa" glued to
-// letters does not.
+// ruffS603Row is one line of text for the waiver pattern and whether it matches.
+type ruffS603Row struct {
+	line string
+	want bool
+}
+
 // ruffS603WaiverRows are the lines TestRuffS603WaiverPattern reads: want is whether the pattern
 // matches, which is whether ruff 0.17.6 suppresses S603 on the line, except for the rows marked
 // as the safe side or as a known limit. Each white space and comment form was probed with
 // `uvx ruff@0.17.6 check --isolated --select S603` on `args = input()` and `subprocess.run(args)`
-// with the row as the comment.
-var ruffS603WaiverRows = []struct {
-	line string
-	want bool
-}{
+// with the row as the comment, and again with ruff 0.17.2, the version the hook lint pins
+// (.config/hook-lint/requirements.txt); the two answered every row alike.
+var ruffS603WaiverRows = []ruffS603Row{
 	{"x = f()  # noqa: S603", true},
 	{"x = f()  # noqa: S603 2026-12-17 answer-id", true},
 	{"x = f()  # noqa: E501, S603", true},
@@ -268,6 +293,20 @@ var ruffS603WaiverRows = []struct {
 	{"x = f()  # noqa: S603\r\n", true},
 	{"x = f()  # noqa: S607", false},
 	{"x = f()  # noqa: S6030", false},
+	// Codes joined without a separator: ruff warns about the missing or joined code and still
+	// suppresses each one. A longer code or a code with letters round it is another code.
+	{"x = f()  # noqa: E501S603", true},
+	{"x = f()  # noqa:E501S603", true},
+	{"x = f()  # noqa: S603E501", true},
+	{"x = f()  # noqa: S607S603", true},
+	{"x = f()  # noqa: S603S607", true},
+	{"x = f()  # noqa: E501,S603", true},
+	{"x = f()  # noqa: E501\tS603", true},
+	{"x = f()  # noqa: AS603", false},
+	{"x = f()  # noqa: xS603", false},
+	{"x = f()  # noqa: S603x", false},
+	{"x = f()  # noqa: S603_", false},
+	{"x = f()  # noqa: E501S6030", false},
 	{"x = f()  # noqa: E501", false},
 	{"x = f()  # noqa: E501  # S603 elsewhere", false},
 	{"x = f()  # noqa:", false},
@@ -326,18 +365,214 @@ var ruffS603WaiverRows = []struct {
 	{"x = f()  # noqa::S603", true},
 	{"x = f()  # noqa: -S603", true},
 	{"x = f()  # noqa: S603:", true},
-	// The known limits of reading text: a string holding the comment form matches, and the
-	// file-level form does not.
+	// The known limit of reading text: a string holding the comment form matches.
 	{`x = "# noqa: S603"`, true},
-	{"# ruff: noqa: S603", false},
 }
 
-func TestRuffS603WaiverPattern(t *testing.T) {
-	for _, tc := range ruffS603WaiverRows {
+// ruffS603FileLevelRows are the lines TestRuffS603WaiverPatternFileLevel reads, probed like
+// ruffS603WaiverRows. A row of one comment was probed as a line of its own at the top, in the
+// middle and at the end of the file (also indented, inside parentheses, in a file with CRLF line
+// ends, a lone CR and no final line end); ruff reads it wherever it stands, so no row has a place.
+// The file-level directive is read on a line of its own only, and a trailing one is the safe side.
+var ruffS603FileLevelRows = []ruffS603Row{
+	// The directive ruff 0.17.6 honours for the whole file, both prefixes, alone or among codes.
+	{"# ruff: noqa", true},
+	{"# ruff: noqa: S603", true},
+	{"# ruff: noqa: E501, S603", true},
+	{"# ruff: noqa: E501 S603", true},
+	{"# ruff: noqa: S603, S607", true},
+	{"# ruff: noqa: S603,", true},
+	{"# ruff: noqa:S603", true},
+	{"# ruff: noqa:\tS603", true},
+	{"# ruff: noqa:,S603", true},
+	{"# flake8: noqa", true},
+	{"# flake8: noqa: S603", true},
+	{"# flake8: noqa: E501, S603", true},
+	{"# flake8: noqa: E501 S603", true},
+	{"# flake8: noqa:S603", true},
+	{"# ruff: noqa: E501S603", true},
+	{"# ruff: noqa: S603E501", true},
+	{"# ruff: noqa: S607S603", true},
+	{"# flake8: noqa: E501S603", true},
+	{"# flake8: noqa: S603E501", true},
+	{"# ruff: noqa: AS603", false},
+	{"# flake8: noqa: AS603", false},
+	// No space, a space before the colon, "noqa" in any case, words and comments after it.
+	{"#ruff:noqa", true},
+	{"#ruff:noqa:S603", true},
+	{"#flake8:noqa", true},
+	{"# ruff : noqa", true},
+	{"# ruff : noqa : S603", true},
+	{"# flake8 : noqa", true},
+	{"# flake8: noqa : S603", true},
+	{"# ruff:  noqa", true},
+	{"# ruff: NOQA", true},
+	{"# ruff: NoQa: S603", true},
+	{"# flake8: NOQA", true},
+	{"# flake8: NoQa: S603", true},
+	{"# ruff: noqa # reason", true},
+	{"# ruff: noqa#reason", true},
+	{"# ruff: noqa: S603 # reason", true},
+	{"# ruff: noqa: S603 reason", true},
+	{"# ruff: noqa some words", true},
+	{"# ruff: noqa S603", true},
+	{"# flake8: noqa some words", true},
+	{"# flake8: noqa: S603 # reason", true},
+	// Another comment before it on the line: ruff reads the second hash as the start.
+	{"# why # ruff: noqa", true},
+	{"# why # ruff: noqa: S603", true},
+	{"#why#ruff:noqa", true},
+	{"# type: ignore # flake8: noqa", true},
+	{"# type: ignore # flake8: noqa: S603", true},
+	// The line ends and the places of the text: CRLF, a lone CR, the last line without a line end,
+	// an indented comment, a comment between code, a comment in parentheses.
+	{"import subprocess\n# ruff: noqa\nargs = input()\n", true},
+	{"import subprocess\n    # ruff: noqa: S603\nargs = input()\n", true},
+	{"import subprocess\r\n# flake8: noqa\r\nargs = input()\r\n", true},
+	{"import subprocess\r# flake8: noqa: S603\rargs = input()\r", true},
+	{"args = input()\n# ruff: noqa", true},
+	{"args = input()\n# flake8: noqa: S603", true},
+	{"run(\n    args,\n    # ruff: noqa: S603\n)\n", true},
+	// Unicode white space (Rust char::is_whitespace) between the parts, and what is none.
+	{"#\u00a0ruff: noqa", true},
+	{"# ruff\u00a0: noqa", true},
+	{"# ruff:\u3000noqa: S603", true},
+	{"# ruff:\u2028noqa", true},
+	{"# ruff: noqa\u2003: S603", true},
+	{"# flake8:\u00a0noqa", true},
+	{"# flake8\u3000: noqa", true},
+	{"# ruff:\u180enoqa", false},
+	{"# ruff:\u200bnoqa", false},
+	{"#\ufeffruff: noqa", false},
+	// What ruff reads as no waiver of S603: another code, a longer code, an empty list, a code in
+	// lower case, a prefix of a code, ALL, a separator other than the colon, "noqa" glued to a letter,
+	// a prefix in a case other than lower, and another ruff comment.
+	{"# ruff: noqa: E501", false},
+	{"# ruff: noqa: S607", false},
+	{"# ruff: noqa: S6030", false},
+	{"# ruff: noqa: S6", false},
+	{"# ruff: noqa: ALL", false},
+	{"# ruff: noqa: s603", false},
+	{"# ruff: noqa:", false},
+	{"# ruff: noqa; S603", false},
+	{"# ruff: noqa-S603", false},
+	{"# ruff: noqa,S603", false},
+	{"# ruff: noqax", false},
+	{"# ruff: noqa: E501# S603", false},
+	{"# flake8: noqa: E501", false},
+	{"# flake8: noqa: s603", false},
+	{"# flake8: noqa:", false},
+	{"# flake8: noqa,S603", false},
+	{"# flake8: noqa: E501# S603", false},
+	{"# RUFF: NOQA", false},
+	{"# Ruff: noqa: S603", false},
+	{"# FLAKE8: noqa", false},
+	{"# Flake8: noqa: S603", false},
+	{"# ruff: isort: skip_file", false},
+	{"# pylint: disable=all", false},
+	{"# nosec", false},
+	// The safe side: ruff reads these code lists as invalid or cuts them short, or the directive is
+	// not on a line of its own (ruff warns and ignores it), and the pattern still matches, so the
+	// file needs an entry like a waiver.
+	{"# ruff: noqa: E501 explain S603", true},
+	{"# ruff: noqa: S603.", true},
+	{"# ruff: noqa: S603/S607", true},
+	{"# ruff: noqa::S603", true},
+	{"# ruff: noqa: -S603", true},
+	{"# ruff: noqa: S603:", true},
+	{"# flake8: noqa: E501 explain S603", true},
+	{"# flake8: noqa: S603.", true},
+	{"# flake8: noqa::S603", true},
+	{"x = f()  # ruff: noqa", true},
+	{"x = f()  # ruff: noqa: S603", true},
+	{"x = f()  # flake8: noqa: S603", true},
+	// The known limit of reading text: a string holding the directive matches.
+	{`x = "# ruff: noqa: S603"`, true},
+}
+
+// ruffS603RangeRows are the lines TestRuffS603WaiverPatternRange reads: the range comments of ruff
+// 0.17.6, probed like ruffS603WaiverRows. "# ruff: disable[...]" waives from its own line to the
+// "enable" for the code or to the end of the file, and "# ruff: ignore[...]" the line it ends or
+// the line below a comment of its own. The prefix, the verb and the code are read in lower and
+// upper case as written here only.
+var ruffS603RangeRows = []ruffS603Row{
+	{"# ruff: disable[S603]", true},
+	{"# ruff:disable[S603]", true},
+	{"# ruff: disable [S603]", true},
+	{"# ruff: disable[E501, S603]", true},
+	{"# ruff: disable[S603, S607]", true},
+	{"# ruff: disable[S603] # reason", true},
+	{"# ruff: disable[S603]  because", true},
+	{"# ruff: ignore[S603]", true},
+	{"# ruff:ignore[S603]", true},
+	{"# ruff: ignore [S603]", true},
+	{"# ruff: ignore[E501,S603]", true},
+	{"# ruff:ignore[S603, E501]", true},
+	{"# ruff: ignore[ S603 ]", true},
+	{"# ruff: ignore[S603,]", true},
+	{"# ruff: ignore[S603] S607", true},
+	{"# ruff: ignore[S603] # reason", true},
+	{"x = f()  # ruff: ignore[S603]", true},
+	{"import subprocess\n# ruff: disable[S603]\nargs = input()\n", true},
+	{"# ruff: enable[S603]", false},
+	{"# ruff: disable[E501]", false},
+	{"# ruff: disable[]", false},
+	{"# ruff: disable[s603]", false},
+	{"# ruff: disable[S6030]", false},
+	{"# ruff: disable[S603", false},
+	{"# ruff: DISABLE[S603]", false},
+	{"# ruff: IGNORE[S603]", false},
+	{"# Ruff: ignore[S603]", false},
+	{"# ruff: ignore[E501]", false},
+	{"# ruff: ignore[S607] # S603", false},
+	// ruff reads no joined code inside the brackets.
+	{"# ruff: ignore[E501S603]", false},
+	{"# ruff: ignore[S603E501]", false},
+	{"# ruff: ignore[S607S603]", false},
+	{"# ruff: ignore[AS603]", false},
+	{"# ruff: ignore[S6030]", false},
+	{"# ruff: disable[E501S603]", false},
+	{"# ruff: disable[S603E501]", false},
+	// The safe side: ruff refuses a list with a word after the code and waives nothing.
+	{"# ruff: ignore[S603 reason]", true},
+}
+
+// checkRuffS603Rows fails the test for each row whose answer from the pattern differs from want.
+func checkRuffS603Rows(t *testing.T, rows []ruffS603Row) {
+	t.Helper()
+	for _, tc := range rows {
 		if got := ruffS603Waiver.MatchString(tc.line); got != tc.want {
 			t.Errorf("%q matches = %v, want %v", tc.line, got, tc.want)
 		}
 	}
+}
+
+// Positive: every comment form ruff 0.17 reads as a waiver of S603 matches (checked with a probe of
+// ruff 0.17.6 on a call it flags): a lone code, among codes with commas or spaces, no spaces, a
+// space before the colon, "noqa" in any case, and the bare form, alone, with words after it and after
+// another comment. Negative: a string, a document form without the hash, another code, a longer
+// code, and the forms ruff refuses as invalid and then ignores (an empty list, a lower-case code,
+// a separator other than the colon) do not. Boundary: S603 at the end of the line matches, S6030
+// does not, and S603 joined to another code ("E501S603", "S603E501") matches while AS603 does not;
+// the bare form at the end of a CRLF line and of the text matches, "noqa" glued to letters does not.
+func TestRuffS603WaiverPattern(t *testing.T) {
+	checkRuffS603Rows(t, ruffS603WaiverRows)
+}
+
+// Positive: the file-level directives "# ruff: noqa" and "# flake8: noqa", bare and with S603 in
+// the code list, match wherever they stand, as ruff reads them. Negative: the same directives for
+// other codes, an empty or lower-case list, a prefix or "noqa" in another case, and the white space
+// ruff reads as text do not. Boundary: S603 at the end of the list matches, S6030 does not; the
+// directive on the last line without a line end matches.
+func TestRuffS603WaiverPatternFileLevel(t *testing.T) {
+	checkRuffS603Rows(t, ruffS603FileLevelRows)
+}
+
+// Positive: "# ruff: disable[...]" and "# ruff: ignore[...]" with S603 in the list match. Negative:
+// "enable", another code, an empty, lower-case or unclosed list and a verb or prefix in another
+// case do not. Boundary: S603 among codes matches, S6030 does not.
+func TestRuffS603WaiverPatternRange(t *testing.T) {
+	checkRuffS603Rows(t, ruffS603RangeRows)
 }
 
 // ruffS603WaiverLine is one Python line that carries a noqa S603 waiver.
@@ -450,7 +685,8 @@ func ruffS603ScanRepo(t *testing.T) string {
 }
 
 // ruffS603RepoWith makes a git repository that tracks files, each a slash path and a body; the
-// folders of a path are made. Every file is regular, on disk and in the index.
+// folders of a path are made. Every file is regular, on disk and in the index. Each name is added
+// as a literal pathspec, so a backslash in a name is a character of it and no escape.
 func ruffS603RepoWith(t *testing.T, files [][2]string) string {
 	t.Helper()
 	root := t.TempDir()
@@ -463,7 +699,7 @@ func ruffS603RepoWith(t *testing.T, files [][2]string) string {
 			t.Fatal(err)
 		}
 		ruffS603PlantBody([]byte(files[index][1]))(t, path)
-		add = append(add, files[index][0])
+		add = append(add, ":(literal)"+files[index][0])
 	}
 	testsupport.RunFixtureGit(t, root, add)
 	return root
@@ -511,7 +747,13 @@ func TestTrackedRuffS603Paths(t *testing.T) {
 		{"regular file with a waiver is listed after it", ruffS603PlantBody(waiver), nil, ruffS603ScanFiles, []string{"sub/a.py", "x.py"}},
 		{"upper-case waiver is listed", ruffS603PlantBody([]byte("x = f()  # NOQA: S603\n")), nil, ruffS603ScanFiles, []string{"sub/a.py", "x.py"}},
 		{"bare noqa is listed", ruffS603PlantBody([]byte("x = f()  # noqa\n")), nil, ruffS603ScanFiles, []string{"sub/a.py", "x.py"}},
+		{"noqa with joined codes is listed", ruffS603PlantBody([]byte("x = f()  # noqa: E501S603\n")), nil, ruffS603ScanFiles, []string{"sub/a.py", "x.py"}},
+		{"noqa for a longer code is not listed", ruffS603PlantBody([]byte("x = f()  # noqa: AS603\n")), nil, ruffS603ScanFiles, only},
 		{"noqa for another code is not listed", ruffS603PlantBody([]byte("x = f()  # noqa: E501\n")), nil, ruffS603ScanFiles, only},
+		{"file-level ruff noqa S603 is listed", ruffS603PlantBody([]byte("# ruff: noqa: S603\nx = f()\n")), nil, ruffS603ScanFiles, []string{"sub/a.py", "x.py"}},
+		{"file-level bare ruff noqa is listed", ruffS603PlantBody([]byte("x = f()\n# ruff: noqa\n")), nil, ruffS603ScanFiles, []string{"sub/a.py", "x.py"}},
+		{"file-level flake8 noqa S603 is listed", ruffS603PlantBody([]byte("# flake8: noqa: S603\nx = f()\n")), nil, ruffS603ScanFiles, []string{"sub/a.py", "x.py"}},
+		{"file-level flake8 noqa for another code is not listed", ruffS603PlantBody([]byte("# flake8: noqa: E501\nx = f()\n")), nil, ruffS603ScanFiles, only},
 		{"file of exactly the bound is read", ruffS603PlantBody(atBound), nil, ruffS603ScanFiles, only},
 		{"file deleted on disk holds no waiver", nil, nil, ruffS603ScanFiles, only},
 		{"link whose target is gone holds no waiver", ruffS603PlantDanglingLink, nil, ruffS603ScanFiles, only},
@@ -591,6 +833,100 @@ func TestTrackedRuffS603PathsKeepsFilenameBytes(t *testing.T) {
 				t.Errorf("count = %d, waived = %q, want %d and %q", count, waived, tc.wantCount, tc.wantWaived)
 			}
 		})
+	}
+}
+
+// ruffS603ScanWaived lists the waived paths of root, bounded by ruffS603WithinLimit.
+func ruffS603ScanWaived(t *testing.T, root string) []string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), ruffS603GitTimeout)
+	defer cancel()
+	var waived []string
+	err := testsupport.RunWithin(t, ruffS603WithinLimit, func() error {
+		var scanErr error
+		_, waived, scanErr = trackedRuffS603Paths(ctx, root)
+		return scanErr
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return waived
+}
+
+// ruffS603LiveEntry is a live S603 entry for path on ruffS603Today.
+func ruffS603LiveEntry(path string) Exception {
+	return Exception{Rule: ExceptionRuleRuffS603, Path: path, Expires: "2027-04-16", Category: "D", Entered: "2026-12-17", Reason: "planted"}
+}
+
+// ruffS603Today is the day the end-to-end tests judge the entries on.
+var ruffS603Today = time.Date(2026, 12, 17, 12, 30, 0, 0, time.UTC)
+
+// ruffS603WholeFileCase is one row of TestRuffS603WholeFileWaiverNeedsEntry: the body of the one
+// tracked file, whose comment waives S603 below the call in it.
+type ruffS603WholeFileCase struct {
+	name string
+	body string
+}
+
+// Positive: a tracked file that waives S603 with a file-level or range comment is listed, and a
+// live entry for its path passes. Negative: the same file without an entry fails with the finding
+// for its path (a reader that did not see the comment passed it), and a file whose comment waives
+// another code is no waiver and needs no entry. Boundary: the entry is read for the one path.
+func TestRuffS603WholeFileWaiverNeedsEntry(t *testing.T) {
+	call := "import subprocess\nargs = input()\nsubprocess.run(args)\n"
+	cases := []ruffS603WholeFileCase{
+		{"ruff noqa S603", "# ruff: noqa: S603\n" + call},
+		{"bare ruff noqa", "# ruff: noqa\n" + call},
+		{"flake8 noqa", "# flake8: noqa\n" + call},
+		{"flake8 noqa S603 in the middle", "import subprocess\n# flake8: noqa: S603\nargs = input()\nsubprocess.run(args)\n"},
+		{"ruff disable S603", "# ruff: disable[S603]\n" + call},
+		{"ruff ignore S603", "import subprocess\nargs = input()\nsubprocess.run(args)  # ruff: ignore[S603]\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := ruffS603RepoWith(t, [][2]string{{"tools/hook.py", tc.body}})
+			waived := ruffS603ScanWaived(t, root)
+			if !slices.Equal(waived, []string{"tools/hook.py"}) {
+				t.Fatalf("waived = %q, want [tools/hook.py]", waived)
+			}
+			got := ruffS603Findings(waived, nil, ruffS603Today)
+			if len(got) != 1 || !strings.HasPrefix(got[0], "tools/hook.py: noqa S603 line without an S603 exception entry") {
+				t.Errorf("findings without an entry = %q, want one for tools/hook.py", got)
+			}
+			if got := ruffS603Findings(waived, []Exception{ruffS603LiveEntry("tools/hook.py")}, ruffS603Today); len(got) != 0 {
+				t.Errorf("findings with a live entry = %q, want none", got)
+			}
+		})
+	}
+	for _, other := range []string{"# ruff: noqa: E501\n", "# flake8: noqa: E501\n", "# ruff: disable[E501]\n"} {
+		root := ruffS603RepoWith(t, [][2]string{{"tools/hook.py", other + call}})
+		if waived := ruffS603ScanWaived(t, root); waived != nil {
+			t.Errorf("%q waives S603: waived = %q, want none", other, waived)
+		}
+	}
+}
+
+// Positive: a tracked name with backslashes keeps its bytes beside the slash path, and the scan
+// lists each name as git lists it. Negative: the backslash name has no entry (an entry's path
+// holds no backslash), so it fails by its own name, while the entry of the slash path serves the
+// slash path alone; the scan never gives one file the identity of the other, which would let a
+// copy of the launcher share its exception. Boundary: both names hold the waiver, and the entry
+// is used once. A Windows host cannot hold a file name with a backslash (the system reads it as a
+// folder separator), so the case is skipped there and the POSIX hosts run it.
+func TestTrackedRuffS603PathsKeepsBackslashNames(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a Windows host reads a backslash in a file name as a folder separator, so it cannot hold both names; the POSIX hosts run this case")
+	}
+	const launcher = ".config/lefthook/scripts/launch.py"
+	const lookalike = `.config\lefthook\scripts\launch.py`
+	root := ruffS603RepoWith(t, [][2]string{{launcher, ruffS603WaiverLine}, {lookalike, ruffS603WaiverLine}})
+	waived := ruffS603ScanWaived(t, root)
+	if want := []string{launcher, lookalike}; !slices.Equal(waived, want) {
+		t.Fatalf("waived = %q, want %q", waived, want)
+	}
+	got := ruffS603Findings(waived, []Exception{ruffS603LiveEntry(launcher)}, ruffS603Today)
+	if len(got) != 1 || !strings.HasPrefix(got[0], lookalike+": noqa S603 line without an S603 exception entry") {
+		t.Errorf("findings = %q, want one for %q", got, lookalike)
 	}
 }
 
