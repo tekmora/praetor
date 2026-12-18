@@ -497,6 +497,7 @@ def proceed(pair, code):
 
 
 def skip(pair, engines):
+    """Say that no engine serves the call and let the client go on: the exit code of proceed."""
     checked = "checked " + ", ".join(engines) if engines else "no praetorctl is built or installed"
     say(f"praetor hook: no engine serves {' '.join(pair)} (", checked,
         "); gate unenforced until bin/praetorctl rebuilt (make hook-cli) or engine reinstalled "
@@ -536,6 +537,8 @@ def fall_back(argv, adapter, run, stdin):
 
 
 def main(argv, root=ROOT, which=shutil.which, run=None, stdin=None):
+    """The exit code of one launch: the first engine that serves the call, else the stop adapter
+    where one applies, else skip; 2 for a malformed registration."""
     if not well_formed(argv):
         # A malformed registration is not skew; it fails closed, as the engine does.
         say("praetor hook: usage: praetor_hook.py <client> <event>")

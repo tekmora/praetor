@@ -1241,6 +1241,7 @@ class CheckpointTests(unittest.TestCase):
         order, real_stat, real_time = [], Path.stat, time.time
 
         def stat(path, *arguments, **options):
+            """The real Path.stat, noting each stat of the lock path in order."""
             if path == lock:
                 order.append("stat")
             return real_stat(path, *arguments, **options)
@@ -1273,6 +1274,7 @@ class CheckpointTests(unittest.TestCase):
         arrived = []
 
         def second_refusal(path):
+            """The real _marker_stamp, but the first read of a clear claim leaves a new marker first."""
             if ".clear-" in path.name and not arrived:
                 arrived.append(guard.leave_marker(marker))  # a new marker, after A's claim
             return real(path)
@@ -1314,7 +1316,9 @@ class CheckpointTests(unittest.TestCase):
             kept = []
             if label.startswith("a marker made"):
                 def refused_first(real):
+                    """The real os call, wrapped so the first put-back onto the marker meets a new marker."""
                     def put_back(source, target):
+                        """Leave a new marker as the claim goes back, once, then call the real function."""
                         if Path(target) == marker and not kept:  # the refusal comes as the claim goes
                             guard.leave_marker(marker)
                             kept.append(marker.stat().st_ino)
@@ -1388,6 +1392,7 @@ class CheckpointTests(unittest.TestCase):
         stale_write = checkpoint.LOCK_MAX_AGE + 30
 
         def planted(name, age, content="2"):
+            """The claim file name in the folder holding content, aged age seconds."""
             return self.plant_claim_file(folder / name, content, age)
 
         gone = [planted("1111111111111111.incomplete.generation", idle),

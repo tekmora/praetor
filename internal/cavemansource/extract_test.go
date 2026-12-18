@@ -23,6 +23,7 @@ func sourceInput(path string, format config.RegisterSourceFormat, selector strin
 	return config.RegisterSourceInput{Path: path, Surface: config.SurfaceHooks, Kind: "message", Format: format, Selector: selector}
 }
 
+// writeSourceFile writes body to path below root, with its folders, and fails t on any error.
 func writeSourceFile(t *testing.T, root, path, body string) {
 	t.Helper()
 	abs := filepath.Join(root, filepath.FromSlash(path))
@@ -203,6 +204,8 @@ func TestExtractPythonMessageWrittenToStderr(t *testing.T) {
 	}
 }
 
+// TestExtractPythonSayWriterLiterals holds the literals of a say or say_text call to their text, in order,
+// and leaves out a definition of the writer and a call of another object's method.
 func TestExtractPythonSayWriterLiterals(t *testing.T) {
 	root := t.TempDir()
 	input := sourceInput("hooks/check.py", config.SourceFormatPython, "")
@@ -235,6 +238,8 @@ func TestExtractPythonSayWriterLiterals(t *testing.T) {
 	}
 }
 
+// TestExtractPythonSayComputedOutputRequiresClassification holds a say call with no literal to an
+// adjacent not-applicable classification, and an unterminated literal to a refusal.
 func TestExtractPythonSayComputedOutputRequiresClassification(t *testing.T) {
 	root := t.TempDir()
 	input := sourceInput("hooks/check.py", config.SourceFormatPython, "")
@@ -1313,6 +1318,7 @@ func TestExtractDiscoveredFileCountBoundary(t *testing.T) {
 	}
 }
 
+// TestExtractRejectsSymlinkedSourcePaths holds a source that is a symlink, or sits below one, to a refusal.
 func TestExtractRejectsSymlinkedSourcePaths(t *testing.T) {
 	root := t.TempDir()
 	writeSourceFile(t, root, "targets/check.py", `print("result: pass.")`+"\n")

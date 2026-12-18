@@ -69,6 +69,9 @@ func scanPythonCall(item discoveredInput, text string, starts []int, index int) 
 	return callEnd, &source, nil
 }
 
+// pythonOutputCallName names the output call whose identifier is text[start:end] and returns the
+// end of its name, or an empty name when the identifier is no output call: a method of another
+// object, or the definition of the say writer.
 func pythonOutputCallName(text string, start, end int) (string, int) {
 	name := text[start:end]
 	if pythonAttributeCall(text, start) {
@@ -121,6 +124,8 @@ func pythonAttributeChain(text string, start int, chain string) (int, bool) {
 	return index, true
 }
 
+// parsePythonOutput decodes the call named name that opens at open: its text, the end of the call,
+// its not-applicable classification if one stands beside it, or an error when the output is unverified.
 func parsePythonOutput(text string, open int, name string) (string, int, string, error) {
 	if name == "say" || name == "say_text" {
 		return parsePythonSay(text, open)
@@ -232,6 +237,7 @@ func (l *pythonArgumentList) observe(text string, index int) bool {
 	return false
 }
 
+// appendPythonArgument appends the argument to arguments, trimmed, unless it is empty.
 func appendPythonArgument(arguments []string, argument string) []string {
 	if argument = strings.TrimSpace(argument); argument != "" {
 		return append(arguments, argument)
@@ -660,6 +666,7 @@ func scanPythonIdentifier(text string, start int) int {
 	return end
 }
 
+// pythonAttributeCall reports whether the identifier at start is an attribute, one a dot comes before.
 func pythonAttributeCall(text string, start int) bool {
 	index := start - 1
 	for index >= 0 && (text[index] == ' ' || text[index] == '\t') {
@@ -677,6 +684,7 @@ func pythonDefinition(text string, start int) bool {
 	return index >= 2 && text[index-2:index+1] == "def" && (index == 2 || !pythonIdentifierPart(text[index-3]))
 }
 
+// pythonIdentifierPart reports whether value may stand in an identifier after its first byte.
 func pythonIdentifierPart(value byte) bool {
 	return pythonIdentifierStart(value) || value >= '0' && value <= '9'
 }
