@@ -434,11 +434,8 @@ func launcherSeconds(t *testing.T, name string) time.Duration {
 // scriptSeconds reads the integer seconds constant name from the repository script path.
 func scriptSeconds(t *testing.T, path, name string) time.Duration {
 	t.Helper()
-	source, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(path)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	seconds, err := launcherConstant(source, name)
+	source := readPythonSource(t, filepath.Join("..", "..", filepath.FromSlash(path)))
+	seconds, err := launcherConstant([]byte(source.lf), name)
 	if err != nil {
 		t.Fatalf("%s: %v", path, err)
 	}
@@ -492,15 +489,8 @@ func pythonAssignment(source []byte, name string) (string, error) {
 // carriage return are errors (negative); a last line without a newline, a zero value and a
 // longer name sharing the prefix are read exactly (boundary).
 func TestLauncherConstantReadsEitherCheckoutLineEnding(t *testing.T) {
-	source, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(launcherScript)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	lf, _, err := util.NormalizeLineEndingsStrict(string(source))
-	if err != nil {
-		t.Fatalf("%s: %v", launcherScript, err)
-	}
-	crlf := util.RestoreLineEndings(lf, true)
+	source := readPythonSource(t, filepath.Join("..", "..", filepath.FromSlash(launcherScript)))
+	lf, crlf := source.lf, string(checkoutEndings[1].spell(source.lf))
 	for _, name := range []string{"RUN_TIMEOUT", "PROBE_TIMEOUT"} {
 		fromLF, lfErr := launcherConstant([]byte(lf), name)
 		fromCRLF, crlfErr := launcherConstant([]byte(crlf), name)

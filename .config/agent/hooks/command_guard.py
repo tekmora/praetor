@@ -22,7 +22,10 @@ if __name__ == "__main__":  # an uncaught import error exits 1, which a client r
         tail = "); call refused. Rerun praetorctl adopt."
         shown = "".join(ch if ch.isprintable() else " " for ch in str(error)[:1024])
         detail = " ".join(shown.split())[:300 - len(head) - len(tail)]
-        sys.stderr.write(head + detail + tail + "\n")
+        try:
+            sys.stderr.write(head + detail + tail + "\n")
+        except (OSError, ValueError, AttributeError):  # a stderr that cannot take it takes none
+            pass
         code = 2
     if code is not None:
         sys.exit(code)

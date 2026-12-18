@@ -38,6 +38,23 @@ def one_line(text):
     return " ".join(shown.split())[:DETAIL_LIMIT]
 
 
+def say(head, detail="", tail=""):
+    """Write head, detail and tail to stderr as one line of at most DETAIL_LIMIT characters in all.
+
+    head and tail are the fixed words and stay whole; detail (an error text) is put on one line
+    (one_line) and cut to the room they leave. A stderr that cannot take the line (closed, so that
+    sys.stderr is None, or a broken pipe) takes none, and nothing is raised: the exit 2 of the
+    refusal never depends on it. HISS-19: this repeats helper_guard.py's say with the standard
+    library alone, for the call whose guard cannot load; test_checkpoint.py holds both equal."""
+    room = max(0, DETAIL_LIMIT - len(head) - len(tail))
+    line = (head + one_line(detail)[:room] + tail)[:DETAIL_LIMIT]
+    try:
+        sys.stderr.write(line + "\n")
+        sys.stderr.flush()
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
 def read_payload(timeout=2):
     """The bytes descriptor 0 yields within timeout seconds, at most PAYLOAD_LIMIT of them."""
     received = bytearray()
@@ -121,15 +138,16 @@ def mark_without_guard():
     missing or broken the call is refused here, before checkpoint.py records the worktree the
     tool touched, and a stop after the repair would trust a record that misses it. This reads
     the payload (at most 1 MiB, 2 seconds) and leaves the same empty, touched marker, with the
-    standard library alone. Anything that stops it is said on stderr; the refusal stands."""
+    standard library alone. Anything that stops it is said on stderr; the refusal stands. A symlink
+    loop in the .git pointer path raises OSError from Python 3.13 and RuntimeError before it."""
     try:
         document = json.loads(read_payload().decode("utf-8"))
         path = marker_path(document if isinstance(document, dict) else {})
         if path is not None:
             path.parent.mkdir(parents=True, exist_ok=True)
             leave_marker(path)
-    except (OSError, ValueError, RecursionError) as error:
-        sys.stderr.write(f"Praetor: checkpoint ownership marker not written: {error}"[:300] + "\n")
+    except (OSError, ValueError, RecursionError, RuntimeError) as error:
+        say("Praetor: checkpoint ownership marker not written: ", error)
 
 
 if __name__ == "__main__":  # an uncaught import error exits 1, which a client reads as "go on"
@@ -141,10 +159,8 @@ if __name__ == "__main__":  # an uncaught import error exits 1, which a client r
         helper_guard = runpy.run_path(str(Path(__file__).resolve().with_name("helper_guard.py")))
         code = helper_guard["refusal"]("checkpoint.py")
     except (Exception, SystemExit) as error:  # noqa: BLE001  a guard that cannot load names no helper
-        head = "Praetor: helper_guard.py missing or unusable ("
-        tail = "); call refused. Rerun praetorctl adopt."
-        room = DETAIL_LIMIT - len(head) - len(tail)
-        sys.stderr.write(head + one_line(error)[:room] + tail + "\n")
+        say("Praetor: helper_guard.py missing or unusable (", error,
+            "); call refused. Rerun praetorctl adopt.")
         mark_without_guard()
         code = 2
     if code is not None:

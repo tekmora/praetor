@@ -29,13 +29,17 @@ dispatch, the last return of an agent) asks this file to mark the row doomed (ma
 engine evicts it before an unrelated live agent's binding. A marker is left only for a row that
 exists, and at most DOOMED_LIMIT of them stand, so a flood of calls cannot fill the store.
 
-The dispatch receipt warning, which says a launch went unchecked, is the launcher's own
-(praetor_hook.py). When praetor_hook.py is the file this guard cannot load (missing, or one that
-does not import here), the receipt row, which runs the file directly and not through this import,
-may or may not have run: the guard says so (unchecked_launch: the receipt is unconfirmed, never
-that it did not run) and the parent decides. A launcher that loads but lacks names the guard asks
-for may still serve the receipt (an older one), and a launch.py that only this guard refuses
-leaves it served: the guard says nothing then.
+The dispatch receipt warning, which says a launch is unconfirmed, is the launcher's own
+(praetor_hook.py). When praetor_hook.py is the file this guard refuses (missing, one that does not
+import here, empty, cut short, or older than the names this guard asks for), the receipt row, which
+runs the file directly and not through this import, may or may not have run: the guard says the
+launch is unconfirmed and the receipt run unknown, in the launcher's own words (unchecked_launch),
+never that it did not run, and the parent decides. A launch.py that only this guard refuses leaves
+the receipt served: the guard says nothing then.
+
+Every line the guard writes to stderr, and the reason of every halt, is one printable line of at
+most DETAIL_LIMIT characters whose fixed words stay whole (fit); a stderr that cannot take a line
+(closed, a broken pipe) takes none, and the answer of the call is never changed by it (say).
 """
 
 import hashlib
@@ -54,6 +58,8 @@ CHECKOUT = HOOKS.parents[2]
 # Imported in dependency order: praetor_hook.py judges the smoke call of launch.py and gives every
 # refusal its answer, and common.py imports the other two.
 HELPERS = ("praetor_hook", "launch", "checkpoint_session", "common")
+# The helper the dispatch receipt row runs through: its refusal leaves the launch unconfirmed.
+RECEIPT_HELPER = "praetor_hook"
 # The helpers that sit beside the scripts: codex_pre_tool.py and checkpoint_scope.py ask for
 # command_guard, and this guard asks for praetor_hook.
 FOLDERS = {"command_guard": HOOKS, "praetor_hook": HOOKS}
@@ -93,7 +99,10 @@ VALUES = {
     "common": ("LEFTHOOK", "LEFTHOOK_MODULE", "SESSION_GIT_GRACE", "launch"),
 }
 REFUSED = 2
+# One line the guard writes, or halts with, is at most DETAIL_LIMIT characters in all, the fixed
+# words included, read from at most DETAIL_SCAN characters of the text that varies (fit).
 DETAIL_LIMIT = 300
+DETAIL_SCAN = 1024
 # The events checkpoint.py serves as a stop (its STOPPING).
 STOPPING = ("Stop", "AfterAgent")
 # The tool events on which checkpoint.py records the worktrees a tool touched, and what the marker
@@ -124,10 +133,11 @@ ROW_SUFFIX = ".json"
 # the entries the engine reads of its store (correlationScanLimit + correlationMarkerLimit).
 DOOMED_LIMIT = 128
 CORRELATION_READ_LIMIT = 2048
-# The launched agent's name in the unchecked-launch line is cut to this many output characters once
-# quoted (a backslash or a quote in it is escaped, and counts as two), from at most LABEL_SCAN
-# characters of the payload's text (praetor_hook.py spells the same two).
-LABEL_LIMIT = 80
+# The launched agent's name, and its agentId, in the unchecked-launch line are each cut to this many
+# output characters once quoted (a backslash or a quote in it is escaped, and counts as two), from
+# at most LABEL_SCAN characters of the payload's text (praetor_hook.py spells the same two): the
+# line with both at their longest is under DETAIL_LIMIT, so no advice of it is ever cut off.
+LABEL_LIMIT = 40
 LABEL_SCAN = 1024
 # What answer_alone reads of the payload: the bound praetor_hook.py drains, one more byte than the
 # largest payload it keeps, in reads of one pipe buffer, and how long the read may take.
@@ -269,10 +279,9 @@ def common_git_dir(checkout):
 
 
 def marker_note(subject, error):
-    """Say on one stderr line, bounded by DETAIL_LIMIT, that the marker of subject was not written,
-    and why: the error text (a path with a line break in it) never splits the line."""
-    sys.stderr.write(one_line(f"Praetor: {subject} not written: {error}"[:DETAIL_LIMIT]) + "\n")
-    sys.stderr.flush()
+    """Say on one stderr line that the marker of subject was not written, and why: the error text
+    (a path with a line break in it) never splits the line."""
+    say(f"Praetor: {subject} not written: ", error)
 
 
 def leave_marker(path):
@@ -357,12 +366,13 @@ def mark_doomed(client, session, identifier, name):
     a usable session_id or identifier gets no marker: no stable id names a row, and none is
     guessed. With no correlation store, or no row in it for the digest (released, evicted or
     never reserved), there is nothing to mark: a marker without a row only fills the store. At
-    most DOOMED_LIMIT markers stand, and the cap rules only the creation of a marker: the marker
-    is left first and the count taken after, so refusals that run at once cannot all pass a count
-    made before any of them wrote, and one that finds the cap passed takes its own new marker
-    back, says so on stderr and returns False (several at once may each take theirs back, none
-    leaves the cap passed). A marker that stands already takes no new slot: it is refreshed
-    (touched) and stands, whatever the count. Returns whether a marker stands."""
+    most DOOMED_LIMIT markers stand. A row with no marker finds the cap reached before it writes
+    one and leaves none, so a full store is never written to and a refusal that says it did not
+    mark never leaves a marker standing for a moment (several at once may each find room, and each
+    one that then finds the cap passed takes its own new marker back, says so on stderr and
+    returns False: none leaves the cap passed). A marker that stands already takes no new slot: it
+    is refreshed (touched) and stands, whatever the count. Returns whether the marker stands once
+    the call is done, read again after the count."""
     digest = doomed_digest(client, session, identifier)
     if not digest:
         marker_note("doomed correlation marker", f"the payload names no usable session_id and {name}")
@@ -372,30 +382,39 @@ def mark_doomed(client, session, identifier, name):
         if folder is None or not has_row(folder, digest):
             return False
         marker = folder / (DOOMED_PREFIX + digest + DOOMED_SUFFIX)
-        standing = marker.is_file()
-        leave_marker(marker)
-        if not standing and marker_count(folder) > DOOMED_LIMIT:
-            marker.unlink(missing_ok=True)
-            marker_note("doomed correlation marker", f"{DOOMED_LIMIT} markers stand already")
-            return False
+        return mark_row(folder, marker)
     except OSError as error:
         marker_note("doomed correlation marker", error)
         return False
-    return True
+
+
+def mark_row(folder, marker):
+    """Leave marker for its row in folder within the cap, and say whether it stands."""
+    standing = marker.is_file()
+    if not standing and marker_count(folder) >= DOOMED_LIMIT:
+        marker_note("doomed correlation marker", f"{DOOMED_LIMIT} markers stand already")
+        return False
+    leave_marker(marker)
+    if not standing and marker_count(folder) > DOOMED_LIMIT:
+        marker.unlink(missing_ok=True)
+        marker_note("doomed correlation marker", f"{DOOMED_LIMIT} markers stand already")
+        return False
+    # Another refusal that found the cap passed takes its own marker back, which may be this one:
+    # True is what the call leaves standing after the count, never what it left before it.
+    return marker.is_file()
 
 
 def record_refusal(payload, receipt=False):
     """What a refused call leaves behind besides its exit code, from the payload it carried.
 
     A refused tool event never reaches checkpoint.py's ownership record: it leaves the marker
-    (mark_incomplete). A refused dispatch receipt that praetor_hook.py could not have run
-    (receipt: the refused helper is praetor_hook, and it does not load) says its launch may be
-    unchecked. Nothing it does may cost the answer a repeated stop is owed, so an error of the
+    (mark_incomplete). A refused dispatch receipt that praetor_hook.py may not have run
+    (receipt: the refused helper is praetor_hook, whatever is wrong with it) says its launch is
+    unconfirmed. Nothing it does may cost the answer a repeated stop is owed, so an error of the
     marker is said and goes no further."""
     line = unchecked_launch(payload) if receipt else ""
     if line:
-        sys.stderr.write(line + "\n")
-        sys.stderr.flush()
+        say(line)
     try:
         mark_incomplete(payload_document(payload))
     except Exception as error:  # noqa: BLE001  a marker that cannot be left must not cost the halt
@@ -435,7 +454,8 @@ def halt_answer(line, payload):
     document = payload_document(payload)
     if document.get("hook_event_name") not in STOPPING or document.get("stop_hook_active") is not True:
         return REFUSED
-    halt = {"continue": False, "stopReason": line, "systemMessage": line}
+    reason = fit(line)
+    halt = {"continue": False, "stopReason": reason, "systemMessage": reason}
     body = json.dumps(halt, separators=(",", ":")) + "\n"
     try:
         sys.stdout.write(body)  # caveman:not-applicable structured-protocol
@@ -463,8 +483,8 @@ def answer(line, receipt=False):
     launcher that raises after it drained the payload leaves the payload read: the halt is formed
     from it here (halt_answer), because stdin is spent and exit 2 would block the repeated stop
     again. The refusal is recorded once, before either answer. receipt is whether the refused
-    helper is praetor_hook, the file the dispatch receipt runs through, and does not load
-    (receipt_unconfirmed, record_refusal)."""
+    helper is praetor_hook, the file the dispatch receipt runs through, whatever is wrong with it
+    (record_refusal)."""
     # The launcher of this checkout alone answers: a refusal that another module formed could
     # read as an approval, and one that is empty or cut short cannot form any (the payload would
     # be read for nothing): either hands the answer to answer_alone, which reads it itself.
@@ -489,6 +509,30 @@ def one_line(text):
     """text on one printable line: every line break and other non-printable character is a space,
     and runs of spaces are one, so a message that holds a line break cannot split a reason line."""
     return " ".join("".join(ch if ch.isprintable() else " " for ch in str(text)).split())
+
+
+def fit(head, detail="", tail=""):
+    """head, detail and tail as one printable line of at most DETAIL_LIMIT characters.
+
+    head and tail are the fixed words and stay whole; detail (an error text, which may span lines
+    and any length) is put on one line, read from at most DETAIL_SCAN characters, and cut to the
+    room the fixed words leave. Every stderr line and every halt reason of the guard is made here,
+    so none of them is longer than the limit, whatever text it carries."""
+    room = max(0, DETAIL_LIMIT - len(head) - len(tail))
+    return (head + one_line(str(detail)[:DETAIL_SCAN])[:room] + tail)[:DETAIL_LIMIT]
+
+
+def say(head, detail="", tail=""):
+    """Write fit(head, detail, tail) to stderr as one line.
+
+    A stderr that cannot take it (closed, so that sys.stderr is None, or a broken pipe) takes no
+    line, and nothing is raised: the exit code and the answer on stdout a refused call owes never
+    depend on it."""
+    try:
+        sys.stderr.write(fit(head, detail, tail) + "\n")
+        sys.stderr.flush()
+    except (OSError, ValueError, AttributeError):
+        pass
 
 
 def printable(value):
@@ -528,43 +572,34 @@ def launch_label(document):
 
 def unchecked_launch(payload):
     """The stderr line for a Claude Agent dispatch receipt (PostToolUse of Agent) that may not have
-    run, or "" for any other tool or event. The launcher's unchecked_launch (praetor_hook.py) says
-    the launch is unchecked, because it knows the receipt did not run; the guard, used only when
-    praetor_hook.py cannot be loaded here, does not know: the receipt row runs that file directly,
-    and an import this guard rejects (a module of the same name preloaded, an unreadable file in
-    this process) may leave the file intact. The line names the same launch and ends in the same
-    advice, and says the receipt is unconfirmed; test_checkpoint.py holds the shared part equal."""
+    run, or "" for any other tool or event. The launcher says the same line, word for word
+    (praetor_hook.py unchecked_launch): the launch is unconfirmed and the receipt run unknown,
+    never that it did not run, because the guard, used only when praetor_hook.py is refused, does
+    not know: the receipt row runs that file directly, and an import this guard rejects (a module
+    of the same name preloaded, an unreadable file in this process, a file older than the names the
+    guard asks for) may leave the file intact. The line names the launch and ends in the advice;
+    test_checkpoint.py holds the whole line equal to the launcher's."""
     document = payload_document(payload)
     if document.get("tool_name") != "Agent" or document.get("hook_event_name") != "PostToolUse":
         return ""
     response = document.get("tool_response")
     native = printable(response.get("agentId")) if isinstance(response, dict) else ""
     named = f" (agentId {quoted_label(native)})" if native else ""
-    return (f"praetor hook: launch of agent {launch_label(document)}{named} unchecked against "
-            "projected context unless its dispatch receipt ran (unconfirmed: praetor_hook.py does "
-            "not load in the checkpoint guard). If its brief asked read-only work, stop that "
-            "agent: its read-only projection may be missing.")
-
-
-def receipt_unconfirmed(name):
-    """Whether the refusal of helper name leaves the dispatch receipt unconfirmed: name is
-    praetor_hook, and this guard cannot load it (missing, or it does not import here). A
-    launcher that loads and only lacks names this guard asks for (an older one) may still serve
-    the receipt, so the guard says nothing then; and one it cannot load may still run as the
-    receipt row starts it, so what it says is that the receipt is unconfirmed."""
-    return name == "praetor_hook" and load(name)[0] is None
+    return (f"praetor hook: launch of agent {launch_label(document)}{named} unconfirmed, receipt "
+            "run unknown: it may be unchecked against projected context. If its brief asked "
+            "read-only work, stop that agent: its read-only projection may be missing.")
 
 
 def refuse(script, name, reason):
     """Say on stderr which helper the call lacks and why; the exit code the call ends with.
 
     The reason (an exception text of a broken helper, which may span lines) is put on one line
-    here, where it leaves for stderr and the answers. A praetor_hook.py that does not load is the
-    one helper that leaves a dispatch receipt unconfirmed (receipt_unconfirmed, record_refusal)."""
-    line = f"{script}: hook helper {name}.py missing or unusable ({one_line(reason)})"
-    sys.stderr.write(f"Praetor: {line}; call refused. Rerun praetorctl adopt.\n")
-    sys.stderr.flush()
-    return answer(line + "; call refused", receipt_unconfirmed(name))
+    here, where it leaves for stderr and the answers, and both lines are at most DETAIL_LIMIT
+    characters with their fixed words whole (fit). A praetor_hook.py that is refused, whatever the
+    cause, is the one helper that leaves a dispatch receipt unconfirmed (record_refusal)."""
+    subject = f"{script}: hook helper {name}.py missing or unusable ("
+    say("Praetor: " + subject, reason, "); call refused. Rerun praetorctl adopt.")
+    return answer(fit(subject, reason, "); call refused"), name == RECEIPT_HELPER)
 
 
 def refusal(script, *siblings):

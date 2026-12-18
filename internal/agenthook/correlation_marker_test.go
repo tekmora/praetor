@@ -14,7 +14,6 @@ import (
 	"testing"
 
 	"github.com/cordanaLLM/praetor/internal/config"
-	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 const guardScript = ".config/agent/hooks/helper_guard.py"
@@ -153,23 +152,23 @@ func spellingProblems(source []byte, want map[string]string) []string {
 // (positive: the tracked guard spells them all as the engine does). A prefix, suffix, folder,
 // kind or bound that differs is a problem each, and a constant the guard lacks is one too
 // (negative); the cap of markers it leaves is the engine's row cap, and within the room the
-// engine reads for markers (boundary). A CRLF checkout of the guard reads the same as an LF one,
-// every changed constant caught; a guard with mixed line endings is no source to read.
+// engine reads for markers (boundary). Every one of these runs over the guard as an LF checkout
+// holds it and as a CRLF checkout holds it, on every host, the mutants built from the text read
+// once (pythonSource); a guard with mixed line endings is no source to read.
 func TestDoomedMarkerSpellingIsThePythonOne(t *testing.T) {
-	source, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(guardScript)))
-	if err != nil {
-		t.Fatal(err)
-	}
+	source := readPythonSource(t, filepath.Join("..", "..", filepath.FromSlash(guardScript)))
 	want := guardSpelling()
-	if problems := spellingProblems(source, want); len(problems) != 0 {
-		t.Fatalf("%s spells the doomed marker unlike the engine: %q", guardScript, problems)
-	}
 	if MaxCorrelationEntries > correlationMarkerLimit {
 		t.Errorf("the row cap %d, the most markers the guard leaves, passes the marker room %d", MaxCorrelationEntries, correlationMarkerLimit)
 	}
-	requireEveryChangeCaught(t, source, want)
-	requireCheckoutLineEndingsRead(t, source, want)
-	requireDuplicateDeclarationRejected(t, source, want)
+	eachEnding(t, func(t *testing.T, ending lineEnding) {
+		if problems := spellingProblems(ending.spell(source.lf), want); len(problems) != 0 {
+			t.Fatalf("%s spells the doomed marker unlike the engine: %q", guardScript, problems)
+		}
+		requireEveryChangeCaught(t, source, ending, want)
+		requireDuplicateDeclarationRejected(t, source, ending, want)
+	})
+	requireMixedEndingsRefused(t, source, want)
 	lookalike := []byte("DOOMED_SUFFIX_OLD = \".mark\"\n")
 	if problems := spellingProblems(lookalike, map[string]string{"DOOMED_SUFFIX": `".mark"`}); len(problems) != 1 {
 		t.Errorf("a name that only shares a prefix passed: %q", problems)
@@ -177,55 +176,39 @@ func TestDoomedMarkerSpellingIsThePythonOne(t *testing.T) {
 }
 
 // requireDuplicateDeclarationRejected declares each constant of want a second time at the end of
-// source (Python, which runs with the last assignment) and fails unless that is the one problem
-// spellingProblems reports for it, even when the second declaration spells the value as wanted.
-func requireDuplicateDeclarationRejected(t *testing.T, source []byte, want map[string]string) {
+// source (Python, which runs with the last assignment), in the line ending of the checkout, and
+// fails unless that is the one problem spellingProblems reports for it, even when the second
+// declaration spells the value as wanted.
+func requireDuplicateDeclarationRejected(t *testing.T, source pythonSource, ending lineEnding, want map[string]string) {
 	t.Helper()
 	for name, spelled := range want {
-		doubled := string(source) + "\n" + name + " = " + spelled + "\n"
-		problems := spellingProblems([]byte(doubled), map[string]string{name: spelled})
+		doubled := ending.spell(source.appended(name + " = " + spelled))
+		problems := spellingProblems(doubled, map[string]string{name: spelled})
 		if len(problems) != 1 || !strings.Contains(problems[0], "assigned 2 times") {
 			t.Errorf("%s declared twice was read: %q", name, problems)
 		}
 	}
 }
 
-// requireCheckoutLineEndingsRead holds source (Python) to the same reading in a CRLF checkout as
-// in an LF one: no problem, and every change caught (positive); a source that mixes both endings
-// is an error for every constant, never a silent repair (negative).
-func requireCheckoutLineEndingsRead(t *testing.T, source []byte, want map[string]string) {
+// requireMixedEndingsRefused holds a source that mixes both endings to an error for every
+// constant, never a silent repair (negative).
+func requireMixedEndingsRefused(t *testing.T, source pythonSource, want map[string]string) {
 	t.Helper()
-	lf, _, err := util.NormalizeLineEndingsStrict(string(source))
-	if err != nil {
-		t.Fatalf("%s: %v", guardScript, err)
-	}
-	crlf := []byte(util.RestoreLineEndings(lf, true))
-	if problems := spellingProblems(crlf, want); len(problems) != 0 {
-		t.Errorf("a CRLF checkout of %s reads unlike the LF one: %q", guardScript, problems)
-	}
-	requireEveryChangeCaught(t, crlf, want)
-	mixed := []byte(strings.Replace(string(crlf), "\r\n", "\n", 1))
+	mixed := []byte(strings.Replace(string(checkoutEndings[1].spell(source.lf)), "\r\n", "\n", 1))
 	if problems := spellingProblems(mixed, want); len(problems) != len(want) {
 		t.Errorf("a source of mixed line endings was read: %q", problems)
 	}
 }
 
-// requireEveryChangeCaught changes each constant of want in source (Python, either line ending of
-// a checkout) and fails unless the change is the one problem spellingProblems then reports, and
-// names that constant. The source is brought to LF once, before any mutant is built from it.
-func requireEveryChangeCaught(t *testing.T, source []byte, want map[string]string) {
+// requireEveryChangeCaught changes each constant of want in source (Python), spells the changed
+// text in the line ending of the checkout, and fails unless the change is the one problem
+// spellingProblems then reports, and names that constant.
+func requireEveryChangeCaught(t *testing.T, source pythonSource, ending lineEnding, want map[string]string) {
 	t.Helper()
-	text, _, err := util.NormalizeLineEndingsStrict(string(source))
-	if err != nil {
-		t.Fatalf("%s: %v", guardScript, err)
-	}
 	for name, spelled := range want {
 		line := "\n" + name + " = " + spelled + "\n"
-		mutant := strings.Replace(text, line, "\n"+name+" = "+spelled+"[:-1]\n", 1)
-		if mutant == text {
-			t.Fatalf("%s: no line %q to change", guardScript, line)
-		}
-		if problems := spellingProblems([]byte(mutant), want); len(problems) != 1 || !strings.HasPrefix(problems[0], name+" = ") {
+		mutant := source.mutant(t, line, "\n"+name+" = "+spelled+"[:-1]\n")
+		if problems := spellingProblems(ending.spell(mutant), want); len(problems) != 1 || !strings.HasPrefix(problems[0], name+" = ") {
 			t.Errorf("a changed %s is not caught: %q", name, problems)
 		}
 	}
@@ -235,11 +218,8 @@ func requireEveryChangeCaught(t *testing.T, source []byte, want map[string]strin
 // each Claude event whose refusal marks a row doomed.
 func launcherReleases(t *testing.T) map[Event]string {
 	t.Helper()
-	source, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(launcherScript)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	value, err := pythonAssignment(source, "RELEASES")
+	source := readPythonSource(t, filepath.Join("..", "..", filepath.FromSlash(launcherScript)))
+	value, err := source.assignment("RELEASES")
 	if err != nil {
 		t.Fatalf("%s: %v", launcherScript, err)
 	}
