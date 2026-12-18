@@ -104,7 +104,16 @@ beneath every linked checkout of the same repository. A dead, reused, or
 unreadable PID keeps the scratch worktree due with a named owner-PID reason,
 even outside the session record. Systems without `/proc` retain those worktrees.
 Session records are bounded and atomically replaced; raw session IDs are never
-stored. When the session environment variable is absent or no readable session
+stored. A tool event the hook guard refuses (a missing or unusable helper; see
+[Agent hooks](agent-hooks.md)) exits before `checkpoint.py` records the worktree the tool touched,
+so the record would miss it. The guard then leaves an empty marker,
+`<sha256(session_id)[:16]>.incomplete`, beside the record, written with the standard library alone
+(`test_helper_guard_marks_only_a_refused_tool_event_of_a_session`,
+`test_helper_guard_spells_the_marker_as_the_evaluator_reads_it`). While the marker stands, the
+stop reads no owned set from that session: it judges every recent linked worktree, as it does
+without a record, and names `worktree ownership unknown: judged by recent activity` on each
+finding. A stop that finds nothing due clears the marker; a due stop keeps it
+(`test_a_refused_tool_event_keeps_the_next_stop_conservative`). When the session environment variable is absent or no readable session
 record exists (such as during manual stop runs or for clients without a session
 id), the evaluator falls back to judging linked worktrees with Git admin-file
 activity in the last 24 hours, and reports `worktree ownership unknown: judged by

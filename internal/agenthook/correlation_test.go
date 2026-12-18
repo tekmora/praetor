@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -127,6 +128,102 @@ func TestCorrelationStoreEvictsOldestAtCapacity(t *testing.T) {
 		if _, err := os.Lstat(correlationPath(t, dir, "pending", kept)); err != nil {
 			t.Fatalf("%s was evicted instead of the oldest row: %v", kept, err)
 		}
+	}
+}
+
+// fillBoundRows reserves and binds count agents, aged so that index 0 is the oldest of them and
+// all are older than any reservation fillReservations writes.
+func fillBoundRows(t *testing.T, store correlationStore, count int) {
+	t.Helper()
+	resolution := config.Resolution{Register: config.TextRegisterInternal, Source: "surfaces.agent"}
+	for index := 0; index < count; index++ {
+		tool, agent := fmt.Sprintf("bound-tool-%03d", index), fmt.Sprintf("bound-%03d", index)
+		if err := store.reserve(t.Context(), "claude", "session", tool, resolution, ""); err != nil {
+			t.Fatalf("reserve %d: %v", index, err)
+		}
+		if _, err := store.promote(t.Context(), "claude", "session", tool, agent); err != nil {
+			t.Fatalf("promote %d: %v", index, err)
+		}
+		stamp := time.Now().Add(-time.Hour + time.Duration(index)*time.Second)
+		if err := os.Chtimes(correlationPath(t, store.dir, "active", agent), stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// fillReservations writes count reservations that never got a receipt or an abort, index 0 the
+// oldest, every one newer than every bound row of fillBoundRows. The rows are written past
+// reserve, which would evict: a store over the cap is what a crash between launches leaves.
+func fillReservations(t *testing.T, store correlationStore, count int) {
+	t.Helper()
+	resolution := config.Resolution{Register: config.TextRegisterInternal, Source: "surfaces.agent"}
+	for index := 0; index < count; index++ {
+		tool := fmt.Sprintf("aborted-tool-%03d", index)
+		name, err := correlationName("pending", "claude", "session", tool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.write(name, correlationEntry{Resolution: resolution, CreatedAt: time.Now().UTC().Unix()}); err != nil {
+			t.Fatalf("write reservation %d: %v", index, err)
+		}
+		stamp := time.Now().Add(-time.Minute + time.Duration(index)*time.Second)
+		if err := os.Chtimes(filepath.Join(store.dir, name), stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestCorrelationStoreEvictsReservationsBeforeBindings: at the cap a launch evicts rows that have
+// no launch receipt (a reservation whose receipt or abort never ran, because the launcher failed
+// between them) before any bound agent, oldest first inside each class, so one failed launch
+// never makes an unrelated live agent's return unowned. A bound row goes only when no
+// reservation is left, which an over-full store reaches last.
+func TestCorrelationStoreEvictsReservationsBeforeBindings(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		bound, reserved            int
+		goneBound, goneReservation []int
+	}{
+		{"an unaborted reservation, newest row of the store, goes first", MaxCorrelationEntries - 1, 1, nil, []int{0}},
+		{"the oldest reservation goes, not the newer one", MaxCorrelationEntries - 2, 2, nil, []int{0}},
+		{"without a reservation the oldest binding goes", MaxCorrelationEntries, 0, []int{0}, nil},
+		{"an over-full store loses reservations, then the oldest binding", MaxCorrelationEntries, 2, []int{0}, []int{0, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			store, err := newCorrelationStore(t.Context(), "", dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fillBoundRows(t, store, tc.bound)
+			fillReservations(t, store, tc.reserved)
+			resolution := config.Resolution{Register: config.TextRegisterInternal, Source: "surfaces.agent"}
+			if err := store.reserve(t.Context(), "claude", "session", "overflow", resolution, ""); err != nil {
+				t.Fatalf("reservation at capacity refused: %v", err)
+			}
+			requireStoreRows(t, dir, tc.bound+tc.reserved-len(tc.goneBound)-len(tc.goneReservation)+1)
+			for index := 0; index < tc.bound; index++ {
+				requireRow(t, correlationPath(t, dir, "active", fmt.Sprintf("bound-%03d", index)), !slices.Contains(tc.goneBound, index),
+					fmt.Sprintf("bound row %d", index))
+			}
+			for index := 0; index < tc.reserved; index++ {
+				requireRow(t, correlationPath(t, dir, "pending", fmt.Sprintf("aborted-tool-%03d", index)),
+					!slices.Contains(tc.goneReservation, index), fmt.Sprintf("reservation %d", index))
+			}
+			requireRow(t, correlationPath(t, dir, "pending", "overflow"), true, "the new reservation")
+		})
+	}
+}
+
+// requireRow fails unless the row at path exists exactly when want says so.
+func requireRow(t *testing.T, path string, want bool, label string) {
+	t.Helper()
+	_, err := os.Lstat(path)
+	if want && err != nil {
+		t.Fatalf("%s was evicted: %v", label, err)
+	}
+	if !want && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("%s survived eviction: %v", label, err)
 	}
 }
 

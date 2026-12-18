@@ -1,6 +1,7 @@
 package agenthook
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -38,8 +39,11 @@ const (
 	// correlationLockName is the lock file's name inside the store.
 	correlationLockName   = ".lock"
 	correlationPendingTTL = 5 * time.Minute
-	correlationActiveTTL  = 24 * time.Hour
-	correlationDirRel     = "praetor/agenthook-correlations"
+	// correlationPendingPrefix starts the name of a reservation: a dispatch row that has no
+	// launch receipt yet. Every other row is bound to an agent.
+	correlationPendingPrefix = "pending-"
+	correlationActiveTTL     = 24 * time.Hour
+	correlationDirRel        = "praetor/agenthook-correlations"
 	// correlationScanLimit bounds one sweep's directory read (HISS-02). Only live rows count
 	// against MaxCorrelationEntries, and eviction keeps them there; the rest of the bound is
 	// room for the lock, temporary files the sweep removes once stale, and entries Praetor
@@ -97,9 +101,11 @@ func newCorrelationStore(ctx context.Context, root, override string) (correlatio
 }
 
 // reserve stores the pending row of one gated dispatch. At MaxCorrelationEntries it evicts
-// the oldest rows instead of refusing: a leaked binding (an agent killed before SubagentStop)
-// must not shut off every later launch until its TTL runs out. An evicted agent's text is
-// then unowned, a stated skip, never a hold.
+// rows instead of refusing, reservations before bindings: a leaked binding (an agent killed
+// before SubagentStop) must not shut off every later launch until its TTL runs out, and a
+// reservation that never got its receipt or abort (the launcher failed between them) must not
+// cost an unrelated live agent its binding. An evicted agent's text is then unowned, a stated
+// skip, never a hold.
 func (s correlationStore) reserve(ctx context.Context, client, session, toolID string, resolution config.Resolution, launchDigest string) error {
 	return s.reserveEntry(ctx, client, session, toolID, correlationEntry{Resolution: resolution, LaunchDigest: launchDigest})
 }
@@ -500,15 +506,21 @@ func (s correlationStore) list() ([]os.FileInfo, error) {
 	return entries, nil
 }
 
-// evictOldest removes the least recently written rows until one more row fits under
-// MaxCorrelationEntries. Ties break by name, so the choice does not depend on the
-// directory order or the file system's timestamp resolution.
+// evictOldest removes rows until one more row fits under MaxCorrelationEntries: reservations
+// (rows without a launch receipt) first, then bound rows, the least recently written first
+// within each class. A bound row goes only when no reservation remains, so a reservation
+// that was never aborted cannot make an unrelated live agent's return unowned. Ties break by
+// name, so the choice does not depend on the directory order or the file system's timestamp
+// resolution.
 func (s correlationStore) evictOldest(live []correlationFile) error {
 	excess := len(live) - MaxCorrelationEntries + 1
 	if excess <= 0 {
 		return nil
 	}
 	slices.SortFunc(live, func(a, b correlationFile) int {
+		if order := cmp.Compare(a.evictionClass(), b.evictionClass()); order != 0 {
+			return order
+		}
 		if order := a.modified.Compare(b.modified); order != 0 {
 			return order
 		}
@@ -520,6 +532,14 @@ func (s correlationStore) evictOldest(live []correlationFile) error {
 		}
 	}
 	return nil
+}
+
+// evictionClass is 0 for a reservation and 1 for a bound row; lower classes go first.
+func (f correlationFile) evictionClass() int {
+	if strings.HasPrefix(f.name, correlationPendingPrefix) {
+		return 0
+	}
+	return 1
 }
 
 // correlationFileStateOf classifies entry. A temporary file older than the lock lease was
@@ -542,7 +562,7 @@ func correlationFileStateOf(entry os.FileInfo, now time.Time) correlationFileSta
 
 func correlationExpired(entry os.FileInfo, now time.Time) bool {
 	ttl := correlationActiveTTL
-	if strings.HasPrefix(entry.Name(), "pending-") {
+	if strings.HasPrefix(entry.Name(), correlationPendingPrefix) {
 		ttl = correlationPendingTTL
 	}
 	return entry.ModTime().Before(now.Add(-ttl))
