@@ -70,33 +70,43 @@ halts a repeated stop from the payload it was handed and records the refusal onc
 (`test_a_launcher_that_raises_still_halts_a_repeated_stop`,
 `test_a_refusal_is_recorded_once_whichever_answer_forms_it`). A helper's error text is put on one
 line, line breaks and other non-printable characters turned into spaces, where it leaves for stderr
-and the answers (`test_a_helper_error_with_a_line_break_stays_one_reason_line`). The guard's copies
+and the answers (`test_a_helper_error_with_a_line_break_stays_one_reason_line`). Every line a refusal
+writes (the stderr line of each guarded script and of the launcher, a notice that a marker or a launch
+could not be handled) and every `stopReason` and `systemMessage` of a halt is one printable line of at
+most 300 characters in all: the fixed words stay whole and the error text is cut to the room they
+leave (`test_every_line_of_a_refusal_is_one_line_of_at_most_300_characters`, which holds the bound
+exactly, no slack). A stderr that cannot take a line, closed as `2>&-` closes it or a broken pipe, takes
+none: the exit code and the answer on stdout stay the refusal's, in every script and in the launcher
+(`test_a_stderr_that_is_closed_never_changes_the_answer_of_a_refusal`). The guard's copies
 of the launcher's drain bounds and halt form are pinned equal to the launcher's
 (`test_helper_guard_drains_and_halts_as_the_launcher_does`).
 
 The receipt of a Claude `Agent` launch (`claude dispatch-receipt`) is where the engine compares the
-launch prompt with the read-only projection. `praetor_hook.py` knows when the receipt did not run
-for want of `launch.py`: when that file is missing or unusable the launcher refuses the receipt as
-before and adds one stderr line naming the launch as unchecked against its projected context, by the
+launch prompt with the read-only projection. When it cannot be run through the launcher, the guarded
+scripts and the launcher say one thing, in one wording: the launch is unconfirmed and its receipt run
+unknown, never that the receipt did not run. `praetor_hook.py` says it when `launch.py` is missing or
+unusable: the launcher refuses the receipt as before and adds one stderr line naming the launch by the
 agent's description (its `tool_use_id` without one) and the native `agentId` of the receipt, each
-printable and bounded to 80 output characters once quoted (the bound is on the escaped text, so a
+printable and bounded to 40 output characters once quoted (the bound is on the escaped text, so a
 backslash or a quote in it counts as two; an astral character is one), and telling the parent to
-stop that agent if its brief asked for read-only work (`test_a_receipt_the_launcher_cannot_run_names_the_unchecked_launch`).
-When `praetor_hook.py` is itself the file the checkpoint guard cannot load (missing, or one that
-does not import), the guard cannot tell whether the receipt ran: the receipt row starts that file
-directly, and the guard's own import can be rejected for a file that is intact (a module of the
-same name that another checkout's `sitecustomize` loaded first). So the guard names the same launch
-for every guarded script that sees the receipt, and says the receipt is unconfirmed, never that it
-did not run (`test_a_receipt_the_launcher_file_cannot_serve_is_named_unchecked_by_the_guard`,
-`test_a_receipt_the_guard_cannot_confirm_is_never_called_unrun`); the part of its line that names the
-launch and the advice that ends it are held equal to the launcher's
-(`test_helper_guard_says_the_unchecked_launch_the_launcher_says`, with a description that begins
-past the scan bound and one whose characters the quoting doubles, which both copies cut on the
-escaped text).
-The guard says nothing when the launcher loads and only lacks names the guard asks for (an older
-launcher, one cut short, an empty one: the guard cannot tell them apart, and an older one still
-serves the receipt), nor for a `launch.py` that only the guard refuses (no `taskkill`), which the
-launcher still serves (`test_the_guard_never_claims_an_unrun_receipt`).
+stop that agent if its brief asked for read-only work; with both names at their bound the line is
+299 characters, so no part of it is cut by the 300-character bound
+(`test_a_receipt_the_launcher_cannot_run_names_the_unchecked_launch`).
+When `praetor_hook.py` is itself the file the checkpoint guard refuses, in any state (missing, a
+syntax error, raising as it imports, empty, cut at a statement boundary so that it loads and lacks
+names, or older than the names the guard asks for), the guard cannot tell whether the receipt ran:
+the receipt row starts that file directly, the guard's own import can be rejected for a file that is
+intact (a module of the same name that another checkout's `sitecustomize` loaded first), and a
+launcher that lacks a name may still serve the receipt. So the guard says the same line, word for
+word, for every guarded script that sees the receipt
+(`test_a_receipt_the_launcher_file_cannot_serve_is_named_unconfirmed_by_the_guard`,
+`test_a_receipt_the_guard_cannot_confirm_is_never_called_unrun`,
+`test_a_launcher_that_loads_and_lacks_names_still_serves_the_receipt_it_is_asked`;
+`test_helper_guard_says_the_unchecked_launch_the_launcher_says` holds the whole line equal, with a
+description that begins past the scan bound and one whose characters the quoting doubles, which both
+copies cut on the escaped text). The guard says nothing for a `launch.py` that only the guard refuses
+(no `taskkill`), which the launcher still serves, nor for a helper the receipt row does not run
+through (`test_the_guard_never_claims_an_unrun_receipt`).
 
 The launcher that cannot run the release of a correlation row marks the row for the engine. The
 abort of a dispatch (`claude dispatch-abort`) and the return of an agent (`claude post-return`)
@@ -110,10 +120,15 @@ with its row in use (`test_a_first_return_of_an_agent_marks_no_row`). A payload 
 session or id gets no marker, and a stderr line says so: no row is guessed. A marker is left only
 for a row that exists, in any of its three states, and at most 128 stand at once (`DOOMED_LIMIT`,
 the engine's row cap): a row that is gone needs none, and a store of markers would only fill it
-(`test_a_marker_is_left_only_for_a_row_that_exists_and_never_past_the_cap`). The marker is left
-first and the count taken after, and a refusal that finds the cap passed takes its own marker back,
-so refusals that run at once cannot all pass a count made before any wrote
-(`test_refusals_that_run_at_once_never_leave_the_marker_cap_passed`). A row whose marker
+(`test_a_marker_is_left_only_for_a_row_that_exists_and_never_past_the_cap`). A row with no
+marker finds the cap reached before it writes and leaves none, so a full store is never written to
+and a refusal that says it did not mark never leaves a marker standing for a moment
+(`test_refusals_at_a_full_cap_report_a_marker_only_if_one_stands`); the marker is left and the count
+taken again after, and a refusal that finds the cap passed takes its own marker back, so refusals that
+run at once cannot all pass a count made before any wrote
+(`test_refusals_that_run_at_once_never_leave_the_marker_cap_passed`). What the call returns is whether
+the marker stands once it is done, read again after the count, so a marker another refusal took back is
+never reported standing (`test_a_marker_that_another_refusal_takes_back_is_never_reported_standing`). A row whose marker
 stands already is marked and its marker refreshed (touched), whatever the count: the cap rules the
 creation of a marker and a marker that stands takes no new slot
 (`test_the_marker_of_a_row_counts_for_it_never_against_it`). With no store there is
@@ -123,7 +138,10 @@ no row to mark, and an installed plugin copy, which sits beside no guard, says i
 said on a best-effort basis: a notice or marker that raises (a `.git` pointer file naming a path
 with a NUL) is one stderr line of at most 300 characters, printable, with the line breaks of the
 error text turned into spaces, and the answer the client reads is given all the same, never exit 1
-(`test_a_refusal_notice_that_fails_never_changes_the_answer`). The engine evicts doomed rows first
+(`test_a_refusal_notice_that_fails_never_changes_the_answer`). The adapter's own marker writer
+also catches the `RuntimeError` that `Path.resolve` raises on a symlink loop before Python 3.13
+(`OSError` after it), so a `.git` pointer that loops cannot turn a refusal into exit 1
+(`test_a_symlink_loop_in_the_git_pointer_never_changes_the_exit_of_a_missing_guard`). The engine evicts doomed rows first
 and removes a marker with its row (see below). The marker's prefix, suffix, store folder, row kinds
 and bounds are literals in `helper_guard.py`, and `TestDoomedMarkerSpellingIsThePythonOne` holds
 each equal to the engine's, so a spelling the engine would not read fails a test instead of

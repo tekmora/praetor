@@ -130,15 +130,27 @@ rejected the observation keep it. The stop reads the marker's modification time 
 touches the marker on every refusal, and the stop claims it by an atomic rename before it clears
 it, so a refusal that arrived while the stop was judging keeps the marker
 (`test_the_marker_is_dropped_only_by_a_stop_that_returns_not_due`,
-`test_a_refused_tool_event_keeps_the_next_stop_conservative`). The claim is named for that one
-call (the marker's name, `.clear`, the process and a nonce) and held until the call has unlinked
-it, so two stops of one session that overlap never share a claim, and a stop that has checked its
-claim cannot unlink the newer marker another stop claimed
-(`test_overlapping_stops_never_lose_a_newer_refusal`). Readers treat the marker and any claim
-alike, as unresolved ownership: a stop interrupted after the rename, or one that could not put a
-touched marker back, leaves a claim, the stop that follows judges every recent worktree, and it
-puts the marker back before it reads the record, so a clean stop with no newer refusal clears it
-as usual (`test_a_claimed_marker_stays_visible_until_a_stop_settles_it`). When the session environment variable is absent or no readable session
+`test_a_refused_tool_event_keeps_the_next_stop_conservative`). The stop holds a lock for the whole
+claim: it creates the lock file exclusively before the rename and removes it once the claim is
+unlinked or the marker is back, so a stop that finds the lock held leaves the marker for the next
+and two stops of one session never claim at once (`test_overlapping_stops_never_lose_a_newer_refusal`).
+The claim is named for that one call (the marker's name, `.clear`, the process and a nonce). The lock,
+the claims and a generation counter stand in a `claims` folder below the sessions folder, so the
+session records never count against the 65536 entries read to find a claim, and a folder that
+cannot be read whole is named as the cause on the finding
+(`test_session_records_never_count_against_the_claim_scan`,
+`test_the_reason_of_a_stop_names_why_the_claims_could_not_be_read`). Readers treat the marker, any
+claim and the lock alike, as unresolved ownership, and read the generation around those three reads:
+the stop makes it odd before it renames the marker and even again, one step further, after the marker is
+back, so a reader whose reads overlapped any part of a claim sees it differ or odd and trusts nothing
+(`test_a_reader_never_trusts_a_record_while_a_stop_has_the_marker_away`,
+`test_a_reader_racing_stops_that_claim_and_restore_never_trusts_the_record`). A stop interrupted
+after the rename, or one that could not put a touched marker back, leaves a claim, a lock or an odd
+generation: the stop that follows judges every recent worktree, and it puts the marker back before it
+reads the record, removing a lock whose owner process is gone (where a process can be asked) or that is
+older than the longest stop, 90 seconds, so a clean stop with no newer refusal clears it as usual
+(`test_a_claimed_marker_stays_visible_until_a_stop_settles_it`,
+`test_a_lock_of_a_stop_that_is_gone_is_recovered_by_the_next_stop`). When the session environment variable is absent or no readable session
 record exists (such as during manual stop runs or for clients without a session
 id), the evaluator falls back to judging linked worktrees with Git admin-file
 activity in the last 24 hours, and reports `worktree ownership unknown: judged by

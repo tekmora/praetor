@@ -31,12 +31,14 @@ run or popen, or cannot start a process and report its exit) is a broken install
 the call is refused in the form its event reads (refusal), with the reason on stderr. The refusal
 says what it left undone, because only this launcher knows: the dispatch receipt of a Claude Agent
 launch is the engine's comparison of the launch prompt with the read-only projection, so a
-refused receipt names the launch as unchecked (unchecked_launch); the abort of a dispatch and the
+refused receipt names the launch as unconfirmed (unchecked_launch); the abort of a dispatch and the
 return of an agent are what free their correlation row, so a refused abort, and a refused return
 that is the agent's second (the first keeps the agent running, its row held), ask helper_guard.py,
 beside this file in a checkout, to mark the row doomed (leave_doomed_marker) and the engine evicts
 it before any live agent's binding. What a refusal leaves undone is said on a best-effort basis: a
-notice or a marker that fails is one stderr line, never a change of the answer (note_undone).
+notice or a marker that fails is one stderr line, never a change of the answer (note_undone). Every
+line a refusal writes is one printable line of at most DETAIL_LIMIT characters (fit), and a stderr
+that cannot take it takes none (say): the exit code and the answer on stdout stay the refusal's.
 
 The AGY plugin carries a byte-identical copy of this file at
 .agents/plugins/praetor/praetor_hook.py: AGY runs a plugin's hooks from the plugin directory,
@@ -91,12 +93,16 @@ RELEASES = {("claude", "dispatch-abort"): "tool_use_id", ("claude", "post-return
 # The return of an agent frees its row only as the agent's last: a refused first return (exit 2)
 # keeps the agent running and its row in use, so it is the repeated return that is doomed.
 RETURN = ("claude", "post-return")
-# The most a notice of an error in note_undone says on stderr.
-NOTE_DETAIL = 300
-# The launched agent's name in the unchecked-launch line is cut to this many output characters once
-# quoted (a backslash or a quote in it is escaped, and counts as two), from at most LABEL_SCAN
-# characters of the payload's text.
-LABEL_LIMIT = 80
+# One line the launcher writes on a refusal is at most DETAIL_LIMIT characters in all, the fixed
+# words included, read from at most DETAIL_SCAN characters of the text that varies (fit); the
+# guard (helper_guard.py) spells the same two.
+DETAIL_LIMIT = 300
+DETAIL_SCAN = 1024
+# The launched agent's name, and its agentId, in the unchecked-launch line are each cut to this many
+# output characters once quoted (a backslash or a quote in it is escaped, and counts as two), from
+# at most LABEL_SCAN characters of the payload's text: the line with both at their longest is under
+# DETAIL_LIMIT, so no advice of it is ever cut off.
+LABEL_LIMIT = 40
 LABEL_SCAN = 1024
 
 
@@ -170,8 +176,10 @@ def refusal(pair, payload, reason=REFUSED):
     (agyEncodeStop), a prompt that injects the message (agyEncode). The native clients read
     exit 2 and the reason on stderr; a repeated stop is halted once by continue:false
     (haltStop), and a repeated return is not blocked again. reason is the one line the
-    answers carry; helper_guard.py gives its own."""
+    answers carry; helper_guard.py gives its own. A reason longer than DETAIL_LIMIT is cut to it
+    (fit), so no stopReason, systemMessage or reason an answer carries is longer."""
     client, event = pair
+    reason = fit(reason)
     if client == "agy":
         if event == "stop":
             body = {} if continued(pair, payload) else {"decision": "continue", "reason": reason}
@@ -197,6 +205,28 @@ def one_line(text):
     """text on one printable line: every line break and other non-printable character is a space,
     and runs of spaces are one, so a message that holds a line break cannot split a line."""
     return " ".join("".join(ch if ch.isprintable() else " " for ch in str(text)).split())
+
+
+def fit(head, detail="", tail=""):
+    """head, detail and tail as one printable line of at most DETAIL_LIMIT characters.
+
+    head and tail are the fixed words and stay whole; detail (an error text, which may span lines
+    and any length) is put on one line, read from at most DETAIL_SCAN characters, and cut to the
+    room the fixed words leave. Every line the launcher writes on a refusal is made here."""
+    room = max(0, DETAIL_LIMIT - len(head) - len(tail))
+    return (head + one_line(str(detail)[:DETAIL_SCAN])[:room] + tail)[:DETAIL_LIMIT]
+
+
+def say(head, detail="", tail=""):
+    """Write fit(head, detail, tail) to stderr as one line.
+
+    A stderr that cannot take it (closed, so that sys.stderr is None, or a broken pipe) takes no
+    line, and nothing is raised: the answer a refusal owes, and its exit code, never depend on it."""
+    try:
+        sys.stderr.write(fit(head, detail, tail) + "\n")
+        sys.stderr.flush()
+    except (OSError, ValueError, AttributeError):
+        pass
 
 
 def printable(value):
@@ -246,9 +276,11 @@ def unchecked_launch(pair, payload):
     rewritten read-only prompt; with it unrun the launch is unchecked, and only the parent can
     stop an agent whose brief asked for read-only work without its projected context. The line
     names the agent by its description (its tool_use_id without one) and by the native agentId of
-    the launch receipt when the payload holds it. "" for any other row, tool or event.
+    the launch receipt when the payload holds it, and says the launch is unconfirmed and the
+    receipt run unknown: the one wording of the launcher and of the guard, which cannot know. "" for
+    any other row, tool or event.
 
-    When this file is itself the one a hook script cannot load, helper_guard.py says the same line
+    When this file is itself the one a hook script refuses, helper_guard.py says the same line
     (its unchecked_launch repeats this one with the standard library alone); test_checkpoint.py
     (test_helper_guard_says_the_unchecked_launch_the_launcher_says) holds the two equal."""
     document = payload_object(payload)
@@ -259,9 +291,9 @@ def unchecked_launch(pair, payload):
     response = document.get("tool_response")
     native = printable(response.get("agentId")) if isinstance(response, dict) else ""
     named = f" (agentId {quoted_label(native)})" if native else ""
-    return (f"praetor hook: launch of agent {launch_label(document)}{named} unchecked against "
-            "projected context; dispatch receipt not run. If its brief asked read-only work, "
-            "stop that agent: its read-only projection may be missing.")
+    return (f"praetor hook: launch of agent {launch_label(document)}{named} unconfirmed, receipt "
+            "run unknown: it may be unchecked against projected context. If its brief asked "
+            "read-only work, stop that agent: its read-only projection may be missing.")
 
 
 def load_guard():
@@ -296,8 +328,7 @@ def leave_doomed_marker(pair, payload):
         return
     guard = load_guard()
     if guard is None:
-        sys.stderr.write("praetor hook: correlation row not marked doomed: helper_guard.py "
-                         "missing or unusable\n")
+        say("praetor hook: correlation row not marked doomed: helper_guard.py missing or unusable")
         return
     document = payload_object(payload)
     guard.mark_doomed(pair[0], document.get("session_id"), document.get(key), key)
@@ -308,23 +339,20 @@ def note_undone(pair, payload):
     (unchecked_launch), the doomed row of a release (leave_doomed_marker).
 
     Best effort: whatever raises here (a .git pointer with a NUL in it, a store that cannot be
-    read, a marker callback that exits) is one stderr line of at most NOTE_DETAIL characters, with
-    no line break or control character of the error in it, because the answer the client reads
-    must still be given: an exception that escaped would end the call with exit 1, which a client
-    reads as "go on". That line is best effort as well: a stderr that cannot take it takes none."""
+    read, a marker callback that exits) is one stderr line of at most DETAIL_LIMIT characters in
+    all, with no line break or control character of the error in it, because the answer the client
+    reads must still be given: an exception that escaped would end the call with exit 1, which a
+    client reads as "go on". Every line is best effort as well (say): a stderr that cannot take it
+    takes none."""
     try:
         line = unchecked_launch(pair, payload)
         if line:
-            sys.stderr.write(line + "\n")
+            say(line)
         leave_doomed_marker(pair, payload)
     # SystemExit is no Exception: a guard whose mark_doomed exits would end the hook with its own
     # exit code, and 1 is the one a client reads as "go on".
     except (Exception, SystemExit) as error:  # noqa: BLE001  the answer is owed whatever it costs
-        detail = one_line(f"{type(error).__name__}: {error}"[:NOTE_DETAIL])
-        try:
-            sys.stderr.write(f"praetor hook: refusal notice incomplete: {detail}\n")
-        except (OSError, ValueError):  # noqa: BLE001  a stderr that failed the notice fails this
-            return
+        say("praetor hook: refusal notice incomplete: ", f"{type(error).__name__}: {error}")
 
 
 def refuse_missing_launch(argv):
@@ -333,7 +361,7 @@ def refuse_missing_launch(argv):
 
     The reason line is followed by what the refusal left undone (note_undone), and the answer is
     given whatever that costs."""
-    sys.stderr.write(REFUSED + "\n")
+    say(REFUSED)
     if not well_formed(argv):
         return 2
     payload = drain(read_stdin)
