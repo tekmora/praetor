@@ -68,11 +68,16 @@ repositories only: the stop row skips a repository without `.standards.yaml`, so
 session in an ungoverned repository gets no stop-time channel message (the question-tool refusal
 above still applies there, because it runs before the governed-root skip). The check reads the
 final message the client hands its stop hook, so it reaches Claude Code, Codex and Gemini CLI
-only: the Antigravity stop payload carries no message text, so its stop row is a stated skip
-(`agy stop payload carries no final message, prose questions not judged`) in every checkout, and
-a client without a stop row gets no stop-time check at all. A closing prose question from one of
-the three, in a governed checkout other than the controller's, is denied once with the same
-channel and not the question tool, which that checkout refuses:
+only. The Antigravity stop payload carries no message text, so in a governed checkout its
+prose-question check is a stated skip (`agy stop payload carries no final message, prose
+questions not judged`); the same stop row still denies on unresolved review threads of the
+session's own pull requests (`internal/agenthook/stop_reviews.go`), and in an ungoverned
+checkout it skips the whole row (`workspace not governed`). The check also runs only where the
+client's stop row is registered, and adoption registers pre-tool rows only
+(`internal/adopt/agent_hooks.go`), so a client without a registered stop row gets no stop-time
+check at all. A closing prose question from one of the three, in a governed checkout other than
+the controller's, is denied once with the same channel and not the question tool, which that
+checkout refuses:
 
 ```text
 [BLOCKED BY HISS] checkout differs from PRAETOR_CONTROLLER_CHECKOUT: final message asks operator in prose; send questions as ASK or DECISION lines to controller, or restate without question mark
@@ -123,24 +128,34 @@ and merge function there, and the projection, the report and `controller-env ver
   `--out` must be a new directory that is not the client's settings file, does not hold it and
   does not lie inside it, judged by the one overlap check of every client publication
   (`separatedClientPublicationPaths`): on locations resolved through symlinks, then by file
-  identity (`util.OverlapsOnDisk`), so a bind mount of the settings folder counts, and an absent
-  settings file named in another letter case counts as the settings file. An overlap is refused
+  identity (`util.OverlapsOnDisk`), so a bind mount of the settings folder counts, an absent
+  settings file named in another letter case counts as the settings file, and so does one named
+  through another Windows volume name (a drive made by `subst`, a mapped network drive), because
+  a different volume name is no proof of separation. An overlap is refused
   before anything is created, so no folder appears at the settings path.
   The read contract of `clients apply` holds: a settings file that is a symlink or not UTF-8
   text is never read into a plan or replaced. The same holds for the folder that holds it
   (`~/.claude` as a symlink). The exit code depends on the cause. A symlink is a stated
   refusal: `clients controller-env` reports the client as `failed` with a non-zero exit, while
-  a workstation install or refresh lists it as `refused`, with the manual step (set the
-  variable in the `env` member of the file the symlink points to, or replace the symlink with
-  a regular file) in the row's `detail`, and keeps the exit code of the install: a host that
-  keeps its settings behind a symlink is a stated decision, not a failing schedule. A file
+  a workstation install or refresh lists it as `refused`, with the manual step of its case in
+  the row's `detail` (`symlinkedSettings` tests the settings file and the folder that holds
+  it, no component above them), and keeps the exit code of the install: a host that keeps its
+  settings behind a symlink is a stated decision, not a failing schedule. For a symlinked
+  settings file, set the variable in the `env` member of the file the symlink points to, or
+  replace the symlink with a regular file holding that content. For a symlinked folder (`~/.claude`),
+  set it in `settings.json` inside the folder the symlink points to, or replace the symlink with a
+  regular folder holding `settings.json`; a regular file in the place of the folder would leave no
+  `settings.json` behind. A file
   that is not UTF-8 text is a failed read on every path: the row is `failed` with the read
   error in `detail` (`observe settings: source must be UTF-8 text without NUL bytes`), the
   report still prints, and `clients controller-env`, a workstation install and a refresh all
   exit non-zero, because a damaged file is not a decision.
-- Known gap: the hook runs only where the question-tool row is registered, which adoption does
-  per repository ([agent hooks](agent-hooks.md#worker-session-question-refusal)); a checkout that
-  has not adopted it keeps the tool.
+- Known gap: the hook runs only where its rows are registered. Adoption registers the
+  question-tool row per repository ([agent hooks](agent-hooks.md#worker-session-question-refusal)), so
+  a checkout that has not adopted it keeps the tool. Because adoption registers pre-tool rows only,
+  the stop row, and with it the stop-time prose-question check, runs only where the stop row is
+  registered some other way, as the hook files of this repository do for Claude Code, Codex and
+  Gemini CLI.
 - Tests: `TestControllerCheckout_Negative_OtherRootRefused`, `TestControllerCheckout_Positive_ControllerRootAllowed`,
   `TestControllerCheckout_Boundary_UnsetChangesNothing`, `TestControllerCheckout_Boundary_FleetMarkerNamesMissingVariable`,
   `TestControllerCheckout_Negative_UnresolvableRefusalNamesNoPath`, `TestDeclarationNotice`,

@@ -28,16 +28,20 @@ import (
 // name and the file system cannot be asked before the name exists, and where it does not,
 // refusing such a pair is the safe error. The existing part is never compared by spelling.
 //
-// A relative path, or two paths on different volumes, cannot be related and are disjoint,
-// as contextopt.Overlaps reads them. Callers resolve symlinks first and test the spellings
-// with contextopt.Overlaps; this is the pass that needs the file system. Every stat is bound
-// by ctx and every climb by maxPathAncestorWalk (HISS-02); a failed stat is an error, never
-// a disjoint pair.
+// A relative path cannot be related and is disjoint, as contextopt.Overlaps reads it. A
+// different volume name is no proof of separation: a drive made by SUBST or a mapped network
+// drive, and the extended-length spelling \\?\C: of the volume C:, name a folder under another
+// volume name, so the identity of the existing directories decides across volumes as it does
+// within one. A volume that does not exist has no existing ancestor and is an error, never a
+// disjoint pair. Callers resolve symlinks first and test the spellings with
+// contextopt.Overlaps; this is the pass that needs the file system. Every stat is bound by ctx
+// and every climb by maxPathAncestorWalk (HISS-02); a failed stat is an error, never a
+// disjoint pair.
 func OverlapsOnDisk(ctx context.Context, first, second string, same SameFileFunc) (bool, error) {
 	if same == nil {
 		return false, errors.New("overlap check requires a file identity function")
 	}
-	if !filepath.IsAbs(first) || !filepath.IsAbs(second) || !strings.EqualFold(filepath.VolumeName(first), filepath.VolumeName(second)) {
+	if !filepath.IsAbs(first) || !filepath.IsAbs(second) {
 		return false, nil
 	}
 	left, err := splitBounded(ctx, first)

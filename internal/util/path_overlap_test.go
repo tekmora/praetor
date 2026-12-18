@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -91,6 +92,62 @@ func TestOverlapsOnDisk_Negative_NearbyLocationsAreDisjoint(t *testing.T) {
 		if got, err := OverlapsOnDisk(t.Context(), settings, other, same); err != nil || got {
 			t.Errorf("%s: OverlapsOnDisk = %v, %v; want false", name, got, err)
 		}
+	}
+}
+
+// extendedLengthSpelling is the Windows spelling of a folder under another volume name:
+// \\?\C:\x names the folder C:\x, and filepath.VolumeName reads `\\?\C:` and `C:` as two
+// volumes. A SUBST drive or a mapped network drive is the same case, but needs a host that can
+// make one; this spelling needs only the folder.
+func extendedLengthSpelling(path string) string {
+	return `\\?\` + path
+}
+
+// volumeAware wraps same and counts the questions it was asked about two paths whose volume
+// names differ: the proof that the file system's identity, and not the volume name, decided.
+func volumeAware(same SameFileFunc, crossVolume *int) SameFileFunc {
+	return func(ctx context.Context, first, second string) (bool, error) {
+		if !strings.EqualFold(filepath.VolumeName(first), filepath.VolumeName(second)) {
+			*crossVolume++
+		}
+		return same(ctx, first, second)
+	}
+}
+
+// Positive (Windows): a different volume name is no proof of separation. The absent settings
+// file, its folder and the paths below it, named through the extended-length spelling of the
+// same volume, overlap the settings file in either argument order, and the file system's
+// identity was asked across the two volume names. A new folder beside the settings file stays
+// disjoint through the same spelling, so the volume name does not turn into an answer of its
+// own. Other hosts have no volume names, so the case is skipped with that reason.
+func TestOverlapsOnDisk_Positive_AnotherVolumeNameIsNoProofOfSeparation(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skipf("volume names exist on Windows only (host %s): the extended-length spelling of a folder is its hermetic second volume name", runtime.GOOS)
+	}
+	root, settings := overlapTree(t)
+	claude := filepath.Join(root, "home", ".claude")
+	if filepath.VolumeName(extendedLengthSpelling(settings)) == filepath.VolumeName(settings) {
+		t.Fatalf("%q and its extended-length spelling share a volume name; the case needs two", settings)
+	}
+	crossVolume := 0
+	same := volumeAware(SameFile, &crossVolume)
+	for name, tc := range map[string]struct {
+		other string
+		want  bool
+	}{
+		"the absent settings file":         {extendedLengthSpelling(settings), true},
+		"a path below the settings file":   {extendedLengthSpelling(filepath.Join(settings, "plan")), true},
+		"the settings folder":              {extendedLengthSpelling(claude), true},
+		"a new folder beside the settings": {extendedLengthSpelling(filepath.Join(claude, "plan")), false},
+	} {
+		for _, pair := range [...][2]string{{settings, tc.other}, {tc.other, settings}} {
+			if got, err := OverlapsOnDisk(t.Context(), pair[0], pair[1], same); err != nil || got != tc.want {
+				t.Errorf("%s: OverlapsOnDisk(%q, %q) = %v, %v; want %v", name, pair[0], pair[1], got, err, tc.want)
+			}
+		}
+	}
+	if crossVolume == 0 {
+		t.Error("the file identity was never asked across the two volume names")
 	}
 }
 

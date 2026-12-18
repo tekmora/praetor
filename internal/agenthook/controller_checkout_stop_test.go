@@ -4,8 +4,13 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/cordanaLLM/praetor/internal/forge"
 )
 
 const proseQuestion = "Done.\n\nShould I push?"
@@ -193,18 +198,24 @@ func stopEventParagraph(t *testing.T, guide string) string {
 // below until it is named here and in the guides.
 var stopClientsWithoutMessage = map[string]string{"agy": "Antigravity"}
 
-// TestControllerCheckout_Boundary_GuidesNameStopClientsWithoutAFinalMessage keeps both guides from
-// promising the stop-time channel message to every client: each client whose stop row exists but
-// whose payload carries no final message is named in the stop-event paragraph of each guide with
-// the engine's own skip reason.
-func TestControllerCheckout_Boundary_GuidesNameStopClientsWithoutAFinalMessage(t *testing.T) {
-	for _, guide := range [...]string{"controller-checkout.md", "agent-hooks.md"} {
-		paragraph := stopEventParagraph(t, guide)
-		for _, row := range stopRowsWithoutMessage() {
-			assertParagraphNamesStopSkip(t, guide, paragraph, row)
-		}
-	}
-}
+// questionClientNames names the display name both guides use for each client of questionTools,
+// the clients whose stop payload carries a final message. Adding a client to questionTools
+// fails the guide test below until it is named here and in the guides; so does removing one.
+var questionClientNames = map[string]string{"claude": "Claude Code", "codex": "Codex", "gemini": "Gemini CLI"}
+
+// reviewThreadPhrase is what both guides call the review state a stop row still denies on when
+// its prose-question check is a skip. stopRowFactsFor checks the engine's own deny reason holds it.
+const reviewThreadPhrase = "unresolved review thread"
+
+// adoptionLimit is the sentence both guides carry about where the stop row is registered: the
+// adopt step registers pre-tool rows only, so a repository that adopted Praetor has no stop row
+// (TestPreToolHooks_Boundary_AdoptionRegistersNoStopRow, internal/adopt).
+const adoptionLimit = "adoption registers pre-tool rows only"
+
+// stopRowFacts are what both guides say of a stop row whose client has no final message, each
+// read from the engine: the display name, the stated skip of the prose-question check, and the
+// stated skip of the whole row in an ungoverned repository.
+type stopRowFacts struct{ name, questionSkip, ungovernedSkip string }
 
 // stopRowsWithoutMessage returns the registered stop rows of the clients that have no
 // structured question tool, so no final message to judge.
@@ -218,37 +229,299 @@ func stopRowsWithoutMessage() []Registration {
 	return rows
 }
 
-// assertParagraphNamesStopSkip fails unless paragraph of guide names the client of row by its
-// display name and quotes the skip reason the engine returns for that row.
-func assertParagraphNamesStopSkip(t *testing.T, guide, paragraph string, row Registration) {
+// stopRowFactsFor reads the facts of row from the engine and fails when the engine states none
+// or its review-thread deny no longer holds the phrase the guides use.
+func stopRowFactsFor(t *testing.T, row Registration) stopRowFacts {
 	t.Helper()
 	name, ok := stopClientsWithoutMessage[row.Client]
 	if !ok {
 		t.Fatalf("%s has a stop row and no final message: name it in stopClientsWithoutMessage and the guides", row.Client)
 	}
-	reason := evaluateStopQuestionForRole(row, Canonical{Return: proseQuestion}, sessionRole{outside: true}).Reason
-	if reason == "" {
-		t.Fatalf("%s: the stop row of %s states no skip reason", guide, row.Client)
+	facts := stopRowFacts{name: name}
+	facts.questionSkip = evaluateStopQuestionForRole(row, Canonical{Return: proseQuestion}, sessionRole{outside: true}).Reason
+	_, ungoverned, ok := resolveGovernedRoot(t.Context(), row, Canonical{Event: row.Event}, Invocation{Getenv: noEnvironment, WorkDir: repository(t, false)})
+	facts.ungovernedSkip = ungoverned.Reason
+	if facts.questionSkip == "" || ok || ungoverned.Outcome != Skip || facts.ungovernedSkip == "" {
+		t.Fatalf("%s: the stop row states no skip: question %q, ungoverned %+v (continue %v)", row.Client, facts.questionSkip, ungoverned, ok)
 	}
-	for _, want := range [...]string{name, "`" + reason + "`"} {
+	if reason := reviewDenyReason(); !strings.Contains(reason, reviewThreadPhrase) {
+		t.Fatalf("the review-thread deny %q no longer holds %q: change the phrase in the guides and reviewThreadPhrase", reason, reviewThreadPhrase)
+	}
+	return facts
+}
+
+// reviewDenyReason is the engine's own deny text for one unresolved review thread.
+func reviewDenyReason() string {
+	snapshot := forge.ReviewSnapshot{Number: 7, State: "OPEN", Threads: []forge.ReviewThread{
+		{ID: "standing", Path: "main.go", Line: 9, Author: "review-bot", CreatedAt: time.Now()},
+	}}
+	return stopReviewVerdict("example/widget", snapshot, time.Now()).Reason
+}
+
+// stopSkipProblems lists what the stop-event paragraph of a guide gets wrong about a client with
+// no final message: the facts it must state, in the engine's own words, and the claim that the
+// skip holds in every checkout, which an ungoverned checkout (the whole row skips) contradicts.
+func stopSkipProblems(paragraph string, facts stopRowFacts) []string {
+	var problems []string
+	for _, want := range [...]string{facts.name, "`" + facts.questionSkip + "`", "`" + facts.ungovernedSkip + "`", reviewThreadPhrase, adoptionLimit} {
 		if !strings.Contains(paragraph, want) {
-			t.Errorf("%s: the stop-event paragraph does not say %q (reason %q): %s", guide, want, reason, paragraph)
+			problems = append(problems, "does not say "+strconv.Quote(want))
+		}
+	}
+	if strings.Contains(paragraph, "in every checkout") {
+		problems = append(problems, `says the skip holds "in every checkout"; an ungoverned checkout skips the whole row`)
+	}
+	return problems
+}
+
+// stopQuestionClientProblems lists what the stop-event paragraph of a guide gets wrong about the
+// clients the prose-question check reaches, judged against tools (questionTools) and the
+// display name of each: a client of tools that has no display name or is not named, and a
+// display name of a client that tools no longer holds.
+func stopQuestionClientProblems(paragraph string, tools, names map[string]string) []string {
+	var problems []string
+	for client := range tools {
+		name, ok := names[client]
+		switch {
+		case !ok:
+			problems = append(problems, client+" has a question tool and no display name in questionClientNames")
+		case !strings.Contains(paragraph, name):
+			problems = append(problems, "does not name "+strconv.Quote(name)+" ("+client+")")
+		}
+	}
+	for client := range names {
+		if _, ok := tools[client]; !ok {
+			problems = append(problems, client+" has a display name in questionClientNames and no question tool")
+		}
+	}
+	sort.Strings(problems)
+	return problems
+}
+
+// TestControllerCheckout_Boundary_GuidesNameTheStopQuestionClients keeps both guides from
+// listing the clients the stop-time channel message reaches by hand: each client of
+// questionTools is named in the stop-event paragraph of each guide, and the display names
+// cover exactly the clients of questionTools.
+func TestControllerCheckout_Boundary_GuidesNameTheStopQuestionClients(t *testing.T) {
+	for _, guide := range [...]string{"controller-checkout.md", "agent-hooks.md"} {
+		for _, problem := range stopQuestionClientProblems(stopEventParagraph(t, guide), questionTools, questionClientNames) {
+			t.Errorf("%s: the stop-event paragraph %s", guide, problem)
 		}
 	}
 }
 
-// TestControllerCheckout_Boundary_AgyStopOutsideIsAStatedSkip verifies the engine side of that
-// guide sentence: in a governed checkout other than the controller's, an agy stop is a stated
-// skip and exits zero, even when the payload carries a field shaped like a final message.
-func TestControllerCheckout_Boundary_AgyStopOutsideIsAStatedSkip(t *testing.T) {
-	root, other, base := stopQuestionHost(t)
-	outside := overlayEnv(base, map[string]string{ControllerCheckoutEnv: other})
+// TestControllerCheckout_Negative_StopClientCheckCatchesAFourthClient plants a fourth client in
+// the question-tool table, and a stale display name: the guide check names each, against the
+// real stop-event paragraphs that pass without them.
+func TestControllerCheckout_Negative_StopClientCheckCatchesAFourthClient(t *testing.T) {
+	planted := map[string]string{"opencode": "ask_user_question"}
+	for client, tool := range questionTools {
+		planted[client] = tool
+	}
+	for _, guide := range [...]string{"controller-checkout.md", "agent-hooks.md"} {
+		paragraph := stopEventParagraph(t, guide)
+		problems := stopQuestionClientProblems(paragraph, planted, questionClientNames)
+		if len(problems) != 1 || !strings.Contains(problems[0], "opencode") {
+			t.Errorf("%s: a fourth question-tool client gave %q, want one problem naming it", guide, problems)
+		}
+		withName := map[string]string{"opencode": "OpenCode"}
+		for client, name := range questionClientNames {
+			withName[client] = name
+		}
+		if problems := stopQuestionClientProblems(paragraph, planted, withName); len(problems) != 1 || !strings.Contains(problems[0], `"OpenCode"`) {
+			t.Errorf("%s: a fourth client with a display name the guide lacks gave %q, want one problem naming it", guide, problems)
+		}
+		if problems := stopQuestionClientProblems(paragraph, questionTools, withName); len(problems) != 1 || !strings.Contains(problems[0], "no question tool") {
+			t.Errorf("%s: a stale display name gave %q, want one problem naming it", guide, problems)
+		}
+	}
+}
+
+// TestControllerCheckout_Boundary_GuidesNameStopClientsWithoutAFinalMessage keeps both guides from
+// promising the stop-time channel message to every client: each client whose stop row exists but
+// whose payload carries no final message is named in the stop-event paragraph of each guide with
+// the engine's own skip reasons, the review state its row still denies on, and the adoption limit.
+func TestControllerCheckout_Boundary_GuidesNameStopClientsWithoutAFinalMessage(t *testing.T) {
+	for _, guide := range [...]string{"controller-checkout.md", "agent-hooks.md"} {
+		paragraph := stopEventParagraph(t, guide)
+		for _, row := range stopRowsWithoutMessage() {
+			for _, problem := range stopSkipProblems(paragraph, stopRowFactsFor(t, row)) {
+				t.Errorf("%s: the stop-event paragraph for %s %s: %s", guide, row.Client, problem, paragraph)
+			}
+		}
+	}
+}
+
+// TestControllerCheckout_Negative_StopSkipCheckCatchesTheOldAgyWording plants the wording this
+// check replaced, an Antigravity skip quoted "in every checkout" with no word of the ungoverned
+// skip, the review deny or the adoption limit: the check names each.
+func TestControllerCheckout_Negative_StopSkipCheckCatchesTheOldAgyWording(t *testing.T) {
+	rows := stopRowsWithoutMessage()
+	if len(rows) == 0 {
+		t.Fatal("no stop row without a final message to plant the old wording against")
+	}
+	facts := stopRowFactsFor(t, rows[0])
+	old := "the " + facts.name + " stop payload carries no message text, so its stop row is a stated skip (`" +
+		facts.questionSkip + "`) in every checkout, and a client without a stop row gets no stop-time check at all."
+	problems := strings.Join(stopSkipProblems(old, facts), "\n")
+	for _, want := range [...]string{strconv.Quote("`" + facts.ungovernedSkip + "`"), strconv.Quote(reviewThreadPhrase), strconv.Quote(adoptionLimit), "in every checkout"} {
+		if !strings.Contains(problems, want) {
+			t.Errorf("the old wording passed without a problem naming %s: %q", want, problems)
+		}
+	}
+}
+
+// markdownBullet returns the list item of raw that starts with prefix, its continuation lines
+// (indented two spaces) joined, whitespace collapsed; "" when there is none.
+func markdownBullet(raw, prefix string) string {
+	var item []string
+	for _, line := range strings.Split(raw, "\n") {
+		if len(item) == 0 && strings.HasPrefix(line, prefix) {
+			item = append(item, line)
+			continue
+		}
+		if len(item) == 0 {
+			continue
+		}
+		if !strings.HasPrefix(line, "  ") {
+			break
+		}
+		item = append(item, line)
+	}
+	return strings.Join(strings.Fields(strings.Join(item, " ")), " ")
+}
+
+// TestControllerCheckout_Boundary_GuideKnownGapNamesTheStopRow keeps the known-gap bullet of the
+// controller guide in line with the adoption limit
+// (TestPreToolHooks_Boundary_AdoptionRegistersNoStopRow): it names the stop row and that
+// adoption registers pre-tool rows only, not the question-tool row alone.
+func TestControllerCheckout_Boundary_GuideKnownGapNamesTheStopRow(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "guides", "controller-checkout.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := markdownBullet(string(raw), "- Known gap:")
+	if text == "" {
+		t.Fatal("controller-checkout.md has no Known gap bullet")
+	}
+	for _, want := range [...]string{"stop row", adoptionLimit} {
+		if !strings.Contains(text, want) {
+			t.Errorf("controller-checkout.md: the known-gap bullet does not say %q: %q", want, text)
+		}
+	}
+}
+
+// TestControllerCheckout_Negative_KnownGapCheckCatchesTheQuestionToolOnlyBullet plants the bullet
+// as it read before: it names the question-tool row only. The bullet reader returns it whole
+// and stops at the next item.
+func TestControllerCheckout_Negative_KnownGapCheckCatchesTheQuestionToolOnlyBullet(t *testing.T) {
+	old := "- Known gap: the hook runs only where the question-tool row is registered, which adoption does\n" +
+		"  per repository; a checkout that\n  has not adopted it keeps the tool.\n- Tests: `TestX`\n"
+	text := markdownBullet(old, "- Known gap:")
+	if !strings.HasSuffix(text, "keeps the tool.") || strings.Contains(text, "Tests") {
+		t.Fatalf("the bullet reader returned %q", text)
+	}
+	if strings.Contains(text, "stop row") || strings.Contains(text, adoptionLimit) {
+		t.Errorf("the old bullet already names the stop row: %q", text)
+	}
+}
+
+// agyStopDenyProblems lists what the agent-hooks paragraph that says what an agy stop runs gets
+// wrong: it must name the review-thread check (evaluateStopReviewThreads) and its deny, which
+// the engine runs for agy (dispatch), not only the prose-question skip.
+func agyStopDenyProblems(paragraph string) []string {
+	var problems []string
+	for _, want := range [...]string{"`evaluateStopReviewThreads`", reviewThreadPhrase} {
+		if !strings.Contains(paragraph, want) {
+			problems = append(problems, "does not say "+strconv.Quote(want))
+		}
+	}
+	return problems
+}
+
+// TestControllerCheckout_Boundary_AgentHooksAgyStopParagraphNamesTheReviewDeny keeps the older
+// Stop paragraph of agent-hooks.md in line with the stop-time claims above: the one paragraph
+// that says what agy's stop runs names the review-thread check, so "the prose-question check
+// only" is not the whole row.
+func TestControllerCheckout_Boundary_AgentHooksAgyStopParagraphNamesTheReviewDeny(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "guides", "agent-hooks.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found []string
+	for _, paragraph := range strings.Split(string(raw), "\n\n") {
+		if flat := strings.Join(strings.Fields(paragraph), " "); strings.Contains(flat, "agy's `stop` runs") {
+			found = append(found, flat)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("agent-hooks.md: %d paragraphs say what agy's stop runs, want one", len(found))
+	}
+	for _, problem := range agyStopDenyProblems(found[0]) {
+		t.Errorf("agent-hooks.md: the agy stop paragraph %s: %s", problem, found[0])
+	}
+}
+
+// TestControllerCheckout_Negative_AgyStopParagraphCheckCatchesTheOldWording plants the paragraph
+// as it read before (agy's stop "runs only the prose-question check"): both facts are missing.
+func TestControllerCheckout_Negative_AgyStopParagraphCheckCatchesTheOldWording(t *testing.T) {
+	old := "(agy's `stop` runs only the prose-question check, which states a skip because the payload has no message text): " +
+		"`checkpointWired` names the three clients it covers, so the only way `agy stop` denies today is a payload the entrypoint could not read."
+	if problems := agyStopDenyProblems(old); len(problems) != 2 {
+		t.Errorf("the old wording gave %v, want both missing facts reported", problems)
+	}
+}
+
+// agyStopOutside runs an Antigravity stop in root with the controller checkout declared as a
+// different directory, and returns the response.
+func agyStopOutside(t *testing.T, root string, base func(string) string) Response {
+	t.Helper()
+	outside := overlayEnv(base, map[string]string{ControllerCheckoutEnv: t.TempDir()})
 	payload := commandPayload(t, map[string]any{"executionNum": 1, "terminationReason": "model_stop", "last_assistant_message": proseQuestion})
 	in := stopInvocation("agy", root, outside, payload)
 	in.Policy = policy(t)
-	got := Run(context.Background(), in)
+	return Run(context.Background(), in)
+}
+
+// TestControllerCheckout_Boundary_AgyStopOutsideIsAStatedSkip verifies the engine side of the
+// guide sentence: in a governed checkout other than the controller's, the prose-question check
+// of an agy stop is a stated skip and nothing else denies, even when the payload carries a
+// field shaped like a final message.
+func TestControllerCheckout_Boundary_AgyStopOutsideIsAStatedSkip(t *testing.T) {
+	root, _, base := stopQuestionHost(t)
+	got := agyStopOutside(t, root, base)
 	stderr := string(got.Stderr)
 	if got.ExitCode != 0 || !strings.Contains(stderr, "agy stop payload carries no final message") || strings.Contains(stderr, "checkout differs") {
 		t.Errorf("agy stop outside the controller checkout: %s, want a stated skip", got)
+	}
+}
+
+// TestControllerCheckout_Boundary_AgyStopOutsideStillDeniesOnReviewThreads verifies the other
+// half of the guide sentence: the same row outside the controller checkout, in a governed
+// repository whose own pull request holds an unresolved review thread, is denied once for that
+// thread (stop_reviews.go), never for the checkout, so "a stated skip" is not "never denies".
+func TestControllerCheckout_Boundary_AgyStopOutsideStillDeniesOnReviewThreads(t *testing.T) {
+	root := reviewRepositoryWith(t, true)
+	installReviewFixture(t, reviewFixture())
+	got := agyStopOutside(t, root, noEnvironment)
+	if agyStdoutAllows(t, "stop", got) || !strings.Contains(string(got.Stdout), reviewThreadPhrase) ||
+		!strings.Contains(string(got.Stdout), "main.go:9 by review-bot") || strings.Contains(string(got.Stdout), "checkout differs") {
+		t.Errorf("agy stop outside the controller checkout with a review thread: stdout %s stderr %s, want a deny for the thread", got.Stdout, got.Stderr)
+	}
+}
+
+// TestControllerCheckout_Boundary_AgyStopInUngovernedRepositorySkipsTheWholeRow verifies the
+// guide sentence for an ungoverned checkout: the whole stop row skips with the governed-root
+// reason, so neither the prose-question skip is stated nor the review-thread check runs, even
+// with a review thread waiting that would deny in a governed repository.
+func TestControllerCheckout_Boundary_AgyStopInUngovernedRepositorySkipsTheWholeRow(t *testing.T) {
+	root := reviewRepositoryWith(t, false)
+	installReviewFixture(t, reviewFixture())
+	got := agyStopOutside(t, root, noEnvironment)
+	facts := stopRowFactsFor(t, stopRow(t, "agy"))
+	stderr := string(got.Stderr)
+	if got.ExitCode != 0 || !agyStdoutAllows(t, "stop", got) || !strings.Contains(stderr, facts.ungovernedSkip) ||
+		strings.Contains(stderr, facts.questionSkip) || strings.Contains(string(got.Stdout), reviewThreadPhrase) {
+		t.Errorf("agy stop in an ungoverned repository: stdout %s stderr %s, want only the %q skip", got.Stdout, got.Stderr, facts.ungovernedSkip)
 	}
 }

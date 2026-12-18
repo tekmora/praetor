@@ -552,14 +552,69 @@ func (f controllerEnvFixture) assertSymlinkLeftAlone(t *testing.T, label, realFi
 	}
 }
 
-// assertRefusalRow fails unless row states the symlink refusal with the manual step: the
-// variable and the declared checkout.
-func (f controllerEnvFixture) assertRefusalRow(t *testing.T, label string, row controllerEnvRow) {
+// assertRefusalRow fails unless row states the symlink refusal with the manual step of its
+// case: the variable and the declared checkout, and for a symlinked folder the step that keeps
+// settings.json, not the one that replaces the link with a file.
+func (f controllerEnvFixture) assertRefusalRow(t *testing.T, label string, row controllerEnvRow, folder bool) {
 	t.Helper()
-	for _, want := range []string{"symlink", "by hand", config.ControllerCheckoutEnv + "=" + f.checkout} {
+	wants := []string{"symlink", "by hand", config.ControllerCheckoutEnv + "=" + f.checkout, replaceFileLink}
+	unwanted := replaceFolderLink
+	if folder {
+		wants, unwanted = []string{"symlink", "by hand", config.ControllerCheckoutEnv + "=" + f.checkout, replaceFolderLink, "settings.json inside the folder it points to"}, replaceFileLink
+	}
+	for _, want := range wants {
 		if !strings.Contains(row.Detail, want) {
 			t.Errorf("%s: row detail %q lacks %q", label, row.Detail, want)
 		}
+	}
+	if strings.Contains(row.Detail, unwanted) {
+		t.Errorf("%s: row detail %q names the other case's step %q", label, row.Detail, unwanted)
+	}
+}
+
+// guideSymlinkProblems lists what the controller-checkout guide text gets wrong about the manual
+// step of a symlinked settings file or folder: it must give the engine's own step for each case
+// (replaceFileLink, replaceFolderLink), so a reader whose ~/.claude is the symlink is not told
+// to replace it with a regular file. Backticks around code spans are ignored.
+func guideSymlinkProblems(guide string) []string {
+	flat := strings.ReplaceAll(strings.Join(strings.Fields(guide), " "), "`", "")
+	var problems []string
+	for _, want := range [...]string{replaceFileLink, replaceFolderLink, "settings.json inside the folder the symlink points to"} {
+		if !strings.Contains(flat, want) {
+			problems = append(problems, "does not say "+strconv.Quote(want))
+		}
+	}
+	return problems
+}
+
+// TestControllerEnv_Boundary_GuideGivesTheSymlinkStepPerCase keeps the reference bullet of the
+// controller-checkout guide in line with the refusal text of the code: one step for a symlinked
+// settings file, another for a symlinked folder.
+func TestControllerEnv_Boundary_GuideGivesTheSymlinkStepPerCase(t *testing.T) {
+	guide, err := os.ReadFile(filepath.Join("..", "..", "docs", "guides", "controller-checkout.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, problem := range guideSymlinkProblems(string(guide)) {
+		t.Errorf("controller-checkout.md: the reference bullet %s", problem)
+	}
+}
+
+// TestControllerEnv_Negative_GuideSymlinkCheckCatchesTheOneStepWording plants the bullet as it
+// read before: one step for both cases, replacing the symlink with a regular file. Every needle
+// is reported, and the code gives the file step for a file link and the folder step for a
+// folder link.
+func TestControllerEnv_Negative_GuideSymlinkCheckCatchesTheOneStepWording(t *testing.T) {
+	old := "with the manual step (set the variable in the `env` member of the file the symlink points to, or replace the symlink with a regular file) in the row's `detail`"
+	if problems := guideSymlinkProblems(old); len(problems) != 3 {
+		t.Errorf("the one-step wording gave %v, want all three facts reported", problems)
+	}
+	target := filepath.Join("home", ".claude", "settings.json")
+	if got := symlinkRecovery(target, target, "/c"); !strings.Contains(got, replaceFileLink) || strings.Contains(got, replaceFolderLink) {
+		t.Errorf("a symlinked file gets %q, want the file step only", got)
+	}
+	if got := symlinkRecovery(target, filepath.Dir(target), "/c"); !strings.Contains(got, replaceFolderLink) || strings.Contains(got, replaceFileLink) {
+		t.Errorf("a symlinked folder gets %q, want the folder step only", got)
 	}
 }
 
@@ -577,7 +632,7 @@ func TestClientControllerEnv_Negative_SymlinkedSettingsStayRefused(t *testing.T)
 		if err == nil || report.Status != controllerEnvFailed || row.Status != controllerEnvFailed {
 			t.Errorf("%s: apply = %+v, %v; want a failed row and an error", name, report, err)
 		}
-		fixture.assertRefusalRow(t, name, row)
+		fixture.assertRefusalRow(t, name, row, folder)
 		if _, statErr := os.Stat(outDir); statErr == nil {
 			t.Errorf("%s: a refused apply left a backup directory", name)
 		}
@@ -608,7 +663,7 @@ func TestWorkstationInstall_Negative_SymlinkedSettingsAreStatedNotFailed(t *test
 		if report.ControllerEnv.Status != controllerEnvRefused || row.Status != controllerEnvRefused {
 			t.Errorf("%s: controller_env = %+v, want a refused report and row", name, report.ControllerEnv)
 		}
-		fixture.assertRefusalRow(t, name, row)
+		fixture.assertRefusalRow(t, name, row, folder)
 		assertControllerEnvBackups(t, result.ManifestPath, 0)
 		fixture.assertSymlinkLeftAlone(t, name, realFile, folder)
 	}
@@ -626,15 +681,105 @@ func TestWorkstationInstall_Negative_SymlinkedSettingsAreStatedNotFailed(t *test
 // notTextSettings is a settings file the read contract refuses without a symlink: invalid UTF-8.
 const notTextSettings = "{\"env\": {}}\n\xff\xfe"
 
-// assertNotTextRowFailed fails unless row is a failed row that carries the read error, not the
-// symlink refusal's manual step, and the settings file kept its bytes.
+// notTextDetail is the whole read error a failed row carries for notTextSettings, and the text
+// the controller-checkout guide quotes for it.
+const notTextDetail = "observe settings: source must be UTF-8 text without NUL bytes"
+
+// notTextRowProblems lists what is wrong with row as the row of a settings file that is not
+// UTF-8 text: not failed, a detail that is not the whole read error (a symlink's manual step, or
+// a longer text that merely contains a part of it), or a leftover "by hand" step.
+func notTextRowProblems(row controllerEnvRow) []string {
+	var problems []string
+	if row.Status != controllerEnvFailed {
+		problems = append(problems, "status "+strconv.Quote(row.Status)+", want failed")
+	}
+	if row.Detail != notTextDetail {
+		problems = append(problems, "detail "+strconv.Quote(row.Detail)+", want exactly "+strconv.Quote(notTextDetail))
+	}
+	if strings.Contains(row.Detail, "by hand") {
+		problems = append(problems, "detail states a manual step")
+	}
+	return problems
+}
+
+// assertNotTextRowFailed fails unless row is a failed row that carries exactly the read error,
+// not the symlink refusal's manual step, and the settings file kept its bytes.
 func (f controllerEnvFixture) assertNotTextRowFailed(t *testing.T, label string, row controllerEnvRow) {
 	t.Helper()
-	if row.Status != controllerEnvFailed || !strings.Contains(row.Detail, "UTF-8 text") || strings.Contains(row.Detail, "by hand") {
-		t.Errorf("%s: row = %+v, want a failed row with the read error", label, row)
+	if problems := notTextRowProblems(row); len(problems) > 0 {
+		t.Errorf("%s: row = %+v: %s", label, row, strings.Join(problems, "; "))
 	}
 	if got := readFixtureFile(t, f.home, ".claude/settings.json"); got != notTextSettings {
 		t.Errorf("%s: the settings file changed: %q", label, got)
+	}
+}
+
+// TestControllerEnv_Negative_NotTextRowCheckComparesTheWholeDetail plants rows the former
+// substring check let through: a detail that only contains "UTF-8 text", and the symlink
+// refusal's manual step. Each is a problem; the real row is none.
+func TestControllerEnv_Negative_NotTextRowCheckComparesTheWholeDetail(t *testing.T) {
+	for name, row := range map[string]controllerEnvRow{
+		"substring only":     {Status: controllerEnvFailed, Detail: "settings are UTF-8 text but were refused for another reason"},
+		"prefixed read text": {Status: controllerEnvFailed, Detail: "claude: " + notTextDetail},
+		"symlink refusal":    {Status: controllerEnvFailed, Detail: "is a symlink: set the variable by hand; UTF-8 text"},
+		"refused status":     {Status: controllerEnvRefused, Detail: notTextDetail},
+	} {
+		if problems := notTextRowProblems(row); len(problems) == 0 {
+			t.Errorf("%s: %+v passed the non-text row check", name, row)
+		}
+	}
+	if problems := notTextRowProblems(controllerEnvRow{Status: controllerEnvFailed, Detail: notTextDetail}); len(problems) != 0 {
+		t.Errorf("the real non-text row is a problem: %v", problems)
+	}
+}
+
+// guideQuoteProblems lists what the controller-checkout guide text gets wrong about the read
+// error of a settings file that is not UTF-8 text: it must quote the detail a failed row carries
+// in code, with the words that tell that case from a symlink refusal kept apart.
+func guideQuoteProblems(guide, detail string) []string {
+	flat := strings.Join(strings.Fields(guide), " ")
+	var problems []string
+	if !strings.Contains(flat, "`"+detail+"`") {
+		problems = append(problems, "does not quote the failed row detail "+strconv.Quote(detail))
+	}
+	if !strings.Contains(flat, "A file that is not UTF-8 text is a failed read on every path") {
+		problems = append(problems, "does not say a file that is not UTF-8 text is a failed read on every path")
+	}
+	return problems
+}
+
+// TestControllerEnv_Boundary_GuideQuotesTheNonTextFailure keeps the reference bullet of the
+// controller-checkout guide in line with the code: the detail it quotes for a settings file that
+// is not UTF-8 text is the detail the failed row carries when `clients controller-env apply` runs
+// over one.
+func TestControllerEnv_Boundary_GuideQuotesTheNonTextFailure(t *testing.T) {
+	fixture := newControllerEnvFixture(t, true)
+	writeFixtureFile(t, fixture.home, ".claude/settings.json", notTextSettings)
+	report, err := fixture.run(t, "apply", "--out", filepath.Join(fixture.root, "apply"))
+	if err == nil {
+		t.Fatal("apply over non-text settings exited zero")
+	}
+	detail := controllerEnvRowFor(t, report, clientsetup.Claude).Detail
+	guide, err := os.ReadFile(filepath.Join("..", "..", "docs", "guides", "controller-checkout.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, problem := range guideQuoteProblems(string(guide), detail) {
+		t.Errorf("controller-checkout.md: the reference bullet %s", problem)
+	}
+}
+
+// TestControllerEnv_Negative_GuideQuoteCheckCatchesTheOldWording plants the reference bullet as
+// it read before the text failure was told from the symlink refusal (a non-text file "refused
+// and reported"), and a quote that drifted from the code's detail: both are problems.
+func TestControllerEnv_Negative_GuideQuoteCheckCatchesTheOldWording(t *testing.T) {
+	old := "The read contract of `clients apply` holds: a settings file that is a symlink or not UTF-8\ntext is refused and reported, never replaced."
+	if problems := guideQuoteProblems(old, notTextDetail); len(problems) != 2 {
+		t.Errorf("the old wording gave %v, want both the quote and the failed-read sentence reported", problems)
+	}
+	drifted := "A file that is not UTF-8 text is a failed read on every path: the row is `failed` with `observe settings: source must be text`."
+	if problems := guideQuoteProblems(drifted, notTextDetail); len(problems) != 1 || !strings.Contains(problems[0], "quote") {
+		t.Errorf("a drifted quote gave %v, want one problem naming the quote", problems)
 	}
 }
 

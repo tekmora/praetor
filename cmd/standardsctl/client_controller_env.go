@@ -178,12 +178,32 @@ func symlinkedSettings(ctx context.Context, target string) (string, error) {
 	return "", nil
 }
 
-// refuseSymlink answers a settings path that is a symlink: nothing is written, and the row
-// states why and the manual step. A run with statedRefusal lists the row as refused and
-// returns no error; any other run returns the same text as an error.
+// replaceFileLink and replaceFolderLink are the replacement step the refusal names for a
+// symlinked settings file and for a symlinked folder that holds it. The controller-checkout
+// guide carries both texts: a regular file in the place of a symlinked folder would leave no
+// settings.json behind, so the two cases are not one step.
+const (
+	replaceFileLink   = "replace the symlink with a regular file holding that content"
+	replaceFolderLink = "replace the symlink with a regular folder holding settings.json"
+)
+
+// symlinkRecovery names the manual step for the symlink at link of the settings file target:
+// the file case edits the file the link points to, the folder case edits settings.json inside
+// the folder it points to.
+func symlinkRecovery(target, link, checkout string) string {
+	setting := clientsetup.ControllerEnvName + "=" + checkout
+	if link == target {
+		return fmt.Sprintf("set %s in the env member of the file it points to by hand, or %s", setting, replaceFileLink)
+	}
+	return fmt.Sprintf("set %s in the env member of settings.json inside the folder it points to by hand, or %s", setting, replaceFolderLink)
+}
+
+// refuseSymlink answers a settings path that is a symlink, the settings file or the folder that
+// holds it (symlinkedSettings tests those two paths and no component above them): nothing is
+// written, and the row states why and the manual step of that case. A run with statedRefusal
+// lists the row as refused and returns no error; any other run returns the same text as an error.
 func (r controllerEnvRun) refuseSymlink(row controllerEnvRow, link string) (controllerEnvRow, error) {
-	row.Detail = fmt.Sprintf("%s is a symlink and the engine never writes through one; set %s=%s in the env member of the file it points to by hand, or replace the symlink with a regular file or folder",
-		link, clientsetup.ControllerEnvName, r.checkout)
+	row.Detail = fmt.Sprintf("%s is a symlink and the engine never writes through one; %s", link, symlinkRecovery(row.Target, link, r.checkout))
 	if r.statedRefusal {
 		row.Status = controllerEnvRefused
 		return row, nil

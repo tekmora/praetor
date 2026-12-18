@@ -65,10 +65,17 @@ func installReviewFixture(t *testing.T, fixture *stopReviewFixture) {
 	t.Cleanup(func() { stopReviewReader = previous })
 }
 
-// reviewRepositoryFixture initializes an empty git repository configured with an origin remote for testing.
+// reviewRepositoryFixture initializes an empty governed git repository configured with an origin remote for testing.
 func reviewRepositoryFixture(t *testing.T) string {
 	t.Helper()
-	root := repository(t, true)
+	return reviewRepositoryWith(t, true)
+}
+
+// reviewRepositoryWith is reviewRepositoryFixture with the choice of whether the repository
+// carries .standards.yaml (governed) or not.
+func reviewRepositoryWith(t *testing.T, governed bool) string {
+	t.Helper()
+	root := repository(t, governed)
 	for _, args := range [][]string{
 		{"remote", "add", "origin", "https://github.com/example/widget.git"},
 		{"-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",

@@ -215,8 +215,9 @@ func separatedClientPublicationPathsWithResolver(ctx context.Context, target, ou
 // clientPathsOverlap is the one overlap judgement of a client target and its artifact
 // directory, both resolved through symlinks: by spelling first (contextopt.Overlaps, which
 // folds case where filepath.Rel does), then by what exists on disk (util.OverlapsOnDisk), which
-// sees one place spelled through a bind mount, or an absent settings file named in another
-// letter case, that a spelling compare cannot.
+// sees one place spelled through a bind mount, through another Windows volume name (a drive made
+// by subst, a mapped network drive), or an absent settings file named in another letter case,
+// that a spelling compare cannot.
 func clientPathsOverlap(ctx context.Context, target, output string) (bool, error) {
 	if contextopt.Overlaps(target, output) {
 		return true, nil
