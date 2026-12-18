@@ -26,6 +26,29 @@ const (
 	maxRemoteArgs        = 256
 )
 
+const (
+	// defaultRemoteDiskGiB is the free disk a remote step needs under the workspace root when remoteDiskEnv names
+	// none: one remote go test run peaked at 2.9 GiB of build cache and 1.7 GiB of temporary files, and two parallel
+	// runs filled the pod's local storage until it was evicted (lusoris/k8s executor repro, 2026-12-13).
+	defaultRemoteDiskGiB = 6
+	maxRemoteDiskGiB     = 1024
+	remoteDiskEnv        = "PRAETOR_ADMIT_REMOTE_DISK_GIB"
+)
+
+// remoteDiskNeedKiB is the free disk, in KiB, the executor must report under its workspace root before the step
+// starts: remoteDiskEnv in whole GiB, else defaultRemoteDiskGiB. A value outside 1 to maxRemoteDiskGiB refuses.
+func remoteDiskNeedKiB() (uint64, error) {
+	raw, ok := os.LookupEnv(remoteDiskEnv)
+	if !ok || raw == "" {
+		return defaultRemoteDiskGiB << 20, nil
+	}
+	gib, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil || gib == 0 || gib > maxRemoteDiskGiB {
+		return 0, fmt.Errorf("%s=%q must be a whole number of GiB from 1 to %d", remoteDiskEnv, raw, maxRemoteDiskGiB)
+	}
+	return gib << 20, nil
+}
+
 // RunRemote runs a noninteractive step in a disposable executor workspace. The SSH input
 // carries the source bundle and stays open as a lease until the command ends. When ctx is
 // canceled first, the lease closes before the command ends: the executor sees EOF, stops
@@ -34,6 +57,10 @@ func RunRemote(ctx context.Context, executor Executor, step Step, timeout time.D
 	jobs, memoryMaxBytes, err := validateRemoteRun(executor, step, timeout, jobs, memoryMaxBytes)
 	if err != nil {
 		return 0, err
+	}
+	diskKiB, err := remoteDiskNeedKiB()
+	if err != nil {
+		return 0, fmt.Errorf("executor %s: %w", executor.Name, err)
 	}
 	bundle, err := os.CreateTemp("", "praetor-admit-*.bundle")
 	if err != nil {
@@ -46,7 +73,7 @@ func RunRemote(ctx context.Context, executor Executor, step Step, timeout time.D
 	if err != nil {
 		return 0, fmt.Errorf("executor %s: prepare Git snapshot: %w", executor.Name, err)
 	}
-	return runRemoteSnapshot(ctx, executor, step, snapshot, bundle, timeout, jobs, memoryMaxBytes)
+	return runRemoteSnapshot(ctx, executor, step, snapshot, bundle, timeout, jobs, memoryMaxBytes, diskKiB)
 }
 
 // validateRemoteRun validates executor configuration, arguments, limits, and timeout durations prior to execution.
@@ -129,7 +156,7 @@ func readSnapshot(ctx context.Context) (gitSnapshot, error) {
 }
 
 // runRemoteSnapshot streams the Git bundle and executes the remote workspace command over SSH.
-func runRemoteSnapshot(ctx context.Context, executor Executor, step Step, snapshot gitSnapshot, bundle *os.File, timeout time.Duration, jobs int, memoryMaxBytes uint64) (int, error) {
+func runRemoteSnapshot(ctx context.Context, executor Executor, step Step, snapshot gitSnapshot, bundle *os.File, timeout time.Duration, jobs int, memoryMaxBytes, diskKiB uint64) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout+remoteOverhead+time.Second)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
@@ -147,7 +174,7 @@ func runRemoteSnapshot(ctx context.Context, executor Executor, step Step, snapsh
 		}
 		transfer <- copyErr
 	}()
-	command := remoteCommand(executor, step, snapshot, timeout, jobs, memoryMaxBytes)
+	command := remoteCommand(executor, step, snapshot, timeout, jobs, memoryMaxBytes, diskKiB)
 	stepErr := &remoteStepStderr{inner: step.Stderr}
 	args, err := executor.sshArgs(ctx, command)
 	if err != nil {
@@ -201,12 +228,12 @@ func closeLease(lease *os.File) error {
 }
 
 // remoteCommand formats the POSIX shell invocation for setting up and running the remote workspace step.
-func remoteCommand(executor Executor, step Step, snapshot gitSnapshot, timeout time.Duration, jobs int, memoryMaxBytes uint64) string {
+func remoteCommand(executor Executor, step Step, snapshot gitSnapshot, timeout time.Duration, jobs int, memoryMaxBytes, diskKiB uint64) string {
 	stepArgs := append([]string{"timeout", "--kill-after=5s", timeoutSeconds(timeout)}, step.Argv...)
 	args := []string{"timeout", "--kill-after=15s", timeoutSeconds(timeout + remoteOverhead), "sh", "-c", remoteWorkspaceScript,
 		"praetor-admit", executor.Name, executor.WorkspaceRoot, strconv.FormatInt(snapshot.size, 10), snapshot.objectFormat,
 		snapshot.head, snapshot.tree, snapshot.prefix, strconv.FormatUint(memoryMaxBytes, 10),
-		strconv.Itoa(jobs)}
+		strconv.Itoa(jobs), strconv.FormatUint(diskKiB, 10)}
 	args = append(args, stepArgs...)
 	for i := 0; i < len(args) && i < maxRemoteArgs+40; i++ {
 		args[i] = util.QuotePOSIXShellArg(args[i])
@@ -224,8 +251,8 @@ func timeoutSeconds(d time.Duration) string {
 const remoteWorkspaceScript = `
 set -eu
 umask 077
-execname=$1 root=$2 size=$3 format=$4 head=$5 tree=$6 prefix=$7 want=$8 jobs=$9
-shift 9
+execname=$1 root=$2 size=$3 format=$4 head=$5 tree=$6 prefix=$7 want=$8 jobs=$9 disk=${10}
+shift 10
 bundle_fail() {
     head -c "$size" >/dev/null 2>&1 || :
 }
@@ -248,7 +275,21 @@ if [ "$have" != "$want" ]; then
     echo "executor $execname: pod memory.max $have is not the step MemoryMax $want" >&2
     exit 1
 fi
-run=$(mktemp -d -- "$root/praetor-admit.XXXXXXXXXX")
+free=$(df -Pk -- "$root" 2>/dev/null | { read -r _ || :; read -r _ _ _ avail _ || :; printf '%s' "${avail:-}"; })
+case "$free" in
+    ''|*[!0-9]*)
+        bundle_fail
+        echo "executor $execname: free disk under $root unreadable; the step needs $disk KiB" >&2
+        exit 1
+        ;;
+esac
+if [ "$free" -lt "$disk" ]; then
+    bundle_fail
+    echo "executor $execname: free disk under $root is $free KiB, below the step need of $disk KiB" >&2
+    exit 1
+fi
+top=$(mktemp -d -- "$root/praetor-admit.XXXXXXXXXX")
+run=$top/src cache=$top/cache
 watcher= runner= starting= stopping=
 cleanup() {
     trap '' HUP INT TERM
@@ -263,7 +304,7 @@ cleanup() {
         kill -KILL "-$runner" "$runner" 2>/dev/null || :
         wait "$runner" 2>/dev/null || :
     fi
-    if ! rm -rf -- "$run"; then
+    if ! rm -rf -- "$top"; then
         if [ "$rc" -eq 0 ]; then rc=1; fi
     fi
     exit "$rc"
@@ -280,6 +321,7 @@ trap 'cleanup "$?"' EXIT
 trap 'stop 129' HUP
 trap 'stop 130' INT
 trap 'stop 143' TERM
+mkdir -- "$run" "$cache" "$cache/tmp"
 cd -- "$run"
 physical=$(pwd -P)
 git init -q --template= --object-format="$format"
@@ -294,6 +336,9 @@ esac
 exec 3<&0
 parent=$$
 export MAKEFLAGS=-j"$jobs" GOMAXPROCS="$jobs"
+# Build and package caches live in the run's own directory and go with it: a shared cache under the workspace grew by
+# about 3 GiB a run and evicted the pod.
+export GOCACHE="$cache/go-build" GOTMPDIR="$cache/tmp" PIP_CACHE_DIR="$cache/pip"
 starting=yes
 ( IFS= read -r unused <&3 || kill -TERM "$parent" ) &
 watcher=$!

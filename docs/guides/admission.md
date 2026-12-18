@@ -196,6 +196,13 @@ step on the workstation instead; the command prints the substitution on stderr. 
 removes its working directory when it exits. Use named local mode for steps that require the
 workstation checkout or stdin.
 
+Each run's build and package caches stay inside its own directory (`GOCACHE`, `GOTMPDIR` and
+`PIP_CACHE_DIR` point there; the checkout sits beside them), so they are removed with it: a shared
+Go build cache under the workspace grew by about 3 GiB a run, and two parallel runs filled the
+pod's local storage until it was evicted. Before the bundle is read the session also checks the
+free disk under the workspace root (`df -Pk`) and refuses by name when it is unreadable or below
+the step's need: 6 GiB, or `PRAETOR_ADMIT_REMOTE_DISK_GIB` (whole GiB, 1 to 1024) on the workstation.
+
 ## Thresholds
 
 | Flag | Default | Meaning |
