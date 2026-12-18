@@ -90,7 +90,7 @@ var priorCheckpointDigests = map[string]map[string]string{
 		"dfe0975c01017ee575fdd57ecd28cb8963e253e4ccc698f83e63f3b1b3375a07": "snapshots of killed hooks swept after three hours",
 	},
 	checkpointLaunch: {
-		"2ff55bb9b351a8dabfe15b2ca0bef2e3e62a6dd5a2b6f51f8729c45978cb1c5b": "shared hook process launcher and session helpers",
+		"5333e193a5f27145d246cb2f635722090a36f479e88660fd29fffddd7cb94fa0": "shared hook process launcher and session helpers",
 	},
 	checkpointSessionFile: {
 		"73eda2692b4aabf92f2f83b35cabbb7c71e9da63f1c756df27e5a32e373e0fdc": "shared hook process launcher and session helpers",

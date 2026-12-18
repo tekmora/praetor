@@ -75,6 +75,7 @@ UNUSABLE_LAUNCH = {
     "run is not callable": "run = 1\n\ndef popen(*args, **options):\n    return None\n",
     "raises on import": 'raise RuntimeError("cut short")\n',
     "exits on import": "import sys\nsys.exit(0)\n",
+    "run returns none": "def run(*args, **options):\n    return None\n\ndef popen(*args, **options):\n    return None\n",
 }
 # What each AGY event reads when the launcher cannot run: the engine's own refusal of it.
 AGY_REFUSALS = {
@@ -99,9 +100,11 @@ class FakeEngines:
 
     def __init__(self, listings, exits=None, errors=None):
         self.listings, self.exits, self.errors, self.calls = listings, exits or {}, errors or {}, []
+        self.inputs = []
 
     def __call__(self, argv, **kwargs):
         self.calls.append(list(argv))
+        self.inputs.append(kwargs.get("input"))
         error = self.errors.get((argv[0], len(argv)))
         if error is not None:
             raise error
@@ -216,6 +219,27 @@ class Launcher(unittest.TestCase):
                     self.assertEqual(stderr.count("\n"), 1, stderr)
                     self.assertIn("falling back to checkpoint.py", stderr)
                     self.assertEqual(self.stdout, "")
+
+    def test_a_repeated_stop_the_adapter_refuses_is_halted_not_looped(self):
+        """The adapter exits 2 on a first stop (the client continues the turn once) and the launcher
+        halts the stop after it, whatever the adapter's reason; the adapter reads the payload the
+        launcher passes it, and a stop that is not repeated or an exit other than 2 is untouched."""
+        self.adapter()
+        for pair in (["claude", "stop"], ["codex", "stop"], ["gemini", "stop"]):
+            with self.subTest(pair=pair):
+                engines = FakeEngines({self.installed: NO_STOP}, exits={sys.executable: 2})
+                code, _ = self.launch(pair, engines, stdin=b'{"stop_hook_active": false}')
+                self.assertEqual((code, self.stdout), (2, ""))
+                code, stderr = self.launch(pair, engines, stdin=b'{"stop_hook_active": true}')
+                self.assertEqual(code, 0, stderr)
+                halt = json.loads(self.stdout)
+                self.assertIs(halt["continue"], False)
+                self.assertIn("refused a repeated stop", halt["stopReason"])
+                self.assertEqual(engines.inputs[-1], b'{"stop_hook_active": true}')
+                for exit_code in (0, 1):
+                    engines = FakeEngines({self.installed: NO_STOP}, exits={sys.executable: exit_code})
+                    code, _ = self.launch(pair, engines, stdin=b'{"stop_hook_active": true}')
+                    self.assertEqual(code, exit_code)
 
     def test_stop_fallback_waits_for_the_adapters_own_backstop(self):
         seen = []

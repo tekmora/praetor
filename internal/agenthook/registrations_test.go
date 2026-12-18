@@ -556,6 +556,11 @@ func TestLauncherTimeoutsOutwaitEngineBudgets(t *testing.T) {
 	if problems := launcherTimeoutProblems(run, probe); len(problems) != 0 {
 		t.Fatalf("%s timing: %q", launcherScript, problems)
 	}
+	// The smoke start of an unusable launch module runs before the call's budget: it stays in the
+	// start-up margin every row leaves.
+	if smoke := launcherSeconds(t, "SMOKE_TIMEOUT"); smoke <= 0 || smoke > launcherTimingMargin {
+		t.Errorf("%s SMOKE_TIMEOUT %s: want above zero and within the %s start-up margin", launcherScript, smoke, launcherTimingMargin)
+	}
 	shortest := returnBudget + launcherTimingMargin
 	longest := longestLauncherRow() - launcherCandidates*probe - launcherTimingMargin
 	if len(launcherRows()) == 0 || longestLauncherRow() != 60*time.Second {

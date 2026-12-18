@@ -53,11 +53,15 @@ func PythonText(stream []byte) ([]byte, error) {
 
 // windowsNewlineLauncher runs the script named by its first placeholder as __main__ with
 // sys.stdout and sys.stderr translating "\n" to "\r\n", as CPython's standard streams do on
-// Windows. Bytes written through the streams' .buffer stay untranslated, as they do there.
-const windowsNewlineLauncher = `import runpy
+// Windows. Bytes written through the streams' .buffer stay untranslated, as they do there. The
+// script's folder goes first on sys.path, as the interpreter puts it for a script it starts: a
+// script that imports a module beside it (the hook guards import helper_guard) finds it.
+const windowsNewlineLauncher = `import os
+import runpy
 import sys
 
 script = %s
+sys.path.insert(0, os.path.dirname(script))
 sys.stdout.reconfigure(newline="\r\n")
 sys.stderr.reconfigure(newline="\r\n")
 sys.argv = [script] + sys.argv[1:]

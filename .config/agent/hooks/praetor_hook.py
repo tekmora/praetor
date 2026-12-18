@@ -26,9 +26,9 @@ a decision object on stdout, so the launcher prints the one the engine's agy enc
 for a skip. The gate is then not enforced, and the reason says so. A version-skewed or
 missing engine never blocks the client. docs/guides/agent-hooks.md describes the rollout.
 
-A missing or unusable launch.py beside this file (one that does not import, or lacks a callable
-run or popen) is a broken installation, not skew: the call is refused in the form its event
-reads (refusal), with the reason on stderr.
+A missing or unusable launch.py beside this file (one that does not import, lacks a callable
+run or popen, or cannot start a process and report its exit) is a broken installation, not skew:
+the call is refused in the form its event reads (refusal), with the reason on stderr.
 
 The AGY plugin carries a byte-identical copy of this file at
 .agents/plugins/praetor/praetor_hook.py: AGY runs a plugin's hooks from the plugin directory,
@@ -71,6 +71,10 @@ PROCEED = {
     ("agy", "stop"): "{}\n",
 }
 REFUSED = "praetor hook: launch.py missing or unusable, call refused"
+# The smoke start in smoke() runs before the call's own budget starts, inside the start-up margin
+# the timing checks leave (TestLauncherTimeoutsOutwaitEngineBudgets pins SMOKE_TIMEOUT to it).
+SMOKE_TIMEOUT = 2
+SMOKE_DETAIL = 300
 
 
 def read_stdin(limit):
@@ -131,25 +135,26 @@ def continued(pair, payload):
     return document.get("stop_hook_active") is True
 
 
-def refusal(pair, payload):
-    """(stdout, exit code) of a call refused for lack of a usable launch.py, as its event reads it.
+def refusal(pair, payload, reason=REFUSED):
+    """(stdout, exit code) of a call refused for lack of a usable helper, as its event reads it.
 
     The forms are the engine's own refusals (internal/agenthook). AGY always answers on stdout
     with exit 0: a pre-tool or pre-dispatch deny, a stop that continues the agent only once
     (agyEncodeStop), a prompt that injects the message (agyEncode). The native clients read
     exit 2 and the reason on stderr; a repeated stop is halted once by continue:false
-    (haltStop), and a repeated return is not blocked again."""
+    (haltStop), and a repeated return is not blocked again. reason is the one line the
+    answers carry; helper_guard.py gives its own."""
     client, event = pair
     if client == "agy":
         if event == "stop":
-            body = {} if continued(pair, payload) else {"decision": "continue", "reason": REFUSED}
+            body = {} if continued(pair, payload) else {"decision": "continue", "reason": reason}
         elif event == "prompt":
-            body = {"injectSteps": [{"ephemeralMessage": REFUSED}]}
+            body = {"injectSteps": [{"ephemeralMessage": reason}]}
         else:
-            body = {"decision": "deny", "reason": REFUSED}
+            body = {"decision": "deny", "reason": reason}
         return json.dumps(body, separators=(",", ":")) + "\n", 0
     if event == "stop" and continued(pair, payload):
-        halt = {"continue": False, "stopReason": REFUSED, "systemMessage": REFUSED}
+        halt = {"continue": False, "stopReason": reason, "systemMessage": reason}
         return json.dumps(halt, separators=(",", ":")) + "\n", 0
     repeated_return = event == "post-return" and continued(pair, payload)
     return "", 0 if repeated_return else 2
@@ -187,6 +192,22 @@ def load_launch():
         return None
     needed = ("run", "popen")
     return module if all(callable(getattr(module, name, None)) for name in needed) else None
+
+
+def smoke(module):
+    """Why module.run cannot start a process, or "" when it starts one and reports its exit 0.
+
+    A launch.py cut at a statement boundary defines run and popen, passes load_launch, and
+    returns None: the first call that reads a result raises, and an uncaught exception exits 1,
+    which a client reads as "go on". The one process is this interpreter, with nothing to import
+    and no stdin to read from the payload."""
+    try:
+        result = module.run([sys.executable, "-I", "-S", "-c", "pass"], input=b"",
+                            capture_output=True, timeout=SMOKE_TIMEOUT, check=False)
+        code = result.returncode
+    except Exception as error:  # noqa: BLE001  whatever a cut-short run raises, the call is refused
+        return f"run: {type(error).__name__}: {error}"[:SMOKE_DETAIL]
+    return "" if code == 0 else f"run: the smoke process exited {code}"
 
 
 launch = load_launch()
@@ -245,15 +266,17 @@ def serves(engine, pair, run=None):
     return any(line.strip() == wanted for line in listing.decode("utf-8", "replace").splitlines())
 
 
-def serve(engine, pair, run=None, argv=None):
-    """Run the engine (or, for the stop fallback, argv) on the inherited streams and return
-    its exit code unchanged."""
+def serve(engine, pair, run=None, argv=None, payload=None):
+    """Run the engine (or, for the stop fallback, argv with payload as its stdin) on the
+    inherited streams and return its exit code unchanged."""
     run = launch.run if run is None else run
     limit = STOP_RUN_TIMEOUT if pair[-1] == "stop" else RUN_TIMEOUT
     if argv:
         limit = STOP_FALLBACK_TIMEOUT
+    options = {} if payload is None else {"input": payload}
     try:
-        return run(argv or [engine, "hook", *pair], timeout=limit, check=False).returncode
+        command = argv or [engine, "hook", *pair]
+        return run(command, timeout=limit, check=False, **options).returncode
     except subprocess.TimeoutExpired:
         reason = f"{engine} did not answer within {limit} s"
     except OSError as error:
@@ -293,6 +316,27 @@ def stop_fallback(pair, root):
     return adapter
 
 
+def fall_back(argv, adapter, run, stdin):
+    """The checkpoint adapter's verdict on a stop no engine serves.
+
+    The stop gate stays as strict as before the engine row: the adapter reads the payload this
+    launcher read for it and answers in the client's own protocol. The prose-question check is
+    the engine's, so it is not enforced on this path. An adapter that refuses (exit 2) a stop
+    that already continued once would hold the agent in a loop, whatever the reason: that stop
+    is halted instead, as refusal does."""
+    sys.stderr.write(
+        f"praetor hook: no engine serves {' '.join(argv)}; falling back to {adapter.name} "
+        "(checkpoint and ledger only, prose questions not judged)\n")
+    payload = drain(stdin.read if stdin is not None else read_stdin)
+    code = serve(str(adapter), argv, run, [sys.executable, "-B", str(adapter)], payload)
+    if code != 2 or not continued(argv, payload):
+        return code
+    reason = "praetor hook: the checkpoint adapter refused a repeated stop"
+    answer, code = refusal(tuple(argv), payload, reason)
+    emit(answer)
+    return code
+
+
 def main(argv, root=ROOT, which=shutil.which, run=None, stdin=None):
     if not well_formed(argv):
         # A malformed registration is not skew; it fails closed, as the engine does.
@@ -304,20 +348,14 @@ def main(argv, root=ROOT, which=shutil.which, run=None, stdin=None):
             return serve(engine, argv, run)
     adapter = stop_fallback(argv, root)
     if adapter is not None:
-        # The stop gate stays as strict as before the engine row: the adapter reads the
-        # payload from the inherited stdin and answers in the client's own protocol. The
-        # prose-question check is the engine's, so it is not enforced on this path.
-        sys.stderr.write(
-            f"praetor hook: no engine serves {' '.join(argv)}; falling back to {adapter.name} "
-            "(checkpoint and ledger only, prose questions not judged)\n")
-        return serve(str(adapter), argv, run, [sys.executable, "-B", str(adapter)])
+        return fall_back(argv, adapter, run, stdin)
     drain(stdin.read if stdin is not None else read_stdin)
     return skip(argv, engines)
 
 
 def entry(argv):
     """The exit code of one call: refused without a usable launch.py, else the launcher's own."""
-    if launch is None:
+    if launch is None or smoke(launch):
         return refuse_missing_launch(argv)
     return main(argv)
 
