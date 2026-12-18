@@ -14,10 +14,12 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/cordanaLLM/praetor/internal/testsupport"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -69,8 +71,8 @@ func ruffS603Findings(waived []string, entries []Exception, today time.Time) []s
 // refuses a file larger than the bound (util.ErrFileTooLarge) and a file that is not regular, such
 // as a folder, a FIFO or a device (util.ErrNotRegularFile, before any open, so a named pipe cannot
 // block the reader), and joins the close error into its answer. A tracked file that is gone from
-// the working tree (a staged deletion, or a link whose target is gone) holds no waiver: no body
-// and no error.
+// the working tree (deleted there while the index still lists it, or a link whose target is gone)
+// holds no waiver: no body and no error.
 func readRuffS603File(path string) ([]byte, error) {
 	body, err := util.ReadFileLimited(path, maxRuffS603Bytes)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -205,123 +207,250 @@ func TestRuffS603WaiverPattern(t *testing.T) {
 	}
 }
 
-// ruffS603ReadCase is one row of TestReadRuffS603File. setup builds the path to read below dir
-// and skips the row, with its reason, where the platform cannot build it. want is the body the
-// reader must return (nil where it must return none), wantErr the sentinel its error must wrap
-// (nil where it must return no error).
+// ruffS603WaiverLine is one Python line that carries a noqa S603 waiver.
+const ruffS603WaiverLine = "x = f()  # noqa: S603\n"
+
+// ruffS603WithinLimit bounds one reader or scan call in these tests. A reader that opens a FIFO
+// blocks in open(2), which no context can interrupt, so a regression fails the test at this limit
+// and does not hang the test binary (HISS-02).
+const ruffS603WithinLimit = 30 * time.Second
+
+// ruffS603Plant puts one kind of file at path, where no file exists yet. A platform that cannot
+// hold the kind skips the test with its reason (HISS-21), never passes the row.
+type ruffS603Plant func(t testing.TB, path string)
+
+// ruffS603PlantBody returns a plant that writes body to a regular file.
+func ruffS603PlantBody(body []byte) ruffS603Plant {
+	return func(t testing.TB, path string) {
+		t.Helper()
+		if err := os.WriteFile(path, body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// ruffS603PlantFolder makes an empty folder. The reader only stats it, so mode 0o600 serves.
+func ruffS603PlantFolder(t testing.TB, path string) {
+	t.Helper()
+	if err := os.Mkdir(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ruffS603PlantDanglingLink makes a symbolic link whose target does not exist. Windows may refuse
+// a link without a privilege, so the row is skipped there with that reason; any other platform
+// that refuses fails the test, so a host that cannot build the row never passes it silently.
+func ruffS603PlantDanglingLink(t testing.TB, path string) {
+	t.Helper()
+	if err := os.Symlink(path+".gone", path); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symbolic links need a privilege on Windows: %v", err)
+		}
+		t.Fatal(err)
+	}
+}
+
+// ruffS603ReadCase is one row of TestReadRuffS603File. plant builds the file the reader reads (nil
+// leaves the path empty). want is the body the reader must return (nil where it must return none),
+// wantErr the sentinel its error must wrap (nil where it must return no error).
 type ruffS603ReadCase struct {
 	name    string
-	setup   func(t *testing.T, dir string) string
+	plant   ruffS603Plant
 	want    []byte
 	wantErr error
 }
 
-// ruffS603Absent names a path below dir that no file holds.
-func ruffS603Absent(_ *testing.T, dir string) string {
-	return filepath.Join(dir, "absent.py")
-}
-
-// ruffS603Body returns a setup that writes body to a regular file below dir and names it.
-func ruffS603Body(body []byte) func(t *testing.T, dir string) string {
-	return func(t *testing.T, dir string) string {
-		t.Helper()
-		path := filepath.Join(dir, "body.py")
-		if err := os.WriteFile(path, body, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return path
-	}
-}
-
-// ruffS603Folder names a folder below dir.
-func ruffS603Folder(t *testing.T, dir string) string {
-	t.Helper()
-	path := filepath.Join(dir, "folder.py")
-	if err := os.Mkdir(path, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return path
-}
-
-// ruffS603FIFO names a named pipe below dir. A FIFO cannot sit at a filesystem path on Windows,
-// so the row is skipped there with that reason (HISS-21); the folder row still covers the refusal
-// of a non-regular file on every platform. A mkfifo that is missing or that does not create a
-// named pipe skips the row as well, never passes it.
-func ruffS603FIFO(t *testing.T, dir string) string {
-	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("a FIFO cannot sit at a filesystem path on Windows; the folder row covers the refusal of a non-regular file there")
-	}
-	path := filepath.Join(dir, "pipe.py")
-	if _, err := util.RunCommand(t.Context(), "", "mkfifo", path); err != nil {
-		t.Skipf("mkfifo unavailable on this platform: %v", err)
-	}
-	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeNamedPipe == 0 {
-		t.Skipf("mkfifo did not create a named pipe on this platform (%v)", err)
-	}
-	return path
-}
-
-// ruffS603DanglingLink names a symbolic link below dir whose target does not exist.
-func ruffS603DanglingLink(t *testing.T, dir string) string {
-	t.Helper()
-	path := filepath.Join(dir, "dangling.py")
-	if err := os.Symlink(filepath.Join(dir, "gone.py"), path); err != nil {
-		t.Skipf("symbolic links unavailable on this platform: %v", err)
-	}
-	return path
-}
-
-// readRuffS603Within runs readRuffS603File on its own goroutine and fails the test when it does
-// not return in time, so a reader that opens a FIFO fails here at the limit and does not hang the
-// test binary (HISS-02).
-func readRuffS603Within(t *testing.T, path string) ([]byte, error) {
-	t.Helper()
-	const limit = 10 * time.Second
-	type answer struct {
-		body []byte
-		err  error
-	}
-	done := make(chan answer, 1)
-	go func() {
-		body, err := readRuffS603File(path)
-		done <- answer{body, err}
-	}()
-	select {
-	case got := <-done:
-		return got.body, got.err
-	case <-time.After(limit):
-		t.Fatalf("readRuffS603File(%q) did not return within %s", path, limit)
-		return nil, nil
-	}
-}
-
 // Positive: a small regular file and one of exactly the bound return their body. Negative: a file
 // one byte over the bound, a folder and a FIFO each fail with their util sentinel and return no
-// body. Boundary: maxRuffS603Bytes passes and maxRuffS603Bytes+1 fails; an absent file (a staged
-// deletion) and a link whose target is gone return no body and no error, since they hold no
-// waiver, and that answer must not swallow the other refusals.
+// body. Boundary: maxRuffS603Bytes passes and maxRuffS603Bytes+1 fails; an absent file (a tracked
+// file deleted on disk) and a link whose target is gone return no body and no error, since they
+// hold no waiver, and that answer must not swallow the other refusals.
 func TestReadRuffS603File(t *testing.T) {
-	small := []byte("x = f()  # noqa: S603\n")
+	small := []byte(ruffS603WaiverLine)
 	atBound := bytes.Repeat([]byte("a"), maxRuffS603Bytes)
 	overBound := bytes.Repeat([]byte("a"), maxRuffS603Bytes+1)
 	cases := []ruffS603ReadCase{
-		{"small regular file returns its body", ruffS603Body(small), small, nil},
-		{"file of exactly the bound returns its body", ruffS603Body(atBound), atBound, nil},
-		{"file one byte over the bound is refused", ruffS603Body(overBound), nil, util.ErrFileTooLarge},
-		{"absent file holds no waiver", ruffS603Absent, nil, nil},
-		{"link whose target is gone holds no waiver", ruffS603DanglingLink, nil, nil},
-		{"folder is refused", ruffS603Folder, nil, util.ErrNotRegularFile},
-		{"FIFO is refused without opening it", ruffS603FIFO, nil, util.ErrNotRegularFile},
+		{"small regular file returns its body", ruffS603PlantBody(small), small, nil},
+		{"file of exactly the bound returns its body", ruffS603PlantBody(atBound), atBound, nil},
+		{"file one byte over the bound is refused", ruffS603PlantBody(overBound), nil, util.ErrFileTooLarge},
+		{"absent file holds no waiver", nil, nil, nil},
+		{"link whose target is gone holds no waiver", ruffS603PlantDanglingLink, nil, nil},
+		{"folder is refused", ruffS603PlantFolder, nil, util.ErrNotRegularFile},
+		{"FIFO is refused without opening it", testsupport.MakeFIFO, nil, util.ErrNotRegularFile},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := readRuffS603Within(t, tc.setup(t, t.TempDir()))
+			path := filepath.Join(t.TempDir(), "x.py")
+			if tc.plant != nil {
+				tc.plant(t, path)
+			}
+			var got []byte
+			err := testsupport.RunWithin(t, ruffS603WithinLimit, func() error {
+				var readErr error
+				got, readErr = readRuffS603File(path)
+				return readErr
+			})
 			if !errors.Is(err, tc.wantErr) {
 				t.Errorf("error = %v, want one wrapping %v", err, tc.wantErr)
 			}
 			if (got == nil) != (tc.want == nil) || !bytes.Equal(got, tc.want) {
 				t.Errorf("body = %d bytes (nil: %v), want %d bytes (nil: %v)", len(got), got == nil, len(tc.want), tc.want == nil)
+			}
+		})
+	}
+}
+
+// ruffS603ScanFiles is the count of tracked Python files in the repository ruffS603ScanRepo builds.
+const ruffS603ScanFiles = 3
+
+// ruffS603ScanRepo makes a git repository that tracks three Python files (sub/a.py holds a noqa
+// S603 line, sub/b.py and x.py hold none) and one text file that holds the same line and is no
+// Python file. Every file is regular, on disk and in the index; a test then changes x.py on disk.
+func ruffS603ScanRepo(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	testsupport.InitGitRepoWithOrigin(t, root, "")
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a folder the test writes files into needs the owner execute bit; 0o700 is least privilege
+	if err := os.Mkdir(filepath.Join(root, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	files := [][2]string{
+		{"sub/a.py", ruffS603WaiverLine},
+		{"sub/b.py", "y = 1\n"},
+		{"x.py", "z = 2\n"},
+		{"notes.txt", ruffS603WaiverLine},
+	}
+	add := []string{"add", "--"}
+	for index := 0; index < len(files); index++ {
+		ruffS603PlantBody([]byte(files[index][1]))(t, filepath.Join(root, filepath.FromSlash(files[index][0])))
+		add = append(add, files[index][0])
+	}
+	testsupport.RunFixtureGit(t, root, add)
+	return root
+}
+
+// ruffS603ReplaceTracked removes x.py from disk in the repository root, which still tracks it as a
+// regular file, and plants plant in its place; a nil plant leaves the path empty.
+func ruffS603ReplaceTracked(t *testing.T, root string, plant ruffS603Plant) {
+	t.Helper()
+	path := filepath.Join(root, "x.py")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if plant != nil {
+		plant(t, path)
+	}
+}
+
+// ruffS603ScanCase is one row of TestTrackedRuffS603Paths. plant replaces the tracked x.py on disk
+// (nil deletes it, the deletion not staged). wantErr is the sentinel the scan's error must wrap
+// (nil where it must return none), wantCount the Python files it counts and wantWaived the slash
+// paths it lists; a failed scan counts none and lists none.
+type ruffS603ScanCase struct {
+	name       string
+	plant      ruffS603Plant
+	wantErr    error
+	wantCount  int
+	wantWaived []string
+}
+
+// Positive: regular files count and list their waived path, in slash form below a folder, and a
+// waiver in x.py is listed after it. Negative: a tracked file that is over the bound, a folder or
+// a FIFO on disk fails the whole scan with its util sentinel, no count and no list, though a waived
+// file precedes it; a scan that skipped it would pass a waiver it never read. Boundary: a file of
+// exactly the bound is read; a tracked file deleted on disk and a link whose target is gone hold no
+// waiver and fail nothing; the count is the Python files only, not the text file that holds the
+// same line.
+func TestTrackedRuffS603Paths(t *testing.T) {
+	waiver := []byte(ruffS603WaiverLine)
+	atBound := bytes.Repeat([]byte("a"), maxRuffS603Bytes)
+	overBound := bytes.Repeat([]byte("a"), maxRuffS603Bytes+1)
+	only := []string{"sub/a.py"}
+	cases := []ruffS603ScanCase{
+		{"regular files list the waived one", ruffS603PlantBody([]byte("z = 3\n")), nil, ruffS603ScanFiles, only},
+		{"regular file with a waiver is listed after it", ruffS603PlantBody(waiver), nil, ruffS603ScanFiles, []string{"sub/a.py", "x.py"}},
+		{"file of exactly the bound is read", ruffS603PlantBody(atBound), nil, ruffS603ScanFiles, only},
+		{"file deleted on disk holds no waiver", nil, nil, ruffS603ScanFiles, only},
+		{"link whose target is gone holds no waiver", ruffS603PlantDanglingLink, nil, ruffS603ScanFiles, only},
+		{"file one byte over the bound fails the scan", ruffS603PlantBody(overBound), util.ErrFileTooLarge, 0, nil},
+		{"folder fails the scan", ruffS603PlantFolder, util.ErrNotRegularFile, 0, nil},
+		{"FIFO fails the scan without opening it", testsupport.MakeFIFO, util.ErrNotRegularFile, 0, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := ruffS603ScanRepo(t)
+			ruffS603ReplaceTracked(t, root, tc.plant)
+			ctx, cancel := context.WithTimeout(t.Context(), ruffS603GitTimeout)
+			defer cancel()
+			var count int
+			var waived []string
+			err := testsupport.RunWithin(t, ruffS603WithinLimit, func() error {
+				var scanErr error
+				count, waived, scanErr = trackedRuffS603Paths(ctx, root)
+				return scanErr
+			})
+			if !errors.Is(err, tc.wantErr) {
+				t.Errorf("error = %v, want one wrapping %v", err, tc.wantErr)
+			}
+			if count != tc.wantCount || !slices.Equal(waived, tc.wantWaived) {
+				t.Errorf("count = %d, waived = %q, want %d and %q", count, waived, tc.wantCount, tc.wantWaived)
+			}
+		})
+	}
+}
+
+// ruffS603RootAt returns a root builder that plants plant at a fresh path below the test's
+// temporary folder; a nil plant leaves the path missing.
+func ruffS603RootAt(plant ruffS603Plant) func(t *testing.T) string {
+	return func(t *testing.T) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "root")
+		if plant != nil {
+			plant(t, path)
+		}
+		return path
+	}
+}
+
+// ruffS603RootNoRepo is a root that is a folder and no git repository.
+func ruffS603RootNoRepo(t *testing.T) string {
+	t.Helper()
+	return t.TempDir()
+}
+
+// ruffS603ListCase is one row of TestTrackedRuffS603PathsListingFails; root builds the root the
+// scan lists.
+type ruffS603ListCase struct {
+	name string
+	root func(t *testing.T) string
+}
+
+// Negative: a root that cannot be listed (missing, a regular file, a folder outside any
+// repository) fails the scan with the listing error, no count and no list; a scan that answered
+// empty would read as a repository without waivers. The hermetic git environment stops the search
+// for a repository above the fixture folder, so a checkout that encloses the temporary folder
+// cannot answer for it.
+func TestTrackedRuffS603PathsListingFails(t *testing.T) {
+	cases := []ruffS603ListCase{
+		{"missing root", ruffS603RootAt(nil)},
+		{"root that is a regular file", ruffS603RootAt(ruffS603PlantBody([]byte("x = 1\n")))},
+		{"folder that is no repository", ruffS603RootNoRepo},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := tc.root(t)
+			ctx, err := util.WithCommandEnvironment(t.Context(), testsupport.HermeticGitEnv(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(ctx, ruffS603GitTimeout)
+			defer cancel()
+			count, waived, err := trackedRuffS603Paths(ctx, root)
+			if err == nil || !strings.Contains(err.Error(), "list tracked Python files") {
+				t.Errorf("error = %v, want the listing error", err)
+			}
+			if count != 0 || waived != nil {
+				t.Errorf("count = %d, waived = %q, want 0 and nil", count, waived)
 			}
 		})
 	}
