@@ -623,6 +623,72 @@ func TestWorkstationInstall_Negative_SymlinkedSettingsAreStatedNotFailed(t *test
 	fixture.assertSymlinkLeftAlone(t, "refresh", realFile, true)
 }
 
+// notTextSettings is a settings file the read contract refuses without a symlink: invalid UTF-8.
+const notTextSettings = "{\"env\": {}}\n\xff\xfe"
+
+// assertNotTextRowFailed fails unless row is a failed row that carries the read error, not the
+// symlink refusal's manual step, and the settings file kept its bytes.
+func (f controllerEnvFixture) assertNotTextRowFailed(t *testing.T, label string, row controllerEnvRow) {
+	t.Helper()
+	if row.Status != controllerEnvFailed || !strings.Contains(row.Detail, "UTF-8 text") || strings.Contains(row.Detail, "by hand") {
+		t.Errorf("%s: row = %+v, want a failed row with the read error", label, row)
+	}
+	if got := readFixtureFile(t, f.home, ".claude/settings.json"); got != notTextSettings {
+		t.Errorf("%s: the settings file changed: %q", label, got)
+	}
+}
+
+// TestControllerEnv_Negative_NonTextSettingsFailControllerEnvAndInstall verifies the split the
+// controller-checkout guide states: a settings file that is not UTF-8 text is a failed row with
+// the read error and a non-zero exit from `clients controller-env` and from a workstation
+// install, where a symlink is a refused row that keeps the install's exit code.
+func TestControllerEnv_Negative_NonTextSettingsFailControllerEnvAndInstall(t *testing.T) {
+	fixture := newControllerEnvFixture(t, true)
+	writeFixtureFile(t, fixture.home, ".claude/settings.json", notTextSettings)
+	report, err := fixture.run(t, "apply", "--out", filepath.Join(fixture.root, "apply"))
+	if err == nil || report.Status != controllerEnvFailed {
+		t.Errorf("apply over non-text settings = %+v, %v; want a failed report and an error", report, err)
+	}
+	fixture.assertNotTextRowFailed(t, "apply", controllerEnvRowFor(t, report, clientsetup.Claude))
+	if _, verifyErr := fixture.run(t, "verify"); verifyErr == nil {
+		t.Error("verify over non-text settings exited zero")
+	}
+	result := workstation.Result{ManifestPath: filepath.Join(fixture.root, "config", "install.json"),
+		Manifest: config.InstallManifest{Version: config.InstallManifestVersion}}
+	out, err := captureStdout(t, func() error {
+		return reportWorkstationInstall(context.Background(), result, operatorSettingsFlags{workstation: fixture.common[1]}, fixture.home)
+	})
+	var installed workstationInstallReport
+	if err == nil || json.Unmarshal([]byte(out), &installed) != nil || installed.ControllerEnv == nil {
+		t.Fatalf("install over non-text settings = %v\n%s; want the rows printed and an error", err, out)
+	}
+	if installed.ControllerEnv.Status != controllerEnvFailed {
+		t.Errorf("install report status = %q, want %q", installed.ControllerEnv.Status, controllerEnvFailed)
+	}
+	fixture.assertNotTextRowFailed(t, "install", controllerEnvRowFor(t, *installed.ControllerEnv, clientsetup.Claude))
+	assertControllerEnvBackups(t, result.ManifestPath, 0)
+}
+
+// TestWorkstationRefresh_Negative_NonTextSettingsFailTheRefresh verifies the refresh half of the
+// same guide statement: a settings file that is not UTF-8 text prints a failed row and returns
+// the error from `workstation install --if-stale`.
+func TestWorkstationRefresh_Negative_NonTextSettingsFailTheRefresh(t *testing.T) {
+	dir, head, manifestPath := refreshFixture(t)
+	writeManifestAt(t, manifestPath, head)
+	fixture := newControllerEnvFixture(t, true)
+	writeFixtureFile(t, fixture.home, ".claude/settings.json", notTextSettings)
+	out, err := captureStdout(t, func() error {
+		return runWorkstationInstall(context.Background(), []string{"--if-stale", "--source", dir,
+			"--workstation-config", fixture.common[1], "--home", fixture.home})
+	})
+	var refreshed workstationRefreshReport
+	if err == nil || json.Unmarshal([]byte(out), &refreshed) != nil || refreshed.ControllerEnv == nil {
+		t.Fatalf("refresh over non-text settings = %v\n%s; want the rows printed and an error", err, out)
+	}
+	fixture.assertNotTextRowFailed(t, "refresh", controllerEnvRowFor(t, *refreshed.ControllerEnv, clientsetup.Claude))
+	assertControllerEnvBackups(t, manifestPath, 0)
+}
+
 // expiredContext is a context whose deadline passed a minute ago, as a build that used the
 // whole install bound leaves it.
 func expiredContext(t *testing.T) context.Context {

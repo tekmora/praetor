@@ -159,23 +159,77 @@ func TestControllerCheckout_Boundary_GuidesLimitStopGuaranteeToGovernedRepositor
 		"controller-checkout.md": "in governed repositories only",
 		"agent-hooks.md":         "in a governed repository,",
 	} {
-		raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "guides", guide))
-		if err != nil {
-			t.Fatal(err)
-		}
-		var named []string
-		for _, paragraph := range strings.Split(string(raw), "\n\n") {
-			if strings.Contains(paragraph, "`confineSessionRole`") {
-				named = append(named, strings.Join(strings.Fields(paragraph), " "))
-			}
-		}
-		if len(named) != 1 {
-			t.Fatalf("%s: %d paragraphs name confineSessionRole, want the one stop-event paragraph", guide, len(named))
-		}
+		paragraph := stopEventParagraph(t, guide)
 		for _, want := range [...]string{qualifier, "ungoverned repository", "no stop-time channel message"} {
-			if !strings.Contains(named[0], want) {
-				t.Errorf("%s: the stop-event paragraph does not say %q: %s", guide, want, named[0])
+			if !strings.Contains(paragraph, want) {
+				t.Errorf("%s: the stop-event paragraph does not say %q: %s", guide, want, paragraph)
 			}
 		}
+	}
+}
+
+// stopEventParagraph returns the one paragraph of a guide that names confineSessionRole, with
+// its whitespace collapsed, and fails when there is not exactly one.
+func stopEventParagraph(t *testing.T, guide string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "guides", guide))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var named []string
+	for _, paragraph := range strings.Split(string(raw), "\n\n") {
+		if strings.Contains(paragraph, "`confineSessionRole`") {
+			named = append(named, strings.Join(strings.Fields(paragraph), " "))
+		}
+	}
+	if len(named) != 1 {
+		t.Fatalf("%s: %d paragraphs name confineSessionRole, want the one stop-event paragraph", guide, len(named))
+	}
+	return named[0]
+}
+
+// stopClientsWithoutMessage names the display name both guides use for each
+// client that has a stop row but no final message to judge. A new such client fails the test
+// below until it is named here and in the guides.
+var stopClientsWithoutMessage = map[string]string{"agy": "Antigravity"}
+
+// TestControllerCheckout_Boundary_GuidesNameStopClientsWithoutAFinalMessage keeps both guides from
+// promising the stop-time channel message to every client: each client whose stop row exists but
+// whose payload carries no final message is named in the stop-event paragraph of each guide with
+// the engine's own skip reason.
+func TestControllerCheckout_Boundary_GuidesNameStopClientsWithoutAFinalMessage(t *testing.T) {
+	for _, guide := range [...]string{"controller-checkout.md", "agent-hooks.md"} {
+		paragraph := stopEventParagraph(t, guide)
+		for _, row := range registrationTable {
+			if _, judged := questionTools[row.Client]; row.Event != EventStop || judged {
+				continue
+			}
+			name, ok := stopClientsWithoutMessage[row.Client]
+			if !ok {
+				t.Fatalf("%s has a stop row and no final message: name it in stopClientsWithoutMessage and the guides", row.Client)
+			}
+			reason := evaluateStopQuestionForRole(row, Canonical{Return: proseQuestion}, sessionRole{outside: true}).Reason
+			for _, want := range [...]string{name, "`" + reason + "`"} {
+				if reason == "" || !strings.Contains(paragraph, want) {
+					t.Errorf("%s: the stop-event paragraph does not say %q (reason %q): %s", guide, want, reason, paragraph)
+				}
+			}
+		}
+	}
+}
+
+// TestControllerCheckout_Boundary_AgyStopOutsideIsAStatedSkip verifies the engine side of that
+// guide sentence: in a governed checkout other than the controller's, an agy stop is a stated
+// skip and exits zero, even when the payload carries a field shaped like a final message.
+func TestControllerCheckout_Boundary_AgyStopOutsideIsAStatedSkip(t *testing.T) {
+	root, other, base := stopQuestionHost(t)
+	outside := overlayEnv(base, map[string]string{ControllerCheckoutEnv: other})
+	payload := commandPayload(t, map[string]any{"executionNum": 1, "terminationReason": "model_stop", "last_assistant_message": proseQuestion})
+	in := stopInvocation("agy", root, outside, payload)
+	in.Policy = policy(t)
+	got := Run(context.Background(), in)
+	stderr := string(got.Stderr)
+	if got.ExitCode != 0 || !strings.Contains(stderr, "agy stop payload carries no final message") || strings.Contains(stderr, "checkout differs") {
+		t.Errorf("agy stop outside the controller checkout: %s, want a stated skip", got)
 	}
 }

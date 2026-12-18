@@ -66,9 +66,13 @@ an ASK or DECISION line to the controller:
 The `stop` event follows the same comparison (`confineSessionRole`, same file), in governed
 repositories only: the stop row skips a repository without `.standards.yaml`, so a non-worker
 session in an ungoverned repository gets no stop-time channel message (the question-tool refusal
-above still applies there, because it runs before the governed-root skip). A closing prose
-question in a governed checkout other than the controller's is denied once with the same channel
-and not the question tool, which that checkout refuses:
+above still applies there, because it runs before the governed-root skip). The check reads the
+final message the client hands its stop hook, so it reaches Claude Code, Codex and Gemini CLI
+only: the Antigravity stop payload carries no message text, so its stop row is a stated skip
+(`agy stop payload carries no final message, prose questions not judged`) in every checkout, and
+a client without a stop row gets no stop-time check at all. A closing prose question from one of
+the three, in a governed checkout other than the controller's, is denied once with the same
+channel and not the question tool, which that checkout refuses:
 
 ```text
 [BLOCKED BY HISS] checkout differs from PRAETOR_CONTROLLER_CHECKOUT: final message asks operator in prose; send questions as ASK or DECISION lines to controller, or restate without question mark
@@ -123,12 +127,17 @@ and merge function there, and the projection, the report and `controller-env ver
   settings file named in another letter case counts as the settings file. An overlap is refused
   before anything is created, so no folder appears at the settings path.
   The read contract of `clients apply` holds: a settings file that is a symlink or not UTF-8
-  text is refused and reported, never replaced. The same holds for the folder that holds it
-  (`~/.claude` as a symlink). `clients controller-env` reports such a client as `failed` with
-  a non-zero exit. A workstation install or refresh lists it as `refused`, with the manual step
-  (set the variable in the `env` member of the file the symlink points to, or replace the
-  symlink with a regular file) in the row's `detail`, and keeps the exit code of the install:
-  a host that keeps its settings behind a symlink is a stated decision, not a failing schedule.
+  text is never read into a plan or replaced. The same holds for the folder that holds it
+  (`~/.claude` as a symlink). The exit code depends on the cause. A symlink is a stated
+  refusal: `clients controller-env` reports the client as `failed` with a non-zero exit, while
+  a workstation install or refresh lists it as `refused`, with the manual step (set the
+  variable in the `env` member of the file the symlink points to, or replace the symlink with
+  a regular file) in the row's `detail`, and keeps the exit code of the install: a host that
+  keeps its settings behind a symlink is a stated decision, not a failing schedule. A file
+  that is not UTF-8 text is a failed read on every path: the row is `failed` with the read
+  error in `detail` (`observe settings: source must be UTF-8 text without NUL bytes`), the
+  report still prints, and `clients controller-env`, a workstation install and a refresh all
+  exit non-zero, because a damaged file is not a decision.
 - Known gap: the hook runs only where the question-tool row is registered, which adoption does
   per repository ([agent hooks](agent-hooks.md#worker-session-question-refusal)); a checkout that
   has not adopted it keeps the tool.
