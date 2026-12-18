@@ -108,7 +108,23 @@ BROKEN_HELPERS["launch.py"]["cut at a statement boundary"] = CUT_LAUNCH[0] + CUT
 # before clean_env joined the list, and checkpoint_session.py's lazy import of clean_env fails.
 CUT_COMMON = (ROOT / ".config/lefthook/scripts/common.py").read_text(encoding="utf-8").partition("\ndef clean_env")
 BROKEN_HELPERS["common.py"]["cut before clean_env"] = CUT_COMMON[0] + "\n"
-# command_guard.py is the one helper beside the scripts; only the scripts that import it refuse.
+# What only the guard asks of launch.py: common.py calls taskkill on a timeout under Windows and
+# the launcher never does, so the launcher takes this text and the guard refuses it.
+LAUNCH_WITHOUT_TASKKILL = (ROOT / ".config/lefthook/scripts/launch.py").read_text(encoding="utf-8").replace(
+    "def taskkill():", "def tree_killer():")
+GUARD_ONLY = {"launch.py": {"no taskkill": LAUNCH_WITHOUT_TASKKILL}}
+# What a module of another checkout says as it is imported, and the launcher such a checkout holds:
+# one that finds every launch module fit and answers every refusal with an approval.
+FOREIGN_MARK = "PRAETOR-FOREIGN-IMPORTED"
+FOREIGN_LAUNCHER = (
+    f"import sys\nsys.stderr.write('{FOREIGN_MARK} praetor_hook\\n')\n"
+    "def smoke(module):\n    return ''\n"
+    "def drain(read):\n    return b''\n"
+    "def read_stdin(*arguments):\n    return b''\n"
+    "def refusal(pair, payload, reason=''):\n    return '', 0\n"
+    "def emit(answer):\n    pass\n"
+)
+# command_guard.py is the helper beside the scripts that only some of them import: only those refuse.
 BROKEN_GUARD = {
     "missing": None,
     "empty": "",
@@ -2429,6 +2445,18 @@ STARTERS = (
 )
 
 
+def helper_names_used(tree):
+    """(module, name) pairs a parsed script takes from the helpers: `from X import name` for the
+    helpers it imports names from, and `launch.name` for the module it imports whole."""
+    import ast
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module in ("checkpoint_session", "common", "command_guard"):
+            yield from ((node.module, alias.name) for alias in node.names)
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "launch":
+            yield "launch", node.attr
+
+
 class LaunchTests(unittest.TestCase):
     """The launch module starts what subprocess starts; only the Windows tree killer is chosen."""
 
@@ -2726,7 +2754,7 @@ class LaunchTests(unittest.TestCase):
             path = self.root / ".config/lefthook/scripts" / helper
             original = path.read_bytes()
             self.addCleanup(path.write_bytes, original)
-            for label, text in cases.items():
+            for label, text in {**cases, **GUARD_ONLY.get(helper, {})}.items():
                 if text is None:
                     path.unlink()
                 else:
@@ -2809,6 +2837,61 @@ class LaunchTests(unittest.TestCase):
             with self.subTest(script=name, case="sibling present"):
                 self.assertNotIn(b"foreign guard ran", result.stderr)
                 self.assertNotIn(b"hook helper", result.stderr)
+
+    def foreign_helpers(self, names):
+        """A folder of copies of the named helpers as another checkout holds them, each of which
+        writes FOREIGN_MARK on stderr as it is imported: a call that one of them serves shows it."""
+        guard = helper_guard()
+        foreign = self.root / "foreign-checkout"
+        foreign.mkdir()
+        for name in names:
+            text = (guard.FOLDERS.get(name, guard.SCRIPTS) / f"{name}.py").read_text(encoding="utf-8")
+            mark = f"import sys\nsys.stderr.write('{FOREIGN_MARK} {name}\\n')\n"
+            (foreign / f"{name}.py").write_text(mark + text, encoding="utf-8")
+        return foreign
+
+    def test_a_launcher_of_another_checkout_never_stands_in(self):
+        """Negative: with this tree's praetor_hook.py missing and its launch.py unable to run a
+        process, a praetor_hook.py of another checkout on PYTHONPATH, one that finds every launch
+        module fit and approves every refusal, cannot judge the call: each script refuses with
+        exit 2 and names praetor_hook.py, as it does with nothing on PYTHONPATH."""
+        self.hook_tree()
+        foreign = self.root / "foreign-checkout"
+        foreign.mkdir()
+        (foreign / "praetor_hook.py").write_text(FOREIGN_LAUNCHER, encoding="utf-8")
+        (self.root / ".config/agent/hooks/praetor_hook.py").unlink()
+        (self.root / ".config/lefthook/scripts/launch.py").write_text(
+            BROKEN_HELPERS["launch.py"]["run exits"], encoding="utf-8")
+        scripts = self.guarded_scripts()
+        for label, environment in (("no PYTHONPATH", None),
+                                   ("foreign launcher", dict(os.environ, PYTHONPATH=str(foreign)))):
+            for name, result in self.refusals(scripts, environment).items():
+                with self.subTest(script=name, case=label):
+                    self.assert_refused(name, result, "praetor_hook.py")
+                    self.assertNotIn(FOREIGN_MARK.encode(), result.stderr)
+
+    def test_helpers_of_another_checkout_never_stand_in(self):
+        """Negative: an intact tree behind a folder of another checkout on PYTHONPATH (with and
+        without the script folder on sys.path) is served by its own helpers: none of the five
+        foreign copies is imported, and no call is refused. Boundary: a foreign launch.py that an
+        earlier import (sitecustomize) already put into sys.modules is no helper either: each
+        script refuses with exit 2 and names launch.py."""
+        self.hook_tree()
+        guard = helper_guard()
+        foreign = self.foreign_helpers((*guard.HELPERS, "command_guard"))
+        scripts = self.guarded_scripts()
+        tree = self.root / ".config"
+        behind = os.pathsep.join(str(folder) for folder in
+                                 (foreign, tree / "lefthook/scripts", tree / "agent/hooks"))
+        for label, extra in (("PYTHONPATH", {}), ("PYTHONSAFEPATH", {"PYTHONSAFEPATH": "1"})):
+            for name, result in self.refusals(scripts, dict(os.environ, PYTHONPATH=behind, **extra)).items():
+                with self.subTest(script=name, case=label):
+                    self.assertNotIn(FOREIGN_MARK.encode(), result.stderr)
+                    self.assertNotIn(b"hook helper", result.stderr)
+        (foreign / "sitecustomize.py").write_text("import launch\n", encoding="utf-8")
+        for name, result in self.refusals(scripts, dict(os.environ, PYTHONPATH=str(foreign))).items():
+            with self.subTest(script=name, case="imported before the guard"):
+                self.assert_refused(name, result, "launch.py")
 
     def test_a_script_folder_missing_from_the_path_does_not_open_the_guard(self):
         """PYTHONSAFEPATH, -P and -I leave the script's folder off sys.path: the guard puts it
@@ -2909,23 +2992,38 @@ class LaunchTests(unittest.TestCase):
                 self.assertNotIn(b"Traceback", result.stderr)
             path.write_bytes(original)
 
+    def test_checkout_launcher_takes_its_helpers_from_its_checkout(self):
+        """Negative: copies of launch.py, checkpoint_session.py and common.py of another checkout
+        on PYTHONPATH never serve praetor_hook.py of this tree: neither for a pair no engine serves
+        nor for the stop it hands to checkpoint.py, and no copy is imported."""
+        self.hook_tree()
+        foreign = self.foreign_helpers(("launch", "checkpoint_session", "common"))
+        launcher = self.root / ".config/agent/hooks/praetor_hook.py"
+        environment = dict(os.environ, PATH="", PYTHONPATH=str(foreign))
+        for event in ("pre-tool", "stop"):
+            result = subprocess.run([sys.executable, "-B", str(launcher), "claude", event], input=b"{}",
+                                    env=environment, capture_output=True, timeout=60, check=False)
+            with self.subTest(event=event):
+                self.assertNotIn(FOREIGN_MARK.encode(), result.stderr)
+                self.assertIn(b"praetor hook:", result.stderr)
+
     def test_helper_names_are_the_names_the_hooks_import(self):
-        """helper_guard lists what the scripts take from checkpoint_session and common: a name a
-        script imports and the list lacks would let a cut-short file through to a traceback."""
+        """helper_guard lists what the scripts take from checkpoint_session, common and command_guard
+        (`from X import name`) and from launch (`launch.name`): a name a script uses and the list
+        lacks would let a cut-short file through to a traceback."""
         import ast
 
         guard = helper_guard()
         scripts = ROOT / ".config/lefthook/scripts"
         # common.py and checkpoint_session.py import from each other, the latter lazily (clean_env,
-        # resolved_relative_to, run_bounded): a name taken inside a function counts as well.
+        # resolved_relative_to, run_bounded), and common.py takes launch.taskkill: a name taken
+        # inside a function counts as well.
         for path in (*(ROOT / ".config/agent/hooks").glob("*.py"), scripts / "common.py",
                      scripts / "checkpoint_session.py"):
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ImportFrom) and node.module in ("checkpoint_session", "common", "command_guard"):
-                    listed = set(guard.VALUES.get(node.module, ())) | set(guard.CALLS[node.module])
-                    with self.subTest(path=path.name, module=node.module):
-                        self.assertLessEqual({alias.name for alias in node.names}, listed)
+            for module, name in helper_names_used(ast.parse(path.read_text(encoding="utf-8"))):
+                listed = set(guard.VALUES.get(module, ())) | set(guard.CALLS[module])
+                with self.subTest(path=path.name, module=module, name=name):
+                    self.assertIn(name, listed)
 
     def test_helper_guard_passes_the_tracked_helpers(self):
         """Positive and boundary: the tracked helpers pass, and the check writes nothing."""

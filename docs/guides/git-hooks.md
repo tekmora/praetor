@@ -439,11 +439,15 @@ cites no private record), and one `.standards.yaml` exception entry per copy bac
 the reason. `test_launch_starts_one_process_under_one_waiver` in `test_hooks.py`
 holds both copies to one start and one waiver, and `TestRuffS603WaiversHaveLiveEntries` in
 `internal/config` fails on a tracked Python file whose `noqa` line has no live entry, on an expired
-entry and on an entry whose file holds no such line; it reads comment text, not tokens, and the
-forms ruff reads as a waiver of S603 all count (`# NOQA: S603`, `#noqa:S603`, and the bare `# noqa`
-that suppresses every rule on its line), while a code list ruff refuses as invalid does not; its two
-known limits (a string that holds the comment form matches, the file-level `# ruff: noqa: S603`
-form does not) are stated in its doc comment. An S603 entry names one file by path, never a glob,
+entry and on an entry whose file holds no such line. It reads comment text, not tokens. The forms
+ruff 0.17.6 reads as a waiver of S603 count: the named form in any case (`# NOQA: S603`,
+`#noqa:S603`), the bare `# noqa` that suppresses every rule on its line, a `#` or a line end (LF or a
+lone CR) right after the word, and any Unicode white space (the `White_Space` property, such as a
+no-break space) where ruff skips white space. A code list ruff refuses as invalid does not count. A
+few lines that ruff does not read as a waiver (`# noqa: E501 explain S603`, `# noqa: S603.`) still
+match and then demand an entry, the safe side. Its two known limits (a string that holds the comment
+form matches, the file-level `# ruff: noqa: S603` form does not) and each form it probes are in its
+doc comment and in `TestRuffS603WaiverPattern`. An S603 entry names one file by path, never a glob,
 like a HISS-11 entry (`ValidateExceptions` refuses it). Only the
 Windows tree killer is chosen by the module: the system directory Windows names
 (`GetSystemDirectoryW` through `ctypes`), or `SystemRoot/System32` where Windows cannot answer,

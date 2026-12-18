@@ -23,18 +23,32 @@ import (
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
-// ruffS603Waiver matches a ruff noqa comment that suppresses S603, as ruff 0.17 reads it: the named
-// form alone or among other codes, separated by commas or spaces, in any case of "noqa"
-// ("# NOQA: S603", "#noqa:S603", "# noqa : S603"); and the bare form, which suppresses every rule on
-// its line ("# noqa", "#noqa", "# type: ignore  # noqa", "# noqa because"). A code list that ruff
-// refuses as invalid suppresses nothing and does not match: an empty one ("# noqa:"), a code in lower
-// case ("# noqa: s603"), and a separator other than a colon ("# noqa; S603", "# noqa-S603"). It reads
-// text, not Python tokens, and its limits are known: the words without the hash (a document, a string
-// without "#") are no waiver, but a string literal that holds the whole comment form still matches
-// and then needs an entry like a real waiver (a finding for a file that holds none), and the
-// file-level form `# ruff: noqa: S603` does not match at all, so a file waived that way is not seen.
-// launch.py's waiver is the line form, and this repository holds no string of the comment form.
-var ruffS603Waiver = regexp.MustCompile(`(?m)#[ \t]*(?i:noqa)(?:[ \t]*:[^#\r\n]*\bS603\b|[ \t]*\r?$|[ \t]+[^: \t\r\n])`)
+// ruffS603Space is one character of white space that ruff 0.17.6 skips inside a noqa comment: the
+// Unicode White_Space property (Rust char::is_whitespace, probed with `ruff check --isolated
+// --select S603`) without the line ends \r and \n, which end the comment. That is tab, VT, FF, NEL
+// and the Z categories (space, no-break space, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F,
+// U+205F, U+3000). U+180E, U+200B, U+FEFF and the controls U+001C to U+001F are none, and ruff
+// treats them as text.
+const ruffS603Space = `\t\x0b\x0c\x{85}\p{Z}`
+
+// ruffS603Waiver matches a ruff noqa comment that suppresses S603, as ruff 0.17.6 reads it: the
+// named form alone or among other codes, separated by commas or spaces, in any case of "noqa"
+// ("# NOQA: S603", "#noqa:S603", "# noqa : S603", "# noqa:S603#why"); and the bare form, which
+// suppresses every rule on its line, when the word ends at white space, a "#" or the end of the line
+// ("# noqa", "#noqa", "# noqa# why", "# type: ignore  # noqa", "# noqa because"). White space is
+// ruffS603Space, and a line ends at "\n" or at a lone "\r" as well. A code list that ruff refuses as
+// invalid suppresses nothing and does not match: an empty one ("# noqa:"), a code in lower case
+// ("# noqa: s603"), and a separator other than a colon ("# noqa; S603", "# noqa-S603"). Where ruff
+// reads a code list more strictly than this reads it ("# noqa: E501 explain S603", "# noqa: S603.",
+// "# noqa::S603"), the form still matches and then demands an entry for a line that waives nothing:
+// the safe side. It reads text, not Python tokens, and its limits are known: the words without the
+// hash (a document, a string without "#") are no waiver, but a string literal that holds the whole
+// comment form still matches and then needs an entry like a real waiver (a finding for a file that
+// holds none), and the file-level form `# ruff: noqa: S603` does not match at all, so a file waived
+// that way is not seen. launch.py's waiver is the line form, and this repository holds no string of
+// the comment form.
+var ruffS603Waiver = regexp.MustCompile(strings.NewReplacer("{space}", ruffS603Space).Replace(
+	`#[{space}]*(?i:noqa)(?:[{space}]*:[^#\r\n]*\bS603\b|[{space}]*(?:[\r\n#]|\z)|[{space}]+[^:\r\n{space}])`))
 
 const (
 	// maxRuffS603Files bounds the tracked Python files the reader lists and reads (HISS-02).
@@ -225,47 +239,101 @@ func TestRuffS603FindingsEachDirection(t *testing.T) {
 // a separator other than the colon) do not. Boundary: S603 at the end of the line matches, S6030
 // does not; the bare form at the end of a CRLF line and of the text matches, "noqa" glued to
 // letters does not.
+// ruffS603WaiverRows are the lines TestRuffS603WaiverPattern reads: want is whether the pattern
+// matches, which is whether ruff 0.17.6 suppresses S603 on the line, except for the rows marked
+// as the safe side or as a known limit. Each white space and comment form was probed with
+// `uvx ruff@0.17.6 check --isolated --select S603` on `args = input()` and `subprocess.run(args)`
+// with the row as the comment.
+var ruffS603WaiverRows = []struct {
+	line string
+	want bool
+}{
+	{"x = f()  # noqa: S603", true},
+	{"x = f()  # noqa: S603 2026-12-17 answer-id", true},
+	{"x = f()  # noqa: E501, S603", true},
+	{"x = f()  # noqa: E501 S603", true},
+	{"x = f()  #noqa:S603", true},
+	{"x = f()  # noqa : S603", true},
+	{"x = f()  # noqa  : S603", true},
+	{"x = f()  # NOQA: S603", true},
+	{"x = f()  # NoQa:S603", true},
+	{"x = f()  # noqa", true},
+	{"x = f()  #noqa", true},
+	{"x = f()  # NOQA", true},
+	{"x = f()  # noqa some words", true},
+	{"x = f()  # noqa  # another comment", true},
+	{"x = f()  # type: ignore  # noqa", true},
+	{"x = f()  # noqa  \ny = 1\n", true},
+	{"x = f()  # noqa\r\ny = 1\r\n", true},
+	{"x = f()  # noqa: S603\r\n", true},
+	{"x = f()  # noqa: S607", false},
+	{"x = f()  # noqa: S6030", false},
+	{"x = f()  # noqa: E501", false},
+	{"x = f()  # noqa: E501  # S603 elsewhere", false},
+	{"x = f()  # noqa:", false},
+	{"x = f()  # noqa: s603", false},
+	{"x = f()  # noqa; S603", false},
+	{"x = f()  # noqa-S603", false},
+	{"x = f()  # noqax", false},
+	{"x = f()  # nonoqa", false},
+	{`"noqa: S603"`, false},
+	{`"noqa"`, false},
+	// A "#" ends the word "noqa" as white space does: the bare form, and a code list that a
+	// later "#" cuts short.
+	{"x = f()  # noqa# reason", true},
+	{"x = f()  #noqa#", true},
+	{"x = f()  # noqa #", true},
+	{"x = f()  # noqa:S603#why", true},
+	{"x = f()  # noqa: S603,", true},
+	{"x = f()  # noqa: E501# S603", false},
+	// A lone CR ends a line as LF does: the bare form at its end, and a code list that stops there.
+	{"x = f()  # noqa\ry = 1\r", true},
+	{"x = f()  # noqa\r", true},
+	{"x = f()  # noqa: S603\ry = 1\r", true},
+	{"x = f()  # noqa: E501\r# S603\r", false},
+	// Unicode white space (Rust char::is_whitespace) may stand between the hash and the word, before
+	// the colon, after it and after a bare word: tab, VT, FF, NEL, no-break space, U+1680, U+2000,
+	// U+200A, U+2028, U+2029, U+202F, U+205F and U+3000. ruff reads each as a waiver.
+	{"x = f()  #\u00a0noqa: S603", true},
+	{"x = f()  #\u000cnoqa: S603", true},
+	{"x = f()  #\u000bnoqa: S603", true},
+	{"x = f()  #\u0085noqa: S603", true},
+	{"x = f()  #\u3000noqa: S603", true},
+	{"x = f()  # noqa\u00a0words", true},
+	{"x = f()  # noqa\u00a0: S603", true},
+	{"x = f()  # noqa:\u00a0S603", true},
+	{"x = f()  # noqa\u00a0", true},
+	{"x = f()  # noqa\u1680words", true},
+	{"x = f()  # noqa\u2000: S603", true},
+	{"x = f()  # noqa\u200awords", true},
+	{"x = f()  # noqa\u2028words", true},
+	{"x = f()  # noqa\u2029: S603", true},
+	{"x = f()  # noqa\u202fwords", true},
+	{"x = f()  # noqa\u205f: S603", true},
+	{"x = f()  # noqa\u3000words", true},
+	// What is no white space to ruff: U+180E, U+200B, U+FEFF and the controls U+001C and U+001F.
+	{"x = f()  #\u180enoqa: S603", false},
+	{"x = f()  # noqa\u180e: S603", false},
+	{"x = f()  # noqa\u200bwords", false},
+	{"x = f()  # noqa\ufeff", false},
+	{"x = f()  #\u001cnoqa: S603", false},
+	{"x = f()  # noqa\u001fwords", false},
+	// The safe side: ruff reads these code lists as invalid or cuts them short and waives
+	// nothing, and the pattern still matches, so the line needs an entry like a waiver.
+	{"x = f()  # noqa: E501 explain S603", true},
+	{"x = f()  # noqa: S603.", true},
+	{"x = f()  # noqa: S603/S607", true},
+	{"x = f()  # noqa::S603", true},
+	{"x = f()  # noqa: -S603", true},
+	{"x = f()  # noqa: S603:", true},
+	// The known limits of reading text: a string holding the comment form matches, and the
+	// file-level form does not.
+	{`x = "# noqa: S603"`, true},
+	{"# ruff: noqa: S603", false},
+}
+
 func TestRuffS603WaiverPattern(t *testing.T) {
-	cases := []struct {
-		line string
-		want bool
-	}{
-		{"x = f()  # noqa: S603", true},
-		{"x = f()  # noqa: S603 2026-12-17 answer-id", true},
-		{"x = f()  # noqa: E501, S603", true},
-		{"x = f()  # noqa: E501 S603", true},
-		{"x = f()  #noqa:S603", true},
-		{"x = f()  # noqa : S603", true},
-		{"x = f()  # noqa  : S603", true},
-		{"x = f()  # NOQA: S603", true},
-		{"x = f()  # NoQa:S603", true},
-		{"x = f()  # noqa", true},
-		{"x = f()  #noqa", true},
-		{"x = f()  # NOQA", true},
-		{"x = f()  # noqa some words", true},
-		{"x = f()  # noqa  # another comment", true},
-		{"x = f()  # type: ignore  # noqa", true},
-		{"x = f()  # noqa  \ny = 1\n", true},
-		{"x = f()  # noqa\r\ny = 1\r\n", true},
-		{"x = f()  # noqa: S603\r\n", true},
-		{"x = f()  # noqa: S607", false},
-		{"x = f()  # noqa: S6030", false},
-		{"x = f()  # noqa: E501", false},
-		{"x = f()  # noqa: E501  # S603 elsewhere", false},
-		{"x = f()  # noqa:", false},
-		{"x = f()  # noqa: s603", false},
-		{"x = f()  # noqa; S603", false},
-		{"x = f()  # noqa-S603", false},
-		{"x = f()  # noqax", false},
-		{"x = f()  # nonoqa", false},
-		{`"noqa: S603"`, false},
-		{`"noqa"`, false},
-		// The known limits of reading text: a string holding the comment form matches, and the
-		// file-level form does not.
-		{`x = "# noqa: S603"`, true},
-		{"# ruff: noqa: S603", false},
-	}
-	for _, tc := range cases {
+	for _, tc := range ruffS603WaiverRows {
 		if got := ruffS603Waiver.MatchString(tc.line); got != tc.want {
 			t.Errorf("%q matches = %v, want %v", tc.line, got, tc.want)
 		}
