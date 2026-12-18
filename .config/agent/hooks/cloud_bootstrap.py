@@ -37,8 +37,9 @@ if __name__ == "__main__":  # an uncaught import error exits 1, which a client r
         detail = " ".join(shown.split())[:300 - len(head) - len(tail)]
         try:
             sys.stderr.write(head + detail + tail + "\n")
+            sys.stderr.flush()
         except (OSError, ValueError, AttributeError):  # a stderr that cannot take it takes none
-            pass
+            sys.stderr = None  # dropped: its flush at exit would fail again (exit 120, not 2)
         code = 2
     if code is not None:
         sys.exit(code)

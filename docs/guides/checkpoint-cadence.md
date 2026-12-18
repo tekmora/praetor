@@ -150,7 +150,31 @@ generation: the stop that follows judges every recent worktree, and it puts the 
 reads the record, removing a lock whose owner process is gone (where a process can be asked) or that is
 older than the longest stop, 90 seconds, so a clean stop with no newer refusal clears it as usual
 (`test_a_claimed_marker_stays_visible_until_a_stop_settles_it`,
-`test_a_lock_of_a_stop_that_is_gone_is_recovered_by_the_next_stop`). When the session environment variable is absent or no readable session
+`test_a_lock_of_a_stop_that_is_gone_is_recovered_by_the_next_stop`). A claim goes back as the marker with
+a hard link, never over a marker that a newer refusal made meanwhile: that marker stays and the claim goes,
+and a link that fails for any other reason leaves the claim, which the next recovery puts back
+(`test_a_restore_never_puts_an_older_marker_over_a_newer_refusal`,
+`test_a_recovery_never_puts_a_claim_over_a_newer_marker`). A lock dated in the future is as stale as
+an old one on every platform (`test_a_lock_dated_in_the_future_is_stale_on_every_platform`), so the clock is
+read after the lock: a live stop's lock made in between is never dated in the future
+(`test_the_age_of_a_lock_is_judged_by_a_clock_read_after_the_lock_was`); a lock token
+nobody can read (undecodable bytes, no number, a number no process has) is judged by its age alone, and the
+stop that meets it finishes with its verdict (`test_a_lock_token_nobody_can_read_is_judged_by_its_age`,
+`test_a_stop_that_meets_a_lock_nobody_can_read_still_gives_its_verdict`). A process id is the id of one
+process namespace, so a stop of another namespace that shares the Git directory (a container) reads as gone
+while it lives: where stops run in more than one namespace, the 90 seconds are the bound that holds. A
+generation file that holds no number (empty, a letter, more than 20 digits) is written again with a fresh
+even number by the recovery once no live stop holds the lock, so it cannot leave the marker unresolved for
+good (`test_a_generation_file_that_holds_no_number_is_written_again`). The claim folder is shared by every
+session, so the stop that unlinks a claim, and the recovery of every stop, remove what nothing reads any
+more: the temporary file of a generation write that was killed (once it is 90 seconds old), and the
+generation file of a marker that does not stand (once nobody touched it for a day), at most 256 entries
+at a time
+(`test_a_thousand_claim_cycles_leave_the_claim_folder_bounded`,
+`test_what_nothing_reads_any_more_leaves_the_claim_folder_by_age`). A generation file is not removed with
+the claim itself: a reader that read it absent before a claim and absent again after it could not tell
+that a claim ran between its reads, and a file that is written again after a removal starts at a number
+no earlier file held. When the session environment variable is absent or no readable session
 record exists (such as during manual stop runs or for clients without a session
 id), the evaluator falls back to judging linked worktrees with Git admin-file
 activity in the last 24 hours, and reports `worktree ownership unknown: judged by

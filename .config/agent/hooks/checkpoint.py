@@ -44,15 +44,31 @@ def say(head, detail="", tail=""):
     head and tail are the fixed words and stay whole; detail (an error text) is put on one line
     (one_line) and cut to the room they leave. A stderr that cannot take the line (closed, so that
     sys.stderr is None, or a broken pipe) takes none, and nothing is raised: the exit 2 of the
-    refusal never depends on it. HISS-19: this repeats helper_guard.py's say with the standard
-    library alone, for the call whose guard cannot load; test_checkpoint.py holds both equal."""
+    refusal never depends on it, and the stream that failed is dropped (sys.stderr is None) so that
+    its flush at exit cannot fail again and end the process with exit 120. HISS-19: this repeats
+    helper_guard.py's say with the standard library alone, for the call whose guard cannot load;
+    test_checkpoint.py holds both equal."""
     room = max(0, DETAIL_LIMIT - len(head) - len(tail))
     line = (head + one_line(detail)[:room] + tail)[:DETAIL_LIMIT]
     try:
         sys.stderr.write(line + "\n")
         sys.stderr.flush()
     except (OSError, ValueError, AttributeError):
-        pass
+        sys.stderr = None
+
+
+def say_text(text):
+    """Write text to stderr as say does, best effort, but keep its lines and its length.
+
+    The diagnostics of this adapter (the first 1000 characters of an error: the restore advice of a
+    missing tool is one) must not be cut to the one 300-character line say writes. A stderr that
+    cannot take the text takes none, and is dropped (sys.stderr is None) so that its flush at exit
+    cannot end the call with exit 120, nor an exception with exit 1: the exit 2 stays."""
+    try:
+        sys.stderr.write(text)  # caveman:not-applicable untrusted-passthrough
+        sys.stderr.flush()
+    except (OSError, ValueError, AttributeError):
+        sys.stderr = None
 
 
 def read_payload(timeout=2):
@@ -317,7 +333,7 @@ def _prepare_session(payload, root, budget, stopping):
     try:
         session_hash = prepare_checkpoint_session(payload, root, budget, stopping)
     except (HookError, OSError, ValueError) as error:
-        print("Praetor checkpoint adapter: " + str(error)[:1000], file=sys.stderr)
+        say_text("Praetor checkpoint adapter: " + str(error)[:1000] + "\n")
         return None
     return {SESSION_ENV: session_hash} if session_hash else None
 
@@ -411,7 +427,7 @@ def main():
             )  # The backstop is printing; let it finish and exit.
         return 0
     except (HookError, OSError, TypeError, ValueError) as error:
-        print("Praetor checkpoint adapter: " + str(error)[:1000], file=sys.stderr)
+        say_text("Praetor checkpoint adapter: " + str(error)[:1000] + "\n")
         return 2
 
 

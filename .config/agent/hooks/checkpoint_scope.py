@@ -24,12 +24,13 @@ if __name__ == "__main__":  # command_guard cannot refuse while it is only being
         detail = " ".join(shown.split())[:300 - len(head) - len(tail)]
         try:
             sys.stderr.write(head + detail + tail + "\n")
+            sys.stderr.flush()
         except (OSError, ValueError, AttributeError):  # a stderr that cannot take it takes none
-            pass
+            sys.stderr = None  # dropped: its flush at exit would fail again (exit 120, not 2)
         code = 2
     if code is not None:
         sys.exit(code)
-from command_guard import check_job
+from command_guard import check_job, say
 
 
 def main():
@@ -43,5 +44,5 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except (OSError, ValueError) as error:
-        print("Praetor batch scope bridge: " + str(error)[:1000], file=sys.stderr)
+        say("Praetor batch scope bridge: " + str(error)[:1000] + "\n")
         sys.exit(2)

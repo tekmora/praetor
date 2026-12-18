@@ -85,7 +85,7 @@ CALLS = {
         "run_bounded",
         "session_root",
     ),
-    "command_guard": ("check", "check_job", "main"),
+    "command_guard": ("check", "check_job", "main", "say"),
     "praetor_hook": ("drain", "emit", "read_stdin", "refusal", "smoke"),
 }
 VALUES = {
@@ -414,7 +414,7 @@ def record_refusal(payload, receipt=False):
     marker is said and goes no further."""
     line = unchecked_launch(payload) if receipt else ""
     if line:
-        say(line)
+        say(line)  # caveman:not-applicable untrusted-passthrough
     try:
         mark_incomplete(payload_document(payload))
     except Exception as error:  # noqa: BLE001  a marker that cannot be left must not cost the halt
@@ -527,12 +527,14 @@ def say(head, detail="", tail=""):
 
     A stderr that cannot take it (closed, so that sys.stderr is None, or a broken pipe) takes no
     line, and nothing is raised: the exit code and the answer on stdout a refused call owes never
-    depend on it."""
+    depend on it. The stream that failed is dropped (sys.stderr is None): the bytes of the failed
+    line stay in its buffer, and the flush at exit would fail again and end the process with exit
+    120, whatever exit code the refusal chose."""
     try:
         sys.stderr.write(fit(head, detail, tail) + "\n")
         sys.stderr.flush()
     except (OSError, ValueError, AttributeError):
-        pass
+        sys.stderr = None
 
 
 def printable(value):

@@ -24,8 +24,9 @@ if __name__ == "__main__":  # an uncaught import error exits 1, which a client r
         detail = " ".join(shown.split())[:300 - len(head) - len(tail)]
         try:
             sys.stderr.write(head + detail + tail + "\n")
+            sys.stderr.flush()
         except (OSError, ValueError, AttributeError):  # a stderr that cannot take it takes none
-            pass
+            sys.stderr = None  # dropped: its flush at exit would fail again (exit 120, not 2)
         code = 2
     if code is not None:
         sys.exit(code)
@@ -67,17 +68,31 @@ def payload_cwd(payload: bytes):
     return value.get("cwd") if isinstance(value, dict) else None
 
 
+def say(text: str) -> None:
+    """Write text to stderr, best effort: the exit 2 of a refused call never depends on it.
+
+    A stderr that cannot take it (closed, so that sys.stderr is None, or a broken pipe) takes none,
+    and the stream that failed is dropped (sys.stderr is None): left in place, an exception here
+    would end the call with exit 1, which a client reads as "go on", and the flush at exit of its
+    unwritten bytes with exit 120. Unlike helper_guard.py's say, the text is not cut or put on one
+    line: the diagnostic of the shared job that rejected a call is the reason the agent reads, and
+    it keeps its lines (at most MAX_DIAGNOSTIC bytes of it)."""
+    try:
+        sys.stderr.write(text)  # caveman:not-applicable untrusted-passthrough
+        sys.stderr.flush()
+    except (OSError, ValueError, AttributeError):
+        sys.stderr = None
+
+
 def overrun() -> int:
-    sys.stderr.write(f"Praetor: shared hook policy gave no answer within {GUARD_LIMIT} s; "
-                     "call refused.\n")
-    sys.stderr.flush()
+    say(f"Praetor: shared hook policy gave no answer within {GUARD_LIMIT} s; call refused.\n")
     return 2
 
 
 def check_job(payload: bytes, job: str, marker: bytes) -> int:
     """Return blocking exit code 2 for every failed or unavailable check."""
     if not payload or len(payload) > MAX_INPUT:
-        sys.stderr.write("Praetor: missing or oversized before-tool input.\n")
+        say("Praetor: missing or oversized before-tool input.\n")
         return 2
     backstop = refuse_after(GUARD_LIMIT, overrun)
     try:
@@ -91,7 +106,7 @@ def run_job(payload: bytes, job: str, marker: bytes, budget: HookBudget) -> int:
     try:
         require_tool("lefthook")
     except HookError as error:
-        sys.stderr.write(str(error) + "\n")
+        say(str(error) + "\n")
         return 2
     try:
         cwd = session_root(ROOT, payload_cwd(payload), budget)
@@ -104,8 +119,8 @@ def run_job(payload: bytes, job: str, marker: bytes, budget: HookBudget) -> int:
             output.seek(0)
             diagnostic = output.read(MAX_DIAGNOSTIC)
             if result.returncode or marker not in diagnostic.splitlines():
-                sys.stderr.write("Praetor: shared hook policy rejected this tool call.\n"
-                                 + diagnostic.decode(errors="replace"))
+                say("Praetor: shared hook policy rejected this tool call.\n"
+                    + diagnostic.decode(errors="replace"))
                 return 2
     except FileNotFoundError as error:
         diagnostic = (
@@ -113,10 +128,10 @@ def run_job(payload: bytes, job: str, marker: bytes, budget: HookBudget) -> int:
             if error.filename == "lefthook"
             else f"Praetor: shared hook policy unavailable: {error}"
         )
-        sys.stderr.write(diagnostic + "\n")
+        say(diagnostic + "\n")
         return 2
     except (HookError, OSError, subprocess.TimeoutExpired) as error:
-        sys.stderr.write(f"Praetor: shared hook policy unavailable: {error}\n")
+        say(f"Praetor: shared hook policy unavailable: {error}\n")
         return 2
     return 0
 

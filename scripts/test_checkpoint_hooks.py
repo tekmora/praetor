@@ -644,12 +644,14 @@ class NativeLefthook(unittest.TestCase):
                                      r"(        #[^\n]*\n)*"
                                      r"(        (head|tail|room|shown|detail) = [^\n]*\n)*"
                                      # The line is written by the script's own try (a stderr that
-                                     # cannot take it takes none, and exit 2 stays), or, in the
-                                     # adapter, by its say, which does the same.
+                                     # cannot take it takes none and is dropped, so that its flush at
+                                     # exit cannot end the call with 120, and exit 2 stays), or, in
+                                     # the adapter, by its say, which does the same.
                                      r"(        try:\n            sys\.stderr\.write\(head \+ detail \+ tail \+ "
                                      r'"\\n"\)\n'
+                                     r"            sys\.stderr\.flush\(\)\n"
                                      r"        except \(OSError, ValueError, AttributeError\):[^\n]*\n"
-                                     r"            pass\n"
+                                     r"            sys\.stderr = None[^\n]*\n"
                                      r'|        say\("Praetor: helper_guard\.py missing or unusable \(", error,\n'
                                      r'            "\); call refused\. Rerun praetorctl adopt\."\)\n)'
                                      r"(        mark_without_guard\(\)\n)?"

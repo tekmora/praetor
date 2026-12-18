@@ -26,6 +26,7 @@ func sourceInput(path string, format config.RegisterSourceFormat, selector strin
 func writeSourceFile(t *testing.T, root, path, body string) {
 	t.Helper()
 	abs := filepath.Join(root, filepath.FromSlash(path))
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- fixture directories need owner traversal.
 	if err := os.MkdirAll(filepath.Dir(abs), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -199,6 +200,54 @@ func TestExtractPythonMessageWrittenToStderr(t *testing.T) {
 		result.Sources[2].Text != "next: {value}" ||
 		result.Sources[3].Text != "input: {value}.\nblock: {value}.\n" {
 		t.Fatalf("stderr message not decoded: %+v", result.Sources)
+	}
+}
+
+func TestExtractPythonSayWriterLiterals(t *testing.T) {
+	root := t.TempDir()
+	input := sourceInput("hooks/check.py", config.SourceFormatPython, "")
+	writeSourceFile(t, root, "hooks/check.py", "def say(head, detail=\"\", tail=\"\"):\n"+
+		"    sys.stderr.write(head)  # caveman:not-applicable untrusted-passthrough\n\n\n"+
+		"say(\"planted: result is pass.\")\n"+
+		"say(\"block: \" + reason, detail, \"; next: stop.\")\n"+
+		"say(f\"input: {path}.\\n\")\n"+
+		"say_text(\"adapter: \" + str(error)[:1000] + \"\\n\")\n"+
+		"say(\n    \"multi: line\",\n    detail,\n)\n"+
+		"say(line)  # caveman:not-applicable untrusted-passthrough\n"+
+		"launcher.say(\"a call of another object's method\")\n"+
+		"    def say_text(self, text):\n        return text\n")
+	result, err := ExtractInputs(t.Context(), root, []config.RegisterSourceInput{input})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"head", "planted: result is pass.", "block: {value}{value}; next: stop.", "input: {value}.\n",
+		"adapter: {value}\n", "multi: line{value}", "line"}
+	if len(result.Sources) != len(want) {
+		t.Fatalf("say writer calls: got %d sources, want %d: %+v", len(result.Sources), len(want), result.Sources)
+	}
+	for index, text := range want {
+		if result.Sources[index].Text != text {
+			t.Errorf("source %d = %q, want %q", index, result.Sources[index].Text, text)
+		}
+	}
+	if result.Applicable != 5 || result.NotApplicable != 2 {
+		t.Fatalf("say writer coverage: applicable=%d not-applicable=%d", result.Applicable, result.NotApplicable)
+	}
+}
+
+func TestExtractPythonSayComputedOutputRequiresClassification(t *testing.T) {
+	root := t.TempDir()
+	input := sourceInput("hooks/check.py", config.SourceFormatPython, "")
+	for _, call := range []string{"say(line)", "say_text(str(error))", "say(head, detail)"} {
+		writeSourceFile(t, root, "hooks/check.py", call+"\n")
+		if _, err := ExtractInputs(t.Context(), root, []config.RegisterSourceInput{input}); err == nil ||
+			!strings.Contains(err.Error(), "computed output requires") {
+			t.Errorf("unclassified computed %s accepted: %v", call, err)
+		}
+	}
+	writeSourceFile(t, root, "hooks/check.py", "say(\"unterminated: \n")
+	if _, err := ExtractInputs(t.Context(), root, []config.RegisterSourceInput{input}); err == nil {
+		t.Error("an unterminated say literal was accepted")
 	}
 }
 
@@ -1281,6 +1330,7 @@ func TestExtractRejectsSymlinkedSourcePaths(t *testing.T) {
 		t.Fatalf("direct symlink source accepted: %v", err)
 	}
 
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- fixture directories need owner traversal.
 	if err := os.Mkdir(filepath.Join(root, "hooks"), 0o700); err != nil {
 		t.Fatal(err)
 	}

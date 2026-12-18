@@ -37,8 +37,9 @@ that is the agent's second (the first keeps the agent running, its row held), as
 beside this file in a checkout, to mark the row doomed (leave_doomed_marker) and the engine evicts
 it before any live agent's binding. What a refusal leaves undone is said on a best-effort basis: a
 notice or a marker that fails is one stderr line, never a change of the answer (note_undone). Every
-line a refusal writes is one printable line of at most DETAIL_LIMIT characters (fit), and a stderr
-that cannot take it takes none (say): the exit code and the answer on stdout stay the refusal's.
+line the launcher writes (a refusal, the usage line, a skip, the fall back to the adapter, an engine
+that did not answer) is one printable line of at most DETAIL_LIMIT characters (fit), and a stderr
+that cannot take it takes none (say): the exit code and the answer on stdout stay the call's.
 
 The AGY plugin carries a byte-identical copy of this file at
 .agents/plugins/praetor/praetor_hook.py: AGY runs a plugin's hooks from the plugin directory,
@@ -221,12 +222,15 @@ def say(head, detail="", tail=""):
     """Write fit(head, detail, tail) to stderr as one line.
 
     A stderr that cannot take it (closed, so that sys.stderr is None, or a broken pipe) takes no
-    line, and nothing is raised: the answer a refusal owes, and its exit code, never depend on it."""
+    line, and nothing is raised: the answer a refusal owes, and its exit code, never depend on it.
+    The stream that failed is dropped (sys.stderr is None): the bytes of the failed line stay in its
+    buffer, and the flush at exit would fail again and end the process with exit 120, whatever
+    exit code the call chose. Every line the launcher writes goes through here."""
     try:
         sys.stderr.write(fit(head, detail, tail) + "\n")
         sys.stderr.flush()
     except (OSError, ValueError, AttributeError):
-        pass
+        sys.stderr = None
 
 
 def printable(value):
@@ -347,7 +351,7 @@ def note_undone(pair, payload):
     try:
         line = unchecked_launch(pair, payload)
         if line:
-            say(line)
+            say(line)  # caveman:not-applicable untrusted-passthrough
         leave_doomed_marker(pair, payload)
     # SystemExit is no Exception: a guard whose mark_doomed exits would end the hook with its own
     # exit code, and 1 is the one a client reads as "go on".
@@ -361,7 +365,7 @@ def refuse_missing_launch(argv):
 
     The reason line is followed by what the refusal left undone (note_undone), and the answer is
     given whatever that costs."""
-    say(REFUSED)
+    say(REFUSED)  # caveman:not-applicable protocol-marker
     if not well_formed(argv):
         return 2
     payload = drain(read_stdin)
@@ -477,7 +481,7 @@ def serve(engine, pair, run=None, argv=None, payload=None):
         reason = f"{engine} did not answer within {limit} s"
     except OSError as error:
         reason = f"{engine} could not start: {error}"
-    sys.stderr.write("praetor hook: " + reason[:1000] + "\n")
+    say("praetor hook: ", reason)
     # The engine gave no verdict. Exit 1 is a fault the native clients report without
     # blocking; AGY gets its allow answer instead, because no exit code is documented for it.
     return proceed(pair, 1)
@@ -494,10 +498,9 @@ def proceed(pair, code):
 
 def skip(pair, engines):
     checked = "checked " + ", ".join(engines) if engines else "no praetorctl is built or installed"
-    sys.stderr.write(
-        f"praetor hook: no engine serves {' '.join(pair)} ({checked}); gate unenforced "
-        "until bin/praetorctl rebuilt (make hook-cli) or engine reinstalled "
-        "(make dev-install), skipped\n")
+    say(f"praetor hook: no engine serves {' '.join(pair)} (", checked,
+        "); gate unenforced until bin/praetorctl rebuilt (make hook-cli) or engine reinstalled "
+        "(make dev-install), skipped")
     return proceed(pair, 0)
 
 
@@ -520,9 +523,8 @@ def fall_back(argv, adapter, run, stdin):
     the engine's, so it is not enforced on this path. An adapter that refuses (exit 2) a stop
     that already continued once would hold the agent in a loop, whatever the reason: that stop
     is halted instead, as refusal does."""
-    sys.stderr.write(
-        f"praetor hook: no engine serves {' '.join(argv)}; falling back to {adapter.name} "
-        "(checkpoint and ledger only, prose questions not judged)\n")
+    say(f"praetor hook: no engine serves {' '.join(argv)}; falling back to ", adapter.name,
+        " (checkpoint and ledger only, prose questions not judged)")
     payload = drain(stdin.read if stdin is not None else read_stdin)
     code = serve(str(adapter), argv, run, [sys.executable, "-B", str(adapter)], payload)
     if code != 2 or not continued(argv, payload):
@@ -536,7 +538,7 @@ def fall_back(argv, adapter, run, stdin):
 def main(argv, root=ROOT, which=shutil.which, run=None, stdin=None):
     if not well_formed(argv):
         # A malformed registration is not skew; it fails closed, as the engine does.
-        sys.stderr.write("praetor hook: usage: praetor_hook.py <client> <event>\n")
+        say("praetor hook: usage: praetor_hook.py <client> <event>")
         return 2
     engines = candidates(root, which)
     for engine in engines:
