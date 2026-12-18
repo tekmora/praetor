@@ -8,9 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -64,25 +62,15 @@ func ruffS603Findings(waived []string, entries []Exception, today time.Time) []s
 	return findings
 }
 
-// readRuffS603File returns the body of one tracked file, or an error when it is larger than the
-// bound. A tracked file that is gone from the working tree (a staged deletion) holds no waiver.
+// readRuffS603File returns the body of one tracked file through util.ReadFileLimited, which
+// refuses a file larger than the bound and joins the close error into its answer. A tracked file
+// that is gone from the working tree (a staged deletion) holds no waiver.
 func readRuffS603File(path string) ([]byte, error) {
-	file, err := os.Open(path)
+	body, err := util.ReadFileLimited(path, maxRuffS603Bytes)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = file.Close() }()
-	body, err := io.ReadAll(io.LimitReader(file, maxRuffS603Bytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(body) > maxRuffS603Bytes {
-		return nil, fmt.Errorf("%s exceeds %d bytes", path, maxRuffS603Bytes)
-	}
-	return body, nil
+	return body, err
 }
 
 // trackedRuffS603Paths returns how many tracked Python files root holds and the slash paths among
