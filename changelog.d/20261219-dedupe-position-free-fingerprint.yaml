@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: changed
+title: Foreign clone fingerprints no longer depend on line positions, so an edit above an excused clone keeps its HISS-19 entry valid; `praetorctl dedupe rekey --write .` moves entries recorded under the old position-bound hash
+breaking: true

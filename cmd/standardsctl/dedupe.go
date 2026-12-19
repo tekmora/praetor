@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/dedupe"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 func runDedupe(args []string) error {
@@ -30,6 +32,8 @@ func runDedupe(args []string) error {
 		return runDedupeScan(subArgs)
 	case "cadence":
 		return runDedupeCadence(subArgs)
+	case "rekey":
+		return runDedupeRekey(subArgs)
 	default:
 		if isHelpToken(sub) {
 			printDedupeUsage()
@@ -46,6 +50,80 @@ func printDedupeUsage() {
 	fmt.Println("                                     Scan repository for AST clones and utility sprawl")
 	fmt.Println("  cadence [--threshold=20] [--added-lines=1000] [--added-files=10] [--record]")
 	fmt.Println("                                     Trigger a sweep every N commits or on Go source growth")
+	fmt.Println("  " + dedupeRekeySynopsis)
+	fmt.Println("                                     Move HISS-19 fingerprints from prior foreign group hashes to current ones")
+}
+
+// dedupeRekeySynopsis is the argument form of `dedupe rekey`, shared by the dedupe usage and its -h output.
+const dedupeRekeySynopsis = "rekey [--write] [--path=.] [dir]"
+
+// runDedupeRekey scans the repository and moves every .standards.yaml fingerprint recorded under a foreign group's
+// prior, position-bound hash to its current hash; without --write it lists the moves and changes nothing.
+func runDedupeRekey(args []string) error {
+	fs := flag.NewFlagSet("dedupe rekey", flag.ContinueOnError)
+	pathFlag := fs.String("path", ".", "Repository root to rekey (a positional dir takes precedence)")
+	write := fs.Bool("write", false, "Rewrite .standards.yaml; without it the moves are listed only")
+	var usageErr error
+	fs.Usage = func() {
+		_, usageErr = fmt.Fprintln(fs.Output(), "Usage: praetorctl dedupe "+dedupeRekeySynopsis)
+		fs.PrintDefaults()
+	}
+	if len(args) > 0 && isHelpToken(args[0]) {
+		fs.SetOutput(os.Stdout)
+		fs.Usage()
+		return usageErr
+	}
+	positional, err := parseInterspersed(fs, args)
+	if err != nil {
+		return errors.Join(err, usageErr)
+	}
+	if len(positional) > 1 {
+		return fmt.Errorf("dedupe rekey accepts at most one directory, got %q", positional)
+	}
+	dir := positionalAt(positional, 0, *pathFlag)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+	defer cancel()
+	report, err := dedupe.ScanRepoWithOptions(ctx, dedupe.ScanOptions{RepoPath: dir})
+	if err != nil {
+		return fmt.Errorf("dedupe rekey: scan failed: %w", err)
+	}
+	return rekeyManifest(dir, report, *write)
+}
+
+// maxRekeyManifestBytes bounds the .standards.yaml read rekey takes in (HISS-02).
+const maxRekeyManifestBytes = 16 << 20
+
+// rekeyManifest applies dedupe.RekeyFingerprints to dir/.standards.yaml and prints each move.
+func rekeyManifest(dir string, report *dedupe.DedupeReport, write bool) error {
+	path := filepath.Join(dir, ".standards.yaml")
+	if report.ForeignSkipped != "" {
+		return fmt.Errorf("dedupe rekey: foreign scan skipped (%s); install the pinned jscpd first", report.ForeignSkipped)
+	}
+	data, err := util.ReadConfinedLimited(dir, ".standards.yaml", maxRekeyManifestBytes)
+	if err != nil {
+		return fmt.Errorf("dedupe rekey: %w", err)
+	}
+	groups := append(append([]dedupe.DuplicateGroup{}, report.ForeignDuplicates...), report.ForeignExcepted...)
+	rewritten, moved, err := dedupe.RekeyFingerprints(string(data), groups)
+	if err != nil {
+		return err
+	}
+	for i := 0; i < len(moved); i++ {
+		fmt.Printf("%s:%d fingerprint %s -> %s\n", path, moved[i].Line, moved[i].From, moved[i].To)
+	}
+	if len(moved) == 0 {
+		fmt.Println("0 fingerprints to move")
+		return nil
+	}
+	if !write {
+		fmt.Printf("%d fingerprint(s) to move; rerun with --write\n", len(moved))
+		return nil
+	}
+	if err := util.WriteFileAtomic(path, []byte(rewritten), 0o644); err != nil {
+		return fmt.Errorf("dedupe rekey: %w", err)
+	}
+	fmt.Printf("%d fingerprint(s) moved in %s\n", len(moved), path)
+	return nil
 }
 
 // dedupeScanSynopsis is the argument form of `dedupe scan`, shared by the dedupe usage and

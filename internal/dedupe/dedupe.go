@@ -49,8 +49,11 @@ type ExceptionEntry struct {
 
 // DuplicateGroup contains instances of duplicated code.
 type DuplicateGroup struct {
-	Language   string           `json:"language,omitempty"`
-	Hash       string           `json:"hash"`
+	Language string `json:"language,omitempty"`
+	Hash     string `json:"hash"`
+	// PriorHash is the position-bound fingerprint releases before the position-free hash gave a foreign group;
+	// dedupe rekey reads it to move exceptions entries over (order engine-dedupe-fingerprint-lines-20261219).
+	PriorHash  string           `json:"prior_hash,omitempty"`
 	LOC        int              `json:"loc"`
 	Locations  []FileLocation   `json:"locations"`
 	Exceptions []ExceptionEntry `json:"exceptions,omitempty"`
