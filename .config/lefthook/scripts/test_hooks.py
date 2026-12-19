@@ -198,6 +198,36 @@ def reap_command_group(root):
     return True
 
 
+TASKKILL_PATH = r"C:\Windows\System32\taskkill.exe"  # what shutil.which finds on Windows
+
+
+@contextlib.contextmanager
+def replaced_tree_kill(killer, tree=None, error=None):
+    """Run a hook step where no process group exists and shutil.which finds killer for taskkill.
+
+    The tree kill common._start is asked for is replaced: tree (or one that exits at once) is
+    its process, or error is raised instead; every other start is the real one, so the direct
+    kill underneath reaps the real child. Yields the list of tree-kill argv requested.
+    """
+    requested, real_start = [], common._start
+
+    def start(args, **options):
+        if args and args[0] == killer:
+            requested.append(list(args))
+            if error is not None:
+                raise error
+            return contextlib.nullcontext(tree or mock.Mock(wait=mock.Mock(return_value=0)))
+        return real_start(args, **options)
+
+    with (
+        mock.patch("common.os", _WithoutProcessGroup()),
+        mock.patch.object(common.shutil, "which", return_value=killer) as which,
+        mock.patch.object(common, "_start", side_effect=start),
+    ):
+        yield requested
+    which.assert_called_with("taskkill")
+
+
 class _WithoutProcessGroup:
     """``os`` as Windows presents it: everything except ``killpg``.
 
@@ -5658,13 +5688,28 @@ exit 1
         ``taskkill`` is replaced so the assertion is about what was requested; the direct kill
         underneath it still reaps the real child this test started.
         """
-        with (
-            mock.patch("common.os", _WithoutProcessGroup()),
-            mock.patch("common.subprocess.run") as tree,
-            self.assertRaises(HookError),
-        ):
+        requested = self.tree_kill_requests(killer=TASKKILL_PATH)
+        self.assertEqual([args[:4] for args in requested], [[TASKKILL_PATH, "/F", "/T", "/PID"]])
+
+    def tree_kill_requests(self, killer, tree=None, error=None):
+        """Time out a sleeping child under replaced_tree_kill; return the tree-kill argv asked."""
+        with replaced_tree_kill(killer, tree, error) as requested, self.assertRaises(HookError):
             run([sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.05)
-        self.assertEqual(tree.call_args.args[0][:3], ["taskkill", "/F", "/T"])
+        return requested
+
+    def test_tree_kill_runs_taskkill_by_its_absolute_path_or_not_at_all(self):
+        """S607: taskkill starts only by the path shutil.which resolves. Negative: where none is
+        found no tree kill starts, and the direct kill still reaps the child (run returns)."""
+        self.assertEqual(self.tree_kill_requests(killer=None), [])
+
+    def test_tree_kill_that_fails_or_hangs_leaves_the_direct_kill(self):
+        """Boundary: a tree kill that cannot start, or outlives its timeout (then is killed
+        itself), costs the direct kill nothing; run still ends with the child reaped."""
+        failed = self.tree_kill_requests(killer=TASKKILL_PATH, error=OSError("planted"))
+        self.assertEqual(len(failed), 1)
+        hung = mock.Mock(wait=mock.Mock(side_effect=subprocess.TimeoutExpired("taskkill", 5)))
+        self.assertEqual(len(self.tree_kill_requests(killer=TASKKILL_PATH, tree=hung)), 1)
+        hung.kill.assert_called_once_with()
 
     @unittest.skipUnless(hasattr(os, "killpg"), "Windows has no process group; _kill_bounded "
                          "asks taskkill for the tree there, as the case above proves")
@@ -5750,14 +5795,11 @@ exit 1
                 common.run_bounded([sys.executable, "-c", STUBBORN_CLI, temp],
                                    timeout=0.5, grace=0.3)
             self.assertLess(time.monotonic() - started, 0.5 + 2 * 0.3 + 1.5)
-        with (
-            mock.patch("common.os", _WithoutProcessGroup()),
-            mock.patch("common.subprocess.run") as tree,
-            self.assertRaises(HookError),
-        ):
+        tree = mock.Mock(wait=mock.Mock(return_value=0))
+        with replaced_tree_kill(TASKKILL_PATH, tree), self.assertRaises(HookError):
             common.run_bounded([sys.executable, "-c", "import time; time.sleep(10)"],
                                timeout=0.05, grace=0.3)
-        self.assertEqual(tree.call_args.kwargs["timeout"], 0.3)
+        tree.wait.assert_called_once_with(timeout=0.3)
 
     def test_refuse_after_answers_for_a_blocked_hook_unless_cancelled_or_answered(self):
         scripts = Path(common.__file__).parent

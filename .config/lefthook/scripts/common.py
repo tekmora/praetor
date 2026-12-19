@@ -242,19 +242,37 @@ def _await_group_exit(process, grace):
     return False
 
 
+def _start(args, **options):
+    """Start argv: the one process start of the hook scripts.
+
+    Every hook process starts here, as an argument list from the hook code with no shell, so ruff
+    S603 is waived on the one call below; the engine's exceptions list holds the dated entry for it
+    (answer engine-ruff-s603-generic-launch-20261217). Any other process start still fails S603.
+    """
+    return subprocess.Popen(list(args), shell=False, **options)  # noqa: S603 2026-12-19
+
+
 def _kill_process_tree(process, timeout=KILL_TREE_TIMEOUT):
-    """Kill a child and its descendants where no process group exists to signal."""
-    try:
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(process.pid)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=timeout,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        pass  # No tree killer on this host; the direct kill below is what remains.
+    """Kill a child and its descendants where no process group exists to signal.
+
+    taskkill runs by the absolute path ``shutil.which`` finds; where none is found (every host but
+    Windows) no tree killer runs, and the direct kill below is what remains, as when it fails.
+    """
+    killer = shutil.which("taskkill")
+    if killer is not None:
+        try:
+            with _start(
+                [killer, "/F", "/T", "/PID", str(process.pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ) as tree:
+                try:
+                    tree.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    tree.kill()
+        except (OSError, subprocess.SubprocessError):
+            pass  # The tree killer failed to start or stop; the direct kill below is what remains.
     process.kill()
 
 
@@ -378,7 +396,7 @@ def _bounded_output(process, timeout, maximum):
 
 def _spawn_bounded(args, cwd, env):
     """Start args in a session of its own, stdin closed and both streams piped."""
-    return subprocess.Popen(
+    return _start(
         args,
         cwd=cwd,
         env=env,
@@ -441,7 +459,7 @@ def run(
     settings = dict(os.environ if env is None else env)
     settings["PYTHONDONTWRITEBYTECODE"] = MANAGED_PROCESS_ENV["PYTHONDONTWRITEBYTECODE"]
     try:
-        with subprocess.Popen(
+        with _start(
             args,
             cwd=cwd,
             env=settings,
