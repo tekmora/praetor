@@ -9,9 +9,9 @@ import (
 // maxRekeyLines bounds the manifest lines one rekey reads (HISS-02).
 const maxRekeyLines = 200_000
 
-// fingerprintLine matches one exceptions entry fingerprint line of a manifest: indentation, the key, the hex value
-// with optional quotes, and an optional trailing comment.
-var fingerprintLine = regexp.MustCompile(`^(\s*(?:-\s+)?fingerprint:\s*"?)([0-9A-Fa-f]{8,64})("?\s*(?:#.*)?)$`)
+// fingerprintLine matches one block-style exceptions entry fingerprint line of a manifest: indentation, the key,
+// the hex value with optional double or single quotes, and an optional trailing comment.
+var fingerprintLine = regexp.MustCompile(`^(\s*(?:-\s+)?fingerprint:\s*["']?)([0-9A-Fa-f]{8,64})(["']?\s*(?:#.*)?)$`)
 
 // Rekey records one exceptions entry fingerprint moved from a group's prior hash to its current hash.
 type Rekey struct {
@@ -21,19 +21,24 @@ type Rekey struct {
 }
 
 // RekeyFingerprints rewrites every manifest fingerprint that names a foreign group by its prior, position-bound hash
-// so it names the same group by its current hash, at the same length. A fingerprint that already names a current hash
+// so it names the same group by its current hash, at the same length. fields holds the lines of the HISS-19
+// fingerprint values (config.DedupeFingerprintLines): only those lines change, and one rekey cannot read as a
+// block-style line (a flow-style entry) is refused by line rather than left stale without a word. A fingerprint that already names a current hash
 // stays; one naming no group stays for the stale-entry check to report; one naming several prior hashes is refused,
 // since the entry cannot tell which group it excused (order engine-dedupe-fingerprint-lines-20261219).
-func RekeyFingerprints(manifest string, groups []DuplicateGroup) (string, []Rekey, error) {
+func RekeyFingerprints(manifest string, groups []DuplicateGroup, fields map[int]bool) (string, []Rekey, error) {
 	lines := strings.Split(manifest, "\n")
 	if len(lines) > maxRekeyLines {
 		return "", nil, fmt.Errorf("dedupe rekey: manifest has %d lines, over the %d bound", len(lines), maxRekeyLines)
 	}
 	var moved []Rekey
 	for i := 0; i < len(lines); i++ {
+		if !fields[i+1] {
+			continue
+		}
 		parts := fingerprintLine.FindStringSubmatch(lines[i])
 		if parts == nil {
-			continue
+			return "", nil, fmt.Errorf("dedupe rekey: line %d: a fingerprint not written as one block-style line; write the entry in block style first", i+1)
 		}
 		to, err := rekeyTarget(strings.ToLower(parts[2]), groups)
 		if err != nil {
@@ -49,21 +54,27 @@ func RekeyFingerprints(manifest string, groups []DuplicateGroup) (string, []Reke
 }
 
 // rekeyTarget returns the current hash prefix for a fingerprint naming exactly one group's prior hash, or "" when
-// the fingerprint already names a current hash or names no prior hash.
+// the fingerprint already names a current hash (checked over every group first) or names no prior hash. A
+// fingerprint naming two groups' prior hashes is refused even when their current prefixes agree: the entry cannot
+// tell which group it excused.
 func rekeyTarget(fingerprint string, groups []DuplicateGroup) (string, error) {
-	target := ""
 	for i := 0; i < len(groups); i++ {
 		if strings.HasPrefix(groups[i].Hash, fingerprint) {
 			return "", nil
 		}
+	}
+	matched := -1
+	for i := 0; i < len(groups); i++ {
 		if groups[i].PriorHash == "" || !strings.HasPrefix(groups[i].PriorHash, fingerprint) {
 			continue
 		}
-		next := groups[i].Hash[:len(fingerprint)]
-		if target != "" && target != next {
+		if matched >= 0 {
 			return "", fmt.Errorf("fingerprint %s names more than one prior group hash; lengthen it from dedupe scan --json prior_hash first", fingerprint)
 		}
-		target = next
+		matched = i
 	}
-	return target, nil
+	if matched < 0 {
+		return "", nil
+	}
+	return groups[matched].Hash[:len(fingerprint)], nil
 }

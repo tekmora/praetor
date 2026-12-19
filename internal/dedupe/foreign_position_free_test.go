@@ -94,6 +94,9 @@ func TestForeignHashNumbersIdenticalGroups(t *testing.T) {
 	}
 }
 
+// oneField names line 1 as the one fingerprint field of a one-line manifest.
+var oneField = map[int]bool{1: true}
+
 // TestRekeyFingerprints moves prior fingerprints at their length and keeps every other line as written.
 func TestRekeyFingerprints(t *testing.T) {
 	groups := []DuplicateGroup{
@@ -108,7 +111,7 @@ func TestRekeyFingerprints(t *testing.T) {
 		`    fingerprint: "cccccccccccc"`,
 		`    reason: "fingerprint: 111100000000 in prose stays"`,
 	}, "\n")
-	got, moved, err := RekeyFingerprints(manifest, groups)
+	got, moved, err := RekeyFingerprints(manifest, groups, map[int]bool{2: true, 3: true, 4: true, 5: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,13 +137,13 @@ func TestRekeyFingerprintsRefusals(t *testing.T) {
 		{Hash: strings.Repeat("a", 64), PriorHash: "11110000" + strings.Repeat("1", 56)},
 		{Hash: strings.Repeat("b", 64), PriorHash: "11110000" + strings.Repeat("2", 56)},
 	}
-	if _, _, err := RekeyFingerprints(`    fingerprint: "11110000"`, groups); err == nil || !strings.Contains(err.Error(), "more than one") {
+	if _, _, err := RekeyFingerprints(`    fingerprint: "11110000"`, groups, oneField); err == nil || !strings.Contains(err.Error(), "more than one") {
 		t.Errorf("ambiguous fingerprint error = %v, want refusal", err)
 	}
-	if _, _, err := RekeyFingerprints(strings.Repeat("\n", maxRekeyLines), groups); err == nil {
+	if _, _, err := RekeyFingerprints(strings.Repeat("\n", maxRekeyLines), groups, oneField); err == nil {
 		t.Error("manifest over the line bound must be refused")
 	}
-	if _, moved, err := RekeyFingerprints(`    fingerprint: "11110000111"`, groups); err != nil || len(moved) != 1 {
+	if _, moved, err := RekeyFingerprints(`    fingerprint: "11110000111"`, groups, oneField); err != nil || len(moved) != 1 {
 		t.Errorf("longer fingerprint moves = %+v, %v; want one move", moved, err)
 	}
 	// A fingerprint already naming a current hash stays, even where it also prefixes another group's prior hash,
@@ -149,7 +152,78 @@ func TestRekeyFingerprintsRefusals(t *testing.T) {
 		{Hash: strings.Repeat("a", 64), PriorHash: strings.Repeat("1", 64)},
 		{Hash: strings.Repeat("b", 64), PriorHash: strings.Repeat("a", 64)},
 	}
-	if out, moved, err := RekeyFingerprints(`    fingerprint: "aaaaaaaa"`, again); err != nil || len(moved) != 0 || !strings.Contains(out, "aaaaaaaa") {
+	if out, moved, err := RekeyFingerprints(`    fingerprint: "aaaaaaaa"`, again, oneField); err != nil || len(moved) != 0 || !strings.Contains(out, "aaaaaaaa") {
 		t.Errorf("current fingerprint moved: %q %+v %v", out, moved, err)
+	}
+}
+
+// TestForeignHashOrdinalFollowsFileOrder gives the identical group that comes first in file order ordinal 0, the
+// hash a lone copy of it gets, so the order of identical groups is pinned, not only their count.
+func TestForeignHashOrdinalFollowsFileOrder(t *testing.T) {
+	first := fragmentPair("same body", "a.py", 10, "b.py", 10, 6)
+	later := fragmentPair("same body", "a.py", 200, "b.py", 200, 6)
+	lone := groupHashes([]rawJscpdDuplicate{first})[0]
+	for _, pairs := range [][]rawJscpdDuplicate{{first, later}, {later, first}} {
+		groups := mergeDuplicatePairs(pairs, positionRoots, "fixture", false)
+		for i := range groups {
+			if (groups[i].Locations[0].Line == 10) != (groups[i].Hash == lone) {
+				t.Errorf("group at line %d hash %s, lone hash %s", groups[i].Locations[0].Line, groups[i].Hash, lone)
+			}
+		}
+	}
+}
+
+// TestForeignPriorHashIsTheReleasedHash pins prior_hash to the hash releases before the position-free hash gave
+// the same group (computed with the code of main at a5aeab381), so rekey finds entries recorded under it.
+func TestForeignPriorHashIsTheReleasedHash(t *testing.T) {
+	pairs := unequalEndLinePairs()
+	pairs[0].Fragment, pairs[0].Tokens = "alpha body", 40
+	pairs[1].Fragment, pairs[1].Tokens = "alpha body", 40
+	const released = "8752ea3e3491a069e41702e97530feb04a5f4832e8079f0fb3b795ce3261045b"
+	if got := buildDuplicateGroup(pairs, positionRoots, "fixture", false).PriorHash; got != released {
+		t.Errorf("prior hash = %s, want %s", got, released)
+	}
+}
+
+// TestRekeyFingerprintForms moves uppercase and single-quoted fingerprints and refuses a flow-style one by line.
+func TestRekeyFingerprintForms(t *testing.T) {
+	groups := []DuplicateGroup{{Hash: strings.Repeat("a", 64), PriorHash: "1111abcd" + strings.Repeat("0", 56)}}
+	for _, line := range []string{`    fingerprint: "1111ABCD"`, `    fingerprint: '1111abcd'`} {
+		got, moved, err := RekeyFingerprints(line, groups, oneField)
+		if err != nil || len(moved) != 1 || !strings.Contains(got, "aaaaaaaa") {
+			t.Errorf("%s: rekeyed %q %+v %v, want one move", line, got, moved, err)
+		}
+	}
+	flow := "  - {rule: \"HISS-19\", path: \"a.py\", fingerprint: \"1111abcd\"}"
+	if _, _, err := RekeyFingerprints(flow, groups, oneField); err == nil || !strings.Contains(err.Error(), "block-style") {
+		t.Errorf("flow-style fingerprint error = %v, want refusal", err)
+	}
+}
+
+// TestRekeyTargetAmbiguity checks every current hash before any prior one, and refuses a fingerprint naming two
+// groups' prior hashes even when their current prefixes agree (CodeRabbit review 6425999965).
+func TestRekeyTargetAmbiguity(t *testing.T) {
+	twins := []DuplicateGroup{
+		{Hash: "aaaaaaaa" + strings.Repeat("1", 56), PriorHash: "11110000" + strings.Repeat("1", 56)},
+		{Hash: "aaaaaaaa" + strings.Repeat("2", 56), PriorHash: "11110000" + strings.Repeat("2", 56)},
+	}
+	if _, err := rekeyTarget("11110000", twins); err == nil || !strings.Contains(err.Error(), "more than one") {
+		t.Errorf("two prior groups with one current prefix: %v, want refusal", err)
+	}
+	current := append([]DuplicateGroup{}, twins...)
+	current = append(current, DuplicateGroup{Hash: "11110000" + strings.Repeat("3", 56)})
+	if to, err := rekeyTarget("11110000", current); err != nil || to != "" {
+		t.Errorf("current hash after two prior matches: %q %v, want kept", to, err)
+	}
+}
+
+// TestRekeyFingerprintsOnlyTouchesFields leaves fingerprint-like text on a line that is no field as written.
+func TestRekeyFingerprintsOnlyTouchesFields(t *testing.T) {
+	groups := []DuplicateGroup{{Hash: strings.Repeat("a", 64), PriorHash: "1111" + strings.Repeat("0", 60)}}
+	manifest := "    reason: |-\n      fingerprint: \"111100000000\"\n    fingerprint: \"111100000000\""
+	got, moved, err := RekeyFingerprints(manifest, groups, map[int]bool{3: true})
+	want := "    reason: |-\n      fingerprint: \"111100000000\"\n    fingerprint: \"aaaaaaaaaaaa\""
+	if err != nil || got != want || len(moved) != 1 {
+		t.Errorf("rekeyed %q %+v %v, want only line 3 moved", got, moved, err)
 	}
 }

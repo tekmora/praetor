@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,16 +10,31 @@ import (
 	"github.com/cordanaLLM/praetor/internal/dedupe"
 )
 
-// rekeyFixture writes a manifest naming one prior fingerprint and returns its folder and a report holding the group.
-func rekeyFixture(t *testing.T) (string, *dedupe.DedupeReport) {
+// rekeyManifestText is a minimal valid manifest whose one HISS-19 entry names a prior fingerprint.
+const rekeyManifestText = `version: 1
+exceptions:
+  - rule: "HISS-19"
+    path: "a.py"
+    fingerprint: "111100000000"
+    category: "D"
+    reason: "category D: planted parallel test cases"
+    entered: "2026-12-01"
+    expires: "2027-03-01"
+`
+
+// rekeyGroup is the foreign group the fixture entry names by its prior hash.
+func rekeyGroup() dedupe.DuplicateGroup {
+	return dedupe.DuplicateGroup{Hash: strings.Repeat("a", 64), PriorHash: "1111" + strings.Repeat("0", 60)}
+}
+
+// rekeyFixture writes manifest at mode 0600 and returns its folder and a report holding the group as unexcused.
+func rekeyFixture(t *testing.T, manifest string) (string, *dedupe.DedupeReport) {
 	t.Helper()
 	dir := t.TempDir()
-	manifest := "exceptions:\n  - rule: \"HISS-19\"\n    fingerprint: \"111100000000\"\n"
 	if err := os.WriteFile(filepath.Join(dir, ".standards.yaml"), []byte(manifest), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	group := dedupe.DuplicateGroup{Hash: strings.Repeat("a", 64), PriorHash: "1111" + strings.Repeat("0", 60)}
-	return dir, &dedupe.DedupeReport{ForeignDuplicates: []dedupe.DuplicateGroup{group}}
+	return dir, &dedupe.DedupeReport{ForeignDuplicates: []dedupe.DuplicateGroup{rekeyGroup()}}
 }
 
 // readManifest returns the fixture manifest text.
@@ -31,35 +47,94 @@ func readManifest(t *testing.T, dir string) string {
 	return string(data)
 }
 
-// TestRekeyManifestDryRunAndWrite lists moves without writing, then writes them with write set.
+// stubRekeyScan makes runDedupeRekey read report instead of scanning, for the length of the test.
+func stubRekeyScan(t *testing.T, report *dedupe.DedupeReport) {
+	t.Helper()
+	original := dedupeRekeyScan
+	dedupeRekeyScan = func(context.Context, dedupe.ScanOptions) (*dedupe.DedupeReport, error) { return report, nil }
+	t.Cleanup(func() { dedupeRekeyScan = original })
+}
+
+// TestRekeyManifestDryRunAndWrite lists moves without writing, then writes them with write set, keeping the mode.
 func TestRekeyManifestDryRunAndWrite(t *testing.T) {
-	dir, report := rekeyFixture(t)
-	if err := rekeyManifest(dir, report, false); err != nil {
+	dir, report := rekeyFixture(t, rekeyManifestText)
+	if err := rekeyManifest(context.Background(), dir, report, false); err != nil {
 		t.Fatal(err)
 	}
-	if got := readManifest(t, dir); !strings.Contains(got, `"111100000000"`) {
+	if got := readManifest(t, dir); got != rekeyManifestText {
 		t.Errorf("dry run changed the manifest:\n%s", got)
 	}
-	if err := rekeyManifest(dir, report, true); err != nil {
+	if err := rekeyManifest(context.Background(), dir, report, true); err != nil {
 		t.Fatal(err)
 	}
 	if got := readManifest(t, dir); !strings.Contains(got, `"aaaaaaaaaaaa"`) || strings.Contains(got, "1111") {
 		t.Errorf("write left the manifest:\n%s", got)
 	}
+	info, err := os.Stat(filepath.Join(dir, ".standards.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o600 && os.PathSeparator == '/' {
+		t.Errorf("manifest mode = %o, want 600 kept", mode)
+	}
 }
 
-// TestRekeyManifestRefusals refuses a skipped foreign scan and a missing manifest.
+// TestRekeyManifestReadsExcusedGroups moves a fingerprint whose group the scan reports as excused.
+func TestRekeyManifestReadsExcusedGroups(t *testing.T) {
+	dir, report := rekeyFixture(t, rekeyManifestText)
+	report.ForeignExcepted, report.ForeignDuplicates = report.ForeignDuplicates, nil
+	if err := rekeyManifest(context.Background(), dir, report, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := readManifest(t, dir); !strings.Contains(got, `"aaaaaaaaaaaa"`) {
+		t.Errorf("excused group entry not moved:\n%s", got)
+	}
+}
+
+// TestRekeyManifestRefusals refuses a skipped foreign scan, a missing manifest and a rewrite that repeats an entry.
 func TestRekeyManifestRefusals(t *testing.T) {
-	dir, report := rekeyFixture(t)
+	dir, report := rekeyFixture(t, rekeyManifestText)
 	report.ForeignSkipped = "jscpd not installed"
-	if err := rekeyManifest(dir, report, true); err == nil || !strings.Contains(err.Error(), "foreign scan skipped") {
+	if err := rekeyManifest(context.Background(), dir, report, true); err == nil || !strings.Contains(err.Error(), "foreign scan skipped") {
 		t.Errorf("skipped scan error = %v, want refusal", err)
 	}
-	if got := readManifest(t, dir); !strings.Contains(got, `"111100000000"`) {
+	report.ForeignSkipped = ""
+	if err := rekeyManifest(context.Background(), t.TempDir(), report, true); err == nil {
+		t.Error("missing manifest must be refused")
+	}
+	// The old entry moves onto the new one already recorded for the same path: the two would repeat.
+	repeated := rekeyManifestText + strings.Replace(rekeyManifestText[strings.Index(rekeyManifestText, "  - rule"):],
+		`"111100000000"`, `"aaaaaaaaaaaa"`, 1)
+	dir, report = rekeyFixture(t, repeated)
+	if err := rekeyManifest(context.Background(), dir, report, true); err == nil || !strings.Contains(err.Error(), "nothing written") {
+		t.Errorf("repeating rewrite error = %v, want refusal", err)
+	}
+	if got := readManifest(t, dir); got != repeated {
 		t.Errorf("refused rekey changed the manifest:\n%s", got)
 	}
-	report.ForeignSkipped = ""
-	if err := rekeyManifest(t.TempDir(), report, true); err == nil {
-		t.Error("missing manifest must be refused")
+}
+
+// TestRunDedupeRekeyCommand reaches rekey through the dedupe dispatch: --write writes, no flag lists only, two
+// folders are refused and -h prints the usage.
+func TestRunDedupeRekeyCommand(t *testing.T) {
+	dir, report := rekeyFixture(t, rekeyManifestText)
+	stubRekeyScan(t, report)
+	if err := runDedupe([]string{"rekey", dir}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readManifest(t, dir); got != rekeyManifestText {
+		t.Errorf("rekey without --write changed the manifest:\n%s", got)
+	}
+	if err := runDedupe([]string{"rekey", "--write", dir}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readManifest(t, dir); !strings.Contains(got, `"aaaaaaaaaaaa"`) {
+		t.Errorf("rekey --write left the manifest:\n%s", got)
+	}
+	if err := runDedupe([]string{"rekey", dir, dir}); err == nil || !strings.Contains(err.Error(), "at most one directory") {
+		t.Errorf("two folders error = %v, want refusal", err)
+	}
+	if err := runDedupe([]string{"rekey", "-h"}); err != nil {
+		t.Errorf("rekey -h = %v, want usage", err)
 	}
 }

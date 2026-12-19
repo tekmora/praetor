@@ -55,7 +55,10 @@ func printDedupeUsage() {
 }
 
 // dedupeRekeySynopsis is the argument form of `dedupe rekey`, shared by the dedupe usage and its -h output.
-const dedupeRekeySynopsis = "rekey [--write] [--path=.] [dir]"
+const dedupeRekeySynopsis = "rekey [--write] [--path=.] [--across=DIR] [dir]"
+
+// dedupeRekeyScan is the scan rekey reads groups from; tests replace it to feed a report without jscpd.
+var dedupeRekeyScan = dedupe.ScanRepoWithOptions
 
 // runDedupeRekey scans the repository and moves every .standards.yaml fingerprint recorded under a foreign group's
 // prior, position-bound hash to its current hash; without --write it lists the moves and changes nothing.
@@ -63,6 +66,8 @@ func runDedupeRekey(args []string) error {
 	fs := flag.NewFlagSet("dedupe rekey", flag.ContinueOnError)
 	pathFlag := fs.String("path", ".", "Repository root to rekey (a positional dir takes precedence)")
 	write := fs.Bool("write", false, "Rewrite .standards.yaml; without it the moves are listed only")
+	var acrossFlags stringSliceFlag
+	fs.Var(&acrossFlags, "across", "Additional root directory the scan includes, as dedupe scan --across (repeatable)")
 	var usageErr error
 	fs.Usage = func() {
 		_, usageErr = fmt.Fprintln(fs.Output(), "Usage: praetorctl dedupe "+dedupeRekeySynopsis)
@@ -83,18 +88,21 @@ func runDedupeRekey(args []string) error {
 	dir := positionalAt(positional, 0, *pathFlag)
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
 	defer cancel()
-	report, err := dedupe.ScanRepoWithOptions(ctx, dedupe.ScanOptions{RepoPath: dir})
+	report, err := dedupeRekeyScan(ctx, dedupe.ScanOptions{RepoPath: dir, AcrossRoots: acrossFlags})
 	if err != nil {
 		return fmt.Errorf("dedupe rekey: scan failed: %w", err)
 	}
-	return rekeyManifest(dir, report, *write)
+	return rekeyManifest(ctx, dir, report, *write)
 }
 
 // maxRekeyManifestBytes bounds the .standards.yaml read rekey takes in (HISS-02).
 const maxRekeyManifestBytes = 16 << 20
 
-// rekeyManifest applies dedupe.RekeyFingerprints to dir/.standards.yaml and prints each move.
-func rekeyManifest(dir string, report *dedupe.DedupeReport, write bool) error {
+// rekeyManifest applies dedupe.RekeyFingerprints to dir/.standards.yaml and prints each move. With write it
+// refuses a rewrite the manifest parser rejects (an entry moved onto one already there repeats it), then writes
+// through writeExceptionMigration: the source unchanged since the read, its mode kept, a confined write and a
+// read-back.
+func rekeyManifest(ctx context.Context, dir string, report *dedupe.DedupeReport, write bool) error {
 	path := filepath.Join(dir, ".standards.yaml")
 	if report.ForeignSkipped != "" {
 		return fmt.Errorf("dedupe rekey: foreign scan skipped (%s); install the pinned jscpd first", report.ForeignSkipped)
@@ -103,8 +111,12 @@ func rekeyManifest(dir string, report *dedupe.DedupeReport, write bool) error {
 	if err != nil {
 		return fmt.Errorf("dedupe rekey: %w", err)
 	}
+	fields, err := config.DedupeFingerprintLines(ctx, data)
+	if err != nil {
+		return fmt.Errorf("dedupe rekey: %w", err)
+	}
 	groups := append(append([]dedupe.DuplicateGroup{}, report.ForeignDuplicates...), report.ForeignExcepted...)
-	rewritten, moved, err := dedupe.RekeyFingerprints(string(data), groups)
+	rewritten, moved, err := dedupe.RekeyFingerprints(string(data), groups, fields)
 	if err != nil {
 		return err
 	}
@@ -119,7 +131,10 @@ func rekeyManifest(dir string, report *dedupe.DedupeReport, write bool) error {
 		fmt.Printf("%d fingerprint(s) to move; rerun with --write\n", len(moved))
 		return nil
 	}
-	if err := util.WriteFileAtomic(path, []byte(rewritten), 0o644); err != nil {
+	if _, err := config.ParseManifest(path, []byte(rewritten)); err != nil {
+		return fmt.Errorf("dedupe rekey: the rewritten manifest is refused, nothing written: %w", err)
+	}
+	if err := writeExceptionMigration(ctx, path, []byte(rewritten), data); err != nil {
 		return fmt.Errorf("dedupe rekey: %w", err)
 	}
 	fmt.Printf("%d fingerprint(s) moved in %s\n", len(moved), path)

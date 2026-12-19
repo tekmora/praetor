@@ -8,7 +8,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strconv"
 	"time"
@@ -49,7 +48,7 @@ func writeExceptionMigration(ctx context.Context, path string, data, source []by
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("apply exception migration: %w", err)
 	}
-	info, err := os.Stat(path)
+	info, err := util.StatConfined(filepath.Dir(path), filepath.Base(path))
 	if err != nil {
 		return fmt.Errorf("stat migration manifest: %w", err)
 	}
