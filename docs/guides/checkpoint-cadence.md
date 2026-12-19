@@ -166,7 +166,12 @@ gone while it lives. The lock token names its stop's namespace, and a stop asks 
 namespace is its own; a lock of another namespace, of an unknown one, or one an earlier release wrote is judged
 by the 90 seconds alone (`test_a_lock_of_a_stop_that_is_gone_is_recovered_by_the_next_stop`). The recovery
 takes the lock itself before it settles the claims and the generation, so it never settles what a stop that
-took the lock meanwhile holds (`test_a_recovery_settles_only_under_its_own_lock`). A
+took the lock meanwhile holds (`test_a_recovery_settles_only_under_its_own_lock`). An evaluator of a
+release before the incomplete marker reads neither the marker nor a claim: after rolling the hooks back
+below this release while a refusal's marker or a claim stands, run
+`env -u PRAETOR_CHECKPOINT_SESSION lefthook run agent-checkpoint-stop` once. With no session to read, that
+stop takes ownership for unknown and judges every recent worktree, so the worktree the refused event
+touched is judged although the older evaluator would trust the record. A
 generation file that holds no number (empty, a letter, more than 20 digits) is written again with a fresh
 even number by the recovery once no live stop holds the lock, so it cannot leave the marker unresolved for
 good (`test_a_generation_file_that_holds_no_number_is_written_again`). The claim folder is shared by every

@@ -689,7 +689,9 @@ def _gitdir(path, common_dir):
         return common_dir if path.resolve() == Path(common_dir).parent else None
     if len(raw) > 4096 or not raw.startswith("gitdir: "):
         return None
-    target = Path(raw[8:].strip())
+    # Git reads the target as written after "gitdir: ", blanks at its start included; only the
+    # line end goes.
+    target = Path(raw[8:].rstrip("\r\n"))
     return (target if target.is_absolute() else marker.parent / target).resolve()
 
 
@@ -1009,17 +1011,29 @@ def _unfinished_candidate(entry, path, *, common_dir, open_text, now, owned, pat
     return not _named_worktree(open_text, entry)
 
 
+class WorktreeCandidates(list):
+    """The candidates of one scan; unresolved counts the listed worktrees whose Git folder could not
+    be resolved, which the scan therefore never judged."""
+
+    unresolved = 0
+
+
 def _recent_unnamed_worktrees(root, common_dir, open_text, now, owned=None):
-    """Select session worktrees, retaining abandoned gate scratch regardless of ownership."""
+    """Select session worktrees, retaining abandoned gate scratch regardless of ownership. A listed
+    worktree whose Git folder does not resolve is counted (WorktreeCandidates.unresolved), never
+    judged: the scan that skips it is no clean scan."""
     raw = _git(root, "rev-parse", "--show-toplevel", timeout=WORKTREE_COMMAND_TIMEOUT)
     root_path = Path(_git_text("rev-parse", raw, path=True)).resolve()
     entries = [(entry, _existing_worktree(entry)) for entry in _listed_worktrees(root)]
     paths = {path for _entry, path in entries if path is not None}
-    candidates = []
+    candidates = WorktreeCandidates()
     for entry, resolved in entries:
         if resolved is None or resolved == root_path:
             continue
         if entry.get("bare") or entry.get("prunable"):
+            continue
+        if _gitdir(resolved, common_dir) is None:
+            candidates.unresolved += 1
             continue
         entry["path"] = str(resolved)
         entry["branch"] = entry.get("branch", "").removeprefix("refs/heads/")
@@ -1774,7 +1788,8 @@ def _unfinished_worktree_records(root, cfg):
             reasons.append(OWNERSHIP_UNKNOWN_REASON)
             if cause:
                 reasons.append(cause)
-    if unfinished or unverified_pushed:
+    # A worktree the scan could not resolve was never judged: it authorizes no marker release.
+    if unfinished or unverified_pushed or getattr(candidates, "unresolved", 0):
         release = None
     return unfinished, skipped, unverified_pushed, release
 

@@ -1770,6 +1770,33 @@ class CheckpointTests(unittest.TestCase):
                 commondir.rmdir()
             commondir.write_bytes(original)
 
+    def test_a_worktree_whose_git_folder_does_not_resolve_keeps_the_marker(self):
+        """Negative (CodeRabbit review 6424899888, checkpoint.py:692): a linked worktree whose .git
+        pointer names no folder the scan can resolve was never judged, so the scan gives no marker
+        release and the marker stays. Boundary: the target after "gitdir: " is read as written,
+        leading blanks kept, as Git reads it. Positive: with every worktree resolved and none due,
+        the scan gives the release as before."""
+        path = self.add_linked_worktree()
+        dotgit = path / ".git"
+        original = dotgit.read_text(encoding="utf-8")
+        common = checkpoint._git_common_dir(self.root)
+        spaced = path / " spaced-admin"
+        spaced.mkdir()
+        sentinel = object()
+        patches = (mock.patch.object(checkpoint, "_session_ownership", return_value=(None, "")),
+                   mock.patch.object(checkpoint, "_marker_release", return_value=sentinel),
+                   mock.patch.object(checkpoint, "_judge_worktree_candidates", return_value=([], [])))
+        try:
+            dotgit.write_text("gitdir:  spaced-admin\n", encoding="utf-8")
+            self.assertEqual(checkpoint._gitdir(path, common), spaced.resolve())
+            dotgit.write_text(original, encoding="utf-8")
+            with patches[0], patches[1], patches[2]:
+                self.assertIs(checkpoint._unfinished_worktree_records(self.root, CONFIG)[3], sentinel)
+                dotgit.write_text("no pointer here\n", encoding="utf-8")
+                self.assertIsNone(checkpoint._unfinished_worktree_records(self.root, CONFIG)[3])
+        finally:
+            dotgit.write_text(original, encoding="utf-8")
+
     def test_helper_guard_spells_the_marker_as_the_evaluator_reads_it(self):
         """The guard cannot import the helpers it may be refusing, so its copies must not drift: the
         session hash and the session an event names are checkpoint_session.py's, the folder and
@@ -4319,11 +4346,13 @@ class LaunchTests(unittest.TestCase):
                 self.assertEqual((result.returncode, result.stdout), (2, b""), result.stderr)
         path.write_bytes(original)
 
-    def launcher_call(self, pair, payload, folder=None):
-        """praetor_hook.py of the copied tree (or of folder) on one payload, no engine anywhere."""
+    def launcher_call(self, pair, payload, folder=None, environment=None):
+        """praetor_hook.py of the copied tree (or of folder) on one payload, no engine anywhere: the
+        environment given (the one a guard run had, a preload included) with an empty PATH."""
         launcher = (folder or self.root / ".config/agent/hooks") / "praetor_hook.py"
         return subprocess.run([sys.executable, "-B", str(launcher), *pair], input=payload,
-                              env=dict(os.environ, PATH=""), capture_output=True, timeout=60, check=False)
+                              env=dict(environment or os.environ, PATH=""), capture_output=True,
+                              timeout=60, check=False)
 
     def unchecked_lines(self, result):
         """The lines of stderr that call a launch unchecked against its projected context."""
@@ -4462,7 +4491,9 @@ class LaunchTests(unittest.TestCase):
         refused = self.refusals(("checkpoint.py",), environment, payload=agent_receipt())
         self.assert_refused("checkpoint.py", refused["checkpoint.py"], "praetor_hook")
         self.assert_unconfirmed_by_guard("checkpoint.py", refused["checkpoint.py"], "Audit the parser")
-        served = self.launcher_call(("claude", "dispatch-receipt"), agent_receipt())
+        # The launcher runs under the guard's environment too, its preload included (CodeRabbit
+        # review 6424899888): a launcher that fails only under that preload would not pass here.
+        served = self.launcher_call(("claude", "dispatch-receipt"), agent_receipt(), environment=environment)
         self.assertEqual(served.returncode, 0, served)
         self.assertIn(b"no engine serves", served.stderr)
         self.assertNotIn(b"unchecked", served.stderr)

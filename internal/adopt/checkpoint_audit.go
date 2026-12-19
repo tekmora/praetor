@@ -24,7 +24,7 @@ var currentCheckpointDigests = map[string]string{
 	checkpointSessionFile: "73eda2692b4aabf92f2f83b35cabbb7c71e9da63f1c756df27e5a32e373e0fdc",
 	checkpointLaunch:      "67b29f0d5e67a027dfb0b8f16f4c7a734527fa18164c903f8f6677d9478875bd",
 	checkpointCommon:      "d52e3bd6ef25b5dd8753cbf163ecf8053bbaa30a8559165b8531baf791485054",
-	checkpointScript:      "75051e1977bf7a2fd1a89492055398793571bd0b42c71dc1d7bda6de6986f3e3",
+	checkpointScript:      "5fe471a0ec77a265a268624107088fb6ddc6e4d2b957ff4404048fedbc5ac3fd",
 	checkpointLauncher:    "577b85ce8fa4eb90aae8fa84b251ed828315baf5a20f5f249e346b74f49df622",
 }
 

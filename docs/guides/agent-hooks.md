@@ -138,12 +138,14 @@ session or id gets no marker, and a stderr line says so: no row is guessed. A ma
 for a row that exists, in any of its three states, and at most 128 stand at once (`DOOMED_LIMIT`,
 the engine's row cap): a row that is gone needs none, and a store of markers would only fill it
 (`test_a_marker_is_left_only_for_a_row_that_exists_and_never_past_the_cap`). A row with no
-marker finds the cap reached before it writes and leaves none, so a full store is never written to
-and a refusal that says it did not mark never leaves a marker standing for a moment
-(`test_refusals_at_a_full_cap_report_a_marker_only_if_one_stands`); the marker is left and the count
-taken again after, and a refusal that finds the cap passed takes its own marker back, so refusals that
-run at once cannot all pass a count made before any wrote
-(`test_refusals_that_run_at_once_never_leave_the_marker_cap_passed`). What the call returns is whether
+marker that finds the cap reached before it writes leaves none, so a store found full is not written
+to (`test_refusals_at_a_full_cap_report_a_marker_only_if_one_stands`). The cap is checked again after
+the write: refusals that run at once may each find room, create their markers and so pass the cap for
+a moment, and each that then finds the cap passed removes its own marker again and returns False, an
+attempt to roll back that the count after it decides
+(`test_refusals_that_run_at_once_never_leave_the_marker_cap_passed`). A marker the call itself created
+counts against the cap even when it stood when the call looked, since the engine may have evicted it
+with its row in between (`test_a_marker_recreated_after_eviction_takes_the_cap`). What the call returns is whether
 the marker stands once it is done, read again after the count, so a marker another refusal took back is
 never reported standing (`test_a_marker_that_another_refusal_takes_back_is_never_reported_standing`). A row whose marker
 stands already is marked and its marker refreshed (touched), whatever the count: the cap rules the
