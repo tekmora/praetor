@@ -5692,9 +5692,15 @@ exit 1
         self.assertEqual([args[:4] for args in requested], [[TASKKILL_PATH, "/F", "/T", "/PID"]])
 
     def tree_kill_requests(self, killer, tree=None, error=None):
-        """Time out a sleeping child under replaced_tree_kill; return the tree-kill argv asked."""
-        with replaced_tree_kill(killer, tree, error) as requested, self.assertRaises(HookError):
+        """Time out a sleeping child under replaced_tree_kill; return the tree-kill argv asked.
+
+        Whatever the tree kill does, the direct kill reaps the child: run names the timeout, never
+        a start failure, and ends long before the child's 10 s sleep would."""
+        started = time.monotonic()
+        with replaced_tree_kill(killer, tree, error) as requested, self.assertRaises(HookError) as raised:
             run([sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.05)
+        self.assertIn("timed out", str(raised.exception))
+        self.assertLess(time.monotonic() - started, 5, "the child outlived the tree kill")
         return requested
 
     def test_tree_kill_runs_taskkill_by_its_absolute_path_or_not_at_all(self):

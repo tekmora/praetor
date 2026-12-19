@@ -130,7 +130,8 @@ gate's workflow and YAML, the figure engine's Python and the API compatibility g
 Audit holds an adopter's copies byte-equal, so an adopter cannot fix a finding in them. They are
 held to black, flake8, yamllint, `ruff check` and `ruff format --check` (Python), gofmt, gofumpt
 and `go vet` (Go) and shellcheck (shell); the policy is in the script's docstring and in the
-[figures guide](figures.md#locked-assets-and-linters).
+[figures guide](figures.md#locked-assets-and-linters). The checkpoint scripts adoption copies are
+held to ruff S603 and S607 as well, with no configuration, as an adopter's S rules read them.
 
 The gate also lints the two hook files adoption renders from templates in
 `internal/adopt/hooks.go`: the root `lefthook.yml` (`buildLefthookYAMLFor`) and
@@ -1503,9 +1504,15 @@ CLI had already started:
 - **Stopping a bounded command that forked.** `common.py` stops the child's whole process group
   when a bound is exceeded, and Windows has no process group to signal. Killing the direct child
   alone left its children running past the bound, which is what `test_hooks.py` observed when a
-  grandchild wrote its marker after the parent had been terminated. Windows asks
-  `taskkill /F /T` to walk the descendants instead, and the direct kill remains the floor where
-  that cannot run. Both bounded runners share the one function, so the two do not diverge.
+  grandchild wrote its marker after the parent had been terminated. Windows asks the `taskkill`
+  that `shutil.which` finds, by its absolute path, to walk the descendants (`/F /T`) instead, and
+  the direct kill remains the floor where none is found or it cannot run. Both bounded runners
+  share the one function, so the two do not diverge.
+- **One process start.** Every process `common.py` starts goes through `_start`, an argument list
+  from the hook code with no shell. An adopter whose ruff selects the S rules reads S603 on that one
+  call, which carries the dated waiver the engine's exceptions list records (`.standards.yaml`, rule
+  `S603`), and S607 on none: the adopter needs no per-file ignore, and any other process start still
+  fails S603. `scripts/test_emitted_hook_lint.py` holds the checkpoint scripts to S603 and S607.
 - **The sandbox's user mapping.** `sandbox.py` passed `--user $(id -u):$(id -g)` so a bind mount
   keeps host ownership. `os.getuid` does not exist on Windows, where Docker Desktop maps that
   ownership itself, so the flag is omitted there.
