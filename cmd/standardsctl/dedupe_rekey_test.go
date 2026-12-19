@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -125,13 +126,7 @@ func TestRekeyManifestRefusals(t *testing.T) {
 // folders are refused and -h prints the usage.
 func TestRunDedupeRekeyCommand(t *testing.T) {
 	dir, report := rekeyFixture(t, rekeyManifestText)
-	seen := stubRekeyScan(t, report)
-	if err := runDedupe([]string{"rekey", "--across=/other/root", "--across=/third", dir}); err != nil {
-		t.Fatal(err)
-	}
-	if seen.RepoPath != dir || strings.Join(seen.AcrossRoots, ",") != "/other/root,/third" {
-		t.Errorf("scan options = %+v, want the folder and both --across roots", *seen)
-	}
+	stubRekeyScan(t, report)
 	if err := runDedupe([]string{"rekey", dir}); err != nil {
 		t.Fatal(err)
 	}
@@ -152,17 +147,33 @@ func TestRunDedupeRekeyCommand(t *testing.T) {
 	}
 }
 
-// TestRekeyManifestAfterALineBreakInAReason moves the fingerprint of an entry whose reason holds U+2028, which the
-// YAML parser counts as a line break.
-func TestRekeyManifestAfterALineBreakInAReason(t *testing.T) {
-	manifest := strings.Replace(rekeyManifestText, `"category D: planted parallel test cases"`,
-		"\"category D: planted parallel\u2028test cases\"", 1)
-	manifest = strings.Replace(manifest, "    fingerprint: \"111100000000\"\n", "", 1) + "    fingerprint: \"111100000000\"\n"
-	dir, report := rekeyFixture(t, manifest)
-	if err := rekeyManifest(context.Background(), dir, report, true); err != nil {
+// TestRunDedupeRekeyAcross hands every --across root and the folder to the scan.
+func TestRunDedupeRekeyAcross(t *testing.T) {
+	dir, report := rekeyFixture(t, rekeyManifestText)
+	seen := stubRekeyScan(t, report)
+	if err := runDedupe([]string{"rekey", "--across=/other/root", "--across=/third", dir}); err != nil {
 		t.Fatal(err)
 	}
-	if got := readManifest(t, dir); !strings.Contains(got, `"aaaaaaaaaaaa"`) {
-		t.Errorf("fingerprint after a U+2028 reason not moved:\n%s", got)
+	if seen.RepoPath != dir || strings.Join(seen.AcrossRoots, ",") != "/other/root,/third" {
+		t.Errorf("scan options = %+v, want the folder and both --across roots", *seen)
+	}
+}
+
+// TestRekeyManifestAfterALineBreakInAReason moves the fingerprint of an entry whose quoted reason holds a character
+// the YAML parser counts as a line break (U+2028, U+2029, U+0085), the field lines read from the real parser.
+func TestRekeyManifestAfterALineBreakInAReason(t *testing.T) {
+	for _, odd := range []string{"\u2028", "\u2029", "\u0085"} {
+		t.Run(fmt.Sprintf("%U", []rune(odd)[0]), func(t *testing.T) {
+			manifest := strings.Replace(rekeyManifestText, `"category D: planted parallel test cases"`,
+				"\"category D: planted parallel"+odd+"test cases\"", 1)
+			manifest = strings.Replace(manifest, "    fingerprint: \"111100000000\"\n", "", 1) + "    fingerprint: \"111100000000\"\n"
+			dir, report := rekeyFixture(t, manifest)
+			if err := rekeyManifest(context.Background(), dir, report, true); err != nil {
+				t.Fatal(err)
+			}
+			if got := readManifest(t, dir); !strings.Contains(got, `"aaaaaaaaaaaa"`) {
+				t.Errorf("fingerprint after a reason holding %U not moved:\n%s", []rune(odd)[0], got)
+			}
+		})
 	}
 }

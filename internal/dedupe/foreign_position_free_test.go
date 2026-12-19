@@ -244,3 +244,13 @@ func TestRekeyFingerprintsCountsLinesAsYAMLDoes(t *testing.T) {
 		t.Error("a CR before the LF is part of the CRLF break; a lone CR is one break")
 	}
 }
+
+// TestRekeyFingerprintsRefusesAFieldInsideALine refuses a field the YAML parser places after a break inside an
+// LF-split line, so the entry is not left stale without a word.
+func TestRekeyFingerprintsRefusesAFieldInsideALine(t *testing.T) {
+	groups := []DuplicateGroup{{Hash: strings.Repeat("a", 64), PriorHash: "1111" + strings.Repeat("0", 60)}}
+	manifest := "    reason: \"x\"\u2028    fingerprint: \"111100000000\""
+	if _, _, err := RekeyFingerprints(manifest, groups, map[int]bool{2: true}); err == nil || !strings.Contains(err.Error(), "YAML line 2") {
+		t.Errorf("field inside a line: %v, want refusal naming YAML line 2", err)
+	}
+}

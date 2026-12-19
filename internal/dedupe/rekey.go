@@ -32,6 +32,7 @@ func RekeyFingerprints(manifest string, groups []DuplicateGroup, fields map[int]
 		return "", nil, fmt.Errorf("dedupe rekey: manifest has %d lines, over the %d bound", len(lines), maxRekeyLines)
 	}
 	var moved []Rekey
+	reached := make(map[int]bool, len(fields))
 	yamlLine := 1 // the line the YAML parser gives lines[i]
 	for i := 0; i < len(lines); i++ {
 		line := yamlLine
@@ -39,6 +40,7 @@ func RekeyFingerprints(manifest string, groups []DuplicateGroup, fields map[int]
 		if !fields[line] {
 			continue
 		}
+		reached[line] = true
 		parts := fingerprintLine.FindStringSubmatch(lines[i])
 		if parts == nil {
 			return "", nil, fmt.Errorf("dedupe rekey: line %d: a fingerprint not written as one block-style line; write the entry in block style first", i+1)
@@ -53,7 +55,22 @@ func RekeyFingerprints(manifest string, groups []DuplicateGroup, fields map[int]
 		lines[i] = parts[1] + to + parts[3]
 		moved = append(moved, Rekey{Line: i + 1, From: parts[2], To: to})
 	}
+	if line := unreachedField(fields, reached); line > 0 {
+		return "", nil, fmt.Errorf("dedupe rekey: YAML line %d: a fingerprint that does not start a line of the file; write the entry in block style, one field per line, first", line)
+	}
 	return strings.Join(lines, "\n"), moved, nil
+}
+
+// unreachedField is the lowest field line no LF-split line of the manifest starts on (a field after a line break the
+// YAML parser sees inside a line), or 0 when rekey reached every field.
+func unreachedField(fields, reached map[int]bool) int {
+	lowest := 0
+	for line := range fields {
+		if fields[line] && !reached[line] && (lowest == 0 || line < lowest) {
+			lowest = line
+		}
+	}
+	return lowest
 }
 
 // rekeyTarget returns the current hash prefix for a fingerprint naming exactly one group's prior hash, or "" when

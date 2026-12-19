@@ -20,11 +20,15 @@ exceptions:
     path: "b.go"
     fingerprint: "333300000000"
   - {rule: "HISS-19", path: "c.py", fingerprint: "444400000000"}
+  - rule: "HISS-19"
+    path: "d.py"
+    fingerprint: ["555500000000"]
 `)
 	lines, err := DedupeFingerprintLines(context.Background(), manifest)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The sequence-valued fingerprint of d.py is no scalar field: rekey leaves it to the manifest loader to refuse.
 	if want := map[int]bool{5: true, 11: true}; !reflect.DeepEqual(lines, want) {
 		t.Errorf("lines = %v, want %v", lines, want)
 	}
