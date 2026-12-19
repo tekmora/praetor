@@ -3,7 +3,8 @@ name: Praetor Pull Request Comment Adoption
 # A comment on a pull request whose text starts with `/adopt` or `/dogfood` asks for a report
 # on that pull request's head. A mention later in a comment (a path under internal/adopt/, a
 # quoted command) starts nothing: on 2026-12-19 a review reply naming internal/adopt/ files
-# started an adoption run that went red on main. issue_comment runs this default-branch file with the base repository's
+# started an adoption run that went red on main. GitHub compares without case and takes the
+# prefix as written, so /ADOPT and /adoption start the job as well; only trusted commenters can. issue_comment runs this default-branch file with the base repository's
 # token for anyone who can comment, so the job admits trusted commenters only, holds read
 # scopes only, runs only heads pushed to this repository, and saves no Go cache.
 #

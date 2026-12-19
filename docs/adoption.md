@@ -1501,7 +1501,8 @@ A comment on a pull request that starts with `/adopt`, written by the repository
 of its organization or a collaborator, runs the adoption against that pull request's head and leaves
 the result in the job summary. It commits nothing. `startsWith`, not `contains`: a comment that only
 mentions the word, such as a path under `internal/adopt/` or a quoted command, starts nothing
-(`TestAdoptCommentStartsOnACommandOnly`). Four parts of the example each close a hole:
+(`TestAdoptCommentStartsOnACommandOnly`). GitHub compares without case and takes the prefix as
+written, so `/ADOPT` and `/adoption` start the job as well. Four parts of the example each close a hole:
 
 - **The `author_association` conjunct.** `issue_comment` runs the default branch's workflow with
   the base repository's token for any account that can comment. `OWNER`, `MEMBER` and
