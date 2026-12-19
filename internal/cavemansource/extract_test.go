@@ -266,6 +266,8 @@ func TestExtractPythonSayRefusesKeywordsAndComments(t *testing.T) {
 	refused := map[string]string{
 		"say(\"result: pass.\", tail=\"next: stop.\")\n":                    "by keyword",
 		"say(head=\"result: pass.\")\n":                                     "by keyword",
+		"say(\"result: pass.\", **{\"tail\": \"next: stop.\"})\n":           "by keyword or unpacking",
+		"say(*(\"result: pass.\", \"next: stop.\"))\n":                      "by keyword or unpacking",
 		"say(\n    \"result: pass.\",  # a note\n    \"next: stop.\",\n)\n": "comment inside a writer call",
 		"say(\"result: pass.\"  # closes ) early\n)\n":                      "comment inside a writer call",
 	}

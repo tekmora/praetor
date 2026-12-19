@@ -154,8 +154,10 @@ func parsePythonOutput(text string, open int, name string) (string, int, string,
 	return "", 0, "", errors.New("computed output requires an adjacent caveman:not-applicable classification")
 }
 
-// pythonKeywordArgument matches an argument passed by keyword (name=value, not a comparison).
-var pythonKeywordArgument = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*\s*=[^=]`)
+// pythonKeywordArgument matches an argument passed by keyword (name=value, not a comparison) and
+// one unpacked into the call (*parts, **parts): their values are not read, so a static literal in
+// them would escape the check.
+var pythonKeywordArgument = regexp.MustCompile(`^(?:[A-Za-z_][A-Za-z0-9_]*\s*=[^=]|\*)`)
 
 // parsePythonSay decodes a call of a hook script's stderr writer, say(head, detail, tail) or
 // say_text(text): the writer puts its arguments after one another on one stream, so the value is
@@ -170,10 +172,11 @@ func parsePythonSay(text string, open int) (string, int, string, error) {
 	var value strings.Builder
 	static := false
 	for _, argument := range arguments {
-		// A keyword argument would read as computed and its literal would escape the check, and
-		// its place in the line is the writer's parameter order, not the call's: it is refused.
+		// A keyword or unpacked argument would read as computed and its literal would escape the
+		// check, and its place in the line is the writer's parameter order, not the call's: it is
+		// refused.
 		if pythonKeywordArgument.MatchString(argument) {
-			return "", 0, "", fmt.Errorf("writer call passes %q by keyword; pass the parts by position", argument)
+			return "", 0, "", fmt.Errorf("writer call passes %q by keyword or unpacking; pass the parts by position", argument)
 		}
 		part, literal, parseErr := parsePythonTemplate(argument)
 		if parseErr != nil {
