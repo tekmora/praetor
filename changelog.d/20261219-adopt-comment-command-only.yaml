@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: fixed
+title: The pull request comment adoption starts only on a comment that begins with /adopt or /dogfood, not on any comment that mentions the word (a review reply naming internal/adopt/ files started a red run on main), and the adoption guide's example says the same

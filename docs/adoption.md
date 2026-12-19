@@ -1468,7 +1468,7 @@ jobs:
   adopt:
     if: >-
       github.event.issue.pull_request &&
-      contains(github.event.comment.body, '/adopt') &&
+      startsWith(github.event.comment.body, '/adopt') &&
       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -1497,9 +1497,11 @@ jobs:
           cache: false
 ```
 
-A `/adopt` comment on a pull request, written by the repository's owner, a member of its
-organization or a collaborator, runs the adoption against that pull request's head and leaves the
-result in the job summary. It commits nothing. Four parts of the example each close a hole:
+A comment on a pull request that starts with `/adopt`, written by the repository's owner, a member
+of its organization or a collaborator, runs the adoption against that pull request's head and leaves
+the result in the job summary. It commits nothing. `startsWith`, not `contains`: a comment that only
+mentions the word, such as a path under `internal/adopt/` or a quoted command, starts nothing
+(`TestAdoptCommentStartsOnACommandOnly`). Four parts of the example each close a hole:
 
 - **The `author_association` conjunct.** `issue_comment` runs the default branch's workflow with
   the base repository's token for any account that can comment. `OWNER`, `MEMBER` and
