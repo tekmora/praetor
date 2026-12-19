@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -123,5 +124,70 @@ func TestAdopt_Boundary_Python3ByNameRenderingMigratesToTheLauncher(t *testing.T
 	}
 	if !hasAction(rep, lefthookFile, actionReconcile) || hasAction(rep, lefthookFile, actionReplace) {
 		t.Errorf("want a reconcile and no replace: %+v", rep.ActionDetails)
+	}
+}
+
+// olderBundleText marks a bundle file that holds another text than its source.
+const olderBundleText = "# older text\n"
+
+// placeBundleFiles writes the given texts as the repository's own bundle files.
+func placeBundleFiles(t *testing.T, s *adoptSession, texts map[string]string) {
+	t.Helper()
+	for name, text := range texts {
+		mustWrite(t, filepath.Join(s.repoPath, filepath.FromSlash(name)), text)
+	}
+}
+
+// missingBundleFiles lists which of names the repository lacks.
+func missingBundleFiles(s *adoptSession, names ...string) []string {
+	return slices.DeleteFunc(slices.Clone(names), func(name string) bool {
+		return fileExists(filepath.Join(s.repoPath, filepath.FromSlash(name)))
+	})
+}
+
+// Negative: beside an older vendored common.py a missing checkpoint.py is not installed, nor is
+// any other file, and the error names both files and the remedy.
+func TestVendoredHelper_OlderOneStopsANewEvaluator(t *testing.T) {
+	session := checkpointSession(t, checkpointSourceFixture(t, true))
+	placeBundleFiles(t, session, map[string]string{checkpointCommon: checkpointFixtureTexts[checkpointCommon] + olderBundleText})
+	ready, err := reconcileCheckpointBundle(t.Context(), session, true)
+	if err == nil || ready {
+		t.Fatalf("ready=%v err=%v, want a refusal", ready, err)
+	}
+	for _, want := range []string{checkpointScript + " is missing", "the kept " + checkpointCommon, "restore both"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q lacks %q", err, want)
+		}
+	}
+	absent := []string{checkpointScript, checkpointLauncher, checkpointPolicy}
+	if got := missingBundleFiles(session, absent...); len(got) != len(absent) {
+		t.Errorf("only %q are missing, want nothing installed beside an older helper", got)
+	}
+}
+
+// Positive: beside the verified helper a missing checkpoint.py is installed. Boundary: an older
+// evaluator still gets the missing helper, and a complete older pair stays as it is.
+func TestVendoredHelper_FittingOnesAreCompleted(t *testing.T) {
+	script, helper := checkpointFixtureTexts[checkpointScript]+olderBundleText, checkpointFixtureTexts[checkpointCommon]
+	for name, kept := range map[string]map[string]string{
+		"verified helper": {checkpointCommon: helper},
+		"older evaluator": {checkpointScript: script},
+		"older pair":      {checkpointScript: script, checkpointCommon: helper + olderBundleText},
+	} {
+		t.Run(name, func(t *testing.T) {
+			session := checkpointSession(t, checkpointSourceFixture(t, true))
+			placeBundleFiles(t, session, kept)
+			if ready, err := reconcileCheckpointBundle(t.Context(), session, true); err != nil || !ready {
+				t.Fatalf("ready=%v err=%v", ready, err)
+			}
+			for file, text := range kept {
+				if got := mustRead(t, filepath.Join(session.repoPath, filepath.FromSlash(file))); got != text {
+					t.Errorf("the vendored %s was replaced", file)
+				}
+			}
+			if got := missingBundleFiles(session, checkpointBundle...); len(got) != 0 {
+				t.Errorf("not installed: %q", got)
+			}
+		})
 	}
 }

@@ -1,0 +1,3 @@
+type: fixed
+title: "Checkpoints validate literal refs by Git exit status, skip invalid merged bases, preserve protected branch names, require exact tracking refs, report expired worktree checks and quote remote repair commands"
+breaking: false

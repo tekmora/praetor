@@ -101,6 +101,20 @@ four command words, for example `checkpoint command timed out after 1 s: git -C 
 (`run_bounded` in `.config/lefthook/scripts/common.py`; no environment is printed). The rules and the naming forms are in the
 [checkpoint cadence guide](checkpoint-cadence.md).
 
+The configured remote, configured base and each merged pull request's base must be strings of
+1–200 characters. Before calling Git, the planner rejects leading dashes, NULs, surrogates
+outside U+DC80–U+DCFF (on Windows every surrogate) and names it cannot pass as process arguments. It rejects `HEAD` as a
+base but allows it as a remote.
+
+The planner runs `git check-ref-format` on `refs/heads/<base>` or `refs/remotes/<remote>/x`.
+With no output, exit status 0 accepts the name and 1 rejects it. The planner reports an
+invalid configured name and skips an invalid merged base. Any output or other exit status
+means the check failed. Ref checks and reads ignore Git trace variables.
+The planner compares the ref names from `git ls-remote` byte for byte, including nonbreaking
+spaces. Each Git call that checks whether a change landed uses the remaining worktree budget.
+If time runs out, the worktree stays unfinished. See `_landed_by_pull_request` and
+`_remote_refs` in `.config/lefthook/scripts/checkpoint.py`.
+
 `make verify-all` also runs `make hooks-lint` (`scripts/test_emitted_hook_lint.py`). It lints
 the Praetor-owned canonical hook sources: `.config/lefthook/scripts/checkpoint.py` and
 `common.py`, which adoption copies into a repository, and `.config/lefthook/praetor.yml`, the
@@ -414,6 +428,11 @@ on the next adoption from a source bundle, and the launcher is installed in the 
 (`TestAdopt_Boundary_Python3ByNameRenderingMigratesToTheLauncher`). A source root without the
 launcher installs no part of the bundle and enables no checkpoint job
 (`TestCheckpointLauncher_Negative_SourceWithoutItInstallsNothing`).
+
+If adoption stops between script updates, the planner can report that `common.py` lacks
+`capture_result`. Resolve the original write error and rerun `praetorctl adopt` with the same
+verified source root to refresh the bundle. See `test_old_common_reports_incompatible_checkpoint_bundle`
+in `.config/lefthook/scripts/test_checkpoint.py`.
 
 An unedited `checkpoint.py` from an earlier release is refreshed on the next adoption, because
 every text a release shipped is recorded with its digest (`priorCheckpointDigests` in
@@ -914,7 +933,10 @@ Beside a `lefthook.yml` that extends the canonical policy, the interceptor and t
 scripts belong to that vendored bundle and are never refreshed
 (`TestReconcileEvasionHook_Boundary_VendoredPriorKeptAndUnreadableUnverified`,
 `TestReconcileCheckpointBundle_Boundary_VendoredPriorScriptKept`,
-`TestAdopt_Boundary_CanonicalLefthookKeepsEarlierCheckpoint`). Beside any other kept
+`TestAdopt_Boundary_CanonicalLefthookKeepsEarlierCheckpoint`). A missing script is installed,
+except `checkpoint.py` beside an older `common.py`: it would call functions the helper lacks, so
+adoption installs nothing and names both files. Restore both from the Praetor commit the vendored
+policy names (`TestVendoredHelper_OlderOneStopsANewEvaluator`). Beside any other kept
 `lefthook.yml`, the checkpoint row above applies, except that an edited copy leaves every bundle
 file as it is without failing the lifecycle, since the kept file may run its own scripts. The
 audit then names the edited file in its warning instead of a plain adopt run, which would not
