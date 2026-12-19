@@ -3,6 +3,7 @@ package cavemansource
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -153,6 +154,9 @@ func parsePythonOutput(text string, open int, name string) (string, int, string,
 	return "", 0, "", errors.New("computed output requires an adjacent caveman:not-applicable classification")
 }
 
+// pythonKeywordArgument matches an argument passed by keyword (name=value, not a comparison).
+var pythonKeywordArgument = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*\s*=[^=]`)
+
 // parsePythonSay decodes a call of a hook script's stderr writer, say(head, detail, tail) or
 // say_text(text): the writer puts its arguments after one another on one stream, so the value is
 // the text of every argument in order, a literal as it reads and any other argument as {value}.
@@ -166,6 +170,11 @@ func parsePythonSay(text string, open int) (string, int, string, error) {
 	var value strings.Builder
 	static := false
 	for _, argument := range arguments {
+		// A keyword argument would read as computed and its literal would escape the check, and
+		// its place in the line is the writer's parameter order, not the call's: it is refused.
+		if pythonKeywordArgument.MatchString(argument) {
+			return "", 0, "", fmt.Errorf("writer call passes %q by keyword; pass the parts by position", argument)
+		}
 		part, literal, parseErr := parsePythonTemplate(argument)
 		if parseErr != nil {
 			return "", 0, "", parseErr
@@ -187,7 +196,9 @@ func parsePythonSay(text string, open int) (string, int, string, error) {
 }
 
 // pythonCallArguments splits the call that opens at open into its top-level arguments, and
-// returns the index after its closing parenthesis.
+// returns the index after its closing parenthesis. A comment inside the call is refused: its text
+// would join an argument, which then reads as computed, and a parenthesis or comma in it would
+// end the call or the argument early.
 func pythonCallArguments(text string, open int) ([]string, int, error) {
 	list := pythonArgumentList{start: open + 1}
 	for index := open + 1; index < len(text); index++ {
@@ -198,6 +209,9 @@ func pythonCallArguments(text string, open int) ([]string, int, error) {
 			}
 			index = end - 1
 			continue
+		}
+		if text[index] == '#' {
+			return nil, 0, errors.New("comment inside a writer call; move it out of the call")
 		}
 		if list.observe(text, index) {
 			return list.arguments, index + 1, nil

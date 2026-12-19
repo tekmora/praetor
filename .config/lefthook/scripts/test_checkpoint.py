@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import threading
 import time
 import unittest
@@ -123,6 +124,10 @@ BROKEN_HELPERS = {
         # SystemExit is no Exception: the smoke call of praetor_hook.py must refuse it too.
         "run exits": ("def run(*args, **options):\n    raise SystemExit(1)\n\n"
                       "def popen(*args, **options):\n    return None\n"),
+        # A run that starts the process but captures nothing: exit 0 and no stdout or stderr.
+        "run captures nothing": ("import subprocess\n\n"
+                                 "def run(args, **options):\n    return subprocess.CompletedProcess(args, 0)\n\n"
+                                 "def popen(*args, **options):\n    return None\n"),
     },
     "checkpoint_session.py": {
         "missing": None,
@@ -781,6 +786,33 @@ class CheckpointTests(unittest.TestCase):
         return sorted(path.name for path in folder.iterdir()
                       if path.name.startswith(marker.name + checkpoint.CLAIM_SUFFIX))
 
+    def test_the_lock_token_is_written_as_bytes_and_a_crlf_lock_still_drops(self):
+        """Negative (CodeRabbit 4988828203): the lock file holds the token's own bytes, written
+        through a binary stream, so no Windows newline translation can make the token read back
+        differ. Boundary: a lock an earlier release wrote with CRLF still drops for its token; a
+        lock holding another token stays."""
+        marker = self.root / ".git" / "praetor-session-test.incomplete"
+        modes = []
+        real = os.fdopen
+
+        def recording(descriptor, mode="r", *arguments, **options):
+            modes.append(mode)
+            return real(descriptor, mode, *arguments, **options)
+
+        with mock.patch.object(checkpoint.os, "fdopen", side_effect=recording):
+            token = checkpoint._take_lock(marker)
+        self.assertIsNotNone(token)
+        self.assertEqual(modes, ["wb"])
+        lock = checkpoint._lock_path(marker)
+        self.assertEqual(lock.read_bytes(), token.encode("utf-8"))
+        lock.write_bytes(token.replace("\n", "\r\n").encode("utf-8"))
+        checkpoint._drop_lock(marker, token)
+        self.assertFalse(lock.exists())
+        lock.write_bytes(b"1 another\r\n")
+        checkpoint._drop_lock(marker, token)
+        self.assertTrue(lock.exists())
+        lock.unlink()
+
     def test_a_claimed_marker_stays_visible_until_a_stop_settles_it(self):
         """Negative: a stop interrupted after it renamed the marker away (only a claim stands),
         and one that could not put a touched marker back, leave the session's ownership unknown:
@@ -988,12 +1020,14 @@ class CheckpointTests(unittest.TestCase):
         self.assertFalse(checkpoint._lock_path(marker).exists())
         self.assertEqual(checkpoint._generation(marker) % 2, 0)
 
-    def interrupted_stop(self, marker, owner, age=0):
-        """Leave what a stop killed inside its claim leaves: its lock (naming owner, a pid, and
-        aged age seconds), the claim, an odd generation. The marker is away."""
+    def interrupted_stop(self, marker, owner, age=0, namespace=None):
+        """Leave what a stop killed inside its claim leaves: its lock (naming owner, a pid, the
+        process namespace, this one by default, "" for a token of an earlier release, and aged age
+        seconds), the claim, an odd generation. The marker is away."""
         token, claim = self.stop_mid_claim(marker)
         lock = checkpoint._lock_path(marker)
-        lock.write_text(f"{owner} deadbeef\n", encoding="utf-8")
+        namespace = checkpoint._pid_namespace() if namespace is None else namespace
+        lock.write_text(f"{owner} deadbeef {namespace}".rstrip() + "\n", encoding="utf-8")
         aged = time.time() - age
         os.utime(lock, (aged, aged))
         return claim
@@ -1011,14 +1045,19 @@ class CheckpointTests(unittest.TestCase):
         exited = subprocess.Popen([sys.executable, "-c", "pass"])
         exited.wait()
         old = checkpoint.LOCK_MAX_AGE + 30
-        cases = [("a live owner and a fresh lock", os.getpid(), 0, False),
-                 ("a live owner and an old lock", os.getpid(), old, True),
-                 ("no pid and an old lock", "", old, True),
-                 ("no pid and a fresh lock", "", 0, False)]
+        cases = [("a live owner and a fresh lock", os.getpid(), 0, False, None),
+                 ("a live owner and an old lock", os.getpid(), old, True, None),
+                 ("no pid and an old lock", "", old, True, None),
+                 ("no pid and a fresh lock", "", 0, False, None)]
         if os.name != "nt":
-            cases.append(("an owner that has exited", exited.pid, 0, True))
-        for label, owner, age, recovered in cases:
-            claim = self.interrupted_stop(marker, owner, age)
+            cases.append(("an owner that has exited", exited.pid, 0, True, None))
+        # CodeRabbit 4988828205: a pid of another namespace, or of a token with none, names no process
+        # here: a fresh lock stands, and only its age makes it stale.
+        cases += [("an exited owner of another namespace and a fresh lock", exited.pid, 0, False, "pid:[1]"),
+                  ("an exited owner of another namespace and an old lock", exited.pid, old, True, "pid:[1]"),
+                  ("an exited owner of an earlier release and a fresh lock", exited.pid, 0, False, "")]
+        for label, owner, age, recovered, *namespace in cases:
+            claim = self.interrupted_stop(marker, owner, age, *(namespace or [None]))
             with self.subTest(case=label):
                 self.assertIsNone(self.owned_by(digest)[0], "readers trust a stop's claim")
                 with mock.patch.dict(os.environ, {checkpoint.SESSION_ENV: digest}):
@@ -1034,6 +1073,42 @@ class CheckpointTests(unittest.TestCase):
                     self.assertIsNone(self.owned_by(digest)[0])
             self.reset_claims(marker)  # the fixture as it was, for the next case
         self.assertEqual(self.owned_by(digest)[0], None)
+
+    def test_a_recovery_settles_only_under_its_own_lock(self):
+        """Negative (CodeRabbit 4988828208): a recovery that finds the lock stale but cannot take it
+        itself (a live stop took it in between) settles nothing: the claim, the odd generation and
+        that stop's lock stay. Positive: a recovery that takes the lock settles the claim and the
+        generation while it holds the lock, and leaves no lock behind."""
+        digest, marker = self.marker_fixture()
+        (marker.parent / f"{digest}.json").write_text(json.dumps([str(self.root)]))
+        claim = self.interrupted_stop(marker, "", checkpoint.LOCK_MAX_AGE + 30)
+        odd = checkpoint._generation(marker)
+        lock = checkpoint._lock_path(marker)
+
+        def taken_meanwhile(path):
+            lock.write_text("1 live -\n", encoding="utf-8")
+            return None
+
+        with mock.patch.dict(os.environ, {checkpoint.SESSION_ENV: digest}):
+            with mock.patch.object(checkpoint, "_take_lock", side_effect=taken_meanwhile):
+                checkpoint._recover_marker_claim(self.root / ".git")
+            self.assertTrue(claim.is_file())
+            self.assertFalse(marker.exists())
+            self.assertEqual(checkpoint._generation(marker), odd)
+            self.assertEqual(lock.read_text(encoding="utf-8"), "1 live -\n")
+            lock.unlink()
+            held, settle = [], checkpoint._settle_generation
+
+            def settled(path):
+                held.append(lock.is_file())
+                return settle(path)
+
+            with mock.patch.object(checkpoint, "_settle_generation", side_effect=settled):
+                checkpoint._recover_marker_claim(self.root / ".git")
+        self.assertEqual(held, [True])
+        self.assertTrue(marker.is_file())
+        self.assertEqual((self.claims(marker), checkpoint._generation(marker) % 2), ([], 0))
+        self.assertFalse(lock.exists())
 
     def test_session_records_never_count_against_the_claim_scan(self):
         """Positive: a sessions folder that holds more entries than CLAIM_SCAN_LIMIT (the records
@@ -1180,8 +1255,10 @@ class CheckpointTests(unittest.TestCase):
         if os.name != "nt":
             exited = subprocess.Popen([sys.executable, "-c", "pass"])
             exited.wait()
-            self.assertTrue(checkpoint._owner_gone(f"{exited.pid} ab\n"))
-        self.assertFalse(checkpoint._owner_gone("99999999999999999999 ab\n"))
+            self.assertTrue(checkpoint._owner_gone(f"{exited.pid} ab {checkpoint._pid_namespace()}\n"))
+            self.assertFalse(checkpoint._owner_gone(f"{exited.pid} ab\n"))
+            self.assertFalse(checkpoint._owner_gone(f"{exited.pid} ab pid:[1]\n"))
+        self.assertFalse(checkpoint._owner_gone(f"99999999999999999999 ab {checkpoint._pid_namespace()}\n"))
 
     def test_a_stop_that_meets_a_lock_nobody_can_read_still_gives_its_verdict(self):
         """Negative: with the lock of an interrupted stop holding bytes that are no text and older
@@ -1660,6 +1737,38 @@ class CheckpointTests(unittest.TestCase):
                 self.assertGreater(marker.stat().st_mtime, 1_000_000_000 + 1000)
         for checkout in (self.root, linked):
             self.assertEqual(ADAPTER.common_git_dir(checkout), guard.common_git_dir(checkout))
+
+    def test_a_commondir_that_cannot_be_read_names_no_git_directory(self):
+        """Negative (CodeRabbit 4988828191): a linked worktree whose commondir exists but cannot be
+        read (oversized, a folder, empty) names no Git directory in the guard or the adapter, so the
+        marker is reported unwritten, never left under the worktree's own folder where Stop does
+        not look. Positive: a readable commondir names the shared folder. Boundary: an absent
+        commondir makes the worktree's own folder the shared one, as Git reads it."""
+        guard = helper_guard()
+        linked = self.add_linked_worktree()
+        own = Path(guard.pointed_directory(linked / ".git", "gitdir: "))
+        commondir = own / "commondir"
+        original = commondir.read_bytes()
+        shared = checkpoint._git_common_dir(self.root)
+        try:
+            for reader in (guard, ADAPTER):
+                self.assertEqual(reader.common_git_dir(linked), shared)
+            for label, plant in (("oversized", lambda: commondir.write_bytes(b"x" * (guard.GIT_FILE_LIMIT + 1))),
+                                 ("empty", lambda: commondir.write_bytes(b"")),
+                                 ("a folder", lambda: (commondir.unlink(), commondir.mkdir()))):
+                plant()
+                for reader in (guard, ADAPTER):
+                    with self.subTest(case=label, reader=reader.__name__):
+                        self.assertIsNone(reader.common_git_dir(linked))
+                if commondir.is_dir():
+                    commondir.rmdir()
+            commondir.unlink(missing_ok=True)
+            for reader in (guard, ADAPTER):
+                self.assertEqual(reader.common_git_dir(linked), own.resolve())
+        finally:
+            if commondir.is_dir():
+                commondir.rmdir()
+            commondir.write_bytes(original)
 
     def test_helper_guard_spells_the_marker_as_the_evaluator_reads_it(self):
         """The guard cannot import the helpers it may be refusing, so its copies must not drift: the
@@ -4770,6 +4879,36 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(errors.getvalue().count("markers stand already"), 1, errors.getvalue())
         self.assertEqual(len(self.doomed_markers(store)), guard.DOOMED_LIMIT)
 
+    def test_a_marker_recreated_after_eviction_takes_the_cap(self):
+        """Negative (CodeRabbit 4988828196): the row's marker stood when the refusal looked, then the
+        engine evicted it with its row's slot and another refusal filled the slot: the marker this
+        refusal creates again counts against the cap, is taken back and the call says so (False).
+        Positive: a marker that still stands is refreshed without a slot and stays (True)."""
+        guard, store = helper_guard(), self.release_fixture()
+        digest = guard.doomed_digest("claude", "session-a", "tool-a")
+        self.hold_row(store, "active", digest)
+        own = store / f"doomed-{digest}.mark"
+        own.write_bytes(b"")
+        self.leave_fillers(store, guard.DOOMED_LIMIT - 1)
+        real = guard.leave_marker
+
+        def evicted_then_filled(path):
+            path.unlink()
+            self.leave_fillers(store, 1, start=guard.DOOMED_LIMIT)
+            return real(path)
+
+        errors = io.StringIO()
+        with mock.patch.object(guard, "CHECKOUT", self.root), contextlib.redirect_stderr(errors):
+            with mock.patch.object(guard, "leave_marker", side_effect=evicted_then_filled):
+                self.assertFalse(guard.mark_doomed("claude", "session-a", "tool-a", "agent_id"))
+            self.assertFalse(own.exists())
+            self.assertEqual(len(self.doomed_markers(store)), guard.DOOMED_LIMIT)
+            self.assertIn("markers stand already", errors.getvalue())
+            (store / f"doomed-{hashlib.sha256(f'filler {guard.DOOMED_LIMIT}'.encode()).hexdigest()}.mark").unlink()
+            own.write_bytes(b"")
+            self.assertTrue(guard.mark_doomed("claude", "session-a", "tool-a", "agent_id"))
+            self.assertTrue(own.is_file())
+
     def test_refusals_that_run_at_once_never_leave_the_marker_cap_passed(self):
         """Negative: two refused releases of distinct rows that both read 127 markers before either
         wrote (the second runs whole while the first is between its first count and its marker)
@@ -4928,6 +5067,39 @@ class LaunchTests(unittest.TestCase):
                     self.assertNotIn(b"Traceback", result.stderr)
                     self.assertIn(b"refusal notice incomplete: SystemExit", result.stderr)
 
+    def test_a_probe_result_without_captured_output_refuses_the_call(self):
+        """Negative (CodeRabbit 4988828186): a launch.run that passed smoke but gives the engine
+        probe no captured stdout and stderr raises BrokenLaunch, never a TypeError, and entry answers
+        that as a missing launch.py. Positive: a result with both streams is read as before."""
+        launcher = launcher_module()
+        empty = mock.Mock(return_value=subprocess.CompletedProcess(["praetorctl", "hook"], 0))
+        with self.assertRaises(launcher.BrokenLaunch):
+            launcher.serves("/x/praetorctl", ("agy", "pre-tool"), run=empty)
+        listed = subprocess.CompletedProcess([], 0, b"praetorctl hook agy pre-tool\n", b"")
+        self.assertTrue(launcher.serves("/x/praetorctl", ("agy", "pre-tool"), run=mock.Mock(return_value=listed)))
+        refused = mock.Mock(return_value=2)
+        with mock.patch.object(launcher, "smoke", return_value=""), \
+                mock.patch.object(launcher, "main", side_effect=launcher.BrokenLaunch("planted")), \
+                mock.patch.object(launcher, "refuse_missing_launch", refused):
+            self.assertEqual(launcher.entry(["agy", "pre-tool"]), 2)
+        refused.assert_called_once_with(["agy", "pre-tool"])
+
+    def test_a_launch_module_another_checkout_imported_is_refused(self):
+        """Negative (CodeRabbit 4988828199): a launch module cached in sys.modules from another
+        checkout, with callable run and popen, is no launch of this checkout: load_launch returns
+        None, so entry refuses. Positive: this checkout's launch.py still loads."""
+        launcher = launcher_module()
+        foreign = types.ModuleType("launch")
+        foreign.__file__ = str(Path(tempfile.gettempdir()) / "other-checkout" / "launch.py")
+        foreign.run = foreign.popen = lambda *arguments, **options: None
+        with mock.patch.dict(sys.modules, {"launch": foreign}):
+            self.assertIsNone(launcher.load_launch())
+        with mock.patch.dict(sys.modules):
+            sys.modules.pop("launch", None)
+            own = launcher.load_launch()
+        self.assertIsNotNone(own)
+        self.assertEqual(Path(own.__file__).resolve(), (launcher.SCRIPTS / "launch.py").resolve())
+
     def test_a_notice_that_cannot_reach_stderr_never_replaces_the_answer(self):
         """Negative: a stderr that takes the reason and then fails the notice, and fails the line
         that reports it as well, changes nothing: note_undone returns and the answer is still the
@@ -4951,14 +5123,14 @@ class LaunchTests(unittest.TestCase):
             launcher.note_undone(("claude", "dispatch-receipt"), agent_receipt())
         self.assertIn("refusal notice incomplete: RuntimeError: cut", errors.getvalue())
 
-    def run_closed_stderr(self, argv, payload, extra_environment=None):
+    def run_closed_stderr(self, argv, payload, extra_environment=None, cwd=None):
         """argv started as a shell starts it with `2>&-`: descriptor 2 closed, so that
         sys.stderr is None in the child; the process, stdout and the exit code come back."""
         environment = {**os.environ, "PATH": "", **(extra_environment or {})}
         return subprocess.run(["/bin/sh", "-c", 'exec "$@" 2>&-', "sh", *argv], input=payload,
-                              stdout=subprocess.PIPE, env=environment, timeout=60, check=False)
+                              stdout=subprocess.PIPE, env=environment, timeout=60, check=False, cwd=cwd)
 
-    def run_unread_stderr(self, argv, payload, extra_environment=None):
+    def run_unread_stderr(self, argv, payload, extra_environment=None, cwd=None):
         """argv started with descriptor 2 a pipe whose read end is closed: every write to it fails
         with a broken pipe, as for a client that closed its end before the hook ended, and the
         bytes of a failed write stay in the stream's buffer. No mock: the process, stdout and the
@@ -4968,7 +5140,7 @@ class LaunchTests(unittest.TestCase):
         os.close(reader)
         try:
             return subprocess.run(argv, input=payload, stdout=subprocess.PIPE, stderr=writer,
-                                  env=environment, timeout=60, check=False)
+                                  env=environment, timeout=60, check=False, cwd=cwd)
         finally:
             os.close(writer)
 
@@ -5221,11 +5393,20 @@ class LaunchTests(unittest.TestCase):
         stop = json.dumps({"hook_event_name": "Stop", "session_id": "s"}).encode()
         evasion = "git commit --no-" + "verify -m x"
         disabled = {"LEFT" + "HOOK": "0"}
+        # The missing-engine case enables admission itself (CodeRabbit 4988828213): a settings file
+        # with hooks.admission.enforce true, no inherited admission settings, no install manifest
+        # (an empty XDG_CONFIG_HOME), and a working folder with no bin/praetorctl; PATH is empty.
+        settings = self.root / "admission-settings.yml"
+        settings.write_text("hooks:\n  admission:\n    enforce: true\n", encoding="utf-8")
+        no_manifest = self.root / "no-manifest"
+        no_manifest.mkdir()
+        admission = {"PRAETOR_FLEET_CONFIG": str(settings), "PRAETOR_WORKSTATION_CONFIG": "",
+                     "XDG_CONFIG_HOME": str(no_manifest)}
         cases = (
             ("block_evasion.py", [evasion], b"", {}, 1, b"verification evasion prohibited"),
             ("block_evasion.py", ["praetorctl adopt dev"], b"", {}, 1, b"BLOCKED BY DEV-01"),
             ("block_evasion.py", ["echo " + "x" * 70000], b"", {}, 1, b"exceeds scan bound"),
-            ("block_evasion.py", ["echo hi"], b"", {}, 1, b"praetorctl not found"),
+            ("block_evasion.py", ["echo hi"], b"", admission, 1, b"praetorctl not found"),
             ("block_evasion.py", [], b"", {}, 1, b"Invalid hook input"),
             ("block_evasion.py", ["echo hi"], b"", disabled, 1, b"Evasion prohibited"),
             ("block_evasion.py", ["echo hi"], b"", {"LEFTHOOK_EXCLUDE": "1"}, 1, b"exclusions: prohibited"),
@@ -5239,14 +5420,14 @@ class LaunchTests(unittest.TestCase):
             argv = [sys.executable, "-B", str(hooks / script), *arguments]
             environment = {**os.environ, "PATH": "", **extra}
             for _ in range(2 if script == "detect_loop.py" else 0):  # the history of earlier failures
-                subprocess.run(argv, input=payload, capture_output=True, timeout=60, env=environment, check=False)
+                subprocess.run(argv, input=payload, capture_output=True, timeout=60, env=environment, check=False, cwd=stub)
             working = subprocess.run(argv, input=payload, capture_output=True, timeout=60,
-                                     env=environment, check=False)
+                                     env=environment, check=False, cwd=stub)
             with self.subTest(script=script, arguments=arguments[:1], stderr="working"):
                 self.assertEqual(working.returncode, code, working)
                 self.assertIn(line, working.stderr)
             for start in self.unwritable_stderr_starts():
-                result = start(argv, payload, extra)
+                result = start(argv, payload, extra, cwd=stub)
                 with self.subTest(script=script, arguments=arguments[:1], stderr=start.__name__):
                     self.assertEqual((result.returncode, result.stdout), (code, working.stdout), result)
 

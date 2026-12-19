@@ -660,12 +660,15 @@ removed by the next sweep (`TestCorrelationStoreEvictsDoomedRowsFirst`,
 Each sweep also removes an atomic-write temporary file older than the two-minute lock lease,
 which a writer killed mid-write leaves behind. Only rows count against the cap: temporary
 files and entries Praetor did not write do not, and the sweep leaves the latter alone. One
-sweep reads at most 1,024 directory entries that are no doomed marker (`correlationScanLimit`),
-and up to 1,024 more for markers (`correlationMarkerLimit`): a directory with more fails closed
-with that bound in the error, which names both what can pass it (files Praetor did not write, and
-doomed markers), rather than being read in part, while markers whose rows are gone are
-Praetor's own and are swept, so they never refuse a launch before the sweep removes them
-(`TestCorrelationStoreTakesALaunchPastAMarkerFlood`). To reset the store
+sweep reads at most 2,048 directory entries in all (`correlationReadLimit`), of which at most
+1,024 may be entries that are no doomed marker (`correlationScanLimit`); the rest is room for
+markers (`correlationMarkerLimit`). A directory past either bound fails closed with that bound in
+the error, which names both what can pass it (files Praetor did not write, and doomed markers),
+rather than being read in part. Markers whose rows are gone are Praetor's own and are swept, so
+any number of them within the total bound never refuses a launch
+(`TestCorrelationStoreTakesALaunchPastAMarkerFlood`). The sweep runs only after a whole read, so
+a directory past 2,048 entries, orphan markers included, refuses launches until it is cleared by
+hand. To reset the store
 by hand, delete the `praetor/agenthook-correlations` directory under the path
 `git rev-parse --git-common-dir` prints. Every bound agent then reports as unowned, and the
 next launch creates the directory again (`TestCorrelationStoreEvictsOldestAtCapacity`,

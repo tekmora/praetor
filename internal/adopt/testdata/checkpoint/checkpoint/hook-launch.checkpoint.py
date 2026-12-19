@@ -1213,10 +1213,25 @@ def _unreadable_cause(error):
     return f"claim folder unreadable: {type(error).__name__}"
 
 
+def _pid_namespace():
+    """The process namespace this process's id belongs to, as a lock token names it: the link
+    /proc/self/ns/pid where Linux has one ("pid:[4026531836]"); "host" on a platform without
+    process namespaces (macOS, the BSDs: every process of the host shares one id space); "-"
+    where neither is known (a /proc that cannot be read). Only a token of the reader's own
+    namespace names a process the reader can ask after (_owner_gone)."""
+    if not sys.platform.startswith("linux"):
+        return "host"
+    try:
+        return os.readlink("/proc/self/ns/pid")
+    except OSError:
+        return "-"
+
+
 def _take_lock(marker):
-    """Create the lock of marker, exclusively, and return its token; None when another stop holds
-    it or the folder cannot be written (the marker then stays for the next stop)."""
-    token = f"{os.getpid()} {os.urandom(4).hex()}\n"
+    """Create the lock of marker, exclusively, and return its token (pid, nonce, process namespace);
+    None when another stop holds it or the folder cannot be written (the marker then stays for the
+    next stop)."""
+    token = f"{os.getpid()} {os.urandom(4).hex()} {_pid_namespace()}\n"
     lock = _lock_path(marker)
     try:
         _claim_folder(marker).mkdir(exist_ok=True)
@@ -1224,8 +1239,11 @@ def _take_lock(marker):
     except OSError:
         return None
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            stream.write(token)  # caveman:not-applicable protocol-marker
+        # Bytes, not text: a text stream on Windows writes the LF as CRLF, and the token read back
+        # would no longer equal the one this stop holds (_drop_lock).
+        encoded = token.encode("utf-8")
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(encoded)  # caveman:not-applicable protocol-marker
     except OSError:
         lock.unlink(missing_ok=True)
         return None
@@ -1244,7 +1262,9 @@ def _drop_lock(marker, token):
     """Remove the lock of marker if it still holds token: one a recovery took over is another's."""
     lock = _lock_path(marker)
     try:
-        if _read_lock(lock) == token:
+        held = _read_lock(lock)
+        # A lock an earlier release wrote through a Windows text stream ends in CRLF.
+        if token in (held, held.replace("\r\n", "\n")):
             lock.unlink()
     except OSError:
         pass  # a lock that stays stands for the marker until a stop finds it stale
@@ -1255,14 +1275,18 @@ def _owner_gone(token):
     would end the process): there only the age of the lock tells, and so it does for a token that
     names no process (no number, or one no process id can be: ValueError, OverflowError).
 
-    A process id is the id of this host's process namespace: a stop of another namespace that shares
-    the Git directory (a container) reads as gone while it lives, so its lock is judged by its owner
-    alone only where one namespace runs every stop; LOCK_MAX_AGE is the bound that holds elsewhere.
+    A process id is the id of one process namespace: a stop of another namespace that shares the
+    Git directory (a container) would read as gone while it lives. So the owner is asked after only
+    when the token names this process's namespace (_pid_namespace); a token of another namespace,
+    an unknown one ("-"), or one an earlier release wrote without it is judged by its age alone
+    (LOCK_MAX_AGE).
     """
-    if os.name == "nt":
+    fields = token.split()
+    namespace = _pid_namespace()
+    if os.name == "nt" or len(fields) < 3 or namespace == "-" or fields[2] != namespace:
         return False
     try:
-        pid = int(token.split()[0])
+        pid = int(fields[0])
         if pid > 0:
             os.kill(pid, 0)
     except ProcessLookupError:
@@ -1412,17 +1436,34 @@ def _recover_marker_claim(common_dir):
         return
     try:
         holder = _lock_holder(files[1])
-        if holder is not None and not holder[1]:
-            return
-        claims = _marker_claims(files[1])
+    except OSError:
+        return  # unresolved: _session_ownership says so to the readers
+    if holder is not None and not holder[1]:
+        return
+    if holder is not None:
+        # The stale lock goes only while it still holds that token.
+        _drop_lock(files[1], holder[0])
+    # The recovery holds the lock itself while it reads the claims and settles the generation: a
+    # stop that took the lock since owns them, and a recovery that cannot take it settles nothing.
+    token = _take_lock(files[1])
+    if token is None:
+        return
+    try:
+        _settle_held_claims(files[1])
+    finally:
+        _drop_lock(files[1], token)
+    _prune_claim_files(files[1])
+
+
+def _settle_held_claims(marker):
+    """Settle every claim of marker and make its generation even; the caller holds the lock."""
+    try:
+        claims = _marker_claims(marker)
     except OSError:
         return  # unresolved: _session_ownership says so to the readers
     for claim in claims:
-        _settle_claim(claim, files[1])
-    if holder is not None:
-        _drop_lock(files[1], holder[0])
-    _settle_generation(files[1])
-    _prune_claim_files(files[1])
+        _settle_claim(claim, marker)
+    _settle_generation(marker)
 
 
 def _clear_incomplete_marker(marker, stamp):

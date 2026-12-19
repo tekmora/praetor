@@ -256,6 +256,33 @@ func TestExtractPythonSayComputedOutputRequiresClassification(t *testing.T) {
 	}
 }
 
+// TestExtractPythonSayRefusesKeywordsAndComments holds the two forms whose literal would escape the
+// check (CodeRabbit 4988828220, 4988828227): a part passed by keyword, and a comment inside the
+// call, whose text joined an argument or whose parenthesis ended the call. Positive: a multiline
+// call without either, and a comparison as an argument, still read.
+func TestExtractPythonSayRefusesKeywordsAndComments(t *testing.T) {
+	root := t.TempDir()
+	input := sourceInput("hooks/check.py", config.SourceFormatPython, "")
+	refused := map[string]string{
+		"say(\"result: pass.\", tail=\"next: stop.\")\n":                    "by keyword",
+		"say(head=\"result: pass.\")\n":                                     "by keyword",
+		"say(\n    \"result: pass.\",  # a note\n    \"next: stop.\",\n)\n": "comment inside a writer call",
+		"say(\"result: pass.\"  # closes ) early\n)\n":                      "comment inside a writer call",
+	}
+	for call, want := range refused {
+		writeSourceFile(t, root, "hooks/check.py", call)
+		if _, err := ExtractInputs(t.Context(), root, []config.RegisterSourceInput{input}); err == nil ||
+			!strings.Contains(err.Error(), want) {
+			t.Errorf("%q: want an error naming %q, got %v", call, want, err)
+		}
+	}
+	writeSourceFile(t, root, "hooks/check.py", "say(\n    \"result: pass.\",\n    a == b,\n    \"next: stop.\",\n)\n")
+	result, err := ExtractInputs(t.Context(), root, []config.RegisterSourceInput{input})
+	if err != nil || len(result.Sources) != 1 || result.Sources[0].Text != "result: pass.{value}next: stop." {
+		t.Fatalf("an uncommented multiline call with a comparison: %v %+v", err, result.Sources)
+	}
+}
+
 func TestExtractPythonHexadecimalEscapes(t *testing.T) {
 	root := t.TempDir()
 	writeSourceFile(t, root, "hooks/check.py", `print("result: \xE9 \u20AC \U0001F642")`+"\n")

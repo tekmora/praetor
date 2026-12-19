@@ -114,7 +114,13 @@ def common_git_dir(checkout):
     own = pointed_directory(dotgit, "gitdir: ") if dotgit.is_file() else None
     if own is None:
         return None
-    return pointed_directory(own / "commondir", "") or own
+    # Git takes its own directory for the shared one only when commondir is absent: a commondir it
+    # cannot read (unreadable, oversized, empty) names no directory, so the caller reports the
+    # marker it cannot write instead of leaving it under own, where Stop never looks.
+    commondir = own / "commondir"
+    if not os.path.lexists(commondir):
+        return own
+    return pointed_directory(commondir, "")
 
 
 def marker_path(document):
@@ -136,14 +142,20 @@ def marker_path(document):
 
 
 def leave_marker(path):
-    """Create the empty file at path and touch it; a touch that finds it claimed starts again."""
+    """Create the empty file at path and touch it; a touch that finds it claimed starts again.
+    Returns whether one of the attempts created the file (helper_guard.leave_marker, kept in step)."""
+    created = False
     for _ in range(MARKER_ATTEMPTS):
-        os.close(os.open(path, os.O_WRONLY | os.O_CREAT, 0o600))
+        try:
+            os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            created = True
+        except FileExistsError:
+            pass
         try:
             os.utime(path, None)
         except FileNotFoundError:
             continue
-        return
+        return created
     raise OSError("the marker was claimed again and again")
 
 

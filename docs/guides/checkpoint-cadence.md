@@ -161,8 +161,12 @@ read after the lock: a live stop's lock made in between is never dated in the fu
 nobody can read (undecodable bytes, no number, a number no process has) is judged by its age alone, and the
 stop that meets it finishes with its verdict (`test_a_lock_token_nobody_can_read_is_judged_by_its_age`,
 `test_a_stop_that_meets_a_lock_nobody_can_read_still_gives_its_verdict`). A process id is the id of one
-process namespace, so a stop of another namespace that shares the Git directory (a container) reads as gone
-while it lives: where stops run in more than one namespace, the 90 seconds are the bound that holds. A
+process namespace, so a stop of another namespace that shares the Git directory (a container) would read as
+gone while it lives. The lock token names its stop's namespace, and a stop asks after the owner only when the
+namespace is its own; a lock of another namespace, of an unknown one, or one an earlier release wrote is judged
+by the 90 seconds alone (`test_a_lock_of_a_stop_that_is_gone_is_recovered_by_the_next_stop`). The recovery
+takes the lock itself before it settles the claims and the generation, so it never settles what a stop that
+took the lock meanwhile holds (`test_a_recovery_settles_only_under_its_own_lock`). A
 generation file that holds no number (empty, a letter, more than 20 digits) is written again with a fresh
 even number by the recovery once no live stop holds the lock, so it cannot leave the marker unresolved for
 good (`test_a_generation_file_that_holds_no_number_is_written_again`). The claim folder is shared by every

@@ -83,6 +83,17 @@ PROCEED = {
     ("agy", "stop"): "{}\n",
 }
 REFUSED = "praetor hook: launch.py missing or unusable, call refused"
+
+
+class BrokenLaunch(Exception):
+    """launch.run gave a result the launcher cannot read: the installation is broken, as when
+    smoke fails, so entry refuses the call (refuse_missing_launch)."""
+
+
+def captured(result):
+    """Whether a launch.run result carries both captured streams as bytes."""
+    return isinstance(getattr(result, "stdout", None), bytes) and isinstance(
+        getattr(result, "stderr", None), bytes)
 # The smoke start in smoke() runs before the call's own budget starts, inside the start-up margin
 # the timing checks leave (TestLauncherTimeoutsOutwaitEngineBudgets pins SMOKE_TIMEOUT to it).
 SMOKE_TIMEOUT = 2
@@ -388,6 +399,11 @@ def load_launch():
     # an exit code of its own choosing: each one means the call is refused, never a traceback.
     except (Exception, SystemExit):  # noqa: BLE001  refuse_missing_launch names the file
         return None
+    # A launch module another checkout imported first stays in sys.modules and import_module
+    # returns it: only this checkout's file serves (helper_guard.load checks the same origin).
+    origin = getattr(module, "__file__", None)
+    if not origin or Path(origin).resolve() != (SCRIPTS / "launch.py").resolve():
+        return None
     needed = ("run", "popen")
     return module if all(callable(getattr(module, name, None)) for name in needed) else None
 
@@ -407,7 +423,9 @@ def smoke(module):
     # 1 is the one a client reads as "go on".
     except (Exception, SystemExit) as error:  # noqa: BLE001  whatever run raises is a refusal
         return f"run: {type(error).__name__}: {error}"[:SMOKE_DETAIL]
-    return "" if code == 0 else f"run: the smoke process exited {code}"
+    if code != 0:
+        return f"run: the smoke process exited {code}"
+    return "" if captured(result) else "run: the smoke result carries no captured stdout and stderr"
 
 
 launch = load_launch()
@@ -461,6 +479,8 @@ def serves(engine, pair, run=None):
                      timeout=PROBE_TIMEOUT, check=False)
     except (OSError, subprocess.SubprocessError):
         return False
+    if not captured(result):
+        raise BrokenLaunch(f"run gave {engine} hook no captured stdout and stderr")
     listing = result.stdout[:PROBE_LIMIT] + b"\n" + result.stderr[:PROBE_LIMIT]
     wanted = "praetorctl hook " + " ".join(pair)
     return any(line.strip() == wanted for line in listing.decode("utf-8", "replace").splitlines())
@@ -558,7 +578,10 @@ def entry(argv):
     """The exit code of one call: refused without a usable launch.py, else the launcher's own."""
     if launch is None or smoke(launch):
         return refuse_missing_launch(argv)
-    return main(argv)
+    try:
+        return main(argv)
+    except BrokenLaunch:
+        return refuse_missing_launch(argv)
 
 
 if __name__ == "__main__":

@@ -275,7 +275,13 @@ def common_git_dir(checkout):
     own = pointed_directory(dotgit, "gitdir: ") if dotgit.is_file() else None
     if own is None:
         return None
-    return pointed_directory(own / "commondir", "") or own
+    # Git takes its own directory for the shared one only when commondir is absent: a commondir it
+    # cannot read (unreadable, oversized, empty) names no directory, so the caller reports the
+    # marker it cannot write instead of leaving it under own, where Stop never looks.
+    commondir = own / "commondir"
+    if not os.path.lexists(commondir):
+        return own
+    return pointed_directory(commondir, "")
 
 
 def marker_note(subject, error):
@@ -291,14 +297,20 @@ def leave_marker(path):
     touched since, so a refusal that lands while it judges is never lost. The stop claims the
     marker by renaming it before it clears it: a touch that then finds no file at path means the
     marker was claimed between the two calls, and a new one is left (at most MARKER_ATTEMPTS
-    times)."""
+    times). Returns whether one of the attempts created the file, not only touched it: a marker
+    that stood when the caller looked may have been evicted since and come back from this call."""
+    created = False
     for _ in range(MARKER_ATTEMPTS):
-        os.close(os.open(path, os.O_WRONLY | os.O_CREAT, 0o600))
+        try:
+            os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            created = True
+        except FileExistsError:
+            pass
         try:
             os.utime(path, None)
         except FileNotFoundError:
             continue
-        return
+        return created
     raise OSError("the marker was claimed again and again")
 
 
@@ -394,8 +406,9 @@ def mark_row(folder, marker):
     if not standing and marker_count(folder) >= DOOMED_LIMIT:
         marker_note("doomed correlation marker", f"{DOOMED_LIMIT} markers stand already")
         return False
-    leave_marker(marker)
-    if not standing and marker_count(folder) > DOOMED_LIMIT:
+    # A marker that stood may have been evicted with its row since, and another refusal may have
+    # taken the slot: whatever standing said, a marker this call created counts against the cap.
+    if leave_marker(marker) and marker_count(folder) > DOOMED_LIMIT:
         marker.unlink(missing_ok=True)
         marker_note("doomed correlation marker", f"{DOOMED_LIMIT} markers stand already")
         return False
