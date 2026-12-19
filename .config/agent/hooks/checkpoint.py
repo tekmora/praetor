@@ -103,6 +103,9 @@ def pointed_directory(file, prefix):
     text = os.fsdecode(raw).rstrip("\r\n")
     start = len(prefix)
     path = text[start:] if text.startswith(prefix) else ""
+    if "\0" in path:
+        # Path.resolve raises for a NUL on POSIX and not on Windows: refuse it by name on both.
+        raise ValueError(f"{file.name} names a path with a NUL byte")
     return (file.parent / path).resolve() if path else None
 
 

@@ -230,6 +230,15 @@ def old_rule(name):
     return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}", name)) and ".." not in name and "//" not in name
 
 
+def rewrite_in_place(path, text):
+    """Write text over path without recreating it. Git for Windows marks a linked worktree's .git
+    file hidden, and Windows refuses a truncating open ("w") of a hidden file (PermissionError,
+    Windows shard 2, job 155899202374), so the file is opened for update and cut to the new text."""
+    with path.open("r+", encoding="utf-8", newline="") as stream:
+        stream.write(text)
+        stream.truncate()
+
+
 class RefNameTests(unittest.TestCase):
     """Positive, negative and boundary: remote and base names are git's to judge."""
 
@@ -1787,15 +1796,15 @@ class CheckpointTests(unittest.TestCase):
                    mock.patch.object(checkpoint, "_marker_release", return_value=sentinel),
                    mock.patch.object(checkpoint, "_judge_worktree_candidates", return_value=([], [])))
         try:
-            dotgit.write_text("gitdir:  spaced-admin\n", encoding="utf-8")
+            rewrite_in_place(dotgit, "gitdir:  spaced-admin\n")
             self.assertEqual(checkpoint._gitdir(path, common), spaced.resolve())
-            dotgit.write_text(original, encoding="utf-8")
+            rewrite_in_place(dotgit, original)
             with patches[0], patches[1], patches[2]:
                 self.assertIs(checkpoint._unfinished_worktree_records(self.root, CONFIG)[3], sentinel)
-                dotgit.write_text("no pointer here\n", encoding="utf-8")
+                rewrite_in_place(dotgit, "no pointer here\n")
                 self.assertIsNone(checkpoint._unfinished_worktree_records(self.root, CONFIG)[3])
         finally:
-            dotgit.write_text(original, encoding="utf-8")
+            rewrite_in_place(dotgit, original)
 
     def test_helper_guard_spells_the_marker_as_the_evaluator_reads_it(self):
         """The guard cannot import the helpers it may be refusing, so its copies must not drift: the
@@ -4044,8 +4053,10 @@ class LaunchTests(unittest.TestCase):
             for name, result in self.refusals(scripts, payload=stop).items():
                 with self.subTest(script=name, case=label):
                     self.assertEqual((result.returncode, result.stdout), (2, b""), result)
-                    self.assertEqual(result.stderr.count(b"\n"), 1, result.stderr[:200])
-                    shown = result.stderr.decode().rstrip("\n")
+                    # A Windows text stream ends the line with CRLF; the line itself is the same.
+                    stderr = result.stderr.replace(b"\r\n", b"\n")
+                    self.assertEqual(stderr.count(b"\n"), 1, stderr[:200])
+                    shown = stderr.decode().rstrip("\n")
                     self.assertLessEqual(len(shown), ADAPTER.DETAIL_LIMIT, shown)
                     opening = "Praetor: helper_guard.py missing or unusable ("
                     closing = "); call refused. Rerun praetorctl adopt."
@@ -4659,7 +4670,6 @@ class LaunchTests(unittest.TestCase):
                     ("a line break in the path", b"gitdir: a\nb/.git\n", folder / "a\nb/.git"),
                     ("no final newline", b"gitdir: a/.git", folder / "a/.git"),
                     ("no prefix", b"a/.git\n", None), ("an empty path", b"gitdir: \n", None),
-                    ("not text", b"gitdir: \xff/.git\n", folder / os.fsdecode(b"\xff/.git")),
                     ("past the bound", b"gitdir: " + b"a" * limit + b"\n", None),
                     ("exactly the bound", b"gitdir: " + b"a" * (limit - 9) + b"\n",
                      folder / ("a" * (limit - 9))),
@@ -4672,6 +4682,18 @@ class LaunchTests(unittest.TestCase):
                     with self.subTest(case=label, reader=owner):
                         found = reader.pointed_directory(pointer, "gitdir: ")
                         self.assertEqual(found, None if expected is None else expected.resolve())
+            pointer.write_bytes(b"gitdir: a\x00b/.git\n")
+            for reader, owner in ((guard, "guard"), (ADAPTER, "adapter")):
+                with self.subTest(case="a NUL in the path", reader=owner), \
+                        self.assertRaisesRegex(ValueError, "NUL byte"):
+                    reader.pointed_directory(pointer, "gitdir: ")
+            with self.subTest(case="not text"):
+                if os.name == "nt":
+                    self.skipTest("Windows decodes file names as strict UTF-8, so no path holds byte 0xff")
+                pointer.write_bytes(b"gitdir: \xff/.git\n")
+                expected = (folder / os.fsdecode(b"\xff/.git")).resolve()
+                for reader in (guard, ADAPTER):
+                    self.assertEqual(reader.pointed_directory(pointer, "gitdir: "), expected)
             (folder / "commondir").write_bytes(b"../..\n")
             for reader in (guard, ADAPTER):
                 self.assertEqual(reader.pointed_directory(folder / "commondir", ""),
@@ -4687,10 +4709,11 @@ class LaunchTests(unittest.TestCase):
         launcher = self.root / ".config/agent/hooks/praetor_hook.py"
         original = launcher.read_bytes()
         self.addCleanup(launcher.write_bytes, original)
-        head = "def refusal(pair, payload, reason=REFUSED):\n"
-        self.assertIn(head, original.decode("utf-8"))
-        launcher.write_text(original.decode("utf-8").replace(head, head + "    raise RuntimeError('cut')\n", 1),
-                            encoding="utf-8")
+        source = original.decode("utf-8")
+        newline = "\r\n" if "\r\n" in source else "\n"  # a Windows checkout ends lines with CRLF
+        head = "def refusal(pair, payload, reason=REFUSED):" + newline
+        self.assertIn(head, source)
+        launcher.write_bytes(source.replace(head, head + "    raise RuntimeError('cut')" + newline, 1).encode("utf-8"))
         self.broken_launch(None)
         scripts = self.guarded_scripts()
         for name, result in self.refusals(scripts, payload=b'{"hook_event_name":"Stop","stop_hook_active":true}').items():
@@ -5397,10 +5420,13 @@ class LaunchTests(unittest.TestCase):
 
     @staticmethod
     def writes_to_stderr(call):
-        """Whether call is sys.stderr.write(...) or print(..., file=sys.stderr)."""
+        """Whether call is sys.stderr.write(...), write_utf8(sys.stderr, ...) (the UTF-8 writer of
+        the launcher and the guard) or print(..., file=sys.stderr)."""
         text = ast.unparse(call.func)
         if text == "sys.stderr.write":
             return True
+        if text == "write_utf8":
+            return bool(call.args) and ast.unparse(call.args[0]) == "sys.stderr"
         return text == "print" and any(
             keyword.arg == "file" and ast.unparse(keyword.value) == "sys.stderr"
             for keyword in call.keywords)

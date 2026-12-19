@@ -207,10 +207,29 @@ def refusal(pair, payload, reason=REFUSED):
     return "", 0 if repeated_return else 2
 
 
+def write_utf8(stream, text):
+    """Write text to stream as UTF-8 bytes with its line breaks as written, through the stream's
+    binary buffer when it has one, and flush.
+
+    A Windows console or pipe writes text in the locale encoding and LF as CRLF: an astral
+    character the locale cannot hold becomes a ten-character escape and outgrows the line bound
+    (Windows shard 2, job 155899202374), and a client would read other bytes on each platform. A
+    stream without a buffer (a test's StringIO) takes the text as it is."""
+    # The text is a line say made (its wording checked where say is called) or a protocol answer:
+    # this function only carries it.
+    buffer = getattr(stream, "buffer", None)
+    if buffer is None:
+        stream.write(text)  # caveman:not-applicable untrusted-passthrough
+        stream.flush()
+        return
+    stream.flush()
+    buffer.write(text.encode("utf-8", "replace"))  # caveman:not-applicable untrusted-passthrough
+    buffer.flush()
+
+
 def emit(answer):
-    """Write the answer a client reads on stdout."""
-    sys.stdout.write(answer)  # caveman:not-applicable structured-protocol
-    sys.stdout.flush()
+    """Write the answer a client reads on stdout, as UTF-8 with LF line ends (write_utf8)."""
+    write_utf8(sys.stdout, answer)  # caveman:not-applicable structured-protocol
 
 
 def one_line(text):
@@ -238,8 +257,7 @@ def say(head, detail="", tail=""):
     buffer, and the flush at exit would fail again and end the process with exit 120, whatever
     exit code the call chose. Every line the launcher writes goes through here."""
     try:
-        sys.stderr.write(fit(head, detail, tail) + "\n")
-        sys.stderr.flush()
+        write_utf8(sys.stderr, fit(head, detail, tail) + "\n")
     except (OSError, ValueError, AttributeError):
         sys.stderr = None
 

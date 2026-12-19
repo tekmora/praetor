@@ -260,6 +260,9 @@ def pointed_directory(file, prefix):
         return None
     text = os.fsdecode(raw).rstrip("\r\n")
     path = text[len(prefix):] if text.startswith(prefix) else ""
+    if "\0" in path:
+        # Path.resolve raises for a NUL on POSIX and not on Windows: refuse it by name on both.
+        raise ValueError(f"{file.name} names a path with a NUL byte")
     return (file.parent / path).resolve() if path else None
 
 
@@ -471,8 +474,7 @@ def halt_answer(line, payload):
     halt = {"continue": False, "stopReason": reason, "systemMessage": reason}
     body = json.dumps(halt, separators=(",", ":")) + "\n"
     try:
-        sys.stdout.write(body)  # caveman:not-applicable structured-protocol
-        sys.stdout.flush()
+        write_utf8(sys.stdout, body)  # caveman:not-applicable structured-protocol
     except (OSError, ValueError):
         return REFUSED
     return 0
@@ -535,6 +537,26 @@ def fit(head, detail="", tail=""):
     return (head + one_line(str(detail)[:DETAIL_SCAN])[:room] + tail)[:DETAIL_LIMIT]
 
 
+def write_utf8(stream, text):
+    """Write text to stream as UTF-8 bytes with its line breaks as written, through the stream's
+    binary buffer when it has one, and flush.
+
+    A Windows console or pipe writes text in the locale encoding and LF as CRLF: an astral
+    character the locale cannot hold becomes a ten-character escape and outgrows the line bound
+    (Windows shard 2, job 155899202374), and a client would read other bytes on each platform. A
+    stream without a buffer (a test's StringIO) takes the text as it is."""
+    # The text is a line say made (its wording checked where say is called) or a protocol answer:
+    # this function only carries it.
+    buffer = getattr(stream, "buffer", None)
+    if buffer is None:
+        stream.write(text)  # caveman:not-applicable untrusted-passthrough
+        stream.flush()
+        return
+    stream.flush()
+    buffer.write(text.encode("utf-8", "replace"))  # caveman:not-applicable untrusted-passthrough
+    buffer.flush()
+
+
 def say(head, detail="", tail=""):
     """Write fit(head, detail, tail) to stderr as one line.
 
@@ -544,8 +566,7 @@ def say(head, detail="", tail=""):
     line stay in its buffer, and the flush at exit would fail again and end the process with exit
     120, whatever exit code the refusal chose."""
     try:
-        sys.stderr.write(fit(head, detail, tail) + "\n")
-        sys.stderr.flush()
+        write_utf8(sys.stderr, fit(head, detail, tail) + "\n")
     except (OSError, ValueError, AttributeError):
         sys.stderr = None
 

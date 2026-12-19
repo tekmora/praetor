@@ -77,7 +77,11 @@ most 300 characters in all: the fixed words stay whole and the error text is cut
 leave (`test_every_line_of_a_refusal_is_one_line_of_at_most_300_characters`, which holds the bound
 exactly, no slack). The launcher's other lines (the usage line, a skip, the fall back to the checkpoint
 adapter, an engine that did not answer) are written by the same function, so they are one bounded line too
-(`test_every_line_the_launcher_writes_is_one_bounded_line`). A stderr that cannot take a line, closed as
+(`test_every_line_the_launcher_writes_is_one_bounded_line`). The launcher and `helper_guard.py` write their
+stderr lines and stdout answers as UTF-8 bytes with LF line ends on every platform (`write_utf8`): a Windows
+text stream would write the locale encoding, in which an astral character becomes a ten-character escape that
+outgrows the bound, and CRLF. A `.git` pointer whose path holds a NUL byte is refused by name on every
+platform (`pointed_directory`), where `Path.resolve` raises for it only on POSIX. A stderr that cannot take a line, closed as
 `2>&-` closes it or a pipe whose reader is gone, takes none and is dropped, so that the flush at exit of the
 bytes it refused cannot end the process with exit 120 instead of the exit the call chose: the exit code
 and the answer on stdout stay the refusal's, in every script and in the launcher
