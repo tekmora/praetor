@@ -3,6 +3,7 @@ package config
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -32,11 +33,24 @@ func DedupeFingerprintLines(ctx context.Context, data []byte) (map[int]bool, err
 	return lines, nil
 }
 
-// dedupeFingerprintLine is the line of entry's fingerprint value when entry is a HISS-19 entry with a scalar one, else 0.
+// dedupeFingerprintLine is the line of entry's fingerprint value when entry is a HISS-19 entry with a set scalar one,
+// else 0: an empty or null fingerprint (allowed for Go clone entries) names no group to move.
 func dedupeFingerprintLine(entry *yaml.Node) int {
 	rule, value := policyMember(entry, "rule"), policyMember(entry, "fingerprint")
 	if rule == nil || rule.Value != ExceptionRuleDedupe || value == nil || value.Kind != yaml.ScalarNode {
 		return 0
 	}
-	return value.Line
+	if value.Tag == "!!null" || strings.TrimSpace(value.Value) == "" {
+		return 0
+	}
+	return value.Line + blockScalarOffset(value)
+}
+
+// blockScalarOffset is how many lines below its key a block scalar (| or >) holds its first content line: the
+// indicator line, plus every blank line before the content; 0 for any other scalar style.
+func blockScalarOffset(value *yaml.Node) int {
+	if value.Style&(yaml.LiteralStyle|yaml.FoldedStyle) == 0 {
+		return 0
+	}
+	return 1 + len(value.Value) - len(strings.TrimLeft(value.Value, "\n"))
 }

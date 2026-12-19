@@ -188,11 +188,16 @@ func TestForeignPriorHashIsTheReleasedHash(t *testing.T) {
 // TestRekeyFingerprintForms moves uppercase and single-quoted fingerprints and refuses a flow-style one by line.
 func TestRekeyFingerprintForms(t *testing.T) {
 	groups := []DuplicateGroup{{Hash: strings.Repeat("a", 64), PriorHash: "1111abcd" + strings.Repeat("0", 56)}}
-	for _, line := range []string{`    fingerprint: "1111ABCD"`, `    fingerprint: '1111abcd'`} {
+	for _, line := range []string{`    fingerprint: "1111ABCD"`, `    fingerprint: '1111abcd'`, `    "fingerprint": "1111abcd"`,
+		`    fingerprint: !!str 1111abcd`, `  - 'fingerprint': !!str "1111abcd" # kept`} {
 		got, moved, err := RekeyFingerprints(line, groups, oneField)
 		if err != nil || len(moved) != 1 || !strings.Contains(got, "aaaaaaaa") {
 			t.Errorf("%s: rekeyed %q %+v %v, want one move", line, got, moved, err)
 		}
+	}
+	block := "    fingerprint: |-\n      1111abcd"
+	if got, moved, err := RekeyFingerprints(block, groups, map[int]bool{2: true}); err != nil || len(moved) != 1 || !strings.HasSuffix(got, "      aaaaaaaa") {
+		t.Errorf("block scalar fingerprint: rekeyed %q %+v %v, want the content line moved", got, moved, err)
 	}
 	flow := "  - {rule: \"HISS-19\", path: \"a.py\", fingerprint: \"1111abcd\"}"
 	if _, _, err := RekeyFingerprints(flow, groups, oneField); err == nil || !strings.Contains(err.Error(), "block-style") {

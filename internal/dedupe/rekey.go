@@ -9,9 +9,15 @@ import (
 // maxRekeyLines bounds the manifest lines one rekey reads (HISS-02).
 const maxRekeyLines = 200_000
 
-// fingerprintLine matches one block-style exceptions entry fingerprint line of a manifest: indentation, the key,
-// the hex value with optional double or single quotes, and an optional trailing comment.
-var fingerprintLine = regexp.MustCompile(`^(\s*(?:-\s+)?fingerprint:\s*["']?)([0-9A-Fa-f]{8,64})(["']?\s*(?:#.*)?)$`)
+// fingerprintLine matches one block-style exceptions entry fingerprint line of a manifest: indentation, the key
+// (quoted or not), an optional !!str tag, the hex value with optional double or single quotes, and an optional
+// trailing comment.
+var fingerprintLine = regexp.MustCompile(`^(\s*(?:-\s+)?["']?fingerprint["']?:\s*(?:!!str\s+)?["']?)([0-9A-Fa-f]{8,64})(["']?\s*(?:#.*)?)$`)
+
+// blockFingerprintLine matches the content line of a fingerprint written as a block scalar (fingerprint: |- with the
+// value on the next line): indentation and the hex value alone. It is read only on a line the YAML structure names as
+// a fingerprint field.
+var blockFingerprintLine = regexp.MustCompile(`^(\s*)([0-9A-Fa-f]{8,64})(\s*)$`)
 
 // Rekey records one exceptions entry fingerprint moved from a group's prior hash to its current hash.
 type Rekey struct {
@@ -42,6 +48,9 @@ func RekeyFingerprints(manifest string, groups []DuplicateGroup, fields map[int]
 		}
 		reached[line] = true
 		parts := fingerprintLine.FindStringSubmatch(lines[i])
+		if parts == nil {
+			parts = blockFingerprintLine.FindStringSubmatch(lines[i])
+		}
 		if parts == nil {
 			return "", nil, fmt.Errorf("dedupe rekey: line %d: a fingerprint not written as one block-style line; write the entry in block style first", i+1)
 		}

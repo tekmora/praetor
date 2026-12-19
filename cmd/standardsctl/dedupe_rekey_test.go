@@ -177,3 +177,16 @@ func TestRekeyManifestAfterALineBreakInAReason(t *testing.T) {
 		})
 	}
 }
+
+// TestRekeyManifestBlockScalarFingerprint moves a fingerprint written as a block scalar, the field line read from the
+// real parser.
+func TestRekeyManifestBlockScalarFingerprint(t *testing.T) {
+	manifest := strings.Replace(rekeyManifestText, "    fingerprint: \"111100000000\"\n", "    fingerprint: |-\n      111100000000\n", 1)
+	dir, report := rekeyFixture(t, manifest)
+	if err := rekeyManifest(context.Background(), dir, report, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := readManifest(t, dir); !strings.Contains(got, "|-\n      aaaaaaaaaaaa\n") {
+		t.Errorf("block scalar fingerprint not moved:\n%s", got)
+	}
+}

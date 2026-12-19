@@ -23,13 +23,25 @@ exceptions:
   - rule: "HISS-19"
     path: "d.py"
     fingerprint: ["555500000000"]
+  - rule: "HISS-19"
+    path: "e.go"
+    fingerprint: ""
+  - rule: "HISS-19"
+    path: "f.go"
+    fingerprint: ~
+  - rule: "HISS-19"
+    path: "g.py"
+    fingerprint: |-
+
+      666600000000
 `)
 	lines, err := DedupeFingerprintLines(context.Background(), manifest)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// The sequence-valued fingerprint of d.py is no scalar field: rekey leaves it to the manifest loader to refuse.
-	if want := map[int]bool{5: true, 11: true}; !reflect.DeepEqual(lines, want) {
+	// The block scalar of g.py names its content line, two lines below the key after one blank line.
+	if want := map[int]bool{5: true, 11: true, 25: true}; !reflect.DeepEqual(lines, want) {
 		t.Errorf("lines = %v, want %v", lines, want)
 	}
 	for _, empty := range []string{"version: 1\n", "exceptions:\n", "exceptions: ~\n", "exceptions: []\n"} {
