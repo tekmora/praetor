@@ -32,8 +32,11 @@ func RekeyFingerprints(manifest string, groups []DuplicateGroup, fields map[int]
 		return "", nil, fmt.Errorf("dedupe rekey: manifest has %d lines, over the %d bound", len(lines), maxRekeyLines)
 	}
 	var moved []Rekey
+	yamlLine := 1 // the line the YAML parser gives lines[i]
 	for i := 0; i < len(lines); i++ {
-		if !fields[i+1] {
+		line := yamlLine
+		yamlLine += 1 + yamlBreaks(lines[i])
+		if !fields[line] {
 			continue
 		}
 		parts := fingerprintLine.FindStringSubmatch(lines[i])
@@ -77,4 +80,12 @@ func rekeyTarget(fingerprint string, groups []DuplicateGroup) (string, error) {
 		return "", nil
 	}
 	return groups[matched].Hash[:len(fingerprint)], nil
+}
+
+// yamlBreaks counts the line breaks the YAML scanner sees inside one LF-split line: U+0085, U+2028, U+2029 and a
+// carriage return that does not end the line (a CR before the LF is one CRLF break with it).
+func yamlBreaks(line string) int {
+	breaks := strings.Count(line, "\u0085") + strings.Count(line, "\u2028") + strings.Count(line, "\u2029")
+	breaks += strings.Count(strings.TrimSuffix(line, "\r"), "\r")
+	return breaks
 }

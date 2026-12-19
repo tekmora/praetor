@@ -127,12 +127,13 @@ func rekeyManifest(ctx context.Context, dir string, report *dedupe.DedupeReport,
 		fmt.Println("0 fingerprints to move")
 		return nil
 	}
+	// The listing runs the check --write runs, so it never promises moves the write then refuses.
+	if _, err := config.ParseManifest(path, []byte(rewritten)); err != nil {
+		return fmt.Errorf("dedupe rekey: the rewritten manifest is refused, nothing written: %w", err)
+	}
 	if !write {
 		fmt.Printf("%d fingerprint(s) to move; rerun with --write\n", len(moved))
 		return nil
-	}
-	if _, err := config.ParseManifest(path, []byte(rewritten)); err != nil {
-		return fmt.Errorf("dedupe rekey: the rewritten manifest is refused, nothing written: %w", err)
 	}
 	if err := writeExceptionMigration(ctx, path, []byte(rewritten), data); err != nil {
 		return fmt.Errorf("dedupe rekey: %w", err)

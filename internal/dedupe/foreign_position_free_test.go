@@ -227,3 +227,20 @@ func TestRekeyFingerprintsOnlyTouchesFields(t *testing.T) {
 		t.Errorf("rekeyed %q %+v %v, want only line 3 moved", got, moved, err)
 	}
 }
+
+// TestRekeyFingerprintsCountsLinesAsYAMLDoes names each field by the line the YAML parser gives it, so a U+2028, a
+// U+0085 or a lone carriage return in an earlier line moves no field off its line.
+func TestRekeyFingerprintsCountsLinesAsYAMLDoes(t *testing.T) {
+	groups := []DuplicateGroup{{Hash: strings.Repeat("a", 64), PriorHash: "1111" + strings.Repeat("0", 60)}}
+	for _, odd := range []string{"\u2028", "\u0085", "\r", "\u2029\u2028"} {
+		manifest := "    reason: \"x" + odd + "y\"\r\n    fingerprint: \"111100000000\""
+		field := 2 + yamlBreaks("    reason: \"x"+odd+"y\"\r")
+		got, moved, err := RekeyFingerprints(manifest, groups, map[int]bool{field: true})
+		if err != nil || len(moved) != 1 || !strings.HasSuffix(got, `"aaaaaaaaaaaa"`) {
+			t.Errorf("%q: rekeyed %q %+v %v, want the fingerprint on YAML line %d moved", odd, got, moved, err, field)
+		}
+	}
+	if yamlBreaks("plain\r") != 0 || yamlBreaks("a\rb") != 1 {
+		t.Error("a CR before the LF is part of the CRLF break; a lone CR is one break")
+	}
+}

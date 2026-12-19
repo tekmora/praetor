@@ -28,8 +28,15 @@ exceptions:
 	if want := map[int]bool{5: true, 11: true}; !reflect.DeepEqual(lines, want) {
 		t.Errorf("lines = %v, want %v", lines, want)
 	}
-	if lines, err := DedupeFingerprintLines(context.Background(), []byte("version: 1\n")); err != nil || len(lines) != 0 {
-		t.Errorf("no exceptions = %v, %v; want none", lines, err)
+	for _, empty := range []string{"version: 1\n", "exceptions:\n", "exceptions: ~\n", "exceptions: []\n"} {
+		if lines, err := DedupeFingerprintLines(context.Background(), []byte(empty)); err != nil || len(lines) != 0 {
+			t.Errorf("%q = %v, %v; want no field", empty, lines, err)
+		}
+	}
+	// A U+2028 in a quoted reason is a line break to the YAML parser: the field line follows it.
+	odd := []byte("exceptions:\n  - rule: \"HISS-19\"\n    reason: \"a\u2028b\"\n    fingerprint: \"111100000000\"\n")
+	if lines, err := DedupeFingerprintLines(context.Background(), odd); err != nil || !lines[5] {
+		t.Errorf("U+2028 manifest lines = %v, %v; want line 5", lines, err)
 	}
 	if _, err := DedupeFingerprintLines(context.Background(), []byte("exceptions: {a: b}\n")); err == nil {
 		t.Error("exceptions that is no sequence must be refused")

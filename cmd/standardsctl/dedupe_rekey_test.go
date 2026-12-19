@@ -47,12 +47,17 @@ func readManifest(t *testing.T, dir string) string {
 	return string(data)
 }
 
-// stubRekeyScan makes runDedupeRekey read report instead of scanning, for the length of the test.
-func stubRekeyScan(t *testing.T, report *dedupe.DedupeReport) {
+// stubRekeyScan makes runDedupeRekey read report instead of scanning, for the length of the test, and returns the
+// options of the last scan it stood in for.
+func stubRekeyScan(t *testing.T, report *dedupe.DedupeReport) *dedupe.ScanOptions {
 	t.Helper()
-	original := dedupeRekeyScan
-	dedupeRekeyScan = func(context.Context, dedupe.ScanOptions) (*dedupe.DedupeReport, error) { return report, nil }
+	original, seen := dedupeRekeyScan, &dedupe.ScanOptions{}
+	dedupeRekeyScan = func(_ context.Context, options dedupe.ScanOptions) (*dedupe.DedupeReport, error) {
+		*seen = options
+		return report, nil
+	}
 	t.Cleanup(func() { dedupeRekeyScan = original })
+	return seen
 }
 
 // TestRekeyManifestDryRunAndWrite lists moves without writing, then writes them with write set, keeping the mode.
@@ -106,8 +111,10 @@ func TestRekeyManifestRefusals(t *testing.T) {
 	repeated := rekeyManifestText + strings.Replace(rekeyManifestText[strings.Index(rekeyManifestText, "  - rule"):],
 		`"111100000000"`, `"aaaaaaaaaaaa"`, 1)
 	dir, report = rekeyFixture(t, repeated)
-	if err := rekeyManifest(context.Background(), dir, report, true); err == nil || !strings.Contains(err.Error(), "nothing written") {
-		t.Errorf("repeating rewrite error = %v, want refusal", err)
+	for _, write := range []bool{false, true} {
+		if err := rekeyManifest(context.Background(), dir, report, write); err == nil || !strings.Contains(err.Error(), "nothing written") {
+			t.Errorf("repeating rewrite (write %v) error = %v, want refusal", write, err)
+		}
 	}
 	if got := readManifest(t, dir); got != repeated {
 		t.Errorf("refused rekey changed the manifest:\n%s", got)
@@ -118,7 +125,13 @@ func TestRekeyManifestRefusals(t *testing.T) {
 // folders are refused and -h prints the usage.
 func TestRunDedupeRekeyCommand(t *testing.T) {
 	dir, report := rekeyFixture(t, rekeyManifestText)
-	stubRekeyScan(t, report)
+	seen := stubRekeyScan(t, report)
+	if err := runDedupe([]string{"rekey", "--across=/other/root", "--across=/third", dir}); err != nil {
+		t.Fatal(err)
+	}
+	if seen.RepoPath != dir || strings.Join(seen.AcrossRoots, ",") != "/other/root,/third" {
+		t.Errorf("scan options = %+v, want the folder and both --across roots", *seen)
+	}
 	if err := runDedupe([]string{"rekey", dir}); err != nil {
 		t.Fatal(err)
 	}
@@ -136,5 +149,20 @@ func TestRunDedupeRekeyCommand(t *testing.T) {
 	}
 	if err := runDedupe([]string{"rekey", "-h"}); err != nil {
 		t.Errorf("rekey -h = %v, want usage", err)
+	}
+}
+
+// TestRekeyManifestAfterALineBreakInAReason moves the fingerprint of an entry whose reason holds U+2028, which the
+// YAML parser counts as a line break.
+func TestRekeyManifestAfterALineBreakInAReason(t *testing.T) {
+	manifest := strings.Replace(rekeyManifestText, `"category D: planted parallel test cases"`,
+		"\"category D: planted parallel\u2028test cases\"", 1)
+	manifest = strings.Replace(manifest, "    fingerprint: \"111100000000\"\n", "", 1) + "    fingerprint: \"111100000000\"\n"
+	dir, report := rekeyFixture(t, manifest)
+	if err := rekeyManifest(context.Background(), dir, report, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := readManifest(t, dir); !strings.Contains(got, `"aaaaaaaaaaaa"`) {
+		t.Errorf("fingerprint after a U+2028 reason not moved:\n%s", got)
 	}
 }
