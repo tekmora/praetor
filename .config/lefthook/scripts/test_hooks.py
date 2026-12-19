@@ -198,11 +198,12 @@ def reap_command_group(root):
     return True
 
 
-TASKKILL_PATH = r"C:\Windows\System32\taskkill.exe"  # what shutil.which finds on Windows
+# What shutil.which finds on Windows, absolute on every host the tests run on.
+TASKKILL_PATH = os.path.abspath(os.path.join(os.sep, "Windows", "System32", "taskkill.exe"))
 
 
 @contextlib.contextmanager
-def replaced_tree_kill(killer, tree=None, error=None):
+def replaced_tree_kill(killer, tree=None, error=None, lookup=None):
     """Run a hook step where no process group exists and shutil.which finds killer for taskkill.
 
     The tree kill common._start is asked for is replaced: tree (or one that exits at once) is
@@ -221,7 +222,7 @@ def replaced_tree_kill(killer, tree=None, error=None):
 
     with (
         mock.patch("common.os", _WithoutProcessGroup()),
-        mock.patch.object(common.shutil, "which", return_value=killer) as which,
+        mock.patch.object(common.shutil, "which", return_value=killer if lookup is None else lookup) as which,
         mock.patch.object(common, "_start", side_effect=start),
     ):
         yield requested
@@ -5691,13 +5692,13 @@ exit 1
         requested = self.tree_kill_requests(killer=TASKKILL_PATH)
         self.assertEqual([args[:4] for args in requested], [[TASKKILL_PATH, "/F", "/T", "/PID"]])
 
-    def tree_kill_requests(self, killer, tree=None, error=None):
+    def tree_kill_requests(self, killer, tree=None, error=None, lookup=None):
         """Time out a sleeping child under replaced_tree_kill; return the tree-kill argv asked.
 
         Whatever the tree kill does, the direct kill reaps the child: run names the timeout, never
         a start failure, and ends long before the child's 10 s sleep would."""
         started = time.monotonic()
-        with replaced_tree_kill(killer, tree, error) as requested, self.assertRaises(HookError) as raised:
+        with replaced_tree_kill(killer, tree, error, lookup) as requested, self.assertRaises(HookError) as raised:
             run([sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.05)
         self.assertIn("timed out", str(raised.exception))
         self.assertLess(time.monotonic() - started, 5, "the child outlived the tree kill")
@@ -5707,6 +5708,13 @@ exit 1
         """S607: taskkill starts only by the path shutil.which resolves. Negative: where none is
         found no tree kill starts, and the direct kill still reaps the child (run returns)."""
         self.assertEqual(self.tree_kill_requests(killer=None), [])
+
+    def test_tree_kill_takes_a_relative_lookup_absolute(self):
+        """Boundary (CodeRabbit 4989127815): shutil.which answers with a relative path for a
+        relative PATH entry; the tree kill starts taskkill by that path made absolute."""
+        relative = os.path.join("tools", "taskkill")
+        requested = self.tree_kill_requests(killer=os.path.abspath(relative), lookup=relative)
+        self.assertEqual([args[0] for args in requested], [os.path.abspath(relative)])
 
     def test_tree_kill_that_fails_or_hangs_leaves_the_direct_kill(self):
         """Boundary: a tree kill that cannot start, or outlives its timeout (then is killed

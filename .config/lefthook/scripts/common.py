@@ -260,6 +260,8 @@ def _kill_process_tree(process, timeout=KILL_TREE_TIMEOUT):
     """
     killer = shutil.which("taskkill")
     if killer is not None:
+        # which answers with a relative path for a relative PATH entry; the start takes it absolute.
+        killer = os.path.abspath(killer)
         try:
             with _start(
                 [killer, "/F", "/T", "/PID", str(process.pid)],
