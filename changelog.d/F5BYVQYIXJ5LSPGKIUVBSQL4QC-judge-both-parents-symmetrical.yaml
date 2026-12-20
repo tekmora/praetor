@@ -1,0 +1,2 @@
+type: added
+title: merge-check now judges both parents, skips linguist-generated files and runs before the merge commit (pre-commit and pre-merge-commit)

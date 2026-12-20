@@ -176,10 +176,7 @@ func TestLefthookRendering_Positive_FoldsWithoutChangingValues(t *testing.T) {
 			"use_stdin": true,
 			"run":       lefthookGovernedCommand("docstrings check --pre-push"),
 		}
-		injectDecodedJob(prior, "pre-push", "merge-check", map[string]any{
-			"run":       mergeCheckPrePushCommand(),
-			"use_stdin": true,
-		})
+		injectPriorMergeCheckJobs(prior)
 		for _, event := range checkpointEvents(checkpoint) {
 			job := decodedJob(t, prior, "agent-checkpoint-"+event, "checkpoint")
 			arguments := "-B " + checkpointScript + " --event " + event + " --json --marker"
@@ -353,6 +350,21 @@ func injectDecodedJob(decoded map[string]any, hook, job string, entry map[string
 		return
 	}
 	commands[job] = entry
+}
+
+// injectPriorMergeCheckJobs adds the pre-commit, pre-merge-commit, and pre-push merge-check jobs to a prior decoded rendering.
+func injectPriorMergeCheckJobs(prior map[string]any) {
+	stagedEntry := map[string]any{"run": lefthookGovernedCommand("merge-check --staged")}
+	injectDecodedJob(prior, "pre-commit", "merge-check", stagedEntry)
+	prior["pre-merge-commit"] = map[string]any{
+		"commands": map[string]any{
+			"merge-check": map[string]any{"run": lefthookGovernedCommand("merge-check --staged")},
+		},
+	}
+	injectDecodedJob(prior, "pre-push", "merge-check", map[string]any{
+		"run":       mergeCheckPrePushCommand(),
+		"use_stdin": true,
+	})
 }
 
 // Boundary: every rendering, for every language set, opens with a document start and keeps

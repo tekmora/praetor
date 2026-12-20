@@ -339,8 +339,8 @@ func (shape lefthookShape) otherToolGovuln() lefthookShape {
 // reuse-lint job for a REUSE repository), and with the checkpoint lifecycle jobs when checkpoint
 // is set. It opens with a document start and folds every run line longer than yamllint's default
 // limit (lefthookRun), so an adopter whose hooks lint the whole tree with yamllint's defaults
-// accepts it (BUG-782). The pre-push merge-check job refuses merge commits dropping first-parent
-// work (Order: engine-dropped-hunk-gate-20261027).
+// accepts it (BUG-782). The pre-commit, pre-merge-commit, and pre-push merge-check jobs refuse
+// merge resolutions and merge commits dropping either parent's work.
 func buildLefthookYAMLFor(shape lefthookShape, checkpoint bool) string {
 	governed := lefthookGovernedCommand
 	checkpointJobs := ""
@@ -356,8 +356,13 @@ func buildLefthookYAMLFor(shape lefthookShape, checkpoint bool) string {
 		"  parallel: true\n" +
 		"  commands:\n" +
 		lefthookPreCommitJobs(shape.languages) + lefthookReuseJob(shape) +
+		"    merge-check:\n" + lefthookRun(governed("merge-check --staged")) +
 		"    context-check:\n" + lefthookRun(governed("compile-context --verify")) +
 		"    hiss-audit:\n" + lefthookRun(governed(preCommitAuditArgs)) +
+		"\n" +
+		"pre-merge-commit:\n" +
+		"  commands:\n" +
+		"    merge-check:\n" + lefthookRun(governed("merge-check --staged")) +
 		"\n" +
 		"post-commit:\n" +
 		"  commands:\n" +

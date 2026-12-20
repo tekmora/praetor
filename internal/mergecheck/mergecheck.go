@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: EUPL-1.2
 
-// Package mergecheck inspects merge commits to ensure first-parent changes
-// were not dropped in favor of whole-file resolutions from second parents.
+// Package mergecheck inspects merge commits and staged merge resolutions to ensure
+// neither parent's changes were dropped in favor of whole-file side takes.
 // Order: engine-dropped-hunk-gate-20261027.
 package mergecheck
 
@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/cordanaLLM/praetor/internal/forge"
 	"github.com/cordanaLLM/praetor/internal/util"
@@ -39,6 +40,8 @@ const (
 	maxLsTreeArgBytes = 16 << 10
 	// maxMergeBaseBytes bounds git merge-base output (HISS-02; SHA-256 is 65 bytes with newline).
 	maxMergeBaseBytes = 128
+	// maxMergeHeadBytes bounds MERGE_HEAD file reads (HISS-02).
+	maxMergeHeadBytes = 8 << 10
 )
 
 // mergeFileDiffAlgorithm is the diff algorithm of both git merge-file replays in judgeDroppedHunk. It is the one
@@ -52,7 +55,7 @@ var mergeFileDiffAlgorithm = "histogram"
 // mergeFileMinGit names the first git whose merge-file takes --diff-algorithm (Git 2.44 release notes).
 const mergeFileMinGit = "2.44"
 
-// Finding records one file whose changes were dropped in a merge commit.
+// Finding records one file whose changes were dropped in a merge commit or staged merge.
 type Finding struct {
 	MergeSHA      string
 	FilePath      string
@@ -63,7 +66,7 @@ type Finding struct {
 	DroppedParent int
 }
 
-// Result records the outcome of inspecting merge commits in a revision range.
+// Result records the outcome of inspecting merge commits in a revision range or staged merge.
 type Result struct {
 	Range       string
 	MergesCount int
@@ -75,6 +78,7 @@ type Result struct {
 type Options struct {
 	RepoDir   string
 	Range     string
+	Staged    bool
 	MaxMerges int
 }
 
@@ -90,19 +94,20 @@ type commitBlobs struct {
 }
 
 type fileHunkContext struct {
-	repoDir  string
-	mergeSHA string
-	p1       string
-	p2       string
-	file     string
-	blobM    string
-	blobP1   string
-	blobP2   string
-	blobBase string
-	okBase   bool
+	repoDir       string
+	mergeSHA      string
+	p1            string
+	p2            string
+	file          string
+	blobM         string
+	blobCurrent   string
+	blobOther     string
+	blobBase      string
+	okBase        bool
+	droppedParent int
 }
 
-// Check inspects merge commits in range for dropped first-parent work.
+// Check inspects merge commits in range or the staged merge index for dropped parent work.
 // Order: engine-dropped-hunk-gate-20261027.
 func Check(ctx context.Context, opts Options) (*Result, error) {
 	if ctx == nil {
@@ -113,6 +118,12 @@ func Check(ctx context.Context, opts Options) (*Result, error) {
 		repoDir = "."
 	}
 	commitRange := strings.TrimSpace(opts.Range)
+	if opts.Staged {
+		if commitRange != "" {
+			return nil, errors.New("mergecheck: --staged cannot be combined with --range")
+		}
+		return runStagedMergeCheck(ctx, repoDir)
+	}
 	if commitRange == "" {
 		resolved, err := ResolveDefaultRange(ctx, repoDir)
 		if err != nil {
@@ -139,20 +150,13 @@ func runMergeCheck(ctx context.Context, repoDir, commitRange string, maxMerges i
 		Findings:    nil,
 		Notices:     nil,
 	}
-	if len(merges) == 0 {
-		return res, nil
-	}
 	for i := 0; i < len(merges) && i < maxMerges; i++ {
 		findings, notices, err := checkMergeCommit(ctx, repoDir, merges[i])
 		if err != nil {
 			return nil, err
 		}
-		if len(findings) > 0 {
-			res.Findings = append(res.Findings, findings...)
-		}
-		if len(notices) > 0 {
-			res.Notices = append(res.Notices, notices...)
-		}
+		res.Findings = append(res.Findings, findings...)
+		res.Notices = append(res.Notices, notices...)
 	}
 	return res, nil
 }
@@ -188,29 +192,49 @@ func isZeroOID(oid string) bool {
 	return oid == "" || strings.Trim(oid, "0") == ""
 }
 
-// FormatFinding formats one finding line naming merge sha12, file, and both parents.
+// parentLabel returns the human-readable parent label for a dropped-parent index.
+func parentLabel(droppedParent int, allowEither bool) string {
+	switch droppedParent {
+	case 1:
+		return "first-parent"
+	case 2:
+		return "second-parent"
+	default:
+		if allowEither {
+			return "either-parent"
+		}
+		return "first-parent"
+	}
+}
+
+// sanitizeTerminalPath escapes terminal control characters in a path while preserving printable bytes.
+func sanitizeTerminalPath(path string) string {
+	if !strings.ContainsFunc(path, unicode.IsControl) {
+		return path
+	}
+	quoted := strconv.QuoteToGraphic(path)
+	return quoted[1 : len(quoted)-1]
+}
+
+// FormatFinding formats one finding line naming merge sha12, file, dropped parent, and both parents.
 // Order: engine-dropped-hunk-gate-20261027.
 func FormatFinding(f Finding) string {
 	mSha12 := shortSHA(f.MergeSHA)
 	p1Sha12 := shortSHA(f.Parent1)
 	p2Sha12 := shortSHA(f.Parent2)
+	safePath := sanitizeTerminalPath(f.FilePath)
 	if f.Deleted {
-		parent := "either-parent"
-		switch f.DroppedParent {
-		case 1:
-			parent = "first-parent"
-		case 2:
-			parent = "second-parent"
-		}
+		parent := parentLabel(f.DroppedParent, true)
 		return fmt.Sprintf("[FAIL] merge %s: %s dropped %s changes (deleted in merge; parents %s, %s)",
-			mSha12, f.FilePath, parent, p1Sha12, p2Sha12)
+			mSha12, safePath, parent, p1Sha12, p2Sha12)
 	}
+	parent := parentLabel(f.DroppedParent, false)
 	if f.Binary {
-		return fmt.Sprintf("[FAIL] merge %s: %s dropped first-parent changes (binary comparison; parents %s, %s)",
-			mSha12, f.FilePath, p1Sha12, p2Sha12)
+		return fmt.Sprintf("[FAIL] merge %s: %s dropped %s changes (binary comparison; parents %s, %s)",
+			mSha12, safePath, parent, p1Sha12, p2Sha12)
 	}
-	return fmt.Sprintf("[FAIL] merge %s: %s dropped first-parent changes (parents %s, %s)",
-		mSha12, f.FilePath, p1Sha12, p2Sha12)
+	return fmt.Sprintf("[FAIL] merge %s: %s dropped %s changes (parents %s, %s)",
+		mSha12, safePath, parent, p1Sha12, p2Sha12)
 }
 
 // shortSHA returns the first 12 characters of a commit hash or the full string if shorter.
@@ -227,34 +251,42 @@ func checkMergeCommit(ctx context.Context, repoDir, sha string) ([]Finding, []st
 	if err != nil {
 		return nil, nil, fmt.Errorf("read parents for %s: %w", shortSHA(sha), err)
 	}
+	return checkMergeParents(ctx, repoDir, sha, parents, "--source="+sha)
+}
+
+// checkMergeParents inspects all parent pairs against targetTreeOrCommit using attrFlag for linguist-generated lookup.
+func checkMergeParents(ctx context.Context, repoDir, targetSHA string, parents []string, attrFlag string) ([]Finding, []string, error) {
 	if len(parents) < 2 {
 		return nil, nil, nil
 	}
 	if len(parents) > maxParents {
-		return nil, nil, fmt.Errorf("mergecheck: merge %s has %d parents, exceeds limit %d", shortSHA(sha), len(parents), maxParents)
+		return nil, nil, fmt.Errorf("mergecheck: merge %s has %d parents, exceeds limit %d", shortSHA(targetSHA), len(parents), maxParents)
 	}
 	p1 := parents[0]
 	var allFindings []Finding
 	var allNotices []string
 	seenNoBase := false
 	for i := 1; i < len(parents) && i < maxParents; i++ {
-		findings, noBase, err := checkParentPair(ctx, repoDir, sha, p1, parents[i])
+		findings, noBase, err := checkParentPairWithAttr(ctx, repoDir, targetSHA, p1, parents[i], attrFlag)
 		if err != nil {
 			return nil, nil, err
 		}
 		if noBase && !seenNoBase {
 			seenNoBase = true
-			allNotices = append(allNotices, fmt.Sprintf("merge %s: no merge base, not judged", shortSHA(sha)))
+			allNotices = append(allNotices, fmt.Sprintf("merge %s: no merge base, not judged", shortSHA(targetSHA)))
 		}
-		if len(findings) > 0 {
-			allFindings = append(allFindings, findings...)
-		}
+		allFindings = append(allFindings, findings...)
 	}
 	return allFindings, allNotices, nil
 }
 
-// checkParentPair verifies that mergeSHA preserved changes made between base and p1 against p2.
+// checkParentPair verifies that mergeSHA preserved changes made by either p1 or p2 relative to their merge base.
 func checkParentPair(ctx context.Context, repoDir, mergeSHA, p1, p2 string) ([]Finding, bool, error) {
+	return checkParentPairWithAttr(ctx, repoDir, mergeSHA, p1, p2, "--source="+mergeSHA)
+}
+
+// checkParentPairWithAttr verifies symmetric parent hunk preservation, skipping linguist-generated paths.
+func checkParentPairWithAttr(ctx context.Context, repoDir, mergeSHA, p1, p2, attrFlag string) ([]Finding, bool, error) {
 	base, err := mergeBase(ctx, repoDir, p1, p2)
 	if err != nil {
 		return nil, false, fmt.Errorf("find merge-base between %s and %s: %w", shortSHA(p1), shortSHA(p2), err)
@@ -262,12 +294,9 @@ func checkParentPair(ctx context.Context, repoDir, mergeSHA, p1, p2 string) ([]F
 	if base == "" {
 		return nil, true, nil
 	}
-	files, err := filesChanged(ctx, repoDir, base, p1)
-	if err != nil {
-		return nil, false, fmt.Errorf("diff %s %s: %w", shortSHA(base), shortSHA(p1), err)
-	}
-	if len(files) == 0 {
-		return nil, false, nil
+	files, p1Set, p2Set, err := collectNonGeneratedDiffFiles(ctx, repoDir, base, p1, p2, attrFlag)
+	if err != nil || len(files) == 0 {
+		return nil, false, err
 	}
 	blobs, err := loadBlobsForFiles(ctx, repoDir, mergeSHA, p1, p2, base, files)
 	if err != nil {
@@ -275,13 +304,12 @@ func checkParentPair(ctx context.Context, repoDir, mergeSHA, p1, p2 string) ([]F
 	}
 	var findings []Finding
 	for i := 0; i < len(files) && i < maxDiffFiles; i++ {
-		finding, err := checkFileHunk(ctx, files[i], blobs)
+		file := files[i]
+		fileFindings, err := checkFileHunks(ctx, file, blobs, p1Set[file], p2Set[file])
 		if err != nil {
-			return nil, false, fmt.Errorf("merge %s: file %s: %w", shortSHA(mergeSHA), files[i], err)
+			return nil, false, fmt.Errorf("merge %s: file %s: %w", shortSHA(mergeSHA), sanitizeTerminalPath(file), err)
 		}
-		if finding != nil {
-			findings = append(findings, *finding)
-		}
+		findings = append(findings, fileFindings...)
 	}
 	return findings, false, nil
 }
@@ -316,53 +344,107 @@ func loadBlobsForFiles(ctx context.Context, repoDir, m, p1, p2, base string, fil
 	}, nil
 }
 
-// checkFileHunk evaluates whether a single file dropped changes in the merge commit.
+// checkFileHunk evaluates whether a single file dropped deletion or first-parent changes in the merge.
 func checkFileHunk(ctx context.Context, file string, blobs *commitBlobs) (*Finding, error) {
 	if blobs == nil {
 		return nil, nil
 	}
+	if deleted := deletionFinding(file, blobs); deleted != nil {
+		return deleted, nil
+	}
+	return checkParentHunk(ctx, file, blobs, 1)
+}
+
+// checkFileHunks evaluates deletion and symmetric parent hunk preservation for one file.
+func checkFileHunks(ctx context.Context, file string, blobs *commitBlobs, checkP1, checkP2 bool) ([]Finding, error) {
+	if blobs == nil {
+		return nil, nil
+	}
+	if deleted := deletionFinding(file, blobs); deleted != nil {
+		return []Finding{*deleted}, nil
+	}
+	var out []Finding
+	if checkP1 {
+		f, err := checkParentHunk(ctx, file, blobs, 1)
+		if err != nil {
+			return nil, err
+		}
+		if f != nil {
+			out = append(out, *f)
+		}
+	}
+	if checkP2 {
+		f, err := checkParentHunk(ctx, file, blobs, 2)
+		if err != nil {
+			return nil, err
+		}
+		if f != nil {
+			out = append(out, *f)
+		}
+	}
+	return out, nil
+}
+
+// deletionFinding returns a deleted-in-merge Finding when a file absent in M was modified by either parent.
+func deletionFinding(file string, blobs *commitBlobs) *Finding {
+	_, okM := blobs.m[file]
+	blobP1, okP1 := blobs.p1[file]
+	blobP2, okP2 := blobs.p2[file]
+	blobBase, okBase := blobs.base[file]
+	parent, ok := droppedByDeletion(okM, okP1, okP2, okBase, blobP1, blobP2, blobBase)
+	if !ok {
+		return nil
+	}
+	return &Finding{
+		MergeSHA:      blobs.mergeSHA,
+		FilePath:      file,
+		Parent1:       blobs.p1SHA,
+		Parent2:       blobs.p2SHA,
+		Deleted:       true,
+		DroppedParent: parent,
+	}
+}
+
+// checkParentHunk evaluates whether droppedParent (1 or 2) lost non-conflicting hunks in the merge result.
+func checkParentHunk(ctx context.Context, file string, blobs *commitBlobs, droppedParent int) (*Finding, error) {
 	blobM, okM := blobs.m[file]
 	blobP1, okP1 := blobs.p1[file]
 	blobP2, okP2 := blobs.p2[file]
 	blobBase, okBase := blobs.base[file]
 
-	if parent, ok := droppedByDeletion(okM, okP1, okP2, okBase, blobP2, blobBase); ok {
-		return &Finding{
-			MergeSHA:      blobs.mergeSHA,
-			FilePath:      file,
-			Parent1:       blobs.p1SHA,
-			Parent2:       blobs.p2SHA,
-			Deleted:       true,
-			DroppedParent: parent,
-		}, nil
+	blobCurrent, blobOther := blobP1, blobP2
+	if droppedParent == 2 {
+		blobCurrent, blobOther = blobP2, blobP1
 	}
-	if !okM || !okP1 || !okP2 || blobM == blobP1 || blobP2 == blobP1 {
+	if !okM || !okP1 || !okP2 || blobM == blobCurrent || blobOther == blobCurrent || (okBase && blobCurrent == blobBase) {
 		return nil, nil
 	}
 	return judgeDroppedHunk(ctx, fileHunkContext{
-		repoDir:  blobs.repoDir,
-		mergeSHA: blobs.mergeSHA,
-		p1:       blobs.p1SHA,
-		p2:       blobs.p2SHA,
-		file:     file,
-		blobM:    blobM,
-		blobP1:   blobP1,
-		blobP2:   blobP2,
-		blobBase: blobBase,
-		okBase:   okBase,
+		repoDir:       blobs.repoDir,
+		mergeSHA:      blobs.mergeSHA,
+		p1:            blobs.p1SHA,
+		p2:            blobs.p2SHA,
+		file:          file,
+		blobM:         blobM,
+		blobCurrent:   blobCurrent,
+		blobOther:     blobOther,
+		blobBase:      blobBase,
+		okBase:        okBase,
+		droppedParent: droppedParent,
 	})
 }
 
 // droppedByDeletion reports which parent's modifications were dropped when a file is absent in the merge.
-func droppedByDeletion(okM, okP1, okP2, okBase bool, blobP2, blobBase string) (int, bool) {
+func droppedByDeletion(okM, okP1, okP2, okBase bool, blobP1, blobP2, blobBase string) (int, bool) {
 	if okM {
 		return 0, false
 	}
+	p1Mod := okP1 && (!okBase || blobP1 != blobBase)
 	p2Mod := okP2 && (!okBase || blobP2 != blobBase)
-	if okP1 && p2Mod {
+	if p1Mod && p2Mod {
 		return 0, true
 	}
-	if okP1 {
+	if p1Mod {
 		return 1, true
 	}
 	if p2Mod {
@@ -371,26 +453,26 @@ func droppedByDeletion(okM, okP1, okP2, okBase bool, blobP2, blobBase string) (i
 	return 0, false
 }
 
-// judgeDroppedHunk applies three-way merge reconstruction to determine if a hunk was dropped.
+// judgeDroppedHunk applies three-way merge reconstruction to determine if a non-conflicting hunk was dropped.
 func judgeDroppedHunk(ctx context.Context, h fileHunkContext) (*Finding, error) {
-	mBytes, p1Bytes, p2Bytes, baseBytes, err := readHunkBlobs(ctx, h)
+	mBytes, curBytes, othBytes, baseBytes, err := readHunkBlobs(ctx, h)
 	if err != nil {
 		return nil, err
 	}
-	if anyBinaryBlob(mBytes, p1Bytes, p2Bytes, baseBytes) {
+	if anyBinaryBlob(mBytes, curBytes, othBytes, baseBytes) {
 		return binaryDropped(h), nil
 	}
-	reconstructed, bin, err := mergeFileBlobs(ctx, h.repoDir, "--theirs", p1Bytes, baseBytes, p2Bytes)
+	reconstructed, bin, err := mergeFileBlobs(ctx, h.repoDir, "--theirs", curBytes, baseBytes, othBytes)
 	if err != nil {
 		return nil, err
 	}
 	if bin {
 		return binaryDropped(h), nil
 	}
-	if bytes.Equal(reconstructed, p2Bytes) {
+	if bytes.Equal(reconstructed, othBytes) {
 		return nil, nil
 	}
-	applied, bin, err := mergeFileBlobs(ctx, h.repoDir, "--ours", mBytes, p2Bytes, reconstructed)
+	applied, bin, err := mergeFileBlobs(ctx, h.repoDir, "--ours", mBytes, othBytes, reconstructed)
 	if err != nil {
 		return nil, err
 	}
@@ -400,19 +482,19 @@ func judgeDroppedHunk(ctx context.Context, h fileHunkContext) (*Finding, error) 
 	if bytes.Equal(applied, mBytes) {
 		return nil, nil
 	}
-	return &Finding{MergeSHA: h.mergeSHA, FilePath: h.file, Parent1: h.p1, Parent2: h.p2, Binary: false, DroppedParent: 1}, nil
+	return &Finding{MergeSHA: h.mergeSHA, FilePath: h.file, Parent1: h.p1, Parent2: h.p2, Binary: false, DroppedParent: h.droppedParent}, nil
 }
 
-// readHunkBlobs reads the merge's, the first parent's, the second parent's and, when the merge base holds the
+// readHunkBlobs reads the merge's, the checked parent's, the other parent's and, when the merge base holds the
 // file, the base's blob; a file the base lacks reads as empty.
-func readHunkBlobs(ctx context.Context, h fileHunkContext) (m, p1, p2, base []byte, err error) {
+func readHunkBlobs(ctx context.Context, h fileHunkContext) (m, cur, oth, base []byte, err error) {
 	if m, err = readBlob(ctx, h.repoDir, h.blobM); err != nil {
 		return nil, nil, nil, nil, err
 	}
-	if p1, err = readBlob(ctx, h.repoDir, h.blobP1); err != nil {
+	if cur, err = readBlob(ctx, h.repoDir, h.blobCurrent); err != nil {
 		return nil, nil, nil, nil, err
 	}
-	if p2, err = readBlob(ctx, h.repoDir, h.blobP2); err != nil {
+	if oth, err = readBlob(ctx, h.repoDir, h.blobOther); err != nil {
 		return nil, nil, nil, nil, err
 	}
 	if h.okBase {
@@ -420,18 +502,25 @@ func readHunkBlobs(ctx context.Context, h fileHunkContext) (m, p1, p2, base []by
 			return nil, nil, nil, nil, err
 		}
 	}
-	return m, p1, p2, base, nil
+	return m, cur, oth, base, nil
 }
 
-// binaryDropped judges a binary file the merge took whole from the second parent. A binary merges
+// binaryDropped judges a binary file the merge took whole from the other parent. A binary merges
 // by taking one side, so when both parents changed it the choice is the resolution, not a dropped
-// hunk. Only a second parent that left the file as the merge base had it turns the take into a
-// revert of the first parent's change.
+// hunk. Only an other parent that left the file as the merge base had it turns the take into a
+// revert of the checked parent's change.
 func binaryDropped(h fileHunkContext) *Finding {
-	if h.blobM != h.blobP2 || !h.okBase || h.blobP2 != h.blobBase {
+	if h.blobM != h.blobOther || !h.okBase || h.blobOther != h.blobBase {
 		return nil
 	}
-	return &Finding{MergeSHA: h.mergeSHA, FilePath: h.file, Parent1: h.p1, Parent2: h.p2, Binary: true, DroppedParent: 1}
+	return &Finding{
+		MergeSHA:      h.mergeSHA,
+		FilePath:      h.file,
+		Parent1:       h.p1,
+		Parent2:       h.p2,
+		Binary:        true,
+		DroppedParent: h.droppedParent,
+	}
 }
 
 // mergeFileBlobs executes git merge-file between three byte buffers in a temporary directory.
@@ -515,7 +604,7 @@ func anyBinaryBlob(blobs ...[]byte) bool {
 	return false
 }
 
-// treeBlobs returns a map of file path to blob SHA for the specified commit and paths.
+// treeBlobs returns a map of file path to blob SHA for the specified commit or tree and paths.
 func treeBlobs(ctx context.Context, repoDir, commit string, paths []string) (map[string]string, error) {
 	blobs := make(map[string]string)
 	if len(paths) == 0 || commit == "" {
@@ -627,11 +716,11 @@ func mergeBase(ctx context.Context, repoDir, p1, p2 string) (string, error) {
 	return strings.TrimSpace(string(out.Stdout)), nil
 }
 
-// filesChanged lists paths modified between base and p1.
-func filesChanged(ctx context.Context, repoDir, base, p1 string) ([]string, error) {
+// filesChanged lists paths modified between base and target.
+func filesChanged(ctx context.Context, repoDir, base, target string) ([]string, error) {
 	opCtx, cancel := context.WithTimeout(ctx, gitOpTimeout)
 	defer cancel()
-	cmdBytes, err := util.RunGitProbe(opCtx, repoDir, util.MaxCommandOutputBytes, "diff", "--name-only", "-z", base, p1)
+	cmdBytes, err := util.RunGitProbe(opCtx, repoDir, util.MaxCommandOutputBytes, "diff", "--name-only", "-z", base, target)
 	if err != nil {
 		return nil, err
 	}

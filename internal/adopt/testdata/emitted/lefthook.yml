@@ -54,10 +54,17 @@ pre-commit:
         fi; else echo reuse is not installed, skipping >&2; fi; else echo no
         REUSE.toml or LICENSES/ at the repository root, skipping reuse lint >&2;
         fi
+    merge-check:
+      run: sh .config/lefthook/engine.sh merge-check --staged
     context-check:
       run: sh .config/lefthook/engine.sh compile-context --verify
     hiss-audit:
       run: sh .config/lefthook/engine.sh audit --offline
+
+pre-merge-commit:
+  commands:
+    merge-check:
+      run: sh .config/lefthook/engine.sh merge-check --staged
 
 post-commit:
   commands:

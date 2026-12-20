@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -17,12 +18,13 @@ import (
 // mergeCheckTimeout bounds the entire merge-check command (HISS-02).
 const mergeCheckTimeout = 2 * time.Minute
 
-// runMergeCheck executes praetorctl merge-check [--range <a>..<b>].
+// runMergeCheck executes praetorctl merge-check [--staged | --range <a>..<b>].
 // Order: engine-dropped-hunk-gate-20261027.
 func runMergeCheck(args []string) error {
 	fs := flag.NewFlagSet("merge-check", flag.ContinueOnError)
 	commitRange := fs.String("range", "", "Commit range to inspect (default origin default branch..HEAD)")
 	repoDir := fs.String("dir", ".", "Repository root directory")
+	staged := fs.Bool("staged", false, "Inspect staged merge index against HEAD and MERGE_HEAD")
 	rest, err := parseInterspersed(fs, args)
 	if err != nil {
 		return err
@@ -33,6 +35,9 @@ func runMergeCheck(args []string) error {
 	if len(rest) == 1 {
 		*commitRange = rest[0]
 	}
+	if *staged && *commitRange != "" {
+		return errors.New("merge-check: --staged cannot be combined with --range")
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), mergeCheckTimeout)
 	defer cancel()
@@ -40,6 +45,7 @@ func runMergeCheck(args []string) error {
 	opts := mergecheck.Options{
 		RepoDir: *repoDir,
 		Range:   *commitRange,
+		Staged:  *staged,
 	}
 	res, err := mergecheck.Check(ctx, opts)
 	if err != nil {
@@ -51,12 +57,14 @@ func runMergeCheck(args []string) error {
 
 // emitMergeCheckResult prints findings, notices, and summary status for a merge-check run.
 func emitMergeCheckResult(res *mergecheck.Result) error {
-	if res.MergesCount == 0 {
-		fmt.Printf("merge-check: no merge commits in range %s\n", res.Range)
-		return nil
-	}
 	for i := 0; i < len(res.Notices) && i < mergecheck.DefaultMaxMerges; i++ {
 		fmt.Println(res.Notices[i])
+	}
+	if res.MergesCount == 0 {
+		if len(res.Notices) == 0 {
+			fmt.Printf("merge-check: no merge commits in range %s\n", res.Range)
+		}
+		return nil
 	}
 	if len(res.Findings) > 0 {
 		for i := 0; i < len(res.Findings) && i < mergecheck.DefaultMaxMerges; i++ {
@@ -65,8 +73,7 @@ func emitMergeCheckResult(res *mergecheck.Result) error {
 		fmt.Fprintln(os.Stderr, "Fix: resolve inside conflict markers, re-merge.")
 		return exitStatusError{code: 1}
 	}
-	verified := res.MergesCount - len(res.Notices)
-	if verified > 0 {
+	if verified := res.MergesCount - len(res.Notices); verified > 0 {
 		fmt.Printf("[PASS] merge-check: %d merge commit(s) verified in %s: clean\n", verified, res.Range)
 	}
 	return nil

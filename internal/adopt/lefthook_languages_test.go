@@ -98,7 +98,7 @@ func TestAdopt_Positive_LefthookJobsFollowDetectedLanguages(t *testing.T) {
 	}
 	for _, tc := range cases {
 		repoPath, rep := adoptMarkedRepo(t, tc.name, tc.markers, "")
-		present := append(append([]string{}, tc.present...), "pre-commit/commands/hiss-audit", "pre-push/commands/secrets", "pre-push/commands/docstrings", "pre-push/commands/gate", "pre-push/commands/merge-check")
+		present := append(append([]string{}, tc.present...), "pre-commit/commands/merge-check", "pre-commit/commands/hiss-audit", "pre-merge-commit/commands/merge-check", "pre-push/commands/secrets", "pre-push/commands/docstrings", "pre-push/commands/gate", "pre-push/commands/merge-check")
 		assertJobs(t, tc.name, writtenLefthookJobs(t, repoPath), present, tc.absent)
 		written := mustRead(t, filepath.Join(repoPath, lefthookFile))
 		if !strings.HasPrefix(written, "# Lefthook Configuration "+tc.header+"\n") {
@@ -168,26 +168,41 @@ func TestAdopt_Boundary_LefthookJobsForUnknownAndJoblessLanguages(t *testing.T) 
 }
 
 // Positive (Order: engine-dropped-hunk-gate-20261027): adopted lefthook configuration carries
-// the merge-check pre-push job across all shapes.
+// the merge-check pre-commit, pre-merge-commit, and pre-push jobs across all shapes.
 func TestAdopt_Positive_RenderedLefthookCarriesMergeCheckJob(t *testing.T) {
 	for _, languages := range lefthookLanguageSets {
 		for _, checkpoint := range []bool{false, true} {
 			rendering := buildLefthookYAMLFor(lefthookShape{languages: languages}, checkpoint)
-			var parsed map[string]any
-			if err := yaml.Unmarshal([]byte(rendering), &parsed); err != nil {
-				t.Fatalf("decode: %v", err)
-			}
-			jobs := lefthookJobs(parsed)
-			if !jobs["pre-push/commands/merge-check"] {
-				t.Errorf("languages=%v, checkpoint=%v: lefthook rendering lacks pre-push/commands/merge-check", languages, checkpoint)
-			}
-			mc := decodedJob(t, parsed, "pre-push", "merge-check")
-			if mc["use_stdin"] != true || !strings.Contains(yamlString(mc["run"]), "--range=") {
-				t.Fatalf("languages=%v, checkpoint=%v: merge-check use_stdin=%v run=%v, want use_stdin=true and --range=", languages, checkpoint, mc["use_stdin"], mc["run"])
-			}
+			assertRenderedMergeCheckJobs(t, rendering)
 		}
 	}
 	verifyMergeCheckPrePushExecution(t)
+}
+
+// assertRenderedMergeCheckJobs verifies staged and range merge-check jobs in a rendered lefthook YAML document.
+func assertRenderedMergeCheckJobs(t *testing.T, rendering string) {
+	t.Helper()
+	var parsed map[string]any
+	if err := yaml.Unmarshal([]byte(rendering), &parsed); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	jobs := lefthookJobs(parsed)
+	wantStaged := lefthookGovernedCommand("merge-check --staged")
+	for _, stage := range []string{"pre-commit", "pre-merge-commit"} {
+		if !jobs[stage+"/commands/merge-check"] {
+			t.Fatalf("lefthook rendering lacks %s/commands/merge-check", stage)
+		}
+		if got := yamlString(decodedJob(t, parsed, stage, "merge-check")["run"]); got != wantStaged {
+			t.Fatalf("%s merge-check run=%q, want %q", stage, got, wantStaged)
+		}
+	}
+	if !jobs["pre-push/commands/merge-check"] {
+		t.Fatal("lefthook rendering lacks pre-push/commands/merge-check")
+	}
+	mc := decodedJob(t, parsed, "pre-push", "merge-check")
+	if mc["use_stdin"] != true || !strings.Contains(yamlString(mc["run"]), "--range=") {
+		t.Fatalf("merge-check use_stdin=%v run=%v, want use_stdin=true and --range=", mc["use_stdin"], mc["run"])
+	}
 }
 
 // yamlString converts an untyped YAML value to string or returns an empty string.

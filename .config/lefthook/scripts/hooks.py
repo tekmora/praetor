@@ -949,6 +949,8 @@ def main(argv):
         check_commits(base)
     elif stage == "fmt-check":
         fmt_check()
+    elif stage == "merge-check":
+        cli(["merge-check", "--staged"])
     elif stage == "changed":
         gate, base = args
         base = git("rev-parse", "--verify", "--end-of-options", base + "^{commit}").decode().strip()
