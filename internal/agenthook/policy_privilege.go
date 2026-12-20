@@ -15,9 +15,11 @@ const (
 	shellBlank = `[ \t]+`
 	// Tokens exclude command boundaries; quoted option values may contain blanks.
 	privilegeWord = `(?:\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27|[^ \t\n;&|()\x60\x22\x27]+)`
-	// Values are quoted tokens, non-options or negative integers. The flag trie
-	// below prevents value-taking flags from also parsing as valueless flags.
-	privilegeValue      = `(?:\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27|[^- \t\n;&|()\x60\x22\x27][^ \t\n;&|()\x60\x22\x27]*|-[0-9]+)`
+	// Positional operands must never consume the next flag. Otherwise nested
+	// timeout and flock commands have exponentially many parses in Python.
+	privilegePositional = `(?:\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27|[^- \t\n;&|()\x60\x22\x27][^ \t\n;&|()\x60\x22\x27]*)`
+	// Separate option values may also be negative integers.
+	privilegeValue      = `(?:` + privilegePositional + `|-[0-9]+)`
 	privilegeOptionChar = ` \t\n;&|()\x60\x22\x27`
 	privilegeEnd        = `(?:[ \t\r\n;&|()\x60]|$)`
 	// Consume quoted data as complete atoms before looking for command position.
@@ -34,9 +36,15 @@ var privilegeNames = []string{"sudo", "doas", "pkexec", "run0", "su"}
 var privilegeInvocation = `(?:(?:` + strings.Join(privilegeNames[:4], `|`) + `)` + privilegeEnd +
 	`|su(?:` + shellBlank + privilegeWord + `)*` + shellBlank + `(?:-c[^ \t\n;&|()\x60]*|--command(?:=[^ \t\n;&|()\x60]*)?)` + privilegeEnd + `)`
 
+const envSplitFlag = `(?:-[0iv]*S|--split-string)`
+
+var envSplitOption = regexp.MustCompile(`^` + envSplitFlag)
+
+var privilegeSplit = envSplitTarget(strings.Join(privilegeNames, `|`))
+
 var privilegeCommandSource = privilegeCommandRule()
 
-var privilegeInvocationPattern = regexp.MustCompile(`^` + privilegeInvocation)
+var privilegeInvocationPattern = regexp.MustCompile(`^(?:` + privilegeInvocation + `|` + privilegeSplit + `)`)
 
 // shellProgram matches a command name, optionally reached through a filesystem path.
 func shellProgram(name string) string {
@@ -47,8 +55,13 @@ func shellProgram(name string) string {
 // whose whole-word search intentionally includes data. Launcher option arities
 // come from admissionWrappers, so the text and act policies share that knowledge.
 func privilegeCommandRule() string {
-	return shellCommandPrefix("", privilegeOptions) + shellProgram(privilegeInvocation)
+	return shellCommandPrefix("", privilegeOptions) + `(?:` + shellProgram(privilegeInvocation) + `|` + privilegeSplit + `)`
 }
+
+// Repeated launchers must be disjoint from assignments (X=/bin/env) and
+// options (--arg=/bin/env). Only the first path component can start either.
+const launcherPath = `(?:(?:[^-=/` + privilegeOptionChar + `][^=/` + privilegeOptionChar +
+	`]*)?/(?:[^` + privilegeOptionChar + `]*/)?)?`
 
 // shellCommandPrefix shares command positions, assignments and launchers across command rules.
 // Extra shell keywords and option arities vary by rule.
@@ -62,15 +75,29 @@ func shellCommandPrefix(keywords string, options func(string, []string) string) 
 	for _, name := range names {
 		spec := admissionWrappers[name]
 		option := options(name, spec.values)
-		launcher := shellProgram(name) + `(?:` + shellBlank + `(?:` + option + `))*` + shellBlank
+		launcher := name + `(?:` + shellBlank + `(?:` + option + `))*` + shellBlank
 		if spec.positional > 0 {
-			launcher += privilegeWord + shellBlank
+			launcher += privilegePositional + shellBlank
 		}
 		launchers = append(launchers, launcher)
 	}
 	assignment := `[A-Za-z_][A-Za-z0-9_]*=(?:` + privilegeWord + `)?` + shellBlank
 	position := `(?:\A|[\n;&|(\x60]|\x22` + privilegeDoubleText + `(?:\$\(|\x60))`
-	return `\A` + privilegeData + position + `[ \t]*(?:` + assignment + `|` + keywords + strings.Join(launchers, `|`) + `)*`
+	return `\A` + privilegeData + position + `[ \t]*(?:` + assignment + `|` + keywords + launcherPath + `(?:` + strings.Join(launchers, `|`) + `))*`
+}
+
+// env -S can splice a command into an option, including inside quoted text.
+// Refuse protected targets without trying to interpret env's second grammar.
+// Keep this terminal branch outside the repeated launcher alternatives.
+func envSplitTarget(target string) string {
+	options := shellOptions(envValueFlags(admissionWrappers["env"].values), "0iv")
+	return shellProgram("env") + `(?:` + shellBlank + `(?:` + options + `))*` + shellBlank +
+		`[\x22\x27]?` + envSplitFlag +
+		`(?:[^\n]*[^a-zA-Z0-9_\n])?(?:` + target + `)[\x22\x27]?` + privilegeEnd
+}
+
+func envValueFlags(values []string) []string {
+	return append(slices.Clone(values), "-a", "--argv0", "--env0-from")
 }
 
 // privilegeOptions separates flags with a value from all other option tokens.

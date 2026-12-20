@@ -122,6 +122,7 @@ func TestAdmissionPrivilegePrograms(t *testing.T) {
 		"sudo -n true": true, "doas true": true, "pkexec true": true, "run0 true": true,
 		"su -c true": true, "su - root -c id": true, "su root --command id": true,
 		"env A=1 timeout 5 /usr/bin/sudo true": true, "builtin doas true": true,
+		"env -Ssudo id": true, "env -iSsudo id": true, "env --split-string=sudo id": true,
 		"echo x && sudo true": true, "echo $(pkexec true)": true,
 		"grep -n sudo file": false, `echo "sudo is refused"`: false,
 		"su": false, "su - root": false, "sudoers true": false,
@@ -154,13 +155,13 @@ func TestPrivilegeRequiredLiterals(t *testing.T) {
 		}
 	}
 	rules := BuiltinRules()
-	for _, rule := range rules {
+	for index, rule := range rules {
 		if len(rule.RequiredAny) == 0 {
 			continue
 		}
 		compiled := builtinRule(rule, evasionMessage)
 		rule.RequiredAny[0] = "changed"
-		if compiled.requiredAny[0] == "changed" || BuiltinRules()[len(builtinEvasion)-1].RequiredAny[0] == "changed" {
+		if compiled.requiredAny[0] == "changed" || BuiltinRules()[index].RequiredAny[0] == "changed" {
 			t.Fatal("prefilter literals alias the exported list")
 		}
 	}

@@ -1262,12 +1262,17 @@ for byte in `.config/agent/hooks/block_evasion.py` and rendered into adopted int
   or stage flags `-2` and `-3` anywhere in a short option bundle such as `-3q`, `-23` or `-3W`.
 - `git checkout-index` with `--stage=2`, `--stage=3`, `--stage 2` or `--stage 3`.
 - `git merge`, `pull`, `rebase` and `cherry-pick` with `--strategy=ours`, `--strategy ours`,
-  `-s ours` or `-sours`. For `cherry-pick`, Git uses `-s` for sign-off. The guard still refuses
-  the literal `-s ours` combination and allows ordinary sign-off such as `cherry-pick -s HEAD`.
+  `-s ours` or `-sours`. The guard checks short options against the subcommand. For example,
+  `rebase -msours` selects a strategy while `merge -msours` supplies a commit message.
+  Pull also accepts fetch flags before the strategy, as in `pull -fs ours` or `pull -4sours`.
+  For `cherry-pick`, Git uses `-s` for sign-off. The guard still refuses the literal
+  `-s ours` and `-sours` forms and allows ordinary sign-off such as `cherry-pick -s HEAD`.
 
 The rule looks through the same launchers as the privilege rule, including `nice`, `timeout`,
-`flock`, `command -p` and `env` with options or assignments. An unparsed launcher cannot
-qualify a call for the generated-file exemption.
+`flock`, `command -p` and `env` with options or assignments. The guard refuses `env -S` and
+`env --split-string` when the remaining text names Git or a privilege launcher, including
+`env -iSgit status` and `env --split-string=sudo id`. Use a direct invocation so the guard can
+check the arguments. An unparsed launcher cannot qualify for the generated-file exemption.
 
 Per-hunk merge options (`git merge -X ours`, `git merge -X theirs`, `--strategy-option=...`),
 base-stage reads (`git checkout-index --stage=1`), branch checkouts (`git checkout <branch>`),

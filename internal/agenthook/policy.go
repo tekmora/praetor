@@ -912,7 +912,10 @@ func BuiltinRules() []BuiltinRule {
 	rules := make([]BuiltinRule, 0, len(builtinEvasion)+1)
 	for _, source := range builtinEvasion {
 		rule := BuiltinRule{Source: source, Invariant: "HISS", ReadOnlyExempt: slices.Contains(readOnlyExemptRules, source)}
-		if source == privilegeCommandSource {
+		switch source {
+		case ConflictSideSource:
+			rule.RequiredAny = []string{"git"}
+		case privilegeCommandSource:
 			rule.RequiredAny = slices.Clone(privilegeNames)
 		}
 		rules = append(rules, rule)

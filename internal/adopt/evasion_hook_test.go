@@ -601,8 +601,12 @@ func TestEmittedEvasionGuardSegments(t *testing.T) {
 	if os.Getenv(updateEmittedFixturesEnv) == "1" {
 		declaration := regexp.MustCompile(`(?m)^CONFLICT_SIDE_PATTERN = r".*"$`)
 		guard = declaration.ReplaceAllLiteralString(guard, conflict)
+		rules := agenthook.BuiltinRules()
+		privilege := rules[len(rules)-2].Source
+		last := regexp.MustCompile(`(?m)^    CONFLICT_SIDE_PATTERN,\n    r".*",$`)
+		guard = last.ReplaceAllLiteralString(guard, "    CONFLICT_SIDE_PATTERN,\n    r\""+privilege+"\",")
 		guard = strings.Replace(guard, "import shlex\n", "", 1)
-		marker := "# Every match of the privilege rule"
+		marker := "# Every match of these command rules"
 		guard = removeGuardSegments(t, guard, marker)
 		guard = strings.Replace(guard, marker, evasionCommandSegments+marker, 1)
 		if !strings.Contains(guard, "    raw_command = command_str\n") {
@@ -688,9 +692,9 @@ func interceptorRules(t *testing.T, python, script string) [][2]string {
 	return loadInterceptorModule(t, python, script).Rules
 }
 
-// The emitted interceptor carries every declared prefilter from the Go policy
-// without changing any pattern or refusal in the previous unfiltered rendering.
-func TestInterceptorPrefiltersMatchTheGoPolicy(t *testing.T) {
+// Pin the current prefilters and compare the two historical renderings
+// immediately before and after the first privilege prefilter.
+func TestEmittedInterceptorPrefiltersMatchTheGoPolicy(t *testing.T) {
 	python, script := emittedInterceptor(t)
 	want := map[string][]string{}
 	for _, rule := range agenthook.BuiltinRules() {
@@ -705,9 +709,13 @@ func TestInterceptorPrefiltersMatchTheGoPolicy(t *testing.T) {
 	if !reflect.DeepEqual(prefiltered.Rules, unfiltered.Rules) {
 		t.Fatal("prefilter changed the rule text or refusals")
 	}
-	withoutConflict := slices.Delete(slices.Clone(current.Rules), 14, 15)
-	if len(current.Rules) <= 14 || current.Rules[14][0] != agenthook.ConflictSideSource || !reflect.DeepEqual(withoutConflict, unfiltered.Rules) {
-		t.Fatal("current rendering drifted from earlier rules outside ConflictSideSource")
+	// Both launcher patterns changed. Keep historical refusals and all other
+	// rules pinned, checking the two new sources against the Go policy.
+	rules := agenthook.BuiltinRules()
+	expected := slices.Insert(slices.Clone(unfiltered.Rules), 14, [2]string{agenthook.ConflictSideSource, unfiltered.Rules[14][1]})
+	expected[15][0] = rules[15].Source
+	if !reflect.DeepEqual(current.Rules, expected) {
+		t.Fatal("rendered command rules or refusals differ from the policy")
 	}
 	if !reflect.DeepEqual(current.Prefilters, want) || len(current.Prefilters) == 0 {
 		t.Errorf("prefilters %v, want %v", current.Prefilters, want)
@@ -1354,6 +1362,10 @@ func TestEmittedInterceptorEnforcesConflictSideAndGeneratedExemption(t *testing.
 		{"merge strategy ours", "git merge -s ours main", false},
 		{"wrapped digit first", "timeout 5 env -iu X git checkout -3q f", false},
 		{"cherry-pick ours", "git cherry-pick --strategy=ours main", false},
+		{"chained pull bundle", "git checkout -3 gen.pb.go && git pull -fs ours", false},
+		{"chained rebase bundle", "git checkout -3 gen.pb.go && git rebase -msours main", false},
+		{"chained cherry-pick strategy", "git checkout -3 gen.pb.go && git cherry-pick --strategy ours HEAD", false},
+		{"chained split", "git checkout -3 gen.pb.go && nice env -Sgit checkout -3 f", false},
 		{"export override", "export GIT_DIR=.git; git checkout -3 gen.pb.go", false},
 		{"include override", "git -c include.path=other restore -3 gen.pb.go", false},
 		{"restore bundle generated", "git restore -3W gen.pb.go", true},
@@ -1389,5 +1401,46 @@ func TestEmittedConflictPatternMissing(t *testing.T) {
 	code, stderr := runInterceptorOutput(t, python, script, nil, nil, "git status")
 	if code != 2 || !strings.Contains(stderr, "missing conflict-side rule") {
 		t.Fatalf("missing binding: exit %d, stderr %s", code, stderr)
+	}
+}
+
+// Exercise both matchers directly so a missing literal cannot mask backtracking.
+// Bound the child too, since an ambiguous launcher can stall inside re.search.
+func TestEmittedConflictPrivilegeLauncherBounds(t *testing.T) {
+	python, emitted := emittedInterceptor(t)
+	engine := filepath.Join("..", "..", filepath.FromSlash(evasionHookFile))
+	const program = `import re, runpy, sys, time
+guard = runpy.run_path(sys.argv[1])
+patterns = guard.get("BLOCKED_PATTERNS") or [row[0] for row in guard["RULES"]]
+conflict = guard["CONFLICT_SIDE_PATTERN"]
+for rule, pattern in (("conflict", conflict), ("privilege", patterns[patterns.index(conflict) + 1])):
+    matcher = re.compile(pattern)
+    for name, prefix in (
+        ("timeout", "timeout -s " * 30),
+        ("flock", "flock -w flock -w " * 12),
+        ("assignment", "X=/bin/env " * 30),
+        ("option", "env --arg=/bin/env " * 30),
+    ):
+        command = prefix + "git status"
+        start = time.perf_counter()
+        if matcher.search(command) or guard["search"](pattern, command):
+            raise AssertionError((rule, name, "unexpected refusal"))
+        elapsed = (time.perf_counter() - start) * 1000
+        print(rule, name, "%.3f ms" % elapsed, flush=True)
+        if elapsed >= 100:
+            raise AssertionError((rule, name, elapsed))
+if tuple(guard["RULE_PREFILTERS"].get(conflict, ())) != ("git",):
+    raise AssertionError("missing git prefilter")
+`
+	for name, script := range map[string]string{"engine": engine, "emitted": emitted} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			res, err := util.RunCommandBytes(ctx, "", python, 4096, "-B", "-c", program, script)
+			t.Logf("%s", res.Stdout)
+			if err != nil {
+				t.Fatalf("launcher bounds: %v: %s", err, res.Stderr)
+			}
+		})
 	}
 }

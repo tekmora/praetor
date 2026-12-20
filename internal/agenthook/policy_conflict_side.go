@@ -6,6 +6,7 @@ package agenthook
 
 import (
 	"context"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -36,18 +37,39 @@ const (
 	conflictCheckoutFlag = `(?:[\x22\x27]?(?:--(?:ou(?:r(?:s)?)?|th(?:e(?:i(?:r(?:s)?)?)?)?)|-[dfmpltqSW]*[23][dfmpltqSW23]*)[\x22\x27]?)`
 	conflictIndexFlag    = `(?:[\x22\x27]?--sta(?:g(?:e)?)?=[23][\x22\x27]?|--sta(?:g(?:e)?)?=[\x22\x27][23][\x22\x27]` +
 		`|[\x22\x27]?--sta(?:g(?:e)?)?[\x22\x27]?` + shellBlank + `[\x22\x27]?[23][\x22\x27]?)`
-	conflictMergeFlag = `(?:[\x22\x27]?--strategy=ours[\x22\x27]?|--strategy=[\x22\x27]ours[\x22\x27]` +
-		`|[\x22\x27]?--strategy[\x22\x27]?` + shellBlank + `[\x22\x27]?ours[\x22\x27]?` +
-		`|[\x22\x27]?-[nevq]*s(?:ours)[\x22\x27]?` +
-		`|[\x22\x27]?-[nevq]*s[\x22\x27]?` + shellBlank + `[\x22\x27]?ours[\x22\x27]?)`
+	conflictGit = `git(?:\.exe)?`
 )
 
+// Only argument-free switches can precede -s. Cherry-pick uses -s for
+// sign-off, so only the policy's literal -s ours and -sours forms apply.
+var conflictStrategyBundles = map[string]string{
+	"merge": "nevq", "pull": "nvqaftpk46", "rebase": "nvqfmi", "cherry-pick": "",
+}
+
 // ConflictSideSource is the built-in command rule refusing whole-side conflict resolution.
-var ConflictSideSource = conflictCommandPrefix() +
-	shellProgram(`git(?:\.exe)?`) + `(?:` + conflictGitOpt + `)*` + shellBlank +
+var ConflictSideSource = conflictCommandPrefix() + `(?:` + envSplitTarget(conflictGit) + `|` +
+	shellProgram(conflictGit) + `(?:` + conflictGitOpt + `)*` + shellBlank +
 	`(?:(?:checkout|restore)(?:` + shellBlank + conflictSubArg + `)*` + shellBlank + conflictCheckoutFlag +
 	`|checkout-index(?:` + shellBlank + conflictSubArg + `)*` + shellBlank + conflictIndexFlag +
-	`|(?:merge|pull|rebase|cherry-pick)(?:` + shellBlank + conflictSubArg + `)*` + shellBlank + conflictMergeFlag + `)` + privilegeEnd
+	`|` + conflictStrategyPattern() + `)` + privilegeEnd + `)`
+
+// conflictStrategyPattern shares the parser's flag sets in stable rendering order.
+func conflictStrategyPattern() string {
+	const quote = `[\x22\x27]?`
+	const ours = quote + `ours` + quote
+	const long = `--strategy(?:=|` + quote + shellBlank + `)` + ours
+	const before = `(?:` + shellBlank + conflictSubArg + `)*` + shellBlank + quote
+	branches := make([]string, 0, len(conflictStrategyBundles))
+	for _, sub := range slices.Sorted(maps.Keys(conflictStrategyBundles)) {
+		bundle := conflictStrategyBundles[sub]
+		if bundle != "" {
+			bundle = "[" + bundle + "]*"
+		}
+		short := `-` + bundle + `s(?:ours` + quote + `|` + quote + shellBlank + ours + `)`
+		branches = append(branches, sub+before+`(?:`+long+`|`+short+`)`)
+	}
+	return strings.Join(branches, "|")
+}
 
 // Keep both interpretations of env -S git and xargs --replace git. Branch outside
 // the launcher repetition so Python never retries every combination of arities.
@@ -60,7 +82,7 @@ func conflictCommandPrefix() string {
 func conflictOptions(name string, values []string) string {
 	switch name {
 	case "env":
-		return shellOptions(append(slices.Clone(values), "-S", "--split-string", "-a", "--argv0", "--env0-from"), "0iv")
+		return shellOptions(append(envValueFlags(values), "-S", "--split-string"), "0iv")
 	case "xargs":
 		values = append(slices.Clone(values), "--max-lines", "--replace")
 	}
@@ -370,7 +392,7 @@ func evaluateConflictStatement(ctx context.Context, tokens []string, currentDir 
 		return currentDir, true, false
 	case !isConflictGitProgram(cmd):
 		// An unparsed launcher must not hide a second call after an exempt one.
-		return currentDir, slices.ContainsFunc(rest, isConflictGitProgram), false
+		return currentDir, slices.ContainsFunc(rest, possibleConflictGit), false
 	}
 	return evaluateGitConflictCall(ctx, rest, currentDir, stmtDir)
 }
@@ -399,6 +421,11 @@ func evaluateGitConflictCall(ctx context.Context, args []string, currentDir, stm
 		return currentDir, true, false
 	}
 	return currentDir, true, allOperandsLinguistGenerated(ctx, gitDir, operands)
+}
+
+// An unparsed wrapper may contain an env split string instead of a bare git token.
+func possibleConflictGit(token string) bool {
+	return isConflictGitProgram(token) || envSplitOption.MatchString(token)
 }
 
 // isConflictGitProgram reports whether token names a git executable.
@@ -633,9 +660,10 @@ func isTaintedGitConfigPair(kv string) bool {
 
 // parseConflictSubcommand classifies a git subcommand and extracts path operands when conflict-side flags appear.
 func parseConflictSubcommand(sub string, args []string) (bool, []string, bool) {
+	if bundle, ok := conflictStrategyBundles[sub]; ok {
+		return parseConflictMerge(args, bundle), nil, false
+	}
 	switch sub {
-	case "merge", "pull", "rebase", "cherry-pick":
-		return parseConflictMerge(args), nil, false
 	case "checkout", "restore":
 		return parseConflictCheckoutOrRestore(sub, args)
 	case "checkout-index":
@@ -646,16 +674,16 @@ func parseConflictSubcommand(sub string, args []string) (bool, []string, bool) {
 }
 
 // parseConflictMerge reports whether the arguments select the ours merge strategy.
-func parseConflictMerge(args []string) bool {
+func parseConflictMerge(args []string, bundle string) bool {
 	for i := 0; i < len(args) && i < maxConflictTokens; i++ {
 		tok := args[i]
 		if tok == "--" {
 			return false
 		}
-		if tok == "--strategy=ours" || isShortStrategyOursAttached(tok) {
+		if tok == "--strategy=ours" || isShortStrategyFlag(tok, bundle, "sours") {
 			return true
 		}
-		if tok == "--strategy" || isShortStrategyFlag(tok) {
+		if tok == "--strategy" || isShortStrategyFlag(tok, bundle, "s") {
 			if i+1 < len(args) && args[i+1] == "ours" {
 				return true
 			}
@@ -665,20 +693,10 @@ func parseConflictMerge(args []string) bool {
 	return false
 }
 
-// isShortStrategyOursAttached reports whether token is -sours or a valid merge bundle ending in sours.
-func isShortStrategyOursAttached(token string) bool {
-	if !isShortFlagToken(token) || !strings.HasSuffix(token, "sours") {
-		return false
-	}
-	return allCharsInSet(token[1:len(token)-len("sours")], "nevq")
-}
-
-// isShortStrategyFlag reports whether token is -s or a valid merge bundle ending in s.
-func isShortStrategyFlag(token string) bool {
-	if !isShortFlagToken(token) || !strings.HasSuffix(token, "s") {
-		return false
-	}
-	return allCharsInSet(token[1:len(token)-1], "nevq")
+// isShortStrategyFlag checks the argument-free prefix before a strategy suffix.
+func isShortStrategyFlag(token, bundle, suffix string) bool {
+	prefix, found := strings.CutSuffix(token, suffix)
+	return found && isShortFlagToken(token) && allCharsInSet(prefix[1:], bundle)
 }
 
 // isShortFlagToken reports whether token is a single-dash short option token.
