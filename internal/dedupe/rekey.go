@@ -38,10 +38,11 @@ type Rekey struct {
 // so it names the same group by its current hash, at the same length. fields holds the lines of the HISS-19
 // fingerprint values (config.DedupeFingerprintLines): only those lines change, and one rekey cannot read as a
 // block-style line (a flow-style entry) is refused by line rather than left stale without a word. A fingerprint that
-// already names a current hash without conflicting with another group's prior hash stays; one naming no group stays
-// for the stale-entry check to report; one naming several prior hashes or both a prior group and a different current
-// group is refused, since the entry cannot tell which group it excused (order engine-dedupe-fingerprint-lines-20261219).
-func RekeyFingerprints(manifest string, groups []DuplicateGroup, fields map[int]bool) (string, []Rekey, error) {
+// already names a current or function-clone hash without conflicting with a foreign group's prior hash stays; one
+// naming no group stays for the stale-entry check to report; one naming several prior hashes, matching both a prior
+// foreign group and a function-clone or different current foreign group, or producing a replacement prefix that
+// collides with another group's current or prior hash is refused (order engine-dedupe-fingerprint-lines-20261219).
+func RekeyFingerprints(manifest string, groups []DuplicateGroup, fields map[int]bool, functionCloneHashes ...string) (string, []Rekey, error) {
 	lines := strings.Split(manifest, "\n")
 	if len(lines) > maxRekeyLines {
 		return "", nil, fmt.Errorf("dedupe rekey: manifest has %d lines, over the %d bound", len(lines), maxRekeyLines)
@@ -60,7 +61,7 @@ func RekeyFingerprints(manifest string, groups []DuplicateGroup, fields map[int]
 		if parts == nil {
 			return "", nil, fmt.Errorf("dedupe rekey: line %d: a fingerprint not written as one block-style line; write the entry in block style first", i+1)
 		}
-		to, err := rekeyTarget(strings.ToLower(parts[2]), groups)
+		to, err := rekeyTarget(strings.ToLower(parts[2]), groups, functionCloneHashes...)
 		if err != nil {
 			return "", nil, fmt.Errorf("dedupe rekey: line %d: %w", i+1, err)
 		}
@@ -88,27 +89,67 @@ func unreachedField(fields, reached map[int]bool) int {
 	return lowest
 }
 
-// rekeyTarget returns the current hash prefix for a fingerprint naming one group's prior hash, or "" when the
-// fingerprint names no prior hash or already matches that same group's current hash unambiguously. A fingerprint
-// naming more than one prior hash, matching both a prior group and a different current group, or producing a
-// replacement prefix that matches multiple current group hashes is refused.
-func rekeyTarget(fingerprint string, groups []DuplicateGroup) (string, error) {
+// DuplicateGroupHashes collects non-empty current hashes across one or more DuplicateGroup slices in order.
+func DuplicateGroupHashes(groupSets ...[]DuplicateGroup) []string {
+	var hashes []string
+	for i := 0; i < len(groupSets); i++ {
+		for j := 0; j < len(groupSets[i]); j++ {
+			if h := groupSets[i][j].Hash; h != "" {
+				hashes = append(hashes, h)
+			}
+		}
+	}
+	return hashes
+}
+
+// rekeyTarget returns the current hash prefix for a fingerprint naming one foreign group's prior hash, or "" when the
+// fingerprint names no prior hash or already matches that same group's current hash unambiguously. It refuses prefixes
+// that match both a prior foreign hash and a function-clone or different current foreign hash, match multiple prior
+// hashes, or produce a replacement prefix colliding with multiple current hashes or another group's prior hash.
+func rekeyTarget(fingerprint string, groups []DuplicateGroup, functionCloneHashes ...string) (string, error) {
 	fingerprint = strings.ToLower(fingerprint)
-	matched, err := uniquePriorHashMatch(fingerprint, groups)
-	if err != nil || matched < 0 {
+	priorMatches := matchingPriorGroups(fingerprint, -1, groups)
+	if len(priorMatches) == 0 {
+		return "", nil
+	}
+	if funcConflicts := matchingHashPrefixes(fingerprint, functionCloneHashes); len(funcConflicts) > 0 {
+		return "", fmt.Errorf("fingerprint %s has conflicting bindings: matches function-clone group hash %s and prior foreign group %s; lengthen it from dedupe scan --json first",
+			fingerprint, strings.Join(funcConflicts, ", "), formatPriorGroups(priorMatches, groups))
+	}
+	if len(priorMatches) > 1 {
+		return "", fmt.Errorf("fingerprint %s names more than one prior group hash; lengthen it from dedupe scan --json prior_hash first", fingerprint)
+	}
+	matched := priorMatches[0]
+	if err := checkMatchedPriorBinding(fingerprint, matched, groups); err != nil {
 		return "", err
 	}
+	return validatedReplacementPrefix(fingerprint, matched, groups)
+}
+
+// checkMatchedPriorBinding verifies the matched group's current hash covers fingerprint's length and that no different
+// foreign group's current hash shares the fingerprint prefix.
+func checkMatchedPriorBinding(fingerprint string, matched int, groups []DuplicateGroup) error {
 	if len(groups[matched].Hash) < len(fingerprint) {
-		return "", fmt.Errorf("fingerprint %s exceeds current group hash %q", fingerprint, groups[matched].Hash)
+		return fmt.Errorf("fingerprint %s exceeds current group hash %q", fingerprint, groups[matched].Hash)
 	}
 	if conflicting := conflictingCurrentHashes(fingerprint, groups[matched].Hash, groups); len(conflicting) > 0 {
-		return "", fmt.Errorf("fingerprint %s has conflicting bindings: matches current group hash %s and prior group %s (current hash %s); lengthen it from dedupe scan --json first",
+		return fmt.Errorf("fingerprint %s has conflicting bindings: matches current group hash %s and prior group %s (current hash %s); lengthen it from dedupe scan --json first",
 			fingerprint, strings.Join(conflicting, ", "), groups[matched].PriorHash, groups[matched].Hash)
 	}
+	return nil
+}
+
+// validatedReplacementPrefix derives the replacement hash prefix for groups[matched] and refuses it if it matches
+// multiple current group hashes or another group's prior hash (which would fail on a repeat rekey run).
+func validatedReplacementPrefix(fingerprint string, matched int, groups []DuplicateGroup) (string, error) {
 	target := strings.ToLower(groups[matched].Hash[:len(fingerprint)])
 	if conflicts := matchingCurrentHashes(target, groups); len(conflicts) > 1 {
 		return "", fmt.Errorf("replacement prefix %s for fingerprint %s matches multiple current group hashes (%s); lengthen the original fingerprint from dedupe scan --json prior_hash first",
 			target, fingerprint, strings.Join(conflicts, ", "))
+	}
+	if priorConflicts := matchingPriorGroups(target, matched, groups); len(priorConflicts) > 0 {
+		return "", fmt.Errorf("replacement prefix %s for fingerprint %s (current group hash %s) conflicts with prior group %s; lengthen the original fingerprint from dedupe scan --json prior_hash first",
+			target, fingerprint, groups[matched].Hash, formatPriorGroups(priorConflicts, groups))
 	}
 	if target == fingerprint {
 		return "", nil
@@ -130,28 +171,42 @@ func conflictingCurrentHashes(prefix, ownHash string, groups []DuplicateGroup) [
 
 // matchingCurrentHashes returns every current group hash prefixed by prefix (case-insensitive).
 func matchingCurrentHashes(prefix string, groups []DuplicateGroup) []string {
+	return matchingHashPrefixes(prefix, DuplicateGroupHashes(groups))
+}
+
+// matchingHashPrefixes returns every non-empty hash in hashes prefixed by prefix (case-insensitive).
+func matchingHashPrefixes(prefix string, hashes []string) []string {
 	var matches []string
-	for i := 0; i < len(groups); i++ {
-		if strings.HasPrefix(strings.ToLower(groups[i].Hash), prefix) {
-			matches = append(matches, groups[i].Hash)
+	for i := 0; i < len(hashes); i++ {
+		if hashes[i] != "" && strings.HasPrefix(strings.ToLower(hashes[i]), prefix) {
+			matches = append(matches, hashes[i])
 		}
 	}
 	return matches
 }
 
-// uniquePriorHashMatch returns the index of the single group whose PriorHash begins with fingerprint, or -1 when none does.
-func uniquePriorHashMatch(fingerprint string, groups []DuplicateGroup) (int, error) {
-	matched := -1
+// matchingPriorGroups returns the indices of groups (excluding excludeIndex) whose PriorHash begins with prefix.
+func matchingPriorGroups(prefix string, excludeIndex int, groups []DuplicateGroup) []int {
+	var matches []int
 	for i := 0; i < len(groups); i++ {
-		if groups[i].PriorHash == "" || !strings.HasPrefix(strings.ToLower(groups[i].PriorHash), fingerprint) {
+		if i == excludeIndex || groups[i].PriorHash == "" {
 			continue
 		}
-		if matched >= 0 {
-			return -1, fmt.Errorf("fingerprint %s names more than one prior group hash; lengthen it from dedupe scan --json prior_hash first", fingerprint)
+		if strings.HasPrefix(strings.ToLower(groups[i].PriorHash), prefix) {
+			matches = append(matches, i)
 		}
-		matched = i
 	}
-	return matched, nil
+	return matches
+}
+
+// formatPriorGroups renders matched prior groups with both their prior and current hashes for diagnostic messages.
+func formatPriorGroups(indices []int, groups []DuplicateGroup) string {
+	parts := make([]string, 0, len(indices))
+	for i := 0; i < len(indices); i++ {
+		g := groups[indices[i]]
+		parts = append(parts, fmt.Sprintf("%s (current hash %s)", g.PriorHash, g.Hash))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // yamlBreaks counts the line breaks the YAML scanner sees inside one LF-split line: U+0085, U+2028, U+2029 and a

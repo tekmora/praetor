@@ -34,12 +34,7 @@ func shifted(pairs []rawJscpdDuplicate, delta int) []rawJscpdDuplicate {
 
 // groupHashes merges pairs into groups and returns their hashes in report order.
 func groupHashes(pairs []rawJscpdDuplicate) []string {
-	groups := mergeDuplicatePairs(pairs, positionRoots, "fixture", false)
-	hashes := make([]string, 0, len(groups))
-	for i := range groups {
-		hashes = append(hashes, groups[i].Hash)
-	}
-	return hashes
+	return DuplicateGroupHashes(mergeDuplicatePairs(pairs, positionRoots, "fixture", false))
 }
 
 // TestForeignHashIgnoresLineShift keeps every fingerprint when an edit shifts the copies (order
@@ -375,5 +370,61 @@ func TestRekeyTargetPlainLegacyMove(t *testing.T) {
 	repeatOut, repeatMoved, err := RekeyFingerprints(movedOut, groups, oneField)
 	if err != nil || len(repeatMoved) != 0 || repeatOut != movedOut {
 		t.Errorf("plain legacy repeat: got=%q moved=%+v err=%v, want no-op", repeatOut, repeatMoved, err)
+	}
+}
+
+// TestRekeyTargetReplacementPriorCollision refuses an initial move whose replacement prefix collides with another
+// group's prior hash (which would fail on a repeat run), while allowing a lengthened unambiguous prefix cleanly.
+func TestRekeyTargetReplacementPriorCollision(t *testing.T) {
+	currentGroup := DuplicateGroup{Hash: "aaaaaaaa1111" + strings.Repeat("0", 52), PriorHash: "11110000" + strings.Repeat("0", 56)}
+	legacyGroup := DuplicateGroup{Hash: "bbbbbbbb2222" + strings.Repeat("0", 52), PriorHash: "aaaaaaaa9999" + strings.Repeat("0", 52)}
+	for _, order := range [][]DuplicateGroup{{currentGroup, legacyGroup}, {legacyGroup, currentGroup}} {
+		_, _, err := RekeyFingerprints(`    fingerprint: "11110000"`, order, oneField)
+		assertRekeyErrorNamesBoth(t, "replacement-vs-prior", err, currentGroup.Hash, legacyGroup.PriorHash)
+	}
+	groups := []DuplicateGroup{currentGroup, legacyGroup}
+	movedOut, moved, err := RekeyFingerprints(`    fingerprint: "111100000000"`, groups, oneField)
+	if err != nil || len(moved) != 1 || movedOut != `    fingerprint: "aaaaaaaa1111"` {
+		t.Fatalf("lengthened prefix move: got=%q moved=%+v err=%v", movedOut, moved, err)
+	}
+	repeatOut, repeatMoved, repeatErr := RekeyFingerprints(movedOut, groups, oneField)
+	if repeatErr != nil || len(repeatMoved) != 0 || repeatOut != movedOut {
+		t.Errorf("lengthened prefix repeat: got=%q moved=%+v err=%v, want 0 moves", repeatOut, repeatMoved, repeatErr)
+	}
+}
+
+// TestRekeyFingerprintsFunctionCloneCollision refuses a fingerprint prefixing both a foreign prior hash and a
+// function-clone hash, moves a foreign-only prior prefix, and leaves a function-clone-only prefix untouched.
+func TestRekeyFingerprintsFunctionCloneCollision(t *testing.T) {
+	foreignGroup := DuplicateGroup{Hash: "aaaaaaaa1111" + strings.Repeat("0", 52), PriorHash: "111100002222" + strings.Repeat("0", 52)}
+	secondForeign := DuplicateGroup{Hash: "cccccccc3333" + strings.Repeat("0", 52), PriorHash: "111100003333" + strings.Repeat("0", 52)}
+	funcCloneHash := "111100009999" + strings.Repeat("0", 52)
+	_, _, err := RekeyFingerprints(`    fingerprint: "11110000"`, []DuplicateGroup{foreignGroup}, oneField, funcCloneHash)
+	assertRekeyErrorNamesBoth(t, "func-clone-vs-foreign-prior", err, funcCloneHash, foreignGroup.PriorHash)
+	_, _, multiErr := RekeyFingerprints(`    fingerprint: "11110000"`, []DuplicateGroup{foreignGroup, secondForeign}, oneField, funcCloneHash)
+	assertRekeyErrorNamesBoth(t, "func-clone-vs-two-foreign-priors", multiErr, funcCloneHash, secondForeign.PriorHash)
+
+	movedOut, moved, moveErr := RekeyFingerprints(`    fingerprint: "111100002222"`, []DuplicateGroup{foreignGroup}, oneField, funcCloneHash)
+	if moveErr != nil || len(moved) != 1 || movedOut != `    fingerprint: "aaaaaaaa1111"` {
+		t.Fatalf("foreign-only prefix: got=%q moved=%+v err=%v", movedOut, moved, moveErr)
+	}
+	const funcOnly = `    fingerprint: "111100009999"`
+	keptOut, keptMoved, keptErr := RekeyFingerprints(funcOnly, []DuplicateGroup{foreignGroup}, oneField, funcCloneHash)
+	if keptErr != nil || len(keptMoved) != 0 || keptOut != funcOnly {
+		t.Errorf("function-clone-only prefix: got=%q moved=%+v err=%v, want unchanged", keptOut, keptMoved, keptErr)
+	}
+}
+
+// TestRekeyDuplicateGroupHashes_3D verifies positive multi-slice collection, negative empty-hash skipping, and nil/empty boundaries.
+func TestRekeyDuplicateGroupHashes_3D(t *testing.T) {
+	if got := DuplicateGroupHashes(); len(got) != 0 {
+		t.Fatalf("empty call = %v, want empty", got)
+	}
+	if got := DuplicateGroupHashes(nil, []DuplicateGroup{{Hash: ""}}); len(got) != 0 {
+		t.Fatalf("nil and blank hashes = %v, want empty", got)
+	}
+	got := DuplicateGroupHashes([]DuplicateGroup{{Hash: "aaaa"}, {}}, []DuplicateGroup{{Hash: "bbbb"}})
+	if strings.Join(got, ",") != "aaaa,bbbb" {
+		t.Errorf("DuplicateGroupHashes = %v, want [aaaa bbbb]", got)
 	}
 }

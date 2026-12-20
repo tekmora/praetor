@@ -363,3 +363,82 @@ func protectManifestFixture(t *testing.T, path string, mode os.FileMode) {
 		}
 	})
 }
+
+// TestRekeyManifestRepeatRunCollisionRefused refuses a short prefix whose replacement would collide with another
+// group's prior hash on repeat, while moving the lengthened prefix idempotently with 0 moves on the second run.
+func TestRekeyManifestRepeatRunCollisionRefused(t *testing.T) {
+	currentGroup := dedupe.DuplicateGroup{Hash: "aaaaaaaa1111" + strings.Repeat("0", 52), PriorHash: "11110000" + strings.Repeat("0", 56)}
+	legacyGroup := dedupe.DuplicateGroup{Hash: "bbbbbbbb2222" + strings.Repeat("0", 52), PriorHash: "aaaaaaaa9999" + strings.Repeat("0", 52)}
+	shortManifest := strings.Replace(rekeyManifestText, `"111100000000"`, `"11110000"`, 1)
+	dir, report := rekeyFixture(t, shortManifest)
+	report.ForeignDuplicates = []dedupe.DuplicateGroup{currentGroup, legacyGroup}
+	for _, write := range []bool{false, true} {
+		err := rekeyManifest(context.Background(), dir, report, write)
+		if err == nil || !strings.Contains(err.Error(), currentGroup.Hash) || !strings.Contains(err.Error(), legacyGroup.PriorHash) {
+			t.Fatalf("short collision (write=%v) err=%v, want refusal naming both hashes", write, err)
+		}
+	}
+	if got := readManifest(t, dir); got != shortManifest {
+		t.Fatalf("refused rekey modified manifest:\n%s", got)
+	}
+	longDir, longReport := rekeyFixture(t, rekeyManifestText)
+	longReport.ForeignDuplicates = []dedupe.DuplicateGroup{currentGroup, legacyGroup}
+	if err := rekeyManifest(context.Background(), longDir, longReport, true); err != nil {
+		t.Fatalf("lengthened first run: %v", err)
+	}
+	out, repeatErr := captureStdout(t, func() error { return rekeyManifest(context.Background(), longDir, longReport, true) })
+	if repeatErr != nil {
+		t.Fatalf("lengthened repeat run failed: %v", repeatErr)
+	}
+	mustContain(t, out, "0 fingerprints to move")
+}
+
+// TestRekeyManifestProtectsFunctionCloneFingerprints refuses a manifest entry colliding across a function-clone hash
+// and a foreign prior hash, and preserves unambiguous function-clone entries while rekeying foreign prior entries.
+func TestRekeyManifestProtectsFunctionCloneFingerprints(t *testing.T) {
+	foreignGroup := dedupe.DuplicateGroup{Hash: "aaaaaaaa1111" + strings.Repeat("0", 52), PriorHash: "111100002222" + strings.Repeat("0", 52)}
+	funcGroup := dedupe.DuplicateGroup{Hash: "111100009999" + strings.Repeat("0", 52)}
+	colliding := strings.Replace(rekeyManifestText, `"111100000000"`, `"11110000"`, 1)
+	for _, inExcepted := range []bool{false, true} {
+		dir, report := rekeyFixture(t, colliding)
+		report.ForeignDuplicates = []dedupe.DuplicateGroup{foreignGroup}
+		if inExcepted {
+			report.Excepted = []dedupe.DuplicateGroup{funcGroup}
+		} else {
+			report.Duplicates = []dedupe.DuplicateGroup{funcGroup}
+		}
+		err := rekeyManifest(context.Background(), dir, report, true)
+		if err == nil || !strings.Contains(err.Error(), funcGroup.Hash) || !strings.Contains(err.Error(), foreignGroup.PriorHash) {
+			t.Fatalf("function-clone collision (excepted=%v) err=%v, want refusal naming both hashes", inExcepted, err)
+		}
+		if got := readManifest(t, dir); got != colliding {
+			t.Fatalf("refused function-clone collision modified manifest:\n%s", got)
+		}
+	}
+	assertDisjointFunctionAndForeignRekey(t, foreignGroup, funcGroup)
+}
+
+// assertDisjointFunctionAndForeignRekey verifies an unambiguous function-clone fingerprint stays untouched while a
+// foreign prior fingerprint moves and reports zero moves on repeat.
+func assertDisjointFunctionAndForeignRekey(t *testing.T, foreignGroup, funcGroup dedupe.DuplicateGroup) {
+	t.Helper()
+	foreignEntry := strings.Replace(rekeyManifestText, `"111100000000"`, `"111100002222"`, 1)
+	goEntry := strings.Replace(strings.Replace(rekeyManifestText[strings.Index(rekeyManifestText, "  - rule"):],
+		`"a.py"`, `"pkg/clone.go"`, 1), `"111100000000"`, `"111100009999"`, 1)
+	combined := foreignEntry + goEntry
+	dir, report := rekeyFixture(t, combined)
+	report.ForeignDuplicates = []dedupe.DuplicateGroup{foreignGroup}
+	report.Excepted = []dedupe.DuplicateGroup{funcGroup}
+	if err := rekeyManifest(context.Background(), dir, report, true); err != nil {
+		t.Fatalf("disjoint first run: %v", err)
+	}
+	got := readManifest(t, dir)
+	if !strings.Contains(got, `"111100009999"`) || !strings.Contains(got, `"aaaaaaaa1111"`) {
+		t.Fatalf("disjoint rewrite unexpected:\n%s", got)
+	}
+	out, repeatErr := captureStdout(t, func() error { return rekeyManifest(context.Background(), dir, report, true) })
+	if repeatErr != nil {
+		t.Fatalf("disjoint repeat run: %v", repeatErr)
+	}
+	mustContain(t, out, "0 fingerprints to move")
+}

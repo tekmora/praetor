@@ -145,7 +145,8 @@ func writeRekeyManifest(ctx context.Context, dir, path string, rewritten, source
 	return nil
 }
 
-// loadRekeyMoves reads dir/.standards.yaml, locates its HISS-19 fingerprint lines and rewrites prior foreign group hashes.
+// loadRekeyMoves reads dir/.standards.yaml, locates its HISS-19 fingerprint lines and rewrites prior foreign group
+// hashes while refusing collisions against function-clone group hashes.
 func loadRekeyMoves(ctx context.Context, dir string, report *dedupe.DedupeReport) ([]byte, string, []dedupe.Rekey, error) {
 	if report.ForeignSkipped != "" {
 		return nil, "", nil, fmt.Errorf("dedupe rekey: foreign scan skipped (%s); install the pinned jscpd first", report.ForeignSkipped)
@@ -159,7 +160,8 @@ func loadRekeyMoves(ctx context.Context, dir string, report *dedupe.DedupeReport
 		return nil, "", nil, fmt.Errorf("dedupe rekey: %w", err)
 	}
 	groups := append(append([]dedupe.DuplicateGroup{}, report.ForeignDuplicates...), report.ForeignExcepted...)
-	rewritten, moved, err := dedupe.RekeyFingerprints(string(data), groups, fields)
+	functionCloneHashes := dedupe.DuplicateGroupHashes(report.Duplicates, report.Excepted)
+	rewritten, moved, err := dedupe.RekeyFingerprints(string(data), groups, fields, functionCloneHashes...)
 	if err != nil {
 		return nil, "", nil, err
 	}
