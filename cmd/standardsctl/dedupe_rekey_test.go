@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -161,22 +160,48 @@ func TestRunDedupeRekeyAcross(t *testing.T) {
 	}
 }
 
-// TestRekeyManifestAfterALineBreakInAReason moves the fingerprint of an entry whose quoted reason holds a character
-// the YAML parser counts as a line break (U+2028, U+2029, U+0085), the field lines read from the real parser.
+// TestRekeyManifestCRLF moves a Windows CRLF manifest exactly, preserving CRLF line endings, and moves nothing on repeat.
+func TestRekeyManifestCRLF(t *testing.T) {
+	base := strings.Replace(rekeyManifestText, "    fingerprint: \"111100000000\"\n    category: \"D\"\n",
+		"    category: \"D\"\n    fingerprint: \"111100000000\"\n", 1)
+	assertRekeyManifestExactAndIdempotent(t, strings.ReplaceAll(base, "\n", "\r\n"))
+}
+
+// TestRekeyManifestAfterALineBreakInAReason moves the fingerprint of an entry whose quoted reason holds any YAML
+// line break (CRLF, lone CR, NEL U+0085, LS U+2028, PS U+2029), checking exact rewrite and second-run idempotence.
 func TestRekeyManifestAfterALineBreakInAReason(t *testing.T) {
-	for _, odd := range []string{"\u2028", "\u2029", "\u0085"} {
-		t.Run(fmt.Sprintf("%U", []rune(odd)[0]), func(t *testing.T) {
+	breaks := []struct{ name, sep string }{
+		{"CRLF", "\r\n"}, {"CR", "\r"}, {"NEL", "\u0085"}, {"LS", "\u2028"}, {"PS", "\u2029"},
+	}
+	for i := 0; i < len(breaks); i++ {
+		tc := breaks[i]
+		t.Run(tc.name, func(t *testing.T) {
 			manifest := strings.Replace(rekeyManifestText, `"category D: planted parallel test cases"`,
-				"\"category D: planted parallel"+odd+"test cases\"", 1)
+				"\"category D: planted parallel"+tc.sep+"test cases\"", 1)
 			manifest = strings.Replace(manifest, "    fingerprint: \"111100000000\"\n", "", 1) + "    fingerprint: \"111100000000\"\n"
-			dir, report := rekeyFixture(t, manifest)
-			if err := rekeyManifest(context.Background(), dir, report, true); err != nil {
-				t.Fatal(err)
-			}
-			if got := readManifest(t, dir); !strings.Contains(got, `"aaaaaaaaaaaa"`) {
-				t.Errorf("fingerprint after a reason holding %U not moved:\n%s", []rune(odd)[0], got)
-			}
+			assertRekeyManifestExactAndIdempotent(t, manifest)
 		})
+	}
+}
+
+// assertRekeyManifestExactAndIdempotent verifies write mode rewrites only the target fingerprint and is idempotent on repeat.
+func assertRekeyManifestExactAndIdempotent(t *testing.T, manifest string) {
+	t.Helper()
+	want := strings.Replace(manifest, `"111100000000"`, `"aaaaaaaaaaaa"`, 1)
+	dir, report := rekeyFixture(t, manifest)
+	if err := rekeyManifest(context.Background(), dir, report, true); err != nil {
+		t.Fatalf("first rekey: %v", err)
+	}
+	if got := readManifest(t, dir); got != want {
+		t.Fatalf("manifest after first rekey:\n%q\nwant:\n%q", got, want)
+	}
+	out, err := captureStdout(t, func() error { return rekeyManifest(context.Background(), dir, report, true) })
+	if err != nil {
+		t.Fatalf("repeat rekey: %v", err)
+	}
+	mustContain(t, out, "0 fingerprints to move")
+	if got := readManifest(t, dir); got != want {
+		t.Fatalf("manifest changed on repeat rekey:\n%q\nwant:\n%q", got, want)
 	}
 }
 
@@ -207,8 +232,8 @@ func TestRekeyManifestTaggedOwnLineBlockScalar(t *testing.T) {
 	}
 }
 
-// symlinkRekeyFixture sets up a repository whose .standards.yaml is a relative symlink to config/standards.yaml.
-func symlinkRekeyFixture(t *testing.T) (dir, canonicalRel, manifestLink string) {
+// symlinkRekeyFixture sets up a repository whose .standards.yaml links to config/standards.yaml relatively or absolutely.
+func symlinkRekeyFixture(t *testing.T, absolute bool) (dir, canonicalRel, linkTarget, manifestLink string) {
 	t.Helper()
 	dir = t.TempDir()
 	canonicalRel = filepath.Join("config", "standards.yaml")
@@ -218,16 +243,27 @@ func symlinkRekeyFixture(t *testing.T) (dir, canonicalRel, manifestLink string) 
 	if err := util.WriteFileConfined(dir, canonicalRel, []byte(rekeyManifestText), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	linkTarget = canonicalRel
+	if absolute {
+		linkTarget = filepath.Join(dir, canonicalRel)
+	}
 	manifestLink = filepath.Join(dir, ".standards.yaml")
-	symlinkOrSkip(t, canonicalRel, manifestLink)
+	symlinkOrSkip(t, linkTarget, manifestLink)
 	stubRekeyScan(t, &dedupe.DedupeReport{ForeignDuplicates: []dedupe.DuplicateGroup{rekeyGroup()}})
-	return dir, canonicalRel, manifestLink
+	return dir, canonicalRel, linkTarget, manifestLink
 }
 
-// TestRekeyManifestSymlinkPreviewAndWriteRefusal validates preview wording on an in-repository symlinked manifest
-// while keeping no-follow write refusal on --write.
+// TestRekeyManifestSymlinkPreviewAndWriteRefusal validates preview wording and ErrSymlinkDestination write refusal
+// on both relative and absolute in-repository symlinked manifests.
 func TestRekeyManifestSymlinkPreviewAndWriteRefusal(t *testing.T) {
-	dir, canonicalRel, manifestLink := symlinkRekeyFixture(t)
+	t.Run("relative", func(t *testing.T) { assertInRepoSymlinkRekey(t, false) })
+	t.Run("absolute", func(t *testing.T) { assertInRepoSymlinkRekey(t, true) })
+}
+
+// assertInRepoSymlinkRekey checks preview output, ErrSymlinkDestination on --write, and untouched target and link.
+func assertInRepoSymlinkRekey(t *testing.T, absolute bool) {
+	t.Helper()
+	dir, canonicalRel, linkTarget, manifestLink := symlinkRekeyFixture(t, absolute)
 	out, err := captureStdout(t, func() error { return runDedupe([]string{"rekey", dir}) })
 	if err != nil {
 		t.Fatalf("preview on in-repo symlink failed: %v", err)
@@ -236,34 +272,42 @@ func TestRekeyManifestSymlinkPreviewAndWriteRefusal(t *testing.T) {
 	if strings.Contains(out, "rerun with --write") {
 		t.Errorf("preview output on symlink promised --write: %q", out)
 	}
-	if err := runDedupe([]string{"rekey", "--write", dir}); !errors.Is(err, util.ErrSymlinkDestination) {
-		t.Errorf("--write on symlink error = %v, want ErrSymlinkDestination", err)
+	writeErr := runDedupe([]string{"rekey", "--write", dir})
+	if !errors.Is(writeErr, util.ErrSymlinkDestination) || errors.Is(writeErr, util.ErrPathEscapesRoot) ||
+		strings.Contains(writeErr.Error(), "escapes from parent") {
+		t.Errorf("--write on symlink error = %v, want ErrSymlinkDestination without path-escapes error", writeErr)
 	}
 	if got, err := util.ReadConfinedLimited(dir, canonicalRel, 4096); err != nil || string(got) != rekeyManifestText {
 		t.Errorf("canonical target modified: %q err=%v", got, err)
 	}
-	if target, err := os.Readlink(manifestLink); err != nil || target != canonicalRel {
+	if target, err := os.Readlink(manifestLink); err != nil || target != linkTarget {
 		t.Errorf("symlink changed: %q err=%v", target, err)
 	}
 }
 
-// TestRekeyManifestEscapingSymlinkRefused refuses a .standards.yaml symlink leaving the repository root.
+// TestRekeyManifestEscapingSymlinkRefused refuses relative and absolute .standards.yaml symlinks leaving the repository root.
 func TestRekeyManifestEscapingSymlinkRefused(t *testing.T) {
-	outside := t.TempDir()
-	outsideFile := filepath.Join(outside, "standards.yaml")
+	outsideFile := filepath.Join(t.TempDir(), "standards.yaml")
 	if err := os.WriteFile(outsideFile, []byte(rekeyManifestText), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	dir := t.TempDir()
-	relOutside, err := filepath.Rel(dir, outsideFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	symlinkOrSkip(t, relOutside, filepath.Join(dir, ".standards.yaml"))
-	report := &dedupe.DedupeReport{ForeignDuplicates: []dedupe.DuplicateGroup{rekeyGroup()}}
-	for _, write := range []bool{false, true} {
-		if err := rekeyManifest(context.Background(), dir, report, write); !errors.Is(err, util.ErrPathEscapesRoot) {
-			t.Errorf("escaping symlink (write=%v) = %v, want ErrPathEscapesRoot", write, err)
+	for _, absolute := range []bool{false, true} {
+		dir := t.TempDir()
+		target := outsideFile
+		if !absolute {
+			relOutside, err := filepath.Rel(dir, outsideFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			target = relOutside
+		}
+		symlinkOrSkip(t, target, filepath.Join(dir, ".standards.yaml"))
+		report := &dedupe.DedupeReport{ForeignDuplicates: []dedupe.DuplicateGroup{rekeyGroup()}}
+		for _, write := range []bool{false, true} {
+			err := rekeyManifest(context.Background(), dir, report, write)
+			if !errors.Is(err, util.ErrPathEscapesRoot) || errors.Is(err, util.ErrSymlinkDestination) {
+				t.Errorf("escaping symlink (abs=%v write=%v) = %v, want ErrPathEscapesRoot", absolute, write, err)
+			}
 		}
 	}
 }

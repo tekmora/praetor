@@ -1,8 +1,11 @@
 package dedupe
 
 import (
+	"context"
 	"strings"
 	"testing"
+
+	"github.com/cordanaLLM/praetor/internal/config"
 )
 
 // positionRoots maps the fixture root the jscpd pair helpers name.
@@ -233,20 +236,44 @@ func TestRekeyFingerprintsOnlyTouchesFields(t *testing.T) {
 	}
 }
 
-// TestRekeyFingerprintsCountsLinesAsYAMLDoes names each field by the line the YAML parser gives it, so a U+2028, a
-// U+0085 or a lone carriage return in an earlier line moves no field off its line.
+// TestRekeyFingerprintsCountsLinesAsYAMLDoes resolves fields through config.DedupeFingerprintLines for CRLF, lone CR,
+// NEL, LS and PS breaks, checking exact output and idempotence on a second pass.
 func TestRekeyFingerprintsCountsLinesAsYAMLDoes(t *testing.T) {
 	groups := []DuplicateGroup{{Hash: strings.Repeat("a", 64), PriorHash: "1111" + strings.Repeat("0", 60)}}
-	for _, odd := range []string{"\u2028", "\u0085", "\r", "\u2029\u2028"} {
-		manifest := "    reason: \"x" + odd + "y\"\r\n    fingerprint: \"111100000000\""
-		field := 2 + yamlBreaks("    reason: \"x"+odd+"y\"\r")
-		got, moved, err := RekeyFingerprints(manifest, groups, map[int]bool{field: true})
-		if err != nil || len(moved) != 1 || !strings.HasSuffix(got, `"aaaaaaaaaaaa"`) {
-			t.Errorf("%q: rekeyed %q %+v %v, want the fingerprint on YAML line %d moved", odd, got, moved, err, field)
-		}
+	crlf := "version: 1\r\nexceptions:\r\n  - rule: \"HISS-19\"\r\n    path: \"a.py\"\r\n    reason: \"crlf\"\r\n    fingerprint: \"111100000000\"\r\n"
+	assertRekeyExactAndIdempotent(t, "CRLF-manifest", crlf, groups)
+	breaks := []struct{ name, sep string }{
+		{"CRLF", "\r\n"}, {"CR", "\r"}, {"NEL", "\u0085"}, {"LS", "\u2028"}, {"PS", "\u2029"}, {"PS+LS", "\u2029\u2028"},
+	}
+	for i := 0; i < len(breaks); i++ {
+		tc := breaks[i]
+		manifest := "exceptions:\n  - rule: \"HISS-19\"\n    reason: \"x" + tc.sep + "y\"\r\n    fingerprint: \"111100000000\"\n"
+		assertRekeyExactAndIdempotent(t, tc.name, manifest, groups)
 	}
 	if yamlBreaks("plain\r") != 0 || yamlBreaks("a\rb") != 1 {
 		t.Error("a CR before the LF is part of the CRLF break; a lone CR is one break")
+	}
+}
+
+// assertRekeyExactAndIdempotent runs DedupeFingerprintLines and RekeyFingerprints twice, pinning exact rewrite and no-op repeat.
+func assertRekeyExactAndIdempotent(t *testing.T, label, manifest string, groups []DuplicateGroup) {
+	t.Helper()
+	fields, err := config.DedupeFingerprintLines(context.Background(), []byte(manifest))
+	if err != nil {
+		t.Fatalf("%s fields: %v", label, err)
+	}
+	want := strings.Replace(manifest, `"111100000000"`, `"aaaaaaaaaaaa"`, 1)
+	got, moved, err := RekeyFingerprints(manifest, groups, fields)
+	if err != nil || len(moved) != 1 || got != want {
+		t.Fatalf("%s first pass = %q, %+v, %v; want %q", label, got, moved, err, want)
+	}
+	repeatFields, err := config.DedupeFingerprintLines(context.Background(), []byte(got))
+	if err != nil {
+		t.Fatalf("%s repeat fields: %v", label, err)
+	}
+	again, secondMoved, err := RekeyFingerprints(got, groups, repeatFields)
+	if err != nil || len(secondMoved) != 0 || again != want {
+		t.Fatalf("%s second pass = %q, %+v, %v; want no-op", label, again, secondMoved, err)
 	}
 }
 

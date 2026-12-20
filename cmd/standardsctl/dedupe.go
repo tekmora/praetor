@@ -122,10 +122,23 @@ func rekeyManifest(ctx context.Context, dir string, report *dedupe.DedupeReport,
 	if !write {
 		return printRekeyPreviewVerdict(dir, len(moved))
 	}
-	if err := writeExceptionMigration(ctx, path, []byte(rewritten), data); err != nil {
+	return writeRekeyManifest(ctx, dir, path, []byte(rewritten), data, len(moved))
+}
+
+// writeRekeyManifest refuses a symlinked .standards.yaml with ErrSymlinkDestination (including an absolute
+// in-repository link before StatConfined rejects it as escaping), then writes through writeExceptionMigration.
+func writeRekeyManifest(ctx context.Context, dir, path string, rewritten, source []byte, count int) error {
+	linked, err := isManifestSymlink(dir)
+	if err != nil {
+		return err
+	}
+	if linked {
+		return fmt.Errorf("dedupe rekey: %w: %q is a symbolic link", util.ErrSymlinkDestination, path)
+	}
+	if err := writeExceptionMigration(ctx, path, rewritten, source); err != nil {
 		return fmt.Errorf("dedupe rekey: %w", err)
 	}
-	fmt.Printf("%d fingerprint(s) moved in %s\n", len(moved), path)
+	fmt.Printf("%d fingerprint(s) moved in %s\n", count, path)
 	return nil
 }
 
@@ -153,6 +166,21 @@ func loadRekeyMoves(ctx context.Context, dir string, report *dedupe.DedupeReport
 // printRekeyPreviewVerdict reports the validated dry-run summary, distinguishing a symlinked .standards.yaml
 // destination that --write refuses under no-follow write protection.
 func printRekeyPreviewVerdict(dir string, count int) error {
+	linked, err := isManifestSymlink(dir)
+	if err != nil {
+		return err
+	}
+	if linked {
+		fmt.Printf("%d fingerprint(s) to move; plan is valid, but %s is a symbolic link and not writable with --write (apply the listed moves directly to its canonical target file)\n",
+			count, config.ManifestFileName)
+		return nil
+	}
+	fmt.Printf("%d fingerprint(s) to move; rerun with --write\n", count)
+	return nil
+}
+
+// isManifestSymlink reports whether dir/.standards.yaml is a symbolic link under confined no-follow lstat.
+func isManifestSymlink(dir string) (bool, error) {
 	var linked bool
 	err := util.InConfinedDirectory(dir, ".", func(pinned *os.Root) error {
 		info, statErr := pinned.Lstat(config.ManifestFileName)
@@ -163,15 +191,9 @@ func printRekeyPreviewVerdict(dir string, count int) error {
 		return nil
 	})
 	if err != nil {
-		return fmt.Errorf("dedupe rekey: inspect %s: %w", config.ManifestFileName, err)
+		return false, fmt.Errorf("dedupe rekey: inspect %s: %w", config.ManifestFileName, err)
 	}
-	if linked {
-		fmt.Printf("%d fingerprint(s) to move; plan is valid, but %s is a symbolic link and not writable with --write (apply the listed moves directly to its canonical target file)\n",
-			count, config.ManifestFileName)
-		return nil
-	}
-	fmt.Printf("%d fingerprint(s) to move; rerun with --write\n", count)
-	return nil
+	return linked, nil
 }
 
 // dedupeScanSynopsis is the argument form of `dedupe scan`, shared by the dedupe usage and
