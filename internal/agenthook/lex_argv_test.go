@@ -185,8 +185,16 @@ func sharedLexParityCases() []string {
 		"if true; then sudo id; elif false; then echo no; else git status; fi",
 		`for f in a b; do git checkout --theirs "$f"; done`,
 		"export GIT_DIR=.git && declare -x A=1",
+		`echo "a\nb\tc\'d\"e\\f\$g" '' ""`,
+		`echo a\ b\;c\#d \'\"\\`,
+		"echo foo#bar # trailing comment\necho '#kept' \"#kept\" \\#kept",
+		"echo a \\\n#comment after continuation\necho ok",
 		"git status 'unfinished",
+		`git status "unfinished`,
 		"git merge -s ours 'unfinished",
+		`git merge -s ours "unfinished`,
+		"sudo'unfinished",
+		`sudo"unfinished`,
 	}
 }
 
@@ -195,7 +203,7 @@ type pyLexResponse struct {
 	Complete bool       `json:"complete"`
 }
 
-// TestShellLexWordParity verifies Go mvdan.cc/sh/v3/syntax and Python POSIX shlex emit identical word lists.
+// TestShellLexWordParity verifies Go mvdan.cc/sh/v3/syntax and the pure-Python POSIX word splitter emit identical word lists.
 func TestShellLexWordParity(t *testing.T) {
 	interpreter := testsupport.PythonInterpreter(t)
 	cases := sharedLexParityCases()
@@ -218,7 +226,7 @@ func TestShellLexWordParity(t *testing.T) {
 	}
 }
 
-// TestShellLexWordParity_Negative_DriftedPythonLexer proves the parity harness fails when shlex punctuation drifts.
+// TestShellLexWordParity_Negative_DriftedPythonLexer proves the parity harness fails when Python lexer punctuation drifts.
 func TestShellLexWordParity_Negative_DriftedPythonLexer(t *testing.T) {
 	interpreter := testsupport.PythonInterpreter(t)
 	raw, err := os.ReadFile(pythonGuard)

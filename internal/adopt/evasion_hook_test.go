@@ -625,9 +625,7 @@ func TestEmittedEvasionGuardSegments(t *testing.T) {
 		privilege := rules[len(rules)-2].Source
 		last := regexp.MustCompile(`(?m)^    CONFLICT_SIDE_PATTERN,\n    r".*",$`)
 		guard = last.ReplaceAllLiteralString(guard, "    CONFLICT_SIDE_PATTERN,\n    r\""+privilege+"\",")
-		if !strings.Contains(guard, "import shlex\n") {
-			guard = strings.Replace(guard, "import re\n", "import re\nimport shlex\n", 1)
-		}
+		guard = strings.Replace(guard, "import shlex\n", "", 1)
 		marker := "# Every match of these command rules"
 		guard = removeGuardSegments(t, guard, marker)
 		guard = strings.Replace(guard, marker, evasionCommandSegments+marker, 1)
@@ -1476,36 +1474,41 @@ if tuple(guard["RULE_PREFILTERS"].get(conflict, ())) != ("git",):
 func TestEmittedAndEngineGuardPrivilegeSearchPrefilterContract(t *testing.T) {
 	python, emitted := emittedInterceptor(t)
 	engine := filepath.Join("..", "..", filepath.FromSlash(evasionHookFile))
-	const program = `import importlib.util, sys
-from unittest import mock
+	// Plain attribute swaps, no unittest: the gate's minimal Python lacks unittest and shlex.
+	const program = `import runpy, sys
 
-def load_mod(path):
-    spec = importlib.util.spec_from_file_location("tested_guard", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+guard = runpy.run_path(sys.argv[1])
+re_mod = guard["re"]
+orig_search = re_mod.search
+pattern = guard["PRIVILEGE_PATTERN"]
 
-guard = load_mod(sys.argv[1])
-pattern = guard.PRIVILEGE_PATTERN
-with mock.patch.object(guard.re, "search", side_effect=AssertionError("regex ran")):
-    assert not guard.search(pattern, "x" * guard.MAX_SCAN_CHARS)
-for name in ("sudo", "doas", "pkexec", "run0", "su"):
-    with mock.patch.object(guard.re, "search", return_value=True) as mocked:
-        assert guard.search(pattern, "echo " + name), name
-        mocked.assert_called_once_with(pattern, "echo " + name)
-with mock.patch.object(guard.re, "search", return_value=True) as mocked:
-    assert guard.search("custom", "x")
-    mocked.assert_called_once_with("custom", "x")
+def forbid_search(*_args):
+    raise AssertionError("regex ran")
 
-planted = load_mod(sys.argv[1])
-planted.RULE_PREFILTERS.clear()
-caught = False
 try:
-    with mock.patch.object(planted.re, "search", side_effect=AssertionError("regex ran")):
-        planted.search(planted.PRIVILEGE_PATTERN, "x" * 64)
-except AssertionError as err:
-    caught = str(err) == "regex ran"
-assert caught, "planted cleared prefilter did not invoke regex"
+    re_mod.search = forbid_search
+    assert not guard["search"](pattern, "x" * guard["MAX_SCAN_CHARS"])
+    for name in ("sudo", "doas", "pkexec", "run0", "su"):
+        calls = []
+        re_mod.search = lambda p, t, c=calls: (c.append((p, t)) or True)
+        assert guard["search"](pattern, "echo " + name), name
+        assert calls == [(pattern, "echo " + name)], calls
+    calls = []
+    re_mod.search = lambda p, t, c=calls: (c.append((p, t)) or True)
+    assert guard["search"]("custom", "x")
+    assert calls == [("custom", "x")], calls
+
+    planted = runpy.run_path(sys.argv[1])
+    planted["RULE_PREFILTERS"].clear()
+    re_mod.search = forbid_search
+    caught = False
+    try:
+        planted["search"](planted["PRIVILEGE_PATTERN"], "x" * 64)
+    except AssertionError as err:
+        caught = str(err) == "regex ran"
+    assert caught, "planted cleared prefilter did not invoke regex"
+finally:
+    re_mod.search = orig_search
 `
 	for name, script := range map[string]string{"engine": engine, "emitted": emitted} {
 		t.Run(name, func(t *testing.T) {

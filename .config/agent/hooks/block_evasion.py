@@ -7,7 +7,6 @@ Enforces HISS by intercepting attempts to bypass Git hooks, linters, or verifica
 import sys
 import os
 import re
-import shlex
 import json
 from pathlib import Path
 import shutil
@@ -726,6 +725,7 @@ REDIR_OPERATORS = {"&>>", "<<<", "&>", ">>", ">&", "<&", "<>", ">|", "<", ">"}
 COMPOUND_DROP_WORDS = {"fi", "done", "}", "esac", "for", "select", "case"}
 SHELL_SPECIAL_RE = re.compile(r'[\\\'"$#<>\n\x60]')
 DBL_SPECIAL_RE = re.compile(r'[\\"$\x60]')
+DBL_WORD_RE = re.compile(r'[\\"]')
 HERE_OPEN_RE = re.compile(r'^<<(-?)[ \t]*("[^"]*"|\'[^\']*\'|\\?[-A-Za-z0-9_.]+)')
 
 
@@ -1499,8 +1499,8 @@ def decode_octal_escape(rest):
     return (bytes([value]).decode("latin-1") if value >= 0x80 else chr(value)), digits
 
 
-def quote_shlex_literal(value):
-    """Wrap value in POSIX single quotes so shlex treats every byte literally."""
+def quote_single_literal(value):
+    """Wrap value in POSIX single quotes so the word splitter reads every byte literally."""
     return "'" + value.replace("'", "'\"'\"'") + "'"
 
 
@@ -1583,7 +1583,7 @@ def append_backtick_escape(text, pos, in_dbl, out):
 
 
 class ShellPreScanner:
-    """Normalize comments, continuations, $'...', heredocs and substitutions for shlex."""
+    """Normalize comments, continuations, $'...', heredocs and substitutions for word splitting."""
 
     def __init__(self, text):
         """Initialize pre-scanner buffers and substitution/heredoc queues."""
@@ -1751,7 +1751,7 @@ class ShellPreScanner:
             inner, end, ok = scan_balanced_parens(self.text, self.pos + 2)
             self.complete = self.complete and ok
             clean = inner.replace("\\\r\n", "").replace("\\\n", "")
-            self.out.append(quote_shlex_literal("$(" + clean + (")" if ok else "")))
+            self.out.append(quote_single_literal("$(" + clean + (")" if ok else "")))
             self.pos = end
         elif self.text.startswith("$(", self.pos):
             self.step_paren_subst(False)
@@ -1760,7 +1760,7 @@ class ShellPreScanner:
             self.pos += 1
 
     def step_ansi_quote(self):
-        """Scan and decode a Bash $'...' literal into a shlex single-quoted token."""
+        """Scan and decode a Bash $'...' literal into a single-quoted literal token."""
         idx = self.pos + 2
         for _ in range(len(self.text) - idx + 1):
             if idx >= len(self.text):
@@ -1771,7 +1771,7 @@ class ShellPreScanner:
             if self.text[idx] == "'":
                 start = self.pos + 2
                 decoded = decode_ansi_c(self.text[start:idx])
-                self.out.append(quote_shlex_literal(decoded))
+                self.out.append(quote_single_literal(decoded))
                 self.pos = idx + 1
                 return
             idx += 1
@@ -1868,10 +1868,12 @@ class ShellPreScanner:
 
 
 def split_operator_cluster(cluster):
-    """Split a contiguous shlex punctuation run into greedy shell operators."""
+    """Split a contiguous unquoted punctuation run into greedy shell operators."""
     ops = []
     pos = 0
-    while pos < len(cluster):
+    for _ in range(len(cluster)):
+        if pos >= len(cluster):
+            break
         matched = cluster[pos]
         for cand in SHELL_OPERATORS:
             if cluster.startswith(cand, pos):
@@ -1901,11 +1903,155 @@ def normalize_shell_statement(words):
     return trimmed
 
 
-class ShlexStatementBuilder:
-    """Convert shlex POSIX tokens with punctuation_chars into simple-command word lists."""
+def step_posix_backslash(text, pos, in_dbl):
+    """Decode one POSIX backslash at pos into (piece, next_pos, ok, emitted)."""
+    if text.startswith("\\\n", pos):
+        return "", pos + 2, True, False
+    if text.startswith("\\\r\n", pos):
+        return "", pos + 3, True, False
+    nxt_pos = pos + 1
+    if nxt_pos >= len(text):
+        return "", len(text), False, False
+    nxt = text[nxt_pos]
+    if not in_dbl or nxt in '"\\$\x60':
+        return nxt, pos + 2, True, True
+    return "\\", nxt_pos, True, True
+
+
+class PosixWordSplitter:
+    """Bounded pure-Python POSIX shell word and punctuation tokenizer."""
+
+    def __init__(self, text, *, punctuation_chars):
+        """Initialize input bounds and compiled plain-character matcher."""
+        self.text = text
+        self.length = len(text)
+        self.pos = 0
+        self.punct = punctuation_chars
+        escaped_punct = re.escape(punctuation_chars)
+        self.plain_re = re.compile("[^ \\t\\r'\"\\\\" + escaped_punct + "]+")
+
+    def skip_ignorable(self):
+        """Advance past unquoted blanks, line continuations and #-comments."""
+        for _ in range(self.length - self.pos + 1):
+            if self.pos >= self.length:
+                return
+            ch = self.text[self.pos]
+            if ch in " \t\r" and ch not in self.punct:
+                self.pos += 1
+            elif self.text.startswith("\\\n", self.pos):
+                self.pos += 2
+            elif self.text.startswith("\\\r\n", self.pos):
+                self.pos += 3
+            elif ch == "#":
+                nl = self.text.find("\n", self.pos)
+                self.pos = (
+                    self.length if nl < 0 else (nl if "\n" in self.punct else nl + 1)
+                )
+            else:
+                return
+
+    def next_token(self):
+        """Return (token, is_op, is_fd, ok), with token=None at clean EOF."""
+        self.skip_ignorable()
+        if self.pos >= self.length:
+            return None, False, False, True
+        if self.text[self.pos] in self.punct:
+            return self.read_punctuation()
+        return self.read_word()
+
+    def read_punctuation(self):
+        """Consume a contiguous run of unquoted punctuation characters."""
+        start = self.pos
+        for _ in range(self.length - start):
+            if self.pos >= self.length or self.text[self.pos] not in self.punct:
+                break
+            self.pos += 1
+        stop = self.pos
+        return self.text[start:stop], True, False, True
+
+    def read_word(self):
+        """Consume one POSIX word across quotes and backslash escapes."""
+        buf = []
+        plain, has_tok = True, False
+        for _ in range(self.length - self.pos + 1):
+            if self.pos >= self.length:
+                break
+            ch = self.text[self.pos]
+            if ch in self.punct or ch in " \t\r":
+                break
+            ok, quoted, emitted = self.step_word_piece(ch, buf)
+            if not ok:
+                return ("".join(buf) if has_tok else None), False, False, False
+            plain = plain and not quoted
+            has_tok = has_tok or emitted
+        tok = "".join(buf)
+        adj = self.pos < self.length and self.text[self.pos] not in " \t\r"
+        return tok, False, (plain and tok.isdigit() and adj), True
+
+    def step_word_piece(self, ch, buf):
+        """Consume one plain, single-quoted, double-quoted or escaped piece."""
+        if ch == "'":
+            return self.step_single_quoted(buf), True, True
+        if ch == '"':
+            return self.step_double_quoted(buf), True, True
+        if ch == "\\":
+            piece, self.pos, ok, emitted = step_posix_backslash(
+                self.text, self.pos, False
+            )
+            if piece:
+                buf.append(piece)
+            return ok, emitted, emitted
+        hit = self.plain_re.match(self.text, self.pos)
+        if hit is not None:
+            buf.append(hit[0])
+            self.pos = hit.end()
+        else:
+            buf.append(ch)
+            self.pos += 1
+        return True, False, True
+
+    def step_single_quoted(self, buf):
+        """Consume literal bytes through closing single quote or fail closed."""
+        end = self.text.find("'", self.pos + 1)
+        if end < 0:
+            self.pos = self.length
+            return False
+        start = self.pos + 1
+        buf.append(self.text[start:end])
+        self.pos = end + 1
+        return True
+
+    def step_double_quoted(self, buf):
+        """Consume double-quoted text with POSIX backslash rules or fail closed."""
+        self.pos += 1
+        qbuf = []
+        for _ in range(self.length - self.pos + 1):
+            if self.pos >= self.length:
+                return False
+            hit = DBL_WORD_RE.search(self.text, self.pos)
+            if hit is None:
+                self.pos = self.length
+                return False
+            start, hit_pos = self.pos, hit.start()
+            if hit_pos > start:
+                qbuf.append(self.text[start:hit_pos])
+            if self.text[hit_pos] == '"':
+                self.pos = hit_pos + 1
+                buf.extend(qbuf)
+                return True
+            piece, self.pos, ok, _ = step_posix_backslash(self.text, hit_pos, True)
+            if not ok:
+                return False
+            if piece:
+                qbuf.append(piece)
+        return False
+
+
+class ShellStatementBuilder:
+    """Convert POSIX word and operator tokens into simple-command word lists."""
 
     def __init__(self, cleaned):
-        """Initialize shlex stream state and statement accumulator."""
+        """Initialize token stream state and statement accumulator."""
         self.cleaned = cleaned
         self.commands = []
         self.current = []
@@ -1914,30 +2060,24 @@ class ShlexStatementBuilder:
         self.after_lparen = False
 
     def build(self):
-        """Tokenize self.cleaned with shlex in POSIX mode and return (commands, ok)."""
-        lex = shlex.shlex(self.cleaned, posix=True, punctuation_chars="();<>|&\n")
-        lex.whitespace = " \t\r"
-        lex.whitespace_split = True
-        lex.commenters = ""
+        """Tokenize self.cleaned with PosixWordSplitter and return (commands, ok)."""
+        splitter = PosixWordSplitter(self.cleaned, punctuation_chars="();<>|&\n")
         ok = True
-        for _ in range(SHELL_LEX_LIMIT):
-            pb = lex.instream.tell() - len(lex._pushback_chars)
-            try:
-                tok = lex.get_token()
-            except ValueError:
+        bound = min(len(self.cleaned) + 1, SHELL_LEX_LIMIT)
+        for _ in range(bound):
+            tok, is_op, is_fd, tok_ok = splitter.next_token()
+            if tok is not None:
+                self.feed_token(tok, is_op, is_fd)
+            if not tok_ok:
                 ok = False
                 break
             if tok is None:
                 break
-            pa = lex.instream.tell() - len(lex._pushback_chars)
-            self.feed_token(tok, self.cleaned[pb:pa])
         self.flush()
         return self.commands, ok
 
-    def feed_token(self, tok, span):
-        """Route one shlex token as either unquoted punctuation or a shell word."""
-        raw = span.strip(" \t\r")
-        is_op = bool(tok) and raw == tok and all(ch in "();<>|&\n" for ch in tok)
+    def feed_token(self, tok, is_op, is_fd):
+        """Route one token as either unquoted punctuation or a shell word."""
         if is_op:
             for op in split_operator_cluster(tok):
                 self.handle_operator(op)
@@ -1949,8 +2089,7 @@ class ShlexStatementBuilder:
             return
         if len(self.current) < SHELL_WORD_LIMIT:
             self.current.append(tok)
-        adj = bool(span) and span[-1] not in " \t\r"
-        self.prev_fd = raw == tok and tok.isdigit() and adj
+        self.prev_fd = is_fd
 
     def handle_operator(self, op):
         """Apply redirection stripping or statement splitting for one shell operator."""
@@ -1997,15 +2136,17 @@ def is_shell_ident(word):
 
 
 def lex_shell_commands(command):
-    """Lex command and nested command substitutions into word lists via POSIX shlex."""
+    """Lex command and nested command substitutions into word lists via POSIX word splitting."""
     queue = [command]
     commands = []
     complete = True
     idx = 0
-    while idx < len(queue) and idx < SHELL_WORK_LIMIT:
+    for _ in range(SHELL_WORK_LIMIT):
+        if idx >= len(queue):
+            break
         scanner = ShellPreScanner(queue[idx])
         cleaned, substs, pre_ok = scanner.run()
-        cmds, lex_ok = ShlexStatementBuilder(cleaned).build()
+        cmds, lex_ok = ShellStatementBuilder(cleaned).build()
         complete = complete and pre_ok and lex_ok
         for cmd in cmds:
             if len(commands) < SHELL_LEX_LIMIT:
