@@ -92,6 +92,13 @@ GUARD_TIMING_BOUND = 8.0 if os.name == "nt" else 5.0
 # Make and Git localize their diagnostics; pin the message catalogue so
 # assertions on tool output hold on workstations with non-English locales.
 LOCALE_ENV = {"LC_ALL": "C", "LANGUAGE": "C"}
+
+
+def isolated_git_env():
+    """The process environment without inherited GIT_* variables and with global and system Git config off."""
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    return env
 # windows-latest's git defaults core.autocrlf=true (the same runner default #282 pinned
 # .gitattributes eol=lf against for the real tree's *.go and archetype yaml files). Every
 # fixture repo this file builds is its own throwaway git repository with no .gitattributes
@@ -2663,12 +2670,7 @@ class CommitExcludeTransport(unittest.TestCase):
 
     def test_signature_revision_payload_matches_argv(self):
         """Option-free stdin preserves three exclusions, including an ancestor tip."""
-        env = {
-            key: value
-            for key, value in os.environ.items()
-            if not key.upper().startswith("GIT_")
-        }
-        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        env = isolated_git_env()
         with tempfile.TemporaryDirectory() as directory:
 
             def fixture_git(args, data=None):
@@ -3131,8 +3133,7 @@ class SignaturePublished(unittest.TestCase):
         """Build an isolated real-Git SSH-signing fixture where topic merges target-remote main."""
         if shutil.which("ssh-keygen") is None:
             self.skipTest("ssh-keygen unavailable; real SSH signature fixture requires OpenSSH")
-        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
-        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        env = isolated_git_env()
         with tempfile.TemporaryDirectory(prefix="signature-target-main-") as temp:
             root = Path(temp)
             repo, origin = root / "repo", root / "origin.git"
@@ -3239,35 +3240,29 @@ class SignaturePublished(unittest.TestCase):
             self.assertIn(own_on_main[:12], str(ctx.exception))
             self.assertNotIn(main_squash[:12], str(ctx.exception))
 
+    def assert_target_refused(self, topic_base, merge_sha, main_squash, reason):
+        """The signature check refuses the unverifiable main commit and prints the unresolved reason."""
+        with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(HookError) as ctx:
+            hooks.check_signature_range(topic_base, merge_sha, remote="origin")
+        self.assertIn(main_squash[:12], str(ctx.exception))
+        self.assertIn(reason, out.getvalue())
+
     def test_signature_unresolvable_target_default_refuses_and_prints_reason(self):
         """Unresolvable target default ref keeps refusal of unverifiable commit and prints reason."""
         with self._target_main_ssh_fixture() as (_, origin, _, git_repo, topic_base, main_squash, merge_sha):
             # 1. Missing local tracking ref for remote's advertised default branch.
             git_repo("update-ref", "-d", "refs/remotes/origin/main")
-            with contextlib.redirect_stdout(io.StringIO()) as out, \
-                    self.assertRaises(HookError) as ctx:
-                hooks.check_signature_range(topic_base, merge_sha, remote="origin")
-            self.assertIn(main_squash[:12], str(ctx.exception))
-            self.assertIn("local tracking ref refs/remotes/origin/main missing", out.getvalue())
-
+            self.assert_target_refused(topic_base, merge_sha, main_squash,
+                                       "local tracking ref refs/remotes/origin/main missing")
             # 2. Remote HEAD symref unavailable and local refs/remotes/origin/HEAD unset.
             git_repo("update-ref", "refs/remotes/origin/main", main_squash)
             (origin / "HEAD").write_text(main_squash + "\n", encoding="utf-8")
             git_repo("update-ref", "--no-deref", "-d", "refs/remotes/origin/HEAD")
-            with contextlib.redirect_stdout(io.StringIO()) as out, \
-                    self.assertRaises(HookError) as ctx:
-                hooks.check_signature_range(topic_base, merge_sha, remote="origin")
-            self.assertIn(main_squash[:12], str(ctx.exception))
-            self.assertIn("remote HEAD symref unavailable", out.getvalue())
-
+            self.assert_target_refused(topic_base, merge_sha, main_squash, "remote HEAD symref unavailable")
             # 3. Local refs/remotes/origin/HEAD pointing to checkpoint/* is refused as baseline.
             git_repo("update-ref", "refs/remotes/origin/checkpoint/wip", main_squash)
             git_repo("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/checkpoint/wip")
-            with contextlib.redirect_stdout(io.StringIO()) as out, \
-                    self.assertRaises(HookError) as ctx:
-                hooks.check_signature_range(topic_base, merge_sha, remote="origin")
-            self.assertIn(main_squash[:12], str(ctx.exception))
-            self.assertIn("names checkpoint ref", out.getvalue())
+            self.assert_target_refused(topic_base, merge_sha, main_squash, "names checkpoint ref")
 
     def test_target_default_refuses_local_symref_outside_remote(self):
         """A local HEAD symref naming a ref outside the remote's namespace adds nothing and says why."""
@@ -3336,6 +3331,44 @@ class SignaturePublished(unittest.TestCase):
                          "https://example.invalid/x.git")
         self.assertEqual(hooks.redacted_remote("https://T0KEN@example.invalid/x.git"), "https://example.invalid/x.git")
         self.assertEqual(hooks.redacted_remote("git@example.invalid:o/r.git"), "git@example.invalid:o/r.git")
+
+    def test_message_target_keeps_target_when_email_unset(self):
+        """With user.email unset own commits cannot be told apart, so the message check excludes nothing of the target."""
+        with mock.patch("hooks.git", return_value=b""):
+            self.assertIsNone(hooks.own_target_commits("refs/remotes/origin/main", "base", "head"))
+        with mock.patch("hooks.own_target_commits", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertIsNone(hooks.message_target_ref("refs/remotes/origin/main", "base", "head"))
+        self.assertIn("target default branch unresolved for origin: user.email unset", out.getvalue())
+        with mock.patch("hooks.own_target_commits", return_value=0):
+            self.assertEqual(hooks.message_target_ref("refs/remotes/origin/main", "base", "head"),
+                             "refs/remotes/origin/main")
+
+    def test_target_filter_judges_every_snapshot(self):
+        """The message filter runs on each ref snapshot; only the remote lookup is cached."""
+        seen = []
+
+        def snapshot(_remotes, target=None):
+            return [target()]
+
+        with mock.patch("hooks.target_default_ref", return_value="refs/remotes/origin/main") as lookup, \
+                mock.patch("hooks.other_remote_refs", side_effect=snapshot):
+            hooks.with_stable_remote_refs([], lambda refs: refs, remote="origin",
+                                          target_filter=lambda ref: seen.append(ref) or ref)
+        self.assertEqual(lookup.call_count, 1)
+        self.assertEqual(seen, ["refs/remotes/origin/main"] * 2)
+
+    def test_target_default_push_url_rules(self):
+        """A push URL equal to the fetch URL keeps the target; a second fetch URL, which a push also reaches, drops it."""
+        with self._target_main_ssh_fixture() as (_, origin, _, git_repo, _, _, _):
+            git_repo("config", "remote.origin.pushurl", str(origin))
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(hooks.target_default_ref("origin"), "refs/remotes/origin/main")
+            git_repo("config", "--unset", "remote.origin.pushurl")
+            git_repo("config", "--add", "remote.origin.url", "https://example.invalid/mirror.git")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertIsNone(hooks.target_default_ref("origin"))
+            self.assertIn("remote.origin.pushurl differs from its fetch URL", out.getvalue())
 
     def test_published_target_default_bound_and_unconfigured_remote_fail_closed(self):
         """Combined target and other-remote refs obey MAX_COMMIT_MESSAGE_COMMITS; unknown remote logs note."""

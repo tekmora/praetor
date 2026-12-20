@@ -490,6 +490,15 @@ def target_tracking_ref(remote, name):
     return local
 
 
+def push_reaches_fetch_url(name):
+    """True when every URL a push to the remote reaches is the URL it fetches from (git remote get-url)."""
+    fetch = git("remote", "get-url", name, allowed=(0, 2, 128)).decode().strip()
+    pushes = git("remote", "get-url", "--push", "--all", name, allowed=(0, 2, 128)).decode().split()
+    if not fetch or not pushes or len(pushes) > 2 * MAX_REMOTES:
+        return False
+    return all(url == fetch for url in pushes)
+
+
 def target_default_ref(remote):
     """Return the push target's default-branch tracking ref whose commits count as published, or None.
 
@@ -504,9 +513,7 @@ def target_default_ref(remote):
     if name is None:
         target_unresolved(redacted_remote(remote), reason)
         return None
-    push_urls = git("config", "--get-all", f"remote.{name}.pushurl", allowed=(0, 1)).decode().split()
-    fetch_url = git("config", "--get", f"remote.{name}.url", allowed=(0, 1)).decode().strip()
-    if any(url != fetch_url for url in push_urls[:MAX_REMOTES]):
+    if not push_reaches_fetch_url(name):
         target_unresolved(name, f"remote.{name}.pushurl differs from its fetch URL")
         return None
     ref = target_tracking_ref(remote, name)
@@ -563,13 +570,15 @@ class CommitExcludeCleanupError(HookError):
     """A local source removal failure that a changed ref snapshot cannot resolve."""
 
 
-def with_stable_remote_refs(remotes, action, remote=None, target_fn=None):
+def with_stable_remote_refs(remotes, action, remote=None, target_filter=None):
     """Retry ref-dependent work after a concurrent fetch; preserve only stable results.
 
-    The push target's default branch is resolved once per check (one ls-remote), on first use; target_fn, when given,
-    resolves it instead."""
-    resolve = target_fn if target_fn is not None else (lambda: target_default_ref(remote))
-    target = functools.cache(resolve) if remote else None
+    The push target's default branch is resolved once per check (one ls-remote), on first use; target_filter, when
+    given, judges that ref again on every snapshot, so a fetch that moves it is seen."""
+    resolved = functools.cache(lambda: target_default_ref(remote))
+    target = None
+    if remote:
+        target = resolved if target_filter is None else (lambda: target_filter(resolved()))
     for _ in range(MAX_REF_SNAPSHOT_ATTEMPTS):
         refs = other_remote_refs(remotes, target=target)
         error = None
@@ -677,7 +686,7 @@ def check_commit_message_range(base, head, remote=None):
         run_commit_excludes(cmd, other_refs)
 
     with_stable_remote_refs(other_push_remotes(remote), check, remote=remote,
-                            target_fn=lambda: message_target_ref(remote, base, head))
+                            target_filter=lambda ref: message_target_ref(ref, base, head))
 
 
 def own_target_commits(ref, base, head):
@@ -692,26 +701,20 @@ def own_target_commits(ref, base, head):
     return in_range - off_target
 
 
-def message_target_ref(remote, base, head):
+def message_target_ref(ref, base, head):
     """The target default-branch ref for the message check, unless an own commit on it would leave the check with
     it: this clone's own commits stay judged, as the signature check keeps them (signature_log_lines)."""
-    ref = target_default_ref(remote)
     if ref is None:
         return None
+    name = ref.split("/")[2]
     own = own_target_commits(ref, base, head)
     if own is None:
-        target_unresolved(remote_label(remote), "user.email unset, own commits on the target cannot be told apart")
+        target_unresolved(name, "user.email unset, own commits on the target cannot be told apart")
         return None
     if own:
-        target_unresolved(remote_label(remote), f"{own} own commit(s) on {ref} in the pushed range stay judged")
+        target_unresolved(name, f"{own} own commit(s) on {ref} in the pushed range stay judged")
         return None
     return ref
-
-
-def remote_label(remote):
-    """The push target as named in diagnostics: its configured name, else the redacted URL."""
-    name, _ = configured_remote_name(remote)
-    return name or redacted_remote(remote)
 
 
 def check_whitespace_range(base, head):
