@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -123,6 +124,7 @@ func TestAdmissionPrivilegePrograms(t *testing.T) {
 		"su -c true": true, "su - root -c id": true, "su root --command id": true,
 		"env A=1 timeout 5 /usr/bin/sudo true": true, "builtin doas true": true,
 		"env -Ssudo id": true, "env -iSsudo id": true, "env --split-string=sudo id": true,
+		"timeout --sig KILL 5 sudo true": true, "nice env --sp=sudo id": true,
 		"echo x && sudo true": true, "echo $(pkexec true)": true,
 		"grep -n sudo file": false, `echo "sudo is refused"`: false,
 		"su": false, "su - root": false, "sudoers true": false,
@@ -130,6 +132,24 @@ func TestAdmissionPrivilegePrograms(t *testing.T) {
 		got := check.judge(command)
 		if (got.Outcome == Deny) != deny || (deny && !strings.Contains(got.Reason, evasionMessage+"; privilege escalation prohibited")) {
 			t.Errorf("%q: %+v, want deny %v", command, got, deny)
+		}
+	}
+}
+
+// TestPrivilegeLauncherPrefixes checks exact names, ambiguous prefixes and
+// the first unique abbreviation against the tables shared by both rules.
+func TestPrivilegeLauncherPrefixes(t *testing.T) {
+	for _, tc := range []struct {
+		wrapper, option string
+		takesValue      bool
+	}{
+		{"ionice", "--cla", false}, {"ionice", "--class", true}, {"ionice", "--classd", true},
+		{"ionice", "--p", false}, {"ionice", "--pg", true}, {"ionice", "--pi", true},
+		{"flock", "--co", false}, {"flock", "--con", true}, {"flock", "--s", false}, {"flock", "--st", true},
+		{"timeout", "--", false}, {"timeout", "--s", true}, {"timeout", "--signalx", false},
+	} {
+		if slices.Contains(admissionWrappers[tc.wrapper].values, tc.option) != tc.takesValue {
+			t.Errorf("%s %s: want separate value %v", tc.wrapper, tc.option, tc.takesValue)
 		}
 	}
 }

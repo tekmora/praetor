@@ -1090,11 +1090,12 @@ def search_command(pattern, text, segments, short_pattern):
     return False
 
 
-CONFLICT_STRATEGY_BUNDLES = {
-    "merge": "nevq",
-    "pull": "nvqaftpk46",
-    "rebase": "nvqfmi",
-    "cherry-pick": "",
+CONFLICT_STRATEGY_VALUES = {
+    "merge": "sXmFS",
+    "pull": "sXSjro",
+    "rebase": "sXxCS",
+    "cherry-pick": "mXS",
+    "revert": "mXS",
 }
 CONFLICT_LIMIT = 256
 CONFLICT_ATTR_BYTES = 65536
@@ -1393,7 +1394,11 @@ def evaluate_conflict_statement(tokens, current_dir):
     if not is_conflict_git_program(cmd):
         has_git = any(
             is_conflict_git_program(tok)
-            or re.match(r"^(?:-[0iv]*S|--split-string)", tok)
+            or re.match(r"^-[0iv]*S", tok)
+            or (
+                tok.startswith("--s")
+                and "--split-string".startswith(tok.partition("=")[0])
+            )
             for tok in rest[:CONFLICT_LIMIT]
         )
         return current_dir, has_git, False
@@ -1601,8 +1606,8 @@ def is_tainted_git_config(pair):
 
 def parse_conflict_subcommand(sub, args):
     """Classify a git subcommand and extract path operands on conflict flags."""
-    if sub in CONFLICT_STRATEGY_BUNDLES:
-        return parse_conflict_merge(args, CONFLICT_STRATEGY_BUNDLES[sub]), [], False
+    if sub in CONFLICT_STRATEGY_VALUES:
+        return parse_conflict_merge(args, CONFLICT_STRATEGY_VALUES[sub]), [], False
     if sub in ("checkout", "restore"):
         return parse_conflict_checkout_restore(sub, args)
     if sub == "checkout-index":
@@ -1610,34 +1615,30 @@ def parse_conflict_subcommand(sub, args):
     return False, [], True
 
 
-def parse_conflict_merge(args, bundle):
+def parse_conflict_merge(args, values):
     """Report whether the arguments select the ours merge strategy."""
-    idx = 0
-    for _ in range(CONFLICT_LIMIT):
-        if idx >= len(args):
-            break
-        tok = args[idx]
+    for idx, tok in enumerate(args[:CONFLICT_LIMIT]):
         if tok == "--":
             return False
-        if tok == "--strategy=ours" or is_short_strategy_flag(tok, bundle, "sours"):
+        if tok == "--strategy=ours" or is_short_strategy_flag(tok, values, "sours"):
             return True
-        if tok == "--strategy" or is_short_strategy_flag(tok, bundle, "s"):
-            if idx + 1 < len(args) and args[idx + 1] == "ours":
-                return True
-            idx += 2
-            continue
-        idx += 1
+        if (
+            idx + 1 < len(args)
+            and args[idx + 1] == "ours"
+            and (tok == "--strategy" or is_short_strategy_flag(tok, values, "s"))
+        ):
+            return True
     return False
 
 
-def is_short_strategy_flag(token, bundle, suffix):
-    """Report whether token is a single-dash merge flag bundle ending in suffix."""
+def is_short_strategy_flag(token, values, suffix):
+    """Scan up to the strategy suffix, stopping at the first value option."""
     if len(token) <= 1 or not token.startswith("-") or token.startswith("--"):
         return False
     if not token.endswith(suffix):
         return False
     end = len(token) - len(suffix)
-    return all(ch in bundle for ch in token[1:end])
+    return not any(ch in values for ch in token[1:end])
 
 
 def parse_conflict_checkout_restore(sub, args):
@@ -2184,7 +2185,7 @@ func warnPreservedCheckpoint(s *adoptSession, ready, written bool) {
 // TestPriorEvasionHookDigests_Boundary_CurrentRenderingRecorded fails until a changed rendering
 // is recorded here, so the next release still refreshes it (evasion_prior_test.go).
 var priorEvasionHookDigests = map[string]string{
-	"fb795e57b0457b8802faf6b1c402d8a83380f9e360ea3a78474705ee980026f0": "refuse whole-side conflict resolution on non-generated paths",
+	"efd684e3c5df8832aa0776b2c0d65b136bd810cca43ab0abc5d423555578a14e": "refuse whole-side conflict resolution on non-generated paths",
 	"6c6f93592ceb1781566f9862c45fc645c59bf8d232074797c1f27ffd3d67691c": "refuse commit/am argument lists with runtime splitting",
 	"07b82432098bf77cfbaa590d926183831786af235b577a2a8ca9f9d1e68056aa": "splitting Git option values retain uncertainty before the subcommand",
 	"48e31ba22b03e31c38f447d2f31bedb0cc7b38e65913a50d4530c9d183ac8c51": "quoted array expansions retain splitting inside data operands",

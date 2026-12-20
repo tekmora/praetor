@@ -1364,6 +1364,9 @@ func TestEmittedInterceptorEnforcesConflictSideAndGeneratedExemption(t *testing.
 		{"cherry-pick ours", "git cherry-pick --strategy=ours main", false},
 		{"chained pull bundle", "git checkout -3 gen.pb.go && git pull -fs ours", false},
 		{"chained rebase bundle", "git checkout -3 gen.pb.go && git rebase -msours main", false},
+		{"chained hidden flag", "git checkout -3 gen.pb.go && git rebase -kfs ours", false},
+		{"chained revert signoff", "git checkout -3 gen.pb.go && git revert -s --strategy=ours HEAD", false},
+		{"chained split prefix", "git checkout -3 gen.pb.go && nice env --sp 'git status'", false},
 		{"chained cherry-pick strategy", "git checkout -3 gen.pb.go && git cherry-pick --strategy ours HEAD", false},
 		{"chained split", "git checkout -3 gen.pb.go && nice env -Sgit checkout -3 f", false},
 		{"export override", "export GIT_DIR=.git; git checkout -3 gen.pb.go", false},
@@ -1417,6 +1420,8 @@ for rule, pattern in (("conflict", conflict), ("privilege", patterns[patterns.in
     matcher = re.compile(pattern)
     for name, prefix in (
         ("timeout", "timeout -s " * 30),
+        ("timeout prefix", "timeout --sig " * 30),
+        ("unset prefix", "env --un " * 30),
         ("flock", "flock -w flock -w " * 12),
         ("assignment", "X=/bin/env " * 30),
         ("option", "env --arg=/bin/env " * 30),

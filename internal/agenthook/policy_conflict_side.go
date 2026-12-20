@@ -40,10 +40,11 @@ const (
 	conflictGit = `git(?:\.exe)?`
 )
 
-// Only argument-free switches can precede -s. Cherry-pick uses -s for
-// sign-off, so only the policy's literal -s ours and -sours forms apply.
-var conflictStrategyBundles = map[string]string{
-	"merge": "nevq", "pull": "nvqaftpk46", "rebase": "nvqfmi", "cherry-pick": "",
+// Only a value option can consume the rest of a bundle. Unknown and hidden
+// switches must leave a later -s visible. Cherry-pick and revert use -s for
+// sign-off, but the policy still refuses a final -s ours or -sours.
+var conflictStrategyValues = map[string]string{
+	"merge": "sXmFS", "pull": "sXSjro", "rebase": "sXxCS", "cherry-pick": "mXS", "revert": "mXS",
 }
 
 // ConflictSideSource is the built-in command rule refusing whole-side conflict resolution.
@@ -59,13 +60,10 @@ func conflictStrategyPattern() string {
 	const ours = quote + `ours` + quote
 	const long = `--strategy(?:=|` + quote + shellBlank + `)` + ours
 	const before = `(?:` + shellBlank + conflictSubArg + `)*` + shellBlank + quote
-	branches := make([]string, 0, len(conflictStrategyBundles))
-	for _, sub := range slices.Sorted(maps.Keys(conflictStrategyBundles)) {
-		bundle := conflictStrategyBundles[sub]
-		if bundle != "" {
-			bundle = "[" + bundle + "]*"
-		}
-		short := `-` + bundle + `s(?:ours` + quote + `|` + quote + shellBlank + ours + `)`
+	branches := make([]string, 0, len(conflictStrategyValues))
+	for _, sub := range slices.Sorted(maps.Keys(conflictStrategyValues)) {
+		prefix := `-[^-` + privilegeOptionChar + conflictStrategyValues[sub] + `]*`
+		short := prefix + `s(?:ours` + quote + `|` + quote + shellBlank + ours + `)`
 		branches = append(branches, sub+before+`(?:`+long+`|`+short+`)`)
 	}
 	return strings.Join(branches, "|")
@@ -82,7 +80,7 @@ func conflictCommandPrefix() string {
 func conflictOptions(name string, values []string) string {
 	switch name {
 	case "env":
-		return shellOptions(append(envValueFlags(values), "-S", "--split-string"), "0iv")
+		return shellOptions(append(append(slices.Clone(values), "-S"), envSplitNames...), "0iv")
 	case "xargs":
 		values = append(slices.Clone(values), "--max-lines", "--replace")
 	}
@@ -660,8 +658,8 @@ func isTaintedGitConfigPair(kv string) bool {
 
 // parseConflictSubcommand classifies a git subcommand and extracts path operands when conflict-side flags appear.
 func parseConflictSubcommand(sub string, args []string) (bool, []string, bool) {
-	if bundle, ok := conflictStrategyBundles[sub]; ok {
-		return parseConflictMerge(args, bundle), nil, false
+	if values, ok := conflictStrategyValues[sub]; ok {
+		return parseConflictMerge(args, values), nil, false
 	}
 	switch sub {
 	case "checkout", "restore":
@@ -674,29 +672,26 @@ func parseConflictSubcommand(sub string, args []string) (bool, []string, bool) {
 }
 
 // parseConflictMerge reports whether the arguments select the ours merge strategy.
-func parseConflictMerge(args []string, bundle string) bool {
+func parseConflictMerge(args []string, values string) bool {
 	for i := 0; i < len(args) && i < maxConflictTokens; i++ {
 		tok := args[i]
 		if tok == "--" {
 			return false
 		}
-		if tok == "--strategy=ours" || isShortStrategyFlag(tok, bundle, "sours") {
+		if tok == "--strategy=ours" || isShortStrategyFlag(tok, values, "sours") {
 			return true
 		}
-		if tok == "--strategy" || isShortStrategyFlag(tok, bundle, "s") {
-			if i+1 < len(args) && args[i+1] == "ours" {
-				return true
-			}
-			i++
+		if i+1 < len(args) && args[i+1] == "ours" && (tok == "--strategy" || isShortStrategyFlag(tok, values, "s")) {
+			return true
 		}
 	}
 	return false
 }
 
-// isShortStrategyFlag checks the argument-free prefix before a strategy suffix.
-func isShortStrategyFlag(token, bundle, suffix string) bool {
+// isShortStrategyFlag scans up to the suffix, stopping at the first value option.
+func isShortStrategyFlag(token, values, suffix string) bool {
 	prefix, found := strings.CutSuffix(token, suffix)
-	return found && isShortFlagToken(token) && allCharsInSet(prefix[1:], bundle)
+	return found && isShortFlagToken(token) && !strings.ContainsAny(prefix[1:], values)
 }
 
 // isShortFlagToken reports whether token is a single-dash short option token.

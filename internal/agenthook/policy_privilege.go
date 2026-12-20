@@ -36,9 +36,13 @@ var privilegeNames = []string{"sudo", "doas", "pkexec", "run0", "su"}
 var privilegeInvocation = `(?:(?:` + strings.Join(privilegeNames[:4], `|`) + `)` + privilegeEnd +
 	`|su(?:` + shellBlank + privilegeWord + `)*` + shellBlank + `(?:-c[^ \t\n;&|()\x60]*|--command(?:=[^ \t\n;&|()\x60]*)?)` + privilegeEnd + `)`
 
-const envSplitFlag = `(?:-[0iv]*S|--split-string)`
+const envSplitShort = `-[0iv]*S`
 
-var envSplitOption = regexp.MustCompile(`^` + envSplitFlag)
+var envSplitNames = getoptValues([]string{"--split-string"}, envValues...)
+
+var envSplitLong = `(?:` + strings.Join(envSplitNames, "|") + `)`
+
+var envSplitOption = regexp.MustCompile(`^(?:` + envSplitShort + `|` + envSplitLong + `(?:=|$))`)
 
 var privilegeSplit = envSplitTarget(strings.Join(privilegeNames, `|`))
 
@@ -90,18 +94,26 @@ func shellCommandPrefix(keywords string, options func(string, []string) string) 
 // Refuse protected targets without trying to interpret env's second grammar.
 // Keep this terminal branch outside the repeated launcher alternatives.
 func envSplitTarget(target string) string {
-	options := shellOptions(envValueFlags(admissionWrappers["env"].values), "0iv")
+	options := shellOptions(admissionWrappers["env"].values, "0iv")
+	flag := `(?:` + envSplitShort + `|` + envSplitLong + `[= \t])`
+	// A quoted option can itself contain the split string. Keep its opening
+	// quote paired so the closing quote cannot hide a later command boundary.
+	single := `\x27(?:` + flag + `[^\x27]*(?:\x27` + envSplitSegment + `)?|` + envSplitLong + `\x27` + envSplitSegment + `)`
+	double := `\x22(?:` + flag + privilegeDoubleText + `(?:\x22` + envSplitSegment + `)?|` + envSplitLong + `\x22` + envSplitSegment + `)`
 	return shellProgram("env") + `(?:` + shellBlank + `(?:` + options + `))*` + shellBlank +
-		`[\x22\x27]?` + envSplitFlag +
-		`(?:[^\n]*[^a-zA-Z0-9_\n])?(?:` + target + `)[\x22\x27]?` + privilegeEnd
+		`(?:` + flag + envSplitSegment + `|` + single + `|` + double + `)(?:` + target + `)[\x22\x27]?` + privilegeEnd
 }
 
-func envValueFlags(values []string) []string {
-	return append(slices.Clone(values), "-a", "--argv0", "--env0-from")
-}
+// Consume disjoint shell atoms up to a target, possibly inside a quoted
+// operand. Bare list operators end this env command. The empty prefix covers -Sgit.
+const envSplitSegment = `(?:(?:[^\n;&|()\x60\x22\x27\\]|\\(?s:.)|\x27[^\x27]*\x27|\x22` + privilegeDoubleText +
+	`\x22)*(?:\x27[^\x27]*|\x22` + privilegeDoubleText + `)?\b)?`
 
 // privilegeOptions separates flags with a value from all other option tokens.
-func privilegeOptions(_ string, values []string) string {
+func privilegeOptions(name string, values []string) string {
+	if name == "env" {
+		return shellOptions(values, "0iv")
+	}
 	return shellOptions(values, "")
 }
 

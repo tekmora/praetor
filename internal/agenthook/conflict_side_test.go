@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -134,6 +135,9 @@ func conflictRefusedCases() []struct{ name, command string } {
 		{"chained pull strategy", "git checkout -3 a.pb.go && git pull -sours"},
 		{"chained pull bundle", "git checkout -3 a.pb.go && git pull -fs ours"},
 		{"chained rebase bundle", "git checkout -3 a.pb.go && git rebase -msours main"},
+		{"chained hidden flag", "git checkout -3 a.pb.go && git rebase -kfs ours"},
+		{"chained revert signoff", "git checkout -3 a.pb.go && git revert -s --strategy=ours HEAD"},
+		{"chained split prefix", "git checkout -3 a.pb.go && nice env --sp 'git status'"},
 		{"chained cherry-pick strategy", "git checkout -3 a.pb.go && git cherry-pick --strategy ours HEAD"},
 		{"chained split", "git checkout -3 a.pb.go && nice env -Sgit checkout -3 f"},
 		{"merge -sours attached", "git merge -sours main"},
@@ -315,6 +319,54 @@ func TestConflictSideLaunchers(t *testing.T) {
 			assertConflictParity(t, python, script, root, root, prefix+" git checkout --theirs f", false)
 		})
 	}
+}
+
+// TestConflictStrategyGitHelp checks installed Git's argument-free switches independently
+// of the policy tables. A generated first operand also exercises the exemption parser.
+func TestConflictStrategyGitHelp(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git unavailable on PATH: cannot derive short flags from git -h (HISS-21)")
+	}
+	root := conflictSideFixture(t)
+	script, err := filepath.Abs(pythonGuard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	python := testsupport.PythonInterpreter(t)
+	for _, sub := range []string{"merge", "pull", "rebase", "cherry-pick", "revert"} {
+		for _, letter := range gitHelpSwitches(t, root, sub) {
+			t.Run(sub+"/"+letter, func(t *testing.T) {
+				command := "git " + sub + " -" + letter + "s ours"
+				assertConflictParity(t, python, script, root, root, command, false)
+				assertConflictParity(t, python, script, root, root, "git checkout -3 a.pb.go && "+command, false)
+			})
+		}
+	}
+}
+
+// gitHelpSwitches reads the option column. An argument follows a single space or
+// an attached equals sign, whereas descriptions follow padding or a newline.
+func gitHelpSwitches(t *testing.T, root, sub string) []string {
+	t.Helper()
+	ctx, err := util.WithCommandEnvironment(testsupport.DeadlineContext(t), conflictGuardEnv("LANG=C"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := util.RunCommandBytes(ctx, root, "git", 1<<16, sub, "-h")
+	var exit *exec.ExitError
+	if err != nil && (!errors.As(err, &exit) || exit.ExitCode() != 129) {
+		t.Fatalf("git %s -h: %v", sub, err)
+	}
+	help := string(result.Stdout) + string(result.Stderr)
+	switches := regexp.MustCompile(`(?m)^[ \t]+-([a-zA-Z0-9])(?:, +--[^= \t\r\n]+)?(?:  |\r?$)`)
+	var letters []string
+	for _, match := range switches.FindAllStringSubmatch(help, -1) {
+		letters = append(letters, match[1])
+	}
+	if len(letters) == 0 {
+		t.Fatalf("git %s -h: no argument-free short options found", sub)
+	}
+	return letters
 }
 
 // TestConflictSideLimits exercises tokens and statements at the hook and operands directly.

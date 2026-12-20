@@ -76,6 +76,29 @@ type wrapperSpec struct {
 	positional int
 }
 
+// getoptValues expands long options that take a value. Exact names win even
+// when they prefix another name. Flag-only competitors also count for ambiguity.
+func getoptValues(values []string, flags ...string) []string {
+	counts := make(map[string]int)
+	for _, name := range append(slices.Clone(values), flags...) {
+		for end := 3; end <= len(name); end++ {
+			counts[name[:end]]++
+		}
+	}
+	result := slices.Clone(values)
+	for _, name := range values {
+		for end := 3; end < len(name); end++ {
+			if counts[name[:end]] == 1 {
+				result = append(result, name[:end])
+			}
+		}
+	}
+	return result
+}
+
+// Split strings have their own terminal branch in both command rules.
+var envValues = []string{"-u", "--unset", "-C", "--chdir", "-a", "--argv0", "--env0-from"}
+
 // admissionWrappers are the commands looked through to the command they run, so `nice -n 10
 // make` and `systemd-run --user --scope -p MemoryMax=8G -- go test ./...` are judged as make
 // and go test.
@@ -83,19 +106,20 @@ var admissionWrappers = map[string]wrapperSpec{
 	"chrt":    {positional: 1},
 	"command": {},
 	"builtin": {},
-	"env":     {values: []string{"-u", "--unset", "-C", "--chdir"}},
+	"env":     {values: getoptValues(envValues, "--split-string")},
 	"exec":    {values: []string{"-a"}},
-	"flock":   {values: []string{"-w", "--timeout", "-E", "--conflict-exit-code"}, positional: 1},
-	"ionice":  {values: []string{"-c", "--class", "-n", "--classdata", "-p", "--pid", "-P", "--pgid", "-u", "--uid"}},
-	"nice":    {values: []string{"-n", "--adjustment"}},
-	"nohup":   {},
-	"setsid":  {},
-	"stdbuf":  {values: []string{"-i", "-o", "-e"}},
+	"flock": {values: getoptValues([]string{"-w", "--timeout", "--wait", "-E", "--conflict-exit-code",
+		"--start", "--length"}, "--shared", "--close", "--command"), positional: 1},
+	"ionice": {values: getoptValues([]string{"-c", "--class", "-n", "--classdata", "-p", "--pid", "-P", "--pgid", "-u", "--uid"})},
+	"nice":   {values: getoptValues([]string{"-n", "--adjustment"})},
+	"nohup":  {},
+	"setsid": {},
+	"stdbuf": {values: getoptValues([]string{"-i", "--input", "-o", "--output", "-e", "--error"})},
 	"systemd-run": {values: []string{"-p", "--property", "-u", "--unit", "-E", "--setenv", "--slice", "-M", "--machine", "-H", "--host",
 		"--uid", "--gid", "--nice", "--working-directory", "--description"}},
 	"taskset": {positional: 1},
 	"time":    {values: []string{"-f", "--format", "-o", "--output"}},
-	"timeout": {values: []string{"-k", "--kill-after", "-s", "--signal"}, positional: 1},
+	"timeout": {values: getoptValues([]string{"-k", "--kill-after", "-s", "--signal"}), positional: 1},
 	"xargs": {values: []string{"-a", "--arg-file", "-d", "--delimiter", "-E", "-e", "-I", "-i", "-L", "-l", "-n", "--max-args",
 		"-P", "--max-procs", "-s", "--max-chars"}},
 }

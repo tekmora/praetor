@@ -1261,18 +1261,19 @@ for byte in `.config/agent/hooks/block_evasion.py` and rendered into adopted int
 - `git checkout` and `git restore` with `--ours`, `--theirs` (including unambiguous option prefixes)
   or stage flags `-2` and `-3` anywhere in a short option bundle such as `-3q`, `-23` or `-3W`.
 - `git checkout-index` with `--stage=2`, `--stage=3`, `--stage 2` or `--stage 3`.
-- `git merge`, `pull`, `rebase` and `cherry-pick` with `--strategy=ours`, `--strategy ours`,
-  `-s ours` or `-sours`. The guard checks short options against the subcommand. For example,
-  `rebase -msours` selects a strategy while `merge -msours` supplies a commit message.
-  Pull also accepts fetch flags before the strategy, as in `pull -fs ours` or `pull -4sours`.
-  For `cherry-pick`, Git uses `-s` for sign-off. The guard still refuses the literal
-  `-s ours` and `-sours` forms and allows ordinary sign-off such as `cherry-pick -s HEAD`.
+- `git merge`, `pull`, `rebase`, `cherry-pick` and `revert` with `--strategy=ours`, `--strategy ours`,
+  `-s ours` or `-sours`. The guard scans each bundle until an option takes a value for that
+  subcommand. It refuses `rebase -kfs ours` and `pull -4sours` even when an earlier switch is
+  hidden from short help. In `merge -msours`, the message option consumes `sours`.
+  Git uses `-s` for sign-off on `cherry-pick` and `revert`. The guard allows ordinary sign-off
+  such as `cherry-pick -s HEAD` and still refuses bundles ending in `s ours` or `sours`.
 
-The rule looks through the same launchers as the privilege rule, including `nice`, `timeout`,
-`flock`, `command -p` and `env` with options or assignments. The guard refuses `env -S` and
-`env --split-string` when the remaining text names Git or a privilege launcher, including
-`env -iSgit status` and `env --split-string=sudo id`. Use a direct invocation so the guard can
-check the arguments. An unparsed launcher cannot qualify for the generated-file exemption.
+The conflict and privilege rules recognize unambiguous long option prefixes on `env`, `timeout`,
+`nice`, `stdbuf`, `ionice` and `flock`. For example, `timeout --sig KILL 5 sudo true` still
+invokes a privilege launcher. The guard refuses `env -S` and `env --split-string` when that
+command names Git or a privilege launcher, including `env -iSgit status` and `env --sp 'sudo id'`.
+In `env -S 'ls' && git status`, the guard checks `git status` separately. An unparsed launcher
+cannot qualify for the generated-file exemption.
 
 Per-hunk merge options (`git merge -X ours`, `git merge -X theirs`, `--strategy-option=...`),
 base-stage reads (`git checkout-index --stage=1`), branch checkouts (`git checkout <branch>`),

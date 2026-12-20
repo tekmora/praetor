@@ -71,4 +71,9 @@ func TestBlockEvasionPY_3D_Boundary_LayoutKeepsWordBoundary(t *testing.T) {
 			t.Fatalf("literal %d (%s) splits 'graphql'", i, lit)
 		}
 	}
+	// A full line would break just after the option's inner hyphen.
+	option := pyToken{text: "foo|bar|baz|--split-strin|next", kind: pyRaw}
+	if !strings.Contains(strings.Join(option.literals(23), "\n"), "--split-strin") {
+		t.Error("option abbreviation split across Python literals")
+	}
 }
