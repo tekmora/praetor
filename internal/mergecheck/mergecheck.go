@@ -587,29 +587,67 @@ func checkFileHunks(ctx context.Context, tf trackedFile, blobs *commitBlobs) ([]
 	if blobs == nil {
 		return nil, nil
 	}
+	if deleted := deletionFindings(tf, blobs); len(deleted) > 0 {
+		return deleted, nil
+	}
+	out, err := appendParentHunk(ctx, tf, blobs, 1, tf.inP1, nil)
+	if err != nil {
+		return nil, err
+	}
+	return appendParentHunk(ctx, tf, blobs, 2, tf.inP2, out)
+}
+
+// appendParentHunk evaluates one parent's hunk preservation when active and appends any finding to out.
+func appendParentHunk(ctx context.Context, tf trackedFile, blobs *commitBlobs, parent int, active bool, out []Finding) ([]Finding, error) {
+	if !active {
+		return out, nil
+	}
+	f, err := checkParentHunk(ctx, tf, blobs, parent)
+	if err != nil || f == nil {
+		return out, err
+	}
+	return append(out, *f), nil
+}
+
+// deletionFindings reports dropped work when M deletes a modified file or keeps a merge-base file deleted by a parent.
+func deletionFindings(tf trackedFile, blobs *commitBlobs) []Finding {
 	if deleted := deletionFinding(tf, blobs); deleted != nil {
-		return []Finding{*deleted}, nil
+		return []Finding{*deleted}
 	}
+	return keptDeletedFindings(tf, blobs)
+}
+
+// keptDeletedFindings reports any parent whose deletion of a merge-base file was dropped because M still holds it.
+func keptDeletedFindings(tf trackedFile, blobs *commitBlobs) []Finding {
+	_, mPath, okM := tf.resolveM(blobs)
+	if !okM {
+		return nil
+	}
+	if _, okBase := lookupTreeBlob(blobs.base, tf.basePath); !okBase {
+		return nil
+	}
+	_, okP1 := lookupTreeBlob(blobs.p1, tf.p1Path)
+	_, okP2 := lookupTreeBlob(blobs.p2, tf.p2Path)
 	var out []Finding
-	if tf.inP1 {
-		f, err := checkParentHunk(ctx, tf, blobs, 1)
-		if err != nil {
-			return nil, err
-		}
-		if f != nil {
-			out = append(out, *f)
-		}
+	if !okP1 {
+		out = append(out, Finding{
+			MergeSHA:      blobs.mergeSHA,
+			FilePath:      mPath,
+			Parent1:       blobs.p1SHA,
+			Parent2:       blobs.p2SHA,
+			DroppedParent: 1,
+		})
 	}
-	if tf.inP2 {
-		f, err := checkParentHunk(ctx, tf, blobs, 2)
-		if err != nil {
-			return nil, err
-		}
-		if f != nil {
-			out = append(out, *f)
-		}
+	if !okP2 {
+		out = append(out, Finding{
+			MergeSHA:      blobs.mergeSHA,
+			FilePath:      mPath,
+			Parent1:       blobs.p1SHA,
+			Parent2:       blobs.p2SHA,
+			DroppedParent: 2,
+		})
 	}
-	return out, nil
+	return out
 }
 
 // lookupTreeBlob looks up path in treeMap, returning ("", false) when path is empty or absent.
@@ -952,12 +990,12 @@ func mergeBase(ctx context.Context, repoDir, p1, p2 string) (string, error) {
 	return strings.TrimSpace(string(out.Stdout)), nil
 }
 
-// diffChanges runs rename-aware git diff --name-status between base and target.
+// diffChanges runs rename-aware root-relative git diff --name-status between base and target.
 func diffChanges(ctx context.Context, repoDir, base, target string) (diffSet, error) {
 	opCtx, cancel := context.WithTimeout(ctx, gitOpTimeout)
 	defer cancel()
 	cmdBytes, err := util.RunGitProbe(opCtx, repoDir, util.MaxCommandOutputBytes,
-		"diff", "--name-status", "--find-renames", "-z", base, target)
+		"diff", "--name-status", "--find-renames", "--no-relative", "-z", base, target)
 	if err != nil {
 		return diffSet{}, err
 	}

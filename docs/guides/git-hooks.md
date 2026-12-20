@@ -891,7 +891,9 @@ otherwise forwards `GIT_INDEX_FILE` (`git commit -a` and alternate index files:
 closed on an unmerged index, an empty or missing `GIT_INDEX_FILE`, an unreadable or invalid `MERGE_HEAD`, or
 more than 32 parents: `TestMergeCheck_Staged_*`). In range mode, it scans merge commits in the pushed range
 (or `origin/<default-branch>..HEAD` in `make verify-all`), reading each merge commit's parents and
-merge-base. Parent diffs run with rename detection (`git diff --name-status --find-renames`), mapping an old
+merge-base. Parent diffs run root-relative with rename detection (`git diff --name-status --find-renames --no-relative`,
+ignoring `diff.relative` when invoked from a subdirectory:
+`TestMergeCheck_Staged_DiffRelativeSubdirectory_DetectsOutsideDrops`), mapping an old
 path renamed on one parent to its new path so clean rename-plus-edit merges pass in both directions while
 dropped hunks on renamed paths and genuine deletions remain refused
 (`TestMergeCheck_RenameOnEitherParentWithEditOnOther_PassesAndRefusesDrops`). When either parent ($P_1$ or
@@ -912,10 +914,14 @@ later, and an older git fails the check by name instead of replaying with myers
 side, so it is a finding only when the other parent left it as $B$ had it and $M$ took that copy, which reverts
 the modifying parent's change (`TestMergeCheck_BinaryFile_*`). When one parent deletes a file while the other
 parent modifies it, retaining the deletion drops the modifying parent's changes
-(`TestMergeCheck_OneParentDeletedAndMergeDropsOtherContent_Refused`); the finding names whether
-first-parent or second-parent changes were dropped (deletions by both parents, or a clean deletion of a file the
-other parent left untouched, pass: `TestMergeCheck_BothParentsDeleted_Passes`,
-`TestMergeCheck_Staged_CleanAutomaticMerge_Passes`). Findings refuse the commit or push and name the merge
+(`TestMergeCheck_OneParentDeletedAndMergeDropsOtherContent_Refused`), and keeping a merge-base file that one or both
+parents deleted drops each deleting parent's changes (`TestMergeCheck_SecondParentDeletesBaseFile_MergeKeeps_DroppedParent2`,
+`TestMergeCheck_FirstParentDeletesBaseFile_MergeKeeps_DroppedParent1`,
+`TestMergeCheck_BothParentsDeleteBaseFile_MergeKeeps_ReportsBothParents`); the finding names whether
+first-parent or second-parent changes were dropped (deletions retained by the merge when both parents deleted the
+file or when the other parent left it untouched, and files absent from the merge base added by one parent only,
+pass: `TestMergeCheck_BothParentsDeleted_Passes`, `TestMergeCheck_Staged_CleanAutomaticMerge_Passes`,
+`TestMergeCheck_OneParentAddsFile_NoFinding`). Findings refuse the commit or push and name the merge
 or index tree, file, dropped parent (`first-parent` or `second-parent`), and remedy
 (`Fix: resolve inside conflict markers, re-merge.`).
 

@@ -391,3 +391,86 @@ func verifyGitDirAbsoluteAndInvalidBoundaries(t *testing.T, fx conflictFixture, 
 	}
 	assertSingleParentFinding(t, res, "alpha.txt", fx.p1SHA, fx.p2SHA, 2, "dropped second-parent changes")
 }
+
+// Negative and Positive: repository config diff.relative=true does not hide parent changes outside
+// a subdirectory in staged or range checks, while behaviour without diff.relative stays unchanged.
+func TestMergeCheck_Staged_DiffRelativeSubdirectory_DetectsOutsideDrops(t *testing.T) {
+	fx := setupTwoSidedConflict(t, "")
+	subDir := filepath.Join(fx.dir, "nested", "sub")
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a directory needs the owner search bit to hold entries
+	if err := os.MkdirAll(subDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	testsupport.RunFixtureGit(t, fx.dir,
+		[]string{"checkout", "--ours", "--", "alpha.txt"},
+		[]string{"add", "alpha.txt"},
+	)
+
+	// Without diff.relative configured: subdirectory staged check detects dropped hunk on root alpha.txt.
+	resNoCfg, err := Check(t.Context(), Options{RepoDir: subDir, Staged: true})
+	if err != nil {
+		t.Fatalf("staged Check without diff.relative failed: %v", err)
+	}
+	assertSingleParentFinding(t, resNoCfg, "alpha.txt", fx.p1SHA, fx.p2SHA, 2, "dropped second-parent changes")
+
+	// With diff.relative=true in repository config: both explicit RepoDir=subDir and cwd=subDir must detect alpha.txt.
+	testsupport.RunFixtureGit(t, fx.dir, []string{"config", "diff.relative", "true"})
+	resWithCfg, err := Check(t.Context(), Options{RepoDir: subDir, Staged: true})
+	if err != nil {
+		t.Fatalf("staged Check with diff.relative=true failed: %v", err)
+	}
+	assertSingleParentFinding(t, resWithCfg, "alpha.txt", fx.p1SHA, fx.p2SHA, 2, "dropped second-parent changes")
+
+	t.Chdir(subDir)
+	resDot, err := Check(t.Context(), Options{RepoDir: ".", Staged: true})
+	if err != nil {
+		t.Fatalf("staged Check from cwd=subDir with diff.relative=true failed: %v", err)
+	}
+	assertSingleParentFinding(t, resDot, "alpha.txt", fx.p1SHA, fx.p2SHA, 2, "dropped second-parent changes")
+
+	testsupport.RunFixtureGit(t, fx.dir, []string{"commit", "-m", "merge: ours under diff.relative"})
+	resRange, err := Check(t.Context(), Options{RepoDir: subDir, Range: "main..HEAD"})
+	if err != nil {
+		t.Fatalf("range Check with diff.relative=true failed: %v", err)
+	}
+	assertSingleParentFinding(t, resRange, "alpha.txt", fx.p1SHA, fx.p2SHA, 2, "dropped second-parent changes")
+
+	verifyDiffRelativeCleanSubdirectoryPasses(t)
+}
+
+// verifyDiffRelativeCleanSubdirectoryPasses checks clean and in-subdirectory dropped resolutions with diff.relative=true.
+func verifyDiffRelativeCleanSubdirectoryPasses(t *testing.T) {
+	t.Helper()
+	dir := initTestRepo(t)
+	inner := filepath.Join("nested", "sub", "inner.txt")
+	writeFile(t, dir, inner, "1\n2\n3\n4\n5\n6\n")
+	testsupport.RunFixtureGit(t, dir, []string{"add", "."}, []string{"commit", "-m", "base"}, []string{"branch", "-M", "main"})
+
+	testsupport.RunFixtureGit(t, dir, []string{"checkout", "-b", "branch-x"})
+	writeFile(t, dir, inner, "1 P1\n2\n3\n4\n5\n6\n")
+	testsupport.RunFixtureGit(t, dir, []string{"add", "."}, []string{"commit", "-m", "P1"})
+	p1SHA := gitRevParse(t, dir, "HEAD")
+
+	testsupport.RunFixtureGit(t, dir, []string{"checkout", "-b", "branch-y", "main"})
+	writeFile(t, dir, inner, "1 P2\n2\n3\n4\n5\n6 P2\n")
+	testsupport.RunFixtureGit(t, dir, []string{"add", "."}, []string{"commit", "-m", "P2"})
+	p2SHA := gitRevParse(t, dir, "HEAD")
+
+	testsupport.RunFixtureGit(t, dir, []string{"checkout", "branch-x"}, []string{"config", "diff.relative", "true"})
+	runGitAllowConflict(t, dir, "merge", "--no-commit", "branch-y")
+	subDir := filepath.Join(dir, "nested", "sub")
+
+	testsupport.RunFixtureGit(t, dir, []string{"checkout", "--ours", "--", inner}, []string{"add", inner})
+	dropRes, err := Check(t.Context(), Options{RepoDir: subDir, Staged: true})
+	if err != nil {
+		t.Fatalf("in-subdir drop Check failed: %v", err)
+	}
+	assertSingleParentFinding(t, dropRes, "nested/sub/inner.txt", p1SHA, p2SHA, 2, "dropped second-parent changes")
+
+	writeFile(t, dir, inner, "1 P1\n2\n3\n4\n5\n6 P2\n")
+	testsupport.RunFixtureGit(t, dir, []string{"add", inner})
+	cleanRes, err := Check(t.Context(), Options{RepoDir: subDir, Staged: true})
+	if err != nil || cleanRes.MergesCount != 1 || len(cleanRes.Findings) != 0 {
+		t.Fatalf("clean staged merge under diff.relative=true failed: res=%+v err=%v", cleanRes, err)
+	}
+}

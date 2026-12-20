@@ -211,17 +211,18 @@ func TestMergeCheck_Mutant_BlobComparison(t *testing.T) {
 		t.Fatalf("nil blobs: got (%+v, %v), want (nil, nil)", hunks, err)
 	}
 	cases := []struct {
-		name      string
-		m, p1, p2 string
-		wantFile  string
+		name         string
+		m, p1, p2, b string
+		wantFile     string
 	}{
-		{name: "clean merge blobM != blobP2", m: blobMerged, p1: blobP1, p2: blobP2, wantFile: ""},
-		{name: "unchanged blobP2 == blobP1", m: blobP1, p1: blobP1, p2: blobP1, wantFile: ""},
-		{name: "dropped hunk blobM == blobP2 and blobP2 != blobP1", m: blobP2, p1: blobP1, p2: blobP2, wantFile: "test.txt"},
-		{name: "missing p1 blob entry", m: blobP2, p1: "", p2: blobP2, wantFile: ""},
+		{name: "clean merge blobM != blobP2", m: blobMerged, p1: blobP1, p2: blobP2, b: blobBase, wantFile: ""},
+		{name: "unchanged blobP2 == blobP1", m: blobP1, p1: blobP1, p2: blobP1, b: blobBase, wantFile: ""},
+		{name: "dropped hunk blobM == blobP2 and blobP2 != blobP1", m: blobP2, p1: blobP1, p2: blobP2, b: blobBase, wantFile: "test.txt"},
+		{name: "missing p1 blob entry without base (one-parent add)", m: blobP2, p1: "", p2: blobP2, b: "", wantFile: ""},
+		{name: "missing p1 blob entry with base (first-parent deletion dropped)", m: blobP2, p1: "", p2: blobP2, b: blobBase, wantFile: "test.txt"},
 	}
 	for _, tc := range cases {
-		blobs := buildTestCommitBlobs(dir, "test.txt", tc.m, tc.p1, tc.p2, blobBase)
+		blobs := buildTestCommitBlobs(dir, "test.txt", tc.m, tc.p1, tc.p2, tc.b)
 		hunks, err := checkFileHunks(t.Context(), tf, blobs)
 		if err != nil {
 			t.Fatalf("%s: unexpected error: %v", tc.name, err)
@@ -253,7 +254,7 @@ func buildTestCommitBlobs(dir, file, m, p1, p2, base string) *commitBlobs {
 		m:        map[string]string{},
 		p1:       map[string]string{},
 		p2:       map[string]string{},
-		base:     map[string]string{file: base},
+		base:     map[string]string{},
 	}
 	if m != "" {
 		cb.m[file] = m
@@ -263,6 +264,9 @@ func buildTestCommitBlobs(dir, file, m, p1, p2, base string) *commitBlobs {
 	}
 	if p2 != "" {
 		cb.p2[file] = p2
+	}
+	if base != "" {
+		cb.base[file] = base
 	}
 	return cb
 }
