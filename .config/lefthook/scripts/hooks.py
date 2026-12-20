@@ -679,31 +679,52 @@ def check_commit_message_range(base, head, remote=None):
         if judged.get("ref") and judged.get("own") is None:
             target_unresolved(judged["ref"].split("/")[2],
                               "user.email unset, own commits on the target cannot be told apart")
+        if judged.get("own") is not None and judged.get("sha") not in other_refs:
+            raise HookError("Commit message check: target default branch moved during the check; retry the push")
         if not other_refs:
             run([*cmd, f"--base={base}", f"--head={head}"], capture=False, timeout=180)
         else:
             run_commit_excludes([*cmd, f"--base={base}", f"--head={head}"], other_refs)
-        for commit in judged.get("own") or ():
-            print(f"Commit message check: own commit {commit[:12]} on {judged['ref']} judged alone")
-            run([*cmd, f"--base={commit}^", f"--head={commit}", "--first-parent"], capture=False, timeout=180)
+        judge_own_target_commits(cmd, base, judged)
 
     with_stable_remote_refs(other_push_remotes(remote), check, remote=remote,
                             target_filter=lambda ref: message_target_ref(ref, base, head, judged))
 
 
-def own_target_commits(ref, base, head):
-    """Pushed commits whose committer is the local user.email and that the target ref also reaches, oldest first;
-    None when user.email is unset (own commits cannot be told apart)."""
+def judge_own_target_commits(cmd, base, judged):
+    """Check each own commit the target reaches alone, first parent only; a root commit has no parent, so its check
+    starts at the pushed base."""
+    for commit, has_parent in judged.get("own") or ():
+        print(f"Commit message check: own commit {commit[:12]} on {judged['ref']} judged alone")
+        start = f"{commit}^" if has_parent else base
+        run([*cmd, f"--base={start}", f"--head={commit}", "--first-parent"], capture=False, timeout=180)
+
+
+def own_target_commits(target, base, head):
+    """Pushed commits whose committer is the local user.email and that the target commit also reaches, oldest first,
+    as (commit, has_parent); None when user.email is unset (own commits cannot be told apart).
+
+    Commits both head and target reach are the ancestors of their merge bases, so the walk and its
+    MAX_COMMIT_MESSAGE_COMMITS bound cover only own commits the target reaches."""
     email = git("config", "--get", "user.email", allowed=(0, 1)).decode().strip()
     if not email:
         return None
-    options = (f"--max-count={MAX_COMMIT_MESSAGE_COMMITS + 1}", "--fixed-strings", f"--committer=<{email}>",
-               head, f"^{base}")
-    in_range = git("rev-list", *options, "--").decode().split()
-    if len(in_range) > MAX_COMMIT_MESSAGE_COMMITS:
-        raise HookError(f"Commit message check: own commits exceed {MAX_COMMIT_MESSAGE_COMMITS}; split push")
-    off_target = set(git("rev-list", *options, f"^{ref}", "--").decode().split())
-    return [commit for commit in reversed(in_range) if commit not in off_target]
+    shared = git("merge-base", "--all", head, target, allowed=(0, 1)).decode().split()[:MAX_COMMIT_MESSAGE_COMMITS]
+    if not shared:
+        return []
+    limit = f"--max-count={MAX_COMMIT_MESSAGE_COMMITS + 1}"
+    own = git("rev-list", limit, "--fixed-strings", f"--committer=<{email}>", *shared, f"^{base}", "--").decode()
+    own = own.split()
+    if len(own) > MAX_COMMIT_MESSAGE_COMMITS:
+        raise HookError(f"Commit message check: own commits on the target exceed {MAX_COMMIT_MESSAGE_COMMITS}; "
+                        "split push")
+    roots = set(git("rev-list", limit, "--max-parents=0", *shared, f"^{base}", "--").decode().split())
+    return [(commit, commit not in roots) for commit in reversed(own)]
+
+
+def target_commit(ref):
+    """The commit the target ref names now; the own-commit list is built from it, so a snapshot can be matched."""
+    return git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").decode().strip()
 
 
 def message_target_ref(ref, base, head, judged):
@@ -714,8 +735,9 @@ def message_target_ref(ref, base, head, judged):
     judged.clear()
     if ref is None:
         return None
-    own = own_target_commits(ref, base, head)
-    judged.update(ref=ref, own=own)
+    sha = target_commit(ref)
+    own = own_target_commits(sha, base, head)
+    judged.update(ref=ref, sha=sha, own=own)
     return None if own is None else ref
 
 
