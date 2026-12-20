@@ -253,6 +253,10 @@ func pythonPatternList(t *testing.T, name string) []string {
 	if !found || !closed {
 		t.Fatalf("%s has no %s list", pythonGuard, name)
 	}
+	if name == "BLOCKED_PATTERNS" {
+		pattern := pythonRawConstant(t, "CONFLICT_SIDE_PATTERN")
+		body = strings.Replace(body, "    CONFLICT_SIDE_PATTERN,", "    r\""+pattern+"\",", 1)
+	}
 	var sources []string
 	for _, match := range pythonRawString.FindAllStringSubmatch(body+"\n", -1) {
 		sources = append(sources, match[1])

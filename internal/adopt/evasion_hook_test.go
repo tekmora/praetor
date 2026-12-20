@@ -597,7 +597,10 @@ func TestEmittedEvasionGuardSegments(t *testing.T) {
 	path := filepath.Join("..", "..", filepath.FromSlash(evasionHookFile))
 	guard := mustRead(t, path)
 	guard = strings.ReplaceAll(guard, "\r\n", "\n")
+	conflict := `CONFLICT_SIDE_PATTERN = r"` + agenthook.ConflictSideSource + `"`
 	if os.Getenv(updateEmittedFixturesEnv) == "1" {
+		declaration := regexp.MustCompile(`(?m)^CONFLICT_SIDE_PATTERN = r".*"$`)
+		guard = declaration.ReplaceAllLiteralString(guard, conflict)
 		guard = strings.Replace(guard, "import shlex\n", "", 1)
 		marker := "# Every match of the privilege rule"
 		guard = removeGuardSegments(t, guard, marker)
@@ -624,7 +627,7 @@ func TestEmittedEvasionGuardSegments(t *testing.T) {
 			mustWrite(t, filepath.Join(priorEvasionFixtures, "before-command-segments.block_evasion.py"), current)
 		}
 	}
-	if !strings.Contains(guard, evasionCommandSegments) ||
+	if !strings.Contains(guard, conflict) || !strings.Contains(guard, evasionCommandSegments) ||
 		!strings.Contains(guard, "search_command(pattern, text, segments, READ_ONLY_EXEMPT_PATTERNS[0])") {
 		t.Fatal("engine guard segmentation differs; regenerate with PRAETOR_UPDATE_EMITTED_FIXTURES=1")
 	}
@@ -1349,6 +1352,11 @@ func TestEmittedInterceptorEnforcesConflictSideAndGeneratedExemption(t *testing.
 		{"restore ours plain", "git restore --ours src/a.c", false},
 		{"checkout-index stage 3", "git checkout-index --stage=3 x", false},
 		{"merge strategy ours", "git merge -s ours main", false},
+		{"wrapped digit first", "timeout 5 env -iu X git checkout -3q f", false},
+		{"cherry-pick ours", "git cherry-pick --strategy=ours main", false},
+		{"export override", "export GIT_DIR=.git; git checkout -3 gen.pb.go", false},
+		{"include override", "git -c include.path=other restore -3 gen.pb.go", false},
+		{"restore bundle generated", "git restore -3W gen.pb.go", true},
 		{"mixed generated and plain", "git checkout --theirs gen.pb.go README.md", false},
 		{"checkout theirs generated", "git checkout --theirs gen.pb.go", true},
 		{"merge -X theirs allowed", "git merge -X theirs main", true},
@@ -1365,5 +1373,21 @@ func TestEmittedInterceptorEnforcesConflictSideAndGeneratedExemption(t *testing.
 		if code != wantCode || stderr != wantStderr {
 			t.Errorf("%s: code=%d stderr=%q, want code=%d stderr=%q", tc.name, code, stderr, wantCode, wantStderr)
 		}
+	}
+}
+
+// TestEmittedConflictPatternMissing removes the conflict rule before the interceptor binds its exemptions.
+func TestEmittedConflictPatternMissing(t *testing.T) {
+	python, script := emittedInterceptor(t)
+	rendered := buildBlockEvasionPY()
+	before, after, ok := strings.Cut(rendered, "\nRULES = [\n")
+	if !ok {
+		t.Fatal("missing RULES")
+	}
+	after = strings.Replace(after, "\n]\n", "\n]\nRULES[:] = [r for r in RULES if r[0] != CONFLICT_SIDE_PATTERN]\n", 1)
+	mustWrite(t, script, before+"\nRULES = [\n"+after)
+	code, stderr := runInterceptorOutput(t, python, script, nil, nil, "git status")
+	if code != 2 || !strings.Contains(stderr, "missing conflict-side rule") {
+		t.Fatalf("missing binding: exit %d, stderr %s", code, stderr)
 	}
 }

@@ -47,6 +47,12 @@ func shellProgram(name string) string {
 // whose whole-word search intentionally includes data. Launcher option arities
 // come from admissionWrappers, so the text and act policies share that knowledge.
 func privilegeCommandRule() string {
+	return shellCommandPrefix("", privilegeOptions) + shellProgram(privilegeInvocation)
+}
+
+// shellCommandPrefix shares command positions, assignments and launchers across command rules.
+// Extra shell keywords and option arities vary by rule.
+func shellCommandPrefix(keywords string, options func(string, []string) string) string {
 	names := make([]string, 0, len(admissionWrappers))
 	for name := range admissionWrappers {
 		names = append(names, name)
@@ -55,10 +61,7 @@ func privilegeCommandRule() string {
 	launchers := make([]string, 0, len(names))
 	for _, name := range names {
 		spec := admissionWrappers[name]
-		option := privilegeFlagExcept(spec.values)
-		if len(spec.values) > 0 {
-			option = `(?:` + strings.Join(spec.values, `|`) + `)` + shellBlank + privilegeValue + `|` + option
-		}
+		option := options(name, spec.values)
 		launcher := shellProgram(name) + `(?:` + shellBlank + `(?:` + option + `))*` + shellBlank
 		if spec.positional > 0 {
 			launcher += privilegeWord + shellBlank
@@ -67,15 +70,32 @@ func privilegeCommandRule() string {
 	}
 	assignment := `[A-Za-z_][A-Za-z0-9_]*=(?:` + privilegeWord + `)?` + shellBlank
 	position := `(?:\A|[\n;&|(\x60]|\x22` + privilegeDoubleText + `(?:\$\(|\x60))`
-	return `\A` + privilegeData + position + `[ \t]*(?:` + assignment + `|` + strings.Join(launchers, `|`) + `)*` +
-		shellProgram(privilegeInvocation)
+	return `\A` + privilegeData + position + `[ \t]*(?:` + assignment + `|` + keywords + strings.Join(launchers, `|`) + `)*`
+}
+
+// privilegeOptions separates flags with a value from all other option tokens.
+func privilegeOptions(_ string, values []string) string {
+	return shellOptions(values, "")
+}
+
+// shellOptions permits a run of argument-free letters before a value flag (env -iu NAME).
+func shellOptions(values []string, bundle string) string {
+	other := privilegeFlagExcept(values, bundle)
+	if len(values) == 0 {
+		return other
+	}
+	flags := strings.Join(values, `|`)
+	if bundle != "" {
+		flags = `-[` + bundle + `]*(?:` + strings.ReplaceAll(flags[1:], `|-`, `|`) + `)`
+	}
+	return `(?:` + flags + `)` + shellBlank + privilegeValue + `|` + other
 }
 
 // privilegeFlagExcept matches an option token except the exact flags taking a
 // separate value. A trie keeps those alternatives disjoint without lookahead
 // (unsupported by RE2). Otherwise `env -u env -u ...` has exponentially many
 // parses as nested launchers versus option values in Python's re.
-func privilegeFlagExcept(values []string) string {
+func privilegeFlagExcept(values []string, bundle string) string {
 	edges := []map[byte]int{{}}
 	terminal := []bool{false}
 	for _, value := range values {
@@ -92,11 +112,15 @@ func privilegeFlagExcept(values []string) string {
 		}
 		terminal[node] = true
 	}
-	return `-` + privilegeFlagTrie(edges, terminal)
+	other := privilegeFlagTrie(edges, terminal, bundle)
+	if bundle != "" {
+		return `-[` + bundle + `]*` + other + `?`
+	}
+	return `-` + other
 }
 
 // privilegeFlagTrie renders leaves before parents: no recursive traversal.
-func privilegeFlagTrie(edges []map[byte]int, terminal []bool) string {
+func privilegeFlagTrie(edges []map[byte]int, terminal []bool, bundle string) string {
 	patterns := make([]string, len(edges))
 	for node := len(edges) - 1; node >= 0; node-- {
 		letters := make([]byte, 0, len(edges[node]))
@@ -105,6 +129,9 @@ func privilegeFlagTrie(edges []map[byte]int, terminal []bool) string {
 		}
 		slices.Sort(letters)
 		excluded := privilegeOptionChar
+		if node == 0 {
+			excluded += bundle
+		}
 		parts := make([]string, 0, len(letters)+1)
 		for _, letter := range letters {
 			literal := fmt.Sprintf(`\x%02x`, letter)

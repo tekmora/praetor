@@ -440,11 +440,18 @@ MAX_REASON_BYTES = {{MAX_REASON_BYTES}}
 BLOCK_EXIT = 2
 
 {{REFUSALS}}
+{{CONFLICT_SIDE_PATTERN}}
 RULES = [
 {{RULES}}]
 
+
+def check_rule_binding():
+    """Refuse when RULES lost the conflict-side rule the generated-file exemption binds."""
+    if not any(pattern == CONFLICT_SIDE_PATTERN for pattern, _ in RULES):
+        raise Blocked("[BLOCKED BY HISS] missing conflict-side rule")
+
+
 {{RULE_PREFILTERS}}
-{{CONFLICT_SIDE_PATTERN}}
 
 # The RULES judged without the words of read-only commands chained after a commit. Each
 # pattern has a name of its own: wrapped inside the list, it would read as two items with
@@ -599,6 +606,7 @@ def check_command(command, cwd=""):
 def main():
     """Validate the pending tool call and exit with the harness refusal status."""
     try:
+        check_rule_binding()
         check_environment(os.environ)
         command, cwd = pending_call()
         check_command(command, cwd)
@@ -1119,7 +1127,12 @@ CONFLICT_GIT_VAL = (
     "--config-env",
     "--attr-source",
 )
-CONFLICT_TAINTED_CFG = ("core.attributesfile", "core.worktree", "core.bare")
+CONFLICT_TAINTED_CFG = (
+    "core.attributesfile",
+    "core.worktree",
+    "core.bare",
+    "include.path",
+)
 CONFLICT_SHARED_SAFE = (
     "-q",
     "--quiet",
@@ -1179,6 +1192,7 @@ class ConflictTokens:
         self.word = []
         self.current = []
         self.statements = []
+        self.changed_dir = False
 
     def parse(self):
         """Return literal token lists per statement, or None on dynamic syntax."""
@@ -1268,7 +1282,7 @@ class ConflictTokens:
             return self.unquoted_escape()
         if ch in ";\n":
             self.pos += 1
-            return self.flush_statement()
+            return self.flush_statement() and not self.changed_dir
         if ch in "&|":
             return self.operator_step()
         return self.comment_step() if ch == "#" else self.plain_step(ch)
@@ -1294,13 +1308,10 @@ class ConflictTokens:
         return True
 
     def operator_step(self):
-        """Split at &, &&, | and || while refusing combined redirections."""
-        pos = self.pos
-        end = pos + 2
-        pair = self.command[pos:end]
-        if pair in ("&>", "|&"):
+        """Carry the working directory only across success chains."""
+        if not self.command.startswith("&&", self.pos):
             return False
-        self.pos += 2 if pair in ("&&", "||") else 1
+        self.pos += 2
         return self.flush_statement()
 
     def comment_step(self):
@@ -1332,6 +1343,7 @@ class ConflictTokens:
             return True
         if len(self.statements) >= CONFLICT_LIMIT:
             return False
+        self.changed_dir |= self.current[0] == "cd"
         self.statements.append(self.current)
         self.current = []
         return True
@@ -1366,27 +1378,32 @@ def resolve_initial_conflict_dir(cwd):
 def evaluate_conflict_statement(tokens, current_dir):
     """Judge one statement, returning (next_dir, matched_conflict, allowed)."""
     cmd, rest, stmt_dir, tainted = unwrap_conflict_prelude(tokens, current_dir)
-    if not cmd:
-        return current_dir, False, True
-    if cmd == "cd":
+    if tainted or conflict_git_declaration(cmd, rest):
+        return current_dir, True, False
+    if cmd == "cd" and tokens[0] == "cd":
         return resolve_conflict_cd(rest, stmt_dir), False, True
-    if cmd in ("pushd", "popd"):
-        return "", False, True
-    if cmd == "xargs":
+    if cmd in ("cd", "pushd", "popd"):
+        return current_dir, True, False
+    if not is_conflict_git_program(cmd):
         has_git = any(is_conflict_git_program(tok) for tok in rest[:CONFLICT_LIMIT])
         return current_dir, has_git, False
-    if not is_conflict_git_program(cmd):
-        return current_dir, False, True
-    return evaluate_git_conflict_call(rest, current_dir, stmt_dir, tainted)
+    return evaluate_git_conflict_call(rest, current_dir, stmt_dir)
 
 
-def evaluate_git_conflict_call(args, current_dir, stmt_dir, tainted):
+def conflict_git_declaration(cmd, args):
+    """Refuse bare exports and assignments affecting later calls."""
+    return cmd in ("export", "declare", "typeset", "readonly") and any(
+        arg.startswith("GIT_") for arg in args[:CONFLICT_LIMIT]
+    )
+
+
+def evaluate_git_conflict_call(args, current_dir, stmt_dir):
     """Evaluate one git command after prelude unwrapping."""
     sub, sub_args, git_dir, opt_tainted = parse_git_conflict_global(args, stmt_dir)
     triggered, operands, valid = parse_conflict_subcommand(sub, sub_args)
     if not triggered:
         return current_dir, False, True
-    if not valid or tainted or opt_tainted or not git_dir:
+    if not valid or opt_tainted or not git_dir:
         return current_dir, True, False
     return current_dir, True, all_operands_linguist_generated(git_dir, operands)
 
@@ -1569,12 +1586,12 @@ def is_tainted_git_config(pair):
     if not sep or not key:
         return True
     lower = key.strip().lower()
-    return lower in CONFLICT_TAINTED_CFG or lower.startswith("attr.")
+    return lower in CONFLICT_TAINTED_CFG or lower.startswith(("attr.", "includeif."))
 
 
 def parse_conflict_subcommand(sub, args):
     """Classify a git subcommand and extract path operands on conflict flags."""
-    if sub == "merge":
+    if sub in ("merge", "pull", "rebase", "cherry-pick"):
         return parse_conflict_merge(args), [], False
     if sub in ("checkout", "restore"):
         return parse_conflict_checkout_restore(sub, args)
@@ -1584,7 +1601,7 @@ def parse_conflict_subcommand(sub, args):
 
 
 def parse_conflict_merge(args):
-    """Report whether git merge arguments select the ours merge strategy."""
+    """Report whether the arguments select the ours merge strategy."""
     idx = 0
     for _ in range(CONFLICT_LIMIT):
         if idx >= len(args):
@@ -1750,12 +1767,40 @@ def all_operands_linguist_generated(directory, operands):
     return True
 
 
+def conflict_probe_environment():
+    """Match util.WithGitProbeEnvironment: PATH alone from the host, Git's own sources off."""
+    return {
+        "PATH": os.environ.get("PATH", ""),
+        "LANG": "C.UTF-8",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_ATTR_NOSYSTEM": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_NO_LAZY_FETCH": "1",
+    }
+
+
 def run_conflict_check_attr(directory, operands):
-    """Execute git check-attr -z linguist-generated with a bounded timeout."""
+    """Match util.GitProbeArgs for this read, in conflict_probe_environment."""
+    environment = conflict_probe_environment()
     try:
         result = subprocess.run(
-            ["git", "check-attr", "-z", "linguist-generated", "--", *operands],
+            [
+                "git",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=" + os.devnull,
+                "check-attr",
+                "-z",
+                "linguist-generated",
+                "--",
+                *operands,
+            ],
             cwd=directory,
+            env=environment,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=5,
@@ -1763,7 +1808,9 @@ def run_conflict_check_attr(directory, operands):
         )
     except (OSError, subprocess.SubprocessError):
         return b""
-    if result.returncode != 0 or len(result.stdout) > CONFLICT_ATTR_BYTES:
+    if result.returncode:
+        return b""
+    if max(len(result.stdout), len(result.stderr)) > CONFLICT_ATTR_BYTES:
         return b""
     return result.stdout
 
@@ -1825,7 +1872,11 @@ func buildBlockEvasionPY() string {
 	}
 	exemptCount := 0
 	for _, rule := range agenthook.BuiltinRules() {
-		rules.WriteString(pythonPairEntry(pyToken{rule.Source, pyRaw}, pyToken{ruleRefusalName(rule.Invariant), pyName}))
+		pattern := pyToken{rule.Source, pyRaw}
+		if rule.Source == agenthook.ConflictSideSource {
+			pattern = pyToken{"CONFLICT_SIDE_PATTERN", pyName}
+		}
+		rules.WriteString(pythonPairEntry(pattern, pyToken{ruleRefusalName(rule.Invariant), pyName}))
 		if rule.ReadOnlyExempt {
 			exemptCount++
 			name := "READ_ONLY_EXEMPT_" + strconv.Itoa(exemptCount)
@@ -1846,7 +1897,7 @@ func buildBlockEvasionPY() string {
 		"{{REFUSALS}}", refusals.String(),
 		"{{RULES}}", rules.String(),
 		"{{RULE_PREFILTERS}}", interceptorPrefilters(),
-		"{{CONFLICT_SIDE_PATTERN}}", interceptorConflictPattern(),
+		"{{CONFLICT_SIDE_PATTERN}}", pythonAssignment("CONFLICT_SIDE_PATTERN", pyToken{agenthook.ConflictSideSource, pyRaw}),
 		"{{READ_ONLY_EXEMPT_PATTERNS}}", exemptPatterns.String(),
 		"{{READ_ONLY_EXEMPT}}", exempt.String(),
 		"{{READ_ONLY_WORDS}}", pythonAssignment("READ_ONLY_WORDS", pyToken{agenthook.ReadOnlyWords, pyRaw}),
@@ -1866,16 +1917,6 @@ func interceptorPrefilters() string {
 		}
 	}
 	return "RULE_PREFILTERS = {\n" + entries.String() + "}\n"
-}
-
-// interceptorConflictPattern binds CONFLICT_SIDE_PATTERN to the conflict-side rule entry in RULES.
-func interceptorConflictPattern() string {
-	for index, rule := range agenthook.BuiltinRules() {
-		if rule.Source == agenthook.ConflictSideSource {
-			return "CONFLICT_SIDE_PATTERN = RULES[" + strconv.Itoa(index) + "][0]\n"
-		}
-	}
-	return "CONFLICT_SIDE_PATTERN = \"\"\n"
 }
 
 // pythonStringTuple renders plain ASCII names as a Python tuple literal of strings, laid out
@@ -2133,7 +2174,7 @@ func warnPreservedCheckpoint(s *adoptSession, ready, written bool) {
 // TestPriorEvasionHookDigests_Boundary_CurrentRenderingRecorded fails until a changed rendering
 // is recorded here, so the next release still refreshes it (evasion_prior_test.go).
 var priorEvasionHookDigests = map[string]string{
-	"8e402b752fdc73299af017f9ca1ee19d6a0c5ad9354f19f31bd26160db910407": "refuse whole-side conflict resolution on non-generated paths",
+	"0c73d046bb94b80a467b60075aa1b58c43bfb6836c75767917155e1d649bef67": "refuse whole-side conflict resolution on non-generated paths",
 	"6c6f93592ceb1781566f9862c45fc645c59bf8d232074797c1f27ffd3d67691c": "refuse commit/am argument lists with runtime splitting",
 	"07b82432098bf77cfbaa590d926183831786af235b577a2a8ca9f9d1e68056aa": "splitting Git option values retain uncertainty before the subcommand",
 	"48e31ba22b03e31c38f447d2f31bedb0cc7b38e65913a50d4530c9d183ac8c51": "quoted array expansions retain splitting inside data operands",

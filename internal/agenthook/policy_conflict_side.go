@@ -24,16 +24,6 @@ const (
 )
 
 const (
-	conflictPosition = `(?:\A|[\n;&|(\x60]|\x22` + privilegeDoubleText + `(?:\$\(|\x60))`
-	conflictEnvOpt   = `(?:-u|--unset|-C|--chdir|-S|--split-string)` + shellBlank + privilegeValue +
-		`|-(?:[0iv]+|--(?:ignore-environment|null|debug)|-[a-z-]+=(?:` + privilegeWord + `)?|[CuS][^` + privilegeOptionChar + `]+)`
-	conflictXargsOpt = `-[0oprt]+|--(?:null|no-run-if-empty|verbose|interactive|exit)|--[a-z-]+=(?:` + privilegeWord + `)?` +
-		`|(?:-[adELnPs]|--(?:arg-file|delimiter|max-args|max-procs|max-chars|max-lines|replace))` + shellBlank + privilegeValue +
-		`|-[adEeIiLlnPs][^` + privilegeOptionChar + `]+`
-	conflictPrelude = `(?:[A-Za-z_][A-Za-z0-9_]*=(?:` + privilegeWord + `)?` +
-		`|\{|!|(?:if|then|else|elif|while|until|do|time|command|builtin|exec|nohup|setsid)` +
-		`|env(?:` + shellBlank + `(?:` + conflictEnvOpt + `))*` +
-		`|xargs(?:` + shellBlank + `(?:` + conflictXargsOpt + `))*)` + shellBlank
 	conflictGitOpt = shellBlank + `(?:(?:-[Cc]|--(?:git-dir|work-tree|namespace|super-prefix|config-env|attr-source))` + shellBlank + privilegeWord +
 		`|--[A-Za-z][-A-Za-z0-9]*=(?:` + privilegeWord + `)?` +
 		`|--no-[-A-Za-z0-9]+` +
@@ -43,20 +33,39 @@ const (
 	conflictSubArg = `(?:[^-` + privilegeOptionChar + `][^` + privilegeOptionChar + `]*` +
 		`|-(?:[^-` + privilegeOptionChar + `][^` + privilegeOptionChar + `]*|-[^` + privilegeOptionChar + `]+)?` +
 		`|\x22` + privilegeDoubleText + `\x22|\x27[^\x27]*\x27)`
-	conflictCheckoutFlag = `(?:[\x22\x27]?(?:--(?:ou(?:r(?:s)?)?|th(?:e(?:i(?:r(?:s)?)?)?)?)|-[dfmpltqSW]*[23])[\x22\x27]?)`
+	conflictCheckoutFlag = `(?:[\x22\x27]?(?:--(?:ou(?:r(?:s)?)?|th(?:e(?:i(?:r(?:s)?)?)?)?)|-[dfmpltqSW]*[23][dfmpltqSW23]*)[\x22\x27]?)`
 	conflictIndexFlag    = `(?:[\x22\x27]?--sta(?:g(?:e)?)?=[23][\x22\x27]?|--sta(?:g(?:e)?)?=[\x22\x27][23][\x22\x27]` +
 		`|[\x22\x27]?--sta(?:g(?:e)?)?[\x22\x27]?` + shellBlank + `[\x22\x27]?[23][\x22\x27]?)`
 	conflictMergeFlag = `(?:[\x22\x27]?--strategy=ours[\x22\x27]?|--strategy=[\x22\x27]ours[\x22\x27]` +
 		`|[\x22\x27]?--strategy[\x22\x27]?` + shellBlank + `[\x22\x27]?ours[\x22\x27]?` +
 		`|[\x22\x27]?-[nevq]*s(?:ours)[\x22\x27]?` +
 		`|[\x22\x27]?-[nevq]*s[\x22\x27]?` + shellBlank + `[\x22\x27]?ours[\x22\x27]?)`
-	// ConflictSideSource is the built-in command rule refusing whole-side conflict resolution.
-	ConflictSideSource = `\A` + privilegeData + conflictPosition + `[ \t]*(?:` + conflictPrelude + `)*` +
-		`(?:[^` + privilegeOptionChar + `]*/)?(?:git(?:\.exe)?)(?:` + conflictGitOpt + `)*` + shellBlank +
-		`(?:(?:checkout|restore)(?:` + shellBlank + conflictSubArg + `)*` + shellBlank + conflictCheckoutFlag +
-		`|checkout-index(?:` + shellBlank + conflictSubArg + `)*` + shellBlank + conflictIndexFlag +
-		`|merge(?:` + shellBlank + conflictSubArg + `)*` + shellBlank + conflictMergeFlag + `)` + privilegeEnd
 )
+
+// ConflictSideSource is the built-in command rule refusing whole-side conflict resolution.
+var ConflictSideSource = conflictCommandPrefix() +
+	shellProgram(`git(?:\.exe)?`) + `(?:` + conflictGitOpt + `)*` + shellBlank +
+	`(?:(?:checkout|restore)(?:` + shellBlank + conflictSubArg + `)*` + shellBlank + conflictCheckoutFlag +
+	`|checkout-index(?:` + shellBlank + conflictSubArg + `)*` + shellBlank + conflictIndexFlag +
+	`|(?:merge|pull|rebase|cherry-pick)(?:` + shellBlank + conflictSubArg + `)*` + shellBlank + conflictMergeFlag + `)` + privilegeEnd
+
+// Keep both interpretations of env -S git and xargs --replace git. Branch outside
+// the launcher repetition so Python never retries every combination of arities.
+func conflictCommandPrefix() string {
+	const keywords = `(?:\{|!|if|then|else|elif|while|until|do)` + shellBlank + `|`
+	return `(?:` + shellCommandPrefix(keywords, privilegeOptions) + `|` + shellCommandPrefix(keywords, conflictOptions) + `)`
+}
+
+// conflictOptions retains split-string and xargs value options in addition to the shared launchers.
+func conflictOptions(name string, values []string) string {
+	switch name {
+	case "env":
+		return shellOptions(append(slices.Clone(values), "-S", "--split-string", "-a", "--argv0", "--env0-from"), "0iv")
+	case "xargs":
+		values = append(slices.Clone(values), "--max-lines", "--replace")
+	}
+	return shellOptions(values, "")
+}
 
 var (
 	conflictPreludeWords = []string{
@@ -74,7 +83,7 @@ var (
 		"--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--attr-source",
 	}
 	conflictTaintedConfigKeys = []string{
-		"core.attributesfile", "core.worktree", "core.bare",
+		"core.attributesfile", "core.worktree", "core.bare", "include.path",
 	}
 	conflictSharedSafeFlags = []string{
 		"-q", "--quiet", "--no-quiet", "--progress", "--no-progress",
@@ -105,6 +114,7 @@ type conflictTokenizer struct {
 	word       strings.Builder
 	current    []string
 	statements [][]string
+	changedDir bool
 }
 
 // conflictStatements splits command into literal argument lists per statement or fails closed.
@@ -217,9 +227,9 @@ func (t *conflictTokenizer) stepUnquoted() bool {
 		return t.stepUnquotedEscape()
 	case ';', '\n':
 		t.pos++
-		return t.flushStatement()
+		return t.flushStatement() && !t.changedDir
 	case '&', '|':
-		return t.stepOperator(ch)
+		return t.stepOperator()
 	case '#':
 		return t.stepComment()
 	default:
@@ -252,19 +262,13 @@ func (t *conflictTokenizer) stepPlainByte(ch byte) bool {
 	return true
 }
 
-// stepOperator splits at &, &&, | and || while refusing combined redirections such as &> or |&.
-func (t *conflictTokenizer) stepOperator(ch byte) bool {
-	if t.pos+1 < len(t.command) {
-		pair := t.command[t.pos : t.pos+2]
-		if pair == "&>" || pair == "|&" {
-			return false
-		}
-		if pair == "&&" || pair == "||" {
-			t.pos += 2
-			return t.flushStatement()
-		}
+// stepOperator follows only success chains. Pipelines, background jobs and failure
+// branches cannot safely carry the previous statement's working directory.
+func (t *conflictTokenizer) stepOperator() bool {
+	if !strings.HasPrefix(t.command[t.pos:], "&&") {
+		return false
 	}
-	t.pos++
+	t.pos += 2
 	return t.flushStatement()
 }
 
@@ -309,6 +313,8 @@ func (t *conflictTokenizer) flushStatement() bool {
 	if len(t.statements) >= maxConflictStatements {
 		return false
 	}
+	// A later list could execute even if the cd or its preceding condition failed.
+	t.changedDir = t.changedDir || t.current[0] == "cd"
 	t.statements = append(t.statements, t.current)
 	t.current = nil
 	return true
@@ -356,28 +362,40 @@ func resolveInitialConflictDir(workDir string) string {
 func evaluateConflictStatement(ctx context.Context, tokens []string, currentDir string) (string, bool, bool) {
 	cmd, rest, stmtDir, tainted := unwrapConflictPrelude(tokens, currentDir)
 	switch {
-	case cmd == "":
-		return currentDir, false, true
-	case cmd == "cd":
+	case tainted || conflictGitDeclaration(cmd, rest):
+		return currentDir, true, false
+	case cmd == "cd" && tokens[0] == "cd":
 		return resolveConflictCD(rest, stmtDir), false, true
-	case cmd == "pushd" || cmd == "popd":
-		return "", false, true
-	case cmd == "xargs":
-		return currentDir, slices.ContainsFunc(rest, isConflictGitProgram), false
+	case cmd == "cd" || cmd == "pushd" || cmd == "popd":
+		return currentDir, true, false
 	case !isConflictGitProgram(cmd):
-		return currentDir, false, true
+		// An unparsed launcher must not hide a second call after an exempt one.
+		return currentDir, slices.ContainsFunc(rest, isConflictGitProgram), false
 	}
-	return evaluateGitConflictCall(ctx, rest, currentDir, stmtDir, tainted)
+	return evaluateGitConflictCall(ctx, rest, currentDir, stmtDir)
+}
+
+// conflictGitDeclaration rejects both bare exports and assignments affecting later calls.
+func conflictGitDeclaration(cmd string, args []string) bool {
+	switch cmd {
+	case "export", "declare", "typeset", "readonly":
+		for i := 0; i < len(args) && i < maxConflictTokens; i++ {
+			if strings.HasPrefix(args[i], "GIT_") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // evaluateGitConflictCall evaluates one git invocation after prelude unwrapping.
-func evaluateGitConflictCall(ctx context.Context, args []string, currentDir, stmtDir string, tainted bool) (string, bool, bool) {
+func evaluateGitConflictCall(ctx context.Context, args []string, currentDir, stmtDir string) (string, bool, bool) {
 	sub, subArgs, gitDir, optTainted := parseGitConflictGlobal(args, stmtDir)
 	triggered, operands, valid := parseConflictSubcommand(sub, subArgs)
 	if !triggered {
 		return currentDir, false, true
 	}
-	if !valid || tainted || optTainted || gitDir == "" {
+	if !valid || optTainted || gitDir == "" {
 		return currentDir, true, false
 	}
 	return currentDir, true, allOperandsLinguistGenerated(ctx, gitDir, operands)
@@ -610,13 +628,13 @@ func isTaintedGitConfigPair(kv string) bool {
 		return true
 	}
 	lower := strings.ToLower(strings.TrimSpace(key))
-	return slices.Contains(conflictTaintedConfigKeys, lower) || strings.HasPrefix(lower, "attr.")
+	return slices.Contains(conflictTaintedConfigKeys, lower) || strings.HasPrefix(lower, "attr.") || strings.HasPrefix(lower, "includeif.")
 }
 
 // parseConflictSubcommand classifies a git subcommand and extracts path operands when conflict-side flags appear.
 func parseConflictSubcommand(sub string, args []string) (bool, []string, bool) {
 	switch sub {
-	case "merge":
+	case "merge", "pull", "rebase", "cherry-pick":
 		return parseConflictMerge(args), nil, false
 	case "checkout", "restore":
 		return parseConflictCheckoutOrRestore(sub, args)
@@ -627,7 +645,7 @@ func parseConflictSubcommand(sub string, args []string) (bool, []string, bool) {
 	}
 }
 
-// parseConflictMerge reports whether git merge arguments select the ours merge strategy.
+// parseConflictMerge reports whether the arguments select the ours merge strategy.
 func parseConflictMerge(args []string) bool {
 	for i := 0; i < len(args) && i < maxConflictTokens; i++ {
 		tok := args[i]

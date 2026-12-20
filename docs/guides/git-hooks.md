@@ -1259,9 +1259,15 @@ for byte in `.config/agent/hooks/block_evasion.py` and rendered into adopted int
 `buildBlockEvasionPY` (`internal/adopt/hooks.go`), refuses:
 
 - `git checkout` and `git restore` with `--ours`, `--theirs` (including unambiguous option prefixes)
-  or the short stage flags `-2` and `-3`;
-- `git checkout-index` with `--stage=2`, `--stage=3`, `--stage 2` or `--stage 3`;
-- `git merge` with `-s ours`, `-sours`, `--strategy=ours` or `--strategy ours`.
+  or stage flags `-2` and `-3` anywhere in a short option bundle such as `-3q`, `-23` or `-3W`.
+- `git checkout-index` with `--stage=2`, `--stage=3`, `--stage 2` or `--stage 3`.
+- `git merge`, `pull`, `rebase` and `cherry-pick` with `--strategy=ours`, `--strategy ours`,
+  `-s ours` or `-sours`. For `cherry-pick`, Git uses `-s` for sign-off. The guard still refuses
+  the literal `-s ours` combination and allows ordinary sign-off such as `cherry-pick -s HEAD`.
+
+The rule looks through the same launchers as the privilege rule, including `nice`, `timeout`,
+`flock`, `command -p` and `env` with options or assignments. An unparsed launcher cannot
+qualify a call for the generated-file exemption.
 
 Per-hunk merge options (`git merge -X ours`, `git merge -X theirs`, `--strategy-option=...`),
 base-stage reads (`git checkout-index --stage=1`), branch checkouts (`git checkout <branch>`),
@@ -1272,16 +1278,21 @@ Generated files take one side at each conflict stop and are regenerated once at 
 `checkout`, `restore` or `checkout-index` command matched by `ConflictSideSource` is therefore
 allowed when every path operand resolves to `linguist-generated` set or `true` in `.gitattributes`,
 queried with a 5-second timeout through `git check-attr -z linguist-generated -- <paths...>` in the
-hook payload's `cwd` (falling back to the process working directory) after applying `cd`, `env -C`
+hook payload's `cwd` (falling back to the process working directory) after applying `cd dir &&`, `env -C`
 and `git -C` directory hops (`allowsGeneratedConflictSide` in
 `internal/agenthook/policy_conflict_side.go`, `allows_generated_conflict_side` in
-`.config/agent/hooks/block_evasion.py` and `internal/adopt/hooks.go`). `git merge -s ours` discards
-an entire parent tree without path operands and is never exempted. The exemption fails closed on
+`.config/agent/hooks/block_evasion.py` and `internal/adopt/hooks.go`). Both guards run Git with
+a fresh environment that excludes user and system Git configuration and system attributes.
+The exemption requires a predictable working directory. Background jobs, pipelines, `||` and
+independent commands after a directory change fail closed. Strategy refusals always apply.
+The exemption also fails closed on
 missing operands, `.` or `..`, existing directories or trailing slashes, globs, braces, pathspec
 magic (`:...`), tilde or backslash escapes, shell expansions, `--pathspec-from-file`,
 `checkout-index -a` or `--stdin`, attribute or repository root overrides (`--git-dir`,
-`--work-tree`, `--attr-source`, `GIT_*`, `-c core.attributesFile`), and any `git check-attr` error
-or timeout. Regression coverage: `TestConflictSideWholeFileRefused`,
+`--work-tree`, `--attr-source`, assigned or exported `GIT_*` variables, `-c core.attributesFile`,
+`-c include.path` and conditional includes), and any `git check-attr` error or timeout.
+Limits are 256 statements, 256 tokens per statement, 256 operands per attribute query and
+64 KiB per output stream. Regression tests include `TestConflictSideWholeFileRefused`,
 `TestConflictSideAllowedAndGeneratedExemption` and `TestConflictSideCwdFallbackAndGitFailure` in
 `internal/agenthook/conflict_side_test.go`, plus
 `TestEmittedInterceptorEnforcesConflictSideAndGeneratedExemption` in

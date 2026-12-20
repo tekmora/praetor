@@ -11,6 +11,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -108,6 +110,12 @@ func conflictRefusedCases() []struct{ name, command string } {
 		{"checkout theirs plain", "git checkout --theirs README.md"},
 		{"checkout ours plain", "git checkout --ours README.md"},
 		{"checkout short 3", "git checkout -3 README.md"},
+		{"checkout 3q", "git checkout -3q f"},
+		{"checkout 23", "git checkout -23 f"},
+		{"checkout 2q", "git checkout -2q f"},
+		{"restore 3W", "git restore -3W f"},
+		{"restore 3q", "git restore -3q f"},
+		{"restore middle digit", "git restore -q3W f"},
 		{"restore ours plain", "git restore --ours src/a.c"},
 		{"restore theirs plain", "git restore --theirs src/a.c"},
 		{"restore short 2", "git restore -2 src/a.c"},
@@ -117,6 +125,13 @@ func conflictRefusedCases() []struct{ name, command string } {
 		{"checkout-index stage=2 plain", "git checkout-index --stage=2 x"},
 		{"checkout-index stage space 3", "git checkout-index -f --stage 3 -- x"},
 		{"merge -s ours", "git merge -s ours main"},
+		{"pull short strategy", "git pull -s ours origin main"},
+		{"pull long strategy", "git pull --strategy=ours"},
+		{"rebase short strategy", "git rebase -s ours main"},
+		{"rebase long strategy", "git rebase --strategy=ours main"},
+		{"cherry-pick short ours", "git cherry-pick -s ours"},
+		{"cherry-pick long strategy", "git cherry-pick --strategy=ours HEAD"},
+		{"chained pull strategy", "git checkout -3 a.pb.go && git pull -sours"},
 		{"merge -sours attached", "git merge -sours main"},
 		{"merge --strategy=ours", "git merge --strategy=ours main"},
 		{"merge --strategy ours", "git merge --strategy ours main"},
@@ -161,6 +176,20 @@ func conflictFailClosedCases() []struct{ name, command string } {
 		{"missing git -C target", "git -C nonexistent_dir checkout --theirs gen.pb.go"},
 		{"git-dir global override", "git --git-dir=.git checkout --theirs gen.pb.go"},
 		{"inline GIT_DIR override", "GIT_DIR=.git git checkout --theirs gen.pb.go"},
+		{"cd background", "cd sub & git checkout -3 local.gen.c"},
+		{"cd pipeline", "cd sub | git checkout -3 local.gen.c"},
+		{"cd on failure", "cd sub || git checkout -3 local.gen.c"},
+		{"cd in pipeline", "true | cd sub && git checkout -3 local.gen.c"},
+		{"cd conditional then list", "false && cd sub; git checkout -3 local.gen.c"},
+		{"unparsed wrapper in chain", "git checkout -3 a.pb.go && nice git checkout -3 f"},
+		{"unparsed env in chain", "git checkout -3 a.pb.go && env -iu X git checkout -3 f"},
+		{"export git", "export GIT_DIR=.git; git checkout -3 a.pb.go"},
+		{"declare git", "declare -x GIT_WORK_TREE=sub && git restore --ours a.pb.go"},
+		{"export existing git", "export GIT_DIR; git checkout -3 a.pb.go"},
+		{"standalone git assignment", "GIT_DIR=.git; git checkout -3 a.pb.go"},
+		{"include config", "git -c include.path=other checkout -3 a.pb.go"},
+		{"conditional include", "git -cIncludeIf.gitdir:./.path=other checkout -3 a.pb.go"},
+		{"unsafe bundle", "git restore -3S a.pb.go"},
 	}
 }
 
@@ -168,6 +197,14 @@ func conflictFailClosedCases() []struct{ name, command string } {
 func conflictAllowedCases() []struct{ name, command string } {
 	return []struct{ name, command string }{
 		{"checkout theirs generated set", "git checkout --theirs gen.pb.go"},
+		{"digit first generated", "git restore -3W a.pb.go"},
+		{"checkout bundle generated", "git checkout -23q a.pb.go"},
+		{"env chdir generated", "env -C sub git restore -3 local.gen.c"},
+		{"export unrelated", "export OTHER=1; git checkout -3 a.pb.go"},
+		{"unrelated config", "git -c color.ui=false checkout -3 a.pb.go"},
+		{"cherry-pick signoff", "git cherry-pick -s HEAD"},
+		{"per-hunk pull", "git pull -X ours"},
+		{"rebase other strategy", "git rebase --strategy=ort main"},
 		{"checkout ours generated nested", "git checkout --ours src/model.pb.go"},
 		{"checkout theirs after dashdash", "git checkout --theirs -- gen.pb.go api_gen.go"},
 		{"checkout operand before flag", "git checkout gen.pb.go --theirs"},
@@ -250,5 +287,122 @@ func TestConflictSideCwdFallbackAndGitFailure(t *testing.T) {
 	goVerdict := policy(t).CommandIn(context.Background(), "git checkout --theirs gen.pb.go", nonRepo)
 	if pyOut.exit == 0 || goVerdict.Outcome != Deny {
 		t.Fatalf("non-repo check-attr did not fail closed: py=%d go=%+v", pyOut.exit, goVerdict)
+	}
+}
+
+// TestConflictSideLaunchers covers every admission wrapper, including nested and absolute launchers.
+func TestConflictSideLaunchers(t *testing.T) {
+	root := conflictSideFixture(t)
+	script, err := filepath.Abs(pythonGuard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	python := testsupport.PythonInterpreter(t)
+	for _, prefix := range []string{
+		"nice", "nice -n 10", "timeout 5", "stdbuf -o L", "ionice -c 2", "flock -w 1 lock",
+		"chrt 1", "taskset 1", "systemd-run --user -p MemoryHigh=1G --", "xargs -n 1",
+		"command -p", "time -p", "builtin", "exec -a name", "nohup", "setsid",
+		"env --ignore-environment", "env --", "env -", "env -i --", "env -iu X",
+		"env -ivu X", "env -iC sub", "env --debug", "env -S 'nice -n 1'",
+		"env -S", "env --split-string", "env -S nice", "xargs --replace", "xargs --max-lines",
+		"/usr/bin/env A=1 timeout -s TERM 5 /usr/bin/nice -n 10",
+	} {
+		t.Run(prefix, func(t *testing.T) {
+			assertConflictParity(t, python, script, root, root, prefix+" git checkout --theirs f", false)
+		})
+	}
+}
+
+// TestConflictSideLimits exercises tokens and statements at the hook and operands directly.
+// A 256-token statement cannot contain 256 operands plus the git invocation.
+func TestConflictSideLimits(t *testing.T) {
+	root := conflictSideFixture(t)
+	script, err := filepath.Abs(pythonGuard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	python := testsupport.PythonInterpreter(t)
+	for _, count := range []int{255, 256, 257} {
+		t.Run(strconv.Itoa(count), func(t *testing.T) {
+			want := count <= 256
+			tokens := "git checkout -3" + strings.Repeat(" a.pb.go", count-3)
+			statements := strings.Repeat(":;", count-1) + "git checkout -3 a.pb.go"
+			assertConflictParity(t, python, script, root, root, tokens, want)
+			assertConflictParity(t, python, script, root, root, statements, want)
+			checkConflictOperands(t, root, slices.Repeat([]string{"a.pb.go"}, count), want)
+		})
+	}
+}
+
+// TestConflictSideAttrOutput constructs 256 NUL-delimited records totaling exactly 64 KiB, plus or minus one byte.
+func TestConflictSideAttrOutput(t *testing.T) {
+	root := conflictSideFixture(t)
+	const padding = 256 - len(".pb.go\x00linguist-generated\x00set\x00")
+	for _, delta := range []int{-1, 0, 1} {
+		t.Run(strconv.Itoa(maxConflictAttrBytes+delta), func(t *testing.T) {
+			ops := slices.Repeat([]string{strings.Repeat("a", padding) + ".pb.go"}, 256)
+			ops[0] = strings.Repeat("a", padding+delta) + ".pb.go"
+			checkConflictOperands(t, root, ops, delta <= 0)
+		})
+	}
+}
+
+func checkConflictOperands(t *testing.T, root string, ops []string, want bool) {
+	t.Helper()
+	if got := allOperandsLinguistGenerated(t.Context(), root, ops); got != want {
+		t.Errorf("Go generated operands: got %v, want %v", got, want)
+	}
+	runConflictModule(t, root, commandPayload(t, map[string]any{"ops": ops, "want": want}), `
+data = json.load(sys.stdin)
+assert guard["all_operands_linguist_generated"](sys.argv[2], data["ops"]) == data["want"]
+`)
+}
+
+// TestConflictSideAttrIsolation inspects child arguments without pointing Git at user configuration.
+func TestConflictSideAttrIsolation(t *testing.T) {
+	data := commandPayload(t, map[string]any{"args": util.GitProbeArgs("check-attr", "-z", "linguist-generated", "--", "f")})
+	runConflictModule(t, conflictSideFixture(t), data, `
+from unittest.mock import patch
+with patch("subprocess.run") as run:
+    guard["run_conflict_check_attr"](sys.argv[2], ["f"])
+    args, kwargs = run.call_args
+    assert kwargs["env"] == {
+        "PATH": os.environ["PATH"], "LANG": "C.UTF-8",
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_ATTR_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
+        "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1",
+    }
+    assert args[0] == ["git", *json.load(sys.stdin)["args"]]
+    assert kwargs["timeout"] == 5
+`)
+}
+
+func runConflictModule(t *testing.T, root string, data []byte, program string) {
+	t.Helper()
+	script := filepath.Join(t.TempDir(), "conflict.py")
+	source := "import json, os, runpy, sys\nguard = runpy.run_path(sys.argv[1])\n" + program
+	if err := os.WriteFile(script, []byte(source), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	result := runGuardScript(t, testsupport.PythonInterpreter(t), script, data, []string{pythonGuard, root}, conflictGuardEnv())
+	if result.exit != 0 {
+		t.Fatalf("Python conflict guard: %s", result.stderr)
+	}
+}
+
+// TestConflictSidePatternBinding removes the declaration's list entry while leaving other rules intact.
+func TestConflictSidePatternBinding(t *testing.T) {
+	source, err := os.ReadFile(pythonGuard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutant := strings.Replace(strings.ReplaceAll(string(source), "\r\n", "\n"), "    CONFLICT_SIDE_PATTERN,\n", "", 1)
+	script := filepath.Join(t.TempDir(), "missing.py")
+	if err := os.WriteFile(script, []byte(mutant), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	result := runGuardScript(t, testsupport.PythonInterpreter(t), script, nil, nil, conflictGuardEnv())
+	if result.exit == 0 || !bytes.Contains(result.stderr, []byte("missing conflict-side rule")) {
+		t.Fatalf("missing conflict-side binding: exit %d, stderr %s", result.exit, result.stderr)
 	}
 }
