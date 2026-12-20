@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@proton.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: fixed
+title: "A branch that merges main pushes again: the pre-push signature and commit-message checks leave out commits published on the push target's default branch, and still check your own"
+issue: "#1965, #2076, #2128"

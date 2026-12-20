@@ -2128,6 +2128,84 @@ print("fixture hook self-tests passed")
         finally:
             os.chdir(original)
 
+    def setup_target_main_merge_message_fixture(self):
+        """Set up origin main with a 74-column commit merged into topic; return fixture SHAs."""
+        origin = Path(self.temp.name) / "origin.git"
+        command(self.repo, "git", "init", "--bare", "-q", "-b", "main", str(origin))
+        command(self.repo, "git", "remote", "add", "origin", str(origin))
+        command(self.repo, "git", "push", "-q", "-u", "origin", "main")
+
+        command(self.repo, "git", "checkout", "-q", "-b", "topic")
+        self.write("topic.txt", "topic\n")
+        command(self.repo, "git", "commit", "-q", "-s", "-m", "feat: start topic branch")
+        topic_base = command(self.repo, "git", "rev-parse", "HEAD").stdout.decode().strip()
+
+        command(self.repo, "git", "checkout", "-q", "main")
+        body_74 = ("word " * 14) + "abcd"
+        self.write("main_squash.txt", "main\n")
+        command(
+            self.repo, "git", "-c", "user.name=GitHub", "-c", "user.email=noreply@github.com",
+            "commit", "-q", "-s", "--no-verify",
+            "-m", f"feat: squash commit on origin main\n\n{body_74}",
+        )
+        main_wide = command(self.repo, "git", "rev-parse", "HEAD").stdout.decode().strip()
+        # The forge publishes its squash commit: origin takes it by fetch, so no client pre-push hook judges it.
+        command(origin, "git", "fetch", "-q", str(self.repo), "main:main")
+        command(self.repo, "git", "fetch", "-q", "origin")
+
+        command(self.repo, "git", "checkout", "-q", "topic")
+        merge_msg = "Merge remote-tracking branch 'origin/main' into topic\n\nSigned-off-by: Hook Test <hook@example.test>"
+        command(
+            self.repo, "git", "merge", "--no-ff", "-q", "--no-verify",
+            "-m", merge_msg, "origin/main",
+        )
+        merge_sha = command(self.repo, "git", "rev-parse", "HEAD").stdout.decode().strip()
+        return origin, topic_base, main_wide, merge_sha, body_74
+
+    def test_commit_message_range_skips_target_default_branch_merged_into_pr_branch(self):
+        """Merging target-remote main skips main's commits while still judging own commits."""
+        origin, topic_base, _, merge_sha, body_74 = self.setup_target_main_merge_message_fixture()
+        original = Path.cwd()
+        try:
+            os.chdir(self.repo)
+            hooks.check_commit_message_range(topic_base, merge_sha, remote="origin")
+            hooks.check_commit_message_range(topic_base, merge_sha, remote=str(origin))
+
+            # Fallback to local refs/remotes/origin/HEAD symref when remote HEAD symref unavailable.
+            main_tip = command(self.repo, "git", "rev-parse", "refs/remotes/origin/main").stdout.decode().strip()
+            (origin / "HEAD").write_text(main_tip + "\n", encoding="utf-8")
+            command(self.repo, "git", "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+            hooks.check_commit_message_range(topic_base, merge_sha, remote="origin")
+
+            # Own commit in the same range with a 74-column body line is still refused.
+            self.write("own_wide.txt", "own\n")
+            command(
+                self.repo, "git", "commit", "-q", "-s", "--no-verify",
+                "-m", f"feat: own overwide commit\n\n{body_74}",
+            )
+            own_wide = command(self.repo, "git", "rev-parse", "HEAD").stdout.decode().strip()
+            with self.assertRaises(HookError):
+                hooks.check_commit_message_range(topic_base, own_wide, remote="origin")
+        finally:
+            os.chdir(original)
+
+    def test_commit_message_range_unresolvable_target_default_refuses_and_prints_reason(self):
+        """When neither remote HEAD nor local symref resolves, commit check fails closed and says why."""
+        origin, topic_base, main_wide, merge_sha, _ = self.setup_target_main_merge_message_fixture()
+        (origin / "HEAD").write_text(main_wide + "\n", encoding="utf-8")
+        command(self.repo, "git", "update-ref", "--no-deref", "-d", "refs/remotes/origin/HEAD", ok=False)
+
+        original = Path.cwd()
+        try:
+            os.chdir(self.repo)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                with self.assertRaises(HookError):
+                    hooks.check_commit_message_range(topic_base, merge_sha, remote="origin")
+            self.assertIn("target default branch unresolved for origin", out.getvalue())
+            self.assertIn("remote HEAD symref unavailable", out.getvalue())
+        finally:
+            os.chdir(original)
+
     def test_ci_workflow_enforces_commit_message_policy_on_main_push(self):
         """ci.yml requires forge check-commits on push to main with BEFORE_SHA and --first-parent.
 
@@ -2908,7 +2986,7 @@ class SignaturePublished(unittest.TestCase):
         with mock.patch("hooks.other_remote_refs", return_value=["same"]) as refs:
             self.assertEqual(hooks.with_stable_remote_refs(["upstream"], action), "result")
         action.assert_called_once_with(["same"])
-        self.assertEqual(refs.call_args_list, [mock.call(["upstream"])] * 2)
+        self.assertEqual(refs.call_args_list, [mock.call(["upstream"], target=None)] * 2)
 
     def test_stable_remote_refs_changes_once_then_retries(self):
         """A concurrent fetch discards the stale result and checks the new snapshot."""
@@ -3026,6 +3104,165 @@ class SignaturePublished(unittest.TestCase):
                         self.assertRaisesRegex(HookError, f"{own[:12]}.*no signature"):
                     hooks.check_signature_range(base, own, remote="origin")
                 self.assertIn("at least 1 published commit(s)", out.getvalue())
+
+    @contextlib.contextmanager
+    def _target_main_ssh_fixture(self):
+        """Build an isolated real-Git SSH-signing fixture where topic merges target-remote main."""
+        if shutil.which("ssh-keygen") is None:
+            self.skipTest("ssh-keygen unavailable; real SSH signature fixture requires OpenSSH")
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        with tempfile.TemporaryDirectory(prefix="signature-target-main-") as temp:
+            root = Path(temp)
+            repo, origin = root / "repo", root / "origin.git"
+            repo.mkdir()
+            for key_name in ("own_key", "unknown_key"):
+                subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(root / key_name)],
+                               check=True, timeout=30)
+            allowed = root / "allowed_signers"
+            allowed.write_text("own@example.test " + (root / "own_key.pub").read_text(encoding="utf-8"),
+                               encoding="utf-8")
+            common.run(["git", "init", "--bare", "-q", "-b", "main", str(origin)], cwd=root, env=env)
+
+            def git_repo(*args, **kwargs):
+                """Run local Git inside the isolated fixture repository."""
+                return common.git(*args, cwd=repo, env=env, **kwargs)
+
+            def run_repo(args, **kwargs):
+                """Run hook subprocesses inside the isolated fixture repository."""
+                return common.run(args, cwd=repo, env=env, **kwargs)
+
+            self._seed_target_main_ssh_repo(repo, origin, root, allowed, git_repo)
+            topic_base = git_repo("rev-parse", "topic~1").decode().strip()
+            main_squash = git_repo("rev-parse", "refs/remotes/origin/main").decode().strip()
+            merge_sha = git_repo("rev-parse", "topic").decode().strip()
+            with mock.patch("hooks.git", side_effect=git_repo), \
+                    mock.patch("hooks.run", side_effect=run_repo):
+                yield repo, origin, root, git_repo, topic_base, main_squash, merge_sha
+
+    def _seed_target_main_ssh_repo(self, repo, origin, root, allowed, git_repo):
+        """Populate main with an unknown-key commit and merge origin/main into signed topic."""
+        git_repo("init", "-q", "-b", "main")
+        for key, value in (("user.name", "Own Dev"), ("user.email", "own@example.test"),
+                           ("gpg.format", "ssh"), ("gpg.ssh.allowedSignersFile", str(allowed)),
+                           ("user.signingkey", str(root / "own_key")), ("commit.gpgsign", "true")):
+            git_repo("config", key, value)
+        git_repo("remote", "add", "origin", str(origin))
+        (repo / "README.md").write_text("# Signed fixture\n", encoding="utf-8")
+        git_repo("add", "README.md")
+        git_repo("commit", "-q", "-m", "chore: seed main")
+        git_repo("push", "-q", "-u", "origin", "main")
+        git_repo("checkout", "-q", "-b", "topic")
+        (repo / "topic.txt").write_text("topic\n", encoding="utf-8")
+        git_repo("add", "topic.txt")
+        git_repo("commit", "-q", "-m", "feat: signed topic work")
+        git_repo("checkout", "-q", "main")
+        (repo / "squash.txt").write_text("squash\n", encoding="utf-8")
+        git_repo("add", "squash.txt")
+        git_repo("-c", "user.name=GitHub", "-c", "user.email=noreply@github.com",
+                 "-c", f"user.signingkey={root / 'unknown_key'}",
+                 "commit", "-q", "-m", "feat: forge squash commit")
+        git_repo("push", "-q", "origin", "main")
+        git_repo("checkout", "-q", "topic")
+        git_repo("merge", "--no-ff", "-q", "-m", "Merge origin/main into topic", "origin/main")
+
+    def test_signature_target_default_branch_merge_with_unknown_key_passes_and_names_ref(self):
+        """Branch merging target-remote main with unknown-key commit passes and names excluded SHA."""
+        with self._target_main_ssh_fixture() as (_, origin, _, git_repo, topic_base, main_squash, merge_sha):
+            self.assertEqual(git_repo("log", "-1", "--format=%G?", main_squash).decode().strip(), "U")
+            self.assertEqual(git_repo("log", "-1", "--format=%G?", merge_sha).decode().strip(), "G")
+            for target in ("origin", str(origin)):
+                with self.subTest(target=target), contextlib.redirect_stdout(io.StringIO()) as out:
+                    hooks.check_signature_range(topic_base, merge_sha, remote=target)
+                output = out.getvalue()
+                self.assertIn(f"1 published commit(s) in {topic_base[:12]}..{merge_sha[:12]} left out", output)
+                self.assertIn(main_squash, output)
+                self.assertIn("1 commit(s) in", output)
+
+            # Fallback to local refs/remotes/origin/HEAD symref when remote HEAD symref unavailable.
+            (origin / "HEAD").write_text(main_squash + "\n", encoding="utf-8")
+            git_repo("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                hooks.check_signature_range(topic_base, merge_sha, remote="origin")
+            self.assertIn(main_squash, out.getvalue())
+
+    def test_signature_target_default_branch_merge_refuses_unsigned_own_commit(self):
+        """Unsigned own commit in the same pushed range as merged target main is still refused."""
+        with self._target_main_ssh_fixture() as (repo, _, _, git_repo, topic_base, main_squash, _):
+            (repo / "unsigned.txt").write_text("unsigned\n", encoding="utf-8")
+            git_repo("add", "unsigned.txt")
+            git_repo("commit", "-q", "--no-gpg-sign", "-m", "feat: unsigned own commit")
+            unsigned_own = git_repo("rev-parse", "HEAD").decode().strip()
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    self.assertRaises(HookError) as ctx:
+                hooks.check_signature_range(topic_base, unsigned_own, remote="origin")
+            self.assertIn(unsigned_own[:12], str(ctx.exception))
+            self.assertIn("no signature", str(ctx.exception))
+            self.assertNotIn(main_squash[:12], str(ctx.exception))
+
+    def test_signature_target_default_branch_retains_own_committer_unsigned_commit(self):
+        """Own-committer unsigned commit stays checked even when reachable from target default branch."""
+        with self._target_main_ssh_fixture() as (repo, _, _, git_repo, topic_base, main_squash, _):
+            git_repo("checkout", "-q", "main")
+            (repo / "own_on_main.txt").write_text("own\n", encoding="utf-8")
+            git_repo("add", "own_on_main.txt")
+            git_repo("commit", "-q", "--no-gpg-sign", "-m", "feat: own unsigned commit on main")
+            own_on_main = git_repo("rev-parse", "HEAD").decode().strip()
+            git_repo("push", "-q", "origin", "main")
+            git_repo("checkout", "-q", "topic")
+            git_repo("merge", "--no-ff", "-q", "-m", "Merge updated origin/main", "origin/main")
+            merge2 = git_repo("rev-parse", "HEAD").decode().strip()
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    self.assertRaises(HookError) as ctx:
+                hooks.check_signature_range(topic_base, merge2, remote="origin")
+            self.assertIn(own_on_main[:12], str(ctx.exception))
+            self.assertNotIn(main_squash[:12], str(ctx.exception))
+
+    def test_signature_unresolvable_target_default_refuses_and_prints_reason(self):
+        """Unresolvable target default ref keeps refusal of unverifiable commit and prints reason."""
+        with self._target_main_ssh_fixture() as (_, origin, _, git_repo, topic_base, main_squash, merge_sha):
+            # 1. Missing local tracking ref for remote's advertised default branch.
+            git_repo("update-ref", "-d", "refs/remotes/origin/main")
+            with contextlib.redirect_stdout(io.StringIO()) as out, \
+                    self.assertRaises(HookError) as ctx:
+                hooks.check_signature_range(topic_base, merge_sha, remote="origin")
+            self.assertIn(main_squash[:12], str(ctx.exception))
+            self.assertIn("local tracking ref refs/remotes/origin/main missing", out.getvalue())
+
+            # 2. Remote HEAD symref unavailable and local refs/remotes/origin/HEAD unset.
+            git_repo("update-ref", "refs/remotes/origin/main", main_squash)
+            (origin / "HEAD").write_text(main_squash + "\n", encoding="utf-8")
+            git_repo("update-ref", "--no-deref", "-d", "refs/remotes/origin/HEAD")
+            with contextlib.redirect_stdout(io.StringIO()) as out, \
+                    self.assertRaises(HookError) as ctx:
+                hooks.check_signature_range(topic_base, merge_sha, remote="origin")
+            self.assertIn(main_squash[:12], str(ctx.exception))
+            self.assertIn("remote HEAD symref unavailable", out.getvalue())
+
+            # 3. Local refs/remotes/origin/HEAD pointing to checkpoint/* is refused as baseline.
+            git_repo("update-ref", "refs/remotes/origin/checkpoint/wip", main_squash)
+            git_repo("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/checkpoint/wip")
+            with contextlib.redirect_stdout(io.StringIO()) as out, \
+                    self.assertRaises(HookError) as ctx:
+                hooks.check_signature_range(topic_base, merge_sha, remote="origin")
+            self.assertIn(main_squash[:12], str(ctx.exception))
+            self.assertIn("names checkpoint ref", out.getvalue())
+
+    def test_published_target_default_bound_and_unconfigured_remote_fail_closed(self):
+        """Combined target and other-remote refs obey MAX_COMMIT_MESSAGE_COMMITS; unknown remote logs note."""
+        with self._target_main_ssh_fixture() as (_, _, _, git_repo, topic_base, main_squash, merge_sha):
+            # A target no configured remote names adds no published ref and says why.
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertIsNone(hooks.target_default_ref("unconfigured-remote"))
+            self.assertIn("remote not configured locally", out.getvalue())
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(hooks.other_remote_refs([], remote="unconfigured-remote"), [])
+
+            git_repo("remote", "add", "upstream", "https://example.invalid/upstream.git")
+            git_repo("update-ref", "refs/remotes/upstream/topic", topic_base)
+            with mock.patch("hooks.MAX_COMMIT_MESSAGE_COMMITS", 1), \
+                    self.assertRaisesRegex(HookError, "remote tracking refs exceed 1"):
+                hooks.other_remote_refs(["upstream"], remote="origin")
 
 
 class SnapshotRefs(unittest.TestCase):
