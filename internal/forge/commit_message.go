@@ -183,24 +183,28 @@ func quoteSubject(subject string) string {
 }
 
 // A hyphen starts a word boundary, so each model family also matches versioned IDs.
-const attributionTool = `\b(?:claude|anthropic|openai|chatgpt|gpt|codex|gemini|copilot|cursor|opencode|antigravity|agy)\b`
+const attributionTool = `\b(?:claude|anthropic|openai|chatgpt|gpt|codex|gemini|copilot|cursor|opencode|antigravity|agy|windsurf|aider|cline)\b`
 
 // A producer claim starts a sentence or directly describes the change. A client
 // named as a lane also counts without a producing verb.
 const (
-	producerClient = `\b(?:by|in|with)\s+(?:(?:an?|the)\s+)?` + attributionTool
-	changeSubject  = `\b(?:this|the)\s+(?:change|commit|patch|pr|pull request|fix)\s+(?:(?:was|is|has been)\s+)?`
+	namedClient   = `(?:(?:an?|the)\s+)?` + attributionTool
+	clientLane    = `\b(?:on|by|in|with)\s+` + namedClient + `(?:\s+and\s+` + namedClient + `)*\s+lanes?\b`
+	laneCredit    = `\blane(?:\s+(?:round\s+)?[\w.-]+)?\s*\(\s*` + attributionTool + `(?:-[\w.]+)*\s*\)`
+	producer      = `(?:implemented|drafted|written|generated|produced|authored)\s+(?:` + clientLane + `|(?:by|in|with)\s+` + namedClient + `)`
+	changeSubject = `\b(?:this|the)\s+(?:change|commit|patch|pr|pull\s+request|fix)\s+(?:(?:was|is|has\s+been)\s+)?`
 )
 
 var (
 	attributionToolRegex = regexp.MustCompile(`(?i)` + attributionTool)
-	// Only Co-authored-by accepts a missing colon. Lane-Exemption holds a ledger ID.
-	attributionKeyRegex = regexp.MustCompile(`(?i)^(?:co-authored-by(?::|\s)|(?:lane|assisted-by|generated-by|co-developed-by|produced-by):)`)
+	// Only co-author keys accept a missing colon. Lane-Exemption holds a ledger ID.
+	attributionKeyRegex = regexp.MustCompile(`(?i)^(?:(co-?authored-by)(?:\s*:|\s)|(?:lane|assisted-by|generated-by|co-developed-by|produced-by)\s*:)`)
+	laneLabelRegex      = regexp.MustCompile(`(?i)^lane\s*:\s*lane-\w+(?:-\w+)*(?:,\s*judged\.?)?$`)
 
-	producerRegex = regexp.MustCompile(`(?i)(?:^|[.!?]\s+|` + changeSubject + `)` +
-		`(?:implemented|drafted|written|generated|produced|authored)\s+` + producerClient)
-	laneClientRegex = regexp.MustCompile(`(?i)` + producerClient + `\s+lane\b`)
-	laneModelRegex  = regexp.MustCompile(`(?i)\blane\s*\(\s*(?:(?:gemini|gpt)-\d|claude-[a-z])[\w.-]*\s*\)`)
+	// Capture the verb after a sentence boundary so the diagnostic skips the
+	// preceding sentence's punctuation, even when it ends on another line.
+	producerRegex = regexp.MustCompile(`(?i)(?:^|[.!?]\s+)(` + producer + `)|` +
+		changeSubject + producer + `|` + clientLane + `|` + laneCredit)
 
 	// generatedFooterRegex matches a footer line opening with generated or created with/by.
 	generatedFooterRegex = regexp.MustCompile(`(?i)^(?:<!--\s*|[-*]\s*|[#>\s]*)*(?:generated|created)\s+(?:with|by)\b`)
@@ -208,15 +212,15 @@ var (
 
 // isToolTrailer checks the unfolded value. Bot identities also fail the co-author rule.
 func isToolTrailer(line string) bool {
-	key := attributionKeyRegex.FindString(line)
-	if key == "" {
+	key := attributionKeyRegex.FindStringSubmatch(line)
+	if key == nil || laneLabelRegex.MatchString(line) {
 		return false
 	}
-	value := line[len(key):]
+	value := line[len(key[0]):]
 	if attributionToolRegex.MatchString(value) {
 		return true
 	}
-	return strings.HasPrefix(strings.ToLower(key), "co-authored-by") && strings.Contains(strings.ToLower(value), "[bot]")
+	return key[1] != "" && strings.Contains(strings.ToLower(value), "[bot]")
 }
 
 // appendAttributionError adds a refusal error for line if not already present in seen.
@@ -311,8 +315,8 @@ func commitLinesOverBound(message, check string) string {
 		"check its %s in part", maxCommitMessageLines, check)
 }
 
-// attributionLineErrors checks footer markers on the original line and producer
-// claims on the corresponding line of prose outside fences and inline code.
+// attributionLineErrors checks footer markers on original lines and reports
+// each producer claim on the physical line where it starts.
 func attributionLineErrors(message string, seen map[string]struct{}) []string {
 	lines := strings.Split(message, "\n")
 	// Whitespace-only lines also end paragraphs for the shared code span reader.
@@ -321,24 +325,51 @@ func attributionLineErrors(message string, seen map[string]struct{}) []string {
 			lines[i] = ""
 		}
 	}
-	prose := strings.Split(referenceProse(lines), "\n")
+	credits := producerLines(strings.Split(referenceProse(lines), "\n"))
 	var errs []string
 	for i := 0; i < len(lines) && i < maxCommitMessageLines; i++ {
 		line := strings.TrimRight(lines[i], "\r")
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "🤖") || generatedFooterRegex.MatchString(trimmed) || namesProducer(prose[i]) {
+		if strings.HasPrefix(trimmed, "🤖") || generatedFooterRegex.MatchString(trimmed) || credits[i] {
 			errs = appendAttributionError(errs, seen, line)
 		}
 	}
 	return errs
 }
 
-// namesProducer treats the description after a Conventional Commit prefix as
-// the start of a sentence.
-func namesProducer(line string) bool {
-	line = strings.TrimSpace(line)
-	if subject := commitSubjectRegex.FindStringSubmatch(line); subject != nil {
-		line = subject[1]
+// producerLines joins soft wraps after masking. Blank lines and masked fences
+// separate paragraphs. A Conventional Commit description starts a sentence.
+func producerLines(prose []string) []bool {
+	credits := make([]bool, len(prose))
+	start := 0
+	for i := 0; i < len(prose) && i < maxCommitMessageLines; i++ {
+		prose[i] = strings.TrimSpace(prose[i])
+		if prose[i] == "" {
+			start = i + 1
+			continue
+		}
+		if i+1 < len(prose) && strings.TrimSpace(prose[i+1]) != "" {
+			continue
+		}
+		if subject := commitSubjectRegex.FindStringSubmatch(prose[start]); subject != nil {
+			prose[start] = subject[1]
+		}
+		markProducerLines(strings.Join(prose[start:i+1], "\n"), credits[start:i+1])
 	}
-	return producerRegex.MatchString(line) || laneClientRegex.MatchString(line) || laneModelRegex.MatchString(line)
+	return credits
+}
+
+// markProducerLines keeps soft newlines as whitespace for the matcher and
+// counts each newline only once when mapping byte offsets back to lines.
+// Both public checks reject text above maxReferenceTextBytes.
+func markProducerLines(paragraph string, credits []bool) {
+	matches := producerRegex.FindAllStringSubmatchIndex(paragraph, maxReferenceTextBytes)
+	line, offset := 0, 0
+	for i := 0; i < len(matches) && i < maxReferenceTextBytes; i++ {
+		match := matches[i]
+		start := max(match[0], match[2])
+		line += strings.Count(paragraph[offset:start], "\n")
+		credits[line] = true
+		offset = start
+	}
 }

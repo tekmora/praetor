@@ -468,6 +468,7 @@ func TestCommitAndPRAttribution(t *testing.T) {
 	}
 }
 
+// checkCommitAndPRAttribution expects identical diagnostics on otherwise valid inputs.
 func checkCommitAndPRAttribution(t *testing.T, subject, checklist, body string, refuse bool) {
 	t.Helper()
 	var want []string
@@ -485,6 +486,92 @@ func checkCommitAndPRAttribution(t *testing.T, subject, checklist, body string, 
 	}
 }
 
+// TestCommitAndPRLaneAttribution distinguishes client credits from routing and labels.
+func TestCommitAndPRLaneAttribution(t *testing.T) {
+	const subject = "fix: clear a stale codex window"
+	checklist := prChecklistBoxes + fencedReceipt(t, "~~~receipt", "~~~")
+	for _, tc := range []struct {
+		name, body string
+		refuse     bool
+	}{
+		{"shared lanes", "The changes were drafted on the agy and Codex lanes.", true},
+		{"lane round", "Lane round engine-admit-r1 (codex).", true},
+		{"lane ID", "Lane engine-f5-r8 (codex) wrote it.", true},
+		{"draft by ID", "Draft by lane ops-card-r1 (gemini-3.8-flash-high);", true},
+		{"written on", "Written on the Codex lane.", true},
+		{"produced on", "Produced on the agy lane.", true},
+		{"by clients", "Work by the agy and Codex lanes.", true},
+		{"in clients", "Work in the agy and Codex and Gemini lanes.", true},
+		{"with clients", "Work with Codex and Gemini lanes.", true},
+		{"lane held job", "The Codex lane held one job.", false},
+		{"model routing", "Route the model to the Codex lane.", false},
+		{"neutral round", "Lane round release-2 (review only).", false},
+		{"client in label", "Lane: lane-codex-stale-marker-fix-20261220", false},
+		{"judged label", "Lane: lane-codex-stale-marker-fix-20261220, judged.", false},
+		{"outside label", "Lane: lane-codex-fix Codex, judged.", true},
+		{"after suffix", "Lane: lane-codex-fix, judged by Gemini.", true},
+		{"other key", "Assisted-by: lane-codex-fix", true},
+		{"windsurf", "Drafted by Windsurf.", true},
+		{"aider", "Written with Aider.", true},
+		{"cline", "Implemented in Cline.", true},
+		{"coauthored", "Coauthored-by: Codex", true},
+		{"coauthored bot", "Coauthored-by : helper[bot]", true},
+		{"spaced colon", "Assisted-by : Gemini", true},
+		{"human", "Coauthored-by : Jane Doe", false},
+		{"wrapped input", "We handle errors\nproduced by OpenAI.", false},
+		{"paragraph break", "Implemented by\n \t\na Codex lane.", false},
+		{"fence break", "Written by\n~~~\nexample\n~~~\nCodex.", false},
+		{"masked round", "Example: `Lane round x\n(codex)`.", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkCommitAndPRAttribution(t, subject, checklist, tc.body, tc.refuse)
+		})
+	}
+}
+
+// Move each claim across the wrap column one byte at a time. A width or
+// checklist finding alone must never satisfy the attribution assertion.
+func TestCommitAndPRAttributionWraps(t *testing.T) {
+	for _, claim := range []string{
+		"Implemented by a Codex lane.", "A lane (gpt-6.3-astra) did the work.",
+		"Drafted on the agy and Codex lanes.", "Lane round engine-r1 (codex).",
+		"Lane engine-r1 (codex) wrote it.", "Draft by lane ops-r1 (gemini-3.8-flash-high);",
+		"Written on the Codex lane.", "Produced on the agy lane.",
+	} {
+		t.Run(claim, func(t *testing.T) {
+			for offset := 0; offset < maxCommitBodyColumns; offset++ {
+				body := strings.Repeat("x", offset) + ". " + claim
+				if len(body) > maxCommitBodyColumns {
+					split := strings.LastIndexByte(body[:maxCommitBodyColumns+1], ' ')
+					body = body[:split] + "\n" + body[split+1:]
+				}
+				assertWrappedAttribution(t, body)
+			}
+		})
+	}
+}
+
+// assertWrappedAttribution requires a credit finding on both public paths.
+func assertWrappedAttribution(t *testing.T, body string) {
+	t.Helper()
+	commit, err := AnalyzeCommit("fix: wrap\n\n" + body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr, err := ValidatePRChecklist(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasAttributionFinding(commit.Errors) || !hasAttributionFinding(pr.Errors) {
+		t.Errorf("escaped %q: commit %v, PR %v", body, commit.Errors, pr.Errors)
+	}
+}
+
+// hasAttributionFinding distinguishes attribution from unrelated validation errors.
+func hasAttributionFinding(errs []string) bool {
+	return slices.ContainsFunc(errs, func(err string) bool { return strings.HasPrefix(err, "no tool attribution") })
+}
+
 // A PR can consist of a single paragraph. Missing checklist errors must not
 // obscure the attribution finding, even when a trailer starts with indentation.
 func TestValidatePRAttribution_Boundary(t *testing.T) {
@@ -492,6 +579,11 @@ func TestValidatePRAttribution_Boundary(t *testing.T) {
 		{"single paragraph", "Lane: Codex", "Lane: Codex"},
 		{"indented lane", "Order: X\n Lane: Codex", " Lane: Codex"},
 		{"early prose", "Written by agy.\n\nMore text.", "Written by agy."},
+		{"wrapped client", "Implemented by\na Codex lane.", "Implemented by"},
+		{"wrapped model", "A lane\n(gpt-6.3-astra) did the work.", "A lane"},
+		{"later sentence", "Details.\nWritten\non the Codex lane.", "Written"},
+		{"wrapped change", "Notes about this pull\nrequest. The patch\nwas drafted by\nAider.", "request. The patch"},
+		{"wrapped round", "Notes.\r\nLane round\r\nengine-r1\r\n(codex).", "Lane round"},
 		{"after fence", "```\nExample\n```\nWritten by Codex.", "Written by Codex."},
 		{"after span", "`Example\nends here`\nWritten by Codex.", "Written by Codex."},
 		{"separate paragraphs", "`Example\n\nWritten by Codex.\n`", "Written by Codex."},

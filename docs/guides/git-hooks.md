@@ -843,25 +843,36 @@ lines that start with `#`, and the scissors line with everything after it. A mes
 1 MiB, or of more than 100000 lines before the scissors line, is refused, not checked in part
 (`TestCleanCommitMessage_Boundary_LineBound`). Commit body lines must wrap at 72 columns under the fleet text rule; widths count Unicode characters (runes), not bytes. A refusal names the line number and its width. Subjects, `Token: value` trailers (including `Signed-off-by:` and `Co-authored-by:`), fenced code blocks, lines containing a single URL, path or command without spaces, and quoted lines starting with `>` followed by a space are exempt from the width check. The boundary and exception tests live in `internal/forge/commit_message_test.go`; `TestForgeCheckMessage_BodyWidth` exercises the hook command. Pull request bodies keep each paragraph on one physical line instead.
 
-Commit messages, including squash messages, and pull request bodies share the fleet attribution
-check in `internal/forge/commit_message.go`. In the final paragraph, the check joins indented
-continuations and rejects `Lane:`, `Assisted-by:`, `Generated-by:`, `Co-developed-by:`,
-`Produced-by:` and `Co-authored-by:` trailers that name a coding client or model. The names
-include `claude`, `anthropic`, `openai`, `chatgpt`, `gpt`, `codex`, `gemini`, `copilot`, `cursor`,
-`opencode`, `antigravity` and `agy`, including versioned model IDs. The co-author rule also
-rejects bot identities such as `[bot]`. Human co-authors, sign-offs, plain lane IDs and
-`Lane-Exemption:` ledger IDs remain valid.
+Commit messages, including squash messages, and pull request bodies share the attribution
+check in `internal/forge/commit_message.go`.
 
-The check rejects a client credit at the start of a line or sentence (`Written by Codex.`)
-or attached to the change itself (`The patch was produced by OpenAI.`). A subject such as
-`fix: handle errors produced by OpenAI` passes. A credit can also name a client lane
-(`by an agy lane`) or put a model ID in parentheses after `lane`.
+**Trailers** are checked only in the final paragraph, after joining indented continuations.
+The check rejects `Lane:`, `Assisted-by:`, `Generated-by:`, `Co-developed-by:`, `Produced-by:`,
+`Co-authored-by:` and `Coauthored-by:` values naming a client or model. It accepts spaces
+before the colon and recognizes co-author keys even without a colon. Co-author values
+containing `[bot]` also fail. Matching ignores case and includes versioned IDs for
+`claude`, `anthropic`, `openai`, `chatgpt`, `gpt`, `codex`, `gemini`, `copilot`, `cursor`,
+`opencode`, `antigravity`, `agy`, `windsurf`, `aider` and `cline`.
 
-The prose check ignores fenced examples and inline code spans, including spans that cross
-lines within a paragraph. The original lines still count for robot emoji prefixes and
-generated-with, generated-by, created-with or created-by footers. See
-`TestCommitAndPRAttribution` and `TestValidatePRAttribution_Boundary` in
-`internal/forge/commit_message_test.go`.
+A `Lane:` value consisting of a `lane-` identifier with an optional `, judged.` suffix
+passes even when the identifier contains a client name. For example,
+`Lane: lane-codex-fix, judged.` passes and `Lane: lane-codex-fix (Codex)` fails.
+Human co-authors, sign-offs and `Lane-Exemption:` ledger IDs remain valid.
+
+**Prose** is checked in every paragraph. The check masks fenced code and inline code
+spans, including spans crossing lines within a paragraph, then joins soft wraps.
+It reports the first physical line of each credit. A sentence or conventional subject
+description starting with `Written by Codex` fails, as does a claim about the change
+itself such as `The patch was produced by OpenAI.` A credit can also name one or more
+client lanes after `on`, `by`, `in` or `with` (`on the agy and Codex lanes`) or put
+a client or model in parentheses after `lane`, `lane ID` or `lane round ID`.
+Subject matter such as `fix: handle errors produced by OpenAI` or
+`The Codex lane held one job.` passes.
+
+**Footer markers** are checked on each original line, even inside code. A leading robot
+emoji or a generated-with, generated-by, created-with or created-by footer fails.
+See `TestCommitAndPRLaneAttribution`, `TestCommitAndPRAttributionWraps` and
+`TestValidatePRAttribution_Boundary` in `internal/forge/commit_message_test.go`.
 
 `standardsctl forge refactor-check` uses the same Conventional Commits subject parser as
 `AnalyzeCommit` to select `refactor:` commits. REF-02 checks changed `*_test.go` hunks for
