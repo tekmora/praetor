@@ -150,10 +150,10 @@ def remote_default_ref(remote):
 
 def advertised_default_branch(remote):
     """Return the branch the remote's HEAD symref names over ls-remote, or None when it names none."""
-    result = run(["git", "ls-remote", "--symref", remote, "HEAD"], allowed=(0, 1, 128))
+    result = run(["git", "ls-remote", "--symref", "--", remote, "HEAD"], allowed=(0, 1, 128))
     for line in result.decode(errors="replace").splitlines()[:MAX_LS_REMOTE_LINES]:
         fields = line.split()
-        if len(fields) >= 3 and fields[0] == "ref:" and fields[2] == "HEAD":
+        if len(fields) >= 3 and fields[0] == "ref:" and fields[2] == "HEAD" and fields[1].startswith("refs/heads/"):
             return fields[1].removeprefix("refs/heads/")
     return None
 

@@ -2237,21 +2237,34 @@ print("fixture hook self-tests passed")
         self.assertEqual(out.strip().splitlines()[-1],
                          f"Commit message check: own commit {own_sha[:12]} on refs/remotes/origin/main judged alone")
 
-    def test_commit_message_range_judges_own_root_commit_on_target_main(self):
-        """An own root commit that main reaches has no parent: its own check starts at the pushed base and passes."""
+    def merge_own_root_into_topic(self, message):
+        """Merge an own root commit with message into main, publish main and merge it into topic; return
+        (pushed base, merge commit, root commit)."""
         origin, base, _, _, _ = self.setup_target_main_merge_message_fixture()
         command(self.repo, "git", "checkout", "-q", "--orphan", "own-root")
         command(self.repo, "git", "rm", "-rfq", ".")
         self.write("root.txt", "root\n")
         command(self.repo, "git", "add", "root.txt")
-        command(self.repo, "git", "commit", "-q", "-s", "--no-verify", "-m", "feat: own root commit")
+        command(self.repo, "git", "commit", "-q", "-s", "--no-verify", "-m", message)
         root = command(self.repo, "git", "rev-parse", "HEAD").stdout.decode().strip()
         command(self.repo, "git", "checkout", "-q", "-f", "main")
         command(self.repo, "git", "merge", "--no-ff", "-q", "--no-verify", "--allow-unrelated-histories", "-m",
                 "Merge own root into main\n\nSigned-off-by: Hook Test <hook@example.test>", "own-root")
-        merge_sha = self.publish_main_into_topic(origin)
+        return base, self.publish_main_into_topic(origin), root
+
+    def test_commit_message_range_judges_own_root_commit_on_target_main(self):
+        """An own root commit that main reaches has no parent: its own check starts at the pushed base and passes."""
+        base, merge_sha, root = self.merge_own_root_into_topic("feat: own root commit")
         out = self.message_check_output(base, merge_sha, refused=False)
         self.assertIn(f"own commit {root[:12]} on refs/remotes/origin/main judged alone", out)
+
+    def test_commit_message_range_refuses_overwide_own_root_on_target_main(self):
+        """An overwide own root commit that main reaches is judged from the pushed base and refused."""
+        body_74 = ("word " * 14) + "abcd"
+        base, merge_sha, root = self.merge_own_root_into_topic(f"feat: overwide own root commit\n\n{body_74}")
+        out = self.message_check_output(base, merge_sha, refused=True)
+        self.assertEqual(out.strip().splitlines()[-1],
+                         f"Commit message check: own commit {root[:12]} on refs/remotes/origin/main judged alone")
 
     def test_commit_message_range_judges_own_merge_on_main_by_first_parent(self):
         """An own merge on main is judged alone along its first parent: the overwide upstream commit it merged stays out."""
@@ -3508,6 +3521,25 @@ class SignaturePublished(unittest.TestCase):
                                           target_filter=lambda ref: seen.append(ref) or ref)
         self.assertEqual(lookup.call_count, 1)
         self.assertEqual(seen, ["refs/remotes/origin/main"] * 2)
+
+    def test_advertised_default_branch_reads_dash_remote_and_branch_symrefs_only(self):
+        """A remote named like an option is passed after --, and only a refs/heads HEAD symref names a branch."""
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        root = Path(holder.name)
+        command(root, "git", "init", "-q", "-b", "main", "src")
+        command(root / "src", "git", "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty",
+                "-m", "x")
+        command(root, "git", "clone", "-q", "--bare", "src", "o.git")
+        command(root / "src", "git", "remote", "add", "--", "-q", str(root / "o.git"))
+        original = Path.cwd()
+        try:
+            os.chdir(root / "src")
+            self.assertEqual(hooks.advertised_default_branch("-q"), "main")
+        finally:
+            os.chdir(original)
+        with mock.patch("hooks.run", return_value=b"ref: refs/tags/v1\tHEAD\nabc\tHEAD\n"):
+            self.assertIsNone(hooks.advertised_default_branch("origin"))
 
     def test_push_reaches_fetch_url_keeps_spaced_paths_and_dash_names(self):
         """A remote path holding spaces is one endpoint, and a remote named like an option is still read."""
