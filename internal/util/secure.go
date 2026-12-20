@@ -633,6 +633,17 @@ func inRoot(dir, sub string, fn func(pinned *os.Root) error) (err error) {
 	return fn(pinned)
 }
 
+// StatConfined describes rel inside root through an os.Root, so the lookup cannot leave root
+// (a name holding .. or a link out of root is refused).
+func StatConfined(root, rel string) (info os.FileInfo, err error) {
+	pinned, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, fmt.Errorf("util: open directory %q: %w", root, err)
+	}
+	defer closePinned(pinned, &err)
+	return pinned.Stat(rel)
+}
+
 // closePinned closes a handle opened by inRoot and reports a close failure through err
 // unless an earlier error is already being returned.
 func closePinned(pinned *os.Root, err *error) {

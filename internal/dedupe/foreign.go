@@ -1,6 +1,7 @@
 package dedupe
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -107,6 +108,7 @@ func scanForeign(ctx context.Context, repoPath string, acrossRoots []string, sco
 	return nil
 }
 
+// normalizeScanRoots resolves repoPath and acrossRoots to cleaned absolute paths, longest-first then lexicographically.
 func normalizeScanRoots(repoPath string, acrossRoots []string) ([]rootMapping, string, bool, error) {
 	absRepo, err := filepath.Abs(repoPath)
 	if err != nil {
@@ -131,7 +133,10 @@ func normalizeScanRoots(repoPath string, acrossRoots []string) ([]rootMapping, s
 	}
 	isCrossRoot := len(roots) > 1
 	sort.Slice(roots, func(i, j int) bool {
-		return len(roots[i].abs) > len(roots[j].abs)
+		if len(roots[i].abs) != len(roots[j].abs) {
+			return len(roots[i].abs) > len(roots[j].abs)
+		}
+		return roots[i].abs < roots[j].abs
 	})
 	return roots, cleanMain, isCrossRoot, nil
 }
@@ -343,13 +348,26 @@ func unionRoots(parent []int, x, y int) {
 
 // mergeDuplicatePairs merges overlapping pairwise jscpd duplicates into connected duplicate groups using disjoint-set union.
 func mergeDuplicatePairs(duplicates []rawJscpdDuplicate, roots []rootMapping, mainAbs string, isCrossRoot bool) []DuplicateGroup {
-	n := len(duplicates)
+	n := min(len(duplicates), maxDuplicatePairs)
 	if n == 0 {
 		return nil
 	}
-	if n > maxDuplicatePairs {
-		n = maxDuplicatePairs
+	components, compRoots := groupDuplicateComponents(duplicates[:n])
+	groups := make([]DuplicateGroup, 0, len(compRoots))
+	for i := 0; i < len(compRoots) && i < maxDuplicatePairs; i++ {
+		g := buildDuplicateGroup(components[compRoots[i]], roots, mainAbs, isCrossRoot)
+		if len(g.Locations) >= 2 {
+			groups = append(groups, g)
+		}
 	}
+	numberEqualGroupsWithRoots(groups, mainAbs, roots)
+	sortDuplicateGroups(groups)
+	return groups
+}
+
+// groupDuplicateComponents partitions duplicates into disjoint-set components keyed in sorted root-index order.
+func groupDuplicateComponents(duplicates []rawJscpdDuplicate) (map[int][]rawJscpdDuplicate, []int) {
+	n := min(len(duplicates), maxDuplicatePairs)
 	parent := make([]int, n)
 	for i := 0; i < n; i++ {
 		parent[i] = i
@@ -361,21 +379,94 @@ func mergeDuplicatePairs(duplicates []rawJscpdDuplicate, roots []rootMapping, ma
 			}
 		}
 	}
-	components := make(map[int][]rawJscpdDuplicate)
+	components := make(map[int][]rawJscpdDuplicate, n)
+	compRoots := make([]int, 0, n)
 	for i := 0; i < n; i++ {
 		r := findRoot(parent, i)
+		if _, ok := components[r]; !ok {
+			compRoots = append(compRoots, r)
+		}
 		components[r] = append(components[r], duplicates[i])
 	}
-	groups := make([]DuplicateGroup, 0, len(components))
-	for _, comp := range components {
-		g := buildDuplicateGroup(comp, roots, mainAbs, isCrossRoot)
-		if len(g.Locations) < 2 {
-			continue
-		}
-		groups = append(groups, g)
+	sort.Ints(compRoots)
+	return components, compRoots
+}
+
+// numberEqualGroups folds an occurrence ordinal into every group hash using each group's stored locations.
+func numberEqualGroups(groups []DuplicateGroup) {
+	numberEqualGroupsWithRoots(groups, "", nil)
+}
+
+// numberEqualGroupsWithRoots folds an occurrence ordinal into every group hash. Groups whose position-free hash is
+// equal (same fragments, counts and files) count up in canonical location order (all root-normalized locations compared
+// by Root, Path, Line, EndLine, then location count, then PriorHash), so identical clone groups keep distinct
+// deterministic fingerprints and a line shift preserves their ordinals.
+func numberEqualGroupsWithRoots(groups []DuplicateGroup, mainAbs string, roots []rootMapping) {
+	n := min(len(groups), maxDuplicatePairs)
+	canonical := make([][]FileLocation, n)
+	order := make([]int, n)
+	for i := 0; i < n; i++ {
+		canonical[i] = canonicalLocations(groups[i].Locations, mainAbs, roots)
+		order[i] = i
 	}
-	sortDuplicateGroups(groups)
-	return groups
+	sort.SliceStable(order, func(a, b int) bool {
+		ia, ib := order[a], order[b]
+		ga, gb := groups[ia], groups[ib]
+		if ga.Hash != gb.Hash {
+			return ga.Hash < gb.Hash
+		}
+		if c := compareLocations(canonical[ia], canonical[ib]); c != 0 {
+			return c < 0
+		}
+		return ga.PriorHash < gb.PriorHash
+	})
+	seen := make(map[string]int, n)
+	for k := 0; k < n; k++ {
+		i := order[k]
+		base := groups[i].Hash
+		ordinal := seen[base]
+		seen[base] = ordinal + 1
+		sum := sha256.Sum256([]byte(base + "\noccurrence:" + strconv.Itoa(ordinal)))
+		groups[i].Hash = hex.EncodeToString(sum[:])
+	}
+}
+
+// canonicalLocations returns locs with roots normalized against mainAbs and roots, sorted in canonical order.
+func canonicalLocations(locs []FileLocation, mainAbs string, roots []rootMapping) []FileLocation {
+	limit := min(len(locs), maxDuplicatePairs)
+	out := make([]FileLocation, limit)
+	for i := 0; i < limit; i++ {
+		out[i] = locs[i]
+		out[i].Root = hashLocationRoot(locs[i], mainAbs, roots)
+	}
+	sortLocations(out)
+	return out
+}
+
+// locationBefore orders two groups lexicographically across all locations (Root, Path, Line, EndLine, then length).
+func locationBefore(a, b []FileLocation) bool {
+	return compareLocations(a, b) < 0
+}
+
+// compareLocations compares two location slices lexicographically by Root, Path, Line, EndLine, then length.
+func compareLocations(a, b []FileLocation) int {
+	limit := min(len(a), len(b), maxDuplicatePairs)
+	for i := 0; i < limit; i++ {
+		if c := compareFileLocation(a[i], b[i]); c != 0 {
+			return c
+		}
+	}
+	return cmp.Compare(len(a), len(b))
+}
+
+// compareFileLocation orders two FileLocations by Root, Path, Line, then EndLine.
+func compareFileLocation(a, b FileLocation) int {
+	return cmp.Or(
+		cmp.Compare(a.Root, b.Root),
+		cmp.Compare(a.Path, b.Path),
+		cmp.Compare(a.Line, b.Line),
+		cmp.Compare(a.EndLine, b.EndLine),
+	)
 }
 
 func sortDuplicateGroups(groups []DuplicateGroup) {
@@ -538,20 +629,16 @@ func buildDuplicateGroup(dups []rawJscpdDuplicate, roots []rootMapping, mainAbs 
 	return DuplicateGroup{
 		Language:  lang,
 		Hash:      hash,
+		PriorHash: priorJscpdGroupHash(lang, dups, locations, mainAbs, roots),
 		LOC:       maxLOC,
 		Locations: locations,
 	}
 }
 
+// sortLocations orders locations by Root, Path, Line, then EndLine.
 func sortLocations(locations []FileLocation) {
 	sort.Slice(locations, func(i, j int) bool {
-		if locations[i].Root != locations[j].Root {
-			return locations[i].Root < locations[j].Root
-		}
-		if locations[i].Path != locations[j].Path {
-			return locations[i].Path < locations[j].Path
-		}
-		return locations[i].Line < locations[j].Line
+		return compareFileLocation(locations[i], locations[j]) < 0
 	})
 }
 
@@ -564,32 +651,61 @@ func determineLanguage(format string, locations []FileLocation) string {
 	return format
 }
 
-// computeJscpdGroupHash fingerprints a foreign clone group from jscpd pair fragments, metadata and merged spans.
+// computeJscpdGroupHash fingerprints a foreign clone group from what a line shift leaves unchanged: format, line and
+// token counts, fragment digest, paths and span lengths. Start lines stay out, so an edit above a clone keeps its
+// fingerprint (order engine-dedupe-fingerprint-lines-20261219); numberEqualGroups tells identical groups apart.
 // Main-root paths omit a root key so adding --across roots does not change their hashes.
 func computeJscpdGroupHash(language string, dups []rawJscpdDuplicate, locations []FileLocation, mainAbs string, roots []rootMapping) string {
+	return jscpdGroupHash(language, dups, locations, mainAbs, roots, false)
+}
+
+// priorJscpdGroupHash is the position-bound fingerprint of releases before computeJscpdGroupHash; only dedupe rekey
+// reads it, to move exceptions entries recorded under it.
+func priorJscpdGroupHash(language string, dups []rawJscpdDuplicate, locations []FileLocation, mainAbs string, roots []rootMapping) string {
+	return jscpdGroupHash(language, dups, locations, mainAbs, roots, true)
+}
+
+// jscpdGroupHash hashes a group's sorted pair signatures and merged locations, with start lines when positioned.
+// Unpositioned hashes also sort the root-normalized location lines so --across root spelling cannot flip their order.
+func jscpdGroupHash(language string, dups []rawJscpdDuplicate, locations []FileLocation, mainAbs string, roots []rootMapping, positioned bool) string {
 	var buf strings.Builder
 	buf.WriteString(language)
 	buf.WriteByte('\n')
-	pairSigs := make([]string, 0, len(dups))
-	for i := 0; i < len(dups) && i < maxDuplicatePairs; i++ {
-		pairSigs = append(pairSigs, formatJscpdPairSignature(dups[i], mainAbs, roots))
+	dupBound := min(len(dups), maxDuplicatePairs)
+	pairSigs := make([]string, 0, dupBound)
+	for i := 0; i < dupBound; i++ {
+		pairSigs = append(pairSigs, formatJscpdPairSignature(dups[i], mainAbs, roots, positioned))
 	}
 	sort.Strings(pairSigs)
-	for i := 0; i < len(pairSigs) && i < maxDuplicatePairs; i++ {
+	for i := 0; i < dupBound; i++ {
 		buf.WriteString(pairSigs[i])
 		buf.WriteByte('\n')
 	}
-	for i := 0; i < len(locations) && i < maxDuplicatePairs; i++ {
-		buf.WriteString(formatHashLocationLine(locations[i], mainAbs, roots))
+	locBound := min(len(locations), maxDuplicatePairs)
+	locLines := make([]string, 0, locBound)
+	for i := 0; i < locBound; i++ {
+		locLines = append(locLines, formatHashLocationLine(locations[i], mainAbs, roots, positioned))
+	}
+	if !positioned {
+		sort.Strings(locLines)
+	}
+	for i := 0; i < locBound; i++ {
+		buf.WriteString(locLines[i])
 		buf.WriteByte('\n')
 	}
 	sum := sha256.Sum256([]byte(buf.String()))
 	return hex.EncodeToString(sum[:])
 }
 
-// formatJscpdPairSignature encodes one jscpd duplicate pair's format, span counts, fragment digest and file endpoints.
-func formatJscpdPairSignature(d rawJscpdDuplicate, mainAbs string, roots []rootMapping) string {
+// formatJscpdPairSignature encodes one jscpd duplicate pair's format, span counts, fragment digest and files, with
+// start and end lines when positioned; unpositioned, the endpoints are sorted and merged locations carry span lengths.
+func formatJscpdPairSignature(d rawJscpdDuplicate, mainAbs string, roots []rootMapping, positioned bool) string {
 	fragSum := sha256.Sum256([]byte(d.Fragment))
+	first := formatPairEndpoint(d.FirstFile, d.Lines, mainAbs, roots, positioned)
+	second := formatPairEndpoint(d.SecondFile, d.Lines, mainAbs, roots, positioned)
+	if !positioned && first > second {
+		first, second = second, first
+	}
 	var b strings.Builder
 	b.WriteString(d.Format)
 	b.WriteByte(':')
@@ -598,24 +714,32 @@ func formatJscpdPairSignature(d rawJscpdDuplicate, mainAbs string, roots []rootM
 	b.WriteString(strconv.Itoa(d.Tokens))
 	b.WriteByte(':')
 	b.WriteString(hex.EncodeToString(fragSum[:]))
-	for _, f := range []rawJscpdFile{d.FirstFile, d.SecondFile} {
-		rootKey, rel := relPathForGroupHash(f.Name, mainAbs, roots)
-		end := fileEnd(f, d.Lines)
-		b.WriteByte(';')
-		b.WriteString(rootKey)
-		b.WriteByte(':')
-		b.WriteString(rel)
-		b.WriteByte(':')
-		b.WriteString(strconv.Itoa(f.Start))
-		b.WriteByte(':')
-		b.WriteString(strconv.Itoa(end))
-	}
+	b.WriteByte(';')
+	b.WriteString(first)
+	b.WriteByte(';')
+	b.WriteString(second)
 	return b.String()
 }
 
-// formatHashLocationLine encodes one merged group location with root-normalized identity.
-func formatHashLocationLine(loc FileLocation, mainAbs string, roots []rootMapping) string {
+// formatPairEndpoint formats one jscpd pair endpoint as rootKey:relPath, adding :start:end when positioned.
+func formatPairEndpoint(f rawJscpdFile, lines int, mainAbs string, roots []rootMapping, positioned bool) string {
+	rootKey, rel := relPathForGroupHash(f.Name, mainAbs, roots)
+	if !positioned {
+		return rootKey + ":" + rel
+	}
+	return rootKey + ":" + rel + ":" + strconv.Itoa(f.Start) + ":" + strconv.Itoa(fileEnd(f, lines))
+}
+
+// formatHashLocationLine encodes one merged group location with root-normalized identity: start and end lines when
+// positioned, else the span length alone.
+func formatHashLocationLine(loc FileLocation, mainAbs string, roots []rootMapping, positioned bool) string {
 	rootKey := hashLocationRoot(loc, mainAbs, roots)
+	if !positioned {
+		if loc.EndLine > loc.Line {
+			return rootKey + ":" + loc.Path + ":+" + strconv.Itoa(loc.EndLine-loc.Line)
+		}
+		return rootKey + ":" + loc.Path
+	}
 	if loc.EndLine > loc.Line && loc.EndLine != 0 {
 		return rootKey + ":" + loc.Path + ":" + strconv.Itoa(loc.Line) + ":" + strconv.Itoa(loc.EndLine)
 	}
