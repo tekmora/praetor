@@ -40,6 +40,8 @@ func jscpdInputs(ctx context.Context, dir string, files []string, roots []rootMa
 	return files, nil, nil
 }
 
+// readJscpdInput resolves path within roots and reads up to maxJscpdInputBytes using confined file access.
+// It returns an error if ctx is cancelled, path escapes roots, or the file exceeds the size limit.
 func readJscpdInput(ctx context.Context, path string, roots []rootMapping) (FileLocation, []byte, error) {
 	if err := ctx.Err(); err != nil {
 		return FileLocation{}, nil, err
@@ -52,6 +54,8 @@ func readJscpdInput(ctx context.Context, path string, roots []rootMapping) (File
 	return loc, data, err
 }
 
+// mirrorJscpdInputs copies every file into a temporary directory under dir with leading licence headers blanked and returns staged paths plus an original-path map.
+// It returns an error if dir resolution, input reading, or staging fails.
 func mirrorJscpdInputs(ctx context.Context, dir string, files []string, roots []rootMapping) ([]string, map[string]string, error) {
 	dir, err := filepath.EvalSymlinks(dir)
 	if err != nil {
@@ -85,6 +89,8 @@ func jscpdAcrossPath(path string) string {
 	return filepath.Join(fmt.Sprintf("inputs-%x", volume), strings.TrimPrefix(path, volume))
 }
 
+// stageJscpdInput blanks any leading licence header in data in place while preserving newlines, then writes the result to rel under dir.
+// It returns an error if creating parent directories or writing the confined file fails.
 func stageJscpdInput(dir, rel string, data []byte) error {
 	header := leadingLicence(rel, data)
 	for i := 0; i < len(header) && i < maxJscpdInputBytes; i++ {
@@ -113,6 +119,8 @@ func leadingLicence(path string, data []byte) []byte {
 	return header
 }
 
+// firstComment extracts the leading line or block comment slice from body according to the file extension or detected source language of path.
+// It returns nil for unsupported languages or when body does not start with a comment.
 func firstComment(path string, body []byte) []byte {
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".md", ".markdown":
@@ -134,6 +142,8 @@ func firstComment(path string, body []byte) []byte {
 	}
 }
 
+// blockComment extracts a leading delimited comment starting with open and ending with closeMark from body within maxLicenceLines.
+// It returns nil if body does not start with open or the closing delimiter is missing or beyond the line limit.
 func blockComment(body []byte, open, closeMark string) []byte {
 	rest, ok := bytes.CutPrefix(body, []byte(open))
 	if !ok {
@@ -152,6 +162,8 @@ func blockComment(body []byte, open, closeMark string) []byte {
 	return nil
 }
 
+// lineComments extracts consecutive leading lines starting with marker from body up to maxLicenceLines.
+// It returns nil if the comment block exceeds maxLicenceLines.
 func lineComments(body []byte, marker string) []byte {
 	rest := body
 	for i := 0; i <= maxLicenceLines; i++ {
@@ -170,6 +182,8 @@ func lineComments(body []byte, marker string) []byte {
 	return nil
 }
 
+// restoreJscpdPaths rewrites staged file names in pairs back to their original repository paths using originals.
+// Unmapped paths and pairs beyond maxDuplicatePairs are left unchanged.
 func restoreJscpdPaths(pairs []rawJscpdDuplicate, originals map[string]string) {
 	for i := 0; i < len(pairs) && i < maxDuplicatePairs; i++ {
 		for _, file := range []*rawJscpdFile{&pairs[i].FirstFile, &pairs[i].SecondFile} {

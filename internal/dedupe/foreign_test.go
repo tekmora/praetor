@@ -1544,6 +1544,7 @@ const reuseNotice = `/*
  */
 `
 
+// TestForeignScan_LeadingLicence verifies that foreign duplicate scanning ignores identical leading licence headers while still detecting duplicated code or in-body licence notices.
 func TestForeignScan_LeadingLicence(t *testing.T) {
 	code := strings.TrimPrefix(realCFixture, "\n")
 	for _, tc := range []struct {
@@ -1578,6 +1579,7 @@ func TestForeignScan_LeadingLicence(t *testing.T) {
 	}
 }
 
+// TestForeignScan_LeadingLicenceAcrossRoots verifies that cross-root foreign scanning matches identical code between a file with a leading licence header and one without.
 func TestForeignScan_LeadingLicenceAcrossRoots(t *testing.T) {
 	root := t.TempDir()
 	main, other := filepath.Join(root, "first"), filepath.Join(root, "second")
@@ -1591,6 +1593,7 @@ func TestForeignScan_LeadingLicenceAcrossRoots(t *testing.T) {
 	})
 }
 
+// scanLicenceFixture runs ScanRepoWithOptions for a licence fixture and skips the test when jscpd is unavailable and PRAETOR_JSCPD_BIN is unset.
 func scanLicenceFixture(t *testing.T, opts dedupe.ScanOptions) *dedupe.DedupeReport {
 	t.Helper()
 	report, err := dedupe.ScanRepoWithOptions(t.Context(), opts)
@@ -1603,6 +1606,7 @@ func scanLicenceFixture(t *testing.T, opts dedupe.ScanOptions) *dedupe.DedupeRep
 	return report
 }
 
+// assertLicenceClone verifies that report failed with exactly one foreign duplicate group matching the expected file locations.
 func assertLicenceClone(t *testing.T, report *dedupe.DedupeReport, want []dedupe.FileLocation) {
 	t.Helper()
 	groups := report.ForeignDuplicates

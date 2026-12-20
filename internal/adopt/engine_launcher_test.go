@@ -567,6 +567,8 @@ func TestEngineLauncher_Positive_EveryGeneratedHookRunsIt(t *testing.T) {
 	}
 }
 
+// TestEngineLauncherDedupe verifies that the generated engine launcher passes foreign dedupe scanning without duplicates.
+// It skips when no jscpd binary is available and PRAETOR_JSCPD_BIN is unset.
 func TestEngineLauncherDedupe(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()

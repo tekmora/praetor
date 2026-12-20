@@ -55,6 +55,7 @@ func TestJscpdMixedHeadersPreserveGroups(t *testing.T) {
 	}
 }
 
+// TestJscpdInputsMirrorAtByteLimit verifies that jscpdInputs mirrors all files when any file has a leading licence header, accepts inputs up to maxJscpdInputBytes, and leaves source files untouched.
 func TestJscpdInputsMirrorAtByteLimit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), jscpdScanTimeout)
 	defer cancel()
@@ -87,6 +88,7 @@ func TestJscpdInputsMirrorAtByteLimit(t *testing.T) {
 	assertJscpdInput(t, files[1], []byte(source))
 }
 
+// assertJscpdInput reads path up to maxJscpdInputBytes and fails the test if reading fails or its contents differ from want.
 func assertJscpdInput(t *testing.T, path string, want []byte) {
 	t.Helper()
 	got, err := util.ReadFileLimited(path, maxJscpdInputBytes)
@@ -95,6 +97,7 @@ func assertJscpdInput(t *testing.T, path string, want []byte) {
 	}
 }
 
+// TestJscpdInputsNestedRootOrder verifies that jscpdInputs preserves sorted path order and maps all files back to originals when scan roots are nested.
 func TestJscpdInputsNestedRootOrder(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), jscpdScanTimeout)
 	defer cancel()
@@ -122,6 +125,7 @@ func TestJscpdInputsNestedRootOrder(t *testing.T) {
 	}
 }
 
+// TestJscpdInputsRejectOutOfBounds verifies that jscpdInputs rejects excess file counts, paths outside scan roots, files larger than maxJscpdInputBytes, and cancelled contexts.
 func TestJscpdInputsRejectOutOfBounds(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), jscpdScanTimeout)
 	defer cancel()
@@ -146,6 +150,7 @@ func TestJscpdInputsRejectOutOfBounds(t *testing.T) {
 	}
 }
 
+// TestForeignLeadingLicence verifies that leadingLicence extracts only the initial licence comment across supported languages while preserving shebangs, inline code, and later comments.
 func TestForeignLeadingLicence(t *testing.T) {
 	const (
 		slash = "// SPDX-FileCopyrightText: Example\n// retained terms\n"
@@ -179,6 +184,7 @@ func TestForeignLeadingLicence(t *testing.T) {
 	}
 }
 
+// TestForeignLeadingLicence_LineCap verifies that leadingLicence accepts headers up to maxLicenceLines and returns nil when a line or block header exceeds the cap.
 func TestForeignLeadingLicence_LineCap(t *testing.T) {
 	for _, tc := range []struct{ name, open, line, closeMark string }{
 		{"line", "// license\n", "// terms\n", "// end"},

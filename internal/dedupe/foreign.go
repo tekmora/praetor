@@ -210,6 +210,8 @@ func resolveJscpdBinary(ctx context.Context, dir string) (string, string, string
 	return bin, version, ""
 }
 
+// executeJscpd runs jscpd against staged or direct inputs under a bounded timeout and restores original file paths on returned duplicates.
+// It returns an error if temporary directory creation, input staging, or jscpd execution fails.
 func executeJscpd(ctx context.Context, dir, bin string, files []string, roots []rootMapping) (_ []rawJscpdDuplicate, retErr error) {
 	scanCtx, cancel := context.WithTimeout(ctx, jscpdScanTimeout)
 	defer cancel()
@@ -236,6 +238,8 @@ func executeJscpd(ctx context.Context, dir, bin string, files []string, roots []
 	return duplicates, nil
 }
 
+// runJscpd writes a temporary jscpd configuration, invokes the jscpd binary on inputs, and parses the generated JSON report.
+// It returns an error if directory setup, command execution, report reading, or report parsing fails.
 func runJscpd(ctx context.Context, dir, bin, tmpDir string, inputs []string) ([]rawJscpdDuplicate, error) {
 	outDir := filepath.Join(tmpDir, "out")
 	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- the jscpd output directory holds the report file, so it needs the owner execute bit; 0o700 is least privilege
