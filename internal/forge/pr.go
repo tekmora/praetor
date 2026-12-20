@@ -112,7 +112,8 @@ func ValidatePRChecklistWithPolicyContext(ctx context.Context, prBody string, po
 	res := &PRChecklistResult{}
 	scanChecklistLines(lines, res)
 	res.Errors = append(res.Errors, BodyHardWrapFindings(prBody)...)
-	res.Errors = append(res.Errors, commitAttributionErrors(prBody)...)
+	attrErrors, _ := attributionErrors(prBody, "pull request body")
+	res.Errors = append(res.Errors, attrErrors...)
 	res.Errors = append(res.Errors, ForeignReferenceFindings(prBody, "pull request body", policy.ClosingReferences.OwnOrganizations)...)
 	closingErrors, closingWarnings := closingReferenceFindings(ctx, strings.Join(lines, "\n"), "pull request body", policy.ClosingReferences)
 	res.Errors = append(res.Errors, closingErrors...)
@@ -430,16 +431,16 @@ func AnalyzeCommitWithPolicy(ctx context.Context, message string, closingPolicy 
 
 	header, _, _ := strings.Cut(trimmed, "\n")
 	header = strings.TrimSuffix(header, "\r")
+	attrErrors, attrLines := attributionErrors(message, "commit message")
+	redactSubject := slices.Contains(attrLines, firstNonEmptyLineNumber(message))
 
 	res := &CommitAnalysis{Valid: true}
-	if reason := commitSubjectError(header); reason != "" {
+	if reason := commitSubjectErrorFor(header, redactSubject); reason != "" {
 		res.Errors = append(res.Errors, reason)
 	}
 	res.Errors = append(res.Errors, commitBodyWidthErrors(message)...)
 	res.Errors = append(res.Errors, ForeignReferenceFindings(message, "commit message", closingPolicy.OwnOrganizations)...)
-	if attrErrors := commitAttributionErrors(trimmed); len(attrErrors) > 0 {
-		res.Errors = append(res.Errors, attrErrors...)
-	}
+	res.Errors = append(res.Errors, attrErrors...)
 	closingErrors, closingWarnings := closingReferenceFindings(ctx, trimmed, "commit message", closingPolicy)
 	res.Errors = append(res.Errors, closingErrors...)
 	res.Warnings = append(res.Warnings, closingWarnings...)

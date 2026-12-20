@@ -48,6 +48,17 @@ func isTrailerOrContinuation(line string, allowContinuation bool) bool {
 	return allowContinuation && isTrailerContinuation(line)
 }
 
+// finalParagraphStart returns the zero-based physical line index where a final paragraph of
+// paraLen lines begins within lines, or -1 when lines holds no non-blank line.
+func finalParagraphStart(lines []string, paraLen int) int {
+	for i := min(len(lines), maxCommitMessageLines) - 1; i >= 0; i-- {
+		if strings.TrimSpace(lines[i]) != "" {
+			return i - paraLen + 1
+		}
+	}
+	return -1
+}
+
 // commitTrailerBlockRange returns the zero-based line range [start, end] of the trailer block
 // of message, or -1, -1 when it has none. The trailer block is the final paragraph that
 // commitAttributionErrors reads too (commitParagraphs), after the subject paragraph, and only
@@ -63,20 +74,17 @@ func commitTrailerBlockRange(message string, lines []string) (int, int) {
 			return -1, -1
 		}
 	}
-	end := -1
-	for i := min(len(lines), maxCommitMessageLines) - 1; i >= 0; i-- {
-		if strings.TrimSpace(lines[i]) != "" {
-			end = i
-			break
-		}
+	start := finalParagraphStart(lines, len(final))
+	if start < 0 {
+		return -1, -1
 	}
-	return end - len(final) + 1, end
+	return start, start + len(final) - 1
 }
 
 // commitBodyWidthErrors reports overlong body lines using rune widths and one-based line numbers.
 // The first non-empty line is the subject; code fences use the shared Markdown tracker.
 func commitBodyWidthErrors(message string) []string {
-	if over := commitLinesOverBound(message, "body width"); over != "" {
+	if over := textLinesOverBound(message, "commit message", "body width"); over != "" {
 		return []string{over}
 	}
 	lines := strings.Split(message, "\n")
@@ -141,9 +149,11 @@ func CleanCommitMessage(message string) (string, error) {
 	return strings.Join(kept, "\n"), nil
 }
 
-// commitSubjectError returns the policy failure for subject, the first line of a cleaned message,
-// or "" when it is a Conventional Commits subject or one git generated for a merge or a revert.
-func commitSubjectError(subject string) string {
+// commitSubjectErrorFor returns the policy failure for subject, the first line of a cleaned
+// message, or "" when it is a Conventional Commits subject or one git generated for a merge or a
+// revert. When redact is true, the subject itself is omitted so a refused attribution line on line 1
+// is never echoed into diagnostics.
+func commitSubjectErrorFor(subject string, redact bool) string {
 	if commitSubjectRegex.MatchString(subject) {
 		return ""
 	}
@@ -152,8 +162,23 @@ func commitSubjectError(subject string) string {
 			return ""
 		}
 	}
-	return "Commit subject must be 'type(scope): description' (scope optional), with type one of " +
-		commitSubjectTypes + "; got " + quoteSubject(subject)
+	base := "Commit subject must be 'type(scope): description' (scope optional), with type one of " +
+		commitSubjectTypes
+	if redact {
+		return base
+	}
+	return base + "; got " + quoteSubject(subject)
+}
+
+// firstNonEmptyLineNumber returns the 1-based physical line number of the first non-blank line in text, or 0.
+func firstNonEmptyLineNumber(text string) int {
+	lines := strings.Split(text, "\n")
+	for i := 0; i < len(lines) && i < maxCommitMessageLines; i++ {
+		if strings.TrimSpace(lines[i]) != "" {
+			return i + 1
+		}
+	}
+	return 0
 }
 
 // IsRefactorCommit reports whether a valid Conventional Commit subject uses the refactor type.
@@ -223,14 +248,15 @@ func isToolTrailer(line string) bool {
 	return key[1] != "" && strings.Contains(strings.ToLower(value), "[bot]")
 }
 
-// appendAttributionError adds a refusal error for line if not already present in seen.
-func appendAttributionError(errs []string, seen map[string]struct{}, line string) []string {
-	errMsg := fmt.Sprintf("no tool attribution (fleet rule): %s; fix: drop the line", line)
-	if _, exists := seen[errMsg]; exists {
-		return errs
-	}
-	seen[errMsg] = struct{}{}
-	return append(errs, errMsg)
+// unfoldedTrailer pairs an unfolded trailer with the 1-based physical line where it starts.
+type unfoldedTrailer struct {
+	line int
+	text string
+}
+
+// attributionDiagnostic formats a location-only attribution refusal without echoing submitted text.
+func attributionDiagnostic(where string, line int) string {
+	return fmt.Sprintf("no tool attribution (fleet rule): %s line %d; fix: drop or reword the producer line", where, line)
 }
 
 // commitParagraphs splits a commit message into paragraphs of non-empty lines (HISS-02 bounded).
@@ -267,74 +293,101 @@ func isTrailerContinuation(line string) bool {
 }
 
 // unfoldTrailerParagraph unfolds continuation lines in the final paragraph by joining each
-// indented line onto the preceding line with a single space.
-func unfoldTrailerParagraph(para []string) []string {
-	var unfolded []string
+// indented line onto the preceding line with a single space, retaining each trailer's 1-based start line.
+func unfoldTrailerParagraph(para []string, startLine int) []unfoldedTrailer {
+	var unfolded []unfoldedTrailer
 	for i := 0; i < len(para) && i < maxCommitMessageLines; i++ {
 		line := strings.TrimRight(para[i], "\r")
 		if len(unfolded) > 0 && isTrailerContinuation(line) {
 			last := len(unfolded) - 1
-			unfolded[last] = strings.TrimRight(unfolded[last], " \t") + " " + strings.TrimSpace(line)
+			unfolded[last].text = strings.TrimRight(unfolded[last].text, " \t") + " " + strings.TrimSpace(line)
 			continue
 		}
-		unfolded = append(unfolded, line)
+		unfolded = append(unfolded, unfoldedTrailer{line: startLine + i, text: line})
 	}
 	return unfolded
 }
 
-// commitAttributionErrors checks prose and footers throughout a commit or PR body,
-// then inspects unfolded trailers in the final paragraph. PRs have no subject line.
+// attributionErrors checks prose, footers, and unfolded final-paragraph trailers throughout text,
+// returning location-only diagnostics for where and the sorted 1-based refused line numbers.
+func attributionErrors(text, where string) ([]string, []int) {
+	if over := textLinesOverBound(text, where, "attribution"); over != "" {
+		return []string{over}, nil
+	}
+	lines := attributionRefusedLines(text)
+	errs := make([]string, len(lines))
+	for i := 0; i < len(lines) && i < maxCommitMessageLines; i++ {
+		errs[i] = attributionDiagnostic(where, lines[i])
+	}
+	return errs, lines
+}
+
+// commitAttributionErrors returns location-only attribution diagnostics for a commit message.
 func commitAttributionErrors(message string) []string {
-	if over := commitLinesOverBound(message, "attribution"); over != "" {
-		return []string{over}
-	}
-	seen := make(map[string]struct{})
-	errs := attributionLineErrors(message, seen)
-	paragraphs := commitParagraphs(message)
-	if len(paragraphs) == 0 {
-		return errs
-	}
-	finalPara := unfoldTrailerParagraph(paragraphs[len(paragraphs)-1])
-	for i := 0; i < len(finalPara) && i < maxCommitMessageLines; i++ {
-		line := finalPara[i]
-		if isToolTrailer(strings.TrimSpace(line)) {
-			errs = appendAttributionError(errs, seen, line)
-		}
-	}
+	errs, _ := attributionErrors(message, "commit message")
 	return errs
 }
 
-// commitLinesOverBound returns the refusal for a message of more than maxCommitMessageLines
-// lines, or "". A stored commit reaches scans without CleanCommitMessage, and the
-// scan stops at the bound, so content past it would otherwise pass unchecked.
-func commitLinesOverBound(message, check string) string {
-	if strings.Count(strings.TrimSuffix(message, "\n"), "\n") < maxCommitMessageLines {
+// textLinesOverBound returns the refusal for text of more than maxCommitMessageLines lines,
+// or "". A stored commit reaches scans without CleanCommitMessage, and the scan stops at the
+// bound, so content past it would otherwise pass unchecked.
+func textLinesOverBound(text, where, check string) string {
+	if strings.Count(strings.TrimSuffix(text, "\n"), "\n") < maxCommitMessageLines {
 		return ""
 	}
-	return fmt.Sprintf("commit message holds more than %d lines; the policy refuses it rather than "+
-		"check its %s in part", maxCommitMessageLines, check)
+	return fmt.Sprintf("%s holds more than %d lines; the policy refuses it rather than "+
+		"check its %s in part", where, maxCommitMessageLines, check)
 }
 
-// attributionLineErrors checks footer markers on original lines and reports
-// each producer claim on the physical line where it starts.
-func attributionLineErrors(message string, seen map[string]struct{}) []string {
+// attributionRefusedLines returns the sorted, deduplicated 1-based physical line numbers of
+// tool-attribution violations across prose, footer markers, and unfolded final-paragraph trailers.
+func attributionRefusedLines(message string) []int {
 	lines := strings.Split(message, "\n")
+	limit := min(len(lines), maxCommitMessageLines)
+	refused := attributionLineMask(lines[:limit])
+	paragraphs := commitParagraphs(message)
+	if len(paragraphs) > 0 {
+		final := paragraphs[len(paragraphs)-1]
+		if start := finalParagraphStart(lines[:limit], len(final)); start >= 0 {
+			markRefusedTrailers(unfoldTrailerParagraph(final, start+1), refused)
+		}
+	}
+	var out []int
+	for i := 0; i < len(refused) && i < maxCommitMessageLines; i++ {
+		if refused[i] {
+			out = append(out, i+1)
+		}
+	}
+	return out
+}
+
+// attributionLineMask marks footer markers on original lines and each producer claim on the
+// physical line where it starts.
+func attributionLineMask(lines []string) []bool {
+	masked := make([]string, len(lines))
 	// Whitespace-only lines also end paragraphs for the shared code span reader.
 	for i := 0; i < len(lines) && i < maxCommitMessageLines; i++ {
-		if strings.TrimSpace(lines[i]) == "" {
-			lines[i] = ""
+		if strings.TrimSpace(lines[i]) != "" {
+			masked[i] = lines[i]
 		}
 	}
-	credits := producerLines(strings.Split(referenceProse(lines), "\n"))
-	var errs []string
+	refused := producerLines(strings.Split(referenceProse(masked), "\n"))
 	for i := 0; i < len(lines) && i < maxCommitMessageLines; i++ {
-		line := strings.TrimRight(lines[i], "\r")
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "🤖") || generatedFooterRegex.MatchString(trimmed) || credits[i] {
-			errs = appendAttributionError(errs, seen, line)
+		trimmed := strings.TrimSpace(strings.TrimRight(lines[i], "\r"))
+		if strings.HasPrefix(trimmed, "🤖") || generatedFooterRegex.MatchString(trimmed) {
+			refused[i] = true
 		}
 	}
-	return errs
+	return refused
+}
+
+// markRefusedTrailers marks the 0-based start line of each unfolded trailer naming a tool or bot.
+func markRefusedTrailers(trailers []unfoldedTrailer, refused []bool) {
+	for i := 0; i < len(trailers) && i < maxCommitMessageLines; i++ {
+		if idx := trailers[i].line - 1; idx >= 0 && idx < len(refused) && isToolTrailer(strings.TrimSpace(trailers[i].text)) {
+			refused[idx] = true
+		}
+	}
 }
 
 // producerLines joins soft wraps after masking. Blank lines and masked fences

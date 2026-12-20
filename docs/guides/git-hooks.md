@@ -844,7 +844,11 @@ lines that start with `#`, and the scissors line with everything after it. A mes
 (`TestCleanCommitMessage_Boundary_LineBound`). Commit body lines must wrap at 72 columns under the fleet text rule; widths count Unicode characters (runes), not bytes. A refusal names the line number and its width. Subjects, `Token: value` trailers (including `Signed-off-by:` and `Co-authored-by:`), fenced code blocks, lines containing a single URL, path or command without spaces, and quoted lines starting with `>` followed by a space are exempt from the width check. The boundary and exception tests live in `internal/forge/commit_message_test.go`; `TestForgeCheckMessage_BodyWidth` exercises the hook command. Pull request bodies keep each paragraph on one physical line instead.
 
 Commit messages, including squash messages, and pull request bodies share the attribution
-check in `internal/forge/commit_message.go`.
+check in `internal/forge/commit_message.go`. Each refusal names the rule
+(`no tool attribution (fleet rule)`), the location (`commit message line <N>`, prefixed
+with the short commit SHA in `check-commits`, or `pull request body line <N>` in
+`validate-pr`) and a generic fix hint (`drop or reword the producer line`), without
+echoing the submitted line into terminal output or CI logs.
 
 **Trailers** are checked only in the final paragraph, after joining indented continuations.
 The check rejects `Lane:`, `Assisted-by:`, `Generated-by:`, `Co-developed-by:`, `Produced-by:`,
@@ -872,7 +876,10 @@ Subject matter such as `fix: handle errors produced by OpenAI` or
 **Footer markers** are checked on each original line, even inside code. A leading robot
 emoji or a generated-with, generated-by, created-with or created-by footer fails.
 See `TestCommitAndPRLaneAttribution`, `TestCommitAndPRAttributionWraps` and
-`TestValidatePRAttribution_Boundary` in `internal/forge/commit_message_test.go`.
+`TestValidatePRAttribution_Boundary` in `internal/forge/commit_message_test.go`, and
+`TestForgeValidatePR_AttributionRefusalOmitsSubmittedLine` and
+`TestForgeCheckMessageAndCommits_AttributionFormsOmitSubmittedLine` in
+`cmd/standardsctl/forge_check_commits_test.go`.
 
 `standardsctl forge refactor-check` uses the same Conventional Commits subject parser as
 `AnalyzeCommit` to select `refactor:` commits. REF-02 checks changed `*_test.go` hunks for

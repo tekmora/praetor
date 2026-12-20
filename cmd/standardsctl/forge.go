@@ -226,8 +226,8 @@ func runForgeValidatePR(args []string) error {
 	return reportPRChecklist(res)
 }
 
-// reportPRChecklist prints the checklist result with its warnings and returns the failure of an
-// invalid one.
+// reportPRChecklist prints the checklist result with its warnings and failures and returns the
+// error of an invalid pull request body.
 func reportPRChecklist(res *forge.PRChecklistResult) error {
 	fmt.Println("=== PR Checklist Validation ===")
 	fmt.Printf("  HISS-16 Invariant Check: %v\n", res.HasHISS16Check)
@@ -236,10 +236,13 @@ func reportPRChecklist(res *forge.PRChecklistResult) error {
 	if res.ReceiptProof != "" {
 		fmt.Printf("  Verified Receipt:        %s\n", res.ReceiptProof)
 	}
-	for i := 0; i < len(res.Warnings); i++ {
+	for i := 0; i < len(res.Warnings) && i < maxCommitMessageBytes; i++ {
 		fmt.Printf("[WARN] %s\n", res.Warnings[i])
 	}
 	if !res.Valid {
+		for i := 0; i < len(res.Errors) && i < maxCommitMessageBytes; i++ {
+			fmt.Printf("[FAIL] %s\n", res.Errors[i])
+		}
 		return fmt.Errorf("PR validation failed: %s", strings.Join(res.Errors, "; "))
 	}
 	fmt.Println("[PASS] PR checklist fulfills all mandatory governance invariants.")
