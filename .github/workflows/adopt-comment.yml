@@ -1,9 +1,13 @@
 name: Praetor Pull Request Comment Adoption
 
-# A `/adopt` or `/dogfood` comment on a pull request asks for a report on that pull
-# request's head. issue_comment runs this default-branch file with the base repository's
-# token for anyone who can comment, so the job admits trusted commenters only, holds read
-# scopes only, runs only heads pushed to this repository, and saves no Go cache.
+# A comment on a pull request whose text starts with `/adopt` or `/dogfood` asks for a report
+# on that pull request's head. A mention later in a comment (a path under internal/adopt/, a
+# quoted command) starts nothing: on 2026-12-19 a review reply naming internal/adopt/ files
+# started an adoption run that went red on main. GitHub compares without case and takes the
+# prefix as written, so /ADOPT and /adoption start the job as well; only trusted commenters
+# can. issue_comment runs this default-branch file with the base repository's token for
+# anyone who can comment, so the job admits trusted commenters only, holds read scopes only,
+# runs only heads pushed to this repository, and saves no Go cache.
 #
 # internal/forge/workflow_permissions.go audits the permission split on every test run, and
 # internal/forge/adopt_workflow_test.go pins the rest of this shape and executes the head
@@ -23,7 +27,7 @@ jobs:
     if: >-
       github.event_name == 'issue_comment' &&
       github.event.issue.pull_request &&
-      (contains(github.event.comment.body, '/adopt') || contains(github.event.comment.body, '/dogfood')) &&
+      (startsWith(github.event.comment.body, '/adopt') || startsWith(github.event.comment.body, '/dogfood')) &&
       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -115,7 +119,7 @@ jobs:
       # cache: "false" keeps setup-go from saving what this job built into the default
       # branch's cache scope; the job restores no cache either.
       - name: Execute Dogfood Benchmark
-        if: contains(github.event.comment.body, '/dogfood')
+        if: startsWith(github.event.comment.body, '/dogfood')
         uses: ./.github/actions/praetor-adopt
         with:
           mode: dogfood
@@ -124,7 +128,7 @@ jobs:
 
       - name: Execute Fast Adoption
         id: praetor
-        if: "!contains(github.event.comment.body, '/dogfood')"
+        if: "!startsWith(github.event.comment.body, '/dogfood')"
         uses: ./.github/actions/praetor-adopt
         with:
           mode: adopt
@@ -134,7 +138,7 @@ jobs:
           go-version: ${{ steps.go-release.outputs.go-version }}
 
       - name: Enforce Monotonic Debt Ratchet
-        if: "!contains(github.event.comment.body, '/dogfood')"
+        if: "!startsWith(github.event.comment.body, '/dogfood')"
         shell: bash
         env:
           CI: "true"
