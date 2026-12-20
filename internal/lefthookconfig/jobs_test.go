@@ -96,3 +96,17 @@ func TestJobs_Boundary_ListNamesGroupsAndBound(t *testing.T) {
 		t.Fatalf("the walk read %d jobs, last %+v; want the first %d by name", len(jobs), jobs[len(jobs)-1], MaxJobs)
 	}
 }
+
+// Positive, Negative, and Boundary: Field returns string values and "" for missing, non-string, or nil maps.
+func TestLefthookConfig_Field_3D(t *testing.T) {
+	m := map[string]any{"glob_matcher": "doublestar", "empty": "", "count": 3}
+	if got := Field(m, "glob_matcher"); got != "doublestar" {
+		t.Fatalf("Field(glob_matcher) = %q, want doublestar", got)
+	}
+	if got := Field(m, "empty"); got != "" {
+		t.Fatalf("Field(empty) = %q, want empty", got)
+	}
+	if got := Field(m, "count"); got != "" || Field(m, "missing") != "" || Field(nil, "glob_matcher") != "" {
+		t.Fatalf("expected empty string for non-string, missing, and nil map lookups")
+	}
+}

@@ -13,7 +13,7 @@
 # It skips where reuse is not installed and fails on another reuse major.
 ---
 pre-commit:
-  parallel: true
+  parallel: false
   commands:
     reuse-lint:
       run: >-
@@ -25,7 +25,8 @@ pre-commit:
         REUSE.toml or LICENSES/ at the repository root, skipping reuse lint >&2;
         fi
     merge-check:
-      run: sh .config/lefthook/engine.sh merge-check --staged
+      priority: 2
+      run: sh .config/lefthook/engine.sh merge-check --staged --stage-fixed
     context-check:
       run: sh .config/lefthook/engine.sh compile-context --verify
     hiss-audit:

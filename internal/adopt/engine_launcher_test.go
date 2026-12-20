@@ -638,18 +638,41 @@ const (
 		"echo \"new-engine $*\"\nexit \"${NEW_ENGINE_EXIT:-0}\"\n"
 )
 
-// Negative: a pinned (or PATH) engine older than merge-check --staged fails visibly naming the pin
-// and needed update instead of hitting an opaque flag-parse error or skipping silently.
+// initLauncherGitRepo initializes f.work as a Git repository with one commit and returns its HEAD SHA.
+func initLauncherGitRepo(t *testing.T, dir string) string {
+	t.Helper()
+	initGitTestRepo(t, dir)
+	mustWrite(t, filepath.Join(dir, "seed.txt"), "seed\n")
+	gitRunCmd(t, dir, "add", "seed.txt")
+	gitRunCmd(t, dir, "commit", "-m", "seed")
+	out, err := util.RunGit(t.Context(), dir, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(out)
+}
+
+// Positive and Negative (A2): an older pinned (or PATH) engine skips merge-check --staged silently
+// on ordinary commits (no MERGE_HEAD), and refuses visibly naming the pin update on merge continuations.
 func TestEngineLauncherHook_Negative_OldEngineRefusesStagedMergeCheck(t *testing.T) {
 	for name, body := range map[string]string{"pre-staged-flag": oldEraBEngineBody, "pre-merge-check-cmd": oldEraAEngineBody} {
 		f := newEngineFixture(t)
+		headOID := initLauncherGitRepo(t, f.work)
 		f.pathEngine()
 		dir := f.cached(enginePin)
 		writeStub(t, dir, "standardsctl", body)
 		f.declare("standards-gate.yml", "env:\n  PRAETOR_REF: "+enginePin+"\n")
+
+		// Ordinary commit (no MERGE_HEAD): old engine passes silently without PATH fallback.
+		if out, code := f.runLine("sh " + engineLauncherFile + " merge-check --staged"); code != 0 || strings.TrimSpace(out) != "" {
+			t.Fatalf("%s without MERGE_HEAD: exit %d, output %q, want silent pass", name, code, out)
+		}
+
+		// Merge continuation (MERGE_HEAD present): old engine refuses visibly.
+		mustWrite(t, filepath.Join(f.work, ".git", "MERGE_HEAD"), headOID+"\n")
 		out, code := f.runLine("sh " + engineLauncherFile + " merge-check --staged")
 		if code != 1 || strings.Contains(out, "flag provided but not defined") || strings.Contains(out, "path-engine") {
-			t.Fatalf("%s: exit %d, output %q, want clear refusal without flag error or PATH fallback", name, code, out)
+			t.Fatalf("%s with MERGE_HEAD: exit %d, output %q, want clear refusal without flag error or PATH fallback", name, code, out)
 		}
 		for _, want := range []string{"PRAETOR_REF=" + enginePin, "standards-gate.yml", "merge-check --staged", "update"} {
 			if !strings.Contains(out, want) {
@@ -660,23 +683,45 @@ func TestEngineLauncherHook_Negative_OldEngineRefusesStagedMergeCheck(t *testing
 	verifyOldCommitAndUnpinnedStagedRefusal(t)
 }
 
-// verifyOldCommitAndUnpinnedStagedRefusal checks PRAETOR_COMMIT pins and stale PATH binaries fail visibly.
+// verifyOldCommitAndUnpinnedStagedRefusal checks PRAETOR_COMMIT pins, stale PATH binaries, and corrupt MERGE_HEAD.
 func verifyOldCommitAndUnpinnedStagedRefusal(t *testing.T) {
 	t.Helper()
-	fc := newEngineFixture(t)
-	dir := fc.cached(engineCommitPin)
-	writeStub(t, dir, "standardsctl", oldEraBEngineBody)
-	fc.declare("ci.yml", "env:\n  PRAETOR_COMMIT: "+engineCommitPin+"\n")
-	out, code := fc.runLine("sh " + engineLauncherFile + " merge-check -staged")
-	if code != 1 || !strings.Contains(out, "PRAETOR_COMMIT="+engineCommitPin) || !strings.Contains(out, "ci.yml") {
-		t.Fatalf("PRAETOR_COMMIT old pin: exit %d, output %q", code, out)
-	}
+	verifyOldCommitPinStagedRefusal(t)
+	verifyOldUnpinnedPathStagedRefusal(t)
+}
 
+// verifyOldCommitPinStagedRefusal checks PRAETOR_COMMIT old pins without MERGE_HEAD, with MERGE_HEAD, and with corrupt MERGE_HEAD.
+func verifyOldCommitPinStagedRefusal(t *testing.T) {
+	t.Helper()
+	fc := newEngineFixture(t)
+	headOID := initLauncherGitRepo(t, fc.work)
+	writeStub(t, fc.cached(engineCommitPin), "standardsctl", oldEraBEngineBody)
+	fc.declare("ci.yml", "env:\n  PRAETOR_COMMIT: "+engineCommitPin+"\n")
+	if out, code := fc.runLine("sh " + engineLauncherFile + " merge-check -staged"); code != 0 || strings.TrimSpace(out) != "" {
+		t.Fatalf("PRAETOR_COMMIT old pin without MERGE_HEAD: exit %d, output %q", code, out)
+	}
+	mustWrite(t, filepath.Join(fc.work, ".git", "MERGE_HEAD"), headOID+"\n")
+	if out, code := fc.runLine("sh " + engineLauncherFile + " merge-check -staged"); code != 1 || !strings.Contains(out, "PRAETOR_COMMIT="+engineCommitPin) || !strings.Contains(out, "ci.yml") {
+		t.Fatalf("PRAETOR_COMMIT old pin with MERGE_HEAD: exit %d, output %q", code, out)
+	}
+	mustWrite(t, filepath.Join(fc.work, ".git", "MERGE_HEAD"), "not-an-oid\n")
+	if out, code := fc.runLine("sh " + engineLauncherFile + " merge-check --staged"); code != 1 || !strings.Contains(out, "merge-check --staged") {
+		t.Fatalf("corrupt MERGE_HEAD must fail closed: exit %d, output %q", code, out)
+	}
+}
+
+// verifyOldUnpinnedPathStagedRefusal checks stale PATH binaries pass ordinary commits and refuse merge continuations.
+func verifyOldUnpinnedPathStagedRefusal(t *testing.T) {
+	t.Helper()
 	fu := newEngineFixture(t)
+	uHead := initLauncherGitRepo(t, fu.work)
 	writeStub(t, fu.stubs, util.PraetorCLI, oldEraBEngineBody)
-	out, code = fu.runLine("sh " + engineLauncherFile + " merge-check --staged")
-	if code != 1 || !strings.Contains(out, "merge-check --staged") || !strings.Contains(out, "update") {
-		t.Fatalf("stale PATH engine: exit %d, output %q", code, out)
+	if out, code := fu.runLine("sh " + engineLauncherFile + " merge-check --staged"); code != 0 || !strings.Contains(out, "running the engine on PATH") {
+		t.Fatalf("stale PATH engine without MERGE_HEAD: exit %d, output %q", code, out)
+	}
+	mustWrite(t, filepath.Join(fu.work, ".git", "MERGE_HEAD"), uHead+"\n")
+	if out, code := fu.runLine("sh " + engineLauncherFile + " merge-check --staged"); code != 1 || !strings.Contains(out, "merge-check --staged") || !strings.Contains(out, "update") {
+		t.Fatalf("stale PATH engine with MERGE_HEAD: exit %d, output %q", code, out)
 	}
 }
 
@@ -741,12 +786,19 @@ func TestEngineLauncherHook_StagedForwardsGitIndexFileAndCapabilities(t *testing
 func verifyLauncherStagedEqualsTrue(t *testing.T) {
 	t.Helper()
 	fOld := newEngineFixture(t)
+	headOID := initLauncherGitRepo(t, fOld.work)
 	writeStub(t, fOld.cached(enginePin), "standardsctl", oldEraBEngineBody)
 	fOld.declare("standards-gate.yml", "env:\n  PRAETOR_REF: "+enginePin+"\n")
 	for _, flagSpelling := range []string{"--staged=true", "-staged=true"} {
+		if out, code := fOld.runLine("sh " + engineLauncherFile + " merge-check " + flagSpelling); code != 0 || strings.TrimSpace(out) != "" {
+			t.Fatalf("old engine %s without MERGE_HEAD: exit %d, output %q", flagSpelling, code, out)
+		}
+	}
+	mustWrite(t, filepath.Join(fOld.work, ".git", "MERGE_HEAD"), headOID+"\n")
+	for _, flagSpelling := range []string{"--staged=true", "-staged=true"} {
 		out, code := fOld.runLine("sh " + engineLauncherFile + " merge-check " + flagSpelling)
 		if code != 1 || !strings.Contains(out, "does not support 'merge-check --staged'") || strings.Contains(out, "flag provided but not defined") {
-			t.Fatalf("old engine %s: exit %d, output %q", flagSpelling, code, out)
+			t.Fatalf("old engine %s with MERGE_HEAD: exit %d, output %q", flagSpelling, code, out)
 		}
 	}
 
@@ -772,12 +824,12 @@ func verifyLauncherCapabilitiesPassthrough(t *testing.T) {
 		}
 	}
 
-	// Non-126/127 failure on merge-check -h without -staged still refuses closed with exit 1.
+	// Non-126/127 failure on merge-check -h without -staged still refuses closed with exit 1 when MERGE_HEAD exists or outside a git repo.
 	f125 := newEngineFixture(t)
 	writeStub(t, f125.cached(enginePin), "standardsctl", "exit 125\n")
 	f125.declare("standards-gate.yml", "env:\n  PRAETOR_REF: "+enginePin+"\n")
-	if out, code := f125.runLine("sh " + engineLauncherFile + " merge-check --staged"); code != 1 || !strings.Contains(out, "does not support 'merge-check --staged'") {
-		t.Fatalf("exit 125 must refuse closed: exit %d, output %q", code, out)
+	if out, code := f125.runLine("sh "+engineLauncherFile+" merge-check --staged", "GIT_CEILING_DIRECTORIES="+filepath.Dir(f125.work)); code != 1 || !strings.Contains(out, "does not support 'merge-check --staged'") {
+		t.Fatalf("exit 125 outside git repo must refuse closed: exit %d, output %q", code, out)
 	}
 }
 

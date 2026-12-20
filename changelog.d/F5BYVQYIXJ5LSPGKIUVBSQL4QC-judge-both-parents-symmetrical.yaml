@@ -1,2 +1,2 @@
 type: added
-title: Judge both merge parents in merge-check, skip pre-existing linguist-generated paths, and check concluded conflicted merges at pre-commit alongside the pre-push range check (repositories pinning an older Praetor engine refuse every commit until the pin is updated)
+title: Judge both merge parents in merge-check (with declared merge-check exceptions for deliberate modify/delete conflict resolutions), skip pre-existing linguist-generated paths, and check concluded conflicted merges at pre-commit after restaging formatters alongside the pre-push range check (repositories pinning an older Praetor engine refuse only merge continuations until the pin is updated; ordinary commits continue to pass)

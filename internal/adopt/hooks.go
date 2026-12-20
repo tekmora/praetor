@@ -227,7 +227,7 @@ func lefthookLanguageNames(languages hisscatalog.Language) string {
 func lefthookPreCommitJobs(languages hisscatalog.Language) string {
 	jobs := ""
 	if languages&hisscatalog.LanguageGo != 0 {
-		jobs += "    gofmt:\n      glob: \"*.go\"\n" + lefthookRun("gofmt -w {staged_files}") + "      stage_fixed: true\n" +
+		jobs += "    gofmt:\n      glob: \"*.go\"\n      priority: 1\n" + lefthookRun("gofmt -w {staged_files}") + "      stage_fixed: true\n" +
 			"    govet:\n      glob: \"*.go\"\n" + lefthookRun(lefthookGovernedCommand("go vet"))
 	}
 	if languages&hisscatalog.LanguageRust != 0 {
@@ -339,10 +339,10 @@ func (shape lefthookShape) otherToolGovuln() lefthookShape {
 // reuse-lint job for a REUSE repository), and with the checkpoint lifecycle jobs when checkpoint
 // is set. It opens with a document start and folds every run line longer than yamllint's default
 // limit (lefthookRun), so an adopter whose hooks lint the whole tree with yamllint's defaults
-// accepts it (BUG-782). The pre-commit and pre-push merge-check jobs refuse concluded conflicted
-// merge resolutions and pushed merge commits dropping either parent's work; engineLauncherFile
-// probes merge-check --staged support before running and fails closed naming the workflow pin and
-// needed update when the repository pins an older engine.
+// accepts it (BUG-782). pre-commit runs sequentially (parallel: false) with gofmt at priority 1
+// and merge-check at priority 2 passing --stage-fixed so its verdict binds the post-formatter
+// index; engineLauncherFile skips the --staged capability refusal when no MERGE_HEAD exists so
+// ordinary commits keep working on older pinned engines while merge continuations fail closed.
 func buildLefthookYAMLFor(shape lefthookShape, checkpoint bool) string {
 	governed := lefthookGovernedCommand
 	checkpointJobs := ""
@@ -355,10 +355,10 @@ func buildLefthookYAMLFor(shape lefthookShape, checkpoint bool) string {
 	return lefthookHeader(shape) +
 		"---\n" +
 		checkpointJobs + "pre-commit:\n" +
-		"  parallel: true\n" +
+		"  parallel: false\n" +
 		"  commands:\n" +
 		lefthookPreCommitJobs(shape.languages) + lefthookReuseJob(shape) +
-		"    merge-check:\n" + lefthookRun(governed("merge-check --staged")) +
+		"    merge-check:\n      priority: 2\n" + lefthookRun(governed("merge-check --staged --stage-fixed")) +
 		"    context-check:\n" + lefthookRun(governed("compile-context --verify")) +
 		"    hiss-audit:\n" + lefthookRun(governed(preCommitAuditArgs)) +
 		"\n" +

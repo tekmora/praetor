@@ -189,12 +189,16 @@ func assertRenderedMergeCheckJobs(t *testing.T, rendering string) {
 		t.Fatalf("decode: %v", err)
 	}
 	jobs := lefthookJobs(parsed)
-	wantStaged := lefthookGovernedCommand("merge-check --staged")
+	wantStaged := lefthookGovernedCommand("merge-check --staged --stage-fixed")
 	if !jobs["pre-commit/commands/merge-check"] {
 		t.Fatal("lefthook rendering lacks pre-commit/commands/merge-check")
 	}
-	if got := yamlString(decodedJob(t, parsed, "pre-commit", "merge-check")["run"]); got != wantStaged {
+	preCommitEntry := decodedJob(t, parsed, "pre-commit", "merge-check")
+	if got := yamlString(preCommitEntry["run"]); got != wantStaged {
 		t.Fatalf("pre-commit merge-check run=%q, want %q", got, wantStaged)
+	}
+	if prio, ok := preCommitEntry["priority"].(int); !ok || prio != 2 {
+		t.Fatalf("pre-commit merge-check priority=%v, want 2", preCommitEntry["priority"])
 	}
 	if jobs["pre-merge-commit/commands/merge-check"] || parsed["pre-merge-commit"] != nil {
 		t.Fatal("lefthook rendering must not claim pre-merge-commit merge-check coverage")
@@ -223,6 +227,20 @@ func verifyMergeCheckPreCommitExecution(t *testing.T) {
 	verifyMergeCheckPreCommitExecutionOn(t, os.PathSeparator == '\\')
 }
 
+// assertLauncherPreCommitRun runs runLine against f and asserts exit status and required substrings.
+func assertLauncherPreCommitRun(t *testing.T, f *engineFixture, label, runLine string, wantCode int, wantSubs ...string) {
+	t.Helper()
+	out, code := f.runLine(runLine)
+	if code != wantCode {
+		t.Fatalf("%s: exit %d, want %d (output=%q)", label, code, wantCode, out)
+	}
+	for _, want := range wantSubs {
+		if !strings.Contains(out, want) {
+			t.Fatalf("%s: output %q lacks %q", label, out, want)
+		}
+	}
+}
+
 // verifyMergeCheckPreCommitExecutionOn executes the rendered pre-commit merge-check job through
 // engineLauncherScript against both an older pinned engine and a current pinned engine, or skips on Windows.
 func verifyMergeCheckPreCommitExecutionOn(t *testing.T, isWindows bool) {
@@ -237,19 +255,23 @@ func verifyMergeCheckPreCommitExecutionOn(t *testing.T, isWindows bool) {
 	runLine := yamlString(decodedJob(t, parsed, "pre-commit", "merge-check")["run"])
 
 	f := newEngineFixture(t)
+	headOID := initLauncherGitRepo(t, f.work)
 	mustWrite(t, filepath.Join(f.work, filepath.FromSlash(engineLauncherFile)), engineLauncherScript)
 	f.declare("standards-gate.yml", "env:\n  PRAETOR_REF: "+enginePin+"\n")
 	dir := f.cached(enginePin)
+	mergeHead := filepath.Join(f.work, ".git", "MERGE_HEAD")
 
 	writeStub(t, dir, "standardsctl", oldEraBEngineBody)
-	if out, code := f.runLine(runLine); code != 1 || !strings.Contains(out, "PRAETOR_REF="+enginePin) || !strings.Contains(out, "merge-check --staged") {
-		t.Fatalf("rendered pre-commit with old pinned engine: exit %d, output %q", code, out)
-	}
+	assertLauncherPreCommitRun(t, f, "old engine without MERGE_HEAD", runLine, 0)
+	mustWrite(t, mergeHead, headOID+"\n")
+	assertLauncherPreCommitRun(t, f, "old engine with MERGE_HEAD", runLine, 1, "PRAETOR_REF="+enginePin, "merge-check --staged")
 
 	writeStub(t, dir, "standardsctl", newStagedEngine)
-	if out, code := f.runLine(runLine); code != 0 || strings.TrimSpace(out) != "new-engine merge-check --staged" {
-		t.Fatalf("rendered pre-commit with new pinned engine: exit %d, output %q", code, out)
+	assertLauncherPreCommitRun(t, f, "new engine with MERGE_HEAD", runLine, 0, "new-engine merge-check --staged --stage-fixed")
+	if err := os.Remove(mergeHead); err != nil {
+		t.Fatal(err)
 	}
+	assertLauncherPreCommitRun(t, f, "new engine without MERGE_HEAD", runLine, 0, "new-engine merge-check --staged --stage-fixed")
 }
 
 // verifyMergeCheckPrePushExecution tests the pre-push runner on the host platform.

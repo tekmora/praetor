@@ -23,7 +23,24 @@ func (e Exception) scannerExceptionProblem() string {
 	if problem := e.codespellProblem(); problem != "" {
 		return problem
 	}
+	if problem := e.mergeCheckTargetProblem(); problem != "" {
+		return problem
+	}
 	return e.gosecProblem()
+}
+
+// mergeCheckTargetProblem confines a merge-check exception to one file path without extra selectors.
+func (e Exception) mergeCheckTargetProblem() string {
+	if e.Rule != ExceptionRuleMergeCheck {
+		return ""
+	}
+	if e.Path == "" || e.Glob != "" {
+		return "rule merge-check must name one file by path, not a glob"
+	}
+	if e.Fingerprint != "" {
+		return "rule merge-check must not set fingerprint"
+	}
+	return ""
 }
 
 func (e Exception) gosecProblem() string {

@@ -281,37 +281,50 @@ func TestMergeCheck_BothParentsDeleteBaseFile_MergeKeeps_ReportsBothParents(t *t
 		[]string{"checkout", "main", "--", "both_del.txt"},
 		[]string{"add", "both_del.txt"},
 	)
+	stagedTreeSHA := strings.TrimSpace(testsupport.RunFixtureGit(t, dir, []string{"write-tree"}))
 	stagedRes, err := Check(t.Context(), Options{RepoDir: dir, Staged: true})
 	if err != nil {
 		t.Fatalf("staged Check failed: %v", err)
 	}
-	assertBothParentsKeptFindings(t, stagedRes, "both_del.txt", p1SHA, p2SHA)
+	assertBothParentsKeptFindings(t, stagedRes, "both_del.txt", stagedTreeSHA, p1SHA, p2SHA)
+	if fault := bothParentsKeptFindingsFault(stagedRes, "both_del.txt", p1SHA, p1SHA, p2SHA); fault == "" {
+		t.Fatal("planted wrong MergeSHA unexpectedly passed bothParentsKeptFindingsFault")
+	}
 
 	testsupport.RunFixtureGit(t, dir, []string{"commit", "-m", "merge: resurrect both_del"})
+	mergeSHA := gitRevParse(t, dir, "HEAD")
 	rangeRes, err := Check(t.Context(), Options{RepoDir: dir, Range: "main..HEAD"})
 	if err != nil {
 		t.Fatalf("range Check failed: %v", err)
 	}
-	assertBothParentsKeptFindings(t, rangeRes, "both_del.txt", p1SHA, p2SHA)
+	assertBothParentsKeptFindings(t, rangeRes, "both_del.txt", mergeSHA, p1SHA, p2SHA)
 }
 
-// assertBothParentsKeptFindings verifies two non-Deleted findings naming DroppedParent 1 and DroppedParent 2.
-func assertBothParentsKeptFindings(t *testing.T, res *Result, path, p1SHA, p2SHA string) {
+// assertBothParentsKeptFindings verifies two non-Deleted findings naming wantMergeSHA, DroppedParent 1, and DroppedParent 2.
+func assertBothParentsKeptFindings(t *testing.T, res *Result, path, wantMergeSHA, p1SHA, p2SHA string) {
 	t.Helper()
+	if fault := bothParentsKeptFindingsFault(res, path, wantMergeSHA, p1SHA, p2SHA); fault != "" {
+		t.Fatal(fault)
+	}
+}
+
+// bothParentsKeptFindingsFault returns an empty string when res holds both parents' kept-file findings for wantMergeSHA, or a diagnostic fault.
+func bothParentsKeptFindingsFault(res *Result, path, wantMergeSHA, p1SHA, p2SHA string) string {
 	if res.MergesCount != 1 || len(res.Findings) != 2 {
-		t.Fatalf("expected 1 merge and 2 findings naming both parents, got count=%d findings=%+v", res.MergesCount, res.Findings)
+		return "expected 1 merge and 2 findings naming both parents"
 	}
 	for i, wantParent := range []int{1, 2} {
 		f := res.Findings[i]
-		want := Finding{MergeSHA: f.MergeSHA, FilePath: path, Parent1: p1SHA, Parent2: p2SHA, DroppedParent: wantParent}
+		want := Finding{MergeSHA: wantMergeSHA, FilePath: path, Parent1: p1SHA, Parent2: p2SHA, DroppedParent: wantParent}
 		if f != want {
-			t.Fatalf("finding[%d] = %+v, want %+v", i, f, want)
+			return "finding mismatch: got " + FormatFinding(f) + ", want merge " + shortSHA(wantMergeSHA)
 		}
 	}
 	if !strings.Contains(FormatFinding(res.Findings[0]), "dropped first-parent changes") ||
 		!strings.Contains(FormatFinding(res.Findings[1]), "dropped second-parent changes") {
-		t.Fatalf("unexpected formatted findings: %q / %q", FormatFinding(res.Findings[0]), FormatFinding(res.Findings[1]))
+		return "unexpected formatted findings"
 	}
+	return ""
 }
 
 // Positive: files absent from base and added by only one parent produce no finding when kept in merge.

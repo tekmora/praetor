@@ -496,10 +496,13 @@ praetor hooks: installing the engine pinned by PRAETOR_REF=492a00f930e1 (declare
 **Capability probe.** Before running `merge-check --staged` in `pre-commit`, the launcher probes
 `<engine> merge-check -h` (`check_capabilities` in `internal/adopt/engine_launcher_script.go`).
 When the repository pins an engine revision older than staged merge verification (or runs an older
-binary on `PATH`), the hook fails closed naming the pin declaration, workflow file and needed pin
-update rather than failing with an opaque flag-parse message or skipping the check silently
+binary on `PATH`), ordinary commits with no `MERGE_HEAD` (`git rev-parse -q --verify MERGE_HEAD`
+and `git rev-parse --git-path MERGE_HEAD`) skip the staged check and pass, while merge continuations
+(or an unverifiable repository state) fail closed naming the pin declaration, workflow file and needed
+pin update rather than failing with an opaque flag-parse message or skipping a merge silently
 (`TestEngineLauncherHook_Negative_OldEngineRefusesStagedMergeCheck`,
-`TestEngineLauncherHook_Positive_NewEngineRunsStagedAndOldRunsRange`).
+`TestEngineLauncherHook_Positive_NewEngineRunsStagedAndOldRunsRange`,
+`TestLefthookPreCommit_OldPinnedEngine_OrdinaryCommitPassesMergeRefused`).
 
 The launcher is a POSIX shell script that runs under Git Bash on Windows, and every line ends
 in a comment sign for the reason given for the [Python launcher](#the-launcher-adoption-writes).
@@ -889,7 +892,14 @@ otherwise forwards `GIT_INDEX_FILE` (`git commit -a` and alternate index files:
 `TestMergeCheck_Staged_AlternateGitIndexFile_BothDirectionsAndCachedAttr`) to `git write-tree` and
 `git check-attr --cached`, judging the index tree against `HEAD` and every parent in `MERGE_HEAD` (failing
 closed on an unmerged index, an empty or missing `GIT_INDEX_FILE`, an unreadable or invalid `MERGE_HEAD`, or
-more than 32 parents: `TestMergeCheck_Staged_*`). In range mode, it scans merge commits in the pushed range
+more than 32 parents: `TestMergeCheck_Staged_*`). In the rendered `lefthook.yml`, `pre-commit` runs
+sequentially (`parallel: false`) with `gofmt` at `priority: 1` and `merge-check --staged --stage-fixed` at
+`priority: 2`; `--stage-fixed` stages working-tree outputs of `pre-commit` `stage_fixed: true` jobs into a
+temporary shadow copy of the active index before writing the tree, binding the verdict to the final index
+Lefthook commits without mutating `.git/index` prematurely
+(`TestLefthookPreCommit_MergeCheckOrderedAfterRestagingJobs`,
+`TestLefthookPreCommit_RealGofmtRestage_MergeCheckJudgesFinalIndex`,
+`TestMergeCheck_StageFixed_OverlaysFormattedStagedFilesInShadowIndex`). In range mode, it scans merge commits in the pushed range
 (or `origin/<default-branch>..HEAD` in `make verify-all`), reading each merge commit's parents and
 merge-base. Parent diffs run root-relative with rename detection (`git diff --name-status --find-renames --no-relative`,
 ignoring `diff.relative` when invoked from a subdirectory:
@@ -921,7 +931,17 @@ parents deleted drops each deleting parent's changes (`TestMergeCheck_SecondPare
 first-parent or second-parent changes were dropped (deletions retained by the merge when both parents deleted the
 file or when the other parent left it untouched, and files absent from the merge base added by one parent only,
 pass: `TestMergeCheck_BothParentsDeleted_Passes`, `TestMergeCheck_Staged_CleanAutomaticMerge_Passes`,
-`TestMergeCheck_OneParentAddsFile_NoFinding`). Findings refuse the commit or push and name the merge
+`TestMergeCheck_OneParentAddsFile_NoFinding`). Because a genuine modify/delete conflict must either keep or remove
+the file, both outcomes stay refused by default and a deliberate keep or delete resolution is approved by declaring
+a live `rule: merge-check` entry naming that exact `path` (with `reason`, category, and `expires`) in `.standards.yaml`
+of the merge result (the index tree in `--staged` mode, or the merge commit tree in range mode, read within
+`contextopt.MaxSourceBytes` and validated through `config.ParseManifest` in `internal/mergecheck/exceptions.go`:
+`TestMergeCheck_Exception_KeepResolutionValidPasses`, `TestMergeCheck_Exception_DeleteResolutionValidPasses`). An
+expired entry is refused naming its expiry date (`TestMergeCheck_Exception_ExpiredRefusedNamingExpiry`), a missing,
+unreadable, oversized, or malformed manifest or an entry naming another path keeps the refusal
+(`TestMergeCheck_Exception_OtherPathRefused`, `TestMergeCheck_Exception_NoOrUnreadableManifestKeepsRefusal`), and the
+exception covers only the modify/delete verdict for that path, never dropped hunks from a modifying parent
+(`TestMergeCheck_Exception_HunkDropInExceptedPathRefused`). Findings refuse the commit or push and name the merge
 or index tree, file, dropped parent (`first-parent` or `second-parent`), and remedy
 (`Fix: resolve inside conflict markers, re-merge.`).
 

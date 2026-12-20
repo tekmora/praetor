@@ -18,13 +18,14 @@ import (
 // mergeCheckTimeout bounds the entire merge-check command (HISS-02).
 const mergeCheckTimeout = 2 * time.Minute
 
-// runMergeCheck executes praetorctl merge-check [--staged | --range <a>..<b>].
+// runMergeCheck executes praetorctl merge-check [--staged [--stage-fixed] | --range <a>..<b>].
 // Order: engine-dropped-hunk-gate-20261027.
 func runMergeCheck(args []string) error {
 	fs := flag.NewFlagSet("merge-check", flag.ContinueOnError)
 	commitRange := fs.String("range", "", "Commit range to inspect (default origin default branch..HEAD)")
 	repoDir := fs.String("dir", ".", "Repository root directory")
 	staged := fs.Bool("staged", false, "Inspect staged merge index against HEAD and MERGE_HEAD")
+	stageFixed := fs.Bool("stage-fixed", false, "Overlay pre-commit stage_fixed working-tree outputs onto a shadow index")
 	rest, err := parseInterspersed(fs, args)
 	if err != nil {
 		return err
@@ -35,6 +36,9 @@ func runMergeCheck(args []string) error {
 	if len(rest) == 1 {
 		*commitRange = rest[0]
 	}
+	if *stageFixed && !*staged {
+		return errors.New("merge-check: --stage-fixed requires --staged")
+	}
 	if *staged && *commitRange != "" {
 		return errors.New("merge-check: --staged cannot be combined with --range")
 	}
@@ -43,9 +47,10 @@ func runMergeCheck(args []string) error {
 	defer cancel()
 
 	opts := mergecheck.Options{
-		RepoDir: *repoDir,
-		Range:   *commitRange,
-		Staged:  *staged,
+		RepoDir:    *repoDir,
+		Range:      *commitRange,
+		Staged:     *staged,
+		StageFixed: *stageFixed,
 	}
 	res, err := mergecheck.Check(ctx, opts)
 	if err != nil {

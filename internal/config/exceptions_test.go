@@ -998,6 +998,57 @@ func TestValidateExceptionsCodespell(t *testing.T) {
 	}
 }
 
+// Positive, Negative, and Boundary: merge-check exceptions accept one clean path with valid reason
+// and category expiry, allow expired entries for gate-level expiry reporting, and refuse globs,
+// tools, functions, lines, or fingerprints.
+func TestValidateExceptionsMergeCheck_3D(t *testing.T) {
+	today := exceptionsToday
+	valid := Exception{
+		Rule:     ExceptionRuleMergeCheck,
+		Path:     "internal/legacy/obsolete.go",
+		Reason:   "retired on main while feature branch updated callers",
+		Category: "B",
+		Entered:  today.Format(ExceptionDateLayout),
+		Expires:  today.AddDate(0, 0, 3).Format(ExceptionDateLayout),
+	}
+	if err := ValidateExceptions([]Exception{valid}, today); err != nil {
+		t.Fatalf("valid merge-check exception refused: %v", err)
+	}
+
+	expired := valid
+	expired.Entered = today.AddDate(0, 0, -5).Format(ExceptionDateLayout)
+	expired.Expires = today.AddDate(0, 0, -2).Format(ExceptionDateLayout)
+	if err := ValidateExceptions([]Exception{expired}, today); err != nil {
+		t.Fatalf("expired merge-check exception must parse so gate can report expiry: %v", err)
+	}
+
+	assertInvalidMergeCheckExceptions(t, valid, today)
+}
+
+// assertInvalidMergeCheckExceptions verifies invalid selectors and expiry bounds on merge-check entries fail validation.
+func assertInvalidMergeCheckExceptions(t *testing.T, base Exception, today time.Time) {
+	t.Helper()
+	cases := []struct {
+		name string
+		edit func(*Exception)
+		want string
+	}{
+		{"glob refused", func(e *Exception) { e.Path, e.Glob = "", "internal/legacy/*.go" }, "rule merge-check must name one file by path, not a glob"},
+		{"fingerprint refused", func(e *Exception) { e.Fingerprint = "abcdef12" }, "rule merge-check must not set fingerprint"},
+		{"tool refused", func(e *Exception) { e.Tool = "git" }, "rule merge-check must not set tool"},
+		{"function refused", func(e *Exception) { e.Function = "Foo" }, "function is only valid for a HISS scanner rule"},
+		{"lines refused", func(e *Exception) { e.Lines = "1-10" }, "lines is only valid for rule HISS-19"},
+		{"expiry past category cap", func(e *Exception) { e.Expires = today.AddDate(0, 0, 4).Format(ExceptionDateLayout) }, "category B requires expires"},
+	}
+	for _, tc := range cases {
+		entry := base
+		tc.edit(&entry)
+		if err := ValidateExceptions([]Exception{entry}, today); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: got %v, want %q", tc.name, err, tc.want)
+		}
+	}
+}
+
 func TestValidateExceptionsDedupeScope(t *testing.T) {
 	cases := []struct{ name, scope, want string }{
 		{"unscoped", "", ""},

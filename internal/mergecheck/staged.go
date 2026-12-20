@@ -23,17 +23,14 @@ type attrScope struct {
 }
 
 // runStagedMergeCheck inspects the staged index against HEAD and MERGE_HEAD parents.
-func runStagedMergeCheck(ctx context.Context, repoDir string) (*Result, error) {
+func runStagedMergeCheck(ctx context.Context, repoDir string, stageFixed bool) (_ *Result, retErr error) {
 	mergeHeadPath, err := resolveGitPath(ctx, repoDir, "MERGE_HEAD")
 	if err != nil {
 		return nil, fmt.Errorf("mergecheck: resolve MERGE_HEAD path: %w", err)
 	}
 	if _, statErr := os.Lstat(mergeHeadPath); statErr != nil {
 		if errors.Is(statErr, os.ErrNotExist) {
-			return &Result{
-				Range:       "staged",
-				MergesCount: 0,
-			}, nil
+			return &Result{Range: "staged", MergesCount: 0}, nil
 		}
 		return nil, fmt.Errorf("mergecheck: inspect MERGE_HEAD: %w", statErr)
 	}
@@ -41,14 +38,11 @@ func runStagedMergeCheck(ctx context.Context, repoDir string) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	indexPath, forwardIndex, err := resolveStagedIndexPath(ctx, repoDir)
+	treeOID, indexPath, cleanup, err := prepareStagedTreeAndIndex(ctx, repoDir, stageFixed)
 	if err != nil {
 		return nil, err
 	}
-	treeOID, err := writeStagedTree(ctx, repoDir, indexPath, forwardIndex)
-	if err != nil {
-		return nil, err
-	}
+	defer func() { retErr = errors.Join(retErr, cleanup()) }()
 	findings, notices, err := checkMergeParents(ctx, repoDir, treeOID, parents, "--cached", indexPath)
 	if err != nil {
 		return nil, err
@@ -59,6 +53,27 @@ func runStagedMergeCheck(ctx context.Context, repoDir string) (*Result, error) {
 		Findings:    findings,
 		Notices:     notices,
 	}, nil
+}
+
+// prepareStagedTreeAndIndex snapshots the active index tree and optionally overlays stage_fixed outputs into a shadow index.
+func prepareStagedTreeAndIndex(ctx context.Context, repoDir string, stageFixed bool) (string, string, func() error, error) {
+	indexPath, forwardIndex, err := resolveStagedIndexPath(ctx, repoDir)
+	if err != nil {
+		return "", "", noopStageFixedCleanup, err
+	}
+	treeOID, err := writeStagedTree(ctx, repoDir, indexPath, forwardIndex)
+	if err != nil || !stageFixed {
+		return treeOID, indexPath, noopStageFixedCleanup, err
+	}
+	shadowPath, overlaid, cleanup, err := overlayStageFixedIndex(ctx, repoDir, indexPath, forwardIndex)
+	if err != nil || !overlaid {
+		return treeOID, indexPath, cleanup, err
+	}
+	shadowTree, err := writeStagedTree(ctx, repoDir, shadowPath, true)
+	if err != nil {
+		return "", "", noopStageFixedCleanup, errors.Join(err, cleanup())
+	}
+	return shadowTree, shadowPath, cleanup, nil
 }
 
 // resolveStagedIndexPath resolves the index file to judge, forwarding GIT_INDEX_FILE when it belongs to repoDir.
