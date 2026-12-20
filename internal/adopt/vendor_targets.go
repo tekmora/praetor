@@ -60,7 +60,9 @@ func priorVendorTexts(ctx context.Context, repoPath string, clients []string) (p
 }
 
 // add records the digest of each projection of source, an AGENTS.md text, for the vendor files
-// clients selects. A source that does not compile adds none.
+// clients selects, under both the current MD013+MD041 header and the prior MD013-only header so
+// unedited earlier projections synchronize without being reported as hand-edited replacements.
+// A source that does not compile adds none.
 func (prior priorVendorProjections) add(source []byte, clients []string) {
 	tr := compiler.NewTranspiler()
 	tr.Clients = clients
@@ -69,7 +71,11 @@ func (prior priorVendorProjections) add(source []byte, clients []string) {
 		return
 	}
 	for i := 0; i < len(res.Files) && i < maxTranspileTargets; i++ {
-		prior.record(res.Files[i].RelativePath, res.Files[i].Content, agentsFile)
+		rel, content := res.Files[i].RelativePath, res.Files[i].Content
+		prior.record(rel, content, agentsFile)
+		if earlier, ok := agentcontext.WithPriorProjectionHeader(rel, content); ok {
+			prior.record(rel, earlier, agentsFile)
+		}
 	}
 	if roContent, err := agentcontext.ReadOnlyProjection(string(source)); err == nil {
 		prior.record(compiler.ReadOnlyFile, roContent, agentsFile)

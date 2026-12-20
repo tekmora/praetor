@@ -119,3 +119,43 @@ func TestUnknownClientPointer(t *testing.T) {
 		t.Fatalf("fallback: files=%v error=%v", files, err)
 	}
 }
+
+// TestProjectionFrameReadersAcceptPriorAndCurrentHeaders_3D verifies frame readers across both header forms.
+func TestProjectionFrameReadersAcceptPriorAndCurrentHeaders_3D(t *testing.T) {
+	res, err := NewTranspiler().CompileContent("# Harness\n- Shared rule.\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, f := range res.Files {
+		target := vendorTargets[i]
+		prior, ok := WithPriorProjectionHeader(f.RelativePath, f.Content)
+		if !ok || strings.Contains(prior, "MD041") || !strings.Contains(prior, "<!-- markdownlint-disable MD013 -->\n") {
+			t.Fatalf("%s: WithPriorProjectionHeader = (%q, %v)", f.RelativePath, prior, ok)
+		}
+		if !IsCompiledProjection(f.Content) || !IsCompiledProjection(prior) {
+			t.Errorf("%s: IsCompiledProjection rejected current or prior header", f.RelativePath)
+		}
+		if !strings.HasPrefix(ProjectionFrame(f.RelativePath), target.prefix+"<!-- markdownlint-disable MD013 MD041 -->\n") {
+			t.Errorf("%s: ProjectionFrame lacks MD013 MD041 disable", f.RelativePath)
+		}
+		if !strings.HasPrefix(PriorProjectionFrame(f.RelativePath), target.prefix+"<!-- markdownlint-disable MD013 -->\n") {
+			t.Errorf("%s: PriorProjectionFrame lacks MD013-only disable", f.RelativePath)
+		}
+	}
+	assertProjectionFrameReaderNegatives(t)
+}
+
+// assertProjectionFrameReaderNegatives checks authored text and unknown target paths.
+func assertProjectionFrameReaderNegatives(t *testing.T) {
+	t.Helper()
+	const authored = "# Team instructions\n\n- Run tests.\n"
+	if IsCompiledProjection(authored) {
+		t.Fatal("authored file treated as compiled projection")
+	}
+	if got, ok := WithPriorProjectionHeader("CLAUDE.md", authored); ok || got != "" {
+		t.Fatalf("authored file accepted by WithPriorProjectionHeader: %q, %v", got, ok)
+	}
+	if ProjectionFrame("UNKNOWN.md") != generatedHeader || PriorProjectionFrame("UNKNOWN.md") != priorGeneratedHeader {
+		t.Fatal("unknown path did not fall back to bare headers")
+	}
+}

@@ -510,15 +510,25 @@ func countLines(s string) int {
 	return strings.Count(s, "\n") + 1
 }
 
+// generatedDisable disables MD013 and MD041 in compiled vendor projections, whose pointer
+// form holds the header and canonical import without a top-level heading.
+const generatedDisable = "<!-- markdownlint-disable MD013 MD041 -->"
+
+// priorGeneratedDisable is the pre-MD041 disable line earlier compile-context runs wrote.
+const priorGeneratedDisable = "<!-- markdownlint-disable MD013 -->"
+
 // generatedNotice is the line every vendor wrapper compile-context writes carries.
 const generatedNotice = "<!-- Compiled automatically by praetorctl compile-context from AGENTS.md. DO NOT EDIT DIRECTLY. -->"
 
 // Vendor wrappers carry metadata only. Policy must come entirely from AGENTS.md.
-const generatedHeader = "<!-- markdownlint-disable MD013 -->\n" + generatedNotice + "\n\n"
+const generatedHeader = generatedDisable + "\n" + generatedNotice + "\n\n"
+
+// priorGeneratedHeader is the generatedHeader compile-context wrote before adding MD041.
+const priorGeneratedHeader = priorGeneratedDisable + "\n" + generatedNotice + "\n\n"
 
 // IsCompiledProjection reports whether text, a vendor context file, carries the notice
-// compile-context writes into every projection of AGENTS.md: a compiled file, edited or not,
-// as opposed to one a person wrote.
+// compile-context writes into every projection of AGENTS.md (under either the current
+// MD013+MD041 header or the prior MD013-only header), as opposed to one a person wrote.
 func IsCompiledProjection(text string) bool {
 	return strings.Contains(text, generatedNotice)
 }
@@ -528,6 +538,17 @@ func IsCompiledProjection(text string) bool {
 // user edits back into AGENTS.md, so an import cannot become a canonical self-import.
 // A path no target names gets the header alone.
 func ProjectionFrame(path string) string {
+	return projectionFrameWith(path, generatedHeader)
+}
+
+// PriorProjectionFrame returns the generated metadata compile-context wrote before
+// generatedHeader disabled MD041 alongside MD013, so frame readers accept both forms.
+func PriorProjectionFrame(path string) string {
+	return projectionFrameWith(path, priorGeneratedHeader)
+}
+
+// projectionFrameWith renders path's generated metadata around header.
+func projectionFrameWith(path, header string) string {
 	for i := 0; i < len(vendorTargets); i++ {
 		target := vendorTargets[i]
 		if target.path == path {
@@ -538,10 +559,29 @@ func ProjectionFrame(path string) string {
 			if ref != "" {
 				ref += "\n"
 			}
-			return target.prefix + generatedHeader + ref
+			return target.prefix + header + ref
 		}
 	}
-	return generatedHeader
+	return header
+}
+
+// WithPriorProjectionHeader returns content, a projection CompileContent rendered for path,
+// rewritten with the pre-MD041 disable line earlier compile-context releases wrote, and
+// whether content opened with path's current header.
+func WithPriorProjectionHeader(path, content string) (string, bool) {
+	prefix := ""
+	for i := 0; i < len(vendorTargets); i++ {
+		if vendorTargets[i].path == path {
+			prefix = vendorTargets[i].prefix
+			break
+		}
+	}
+	current := prefix + generatedDisable + "\n" + generatedNotice
+	if !strings.HasPrefix(content, current) {
+		return "", false
+	}
+	prior := prefix + priorGeneratedDisable + "\n" + generatedNotice
+	return prior + content[len(current):], true
 }
 
 const cursorFrontmatter = "---\ndescription: Canonical agent instructions\nglobs: \"*\"\nalwaysApply: true\n---\n\n"

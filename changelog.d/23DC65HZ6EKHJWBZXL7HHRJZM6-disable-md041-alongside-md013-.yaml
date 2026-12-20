@@ -1,0 +1,2 @@
+type: fixed
+title: Disable MD041 alongside MD013 in compiled agent context projection headers while accepting the prior MD013-only header during adoption fold-back, so adopters can recompile with praetorctl compile-context after updating their pin and drop MD041 markdownlint exceptions
