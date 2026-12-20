@@ -182,31 +182,33 @@ func quoteSubject(subject string) string {
 	return strconv.Quote(subject)
 }
 
+// A hyphen starts a word boundary, so each model family also matches versioned IDs.
+const attributionTool = `\b(?:claude|anthropic|openai|chatgpt|gpt|codex|gemini|copilot|cursor|opencode|antigravity|agy)\b`
+
 var (
-	// bannedCoauthorsRegex matches names or emails matching the tool list with word boundaries,
-	// case-insensitively, following fleet rule 1.
-	bannedCoauthorsRegex = regexp.MustCompile(`(?i)\b(?:claude|anthropic|openai|chatgpt|gpt|codex|gemini|copilot|cursor|opencode|antigravity)\b`)
+	attributionToolRegex = regexp.MustCompile(`(?i)` + attributionTool)
+	// Only Co-authored-by accepts a missing colon. Lane-Exemption holds a ledger ID.
+	attributionKeyRegex = regexp.MustCompile(`(?i)^(?:co-authored-by(?::|\s)|(?:lane|assisted-by|generated-by|co-developed-by|produced-by):)`)
 
-	// coauthorKeyRegex matches a line starting with a Co-authored-by trailer token.
-	coauthorKeyRegex = regexp.MustCompile(`(?i)^co-authored-by(?::|\s)`)
-
-	// coauthorTrailerRegex matches a Co-authored-by trailer line (case-insensitive, optional colon).
-	coauthorTrailerRegex = regexp.MustCompile(`(?i)^co-authored-by(?::|\s)\s*(.+)$`)
+	producerRegex = regexp.MustCompile(`(?i)\b(?:implemented|drafted|written|generated|produced|authored)\s+` +
+		`(?:by|in|with)\s+(?:(?:an?|the)\s+)?` + attributionTool)
+	laneModelRegex = regexp.MustCompile(`(?i)\blane\s*\(\s*(?:(?:gemini|gpt)-\d|claude-[a-z])[\w.-]*\s*\)`)
 
 	// generatedFooterRegex matches a footer line opening with generated or created with/by.
 	generatedFooterRegex = regexp.MustCompile(`(?i)^(?:<!--\s*|[-*]\s*|[#>\s]*)*(?:generated|created)\s+(?:with|by)\b`)
 )
 
-// isBannedCoauthor reports whether val names a model, coding tool, or bot.
-func isBannedCoauthor(val string) bool {
-	valLower := strings.ToLower(val)
-	if strings.Contains(valLower, "noreply@anthropic.com") {
+// isToolTrailer checks the unfolded value. Bot identities also fail the co-author rule.
+func isToolTrailer(line string) bool {
+	key := attributionKeyRegex.FindString(line)
+	if key == "" {
+		return false
+	}
+	value := line[len(key):]
+	if attributionToolRegex.MatchString(value) {
 		return true
 	}
-	if strings.Contains(valLower, "[bot]") {
-		return true
-	}
-	return bannedCoauthorsRegex.MatchString(val)
+	return strings.HasPrefix(strings.ToLower(key), "co-authored-by") && strings.Contains(strings.ToLower(value), "[bot]")
 }
 
 // appendAttributionError adds a refusal error for line if not already present in seen.
@@ -243,13 +245,13 @@ func commitParagraphs(message string) [][]string {
 }
 
 // isTrailerContinuation reports whether line is an indented continuation line that does not
-// begin a new Co-authored-by trailer.
+// begin a new attribution trailer.
 func isTrailerContinuation(line string) bool {
 	if !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
 		return false
 	}
 	trimmed := strings.TrimSpace(line)
-	return trimmed != "" && !coauthorKeyRegex.MatchString(trimmed)
+	return trimmed != "" && !attributionKeyRegex.MatchString(trimmed)
 }
 
 // unfoldTrailerParagraph unfolds continuation lines in the final paragraph by joining each
@@ -268,10 +270,8 @@ func unfoldTrailerParagraph(para []string) []string {
 	return unfolded
 }
 
-// commitAttributionErrors inspects message for tool attribution violating fleet rule 1: a
-// line opening with the robot emoji, a generated-with or created-with footer,
-// and a Co-authored-by trailer in the final paragraph naming a model, tool or bot (the
-// trailer block as git interpret-trailers reads it, including folded continuation lines).
+// commitAttributionErrors checks prose and footers throughout a commit or PR body,
+// then inspects unfolded trailers in the final paragraph. PRs have no subject line.
 func commitAttributionErrors(message string) []string {
 	if over := commitLinesOverBound(message, "attribution"); over != "" {
 		return []string{over}
@@ -279,14 +279,13 @@ func commitAttributionErrors(message string) []string {
 	seen := make(map[string]struct{})
 	errs := attributionLineErrors(message, seen)
 	paragraphs := commitParagraphs(message)
-	if len(paragraphs) < 2 {
+	if len(paragraphs) == 0 {
 		return errs
 	}
 	finalPara := unfoldTrailerParagraph(paragraphs[len(paragraphs)-1])
 	for i := 0; i < len(finalPara) && i < maxCommitMessageLines; i++ {
 		line := finalPara[i]
-		m := coauthorTrailerRegex.FindStringSubmatch(strings.TrimSpace(line))
-		if len(m) > 1 && isBannedCoauthor(m[1]) {
+		if isToolTrailer(strings.TrimSpace(line)) {
 			errs = appendAttributionError(errs, seen, line)
 		}
 	}
@@ -304,8 +303,8 @@ func commitLinesOverBound(message, check string) string {
 		"check its %s in part", maxCommitMessageLines, check)
 }
 
-// attributionLineErrors refuses footer lines anywhere in message: a robot emoji opening a
-// line, or a generated-with or created-with footer line.
+// attributionLineErrors checks footer markers on the original line and producer
+// claims in prose outside inline code.
 func attributionLineErrors(message string, seen map[string]struct{}) []string {
 	lines := strings.Split(message, "\n")
 	var errs []string
@@ -315,11 +314,19 @@ func attributionLineErrors(message string, seen map[string]struct{}) []string {
 		if trimmed == "" {
 			continue
 		}
-		emoji := strings.HasPrefix(trimmed, "🤖")
-		footer := generatedFooterRegex.MatchString(trimmed)
-		if emoji || footer {
+		if strings.HasPrefix(trimmed, "🤖") || generatedFooterRegex.MatchString(trimmed) || namesProducer(trimmed) {
 			errs = appendAttributionError(errs, seen, line)
 		}
 	}
 	return errs
+}
+
+// namesProducer reports whether line names a producing client or model as provenance
+// (a trailer value or producing verb phrase). Inline code spans are masked first so
+// quoted examples are ignored while unmasked claims fail closed.
+func namesProducer(line string) bool {
+	if strings.Contains(line, "`") {
+		line = maskReferenceCodeSpans(line)
+	}
+	return producerRegex.MatchString(line) || laneModelRegex.MatchString(line)
 }

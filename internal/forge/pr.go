@@ -92,6 +92,10 @@ func ValidatePRChecklistWithPolicy(prBody string, policy ReceiptPolicy) (*PRChec
 	return ValidatePRChecklistWithPolicyContext(ctx, prBody, policy)
 }
 
+// ValidatePRChecklistWithPolicyContext validates the PR body checklist, hard-wrap,
+// attribution, reference, and receipt-fence rules against policy, bounded by ctx.
+// It fails closed on empty bodies, bodies exceeding MaxPRLinesLimit, or any missing or
+// invalid checklist, attribution, reference, or Ed25519 receipt requirement.
 func ValidatePRChecklistWithPolicyContext(ctx context.Context, prBody string, policy ReceiptPolicy) (*PRChecklistResult, error) {
 	if strings.TrimSpace(prBody) == "" {
 		return &PRChecklistResult{
@@ -108,6 +112,7 @@ func ValidatePRChecklistWithPolicyContext(ctx context.Context, prBody string, po
 	res := &PRChecklistResult{}
 	scanChecklistLines(lines, res)
 	res.Errors = append(res.Errors, BodyHardWrapFindings(prBody)...)
+	res.Errors = append(res.Errors, commitAttributionErrors(prBody)...)
 	res.Errors = append(res.Errors, ForeignReferenceFindings(prBody, "pull request body", policy.ClosingReferences.OwnOrganizations)...)
 	closingErrors, closingWarnings := closingReferenceFindings(ctx, strings.Join(lines, "\n"), "pull request body", policy.ClosingReferences)
 	res.Errors = append(res.Errors, closingErrors...)

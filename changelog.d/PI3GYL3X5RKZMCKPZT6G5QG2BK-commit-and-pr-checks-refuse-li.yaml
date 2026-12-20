@@ -1,0 +1,2 @@
+type: fixed
+title: Commit and PR checks refuse lines naming the coding tool or model that produced a change

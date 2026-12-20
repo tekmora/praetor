@@ -2,6 +2,7 @@ package forge
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -396,6 +397,79 @@ var attributionRefusedCases = []struct {
 func TestAnalyzeCommit_Negative_AttributionRefused(t *testing.T) {
 	for _, tc := range attributionRefusedCases {
 		t.Run(tc.name, func(t *testing.T) { assertAttributionRefused(t, tc.message, tc.offendingLine) })
+	}
+}
+
+// TestCommitAndPRAttribution exercises both public checks with otherwise valid messages.
+func TestCommitAndPRAttribution(t *testing.T) {
+	const subject = "fix(lanes): a reset codex window clears a stale marker"
+	checklist := prChecklistBoxes + fencedReceipt(t, "~~~receipt", "~~~")
+	for _, tc := range []struct {
+		name   string
+		body   string
+		refuse bool
+	}{
+		{"agy lane", "Lane: agy gemini-4-carbon-high lane-2178-cr-20261220, judged.", true},
+		{"codex lane", "Lane: codex gpt-6.3-astra lane-2181-fix-20261220, judged.", true},
+		{"wrapped lane", "Lane: gemini-4-carbon-high fix-engine-caveman-tracked-g1, judged in\n review.", true},
+		{"implemented", "Order: X. Implemented by an agy lane (gemini-4-carbon-high) and judged here.", true},
+		{"drafted", "The fix was drafted by a Codex lane and judged here.", true},
+		{"folded model", "Lane: review\n gpt-6.3-astra", true},
+		{"assisted", "Assisted-by: agy", true},
+		{"generated", "Generated-by: GitHub Copilot", true},
+		{"co-developed", "Co-developed-by: claude-sonnet-4", true},
+		{"produced", "Produced-by: Cursor", true},
+		{"written in", "Written in the OpenCode client.", true},
+		{"generated mid-line", "The patch was generated with Gemini.", true},
+		{"produced with", "Produced with an AGY lane.", true},
+		{"authored", "Authored by ChatGPT.", true},
+		{"lane model", "A lane (gpt-6.3-astra) did the work.", true},
+		{"lane claude", "A lane (claude-opus-4) did the work.", true},
+		{"plain lane", "Lane: lane-2181-fix3-20261220, judged.", false},
+		{"exemption", "Lane-Exemption: engine-codex-stale-exhausted-marker-20261219-exemption", false},
+		{"routing", "The agy model lineup routes reviews to gemini-4-neon-high.", false},
+		{"code span", "Set the routing default to `gemini-4-neon-high`.", false},
+		{"quoted syntax", "Document the `lane (gemini-4-neon-high)` syntax.", false},
+		{"person", "Co-authored-by: Jane Doe <jane@example.org>", false},
+		{"signoff", "Signed-off-by: Jane Doe <jane@openai.com>", false},
+		{"substring", "Lane: codexterity", false},
+		{"middle paragraph", "Lane: Gemini\n\nDocument this example.", false},
+		{"non-model", "The lane (review only) has no write access.", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var want []string
+			if tc.refuse {
+				line := strings.ReplaceAll(tc.body, "\n ", " ")
+				want = []string{"no tool attribution (fleet rule): " + line + "; fix: drop the line"}
+			}
+			commit, err := AnalyzeCommit(subject + "\n\n" + tc.body)
+			if err != nil || commit.Valid == tc.refuse || !slices.Equal(commit.Errors, want) {
+				t.Errorf("commit: want errors %v, got %+v, %v", want, commit, err)
+			}
+			pr, err := ValidatePRChecklist(checklist + "\n" + tc.body)
+			if err != nil || pr.Valid == tc.refuse || !slices.Equal(pr.Errors, want) {
+				t.Errorf("PR: want errors %v, got %+v, %v", want, pr, err)
+			}
+		})
+	}
+}
+
+// A PR can consist of a single paragraph. Missing checklist errors must not
+// obscure the attribution finding, even when a trailer starts with indentation.
+func TestValidatePRAttribution_Boundary(t *testing.T) {
+	for _, tc := range []struct{ name, body, line string }{
+		{"single paragraph", "Lane: Codex", "Lane: Codex"},
+		{"indented lane", "Order: X\n Lane: Codex", " Lane: Codex"},
+		{"early prose", "Written by agy.\n\nMore text.", "Written by agy."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertAttributionRefused(t, "fix: validate attribution\n\n"+tc.body, tc.line)
+			res, err := ValidatePRChecklist(tc.body)
+			want := "no tool attribution (fleet rule): " + tc.line + "; fix: drop the line"
+			if err != nil || !slices.Contains(res.Errors, want) {
+				t.Fatalf("missing %q: %+v, %v", want, res, err)
+			}
+		})
 	}
 }
 
