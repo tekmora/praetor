@@ -1,0 +1,2 @@
+type: fixed
+title: 'Security workflow: the planted Trivy check reads its output without a pipe'
