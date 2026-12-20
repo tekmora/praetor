@@ -3248,6 +3248,39 @@ class SignaturePublished(unittest.TestCase):
             self.assertIn(main_squash[:12], str(ctx.exception))
             self.assertIn("names checkpoint ref", out.getvalue())
 
+    def test_target_default_refuses_local_symref_outside_remote(self):
+        """A local HEAD symref naming a ref outside the remote's namespace adds nothing and says why."""
+        with self._target_main_ssh_fixture() as (_, origin, _, git_repo, _, main_squash, _):
+            (origin / "HEAD").write_text(main_squash + "\n", encoding="utf-8")
+            git_repo("symbolic-ref", "refs/remotes/origin/HEAD", "refs/heads/main")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertIsNone(hooks.target_default_ref("origin"))
+            self.assertIn("names refs/heads/main, outside the remote", out.getvalue())
+
+    def test_target_default_redacts_url_user_information(self):
+        """An unconfigured URL target is printed without its user information."""
+        with self._target_main_ssh_fixture():
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertIsNone(hooks.target_default_ref("https://bot:s3cr3t-token@example.invalid/x.git"))
+            self.assertNotIn("s3cr3t-token", out.getvalue())
+            self.assertIn("https://example.invalid/x.git", out.getvalue())
+
+    def test_target_default_names_shared_url_ambiguity(self):
+        """Two configured remotes sharing the target URL add nothing and name that reason."""
+        with self._target_main_ssh_fixture() as (_, origin, _, git_repo, _, _, _):
+            git_repo("remote", "add", "mirror", str(origin))
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertIsNone(hooks.target_default_ref(str(origin)))
+            self.assertIn("several configured remotes share this URL", out.getvalue())
+
+    def test_target_default_resolved_once_per_check(self):
+        """One check asks the remote once although the ref snapshot is read twice."""
+        with self._target_main_ssh_fixture() as (_, _, _, _, topic_base, _, merge_sha):
+            with mock.patch("hooks.advertised_default_branch", wraps=hooks.advertised_default_branch) as asked, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                hooks.check_signature_range(topic_base, merge_sha, remote="origin")
+            self.assertEqual(asked.call_count, 1)
+
     def test_published_target_default_bound_and_unconfigured_remote_fail_closed(self):
         """Combined target and other-remote refs obey MAX_COMMIT_MESSAGE_COMMITS; unknown remote logs note."""
         with self._target_main_ssh_fixture() as (_, _, _, git_repo, topic_base, main_squash, merge_sha):

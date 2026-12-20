@@ -447,11 +447,19 @@ def other_push_remotes(remote):
 
 
 def configured_remote_name(remote):
-    """Return the one configured remote a push target names, by name or by URL; None when none or several match."""
+    """Return (name, reason): the one configured remote a push target names, by name or by URL, or None and why."""
     if remote in configured_remotes():
-        return remote
+        return remote, ""
     matches = url_remotes(remote)
-    return next(iter(matches)) if len(matches) == 1 else None
+    if len(matches) == 1:
+        return next(iter(matches)), ""
+    return None, "several configured remotes share this URL" if matches else "remote not configured locally"
+
+
+def redacted_remote(remote):
+    """The push target as printed: a URL loses its user information, which can carry a token (githooks(5) passes the
+    URL as given)."""
+    return re.sub(r"(?<=://)[^/@\s]*@", "", str(remote))
 
 
 def target_unresolved(remote, reason):
@@ -470,6 +478,9 @@ def target_tracking_ref(remote, name):
     if not local:
         target_unresolved(name, f"remote HEAD symref unavailable and local refs/remotes/{name}/HEAD unset")
         return None
+    if not local.startswith(f"refs/remotes/{name}/"):
+        target_unresolved(name, f"local refs/remotes/{name}/HEAD names {local}, outside the remote")
+        return None
     print(f"Published commits: remote HEAD symref unavailable for {name}; using local {local}")
     return local
 
@@ -479,14 +490,14 @@ def target_default_ref(remote):
 
     Only that one ref of the target counts (issues #1965, #2128, #2076): its commits were published on the forge,
     whose default-branch ruleset verifies their signatures, and forge squash merges carry the forge's key, which
-    this clone cannot verify or re-sign. Any doubt (unconfigured remote, no default, a checkpoint ref, a missing
-    tracking ref) adds nothing, so the range checks stay as strict as before and print why.
+    this clone cannot verify or re-sign. Any doubt (unconfigured or ambiguous remote, no default, a local symref outside
+    the remote, a checkpoint ref, a missing tracking ref) adds nothing, so the range checks stay as strict as before and print why.
     """
     if not remote:
         return None
-    name = configured_remote_name(remote)
+    name, reason = configured_remote_name(remote)
     if name is None:
-        target_unresolved(remote, "remote not configured locally")
+        target_unresolved(redacted_remote(remote), reason)
         return None
     ref = target_tracking_ref(remote, name)
     if ref is None:
