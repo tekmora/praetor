@@ -663,58 +663,60 @@ def check_commit_message_range(base, head, remote=None):
     push did not make, so the check is skipped with that reason; CI checks the pull request
     range against its base either way. Commits already published on another remote, or on the
     push target's default branch (target_default_ref), are skipped so that sync pushes and merges
-    of main do not fail on published history.
+    of main do not fail on published history; own commits the target reaches are then judged one
+    by one (message_target_ref), as the signature check keeps them.
     """
     if not base:
         print(
             "Commit message check: skipped, no pushed-range base; CI checks pull request range"
         )
         return
+    judged = {}
 
     def check(other_refs):
-        """Check commit messages against one remote ref snapshot."""
-        cmd = [
-            praetorctl_path(),
-            "forge",
-            "check-commits",
-            f"--base={base}",
-            f"--head={head}",
-        ]
+        """Check commit messages against one remote ref snapshot, then each own commit the target reaches."""
+        cmd = [praetorctl_path(), "forge", "check-commits"]
+        if judged.get("ref") and judged.get("own") is None:
+            target_unresolved(judged["ref"].split("/")[2],
+                              "user.email unset, own commits on the target cannot be told apart")
         if not other_refs:
-            run(cmd, capture=False, timeout=180)
-            return
-        run_commit_excludes(cmd, other_refs)
+            run([*cmd, f"--base={base}", f"--head={head}"], capture=False, timeout=180)
+        else:
+            run_commit_excludes([*cmd, f"--base={base}", f"--head={head}"], other_refs)
+        for commit in judged.get("own") or ():
+            print(f"Commit message check: own commit {commit[:12]} on {judged['ref']} judged alone")
+            run([*cmd, f"--base={commit}^", f"--head={commit}", "--first-parent"], capture=False, timeout=180)
 
     with_stable_remote_refs(other_push_remotes(remote), check, remote=remote,
-                            target_filter=lambda ref: message_target_ref(ref, base, head))
+                            target_filter=lambda ref: message_target_ref(ref, base, head, judged))
 
 
 def own_target_commits(ref, base, head):
-    """Count of pushed commits whose committer is the local user.email and that the target ref also reaches; None
-    when user.email is unset (own commits cannot be told apart)."""
+    """Pushed commits whose committer is the local user.email and that the target ref also reaches, oldest first;
+    None when user.email is unset (own commits cannot be told apart)."""
     email = git("config", "--get", "user.email", allowed=(0, 1)).decode().strip()
     if not email:
         return None
-    options = ("--count", "--fixed-strings", f"--committer=<{email}>", head, f"^{base}")
-    in_range = int(git("rev-list", *options, "--").decode().strip() or 0)
-    off_target = int(git("rev-list", *options, f"^{ref}", "--").decode().strip() or 0)
-    return in_range - off_target
+    options = (f"--max-count={MAX_COMMIT_MESSAGE_COMMITS + 1}", "--fixed-strings", f"--committer=<{email}>",
+               head, f"^{base}")
+    in_range = git("rev-list", *options, "--").decode().split()
+    if len(in_range) > MAX_COMMIT_MESSAGE_COMMITS:
+        raise HookError(f"Commit message check: own commits exceed {MAX_COMMIT_MESSAGE_COMMITS}; split push")
+    off_target = set(git("rev-list", *options, f"^{ref}", "--").decode().split())
+    return [commit for commit in reversed(in_range) if commit not in off_target]
 
 
-def message_target_ref(ref, base, head):
-    """The target default-branch ref for the message check, unless an own commit on it would leave the check with
-    it: this clone's own commits stay judged, as the signature check keeps them (signature_log_lines)."""
+def message_target_ref(ref, base, head, judged):
+    """The target default-branch ref for the message check, which leaves upstream commits on it out.
+
+    Own commits the ref reaches go to judged for a check of their own, as the signature check keeps them
+    (signature_log_lines); with user.email unset they cannot be told apart, so the target leaves nothing out."""
+    judged.clear()
     if ref is None:
         return None
-    name = ref.split("/")[2]
     own = own_target_commits(ref, base, head)
-    if own is None:
-        target_unresolved(name, "user.email unset, own commits on the target cannot be told apart")
-        return None
-    if own:
-        target_unresolved(name, f"{own} own commit(s) on {ref} in the pushed range stay judged")
-        return None
-    return ref
+    judged.update(ref=ref, own=own)
+    return None if own is None else ref
 
 
 def check_whitespace_range(base, head):

@@ -2196,26 +2196,49 @@ print("fixture hook self-tests passed")
         finally:
             os.chdir(original)
 
-    def test_commit_message_range_judges_own_commit_on_target_main(self):
-        """An own commit that reached target main and was merged in is still judged by the message check."""
-        origin, topic_base, _, _, body_74 = self.setup_target_main_merge_message_fixture()
+    def merge_own_main_commit(self, message):
+        """Publish an own commit on target main beside the fixture's overwide upstream one, then merge main in."""
+        origin, topic_base, _, _, _ = self.setup_target_main_merge_message_fixture()
         command(self.repo, "git", "checkout", "-q", "main")
         self.write("own_main.txt", "own\n")
-        command(self.repo, "git", "commit", "-q", "-s", "--no-verify", "-m", f"feat: own overwide commit on main\n\n{body_74}")
+        command(self.repo, "git", "commit", "-q", "-s", "--no-verify", "-m", message)
+        own_sha = command(self.repo, "git", "rev-parse", "HEAD").stdout.decode().strip()
         command(origin, "git", "fetch", "-q", str(self.repo), "main:main")
         command(self.repo, "git", "fetch", "-q", "origin")
         command(self.repo, "git", "checkout", "-q", "topic")
         command(self.repo, "git", "merge", "--no-ff", "-q", "--no-verify", "-m",
                 "Merge origin/main again\n\nSigned-off-by: Hook Test <hook@example.test>", "origin/main")
-        merge_sha = command(self.repo, "git", "rev-parse", "HEAD").stdout.decode().strip()
+        return topic_base, command(self.repo, "git", "rev-parse", "HEAD").stdout.decode().strip(), own_sha
+
+    def message_check_output(self, base, head, refused):
+        """Run the message check from the fixture repository; return its printed lines."""
         original = Path.cwd()
         try:
             os.chdir(self.repo)
-            with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(HookError):
-                hooks.check_commit_message_range(topic_base, merge_sha, remote="origin")
-            self.assertIn("own commit(s) on refs/remotes/origin/main in the pushed range stay judged", out.getvalue())
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                if refused:
+                    with self.assertRaises(HookError):
+                        hooks.check_commit_message_range(base, head, remote="origin")
+                else:
+                    hooks.check_commit_message_range(base, head, remote="origin")
         finally:
             os.chdir(original)
+        return out.getvalue()
+
+    def test_commit_message_range_judges_own_commit_on_target_main(self):
+        """An overwide own commit on target main is refused by its own check, after the range check passed."""
+        body_74 = ("word " * 14) + "abcd"
+        base, merge_sha, own_sha = self.merge_own_main_commit(f"feat: own overwide commit on main\n\n{body_74}")
+        out = self.message_check_output(base, merge_sha, refused=True)
+        self.assertEqual(out.strip().splitlines()[-1],
+                         f"Commit message check: own commit {own_sha[:12]} on refs/remotes/origin/main judged alone")
+
+    def test_commit_message_range_keeps_upstream_out_beside_valid_own_commit(self):
+        """A valid own commit on target main leaves the overwide upstream commit out of the check: the push passes."""
+        base, merge_sha, own_sha = self.merge_own_main_commit(
+            "feat: own commit on main\n\nSigned-off-by: Hook Test <hook@example.test>")
+        out = self.message_check_output(base, merge_sha, refused=False)
+        self.assertIn(f"own commit {own_sha[:12]} on refs/remotes/origin/main judged alone", out)
 
     def test_commit_message_range_unresolvable_target_default_refuses_and_prints_reason(self):
         """When neither remote HEAD nor local symref resolves, commit check fails closed and says why."""
@@ -3334,15 +3357,43 @@ class SignaturePublished(unittest.TestCase):
 
     def test_message_target_keeps_target_when_email_unset(self):
         """With user.email unset own commits cannot be told apart, so the message check excludes nothing of the target."""
+        ref = "refs/remotes/origin/main"
         with mock.patch("hooks.git", return_value=b""):
-            self.assertIsNone(hooks.own_target_commits("refs/remotes/origin/main", "base", "head"))
-        with mock.patch("hooks.own_target_commits", return_value=None), \
-                contextlib.redirect_stdout(io.StringIO()) as out:
-            self.assertIsNone(hooks.message_target_ref("refs/remotes/origin/main", "base", "head"))
-        self.assertIn("target default branch unresolved for origin: user.email unset", out.getvalue())
-        with mock.patch("hooks.own_target_commits", return_value=0):
-            self.assertEqual(hooks.message_target_ref("refs/remotes/origin/main", "base", "head"),
-                             "refs/remotes/origin/main")
+            self.assertIsNone(hooks.own_target_commits(ref, "base", "head"))
+        judged = {}
+        with mock.patch("hooks.own_target_commits", return_value=None):
+            self.assertIsNone(hooks.message_target_ref(ref, "base", "head", judged))
+        self.assertEqual(judged, {"ref": ref, "own": None})
+        with mock.patch("hooks.own_target_commits", return_value=[]):
+            self.assertEqual(hooks.message_target_ref(ref, "base", "head", judged), ref)
+        self.assertEqual(judged, {"ref": ref, "own": []})
+        self.assertIsNone(hooks.message_target_ref(None, "base", "head", judged))
+        self.assertEqual(judged, {})
+
+    def test_message_check_reports_unset_email_once_before_judging(self):
+        """The unset-email reason prints once per snapshot attempt, before the range check runs."""
+        def snapshot(_remotes, target=None):
+            ref = target()
+            return [ref] if ref else []
+
+        with mock.patch("hooks.target_default_ref", return_value="refs/remotes/origin/main"), \
+                mock.patch("hooks.other_push_remotes", return_value=[]), \
+                mock.patch("hooks.own_target_commits", return_value=None), \
+                mock.patch("hooks.other_remote_refs", side_effect=snapshot), \
+                mock.patch("hooks.praetorctl_path", return_value="praetorctl"), \
+                mock.patch("hooks.run", side_effect=HookError("refused")), \
+                contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(HookError):
+            hooks.check_commit_message_range("base", "head", remote="origin")
+        self.assertEqual(out.getvalue().count("user.email unset"), 1)
+
+    def test_own_target_commits_bound_fails_closed(self):
+        """More own commits than MAX_COMMIT_MESSAGE_COMMITS refuse the push instead of judging a truncated list."""
+        with mock.patch("hooks.MAX_COMMIT_MESSAGE_COMMITS", 1), \
+                mock.patch("hooks.git", side_effect=[b"me@example.test\n", b"a\nb\n"]), \
+                self.assertRaisesRegex(HookError, "own commits exceed 1"):
+            hooks.own_target_commits("refs/remotes/origin/main", "base", "head")
+        with mock.patch("hooks.git", side_effect=[b"me@example.test\n", b"c\nb\na\n", b"c\n"]):
+            self.assertEqual(hooks.own_target_commits("refs/remotes/origin/main", "base", "head"), ["a", "b"])
 
     def test_target_filter_judges_every_snapshot(self):
         """The message filter runs on each ref snapshot; only the remote lookup is cached."""
