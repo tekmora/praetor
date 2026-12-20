@@ -852,11 +852,16 @@ include `claude`, `anthropic`, `openai`, `chatgpt`, `gpt`, `codex`, `gemini`, `c
 rejects bot identities such as `[bot]`. Human co-authors, sign-offs, plain lane IDs and
 `Lane-Exemption:` ledger IDs remain valid.
 
-On any line, the check rejects prose crediting a client with implementing, drafting, writing,
-generating, producing or authoring the change, and a model ID in parentheses after `lane`.
-It also rejects lines starting with a robot emoji and generated-with, generated-by, created-with
-or created-by footers. A subject about a client or a routing example with a model ID in inline
-code is fine. See `TestCommitAndPRAttribution` in `internal/forge/commit_message_test.go`.
+The check rejects a client credit at the start of a line or sentence (`Written by Codex.`)
+or attached to the change itself (`The patch was produced by OpenAI.`). A subject such as
+`fix: handle errors produced by OpenAI` passes. A credit can also name a client lane
+(`by an agy lane`) or put a model ID in parentheses after `lane`.
+
+The prose check ignores fenced examples and inline code spans, including spans that cross
+lines within a paragraph. The original lines still count for robot emoji prefixes and
+generated-with, generated-by, created-with or created-by footers. See
+`TestCommitAndPRAttribution` and `TestValidatePRAttribution_Boundary` in
+`internal/forge/commit_message_test.go`.
 
 `standardsctl forge refactor-check` uses the same Conventional Commits subject parser as
 `AnalyzeCommit` to select `refactor:` commits. REF-02 checks changed `*_test.go` hunks for

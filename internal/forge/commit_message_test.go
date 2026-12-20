@@ -189,6 +189,7 @@ func TestAnalyzeCommit_Positive_AttributionAllowed(t *testing.T) {
 		name    string
 		message string
 	}{
+		{name: "OpenAI errors subject", message: "fix: handle errors produced by OpenAI"},
 		{
 			name: "human co-author passes",
 			message: "feat(planning): implement commit check\n\n" +
@@ -249,6 +250,16 @@ var attributionRefusedCases = []struct {
 	message       string
 	offendingLine string
 }{
+	{
+		name:          "producer in conventional subject",
+		message:       "fix: Written by Codex.",
+		offendingLine: "fix: Written by Codex.",
+	},
+	{
+		name:          "producer after scope with colon",
+		message:       "fix(parser: errors): Written by Codex.",
+		offendingLine: "fix(parser: errors): Written by Codex.",
+	},
 	{
 		name: "banned coauthor no colon",
 		message: "feat(planning): implement commit check\n\n" +
@@ -425,6 +436,21 @@ func TestCommitAndPRAttribution(t *testing.T) {
 		{"authored", "Authored by ChatGPT.", true},
 		{"lane model", "A lane (gpt-6.3-astra) did the work.", true},
 		{"lane claude", "A lane (claude-opus-4) did the work.", true},
+		{"patch producer", "The patch was produced by OpenAI.", true},
+		{"described errors", "We handle errors produced by OpenAI.", false},
+		{"described output", "This change parses files written by Codex.", false},
+		{"next sentence", "Tests passed. Drafted with Gemini.", true},
+		{"change producer", "This change was implemented by Codex.", true},
+		{"commit producer", "This commit is authored by OpenCode.", true},
+		{"PR producer", "This PR was drafted with Gemini.", true},
+		{"by lane", "Work by an agy lane.", true},
+		{"in lane", "Work in a Codex lane.", true},
+		{"written by lane", "Written by Codex lane X; judged in-session.", true},
+		{"bare producer", "Written by Codex.", true},
+		{"fenced example", "```text\nWritten by Codex.\n```", false},
+		{"tilde fence", "~~~\n\nWritten by Codex.\n~~~", false},
+		{"inline example", "Example: `Written by Codex.`", false},
+		{"multiline example", "Example: `\nWritten by Codex.\n`", false},
 		{"plain lane", "Lane: lane-2181-fix3-20261220, judged.", false},
 		{"exemption", "Lane-Exemption: engine-codex-stale-exhausted-marker-20261219-exemption", false},
 		{"routing", "The agy model lineup routes reviews to gemini-4-neon-high.", false},
@@ -437,20 +463,25 @@ func TestCommitAndPRAttribution(t *testing.T) {
 		{"non-model", "The lane (review only) has no write access.", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var want []string
-			if tc.refuse {
-				line := strings.ReplaceAll(tc.body, "\n ", " ")
-				want = []string{"no tool attribution (fleet rule): " + line + "; fix: drop the line"}
-			}
-			commit, err := AnalyzeCommit(subject + "\n\n" + tc.body)
-			if err != nil || commit.Valid == tc.refuse || !slices.Equal(commit.Errors, want) {
-				t.Errorf("commit: want errors %v, got %+v, %v", want, commit, err)
-			}
-			pr, err := ValidatePRChecklist(checklist + "\n" + tc.body)
-			if err != nil || pr.Valid == tc.refuse || !slices.Equal(pr.Errors, want) {
-				t.Errorf("PR: want errors %v, got %+v, %v", want, pr, err)
-			}
+			checkCommitAndPRAttribution(t, subject, checklist, tc.body, tc.refuse)
 		})
+	}
+}
+
+func checkCommitAndPRAttribution(t *testing.T, subject, checklist, body string, refuse bool) {
+	t.Helper()
+	var want []string
+	if refuse {
+		line := strings.ReplaceAll(body, "\n ", " ")
+		want = []string{"no tool attribution (fleet rule): " + line + "; fix: drop the line"}
+	}
+	commit, err := AnalyzeCommit(subject + "\n\n" + body)
+	if err != nil || commit.Valid == refuse || !slices.Equal(commit.Errors, want) {
+		t.Errorf("commit: want errors %v, got %+v, %v", want, commit, err)
+	}
+	pr, err := ValidatePRChecklist(checklist + "\n" + body)
+	if err != nil || pr.Valid == refuse || !slices.Equal(pr.Errors, want) {
+		t.Errorf("PR: want errors %v, got %+v, %v", want, pr, err)
 	}
 }
 
@@ -461,6 +492,12 @@ func TestValidatePRAttribution_Boundary(t *testing.T) {
 		{"single paragraph", "Lane: Codex", "Lane: Codex"},
 		{"indented lane", "Order: X\n Lane: Codex", " Lane: Codex"},
 		{"early prose", "Written by agy.\n\nMore text.", "Written by agy."},
+		{"after fence", "```\nExample\n```\nWritten by Codex.", "Written by Codex."},
+		{"after span", "`Example\nends here`\nWritten by Codex.", "Written by Codex."},
+		{"separate paragraphs", "`Example\n\nWritten by Codex.\n`", "Written by Codex."},
+		{"whitespace break", "`Example\n \t\nWritten by Codex.\n`", "Written by Codex."},
+		{"fenced robot", "~~~\n🤖 credit\n~~~", "🤖 credit"},
+		{"inline footer", "`\nGenerated with SomeTool\n`", "Generated with SomeTool"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assertAttributionRefused(t, "fix: validate attribution\n\n"+tc.body, tc.line)

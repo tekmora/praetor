@@ -17,8 +17,8 @@ import (
 var (
 	// commitSubjectRegex is the Conventional Commits subject the policy requires:
 	// type(scope)!: description, with the scope and the breaking marker optional and the type one
-	// of commitSubjectTypes. The commit-msg hook enforced this list before the rule moved here.
-	commitSubjectRegex = regexp.MustCompile(`^(?:build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(?:\([^()\n]+\))?!?: \S.*$`)
+	// of commitSubjectTypes. Capture the description separately because a scope may contain a colon.
+	commitSubjectRegex = regexp.MustCompile(`^(?:build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(?:\([^()\n]+\))?!?: (\S.*)$`)
 	// commitSubjectTypes names the types commitSubjectRegex accepts, for the failure message.
 	commitSubjectTypes = "build, chore, ci, docs, feat, fix, perf, refactor, revert, style, test"
 	// gitGeneratedSubjects are the subject prefixes git itself writes for a merge and a revert,
@@ -185,14 +185,22 @@ func quoteSubject(subject string) string {
 // A hyphen starts a word boundary, so each model family also matches versioned IDs.
 const attributionTool = `\b(?:claude|anthropic|openai|chatgpt|gpt|codex|gemini|copilot|cursor|opencode|antigravity|agy)\b`
 
+// A producer claim starts a sentence or directly describes the change. A client
+// named as a lane also counts without a producing verb.
+const (
+	producerClient = `\b(?:by|in|with)\s+(?:(?:an?|the)\s+)?` + attributionTool
+	changeSubject  = `\b(?:this|the)\s+(?:change|commit|patch|pr|pull request|fix)\s+(?:(?:was|is|has been)\s+)?`
+)
+
 var (
 	attributionToolRegex = regexp.MustCompile(`(?i)` + attributionTool)
 	// Only Co-authored-by accepts a missing colon. Lane-Exemption holds a ledger ID.
 	attributionKeyRegex = regexp.MustCompile(`(?i)^(?:co-authored-by(?::|\s)|(?:lane|assisted-by|generated-by|co-developed-by|produced-by):)`)
 
-	producerRegex = regexp.MustCompile(`(?i)\b(?:implemented|drafted|written|generated|produced|authored)\s+` +
-		`(?:by|in|with)\s+(?:(?:an?|the)\s+)?` + attributionTool)
-	laneModelRegex = regexp.MustCompile(`(?i)\blane\s*\(\s*(?:(?:gemini|gpt)-\d|claude-[a-z])[\w.-]*\s*\)`)
+	producerRegex = regexp.MustCompile(`(?i)(?:^|[.!?]\s+|` + changeSubject + `)` +
+		`(?:implemented|drafted|written|generated|produced|authored)\s+` + producerClient)
+	laneClientRegex = regexp.MustCompile(`(?i)` + producerClient + `\s+lane\b`)
+	laneModelRegex  = regexp.MustCompile(`(?i)\blane\s*\(\s*(?:(?:gemini|gpt)-\d|claude-[a-z])[\w.-]*\s*\)`)
 
 	// generatedFooterRegex matches a footer line opening with generated or created with/by.
 	generatedFooterRegex = regexp.MustCompile(`(?i)^(?:<!--\s*|[-*]\s*|[#>\s]*)*(?:generated|created)\s+(?:with|by)\b`)
@@ -304,29 +312,33 @@ func commitLinesOverBound(message, check string) string {
 }
 
 // attributionLineErrors checks footer markers on the original line and producer
-// claims in prose outside inline code.
+// claims on the corresponding line of prose outside fences and inline code.
 func attributionLineErrors(message string, seen map[string]struct{}) []string {
 	lines := strings.Split(message, "\n")
+	// Whitespace-only lines also end paragraphs for the shared code span reader.
+	for i := 0; i < len(lines) && i < maxCommitMessageLines; i++ {
+		if strings.TrimSpace(lines[i]) == "" {
+			lines[i] = ""
+		}
+	}
+	prose := strings.Split(referenceProse(lines), "\n")
 	var errs []string
 	for i := 0; i < len(lines) && i < maxCommitMessageLines; i++ {
 		line := strings.TrimRight(lines[i], "\r")
 		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
-		}
-		if strings.HasPrefix(trimmed, "🤖") || generatedFooterRegex.MatchString(trimmed) || namesProducer(trimmed) {
+		if strings.HasPrefix(trimmed, "🤖") || generatedFooterRegex.MatchString(trimmed) || namesProducer(prose[i]) {
 			errs = appendAttributionError(errs, seen, line)
 		}
 	}
 	return errs
 }
 
-// namesProducer reports whether line names a producing client or model as provenance
-// (a trailer value or producing verb phrase). Inline code spans are masked first so
-// quoted examples are ignored while unmasked claims fail closed.
+// namesProducer treats the description after a Conventional Commit prefix as
+// the start of a sentence.
 func namesProducer(line string) bool {
-	if strings.Contains(line, "`") {
-		line = maskReferenceCodeSpans(line)
+	line = strings.TrimSpace(line)
+	if subject := commitSubjectRegex.FindStringSubmatch(line); subject != nil {
+		line = subject[1]
 	}
-	return producerRegex.MatchString(line) || laneModelRegex.MatchString(line)
+	return producerRegex.MatchString(line) || laneClientRegex.MatchString(line) || laneModelRegex.MatchString(line)
 }
