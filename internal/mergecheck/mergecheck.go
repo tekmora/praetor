@@ -132,19 +132,6 @@ type trackedFile struct {
 	inP2        bool
 }
 
-// trackedSinglePath builds a non-renamed trackedFile for unit tests exercising checkFileHunks directly.
-func trackedSinglePath(path string, checkP1, checkP2 bool) trackedFile {
-	return trackedFile{
-		key:         path,
-		basePath:    path,
-		p1Path:      path,
-		p2Path:      path,
-		mCandidates: []string{path},
-		inP1:        checkP1,
-		inP2:        checkP2,
-	}
-}
-
 // resolveM finds the blob and path of tf in the merge tree using tf.mCandidates in priority order.
 func (tf trackedFile) resolveM(blobs *commitBlobs) (blob string, path string, ok bool) {
 	for i := 0; i < len(tf.mCandidates) && i < 4; i++ {

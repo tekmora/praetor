@@ -627,3 +627,104 @@ func TestAdopt_EngineLauncher_EditedCopyKept(t *testing.T) {
 		}
 	}
 }
+
+const (
+	oldEraBEngineBody = "if [ \"$1\" = \"merge-check\" ] && [ \"$2\" = \"-h\" ]; then\n" +
+		"  printf 'Usage of merge-check:\\n  -dir string\\n  -range string\\n' >&2\n  exit 0\nfi\n" +
+		"echo \"flag provided but not defined: -staged\" >&2\nexit 2\n"
+	oldEraAEngineBody = "echo \"Error: unknown command: $1\" >&2\nexit 1\n"
+	newStagedEngine   = "if [ \"$1\" = \"merge-check\" ] && [ \"$2\" = \"-h\" ]; then\n" +
+		"  printf 'Usage of merge-check:\\n  -dir string\\n  -range string\\n  -staged\\n' >&2\n  exit 0\nfi\n" +
+		"echo \"new-engine $*\"\nexit \"${NEW_ENGINE_EXIT:-0}\"\n"
+)
+
+// Negative: a pinned (or PATH) engine older than merge-check --staged fails visibly naming the pin
+// and needed update instead of hitting an opaque flag-parse error or skipping silently.
+func TestEngineLauncherHook_Negative_OldEngineRefusesStagedMergeCheck(t *testing.T) {
+	for name, body := range map[string]string{"pre-staged-flag": oldEraBEngineBody, "pre-merge-check-cmd": oldEraAEngineBody} {
+		f := newEngineFixture(t)
+		f.pathEngine()
+		dir := f.cached(enginePin)
+		writeStub(t, dir, "standardsctl", body)
+		f.declare("standards-gate.yml", "env:\n  PRAETOR_REF: "+enginePin+"\n")
+		out, code := f.runLine("sh " + engineLauncherFile + " merge-check --staged")
+		if code != 1 || strings.Contains(out, "flag provided but not defined") || strings.Contains(out, "path-engine") {
+			t.Fatalf("%s: exit %d, output %q, want clear refusal without flag error or PATH fallback", name, code, out)
+		}
+		for _, want := range []string{"PRAETOR_REF=" + enginePin, "standards-gate.yml", "merge-check --staged", "update"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("%s: refusal %q lacks %q", name, out, want)
+			}
+		}
+	}
+	verifyOldCommitAndUnpinnedStagedRefusal(t)
+}
+
+// verifyOldCommitAndUnpinnedStagedRefusal checks PRAETOR_COMMIT pins and stale PATH binaries fail visibly.
+func verifyOldCommitAndUnpinnedStagedRefusal(t *testing.T) {
+	t.Helper()
+	fc := newEngineFixture(t)
+	dir := fc.cached(engineCommitPin)
+	writeStub(t, dir, "standardsctl", oldEraBEngineBody)
+	fc.declare("ci.yml", "env:\n  PRAETOR_COMMIT: "+engineCommitPin+"\n")
+	out, code := fc.runLine("sh " + engineLauncherFile + " merge-check -staged")
+	if code != 1 || !strings.Contains(out, "PRAETOR_COMMIT="+engineCommitPin) || !strings.Contains(out, "ci.yml") {
+		t.Fatalf("PRAETOR_COMMIT old pin: exit %d, output %q", code, out)
+	}
+
+	fu := newEngineFixture(t)
+	writeStub(t, fu.stubs, util.PraetorCLI, oldEraBEngineBody)
+	out, code = fu.runLine("sh " + engineLauncherFile + " merge-check --staged")
+	if code != 1 || !strings.Contains(out, "merge-check --staged") || !strings.Contains(out, "update") {
+		t.Fatalf("stale PATH engine: exit %d, output %q", code, out)
+	}
+}
+
+// Positive and Boundary: an engine advertising -staged runs merge-check --staged and propagates
+// its exit code, while --range and -- --staged on older engines are not blocked by the --staged probe.
+func TestEngineLauncherHook_Positive_NewEngineRunsStagedAndOldRunsRange(t *testing.T) {
+	f := newEngineFixture(t)
+	dir := f.cached(enginePin)
+	writeStub(t, dir, "standardsctl", newStagedEngine)
+	f.declare("standards-gate.yml", "env:\n  PRAETOR_REF: "+enginePin+"\n")
+
+	out, code := f.runLine("sh " + engineLauncherFile + " merge-check --staged")
+	if code != 0 || strings.TrimSpace(out) != "new-engine merge-check --staged" {
+		t.Fatalf("new engine clean: exit %d, output %q", code, out)
+	}
+	out, code = f.runLine("sh "+engineLauncherFile+" merge-check --staged", "NEW_ENGINE_EXIT=1")
+	if code != 1 || strings.TrimSpace(out) != "new-engine merge-check --staged" {
+		t.Fatalf("new engine finding: exit %d, output %q", code, out)
+	}
+
+	oldRangeBody := "if [ \"$1\" = \"merge-check\" ] && [ \"$2\" = \"-h\" ]; then\n" +
+		"  printf 'Usage of merge-check:\\n  -range string\\n' >&2\n  exit 0\nfi\necho \"old-range $*\"\n"
+	fOld := newEngineFixture(t)
+	oldDir := fOld.cached(enginePin)
+	writeStub(t, oldDir, "standardsctl", oldRangeBody)
+	fOld.declare("standards-gate.yml", "env:\n  PRAETOR_REF: "+enginePin+"\n")
+	if out, code := fOld.runLine("sh " + engineLauncherFile + " merge-check --range=a..b"); code != 0 || strings.TrimSpace(out) != "old-range merge-check --range=a..b" {
+		t.Fatalf("old engine --range: exit %d, output %q", code, out)
+	}
+	if out, code := fOld.runLine("sh " + engineLauncherFile + " merge-check -- --staged"); code != 0 || strings.TrimSpace(out) != "old-range merge-check -- --staged" {
+		t.Fatalf("old engine -- --staged positional: exit %d, output %q", code, out)
+	}
+	verifyEngineLauncherHookInvariants(t)
+}
+
+// verifyEngineLauncherHookInvariants checks digest registration, strict 35-LOC adopter bounds, and CRLF guards.
+func verifyEngineLauncherHookInvariants(t *testing.T) {
+	t.Helper()
+	digest, _, err := util.CanonicalTextDigest([]byte(engineLauncherScript))
+	if err != nil || priorEngineLauncherDigests[digest] == "" {
+		t.Fatalf("current launcher digest %q missing from priorEngineLauncherDigests (err=%v)", digest, err)
+	}
+	if violations := scanStrict(t, map[string]string{engineLauncherFile: engineLauncherScript}); len(violations) > 0 {
+		t.Fatalf("engineLauncherScript failed strict adopter LOC/HISS scan: %+v", violations)
+	}
+	for number, line := range strings.Split(strings.TrimSuffix(engineLauncherScript, "\n"), "\n")[1:] {
+		if !strings.HasPrefix(strings.TrimSpace(line), "#") && !strings.HasSuffix(line, " #") {
+			t.Fatalf("line %d lacks trailing CRLF comment guard: %q", number+2, line)
+		}
+	}
+}

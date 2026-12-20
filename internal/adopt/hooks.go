@@ -340,7 +340,9 @@ func (shape lefthookShape) otherToolGovuln() lefthookShape {
 // is set. It opens with a document start and folds every run line longer than yamllint's default
 // limit (lefthookRun), so an adopter whose hooks lint the whole tree with yamllint's defaults
 // accepts it (BUG-782). The pre-commit and pre-push merge-check jobs refuse concluded conflicted
-// merge resolutions and pushed merge commits dropping either parent's work.
+// merge resolutions and pushed merge commits dropping either parent's work; engineLauncherFile
+// probes merge-check --staged support before running and fails closed naming the workflow pin and
+// needed update when the repository pins an older engine.
 func buildLefthookYAMLFor(shape lefthookShape, checkpoint bool) string {
 	governed := lefthookGovernedCommand
 	checkpointJobs := ""

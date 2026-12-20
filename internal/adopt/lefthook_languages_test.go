@@ -177,6 +177,7 @@ func TestAdopt_Positive_RenderedLefthookCarriesMergeCheckJob(t *testing.T) {
 			assertRenderedMergeCheckJobs(t, rendering)
 		}
 	}
+	verifyMergeCheckPreCommitExecution(t)
 	verifyMergeCheckPrePushExecution(t)
 }
 
@@ -214,6 +215,35 @@ func yamlString(v any) string {
 		return ""
 	}
 	return s
+}
+
+// verifyMergeCheckPreCommitExecution executes the rendered pre-commit merge-check job through
+// engineLauncherScript against both an older pinned engine and a current pinned engine.
+func verifyMergeCheckPreCommitExecution(t *testing.T) {
+	t.Helper()
+	if os.PathSeparator == '\\' {
+		t.Skip("merge-check pre-commit launcher test uses POSIX shell stubs; unsupported on Windows (HISS-21)")
+	}
+	var parsed map[string]any
+	if err := yaml.Unmarshal([]byte(buildLefthookYAMLFor(lefthookShape{languages: hisscatalog.LanguageGo}, false)), &parsed); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	runLine := yamlString(decodedJob(t, parsed, "pre-commit", "merge-check")["run"])
+
+	f := newEngineFixture(t)
+	mustWrite(t, filepath.Join(f.work, filepath.FromSlash(engineLauncherFile)), engineLauncherScript)
+	f.declare("standards-gate.yml", "env:\n  PRAETOR_REF: "+enginePin+"\n")
+	dir := f.cached(enginePin)
+
+	writeStub(t, dir, "standardsctl", oldEraBEngineBody)
+	if out, code := f.runLine(runLine); code != 1 || !strings.Contains(out, "PRAETOR_REF="+enginePin) || !strings.Contains(out, "merge-check --staged") {
+		t.Fatalf("rendered pre-commit with old pinned engine: exit %d, output %q", code, out)
+	}
+
+	writeStub(t, dir, "standardsctl", newStagedEngine)
+	if out, code := f.runLine(runLine); code != 0 || strings.TrimSpace(out) != "new-engine merge-check --staged" {
+		t.Fatalf("rendered pre-commit with new pinned engine: exit %d, output %q", code, out)
+	}
 }
 
 // verifyMergeCheckPrePushExecution tests the pre-push runner on the host platform.

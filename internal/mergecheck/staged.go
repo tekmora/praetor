@@ -263,7 +263,7 @@ func writeStagedTree(ctx context.Context, repoDir, indexPath string, forwardInde
 	return treeOID, nil
 }
 
-// openAttrScope creates a temporary bare Git directory sharing repoDir's objects without info/attributes.
+// openAttrScope creates a temporary bare Git directory sharing repoDir's objects without template or local attributes.
 func openAttrScope(ctx context.Context, repoDir, indexPath string) (*attrScope, func() error, error) {
 	objectsDir, err := resolveGitPath(ctx, repoDir, "objects")
 	if err != nil {
@@ -279,7 +279,7 @@ func openAttrScope(ctx context.Context, repoDir, indexPath string) (*attrScope, 
 	}
 	initCtx, cancel := context.WithTimeout(ctx, gitOpTimeout)
 	defer cancel()
-	if _, err := util.RunGit(initCtx, bareDir, "init", "--bare", "-q", "--object-format="+objFormat, bareDir); err != nil {
+	if _, err := util.RunGit(initCtx, bareDir, "init", "--bare", "-q", "--template=", "--object-format="+objFormat, bareDir); err != nil {
 		return nil, nil, errors.Join(fmt.Errorf("mergecheck: init temp attr git-dir: %w", err), os.RemoveAll(bareDir))
 	}
 	scope := &attrScope{
@@ -388,6 +388,11 @@ func (s *attrScope) linguistGeneratedSet(ctx context.Context, attrFlag string, p
 	if err != nil {
 		return nil, fmt.Errorf("mergecheck: prepare check-attr stdin: %w", err)
 	}
+	// Second barrier beside WithGitProbeEnvironment (which sets GIT_CONFIG_NOSYSTEM=1,
+	// GIT_CONFIG_GLOBAL=/dev/null, GIT_ATTR_NOSYSTEM=1 and omits HOME/XDG_CONFIG_HOME) and
+	// --git-dir=s.bareGitDir (--template=): -c core.attributesFile=/dev/null also overrides any
+	// s.bareGitDir/config setting and disables Git's $XDG_CONFIG_HOME/git/attributes fallback
+	// when HOME or XDG_CONFIG_HOME enters ctx via WithCommandEnvironmentEntry.
 	args := util.GitProbeArgs("--git-dir="+s.bareGitDir, "-c", "core.attributesFile="+os.DevNull,
 		"check-attr", "--stdin", "-z", attrFlag, "linguist-generated")
 	res, err := util.RunGitBytes(stdinCtx, s.bareGitDir, util.MaxCommandOutputBytes, args...)

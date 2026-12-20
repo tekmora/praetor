@@ -183,6 +183,35 @@ uses_pins() {                                                      #
   done   #
 }        #
 #
+# has_staged_flag ARGUMENT...: succeeds when merge-check was asked for --staged.
+has_staged_flag() {                                            #
+  [ "${1:-}" = "merge-check" ] || return 1                     #
+  shift                                                        #
+  for arg in "$@"; do                                          #
+    case "$arg" in                                             #
+      --) return 1 ;;                                          #
+      --staged | -staged | --staged=* | -staged=*) return 0 ;; #
+    esac                                                       #
+  done                                                         #
+  return 1                                                     #
+}                                                              #
+#
+# check_capabilities BINARY WHERE FIX ARGUMENT...: refuse when BINARY predates merge-check --staged.
+check_capabilities() {                                         #
+  cap_bin=$1                                                   #
+  cap_where=$2                                                 #
+  cap_fix=$3                                                   #
+  shift 3                                                      #
+  has_staged_flag "$@" || return 0                             #
+  help_status=0                                                #
+  help_out=$("$cap_bin" merge-check -h 2>&1) || help_status=$? #
+  case "$help_status:$help_out" in                             #
+    0:*-staged* | 126:* | 127:*) return 0 ;;                   #
+  esac                                                         #
+  #
+  refuse "the engine $cap_where does not support 'merge-check --staged'; $cap_fix" #
+}                                                                                  #
+#
 # run_pinned REF NAME FILE ARGUMENT...: run the engine pinned to REF, declared as NAME in FILE,
 # with the arguments, installing it first when it is not cached.
 run_pinned() {                                                      #
@@ -208,9 +237,15 @@ run_pinned() {                                                      #
     printf '%s\n' "$directory/$binary.exe"                                    #
     exit 0                                                                    #
   fi                                                                          #
-  if [ -x "$directory/$binary" ]; then exec "$directory/$binary" "$@"; fi     #
-  exec "$directory/$binary.exe" "$@"                                          #
-}                                                                             #
+  resolved=$directory/$binary.exe                                             #
+  if [ -x "$directory/$binary" ]; then                                        #
+    resolved=$directory/$binary                                               #
+  fi                                                                          #
+  #
+  check_capabilities "$resolved" "pinned by $name=$pin (declared in $source)" "update the pin in $source to a Praetor revision that includes 'merge-check --staged'" "$@" #
+  #
+  exec "$resolved" "$@" #
+}                       #
 #
 # watch_install PID: kill the installer PID once the timeout has passed. install_pinned runs it
 # in a subshell of its own, whose sleep goes with it when the install ends first.
@@ -297,6 +332,8 @@ if path=$(command -v praetorctl 2>/dev/null || command -v standardsctl 2>/dev/nu
   fi                                                                                      #
   #
   echo "praetor hooks: no PRAETOR_REF pin or full PRAETOR_COMMIT pin under .github/workflows; running the engine on PATH: $path" >&2 #
+  #
+  check_capabilities "$path" "on PATH ($path)" "update $path to a Praetor revision that includes 'merge-check --staged'" "$@" #
   #
   exec "$path" "$@"                                                                               #
 fi                                                                                                #

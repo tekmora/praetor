@@ -493,6 +493,14 @@ that names the pin, the cache directory and the command that fixes it, for examp
 praetor hooks: installing the engine pinned by PRAETOR_REF=492a00f930e1 (declared in .github/workflows/standards-gate.yml), engine cache /home/me/.cache/praetor/engine/492a00f930e1 failed (exit 1, timeout 300 seconds); run: GOBIN=/home/me/.cache/praetor/engine/492a00f930e1 go install github.com/cordanaLLM/praetor/cmd/standardsctl@492a00f930e1
 ```
 
+**Capability probe.** Before running `merge-check --staged` in `pre-commit`, the launcher probes
+`<engine> merge-check -h` (`check_capabilities` in `internal/adopt/engine_launcher_script.go`).
+When the repository pins an engine revision older than staged merge verification (or runs an older
+binary on `PATH`), the hook fails closed naming the pin declaration, workflow file and needed pin
+update rather than failing with an opaque flag-parse message or skipping the check silently
+(`TestEngineLauncherHook_Negative_OldEngineRefusesStagedMergeCheck`,
+`TestEngineLauncherHook_Positive_NewEngineRunsStagedAndOldRunsRange`).
+
 The launcher is a POSIX shell script that runs under Git Bash on Windows, and every line ends
 in a comment sign for the reason given for the [Python launcher](#the-launcher-adoption-writes).
 

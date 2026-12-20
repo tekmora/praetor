@@ -509,3 +509,85 @@ func plantLocalAttributeOverrides(t *testing.T, dir, rule string) {
 	}
 	testsupport.RunFixtureGit(t, dir, []string{"config", "core.attributesFile", cfgAttr})
 }
+
+// Negative and Positive (D2): GIT_TEMPLATE_DIR carrying info/attributes neither excuses a whole-file
+// take on a non-generated file nor suppresses an in-tree linguist-generated attribute.
+func TestMergeCheck_LinguistGenerated_IgnoresGitTemplateAttributes(t *testing.T) {
+	tmplAllow := filepath.Join(t.TempDir(), "template-allow")
+	writeFile(t, tmplAllow, "info/attributes", "alpha.txt linguist-generated=true\n")
+	t.Setenv("GIT_TEMPLATE_DIR", tmplAllow)
+
+	fx := setupTwoSidedConflict(t, "")
+	testsupport.RunFixtureGit(t, fx.dir, []string{"checkout", "--theirs", "--", "alpha.txt"}, []string{"add", "alpha.txt"})
+	stagedRes, err := Check(t.Context(), Options{RepoDir: fx.dir, Staged: true})
+	if err != nil {
+		t.Fatalf("staged Check failed: %v", err)
+	}
+	assertSingleParentFinding(t, stagedRes, "alpha.txt", fx.p1SHA, fx.p2SHA, 1, "dropped first-parent changes")
+
+	testsupport.RunFixtureGit(t, fx.dir, []string{"commit", "-m", "merge: bad theirs under GIT_TEMPLATE_DIR"})
+	rangeRes, err := Check(t.Context(), Options{RepoDir: fx.dir, Range: "main..HEAD"})
+	if err != nil {
+		t.Fatalf("range Check failed: %v", err)
+	}
+	assertSingleParentFinding(t, rangeRes, "alpha.txt", fx.p1SHA, fx.p2SHA, 1, "dropped first-parent changes")
+
+	tmplDeny := filepath.Join(t.TempDir(), "template-deny")
+	writeFile(t, tmplDeny, "info/attributes", "alpha.txt -linguist-generated\n")
+	t.Setenv("GIT_TEMPLATE_DIR", tmplDeny)
+	fxGen := setupTwoSidedConflict(t, "alpha.txt linguist-generated=true\n")
+	testsupport.RunFixtureGit(t, fxGen.dir, []string{"checkout", "--theirs", "--", "alpha.txt"}, []string{"add", "alpha.txt"})
+	assertCleanStagedAndCommittedMerge(t, fxGen.dir)
+}
+
+// Negative and Mutant (M3b): -c core.attributesFile=/dev/null blocks XDG default global attributes
+// ($XDG_CONFIG_HOME/git/attributes) and any core.attributesFile entry inside the bare scope config.
+func TestMergeCheck_LinguistGenerated_CoreAttributesFileOverrideIsolation(t *testing.T) {
+	xdgDir := t.TempDir()
+	writeFile(t, xdgDir, "git/attributes", "alpha.txt linguist-generated=true\n")
+	fx := setupTwoSidedConflict(t, "")
+	testsupport.RunFixtureGit(t, fx.dir, []string{"checkout", "--theirs", "--", "alpha.txt"}, []string{"add", "alpha.txt"})
+
+	ctx, err := util.WithCommandEnvironmentEntry(t.Context(), "XDG_CONFIG_HOME", xdgDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := Check(ctx, Options{RepoDir: fx.dir, Staged: true})
+	if err != nil {
+		t.Fatalf("staged Check with XDG_CONFIG_HOME failed: %v", err)
+	}
+	assertSingleParentFinding(t, res, "alpha.txt", fx.p1SHA, fx.p2SHA, 1, "dropped first-parent changes")
+
+	verifyBareScopeConfigAttributesIgnored(t, fx)
+}
+
+// verifyBareScopeConfigAttributesIgnored proves -c core.attributesFile=/dev/null overrides bareGitDir/config.
+func verifyBareScopeConfigAttributesIgnored(t *testing.T, fx conflictFixture) {
+	t.Helper()
+	scope, cleanup, err := openAttrScope(t.Context(), fx.dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if rmErr := cleanup(); rmErr != nil {
+			t.Errorf("cleanup attrScope: %v", rmErr)
+		}
+	})
+	attrPath := filepath.Join(t.TempDir(), "planted.gitattributes")
+	if err := os.WriteFile(attrPath, []byte("alpha.txt linguist-generated=true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgEntry := fmt.Sprintf("\n[core]\n\tattributesFile = %s\n", filepath.ToSlash(attrPath))
+	cfgFile, err := os.OpenFile(filepath.Join(scope.bareGitDir, "config"), os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, writeErr := cfgFile.WriteString(cfgEntry)
+	if err := errors.Join(writeErr, cfgFile.Close()); err != nil {
+		t.Fatal(err)
+	}
+	gen, err := scope.linguistGeneratedSet(t.Context(), "--source="+fx.p1SHA, []string{"alpha.txt"})
+	if err != nil || gen["alpha.txt"] {
+		t.Fatalf("expected planted bare config core.attributesFile to be ignored, got gen=%v err=%v", gen, err)
+	}
+}
