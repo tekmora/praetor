@@ -848,33 +848,45 @@ check in `internal/forge/commit_message.go`. Each refusal names the rule
 (`no tool attribution (fleet rule)`), the location (`commit message line <N>`, prefixed
 with the short commit SHA in `check-commits`, or `pull request body line <N>` in
 `validate-pr`) and a generic fix hint (`drop or reword the producer line`), without
-echoing the submitted line into terminal output or CI logs.
+echoing the submitted line into terminal output or CI logs. The check lists the first
+20 distinct offending lines per message or PR body in order. If there are more, it also
+reports the total. If a stored commit exceeds the line limit, the subject check still
+omits any subject that contains a credit.
 
-**Trailers** are checked only in the final paragraph, after joining indented continuations.
-The check rejects `Lane:`, `Assisted-by:`, `Generated-by:`, `Co-developed-by:`, `Produced-by:`,
-`Co-authored-by:` and `Coauthored-by:` values naming a client or model. It accepts spaces
-before the colon and recognizes co-author keys even without a colon. Co-author values
-containing `[bot]` also fail. Matching ignores case and includes versioned IDs for
-`claude`, `anthropic`, `openai`, `chatgpt`, `gpt`, `codex`, `gemini`, `copilot`, `cursor`,
-`opencode`, `antigravity`, `agy`, `windsurf`, `aider` and `cline`.
+**Trailer keys** are checked in the final paragraph of a commit and throughout a pull
+request body. Put examples in inline code or fenced blocks. The check masks code
+before joining indented continuations and reports the line where the key starts.
+It rejects `Lane:`, `Assisted-by:`, `Generated-by:`, `Co-developed-by:`, `Produced-by:`,
+`Co-authored-by:` and `Coauthored-by:` values naming a client or model. Spaces on
+either side of the colon are optional. Only co-author keys can omit the colon.
+Co-author values containing `[bot]` also fail.
+
+Matching ignores case and includes versioned IDs for `claude`, `anthropic`, `openai`,
+`chatgpt`, `gpt`, `codex`, `gemini`, `copilot` (including `GitHub Copilot`), `cursor`,
+`opencode`, `antigravity`, `agy`, `windsurf`, `aider` and `cline`. Only trailer values
+also match the display names Opus, Sonnet, Haiku, Fable, Grok, Llama, Qwen and Kiro
+and their versioned forms. Ordinary prose about a fable or a sonnet passes.
 
 A `Lane:` value consisting of a `lane-` identifier with an optional `, judged.` suffix
 passes even when the identifier contains a client name. For example,
 `Lane: lane-codex-fix, judged.` passes and `Lane: lane-codex-fix (Codex)` fails.
 Human co-authors, sign-offs and `Lane-Exemption:` ledger IDs remain valid.
 
-**Prose** is checked in every paragraph. The check masks fenced code and inline code
-spans, including spans crossing lines within a paragraph, then joins soft wraps.
-It reports the first physical line of each credit. A sentence or conventional subject
-description starting with `Written by Codex` fails, as does a claim about the change
-itself such as `The patch was produced by OpenAI.` A credit can also name one or more
-client lanes after `on`, `by`, `in` or `with` (`on the agy and Codex lanes`) or put
-a client or model in parentheses after `lane`, `lane ID` or `lane round ID`.
-Subject matter such as `fix: handle errors produced by OpenAI` or
-`The Codex lane held one job.` passes.
+**Prose and footers** are checked in every paragraph outside fenced and inline code.
+A claim such as `Written by Codex` fails at the start of a sentence, a conventional
+subject description, a list or checklist item, a block quote, a heading, or after
+a `Note:` or `**Credit:**` label. After an unpunctuated line, a capitalized claim
+starts a new credit. A lowercase continuation can describe the previous line, as
+in `We handle errors` followed by `produced by OpenAI.` A code span can serve as
+that subject, even across a line break.
 
-**Footer markers** are checked on each original line, even inside code. A leading robot
-emoji or a generated-with, generated-by, created-with or created-by footer fails.
+The check also catches claims about the change itself, such as `These changes were
+drafted by Gemini.` A credit can name client lanes after `on`, `by`, `in` or `with`
+(`Work on the agy and Codex lanes.`) or name a client in parentheses after `lane`,
+`lane ID`, `lane-ID` or `lane round ID`. A leading robot emoji fails outside code.
+Descriptions such as `fix: route reviews in a Codex lane`, `The Codex lane held one job.`
+and `Generated with go generate` pass.
+
 See `TestCommitAndPRLaneAttribution`, `TestCommitAndPRAttributionWraps` and
 `TestValidatePRAttribution_Boundary` in `internal/forge/commit_message_test.go`, and
 `TestForgeValidatePR_AttributionRefusalOmitsSubmittedLine` and

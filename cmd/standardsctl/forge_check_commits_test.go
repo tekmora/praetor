@@ -107,7 +107,8 @@ func TestForgeValidatePR_AttributionRefusalOmitsSubmittedLine(t *testing.T) {
 		forbidden []string
 	}{
 		{"trailer", "Co-authored-by: Claude <noreply@anthropic.com>", 1, []string{"Co-authored-by", "Claude", "anthropic"}},
-		{"footer", "Generated with CopilotUniqueMarker", 1, []string{"Generated", "CopilotUniqueMarker"}},
+		{"middle trailer", "Intro\n\nLane: review\n (Qwen3.5)\n\nAfter.", 3, []string{"Intro", "review", "Qwen", "After"}},
+		{"footer", "Generated with Copilot-UniqueMarker", 1, []string{"Generated", "Copilot-UniqueMarker"}},
 		{"prose", "Implemented by an agy lane (gemini-4-carbon-high) for ticketZ9.", 1, []string{"Implemented", "agy", "gemini-4-carbon-high", "ticketZ9"}},
 		{"wrapped prose", "Context note.\nThe patch was\ndrafted by Aider.", 2, []string{"Context", "patch", "drafted", "Aider"}},
 	} {
@@ -278,18 +279,67 @@ func TestForgeAttribution_Complexity(t *testing.T) {
 		"captureForgeCommandOutput", "assertLocationOnlyAttribution", "TestForgeCheckCommits_PlantedOffendingCommit",
 		"TestForgeCheckMessage_PlantedOffendingMessage", "TestForgeValidatePR_AttributionRefusalOmitsSubmittedLine",
 		"TestForgeCheckMessageAndCommits_AttributionFormsOmitSubmittedLine", "assertCommitAttributionNoEcho",
-		"TestForgeAttribution_Complexity",
+		"TestForgeAttribution_Complexity", "TestForgeCheckCommits_MultipleAttributions", "TestForgeCheckMessage_AttributionLimit",
 	})
 	checkCommitComplexityFile(t, "../../internal/forge/commit_message.go", []string{
 		"finalParagraphStart", "commitTrailerBlockRange", "commitBodyWidthErrors", "commitSubjectErrorFor",
-		"firstNonEmptyLineNumber", "attributionDiagnostic", "unfoldTrailerParagraph", "attributionErrors",
-		"commitAttributionErrors", "textLinesOverBound", "attributionRefusedLines", "attributionLineMask",
-		"markRefusedTrailers",
+		"firstNonEmptyLineNumber", "attributionDiagnostic", "isToolTrailer", "attributionErrors",
+		"textLinesOverBound", "attributionRefusedLines", "preserveCodePosition",
+		"attributionProse", "markRefusedTrailers", "producerLines", "markProducerLines",
 	})
 	checkCommitComplexityFile(t, "../../internal/forge/pr.go", []string{"ValidatePRChecklistWithPolicyContext", "AnalyzeCommitWithPolicy"})
 	checkCommitComplexityFile(t, "../../internal/forge/commit_message_test.go", []string{
 		"TestAnalyzeCommit_Negative_AttributionRefused", "assertDiagnosticVerdict", "checkCommitAndPRAttribution",
 		"TestValidatePRAttribution_Boundary", "TestAnalyzeCommit_Boundary_AttributionDeduplicationOrderAndScale",
-		"assertAttributionRefused",
+		"assertAttributionRefused", "TestCommitAndPRAttributionMarkup", "TestCommitAndPRLaneRouting",
+		"TestAnalyzeCommit_AttributionOverBound", "TestCommitAndPRAttributionPrefixes", "TestValidatePRAttribution_MiddleTrailers",
+		"TestCommitAndPRAttributionDisplayNames", "TestCommitAndPRAttributionClaims", "TestCommitAndPRAttributionExamples",
+		"TestCommitAndPRAttributionLimit",
 	})
+}
+
+// TestForgeCheckMessage_AttributionLimit checks both streams on a large refusal.
+func TestForgeCheckMessage_AttributionLimit(t *testing.T) {
+	dir := t.TempDir()
+	body := "fix: parse input\n\n" + strings.Repeat("Written by Codex-PrivateMarker.\n", 10000)
+	file := writeFixtureFile(t, dir, "COMMIT_EDITMSG", body)
+	out, stderr, code := captureForgeCommandOutput(t, []string{"check-message", "--repo=" + dir, file})
+	if code == 0 {
+		t.Fatal("expected refusal")
+	}
+	for _, stream := range []string{out, stderr} {
+		if got := strings.Count(stream, "commit message line "); got != 20 ||
+			!strings.Contains(stream, "commit message line 22;") ||
+			!strings.Contains(stream, "10000 offending lines in total") {
+			t.Fatalf("want 20 locations and the total, got %d locations", got)
+		}
+	}
+	assertLocationOnlyAttribution(t, out, stderr, "commit message line 3", []string{"Written", "Codex", "PrivateMarker"})
+}
+
+// TestForgeCheckCommits_MultipleAttributions verifies all failing SHAs and zero echoed credits.
+func TestForgeCheckCommits_MultipleAttributions(t *testing.T) {
+	dir := t.TempDir()
+	writeFixtureFile(t, dir, "file.txt", "base\n")
+	env := initGitFixture(t, dir)
+	var shas []string
+	for _, credit := range []string{"Lane: Opus", "> Written by Codex.", "Drafted by GitHub Copilot."} {
+		writeFixtureFile(t, dir, "file.txt", credit)
+		gitCommitAll(t, dir, env, "fix: parse input\n\n"+credit)
+		sha, err := runFixtureGit(t, dir, env, "rev-parse", "HEAD")
+		if err != nil {
+			t.Fatal(err)
+		}
+		shas = append(shas, buildid.Short(strings.TrimSpace(sha)))
+	}
+	out, stderr, code := captureForgeCommandOutput(t, []string{"check-commits", "--repo=" + dir, "--base=HEAD~3", "--head=HEAD"})
+	if code == 0 || !strings.Contains(stderr, "3 of 3 commit(s) fail") {
+		t.Fatalf("expected three refusals, got code %d, stderr %q", code, stderr)
+	}
+	for _, sha := range shas {
+		if !strings.Contains(out, "[FAIL] "+sha+":") {
+			t.Errorf("missing SHA %s", sha)
+		}
+	}
+	assertLocationOnlyAttribution(t, out, stderr, "commit message line 3", []string{"Opus", "Codex", "Copilot", "Written", "Drafted"})
 }

@@ -60,9 +60,8 @@ func finalParagraphStart(lines []string, paraLen int) int {
 }
 
 // commitTrailerBlockRange returns the zero-based line range [start, end] of the trailer block
-// of message, or -1, -1 when it has none. The trailer block is the final paragraph that
-// commitAttributionErrors reads too (commitParagraphs), after the subject paragraph, and only
-// when every line of it is a trailer or an indented continuation line.
+// of message, or -1, -1 when it has none. Width exemptions apply only to a final
+// paragraph after the subject consisting entirely of trailers and continuations.
 func commitTrailerBlockRange(message string, lines []string) (int, int) {
 	paragraphs := commitParagraphs(message)
 	if len(paragraphs) < 2 {
@@ -207,32 +206,36 @@ func quoteSubject(subject string) string {
 	return strconv.Quote(subject)
 }
 
-// A hyphen starts a word boundary, so each model family also matches versioned IDs.
-const attributionTool = `\b(?:claude|anthropic|openai|chatgpt|gpt|codex|gemini|copilot|cursor|opencode|antigravity|agy|windsurf|aider|cline)\b`
-
-// A producer claim starts a sentence or directly describes the change. A client
-// named as a lane also counts without a producing verb.
+// Model display names can be ordinary words. Only trailer values use them.
 const (
-	namedClient   = `(?:(?:an?|the)\s+)?` + attributionTool
-	clientLane    = `\b(?:on|by|in|with)\s+` + namedClient + `(?:\s+and\s+` + namedClient + `)*\s+lanes?\b`
-	laneCredit    = `\blane(?:\s+(?:round\s+)?[\w.-]+)?\s*\(\s*` + attributionTool + `(?:-[\w.]+)*\s*\)`
-	producer      = `(?:implemented|drafted|written|generated|produced|authored)\s+(?:` + clientLane + `|(?:by|in|with)\s+` + namedClient + `)`
-	changeSubject = `\b(?:this|the)\s+(?:change|commit|patch|pr|pull\s+request|fix)\s+(?:(?:was|is|has\s+been)\s+)?`
+	attributionTool  = `\b(?:claude|anthropic|openai|chatgpt|gpt|codex|gemini|(?:github\s+)?copilot|cursor|opencode|antigravity|agy|windsurf|aider|cline)\b`
+	modelDisplayName = `\b(?:opus|sonnet|haiku|fable|grok|llama|qwen|kiro)(?:[0-9]+)?\b`
+	// Consume version components but leave sentence punctuation for the next claim.
+	clientID    = attributionTool + `(?:-\w+(?:\.\w+)*)*`
+	namedClient = `(?:(?:an?|the)\s+)?` + clientID
+	clientLane  = `\b(?:on|by|in|with)\s+` + namedClient + `(?:\s+and\s+` + namedClient + `)*\s+lanes?\b`
+	laneCredit  = `\blane(?:-[\w.-]+|(?:\s*:\s*|\s+)(?:round\s+)?[\w.-]+)?\s*\(\s*` + clientID + `\s*\)`
+	producer    = `(?:implemented|drafted|written|generated|created|produced|authored)\s+(?:` + clientLane + `|(?:by|in|with)\s+` + namedClient + `)`
+	changeNoun  = `(?:changes?|commits?|patch(?:es)?|prs?|pull\s+requests?|fix(?:es)?|work)\s+`
+	auxiliary   = `(?:was|were|is|are|has\s+been|have\s+been)\s+`
+	// A qualified subject can end in "changes were" without a determiner next to the noun.
+	changeSubject = `\b(?:(?:this|the|these)\s+` + changeNoun + `(?:` + auxiliary + `)?|` + changeNoun + auxiliary + `)`
+	laneClaim     = `(?:(?:work|draft|implementation)\s+|` + changeSubject + `)?` + clientLane
+
+	linePrefix = `(?:>[ \t]*|<!--[ \t]*|(?:[-*+]|[0-9]{1,9}[.)]|#{1,6}|\[[ x]\])[ \t]+|(?:\*\*)?(?:note|credits?)(?:\*\*)?:(?:\*\*)?[ \t]*)`
+	// Group 1 distinguishes a bare soft wrap from an explicit sentence or markup boundary.
+	sentenceStart = `(?:^|[.!?]\s+|(?m:^` + linePrefix + `+)|(\n))`
 )
 
 var (
-	attributionToolRegex = regexp.MustCompile(`(?i)` + attributionTool)
+	trailerToolRegex = regexp.MustCompile(`(?i)` + attributionTool + `|` + modelDisplayName)
 	// Only co-author keys accept a missing colon. Lane-Exemption holds a ledger ID.
-	attributionKeyRegex = regexp.MustCompile(`(?i)^(?:(co-?authored-by)(?:\s*:|\s)|(?:lane|assisted-by|generated-by|co-developed-by|produced-by)\s*:)`)
-	laneLabelRegex      = regexp.MustCompile(`(?i)^lane\s*:\s*lane-\w+(?:-\w+)*(?:,\s*judged\.?)?$`)
+	attributionKeyRegex = regexp.MustCompile(`(?i)^` + linePrefix + `*(?:(co-?authored-by)(?:\s*:|\s)|(?:lane|assisted-by|generated-by|co-developed-by|produced-by)\s*:)`)
+	laneLabelRegex      = regexp.MustCompile(`(?i)^` + linePrefix + `*lane\s*:\s*lane-\w+(?:-\w+)*(?:,\s*judged\.?)?$`)
 
-	// Capture the verb after a sentence boundary so the diagnostic skips the
-	// preceding sentence's punctuation, even when it ends on another line.
-	producerRegex = regexp.MustCompile(`(?i)(?:^|[.!?]\s+)(` + producer + `)|` +
-		changeSubject + producer + `|` + clientLane + `|` + laneCredit)
-
-	// generatedFooterRegex matches a footer line opening with generated or created with/by.
-	generatedFooterRegex = regexp.MustCompile(`(?i)^(?:<!--\s*|[-*]\s*|[#>\s]*)*(?:generated|created)\s+(?:with|by)\b`)
+	// Group 2 starts the claim after the boundary, even across a physical line break.
+	producerRegex = regexp.MustCompile(`(?i)` + sentenceStart + `(` + producer + `|` + laneClaim + `)|` +
+		changeSubject + producer + `|` + laneCredit)
 )
 
 // isToolTrailer checks the unfolded value. Bot identities also fail the co-author rule.
@@ -242,17 +245,19 @@ func isToolTrailer(line string) bool {
 		return false
 	}
 	value := line[len(key[0]):]
-	if attributionToolRegex.MatchString(value) {
+	if trailerToolRegex.MatchString(value) {
 		return true
 	}
 	return key[1] != "" && strings.Contains(strings.ToLower(value), "[bot]")
 }
 
-// unfoldedTrailer pairs an unfolded trailer with the 1-based physical line where it starts.
-type unfoldedTrailer struct {
-	line int
-	text string
-}
+// maxAttributionLocations bounds diagnostics per commit message or PR body.
+const maxAttributionLocations = 20
+
+const (
+	commitMessage   = "commit message"
+	pullRequestBody = "pull request body"
+)
 
 // attributionDiagnostic formats a location-only attribution refusal without echoing submitted text.
 func attributionDiagnostic(where string, line int) string {
@@ -292,40 +297,21 @@ func isTrailerContinuation(line string) bool {
 	return trimmed != "" && !attributionKeyRegex.MatchString(trimmed)
 }
 
-// unfoldTrailerParagraph unfolds continuation lines in the final paragraph by joining each
-// indented line onto the preceding line with a single space, retaining each trailer's 1-based start line.
-func unfoldTrailerParagraph(para []string, startLine int) []unfoldedTrailer {
-	var unfolded []unfoldedTrailer
-	for i := 0; i < len(para) && i < maxCommitMessageLines; i++ {
-		line := strings.TrimRight(para[i], "\r")
-		if len(unfolded) > 0 && isTrailerContinuation(line) {
-			last := len(unfolded) - 1
-			unfolded[last].text = strings.TrimRight(unfolded[last].text, " \t") + " " + strings.TrimSpace(line)
-			continue
-		}
-		unfolded = append(unfolded, unfoldedTrailer{line: startLine + i, text: line})
-	}
-	return unfolded
-}
-
-// attributionErrors checks prose, footers, and unfolded final-paragraph trailers throughout text,
-// returning location-only diagnostics for where and the sorted 1-based refused line numbers.
+// attributionErrors keeps every location for subject redaction and counts, but
+// formats only the first maxAttributionLocations refusals and a total on overflow.
 func attributionErrors(text, where string) ([]string, []int) {
 	if over := textLinesOverBound(text, where, "attribution"); over != "" {
 		return []string{over}, nil
 	}
-	lines := attributionRefusedLines(text)
-	errs := make([]string, len(lines))
-	for i := 0; i < len(lines) && i < maxCommitMessageLines; i++ {
+	lines := attributionRefusedLines(text, where)
+	errs := make([]string, min(len(lines), maxAttributionLocations))
+	for i := 0; i < len(errs) && i < maxAttributionLocations; i++ {
 		errs[i] = attributionDiagnostic(where, lines[i])
 	}
+	if len(lines) > maxAttributionLocations {
+		errs = append(errs, fmt.Sprintf("no tool attribution (fleet rule): %s has %d offending lines in total", where, len(lines)))
+	}
 	return errs, lines
-}
-
-// commitAttributionErrors returns location-only attribution diagnostics for a commit message.
-func commitAttributionErrors(message string) []string {
-	errs, _ := attributionErrors(message, "commit message")
-	return errs
 }
 
 // textLinesOverBound returns the refusal for text of more than maxCommitMessageLines lines,
@@ -339,19 +325,23 @@ func textLinesOverBound(text, where, check string) string {
 		"check its %s in part", where, maxCommitMessageLines, check)
 }
 
-// attributionRefusedLines returns the sorted, deduplicated 1-based physical line numbers of
-// tool-attribution violations across prose, footer markers, and unfolded final-paragraph trailers.
-func attributionRefusedLines(message string) []int {
+// attributionRefusedLines deduplicates credits by physical line. Only Git
+// messages restrict trailer keys to the final paragraph. PRs have no trailer block.
+func attributionRefusedLines(message, where string) []int {
 	lines := strings.Split(message, "\n")
-	limit := min(len(lines), maxCommitMessageLines)
-	refused := attributionLineMask(lines[:limit])
-	paragraphs := commitParagraphs(message)
-	if len(paragraphs) > 0 {
-		final := paragraphs[len(paragraphs)-1]
-		if start := finalParagraphStart(lines[:limit], len(final)); start >= 0 {
-			markRefusedTrailers(unfoldTrailerParagraph(final, start+1), refused)
+	lines = lines[:min(len(lines), maxCommitMessageLines)]
+	start := 0
+	if where == commitMessage {
+		paragraphs := commitParagraphs(message)
+		if len(paragraphs) > 0 {
+			start = finalParagraphStart(lines, len(paragraphs[len(paragraphs)-1]))
 		}
 	}
+	prose := attributionProse(lines)
+	refused := make([]bool, len(prose))
+	// Unfold before producerLines trims indentation.
+	markRefusedTrailers(prose, start, refused)
+	producerLines(prose, refused)
 	var out []int
 	for i := 0; i < len(refused) && i < maxCommitMessageLines; i++ {
 		if refused[i] {
@@ -361,42 +351,63 @@ func attributionRefusedLines(message string) []int {
 	return out
 }
 
-// attributionLineMask marks footer markers on original lines and each producer claim on the
-// physical line where it starts.
-func attributionLineMask(lines []string) []bool {
-	masked := make([]string, len(lines))
-	// Whitespace-only lines also end paragraphs for the shared code span reader.
+// attributionProse masks examples with the shared Markdown reader. Keep a
+// placeholder for inline code so a subject does not become a sentence boundary.
+func attributionProse(lines []string) []string {
 	for i := 0; i < len(lines) && i < maxCommitMessageLines; i++ {
-		if strings.TrimSpace(lines[i]) != "" {
-			masked[i] = lines[i]
+		if strings.TrimSpace(lines[i]) == "" {
+			lines[i] = ""
 		}
 	}
-	refused := producerLines(strings.Split(referenceProse(masked), "\n"))
-	for i := 0; i < len(lines) && i < maxCommitMessageLines; i++ {
-		trimmed := strings.TrimSpace(strings.TrimRight(lines[i], "\r"))
-		if strings.HasPrefix(trimmed, "🤖") || generatedFooterRegex.MatchString(trimmed) {
-			refused[i] = true
+	prose := strings.Split(referenceProse(lines), "\n")
+	for i := 0; i < len(prose) && i < maxCommitMessageLines; i++ {
+		if prose[i] != "" && prose[i] != strings.TrimSuffix(lines[i], "\r") {
+			prose[i] = preserveCodePosition(lines[i], prose[i])
 		}
 	}
-	return refused
+	return prose
 }
 
-// markRefusedTrailers marks the 0-based start line of each unfolded trailer naming a tool or bot.
-func markRefusedTrailers(trailers []unfoldedTrailer, refused []bool) {
-	for i := 0; i < len(trailers) && i < maxCommitMessageLines; i++ {
-		if idx := trailers[i].line - 1; idx >= 0 && idx < len(refused) && isToolTrailer(strings.TrimSpace(trailers[i].text)) {
-			refused[idx] = true
+// preserveCodePosition replaces masked bytes without exposing code or moving newlines.
+func preserveCodePosition(original, masked string) string {
+	out := []byte(masked)
+	for i := 0; i < len(out) && i < maxReferenceTextBytes; i++ {
+		if out[i] != original[i] {
+			out[i] = '~'
 		}
+	}
+	return string(out)
+}
+
+// markRefusedTrailers joins only indented continuations of a visible key.
+// Blank lines and masked fences terminate the value.
+func markRefusedTrailers(prose []string, start int, refused []bool) {
+	for i := max(0, start); i < len(prose) && i < maxCommitMessageLines; i++ {
+		line := strings.TrimSpace(prose[i])
+		if !attributionKeyRegex.MatchString(line) {
+			continue
+		}
+		var trailer strings.Builder
+		trailer.WriteString(line)
+		first := i
+		for i+1 < len(prose) && i+1 < maxCommitMessageLines && isTrailerContinuation(prose[i+1]) {
+			i++
+			trailer.WriteByte(' ')
+			trailer.WriteString(strings.TrimSpace(prose[i]))
+		}
+		refused[first] = isToolTrailer(trailer.String())
 	}
 }
 
 // producerLines joins soft wraps after masking. Blank lines and masked fences
 // separate paragraphs. A Conventional Commit description starts a sentence.
-func producerLines(prose []string) []bool {
-	credits := make([]bool, len(prose))
+func producerLines(prose []string, credits []bool) {
 	start := 0
 	for i := 0; i < len(prose) && i < maxCommitMessageLines; i++ {
 		prose[i] = strings.TrimSpace(prose[i])
+		if strings.HasPrefix(prose[i], "🤖") {
+			credits[i] = true
+		}
 		if prose[i] == "" {
 			start = i + 1
 			continue
@@ -409,7 +420,6 @@ func producerLines(prose []string) []bool {
 		}
 		markProducerLines(strings.Join(prose[start:i+1], "\n"), credits[start:i+1])
 	}
-	return credits
 }
 
 // markProducerLines keeps soft newlines as whitespace for the matcher and
@@ -420,7 +430,12 @@ func markProducerLines(paragraph string, credits []bool) {
 	line, offset := 0, 0
 	for i := 0; i < len(matches) && i < maxReferenceTextBytes; i++ {
 		match := matches[i]
-		start := max(match[0], match[2])
+		start := max(match[0], match[4])
+		// Lowercase continuations such as "errors\nproduced by OpenAI"
+		// describe the preceding subject. A capital starts a new credit.
+		if match[2] >= 0 && paragraph[start] >= 'a' && paragraph[start] <= 'z' {
+			continue
+		}
 		line += strings.Count(paragraph[offset:start], "\n")
 		credits[line] = true
 		offset = start
