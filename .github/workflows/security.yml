@@ -150,7 +150,7 @@ jobs:
           printf 'module example.com/trivy-planted\n\ngo 1.21\n\nrequire golang.org/x/net v0.16.0\n' > "$plant/go.mod"
           output=$(trivy fs --scanners vuln --severity HIGH,CRITICAL "$plant")
           echo "$output"
-          if ! echo "$output" | grep -q "CVE-2023-39325"; then
+          if ! grep -q "CVE-2023-39325" <<< "$output"; then
             echo "::error::Planted vulnerability test failed: trivy reported no findings for CVE-2023-39325" >&2
             exit 1
           fi
