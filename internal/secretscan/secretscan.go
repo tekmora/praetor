@@ -27,8 +27,8 @@ import (
 const maxReportBytes = 256 << 20
 
 const (
-	// ScanTimeout bounds one gitleaks run (HISS-02). The scan reads the full history of every
-	// branch, tag and origin ref (LogOpts), so it grows with the repository: this repository's CI
+	// ScanTimeout bounds one gitleaks run (HISS-02). The scan reads the full history of HEAD and
+	// every branch, tag and origin ref (LogOpts), so it grows with the repository: this repository's CI
 	// scan took 3m39s on 2026-11-10 and ran past the earlier five-minute bound on 2026-11-11 with
 	// the tool already built. Twelve minutes keeps the Standards job inside its 75-minute limit.
 	ScanTimeout = 12 * time.Minute
@@ -42,8 +42,10 @@ const (
 	BaselineRuleID = baseline.BaselineRuleID
 	// LogOpts are the log options reading full history and merge commits (#1237).
 	// Order engine-secretscan-foreign-remote-refs-20261025: read only the repository's
-	// own refs (branches, tags, origin); --all walked refs of other remotes.
-	LogOpts = "--full-history --branches --tags --remotes=origin -m"
+	// own refs (branches, tags, origin) rather than --all, which walked refs of other remotes.
+	// HEAD walks detached checkouts (worktrees, CI pull_request merge refs); --ignore-missing
+	// keeps unborn checkouts working and trailing -- disambiguates HEAD from a worktree path.
+	LogOpts = "--full-history --ignore-missing --branches --tags --remotes=origin -m HEAD --"
 )
 
 // Runner runs one command in dir and returns its standard output; a failure's standard error
