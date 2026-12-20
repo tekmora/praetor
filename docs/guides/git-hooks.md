@@ -894,12 +894,20 @@ otherwise forwards `GIT_INDEX_FILE` (`git commit -a` and alternate index files:
 closed on an unmerged index, an empty or missing `GIT_INDEX_FILE`, an unreadable or invalid `MERGE_HEAD`, or
 more than 32 parents: `TestMergeCheck_Staged_*`). In the rendered `lefthook.yml`, `pre-commit` runs
 sequentially (`parallel: false`) with `gofmt` at `priority: 1` and `merge-check --staged --stage-fixed` at
-`priority: 2`; `--stage-fixed` stages working-tree outputs of `pre-commit` `stage_fixed: true` jobs into a
-temporary shadow copy of the active index before writing the tree, binding the verdict to the final index
-Lefthook commits without mutating `.git/index` prematurely
+`priority: 2`; `--stage-fixed` resolves the effective Lefthook configuration (`extends`, synced `remotes`,
+local overrides such as `lefthook-local.yml`, and `LEFTHOOK_CONFIG` via `internal/lefthookconfig/effective.go`),
+matches staged files under Lefthook's `gobwas` and `doublestar` glob semantics including brace alternations
+(`internal/lefthookconfig/glob.go`), fails closed when configuration or glob patterns cannot be resolved, and
+stages working-tree outputs of active `pre-commit` `stage_fixed: true` jobs into a temporary shadow copy of the
+active index before writing the tree, binding the verdict to the final index Lefthook commits without mutating
+`.git/index` prematurely
 (`TestLefthookPreCommit_MergeCheckOrderedAfterRestagingJobs`,
 `TestLefthookPreCommit_RealGofmtRestage_MergeCheckJudgesFinalIndex`,
-`TestMergeCheck_StageFixed_OverlaysFormattedStagedFilesInShadowIndex`). In range mode, it scans merge commits in the pushed range
+`TestMergeCheck_StageFixed_OverlaysFormattedStagedFilesInShadowIndex`,
+`TestMergeCheck_StageFixed_ExtendedFormatterRestagesFormattedIndex`,
+`TestMergeCheck_StageFixed_LocalOverrideDisablesFormatterJudgesOriginalIndex`,
+`TestMergeCheck_StageFixed_BraceAndDoublestarGlobsSelectFilesLikeLefthook`,
+`TestMergeCheck_StageFixed_UnresolvableExtendsReturnsErrorNamingFile`). In range mode, it scans merge commits in the pushed range
 (or `origin/<default-branch>..HEAD` in `make verify-all`), reading each merge commit's parents and
 merge-base. Parent diffs run root-relative with rename detection (`git diff --name-status --find-renames --no-relative`,
 ignoring `diff.relative` when invoked from a subdirectory:
