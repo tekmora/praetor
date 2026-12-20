@@ -8,6 +8,7 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+from typing import NamedTuple
 
 sys.dont_write_bytecode = True
 
@@ -143,11 +144,17 @@ def remote_default_ref(remote):
     authoritative. An offline or slow remote falls back to the local symref rather than failing
     the push, and says which answer it used.
     """
-    result = run(["git", "ls-remote", "--symref", remote, "HEAD"], allowed=(0, 1, 128))
+    branch = advertised_default_branch(remote)
+    return None if branch is None else f"refs/remotes/{remote}/{branch}"
+
+
+def advertised_default_branch(remote):
+    """Return the branch the remote's HEAD symref names over ls-remote, or None when it names none."""
+    result = run(["git", "ls-remote", "--symref", "--", remote, "HEAD"], allowed=(0, 1, 128))
     for line in result.decode(errors="replace").splitlines()[:MAX_LS_REMOTE_LINES]:
         fields = line.split()
-        if len(fields) >= 3 and fields[0] == "ref:" and fields[2] == "HEAD":
-            return f"refs/remotes/{remote}/" + fields[1].removeprefix("refs/heads/")
+        if len(fields) >= 3 and fields[0] == "ref:" and fields[2] == "HEAD" and fields[1].startswith("refs/heads/"):
+            return fields[1].removeprefix("refs/heads/")
     return None
 
 
@@ -308,8 +315,9 @@ def signature_log_lines(base, head, remote):
     """
     limit = f"--max-count={MAX_SIGNATURE_COMMITS + 1}"
 
-    def collect(other_refs):
+    def collect(refs, target):
         """Collect one snapshot without printing diagnostics from a discarded attempt."""
+        other_refs = published_excludes(refs, target)
         args = [limit, "--format=%H %G?", f"{base}..{head}"]
         lines = signature_excluded_log(args, other_refs).decode().splitlines()
         email, total = None, None
@@ -323,7 +331,7 @@ def signature_log_lines(base, head, remote):
                 total = int(git("rev-list", "--count", limit, f"{base}..{head}", "--").decode().strip())
         return lines, email, total, other_refs
 
-    lines, email, total, other_refs = with_stable_remote_refs(other_push_remotes(remote), collect)
+    lines, email, total, other_refs = with_stable_remote_refs(other_push_remotes(remote), collect, remote=remote)
     if email == "":
         print("Signature check: user.email unset; own published commits left out with upstream ones")
     if total is not None:
@@ -339,7 +347,8 @@ def check_signature_range(base, head, remote=None):
     Every pushed commit must carry a valid signature (git %G? status "G"). An
     unsigned or unverifiable commit on a push branch is a single-barrier defect:
     forge rulesets guard only the default branch, not PR heads. Commits already
-    published on another remote are left out unless their committer matches local
+    published on another remote, or on the push target's default branch
+    (target_default_ref), are left out unless their committer matches local
     user.email: this clone can re-sign its own commits, not upstream ones.
 
     The check activates only when commit.gpgsign is true in the repository or
@@ -397,18 +406,20 @@ MAX_COMMIT_MESSAGE_COMMITS = 500
 MAX_REF_SNAPSHOT_ATTEMPTS = 3
 
 
-def other_push_remotes(remote):
-    """Return all configured remotes other than the push target."""
-    if not remote:
-        return []
+def configured_remotes():
+    """Return the configured remote names, bounded (HISS-02)."""
     lines = git("remote").decode().splitlines()
     if len(lines) > MAX_REMOTES:
         raise HookError(
             f"Commit message check: configured remotes exceed {MAX_REMOTES}; clean remote list"
         )
-    url_remotes = set()
+    return [line.strip() for line in lines if line.strip()]
+
+
+def url_remotes(remote):
+    """Return the configured remotes whose url or pushurl is the given push target."""
     # git config --get-regexp exits 1 when no remote URL matches; allow only that code so a timeout or other
-    # failure still propagates (no silent fallback). A push made to a repository URL is matched here and dropped.
+    # failure still propagates (no silent fallback). A push made to a repository URL is matched here.
     cfg = git("config", "--get-regexp", r"^remote\..*\.(pushurl|url)$", allowed=(0, 1)).decode()
     cfg_entries = cfg.splitlines()
     # A remote may declare several url and pushurl entries, so the entry count is not bounded by MAX_REMOTES;
@@ -417,21 +428,132 @@ def other_push_remotes(remote):
         raise HookError(
             f"Commit message check: remote URL entries exceed {2 * MAX_REMOTES}; clean remote list"
         )
+    names = set()
     for entry in cfg_entries:
         parts = entry.strip().split(None, 1)
         if len(parts) == 2 and parts[1] == remote:
             key_parts = parts[0].split(".")
             if len(key_parts) >= 3 and key_parts[0] == "remote":
-                url_remotes.add(".".join(key_parts[1:-1]))
-    return [
-        r.strip()
-        for r in lines
-        if r.strip() and r.strip() != remote and r.strip() not in url_remotes
-    ]
+                names.add(".".join(key_parts[1:-1]))
+    return names
 
 
-def other_remote_refs(remotes):
-    """Return non-HEAD remote-tracking refs (by object name) for the given remotes."""
+def other_push_remotes(remote):
+    """Return all configured remotes other than the push target."""
+    if not remote:
+        return []
+    names = configured_remotes()
+    targets = url_remotes(remote)
+    return [r for r in names if r != remote and r not in targets]
+
+
+def configured_remote_name(remote):
+    """Return (name, reason): the one configured remote a push target names, by name or by URL, or None and why."""
+    if remote in configured_remotes():
+        return remote, ""
+    matches = url_remotes(remote)
+    if len(matches) == 1:
+        return next(iter(matches)), ""
+    return None, "several configured remotes share this URL" if matches else "remote not configured locally"
+
+
+def redacted_remote(remote):
+    """The push target as printed: a URL loses its user information, which can carry a token (githooks(5) passes the
+    URL as given)."""
+    return re.sub(r"(?<=://)[^/\s]*@", "", str(remote))
+
+
+def target_unresolved(remote, reason):
+    """Say why the push target's default branch adds no published commits, and add none (fail closed)."""
+    print(f"Published commits: target default branch unresolved for {remote}: {reason}; "
+          "target commits stay checked")
+
+
+def target_tracking_ref(remote, name):
+    """Return the local tracking ref of the push target's default branch: advertised by the remote, else its local
+    HEAD symref (saying so), else None with the reason printed."""
+    try:
+        branch = advertised_default_branch(remote)
+    except HookError:
+        # A timed-out lookup names the raw URL in its error; say only which remote failed.
+        print(f"Published commits: remote HEAD lookup failed for {name}")
+        branch = None
+    if branch is not None:
+        return f"refs/remotes/{name}/{branch}"
+    local = git("symbolic-ref", "-q", f"refs/remotes/{name}/HEAD", allowed=(0, 1, 128)).decode().strip()
+    if not local:
+        target_unresolved(name, f"remote HEAD symref unavailable and local refs/remotes/{name}/HEAD unset")
+        return None
+    if not local.startswith(f"refs/remotes/{name}/"):
+        target_unresolved(name, f"local refs/remotes/{name}/HEAD names {local}, outside the remote")
+        return None
+    print(f"Published commits: remote HEAD symref unavailable for {name}; using local {local}")
+    return local
+
+
+def push_reaches_fetch_url(name, remote=None):
+    """Require one fetch destination for all pushes, including a push made directly to a URL."""
+    fetch = git("remote", "get-url", "--", name, allowed=(0, 2, 128)).decode().strip()
+    pushes = git("remote", "get-url", "--push", "--all", "--", name, allowed=(0, 2, 128)).decode().splitlines()
+    if not fetch or not pushes or len(pushes) > 2 * MAX_REMOTES:
+        return False
+    if remote is not None and remote != name and remote not in pushes:
+        return False
+    return all(url == fetch for url in pushes)
+
+
+def target_default_ref(remote):
+    """Resolve the configured remote name and its default-branch tracking ref once per range check.
+
+    Only the default branch counts (issues #1965, #2128, #2076). The forge verifies
+    its signatures and signs squash merges with a key this clone cannot verify.
+    pin_target checks the local tracking ref on each snapshot.
+    """
+    if not remote:
+        return None
+    name, reason = configured_remote_name(remote)
+    if name is None:
+        target_unresolved(redacted_remote(remote), reason)
+        return None
+    if not push_reaches_fetch_url(name, remote):
+        reason = (f"remote.{name}.pushurl differs from its fetch URL" if remote == name
+                  else "push URL does not match the configured push and fetch URLs")
+        target_unresolved(name, reason)
+        return None
+    ref = target_tracking_ref(remote, name)
+    if ref is None:
+        return None
+    if ref.startswith(f"refs/remotes/{name}/checkpoint/"):
+        target_unresolved(name, f"{ref} names checkpoint ref")
+        return None
+    return name, ref
+
+
+class PinnedTarget(NamedTuple):
+    """The configured remote, tracking ref and immutable commit for one snapshot."""
+
+    name: str
+    ref: str
+    sha: str
+
+
+def pin_target(resolved):
+    """Read the target commit once per snapshot, leaving missing or symbolic refs checked."""
+    if resolved is None:
+        return None
+    name, ref = resolved
+    if git("symbolic-ref", "-q", ref, allowed=(0, 1, 128)).decode().strip():
+        target_unresolved(name, f"{ref} is a symbolic ref")
+        return None
+    sha = git("rev-parse", "--verify", "-q", f"{ref}^{{commit}}", allowed=(0, 1)).decode().strip()
+    if not sha:
+        target_unresolved(name, f"local tracking ref {ref} missing")
+        return None
+    return PinnedTarget(name, ref, sha)
+
+
+def other_remote_refs(remotes, target=None):
+    """List other remotes' object IDs, reserving one slot for a pinned target before deduplication."""
     if not remotes:
         return []
     if len(remotes) > MAX_REMOTES:
@@ -439,44 +561,57 @@ def other_remote_refs(remotes):
             f"Commit message check: configured remotes exceed {MAX_REMOTES}; clean remote list"
         )
     patterns = [f"refs/remotes/{r}" for r in remotes]
+    limit = MAX_COMMIT_MESSAGE_COMMITS - int(target is not None)
     output = git(
         "for-each-ref",
-        f"--count={MAX_COMMIT_MESSAGE_COMMITS + 1}",
+        f"--count={limit + 1}",
         "--format=%(objectname)",
         *patterns,
     ).decode()
     lines = [line.strip() for line in output.splitlines() if line.strip()]
-    if len(lines) > MAX_COMMIT_MESSAGE_COMMITS:
+    if len(lines) > limit:
         raise HookError(
             f"Commit message check: remote tracking refs exceed {MAX_COMMIT_MESSAGE_COMMITS}; "
             "refresh remote baseline or split push"
         )
-    seen = set()
-    refs = []
-    for obj in lines:
-        if obj not in seen:
-            seen.add(obj)
-            refs.append(obj)
-    return refs
+    return list(dict.fromkeys(lines))
+
+
+def published_excludes(refs, target):
+    """Include the pinned commit once, without reading the live target ref again."""
+    if target is None or target.sha in refs:
+        return refs
+    return [*refs, target.sha]
 
 
 class CommitExcludeCleanupError(HookError):
     """A local source removal failure that a changed ref snapshot cannot resolve."""
 
 
-def with_stable_remote_refs(remotes, action):
-    """Retry ref-dependent work after a concurrent fetch; preserve only stable results."""
+def with_stable_remote_refs(remotes, action, remote=None):
+    """Compare other remotes and the pinned target before and after each attempt.
+
+    Resolve the default branch name once. A fetch moving either part of the snapshot
+    discards the attempt's result or policy error and retries against fresh commits.
+    """
+    resolved = target_default_ref(remote)
+
+    def read_refs():
+        """Pin the target separately so an identical SHA on another remote cannot mask movement."""
+        target = pin_target(resolved)
+        return other_remote_refs(remotes, target=target), target
+
     for _ in range(MAX_REF_SNAPSHOT_ATTEMPTS):
-        refs = other_remote_refs(remotes)
+        refs = read_refs()
         error = None
         result = None
         try:
-            result = action(refs)
+            result = action(*refs)
         except CommitExcludeCleanupError:
             raise
         except HookError as exc:
             error = exc
-        if other_remote_refs(remotes) == refs:
+        if read_refs() == refs:
             if error is not None:
                 raise error
             return result
@@ -546,10 +681,9 @@ def run_commit_excludes(cmd, other_refs):
 def check_commit_message_range(base, head, remote=None):
     """Run the commit message policy over the exact outgoing commit range (#1814).
 
-    Without a pushed-range base the range would be the whole history, whose old commits this
-    push did not make, so the check is skipped with that reason; CI checks the pull request
-    range against its base either way. Commits already published on another remote are skipped
-    so that sync pushes from an upstream repository do not fail on published history.
+    Without a base, CI checks the pull request range. Otherwise each attempt walks
+    own commits once using the same pinned target commit as the range exclusion.
+    With no local email the whole target stays in the range.
     """
     if not base:
         print(
@@ -557,21 +691,55 @@ def check_commit_message_range(base, head, remote=None):
         )
         return
 
-    def check(other_refs):
-        """Check commit messages against one remote ref snapshot."""
-        cmd = [
-            praetorctl_path(),
-            "forge",
-            "check-commits",
-            f"--base={base}",
-            f"--head={head}",
-        ]
-        if not other_refs:
-            run(cmd, capture=False, timeout=180)
-            return
-        run_commit_excludes(cmd, other_refs)
+    def check(refs, target):
+        """Check unpublished messages and each own commit reached by this snapshot's target."""
+        cmd = [praetorctl_path(), "forge", "check-commits"]
+        own = own_target_commits(target.sha, base, head) if target else []
+        if own is None:
+            target_unresolved(target.name, "user.email unset, own commits on the target cannot be told apart")
+        excludes = published_excludes(refs, target) if own is not None else refs
+        args = [*cmd, f"--base={base}", f"--head={head}"]
+        if excludes:
+            run_commit_excludes(args, excludes)
+        else:
+            run(args, capture=False, timeout=180)
+        if own:
+            judge_own_target_commits(cmd, base, target.ref, own)
 
-    with_stable_remote_refs(other_push_remotes(remote), check)
+    with_stable_remote_refs(other_push_remotes(remote), check, remote=remote)
+
+
+def judge_own_target_commits(cmd, base, ref, own):
+    """Check each own commit alone along its first parent, starting at the pushed base for roots."""
+    for commit, has_parent in own:
+        print(f"Commit message check: own commit {commit[:12]} on {ref} judged alone")
+        start = f"{commit}^" if has_parent else base
+        run([*cmd, f"--base={start}", f"--head={commit}", "--first-parent"], capture=False, timeout=180)
+
+
+def own_target_commits(target, base, head):
+    """Pushed commits whose committer is the local user.email and that the target commit also reaches, oldest first,
+    as (commit, has_parent); None when user.email is unset (own commits cannot be told apart).
+
+    Commits both head and target reach are the ancestors of their merge bases, so the walk and its
+    MAX_COMMIT_MESSAGE_COMMITS bound cover only own commits the target reaches."""
+    email = git("config", "--get", "user.email", allowed=(0, 1)).decode().strip()
+    if not email:
+        return None
+    shared = git("merge-base", "--all", head, target, allowed=(0, 1)).decode().split()
+    if len(shared) > MAX_COMMIT_MESSAGE_COMMITS:
+        raise HookError(f"Commit message check: merge bases of the pushed head and the target exceed "
+                        f"{MAX_COMMIT_MESSAGE_COMMITS}; split push")
+    if not shared:
+        return []
+    limit = f"--max-count={MAX_COMMIT_MESSAGE_COMMITS + 1}"
+    mine = ("--fixed-strings", f"--committer=<{email}>")
+    own = git("rev-list", limit, *mine, *shared, f"^{base}", "--").decode().split()
+    if len(own) > MAX_COMMIT_MESSAGE_COMMITS:
+        raise HookError(f"Commit message check: own commits on the target exceed {MAX_COMMIT_MESSAGE_COMMITS}; "
+                        "split push")
+    roots = set(git("rev-list", limit, "--max-parents=0", *mine, *shared, f"^{base}", "--").decode().split())
+    return [(commit, commit not in roots) for commit in reversed(own)]
 
 
 def check_whitespace_range(base, head):
