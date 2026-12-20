@@ -1,7 +1,9 @@
 package main
 
 import (
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/cordanaLLM/praetor/internal/compiler"
@@ -62,4 +64,44 @@ func TestMCPAuditNestedContext_Boundary(t *testing.T) {
 	audit := callTool(t, srv, "standards_audit", nil)
 	expectText(t, "untracked nested audit", audit, "[PASS] 0 nested AGENTS.md, 0 personas and 0 skills passed the caveman lint")
 	expectText(t, "untracked nested audit count", audit, auditAllPassed())
+}
+
+// TestMCPAuditAgentSources_TrackedSymlinksGitlinksAndUntrackedSkills verifies that MCP
+// standards_audit refuses tracked symlinks, gitlinks and unignored untracked prose skills while
+// skipping gitignored untracked prose skills.
+func TestMCPAuditAgentSources_TrackedSymlinksGitlinksAndUntrackedSkills(t *testing.T) {
+	t.Run("tracked symlinked skill directory refused", func(t *testing.T) {
+		srv, root := newFixtureServer(t)
+		writePathFixture(t, filepath.Join(root, "real-skill", compiler.SkillEntryName), nestedProse)
+		linkDir := filepath.Join(root, filepath.FromSlash(compiler.CanonicalSkillsRel))
+		// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a fixture directory needs the owner search bit; 0o700 is least privilege
+		if err := os.MkdirAll(linkDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.FromSlash("../../real-skill"), filepath.Join(linkDir, "linked")); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		testsupport.RunFixtureGit(t, root, []string{"add", "--", compiler.CanonicalSkillsRel + "/linked"})
+		expectError(t, "tracked symlink audit", callTool(t, srv, "standards_audit", nil),
+			".agents/skills/linked: skill directory must be a directory, never a symlink")
+	})
+	t.Run("tracked gitlink skill refused", func(t *testing.T) {
+		srv, root := newFixtureServer(t)
+		oid := strings.Repeat("2", 40)
+		testsupport.RunFixtureGit(t, root, []string{"update-index", "--add", "--cacheinfo",
+			"160000," + oid + "," + compiler.CanonicalSkillsRel + "/submod"})
+		expectError(t, "tracked gitlink audit", callTool(t, srv, "standards_audit", nil),
+			".agents/skills/submod: canonical agent source must not be a gitlink")
+	})
+	t.Run("untracked unignored fails while gitignored passes", func(t *testing.T) {
+		srv, root := newFixtureServer(t)
+		gi := filepath.Join(root, ".gitignore")
+		writePathFixture(t, gi, readPathFixture(t, gi)+"\n.agents/skills/ignored-*\n")
+		writePathFixture(t, filepath.Join(root, filepath.FromSlash(compiler.CanonicalSkillRel("ignored-bad"))), nestedProse)
+		expectText(t, "ignored skill audit", callTool(t, srv, "standards_audit", nil),
+			"[PASS] 0 nested AGENTS.md, 0 personas and 0 skills passed the caveman lint")
+		writePathFixture(t, filepath.Join(root, filepath.FromSlash(compiler.CanonicalSkillRel("new-bad"))), nestedProse)
+		expectError(t, "untracked unignored skill audit", callTool(t, srv, "standards_audit", nil),
+			"agent text fails the caveman lint")
+	})
 }

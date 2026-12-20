@@ -9,10 +9,14 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/cordanaLLM/praetor/internal/caveman"
 	"github.com/cordanaLLM/praetor/internal/config"
+	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -33,16 +37,31 @@ const nestedContextPathBytes = 1024
 // nestedContextPaths drops that one.
 const nestedContextPathspec = ":(glob)**/" + contextFileName
 
-// canonicalAgentsPathspec selects every tracked persona file directly under CanonicalAgentsRel.
-const canonicalAgentsPathspec = ":(glob)" + CanonicalAgentsRel + "/*.md"
+// canonicalRootRel is the canonical agent directory holding personas and skills.
+const canonicalRootRel = ".agents"
 
-// canonicalSkillsPathspec selects every tracked canonical skill declaration directly under
-// CanonicalSkillsRel.
-const canonicalSkillsPathspec = ":(glob)" + CanonicalSkillsRel + "/*/" + SkillEntryName
+// maxAgentListingBytes bounds one git ls-files listing of canonicalRootRel (HISS-02).
+const maxAgentListingBytes = 4 << 20
+
+// maxAgentListingRecords bounds the records parsed from one canonicalRootRel listing (HISS-02).
+const maxAgentListingRecords = 16384
 
 // lintNameLister enumerates canonical persona or skill names to lint below rootDir, reporting
-// whether the listing came from the Git index (tracked) rather than a directory walk.
+// whether the listing came from Git rather than a plain directory walk.
 type lintNameLister func(ctx context.Context, rootDir string) (names []string, tracked bool, err error)
+
+// agentListingEntry is one parsed record of git ls-files -z -t --stage --others --exclude-standard.
+type agentListingEntry struct {
+	mode      string
+	path      string
+	untracked bool
+}
+
+// errPathComponentNotDir matches contextopt's refusal of a symlink or non-directory component.
+var errPathComponentNotDir = errors.New("path component must be a directory, never a symlink")
+
+// errAgentGitlink refuses a Git submodule or nested repository under canonicalRootRel.
+var errAgentGitlink = errors.New("canonical agent source must not be a gitlink")
 
 // ErrNestedContextProse is returned when a tracked nested AGENTS.md breaks the caveman lint. A
 // nested AGENTS.md is canonical agent context as the root one is, so it is judged the same way
@@ -53,13 +72,13 @@ var ErrNestedContextProse = errors.New("nested AGENTS.md fails the caveman lint"
 // nested AGENTS.md files.
 var ErrNestedContextCap = errors.New("too many tracked nested AGENTS.md files")
 
-// LintCanonicalPersonas runs the caveman lint plus AgentTextCeiling over every tracked
-// canonical persona under .agents/agents in a Git work tree (or every canonical persona in the
-// directory when rootDir sits outside Git). Personas sit under config.SurfaceContext by its own
-// doc comment ("AGENTS.md, the compiled vendor files, personas and skills";
-// internal/config/register.go), so they carry the same fixed, no-opt-out rule as AGENTS.md
-// itself (ADR-0010 decision 11) rather than an emission surface a manifest can opt out of.
-// It returns the number of personas linted.
+// LintCanonicalPersonas runs the caveman lint plus AgentTextCeiling over every tracked or
+// unignored canonical persona under .agents/agents in a Git work tree (or every canonical
+// persona in the directory when rootDir sits outside Git). Personas sit under
+// config.SurfaceContext by its own doc comment ("AGENTS.md, the compiled vendor files,
+// personas and skills"; internal/config/register.go), so they carry the same fixed,
+// no-opt-out rule as AGENTS.md itself (ADR-0010 decision 11) rather than an emission surface
+// a manifest can opt out of. It returns the number of personas linted.
 func LintCanonicalPersonas(ctx context.Context, rootDir string) (int, error) {
 	return lintCanonicalPersonas(ctx, rootDir, listLintPersonas)
 }
@@ -116,10 +135,10 @@ func isPinnedSkillExempt(skillName, skillDir string, policy *config.SkillsPolicy
 	return true, nil
 }
 
-// LintCanonicalSkillFiles runs the caveman lint plus AgentTextCeiling over every tracked
-// canonical skill's SKILL.md under .agents/skills in a Git work tree (or every canonical skill
-// in the directory when rootDir sits outside Git), on the same SurfaceContext basis as
-// LintCanonicalPersonas. A skill carrying a valid pin record whose files all match their
+// LintCanonicalSkillFiles runs the caveman lint plus AgentTextCeiling over every tracked or
+// unignored canonical skill's SKILL.md under .agents/skills in a Git work tree (or every
+// canonical skill in the directory when rootDir sits outside Git), on the same SurfaceContext
+// basis as LintCanonicalPersonas. A skill carrying a valid pin record whose files all match their
 // recorded hashes skips the caveman lint when it is declared in .standards.yaml skills.upstream
 // with matching repo, tag and commit. It returns the number of skills linted.
 func LintCanonicalSkillFiles(ctx context.Context, rootDir string) (int, error) {
@@ -178,17 +197,19 @@ func lintOneCanonicalSkill(ctx context.Context, rootDir, name string, tracked bo
 	return true, nil
 }
 
-// listTrackedAgentNames asks the Git index in rootDir for tracked paths matching pathspec when
-// rootDir sits inside a Git work tree, parses them with parse, and otherwise falls back to walk
-// (a standalone directory without Git has no index to ask).
+// listTrackedAgentNames asks Git in rootDir for staged and unignored entries below
+// canonicalRootRel when rootDir sits inside a Git work tree, parses and validates them with
+// parse, and otherwise falls back to walk (a standalone directory without Git has no index).
 func listTrackedAgentNames(
 	ctx context.Context,
-	rootDir, what, pathspec string,
+	rootDir, what string,
 	limit int,
-	parse func([]byte, int) ([]string, error),
+	parse func(context.Context, string, []byte, int) ([]string, error),
 	walk func(context.Context, string) ([]string, error),
 ) ([]string, bool, error) {
-	inRepository, err := util.GitWorktreePresent(ctx, rootDir)
+	probeCtx, cancel := context.WithTimeout(ctx, util.GitProbeTimeout)
+	defer cancel()
+	inRepository, err := util.GitWorktreePresent(probeCtx, rootDir)
 	if err != nil {
 		return nil, false, fmt.Errorf("list %s: detect Git work tree: %w", what, err)
 	}
@@ -196,38 +217,183 @@ func listTrackedAgentNames(
 		names, walkErr := walk(ctx, rootDir)
 		return names, false, walkErr
 	}
-	out, err := runTrackedFilesProbe(ctx, rootDir, what, pathspec, limit)
+	out, err := runTrackedFilesProbe(probeCtx, rootDir, what, maxAgentListingBytes,
+		"--literal-pathspecs", "ls-files", "-z", "-t", "--stage", "--others", "--exclude-standard",
+		"--", canonicalRootRel)
 	if err != nil {
 		return nil, true, err
 	}
-	names, err := parse(out, limit)
+	names, err := parse(ctx, rootDir, out, limit)
 	return names, true, err
 }
 
 // listLintPersonas lists the canonical persona file names LintCanonicalPersonas checks: tracked
-// personas from the Git index inside a work tree, or listCanonicalAgents outside Git.
+// and unignored personas inside a Git work tree, or listCanonicalAgents outside Git.
 func listLintPersonas(ctx context.Context, rootDir string) ([]string, bool, error) {
-	return listTrackedAgentNames(ctx, rootDir, "canonical personas", canonicalAgentsPathspec,
+	return listTrackedAgentNames(ctx, rootDir, "canonical personas",
 		maxAgentProjections, trackedPersonaNames, listCanonicalAgents)
 }
 
-// listLintSkills lists the canonical skill names LintCanonicalSkillFiles checks: tracked skills
-// from the Git index inside a work tree, or listCanonicalSkills outside Git.
+// listLintSkills lists the canonical skill names LintCanonicalSkillFiles checks: tracked and
+// unignored skills inside a Git work tree, or listCanonicalSkills outside Git.
 func listLintSkills(ctx context.Context, rootDir string) ([]string, bool, error) {
-	return listTrackedAgentNames(ctx, rootDir, "canonical skills", canonicalSkillsPathspec,
+	return listTrackedAgentNames(ctx, rootDir, "canonical skills",
 		maxSkillProjections, trackedSkillNames, listCanonicalSkills)
 }
 
-// runTrackedFilesProbe runs git ls-files -z --cached --deduplicate over pathspec in rootDir
-// through util.RunGitProbe, bounded so a count cap fires before the probe's byte bound.
-func runTrackedFilesProbe(ctx context.Context, rootDir, what, pathspec string, limit int) ([]byte, error) {
-	result, err := util.RunGitProbe(ctx, rootDir, (limit+2)*nestedContextPathBytes,
-		"ls-files", "-z", "--cached", "--deduplicate", "--", pathspec)
+// runTrackedFilesProbe runs a bounded git ls-files inspection in rootDir through util.RunGitProbe.
+func runTrackedFilesProbe(ctx context.Context, rootDir, what string, maxBytes int, args ...string) ([]byte, error) {
+	result, err := util.RunGitProbe(ctx, rootDir, maxBytes, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list %s: git ls-files in %s: %w: %.512s", what, rootDir, err,
 			bytes.TrimSpace(result.Stderr))
 	}
 	return result.Stdout, nil
+}
+
+// parseAgentListing splits and validates every NUL-terminated record of a git ls-files -z -t
+// --stage --others --exclude-standard listing, failing closed on any unparsed record.
+func parseAgentListing(out []byte) ([]agentListingEntry, error) {
+	if len(out) == 0 {
+		return nil, nil
+	}
+	if out[len(out)-1] != 0 {
+		return nil, errors.New("agent source listing has truncated NUL framing")
+	}
+	records := strings.Split(string(out[:len(out)-1]), "\x00")
+	if len(records) > maxAgentListingRecords {
+		return nil, fmt.Errorf("agent source listing holds %d entries, more than the bound of %d",
+			len(records), maxAgentListingRecords)
+	}
+	entries := make([]agentListingEntry, 0, len(records))
+	for i := 0; i < len(records) && i < maxAgentListingRecords; i++ {
+		entry, err := parseAgentListingRecord(records[i])
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, entry)
+	}
+	return entries, nil
+}
+
+// parseAgentListingRecord parses one tagged ls-files record ("? <path>" or "<H|S|M> <stage>").
+func parseAgentListingRecord(raw string) (agentListingEntry, error) {
+	if raw == "" {
+		return agentListingEntry{}, errors.New("agent source listing contains empty entry")
+	}
+	if rel, ok := strings.CutPrefix(raw, "? "); ok {
+		if rel == "" {
+			return agentListingEntry{}, errors.New("agent source listing contains empty untracked path")
+		}
+		return agentListingEntry{path: rel, untracked: true}, nil
+	}
+	if len(raw) < 3 || raw[1] != ' ' || (raw[0] != 'H' && raw[0] != 'S' && raw[0] != 'M') {
+		return agentListingEntry{}, fmt.Errorf("malformed git ls-files entry %q", raw)
+	}
+	return parseStagedAgentRecord(raw[0], raw[2:])
+}
+
+// parseStagedAgentRecord parses "<mode> <oid> <stage>\t<path>" after a status tag.
+func parseStagedAgentRecord(tag byte, staged string) (agentListingEntry, error) {
+	meta, rel, ok := strings.Cut(staged, "\t")
+	fields := strings.Fields(meta)
+	if !ok || len(fields) != 3 || !util.ValidGitObjectID(fields[1]) || rel == "" {
+		return agentListingEntry{}, fmt.Errorf("malformed git index entry %q", staged)
+	}
+	if tag == 'M' || fields[2] != "0" {
+		return agentListingEntry{}, fmt.Errorf("unmerged git index entry for %q (stage %s)", rel, fields[2])
+	}
+	if !isSupportedAgentIndexMode(fields[0]) {
+		return agentListingEntry{}, fmt.Errorf("unsupported git index mode %q for %q", fields[0], rel)
+	}
+	return agentListingEntry{mode: fields[0], path: rel}, nil
+}
+
+// isSupportedAgentIndexMode reports whether mode is a valid Git index entry mode.
+func isSupportedAgentIndexMode(mode string) bool {
+	return mode == "100644" || mode == "100755" || mode == "120000" || mode == "160000"
+}
+
+// safeAgentPath quotes rel when it holds invalid UTF-8 or terminal control characters.
+func safeAgentPath(rel string) string {
+	if !utf8.ValidString(rel) || strings.ContainsFunc(rel, unicode.IsControl) {
+		return strconv.Quote(rel)
+	}
+	return rel
+}
+
+// isGitlinkOrNestedRepo reports whether entry is a stage-0 gitlink (160000) or an untracked
+// nested Git repository entry (which git ls-files --others prints with a trailing slash).
+func isGitlinkOrNestedRepo(entry agentListingEntry) bool {
+	return entry.mode == "160000" || (entry.untracked && strings.HasSuffix(entry.path, "/"))
+}
+
+// checkSurfaceContainerEntry fails closed when canonicalRootRel (.agents) or surfaceDir itself
+// appears as a file, symlink, gitlink or nested repository rather than a directory.
+func checkSurfaceContainerEntry(surfaceDir string, entry agentListingEntry) (bool, error) {
+	clean := strings.TrimSuffix(entry.path, "/")
+	if clean != canonicalRootRel && clean != surfaceDir {
+		return false, nil
+	}
+	if isGitlinkOrNestedRepo(entry) {
+		return true, fmt.Errorf("read %s: %s: %w", surfaceDir, safeAgentPath(clean), errAgentGitlink)
+	}
+	return true, fmt.Errorf("read %s: %w", surfaceDir, errPathComponentNotDir)
+}
+
+// lstatAgentLeaf inspects rel below rootDir without following any symlink along rel.
+func lstatAgentLeaf(ctx context.Context, rootDir, rel string) (mode fs.FileMode, exists bool, err error) {
+	if rootDir == "" {
+		return 0, false, nil
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, contextopt.MaxDuration)
+	defer cancel()
+	dir, leaf, err := openOutputParent(probeCtx, rootDir, rel)
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() { err = errors.Join(err, dir.Close()) }()
+	info, err := dir.Lstat(leaf)
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return info.Mode(), true, nil
+}
+
+// collectAgentSurfaceNames parses out with parseAgentListing, filters entries through
+// selectEntry, sorts and deduplicates matched names, and reports whether their count <= limit.
+func collectAgentSurfaceNames(
+	ctx context.Context,
+	out []byte,
+	limit int,
+	selectEntry func(agentListingEntry) (string, bool, error),
+) ([]string, bool, error) {
+	entries, err := parseAgentListing(out)
+	if err != nil {
+		return nil, false, err
+	}
+	var matched []string
+	for i := 0; i < len(entries) && i < maxAgentListingRecords; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		name, ok, err := selectEntry(entries[i])
+		if err != nil {
+			return nil, false, err
+		}
+		if ok {
+			matched = append(matched, name)
+		}
+	}
+	slices.Sort(matched)
+	matched = slices.Compact(matched)
+	return matched, len(matched) <= limit, nil
 }
 
 // collectTrackedEntries parses a NUL-terminated git ls-files output using selectEntry, sorts and
@@ -250,36 +416,125 @@ func collectTrackedEntries(out []byte, limit int, selectEntry func(string) (stri
 	return matched, len(matched) <= limit
 }
 
-// trackedPersonaNames parses a NUL-terminated ls-files listing into the sorted canonical persona
-// file names directly under CanonicalAgentsRel, comparing prefix and suffix explicitly so
-// platform case folding cannot admit other paths.
-func trackedPersonaNames(out []byte, limit int) ([]string, error) {
-	names, withinCap := collectTrackedEntries(out, limit, func(rel string) (string, bool) {
-		name, ok := strings.CutPrefix(rel, CanonicalAgentsRel+"/")
-		return name, ok && name != "" && !strings.Contains(name, "/") && strings.HasSuffix(name, ".md")
+// trackedPersonaNames parses a tagged ls-files listing into the sorted canonical persona file
+// names directly under CanonicalAgentsRel, refusing any symlink or gitlink under that surface.
+func trackedPersonaNames(ctx context.Context, rootDir string, out []byte, limit int) ([]string, error) {
+	names, withinCap, err := collectAgentSurfaceNames(ctx, out, limit, func(entry agentListingEntry) (string, bool, error) {
+		return selectPersonaEntry(ctx, rootDir, entry)
 	})
+	if err != nil {
+		return nil, err
+	}
 	if !withinCap {
 		return nil, fmt.Errorf("%s holds more than %d files", CanonicalAgentsRel, limit)
 	}
 	return names, nil
 }
 
-// trackedSkillNames parses a NUL-terminated ls-files listing into the sorted canonical skill
-// directory names whose SKILL.md is tracked directly under CanonicalSkillsRel, comparing prefix
-// and entry name explicitly so platform case folding cannot admit other paths.
-func trackedSkillNames(out []byte, limit int) ([]string, error) {
-	names, withinCap := collectTrackedEntries(out, limit, func(rel string) (string, bool) {
-		rest, ok := strings.CutPrefix(rel, CanonicalSkillsRel+"/")
-		if !ok {
-			return "", false
-		}
-		name, ok := strings.CutSuffix(rest, "/"+SkillEntryName)
-		return name, ok && name != "" && !strings.Contains(name, "/")
+// selectPersonaEntry validates one listing entry against CanonicalAgentsRel and returns its
+// persona file name when it is a direct .md entry.
+func selectPersonaEntry(ctx context.Context, rootDir string, entry agentListingEntry) (string, bool, error) {
+	if handled, err := checkSurfaceContainerEntry(CanonicalAgentsRel, entry); handled {
+		return "", false, err
+	}
+	rest, ok := strings.CutPrefix(entry.path, CanonicalAgentsRel+"/")
+	if !ok || rest == "" {
+		return "", false, nil
+	}
+	if isGitlinkOrNestedRepo(entry) {
+		return "", false, fmt.Errorf("%s: %w", safeAgentPath(strings.TrimSuffix(entry.path, "/")), errAgentGitlink)
+	}
+	if entry.mode == "120000" {
+		return "", false, fmt.Errorf("%s: %w", safeAgentPath(entry.path), errPersonaNotRegular)
+	}
+	if strings.Contains(rest, "/") || !strings.HasSuffix(rest, ".md") {
+		return "", false, nil
+	}
+	if err := checkUntrackedPersona(ctx, rootDir, entry); err != nil {
+		return "", false, err
+	}
+	return rest, true, nil
+}
+
+// checkUntrackedPersona refuses an untracked persona path that exists as a non-regular file.
+func checkUntrackedPersona(ctx context.Context, rootDir string, entry agentListingEntry) error {
+	if !entry.untracked {
+		return nil
+	}
+	mode, exists, err := lstatAgentLeaf(ctx, rootDir, entry.path)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", CanonicalAgentsRel, err)
+	}
+	if exists && !mode.IsRegular() {
+		return fmt.Errorf("%s: %w", safeAgentPath(entry.path), errPersonaNotRegular)
+	}
+	return nil
+}
+
+// trackedSkillNames parses a tagged ls-files listing into the sorted canonical skill directory
+// names under CanonicalSkillsRel, refusing any symlink or gitlink under that surface.
+func trackedSkillNames(ctx context.Context, rootDir string, out []byte, limit int) ([]string, error) {
+	names, withinCap, err := collectAgentSurfaceNames(ctx, out, limit, func(entry agentListingEntry) (string, bool, error) {
+		return selectSkillEntry(ctx, rootDir, entry)
 	})
+	if err != nil {
+		return nil, err
+	}
 	if !withinCap {
 		return nil, fmt.Errorf("%s holds more than %d skills", CanonicalSkillsRel, limit)
 	}
 	return names, nil
+}
+
+// selectSkillEntry validates one listing entry against CanonicalSkillsRel and returns its skill
+// directory name when it is a direct <name>/SKILL.md entry.
+func selectSkillEntry(ctx context.Context, rootDir string, entry agentListingEntry) (string, bool, error) {
+	if handled, err := checkSurfaceContainerEntry(CanonicalSkillsRel, entry); handled {
+		return "", false, err
+	}
+	rest, ok := strings.CutPrefix(entry.path, CanonicalSkillsRel+"/")
+	if !ok || rest == "" {
+		return "", false, nil
+	}
+	if isGitlinkOrNestedRepo(entry) {
+		return "", false, fmt.Errorf("%s: %w", safeAgentPath(strings.TrimSuffix(entry.path, "/")), errAgentGitlink)
+	}
+	if entry.mode == "120000" {
+		return "", false, trackedSkillSymlinkError(rest, entry.path)
+	}
+	if entry.untracked && !strings.Contains(rest, "/") {
+		return "", false, checkUntrackedDirectSkillChild(ctx, rootDir, entry.path)
+	}
+	name, ok := directSkillEntryName(rest)
+	return name, ok, nil
+}
+
+// trackedSkillSymlinkError returns the canonical refusal for an indexed symlink under
+// CanonicalSkillsRel.
+func trackedSkillSymlinkError(rest, rel string) error {
+	if name, isEntry := directSkillEntryName(rest); isEntry {
+		return fmt.Errorf("read canonical skill %s: %s: source must be regular", safeAgentPath(name), safeAgentPath(rel))
+	}
+	return fmt.Errorf("%s: %w", safeAgentPath(rel), errSkillDirSymlink)
+}
+
+// directSkillEntryName extracts <name> from "<name>/SKILL.md" when <name> contains no slash.
+func directSkillEntryName(rest string) (string, bool) {
+	name, ok := strings.CutSuffix(rest, "/"+SkillEntryName)
+	return name, ok && name != "" && !strings.Contains(name, "/")
+}
+
+// checkUntrackedDirectSkillChild refuses an untracked symlink or non-regular entry directly
+// under CanonicalSkillsRel while skipping plain files beside skills (such as a README).
+func checkUntrackedDirectSkillChild(ctx context.Context, rootDir, rel string) error {
+	mode, exists, err := lstatAgentLeaf(ctx, rootDir, rel)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", CanonicalSkillsRel, err)
+	}
+	if !exists || mode.IsRegular() {
+		return nil
+	}
+	return fmt.Errorf("%s: %w", safeAgentPath(rel), errSkillDirSymlink)
 }
 
 // ListNestedContextFiles returns every nested AGENTS.md git tracks below rootDir: slash paths
@@ -294,14 +549,18 @@ func ListNestedContextFiles(ctx context.Context, rootDir string) ([]string, erro
 
 // listNestedContextFiles is ListNestedContextFiles under the cap limit.
 func listNestedContextFiles(ctx context.Context, rootDir string, limit int) ([]string, error) {
-	inRepository, err := util.GitWorktreePresent(ctx, rootDir)
+	probeCtx, cancel := context.WithTimeout(ctx, util.GitProbeTimeout)
+	defer cancel()
+	inRepository, err := util.GitWorktreePresent(probeCtx, rootDir)
 	if err != nil {
 		return nil, fmt.Errorf("list nested %s: detect Git work tree: %w", contextFileName, err)
 	}
 	if !inRepository {
 		return nil, nil
 	}
-	out, err := runTrackedFilesProbe(ctx, rootDir, "nested "+contextFileName, nestedContextPathspec, limit)
+	out, err := runTrackedFilesProbe(probeCtx, rootDir, "nested "+contextFileName,
+		(limit+2)*nestedContextPathBytes,
+		"ls-files", "-z", "--cached", "--deduplicate", "--", nestedContextPathspec)
 	if err != nil {
 		return nil, err
 	}
@@ -431,11 +690,11 @@ func (l agentSourceLint) summary() string {
 
 // lintAgentSources runs the caveman gate over every canonical agent source below rootDir other
 // than source, the root AGENTS.md LintContext judges: every tracked nested AGENTS.md
-// (lintNestedContexts), every tracked persona (LintCanonicalPersonas) and every tracked skill
-// (LintCanonicalSkillFiles), falling back to the directory walk for personas and skills when
-// rootDir sits outside Git. Every surface runs, and one error returns per failed surface, so
-// one run names each fix. compile-context, compile-context --verify (lintAgentText), the CLI
-// audit and the MCP standards_audit (AuditAgentSources) all run it.
+// (lintNestedContexts), every tracked or unignored persona (LintCanonicalPersonas) and every
+// tracked or unignored skill (LintCanonicalSkillFiles), falling back to the directory walk for
+// personas and skills when rootDir sits outside Git. Every surface runs, and one error returns
+// per failed surface, so one run names each fix. compile-context, compile-context --verify
+// (lintAgentText), the CLI audit and the MCP standards_audit (AuditAgentSources) all run it.
 func lintAgentSources(ctx context.Context, rootDir, source string) (agentSourceLint, []error) {
 	var lint agentSourceLint
 	var nestedErr, personaErr, skillErr error
@@ -447,10 +706,10 @@ func lintAgentSources(ctx context.Context, rootDir, source string) (agentSourceL
 }
 
 // AuditAgentSources is the audit gate over the canonical agent sources beside the root
-// AGENTS.md at source: every tracked nested AGENTS.md, persona and skill below rootDir
-// (lintAgentSources). `praetorctl audit` and the MCP standards_audit both run it, so both return
-// the same verdict: the [PASS] line with the counts, or a [FAIL] error joining every failed
-// surface. Like LintContext it reads no manifest and has no opt-out.
+// AGENTS.md at source: every tracked nested AGENTS.md and every tracked or unignored persona
+// and skill below rootDir (lintAgentSources). `praetorctl audit` and the MCP standards_audit
+// both run it, so both return the same verdict: the [PASS] line with the counts, or a [FAIL]
+// error joining every failed surface. Like LintContext it reads no manifest and has no opt-out.
 func AuditAgentSources(ctx context.Context, rootDir, source string) (string, error) {
 	lint, failures := lintAgentSources(ctx, rootDir, source)
 	if len(failures) > 0 {

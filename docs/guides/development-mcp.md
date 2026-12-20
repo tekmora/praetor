@@ -748,9 +748,10 @@ existing Codex projection is not a verified native agent-file format.
   `.agents/agents` into each selected client's persona directory and, when
   `.agents/plugins/praetor/plugin.json` exists, into the plugin's `agents/` and
   `skills/` copies.
-- `verify_only` also runs the caveman lint over every persona and skill and
-  fails on a persona or plugin skill copy that differs from its source beyond
-  leading and trailing whitespace. It runs every check and returns every failure.
+- `verify_only` also runs the caveman lint over every tracked or unignored
+  persona and skill (or every persona and skill outside Git) and fails on a
+  persona or plugin skill copy that differs from its source beyond leading and
+  trailing whitespace. It runs every check and returns every failure.
   A vendor file or copy in one consistent line-ending style compares as its LF
   form, so a Windows checkout (CRLF under `* text=auto`) verifies; one with mixed
   line endings compares byte for byte and the failure says so (`projectionMatches`
@@ -839,9 +840,9 @@ files were written behind it.
 Tests: `internal/adopt/agent_surface_preflight_test.go`,
 `internal/adopt/plugin_projection_test.go`.
 
-`standards_audit` runs the tracked persona, skill and nested `AGENTS.md` caveman lint the CLI audit
-runs (`compiler.AuditAgentSources`), but it does not verify persona or skill projections yet;
-see [the persona and skill gate](text-register.md#the-persona-and-skill-gate).
+`standards_audit` runs the tracked and unignored persona and skill plus tracked nested `AGENTS.md`
+caveman lint the CLI audit runs (`compiler.AuditAgentSources`), but it does not verify persona or
+skill projections yet; see [the persona and skill gate](text-register.md#the-persona-and-skill-gate).
 
 ### Needs reports read operator settings at call time
 

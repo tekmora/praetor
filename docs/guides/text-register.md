@@ -476,9 +476,10 @@ the file, so a missing path fails as it does on every surface, and then exits no
 `surfaces.docs = docs has no Caveman verdict; input NOT checked` (see "Surfaces" below;
 `TestCavemanCheckSurfaceWithoutLint` in `cmd/standardsctl/caveman_test.go`).
 
-Mechanical: the block in AGENTS.md must match the manifest; AGENTS.md, every canonical
-persona under `.agents/agents/` and every canonical skill under `.agents/skills/` must pass
-the caveman lint (see "The context gate" below); a configured `max_tokens` bounds the
+Mechanical: the block in AGENTS.md must match the manifest; AGENTS.md, every tracked nested
+AGENTS.md, and every tracked or unignored canonical persona under `.agents/agents/` and
+canonical skill under `.agents/skills/` (or every one outside Git) must pass the caveman lint
+(see "The context gate" below); a configured `max_tokens` bounds the
 provider request of a repair run; `praetorctl caveman check --max-words`/`--max-tokens`
 makes a per-surface ceiling enforceable on any text a check can read as a file (see
 "Ceilings" below). Without `--kind`, `check` judges AGENTS.md and the compiled vendor
@@ -648,7 +649,8 @@ passes from the original to it. The clarity `floor` command (`praetorctl caveman
 exercise the `context` profile: `praetorctl compile-context --verify`
 (`cmd/standardsctl/compile_context.go`) and `praetorctl audit` (`cmd/standardsctl/audit.go`)
 gate `AGENTS.md` via `compiler.LintContext` (`internal/compiler/caveman_lint.go`), plus
-canonical personas and skills via `compiler.LintAgentText` (`internal/compiler/caveman_gate.go`,
+tracked or unignored canonical personas and skills (or every one outside Git) via
+`compiler.LintAgentText` (`internal/compiler/caveman_gate.go`,
 `internal/compiler/projection.go`). In addition, `audit` gates the `message`, `brief` and
 `return` profiles on declared non-Markdown sources via `auditCavemanConfiguredSources`
 (`cmd/standardsctl/audit.go`, `cavemanSourceInputs` in `cmd/standardsctl/caveman.go`), where
@@ -676,7 +678,8 @@ the text register block is left out: `compile-context` renders it, nobody edits 
 and its wording belongs to its renderer (`compiler.MaskRegisterBlock`).
 
 Compiling without `--verify`, and `praetorctl init`, write every target first and lint
-afterwards, AGENTS.md, every tracked nested AGENTS.md and every canonical persona and skill: a
+afterwards, AGENTS.md, every tracked nested AGENTS.md and every tracked or unignored canonical
+persona and skill (or every one outside Git): a
 prose edit still compiles, and
 the run then exits non-zero with `context written, but compile-context --verify will fail:`
 and the findings instead of printing success. `--verify` runs every check, register block, evidence ignore rule, vendor
@@ -785,13 +788,14 @@ Tests: `internal/compiler/caveman_nested_test.go` (enumerator bounds), the neste
 `SurfaceContext` covers more than AGENTS.md by its own doc comment: "AGENTS.md, the
 compiled vendor files, personas and skills" (`internal/config/register.go`). The CLI's
 `compile-context --verify` and `audit` (`cmd/standardsctl`) therefore also run the caveman
-lint, plus a 600-prose-word ceiling (`compiler.AgentTextCeiling`), over every tracked file
-under `.agents/agents/*.md` and every tracked `.agents/skills/*/SKILL.md` (`compiler.LintAgentText`,
-`internal/compiler/caveman_gate.go`). Like `compiler.ListNestedContextFiles`, inside a Git work tree
-`compiler.LintCanonicalPersonas` and `compiler.LintCanonicalSkillFiles` ask the index (`git ls-files
---cached` through `util.RunGitProbe`), so untracked and ignored leftovers are skipped and a tracked
-file deleted from the working tree without staging is not counted; outside a Git work tree they fall
-back to the directory walk. No opt-out, same as AGENTS.md itself: personas and
+lint, plus a 600-prose-word ceiling (`compiler.AgentTextCeiling`), over every tracked or unignored
+file under `.agents/agents/*.md` and `.agents/skills/*/SKILL.md` (`compiler.LintAgentText`,
+`internal/compiler/caveman_gate.go`). Inside a Git work tree `compiler.LintCanonicalPersonas` and
+`compiler.LintCanonicalSkillFiles` ask Git (`git --literal-pathspecs ls-files -z -t --stage --others
+--exclude-standard -- .agents` through `util.RunGitProbe`), so tracked and new untracked sources are
+linted, gitignored leftovers are skipped, symlinks and gitlinks under `.agents` fail closed, and a
+tracked file deleted from the working tree without staging is not counted; outside a Git work tree
+they fall back to the directory walk. No opt-out, same as AGENTS.md itself: personas and
 skills are agent-only text under `SurfaceContext`, not an emission surface a manifest can
 turn off. The gate shares one run with the nested AGENTS.md lint above, and a pass prints
 both counts:
@@ -811,9 +815,9 @@ such an entry is linted as an own skill, and a manifest entry whose commit diffe
 The MCP `standards_compile_context` tool runs the same code as the CLI: `verify_only` calls
 `compiler.VerifyCompiledContext` and a write calls `compiler.CompileContextProjections`
 (`internal/compiler/projection.go`, called from `compileContext` in
-`cmd/standards-mcp/server.go`). Its verify therefore lints every persona and skill with
-`LintAgentText` and checks every persona and plugin skill projection, and prints the same
-lines as `compile-context --verify`. `TestMCPVerifyLintsPersonasAndSkills` and
+`cmd/standards-mcp/server.go`). Its verify therefore lints every tracked or unignored persona
+and skill (or every persona and skill outside Git) with `LintAgentText` and checks every
+persona and plugin skill projection, and prints the same lines as `compile-context --verify`. `TestMCPVerifyLintsPersonasAndSkills` and
 `TestMCPVerifyFailsOnPersonaDrift` in `cmd/standards-mcp/server_projection_test.go` pin it.
 
 `praetorctl audit` and `standards_audit` run one function for this lint,
