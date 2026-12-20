@@ -1,0 +1,3 @@
+type: fixed
+title: Credit SLSA Build Level 3 to a repository reusable workflow only when provenance attestation runs in its own isolated job with no build or user run steps, consuming artefacts or digests from a build job of that reusable workflow; move same-job attestation into a separate job depending on the build job to keep Level 3
+breaking: true

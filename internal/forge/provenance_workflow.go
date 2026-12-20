@@ -32,12 +32,21 @@ const (
 	// attestAction writes SLSA build provenance unless sbom-path or a predicate input selects
 	// another statement (github.com/actions/attest).
 	attestAction = "actions/attest"
+	// attestSBOMAction writes an SBOM attestation (github.com/actions/attest-sbom) and runs no
+	// user-defined build step.
+	attestSBOMAction = "actions/attest-sbom"
+	// checkoutAction checks out repository files without executing user build recipes.
+	checkoutAction = "actions/checkout"
 	// slsaProvenancePredicate prefixes every SLSA provenance predicate type URI.
 	slsaProvenancePredicate = "https://slsa.dev/provenance/"
 	// downloadArtifactAction brings into a job an artefact another job of the workflow run
 	// uploaded. A called reusable workflow runs in its caller's run, so the artefact may be the
-	// caller's build.
+	// caller's build unless a needed build job of the reusable workflow uploaded it.
 	downloadArtifactAction = "actions/download-artifact"
+	// uploadArtifactAction publishes an artefact from a job into the workflow run.
+	uploadArtifactAction = "actions/upload-artifact"
+	// defaultArtifactName is the name actions/upload-artifact assigns when with.name is omitted.
+	defaultArtifactName = "artifact"
 	// dockerBuildPushAction builds a container image with Buildx.
 	dockerBuildPushAction = "docker/build-push-action"
 	// cacheAction and cacheRestoreAction restore files an earlier run saved, which may be the
@@ -61,9 +70,22 @@ const (
 	// maxUncreditedCalls bounds the uncredited calls one workflow records: one per job, plus
 	// one per job of each reusable workflow a job calls (HISS-02).
 	maxUncreditedCalls = maxJobsPerFile * maxJobsPerFile
+	// maxWorkflowIDBytes bounds a workflow job or output identifier (HISS-02).
+	maxWorkflowIDBytes = 128
 	// provenanceTimeout bounds one measurement (HISS-02).
 	provenanceTimeout = 30 * time.Second
 )
+
+// isolatedAttestActions are the uses: actions an isolated Level 3 attestation job may run:
+// checkout, download-artifact, and GitHub's attestation actions. Any other action, and any
+// run: step, executes user-chosen steps in the job holding id-token: write.
+var isolatedAttestActions = map[string]bool{
+	checkoutAction:              true,
+	downloadArtifactAction:      true,
+	attestBuildProvenanceAction: true,
+	attestAction:                true,
+	attestSBOMAction:            true,
+}
 
 // slsaGeneratorTag is the only ref form under which slsa-verifier accepts the SLSA generator's
 // provenance: the reusable workflow must be called by a vX.Y.Z tag, not a branch or a digest.
@@ -78,9 +100,9 @@ var cosignProvenanceTypes = map[string]bool{"slsaprovenance": true, "slsaprovena
 
 // buildCommands are the run: commands read as a build step: a compiler, an image build, a
 // GoReleaser release or build, or a package script named build. Each is the program by its base
-// name and then its arguments as written. make running a target counts too (runsMakeTarget). A
-// reusable workflow's attestation counts as Level 3 only when one of them ran before it in the
-// same job (MeasureProvenance).
+// name and then its arguments as written. make running a target counts too (runsMakeTarget).
+// Such a step marks a reusable workflow's build job, and drops an attesting job to Level 2 when
+// it runs in the job that signs provenance (MeasureProvenance).
 var buildCommands = [...][]string{
 	{"go", "build"}, {"cargo", "build"}, {"goreleaser", "release"}, {"goreleaser", "build"},
 	{"docker", "build"}, {"docker", "buildx", "build"},
@@ -129,13 +151,18 @@ type ProvenanceMeasurement struct {
 //     provenance type, or a cosign attestation of the statement this tool's provenance command
 //     wrote earlier in the job: provenance signed on the hosted runner that ran the build.
 //   - Level 3: a job that calls the SLSA GitHub generator's reusable workflow by a vX.Y.Z tag,
-//     or a reusable workflow of this repository whose job builds the artefacts and then runs
-//     GitHub's attestation action. GitHub documents Build Level 3 for that shape only when the
-//     reusable workflow that builds the software also attests it: a build step (buildCommands,
-//     docker/build-push-action, a GoReleaser action release or build) must come before the
-//     attestation in its job, and no artefact downloaded from another job of the run may, since
-//     that artefact may be the caller's build. Such an attestation is Level 2 and is named in
-//     Uncredited with the reason.
+//     or a reusable workflow of this repository whose isolated attestation job signs provenance
+//     for artefacts or digests produced by a separate build job of that same reusable workflow.
+//     SLSA v1.0 and v1.1 Build L3 (Provenance is Unforgeable; Isolated) require that secret
+//     material used for authenticating provenance "MUST NOT be accessible to the environment
+//     running the user-defined build steps", and GitHub grants id-token: write per job so every
+//     step of an attesting job reaches the signing identity. The attestation job must therefore
+//     hold no build step (buildCommands, make with a target, docker/build-push-action, a
+//     GoReleaser release or build) and no other user run: step or action beyond checkout,
+//     download-artifact and GitHub's attestation actions, and its attested artefacts must come
+//     from a needed build job of the same reusable workflow through download-artifact or digest
+//     outputs; same-job build plus attestation and caller-run or cache-restored artefacts stay
+//     Level 2 and are named in Uncredited with the reason.
 //
 // A workflow whose only trigger is workflow_call is measured through the jobs that call it. A
 // reusable workflow in another repository cannot be read here and is listed in Uncredited. An
@@ -150,7 +177,7 @@ func MeasureProvenance(ctx context.Context, repoPath string) (ProvenanceMeasurem
 	if err != nil {
 		return ProvenanceMeasurement{}, err
 	}
-	reader := provenanceReader{ctx: ctx, repoPath: repoPath, called: make(map[string]workflowEvidence, len(workflows))}
+	reader := provenanceReader{ctx: ctx, repoPath: repoPath, called: make(map[string]reusableProvenance, len(workflows))}
 	if err := reader.measureReusableWorkflows(workflows); err != nil {
 		return ProvenanceMeasurement{}, err
 	}
@@ -159,7 +186,7 @@ func MeasureProvenance(ctx context.Context, repoPath string) (ProvenanceMeasurem
 		if slices.Equal(triggerNames(&workflows[i].spec.On), []string{workflowCallEvent}) {
 			continue
 		}
-		evidence, err := reader.joinJobs(&workflows[i].spec, reader.job)
+		evidence, err := reader.measureCallerWorkflow(&workflows[i].spec)
 		if err != nil {
 			return ProvenanceMeasurement{}, fmt.Errorf("workflow %s: %w", workflows[i].name, err)
 		}
@@ -225,37 +252,68 @@ func (e *workflowEvidence) join(other workflowEvidence) {
 	e.uncredited = append(e.uncredited, other.uncredited...)
 }
 
+// reusableProvenance holds the pre-read jobs of one reusable workflow of this repository, so
+// each calling job judges its artefact isolation without re-reading the workflow's steps.
+type reusableProvenance struct {
+	uses string
+	spec workflowSpec
+	jobs map[string]jobProvenance
+}
+
 // provenanceReader measures the jobs of the workflows one repository holds. called holds the
-// evidence of each of its reusable workflows (workflow_call), by file name.
+// parsed job provenance of each of its reusable workflows (workflow_call), by file name.
 type provenanceReader struct {
 	ctx      context.Context
 	repoPath string
-	called   map[string]workflowEvidence
+	called   map[string]reusableProvenance
 }
 
-// measureReusableWorkflows records the evidence of every reusable workflow (on: workflow_call)
-// before any caller is read, so a calling job reads that evidence instead of walking into the
-// workflow: the walk never re-enters itself (HISS-01).
+// measureReusableWorkflows parses the steps of every reusable workflow (on: workflow_call)
+// before any caller is read, so a calling job evaluates pre-parsed data without re-entering the
+// workflow reader (HISS-01).
 func (r provenanceReader) measureReusableWorkflows(workflows []namedWorkflow) error {
 	for i := 0; i < len(workflows) && i < maxWorkflowFiles; i++ {
 		if _, reusable := eventTrigger(&workflows[i].spec.On, workflowCallEvent); !reusable {
 			continue
 		}
-		uses := localWorkflowPrefix + workflows[i].name
-		evidence, err := r.joinJobs(&workflows[i].spec, func(job *workflowJob) (workflowEvidence, error) {
-			return r.calledJob(uses, job)
-		})
+		jobs, err := r.parseJobs(&workflows[i].spec)
 		if err != nil {
 			return fmt.Errorf("workflow %s: %w", workflows[i].name, err)
 		}
-		r.called[workflows[i].name] = evidence
+		r.called[workflows[i].name] = reusableProvenance{
+			uses: localWorkflowPrefix + workflows[i].name,
+			spec: workflows[i].spec,
+			jobs: jobs,
+		}
 	}
 	return nil
 }
 
-// joinJobs joins what measure finds in each job of spec, in job ID order. A job whose if: is the
-// literal false never runs and shows nothing (ghworkflow.NeverRuns).
-func (r provenanceReader) joinJobs(spec *workflowSpec, measure func(*workflowJob) (workflowEvidence, error)) (workflowEvidence, error) {
+// parseJobs reads the steps of every runnable step-based job in spec, keyed by job ID.
+func (r provenanceReader) parseJobs(spec *workflowSpec) (map[string]jobProvenance, error) {
+	ids := ghworkflow.SortedJobIDs(spec.Jobs)
+	jobs := make(map[string]jobProvenance, len(ids))
+	for i := 0; i < len(ids) && i < maxJobsPerFile; i++ {
+		job := spec.Jobs[ids[i]]
+		if ghworkflow.NeverRuns(job.If) || strings.TrimSpace(job.Uses) != "" {
+			continue
+		}
+		parsed, err := r.steps(job.Steps)
+		if err != nil {
+			return nil, fmt.Errorf("job %s: %w", ids[i], err)
+		}
+		jobs[ids[i]] = parsed
+	}
+	return jobs, nil
+}
+
+// measureCallerWorkflow joins what every runnable job of a non-workflow_call-only workflow shows,
+// passing each local reusable-workflow call the artefact names earlier or parallel caller jobs upload.
+func (r provenanceReader) measureCallerWorkflow(spec *workflowSpec) (workflowEvidence, error) {
+	jobs, err := r.parseJobs(spec)
+	if err != nil {
+		return workflowEvidence{}, err
+	}
 	ids := ghworkflow.SortedJobIDs(spec.Jobs)
 	var evidence workflowEvidence
 	for i := 0; i < len(ids) && i < maxJobsPerFile; i++ {
@@ -263,7 +321,7 @@ func (r provenanceReader) joinJobs(spec *workflowSpec, measure func(*workflowJob
 		if ghworkflow.NeverRuns(job.If) {
 			continue
 		}
-		found, err := measure(&job)
+		found, err := r.callerJob(spec, jobs, ids[i], &job)
 		if err != nil {
 			return workflowEvidence{}, fmt.Errorf("job %s: %w", ids[i], err)
 		}
@@ -272,13 +330,13 @@ func (r provenanceReader) joinJobs(spec *workflowSpec, measure func(*workflowJob
 	return evidence, nil
 }
 
-// job measures one job of a workflow a trigger starts: its steps, or the reusable workflow it
-// calls.
-func (r provenanceReader) job(job *workflowJob) (workflowEvidence, error) {
+// callerJob measures one job of a workflow a trigger starts: its own steps, or the reusable
+// workflow it calls.
+func (r provenanceReader) callerJob(spec *workflowSpec, jobs map[string]jobProvenance, jobID string, job *workflowJob) (workflowEvidence, error) {
 	uses := strings.TrimSpace(job.Uses)
 	if uses == "" {
-		steps, err := r.steps(job.Steps)
-		return steps.evidence(), err
+		prov := jobs[jobID]
+		return prov.evidence(), nil
 	}
 	name, local := strings.CutPrefix(uses, localWorkflowPrefix)
 	if !local {
@@ -288,38 +346,64 @@ func (r provenanceReader) job(job *workflowJob) (workflowEvidence, error) {
 	if !ok {
 		return workflowEvidence{}, fmt.Errorf("calls %s, which is no reusable workflow (on: workflow_call) in %s", uses, ghworkflow.Dir)
 	}
-	return called, nil
+	return evaluateReusableWorkflow(called, callerArtifactsBefore(spec, jobs, jobID)), nil
 }
 
-// calledJob measures one job of workflow, a reusable workflow of this repository. GitHub's
-// attestation action signs there with the reusable workflow's identity, isolated from the
-// caller, and GitHub documents Build Level 3 when that reusable workflow also builds what it
-// attests ("The reusable workflow you use to build your software must also generate artifact
-// attestations"). The job is Level 3 only when a build step ran before the attestation and no
-// artefact came in from another job of the run; otherwise the attestation stays Level 2 and is
-// named with the reason. A reusable workflow it calls in turn is credited only when it is the
-// SLSA generator; another one is not followed.
-func (r provenanceReader) calledJob(workflow string, job *workflowJob) (workflowEvidence, error) {
+// callerArtifactsBefore lists the artefact names uploaded by runnable caller jobs that do not
+// depend on callID, which therefore exist in or race with the shared workflow run during callID.
+func callerArtifactsBefore(spec *workflowSpec, jobs map[string]jobProvenance, callID string) []string {
+	ids := ghworkflow.SortedJobIDs(spec.Jobs)
+	var uploaded []string
+	for i := 0; i < len(ids) && i < maxJobsPerFile; i++ {
+		id := ids[i]
+		prov, ok := jobs[id]
+		if !ok || id == callID || slices.Contains(upstreamJobIDs(spec, id), callID) {
+			continue
+		}
+		for k := 0; k < len(prov.uploads) && k < maxStepsPerJob; k++ {
+			uploaded = append(uploaded, prov.uploads[k].name)
+		}
+	}
+	return uploaded
+}
+
+// evaluateReusableWorkflow folds the evidence of every runnable job of called under a caller
+// that may upload callerUploads into the shared workflow run.
+func evaluateReusableWorkflow(called reusableProvenance, callerUploads []string) workflowEvidence {
+	ids := ghworkflow.SortedJobIDs(called.spec.Jobs)
+	var evidence workflowEvidence
+	for i := 0; i < len(ids) && i < maxJobsPerFile; i++ {
+		job := called.spec.Jobs[ids[i]]
+		if ghworkflow.NeverRuns(job.If) {
+			continue
+		}
+		evidence.join(calledJobEvidence(called, ids[i], &job, callerUploads))
+	}
+	return evidence
+}
+
+// calledJobEvidence measures one job of called: a nested reusable-workflow call, or a step job
+// whose GitHub provenance attestation reaches Level 3 only when isolated from build and user
+// steps and fed by a needed build job of called.
+func calledJobEvidence(called reusableProvenance, jobID string, job *workflowJob, callerUploads []string) workflowEvidence {
 	uses := strings.TrimSpace(job.Uses)
 	if strings.HasPrefix(uses, localWorkflowPrefix) {
-		return workflowEvidence{uncredited: []string{uses + ": a reusable workflow called from a reusable workflow is not followed"}}, nil
+		return workflowEvidence{uncredited: []string{uses + ": a reusable workflow called from a reusable workflow is not followed"}}
 	}
 	if uses != "" {
-		return remoteReusableWorkflow(uses), nil
+		return remoteReusableWorkflow(uses)
 	}
-	steps, err := r.steps(job.Steps)
-	if err != nil {
-		return workflowEvidence{}, err
-	}
+	steps := called.jobs[jobID]
 	evidence := steps.evidence()
-	switch {
-	case steps.buildAttested:
-		evidence.level = SLSABuildL3
-	case steps.attestGap != "":
-		evidence.uncredited = append(evidence.uncredited, workflow+": its attestation is Level 2, because "+steps.attestGap+
-			"; Level 3 needs the reusable workflow to build what it attests")
+	if !steps.githubAttested {
+		return evidence
 	}
-	return evidence, nil
+	if gap := attestationIsolationGap(called, jobID, job, &steps, callerUploads); gap != "" {
+		evidence.uncredited = append(evidence.uncredited, called.uses+": its attestation is Level 2, because "+gap+level3ReusableRemedy)
+		return evidence
+	}
+	evidence.level = SLSABuildL3
+	return evidence
 }
 
 // remoteReusableWorkflow credits a call to a reusable workflow in another repository: Level 3
@@ -353,27 +437,58 @@ func (r provenanceReader) steps(steps []workflowStep) (jobProvenance, error) {
 	return job, nil
 }
 
-// unbuiltAttestation and importedAttestation say why an attestation does not cover a build of
-// its own job.
+// Reasons an attestation in a reusable workflow of this repository drops from Level 3 to Level 2.
 const (
-	unbuiltAttestation = "no build step (go build, cargo build, docker build, GoReleaser, make, or an npm, pnpm or " +
-		"yarn build) runs before it in its job"
-	importedAttestation = "an artefact downloaded from another job of the run, which may be the caller's build, " +
-		"or restored from a cache over the attested files, comes before it in its job"
+	sameJobBuildAttestation = "build steps run in the attesting job, where id-token: write is granted per job so " +
+		"the provenance signing identity is reachable from user-defined build steps (SLSA v1.0/v1.1 Build L3, " +
+		"Provenance is Unforgeable: secret material used for authenticating provenance MUST NOT be accessible to " +
+		"the environment running the user-defined build steps)"
+	extraStepAttestation = "a user run: step or action beyond checkout, download-artifact and attestation runs in " +
+		"the attesting job, where id-token: write is granted per job so the provenance signing identity is " +
+		"reachable from user-defined steps (SLSA v1.0/v1.1 Build L3, Provenance is Unforgeable)"
+	unbuiltAttestation = "no build job of the reusable workflow (go build, cargo build, docker build, GoReleaser, " +
+		"make with a target, or an npm, pnpm or yarn build) supplies the attested artefacts through needs and " +
+		"download-artifact or digest outputs"
+	importedAttestation = "an artefact or digest from outside a build job of the reusable workflow, such as an " +
+		"artefact from the caller's workflow run or files restored from a cache over the attested subjects, " +
+		"reaches the attestation"
+	level3ReusableRemedy = "; Level 3 needs a separate attestation job in the reusable workflow with no build or " +
+		"user run: steps, attesting artefacts from a build job of that reusable workflow"
 )
+
+// artifactUpload snapshots a build job's state at one actions/upload-artifact step.
+type artifactUpload struct {
+	name            string
+	built, imported bool
+	cached          []string
+}
+
+// artifactDownload records one actions/download-artifact step in a job.
+type artifactDownload struct {
+	name, pattern, path string
+	externalRun         bool
+}
+
+// attestationCall records one GitHub provenance attestation step and the downloads before it.
+type attestationCall struct {
+	subjects  []string
+	digests   []string
+	downloads []artifactDownload
+}
 
 // jobProvenance accumulates what the steps of one job do, in file order.
 type jobProvenance struct {
 	githubAttested bool
-	// buildAttested: GitHub's attestation action ran after a build step of this job and before
-	// any artefact came in from another job; attestGap says why an attestation did not.
-	buildAttested bool
-	attestGap     string
 	// built: a build step ran; imported: an artefact another job uploaded was downloaded.
 	built, imported bool
+	// hasExtraStep: a run: step or an action outside isolatedAttestActions ran in this job.
+	hasExtraStep bool
 	// cached holds the paths an actions/cache restore brought in, which import the attested
 	// files when they overlap (cacheImports).
-	cached []string
+	cached       []string
+	uploads      []artifactUpload
+	downloads    []artifactDownload
+	attestations []attestationCall
 	// signedProvenance: a cosign attestation of an SLSA provenance type, or of a statement this
 	// tool's provenance command wrote earlier in the job.
 	signedProvenance bool
@@ -383,7 +498,7 @@ type jobProvenance struct {
 	cosign    bool
 }
 
-// evidence returns the level and signing the job's steps reach.
+// evidence returns the level and signing the job's steps reach on their own.
 func (j *jobProvenance) evidence() workflowEvidence {
 	evidence := workflowEvidence{githubAttested: j.githubAttested, cosign: j.cosign}
 	switch {
@@ -401,6 +516,9 @@ func (j *jobProvenance) read(ctx context.Context, repoPath string, step *workflo
 	if action := actionPath(step.Uses); action != "" {
 		return j.readAction(ctx, repoPath, step, action)
 	}
+	if strings.TrimSpace(step.Run) != "" {
+		j.hasExtraStep = true
+	}
 	fields, err := scriptFields(step.Run)
 	if err != nil {
 		return err
@@ -415,14 +533,19 @@ func (j *jobProvenance) read(ctx context.Context, repoPath string, step *workflo
 	return nil
 }
 
-// readAction records one uses: step: GitHub's attestation actions, an artefact download, a cache
-// restore, an image build, or a GoReleaser release. Any other action is no evidence.
+// readAction records one uses: step: GitHub's attestation actions, an artefact upload or
+// download, a cache restore, an image build, or a GoReleaser release.
 func (j *jobProvenance) readAction(ctx context.Context, repoPath string, step *workflowStep, action string) error {
+	if !isolatedAttestActions[action] {
+		j.hasExtraStep = true
+	}
 	switch {
 	case action == attestBuildProvenanceAction, action == attestAction && attestsProvenance(*step):
-		j.attest(stepInputList(*step, "subject-path"))
+		j.attest(*step)
 	case action == downloadArtifactAction:
-		j.imported = true
+		j.recordDownload(*step)
+	case action == uploadArtifactAction:
+		j.recordUpload(*step)
 	case action == cacheAction, action == cacheRestoreAction:
 		j.cached = append(j.cached, stepInputList(*step, "path")...)
 	case action == dockerBuildPushAction:
@@ -433,20 +556,359 @@ func (j *jobProvenance) readAction(ctx context.Context, repoPath string, step *w
 	return nil
 }
 
-// attest records GitHub's attestation action writing provenance over subjects (its
-// subject-path), and whether it covers a build of this job: a build step came first and no
-// artefact came in from another job or a cache.
-func (j *jobProvenance) attest(subjects []string) {
+// attest records one GitHub provenance attestation step and the downloads that preceded it.
+func (j *jobProvenance) attest(step workflowStep) {
 	j.githubAttested = true
-	imported := j.imported || cacheImports(j.cached, subjects)
-	switch {
-	case j.built && !imported:
-		j.buildAttested = true
-	case imported:
-		j.attestGap = importedAttestation
-	default:
-		j.attestGap = unbuiltAttestation
+	if len(j.attestations) >= maxStepsPerJob {
+		return
 	}
+	subjects := slices.Concat(stepInputList(step, "subject-path"), stepInputList(step, "subject-checksums"))
+	j.attestations = append(j.attestations, attestationCall{
+		subjects:  subjects,
+		digests:   stepInputList(step, "subject-digest"),
+		downloads: slices.Clone(j.downloads),
+	})
+}
+
+// recordDownload records one actions/download-artifact step.
+func (j *jobProvenance) recordDownload(step workflowStep) {
+	j.imported = true
+	if len(j.downloads) >= maxStepsPerJob {
+		return
+	}
+	j.downloads = append(j.downloads, artifactDownload{
+		name:        strings.TrimSpace(stepInput(step, "name")),
+		pattern:     strings.TrimSpace(stepInput(step, "pattern")),
+		path:        strings.TrimSpace(stepInput(step, "path")),
+		externalRun: strings.TrimSpace(stepInput(step, "run-id")) != "" || strings.TrimSpace(stepInput(step, "repository")) != "",
+	})
+}
+
+// recordUpload snapshots the job's build, import and cache state at an actions/upload-artifact step.
+func (j *jobProvenance) recordUpload(step workflowStep) {
+	if len(j.uploads) >= maxStepsPerJob {
+		return
+	}
+	name := cmp.Or(strings.TrimSpace(stepInput(step, "name")), defaultArtifactName)
+	j.uploads = append(j.uploads, artifactUpload{
+		name:     name,
+		built:    j.built,
+		imported: j.imported,
+		cached:   slices.Clone(j.cached),
+	})
+}
+
+// upstreamJobIDs returns every runnable job ID in spec reachable through needs: from startID, in
+// discovery order, bounded by maxJobsPerFile without recursion (HISS-01, HISS-02).
+func upstreamJobIDs(spec *workflowSpec, startID string) []string {
+	start, ok := spec.Jobs[startID]
+	if !ok {
+		return nil
+	}
+	seen := make(map[string]bool, len(spec.Jobs))
+	queue := activeNeedIDs(spec, start.NeedIDs(), seen)
+	for i := 0; i < len(queue) && i < maxJobsPerFile; i++ {
+		job := spec.Jobs[queue[i]]
+		queue = append(queue, activeNeedIDs(spec, job.NeedIDs(), seen)...)
+	}
+	return queue
+}
+
+// activeNeedIDs filters ids to runnable jobs of spec not yet in seen, marking each seen.
+func activeNeedIDs(spec *workflowSpec, ids []string, seen map[string]bool) []string {
+	var added []string
+	for i := 0; i < len(ids) && i < maxJobsPerFile; i++ {
+		id := ids[i]
+		job, exists := spec.Jobs[id]
+		if !exists || ghworkflow.NeverRuns(job.If) || seen[id] {
+			continue
+		}
+		seen[id] = true
+		added = append(added, id)
+	}
+	return added
+}
+
+// attestationContext carries the sibling job facts an isolated attestation job is judged against.
+type attestationContext struct {
+	jobs          map[string]jobProvenance
+	directNeeds   []string
+	upstreamNeeds []string
+	callerUploads []string
+}
+
+// attestationIsolationGap returns the reason an attesting job of called stays at Level 2, or ""
+// when the job holds only isolated attestation steps and attests artefacts or digests from a
+// needed build job of called.
+func attestationIsolationGap(called reusableProvenance, jobID string, job *workflowJob, steps *jobProvenance, callerUploads []string) string {
+	switch {
+	case steps.built:
+		return sameJobBuildAttestation
+	case steps.hasExtraStep:
+		return extraStepAttestation
+	}
+	ctx := attestationContext{
+		jobs:          called.jobs,
+		directNeeds:   activeNeedIDs(&called.spec, job.NeedIDs(), make(map[string]bool, len(called.jobs))),
+		upstreamNeeds: upstreamJobIDs(&called.spec, jobID),
+		callerUploads: callerUploads,
+	}
+	for i := 0; i < len(steps.attestations) && i < maxStepsPerJob; i++ {
+		if gap := ctx.callGap(steps.attestations[i]); gap != "" {
+			return gap
+		}
+	}
+	return ""
+}
+
+// callGap checks one GitHub provenance attestation step: every download before it must come
+// from a needed build job of the reusable workflow, and its subjects must come from those
+// downloads or from a needed build job's digest output.
+func (c attestationContext) callGap(att attestationCall) string {
+	paths, gap := c.downloadsGap(att.downloads, att.subjects)
+	if gap != "" {
+		return gap
+	}
+	if len(att.digests) > 0 {
+		return c.digestsGap(att.digests)
+	}
+	if len(paths) == 0 || !downloadsCoverSubjects(paths, att.subjects) {
+		return unbuiltAttestation
+	}
+	return ""
+}
+
+// downloadsGap validates every actions/download-artifact step that ran before an attestation and
+// collects the extraction paths of those downloads.
+func (c attestationContext) downloadsGap(downloads []artifactDownload, subjects []string) ([]string, string) {
+	paths := make([]string, 0, len(downloads))
+	for i := 0; i < len(downloads) && i < maxStepsPerJob; i++ {
+		if gap := c.singleDownloadGap(downloads[i], subjects); gap != "" {
+			return nil, gap
+		}
+		paths = append(paths, downloads[i].path)
+	}
+	return paths, ""
+}
+
+// singleDownloadGap checks one actions/download-artifact step against the uploads of needed
+// sibling jobs and any colliding caller uploads.
+func (c attestationContext) singleDownloadGap(dl artifactDownload, subjects []string) string {
+	if dl.externalRun || (dl.name == "" && dl.pattern == "") {
+		return importedAttestation
+	}
+	uploads, ok := c.matchingUploads(dl)
+	if !ok || len(uploads) == 0 {
+		return importedAttestation
+	}
+	return judgeMatchedUploads(uploads, subjects, c.callerUploads)
+}
+
+// matchingUploads resolves the upstream sibling uploads a download-artifact step can select.
+func (c attestationContext) matchingUploads(dl artifactDownload) ([]artifactUpload, bool) {
+	if dl.name != "" && dl.pattern != "" {
+		return nil, false
+	}
+	if dl.name != "" {
+		return c.uploadsByName(dl.name)
+	}
+	prefix := artifactPatternPrefix(dl.pattern)
+	if prefix == "" || callerUploadsPrefix(c.callerUploads, prefix) {
+		return nil, false
+	}
+	return c.uploadsByPrefix(prefix), true
+}
+
+// uploadsByName finds upstream uploads matching a literal name or ${{ needs.<job>.outputs.<id> }}.
+func (c attestationContext) uploadsByName(name string) ([]artifactUpload, bool) {
+	if needID, isOutput := needsOutputJob(name, false); isOutput {
+		if !slices.Contains(c.directNeeds, needID) {
+			return nil, false
+		}
+		return c.jobs[needID].uploads, true
+	}
+	return c.collectUpstreamUploads(func(uploadName string) bool { return uploadName == name }), true
+}
+
+// uploadsByPrefix finds upstream uploads whose artifact name starts with prefix.
+func (c attestationContext) uploadsByPrefix(prefix string) []artifactUpload {
+	return c.collectUpstreamUploads(func(uploadName string) bool { return strings.HasPrefix(uploadName, prefix) })
+}
+
+// collectUpstreamUploads returns every upload of c.upstreamNeeds whose name satisfies match.
+func (c attestationContext) collectUpstreamUploads(match func(string) bool) []artifactUpload {
+	var matched []artifactUpload
+	for i := 0; i < len(c.upstreamNeeds) && i < maxJobsPerFile; i++ {
+		uploads := c.jobs[c.upstreamNeeds[i]].uploads
+		for k := 0; k < len(uploads) && k < maxStepsPerJob; k++ {
+			if match(uploads[k].name) {
+				matched = append(matched, uploads[k])
+			}
+		}
+	}
+	return matched
+}
+
+// judgeMatchedUploads verifies that matched upstream artifact uploads were built without external
+// imports, cache overlap or caller name collisions.
+func judgeMatchedUploads(uploads []artifactUpload, subjects, callerUploads []string) string {
+	built := false
+	for i := 0; i < len(uploads) && i < maxStepsPerJob; i++ {
+		up := uploads[i]
+		if slices.Contains(callerUploads, up.name) || up.imported || cacheImports(up.cached, subjects) {
+			return importedAttestation
+		}
+		built = built || up.built
+	}
+	if !built {
+		return unbuiltAttestation
+	}
+	return ""
+}
+
+// downloadsCoverSubjects reports whether every non-negated attested subject path or checksums
+// file falls inside at least one downloaded directory.
+func downloadsCoverSubjects(downloadPaths, subjects []string) bool {
+	positive := 0
+	for i := 0; i < len(subjects) && i < maxRunScriptFields; i++ {
+		if strings.HasPrefix(strings.TrimSpace(subjects[i]), "!") {
+			continue
+		}
+		positive++
+		if !anyPathOverlaps(downloadPaths, literalPrefix(subjects[i])) {
+			return false
+		}
+	}
+	return positive > 0 || len(subjects) == 0
+}
+
+// anyPathOverlaps reports whether any directory in dirs overlaps target under pathsOverlap.
+func anyPathOverlaps(dirs []string, target string) bool {
+	for i := 0; i < len(dirs) && i < maxStepsPerJob; i++ {
+		if pathsOverlap(literalPrefix(dirs[i]), target) {
+			return true
+		}
+	}
+	return false
+}
+
+// digestsGap checks every subject-digest value of an attestation step.
+func (c attestationContext) digestsGap(digests []string) string {
+	for i := 0; i < len(digests) && i < maxRunScriptFields; i++ {
+		if gap := c.singleDigestGap(digests[i]); gap != "" {
+			return gap
+		}
+	}
+	return ""
+}
+
+// singleDigestGap checks that one subject-digest value reads an output of a direct needs job that
+// built without external or cached imports.
+func (c attestationContext) singleDigestGap(digest string) string {
+	needID, ok := needsOutputJob(digest, true)
+	if !ok {
+		if strings.Contains(digest, "inputs.") {
+			return importedAttestation
+		}
+		return unbuiltAttestation
+	}
+	if !slices.Contains(c.directNeeds, needID) {
+		return unbuiltAttestation
+	}
+	up, exists := c.jobs[needID]
+	if !exists || up.imported || cacheImports(up.cached, nil) {
+		return importedAttestation
+	}
+	if !up.built {
+		return unbuiltAttestation
+	}
+	return ""
+}
+
+// needsOutputJob parses an expression of the form ${{ needs.<job>.outputs.<name> }} (with an
+// optional sha256: prefix when allowSHA256Prefix is set) and returns <job>.
+func needsOutputJob(raw string, allowSHA256Prefix bool) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if allowSHA256Prefix {
+		trimmed = stripSHA256Prefix(trimmed)
+	}
+	body, ok := singleExpressionBody(trimmed)
+	if !ok {
+		return "", false
+	}
+	rest, hasNeeds := strings.CutPrefix(body, "needs.")
+	if !hasNeeds {
+		return "", false
+	}
+	jobID, outputID, hasOutputs := strings.Cut(rest, ".outputs.")
+	return jobID, hasOutputs && validWorkflowID(jobID) && validWorkflowID(outputID)
+}
+
+// stripSHA256Prefix removes a leading sha256: scheme prefix, case-insensitively.
+func stripSHA256Prefix(raw string) string {
+	const prefix = "sha256:"
+	if len(raw) >= len(prefix) && strings.EqualFold(raw[:len(prefix)], prefix) {
+		return raw[len(prefix):]
+	}
+	return raw
+}
+
+// singleExpressionBody returns the trimmed body of a value that is one ${{ ... }} expression and
+// nothing else.
+func singleExpressionBody(raw string) (string, bool) {
+	inner, wrapped := strings.CutPrefix(strings.TrimSpace(raw), "${{")
+	if !wrapped {
+		return "", false
+	}
+	body, closed := strings.CutSuffix(inner, "}}")
+	if !closed || strings.Contains(body, "}}") || strings.Contains(body, "${{") {
+		return "", false
+	}
+	return strings.TrimSpace(body), true
+}
+
+// validWorkflowID reports whether id is a GitHub Actions job or output identifier
+// ([A-Za-z_][A-Za-z0-9_-]*).
+func validWorkflowID(id string) bool {
+	if id == "" || len(id) > maxWorkflowIDBytes || !isWorkflowIDStart(id[0]) {
+		return false
+	}
+	for i := 1; i < len(id) && i < maxWorkflowIDBytes; i++ {
+		if !isWorkflowIDByte(id[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// isWorkflowIDStart reports whether b may start a GitHub Actions job or output identifier.
+func isWorkflowIDStart(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+// isWorkflowIDByte reports whether b may appear after the first byte of a workflow identifier.
+func isWorkflowIDByte(b byte) bool {
+	return isWorkflowIDStart(b) || (b >= '0' && b <= '9') || b == '-'
+}
+
+// artifactPatternPrefix returns the literal prefix of a download-artifact pattern before its
+// first glob character, or "" when the pattern starts with a wildcard.
+func artifactPatternPrefix(pattern string) string {
+	pattern = strings.TrimSpace(pattern)
+	if at := strings.IndexAny(pattern, "*?[{"); at >= 0 {
+		return pattern[:at]
+	}
+	return pattern
+}
+
+// callerUploadsPrefix reports whether any artifact name in callerUploads starts with prefix.
+func callerUploadsPrefix(callerUploads []string, prefix string) bool {
+	for i := 0; i < len(callerUploads) && i < maxUncreditedCalls; i++ {
+		if strings.HasPrefix(callerUploads[i], prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // stepInputList splits a with: input that lists paths, one per line or comma-separated.

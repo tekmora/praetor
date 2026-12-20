@@ -223,24 +223,45 @@ The measured level is the highest one any job reaches, following the
 | :--- | :--- |
 | 1 | `praetorctl provenance` writes a statement and nothing signs it |
 | 2 | `actions/attest-build-provenance`, or `actions/attest` without `sbom-path` and without a non-SLSA predicate, in the job; `cosign attest` or `attest-blob` with an SLSA provenance `--type`; or `cosign attest-blob --statement` over the file `praetorctl provenance -out` (or a `>` redirect) wrote earlier in the job |
-| 3 | The job calls a reusable workflow of `slsa-framework/slsa-github-generator` whose name ends in `_slsa3.yml`, by a `vX.Y.Z` tag; or it calls a reusable workflow of this repository (`./.github/workflows/<file>`, `on: workflow_call`) whose own job builds the artefacts and then runs GitHub's attestation action. GitHub documents [Build Level 3](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/increase-security-rating) only when the reusable workflow that builds the software also generates the attestation |
+| 3 | The job calls a reusable workflow of `slsa-framework/slsa-github-generator` whose name ends in `_slsa3.yml`, by a `vX.Y.Z` tag; or it calls a reusable workflow of this repository (`./.github/workflows/<file>`, `on: workflow_call`) that builds the artefacts in one job and runs GitHub's attestation action in a separate isolated job (`needs`) with no build or user `run:` steps |
 
-For a reusable workflow of this repository, a build step must come before the attestation in the
-same job: `go build`, `cargo build`, `docker build` or `docker buildx build`, `goreleaser release`
-or `build` (as a command or through `goreleaser/goreleaser-action`), `docker/build-push-action`,
-`make` running a target, or an `npm run build`, `pnpm build` or `yarn build`. A bare `make`, and
-`make` with `--version`, `-n` or another option that only prints or checks, builds nothing the
-audit can rely on (`TestMeasureProvenanceNeedsAMakeTarget`). An `actions/download-artifact` or
-`gh run download` before the attestation makes it Level 2: a called workflow runs in its caller's
-workflow run, with the caller's
-[`github` context](https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations),
-so the downloaded artefact may be the caller's build. So does an `actions/cache` or
-`actions/cache/restore` step whose `path` overlaps the attestation's `subject-path`, or any cache
-restore before an attestation that names its subject by digest, since the restored files may come
-from an earlier run (`TestMeasureProvenanceCountsACacheRestoreOfTheAttestedFiles`). The build
-step is recognised by its command, not by what it produces, so `make lint` counts as a build
-(`TestMeasureProvenanceCreditsLevel3OnlyWhenTheReusableWorkflowBuilds` in
+SLSA v1.0 and [v1.1](https://slsa.dev/spec/v1.1/requirements) Build L3 (`Provenance is Unforgeable` and
+`Isolated`) state that secret material used for authenticating provenance "MUST NOT be accessible
+to the environment running the user-defined build steps" and that a build must not reach build
+platform secrets such as the provenance signing key ([levels](https://slsa.dev/spec/v1.0/levels):
+"prevent secret material used to sign the provenance from being accessible to the user-defined
+build steps"). GitHub's [Build Level 3 guide](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/increase-security-rating)
+requires the reusable workflow that builds the software to generate the artifact attestations as
+well, and says nothing about job layout, while GitHub Actions grants `id-token: write` per job so
+every step in an attesting job reaches the signing identity. Building and attesting in the same
+job, or running any extra `run:` step or action beyond `actions/checkout`,
+`actions/download-artifact` and GitHub's attestation actions (`actions/attest-build-provenance`,
+`actions/attest`, `actions/attest-sbom`) in the attesting job, therefore measures Level 2 and
+names that clause (`TestMeasureProvenanceIsolatesLevel3SigningFromBuild` in
 `internal/forge/provenance_workflow_test.go`).
+
+For a reusable workflow of this repository to reach Level 3, its attestation job must depend via
+`needs` on a separate build job of that same reusable workflow and take its subjects from that
+build job: either through `actions/upload-artifact` in the build job paired with
+`actions/download-artifact` in the attestation job (matched by `name`, by
+`${{ needs.<job>.outputs.<id> }}`, or by a `pattern` with a literal prefix covering the attested
+`subject-path` or `subject-checksums`), or through `subject-digest` set to
+`${{ needs.<job>.outputs.<id> }}` (optionally prefixed with `sha256:`). The build job must run a
+build step before uploading or finishing: `go build`, `cargo build`, `docker build` or
+`docker buildx build`, `goreleaser release` or `build` (as a command or through
+`goreleaser/goreleaser-action`), `docker/build-push-action`, `make` running a target, or an
+`npm run build`, `pnpm build` or `yarn build`. A bare `make`, and `make` with `--version`, `-n` or
+another option that only prints or checks, builds nothing the audit can rely on
+(`TestMeasureProvenanceNeedsAMakeTarget`). Because a called workflow shares its caller's workflow
+run and [`github` context](https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations),
+any artefact from the caller's run (an unmatched or colliding artifact name, a bare or
+wildcard-leading `download-artifact`, another `run-id` or `repository`, a caller `inputs.` digest,
+or an `actions/download-artifact` or `gh run download` in the build job before uploading) stays
+Level 2. So does an `actions/cache` or `actions/cache/restore` step in the build job before the
+upload whose `path` overlaps the attestation's subjects, or any cache restore in the build job
+before a digest attestation (`TestMeasureProvenanceCountsACacheRestoreOfTheAttestedFiles`). The
+build step is recognised by its command, not by what it produces, so `make lint` in the build job
+counts as a build.
 
 The SLSA generator's `generator_generic_slsa3.yml` is credited Level 3 although the caller's job
 builds the artefacts and hands the generator their digests (`base64-subjects`), the shape that
@@ -256,7 +277,8 @@ A workflow whose only trigger is `workflow_call` counts through the jobs that ca
 credited, and named on the failure line: a reusable workflow in another repository, which a static
 read cannot open; the SLSA generator called by a branch or digest, since `slsa-verifier` accepts
 its provenance only from a tag; a reusable workflow called from a reusable workflow; and a
-reusable workflow of this repository whose attestation does not follow a build of its own job.
+reusable workflow of this repository whose attestation job shares its job with build or user steps
+or attests artefacts not produced by a build job of that reusable workflow.
 
 A job or step whose `if:` is the literal `false` (or `${{ false }}`) never runs and counts for
 nothing; any other condition is read as running. A command an `echo` or `printf` prints does not
