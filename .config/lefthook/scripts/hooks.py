@@ -492,8 +492,8 @@ def target_tracking_ref(remote, name):
 
 def push_reaches_fetch_url(name):
     """True when every URL a push to the remote reaches is the URL it fetches from (git remote get-url)."""
-    fetch = git("remote", "get-url", name, allowed=(0, 2, 128)).decode().strip()
-    pushes = git("remote", "get-url", "--push", "--all", name, allowed=(0, 2, 128)).decode().split()
+    fetch = git("remote", "get-url", "--", name, allowed=(0, 2, 128)).decode().strip()
+    pushes = git("remote", "get-url", "--push", "--all", "--", name, allowed=(0, 2, 128)).decode().splitlines()
     if not fetch or not pushes or len(pushes) > 2 * MAX_REMOTES:
         return False
     return all(url == fetch for url in pushes)
@@ -661,10 +661,11 @@ def check_commit_message_range(base, head, remote=None):
 
     Without a pushed-range base the range would be the whole history, whose old commits this
     push did not make, so the check is skipped with that reason; CI checks the pull request
-    range against its base either way. Commits already published on another remote, or on the
-    push target's default branch (target_default_ref), are skipped so that sync pushes and merges
-    of main do not fail on published history; own commits the target reaches are then judged one
-    by one (message_target_ref), as the signature check keeps them.
+    range against its base either way. Commits already published on another remote, or reachable
+    from the push target's default-branch commit that message_target_ref pins, are skipped so that
+    sync pushes and merges of main do not fail on published history; own commits that commit
+    reaches are then judged one by one (judge_own_target_commits), as the signature check keeps
+    them.
     """
     if not base:
         print(

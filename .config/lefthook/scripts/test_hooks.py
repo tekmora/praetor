@@ -3509,6 +3509,26 @@ class SignaturePublished(unittest.TestCase):
         self.assertEqual(lookup.call_count, 1)
         self.assertEqual(seen, ["refs/remotes/origin/main"] * 2)
 
+    def test_push_reaches_fetch_url_keeps_spaced_paths_and_dash_names(self):
+        """A remote path holding spaces is one endpoint, and a remote named like an option is still read."""
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        root = Path(holder.name) / "space probe"
+        repo = root / "repo"
+        repo.mkdir(parents=True)
+        command(repo, "git", "init", "-q")
+        command(repo, "git", "remote", "add", "origin", str(root / "with space" / "o.git"))
+        command(repo, "git", "remote", "add", "--", "-x", str(root / "x.git"))
+        original = Path.cwd()
+        try:
+            os.chdir(repo)
+            self.assertTrue(hooks.push_reaches_fetch_url("origin"))
+            self.assertTrue(hooks.push_reaches_fetch_url("-x"))
+            command(repo, "git", "config", "remote.origin.pushurl", str(root / "other space" / "o.git"))
+            self.assertFalse(hooks.push_reaches_fetch_url("origin"))
+        finally:
+            os.chdir(original)
+
     def test_target_default_push_url_rules(self):
         """A push URL equal to the fetch URL keeps the target; a second fetch URL, which a push also reaches, drops it."""
         with self._target_main_ssh_fixture() as (_, origin, _, git_repo, _, _, _):
