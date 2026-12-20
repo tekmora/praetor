@@ -6,7 +6,9 @@ package dedupe
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -22,61 +24,122 @@ const (
 
 var licenceMarker = regexp.MustCompile(`(?i)\b(?:SPDX-License-Identifier|SPDX-FileCopyrightText|licen[cs]e)\b`)
 
-// jscpd orders files by path when pairing clones. Leave a header-free scan
-// alone. As soon as one file needs a copy, mirror the entire input set.
+// jscpdInputs checks each explicit argument before header detection. A single
+// licence requires mirroring all eligible files to preserve jscpd's path order.
 func jscpdInputs(ctx context.Context, dir string, files []string, roots []rootMapping) ([]string, map[string]string, error) {
 	if len(files) > maxForeignScanFiles {
 		return nil, nil, fmt.Errorf("foreign files count %d exceeds limit %d", len(files), maxForeignScanFiles)
 	}
+	inputs := make([]string, 0, len(files))
 	for i := 0; i < len(files) && i < maxForeignScanFiles; i++ {
-		loc, data, err := readJscpdInput(ctx, files[i], roots)
+		input, err := readJscpdInput(ctx, files[i], roots)
 		if err != nil {
 			return nil, nil, err
 		}
-		if len(leadingLicence(loc.Path, data)) != 0 {
+		if input.path == "" {
+			continue
+		}
+		if len(leadingLicence(input.rel, input.data)) != 0 {
 			return mirrorJscpdInputs(ctx, dir, files, roots)
 		}
+		inputs = append(inputs, input.path)
 	}
-	return files, nil, nil
+	return inputs, nil, nil
 }
 
-// readJscpdInput resolves path within roots and reads up to maxJscpdInputBytes using confined file access.
-// It returns an error if ctx is cancelled, path escapes roots, or the file exceeds the size limit.
-func readJscpdInput(ctx context.Context, path string, roots []rootMapping) (FileLocation, []byte, error) {
+type jscpdInput struct {
+	path string
+	rel  string
+	data []byte
+}
+
+// readJscpdInput returns a zero input for files skipped in both passes.
+// Keep the read limit even after the size check in case the file grows.
+func readJscpdInput(ctx context.Context, path string, roots []rootMapping) (jscpdInput, error) {
 	if err := ctx.Err(); err != nil {
-		return FileLocation{}, nil, err
+		return jscpdInput{}, err
 	}
 	loc := resolveFileLocation(rawJscpdFile{Name: path}, roots, true)
 	if loc.Root == "" || !filepath.IsLocal(loc.Path) {
-		return loc, nil, fmt.Errorf("input outside scan roots: %q", path)
+		return jscpdInput{}, fmt.Errorf("input outside scan roots: %q", path)
+	}
+	target, info, err := jscpdTarget(path, loc.Root)
+	if err != nil || target == "" {
+		return jscpdInput{}, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxJscpdInputBytes {
+		return jscpdInput{}, nil
+	}
+	if target != path {
+		loc = resolveFileLocation(rawJscpdFile{Name: target}, roots, true)
 	}
 	data, err := util.ReadConfinedLimited(loc.Root, loc.Path, maxJscpdInputBytes)
-	return loc, data, err
+	if errors.Is(err, util.ErrFileTooLarge) {
+		return jscpdInput{}, nil
+	}
+	return jscpdInput{path: target, rel: loc.Path, data: data}, err
 }
 
-// mirrorJscpdInputs copies every file into a temporary directory under dir with leading licence headers blanked and returns staged paths plus an original-path map.
-// It returns an error if dir resolution, input reading, or staging fails.
+// jscpdTarget mirrors jscpd's absolute-mode canonicalization within the
+// input's own root. Dangling and escaping links supply no scan argument.
+func jscpdTarget(path, root string) (string, os.FileInfo, error) {
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return path, info, err
+	}
+	target, err := filepath.EvalSymlinks(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil, nil
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return "", nil, err
+	}
+	realRoot, err := filepath.EvalSymlinks(abs)
+	if err != nil || !util.WithinRoot(realRoot, target) {
+		return "", nil, err
+	}
+	rel, err := filepath.Rel(realRoot, target)
+	if err != nil {
+		return "", nil, err
+	}
+	path = filepath.Join(abs, rel)
+	info, err = os.Lstat(path)
+	return path, info, err
+}
+
+// mirrorJscpdInputs stages each target once, retaining its original path for reports.
 func mirrorJscpdInputs(ctx context.Context, dir string, files []string, roots []rootMapping) ([]string, map[string]string, error) {
 	dir, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		return nil, nil, err
 	}
-	inputs := make([]string, len(files))
+	inputs := make([]string, 0, len(files))
 	originals := make(map[string]string, len(files))
 	for i := 0; i < len(files) && i < maxForeignScanFiles; i++ {
-		loc, data, err := readJscpdInput(ctx, files[i], roots)
+		input, err := readJscpdInput(ctx, files[i], roots)
 		if err != nil {
 			return nil, nil, err
 		}
-		rel := filepath.Join("inputs", loc.Path)
+		if input.path == "" {
+			continue
+		}
+		rel := filepath.Join("inputs", input.rel)
 		if len(roots) > 1 {
-			rel = jscpdAcrossPath(files[i])
+			rel = jscpdAcrossPath(input.path)
 		}
-		if err := stageJscpdInput(dir, rel, data); err != nil {
-			return nil, nil, fmt.Errorf("stage %q: %w", files[i], err)
+		staged := filepath.Join(dir, rel)
+		if _, exists := originals[staged]; exists {
+			continue
 		}
-		inputs[i] = filepath.Join(dir, rel)
-		originals[inputs[i]] = files[i]
+		if err := stageJscpdInput(dir, rel, input.data); err != nil {
+			return nil, nil, fmt.Errorf("stage %q: %w", input.path, err)
+		}
+		inputs = append(inputs, staged)
+		originals[staged] = input.path
 	}
 	return inputs, originals, nil
 }
@@ -124,40 +187,57 @@ func leadingLicence(path string, data []byte) []byte {
 func firstComment(path string, body []byte) []byte {
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".md", ".markdown":
-		return blockComment(body, "<!--", "-->")
+		return blockComment(body, "<!--", "-->", false)
 	case ".yaml", ".yml":
 		return lineComments(body, "#")
 	}
 	switch util.SourceLanguage(path) {
 	case "shell", "zsh", "ksh", "python", "ruby", "perl", "r", "powershell":
 		return lineComments(body, "#")
-	case "c", "cpp", "cuda", "objective-c++", "go", "rust", "java", "kotlin", "scala",
-		"csharp", "javascript", "typescript", "swift", "groovy", "dart":
-		if bytes.HasPrefix(body, []byte("//")) {
-			return lineComments(body, "//")
-		}
-		return blockComment(body, "/*", "*/")
+	case "rust", "swift", "kotlin", "scala", "dart":
+		return slashComment(body, true)
+	case "c", "cpp", "cuda", "objective-c++", "go", "java", "csharp", "javascript", "typescript", "groovy":
+		return slashComment(body, false)
 	default:
 		return nil
 	}
 }
 
-// blockComment extracts a leading delimited comment starting with open and ending with closeMark from body within maxLicenceLines.
-// It returns nil if body does not start with open or the closing delimiter is missing or beyond the line limit.
-func blockComment(body []byte, open, closeMark string) []byte {
-	rest, ok := bytes.CutPrefix(body, []byte(open))
-	if !ok {
+// slashComment reads adjacent // lines or a block using the language's nesting rule.
+func slashComment(body []byte, nested bool) []byte {
+	if bytes.HasPrefix(body, []byte("//")) {
+		return lineComments(body, "//")
+	}
+	return blockComment(body, "/*", "*/", nested)
+}
+
+// blockComment returns the complete leading block within the line and byte
+// limits. Each nested opener consumes two bytes, bounding depth without recursion.
+func blockComment(body []byte, open, closeMark string, nested bool) []byte {
+	if !bytes.HasPrefix(body, []byte(open)) {
 		return nil
 	}
-	for i := 0; i < maxLicenceLines; i++ {
-		line, next, more := bytes.Cut(rest, []byte("\n"))
-		if text, _, closed := bytes.Cut(line, []byte(closeMark)); closed {
-			return body[:len(body)-len(rest)+len(text)+len(closeMark)]
+	depth, lines := 1, 1
+	for i := len(open); i < len(body) && i < maxJscpdInputBytes; {
+		switch {
+		case bytes.HasPrefix(body[i:], []byte(closeMark)):
+			i += len(closeMark)
+			depth--
+			if depth == 0 {
+				return body[:i]
+			}
+		case nested && bytes.HasPrefix(body[i:], []byte(open)):
+			i += len(open)
+			depth++
+		default:
+			if body[i] == '\n' {
+				lines++
+			}
+			i++
 		}
-		if !more {
-			break
+		if lines > maxLicenceLines {
+			return nil
 		}
-		rest = next
 	}
 	return nil
 }

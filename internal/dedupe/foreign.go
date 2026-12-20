@@ -230,6 +230,10 @@ func executeJscpd(ctx context.Context, dir, bin string, files []string, roots []
 	if err != nil {
 		return nil, fmt.Errorf("prepare jscpd inputs: %w", err)
 	}
+	// With no explicit files jscpd would scan the entire working directory.
+	if len(inputs) == 0 {
+		return nil, nil
+	}
 	duplicates, err := runJscpd(scanCtx, dir, bin, tmpDir, inputs)
 	if err != nil {
 		return nil, err

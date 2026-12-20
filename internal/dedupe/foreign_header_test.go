@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cordanaLLM/praetor/internal/testsupport"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -40,6 +41,28 @@ func TestJscpdMixedHeadersPreserveGroups(t *testing.T) {
 		}
 	}
 	roots := []rootMapping{{raw: root, abs: root}}
+	assertJscpdGroups(t, ctx, root, bin, files, roots)
+	t.Run("oversized", func(t *testing.T) {
+		large := filepath.Join(root, "large.py")
+		data := []byte(first + strings.Repeat(" ", maxJscpdInputBytes))
+		if err := os.WriteFile(large, data, util.SecureFilePerm); err != nil {
+			t.Fatal(err)
+		}
+		assertJscpdGroups(t, ctx, root, bin, append(files, large), roots)
+	})
+	t.Run("in_root_alias", func(t *testing.T) {
+		link := filepath.Join(root, "alias.py")
+		if err := os.Symlink("a.py", link); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		assertJscpdGroups(t, ctx, root, bin, append(files, link), roots)
+		assertJscpdGroups(t, ctx, root, bin, []string{link, files[1], files[2]}, roots)
+	})
+}
+
+// assertJscpdGroups compares clone hashes and locations from direct and staged scans.
+func assertJscpdGroups(t *testing.T, ctx context.Context, root, bin string, files []string, roots []rootMapping) {
+	t.Helper()
 	direct, err := runJscpd(ctx, root, bin, t.TempDir(), files)
 	if err != nil {
 		t.Fatal(err)
@@ -52,6 +75,81 @@ func TestJscpdMixedHeadersPreserveGroups(t *testing.T) {
 	got := mergeDuplicatePairs(staged, roots, root, false)
 	if len(want) < 2 || !reflect.DeepEqual(got, want) {
 		t.Fatalf("staged groups = %+v, direct groups = %+v", got, want)
+	}
+}
+
+// TestJscpdInputsSkip checks that a skipped file neither triggers nor breaks mirroring.
+func TestJscpdInputsSkip(t *testing.T) {
+	for _, kind := range []string{"oversized", "dangling", "outside"} {
+		t.Run(kind, func(t *testing.T) {
+			root := t.TempDir()
+			bad := filepath.Join(root, "skip.py")
+			plantSkippedInput(t, root, bad, kind)
+			scope, err := gitSourceFiles(t.Context(), root)
+			if err != nil || !slices.Equal(scope.foreignFiles, []string{"skip.py"}) {
+				t.Fatalf("tracked inputs = %q, err = %v", scope.foreignFiles, err)
+			}
+			for _, name := range []string{"direct", "mirror"} {
+				t.Run(name, func(t *testing.T) {
+					checkJscpdSkip(t, root, bad, name == "mirror")
+				})
+			}
+		})
+	}
+}
+
+// plantSkippedInput tracks a source path that must be omitted before jscpd starts.
+func plantSkippedInput(t *testing.T, root, path, kind string) {
+	t.Helper()
+	if kind == "oversized" {
+		data := bytes.Repeat([]byte("x"), maxJscpdInputBytes+1)
+		copy(data, "# licence\n")
+		if err := os.WriteFile(path, data, util.SecureFilePerm); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		target := "missing.py"
+		if kind == "outside" {
+			target = filepath.Join(t.TempDir(), "outside.py")
+			if err := os.WriteFile(target, []byte("# licence\n"), util.SecureFilePerm); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Symlink(target, path); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+	}
+	testsupport.InitGitRepoWithOrigin(t, root, "")
+	testsupport.RunFixtureGit(t, root, []string{"add", "skip.py"})
+}
+
+// checkJscpdSkip puts the skipped entry before detection or after the header that triggers staging.
+func checkJscpdSkip(t *testing.T, root, bad string, mirror bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), jscpdScanTimeout)
+	defer cancel()
+	keep := filepath.Join(root, "keep.py")
+	files := []string{bad, keep}
+	body := "print(42)\n"
+	if mirror {
+		files = []string{keep, bad}
+		body = "# licence\n" + body
+	}
+	if err := os.WriteFile(keep, []byte(body), util.SecureFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	roots := []rootMapping{{raw: root, abs: root}}
+	inputs, originals, err := jscpdInputs(ctx, t.TempDir(), files, roots)
+	if err != nil || len(inputs) != 1 {
+		t.Fatalf("inputs = %q, err = %v, want only keep.py", inputs, err)
+	}
+	if mirror {
+		if !maps.Equal(originals, map[string]string{inputs[0]: keep}) {
+			t.Fatalf("unexpected mirror: %v", originals)
+		}
+		assertJscpdInput(t, inputs[0], []byte("         \nprint(42)\n"))
+	} else if inputs[0] != keep || originals != nil {
+		t.Fatalf("unexpected direct inputs: %q, originals %v", inputs, originals)
 	}
 }
 
@@ -125,7 +223,7 @@ func TestJscpdInputsNestedRootOrder(t *testing.T) {
 	}
 }
 
-// TestJscpdInputsRejectOutOfBounds verifies that jscpdInputs rejects excess file counts, paths outside scan roots, files larger than maxJscpdInputBytes, and cancelled contexts.
+// TestJscpdInputsRejectOutOfBounds checks path, count and cancellation errors and an all-skipped scan.
 func TestJscpdInputsRejectOutOfBounds(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), jscpdScanTimeout)
 	defer cancel()
@@ -141,8 +239,8 @@ func TestJscpdInputsRejectOutOfBounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	files := []string{filepath.Join(root, "large.py")}
-	if _, _, err := jscpdInputs(ctx, stage, files, roots); !errors.Is(err, util.ErrFileTooLarge) {
-		t.Errorf("oversized input error = %v, want ErrFileTooLarge", err)
+	if pairs, err := executeJscpd(ctx, root, "must-not-run", files, roots); err != nil || len(pairs) != 0 {
+		t.Errorf("all-skipped scan = %v, %v, want no invocation", pairs, err)
 	}
 	cancel()
 	if _, _, err := jscpdInputs(ctx, stage, files, roots); !errors.Is(err, context.Canceled) {
@@ -153,13 +251,21 @@ func TestJscpdInputsRejectOutOfBounds(t *testing.T) {
 // TestForeignLeadingLicence verifies that leadingLicence extracts only the initial licence comment across supported languages while preserving shebangs, inline code, and later comments.
 func TestForeignLeadingLicence(t *testing.T) {
 	const (
-		slash = "// SPDX-FileCopyrightText: Example\n// retained terms\n"
-		hash  = "# SPDX-License-Identifier: MIT\r\n# terms\r\n"
-		block = "/* A License\n * with terms. */"
-		html  = "<!-- LICENCE -->"
+		slash  = "// SPDX-FileCopyrightText: Example\n// retained terms\n"
+		hash   = "# SPDX-License-Identifier: MIT\r\n# terms\r\n"
+		block  = "/* A License\n * with terms. */"
+		html   = "<!-- LICENCE -->"
+		nested = "/* notice /* inner */\n SPDX-License-Identifier: MIT */"
 	)
 	for _, tc := range []struct{ name, path, source, want string }{
 		{"c_inline_code", "a.h", block + " int a;", block},
+		{"c_no_nesting", "a.c", "/* licence /* inner */ int x;", "/* licence /* inner */"},
+		{"rust_marker_after_inner", "a.rs", nested + " fn f() {}", nested},
+		{"swift", "a.swift", nested, nested},
+		{"kotlin", "a.kt", nested, nested},
+		{"scala", "a.scala", nested, nested},
+		{"dart", "a.dart", nested, nested},
+		{"rust_unclosed_outer", "a.rs", "/* licence /* inner */", ""},
 		{"cpp", "b.cpp", slash + "int b;", slash},
 		{"cuda", "kernel.cu", block + "/* licence */", block},
 		{"go", "x.go", slash + "\n// Package x ...", slash},
@@ -184,19 +290,33 @@ func TestForeignLeadingLicence(t *testing.T) {
 	}
 }
 
+// TestJscpdNestedRustHeader checks the staged bytes through the outer close and same-line code.
+func TestJscpdNestedRustHeader(t *testing.T) {
+	dir := t.TempDir()
+	const first = "/* licence /* inner /* deeper */ */"
+	const last = " terms */"
+	const code = " fn f() {}\n"
+	if err := stageJscpdInput(dir, "lib.rs", []byte(first+"\r\n"+last+code)); err != nil {
+		t.Fatal(err)
+	}
+	want := strings.Repeat(" ", len(first)) + "\r\n" + strings.Repeat(" ", len(last)) + code
+	assertJscpdInput(t, filepath.Join(dir, "lib.rs"), []byte(want))
+}
+
 // TestForeignLeadingLicence_LineCap verifies that leadingLicence accepts headers up to maxLicenceLines and returns nil when a line or block header exceeds the cap.
 func TestForeignLeadingLicence_LineCap(t *testing.T) {
-	for _, tc := range []struct{ name, open, line, closeMark string }{
-		{"line", "// license\n", "// terms\n", "// end"},
-		{"block", "/* license\n", " * terms\n", " */"},
+	for _, tc := range []struct{ name, path, open, line, closeMark string }{
+		{"line", "a.c", "// license\n", "// terms\n", "// end"},
+		{"block", "a.c", "/* license\n", " * terms\n", " */"},
+		{"nested", "a.rs", "/* license /* nested */\n", " * terms\n", " */"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := tc.open + strings.Repeat(tc.line, maxLicenceLines-2)
 			atCap := body + tc.closeMark
-			if got := string(leadingLicence("a.c", []byte(atCap))); got != atCap {
+			if got := string(leadingLicence(tc.path, []byte(atCap))); got != atCap {
 				t.Error("complete header at line cap missed")
 			}
-			if got := leadingLicence("a.c", []byte(body+tc.line+tc.closeMark)); len(got) != 0 {
+			if got := leadingLicence(tc.path, []byte(body+tc.line+tc.closeMark)); len(got) != 0 {
 				t.Error("overlong header partially stripped")
 			}
 		})
