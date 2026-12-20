@@ -361,19 +361,23 @@ assert guard["all_operands_linguist_generated"](sys.argv[2], data["ops"]) == dat
 // TestConflictSideAttrIsolation inspects child arguments without pointing Git at user configuration.
 func TestConflictSideAttrIsolation(t *testing.T) {
 	data := commandPayload(t, map[string]any{"args": util.GitProbeArgs("check-attr", "-z", "linguist-generated", "--", "f")})
+	// Plain attribute swap, no unittest: the gate's toolchain container ships a Python without it.
 	runConflictModule(t, conflictSideFixture(t), data, `
-from unittest.mock import patch
-with patch("subprocess.run") as run:
-    guard["run_conflict_check_attr"](sys.argv[2], ["f"])
-    args, kwargs = run.call_args
-    assert kwargs["env"] == {
-        "PATH": os.environ["PATH"], "LANG": "C.UTF-8",
-        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_ATTR_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
-        "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1",
-    }
-    assert args[0] == ["git", *json.load(sys.stdin)["args"]]
-    assert kwargs["timeout"] == 5
+calls = []
+def fake_run(*args, **kwargs):
+    calls.append((args, kwargs))
+    return guard["subprocess"].CompletedProcess(args[0], 0, b"", b"")
+guard["subprocess"].run = fake_run
+guard["run_conflict_check_attr"](sys.argv[2], ["f"])
+args, kwargs = calls[-1]
+assert kwargs["env"] == {
+    "PATH": os.environ["PATH"], "LANG": "C.UTF-8",
+    "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_ATTR_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
+    "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1",
+}
+assert args[0] == ["git", *json.load(sys.stdin)["args"]]
+assert kwargs["timeout"] == 5
 `)
 }
 
