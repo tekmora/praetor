@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/cordanaLLM/praetor/internal/dedupe"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // rekeyManifestText is a minimal valid manifest whose one HISS-19 entry names a prior fingerprint.
@@ -188,5 +190,80 @@ func TestRekeyManifestBlockScalarFingerprint(t *testing.T) {
 	}
 	if got := readManifest(t, dir); !strings.Contains(got, "|-\n      aaaaaaaaaaaa\n") {
 		t.Errorf("block scalar fingerprint not moved:\n%s", got)
+	}
+}
+
+// TestRekeyManifestTaggedOwnLineBlockScalar moves a block-scalar fingerprint whose !!str tag sits on its own line.
+func TestRekeyManifestTaggedOwnLineBlockScalar(t *testing.T) {
+	manifest := strings.Replace(rekeyManifestText,
+		"    fingerprint: \"111100000000\"\n",
+		"    fingerprint:\n      !!str\n      |-\n      111100000000\n", 1)
+	dir, report := rekeyFixture(t, manifest)
+	if err := rekeyManifest(context.Background(), dir, report, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := readManifest(t, dir); !strings.Contains(got, "!!str\n      |-\n      aaaaaaaaaaaa\n") {
+		t.Errorf("tagged own-line block scalar fingerprint not moved:\n%s", got)
+	}
+}
+
+// symlinkRekeyFixture sets up a repository whose .standards.yaml is a relative symlink to config/standards.yaml.
+func symlinkRekeyFixture(t *testing.T) (dir, canonicalRel, manifestLink string) {
+	t.Helper()
+	dir = t.TempDir()
+	canonicalRel = filepath.Join("config", "standards.yaml")
+	if err := util.MkdirConfined(dir, "config", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := util.WriteFileConfined(dir, canonicalRel, []byte(rekeyManifestText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manifestLink = filepath.Join(dir, ".standards.yaml")
+	symlinkOrSkip(t, canonicalRel, manifestLink)
+	stubRekeyScan(t, &dedupe.DedupeReport{ForeignDuplicates: []dedupe.DuplicateGroup{rekeyGroup()}})
+	return dir, canonicalRel, manifestLink
+}
+
+// TestRekeyManifestSymlinkPreviewAndWriteRefusal validates preview wording on an in-repository symlinked manifest
+// while keeping no-follow write refusal on --write.
+func TestRekeyManifestSymlinkPreviewAndWriteRefusal(t *testing.T) {
+	dir, canonicalRel, manifestLink := symlinkRekeyFixture(t)
+	out, err := captureStdout(t, func() error { return runDedupe([]string{"rekey", dir}) })
+	if err != nil {
+		t.Fatalf("preview on in-repo symlink failed: %v", err)
+	}
+	mustContain(t, out, "111100000000 -> aaaaaaaaaaaa", "plan is valid", "symbolic link")
+	if strings.Contains(out, "rerun with --write") {
+		t.Errorf("preview output on symlink promised --write: %q", out)
+	}
+	if err := runDedupe([]string{"rekey", "--write", dir}); !errors.Is(err, util.ErrSymlinkDestination) {
+		t.Errorf("--write on symlink error = %v, want ErrSymlinkDestination", err)
+	}
+	if got, err := util.ReadConfinedLimited(dir, canonicalRel, 4096); err != nil || string(got) != rekeyManifestText {
+		t.Errorf("canonical target modified: %q err=%v", got, err)
+	}
+	if target, err := os.Readlink(manifestLink); err != nil || target != canonicalRel {
+		t.Errorf("symlink changed: %q err=%v", target, err)
+	}
+}
+
+// TestRekeyManifestEscapingSymlinkRefused refuses a .standards.yaml symlink leaving the repository root.
+func TestRekeyManifestEscapingSymlinkRefused(t *testing.T) {
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "standards.yaml")
+	if err := os.WriteFile(outsideFile, []byte(rekeyManifestText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	relOutside, err := filepath.Rel(dir, outsideFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	symlinkOrSkip(t, relOutside, filepath.Join(dir, ".standards.yaml"))
+	report := &dedupe.DedupeReport{ForeignDuplicates: []dedupe.DuplicateGroup{rekeyGroup()}}
+	for _, write := range []bool{false, true} {
+		if err := rekeyManifest(context.Background(), dir, report, write); !errors.Is(err, util.ErrPathEscapesRoot) {
+			t.Errorf("escaping symlink (write=%v) = %v, want ErrPathEscapesRoot", write, err)
+		}
 	}
 }

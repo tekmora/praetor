@@ -259,3 +259,42 @@ func TestRekeyFingerprintsRefusesAFieldInsideALine(t *testing.T) {
 		t.Errorf("field inside a line: %v, want refusal naming YAML line 2", err)
 	}
 }
+
+// TestRekeyTargetReplacementPrefixAmbiguity verifies unique replacement prefixes move, a replacement prefix
+// colliding across two current group hashes is refused naming both, and repeat runs move nothing.
+func TestRekeyTargetReplacementPrefixAmbiguity(t *testing.T) {
+	firstHash := "aaaaaaaa1111" + strings.Repeat("0", 52)
+	secondHash := "aaaaaaaa2222" + strings.Repeat("0", 52)
+	groups := []DuplicateGroup{
+		{Hash: firstHash, PriorHash: "11110000" + strings.Repeat("0", 56)},
+		{Hash: secondHash, PriorHash: "22220000" + strings.Repeat("0", 56)},
+	}
+	_, _, err := RekeyFingerprints(`    fingerprint: "11110000"`, groups, oneField)
+	if err == nil || !strings.Contains(err.Error(), firstHash) || !strings.Contains(err.Error(), secondHash) {
+		t.Fatalf("ambiguous replacement error = %v, want both %s and %s named", err, firstHash, secondHash)
+	}
+	out, moved, err := RekeyFingerprints(`    fingerprint: "111100000000"`, groups, oneField)
+	if err != nil || out != `    fingerprint: "aaaaaaaa1111"` {
+		t.Fatalf("unique longer prefix: out=%q moved=%+v err=%v", out, moved, err)
+	}
+	again, secondMoved, repeatErr := RekeyFingerprints(out, groups, oneField)
+	if repeatErr != nil || len(secondMoved) != 0 || again != out {
+		t.Errorf("repeat run changed manifest: got %q moves=%+v err=%v", again, secondMoved, repeatErr)
+	}
+}
+
+// TestRekeyFingerprintUnparsedFormsFailClosed refuses unbalanced or multiline quotes and moves standalone value lines.
+func TestRekeyFingerprintUnparsedFormsFailClosed(t *testing.T) {
+	groups := []DuplicateGroup{{Hash: strings.Repeat("a", 64), PriorHash: "1111abcd" + strings.Repeat("0", 56)}}
+	for _, bad := range []string{`    fingerprint: "1111abcd`, `    fingerprint: "1111abcd'`, `    "fingerprint': "1111abcd"`} {
+		if _, _, err := RekeyFingerprints(bad, groups, oneField); err == nil {
+			t.Errorf("unbalanced form %q accepted, want fail-closed error", bad)
+		}
+	}
+	for _, standalone := range []string{`      "1111abcd"`, `      '1111abcd'`, `      !!str "1111abcd"`} {
+		got, moved, err := RekeyFingerprints(standalone, groups, oneField)
+		if err != nil || len(moved) != 1 || !strings.Contains(got, "aaaaaaaa") {
+			t.Errorf("standalone form %q: got=%q moved=%+v err=%v, want one move", standalone, got, moved, err)
+		}
+	}
+}

@@ -61,3 +61,54 @@ exceptions:
 		t.Error("a manifest that is no mapping must be refused")
 	}
 }
+
+// TestDedupeFingerprintLinesScalarForms derives the content line for tags on their own line, inline tags,
+// block scalars with blank lines, plain scalars and quoted scalars, while refusing multiline values.
+func TestDedupeFingerprintLinesScalarForms(t *testing.T) {
+	manifest := []byte(`version: 1
+exceptions:
+  - rule: "HISS-19"
+    path: "tag_own_block.py"
+    fingerprint:
+      !!str
+      |-
+      111100000000
+  - rule: "HISS-19"
+    path: "tag_own_quoted.py"
+    fingerprint:
+      !!str
+      "222200000000"
+  - rule: "HISS-19"
+    path: "tag_inline_block.py"
+    fingerprint: !!str |-
+
+      333300000000
+  - rule: "HISS-19"
+    path: "tag_inline_plain.py"
+    fingerprint: !!str 444400000000
+  - rule: "HISS-19"
+    path: "plain_next_line.py"
+    fingerprint:
+      555500000000
+  - rule: "HISS-19"
+    path: "quoted_next_line.py"
+    fingerprint:
+      '666600000000'
+`)
+	lines, err := DedupeFingerprintLines(context.Background(), manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[int]bool{8: true, 13: true, 18: true, 21: true, 25: true, 29: true}
+	if !reflect.DeepEqual(lines, want) {
+		t.Errorf("lines = %v, want %v", lines, want)
+	}
+	for _, multiline := range []string{
+		"exceptions:\n  - rule: \"HISS-19\"\n    fingerprint: |-\n      11110000\n      22220000\n",
+		"exceptions:\n  - rule: \"HISS-19\"\n    fingerprint: 11110000\n      22220000\n",
+	} {
+		if _, err := DedupeFingerprintLines(context.Background(), []byte(multiline)); err == nil {
+			t.Errorf("multiline scalar %q accepted, want fail-closed error", multiline)
+		}
+	}
+}

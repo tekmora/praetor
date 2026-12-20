@@ -103,20 +103,8 @@ const maxRekeyManifestBytes = 16 << 20
 // through writeExceptionMigration: the source unchanged since the read, its mode kept, a confined write and a
 // read-back.
 func rekeyManifest(ctx context.Context, dir string, report *dedupe.DedupeReport, write bool) error {
-	path := filepath.Join(dir, ".standards.yaml")
-	if report.ForeignSkipped != "" {
-		return fmt.Errorf("dedupe rekey: foreign scan skipped (%s); install the pinned jscpd first", report.ForeignSkipped)
-	}
-	data, err := util.ReadConfinedLimited(dir, ".standards.yaml", maxRekeyManifestBytes)
-	if err != nil {
-		return fmt.Errorf("dedupe rekey: %w", err)
-	}
-	fields, err := config.DedupeFingerprintLines(ctx, data)
-	if err != nil {
-		return fmt.Errorf("dedupe rekey: %w", err)
-	}
-	groups := append(append([]dedupe.DuplicateGroup{}, report.ForeignDuplicates...), report.ForeignExcepted...)
-	rewritten, moved, err := dedupe.RekeyFingerprints(string(data), groups, fields)
+	path := filepath.Join(dir, config.ManifestFileName)
+	data, rewritten, moved, err := loadRekeyMoves(ctx, dir, report)
 	if err != nil {
 		return err
 	}
@@ -132,13 +120,57 @@ func rekeyManifest(ctx context.Context, dir string, report *dedupe.DedupeReport,
 		return fmt.Errorf("dedupe rekey: the rewritten manifest is refused, nothing written: %w", err)
 	}
 	if !write {
-		fmt.Printf("%d fingerprint(s) to move; rerun with --write\n", len(moved))
-		return nil
+		return printRekeyPreviewVerdict(dir, len(moved))
 	}
 	if err := writeExceptionMigration(ctx, path, []byte(rewritten), data); err != nil {
 		return fmt.Errorf("dedupe rekey: %w", err)
 	}
 	fmt.Printf("%d fingerprint(s) moved in %s\n", len(moved), path)
+	return nil
+}
+
+// loadRekeyMoves reads dir/.standards.yaml, locates its HISS-19 fingerprint lines and rewrites prior foreign group hashes.
+func loadRekeyMoves(ctx context.Context, dir string, report *dedupe.DedupeReport) ([]byte, string, []dedupe.Rekey, error) {
+	if report.ForeignSkipped != "" {
+		return nil, "", nil, fmt.Errorf("dedupe rekey: foreign scan skipped (%s); install the pinned jscpd first", report.ForeignSkipped)
+	}
+	data, err := util.ReadConfinedLimited(dir, config.ManifestFileName, maxRekeyManifestBytes)
+	if err != nil {
+		return nil, "", nil, fmt.Errorf("dedupe rekey: %w", err)
+	}
+	fields, err := config.DedupeFingerprintLines(ctx, data)
+	if err != nil {
+		return nil, "", nil, fmt.Errorf("dedupe rekey: %w", err)
+	}
+	groups := append(append([]dedupe.DuplicateGroup{}, report.ForeignDuplicates...), report.ForeignExcepted...)
+	rewritten, moved, err := dedupe.RekeyFingerprints(string(data), groups, fields)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	return data, rewritten, moved, nil
+}
+
+// printRekeyPreviewVerdict reports the validated dry-run summary, distinguishing a symlinked .standards.yaml
+// destination that --write refuses under no-follow write protection.
+func printRekeyPreviewVerdict(dir string, count int) error {
+	var linked bool
+	err := util.InConfinedDirectory(dir, ".", func(pinned *os.Root) error {
+		info, statErr := pinned.Lstat(config.ManifestFileName)
+		if statErr != nil {
+			return statErr
+		}
+		linked = info.Mode()&os.ModeSymlink != 0
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("dedupe rekey: inspect %s: %w", config.ManifestFileName, err)
+	}
+	if linked {
+		fmt.Printf("%d fingerprint(s) to move; plan is valid, but %s is a symbolic link and not writable with --write (apply the listed moves directly to its canonical target file)\n",
+			count, config.ManifestFileName)
+		return nil
+	}
+	fmt.Printf("%d fingerprint(s) to move; rerun with --write\n", count)
 	return nil
 }
 

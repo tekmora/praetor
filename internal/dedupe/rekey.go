@@ -9,15 +9,23 @@ import (
 // maxRekeyLines bounds the manifest lines one rekey reads (HISS-02).
 const maxRekeyLines = 200_000
 
-// fingerprintLine matches one block-style exceptions entry fingerprint line of a manifest: indentation, the key
-// (quoted or not), an optional !!str tag, the hex value with optional double or single quotes, and an optional
-// trailing comment.
-var fingerprintLine = regexp.MustCompile(`^(\s*(?:-\s+)?["']?fingerprint["']?:\s*(?:!!str\s+)?["']?)([0-9A-Fa-f]{8,64})(["']?\s*(?:#.*)?)$`)
+// fingerprintValueLines match one block-style fingerprint line (either key-and-value on one line or a standalone
+// scalar content line below the key/tag/block indicator), enforcing balanced quotes and optional trailing comments.
+var fingerprintValueLines = []*regexp.Regexp{
+	regexp.MustCompile(`^([ \t]*(?:(?:-[ \t]+)?(?:fingerprint|"fingerprint"|'fingerprint'):[ \t]*)?(?:(?:!!str|!)[ \t]+)?")([0-9A-Fa-f]{8,64})("[ \t]*(?:#[^\r\n]*)?\r?)$`),
+	regexp.MustCompile(`^([ \t]*(?:(?:-[ \t]+)?(?:fingerprint|"fingerprint"|'fingerprint'):[ \t]*)?(?:(?:!!str|!)[ \t]+)?')([0-9A-Fa-f]{8,64})('[ \t]*(?:#[^\r\n]*)?\r?)$`),
+	regexp.MustCompile(`^([ \t]*(?:(?:-[ \t]+)?(?:fingerprint|"fingerprint"|'fingerprint'):[ \t]*)?(?:(?:!!str|!)[ \t]+)?)([0-9A-Fa-f]{8,64})((?:[ \t]+#[^\r\n]*|[ \t]*)\r?)$`),
+}
 
-// blockFingerprintLine matches the content line of a fingerprint written as a block scalar (fingerprint: |- with the
-// value on the next line): indentation and the hex value alone. It is read only on a line the YAML structure names as
-// a fingerprint field.
-var blockFingerprintLine = regexp.MustCompile(`^(\s*)([0-9A-Fa-f]{8,64})(\s*)$`)
+// matchFingerprintLine matches one block-style fingerprint content line, returning prefix, hex and suffix submatches.
+func matchFingerprintLine(line string) []string {
+	for i := 0; i < len(fingerprintValueLines); i++ {
+		if parts := fingerprintValueLines[i].FindStringSubmatch(line); parts != nil {
+			return parts
+		}
+	}
+	return nil
+}
 
 // Rekey records one exceptions entry fingerprint moved from a group's prior hash to its current hash.
 type Rekey struct {
@@ -47,10 +55,7 @@ func RekeyFingerprints(manifest string, groups []DuplicateGroup, fields map[int]
 			continue
 		}
 		reached[line] = true
-		parts := fingerprintLine.FindStringSubmatch(lines[i])
-		if parts == nil {
-			parts = blockFingerprintLine.FindStringSubmatch(lines[i])
-		}
+		parts := matchFingerprintLine(lines[i])
 		if parts == nil {
 			return "", nil, fmt.Errorf("dedupe rekey: line %d: a fingerprint not written as one block-style line; write the entry in block style first", i+1)
 		}
@@ -84,28 +89,51 @@ func unreachedField(fields, reached map[int]bool) int {
 
 // rekeyTarget returns the current hash prefix for a fingerprint naming exactly one group's prior hash, or "" when
 // the fingerprint already names a current hash (checked over every group first) or names no prior hash. A
-// fingerprint naming two groups' prior hashes is refused even when their current prefixes agree: the entry cannot
-// tell which group it excused.
+// fingerprint naming two groups' prior hashes, or whose replacement prefix matches more than one current group hash,
+// is refused: migrating it would widen or confuse which group the entry excuses.
 func rekeyTarget(fingerprint string, groups []DuplicateGroup) (string, error) {
+	if len(matchingCurrentHashes(fingerprint, groups)) > 0 {
+		return "", nil
+	}
+	matched, err := uniquePriorHashMatch(fingerprint, groups)
+	if err != nil || matched < 0 {
+		return "", err
+	}
+	if len(groups[matched].Hash) < len(fingerprint) {
+		return "", fmt.Errorf("fingerprint %s exceeds current group hash %q", fingerprint, groups[matched].Hash)
+	}
+	target := strings.ToLower(groups[matched].Hash[:len(fingerprint)])
+	if conflicts := matchingCurrentHashes(target, groups); len(conflicts) > 1 {
+		return "", fmt.Errorf("replacement prefix %s for fingerprint %s matches multiple current group hashes (%s); lengthen the original fingerprint from dedupe scan --json prior_hash first",
+			target, fingerprint, strings.Join(conflicts, ", "))
+	}
+	return target, nil
+}
+
+// matchingCurrentHashes returns every current group hash prefixed by prefix (case-insensitive).
+func matchingCurrentHashes(prefix string, groups []DuplicateGroup) []string {
+	var matches []string
 	for i := 0; i < len(groups); i++ {
-		if strings.HasPrefix(groups[i].Hash, fingerprint) {
-			return "", nil
+		if strings.HasPrefix(strings.ToLower(groups[i].Hash), prefix) {
+			matches = append(matches, groups[i].Hash)
 		}
 	}
+	return matches
+}
+
+// uniquePriorHashMatch returns the index of the single group whose PriorHash begins with fingerprint, or -1 when none does.
+func uniquePriorHashMatch(fingerprint string, groups []DuplicateGroup) (int, error) {
 	matched := -1
 	for i := 0; i < len(groups); i++ {
-		if groups[i].PriorHash == "" || !strings.HasPrefix(groups[i].PriorHash, fingerprint) {
+		if groups[i].PriorHash == "" || !strings.HasPrefix(strings.ToLower(groups[i].PriorHash), fingerprint) {
 			continue
 		}
 		if matched >= 0 {
-			return "", fmt.Errorf("fingerprint %s names more than one prior group hash; lengthen it from dedupe scan --json prior_hash first", fingerprint)
+			return -1, fmt.Errorf("fingerprint %s names more than one prior group hash; lengthen it from dedupe scan --json prior_hash first", fingerprint)
 		}
 		matched = i
 	}
-	if matched < 0 {
-		return "", nil
-	}
-	return groups[matched].Hash[:len(fingerprint)], nil
+	return matched, nil
 }
 
 // yamlBreaks counts the line breaks the YAML scanner sees inside one LF-split line: U+0085, U+2028, U+2029 and a
