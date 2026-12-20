@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -35,7 +36,10 @@ func TestJscpdMixedHeadersPreserveGroups(t *testing.T) {
 	first := strings.Repeat("total += price * quantity - discount + shipping\n", 8)
 	last := strings.Repeat("records.append(normalize(item, index, options))\n", 8)
 	files := []string{filepath.Join(root, "a.py"), filepath.Join(root, "b.py"), filepath.Join(root, "c.py")}
-	for i, body := range []string{first, "# SPDX-License-Identifier: MIT\n\n" + first + "separator()\n" + last, last} {
+	// REUSE-IgnoreStart
+	middle := "# SPDX-License-Identifier: MIT\n\n" + first + "separator()\n" + last
+	// REUSE-IgnoreEnd
+	for i, body := range []string{first, middle, last} {
 		if err := os.WriteFile(files[i], []byte(body), util.SecureFilePerm); err != nil {
 			t.Fatal(err)
 		}
@@ -126,7 +130,7 @@ func assertJscpdGroups(t *testing.T, ctx context.Context, root, bin string, file
 
 // TestJscpdInputsSkip checks that a skipped file neither triggers nor breaks mirroring.
 func TestJscpdInputsSkip(t *testing.T) {
-	for _, kind := range []string{"oversized", "dangling", "outside"} {
+	for _, kind := range []string{"oversized", "dangling", "loop", "outside"} {
 		t.Run(kind, func(t *testing.T) {
 			root := t.TempDir()
 			bad := filepath.Join(root, "skip.py")
@@ -155,6 +159,9 @@ func plantSkippedInput(t *testing.T, root, path, kind string) {
 		}
 	} else {
 		target := "missing.py"
+		if kind == "loop" {
+			target = filepath.Base(path)
+		}
 		if kind == "outside" {
 			target = filepath.Join(t.TempDir(), "outside.py")
 			if err := os.WriteFile(target, []byte("# licence\n"), util.SecureFilePerm); err != nil {
@@ -243,6 +250,32 @@ func assertJscpdInput(t *testing.T, path string, want []byte) {
 	}
 }
 
+// TestJscpdMainRootAtLimit puts the shortest root last in the lookup order.
+func TestJscpdMainRootAtLimit(t *testing.T) {
+	root := t.TempDir()
+	across := make([]string, maxAcrossRoots)
+	for i := 0; i < maxAcrossRoots; i++ {
+		across[i] = filepath.Join(root, strconv.Itoa(i))
+	}
+	roots, mainAbs, cross, err := normalizeScanRoots(root, across)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(roots) != len(across)+1 || roots[len(across)].abs != mainAbs {
+		t.Fatalf("expected all %d additional roots before the main root", len(across))
+	}
+	file := rawJscpdFile{Name: filepath.Join(mainAbs, "main.py"), Start: 2, End: 8}
+	loc := resolveFileLocation(file, roots, cross)
+	want := FileLocation{Root: root, Path: "main.py", Line: file.Start, EndLine: file.End}
+	if loc != want {
+		t.Errorf("main file location = %+v, want %+v", loc, want)
+	}
+	key, rel := relPathForGroupHash(file.Name, mainAbs, roots)
+	if key != "" || rel != "main.py" || hashLocationRoot(loc, mainAbs, roots) != "" {
+		t.Errorf("main file hash identity = %q, %q, location %+v", key, rel, loc)
+	}
+}
+
 // TestJscpdInputsNestedRootOrder verifies that jscpdInputs preserves sorted path order and maps all files back to originals when scan roots are nested.
 func TestJscpdInputsNestedRootOrder(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), jscpdScanTimeout)
@@ -298,6 +331,7 @@ func TestJscpdInputsRejectOutOfBounds(t *testing.T) {
 
 // TestForeignLeadingLicence verifies that leadingLicence extracts only the initial licence comment across supported languages while preserving shebangs, inline code, and later comments.
 func TestForeignLeadingLicence(t *testing.T) {
+	// REUSE-IgnoreStart
 	const (
 		slash  = "// SPDX-FileCopyrightText: Example\n// retained terms\n"
 		hash   = "# SPDX-License-Identifier: MIT\r\n# terms\r\n"
@@ -305,6 +339,7 @@ func TestForeignLeadingLicence(t *testing.T) {
 		html   = "<!-- LICENCE -->"
 		nested = "/* notice /* inner */\n SPDX-License-Identifier: MIT */"
 	)
+	// REUSE-IgnoreEnd
 	for _, tc := range []struct{ name, path, source, want string }{
 		{"c_inline_code", "a.h", block + " int a;", block},
 		{"c_no_nesting", "a.c", "/* licence /* inner */ int x;", "/* licence /* inner */"},

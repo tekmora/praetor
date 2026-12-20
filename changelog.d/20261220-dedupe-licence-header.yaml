@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: fixed
+title: Foreign clone scans ignore leading licence headers and symlink loops and preserve main-root locations with 1,000 additional roots

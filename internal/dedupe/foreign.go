@@ -21,7 +21,8 @@ import (
 
 const (
 	maxJscpdReportBytes = 16 << 20
-	maxForeignScanRoots = 1000
+	maxAcrossRoots      = 1000
+	maxForeignScanRoots = maxAcrossRoots + 1 // Include the main root, even when it sorts last.
 	maxForeignScanFiles = 100000
 	maxDuplicatePairs   = 100000
 	jscpdVersionTimeout = 10 * time.Second
@@ -114,7 +115,7 @@ func normalizeScanRoots(repoPath string, acrossRoots []string) ([]rootMapping, s
 	roots := []rootMapping{mainMapping}
 	seen := map[string]bool{cleanMain: true}
 
-	for i := 0; i < len(acrossRoots) && i < maxForeignScanRoots; i++ {
+	for i := 0; i < len(acrossRoots) && i < maxAcrossRoots; i++ {
 		r := acrossRoots[i]
 		absR, err := filepath.Abs(r)
 		if err != nil {

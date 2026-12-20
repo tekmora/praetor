@@ -82,17 +82,18 @@ func readJscpdInput(ctx context.Context, path string, roots []rootMapping) (jscp
 }
 
 // jscpdTarget mirrors jscpd's absolute-mode canonicalization within the
-// input's own root. Dangling and escaping links supply no scan argument.
+// input's own root. Dangling, looping and escaping links supply no scan argument.
 func jscpdTarget(path, root string) (string, os.FileInfo, error) {
 	info, err := os.Lstat(path)
 	if err != nil || info.Mode()&os.ModeSymlink == 0 {
 		return path, info, err
 	}
 	target, err := filepath.EvalSymlinks(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return "", nil, nil
-	}
 	if err != nil {
+		// Go's filepath.walkSymlinks returns a plain error at its link limit.
+		if errors.Is(err, os.ErrNotExist) || err.Error() == "EvalSymlinks: too many links" {
+			return "", nil, nil
+		}
 		return "", nil, err
 	}
 	abs, err := filepath.Abs(root)
