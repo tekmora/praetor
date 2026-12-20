@@ -7,10 +7,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 
 	"github.com/cordanaLLM/praetor/internal/util"
@@ -24,61 +22,80 @@ const (
 
 var licenceMarker = regexp.MustCompile(`(?i)\b(?:SPDX-License-Identifier|SPDX-FileCopyrightText|licen[cs]e)\b`)
 
-// jscpdInputs blanks only the leading licence in private copies. A clone can span
-// the header and code, so jscpd must apply its thresholds after removing the header.
-// Its ignorePattern regexes have no file or language selector.
+// jscpd orders files by path when pairing clones. Leave a header-free scan
+// alone. As soon as one file needs a copy, mirror the entire input set.
 func jscpdInputs(ctx context.Context, dir string, files []string, roots []rootMapping) ([]string, map[string]string, error) {
+	if len(files) > maxForeignScanFiles {
+		return nil, nil, fmt.Errorf("foreign files count %d exceeds limit %d", len(files), maxForeignScanFiles)
+	}
+	for i := 0; i < len(files) && i < maxForeignScanFiles; i++ {
+		loc, data, err := readJscpdInput(ctx, files[i], roots)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(leadingLicence(loc.Path, data)) != 0 {
+			return mirrorJscpdInputs(ctx, dir, files, roots)
+		}
+	}
+	return files, nil, nil
+}
+
+func readJscpdInput(ctx context.Context, path string, roots []rootMapping) (FileLocation, []byte, error) {
+	if err := ctx.Err(); err != nil {
+		return FileLocation{}, nil, err
+	}
+	loc := resolveFileLocation(rawJscpdFile{Name: path}, roots, true)
+	if loc.Root == "" || !filepath.IsLocal(loc.Path) {
+		return loc, nil, fmt.Errorf("input outside scan roots: %q", path)
+	}
+	data, err := util.ReadConfinedLimited(loc.Root, loc.Path, maxJscpdInputBytes)
+	return loc, data, err
+}
+
+func mirrorJscpdInputs(ctx context.Context, dir string, files []string, roots []rootMapping) ([]string, map[string]string, error) {
 	dir, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		return nil, nil, err
 	}
-	inputs := slices.Clone(files)
-	originals := make(map[string]string)
+	inputs := make([]string, len(files))
+	originals := make(map[string]string, len(files))
 	for i := 0; i < len(files) && i < maxForeignScanFiles; i++ {
-		if err := ctx.Err(); err != nil {
+		loc, data, err := readJscpdInput(ctx, files[i], roots)
+		if err != nil {
 			return nil, nil, err
 		}
-		path := files[i]
-		data, err := withoutLicence(path, roots)
-		if err != nil {
-			return nil, nil, fmt.Errorf("read %q: %w", path, err)
+		rel := filepath.Join("inputs", loc.Path)
+		if len(roots) > 1 {
+			rel = jscpdAcrossPath(files[i])
 		}
-		if data == nil {
-			continue
+		if err := stageJscpdInput(dir, rel, data); err != nil {
+			return nil, nil, fmt.Errorf("stage %q: %w", files[i], err)
 		}
-		inputs[i] = filepath.Join(dir, fmt.Sprintf("%06d%s", i, filepath.Ext(path)))
-		if err := os.WriteFile(inputs[i], data, util.SecureFilePerm); err != nil {
-			return nil, nil, fmt.Errorf("stage %q: %w", path, err)
-		}
-		originals[inputs[i]] = path
+		inputs[i] = filepath.Join(dir, rel)
+		originals[inputs[i]] = files[i]
 	}
 	return inputs, originals, nil
 }
 
-// withoutLicence returns nil to pass the original path through to jscpd.
-func withoutLicence(path string, roots []rootMapping) ([]byte, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() || info.Size() > maxJscpdInputBytes {
-		return nil, nil
-	}
-	loc := resolveFileLocation(rawJscpdFile{Name: path}, roots, true)
-	data, err := util.ReadConfinedLimited(loc.Root, loc.Path, maxJscpdInputBytes)
-	if err != nil {
-		return nil, err
-	}
-	header := leadingLicence(path, data)
-	if len(header) == 0 {
-		return nil, nil
-	}
+// A nested root can sort between files of its parent. Preserve the entire
+// hierarchy across roots, encoding Windows drive and share names as one
+// local path component so a volume cannot redirect a write.
+func jscpdAcrossPath(path string) string {
+	volume := filepath.VolumeName(path)
+	return filepath.Join(fmt.Sprintf("inputs-%x", volume), strings.TrimPrefix(path, volume))
+}
+
+func stageJscpdInput(dir, rel string, data []byte) error {
+	header := leadingLicence(rel, data)
 	for i := 0; i < len(header) && i < maxJscpdInputBytes; i++ {
 		if header[i] != '\n' && header[i] != '\r' {
 			header[i] = ' '
 		}
 	}
-	return data, nil
+	if err := util.MkdirConfined(dir, filepath.Dir(rel), util.SecureDirPerm); err != nil {
+		return err
+	}
+	return util.WriteFileConfined(dir, rel, data, util.SecureFilePerm)
 }
 
 // leadingLicence returns a slice of the first comment only, preserving a shebang,

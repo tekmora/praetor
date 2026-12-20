@@ -142,46 +142,50 @@ pin_fault() {                                                                   
   echo "it is neither a commit id of 7 to 40 hexadecimal digits nor a release tag such as v1.2.3" #
 }                                                                                                 #
 #
-# declared_pins: one "file<TAB>name<TAB>value" line per usable PRAETOR_REF or PRAETOR_COMMIT
-# declaration under .github/workflows; invalid PRAETOR_COMMIT values are noted and omitted.
-declared_pins() {                                                  #
+# workflow_pins MODE: scan every readable workflow for declarations or uses refs.
+workflow_pins() {                                                  #
   for file in .github/workflows/*.yml .github/workflows/*.yaml; do #
     [ -e "$file" ] || continue                                     #
     [ -r "$file" ] || refuse "workflow file $file is not readable" #
-    #
-    tr -d '\r' <"$file" | sed -n -e 's/^[[:space:]]*\(PRAETOR_REF\)[[:space:]]*[:=][[:space:]]*/\1=/p' -e 's/^[[:space:]]*\(PRAETOR_COMMIT\)[[:space:]]*[:=][[:space:]]*/\1=/p' | sed -e 's/[[:space:]]*#.*$//' -e "s/=[\"']/=/" -e "s/[\"'][[:space:]]*\$//" -e 's/[[:space:]]*$//' | while IFS= read -r declaration; do #
-      #
-      name=${declaration%%=*}                                                           #
-      value=${declaration#*=}                                                           #
-      if [ "$name" = PRAETOR_COMMIT ]; then                                             #
-        case "$value" in                                                                #
-          *[!0-9a-f]* | "") full=false ;;                                               #
-          *) [ "${#value}" -eq 40 ] && full=true || full=false ;;                       #
-        esac                                                                            #
-        if [ "$full" = false ]; then                                                    #
-          echo "praetor hooks: PRAETOR_COMMIT=$value in $file is not a full commit" >&2 #
-          continue                                                                      #
-        fi                                                                              #
-      fi                                                                                #
-      printf '%s\t%s\t%s\n' "$file" "$name" "$value"                                    #
-    done                                                                                #
-  done                                                                                  #
-}                                                                                       #
+    case "$1" in                                                   #
+      declared) declared_pins "$file" ;;                           #
+      uses) uses_pins "$file" ;;                                   #
+    esac                                                           #
+  done                                                             #
+}                                                                  #
 #
-# uses_pins: one "file<TAB>name<TAB>value" line per praetor-adopt or reusable-workflow uses ref
-# under .github/workflows.
-uses_pins() {                                                      #
-  for file in .github/workflows/*.yml .github/workflows/*.yaml; do #
-    [ -e "$file" ] || continue                                     #
-    [ -r "$file" ] || refuse "workflow file $file is not readable" #
+# declared_pins FILE: one "file<TAB>name<TAB>value" line per usable PRAETOR_REF or PRAETOR_COMMIT
+# declaration in FILE; invalid PRAETOR_COMMIT values are noted and omitted.
+declared_pins() { #
+  #
+  tr -d '\r' <"$1" | sed -n -e 's/^[[:space:]]*\(PRAETOR_REF\)[[:space:]]*[:=][[:space:]]*/\1=/p' -e 's/^[[:space:]]*\(PRAETOR_COMMIT\)[[:space:]]*[:=][[:space:]]*/\1=/p' | sed -e 's/[[:space:]]*#.*$//' -e "s/=[\"']/=/" -e "s/[\"'][[:space:]]*\$//" -e 's/[[:space:]]*$//' | while IFS= read -r declaration; do #
     #
-    tr -d '\r' <"$file" | sed -n -e 's/^[[:space:]]*-[[:space:]]*uses:[[:space:]]*//p' -e 's/^[[:space:]]*uses:[[:space:]]*//p' | sed -e 's/[[:space:]]*#.*$//' -e "s/^[\"']//" -e "s/[\"'][[:space:]]*\$//" -e 's/[[:space:]]*$//' | sed -En -e 's#^@ENGINE_REPOSITORIES@/\.github/actions/praetor-adopt@(.+)$#\2#p' -e 's#^@ENGINE_REPOSITORIES@/\.github/workflows/[^@[:space:]]*@(.+)$#\2#p' | while read -r value; do #
-      #
-      if fault=$(pin_fault "$value"); then :; else printf '%s\tPRAETOR_REF\t%s\n' "$file" "$value"; fi #
-      #
-    done #
-  done   #
-}        #
+    name=${declaration%%=*}                                                        #
+    value=${declaration#*=}                                                        #
+    if [ "$name" = PRAETOR_COMMIT ]; then                                          #
+      case "$value" in                                                             #
+        *[!0-9a-f]* | "") full=false ;;                                            #
+        *) [ "${#value}" -eq 40 ] && full=true || full=false ;;                    #
+      esac                                                                         #
+      if [ "$full" = false ]; then                                                 #
+        echo "praetor hooks: PRAETOR_COMMIT=$value in $1 is not a full commit" >&2 #
+        continue                                                                   #
+      fi                                                                           #
+    fi                                                                             #
+    printf '%s\t%s\t%s\n' "$1" "$name" "$value"                                    #
+  done                                                                             #
+}                                                                                  #
+#
+# uses_pins FILE: one "file<TAB>name<TAB>value" line per praetor-adopt or reusable-workflow uses ref
+# in FILE.
+uses_pins() { #
+  #
+  tr -d '\r' <"$1" | sed -n -e 's/^[[:space:]]*-[[:space:]]*uses:[[:space:]]*//p' -e 's/^[[:space:]]*uses:[[:space:]]*//p' | sed -e 's/[[:space:]]*#.*$//' -e "s/^[\"']//" -e "s/[\"'][[:space:]]*\$//" -e 's/[[:space:]]*$//' | sed -En -e 's#^@ENGINE_REPOSITORIES@/\.github/actions/praetor-adopt@(.+)$#\2#p' -e 's#^@ENGINE_REPOSITORIES@/\.github/workflows/[^@[:space:]]*@(.+)$#\2#p' | while read -r value; do #
+    #
+    if fault=$(pin_fault "$value"); then :; else printf '%s\tPRAETOR_REF\t%s\n' "$1" "$value"; fi #
+    #
+  done #
+}      #
 #
 # run_pinned REF NAME FILE ARGUMENT...: run the engine pinned to REF, declared as NAME in FILE,
 # with the arguments, installing it first when it is not cached.
@@ -274,8 +278,8 @@ place_pinned() {                                                                
   fi                                                                               #
 }                                                                                  #
 #
-pins=$(declared_pins)                                 #
-[ -n "$pins" ] || pins=$(uses_pins)                   #
+pins=$(workflow_pins declared)                        #
+[ -n "$pins" ] || pins=$(workflow_pins uses)          #
 if [ -n "$pins" ]; then                               #
   values=$(printf '%s\n' "$pins" | cut -f3 | sort -u) #
   #

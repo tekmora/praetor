@@ -224,6 +224,19 @@ func executeJscpd(ctx context.Context, dir, bin string, files []string, roots []
 		}
 	}()
 
+	inputs, originals, err := jscpdInputs(scanCtx, tmpDir, files, roots)
+	if err != nil {
+		return nil, fmt.Errorf("prepare jscpd inputs: %w", err)
+	}
+	duplicates, err := runJscpd(scanCtx, dir, bin, tmpDir, inputs)
+	if err != nil {
+		return nil, err
+	}
+	restoreJscpdPaths(duplicates, originals)
+	return duplicates, nil
+}
+
+func runJscpd(ctx context.Context, dir, bin, tmpDir string, inputs []string) ([]rawJscpdDuplicate, error) {
 	outDir := filepath.Join(tmpDir, "out")
 	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- the jscpd output directory holds the report file, so it needs the owner execute bit; 0o700 is least privilege
 	if err := os.MkdirAll(outDir, 0o700); err != nil {
@@ -235,13 +248,9 @@ func executeJscpd(ctx context.Context, dir, bin string, files []string, roots []
 		return nil, err
 	}
 
-	inputs, originals, err := jscpdInputs(scanCtx, tmpDir, files, roots)
-	if err != nil {
-		return nil, fmt.Errorf("prepare jscpd inputs: %w", err)
-	}
 	args := append([]string{"-c", cfgPath, "-s"}, inputs...)
 
-	if _, err := util.RunCommandBytes(scanCtx, dir, bin, maxJscpdReportBytes, args...); err != nil {
+	if _, err := util.RunCommandBytes(ctx, dir, bin, maxJscpdReportBytes, args...); err != nil {
 		return nil, fmt.Errorf("run jscpd: %w", err)
 	}
 
@@ -254,7 +263,6 @@ func executeJscpd(ctx context.Context, dir, bin string, files []string, roots []
 	if err != nil {
 		return nil, fmt.Errorf("parse jscpd report: %w", err)
 	}
-	restoreJscpdPaths(duplicates, originals)
 	return duplicates, nil
 }
 

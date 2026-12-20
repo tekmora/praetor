@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cordanaLLM/praetor/internal/dedupe"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -563,6 +564,23 @@ func TestEngineLauncher_Positive_EveryGeneratedHookRunsIt(t *testing.T) {
 	}
 	if !strings.Contains(rendering, "sh "+engineLauncherFile+" compile-context --verify") || !strings.Contains(rendering, "sh "+engineLauncherFile+" audit") {
 		t.Error("the generated hooks do not run the launcher")
+	}
+}
+
+func TestEngineLauncherDedupe(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	root := t.TempDir()
+	mustWrite(t, filepath.Join(root, engineLauncherFile), engineLauncherScript)
+	report, err := dedupe.ScanRepoContext(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.ForeignSkipped != "" && os.Getenv("PRAETOR_JSCPD_BIN") == "" {
+		t.Skip(report.ForeignSkipped)
+	}
+	if report.ForeignScanned["shell"] != 1 || !report.Passed || len(report.ForeignDuplicates) != 0 {
+		t.Fatalf("expected one clean launcher, got %+v", report)
 	}
 }
 
