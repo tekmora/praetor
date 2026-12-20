@@ -206,8 +206,9 @@ func TestMergeCheck_Mutant_BlobComparison(t *testing.T) {
 	blobP2 := writeTestBlob(t, dir, "line 1\nline 2\nline 3 P2\n")
 	blobMerged := writeTestBlob(t, dir, "line 1 P1\nline 2\nline 3 P2\n")
 
-	if hunk, err := checkFileHunk(t.Context(), "test.txt", nil); err != nil || hunk != nil {
-		t.Fatalf("nil blobs: got (%+v, %v), want (nil, nil)", hunk, err)
+	tf := trackedSinglePath("test.txt", true, false)
+	if hunks, err := checkFileHunks(t.Context(), tf, nil); err != nil || len(hunks) != 0 {
+		t.Fatalf("nil blobs: got (%+v, %v), want (nil, nil)", hunks, err)
 	}
 	cases := []struct {
 		name      string
@@ -221,13 +222,13 @@ func TestMergeCheck_Mutant_BlobComparison(t *testing.T) {
 	}
 	for _, tc := range cases {
 		blobs := buildTestCommitBlobs(dir, "test.txt", tc.m, tc.p1, tc.p2, blobBase)
-		hunk, err := checkFileHunk(t.Context(), "test.txt", blobs)
+		hunks, err := checkFileHunks(t.Context(), tf, blobs)
 		if err != nil {
 			t.Fatalf("%s: unexpected error: %v", tc.name, err)
 		}
 		gotFile := ""
-		if hunk != nil {
-			gotFile = hunk.FilePath
+		if len(hunks) > 0 {
+			gotFile = hunks[0].FilePath
 		}
 		if gotFile != tc.wantFile {
 			t.Fatalf("%s: got finding file %q, want %q", tc.name, gotFile, tc.wantFile)
@@ -475,7 +476,7 @@ func TestMergeCheck_PlantedHunkFailure_NamesMergeAndFile(t *testing.T) {
 }
 
 // Boundary: hunk check failure on a nested path ('pkg/sub/beta.txt') verifies that the full
-// relative path and 12-char short SHA are preserved, and checkParentPair returns the wrapped error.
+// relative path and 12-char short SHA are preserved through the shipped Check path.
 // Order: engine-1641-open-thread-20261102.
 func TestMergeCheck_PlantedHunkFailure_NestedPath_Boundary(t *testing.T) {
 	dir := initTestRepo(t)
@@ -497,7 +498,6 @@ func TestMergeCheck_PlantedHunkFailure_NestedPath_Boundary(t *testing.T) {
 	testsupport.RunFixtureGit(t, dir, []string{"checkout", "-b", "branch-y", "main"})
 	writeFile(t, dir, nestedPath, "line 1\nline 2\nline 3 Y\n")
 	testsupport.RunFixtureGit(t, dir, []string{"add", "."}, []string{"commit", "-m", "feat: Y"})
-	p2SHA := gitRevParse(t, dir, "HEAD")
 
 	// Merge taking Y
 	testsupport.RunFixtureGit(t, dir, []string{"checkout", "branch-x"})
@@ -515,9 +515,9 @@ func TestMergeCheck_PlantedHunkFailure_NestedPath_Boundary(t *testing.T) {
 		t.Fatalf("remove blob %s: %v", blobP1, err)
 	}
 
-	_, _, err := checkParentPair(t.Context(), dir, mergeSHA, p1SHA, p2SHA)
+	_, err := Check(t.Context(), Options{RepoDir: dir, Range: "main..HEAD"})
 	if err == nil {
-		t.Fatal("expected error from checkParentPair, got nil")
+		t.Fatal("expected error from Check, got nil")
 	}
 	wantMerge := shortSHA(mergeSHA)
 	if len(wantMerge) != 12 {

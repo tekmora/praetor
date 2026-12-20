@@ -289,7 +289,7 @@ def check_docstring_range(base, head):
 
 
 def check_merge_range(base, head):
-    """Refuse merge commits in the pushed range that drop first-parent work.
+    """Refuse merge commits in the pushed range that drop either parent's work.
 
     Order: engine-dropped-hunk-gate-20261027.
     """

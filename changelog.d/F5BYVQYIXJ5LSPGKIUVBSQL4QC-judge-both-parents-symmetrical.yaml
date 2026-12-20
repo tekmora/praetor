@@ -1,2 +1,2 @@
 type: added
-title: merge-check now judges both parents, skips linguist-generated files and runs before the merge commit (pre-commit and pre-merge-commit)
+title: Judge both merge parents in merge-check, skip pre-existing linguist-generated paths, and check concluded conflicted merges at pre-commit alongside the pre-push range check

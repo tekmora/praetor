@@ -14,8 +14,8 @@ import (
 	"github.com/cordanaLLM/praetor/internal/testsupport"
 )
 
-// Positive: staged mode with no MERGE_HEAD passes with MergesCount 0 and a stated notice.
-func TestMergeCheck_Staged_NoMergeInProgress_PassesWithNotice(t *testing.T) {
+// Positive (Minor F): staged mode with no MERGE_HEAD passes silently with MergesCount 0 and no notice.
+func TestMergeCheck_Staged_NoMergeInProgress_PassesSilently(t *testing.T) {
 	dir := initTestRepo(t)
 	writeFile(t, dir, "a.txt", "one\n")
 	testsupport.RunFixtureGit(t, dir,
@@ -28,11 +28,8 @@ func TestMergeCheck_Staged_NoMergeInProgress_PassesWithNotice(t *testing.T) {
 	if err != nil {
 		t.Fatalf("staged Check without merge failed: %v", err)
 	}
-	if res.MergesCount != 0 || len(res.Findings) != 0 {
-		t.Fatalf("expected 0 merges and 0 findings, got count=%d findings=%+v", res.MergesCount, res.Findings)
-	}
-	if len(res.Notices) != 1 || !strings.Contains(res.Notices[0], "no merge in progress") {
-		t.Fatalf("expected notice naming 'no merge in progress', got %+v", res.Notices)
+	if res.MergesCount != 0 || len(res.Findings) != 0 || len(res.Notices) != 0 {
+		t.Fatalf("expected 0 merges, 0 findings, and 0 notices, got %+v", res)
 	}
 }
 

@@ -107,6 +107,122 @@ type fileHunkContext struct {
 	droppedParent int
 }
 
+// diffEntry records one status entry from git diff --name-status --find-renames.
+type diffEntry struct {
+	key     string
+	newPath string
+	renamed bool
+}
+
+// diffSet indexes changed entries by logical base/added key and by rename destination.
+type diffSet struct {
+	entries []diffEntry
+	byKey   map[string]diffEntry
+	byDest  map[string]string
+}
+
+// trackedFile maps one logical file across base, both parents, and merge candidate paths.
+type trackedFile struct {
+	key         string
+	basePath    string
+	p1Path      string
+	p2Path      string
+	mCandidates []string
+	inP1        bool
+	inP2        bool
+}
+
+// trackedSinglePath builds a non-renamed trackedFile for unit tests exercising checkFileHunks directly.
+func trackedSinglePath(path string, checkP1, checkP2 bool) trackedFile {
+	return trackedFile{
+		key:         path,
+		basePath:    path,
+		p1Path:      path,
+		p2Path:      path,
+		mCandidates: []string{path},
+		inP1:        checkP1,
+		inP2:        checkP2,
+	}
+}
+
+// resolveM finds the blob and path of tf in the merge tree using tf.mCandidates in priority order.
+func (tf trackedFile) resolveM(blobs *commitBlobs) (blob string, path string, ok bool) {
+	for i := 0; i < len(tf.mCandidates) && i < 4; i++ {
+		cand := tf.mCandidates[i]
+		if cand == "" {
+			continue
+		}
+		if b, found := blobs.m[cand]; found {
+			return b, cand, true
+		}
+	}
+	return "", "", false
+}
+
+// mergeAttrPath returns the path to query for attributes at the merge result.
+func (tf trackedFile) mergeAttrPath(blobs *commitBlobs) string {
+	if blobs != nil {
+		if _, p, ok := tf.resolveM(blobs); ok {
+			return p
+		}
+	}
+	if len(tf.mCandidates) > 0 && tf.mCandidates[0] != "" {
+		return tf.mCandidates[0]
+	}
+	return tf.key
+}
+
+// baseAttrPath returns the path to query for attributes at the merge base.
+func (tf trackedFile) baseAttrPath() string {
+	if tf.basePath != "" {
+		return tf.basePath
+	}
+	return tf.key
+}
+
+// p1AttrPath returns the path to query for attributes at the first parent.
+func (tf trackedFile) p1AttrPath() string {
+	if tf.p1Path != "" {
+		return tf.p1Path
+	}
+	return tf.key
+}
+
+// p2AttrPath returns the path to query for attributes at the second parent.
+func (tf trackedFile) p2AttrPath() string {
+	if tf.p2Path != "" {
+		return tf.p2Path
+	}
+	return tf.key
+}
+
+// attrPathFor selects the attribute query path for a named tree ("m", "base", "p1", or "p2").
+func (tf trackedFile) attrPathFor(blobs *commitBlobs, treeSelector string) string {
+	switch treeSelector {
+	case "m":
+		return tf.mergeAttrPath(blobs)
+	case "base":
+		return tf.baseAttrPath()
+	case "p1":
+		return tf.p1AttrPath()
+	case "p2":
+		return tf.p2AttrPath()
+	default:
+		return tf.key
+	}
+}
+
+// deletionReportPath selects the path reported when tf was deleted in the merge.
+func (tf trackedFile) deletionReportPath(droppedParent int) string {
+	if droppedParent == 1 && tf.p1Path != "" {
+		return tf.p1Path
+	}
+	if droppedParent == 2 && tf.p2Path != "" {
+		return tf.p2Path
+	}
+	return tf.key
+}
+
 // Check inspects merge commits in range or the staged merge index for dropped parent work.
 // Order: engine-dropped-hunk-gate-20261027.
 func Check(ctx context.Context, opts Options) (*Result, error) {
@@ -251,11 +367,11 @@ func checkMergeCommit(ctx context.Context, repoDir, sha string) ([]Finding, []st
 	if err != nil {
 		return nil, nil, fmt.Errorf("read parents for %s: %w", shortSHA(sha), err)
 	}
-	return checkMergeParents(ctx, repoDir, sha, parents, "--source="+sha)
+	return checkMergeParents(ctx, repoDir, sha, parents, "--source="+sha, "")
 }
 
-// checkMergeParents inspects all parent pairs against targetTreeOrCommit using attrFlag for linguist-generated lookup.
-func checkMergeParents(ctx context.Context, repoDir, targetSHA string, parents []string, attrFlag string) ([]Finding, []string, error) {
+// checkMergeParents inspects all parent pairs against targetSHA using attrFlag and optional indexPath.
+func checkMergeParents(ctx context.Context, repoDir, targetSHA string, parents []string, attrFlag, indexPath string) ([]Finding, []string, error) {
 	if len(parents) < 2 {
 		return nil, nil, nil
 	}
@@ -267,7 +383,7 @@ func checkMergeParents(ctx context.Context, repoDir, targetSHA string, parents [
 	var allNotices []string
 	seenNoBase := false
 	for i := 1; i < len(parents) && i < maxParents; i++ {
-		findings, noBase, err := checkParentPairWithAttr(ctx, repoDir, targetSHA, p1, parents[i], attrFlag)
+		findings, noBase, err := checkParentPair(ctx, repoDir, targetSHA, p1, parents[i], attrFlag, indexPath)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -280,13 +396,8 @@ func checkMergeParents(ctx context.Context, repoDir, targetSHA string, parents [
 	return allFindings, allNotices, nil
 }
 
-// checkParentPair verifies that mergeSHA preserved changes made by either p1 or p2 relative to their merge base.
-func checkParentPair(ctx context.Context, repoDir, mergeSHA, p1, p2 string) ([]Finding, bool, error) {
-	return checkParentPairWithAttr(ctx, repoDir, mergeSHA, p1, p2, "--source="+mergeSHA)
-}
-
-// checkParentPairWithAttr verifies symmetric parent hunk preservation, skipping linguist-generated paths.
-func checkParentPairWithAttr(ctx context.Context, repoDir, mergeSHA, p1, p2, attrFlag string) ([]Finding, bool, error) {
+// checkParentPair verifies symmetric parent hunk and rename-aware deletion preservation, skipping pre-existing linguist-generated paths.
+func checkParentPair(ctx context.Context, repoDir, mergeSHA, p1, p2, attrFlag, indexPath string) ([]Finding, bool, error) {
 	base, err := mergeBase(ctx, repoDir, p1, p2)
 	if err != nil {
 		return nil, false, fmt.Errorf("find merge-base between %s and %s: %w", shortSHA(p1), shortSHA(p2), err)
@@ -294,41 +405,131 @@ func checkParentPairWithAttr(ctx context.Context, repoDir, mergeSHA, p1, p2, att
 	if base == "" {
 		return nil, true, nil
 	}
-	files, p1Set, p2Set, err := collectNonGeneratedDiffFiles(ctx, repoDir, base, p1, p2, attrFlag)
-	if err != nil || len(files) == 0 {
+	tracked, err := collectTrackedDiffFiles(ctx, repoDir, base, p1, p2)
+	if err != nil || len(tracked) == 0 {
 		return nil, false, err
 	}
-	blobs, err := loadBlobsForFiles(ctx, repoDir, mergeSHA, p1, p2, base, files)
+	blobs, err := loadBlobsForTracked(ctx, repoDir, mergeSHA, p1, p2, base, tracked)
 	if err != nil {
 		return nil, false, err
 	}
+	tracked, err = filterNonGeneratedTracked(ctx, repoDir, base, p1, p2, attrFlag, indexPath, tracked, blobs)
+	if err != nil || len(tracked) == 0 {
+		return nil, false, err
+	}
+	findings, err := evaluateTrackedFiles(ctx, mergeSHA, tracked, blobs)
+	return findings, false, err
+}
+
+// evaluateTrackedFiles checks every non-generated trackedFile for deletion or dropped parent hunks.
+func evaluateTrackedFiles(ctx context.Context, mergeSHA string, tracked []trackedFile, blobs *commitBlobs) ([]Finding, error) {
 	var findings []Finding
-	for i := 0; i < len(files) && i < maxDiffFiles; i++ {
-		file := files[i]
-		fileFindings, err := checkFileHunks(ctx, file, blobs, p1Set[file], p2Set[file])
+	for i := 0; i < len(tracked) && i < maxDiffFiles; i++ {
+		tf := tracked[i]
+		fileFindings, err := checkFileHunks(ctx, tf, blobs)
 		if err != nil {
-			return nil, false, fmt.Errorf("merge %s: file %s: %w", shortSHA(mergeSHA), sanitizeTerminalPath(file), err)
+			return nil, fmt.Errorf("merge %s: file %s: %w", shortSHA(mergeSHA), sanitizeTerminalPath(tf.mergeAttrPath(blobs)), err)
 		}
 		findings = append(findings, fileFindings...)
 	}
-	return findings, false, nil
+	return findings, nil
 }
 
-// loadBlobsForFiles fetches blob object IDs for files across merge, parents, and base commits.
-func loadBlobsForFiles(ctx context.Context, repoDir, m, p1, p2, base string, files []string) (*commitBlobs, error) {
-	bm, err := treeBlobs(ctx, repoDir, m, files)
+// collectTrackedDiffFiles diffs base..p1 and base..p2 with rename detection and joins logical files.
+func collectTrackedDiffFiles(ctx context.Context, repoDir, base, p1, p2 string) ([]trackedFile, error) {
+	d1, err := diffChanges(ctx, repoDir, base, p1)
+	if err != nil {
+		return nil, fmt.Errorf("diff %s %s: %w", shortSHA(base), shortSHA(p1), err)
+	}
+	d2, err := diffChanges(ctx, repoDir, base, p2)
+	if err != nil {
+		return nil, fmt.Errorf("diff %s %s: %w", shortSHA(base), shortSHA(p2), err)
+	}
+	keys, err := unionDiffKeys(d1.entries, d2.entries)
+	if err != nil || len(keys) == 0 {
+		return nil, err
+	}
+	out := make([]trackedFile, 0, len(keys))
+	for i := 0; i < len(keys) && i < maxDiffFiles; i++ {
+		out = append(out, buildTrackedFile(keys[i], d1, d2))
+	}
+	return out, nil
+}
+
+// unionDiffKeys returns unique logical keys from two bounded diffEntry slices in stable order.
+func unionDiffKeys(e1, e2 []diffEntry) ([]string, error) {
+	seen := make(map[string]bool, len(e1)+len(e2))
+	keys := make([]string, 0, min(len(e1)+len(e2), maxDiffFiles))
+	for i := 0; i < len(e1) && i < maxDiffFiles; i++ {
+		k := e1[i].key
+		if !seen[k] {
+			seen[k] = true
+			keys = append(keys, k)
+		}
+	}
+	for i := 0; i < len(e2) && i < maxDiffFiles; i++ {
+		k := e2[i].key
+		if !seen[k] {
+			if len(keys) >= maxDiffFiles {
+				return nil, fmt.Errorf("mergecheck: diff exceeds %d changed files", maxDiffFiles)
+			}
+			seen[k] = true
+			keys = append(keys, k)
+		}
+	}
+	return keys, nil
+}
+
+// buildTrackedFile maps one logical key to its paths in base, P1, P2, and candidate merge paths.
+func buildTrackedFile(key string, d1, d2 diffSet) trackedFile {
+	p1Path, inP1 := resolveParentPath(key, d1)
+	p2Path, inP2 := resolveParentPath(key, d2)
+	var mCands []string
+	if p1Path != "" && p1Path != key {
+		mCands = append(mCands, p1Path)
+	}
+	if p2Path != "" && p2Path != key && p2Path != p1Path {
+		mCands = append(mCands, p2Path)
+	}
+	mCands = append(mCands, key)
+	return trackedFile{
+		key:         key,
+		basePath:    key,
+		p1Path:      p1Path,
+		p2Path:      p2Path,
+		mCandidates: mCands,
+		inP1:        inP1,
+		inP2:        inP2,
+	}
+}
+
+// resolveParentPath determines the path of logical key in one parent diffSet and whether that parent modified it.
+func resolveParentPath(key string, d diffSet) (string, bool) {
+	if e, ok := d.byKey[key]; ok {
+		return e.newPath, true
+	}
+	if orig, claimed := d.byDest[key]; claimed && orig != key {
+		return "", false
+	}
+	return key, false
+}
+
+// loadBlobsForTracked fetches blob object IDs across merge, parents, and base for all paths referenced by tracked.
+func loadBlobsForTracked(ctx context.Context, repoDir, m, p1, p2, base string, tracked []trackedFile) (*commitBlobs, error) {
+	mPrimary, mExtra, p1Paths, p2Paths, basePaths := collectTrackedTreePaths(tracked)
+	bm, err := loadMergeTreeBlobs(ctx, repoDir, m, mPrimary, mExtra)
 	if err != nil {
 		return nil, fmt.Errorf("read tree for %s: %w", shortSHA(m), err)
 	}
-	bp1, err := treeBlobs(ctx, repoDir, p1, files)
+	bp1, err := treeBlobs(ctx, repoDir, p1, p1Paths)
 	if err != nil {
 		return nil, fmt.Errorf("read tree for %s: %w", shortSHA(p1), err)
 	}
-	bp2, err := treeBlobs(ctx, repoDir, p2, files)
+	bp2, err := treeBlobs(ctx, repoDir, p2, p2Paths)
 	if err != nil {
 		return nil, fmt.Errorf("read tree for %s: %w", shortSHA(p2), err)
 	}
-	bBase, err := treeBlobs(ctx, repoDir, base, files)
+	bBase, err := treeBlobs(ctx, repoDir, base, basePaths)
 	if err != nil {
 		return nil, fmt.Errorf("read tree for %s: %w", shortSHA(base), err)
 	}
@@ -344,28 +545,67 @@ func loadBlobsForFiles(ctx context.Context, repoDir, m, p1, p2, base string, fil
 	}, nil
 }
 
-// checkFileHunk evaluates whether a single file dropped deletion or first-parent changes in the merge.
-func checkFileHunk(ctx context.Context, file string, blobs *commitBlobs) (*Finding, error) {
-	if blobs == nil {
-		return nil, nil
+// loadMergeTreeBlobs loads primary and secondary rename candidate paths from M while keeping each batch <= maxDiffFiles.
+func loadMergeTreeBlobs(ctx context.Context, repoDir, m string, primary, extra []string) (map[string]string, error) {
+	bm, err := treeBlobs(ctx, repoDir, m, primary)
+	if err != nil || len(extra) == 0 {
+		return bm, err
 	}
-	if deleted := deletionFinding(file, blobs); deleted != nil {
-		return deleted, nil
+	for start := 0; start < len(extra) && start < 2*maxDiffFiles; start += maxDiffFiles {
+		end := min(start+maxDiffFiles, len(extra))
+		more, err := treeBlobs(ctx, repoDir, m, extra[start:end])
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range more {
+			bm[k] = v
+		}
 	}
-	return checkParentHunk(ctx, file, blobs, 1)
+	return bm, nil
 }
 
-// checkFileHunks evaluates deletion and symmetric parent hunk preservation for one file.
-func checkFileHunks(ctx context.Context, file string, blobs *commitBlobs, checkP1, checkP2 bool) ([]Finding, error) {
+// collectTrackedTreePaths builds deduplicated path lists per tree for git ls-tree queries.
+func collectTrackedTreePaths(tracked []trackedFile) (mPrimary, mExtra, p1Paths, p2Paths, basePaths []string) {
+	seenM := make(map[string]bool, len(tracked))
+	seenP1 := make(map[string]bool, len(tracked))
+	seenP2 := make(map[string]bool, len(tracked))
+	seenBase := make(map[string]bool, len(tracked))
+	for i := 0; i < len(tracked) && i < maxDiffFiles; i++ {
+		tf := tracked[i]
+		for j := 0; j < len(tf.mCandidates) && j < 4; j++ {
+			if len(mPrimary) < maxDiffFiles {
+				mPrimary = appendUniquePath(mPrimary, seenM, tf.mCandidates[j])
+			} else {
+				mExtra = appendUniquePath(mExtra, seenM, tf.mCandidates[j])
+			}
+		}
+		p1Paths = appendUniquePath(p1Paths, seenP1, tf.p1Path)
+		p2Paths = appendUniquePath(p2Paths, seenP2, tf.p2Path)
+		basePaths = appendUniquePath(basePaths, seenBase, tf.basePath)
+	}
+	return mPrimary, mExtra, p1Paths, p2Paths, basePaths
+}
+
+// appendUniquePath appends p to list when p is non-empty and not yet present in seen.
+func appendUniquePath(list []string, seen map[string]bool, p string) []string {
+	if p == "" || seen[p] {
+		return list
+	}
+	seen[p] = true
+	return append(list, p)
+}
+
+// checkFileHunks evaluates rename-aware deletion and symmetric parent hunk preservation for one trackedFile.
+func checkFileHunks(ctx context.Context, tf trackedFile, blobs *commitBlobs) ([]Finding, error) {
 	if blobs == nil {
 		return nil, nil
 	}
-	if deleted := deletionFinding(file, blobs); deleted != nil {
+	if deleted := deletionFinding(tf, blobs); deleted != nil {
 		return []Finding{*deleted}, nil
 	}
 	var out []Finding
-	if checkP1 {
-		f, err := checkParentHunk(ctx, file, blobs, 1)
+	if tf.inP1 {
+		f, err := checkParentHunk(ctx, tf, blobs, 1)
 		if err != nil {
 			return nil, err
 		}
@@ -373,8 +613,8 @@ func checkFileHunks(ctx context.Context, file string, blobs *commitBlobs, checkP
 			out = append(out, *f)
 		}
 	}
-	if checkP2 {
-		f, err := checkParentHunk(ctx, file, blobs, 2)
+	if tf.inP2 {
+		f, err := checkParentHunk(ctx, tf, blobs, 2)
 		if err != nil {
 			return nil, err
 		}
@@ -385,19 +625,28 @@ func checkFileHunks(ctx context.Context, file string, blobs *commitBlobs, checkP
 	return out, nil
 }
 
-// deletionFinding returns a deleted-in-merge Finding when a file absent in M was modified by either parent.
-func deletionFinding(file string, blobs *commitBlobs) *Finding {
-	_, okM := blobs.m[file]
-	blobP1, okP1 := blobs.p1[file]
-	blobP2, okP2 := blobs.p2[file]
-	blobBase, okBase := blobs.base[file]
+// lookupTreeBlob looks up path in treeMap, returning ("", false) when path is empty or absent.
+func lookupTreeBlob(treeMap map[string]string, path string) (string, bool) {
+	if path == "" {
+		return "", false
+	}
+	b, ok := treeMap[path]
+	return b, ok
+}
+
+// deletionFinding returns a deleted-in-merge Finding when a tracked file absent in M was modified by either parent.
+func deletionFinding(tf trackedFile, blobs *commitBlobs) *Finding {
+	_, _, okM := tf.resolveM(blobs)
+	blobP1, okP1 := lookupTreeBlob(blobs.p1, tf.p1Path)
+	blobP2, okP2 := lookupTreeBlob(blobs.p2, tf.p2Path)
+	blobBase, okBase := lookupTreeBlob(blobs.base, tf.basePath)
 	parent, ok := droppedByDeletion(okM, okP1, okP2, okBase, blobP1, blobP2, blobBase)
 	if !ok {
 		return nil
 	}
 	return &Finding{
 		MergeSHA:      blobs.mergeSHA,
-		FilePath:      file,
+		FilePath:      tf.deletionReportPath(parent),
 		Parent1:       blobs.p1SHA,
 		Parent2:       blobs.p2SHA,
 		Deleted:       true,
@@ -406,11 +655,11 @@ func deletionFinding(file string, blobs *commitBlobs) *Finding {
 }
 
 // checkParentHunk evaluates whether droppedParent (1 or 2) lost non-conflicting hunks in the merge result.
-func checkParentHunk(ctx context.Context, file string, blobs *commitBlobs, droppedParent int) (*Finding, error) {
-	blobM, okM := blobs.m[file]
-	blobP1, okP1 := blobs.p1[file]
-	blobP2, okP2 := blobs.p2[file]
-	blobBase, okBase := blobs.base[file]
+func checkParentHunk(ctx context.Context, tf trackedFile, blobs *commitBlobs, droppedParent int) (*Finding, error) {
+	blobM, mPath, okM := tf.resolveM(blobs)
+	blobP1, okP1 := lookupTreeBlob(blobs.p1, tf.p1Path)
+	blobP2, okP2 := lookupTreeBlob(blobs.p2, tf.p2Path)
+	blobBase, okBase := lookupTreeBlob(blobs.base, tf.basePath)
 
 	blobCurrent, blobOther := blobP1, blobP2
 	if droppedParent == 2 {
@@ -424,7 +673,7 @@ func checkParentHunk(ctx context.Context, file string, blobs *commitBlobs, dropp
 		mergeSHA:      blobs.mergeSHA,
 		p1:            blobs.p1SHA,
 		p2:            blobs.p2SHA,
-		file:          file,
+		file:          mPath,
 		blobM:         blobM,
 		blobCurrent:   blobCurrent,
 		blobOther:     blobOther,
@@ -716,35 +965,92 @@ func mergeBase(ctx context.Context, repoDir, p1, p2 string) (string, error) {
 	return strings.TrimSpace(string(out.Stdout)), nil
 }
 
-// filesChanged lists paths modified between base and target.
-func filesChanged(ctx context.Context, repoDir, base, target string) ([]string, error) {
+// diffChanges runs rename-aware git diff --name-status between base and target.
+func diffChanges(ctx context.Context, repoDir, base, target string) (diffSet, error) {
 	opCtx, cancel := context.WithTimeout(ctx, gitOpTimeout)
 	defer cancel()
-	cmdBytes, err := util.RunGitProbe(opCtx, repoDir, util.MaxCommandOutputBytes, "diff", "--name-only", "-z", base, target)
+	cmdBytes, err := util.RunGitProbe(opCtx, repoDir, util.MaxCommandOutputBytes,
+		"diff", "--name-status", "--find-renames", "-z", base, target)
 	if err != nil {
-		return nil, err
+		return diffSet{}, err
 	}
-	return parseNullSeparated(cmdBytes.Stdout, maxDiffFiles)
+	return parseNameStatus(cmdBytes.Stdout, maxDiffFiles)
 }
 
-// parseNullSeparated parses null-delimited path strings up to maxItems.
-func parseNullSeparated(raw []byte, maxItems int) ([]string, error) {
-	raw = bytes.TrimRight(raw, "\x00")
+// parseNameStatus parses NUL-delimited git diff --name-status -z output up to maxItems.
+func parseNameStatus(raw []byte, maxItems int) (diffSet, error) {
+	tokens, err := splitNameStatusTokens(raw, maxItems)
+	if err != nil || len(tokens) == 0 {
+		return diffSet{}, err
+	}
+	ds := diffSet{
+		entries: make([]diffEntry, 0, min(len(tokens)/2, maxItems)),
+		byKey:   make(map[string]diffEntry),
+		byDest:  make(map[string]string),
+	}
+	maxTokens := 3*maxItems + 3
+	for i := 0; i < len(tokens) && i < maxTokens; {
+		entry, next, err := consumeNameStatusEntry(tokens, i)
+		if err != nil {
+			return diffSet{}, err
+		}
+		if len(ds.entries) >= maxItems {
+			return diffSet{}, fmt.Errorf("mergecheck: diff exceeds %d changed files", maxItems)
+		}
+		ds.entries = append(ds.entries, entry)
+		ds.byKey[entry.key] = entry
+		if entry.renamed {
+			ds.byDest[entry.newPath] = entry.key
+		}
+		i = next
+	}
+	return ds, nil
+}
+
+// splitNameStatusTokens splits NUL-delimited diff output into bounded non-empty fields.
+func splitNameStatusTokens(raw []byte, maxItems int) ([]string, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
-	parts := bytes.Split(raw, []byte{0})
-	items := make([]string, 0, min(len(parts), maxItems))
-	limit := maxItems + 1
-	for i := 0; i < len(parts) && i <= limit; i++ {
-		str := string(parts[i])
-		if str == "" {
-			continue
-		}
-		if len(items) >= maxItems {
-			return nil, fmt.Errorf("mergecheck: diff exceeds %d changed files", maxItems)
-		}
-		items = append(items, str)
+	if raw[len(raw)-1] != 0 {
+		return nil, errors.New("mergecheck: malformed diff --name-status output (missing trailing NUL)")
 	}
-	return items, nil
+	trimmed := raw[:len(raw)-1]
+	maxTokens := 3*maxItems + 3
+	if bytes.Count(trimmed, []byte{0})+1 > maxTokens {
+		return nil, fmt.Errorf("mergecheck: diff exceeds %d changed files", maxItems)
+	}
+	parts := bytes.Split(trimmed, []byte{0})
+	tokens := make([]string, 0, len(parts))
+	for i := 0; i < len(parts) && i < maxTokens; i++ {
+		s := string(parts[i])
+		if s == "" {
+			return nil, errors.New("mergecheck: empty token in diff --name-status output")
+		}
+		tokens = append(tokens, s)
+	}
+	return tokens, nil
+}
+
+// consumeNameStatusEntry parses one status record starting at index i in tokens.
+func consumeNameStatusEntry(tokens []string, i int) (diffEntry, int, error) {
+	status := tokens[i]
+	if strings.HasPrefix(status, "R") || strings.HasPrefix(status, "C") {
+		if i+2 >= len(tokens) {
+			return diffEntry{}, 0, fmt.Errorf("mergecheck: truncated rename entry %q in diff output", sanitizeTerminalPath(status))
+		}
+		return diffEntry{
+			key:     tokens[i+1],
+			newPath: tokens[i+2],
+			renamed: strings.HasPrefix(status, "R"),
+		}, i + 3, nil
+	}
+	if i+1 >= len(tokens) {
+		return diffEntry{}, 0, fmt.Errorf("mergecheck: truncated status entry %q in diff output", sanitizeTerminalPath(status))
+	}
+	return diffEntry{
+		key:     tokens[i+1],
+		newPath: tokens[i+1],
+		renamed: false,
+	}, i + 2, nil
 }

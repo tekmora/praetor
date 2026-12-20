@@ -352,15 +352,10 @@ func injectDecodedJob(decoded map[string]any, hook, job string, entry map[string
 	commands[job] = entry
 }
 
-// injectPriorMergeCheckJobs adds the pre-commit, pre-merge-commit, and pre-push merge-check jobs to a prior decoded rendering.
+// injectPriorMergeCheckJobs adds the pre-commit and pre-push merge-check jobs to a prior decoded rendering.
 func injectPriorMergeCheckJobs(prior map[string]any) {
 	stagedEntry := map[string]any{"run": lefthookGovernedCommand("merge-check --staged")}
 	injectDecodedJob(prior, "pre-commit", "merge-check", stagedEntry)
-	prior["pre-merge-commit"] = map[string]any{
-		"commands": map[string]any{
-			"merge-check": map[string]any{"run": lefthookGovernedCommand("merge-check --staged")},
-		},
-	}
 	injectDecodedJob(prior, "pre-push", "merge-check", map[string]any{
 		"run":       mergeCheckPrePushCommand(),
 		"use_stdin": true,

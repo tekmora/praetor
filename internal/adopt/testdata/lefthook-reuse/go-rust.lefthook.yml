@@ -49,11 +49,6 @@ pre-commit:
     hiss-audit:
       run: sh .config/lefthook/engine.sh audit --offline
 
-pre-merge-commit:
-  commands:
-    merge-check:
-      run: sh .config/lefthook/engine.sh merge-check --staged
-
 post-commit:
   commands:
     state-sync:

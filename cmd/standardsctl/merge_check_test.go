@@ -257,13 +257,18 @@ func assertMergeCheckCLI(t *testing.T, args []string, wantErr bool, wantText str
 	}
 }
 
-// Positive, Negative, and Boundary: --staged passes with notice outside a merge, passes on a clean
+// Positive, Negative, and Boundary: --staged passes silently outside a merge, passes on a clean
 // staged merge, fails on --ours/--theirs side takes, and rejects combining --staged with --range.
 func TestMergeCheckCommand_StagedMode_3D(t *testing.T) {
 	dir := initMergeCheckCLIRepo(t)
 
 	assertMergeCheckCLI(t, []string{"--dir=" + dir, "--staged", "--range=main..HEAD"}, true, "--staged cannot be combined with --range")
-	assertMergeCheckCLI(t, []string{"--dir=" + dir, "--staged"}, false, "no merge in progress")
+	quietOut, quietErr := captureStdout(t, func() error {
+		return dispatchCommandFrom(context.Background(), "merge-check", []string{"--dir=" + dir, "--staged"})
+	})
+	if quietErr != nil || quietOut != "" {
+		t.Fatalf("expected silent pass outside merge, got err=%v out=%q", quietErr, quietOut)
+	}
 
 	testsupport.RunFixtureGit(t, dir, []string{"merge", "--no-commit", "branch-y"})
 	assertMergeCheckCLI(t, []string{"--dir=" + dir, "--staged"}, false, "[PASS] merge-check:")

@@ -52,16 +52,16 @@ func runMergeCheck(args []string) error {
 		return fmt.Errorf("merge-check: %w", err)
 	}
 
-	return emitMergeCheckResult(res)
+	return emitMergeCheckResult(res, *staged)
 }
 
 // emitMergeCheckResult prints findings, notices, and summary status for a merge-check run.
-func emitMergeCheckResult(res *mergecheck.Result) error {
+func emitMergeCheckResult(res *mergecheck.Result, staged bool) error {
 	for i := 0; i < len(res.Notices) && i < mergecheck.DefaultMaxMerges; i++ {
 		fmt.Println(res.Notices[i])
 	}
 	if res.MergesCount == 0 {
-		if len(res.Notices) == 0 {
+		if !staged && len(res.Notices) == 0 {
 			fmt.Printf("merge-check: no merge commits in range %s\n", res.Range)
 		}
 		return nil
