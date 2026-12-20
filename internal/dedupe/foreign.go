@@ -92,13 +92,9 @@ func scanForeign(ctx context.Context, repoPath string, acrossRoots []string, sco
 	}
 	report.ForeignScanner = scanner
 
-	data, err := executeJscpd(ctx, repoPath, bin, files)
+	duplicates, err := executeJscpd(ctx, repoPath, bin, files, roots)
 	if err != nil {
 		return fmt.Errorf("execute jscpd: %w", err)
-	}
-	duplicates, err := parseJscpdReport(data)
-	if err != nil {
-		return fmt.Errorf("parse jscpd report: %w", err)
 	}
 	groups := mergeDuplicatePairs(duplicates, roots, mainAbs, isCrossRoot)
 	report.ForeignDuplicates = filterDuplicateGroups(groups, repoPath, isCrossRoot)
@@ -214,7 +210,10 @@ func resolveJscpdBinary(ctx context.Context, dir string) (string, string, string
 	return bin, version, ""
 }
 
-func executeJscpd(ctx context.Context, dir, bin string, files []string) (reportData []byte, retErr error) {
+func executeJscpd(ctx context.Context, dir, bin string, files []string, roots []rootMapping) (_ []rawJscpdDuplicate, retErr error) {
+	scanCtx, cancel := context.WithTimeout(ctx, jscpdScanTimeout)
+	defer cancel()
+
 	tmpDir, err := os.MkdirTemp("", "praetor-jscpd-*")
 	if err != nil {
 		return nil, fmt.Errorf("create jscpd temp dir: %w", err)
@@ -236,12 +235,11 @@ func executeJscpd(ctx context.Context, dir, bin string, files []string) (reportD
 		return nil, err
 	}
 
-	args := make([]string, 0, len(files)+3)
-	args = append(args, "-c", cfgPath, "-s")
-	args = append(args, files...)
-
-	scanCtx, cancel := context.WithTimeout(ctx, jscpdScanTimeout)
-	defer cancel()
+	inputs, originals, err := jscpdInputs(scanCtx, tmpDir, files, roots)
+	if err != nil {
+		return nil, fmt.Errorf("prepare jscpd inputs: %w", err)
+	}
+	args := append([]string{"-c", cfgPath, "-s"}, inputs...)
 
 	if _, err := util.RunCommandBytes(scanCtx, dir, bin, maxJscpdReportBytes, args...); err != nil {
 		return nil, fmt.Errorf("run jscpd: %w", err)
@@ -252,7 +250,12 @@ func executeJscpd(ctx context.Context, dir, bin string, files []string) (reportD
 	if err != nil {
 		return nil, fmt.Errorf("read jscpd report: %w", err)
 	}
-	return data, nil
+	duplicates, err := parseJscpdReport(data)
+	if err != nil {
+		return nil, fmt.Errorf("parse jscpd report: %w", err)
+	}
+	restoreJscpdPaths(duplicates, originals)
+	return duplicates, nil
 }
 
 func writeJscpdConfig(path, outputDir string) error {

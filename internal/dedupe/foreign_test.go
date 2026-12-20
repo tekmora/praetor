@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1527,4 +1528,85 @@ func TestForeignScan_Integration_RealBinary(t *testing.T) {
 		t.Fatalf("real jscpd scan failed: %v", err)
 	}
 	verifyRealBinaryReport(t, report)
+}
+
+// Long enough to meet both jscpd thresholds by itself, even inside a function.
+const reuseNotice = `/*
+ * SPDX-FileCopyrightText: 2026 Example contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files, to deal in the software
+ * without restriction, including without limitation the rights to use, copy,
+ * modify, merge, publish, distribute, sublicense, and sell copies, and to
+ * permit persons to whom the software is furnished to do so, subject to the
+ * conditions set out in the licence accompanying this distribution.
+ */
+`
+
+func TestForeignScan_LeadingLicence(t *testing.T) {
+	code := strings.TrimPrefix(realCFixture, "\n")
+	for _, tc := range []struct {
+		name, source string
+		start, end   int
+	}{
+		{"header_only_three_files", reuseNotice, 0, 0},
+		{"below_threshold", reuseNotice + "int value;\n", 0, 0},
+		{"header_and_code", reuseNotice + code, 12, 19},
+		{"body_notice", "void work(void) {\n" + reuseNotice + "}\n", 1, 13},
+		{"no_header", code, 1, 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeFile(t, root, "a.c", tc.source)
+			writeFile(t, root, "b.c", tc.source)
+			if tc.start == 0 {
+				writeFile(t, root, "c.c", tc.source)
+			}
+			report := scanLicenceFixture(t, dedupe.ScanOptions{RepoPath: root})
+			if tc.start == 0 {
+				if !report.Passed || report.ForeignScanned["c"] != 3 || len(report.ForeignDuplicates) != 0 {
+					t.Fatalf("want three clean files, got %+v", report)
+				}
+				return
+			}
+			assertLicenceClone(t, report, []dedupe.FileLocation{
+				{Path: "a.c", Line: tc.start, EndLine: tc.end},
+				{Path: "b.c", Line: tc.start, EndLine: tc.end},
+			})
+		})
+	}
+}
+
+func TestForeignScan_LeadingLicenceAcrossRoots(t *testing.T) {
+	root := t.TempDir()
+	main, other := filepath.Join(root, "first"), filepath.Join(root, "second")
+	code := strings.TrimPrefix(realCFixture, "\n")
+	writeFile(t, main, "same.c", reuseNotice+code)
+	writeFile(t, other, "same.c", code)
+	report := scanLicenceFixture(t, dedupe.ScanOptions{RepoPath: main, AcrossRoots: []string{other}})
+	assertLicenceClone(t, report, []dedupe.FileLocation{
+		{Root: main, Path: "same.c", Line: 12, EndLine: 19},
+		{Root: other, Path: "same.c", Line: 1, EndLine: 8},
+	})
+}
+
+func scanLicenceFixture(t *testing.T, opts dedupe.ScanOptions) *dedupe.DedupeReport {
+	t.Helper()
+	report, err := dedupe.ScanRepoWithOptions(t.Context(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.ForeignSkipped != "" && os.Getenv("PRAETOR_JSCPD_BIN") == "" {
+		t.Skipf("pinned jscpd unavailable: %s", report.ForeignSkipped)
+	}
+	return report
+}
+
+func assertLicenceClone(t *testing.T, report *dedupe.DedupeReport, want []dedupe.FileLocation) {
+	t.Helper()
+	groups := report.ForeignDuplicates
+	if report.Passed || len(groups) != 1 || !slices.Equal(groups[0].Locations, want) {
+		t.Errorf("passed=%v groups=%+v, want one failing pair at %+v", report.Passed, groups, want)
+	}
 }
