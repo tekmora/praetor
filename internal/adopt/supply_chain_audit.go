@@ -279,9 +279,11 @@ func slsaLevelRemedy(declared int) string {
 	switch {
 	case declared >= forge.SLSABuildL3:
 		return "Level 3 needs the build and its provenance in an isolated reusable workflow: a reusable workflow of " +
-			"this repository whose job builds the artefacts and then runs actions/attest-build-provenance, or the SLSA " +
-			"GitHub generator (slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@<vX.Y.Z>); " +
-			"an attestation signed in the caller's build job, or over an artefact downloaded from another job, is Level 2."
+			"this repository whose own attestation job runs without build or user run: steps and attests artefacts " +
+			"from its own build job (needs plus actions/download-artifact or digest outputs), or the SLSA GitHub " +
+			"generator (slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@<vX.Y.Z>); " +
+			"an attestation signed in the caller workflow, in a job that runs build steps, or over artefacts from " +
+			"outside the reusable workflow's build job is Level 2."
 	case declared == forge.SLSABuildL2:
 		return "Level 2 needs provenance signed on the hosted runner, such as actions/attest-build-provenance in the release job."
 	default:

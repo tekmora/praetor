@@ -42,11 +42,24 @@ func releaseSteps(steps string) string {
 	return "on:\n  push:\n    tags: ['v*']\njobs:\n  release:\n    runs-on: ubuntu-latest\n    steps:\n" + steps
 }
 
+// Workflow fragments shared across the HISS-11 provenance and signing cases.
 const (
 	directAttestation = "      - run: make dist\n      - uses: actions/attest-build-provenance@v4\n        with:\n          subject-path: dist/*\n"
 	cosignSignBlob    = "      - run: cosign sign-blob --yes --bundle c.sigstore.json dist/checksums.txt\n"
 	syftSBOM          = "      - run: syft dir:dist -o spdx-json=sbom.spdx.json\n"
 	generatorCall     = "  provenance:\n    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0\n"
+	// reusableReleaseCall invokes the repository's local reusable build workflow on a tag push.
+	reusableReleaseCall = "on:\n  push:\n    tags: ['v*']\njobs:\n  build:\n    uses: ./.github/workflows/build.yml\n"
+	// sameJobReusableBuild builds and attests in one job, which leaves id-token: write reachable from build steps (Level 2).
+	sameJobReusableBuild = "on: workflow_call\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n" + directAttestation
+	// isolatedReusableBuild uploads a named artefact from its build job and attests it in a needed attestation job without build steps (Level 3).
+	isolatedReusableBuild = "on: workflow_call\njobs:\n" +
+		"  build:\n    runs-on: ubuntu-latest\n    steps:\n" +
+		"      - run: make dist\n" +
+		"      - uses: actions/upload-artifact@v7\n        with:\n          name: dist\n          path: dist\n" +
+		"  attest:\n    needs: [build]\n    runs-on: ubuntu-latest\n    steps:\n" +
+		"      - uses: actions/download-artifact@v8\n        with:\n          name: dist\n          path: dist\n" +
+		"      - uses: actions/attest-build-provenance@v4\n        with:\n          subject-path: dist/*\n"
 )
 
 // Positive: each declaration the workflows meet passes, and the pass line states that the
@@ -60,16 +73,16 @@ func TestAuditSupplyChainPassesWhatTheWorkflowsMeasure(t *testing.T) {
 		"Level 2 with a direct attestation": {
 			map[string]string{".github/workflows/release.yml": releaseSteps(directAttestation)},
 			supplyChainPolicy(2, false, false), "SLSA Build Level 2 declared, Level 2 measured from release.yml"},
+		"Level 2 through a same-job reusable workflow": {
+			map[string]string{".github/workflows/release.yml": reusableReleaseCall, ".github/workflows/build.yml": sameJobReusableBuild},
+			supplyChainPolicy(2, false, false), "SLSA Build Level 2 declared, Level 2 measured from release.yml"},
 		"Level 3 through the SLSA generator": {
 			map[string]string{".github/workflows/release.yml": releaseSteps(cosignSignBlob+syftSBOM) + generatorCall},
 			supplyChainPolicy(3, true, true),
 			"SLSA Build Level 3 declared, Level 3 measured from release.yml; cosign signing in release.yml; SBOM generated in release.yml"},
 		"Level 3 through a reusable workflow of the repository": {
-			map[string]string{
-				".github/workflows/release.yml": "on:\n  push:\n    tags: ['v*']\njobs:\n  build:\n    uses: ./.github/workflows/build.yml\n",
-				".github/workflows/build.yml":   "on: workflow_call\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n" + directAttestation,
-			},
-			supplyChainPolicy(3, false, false), "Level 3 measured from release.yml"},
+			map[string]string{".github/workflows/release.yml": reusableReleaseCall, ".github/workflows/build.yml": isolatedReusableBuild},
+			supplyChainPolicy(3, false, false), "SLSA Build Level 3 declared, Level 3 measured from release.yml"},
 		"a measured level above the declared one": {
 			map[string]string{".github/workflows/release.yml": releaseSteps(directAttestation)},
 			supplyChainPolicy(1, false, false), "SLSA Build Level 1 declared, Level 2 measured"},
@@ -99,7 +112,14 @@ func TestAuditSupplyChainFailsDeclarationsAboveTheMeasurement(t *testing.T) {
 		"Level 3 declared over a direct attestation": {
 			map[string]string{".github/workflows/release.yml": releaseSteps(directAttestation)},
 			supplyChainPolicy(3, false, false),
-			[]string{"declares SLSA Build Level 3 but the workflows reach Level 2 (.github/workflows/release.yml)", "isolated reusable workflow"}},
+			[]string{"declares SLSA Build Level 3 but the workflows reach Level 2 (.github/workflows/release.yml)",
+				"isolated reusable workflow", "own attestation job runs without build or user run: steps and attests artefacts from its own build job"}},
+		"Level 3 declared over a same-job reusable workflow": {
+			map[string]string{".github/workflows/release.yml": reusableReleaseCall, ".github/workflows/build.yml": sameJobReusableBuild},
+			supplyChainPolicy(3, false, false),
+			[]string{"declares SLSA Build Level 3 but the workflows reach Level 2 (.github/workflows/release.yml)",
+				"own attestation job runs without build or user run: steps and attests artefacts from its own build job",
+				"Not credited: release.yml: ./.github/workflows/build.yml: its attestation is Level 2, because build steps run in the attesting job"}},
 		"Level 3 declared over another repository's reusable workflow": {
 			map[string]string{".github/workflows/release.yml": "on: push\njobs:\n  build:\n    uses: acme/shared/.github/workflows/build.yml@v1\n"},
 			supplyChainPolicy(3, false, false),
