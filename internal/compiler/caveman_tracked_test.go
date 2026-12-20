@@ -11,8 +11,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
+	"unicode"
 
 	"github.com/cordanaLLM/praetor/internal/testsupport"
 )
@@ -228,7 +231,8 @@ func assertAgentErrContains(t *testing.T, label string, err, target error, want 
 // skip-worktree/executable/untracked acceptance, and count caps for trackedPersonaNames and
 // trackedSkillNames.
 func TestTrackedAgentNames_Boundary(t *testing.T) {
-	gotEmpty, emptyErr := trackedPersonaNames(t.Context(), "", nil, 2)
+	dir := t.TempDir()
+	gotEmpty, emptyErr := trackedPersonaNames(t.Context(), dir, nil, 2)
 	assertAgentNames(t, "empty persona listing", gotEmpty, emptyErr, nil)
 	personaOut := strings.Join([]string{
 		stagedRecord("100644", ".agents/agents/z.md"),
@@ -238,9 +242,9 @@ func TestTrackedAgentNames_Boundary(t *testing.T) {
 		stagedRecord("100644", ".agents/agents/notes.txt"),
 		stagedRecord("100644", ".AGENTS/agents/fold.MD"),
 	}, "\x00") + "\x00"
-	gotPersonas, err := trackedPersonaNames(t.Context(), "", []byte(personaOut), 2)
+	gotPersonas, err := trackedPersonaNames(t.Context(), dir, []byte(personaOut), 2)
 	assertAgentNames(t, "trackedPersonaNames", gotPersonas, err, []string{"a.md", "z.md"})
-	_, capErr := trackedPersonaNames(t.Context(), "", []byte(personaOut), 1)
+	_, capErr := trackedPersonaNames(t.Context(), dir, []byte(personaOut), 1)
 	assertAgentErrContains(t, "trackedPersonaNames cap", capErr, nil, "holds more than 1 files")
 
 	skillOut := strings.Join([]string{
@@ -250,9 +254,9 @@ func TestTrackedAgentNames_Boundary(t *testing.T) {
 		stagedRecord("100644", ".agents/skills/alpha/skill.md"),
 		stagedRecord("100644", ".agents/skills/SKILL.md"),
 	}, "\x00") + "\x00"
-	gotSkills, err := trackedSkillNames(t.Context(), "", []byte(skillOut), 2)
+	gotSkills, err := trackedSkillNames(t.Context(), dir, []byte(skillOut), 2)
 	assertAgentNames(t, "trackedSkillNames", gotSkills, err, []string{"alpha", "zeta"})
-	_, skillCapErr := trackedSkillNames(t.Context(), "", []byte(skillOut), 1)
+	_, skillCapErr := trackedSkillNames(t.Context(), dir, []byte(skillOut), 1)
 	assertAgentErrContains(t, "trackedSkillNames cap", skillCapErr, nil, "holds more than 1 skills")
 }
 
@@ -275,14 +279,16 @@ func TestTrackedAgentNames_Negative_FailsClosedOnMalformedIndex(t *testing.T) {
 		"empty staged path": {"H 100644 " + oid + " 0\t\x00", "malformed git index entry"},
 		"conflict tag M":    {"M 100644 " + oid + " 1\t.agents/agents/a.md\x00", "unmerged git index entry"},
 		"conflict stage 2":  {"H 100644 " + oid + " 2\t.agents/agents/a.md\x00", "unmerged git index entry"},
+		"conflict stage 3":  {"H 100644 " + oid + " 3\t.agents/agents/a.md\x00", "unmerged git index entry"},
 		"unsupported mode":  {"H 040000 " + oid + " 0\t.agents/agents/a.md\x00", "unsupported git index mode"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			if _, err := trackedPersonaNames(t.Context(), "", []byte(tc.raw), 10); err == nil || !strings.Contains(err.Error(), tc.want) {
+			dir := t.TempDir()
+			if _, err := trackedPersonaNames(t.Context(), dir, []byte(tc.raw), 10); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("trackedPersonaNames(%s) = %v; want %q", name, err, tc.want)
 			}
-			if _, err := trackedSkillNames(t.Context(), "", []byte(tc.raw), 10); err == nil || !strings.Contains(err.Error(), tc.want) {
+			if _, err := trackedSkillNames(t.Context(), dir, []byte(tc.raw), 10); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("trackedSkillNames(%s) = %v; want %q", name, err, tc.want)
 			}
 		})
@@ -292,26 +298,26 @@ func TestTrackedAgentNames_Negative_FailsClosedOnMalformedIndex(t *testing.T) {
 // TestTrackedAgentNames_Boundary_RecordBoundControlCharsAndCancel verifies the listing record
 // cap, terminal control-character quoting in error paths, and context cancellation.
 func TestTrackedAgentNames_Boundary_RecordBoundControlCharsAndCancel(t *testing.T) {
+	dir := t.TempDir()
 	over := strings.Repeat("? .agents/other\x00", maxAgentListingRecords+1)
 	if _, err := parseAgentListing([]byte(over)); err == nil || !strings.Contains(err.Error(), "more than the bound") {
 		t.Fatalf("over-bound listing = %v; want bound error", err)
 	}
 	ctrl := stagedRecord("120000", ".agents/skills/evil\x1b[31m") + "\x00"
-	_, err := trackedSkillNames(t.Context(), "", []byte(ctrl), 10)
+	_, err := trackedSkillNames(t.Context(), dir, []byte(ctrl), 10)
 	if !errors.Is(err, errSkillDirSymlink) || strings.Contains(err.Error(), "\x1b") || !strings.Contains(err.Error(), `\x1b`) {
 		t.Fatalf("control-char path not escaped: %v", err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	valid := stagedRecord("100644", ".agents/agents/a.md") + "\x00"
-	if _, err := trackedPersonaNames(ctx, "", []byte(valid), 10); !errors.Is(err, context.Canceled) {
+	if _, err := trackedPersonaNames(ctx, dir, []byte(valid), 10); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled context = %v; want context.Canceled", err)
 	}
 }
 
-// stageAgentLink creates a relative symlink at linkRel pointing to targetRel inside root and
-// stages linkRel into the Git index.
-func stageAgentLink(t *testing.T, root, linkRel, targetRel string) {
+// untrackedAgentLink creates an unstaged relative symlink at linkRel pointing to targetRel inside root.
+func untrackedAgentLink(t *testing.T, root, linkRel, targetRel string) {
 	t.Helper()
 	linkPath := filepath.Join(root, filepath.FromSlash(linkRel))
 	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a fixture directory needs the owner search bit; 0o700 is least privilege
@@ -319,7 +325,25 @@ func stageAgentLink(t *testing.T, root, linkRel, targetRel string) {
 		t.Fatal(err)
 	}
 	symlinkOrSkip(t, filepath.FromSlash(targetRel), linkPath)
+}
+
+// stageAgentLink creates a relative symlink at linkRel pointing to targetRel inside root and
+// stages linkRel into the Git index.
+func stageAgentLink(t *testing.T, root, linkRel, targetRel string) {
+	t.Helper()
+	untrackedAgentLink(t, root, linkRel, targetRel)
 	testsupport.RunFixtureGit(t, root, []string{"add", "--", linkRel})
+}
+
+// assertNoControlChars verifies err is non-nil and contains no raw control character.
+func assertNoControlChars(t *testing.T, label string, err error) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("%s = nil; want error", label)
+	}
+	if strings.ContainsFunc(err.Error(), unicode.IsControl) {
+		t.Fatalf("%s holds raw control byte: %q", label, err.Error())
+	}
 }
 
 // TestLintAgentSources_Negative_RefusesTrackedSymlinks verifies that tracked symlinks at or
@@ -393,20 +417,19 @@ func TestLintAgentSources_Negative_RefusesGitlinks(t *testing.T) {
 		t.Fatalf("expected 160000 gitlink, got %q", staged)
 	}
 	wantSkill := CanonicalSkillsRel + "/submod"
-	if _, err := LintCanonicalSkillFiles(t.Context(), root); err == nil || !strings.Contains(err.Error(), wantSkill) {
-		t.Fatalf("LintCanonicalSkillFiles = %v; want refusal naming %s", err, wantSkill)
-	}
-	if _, err := AuditAgentSources(t.Context(), root, filepath.Join(root, "AGENTS.md")); err == nil || !strings.Contains(err.Error(), wantSkill) {
-		t.Fatalf("AuditAgentSources = %v; want refusal naming %s", err, wantSkill)
-	}
+	_, skillErr := LintCanonicalSkillFiles(t.Context(), root)
+	assertAgentErrContains(t, "LintCanonicalSkillFiles", skillErr, errAgentGitlink, wantSkill)
+	_, auditErr := AuditAgentSources(t.Context(), root, filepath.Join(root, "AGENTS.md"))
+	assertAgentErrContains(t, "AuditAgentSources skill", auditErr, errAgentGitlink, wantSkill)
 
 	personaRoot := trackedAgentFixture(t, "", nil, nil)
 	oid := strings.Repeat("1", 40)
 	testsupport.RunFixtureGit(t, personaRoot, []string{"update-index", "--add", "--cacheinfo", "160000," + oid + "," + CanonicalAgentsRel + "/submod"})
 	wantPersona := CanonicalAgentsRel + "/submod"
-	if _, err := LintCanonicalPersonas(t.Context(), personaRoot); err == nil || !strings.Contains(err.Error(), wantPersona) {
-		t.Fatalf("LintCanonicalPersonas = %v; want refusal naming %s", err, wantPersona)
-	}
+	_, personaErr := LintCanonicalPersonas(t.Context(), personaRoot)
+	assertAgentErrContains(t, "LintCanonicalPersonas", personaErr, errAgentGitlink, wantPersona)
+	_, personaAuditErr := AuditAgentSources(t.Context(), personaRoot, filepath.Join(personaRoot, "AGENTS.md"))
+	assertAgentErrContains(t, "AuditAgentSources persona", personaAuditErr, errAgentGitlink, wantPersona)
 }
 
 // TestLintCanonicalSkillFiles_Negative_NonGitMissingSkillEntry verifies that a skill directory
@@ -486,7 +509,7 @@ func TestLintAgentSources_Negative_UntrackedSymlinksAndNestedRepos(t *testing.T)
 	}
 
 	containerGitlink := stagedRecord("160000", CanonicalSkillsRel) + "\x00"
-	if _, err := trackedSkillNames(t.Context(), "", []byte(containerGitlink), 10); !errors.Is(err, errAgentGitlink) || !strings.Contains(err.Error(), CanonicalSkillsRel) {
+	if _, err := trackedSkillNames(t.Context(), t.TempDir(), []byte(containerGitlink), 10); !errors.Is(err, errAgentGitlink) || !strings.Contains(err.Error(), CanonicalSkillsRel) {
 		t.Fatalf("container gitlink = %v; want errAgentGitlink naming %s", err, CanonicalSkillsRel)
 	}
 }
@@ -533,4 +556,224 @@ func TestLintAgentSources_Boundary_UntrackedLstatBranches(t *testing.T) {
 	if _, err := trackedSkillNames(t.Context(), linkedParent, []byte("? .agents/skills/readme\x00"), 10); err == nil {
 		t.Fatal("symlinked .agents parent must fail checkUntrackedDirectSkillChild")
 	}
+}
+
+// TestLintAgentSources_Negative_EmptyRootRefusesUntrackedSymlinks verifies that passing an
+// empty rootDir normalises to the process working directory and refuses untracked symlinks.
+func TestLintAgentSources_Negative_EmptyRootRefusesUntrackedSymlinks(t *testing.T) {
+	skillRoot := trackedAgentFixture(t, "", map[string]string{"real-skill/SKILL.md": lintProseAgents}, nil)
+	untrackedAgentLink(t, skillRoot, CanonicalSkillsRel+"/linked", "../../real-skill")
+	t.Chdir(skillRoot)
+	_, sErr := LintCanonicalSkillFiles(t.Context(), "")
+	assertAgentErrContains(t, "empty root skill symlink", sErr, errSkillDirSymlink, CanonicalSkillsRel+"/linked")
+	_, sAuditErr := AuditAgentSources(t.Context(), "", "AGENTS.md")
+	assertAgentErrContains(t, "empty root audit skill symlink", sAuditErr, errSkillDirSymlink, CanonicalSkillsRel+"/linked")
+
+	personaRoot := trackedAgentFixture(t, "", map[string]string{"real.md": lintProseAgents}, nil)
+	untrackedAgentLink(t, personaRoot, CanonicalAgentsRel+"/linked.md", "../../real.md")
+	t.Chdir(personaRoot)
+	_, pErr := LintCanonicalPersonas(t.Context(), "")
+	assertAgentErrContains(t, "empty root persona symlink", pErr, errPersonaNotRegular, CanonicalAgentsRel+"/linked.md")
+	_, pAuditErr := AuditAgentSources(t.Context(), "", "AGENTS.md")
+	assertAgentErrContains(t, "empty root audit persona symlink", pAuditErr, errPersonaNotRegular, CanonicalAgentsRel+"/linked.md")
+
+	cleanRoot := trackedAgentFixture(t, "", map[string]string{
+		"sub/AGENTS.md":               lintTerseAgents,
+		CanonicalAgentsRel + "/ok.md": lintTerseAgents,
+		CanonicalSkillRel("ok-skill"): lintTerseAgents,
+	}, nil)
+	t.Chdir(cleanRoot)
+	line, cleanErr := AuditAgentSources(t.Context(), "", "AGENTS.md")
+	if cleanErr != nil || !strings.Contains(line, "[PASS] 1 nested AGENTS.md, 1 personas and 1 skills passed the caveman lint") {
+		t.Fatalf("clean empty root AuditAgentSources = %q, %v", line, cleanErr)
+	}
+}
+
+// TestLintAgentSources_Negative_EscapesControlCharsInNames verifies that persona names, skill
+// names, and nested context paths holding ESC bytes never emit raw control bytes in errors.
+func TestLintAgentSources_Negative_EscapesControlCharsInNames(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows filesystems reject ASCII control characters (0x00-0x1F) in paths")
+	}
+	badPersona := "evil-\x1b[31m.md"
+	badSkill := "evil-\x1b[31m"
+	root := trackedAgentFixture(t, "", map[string]string{
+		CanonicalAgentsRel + "/" + badPersona: lintProseAgents,
+		CanonicalSkillRel(badSkill):           lintProseAgents,
+		"sub-\x1b[31m/AGENTS.md":              lintProseAgents,
+	}, nil)
+	_, pErr := LintCanonicalPersonas(t.Context(), root)
+	assertNoControlChars(t, "persona ESC", pErr)
+	assertAgentErrContains(t, "persona ESC", pErr, nil, `\x1b[31m`)
+
+	_, sErr := LintCanonicalSkillFiles(t.Context(), root)
+	assertNoControlChars(t, "skill prose ESC", sErr)
+	assertAgentErrContains(t, "skill prose ESC", sErr, ErrAgentTextProse, `\x1b[31m`)
+
+	_, nErr := lintNestedContexts(t.Context(), root, filepath.Join(root, "AGENTS.md"))
+	assertNoControlChars(t, "nested prose ESC", nErr)
+	assertAgentErrContains(t, "nested prose ESC", nErr, ErrNestedContextProse, `\x1b[31m`)
+
+	outside := t.TempDir()
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a fixture directory needs the owner search bit; 0o700 is least privilege
+	if err := os.MkdirAll(filepath.Join(outside, filepath.FromSlash(CanonicalSkillsRel), badSkill), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, mErr := LintCanonicalSkillFiles(t.Context(), outside)
+	assertNoControlChars(t, "missing skill ESC", mErr)
+	assertAgentErrContains(t, "missing skill ESC", mErr, fs.ErrNotExist, `\x1b[31m`)
+
+	linkRoot := trackedAgentFixture(t, "", map[string]string{"real.md": lintTerseAgents}, nil)
+	untrackedAgentLink(t, linkRoot, CanonicalSkillRel(badSkill), "../../../real.md")
+	_, lErr := LintCanonicalSkillFiles(t.Context(), linkRoot)
+	assertNoControlChars(t, "untracked skill entry symlink ESC", lErr)
+	assertAgentErrContains(t, "untracked skill entry symlink ESC", lErr, nil, `\x1b[31m`)
+}
+
+// TestLintAgentSources_Negative_EscapesControlCharsInProbeAndStage verifies that Git probe
+// rootDir and stderr diagnostics plus non-digit index stage fields emit no raw control bytes.
+func TestLintAgentSources_Negative_EscapesControlCharsInProbeAndStage(t *testing.T) {
+	oid := strings.Repeat("a", 40)
+	for name, stage := range map[string]string{"esc": "1\x1b[31m", "alpha": "x", "four": "4", "two-digit": "10"} {
+		raw := "H 100644 " + oid + " " + stage + "\t.agents/agents/a.md\x00"
+		_, err := trackedPersonaNames(t.Context(), t.TempDir(), []byte(raw), 10)
+		assertNoControlChars(t, "stage "+name, err)
+		assertAgentErrContains(t, "stage "+name, err, nil, "malformed git index entry")
+	}
+	_, stderrErr := runTrackedFilesProbe(t.Context(), t.TempDir(), "canonical skills", maxAgentListingBytes, "--bad-\x1b[32m")
+	assertNoControlChars(t, "probe stderr ESC", stderrErr)
+	assertAgentErrContains(t, "probe stderr preview", stderrErr, nil, "bad-.[32m")
+
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows filesystems reject ASCII control characters (0x00-0x1F) in paths")
+	}
+	dangling := filepath.Join(t.TempDir(), "root-\x1b[31m")
+	writeOutputFixture(t, filepath.Join(dangling, ".git"), "gitdir: bad-\x1b[32m\n")
+	_, pErr := LintCanonicalPersonas(t.Context(), dangling)
+	assertNoControlChars(t, "probe personas ESC", pErr)
+	assertAgentErrContains(t, "probe personas rootDir", pErr, nil, `\x1b[31m`)
+	_, sErr := LintCanonicalSkillFiles(t.Context(), dangling)
+	assertNoControlChars(t, "probe skills ESC", sErr)
+	_, nErr := ListNestedContextFiles(t.Context(), dangling)
+	assertNoControlChars(t, "probe nested ESC", nErr)
+}
+
+// TestLintCanonicalPersonas_Negative_DirectoryNamedMdAgreesGitAndNonGit verifies that a
+// directory named foo.md under .agents/agents holding files fails with errPersonaNotRegular
+// across non-Git, Git tracked, and Git untracked paths.
+func TestLintCanonicalPersonas_Negative_DirectoryNamedMdAgreesGitAndNonGit(t *testing.T) {
+	want := CanonicalAgentsRel + "/foo.md: " + errPersonaNotRegular.Error()
+	outside := t.TempDir()
+	writeOutputFixture(t, filepath.Join(outside, filepath.FromSlash(CanonicalAgentsRel), "foo.md", "nested.txt"), "notes\n")
+	_, nonGitErr := LintCanonicalPersonas(t.Context(), outside)
+	assertAgentErrContains(t, "non-Git foo.md dir", nonGitErr, errPersonaNotRegular, want)
+
+	trackedRoot := trackedAgentFixture(t, "", map[string]string{CanonicalAgentsRel + "/foo.md/nested.txt": "notes\n"}, nil)
+	_, trackedErr := LintCanonicalPersonas(t.Context(), trackedRoot)
+	assertAgentErrContains(t, "Git tracked foo.md dir", trackedErr, errPersonaNotRegular, want)
+	_, trackedAudit := AuditAgentSources(t.Context(), trackedRoot, filepath.Join(trackedRoot, "AGENTS.md"))
+	assertAgentErrContains(t, "Git tracked audit foo.md dir", trackedAudit, errPersonaNotRegular, want)
+
+	untrackedRoot := trackedAgentFixture(t, "", nil, map[string]string{CanonicalAgentsRel + "/foo.md/nested.txt": "notes\n"})
+	_, untrackedErr := LintCanonicalPersonas(t.Context(), untrackedRoot)
+	assertAgentErrContains(t, "Git untracked foo.md dir", untrackedErr, errPersonaNotRegular, want)
+
+	escListing := stagedRecord("100644", CanonicalAgentsRel+"/foo-\x1b[31m.md/nested.txt") + "\x00"
+	_, escErr := trackedPersonaNames(t.Context(), t.TempDir(), []byte(escListing), 10)
+	assertNoControlChars(t, "foo.md dir ESC", escErr)
+	assertAgentErrContains(t, "foo.md dir ESC", escErr, errPersonaNotRegular, `\x1b[31m`)
+}
+
+// TestLintAgentSources_Boundary_CancelledAndExpiredContext verifies that LintCanonicalPersonas
+// and LintCanonicalSkillFiles propagate cancelled and expired contexts inside and outside Git.
+func TestLintAgentSources_Boundary_CancelledAndExpiredContext(t *testing.T) {
+	gitRoot := trackedAgentFixture(t, "", map[string]string{
+		CanonicalAgentsRel + "/clean.md": lintTerseAgents,
+		CanonicalSkillRel("clean"):       lintTerseAgents,
+	}, nil)
+	nonGitRoot := t.TempDir()
+	writeOutputFixture(t, filepath.Join(nonGitRoot, filepath.FromSlash(CanonicalAgentsRel), "clean.md"), lintTerseAgents)
+	writeOutputFixture(t, filepath.Join(nonGitRoot, filepath.FromSlash(CanonicalSkillRel("clean"))), lintTerseAgents)
+
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, expireCancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer expireCancel()
+
+	for label, root := range map[string]string{"git": gitRoot, "non-git": nonGitRoot} {
+		_, cpErr := LintCanonicalPersonas(cancelled, root)
+		assertAgentErrContains(t, label+" cancelled personas", cpErr, context.Canceled, "")
+		_, csErr := LintCanonicalSkillFiles(cancelled, root)
+		assertAgentErrContains(t, label+" cancelled skills", csErr, context.Canceled, "")
+		_, epErr := LintCanonicalPersonas(expired, root)
+		assertAgentErrContains(t, label+" expired personas", epErr, context.DeadlineExceeded, "")
+		_, esErr := LintCanonicalSkillFiles(expired, root)
+		assertAgentErrContains(t, label+" expired skills", esErr, context.DeadlineExceeded, "")
+	}
+}
+
+// TestLintAgentSources_Negative_RefusesUntrackedNestedRepoAndLinks covers an untracked nested
+// repository under .agents/agents, untracked container symlinks, and an untracked symlinked
+// SKILL.md end to end.
+func TestLintAgentSources_Negative_RefusesUntrackedNestedRepoAndLinks(t *testing.T) {
+	nestedRoot := trackedAgentFixture(t, "", nil, nil)
+	nestedPersona := filepath.Join(nestedRoot, filepath.FromSlash(CanonicalAgentsRel), "nested-untracked")
+	writeOutputFixture(t, filepath.Join(nestedPersona, "AGENTS.md"), lintProseAgents)
+	testsupport.InitGitRepoWithOrigin(t, nestedPersona, "")
+	_, nErr := LintCanonicalPersonas(t.Context(), nestedRoot)
+	assertAgentErrContains(t, "untracked nested repo persona", nErr, errAgentGitlink, CanonicalAgentsRel+"/nested-untracked")
+
+	t.Run("untracked .agents symlink", func(t *testing.T) {
+		root := trackedAgentFixture(t, "", map[string]string{"real/skills/bad/SKILL.md": lintProseAgents}, nil)
+		untrackedAgentLink(t, root, ".agents", "real")
+		_, pErr := LintCanonicalPersonas(t.Context(), root)
+		assertAgentErrContains(t, "LintCanonicalPersonas", pErr, errPathComponentNotDir, "read .agents/agents")
+		_, sErr := LintCanonicalSkillFiles(t.Context(), root)
+		assertAgentErrContains(t, "LintCanonicalSkillFiles", sErr, errPathComponentNotDir, "read .agents/skills")
+	})
+	t.Run("untracked .agents/agents and .agents/skills symlinks", func(t *testing.T) {
+		pRoot := trackedAgentFixture(t, "", map[string]string{"real-agents/bad.md": lintProseAgents}, nil)
+		untrackedAgentLink(t, pRoot, CanonicalAgentsRel, "../real-agents")
+		_, pErr := LintCanonicalPersonas(t.Context(), pRoot)
+		assertAgentErrContains(t, "LintCanonicalPersonas", pErr, errPathComponentNotDir, "read .agents/agents")
+
+		sRoot := trackedAgentFixture(t, "", map[string]string{"real-skills/bad/SKILL.md": lintProseAgents}, nil)
+		untrackedAgentLink(t, sRoot, CanonicalSkillsRel, "../real-skills")
+		_, sErr := LintCanonicalSkillFiles(t.Context(), sRoot)
+		assertAgentErrContains(t, "LintCanonicalSkillFiles", sErr, errPathComponentNotDir, "read .agents/skills")
+	})
+	t.Run("untracked symlinked SKILL.md", func(t *testing.T) {
+		root := trackedAgentFixture(t, "", map[string]string{"real.md": lintTerseAgents}, nil)
+		untrackedAgentLink(t, root, CanonicalSkillRel("linked-entry"), "../../../real.md")
+		_, sErr := LintCanonicalSkillFiles(t.Context(), root)
+		assertAgentErrContains(t, "LintCanonicalSkillFiles", sErr, nil, "source must be regular")
+		_, auditErr := AuditAgentSources(t.Context(), root, filepath.Join(root, "AGENTS.md"))
+		assertAgentErrContains(t, "AuditAgentSources", auditErr, nil, "source must be regular")
+	})
+}
+
+// TestLintAgentSources_Negative_RefusesTrackedNonEntrySymlinks verifies that tracked symlinks
+// at .agents/skills/NAME/other and non-.md paths under .agents/agents fail closed.
+func TestLintAgentSources_Negative_RefusesTrackedNonEntrySymlinks(t *testing.T) {
+	skillRoot := trackedAgentFixture(t, "", map[string]string{
+		CanonicalSkillRel("clean"): lintTerseAgents,
+		"real.txt":                 "notes\n",
+	}, nil)
+	stageAgentLink(t, skillRoot, CanonicalSkillsRel+"/clean/other", "../../../real.txt")
+	wantSkill := CanonicalSkillsRel + "/clean/other: " + errSkillDirSymlink.Error()
+	_, sErr := LintCanonicalSkillFiles(t.Context(), skillRoot)
+	assertAgentErrContains(t, "tracked non-entry skill symlink", sErr, errSkillDirSymlink, wantSkill)
+	_, sAudit := AuditAgentSources(t.Context(), skillRoot, filepath.Join(skillRoot, "AGENTS.md"))
+	assertAgentErrContains(t, "audit tracked non-entry skill symlink", sAudit, errSkillDirSymlink, wantSkill)
+
+	personaRoot := trackedAgentFixture(t, "", map[string]string{
+		CanonicalAgentsRel + "/clean.md": lintTerseAgents,
+		"real.txt":                       "notes\n",
+	}, nil)
+	stageAgentLink(t, personaRoot, CanonicalAgentsRel+"/notes", "../../real.txt")
+	wantPersona := CanonicalAgentsRel + "/notes: " + errPersonaNotRegular.Error()
+	_, pErr := LintCanonicalPersonas(t.Context(), personaRoot)
+	assertAgentErrContains(t, "tracked non-md persona symlink", pErr, errPersonaNotRegular, wantPersona)
+	_, pAudit := AuditAgentSources(t.Context(), personaRoot, filepath.Join(personaRoot, "AGENTS.md"))
+	assertAgentErrContains(t, "audit tracked non-md persona symlink", pAudit, errPersonaNotRegular, wantPersona)
 }

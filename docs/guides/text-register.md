@@ -793,7 +793,11 @@ file under `.agents/agents/*.md` and `.agents/skills/*/SKILL.md` (`compiler.Lint
 `internal/compiler/caveman_gate.go`). Inside a Git work tree `compiler.LintCanonicalPersonas` and
 `compiler.LintCanonicalSkillFiles` ask Git (`git --literal-pathspecs ls-files -z -t --stage --others
 --exclude-standard -- .agents` through `util.RunGitProbe`), so tracked and new untracked sources are
-linted, gitignored leftovers are skipped, symlinks and gitlinks under `.agents` fail closed, and a
+linted, gitignored leftovers are skipped, gitlinks and nested Git repositories at `.agents`,
+`.agents/agents`, `.agents/skills` or anywhere below those two surfaces fail closed, tracked
+symlinks at `.agents`, `.agents/agents`, `.agents/skills` or anywhere below those two surfaces
+plus untracked container symlinks, non-regular `.agents/agents/*.md` entries, symlinked
+`.agents/skills/<name>` directories and symlinked `SKILL.md` files fail closed, and a
 tracked file deleted from the working tree without staging is not counted; outside a Git work tree
 they fall back to the directory walk. No opt-out, same as AGENTS.md itself: personas and
 skills are agent-only text under `SurfaceContext`, not an emission surface a manifest can

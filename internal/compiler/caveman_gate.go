@@ -1,11 +1,11 @@
 package compiler
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path"
 	"path/filepath"
 	"slices"
@@ -86,26 +86,43 @@ func LintCanonicalPersonas(ctx context.Context, rootDir string) (int, error) {
 // lintCanonicalPersonas runs LintCanonicalPersonas over the persona names list returns. A
 // tracked persona absent from the working tree holds no text and is not counted.
 func lintCanonicalPersonas(ctx context.Context, rootDir string, list lintNameLister) (int, error) {
-	names, tracked, err := list(ctx, rootDir)
+	resolvedRoot, err := resolveAgentRoot(ctx, rootDir)
 	if err != nil {
 		return 0, err
 	}
+	names, tracked, err := list(ctx, resolvedRoot)
+	if err != nil {
+		return 0, sanitizeControlError(err)
+	}
 	linted := 0
 	for i := 0; i < len(names) && i < maxAgentProjections; i++ {
-		data, err := readCanonicalAgent(ctx, rootDir, names[i])
-		if tracked && errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
+		present, err := lintOneCanonicalPersona(ctx, resolvedRoot, names[i], tracked)
 		if err != nil {
 			return 0, err
 		}
-		label := filepath.Join(CanonicalAgentsRel, names[i])
-		if _, err := LintAgentText(label, string(data)); err != nil {
-			return 0, err
+		if present {
+			linted++
 		}
-		linted++
 	}
 	return linted, nil
+}
+
+// lintOneCanonicalPersona reads and lints one persona file below rootDir, reporting whether it
+// exists on disk. A tracked persona deleted without staging holds no text and is skipped.
+func lintOneCanonicalPersona(ctx context.Context, rootDir, name string, tracked bool) (bool, error) {
+	rel := CanonicalAgentsRel + "/" + name
+	data, err := readConfinedText(ctx, rootDir, rel)
+	if tracked && errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read persona %s: %w", safeAgentPath(rel), sanitizeControlError(err))
+	}
+	label := safeAgentPath(filepath.Join(CanonicalAgentsRel, name))
+	if _, err := LintAgentText(label, string(data)); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // isPinnedSkillExempt checks whether skillName has a valid pin record that matches an upstream
@@ -114,9 +131,10 @@ func lintCanonicalPersonas(ctx context.Context, rootDir string, list lintNameLis
 // the skill is linted as an own skill. If a manifest entry exists with differing commit, tag,
 // or repo, or if file hashes do not match, it returns (false, error).
 func isPinnedSkillExempt(skillName, skillDir string, policy *config.SkillsPolicy) (bool, error) {
+	safeName := safeAgentPath(skillName)
 	record, exists, err := caveman.ReadSkillPinRecord(skillDir)
 	if err != nil {
-		return false, fmt.Errorf("canonical skill %s: %w", skillName, err)
+		return false, fmt.Errorf("canonical skill %s: %w", safeName, sanitizeControlError(err))
 	}
 	if !exists {
 		return false, nil
@@ -127,10 +145,11 @@ func isPinnedSkillExempt(skillName, skillDir string, policy *config.SkillsPolicy
 	}
 	if !record.MatchesUpstream(src.Repo, src.Tag, src.Commit) {
 		return false, fmt.Errorf("canonical skill %s: manifest entry (%s@%s %s) does not match pin record (%s@%s %s)",
-			skillName, src.Repo, src.Tag, src.Commit, record.Repo, record.Tag, record.Commit)
+			safeName, safeAgentPath(src.Repo), safeAgentPath(src.Tag), safeAgentPath(src.Commit),
+			safeAgentPath(record.Repo), safeAgentPath(record.Tag), safeAgentPath(record.Commit))
 	}
 	if _, err := caveman.VerifySkillPin(skillDir); err != nil {
-		return false, fmt.Errorf("canonical skill %s: %w", skillName, err)
+		return false, fmt.Errorf("canonical skill %s: %w", safeName, sanitizeControlError(err))
 	}
 	return true, nil
 }
@@ -147,17 +166,21 @@ func LintCanonicalSkillFiles(ctx context.Context, rootDir string) (int, error) {
 
 // lintCanonicalSkillFiles runs LintCanonicalSkillFiles over the skill names list returns.
 func lintCanonicalSkillFiles(ctx context.Context, rootDir string, list lintNameLister) (int, error) {
-	names, tracked, err := list(ctx, rootDir)
+	resolvedRoot, err := resolveAgentRoot(ctx, rootDir)
 	if err != nil {
 		return 0, err
 	}
-	policy, err := config.LoadSkillsPolicy(rootDir)
+	names, tracked, err := list(ctx, resolvedRoot)
 	if err != nil {
-		return 0, err
+		return 0, sanitizeControlError(err)
+	}
+	policy, err := config.LoadSkillsPolicy(resolvedRoot)
+	if err != nil {
+		return 0, sanitizeControlError(err)
 	}
 	linted := 0
 	for i := 0; i < len(names) && i < maxSkillProjections; i++ {
-		present, err := lintOneCanonicalSkill(ctx, rootDir, names[i], tracked, policy)
+		present, err := lintOneCanonicalSkill(ctx, resolvedRoot, names[i], tracked, policy)
 		if err != nil {
 			return 0, err
 		}
@@ -179,18 +202,19 @@ func lintOneCanonicalSkill(ctx context.Context, rootDir, name string, tracked bo
 	}
 	data, exists, err := ReadCanonicalSkill(ctx, rootDir, name)
 	if err != nil {
-		return false, err
+		return false, sanitizeControlError(err)
 	}
 	if !exists {
 		if tracked {
 			return false, nil
 		}
-		return false, fmt.Errorf("read canonical skill %s: %s: %w", name, CanonicalSkillRel(name), fs.ErrNotExist)
+		return false, fmt.Errorf("read canonical skill %s: %s: %w",
+			safeAgentPath(name), safeAgentPath(CanonicalSkillRel(name)), fs.ErrNotExist)
 	}
 	if exempt {
 		return true, nil
 	}
-	label := filepath.Join(CanonicalSkillsRel, name, SkillEntryName)
+	label := safeAgentPath(filepath.Join(CanonicalSkillsRel, name, SkillEntryName))
 	if _, err := LintAgentText(label, string(data)); err != nil {
 		return false, err
 	}
@@ -211,11 +235,11 @@ func listTrackedAgentNames(
 	defer cancel()
 	inRepository, err := util.GitWorktreePresent(probeCtx, rootDir)
 	if err != nil {
-		return nil, false, fmt.Errorf("list %s: detect Git work tree: %w", what, err)
+		return nil, false, fmt.Errorf("list %s: detect Git work tree: %w", what, sanitizeControlError(err))
 	}
 	if !inRepository {
 		names, walkErr := walk(ctx, rootDir)
-		return names, false, walkErr
+		return names, false, sanitizeControlError(walkErr)
 	}
 	out, err := runTrackedFilesProbe(probeCtx, rootDir, what, maxAgentListingBytes,
 		"--literal-pathspecs", "ls-files", "-z", "-t", "--stage", "--others", "--exclude-standard",
@@ -245,8 +269,13 @@ func listLintSkills(ctx context.Context, rootDir string) ([]string, bool, error)
 func runTrackedFilesProbe(ctx context.Context, rootDir, what string, maxBytes int, args ...string) ([]byte, error) {
 	result, err := util.RunGitProbe(ctx, rootDir, maxBytes, args...)
 	if err != nil {
-		return nil, fmt.Errorf("list %s: git ls-files in %s: %w: %.512s", what, rootDir, err,
-			bytes.TrimSpace(result.Stderr))
+		preview := util.BodyPreview(result.Stderr)
+		if preview == "" {
+			return nil, fmt.Errorf("list %s: git ls-files in %s: %w",
+				what, safeAgentPath(rootDir), sanitizeControlError(err))
+		}
+		return nil, fmt.Errorf("list %s: git ls-files in %s: %w: %s",
+			what, safeAgentPath(rootDir), sanitizeControlError(err), preview)
 	}
 	return result.Stdout, nil
 }
@@ -297,7 +326,7 @@ func parseAgentListingRecord(raw string) (agentListingEntry, error) {
 func parseStagedAgentRecord(tag byte, staged string) (agentListingEntry, error) {
 	meta, rel, ok := strings.Cut(staged, "\t")
 	fields := strings.Fields(meta)
-	if !ok || len(fields) != 3 || !util.ValidGitObjectID(fields[1]) || rel == "" {
+	if !ok || len(fields) != 3 || !util.ValidGitObjectID(fields[1]) || !isGitIndexStage(fields[2]) || rel == "" {
 		return agentListingEntry{}, fmt.Errorf("malformed git index entry %q", staged)
 	}
 	if tag == 'M' || fields[2] != "0" {
@@ -307,6 +336,11 @@ func parseStagedAgentRecord(tag byte, staged string) (agentListingEntry, error) 
 		return agentListingEntry{}, fmt.Errorf("unsupported git index mode %q for %q", fields[0], rel)
 	}
 	return agentListingEntry{mode: fields[0], path: rel}, nil
+}
+
+// isGitIndexStage reports whether stage is a valid single-digit Git index stage (0..3).
+func isGitIndexStage(stage string) bool {
+	return len(stage) == 1 && stage[0] >= '0' && stage[0] <= '3'
 }
 
 // isSupportedAgentIndexMode reports whether mode is a valid Git index entry mode.
@@ -320,6 +354,50 @@ func safeAgentPath(rel string) string {
 		return strconv.Quote(rel)
 	}
 	return rel
+}
+
+// safeTextError replaces raw control characters in an error message while keeping its unwrap chain.
+type safeTextError struct {
+	text string
+	err  error
+}
+
+// Error returns the control-character-safe error text.
+func (e safeTextError) Error() string { return e.text }
+
+// Unwrap returns the underlying error so errors.Is and errors.As inspect it unchanged.
+func (e safeTextError) Unwrap() error { return e.err }
+
+// sanitizeControlError escapes raw control bytes or invalid UTF-8 in err's message while
+// preserving its unwrap chain, so helpers outside caveman_gate.go cannot leak terminal escapes.
+func sanitizeControlError(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if utf8.ValidString(msg) && !strings.ContainsFunc(msg, unicode.IsControl) {
+		return err
+	}
+	quoted := strconv.Quote(msg)
+	return safeTextError{text: quoted[1 : len(quoted)-1], err: err}
+}
+
+// resolveAgentRoot checks ctx and normalises an empty rootDir to the process working directory.
+func resolveAgentRoot(ctx context.Context, rootDir string) (string, error) {
+	if ctx == nil {
+		return "", errors.New("agent source lint requires a context")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if rootDir != "" {
+		return rootDir, nil
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", fmt.Errorf("resolve working directory: %w", sanitizeControlError(err))
+	}
+	return wd, nil
 }
 
 // isGitlinkOrNestedRepo reports whether entry is a stage-0 gitlink (160000) or an untracked
@@ -343,17 +421,18 @@ func checkSurfaceContainerEntry(surfaceDir string, entry agentListingEntry) (boo
 
 // lstatAgentLeaf inspects rel below rootDir without following any symlink along rel.
 func lstatAgentLeaf(ctx context.Context, rootDir, rel string) (mode fs.FileMode, exists bool, err error) {
-	if rootDir == "" {
-		return 0, false, nil
+	resolvedRoot, err := resolveAgentRoot(ctx, rootDir)
+	if err != nil {
+		return 0, false, err
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, contextopt.MaxDuration)
 	defer cancel()
-	dir, leaf, err := openOutputParent(probeCtx, rootDir, rel)
+	dir, leaf, err := openOutputParent(probeCtx, resolvedRoot, rel)
 	if errors.Is(err, fs.ErrNotExist) {
 		return 0, false, nil
 	}
 	if err != nil {
-		return 0, false, err
+		return 0, false, sanitizeControlError(err)
 	}
 	defer func() { err = errors.Join(err, dir.Close()) }()
 	info, err := dir.Lstat(leaf)
@@ -361,7 +440,7 @@ func lstatAgentLeaf(ctx context.Context, rootDir, rel string) (mode fs.FileMode,
 		return 0, false, nil
 	}
 	if err != nil {
-		return 0, false, err
+		return 0, false, sanitizeControlError(err)
 	}
 	return info.Mode(), true, nil
 }
@@ -447,11 +526,26 @@ func selectPersonaEntry(ctx context.Context, rootDir string, entry agentListingE
 	if entry.mode == "120000" {
 		return "", false, fmt.Errorf("%s: %w", safeAgentPath(entry.path), errPersonaNotRegular)
 	}
-	if strings.Contains(rest, "/") || !strings.HasSuffix(rest, ".md") {
-		return "", false, nil
+	name, keep, err := classifyPersonaRel(rest)
+	if err != nil || !keep {
+		return "", false, err
 	}
 	if err := checkUntrackedPersona(ctx, rootDir, entry); err != nil {
 		return "", false, err
+	}
+	return name, true, nil
+}
+
+// classifyPersonaRel classifies a path relative to CanonicalAgentsRel into a direct .md
+// persona file name, a skipped non-persona path, or a directory-named-.md refusal matching
+// personaNames outside Git.
+func classifyPersonaRel(rest string) (string, bool, error) {
+	first, _, hasSlash := strings.Cut(rest, "/")
+	if !strings.HasSuffix(first, ".md") {
+		return "", false, nil
+	}
+	if hasSlash {
+		return "", false, fmt.Errorf("%s: %w", safeAgentPath(CanonicalAgentsRel+"/"+first), errPersonaNotRegular)
 	}
 	return rest, true, nil
 }
@@ -502,11 +596,31 @@ func selectSkillEntry(ctx context.Context, rootDir string, entry agentListingEnt
 	if entry.mode == "120000" {
 		return "", false, trackedSkillSymlinkError(rest, entry.path)
 	}
-	if entry.untracked && !strings.Contains(rest, "/") {
-		return "", false, checkUntrackedDirectSkillChild(ctx, rootDir, entry.path)
+	if entry.untracked {
+		return selectUntrackedSkillEntry(ctx, rootDir, rest, entry.path)
 	}
 	name, ok := directSkillEntryName(rest)
 	return name, ok, nil
+}
+
+// selectUntrackedSkillEntry validates one untracked path under CanonicalSkillsRel, refusing an
+// untracked symlinked skill directory or symlinked SKILL.md entry.
+func selectUntrackedSkillEntry(ctx context.Context, rootDir, rest, rel string) (string, bool, error) {
+	if !strings.Contains(rest, "/") {
+		return "", false, checkUntrackedDirectSkillChild(ctx, rootDir, rel)
+	}
+	name, ok := directSkillEntryName(rest)
+	if !ok {
+		return "", false, nil
+	}
+	mode, exists, err := lstatAgentLeaf(ctx, rootDir, rel)
+	if err != nil {
+		return "", false, fmt.Errorf("read %s: %w", CanonicalSkillsRel, err)
+	}
+	if exists && !mode.IsRegular() {
+		return "", false, trackedSkillSymlinkError(rest, rel)
+	}
+	return name, true, nil
 }
 
 // trackedSkillSymlinkError returns the canonical refusal for an indexed symlink under
@@ -549,16 +663,20 @@ func ListNestedContextFiles(ctx context.Context, rootDir string) ([]string, erro
 
 // listNestedContextFiles is ListNestedContextFiles under the cap limit.
 func listNestedContextFiles(ctx context.Context, rootDir string, limit int) ([]string, error) {
+	resolvedRoot, err := resolveAgentRoot(ctx, rootDir)
+	if err != nil {
+		return nil, err
+	}
 	probeCtx, cancel := context.WithTimeout(ctx, util.GitProbeTimeout)
 	defer cancel()
-	inRepository, err := util.GitWorktreePresent(probeCtx, rootDir)
+	inRepository, err := util.GitWorktreePresent(probeCtx, resolvedRoot)
 	if err != nil {
-		return nil, fmt.Errorf("list nested %s: detect Git work tree: %w", contextFileName, err)
+		return nil, fmt.Errorf("list nested %s: detect Git work tree: %w", contextFileName, sanitizeControlError(err))
 	}
 	if !inRepository {
 		return nil, nil
 	}
-	out, err := runTrackedFilesProbe(probeCtx, rootDir, "nested "+contextFileName,
+	out, err := runTrackedFilesProbe(probeCtx, resolvedRoot, "nested "+contextFileName,
 		(limit+2)*nestedContextPathBytes,
 		"ls-files", "-z", "--cached", "--deduplicate", "--", nestedContextPathspec)
 	if err != nil {
@@ -621,17 +739,21 @@ func (v nestedContextVerdict) err() error {
 // or an unstaged deletion leaves it, holds no text and is not counted. It returns the number of
 // files linted.
 func lintNestedContexts(ctx context.Context, rootDir, source string) (int, error) {
-	paths, err := ListNestedContextFiles(ctx, rootDir)
+	resolvedRoot, err := resolveAgentRoot(ctx, rootDir)
+	if err != nil {
+		return 0, err
+	}
+	paths, err := ListNestedContextFiles(ctx, resolvedRoot)
 	if err != nil {
 		return 0, err
 	}
 	skip := absolutePath(source)
 	var verdict nestedContextVerdict
 	for i := 0; i < len(paths) && i < MaxNestedContextFiles; i++ {
-		if skip != "" && absolutePath(filepath.Join(rootDir, filepath.FromSlash(paths[i]))) == skip {
+		if skip != "" && absolutePath(filepath.Join(resolvedRoot, filepath.FromSlash(paths[i]))) == skip {
 			continue
 		}
-		present, finding, err := lintNestedContext(ctx, rootDir, paths[i])
+		present, finding, err := lintNestedContext(ctx, resolvedRoot, paths[i])
 		if err != nil {
 			return 0, err
 		}
@@ -654,13 +776,13 @@ func lintNestedContext(ctx context.Context, rootDir, rel string) (present bool, 
 		return false, "", nil
 	}
 	if err != nil {
-		return false, "", fmt.Errorf("read nested %s: %w", rel, err)
+		return false, "", fmt.Errorf("read nested %s: %w", safeAgentPath(rel), sanitizeControlError(err))
 	}
 	report, _ := CheckContextText(string(data), caveman.Options{Kind: caveman.KindContext})
 	if report.Passed() {
 		return true, "", nil
 	}
-	return true, describeLintFindings(filepath.FromSlash(rel), report.Findings), nil
+	return true, describeLintFindings(safeAgentPath(filepath.FromSlash(rel)), report.Findings), nil
 }
 
 // absolutePath returns p made absolute, or "" when p is empty or does not resolve.
@@ -696,11 +818,15 @@ func (l agentSourceLint) summary() string {
 // per failed surface, so one run names each fix. compile-context, compile-context --verify
 // (lintAgentText), the CLI audit and the MCP standards_audit (AuditAgentSources) all run it.
 func lintAgentSources(ctx context.Context, rootDir, source string) (agentSourceLint, []error) {
+	resolvedRoot, err := resolveAgentRoot(ctx, rootDir)
+	if err != nil {
+		return agentSourceLint{}, []error{err}
+	}
 	var lint agentSourceLint
 	var nestedErr, personaErr, skillErr error
-	lint.nested, nestedErr = lintNestedContexts(ctx, rootDir, source)
-	lint.personas, personaErr = LintCanonicalPersonas(ctx, rootDir)
-	lint.skills, skillErr = LintCanonicalSkillFiles(ctx, rootDir)
+	lint.nested, nestedErr = lintNestedContexts(ctx, resolvedRoot, source)
+	lint.personas, personaErr = LintCanonicalPersonas(ctx, resolvedRoot)
+	lint.skills, skillErr = LintCanonicalSkillFiles(ctx, resolvedRoot)
 	failures := slices.DeleteFunc([]error{nestedErr, personaErr, skillErr}, func(err error) bool { return err == nil })
 	return lint, failures
 }
