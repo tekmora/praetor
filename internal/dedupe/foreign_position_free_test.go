@@ -428,3 +428,145 @@ func TestRekeyDuplicateGroupHashes_3D(t *testing.T) {
 		t.Errorf("DuplicateGroupHashes = %v, want [aaaa bbbb]", got)
 	}
 }
+
+// TestForeignHashSharedFirstLocationDeterministicOrdinals verifies two groups sharing their base hash and first
+// location receive deterministic ordinals across 50 runs in both input orders, plus later-location and EndLine ties.
+func TestForeignHashSharedFirstLocationDeterministicOrdinals(t *testing.T) {
+	pairEarly := fragmentPair("shared body", "b.py", 10, "a.py", 10, 10)
+	pairLate := fragmentPair("shared body", "b.py", 50, "a.py", 10, 10)
+	wantEarly := groupHashes([]rawJscpdDuplicate{pairEarly})[0]
+	var wantLate string
+	for run := 0; run < 50; run++ {
+		pairs := []rawJscpdDuplicate{pairEarly, pairLate}
+		if run%2 == 1 {
+			pairs = []rawJscpdDuplicate{pairLate, pairEarly}
+		}
+		earlyHash, lateHash := secondLocationHashes(t, mergeDuplicatePairs(pairs, positionRoots, "fixture", false))
+		if wantLate == "" {
+			wantLate = lateHash
+		}
+		if earlyHash != wantEarly || lateHash != wantLate || earlyHash == lateHash {
+			t.Fatalf("run %d: early=%s late=%s, want early=%s late=%s", run, earlyHash, lateHash, wantEarly, wantLate)
+		}
+	}
+	assertLocationBeforeTieBreakers(t)
+}
+
+// secondLocationHashes extracts the hashes of the two groups keyed by their second location start line (10 vs 50).
+func secondLocationHashes(t *testing.T, groups []DuplicateGroup) (earlyHash, lateHash string) {
+	t.Helper()
+	if len(groups) != 2 {
+		t.Fatalf("groups = %d, want 2", len(groups))
+	}
+	for i := 0; i < len(groups); i++ {
+		if len(groups[i].Locations) != 2 {
+			t.Fatalf("group %d locations = %+v, want 2 locations", i, groups[i].Locations)
+		}
+		switch groups[i].Locations[1].Line {
+		case 10:
+			earlyHash = groups[i].Hash
+		case 50:
+			lateHash = groups[i].Hash
+		default:
+			t.Fatalf("unexpected second location line %d", groups[i].Locations[1].Line)
+		}
+	}
+	return earlyHash, lateHash
+}
+
+// assertLocationBeforeTieBreakers checks EndLine, slice length and PriorHash tie-breakers when earlier fields match.
+func assertLocationBeforeTieBreakers(t *testing.T) {
+	t.Helper()
+	truncatedEnd := []FileLocation{{Path: "a.py", Line: 10, EndLine: 18}, {Path: "b.py", Line: 20, EndLine: 28}}
+	longEnd := []FileLocation{{Path: "a.py", Line: 10, EndLine: 19}, {Path: "b.py", Line: 20, EndLine: 28}}
+	extraLoc := append(append([]FileLocation{}, truncatedEnd...), FileLocation{Path: "c.py", Line: 30, EndLine: 38})
+	if !locationBefore(truncatedEnd, longEnd) || locationBefore(longEnd, truncatedEnd) {
+		t.Error("locationBefore must order smaller EndLine before larger EndLine")
+	}
+	if !locationBefore(truncatedEnd, extraLoc) || locationBefore(extraLoc, truncatedEnd) {
+		t.Error("locationBefore must order shorter prefix slice before longer slice")
+	}
+	groups := []DuplicateGroup{
+		{Hash: "samebase", PriorHash: "ffff", Locations: truncatedEnd},
+		{Hash: "samebase", PriorHash: "0000", Locations: truncatedEnd},
+	}
+	numberEqualGroups(groups)
+	first := DuplicateGroup{Hash: "samebase", PriorHash: "0000", Locations: truncatedEnd}
+	single := []DuplicateGroup{first}
+	numberEqualGroups(single)
+	if groups[1].Hash != single[0].Hash {
+		t.Errorf("lower PriorHash group got %s, want ordinal-0 hash %s", groups[1].Hash, single[0].Hash)
+	}
+}
+
+// TestForeignHashSwappedPairEndpoints gives the same position-free hash when jscpd swaps FirstFile and SecondFile,
+// while keeping prior_hash unchanged.
+func TestForeignHashSwappedPairEndpoints(t *testing.T) {
+	forward := fragmentPair("swapped body", "a.py", 10, "b.py", 40, 8)
+	swapped := fragmentPair("swapped body", "b.py", 40, "a.py", 10, 8)
+	forwardGroup := mergeDuplicatePairs([]rawJscpdDuplicate{forward}, positionRoots, "fixture", false)[0]
+	swappedGroup := mergeDuplicatePairs([]rawJscpdDuplicate{swapped}, positionRoots, "fixture", false)[0]
+	if forwardGroup.Hash != swappedGroup.Hash {
+		t.Errorf("swapped pair changed hash: forward=%s swapped=%s", forwardGroup.Hash, swappedGroup.Hash)
+	}
+	if forwardGroup.PriorHash == swappedGroup.PriorHash {
+		t.Errorf("prior_hash must stay order-sensitive as released: both=%s", forwardGroup.PriorHash)
+	}
+}
+
+// TestForeignHashCrossRootAcrossSpellings keeps cross-root group hashes and equal-group ordinals identical whether the
+// main root is spelled "." (sorting before "/b/other") or "/c/main" (sorting after "/b/other").
+func TestForeignHashCrossRootAcrossSpellings(t *testing.T) {
+	const (
+		mainAbs  = "/c/main"
+		otherAbs = "/b/other"
+	)
+	rootsDot := []rootMapping{{raw: otherAbs, abs: otherAbs}, {raw: ".", abs: mainAbs}}
+	rootsAbs := []rootMapping{{raw: otherAbs, abs: otherAbs}, {raw: mainAbs, abs: mainAbs}}
+	rootsRel := []rootMapping{{raw: "../b/other", abs: otherAbs}, {raw: ".", abs: mainAbs}}
+
+	single := []rawJscpdDuplicate{crossRootPair(mainAbs, "a.py", 10, otherAbs, "b.py", 10, 10)}
+	dotHash := mergeDuplicatePairs(single, rootsDot, mainAbs, true)[0].Hash
+	absHash := mergeDuplicatePairs(single, rootsAbs, mainAbs, true)[0].Hash
+	relHash := mergeDuplicatePairs(single, rootsRel, mainAbs, true)[0].Hash
+	if dotHash != absHash || dotHash != relHash {
+		t.Fatalf("cross-root hash varied with root spelling: dot=%s abs=%s rel=%s", dotHash, absHash, relHash)
+	}
+
+	twins := []rawJscpdDuplicate{
+		crossRootPair(mainAbs, "a.py", 10, otherAbs, "b.py", 50, 10),
+		crossRootPair(mainAbs, "a.py", 50, otherAbs, "b.py", 10, 10),
+	}
+	dotGroups := mergeDuplicatePairs(twins, rootsDot, mainAbs, true)
+	absGroups := mergeDuplicatePairs(twins, rootsAbs, mainAbs, true)
+	if crossRootMainLine10Hash(t, dotGroups) != crossRootMainLine10Hash(t, absGroups) {
+		t.Errorf("cross-root twin ordinal flipped across root spellings: dot=%+v abs=%+v", dotGroups, absGroups)
+	}
+}
+
+// crossRootPair constructs one cross-root rawJscpdDuplicate with absolute paths under two roots.
+func crossRootPair(rootA, relA string, startA int, rootB, relB string, startB, lines int) rawJscpdDuplicate {
+	return rawJscpdDuplicate{
+		Format:     "python",
+		Lines:      lines,
+		Tokens:     40,
+		Fragment:   "cross root fragment",
+		FirstFile:  rawJscpdFile{Name: rootA + "/" + relA, Start: startA, End: startA + lines - 1},
+		SecondFile: rawJscpdFile{Name: rootB + "/" + relB, Start: startB, End: startB + lines - 1},
+	}
+}
+
+// crossRootMainLine10Hash returns the hash of the cross-root group whose a.py location starts at line 10.
+func crossRootMainLine10Hash(t *testing.T, groups []DuplicateGroup) string {
+	t.Helper()
+	for i := 0; i < len(groups); i++ {
+		for j := 0; j < len(groups[i].Locations); j++ {
+			loc := groups[i].Locations[j]
+			if loc.Path == "a.py" && loc.Line == 10 {
+				return groups[i].Hash
+			}
+		}
+	}
+	t.Fatalf("no a.py:10 group in %+v", groups)
+	return ""
+}

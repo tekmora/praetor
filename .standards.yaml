@@ -1120,7 +1120,7 @@ exceptions:
     expires: "2027-03-22"
   - rule: "HISS-19"
     path: "scripts/test_sync_github_wiki.py"
-    fingerprint: "b9fd415832ea"
+    fingerprint: "682427496bc7"
     category: "D"
     reason: "category D: planted parallel test cases within one test module until shared helpers land (#161)"
     entered: "2026-11-22"
