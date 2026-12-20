@@ -49,6 +49,7 @@ func jscpdInputs(ctx context.Context, dir string, files []string, roots []rootMa
 
 type jscpdInput struct {
 	path string
+	root string
 	rel  string
 	data []byte
 }
@@ -77,7 +78,7 @@ func readJscpdInput(ctx context.Context, path string, roots []rootMapping) (jscp
 	if errors.Is(err, util.ErrFileTooLarge) {
 		return jscpdInput{}, nil
 	}
-	return jscpdInput{path: target, rel: loc.Path, data: data}, err
+	return jscpdInput{path: target, root: loc.Root, rel: loc.Path, data: data}, err
 }
 
 // jscpdTarget mirrors jscpd's absolute-mode canonicalization within the
@@ -111,9 +112,14 @@ func jscpdTarget(path, root string) (string, os.FileInfo, error) {
 	return path, info, err
 }
 
-// mirrorJscpdInputs stages each target once, retaining its original path for reports.
+// mirrorJscpdInputs stages each target once. In absolute mode jscpd orders
+// and reports files by canonical path, even when only the root is a symlink.
 func mirrorJscpdInputs(ctx context.Context, dir string, files []string, roots []rootMapping) ([]string, map[string]string, error) {
 	dir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	resolved, err := canonicalJscpdRoots(ctx, roots)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -127,9 +133,10 @@ func mirrorJscpdInputs(ctx context.Context, dir string, files []string, roots []
 		if input.path == "" {
 			continue
 		}
+		original := filepath.Join(resolved[input.root], input.rel)
 		rel := filepath.Join("inputs", input.rel)
 		if len(roots) > 1 {
-			rel = jscpdAcrossPath(input.path)
+			rel = jscpdAcrossPath(original)
 		}
 		staged := filepath.Join(dir, rel)
 		if _, exists := originals[staged]; exists {
@@ -139,7 +146,7 @@ func mirrorJscpdInputs(ctx context.Context, dir string, files []string, roots []
 			return nil, nil, fmt.Errorf("stage %q: %w", input.path, err)
 		}
 		inputs = append(inputs, staged)
-		originals[staged] = input.path
+		originals[staged] = original
 	}
 	return inputs, originals, nil
 }

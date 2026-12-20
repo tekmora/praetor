@@ -251,6 +251,9 @@ func TestForeignScan_Negative_ScannedForeignExceptionWithoutDuplicateIsStale(t *
 // PRAETOR_JSCPD_BIN at os.Args[0] and sets testsupport.FakeJscpdEnv.
 func TestMain(m *testing.M) {
 	if code, ran := testsupport.RunFakeJscpdIfRequested("jscpd " + dedupe.JscpdVersion); ran {
+		if mode := os.Getenv(mirrorModeEnv); mode != "" && code == 0 && slices.Contains(os.Args, "-s") {
+			os.Exit(recordMirrorInput(mode))
+		}
 		os.Exit(code)
 	}
 	os.Exit(m.Run())

@@ -41,39 +41,85 @@ func TestJscpdMixedHeadersPreserveGroups(t *testing.T) {
 		}
 	}
 	roots := []rootMapping{{raw: root, abs: root}}
-	assertJscpdGroups(t, ctx, root, bin, files, roots)
+	assertJscpdGroups(t, ctx, root, bin, files, roots, 2)
 	t.Run("oversized", func(t *testing.T) {
 		large := filepath.Join(root, "large.py")
 		data := []byte(first + strings.Repeat(" ", maxJscpdInputBytes))
 		if err := os.WriteFile(large, data, util.SecureFilePerm); err != nil {
 			t.Fatal(err)
 		}
-		assertJscpdGroups(t, ctx, root, bin, append(files, large), roots)
+		assertJscpdGroups(t, ctx, root, bin, append(files, large), roots, 2)
 	})
 	t.Run("in_root_alias", func(t *testing.T) {
 		link := filepath.Join(root, "alias.py")
 		if err := os.Symlink("a.py", link); err != nil {
 			t.Skipf("symlinks unavailable: %v", err)
 		}
-		assertJscpdGroups(t, ctx, root, bin, append(files, link), roots)
-		assertJscpdGroups(t, ctx, root, bin, []string{link, files[1], files[2]}, roots)
+		assertJscpdGroups(t, ctx, root, bin, append(files, link), roots, 2)
+		assertJscpdGroups(t, ctx, root, bin, []string{link, files[1], files[2]}, roots, 2)
 	})
+	checkJscpdRootPaths(t, ctx, root, bin, first)
+}
+
+// canonicalTestPath accounts for symlinks in the platform's temporary directory.
+func canonicalTestPath(t *testing.T, path string) string {
+	t.Helper()
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return real
+}
+
+// checkJscpdRootPaths moves the same two clone members through a root alias.
+// The alias sorts after the across root, while its target sorts before it.
+func checkJscpdRootPaths(t *testing.T, ctx context.Context, root, bin, body string) {
+	t.Helper()
+	real, other := canonicalTestPath(t, root), canonicalTestPath(t, t.TempDir())
+	if err := util.WriteFileConfined(other, "a.py", []byte(body), util.SecureFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(canonicalTestPath(t, t.TempDir()), "alias")
+	linkErr := os.Symlink(real, alias)
+	for _, tc := range []struct{ name, main, plain string }{
+		{"ordinary", real, real},
+		{"symlink", alias, alias},
+		{"across", alias, other},
+	} {
+		t.Run("root_paths/"+tc.name, func(t *testing.T) {
+			if tc.main == alias && linkErr != nil {
+				t.Skipf("symlinks unavailable: %v", linkErr)
+			}
+			roots, _, _, err := normalizeScanRoots(tc.main, []string{tc.plain})
+			if err != nil {
+				t.Fatal(err)
+			}
+			files := []string{filepath.Join(tc.plain, "a.py"), filepath.Join(tc.main, "b.py")}
+			assertJscpdGroups(t, ctx, tc.main, bin, files, roots, 1)
+		})
+	}
 }
 
 // assertJscpdGroups compares clone hashes and locations from direct and staged scans.
-func assertJscpdGroups(t *testing.T, ctx context.Context, root, bin string, files []string, roots []rootMapping) {
+func assertJscpdGroups(t *testing.T, ctx context.Context, root, bin string, files []string, roots []rootMapping, minGroups int) {
 	t.Helper()
 	direct, err := runJscpd(ctx, root, bin, t.TempDir(), files)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !slices.ContainsFunc(direct, func(pair rawJscpdDuplicate) bool {
+		return pair.FirstFile.Name != pair.SecondFile.Name
+	}) {
+		t.Fatal("direct scan found no clone spanning two files")
+	}
 	staged, err := executeJscpd(ctx, root, bin, files, roots)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := mergeDuplicatePairs(direct, roots, root, false)
-	got := mergeDuplicatePairs(staged, roots, root, false)
-	if len(want) < 2 || !reflect.DeepEqual(got, want) {
+	across := len(roots) > 1
+	want := mergeDuplicatePairs(direct, roots, root, across)
+	got := mergeDuplicatePairs(staged, roots, root, across)
+	if len(want) < minGroups || !reflect.DeepEqual(got, want) {
 		t.Fatalf("staged groups = %+v, direct groups = %+v", got, want)
 	}
 }
@@ -144,7 +190,7 @@ func checkJscpdSkip(t *testing.T, root, bad string, mirror bool) {
 		t.Fatalf("inputs = %q, err = %v, want only keep.py", inputs, err)
 	}
 	if mirror {
-		if !maps.Equal(originals, map[string]string{inputs[0]: keep}) {
+		if !maps.Equal(originals, map[string]string{inputs[0]: canonicalTestPath(t, keep)}) {
 			t.Fatalf("unexpected mirror: %v", originals)
 		}
 		assertJscpdInput(t, inputs[0], []byte("         \nprint(42)\n"))
@@ -175,7 +221,9 @@ func TestJscpdInputsMirrorAtByteLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(inputs) != 2 || !maps.Equal(originals, map[string]string{inputs[0]: files[0], inputs[1]: files[1]}) {
+	if len(inputs) != 2 || !maps.Equal(originals, map[string]string{
+		inputs[0]: canonicalTestPath(t, files[0]), inputs[1]: canonicalTestPath(t, files[1]),
+	}) {
 		t.Fatalf("incomplete mirror: %q, originals %v", inputs, originals)
 	}
 	if inputs[0] != filepath.Join(filepath.Dir(inputs[1]), rel) || inputs[1] == files[1] {

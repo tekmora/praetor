@@ -21,6 +21,7 @@ import (
 
 const (
 	maxJscpdReportBytes = 16 << 20
+	maxForeignScanRoots = 1000
 	maxForeignScanFiles = 100000
 	maxDuplicatePairs   = 100000
 	jscpdVersionTimeout = 10 * time.Second
@@ -113,7 +114,7 @@ func normalizeScanRoots(repoPath string, acrossRoots []string) ([]rootMapping, s
 	roots := []rootMapping{mainMapping}
 	seen := map[string]bool{cleanMain: true}
 
-	for i := 0; i < len(acrossRoots) && i < 1000; i++ {
+	for i := 0; i < len(acrossRoots) && i < maxForeignScanRoots; i++ {
 		r := acrossRoots[i]
 		absR, err := filepath.Abs(r)
 		if err != nil {
@@ -170,7 +171,7 @@ func appendForeignScope(root string, scope sourceScope, files []string, skipped 
 // collectAcrossRootsFiles appends each extra root's non-generated foreign files to files and adds the generated
 // files it left out to skipped.
 func collectAcrossRootsFiles(ctx context.Context, mainAbs string, roots []rootMapping, files []string, skipped int) ([]string, int, error) {
-	for i := 0; i < len(roots) && i < 1000; i++ {
+	for i := 0; i < len(roots) && i < maxForeignScanRoots; i++ {
 		r := roots[i]
 		if r.abs == mainAbs {
 			continue
@@ -210,7 +211,25 @@ func resolveJscpdBinary(ctx context.Context, dir string) (string, string, string
 	return bin, version, ""
 }
 
-// executeJscpd runs jscpd against staged or direct inputs under a bounded timeout and restores original file paths on returned duplicates.
+// canonicalJscpdRoots resolves each scan root once for the mirror. Keep the
+// lexical mappings intact for confined reads and direct-scan report handling.
+func canonicalJscpdRoots(ctx context.Context, roots []rootMapping) (map[string]string, error) {
+	resolved := make(map[string]string, len(roots))
+	for i := 0; i < len(roots) && i < maxForeignScanRoots; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		root := roots[i]
+		real, err := filepath.EvalSymlinks(root.abs)
+		if err != nil {
+			return nil, fmt.Errorf("resolve jscpd root %q: %w", root.abs, err)
+		}
+		resolved[root.raw] = real
+	}
+	return resolved, nil
+}
+
+// executeJscpd runs jscpd under a bounded timeout and restores direct-scan paths on mirrored duplicates.
 // It returns an error if temporary directory creation, input staging, or jscpd execution fails.
 func executeJscpd(ctx context.Context, dir, bin string, files []string, roots []rootMapping) (_ []rawJscpdDuplicate, retErr error) {
 	scanCtx, cancel := context.WithTimeout(ctx, jscpdScanTimeout)
@@ -644,7 +663,7 @@ func formatHashLocationLine(loc FileLocation, mainAbs string, roots []rootMappin
 // relPathForGroupHash resolves an absolute file path to a root key and a slash-separated path relative to its enclosing repository root.
 func relPathForGroupHash(absName, mainAbs string, roots []rootMapping) (rootKey, rel string) {
 	absPath := filepath.Clean(absName)
-	for i := 0; i < len(roots) && i < 1000; i++ {
+	for i := 0; i < len(roots) && i < maxForeignScanRoots; i++ {
 		r := roots[i]
 		if absPath != r.abs && !strings.HasPrefix(absPath, r.abs+string(filepath.Separator)) {
 			continue
@@ -667,7 +686,7 @@ func hashLocationRoot(loc FileLocation, mainAbs string, roots []rootMapping) str
 	if loc.Root == "" {
 		return ""
 	}
-	for i := 0; i < len(roots) && i < 1000; i++ {
+	for i := 0; i < len(roots) && i < maxForeignScanRoots; i++ {
 		r := roots[i]
 		if r.raw != loc.Root {
 			continue
@@ -683,7 +702,7 @@ func hashLocationRoot(loc FileLocation, mainAbs string, roots []rootMapping) str
 // resolveFileLocation maps a scanner span to its root-relative path without reading source.
 func resolveFileLocation(file rawJscpdFile, roots []rootMapping, isCrossRoot bool) FileLocation {
 	absPath := filepath.Clean(file.Name)
-	for i := 0; i < len(roots) && i < 1000; i++ {
+	for i := 0; i < len(roots) && i < maxForeignScanRoots; i++ {
 		r := roots[i]
 		if absPath == r.abs || strings.HasPrefix(absPath, r.abs+string(filepath.Separator)) {
 			rel, err := filepath.Rel(r.abs, absPath)
