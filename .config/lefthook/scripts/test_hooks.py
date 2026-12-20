@@ -2268,6 +2268,22 @@ print("fixture hook self-tests passed")
         out = self.message_check_output(base, merge_sha, refused=False)
         self.assertIn(f"own commit {own_merge[:12]} on refs/remotes/origin/main judged alone", out)
 
+    def test_own_target_commits_unrelated_target_is_empty(self):
+        """A target that shares no history with the pushed head has no merge base: no own commit is on it."""
+        _origin, base, _main_wide, merge_sha, _body = self.setup_target_main_merge_message_fixture()
+        command(self.repo, "git", "checkout", "-q", "--orphan", "unrelated")
+        command(self.repo, "git", "rm", "-rfq", ".")
+        self.write("unrelated.txt", "unrelated\n")
+        command(self.repo, "git", "add", "unrelated.txt")
+        command(self.repo, "git", "commit", "-q", "-s", "--no-verify", "-m", "feat: unrelated history")
+        unrelated = command(self.repo, "git", "rev-parse", "HEAD").stdout.decode().strip()
+        original = Path.cwd()
+        try:
+            os.chdir(self.repo)
+            self.assertEqual(hooks.own_target_commits(unrelated, base, merge_sha), [])
+        finally:
+            os.chdir(original)
+
     def test_commit_message_range_keeps_upstream_out_beside_valid_own_commit(self):
         """A valid own commit on target main leaves the overwide upstream commit out of the check: the push passes."""
         base, merge_sha, own_sha = self.merge_own_main_commit(
@@ -3402,7 +3418,7 @@ class SignaturePublished(unittest.TestCase):
         self.assertEqual(judged, {"ref": ref, "sha": "t", "own": None})
         with mock.patch("hooks.target_commit", return_value="t"), \
                 mock.patch("hooks.own_target_commits", return_value=[]) as own:
-            self.assertEqual(hooks.message_target_ref(ref, "base", "head", judged), ref)
+            self.assertIsNone(hooks.message_target_ref(ref, "base", "head", judged))
         self.assertEqual(judged, {"ref": ref, "sha": "t", "own": []})
         own.assert_called_once_with("t", "base", "head")
         self.assertIsNone(hooks.message_target_ref(None, "base", "head", judged))
@@ -3440,6 +3456,15 @@ class SignaturePublished(unittest.TestCase):
         self.assertEqual(calls[1], ("merge-base", "--all", "head", "target"))
         self.assertEqual(calls[2], ("rev-list", "--max-count=3", "--fixed-strings", "--committer=<m.e@example.test>",
                                     "mb", "^base", "--"))
+        self.assertEqual(calls[3], ("rev-list", "--max-count=3", "--max-parents=0", "--fixed-strings",
+                                    "--committer=<m.e@example.test>", "mb", "^base", "--"))
+        with mock.patch("hooks.MAX_COMMIT_MESSAGE_COMMITS", 2), \
+                mock.patch("hooks.git", side_effect=replies(b"m.e@example.test\n", b"m1\nm2\nm3\n")), \
+                self.assertRaisesRegex(HookError, "merge bases of the pushed head and the target exceed 2"):
+            hooks.own_target_commits("target", "base", "head")
+        with mock.patch("hooks.MAX_COMMIT_MESSAGE_COMMITS", 2), \
+                mock.patch("hooks.git", side_effect=replies(b"m.e@example.test\n", b"m1\nm2\n", b"", b"")):
+            self.assertEqual(hooks.own_target_commits("target", "base", "head"), [])
         with mock.patch("hooks.MAX_COMMIT_MESSAGE_COMMITS", 2), \
                 mock.patch("hooks.git", side_effect=replies(b"m.e@example.test\n", b"mb\n", b"c\nb\na\n")), \
                 self.assertRaisesRegex(HookError, "own commits on the target exceed 2"):
@@ -3447,26 +3472,28 @@ class SignaturePublished(unittest.TestCase):
         with mock.patch("hooks.git", side_effect=replies(b"m.e@example.test\n", b"")):
             self.assertEqual(hooks.own_target_commits("target", "base", "head"), [])
 
-    def test_message_check_refuses_when_target_moves_mid_check(self):
-        """The own-commit list must come from the target commit the ref snapshot holds; a fetch in between refuses."""
-        for snapshot_sha, refused in (("moved", True), ("listed", False)):
-            def snapshot(_remotes, target=None, sha=snapshot_sha):
-                target()
-                return [sha]
+    def test_message_check_excludes_the_pinned_target_commit(self):
+        """The snapshot never holds the live target ref: the check excludes the commit the own-commit list came from,
+        beside the other remotes' refs, so a fetch moving the target cannot exclude an own commit the list lacks; with
+        user.email unset nothing of the target is excluded."""
+        for own, expected in (([], ["other", "pinned"]), (None, ["other"])):
+            targets = []
+
+            def snapshot(_remotes, target=None):
+                targets.append(target())
+                return ["other"]
 
             with mock.patch("hooks.target_default_ref", return_value="refs/remotes/origin/main"), \
                     mock.patch("hooks.other_push_remotes", return_value=[]), \
-                    mock.patch("hooks.target_commit", return_value="listed"), \
-                    mock.patch("hooks.own_target_commits", return_value=[]), \
+                    mock.patch("hooks.target_commit", return_value="pinned"), \
+                    mock.patch("hooks.own_target_commits", return_value=own), \
                     mock.patch("hooks.other_remote_refs", side_effect=snapshot), \
                     mock.patch("hooks.praetorctl_path", return_value="praetorctl"), \
+                    contextlib.redirect_stdout(io.StringIO()), \
                     mock.patch("hooks.run_commit_excludes") as excludes:
-                if refused:
-                    with self.assertRaisesRegex(HookError, "moved during the check; retry the push"):
-                        hooks.check_commit_message_range("base", "head", remote="origin")
-                else:
-                    hooks.check_commit_message_range("base", "head", remote="origin")
-            self.assertEqual(excludes.called, not refused)
+                hooks.check_commit_message_range("base", "head", remote="origin")
+            self.assertEqual(set(targets), {None})
+            self.assertEqual(excludes.call_args.args[1], expected)
 
     def test_target_filter_judges_every_snapshot(self):
         """The message filter runs on each ref snapshot; only the remote lookup is cached."""

@@ -679,12 +679,13 @@ def check_commit_message_range(base, head, remote=None):
         if judged.get("ref") and judged.get("own") is None:
             target_unresolved(judged["ref"].split("/")[2],
                               "user.email unset, own commits on the target cannot be told apart")
-        if judged.get("own") is not None and judged.get("sha") not in other_refs:
-            raise HookError("Commit message check: target default branch moved during the check; retry the push")
-        if not other_refs:
+        excludes = list(other_refs)
+        if judged.get("own") is not None and judged["sha"] not in excludes:
+            excludes.append(judged["sha"])
+        if not excludes:
             run([*cmd, f"--base={base}", f"--head={head}"], capture=False, timeout=180)
         else:
-            run_commit_excludes([*cmd, f"--base={base}", f"--head={head}"], other_refs)
+            run_commit_excludes([*cmd, f"--base={base}", f"--head={head}"], excludes)
         judge_own_target_commits(cmd, base, judged)
 
     with_stable_remote_refs(other_push_remotes(remote), check, remote=remote,
@@ -709,16 +710,19 @@ def own_target_commits(target, base, head):
     email = git("config", "--get", "user.email", allowed=(0, 1)).decode().strip()
     if not email:
         return None
-    shared = git("merge-base", "--all", head, target, allowed=(0, 1)).decode().split()[:MAX_COMMIT_MESSAGE_COMMITS]
+    shared = git("merge-base", "--all", head, target, allowed=(0, 1)).decode().split()
+    if len(shared) > MAX_COMMIT_MESSAGE_COMMITS:
+        raise HookError(f"Commit message check: merge bases of the pushed head and the target exceed "
+                        f"{MAX_COMMIT_MESSAGE_COMMITS}; split push")
     if not shared:
         return []
     limit = f"--max-count={MAX_COMMIT_MESSAGE_COMMITS + 1}"
-    own = git("rev-list", limit, "--fixed-strings", f"--committer=<{email}>", *shared, f"^{base}", "--").decode()
-    own = own.split()
+    mine = ("--fixed-strings", f"--committer=<{email}>")
+    own = git("rev-list", limit, *mine, *shared, f"^{base}", "--").decode().split()
     if len(own) > MAX_COMMIT_MESSAGE_COMMITS:
         raise HookError(f"Commit message check: own commits on the target exceed {MAX_COMMIT_MESSAGE_COMMITS}; "
                         "split push")
-    roots = set(git("rev-list", limit, "--max-parents=0", *shared, f"^{base}", "--").decode().split())
+    roots = set(git("rev-list", limit, "--max-parents=0", *mine, *shared, f"^{base}", "--").decode().split())
     return [(commit, commit not in roots) for commit in reversed(own)]
 
 
@@ -728,17 +732,18 @@ def target_commit(ref):
 
 
 def message_target_ref(ref, base, head, judged):
-    """The target default-branch ref for the message check, which leaves upstream commits on it out.
+    """Pin the target default-branch commit for the message check in judged, with the own commits it reaches; return
+    None, so the ref snapshot never holds the live target ref.
 
-    Own commits the ref reaches go to judged for a check of their own, as the signature check keeps them
-    (signature_log_lines); with user.email unset they cannot be told apart, so the target leaves nothing out."""
+    The check excludes judged["sha"] itself, the commit the own-commit list was built from, so a fetch that moves the
+    target during the check cannot exclude an own commit the list lacks. Own commits get a check of their own, as the
+    signature check keeps them (signature_log_lines); with user.email unset they cannot be told apart, so the target
+    leaves nothing out."""
     judged.clear()
-    if ref is None:
-        return None
-    sha = target_commit(ref)
-    own = own_target_commits(sha, base, head)
-    judged.update(ref=ref, sha=sha, own=own)
-    return None if own is None else ref
+    if ref is not None:
+        sha = target_commit(ref)
+        judged.update(ref=ref, sha=sha, own=own_target_commits(sha, base, head))
+    return None
 
 
 def check_whitespace_range(base, head):
