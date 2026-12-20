@@ -2229,6 +2229,81 @@ print("fixture hook self-tests passed")
             os.chdir(original)
         return out.getvalue()
 
+    def assert_message_fetch_retry(self, rewind):
+        """Move only origin/main during the real range check and verify both attempts' exclusions."""
+        origin, base, wide, head, _ = self.setup_target_main_merge_message_fixture()
+        parent = command(origin, "git", "rev-parse", "main^").stdout.decode().strip()
+        before, after = (wide, parent) if rewind else (parent, wide)
+        command(self.repo, "git", "update-ref", "refs/remotes/origin/main", before)
+        command(origin, "git", "update-ref", "refs/heads/main", after)
+        check = hooks.run_commit_excludes
+        attempts = []
+
+        def fetch_then_check(cmd, refs):
+            """Fetch after the own-commit walk, before the CLI reads the pinned exclusions."""
+            if not attempts:
+                command(self.repo, "git", "fetch", "-q", "origin")
+            attempts.append(refs)
+            check(cmd, refs)
+
+        with mock.patch("hooks.run_commit_excludes", side_effect=fetch_then_check), \
+                mock.patch("hooks.own_target_commits", wraps=hooks.own_target_commits) as walk, \
+                mock.patch("hooks.advertised_default_branch", wraps=hooks.advertised_default_branch) as lookup:
+            self.message_check_output(base, head, refused=rewind)
+        self.assertEqual(attempts, [[before], [after]])
+        self.assertEqual(walk.call_args_list, [mock.call(sha, base, head) for sha in (before, after)])
+        lookup.assert_called_once_with("origin")
+
+    def test_message_fetch_rewind_discards_stale_pass(self):
+        """The overwide commit leaves main during the check and must be refused."""
+        self.assert_message_fetch_retry(rewind=True)
+
+    def test_message_fetch_advance_discards_stale_refusal(self):
+        """The overwide commit reaches main during the check and must be exempted."""
+        self.assert_message_fetch_retry(rewind=False)
+
+    def test_message_fetch_advance_keeps_uncollected_own_commit_checked(self):
+        """A fetch after the walk leaves an own commit in the first range and judged alone on retry."""
+        base, head, own = self.merge_own_main_commit("invalid own subject")
+        previous = command(self.repo, "git", "rev-parse", f"{own}^").stdout.decode().strip()
+        command(self.repo, "git", "update-ref", "refs/remotes/origin/main", previous)
+        walk = hooks.own_target_commits
+
+        def walk_then_fetch(target, start, end):
+            """Move the live ref after the first walk has missed the invalid commit."""
+            commits = walk(target, start, end)
+            if target == previous:
+                self.assertEqual(commits, [])
+                command(self.repo, "git", "fetch", "-q", "origin")
+            return commits
+
+        with mock.patch("hooks.own_target_commits", side_effect=walk_then_fetch), \
+                mock.patch("hooks.run_commit_excludes", wraps=hooks.run_commit_excludes) as check:
+            out = self.message_check_output(base, head, refused=True)
+        self.assertEqual([call.args[1] for call in check.call_args_list], [[previous], [own]])
+        self.assertIn(f"own commit {own[:12]} on refs/remotes/origin/main judged alone", out)
+
+    def test_message_pinned_target_counts_toward_ref_bound(self):
+        """One other ref and the pinned target fit two slots but exceed one."""
+        _, base, _, head, _ = self.setup_target_main_merge_message_fixture()
+        command(self.repo, "git", "remote", "add", "upstream", str(self.repo))
+        command(self.repo, "git", "update-ref", "refs/remotes/upstream/topic", base)
+        with mock.patch("hooks.MAX_COMMIT_MESSAGE_COMMITS", 2):
+            self.message_check_output(base, head, refused=False)
+        with contextlib.chdir(self.repo), mock.patch("hooks.MAX_COMMIT_MESSAGE_COMMITS", 1), \
+                self.assertRaisesRegex(HookError, "remote tracking refs exceed 1"):
+            hooks.check_commit_message_range(base, head, remote="origin")
+
+    def test_message_unset_email_names_entire_remote(self):
+        """A slash in a remote name survives the unset-email diagnostic."""
+        _, base, _, head, _ = self.setup_target_main_merge_message_fixture()
+        command(self.repo, "git", "remote", "rename", "origin", "org/origin")
+        command(self.repo, "git", "config", "user.email", "")
+        with contextlib.chdir(self.repo), contextlib.redirect_stdout(io.StringIO()) as out, \
+                self.assertRaisesRegex(HookError, "check-commits"):
+            hooks.check_commit_message_range(base, head, remote="org/origin")
+        self.assertIn("unresolved for org/origin: user.email unset", out.getvalue())
+
     def test_commit_message_range_judges_own_commit_on_target_main(self):
         """An overwide own commit on target main is refused by its own check, after the range check passed."""
         body_74 = ("word " * 14) + "abcd"
@@ -2266,8 +2341,8 @@ print("fixture hook self-tests passed")
         self.assertEqual(out.strip().splitlines()[-1],
                          f"Commit message check: own commit {root[:12]} on refs/remotes/origin/main judged alone")
 
-    def test_commit_message_range_judges_own_merge_on_main_by_first_parent(self):
-        """An own merge on main is judged alone along its first parent: the overwide upstream commit it merged stays out."""
+    def publish_own_merge_on_main(self, subject):
+        """Publish an own merge with an overwide upstream second parent."""
         origin, base, _, _, body_74 = self.setup_target_main_merge_message_fixture()
         command(self.repo, "git", "checkout", "-q", "-b", "side", "main")
         self.write("side.txt", "side\n")
@@ -2275,11 +2350,57 @@ print("fixture hook self-tests passed")
                 "-s", "--no-verify", "-m", f"feat: upstream side commit\n\n{body_74}")
         command(self.repo, "git", "checkout", "-q", "main")
         command(self.repo, "git", "merge", "--no-ff", "-q", "--no-verify", "-m",
-                "Merge side into main\n\nSigned-off-by: Hook Test <hook@example.test>", "side")
+                f"{subject}\n\nSigned-off-by: Hook Test <hook@example.test>", "side")
         own_merge = command(self.repo, "git", "rev-parse", "HEAD").stdout.decode().strip()
-        merge_sha = self.publish_main_into_topic(origin)
+        return base, self.publish_main_into_topic(origin), own_merge
+
+    def test_commit_message_range_judges_own_merge_on_main_by_first_parent(self):
+        """An own merge on main is judged alone along its first parent: the overwide upstream commit it merged stays out."""
+        base, merge_sha, own_merge = self.publish_own_merge_on_main("Merge side into main")
         out = self.message_check_output(base, merge_sha, refused=False)
         self.assertIn(f"own commit {own_merge[:12]} on refs/remotes/origin/main judged alone", out)
+
+    def test_commit_message_range_refuses_invalid_own_merge_on_main(self):
+        """The merge's own invalid subject still fails the first-parent check."""
+        base, head, merge = self.publish_own_merge_on_main("invalid merge subject")
+        out = self.message_check_output(base, head, refused=True)
+        self.assertIn(f"own commit {merge[:12]} on refs/remotes/origin/main judged alone", out)
+
+    def assert_unresolved_ranges(self, target, reason, base, head, wide):
+        """Both policies must see the unsigned, overwide commit when the target is unresolved."""
+        with contextlib.chdir(self.repo), mock.patch.dict(os.environ, isolated_git_env(), clear=True), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(common.git("config", "--get", "--type=bool", "commit.gpgsign").strip(), b"true")
+            with self.assertRaisesRegex(HookError, "check-commits"):
+                hooks.check_commit_message_range(base, head, remote=target)
+            self.assertIn(reason, out.getvalue())
+            out.seek(0)
+            out.truncate()
+            with self.assertRaisesRegex(HookError, f"{wide[:12]}.*no signature"):
+                hooks.check_signature_range(base, head, remote=target)
+            self.assertIn(reason, out.getvalue())
+
+    def test_both_ranges_refuse_unconfigured_shared_and_differing_urls(self):
+        """Neither an ambiguous URL nor a different push destination vouches for origin/main."""
+        origin, base, wide, head, _ = self.setup_target_main_merge_message_fixture()
+        command(self.repo, "git", "config", "commit.gpgsign", "true")
+        command(self.repo, "git", "remote", "add", "mirror", str(origin))
+        self.assert_unresolved_ranges(str(origin), "several configured remotes", base, head, wide)
+        command(self.repo, "git", "config", "--remove-section", "remote.mirror")
+        command(self.repo, "git", "config", "remote.origin.pushurl", str(self.repo))
+        self.assert_unresolved_ranges("origin", "pushurl differs", base, head, wide)
+        command(self.repo, "git", "config", "--remove-section", "remote.origin")
+        self.assert_unresolved_ranges("origin", "remote not configured locally", base, head, wide)
+
+    def test_both_ranges_refuse_outside_head_and_symbolic_tracking_ref(self):
+        """A symbolic tracking ref or a local HEAD outside origin leaves the bad commit checked."""
+        origin, base, wide, head, _ = self.setup_target_main_merge_message_fixture()
+        command(self.repo, "git", "config", "commit.gpgsign", "true")
+        command(self.repo, "git", "symbolic-ref", "refs/remotes/origin/main", "refs/heads/main")
+        self.assert_unresolved_ranges("origin", "is a symbolic ref", base, head, wide)
+        (origin / "HEAD").write_text(wide + "\n", encoding="utf-8")
+        command(self.repo, "git", "symbolic-ref", "refs/remotes/origin/HEAD", "refs/heads/main")
+        self.assert_unresolved_ranges("origin", "outside the remote", base, head, wide)
 
     def test_own_target_commits_unrelated_target_is_empty(self):
         """A target that shares no history with the pushed head has no merge base: no own commit is on it."""
@@ -2563,8 +2684,7 @@ print("fixture hook self-tests passed")
         lines = [f"{i:040x} G" for i in range(hooks.MAX_SIGNATURE_COMMITS + 1)]
         log_output = "\n".join(lines) + "\n"
         with mock.patch("hooks.run", side_effect=[b"true\n", log_output.encode()]), \
-                mock.patch("hooks.other_push_remotes", return_value=["upstream"]), \
-                mock.patch("hooks.other_remote_refs", return_value=["upstream-sha"]), \
+                upstream_refs(return_value=["upstream-sha"]), \
                 mock.patch("hooks.git", side_effect=[b"", b"600\n"]), \
                 self.assertRaises(HookError) as ctx:
             hooks.check_signature_range("base-sha", "head-sha", remote="origin")
@@ -2673,12 +2793,25 @@ print("fixture hook self-tests passed")
         self.assertNotEqual(self.hook("post-rewrite", data=b"bad\n").returncode, 0)
 
 
+def upstream_refs(**answers):
+    """Supply only upstream tracking refs, keeping the real checkout out of range tests."""
+    return mock.patch.multiple(
+        hooks,
+        other_push_remotes=mock.Mock(return_value=["upstream"]),
+        target_default_ref=mock.Mock(return_value=None),
+        other_remote_refs=mock.Mock(**answers),
+    )
+
+
 class CommitExcludeTransport(unittest.TestCase):
     """Revision transport in isolated fixtures; no hooks, credentials or remotes."""
 
     def test_300_refs_use_one_file_in_order(self):
         """The planted 300-ref regression stays below the real argv cap."""
-        refs = [f"{i:040x}" for i in range(300)]
+        self.assert_exclude_file("base", "head", [f"{i:040x}" for i in range(300)])
+
+    def assert_exclude_file(self, base, head, refs):
+        """Check exact payload, argument budget, timeout and cleanup for a stable snapshot."""
         received = []
 
         def capture(args, **kwargs):
@@ -2687,19 +2820,18 @@ class CommitExcludeTransport(unittest.TestCase):
             self.assertFalse(any(arg.startswith("--exclude=") for arg in args))
             self.assertTrue(args[-1].startswith("--exclude-file="))
             path = Path(args[-1].removeprefix("--exclude-file="))
-            self.assertEqual(path.read_text(encoding="utf-8").splitlines(), refs)
+            self.assertEqual(path.read_text(encoding="utf-8"), "\n".join(refs) + "\n")
             self.assertFalse(kwargs["capture"])
             self.assertGreater(kwargs["timeout"], 0)
             self.assertLess(kwargs["timeout"], 180)
             received.append(path)
 
         with (
-            mock.patch("hooks.other_push_remotes", return_value=["upstream"]),
-            mock.patch("hooks.other_remote_refs", return_value=refs),
+            upstream_refs(return_value=refs),
             mock.patch("hooks.praetorctl_path", return_value="praetorctl"),
             mock.patch("hooks.run", side_effect=capture),
         ):
-            hooks.check_commit_message_range("base", "head", remote="origin")
+            hooks.check_commit_message_range(base, head, remote="origin")
         self.assertEqual(len(received), 1)
         self.assertFalse(received[0].exists())
 
@@ -2722,8 +2854,7 @@ class CommitExcludeTransport(unittest.TestCase):
             paths.append(Path(args[-1].removeprefix("--exclude-file=")))
             raise HookError("planted failure")
 
-        with mock.patch("hooks.other_push_remotes", return_value=["upstream"]), \
-                mock.patch("hooks.other_remote_refs", return_value=["1" * 40]), \
+        with upstream_refs(return_value=["1" * 40]), \
                 mock.patch("hooks.praetorctl_path", return_value="praetorctl"), \
                 mock.patch("hooks.run", side_effect=refuse), \
                 self.assertRaisesRegex(HookError, "planted failure"):
@@ -2732,8 +2863,7 @@ class CommitExcludeTransport(unittest.TestCase):
 
     def test_unwritable_exclude_source_names_failure(self):
         """An unavailable temporary source refuses the check with context."""
-        with mock.patch("hooks.other_push_remotes", return_value=["upstream"]), \
-                mock.patch("hooks.other_remote_refs", return_value=["1" * 40]), \
+        with upstream_refs(return_value=["1" * 40]), \
                 mock.patch("hooks.praetorctl_path", return_value="praetorctl"), \
                 mock.patch("hooks.tempfile.TemporaryDirectory", side_effect=OSError("planted source failure")), \
                 self.assertRaisesRegex(HookError, "exclude file: planted source failure"):
@@ -2826,6 +2956,7 @@ operation = (mock.patch.object(tempfile.TemporaryDirectory, "cleanup", side_effe
              if phase == "cleanup" else mock.patch(target, side_effect=block))
 with mock.patch("hooks.tempfile.TemporaryDirectory", side_effect=create), \
      mock.patch("hooks.other_push_remotes", return_value=["upstream"]), \
+     mock.patch("hooks.target_default_ref", return_value=None), \
      mock.patch("hooks.other_remote_refs", return_value=["1" * 40]), \
      mock.patch("hooks.praetorctl_path", return_value="praetorctl"), \
      mock.patch("hooks.run"), operation:
@@ -2863,8 +2994,7 @@ with mock.patch("hooks.tempfile.TemporaryDirectory", side_effect=create), \
                     mock.patch(
                         "hooks.tempfile.TemporaryDirectory", return_value=resource
                     ),
-                    mock.patch("hooks.other_push_remotes", return_value=["upstream"]),
-                    mock.patch("hooks.other_remote_refs", return_value=["1" * 40]),
+                    upstream_refs(return_value=["1" * 40]),
                     mock.patch("hooks.praetorctl_path", return_value="praetorctl"),
                     mock.patch("hooks.run", side_effect=error),
                     self.assertRaisesRegex(
@@ -2881,11 +3011,7 @@ with mock.patch("hooks.tempfile.TemporaryDirectory", side_effect=create), \
             resource.cleanup.side_effect = [OSError("planted removal failure"), None]
             with (
                 mock.patch("hooks.tempfile.TemporaryDirectory", return_value=resource),
-                mock.patch("hooks.other_push_remotes", return_value=["upstream"]),
-                mock.patch(
-                    "hooks.other_remote_refs",
-                    side_effect=[["old"], ["new"], ["new"], ["new"]],
-                ),
+                upstream_refs(side_effect=[["old"], ["new"], ["new"], ["new"]]),
                 mock.patch("hooks.praetorctl_path", return_value="praetorctl"),
                 mock.patch("hooks.run") as tool,
                 self.assertRaisesRegex(
@@ -2897,24 +3023,7 @@ with mock.patch("hooks.tempfile.TemporaryDirectory", side_effect=create), \
 
     def test_check_commit_message_range_carries_exclude_file(self):
         """Tracking object names reach check-commits through one file argument."""
-        refs = ["1" * 40, "2" * 40]
-        received = []
-
-        def capture(args, **kwargs):
-            """Read the temporary revision file while the tool owns it."""
-            received.append(Path(args[-1].removeprefix("--exclude-file=")).read_text())
-            self.assertFalse(kwargs["capture"])
-            self.assertGreater(kwargs["timeout"], 0)
-            self.assertLess(kwargs["timeout"], 180)
-
-        with (
-            mock.patch("hooks.other_push_remotes", return_value=["upstream"]),
-            mock.patch("hooks.other_remote_refs", return_value=refs),
-            mock.patch("hooks.praetorctl_path", return_value="praetorctl"),
-            mock.patch("hooks.run", side_effect=capture),
-        ):
-            hooks.check_commit_message_range("base_sha", "head_sha", remote="origin")
-        self.assertEqual(received, ["\n".join(refs) + "\n"])
+        self.assert_exclude_file("base_sha", "head_sha", ["1" * 40, "2" * 40])
 
     def test_signature_check_excludes_commits_from_other_remotes(self):
         """Exclude other remotes' tracking tips with caret revisions on stdin."""
@@ -2923,11 +3032,7 @@ with mock.patch("hooks.tempfile.TemporaryDirectory", side_effect=create), \
             mock.patch(
                 "hooks.run", side_effect=[b"true\n", log_output.encode()]
             ) as run_cmd,
-            mock.patch("hooks.other_push_remotes", return_value=["upstream"]),
-            mock.patch(
-                "hooks.other_remote_refs",
-                return_value=["1111111111111111111111111111111111111111"],
-            ),
+            upstream_refs(return_value=["1111111111111111111111111111111111111111"]),
             mock.patch("hooks.git", side_effect=[b"", b"2\n"]),
             mock.patch("sys.stdout", new_callable=io.StringIO) as out,
         ):
@@ -3016,8 +3121,7 @@ class SignaturePublished(unittest.TestCase):
             return b"true\n"
 
         with mock.patch("hooks.run", side_effect=fake_run), \
-                mock.patch("hooks.other_push_remotes", return_value=["upstream"]), \
-                mock.patch("hooks.other_remote_refs", return_value=["published-sha"]), \
+                upstream_refs(return_value=["published-sha"]), \
                 mock.patch("hooks.git", side_effect=fake_git) as git_cmd, \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             yield out, git_cmd
@@ -3095,7 +3199,7 @@ class SignaturePublished(unittest.TestCase):
         action = mock.Mock(return_value="result")
         with mock.patch("hooks.other_remote_refs", return_value=["same"]) as refs:
             self.assertEqual(hooks.with_stable_remote_refs(["upstream"], action), "result")
-        action.assert_called_once_with(["same"])
+        action.assert_called_once_with(["same"], None)
         self.assertEqual(refs.call_args_list, [mock.call(["upstream"], target=None)] * 2)
 
     def test_stable_remote_refs_changes_once_then_retries(self):
@@ -3103,7 +3207,7 @@ class SignaturePublished(unittest.TestCase):
         action = mock.Mock(side_effect=["stale", "stable"])
         with mock.patch("hooks.other_remote_refs", side_effect=[["old"], ["new"], ["new"], ["new"]]):
             self.assertEqual(hooks.with_stable_remote_refs(["upstream"], action), "stable")
-        self.assertEqual(action.call_args_list, [mock.call(["old"]), mock.call(["new"])])
+        self.assertEqual(action.call_args_list, [mock.call(["old"], None), mock.call(["new"], None)])
 
     def test_stable_remote_refs_continuous_fetch_fails_after_attempt_bound(self):
         """Continuous changes stop after exactly MAX_REF_SNAPSHOT_ATTEMPTS actions."""
@@ -3144,11 +3248,7 @@ class SignaturePublished(unittest.TestCase):
             self.assertLess(kwargs["timeout"], 180)
 
         with (
-            mock.patch("hooks.other_push_remotes", return_value=["upstream"]),
-            mock.patch(
-                "hooks.other_remote_refs",
-                side_effect=[["old"], ["new"], ["new"], ["new"]],
-            ),
+            upstream_refs(side_effect=[["old"], ["new"], ["new"], ["new"]]),
             mock.patch("hooks.praetorctl_path", return_value="praetorctl"),
             mock.patch("hooks.run", side_effect=capture),
         ):
@@ -3157,8 +3257,7 @@ class SignaturePublished(unittest.TestCase):
 
     def test_commit_message_ref_snapshot_retry_discards_stale_failure(self):
         """A newly published commit may resolve the failure from the previous snapshot."""
-        with mock.patch("hooks.other_push_remotes", return_value=["upstream"]), \
-                mock.patch("hooks.other_remote_refs", side_effect=[["old"], ["new"], ["new"], ["new"]]), \
+        with upstream_refs(side_effect=[["old"], ["new"], ["new"], ["new"]]), \
                 mock.patch("hooks.praetorctl_path", return_value="praetorctl"), \
                 mock.patch("hooks.run", side_effect=[HookError("stale failure"), b""]) as run_cmd:
             hooks.check_commit_message_range("base", "head", remote="origin")
@@ -3170,7 +3269,7 @@ class SignaturePublished(unittest.TestCase):
         with mock.patch("hooks.other_remote_refs", return_value=["same"]), \
                 self.assertRaisesRegex(HookError, "policy refused"):
             hooks.with_stable_remote_refs(["upstream"], action)
-        action.assert_called_once_with(["same"])
+        action.assert_called_once_with(["same"], None)
 
     def test_signature_range_published_committer_identity_in_two_remote_fixture(self):
         """Real Git excludes a longer email but retains a published local committer."""
@@ -3391,7 +3490,7 @@ class SignaturePublished(unittest.TestCase):
             failure = HookError("git ls-remote https://bot:t0ken@example.invalid/x.git timed out")
             with mock.patch("hooks.advertised_default_branch", side_effect=failure), \
                     contextlib.redirect_stdout(io.StringIO()) as out:
-                self.assertEqual(hooks.target_default_ref("origin"), "refs/remotes/origin/main")
+                self.assertEqual(hooks.target_default_ref("origin"), ("origin", "refs/remotes/origin/main"))
             self.assertIn("remote HEAD lookup failed for origin", out.getvalue())
             self.assertNotIn("t0ken", out.getvalue())
 
@@ -3409,7 +3508,7 @@ class SignaturePublished(unittest.TestCase):
             git_repo("update-ref", "refs/remotes/origin/checkpoint/wip", main_squash)
             git_repo("symbolic-ref", "refs/remotes/origin/main", "refs/remotes/origin/checkpoint/wip")
             with contextlib.redirect_stdout(io.StringIO()) as out:
-                self.assertIsNone(hooks.target_default_ref("origin"))
+                self.assertIsNone(hooks.pin_target(hooks.target_default_ref("origin")))
             self.assertIn("refs/remotes/origin/main is a symbolic ref", out.getvalue())
 
     def test_target_default_redacts_password_holding_at_sign(self):
@@ -3419,40 +3518,21 @@ class SignaturePublished(unittest.TestCase):
         self.assertEqual(hooks.redacted_remote("https://T0KEN@example.invalid/x.git"), "https://example.invalid/x.git")
         self.assertEqual(hooks.redacted_remote("git@example.invalid:o/r.git"), "git@example.invalid:o/r.git")
 
-    def test_message_target_keeps_target_when_email_unset(self):
-        """With user.email unset own commits cannot be told apart, so the message check excludes nothing of the target."""
-        ref = "refs/remotes/origin/main"
-        with mock.patch("hooks.git", return_value=b""):
-            self.assertIsNone(hooks.own_target_commits("target", "base", "head"))
-        judged = {}
-        with mock.patch("hooks.target_commit", return_value="t"), \
-                mock.patch("hooks.own_target_commits", return_value=None):
-            self.assertIsNone(hooks.message_target_ref(ref, "base", "head", judged))
-        self.assertEqual(judged, {"ref": ref, "sha": "t", "own": None})
-        with mock.patch("hooks.target_commit", return_value="t"), \
-                mock.patch("hooks.own_target_commits", return_value=[]) as own:
-            self.assertIsNone(hooks.message_target_ref(ref, "base", "head", judged))
-        self.assertEqual(judged, {"ref": ref, "sha": "t", "own": []})
-        own.assert_called_once_with("t", "base", "head")
-        self.assertIsNone(hooks.message_target_ref(None, "base", "head", judged))
-        self.assertEqual(judged, {})
-
     def test_message_check_reports_unset_email_once_before_judging(self):
-        """The unset-email reason prints once per snapshot attempt, before the range check runs."""
-        def snapshot(_remotes, target=None):
-            ref = target()
-            return [ref] if ref else []
-
-        with mock.patch("hooks.target_default_ref", return_value="refs/remotes/origin/main"), \
+        """The unset-email reason prints once before the range check, with no target exclusion."""
+        target = hooks.PinnedTarget("origin", "refs/remotes/origin/main", "t")
+        with mock.patch("hooks.target_default_ref", return_value=(target.name, target.ref)), \
                 mock.patch("hooks.other_push_remotes", return_value=[]), \
-                mock.patch("hooks.target_commit", return_value="t"), \
-                mock.patch("hooks.own_target_commits", return_value=None), \
-                mock.patch("hooks.other_remote_refs", side_effect=snapshot), \
+                mock.patch("hooks.pin_target", return_value=target), \
+                mock.patch("hooks.git", return_value=b""), \
                 mock.patch("hooks.praetorctl_path", return_value="praetorctl"), \
-                mock.patch("hooks.run", side_effect=HookError("refused")), \
+                mock.patch("hooks.run", side_effect=HookError("refused")) as check, \
                 contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(HookError):
             hooks.check_commit_message_range("base", "head", remote="origin")
         self.assertEqual(out.getvalue().count("user.email unset"), 1)
+        check.assert_called_once_with(
+            ["praetorctl", "forge", "check-commits", "--base=base", "--head=head"], capture=False, timeout=180,
+        )
 
     def test_own_target_commits_bound_and_walk(self):
         """The own-commit walk starts at the merge bases, matches the address literally, reads one commit past the
@@ -3486,41 +3566,23 @@ class SignaturePublished(unittest.TestCase):
             self.assertEqual(hooks.own_target_commits("target", "base", "head"), [])
 
     def test_message_check_excludes_the_pinned_target_commit(self):
-        """The snapshot never holds the live target ref: the check excludes the commit the own-commit list came from,
-        beside the other remotes' refs, so a fetch moving the target cannot exclude an own commit the list lacks; with
-        user.email unset nothing of the target is excluded."""
-        for own, expected in (([], ["other", "pinned"]), (None, ["other"])):
-            targets = []
-
-            def snapshot(_remotes, target=None):
-                targets.append(target())
-                return ["other"]
-
-            with mock.patch("hooks.target_default_ref", return_value="refs/remotes/origin/main"), \
-                    mock.patch("hooks.other_push_remotes", return_value=[]), \
-                    mock.patch("hooks.target_commit", return_value="pinned"), \
-                    mock.patch("hooks.own_target_commits", return_value=own), \
-                    mock.patch("hooks.other_remote_refs", side_effect=snapshot), \
+        """Only the pinned SHA joins other exclusions, once and only when email is available."""
+        target = hooks.PinnedTarget("origin", "refs/remotes/origin/main", "pinned")
+        for own, refs, expected in (([], ["other"], ["other", "pinned"]), (None, ["other"], ["other"]),
+                                    ([], ["pinned"], ["pinned"])):
+            with self.subTest(own=own, refs=refs), \
+                    mock.patch("hooks.target_default_ref", return_value=(target.name, target.ref)), \
+                    mock.patch("hooks.other_push_remotes", return_value=["upstream"]), \
+                    mock.patch("hooks.pin_target", return_value=target) as pin, \
+                    mock.patch("hooks.own_target_commits", return_value=own) as walk, \
+                    mock.patch("hooks.other_remote_refs", return_value=refs), \
                     mock.patch("hooks.praetorctl_path", return_value="praetorctl"), \
                     contextlib.redirect_stdout(io.StringIO()), \
                     mock.patch("hooks.run_commit_excludes") as excludes:
                 hooks.check_commit_message_range("base", "head", remote="origin")
-            self.assertEqual(set(targets), {None})
+            self.assertEqual(pin.call_count, 2)
+            walk.assert_called_once_with("pinned", "base", "head")
             self.assertEqual(excludes.call_args.args[1], expected)
-
-    def test_target_filter_judges_every_snapshot(self):
-        """The message filter runs on each ref snapshot; only the remote lookup is cached."""
-        seen = []
-
-        def snapshot(_remotes, target=None):
-            return [target()]
-
-        with mock.patch("hooks.target_default_ref", return_value="refs/remotes/origin/main") as lookup, \
-                mock.patch("hooks.other_remote_refs", side_effect=snapshot):
-            hooks.with_stable_remote_refs([], lambda refs: refs, remote="origin",
-                                          target_filter=lambda ref: seen.append(ref) or ref)
-        self.assertEqual(lookup.call_count, 1)
-        self.assertEqual(seen, ["refs/remotes/origin/main"] * 2)
 
     def test_advertised_default_branch_reads_dash_remote_and_branch_symrefs_only(self):
         """A remote named like an option is passed after --, and only a refs/heads HEAD symref names a branch."""
@@ -3528,8 +3590,10 @@ class SignaturePublished(unittest.TestCase):
         self.addCleanup(holder.cleanup)
         root = Path(holder.name)
         command(root, "git", "init", "-q", "-b", "main", "src")
-        command(root / "src", "git", "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty",
-                "-m", "x")
+        command(root / "src", "git", "config", "commit.gpgsign", "true")
+        git = ("git", "-c", "user.email=a@b", "-c", "user.name=a", "-c", "commit.gpgsign=false")
+        self.assertEqual(command(root / "src", *git, "config", "--get", "commit.gpgsign").stdout.strip(), b"false")
+        command(root / "src", *git, "commit", "-q", "--allow-empty", "-m", "x")
         command(root, "git", "clone", "-q", "--bare", "src", "o.git")
         command(root / "src", "git", "remote", "add", "--", "-q", str(root / "o.git"))
         original = Path.cwd()
@@ -3561,12 +3625,37 @@ class SignaturePublished(unittest.TestCase):
         finally:
             os.chdir(original)
 
+    def test_push_reaches_fetch_url_bounds_and_push_only_remote(self):
+        """Equal push URLs at the limit pass, one more or a missing fetch URL fails closed."""
+        with self._target_main_ssh_fixture() as (_, origin, _, git_repo, _, _, _):
+            git_repo("config", "remote.sendonly.pushurl", str(origin))
+            self.assertFalse(hooks.push_reaches_fetch_url("sendonly"))
+            with mock.patch("hooks.MAX_REMOTES", 1):
+                for _ in range(2):
+                    git_repo("config", "--add", "remote.origin.pushurl", str(origin))
+                self.assertTrue(hooks.push_reaches_fetch_url("origin"))
+                git_repo("config", "--add", "remote.origin.pushurl", str(origin))
+                self.assertFalse(hooks.push_reaches_fetch_url("origin"))
+
+    def test_target_default_refuses_direct_second_fetch_url(self):
+        """An explicit pushurl equal to the first URL cannot vouch for a direct push to the second."""
+        with self._target_main_ssh_fixture() as (_, origin, root, git_repo, _, _, _):
+            second = str(root / "second.git")
+            git_repo("init", "--bare", "-q", "-b", "main", second)
+            git_repo("config", "--add", "remote.origin.url", second)
+            git_repo("config", "remote.origin.pushurl", str(origin))
+            git_repo("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+            self.assertEqual(hooks.target_default_ref(str(origin)), ("origin", "refs/remotes/origin/main"))
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertIsNone(hooks.target_default_ref(second))
+            self.assertIn("push URL", out.getvalue())
+
     def test_target_default_push_url_rules(self):
         """A push URL equal to the fetch URL keeps the target; a second fetch URL, which a push also reaches, drops it."""
         with self._target_main_ssh_fixture() as (_, origin, _, git_repo, _, _, _):
             git_repo("config", "remote.origin.pushurl", str(origin))
             with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(hooks.target_default_ref("origin"), "refs/remotes/origin/main")
+                self.assertEqual(hooks.target_default_ref("origin"), ("origin", "refs/remotes/origin/main"))
             git_repo("config", "--unset", "remote.origin.pushurl")
             git_repo("config", "--add", "remote.origin.url", "https://example.invalid/mirror.git")
             with contextlib.redirect_stdout(io.StringIO()) as out:
@@ -3581,13 +3670,13 @@ class SignaturePublished(unittest.TestCase):
                 self.assertIsNone(hooks.target_default_ref("unconfigured-remote"))
             self.assertIn("remote not configured locally", out.getvalue())
             with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(hooks.other_remote_refs([], remote="unconfigured-remote"), [])
+                self.assertEqual(hooks.with_stable_remote_refs([], hooks.published_excludes, "unconfigured-remote"), [])
 
             git_repo("remote", "add", "upstream", "https://example.invalid/upstream.git")
             git_repo("update-ref", "refs/remotes/upstream/topic", topic_base)
             with mock.patch("hooks.MAX_COMMIT_MESSAGE_COMMITS", 1), \
                     self.assertRaisesRegex(HookError, "remote tracking refs exceed 1"):
-                hooks.other_remote_refs(["upstream"], remote="origin")
+                hooks.with_stable_remote_refs(["upstream"], hooks.published_excludes, "origin")
 
 
 class SnapshotRefs(unittest.TestCase):
