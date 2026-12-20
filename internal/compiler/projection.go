@@ -57,8 +57,9 @@ func markAgentSurface(err error) error {
 // VerifyCompiledContext checks the text register block, the ignore rule for the evidence
 // directory the block names (CheckEvidenceIgnored), the cache stability of the compiled bands
 // (VerifyStableContext), the six transpiled vendor files, the caveman
-// lint over AGENTS.md, every tracked nested AGENTS.md and every canonical persona and skill, and
-// every persona and plugin skill projection, without writing anything. Every check runs and every failure is returned, so one
+// lint over AGENTS.md, every tracked nested AGENTS.md and every tracked or unignored canonical
+// persona and skill (or every one outside Git), and every persona and plugin skill projection,
+// without writing anything. Every check runs and every failure is returned, so one
 // run names each fix instead of hiding the later failures behind the first; each projection
 // failure is marked ErrAgentSurface. The CLI's compile-context --verify and the MCP
 // standards_compile_context verify_only call both run it.
@@ -129,10 +130,10 @@ func verifyRegisterAndEvidence(ctx context.Context, source string) (registerErr,
 }
 
 // lintAgentText runs the caveman gate over the canonical AGENTS.md at source and over every
-// other canonical agent source under targetDir: each tracked nested AGENTS.md, persona and
-// skill (lintAgentSources). It prints the verdict of each surface that passed and returns one
-// error per surface that failed. compile-context runs it after writing and compile-context
-// --verify runs it read-only, so both hold the text to the same gate.
+// other canonical agent source under targetDir: each tracked nested AGENTS.md and each tracked
+// or unignored persona and skill (lintAgentSources). It prints the verdict of each surface that
+// passed and returns one error per surface that failed. compile-context runs it after writing and
+// compile-context --verify runs it read-only, so both hold the text to the same gate.
 func lintAgentText(ctx context.Context, sw *syncWriter, source, targetDir string) []error {
 	var errs []error
 	if lint, err := LintContext(ctx, source); err != nil {
@@ -311,9 +312,9 @@ func printNotApplicable(w io.Writer, rels []string) error {
 // (checkProjectionFiles), before the text register splice into source and before the first file
 // is written, so a refused target leaves source and every output unchanged. Once everything is
 // written, the caveman gate compile-context --verify applies runs over AGENTS.md, every tracked
-// nested AGENTS.md, every canonical persona and skill (lintAgentText) and the read-only
-// projection (lintReadOnlyTarget): a failure is returned, so the run never reports success on
-// text the next verify rejects. The CLI's compile-context and the MCP
+// nested AGENTS.md, every tracked or unignored canonical persona and skill (lintAgentText) and
+// the read-only projection (lintReadOnlyTarget): a failure is returned, so the run never reports
+// success on text the next verify rejects. The CLI's compile-context and the MCP
 // standards_compile_context write call both run it.
 func CompileContextProjections(ctx context.Context, w io.Writer, tr *Transpiler, source, targetDir string) error {
 	sw := &syncWriter{w: w}
