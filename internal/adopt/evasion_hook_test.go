@@ -696,9 +696,15 @@ func TestInterceptorPrefiltersMatchTheGoPolicy(t *testing.T) {
 		}
 	}
 	current := loadInterceptorModule(t, python, script)
-	previous := renderedModule(t, python, string(readFixtureDir(t, priorEvasionFixtures)["unfiltered-privilege.block_evasion.py"]))
-	if !reflect.DeepEqual(current.Rules, previous.Rules) {
+	fixtures := readFixtureDir(t, priorEvasionFixtures)
+	prefiltered := renderedModule(t, python, string(fixtures["privilege-prefilter.block_evasion.py"]))
+	unfiltered := renderedModule(t, python, string(fixtures["unfiltered-privilege.block_evasion.py"]))
+	if !reflect.DeepEqual(prefiltered.Rules, unfiltered.Rules) {
 		t.Fatal("prefilter changed the rule text or refusals")
+	}
+	withoutConflict := slices.Delete(slices.Clone(current.Rules), 14, 15)
+	if len(current.Rules) <= 14 || current.Rules[14][0] != agenthook.ConflictSideSource || !reflect.DeepEqual(withoutConflict, unfiltered.Rules) {
+		t.Fatal("current rendering drifted from earlier rules outside ConflictSideSource")
 	}
 	if !reflect.DeepEqual(current.Prefilters, want) || len(current.Prefilters) == 0 {
 		t.Errorf("prefilters %v, want %v", current.Prefilters, want)
@@ -1320,5 +1326,44 @@ func TestEmittedInterceptorSearchesLikeTheEngineGuard(t *testing.T) {
 	}
 	if !strings.Contains(rendered, "return search(pattern, text)") || strings.Contains(rendered, "        if re.search(pattern, text):\n") {
 		t.Fatal("the rendered interceptor does not judge its rules through search")
+	}
+}
+
+// TestEmittedInterceptorEnforcesConflictSideAndGeneratedExemption verifies the adopted
+// interceptor refuses whole-side conflict resolution unless every path is linguist-generated.
+func TestEmittedInterceptorEnforcesConflictSideAndGeneratedExemption(t *testing.T) {
+	python, script := emittedInterceptor(t)
+	repo := newTestRepo(t, "conflict-side")
+	mustWrite(t, filepath.Join(repo, ".gitattributes"), "*.pb.go linguist-generated\n")
+	builtin, err := agenthook.NewPolicy(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRefusal := builtin.Command("git checkout --theirs README.md").Reason + "\n"
+	gitEnv := []string{"GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_CONFIG_NOSYSTEM=1"}
+	for _, tc := range []struct {
+		name, command string
+		wantAllow     bool
+	}{
+		{"checkout theirs plain", "git checkout --theirs README.md", false},
+		{"restore ours plain", "git restore --ours src/a.c", false},
+		{"checkout-index stage 3", "git checkout-index --stage=3 x", false},
+		{"merge strategy ours", "git merge -s ours main", false},
+		{"mixed generated and plain", "git checkout --theirs gen.pb.go README.md", false},
+		{"checkout theirs generated", "git checkout --theirs gen.pb.go", true},
+		{"merge -X theirs allowed", "git merge -X theirs main", true},
+	} {
+		raw, err := json.Marshal(map[string]any{"cwd": repo, "tool_input": map[string]string{"command": tc.command}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		code, stderr := runInterceptorOutput(t, python, script, raw, gitEnv)
+		wantCode, wantStderr := 2, wantRefusal
+		if tc.wantAllow {
+			wantCode, wantStderr = 0, ""
+		}
+		if code != wantCode || stderr != wantStderr {
+			t.Errorf("%s: code=%d stderr=%q, want code=%d stderr=%q", tc.name, code, stderr, wantCode, wantStderr)
+		}
 	}
 }

@@ -233,6 +233,7 @@ var builtinEvasion = []string{
 	lineThroughFirstWord(ghWords...) + ghAPIPullsTail,
 	lineThroughFirstWord(ghWords...) + ghGraphQLTail,
 	lineThroughFirstWord(httpFetchWords...) + httpMergeTail,
+	ConflictSideSource,
 	privilegeCommandSource,
 }
 
@@ -1005,6 +1006,7 @@ func (p *Policy) commandRulesIn(ctx context.Context, command, workDir string) Ve
 	if p == nil {
 		return Verdict{Outcome: Deny, Reason: "[BLOCKED BY HISS] no command policy is loaded"}
 	}
+	rawCommand := command
 	segments, err := commandSegments(command)
 	if err != nil {
 		return Verdict{Outcome: Deny, Reason: InvalidInputRefusal + err.Error()}
@@ -1017,6 +1019,9 @@ func (p *Policy) commandRulesIn(ctx context.Context, command, workDir string) Ve
 			text = judged
 		}
 		if containsRequiredLiteral(text, rule.requiredAny) && rule.matchesCommand(text, segments) {
+			if rule.source == ConflictSideSource && allowsGeneratedConflictSide(ctx, rawCommand, workDir) {
+				continue
+			}
 			return Verdict{Outcome: Deny, Reason: boundReason(rule.prefix + rule.source)}
 		}
 	}

@@ -136,6 +136,8 @@ func refusalCases() []struct {
 		{"gh api merge", "gh api repos/owner/repo/pulls/123/merge", []byte(BuiltinRules()[11].RefusalPrefix() + builtinEvasion[11] + "\n")},
 		{"gh api graphql merge", "gh api graphql -f query='mutation { mergePullRequest }'", []byte(BuiltinRules()[12].RefusalPrefix() + builtinEvasion[12] + "\n")},
 		{"curl pulls merge", "curl https://api.github.com/repos/owner/repo/pulls/123/merge", []byte(BuiltinRules()[13].RefusalPrefix() + builtinEvasion[13] + "\n")},
+		{"conflict checkout theirs", "git checkout --theirs README.md", []byte(boundReason(BuiltinRules()[14].RefusalPrefix()+builtinEvasion[14]) + "\n")},
+		{"conflict merge strategy ours", "git merge -s ours main", []byte(boundReason(BuiltinRules()[14].RefusalPrefix()+builtinEvasion[14]) + "\n")},
 		{"gh pr merge admin continuation", "gh pr merge 5 \\\n  --admin", []byte(BuiltinRules()[10].RefusalPrefix() + builtinEvasion[10] + "\n")},
 		{"gh api merge continuation", "gh api -X PUT \\\n repos/owner/repo/pulls/5/merge", []byte(BuiltinRules()[11].RefusalPrefix() + builtinEvasion[11] + "\n")},
 		{"continuation allowed", "gh pr merge 5 \\\n--squash", nil},

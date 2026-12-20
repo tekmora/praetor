@@ -1247,6 +1247,46 @@ empty and deletion-only changes, malformed syntax/messages/protocols, negative
 vet/race controls, embedded-input and reverse-dependency scope, governance gate
 selection and every configured stage. It never disables the user's hooks.
 
+## Whole-side conflict resolution in the command guard
+
+Resolve conflicts inside their markers so hunks already applied on either side are not dropped.
+While `praetorctl merge-check` (`internal/mergecheck`) inspects merge commits at `pre-push`, the
+pre-tool command guard blocks whole-file side selection before Git overwrites the working tree or
+index during any conflict state (merge, rebase, cherry-pick, revert or stash apply).
+
+The built-in rule `ConflictSideSource` (`internal/agenthook/policy_conflict_side.go`), carried byte
+for byte in `.config/agent/hooks/block_evasion.py` and rendered into adopted interceptors by
+`buildBlockEvasionPY` (`internal/adopt/hooks.go`), refuses:
+
+- `git checkout` and `git restore` with `--ours`, `--theirs` (including unambiguous option prefixes)
+  or the short stage flags `-2` and `-3`;
+- `git checkout-index` with `--stage=2`, `--stage=3`, `--stage 2` or `--stage 3`;
+- `git merge` with `-s ours`, `-sours`, `--strategy=ours` or `--strategy ours`.
+
+Per-hunk merge options (`git merge -X ours`, `git merge -X theirs`, `--strategy-option=...`),
+base-stage reads (`git checkout-index --stage=1`), branch checkouts (`git checkout <branch>`),
+staged restores (`git restore --staged <path>`) and quoted text that only names `--theirs` stay
+allowed.
+
+Generated files take one side at each conflict stop and are regenerated once at the tip. A
+`checkout`, `restore` or `checkout-index` command matched by `ConflictSideSource` is therefore
+allowed when every path operand resolves to `linguist-generated` set or `true` in `.gitattributes`,
+queried with a 5-second timeout through `git check-attr -z linguist-generated -- <paths...>` in the
+hook payload's `cwd` (falling back to the process working directory) after applying `cd`, `env -C`
+and `git -C` directory hops (`allowsGeneratedConflictSide` in
+`internal/agenthook/policy_conflict_side.go`, `allows_generated_conflict_side` in
+`.config/agent/hooks/block_evasion.py` and `internal/adopt/hooks.go`). `git merge -s ours` discards
+an entire parent tree without path operands and is never exempted. The exemption fails closed on
+missing operands, `.` or `..`, existing directories or trailing slashes, globs, braces, pathspec
+magic (`:...`), tilde or backslash escapes, shell expansions, `--pathspec-from-file`,
+`checkout-index -a` or `--stdin`, attribute or repository root overrides (`--git-dir`,
+`--work-tree`, `--attr-source`, `GIT_*`, `-c core.attributesFile`), and any `git check-attr` error
+or timeout. Regression coverage: `TestConflictSideWholeFileRefused`,
+`TestConflictSideAllowedAndGeneratedExemption` and `TestConflictSideCwdFallbackAndGitFailure` in
+`internal/agenthook/conflict_side_test.go`, plus
+`TestEmittedInterceptorEnforcesConflictSideAndGeneratedExemption` in
+`internal/adopt/evasion_hook_test.go`.
+
 ## Native Codex command guard
 
 The Git hook policy above is shared by humans and coding agents. This section

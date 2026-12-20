@@ -1,0 +1,2 @@
+type: added
+title: Refuse whole-side Git conflict resolution in the pre-tool command guard unless every path operand carries linguist-generated

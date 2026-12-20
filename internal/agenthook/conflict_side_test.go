@@ -1,0 +1,254 @@
+// SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+//
+// SPDX-License-Identifier: EUPL-1.2
+
+package agenthook
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/cordanaLLM/praetor/internal/testsupport"
+	"github.com/cordanaLLM/praetor/internal/util"
+)
+
+// conflictSideFixture sets up a governed temporary Git repository with linguist-generated attributes.
+func conflictSideFixture(t *testing.T) string {
+	t.Helper()
+	root := repository(t, true)
+	attrs := strings.Join([]string{
+		"*.pb.go linguist-generated",
+		"api_gen.go linguist-generated=true",
+		"not_gen.go linguist-generated=false",
+		"unset_gen.go -linguist-generated",
+		"gendir linguist-generated=true",
+		"",
+	}, "\n")
+	if err := os.WriteFile(filepath.Join(root, ".gitattributes"), []byte(attrs), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{"src", "sub", "gendir"} {
+		// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- fixture directory traversal requires owner execute bit
+		if err := os.MkdirAll(filepath.Join(root, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "sub", ".gitattributes"), []byte("local.gen.c linguist-generated=true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+// conflictGuardEnv returns an isolated fixture environment for Python guard invocations.
+func conflictGuardEnv(extra ...string) []string {
+	base := []string{"GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_CONFIG_NOSYSTEM=1"}
+	return guardEnvironment(append(base, extra...)...)
+}
+
+// runConflictGuardInDir executes a Python guard script in dir with payload on stdin.
+func runConflictGuardInDir(t *testing.T, interpreter, script, dir string, payload []byte, env []string) guardResult {
+	t.Helper()
+	ctx := testsupport.DeadlineContext(t)
+	ctx, err := util.WithCommandEnvironment(ctx, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ctx, err = util.WithCommandStdin(ctx, payload); err != nil {
+		t.Fatal(err)
+	}
+	result, err := util.RunCommandBytes(ctx, dir, interpreter, 1<<16, "-B", script)
+	guard := guardResult{marker: bytes.Contains(result.Stdout, []byte(CommandPolicyMarker+"\n")), stderr: result.Stderr}
+	if err == nil {
+		return guard
+	}
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		t.Fatalf("python guard did not run: %v", err)
+	}
+	guard.exit = exit.ExitCode()
+	return guard
+}
+
+// assertConflictParity asserts Go and Python pre-tool verdicts and refusal wording agree on command.
+func assertConflictParity(t *testing.T, interpreter, script, workDir, payloadCwd, command string, wantAllow bool) {
+	t.Helper()
+	fields := map[string]any{"tool_input": map[string]string{"command": command}}
+	if payloadCwd != "" {
+		fields["cwd"] = payloadCwd
+	}
+	raw := commandPayload(t, fields)
+	python := runConflictGuardInDir(t, interpreter, script, workDir, raw, conflictGuardEnv())
+	response := Run(context.Background(), Invocation{
+		Client: "lefthook", Event: "pre-tool", Stdin: bytes.NewReader(raw),
+		Getenv: noEnvironment, WorkDir: workDir, Policy: policy(t),
+	})
+	goAllow := response.ExitCode == 0 && bytes.Equal(response.Stdout, []byte(CommandPolicyMarker+"\n"))
+	pyAllow := python.exit == 0 && python.marker
+	if goAllow != wantAllow || pyAllow != wantAllow || python.exit != response.ExitCode {
+		t.Errorf("%q (cwd=%q): wantAllow=%v, go=(exit %d allow %v stderr %q), py=(exit %d allow %v stderr %q)",
+			command, payloadCwd, wantAllow, response.ExitCode, goAllow, response.Stderr, python.exit, pyAllow, python.stderr)
+	}
+	if !wantAllow && !bytes.Contains(response.Stderr, []byte(evasionMessage)) {
+		t.Errorf("%q: expected evasion refusal wording, got %q", command, response.Stderr)
+	}
+	if drift := refusalDrift(command, python.stderr, response.Stderr); drift != "" {
+		t.Error(drift)
+	}
+}
+
+// conflictRefusedCases returns whole-side conflict resolution commands that must be refused.
+func conflictRefusedCases() []struct{ name, command string } {
+	return []struct{ name, command string }{
+		{"checkout theirs plain", "git checkout --theirs README.md"},
+		{"checkout ours plain", "git checkout --ours README.md"},
+		{"checkout short 3", "git checkout -3 README.md"},
+		{"restore ours plain", "git restore --ours src/a.c"},
+		{"restore theirs plain", "git restore --theirs src/a.c"},
+		{"restore short 2", "git restore -2 src/a.c"},
+		{"git -C checkout theirs plain", "git -C sub checkout --theirs x"},
+		{"cd subdir checkout theirs plain", "cd sub && git checkout --theirs x"},
+		{"checkout-index stage=3 plain", "git checkout-index --stage=3 x"},
+		{"checkout-index stage=2 plain", "git checkout-index --stage=2 x"},
+		{"checkout-index stage space 3", "git checkout-index -f --stage 3 -- x"},
+		{"merge -s ours", "git merge -s ours main"},
+		{"merge -sours attached", "git merge -sours main"},
+		{"merge --strategy=ours", "git merge --strategy=ours main"},
+		{"merge --strategy ours", "git merge --strategy ours main"},
+		{"merge -s ours after branch", "git merge main -s ours"},
+		{"merge -s ours naming generated file", "git merge -s ours gen.pb.go"},
+		{"mixed generated and plain", "git checkout --theirs gen.pb.go README.md"},
+		{"mixed after separator", "git restore --ours -- api_gen.go src/a.c"},
+		{"linguist-generated=false", "git checkout --theirs not_gen.go"},
+		{"linguist-generated unset", "git checkout --theirs unset_gen.go"},
+		{"chained generated then plain", "git checkout --theirs gen.pb.go && git checkout --theirs README.md"},
+		{"comment line continuation smuggling", "git checkout --theirs gen.pb.go #\\\ngit checkout --theirs README.md"},
+		{"quoted command substitution", `echo "$(git checkout --theirs README.md)"`},
+		{"loop command word", `for f in a b; do git checkout --theirs "$f"; done`},
+		{"xargs wrapper", "git diff --name-only | xargs git checkout --theirs"},
+	}
+}
+
+// conflictFailClosedCases returns malformed, glob, magic, dot, directory and missing-operand cases.
+func conflictFailClosedCases() []struct{ name, command string } {
+	return []struct{ name, command string }{
+		{"missing operand checkout", "git checkout --theirs"},
+		{"missing operand after dashdash", "git restore --ours --"},
+		{"missing operand checkout-index", "git checkout-index --stage=3"},
+		{"dot operand", "git checkout --theirs ."},
+		{"parent dot operand", "git checkout --theirs .."},
+		{"nested dot operand", "git checkout --theirs sub/."},
+		{"existing directory operand", "git checkout --theirs gendir"},
+		{"trailing slash directory", "git checkout --theirs gendir/"},
+		{"unquoted glob star", "git checkout --theirs *.pb.go"},
+		{"quoted glob star", "git checkout --theirs '*.pb.go'"},
+		{"question glob", "git restore --ours 'gen?.pb.go'"},
+		{"bracket glob", "git restore --theirs '[g]en.pb.go'"},
+		{"brace expansion", "git checkout --theirs {gen.pb.go,README.md}"},
+		{"pathspec magic long", "git checkout --theirs ':(glob)gen.pb.go'"},
+		{"pathspec magic top", "git checkout --theirs ':/gen.pb.go'"},
+		{"pathspec magic exclude", "git checkout --theirs ':!README.md'"},
+		{"backslash escape differential", `git checkout --theirs 'gen\.pb.go'`},
+		{"variable operand", `git checkout --theirs "$gen"`},
+		{"pathspec from file", "git checkout --theirs --pathspec-from-file=paths.txt"},
+		{"checkout-index all", "git checkout-index --stage=2 -a"},
+		{"checkout-index stdin", "git checkout-index --stage=3 --stdin"},
+		{"missing git -C target", "git -C nonexistent_dir checkout --theirs gen.pb.go"},
+		{"git-dir global override", "git --git-dir=.git checkout --theirs gen.pb.go"},
+		{"inline GIT_DIR override", "GIT_DIR=.git git checkout --theirs gen.pb.go"},
+	}
+}
+
+// conflictAllowedCases returns generated-only exemptions and non-conflict commands that must pass.
+func conflictAllowedCases() []struct{ name, command string } {
+	return []struct{ name, command string }{
+		{"checkout theirs generated set", "git checkout --theirs gen.pb.go"},
+		{"checkout ours generated nested", "git checkout --ours src/model.pb.go"},
+		{"checkout theirs after dashdash", "git checkout --theirs -- gen.pb.go api_gen.go"},
+		{"checkout operand before flag", "git checkout gen.pb.go --theirs"},
+		{"checkout generated line continuation", "git checkout --theirs \\\n  gen.pb.go"},
+		{"restore ours generated true", "git restore --ours api_gen.go"},
+		{"restore theirs multiple generated", "git restore -W --theirs -- gen.pb.go src/service.pb.go"},
+		{"git -C subdir generated", "git -C sub checkout --theirs local.gen.c"},
+		{"cd subdir generated", "cd sub && git checkout --theirs local.gen.c"},
+		{"git -C subdir parent generated", "git -C sub restore --ours ../gen.pb.go"},
+		{"checkout-index stage=2 generated", "git checkout-index -f --stage=2 -- gen.pb.go"},
+		{"checkout-index stage 3 generated", "git checkout-index --stage 3 api_gen.go"},
+		{"chained generated then git add", "git checkout --theirs gen.pb.go && git add gen.pb.go"},
+		{"merge -X theirs allowed", "git merge -X theirs main"},
+		{"merge -X ours allowed", "git merge -X ours main"},
+		{"merge --strategy-option=theirs", "git merge --strategy-option=theirs main"},
+		{"merge -s ort allowed", "git merge -s ort main"},
+		{"checkout branch allowed", "git checkout main"},
+		{"checkout file after dashdash", "git checkout HEAD -- README.md"},
+		{"checkout file literally named --theirs", "git checkout HEAD -- --theirs"},
+		{"restore staged allowed", "git restore --staged x"},
+		{"checkout-index stage=1 base allowed", "git checkout-index --stage=1 x"},
+		{"quoted echo naming --theirs", `echo "resolve conflicts without --theirs"`},
+		{"quoted echo naming git checkout --theirs", `echo "never run git checkout --theirs README.md"`},
+		{"commit message naming --theirs", `git commit -s -m "fix: refuse git checkout --theirs README.md"`},
+	}
+}
+
+// TestConflictSideWholeFileRefused verifies whole-side conflict resolution is refused in Go and Python.
+func TestConflictSideWholeFileRefused(t *testing.T) {
+	root := conflictSideFixture(t)
+	scriptAbs, err := filepath.Abs(pythonGuard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	interpreter := testsupport.PythonInterpreter(t)
+	for _, tc := range append(conflictRefusedCases(), conflictFailClosedCases()...) {
+		t.Run(tc.name, func(t *testing.T) {
+			assertConflictParity(t, interpreter, scriptAbs, root, root, tc.command, false)
+		})
+	}
+}
+
+// TestConflictSideAllowedAndGeneratedExemption verifies generated paths and per-hunk/benign commands pass.
+func TestConflictSideAllowedAndGeneratedExemption(t *testing.T) {
+	root := conflictSideFixture(t)
+	scriptAbs, err := filepath.Abs(pythonGuard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	interpreter := testsupport.PythonInterpreter(t)
+	for _, tc := range conflictAllowedCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			assertConflictParity(t, interpreter, scriptAbs, root, root, tc.command, true)
+		})
+	}
+}
+
+// TestConflictSideCwdFallbackAndGitFailure checks process cwd fallback and fail-closed git errors.
+func TestConflictSideCwdFallbackAndGitFailure(t *testing.T) {
+	root := conflictSideFixture(t)
+	scriptAbs, err := filepath.Abs(pythonGuard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	interpreter := testsupport.PythonInterpreter(t)
+
+	// Omitted payload cwd falls back to process/invocation workDir.
+	assertConflictParity(t, interpreter, scriptAbs, root, "", "git checkout --theirs gen.pb.go", true)
+	assertConflictParity(t, interpreter, scriptAbs, root, "", "git checkout --theirs README.md", false)
+
+	// Payload cwd overrides process workDir when pointing to another directory.
+	otherPlain := repository(t, true)
+	assertConflictParity(t, interpreter, scriptAbs, otherPlain, root, "git checkout --theirs gen.pb.go", true)
+	assertConflictParity(t, interpreter, scriptAbs, root, otherPlain, "git checkout --theirs gen.pb.go", false)
+
+	// Outside any git repository (git check-attr exits 128): fails closed in both engines.
+	nonRepo := t.TempDir()
+	raw := commandPayload(t, map[string]any{"cwd": nonRepo, "tool_input": map[string]string{"command": "git checkout --theirs gen.pb.go"}})
+	pyOut := runConflictGuardInDir(t, interpreter, scriptAbs, nonRepo, raw, conflictGuardEnv())
+	goVerdict := policy(t).CommandIn(context.Background(), "git checkout --theirs gen.pb.go", nonRepo)
+	if pyOut.exit == 0 || goVerdict.Outcome != Deny {
+		t.Fatalf("non-repo check-attr did not fail closed: py=%d go=%+v", pyOut.exit, goVerdict)
+	}
+}
