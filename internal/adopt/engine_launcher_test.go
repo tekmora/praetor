@@ -712,6 +712,75 @@ func TestEngineLauncherHook_Positive_NewEngineRunsStagedAndOldRunsRange(t *testi
 	verifyEngineLauncherHookInvariants(t)
 }
 
+// Positive, Negative, and Boundary: engine.sh merge-check --staged forwards GIT_INDEX_FILE across
+// pinned and PATH engines, recognizes --staged=true/-staged=true spellings, and passes through
+// check_capabilities probe exits 126 and 127 without masking them as an outdated engine.
+func TestEngineLauncherHook_StagedForwardsGitIndexFileAndCapabilities(t *testing.T) {
+	envReportingEngine := "if [ \"$1\" = \"merge-check\" ] && [ \"$2\" = \"-h\" ]; then\n" +
+		"  printf 'Usage of merge-check:\\n  -staged\\n' >&2\n  exit 0\nfi\n" +
+		"printf 'staged-env args=%s index=%s\\n' \"$*\" \"${GIT_INDEX_FILE:-}\"\n"
+
+	fp := newEngineFixture(t)
+	writeStub(t, fp.cached(enginePin), "standardsctl", envReportingEngine)
+	fp.declare("standards-gate.yml", "env:\n  PRAETOR_REF: "+enginePin+"\n")
+	if out, code := fp.runLine("sh "+engineLauncherFile+" merge-check --staged", "GIT_INDEX_FILE=.git/index.lock"); code != 0 || strings.TrimSpace(out) != "staged-env args=merge-check --staged index=.git/index.lock" {
+		t.Fatalf("pinned GIT_INDEX_FILE forwarding: exit %d, output %q", code, out)
+	}
+
+	fu := newEngineFixture(t)
+	writeStub(t, fu.stubs, util.PraetorCLI, envReportingEngine)
+	if out, code := fu.runLine("sh "+engineLauncherFile+" merge-check --staged", "GIT_INDEX_FILE=/tmp/alt.index"); code != 0 || !strings.Contains(out, "staged-env args=merge-check --staged index=/tmp/alt.index") {
+		t.Fatalf("PATH GIT_INDEX_FILE forwarding: exit %d, output %q", code, out)
+	}
+
+	verifyLauncherStagedEqualsTrue(t)
+	verifyLauncherCapabilitiesPassthrough(t)
+}
+
+// verifyLauncherStagedEqualsTrue checks --staged=true and -staged=true against old and new engines.
+func verifyLauncherStagedEqualsTrue(t *testing.T) {
+	t.Helper()
+	fOld := newEngineFixture(t)
+	writeStub(t, fOld.cached(enginePin), "standardsctl", oldEraBEngineBody)
+	fOld.declare("standards-gate.yml", "env:\n  PRAETOR_REF: "+enginePin+"\n")
+	for _, flagSpelling := range []string{"--staged=true", "-staged=true"} {
+		out, code := fOld.runLine("sh " + engineLauncherFile + " merge-check " + flagSpelling)
+		if code != 1 || !strings.Contains(out, "does not support 'merge-check --staged'") || strings.Contains(out, "flag provided but not defined") {
+			t.Fatalf("old engine %s: exit %d, output %q", flagSpelling, code, out)
+		}
+	}
+
+	fNew := newEngineFixture(t)
+	writeStub(t, fNew.cached(enginePin), "standardsctl", newStagedEngine)
+	fNew.declare("standards-gate.yml", "env:\n  PRAETOR_REF: "+enginePin+"\n")
+	if out, code := fNew.runLine("sh " + engineLauncherFile + " merge-check --staged=true"); code != 0 || strings.TrimSpace(out) != "new-engine merge-check --staged=true" {
+		t.Fatalf("new engine --staged=true: exit %d, output %q", code, out)
+	}
+}
+
+// verifyLauncherCapabilitiesPassthrough checks check_capabilities 126/127 passthrough vs non-126/127 refusal.
+func verifyLauncherCapabilitiesPassthrough(t *testing.T) {
+	t.Helper()
+	for _, wantCode := range []int{126, 127} {
+		fx := newEngineFixture(t)
+		body := "printf 'exec-err:%s\\n' \"$*\"\nexit " + strconv.Itoa(wantCode) + "\n"
+		writeStub(t, fx.cached(enginePin), "standardsctl", body)
+		fx.declare("standards-gate.yml", "env:\n  PRAETOR_REF: "+enginePin+"\n")
+		out, code := fx.runLine("sh " + engineLauncherFile + " merge-check --staged")
+		if code != wantCode || strings.TrimSpace(out) != "exec-err:merge-check --staged" || strings.Contains(out, "does not support") {
+			t.Fatalf("passthrough %d: exit %d, output %q", wantCode, code, out)
+		}
+	}
+
+	// Non-126/127 failure on merge-check -h without -staged still refuses closed with exit 1.
+	f125 := newEngineFixture(t)
+	writeStub(t, f125.cached(enginePin), "standardsctl", "exit 125\n")
+	f125.declare("standards-gate.yml", "env:\n  PRAETOR_REF: "+enginePin+"\n")
+	if out, code := f125.runLine("sh " + engineLauncherFile + " merge-check --staged"); code != 1 || !strings.Contains(out, "does not support 'merge-check --staged'") {
+		t.Fatalf("exit 125 must refuse closed: exit %d, output %q", code, out)
+	}
+}
+
 // verifyEngineLauncherHookInvariants checks digest registration, strict 35-LOC adopter bounds, and CRLF guards.
 func verifyEngineLauncherHookInvariants(t *testing.T) {
 	t.Helper()

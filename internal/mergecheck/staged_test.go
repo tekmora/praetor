@@ -198,3 +198,196 @@ func TestMergeCheck_TerminalSafetyAndStagedOctopus(t *testing.T) {
 	}
 	assertSingleParentFinding(t, res, "f1.txt", p1, p3, 2, "dropped second-parent changes")
 }
+
+// Negative and Positive (a): a hook in repo A with relative GIT_DIR=.git calling merge-check --staged
+// on repo B ignores repo A's GIT_INDEX_FILE (both absolute and relative) and judges repo B's index.
+func TestMergeCheck_Staged_RelativeForeignGitDirDoesNotHijackTargetRepo(t *testing.T) {
+	fxA := setupTwoSidedConflict(t, "")
+	fxB := setupTwoSidedConflict(t, "")
+	cleanBody := "1\n2 P1\n3\n4\n5\n6 P1\n7\n8\n9\n10 P2\n"
+	droppedOurs := "1\n2 P1\n3\n4\n5\n6 P1\n7\n8\n9\n10\n"
+
+	stageDefaultIndex(t, fxB.dir, "", cleanBody)
+	repoALock := filepath.Join(fxA.dir, ".git", "index.lock")
+	writeFile(t, fxA.dir, "only-in-a.txt", "foreign blob absent from repo B\n")
+	testsupport.RunFixtureGit(t, fxA.dir, []string{"checkout", "--ours", "--", "alpha.txt"}, []string{"add", "alpha.txt", "only-in-a.txt"})
+	stageIntoAlternateIndex(t, fxA.dir, repoALock, "", droppedOurs)
+
+	t.Chdir(fxA.dir)
+	t.Setenv("GIT_DIR", ".git")
+
+	for _, tc := range []struct{ name, indexEnv string }{
+		{"absolute-foreign-index", repoALock},
+		{"relative-foreign-index", filepath.Join(".git", "index.lock")},
+	} {
+		t.Setenv("GIT_INDEX_FILE", tc.indexEnv)
+		res, err := Check(t.Context(), Options{RepoDir: fxB.dir, Staged: true})
+		if err != nil || res.MergesCount != 1 || len(res.Findings) != 0 {
+			t.Fatalf("%s with clean repo B: want 0 findings, got res=%+v err=%v", tc.name, res, err)
+		}
+	}
+
+	stageDefaultIndex(t, fxB.dir, "", droppedOurs)
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(".git", "index.lock"))
+	res, err := Check(t.Context(), Options{RepoDir: fxB.dir, Staged: true})
+	if err != nil {
+		t.Fatalf("dirty repo B under foreign relative GIT_DIR failed: %v", err)
+	}
+	assertSingleParentFinding(t, res, "alpha.txt", fxB.p1SHA, fxB.p2SHA, 2, "dropped second-parent changes")
+}
+
+// Positive, Negative, and Boundary (b): relative GIT_INDEX_FILE resolves against the process working
+// directory (including from a repo subdirectory) for both write-tree and --cached attributes.
+func TestMergeCheck_Staged_RelativeGitIndexFileResolvesAgainstWorkingDir(t *testing.T) {
+	fx := setupTwoSidedConflict(t, "alpha.txt linguist-generated\n")
+	subDir := filepath.Join(fx.dir, "nested", "sub")
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a directory needs the owner search bit to hold entries
+	if err := os.MkdirAll(subDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cleanBody := "1\n2 P1\n3\n4\n5\n6 P1\n7\n8\n9\n10 P2\n"
+	droppedOurs := "1\n2 P1\n3\n4\n5\n6 P1\n7\n8\n9\n10\n"
+	droppedTheirs := "1\n2 P2\n3\n4\n5\n6\n7\n8\n9\n10 P2\n"
+
+	// Decoy at top level and default index carry a dropped hunk; subDir/sub.index is clean.
+	stageDefaultIndex(t, fx.dir, "alpha.txt linguist-generated=false\n", droppedOurs)
+	stageIntoAlternateIndex(t, fx.dir, filepath.Join(fx.dir, "sub.index"), "alpha.txt linguist-generated=false\n", droppedOurs)
+	stageIntoAlternateIndex(t, fx.dir, filepath.Join(subDir, "sub.index"), "alpha.txt linguist-generated=false\n", cleanBody)
+	stageIntoAlternateIndex(t, fx.dir, filepath.Join(fx.dir, ".git", "index.lock"), "alpha.txt linguist-generated=false\n", droppedTheirs)
+
+	t.Chdir(subDir)
+	t.Setenv("GIT_INDEX_FILE", "sub.index")
+	res, err := Check(t.Context(), Options{RepoDir: fx.dir, Staged: true})
+	if err != nil || res.MergesCount != 1 || len(res.Findings) != 0 {
+		t.Fatalf("subdir relative sub.index must pass, got res=%+v err=%v", res, err)
+	}
+
+	verifySubdirDotDotAndCachedAttr(t, fx, subDir, droppedOurs)
+}
+
+// verifySubdirDotDotAndCachedAttr checks ../../.git/index.lock and --cached attributes from a subdirectory.
+func verifySubdirDotDotAndCachedAttr(t *testing.T, fx conflictFixture, subDir, droppedOurs string) {
+	t.Helper()
+	t.Setenv("GIT_INDEX_FILE", filepath.Join("..", "..", ".git", "index.lock"))
+	res, err := Check(t.Context(), Options{RepoDir: ".", Staged: true})
+	if err != nil {
+		t.Fatalf("subdir ../../.git/index.lock failed: %v", err)
+	}
+	assertSingleParentFinding(t, res, "alpha.txt", fx.p1SHA, fx.p2SHA, 1, "dropped first-parent changes")
+
+	// Flip subDir/sub.index to keep pre-existing linguist-generated=true while top-level decoy has false.
+	stageIntoAlternateIndex(t, fx.dir, filepath.Join(subDir, "sub.index"), "alpha.txt linguist-generated=true\n", droppedOurs)
+	t.Setenv("GIT_INDEX_FILE", "sub.index")
+	res, err = Check(t.Context(), Options{RepoDir: ".", Staged: true})
+	if err != nil || res.MergesCount != 1 || len(res.Findings) != 0 {
+		t.Fatalf("subdir relative sub.index with cached linguist-generated must pass, got res=%+v err=%v", res, err)
+	}
+}
+
+// Positive and Negative (c): an empty GIT_INDEX_FILE owned by an unrelated GIT_DIR falls back to
+// repoDir's default index, while an empty GIT_INDEX_FILE owned by repoDir still fails closed.
+func TestMergeCheck_Staged_EmptyGitIndexFileCheckedAfterRepoOwnership(t *testing.T) {
+	repoA := initTestRepo(t)
+	fxB := setupTwoSidedConflict(t, "")
+	cleanBody := "1\n2 P1\n3\n4\n5\n6 P1\n7\n8\n9\n10 P2\n"
+	stageDefaultIndex(t, fxB.dir, "", cleanBody)
+
+	t.Chdir(repoA)
+	t.Setenv("GIT_INDEX_FILE", "")
+	for _, tc := range []struct{ name, gitDir string }{
+		{"mismatched-absolute", filepath.Join(repoA, ".git")},
+		{"mismatched-relative", ".git"},
+	} {
+		t.Setenv("GIT_DIR", tc.gitDir)
+		res, err := Check(t.Context(), Options{RepoDir: fxB.dir, Staged: true})
+		if err != nil || res.MergesCount != 1 || len(res.Findings) != 0 {
+			t.Fatalf("%s with empty GIT_INDEX_FILE: want clean fallback to repo B index, got res=%+v err=%v", tc.name, res, err)
+		}
+	}
+
+	t.Setenv("GIT_DIR", filepath.Join(fxB.dir, ".git"))
+	if _, err := Check(t.Context(), Options{RepoDir: fxB.dir, Staged: true}); err == nil || !strings.Contains(err.Error(), "GIT_INDEX_FILE must not be empty") {
+		t.Fatalf("matching GIT_DIR with empty GIT_INDEX_FILE: want fail-closed error, got %v", err)
+	}
+}
+
+// Positive, Negative, and Boundary (d): exercises matching/mismatched x relative/absolute GIT_DIR
+// (including from a subdirectory) and fail-closed unresolvable GIT_DIR / GIT_INDEX_FILE values.
+func TestMergeCheck_Staged_GitDirMatrixAndFailClosedPaths(t *testing.T) {
+	otherRepo := initTestRepo(t)
+	fx := setupTwoSidedConflict(t, "")
+	subDir := filepath.Join(fx.dir, "sub")
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a directory needs the owner search bit to hold entries
+	if err := os.MkdirAll(subDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cleanBody := "1\n2 P1\n3\n4\n5\n6 P1\n7\n8\n9\n10 P2\n"
+	droppedOurs := "1\n2 P1\n3\n4\n5\n6 P1\n7\n8\n9\n10\n"
+
+	// Default index is clean; subDir/sub.index drops P2.
+	stageDefaultIndex(t, fx.dir, "", cleanBody)
+	subIndex := filepath.Join(subDir, "sub.index")
+	stageIntoAlternateIndex(t, fx.dir, subIndex, "", droppedOurs)
+
+	// Matching relative GIT_DIR="../.git" from subDir must select sub.index and report the drop.
+	t.Chdir(subDir)
+	t.Setenv("GIT_DIR", filepath.Join("..", ".git"))
+	t.Setenv("GIT_INDEX_FILE", "sub.index")
+	res, err := Check(t.Context(), Options{RepoDir: fx.dir, Staged: true})
+	if err != nil {
+		t.Fatalf("matching relative GIT_DIR from subdir failed: %v", err)
+	}
+	assertSingleParentFinding(t, res, "alpha.txt", fx.p1SHA, fx.p2SHA, 2, "dropped second-parent changes")
+
+	verifyGitDirAbsoluteAndInvalidBoundaries(t, fx, otherRepo, subIndex)
+}
+
+// verifyGitDirAbsoluteAndInvalidBoundaries checks matching/mismatched absolute GIT_DIR and fail-closed inputs.
+func verifyGitDirAbsoluteAndInvalidBoundaries(t *testing.T, fx conflictFixture, otherRepo, subIndex string) {
+	t.Helper()
+	t.Chdir(otherRepo)
+
+	// Matching absolute GIT_DIR from another working directory forwards subIndex.
+	t.Setenv("GIT_DIR", filepath.Join(fx.dir, ".git"))
+	t.Setenv("GIT_INDEX_FILE", subIndex)
+	res, err := Check(t.Context(), Options{RepoDir: fx.dir, Staged: true})
+	if err != nil {
+		t.Fatalf("matching absolute GIT_DIR failed: %v", err)
+	}
+	assertSingleParentFinding(t, res, "alpha.txt", fx.p1SHA, fx.p2SHA, 2, "dropped second-parent changes")
+
+	// Mismatched absolute GIT_DIR ignores subIndex and uses fx.dir's clean default index.
+	t.Setenv("GIT_DIR", filepath.Join(otherRepo, ".git"))
+	res, err = Check(t.Context(), Options{RepoDir: fx.dir, Staged: true})
+	if err != nil || res.MergesCount != 1 || len(res.Findings) != 0 {
+		t.Fatalf("mismatched absolute GIT_DIR: want 0 findings from default index, got res=%+v err=%v", res, err)
+	}
+
+	// Empty GIT_DIR, directory GIT_INDEX_FILE, missing GIT_INDEX_FILE, and NUL/empty resolveWorkingDirPath fail closed.
+	for _, bad := range []string{"", "bad\x00path"} {
+		if _, err := resolveWorkingDirPath(bad); err == nil {
+			t.Fatalf("resolveWorkingDirPath(%q): expected fail-closed error, got nil", bad)
+		}
+	}
+	for _, tc := range []struct{ name, gitDir, indexFile string }{
+		{"empty-git-dir", "", subIndex},
+		{"dir-as-git-index", filepath.Join(fx.dir, ".git"), t.TempDir()},
+		{"missing-git-index", filepath.Join(fx.dir, ".git"), filepath.Join(t.TempDir(), "absent.index")},
+	} {
+		t.Setenv("GIT_DIR", tc.gitDir)
+		t.Setenv("GIT_INDEX_FILE", tc.indexFile)
+		if _, err := Check(t.Context(), Options{RepoDir: fx.dir, Staged: true}); err == nil {
+			t.Fatalf("%s: expected fail-closed error, got nil", tc.name)
+		}
+	}
+
+	// Matching relative GIT_DIR=".git" from repo top-level forwards a relative index file.
+	t.Chdir(fx.dir)
+	t.Setenv("GIT_DIR", ".git")
+	t.Setenv("GIT_INDEX_FILE", filepath.Join("sub", "sub.index"))
+	res, err = Check(t.Context(), Options{RepoDir: ".", Staged: true})
+	if err != nil {
+		t.Fatalf("matching relative GIT_DIR at top-level failed: %v", err)
+	}
+	assertSingleParentFinding(t, res, "alpha.txt", fx.p1SHA, fx.p2SHA, 2, "dropped second-parent changes")
+}

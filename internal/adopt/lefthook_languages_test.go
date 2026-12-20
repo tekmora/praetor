@@ -217,11 +217,17 @@ func yamlString(v any) string {
 	return s
 }
 
-// verifyMergeCheckPreCommitExecution executes the rendered pre-commit merge-check job through
-// engineLauncherScript against both an older pinned engine and a current pinned engine.
+// verifyMergeCheckPreCommitExecution tests the rendered pre-commit merge-check job on the host platform.
 func verifyMergeCheckPreCommitExecution(t *testing.T) {
 	t.Helper()
-	if os.PathSeparator == '\\' {
+	verifyMergeCheckPreCommitExecutionOn(t, os.PathSeparator == '\\')
+}
+
+// verifyMergeCheckPreCommitExecutionOn executes the rendered pre-commit merge-check job through
+// engineLauncherScript against both an older pinned engine and a current pinned engine, or skips on Windows.
+func verifyMergeCheckPreCommitExecutionOn(t *testing.T, isWindows bool) {
+	t.Helper()
+	if isWindows {
 		t.Skip("merge-check pre-commit launcher test uses POSIX shell stubs; unsupported on Windows (HISS-21)")
 	}
 	var parsed map[string]any
@@ -318,15 +324,32 @@ func verifyMergeCheckPrePushBoundaries(t *testing.T, dir, runner, oid1, oid2, ze
 	}
 }
 
-// Positive, negative and boundary: verifyMergeCheckPrePushExecutionOn executes on POSIX and skips
-// on Windows with a stated reason (HISS-21).
-func TestVerifyMergeCheckPrePushExecution_WindowsSkipsWithReason(t *testing.T) {
+// recordedWindowsSkip reports whether fn invokes t.Skip when run with isWindows=true.
+func recordedWindowsSkip(t *testing.T, fn func(*testing.T, bool)) bool {
+	t.Helper()
 	skipped := false
 	t.Run("windows-skip", func(t *testing.T) {
 		defer func() { skipped = t.Skipped() }()
-		verifyMergeCheckPrePushExecutionOn(t, true)
+		fn(t, true)
 	})
-	if !skipped {
+	return skipped
+}
+
+// Positive, negative and boundary: verifyMergeCheckPreCommitExecutionOn executes on POSIX, skips
+// on Windows with a stated reason (HISS-21), and recordedWindowsSkip rejects a silent return.
+func TestLefthookMergeCheckPreCommitExecution_WindowsSkipsWithReason(t *testing.T) {
+	if !recordedWindowsSkip(t, verifyMergeCheckPreCommitExecutionOn) {
+		t.Fatalf("expected verifyMergeCheckPreCommitExecutionOn(t, true) to skip (HISS-21), got silent return")
+	}
+	if recordedWindowsSkip(t, func(*testing.T, bool) {}) {
+		t.Fatalf("expected silent no-op without t.Skip to report skipped=false")
+	}
+}
+
+// Positive, negative and boundary: verifyMergeCheckPrePushExecutionOn executes on POSIX and skips
+// on Windows with a stated reason (HISS-21).
+func TestVerifyMergeCheckPrePushExecution_WindowsSkipsWithReason(t *testing.T) {
+	if !recordedWindowsSkip(t, verifyMergeCheckPrePushExecutionOn) {
 		t.Fatalf("expected verifyMergeCheckPrePushExecutionOn(t, true) to skip (HISS-21), got silent return")
 	}
 }

@@ -63,21 +63,14 @@ func runStagedMergeCheck(ctx context.Context, repoDir string) (*Result, error) {
 
 // resolveStagedIndexPath resolves the index file to judge, forwarding GIT_INDEX_FILE when it belongs to repoDir.
 func resolveStagedIndexPath(ctx context.Context, repoDir string) (string, bool, error) {
-	raw, hasEnv := os.LookupEnv("GIT_INDEX_FILE")
-	if hasEnv {
-		if raw == "" {
-			return "", false, errors.New("mergecheck: GIT_INDEX_FILE must not be empty")
-		}
+	if raw, hasEnv := os.LookupEnv("GIT_INDEX_FILE"); hasEnv {
 		belongs, err := ambientGitDirMatchesRepo(ctx, repoDir)
 		if err != nil {
 			return "", false, err
 		}
 		if belongs {
-			resolved, err := resolveRelativeToTopLevel(ctx, repoDir, raw)
+			resolved, err := resolveOwnedIndexFile(raw)
 			if err != nil {
-				return "", false, err
-			}
-			if err := validateIndexFile(resolved); err != nil {
 				return "", false, err
 			}
 			return resolved, true, nil
@@ -93,33 +86,57 @@ func resolveStagedIndexPath(ctx context.Context, repoDir string) (string, bool, 
 	return defaultIndex, false, nil
 }
 
+// resolveOwnedIndexFile resolves a repo-owned GIT_INDEX_FILE against the working directory and validates it.
+func resolveOwnedIndexFile(raw string) (string, error) {
+	if raw == "" {
+		return "", errors.New("mergecheck: GIT_INDEX_FILE must not be empty")
+	}
+	resolved, err := resolveWorkingDirPath(raw)
+	if err != nil {
+		return "", fmt.Errorf("mergecheck: resolve GIT_INDEX_FILE: %w", err)
+	}
+	if err := validateIndexFile(resolved); err != nil {
+		return "", err
+	}
+	return resolved, nil
+}
+
 // ambientGitDirMatchesRepo reports whether an ambient GIT_DIR is unset or refers to repoDir's own git directory.
 func ambientGitDirMatchesRepo(ctx context.Context, repoDir string) (bool, error) {
 	gitDirEnv, ok := os.LookupEnv("GIT_DIR")
-	if !ok || gitDirEnv == "" {
+	if !ok {
 		return true, nil
+	}
+	if gitDirEnv == "" {
+		return false, errors.New("mergecheck: GIT_DIR must not be empty")
+	}
+	resolvedEnv, err := resolveWorkingDirPath(gitDirEnv)
+	if err != nil {
+		return false, fmt.Errorf("mergecheck: resolve GIT_DIR: %w", err)
 	}
 	actualGitDir, err := resolveGitPath(ctx, repoDir, ".")
 	if err != nil {
 		return false, fmt.Errorf("mergecheck: resolve git-dir: %w", err)
 	}
-	resolvedEnv, err := resolveRelativeToTopLevel(ctx, repoDir, gitDirEnv)
-	if err != nil {
-		return false, err
+	if _, err := os.Stat(actualGitDir); err != nil {
+		return false, fmt.Errorf("mergecheck: inspect git-dir %s: %w", sanitizeTerminalPath(actualGitDir), err)
 	}
 	return util.SameDirectory(resolvedEnv, actualGitDir), nil
 }
 
-// resolveRelativeToTopLevel resolves a possibly relative path against repoDir's working-tree top level.
-func resolveRelativeToTopLevel(ctx context.Context, repoDir, p string) (string, error) {
-	if filepath.IsAbs(p) {
-		return filepath.Clean(p), nil
+// resolveWorkingDirPath resolves p against the process working directory, failing closed on empty or NUL-bearing paths.
+func resolveWorkingDirPath(p string) (string, error) {
+	if p == "" {
+		return "", errors.New("empty path")
 	}
-	topLevel, err := repoTopLevel(ctx, repoDir)
+	if strings.ContainsRune(p, 0) {
+		return "", errors.New("path contains NUL byte")
+	}
+	abs, err := filepath.Abs(p)
 	if err != nil {
 		return "", err
 	}
-	return filepath.Clean(filepath.Join(topLevel, p)), nil
+	return filepath.Clean(abs), nil
 }
 
 // validateIndexFile verifies that path exists as a regular index file.
@@ -152,25 +169,6 @@ func resolveGitPath(ctx context.Context, repoDir, rel string) (string, error) {
 	abs, absErr := filepath.Abs(resolved)
 	if absErr != nil {
 		return "", fmt.Errorf("resolve absolute git path %s: %w", rel, absErr)
-	}
-	return filepath.Clean(abs), nil
-}
-
-// repoTopLevel resolves the working-tree root directory for repoDir.
-func repoTopLevel(ctx context.Context, repoDir string) (string, error) {
-	opCtx, cancel := context.WithTimeout(ctx, gitOpTimeout)
-	defer cancel()
-	res, err := util.RunGitProbe(opCtx, repoDir, util.MaxCommandOutputBytes, "rev-parse", "--show-toplevel")
-	if err != nil {
-		return "", fmt.Errorf("git rev-parse --show-toplevel: %w", err)
-	}
-	top := strings.TrimSpace(string(res.Stdout))
-	if top == "" {
-		return "", errors.New("git rev-parse --show-toplevel returned empty path")
-	}
-	abs, absErr := filepath.Abs(top)
-	if absErr != nil {
-		return "", fmt.Errorf("resolve absolute top-level: %w", absErr)
 	}
 	return filepath.Clean(abs), nil
 }
