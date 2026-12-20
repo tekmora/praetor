@@ -125,14 +125,17 @@ func rekeyManifest(ctx context.Context, dir string, report *dedupe.DedupeReport,
 	return writeRekeyManifest(ctx, dir, path, []byte(rewritten), data, len(moved))
 }
 
+// manifestOwnerWriteBit is the owner-write permission bit util.WriteFileConfined requires to replace an existing file.
+const manifestOwnerWriteBit os.FileMode = 0o200
+
 // writeRekeyManifest refuses a symlinked .standards.yaml with ErrSymlinkDestination (including an absolute
 // in-repository link before StatConfined rejects it as escaping), then writes through writeExceptionMigration.
 func writeRekeyManifest(ctx context.Context, dir, path string, rewritten, source []byte, count int) error {
-	linked, err := isManifestSymlink(dir)
+	mode, err := inspectManifestMode(dir)
 	if err != nil {
 		return err
 	}
-	if linked {
+	if mode&os.ModeSymlink != 0 {
 		return fmt.Errorf("dedupe rekey: %w: %q is a symbolic link", util.ErrSymlinkDestination, path)
 	}
 	if err := writeExceptionMigration(ctx, path, rewritten, source); err != nil {
@@ -163,37 +166,42 @@ func loadRekeyMoves(ctx context.Context, dir string, report *dedupe.DedupeReport
 	return data, rewritten, moved, nil
 }
 
-// printRekeyPreviewVerdict reports the validated dry-run summary, distinguishing a symlinked .standards.yaml
-// destination that --write refuses under no-follow write protection.
+// printRekeyPreviewVerdict reports the validated dry-run summary, distinguishing a symlinked or write-protected
+// .standards.yaml destination that --write refuses under no-follow write protection.
 func printRekeyPreviewVerdict(dir string, count int) error {
-	linked, err := isManifestSymlink(dir)
+	mode, err := inspectManifestMode(dir)
 	if err != nil {
 		return err
 	}
-	if linked {
+	if mode&os.ModeSymlink != 0 {
 		fmt.Printf("%d fingerprint(s) to move; plan is valid, but %s is a symbolic link and not writable with --write (apply the listed moves directly to its canonical target file)\n",
 			count, config.ManifestFileName)
+		return nil
+	}
+	if mode.Perm()&manifestOwnerWriteBit == 0 {
+		fmt.Printf("%d fingerprint(s) to move; plan is valid, but %s is write-protected (mode %#o) and not writable with --write\n",
+			count, config.ManifestFileName, mode.Perm())
 		return nil
 	}
 	fmt.Printf("%d fingerprint(s) to move; rerun with --write\n", count)
 	return nil
 }
 
-// isManifestSymlink reports whether dir/.standards.yaml is a symbolic link under confined no-follow lstat.
-func isManifestSymlink(dir string) (bool, error) {
-	var linked bool
+// inspectManifestMode returns the confined no-follow lstat mode of dir/.standards.yaml.
+func inspectManifestMode(dir string) (os.FileMode, error) {
+	var mode os.FileMode
 	err := util.InConfinedDirectory(dir, ".", func(pinned *os.Root) error {
 		info, statErr := pinned.Lstat(config.ManifestFileName)
 		if statErr != nil {
 			return statErr
 		}
-		linked = info.Mode()&os.ModeSymlink != 0
+		mode = info.Mode()
 		return nil
 	})
 	if err != nil {
-		return false, fmt.Errorf("dedupe rekey: inspect %s: %w", config.ManifestFileName, err)
+		return 0, fmt.Errorf("dedupe rekey: inspect %s: %w", config.ManifestFileName, err)
 	}
-	return linked, nil
+	return mode, nil
 }
 
 // dedupeScanSynopsis is the argument form of `dedupe scan`, shared by the dedupe usage and

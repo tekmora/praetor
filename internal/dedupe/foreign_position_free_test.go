@@ -149,13 +149,12 @@ func TestRekeyFingerprintsRefusals(t *testing.T) {
 	if _, moved, err := RekeyFingerprints(`    fingerprint: "11110000111"`, groups, oneField); err != nil || len(moved) != 1 {
 		t.Errorf("longer fingerprint moves = %+v, %v; want one move", moved, err)
 	}
-	// A fingerprint already naming a current hash stays, even where it also prefixes another group's prior hash,
-	// so a second rekey run moves nothing.
-	again := []DuplicateGroup{
+	// A fingerprint already naming a current hash stays on a second rekey run when no other group's prior hash matches it.
+	migrated := []DuplicateGroup{
 		{Hash: strings.Repeat("a", 64), PriorHash: strings.Repeat("1", 64)},
-		{Hash: strings.Repeat("b", 64), PriorHash: strings.Repeat("a", 64)},
+		{Hash: strings.Repeat("b", 64), PriorHash: strings.Repeat("2", 64)},
 	}
-	if out, moved, err := RekeyFingerprints(`    fingerprint: "aaaaaaaa"`, again, oneField); err != nil || len(moved) != 0 || !strings.Contains(out, "aaaaaaaa") {
+	if out, moved, err := RekeyFingerprints(`    fingerprint: "aaaaaaaa"`, migrated, oneField); err != nil || len(moved) != 0 || !strings.Contains(out, "aaaaaaaa") {
 		t.Errorf("current fingerprint moved: %q %+v %v", out, moved, err)
 	}
 }
@@ -208,8 +207,8 @@ func TestRekeyFingerprintForms(t *testing.T) {
 	}
 }
 
-// TestRekeyTargetAmbiguity checks every current hash before any prior one, and refuses a fingerprint naming two
-// groups' prior hashes even when their current prefixes agree (CodeRabbit review 6425999965).
+// TestRekeyTargetAmbiguity refuses a fingerprint naming two groups' prior hashes even when their current prefixes
+// agree or another group's current hash also matches the prefix.
 func TestRekeyTargetAmbiguity(t *testing.T) {
 	twins := []DuplicateGroup{
 		{Hash: "aaaaaaaa" + strings.Repeat("1", 56), PriorHash: "11110000" + strings.Repeat("1", 56)},
@@ -220,8 +219,8 @@ func TestRekeyTargetAmbiguity(t *testing.T) {
 	}
 	current := append([]DuplicateGroup{}, twins...)
 	current = append(current, DuplicateGroup{Hash: "11110000" + strings.Repeat("3", 56)})
-	if to, err := rekeyTarget("11110000", current); err != nil || to != "" {
-		t.Errorf("current hash after two prior matches: %q %v, want kept", to, err)
+	if _, err := rekeyTarget("11110000", current); err == nil || !strings.Contains(err.Error(), "more than one") {
+		t.Errorf("current hash alongside two prior matches: %v, want refusal", err)
 	}
 }
 
@@ -323,5 +322,58 @@ func TestRekeyFingerprintUnparsedFormsFailClosed(t *testing.T) {
 		if err != nil || len(moved) != 1 || !strings.Contains(got, "aaaaaaaa") {
 			t.Errorf("standalone form %q: got=%q moved=%+v err=%v, want one move", standalone, got, moved, err)
 		}
+	}
+}
+
+// TestRekeyTargetConflictingCurrentAndPriorBinding refuses a prefix that matches a current group and also uniquely
+// names a different legacy group, in either group order, naming both conflicting hashes.
+func TestRekeyTargetConflictingCurrentAndPriorBinding(t *testing.T) {
+	currentGroup := DuplicateGroup{Hash: "aaaaaaaa1111" + strings.Repeat("0", 52), PriorHash: "11110000" + strings.Repeat("0", 56)}
+	legacyGroup := DuplicateGroup{Hash: "bbbbbbbb2222" + strings.Repeat("0", 52), PriorHash: "aaaaaaaa9999" + strings.Repeat("0", 52)}
+	for _, order := range [][]DuplicateGroup{{currentGroup, legacyGroup}, {legacyGroup, currentGroup}} {
+		_, _, err := RekeyFingerprints(`    fingerprint: "aaaaaaaa"`, order, oneField)
+		assertRekeyErrorNamesBoth(t, "current-vs-different-legacy", err, currentGroup.Hash, legacyGroup.Hash)
+	}
+	ownShared := DuplicateGroup{Hash: "aaaaaaaa1111" + strings.Repeat("0", 52), PriorHash: "aaaaaaaa9999" + strings.Repeat("0", 52)}
+	otherCurrent := DuplicateGroup{Hash: "aaaaaaaa2222" + strings.Repeat("0", 52), PriorHash: "22220000" + strings.Repeat("0", 56)}
+	_, _, err := RekeyFingerprints(`    fingerprint: "aaaaaaaa"`, []DuplicateGroup{ownShared, otherCurrent}, oneField)
+	assertRekeyErrorNamesBoth(t, "shared-prefix-plus-second-current", err, ownShared.Hash, otherCurrent.Hash)
+}
+
+// assertRekeyErrorNamesBoth verifies err is non-nil and names both conflicting group hashes.
+func assertRekeyErrorNamesBoth(t *testing.T, label string, err error, firstHash, secondHash string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), firstHash) || !strings.Contains(err.Error(), secondHash) {
+		t.Errorf("%s: err = %v, want refusal naming %s and %s", label, err, firstHash, secondHash)
+	}
+}
+
+// TestRekeyTargetSameGroupUnchanged keeps a prefix unchanged across repeat runs when its current group equals its own
+// legacy group.
+func TestRekeyTargetSameGroupUnchanged(t *testing.T) {
+	sameGroup := DuplicateGroup{Hash: "aaaaaaaa2222" + strings.Repeat("0", 52), PriorHash: "aaaaaaaa1111" + strings.Repeat("0", 52)}
+	plainGroup := DuplicateGroup{Hash: "bbbbbbbb3333" + strings.Repeat("0", 52), PriorHash: "222200000000" + strings.Repeat("0", 52)}
+	groups := []DuplicateGroup{sameGroup, plainGroup}
+	const sameLine = `    fingerprint: "aaaaaaaa"`
+	for pass := 1; pass <= 2; pass++ {
+		got, moved, err := RekeyFingerprints(sameLine, groups, oneField)
+		if err != nil || len(moved) != 0 || got != sameLine {
+			t.Fatalf("same-group pass %d: got=%q moved=%+v err=%v, want unchanged", pass, got, moved, err)
+		}
+	}
+}
+
+// TestRekeyTargetPlainLegacyMove moves a plain legacy prefix to its current hash and leaves repeat runs unchanged.
+func TestRekeyTargetPlainLegacyMove(t *testing.T) {
+	sameGroup := DuplicateGroup{Hash: "aaaaaaaa2222" + strings.Repeat("0", 52), PriorHash: "aaaaaaaa1111" + strings.Repeat("0", 52)}
+	plainGroup := DuplicateGroup{Hash: "bbbbbbbb3333" + strings.Repeat("0", 52), PriorHash: "222200000000" + strings.Repeat("0", 52)}
+	groups := []DuplicateGroup{sameGroup, plainGroup}
+	movedOut, moved, err := RekeyFingerprints(`    fingerprint: "22220000"`, groups, oneField)
+	if err != nil || len(moved) != 1 || movedOut != `    fingerprint: "bbbbbbbb"` {
+		t.Fatalf("plain legacy move: got=%q moved=%+v err=%v", movedOut, moved, err)
+	}
+	repeatOut, repeatMoved, err := RekeyFingerprints(movedOut, groups, oneField)
+	if err != nil || len(repeatMoved) != 0 || repeatOut != movedOut {
+		t.Errorf("plain legacy repeat: got=%q moved=%+v err=%v, want no-op", repeatOut, repeatMoved, err)
 	}
 }

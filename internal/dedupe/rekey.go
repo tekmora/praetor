@@ -37,9 +37,10 @@ type Rekey struct {
 // RekeyFingerprints rewrites every manifest fingerprint that names a foreign group by its prior, position-bound hash
 // so it names the same group by its current hash, at the same length. fields holds the lines of the HISS-19
 // fingerprint values (config.DedupeFingerprintLines): only those lines change, and one rekey cannot read as a
-// block-style line (a flow-style entry) is refused by line rather than left stale without a word. A fingerprint that already names a current hash
-// stays; one naming no group stays for the stale-entry check to report; one naming several prior hashes is refused,
-// since the entry cannot tell which group it excused (order engine-dedupe-fingerprint-lines-20261219).
+// block-style line (a flow-style entry) is refused by line rather than left stale without a word. A fingerprint that
+// already names a current hash without conflicting with another group's prior hash stays; one naming no group stays
+// for the stale-entry check to report; one naming several prior hashes or both a prior group and a different current
+// group is refused, since the entry cannot tell which group it excused (order engine-dedupe-fingerprint-lines-20261219).
 func RekeyFingerprints(manifest string, groups []DuplicateGroup, fields map[int]bool) (string, []Rekey, error) {
 	lines := strings.Split(manifest, "\n")
 	if len(lines) > maxRekeyLines {
@@ -87,14 +88,12 @@ func unreachedField(fields, reached map[int]bool) int {
 	return lowest
 }
 
-// rekeyTarget returns the current hash prefix for a fingerprint naming exactly one group's prior hash, or "" when
-// the fingerprint already names a current hash (checked over every group first) or names no prior hash. A
-// fingerprint naming two groups' prior hashes, or whose replacement prefix matches more than one current group hash,
-// is refused: migrating it would widen or confuse which group the entry excuses.
+// rekeyTarget returns the current hash prefix for a fingerprint naming one group's prior hash, or "" when the
+// fingerprint names no prior hash or already matches that same group's current hash unambiguously. A fingerprint
+// naming more than one prior hash, matching both a prior group and a different current group, or producing a
+// replacement prefix that matches multiple current group hashes is refused.
 func rekeyTarget(fingerprint string, groups []DuplicateGroup) (string, error) {
-	if len(matchingCurrentHashes(fingerprint, groups)) > 0 {
-		return "", nil
-	}
+	fingerprint = strings.ToLower(fingerprint)
 	matched, err := uniquePriorHashMatch(fingerprint, groups)
 	if err != nil || matched < 0 {
 		return "", err
@@ -102,12 +101,31 @@ func rekeyTarget(fingerprint string, groups []DuplicateGroup) (string, error) {
 	if len(groups[matched].Hash) < len(fingerprint) {
 		return "", fmt.Errorf("fingerprint %s exceeds current group hash %q", fingerprint, groups[matched].Hash)
 	}
+	if conflicting := conflictingCurrentHashes(fingerprint, groups[matched].Hash, groups); len(conflicting) > 0 {
+		return "", fmt.Errorf("fingerprint %s has conflicting bindings: matches current group hash %s and prior group %s (current hash %s); lengthen it from dedupe scan --json first",
+			fingerprint, strings.Join(conflicting, ", "), groups[matched].PriorHash, groups[matched].Hash)
+	}
 	target := strings.ToLower(groups[matched].Hash[:len(fingerprint)])
 	if conflicts := matchingCurrentHashes(target, groups); len(conflicts) > 1 {
 		return "", fmt.Errorf("replacement prefix %s for fingerprint %s matches multiple current group hashes (%s); lengthen the original fingerprint from dedupe scan --json prior_hash first",
 			target, fingerprint, strings.Join(conflicts, ", "))
 	}
+	if target == fingerprint {
+		return "", nil
+	}
 	return target, nil
+}
+
+// conflictingCurrentHashes returns every current group hash prefixed by prefix that differs from ownHash.
+func conflictingCurrentHashes(prefix, ownHash string, groups []DuplicateGroup) []string {
+	matches := matchingCurrentHashes(prefix, groups)
+	var conflicts []string
+	for i := 0; i < len(matches); i++ {
+		if !strings.EqualFold(matches[i], ownHash) {
+			conflicts = append(conflicts, matches[i])
+		}
+	}
+	return conflicts
 }
 
 // matchingCurrentHashes returns every current group hash prefixed by prefix (case-insensitive).

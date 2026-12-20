@@ -311,3 +311,55 @@ func TestRekeyManifestEscapingSymlinkRefused(t *testing.T) {
 		}
 	}
 }
+
+// TestRekeyManifestWriteProtectedPreviewAndWriteRefusal checks writable preview wording, write-protected preview
+// wording ("not writable", without promising --write), and write refusal on a write-protected regular manifest.
+func TestRekeyManifestWriteProtectedPreviewAndWriteRefusal(t *testing.T) {
+	dir, report := rekeyFixture(t, rekeyManifestText)
+	stubRekeyScan(t, report)
+	writableOut, err := captureStdout(t, func() error { return runDedupe([]string{"rekey", dir}) })
+	if err != nil {
+		t.Fatalf("preview on writable manifest failed: %v", err)
+	}
+	mustContain(t, writableOut, "111100000000 -> aaaaaaaaaaaa", "1 fingerprint(s) to move; rerun with --write")
+	if strings.Contains(writableOut, "not writable") {
+		t.Errorf("writable manifest preview reported not writable: %q", writableOut)
+	}
+	for _, roMode := range []os.FileMode{0o400, 0o444} {
+		protectManifestFixture(t, filepath.Join(dir, ".standards.yaml"), roMode)
+		assertWriteProtectedRekey(t, dir)
+	}
+}
+
+// assertWriteProtectedRekey verifies preview reports not writable and --write refuses with os.ErrPermission.
+func assertWriteProtectedRekey(t *testing.T, dir string) {
+	t.Helper()
+	protectedOut, err := captureStdout(t, func() error { return runDedupe([]string{"rekey", dir}) })
+	if err != nil {
+		t.Fatalf("preview on write-protected manifest failed: %v", err)
+	}
+	mustContain(t, protectedOut, "111100000000 -> aaaaaaaaaaaa", "plan is valid", "write-protected", "not writable")
+	if strings.Contains(protectedOut, "rerun with --write") {
+		t.Errorf("preview on write-protected manifest promised --write: %q", protectedOut)
+	}
+	writeErr := runDedupe([]string{"rekey", "--write", dir})
+	if !errors.Is(writeErr, os.ErrPermission) || !strings.Contains(writeErr.Error(), "write-protected") {
+		t.Errorf("--write on write-protected manifest = %v, want os.ErrPermission write-protected refusal", writeErr)
+	}
+	if got := readManifest(t, dir); got != rekeyManifestText {
+		t.Errorf("write-protected manifest changed:\n%s", got)
+	}
+}
+
+// protectManifestFixture sets mode on path and restores 0600 on cleanup for TempDir removal.
+func protectManifestFixture(t *testing.T, path string, mode os.FileMode) {
+	t.Helper()
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatalf("chmod %#o: %v", mode, err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(path, 0o600); err != nil {
+			t.Errorf("restore manifest mode: %v", err)
+		}
+	})
+}
