@@ -1268,12 +1268,23 @@ for byte in `.config/agent/hooks/block_evasion.py` and rendered into adopted int
   Git uses `-s` for sign-off on `cherry-pick` and `revert`. The guard allows ordinary sign-off
   such as `cherry-pick -s HEAD` and still refuses bundles ending in `s ours` or `sours`.
 
-The conflict and privilege rules recognize unambiguous long option prefixes on `env`, `timeout`,
-`nice`, `stdbuf`, `ionice` and `flock`. For example, `timeout --sig KILL 5 sudo true` still
-invokes a privilege launcher. The guard refuses `env -S` and `env --split-string` when that
-command names Git or a privilege launcher, including `env -iSgit status` and `env --sp 'sudo id'`.
-In `env -S 'ls' && git status`, the guard checks `git status` separately. An unparsed launcher
-cannot qualify for the generated-file exemption.
+Both conflict-side and privilege rules lex the raw command into shell words first
+(`LexShellCommands` via `mvdan.cc/sh/v3/syntax` in `internal/agenthook/shell_lex.go`, and
+`lex_shell_commands` via POSIX `shlex` with punctuation characters in
+`.config/agent/hooks/block_evasion.py` and `internal/adopt/hooks.go`), resolving single, double
+and ANSI-C `$'...'` quotes, backslash escapes, line continuations and adjacent concatenation
+(`-s'ours'`, `"--strategy"=ours`) before matching whole command words (so substrings inside words
+such as `digit` or `tiramisu` never match). Each Git subcommand and launcher parses `argv`
+against option tables (`internal/agenthook/argv_options.go`): value-taking options consume the
+following word even when it is `--` (`git merge -m -- -s ours main`), short bundles scan letter by
+letter, and unambiguous long option prefixes resolve across `env`, `timeout`, `nice`, `stdbuf`,
+`ionice`, `flock`, `xargs`, `time`, `systemd-run` and `sudo` (`flock` has no `--command` getopt
+entry and checks exact `-c` or `--command` only after `<file>`, so `flock --co 2 lock` resolves
+`--conflict-exit-code`). Nested command strings (`env -S` and `--split-string` prefixes, `sh -c`,
+`bash -c`, `eval`, `flock <file> -c` and `su -c` / `--command` / `--session-command`) re-lex in a
+bounded iterative loop capped at `MaxShellNestDepth` (`8`) without recursion (HISS-01), refusing
+depths above the cap while allowing benign inner commands such as `env -S 'git status'`. An
+unparsed launcher cannot qualify for the generated-file exemption.
 
 Per-hunk merge options (`git merge -X ours`, `git merge -X theirs`, `--strategy-option=...`),
 base-stage reads (`git checkout-index --stage=1`), branch checkouts (`git checkout <branch>`),

@@ -96,33 +96,10 @@ func getoptValues(values []string, flags ...string) []string {
 	return result
 }
 
-// Split strings have their own terminal branch in both command rules.
-var envValues = []string{"-u", "--unset", "-C", "--chdir", "-a", "--argv0", "--env0-from"}
-
 // admissionWrappers are the commands looked through to the command they run, so `nice -n 10
 // make` and `systemd-run --user --scope -p MemoryMax=8G -- go test ./...` are judged as make
-// and go test.
-var admissionWrappers = map[string]wrapperSpec{
-	"chrt":    {positional: 1},
-	"command": {},
-	"builtin": {},
-	"env":     {values: getoptValues(envValues, "--split-string")},
-	"exec":    {values: []string{"-a"}},
-	"flock": {values: getoptValues([]string{"-w", "--timeout", "--wait", "-E", "--conflict-exit-code",
-		"--start", "--length"}, "--shared", "--close", "--command"), positional: 1},
-	"ionice": {values: getoptValues([]string{"-c", "--class", "-n", "--classdata", "-p", "--pid", "-P", "--pgid", "-u", "--uid"})},
-	"nice":   {values: getoptValues([]string{"-n", "--adjustment"})},
-	"nohup":  {},
-	"setsid": {},
-	"stdbuf": {values: getoptValues([]string{"-i", "--input", "-o", "--output", "-e", "--error"})},
-	"systemd-run": {values: []string{"-p", "--property", "-u", "--unit", "-E", "--setenv", "--slice", "-M", "--machine", "-H", "--host",
-		"--uid", "--gid", "--nice", "--working-directory", "--description"}},
-	"taskset": {positional: 1},
-	"time":    {values: []string{"-f", "--format", "-o", "--output"}},
-	"timeout": {values: getoptValues([]string{"-k", "--kill-after", "-s", "--signal"}), positional: 1},
-	"xargs": {values: []string{"-a", "--arg-file", "-d", "--delimiter", "-E", "-e", "-I", "-i", "-L", "-l", "-n", "--max-args",
-		"-P", "--max-procs", "-s", "--max-chars"}},
-}
+// and go test. Derived from wrapperSpecs in argv_options.go (HISS-19).
+var admissionWrappers = buildAdmissionWrappers()
 
 // admissionPrelude are the shell words that may stand before a command name in one segment.
 var admissionPrelude = []string{"!", "if", "then", "else", "elif", "do", "while", "until"}
@@ -289,6 +266,9 @@ func (c *admissionCheck) judge(command string) Verdict {
 
 // judgeInDir evaluates simple commands with workDir as the base repository directory.
 func (c *admissionCheck) judgeInDir(ctx context.Context, workDir, command string) Verdict {
+	if name := matchedPrivilegeProgram(command); name != "" {
+		return Verdict{Outcome: Deny, Reason: refusal("HISS", evasionMessage+"; privilege escalation prohibited: "+name)}
+	}
 	lines, ok := hiss.ShellCode(command, admissionMaxLines)
 	if !ok {
 		return Verdict{Outcome: Deny, Reason: refusal("HISS", "heavy-step check: command unreadable (open quote, open here-document "+
@@ -320,7 +300,7 @@ func (c *admissionCheck) segment(ctx context.Context, workDir string, words []st
 	}
 	for depth := 0; i < len(words) && depth < admissionMaxWrappers; depth++ {
 		name := commandName(words[i])
-		if privilegeInvocationPattern.MatchString(strings.Join(append([]string{name}, words[i+1:]...), " ")) {
+		if isPrivilegeArgv(name, words[i+1:]) {
 			return refusal("HISS", evasionMessage+"; privilege escalation prohibited: "+name), ""
 		}
 		if nextStep, isAdmit := admitStep(name, words, i); isAdmit {

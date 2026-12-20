@@ -486,29 +486,49 @@ func evasionSegmentMutants() []struct {
 		name, before, after, command string
 		want                         int
 	}{
-		{"old span", "for segment in segments:", "for segment in [(text, bool(re.search(READ_ONLY_VETO, text)))]:",
-			`git commit -m 'fix' && git log -1 "$ref" | tail -n 1`, 2},
-		{"exempt unsplit", "segments, READ_ONLY_EXEMPT_1)", "segments, None)",
-			`git commit -m 'message $name' && tail -n 1`, 2},
-		{"redirection veto", "    if not commit_command(command, short_pattern):",
+		{
+			"old span", "for segment in segments:", "for segment in [(text, bool(re.search(READ_ONLY_VETO, text)))]:",
+			`git commit -m 'fix' && git log -1 "$ref" | tail -n 1`, 2,
+		},
+		{
+			"exempt unsplit", "segments, READ_ONLY_EXEMPT_1)", "segments, None)",
+			`git commit -m 'message $name' && tail -n 1`, 2,
+		},
+		{
+			"redirection veto", "    if not commit_command(command, short_pattern):",
 			"    if re.search(r\"[<>]\", command):\n        return [(command, True)], []\n    if not commit_command(command, short_pattern):",
-			`git commit -m x 2>&1 | tail -n 1`, 2},
-		{"positional expansion", "self.uncertain |= self.word_expansion", "self.uncertain |= False",
-			`git commit "$x" && git log -n 1`, 0},
-		{"process execution", "if self.command.startswith((\"<(\", \">(\"), self.position):", "if False:",
-			`git commit <(printf %s -n)`, 0},
-		{"runtime-only message parameter", "if self.git_command and self.arguments_uncertain and not self.stack:",
-			"if False:", evasionRoundTenCases()[0].command, 0},
-		{"runtime-only positional array", "if self.git_command and self.arguments_uncertain and not self.stack:",
-			"if False:", evasionRoundTenCases()[1].command, 0},
-		{"argument uncertainty", "self.arguments_uncertain |= self.command_word_seen and self.word_splitting",
-			"self.arguments_uncertain |= False", `git commit -m $(printf '') -m -n`, 0},
-		{"pre-subcommand uncertainty", "self.arguments_uncertain |= self.command_word_seen and self.word_splitting",
+			`git commit -m x 2>&1 | tail -n 1`, 2,
+		},
+		{
+			"positional expansion", "self.uncertain |= self.word_expansion", "self.uncertain |= False",
+			`git commit "$x" && git log -n 1`, 0,
+		},
+		{
+			"process execution", "if self.command.startswith((\"<(\", \">(\"), self.position):", "if False:",
+			`git commit <(printf %s -n)`, 0,
+		},
+		{
+			"runtime-only message parameter", "if self.git_command and self.arguments_uncertain and not self.stack:",
+			"if False:", evasionRoundTenCases()[0].command, 0,
+		},
+		{
+			"runtime-only positional array", "if self.git_command and self.arguments_uncertain and not self.stack:",
+			"if False:", evasionRoundTenCases()[1].command, 0,
+		},
+		{
+			"argument uncertainty", "self.arguments_uncertain |= self.command_word_seen and self.word_splitting",
+			"self.arguments_uncertain |= False", `git commit -m $(printf '') -m -n`, 0,
+		},
+		{
+			"pre-subcommand uncertainty", "self.arguments_uncertain |= self.command_word_seen and self.word_splitting",
 			"self.arguments_uncertain |= bool(self.git_command) and self.word_splitting",
-			evasionRoundNineCases()[0].command, 0},
-		{"escaped boundary", "if not self.word_boundary():",
+			evasionRoundNineCases()[0].command, 0,
+		},
+		{
+			"escaped boundary", "if not self.word_boundary():",
 			"if self.position > 0 and self.command[self.position - 1] not in \" \\t\\n;|&(\":",
-			`git commit -m fix\ #note -n`, 0},
+			`git commit -m fix\ #note -n`, 0,
+		},
 	}
 }
 
@@ -605,7 +625,9 @@ func TestEmittedEvasionGuardSegments(t *testing.T) {
 		privilege := rules[len(rules)-2].Source
 		last := regexp.MustCompile(`(?m)^    CONFLICT_SIDE_PATTERN,\n    r".*",$`)
 		guard = last.ReplaceAllLiteralString(guard, "    CONFLICT_SIDE_PATTERN,\n    r\""+privilege+"\",")
-		guard = strings.Replace(guard, "import shlex\n", "", 1)
+		if !strings.Contains(guard, "import shlex\n") {
+			guard = strings.Replace(guard, "import re\n", "import re\nimport shlex\n", 1)
+		}
 		marker := "# Every match of these command rules"
 		guard = removeGuardSegments(t, guard, marker)
 		guard = strings.Replace(guard, marker, evasionCommandSegments+marker, 1)
@@ -1445,6 +1467,53 @@ if tuple(guard["RULE_PREFILTERS"].get(conflict, ())) != ("git",):
 			t.Logf("%s", res.Stdout)
 			if err != nil {
 				t.Fatalf("launcher bounds: %v: %s", err, res.Stderr)
+			}
+		})
+	}
+}
+
+// TestEmittedAndEngineGuardPrivilegeSearchPrefilterContract verifies search() keeps the literal prefilter contract while command evaluation uses the shell lexer.
+func TestEmittedAndEngineGuardPrivilegeSearchPrefilterContract(t *testing.T) {
+	python, emitted := emittedInterceptor(t)
+	engine := filepath.Join("..", "..", filepath.FromSlash(evasionHookFile))
+	const program = `import importlib.util, sys
+from unittest import mock
+
+def load_mod(path):
+    spec = importlib.util.spec_from_file_location("tested_guard", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+guard = load_mod(sys.argv[1])
+pattern = guard.PRIVILEGE_PATTERN
+with mock.patch.object(guard.re, "search", side_effect=AssertionError("regex ran")):
+    assert not guard.search(pattern, "x" * guard.MAX_SCAN_CHARS)
+for name in ("sudo", "doas", "pkexec", "run0", "su"):
+    with mock.patch.object(guard.re, "search", return_value=True) as mocked:
+        assert guard.search(pattern, "echo " + name), name
+        mocked.assert_called_once_with(pattern, "echo " + name)
+with mock.patch.object(guard.re, "search", return_value=True) as mocked:
+    assert guard.search("custom", "x")
+    mocked.assert_called_once_with("custom", "x")
+
+planted = load_mod(sys.argv[1])
+planted.RULE_PREFILTERS.clear()
+caught = False
+try:
+    with mock.patch.object(planted.re, "search", side_effect=AssertionError("regex ran")):
+        planted.search(planted.PRIVILEGE_PATTERN, "x" * 64)
+except AssertionError as err:
+    caught = str(err) == "regex ran"
+assert caught, "planted cleared prefilter did not invoke regex"
+`
+	for name, script := range map[string]string{"engine": engine, "emitted": emitted} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			res, err := util.RunCommandBytes(ctx, "", python, 4096, "-B", "-c", program, script)
+			if err != nil {
+				t.Fatalf("%s prefilter contract: %v: %s", name, err, res.Stderr)
 			}
 		})
 	}

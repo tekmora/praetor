@@ -143,10 +143,30 @@ func TestPrivilegeLauncherPrefixes(t *testing.T) {
 		wrapper, option string
 		takesValue      bool
 	}{
-		{"ionice", "--cla", false}, {"ionice", "--class", true}, {"ionice", "--classd", true},
-		{"ionice", "--p", false}, {"ionice", "--pg", true}, {"ionice", "--pi", true},
-		{"flock", "--co", false}, {"flock", "--con", true}, {"flock", "--s", false}, {"flock", "--st", true},
-		{"timeout", "--", false}, {"timeout", "--s", true}, {"timeout", "--signalx", false},
+		{"ionice", "--cla", false},
+		{"ionice", "--class", true},
+		{"ionice", "--classd", true},
+		{"ionice", "--p", false},
+		{"ionice", "--pg", true},
+		{"ionice", "--pi", true},
+		{"flock", "--c", false},
+		{"flock", "--co", true},
+		{"flock", "--con", true},
+		{"flock", "--s", false},
+		{"flock", "--st", true},
+		{"timeout", "--", false},
+		{"timeout", "--s", true},
+		{"timeout", "--signalx", false},
+		{"xargs", "--max-a", true},
+		{"xargs", "--process-slot-var", true},
+		{"xargs", "--max", false},
+		{"time", "--for", true},
+		{"time", "--out", true},
+		{"systemd-run", "--uni", true},
+		{"systemd-run", "--mach", true},
+		{"systemd-run", "--ui", true},
+		{"systemd-run", "--gi", true},
+		{"systemd-run", "--ho", true},
 	} {
 		if slices.Contains(admissionWrappers[tc.wrapper].values, tc.option) != tc.takesValue {
 			t.Errorf("%s %s: want separate value %v", tc.wrapper, tc.option, tc.takesValue)
@@ -166,9 +186,12 @@ func TestPrivilegeRequiredLiterals(t *testing.T) {
 		literals []string
 		want     bool
 	}{
-		{"x", nil, true}, {"x", []string{"sudo", "su"}, false},
-		{"sudo true", []string{"sudo"}, true}, {"echo su", []string{"sudo", "su"}, true},
-		{"SUDO true", []string{"sudo"}, false}, {"x", []string{""}, true},
+		{"x", nil, true},
+		{"x", []string{"sudo", "su"}, false},
+		{"sudo true", []string{"sudo"}, true},
+		{"echo su", []string{"sudo", "su"}, true},
+		{"SUDO true", []string{"sudo"}, false},
+		{"x", []string{""}, true},
 	} {
 		if got := containsRequiredLiteral(tc.text, tc.literals); got != tc.want {
 			t.Errorf("%q %q: %v, want %v", tc.text, tc.literals, got, tc.want)

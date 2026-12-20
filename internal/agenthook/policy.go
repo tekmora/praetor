@@ -432,8 +432,10 @@ func scanCommandSpans(command string) ([]shellSpan, []shellInput, error) {
 	if !shellCommitPattern.MatchString(joinLineContinuations(command)) {
 		return []shellSpan{{command, readOnlyVetoPattern.MatchString(command)}}, nil, nil
 	}
-	s := shellSpans{command: command, judged: []byte(command), wordStart: -1, executionStart: -1,
-		whole: shellStatePattern.MatchString(command) || shellBoundaryVetoPattern.MatchString(command)}
+	s := shellSpans{
+		command: command, judged: []byte(command), wordStart: -1, executionStart: -1,
+		whole: shellStatePattern.MatchString(command) || shellBoundaryVetoPattern.MatchString(command),
+	}
 	for s.position < len(command) {
 		if !s.step() || s.err != nil {
 			return nil, nil, s.err
@@ -1017,18 +1019,26 @@ func (p *Policy) commandRulesIn(ctx context.Context, command, workDir string) Ve
 	command = joinLineContinuations(command)
 	judged := withoutReadOnlyWords(command)
 	for _, rule := range p.rules {
-		text := command
-		if rule.readOnlyExempt {
-			text = judged
-		}
-		if containsRequiredLiteral(text, rule.requiredAny) && rule.matchesCommand(text, segments) {
-			if rule.source == ConflictSideSource && allowsGeneratedConflictSide(ctx, rawCommand, workDir) {
-				continue
-			}
+		if p.ruleTriggered(ctx, rule, rawCommand, command, judged, workDir, segments) {
 			return Verdict{Outcome: Deny, Reason: boundReason(rule.prefix + rule.source)}
 		}
 	}
 	return p.commandFallback(ctx, command, workDir)
+}
+
+// ruleTriggered evaluates one built-in or operator rule against raw or normalized command text.
+func (p *Policy) ruleTriggered(ctx context.Context, rule denyRule, raw, command, judged, workDir string, segments []shellSpan) bool {
+	if rule.source == ConflictSideSource {
+		return matchesConflictSide(raw) && !allowsGeneratedConflictSide(ctx, raw, workDir)
+	}
+	if rule.source == privilegeCommandSource {
+		return matchesPrivilegeCommand(raw)
+	}
+	text := command
+	if rule.readOnlyExempt {
+		text = judged
+	}
+	return containsRequiredLiteral(text, rule.requiredAny) && rule.matchesCommand(text, segments)
 }
 
 // commandFallback applies admission and worktree checks after the deny rules pass.

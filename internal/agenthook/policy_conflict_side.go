@@ -6,7 +6,6 @@ package agenthook
 
 import (
 	"context"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -24,67 +23,11 @@ const (
 	conflictAttrTimeout   = 5 * time.Second
 )
 
-const (
-	conflictGitOpt = shellBlank + `(?:(?:-[Cc]|--(?:git-dir|work-tree|namespace|super-prefix|config-env|attr-source))` + shellBlank + privilegeWord +
-		`|--[A-Za-z][-A-Za-z0-9]*=(?:` + privilegeWord + `)?` +
-		`|--no-[-A-Za-z0-9]+` +
-		`|--(?:paginate|bare|literal-pathspecs|glob-pathspecs|noglob-pathspecs|icase-pathspecs|exec-path|html-path|man-path|info-path)` +
-		`|-[ABD-Zabd-z][-A-Za-z0-9]*` +
-		`|-[Cc][^` + privilegeOptionChar + `]+)`
-	conflictSubArg = `(?:[^-` + privilegeOptionChar + `][^` + privilegeOptionChar + `]*` +
-		`|-(?:[^-` + privilegeOptionChar + `][^` + privilegeOptionChar + `]*|-[^` + privilegeOptionChar + `]+)?` +
-		`|\x22` + privilegeDoubleText + `\x22|\x27[^\x27]*\x27)`
-	conflictCheckoutFlag = `(?:[\x22\x27]?(?:--(?:ou(?:r(?:s)?)?|th(?:e(?:i(?:r(?:s)?)?)?)?)|-[dfmpltqSW]*[23][dfmpltqSW23]*)[\x22\x27]?)`
-	conflictIndexFlag    = `(?:[\x22\x27]?--sta(?:g(?:e)?)?=[23][\x22\x27]?|--sta(?:g(?:e)?)?=[\x22\x27][23][\x22\x27]` +
-		`|[\x22\x27]?--sta(?:g(?:e)?)?[\x22\x27]?` + shellBlank + `[\x22\x27]?[23][\x22\x27]?)`
-	conflictGit = `git(?:\.exe)?`
-)
-
-// Only a value option can consume the rest of a bundle. Unknown and hidden
-// switches must leave a later -s visible. Cherry-pick and revert use -s for
-// sign-off, but the policy still refuses a final -s ours or -sours.
-var conflictStrategyValues = map[string]string{
-	"merge": "sXmFS", "pull": "sXSjro", "rebase": "sXxCS", "cherry-pick": "mXS", "revert": "mXS",
-}
-
 // ConflictSideSource is the built-in command rule refusing whole-side conflict resolution.
-var ConflictSideSource = conflictCommandPrefix() + `(?:` + envSplitTarget(conflictGit) + `|` +
-	shellProgram(conflictGit) + `(?:` + conflictGitOpt + `)*` + shellBlank +
-	`(?:(?:checkout|restore)(?:` + shellBlank + conflictSubArg + `)*` + shellBlank + conflictCheckoutFlag +
-	`|checkout-index(?:` + shellBlank + conflictSubArg + `)*` + shellBlank + conflictIndexFlag +
-	`|` + conflictStrategyPattern() + `)` + privilegeEnd + `)`
+const ConflictSideSource = `\bgit\s+(checkout|restore|checkout-index|merge|pull|rebase|cherry-pick|revert)\b[^\n]*\s(--ours|--theirs|--stage=[23]|--strategy=ours|-[23]|-s\s*ours)\b`
 
-// conflictStrategyPattern shares the parser's flag sets in stable rendering order.
-func conflictStrategyPattern() string {
-	const quote = `[\x22\x27]?`
-	const ours = quote + `ours` + quote
-	const long = `--strategy(?:=|` + quote + shellBlank + `)` + ours
-	const before = `(?:` + shellBlank + conflictSubArg + `)*` + shellBlank + quote
-	branches := make([]string, 0, len(conflictStrategyValues))
-	for _, sub := range slices.Sorted(maps.Keys(conflictStrategyValues)) {
-		prefix := `-[^-` + privilegeOptionChar + conflictStrategyValues[sub] + `]*`
-		short := prefix + `s(?:ours` + quote + `|` + quote + shellBlank + ours + `)`
-		branches = append(branches, sub+before+`(?:`+long+`|`+short+`)`)
-	}
-	return strings.Join(branches, "|")
-}
-
-// Keep both interpretations of env -S git and xargs --replace git. Branch outside
-// the launcher repetition so Python never retries every combination of arities.
-func conflictCommandPrefix() string {
-	const keywords = `(?:\{|!|if|then|else|elif|while|until|do)` + shellBlank + `|`
-	return `(?:` + shellCommandPrefix(keywords, privilegeOptions) + `|` + shellCommandPrefix(keywords, conflictOptions) + `)`
-}
-
-// conflictOptions retains split-string and xargs value options in addition to the shared launchers.
-func conflictOptions(name string, values []string) string {
-	switch name {
-	case "env":
-		return shellOptions(append(append(slices.Clone(values), "-S"), envSplitNames...), "0iv")
-	case "xargs":
-		values = append(slices.Clone(values), "--max-lines", "--replace")
-	}
-	return shellOptions(values, "")
+var conflictStrategySubcommands = []string{
+	"merge", "pull", "rebase", "cherry-pick", "revert",
 }
 
 var (
@@ -95,31 +38,27 @@ var (
 	conflictEnvBoolFlags = []string{
 		"-i", "--ignore-environment", "-0", "--null", "-v", "--debug",
 	}
-	conflictAllowedGlobalFlags = []string{
-		"--no-pager", "-p", "--paginate", "-P",
-		"--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects", "--no-advice",
-	}
-	conflictValueGlobalFlags = []string{
-		"--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--attr-source",
+	conflictAllowedGlobalLong = []string{
+		"no-pager", "paginate", "no-optional-locks", "no-lazy-fetch", "no-replace-objects", "no-advice",
 	}
 	conflictTaintedConfigKeys = []string{
 		"core.attributesfile", "core.worktree", "core.bare", "include.path",
 	}
-	conflictSharedSafeFlags = []string{
-		"-q", "--quiet", "--no-quiet", "--progress", "--no-progress",
-		"--overlay", "--no-overlay", "--ignore-skip-worktree-bits", "--no-ignore-skip-worktree-bits",
+	conflictSharedSafeLong = []string{
+		"quiet", "no-quiet", "progress", "no-progress",
+		"overlay", "no-overlay", "ignore-skip-worktree-bits", "no-ignore-skip-worktree-bits",
 	}
-	conflictCheckoutSafeFlags = []string{
-		"-f", "--force", "--no-force", "--overwrite-ignore", "--no-overwrite-ignore",
-		"--ignore-other-worktrees", "--no-ignore-other-worktrees",
+	conflictCheckoutSafeLong = []string{
+		"force", "no-force", "overwrite-ignore", "no-overwrite-ignore",
+		"ignore-other-worktrees", "no-ignore-other-worktrees",
 	}
-	conflictRestoreSafeFlags = []string{
-		"-W", "--worktree", "--no-worktree", "--ignore-unmerged", "--no-ignore-unmerged",
+	conflictRestoreSafeLong = []string{
+		"worktree", "no-worktree", "ignore-unmerged", "no-ignore-unmerged",
 	}
-	conflictIndexSafeFlags = []string{
-		"-u", "--index", "--no-index", "-q", "--quiet", "--no-quiet",
-		"-f", "--force", "--no-force", "-n", "--no-create", "--create",
-		"--temp", "--no-temp", "--ignore-skip-worktree-bits", "--no-ignore-skip-worktree-bits",
+	conflictIndexSafeLong = []string{
+		"index", "no-index", "quiet", "no-quiet", "force", "no-force",
+		"no-create", "create", "temp", "no-temp",
+		"ignore-skip-worktree-bits", "no-ignore-skip-worktree-bits",
 	}
 	conflictForbiddenDots     = []string{"", ".", ".."}
 	conflictForbiddenSuffixes = []string{"/", "/.", "/.."}
@@ -389,8 +328,9 @@ func evaluateConflictStatement(ctx context.Context, tokens []string, currentDir 
 	case cmd == "cd" || cmd == "pushd" || cmd == "popd":
 		return currentDir, true, false
 	case !isConflictGitProgram(cmd):
-		// An unparsed launcher must not hide a second call after an exempt one.
-		return currentDir, slices.ContainsFunc(rest, possibleConflictGit), false
+		// An unparsed launcher or nested shell call must not hide a second conflict call after an exempt one.
+		hasConflict := argvListMatchesConflict([][]string{tokens}) || slices.ContainsFunc(rest, possibleConflictGit)
+		return currentDir, hasConflict, false
 	}
 	return evaluateGitConflictCall(ctx, rest, currentDir, stmtDir)
 }
@@ -423,7 +363,7 @@ func evaluateGitConflictCall(ctx context.Context, args []string, currentDir, stm
 
 // An unparsed wrapper may contain an env split string instead of a bare git token.
 func possibleConflictGit(token string) bool {
-	return isConflictGitProgram(token) || envSplitOption.MatchString(token)
+	return isConflictGitProgram(token) || isEnvSplitOptionToken(token)
 }
 
 // isConflictGitProgram reports whether token names a git executable.
@@ -603,47 +543,62 @@ func subcommandAfterSeparator(tokens []string, idx int, dir string) (string, []s
 	return "", nil, dir, true
 }
 
-// stepGitConflictGlobalOption processes a single git global option token.
+// stepGitConflictGlobalOption processes a single git global option token against gitGlobalSpec.
 func stepGitConflictGlobalOption(tokens []string, idx int, dir string) (int, string, bool) {
 	tok := tokens[idx]
-	if slices.Contains(conflictAllowedGlobalFlags, tok) {
+	if strings.HasPrefix(tok, "--") {
+		return stepGitGlobalLong(tokens, idx, dir)
+	}
+	return stepGitGlobalShort(tokens, idx, dir)
+}
+
+// stepGitGlobalLong processes a long git global option against gitGlobalSpec.
+func stepGitGlobalLong(tokens []string, idx int, dir string) (int, string, bool) {
+	name, _, hasEq := strings.Cut(tokens[idx][2:], "=")
+	canonical, kind, _ := resolveLongOption(gitGlobalSpec, name)
+	if !hasEq && slices.Contains(conflictAllowedGlobalLong, canonical) {
 		return idx, dir, false
 	}
-	if strings.HasPrefix(tok, "-C") {
-		return consumeGitGlobalDir(tokens, idx, dir)
-	}
-	if strings.HasPrefix(tok, "-c") {
-		return consumeGitGlobalConfig(tokens, idx, dir)
-	}
-	if slices.Contains(conflictValueGlobalFlags, tok) {
+	if kind == optReq && !hasEq {
 		return min(idx+1, len(tokens)-1), dir, true
 	}
 	return idx, dir, true
 }
 
-// consumeGitGlobalDir resolves git -C <dir> and -C<dir>, keeping dir unchanged on empty -C "".
-func consumeGitGlobalDir(tokens []string, idx int, dir string) (int, string, bool) {
-	if len(tokens[idx]) > 2 {
-		return idx, joinConflictDir(dir, tokens[idx][2:]), false
+// stepGitGlobalShort scans a single-dash git global option bundle (-p, -P, -C, -c).
+func stepGitGlobalShort(tokens []string, idx int, dir string) (int, string, bool) {
+	tok := tokens[idx]
+	tainted := false
+	for j := 1; j < len(tok); j++ {
+		switch tok[j] {
+		case 'C':
+			nextIdx, nextDir, bad := consumeGitGlobalBundleValue(tokens, idx, j+1)
+			if !bad && nextDir != "" {
+				dir = joinConflictDir(dir, nextDir)
+			} else if bad {
+				dir = ""
+			}
+			return nextIdx, dir, tainted || bad
+		case 'c':
+			nextIdx, kv, bad := consumeGitGlobalBundleValue(tokens, idx, j+1)
+			return nextIdx, dir, tainted || bad || isTaintedGitConfigPair(kv)
+		case 'p', 'P':
+		default:
+			tainted = true
+		}
+	}
+	return idx, dir, tainted
+}
+
+// consumeGitGlobalBundleValue returns the attached or next-token value for git -C or -c.
+func consumeGitGlobalBundleValue(tokens []string, idx, pos int) (int, string, bool) {
+	if pos < len(tokens[idx]) {
+		return idx, tokens[idx][pos:], false
 	}
 	if idx+1 >= len(tokens) {
 		return idx, "", true
 	}
-	if tokens[idx+1] != "" {
-		dir = joinConflictDir(dir, tokens[idx+1])
-	}
-	return idx + 1, dir, false
-}
-
-// consumeGitGlobalConfig validates git -c <key=val> and -c<key=val> for attribute-redirecting keys.
-func consumeGitGlobalConfig(tokens []string, idx int, dir string) (int, string, bool) {
-	if len(tokens[idx]) > 2 {
-		return idx, dir, isTaintedGitConfigPair(tokens[idx][2:])
-	}
-	if idx+1 >= len(tokens) {
-		return idx, dir, true
-	}
-	return idx + 1, dir, isTaintedGitConfigPair(tokens[idx+1])
+	return idx + 1, tokens[idx+1], false
 }
 
 // isTaintedGitConfigPair refuses git -c overrides that can redirect attribute or worktree resolution.
@@ -658,8 +613,8 @@ func isTaintedGitConfigPair(kv string) bool {
 
 // parseConflictSubcommand classifies a git subcommand and extracts path operands when conflict-side flags appear.
 func parseConflictSubcommand(sub string, args []string) (bool, []string, bool) {
-	if values, ok := conflictStrategyValues[sub]; ok {
-		return parseConflictMerge(args, values), nil, false
+	if slices.Contains(conflictStrategySubcommands, sub) {
+		return parseConflictStrategySubcommand(sub, args), nil, false
 	}
 	switch sub {
 	case "checkout", "restore":
@@ -671,32 +626,102 @@ func parseConflictSubcommand(sub string, args []string) (bool, []string, bool) {
 	}
 }
 
-// parseConflictMerge reports whether the arguments select the ours merge strategy.
-func parseConflictMerge(args []string, values string) bool {
+// parseConflictStrategySubcommand parses merge/pull/rebase/cherry-pick/revert against gitSubcommandSpecs.
+func parseConflictStrategySubcommand(sub string, args []string) bool {
+	spec := gitSubcommandSpecs[sub]
 	for i := 0; i < len(args) && i < maxConflictTokens; i++ {
 		tok := args[i]
 		if tok == "--" {
 			return false
 		}
-		if tok == "--strategy=ours" || isShortStrategyFlag(tok, values, "sours") {
-			return true
+		if !strings.HasPrefix(tok, "-") || tok == "-" {
+			continue
 		}
-		if i+1 < len(args) && args[i+1] == "ours" && (tok == "--strategy" || isShortStrategyFlag(tok, values, "s")) {
+		if strings.HasPrefix(tok, "--") {
+			if stepStrategyLongOption(spec, args, &i) {
+				return true
+			}
+			continue
+		}
+		if stepStrategyShortBundle(spec, args, &i) {
 			return true
 		}
 	}
 	return false
 }
 
-// isShortStrategyFlag scans up to the suffix, stopping at the first value option.
-func isShortStrategyFlag(token, values, suffix string) bool {
-	prefix, found := strings.CutSuffix(token, suffix)
-	return found && isShortFlagToken(token) && !strings.ContainsAny(prefix[1:], values)
+// stepStrategyLongOption resolves one long option on a strategy subcommand, consuming values including --.
+func stepStrategyLongOption(spec optionSpec, args []string, idx *int) bool {
+	name, val, hasEq := strings.Cut(args[*idx][2:], "=")
+	canonical, kind, _ := resolveLongOption(spec, name)
+	if canonical == "strategy" {
+		if hasEq {
+			return val == "ours"
+		}
+		if *idx+1 < len(args) {
+			*idx++
+			return args[*idx] == "ours"
+		}
+		return false
+	}
+	if kind == optReq && !hasEq {
+		*idx++
+	}
+	return false
 }
 
-// isShortFlagToken reports whether token is a single-dash short option token.
-func isShortFlagToken(token string) bool {
-	return len(token) > 1 && token[0] == '-' && token[1] != '-'
+// stepStrategyShortBundle scans a single-dash bundle letter by letter on a strategy subcommand.
+func stepStrategyShortBundle(spec optionSpec, args []string, idx *int) bool {
+	tok := args[*idx]
+	shortStrategyReq := strings.ContainsRune(spec.shortReq, 's')
+	for j := 1; j < len(tok); j++ {
+		matched, stop := stepStrategyShortLetter(spec, shortStrategyReq, tok, j, args, idx)
+		if stop {
+			return matched
+		}
+	}
+	return false
+}
+
+// stepStrategyShortLetter inspects one letter at pos inside a strategy subcommand short bundle.
+func stepStrategyShortLetter(spec optionSpec, shortStrategyReq bool, tok string, pos int, args []string, idx *int) (bool, bool) {
+	ch := tok[pos]
+	if ch == 's' {
+		if shortStrategyReq {
+			return checkRequiredShortStrategy(tok, pos, args, idx), true
+		}
+		if isSignoffOursTail(tok, pos, args, *idx) {
+			return true, true
+		}
+		return false, false
+	}
+	if strings.ContainsRune(spec.shortReq, rune(ch)) {
+		if pos+1 == len(tok) {
+			*idx++
+		}
+		return false, true
+	}
+	return false, strings.ContainsRune(spec.shortOpt, rune(ch)) && pos+1 < len(tok)
+}
+
+// checkRequiredShortStrategy handles -s when it takes a mandatory strategy value (merge/pull/rebase).
+func checkRequiredShortStrategy(tok string, pos int, args []string, idx *int) bool {
+	if pos+1 < len(tok) {
+		return tok[pos+1:] == "ours"
+	}
+	if *idx+1 < len(args) {
+		*idx++
+		return args[*idx] == "ours"
+	}
+	return false
+}
+
+// isSignoffOursTail reports whether a cherry-pick/revert -s letter sits immediately before "ours".
+func isSignoffOursTail(tok string, pos int, args []string, idx int) bool {
+	if pos+1 < len(tok) {
+		return tok[pos+1:] == "ours"
+	}
+	return idx+1 < len(args) && args[idx+1] == "ours"
 }
 
 // allCharsInSet reports whether every byte in s belongs to allowed.
@@ -709,8 +734,8 @@ func allCharsInSet(s, allowed string) bool {
 	return true
 }
 
-// parseConflictCheckoutOrRestore parses git checkout or git restore for --ours/--theirs and path operands.
-func parseConflictCheckoutOrRestore(sub string, args []string) (bool, []string, bool) {
+// scanConflictPathSubcommand scans options and path operands of a path-scoped Git conflict subcommand.
+func scanConflictPathSubcommand(args []string, stepOpt func([]string, *int) (bool, bool)) (bool, []string, bool) {
 	afterDashDash, triggered, valid := false, false, true
 	var operands []string
 	for i := 0; i < len(args) && i < maxConflictTokens; i++ {
@@ -719,8 +744,8 @@ func parseConflictCheckoutOrRestore(sub string, args []string) (bool, []string, 
 			afterDashDash = true
 			continue
 		}
-		if !afterDashDash && strings.HasPrefix(tok, "-") {
-			trig, ok := classifyCheckoutRestoreFlag(sub, tok)
+		if !afterDashDash && strings.HasPrefix(tok, "-") && tok != "-" {
+			trig, ok := stepOpt(args, &i)
 			triggered = triggered || trig
 			valid = valid && ok
 			continue
@@ -730,99 +755,103 @@ func parseConflictCheckoutOrRestore(sub string, args []string) (bool, []string, 
 	return triggered, operands, valid
 }
 
-// classifyCheckoutRestoreFlag reports whether flag triggers conflict-side checkout/restore and whether it is safe.
-func classifyCheckoutRestoreFlag(sub, flag string) (bool, bool) {
-	if isCheckoutOursTheirsLong(flag) {
-		return true, true
-	}
-	if slices.Contains(conflictSharedSafeFlags, flag) {
-		return false, true
-	}
-	safeExtra, shortAllowed := conflictRestoreSafeFlags, "qW23"
-	if sub == "checkout" {
-		safeExtra, shortAllowed = conflictCheckoutSafeFlags, "fq23"
-	}
-	if slices.Contains(safeExtra, flag) {
-		return false, true
-	}
-	return classifyCheckoutRestoreShort(flag, shortAllowed)
+// parseConflictCheckoutOrRestore parses git checkout or git restore for --ours/--theirs and path operands.
+func parseConflictCheckoutOrRestore(sub string, args []string) (bool, []string, bool) {
+	spec := gitSubcommandSpecs[sub]
+	return scanConflictPathSubcommand(args, func(argv []string, idx *int) (bool, bool) {
+		return stepCheckoutRestoreOption(sub, spec, argv, idx)
+	})
 }
 
-// classifyCheckoutRestoreShort classifies a short option bundle on checkout or restore.
-func classifyCheckoutRestoreShort(flag, shortAllowed string) (bool, bool) {
-	if !isShortFlagToken(flag) {
-		return false, false
+// stepCheckoutRestoreOption classifies one long or short option on checkout/restore, consuming values including --.
+func stepCheckoutRestoreOption(sub string, spec optionSpec, args []string, idx *int) (bool, bool) {
+	tok := args[*idx]
+	if strings.HasPrefix(tok, "--") {
+		return stepCheckoutRestoreLong(sub, spec, tok, idx)
 	}
-	body := flag[1:]
-	hasSide := strings.ContainsAny(body, "23")
-	if allCharsInSet(body, shortAllowed) {
-		return hasSide, true
+	return stepCheckoutRestoreShort(sub, spec, tok, idx)
+}
+
+// stepCheckoutRestoreLong resolves a long option on git checkout or git restore.
+func stepCheckoutRestoreLong(sub string, spec optionSpec, tok string, idx *int) (bool, bool) {
+	name, _, hasEq := strings.Cut(tok[2:], "=")
+	canonical, kind, _ := resolveLongOption(spec, name)
+	if canonical == "ours" || canonical == "theirs" {
+		return true, !hasEq
 	}
-	if hasSide && allCharsInSet(body, "dfmpltqSW23") {
-		return true, false
+	extra := conflictRestoreSafeLong
+	if sub == "checkout" {
+		extra = conflictCheckoutSafeLong
+	}
+	if !hasEq && (slices.Contains(conflictSharedSafeLong, canonical) || slices.Contains(extra, canonical)) {
+		return false, true
+	}
+	if kind == optReq && !hasEq {
+		*idx++
 	}
 	return false, false
 }
 
-// isCheckoutOursTheirsLong reports whether flag is --ours or --theirs (including unambiguous git prefixes).
-func isCheckoutOursTheirsLong(flag string) bool {
-	return len(flag) >= 4 && (strings.HasPrefix("--ours", flag) || strings.HasPrefix("--theirs", flag))
+// stepCheckoutRestoreShort scans a single-dash short option bundle on git checkout or git restore.
+func stepCheckoutRestoreShort(sub string, spec optionSpec, tok string, idx *int) (bool, bool) {
+	safeShort := "qW23"
+	if sub == "checkout" {
+		safeShort = "fq23"
+	}
+	triggered, valid := false, true
+	for j := 1; j < len(tok); j++ {
+		ch := tok[j]
+		if ch == '2' || ch == '3' {
+			triggered = true
+			continue
+		}
+		if strings.ContainsRune(spec.shortReq, rune(ch)) {
+			if j+1 == len(tok) {
+				*idx++
+			}
+			return triggered, false
+		}
+		if strings.ContainsRune(spec.shortOpt, rune(ch)) {
+			return triggered, false
+		}
+		if !strings.ContainsRune(safeShort, rune(ch)) {
+			valid = false
+		}
+	}
+	return triggered, valid
 }
 
 // parseConflictCheckoutIndex parses git checkout-index for --stage=2/3 and path operands.
 func parseConflictCheckoutIndex(args []string) (bool, []string, bool) {
-	afterDashDash, triggered, valid := false, false, true
-	var operands []string
-	for i := 0; i < len(args) && i < maxConflictTokens; i++ {
-		tok := args[i]
-		if !afterDashDash && tok == "--" {
-			afterDashDash = true
-			continue
+	return scanConflictPathSubcommand(args, classifyCheckoutIndexFlag)
+}
+
+// classifyCheckoutIndexFlag inspects one git checkout-index option token against gitSubcommandSpecs.
+func classifyCheckoutIndexFlag(args []string, idx *int) (bool, bool) {
+	tok := args[*idx]
+	if !strings.HasPrefix(tok, "--") {
+		return false, len(tok) > 1 && allCharsInSet(tok[1:], "uqfn")
+	}
+	spec := gitSubcommandSpecs["checkout-index"]
+	name, val, hasEq := strings.Cut(tok[2:], "=")
+	canonical, kind, _ := resolveLongOption(spec, name)
+	if canonical == "stage" {
+		if hasEq {
+			return classifyStageValue(val)
 		}
-		if !afterDashDash && strings.HasPrefix(tok, "-") {
-			nextIdx, trig, ok := classifyCheckoutIndexFlag(args, i)
-			triggered = triggered || trig
-			valid = valid && ok
-			i = nextIdx
-			continue
+		if *idx+1 >= len(args) {
+			return true, false
 		}
-		operands = append(operands, tok)
+		*idx++
+		return classifyStageValue(args[*idx])
 	}
-	return triggered, operands, valid
-}
-
-// classifyCheckoutIndexFlag inspects one git checkout-index option token.
-func classifyCheckoutIndexFlag(args []string, idx int) (int, bool, bool) {
-	tok := args[idx]
-	if slices.Contains(conflictIndexSafeFlags, tok) {
-		return idx, false, true
+	if !hasEq && slices.Contains(conflictIndexSafeLong, canonical) {
+		return false, true
 	}
-	if isShortFlagToken(tok) && allCharsInSet(tok[1:], "uqfn") {
-		return idx, false, true
+	if kind == optReq && !hasEq {
+		*idx++
 	}
-	return classifyCheckoutIndexStage(args, idx)
-}
-
-// classifyCheckoutIndexStage parses --stage=<n> and --stage <n> on git checkout-index.
-func classifyCheckoutIndexStage(args []string, idx int) (int, bool, bool) {
-	tok := args[idx]
-	if opt, val, hasEq := strings.Cut(tok, "="); hasEq && isStageLongFlag(opt) {
-		trig, ok := classifyStageValue(val)
-		return idx, trig, ok
-	}
-	if !isStageLongFlag(tok) {
-		return idx, false, false
-	}
-	if idx+1 >= len(args) {
-		return idx, true, false
-	}
-	trig, ok := classifyStageValue(args[idx+1])
-	return idx + 1, trig, ok
-}
-
-// isStageLongFlag reports whether opt is --stage or an unambiguous git prefix of it.
-func isStageLongFlag(opt string) bool {
-	return len(opt) >= 5 && strings.HasPrefix("--stage", opt)
+	return false, false
 }
 
 // classifyStageValue reports whether a checkout-index --stage value triggers stage 2/3 and whether it is valid.
