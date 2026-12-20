@@ -459,7 +459,7 @@ def configured_remote_name(remote):
 def redacted_remote(remote):
     """The push target as printed: a URL loses its user information, which can carry a token (githooks(5) passes the
     URL as given)."""
-    return re.sub(r"(?<=://)[^/@\s]*@", "", str(remote))
+    return re.sub(r"(?<=://)[^/\s]*@", "", str(remote))
 
 
 def target_unresolved(remote, reason):
@@ -471,7 +471,12 @@ def target_unresolved(remote, reason):
 def target_tracking_ref(remote, name):
     """Return the local tracking ref of the push target's default branch: advertised by the remote, else its local
     HEAD symref (saying so), else None with the reason printed."""
-    branch = advertised_default_branch(remote)
+    try:
+        branch = advertised_default_branch(remote)
+    except HookError:
+        # A timed-out lookup names the raw URL in its error; say only which remote failed.
+        print(f"Published commits: remote HEAD lookup failed for {name}")
+        branch = None
     if branch is not None:
         return f"refs/remotes/{name}/{branch}"
     local = git("symbolic-ref", "-q", f"refs/remotes/{name}/HEAD", allowed=(0, 1, 128)).decode().strip()
@@ -499,8 +504,16 @@ def target_default_ref(remote):
     if name is None:
         target_unresolved(redacted_remote(remote), reason)
         return None
+    push_urls = git("config", "--get-all", f"remote.{name}.pushurl", allowed=(0, 1)).decode().split()
+    fetch_url = git("config", "--get", f"remote.{name}.url", allowed=(0, 1)).decode().strip()
+    if any(url != fetch_url for url in push_urls[:MAX_REMOTES]):
+        target_unresolved(name, f"remote.{name}.pushurl differs from its fetch URL")
+        return None
     ref = target_tracking_ref(remote, name)
     if ref is None:
+        return None
+    if git("symbolic-ref", "-q", ref, allowed=(0, 1, 128)).decode().strip():
+        target_unresolved(name, f"{ref} is a symbolic ref")
         return None
     if ref.startswith(f"refs/remotes/{name}/checkpoint/"):
         target_unresolved(name, f"{ref} names checkpoint ref")
@@ -550,11 +563,13 @@ class CommitExcludeCleanupError(HookError):
     """A local source removal failure that a changed ref snapshot cannot resolve."""
 
 
-def with_stable_remote_refs(remotes, action, remote=None):
+def with_stable_remote_refs(remotes, action, remote=None, target_fn=None):
     """Retry ref-dependent work after a concurrent fetch; preserve only stable results.
 
-    The push target's default branch is resolved once per check (one ls-remote), on first use."""
-    target = functools.cache(lambda: target_default_ref(remote)) if remote else None
+    The push target's default branch is resolved once per check (one ls-remote), on first use; target_fn, when given,
+    resolves it instead."""
+    resolve = target_fn if target_fn is not None else (lambda: target_default_ref(remote))
+    target = functools.cache(resolve) if remote else None
     for _ in range(MAX_REF_SNAPSHOT_ATTEMPTS):
         refs = other_remote_refs(remotes, target=target)
         error = None
@@ -661,7 +676,42 @@ def check_commit_message_range(base, head, remote=None):
             return
         run_commit_excludes(cmd, other_refs)
 
-    with_stable_remote_refs(other_push_remotes(remote), check, remote=remote)
+    with_stable_remote_refs(other_push_remotes(remote), check, remote=remote,
+                            target_fn=lambda: message_target_ref(remote, base, head))
+
+
+def own_target_commits(ref, base, head):
+    """Count of pushed commits whose committer is the local user.email and that the target ref also reaches; None
+    when user.email is unset (own commits cannot be told apart)."""
+    email = git("config", "--get", "user.email", allowed=(0, 1)).decode().strip()
+    if not email:
+        return None
+    options = ("--count", "--fixed-strings", f"--committer=<{email}>", head, f"^{base}")
+    in_range = int(git("rev-list", *options, "--").decode().strip() or 0)
+    off_target = int(git("rev-list", *options, f"^{ref}", "--").decode().strip() or 0)
+    return in_range - off_target
+
+
+def message_target_ref(remote, base, head):
+    """The target default-branch ref for the message check, unless an own commit on it would leave the check with
+    it: this clone's own commits stay judged, as the signature check keeps them (signature_log_lines)."""
+    ref = target_default_ref(remote)
+    if ref is None:
+        return None
+    own = own_target_commits(ref, base, head)
+    if own is None:
+        target_unresolved(remote_label(remote), "user.email unset, own commits on the target cannot be told apart")
+        return None
+    if own:
+        target_unresolved(remote_label(remote), f"{own} own commit(s) on {ref} in the pushed range stay judged")
+        return None
+    return ref
+
+
+def remote_label(remote):
+    """The push target as named in diagnostics: its configured name, else the redacted URL."""
+    name, _ = configured_remote_name(remote)
+    return name or redacted_remote(remote)
 
 
 def check_whitespace_range(base, head):

@@ -2189,6 +2189,27 @@ print("fixture hook self-tests passed")
         finally:
             os.chdir(original)
 
+    def test_commit_message_range_judges_own_commit_on_target_main(self):
+        """An own commit that reached target main and was merged in is still judged by the message check."""
+        origin, topic_base, _, _, body_74 = self.setup_target_main_merge_message_fixture()
+        command(self.repo, "git", "checkout", "-q", "main")
+        self.write("own_main.txt", "own\n")
+        command(self.repo, "git", "commit", "-q", "-s", "--no-verify", "-m", f"feat: own overwide commit on main\n\n{body_74}")
+        command(origin, "git", "fetch", "-q", str(self.repo), "main:main")
+        command(self.repo, "git", "fetch", "-q", "origin")
+        command(self.repo, "git", "checkout", "-q", "topic")
+        command(self.repo, "git", "merge", "--no-ff", "-q", "--no-verify", "-m",
+                "Merge origin/main again\n\nSigned-off-by: Hook Test <hook@example.test>", "origin/main")
+        merge_sha = command(self.repo, "git", "rev-parse", "HEAD").stdout.decode().strip()
+        original = Path.cwd()
+        try:
+            os.chdir(self.repo)
+            with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(HookError):
+                hooks.check_commit_message_range(topic_base, merge_sha, remote="origin")
+            self.assertIn("own commit(s) on refs/remotes/origin/main in the pushed range stay judged", out.getvalue())
+        finally:
+            os.chdir(original)
+
     def test_commit_message_range_unresolvable_target_default_refuses_and_prints_reason(self):
         """When neither remote HEAD nor local symref resolves, commit check fails closed and says why."""
         origin, topic_base, main_wide, merge_sha, _ = self.setup_target_main_merge_message_fixture()
@@ -3280,6 +3301,41 @@ class SignaturePublished(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()):
                 hooks.check_signature_range(topic_base, merge_sha, remote="origin")
             self.assertEqual(asked.call_count, 1)
+
+    def test_target_default_lookup_failure_falls_back_without_url(self):
+        """A failed HEAD lookup uses the local symref and names the remote, never the URL."""
+        with self._target_main_ssh_fixture() as (_, _, _, git_repo, _, _, _):
+            git_repo("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+            failure = HookError("git ls-remote https://bot:t0ken@example.invalid/x.git timed out")
+            with mock.patch("hooks.advertised_default_branch", side_effect=failure), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(hooks.target_default_ref("origin"), "refs/remotes/origin/main")
+            self.assertIn("remote HEAD lookup failed for origin", out.getvalue())
+            self.assertNotIn("t0ken", out.getvalue())
+
+    def test_target_default_refuses_differing_push_url(self):
+        """A remote that pushes elsewhere than it fetches adds nothing and says why."""
+        with self._target_main_ssh_fixture() as (_, _, _, git_repo, _, _, _):
+            git_repo("config", "remote.origin.pushurl", "https://example.invalid/other.git")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertIsNone(hooks.target_default_ref("origin"))
+            self.assertIn("remote.origin.pushurl differs from its fetch URL", out.getvalue())
+
+    def test_target_default_refuses_symbolic_tracking_ref(self):
+        """A target tracking ref that is itself a symbolic ref adds nothing and says why."""
+        with self._target_main_ssh_fixture() as (_, _, _, git_repo, _, main_squash, _):
+            git_repo("update-ref", "refs/remotes/origin/checkpoint/wip", main_squash)
+            git_repo("symbolic-ref", "refs/remotes/origin/main", "refs/remotes/origin/checkpoint/wip")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertIsNone(hooks.target_default_ref("origin"))
+            self.assertIn("refs/remotes/origin/main is a symbolic ref", out.getvalue())
+
+    def test_target_default_redacts_password_holding_at_sign(self):
+        """Redaction removes the whole user information, also a password that holds an at sign."""
+        self.assertEqual(hooks.redacted_remote("https://bot:p@ss@example.invalid/x.git"),
+                         "https://example.invalid/x.git")
+        self.assertEqual(hooks.redacted_remote("https://T0KEN@example.invalid/x.git"), "https://example.invalid/x.git")
+        self.assertEqual(hooks.redacted_remote("git@example.invalid:o/r.git"), "git@example.invalid:o/r.git")
 
     def test_published_target_default_bound_and_unconfigured_remote_fail_closed(self):
         """Combined target and other-remote refs obey MAX_COMMIT_MESSAGE_COMMITS; unknown remote logs note."""
