@@ -332,19 +332,20 @@ func (t *Transpiler) VerifyCompiled(ctx context.Context, agentsMdPath, targetDir
 	return res, nil
 }
 
-// legacyVerifier lazily renders pre-pointer full-content projections at most once inside the rollout window.
 // priorHeaderMatches reports whether existing equals content, the current rendering of rel,
-// with the byte-exact pre-MD041 header earlier compile-context releases wrote. Such a target is
-// in sync until the next compile-context rewrites it; any other header stays out of sync.
+// with the pre-MD041 header earlier compile-context releases wrote. Unlike projectionMatches it
+// trims nothing: only a uniformly CRLF checkout of those exact bytes also matches. Such a target
+// is in sync until the next compile-context rewrites it; any other header stays out of sync.
 func priorHeaderMatches(rel, content string, existing []byte) bool {
 	prior, ok := agentcontext.WithPriorProjectionHeader(rel, content)
 	if !ok {
 		return false
 	}
-	equal, _ := projectionMatches(existing, []byte(prior))
+	equal, _ := util.CheckoutTextEqual(existing, []byte(prior))
 	return equal
 }
 
+// legacyVerifier lazily renders pre-pointer full-content projections at most once inside the rollout window.
 type legacyVerifier struct {
 	tr      *Transpiler
 	content string

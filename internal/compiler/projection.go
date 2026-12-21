@@ -108,7 +108,8 @@ func PriorHeaderWarning(rel string) string {
 }
 
 // printLegacyProjectionWarnings emits one warning line per target VerifyCompiled accepted
-// under the legacy full-content rollout window.
+// under the legacy full-content rollout window and one per target it accepted with the
+// pre-MD041 header.
 func printLegacyProjectionWarnings(w io.Writer, res *CompileResult) error {
 	for _, rel := range res.LegacyTargets {
 		if _, err := fmt.Fprintln(w, LegacyProjectionWarning(rel)); err != nil {

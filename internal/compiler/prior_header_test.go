@@ -83,6 +83,16 @@ func TestVerifyCompiledContext_PriorHeader_Negative_OtherHeaderOrBodyFails(t *te
 			path := filepath.Join(root, "CLAUDE.md")
 			writeOutputFixture(t, path, readFixtureText(t, path)+"- Hand-edited rule.\n")
 		}},
+		{"prior header after a leading newline", func(t *testing.T, root string) {
+			rewriteHeader(t, root, "CLAUDE.md", priorHeaderLine)
+			path := filepath.Join(root, "CLAUDE.md")
+			writeOutputFixture(t, path, "\n"+readFixtureText(t, path))
+		}},
+		{"prior header with trailing blank line", func(t *testing.T, root string) {
+			rewriteHeader(t, root, "CLAUDE.md", priorHeaderLine)
+			path := filepath.Join(root, "CLAUDE.md")
+			writeOutputFixture(t, path, readFixtureText(t, path)+"\n")
+		}},
 		{"prior header without notice", func(t *testing.T, root string) {
 			path := filepath.Join(root, "CLAUDE.md")
 			body := strings.Replace(readFixtureText(t, path), currentHeaderLine+"\n", priorHeaderLine+"\n", 1)
@@ -137,5 +147,46 @@ func TestPriorHeaderFixture_Write(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(priorHeaderFixtureDir, item.fixture), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// TestVerifyCompiledContext_PriorHeader_CopilotBodyDrift keeps a long prior-header target with an
+// edited body out of sync, so a comparison of a prefix alone cannot pass.
+func TestVerifyCompiledContext_PriorHeader_CopilotBodyDrift(t *testing.T) {
+	root, source, _ := stageCurrentProjections(t)
+	rel := ".github/copilot-instructions.md"
+	rewriteHeader(t, root, rel, priorHeaderLine)
+	path := filepath.Join(root, filepath.FromSlash(rel))
+	writeOutputFixture(t, path, readFixtureText(t, path)+"- Hand-edited rule.\n")
+	var out bytes.Buffer
+	err := VerifyCompiledContext(t.Context(), &out, NewTranspiler(), source, root)
+	if err == nil || !strings.Contains(err.Error(), "target "+rel+" is out of sync") {
+		t.Fatalf("got %v, want %s out of sync\n%s", err, rel, out.String())
+	}
+}
+
+// TestVerifyCompiledContext_PriorHeader_CRLFCheckoutAccepted keeps a uniformly CRLF checkout of a
+// prior-header target in sync, as the current-header path does.
+func TestVerifyCompiledContext_PriorHeader_CRLFCheckoutAccepted(t *testing.T) {
+	root, source, _ := stageCurrentProjections(t)
+	rewriteHeader(t, root, "CLAUDE.md", priorHeaderLine)
+	path := filepath.Join(root, "CLAUDE.md")
+	writeOutputFixture(t, path, strings.ReplaceAll(readFixtureText(t, path), "\n", "\r\n"))
+	var out bytes.Buffer
+	if err := VerifyCompiledContext(t.Context(), &out, NewTranspiler(), source, root); err != nil {
+		t.Fatalf("verify rejected a CRLF checkout of a prior-header target: %v\n%s", err, out.String())
+	}
+}
+
+// TestVerifyCompiledContext_CurrentHeader_NoPriorWarning prints no prior-header warning for a
+// repository whose targets carry the current header.
+func TestVerifyCompiledContext_CurrentHeader_NoPriorWarning(t *testing.T) {
+	root, source, _ := stageCurrentProjections(t)
+	var out bytes.Buffer
+	if err := VerifyCompiledContext(t.Context(), &out, NewTranspiler(), source, root); err != nil {
+		t.Fatalf("verify rejected current targets: %v\n%s", err, out.String())
+	}
+	if strings.Contains(out.String(), "carries the header of an earlier compile-context") {
+		t.Fatalf("current-header targets printed a prior header warning:\n%s", out.String())
 	}
 }
