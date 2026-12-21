@@ -13,14 +13,17 @@ import (
 	"github.com/cordanaLLM/praetor/internal/agentcontext"
 )
 
+// priorHeaderForm marks a legacy fixture that is also the current rendering under the pre-MD041
+// header (the copilot projection kept its full body), which verify accepts after the window.
 var legacyProjectionFixtures = [...]struct {
-	rel     string
-	fixture string
-	legacy  bool
+	rel             string
+	fixture         string
+	legacy          bool
+	priorHeaderForm bool
 }{
 	{rel: "CLAUDE.md", fixture: "claude.txt", legacy: true},
 	{rel: ".cursor/rules/hiss-invariants.mdc", fixture: "cursor.txt", legacy: true},
-	{rel: ".github/copilot-instructions.md", fixture: "copilot.txt", legacy: true},
+	{rel: ".github/copilot-instructions.md", fixture: "copilot.txt", legacy: true, priorHeaderForm: true},
 	{rel: ".windsurfrules", fixture: "windsurf.txt", legacy: true},
 	{rel: ".gemini/GEMINI.md", fixture: "gemini.txt", legacy: true},
 	{rel: ".codex/rules.md", fixture: "codex.txt", legacy: true},
@@ -147,8 +150,9 @@ func TestVerifyCompiledContext_LegacyProjectionWindow_Negative_ExpiredWindowFail
 	}
 	for _, item := range legacyProjectionFixtures {
 		got := strings.Contains(err.Error(), "target "+item.rel+" is out of sync")
-		if got != item.legacy {
-			t.Errorf("after expiry %s out-of-sync=%v, want %v (err=%v)", item.rel, got, item.legacy, err)
+		want := item.legacy && !item.priorHeaderForm
+		if got != want {
+			t.Errorf("after expiry %s out-of-sync=%v, want %v (err=%v)", item.rel, got, want, err)
 		}
 	}
 	if strings.Contains(out.String(), "legacy projection window") {

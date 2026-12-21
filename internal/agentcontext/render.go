@@ -43,6 +43,10 @@ type CompileResult struct {
 	// LegacyTargets lists the projections VerifyCompiled accepted under the legacy full-content
 	// rollout window (LegacyProjectionExpires), in registry order.
 	LegacyTargets []string
+	// PriorHeaderTargets lists the projections VerifyCompiled accepted because they equal the
+	// current rendering with the byte-exact pre-MD041 header, in registry order; the next
+	// compile-context rewrites them.
+	PriorHeaderTargets []string
 }
 
 // Transpiler compiles canonical AGENTS.md into vendor-native agent configurations.
