@@ -86,6 +86,9 @@ func TestWorkflowRunsTheGate(t *testing.T) {
 	if err := ghworkflow.HostedGateFault(&spec, "api-compatibility", ghworkflow.HostedGateDefaultBranch); err != nil {
 		t.Fatalf("the workflow departs from the hosted gate shape: %v", err)
 	}
+	if got := spec.Jobs["api-compatibility"].TimeoutMinutes.Value; got != "30" {
+		t.Errorf("api-compatibility job timeout-minutes = %q, want 30", got)
+	}
 	runs, err := forge.WorkflowRuns([]byte(Workflow))
 	if err != nil {
 		t.Fatal(err)

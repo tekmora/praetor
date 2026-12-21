@@ -25,6 +25,8 @@ var hostedGatePriors = map[string][]string{
 		"../../tools/apicompat/testdata/prior/praetor-api.toolchain-local-draft-skip.yml",
 		"../../tools/apicompat/testdata/prior/praetor-api.before-tmpdir.yml",
 		"../../tools/apicompat/testdata/prior/praetor-api.before-tmpdir-draft-skip.yml",
+		"../../tools/apicompat/testdata/prior/praetor-api.before-timeout.yml",
+		"../../tools/apicompat/testdata/prior/praetor-api.before-timeout-draft-skip.yml",
 	},
 	DocumentationWorkflowFile: {
 		"../../tools/markdownlint/testdata/prior/praetor-docs.every-branch-and-draft.yml",

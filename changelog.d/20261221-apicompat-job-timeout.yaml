@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@proton.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: fixed
+title: "The Go API compatibility job now times out after 30 minutes instead of 60. Migration: the exported apicompat.Workflow text changed. Run `praetorctl adopt` to refresh .github/workflows/praetor-api.yml. For a hand-edited copy, set `timeout-minutes: 30` on the api-compatibility job."
+breaking: true

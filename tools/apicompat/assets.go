@@ -73,6 +73,8 @@ const (
 // (docs/guides/api-compatibility.md).
 // The job keeps module and build caches of its own, keyed by its job name, instead of
 // setup-go's shared one (internal/forge/go_cache_checks.go).
+// Main runs measured on 2026-12-21 took 0.80 min at p95 for 20-watts and at most 0.72 min
+// for Praetor. The job-timeout ceiling is max(30, 4 x measured) minutes.
 //
 // Audit locks an adopter's copy to these bytes, so the text holds to the policies an adopter
 // may enforce without being able to edit it: every action is pinned by full commit SHA with its
@@ -91,7 +93,7 @@ jobs:
   api-compatibility:
     name: Go API Compatibility
     runs-on: ubuntu-26.04
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
 ` + ghworkflow.HostedGateDraftStep + `      - name: Checkout source` + ghworkflow.HostedGateStepIf + `
         # yamllint disable-line rule:line-length
@@ -203,6 +205,9 @@ var priorDigests = map[string]string{
 	"2e42c9c296492a39b5657e364b9bffc589731aaa96f676d3c320d1650896c3d9": WorkflowFile,
 	// The draft skip rendering before the compare step set TMPDIR to the runner temp (#1907).
 	"7adb370198f73023178d900ad25735b5959691f7260b89224e55a2c3e0b399a9": WorkflowFile,
+	// The standard and draft skip workflows with a 60-minute job timeout.
+	"eac9e468a3d39856bd1150977195458b9c5578662a9c7ae3b43c5ee1e56763c7": WorkflowFile,
+	"deb24884572be4e7607813569a8ca971aaa6919e1980f278b39e5b4d4a07868f": WorkflowFile,
 }
 
 var assetNames = [...]string{GateFile, PlaceholderFile}
