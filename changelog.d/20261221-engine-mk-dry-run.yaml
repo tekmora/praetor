@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: fixed
+title: >-
+  `make -n` prints `praetorctl` when the launcher cannot resolve the engine. Real runs still stop on resolution failure.
+  Run `praetorctl adopt` to refresh an unedited `.config/praetor/engine.mk`.
