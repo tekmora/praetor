@@ -15,10 +15,14 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/cordanaLLM/praetor/internal/ghworkflow"
+	"github.com/cordanaLLM/praetor/tools/apicompat"
 )
 
 type mockTracker struct {
@@ -270,18 +274,34 @@ func TestBuildModule_Positive_SkipsTestOnlyRequirements(t *testing.T) {
 	}
 }
 
-// Boundary: download retries stay within the 60-minute CI job and divide remaining context budget.
-func TestRetryModuleGo_Boundary_RetryLoopBoundedByJobAndContextDeadline(t *testing.T) {
+// TestGateTimeoutsFitWorkflow reserves time for job setup, reporting and cleanup.
+func TestGateTimeoutsFitWorkflow(t *testing.T) {
 	t.Parallel()
-	const ciJobTimeout = 60 * time.Minute
-	if runTimeout >= ciJobTimeout {
-		t.Errorf("runTimeout = %v, must be less than %v CI job limit", runTimeout, ciJobTimeout)
+	spec, err := ghworkflow.Parse([]byte(apicompat.Workflow))
+	if err != nil {
+		t.Fatal(err)
+	}
+	minutes, err := strconv.Atoi(spec.Jobs["api-compatibility"].TimeoutMinutes.Value)
+	if err != nil {
+		t.Fatalf("api-compatibility timeout-minutes: %v", err)
+	}
+	jobTimeout := time.Duration(minutes) * time.Minute
+	const margin = 5 * time.Minute
+	if runTimeout+margin > jobTimeout {
+		t.Errorf("runTimeout %v + margin %v exceeds job timeout %v", runTimeout, margin, jobTimeout)
+	}
+	if moduleTimeout > runTimeout {
+		t.Errorf("moduleTimeout %v exceeds runTimeout %v", moduleTimeout, runTimeout)
 	}
 	maxRetrySpan := downloadAttempts*downloadTimeout + firstBackoff + secondBackoff
-	if maxRetrySpan >= ciJobTimeout {
-		t.Errorf("three stalled download attempts can take %v, exceeding %v CI job limit", maxRetrySpan, ciJobTimeout)
+	if maxRetrySpan >= runTimeout {
+		t.Errorf("stalled downloads can take %v, want less than runTimeout %v", maxRetrySpan, runTimeout)
 	}
+}
 
+// Boundary: download retries divide the remaining context budget.
+func TestRetryModuleGo_Boundary_RetryLoopBoundedByJobAndContextDeadline(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
 		ctx, cancel := context.WithTimeout(t.Context(), 450*time.Millisecond)

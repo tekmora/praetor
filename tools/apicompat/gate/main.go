@@ -135,10 +135,11 @@ const (
 	maxExceptions  = 1024
 	exceptionsDate = "2006-01-02"
 
-	runTimeout      = 55 * time.Minute
+	// Leave time in the hosted job for setup, error annotations and cleanup.
+	runTimeout      = 25 * time.Minute
 	gitTimeout      = 2 * time.Minute
 	installTimeout  = 10 * time.Minute
-	moduleTimeout   = 30 * time.Minute
+	moduleTimeout   = runTimeout
 	downloadTimeout = 5 * time.Minute
 
 	downloadAttempts = 3

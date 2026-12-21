@@ -73,8 +73,8 @@ const (
 // (docs/guides/api-compatibility.md).
 // The job keeps module and build caches of its own, keyed by its job name, instead of
 // setup-go's shared one (internal/forge/go_cache_checks.go).
-// Main runs measured on 2026-12-21 took 0.80 min at p95 for 20-watts and at most 0.72 min
-// for Praetor. The job-timeout ceiling is max(30, 4 x measured) minutes.
+// The job-timeout audit takes the slowest job duration d in minutes across the latest three
+// successful workflow runs. The timeout must be at least 1.25 × d and at most max(30, 4 × d).
 //
 // Audit locks an adopter's copy to these bytes, so the text holds to the policies an adopter
 // may enforce without being able to edit it: every action is pinned by full commit SHA with its
@@ -140,6 +140,8 @@ jobs:
 // internal/managedasset/testdata/shipped/api-compatibility.sha256 records every text ever
 // shipped, and TestShippedTextLedger fails until each outgoing text is listed here.
 var priorDigests = map[string]string{
+	// The gate with a 55-minute deadline for the former 60-minute job.
+	"6a3656c422cf9f6500a0671fe15c27253219e4fcc9d4a8d3678dbf476b1037ae": Directory + "/" + GateFile,
 	"b1b8cda8e5e0f06c5f8d58e4df59fa7c567b599382da19854228466696b157a6": WorkflowFile, // before review events shared the PR concurrency group
 	"0b93b127b9d26320e4e8566881fed76f6eeaf66724d42cb4c215d3a21b5ee59f": WorkflowFile, // before review events shared the PR concurrency group
 	// Emitted sources before complete docstring coverage and explained suppressions.

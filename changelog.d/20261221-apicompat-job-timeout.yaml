@@ -2,5 +2,5 @@
 # SPDX-License-Identifier: EUPL-1.2
 
 type: fixed
-title: "The Go API compatibility job now times out after 30 minutes instead of 60. Migration: the exported apicompat.Workflow text changed. Run `praetorctl adopt` to refresh .github/workflows/praetor-api.yml. If `.standards.lock` pins an older engine, run `praetorctl adopt --force --lock-source-root=/path/to/praetor` instead. Point `--lock-source-root` at the Praetor checkout for this release to refresh the lock and workflow together. For a hand-edited copy, set `timeout-minutes: 30` on the api-compatibility job."
+title: "The Go API compatibility job now times out after 30 minutes instead of 60. The gate has 25 minutes, leaving five minutes for setup and cleanup. Migration: the exported apicompat.Workflow text changed. Run `praetorctl adopt` to refresh .github/workflows/praetor-api.yml and tools/apicompat/gate/main.go. An unedited earlier copy refreshes without `--force`. If `.standards.lock` pins an older engine, run `praetorctl adopt --force --lock-source-root=/path/to/praetor` instead. Point `--lock-source-root` at the Praetor checkout for this release to refresh the lock and workflow together. For hand-edited copies, set `timeout-minutes: 30` on the api-compatibility job and set both `runTimeout` and `moduleTimeout` to 25 minutes in the gate."
 breaking: true

@@ -323,7 +323,7 @@ func assertOperationTimeout(t *testing.T, ctx context.Context, operation string,
 	if budget == 10*time.Minute {
 		want = (budget - firstBackoff - secondBackoff) / downloadAttempts
 		// Dependency discovery consumes the parent deadline before attempts start.
-		// Keep the wider window below either operation cap (5m and 30m).
+		// Keep the wider window below both operation caps.
 		tolerance = 30 * time.Second
 	}
 	deadline, ok := ctx.Deadline()
