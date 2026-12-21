@@ -274,10 +274,14 @@ func TestBuildModule_Positive_SkipsTestOnlyRequirements(t *testing.T) {
 	}
 }
 
-// TestGateTimeoutsFitWorkflow reserves time for job setup, reporting and cleanup.
-func TestGateTimeoutsFitWorkflow(t *testing.T) {
-	t.Parallel()
-	spec, err := ghworkflow.Parse([]byte(apicompat.Workflow))
+// workflowTimeout reads the job clock independently of the install step's clock.
+func workflowTimeout(t *testing.T, settings apicompat.Settings) time.Duration {
+	t.Helper()
+	rendered, err := apicompat.RenderWorkflow(apicompat.Workflow, settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := ghworkflow.Parse([]byte(rendered))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,10 +289,18 @@ func TestGateTimeoutsFitWorkflow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("api-compatibility timeout-minutes: %v", err)
 	}
-	jobTimeout := time.Duration(minutes) * time.Minute
-	const margin = 5 * time.Minute
-	if runTimeout+margin > jobTimeout {
-		t.Errorf("runTimeout %v + margin %v exceeds job timeout %v", runTimeout, margin, jobTimeout)
+	return time.Duration(minutes) * time.Minute
+}
+
+// TestGateTimeoutsFitWorkflow reserves setup time even when the install uses its entire budget.
+func TestGateTimeoutsFitWorkflow(t *testing.T) {
+	t.Parallel()
+	plain := workflowTimeout(t, apicompat.Settings{})
+	packages := workflowTimeout(t, apicompat.Settings{SystemPackages: []string{"libudev-dev", "libgl-dev"}})
+	const base = runTimeout + 5*time.Minute
+	const withInstall = base + apicompat.InstallTimeoutMinutes*time.Minute
+	if plain != base || packages != withInstall {
+		t.Errorf("job timeouts without/with packages = %v/%v, want %v/%v", plain, packages, base, withInstall)
 	}
 	if moduleTimeout > runTimeout {
 		t.Errorf("moduleTimeout %v exceeds runTimeout %v", moduleTimeout, runTimeout)

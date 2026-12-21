@@ -48,6 +48,10 @@ const (
 	MaxAssets = 2
 )
 
+// Workflow is an exported string constant, so its two decimal digits must be constant
+// expressions too. TestWorkflowRunsTheGate checks the result against strconv.Itoa.
+const baseJobMinutesText = string('0'+baseJobMinutes/10) + string('0'+baseJobMinutes%10)
+
 // Workflow is the hosted gate adoption writes to WorkflowFile, rendered for a repository whose
 // default branch is main; adoption and audit render it for the repository's own default branch
 // (managedasset.Family.ForBranch), which names the one branch a push runs it on. Its trigger and
@@ -73,6 +77,8 @@ const (
 // (docs/guides/api-compatibility.md).
 // The job keeps module and build caches of its own, keyed by its job name, instead of
 // setup-go's shared one (internal/forge/go_cache_checks.go).
+// The locked job timeout is baseJobMinutes (TestWorkflowRunsTheGate). RenderWorkflow
+// adds InstallTimeoutMinutes when the manifest calls for a package install.
 // The job-timeout audit takes the slowest job duration d in minutes across the latest three
 // successful workflow runs. The timeout must be at least 1.25 × d and at most max(30, 4 × d).
 //
@@ -93,7 +99,7 @@ jobs:
   api-compatibility:
     name: Go API Compatibility
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    timeout-minutes: ` + baseJobMinutesText + `
     steps:
 ` + ghworkflow.HostedGateDraftStep + `      - name: Checkout source` + ghworkflow.HostedGateStepIf + `
         # yamllint disable-line rule:line-length

@@ -6,6 +6,7 @@ package apicompat
 
 import (
 	"encoding/json"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -125,6 +126,45 @@ func TestRenderWorkflow_Negative_RefusesWhatItCannotRender(t *testing.T) {
 	}
 	if _, err := RenderWorkflow(Workflow, Settings{SystemPackages: tooMany}); err == nil {
 		t.Fatal("more packages than the bound rendered")
+	}
+}
+
+// TestRenderWorkflow_InstallBudget requires a single job timeout and rejects edits on read-back.
+func TestRenderWorkflow_InstallBudget(t *testing.T) {
+	t.Parallel()
+	settings := Settings{SystemPackages: []string{"libudev-dev"}}
+	const base = "    timeout-minutes: 30\n"
+	for _, replacement := range [...]string{"", base + base, "    timeout-minutes: 31\n"} {
+		plain := strings.Replace(Workflow, base, replacement, 1)
+		if _, err := RenderWorkflow(plain, settings); err == nil {
+			t.Errorf("accepted job timeout %q", replacement)
+		}
+	}
+	rendered := mustRender(t, settings)
+	const extended = "    timeout-minutes: 45\n"
+	if !strings.Contains(rendered, extended) {
+		t.Fatalf("package job lacks %q", extended)
+	}
+	for _, replacement := range [...]string{"", base, extended + extended, "    timeout-minutes: 44\n"} {
+		edited := strings.Replace(rendered, extended, replacement, 1)
+		if _, ok := StripSettings(edited); ok {
+			t.Errorf("recognised edited package job timeout %q", replacement)
+		}
+	}
+}
+
+// TestStripSettings_PreviousInstallBudget keeps unedited 60-minute package jobs refreshable.
+func TestStripSettings_PreviousInstallBudget(t *testing.T) {
+	t.Parallel()
+	data, err := os.ReadFile("testdata/prior/praetor-api.before-timeout.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := string(data)
+	step := installStep([]string{"libudev-dev"})
+	previous := strings.Replace(plain, compareStepMarker, step+compareStepMarker, 1)
+	if got, ok := StripSettings(previous); !ok || got != plain {
+		t.Fatal("previous package workflow did not strip to its shipped text")
 	}
 }
 

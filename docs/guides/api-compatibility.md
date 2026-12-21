@@ -165,6 +165,14 @@ with exactly the declared names, one per line so that no line passes yamllint's 
 the text before the key existed (`TestRenderWorkflow_Boundary_EmptySettingsKeepTheBytes`). Nothing
 sets `CGO_ENABLED`: a module is never compared with cgo silently switched off.
 
+The job timeout is **5 minutes for setup and cleanup + 25 minutes for the gate + 15 minutes
+only when `api.system_packages` is nonempty**. That gives the job 30 minutes without packages
+and 45 minutes with them, regardless of the number of packages. Checkout, Go setup, cache
+restores and gate startup share the five minutes with reporting and cleanup. The gate starts
+its own timer after installation. If setup overruns its allowance, the job can still time out
+before the gate finishes (`TestGateTimeoutsFitWorkflow` in
+`tools/apicompat/gate/download_retry_test.go`).
+
 The rendering is per repository, like the default-branch rendering above
 (`adopt.FamilyForRepository`): audit locks the copy to the rendering for this repository's
 manifest, so a hand-edited copy fails and so does a copy rendered for other packages
