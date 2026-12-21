@@ -2,9 +2,16 @@ package adopt
 
 import (
 	"fmt"
+	"go/ast"
+	"go/constant"
+	"go/parser"
+	"go/token"
+	"go/types"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -434,7 +441,7 @@ func TestAdopt_Boundary_NegationNamesTheForeignFilesItReincludes(t *testing.T) {
 	for _, dryRun := range []bool{false, true} {
 		repo := newTestRepo(t, "kconfig-foreign")
 		mustWrite(t, filepath.Join(repo, ".gitignore"), ".config\n*.log\n")
-		mustWrite(t, filepath.Join(repo, ".config", "gh", "hosts.yml"), "token: x\n")
+		mustWrite(t, filepath.Join(repo, filepath.FromSlash(neutralForeignConfigRel)), "setting: x\n")
 		mustWrite(t, filepath.Join(repo, ".config", "tool", "run.log"), "x\n")
 		mustWrite(t, filepath.Join(repo, ".config", "tracked.yml"), "x\n")
 		if _, err := util.RunGit(t.Context(), repo, "add", "-f", ".config/tracked.yml"); err != nil {
@@ -447,7 +454,7 @@ func TestAdopt_Boundary_NegationNamesTheForeignFilesItReincludes(t *testing.T) {
 			t.Fatalf("dry run %v: %v", dryRun, err)
 		}
 		found := reincludedWarnings(report)
-		if len(found) != 1 || !strings.Contains(found[0], ".config/gh/hosts.yml") || strings.Contains(found[0], "tracked.yml") ||
+		if len(found) != 1 || !strings.Contains(found[0], neutralForeignConfigRel) || strings.Contains(found[0], "tracked.yml") ||
 			strings.Contains(found[0], "labels.yaml") || (!dryRun && strings.Contains(found[0], "run.log")) {
 			t.Fatalf("dry run %v: re-inclusion warnings = %q", dryRun, found)
 		}
@@ -464,7 +471,7 @@ func TestAdopt_Boundary_NegationNamesTheForeignFilesItReincludes(t *testing.T) {
 // did, where git cannot list the directory, states the skipped check instead of a clean result.
 func TestReportReincludedConfigFiles_Negative_NoNegationOrNoAnswer(t *testing.T) {
 	root := ignoreTestRepo(t, ".config\n")
-	mustWrite(t, filepath.Join(root, ".config", "gh", "hosts.yml"), "token: x\n")
+	mustWrite(t, filepath.Join(root, filepath.FromSlash(neutralForeignConfigRel)), "setting: x\n")
 	s := &adoptSession{repoPath: root, report: &AdoptReport{}}
 	reportReincludedConfigFiles(t.Context(), s, writtenPaths{action: map[string]int{}})
 	if len(s.report.Warnings) != 0 {
@@ -495,4 +502,548 @@ func TestReincludedProblem_Boundary_NamesTheFirstFilesAndCountsTheRest(t *testin
 	if strings.Contains(exact, " more.") || !strings.Contains(exact, "would re-include, unless another rule still ignores them,") {
 		t.Fatalf("at the bound, dry run = %q", exact)
 	}
+}
+
+// neutralForeignConfigRel is a neutral foreign file under .config/ for filesystem re-inclusion
+// fixtures, keeping tests away from gh CLI credential directory paths.
+const neutralForeignConfigRel = ".config/local-tool/settings.yml"
+
+// ghHostCredentialPathText is checked strictly as pure path text in memory, never opened or created.
+const ghHostCredentialPathText = ".config/gh/hosts.yml"
+
+// TestReincludedProblem_FormatsSuppliedGHPath checks the path classification and
+// the anchored remedy for a one-item list supplied directly to the formatter.
+// The fixture exercises neither Git discovery nor filesystem access.
+func TestReincludedProblem_FormatsSuppliedGHPath(t *testing.T) {
+	clean, committable := committablePath(ghHostCredentialPathText)
+	if !committable || clean != ghHostCredentialPathText || privateByDesign(ghHostCredentialPathText) {
+		t.Fatalf("committablePath(%q) = (%q, %v), private=%v", ghHostCredentialPathText, clean, committable, privateByDesign(ghHostCredentialPathText))
+	}
+	if !privateByDesign(".workingdir/STATE.md") || !privateByDesign(".agents/mcp_config.json") {
+		t.Fatal("expected both control paths to be private by design")
+	}
+	for _, dryRun := range []bool{false, true} {
+		warning := reincludedProblem([]string{ghHostCredentialPathText}, dryRun)
+		if !strings.Contains(warning, ghHostCredentialPathText) || !strings.Contains(warning, "(for example /"+ghHostCredentialPathText+")") {
+			t.Fatalf("dry run %v: warning %q did not name %q with its remedy", dryRun, warning, ghHostCredentialPathText)
+		}
+	}
+}
+
+// maxAdoptScanEntries bounds all entries examined in internal/adopt, including non-test files.
+const maxAdoptScanEntries = 1024
+
+// fsPathArgs lists independent fixed path positions.
+var fsPathArgs = map[string][]int{
+	"filepath.FromSlash": {0}, "filepath.Walk": {0}, "filepath.WalkDir": {0}, "filepath.Glob": {0},
+	"mustWrite": {1}, "mustRead": {1}, "fileExists": {0},
+	"os.Open": {0}, "os.OpenFile": {0}, "os.Create": {0},
+	"os.ReadFile": {0}, "os.WriteFile": {0}, "os.Stat": {0}, "os.Lstat": {0},
+	"os.Mkdir": {0}, "os.MkdirAll": {0}, "os.Remove": {0}, "os.RemoveAll": {0},
+	"os.ReadDir": {0}, "os.Rename": {0, 1}, "os.Symlink": {0, 1},
+	"os.Chmod": {0}, "os.Readlink": {0}, "os.Chtimes": {0}, "os.OpenRoot": {0},
+}
+
+// fsPathTail starts the independent path candidates, including the working directory.
+var fsPathTail = map[string]int{"recordedStep": 3, "stageAdoptPaths": 1, "util.RunGit": 1}
+
+// astCallName returns the callee identifier or package-qualified name for a call expression.
+func astCallName(expr ast.Expr) string {
+	switch fn := expr.(type) {
+	case *ast.Ident:
+		return fn.Name
+	case *ast.SelectorExpr:
+		if pkg, ok := fn.X.(*ast.Ident); ok {
+			return pkg.Name + "." + fn.Sel.Name
+		}
+	}
+	return ""
+}
+
+// litString unquotes a string literal AST expression and reports whether decoding succeeded.
+func litString(expr ast.Expr) (string, bool) {
+	lit, ok := expr.(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return "", false
+	}
+	text, err := strconv.Unquote(lit.Value)
+	return text, err == nil
+}
+
+// pathBindings associates initializers and range sources with Go declaration identities.
+type pathBindings struct {
+	info    types.Info
+	initial map[types.Object]ast.Expr
+	ranges  map[types.Object]ast.Expr
+}
+
+// testPathBindings resolves each package together so siblings share constants and local
+// shadows stay local. We omit imports and production sources, so only partial type
+// information is expected. Continue past unresolved names to visit every function body.
+func testPathBindings(t *testing.T, fset *token.FileSet, files []*ast.File) pathBindings {
+	t.Helper()
+	b := pathBindings{info: types.Info{
+		Types: make(map[ast.Expr]types.TypeAndValue),
+		Defs:  make(map[*ast.Ident]types.Object),
+		Uses:  make(map[*ast.Ident]types.Object),
+	}, initial: make(map[types.Object]ast.Expr), ranges: make(map[types.Object]ast.Expr)}
+	cfg := types.Config{Error: func(error) {}}
+	if _, err := cfg.Check(files[0].Name.Name, fset, files, &b.info); err != nil {
+		t.Logf("test-only path scan uses partial type information: %v", err)
+	}
+	for _, file := range files {
+		for node := range ast.Preorder(file) {
+			b.recordDeclaration(node)
+		}
+	}
+	return b
+}
+
+// recordDeclaration indexes only new bindings, including the new names in a mixed :=.
+func (b pathBindings) recordDeclaration(node ast.Node) {
+	switch d := node.(type) {
+	case *ast.RangeStmt:
+		if id, ok := d.Value.(*ast.Ident); ok && b.info.Defs[id] != nil {
+			b.ranges[b.info.Defs[id]] = d.X
+		}
+	case *ast.ValueSpec:
+		for i, name := range d.Names {
+			b.recordInitial(name, d.Values, i)
+		}
+	case *ast.AssignStmt:
+		if d.Tok != token.DEFINE {
+			return
+		}
+		for i, lhs := range d.Lhs {
+			if name, ok := lhs.(*ast.Ident); ok {
+				b.recordInitial(name, d.Rhs, i)
+			}
+		}
+	}
+}
+
+// recordInitial saves a matching initializer for later string or table lookup.
+func (b pathBindings) recordInitial(name *ast.Ident, values []ast.Expr, i int) {
+	obj := b.info.Defs[name]
+	if obj == nil || i >= len(values) {
+		return
+	}
+	b.initial[obj] = ast.Unparen(values[i])
+}
+
+// constantString returns literal text and any string expression Go could fold.
+func (b pathBindings) constantString(expr ast.Expr) (string, bool) {
+	if value := b.info.Types[expr].Value; value != nil && value.Kind() == constant.String {
+		return constant.StringVal(value), true
+	}
+	return litString(ast.Unparen(expr))
+}
+
+// initialExpr follows a direct declaration, including a named table literal.
+func (b pathBindings) initialExpr(expr ast.Expr) ast.Expr {
+	expr = ast.Unparen(expr)
+	if id, ok := expr.(*ast.Ident); ok {
+		if init := b.initial[b.info.Uses[id]]; init != nil {
+			return init
+		}
+	}
+	return expr
+}
+
+// tableField selects one keyed or positional field from a literal struct row.
+func (b pathBindings) tableField(row ast.Expr, field string) ast.Expr {
+	lit, ok := row.(*ast.CompositeLit)
+	if !ok || b.info.TypeOf(lit) == nil {
+		return nil
+	}
+	st, ok := b.info.TypeOf(lit).Underlying().(*types.Struct)
+	if !ok {
+		return nil
+	}
+	for i, value := range lit.Elts {
+		if pair, keyed := value.(*ast.KeyValueExpr); keyed {
+			if key, ok := pair.Key.(*ast.Ident); ok && key.Name == field {
+				return pair.Value
+			}
+		} else if i < st.NumFields() && st.Field(i).Name() == field {
+			return value
+		}
+	}
+	return nil
+}
+
+// pathScan evaluates one row at a time so fields from different rows never combine.
+type pathScan struct {
+	pathBindings
+	row, rows int
+}
+
+// operand substitutes a range value or field from the current literal table row.
+func (s *pathScan) operand(expr ast.Expr) ast.Expr {
+	expr = s.initialExpr(expr)
+	base, field := expr, ""
+	if sel, ok := expr.(*ast.SelectorExpr); ok {
+		base, field = ast.Unparen(sel.X), sel.Sel.Name
+	}
+	id, ok := base.(*ast.Ident)
+	if !ok {
+		return expr
+	}
+	table, ok := s.initialExpr(s.ranges[s.info.Uses[id]]).(*ast.CompositeLit)
+	if !ok || s.row >= len(table.Elts) {
+		return expr
+	}
+	s.rows = max(s.rows, len(table.Elts))
+	value := table.Elts[s.row]
+	if pair, keyed := value.(*ast.KeyValueExpr); keyed {
+		value = pair.Value
+	}
+	if field != "" {
+		value = s.tableField(value, field)
+	}
+	return s.initialExpr(value)
+}
+
+// argString resolves direct path text, including the production configDir constant.
+func (b pathBindings) argString(expr ast.Expr) (string, bool) {
+	if id, ok := expr.(*ast.Ident); ok && id.Name == "configDir" && b.info.Uses[id] == nil {
+		return configDir, true
+	}
+	return b.constantString(expr)
+}
+
+// isPathJoin identifies the constructors whose arguments contribute path components.
+func isPathJoin(name string) bool {
+	return name == "filepath.Join" || name == "path.Join"
+}
+
+// pathFrame resumes an enclosing join or concatenation after a nested expression.
+type pathFrame struct {
+	args []ast.Expr
+	next int
+	sep  string
+}
+
+// pathChildren distinguishes component separators from string concatenation.
+func pathChildren(expr ast.Expr) (pathFrame, bool) {
+	switch e := expr.(type) {
+	case *ast.CallExpr:
+		if isPathJoin(astCallName(e.Fun)) {
+			return pathFrame{args: e.Args, sep: "/"}, true
+		}
+	case *ast.BinaryExpr:
+		if e.Op == token.ADD {
+			return pathFrame{args: []ast.Expr{e.X, e.Y}}, true
+		}
+	}
+	return pathFrame{}, false
+}
+
+// flattenPath expands nested joins in source order. A placeholder on each side
+// of an unknown keeps a partial component in a concatenation from matching.
+func (s *pathScan) flattenPath(args []ast.Expr) ([]string, error) {
+	stack := []pathFrame{{args: args, sep: "/"}}
+	var runs []string
+	var run strings.Builder
+	for step := 0; step < maxPathSteps; step++ {
+		top := &stack[len(stack)-1]
+		if top.next == len(top.args) {
+			stack = stack[:len(stack)-1]
+			if len(stack) == 0 {
+				return append(runs, run.String()), nil
+			}
+			continue
+		}
+		if top.next > 0 {
+			run.WriteString(top.sep)
+		}
+		expr := s.operand(top.args[top.next])
+		top.next++
+		if text, ok := s.argString(expr); ok {
+			run.WriteString(strings.ReplaceAll(text, "\\", "/"))
+		} else if child, ok := pathChildren(expr); ok {
+			if len(stack) > maxPathDepth {
+				return nil, fmt.Errorf("path nesting exceeds %d", maxPathDepth)
+			}
+			stack = append(stack, child)
+		} else {
+			run.WriteByte('?')
+			runs = append(runs, run.String())
+			run.Reset()
+			run.WriteByte('?')
+		}
+	}
+	return nil, fmt.Errorf("path expansion exceeds %d steps", maxPathSteps)
+}
+
+// hasGHConfigPath matches complete path components after lexical parent resolution.
+func hasGHConfigPath(run string) bool {
+	clean := "/" + path.Clean(run) + "/"
+	return strings.Contains(clean, "/.config/gh/") || strings.Contains(clean, "/gh/hosts.yml/")
+}
+
+// matchesJoin checks each consecutive run of known components independently.
+func (b pathBindings) matchesJoin(args []ast.Expr) (bool, error) {
+	s := pathScan{pathBindings: b, rows: 1}
+	for ; s.row < s.rows; s.row++ {
+		runs, err := s.flattenPath(args)
+		if err != nil {
+			return false, err
+		}
+		if slices.ContainsFunc(runs, hasGHConfigPath) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// isPathArgument recognizes a fixed position or a variadic path candidate.
+func isPathArgument(name string, i int) bool {
+	start, tail := fsPathTail[name]
+	return (tail && i >= start) || slices.Contains(fsPathArgs[name], i)
+}
+
+// matchesPath scans independent arguments separately. A direct join already has
+// its own call site in fileFindings, so its caller must not report it twice.
+func (b pathBindings) matchesPath(name string, args []ast.Expr) (bool, error) {
+	if isPathJoin(name) {
+		return b.matchesJoin(args)
+	}
+	if name == "writeStub" && len(args) >= 3 {
+		return b.matchesJoin(args[1:3])
+	}
+	for i, arg := range args {
+		if !isPathArgument(name, i) {
+			continue
+		}
+		if call, ok := ast.Unparen(arg).(*ast.CallExpr); ok && isPathJoin(astCallName(call.Fun)) {
+			continue
+		}
+		if found, err := b.matchesJoin(args[i : i+1]); found || err != nil {
+			return found, err
+		}
+	}
+	return false, nil
+}
+
+// ghTestFindings parses test sources by package and reports each matching call site.
+func ghTestFindings(t *testing.T, sources map[string]string) []string {
+	t.Helper()
+	fset := token.NewFileSet()
+	packages := make(map[string][]*ast.File)
+	for name, src := range sources {
+		file, err := parser.ParseFile(fset, name, src, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		packages[file.Name.Name] = append(packages[file.Name.Name], file)
+	}
+	var findings []string
+	for _, files := range packages {
+		b := testPathBindings(t, fset, files)
+		for _, file := range files {
+			findings = append(findings, b.fileFindings(fset, file)...)
+		}
+	}
+	slices.Sort(findings)
+	return findings
+}
+
+// fileFindings examines nested constructors as well as direct filesystem calls.
+func (b pathBindings) fileFindings(fset *token.FileSet, file *ast.File) []string {
+	var findings []string
+	for node := range ast.Preorder(file) {
+		call, ok := node.(*ast.CallExpr)
+		if !ok {
+			continue
+		}
+		name := astCallName(call.Fun)
+		if found, err := b.matchesPath(name, call.Args); err != nil {
+			findings = append(findings, fmt.Sprintf("%s: %s: %v", fset.Position(call.Pos()), name, err))
+		} else if found {
+			findings = append(findings, fset.Position(call.Pos()).String()+": "+name)
+		}
+	}
+	return findings
+}
+
+// adoptTestFileNames selects regular Go test sources from the package directory.
+func adoptTestFileNames(entries []os.DirEntry) ([]string, error) {
+	if len(entries) > maxAdoptScanEntries {
+		return nil, fmt.Errorf("internal/adopt has %d directory entries, scan limit is %d", len(entries), maxAdoptScanEntries)
+	}
+	var names []string
+	for i := 0; i < len(entries) && i < maxAdoptScanEntries; i++ {
+		name := entries[i].Name()
+		if entries[i].Type().IsRegular() && strings.HasSuffix(name, "_test.go") {
+			names = append(names, name)
+		}
+	}
+	return names, nil
+}
+
+// TestAdoptTestFileNamesEntryLimit rejects a partial scan even when the last entry is a test.
+func TestAdoptTestFileNamesEntryLimit(t *testing.T) {
+	dir := t.TempDir()
+	mustWrite(t, filepath.Join(dir, "a.txt"), "")
+	mustWrite(t, filepath.Join(dir, "z_test.go"), "")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	padding := slices.Repeat(entries[:1], maxAdoptScanEntries-1)
+	if names, err := adoptTestFileNames(append(padding, entries[1])); err != nil || !slices.Equal(names, []string{"z_test.go"}) {
+		t.Fatalf("at limit: names %q, err %v", names, err)
+	}
+	if _, err := adoptTestFileNames(append(padding, entries...)); err == nil {
+		t.Fatal("accepted a partial scan that omitted z_test.go")
+	}
+}
+
+// TestAdoptTestGHConfigPathLiterals is a source heuristic over regular *_test.go files.
+// It looks for .config/gh or gh/hosts.yml in path arguments, including contiguous
+// known parts of nested filepath.Join, path.Join and + expressions. It follows
+// constants, direct var and := initializers and range values from literal tables
+// (including struct fields). Every util.RunGit argument after the context is a
+// candidate. Aliased imports, unlisted calls, reassignments, combinations across
+// different tables and runtime construction such as fmt.Sprintf can escape it.
+func TestAdoptTestGHConfigPathLiterals(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("read internal/adopt: %v", err)
+	}
+	names, err := adoptTestFileNames(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sources := make(map[string]string, len(names))
+	for _, name := range names {
+		sources[name] = mustRead(t, name)
+	}
+	if findings := ghTestFindings(t, sources); len(names) == 0 || len(findings) != 0 {
+		t.Fatalf("checked %d test files; gh CLI config filesystem paths:\n%s", len(names), strings.Join(findings, "\n"))
+	}
+}
+
+// TestGHConfigSiblingConstant resolves the declaration in a separate test source.
+func TestGHConfigSiblingConstant(t *testing.T) {
+	got := ghTestFindings(t, map[string]string{
+		"constant_test.go": "package adopt\nconst ghPath = " + strconv.Quote(ghHostCredentialPathText),
+		"read_test.go":     "package adopt\nfunc f() { mustRead(t, ghPath) }",
+	})
+	if len(got) != 1 || !strings.HasPrefix(got[0], "read_test.go:2:") || !strings.HasSuffix(got[0], ": mustRead") {
+		t.Fatalf("want only the sibling read, got %v", got)
+	}
+}
+
+// TestGHConfigPathArguments scans planted Go syntax without executing the calls.
+func TestGHConfigPathArguments(t *testing.T) {
+	gh := strconv.Quote(ghHostCredentialPathText)
+	checkPathCases(t, []pathCase{
+		{"join", `mustWrite(t, filepath.Join(repo, ".config", "gh", "hosts.yml"), "x")`, 1},
+		{"configDir", `mustWrite(t, filepath.Join(root, configDir, "gh", "config.yml"), "x")`, 1},
+		{"hosts", `os.Open(filepath.Join(dir, "gh", "hosts.yml"))`, 1},
+		{"constant", "const p = " + gh + "; _ = filepath.FromSlash(p)", 1},
+		{"neutral", fmt.Sprintf("mustWrite(t, filepath.Join(repo, filepath.FromSlash(%q)), \"x\")", neutralForeignConfigRel), 0},
+		{"pureConstant", "const p = " + gh + "; _ = reincludedProblem([]string{p}, false)", 0},
+		{"readDir", `os.ReadDir(".config/gh")`, 1},
+		{"walk", `filepath.Walk(".config/gh", nil)`, 1},
+		{"walkDir", `filepath.WalkDir(".config/gh", nil)`, 1},
+		{"glob", `filepath.Glob(".config/gh/*")`, 1},
+		{"renameSource", `os.Rename(".config/gh", "neutral")`, 1},
+		{"renameDestination", `os.Rename("neutral", ".config/gh")`, 1},
+		{"symlinkTarget", `os.Symlink(".config/gh", "neutral")`, 1},
+		{"symlinkName", `os.Symlink("neutral", ".config/gh")`, 1},
+		{"separatePaths", `os.Rename(".config", "gh")`, 0},
+		{"short", "p := " + gh + `; mustWrite(t, p, "x")`, 1},
+		{"pureShort", "p := " + gh + "; committablePath(p)", 0},
+		{"functions", "const p = " + gh + `; os.Open(p) }; func g() { var p = "neutral"; os.Open(p)`, 1},
+		{"block", "var p = " + gh + `; { const p = "neutral"; os.Open(p) }; os.Open(p)`, 1},
+		{"shadow", "const p = " + gh + `; { p := "neutral"; os.Open(p) }`, 0},
+		{"parent", `os.Stat(".config/tool/../gh")`, 1},
+		{"joinedParent", `filepath.Join(".config", "tool", "..", "gh")`, 1},
+		{"cleanAway", `filepath.Join(".config", "gh", "..", "local")`, 0},
+		{"content", `mustWrite(t, "neutral", ` + gh + ")", 0},
+		{"unknownSegment", `filepath.Join(".config", unknown, "gh")`, 0},
+	})
+}
+
+// pathCase describes a planted call and its expected number of findings.
+type pathCase struct {
+	name, body string
+	want       int
+}
+
+// checkPathCases parses the snippets as source without executing them.
+func checkPathCases(t *testing.T, cases []pathCase) {
+	t.Helper()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := "package adopt\nimport (\"os\"; \"path/filepath\")\nfunc f() { " + tc.body + " }\n"
+			if got := ghTestFindings(t, map[string]string{"planted_test.go": src}); len(got) != tc.want {
+				t.Fatalf("got %d findings (%v), want %d", len(got), got, tc.want)
+			}
+		})
+	}
+}
+
+// Limit expression depth and total expansion work per path and table row.
+const (
+	maxPathDepth = 32
+	maxPathSteps = 4096
+)
+
+// TestGHConfigNestedPaths exercises join boundaries, concatenation and the scan limit.
+func TestGHConfigNestedPaths(t *testing.T) {
+	nested := strings.Repeat("filepath.Join(", maxPathDepth) + `home, ".config"` + strings.Repeat(")", maxPathDepth)
+	checkPathCases(t, []pathCase{
+		{"nestedHosts", `os.ReadFile(filepath.Join(filepath.Join(home, ".config"), "gh", "hosts.yml"))`, 1},
+		{"nestedConfig", `os.ReadFile(filepath.Join(filepath.Join(home, ".config"), "gh", "config.yml"))`, 1},
+		{"nestedUnknown", `filepath.Join(".config", filepath.Join(unknown, "gh"), "config.yml")`, 0},
+		{"nestedParent", `filepath.Join(".config", path.Join("tool", "..", "gh"))`, 1},
+		{"nestedCleanAway", `filepath.Join(filepath.Join(home, ".config"), "gh", "..", "local")`, 0},
+		{"atDepth", `filepath.Join(` + nested + `, "gh")`, 1},
+		{"neutralAtDepth", `filepath.Join(` + nested + `, "other")`, 0},
+		{"overDepth", `filepath.Join(filepath.Join(` + nested + `), "other")`, 1},
+		{"concatSuffix", `os.ReadFile(dir + "/.config/gh/hosts.yml")`, 1},
+		{"concatConfigDir", `os.Open(configDir + "/gh")`, 1},
+		{"concatInitializer", `p := configDir + "/gh"; os.Stat(p)`, 1},
+		{"concatUnknown", `os.Open(".config/" + unknown + "/gh")`, 0},
+		{"concatPartial", `os.Open(dir + ".config/gh")`, 0},
+		{"concatShadow", `configDir := "local"; os.Open(configDir + "/gh")`, 0},
+	})
+}
+
+// TestGHConfigTablePaths keeps fields from separate rows and unrelated bindings apart.
+func TestGHConfigTablePaths(t *testing.T) {
+	checkPathCases(t, []pathCase{
+		{"rangeLiteral", `for _, p := range []string{"other", ".config/gh"} { os.Open(p) }`, 1},
+		{"rangeNamed", `paths := []string{"other", ".config/gh"}; for _, p := range paths { os.Open(p) }`, 1},
+		{"rangeShadow", `for _, p := range []string{".config/gh"} { p := "local"; os.Open(p) }`, 0},
+		{"rangeField", `cases := []struct{ label, file string }{{file:".config/gh"}}; for _, tc := range cases { os.Stat(tc.file) }`, 1},
+		{"rangePositional", `for _, tc := range []struct{ dir, file string }{{".config","gh"}} { path.Join(tc.dir, tc.file) }`, 1},
+		{"rangeSeparateRows", `for _, tc := range []struct{ dir, file string }{{".config","local"}, {"other","gh"}} { filepath.Join(tc.dir, tc.file) }`, 0},
+		{"rangeLabel", `for _, tc := range []struct{ label, file string }{{".config/gh","local"}} { os.Stat(tc.file) }`, 0},
+	})
+}
+
+// TestGHConfigPathHelpers checks path positions independently of labels and file contents.
+func TestGHConfigPathHelpers(t *testing.T) {
+	checkPathCases(t, []pathCase{
+		{"pathJoin", `path.Join(home, ".config", "gh")`, 1},
+		{"chmod", `os.Chmod(".config/gh", 0600)`, 1},
+		{"readlink", `os.Readlink(".config/gh")`, 1},
+		{"chtimes", `os.Chtimes(".config/gh", a, b)`, 1},
+		{"openRoot", `os.OpenRoot(".config/gh")`, 1},
+		{"recorded", `recordedStep(t, s, "name", "local", ".config/gh")`, 1},
+		{"recordedLabel", `recordedStep(t, s, ".config/gh", "local")`, 0},
+		{"stub", `writeStub(t, root, ".config/gh", "")`, 1},
+		{"stubParts", `writeStub(t, ".config", "gh", "")`, 1},
+		{"stubBody", `writeStub(t, root, "local", ".config/gh")`, 0},
+		{"stage", `stageAdoptPaths(t, root, "local", ".config/gh")`, 1},
+		{"stageSeparate", `stageAdoptPaths(t, root, ".config", "gh")`, 0},
+		{"gitDir", `util.RunGit(ctx, ".config/gh", "status")`, 1},
+		{"gitPath", `util.RunGit(ctx, root, "add", "--", ".config/gh")`, 1},
+		{"gitSeparate", `util.RunGit(ctx, root, "add", ".config", "gh")`, 0},
+	})
 }

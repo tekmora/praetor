@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -128,6 +129,8 @@ func TestAdoptCheckpointBundlePreservesNonDefaultPolicy(t *testing.T) {
 	}
 }
 
+// TestAdoptCheckpointBundleRunsActualEvaluator proves the reconciled checkpoint bundle runs
+// under python3 with a neutral GH_CONFIG_DIR and emits the expected marked JSON payload.
 func TestAdoptCheckpointBundleRunsActualEvaluator(t *testing.T) {
 	// Capture the required interpreter before the Git fixture isolates PATH.
 	python, err := exec.LookPath("python3")
@@ -149,7 +152,7 @@ func TestAdoptCheckpointBundleRunsActualEvaluator(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(session.repoPath, ".git", "HEAD"), []byte("ref: refs/heads/checkpoint/fixture\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	ctx, err := util.WithCommandEnvironment(t.Context(), withoutDetachedJobEnv(os.Environ()))
+	ctx, err := util.WithCommandEnvironment(t.Context(), withoutDetachedJobEnv(os.Environ(), t.TempDir()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,10 +162,8 @@ func TestAdoptCheckpointBundleRunsActualEvaluator(t *testing.T) {
 	if err != nil {
 		t.Fatalf("actual checkpoint evaluator failed: %v (%s)", err, raw)
 	}
-	line := strings.TrimSpace(string(raw))
-	line = strings.TrimPrefix(line, "PRAETOR_CHECKPOINT_RESULT=")
-	var result map[string]any
-	if err := json.Unmarshal([]byte(line), &result); err != nil {
+	result, err := checkpointMarker(res.Stdout)
+	if err != nil {
 		t.Fatalf("evaluator did not return marked JSON: %v (%s)", err, raw)
 	}
 	if result["schema_version"] != float64(1) || result["publication_status"] != "not_due" || result["commit_due"] != true {
@@ -241,20 +242,77 @@ func TestAdopt_Boundary_ForceKeepsCheckpointScriptBesideRemoteCanonicalPolicy(t 
 	}
 }
 
-// detachedJobEnvKeys are the variables a cheap-lane job sets that make the checkpoint defer
-// (.config/lefthook/scripts/checkpoint.py _detached_job_deferral); the same set the Python tests
-// clear (DETACHED_ENV_KEYS in test_checkpoint.py).
-var detachedJobEnvKeys = []string{"PRAETOR_DETACHED_JOB", "GIT_SSH_COMMAND", "GIT_TERMINAL_PROMPT", "GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR"}
-
-// withoutDetachedJobEnv returns env without the detached-job variables, so a test that expects a
-// due checkpoint does not see a deferral when the test process itself runs inside such a job.
-func withoutDetachedJobEnv(env []string) []string {
-	out := make([]string, 0, len(env))
+// withoutDetachedJobEnv keeps only the fixture PATH for Git. A single PATH leaves room
+// for the neutral gh directory and Git isolation even at the command environment limit.
+func withoutDetachedJobEnv(env []string, ghConfigDir string) []string {
+	out := []string{"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull}
 	for _, entry := range env {
-		key, _, _ := strings.Cut(entry, "=")
-		if !slices.Contains(detachedJobEnvKeys, key) {
+		if strings.HasPrefix(entry, "PATH=") {
 			out = append(out, entry)
+			break
 		}
 	}
-	return out
+	return append(out, "GH_CONFIG_DIR="+ghConfigDir)
+}
+
+// TestWithoutDetachedJobEnv_PinsNeutralGHConfigDir verifies withoutDetachedJobEnv strips
+// inherited detached-job and forge variables while pinning GH_CONFIG_DIR to a neutral directory.
+func TestWithoutDetachedJobEnv_PinsNeutralGHConfigDir(t *testing.T) {
+	neutral := t.TempDir()
+	in := []string{
+		"PATH=/usr/bin",
+		"PRAETOR_DETACHED_JOB=lane-1",
+		"GIT_SSH_COMMAND=false",
+		"GIT_TERMINAL_PROMPT=0",
+		"GH_TOKEN=drop",
+		"GITHUB_TOKEN=drop",
+		"GH_CONFIG_DIR=/inherited/dir",
+	}
+	got := withoutDetachedJobEnv(in, neutral)
+	isolated := []string{"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull}
+	want := append(isolated, "PATH=/usr/bin", "GH_CONFIG_DIR="+neutral)
+	if !slices.Equal(got, want) {
+		t.Fatalf("withoutDetachedJobEnv = %q, want %q", got, want)
+	}
+	if empty := withoutDetachedJobEnv(nil, neutral); !slices.Equal(empty, append(isolated, "GH_CONFIG_DIR="+neutral)) {
+		t.Fatalf("withoutDetachedJobEnv(nil) = %q, want only fixture isolation", empty)
+	}
+}
+
+// checkpointMarker decodes the JSON that checkpoint.py prints on stdout.
+// Stderr may contain interpreter diagnostics and is kept for failure reports.
+func checkpointMarker(stdout []byte) (map[string]any, error) {
+	line, marked := strings.CutPrefix(strings.TrimSpace(string(stdout)), "PRAETOR_CHECKPOINT_RESULT=")
+	if !marked {
+		return nil, errors.New("missing checkpoint result marker")
+	}
+	var result map[string]any
+	if err := json.Unmarshal([]byte(line), &result); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// TestCheckpointMarkerRejectsUnmarkedJSON distinguishes the protocol from bare JSON.
+func TestCheckpointMarkerRejectsUnmarkedJSON(t *testing.T) {
+	if _, err := checkpointMarker([]byte("{}")); err == nil {
+		t.Fatal("accepted JSON without the checkpoint marker")
+	}
+}
+
+// TestCheckpointEnvironmentAtLimit keeps the fixture usable with a full inherited environment.
+func TestCheckpointEnvironmentAtLimit(t *testing.T) {
+	env := make([]string, 256)
+	for i := range env {
+		env[i] = fmt.Sprintf("EXTRA_%d=x", i)
+	}
+	env[len(env)-1] = "PATH=/fixture"
+	neutral := t.TempDir()
+	got := withoutDetachedJobEnv(env, neutral)
+	if _, err := util.WithCommandEnvironment(t.Context(), got); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(got, "PATH=/fixture") || !slices.Contains(got, "GH_CONFIG_DIR="+neutral) {
+		t.Fatal("lost the fixture PATH or neutral gh directory")
+	}
 }
