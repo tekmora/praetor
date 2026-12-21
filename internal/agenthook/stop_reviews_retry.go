@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/cordanaLLM/praetor/internal/admission"
 )
 
 // stopReviewRetryLimit bounds local-throttle reads to one initial try and three retries.
@@ -15,7 +17,7 @@ const stopReviewRetryLimit = 4
 const stopReviewRetryReserve = time.Second
 
 // stopReviewSleep permits offline tests to advance the clock without sleeping.
-var stopReviewSleep = sleepStopReviewRetry
+var stopReviewSleep = admission.SleepContext
 
 // stopReviewRetryExhausted preserves the final failure and the number of completed reads.
 type stopReviewRetryExhausted struct {
@@ -79,16 +81,4 @@ func waitStopReviewRetry(ctx context.Context, delay time.Duration) bool {
 		return false
 	}
 	return ctx.Err() == nil && !stopReviewNow().Add(stopReviewRetryReserve).After(deadline)
-}
-
-// sleepStopReviewRetry waits for backoff or cancellation without extending the stop deadline.
-func sleepStopReviewRetry(ctx context.Context, delay time.Duration) error {
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
 }

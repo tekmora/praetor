@@ -451,17 +451,17 @@ func TestStopReviewThrottleWaitBoundaries(t *testing.T) {
 
 // TestStopReviewThrottleWaitCancellation rejects unbounded and canceled waits without sleeping.
 func TestStopReviewThrottleWaitCancellation(t *testing.T) {
-	_, sleeps := installStopReviewRetryClock(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if waitStopReviewRetry(t.Context(), time.Second) || waitStopReviewRetry(ctx, time.Second) || len(*sleeps) != 0 {
-		t.Fatal("unbounded or canceled wait slept")
-	}
-	if err := sleepStopReviewRetry(ctx, time.Hour); !errors.Is(err, context.Canceled) {
+	if err := stopReviewSleep(ctx, time.Hour); !errors.Is(err, context.Canceled) {
 		t.Fatalf("sleep ignored cancellation: %v", err)
 	}
-	if err := sleepStopReviewRetry(t.Context(), 0); err != nil {
+	if err := stopReviewSleep(t.Context(), 0); err != nil {
 		t.Fatalf("completed sleep failed: %v", err)
+	}
+	_, sleeps := installStopReviewRetryClock(t)
+	if waitStopReviewRetry(t.Context(), time.Second) || waitStopReviewRetry(ctx, time.Second) || len(*sleeps) != 0 {
+		t.Fatal("unbounded or canceled wait slept")
 	}
 }
 
