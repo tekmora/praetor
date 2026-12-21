@@ -63,11 +63,6 @@ func (in *Inspection) Verify(ctx context.Context, root string) error {
 	return nil
 }
 
-// EffectiveHook reads a hook from a working tree, including local overrides.
-func EffectiveHook(ctx context.Context, root string, main []byte, hook string) ([]Job, bool, error) {
-	return new(Inspection).EffectiveHook(ctx, root, main, hook)
-}
-
 // EffectiveHook reads the supplied root, its extensions and the first local override.
 // Lefthook skips a local extension list identical to the main list (loader.go:194).
 func (in *Inspection) EffectiveHook(ctx context.Context, root string, main []byte, hook string) ([]Job, bool, error) {
@@ -86,7 +81,7 @@ func (in *Inspection) EffectiveHook(ctx context.Context, root string, main []byt
 		return nil, false, err
 	}
 	if local != nil {
-		if reflect.DeepEqual(extensions(parsed), extensions(local)) {
+		if reflect.DeepEqual(Extensions(parsed), Extensions(local)) {
 			delete(local, "extends")
 		}
 		overrides, err := in.layers(ctx, root, local)
@@ -158,8 +153,8 @@ func (in *Inspection) read(ctx context.Context, root, path string) (map[string]a
 	return parsed, nil
 }
 
-// extensions mirrors Koanf's list-only lookup. A scalar extends names no files.
-func extensions(layer map[string]any) []any {
+// Extensions mirrors Koanf's list-only lookup. A scalar extends names no files.
+func Extensions(layer map[string]any) []any {
 	paths, ok := layer["extends"].([]any)
 	if !ok {
 		return nil
@@ -182,7 +177,7 @@ func (in *Inspection) layers(ctx context.Context, root string, main map[string]a
 		if layer["remotes"] != nil {
 			return nil, errors.New("cannot inspect remote Lefthook configurations")
 		}
-		paths := extensions(layer)
+		paths := Extensions(layer)
 		if len(layers)+len(paths)+len(pending) > limit {
 			return nil, errors.New("too many Lefthook extensions")
 		}
@@ -197,11 +192,12 @@ func (in *Inspection) layers(ctx context.Context, root string, main map[string]a
 		if seen[path] {
 			return nil, errors.New("repeated Lefthook extension")
 		}
-		seen[path] = true
 		next, err := in.read(ctx, root, path)
 		if err != nil {
 			return nil, err
 		}
+		// Lefthook marks only glob matches as visited (2.2.2, loader.go:345-354).
+		seen[path] = next != nil
 		layers = append(layers, next)
 		pending = pending[1:]
 	}

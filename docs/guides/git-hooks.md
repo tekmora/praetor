@@ -869,12 +869,20 @@ counted, exported or unexported and test functions included. The mode (`error`, 
 `1` below threshold, `warning` reports uncovered functions and exits `0`, `off` skips the check, and a read or configuration failure exits `2`. Adopter repositories run the same
 check in `lefthook.yml` with `use_stdin: true` so Git supplies the ref updates.
 
-Run `praetorctl adopt --dry-run` to preview the merge. A repository-owned `pre-push` hook
-already covers pushed refs when the same enabled job runs `docstrings check --pre-push`
-and sets `use_stdin: true`. A plain check selects a different range. Without stdin the
-push check receives no updates. Adoption keeps those jobs and adds
-`pre-push.commands.docstrings` when the name and stdin are available. Review the commands
-before running `lefthook install` (`TestAdoptDocstringsEffective`, `TestAdoptDocstringsMissing`).
+Run `praetorctl adopt --dry-run` to preview the merge. Adoption recognizes an existing
+check when the hook, any enclosing groups and the job run unconditionally. The job
+must set `use_stdin: true` and run a single command such as
+`sh .config/lefthook/engine.sh docstrings check --pre-push`. The installed
+`praetorctl` and `standardsctl` commands also qualify. The check must use the
+repository root and its configured threshold. Shell pipelines, redirects, masked
+failures, filters such as `only`, `skip`, `glob` or `tags`, and alternate working
+directories can change which refs get checked or whether a failure blocks the push
+(`TestPushPlainCall`, `TestPushConditional`).
+
+When coverage is missing, adoption preserves existing jobs and adds
+`pre-push.commands.docstrings` if the hook is unconditional and the name and stdin
+are available. Review the commands before running `lefthook install`
+(`TestAdoptDocstringsEffective`, `TestAdoptDocstringsMissing`).
 
 Adoption reads the root `lefthook.yml`, tracked repository-relative extensions and the
 first tracked local override with its extensions. An untracked layer triggers guidance
@@ -883,10 +891,13 @@ files and avoids loading the main list again when the local list matches. Even a
 or null local file wins over later names. Named groups retain inherited children
 (`TestEffectiveHookLoaderParity`, `TestAdoptDocstringsUntracked`).
 
-Adoption keeps one stdin reader. If another job already requests stdin, the warning
-names the conflict so you can arrange to replay the updates. An occupied job name,
-a disabled hook (`skip: true` or `only: false`), a nonregular root, or a layout that
-cannot be preserved also leaves the file unchanged. Adoption rechecks the inspected
+Lefthook 2.2.2 caches stdin and replays it to sequential readers after EOF.
+Parallel readers can race for the same input. Adoption therefore refuses to add a
+second reader, even for sequential jobs or when an existing reader is conditional.
+Only runnable jobs read stdin. A group parent does not. A job that mixes `group`
+with `run` or `script`, an occupied job name, a disabled or conditional hook, a
+nonregular root or a layout that cannot be preserved also leaves the file unchanged
+(`TestEffectiveGroup`, `TestEffectiveMixedGroup`). Adoption rechecks the inspected
 layers before writing. If a layer changes, review the edits and rerun adoption
 (`TestAdoptDocstringsStdin`, `TestAdoptDocstringsUnsafe`, `TestAdoptDocstringsNonregular`,
 `TestAdoptDocstringsLayerChange`).

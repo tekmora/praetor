@@ -5,8 +5,10 @@
 package adopt
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -77,6 +79,7 @@ func TestAdoptDocstringsEffective(t *testing.T) {
 		files      map[string]string
 	}{
 		{"own", own, nil},
+		{"plain command", customPush + "    own: {run: " + pushCheck + ", use_stdin: true, skip: false, only: true}\n", nil},
 		{"forwarding inherited", customPush + "    own: {run: praetorctl docstrings check --pre-push}\n", map[string]string{"lefthook-local.yml": "pre-push:\n  commands:\n    own: {use_stdin: true}\n"}},
 		{"explicit flag", customPush + "    own: {run: standardsctl docstrings check --path . --pre-push=true, use_stdin: true}\n", nil},
 		{"group sibling", "pre-push:\n  jobs:\n    - name: checks\n      group:\n        jobs:\n" +
@@ -112,6 +115,8 @@ func TestAdoptDocstringsMissing(t *testing.T) {
 		{"list", "pre-push:\n  jobs:\n    - run: make verify\n", nil},
 		{"no forwarding", customPush + "    manual: {run: praetorctl docstrings check --pre-push}\n", nil},
 		{"forwarding off", customPush + "    manual: {run: praetorctl docstrings check --pre-push, use_stdin: false}\n", nil},
+		{"parent stdin", customPush + "  jobs: [{use_stdin: true, group: {jobs: [{run: make lint}]}}]\n", nil},
+		{"missing twice", "extends: [missing.yml, missing.yml]\n" + customPush, nil},
 		{"disabled group", customPush + "  jobs: [{only: false, group: {jobs: [{name: reader, run: cat, use_stdin: true}]}}]\n", nil},
 		{"disabled reader", customPush + "    refs: {run: cat, use_stdin: true, only: false}\n", nil},
 		{"skip job", customPush + "    own: {run: praetorctl docstrings check --pre-push, use_stdin: true, skip: true}\n", nil},
@@ -162,6 +167,13 @@ func TestAdoptDocstringsUnsafe(t *testing.T) {
 		{"collision", customPush + "    docstrings: {run: make local}\n", nil},
 		{"flow CRLF", "# keep\r\npre-push: {commands: {gate: {run: make verify}}}\r\n", nil},
 		{"only false", "pre-push:\n  only: false\n  commands:\n    gate: {run: make verify}\n", nil},
+		{"hook only", pushCoverage + "  only: [merge]\n", nil},
+		{"hook skip", pushCoverage + "  skip: [{ref: main}]\n", nil},
+		{"hook files", pushCoverage + "  files: list\n", nil},
+		{"hook exclude", pushCoverage + "  exclude: [docs]\n", nil},
+		{"hook exclude tags", pushCoverage + "  exclude_tags: [checks]\n", nil},
+		{"script group", customPush + "  jobs: [{script: refs.sh, group: {jobs: [{run: " + pushCheck + ", use_stdin: true}]}}]\n", nil},
+		{"mixed group", customPush + "  jobs: [{run: make lint, group: {jobs: [{run: " + pushCheck + ", use_stdin: true}]}}]\n", nil},
 		{"cycle", "extends: [base.yml]\n" + customPush, map[string]string{"base.yml": "extends: [base.yml]\n"}},
 		{"escape", "extends: [../outside.yml]\n" + customPush, nil},
 		{"invalid local", customPush, map[string]string{"lefthook-local.yml": "pre-push: [\n"}},
@@ -199,6 +211,10 @@ func TestAdoptDocstringsStdin(t *testing.T) {
 	}{
 		{"root", reader, "refs", nil},
 		{"already covered", pushCoverage + "  scripts:\n    second.sh: {use_stdin: true}\n", "second.sh", nil},
+		{"two checks", pushCoverage + "    - {name: second, run: " + pushCheck + ", use_stdin: true}\n", "second", nil},
+		{"filtered group", customPush + "  jobs: [{only: [merge], group: {jobs: [{name: reader, run: " + pushCheck + ", use_stdin: true}]}}]\n", "reader", nil},
+		{"nested filter", customPush + "  jobs: [{tags: [go], group: {jobs: [{group: {jobs: [{name: reader, run: " + pushCheck + ", use_stdin: true}]}}]}}]\n", "reader", nil},
+		{"filtered list", pushCoverage + "      glob: '*.go'\n", "coverage", nil},
 		{"flag off", customPush + "    manual: {run: praetorctl docstrings check --pre-push=false, use_stdin: true}\n", "manual", nil},
 		{"path value", customPush + "    manual: {run: praetorctl docstrings check --path --pre-push, use_stdin: true}\n", "manual", nil},
 		{"terminator", customPush + "    manual: {run: praetorctl docstrings check -- --pre-push, use_stdin: true}\n", "manual", nil},
@@ -213,7 +229,7 @@ func TestAdoptDocstringsStdin(t *testing.T) {
 			root, rep := trackedPush(t, tc.main, tc.files)
 			assertLefthookKept(t, root, rep, tc.main)
 			warning := strings.Join(rep.Warnings, "\n")
-			for _, want := range []string{tc.reader, "use_stdin", "commands/docstrings", pushCheck} {
+			for _, want := range []string{tc.reader, "use_stdin", "sequential", "parallel", "commands/docstrings", pushCheck} {
 				if !strings.Contains(warning, want) {
 					t.Errorf("missing %q in %s", want, warning)
 				}
@@ -328,4 +344,76 @@ func nonregularPushRoot(t *testing.T, root, kind string) string {
 	}
 
 	return target
+}
+
+// TestPushPlainCall requires the entire run line to check this repository's pushed refs.
+func TestPushPlainCall(t *testing.T) {
+	const call = "praetorctl docstrings check --pre-push"
+	for _, tc := range []struct{ name, run string }{
+		{"masked", call + " || true"},
+		{"sequence", call + "; true"},
+		{"pipeline", call + " | tee log"},
+		{"conditional", "if false; then " + call + "; fi"},
+		{"short circuit", "false && " + call},
+		{"exit", "exit 0; " + call},
+		{"consumed", "cat >/dev/null; " + call},
+		{"piped input", "printf '' | " + call},
+		{"background", call + " &"},
+		{"function", "check() { " + call + "; }"},
+		{"threshold", call + " --threshold=0"},
+		{"path", call + " --path elsewhere"},
+		{"base", call + " --base origin/main"},
+		{"attached base", call + " --base=origin/main"},
+		{"line break", "praetorctl\ndocstrings check --pre-push"},
+		{"path prefix", "true;./praetorctl docstrings check --pre-push"},
+		{"other launcher", "sh other.sh docstrings check --pre-push"},
+		{"directory", "praetorctl/ docstrings check --pre-push"},
+		{"assignment", "FOO=/praetorctl docstrings check --pre-push"},
+		{"not a binary", "other docstrings check --pre-push"},
+		{"short", "praetorctl docstrings"},
+		{"short launcher", "sh .config/lefthook/engine.sh docstrings"},
+		{"other command", "praetorctl something check --pre-push"},
+		{"other subcommand", "praetorctl docstrings other --pre-push"},
+		{"extra", call + " extra"},
+		{"redirect", call + " </dev/null"},
+		{"newline", call + "\ntrue"},
+		{"comment", call + " # example"},
+		{"substitution", "$(echo praetorctl) docstrings check --pre-push"},
+		{"false override", call + " --pre-push=false"},
+		{"excess flags", call + strings.Repeat(" --pre-push", 256)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertUncoveredPush(t, "run: "+strconv.Quote(tc.run))
+		})
+	}
+}
+
+// assertUncoveredPush checks both safe insertion and refusal to add a second reader.
+func assertUncoveredPush(t *testing.T, fields string) {
+	t.Helper()
+	root := t.TempDir()
+	for _, stdin := range []bool{true, false} {
+		main := fmt.Sprintf("%s    own: {%s, use_stdin: %t}\n", customPush, fields, stdin)
+		plan := pushMerge{existing: []byte(main)}
+		got, err := plan.prepare(t.Context(), root)
+		if stdin {
+			if err == nil || !strings.Contains(err.Error(), "use_stdin") || got != nil {
+				t.Errorf("expected reader conflict for %s, got %s, %v", fields, got, err)
+			}
+		} else if err != nil || string(got) != main+lefthookDocstringsJob() {
+			t.Errorf("expected managed job after %s, got %s, %v", fields, got, err)
+		}
+	}
+}
+
+// TestPushConditional checks each filter with a real stdin-fed call and with stdin free.
+func TestPushConditional(t *testing.T) {
+	for _, filter := range []string{
+		"only: [merge]", "skip: [{ref: main}]", "glob: '*.go'", "tags: [go]", "root: subdir",
+		"files: list", "exclude: '*.go'", "file_types: [text]", "interactive: true",
+	} {
+		t.Run(filter, func(t *testing.T) {
+			assertUncoveredPush(t, "run: "+pushCheck+", "+filter)
+		})
+	}
 }

@@ -367,7 +367,7 @@ func renderedLefthookJobs(rendering string) map[string]bool {
 // extendsCanonicalPolicy reports whether a parsed configuration pulls in the canonical policy,
 // through extends or through the configs of a remotes entry (.config/lefthook/README.md).
 func extendsCanonicalPolicy(parsed map[string]any) bool {
-	if paths, ok := parsed["extends"].([]any); ok && namesCanonicalPolicy(paths) {
+	if namesCanonicalPolicy(lefthookconfig.Extensions(parsed)) {
 		return true
 	}
 	remotes, isList := parsed["remotes"].([]any)

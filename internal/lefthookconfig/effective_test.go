@@ -32,7 +32,7 @@ func TestEffectiveHookOverrides(t *testing.T) {
 	} {
 		writeLayer(t, filepath.Join(root, name), body)
 	}
-	jobs, found, err := EffectiveHook(t.Context(), root, main, "pre-push")
+	jobs, found, err := new(Inspection).EffectiveHook(t.Context(), root, main, "pre-push")
 	if err != nil || !found || len(jobs) != 4 || jobs[0].Run != "inherited" || !jobs[0].UseStdin || jobs[1].Run != "" || jobs[3].Run != "nested" {
 		t.Fatalf("effective jobs = %+v, found = %v, err = %v", jobs, found, err)
 	}
@@ -49,7 +49,7 @@ func TestEffectiveHookNestedOverrides(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "lefthook-local.yml"), []byte(local), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	jobs, found, err := EffectiveHook(t.Context(), root, []byte(main), "pre-push")
+	jobs, found, err := new(Inspection).EffectiveHook(t.Context(), root, []byte(main), "pre-push")
 	want := []string{"", "", "inherited", "new", "first", "last"}
 	if err != nil || !found || len(jobs) != len(want) {
 		t.Fatalf("effective jobs = %+v, found = %v, err = %v", jobs, found, err)
@@ -71,7 +71,7 @@ func TestEffectiveHookGroupLimit(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(root, "lefthook-local.yml"), []byte(local), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		jobs, found, err := EffectiveHook(t.Context(), root, []byte(main), "pre-push")
+		jobs, found, err := new(Inspection).EffectiveHook(t.Context(), root, []byte(main), "pre-push")
 		if added == 1 && (err != nil || !found || len(jobs) != MaxJobs) {
 			t.Errorf("at limit: %d jobs, found = %v, err = %v", len(jobs), found, err)
 		}
@@ -100,7 +100,7 @@ func TestEffectiveHookLimits(t *testing.T) {
 		{"remote", "remotes: [{git_url: remote}]\n", -1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			jobs, found, err := EffectiveHook(t.Context(), root, []byte(tc.body), "pre-push")
+			jobs, found, err := new(Inspection).EffectiveHook(t.Context(), root, []byte(tc.body), "pre-push")
 			if tc.want < 0 {
 				if err == nil || found || len(jobs) != 0 {
 					t.Fatalf("expected refusal, got %+v, found = %v, err = %v", jobs, found, err)
@@ -127,13 +127,17 @@ func TestEffectiveHookLoaderParity(t *testing.T) {
 		{"null first", base, "base", map[string]string{"lefthook-local.yml": "null\n", ".lefthook-local.yml": local}},
 		{"comment first", base, "base", map[string]string{"lefthook-local.yml": "# private\n", "lefthook-local.yaml": local}},
 		{"missing extension", "extends: [missing.yml]\n" + base, "base", nil},
+		{"duplicate missing", "extends: [missing.yml, missing.yml]\n" + base, "base", nil},
+		{"empty first", base, "base", map[string]string{"lefthook-local.yml": "", ".lefthook-local.yml": local}},
+		{"toml", base, "toml", map[string]string{"lefthook-local.toml": "[pre-push.commands.guard]\nrun = 'toml'\n"}},
+		{"json", base, "json", map[string]string{"lefthook-local.json": `{"pre-push":{"commands":{"guard":{"run":"json"}}}}`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			for path, body := range tc.files {
 				writeLayer(t, filepath.Join(root, path), body)
 			}
-			jobs, found, err := EffectiveHook(t.Context(), root, []byte(tc.main), "pre-push")
+			jobs, found, err := new(Inspection).EffectiveHook(t.Context(), root, []byte(tc.main), "pre-push")
 			if err != nil || !found || len(jobs) != 1 || jobs[0].Run != tc.want {
 				t.Fatalf("want %q, got %+v, found %v, err %v", tc.want, jobs, found, err)
 			}
@@ -150,11 +154,17 @@ func TestEffectiveHookRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	outside := filepath.Join(parent, "outside.yml")
-	for path, body := range map[string]string{outside: "{}\n", filepath.Join(root, "base.yml"): "{}\n", filepath.Join(root, "cycle.yml"): "extends: [./cycle.yml]\n"} {
+	for path, body := range map[string]string{
+		outside:                          "{}\n",
+		filepath.Join(root, "base.yml"):  "pre-push: {commands: {refs: {run: cat, use_stdin: true}}}\n",
+		filepath.Join(root, "cycle.yml"): "extends: [./cycle.yml]\n",
+	} {
 		writeLayer(t, path, body)
 	}
 	for _, tc := range []struct{ name, body, want string }{
 		{"cycle", "extends: [cycle.yml]\n", "repeated Lefthook extension"},
+		{"clean alias", "extends: [base.yml, sub/../base.yml]\n", "repeated Lefthook extension"},
+		{"glob", "extends: ['*.yml']\n", "unsupported Lefthook configuration path"},
 		{"escape", "extends: [../outside.yml]\n", "unsupported Lefthook configuration path"},
 		{"absolute", fmt.Sprintf("extends: [%q]\n", outside), "unsupported Lefthook configuration path"},
 		{"symlink", "extends: [link.yml]\n", "source must be regular"},
@@ -168,7 +178,7 @@ func TestEffectiveHookRefusals(t *testing.T) {
 					t.Skipf("symlink unavailable: %v", err)
 				}
 			}
-			jobs, found, err := EffectiveHook(t.Context(), root, []byte(tc.body), "pre-push")
+			jobs, found, err := new(Inspection).EffectiveHook(t.Context(), root, []byte(tc.body), "pre-push")
 			if err == nil || !strings.Contains(err.Error(), tc.want) || found || len(jobs) != 0 {
 				t.Fatalf("want %q, got %+v, found %v, err %v", tc.want, jobs, found, err)
 			}
@@ -179,8 +189,30 @@ func TestEffectiveHookRefusals(t *testing.T) {
 // TestEffectiveHookScriptInput guards against crediting a script's ignored run field.
 func TestEffectiveHookScriptInput(t *testing.T) {
 	main := []byte("pre-push:\n  scripts:\n    refs.sh: {run: praetorctl docstrings check --pre-push, use_stdin: true}\n")
-	jobs, found, err := EffectiveHook(t.Context(), t.TempDir(), main, "pre-push")
+	jobs, found, err := new(Inspection).EffectiveHook(t.Context(), t.TempDir(), main, "pre-push")
 	if err != nil || !found || len(jobs) != 1 || jobs[0].Run != "" || !jobs[0].UseStdin {
 		t.Fatalf("expected a script reader without a command, got %+v, found %v, err %v", jobs, found, err)
+	}
+}
+
+// TestEffectiveGroup distinguishes a container from a runnable job even when both request stdin.
+func TestEffectiveGroup(t *testing.T) {
+	main := []byte("pre-push: {jobs: [{use_stdin: true, group: {jobs: [{run: cat, use_stdin: true}]}}]}")
+	jobs, found, err := new(Inspection).EffectiveHook(t.Context(), t.TempDir(), main, "pre-push")
+	if err != nil || !found || len(jobs) != 2 || jobs[0].UseStdin || !jobs[1].UseStdin {
+		t.Fatalf("expected only the child to read, got %+v, %v, %v", jobs, found, err)
+	}
+}
+
+// TestEffectiveMixedGroup refuses unreachable children in either runnable job shape.
+func TestEffectiveMixedGroup(t *testing.T) {
+	for _, fields := range []string{"run: lint", "script: lint.sh"} {
+		t.Run(fields, func(t *testing.T) {
+			main := []byte("pre-push: {jobs: [{" + fields + ", group: {jobs: [{run: cat, use_stdin: true}]}}]}")
+			jobs, found, err := new(Inspection).EffectiveHook(t.Context(), t.TempDir(), main, "pre-push")
+			if err == nil || !strings.Contains(err.Error(), "group") || found || len(jobs) != 0 {
+				t.Fatalf("expected mixed group refusal, got %+v, %v, %v", jobs, found, err)
+			}
+		})
 	}
 }

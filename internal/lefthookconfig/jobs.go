@@ -23,7 +23,7 @@ type Job struct {
 	Name string
 	// Run is the job's run line, or "" for a script, a group or a job without one.
 	Run string
-	// UseStdin reports whether the enabled job requests Git's hook input.
+	// UseStdin reports whether the job can read Git's hook input, even conditionally.
 	UseStdin bool
 }
 
@@ -99,7 +99,10 @@ func appendListJobs(jobs []Job, hook string, list any) []Job {
 	}
 	for i := 0; i < len(entries) && len(jobs) < MaxJobs; i++ {
 		entry := asMap(entries[i])
-		jobs = append(jobs, Job{Hook: hook, Name: listJobName(entry, i), Run: listJobRun(entry), UseStdin: usesStdin(entry)})
+		jobs = append(jobs, Job{
+			Hook: hook, Name: listJobName(entry, i), Run: listJobRun(entry),
+			UseStdin: entry["group"] == nil && usesStdin(entry),
+		})
 	}
 	return jobs
 }
@@ -154,5 +157,10 @@ func field(job map[string]any, key string) string {
 
 // usesStdin ignores disabled jobs, which never reach the executor.
 func usesStdin(job map[string]any) bool {
-	return job["use_stdin"] == true && job["skip"] != true && job["only"] != false
+	return job["use_stdin"] == true && !disabled(job)
+}
+
+// disabled identifies jobs that can never execute, even when a filter matches.
+func disabled(job map[string]any) bool {
+	return job["skip"] == true || job["only"] == false
 }

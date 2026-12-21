@@ -11,9 +11,9 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"regexp"
 	"strings"
 
-	"github.com/cordanaLLM/praetor/internal/hiss"
 	"github.com/cordanaLLM/praetor/internal/lefthookconfig"
 	"github.com/cordanaLLM/praetor/internal/util"
 	"go.yaml.in/yaml/v3"
@@ -93,7 +93,9 @@ func pushCoverageStatus(jobs []lefthookconfig.Job) (bool, error) {
 	for _, job := range jobs {
 		if job.UseStdin {
 			if !runsDocstrings(job.Run) || covered {
-				return false, fmt.Errorf("pre-push job %q requests use_stdin. Keep one reader and replay the ref updates for commands/docstrings", job.Name)
+				return false, fmt.Errorf("pre-push job %q requests use_stdin. "+
+					"Lefthook 2.2.2 replays stdin sequentially, but parallel readers can race. "+
+					"Review stdin delivery before adding commands/docstrings", job.Name)
 			}
 			covered = true
 		}
@@ -105,56 +107,46 @@ func pushCoverageStatus(jobs []lefthookconfig.Job) (bool, error) {
 	return covered, nil
 }
 
-// runsDocstrings matches actual shell invocations, excluding comments and echoed examples.
+// plainPushLine allows literal words separated by horizontal whitespace. An assignment
+// in command position, shell syntax or a second line could change what actually runs.
+var plainPushLine = regexp.MustCompile(`^[A-Za-z0-9_./-]*[A-Za-z0-9_-][ \t]+[A-Za-z0-9_./= \t-]+$`)
+
+// runsDocstrings recognizes a single installed CLI or repository launcher invocation.
 func runsDocstrings(run string) bool {
-	commands, ok := hiss.ShellCodeCommands(run, maxLefthookJobs, nil)
-	if !ok {
+	run = strings.Trim(run, " \t\n")
+	if !plainPushLine.MatchString(run) {
 		return false
 	}
-	for _, command := range commands {
-		if invokesDocstrings(command.Words) {
-			return true
-		}
-	}
-	return false
-}
-
-// invokesDocstrings recognizes both installed CLI names and the adopted engine launcher.
-func invokesDocstrings(words []hiss.ShellCodeWord) bool {
+	words := strings.Fields(run)
 	if len(words) < 3 {
 		return false
 	}
-	switch filepath.Base(words[0].Value) {
+	switch filepath.Base(words[0]) {
 	case "sh", "bash":
 		words = words[1:]
-		if len(words) < 3 || strings.TrimPrefix(words[0].Value, "./") != engineLauncherFile {
+		if len(words) < 3 || strings.TrimPrefix(words[0], "./") != engineLauncherFile {
 			return false
 		}
 	case util.PraetorCLI, util.LegacyCLI:
 	default:
-		if strings.TrimPrefix(words[0].Value, "./") != engineLauncherFile {
+		if strings.TrimPrefix(words[0], "./") != engineLauncherFile {
 			return false
 		}
 	}
-	return words[1].Value == "docstrings" && words[2].Value == "check" && checksPushRanges(words[3:])
+	return words[1] == "docstrings" && words[2] == "check" && checksPushRanges(words[3:])
 }
 
-// checksPushRanges accepts the flags compatible with runDocstringsCheck's stdin mode.
-// Parse values so a path named --pre-push or a later false flag cannot claim coverage.
-func checksPushRanges(words []hiss.ShellCodeWord) bool {
-	if len(words) == 0 || len(words) > maxLefthookJobs {
+// checksPushRanges accepts only stdin mode at the repository root with its configured
+// threshold. The argument limit matches parseInterspersed in cmd/standardsctl/flagargs.go.
+func checksPushRanges(args []string) bool {
+	if len(args) > 256 {
 		return false
-	}
-	args := make([]string, len(words))
-	for i, word := range words {
-		args[i] = word.Value
 	}
 	flags := flag.NewFlagSet("docstrings check", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	prePush := flags.Bool("pre-push", false, "")
-	flags.String("path", "", "")
-	flags.Int("threshold", 0, "")
-	return flags.Parse(args) == nil && flags.NArg() == 0 && *prePush
+	root := flags.String("path", ".", "")
+	return flags.Parse(args) == nil && flags.NArg() == 0 && *prePush && *root == "."
 }
 
 // appendPushDocstrings uses the generated job verbatim and the shared YAML editor to

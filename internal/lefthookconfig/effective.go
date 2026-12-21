@@ -52,8 +52,8 @@ func overlayNamed(dest, incoming map[string]any) {
 
 // hookCommands validates hook containers before merging their contents.
 func hookCommands(section map[string]any) (map[string]any, []any, error) {
-	if section == nil || section["skip"] == true || section["only"] == false {
-		return nil, nil, errors.New("invalid or disabled hook")
+	if section == nil || !unconditional(section) {
+		return nil, nil, errors.New("invalid or disabled hook, or conditional execution")
 	}
 	group := asMap(section["commands"])
 	jobs, list := section["jobs"].([]any)
@@ -129,25 +129,67 @@ func (list listOverlay) merge(queue []listOverlay) []listOverlay {
 	return queue
 }
 
-// commandJobs includes nested group commands but never credits a literal skip as a run.
+// unconditional accepts explicit enablement, but no filters, alternate working
+// directory or interactive input that could replace Git's stdin.
+func unconditional(body map[string]any) bool {
+	if skip := body["skip"]; skip != nil && skip != false {
+		return false
+	}
+	if only := body["only"]; only != nil && only != true {
+		return false
+	}
+	for _, key := range [...]string{"glob", "tags", "root", "files", "exclude", "file_types", "exclude_tags"} {
+		if body[key] != nil {
+			return false
+		}
+	}
+	return body["interactive"] != true
+}
+
+// effectiveChildren refuses ambiguous jobs before following group edges. Lefthook
+// dispatches run and script before group (2.2.2, internal/run/controller/job.go:40-53).
+func effectiveChildren(job map[string]any) ([]any, error) {
+	group := asMap(job["group"])
+	if group != nil && (field(job, "run") != "" || field(job, "script") != "") {
+		return nil, errors.New("job combines group with run or script")
+	}
+	if disabled(job) {
+		return nil, nil
+	}
+	return groupJobs(group), nil
+}
+
+// filterRun keeps the stdin reservation when the run line cannot prove coverage.
+func filterRun(job map[string]any, inherited bool) bool {
+	if inherited || !unconditional(job) {
+		delete(job, "run")
+		return true
+	}
+	return false
+}
+
+// commandJobs exposes only unconditional run lines, while keeping every possible
+// stdin reader. Filters on a group apply to all its descendants.
 func commandJobs(hook string, commands, scripts map[string]any, entries []any, found bool) ([]Job, bool, error) {
 	if len(commands)+len(scripts)+len(entries) > MaxJobs {
 		return nil, false, fmt.Errorf("too many %s jobs", hook)
 	}
 	for _, command := range commands {
-		if job := asMap(command); job["skip"] == true {
-			delete(job, "run")
-		}
+		filterRun(asMap(command), false)
 	}
+	var filtered [MaxJobs]bool
 	for i := 0; i < len(entries) && i < MaxJobs; i++ {
 		job := asMap(entries[i])
-		if job["skip"] == true || job["only"] == false {
-			delete(job, "run")
-			continue
+		children, err := effectiveChildren(job)
+		if err != nil {
+			return nil, false, fmt.Errorf("%s: %w", hook, err)
 		}
-		children := groupJobs(asMap(job["group"]))
+		filtered[i] = filterRun(job, filtered[i])
 		if len(commands)+len(scripts)+len(entries)+len(children) > MaxJobs {
 			return nil, false, fmt.Errorf("too many nested %s jobs", hook)
+		}
+		for j := range children {
+			filtered[len(entries)+j] = filtered[i]
 		}
 		entries = append(entries, children...)
 	}
