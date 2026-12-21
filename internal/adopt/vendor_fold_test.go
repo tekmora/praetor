@@ -122,3 +122,45 @@ func TestFoldAuthoredVendorContext_Boundary_DryRunProjectionsAndEndings(t *testi
 		t.Fatalf("edited Cursor projection folded %q, want only its added line", got)
 	}
 }
+
+// TestFoldAuthoredVendorContext_ProjectionHeaders_3D verifies fold-back of user edits on both
+// old (MD013 only) and new (MD013 MD041) projection headers, and no fold on unedited projections.
+func TestFoldAuthoredVendorContext_ProjectionHeaders_3D(t *testing.T) {
+	const agents = "# Harness\n\n- Rule one.\n"
+	headers := map[string]func(string) string{
+		"old-md013-only": agentcontext.PriorProjectionFrame,
+		"new-md013-041":  agentcontext.ProjectionFrame,
+	}
+	for name, frameFor := range headers {
+		t.Run(name, func(t *testing.T) {
+			assertFoldForProjectionFrame(t, agents, frameFor)
+		})
+	}
+}
+
+// assertFoldForProjectionFrame checks edited and unedited projections built with frameFor.
+func assertFoldForProjectionFrame(t *testing.T, agents string, frameFor func(string) string) {
+	t.Helper()
+	const note = "- Adopter note kept across recompile."
+	editedClaude := frameFor(vendorContextFile) + note + "\n"
+	s := foldSession(t, false, map[string]string{agentsFile: agents, vendorContextFile: editedClaude})
+	got := fold(t, s, priorVendorProjections{})
+	if !strings.HasSuffix(got, "-->\n\n"+note+"\n") || strings.Contains(got, "@AGENTS.md") || strings.Contains(got, "markdownlint-disable") {
+		t.Fatalf("folded AGENTS.md = %q, want only %q", got, note)
+	}
+
+	const cursor = ".cursor/rules/hiss-invariants.mdc"
+	editedCursor := frameFor(cursor) + note + "\n"
+	if only := vendorOnlyText(editedCursor, agents, agentcontext.ProjectionFrame(cursor)); only != note {
+		t.Fatalf("Cursor vendorOnlyText = %q, want %q", only, note)
+	}
+
+	unedited := foldSession(t, false, map[string]string{
+		agentsFile:          agents,
+		vendorContextFile:   frameFor(vendorContextFile),
+		".gemini/GEMINI.md": frameFor(".gemini/GEMINI.md"),
+	})
+	if same := fold(t, unedited, priorVendorProjections{}); same != agents || unedited.fold != nil {
+		t.Fatalf("unedited frame folded %q (fold=%v)", same, unedited.fold)
+	}
+}

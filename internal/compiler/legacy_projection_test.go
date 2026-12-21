@@ -20,7 +20,7 @@ var legacyProjectionFixtures = [...]struct {
 }{
 	{rel: "CLAUDE.md", fixture: "claude.txt", legacy: true},
 	{rel: ".cursor/rules/hiss-invariants.mdc", fixture: "cursor.txt", legacy: true},
-	{rel: ".github/copilot-instructions.md", fixture: "copilot.txt", legacy: false},
+	{rel: ".github/copilot-instructions.md", fixture: "copilot.txt", legacy: true},
 	{rel: ".windsurfrules", fixture: "windsurf.txt", legacy: true},
 	{rel: ".gemini/GEMINI.md", fixture: "gemini.txt", legacy: true},
 	{rel: ".codex/rules.md", fixture: "codex.txt", legacy: true},
@@ -66,7 +66,7 @@ func TestVerifyCompiledContext_LegacyProjectionWindow_Positive(t *testing.T) {
 	}
 }
 
-// assertLegacyProjectionWarnings checks that each changed target warns once with 2026-12-01 and Copilot does not.
+// assertLegacyProjectionWarnings checks that each 3c01c322c target warns once with 2026-12-01 under the prior MD013-only header.
 func assertLegacyProjectionWarnings(t *testing.T, rendered string) {
 	t.Helper()
 	for _, item := range legacyProjectionFixtures {

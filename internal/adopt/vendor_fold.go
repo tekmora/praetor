@@ -101,8 +101,9 @@ func (s *adoptSession) agentsSource(ctx context.Context) ([]byte, bool, error) {
 // projection's own frame, the Cursor frontmatter included, is never folded.
 func vendorOnlyText(vendor, agents, frame string) string {
 	vendor = strings.ReplaceAll(vendor, "\r\n", "\n")
+	compiled := agentcontext.IsCompiledProjection(vendor)
 	have := lineSet(agents)
-	if agentcontext.IsCompiledProjection(vendor) {
+	if compiled {
 		for line := range lineSet(frame) {
 			have[line] = true
 		}
@@ -116,10 +117,10 @@ func vendorOnlyText(vendor, agents, frame string) string {
 		}
 		missing = append(missing, line)
 	}
-	switch {
-	case len(missing) == 0:
+	if len(missing) == 0 {
 		return ""
-	case agentcontext.IsCompiledProjection(vendor):
+	}
+	if compiled {
 		return strings.Join(missing, "\n")
 	}
 	return strings.TrimSpace(vendor)

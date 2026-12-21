@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cordanaLLM/praetor/internal/agentcontext"
 	"github.com/cordanaLLM/praetor/internal/compiler"
 	"github.com/cordanaLLM/praetor/internal/config"
 )
@@ -228,4 +229,97 @@ func requireCurrentVendorPointers(t *testing.T, repoPath string) {
 	if err := compiler.NewTranspiler().VerifyContext(t.Context(), filepath.Join(repoPath, agentsFile), repoPath); err != nil {
 		t.Fatalf("vendor pointers differ from the canonical projections: %v", err)
 	}
+}
+
+// TestAdopt_PriorHeaderProjectionsSynchronizedWithoutBackup verifies that unedited projections
+// carrying the prior MD013-only header refresh cleanly to MD013+MD041 without hand-edit backups,
+// while an edited prior-header projection folds its added note and backs up the edit.
+func TestAdopt_PriorHeaderProjectionsSynchronizedWithoutBackup(t *testing.T) {
+	repoPath, source := adoptedRepo(t, "vendor-prior-md013-header")
+	for _, rel := range agentcontext.VendorTargetPaths() {
+		full := filepath.Join(repoPath, filepath.FromSlash(rel))
+		prior, ok := agentcontext.WithPriorProjectionHeader(rel, mustRead(t, full))
+		if !ok {
+			t.Fatalf("%s did not open with current header", rel)
+		}
+		mustWrite(t, full, prior)
+	}
+	rep := readoptWith(t, repoPath, source, AdoptOptions{})
+	if replaced := rep.Replaced(); len(replaced) != 0 {
+		t.Fatalf("unedited prior-header projections replaced: %+v", replaced)
+	}
+	if _, err := os.Lstat(filepath.Join(repoPath, filepath.FromSlash(adoptBackupRoot))); !os.IsNotExist(err) {
+		t.Fatalf("backup root created for unedited prior-header projections: %v", err)
+	}
+	requireCurrentVendorPointers(t, repoPath)
+	assertHandEditedHeaderVariantsReplacedWithBackup(t, repoPath, source)
+	assertEditedPriorHeaderProjectionFoldsAndBacksUp(t)
+}
+
+// assertHandEditedHeaderVariantsReplacedWithBackup verifies non-exact header edits back up and replace.
+func assertHandEditedHeaderVariantsReplacedWithBackup(t *testing.T, repoPath, source string) {
+	t.Helper()
+	const currentDisable = "<!-- markdownlint-disable MD013 MD041 -->"
+	full := filepath.Join(repoPath, vendorContextFile)
+	current := mustRead(t, full)
+	prior, ok := agentcontext.WithPriorProjectionHeader(vendorContextFile, current)
+	if !ok {
+		t.Fatal("CLAUDE.md did not open with current header")
+	}
+	agentsBefore := mustRead(t, filepath.Join(repoPath, agentsFile))
+	variants := []struct {
+		name string
+		body string
+	}{
+		{"disable-md013-md041-md033", strings.Replace(current, currentDisable, "<!-- markdownlint-disable MD013 MD041 MD033 -->", 1)},
+		{"disable-md041-md013-swapped", strings.Replace(current, currentDisable, "<!-- markdownlint-disable MD041 MD013 -->", 1)},
+		{"disable-md041-only", strings.Replace(current, currentDisable, "<!-- markdownlint-disable MD041 -->", 1)},
+		{"bare-markdownlint-disable", strings.Replace(current, currentDisable, "<!-- markdownlint-disable -->", 1)},
+		{"extra-comment-above-header", "<!-- hand-added comment -->\n" + current},
+		{"extra-comment-above-prior-header", "<!-- hand-added comment -->\n" + prior},
+		{"tampered-notice-line", strings.Replace(current, "DO NOT EDIT DIRECTLY. -->", "DO NOT EDIT DIRECTLY. --> trailing", 1)},
+	}
+	for _, tc := range variants {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.body == current || tc.body == prior {
+				t.Fatalf("variant %s matched canonical current or prior text", tc.name)
+			}
+			mustWrite(t, full, tc.body)
+			rep := readoptWith(t, repoPath, source, AdoptOptions{})
+			entry := replacedEntry(t, rep, vendorContextFile)
+			if len(rep.Replaced()) != 1 {
+				t.Fatalf("replaced = %+v, want only %s", rep.Replaced(), vendorContextFile)
+			}
+			if got := mustRead(t, backupNamedIn(t, repoPath, entry.Details)); got != tc.body {
+				t.Fatalf("backup = %q, want %q", got, tc.body)
+			}
+			if mustRead(t, filepath.Join(repoPath, agentsFile)) != agentsBefore {
+				t.Fatal("comment-only header edit mutated AGENTS.md")
+			}
+			requireCurrentVendorPointers(t, repoPath)
+		})
+	}
+}
+
+// assertEditedPriorHeaderProjectionFoldsAndBacksUp checks an adopter edit on an old-header file.
+func assertEditedPriorHeaderProjectionFoldsAndBacksUp(t *testing.T) {
+	t.Helper()
+	const note = "Adopter note added to pre-MD041 CLAUDE.md."
+	repoPath, source := adoptedRepo(t, "vendor-prior-md013-edited")
+	full := filepath.Join(repoPath, vendorContextFile)
+	prior, ok := agentcontext.WithPriorProjectionHeader(vendorContextFile, mustRead(t, full))
+	if !ok {
+		t.Fatal("CLAUDE.md did not open with current header")
+	}
+	edited := prior + note + "\n"
+	mustWrite(t, full, edited)
+	rep := readoptWith(t, repoPath, source, AdoptOptions{})
+	entry := replacedEntry(t, rep, vendorContextFile)
+	if got := mustRead(t, backupNamedIn(t, repoPath, entry.Details)); got != edited {
+		t.Fatalf("backup = %q, want %q", got, edited)
+	}
+	if !strings.Contains(mustRead(t, filepath.Join(repoPath, agentsFile)), note) || strings.Contains(mustRead(t, full), note) {
+		t.Fatal("edited prior-header note was not folded into AGENTS.md cleanly")
+	}
+	requireCurrentVendorPointers(t, repoPath)
 }

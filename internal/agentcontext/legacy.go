@@ -66,7 +66,7 @@ func (t *Transpiler) CompileLegacyContent(content string) (map[string]string, er
 
 // renderLegacyTarget frames one pre-pointer full-content target with relative link and demand-import rewrites.
 func renderLegacyTarget(target vendorTarget, body string, maxLines int) (string, error) {
-	text := target.prefix + generatedHeader + body
+	text := target.prefix + priorGeneratedHeader + body
 	if depth := strings.Count(target.path, "/"); depth > 0 {
 		text = rewriteRelativeLinks(text, depth)
 	}

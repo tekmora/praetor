@@ -2965,6 +2965,7 @@ repository's own text.
 | `.agents/agents/repo-auditor.md`, `.agents/agents/repo-gatekeeper.md` | none |
 | `.paperclip/rules.md` | none, except MD013 around a push command too long to wrap; contract lines are wrapped within 80 columns |
 | `AGENTS.md` | MD013 from the first line to `<!-- praetor:harness:end -->`, for the harness table; MD025 after it, because the repository's instructions open with their own H1 |
+| `CLAUDE.md`, `.cursor/rules/hiss-invariants.mdc`, `.github/copilot-instructions.md`, `.windsurfrules`, `.gemini/GEMINI.md`, `.codex/rules.md` | MD013 and MD041 in the `compile-context` projection header (`<!-- markdownlint-disable MD013 MD041 -->`), because pointer projections hold only the generated header, canonical import and optional `## <Vendor>` section without a top-level heading |
 
 Files adopted before this change open with a file-wide `<!-- markdownlint-disable MD013 -->`
 (an older harness disables MD013 and MD025 together). Adoption with `--force` rewrites the
@@ -2974,6 +2975,19 @@ unmodified earlier output; delete an edited one and rerun adoption to regenerate
 never rewrites an existing `CONTRIBUTING.md`, `SECURITY.md` or
 `docs/adr/`: those belong to the repository once written (`internal/adopt/governance.go`),
 so delete their disable line by hand and wrap the lines it covered.
+
+Projections compiled before the `MD041` header addition open with
+`<!-- markdownlint-disable MD013 -->`. After updating the Praetor pin, run
+`praetorctl compile-context` (or `praetorctl adopt`) to rewrite each selected projection
+with `<!-- markdownlint-disable MD013 MD041 -->` and drop any repository markdownlint
+exceptions for `MD041` on those files. Projection frame readers
+(`agentcontext.IsCompiledProjection`, `agentcontext.PriorProjectionFrame` and
+`agentcontext.WithPriorProjectionHeader` in `internal/agentcontext/render.go`;
+`internal/adopt/vendor_fold.go` and `internal/adopt/vendor_targets.go`) accept both header
+forms so adoption refreshes unedited projections without hand-edit backups and folds user
+edits from either form (`TestCompileContextProjectionsPassDefaultMarkdownlint_3D`,
+`TestFoldAuthoredVendorContext_ProjectionHeaders_3D`,
+`TestAdopt_PriorHeaderProjectionsSynchronizedWithoutBackup`).
 
 An unedited pull request template matching a prior digest is refreshed automatically,
 including a CRLF checkout. The current template keeps each paragraph and list item on
