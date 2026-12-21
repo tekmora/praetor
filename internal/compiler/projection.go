@@ -102,12 +102,23 @@ func LegacyProjectionWarning(rel string) string {
 		rel, agentcontext.LegacyProjectionExpires)
 }
 
+// PriorHeaderWarning is the line verify prints for a target that carries the pre-MD041 header.
+func PriorHeaderWarning(rel string) string {
+	return fmt.Sprintf("[WARN] %s carries the header of an earlier compile-context; run 'praetorctl compile-context' to refresh it", rel)
+}
+
 // printLegacyProjectionWarnings emits one warning line per target VerifyCompiled accepted
-// under the legacy full-content rollout window.
+// under the legacy full-content rollout window and one per target it accepted with the
+// pre-MD041 header.
 func printLegacyProjectionWarnings(w io.Writer, res *CompileResult) error {
 	for _, rel := range res.LegacyTargets {
 		if _, err := fmt.Fprintln(w, LegacyProjectionWarning(rel)); err != nil {
 			return fmt.Errorf("write legacy projection warning: %w", err)
+		}
+	}
+	for _, rel := range res.PriorHeaderTargets {
+		if _, err := fmt.Fprintln(w, PriorHeaderWarning(rel)); err != nil {
+			return fmt.Errorf("write prior header warning: %w", err)
 		}
 	}
 	return nil
