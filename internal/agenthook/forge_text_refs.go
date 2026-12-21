@@ -70,18 +70,12 @@ type ghTextFile struct {
 }
 
 // ghWriteCall holds the raw command text, resolved file arguments and any file-collection
-// refusal for a single scoped gh write invocation, plus arguments and title classification.
+// refusal for a single scoped gh write invocation.
 type ghWriteCall struct {
-	raw           string
-	files         []ghTextFile
-	fileErr       string
-	dir           string
-	prTitle       bool
-	uncertain     string
-	args          []string
-	repoEnv       *string
-	wrapped       bool
-	prefixUnknown bool
+	raw     string
+	files   []ghTextFile
+	fileErr string
+	dir     string
 }
 
 // ghDirPolicy holds the resolved trusted organisations, missing-list flag, diagnostic
@@ -261,7 +255,6 @@ func collectGHWriteCalls(command, baseDir string) ([]ghWriteCall, error) {
 		return nil, err
 	}
 	var calls []ghWriteCall
-	var earlierChange string
 	dirStack := []string{baseDir}
 	start, segments := 0, 0
 	for i := 0; i <= len(fields) && i <= maxForgeTextWords; i++ {
@@ -279,10 +272,7 @@ func collectGHWriteCalls(command, baseDir string) ([]ghWriteCall, error) {
 		call, nextDir, ok := parseSegmentGHCall(command, segWords, dirStack[len(dirStack)-1])
 		dirStack[len(dirStack)-1] = nextDir
 		if ok {
-			call.uncertain = earlierChange
 			calls = append(calls, call)
-		} else if call.uncertain != "" {
-			earlierChange = call.uncertain
 		}
 		dirStack = popSubshellLevel(dirStack, closers)
 		start = i + 1
@@ -565,9 +555,16 @@ func shellWordsText(words []string) string {
 	return strings.Join(unquoted, " ")
 }
 
-// shellFieldsForGH splits command into shell words with forge.ShellFields, refusing any
-// forge.ErrShellReadLimit error, commands over maxForgeTextWords, or parse errors on commands matching ghWriteWordPattern.
+// shellFieldsForGH separates redirects from a simple gh command before the
+// general shell reader can mistake body data for syntax. parseSegmentGHCall
+// still checks the original input when a body flag reads standard input.
+// Compound commands still use the bounded general reader and its write checks.
 func shellFieldsForGH(command string) ([]string, error) {
+	if strings.ContainsAny(command, "<>") {
+		if _, words, err := literalGHCommand(command); err == nil {
+			return words, nil
+		}
+	}
 	fields, err := forge.ShellFields(command)
 	if err != nil {
 		if errors.Is(err, forge.ErrShellReadLimit) || ghWriteWordPattern.MatchString(command) {
@@ -584,7 +581,7 @@ func shellFieldsForGH(command string) ([]string, error) {
 // parseSegmentGHCall inspects one command segment, updates workDir on cd or pushd, and
 // extracts a ghWriteCall when the segment invokes a scoped gh write subcommand, refusing non-gh or unscoped segments.
 func parseSegmentGHCall(fullCommand string, words []string, workDir string) (ghWriteCall, string, bool) {
-	word, args, cmdDir, _, wrapped := walkCommandWords(words, workDir)
+	word, args, cmdDir, _, _ := walkCommandWords(words, workDir)
 	if word == "cd" || word == "pushd" {
 		if dirs := changeDirectoryTarget(args, cmdDir); len(dirs) > 0 && dirs[0].dir != "" {
 			return ghWriteCall{}, dirs[0].dir, false
@@ -592,7 +589,7 @@ func parseSegmentGHCall(fullCommand string, words []string, workDir string) (ghW
 		return ghWriteCall{}, workDir, false
 	}
 	if commandName(word) != "gh" {
-		return ghWriteCall{uncertain: prTitleTargetChange(word, args, words)}, workDir, false
+		return ghWriteCall{}, workDir, false
 	}
 	subcmd, rest, ok := classifyGHCall(args)
 	if !ok {
@@ -603,14 +600,7 @@ func parseSegmentGHCall(fullCommand string, words []string, workDir string) (ghW
 	if readsStdin {
 		raw = fullCommand
 	}
-	prTitle := isPRTitleAction(subcmd, args, rest)
-	repoEnv, prefixUnknown := ghCommandRepository(words[:len(words)-len(args)-1])
-	return ghWriteCall{raw: raw, files: files, fileErr: fileErr, dir: cmdDir, prTitle: prTitle, args: args, repoEnv: repoEnv, wrapped: wrapped, prefixUnknown: prefixUnknown}, workDir, true
-}
-
-// isPRTitleAction checks the action immediately before the classified argument tail.
-func isPRTitleAction(subcmd string, args, rest []string) bool {
-	return subcmd == "pr" && prTitleActions[unquoteShellWord(args[len(args)-len(rest)-1])]
+	return ghWriteCall{raw: raw, files: files, fileErr: fileErr, dir: cmdDir}, workDir, true
 }
 
 // classifyGHCall identifies the gh subcommand and remaining arguments for a scoped write
@@ -634,7 +624,7 @@ func classifyGHCall(args []string) (string, []string, bool) {
 // skipping value-taking global options and flag tokens, refusing absent positional tokens.
 func nextGHPositional(args []string, start int) (string, int, bool) {
 	for i := start; i < len(args) && i < maxForgeTextWords; i++ {
-		tok := unquoteTarget(args[i])
+		tok := unquoteShellWord(args[i])
 		if tok == "-R" || tok == "--repo" || tok == "--hostname" {
 			i++
 			continue

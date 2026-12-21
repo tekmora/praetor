@@ -7,237 +7,182 @@ package agenthook
 import (
 	"fmt"
 	"regexp"
-	"slices"
 	"strings"
 
 	"github.com/cordanaLLM/praetor/internal/hiss"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
+// The mention filter only selects input for inspection. It never grants permission
+// or requires a visible title flag, which could be supplied by an expansion.
 var (
-	prTitleActions        = map[string]bool{"create": true, "new": true, "edit": true}
-	prTitleShells         = map[string]bool{"sh": true, "bash": true, "dash": true, "ash": true, "zsh": true, "ksh": true, "mksh": true}
-	prEnvironmentCommands = map[string]bool{"export": true, "declare": true, "typeset": true, "readonly": true, "local": true, "unset": true}
-	rawPRTitleWrite       = regexp.MustCompile(`\bgh\b[^;&|]*\bpr\b[^;&|]*\b(create|new|edit)\b[^;&|]*[\s'"](--title\b|-[defwh]*t)`)
-	prTargetVariable      = regexp.MustCompile(`^(GH_REPO|GH_HOST)(\+?=|$)`)
-	prRemoteSetting       = regexp.MustCompile(`(?i)^(remote\..+\.(url|gh-resolved)|url\..+\.insteadof)$`)
+	prTitleMention  = regexp.MustCompile(`(?s)(?:\bgh\b|\$[{@A-Za-z_0-9]).*?(?:\bpr\b.*?\b(create|new|edit)\b|\bapi\b.*?\bpulls\b)`)
+	prTitleSpelling = strings.NewReplacer("\\\r\n", "", "\\\n", "", "'", "", "\"", "", "\\", "")
+	prTitleRedirect = regexp.MustCompile(`^(?:&>>?|[0-9]*(?:<<<|<<-?|>>|<>|[<>]&|>\||[<>]))`)
 )
 
-// prTitleTargetChange records changes made before the next call, never later statements.
-func prTitleTargetChange(word string, args, words []string) string {
-	if slices.Contains(admissionPrelude, word) {
-		words = args
-		word, args, _, _, _ = walkCommandWords(words, "")
-	}
-	switch {
-	case word == "":
-		args = words // An assignment-only statement changes the shell environment.
-	case commandName(word) == "git":
-		if changesPRRemote(args) {
-			return "earlier Git statement may change the repository remote URL"
-		}
-		return ""
-	case !prEnvironmentCommands[word]:
-		return ""
-	}
-	for i := 0; i < len(args) && i < maxForgeTextWords; i++ {
-		if match := prTargetVariable.FindStringSubmatch(unquoteShellWord(args[i])); match != nil {
-			return "earlier statement may change " + match[1]
-		}
-	}
-	return ""
+// namesPRTitleWrite also recognises quoted fragments and escapes in unreadable input.
+func namesPRTitleWrite(command string) bool {
+	return prTitleMention.MatchString(command) || prTitleMention.MatchString(prTitleSpelling.Replace(command))
 }
 
-// changesPRRemote recognises remote selection and URL rewrites after Git global flags.
-func changesPRRemote(args []string) bool {
-	args, _ = gitSHAArguments(args, "")
-	if len(args) < 2 {
-		return false
+// plainPRTitleCall accepts one simple command and rejects every indirect launch.
+func plainPRTitleCall(command, dir string) (ghPRTitleCall, error) {
+	prefix, argv, err := literalGHCommand(command)
+	if err != nil || len(argv) == 0 {
+		return ghPRTitleCall{}, err
 	}
-	switch unquoteShellWord(args[0]) {
-	case "remote":
-		switch unquoteShellWord(args[1]) {
-		case "set-url", "add", "remove", "rm", "rename":
-			return true
-		}
-	case "config":
-		return changesPRRemoteConfig(args[1:])
-	}
-	return false
+	prefix.dir = dir
+	return directPRTitleCall(prefix, argv[1:])
 }
 
-// changesPRRemoteConfig distinguishes inspection from setting or removing a key.
-func changesPRRemoteConfig(args []string) bool {
-	remove := false
-	for i := 0; i < len(args) && i < maxForgeTextWords; i++ {
-		word := unquoteShellWord(args[i])
-		switch word {
-		case "get", "list", "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l":
-			return false
-		case "unset", "--unset", "--unset-all":
-			remove = true
-		}
-		if prRemoteSetting.MatchString(word) {
-			return remove || i+1 < len(args)
-		}
-	}
-	return false
-}
-
-// collectPRTitleCalls keeps the shared walker's directory and target information.
-// A second, source-aware view exposes executable commands inside compound statements
-// and substitutions while excluding comments, quoted examples and here-document data.
-func collectPRTitleCalls(command, dir string) ([]ghPRTitleCall, error) {
-	scan := prTitleScan{scripts: []string{command}}
-	text, err := scan.commandText(command)
+// literalGHCommand returns the literal gh argv or no call for inert data.
+// A pipeline or substitution fails before a data command can be exempted.
+func literalGHCommand(command string) (ghPRTitleCall, []string, error) {
+	words, err := literalCommandWords(command)
 	if err != nil {
-		return nil, err
+		return ghPRTitleCall{}, nil, err
 	}
-	calls, err := collectGHWriteCalls(text, dir)
-	if err != nil {
-		return nil, err
+	prefix, argv := ghCommandRepository(words)
+	if len(argv) == 0 {
+		return prefix, nil, nil
 	}
-	scan.calls = explicitPRTitleCalls(calls)
-	scan.seen = make(map[string]int, len(scan.calls))
-	for i := 0; i < len(scan.calls) && i < maxForgeTextSegments; i++ {
-		scan.seen[strings.Join(scan.calls[i].call.args, "\x00")]++
-	}
-	for i := 0; i < len(scan.scripts) && i < maxForgeTextSegments; i++ {
-		if err := scan.inspect(scan.scripts[i]); err != nil {
-			return nil, err
+	switch unquoteShellWord(argv[0]) {
+	case "echo", "printf", "cat":
+		return prefix, nil, nil
+	case "git":
+		if len(argv) > 1 && argv[1] == "commit" {
+			return prefix, nil, nil
 		}
+	case "gh":
+		argv[0] = "gh"
+		return prefix, argv, nil
 	}
-	return scan.calls, nil
+	return prefix, nil, fmt.Errorf("wrapper or indirect command")
 }
 
-// commandText masks document data and queues shell input and executable substitutions.
-func (scan *prTitleScan) commandText(command string) (string, error) {
-	if !strings.Contains(command, "<<") {
-		return command, nil
-	}
-	s := shellSpans{command: command, judged: []byte(command), wordStart: -1, executionStart: -1}
-	for s.position < len(command) {
-		start := s.position
-		if !s.step() || s.err != nil {
-			return "", s.err
+// directPRTitleCall shares gh's positional and option grammar with the forge guard.
+func directPRTitleCall(prefix ghPRTitleCall, args []string) (ghPRTitleCall, error) {
+	subcmd, next, _ := nextGHPositional(args, 0)
+	switch subcmd {
+	case "api", "alias":
+		return ghPRTitleCall{}, fmt.Errorf("gh %s cannot be checked as a direct title change", subcmd)
+	case "pr":
+		action, _, _ := nextGHPositional(args, next)
+		switch action {
+		case "create", "new", "edit":
+			return ghPRTitleOptions(prefix, args), nil
 		}
-		if command[start] == '\n' && s.position > start+1 && len(s.parts) > 0 {
-			owner, _, _ := strings.Cut(s.parts[len(s.parts)-1].text, "<<")
-			word, _, _, _, _ := walkCommandWords(strings.Fields(owner), "")
-			if prTitleShells[commandName(word)] {
-				scan.scripts = append(scan.scripts, command[start+1:s.position])
+	}
+	return ghPRTitleCall{}, nil
+}
+
+// literalCommandWords reads only literal argv, retaining raw spelling for flagValue.
+// Redirections may occur between any two words or directly against another word.
+func literalCommandWords(command string) ([]string, error) {
+	s := shellSpans{command: strings.ReplaceAll(command, "\r\n", "\n")}
+	var words []string
+	for steps := 0; steps <= maxForgeTextWords; steps++ {
+		s.position = skipTitleBlanks(s.command, s.position)
+		if s.position == len(s.command) || s.command[s.position] == '\n' || s.command[s.position] == '#' {
+			return words, finishPRTitleCommand(&s)
+		}
+		if op := prTitleRedirect.FindString(s.command[s.position:]); op != "" {
+			if err := skipPRTitleRedirect(&s, op); err != nil {
+				return nil, err
 			}
-		}
-	}
-	return string(s.judged), scan.documentExpansions(s.nested)
-}
-
-// documentExpansions reads executable spans only in expandable here-documents.
-func (s *prTitleScan) documentExpansions(inputs []shellInput) error {
-	for i := 0; i < len(inputs); i++ {
-		if !inputs[i].document || !ghWordPattern.MatchString(inputs[i].text) {
 			continue
 		}
-		_, nested, err := scanShellInput(inputs[i])
+		word, err := literalPRTitleWord(&s)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if len(s.scripts)+len(nested) > maxForgeTextSegments {
-			return fmt.Errorf("document substitutions exceed %d segments", maxForgeTextSegments)
-		}
-		for j := 0; j < len(nested) && j < maxForgeTextSegments; j++ {
-			s.scripts = append(s.scripts, nested[j].text)
+		words = append(words, word)
+	}
+	return nil, fmt.Errorf("command exceeds %d words", maxForgeTextWords)
+}
+
+// skipTitleBlanks skips unquoted blanks and line continuations between words.
+func skipTitleBlanks(command string, at int) int {
+	for at < len(command) {
+		switch {
+		case command[at] == ' ' || command[at] == '\t':
+			at++
+		case strings.HasPrefix(command[at:], "\\\n"):
+			at += 2
+		default:
+			return at
 		}
 	}
+	return at
+}
+
+// literalPRTitleWord stops at shell metacharacters outside quotes. Unsupported
+// operations cannot silently become part of a title, option or redirect operand.
+func literalPRTitleWord(s *shellSpans) (string, error) {
+	var quote hiss.QuoteStepper
+	start := s.position
+	for s.position < len(s.command) {
+		ch := s.command[s.position]
+		if !quote.Open() && strings.IndexByte(" \t\n;&|<>()", ch) >= 0 {
+			break
+		}
+		if quote.OpenQuote() != '\'' && strings.HasPrefix(s.command[s.position:], "\\\n") {
+			return "", fmt.Errorf("line continuation inside word")
+		}
+		s.position = quote.Step(s.command, s.position) + 1
+	}
+	if quote.Open() || quote.ExceededLimit() {
+		return "", fmt.Errorf("unreadable shell word")
+	}
+	if start == s.position {
+		return "", fmt.Errorf("shell structure or missing redirect operand")
+	}
+	word := s.command[start:s.position]
+	if unresolvedPRTitleArgument(word) {
+		return "", fmt.Errorf("unresolved shell syntax in argument")
+	}
+	return word, nil
+}
+
+// skipPRTitleRedirect consumes exactly one operand. Only << and <<- queue a body.
+func skipPRTitleRedirect(s *shellSpans, op string) error {
+	s.position = skipTitleBlanks(s.command, s.position+len(op))
+	operator := strings.TrimLeft(op, "0123456789")
+	if operator != "<<" && operator != "<<-" {
+		_, err := literalPRTitleWord(s)
+		return err
+	}
+	if len(s.documents) >= shellNestingLimit {
+		return fmt.Errorf("too many here-documents")
+	}
+	line, _, _ := strings.Cut(s.command[s.position:], "\n")
+	delimiter, quoted, width, err := util.ShellHereDocDelimiter(line)
+	if err != nil {
+		return err
+	}
+	s.documents = append(s.documents, shellDocument{delimiter: delimiter, tabs: operator == "<<-", expandable: !quoted})
+	s.position += width
 	return nil
 }
 
-// prTitleScan counts occurrences so a judged call cannot hide an identical nested call.
-type prTitleScan struct {
-	calls   []ghPRTitleCall
-	seen    map[string]int
-	scripts []string
-}
-
-// inspect queues literal shell programs without evaluating them or recursing.
-func (s *prTitleScan) inspect(script string) error {
-	commands, ok := hiss.ShellCodeCommands(script, admissionMaxLines, nil)
-	if !ok && rawPRTitleWrite.MatchString(script) {
-		return fmt.Errorf("cannot inspect shell syntax around a pull request title")
-	}
-	if len(commands) > maxForgeTextSegments {
-		return fmt.Errorf("shell command exceeds %d segments", maxForgeTextSegments)
-	}
-	for i := 0; i < len(commands) && i < maxForgeTextSegments; i++ {
-		words := commands[i].Words
-		if len(words) > maxForgeTextWords {
-			return fmt.Errorf("shell command exceeds %d words", maxForgeTextWords)
+// finishPRTitleCommand consumes document data with the shared bounded reader.
+// Substitutions in expandable documents can execute another program.
+func finishPRTitleCommand(s *shellSpans) error {
+	line, _, _ := strings.Cut(s.command[s.position:], "\n")
+	s.position = min(len(s.command), s.position+len(line)+1)
+	for i := 0; i < len(s.documents) && i < shellNestingLimit; i++ {
+		doc, start := s.documents[i], s.position
+		if !s.documentBody(doc) {
+			return s.err
 		}
-		s.inspectWords(words)
-		if len(s.calls) > maxForgeTextSegments || len(s.scripts) > maxForgeTextSegments {
-			return fmt.Errorf("nested shell commands exceed %d segments", maxForgeTextSegments)
+		body := s.command[start:s.position]
+		if doc.expandable && (strings.Contains(body, "$(") || strings.Contains(body, "`") || strings.Contains(body, "\\\n")) {
+			return fmt.Errorf("executable or continued here-document")
 		}
+	}
+	if strings.Trim(s.command[s.position:], " \t\n") != "" {
+		return fmt.Errorf("additional shell command")
 	}
 	return nil
-}
-
-// prTitleProgram strips Bash's named function opener before walking the command.
-func prTitleProgram(words []hiss.ShellCodeWord) (string, []string) {
-	if len(words) >= 3 && words[0].Code == "function" && words[2].Code == "{" {
-		words = words[3:]
-	}
-	raw := make([]string, len(words))
-	for i := 0; i < len(words) && i < maxForgeTextWords; i++ {
-		raw[i] = words[i].Text
-	}
-	word, args, _, _, _ := walkCommandWords(raw, "")
-	return commandName(unquoteShellWord(word)), args
-}
-
-// inspectWords uses the same gh action and flag grammar for direct and hidden calls.
-func (s *prTitleScan) inspectWords(words []hiss.ShellCodeWord) {
-	name, args := prTitleProgram(words)
-	if name != "gh" {
-		if script := prTitleShellScript(name, args); ghWordPattern.MatchString(script) {
-			s.scripts = append(s.scripts, script)
-		}
-		return
-	}
-	key := strings.Join(args, "\x00")
-	if s.seen[key] > 0 {
-		s.seen[key]--
-		return
-	}
-	subcmd, rest, ok := classifyGHCall(args)
-	if !ok || !isPRTitleAction(subcmd, args, rest) {
-		return
-	}
-	candidate := ghPRTitleOptions(args)
-	if candidate.explicit || candidate.unknown != "" {
-		candidate.call.uncertain = "shell syntax hides the gh invocation from the direct command reader"
-		s.calls = append(s.calls, candidate)
-	}
-}
-
-// prTitleShellScript returns only the executable argument, excluding shell positional data.
-func prTitleShellScript(name string, args []string) string {
-	switch {
-	case name == "eval":
-		return shellWordsText(args)
-	case prTitleShells[name]:
-		for i := 0; i+1 < len(args) && i < maxForgeTextWords; i++ {
-			flag := unquoteShellWord(args[i])
-			switch flag {
-			case "-o", "-O", "--init-file", "--rcfile":
-				i++
-				continue
-			}
-			if !strings.HasPrefix(flag, "-") || flag == "--" {
-				break
-			}
-			if !strings.HasPrefix(flag, "--") && strings.Contains(flag, "c") {
-				return unquoteShellWord(args[i+1])
-			}
-		}
-	}
-	return ""
 }

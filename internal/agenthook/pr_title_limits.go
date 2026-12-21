@@ -16,15 +16,16 @@ import (
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
-// ghPRTitleCall pairs an explicit title and target with the shared parser's call.
+// ghPRTitleCall retains the title and repository inputs of one literal command.
 type ghPRTitleCall struct {
-	call     ghWriteCall
-	title    string
-	repo     string
-	repoRaw  string
-	argument string
-	explicit bool
-	unknown  string
+	dir           string
+	repoEnv       *string
+	prefixUnknown bool
+	title         string
+	repo          string
+	repoRaw       string
+	explicit      bool
+	unknown       string
 }
 
 // evaluatePRTitleLimits checks explicit titles before checkout governance can skip a command.
@@ -37,7 +38,7 @@ type prTitleGitReader func(context.Context, string, ...string) (string, error)
 
 // evaluatePRTitleLimitsWith keeps the no-policy fast path ahead of repository inspection.
 func evaluatePRTitleLimitsWith(ctx context.Context, canonical Canonical, in Invocation, runGit prTitleGitReader) Verdict {
-	if !ghWordPattern.MatchString(canonical.Command) {
+	if !namesPRTitleWrite(canonical.Command) {
 		return Verdict{Outcome: Allow}
 	}
 	ctx, cancel := context.WithTimeout(ctx, forgeTextReadTimeout)
@@ -46,61 +47,27 @@ func evaluatePRTitleLimitsWith(ctx context.Context, canonical Canonical, in Invo
 	if settingsErr == nil && len(settings.PRTitleLimits) == 0 {
 		return Verdict{Outcome: Allow}
 	}
-	candidates, err := collectPRTitleCalls(canonical.Command, commandBase(canonical, in.WorkDir))
+	candidate, err := plainPRTitleCall(canonical.Command, commandBase(canonical, in.WorkDir))
 	if err != nil {
-		if !rawPRTitleWrite.MatchString(canonical.Command) {
-			return Verdict{Outcome: Allow}
-		}
-		return prTitleLimitDeny("shell reader: " + err.Error())
+		return prTitleLimitDeny("shell reader: " + err.Error() + ". Use a plain command such as gh pr create --repo OWNER/REPO --title 'Title' (or gh pr new / gh pr edit).")
 	}
-	if len(candidates) == 0 {
+	if !candidate.explicit && candidate.unknown == "" {
 		return Verdict{Outcome: Allow}
 	}
 	if settingsErr != nil {
 		return prTitleLimitDeny("operator forge settings unavailable: " + settingsErr.Error())
 	}
-	return judgePRTitles(ctx, candidates, settings.PRTitleLimits, in.Getenv, runGit)
-}
-
-// judgePRTitles keeps distinct uncertainty notices until a title is refused.
-func judgePRTitles(ctx context.Context, candidates []ghPRTitleCall, limits []config.PRTitleLimit, getenv func(string) string, runGit prTitleGitReader) Verdict {
-	var notices []string
-	for i := 0; i < len(candidates) && i < maxForgeTextSegments; i++ {
-		candidate := candidates[i]
-		verdict := judgePRTitle(ctx, candidate, limits, getenv, runGit)
-		if verdict.Outcome != Allow {
-			return verdict
-		}
-		notices = appendUniqueNotice(notices, verdict.Notice)
-	}
-	return Verdict{Outcome: Allow, Notice: strings.Join(notices, "; ")}
-}
-
-// explicitPRTitleCalls selects title-setting actions with explicit titles or unknown shorthand.
-func explicitPRTitleCalls(calls []ghWriteCall) []ghPRTitleCall {
-	var candidates []ghPRTitleCall
-	for i := 0; i < len(calls) && i < maxForgeTextSegments; i++ {
-		if !calls[i].prTitle {
-			continue
-		}
-		candidate := ghPRTitleOptions(calls[i].args)
-		if candidate.explicit || candidate.unknown != "" {
-			candidate.call = calls[i]
-			candidates = append(candidates, candidate)
-		}
-	}
-	return candidates
+	return judgePRTitle(ctx, candidate, settings.PRTitleLimits, in.Getenv, runGit)
 }
 
 // ghPRTitleOptions reads title and repository flags through the shared gh flag reader.
-func ghPRTitleOptions(args []string) ghPRTitleCall {
-	var candidate ghPRTitleCall
+func ghPRTitleOptions(candidate ghPRTitleCall, args []string) ghPRTitleCall {
 	for i := 0; i < len(args) && i < maxForgeTextWords; i++ {
 		if unquoteShellWord(args[i]) == "--" {
 			break
 		}
-		if value, raw, next, matched := ghPRDecodedFlag(args, i, "-t", "--title"); matched {
-			candidate.title, candidate.argument, candidate.explicit, i = value, raw, true, next
+		if value, _, next, matched := ghPRDecodedFlag(args, i, "-t", "--title"); matched {
+			candidate.title, candidate.explicit, i = value, true, next
 			continue
 		}
 		if value, raw, next, matched := ghPRDecodedFlag(args, i, "-R", "--repo"); matched {
@@ -152,7 +119,7 @@ func judgePRTitle(ctx context.Context, candidate ghPRTitleCall, limits []config.
 	if len(limits) == 0 {
 		return Verdict{Outcome: Allow}
 	}
-	target, err := resolvePRTitleCandidate(ctx, candidate, getenv, runGit)
+	target, err := resolvePRTitleRepository(ctx, candidate, getenv, runGit)
 	limit, capped := prTitleRepositoryLimit(target, limits, err != nil)
 	if !capped {
 		return Verdict{Outcome: Allow}
@@ -163,7 +130,7 @@ func judgePRTitle(ctx context.Context, candidate ghPRTitleCall, limits []config.
 	}
 	verdict := judgePRTitleMaximum(candidate, label, limit)
 	if err != nil {
-		notice := "target repository uncertain: " + err.Error() + "; name the repository with the repo flag"
+		notice := "target repository uncertain: " + err.Error() + "; name the repository with --repo OWNER/REPO or -R OWNER/REPO"
 		if verdict.Outcome == Deny {
 			verdict.Reason += "\n" + notice
 		} else {
@@ -171,17 +138,6 @@ func judgePRTitle(ctx context.Context, candidate ghPRTitleCall, limits []config.
 		}
 	}
 	return verdict
-}
-
-// resolvePRTitleCandidate validates raw flag syntax before using the shared decoded value.
-func resolvePRTitleCandidate(ctx context.Context, candidate ghPRTitleCall, getenv func(string) string, runGit prTitleGitReader) (string, error) {
-	if candidate.call.uncertain != "" {
-		return "", fmt.Errorf("%s", candidate.call.uncertain)
-	}
-	if candidate.repoRaw != "" && (candidate.repo == "" || unresolvedPRTitleArgument(candidate.repoRaw)) {
-		return "", fmt.Errorf("repository flag is empty or contains unresolved shell syntax")
-	}
-	return resolvePRTitleRepository(ctx, candidate.call, candidate.repo, getenv, runGit)
 }
 
 // prTitleRepositoryLimit selects exactly one known cap or the minimum across all caps.
@@ -196,13 +152,10 @@ func prTitleRepositoryLimit(target string, limits []config.PRTitleLimit, uncerta
 	return maximum, uncertain
 }
 
-// judgePRTitleMaximum preserves refusal details and refuses unresolved title syntax.
+// judgePRTitleMaximum counts code points in the decoded literal title.
 func judgePRTitleMaximum(candidate ghPRTitleCall, label string, maximum int) Verdict {
 	if candidate.unknown != "" {
 		return prTitleLimitDeny(fmt.Sprintf("%s: unknown shorthand %q in gh pr option cluster", label, candidate.unknown))
-	}
-	if unresolvedPRTitleArgument(candidate.argument) {
-		return prTitleLimitDeny(fmt.Sprintf("%s: title argument %q contains unresolved shell syntax", label, candidate.argument))
 	}
 	length := utf8.RuneCountInString(candidate.title)
 	if length > maximum {
@@ -212,22 +165,15 @@ func judgePRTitleMaximum(candidate ghPRTitleCall, label string, maximum int) Ver
 }
 
 // resolvePRTitleRepository accepts only literal direct targets or a single unchanged remote.
-// Wrappers always make the target uncertain, even when they contain an explicit target.
-func resolvePRTitleRepository(ctx context.Context, call ghWriteCall, repo string, getenv func(string) string, runGit prTitleGitReader) (string, error) {
-	if call.wrapped {
-		return "", fmt.Errorf("wrapper before gh command")
-	}
-	if repo != "" {
-		return literalPRTitleRepository(repo)
+func resolvePRTitleRepository(ctx context.Context, call ghPRTitleCall, getenv func(string) string, runGit prTitleGitReader) (string, error) {
+	if call.repoRaw != "" {
+		return literalPRTitleRepository(call.repo)
 	}
 	if call.repoEnv != nil {
-		if unresolvedPRTitleArgument(*call.repoEnv) {
-			return "", fmt.Errorf("repository argument contains unresolved shell syntax")
-		}
 		return literalPRTitleRepository(unquoteShellWord(*call.repoEnv))
 	}
 	if getenv != nil && getenv("GH_REPO") != "" {
-		return "", fmt.Errorf("inherited GH_REPO may be changed by a wrapper")
+		return "", fmt.Errorf("inherited GH_REPO prevents checkout selection")
 	}
 	if call.prefixUnknown {
 		return "", fmt.Errorf("command-prefix environment changes checkout selection")
@@ -352,20 +298,21 @@ func acceptPRTitleRemote(remote *prTitleRemote, name, field, value string) error
 	return nil
 }
 
-// ghCommandRepository retains plain assignment spelling and flags other environment prefixes.
-// Wrapper semantics belong to the shared command walker; this reader never interprets env options.
-func ghCommandRepository(words []string) (*string, bool) {
-	var repo *string
-	unknown := false
+// ghCommandRepository separates literal prefix assignments from the program and argv.
+func ghCommandRepository(words []string) (ghPRTitleCall, []string) {
+	var prefix ghPRTitleCall
 	for i := 0; i < len(words) && i < maxForgeTextWords; i++ {
 		name, value, assigned := forge.ShellAssignment(words[i])
-		if assigned && name == "GH_REPO" {
-			repo = &value
-		} else if assigned {
-			unknown = true
+		if !assigned {
+			return prefix, words[i:]
+		}
+		if name == "GH_REPO" {
+			prefix.repoEnv = &value
+		} else {
+			prefix.prefixUnknown = true
 		}
 	}
-	return repo, unknown
+	return prefix, nil
 }
 
 // unresolvedPRTitleArgument rejects expansions while preserving quoted and escaped literal data.
