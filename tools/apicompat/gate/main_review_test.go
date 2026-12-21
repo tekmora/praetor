@@ -18,6 +18,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/cordanaLLM/praetor/internal/testsupport"
 )
 
 // TestBuildModule_EffectiveBuildSelection verifies build tags, GOOS, and GOARCH filter excluded source files.
@@ -251,6 +253,85 @@ func TestCompareEach_ScanFailureExceptions(t *testing.T) {
 				t.Fatal("source failure passed without a live exception")
 			}
 		})
+	}
+}
+
+// isolateGateGit keeps in-process gate runs and their canary commits inside the fixture.
+func isolateGateGit(t *testing.T) {
+	t.Helper()
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(strings.ToUpper(key), "GIT_") {
+			t.Setenv(key, "") // Restore the inherited value at cleanup.
+			if err := os.Unsetenv(key); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+}
+
+// TestGate_BuildExceptionDeadline compares the same broken final module with two run budgets.
+func TestGate_BuildExceptionDeadline(t *testing.T) {
+	isolateGateGit(t)
+	t.Setenv(exceptionsEnv, `[{"path":"go.mod","reason":"needs SDK","expires":"2099-12-31"}]`)
+	root := t.TempDir()
+	testsupport.InitGitRepoWithOrigin(t, root, "")
+	writeTestModuleFiles(t, root, "module example.com/mod\n\ngo 1.21\n", "package mod\nvar _ = missingSDK\n", "package mod\n")
+	testsupport.RunFixtureGit(t, root, []string{"add", "--all"}, []string{"commit", "-m", "base"},
+		[]string{"commit", "--allow-empty", "-m", "head"})
+	checker := testsupport.BuildExecutable(t, t.TempDir(), "checker", "package main\nimport \"os\"\nfunc main() { os.Exit(1) }\n")
+	args := []string{"-repo=" + root, "-base=HEAD^", "-checker=" + checker}
+	for _, tc := range []struct {
+		name   string
+		budget time.Duration
+		status int
+		want   string
+	}{
+		// The first retry waits at least a millisecond on the fake clock.
+		{"run-deadline", time.Microsecond, exitNotRun, "gate deadline exceeded"},
+		{"module-failure", runTimeout, exitCompatible, "was not compared"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), tc.budget)
+				defer cancel()
+				var out, diagnostics strings.Builder
+				status := run(ctx, args, &out, &diagnostics)
+				log := diagnostics.String()
+				if status != tc.status || !strings.Contains(log, tc.want) || !strings.Contains(log, "go list -export failed") {
+					t.Fatalf("status %d, want %d with %q during preflight:\n%s\n%s", status, tc.status, tc.want, out.String(), log)
+				}
+				waived := tc.status == exitCompatible
+				if strings.Contains(log, "warning") != waived || strings.Contains(out.String(), "not compared") != waived {
+					t.Fatalf("want waiver = %v:\n%s\n%s", waived, out.String(), log)
+				}
+			})
+		})
+	}
+}
+
+// TestCompareEach_AttemptDeadline keeps a local timeout eligible while the gate is active.
+func TestCompareEach_AttemptDeadline(t *testing.T) {
+	t.Parallel()
+	repo := repository{
+		root:       retryFixtureRoot(t, "mod"),
+		today:      time.Now().UTC(),
+		exceptions: []exception{{Path: "mod/go.mod", Reason: "needs SDK", Expires: "2099-12-31"}},
+		runner: func(_ context.Context, _ string, _, _ io.Writer, _ string, args ...string) error {
+			if args[0] == "list" {
+				return context.DeadlineExceeded
+			}
+			return nil
+		},
+		wait: func(context.Context, time.Duration) error { return nil },
+	}
+	plan := modulePlan{compared: []module{{dir: "mod", path: "example.com/mod"}}}
+	var diagnostics strings.Builder
+	results, err := compareEach(t.Context(), repo, plan, "unused", checkerSites{}, nil, &printer{w: io.Discard}, &printer{w: &diagnostics})
+	if err != nil || len(results) != 1 || results[0].notCompared == "" || !strings.Contains(diagnostics.String(), context.DeadlineExceeded.Error()) {
+		t.Fatalf("local timeout with live exception: results = %+v, err = %v, diagnostics = %s", results, err, diagnostics.String())
 	}
 }
 

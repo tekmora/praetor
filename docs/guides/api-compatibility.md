@@ -192,9 +192,11 @@ exceptions:
 
 The entry follows the rules of the exceptions list (one line of reason, an expiry within the category interval (A: stated, at most 90 days; B: 3 days, C: 10 days, D: 120 days; uncategorized: 90 days), no repeats; `config.ValidateExceptions`) and takes a `path` to one `go.mod`, never a glob,
 and no `${{` in the reason, because the workflow carries the entries to the gate in the
-environment variable `APICOMPAT_EXCEPTIONS`; the gate reads no manifest. While the entry holds,
-through the end of its `expires` day in UTC, a build failure of that module is not a failure: the
-gate prints `not compared`, with the reason and the expiry, in its report and as a warning
+environment variable `APICOMPAT_EXCEPTIONS`; the gate reads no manifest. A live exception excuses
+only that module's build failure, through the end of its `expires` day in UTC. If the gate's
+run deadline expires, the gate always fails with status 2, even during the last module's build
+(`TestGate_BuildExceptionDeadline` in `tools/apicompat/gate/main_review_test.go`).
+For an excused failure the gate prints `not compared`, with the reason and expiry, in its report and as a warning
 annotation, compares the other modules and exits as if the module were absent from the comparison.
 A module that builds is compared whatever the list says. Once the entry expired, or without one,
 the build failure fails the gate with status 2 as before, naming the expired entry

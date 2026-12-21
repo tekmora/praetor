@@ -140,6 +140,8 @@ jobs:
 // internal/managedasset/testdata/shipped/api-compatibility.sha256 records every text ever
 // shipped, and TestShippedTextLedger fails until each outgoing text is listed here.
 var priorDigests = map[string]string{
+	// The 25-minute gate before the run deadline took precedence over module exceptions.
+	"2b5315551609e6e9c8ab5766f3ea569d82d4c1f7c60f78d96a76d8e1d91f5dc0": Directory + "/" + GateFile,
 	// The gate with a 55-minute deadline for the former 60-minute job.
 	"6a3656c422cf9f6500a0671fe15c27253219e4fcc9d4a8d3678dbf476b1037ae": Directory + "/" + GateFile,
 	"b1b8cda8e5e0f06c5f8d58e4df59fa7c567b599382da19854228466696b157a6": WorkflowFile, // before review events shared the PR concurrency group
