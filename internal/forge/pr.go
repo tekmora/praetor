@@ -112,7 +112,7 @@ func ValidatePRChecklistWithPolicyContext(ctx context.Context, prBody string, po
 	res := &PRChecklistResult{}
 	scanChecklistLines(lines, res)
 	res.Errors = append(res.Errors, BodyHardWrapFindings(prBody)...)
-	attrErrors, _ := attributionErrors(prBody, pullRequestBody)
+	attrErrors, _ := attributionErrors(ctx, prBody, pullRequestBody)
 	res.Errors = append(res.Errors, attrErrors...)
 	res.Errors = append(res.Errors, ForeignReferenceFindings(prBody, "pull request body", policy.ClosingReferences.OwnOrganizations)...)
 	closingErrors, closingWarnings := closingReferenceFindings(ctx, strings.Join(lines, "\n"), "pull request body", policy.ClosingReferences)
@@ -431,14 +431,8 @@ func AnalyzeCommitWithPolicy(ctx context.Context, message string, closingPolicy 
 
 	header, _, _ := strings.Cut(trimmed, "\n")
 	header = strings.TrimSuffix(header, "\r")
-	attrErrors, attrLines := attributionErrors(message, commitMessage)
-	var redactSubject bool
-	if len(attrErrors) > 0 && len(attrLines) == 0 {
-		// The message exceeded the scan bound. Check the header alone before quoting it.
-		redactSubject = len(attributionRefusedLines(header)) > 0
-	} else {
-		redactSubject = slices.Contains(attrLines, firstNonEmptyLineNumber(message))
-	}
+	attrErrors, attrLines := attributionErrors(ctx, message, commitMessage)
+	redactSubject := slices.Contains(attrLines, firstNonEmptyLineNumber(message))
 
 	res := &CommitAnalysis{Valid: true}
 	if reason := commitSubjectErrorFor(header, redactSubject); reason != "" {

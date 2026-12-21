@@ -1,6 +1,7 @@
 package forge
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strconv"
@@ -236,178 +237,23 @@ func TestAnalyzeCommit_Positive_AttributionAllowed(t *testing.T) {
 	}
 }
 
-// TestAnalyzeCommit_Negative_AttributionRefused verifies that tool attribution
-// in trailers and footers is refused naming line, rule, and fix without echoing text.
+// Keep the physical locations of subject, footer and folded trailer refusals explicit.
 var attributionRefusedCases = []struct {
-	name          string
-	message       string
+	name, message string
 	wantLine      int
 	offendingLine string
 }{
-	{
-		name:          "footer in conventional subject",
-		message:       "fix: Generated with Codex.",
-		wantLine:      1,
-		offendingLine: "Generated with Codex",
-	},
-	{
-		name:          "footer after scope with colon",
-		message:       "fix(parser: errors): Generated with Codex.",
-		wantLine:      1,
-		offendingLine: "Generated with Codex",
-	},
-	{
-		name: "banned coauthor no colon",
-		message: "feat(planning): implement commit check\n\n" +
-			"Co-authored-by Claude <noreply@anthropic.com>",
-		wantLine:      3,
-		offendingLine: "Co-authored-by Claude",
-	},
-	{
-		name: "banned coauthor copilot",
-		message: "feat(planning): implement commit check\n\n" +
-			"Co-authored-by: GitHub Copilot",
-		wantLine:      3,
-		offendingLine: "GitHub Copilot",
-	},
-	{
-		name: "banned coauthor lowercase",
-		message: "feat(planning): implement commit check\n\n" +
-			"co-authored-by: claude",
-		wantLine:      3,
-		offendingLine: "co-authored-by: claude",
-	},
-	{
-		name: "generated with footer",
-		message: "feat(planning): implement commit check\n\n" +
-			"Generated with Claude Code",
-		wantLine:      3,
-		offendingLine: "Generated with Claude Code",
-	},
-	{
-		name: "robot emoji footer",
-		message: "feat(planning): implement commit check\n\n" +
-			"🤖 Generated with [Claude Code](https://example.org)",
-		wantLine:      3,
-		offendingLine: "🤖",
-	},
-	{
-		name: "banned coauthor bot bracket",
-		message: "feat(planning): implement commit check\n\n" +
-			"Co-authored-by: Bot-[bot] <bot@example.com>",
-		wantLine:      3,
-		offendingLine: "Bot-[bot]",
-	},
-	{
-		name: "banned coauthor dependabot",
-		message: "feat(planning): implement commit check\n\n" +
-			"Co-authored-by: dependabot[bot] <dependabot[bot]@users.noreply.github.com>",
-		wantLine:      3,
-		offendingLine: "dependabot",
-	},
-	{
-		name: "banned token anthropic",
-		message: "feat(test): check\n\n" +
-			"Co-authored-by: Anthropic <dev@anthropic.com>",
-		wantLine:      3,
-		offendingLine: "Anthropic",
-	},
-	{
-		name: "banned token openai",
-		message: "feat(test): check\n\n" +
-			"Co-authored-by: OpenAI <dev@openai.com>",
-		wantLine:      3,
-		offendingLine: "OpenAI",
-	},
-	{
-		name: "banned token chatgpt",
-		message: "feat(test): check\n\n" +
-			"Co-authored-by: ChatGPT <dev@openai.com>",
-		wantLine:      3,
-		offendingLine: "ChatGPT",
-	},
-	{
-		name: "banned token gpt",
-		message: "feat(test): check\n\n" +
-			"Co-authored-by: GPT-4 <dev@openai.com>",
-		wantLine:      3,
-		offendingLine: "GPT-4",
-	},
-	{
-		name: "banned token codex",
-		message: "feat(test): check\n\n" +
-			"Co-authored-by: Codex <dev@openai.com>",
-		wantLine:      3,
-		offendingLine: "Codex",
-	},
-	{
-		name: "banned token gemini",
-		message: "feat(test): check\n\n" +
-			"Co-authored-by: Gemini <dev@google.com>",
-		wantLine:      3,
-		offendingLine: "Gemini",
-	},
-	{
-		name: "banned token cursor",
-		message: "feat(test): check\n\n" +
-			"Co-authored-by: Cursor <dev@cursor.sh>",
-		wantLine:      3,
-		offendingLine: "Cursor",
-	},
-	{
-		name: "banned token opencode",
-		message: "feat(test): check\n\n" +
-			"Co-authored-by: OpenCode <dev@example.org>",
-		wantLine:      3,
-		offendingLine: "OpenCode",
-	},
-	{
-		name: "banned token antigravity",
-		message: "feat(test): check\n\n" +
-			"Co-authored-by: Antigravity <dev@example.org>",
-		wantLine:      3,
-		offendingLine: "Antigravity",
-	},
-	{
-		name: "folded coauthor continuation names claude",
-		message: "feat(planning): implement commit check\n\n" +
-			"Co-authored-by: Human\n" +
-			" Claude <human@example.com>\n" +
-			"Signed-off-by: Human <human@example.com>",
-		wantLine:      3,
-		offendingLine: "Claude",
-	},
-	{
-		name: "folded coauthor tab continuation names anthropic noreply",
-		message: "feat(planning): implement commit check\n\n" +
-			"Co-authored-by: Helper\n" +
-			"\t<noreply@anthropic.com>",
-		wantLine:      3,
-		offendingLine: "anthropic",
-	},
-	{
-		name: "folded coauthor multi-line continuation",
-		message: "feat(planning): implement commit check\n\n" +
-			"Co-authored-by: Jane Doe\n" +
-			" <jane@example.org>\n" +
-			" (pair session with Codex)",
-		wantLine:      3,
-		offendingLine: "Codex",
-	},
-	{
-		name: "comment-prefixed generated-with footer in stored commit",
-		message: "feat(planning): implement commit check\n\n" +
-			"# Generated with Codex",
-		wantLine:      3,
-		offendingLine: "Codex",
-	},
-	{
-		name: "markdown heading co-authored footer in stored commit",
-		message: "feat(planning): implement commit check\n\n" +
-			"### Co-authored by Claude Code",
-		wantLine:      3,
-		offendingLine: "Claude",
-	},
+	{"conventional subject", "fix: Generated with Codex.", 1, "Codex"},
+	{"colon in scope", "fix(parser: errors): Generated with Codex.", 1, "Codex"},
+	{"untyped subject", "Generated with Codex", 1, "Codex"},
+	{"linked footer", "fix: check\n\n🤖 Generated with [Claude Code](https://example.org)", 3, "Claude"},
+	{"folded sender", "fix: check\n\nCo-authored-by: Helper\n\t<noreply@anthropic.com>", 3, "anthropic"},
+	{"multiline", "fix: check\n\nCo-authored-by: GitHub\n Copilot\n <dev@example.com>", 3, "Copilot"},
+	{"same key twice", "fix: check\n\nAssisted-by: Jane\nAssisted-by: Gemini", 4, "Gemini"},
+	{"same key last human", "fix: check\n\nAssisted-by: Gemini\nAssisted-by: Jane", 3, "Gemini"},
+	{"earlier example", "fix: check\n\nAssisted-by: Gemini\n\nAssisted-by: Gemini", 5, "Gemini"},
+	{"divider", "fix: check\n\n---\n\nGenerated-by: Aider", 5, "Aider"},
+	{"CRLF", "fix: check\r\n\r\nGenerated-by:\tCodex\r\n", 3, "Codex"},
 }
 
 // TestAnalyzeCommit_Negative_AttributionRefused checks every refused attribution form.
@@ -426,10 +272,10 @@ func TestCommitAndPRAttribution(t *testing.T) {
 		body   string
 		refuse bool
 	}{
-		{"agy lane", "Lane: agy gemini-4-carbon-high lane-2178-cr-20261220, judged.", true},
-		{"codex lane", "Lane: codex gpt-6.3-astra lane-2181-fix-20261220, judged.", true},
-		{"wrapped lane", "Lane: gemini-4-carbon-high fix-engine-caveman-tracked-g1, judged in\n review.", true},
-		{"folded model", "Lane: review\n gpt-6.3-astra", true},
+		{"agy lane", "Lane: agy gemini-4-carbon-high lane-2178-cr-20261220, judged.", false},
+		{"codex lane", "Lane: codex gpt-6.3-astra lane-2181-fix-20261220, judged.", false},
+		{"wrapped lane", "Lane: gemini-4-carbon-high fix-engine-caveman-tracked-g1, judged in\n review.", false},
+		{"folded model", "Lane: review\n gpt-6.3-astra", false},
 		{"assisted", "Assisted-by: agy", true},
 		{"generated", "Generated-by: GitHub Copilot", true},
 		{"co-developed", "Co-developed-by: claude-sonnet-4", true},
@@ -502,15 +348,15 @@ func TestCommitAndPRLaneAttribution(t *testing.T) {
 		name, body string
 		refuse     bool
 	}{
-		{"plain lane slug", "lane-ops (Codex)", true},
-		{"single letter ID", "Lane X (Codex).", true},
-		{"client with display name", "lane-ops (Claude Code)", true},
-		{"numeric ID", "Lane 42 (Codex)", true},
-		{"lane round", "Lane round engine-admit-r1 (codex).", true},
-		{"lane ID", "Lane engine-f5-r8 (codex) wrote it.", true},
-		{"draft by ID", "Draft by lane ops-card-r1 (gemini-3.8-flash-high);", true},
-		{"hyphenated lane", "Draft by lane-ops-r1 (Codex).", true},
-		{"round colon", "Lane round: x (codex).", true},
+		{"plain lane slug", "lane-ops (Codex)", false},
+		{"single letter ID", "Lane X (Codex).", false},
+		{"client with display name", "lane-ops (Claude Code)", false},
+		{"numeric ID", "Lane 42 (Codex)", false},
+		{"lane round", "Lane round engine-admit-r1 (codex).", false},
+		{"lane ID", "Lane engine-f5-r8 (codex) wrote it.", false},
+		{"draft by ID", "Draft by lane ops-card-r1 (gemini-3.8-flash-high);", false},
+		{"hyphenated lane", "Draft by lane-ops-r1 (Codex).", false},
+		{"round colon", "Lane round: x (codex).", false},
 		{"lane routing", "Lane routing (Codex) now reads the ledger.", false},
 		{"lane selection", "Lane selection (claude) is documented in docs.", false},
 		{"no lane ID", "Add a lane (codex) selector to the router.", false},
@@ -521,11 +367,11 @@ func TestCommitAndPRLaneAttribution(t *testing.T) {
 		{"formatted ID", "**Lane**: lane-codex-fix, judged.", false},
 		{"client in label", "Lane: lane-codex-stale-marker-fix-20261220", false},
 		{"judged label", "Lane: lane-codex-stale-marker-fix-20261220, judged.", false},
-		{"outside label", "Lane: lane-codex-fix Codex, judged.", true},
-		{"after suffix", "Lane: lane-codex-fix, judged by Gemini.", true},
-		{"other key", "Assisted-by: lane-codex-fix", true},
+		{"outside label", "Lane: lane-codex-fix Codex, judged.", false},
+		{"after suffix", "Lane: lane-codex-fix, judged by Gemini.", false},
+		{"other key", "Assisted-by: lane-codex-fix", false},
 		{"coauthored", "Coauthored-by: Codex", true},
-		{"coauthored bot", "Coauthored-by : helper[bot]", true},
+		{"coauthored bot", "Coauthored-by : helper[bot]", false},
 		{"spaced colon", "Assisted-by : Gemini", true},
 		{"human", "Coauthored-by : Jane Doe", false},
 		{"wrapped input", "We handle errors\nproduced by OpenAI.", false},
@@ -548,19 +394,19 @@ func TestCommitAndPRAttributionMarkup(t *testing.T) {
 		{"linked footer", "[Generated with Claude Code](https://example.org)", true},
 		{"bold", "Generated with **Claude Code**", true},
 		{"bold prefix", "**Generated with** [Claude Code](https://example.org)", true},
-		{"emoji variant", "🤖️ Generated with 🤖️ _Claude Code_", true},
+		{"emoji variant", "🤖️ Generated with _Claude Code_", true},
 		{"italic", "Generated with _Codex_", true},
 		{"subscript", "<sub>Generated with <sub>Gemini</sub></sub>", true},
-		{"robot", "Generated with 🤖 **Codex** 🤖", true},
+		{"robot", "🤖 Generated with **Codex**", true},
 		{"full italic", "_Generated with Codex_", true},
 		{"name only in prose", "The patch was generated with Codex.", false},
 		{"nonbreaking", "Generated\u00a0with\u00a0Claude Code", true},
-		{"coauthor label", "Co-authored: **Codex**", true},
-		{"decorated coauthor key", "**Co-authored-by**: Codex", true},
+		{"coauthor label", "Co-authored: **Codex**", false},
+		{"decorated coauthor key", "**Co-authored-by**: Codex", false},
 		{"coauthor link", "Co-authored by [Codex](https://example.org)", true},
-		{"coauthor italic", "Co-authored-by: _Codex_", true},
+		{"coauthor italic", "Co-authored-by: _Codex_", false},
 		{"coauthor with", "Co-authored with **GitHub Copilot**", true},
-		{"coauthor sub", "<sub>Co-authored-by: 🤖 Gemini</sub>", true},
+		{"coauthor sub", "<sub>Co-authored-by: 🤖 Gemini</sub>", false},
 		{"human", "Co-authored by [Jane Doe](https://example.org)", false},
 		{"link destination", "Generated with [a script](https://codex.example)", false},
 		{"code client", "Generated with `Codex`", false},
@@ -568,11 +414,11 @@ func TestCommitAndPRAttributionMarkup(t *testing.T) {
 		{"code prefix", "`files` Generated with Codex", false},
 		{"paragraph break", "Generated with\n \t\nCodex", false},
 		{"fence break", "Generated with\n~~~\nexample\n~~~\nCodex.", false},
-		{"tilde trailer", "~~~text\nLane: Codex\n~~~", false},
-		{"backtick trailer", "```text\nLane: Codex\n```", false},
+		{"tilde trailer", "~~~text\nAssisted-by: Codex\n~~~", false},
+		{"backtick trailer", "```text\nGenerated-by: Codex\n```", false},
 		{"inline trailer", "Example: `\nLane: Codex\n`", false},
 		{"masked continuation", "Lane: review\n `Codex`", false},
-		{"visible trailer", "Lane: Codex\n~~~\nexample\n~~~", true},
+		{"trailer before fence", "Assisted-by: Codex\n~~~\nexample\n~~~", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checkCommitAndPRAttribution(t, "fix: parse credits", checklist, tc.body, tc.refuse)
@@ -610,21 +456,14 @@ func TestValidatePRAttribution_Boundary(t *testing.T) {
 		wantLine int
 		refused  string
 	}{
-		{"single paragraph", "Lane: Codex", 1, "Codex"},
-		{"unspaced lane value", "Lane:review-1 (Gemini)\n\nMore.", 1, "Gemini"},
-		{"parenthesised client", "Lane: lane-review-r1 (Codex)\n\nMore.", 1, "Codex"},
-		{"indented lane", "Order: X\n Lane: Codex", 2, "Codex"},
-		{"middle footer", "Generated with agy.\n\nMore text.", 1, "agy"},
-		{"later list item", "- Details\n- Generated with Codex.", 2, "Codex"},
-		{"later heading", "Summary\n## Generated with Codex", 2, "Codex"},
-		{"later quote", "Summary\n> Generated with Codex.", 2, "Codex"},
-		{"later checkbox", "Next\n- [x] Generated with Codex.", 2, "Codex"},
-		{"later label", "Summary\n**Credit:** Generated with Codex.", 2, "Codex"},
-		{"trailer after example", "~~~\nLane: sample\n~~~\nLane: review\n Codex", 4, "Codex"},
+		{"single paragraph", "Co-authored-by: Codex", 1, "Codex"},
+		{"folded", "Assisted-by: GitHub\n Copilot", 1, "Copilot"},
+		{"after rule", "---\n\nProduced-by: Gemini", 3, "Gemini"},
+		{"after blank", "\n\nGenerated with Codex", 3, "Codex"},
 		{"after fence", "```\nExample\n```\nGenerated with Codex.", 4, "Codex"},
-		{"after span", "`Example\nends here`\nGenerated with Codex.", 3, "Codex"},
-		{"separate paragraphs", "`Example\n\nGenerated with Codex.\n`", 3, "Codex"},
-		{"whitespace break", "`Example\n \t\nGenerated with Codex.\n`", 3, "Codex"},
+		{"after span", "`Example\nends here`\n\nGenerated with Codex.", 4, "Codex"},
+		{"separate paragraphs", "`Example\n\nGenerated with Codex.\n\n`", 3, "Codex"},
+		{"whitespace break", "`Example\n \t\nGenerated with Codex.\n\n`", 3, "Codex"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assertAttributionRefused(t, "fix: validate attribution\n\n"+tc.body, tc.wantLine+2, tc.refused)
@@ -638,22 +477,20 @@ func TestValidatePRAttribution_Boundary(t *testing.T) {
 			}
 		})
 	}
-	assertAttributionRefused(t, "\n\nfix: leading blank lines\n\nLane: Codex", 5, "Codex")
-	assertAttributionRefused(t, "Generated with Codex-Untyped.", 1, "Codex-Untyped")
+	assertAttributionRefused(t, "\n\nfix: leading blank lines\n\nGenerated-by: Codex", 5, "Codex")
+	assertAttributionRefused(t, "Generated with Codex.", 1, "Codex")
 }
 
-// TestAnalyzeCommit_Boundary_CommentedFooterCleanedInHookRefusedInStoredCommit verifies git comment cleanup vs stored commits.
-func TestAnalyzeCommit_Boundary_CommentedFooterCleanedInHookRefusedInStoredCommit(t *testing.T) {
-	rawHookMessage := "feat(planning): implement commit check\n\n# Generated with Codex\n"
-	cleaned, err := CleanCommitMessage(rawHookMessage)
-	if err != nil {
-		t.Fatalf("CleanCommitMessage: %v", err)
+// TestAttributionGitFailure keeps a cancelled parser from silently allowing credits or echoing input.
+func TestAttributionGitFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, where := range []string{commitMessage, pullRequestBody} {
+		errs, lines := attributionErrors(ctx, "fix: check\n\nAssisted-by: PrivateMarker", where)
+		if len(errs) != 1 || len(lines) != 0 || !strings.Contains(errs[0], "git interpret-trailers") || strings.Contains(errs[0], "PrivateMarker") {
+			t.Fatalf("unexpected parser failure: %v, %v", errs, lines)
+		}
 	}
-	hookAnalysis, err := AnalyzeCommit(cleaned)
-	if err != nil || !hookAnalysis.Valid {
-		t.Fatalf("cleaned hook message should pass, got %+v, %v", hookAnalysis, err)
-	}
-	assertAttributionRefused(t, rawHookMessage, 3, "Codex")
 }
 
 // TestAnalyzeCommit_Boundary_AttributionDeduplicationOrderAndScale verifies same-line deduplication,
@@ -661,10 +498,10 @@ func TestAnalyzeCommit_Boundary_CommentedFooterCleanedInHookRefusedInStoredCommi
 func TestAnalyzeCommit_Boundary_AttributionDeduplicationOrderAndScale(t *testing.T) {
 	dupMsg := "feat(planning): check deduplication\n\n" +
 		"Generated with Gemini\n" +
-		"Attribution: Generated with Codex and Gemini.\n\n" +
+		"![Generated with Codex](a) ![Generated with Gemini](b)\n\n" +
 		"Co-authored-by: Human\n" +
 		" Claude <noreply@anthropic.com>\n" +
-		"Lane: Written by Codex\n" +
+		"Generated-by: Codex\n" +
 		"Co-authored-by: GitHub Copilot"
 	analysis, err := AnalyzeCommit(dupMsg)
 	if err != nil {
@@ -687,8 +524,12 @@ func TestAnalyzeCommit_Boundary_AttributionDeduplicationOrderAndScale(t *testing
 	}
 
 	const distinctLines = 60000
-	message := "feat: scale\n\n" + strings.Repeat("Lane: Codex\n", distinctLines)
-	if got := len(attributionRefusedLines(message)); got != distinctLines {
+	message := "feat: scale\n\n" + strings.Repeat("Assisted-by: Codex\n", distinctLines)
+	lines, err := attributionRefusedLines(t.Context(), message, commitMessage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(lines); got != distinctLines {
 		t.Fatalf("got %d distinct locations, want %d", got, distinctLines)
 	}
 }
@@ -718,11 +559,11 @@ func assertAttributionRefused(t *testing.T, message string, wantLine int, forbid
 func TestCommitAttributionErrors_Boundary_LineBound(t *testing.T) {
 	filler := strings.Repeat("body line\n", maxCommitMessageLines-2)
 	atBound := "feat(forge): bound\n" + filler + "plain last line"
-	if errs, _ := attributionErrors(atBound, commitMessage); len(errs) != 0 {
+	if errs, _ := attributionErrors(t.Context(), atBound, commitMessage); len(errs) != 0 {
 		t.Fatalf("message of exactly %d lines: got %v, want no errors", maxCommitMessageLines, errs)
 	}
 	over := "feat(forge): bound\n" + filler + "plain line\nGenerated with Gemini"
-	errs, _ := attributionErrors(over, commitMessage)
+	errs, _ := attributionErrors(t.Context(), over, commitMessage)
 	if len(errs) != 1 || !strings.Contains(errs[0], "more than") {
 		t.Fatalf("message of %d lines with a footer past the bound: got %v, want the over-bound refusal",
 			maxCommitMessageLines+1, errs)
@@ -774,18 +615,18 @@ func TestCommitBodyWidthErrors_Boundary_LineBound(t *testing.T) {
 	}
 }
 
-// TestCommitAndPRAttributionPrefixes pairs each credit with a description of its subject matter.
+// TestCommitAndPRAttributionPrefixes leaves non-emitter prefixes to review.
 func TestCommitAndPRAttributionPrefixes(t *testing.T) {
 	checklist := prChecklistBoxes + fencedReceipt(t, "~~~receipt", "~~~")
 	for _, prefix := range []string{"- ", "* ", "+ ", "1) ", "> ", "## ", "- [ ] ", "- [x] ", "Note: ", "> - [x] "} {
 		t.Run(prefix, func(t *testing.T) {
-			checkCommitAndPRAttribution(t, "fix: parse credits", checklist, prefix+"Generated with Codex.", true)
+			checkCommitAndPRAttribution(t, "fix: parse credits", checklist, prefix+"Generated with Codex.", false)
 			checkCommitAndPRAttribution(t, "fix: parse credits", checklist, prefix+"Parse files written by Codex.", false)
 		})
 	}
 }
 
-// TestValidatePRAttribution_MiddleTrailers checks keys anywhere outside code on both paths.
+// TestValidatePRAttribution_MiddleTrailers leaves nonterminal paragraphs alone on both paths.
 func TestValidatePRAttribution_MiddleTrailers(t *testing.T) {
 	checklist := prChecklistBoxes + fencedReceipt(t, "~~~receipt", "~~~")
 	for _, key := range []string{
@@ -794,7 +635,7 @@ func TestValidatePRAttribution_MiddleTrailers(t *testing.T) {
 		"Agent", "Tool", "Model", "Author", "AI", "Reviewer",
 	} {
 		t.Run(key, func(t *testing.T) {
-			checkCommitAndPRAttribution(t, "docs: explain examples", checklist, key+": Gemini\n\nMore.", true)
+			checkCommitAndPRAttribution(t, "docs: explain examples", checklist, key+": Gemini\n\nMore.", false)
 			checkCommitAndPRAttribution(t, "docs: explain examples", checklist, "`"+key+": Gemini`\n\nMore.", false)
 		})
 	}
@@ -803,35 +644,44 @@ func TestValidatePRAttribution_MiddleTrailers(t *testing.T) {
 // TestCommitAndPRAttributionDisplayNames keeps display names specific to trailer values.
 func TestCommitAndPRAttributionDisplayNames(t *testing.T) {
 	checklist := prChecklistBoxes + fencedReceipt(t, "~~~receipt", "~~~")
-	for _, model := range []string{"Opus", "Sonnet", "Haiku", "Fable", "Grok", "Llama", "Qwen", "Kiro", "DeepSeek", "Carbon", "Junie", "Goose", "Devin", "Kimi", "AI"} {
+	for _, model := range []string{
+		"Opus", "Sonnet", "Haiku", "Fable", "Grok", "Llama", "Qwen", "Kiro", "DeepSeek", "Carbon", "Junie", "Goose", "Devin", "Kimi", "AI",
+		"Claude", "Claude Code", "Anthropic", "OpenAI", "ChatGPT", "GPT-4", "Codex", "Gemini", "Cursor", "OpenCode", "Antigravity",
+		"Aider", "Jules", "GitHub Copilot", "Qwen3.5",
+	} {
 		t.Run(model, func(t *testing.T) {
-			for _, name := range []string{model, model + "-4.2-high", model + "3.5"} {
-				checkCommitAndPRAttribution(t, "fix: parse names", checklist, "Assisted-by: "+name, true)
-				checkCommitAndPRAttribution(t, "fix: parse names", checklist, "Written by "+name+".", false)
-			}
-			checkCommitAndPRAttribution(t, "fix: parse names", checklist, "Lane: "+model+"wood", false)
+			checkCommitAndPRAttribution(t, "fix: parse names", checklist, "Assisted-by: "+model, true)
+			checkCommitAndPRAttribution(t, "fix: parse names", checklist, "Assisted-by: "+model+" Wood", false)
+			checkCommitAndPRAttribution(t, "fix: parse names", checklist, "Written by "+model+".", false)
 		})
 	}
 }
 
-// TestCommitAndPRAttributionClaims checks structured credits against engineering prose.
+// TestCommitAndPRAttributionClaims checks fixed emitters against similar engineering prose.
 func TestCommitAndPRAttributionClaims(t *testing.T) {
 	checklist := prChecklistBoxes + fencedReceipt(t, "~~~receipt", "~~~")
 	for _, tc := range []struct{ name, credit, description string }{
-		{"Gemini ID", "Generated with gemini-4-carbon-high.", "Route on the gemini-4-carbon-high lane."},
-		{"GPT ID", "Generated with gpt-6.3-astra.", "Schedule work on a gpt-6.3-astra lane."},
-		{"two words", "Generated with GitHub Copilot.", "Parse files written by GitHub Copilot."},
-		{"disclosure", "Disclosure: Written by Codex.", "Disclosure settings in Codex."},
-		{"attribution", "**Attribution:** Written by Gemini.", "Attribution in Gemini logs."},
-		{"list key", "- Lane: Codex", "- Lane: lane-codex-fix"},
-		{"quote key", "> Generated-by: Gemini", "> Generated-by: standardsctl"},
-		{"visible after code", "Lane: `review`Codex", "Lane: `review Codex`"},
-		{"coauthor", "Coauthored-by Codex", "Coauthored-by Jane Doe"},
+		{"Claude", "Generated with Claude Code", "Generated with Claude Code settings"},
+		{"Codex", "Co-authored-by: Pair <noreply@openai.com>", "Co-authored-by: Jane <jane@openai.com>"},
+		{"Gemini", "<!-- Generated with Gemini -->", "<!-- Generated with go generate -->"},
+		{"Antigravity", "Generated with Antigravity", "Generated with Antigravity tooling"},
+		{"opencode", "Generated with opencode", "Generated with opencode plugins"},
+		{"Cursor", "Made with Cursor", "Made with Cursor rules"},
+		{"Copilot", "Generated with GitHub Copilot.", "Parse files written by GitHub Copilot."},
+		{"Aider", "Co-authored-by: aider (test) <aider@aider.chat>", "Co-authored-by: Aider Jones"},
+		{"Devin", "Created by Devin", "Created by Devin Smith"},
+		{"Jules", "Created by Jules", "Created by Jules Verne"},
 		{"colon", "Assisted-by:Codex", "Assisted-by Codex"},
-		{"label", "Lane : lane-codex-fix (Gemini)", "Lane : lane-codex-fix"},
-		{"judged", "Lane : lane-codex-fix, judged by Gemini", "Lane : lane-codex-fix, judged"},
-		{"HTML footer", "<!-- Generated with Gemini -->", "<!-- Generated with go generate -->"},
-		{"generator", "- Generated with Codex", "- Generated with go generate"},
+		{"key", "Co-authored: Codex", "Coauthored-by Codex"},
+		{"signoff", "Generated-by: Codex", "Signed-off-by: Codex"},
+		{"bot", "Produced-by: Copilot", "Co-authored-by: dependabot[bot]"},
+		{"sender only", "Assisted-by: noreply@anthropic.com", "Assisted-by: jane@anthropic.com"},
+		{"brackets", "Assisted-by: <aider@aider.chat>", "Assisted-by: Person <aider@aider.chat> extra"},
+		{"quoted", `Assisted-by: "Codex" <user@example.org>`, `Assisted-by: "Codex Lee" <user@example.org>`},
+		{"human address", "Co-authored-by: Claude Code", "Co-authored-by: Jane <claude@acme.ai>"},
+		{"non-credit", "Co-developed-by: Gemini", "Source: Gemini"},
+		{"missing colon", "Co-authored-by: Claude", "Co-authored-by Claude <noreply@anthropic.com>"},
+		{"folded human", "Co-authored-by: Claude\n Code", "Co-authored-by: Human\n Claude <human@example.com>"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checkCommitAndPRAttribution(t, "fix: parse claims", checklist, tc.credit, true)
@@ -871,9 +721,9 @@ func TestCommitAndPRAttributionExamples(t *testing.T) {
 // TestCommitAndPRAttributionLimit checks the exact cap and the first omitted location.
 func TestCommitAndPRAttributionLimit(t *testing.T) {
 	for _, count := range []int{20, 21} {
-		body := strings.Repeat("Lane: Codex\n", count)
+		body := strings.Repeat("Generated with Codex\n", count)
 		for _, where := range []string{"commit message", "pull request body"} {
-			errs, lines := attributionErrors(body, where)
+			errs, lines := attributionErrors(t.Context(), body, where)
 			var want []string
 			for i := 1; i <= 20; i++ {
 				want = append(want, attributionDiagnostic(where, i))
@@ -885,5 +735,45 @@ func TestCommitAndPRAttributionLimit(t *testing.T) {
 				t.Errorf("%s: %d locations, got %v, want %v", where, len(lines), errs, want)
 			}
 		}
+	}
+}
+
+// TestCommitAndPRAttributionBoundaries pairs exact credits with lookalikes on both surfaces.
+func TestCommitAndPRAttributionBoundaries(t *testing.T) {
+	checklist := prChecklistBoxes + fencedReceipt(t, "~~~receipt", "~~~")
+	for _, tc := range []struct {
+		name, credit, allowed string
+	}{
+		{"wrapped", "Generated with Codex", "The files were\ngenerated with Codex."},
+		{"wrapped suffix", "Generated with Codex", "Generated with Codex\nplugins installed locally."},
+		{"surname", "Co-authored-by: Devin", "Co-authored-by: Devin Smith <devin@acme.ai>"},
+		{"domain", "Co-authored-by: Jane <noreply@anthropic.com>", "Co-authored-by: Jane <jane@acme.ai>"},
+		{"family name", "Assisted-by: Kimi", "Assisted-by: Wang Ai <wang@example.org>"},
+		{"human", "Coauthored-by: Codex", "Coauthored-by: Kimi Lee <kimi@example.org>"},
+		{"badge", "[![Made with Cursor](badge.svg)](url)", "![Made with Cursor support](badge.svg)"},
+		{"inline badge", "Status ![Generated with Codex](img)", "Status [Generated with Codex](img)"},
+		{"img element", `<img alt="Made with Cursor">`, `<imgx alt="Made with Cursor">`},
+		{"title", `<img src="x" alt="Made with Cursor">`, `<img title="alt='Made with Cursor'" alt="other">`},
+		{"attribute", `<IMG ALT="Made with Cursor" src="x">`, `<img data-alt="Made with Cursor" alt="Status">`},
+		{"entities", `<img alt="Made&nbsp;with Cursor">`, `<img alt="Made with Cursor docs">`},
+		{"image", "<img src='x' alt='Generated with Claude Code'>", "<img title='Generated with Claude Code' alt='status'>"},
+		{"narrow", "Generated\u202fwith Codex", "Generated\u202fwith Codex support"},
+		{"em space", "Generated\u2003with Claude Code", "Generated\u2003with a script"},
+		{"wide", "Made\u3000with Cursor", "Made\u3000with Cursor extensions"},
+		{"format", "Gener\u200bated with Co\u2060dex", "Generated with Codexter"},
+		{"fold", "cO-AuThOrEd-By :\tClaude\n Code", "Co-authored-by: Claude\n Smith"},
+		{"source", "Generated-by: Codex", "Source: https://openai.com/license"},
+		{"digits", "Co-authored-by: GPT4", "Co-authored-by: GPT4 Research"},
+		{"version", "Assisted-by: Claude3", "Assisted-by: Claude3rd"},
+		{"html", "<p align='center'>Generated with Claude Code</p>", "<p>Use files generated with Claude Code</p>"},
+		{"generated", "Generated by Codex", "Generated by Codex for tests"},
+		{"built", "Built with Cursor", "Built with Cursor support"},
+		{"trailing", "Assisted-by:\tGemini CLI", "Assisted-by: Gemini CLI\n\nMore text."},
+		{"sender", "Produced-by: <noreply@anthropic.com>", "Produced-by: <noreply@anthropic.com.example>"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkCommitAndPRAttribution(t, "fix: parse credits", checklist, tc.credit, true)
+			checkCommitAndPRAttribution(t, "fix: parse credits", checklist, tc.allowed, false)
+		})
 	}
 }

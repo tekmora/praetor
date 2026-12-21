@@ -196,7 +196,7 @@ every file and requires yamllint to reject each one, so the rule is proven to be
 | --- | --- |
 | `pre-commit`, `pre-merge-commit` | Audit the live private ledger, then check the exact index for whitespace, conflict markers, Python/JSON syntax, YAML, shell, workflow and Docker lint; Go formatting and vet on changed packages; verify affected generated agent instructions. |
 | `prepare-commit-msg` | Add an instructional comment to a fresh empty message. |
-| `commit-msg` | Verify the live state synchronization after Lefthook restores partially staged worktree files, then apply the commit message policy (`praetorctl forge check-message`: a conventional subject, Git merge/revert subjects accepted, the HISS-14 `Migration:` footer on a breaking change, refusal of structured tool credits in trailers, footers and lane IDs, and an offline warning for ambiguous closing references; explicit pull request URLs require `Closes-own: <reference>`) and require a DCO sign-off. |
+| `commit-msg` | Verify the live state synchronization after Lefthook restores partially staged worktree files, then apply the commit message policy (`praetorctl forge check-message`: a conventional subject, Git merge/revert subjects accepted, the HISS-14 `Migration:` footer on a breaking change, refusal of tool credits in Git trailers, exact footer text and image badges, and an offline warning for ambiguous closing references; explicit pull request URLs require `Closes-own: <reference>`) and require a DCO sign-off. |
 | `pre-push` | Audit and verify live state before inspecting each actual pushed commit. Verify commit signatures when `commit.gpgsign` is `true` in the repository or user config; repos without signing enabled skip the check, and a push without a known base skips because CI and forge rulesets cover the merge path. The checked set is the pushed range minus commits reachable from the tracking refs of any other configured remote (an upstream or another fork) and from the push target's default-branch tracking ref (`target_default_ref`: the branch the remote's `HEAD` symref advertises, else the local `refs/remotes/<remote>/HEAD` symref; the forge's default-branch ruleset verified those commits, and its squash merges carry the forge's key, which this clone cannot verify), plus every pushed commit whose committer matches local `user.email`, because this clone can re-sign its own commits, not other people's. The push target is never another remote: neither the named remote nor, for a push to a URL, a remote whose `url` or `pushurl` equals it; a push without a known target leaves nothing out. When the target's default branch cannot be established (no configured remote or several sharing its URL, a push URL that differs from the fetch URL, no advertised `HEAD` symref and no local one inside the remote's namespace, a symbolic or `checkpoint/*` tracking ref, or a missing tracking ref) the hook prints why, naming the remote and never a URL's user information, and leaves nothing of the target out. With `user.email` unset the hook prints that own published commits are left out with upstream ones. Every commit in the checked set must carry a valid signature (`git log --format=%H\ %G?` status `G`); a left-out published commit needs none. The checked set is capped at `MAX_SIGNATURE_COMMITS` (500): a checked set over the cap or an unparseable log line fails closed, while a longer pushed range passes when at most 500 commits remain checked. Each log and the total count read at most 501 commits, so the printed count of left-out commits is exact through 500 pushed commits, says "at least" above that, and is omitted when the checked set exceeds the cap. A concurrent fetch that moves the tracking refs repeats the check, at most three times. Code: `signature_log_lines`, `check_signature_range` and `with_stable_remote_refs` in `.config/lefthook/scripts/hooks.py`; tests in `.config/lefthook/scripts/test_hooks.py`: `test_signature_other_committer_published_unverifiable_commit_exempt`, `test_signature_own_published_unsigned_commit_refused`, `test_signature_range_bound_applies_to_remaining_commits`, `test_signature_check_refuses_range_exceeding_limit`, `test_signature_large_total_reports_at_least_true_exclusions`, `test_signature_filtered_over_cap_prints_no_exclusion_count` and `test_signature_ref_snapshot_retry_checks_newly_published_set`. Run `praetorctl forge refactor-check --base=<base> --head=<head>` over the pushed range for the REF-02 assertion lock and `praetorctl docstrings check --base=<base> --head=<head>` for diff-scoped docstring coverage; a push without a known base skips both with that reason, and CI checks the pull request range. Run `praetorctl merge-check` over the pushed range to refuse merge commits dropping first-parent work (Order: engine-dropped-hunk-gate-20261027). Run `praetorctl forge check-commits` over the pushed range to enforce the commit message policy (Conventional Commits, Migration footer, and 72-column body line wrapping), passing tracking ref object names through `--exclude-file` to exempt history already published on other remotes or on the push target's default branch (own commits, whose committer is the local `user.email`, that the target's default branch reaches are each checked on their own with `--first-parent`, from their parent or, for a root commit, from the pushed base; the walk starts at the merge bases of the pushed head and the target, so its bound of `MAX_COMMIT_MESSAGE_COMMITS` (500) counts only those commits, and more than 500 merge bases refuse; the check excludes the target commit the own-commit list was built from, never the live tracking ref, so a fetch during the check cannot leave an own commit unjudged; with `user.email` unset the target's default branch is not exempted); CI runs the check on main pushes with `--first-parent` so history brought in by merge commits is left to pull request or upstream checks; a push without a known base skips with that reason. `checkpoint/*` destinations run file checks, affected Go builds and race tests. Other destinations also require lint, security, vulnerability, governance, flavor and signed-receipt gates. The signed gate runs Go race tests only for the affected packages and reverse dependents; an empty selection records `not_applicable: no affected Go package`. Pushes changing hook sources (`.config/lefthook/scripts/` or `.config/agent/hooks/`) or `scripts/test_emitted_hook_lint.py` run the hash-locked hook lint CI suite (`scripts/test_emitted_hook_lint.py`); tools come from a cached venv built from the hook-lint lock like CI, failing closed if provisioning fails or required pinned tools are absent or mismatched. |
 | `post-commit` | Synchronize and read back the private state for the new commit, then print the dedupe cadence reminder when due. Sync failures are reported. |
 | `post-checkout`, `post-merge`, `post-rewrite` | Warm changed module dependencies in an isolated clone, rebuild the local CLI for source changes, verify affected agent outputs, report governance changes. `post-merge` then runs `praetorctl workstation install --if-stale`, which rebuilds a lagging engine install from this checkout on the update branch and otherwise skips silently ([refresh a lagging install](workstation-update.md#refresh-a-lagging-install)). File-only checkouts do nothing. |
@@ -844,7 +844,7 @@ lines that start with `#`, and the scissors line with everything after it. A mes
 (`TestCleanCommitMessage_Boundary_LineBound`). Commit body lines must wrap at 72 columns under the fleet text rule; widths count Unicode characters (runes), not bytes. A refusal names the line number and its width. Subjects, `Token: value` trailers (including `Signed-off-by:` and `Co-authored-by:`), fenced code blocks, lines containing a single URL, path or command without spaces, and quoted lines starting with `>` followed by a space are exempt from the width check. The boundary and exception tests live in `internal/forge/commit_message_test.go`; `TestForgeCheckMessage_BodyWidth` exercises the hook command. Pull request bodies keep each paragraph on one physical line instead.
 
 Commit messages, including squash messages, and pull request bodies share the attribution
-check in `internal/forge/commit_message.go`. Each refusal names the rule
+check in `internal/forge/attribution.go` and `internal/forge/commit_message.go`. Each refusal names the rule
 (`no tool attribution (fleet rule)`), the location (`commit message line <N>`, prefixed
 with the short commit SHA in `check-commits`, or `pull request body line <N>` in
 `validate-pr`) and a generic fix hint (`drop or reword the producer line`), without
@@ -853,42 +853,33 @@ echoing the submitted line into terminal output or CI logs. The check lists the 
 reports the total. If a stored commit exceeds the line limit, the subject check still
 omits any subject that contains a credit.
 
-**The gate checks structured credits only.** Reviewers check free-form prose for
-tool credits. The controller also scans the squash body before landing. For
-example, `Work on the Codex lane resumes after the reset.` and `The patch was
-drafted by Gemini.` both pass this check. Review still needs to catch the
-second sentence.
+**Git trailers.** The check runs `git interpret-trailers --parse --no-divider` on
+the message. For a PR it supplies a synthetic subject and a blank line so a
+body made up entirely of trailers works too. Git selects the trailing block
+and unfolds indented continuations. A Markdown horizontal rule does not end
+the input. If Git fails, the check reports the failure and refuses the message.
 
-**Trailer keys** count anywhere in either message, including before a later
-paragraph or sign-off. Put examples in inline code or fenced blocks. The check
-masks code before joining indented continuations and reports the line where
-the key starts.
+A credit requires both a listed key and an exact identity. The keys are
+`Co-authored-by`, `Coauthored-by`, `Co-authored`, `Coauthored`, `Assisted-by`,
+`Generated-by`, `Co-developed-by` and `Produced-by`. The entire display name
+or the entire sender address must match an entry in `attributionEmitters`.
+For example, `Assisted-by: Devin` fails while `Assisted-by: Devin Smith` and
+`Co-authored-by: Wang Ai <wang@acme.ai>` pass. A sign-off, a source URL or
+a trailer example followed by another paragraph does not count.
 
-- `Lane:`, `Assisted-by:`, `Generated-by:`, `Co-developed-by:`, `Produced-by:`,
-  `Co-authored-by:` and `Coauthored-by:` fail when their values name a client
-  or model. Spaces around the colon are optional. The two co-author keys
-  also accept a space instead of a colon and refuse identities containing `[bot]`.
-- Credit labels require a colon. These include `Attribution:`, `Disclosure:`,
-  `AI disclosure:`, `Credit:`, `Credits:`, `Provenance:`, `Origin:`, `Source:`,
-  `Agent:`, `Tool:`, `Model:`, `Author:`, `AI:`, `Reviewer:` and `Co-authored:`.
-  A sentence mentioning attribution or disclosure passes.
-- A plain `Lane: lane-codex-fix, judged.` identifier passes with or without
-  the judged suffix. A client in parentheses after a lane ID fails, as in
-  `Lane: lane-review-r1 (Codex)`, `lane-ops (Codex)` or `Lane round x (Gemini)`.
-  Human co-authors, sign-offs and `Lane-Exemption:` ledger IDs remain valid.
+**Footers and badges.** The same table lists standalone footer text and image
+labels. The check compares the visible words, ignoring case, Unicode spacing,
+format controls and common link, emphasis and HTML wrappers. A conventional
+commit description can itself be a footer. Markdown image descriptions and
+HTML image `alt` attributes count even inside links. Image URLs and titles
+do not count. Put literal examples in code spans or fenced blocks.
 
-**Footer lines** starting with `Generated with`, `Co-authored by` or
-`Co-authored with` followed by a client fail. The check recognizes Markdown
-links, bold and italic text, `<sub>` tags, robot emoji and nonbreaking spaces.
-A robot emoji alone and `Generated with go generate` pass. The same rules
-apply at the start of a conventional commit description.
+**Reviewers check free-form prose.** A wrapped sentence, a lane identifier
+or a longer phrase that mentions a client can pass the automated check.
+Review the squash message before landing.
 
-Matching ignores case. The client and model lists are in `attributionTool`
-and `modelDisplayName` in `internal/forge/commit_message.go`. Trailer values
-also recognize model display names such as Opus and Sonnet.
-
-See `TestCommitAndPRLaneAttribution`, `TestCommitAndPRAttributionMarkup` and
-`TestValidatePRAttribution_Boundary` in `internal/forge/commit_message_test.go`, and
+See `TestCommitAndPRAttributionBoundaries`, `TestCommitAndPRAttributionMarkup`
+and `TestValidatePRAttribution_Boundary` in `internal/forge/commit_message_test.go`, and
 `TestForgeValidatePR_AttributionRefusalOmitsSubmittedLine` and
 `TestForgeCheckMessageAndCommits_AttributionFormsOmitSubmittedLine` in
 `cmd/standardsctl/forge_check_commits_test.go`.

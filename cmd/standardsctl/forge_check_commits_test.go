@@ -107,20 +107,20 @@ func TestForgeValidatePR_AttributionRefusalOmitsSubmittedLine(t *testing.T) {
 		forbidden []string
 	}{
 		{"trailer", "Co-authored-by: Claude <noreply@anthropic.com>", 1, []string{"Co-authored-by", "Claude", "anthropic"}},
-		{"middle trailer", "Intro\n\nLane: review\n (Qwen3.5)\n\nAfter.", 3, []string{"Intro", "review", "Qwen", "After"}},
-		{"footer", "Generated with Copilot-UniqueMarker", 1, []string{"Generated", "Copilot-UniqueMarker"}},
+		{"folded trailer", "Intro\n\nAssisted-by: GitHub\n Copilot", 3, []string{"Intro", "GitHub", "Copilot"}},
+		{"footer", "Generated with Copilot", 1, []string{"Generated", "Copilot"}},
 		{"link", "🤖 Generated with [Claude Code](https://example.org/ticketZ9)", 1, []string{"Generated", "Claude", "ticketZ9"}},
-		{"label", "Context note.\n**Disclosure:** Written by Aider.", 2, []string{"Context", "Disclosure", "Aider"}},
+		{"badge", "Context note.\n![Made with Cursor](private.svg)", 2, []string{"Context", "private.svg", "Cursor"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bodyFile := writeFixtureFile(t, dir, "pr-"+tc.name+".md", base+"\n"+tc.suffix+"\n")
+			bodyFile := writeFixtureFile(t, dir, "pr-"+tc.name+".md", base+"\n\n"+tc.suffix+"\n")
 			stdout, stderr, code := captureForgeCommandOutput(t, []string{
 				"validate-pr", "--repo=" + dir, "--config=" + manifestPath, "--head-sha=" + prFixtureHeadSHA, bodyFile,
 			})
 			if code == 0 {
 				t.Fatal("expected validate-pr to refuse attribution line")
 			}
-			wantLoc := fmt.Sprintf("pull request body line %d", baseLines+tc.lineDelta)
+			wantLoc := fmt.Sprintf("pull request body line %d", baseLines+1+tc.lineDelta)
 			assertLocationOnlyAttribution(t, stdout, stderr, wantLoc, tc.forbidden)
 		})
 	}
@@ -134,10 +134,10 @@ func TestForgeCheckMessageAndCommits_AttributionFormsOmitSubmittedLine(t *testin
 		wantLine  int
 		forbidden []string
 	}{
-		{"conventional subject credit", "fix: Generated with Codex-SubjectMarker.", 1, []string{"Generated", "Codex", "SubjectMarker"}},
-		{"untyped subject credit", "Generated with Codex-UntypedMarker.", 1, []string{"Generated", "Codex", "UntypedMarker"}},
+		{"conventional subject credit", "fix: Generated with [Codex](SubjectMarker)", 1, []string{"Generated", "Codex", "SubjectMarker"}},
+		{"untyped subject credit", "Generated with [Codex](UntypedMarker)", 1, []string{"Generated", "Codex", "UntypedMarker"}},
 		{"folded trailer", "feat: add gate\n\nCo-authored-by: PairHelper\n <noreply@anthropic.com>", 3, []string{"Co-authored-by", "PairHelper", "anthropic"}},
-		{"middle key", "fix: keep parser\n\nContext line.\nLane: Gemini\n\nEnd.", 4, []string{"Context", "Lane:", "Gemini"}},
+		{"trailing key", "fix: keep parser\n\nContext line.\n\nAssisted-by: Gemini", 5, []string{"Context", "Assisted-by", "Gemini"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assertCommitAttributionNoEcho(t, tc.message, tc.wantLine, tc.forbidden)
@@ -283,9 +283,13 @@ func TestForgeAttribution_Complexity(t *testing.T) {
 	})
 	checkCommitComplexityFile(t, "../../internal/forge/commit_message.go", []string{
 		"finalParagraphStart", "commitTrailerBlockRange", "commitBodyWidthErrors", "commitSubjectErrorFor",
-		"firstNonEmptyLineNumber", "attributionDiagnostic", "isToolTrailer", "attributionErrors",
+		"firstNonEmptyLineNumber", "attributionDiagnostic", "attributionErrors",
 		"textLinesOverBound", "attributionRefusedLines", "preserveCodePosition",
-		"attributionProse", "markRefusedTrailers",
+		"attributionProse", "isTrailerContinuation",
+	})
+	checkCommitComplexityFile(t, "../../internal/forge/attribution.go", []string{
+		"normalizeCredit", "mentionsEmitter", "isToolTrailer", "creditIdentity", "markRefusedTrailers",
+		"locateTrailerCredits", "previousTrailerKey", "isCreditFooter", "hasCreditBadge", "matchesCreditText",
 	})
 	checkCommitComplexityFile(t, "../../internal/forge/pr.go", []string{"ValidatePRChecklistWithPolicyContext", "AnalyzeCommitWithPolicy"})
 	checkCommitComplexityFile(t, "../../internal/forge/commit_message_test.go", []string{
@@ -295,13 +299,14 @@ func TestForgeAttribution_Complexity(t *testing.T) {
 		"TestAnalyzeCommit_AttributionOverBound", "TestCommitAndPRAttributionPrefixes", "TestValidatePRAttribution_MiddleTrailers",
 		"TestCommitAndPRAttributionDisplayNames", "TestCommitAndPRAttributionClaims", "TestCommitAndPRAttributionExamples",
 		"TestCommitAndPRAttributionLimit", "TestCommitAndPRLaneAttribution", "TestCommitAndPRAttribution",
+		"TestCommitAndPRAttributionBoundaries", "TestAttributionGitFailure",
 	})
 }
 
 // TestForgeCheckMessage_AttributionLimit checks both streams on a large refusal.
 func TestForgeCheckMessage_AttributionLimit(t *testing.T) {
 	dir := t.TempDir()
-	body := "fix: parse input\n\n" + strings.Repeat("Generated with Codex-PrivateMarker.\n", 10000)
+	body := "fix: parse input\n\n" + strings.Repeat("Generated with [Codex](PrivateMarker)\n", 10000)
 	file := writeFixtureFile(t, dir, "COMMIT_EDITMSG", body)
 	out, stderr, code := captureForgeCommandOutput(t, []string{"check-message", "--repo=" + dir, file})
 	if code == 0 {
@@ -323,7 +328,7 @@ func TestForgeCheckCommits_MultipleAttributions(t *testing.T) {
 	writeFixtureFile(t, dir, "file.txt", "base\n")
 	env := initGitFixture(t, dir)
 	var shas []string
-	for _, credit := range []string{"Lane: Opus", "> Generated with **Codex**.", "Co-authored by GitHub Copilot."} {
+	for _, credit := range []string{"Assisted-by: Opus", "Generated with **Codex**.", "Co-authored by GitHub Copilot."} {
 		writeFixtureFile(t, dir, "file.txt", credit)
 		gitCommitAll(t, dir, env, "fix: parse input\n\n"+credit)
 		sha, err := runFixtureGit(t, dir, env, "rev-parse", "HEAD")

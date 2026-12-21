@@ -1,6 +1,7 @@
 package forge
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -165,7 +166,7 @@ func commitSubjectErrorFor(subject string, redact bool) string {
 		commitSubjectTypes
 	// Even when a sentence is left to review, a malformed subject must not
 	// leak a client name through the independent subject diagnostic.
-	if redact || trailerToolRegex.MatchString(subject) || strings.Contains(subject, "🤖") {
+	if redact || mentionsEmitter(subject) || strings.Contains(subject, "🤖") {
 		return base
 	}
 	return base + "; got " + quoteSubject(subject)
@@ -208,44 +209,6 @@ func quoteSubject(subject string) string {
 	return strconv.Quote(subject)
 }
 
-// Display names can be ordinary words. Only trailer values use them.
-const (
-	attributionTool  = `(?:claude(?:\s+code)?|anthropic|openai|chatgpt|gpt|codex|gemini|(?:github\s+)?copilot|cursor|opencode|antigravity|agy|windsurf|aider|cline)`
-	modelDisplayName = `(?:opus|sonnet|haiku|fable|grok|llama|qwen|kiro|deepseek|carbon|junie|goose|devin|kimi|ai)(?:[0-9]+)?`
-	attributionLabel = `(?:credits?|attribution|(?:ai\s+)?disclosure|provenance|origin|source|agent|tool|model|author|ai|reviewer)`
-	// Keep Markdown prefixes anchored to a physical line. A client inside a
-	// link destination alone does not turn a generator name into a credit.
-	attributionMarkup = `(?:[\s*_\[]|<sub>|🤖\x{fe0f}?)*`
-	linePrefix        = `(?i)^(?:>\s*|<!--\s*|(?:[-*+]|[0-9]{1,9}[.)]|#{1,6}|\[[ x]\])\s+|(?:\*\*)?note(?:\*\*)?:(?:\*\*)?\s*)*` + attributionMarkup
-)
-
-var (
-	trailerToolRegex = regexp.MustCompile(`(?i)\b_*(?:` + attributionTool + `|` + modelDisplayName + `)_*\b`)
-	// Only co-author keys accept a missing colon. Lane-Exemption holds a ledger ID.
-	attributionKeyRegex = regexp.MustCompile(linePrefix + `(?:(co-?authored-by)[*_]*(?:\s*:|\s)|` +
-		`(?:lane|assisted-by|generated-by|co-developed-by|produced-by|co-?authored|` + attributionLabel + `)[*_]*\s*:)`)
-	laneLabelRegex = regexp.MustCompile(linePrefix + `lane[*_]*\s*:[*_]*\s*lane-\w+(?:-\w+)*(?:,\s*judged\.?)?$`)
-	footerRegex    = regexp.MustCompile(linePrefix + `(?:generated\s+with|co-?authored\s+(?:by|with))[*_]*\s+` + attributionMarkup + attributionTool + `_*\b`)
-
-	// A bare word after "lane" could describe routing or selection. Require
-	// an explicit lane- or round marker, or a single-letter, numeric or delimited ID.
-	laneCreditRegex = regexp.MustCompile(`(?i)\blane(?:-[\w.-]+|\s+round:?\s+[\w.-]+|\s+(?:[a-z]|\w*[0-9_.-][\w.-]*))\s*\(\s*` +
-		attributionTool + `(?:-[\w.]+)*\s*\)`)
-)
-
-// isToolTrailer checks the unfolded value. Bot identities also fail the co-author rule.
-func isToolTrailer(line string) bool {
-	key := attributionKeyRegex.FindStringSubmatch(line)
-	if key == nil || laneLabelRegex.MatchString(line) {
-		return false
-	}
-	value := line[len(key[0]):]
-	if trailerToolRegex.MatchString(value) {
-		return true
-	}
-	return key[1] != "" && strings.Contains(strings.ToLower(value), "[bot]")
-}
-
 // maxAttributionLocations bounds diagnostics per commit message or PR body.
 const maxAttributionLocations = 20
 
@@ -282,23 +245,21 @@ func commitParagraphs(message string) [][]string {
 	return paragraphs
 }
 
-// isTrailerContinuation reports whether line is an indented continuation line that does not
-// begin a new attribution trailer.
+// isTrailerContinuation is only a width exemption for indented body lines.
 func isTrailerContinuation(line string) bool {
-	if !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
-		return false
-	}
-	trimmed := strings.TrimSpace(line)
-	return trimmed != "" && !attributionKeyRegex.MatchString(trimmed)
+	return strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t")
 }
 
 // attributionErrors keeps every location for subject redaction and counts, but
 // formats only the first maxAttributionLocations refusals and a total on overflow.
-func attributionErrors(text, where string) ([]string, []int) {
+func attributionErrors(ctx context.Context, text, where string) ([]string, []int) {
 	if over := textLinesOverBound(text, where, "attribution"); over != "" {
 		return []string{over}, nil
 	}
-	lines := attributionRefusedLines(text)
+	lines, err := attributionRefusedLines(ctx, text, where)
+	if err != nil {
+		return []string{fmt.Sprintf("%s: cannot check attribution: %v", where, err)}, nil
+	}
 	errs := make([]string, min(len(lines), maxAttributionLocations))
 	for i := 0; i < len(errs) && i < maxAttributionLocations; i++ {
 		errs[i] = attributionDiagnostic(where, lines[i])
@@ -320,26 +281,26 @@ func textLinesOverBound(text, where, check string) string {
 		"check its %s in part", where, maxCommitMessageLines, check)
 }
 
-// attributionRefusedLines reports each visible credit once, in physical line order.
-// Commit messages and PR bodies use the same check in every paragraph.
-func attributionRefusedLines(message string) []int {
-	lines := strings.Split(message, "\n")
-	prose := attributionProse(lines[:min(len(lines), maxCommitMessageLines)])
-	if first := firstNonEmptyLineNumber(message); first > 0 {
+// attributionRefusedLines counts each physical location once, including repeated identical trailers.
+func attributionRefusedLines(ctx context.Context, message, where string) ([]int, error) {
+	lines := strings.Split(strings.TrimSuffix(message, "\n"), "\n")
+	prose := attributionProse(lines)
+	refused := make([]bool, len(lines))
+	if err := markRefusedTrailers(ctx, lines, prose, where, refused); err != nil {
+		return nil, err
+	}
+	if first := firstNonEmptyLineNumber(message); where == commitMessage && first > 0 {
 		if subject := commitSubjectRegex.FindStringSubmatch(prose[first-1]); subject != nil {
 			prose[first-1] = subject[1]
 		}
 	}
-	refused := make([]bool, len(prose))
-	markRefusedTrailers(prose, refused)
 	var out []int
 	for i := 0; i < len(prose) && i < maxCommitMessageLines; i++ {
-		line := strings.TrimSpace(prose[i])
-		if refused[i] || footerRegex.MatchString(line) || laneCreditRegex.MatchString(line) {
+		if refused[i] || hasCreditBadge(prose[i]) || isCreditFooter(prose, i) {
 			out = append(out, i+1)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // attributionProse masks examples with the shared Markdown reader. Keep
@@ -355,7 +316,7 @@ func attributionProse(lines []string) []string {
 		if prose[i] != "" && prose[i] != strings.TrimSuffix(lines[i], "\r") {
 			prose[i] = preserveCodePosition(lines[i], prose[i])
 		}
-		prose[i] = strings.ReplaceAll(prose[i], "\u00a0", " ")
+		prose[i] = normalizeCredit(prose[i])
 	}
 	return prose
 }
@@ -369,24 +330,4 @@ func preserveCodePosition(original, masked string) string {
 		}
 	}
 	return string(out)
-}
-
-// markRefusedTrailers joins only indented continuations of a visible key.
-// Blank lines and masked fences terminate the value.
-func markRefusedTrailers(prose []string, refused []bool) {
-	for i := 0; i < len(prose) && i < maxCommitMessageLines; i++ {
-		line := strings.TrimSpace(prose[i])
-		if !attributionKeyRegex.MatchString(line) {
-			continue
-		}
-		var trailer strings.Builder
-		trailer.WriteString(line)
-		first := i
-		for i+1 < len(prose) && i+1 < maxCommitMessageLines && isTrailerContinuation(prose[i+1]) {
-			i++
-			trailer.WriteByte(' ')
-			trailer.WriteString(strings.TrimSpace(prose[i]))
-		}
-		refused[first] = isToolTrailer(trailer.String())
-	}
 }
