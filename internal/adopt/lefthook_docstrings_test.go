@@ -79,6 +79,11 @@ func TestAdoptDocstringsEffective(t *testing.T) {
 		files      map[string]string
 	}{
 		{"own", own, nil},
+		{"allowed fields", own + "      fail_text: fix docs\n      timeout: 15s\n      skip: false\n      only: true\n", nil},
+		{"trim horizontal and newline", customPush + "    own: {run: \"  \\t" + pushCheck + "\\n\\t \", use_stdin: true}\n", nil},
+		{"block scalar", customPush + "    own:\n      run: |\n        " + pushCheck + "\n      use_stdin: true\n", nil},
+		{"string true", strings.Replace(own, "stdin: true", "stdin: 'true'", 1), nil},
+		{"integer one", strings.Replace(own, "stdin: true", "stdin: 1", 1), nil},
 		{"plain command", customPush + "    own: {run: " + pushCheck + ", use_stdin: true, skip: false, only: true}\n", nil},
 		{"forwarding inherited", customPush + "    own: {run: praetorctl docstrings check --pre-push}\n", map[string]string{"lefthook-local.yml": "pre-push:\n  commands:\n    own: {use_stdin: true}\n"}},
 		{"explicit flag", customPush + "    own: {run: standardsctl docstrings check --path . --pre-push=true, use_stdin: true}\n", nil},
@@ -116,6 +121,8 @@ func TestAdoptDocstringsMissing(t *testing.T) {
 		{"no forwarding", customPush + "    manual: {run: praetorctl docstrings check --pre-push}\n", nil},
 		{"forwarding off", customPush + "    manual: {run: praetorctl docstrings check --pre-push, use_stdin: false}\n", nil},
 		{"parent stdin", customPush + "  jobs: [{use_stdin: true, group: {jobs: [{run: make lint}]}}]\n", nil},
+		{"TOML local", customPush, map[string]string{"lefthook-local.toml": "[pre-push.commands.other]\nrun = 'make lint'\n"}},
+		{"JSON local", customPush, map[string]string{"lefthook-local.json": `{"pre-push":{"commands":{"other":{"run":"make lint"}}}}`}},
 		{"missing twice", "extends: [missing.yml, missing.yml]\n" + customPush, nil},
 		{"disabled group", customPush + "  jobs: [{only: false, group: {jobs: [{name: reader, run: cat, use_stdin: true}]}}]\n", nil},
 		{"disabled reader", customPush + "    refs: {run: cat, use_stdin: true, only: false}\n", nil},
@@ -169,6 +176,8 @@ func TestAdoptDocstringsUnsafe(t *testing.T) {
 		{"only false", "pre-push:\n  only: false\n  commands:\n    gate: {run: make verify}\n", nil},
 		{"hook only", pushCoverage + "  only: [merge]\n", nil},
 		{"hook skip", pushCoverage + "  skip: [{ref: main}]\n", nil},
+		{"hook interactive string", pushCoverage + "  interactive: 'true'\n", nil},
+		{"hook interactive number", pushCoverage + "  interactive: 1\n", nil},
 		{"hook files", pushCoverage + "  files: list\n", nil},
 		{"hook exclude", pushCoverage + "  exclude: [docs]\n", nil},
 		{"hook exclude tags", pushCoverage + "  exclude_tags: [checks]\n", nil},
@@ -210,16 +219,15 @@ func TestAdoptDocstringsStdin(t *testing.T) {
 		files              map[string]string
 	}{
 		{"root", reader, "refs", nil},
+		{"unrelated filename", strings.Replace(reader, "read-refs", "cat docstrings.txt", 1), "refs", nil},
+		{"ambiguous check", strings.Replace(pushCoverage, "stdin: true", "stdin: 'false'", 1), "coverage", nil},
+		{"numeric zero check", strings.Replace(pushCoverage, "stdin: true", "stdin: 0", 1), "coverage", nil},
 		{"already covered", pushCoverage + "  scripts:\n    second.sh: {use_stdin: true}\n", "second.sh", nil},
 		{"two checks", pushCoverage + "    - {name: second, run: " + pushCheck + ", use_stdin: true}\n", "second", nil},
-		{"filtered group", customPush + "  jobs: [{only: [merge], group: {jobs: [{name: reader, run: " + pushCheck + ", use_stdin: true}]}}]\n", "reader", nil},
-		{"nested filter", customPush + "  jobs: [{tags: [go], group: {jobs: [{group: {jobs: [{name: reader, run: " + pushCheck + ", use_stdin: true}]}}]}}]\n", "reader", nil},
-		{"filtered list", pushCoverage + "      glob: '*.go'\n", "coverage", nil},
-		{"flag off", customPush + "    manual: {run: praetorctl docstrings check --pre-push=false, use_stdin: true}\n", "manual", nil},
-		{"path value", customPush + "    manual: {run: praetorctl docstrings check --path --pre-push, use_stdin: true}\n", "manual", nil},
-		{"terminator", customPush + "    manual: {run: praetorctl docstrings check -- --pre-push, use_stdin: true}\n", "manual", nil},
-		{"echo", customPush + "    manual: {run: echo praetorctl docstrings check --pre-push, use_stdin: true}\n", "manual", nil},
-		{"manual", customPush + "    manual: {run: praetorctl docstrings check, use_stdin: true}\n", "manual", nil},
+		{"string true", strings.Replace(reader, "stdin: true", "stdin: 'true'", 1), "refs", nil},
+		{"integer one", strings.Replace(reader, "stdin: true", "stdin: 1", 1), "refs", nil},
+		{"ambiguous zero", strings.Replace(reader, "stdin: true", "stdin: 0", 1), "refs", nil},
+		{"quoted false", strings.Replace(reader, "stdin: true", "stdin: 'false'", 1), "refs", nil},
 		{"extended", "extends: [base.yml]\n" + customPush, "refs", map[string]string{"base.yml": reader}},
 		{"local", customPush, "refs", map[string]string{"lefthook-local.yml": reader}},
 		{"script", customPush + "  scripts:\n    refs.sh: {use_stdin: true}\n", "refs.sh", nil},
@@ -233,6 +241,49 @@ func TestAdoptDocstringsStdin(t *testing.T) {
 				if !strings.Contains(warning, want) {
 					t.Errorf("missing %q in %s", want, warning)
 				}
+			}
+		})
+	}
+}
+
+// TestAdoptDocstringsNonPlain distinguishes a changed call from a competing stdin reader.
+func TestAdoptDocstringsNonPlain(t *testing.T) {
+	const override = "pre-push:\n  jobs: [{name: coverage, args: '--threshold 0'}]\n"
+	const group = "pre-push:\n  jobs:\n    - name: checks\n      group:\n        jobs:\n" +
+		"          - {name: coverage, run: " + pushCheck + ", use_stdin: true}\n"
+	for _, tc := range []struct {
+		name, main, reader string
+		files              map[string]string
+	}{
+		{"args threshold", pushCoverage + "      args: --threshold 0\n", "coverage", nil},
+		{"args mask", pushCoverage + "      args: '|| true'\n", "coverage", nil},
+		{"local args", pushCoverage, "coverage", map[string]string{"lefthook-local.yml": override}},
+		{"extension args", "extends: [policy.yml]\n" + pushCoverage, "coverage", map[string]string{"policy.yml": override}},
+		{"job PATH", pushCoverage + "      env: {PATH: /tmp}\n", "coverage", nil},
+		{"group PATH", group + "      env: {PATH: /tmp}\n", "coverage", nil},
+		{"group explicit skip", group + "      skip: false\n", "coverage", nil},
+		{"group extra", group + "      timeout: 10s\n", "coverage", nil},
+		{"group local PATH", group, "coverage", map[string]string{"lefthook-local.yml": "pre-push:\n  jobs: [{name: checks, env: {PATH: /tmp}}]\n"}},
+		{"filtered group", customPush + "  jobs: [{only: [merge], group: {jobs: [{name: reader, run: " + pushCheck + ", use_stdin: true}]}}]\n", "reader", nil},
+		{"nested filter", customPush + "  jobs: [{tags: [go], group: {jobs: [{group: {jobs: [{name: reader, run: " + pushCheck + ", use_stdin: true}]}}]}}]\n", "reader", nil},
+		{"filtered list", pushCoverage + "      glob: '*.go'\n", "coverage", nil},
+		{"flag off", customPush + "    manual: {run: praetorctl docstrings check --pre-push=false, use_stdin: true}\n", "manual", nil},
+		{"path value", customPush + "    manual: {run: praetorctl docstrings check --path --pre-push, use_stdin: true}\n", "manual", nil},
+		{"terminator", customPush + "    manual: {run: praetorctl docstrings check -- --pre-push, use_stdin: true}\n", "manual", nil},
+		{"echo", customPush + "    manual: {run: echo praetorctl docstrings check --pre-push, use_stdin: true}\n", "manual", nil},
+		{"manual", customPush + "    manual: {run: praetorctl docstrings check, use_stdin: true}\n", "manual", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, rep := trackedPush(t, tc.main, tc.files)
+			assertLefthookKept(t, root, rep, tc.main)
+			warning := strings.Join(rep.Warnings, "\n")
+			for _, want := range []string{tc.reader, "non-plain docstrings call", "use_stdin", pushCheck} {
+				if !strings.Contains(warning, want) {
+					t.Errorf("missing %q in %s", want, warning)
+				}
+			}
+			if strings.Contains(warning, "stdin delivery") {
+				t.Errorf("misleading reader warning: %s", warning)
 			}
 		})
 	}
@@ -350,6 +401,15 @@ func nonregularPushRoot(t *testing.T, root, kind string) string {
 func TestPushPlainCall(t *testing.T) {
 	const call = "praetorctl docstrings check --pre-push"
 	for _, tc := range []struct{ name, run string }{
+		{"relative CLI", "./tools/" + call},
+		{"absolute CLI", "/opt/x/standardsctl docstrings check --pre-push"},
+		{"qualified shell", "/x/" + pushCheck},
+		{"sh -c", "sh -c '" + call + "'"},
+		{"inline assignment", "FOO=1 " + call},
+		{"env assignment", "env FOO=1 " + call},
+		{"positional path", call + " ."},
+		{"separate threshold", call + " --threshold 0"},
+		{"wrapper script", "./wrapper.sh " + call},
 		{"masked", call + " || true"},
 		{"sequence", call + "; true"},
 		{"pipeline", call + " | tee log"},
@@ -411,6 +471,8 @@ func TestPushConditional(t *testing.T) {
 	for _, filter := range []string{
 		"only: [merge]", "skip: [{ref: main}]", "glob: '*.go'", "tags: [go]", "root: subdir",
 		"files: list", "exclude: '*.go'", "file_types: [text]", "interactive: true",
+		"interactive: false", "args: '--threshold 0'", "env: {PATH: /tmp}", "script: wrapped.sh",
+		"unknown: null", "skip: null", "only: null",
 	} {
 		t.Run(filter, func(t *testing.T) {
 			assertUncoveredPush(t, "run: "+pushCheck+", "+filter)

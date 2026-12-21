@@ -120,3 +120,26 @@ func TestExtensions(t *testing.T) {
 		})
 	}
 }
+
+// TestTrackedLayerRefusals checks file existence independently of whether a layer can be decoded.
+func TestTrackedLayerRefusals(t *testing.T) {
+	for _, tc := range []struct{ name, path, main, want string }{
+		{"repeated untracked extension", "base.yml", "extends: [base.yml, ./base.yml]", "repeated Lefthook extension"},
+		{"tracked JSONC local", "lefthook-local.jsonc", "pre-push: {}", "unsupported Lefthook configuration \"lefthook-local.jsonc\""},
+		{"tracked JSONC extension", "base.jsonc", "extends: [base.jsonc]", "unsupported Lefthook configuration \"base.jsonc\""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			testsupport.InitGitRepoWithOrigin(t, root, "")
+			writeLayer(t, filepath.Join(root, tc.path), "{}\n")
+			if filepath.Ext(tc.path) == ".jsonc" {
+				testsupport.RunFixtureGit(t, root, []string{"add", "--", tc.path})
+			}
+			in := Inspection{TrackedOnly: true}
+			jobs, found, err := in.EffectiveHook(t.Context(), root, []byte(tc.main), "pre-push")
+			if err == nil || !strings.Contains(err.Error(), tc.want) || found || len(jobs) != 0 {
+				t.Fatalf("want %q, got %+v, found %t, err %v", tc.want, jobs, found, err)
+			}
+		})
+	}
+}

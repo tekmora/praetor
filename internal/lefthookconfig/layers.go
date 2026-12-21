@@ -97,7 +97,7 @@ func (in *Inspection) EffectiveHook(ctx context.Context, root string, main []byt
 // Registry evidence requires all files and confines extensions to .config/lefthook/.
 func PolicyLayers(ctx context.Context, root string) ([]map[string]any, error) {
 	in := Inspection{policy: true}
-	main, err := in.read(ctx, root, "lefthook.yml")
+	main, _, err := in.read(ctx, root, "lefthook.yml")
 	if err != nil {
 		return nil, err
 	}
@@ -108,7 +108,7 @@ func PolicyLayers(ctx context.Context, root string) ([]map[string]any, error) {
 func (in *Inspection) localConfig(ctx context.Context, root string) (map[string]any, error) {
 	for _, ext := range []string{".yml", ".yaml", ".json", ".jsonc", ".toml"} {
 		for _, name := range []string{"lefthook-local", ".lefthook-local", ".config/lefthook-local"} {
-			parsed, err := in.read(ctx, root, name+ext)
+			parsed, _, err := in.read(ctx, root, name+ext)
 			if err != nil || parsed != nil {
 				return parsed, err
 			}
@@ -119,21 +119,21 @@ func (in *Inspection) localConfig(ctx context.Context, root string) (map[string]
 
 // read records even missing paths. Lefthook treats a missing literal extension as
 // an unmatched glob, and an empty or null document still wins local file selection.
-func (in *Inspection) read(ctx context.Context, root, path string) (map[string]any, error) {
+func (in *Inspection) read(ctx context.Context, root, path string) (map[string]any, bool, error) {
 	src, data, err := in.observe(ctx, root, path)
 	if err != nil {
-		return nil, fmt.Errorf("read %q: %w", path, err)
+		return nil, src.exists, fmt.Errorf("read %q: %w", path, err)
 	}
 	in.sources = append(in.sources, src)
 	if src.untracked {
 		in.Untracked = append(in.Untracked, path)
-		return nil, nil
+		return nil, src.exists, nil
 	}
 	if !src.exists {
 		if in.policy {
-			return nil, fmt.Errorf("missing Lefthook policy %q", path)
+			return nil, src.exists, fmt.Errorf("missing Lefthook policy %q", path)
 		}
-		return nil, nil
+		return nil, src.exists, nil
 	}
 	var parsed map[string]any
 	switch filepath.Ext(path) {
@@ -142,15 +142,15 @@ func (in *Inspection) read(ctx context.Context, root, path string) (map[string]a
 	case ".toml":
 		err = util.DecodeTOML(path, data, &parsed)
 	default:
-		return nil, fmt.Errorf("unsupported Lefthook configuration %q", path)
+		return nil, src.exists, fmt.Errorf("unsupported Lefthook configuration %q", path)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read %q: %w", path, err)
+		return nil, src.exists, fmt.Errorf("read %q: %w", path, err)
 	}
 	if parsed == nil {
 		parsed = map[string]any{}
 	}
-	return parsed, nil
+	return parsed, src.exists, nil
 }
 
 // Extensions mirrors Koanf's list-only lookup. A scalar extends names no files.
@@ -192,12 +192,12 @@ func (in *Inspection) layers(ctx context.Context, root string, main map[string]a
 		if seen[path] {
 			return nil, errors.New("repeated Lefthook extension")
 		}
-		next, err := in.read(ctx, root, path)
+		next, exists, err := in.read(ctx, root, path)
 		if err != nil {
 			return nil, err
 		}
 		// Lefthook marks only glob matches as visited (2.2.2, loader.go:345-354).
-		seen[path] = next != nil
+		seen[path] = exists
 		layers = append(layers, next)
 		pending = pending[1:]
 	}

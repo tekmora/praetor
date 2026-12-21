@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/cordanaLLM/praetor/internal/contextopt"
@@ -143,7 +144,7 @@ func unconditional(body map[string]any) bool {
 			return false
 		}
 	}
-	return body["interactive"] != true
+	return body["interactive"] == nil || body["interactive"] == false
 }
 
 // effectiveChildren refuses ambiguous jobs before following group edges. Lefthook
@@ -159,13 +160,46 @@ func effectiveChildren(job map[string]any) ([]any, error) {
 	return groupJobs(group), nil
 }
 
-// filterRun keeps the stdin reservation when the run line cannot prove coverage.
-func filterRun(job map[string]any, inherited bool) bool {
-	if inherited || !unconditional(job) {
-		delete(job, "run")
-		return true
+// onlyKeys rejects new execution options until their effect on coverage is known.
+func onlyKeys(body map[string]any, keys ...string) bool {
+	if len(body) > len(keys) {
+		return false
 	}
-	return false
+	for key := range body {
+		if !slices.Contains(keys, key) {
+			return false
+		}
+	}
+	return true
+}
+
+// plainJob checks the merged job, including fields inherited from other layers.
+// Lefthook appends args to run and passes a group wrapper's env to its children.
+func plainJob(job map[string]any) bool {
+	if _, grouped := job["group"]; grouped {
+		return onlyKeys(job, "name", "group")
+	}
+	if skip, set := job["skip"]; set && skip != false {
+		return false
+	}
+	if only, set := job["only"]; set && only != true {
+		return false
+	}
+	return onlyKeys(job, "name", "run", "use_stdin", "skip", "only", "fail_text", "timeout")
+}
+
+// filterRun keeps the original text for diagnostics and reserves stdin even for a rejected call.
+func (j *Job) filterRun(body map[string]any, filtered bool) {
+	if filtered {
+		j.RejectedRun = field(body, "run")
+		j.Run = ""
+	}
+	// A possible reader can prevent insertion without proving stdin delivery.
+	switch body["use_stdin"] {
+	case true, "true", 1, int64(1):
+	default:
+		j.UncertainStdin = j.UseStdin
+	}
 }
 
 // commandJobs exposes only unconditional run lines, while keeping every possible
@@ -174,9 +208,6 @@ func commandJobs(hook string, commands, scripts map[string]any, entries []any, f
 	if len(commands)+len(scripts)+len(entries) > MaxJobs {
 		return nil, false, fmt.Errorf("too many %s jobs", hook)
 	}
-	for _, command := range commands {
-		filterRun(asMap(command), false)
-	}
 	var filtered [MaxJobs]bool
 	for i := 0; i < len(entries) && i < MaxJobs; i++ {
 		job := asMap(entries[i])
@@ -184,7 +215,7 @@ func commandJobs(hook string, commands, scripts map[string]any, entries []any, f
 		if err != nil {
 			return nil, false, fmt.Errorf("%s: %w", hook, err)
 		}
-		filtered[i] = filterRun(job, filtered[i])
+		filtered[i] = filtered[i] || !plainJob(job)
 		if len(commands)+len(scripts)+len(entries)+len(children) > MaxJobs {
 			return nil, false, fmt.Errorf("too many nested %s jobs", hook)
 		}
@@ -193,8 +224,18 @@ func commandJobs(hook string, commands, scripts map[string]any, entries []any, f
 		}
 		entries = append(entries, children...)
 	}
-	section := map[string]any{"commands": commands, "scripts": scripts, "jobs": entries}
-	return Jobs(map[string]any{hook: section}), found, nil
+	jobs := appendMapJobs(nil, hook, "commands", commands)
+	for i, job := range jobs {
+		body := asMap(commands[strings.TrimPrefix(job.Name, "commands/")])
+		jobs[i].filterRun(body, !plainJob(body))
+	}
+	jobs = appendMapJobs(jobs, hook, "scripts", scripts)
+	offset := len(jobs)
+	jobs = appendListJobs(jobs, hook, entries)
+	for i, entry := range entries {
+		jobs[offset+i].filterRun(asMap(entry), filtered[i])
+	}
+	return jobs, found, nil
 }
 
 // overlayJob keeps inherited fields when an override changes only part of a named job.

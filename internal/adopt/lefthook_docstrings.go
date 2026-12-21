@@ -10,7 +10,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -92,10 +91,8 @@ func pushCoverageStatus(jobs []lefthookconfig.Job) (bool, error) {
 	covered, occupied := false, false
 	for _, job := range jobs {
 		if job.UseStdin {
-			if !runsDocstrings(job.Run) || covered {
-				return false, fmt.Errorf("pre-push job %q requests use_stdin. "+
-					"Lefthook 2.2.2 replays stdin sequentially, but parallel readers can race. "+
-					"Review stdin delivery before adding commands/docstrings", job.Name)
+			if err := checkPushReader(job, covered); err != nil {
+				return false, err
 			}
 			covered = true
 		}
@@ -105,6 +102,24 @@ func pushCoverageStatus(jobs []lefthookconfig.Job) (bool, error) {
 		return false, errors.New("another job uses the docstrings name")
 	}
 	return covered, nil
+}
+
+// docstringsMention selects a diagnostic only. It never grants coverage.
+var docstringsMention = regexp.MustCompile(`\bdocstrings\s+check\b`)
+
+// checkPushReader distinguishes a changed check from an uncertain or competing stdin reader.
+func checkPushReader(job lefthookconfig.Job, covered bool) error {
+	plain := runsDocstrings(job.Run)
+	if !plain && docstringsMention.MatchString(job.Run+job.RejectedRun) {
+		return fmt.Errorf("pre-push job %q requests use_stdin with a non-plain docstrings call. "+
+			"Review the command, job options and enclosing groups", job.Name)
+	}
+	if !plain || covered || job.UncertainStdin {
+		return fmt.Errorf("pre-push job %q requests use_stdin. "+
+			"Lefthook 2.2.2 replays stdin sequentially, but parallel readers can race. "+
+			"Review stdin delivery before adding commands/docstrings", job.Name)
+	}
+	return nil
 }
 
 // plainPushLine allows literal words separated by horizontal whitespace. An assignment
@@ -121,7 +136,7 @@ func runsDocstrings(run string) bool {
 	if len(words) < 3 {
 		return false
 	}
-	switch filepath.Base(words[0]) {
+	switch words[0] {
 	case "sh", "bash":
 		words = words[1:]
 		if len(words) < 3 || strings.TrimPrefix(words[0], "./") != engineLauncherFile {
