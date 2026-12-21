@@ -2,6 +2,7 @@ package agenthook
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -45,16 +46,22 @@ func stopReviewLocalThrottle(read stopReviewReadError) bool {
 	return ok && exit.ExitCode() == 75 && (read.limited == nil || read.limited.Bucket == "")
 }
 
-// retryStopReviewRead retries local throttles within the original deadline and returns typed exhaustion metadata.
+// retryStopReviewRead retries local throttles within the original deadline.
+// A later failure retains the last throttle so cache fallback cannot mask it.
 func retryStopReviewRead[T any](ctx context.Context, read func(context.Context) (T, error)) (T, error) {
 	var value T
-	var err error
+	var err, lastThrottle error
 	var tries int
 	for tries = 1; tries <= stopReviewRetryLimit; tries++ {
 		value, err = read(ctx)
 		if !stopReviewLocallyThrottled(err) {
-			return value, err
+			if err == nil || lastThrottle == nil {
+				return value, err
+			}
+			err = errors.Join(err, lastThrottle)
+			break
 		}
+		lastThrottle = err
 		if tries == stopReviewRetryLimit || !waitStopReviewRetry(ctx, time.Second<<(tries-1)) {
 			break
 		}

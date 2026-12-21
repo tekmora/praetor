@@ -465,6 +465,40 @@ func TestStopReviewThrottleWaitCancellation(t *testing.T) {
 	}
 }
 
+// TestStopReviewRetryCacheFallback allows an ordinary failure to use the cache only without a prior throttle.
+func TestStopReviewRetryCacheFallback(t *testing.T) {
+	ordinary := stopReviewRetryBatch{err: errors.New("batch connection failed")}
+	throttle := stopReviewRetryBatch{err: &forge.ErrRateLimited{Cause: stopReviewExit(75)}}
+	for _, tc := range []struct {
+		name    string
+		batches []stopReviewRetryBatch
+		want    Outcome
+	}{
+		{"ordinary-only", []stopReviewRetryBatch{ordinary}, Allow},
+		{"throttle-then-ordinary", []stopReviewRetryBatch{throttle, ordinary}, Deny},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now, _ := installStopReviewRetryClock(t)
+			reader := &throttledStopReviews{stopReviewFixture: reviewFixture(), batches: tc.batches}
+			root, path := installRateLimitedStopReviews(t, reader)
+			cache := stopReviewCache{Repository: "example/widget", Head: "same-head",
+				CheckedAt: now.Add(-5 * time.Minute), Verdict: Verdict{Outcome: Allow}}
+			writeStopReviewCache(t, path, cache)
+			got := evaluateStopReviewThreads(t.Context(), root)
+			if got.Outcome != tc.want || reader.tries != len(tc.batches) {
+				t.Fatalf("verdict=%+v tries=%d, want outcome=%v tries=%d", got, reader.tries, tc.want, len(tc.batches))
+			}
+			if tc.want == Allow && !strings.Contains(got.Notice, ordinary.err.Error()) {
+				t.Errorf("missing cache fallback notice: %+v", got)
+			}
+			if tc.want == Deny && (got.Notice != "" || !strings.Contains(got.Reason, "batch connection failed (after 2 tries)")) {
+				t.Errorf("expected live retry failure: %+v", got)
+			}
+			assertStopReviewCacheUnchanged(t, path, cache)
+		})
+	}
+}
+
 // TestStopReviewThrottleCacheCannotAllow refuses completed-cache fallback after local throttle exhaustion.
 func TestStopReviewThrottleCacheCannotAllow(t *testing.T) {
 	now, _ := installStopReviewRetryClock(t)
