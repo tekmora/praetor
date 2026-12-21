@@ -5,6 +5,7 @@
 package agenthook
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -832,7 +833,7 @@ func verifyLinearWorkAndLogTiming(
 	t.Helper()
 	for _, mode := range []shellRuleMode{ruleConflict, rulePrivilege} {
 		wl := shellWorklist{mode: mode, items: []shellWorkItem{{raw: item.command, isRaw: true}}}
-		if wl.run() {
+		if wl.run(t.Context()) {
 			t.Fatalf("%s mode %v unexpected match %q", item.label, mode, wl.matched)
 		}
 		if len(wl.items) != item.wantWorkItems {
@@ -860,7 +861,7 @@ func verifyLinearWorkAndLogTiming(
 func TestLexArgvTimingHangAndGrowthSeries_Negative_PlantedBranching(t *testing.T) {
 	ambiguousCmd := strings.Repeat("systemd-run --s ", 18) + "git status"
 	wl := shellWorklist{mode: rulePrivilege, items: []shellWorkItem{{raw: ambiguousCmd, isRaw: true}}}
-	matched := wl.run()
+	matched := wl.run(t.Context())
 	if !matched || wl.matched != "worklist-bound" || len(wl.items) < maxShellWorkItems {
 		t.Fatalf("expected planted ambiguous wrapper chain to hit worklist-bound: matched=%v (%q) items=%d",
 			matched, wl.matched, len(wl.items))
@@ -1078,7 +1079,7 @@ func TestShellFamilyOptions(t *testing.T) {
 	})
 }
 
-// TestShellStartupAssignments keeps startup state local to the command and its wrappers.
+// TestShellStartupAssignments checks direct, wrapped and persistent startup assignments.
 func TestShellStartupAssignments(t *testing.T) {
 	var denied []lexScenario
 	for _, name := range []string{"BASH_ENV", "ENV", "PS4", "SHELLOPTS", "PROMPT_COMMAND"} {
@@ -1090,11 +1091,25 @@ func TestShellStartupAssignments(t *testing.T) {
 	denied = append(denied,
 		lexScenario{"prefix_wrapper", "BASH_ENV=x env busybox sh script", false},
 		lexScenario{"split", "env -S 'PS4=x bash script'", false},
+		lexScenario{"export_trace", "export PS4='$(sudo id) '; bash -x -c true", false},
+		lexScenario{"export_script", "export BASH_ENV=/tmp/x; bash script", false},
+		lexScenario{"declare", "declare -x BASH_ENV=/tmp/x; bash -c true", false},
+		lexScenario{"bundle", "declare -gx BASH_ENV=x; bash script", false},
+		lexScenario{"typeset", "typeset -x ENV=x; true; nice sh script", false},
+		lexScenario{"readonly", "readonly SHELLOPTS=x; bash script", false},
+		lexScenario{"allexport", "set -a; PROMPT_COMMAND=x; set +a; bash script", false},
+		lexScenario{"env_only", "env BASH_ENV=x; bash script", false},
+		lexScenario{"env_prod", "ENV=prod bash deploy.sh", false},
+		lexScenario{"trace_prefix", "PS4='+ ' bash -x s.sh", false},
 	)
 	runLexScenariosWithReason(t, denied, "shell-startup")
 	runLexScenarioSuite(t, []lexScenario{
 		{"other_program", "env ENV=x printenv ENV; sh script", true},
 		{"data", "echo PS4=x; bash script", true},
+		{"local_declaration", "declare BASH_ENV=x; bash script", true},
+		{"unexported", "set -a; set +a; BASH_ENV=x; bash script", true},
+		{"earlier", "bash script; export BASH_ENV=x", true},
+		{"nested", "bash -c 'export PS4=x'; bash script", true},
 		{"unset", "env -u BASH_ENV bash script", true},
 	})
 }
@@ -1111,11 +1126,31 @@ func TestShellRelativeScripts(t *testing.T) {
 		{"builtin_cd", "builtin cd /; sh dev/fd/3", false},
 		{"command_cd", "command cd / && sh proc/self/fd/3", false},
 		{"stack", "pushd / && sh dev/fd/3", false},
-		{"dynamic", "cd \"$dir\"; bash script", false},
-		{"unresolved", "cd missing-dir && sh script", false},
+		{"eval", "exec 3<<<'sudo id'; eval 'cd /'; sh dev/fd/3", false},
+		{"source", "source setup; sh dir/stdin", false},
+		{"dot", ". setup; sh stdout", false},
+		{"time", "time cd /; sh dev/fd/3", false},
+		{"execdir", "find / -maxdepth 1 -name dev -execdir sh dev/fd/3 ';'", false},
+		{"okdir", "find / -okdir env sh 3 ';'", false},
+		{"link", "ln -s /dev d; sh d/fd/3", false},
+		{"variable", "cd $dir; sh scripts/stderr", false},
+		{"substitution", "cd $(pwd); sh dir/12345678901234567890", false},
+		{"physical", "cd -P sub; sh self/x", false},
+		{"parent", "popd; sh sub/../x", false},
+		{"component", "cd missing-dir; sh some/fd/tool", false},
+		{"proc", "pushd sub; sh dir/proc/tool", false},
+		{"dev", "pushd sub; sh dir/dev/tool", false},
 	}, "shell-script-path")
 	runLexScenarioSuite(t, []lexScenario{
 		{"ordinary", "cd sub && sh ./run.sh", true},
+		{"dynamic", "cd \"$dir\"; bash script", true},
+		{"unresolved", "cd missing-dir && sh script", true},
+		{"toplevel", `cd "$(git rev-parse --show-toplevel)" && bash scripts/check.sh`, true},
+		{"repo", "cd $REPO && bash run.sh", true},
+		{"push", "pushd sub && bash x.sh", true},
+		{"physical", "cd -P sub && sh x.sh", true},
+		{"similar", "popd; sh device/procfile/fds/3.sh", true},
+		{"find_scope", "find / -execdir sh run.sh ';' -exec sh dev/local ';'; sh 3", true},
 		{"root_file", "cd /; sh opt/tools/build.sh", true},
 		{"relative_data", "cd sub && bash dev/tools.sh", true},
 	})
@@ -1135,7 +1170,7 @@ func TestShellAllowedInvocations(t *testing.T) {
 		"bash --version", "bash --help", "fish --version", "ssh -p 22 host", "mongosh --eval 'db.stats()'",
 		"bash -c 'make' 2>&1", "bash script.sh > out.log", "bash script.sh < input.txt",
 		"bash -c true 0>&3", "sh script 2>&1", "bash -c 'echo ok' <input >output 2>&1",
-		`bash -c "echo $HOME"`, `bash -c "make -j$(nproc)"`, "sh script <<END\ndata\nEND",
+		"sh script <<END\ndata\nEND",
 	} {
 		allowed = append(allowed, lexScenario{cmd, cmd, true})
 	}
@@ -1152,6 +1187,11 @@ func TestShellSourceParity(t *testing.T) {
 		{"quoted_word", "sh <<'EOF'\nsu\\\ndo id\nEOF", false},
 	}, privilegeCommandSource)
 	runLexScenariosWithReason(t, []lexScenario{
+		{"home", `bash -c "echo $HOME"`, false},
+		{"poisoned", `HOME='x; sudo id'; bash -c "echo $HOME"`, false},
+		{"braced", `bash -c "echo ${HOME}"`, false},
+		{"nproc", `bash -c "make -j$(nproc)"`, false},
+		{"arithmetic", `bash -c "echo $((1+2))"`, false},
 		{"dynamic_head", `bash -c "$code arg"`, false},
 		{"dynamic_suffix", `bash -c "su${suffix} id"`, false},
 		{"dynamic_subst", `bash -c "echo $(sudo id)"`, false},
@@ -1193,4 +1233,50 @@ func TestShellShapeTwins(t *testing.T) {
 		{"find_name", "find . -name {one,two}", true},
 		{"find_data", "find . -exec echo {one,two} +", true},
 	})
+}
+
+// TestAdditionalShellFamilies checks exact names, command selectors and option boundaries.
+func TestAdditionalShellFamilies(t *testing.T) {
+	var commands, options []lexScenario
+	for _, name := range []string{"csh", "tcsh", "pwsh"} {
+		options = append(options, lexScenario{name, name + " --mystery file", false})
+		commands = append(commands,
+			lexScenario{name + "_script", name + " script", true},
+			lexScenario{name + "_command", name + " -c 'echo ok'", true},
+			lexScenario{name + "_privilege", name + " -c 'sudo id'", false},
+			lexScenario{name + "_conflict", name + " -c 'git merge -s ours main'", false},
+			lexScenario{name + "_suffix", "my" + name + " -c 'sudo id'", true},
+		)
+	}
+	runLexScenariosWithReason(t, options, "shell-option")
+	runLexScenarioSuite(t, commands)
+	runLexScenarioSuite(t, []lexScenario{
+		{"fast", "tcsh -f -c 'echo ok'", true},
+		{"powershell", "pwsh -NoProfile -Command 'echo ok'", true},
+		{"powershell_tail", "pwsh -c echo '; sudo id'", false},
+		{"powershell_stdin", "pwsh -Command -", false},
+		{"powershell_file", "pwsh -File /dev/fd/3", false},
+	})
+}
+
+// TestShellDirectoryBudget checks cancellation, physical aliases and static directories.
+func TestShellDirectoryBudget(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if dir := nextShellDirectory(ctx, []string{"cd", "."}, root); dir != "" {
+		t.Errorf("cancelled resolution returned %q", dir)
+	}
+	if dir := nextShellDirectory(t.Context(), []string{"cd", "."}, root); !equalResolvedPath(dir, root) {
+		t.Errorf("resolved directory %q, want %q", dir, root)
+	}
+	if err := os.Symlink(root, filepath.Join(root, "link")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if dir := nextShellDirectory(t.Context(), []string{"cd", "link"}, root); dir != "" {
+		t.Errorf("symlink resolution returned %q", dir)
+	}
 }

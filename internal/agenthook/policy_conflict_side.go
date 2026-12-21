@@ -342,7 +342,7 @@ func evaluateConflictStatement(ctx context.Context, tokens []string, currentDir 
 	case isConflictGitProgram(cmd):
 		return evaluateGitConflictCall(ctx, rest, currentDir, stmtDir, exempted)
 	case slices.Contains(conflictShellReads, cmd):
-		hasConflict := argvListMatchesConflict([][]string{tokens}) || slices.ContainsFunc(rest, possibleConflictGit)
+		hasConflict := argvListMatchesConflict(ctx, [][]string{tokens}) || slices.ContainsFunc(rest, possibleConflictGit)
 		return currentDir, false, !hasConflict
 	}
 	return currentDir, false, false

@@ -1028,14 +1028,14 @@ func (p *Policy) commandRulesIn(ctx context.Context, command, workDir string) Ve
 // ruleRefusal returns the matching source or a more specific shell refusal.
 func (p *Policy) ruleRefusal(ctx context.Context, rule denyRule, raw, command, judged, workDir string, segments []shellSpan) (string, bool) {
 	if rule.source == ConflictSideSource {
-		source := conflictRefusal(raw, workDir)
+		source := conflictRefusal(ctx, raw, workDir)
 		if source == ConflictSideSource && allowsGeneratedConflictSide(ctx, raw, workDir) {
 			return "", false
 		}
 		return source, source != ""
 	}
 	if rule.source == privilegeCommandSource {
-		return rule.source, matchesPrivilegeCommand(raw, workDir)
+		return rule.source, matchesPrivilegeCommand(ctx, raw, workDir)
 	}
 	text := command
 	if rule.readOnlyExempt {

@@ -607,7 +607,6 @@ STDIN_UNKNOWN = 0
 STDIN_SCRIPT = 1
 META_BRACE = 1
 META_DYNAMIC = 2
-META_QUOTED = 4
 ENV_SPLIT_DOLLAR = "\x00$"
 CONFLICT_EXHAUSTED_SUB = "\x00exhausted"
 DIRECT_PRIVILEGE_PROGRAMS = ("sudo", "doas", "pkexec", "run0")
@@ -1048,8 +1047,12 @@ SU_SPEC = make_spec(
 
 SHELL_VERSION = re.compile(r"-[0-9]+(?:\.[0-9]+)*\Z")
 SHELL_STARTUP = ("BASH_ENV", "ENV", "PS4", "SHELLOPTS", "PROMPT_COMMAND")
-SHELL_DATA_EXPANSION = re.compile(r"\$HOME\b|\$\{HOME\}|\$\(nproc\)", re.ASCII)
-SHELL_SIMPLE_COMMAND = re.compile(r"[a-zA-Z0-9_./-]+[ \t]+[a-zA-Z0-9_./:=,+@% \t-]+")
+SHELL_DESCRIPTOR = re.compile(
+    r"(?:^|/)(?:(?:[0-9]+|stdin|stdout|stderr)\Z|(?:fd|dev|proc|self|\.\.)(?:/|\Z))"
+)
+SHELL_LINK_OPTION = re.compile(r"^(?:--symbolic|-[^-]*s.*)\Z")
+CSH_SPEC = make_spec(short_flags="cefnsVvXx")
+PWSH_SPEC = make_spec(long_flags=("noprofile", "nologo", "noninteractive"))
 BASH_SPEC = make_spec(
     short_req="oO",
     short_flags="ilrsDabefhkmnptuvxBCEHPTc",
@@ -1078,6 +1081,9 @@ SHELL_SPECS = {
         "sh dash ksh ksh93 mksh oksh lksh posh yash ash hush".split(), BOURNE_SPEC
     ),
     "fish": FISH_SPEC,
+    "csh": CSH_SPEC,
+    "tcsh": CSH_SPEC,
+    "pwsh": PWSH_SPEC,
 }
 
 GIT_GLOBAL_SPEC = make_spec(
@@ -1827,8 +1833,7 @@ class ShellPreScanner:
         inner, end, ok = scan_balanced_parens(self.text, self.pos + 2)
         self.complete = self.complete and ok
         self.substs.append(inner)
-        marker = "$(nproc)" if in_dbl and inner == "nproc" else "$()"
-        self.out.append(marker if in_dbl else '"$()"')
+        self.out.append("$()" if in_dbl else '"$()"')
         self.pos = end
 
     def replace_arith_substs(self, inner):
@@ -2111,7 +2116,6 @@ class PosixWordSplitter:
         self.pos = 0
         self.punct = punctuation_chars
         self.last_dyn = False
-        self.last_quoted = False
         self.last_brace = False
         escaped_punct = re.escape(punctuation_chars)
         self.plain_re = re.compile("[^ \\t\\r'\"\\\\" + escaped_punct + "]+")
@@ -2139,7 +2143,6 @@ class PosixWordSplitter:
     def next_token(self):
         """Return (token, is_op, is_fd, ok), with token=None at clean EOF."""
         self.last_dyn = False
-        self.last_quoted = False
         self.last_brace = False
         self.skip_ignorable()
         if self.pos >= self.length:
@@ -2161,7 +2164,6 @@ class PosixWordSplitter:
     def read_word(self):
         """Consume one POSIX word across quotes and backslash escapes within piece bounds."""
         buf, skel = [], []
-        double_start = self.text[self.pos] == '"'
         plain, has_tok, is_dyn = True, False, False
         for _ in range(SHELL_WORD_LIMIT):
             if self.pos >= self.length or self.text[self.pos] in (self.punct + " \t\r"):
@@ -2179,7 +2181,6 @@ class PosixWordSplitter:
         skel_str = "".join(skel)
         self.last_brace = ("{" in skel_str) and has_unquoted_brace_exp(skel_str)
         self.last_dyn = is_dyn or self.last_brace
-        self.last_quoted = double_start and skel == ["q"]
         if self.pos < self.length and self.text[self.pos] not in (self.punct + " \t\r"):
             return ("".join(buf) if has_tok else None), False, False, False
         tok = "".join(buf)
@@ -2284,8 +2285,6 @@ class ShellStatementBuilder:
                 wmeta = (META_BRACE if splitter.last_brace else 0) | (
                     META_DYNAMIC if splitter.last_dyn else 0
                 )
-                if splitter.last_quoted and splitter.last_dyn:
-                    wmeta |= META_QUOTED
                 self.feed_token(tok, is_op, is_fd, wmeta)
             if not tok_ok:
                 ok = False
@@ -2695,27 +2694,89 @@ def may_expand_find_predicate(word):
     return False
 
 
-def next_shell_directory(words, directory):
-    """Snapshot the directory before queued wrappers run out of source order."""
-    idx = skip_shell_prelude(words)
-    while idx < len(words) and words[idx] in ("command", "builtin"):
+def skip_dash_flags(words, idx):
+    """Advance over builtin switches and the optional separator."""
+    while idx < min(len(words), SHELL_WORD_LIMIT) and words[idx].startswith("-"):
         idx += 1
-        while idx < len(words) and words[idx].startswith("-"):
-            idx += 1
-            if words[idx - 1] == "--":
-                break
-    if idx < len(words):
-        if words[idx] == "cd":
-            start = idx + 1
-            return resolve_conflict_cd(words[start:], directory)
-        if words[idx] in ("pushd", "popd"):
-            return ""
+        if words[idx - 1] == "--":
+            break
+    return idx
+
+
+def shell_builtin_index(words):
+    """Skip assignments and wrappers that can run a builtin in this shell."""
+    idx = skip_shell_prelude(words)
+    while idx < min(len(words), SHELL_WORD_LIMIT) and words[idx] in (
+        "command",
+        "builtin",
+    ):
+        idx = skip_dash_flags(words, idx + 1)
+    return idx
+
+
+def shell_flag_state(args, flag, enabled):
+    """Follow set and declaration switches, including short option bundles."""
+    for opt in args[:SHELL_WORD_LIMIT]:
+        if len(opt) < 2 or opt == "--" or opt[0] not in "+-":
+            break
+        if flag in opt:
+            enabled = opt[0] == "-"
+    return enabled
+
+
+def names_startup(words):
+    """Recognize assignment names without inspecting their values."""
+    return any(shell_assignment_name(word) in SHELL_STARTUP for word in words)
+
+
+def persistent_startup(words, idx, auto_export):
+    """Carry declarations and auto-exported assignments only to later statements."""
+    if idx == len(words):
+        return auto_export and names_startup(words)
+    prog = command_base_name(words[idx])
+    start = idx + 1
+    args = words[start:]
+    if prog in ("export", "readonly"):
+        return names_startup(args)
+    if prog in ("declare", "typeset"):
+        exported = auto_export or shell_flag_state(args, "x", False)
+        return exported and names_startup(args)
+    if prog == "env":
+        start = skip_dash_flags(args, 0)
+        tail = args[start:]
+        return skip_shell_prelude(tail) == len(tail) and names_startup(tail)
+    return False
+
+
+def next_shell_directory(words, directory):
+    """Invalidate locations affected by opaque commands or link creation."""
+    if not words:
+        return directory
+    prog = command_base_name(words[0])
+    if prog == "cd":
+        return resolve_conflict_cd(words[1:], directory)
+    if prog in ("pushd", "popd", "eval", "source", ".", "time"):
+        return ""
+    if prog == "ln" and any(SHELL_LINK_OPTION.match(arg) for arg in words[1:]):
+        return ""
     return directory
+
+
+def pwsh_option(tok):
+    """Accept only complete selectors and known argument-free switches."""
+    opt = tok.lower()
+    if opt in ("-c", "-command"):
+        return 1, "c"
+    if opt in ("-f", "-file"):
+        return 1, "f"
+    return (1, "") if opt.startswith("-") and opt[1:] in PWSH_SPEC["lf"] else (0, "")
 
 
 def shell_option(spec, args, idx, mode):
     """Return zero width for unknown, ambiguous or competing source flags."""
     tok = args[idx]
+    if spec is PWSH_SPEC:
+        return pwsh_option(tok)
     if tok.startswith("--"):
         return (1, mode) if tok[2:] in spec["lf"] else (0, "")
     if spec is FISH_SPEC and (tok[0] != "-" or "c" in tok[:-1]):
@@ -2744,7 +2805,7 @@ def shell_operand(spec, args, metas):
     idx, mode = 0, ""
     while idx < len(args) and idx < SHELL_WORD_LIMIT:
         tok = args[idx]
-        if spec is FISH_SPEC and mode == "c":
+        if (spec is FISH_SPEC or spec is PWSH_SPEC) and mode:
             break
         if tok in ("--", "-"):
             idx += 1
@@ -2762,23 +2823,14 @@ def check_shell_operand(spec, args, metas, idx, mode):
     """Exclude expansions that could change the selected source."""
     if has_env_split_expansion(args) or has_brace_meta(metas):
         return 0, "", "shell-dynamic"
-    if dynamic_shell_source(args, metas, idx, mode):
+    if any(m & META_DYNAMIC for m in metas[: idx + 1]):
         return 0, "", "shell-dynamic"
-    if mode == "c" and (idx == len(args) or spec is FISH_SPEC and idx + 1 != len(args)):
+    if spec is PWSH_SPEC and mode and (idx == len(args) or args[idx] == "-"):
+        return 0, "", "shell-option"
+    single = spec is FISH_SPEC or spec is PWSH_SPEC
+    if mode == "c" and (idx == len(args) or single and idx + 1 != len(args)):
         return 0, "", "shell-option"
     return idx, mode, ""
-
-
-def dynamic_shell_source(args, metas, idx, mode):
-    """Permit known data expansions only after a literal command word."""
-    if any(m & META_DYNAMIC for m in metas[:idx]):
-        return True
-    meta = word_meta_at(metas, idx)
-    if not meta & META_DYNAMIC:
-        return False
-    if mode != "c" or not meta & META_QUOTED or idx >= len(args):
-        return True
-    return not SHELL_SIMPLE_COMMAND.fullmatch(SHELL_DATA_EXPANSION.sub("@", args[idx]))
 
 
 def ordinary_shell_root(clean):
@@ -2795,7 +2847,7 @@ def plain_shell_path(name, directory):
         return False
     if not clean.startswith("/"):
         if not directory:
-            return False
+            return not SHELL_DESCRIPTOR.search(name)
         if clean.startswith("../") and not ordinary_shell_root(
             os.path.normpath("/" + clean)
         ):
@@ -2973,10 +3025,16 @@ class ShellWorklist:
         stmts, complete = lex_shell_statements(raw)
         if not complete:
             return False
+        auto_export = False
         for words, stdin_info, metas in stmts:
             if not self.enqueue_stmt(words, stdin_info, depth, metas):
                 return False
-            self.directory = next_shell_directory(words, self.directory)
+            idx = shell_builtin_index(words)
+            self.startup |= persistent_startup(words, idx, auto_export)
+            if idx < len(words) and command_base_name(words[idx]) == "set":
+                start = idx + 1
+                auto_export = shell_flag_state(words[start:], "a", auto_export)
+            self.directory = next_shell_directory(words[idx:], self.directory)
         return True
 
     def inspect_argv(self, words, metas, stdin_info, depth):
@@ -3266,9 +3324,14 @@ class ShellWorklist:
                 and args[end] not in (";", "+")
             ):
                 end += 1
-            if end > start and not self.enqueue_stmt(
+            directory = self.directory
+            if tok in ("-execdir", "-okdir"):
+                self.directory = ""
+            queued = self.enqueue_stmt(
                 args[start:end], (STDIN_NONE, ""), depth + 1, metas[start:end]
-            ):
+            )
+            self.directory = directory
+            if not queued:
                 return True
             idx = end + 1
         return False

@@ -28,7 +28,6 @@ const (
 const (
 	wordMetaBrace uint8 = 1 << iota
 	wordMetaDynamic
-	wordMetaQuoted
 )
 
 type stdinKind uint8
@@ -533,11 +532,6 @@ func classifyWordMeta(w *syntax.Word) uint8 {
 	}
 	if !wordIsStaticLiteral(w) {
 		m |= wordMetaDynamic
-		if len(w.Parts) == 1 {
-			if _, quoted := w.Parts[0].(*syntax.DblQuoted); quoted {
-				m |= wordMetaQuoted
-			}
-		}
 	}
 	return m
 }
@@ -657,7 +651,7 @@ func (e *shellExtractor) appendWordPart(out *strings.Builder, stack []lexWordPar
 		}
 	case *syntax.CmdSubst:
 		e.enqueueSubst(part.Stmts)
-		out.WriteString(e.substitutionMarker(part, cur.inDbl))
+		out.WriteString("$()")
 	case *syntax.ProcSubst:
 		e.enqueueSubst(part.Stmts)
 		out.WriteString("$()")
@@ -665,14 +659,6 @@ func (e *shellExtractor) appendWordPart(out *strings.Builder, stack []lexWordPar
 		out.WriteString(e.renderExprPart(cur.part))
 	}
 	return stack
-}
-
-// substitutionMarker retains the one supported numeric expansion for -c argument checks.
-func (e *shellExtractor) substitutionMarker(part *syntax.CmdSubst, quoted bool) string {
-	if quoted && e.sliceRawSource(part) == "$(nproc)" {
-		return "$(nproc)"
-	}
-	return "$()"
 }
 
 // scanExprSubstitutions traverses expression nodes iteratively to enqueue command/process substitutions.

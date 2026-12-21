@@ -139,6 +139,8 @@ var bashSpec = optionSpec{
 
 var bourneSpec = optionSpec{shortReq: "o", shortFlags: "abcefhiklmnprstuvx"}
 var zshSpec = optionSpec{shortReq: "o", shortFlags: "abcefhiklmnprstuvxDF"}
+var cshSpec = optionSpec{shortFlags: "cefnsVvXx"}
+var pwshSpec = optionSpec{longFlags: []string{"noprofile", "nologo", "noninteractive"}}
 var fishSpec = optionSpec{
 	shortFlags: "cilnNP",
 	longFlags:  []string{"interactive", "login", "no-config", "no-execute", "private"},
@@ -153,6 +155,10 @@ func shellOptions(prog string) *optionSpec {
 		return &bourneSpec
 	case "zsh", "rzsh":
 		return &zshSpec
+	case "csh", "tcsh":
+		return &cshSpec
+	case "pwsh":
+		return &pwshSpec
 	case "fish":
 		return &fishSpec
 	default:
