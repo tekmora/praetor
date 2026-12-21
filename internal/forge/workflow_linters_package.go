@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -213,7 +214,8 @@ type scriptQueueItem struct {
 	depth int
 }
 
-func packageScriptRunsTool(ctx context.Context, cmd shellCommand, toolLower string, pkgScripts map[string]string, makeTargets map[string]*makeTargetDef) bool {
+// packageScriptRunsTool follows package script calls through a bounded queue.
+func packageScriptRunsTool(ctx context.Context, cmd shellCommand, tool config.DeclaredLinter, pkgScripts map[string]string, makeTargets map[string]*makeTargetDef) bool {
 	initialScript, ok := parsePackageScriptInvocation(cmd.program, cmd.args)
 	if !ok || pkgScripts[initialScript] == "" {
 		return false
@@ -238,43 +240,34 @@ func packageScriptRunsTool(ctx context.Context, cmd shellCommand, toolLower stri
 		if !exists || strings.TrimSpace(content) == "" {
 			continue
 		}
-		if scriptContentRunsTool(ctx, content, toolLower, makeTargets, pkgScripts) {
+		commands := linterCommands(content)
+		if scriptContentRunsTool(ctx, commands, tool, makeTargets, pkgScripts) {
 			return true
 		}
-		queue = enqueueChainedScripts(queue, content, item.depth, visited)
+		queue = enqueueChainedScripts(queue, commands, item.depth, visited)
 	}
 	return false
 }
 
-func scriptContentRunsTool(ctx context.Context, scriptContent, toolLower string, makeTargets map[string]*makeTargetDef, pkgScripts map[string]string) bool {
-	fields, err := scriptFields(scriptContent)
-	if err != nil {
-		return false
-	}
-	cmds := scriptCommands(fields)
-	for i := 0; i < len(cmds) && i < maxRunScriptFields; i++ {
-		shCmd := parseShellCommand(cmds[i])
-		if directCommandRunsTool(shCmd, toolLower, pkgScripts) {
+// scriptContentRunsTool checks direct invocations and make targets in a package script.
+func scriptContentRunsTool(ctx context.Context, commands []shellCommand, tool config.DeclaredLinter, makeTargets map[string]*makeTargetDef, pkgScripts map[string]string) bool {
+	for _, shCmd := range commands {
+		if directCommandRunsTool(shCmd, tool, pkgScripts) {
 			return true
 		}
-		if shCmd.program == "make" && makeTargets != nil && makeRunsTool(ctx, shCmd, toolLower, makeTargets) {
+		if shCmd.program == "make" && makeTargets != nil && makeRunsTool(ctx, shCmd, tool, makeTargets) {
 			return true
 		}
 	}
 	return false
 }
 
-func enqueueChainedScripts(queue []scriptQueueItem, scriptContent string, depth int, visited map[string]bool) []scriptQueueItem {
+// enqueueChainedScripts adds the next script names from the same parsed commands.
+func enqueueChainedScripts(queue []scriptQueueItem, commands []shellCommand, depth int, visited map[string]bool) []scriptQueueItem {
 	if depth >= maxScriptChainDepth {
 		return queue
 	}
-	fields, err := scriptFields(scriptContent)
-	if err != nil {
-		return queue
-	}
-	cmds := scriptCommands(fields)
-	for i := 0; i < len(cmds) && i < maxRunScriptFields; i++ {
-		shCmd := parseShellCommand(cmds[i])
+	for _, shCmd := range commands {
 		next, ok := parsePackageScriptInvocation(shCmd.program, shCmd.args)
 		if ok && !visited[next] {
 			queue = append(queue, scriptQueueItem{name: next, depth: depth + 1})

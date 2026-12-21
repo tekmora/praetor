@@ -104,13 +104,13 @@ func AuditDeclaredLinters(ctx context.Context, opts DeclaredLintersOptions) (str
 		return handleNoneApplicable(entries, skipLines)
 	}
 
-	missing, err := checkMissingWorkflowLinters(ctx, opts.RootDir, applicable)
+	missing, fault, err := checkMissingWorkflowLinters(ctx, opts.RootDir, applicable)
 	if err != nil {
 		return strings.Join(skipLines, "\n"), fmt.Errorf("[FAIL] %s: cannot inspect workflows: %w", declaredLintersGate, err)
 	}
 
 	if hasDeclaredLinter(declared, "gitleaks") {
-		if err := checkGitleaksWorkflowLogOpts(ctx, opts.RootDir); err != nil {
+		if err := checkGitleaksWorkflowLogOpts(fault); err != nil {
 			return strings.Join(skipLines, "\n"), err
 		}
 	}
@@ -136,11 +136,8 @@ func hasDeclaredLinter(declared []config.DeclaredLinter, name string) bool {
 	return false
 }
 
-func checkGitleaksWorkflowLogOpts(ctx context.Context, rootDir string) error {
-	fault, err := forge.FindGitleaksHistoryScanWithoutMinusM(ctx, rootDir)
-	if err != nil {
-		return fmt.Errorf("[FAIL] %s: cannot inspect workflows: %w", declaredLintersGate, err)
-	}
+// checkGitleaksWorkflowLogOpts identifies a faulty history scan by step name or position.
+func checkGitleaksWorkflowLogOpts(fault *forge.FaultyGitleaksStep) error {
 	if fault != nil {
 		stepLabel := fault.StepName
 		if stepLabel != "" {
@@ -185,29 +182,23 @@ func filterApplicableLinters(declared []config.DeclaredLinter, inputs repoLinter
 	return applicable, skipLines
 }
 
-func checkMissingWorkflowLinters(ctx context.Context, rootDir string, applicable []config.DeclaredLinter) ([]config.DeclaredLinter, error) {
-	names := make([]string, 0, len(applicable))
-	for _, l := range applicable {
-		names = append(names, l.Name)
-	}
-	present, err := forge.MeasureWorkflowLinters(ctx, rootDir, names)
+// checkMissingWorkflowLinters resolves hook commands against the same workflow scan
+// that measured primary linters, equivalents and Gitleaks history options.
+func checkMissingWorkflowLinters(ctx context.Context, rootDir string, applicable []config.DeclaredLinter) ([]config.DeclaredLinter, *forge.FaultyGitleaksStep, error) {
+	scan, err := forge.MeasureWorkflowLinters(ctx, rootDir, applicable)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	viaHooks, err := hookRunLinters(ctx, rootDir, names)
-	if err != nil {
-		return nil, err
-	}
-	for name := range viaHooks {
-		present[name] = true
+	if err := markHookLinters(ctx, rootDir, scan.HookRuns, applicable, scan.Present); err != nil {
+		return nil, nil, err
 	}
 	var missing []config.DeclaredLinter
 	for _, l := range applicable {
-		if !present[l.Name] {
+		if !scan.Present[l.Name] {
 			missing = append(missing, l)
 		}
 	}
-	return missing, nil
+	return missing, scan.GitleaksFault, nil
 }
 
 type repoLinterInputs struct {
@@ -614,12 +605,28 @@ func judgeDeclaredLinters(missing []config.DeclaredLinter, entries []config.Exce
 	return judged
 }
 
+// acceptedLinters formats a declaration as its primary name joined with its equivalents,
+// one label per equivalent naming program and mode (e.g. "checkov or trivy config").
+func acceptedLinters(linter config.DeclaredLinter) string {
+	if len(linter.Equivalents) == 0 {
+		return linter.Name
+	}
+	names := []string{linter.Name}
+	for _, equivalent := range linter.Equivalents {
+		names = append(names, strings.TrimSpace(equivalent.Program+" "+equivalent.Mode))
+	}
+	return strings.Join(names, " or ") + " (exception key: " + linter.Name + ")"
+}
+
+// failure formats the verdict for unexcused missing linters and stale exception entries.
+// Each unexcused linter is named with its declaration source; each expired entry is named
+// with its expiry and the corrective action; each stale entry is reported by rule.
 func (j declaredLintersJudgement) failure() string {
 	lines := make([]string, 0, len(j.unexcused)*2+2)
 	if len(j.unexcused) > 0 {
 		lines = append(lines, fmt.Sprintf("[FAIL] %s: %d declared linter(s) not run by any workflow:", declaredLintersGate, len(j.unexcused)))
 		for _, u := range j.unexcused {
-			lines = append(lines, fmt.Sprintf("  - %s: declared by %s, not run by any workflow", u.Name, u.Source))
+			lines = append(lines, fmt.Sprintf("  - %s: declared by %s, not run by any workflow", acceptedLinters(u), u.Source))
 		}
 		for _, u := range j.unexcused {
 			if exp, ok := j.expired[u.Name]; ok {

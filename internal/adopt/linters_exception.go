@@ -51,6 +51,7 @@ func (s *adoptSession) reconcileDeclaredLintersExceptions(ctx context.Context) e
 	return s.syncDeclaredLintersExceptions(ctx, full, missing)
 }
 
+// measureMissingDeclaredLinters uses the audit's applicability and workflow evidence for exception reconciliation.
 func (s *adoptSession) measureMissingDeclaredLinters(ctx context.Context, policy *config.EffectivePolicy) ([]config.DeclaredLinter, error) {
 	declared, err := policy.DeclaredLinters(ctx)
 	if err != nil {
@@ -67,7 +68,8 @@ func (s *adoptSession) measureMissingDeclaredLinters(ctx context.Context, policy
 	if len(applicable) == 0 {
 		return nil, nil
 	}
-	return checkMissingWorkflowLinters(ctx, s.repoPath, applicable)
+	missing, _, err := checkMissingWorkflowLinters(ctx, s.repoPath, applicable)
+	return missing, err
 }
 
 func (s *adoptSession) syncDeclaredLintersExceptions(ctx context.Context, full string, missing []config.DeclaredLinter) error {

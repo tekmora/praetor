@@ -7,6 +7,8 @@ package forge
 import (
 	"context"
 	"testing"
+
+	"github.com/cordanaLLM/praetor/internal/config"
 )
 
 func cmdFromLine(t *testing.T, line string) shellCommand {
@@ -70,7 +72,7 @@ func TestCommandRunsTool_ScriptTools(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := cmdFromLine(t, tc.line)
-			got := commandRunsTool(ctx, cmd, tc.tool, nil, nil)
+			got := commandRunsTool(ctx, cmd, config.DeclaredLinter{Name: tc.tool}, nil, nil)
 			if got != tc.wantMatch {
 				t.Fatalf("commandRunsTool(%q, %q) = %v; want %v", tc.line, tc.tool, got, tc.wantMatch)
 			}
@@ -179,7 +181,7 @@ func TestCommandRunsTool_GoRunners(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := cmdFromLine(t, tc.line)
-			got := commandRunsTool(ctx, cmd, tc.tool, nil, nil)
+			got := commandRunsTool(ctx, cmd, config.DeclaredLinter{Name: tc.tool}, nil, nil)
 			if got != tc.wantMatch {
 				t.Fatalf("commandRunsTool(%q, %q) = %v; want %v", tc.line, tc.tool, got, tc.wantMatch)
 			}
@@ -280,7 +282,7 @@ func TestCommandRunsTool_OptionNamedAfterTool(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := cmdFromLine(t, tc.line)
-			got := commandRunsTool(ctx, cmd, tc.tool, nil, nil)
+			got := commandRunsTool(ctx, cmd, config.DeclaredLinter{Name: tc.tool}, nil, nil)
 			if got != tc.wantMatch {
 				t.Fatalf("commandRunsTool(%q, %q) = %v; want %v", tc.line, tc.tool, got, tc.wantMatch)
 			}
@@ -356,7 +358,7 @@ func TestCommandRunsTool_RunnerSpecs(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := cmdFromLine(t, tc.line)
-			got := commandRunsTool(ctx, cmd, tc.tool, nil, nil)
+			got := commandRunsTool(ctx, cmd, config.DeclaredLinter{Name: tc.tool}, nil, nil)
 			if got != tc.wantMatch {
 				t.Fatalf("commandRunsTool(%q, %q) = %v; want %v", tc.line, tc.tool, got, tc.wantMatch)
 			}
@@ -438,9 +440,39 @@ func TestCommandRunsTool_WrapperPrograms(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := cmdFromLine(t, tc.line)
-			got := commandRunsTool(ctx, cmd, tc.tool, nil, nil)
+			got := commandRunsTool(ctx, cmd, config.DeclaredLinter{Name: tc.tool}, nil, nil)
 			if got != tc.wantMatch {
 				t.Fatalf("commandRunsTool(%q, %q) = %v; want %v", tc.line, tc.tool, got, tc.wantMatch)
+			}
+		})
+	}
+}
+
+// TestMeasureWorkflowLinters_EquivalentRecipes checks that runner expansion preserves
+// both the mode and the exit code while still crediting the separate program declaration.
+func TestMeasureWorkflowLinters_EquivalentRecipes(t *testing.T) {
+	candidates := []config.DeclaredLinter{
+		{Name: "checkov", Equivalents: []config.LinterEquivalent{{Program: "trivy", Mode: "config", ExitCode: "1"}}},
+		{Name: "trivy"},
+	}
+	for _, tc := range []struct {
+		name, command string
+		want          bool
+	}{
+		{"make target", "make scan", true},
+		{"chained package scripts", "npm run scan", true},
+		{"nonbinding package script", "npm run report", false},
+		{"wrong container mode", "podman run --rm -- aquasec/trivy:1 fs --exit-code 1 .", false},
+		{"wrapped image", "xargs -n 1 docker run -v src:/src -- aquasec/trivy:1 config --exit-code=1", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeTestPackageJSON(t, root, "Makefile", "scan:\n\ttrivy config --exit-code 1 .\n")
+			writeTestPackageJSON(t, root, "package.json", `{"scripts":{"scan":"npm run lint","lint":"trivy config --exit-code 1 .","report":"trivy config ."}}`)
+			writeTestPackageJSON(t, root, ".github/workflows/ci.yml", "jobs:\n  lint:\n    runs-on: ubuntu-latest\n    steps:\n      - run: "+tc.command+"\n")
+			got, err := MeasureWorkflowLinters(t.Context(), root, candidates)
+			if err != nil || !got.Present["trivy"] || got.Present["checkov"] != tc.want {
+				t.Fatalf("got %+v, %v, want trivy and checkov=%t", got, err, tc.want)
 			}
 		})
 	}

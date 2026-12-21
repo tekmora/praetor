@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
+	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/ghworkflow"
 	"github.com/cordanaLLM/praetor/internal/util"
@@ -29,107 +31,149 @@ const maxMakeTargets = 64
 // maxLogicalLines bounds the logical lines parsed from one Makefile (HISS-02).
 const maxLogicalLines = 4096
 
-// MeasureWorkflowLinters inspects every workflow document directly under .github/workflows in
-// repoPath and reports which candidate linters are run by at least one runnable step. A step
-// counts as running a linter when its run: or uses: names the tool, a runner executes it, or
-// a root Makefile target (or its prerequisites) runs it.
-func MeasureWorkflowLinters(ctx context.Context, repoPath string, candidates []string) (map[string]bool, error) {
-	if ctx == nil {
-		return nil, errors.New("measure workflow linters requires a context")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if len(candidates) == 0 {
-		return make(map[string]bool), nil
-	}
-	if len(candidates) > maxLinterCandidates {
-		return nil, fmt.Errorf("linter candidates count exceeds %d", maxLinterCandidates)
-	}
-
-	files, err := readWorkflowFiles(ctx, repoPath)
-	if err != nil {
-		return nil, err
-	}
-
-	makeTargets := readRootMakefile(ctx, repoPath)
-	golangciEnabled, hasGolangci := readGolangciConfig(ctx, repoPath)
-	present := make(map[string]bool, len(candidates))
-	golangciRuns := false
-
-	if err := scanWorkflowFiles(ctx, repoPath, files, candidates, makeTargets, present, &golangciRuns); err != nil {
-		return nil, err
-	}
-
-	if golangciRuns && hasGolangci {
-		applyGolangciPresent(candidates, golangciEnabled, present)
-	}
-
-	return present, nil
+// WorkflowLinters records the evidence for the declared-linter audit from one workflow scan.
+type WorkflowLinters struct {
+	Present       map[string]bool
+	HookRuns      []HookRun
+	GitleaksFault *FaultyGitleaksStep
 }
 
-func scanWorkflowFiles(ctx context.Context, repoPath string, files []workflowFile, candidates []string, makeTargets map[string]*makeTargetDef, present map[string]bool, golangciRuns *bool) error {
-	pkgCache := newPackageScriptsCache()
+type linterScan struct {
+	WorkflowLinters
+	candidates   []config.DeclaredLinter
+	makeTargets  map[string]*makeTargetDef
+	pkgCache     *packageScriptsCache
+	golangciRuns bool
+}
+
+// MeasureWorkflowLinters reads each workflow once. A binding step can run a declared
+// linter directly, through a runner or recipe, or through a mode-specific equivalent.
+// Hook runs are returned for the caller to resolve against the repository's hook files.
+func MeasureWorkflowLinters(ctx context.Context, repoPath string, candidates []config.DeclaredLinter) (WorkflowLinters, error) {
+	if ctx == nil {
+		return WorkflowLinters{}, errors.New("measure workflow linters requires a context")
+	}
+	if err := ctx.Err(); err != nil {
+		return WorkflowLinters{}, err
+	}
+	if len(candidates) == 0 {
+		return WorkflowLinters{Present: make(map[string]bool)}, nil
+	}
+	if len(candidates) > maxLinterCandidates {
+		return WorkflowLinters{}, fmt.Errorf("linter candidates count exceeds %d", maxLinterCandidates)
+	}
+	files, err := readWorkflowFiles(ctx, repoPath)
+	if err != nil {
+		return WorkflowLinters{}, err
+	}
+	scan := linterScan{
+		WorkflowLinters: WorkflowLinters{Present: make(map[string]bool, len(candidates))},
+		candidates:      candidates,
+		makeTargets:     readRootMakefile(ctx, repoPath),
+		pkgCache:        newPackageScriptsCache(),
+	}
 	for i := 0; i < len(files) && i < maxWorkflowFiles; i++ {
-		if err := ctx.Err(); err != nil {
+		if err := scan.scanWorkflow(ctx, repoPath, files[i]); err != nil {
+			return WorkflowLinters{}, err
+		}
+	}
+	if scan.golangciRuns {
+		scan.applyGolangciPresent(ctx, repoPath)
+	}
+	return scan.WorkflowLinters, nil
+}
+
+// scanWorkflow shares one parsed document across all checks, visiting jobs in ID order.
+func (scan *linterScan) scanWorkflow(ctx context.Context, repoPath string, file workflowFile) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	spec, err := ghworkflow.Parse(file.Data)
+	if err != nil {
+		return fmt.Errorf("workflow %s: %w", file.Name, err)
+	}
+	ids := ghworkflow.SortedJobIDs(spec.Jobs)
+	for i := 0; i < len(ids) && i < ghworkflow.MaxJobsPerFile; i++ {
+		job := spec.Jobs[ids[i]]
+		if !BindingWorkflowRun(job.If, job.ContinueOnError) {
+			continue
+		}
+		if err := scan.scanJobSteps(ctx, repoPath, file.Name, job); err != nil {
 			return err
 		}
-		spec, err := ghworkflow.Parse(files[i].Data)
-		if err != nil {
-			return fmt.Errorf("workflow %s: %w", files[i].Name, err)
-		}
-		scanWorkflowSteps(ctx, repoPath, spec, candidates, makeTargets, pkgCache, present, golangciRuns)
 	}
 	return nil
 }
 
-func applyGolangciPresent(candidates []string, golangciEnabled map[string]bool, present map[string]bool) {
-	for c := 0; c < len(candidates) && c < maxLinterCandidates; c++ {
-		tool := candidates[c]
-		if !present[tool] && golangciEnabled[strings.ToLower(tool)] {
-			present[tool] = true
+// BindingWorkflowRun reports whether a job or step can run and its failure counts.
+func BindingWorkflowRun(condition, continueOnError string) bool {
+	return !ghworkflow.NeverRuns(condition) && !advisoryJob(continueOnError)
+}
+
+// applyGolangciPresent credits enabled sublinters only after a golangci-lint invocation.
+func (scan *linterScan) applyGolangciPresent(ctx context.Context, repoPath string) {
+	enabled, ok := readGolangciConfig(ctx, repoPath)
+	if !ok {
+		return
+	}
+	for _, candidate := range scan.candidates {
+		if enabled[strings.ToLower(candidate.Name)] {
+			scan.Present[candidate.Name] = true
 		}
 	}
 }
 
-func scanSingleStep(ctx context.Context, repoPath string, step ghworkflow.Step, candidates []string, makeTargets map[string]*makeTargetDef, pkgCache *packageScriptsCache, present map[string]bool, golangciRuns *bool) {
-	if ghworkflow.NeverRuns(step.If) || advisoryJob(step.ContinueOnError) {
-		return
+// scanJobSteps shares each binding step's commands with the hook and Gitleaks checks.
+func (scan *linterScan) scanJobSteps(ctx context.Context, repoPath, name string, job ghworkflow.Job) error {
+	for i := 0; i < len(job.Steps) && i < ghworkflow.MaxStepsPerJob; i++ {
+		step := job.Steps[i]
+		if !BindingWorkflowRun(step.If, step.ContinueOnError) {
+			continue
+		}
+		commands := linterCommands(step.Run)
+		scan.recordHookRuns(step, commands)
+		if len(scan.HookRuns) > maxHookRuns {
+			return fmt.Errorf("workflows run the hook runner in more than %d steps", maxHookRuns)
+		}
+		if scan.GitleaksFault == nil && slices.ContainsFunc(commands, isGitleaksHistoryScanWithoutMinusM) {
+			scan.GitleaksFault = &FaultyGitleaksStep{WorkflowPath: ghworkflow.Dir + "/" + name, StepName: step.Name, StepIndex: i + 1}
+		}
+		scripts := scan.pkgCache.get(ctx, repoPath, step.WorkingDirectory)
+		scan.scanSingleStep(ctx, step, commands, scripts)
 	}
-	pkgScripts := pkgCache.get(ctx, repoPath, step.WorkingDirectory)
-	if !*golangciRuns && stepRunsTool(ctx, step, "golangci-lint", makeTargets, pkgScripts) {
-		*golangciRuns = true
+	return nil
+}
+
+// scanSingleStep records each declaration once, under its original exception key.
+func (scan *linterScan) scanSingleStep(ctx context.Context, step ghworkflow.Step, commands []shellCommand, scripts map[string]string) {
+	if !scan.golangciRuns && stepRunsTool(ctx, step, commands, config.DeclaredLinter{Name: "golangci-lint"}, scan.makeTargets, scripts) {
+		scan.golangciRuns = true
 	}
-	for c := 0; c < len(candidates) && c < maxLinterCandidates; c++ {
-		tool := candidates[c]
-		if !present[tool] && stepRunsTool(ctx, step, tool, makeTargets, pkgScripts) {
-			present[tool] = true
+	for _, candidate := range scan.candidates {
+		if !scan.Present[candidate.Name] && stepRunsTool(ctx, step, commands, candidate, scan.makeTargets, scripts) {
+			scan.Present[candidate.Name] = true
 		}
 	}
 }
 
-func scanJobSteps(ctx context.Context, repoPath string, job ghworkflow.Job, candidates []string, makeTargets map[string]*makeTargetDef, pkgCache *packageScriptsCache, present map[string]bool, golangciRuns *bool) {
-	if ghworkflow.NeverRuns(job.If) || advisoryJob(job.ContinueOnError) {
-		return
-	}
-	for s := 0; s < len(job.Steps) && s < ghworkflow.MaxStepsPerJob; s++ {
-		scanSingleStep(ctx, repoPath, job.Steps[s], candidates, makeTargets, pkgCache, present, golangciRuns)
-	}
-}
-
-func scanWorkflowSteps(ctx context.Context, repoPath string, spec ghworkflow.Spec, candidates []string, makeTargets map[string]*makeTargetDef, pkgCache *packageScriptsCache, present map[string]bool, golangciRuns *bool) {
-	for _, job := range spec.Jobs {
-		scanJobSteps(ctx, repoPath, job, candidates, makeTargets, pkgCache, present, golangciRuns)
-	}
-}
-
-// stepRunsTool reports whether step's run: or uses: names the tool or runs it via a runner form or makefile target.
-func stepRunsTool(ctx context.Context, step ghworkflow.Step, tool string, makeTargets map[string]*makeTargetDef, pkgScripts map[string]string) bool {
-	if step.Uses != "" && stepActionRunsTool(step.Uses, tool) {
+// stepRunsTool checks the action inputs or the commands of one binding step.
+func stepRunsTool(ctx context.Context, step ghworkflow.Step, commands []shellCommand, tool config.DeclaredLinter, makeTargets map[string]*makeTargetDef, pkgScripts map[string]string) bool {
+	if step.Uses != "" && actionRunsLinter(step, tool) {
 		return true
 	}
-	if step.Run != "" && scriptRunsTool(ctx, step.Run, tool, makeTargets, pkgScripts) {
+	return scriptRunsTool(ctx, commands, tool, makeTargets, pkgScripts)
+}
+
+// actionRunsLinter requires the exact action and both inputs for an equivalent.
+func actionRunsLinter(step ghworkflow.Step, tool config.DeclaredLinter) bool {
+	if stepActionRunsTool(step.Uses, tool.Name) {
 		return true
+	}
+	action := actionPath(step.Uses)
+	for _, eq := range tool.Equivalents {
+		if action == eq.Action && stepInput(step, eq.ModeInput) == eq.Mode && stepInput(step, "exit-code") == eq.ExitCode {
+			return true
+		}
 	}
 	return false
 }
@@ -161,40 +205,79 @@ func matchesDashWord(s, t string) bool {
 	return strings.HasPrefix(s, t+"-") || strings.HasSuffix(s, "-"+t) || strings.Contains(s, "-"+t+"-")
 }
 
-func scriptRunsTool(ctx context.Context, run, tool string, makeTargets map[string]*makeTargetDef, pkgScripts map[string]string) bool {
+// linterCommands parses a run block once for the linter, hook and history checks.
+func linterCommands(run string) []shellCommand {
+	if run == "" {
+		return nil
+	}
 	fields, err := scriptFields(run)
 	if err != nil {
-		return false
+		return nil
 	}
-	commands := scriptCommands(fields)
-	toolLower := strings.ToLower(tool)
+	words := scriptCommands(fields)
+	commands := make([]shellCommand, len(words))
+	for i := 0; i < len(words) && i < maxRunScriptFields; i++ {
+		commands[i] = parseShellCommand(words[i])
+	}
+	return commands
+}
+
+// scriptRunsTool matches a declaration against the parsed commands of a step or hook.
+func scriptRunsTool(ctx context.Context, commands []shellCommand, tool config.DeclaredLinter, makeTargets map[string]*makeTargetDef, pkgScripts map[string]string) bool {
+	tool.Name = strings.ToLower(tool.Name)
 	for i := 0; i < len(commands) && i < maxRunScriptFields; i++ {
-		cmd := parseShellCommand(commands[i])
-		if commandRunsTool(ctx, cmd, toolLower, makeTargets, pkgScripts) {
+		if commandRunsTool(ctx, commands[i], tool, makeTargets, pkgScripts) {
 			return true
 		}
 	}
 	return false
 }
 
-func directProgramRunsTool(cmd shellCommand, toolLower string, pkgScripts map[string]string) bool {
-	if cmd.program == toolLower {
-		return true
+// programArgs keeps the arguments attached to the invocation that established the program.
+func programArgs(cmd shellCommand, program string) ([]string, bool) {
+	if cmd.program == program {
+		return cmd.args, true
 	}
-	if checkRunnerTool(cmd, toolLower, pkgScripts) {
-		return true
+	if cmd.program == "docker" || cmd.program == "podman" {
+		return containerToolArgs(cmd.args, program)
 	}
-	return checkScriptTool(cmd, toolLower)
+	return nil, false
 }
 
-func directCommandRunsTool(cmd shellCommand, toolLower string, pkgScripts map[string]string) bool {
+// directProgramRunsTool checks equivalents only when the program arguments are known.
+func directProgramRunsTool(cmd shellCommand, tool config.DeclaredLinter, pkgScripts map[string]string) bool {
+	if _, ok := programArgs(cmd, tool.Name); ok {
+		return true
+	}
+	for _, eq := range tool.Equivalents {
+		if args, ok := programArgs(cmd, eq.Program); ok && equivalentArgs(args, eq) {
+			return true
+		}
+	}
+	return checkRunnerTool(cmd, tool.Name, pkgScripts) || checkScriptTool(cmd, tool.Name)
+}
+
+// equivalentArgs requires the mode and a binding exit code on the same invocation.
+func equivalentArgs(args []string, eq config.LinterEquivalent) bool {
+	if len(args) == 0 || args[0] != eq.Mode {
+		return false
+	}
+	if end := slices.Index(args, "--"); end >= 0 {
+		args = args[:end]
+	}
+	values := flagValues(args, "--exit-code")
+	return len(values) == 1 && values[0] == eq.ExitCode
+}
+
+// directCommandRunsTool follows bounded wrappers and find execution clauses.
+func directCommandRunsTool(cmd shellCommand, tool config.DeclaredLinter, pkgScripts map[string]string) bool {
 	curr := cmd
-	for step := 0; step < 4; step++ {
-		if directProgramRunsTool(curr, toolLower, pkgScripts) {
+	for step := 0; step < maxCommandUnwraps; step++ {
+		if directProgramRunsTool(curr, tool, pkgScripts) {
 			return true
 		}
 		if curr.program == "find" {
-			return findExecRunsTool(curr.args, toolLower, pkgScripts)
+			return findExecRunsTool(curr.args, tool, pkgScripts)
 		}
 		words, ok := unwrapWrapper(curr)
 		if !ok || len(words) == 0 {
@@ -205,14 +288,15 @@ func directCommandRunsTool(cmd shellCommand, toolLower string, pkgScripts map[st
 	return false
 }
 
-func commandRunsTool(ctx context.Context, cmd shellCommand, toolLower string, makeTargets map[string]*makeTargetDef, pkgScripts map[string]string) bool {
-	if directCommandRunsTool(cmd, toolLower, pkgScripts) {
+// commandRunsTool also follows repository make targets and package scripts.
+func commandRunsTool(ctx context.Context, cmd shellCommand, tool config.DeclaredLinter, makeTargets map[string]*makeTargetDef, pkgScripts map[string]string) bool {
+	if directCommandRunsTool(cmd, tool, pkgScripts) {
 		return true
 	}
 	if cmd.program == "make" && makeTargets != nil {
-		return makeRunsTool(ctx, cmd, toolLower, makeTargets)
+		return makeRunsTool(ctx, cmd, tool, makeTargets)
 	}
-	if len(pkgScripts) > 0 && packageScriptRunsTool(ctx, cmd, toolLower, pkgScripts, makeTargets) {
+	if len(pkgScripts) > 0 && packageScriptRunsTool(ctx, cmd, tool, pkgScripts, makeTargets) {
 		return true
 	}
 	return false
@@ -249,6 +333,7 @@ func checkCargoRunner(args []string, toolLower string) bool {
 	return strings.HasPrefix(args[0], "+") && len(args) > 1 && args[1] == "clippy"
 }
 
+// checkRunnerTool recognizes package and language runners that name the primary tool.
 func checkRunnerTool(cmd shellCommand, toolLower string, pkgScripts map[string]string) bool {
 	switch cmd.program {
 	case "go":
@@ -267,8 +352,6 @@ func checkRunnerTool(cmd shellCommand, toolLower string, pkgScripts map[string]s
 		return checkYarnRunner(cmd.args, toolLower, pkgScripts)
 	case "bun":
 		return checkBunRunner(cmd.args, toolLower)
-	case "docker", "podman":
-		return checkContainerRun(cmd.args, toolLower)
 	default:
 		return false
 	}
@@ -560,28 +643,40 @@ func checkPnpmRunner(args []string, toolLower string) bool {
 	return base == toolLower || matchesDashWord(base, toolLower)
 }
 
-func checkContainerRun(args []string, toolLower string) bool {
-	rest := argsAfterWord(args, "run")
-	if len(rest) == 0 {
-		return false
+// containerDoubleDashArgs extracts remaining arguments after `-- <image>`.
+func containerDoubleDashArgs(rest []string, i int, tool string) ([]string, bool) {
+	if i+1 < len(rest) && containerImageMatches(rest[i+1], tool) {
+		return rest[i+2:], true
 	}
+	return nil, false
+}
+
+// advanceDockerOption advances the index past a Docker option and any separate value argument.
+func advanceDockerOption(rest []string, i int) int {
+	if !strings.Contains(rest[i], "=") && isDockerValOption(rest[i]) && i+1 < len(rest) {
+		return i + 1
+	}
+	return i
+}
+
+// containerToolArgs returns only arguments after the matching Docker or Podman image.
+func containerToolArgs(args []string, tool string) ([]string, bool) {
+	rest := argsAfterWord(args, "run")
 	for i := 0; i < len(rest) && i < maxRunScriptFields; i++ {
 		arg := rest[i]
 		if arg == "--" {
-			if i+1 < len(rest) {
-				return containerImageMatches(rest[i+1], toolLower)
-			}
-			return false
+			return containerDoubleDashArgs(rest, i, tool)
 		}
 		if strings.HasPrefix(arg, "-") {
-			if !strings.Contains(arg, "=") && isDockerValOption(arg) && i+1 < len(rest) {
-				i++
-			}
+			i = advanceDockerOption(rest, i)
 			continue
 		}
-		return containerImageMatches(arg, toolLower)
+		if containerImageMatches(arg, tool) {
+			return rest[i+1:], true
+		}
+		return nil, false
 	}
-	return false
+	return nil, false
 }
 
 func containerImageMatches(image, toolLower string) bool {
@@ -604,9 +699,10 @@ func isDockerValOption(opt string) bool {
 	return false
 }
 
-func execSliceRunsTool(execArgs []string, toolLower string, pkgScripts map[string]string) bool {
+// execSliceRunsTool checks the command after a find execution flag and one optional wrapper.
+func execSliceRunsTool(execArgs []string, tool config.DeclaredLinter, pkgScripts map[string]string) bool {
 	subCmd := parseShellCommand(execArgs)
-	if directProgramRunsTool(subCmd, toolLower, pkgScripts) {
+	if directProgramRunsTool(subCmd, tool, pkgScripts) {
 		return true
 	}
 	unwrap, ok := unwrapWrapper(subCmd)
@@ -614,17 +710,18 @@ func execSliceRunsTool(execArgs []string, toolLower string, pkgScripts map[strin
 		return false
 	}
 	innerCmd := parseShellCommand(unwrap)
-	return directProgramRunsTool(innerCmd, toolLower, pkgScripts)
+	return directProgramRunsTool(innerCmd, tool, pkgScripts)
 }
 
 func isFindExecArg(arg string) bool {
 	return arg == "-exec" || arg == "-execdir"
 }
 
-func findExecRunsTool(args []string, toolLower string, pkgScripts map[string]string) bool {
+// findExecRunsTool considers each -exec or -execdir clause in the command.
+func findExecRunsTool(args []string, tool config.DeclaredLinter, pkgScripts map[string]string) bool {
 	for i := 0; i < len(args) && i < maxRunScriptFields; i++ {
 		if isFindExecArg(args[i]) && i+1 < len(args) {
-			if execSliceRunsTool(args[i+1:], toolLower, pkgScripts) {
+			if execSliceRunsTool(args[i+1:], tool, pkgScripts) {
 				return true
 			}
 		}
@@ -1090,24 +1187,20 @@ type makeQueueItem struct {
 	depth  int
 }
 
-func recipeRunsTool(recipe, toolLower string) bool {
-	fields, err := scriptFields(recipe)
-	if err != nil {
-		return false
-	}
-	cmds := scriptCommands(fields)
-	for _, c := range cmds {
-		shCmd := parseShellCommand(c)
-		if directCommandRunsTool(shCmd, toolLower, nil) {
+// recipeRunsTool checks direct commands without following another make invocation.
+func recipeRunsTool(recipe string, tool config.DeclaredLinter) bool {
+	for _, shCmd := range linterCommands(recipe) {
+		if directCommandRunsTool(shCmd, tool, nil) {
 			return true
 		}
 	}
 	return false
 }
 
-func targetRecipesRunTool(recipes []string, toolLower string) bool {
+// targetRecipesRunTool checks the expanded recipes of a single make target.
+func targetRecipesRunTool(recipes []string, tool config.DeclaredLinter) bool {
 	for _, recipe := range recipes {
-		if recipeRunsTool(recipe, toolLower) {
+		if recipeRunsTool(recipe, tool) {
 			return true
 		}
 	}
@@ -1134,7 +1227,8 @@ func initMakeQueue(targets []string) []makeQueueItem {
 	return queue
 }
 
-func makeRunsTool(ctx context.Context, cmd shellCommand, toolLower string, targets map[string]*makeTargetDef) bool {
+// makeRunsTool follows a bounded queue of targets and prerequisites, visiting each once.
+func makeRunsTool(ctx context.Context, cmd shellCommand, tool config.DeclaredLinter, targets map[string]*makeTargetDef) bool {
 	initialTargets := parseMakeTargets(cmd.args)
 	if len(initialTargets) == 0 {
 		return false
@@ -1159,7 +1253,7 @@ func makeRunsTool(ctx context.Context, cmd shellCommand, toolLower string, targe
 		if def == nil {
 			continue
 		}
-		if targetRecipesRunTool(def.recipes, toolLower) {
+		if targetRecipesRunTool(def.recipes, tool) {
 			return true
 		}
 		queue = enqueuePrerequisites(queue, def.prerequisites, item.depth, visited)
