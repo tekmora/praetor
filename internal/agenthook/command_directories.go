@@ -95,6 +95,9 @@ func gitDirectories(words []string, base string) []commandTarget {
 
 func envDirectories(words []string, start int, base string) (int, string, []commandTarget) {
 	var targets []commandTarget
+	// Count every operand for the workspace bound. Only the last one sets
+	// the command directory, and it is relative to the invocation directory.
+	invocationDir := base
 	i := start
 	for ; i < len(words); i++ {
 		option, value, next := directoryOption(words, i)
@@ -106,7 +109,7 @@ func envDirectories(words []string, start int, base string) (int, string, []comm
 		}
 		i = next
 		if option == "-C" || option == "--chdir" {
-			base = targetDirectory(value, base)
+			base = targetDirectory(value, invocationDir)
 			targets = append(targets, commandTarget{dir: base})
 		}
 	}

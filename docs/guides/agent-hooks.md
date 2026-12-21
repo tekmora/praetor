@@ -274,8 +274,9 @@ guard by one byte. `TestRegistrationTableMatchesTheTrackedClientFiles` and
    `--git-dir` and `--work-tree`, leading `GIT_DIR`/`GIT_WORK_TREE` assignments,
    `cd`/`pushd` (also behind a `(` or `{` opener), and `env -C`/`--chdir`. A governed
    target activates command policy even from an ungoverned workspace or a directory outside
-   any repository. Relative paths start at the payload workspace, with repeated Git `-C`
-   paths chained in order; a bare `~` or a leading `~/` is the home directory. Other
+   any repository. Repeated Git `-C` paths chain in order. Each `env` uses its final
+   `-C` or `--chdir` relative to the directory where that `env` starts.
+   A bare `~` or a leading `~/` is the home directory. Other
    expansions, missing targets and target probe errors are ignored; more than 16 directory
    operands fails closed (`internal/agenthook/command_targets.go`). Under `hooks.scope: all`
    a `pre-tool` command outside any repository is judged too (`judgedEverywhere`).
@@ -839,7 +840,7 @@ text. A command is denied when it
   configuration/alias indirection via `git -c pull.twohead=ours`,
   `git -c alias.<name>=...`, `--config-env` and `GIT_CONFIG_*`). Path-scoped
   `checkout`, `restore` and `checkout-index` calls are exempted only when every
-  `git -C` and `env -C` / `--chdir` hop resolves physically to an existing
+  Git `-C` hop and each effective `env` directory resolve physically to an existing
   directory and every path operand matches an exact cached Git index entry
   (`git ls-files --cached --error-unmatch`) whose `linguist-generated` attribute
   resolves to set/true (`internal/agenthook/policy_conflict_side.go`,
@@ -913,9 +914,24 @@ inside nested substitutions. It also refuses unquoted Bash brace expansions in
 command, wrapper or conflict-option positions, dynamic `-s` / `--strategy` /
 `--stage` operands, and unescaped `$` expansions inside `env -S` /
 `--split-string` executable, option or Git tokens (`TestShellLexWordParity`,
-`TestRoundNineCodeRabbitScenarios`). For generated files, the guard denies the
-exemption if any physical `git -C` or `env -C` hop fails, even when a later `..`
-would remove that directory from the path (`TestConflictSidePhysicalChdirHops`).
+`TestRoundNineCodeRabbitScenarios`). Commands inside `$(...)` and backticks get
+their own brace checks even within double quotes. Quoted brace text passed as
+an argument stays data (`TestQuotedBraceSubstitutions`).
+
+The guard checks the index and attributes before any statement runs. Group
+generated paths in one checkout or restore. Run earlier writes separately so
+the guard can check the resulting state. A preceding `git status` or read-only
+`git config` query is allowed. A config write, an index or attribute change,
+or an unrecognized command prevents the exemption. A generated checkout may
+be followed by `git add`, `git status` or a per-hunk merge such as
+`git merge -X theirs main`. A command-line alias or nested command such as
+`git rebase --exec`, `git submodule foreach` or `git bisect run` cannot share
+the exemption (`TestConflictSideCommandList`).
+
+Each `git -C` must resolve even if a later `..` would cancel it. Within one
+`env` invocation only the final `-C` or `--chdir` takes effect, whether the
+directory is attached or separate (`TestConflictSidePhysicalChdirHops`,
+`TestConflictEnvFinalChdir`, `TestConflictEnvGovernedTarget`).
 
 The residual risks include aliases and configuration defined elsewhere,
 runtime code built by `eval`, variable indirection, and commands supplied by

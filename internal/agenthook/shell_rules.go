@@ -147,7 +147,7 @@ func matchesAnyView(flat, pathFlat string, re *regexp.Regexp) bool {
 
 // hasShellNestTrigger reports whether raw or normalized text views may invoke nested command lexing.
 func hasShellNestTrigger(raw, flat, pathFlat string) bool {
-	if strings.Contains(raw, "$'") || hasUnquotedBraceCandidate(raw) {
+	if strings.Contains(raw, "$'") || mayExpandBraces(raw, flat) {
 		return true
 	}
 	if matchesAnyView(flat, pathFlat, nestWordPattern) {
@@ -156,11 +156,17 @@ func hasShellNestTrigger(raw, flat, pathFlat string) bool {
 	return matchesAnyView(flat, pathFlat, envWordPattern) && (strings.Contains(flat, "S") || strings.Contains(flat, "--s"))
 }
 
-// hasUnquotedBraceCandidate reports whether raw contains an unquoted '{' outside ${...} alongside ',' or '..'.
-func hasUnquotedBraceCandidate(raw string) bool {
+// mayExpandBraces leaves substitution bodies to the lexer. They start a fresh
+// quote context even inside double quotes, including after line continuations.
+func mayExpandBraces(raw, flat string) bool {
 	if !hasBraceCandidateMarkers(raw) {
 		return false
 	}
+	return strings.Contains(flat, "$(") || strings.Contains(raw, "`") || hasUnquotedBraceCandidate(raw)
+}
+
+// hasUnquotedBraceCandidate looks for an unquoted opening brace outside ${...}.
+func hasUnquotedBraceCandidate(raw string) bool {
 	var quote byte
 	for i := 0; i < len(raw); i++ {
 		if quote != 0 {

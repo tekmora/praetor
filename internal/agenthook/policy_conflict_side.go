@@ -37,6 +37,7 @@ var (
 		"!", "if", "then", "else", "elif", "while", "until", "do",
 		"time", "command", "builtin", "exec", "nohup", "setsid",
 	}
+	conflictShellReads   = []string{":", "true", "false", "echo", "pwd", "export"}
 	conflictEnvBoolFlags = []string{
 		"-i", "--ignore-environment", "-0", "--null", "-v", "--debug",
 	}
@@ -281,25 +282,23 @@ func (t *conflictTokenizer) flushStatement() bool {
 	return true
 }
 
-// allowsGeneratedConflictSide reports whether every conflict-side git statement in command targets only linguist-generated files.
+// allowsGeneratedConflictSide checks one generated side take against the pre-command index and attributes.
 func allowsGeneratedConflictSide(ctx context.Context, command, workDir string) bool {
 	statements, ok := conflictStatements(command)
 	if !ok || len(statements) == 0 {
 		return false
 	}
 	currentDir := resolveInitialConflictDir(workDir)
-	exempted := 0
+	exempted := false
 	for i := 0; i < len(statements) && i < maxConflictStatements; i++ {
-		nextDir, matched, allowed := evaluateConflictStatement(ctx, statements[i], currentDir)
-		if matched && !allowed {
+		nextDir, matched, allowed := evaluateConflictStatement(ctx, statements[i], currentDir, exempted)
+		if !allowed {
 			return false
 		}
-		if matched {
-			exempted++
-		}
+		exempted = exempted || matched
 		currentDir = nextDir
 	}
-	return exempted > 0
+	return exempted
 }
 
 // resolveInitialConflictDir resolves the hook payload cwd physically or falls back to the process working directory.
@@ -333,21 +332,20 @@ func resolvePhysicalDir(candidate string) string {
 }
 
 // evaluateConflictStatement judges one shell statement, returning updated cwd, whether a conflict-side command ran, and whether it passed.
-func evaluateConflictStatement(ctx context.Context, tokens []string, currentDir string) (string, bool, bool) {
+func evaluateConflictStatement(ctx context.Context, tokens []string, currentDir string, exempted bool) (string, bool, bool) {
 	cmd, rest, stmtDir, tainted := unwrapConflictPrelude(tokens, currentDir)
 	switch {
 	case tainted || conflictGitDeclaration(cmd, rest):
 		return currentDir, true, false
 	case cmd == "cd" && tokens[0] == "cd":
 		return resolveConflictCD(rest, stmtDir), false, true
-	case cmd == "cd" || cmd == "pushd" || cmd == "popd":
-		return currentDir, true, false
-	case !isConflictGitProgram(cmd):
-		// An unparsed launcher or nested shell call must not hide a second conflict call after an exempt one.
+	case isConflictGitProgram(cmd):
+		return evaluateGitConflictCall(ctx, rest, currentDir, stmtDir, exempted)
+	case slices.Contains(conflictShellReads, cmd):
 		hasConflict := argvListMatchesConflict([][]string{tokens}) || slices.ContainsFunc(rest, possibleConflictGit)
-		return currentDir, hasConflict, false
+		return currentDir, false, !hasConflict
 	}
-	return evaluateGitConflictCall(ctx, rest, currentDir, stmtDir)
+	return currentDir, false, false
 }
 
 // conflictGitDeclaration rejects both bare exports and assignments affecting later calls.
@@ -366,17 +364,75 @@ func conflictGitDeclaration(cmd string, args []string) bool {
 	return false
 }
 
-// evaluateGitConflictCall evaluates one git invocation after prelude unwrapping.
-func evaluateGitConflictCall(ctx context.Context, args []string, currentDir, stmtDir string) (string, bool, bool) {
+// evaluateGitConflictCall permits only known reads before the side take. Later writes cannot
+// invalidate that decision, but no nested command may inherit it.
+func evaluateGitConflictCall(ctx context.Context, args []string, currentDir, stmtDir string, exempted bool) (string, bool, bool) {
 	sub, subArgs, gitDir, optTainted := parseGitConflictGlobal(args, stmtDir)
+	if optTainted || gitDir == "" {
+		return currentDir, false, false
+	}
 	triggered, operands, valid := parseConflictSubcommand(sub, subArgs)
 	if !triggered {
-		return currentDir, false, true
+		return currentDir, false, conflictCompanionAllowed(sub, subArgs, exempted)
 	}
-	if !valid || optTainted || gitDir == "" {
+	if exempted || !valid {
 		return currentDir, true, false
 	}
 	return currentDir, true, allOperandsLinguistGenerated(ctx, gitDir, operands)
+}
+
+// conflictCompanionAllowed excludes shell carriers such as rebase --exec and submodule foreach.
+func conflictCompanionAllowed(sub string, args []string, exempted bool) bool {
+	switch sub {
+	case "status", "ls-files", "check-attr", "rev-parse":
+		return true
+	case "config":
+		return conflictConfigQuery(args)
+	case "add", "merge":
+		return exempted
+	default:
+		return false
+	}
+}
+
+// conflictConfigQuery recognizes explicit queries and the legacy single-key read.
+// Consume option values before testing for a query action or counting operands.
+func conflictConfigQuery(args []string) bool {
+	for i := 0; i < len(args) && i < maxConflictTokens; i++ {
+		arg := args[i]
+		switch arg {
+		case "get", "list":
+			return i == 0
+		case "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color", "--get-colorbool", "--list", "-l":
+			return true
+		case "--local", "--global", "--system", "--worktree", "--includes", "--no-includes",
+			"--show-origin", "--show-scope", "--show-names", "--fixed-value", "--name-only", "--null", "-z",
+			"--bool", "--bool-or-int", "--bool-or-str", "--expiry-date", "--int", "--path":
+			continue
+		case "--file", "-f", "--blob", "--type", "-t", "--default":
+			i++
+		default:
+			if conflictConfigInlineValue(arg) {
+				continue
+			}
+			return i == len(args)-1 && literalConflictConfigKey(arg)
+		}
+	}
+	return false
+}
+
+// literalConflictConfigKey excludes option spellings and globs that could expand into a write.
+func literalConflictConfigKey(arg string) bool {
+	return !strings.HasPrefix(arg, "-") && strings.Contains(arg, ".") && !strings.ContainsAny(arg, "*?[]")
+}
+
+// conflictConfigInlineValue recognizes attached values of supported config options.
+func conflictConfigInlineValue(arg string) bool {
+	if strings.HasPrefix(arg, "-f") || strings.HasPrefix(arg, "-t") {
+		return len(arg) > 2
+	}
+	name, _, attached := strings.Cut(arg, "=")
+	return attached && (name == "--file" || name == "--blob" || name == "--type" || name == "--default")
 }
 
 // An unparsed wrapper may contain an env split string instead of a bare git token.
@@ -445,77 +501,46 @@ func isShellIdentByte(ch byte, allowDigit bool) bool {
 	return allowDigit && ch >= '0' && ch <= '9'
 }
 
-// consumeConflictEnv consumes env options and inline assignments up to the wrapped command word.
+// consumeConflictEnv resolves only the last chdir operand, relative to this env invocation.
 func consumeConflictEnv(tokens []string, start int, baseDir string) (int, string, bool) {
-	dir := baseDir
+	target := "."
 	tainted := false
-	steps := 0
-	for i := start; i < len(tokens); i++ {
-		if steps >= maxConflictTokens {
-			return len(tokens), "", true
-		}
-		steps++
+	i := start
+	for ; i < len(tokens) && i < maxConflictTokens; i++ {
 		tok := tokens[i]
 		if tok == "--" {
-			return i + 1, dir, tainted
+			i++
+			break
 		}
 		if name, ok := conflictAssignmentName(tok); ok {
 			tainted = tainted || strings.HasPrefix(name, "GIT_")
 			continue
 		}
-		if !strings.HasPrefix(tok, "-") || tok == "-" {
-			return i, dir, tainted
+		if !isDashOptionToken(tok) {
+			break
 		}
-		nextIdx, nextDir, bad := stepConflictEnvOption(tokens, i, dir)
-		dir = nextDir
+		var bad bool
+		i, target, bad = stepConflictEnvOption(tokens, i, target)
 		tainted = tainted || bad
-		i = nextIdx
 	}
-	return len(tokens), dir, tainted
+	return i, joinConflictDir(baseDir, target), tainted
 }
 
-// stepConflictEnvOption consumes one env flag and returns updated index, directory and taint status.
-func stepConflictEnvOption(tokens []string, idx int, dir string) (int, string, bool) {
+// stepConflictEnvOption records a pending chdir without resolving superseded operands.
+func stepConflictEnvOption(tokens []string, idx int, target string) (int, string, bool) {
 	tok := tokens[idx]
-	if slices.Contains(conflictEnvBoolFlags, tok) {
-		return idx, dir, false
+	if slices.Contains(conflictEnvBoolFlags, tok) || (strings.HasPrefix(tok, "-u") && len(tok) > 2) {
+		return idx, target, false
 	}
-	if strings.HasPrefix(tok, "--unset=") || (strings.HasPrefix(tok, "-u") && len(tok) > 2) {
-		return idx, dir, false
+	option, value, next := directoryOption(tokens, idx)
+	switch option {
+	case "-C", "--chdir":
+		return next, value, false
+	case "-u", "--unset":
+		return next, target, next == idx && !strings.Contains(tok, "=")
+	default:
+		return idx, target, true
 	}
-	if nextDir, matched := attachedEnvChdir(tok, dir); matched {
-		return idx, nextDir, false
-	}
-	return separateEnvOption(tokens, idx, dir)
-}
-
-// attachedEnvChdir handles --chdir=<dir> and -C<dir> forms on env.
-func attachedEnvChdir(tok, dir string) (string, bool) {
-	if val, ok := strings.CutPrefix(tok, "--chdir="); ok {
-		return joinConflictDir(dir, val), true
-	}
-	if val, ok := strings.CutPrefix(tok, "-C"); ok && val != "" {
-		return joinConflictDir(dir, val), true
-	}
-	return dir, false
-}
-
-// separateEnvOption handles space-separated -C/--chdir and -u/--unset flags on env.
-func separateEnvOption(tokens []string, idx int, dir string) (int, string, bool) {
-	tok := tokens[idx]
-	if tok == "-C" || tok == "--chdir" {
-		if idx+1 >= len(tokens) {
-			return idx, "", true
-		}
-		return idx + 1, joinConflictDir(dir, tokens[idx+1]), false
-	}
-	if tok == "-u" || tok == "--unset" {
-		if idx+1 >= len(tokens) {
-			return idx, dir, true
-		}
-		return idx + 1, dir, false
-	}
-	return idx, dir, true
 }
 
 // resolveConflictCD resolves a static cd target directory when lexical and physical paths agree.

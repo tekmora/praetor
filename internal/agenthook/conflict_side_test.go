@@ -49,7 +49,7 @@ func conflictSideFixture(t *testing.T) string {
 		t, root,
 		"gen.pb.go", "a.pb.go", "api_gen.go", "not_gen.go", "unset_gen.go",
 		"README.md", "src/a.c", "src/model.pb.go", "src/service.pb.go",
-		"sub/local.gen.c", "sub/x", "x", "f", "gendir/gen.pb.go",
+		"sub/local.gen.c", "local.gen.c", "sub/x", "x", "f", "gendir/gen.pb.go",
 	)
 	return root
 }
@@ -508,7 +508,68 @@ func stageConflictFixtureFiles(t *testing.T, repo string, relPaths ...string) {
 	testsupport.RunFixtureGit(t, repo, append([]string{"add", "--"}, relPaths...))
 }
 
-// TestConflictSidePhysicalChdirHops verifies physical symlink resolution and fail-closed unresolvable hops on git -C and env -C.
+// TestConflictSideCommandList checks that only stable, independently judged calls share the exemption.
+func TestConflictSideCommandList(t *testing.T) {
+	const side = "git checkout -3 a.pb.go"
+	runLexScenarioSuite(t, []lexScenario{
+		{"config_attributes", "git config core.attributesFile other && " + side, false},
+		{"config_worktree", "git config --local core.worktree sub; " + side, false},
+		{"config_set", "git config set core.bare true && " + side, false},
+		{"config_unset", "git -C . config --unset include.path && " + side, false},
+		{"config_file_value", "git config --file --get core.worktree sub && " + side, false},
+		{"write_from_diff", "git diff --output=.gitattributes && " + side, false},
+		{"read_tree", "git read-tree HEAD && " + side, false},
+		{"stage_before", "git add .gitattributes && " + side, false},
+		{"restore_attributes", "git restore .gitattributes && " + side, false},
+		{"replace_attributes", "cp other .gitattributes && " + side, false},
+		{"second_side", side + " && git restore --theirs gen.pb.go", false},
+		{"write_between", side + " && git config core.worktree sub && " + side, false},
+		{"query_bare", "git config core.worktree && " + side, true},
+		{"query_legacy", "git config --local --get core.attributesFile && " + side, true},
+		{"query_file", "git config --file .git/config --get-all core.worktree && " + side, true},
+		{"query_modern", "git config get --all include.path && " + side, true},
+		{"query_list", "git config --list && " + side, true},
+		{"status_before", "git status && " + side, true},
+		{"no_write", side, true},
+		{"alias_after", side + " && git -c 'alias.x=checkout --theirs README.md' x", false},
+		{"tainted_status", side + " && git -c core.worktree=sub status", false},
+		{"rebase_exec", side + " && git rebase --exec='git restore -3 README.md' main", false},
+		{"rebase_bundle", side + " && git rebase -ix 'git checkout -3 README.md' main", false},
+		{"submodule_foreach", side + " && git submodule foreach 'git checkout -3 README.md'", false},
+		{"nested_generated", side + " && git submodule foreach 'git checkout -3 a.pb.go'", false},
+		{"bisect_run", side + " && git bisect run git checkout -3 README.md", false},
+		{"add_after", side + " && git add a.pb.go", true},
+		{"status_after", side + " && git status", true},
+		{"merge_hunks", side + " && git merge -X theirs main", true},
+	})
+}
+
+// TestConflictEnvFinalChdir distinguishes a plain root file from its generated subdirectory twin.
+func TestConflictEnvFinalChdir(t *testing.T) {
+	const side = " git restore -3 local.gen.c"
+	runLexScenarioSuite(t, []lexScenario{
+		{"separate_short", "env -C sub -C ." + side, false},
+		{"attached_short", "env -Csub -C." + side, false},
+		{"separate_long", "env --chdir sub --chdir ." + side, false},
+		{"attached_long", "env --chdir=sub --chdir=." + side, false},
+		{"mixed_final", "env -Csrc --chdir sub" + side, true},
+		{"ignored_missing", "env -C missing --chdir=sub" + side, true},
+		{"nested_env", "env -C sub env -C ." + side, true},
+		{"git_sequential", "git -C sub -C . restore -3 local.gen.c", true},
+	})
+}
+
+// TestConflictEnvGovernedTarget checks discovery before the side rule runs outside a repository.
+func TestConflictEnvGovernedTarget(t *testing.T) {
+	root := repository(t, true)
+	command := "env -C missing --chdir=" + filepath.Base(root) + " git checkout --ours README.md"
+	got, err := commandTargetRoot(t.Context(), command, filepath.Dir(root))
+	if err != nil || got != root {
+		t.Fatalf("final env target = %q, %v, want %q", got, err, root)
+	}
+}
+
+// TestConflictSidePhysicalChdirHops checks physical Git hops and the effective env directory.
 func TestConflictSidePhysicalChdirHops(t *testing.T) {
 	outer := repository(t, true)
 	sibling := repository(t, true)
@@ -531,7 +592,7 @@ func TestConflictSidePhysicalChdirHops(t *testing.T) {
 	}
 	for _, cmd := range []string{
 		"git -C missing_hop -C .. checkout --theirs gen.pb.go",
-		"env -C missing_hop -C .. git checkout --theirs gen.pb.go",
+		"env -C . -C missing_hop git checkout --theirs gen.pb.go",
 	} {
 		assertAllThreeConflictGuards(t, interpreter, engineAbs, emittedAbs, outer, cmd, false)
 	}
@@ -544,10 +605,10 @@ func TestConflictSidePhysicalChdirHops(t *testing.T) {
 	}{
 		{"git_C_two_hops_plain_refused", "git -C link -C .. checkout --theirs f", false},
 		{"git_C_joined_hop_plain_refused", "git -C link/.. checkout --theirs f", false},
-		{"env_C_two_hops_plain_refused", "env -C link -C .. git checkout --theirs f", false},
-		{"env_chdir_eq_hops_plain_refused", "env --chdir=link --chdir=.. git checkout --theirs f", false},
+		{"env_C_final_link_plain_refused", "env -C . -C link/.. git checkout --theirs f", false},
+		{"env_chdir_eq_final_link_plain_refused", "env --chdir=. --chdir=link/.. git checkout --theirs f", false},
 		{"twin_git_C_two_hops_generated_allow", "git -C link -C .. checkout --theirs gen.pb.go", true},
-		{"twin_env_C_two_hops_generated_allow", "env -C link -C .. git checkout --theirs gen.pb.go", true},
+		{"twin_env_C_final_dot_generated_allow", "env -C link -C . git checkout --theirs gen.pb.go", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assertAllThreeConflictGuards(t, interpreter, engineAbs, emittedAbs, outer, tc.command, tc.wantAllow)

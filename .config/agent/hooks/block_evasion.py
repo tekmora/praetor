@@ -2622,10 +2622,15 @@ def matches_any_view(flat, path_flat, pattern):
     )
 
 
-def has_unquoted_brace_candidate(raw):
-    """Report whether raw contains an unquoted '{' outside ${...} with ',' or '..'."""
+def may_expand_braces(raw, flat):
+    """Leave brace candidates in substitution bodies to the full lexer."""
     if "{" not in raw or "}" not in raw or ("," not in raw and ".." not in raw):
         return False
+    return "$(" in flat or "\x60" in raw or has_unquoted_brace_candidate(raw)
+
+
+def has_unquoted_brace_candidate(raw):
+    """Look for an unquoted opening brace outside parameter expansions."""
     quote, idx = "", 0
     while idx < len(raw):
         ch = raw[idx]
@@ -2650,7 +2655,7 @@ def has_unquoted_brace_candidate(raw):
 
 def has_shell_nest_trigger(raw, flat, path_flat):
     """Report whether raw or normalized text views can invoke nested command lexing."""
-    if "$'" in raw or has_unquoted_brace_candidate(raw):
+    if "$'" in raw or may_expand_braces(raw, flat):
         return True
     if matches_any_view(flat, path_flat, NEST_WORD_RE):
         return True
@@ -3647,21 +3652,20 @@ class ConflictTokens:
 
 
 def allows_generated_conflict_side(command, cwd=""):
-    """Allow conflict-side git commands only when every path is linguist-generated."""
+    """Check one side take against the pre-command index and attributes."""
     statements = ConflictTokens(command).parse()
     if not statements:
         return False
     current_dir = resolve_initial_conflict_dir(cwd)
-    exempted = 0
+    exempted = False
     for statement in statements[:CONFLICT_LIMIT]:
         current_dir, matched, allowed = evaluate_conflict_statement(
-            statement, current_dir
+            statement, current_dir, exempted
         )
-        if matched and not allowed:
+        if not allowed:
             return False
-        if matched:
-            exempted += 1
-    return exempted > 0
+        exempted |= matched
+    return exempted
 
 
 def resolve_initial_conflict_dir(cwd):
@@ -3673,16 +3677,16 @@ def resolve_initial_conflict_dir(cwd):
     return resolved if os.path.isdir(resolved) else ""
 
 
-def evaluate_conflict_statement(tokens, current_dir):
+def evaluate_conflict_statement(tokens, current_dir, exempted):
     """Judge one statement, returning (next_dir, matched_conflict, allowed)."""
     cmd, rest, stmt_dir, tainted = unwrap_conflict_prelude(tokens, current_dir)
     if tainted or conflict_git_declaration(cmd, rest):
         return current_dir, True, False
     if cmd == "cd" and tokens[0] == "cd":
         return resolve_conflict_cd(rest, stmt_dir), False, True
-    if cmd in ("cd", "pushd", "popd"):
-        return current_dir, True, False
     if not is_conflict_git_program(cmd):
+        if cmd not in (":", "true", "false", "echo", "pwd", "export"):
+            return current_dir, False, False
         has_git = (
             len(rest) > CONFLICT_LIMIT
             or argv_list_matches_conflict([tokens])
@@ -3691,8 +3695,8 @@ def evaluate_conflict_statement(tokens, current_dir):
                 for tok in rest
             )
         )
-        return current_dir, has_git, False
-    return evaluate_git_conflict_call(rest, current_dir, stmt_dir)
+        return current_dir, False, not has_git
+    return evaluate_git_conflict_call(rest, current_dir, stmt_dir, exempted)
 
 
 def conflict_git_declaration(cmd, args):
@@ -3702,15 +3706,91 @@ def conflict_git_declaration(cmd, args):
     )
 
 
-def evaluate_git_conflict_call(args, current_dir, stmt_dir):
-    """Evaluate one git command after prelude unwrapping."""
+def evaluate_git_conflict_call(args, current_dir, stmt_dir, exempted):
+    """Reject tainted options even when the subcommand itself looks harmless."""
     sub, sub_args, git_dir, opt_tainted = parse_git_conflict_global(args, stmt_dir)
+    if opt_tainted or not git_dir:
+        return current_dir, False, False
     triggered, operands, valid = parse_conflict_subcommand(sub, sub_args)
     if not triggered:
-        return current_dir, False, True
-    if not valid or opt_tainted or not git_dir:
+        return current_dir, False, conflict_companion_allowed(sub, sub_args, exempted)
+    if exempted or not valid:
         return current_dir, True, False
     return current_dir, True, all_operands_linguist_generated(git_dir, operands)
+
+
+def conflict_companion_allowed(sub, args, exempted):
+    """Allow known reads first and exclude nested shell commands throughout."""
+    if sub == "config":
+        return conflict_config_query(args)
+    if sub in ("add", "merge"):
+        return exempted
+    return sub in ("status", "ls-files", "check-attr", "rev-parse")
+
+
+CONFIG_QUERY_ACTIONS = (
+    "--get",
+    "--get-all",
+    "--get-regexp",
+    "--get-urlmatch",
+    "--get-color",
+    "--get-colorbool",
+    "--list",
+    "-l",
+)
+CONFIG_QUERY_FLAGS = (
+    "--local",
+    "--global",
+    "--system",
+    "--worktree",
+    "--includes",
+    "--no-includes",
+    "--show-origin",
+    "--show-scope",
+    "--show-names",
+    "--fixed-value",
+    "--name-only",
+    "--null",
+    "-z",
+    "--bool",
+    "--bool-or-int",
+    "--bool-or-str",
+    "--expiry-date",
+    "--int",
+    "--path",
+)
+CONFIG_VALUE_OPTIONS = ("--file", "--blob", "--type", "--default")
+
+
+def conflict_config_inline_value(arg):
+    """Recognize attached values of supported config options."""
+    if arg.startswith(("-f", "-t")):
+        return len(arg) > 2
+    return "=" in arg and arg.partition("=")[0] in CONFIG_VALUE_OPTIONS
+
+
+def literal_conflict_config_key(arg):
+    """Exclude options and globs that could expand into a write."""
+    wildcard = any(ch in arg for ch in "*?[]")
+    return not arg.startswith("-") and "." in arg and not wildcard
+
+
+def conflict_config_query(args):
+    """Recognize explicit queries and the legacy single-key read after options."""
+    idx = 0
+    while idx < len(args) and idx < CONFLICT_LIMIT:
+        arg = args[idx]
+        if arg in ("get", "list"):
+            return idx == 0
+        if arg in CONFIG_QUERY_ACTIONS:
+            return True
+        if arg in CONFIG_QUERY_FLAGS or conflict_config_inline_value(arg):
+            idx += 1
+        elif arg in CONFIG_VALUE_OPTIONS or arg in ("-f", "-t"):
+            idx += 2
+        else:
+            return idx == len(args) - 1 and literal_conflict_config_key(arg)
+    return False
 
 
 def is_conflict_git_program(token):
@@ -3754,54 +3834,42 @@ def conflict_assignment_name(token):
 
 
 def consume_conflict_env(tokens, start, base_dir):
-    """Consume env options and inline assignments up to the wrapped command."""
-    directory = base_dir
+    """Resolve only the final chdir relative to this env invocation."""
+    target = "."
     tainted = False
     idx = start
-    for _ in range(CONFLICT_LIMIT):
-        if idx >= len(tokens):
-            return len(tokens), directory, tainted
+    while idx < len(tokens) and idx < CONFLICT_LIMIT:
         tok = tokens[idx]
         if tok == "--":
-            return idx + 1, directory, tainted
+            idx += 1
+            break
         name = conflict_assignment_name(tok)
         if name:
             tainted |= name.startswith("GIT_")
             idx += 1
             continue
         if not tok.startswith("-") or tok == "-":
-            return idx, directory, tainted
-        idx, directory, bad = step_conflict_env_option(tokens, idx, directory)
+            break
+        idx, target, bad = step_conflict_env_option(tokens, idx, target)
         tainted |= bad
-    return len(tokens), "", True
+    return idx, join_conflict_dir(base_dir, target), tainted
 
 
-def step_conflict_env_option(tokens, idx, directory):
-    """Consume one env option and return (next_index, directory, tainted)."""
+def step_conflict_env_option(tokens, idx, target):
+    """Record a pending chdir without resolving superseded operands."""
     tok = tokens[idx]
-    if tok in CONFLICT_ENV_BOOL:
-        return idx + 1, directory, False
-    if tok.startswith("--unset=") or (tok.startswith("-u") and len(tok) > 2):
-        return idx + 1, directory, False
+    short_unset = tok.startswith("-u") and len(tok) > 2
+    if tok in CONFLICT_ENV_BOOL or tok.startswith("--unset=") or short_unset:
+        return idx + 1, target, False
     if tok.startswith("--chdir="):
-        return idx + 1, join_conflict_dir(directory, tok[8:]), False
+        return idx + 1, tok[8:], False
     if tok.startswith("-C") and len(tok) > 2:
-        return idx + 1, join_conflict_dir(directory, tok[2:]), False
-    return separate_conflict_env_option(tokens, idx, directory)
-
-
-def separate_conflict_env_option(tokens, idx, directory):
-    """Consume space-separated -C/--chdir and -u/--unset flags on env."""
-    tok = tokens[idx]
-    if tok in ("-C", "--chdir"):
-        if idx + 1 >= len(tokens):
-            return idx + 1, "", True
-        return idx + 2, join_conflict_dir(directory, tokens[idx + 1]), False
-    if tok in ("-u", "--unset"):
-        if idx + 1 >= len(tokens):
-            return idx + 1, directory, True
-        return idx + 2, directory, False
-    return idx + 1, directory, True
+        return idx + 1, tok[2:], False
+    if idx + 1 < len(tokens) and tok in ("-C", "--chdir", "-u", "--unset"):
+        if tok in ("-C", "--chdir"):
+            target = tokens[idx + 1]
+        return idx + 2, target, False
+    return idx + 1, target, True
 
 
 def resolve_conflict_cd(args, base_dir):

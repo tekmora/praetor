@@ -269,6 +269,20 @@ func TestRoundNineCodeRabbitScenarios(t *testing.T) {
 	runLexScenarioSuite(t, roundNineCodeRabbitScenarios())
 }
 
+// TestQuotedBraceSubstitutions keeps literal braces as data while inspecting executable bodies.
+func TestQuotedBraceSubstitutions(t *testing.T) {
+	runLexScenarioSuite(t, []lexScenario{
+		{"dollar_git", `echo "$(g{i,i}t checkout --theirs README.md)"`, false},
+		{"dollar_sudo", `echo "$(s{u,u}do id)"`, false},
+		{"backtick_git", "echo \"\x60g{i,i}t merge -s ours main\x60\"", false},
+		{"backtick_sudo", "echo \"\x60s{u,u}do id\x60\"", false},
+		{"literal_braces", `echo "g{i,i}t checkout --theirs README.md; s{u,u}do id"`, true},
+		{"single_quoted", `echo '$(s{u,u}do id)'`, true},
+		{"escaped_dollar", `echo "\$(s{u,u}do id)"`, true},
+		{"quoted_argument", `echo "$(echo 's{u,u}do id')"`, true},
+	})
+}
+
 // runLexScenarioSuite executes scenarios against Go Policy, engine block_evasion.py and emitted block_evasion.py.
 func runLexScenarioSuite(t *testing.T, scenarios []lexScenario) {
 	t.Helper()
