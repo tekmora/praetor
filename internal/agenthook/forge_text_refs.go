@@ -646,55 +646,77 @@ func isScopedGHSubcommand(subcmd, action string) bool {
 // isScopedGHAPI reports whether a gh api argument list targets an issues, pulls or comments
 // endpoint with a non-read method or field flags, refusing GET/HEAD reads and unscoped paths.
 func isScopedGHAPI(args []string) bool {
-	hasPath, hasFields, method := scanGHAPIArgs(args)
-	if !hasPath || method == "GET" || method == "HEAD" {
+	request := scanGHAPIArgs(args)
+	return request.scoped && request.writes()
+}
+
+// ghAPIRequest retains the literal endpoint and payload flags for both forge guards.
+type ghAPIRequest struct {
+	endpoint, method string
+	scoped, input    bool
+	fields           []ghAPIField
+}
+
+// ghAPIField distinguishes typed fields (which can load files) from raw values.
+type ghAPIField struct {
+	key, value string
+	typed      bool
+}
+
+// writes follows gh api's implicit POST for fields and explicit read overrides.
+func (request ghAPIRequest) writes() bool {
+	if request.method == "GET" || request.method == "HEAD" {
 		return false
 	}
-	return method != "" || hasFields
+	return request.method != "" || request.input || len(request.fields) != 0
 }
 
-// scanGHAPIArgs scans gh api arguments for a scoped endpoint path, field/input flags and
-// an explicit HTTP method, skipping non-field option values.
-func scanGHAPIArgs(args []string) (bool, bool, string) {
-	hasPath, hasFields := false, false
-	method := ""
+// scanGHAPIArgs skips option operands so only positional words supply the endpoint.
+func scanGHAPIArgs(args []string) ghAPIRequest {
+	var request ghAPIRequest
 	for i := 0; i < len(args) && i < maxForgeTextWords; i++ {
-		tok := unquoteTarget(args[i])
-		if val, next, ok, _ := flagValue(args, i, "-X", "-X", "--method"); ok {
-			method, i = strings.ToUpper(unquoteTarget(val)), next
+		tok := unquoteShellWord(args[i])
+		if val, _, next, ok := ghDecodedFlag(args, i, "-X", "--method"); ok {
+			request.method, i = strings.ToUpper(val), next
 			continue
 		}
-		if next, ok := parseGHAPIFieldFlag(args, i, tok); ok {
-			hasFields, i = true, next
+		if field, next, ok := parseGHAPIFieldFlag(args, i, tok); ok {
+			request.addField(field)
+			i = next
 			continue
 		}
-		i, hasPath = stepGHAPIOtherArg(tok, i, hasPath)
+		if ghAPIValueFlags[tok] {
+			i++
+		} else if !strings.HasPrefix(tok, "-") {
+			request.endpoint = tok
+			request.scoped = request.scoped || ghAPIScopedPath.MatchString(tok)
+		}
 	}
-	return hasPath, hasFields, method
+	return request
 }
 
-// stepGHAPIOtherArg advances past value-taking gh api flags and records whether tok matches
-// a scoped issues, pulls or comments endpoint path.
-func stepGHAPIOtherArg(tok string, i int, hasPath bool) (int, bool) {
-	if ghAPIValueFlags[tok] {
-		return i + 1, hasPath
+// addField distinguishes opaque input from individual fields.
+func (request *ghAPIRequest) addField(field ghAPIField) {
+	if field.key == "" {
+		request.input = true
+		return
 	}
-	if !strings.HasPrefix(tok, "-") && ghAPIScopedPath.MatchString(tok) {
-		return i, true
-	}
-	return i, hasPath
+	request.fields = append(request.fields, field)
 }
 
-// parseGHAPIFieldFlag checks whether args[i] is a gh api field or input flag (-f, -F,
-// --field, --raw-field, --input) and returns the next index when matched, refusing other flags.
-func parseGHAPIFieldFlag(args []string, i int, tok string) (int, bool) {
-	if _, next, ok, _ := flagValue(args, i, "-f", "-f", "--raw-field", "--input"); ok {
-		return next, true
+// parseGHAPIFieldFlag returns a decoded field or an empty key for opaque input.
+func parseGHAPIFieldFlag(args []string, i int, tok string) (ghAPIField, int, bool) {
+	if tok == "--input" || strings.HasPrefix(tok, "--input=") {
+		_, next, ok, _ := flagValue(args, i, "", "--input")
+		return ghAPIField{}, next, ok
 	}
-	if _, next, ok, _ := flagValue(args, i, "-F", "-F", "--field"); ok {
-		return next, true
+	value, _, next, typed := ghDecodedFlag(args, i, "-F", "--field")
+	matched := typed
+	if !typed {
+		value, _, next, matched = ghDecodedFlag(args, i, "-f", "--raw-field")
 	}
-	return i, false
+	key, value, _ := strings.Cut(value, "=")
+	return ghAPIField{key, value, typed}, next, matched
 }
 
 // extractGHCallFiles collects file paths referenced by gh flags and $(cat <path>)

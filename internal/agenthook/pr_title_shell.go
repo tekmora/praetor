@@ -13,27 +13,110 @@ import (
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
-// The mention filter only selects input for inspection. It never grants permission
-// or requires a visible title flag, which could be supplied by an expansion.
+// Only unreadable input and indirect launches need a text fallback.
 var (
-	prTitleMention  = regexp.MustCompile(`(?s)(?:\bgh\b|\$[{@A-Za-z_0-9]).*?(?:\bpr\b.*?\b(create|new|edit)\b|\bapi\b.*?\bpulls\b)`)
+	prTitleMention  = regexp.MustCompile(`(?s)\bgh\b.*?(?:\bpr\b.*?(?:\b(create|new|edit)\b|\$)|\bapi\b.*?\b(pulls|issues|graphql)\b)`)
 	prTitleSpelling = strings.NewReplacer("\\\r\n", "", "\\\n", "", "'", "", "\"", "", "\\", "")
 	prTitleRedirect = regexp.MustCompile(`^(?:&>>?|[0-9]*(?:<<<|<<-?|>>|<>|[<>]&|>\||[<>]))`)
 )
 
-// namesPRTitleWrite also recognises quoted fragments and escapes in unreadable input.
-func namesPRTitleWrite(command string) bool {
+// mentionsPRTitleWrite also recognises quoted fragments and escapes in unreadable input.
+func mentionsPRTitleWrite(command string) bool {
 	return prTitleMention.MatchString(command) || prTitleMention.MatchString(prTitleSpelling.Replace(command))
 }
 
 // plainPRTitleCall accepts one simple command and rejects every indirect launch.
 func plainPRTitleCall(command, dir string) (ghPRTitleCall, error) {
 	prefix, argv, err := literalGHCommand(command)
+	if err != nil && !possiblePRTitleWrite(command) {
+		return ghPRTitleCall{}, nil
+	}
 	if err != nil || len(argv) == 0 {
 		return ghPRTitleCall{}, err
 	}
 	prefix.dir = dir
 	return directPRTitleCall(prefix, argv[1:])
+}
+
+// possiblePRTitleWrite checks each command separately when the literal reader refuses
+// a list, a pipeline or an expansion. A read's arguments cannot supply its action.
+func possiblePRTitleWrite(command string) bool {
+	// The general reader masks document bodies, including executable substitutions.
+	if strings.Contains(command, "<<") && (strings.Contains(command, "$(") || strings.Contains(command, "`")) && mentionsPRTitleWrite(command) {
+		return true
+	}
+	commands, ok := hiss.ShellCodeCommands(command, maxForgeTextSegments, nil)
+	if !ok || len(commands) > maxForgeTextSegments {
+		return mentionsPRTitleWrite(command)
+	}
+	for i := 0; i < len(commands) && i < maxForgeTextSegments; i++ {
+		if possiblePRTitleSegment(commands[i].Words, command) {
+			return true
+		}
+	}
+	return false
+}
+
+// possiblePRTitleSegment distinguishes program words from quoted arguments. Shell
+// launchers can execute arguments, a pipeline's output or a here-document as code.
+func possiblePRTitleSegment(words []hiss.ShellCodeWord, command string) bool {
+	if len(words) > maxForgeTextWords {
+		return mentionsPRTitleWrite(command)
+	}
+	program := words[0]
+	switch commandName(program.Value) {
+	case "gh":
+		return possibleGHPRTitleWrite(words[1:])
+	case "alias", "eval", "source", ".", "env", "parallel", "ssh", "sh", "bash", "rbash", "csh", "tcsh", "fish", "zsh", "su", "busybox", "dash", "ash", "ksh", "mksh":
+		return mentionsPRTitleWrite(command)
+	}
+	if unresolvedPRTitleArgument(program.Text) && len(words) > 1 && words[1].Value == "pr" {
+		return true
+	}
+	for i := 1; i < len(words) && i < maxForgeTextWords; i++ {
+		if words[i].Value == "gh" {
+			return possibleGHPRTitleWrite(words[i+1:])
+		}
+	}
+	return mentionsPRTitleWrite(program.Value)
+}
+
+// possibleGHPRTitleWrite checks all words consumed while resolving the command,
+// including option values. An expansion can supply several positional words.
+func possibleGHPRTitleWrite(words []hiss.ShellCodeWord) bool {
+	args := make([]string, len(words))
+	for i := 0; i < len(words) && i < maxForgeTextWords; i++ {
+		args[i] = words[i].Text
+	}
+	subcmd, next, _ := nextGHPositional(args, 0)
+	if subcmd == "pr" {
+		action, after, _ := nextGHPositional(args, next)
+		if titleAction(action) {
+			return true
+		}
+		next = after
+	}
+	for i := 0; i < next && i < maxForgeTextWords; i++ {
+		if unresolvedPRTitleArgument(args[i]) {
+			return true
+		}
+	}
+	return indirectPRTitleWrite(subcmd, args, next)
+}
+
+// indirectPRTitleWrite keeps aliases and redirected writes subject to the plain-call rule.
+func indirectPRTitleWrite(subcmd string, args []string, next int) bool {
+	if subcmd == "api" {
+		call, err := apiPRTitleCall(args[next:])
+		return err != nil || call.explicit
+	}
+	raw := strings.Join(args, " ")
+	return (subcmd == "alias" || strings.ContainsAny(raw, "<>")) && mentionsPRTitleWrite("gh "+raw)
+}
+
+// titleAction names the PR actions that accept a title.
+func titleAction(action string) bool {
+	return action == "create" || action == "new" || action == "edit"
 }
 
 // literalGHCommand returns the literal gh argv or no call for inert data.
@@ -65,12 +148,15 @@ func literalGHCommand(command string) (ghPRTitleCall, []string, error) {
 func directPRTitleCall(prefix ghPRTitleCall, args []string) (ghPRTitleCall, error) {
 	subcmd, next, _ := nextGHPositional(args, 0)
 	switch subcmd {
-	case "api", "alias":
-		return ghPRTitleCall{}, fmt.Errorf("gh %s cannot be checked as a direct title change", subcmd)
+	case "api":
+		return apiPRTitleCall(args[next:])
+	case "alias":
+		if mentionsPRTitleWrite("gh " + shellWordsText(args)) {
+			return ghPRTitleCall{}, fmt.Errorf("gh alias cannot be checked as a direct title change")
+		}
 	case "pr":
 		action, _, _ := nextGHPositional(args, next)
-		switch action {
-		case "create", "new", "edit":
+		if titleAction(action) {
 			return ghPRTitleOptions(prefix, args), nil
 		}
 	}

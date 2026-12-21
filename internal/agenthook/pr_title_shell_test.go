@@ -37,15 +37,21 @@ func TestPRTitleLimitsRedirects(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, count := range []int{21, 80, 81} {
 				command := tc.before + "gh pr create -R example/wide -t " + strings.Repeat("é", count) + tc.after
-				got := titleShapeVerdict(t, command)
-				if count <= 80 && (got.Outcome != Allow || got.Notice != "") {
-					t.Errorf("length %d: %+v", count, got)
-				}
-				if count == 81 && (got.Outcome != Deny || !strings.Contains(got.Reason, "example/wide: title length 81 exceeds limit 80")) {
-					t.Errorf("wrong target or measurement: %+v", got)
-				}
+				assertWideTitleLength(t, command, count)
 			}
 		})
+	}
+}
+
+// assertWideTitleLength verifies both target selection and the measured boundary.
+func assertWideTitleLength(t *testing.T, command string, count int) {
+	t.Helper()
+	got := titleShapeVerdict(t, command)
+	if count <= 80 && (got.Outcome != Allow || got.Notice != "") {
+		t.Errorf("length %d: %+v", count, got)
+	}
+	if count == 81 && (got.Outcome != Deny || !strings.Contains(got.Reason, "example/wide: title length 81 exceeds limit 80")) {
+		t.Errorf("wrong target or measurement: %+v", got)
 	}
 }
 
@@ -123,6 +129,8 @@ func TestPRTitleLimitsGovernedUnrelated(t *testing.T) {
 		"git commit -F - <<'EOF'\nIt's an example of gh pr create --title ok\nEOF",
 		"gh issue create -t 'gh pr create -t example'", "echo 'gh pr edit 1 -t example'",
 		"gh api repos/example/widget/issues/42", "echo ok # gh pr new -t example",
+		"gh pr list --search is:open | grep new", `rg -n 'gh pr create' docs`,
+		"gh api repos/example/widget/pulls/12/reviews --paginate",
 	} {
 		response := runPreToolCommand(t, root, command, getenv)
 		if response.ExitCode != 0 {
@@ -159,6 +167,116 @@ func TestPRTitleLimitsUnrelatedSkipsSettings(t *testing.T) {
 	for _, command := range []string{"git status", "gh pr view 12", "gh issue edit 1 -t ok", "gh api repos/example/widget/issues"} {
 		if got := evaluatePRTitleLimits(t.Context(), Canonical{Command: command}, in); got.Outcome != Allow {
 			t.Errorf("%s refused: %+v", command, got)
+		}
+	}
+}
+
+// TestPRTitleLimitsLineBoundaries pins command separators, continuations and comment boundaries.
+func TestPRTitleLimitsLineBoundaries(t *testing.T) {
+	const prefix = "gh pr create -R example/wide "
+	long := strings.Repeat("x", 81)
+	for _, tc := range []struct{ name, command, reason string }{
+		{"second call", prefix + "-t ok\n" + prefix + "-t " + long, "additional shell command"},
+		{"split flag", prefix + "--ti\\\ntle " + long, "line continuation inside word"},
+		{"comment then call", prefix + "-t ok # done\r\n" + prefix + "-t " + long, "additional shell command"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := titleShapeVerdict(t, tc.command)
+			if got.Outcome != Deny || !strings.Contains(got.Reason, tc.reason) || !strings.Contains(got.Reason, "separately") {
+				t.Errorf("expected %q and separate-command remedy, got %+v", tc.reason, got)
+			}
+		})
+	}
+	for _, suffix := range []string{"\r\n", " # -t " + long, " # unmatched '\""} {
+		if got := titleShapeVerdict(t, prefix+"-t "+long[:80]+suffix); got.Outcome != Allow {
+			t.Errorf("suffix %q: %+v", suffix, got)
+		}
+	}
+	if got := titleShapeVerdict(t, prefix+"-t "+long[:80]+"#"); got.Outcome != Deny {
+		t.Errorf("embedded # must count: %+v", got)
+	}
+}
+
+// TestPRTitleLimitsDynamicAction refuses expansions even without a visible write verb.
+func TestPRTitleLimitsDynamicAction(t *testing.T) {
+	args := " -R example/wide -t " + strings.Repeat("x", 81)
+	for _, command := range []string{
+		"x=create; gh pr $x" + args, "x=(create" + args + `); gh pr "${x[@]}"`,
+		"set -- create" + args + `; gh pr "$@"`, "p=pr; gh $p create" + args,
+		"$(echo g)$(echo h) pr create" + args, `gh pr "$@"`, `gh "$subcommand" create`,
+		`gh -R "$repo" pr view`, `gh pr --hostname "$host" view`, `"$cmd" pr view`,
+	} {
+		t.Run(command, func(t *testing.T) { assertPRTitleShapeDenied(t, command) })
+	}
+}
+
+// TestPRTitleLimitsReadCommands keeps subjects, search strings and examples out of action selection.
+func TestPRTitleLimitsReadCommands(t *testing.T) {
+	in := Invocation{Getenv: func(key string) string {
+		t.Errorf("unexpected settings lookup for %q", key)
+		return ""
+	}}
+	for _, command := range []string{
+		"gh pr view 5 --json state && echo new-feature", "gh pr list --search is:open | grep new",
+		`gh pr diff 12 | grep -n "func create"`, `printf %s "docs: explain gh pr create flow"`,
+		`grep -rn "gh pr create" docs/`, `rg -n 'gh pr create' docs`, `gh pr view "$number" | grep edit`,
+		"gh api repos/example/wide/pulls/12/comments", "gh api repos/example/wide/pulls/12/reviews --paginate",
+		"gh api -X GET repos/example/wide/pulls/12 -f title=query", "gh api graphql -f 'query=query { viewer { login } }'",
+		"gh api -X PATCH repos/example/wide/pulls/12 -f body=title=example",
+		"gh api -X POST repos/example/wide/issues -f title=example",
+	} {
+		t.Run(command, func(t *testing.T) {
+			if got := titleShapeVerdict(t, command); got.Outcome != Allow || got.Notice != "" {
+				t.Errorf("unexpected verdict: %+v", got)
+			}
+			if got := evaluatePRTitleLimits(t.Context(), Canonical{Command: command}, in); got.Outcome != Allow {
+				t.Errorf("unexpected settings-dependent verdict: %+v", got)
+			}
+		})
+	}
+}
+
+// TestPRTitleLimitsAPIFields checks the endpoint's cap even with a stricter policy elsewhere.
+func TestPRTitleLimitsAPIFields(t *testing.T) {
+	for _, prefix := range []string{
+		"gh api -X PATCH repos/example/wide/issues/12 -f title=",
+		"gh api -X POST /repos/example/wide/pulls/12 -F title=",
+		"gh api repos/example/wide/issues/12 --method=PATCH --field title=",
+		"gh api -XPOST repos/example/wide/pulls/12 --raw-field=title=",
+		"gh api repos/example/wide/pulls/12 -ftitle=",
+	} {
+		t.Run(prefix, func(t *testing.T) {
+			for _, count := range []int{80, 81} {
+				assertWideTitleLength(t, prefix+strings.Repeat("x", count), count)
+			}
+		})
+	}
+	for _, command := range []string{
+		"gh api -X PATCH repos/example/wide/issues/12 -F title=@file",
+		"gh api repos/example/wide/pulls/12 -f title=one -f title=two",
+		`gh api graphql -f 'query=mutation { updatePullRequest(input:{title:$value}) {clientMutationId} }'`,
+	} {
+		assertPRTitleShapeDenied(t, command)
+	}
+}
+
+// TestPRTitleLimitsGraphQL uses the smallest cap because a node ID does not identify a repository locally.
+func TestPRTitleLimitsGraphQL(t *testing.T) {
+	settings := config.ForgeSettings{PRTitleLimits: []config.PRTitleLimit{{Repo: "example/wide", Max: 80}}}
+	for _, count := range []int{80, 81} {
+		title := strings.Repeat("x", count)
+		for _, command := range []string{
+			`gh api graphql -f 'query=mutation { updatePullRequest(input: {pullRequestId: "ID", title: "` + title + `"}) { clientMutationId } }'`,
+			`gh api graphql -f 'query=mutation($title:String!) { updatePullRequest(input:{pullRequestId:"ID",title:$title}) { clientMutationId } }' -f title=` + title,
+			`gh api graphql -F 'query=mutation { updatePullRequest(input:{pullRequestId:"ID",title:"` + strings.Repeat(`\u00e9`, count) + `"}) { title } }'`,
+		} {
+			got := evaluatePRTitleLimits(t.Context(), Canonical{Command: command}, Invocation{Forge: &settings})
+			if (got.Outcome == Deny) != (count > 80) || !strings.Contains(got.Reason+got.Notice, "uncertain") {
+				t.Errorf("length %d: %+v", count, got)
+			}
+			if strict := titleShapeVerdict(t, command); strict.Outcome != Deny {
+				t.Errorf("expected smaller cap: %+v", strict)
+			}
 		}
 	}
 }
