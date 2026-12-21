@@ -185,6 +185,10 @@ func filterApplicableLinters(declared []config.DeclaredLinter, inputs repoLinter
 	return applicable, skipLines
 }
 
+// checkMissingWorkflowLinters returns the linters of applicable that no CI workflow or hook
+// run starts. A linter is present when any workflow step runs it (forge.MeasureWorkflowLinters),
+// a hook starts it (hookRunLinters), or a workflow step runs one of its declared equivalents
+// (measureWorkflowEquivalents). Fails when the workflow tree cannot be inspected.
 func checkMissingWorkflowLinters(ctx context.Context, rootDir string, applicable []config.DeclaredLinter) ([]config.DeclaredLinter, error) {
 	names := make([]string, 0, len(applicable))
 	for _, l := range applicable {
@@ -617,6 +621,9 @@ func judgeDeclaredLinters(missing []config.DeclaredLinter, entries []config.Exce
 	return judged
 }
 
+// failure formats the verdict for unexcused missing linters and stale exception entries.
+// Each unexcused linter is named with its declaration source; each expired entry is named
+// with its expiry and the corrective action; each stale entry is reported by rule.
 func (j declaredLintersJudgement) failure() string {
 	lines := make([]string, 0, len(j.unexcused)*2+2)
 	if len(j.unexcused) > 0 {

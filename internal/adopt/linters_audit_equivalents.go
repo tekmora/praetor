@@ -17,6 +17,8 @@ import (
 	"github.com/cordanaLLM/praetor/internal/hiss"
 )
 
+// acceptedLinters formats a declaration as its primary name joined with its equivalents,
+// one label per equivalent naming program and mode (e.g. "checkov or trivy config").
 func acceptedLinters(linter config.DeclaredLinter) string {
 	names := []string{linter.Name}
 	for _, equivalent := range linter.Equivalents {
@@ -45,6 +47,8 @@ func runsEquivalentCommand(script string, equivalents []config.LinterEquivalent)
 	return false
 }
 
+// matchesLinterCommand reports whether a parsed shell command line runs equivalent's program,
+// and, when equivalent.Mode is non-empty, whether the first argument equals it.
 func matchesLinterCommand(words []hiss.ShellCodeWord, equivalent config.LinterEquivalent) bool {
 	if len(words) == 0 || filepath.Base(words[0].Value) != equivalent.Program {
 		return false
@@ -52,6 +56,9 @@ func matchesLinterCommand(words []hiss.ShellCodeWord, equivalent config.LinterEq
 	return equivalent.Mode == "" || (len(words) > 1 && words[1].Value == equivalent.Mode)
 }
 
+// stepRunsEquivalent reports whether step runs any of equivalents: a run step through its
+// command words, a uses step through the action name and its with input for the mode.
+// A step that is skipped or set to continue on error does not count.
 func stepRunsEquivalent(step ghworkflow.Step, equivalents []config.LinterEquivalent) bool {
 	if !rustMSRVRunnable(step.If, step.ContinueOnError) {
 		return false
@@ -68,6 +75,8 @@ func stepRunsEquivalent(step ghworkflow.Step, equivalents []config.LinterEquival
 	return false
 }
 
+// workflowRunsEquivalent reports whether any step in spec runs any of equivalents,
+// checking every runnable job up to the per-job step bound.
 func workflowRunsEquivalent(spec ghworkflow.Spec, equivalents []config.LinterEquivalent) bool {
 	for _, job := range spec.Jobs {
 		if !rustMSRVRunnable(job.If, job.ContinueOnError) {
@@ -82,6 +91,8 @@ func workflowRunsEquivalent(spec ghworkflow.Spec, equivalents []config.LinterEqu
 	return false
 }
 
+// pendingEquivalents returns the linters in linters that are not yet marked present and
+// declare at least one equivalent, the set for which equivalent measurement is needed.
 func pendingEquivalents(linters []config.DeclaredLinter, present map[string]bool) []config.DeclaredLinter {
 	var pending []config.DeclaredLinter
 	for _, linter := range linters {
@@ -121,6 +132,8 @@ func measureWorkflowEquivalents(ctx context.Context, root string, linters []conf
 	return nil
 }
 
+// measureEquivalentFile parses the workflow file at path and marks present for each pending
+// linter whose equivalents the file runs. Fails when the file cannot be read or parsed.
 func measureEquivalentFile(ctx context.Context, path string, pending []config.DeclaredLinter, present map[string]bool) error {
 	data, err := contextopt.ReadSnapshot(ctx, path)
 	if err != nil {

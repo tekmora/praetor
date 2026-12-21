@@ -531,6 +531,8 @@ func TestAuditDeclaredLinters_Applicability_Present(t *testing.T) {
 	}
 }
 
+// TestAuditDeclaredLinters_GitOpsIaC verifies the gitops-infra profile's checkov declaration
+// is satisfied by its trivy config equivalent (CLI, action, hook) and not by unrelated scans.
 func TestAuditDeclaredLinters_GitOpsIaC(t *testing.T) {
 	const profile = "gitops-infra.yaml"
 	policy := &config.EffectivePolicy{CatalogArtifacts: []config.PolicyArtifact{{
@@ -580,6 +582,8 @@ func TestAuditDeclaredLinters_GitOpsIaC(t *testing.T) {
 	}
 }
 
+// TestAuditDeclaredLinters_ExplicitCheckov verifies that a checkov declaration outside
+// gitops-infra (no equivalents in that source) fails when only the equivalent is run.
 func TestAuditDeclaredLinters_ExplicitCheckov(t *testing.T) {
 	root := t.TempDir()
 	writeLinterFixtureFile(t, root, "infra/main.tf", "terraform {}\n")
