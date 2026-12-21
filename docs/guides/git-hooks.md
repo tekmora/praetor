@@ -194,10 +194,10 @@ every file and requires yamllint to reject each one, so the rule is proven to be
 
 | Git stage | Work performed |
 | --- | --- |
-| `pre-commit`, `pre-merge-commit` | Audit the live private ledger, then check the exact index for whitespace, conflict markers, Python/JSON syntax, YAML, shell, workflow and Docker lint; Go formatting and vet on changed packages; verify affected generated agent instructions. |
+| `pre-commit`, `pre-merge-commit` | Audit the live private ledger, then check the exact index for whitespace, conflict markers, Python/JSON syntax, YAML, shell, workflow and Docker lint; Go formatting and vet on changed packages; verify affected generated agent instructions. `pre-commit` also runs `praetorctl merge-check --staged` to refuse `git commit` concluding a conflicted or `--no-commit` merge when the staged resolution drops first-parent or second-parent work (`git merge`'s automatic commit runs `pre-merge-commit` before `MERGE_HEAD` exists, so automatic merges are judged at `pre-push` and in CI). |
 | `prepare-commit-msg` | Add an instructional comment to a fresh empty message. |
 | `commit-msg` | Verify the live state synchronization after Lefthook restores partially staged worktree files, then apply the commit message policy (`praetorctl forge check-message`: a conventional subject, Git merge/revert subjects accepted, the HISS-14 `Migration:` footer on a breaking change, refusal of tool attribution trailers and footers, and an offline warning for ambiguous closing references; explicit pull request URLs require `Closes-own: <reference>`) and require a DCO sign-off. |
-| `pre-push` | Audit and verify live state before inspecting each actual pushed commit. Verify commit signatures when `commit.gpgsign` is `true` in the repository or user config; repos without signing enabled skip the check, and a push without a known base skips because CI and forge rulesets cover the merge path. The checked set is the pushed range minus commits reachable from the tracking refs of any other configured remote (an upstream or another fork) and from the push target's default-branch tracking ref (`target_default_ref`: the branch the remote's `HEAD` symref advertises, else the local `refs/remotes/<remote>/HEAD` symref; the forge's default-branch ruleset verified those commits, and its squash merges carry the forge's key, which this clone cannot verify), plus every pushed commit whose committer matches local `user.email`, because this clone can re-sign its own commits, not other people's. The push target is never another remote: neither the named remote nor, for a push to a URL, a remote whose `url` or `pushurl` equals it; a push without a known target leaves nothing out. When the target's default branch cannot be established (no configured remote or several sharing its URL, a push URL that differs from the fetch URL, no advertised `HEAD` symref and no local one inside the remote's namespace, a symbolic or `checkpoint/*` tracking ref, or a missing tracking ref) the hook prints why, naming the remote and never a URL's user information, and leaves nothing of the target out. With `user.email` unset the hook prints that own published commits are left out with upstream ones. Every commit in the checked set must carry a valid signature (`git log --format=%H\ %G?` status `G`); a left-out published commit needs none. The checked set is capped at `MAX_SIGNATURE_COMMITS` (500): a checked set over the cap or an unparseable log line fails closed, while a longer pushed range passes when at most 500 commits remain checked. Each log and the total count read at most 501 commits, so the printed count of left-out commits is exact through 500 pushed commits, says "at least" above that, and is omitted when the checked set exceeds the cap. A concurrent fetch that moves the tracking refs repeats the check, at most three times. Code: `signature_log_lines`, `check_signature_range` and `with_stable_remote_refs` in `.config/lefthook/scripts/hooks.py`; tests in `.config/lefthook/scripts/test_hooks.py`: `test_signature_other_committer_published_unverifiable_commit_exempt`, `test_signature_own_published_unsigned_commit_refused`, `test_signature_range_bound_applies_to_remaining_commits`, `test_signature_check_refuses_range_exceeding_limit`, `test_signature_large_total_reports_at_least_true_exclusions`, `test_signature_filtered_over_cap_prints_no_exclusion_count` and `test_signature_ref_snapshot_retry_checks_newly_published_set`. Run `praetorctl forge refactor-check --base=<base> --head=<head>` over the pushed range for the REF-02 assertion lock and `praetorctl docstrings check --base=<base> --head=<head>` for diff-scoped docstring coverage; a push without a known base skips both with that reason, and CI checks the pull request range. Run `praetorctl merge-check` over the pushed range to refuse merge commits dropping first-parent work (Order: engine-dropped-hunk-gate-20261027). Run `praetorctl forge check-commits` over the pushed range to enforce the commit message policy (Conventional Commits, Migration footer, and 72-column body line wrapping), passing tracking ref object names through `--exclude-file` to exempt history already published on other remotes or on the push target's default branch (own commits, whose committer is the local `user.email`, that the target's default branch reaches are each checked on their own with `--first-parent`, from their parent or, for a root commit, from the pushed base; the walk starts at the merge bases of the pushed head and the target, so its bound of `MAX_COMMIT_MESSAGE_COMMITS` (500) counts only those commits, and more than 500 merge bases refuse; the check excludes the target commit the own-commit list was built from, never the live tracking ref, so a fetch during the check cannot leave an own commit unjudged; with `user.email` unset the target's default branch is not exempted); CI runs the check on main pushes with `--first-parent` so history brought in by merge commits is left to pull request or upstream checks; a push without a known base skips with that reason. `checkpoint/*` destinations run file checks, affected Go builds and race tests. Other destinations also require lint, security, vulnerability, governance, flavor and signed-receipt gates. The signed gate runs Go race tests only for the affected packages and reverse dependents; an empty selection records `not_applicable: no affected Go package`. Pushes changing hook sources (`.config/lefthook/scripts/` or `.config/agent/hooks/`) or `scripts/test_emitted_hook_lint.py` run the hash-locked hook lint CI suite (`scripts/test_emitted_hook_lint.py`); tools come from a cached venv built from the hook-lint lock like CI, failing closed if provisioning fails or required pinned tools are absent or mismatched. |
+| `pre-push` | Audit and verify live state before inspecting each actual pushed commit. Verify commit signatures when `commit.gpgsign` is `true` in the repository or user config; repos without signing enabled skip the check, and a push without a known base skips because CI and forge rulesets cover the merge path. The checked set is the pushed range minus commits reachable from the tracking refs of any other configured remote (an upstream or another fork) and from the push target's default-branch tracking ref (`target_default_ref`: the branch the remote's `HEAD` symref advertises, else the local `refs/remotes/<remote>/HEAD` symref; the forge's default-branch ruleset verified those commits, and its squash merges carry the forge's key, which this clone cannot verify), plus every pushed commit whose committer matches local `user.email`, because this clone can re-sign its own commits, not other people's. The push target is never another remote: neither the named remote nor, for a push to a URL, a remote whose `url` or `pushurl` equals it; a push without a known target leaves nothing out. When the target's default branch cannot be established (no configured remote or several sharing its URL, a push URL that differs from the fetch URL, no advertised `HEAD` symref and no local one inside the remote's namespace, a symbolic or `checkpoint/*` tracking ref, or a missing tracking ref) the hook prints why, naming the remote and never a URL's user information, and leaves nothing of the target out. With `user.email` unset the hook prints that own published commits are left out with upstream ones. Every commit in the checked set must carry a valid signature (`git log --format=%H\ %G?` status `G`); a left-out published commit needs none. The checked set is capped at `MAX_SIGNATURE_COMMITS` (500): a checked set over the cap or an unparseable log line fails closed, while a longer pushed range passes when at most 500 commits remain checked. Each log and the total count read at most 501 commits, so the printed count of left-out commits is exact through 500 pushed commits, says "at least" above that, and is omitted when the checked set exceeds the cap. A concurrent fetch that moves the tracking refs repeats the check, at most three times. Code: `signature_log_lines`, `check_signature_range` and `with_stable_remote_refs` in `.config/lefthook/scripts/hooks.py`; tests in `.config/lefthook/scripts/test_hooks.py`: `test_signature_other_committer_published_unverifiable_commit_exempt`, `test_signature_own_published_unsigned_commit_refused`, `test_signature_range_bound_applies_to_remaining_commits`, `test_signature_check_refuses_range_exceeding_limit`, `test_signature_large_total_reports_at_least_true_exclusions`, `test_signature_filtered_over_cap_prints_no_exclusion_count` and `test_signature_ref_snapshot_retry_checks_newly_published_set`. Run `praetorctl forge refactor-check --base=<base> --head=<head>` over the pushed range for the REF-02 assertion lock and `praetorctl docstrings check --base=<base> --head=<head>` for diff-scoped docstring coverage; a push without a known base skips both with that reason, and CI checks the pull request range. Run `praetorctl merge-check` over the pushed range to refuse merge commits dropping first-parent or second-parent work (Order: engine-dropped-hunk-gate-20261027). Run `praetorctl forge check-commits` over the pushed range to enforce the commit message policy (Conventional Commits, Migration footer, and 72-column body line wrapping), passing tracking ref object names through `--exclude-file` to exempt history already published on other remotes or on the push target's default branch (own commits, whose committer is the local `user.email`, that the target's default branch reaches are each checked on their own with `--first-parent`, from their parent or, for a root commit, from the pushed base; the walk starts at the merge bases of the pushed head and the target, so its bound of `MAX_COMMIT_MESSAGE_COMMITS` (500) counts only those commits, and more than 500 merge bases refuse; the check excludes the target commit the own-commit list was built from, never the live tracking ref, so a fetch during the check cannot leave an own commit unjudged; with `user.email` unset the target's default branch is not exempted); CI runs the check on main pushes with `--first-parent` so history brought in by merge commits is left to pull request or upstream checks; a push without a known base skips with that reason. `checkpoint/*` destinations run file checks, affected Go builds and race tests. Other destinations also require lint, security, vulnerability, governance, flavor and signed-receipt gates. The signed gate runs Go race tests only for the affected packages and reverse dependents; an empty selection records `not_applicable: no affected Go package`. Pushes changing hook sources (`.config/lefthook/scripts/` or `.config/agent/hooks/`) or `scripts/test_emitted_hook_lint.py` run the hash-locked hook lint CI suite (`scripts/test_emitted_hook_lint.py`); tools come from a cached venv built from the hook-lint lock like CI, failing closed if provisioning fails or required pinned tools are absent or mismatched. |
 | `post-commit` | Synchronize and read back the private state for the new commit, then print the dedupe cadence reminder when due. Sync failures are reported. |
 | `post-checkout`, `post-merge`, `post-rewrite` | Warm changed module dependencies in an isolated clone, rebuild the local CLI for source changes, verify affected agent outputs, report governance changes. `post-merge` then runs `praetorctl workstation install --if-stale`, which rebuilds a lagging engine install from this checkout on the update branch and otherwise skips silently ([refresh a lagging install](workstation-update.md#refresh-a-lagging-install)). File-only checkouts do nothing. |
 | `pre-rebase` | Check the hook environment before replay begins. |
@@ -492,6 +492,17 @@ that names the pin, the cache directory and the command that fixes it, for examp
 ```text
 praetor hooks: installing the engine pinned by PRAETOR_REF=492a00f930e1 (declared in .github/workflows/standards-gate.yml), engine cache /home/me/.cache/praetor/engine/492a00f930e1 failed (exit 1, timeout 300 seconds); run: GOBIN=/home/me/.cache/praetor/engine/492a00f930e1 go install github.com/cordanaLLM/praetor/cmd/standardsctl@492a00f930e1
 ```
+
+**Capability probe.** Before running `merge-check --staged` in `pre-commit`, the launcher probes
+`<engine> merge-check -h` (`check_capabilities` in `internal/adopt/engine_launcher_script.go`).
+When the repository pins an engine revision older than staged merge verification (or runs an older
+binary on `PATH`), ordinary commits with no `MERGE_HEAD` (`git rev-parse -q --verify MERGE_HEAD`
+and `git rev-parse --git-path MERGE_HEAD`) skip the staged check and pass, while merge continuations
+(or an unverifiable repository state) fail closed naming the pin declaration, workflow file and needed
+pin update rather than failing with an opaque flag-parse message or skipping a merge silently
+(`TestEngineLauncherHook_Negative_OldEngineRefusesStagedMergeCheck`,
+`TestEngineLauncherHook_Positive_NewEngineRunsStagedAndOldRunsRange`,
+`TestLefthookPreCommit_OldPinnedEngine_OrdinaryCommitPassesMergeRefused`).
 
 The launcher is a POSIX shell script that runs under Git Bash on Windows, and every line ends
 in a comment sign for the reason given for the [Python launcher](#the-launcher-adoption-writes).
@@ -826,7 +837,7 @@ pull request (`.github/workflows/ci.yml`, the two steps after the documentation 
 | `refactor:` commits: REF-02 refuses changed assertion lines or removed test functions; REF-01 runs touched Go package tests at that commit | pre-push runs `praetorctl forge refactor-check --base=<base> --head=<head>` without test execution; CI runs the same range with `--run-tests` | `TestForgeRefactorCheck_*` |
 | `pre-commit`: whitespace errors and conflict markers (`git diff --cached --check`) | `python3 -B .config/lefthook/scripts/hooks.py commits origin/<base>`, which runs `git log --check` over the range | `CommitRange` in `.config/lefthook/scripts/test_hooks.py` |
 | `pre-commit` and `pre-push`: private `.workingdir` content | the same stage, through `check_private_history` | `CommitRange` |
-| `pre-push`: refuse merge commits dropping first-parent work (Order: engine-dropped-hunk-gate-20261027) | `praetorctl merge-check [--range <a>..<b>]` | `TestMergeCheck_*` |
+| `pre-commit` and `pre-push`: refuse concluded conflicted or `--no-commit` merge resolutions at `pre-commit` and pushed merge commits at `pre-push` when first-parent or second-parent work is dropped (Order: engine-dropped-hunk-gate-20261027) | `praetorctl merge-check [--range <a>..<b>]` | `TestMergeCheck_*` |
 | `pre-push`: refuse unsigned or unverifiable commits when `commit.gpgsign` is `true`; fail closed on oversize ranges and unparseable log output | not re-run in CI; the forge ruleset (`main`, `lts-*`) separately requires signed commits on protected branches | `test_signature_check_*` in `.config/lefthook/scripts/test_hooks.py` |
 
 The `refactor:` row checks the preparatory refactoring practice, from Martin Fowler's
@@ -870,22 +881,77 @@ counted, exported or unexported and test functions included. The mode (`error`, 
 check in `lefthook.yml` `pre-push` via `sh .config/lefthook/engine.sh docstrings check --pre-push` with `use_stdin: true`.
 
 `standardsctl merge-check` (Order: engine-dropped-hunk-gate-20261027) enforces the fleet rule
-requiring per-hunk conflict resolution. It scans merge commits in the pushed range (or
-`origin/<default-branch>..HEAD` in `make verify-all`), reading each merge commit's parents and
-merge-base. If first parent $P_1$ modified a file relative to merge base $B$, the merge commit $M$
-must not drop non-conflicting first-parent hunks in favor of second parent $P_2$'s blob or delete the
-file while $P_1$ preserved it. A three-way merge reconstruction (`git merge-file -p --theirs`) verifies
-whether non-conflicting first-parent work vanished from $M$. Both replays pass `--diff-algorithm=histogram`, the
+requiring per-hunk conflict resolution symmetrically across both parents, at `pre-commit` when concluding a
+conflicted or `--no-commit` merge and at `pre-push` across the pushed commit range.
+In `--staged` mode (wired into `pre-commit` in both `.config/lefthook/praetor.yml` and the rendered
+`lefthook.yml`; an automatic `git merge` runs `pre-merge-commit` before `MERGE_HEAD` exists and is covered
+by the `pre-push` range check and CI: `TestMergeCheck_RealGitHookLifecycle_PreCommitVsPreMergeCommit`), it
+exits silently when no `MERGE_HEAD` exists (`TestMergeCheck_Staged_NoMergeInProgress_PassesSilently`), and
+otherwise forwards `GIT_INDEX_FILE` (`git commit -a` and alternate index files:
+`TestMergeCheck_RealGitCommitAll_ForwardsIndexLockBothDirections`,
+`TestMergeCheck_Staged_AlternateGitIndexFile_BothDirectionsAndCachedAttr`) to `git write-tree` and
+`git check-attr --cached`, judging the index tree against `HEAD` and every parent in `MERGE_HEAD` (failing
+closed on an unmerged index, an empty or missing `GIT_INDEX_FILE`, an unreadable or invalid `MERGE_HEAD`, or
+more than 32 parents: `TestMergeCheck_Staged_*`). In the rendered `lefthook.yml`, `pre-commit` runs
+sequentially (`parallel: false`) with `gofmt` at `priority: 1` and `merge-check --staged --stage-fixed` at
+`priority: 2`; `--stage-fixed` resolves the effective Lefthook configuration (`extends`, synced `remotes`,
+local overrides such as `lefthook-local.yml`, and `LEFTHOOK_CONFIG` via `internal/lefthookconfig/effective.go`),
+matches staged files under Lefthook's `gobwas` and `doublestar` glob semantics including brace alternations
+(`internal/lefthookconfig/glob.go`), fails closed when configuration or glob patterns cannot be resolved, and
+stages working-tree outputs of active `pre-commit` `stage_fixed: true` jobs into a temporary shadow copy of the
+active index before writing the tree, binding the verdict to the final index Lefthook commits without mutating
+`.git/index` prematurely
+(`TestLefthookPreCommit_MergeCheckOrderedAfterRestagingJobs`,
+`TestLefthookPreCommit_RealGofmtRestage_MergeCheckJudgesFinalIndex`,
+`TestMergeCheck_StageFixed_OverlaysFormattedStagedFilesInShadowIndex`,
+`TestMergeCheck_StageFixed_ExtendedFormatterRestagesFormattedIndex`,
+`TestMergeCheck_StageFixed_LocalOverrideDisablesFormatterJudgesOriginalIndex`,
+`TestMergeCheck_StageFixed_BraceAndDoublestarGlobsSelectFilesLikeLefthook`,
+`TestMergeCheck_StageFixed_UnresolvableExtendsReturnsErrorNamingFile`). In range mode, it scans merge commits in the pushed range
+(or `origin/<default-branch>..HEAD` in `make verify-all`), reading each merge commit's parents and
+merge-base. Parent diffs run root-relative with rename detection (`git diff --name-status --find-renames --no-relative`,
+ignoring `diff.relative` when invoked from a subdirectory:
+`TestMergeCheck_Staged_DiffRelativeSubdirectory_DetectsOutsideDrops`), mapping an old
+path renamed on one parent to its new path so clean rename-plus-edit merges pass in both directions while
+dropped hunks on renamed paths and genuine deletions remain refused
+(`TestMergeCheck_RenameOnEitherParentWithEditOnOther_PassesAndRefusesDrops`). When either parent ($P_1$ or
+$P_2$) modified a file relative to merge base $B$, the merge result $M$ must not drop non-conflicting hunks
+from either parent in favor of a whole-file side take (`git checkout --theirs` or `git checkout --ours`) or
+delete a file one parent modified (`TestMergeCheck_WholeFileTheirs_*`, `TestMergeCheck_WholeFileOurs_*`).
+Paths carrying the GitHub Linguist attribute `linguist-generated` (`set` or `true`) at the merge result (read
+via `git check-attr --source=<merge>` in range mode and `git check-attr --cached` in staged mode) are skipped
+only when the attribute was already present in $B$ or in both parents (never when newly added by the merge
+itself: `TestMergeCheck_LinguistGenerated_MustPreexistInBaseOrBothParents`), evaluated in an isolated bare
+Git directory without `.git/info/attributes` or `core.attributesFile` local overrides
+(`TestMergeCheck_LinguistGenerated_IgnoresLocalInfoAndConfigAttributes`). A three-way merge
+reconstruction (`git merge-file -p --theirs` followed by `git merge-file -p --ours`) verifies
+whether non-conflicting work from either parent vanished from $M$. Both replays pass `--diff-algorithm=histogram`, the
 algorithm of `git merge`'s default ort strategy, so hunks line up as the merge made them; this needs git 2.44 or
 later, and an older git fails the check by name instead of replaying with myers
 (`TestMergeCheck_HistogramReplay_*`, `TestMergeCheck_MergeFileFailure_3D`). A binary file merges by taking one
-side, so it is a finding only when $P_2$ left it as $B$ had it and $M$ took that copy, which reverts
-$P_1$'s change (`TestMergeCheck_BinaryFile_*`). When one parent deletes a file while the other
+side, so it is a finding only when the other parent left it as $B$ had it and $M$ took that copy, which reverts
+the modifying parent's change (`TestMergeCheck_BinaryFile_*`). When one parent deletes a file while the other
 parent modifies it, retaining the deletion drops the modifying parent's changes
-(`TestMergeCheck_OneParentDeletedAndMergeDropsOtherContent_Refused`); the finding names whether
-first-parent or second-parent changes were dropped (deletions by both parents pass:
-`TestMergeCheck_BothParentsDeleted_Passes`). Findings refuse push and name the merge
-commit, file, and remedy (`Fix: resolve inside conflict markers, re-merge.`).
+(`TestMergeCheck_OneParentDeletedAndMergeDropsOtherContent_Refused`), and keeping a merge-base file that one or both
+parents deleted drops each deleting parent's changes (`TestMergeCheck_SecondParentDeletesBaseFile_MergeKeeps_DroppedParent2`,
+`TestMergeCheck_FirstParentDeletesBaseFile_MergeKeeps_DroppedParent1`,
+`TestMergeCheck_BothParentsDeleteBaseFile_MergeKeeps_ReportsBothParents`); the finding names whether
+first-parent or second-parent changes were dropped (deletions retained by the merge when both parents deleted the
+file or when the other parent left it untouched, and files absent from the merge base added by one parent only,
+pass: `TestMergeCheck_BothParentsDeleted_Passes`, `TestMergeCheck_Staged_CleanAutomaticMerge_Passes`,
+`TestMergeCheck_OneParentAddsFile_NoFinding`). Because a genuine modify/delete conflict must either keep or remove
+the file, both outcomes stay refused by default and a deliberate keep or delete resolution is approved by declaring
+a live `rule: merge-check` entry naming that exact `path` (with `reason`, category, and `expires`) in `.standards.yaml`
+of the merge result (the index tree in `--staged` mode, or the merge commit tree in range mode, read within
+`contextopt.MaxSourceBytes` and validated through `config.ParseManifest` in `internal/mergecheck/exceptions.go`:
+`TestMergeCheck_Exception_KeepResolutionValidPasses`, `TestMergeCheck_Exception_DeleteResolutionValidPasses`). An
+expired entry is refused naming its expiry date (`TestMergeCheck_Exception_ExpiredRefusedNamingExpiry`), a missing,
+unreadable, oversized, or malformed manifest or an entry naming another path keeps the refusal
+(`TestMergeCheck_Exception_OtherPathRefused`, `TestMergeCheck_Exception_NoOrUnreadableManifestKeepsRefusal`), and the
+exception covers only the modify/delete verdict for that path, never dropped hunks from a modifying parent
+(`TestMergeCheck_Exception_HunkDropInExceptedPathRefused`). Findings refuse the commit or push and name the merge
+or index tree, file, dropped parent (`first-parent` or `second-parent`), and remedy
+(`Fix: resolve inside conflict markers, re-merge.`).
 
 These checks are not re-run per commit:
 

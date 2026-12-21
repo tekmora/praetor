@@ -230,17 +230,16 @@ func auditExceptionTargets(ctx context.Context, entries []config.Exception, root
 }
 
 // judge returns the [FAIL] line for an entry naming no file, or "" for one that names a file,
-// a planned file, no file at all (a tool entry) or a HISS-12 history path.
+// a planned file, no file at all (a tool entry), a HISS-12 history path, or a merge-check delete path.
 func (t *exceptionTargets) judge(entry config.Exception, today time.Time) (string, error) {
 	found, err := t.names(entry)
 	if err != nil || found {
 		return "", err
 	}
-	if entry.Rule == config.ExceptionRuleSecrets {
+	if entry.Rule == config.ExceptionRuleSecrets || entry.Rule == config.ExceptionRuleMergeCheck {
 		// A HISS-12 entry excuses a finding in history, whose file the tree may no longer hold
-		// (order engine-secretscan-foreign-remote-refs-20261025). The secret gate judges it
-		// against the scanned history and fails an entry no finding uses (secretscan
-		// Report.Unused, the gate's stale entries), so the tree says nothing about it.
+		// (order engine-secretscan-foreign-remote-refs-20261025); a merge-check entry may likewise
+		// approve deleting a file in a modify/delete conflict, so the merged tree does not hold it.
 		return "", nil
 	}
 	expired := entry.Expired(today)

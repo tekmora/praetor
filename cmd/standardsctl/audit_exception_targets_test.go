@@ -158,3 +158,12 @@ func TestAuditExceptionTargets_SecretsHistoryPath(t *testing.T) {
 	_, err = judgeTargets(t, root, liveEntry(config.ExceptionRuleDedupe, "logs/history.txt", ""))
 	mustErrContain(t, err, "(rule HISS-19, logs/history.txt) names the path logs/history.txt, which matches no file")
 }
+
+// Positive: a merge-check entry may approve deleting a file in a modify/delete conflict, so the merged tree need not hold the path.
+func TestAuditExceptionTargets_MergeCheckDeletedPath(t *testing.T) {
+	root := exceptionTargetRoot(t, "src/main.go")
+	out, err := judgeTargets(t, root, liveEntry(config.ExceptionRuleMergeCheck, "src/retired.go", ""))
+	if err != nil || strings.Contains(out, "[FAIL]") {
+		t.Fatalf("a merge-check entry for a deleted modify/delete path failed the tree check: (%q, %v)", out, err)
+	}
+}

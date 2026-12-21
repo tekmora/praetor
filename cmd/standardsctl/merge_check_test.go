@@ -213,3 +213,70 @@ func TestMergeCheckCommand_MakefilePassesPushedRangeInCI(t *testing.T) {
 		t.Fatalf("ci.yml does not pass GITHUB_EVENT_BEFORE to verify-all")
 	}
 }
+
+// initMergeCheckCLIRepo initializes a temporary repository with main, branch-x, and branch-y ready to merge.
+func initMergeCheckCLIRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	testsupport.InitGitRepoWithOrigin(t, dir, "")
+	testsupport.RunFixtureGit(t, dir,
+		[]string{"config", "user.name", "Test"},
+		[]string{"config", "user.email", "test@example.com"},
+		[]string{"config", "init.defaultBranch", "main"},
+		[]string{"config", "commit.gpgsign", "false"},
+	)
+	writeMergeFile(t, dir, "alpha.txt", "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\n")
+	testsupport.RunFixtureGit(t, dir, []string{"add", "alpha.txt"}, []string{"commit", "-m", "base"}, []string{"branch", "-M", "main"})
+	testsupport.RunFixtureGit(t, dir, []string{"checkout", "-b", "branch-x"})
+	writeMergeFile(t, dir, "alpha.txt", "line 1 X\nline 2\nline 3\nline 4\nline 5\nline 6\n")
+	testsupport.RunFixtureGit(t, dir, []string{"add", "alpha.txt"}, []string{"commit", "-m", "feat: X"})
+	testsupport.RunFixtureGit(t, dir, []string{"checkout", "-b", "branch-y", "main"})
+	writeMergeFile(t, dir, "alpha.txt", "line 1\nline 2\nline 3\nline 4\nline 5\nline 6 Y\n")
+	testsupport.RunFixtureGit(t, dir, []string{"add", "alpha.txt"}, []string{"commit", "-m", "feat: Y"})
+	testsupport.RunFixtureGit(t, dir, []string{"checkout", "branch-x"})
+	return dir
+}
+
+// assertMergeCheckCLI runs merge-check with args and asserts error presence and output substring.
+func assertMergeCheckCLI(t *testing.T, args []string, wantErr bool, wantText string) {
+	t.Helper()
+	out, err := captureStdout(t, func() error {
+		return dispatchCommandFrom(context.Background(), "merge-check", args)
+	})
+	if wantErr {
+		if err == nil {
+			t.Fatalf("merge-check %v: expected error containing %q, got nil (out=%q)", args, wantText, out)
+		}
+		if !strings.Contains(out+err.Error(), wantText) {
+			t.Fatalf("merge-check %v: expected %q in output/error, got err=%v out=%q", args, wantText, err, out)
+		}
+		return
+	}
+	if err != nil || !strings.Contains(out, wantText) {
+		t.Fatalf("merge-check %v: want nil err and %q, got err=%v out=%q", args, wantText, err, out)
+	}
+}
+
+// Positive, Negative, and Boundary: --staged (with and without --stage-fixed) passes silently outside a merge,
+// passes on a clean staged merge, fails on --ours/--theirs side takes, and rejects invalid flag combinations.
+func TestMergeCheckCommand_StagedMode_3D(t *testing.T) {
+	dir := initMergeCheckCLIRepo(t)
+
+	assertMergeCheckCLI(t, []string{"--dir=" + dir, "--stage-fixed"}, true, "--stage-fixed requires --staged")
+	assertMergeCheckCLI(t, []string{"--dir=" + dir, "--staged", "--range=main..HEAD"}, true, "--staged cannot be combined with --range")
+	quietOut, quietErr := captureStdout(t, func() error {
+		return dispatchCommandFrom(context.Background(), "merge-check", []string{"--dir=" + dir, "--staged", "--stage-fixed"})
+	})
+	if quietErr != nil || quietOut != "" {
+		t.Fatalf("expected silent pass outside merge, got err=%v out=%q", quietErr, quietOut)
+	}
+
+	testsupport.RunFixtureGit(t, dir, []string{"merge", "--no-commit", "branch-y"})
+	assertMergeCheckCLI(t, []string{"--dir=" + dir, "--staged", "--stage-fixed"}, false, "[PASS] merge-check:")
+
+	testsupport.RunFixtureGit(t, dir, []string{"checkout", "HEAD", "--", "alpha.txt"}, []string{"add", "alpha.txt"})
+	assertMergeCheckCLI(t, []string{"--dir=" + dir, "--staged"}, true, "dropped second-parent changes")
+
+	testsupport.RunFixtureGit(t, dir, []string{"checkout", "branch-y", "--", "alpha.txt"}, []string{"add", "alpha.txt"})
+	assertMergeCheckCLI(t, []string{"--dir=" + dir, "--staged"}, true, "dropped first-parent changes")
+}

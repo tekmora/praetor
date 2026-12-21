@@ -124,6 +124,76 @@ uses_pins() {                                                      #
   done   #
 }        #
 #
+# has_staged_flag ARGUMENT...: succeeds when merge-check was asked for --staged.
+has_staged_flag() {                                               #
+  [ "${1:-}" = "merge-check" ] || return 1                        #
+  shift                                                           #
+  staged_on=1                                                     #
+  for arg in "$@"; do                                             #
+    case "$arg" in                                                #
+      --) break ;;                                                #
+      --staged=false | -staged=false | --staged=0 | -staged=0)    #
+        staged_on=1                                               #
+        ;;                                                        #
+      --staged | -staged | --staged=* | -staged=*) staged_on=0 ;; #
+    esac                                                          #
+  done                                                            #
+  return "$staged_on"                                             #
+}                                                                 #
+#
+# resolve_staged_dir ARGUMENT...: set staged_dir to merge-check's --dir operand, or ".".
+resolve_staged_dir() {                 #
+  staged_dir=.                         #
+  shift                                #
+  while [ "$#" -gt 0 ]; do             #
+    case "$1" in                       #
+      --) break ;;                     #
+      --dir=* | -dir=*)                #
+        staged_dir=${1#*=}             #
+        ;;                             #
+      --dir | -dir)                    #
+        if [ "$#" -ge 2 ]; then        #
+          shift                        #
+          staged_dir=$1                #
+        fi                             #
+        ;;                             #
+    esac                               #
+    shift                              #
+  done                                 #
+  [ -n "$staged_dir" ] || staged_dir=. #
+}                                      #
+#
+# no_merge_in_progress DIR: succeeds only when Git confirms DIR is a repository with no MERGE_HEAD.
+no_merge_in_progress() {                                                            #
+  command -v git >/dev/null 2>&1 || return 1                                        #
+  git -C "$1" rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1 && return 1          #
+  merge_head=$(git -C "$1" rev-parse --git-path MERGE_HEAD 2>/dev/null) || return 1 #
+  [ -n "$merge_head" ] || return 1                                                  #
+  case "$merge_head" in                                                             #
+    /* | [A-Za-z]:/* | [A-Za-z]:\\* | \\\\*) ;;                                     #
+    *) merge_head=$1/$merge_head ;;                                                 #
+  esac                                                                              #
+  [ ! -e "$merge_head" ] && [ ! -L "$merge_head" ]                                  #
+}                                                                                   #
+#
+# check_capabilities BINARY WHERE FIX ARGUMENT...: refuse merge continuations when BINARY predates --staged.
+check_capabilities() {                                         #
+  cap_bin=$1                                                   #
+  cap_where=$2                                                 #
+  cap_fix=$3                                                   #
+  shift 3                                                      #
+  has_staged_flag "$@" || return 0                             #
+  help_status=0                                                #
+  help_out=$("$cap_bin" merge-check -h 2>&1) || help_status=$? #
+  case "$help_status:$help_out" in                             #
+    0:*-staged* | 126:* | 127:*) return 0 ;;                   #
+  esac                                                         #
+  resolve_staged_dir "$@"                                      #
+  no_merge_in_progress "$staged_dir" && exit 0                 #
+  #
+  refuse "the engine $cap_where does not support 'merge-check --staged'; $cap_fix" #
+}                                                                                  #
+#
 # run_pinned REF NAME FILE ARGUMENT...: run the engine pinned to REF, declared as NAME in FILE,
 # with the arguments, installing it first when it is not cached.
 run_pinned() {                                                      #
@@ -149,9 +219,15 @@ run_pinned() {                                                      #
     printf '%s\n' "$directory/$binary.exe"                                    #
     exit 0                                                                    #
   fi                                                                          #
-  if [ -x "$directory/$binary" ]; then exec "$directory/$binary" "$@"; fi     #
-  exec "$directory/$binary.exe" "$@"                                          #
-}                                                                             #
+  resolved=$directory/$binary.exe                                             #
+  if [ -x "$directory/$binary" ]; then                                        #
+    resolved=$directory/$binary                                               #
+  fi                                                                          #
+  #
+  check_capabilities "$resolved" "pinned by $name=$pin (declared in $source)" "update the pin in $source to a Praetor revision that includes 'merge-check --staged'" "$@" #
+  #
+  exec "$resolved" "$@" #
+}                       #
 #
 # watch_install PID: kill the installer PID once the timeout has passed. install_pinned runs it
 # in a subshell of its own, whose sleep goes with it when the install ends first.
@@ -238,6 +314,8 @@ if path=$(command -v praetorctl 2>/dev/null || command -v standardsctl 2>/dev/nu
   fi                                                                                      #
   #
   echo "praetor hooks: no PRAETOR_REF pin or full PRAETOR_COMMIT pin under .github/workflows; running the engine on PATH: $path" >&2 #
+  #
+  check_capabilities "$path" "on PATH ($path)" "update $path to a Praetor revision that includes 'merge-check --staged'" "$@" #
   #
   exec "$path" "$@"                                                                               #
 fi                                                                                                #

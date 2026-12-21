@@ -78,3 +78,16 @@ func runGitAllowConflict(t *testing.T, dir string, args ...string) {
 		t.Logf("ignoring expected merge conflict: %v", err)
 	}
 }
+
+// trackedSinglePath builds a non-renamed trackedFile for unit tests exercising checkFileHunks directly.
+func trackedSinglePath(path string, checkP1, checkP2 bool) trackedFile {
+	return trackedFile{
+		key:         path,
+		basePath:    path,
+		p1Path:      path,
+		p2Path:      path,
+		mCandidates: []string{path},
+		inP1:        checkP1,
+		inP2:        checkP2,
+	}
+}

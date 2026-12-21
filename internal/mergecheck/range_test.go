@@ -243,14 +243,19 @@ func TestMergeCheck_TreeBlobs_ChunksPathsUnderCommandLineBudget(t *testing.T) {
 	}
 }
 
-// Negative: exceeding maxParents on an octopus merge or maxDiffFiles in filesChanged fails closed.
+// Negative: exceeding maxParents on an octopus merge or maxDiffFiles in diffChanges fails closed.
 func TestMergeCheck_Negative_BoundsFailClosedWhenExceeded(t *testing.T) {
-	items, err := parseNullSeparated([]byte("a\x00b\x00"), 2)
-	if err != nil || len(items) != 2 {
-		t.Fatalf("boundary 2 items: got (%v, %v), want 2 items and nil err", items, err)
+	ds, err := parseNameStatus([]byte("M\x00a\x00R100\x00old\x00new\x00"), 2)
+	if err != nil || len(ds.entries) != 2 {
+		t.Fatalf("boundary 2 items: got (%+v, %v), want 2 entries and nil err", ds, err)
 	}
-	if _, err := parseNullSeparated([]byte("a\x00b\x00c\x00"), 2); err == nil || !strings.Contains(err.Error(), "exceeds 2 changed files") {
-		t.Fatalf("expected error when parseNullSeparated exceeds maxItems, got: %v", err)
+	if _, err := parseNameStatus([]byte("M\x00a\x00M\x00b\x00M\x00c\x00"), 2); err == nil || !strings.Contains(err.Error(), "exceeds 2 changed files") {
+		t.Fatalf("expected error when parseNameStatus exceeds maxItems, got: %v", err)
+	}
+	for _, malformed := range []string{"M\x00a", "R100\x00only_old\x00", "M\x00", "M\x00\x00"} {
+		if _, err := parseNameStatus([]byte(malformed), 10); err == nil {
+			t.Fatalf("malformed name-status %q: expected error, got nil", malformed)
+		}
 	}
 	dir := initTestRepo(t)
 	writeFile(t, dir, "a.txt", "base\n")

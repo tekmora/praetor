@@ -13,6 +13,7 @@ import (
 
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/strictjson"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 const (
@@ -347,7 +348,7 @@ func jsonItemIdentity(value any) string {
 	if program == "" {
 		program = stringJSONValue(item["command"])
 	}
-	args := arrayJSONValue(item["args"])
+	args := util.AnySlice(item["args"])
 	parts := []string{program}
 	for _, arg := range args {
 		if text, ok := arg.(string); ok {
@@ -366,12 +367,4 @@ func stringJSONValue(value any) string {
 		return ""
 	}
 	return text
-}
-
-func arrayJSONValue(value any) []any {
-	items, ok := value.([]any)
-	if !ok {
-		return nil
-	}
-	return items
 }

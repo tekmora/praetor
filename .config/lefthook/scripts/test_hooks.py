@@ -1773,6 +1773,16 @@ print("fixture hook self-tests passed")
         finally:
             os.chdir(original)
 
+    def plant_merge_without_hooks(self, other, subject):
+        """Commit the staged merge with plumbing, which runs no hook, so a later pre-push check is proven alone."""
+        tree = command(self.repo, "git", "write-tree").stdout.decode().strip()
+        name = command(self.repo, "git", "config", "user.name").stdout.decode().strip()
+        email = command(self.repo, "git", "config", "user.email").stdout.decode().strip()
+        message = f"{subject}\n\nSigned-off-by: {name} <{email}>\n"
+        planted = command(self.repo, "git", "commit-tree", tree, "-p", "HEAD", "-p", other,
+                          data=message.encode()).stdout.decode().strip()
+        command(self.repo, "git", "reset", "-q", "--hard", planted)
+
     def test_push_refuses_dropped_hunk_merge_and_passes_clean_merge(self):
         """Verify pre-push refuses merge commits that drop parent hunks and accepts clean merges."""
         # Order: engine-dropped-hunk-gate-20261027.
@@ -1801,7 +1811,13 @@ print("fixture hook self-tests passed")
         run_command(self.repo, ("git", "merge", "--no-commit", "branch-y"), None, False)
         command(self.repo, "git", "checkout", "branch-y", "--", "alpha.txt")
         command(self.repo, "git", "add", "alpha.txt")
-        command(self.repo, "git", "commit", "-q", "-s", "-m", "feat(test): bad merge taking branch-y whole file")
+        # The pre-commit merge-check --staged refuses the whole-file take before the merge commit exists.
+        result = command(self.repo, "git", "commit", "-q", "-s", "-m", "feat(test): bad merge taking branch-y whole file",
+                         ok=False)
+        output = (result.stdout + result.stderr).decode(errors="replace")
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("alpha.txt dropped first-parent changes", output)
+        self.plant_merge_without_hooks("branch-y", "feat(test): bad merge taking branch-y whole file")
 
         # Push branch-x with bad merge: MUST BE REFUSED
         result = command(self.repo, "git", "push", "origin", "branch-x", ok=False)

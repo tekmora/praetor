@@ -45,6 +45,10 @@ pre-commit:
       run: >-
         sh .config/lefthook/python.sh --keep-index
         .config/lefthook/scripts/hooks.py pre-commit
+    merge-check:
+      run: >-
+        sh .config/lefthook/python.sh --keep-index
+        .config/lefthook/scripts/hooks.py merge-check
 prepare-commit-msg:
   commands:
     message-help:

@@ -116,6 +116,11 @@ const ExceptionRuleCodespell = "codespell"
 // a missing ui.input_latency_source when a categorized exception names the owner who supplies it.
 const ExceptionRuleUILatencySource = "ui-latency-source"
 
+// ExceptionRuleMergeCheck is the rule of the merge-check gate (internal/mergecheck): an entry
+// names one repository file by path to approve a deliberate keep or delete resolution of a
+// modify/delete merge conflict, never a dropped hunk.
+const ExceptionRuleMergeCheck = "merge-check"
+
 // exceptionRules lists rules an exceptions entry may name. HISS IDs come from the single HISS
 // registry; the other entries are the non-HISS gates that read this list.
 var exceptionRules = append(hisscatalog.RuleIDs(),
@@ -123,6 +128,7 @@ var exceptionRules = append(hisscatalog.RuleIDs(),
 	ExceptionRuleRootLicenseNotice, ExceptionRuleReuseAnnotationOrder, ExceptionRuleDeclaredLinters, ExceptionRuleReleaseToken, ExceptionRuleTestTimeout, ExceptionRuleJobTimeout, ExceptionRuleMutants,
 	ExceptionRuleBacklogCapsDefects, ExceptionRuleBacklogCapsTasks, ExceptionRuleBacklogCapsQuestions, ExceptionRuleBacklogCapsForgeAlerts,
 	ExceptionRuleCodespell, ExceptionRuleGosec, ExceptionRuleNodeAudit, ExceptionRuleUILatencySource, ExceptionRuleGoTestNetns,
+	ExceptionRuleMergeCheck,
 )
 
 // workflowRuleExamples maps workflow-scoped rules to the example workflow a refusal names.

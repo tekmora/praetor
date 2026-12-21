@@ -25,12 +25,13 @@ func faePR42Blobs(t *testing.T, dir string) *commitBlobs {
 // Positive: the histogram replay accepts the correct fae PR 42 merge (no finding).
 func TestMergeCheck_HistogramReplay_FaePR42Clean(t *testing.T) {
 	dir := initTestRepo(t)
-	hunk, err := checkFileHunk(t.Context(), "tests/test_required_triggers.py", faePR42Blobs(t, dir))
+	tf := trackedSinglePath("tests/test_required_triggers.py", true, false)
+	hunks, err := checkFileHunks(t.Context(), tf, faePR42Blobs(t, dir))
 	if err != nil {
-		t.Fatalf("checkFileHunk: %v", err)
+		t.Fatalf("checkFileHunks: %v", err)
 	}
-	if hunk != nil {
-		t.Fatalf("histogram replay: got finding %+v, want none for the correct fae PR 42 merge", hunk)
+	if len(hunks) != 0 {
+		t.Fatalf("histogram replay: got findings %+v, want none for the correct fae PR 42 merge", hunks)
 	}
 }
 
@@ -41,11 +42,12 @@ func TestMergeCheck_HistogramReplay_MyersMutantRefuses(t *testing.T) {
 	saved := mergeFileDiffAlgorithm
 	mergeFileDiffAlgorithm = "myers"
 	t.Cleanup(func() { mergeFileDiffAlgorithm = saved })
-	hunk, err := checkFileHunk(t.Context(), "tests/test_required_triggers.py", faePR42Blobs(t, dir))
+	tf := trackedSinglePath("tests/test_required_triggers.py", true, false)
+	hunks, err := checkFileHunks(t.Context(), tf, faePR42Blobs(t, dir))
 	if err != nil {
-		t.Fatalf("checkFileHunk: %v", err)
+		t.Fatalf("checkFileHunks: %v", err)
 	}
-	if hunk == nil {
+	if len(hunks) == 0 {
 		t.Fatal("myers mutant: got no finding, want the false dropped-hunk finding the histogram fix removes")
 	}
 }

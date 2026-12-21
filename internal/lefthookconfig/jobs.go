@@ -79,7 +79,7 @@ func appendMapJobs(jobs []Job, hook, kind string, group any) []Job {
 	}
 	sort.Strings(names)
 	for i := 0; i < len(names) && len(jobs) < MaxJobs; i++ {
-		jobs = append(jobs, Job{Hook: hook, Name: kind + "/" + names[i], Run: field(asMap(named[names[i]]), "run")})
+		jobs = append(jobs, Job{Hook: hook, Name: kind + "/" + names[i], Run: Field(asMap(named[names[i]]), "run")})
 	}
 	return jobs
 }
@@ -102,12 +102,12 @@ func appendListJobs(jobs []Job, hook string, list any) []Job {
 // scripts/<script>, a group jobs/<name>, any other job commands/<name>. An unnamed job takes
 // its run line, as lefthook itself names it (config.Job.PrintableName), then its position.
 func listJobName(job map[string]any, index int) string {
-	if script := field(job, "script"); script != "" {
+	if script := Field(job, "script"); script != "" {
 		return "scripts/" + script
 	}
-	name := field(job, "name")
+	name := Field(job, "name")
 	if name == "" {
-		name = field(job, "run")
+		name = Field(job, "run")
 	}
 	if name == "" {
 		return fmt.Sprintf("jobs/[%d]", index)
@@ -120,10 +120,10 @@ func listJobName(job map[string]any, index int) string {
 
 // listJobRun is the run line of a jobs-list entry that is neither a script nor a group.
 func listJobRun(job map[string]any) string {
-	if _, grouped := job["group"]; grouped || field(job, "script") != "" {
+	if _, grouped := job["group"]; grouped || Field(job, "script") != "" {
 		return ""
 	}
-	return field(job, "run")
+	return Field(job, "run")
 }
 
 // asMap returns value as a job map, or nil when it is none: a job without a body reads as one
@@ -136,8 +136,8 @@ func asMap(value any) map[string]any {
 	return job
 }
 
-// field returns a string field of a job, or "" when it is absent or not a string.
-func field(job map[string]any, key string) string {
+// Field returns a string field of a parsed lefthook map, or "" when it is absent or not a string.
+func Field(job map[string]any, key string) string {
 	value, isString := job[key].(string)
 	if !isString {
 		return ""

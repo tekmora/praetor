@@ -98,8 +98,9 @@ func TestAdopt_Positive_LefthookJobsFollowDetectedLanguages(t *testing.T) {
 	}
 	for _, tc := range cases {
 		repoPath, rep := adoptMarkedRepo(t, tc.name, tc.markers, "")
-		present := append(append([]string{}, tc.present...), "pre-commit/commands/hiss-audit", "pre-push/commands/secrets", "pre-push/commands/docstrings", "pre-push/commands/gate", "pre-push/commands/merge-check")
-		assertJobs(t, tc.name, writtenLefthookJobs(t, repoPath), present, tc.absent)
+		present := append(append([]string{}, tc.present...), "pre-commit/commands/merge-check", "pre-commit/commands/hiss-audit", "pre-push/commands/secrets", "pre-push/commands/docstrings", "pre-push/commands/gate", "pre-push/commands/merge-check")
+		absent := append(append([]string{}, tc.absent...), "pre-merge-commit/commands/merge-check")
+		assertJobs(t, tc.name, writtenLefthookJobs(t, repoPath), present, absent)
 		written := mustRead(t, filepath.Join(repoPath, lefthookFile))
 		if !strings.HasPrefix(written, "# Lefthook Configuration "+tc.header+"\n") {
 			t.Errorf("%s: the header does not name the languages: %q", tc.name, strings.SplitN(written, "\n", 2)[0])
@@ -168,26 +169,47 @@ func TestAdopt_Boundary_LefthookJobsForUnknownAndJoblessLanguages(t *testing.T) 
 }
 
 // Positive (Order: engine-dropped-hunk-gate-20261027): adopted lefthook configuration carries
-// the merge-check pre-push job across all shapes.
+// the merge-check pre-commit and pre-push jobs across all shapes without a dead pre-merge-commit job.
 func TestAdopt_Positive_RenderedLefthookCarriesMergeCheckJob(t *testing.T) {
 	for _, languages := range lefthookLanguageSets {
 		for _, checkpoint := range []bool{false, true} {
 			rendering := buildLefthookYAMLFor(lefthookShape{languages: languages}, checkpoint)
-			var parsed map[string]any
-			if err := yaml.Unmarshal([]byte(rendering), &parsed); err != nil {
-				t.Fatalf("decode: %v", err)
-			}
-			jobs := lefthookJobs(parsed)
-			if !jobs["pre-push/commands/merge-check"] {
-				t.Errorf("languages=%v, checkpoint=%v: lefthook rendering lacks pre-push/commands/merge-check", languages, checkpoint)
-			}
-			mc := decodedJob(t, parsed, "pre-push", "merge-check")
-			if mc["use_stdin"] != true || !strings.Contains(yamlString(mc["run"]), "--range=") {
-				t.Fatalf("languages=%v, checkpoint=%v: merge-check use_stdin=%v run=%v, want use_stdin=true and --range=", languages, checkpoint, mc["use_stdin"], mc["run"])
-			}
+			assertRenderedMergeCheckJobs(t, rendering)
 		}
 	}
+	verifyMergeCheckPreCommitExecution(t)
 	verifyMergeCheckPrePushExecution(t)
+}
+
+// assertRenderedMergeCheckJobs verifies staged pre-commit and range pre-push merge-check jobs and absence of pre-merge-commit.
+func assertRenderedMergeCheckJobs(t *testing.T, rendering string) {
+	t.Helper()
+	var parsed map[string]any
+	if err := yaml.Unmarshal([]byte(rendering), &parsed); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	jobs := lefthookJobs(parsed)
+	wantStaged := lefthookGovernedCommand("merge-check --staged --stage-fixed")
+	if !jobs["pre-commit/commands/merge-check"] {
+		t.Fatal("lefthook rendering lacks pre-commit/commands/merge-check")
+	}
+	preCommitEntry := decodedJob(t, parsed, "pre-commit", "merge-check")
+	if got := yamlString(preCommitEntry["run"]); got != wantStaged {
+		t.Fatalf("pre-commit merge-check run=%q, want %q", got, wantStaged)
+	}
+	if prio, ok := preCommitEntry["priority"].(int); !ok || prio != 2 {
+		t.Fatalf("pre-commit merge-check priority=%v, want 2", preCommitEntry["priority"])
+	}
+	if jobs["pre-merge-commit/commands/merge-check"] || parsed["pre-merge-commit"] != nil {
+		t.Fatal("lefthook rendering must not claim pre-merge-commit merge-check coverage")
+	}
+	if !jobs["pre-push/commands/merge-check"] {
+		t.Fatal("lefthook rendering lacks pre-push/commands/merge-check")
+	}
+	mc := decodedJob(t, parsed, "pre-push", "merge-check")
+	if mc["use_stdin"] != true || !strings.Contains(yamlString(mc["run"]), "--range=") {
+		t.Fatalf("merge-check use_stdin=%v run=%v, want use_stdin=true and --range=", mc["use_stdin"], mc["run"])
+	}
 }
 
 // yamlString converts an untyped YAML value to string or returns an empty string.
@@ -197,6 +219,59 @@ func yamlString(v any) string {
 		return ""
 	}
 	return s
+}
+
+// verifyMergeCheckPreCommitExecution tests the rendered pre-commit merge-check job on the host platform.
+func verifyMergeCheckPreCommitExecution(t *testing.T) {
+	t.Helper()
+	verifyMergeCheckPreCommitExecutionOn(t, os.PathSeparator == '\\')
+}
+
+// assertLauncherPreCommitRun runs runLine against f and asserts exit status and required substrings.
+func assertLauncherPreCommitRun(t *testing.T, f *engineFixture, label, runLine string, wantCode int, wantSubs ...string) {
+	t.Helper()
+	out, code := f.runLine(runLine)
+	if code != wantCode {
+		t.Fatalf("%s: exit %d, want %d (output=%q)", label, code, wantCode, out)
+	}
+	for _, want := range wantSubs {
+		if !strings.Contains(out, want) {
+			t.Fatalf("%s: output %q lacks %q", label, out, want)
+		}
+	}
+}
+
+// verifyMergeCheckPreCommitExecutionOn executes the rendered pre-commit merge-check job through
+// engineLauncherScript against both an older pinned engine and a current pinned engine, or skips on Windows.
+func verifyMergeCheckPreCommitExecutionOn(t *testing.T, isWindows bool) {
+	t.Helper()
+	if isWindows {
+		t.Skip("merge-check pre-commit launcher test uses POSIX shell stubs; unsupported on Windows (HISS-21)")
+	}
+	var parsed map[string]any
+	if err := yaml.Unmarshal([]byte(buildLefthookYAMLFor(lefthookShape{languages: hisscatalog.LanguageGo}, false)), &parsed); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	runLine := yamlString(decodedJob(t, parsed, "pre-commit", "merge-check")["run"])
+
+	f := newEngineFixture(t)
+	headOID := initLauncherGitRepo(t, f.work)
+	mustWrite(t, filepath.Join(f.work, filepath.FromSlash(engineLauncherFile)), engineLauncherScript)
+	f.declare("standards-gate.yml", "env:\n  PRAETOR_REF: "+enginePin+"\n")
+	dir := f.cached(enginePin)
+	mergeHead := filepath.Join(f.work, ".git", "MERGE_HEAD")
+
+	writeStub(t, dir, "standardsctl", oldEraBEngineBody)
+	assertLauncherPreCommitRun(t, f, "old engine without MERGE_HEAD", runLine, 0)
+	mustWrite(t, mergeHead, headOID+"\n")
+	assertLauncherPreCommitRun(t, f, "old engine with MERGE_HEAD", runLine, 1, "PRAETOR_REF="+enginePin, "merge-check --staged")
+
+	writeStub(t, dir, "standardsctl", newStagedEngine)
+	assertLauncherPreCommitRun(t, f, "new engine with MERGE_HEAD", runLine, 0, "new-engine merge-check --staged --stage-fixed")
+	if err := os.Remove(mergeHead); err != nil {
+		t.Fatal(err)
+	}
+	assertLauncherPreCommitRun(t, f, "new engine without MERGE_HEAD", runLine, 0, "new-engine merge-check --staged --stage-fixed")
 }
 
 // verifyMergeCheckPrePushExecution tests the pre-push runner on the host platform.
@@ -271,15 +346,32 @@ func verifyMergeCheckPrePushBoundaries(t *testing.T, dir, runner, oid1, oid2, ze
 	}
 }
 
-// Positive, negative and boundary: verifyMergeCheckPrePushExecutionOn executes on POSIX and skips
-// on Windows with a stated reason (HISS-21).
-func TestVerifyMergeCheckPrePushExecution_WindowsSkipsWithReason(t *testing.T) {
+// recordedWindowsSkip reports whether fn invokes t.Skip when run with isWindows=true.
+func recordedWindowsSkip(t *testing.T, fn func(*testing.T, bool)) bool {
+	t.Helper()
 	skipped := false
 	t.Run("windows-skip", func(t *testing.T) {
 		defer func() { skipped = t.Skipped() }()
-		verifyMergeCheckPrePushExecutionOn(t, true)
+		fn(t, true)
 	})
-	if !skipped {
+	return skipped
+}
+
+// Positive, negative and boundary: verifyMergeCheckPreCommitExecutionOn executes on POSIX, skips
+// on Windows with a stated reason (HISS-21), and recordedWindowsSkip rejects a silent return.
+func TestLefthookMergeCheckPreCommitExecution_WindowsSkipsWithReason(t *testing.T) {
+	if !recordedWindowsSkip(t, verifyMergeCheckPreCommitExecutionOn) {
+		t.Fatalf("expected verifyMergeCheckPreCommitExecutionOn(t, true) to skip (HISS-21), got silent return")
+	}
+	if recordedWindowsSkip(t, func(*testing.T, bool) {}) {
+		t.Fatalf("expected silent no-op without t.Skip to report skipped=false")
+	}
+}
+
+// Positive, negative and boundary: verifyMergeCheckPrePushExecutionOn executes on POSIX and skips
+// on Windows with a stated reason (HISS-21).
+func TestVerifyMergeCheckPrePushExecution_WindowsSkipsWithReason(t *testing.T) {
+	if !recordedWindowsSkip(t, verifyMergeCheckPrePushExecutionOn) {
 		t.Fatalf("expected verifyMergeCheckPrePushExecutionOn(t, true) to skip (HISS-21), got silent return")
 	}
 }

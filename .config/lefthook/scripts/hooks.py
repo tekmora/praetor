@@ -289,7 +289,7 @@ def check_docstring_range(base, head):
 
 
 def check_merge_range(base, head):
-    """Refuse merge commits in the pushed range that drop first-parent work.
+    """Refuse merge commits in the pushed range that drop either parent's work.
 
     Order: engine-dropped-hunk-gate-20261027.
     """
@@ -949,6 +949,8 @@ def main(argv):
         check_commits(base)
     elif stage == "fmt-check":
         fmt_check()
+    elif stage == "merge-check":
+        cli(["merge-check", "--staged"])
     elif stage == "changed":
         gate, base = args
         base = git("rev-parse", "--verify", "--end-of-options", base + "^{commit}").decode().strip()
