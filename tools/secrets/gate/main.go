@@ -28,7 +28,9 @@ const (
 	defaultConfig = ".gitleaks.toml"
 	// logOpts reads full history and merge commits (#1237). Order
 	// engine-secretscan-foreign-remote-refs-20261025: read only the repository's
-	// own refs (branches, tags, origin). Include detached HEAD when present.
+	// own refs (branches, tags, origin) and HEAD, attached or detached.
+	// --ignore-missing skips an unborn HEAD and trailing -- disambiguates
+	// the revision from a worktree path named HEAD.
 	logOpts = "--full-history --ignore-missing --branches --tags --remotes=origin -m HEAD --"
 
 	exitPass       = 0

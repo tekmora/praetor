@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -385,6 +386,7 @@ func UnexcusedSecretInfractions(ctx context.Context, opts Options) ([]baseline.I
 
 // RecordBaseline scans history with gitleaks and writes unexcused findings as HISS-12 entries in
 // .standards-baseline.json, keeping every non-HISS-12 entry and enforcing the HISS-13 ratchet.
+// It refuses to remove allowances whose commits are outside the scanned history.
 func RecordBaseline(ctx context.Context, opts RecordOptions) (*RecordResult, error) {
 	if ctx == nil {
 		return nil, errors.New("secretscan: context cannot be nil")
@@ -401,7 +403,57 @@ func RecordBaseline(ctx context.Context, opts RecordOptions) (*RecordResult, err
 	if err != nil {
 		return nil, err
 	}
+	if err := verifySecretRemovals(ctx, opts.Dir, previous.Infractions, infractions); err != nil {
+		return nil, fmt.Errorf("refusing to record %s: %w", baselinePath, err)
+	}
 	return writeRecordedBaseline(baselinePath, previous, infractions, opts)
+}
+
+// verifySecretRemovals checks only the allowances a re-record would drop. A commit
+// can still exist in the object database after HEAD moves away from it, so walk
+// the same refs as gitleaks once and track only the commits that need verification.
+func verifySecretRemovals(ctx context.Context, dir string, previous, current []baseline.Infraction) error {
+	found := indexBaselineFingerprints(current)
+	pending := make(map[string][]string)
+	for _, inf := range previous {
+		_, retained := found[inf.Fingerprint]
+		if inf.RuleID != BaselineRuleID || retained {
+			continue
+		}
+		// Gitleaks history fingerprints start with the full commit ID followed by a colon.
+		commit, _, ok := strings.Cut(inf.Fingerprint, ":")
+		if !ok || !util.ValidGitObjectID(commit) {
+			return fmt.Errorf("cannot verify HISS-12 fingerprint %q without a commit ID", inf.Fingerprint)
+		}
+		pending[commit] = append(pending[commit], inf.Fingerprint)
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	return verifyScannedCommits(ctx, dir, pending)
+}
+
+// verifyScannedCommits removes reachable commits from pending and names all remaining allowances.
+func verifyScannedCommits(ctx context.Context, dir string, pending map[string][]string) error {
+	args := append([]string{"rev-list"}, strings.Fields(LogOpts)...)
+	history, err := util.RunGit(ctx, dir, args...)
+	if err == nil {
+		for line := range strings.Lines(history) {
+			delete(pending, strings.TrimSpace(line))
+		}
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	var missing []string
+	for _, fingerprints := range pending {
+		missing = append(missing, fingerprints...)
+	}
+	slices.Sort(missing)
+	if err != nil {
+		return fmt.Errorf("cannot verify HISS-12 fingerprints %q: %w", missing, err)
+	}
+	return fmt.Errorf("HISS-12 fingerprints outside the scanned history: %q", missing)
 }
 
 func writeRecordedBaseline(path string, previous *baseline.Baseline, infractions []baseline.Infraction, opts RecordOptions) (*RecordResult, error) {

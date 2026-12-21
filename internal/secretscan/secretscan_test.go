@@ -271,8 +271,8 @@ func testRefIncluded(t *testing.T, dir, addRef, delRef, leakHash, scopeLabel str
 	assertSingleBlockingCommit(t, dir, leakHash, scopeLabel)
 }
 
-// TestCheck_RefScoping_3D proves that Check excludes foreign remote refs while scanning origin, local, tag, and detached HEAD refs.
-func TestCheck_RefScoping_3D(t *testing.T) {
+// TestSecretScan_RefScoping_3D proves that Check excludes foreign remote refs while scanning origin, local, tag, and detached HEAD refs.
+func TestSecretScan_RefScoping_3D(t *testing.T) {
 	if _, err := exec.LookPath("gitleaks"); err != nil {
 		t.Skip("gitleaks not installed on PATH")
 	}
@@ -444,15 +444,18 @@ func TestRecordBaseline_StaleHISS12RemovedAndCurrentWritten(t *testing.T) {
 	t.Run("findings writes current set only", testRecordBaselineFindingsWritesCurrentOnly)
 }
 
-func testRecordBaselineZeroFindingsRemovesStale(t *testing.T) {
-	dir := t.TempDir()
+// seedReachableStaleBaseline records a stale allowance for a commit in the scan alongside HISS-04 debt.
+func seedReachableStaleBaseline(t *testing.T) (string, string) {
+	t.Helper()
+	dir := secrets.BuildCleanRepo(t)
+	stale := runGitInTest(t, dir, "rev-parse", "HEAD") + ":old_secret.py:generic-api-key:2"
 	initial := &baseline.Baseline{
 		Version:          1,
 		Repository:       "acme/widgets",
 		TotalInfractions: 2,
 		Infractions: []baseline.Infraction{
 			{RuleID: "HISS-04", FilePath: "main.go", LineNumber: 10, Message: "complexity", Fingerprint: "main.go:HISS-04:fn:f#1"},
-			{RuleID: secretscan.BaselineRuleID, FilePath: "old_secret.py", LineNumber: 2, Message: "generic-api-key", Fingerprint: "synth-fp-stale"},
+			{RuleID: secretscan.BaselineRuleID, FilePath: "old_secret.py", LineNumber: 2, Message: "generic-api-key", Fingerprint: stale},
 		},
 	}
 	baselinePath := filepath.Join(dir, secretscan.BaselineFile)
@@ -460,6 +463,12 @@ func testRecordBaselineZeroFindingsRemovesStale(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	return dir, stale
+}
+
+// testRecordBaselineZeroFindingsRemovesStale proves a re-record with no findings drops the stale secret entry and keeps unrelated rules.
+func testRecordBaselineZeroFindingsRemovesStale(t *testing.T) {
+	dir, _ := seedReachableStaleBaseline(t)
 	res, err := secretscan.RecordBaseline(t.Context(), secretscan.RecordOptions{
 		Options: secretscan.Options{Dir: dir, Run: stubReportRunner("[]", nil)},
 	})
@@ -474,22 +483,9 @@ func testRecordBaselineZeroFindingsRemovesStale(t *testing.T) {
 	}
 }
 
+// testRecordBaselineFindingsWritesCurrentOnly proves a re-record keeps only the findings the current scan reports.
 func testRecordBaselineFindingsWritesCurrentOnly(t *testing.T) {
-	dir := t.TempDir()
-	initial := &baseline.Baseline{
-		Version:          1,
-		Repository:       "acme/widgets",
-		TotalInfractions: 2,
-		Infractions: []baseline.Infraction{
-			{RuleID: "HISS-04", FilePath: "main.go", LineNumber: 10, Message: "complexity", Fingerprint: "main.go:HISS-04:fn:f#1"},
-			{RuleID: secretscan.BaselineRuleID, FilePath: "old_secret.py", LineNumber: 2, Message: "generic-api-key", Fingerprint: "synth-fp-stale"},
-		},
-	}
-	baselinePath := filepath.Join(dir, secretscan.BaselineFile)
-	if err := baseline.SaveBaseline(baselinePath, initial); err != nil {
-		t.Fatal(err)
-	}
-
+	dir, stale := seedReachableStaleBaseline(t)
 	currentFinding := `[{"RuleID":"generic-api-key","File":"creds.py","StartLine":4,"Commit":"aaaa","Fingerprint":"synth-fp-current"}]`
 	res, err := secretscan.RecordBaseline(t.Context(), secretscan.RecordOptions{
 		Options: secretscan.Options{Dir: dir, Run: stubReportRunner(currentFinding, fmt.Errorf("exit status 1"))},
@@ -502,7 +498,7 @@ func testRecordBaselineFindingsWritesCurrentOnly(t *testing.T) {
 		t.Fatalf("expected recorded 1 and total 2, got recorded %d total %d", res.Recorded, res.Next.Count())
 	}
 	for _, inf := range res.Next.Infractions {
-		if inf.Fingerprint == "synth-fp-stale" {
+		if inf.Fingerprint == stale {
 			t.Fatalf("stale HISS-12 entry should not be present: %+v", res.Next.Infractions)
 		}
 	}
@@ -890,15 +886,6 @@ func runGitInTest(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(out)
 }
 
-// buildDetachedHeadLeakRepo creates a repo with a leaked commit reachable only from a detached HEAD.
-func buildDetachedHeadLeakRepo(t *testing.T) (string, string) {
-	t.Helper()
-	dir, leakHash := secrets.BuildForeignRemoteLeakRepo(t)
-	secrets.DeleteRef(t, dir, "refs/remotes/upstream/leak")
-	runGitInTest(t, dir, "checkout", "--quiet", "--detach", leakHash)
-	return dir, leakHash
-}
-
 // testDetachedHeadMergeCommitFound proves that Check detects a merge-commit secret reachable only from detached HEAD.
 func testDetachedHeadMergeCommitFound(t *testing.T) {
 	dir, mergeHash := secrets.BuildMergeLeakRepo(t)
@@ -936,9 +923,9 @@ func testDetachedHeadFoundWhileSecondRemoteExcluded(t *testing.T) {
 	assertSingleBlockingCommit(t, dir, headLeak, "detached HEAD beside refs/remotes/other/x")
 }
 
-// testDetachedHeadBaselineBehaviour proves that RecordBaseline and Check baseline a detached HEAD finding without changing pass/fail behaviour.
+// testDetachedHeadBaselineBehaviour checks that switching back to main cannot erase detached debt.
 func testDetachedHeadBaselineBehaviour(t *testing.T) {
-	dir, _ := buildDetachedHeadLeakRepo(t)
+	dir, leakHash := secrets.BuildDetachedHeadLeakRepo(t)
 	opts := defaultOptions(dir)
 	res, err := secretscan.RecordBaseline(t.Context(), secretscan.RecordOptions{
 		Options: opts,
@@ -950,6 +937,14 @@ func testDetachedHeadBaselineBehaviour(t *testing.T) {
 	if res.Recorded != 1 {
 		t.Fatalf("Recorded = %d, want 1", res.Recorded)
 	}
+	runGitInTest(t, dir, "checkout", "--quiet", "main")
+	// The object still exists, but no scanned ref reaches it.
+	runGitInTest(t, dir, "cat-file", "-e", leakHash)
+	_, err = secretscan.RecordBaseline(t.Context(), secretscan.RecordOptions{Options: opts})
+	if err == nil || !strings.Contains(err.Error(), leakHash) {
+		t.Errorf("re-record from main: got %v, want refusal naming %s", err, leakHash)
+	}
+	runGitInTest(t, dir, "checkout", "--quiet", "--detach", leakHash)
 	report, err := secretscan.Check(t.Context(), opts)
 	if err != nil {
 		t.Fatalf("Check failed: %v", err)
@@ -967,31 +962,30 @@ func testPlantedWithoutHeadMissesDetachedCommit(t *testing.T, dir string) {
 	assertLogOptsMissesFinding(t, dir, preHeadLogOpts, "log-opts without HEAD")
 }
 
-// TestSecretScan_DetachedHeadAndRemoteRefs_3D proves that detached HEAD commits and origin/local/tag refs are scanned while non-origin remotes are excluded.
+// TestSecretScan_DetachedHeadAndRemoteRefs_3D covers detached and unborn HEAD, foreign refs and baseline re-records.
 func TestSecretScan_DetachedHeadAndRemoteRefs_3D(t *testing.T) {
 	if _, err := exec.LookPath("gitleaks"); err != nil {
 		t.Skip("gitleaks not installed on PATH")
 	}
 	t.Run("detached HEAD commit found and red without HEAD", func(t *testing.T) {
-		dir, leakHash := buildDetachedHeadLeakRepo(t)
+		dir, leakHash := secrets.BuildDetachedHeadLeakRepo(t)
 		testPlantedWithoutHeadMissesDetachedCommit(t, dir)
 		assertSingleBlockingCommit(t, dir, leakHash, "detached HEAD")
 	})
 	t.Run("detached HEAD merge commit found", testDetachedHeadMergeCommitFound)
 	t.Run("second remote ref refs/remotes/other/x not found", testSecondRemoteRefExcluded)
 	t.Run("detached HEAD found while second remote ref excluded", testDetachedHeadFoundWhileSecondRemoteExcluded)
-	t.Run("origin branch and tag refs keep verdicts", TestCheck_RefScoping_3D)
 	t.Run("unborn orphan HEAD keeps branch scan working", func(t *testing.T) {
 		dir, leakHash := secrets.BuildOrdinaryLeakRepo(t)
 		runGitInTest(t, dir, "symbolic-ref", "HEAD", "refs/heads/unborn")
 		assertSingleBlockingCommit(t, dir, leakHash, "refs/heads/main with unborn HEAD")
 	})
 	t.Run("worktree file named HEAD does not block detached HEAD scan", func(t *testing.T) {
-		dir, leakHash := buildDetachedHeadLeakRepo(t)
+		dir, leakHash := secrets.BuildDetachedHeadLeakRepo(t)
 		if err := os.WriteFile(filepath.Join(dir, "HEAD"), []byte("note\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		assertSingleBlockingCommit(t, dir, leakHash, "detached HEAD with file named HEAD")
 	})
-	t.Run("detached HEAD baseline behaviour unchanged", testDetachedHeadBaselineBehaviour)
+	t.Run("re-record from main protects detached HEAD allowance", testDetachedHeadBaselineBehaviour)
 }

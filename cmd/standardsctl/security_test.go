@@ -21,6 +21,7 @@ import (
 	"github.com/cordanaLLM/praetor/internal/ghworkflow"
 	"github.com/cordanaLLM/praetor/internal/govuln"
 	"github.com/cordanaLLM/praetor/internal/testsupport"
+	"github.com/cordanaLLM/praetor/tools/secrets"
 )
 
 // govulnStream reads one of govulncheck v1.8.0's recorded streams (internal/govuln/testdata/scan).
@@ -554,6 +555,42 @@ func stubSecretsReportRunner(jsonText string, runErr error) govuln.Runner {
 			}
 		}
 		return "", runErr
+	}
+}
+
+// TestSecuritySecrets_BaselineRefusal keeps the original file intact even with an increase rationale.
+func TestSecuritySecrets_BaselineRefusal(t *testing.T) {
+	missing := strings.Repeat("a", 40) + ":creds.py:generic-api-key:3"
+	for _, tc := range []struct {
+		name, dir, fingerprint string
+	}{
+		{"missing commit", secrets.BuildCleanRepo(t), missing},
+		{"unknown fingerprint", secrets.BuildCleanRepo(t), "opaque-fingerprint"},
+		{"git failure", t.TempDir(), missing},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := []string{"secrets", "--path=" + tc.dir, "--record-baseline", "--reason=accepted"}
+			finding := fmt.Sprintf(`[{"RuleID":"generic-api-key","File":"creds.py","StartLine":3,"Fingerprint":%q}]`, tc.fingerprint)
+			var stdout, stderr bytes.Buffer
+			if err := dispatchSecurity(args, stubSecretsReportRunner(finding, errors.New("exit 1")), &stdout, &stderr); err != nil {
+				t.Fatalf("seed baseline: %v: %s", err, stderr.String())
+			}
+			path := filepath.Join(tc.dir, ".standards-baseline.json")
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stdout.Reset()
+			stderr.Reset()
+			err = dispatchSecurity(args, stubSecretsReportRunner("[]", nil), &stdout, &stderr)
+			if exitCode(err) != secretsIncompleteExit || !strings.Contains(stderr.String(), tc.fingerprint) || stdout.Len() != 0 {
+				t.Errorf("re-record: exit %d, stdout %q, stderr %q", exitCode(err), stdout.String(), stderr.String())
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("baseline changed or unreadable after refusal: %v", err)
+			}
+		})
 	}
 }
 

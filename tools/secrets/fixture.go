@@ -183,6 +183,15 @@ func BuildForeignRemoteLeakRepo(t testing.TB) (string, string) {
 	return dir, leakHash
 }
 
+// BuildDetachedHeadLeakRepo creates a repository with a leak reachable only from detached HEAD.
+func BuildDetachedHeadLeakRepo(t testing.TB) (string, string) {
+	t.Helper()
+	dir, leakHash := BuildForeignRemoteLeakRepo(t)
+	DeleteRef(t, dir, "refs/remotes/upstream/leak")
+	runGitCommand(t, dir, "checkout", "--quiet", "--detach", leakHash)
+	return dir, leakHash
+}
+
 // UpdateRef updates or creates a git ref in dir.
 func UpdateRef(t testing.TB, dir, ref, commit string) {
 	t.Helper()

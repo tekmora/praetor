@@ -203,10 +203,19 @@ func TestGate_ExceptionsReasonPrefix_3D(t *testing.T) {
 
 }
 
+// TestGate_RefScoping_3D proves the gate scans detached HEAD and origin refs and ignores refs of foreign remotes.
 func TestGate_RefScoping_3D(t *testing.T) {
 	if _, err := exec.LookPath("gitleaks"); err != nil {
 		t.Skip("gitleaks not installed on PATH")
 	}
+	t.Run("detached HEAD included", func(t *testing.T) {
+		dir, leakHash := secrets.BuildDetachedHeadLeakRepo(t)
+		out, exitCode := runGateCLI(t, dir, "")
+		if exitCode != 3 || !strings.Contains(out, leakHash) {
+			t.Fatalf("detached HEAD: exit %d, want 3 naming %s: %s", exitCode, leakHash, out)
+		}
+	})
+
 	dir, leakHash := secrets.BuildForeignRemoteLeakRepo(t)
 
 	t.Run("foreign remote refs excluded", func(t *testing.T) {

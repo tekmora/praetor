@@ -46,6 +46,7 @@ keeps current: `make sec`,
 hands govulncheck to `praetorctl security govuln`, the
 [Go vulnerability gate](adoption-verification.md#go-vulnerabilities-and-the-openvex-document)), and
 `make secrets` hands gitleaks to `praetorctl security secrets` reading merge commits via `--log-opts="--full-history --ignore-missing --branches --tags --remotes=origin -m HEAD --"` (the checked-out `HEAD` together with the repository's own branches, tags and `origin` remote refs, keeping unborn checkouts and files named `HEAD` unambiguous; history fetched from any other remote belongs to that repository's own scan).
+`praetorctl security secrets --record-baseline` refuses to remove an existing HISS-12 allowance unless it can verify that the fingerprint's commit is reachable from those refs or `HEAD`.
 In hosted CI, the standalone gate (`go run -tags=secretsgate ./tools/secrets/gate`)
 runs the pinned gitleaks detector with the same `--log-opts` as `make secrets`,
 so it also scans a detached `HEAD` such as a pull request merge commit.
