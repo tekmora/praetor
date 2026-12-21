@@ -435,7 +435,7 @@ func AnalyzeCommitWithPolicy(ctx context.Context, message string, closingPolicy 
 	var redactSubject bool
 	if len(attrErrors) > 0 && len(attrLines) == 0 {
 		// The message exceeded the scan bound. Check the header alone before quoting it.
-		redactSubject = len(attributionRefusedLines(header, commitMessage)) > 0
+		redactSubject = len(attributionRefusedLines(header)) > 0
 	} else {
 		redactSubject = slices.Contains(attrLines, firstNonEmptyLineNumber(message))
 	}

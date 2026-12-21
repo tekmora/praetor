@@ -163,7 +163,9 @@ func commitSubjectErrorFor(subject string, redact bool) string {
 	}
 	base := "Commit subject must be 'type(scope): description' (scope optional), with type one of " +
 		commitSubjectTypes
-	if redact {
+	// Even when a sentence is left to review, a malformed subject must not
+	// leak a client name through the independent subject diagnostic.
+	if redact || trailerToolRegex.MatchString(subject) || strings.Contains(subject, "🤖") {
 		return base
 	}
 	return base + "; got " + quoteSubject(subject)
@@ -206,36 +208,29 @@ func quoteSubject(subject string) string {
 	return strconv.Quote(subject)
 }
 
-// Model display names can be ordinary words. Only trailer values use them.
+// Display names can be ordinary words. Only trailer values use them.
 const (
-	attributionTool  = `\b(?:claude|anthropic|openai|chatgpt|gpt|codex|gemini|(?:github\s+)?copilot|cursor|opencode|antigravity|agy|windsurf|aider|cline)\b`
-	modelDisplayName = `\b(?:opus|sonnet|haiku|fable|grok|llama|qwen|kiro)(?:[0-9]+)?\b`
-	// Consume version components but leave sentence punctuation for the next claim.
-	clientID    = attributionTool + `(?:-\w+(?:\.\w+)*)*`
-	namedClient = `(?:(?:an?|the)\s+)?` + clientID
-	clientLane  = `\b(?:on|by|in|with)\s+` + namedClient + `(?:\s+and\s+` + namedClient + `)*\s+lanes?\b`
-	laneCredit  = `\blane(?:-[\w.-]+|(?:\s*:\s*|\s+)(?:round\s+)?[\w.-]+)?\s*\(\s*` + clientID + `\s*\)`
-	producer    = `(?:implemented|drafted|written|generated|created|produced|authored)\s+(?:` + clientLane + `|(?:by|in|with)\s+` + namedClient + `)`
-	changeNoun  = `(?:changes?|commits?|patch(?:es)?|prs?|pull\s+requests?|fix(?:es)?|work)\s+`
-	auxiliary   = `(?:was|were|is|are|has\s+been|have\s+been)\s+`
-	// A qualified subject can end in "changes were" without a determiner next to the noun.
-	changeSubject = `\b(?:(?:this|the|these)\s+` + changeNoun + `(?:` + auxiliary + `)?|` + changeNoun + auxiliary + `)`
-	laneClaim     = `(?:(?:work|draft|implementation)\s+|` + changeSubject + `)?` + clientLane
-
-	linePrefix = `(?:>[ \t]*|<!--[ \t]*|(?:[-*+]|[0-9]{1,9}[.)]|#{1,6}|\[[ x]\])[ \t]+|(?:\*\*)?(?:note|credits?)(?:\*\*)?:(?:\*\*)?[ \t]*)`
-	// Group 1 distinguishes a bare soft wrap from an explicit sentence or markup boundary.
-	sentenceStart = `(?:^|[.!?]\s+|(?m:^` + linePrefix + `+)|(\n))`
+	attributionTool  = `(?:claude(?:\s+code)?|anthropic|openai|chatgpt|gpt|codex|gemini|(?:github\s+)?copilot|cursor|opencode|antigravity|agy|windsurf|aider|cline)`
+	modelDisplayName = `(?:opus|sonnet|haiku|fable|grok|llama|qwen|kiro|deepseek|carbon|junie|goose|devin|kimi|ai)(?:[0-9]+)?`
+	attributionLabel = `(?:credits?|attribution|(?:ai\s+)?disclosure|provenance|origin|source|agent|tool|model|author|ai|reviewer)`
+	// Keep Markdown prefixes anchored to a physical line. A client inside a
+	// link destination alone does not turn a generator name into a credit.
+	attributionMarkup = `(?:[\s*_\[]|<sub>|🤖\x{fe0f}?)*`
+	linePrefix        = `(?i)^(?:>\s*|<!--\s*|(?:[-*+]|[0-9]{1,9}[.)]|#{1,6}|\[[ x]\])\s+|(?:\*\*)?note(?:\*\*)?:(?:\*\*)?\s*)*` + attributionMarkup
 )
 
 var (
-	trailerToolRegex = regexp.MustCompile(`(?i)` + attributionTool + `|` + modelDisplayName)
+	trailerToolRegex = regexp.MustCompile(`(?i)\b_*(?:` + attributionTool + `|` + modelDisplayName + `)_*\b`)
 	// Only co-author keys accept a missing colon. Lane-Exemption holds a ledger ID.
-	attributionKeyRegex = regexp.MustCompile(`(?i)^` + linePrefix + `*(?:(co-?authored-by)(?:\s*:|\s)|(?:lane|assisted-by|generated-by|co-developed-by|produced-by)\s*:)`)
-	laneLabelRegex      = regexp.MustCompile(`(?i)^` + linePrefix + `*lane\s*:\s*lane-\w+(?:-\w+)*(?:,\s*judged\.?)?$`)
+	attributionKeyRegex = regexp.MustCompile(linePrefix + `(?:(co-?authored-by)[*_]*(?:\s*:|\s)|` +
+		`(?:lane|assisted-by|generated-by|co-developed-by|produced-by|co-?authored|` + attributionLabel + `)[*_]*\s*:)`)
+	laneLabelRegex = regexp.MustCompile(linePrefix + `lane[*_]*\s*:[*_]*\s*lane-\w+(?:-\w+)*(?:,\s*judged\.?)?$`)
+	footerRegex    = regexp.MustCompile(linePrefix + `(?:generated\s+with|co-?authored\s+(?:by|with))[*_]*\s+` + attributionMarkup + attributionTool + `_*\b`)
 
-	// Group 2 starts the claim after the boundary, even across a physical line break.
-	producerRegex = regexp.MustCompile(`(?i)` + sentenceStart + `(` + producer + `|` + laneClaim + `)|` +
-		changeSubject + producer + `|` + laneCredit)
+	// A bare word after "lane" could describe routing or selection. Require
+	// an explicit lane- or round marker, or a single-letter, numeric or delimited ID.
+	laneCreditRegex = regexp.MustCompile(`(?i)\blane(?:-[\w.-]+|\s+round:?\s+[\w.-]+|\s+(?:[a-z]|\w*[0-9_.-][\w.-]*))\s*\(\s*` +
+		attributionTool + `(?:-[\w.]+)*\s*\)`)
 )
 
 // isToolTrailer checks the unfolded value. Bot identities also fail the co-author rule.
@@ -303,7 +298,7 @@ func attributionErrors(text, where string) ([]string, []int) {
 	if over := textLinesOverBound(text, where, "attribution"); over != "" {
 		return []string{over}, nil
 	}
-	lines := attributionRefusedLines(text, where)
+	lines := attributionRefusedLines(text)
 	errs := make([]string, min(len(lines), maxAttributionLocations))
 	for i := 0; i < len(errs) && i < maxAttributionLocations; i++ {
 		errs[i] = attributionDiagnostic(where, lines[i])
@@ -325,34 +320,30 @@ func textLinesOverBound(text, where, check string) string {
 		"check its %s in part", where, maxCommitMessageLines, check)
 }
 
-// attributionRefusedLines deduplicates credits by physical line. Only Git
-// messages restrict trailer keys to the final paragraph. PRs have no trailer block.
-func attributionRefusedLines(message, where string) []int {
+// attributionRefusedLines reports each visible credit once, in physical line order.
+// Commit messages and PR bodies use the same check in every paragraph.
+func attributionRefusedLines(message string) []int {
 	lines := strings.Split(message, "\n")
-	lines = lines[:min(len(lines), maxCommitMessageLines)]
-	start := 0
-	if where == commitMessage {
-		paragraphs := commitParagraphs(message)
-		if len(paragraphs) > 0 {
-			start = finalParagraphStart(lines, len(paragraphs[len(paragraphs)-1]))
+	prose := attributionProse(lines[:min(len(lines), maxCommitMessageLines)])
+	if first := firstNonEmptyLineNumber(message); first > 0 {
+		if subject := commitSubjectRegex.FindStringSubmatch(prose[first-1]); subject != nil {
+			prose[first-1] = subject[1]
 		}
 	}
-	prose := attributionProse(lines)
 	refused := make([]bool, len(prose))
-	// Unfold before producerLines trims indentation.
-	markRefusedTrailers(prose, start, refused)
-	producerLines(prose, refused)
+	markRefusedTrailers(prose, refused)
 	var out []int
-	for i := 0; i < len(refused) && i < maxCommitMessageLines; i++ {
-		if refused[i] {
+	for i := 0; i < len(prose) && i < maxCommitMessageLines; i++ {
+		line := strings.TrimSpace(prose[i])
+		if refused[i] || footerRegex.MatchString(line) || laneCreditRegex.MatchString(line) {
 			out = append(out, i+1)
 		}
 	}
 	return out
 }
 
-// attributionProse masks examples with the shared Markdown reader. Keep a
-// placeholder for inline code so a subject does not become a sentence boundary.
+// attributionProse masks examples with the shared Markdown reader. Keep
+// placeholders so inline code cannot expose a false start of line.
 func attributionProse(lines []string) []string {
 	for i := 0; i < len(lines) && i < maxCommitMessageLines; i++ {
 		if strings.TrimSpace(lines[i]) == "" {
@@ -364,6 +355,7 @@ func attributionProse(lines []string) []string {
 		if prose[i] != "" && prose[i] != strings.TrimSuffix(lines[i], "\r") {
 			prose[i] = preserveCodePosition(lines[i], prose[i])
 		}
+		prose[i] = strings.ReplaceAll(prose[i], "\u00a0", " ")
 	}
 	return prose
 }
@@ -381,8 +373,8 @@ func preserveCodePosition(original, masked string) string {
 
 // markRefusedTrailers joins only indented continuations of a visible key.
 // Blank lines and masked fences terminate the value.
-func markRefusedTrailers(prose []string, start int, refused []bool) {
-	for i := max(0, start); i < len(prose) && i < maxCommitMessageLines; i++ {
+func markRefusedTrailers(prose []string, refused []bool) {
+	for i := 0; i < len(prose) && i < maxCommitMessageLines; i++ {
 		line := strings.TrimSpace(prose[i])
 		if !attributionKeyRegex.MatchString(line) {
 			continue
@@ -396,48 +388,5 @@ func markRefusedTrailers(prose []string, start int, refused []bool) {
 			trailer.WriteString(strings.TrimSpace(prose[i]))
 		}
 		refused[first] = isToolTrailer(trailer.String())
-	}
-}
-
-// producerLines joins soft wraps after masking. Blank lines and masked fences
-// separate paragraphs. A Conventional Commit description starts a sentence.
-func producerLines(prose []string, credits []bool) {
-	start := 0
-	for i := 0; i < len(prose) && i < maxCommitMessageLines; i++ {
-		prose[i] = strings.TrimSpace(prose[i])
-		if strings.HasPrefix(prose[i], "🤖") {
-			credits[i] = true
-		}
-		if prose[i] == "" {
-			start = i + 1
-			continue
-		}
-		if i+1 < len(prose) && strings.TrimSpace(prose[i+1]) != "" {
-			continue
-		}
-		if subject := commitSubjectRegex.FindStringSubmatch(prose[start]); subject != nil {
-			prose[start] = subject[1]
-		}
-		markProducerLines(strings.Join(prose[start:i+1], "\n"), credits[start:i+1])
-	}
-}
-
-// markProducerLines keeps soft newlines as whitespace for the matcher and
-// counts each newline only once when mapping byte offsets back to lines.
-// Both public checks reject text above maxReferenceTextBytes.
-func markProducerLines(paragraph string, credits []bool) {
-	matches := producerRegex.FindAllStringSubmatchIndex(paragraph, maxReferenceTextBytes)
-	line, offset := 0, 0
-	for i := 0; i < len(matches) && i < maxReferenceTextBytes; i++ {
-		match := matches[i]
-		start := max(match[0], match[4])
-		// Lowercase continuations such as "errors\nproduced by OpenAI"
-		// describe the preceding subject. A capital starts a new credit.
-		if match[2] >= 0 && paragraph[start] >= 'a' && paragraph[start] <= 'z' {
-			continue
-		}
-		line += strings.Count(paragraph[offset:start], "\n")
-		credits[line] = true
-		offset = start
 	}
 }
