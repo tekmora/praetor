@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -161,9 +162,8 @@ func TestAdoptCheckpointBundleRunsActualEvaluator(t *testing.T) {
 	if err != nil {
 		t.Fatalf("actual checkpoint evaluator failed: %v (%s)", err, raw)
 	}
-	line := strings.TrimPrefix(strings.TrimSpace(string(res.Stdout)), "PRAETOR_CHECKPOINT_RESULT=")
-	var result map[string]any
-	if err := json.Unmarshal([]byte(line), &result); err != nil {
+	result, err := checkpointMarker(res.Stdout)
+	if err != nil {
 		t.Fatalf("evaluator did not return marked JSON: %v (%s)", err, raw)
 	}
 	if result["schema_version"] != float64(1) || result["publication_status"] != "not_due" || result["commit_due"] != true {
@@ -242,20 +242,14 @@ func TestAdopt_Boundary_ForceKeepsCheckpointScriptBesideRemoteCanonicalPolicy(t 
 	}
 }
 
-// detachedJobEnvKeys are the variables a cheap-lane job sets that make the checkpoint defer
-// (.config/lefthook/scripts/checkpoint.py _detached_job_deferral); the same set the Python tests
-// clear (DETACHED_ENV_KEYS in test_checkpoint.py).
-var detachedJobEnvKeys = []string{"PRAETOR_DETACHED_JOB", "GIT_SSH_COMMAND", "GIT_TERMINAL_PROMPT", "GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR"}
-
-// withoutDetachedJobEnv returns env without the detached-job variables and points GH_CONFIG_DIR at
-// ghConfigDir (an empty neutral scratch directory), so a test that expects a due checkpoint neither
-// sees a detached-job deferral nor falls back to the user's gh CLI configuration directory.
+// withoutDetachedJobEnv keeps only the fixture PATH for Git. A single PATH leaves room
+// for the neutral gh directory and Git isolation even at the command environment limit.
 func withoutDetachedJobEnv(env []string, ghConfigDir string) []string {
-	out := make([]string, 0, len(env)+1)
+	out := []string{"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull}
 	for _, entry := range env {
-		key, _, _ := strings.Cut(entry, "=")
-		if !slices.Contains(detachedJobEnvKeys, key) {
+		if strings.HasPrefix(entry, "PATH=") {
 			out = append(out, entry)
+			break
 		}
 	}
 	return append(out, "GH_CONFIG_DIR="+ghConfigDir)
@@ -275,11 +269,50 @@ func TestWithoutDetachedJobEnv_PinsNeutralGHConfigDir(t *testing.T) {
 		"GH_CONFIG_DIR=/inherited/dir",
 	}
 	got := withoutDetachedJobEnv(in, neutral)
-	want := []string{"PATH=/usr/bin", "GH_CONFIG_DIR=" + neutral}
+	isolated := []string{"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull}
+	want := append(isolated, "PATH=/usr/bin", "GH_CONFIG_DIR="+neutral)
 	if !slices.Equal(got, want) {
 		t.Fatalf("withoutDetachedJobEnv = %q, want %q", got, want)
 	}
-	if empty := withoutDetachedJobEnv(nil, neutral); !slices.Equal(empty, []string{"GH_CONFIG_DIR=" + neutral}) {
-		t.Fatalf("withoutDetachedJobEnv(nil) = %q, want GH_CONFIG_DIR=%s", empty, neutral)
+	if empty := withoutDetachedJobEnv(nil, neutral); !slices.Equal(empty, append(isolated, "GH_CONFIG_DIR="+neutral)) {
+		t.Fatalf("withoutDetachedJobEnv(nil) = %q, want only fixture isolation", empty)
+	}
+}
+
+// checkpointMarker decodes the JSON that checkpoint.py prints on stdout.
+// Stderr may contain interpreter diagnostics and is kept for failure reports.
+func checkpointMarker(stdout []byte) (map[string]any, error) {
+	line, marked := strings.CutPrefix(strings.TrimSpace(string(stdout)), "PRAETOR_CHECKPOINT_RESULT=")
+	if !marked {
+		return nil, errors.New("missing checkpoint result marker")
+	}
+	var result map[string]any
+	if err := json.Unmarshal([]byte(line), &result); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// TestCheckpointMarkerRejectsUnmarkedJSON distinguishes the protocol from bare JSON.
+func TestCheckpointMarkerRejectsUnmarkedJSON(t *testing.T) {
+	if _, err := checkpointMarker([]byte("{}")); err == nil {
+		t.Fatal("accepted JSON without the checkpoint marker")
+	}
+}
+
+// TestCheckpointEnvironmentAtLimit keeps the fixture usable with a full inherited environment.
+func TestCheckpointEnvironmentAtLimit(t *testing.T) {
+	env := make([]string, 256)
+	for i := range env {
+		env[i] = fmt.Sprintf("EXTRA_%d=x", i)
+	}
+	env[len(env)-1] = "PATH=/fixture"
+	neutral := t.TempDir()
+	got := withoutDetachedJobEnv(env, neutral)
+	if _, err := util.WithCommandEnvironment(t.Context(), got); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(got, "PATH=/fixture") || !slices.Contains(got, "GH_CONFIG_DIR="+neutral) {
+		t.Fatal("lost the fixture PATH or neutral gh directory")
 	}
 }

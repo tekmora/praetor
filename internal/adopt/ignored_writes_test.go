@@ -3,9 +3,12 @@ package adopt
 import (
 	"fmt"
 	"go/ast"
+	"go/constant"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -508,37 +511,36 @@ const neutralForeignConfigRel = ".config/local-tool/settings.yml"
 // ghHostCredentialPathText is checked strictly as pure path text in memory, never opened or created.
 const ghHostCredentialPathText = ".config/gh/hosts.yml"
 
-// TestReincludedConfigPathText_HostCredentialPathStillFlagged verifies gh CLI host credential
-// path detection purely on path text without opening any file: managedIgnoreRules keeps its
-// default exclusions unchanged, committablePath reports the path committable, and
-// reincludedProblem flags it with the anchored ignore remedy in real and dry runs.
-func TestReincludedConfigPathText_HostCredentialPathStillFlagged(t *testing.T) {
+// TestReincludedProblem_FormatsSuppliedGHPath checks the path classification and
+// the anchored remedy for a one-item list supplied directly to the formatter.
+// The fixture exercises neither Git discovery nor filesystem access.
+func TestReincludedProblem_FormatsSuppliedGHPath(t *testing.T) {
 	clean, committable := committablePath(ghHostCredentialPathText)
 	if !committable || clean != ghHostCredentialPathText || privateByDesign(ghHostCredentialPathText) {
 		t.Fatalf("committablePath(%q) = (%q, %v), private=%v", ghHostCredentialPathText, clean, committable, privateByDesign(ghHostCredentialPathText))
 	}
 	if !privateByDesign(".workingdir/STATE.md") || !privateByDesign(".agents/mcp_config.json") {
-		t.Fatal("default managedIgnoreRules exclusions changed")
+		t.Fatal("expected both control paths to be private by design")
 	}
 	for _, dryRun := range []bool{false, true} {
 		warning := reincludedProblem([]string{ghHostCredentialPathText}, dryRun)
 		if !strings.Contains(warning, ghHostCredentialPathText) || !strings.Contains(warning, "(for example /"+ghHostCredentialPathText+")") {
-			t.Fatalf("dry run %v: warning %q did not flag %q", dryRun, warning, ghHostCredentialPathText)
+			t.Fatalf("dry run %v: warning %q did not name %q with its remedy", dryRun, warning, ghHostCredentialPathText)
 		}
 	}
 }
 
-// maxAdoptTestFiles bounds the Go test files scanned in internal/adopt (HISS-02).
-const maxAdoptTestFiles = 1024
+// maxAdoptScanEntries bounds all entries examined in internal/adopt, including non-test files.
+const maxAdoptScanEntries = 1024
 
-// fsCallNames are the filesystem and OS-path constructors no adopt test may aim at a gh CLI
-// configuration path; pure slash-path string checks (committablePath, reincludedProblem) stay out.
-var fsCallNames = map[string]bool{
-	"filepath.Join": true, "filepath.FromSlash": true,
-	"mustWrite": true, "mustRead": true, "fileExists": true,
-	"os.Open": true, "os.OpenFile": true, "os.Create": true,
-	"os.ReadFile": true, "os.WriteFile": true, "os.Stat": true, "os.Lstat": true,
-	"os.Mkdir": true, "os.MkdirAll": true, "os.Remove": true, "os.RemoveAll": true,
+// fsPathArgs lists independent path positions. Only filepath.Join combines arguments.
+var fsPathArgs = map[string][]int{
+	"filepath.FromSlash": {0}, "filepath.Walk": {0}, "filepath.WalkDir": {0}, "filepath.Glob": {0},
+	"mustWrite": {1}, "mustRead": {1}, "fileExists": {0},
+	"os.Open": {0}, "os.OpenFile": {0}, "os.Create": {0},
+	"os.ReadFile": {0}, "os.WriteFile": {0}, "os.Stat": {0}, "os.Lstat": {0},
+	"os.Mkdir": {0}, "os.MkdirAll": {0}, "os.Remove": {0}, "os.RemoveAll": {0},
+	"os.ReadDir": {0}, "os.Rename": {0, 1}, "os.Symlink": {0, 1},
 }
 
 // astCallName returns the callee identifier or package-qualified name for a call expression.
@@ -564,135 +566,269 @@ func litString(expr ast.Expr) (string, bool) {
 	return text, err == nil
 }
 
-// fileStringConsts collects string constant and variable initializer bindings in a parsed file.
-func fileStringConsts(file *ast.File) map[string]string {
-	consts := map[string]string{"configDir": configDir}
-	ast.Inspect(file, func(node ast.Node) bool {
-		spec, ok := node.(*ast.ValueSpec)
-		if !ok {
-			return true
-		}
-		for i := 0; i < len(spec.Names) && i < len(spec.Values); i++ {
-			if text, ok := litString(spec.Values[i]); ok {
-				consts[spec.Names[i].Name] = text
-			}
-		}
-		return true
-	})
-	return consts
+// pathBindings associates initial string values with Go declaration identities.
+type pathBindings struct {
+	info    types.Info
+	initial map[types.Object]string
 }
 
-// argString resolves a call argument to its string value from a literal or known file binding.
-func argString(expr ast.Expr, consts map[string]string) (string, bool) {
-	if text, ok := litString(expr); ok {
+// testPathBindings resolves each package together so siblings share constants and local
+// shadows stay local. We omit imports and production sources, so only partial type
+// information is expected. Continue past unresolved names to visit every function body.
+func testPathBindings(t *testing.T, fset *token.FileSet, files []*ast.File) pathBindings {
+	t.Helper()
+	b := pathBindings{info: types.Info{
+		Types: make(map[ast.Expr]types.TypeAndValue),
+		Defs:  make(map[*ast.Ident]types.Object),
+		Uses:  make(map[*ast.Ident]types.Object),
+	}, initial: make(map[types.Object]string)}
+	cfg := types.Config{Error: func(error) {}}
+	if _, err := cfg.Check(files[0].Name.Name, fset, files, &b.info); err != nil {
+		t.Logf("test-only path scan uses partial type information: %v", err)
+	}
+	for _, file := range files {
+		for node := range ast.Preorder(file) {
+			b.recordDeclaration(node)
+		}
+	}
+	return b
+}
+
+// recordDeclaration indexes only new bindings, including the new names in a mixed :=.
+func (b pathBindings) recordDeclaration(node ast.Node) {
+	switch d := node.(type) {
+	case *ast.ValueSpec:
+		for i, name := range d.Names {
+			b.recordInitial(name, d.Values, i)
+		}
+	case *ast.AssignStmt:
+		if d.Tok != token.DEFINE {
+			return
+		}
+		for i, lhs := range d.Lhs {
+			if name, ok := lhs.(*ast.Ident); ok {
+				b.recordInitial(name, d.Rhs, i)
+			}
+		}
+	}
+}
+
+// recordInitial saves a string initializer when the declaration has a matching expression.
+func (b pathBindings) recordInitial(name *ast.Ident, values []ast.Expr, i int) {
+	obj := b.info.Defs[name]
+	if obj == nil || i >= len(values) {
+		return
+	}
+	if text, ok := b.constantString(values[i]); ok {
+		b.initial[obj] = text
+	}
+}
+
+// constantString returns literal text and any string expression Go could fold.
+func (b pathBindings) constantString(expr ast.Expr) (string, bool) {
+	if value := b.info.Types[expr].Value; value != nil && value.Kind() == constant.String {
+		return constant.StringVal(value), true
+	}
+	return litString(ast.Unparen(expr))
+}
+
+// argString resolves direct path text, including the production configDir constant.
+func (b pathBindings) argString(expr ast.Expr) (string, bool) {
+	if text, ok := b.constantString(expr); ok {
 		return text, true
 	}
-	if ident, ok := expr.(*ast.Ident); ok {
-		text, found := consts[ident.Name]
-		return text, found
+	id, ok := ast.Unparen(expr).(*ast.Ident)
+	if !ok {
+		return "", false
 	}
-	return "", false
+	obj := b.info.Uses[id]
+	if obj == nil && id.Name == "configDir" {
+		return configDir, true
+	}
+	text, found := b.initial[obj]
+	return text, found
 }
 
-// callPathSegments splits bounded string call arguments into normalized slash-separated segments.
-func callPathSegments(args []ast.Expr, consts map[string]string) []string {
-	var segments []string
-	for i := 0; i < len(args) && i < maxIgnoredPathDepth; i++ {
-		text, ok := argString(args[i], consts)
-		if !ok {
-			segments = append(segments, "")
-			continue
-		}
-		parts := strings.Split(strings.ReplaceAll(text, `\`, "/"), "/")
-		for j := 0; j < len(parts) && j < maxIgnoredPathDepth; j++ {
-			if parts[j] != "" && parts[j] != "." {
-				segments = append(segments, parts[j])
-			}
-		}
-	}
-	return segments
+// hasGHConfigPath matches complete path components after lexical parent resolution.
+func hasGHConfigPath(parts []string) bool {
+	clean := "/" + path.Join(parts...) + "/"
+	return strings.Contains(clean, "/.config/gh/") || strings.Contains(clean, "/gh/hosts.yml/")
 }
 
-// hasGHConfigSegments reports whether adjacent path segments match the gh CLI config directory.
-func hasGHConfigSegments(segments []string) bool {
-	ghParts := strings.Split(ghHostCredentialPathText, "/")
-	for i := 0; i+1 < len(segments) && i < maxIgnoredPathDepth; i++ {
-		if (segments[i] == ghParts[0] && segments[i+1] == ghParts[1]) ||
-			(segments[i] == ghParts[1] && segments[i+1] == ghParts[2]) {
+// matchesJoin checks each consecutive run of known components independently.
+func (b pathBindings) matchesJoin(args []ast.Expr) bool {
+	var parts []string
+	for _, arg := range args {
+		if text, ok := b.argString(arg); ok {
+			parts = append(parts, strings.ReplaceAll(text, "\\", "/"))
+		} else if hasGHConfigPath(parts) {
+			return true
+		} else {
+			parts = nil
+		}
+	}
+	return hasGHConfigPath(parts)
+}
+
+// matchesPath checks path arguments separately so a source and destination cannot combine.
+func (b pathBindings) matchesPath(name string, args []ast.Expr) bool {
+	if name == "filepath.Join" {
+		return b.matchesJoin(args)
+	}
+	for _, i := range fsPathArgs[name] {
+		if i < len(args) && b.matchesJoin(args[i:i+1]) {
 			return true
 		}
 	}
 	return false
 }
 
-// ghConfigFilesystemFindings scans a Go test source for filesystem calls targeting gh CLI config paths.
-func ghConfigFilesystemFindings(t *testing.T, path string, src []byte) []string {
+// ghTestFindings parses test sources by package and reports each matching call site.
+func ghTestFindings(t *testing.T, sources map[string]string) []string {
 	t.Helper()
-	files := token.NewFileSet()
-	parsed, err := parser.ParseFile(files, path, src, parser.SkipObjectResolution)
-	if err != nil {
-		t.Fatalf("parse %s: %v", path, err)
+	fset := token.NewFileSet()
+	packages := make(map[string][]*ast.File)
+	for name, src := range sources {
+		file, err := parser.ParseFile(fset, name, src, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		packages[file.Name.Name] = append(packages[file.Name.Name], file)
 	}
-	consts := fileStringConsts(parsed)
 	var findings []string
-	ast.Inspect(parsed, func(node ast.Node) bool {
-		call, ok := node.(*ast.CallExpr)
-		if !ok {
-			return true
+	for _, files := range packages {
+		b := testPathBindings(t, fset, files)
+		for _, file := range files {
+			findings = append(findings, b.fileFindings(fset, file)...)
 		}
-		name := astCallName(call.Fun)
-		if fsCallNames[name] && hasGHConfigSegments(callPathSegments(call.Args, consts)) {
-			findings = append(findings, files.Position(call.Pos()).String()+": "+name)
-		}
-		return true
-	})
+	}
+	slices.Sort(findings)
 	return findings
 }
 
-// TestAdoptTestsNeverOpenGHConfigPath ensures no test in internal/adopt constructs or opens a
-// filesystem path inside the gh CLI user configuration directory, while proving planted violations
-// fail and pure path-text checks remain allowed.
-func TestAdoptTestsNeverOpenGHConfigPath(t *testing.T) {
+// fileFindings examines nested constructors as well as direct filesystem calls.
+func (b pathBindings) fileFindings(fset *token.FileSet, file *ast.File) []string {
+	var findings []string
+	for node := range ast.Preorder(file) {
+		call, ok := node.(*ast.CallExpr)
+		if !ok {
+			continue
+		}
+		name := astCallName(call.Fun)
+		if b.matchesPath(name, call.Args) {
+			findings = append(findings, fset.Position(call.Pos()).String()+": "+name)
+		}
+	}
+	return findings
+}
+
+// adoptTestFileNames selects regular Go test sources from the package directory.
+func adoptTestFileNames(entries []os.DirEntry) ([]string, error) {
+	if len(entries) > maxAdoptScanEntries {
+		return nil, fmt.Errorf("internal/adopt has %d directory entries, scan limit is %d", len(entries), maxAdoptScanEntries)
+	}
+	var names []string
+	for i := 0; i < len(entries) && i < maxAdoptScanEntries; i++ {
+		name := entries[i].Name()
+		if entries[i].Type().IsRegular() && strings.HasSuffix(name, "_test.go") {
+			names = append(names, name)
+		}
+	}
+	return names, nil
+}
+
+// TestAdoptTestFileNamesEntryLimit rejects a partial scan even when the last entry is a test.
+func TestAdoptTestFileNamesEntryLimit(t *testing.T) {
+	dir := t.TempDir()
+	mustWrite(t, filepath.Join(dir, "a.txt"), "")
+	mustWrite(t, filepath.Join(dir, "z_test.go"), "")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	padding := slices.Repeat(entries[:1], maxAdoptScanEntries-1)
+	if names, err := adoptTestFileNames(append(padding, entries[1])); err != nil || !slices.Equal(names, []string{"z_test.go"}) {
+		t.Fatalf("at limit: names %q, err %v", names, err)
+	}
+	if _, err := adoptTestFileNames(append(padding, entries...)); err == nil {
+		t.Fatal("accepted a partial scan that omitted z_test.go")
+	}
+}
+
+// TestAdoptTestGHConfigPathLiterals is a source heuristic over regular *_test.go files.
+// It looks for .config/gh or gh/hosts.yml components in literal path arguments of
+// fsPathArgs calls and contiguous known parts of filepath.Join. It follows string
+// constants and direct var or := string initializers where Go resolves the binding.
+// Callees match by spelling. Aliased imports, unlisted calls, reassignments and
+// runtime construction (such as fmt.Sprintf) can escape this check.
+func TestAdoptTestGHConfigPathLiterals(t *testing.T) {
 	entries, err := os.ReadDir(".")
 	if err != nil {
 		t.Fatalf("read internal/adopt: %v", err)
 	}
-	checked := 0
-	var findings []string
-	for i := 0; i < len(entries) && i < maxAdoptTestFiles; i++ {
-		name := entries[i].Name()
-		if !entries[i].Type().IsRegular() || !strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		checked++
-		findings = append(findings, ghConfigFilesystemFindings(t, name, []byte(mustRead(t, name)))...)
+	names, err := adoptTestFileNames(entries)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if checked == 0 || len(findings) != 0 {
-		t.Fatalf("checked %d test files; gh CLI config filesystem paths:\n%s", checked, strings.Join(findings, "\n"))
+	sources := make(map[string]string, len(names))
+	for _, name := range names {
+		sources[name] = mustRead(t, name)
 	}
-	assertPlantedGHConfigFindings(t)
+	if findings := ghTestFindings(t, sources); len(names) == 0 || len(findings) != 0 {
+		t.Fatalf("checked %d test files; gh CLI config filesystem paths:\n%s", len(names), strings.Join(findings, "\n"))
+	}
 }
 
-// assertPlantedGHConfigFindings proves planted gh config path violations fail while neutral
-// fixtures and pure path-text checks pass without findings.
-func assertPlantedGHConfigFindings(t *testing.T) {
-	t.Helper()
-	parts := strings.Split(ghHostCredentialPathText, "/")
+// TestGHConfigSiblingConstant resolves the declaration in a separate test source.
+func TestGHConfigSiblingConstant(t *testing.T) {
+	got := ghTestFindings(t, map[string]string{
+		"constant_test.go": "package adopt\nconst ghPath = " + strconv.Quote(ghHostCredentialPathText),
+		"read_test.go":     "package adopt\nfunc f() { mustRead(t, ghPath) }",
+	})
+	if len(got) != 1 || !strings.HasPrefix(got[0], "read_test.go:2:") || !strings.HasSuffix(got[0], ": mustRead") {
+		t.Fatalf("want only the sibling read, got %v", got)
+	}
+}
+
+// TestGHConfigPathArguments scans planted Go syntax without executing the calls.
+func TestGHConfigPathArguments(t *testing.T) {
+	gh := strconv.Quote(ghHostCredentialPathText)
 	cases := []struct {
-		body string
-		want int
+		name, body string
+		want       int
 	}{
-		{fmt.Sprintf("mustWrite(t, filepath.Join(repo, %q, %q, %q), %q)", parts[0], parts[1], parts[2], "x"), 1},
-		{fmt.Sprintf("mustWrite(t, filepath.Join(root, configDir, %q, %q), %q)", parts[1], "config.yml", "x"), 1},
-		{fmt.Sprintf("_, _ = os.Open(filepath.Join(dir, %q, %q))", parts[1], parts[2]), 1},
-		{fmt.Sprintf("const p = %q; _ = filepath.FromSlash(p)", ghHostCredentialPathText), 1},
-		{fmt.Sprintf("mustWrite(t, filepath.Join(repo, filepath.FromSlash(%q)), %q)", neutralForeignConfigRel, "setting: x\n"), 0},
-		{fmt.Sprintf("const p = %q; _ = reincludedProblem([]string{p}, false)", ghHostCredentialPathText), 0},
+		{"join", `mustWrite(t, filepath.Join(repo, ".config", "gh", "hosts.yml"), "x")`, 1},
+		{"configDir", `mustWrite(t, filepath.Join(root, configDir, "gh", "config.yml"), "x")`, 1},
+		{"hosts", `os.Open(filepath.Join(dir, "gh", "hosts.yml"))`, 1},
+		{"constant", "const p = " + gh + "; _ = filepath.FromSlash(p)", 1},
+		{"neutral", fmt.Sprintf("mustWrite(t, filepath.Join(repo, filepath.FromSlash(%q)), \"x\")", neutralForeignConfigRel), 0},
+		{"pureConstant", "const p = " + gh + "; _ = reincludedProblem([]string{p}, false)", 0},
+		{"readDir", `os.ReadDir(".config/gh")`, 1},
+		{"walk", `filepath.Walk(".config/gh", nil)`, 1},
+		{"walkDir", `filepath.WalkDir(".config/gh", nil)`, 1},
+		{"glob", `filepath.Glob(".config/gh/*")`, 1},
+		{"renameSource", `os.Rename(".config/gh", "neutral")`, 1},
+		{"renameDestination", `os.Rename("neutral", ".config/gh")`, 1},
+		{"symlinkTarget", `os.Symlink(".config/gh", "neutral")`, 1},
+		{"symlinkName", `os.Symlink("neutral", ".config/gh")`, 1},
+		{"separatePaths", `os.Rename(".config", "gh")`, 0},
+		{"short", "p := " + gh + `; mustWrite(t, p, "x")`, 1},
+		{"pureShort", "p := " + gh + "; committablePath(p)", 0},
+		{"functions", "const p = " + gh + `; os.Open(p) }; func g() { var p = "neutral"; os.Open(p)`, 1},
+		{"block", "var p = " + gh + `; { const p = "neutral"; os.Open(p) }; os.Open(p)`, 1},
+		{"shadow", "const p = " + gh + `; { p := "neutral"; os.Open(p) }`, 0},
+		{"parent", `os.Stat(".config/tool/../gh")`, 1},
+		{"joinedParent", `filepath.Join(".config", "tool", "..", "gh")`, 1},
+		{"cleanAway", `filepath.Join(".config", "gh", "..", "local")`, 0},
+		{"content", `mustWrite(t, "neutral", ` + gh + ")", 0},
+		{"unknownSegment", `filepath.Join(".config", unknown, "gh")`, 0},
 	}
 	for _, tc := range cases {
-		src := []byte("package adopt\nimport (\"os\"; \"path/filepath\")\nfunc f() { " + tc.body + " }\n")
-		if got := ghConfigFilesystemFindings(t, "planted_test.go", src); len(got) != tc.want {
-			t.Fatalf("%s: got %d findings (%v), want %d", tc.body, len(got), got, tc.want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			src := "package adopt\nimport (\"os\"; \"path/filepath\")\nfunc f() { " + tc.body + " }\n"
+			if got := ghTestFindings(t, map[string]string{"planted_test.go": src}); len(got) != tc.want {
+				t.Fatalf("got %d findings (%v), want %d", len(got), got, tc.want)
+			}
+		})
 	}
 }
