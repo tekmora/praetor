@@ -870,13 +870,18 @@ counted, exported or unexported and test functions included. The mode (`error`, 
 check in `lefthook.yml` with `use_stdin: true` so Git supplies the ref updates.
 
 Run `praetorctl adopt --dry-run` to preview the merge. For a repository-owned `pre-push` hook,
-adoption looks for a `docstrings check` invocation under any job name in `lefthook.yml`,
+adoption looks for `docstrings check --pre-push` under any job name in `lefthook.yml`,
 its repository-relative `extends` files and the first Lefthook local override, including
-that file's extensions. If the check is missing, adoption adds only `pre-push.commands.docstrings`
-to `lefthook.yml`. Review the commands before running `lefthook install`. An occupied job name,
-an unreadable extension or a configuration that cannot be inspected safely leaves the file
-unchanged with a warning (`TestAdoptDocstringsMerge`, `TestAdoptDocstringsEffective`,
-`TestAdoptDocstringsUnsafe`).
+that file's extensions. Named groups inherit children that an override leaves in place.
+A plain `docstrings check` does not read Git's pushed refs, so adoption keeps that job and
+adds `pre-push.commands.docstrings` with `use_stdin: true` when the push check is missing.
+Review the commands before running `lefthook install` (`TestAdoptDocstringsEffective`,
+`TestAdoptDocstringsMissing`, `TestAdoptDocstringsMerge`).
+
+Adoption leaves the file unchanged and explains how to forward Git's ref updates if the
+job name is occupied, the hook is disabled with `skip: true` or `only: false`, or the
+configuration cannot be inspected or edited safely. This includes flow-style mappings
+that would require rewriting the file (`TestAdoptDocstringsUnsafe`).
 
 Without Lefthook, the fallback covers pre-commit only. In a separate pre-push runner,
 forward Git's ref updates on standard input and propagate the check's failure

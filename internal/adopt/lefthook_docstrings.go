@@ -7,7 +7,9 @@ package adopt
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
 
@@ -97,7 +99,25 @@ func invokesDocstrings(words []hiss.ShellCodeWord) bool {
 			return false
 		}
 	}
-	return words[1].Value == "docstrings" && words[2].Value == "check"
+	return words[1].Value == "docstrings" && words[2].Value == "check" && checksPushRanges(words[3:])
+}
+
+// checksPushRanges accepts the flags compatible with runDocstringsCheck's stdin mode.
+// Parse values so a path named --pre-push or a later false flag cannot claim coverage.
+func checksPushRanges(words []hiss.ShellCodeWord) bool {
+	if len(words) == 0 || len(words) > maxLefthookJobs {
+		return false
+	}
+	args := make([]string, len(words))
+	for i, word := range words {
+		args[i] = word.Value
+	}
+	flags := flag.NewFlagSet("docstrings check", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	prePush := flags.Bool("pre-push", false, "")
+	flags.String("path", "", "")
+	flags.Int("threshold", 0, "")
+	return flags.Parse(args) == nil && flags.NArg() == 0 && *prePush
 }
 
 // appendPushDocstrings uses the generated job verbatim and the shared YAML editor to
@@ -118,6 +138,9 @@ func appendPushDocstrings(ctx context.Context, data []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !ok {
+		return nil, errors.New("cannot preserve the pre-push YAML layout")
+	}
 	parent := root
 	for _, key := range path[:2] {
 		parent, err = ensureAdoptYAMLMapping(parent, key)
@@ -126,5 +149,12 @@ func appendPushDocstrings(ctx context.Context, data []byte) ([]byte, error) {
 		}
 	}
 	appendAdoptYAMLMapping(parent, "docstrings", value)
-	return manifestOutput(ctx, document, patched, ok)
+	encoded, err := encodeAdoptManifest(document)
+	if err != nil {
+		return nil, err
+	}
+	if !sameManifest(ctx, patched, encoded) {
+		return nil, errors.New("cannot verify the pre-push YAML edit")
+	}
+	return patched, nil
 }

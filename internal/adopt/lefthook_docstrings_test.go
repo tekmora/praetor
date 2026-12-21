@@ -76,6 +76,11 @@ func TestAdoptDocstringsEffective(t *testing.T) {
 		files      map[string]string
 	}{
 		{"own", own, nil},
+		{"explicit flag", customPush + "    own: {run: standardsctl docstrings check --path . --pre-push=true}\n", nil},
+		{"group sibling", "pre-push:\n  jobs:\n    - name: checks\n      group:\n        jobs:\n" +
+			"          - {name: coverage, run: praetorctl docstrings check --pre-push}\n",
+			map[string]string{"lefthook-local.yml": "pre-push:\n  jobs:\n    - name: checks\n" +
+				"      group: {jobs: [{name: lint, run: make lint}]}\n"}},
 		{"extends", "extends: [policy.yml]\n" + customPush, map[string]string{"policy.yml": own}},
 		{"nested", "extends: [policy.yml]\n", map[string]string{"policy.yml": "extends: [base.yml]\n", "base.yml": own}},
 		{"local", customPush, map[string]string{"lefthook-local.yml": own}},
@@ -84,6 +89,9 @@ func TestAdoptDocstringsEffective(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			root, rep := adoptMarkedRepoOrStep(t, "own-push", tc.files, tc.main, false)
 			assertLefthookKept(t, root, rep, tc.main)
+			if strings.Contains(strings.Join(rep.Warnings, "\n"), pushCheck) {
+				t.Fatalf("existing check needs no bridge: %v", rep.Warnings)
+			}
 			for path, body := range tc.files {
 				if mustRead(t, filepath.Join(root, path)) != body {
 					t.Fatalf("rewrote %s", path)
@@ -100,10 +108,14 @@ func TestAdoptDocstringsMissing(t *testing.T) {
 		files      map[string]string
 	}{
 		{"list", "pre-push:\n  jobs:\n    - run: make verify\n", nil},
-		{"other hook", "pre-commit:\n  jobs: [{run: praetorctl docstrings check}]\n" + customPush, nil},
-		{"echo", customPush + "    example: {run: echo praetorctl docstrings check}\n", nil},
+		{"manual check", customPush + "    manual: {run: praetorctl docstrings check}\n", nil},
+		{"flag off", customPush + "    manual: {run: praetorctl docstrings check --pre-push=false}\n", nil},
+		{"path value", customPush + "    manual: {run: praetorctl docstrings check --path --pre-push}\n", nil},
+		{"terminator", customPush + "    manual: {run: praetorctl docstrings check -- --pre-push}\n", nil},
+		{"other hook", "pre-commit:\n  jobs: [{run: praetorctl docstrings check --pre-push}]\n" + customPush, nil},
+		{"echo", customPush + "    example: {run: echo praetorctl docstrings check --pre-push}\n", nil},
 		{"inherited push", "extends: [base.yml]\n", map[string]string{"base.yml": customPush}},
-		{"overridden", customPush + "    own: {run: praetorctl docstrings check}\n",
+		{"overridden", customPush + "    own: {run: praetorctl docstrings check --pre-push}\n",
 			map[string]string{"lefthook-local.yml": "pre-push:\n  commands:\n    own: {run: make verify}\n"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -111,6 +123,9 @@ func TestAdoptDocstringsMissing(t *testing.T) {
 			got := mustRead(t, filepath.Join(root, lefthookFile))
 			if !hasAction(rep, lefthookFile, actionMerge) || strings.Count(got, pushCheck) != 1 || !strings.Contains(got, "use_stdin: true") {
 				t.Fatalf("missing managed job: %s", got)
+			}
+			if !strings.HasPrefix(got, tc.main) {
+				t.Fatalf("original jobs changed: %s", got)
 			}
 		})
 	}
@@ -133,6 +148,8 @@ func TestAdoptDocstringsUnsafe(t *testing.T) {
 		files      map[string]string
 	}{
 		{"collision", customPush + "    docstrings: {run: make local}\n", nil},
+		{"flow CRLF", "# keep\r\npre-push: {commands: {gate: {run: make verify}}}\r\n", nil},
+		{"only false", "pre-push:\n  only: false\n  commands:\n    gate: {run: make verify}\n", nil},
 		{"cycle", "extends: [base.yml]\n" + customPush, map[string]string{"base.yml": "extends: [base.yml]\n"}},
 		{"escape", "extends: [../outside.yml]\n" + customPush, nil},
 		{"invalid local", customPush, map[string]string{"lefthook-local.yml": "pre-push: [\n"}},
