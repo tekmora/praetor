@@ -223,7 +223,7 @@ The measured level is the highest one any job reaches, following the
 | :--- | :--- |
 | 1 | `praetorctl provenance` writes a statement and nothing signs it |
 | 2 | `actions/attest-build-provenance`, or `actions/attest` without `sbom-path` and without a non-SLSA predicate, in the job; `cosign attest` or `attest-blob` with an SLSA provenance `--type`; or `cosign attest-blob --statement` over the file `praetorctl provenance -out` (or a `>` redirect) wrote earlier in the job |
-| 3 | The job calls a reusable workflow of `slsa-framework/slsa-github-generator` whose name ends in `_slsa3.yml`, by a `vX.Y.Z` tag; or it calls a reusable workflow of this repository (`./.github/workflows/<file>`, `on: workflow_call`) that builds the artefacts in a least-privilege build job (`permissions` declared without `id-token: write` or `attestations: write`, and neither granted at workflow level) and runs GitHub's attestation action in a separate isolated job (`needs`) with no build or user `run:` steps |
+| 3 | The job calls a reusable workflow of `slsa-framework/slsa-github-generator` whose name ends in `_slsa3.yml` by a `vX.Y.Z` tag, or it calls a reusable workflow of this repository (`./.github/workflows/<file>`, `on: workflow_call`) that separates the build from an isolated attestation job with both signing permissions. The isolation and handoff checks below apply to local calls. |
 
 SLSA v1.0 and [v1.1](https://slsa.dev/spec/v1.1/requirements) Build L3 (`Provenance is Unforgeable` and
 `Isolated`) state that secret material used for authenticating provenance "MUST NOT be accessible
@@ -238,15 +238,18 @@ job, running any extra `run:` step or action beyond `actions/checkout`,
 `actions/download-artifact` and GitHub's attestation actions (`actions/attest-build-provenance`,
 `actions/attest`, `actions/attest-sbom`) in the attesting job, granting `id-token: write` or
 `attestations: write` at workflow level or on an upstream build job, or omitting `permissions` on
-an upstream build job (which then inherits the caller's signing permissions) therefore measures
+an upstream build job (which then inherits the workflow's default token permissions) therefore measures
 Level 2 and names that clause (`TestMeasureProvenanceIsolatesLevel3SigningFromBuild` in
 `internal/forge/provenance_workflow_test.go`).
 
-For a reusable workflow of this repository to reach Level 3, its top-level `permissions` block
-must grant neither `id-token: write` nor `attestations: write`, each upstream build job must
-explicitly declare `permissions` withholding both scopes, and its attestation job must depend via
-`needs` on a separate build job of that same reusable workflow and take its subjects from that
-build job: either through `actions/upload-artifact` in the build job paired with
+For a local call to reach Level 3, the attestation job must grant both `id-token: write` and
+`attestations: write`. The calling job's `permissions` must allow both writes. If the calling job
+omits that block, the audit checks the caller workflow's permissions. If both are absent, the
+files show no explicit ceiling. The audit cannot verify repository defaults. The reusable
+workflow must withhold both writes at workflow level and explicitly on each upstream build job.
+
+The attestation job must depend via `needs` on a separate build job of that same reusable
+workflow. It takes its subjects either through `actions/upload-artifact` in the build job paired with
 `actions/download-artifact` in the attestation job (matched by literal `name`, by
 `${{ needs.<job>.outputs.<id> }}`, or by a `pattern` with a literal prefix covering the attested
 `subject-path` or `subject-checksums` when every upload in the run that can match that prefix comes
@@ -254,9 +257,11 @@ from an upstream build job), or through `subject-digest` set to `${{ needs.<job>
 (optionally prefixed with `sha256:`). Any `${{ needs.<job>.outputs.<id> }}` used for the download
 `name` or `subject-digest` must be declared in that direct `needs` build job's `outputs` as a
 single `${{ steps.<step>.outputs.<name> }}` expression. The audit follows the referenced key. A
-download name written to `$GITHUB_OUTPUT` must match an upload by that same job. A literal name
-or one containing `${{ github.run_id }}` can establish that match. For digests the audit recognises
-the `digest` output of `docker/build-push-action`, a standalone push of a literal target after a
+download name written to `$GITHUB_OUTPUT` must identify exactly one upload by that same job.
+If another upload could match when the download runs, even through a dynamic name, the call
+stays at Level 2. A literal name or one containing `${{ github.run_id }}` can establish the match.
+For digests the audit recognises the `digest` output of `docker/build-push-action`,
+a standalone push of a literal target after a
 build, or a direct checksum of the file named by `go build -o`. For example, after
 `go build -o dist/app ./cmd/standardsctl` the same step can write
 `echo "sum=sha256:$(sha256sum dist/app | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"`.
@@ -274,9 +279,10 @@ the audit checks for colliding uploads from the caller, other reusable calls and
 jobs. Unread upstream reusable calls count as potential uploads. A download without a name or
 literal pattern prefix, or one specifying `artifact-ids`, `run-id` or `repository`, stays Level 2.
 So does a build job that imports files with `actions/download-artifact` or `gh run download`
-before uploading. Each positive subject
-must fall inside a known download directory. Downloading into `dist/built` cannot establish the
-origin of `dist/**/*.tar.gz`. Unresolved path expressions stay Level 2.
+before uploading. Each positive subject must fall inside a known download directory. Downloading
+into `dist/built` covers `dist/built/*.tar.gz`. A broader glob such as `dist/**/*.tar.gz` could
+also select files from checkout. Unresolved expressions and repeated leading `!` markers stay
+Level 2.
 
 The audit compares each `actions/cache` or `actions/cache/restore` path with the upload sources
 in the build job. Restoring `staging` and uploading it stays Level 2 even when the attestation

@@ -84,6 +84,7 @@ const (
 	readAllShorthand            = "read-all"
 	idTokenPermissionScope      = "id-token"
 	attestationsPermissionScope = "attestations"
+	allSigningWrites            = "write-all (id-token: write and attestations: write)"
 )
 
 // isolatedAttestActions are the uses: actions an isolated Level 3 attestation job may run:
@@ -178,7 +179,8 @@ type ProvenanceMeasurement struct {
 //     GoReleaser release or build) and no other user run: step or action beyond checkout,
 //     download-artifact and GitHub's attestation actions; the workflow-level permissions block
 //     must grant neither id-token: write nor attestations: write and each upstream build job must
-//     declare permissions withholding both; and its attested artefacts must come from a needed
+//     declare permissions withholding both. The attestation job must grant both writes and any
+//     explicit caller permissions must allow them. Attested artefacts must come from a needed
 //     build job of the same reusable workflow through download-artifact (with every matching run
 //     upload coming from an upstream build job) or a single steps.<id>.outputs.<name> output of a
 //     build or push step; same-job build plus attestation, signing permissions on the workflow or
@@ -367,7 +369,11 @@ func (r provenanceReader) callerJob(spec *workflowSpec, jobs map[string]jobProve
 	if !ok {
 		return workflowEvidence{}, fmt.Errorf("calls %s, which is no reusable workflow (on: workflow_call) in %s", uses, ghworkflow.Dir)
 	}
-	return evaluateReusableWorkflow(called, r.callerArtifactsBefore(spec, jobs, jobID)), nil
+	caller := provenanceCaller{uploads: r.callerArtifactsBefore(spec, jobs, jobID)}
+	if missing, declared := missingSigningWrites(&job.Permissions, &spec.Permissions); declared && missing != "" {
+		caller.permissionGap = "caller permissions do not grant " + missing
+	}
+	return evaluateReusableWorkflow(called, caller), nil
 }
 
 // callerArtifactsBefore lists the artefact names uploaded by runnable caller jobs that do not
@@ -444,9 +450,14 @@ func uploadNames(uploads []artifactUpload) []string {
 	return names
 }
 
-// evaluateReusableWorkflow folds the evidence of every runnable job of called under a caller
-// that may upload callerUploads into the shared workflow run.
-func evaluateReusableWorkflow(called reusableProvenance, callerUploads []string) workflowEvidence {
+// provenanceCaller keeps run-wide uploads and the permission ceiling specific to one call.
+type provenanceCaller struct {
+	uploads       []string
+	permissionGap string
+}
+
+// evaluateReusableWorkflow folds the evidence of every runnable job under this caller.
+func evaluateReusableWorkflow(called reusableProvenance, caller provenanceCaller) workflowEvidence {
 	ids := ghworkflow.SortedJobIDs(called.spec.Jobs)
 	var evidence workflowEvidence
 	for i := 0; i < len(ids) && i < maxJobsPerFile; i++ {
@@ -454,7 +465,7 @@ func evaluateReusableWorkflow(called reusableProvenance, callerUploads []string)
 		if ghworkflow.NeverRuns(job.If) {
 			continue
 		}
-		evidence.join(calledJobEvidence(called, ids[i], &job, callerUploads))
+		evidence.join(calledJobEvidence(called, ids[i], &job, caller))
 	}
 	return evidence
 }
@@ -462,7 +473,7 @@ func evaluateReusableWorkflow(called reusableProvenance, callerUploads []string)
 // calledJobEvidence measures one job of called: a nested reusable-workflow call, or a step job
 // whose GitHub provenance attestation reaches Level 3 only when isolated from build and user
 // steps and fed by a needed build job of called.
-func calledJobEvidence(called reusableProvenance, jobID string, job *workflowJob, callerUploads []string) workflowEvidence {
+func calledJobEvidence(called reusableProvenance, jobID string, job *workflowJob, caller provenanceCaller) workflowEvidence {
 	uses := strings.TrimSpace(job.Uses)
 	if strings.HasPrefix(uses, localWorkflowPrefix) {
 		return workflowEvidence{uncredited: []string{uses + ": a reusable workflow called from a reusable workflow is not followed"}}
@@ -475,7 +486,7 @@ func calledJobEvidence(called reusableProvenance, jobID string, job *workflowJob
 	if !steps.githubAttested {
 		return evidence
 	}
-	if gap := attestationIsolationGap(called, jobID, job, &steps, callerUploads); gap != "" {
+	if gap := attestationIsolationGap(called, jobID, job, &steps, caller); gap != "" {
 		evidence.uncredited = append(evidence.uncredited, called.uses+": its attestation is Level 2, because "+gap+level3ReusableRemedy)
 		return evidence
 	}
@@ -822,7 +833,7 @@ type attestationContext struct {
 // attestationIsolationGap returns the reason an attesting job of called stays at Level 2, or ""
 // when the job holds only isolated attestation steps and attests artefacts or digests from a
 // least-privilege needed build job of called.
-func attestationIsolationGap(called reusableProvenance, jobID string, job *workflowJob, steps *jobProvenance, callerUploads []string) string {
+func attestationIsolationGap(called reusableProvenance, jobID string, job *workflowJob, steps *jobProvenance, caller provenanceCaller) string {
 	switch {
 	case steps.built:
 		return sameJobBuildAttestation
@@ -835,14 +846,41 @@ func attestationIsolationGap(called reusableProvenance, jobID string, job *workf
 		jobs:            called.jobs,
 		directNeeds:     activeNeedIDs(&called.spec, job.NeedIDs(), make(map[string]bool, len(called.jobs))),
 		upstreamNeeds:   upstreamNeeds,
-		externalUploads: slices.Concat(callerUploads, siblingUploadedNames(called, jobID, upstreamNeeds)),
+		externalUploads: slices.Concat(caller.uploads, siblingUploadedNames(called, jobID, upstreamNeeds)),
 	}
 	for i := 0; i < len(steps.attestations) && i < maxStepsPerJob; i++ {
 		if gap := ctx.callGap(steps.attestations[i]); gap != "" {
 			return gap
 		}
 	}
-	return permissionsIsolationGap(&called.spec, upstreamNeeds)
+	if gap := permissionsIsolationGap(&called.spec, upstreamNeeds); gap != "" {
+		return gap
+	}
+	if missing, _ := missingSigningWrites(&job.Permissions, &called.spec.Permissions); missing != "" {
+		return "attestation job " + jobID + " does not grant " + missing
+	}
+	return caller.permissionGap
+}
+
+// missingSigningWrites checks the job's own declaration or, when absent, its workflow
+// default. With no declaration the caller imposes no visible ceiling, but the signer
+// still needs evidence of both writes.
+func missingSigningWrites(job, workflow *yaml.Node) (string, bool) {
+	granted, declared, valid := signingPermissions(job)
+	if !declared {
+		granted, declared, valid = signingPermissions(workflow)
+	}
+	if valid && slices.Contains(granted, allSigningWrites) {
+		return "", declared
+	}
+	required := [...]string{idTokenPermissionScope + ": write", attestationsPermissionScope + ": write"}
+	var missing []string
+	for i := 0; i < len(required); i++ {
+		if !valid || !slices.Contains(granted, required[i]) {
+			missing = append(missing, required[i])
+		}
+	}
+	return strings.Join(missing, " and "), declared
 }
 
 // permissionsIsolationGap verifies that workflow-level permissions grant neither id-token: write
@@ -864,7 +902,7 @@ func permissionsIsolationGap(spec *workflowSpec, upstreamNeeds []string) string 
 		granted, declared, valid := signingPermissions(&needJob.Permissions)
 		switch {
 		case !declared:
-			return "build job " + needID + " declares no permissions block, so caller id-token: write and attestations: write reach user-defined build steps" + slsaClause
+			return "build job " + needID + " declares no permissions block and inherits the workflow's default token permissions" + slsaClause
 		case !valid:
 			return "build job " + needID + " permissions do not withhold id-token: write and attestations: write with a literal declaration" + slsaClause
 		case len(granted) > 0:
@@ -901,7 +939,7 @@ func scalarSigningPermissions(node *yaml.Node) (granted []string, declared, vali
 	case readAllShorthand:
 		return nil, true, true
 	case writeAllShorthand:
-		return []string{"write-all (id-token: write and attestations: write)"}, true, true
+		return []string{allSigningWrites}, true, true
 	default:
 		return nil, true, false
 	}
@@ -1027,18 +1065,13 @@ func (c attestationContext) matchingUploads(dl artifactDownload) ([]artifactUplo
 
 // uploadsByName finds upstream uploads matching a literal name or ${{ needs.<job>.outputs.<id> }}.
 func (c attestationContext) uploadsByName(name string) ([]artifactUpload, string) {
-	if needID, outputID, isOutput := needsOutputRef(name, false); isOutput {
-		if !slices.Contains(c.directNeeds, needID) {
-			return nil, importedAttestation
-		}
-		output, gap := c.buildStepOutput(needID, outputID, true)
+	needID, outputID, isOutput := needsOutputRef(name, false)
+	if isOutput {
+		selected, gap := c.exportedUploadName(needID, outputID)
 		if gap != "" {
 			return nil, gap
 		}
-		name = output.name
-		if name == "" || !hasExactUploadName(c.jobs[needID].uploads, name) {
-			return nil, importedAttestation
-		}
+		name = selected
 	} else if strings.Contains(name, "${{") {
 		return nil, importedAttestation
 	}
@@ -1046,10 +1079,26 @@ func (c attestationContext) uploadsByName(name string) ([]artifactUpload, string
 		return nil, importedAttestation
 	}
 	uploads := c.collectUpstreamUploads(func(uploadName string) bool { return uploadNamesMayCollide(uploadName, name) })
-	if !hasExactUploadName(uploads, name) {
+	if !hasExactUploadName(uploads, name) || (isOutput && len(uploads) != 1) {
 		return nil, importedAttestation
 	}
 	return uploads, ""
+}
+
+// exportedUploadName binds the output to an upload of its own job. The caller checks
+// uniqueness across all possible matches, including dynamic names and other jobs.
+func (c attestationContext) exportedUploadName(needID, outputID string) (string, string) {
+	if !slices.Contains(c.directNeeds, needID) {
+		return "", importedAttestation
+	}
+	output, gap := c.buildStepOutput(needID, outputID, true)
+	if gap != "" {
+		return "", gap
+	}
+	if output.name == "" || !hasExactUploadName(c.jobs[needID].uploads, output.name) {
+		return "", importedAttestation
+	}
+	return output.name, ""
 }
 
 // hasExactUploadName reports whether uploads holds at least one entry with the exact literal name.
@@ -1110,11 +1159,16 @@ func downloadsCoverSubjects(downloadPaths, subjects []string) bool {
 	}
 	positive := 0
 	for i := 0; i < len(subjects) && i < maxRunScriptFields; i++ {
-		if strings.HasPrefix(strings.TrimSpace(subjects[i]), "!") {
+		subject := strings.TrimSpace(subjects[i])
+		// Only a single negation is an unambiguous exclusion.
+		if strings.HasPrefix(subject, "!!") {
+			return false
+		}
+		if strings.HasPrefix(subject, "!") {
 			continue
 		}
 		positive++
-		if !resolvedPath(subjects[i]) || !downloadContains(downloadPaths, literalPrefix(subjects[i])) {
+		if !resolvedPath(subject) || !downloadContains(downloadPaths, literalPrefix(subject)) {
 			return false
 		}
 	}
@@ -1388,7 +1442,7 @@ func literalPrefix(pattern string) string {
 	if at := strings.IndexAny(pattern, "*?[{"); at >= 0 {
 		pattern = slashpath.Dir(pattern[:at] + "x")
 	}
-	if pattern = slashpath.Clean(strings.TrimPrefix(pattern, "./")); pattern == "." {
+	if pattern = slashpath.Clean(pattern); pattern == "." {
 		return ""
 	}
 	return pattern

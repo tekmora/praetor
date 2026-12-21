@@ -155,6 +155,7 @@ func TestMeasureProvenanceIsolatesLevel3SigningFromBuild(t *testing.T) {
 		level3ArtifactSourceNegativeCases(),
 		level3OutputNegativeCases(),
 		level3PermissionNegativeCases(),
+		level3SigningGrantCases(),
 		level3SiblingRaceNegativeCases(),
 		level3OutputOriginCases(),
 		level3SelectionCases(),
@@ -183,6 +184,11 @@ func level3OutputOriginCases() map[string]isolationProvenanceCase {
 		return strings.Replace(base, "    steps:", "    outputs:\n      name: ${{ steps.build.outputs.artifact }}\n    steps:", 1)
 	}
 	caller := strings.Replace(buildsInTheCallerRelease, "name: dist", "name: caller-dist", 1)
+	withUpload := func(name string) string {
+		return strings.Replace(named("dist"), uploadDistStep, uploadDistStep+strings.Replace(uploadDistStep, "name: dist", "name: "+name, 1), 1)
+	}
+	otherBuild := strings.Replace(named("dist"), "needs: [build]", "needs: [build, other]", 1) +
+		"  other:\n    permissions: {}\n    runs-on: ubuntu-latest\n    steps:\n      - run: make dist\n" + uploadDistStep
 	return map[string]isolationProvenanceCase{
 		"caller digest written by build":   {reusable: digest(script, "digest"), level: SLSABuildL2, reason: importedAttestation},
 		"indirect digest written by build": {reusable: digest(strings.Replace(script, "${{ inputs.digest }}", "$DIGEST", 1), "digest"), level: SLSABuildL2, reason: importedAttestation},
@@ -193,6 +199,11 @@ func level3OutputOriginCases() map[string]isolationProvenanceCase {
 		"hash of unrelated file":           {reusable: digest(strings.Replace(hash, "sha256sum dist/app", "sha256sum other", 1), "sum"), level: SLSABuildL2, reason: importedAttestation},
 		"output selects caller upload":     {caller: caller, reusable: named("caller-dist"), level: SLSABuildL2, reason: importedAttestation},
 		"output selects own upload":        {caller: caller, reusable: named("dist"), level: SLSABuildL3},
+		"output selects duplicate uploads": {reusable: withUpload("dist"), level: SLSABuildL2, reason: importedAttestation},
+		"output may select dynamic upload": {reusable: withUpload("d${{ matrix.os }}"), level: SLSABuildL2, reason: importedAttestation},
+		"output collides with other build": {reusable: otherBuild, level: SLSABuildL2, reason: importedAttestation},
+		"output collides with caller":      {caller: buildsInTheCallerRelease, reusable: named("dist"), level: SLSABuildL2, reason: importedAttestation},
+		"output selects one of two names":  {reusable: withUpload("logs"), level: SLSABuildL3},
 		"output lacks matching upload":     {reusable: named("another"), level: SLSABuildL2, reason: importedAttestation},
 		"output reused as upload name":     {reusable: strings.Replace(named("dist"), "name: dist", "name: ${{ steps.build.outputs.artifact }}", 1), level: SLSABuildL3},
 		"duplicate output write":           {reusable: named("dist\" >> \"$GITHUB_OUTPUT\"\n          echo \"artifact=dist"), level: SLSABuildL2, reason: unbuiltAttestation},
@@ -231,6 +242,10 @@ func level3TransferPathCases() map[string]isolationProvenanceCase {
 		"expression upload source":    {reusable: strings.Replace(cached("vendor"), "path: staging", "path: ${{ inputs.path }}", 1), level: SLSABuildL2, reason: importedAttestation},
 		"unresolved cache source":     {reusable: cached("other/${{ inputs.dir }}"), level: SLSABuildL2, reason: importedAttestation},
 		"ancestor subject glob":       {reusable: transfer("dist/built", "dist/**/*.tar.gz"), level: SLSABuildL2, reason: unbuiltAttestation},
+		"twice negated ancestor":      {reusable: transfer("dist/built", "|\n            dist/built/*\n            !!dist/**/*.tar.gz"), level: SLSABuildL2, reason: unbuiltAttestation},
+		"excluded ancestor glob":      {reusable: transfer("dist/built", "|\n            dist/built/*\n            !dist/**/*.asc"), level: SLSABuildL3},
+		"absolute subject":            {reusable: transfer(".//dist/built", "/dist/built/*.tar.gz"), level: SLSABuildL2, reason: unbuiltAttestation},
+		"relative subject":            {reusable: transfer(".//dist/built", "dist/built/*.tar.gz"), level: SLSABuildL3},
 		"descendant subject glob":     {reusable: transfer("dist", "dist/built/*.tar.gz"), level: SLSABuildL3},
 		"expression download":         {reusable: transfer("${{ runner.temp }}/safe", "dist/*.tar.gz"), level: SLSABuildL2, reason: unbuiltAttestation},
 		"literal workspace download":  {reusable: transfer(".", "dist/*.tar.gz"), level: SLSABuildL3},
@@ -449,8 +464,42 @@ func level3OutputNegativeCases() map[string]isolationProvenanceCase {
 	}
 }
 
-// level3PermissionNegativeCases returns D2 cases where workflow-level or build-job permissions
-// grant or inherit id-token: write or attestations: write.
+// level3SigningGrantCases checks both sides of the call and job overrides of workflow defaults.
+func level3SigningGrantCases() map[string]isolationProvenanceCase {
+	const grant = "{id-token: write, attestations: write}"
+	const signer = "    permissions:\n      contents: read\n      id-token: write\n      attestations: write\n"
+	base := isolatedWorkflow("      - run: make dist\n"+uploadDistStep, downloadDistStep+attestStep)
+	caller := reusableJob("./.github/workflows/attest.yml")
+	callWith := func(perms string) string {
+		return strings.Replace(caller, "    uses:", "    permissions: "+perms+"\n    uses:", 1)
+	}
+	signWith := func(perms string) string {
+		return strings.Replace(base, signer, "    permissions: "+perms+"\n", 1)
+	}
+	return map[string]isolationProvenanceCase{
+		"caller workflow withholds id-token": {
+			caller: "permissions: {attestations: write}\n" + caller, reusable: base, level: SLSABuildL2, reason: "caller permissions do not grant id-token: write"},
+		"caller job withholds attestations": {
+			caller: "permissions: write-all\n" + callWith("{id-token: write}"), reusable: base, level: SLSABuildL2, reason: "caller permissions do not grant attestations: write"},
+		"caller job empty ceiling": {
+			caller: callWith("{}"), reusable: base, level: SLSABuildL2, reason: "caller permissions do not grant id-token: write and attestations: write"},
+		"caller job restores both scopes":    {caller: "permissions: read-all\n" + callWith(grant), reusable: base, level: SLSABuildL3},
+		"caller workflow grants both scopes": {caller: "permissions: " + grant + "\n" + caller, reusable: base, level: SLSABuildL3},
+		"signer inherits read-only default": {
+			caller: callWith(grant), reusable: "permissions: read-all\n" + strings.Replace(base, signer, "", 1), level: SLSABuildL2, reason: "attestation job attest does not grant id-token: write and attestations: write"},
+		"signer without permissions": {
+			reusable: strings.Replace(base, signer, "", 1), level: SLSABuildL2, reason: "attestation job attest does not grant id-token: write and attestations: write"},
+		"signer omits attestations": {
+			reusable: signWith("{id-token: write}"), level: SLSABuildL2, reason: "attestation job attest does not grant attestations: write"},
+		"signer withholds id-token": {
+			reusable: signWith("{id-token: none, attestations: write}"), level: SLSABuildL2, reason: "attestation job attest does not grant id-token: write"},
+		"signer grant unknown": {
+			reusable: signWith("${{ inputs.permissions }}"), level: SLSABuildL2, reason: "attestation job attest does not grant"},
+		"signer and caller write all": {caller: callWith("write-all"), reusable: signWith("write-all"), level: SLSABuildL3},
+	}
+}
+
+// level3PermissionNegativeCases covers excessive grants and missing build declarations.
 func level3PermissionNegativeCases() map[string]isolationProvenanceCase {
 	base := isolatedWorkflow("      - run: make dist\n"+uploadDistStep, downloadDistStep+attestStep)
 	withBuildPerms := func(perms string) string {
@@ -475,12 +524,12 @@ func level3PermissionNegativeCases() map[string]isolationProvenanceCase {
 		"build job write-all gives Level 2 naming write-all": {
 			reusable: withBuildPerms("    permissions: write-all\n"), level: SLSABuildL2,
 			reason: "build job build grants write-all (id-token: write and attestations: write)"},
-		"build job without permissions block inherits caller token and gives Level 2": {
+		"build job without permissions inherits workflow default": {
 			reusable: withBuildPerms(""), level: SLSABuildL2,
-			reason: "build job build declares no permissions block, so caller id-token: write and attestations: write reach user-defined build steps"},
+			reason: "build job build declares no permissions block and inherits the workflow's default token permissions"},
 		"build job without own permissions under workflow read permissions gives Level 2": {
 			reusable: "permissions:\n  contents: read\n" + withBuildPerms(""), level: SLSABuildL2,
-			reason: "build job build declares no permissions block, so caller id-token: write and attestations: write reach user-defined build steps"},
+			reason: "build job build declares no permissions block and inherits the workflow's default token permissions"},
 	}
 }
 
