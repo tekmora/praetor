@@ -500,9 +500,9 @@ Generated `Makefile`s and adopted `Makefile`s include `.config/praetor/engine.mk
 a Praetor-managed file that resolves `$(PRAETORCTL)` through `.config/lefthook/engine.sh`
 and provides the `praetor-engine-path` target, aligning Make targets and hooks with the repository's pinned
 engine (#906, HISS-19). Adoption installs the launcher and `engine.mk` (and offers the include) independently
-of whether it writes `lefthook.yml`: when a repository keeps its own `lefthook.yml`, adoption leaves that
-configuration untouched and unactivated, installs the launcher and `engine.mk`, and reports that the kept
-hook file does not call the launcher yet, naming the command prefix `sh .config/lefthook/engine.sh <args>` to use (#1172).
+of whether it writes `lefthook.yml`. Adoption never activates a repository-owned configuration.
+If the file still has no launcher call after adoption, the report gives the command prefix
+`sh .config/lefthook/engine.sh <args>` (#1172).
 To avoid becoming Make's default goal when included before the first target,
 `engine.mk` guards `praetor-engine-path` by saving `$(.DEFAULT_GOAL)` before the rule and restoring it afterward.
 For an adopter-owned `Makefile`, adoption inserts
@@ -647,15 +647,13 @@ An existing `lefthook.yml` is classified before anything is installed (`classify
   plain run (`TestAdopt_Boundary_StrictPrePushGateMigratesWithoutForce`), and the Go renderings
   whose `security` job ran `govulncheck ./...`, so a Go repository gets the vulnerability gate on a
   plain run (`TestAdopt_Boundary_PlainGovulncheckMigratesWithoutForce`).
-- **Any other file** is the repository's. It is kept byte for byte, `--force` included, and not
-  activated: the audit checks only that `lefthook.yml` exists, so `--force` has nothing to restore.
-  The skip names the generated jobs the file lacks and the jobs it adds, or says the file does not
-  parse as a YAML mapping. A file that extends `.config/lefthook/praetor.yml` is reported as the
-  canonical policy instead. Beside a kept file adoption writes only the checkpoint files that
-  are absent and refreshes none (`TestAdopt_Negative_ForeignLefthookKeptWithAndWithoutForce`,
-  `TestAdopt_Positive_ForceKeepsAdopterExtendsLefthook`,
-  `TestAdopt_Boundary_UnparsableLefthookKeptAbsentCreated`,
-  `TestAdopt_Positive_KeptLefthookGetsOnlyAbsentCheckpointFiles`).
+- **Any other file** belongs to the repository. Adoption preserves its jobs and never activates
+  it, even with `--force`. An existing `pre-push` hook can gain the [docstrings check](#docstring-coverage-before-push).
+  The canonical policy in `.config/lefthook/praetor.yml` already delegates coverage to its
+  push script and stays untouched. For other unchanged files the report compares job names
+  in the root file with the generated names, or explains why the file could not be read
+  (`TestAdopt_Negative_ForeignLefthookKeptWithAndWithoutForce`,
+  `TestAdopt_Boundary_UnparsableLefthookKeptAbsentCreated`).
 
 To regenerate a kept file, remove `lefthook.yml` and re-run adopt, or merge the named jobs by
 hand and run `lefthook install`. After changing the template, record the rendering it replaced:
@@ -860,6 +858,8 @@ packages touched by each refactor commit in a temporary worktree of that commit,
 suite execution to keep the local range check fast. CI runs it with `--run-tests` on pull-request
 ranges. REF-03 public API invariance remains covered by the engine API compatibility gate.
 
+### Docstring coverage before push
+
 `praetorctl docstrings check [--path=.] [--base=<ref>] [--head=<ref>] [--pre-push] [--threshold=80]`
 reproduces CodeRabbit's diff-scoped docstring coverage pre-merge check locally (`internal/docstrings/docstrings.go`,
 `TestCheck_Positive_PlantedCases`). Every function or method in `internal/hiss`'s scanner inventory
@@ -867,7 +867,28 @@ whose source span overlaps a line added or modified in `git diff -U0` against th
 counted, exported or unexported and test functions included. The mode (`error`, `warning`, or `off`) and coverage threshold default to
 `reviews.pre_merge_checks.docstrings` in `.coderabbit.yaml` (`error` and `80` when absent): `error` exits
 `1` below threshold, `warning` reports uncovered functions and exits `0`, `off` skips the check, and a read or configuration failure exits `2`. Adopter repositories run the same
-check in `lefthook.yml` `pre-push` via `sh .config/lefthook/engine.sh docstrings check --pre-push` with `use_stdin: true`.
+check in `lefthook.yml` with `use_stdin: true` so Git supplies the ref updates.
+
+Run `praetorctl adopt --dry-run` to preview the merge. For a repository-owned `pre-push` hook,
+adoption looks for a `docstrings check` invocation under any job name in `lefthook.yml`,
+its repository-relative `extends` files and the first Lefthook local override, including
+that file's extensions. If the check is missing, adoption adds only `pre-push.commands.docstrings`
+to `lefthook.yml`. Review the commands before running `lefthook install`. An occupied job name,
+an unreadable extension or a configuration that cannot be inspected safely leaves the file
+unchanged with a warning (`TestAdoptDocstringsMerge`, `TestAdoptDocstringsEffective`,
+`TestAdoptDocstringsUnsafe`).
+
+Without Lefthook, the fallback covers pre-commit only. In a separate pre-push runner,
+forward Git's ref updates on standard input and propagate the check's failure
+(`TestAdoptDocstringsBridge`).
+
+```sh
+sh .config/lefthook/engine.sh docstrings check --pre-push || exit $?
+```
+
+If another check reads the same input, save the updates once and replay them to each check.
+
+### Merge checks
 
 `standardsctl merge-check` (Order: engine-dropped-hunk-gate-20261027) enforces the fleet rule
 requiring per-hunk conflict resolution. It scans merge commits in the pushed range (or

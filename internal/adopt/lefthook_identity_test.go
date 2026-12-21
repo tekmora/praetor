@@ -101,19 +101,20 @@ func TestAdopt_Positive_CRLFPriorLefthookMigratedAndActivated(t *testing.T) {
 	}
 }
 
-// Negative: an edited copy of an earlier rendering is not exact, so it is preserved and not
-// activated, exactly like any other configuration Praetor did not write.
+// Negative: an edited earlier rendering gains only the missing docstrings job. Its local
+// edit and old commands survive, and adoption never activates it.
 func TestAdopt_Negative_EditedPriorLefthookPreserved(t *testing.T) {
 	edited := string(readPriorLefthookFixtures(t)["root-go.lefthook.yml"]) + "# local edit\n"
 	repoPath, rep := adoptLefthookFixture(t, "edited-prior", edited, false)
-	if got := mustRead(t, filepath.Join(repoPath, lefthookFile)); got != edited {
-		t.Fatal("an edited configuration was rewritten")
+	if got := mustRead(t, filepath.Join(repoPath, lefthookFile)); strings.Replace(got, lefthookDocstringsJob(), "", 1) != edited ||
+		!strings.Contains(got, lefthookDocstringsJob()) {
+		t.Fatal("expected only the docstrings job to be added to the edited configuration")
 	}
 	if fileExists(filepath.Join(repoPath, ".git", "hooks", preCommitHook)) {
 		t.Fatal("an edited configuration was activated")
 	}
-	if !hasAction(rep, lefthookFile, actionSkip) {
-		t.Fatalf("expected the not-generated skip, got %v", rep.ActionDetails)
+	if !hasAction(rep, lefthookFile, actionMerge) {
+		t.Fatalf("expected the docstrings merge, got %v", rep.ActionDetails)
 	}
 }
 

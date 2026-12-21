@@ -252,8 +252,12 @@ func lefthookPrePushJobs(shape lefthookShape) string {
 		jobs += "    security:\n" + lefthookRun(command)
 	}
 	secretsCmd := requiredToolGuard("gitleaks", gitleaksInstallHint, lefthookGovernedCommand("security secrets"))
-	docstringsCmd := lefthookGovernedCommand("docstrings check --pre-push")
-	return jobs + "    secrets:\n" + lefthookRun(secretsCmd) + "    docstrings:\n      use_stdin: true\n" + lefthookRun(docstringsCmd)
+	return jobs + "    secrets:\n" + lefthookRun(secretsCmd) + lefthookDocstringsJob()
+}
+
+// lefthookDocstringsJob renders the same stdin-consuming command for scaffolds and merges.
+func lefthookDocstringsJob() string {
+	return "    docstrings:\n      use_stdin: true\n" + lefthookRun(lefthookGovernedCommand(docstringsArgs))
 }
 
 // reuseLintCommand renders the run line of the reuse-lint job: reuse lint at the release line
@@ -1188,7 +1192,8 @@ func buildFallbackPreCommitScript() string {
 
 // reconcileGitHooks classifies an existing lefthook.yml before it installs anything
 // (classifyLefthookConfig). A configuration that is neither a current nor an earlier Praetor
-// rendering is kept, --force included, and not activated (keepLefthookConfig). Otherwise the
+// rendering keeps its own jobs, gains missing pre-push coverage where safe and is never
+// activated (keepLefthookConfig). Otherwise the
 // checkpoint bundle is installed, lefthook.yml is written, migrated or verified, and local git
 // hooks are activated for the rendering praetor wrote. The engine launcher is reconciled
 // independently of whether lefthook.yml is written (#1172).
@@ -1249,7 +1254,8 @@ func (s *adoptSession) renderLefthook(ctx context.Context, target lefthookTarget
 	return s.writeLefthookConfig(ctx, target, existing, prior)
 }
 
-// keepLefthookConfig records why adoption keeps lefthook.yml and reconciles beside it what
+// keepLefthookConfig adds only missing docstring coverage to a repository-owned pre-push
+// hook outside the vendored policy, records why other files stay unchanged and reconciles what
 // Praetor owns: the checkpoint files, and the interceptor, refreshed from an unedited earlier
 // rendering only when the configuration does not extend the canonical policy, whose vendored
 // bundle owns both (BUG-858). Outside that policy the checkpoint bundle is refreshed as one unit
@@ -1261,6 +1267,15 @@ func keepLefthookConfig(ctx context.Context, s *adoptSession, identity lefthookI
 	vendored := identity.canonical || keptConfigOwnsCheckpoint(ctx, s)
 	if _, err := reconcileCheckpointLifecycle(ctx, s, vendored); err != nil {
 		return err
+	}
+	if !identity.canonical {
+		merged, err := reconcilePushDocstrings(ctx, s, existing)
+		if err != nil {
+			return err
+		}
+		if merged {
+			return reconcileEvasionHook(ctx, s, false)
+		}
 	}
 	detail := identity.reason
 	if !lefthookCallsEngineLauncher(existing) {
@@ -1317,7 +1332,7 @@ func (s *adoptSession) writeLefthookConfig(ctx context.Context, target lefthookT
 	current := buildLefthookYAMLFor(target.shape, target.checkpoint)
 	match := matchCurrentLefthook(existing, target.shape)
 	if prior {
-		return true, s.migrateLefthookConfig(current, "Migrated an earlier Praetor-generated Lefthook configuration to the current template")
+		return true, s.migrateLefthookConfig(current, "Migrated an earlier Praetor-generated Lefthook configuration to the current template with the docstrings pre-push job")
 	}
 	if handled, written, err := s.handleLefthookMatch(current, match, target.checkpoint); handled {
 		return written, err
@@ -1574,6 +1589,7 @@ const foreignPreCommitNote = "existing pre-commit hook was not written by praeto
 // created. A pre-commit.bak an earlier adoption left under --force is reported, never removed.
 // A dry run records the same entry and writes nothing.
 func (s *adoptSession) installFallbackHook(hookPath string) error {
+	s.report.addWarning("Lefthook unavailable, the fallback covers pre-commit only. For docstrings, %s", docstringsBridge())
 	display := displayHookPath(s.repoPath, hookPath)
 	warnLegacyHookBackup(s, hookPath, display)
 	script := []byte(buildFallbackPreCommitScript())

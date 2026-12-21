@@ -26,7 +26,7 @@ const (
 // before the current template, keyed to what produced them. Like isLegacyVerificationMakefile,
 // only these texts are recognised, in either consistent line-ending style: adoption migrates
 // them to the current rendering instead of treating its own earlier output as foreign and
-// leaving it unfixed forever (BUG-859). An edited copy matches no digest and stays untouched.
+// leaving it unfixed forever (BUG-859). Edited copies follow the repository-owned merge path.
 // The files under testdata/lefthook reproduce each digest (lefthook_identity_test.go). The
 // "Go jobs in every repository" pair carried the Go jobs whatever the repository's languages
 // (#568); the "online pre-commit audit" entries, one per language set with and without
@@ -284,7 +284,8 @@ func classifyLefthookConfig(existing []byte, shape lefthookShape) lefthookIdenti
 	}
 	missing, extra := lefthookJobDelta(lefthookJobs(parsed), shape)
 	return lefthookIdentity{reason: "existing lefthook.yml differs from the scaffold adoption writes and is no earlier " +
-		"Praetor rendering; kept, --force included, and not activated. " + describeLefthookJobDelta(missing, extra) +
+		"Praetor rendering; kept, --force included, and not activated. Comparing job names in the root file only: " +
+		describeLefthookJobDelta(missing, extra) +
 		" Merge the generated jobs by hand, or " + lefthookRegenerateHint}
 }
 
