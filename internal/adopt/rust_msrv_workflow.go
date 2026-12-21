@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/cordanaLLM/praetor/internal/forge"
 	"github.com/cordanaLLM/praetor/internal/ghworkflow"
 )
 
@@ -49,12 +50,9 @@ func addRustMSRVJobProofs(proofs map[string]string, name string, spec ghworkflow
 	}
 }
 
-func rustMSRVRunnable(condition, continueOnError string) bool {
-	return !ghworkflow.NeverRuns(condition) && (continueOnError == "" || continueOnError == "false")
-}
-
+// rustMSRVJobVersions tracks the Rust versions checked by binding steps of one job.
 func rustMSRVJobVersions(job ghworkflow.Job) []string {
-	if !rustMSRVRunnable(job.If, job.ContinueOnError) {
+	if !forge.BindingWorkflowRun(job.If, job.ContinueOnError) {
 		return nil
 	}
 	installed := map[string]bool{}
@@ -62,7 +60,7 @@ func rustMSRVJobVersions(job ghworkflow.Job) []string {
 	var versions []string
 	for i := 0; i < len(job.Steps) && i < ghworkflow.MaxStepsPerJob; i++ {
 		step := job.Steps[i]
-		if !rustMSRVRunnable(step.If, step.ContinueOnError) {
+		if !forge.BindingWorkflowRun(step.If, step.ContinueOnError) {
 			continue
 		}
 		if version := rustMSRVActionVersion(step); version != "" {

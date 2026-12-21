@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/ghworkflow"
 )
 
@@ -166,7 +167,7 @@ func TestCommandRunsTool_PackageManagersExec(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := cmdFromLine(t, tc.line)
-			got := commandRunsTool(ctx, cmd, tc.tool, nil, nil)
+			got := commandRunsTool(ctx, cmd, config.DeclaredLinter{Name: tc.tool}, nil, nil)
 			if got != tc.wantMatch {
 				t.Fatalf("commandRunsTool(%q, %q) = %v; want %v", tc.line, tc.tool, got, tc.wantMatch)
 			}
@@ -304,7 +305,7 @@ func TestCommandRunsTool_PackageScripts(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := cmdFromLine(t, tc.line)
-			got := commandRunsTool(ctx, cmd, tc.tool, nil, scripts)
+			got := commandRunsTool(ctx, cmd, config.DeclaredLinter{Name: tc.tool}, nil, scripts)
 			if got != tc.wantMatch {
 				t.Fatalf("commandRunsTool(%q, %q) = %v; want %v", tc.line, tc.tool, got, tc.wantMatch)
 			}
@@ -339,7 +340,7 @@ func TestCommandRunsTool_NearMiss_ScriptNamedLikeToolRunsSomethingElse(t *testin
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := cmdFromLine(t, tc.line)
-			got := commandRunsTool(ctx, cmd, tc.tool, nil, scripts)
+			got := commandRunsTool(ctx, cmd, config.DeclaredLinter{Name: tc.tool}, nil, scripts)
 			if got {
 				t.Fatalf("commandRunsTool(%q, %q) = true; want false (near-miss script)", tc.line, tc.tool)
 			}
@@ -357,7 +358,7 @@ func TestCommandRunsTool_ChainedScripts(t *testing.T) {
 			"lint:js": "eslint src/",
 		}
 		cmd := cmdFromLine(t, "pnpm lint")
-		if !commandRunsTool(ctx, cmd, "eslint", nil, scripts) {
+		if !commandRunsTool(ctx, cmd, config.DeclaredLinter{Name: "eslint"}, nil, scripts) {
 			t.Fatal("expected chained script pnpm lint -> lint:js -> eslint to match")
 		}
 	})
@@ -369,10 +370,10 @@ func TestCommandRunsTool_ChainedScripts(t *testing.T) {
 			"check:fmt": "prettier --check src/",
 		}
 		cmd := cmdFromLine(t, "pnpm check")
-		if !commandRunsTool(ctx, cmd, "eslint", nil, scripts) {
+		if !commandRunsTool(ctx, cmd, config.DeclaredLinter{Name: "eslint"}, nil, scripts) {
 			t.Fatal("expected pnpm check to match eslint")
 		}
-		if !commandRunsTool(ctx, cmd, "prettier", nil, scripts) {
+		if !commandRunsTool(ctx, cmd, config.DeclaredLinter{Name: "prettier"}, nil, scripts) {
 			t.Fatal("expected pnpm check to match prettier")
 		}
 	})
@@ -383,7 +384,7 @@ func TestCommandRunsTool_ChainedScripts(t *testing.T) {
 			"loop-b": "npm run loop-a",
 		}
 		cmd := cmdFromLine(t, "npm run loop-a")
-		if commandRunsTool(ctx, cmd, "eslint", nil, scripts) {
+		if commandRunsTool(ctx, cmd, config.DeclaredLinter{Name: "eslint"}, nil, scripts) {
 			t.Fatal("expected circular chain to return false")
 		}
 	})
@@ -396,7 +397,7 @@ func TestCommandRunsTool_ChainedScripts(t *testing.T) {
 		scripts["step8"] = "eslint src/"
 
 		cmd := cmdFromLine(t, "pnpm step1")
-		if !commandRunsTool(ctx, cmd, "eslint", nil, scripts) {
+		if !commandRunsTool(ctx, cmd, config.DeclaredLinter{Name: "eslint"}, nil, scripts) {
 			t.Fatal("expected chain of depth 8 to be followed")
 		}
 	})
@@ -409,7 +410,7 @@ func TestCommandRunsTool_ChainedScripts(t *testing.T) {
 		scripts["step9"] = "eslint src/"
 
 		cmd := cmdFromLine(t, "pnpm step1")
-		if commandRunsTool(ctx, cmd, "eslint", nil, scripts) {
+		if commandRunsTool(ctx, cmd, config.DeclaredLinter{Name: "eslint"}, nil, scripts) {
 			t.Fatal("expected chain of depth 9 to exceed depth bound and return false")
 		}
 	})
@@ -439,17 +440,17 @@ jobs:
 `
 		writeTestPackageJSON(t, root, ".github/workflows/ci.yml", workflow)
 
-		present, err := MeasureWorkflowLinters(ctx, root, []string{"eslint", "prettier", "semgrep"})
+		result, err := MeasureWorkflowLinters(ctx, root, []config.DeclaredLinter{{Name: "eslint"}, {Name: "prettier"}, {Name: "semgrep"}})
 		if err != nil {
 			t.Fatalf("MeasureWorkflowLinters failed: %v", err)
 		}
-		if !present["eslint"] {
+		if !result.Present["eslint"] {
 			t.Errorf("expected eslint to be present via pnpm lint")
 		}
-		if !present["prettier"] {
+		if !result.Present["prettier"] {
 			t.Errorf("expected prettier to be present via pnpm format:check")
 		}
-		if present["semgrep"] {
+		if result.Present["semgrep"] {
 			t.Errorf("expected semgrep to be absent")
 		}
 	})
@@ -473,11 +474,11 @@ jobs:
 `
 		writeTestPackageJSON(t, root, ".github/workflows/ci.yml", workflow)
 
-		present, err := MeasureWorkflowLinters(ctx, root, []string{"eslint"})
+		result, err := MeasureWorkflowLinters(ctx, root, []config.DeclaredLinter{{Name: "eslint"}})
 		if err != nil {
 			t.Fatalf("MeasureWorkflowLinters failed: %v", err)
 		}
-		if !present["eslint"] {
+		if !result.Present["eslint"] {
 			t.Errorf("expected eslint to be present via frontend/package.json")
 		}
 	})
@@ -494,11 +495,11 @@ jobs:
 `
 		writeTestPackageJSON(t, root, ".github/workflows/ci.yml", workflow)
 
-		present, err := MeasureWorkflowLinters(ctx, root, []string{"eslint"})
+		result, err := MeasureWorkflowLinters(ctx, root, []config.DeclaredLinter{{Name: "eslint"}})
 		if err != nil {
 			t.Fatalf("expected no error for missing package.json, got: %v", err)
 		}
-		if present["eslint"] {
+		if result.Present["eslint"] {
 			t.Errorf("expected eslint to be absent when package.json is missing")
 		}
 	})
@@ -516,11 +517,11 @@ jobs:
 `
 		writeTestPackageJSON(t, root, ".github/workflows/ci.yml", workflow)
 
-		present, err := MeasureWorkflowLinters(ctx, root, []string{"eslint"})
+		result, err := MeasureWorkflowLinters(ctx, root, []config.DeclaredLinter{{Name: "eslint"}})
 		if err != nil {
 			t.Fatalf("expected no error for malformed package.json, got: %v", err)
 		}
-		if present["eslint"] {
+		if result.Present["eslint"] {
 			t.Errorf("expected eslint to be absent when package.json is malformed")
 		}
 	})
@@ -529,7 +530,7 @@ jobs:
 		step := ghworkflow.Step{
 			Run: "pnpm exec eslint scripts/",
 		}
-		if !stepRunsTool(ctx, step, "eslint", nil, nil) {
+		if !stepRunsTool(ctx, step, linterCommands(step.Run), config.DeclaredLinter{Name: "eslint"}, nil, nil) {
 			t.Errorf("expected stepRunsTool to recognise pnpm exec eslint scripts/")
 		}
 	})

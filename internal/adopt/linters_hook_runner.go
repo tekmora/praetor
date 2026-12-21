@@ -19,20 +19,12 @@ import (
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
-// hookRunLinters returns which of candidates a CI step starts through the repository's hook
-// runner (#1313): a step that runs `pre-commit run` or `lefthook run <hook>`
-// (forge.MeasureWorkflowHookRuns) runs every hook its configuration starts for that stage or
-// hook, limited to the hooks or jobs the step names. A hook starts a linter when its ID or name
-// names it (forge.NameRunsTool) or its command runs it (forge.CommandRunsTool). A runner whose
-// configuration is absent starts nothing.
-func hookRunLinters(ctx context.Context, rootDir string, candidates []config.DeclaredLinter) (map[string]bool, error) {
-	runs, err := forge.MeasureWorkflowHookRuns(ctx, rootDir)
-	if err != nil || len(runs) == 0 {
-		return nil, err
-	}
-	started := make(map[string]bool, len(candidates))
+// markHookLinters credits only hooks selected by a binding CI step. Missing
+// hook configurations start nothing.
+func markHookLinters(ctx context.Context, rootDir string, runs []forge.HookRun, candidates []config.DeclaredLinter, started map[string]bool) error {
 	for i := 0; i < len(runs); i++ {
 		var hooks []runnerHook
+		var err error
 		switch runs[i].Runner {
 		case forge.HookRunnerPreCommit:
 			hooks, err = preCommitStageHooks(ctx, rootDir, runs[i])
@@ -40,31 +32,19 @@ func hookRunLinters(ctx context.Context, rootDir string, candidates []config.Dec
 			hooks, err = lefthookStageHooks(ctx, rootDir, runs[i])
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
-		markStartedLinters(ctx, hooks, candidates, started)
+		for _, hook := range hooks {
+			forge.MarkHookLinters(ctx, hook.name, hook.command, candidates, started)
+		}
 	}
-	return started, nil
+	return nil
 }
 
 // runnerHook is one hook a run starts: its ID or name, and the command it runs ("" when the
 // configuration does not show it, as for a hook of a remote pre-commit repository).
 type runnerHook struct {
 	name, command string
-}
-
-// markStartedLinters marks each candidate one of hooks starts.
-func markStartedLinters(ctx context.Context, hooks []runnerHook, candidates []config.DeclaredLinter, started map[string]bool) {
-	for _, linter := range candidates {
-		for h := 0; h < len(hooks) && !started[linter.Name]; h++ {
-			hook := hooks[h]
-			if forge.NameRunsTool(hook.name, linter.Name) ||
-				(hook.command != "" && forge.CommandRunsTool(ctx, hook.command, linter.Name)) ||
-				runsEquivalentCommand(hook.command, linter.Equivalents) {
-				started[linter.Name] = true
-			}
-		}
-	}
 }
 
 // preCommitStageHooks returns the hooks of .pre-commit-config.yaml that `pre-commit run` starts

@@ -57,12 +57,19 @@ A profile or facet can declare linters, for example `security:high` declares `gi
 The verdict names each missing linter and the profile or facet that declared it
 (`config.EffectivePolicy.DeclaredLinters` in `internal/config/effective_linters.go`).
 
-For `gitops-infra`, a Dockerfile or other infrastructure template requires either Checkov
-or a Trivy config scan. Run `checkov -d .` or `trivy config .` in a workflow or a hook
-that CI runs. The `aquasecurity/trivy-action` step also qualifies with `scan-type: config`.
-An image or filesystem scan alone satisfies only the profile's separate `trivy` declaration.
-The exception key for the infrastructure requirement remains `checkov`
-(`TestAuditDeclaredLinters_GitOpsIaC`).
+For `gitops-infra`, a Dockerfile or other infrastructure template requires Checkov or
+a Trivy config scan that fails on findings. Run `checkov -d .` or
+`trivy config --exit-code 1 .` in a workflow or a hook that CI runs. The audit also
+accepts `--exit-code=1`, including through `xargs` and `docker run`. For
+`aquasecurity/trivy-action`, set both `scan-type: config` and `exit-code: '1'` under
+`with` on the same step. Omitting the exit code leaves findings nonblocking.
+
+The audit requires `config` immediately after `trivy` or the container image. It
+does not credit `trivy conf`, global flags before the subcommand, or
+`trivy fs --scanners misconfig` for this requirement. Image and filesystem scans
+still count toward the separate `trivy` declaration. The exception key remains
+`checkov`. If another profile or facet also declares Checkov, run Checkov itself
+(`TestAuditDeclaredLinters_GitOpsIaC`, `TestAuditDeclaredLinters_ExplicitCheckov`).
 
 A step runs a linter when its `uses:` action, or a command in its `run:`, invokes the tool:
 

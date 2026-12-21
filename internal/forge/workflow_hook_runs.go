@@ -6,10 +6,9 @@ package forge
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"strings"
 
+	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/ghworkflow"
 )
 
@@ -41,53 +40,16 @@ type HookRun struct {
 	Only   []string
 }
 
-// MeasureWorkflowHookRuns lists the steps of the repository's workflows that run its hook
-// runner, read the way MeasureWorkflowLinters reads steps: a job or step that never runs or
-// whose failure is forgiven (continue-on-error) runs nothing that counts.
-func MeasureWorkflowHookRuns(ctx context.Context, repoPath string) ([]HookRun, error) {
-	if ctx == nil {
-		return nil, errors.New("measure workflow hook runs requires a context")
+// recordHookRuns collects action and shell hook invocations in workflow order.
+func (scan *linterScan) recordHookRuns(step ghworkflow.Step, commands []shellCommand) {
+	if run, ok := preCommitActionRun(step); ok {
+		scan.HookRuns = append(scan.HookRuns, run)
 	}
-	files, err := readWorkflowFiles(ctx, repoPath)
-	if err != nil {
-		return nil, err
-	}
-	var runs []HookRun
-	for i := 0; i < len(files) && i < maxWorkflowFiles; i++ {
-		spec, err := ghworkflow.Parse(files[i].Data)
-		if err != nil {
-			return nil, fmt.Errorf("workflow %s: %w", files[i].Name, err)
-		}
-		for _, id := range ghworkflow.SortedJobIDs(spec.Jobs) {
-			job := spec.Jobs[id]
-			if ghworkflow.NeverRuns(job.If) || advisoryJob(job.ContinueOnError) {
-				continue
-			}
-			runs = append(runs, jobHookRuns(job)...)
-			if len(runs) > maxHookRuns {
-				return nil, fmt.Errorf("workflows run the hook runner in more than %d steps", maxHookRuns)
-			}
+	for i := 0; i < len(commands) && i < maxRunScriptFields; i++ {
+		if run, ok := commandHookRun(commands[i]); ok {
+			scan.HookRuns = append(scan.HookRuns, run)
 		}
 	}
-	return runs, nil
-}
-
-// jobHookRuns returns the hook-runner runs of one job's steps.
-func jobHookRuns(job ghworkflow.Job) []HookRun {
-	var runs []HookRun
-	for s := 0; s < len(job.Steps) && s < ghworkflow.MaxStepsPerJob; s++ {
-		step := job.Steps[s]
-		if ghworkflow.NeverRuns(step.If) || advisoryJob(step.ContinueOnError) {
-			continue
-		}
-		if run, ok := preCommitActionRun(step); ok {
-			runs = append(runs, run)
-		}
-		if step.Run != "" {
-			runs = append(runs, scriptHookRuns(step.Run)...)
-		}
-	}
-	return runs
 }
 
 // preCommitActionRun reads a step that uses pre-commit/action, which runs `pre-commit run`
@@ -102,23 +64,6 @@ func preCommitActionRun(step ghworkflow.Step) (HookRun, bool) {
 		args = append(args, strings.Fields(extra)...)
 	}
 	return preCommitRun(args)
-}
-
-// scriptHookRuns returns the hook-runner runs one run: script makes, through the same shell
-// reading MeasureWorkflowLinters uses (scriptFields, parseShellCommand, unwrapWrapper).
-func scriptHookRuns(script string) []HookRun {
-	fields, err := scriptFields(script)
-	if err != nil {
-		return nil
-	}
-	commands := scriptCommands(fields)
-	var runs []HookRun
-	for i := 0; i < len(commands) && i < maxRunScriptFields; i++ {
-		if run, ok := commandHookRun(parseShellCommand(commands[i])); ok {
-			runs = append(runs, run)
-		}
-	}
-	return runs
 }
 
 // commandHookRun reads one command, unwrapped through its wrappers, as a hook-runner run.
@@ -245,11 +190,15 @@ func lefthookValueFlag(name string) bool {
 	return false
 }
 
-// CommandRunsTool reports whether a command line, such as a pre-commit hook's entry or a
-// Lefthook command's run, runs tool, read the way a workflow step's run: is
-// (MeasureWorkflowLinters), without Makefile or package-script lookups.
-func CommandRunsTool(ctx context.Context, command, tool string) bool {
-	return scriptRunsTool(ctx, command, tool, nil, nil)
+// MarkHookLinters credits a hook name for the primary tool only. An equivalent
+// needs a command that proves both its scan mode and its exit code.
+func MarkHookLinters(ctx context.Context, name, command string, candidates []config.DeclaredLinter, present map[string]bool) {
+	commands := linterCommands(command)
+	for _, tool := range candidates {
+		if !present[tool.Name] && (NameRunsTool(name, tool.Name) || scriptRunsTool(ctx, commands, tool, nil, nil)) {
+			present[tool.Name] = true
+		}
+	}
 }
 
 // NameRunsTool reports whether a hook's ID or a job's name names tool as a dash-separated word,

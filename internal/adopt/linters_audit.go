@@ -104,13 +104,13 @@ func AuditDeclaredLinters(ctx context.Context, opts DeclaredLintersOptions) (str
 		return handleNoneApplicable(entries, skipLines)
 	}
 
-	missing, err := checkMissingWorkflowLinters(ctx, opts.RootDir, applicable)
+	missing, fault, err := checkMissingWorkflowLinters(ctx, opts.RootDir, applicable)
 	if err != nil {
 		return strings.Join(skipLines, "\n"), fmt.Errorf("[FAIL] %s: cannot inspect workflows: %w", declaredLintersGate, err)
 	}
 
 	if hasDeclaredLinter(declared, "gitleaks") {
-		if err := checkGitleaksWorkflowLogOpts(ctx, opts.RootDir); err != nil {
+		if err := checkGitleaksWorkflowLogOpts(fault); err != nil {
 			return strings.Join(skipLines, "\n"), err
 		}
 	}
@@ -136,11 +136,8 @@ func hasDeclaredLinter(declared []config.DeclaredLinter, name string) bool {
 	return false
 }
 
-func checkGitleaksWorkflowLogOpts(ctx context.Context, rootDir string) error {
-	fault, err := forge.FindGitleaksHistoryScanWithoutMinusM(ctx, rootDir)
-	if err != nil {
-		return fmt.Errorf("[FAIL] %s: cannot inspect workflows: %w", declaredLintersGate, err)
-	}
+// checkGitleaksWorkflowLogOpts identifies a faulty history scan by step name or position.
+func checkGitleaksWorkflowLogOpts(fault *forge.FaultyGitleaksStep) error {
 	if fault != nil {
 		stepLabel := fault.StepName
 		if stepLabel != "" {
@@ -185,36 +182,23 @@ func filterApplicableLinters(declared []config.DeclaredLinter, inputs repoLinter
 	return applicable, skipLines
 }
 
-// checkMissingWorkflowLinters returns the linters of applicable that no CI workflow or hook
-// run starts. A linter is present when any workflow step runs it (forge.MeasureWorkflowLinters),
-// a hook starts it (hookRunLinters), or a workflow step runs one of its declared equivalents
-// (measureWorkflowEquivalents). Fails when the workflow tree cannot be inspected.
-func checkMissingWorkflowLinters(ctx context.Context, rootDir string, applicable []config.DeclaredLinter) ([]config.DeclaredLinter, error) {
-	names := make([]string, 0, len(applicable))
-	for _, l := range applicable {
-		names = append(names, l.Name)
-	}
-	present, err := forge.MeasureWorkflowLinters(ctx, rootDir, names)
+// checkMissingWorkflowLinters resolves hook commands against the same workflow scan
+// that measured primary linters, equivalents and Gitleaks history options.
+func checkMissingWorkflowLinters(ctx context.Context, rootDir string, applicable []config.DeclaredLinter) ([]config.DeclaredLinter, *forge.FaultyGitleaksStep, error) {
+	scan, err := forge.MeasureWorkflowLinters(ctx, rootDir, applicable)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	viaHooks, err := hookRunLinters(ctx, rootDir, applicable)
-	if err != nil {
-		return nil, err
-	}
-	for name := range viaHooks {
-		present[name] = true
-	}
-	if err := measureWorkflowEquivalents(ctx, rootDir, applicable, present); err != nil {
-		return nil, err
+	if err := markHookLinters(ctx, rootDir, scan.HookRuns, applicable, scan.Present); err != nil {
+		return nil, nil, err
 	}
 	var missing []config.DeclaredLinter
 	for _, l := range applicable {
-		if !present[l.Name] {
+		if !scan.Present[l.Name] {
 			missing = append(missing, l)
 		}
 	}
-	return missing, nil
+	return missing, scan.GitleaksFault, nil
 }
 
 type repoLinterInputs struct {
@@ -619,6 +603,19 @@ func judgeDeclaredLinters(missing []config.DeclaredLinter, entries []config.Exce
 		}
 	}
 	return judged
+}
+
+// acceptedLinters formats a declaration as its primary name joined with its equivalents,
+// one label per equivalent naming program and mode (e.g. "checkov or trivy config").
+func acceptedLinters(linter config.DeclaredLinter) string {
+	if len(linter.Equivalents) == 0 {
+		return linter.Name
+	}
+	names := []string{linter.Name}
+	for _, equivalent := range linter.Equivalents {
+		names = append(names, strings.TrimSpace(equivalent.Program+" "+equivalent.Mode))
+	}
+	return strings.Join(names, " or ") + " (exception key: " + linter.Name + ")"
 }
 
 // failure formats the verdict for unexcused missing linters and stale exception entries.

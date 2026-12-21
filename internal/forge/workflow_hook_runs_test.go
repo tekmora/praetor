@@ -30,7 +30,9 @@ func TestScriptHookRuns(t *testing.T) {
 		{"pre-commit run -c other.yaml --all-files", nil},
 	}
 	for _, tc := range cases {
-		got := scriptHookRuns(tc.script)
+		var scan linterScan
+		scan.recordHookRuns(workflowStep{}, linterCommands(tc.script))
+		got := scan.HookRuns
 		if !slices.EqualFunc(got, tc.want, func(a, b HookRun) bool {
 			return a.Runner == b.Runner && a.Stage == b.Stage && slices.Equal(a.Only, b.Only)
 		}) {

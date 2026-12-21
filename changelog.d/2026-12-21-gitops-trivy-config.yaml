@@ -1,2 +1,0 @@
-type: fixed
-title: Accept Trivy config scans alongside Checkov for the gitops-infra infrastructure lint requirement.

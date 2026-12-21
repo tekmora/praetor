@@ -1,0 +1,2 @@
+type: fixed
+title: Accept Trivy config scans that fail on findings in place of Checkov for the gitops-infra profile.

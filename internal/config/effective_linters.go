@@ -25,6 +25,8 @@ type DeclaredLinter struct {
 // LinterEquivalent names a program and the action input selecting the same scan mode.
 type LinterEquivalent struct {
 	Program, Mode, Action, ModeInput string
+	// ExitCode is required on both the CLI flag and the action input.
+	ExitCode string
 }
 
 type linterSource struct {
@@ -34,7 +36,7 @@ type linterSource struct {
 // Each profile or facet defines alternatives for its own declarations.
 var linterEquivalents = map[linterSource]map[string][]LinterEquivalent{
 	{"profile", "gitops-infra"}: {
-		"checkov": {{Program: "trivy", Mode: "config", Action: "aquasecurity/trivy-action", ModeInput: "scan-type"}},
+		"checkov": {{Program: "trivy", Mode: "config", Action: "aquasecurity/trivy-action", ModeInput: "scan-type", ExitCode: "1"}},
 	},
 }
 
@@ -77,6 +79,7 @@ func (p *EffectivePolicy) DeclaredLinters(ctx context.Context) ([]DeclaredLinter
 	return formatDeclaredLinters(sources), nil
 }
 
+// artifactLinterSource distinguishes a facet from a profile with the same ID.
 func artifactLinterSource(relPath, facetDir, id string) linterSource {
 	kind := "profile"
 	if path.Dir(relPath) == facetDir {
@@ -85,6 +88,7 @@ func artifactLinterSource(relPath, facetDir, id string) linterSource {
 	return linterSource{kind, id}
 }
 
+// recordLinterSources counts repeated artifacts from the same source only once.
 func recordLinterSources(sources map[string][]linterSource, linters []string, source linterSource) {
 	for _, linter := range linters {
 		if !slices.Contains(sources[linter], source) {
@@ -93,6 +97,7 @@ func recordLinterSources(sources map[string][]linterSource, linters []string, so
 	}
 }
 
+// formatDeclaredLinters attaches alternatives only when one source owns the declaration.
 func formatDeclaredLinters(sources map[string][]linterSource) []DeclaredLinter {
 	result := make([]DeclaredLinter, 0, len(sources))
 	for name, srcList := range sources {
