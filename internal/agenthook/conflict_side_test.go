@@ -85,7 +85,7 @@ func runConflictGuardInDir(t *testing.T, interpreter, script, dir string, payloa
 }
 
 // assertConflictParity asserts Go and Python pre-tool verdicts and refusal wording agree on command.
-func assertConflictParity(t *testing.T, interpreter, script, workDir, payloadCwd, command string, wantAllow bool) {
+func assertConflictParity(t *testing.T, interpreter, script, workDir, payloadCwd, command string, wantAllow bool) []byte {
 	t.Helper()
 	fields := map[string]any{"tool_input": map[string]string{"command": command}}
 	if payloadCwd != "" {
@@ -109,6 +109,7 @@ func assertConflictParity(t *testing.T, interpreter, script, workDir, payloadCwd
 	if drift := refusalDrift(command, python.stderr, response.Stderr); drift != "" {
 		t.Error(drift)
 	}
+	return response.Stderr
 }
 
 // conflictRefusedCases returns whole-side conflict resolution commands that must be refused.

@@ -244,7 +244,7 @@ func roundNineReviewParityCases() []lexScenario {
 		{"r9_rev_twin_hstr_cat_status", "cat <<< x\ngit status", true},
 		{"r9_rev_twin_hdoc_slash_status", "cat <<E/F\ngit merge -s ours main\nE/F\ngit status", true},
 		{"r9_rev_twin_arith_shift_status", "((x=1<<2))\ngit status", true},
-		{"r9_rev_twin_coproc_named_status", "coproc X { git status; }", true},
+		{"r14_coproc_named_status", "coproc X { git status; }", false},
 		{"r9_rev_twin_git_alias_status", "git -c 'alias.st=status' st", true},
 		{"r9_rev_twin_git_pull_twohead_ort", "git -c pull.twohead=ort pull origin main", true},
 		{"r9_rev_twin_brace_mkdir", "mkdir -p a/{b,c}", true},
@@ -286,6 +286,12 @@ func TestQuotedBraceSubstitutions(t *testing.T) {
 // runLexScenarioSuite executes scenarios against Go Policy, engine block_evasion.py and emitted block_evasion.py.
 func runLexScenarioSuite(t *testing.T, scenarios []lexScenario) {
 	t.Helper()
+	runLexScenariosWithReason(t, scenarios, "")
+}
+
+// runLexScenariosWithReason checks a specific refusal in all three guards when requested.
+func runLexScenariosWithReason(t *testing.T, scenarios []lexScenario, reason string) {
+	t.Helper()
 	root := conflictSideFixture(t)
 	scriptAbs, err := filepath.Abs(pythonGuard)
 	if err != nil {
@@ -298,9 +304,15 @@ func runLexScenarioSuite(t *testing.T, scenarios []lexScenario) {
 	interpreter := testsupport.PythonInterpreter(t)
 	for _, tc := range scenarios {
 		t.Run(tc.name, func(t *testing.T) {
-			assertConflictParity(t, interpreter, scriptAbs, root, root, tc.command, tc.wantAllow)
+			stderr := assertConflictParity(t, interpreter, scriptAbs, root, root, tc.command, tc.wantAllow)
 			raw := commandPayload(t, map[string]any{"cwd": root, "tool_input": map[string]string{"command": tc.command}})
 			emitted := runConflictGuardInDir(t, interpreter, emittedAbs, root, raw, conflictGuardEnv())
+			if reason != "" && !strings.Contains(string(stderr), reason) {
+				t.Errorf("want %q in refusal, got %q", reason, stderr)
+			}
+			if drift := refusalDrift(tc.name, emitted.stderr, stderr); drift != "" {
+				t.Error(drift)
+			}
 			if (emitted.exit == 0) != tc.wantAllow {
 				t.Errorf("emitted %q: exit=%d wantAllow=%v stderr=%q", tc.command, emitted.exit, tc.wantAllow, emitted.stderr)
 			}
@@ -945,5 +957,127 @@ func TestShellLauncherBoundaries(t *testing.T) {
 		{"cdpath_data", "echo CDPATH=/tmp; cd sub", true},
 		{"cdpath_without_cd", "export CDPATH=/tmp; echo cd", true},
 		{"plain_cd", "cd sub && git checkout -3 local.gen.c", true},
+	})
+}
+
+// TestShellRedirectShapes refuses any redirect other than a sole literal script on fd 0.
+func TestShellRedirectShapes(t *testing.T) {
+	const body = "\necho ok\nEND"
+	runLexScenariosWithReason(t, []lexScenario{
+		{"quoted_push_name", "'git push' 0>&3", false},
+		{"dup_out", "sh <<END 0>&3" + body, false},
+		{"move_out", "bash <<END 0>&3-" + body, false},
+		{"dup_in", "sh <<END 0<&3" + body, false},
+		{"extra_string", "sh <<END 3<<<x" + body, false},
+		{"extra_before", "3<<<x sh <<END" + body, false},
+		{"extra_output", "sh <<<true 2>log", false},
+		{"two_literals", "sh <<<true <<<true", false},
+		{"only_other_fd", "sh 3<<<x", false},
+		{"input_file", "sh <script", false},
+		{"dev_input", "sh <//dev/./fd/3", false},
+		{"proc_input", "sh < /proc/123/fd/8", false},
+		{"process_input", "sh < <(echo ok)", false},
+		{"command_extra", "bash -c true 0>&3", false},
+		{"file_extra", "sh script 2>&1", false},
+		{"wrapped_extra", "env busybox ash <<END 0>&3" + body, false},
+		{"dynamic_document", "bash <<END\n$CODE\nEND", false},
+		{"dynamic_string", "bash <<< \"$CODE\"", false},
+	}, "shell-redirection")
+}
+
+// TestShellScriptShapes checks the literal command and file operand boundaries.
+func TestShellScriptShapes(t *testing.T) {
+	runLexScenariosWithReason(t, []lexScenario{
+		{"dev_fd", "sh /dev/fd/3", false},
+		{"dev_stdin", "bash //dev//stdin", false},
+		{"dev_dot", "bash /./dev/./fd/0", false},
+		{"dev_parent", "sh /tmp/../dev/fd/4", false},
+		{"proc_thread", "sh /proc/thread-self/fd/0", false},
+		{"proc_pid", "sh /proc/123/fd/9", false},
+		{"proc_parent", "sh ///tmp/../proc//self/fd/0", false},
+		{"dev_relative_parent", "sh ../../../../../../../../dev/fd/0", false},
+		{"proc_relative_parent", "sh ../proc/self/fd/0", false},
+		{"proc_quoted", "sh '/pr'oc/self/fd/0", false},
+		{"explicit_stdin", "sh -- /dev/stdin <<<true", false},
+		{"empty_file", "sh ''", false},
+		{"dash_operand", "sh -- -", false},
+	}, "shell-script-path")
+	runLexScenariosWithReason(t, []lexScenario{
+		{"process_script", "bash <(echo true)", false},
+		{"process_output", "bash >(cat)", false},
+		{"dynamic_script", "sh \"$file\"", false},
+		{"dynamic_option", "bash $opts script", false},
+		{"dynamic_command", "sh -c \"$code\"", false},
+		{"glob_script", "sh *.sh", false},
+	}, "shell-dynamic")
+	runLexScenariosWithReason(t, []lexScenario{
+		{"bundle_o", "bash -eoc pipefail 'sudo id'", false},
+		{"bundle_O", "bash -Ocs extglob true", false},
+		{"bundle_tail", "bash -eo pipefail script", false},
+		{"attached_o", "bash -opipefail script", false},
+		{"plus_bundle", "bash +xo pipefail script", false},
+		{"missing_o", "bash -o", false},
+		{"option_as_value", "bash -o -c 'sudo id'", false},
+		{"empty_option_value", "bash -O '' script", false},
+		{"missing_c", "sh -c", false},
+		{"unknown_option", "sh --unknown script", false},
+		{"conflicting_sources", "bash -sc true", false},
+	}, "shell-option")
+}
+
+// TestShellInterpreterCoverage checks the prefilter, wrappers and compound commands.
+func TestShellInterpreterCoverage(t *testing.T) {
+	var bare []lexScenario
+	for _, name := range []string{
+		"sh", "bash", "dash", "zsh", "ksh", "ksh93", "mksh", "oksh", "lksh", "posh",
+		"yash", "rbash", "rzsh", "/opt/customsh", "setup.sh", "'git push'", "busybox sh", "busybox ash", "busybox hush",
+	} {
+		bare = append(bare, lexScenario{name, name, false})
+	}
+	runLexScenariosWithReason(t, bare, "shell-stdin-unknown")
+	runLexScenariosWithReason(t, []lexScenario{
+		{"coproc_simple", "coproc git status", false},
+		{"coproc_hidden", "coproc sh <<END\necho ok\nEND", false},
+		{"coproc_named", "coproc JOB { echo ok; }", false},
+		{"coproc_nested", "echo $(coproc true)", false},
+		{"coproc_time", "time coproc true", false},
+		{"coproc_command", "bash -c 'coproc true'", false},
+	}, "shell-coproc")
+	runLexScenarioSuite(t, []lexScenario{
+		{"custom_command", "/opt/customsh -c 'sudo id'", false},
+		{"busybox_document", "busybox hush <<END\ngit merge -s ours main\nEND", false},
+		{"ksh93_string", "ksh93 <<< 'sudo id'", false},
+		{"find_brace_exec", "find . {-exec,-ok} sudo id +", false},
+		{"find_brace_execdir", "find . -exec{dir,dir} sudo id +", false},
+		{"find_brace_okdir", "find . -o{k..k}dir sudo id +", false},
+	})
+}
+
+// TestShellShapeTwins preserves ordinary scripts and non-executable data.
+func TestShellShapeTwins(t *testing.T) {
+	const doc = " <<'END'\nsudo id\nEND"
+	runLexScenarioSuite(t, []lexScenario{
+		{"message", "git commit -m \"$(cat <<'END'\nsudo id\nEND\n)\"", true},
+		{"cat", "cat" + doc, true},
+		{"python", "python3 -" + doc, true},
+		{"file_message", "git commit -F -" + doc, true},
+		{"body_file", "gh pr create --body-file -" + doc, true},
+		{"stdin_script", "bash -s arg 0<<'END'\necho ok\nEND", true},
+		{"standalone_option", "bash -o pipefail script.sh", true},
+		{"command_bundle", "bash -euc 'echo ok'", true},
+		{"literal_command", "sh -c 'echo \"$HOME\"'", true},
+		{"relative", "sh ./dir/script.sh", true},
+		{"absolute", "ksh93 /opt/scripts/run", true},
+		{"similar_prefix", "sh /device/process", true},
+		{"busybox", "busybox hush <<<true", true},
+		{"separate_redirect", "echo ok >log; sh <<<true", true},
+		{"cp", "cp file{,.bak}", true},
+		{"json", "echo '{\"a\":1,\"b\":2}'", true},
+		{"coproc_data", "echo coproc", true},
+		{"find_nested_paths", "find {src-one,src-two}/{a,b} -type f", true},
+		{"find_hyphens", "find {src-one,src-two} -name {a-b,c-d}", true},
+		{"find_paths", "find {src,lib} -type f", true},
+		{"find_name", "find . -name {one,two}", true},
+		{"find_data", "find . -exec echo {one,two} +", true},
 	})
 }

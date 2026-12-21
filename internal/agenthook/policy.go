@@ -897,9 +897,8 @@ type BuiltinRule struct {
 	RequiredAny []string
 }
 
-// RefusalPrefix is the refusal a match of the rule prints ahead of its Source: the whole
-// deny reason is RefusalPrefix() + Source, bounded to MaxReasonBytes. It is empty
-// for an invariant without built-in wording.
+// RefusalPrefix precedes the matched source or shell refusal code in the bounded
+// diagnostic. It is empty for an invariant without built-in wording.
 func (r BuiltinRule) RefusalPrefix() string {
 	message, ok := builtinMessages[r.Invariant]
 	if !ok {
@@ -1019,26 +1018,30 @@ func (p *Policy) commandRulesIn(ctx context.Context, command, workDir string) Ve
 	command = joinLineContinuations(command)
 	judged := withoutReadOnlyWords(command)
 	for _, rule := range p.rules {
-		if p.ruleTriggered(ctx, rule, rawCommand, command, judged, workDir, segments) {
-			return Verdict{Outcome: Deny, Reason: boundReason(rule.prefix + rule.source)}
+		if source, hit := p.ruleRefusal(ctx, rule, rawCommand, command, judged, workDir, segments); hit {
+			return Verdict{Outcome: Deny, Reason: boundReason(rule.prefix + source)}
 		}
 	}
 	return p.commandFallback(ctx, command, workDir)
 }
 
-// ruleTriggered evaluates one built-in or operator rule against raw or normalized command text.
-func (p *Policy) ruleTriggered(ctx context.Context, rule denyRule, raw, command, judged, workDir string, segments []shellSpan) bool {
+// ruleRefusal returns the matching source or a more specific shell refusal.
+func (p *Policy) ruleRefusal(ctx context.Context, rule denyRule, raw, command, judged, workDir string, segments []shellSpan) (string, bool) {
 	if rule.source == ConflictSideSource {
-		return matchesConflictSide(raw) && !allowsGeneratedConflictSide(ctx, raw, workDir)
+		source := conflictRefusal(raw)
+		if source == ConflictSideSource && allowsGeneratedConflictSide(ctx, raw, workDir) {
+			return "", false
+		}
+		return source, source != ""
 	}
 	if rule.source == privilegeCommandSource {
-		return matchesPrivilegeCommand(raw)
+		return rule.source, matchesPrivilegeCommand(raw)
 	}
 	text := command
 	if rule.readOnlyExempt {
 		text = judged
 	}
-	return containsRequiredLiteral(text, rule.requiredAny) && rule.matchesCommand(text, segments)
+	return rule.source, containsRequiredLiteral(text, rule.requiredAny) && rule.matchesCommand(text, segments)
 }
 
 // commandFallback applies admission and worktree checks after the deny rules pass.

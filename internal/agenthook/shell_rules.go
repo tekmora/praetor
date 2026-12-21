@@ -5,6 +5,7 @@
 package agenthook
 
 import (
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -21,13 +22,7 @@ const maxShellWorkItems = 512
 
 var (
 	shellPreludeKeywords = []string{
-		"!", "{", "if", "then", "else", "elif", "while", "until", "do", "coproc",
-	}
-	posixShellPrograms = []string{
-		"sh", "bash", "dash", "ash", "ksh", "zsh", "mksh",
-	}
-	explicitStdinPaths = []string{
-		"/dev/stdin", "/dev/fd/0", "/proc/self/fd/0",
+		"!", "{", "if", "then", "else", "elif", "while", "until", "do",
 	}
 	directPrivilegePrograms = []string{
 		"sudo", "doas", "pkexec", "run0",
@@ -52,7 +47,8 @@ var (
 		"\"", "",
 		"\\", "/",
 	)
-	nestWordPattern     = regexp.MustCompile(`\b(?:eval|sh|bash|dash|ash|ksh|zsh|mksh|flock|busybox)\b`)
+	findPredicateStart  = regexp.MustCompile(`(?:^|[{},])-`)
+	nestWordPattern     = regexp.MustCompile(`(?:sh|ksh93|\b(?:eval|coproc|flock|busybox))\b`)
 	conflictWordPattern = regexp.MustCompile(`\b(?:checkout|restore|merge|pull|rebase|cherry|revert|submodule|bisect|config)\b`)
 	privWordPattern     = regexp.MustCompile(`\b(?:sudo|doas|pkexec|run0|su)\b`)
 	gitWordPattern      = regexp.MustCompile(`\bgit\b`)
@@ -76,16 +72,22 @@ type shellWorklist struct {
 	changesDir bool
 }
 
-// matchesConflictSide reports whether rawCommand invokes whole-side Git conflict resolution.
-func matchesConflictSide(rawCommand string) bool {
+// conflictRefusal names the rejected shell shape or the whole-side Git rule.
+func conflictRefusal(rawCommand string) string {
 	if !mayMatchConflictSide(rawCommand) {
-		return false
+		return ""
 	}
 	wl := shellWorklist{
 		mode:  ruleConflict,
 		items: []shellWorkItem{{raw: rawCommand, isRaw: true, depth: 0}},
 	}
-	return wl.run()
+	if !wl.run() {
+		return ""
+	}
+	if strings.HasPrefix(wl.matched, "shell-") || wl.matched == "find-brace-predicate" {
+		return wl.matched
+	}
+	return ConflictSideSource
 }
 
 // matchesPrivilegeCommand reports whether rawCommand invokes a privilege escalation command.
@@ -156,6 +158,11 @@ func hasShellNestTrigger(raw, flat, pathFlat string) bool {
 	}
 	if strings.Contains(raw, "$'") || mayExpandBraces(raw, flat) {
 		return true
+	}
+	// A leading Git push names a subcommand, even when later operands fail to parse.
+	if strings.HasPrefix(raw, "git push ") {
+		flat = strings.TrimPrefix(flat, "git push ")
+		pathFlat = strings.TrimPrefix(pathFlat, "git push ")
 	}
 	if matchesAnyView(flat, pathFlat, nestWordPattern) {
 		return true
@@ -340,7 +347,7 @@ func (w *shellWorklist) dispatchProgram(prog string, args []string, meta []uint8
 	switch {
 	case prog == "eval":
 		return w.handleEval(args, depth)
-	case slices.Contains(posixShellPrograms, prog):
+	case strings.HasSuffix(prog, "sh") || prog == "ksh93":
 		return w.handlePosixShell(args, meta, in, depth)
 	case prog == "su":
 		return w.handleSu(args, meta, depth)
@@ -358,6 +365,9 @@ func (w *shellWorklist) dispatchProgram(prog string, args []string, meta []uint8
 // dispatchAuxLauncher routes find, busybox, and generic option-table wrappers.
 func (w *shellWorklist) dispatchAuxLauncher(prog string, args []string, meta []uint8, in shellStdin, depth int) bool {
 	switch prog {
+	case "coproc":
+		w.matched = "shell-coproc"
+		return true
 	case "find":
 		return w.handleFind(args, meta, depth)
 	case "busybox":
@@ -487,111 +497,134 @@ func (w *shellWorklist) handleEval(args []string, depth int) bool {
 	return false
 }
 
-// handlePosixShell parses sh/bash options and inspects either -c command operands or stdin scripts.
+// handlePosixShell accepts one script source and queues literal code for the same policy.
 func (w *shellWorklist) handlePosixShell(args []string, meta []uint8, in shellStdin, depth int) bool {
-	if hasEnvSplitExpansion(args) || hasBraceMeta(meta) {
-		w.matched = "shell-dynamic-option"
+	script, scan, reason := shellScript(args, meta, in)
+	if reason != "" {
+		w.matched = reason
 		return true
 	}
-	cmdStr, hasC, readsStdin := parseShellInvocation(args)
-	if hasC {
-		if !w.enqueueRaw(cmdStr, depth+1) {
-			w.matched = "worklist-bound"
-			return true
-		}
-		return false
-	}
-	if !readsStdin {
-		return false
-	}
-	if in.kind != stdinScript {
-		w.matched = "shell-stdin-unknown"
-		return true
-	}
-	if !w.enqueueRaw(in.script, depth+1) {
+	if scan && !w.enqueueRaw(script, depth+1) {
 		w.matched = "worklist-bound"
 		return true
 	}
 	return false
 }
 
-// parseShellInvocation classifies sh/bash arguments into -c operand mode or stdin script mode.
-func parseShellInvocation(args []string) (string, bool, bool) {
-	sawC, sawS, idx := false, false, 0
+// shellScript separates literal -c, plain script files and local literal input.
+func shellScript(args []string, meta []uint8, in shellStdin) (string, bool, string) {
+	idx, mode, reason := shellOperand(args, meta)
+	if reason != "" {
+		return "", false, reason
+	}
+	if mode == 's' || idx == len(args) {
+		switch in.kind {
+		case stdinScript:
+			return in.script, true, ""
+		case stdinNone:
+			return "", false, "shell-stdin-unknown"
+		default:
+			return "", false, "shell-redirection"
+		}
+	}
+	if mode != 'c' && !plainShellPath(args[idx]) {
+		return "", false, "shell-script-path"
+	}
+	if in.kind != stdinNone {
+		return "", false, "shell-redirection"
+	}
+	return args[idx], mode == 'c', ""
+}
+
+// plainShellPath checks the literal POSIX spelling without opening the script.
+func plainShellPath(name string) bool {
+	if name == "" || name == "-" || strings.HasSuffix(name, "/") {
+		return false
+	}
+	clean := path.Clean(name)
+	if clean == "." || clean == ".." {
+		return false
+	}
+	if !path.IsAbs(clean) && !strings.HasPrefix(clean, "../") {
+		return true
+	}
+	// A parent-relative path can reach the filesystem root from an unknown cwd.
+	root, _, _ := strings.Cut(strings.TrimPrefix(path.Clean("/"+clean), "/"), "/")
+	return root != "dev" && root != "proc"
+}
+
+// shellOperand consumes only known options and literal values before the script.
+func shellOperand(args []string, meta []uint8) (int, byte, string) {
+	var mode byte
+	idx := 0
 	for idx < len(args) && idx < maxLexWords {
 		tok := args[idx]
 		if tok == "--" || tok == "-" {
 			idx++
 			break
 		}
-		if !sawC && (tok == "--help" || tok == "--version") {
-			return "", false, false
-		}
-		nextIdx, nextC, nextS, isOpt := stepShellOptionToken(args, idx, sawC, sawS)
-		if !isOpt {
+		if len(tok) < 2 || !strings.ContainsRune("-+", rune(tok[0])) {
 			break
 		}
-		idx, sawC, sawS = nextIdx, nextC, nextS
-	}
-	return classifyPostOptionShellArgs(args, idx, sawC, sawS)
-}
-
-// classifyPostOptionShellArgs resolves -c command strings or stdin execution from post-option arguments.
-func classifyPostOptionShellArgs(args []string, idx int, sawC, sawS bool) (string, bool, bool) {
-	if sawC {
-		if idx < len(args) {
-			return args[idx], true, false
+		step, next := shellOption(args, idx, mode)
+		if step == 0 {
+			return 0, 0, "shell-option"
 		}
-		return "", false, false
+		idx, mode = idx+step, next
 	}
-	if sawS || idx >= len(args) || slices.Contains(explicitStdinPaths, args[idx]) {
-		return "", false, true
-	}
-	return "", false, false
+	return checkShellOperand(args, meta, idx, mode)
 }
 
-// stepShellOptionToken consumes one long or short sh/bash option at idx and updates sawC and sawS.
-func stepShellOptionToken(args []string, idx int, sawC, sawS bool) (int, bool, bool, bool) {
+// checkShellOperand excludes expansions that could change the selected source.
+func checkShellOperand(args []string, meta []uint8, idx int, mode byte) (int, byte, string) {
+	if hasEnvSplitExpansion(args) || hasBraceMeta(meta) {
+		return 0, 0, "shell-dynamic"
+	}
+	for i := 0; i <= idx && i < len(meta); i++ {
+		if meta[i]&wordMetaDynamic != 0 {
+			return 0, 0, "shell-dynamic"
+		}
+	}
+	if mode == 'c' && idx == len(args) {
+		return 0, 0, "shell-option"
+	}
+	return idx, mode, ""
+}
+
+// shellOption returns zero width for unknown, ambiguous or competing source flags.
+func shellOption(args []string, idx int, mode byte) (int, byte) {
 	tok := args[idx]
+	switch tok {
+	case "-o", "-O", "+o", "+O":
+		if idx+1 >= len(args) || args[idx+1] == "" || !isShellIdentByte(args[idx+1][0], false) {
+			return 0, 0
+		}
+		return 2, mode
+	}
 	if strings.HasPrefix(tok, "--") {
-		_, kind, _ := resolveLongOption(shellSpec, beforeEquals(tok[2:]))
-		step := 1
-		if kind == optReq && !strings.Contains(tok, "=") {
-			step = 2
+		if slices.Contains(shellSpec.longFlags, tok[2:]) {
+			return 1, mode
 		}
-		return idx + step, sawC, sawS, true
+		return 0, 0
 	}
-	if len(tok) <= 1 || (tok[0] != '-' && tok[0] != '+') {
-		return idx, sawC, sawS, false
-	}
-	return stepShellShortOption(tok, idx, sawC, sawS)
+	return shellShortFlags(tok, mode)
 }
 
-// stepShellShortOption resolves a single-dash or single-plus option bundle on sh/bash.
-func stepShellShortOption(tok string, idx int, sawC, sawS bool) (int, bool, bool, bool) {
-	hasC, hasS, consumes := scanShellShortBundle(tok)
-	isMinus := tok[0] == '-'
-	step := 1
-	if consumes {
-		step = 2
-	}
-	return idx + step, sawC || (isMinus && hasC), sawS || (isMinus && hasS), true
-}
-
-// scanShellShortBundle scans a single-dash or single-plus shell option bundle for -c, -s and -o/-O.
-func scanShellShortBundle(tok string) (hasC, hasS, consumesNext bool) {
-	for j := 1; j < len(tok); j++ {
-		ch := tok[j]
-		switch {
-		case ch == 'c':
-			hasC = true
-		case ch == 's':
-			hasS = true
-		case strings.ContainsRune(shellSpec.shortReq, rune(ch)):
-			return hasC, hasS, j+1 == len(tok)
+// shellShortFlags accepts only argument-free flags in bundles, with one source selector.
+func shellShortFlags(tok string, mode byte) (int, byte) {
+	for i := 1; i < len(tok); i++ {
+		flag := tok[i]
+		if !strings.ContainsRune(shellSpec.shortFlags, rune(flag)) {
+			return 0, 0
+		}
+		if flag == 'c' || flag == 's' {
+			if mode != 0 || tok[0] != '-' {
+				return 0, 0
+			}
+			mode = flag
 		}
 	}
-	return hasC, hasS, false
+	return 1, mode
 }
 
 // handleSu checks su options for -c / --command / --session-command across all argument positions.
@@ -993,7 +1026,7 @@ func beforeEquals(s string) string {
 // handleFind extracts -exec, -execdir, -ok and -okdir command spans up to ; or + for inspection.
 func (w *shellWorklist) handleFind(args []string, meta []uint8, depth int) bool {
 	for i := 0; i < len(args) && i < maxLexWords; i++ {
-		if wordMetaAt(meta, i)&wordMetaBrace != 0 && strings.IndexAny(args[i], "-{") == 0 {
+		if wordMetaAt(meta, i)&wordMetaBrace != 0 && mayExpandFindPredicate(args[i]) {
 			w.matched = "find-brace-predicate"
 			return true
 		}
@@ -1007,6 +1040,30 @@ func (w *shellWorklist) handleFind(args []string, meta []uint8, depth int) bool 
 			return true
 		}
 		i = end
+	}
+	return false
+}
+
+// mayExpandFindPredicate checks simple alternatives exactly. For sequences and
+// nested expansions only a compatible literal prefix and suffix can hide a launcher.
+func mayExpandFindPredicate(word string) bool {
+	before, rest, ok := strings.Cut(word, "{")
+	if !ok || !findPredicateStart.MatchString(word) {
+		return false
+	}
+	end := strings.LastIndexByte(rest, '}')
+	if end < 0 {
+		return false
+	}
+	inside, after := rest[:end], rest[end+1:]
+	compound := strings.ContainsAny(inside, "{}") || strings.Contains(inside, "..")
+	alternatives := strings.Split(inside, ",")
+	for _, pred := range findExecPredicates {
+		middle, prefix := strings.CutPrefix(pred, before)
+		middle, suffix := strings.CutSuffix(middle, after)
+		if prefix && suffix && (compound || slices.Contains(alternatives, middle)) {
+			return true
+		}
 	}
 	return false
 }

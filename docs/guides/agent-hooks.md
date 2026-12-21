@@ -903,13 +903,31 @@ The guard checks each decoded `$'...'` ANSI-C segment up to its first NUL byte
 (`\0`, `\x00`, `\u0000`, `\U00000000`, `\c@`), so `-s $'ours\0ignored'` still
 selects the forbidden `ours` strategy. A literal NUL in the command is refused.
 
-When `sh`, `bash`, `dash`, `ash`, `ksh`, `zsh`, `mksh` or `busybox sh` reads a
-script from standard input, attach a literal here-document (`<<`, `<<-`) or
-here-string (`<<<`) directly to that command. The guard scans its text as a
-script. It refuses inherited input, pipelines (including `echo`), input files
-and scripts expanded by the outer shell. A redirect on an enclosing group,
-loop or function cannot supply the script for this check
-(`TestShellStdinOwnership`).
+The guard treats any program whose basename ends in `sh`, plus `ksh93`, as a
+shell. This includes restricted shells and the `sh`, `ash` and `hush` applets
+of BusyBox. Choose one script source per simple command.
+
+| Source | Accepted example | What the guard checks |
+| --- | --- | --- |
+| Literal command | `bash -c 'git status'` | The guard parses the command text as a script. |
+| Script file | `bash -o pipefail ./build.sh` | The path must be literal and outside `/dev` and `/proc` after path normalization. The guard does not read the file. |
+| Standard input | `bash -s <<< 'git status'` | Attach one literal here-document (`<<` or `<<-`) or here-string (`<<<`) to descriptor 0. The guard parses its text as a script. |
+
+A second redirect, a descriptor duplication or a redirect on the command or
+file forms triggers `shell-redirection`. A pipe, an earlier `exec` or a redirect
+on an enclosing group, loop or function cannot supply a literal script
+(`shell-stdin-unknown`). Process substitutions and expanded script operands
+trigger `shell-dynamic`. Device and process paths trigger `shell-script-path`.
+Use a separate option and value for `-o` or `-O`. A bundle containing either
+letter, an unknown option or a missing command triggers `shell-option`.
+The guard refuses `coproc` commands wherever they occur (`shell-coproc`).
+
+These restrictions leave data here-documents available to `cat`, `python3 -`,
+`git commit -F -` and `gh pr create --body-file -`. The guard distinguishes
+brace-expanded paths and patterns in `find` from expansions that can form
+`-exec`, `-execdir`, `-ok` or `-okdir`. See `TestShellStdinOwnership`,
+`TestShellRedirectShapes`, `TestShellScriptShapes`, `TestShellInterpreterCoverage`
+and `TestShellShapeTwins` in `internal/agenthook/lex_argv_test.go`.
 
 The guard refuses the command if a parse error or an exhausted statement, word,
 word-part, option, nesting or worklist bound prevents a complete scan, including

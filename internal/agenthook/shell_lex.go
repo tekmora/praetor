@@ -33,7 +33,8 @@ const (
 type stdinKind uint8
 
 const (
-	stdinUnknown stdinKind = iota
+	stdinNone stdinKind = iota
+	stdinUnknown
 	stdinScript
 )
 
@@ -188,7 +189,7 @@ func (e *shellExtractor) visitStmt(item lexStmtItem) {
 	if item.stmt == nil {
 		return
 	}
-	in := e.scanRedirsAndResolveStdin(item.stmt.Redirs)
+	in := e.scanShellRedirects(item.stmt.Redirs)
 	if item.stmt.Cmd != nil {
 		e.visitCommand(item.stmt.Cmd, item.prefix, in)
 	} else if len(item.prefix) > 0 {
@@ -196,35 +197,25 @@ func (e *shellExtractor) visitStmt(item lexStmtItem) {
 	}
 }
 
-// scanRedirsAndResolveStdin extracts substitutions in redirections and tracks fd-0 stdin content.
-func (e *shellExtractor) scanRedirsAndResolveStdin(redirs []*syntax.Redirect) shellStdin {
-	var in shellStdin
+// scanShellRedirects inspects every substitution but accepts only one local fd-0 literal.
+func (e *shellExtractor) scanShellRedirects(redirs []*syntax.Redirect) shellStdin {
 	if len(redirs) > maxLexWords {
 		e.incomplete = true
 	}
-	limit := min(len(redirs), maxLexWords)
-	for i := 0; i < limit; i++ {
-		r := redirs[i]
-		e.scanWordSubstitutions(r.Word)
-		e.scanWordSubstitutions(r.Hdoc)
-		if isFdZeroRedir(r) {
-			in = e.classifyStdinRedir(r)
+	for i := 0; i < min(len(redirs), maxLexWords); i++ {
+		e.scanWordSubstitutions(redirs[i].Word)
+		e.scanWordSubstitutions(redirs[i].Hdoc)
+	}
+	switch len(redirs) {
+	case 0:
+		return shellStdin{}
+	case 1:
+		r := redirs[0]
+		if r.N == nil || r.N.Value == "0" {
+			return e.classifyStdinRedir(r)
 		}
 	}
-	return in
-}
-
-// isFdZeroRedir reports whether r redirects standard input (descriptor 0).
-func isFdZeroRedir(r *syntax.Redirect) bool {
-	if r == nil || (r.N != nil && r.N.Value != "0") {
-		return false
-	}
-	switch r.Op {
-	case syntax.Hdoc, syntax.DashHdoc, syntax.WordHdoc, syntax.RdrIn, syntax.DplIn, syntax.RdrInOut:
-		return true
-	default:
-		return false
-	}
+	return shellStdin{kind: stdinUnknown}
 }
 
 // classifyStdinRedir determines whether a stdin redirect supplies a static literal script or unknown input.
@@ -367,14 +358,11 @@ func (e *shellExtractor) visitCompoundCommand(cmd syntax.Command) {
 func (e *shellExtractor) visitAuxCompoundCommand(cmd syntax.Command) {
 	switch node := cmd.(type) {
 	case *syntax.FuncDecl:
-		if node.Body != nil {
-			e.pushStmts([]*syntax.Stmt{node.Body})
-		}
+		e.pushStmtItem(lexStmtItem{stmt: node.Body})
 	case *syntax.CoprocClause:
+		e.appendStmt([]string{"coproc"}, nil, shellStdin{})
 		e.scanWordSubstitutions(node.Name)
-		if node.Stmt != nil {
-			e.pushStmts([]*syntax.Stmt{node.Stmt})
-		}
+		e.pushStmtItem(lexStmtItem{stmt: node.Stmt})
 	case *syntax.TestClause:
 		e.scanExprSubstitutions(node.X)
 	case *syntax.ArithmCmd:

@@ -601,12 +601,14 @@ def check_command(command, cwd=""):
     judged = without_read_only_words(command)
     for pattern, refusal in RULES:
         text = select_rule_text(pattern, raw_command, command, judged)
-        if search_command(pattern, text, segments, READ_ONLY_EXEMPT_1):
-            if pattern == CONFLICT_SIDE_PATTERN and allows_generated_conflict_side(
+        match = search_command(pattern, text, segments, READ_ONLY_EXEMPT_1)
+        if match:
+            if match == CONFLICT_SIDE_PATTERN and allows_generated_conflict_side(
                 raw_command, cwd
             ):
                 continue
-            reason = (refusal + pattern).encode()[:MAX_REASON_BYTES]
+            source = match if isinstance(match, str) else pattern
+            reason = (refusal + source).encode()[:MAX_REASON_BYTES]
             raise Blocked(reason.decode(errors="ignore"))
 
 
@@ -1134,10 +1136,8 @@ SHELL_PRELUDE_KEYWORDS = (
     "while",
     "until",
     "do",
-    "coproc",
 )
-POSIX_SHELL_PROGRAMS = ("sh", "bash", "dash", "ash", "ksh", "zsh", "mksh")
-EXPLICIT_STDIN_PATHS = ("/dev/stdin", "/dev/fd/0", "/proc/self/fd/0")
+STDIN_NONE = -1
 STDIN_UNKNOWN = 0
 STDIN_SCRIPT = 1
 META_BRACE = 1
@@ -1267,7 +1267,6 @@ SHELL_OPERATORS = (
     ">",
 )
 REDIR_OPERATORS = {"&>>", "<<<", "<<", "&>", ">>", ">&", "<&", "<>", ">|", "<", ">"}
-STDIN_REDIR_OPERATORS = {"<<<", "<<", "<", "<&", "<>"}
 COMPOUND_DROP_WORDS = {"fi", "done", "}", "esac", "for", "select", "case"}
 SHELL_SPECIAL_RE = re.compile(r'[\\\'"$#<>\n\x60(]')
 DBL_SPECIAL_RE = re.compile(r'[\\"$\x60]')
@@ -1278,7 +1277,7 @@ HERE_OPEN_RE = re.compile(
 BRACE_SEQ_RE = re.compile(
     r"^(?:[+-]?\d+\.\.[+-]?\d+|[A-Za-z]\.\.[A-Za-z])(?:\.\.[+-]?\d+)?$"
 )
-NEST_WORD_RE = re.compile(r"\b(?:eval|sh|bash|dash|ash|ksh|zsh|mksh|flock|busybox)\b")
+NEST_WORD_RE = re.compile(r"(?:sh|ksh93|\b(?:eval|coproc|flock|busybox))\b")
 CONFLICT_WORD_RE = re.compile(
     r"\b(?:checkout|restore|merge|pull|rebase|cherry|revert|submodule|bisect|config)\b"
 )
@@ -1582,24 +1581,16 @@ SU_SPEC = make_spec(
 )
 
 SHELL_SPEC = make_spec(
-    short_req="oO",
     short_flags="ilrsDabefhkmnptuvxBCEHPTc",
-    long_req=("init-file", "rcfile"),
     long_flags=(
         "debug",
-        "debugger",
-        "dump-po-strings",
-        "dump-strings",
-        "help",
         "login",
         "noediting",
         "noprofile",
         "norc",
         "posix",
-        "pretty-print",
         "restricted",
         "verbose",
-        "version",
     ),
 )
 
@@ -2588,7 +2579,7 @@ def split_operator_cluster(cluster):
 def normalize_stmt_with_meta(words, metas):
     """Strip compound shell keywords and named coproc/function headers with aligned meta."""
     idx = 0
-    while idx < len(words) and words[idx] in SHELL_PRELUDE_KEYWORDS:
+    while idx < len(words) and words[idx] in (*SHELL_PRELUDE_KEYWORDS, "coproc"):
         if (
             words[idx] == "coproc"
             and idx + 2 < len(words)
@@ -2783,11 +2774,10 @@ class ShellStatementBuilder:
         self.stmts = []
         self.current = []
         self.cur_meta = []
-        self.cur_stdin = (STDIN_UNKNOWN, "")
+        self.cur_stdin = (STDIN_NONE, "")
         self.prev_fd = False
         self.skip_redir = False
         self.redir_op = ""
-        self.redir_fd0 = False
         self.after_lparen = False
         self.group_depth = 0
         self.complete = True
@@ -2843,11 +2833,10 @@ class ShellStatementBuilder:
             self.complete = False
 
     def consume_redir_target(self, tok, is_dyn):
-        """Only an fd-0 redirect on this simple command can supply a script."""
+        """Only a sole literal redirect can supply the script."""
         self.skip_redir = False
         self.prev_fd = False
-        if self.redir_fd0:
-            self.cur_stdin = self.resolve_redir_stdin(tok, is_dyn)
+        self.cur_stdin = self.resolve_redir_stdin(tok, is_dyn)
 
     def resolve_redir_stdin(self, tok, is_dyn):
         """Classify a <<, <<< or < target token into literal script or unknown stdin."""
@@ -2882,11 +2871,11 @@ class ShellStatementBuilder:
         if self.prev_fd and op not in ("&>", "&>>") and self.current:
             fd_tok = self.current.pop()
             self.cur_meta.pop()
-        is_in = op in STDIN_REDIR_OPERATORS
-        self.redir_fd0 = is_in and (fd_tok in ("", "0"))
+        sole = self.cur_stdin[0] == STDIN_NONE and fd_tok in ("", "0")
+        self.redir_op = op if sole else ""
+        self.cur_stdin = (STDIN_UNKNOWN, "")
         self.prev_fd = False
         self.skip_redir = True
-        self.redir_op = op
         self.after_lparen = False
 
     def is_func_header(self):
@@ -2900,21 +2889,26 @@ class ShellStatementBuilder:
         self.prev_fd = False
         self.skip_redir = False
         eff_stdin = self.cur_stdin
-        self.cur_stdin = (STDIN_UNKNOWN, "")
+        self.cur_stdin = (STDIN_NONE, "")
         if not self.current:
             return
         words, metas = self.current, self.cur_meta
         self.current, self.cur_meta = [], []
         # A pattern's ')' may have ended the substitution before its case body.
-        if self.nested and "case" in words:
-            idx = skip_shell_prelude(words)
-            if idx < len(words) and words[idx] == "case":
-                self.complete = False
+        idx = skip_shell_prelude(words)
+        head = words[idx] if idx < len(words) else ""
+        if self.nested and head == "case":
+            self.complete = False
+        if head == "coproc":
+            self.append_command(["coproc"], (STDIN_NONE, ""), [])
         norm, nmeta = normalize_stmt_with_meta(words, metas)
-        if not norm:
-            return
+        if norm:
+            self.append_command(norm, eff_stdin, nmeta)
+
+    def append_command(self, words, stdin_info, metas):
+        """Keep coprocess markers and ordinary commands under the same bound."""
         if len(self.stmts) < SHELL_LEX_LIMIT:
-            self.stmts.append([norm, eff_stdin, nmeta])
+            self.stmts.append([words, stdin_info, metas])
         else:
             self.complete = False
 
@@ -3131,6 +3125,10 @@ def has_shell_nest_trigger(raw, flat, path_flat):
         return True
     if "$'" in raw or may_expand_braces(raw, flat):
         return True
+    # A leading Git push is a subcommand, even if a later operand fails to parse.
+    if raw.startswith("git push "):
+        flat = flat.removeprefix("git push ")
+        path_flat = path_flat.removeprefix("git push ")
     if matches_any_view(flat, path_flat, NEST_WORD_RE):
         return True
     return matches_any_view(flat, path_flat, ENV_WORD_RE) and (
@@ -3186,50 +3184,100 @@ def has_env_split_expansion(tokens):
     return any(ENV_SPLIT_DOLLAR in tok for tok in tokens)
 
 
-def parse_shell_invocation(args):
-    """Classify sh/bash arguments into (cmd_str, has_c, reads_stdin)."""
-    saw_c, saw_s, idx = False, False, 0
+def may_expand_find_predicate(word):
+    """Match simple alternatives or compatible edges of nested braces and ranges."""
+    before, _, rest = word.partition("{")
+    inside, close, after = rest.rpartition("}")
+    if not close or not re.search(r"(?:^|[{},])-", word):
+        return False
+    nested = "{" in inside or "}" in inside or ".." in inside
+    alternatives = inside.split(",")
+    for pred in FIND_EXEC_PREDICATES:
+        if not pred.startswith(before):
+            continue
+        rest = pred.removeprefix(before)
+        middle = rest.removesuffix(after)
+        if rest.endswith(after) and (nested or middle in alternatives):
+            return True
+    return False
+
+
+def shell_option(args, idx, mode):
+    """Return zero width for unknown, ambiguous or competing source flags."""
+    tok = args[idx]
+    if tok in ("-o", "-O", "+o", "+O"):
+        if idx + 1 >= len(args) or not re.match(r"[a-zA-Z_]", args[idx + 1]):
+            return 0, ""
+        return 2, mode
+    if tok.startswith("--"):
+        return (1, mode) if tok[2:] in SHELL_SPEC["lf"] else (0, "")
+    for flag in tok[1:]:
+        if flag not in SHELL_SPEC["sf"]:
+            return 0, ""
+        if flag in "cs":
+            if mode or tok[0] != "-":
+                return 0, ""
+            mode = flag
+    return 1, mode
+
+
+def shell_operand(args, metas):
+    """Consume only known options and literal values before the script."""
+    idx, mode = 0, ""
     while idx < len(args) and idx < SHELL_WORD_LIMIT:
         tok = args[idx]
         if tok in ("--", "-"):
             idx += 1
             break
-        if not saw_c and tok in ("--help", "--version"):
-            return "", False, False
-        if tok.startswith("--"):
-            _, kind, _ = resolve_long_option(SHELL_SPEC, tok[2:].partition("=")[0])
-            idx += 2 if kind == "req" and "=" not in tok else 1
-            continue
-        if len(tok) > 1 and tok[0] in "-+":
-            has_c, has_s, consumes = scan_shell_short_bundle(tok)
-            saw_c = saw_c or (tok[0] == "-" and has_c)
-            saw_s = saw_s or (tok[0] == "-" and has_s)
-            idx += 2 if consumes else 1
-            continue
-        break
-    return classify_post_opt_shell(args, idx, saw_c, saw_s)
+        if len(tok) < 2 or tok[0] not in "-+":
+            break
+        step, mode = shell_option(args, idx, mode)
+        if not step:
+            return 0, "", "shell-option"
+        idx += step
+    return check_shell_operand(args, metas, idx, mode)
 
 
-def classify_post_opt_shell(args, idx, saw_c, saw_s):
-    """Resolve -c command strings or stdin execution from post-option shell args."""
-    if saw_c:
-        return (args[idx], True, False) if idx < len(args) else ("", False, False)
-    reads_in = saw_s or idx >= len(args) or args[idx] in EXPLICIT_STDIN_PATHS
-    return "", False, reads_in
+def check_shell_operand(args, metas, idx, mode):
+    """Exclude expansions that could change the selected source."""
+    if has_env_split_expansion(args) or has_brace_meta(metas):
+        return 0, "", "shell-dynamic"
+    if any(m & META_DYNAMIC for m in metas[: idx + 1]):
+        return 0, "", "shell-dynamic"
+    if mode == "c" and idx == len(args):
+        return 0, "", "shell-option"
+    return idx, mode, ""
 
 
-def scan_shell_short_bundle(tok):
-    """Scan a sh/bash short option bundle for -c, -s and value-taking -o/-O."""
-    has_c, has_s = False, False
-    for pos in range(1, len(tok)):
-        ch = tok[pos]
-        if ch == "c":
-            has_c = True
-        elif ch == "s":
-            has_s = True
-        elif ch in SHELL_SPEC["sr"]:
-            return has_c, has_s, pos + 1 == len(tok)
-    return has_c, has_s, False
+def plain_shell_path(name):
+    """Check the literal POSIX spelling without opening the script."""
+    if not name or name == "-" or name.endswith("/"):
+        return False
+    clean = os.path.normpath(name).replace(os.sep, "/")
+    if clean in (".", ".."):
+        return False
+    if not clean.startswith(("/", "../")):
+        return True
+    rooted = os.path.normpath("/" + clean.lstrip("/")).replace(os.sep, "/")
+    return rooted.lstrip("/").partition("/")[0] not in ("dev", "proc")
+
+
+def shell_script(args, metas, stdin_info):
+    """Separate literal -c, plain script files and local literal input."""
+    idx, mode, reason = shell_operand(args, metas)
+    if reason:
+        return None, reason
+    kind, body = stdin_info
+    if mode == "s" or idx == len(args):
+        if kind == STDIN_SCRIPT:
+            return body, ""
+        reason = "shell-stdin-unknown" if kind == STDIN_NONE else "shell-redirection"
+        return None, reason
+    if mode != "c" and not plain_shell_path(args[idx]):
+        return None, "shell-script-path"
+    if kind != STDIN_NONE:
+        return None, "shell-redirection"
+    return (args[idx] if mode == "c" else None), ""
 
 
 def parse_su_command_option(args):
@@ -3332,13 +3380,14 @@ class ShellWorklist:
     def __init__(self, mode):
         """Initialize worklist for 'conflict' or 'privilege' evaluation."""
         self.mode = mode
+        self.reason = ""
         self.items = []
         self.cd_path = False
         self.changes_dir = False
 
     def enqueue_argv(self, argv, depth):
         """Append a non-empty argv item without stdin metadata or return False on overflow."""
-        return self.enqueue_stmt(argv, (STDIN_UNKNOWN, ""), depth)
+        return self.enqueue_stmt(argv, (STDIN_NONE, ""), depth)
 
     def enqueue_stmt(self, argv, stdin_info, depth, metas=()):
         """Append a non-empty argv item with stdin and word metadata within bounds."""
@@ -3353,7 +3402,7 @@ class ShellWorklist:
         """Append a nested raw command string at depth or return False on overflow."""
         if len(self.items) >= SHELL_WORK_LIMIT:
             return False
-        self.items.append(([], [], raw, (STDIN_UNKNOWN, ""), depth, True))
+        self.items.append(([], [], raw, (STDIN_NONE, ""), depth, True))
         return True
 
     def run(self):
@@ -3440,7 +3489,7 @@ class ShellWorklist:
         """Route prog to nested shell, su, git, env, flock, find, busybox or wrappers."""
         if prog == "eval":
             return self.handle_eval(args, depth)
-        if prog in POSIX_SHELL_PROGRAMS:
+        if prog.endswith("sh") or prog == "ksh93":
             return self.handle_posix_shell(args, metas, stdin_info, depth)
         if prog == "su":
             return self.handle_su(args, metas, depth)
@@ -3456,6 +3505,9 @@ class ShellWorklist:
         """Route flock, find, busybox and generic option-table wrappers."""
         if prog == "flock":
             return self.handle_flock(args, metas, stdin_info, depth)
+        if prog == "coproc":
+            self.reason = "shell-coproc"
+            return True
         if prog == "find":
             return self.handle_find(args, metas, depth)
         if prog == "busybox":
@@ -3479,17 +3531,11 @@ class ShellWorklist:
         return bool(rest) and not self.enqueue_raw(" ".join(rest), depth + 1)
 
     def handle_posix_shell(self, args, metas, stdin_info, depth):
-        """Re-lex sh/bash -c command strings or stdin scripts, refusing dynamic stdin."""
-        if has_env_split_expansion(args) or has_brace_meta(metas):
+        """Accept one script source and queue literal code for the same policy."""
+        script, self.reason = shell_script(args, metas, stdin_info)
+        if self.reason:
             return True
-        cmd_str, has_c, reads_in = parse_shell_invocation(args)
-        if has_c:
-            return not self.enqueue_raw(cmd_str, depth + 1)
-        if not reads_in:
-            return False
-        if stdin_info[0] != STDIN_SCRIPT:
-            return True
-        return not self.enqueue_raw(stdin_info[1], depth + 1)
+        return script is not None and not self.enqueue_raw(script, depth + 1)
 
     def handle_su(self, args, metas, depth):
         """Refuse su -c/--command under privilege mode and re-lex command otherwise."""
@@ -3651,7 +3697,8 @@ class ShellWorklist:
         idx = 0
         while idx < len(args) and idx < SHELL_WORD_LIMIT:
             tok = args[idx]
-            if word_meta_at(metas, idx) & META_BRACE and tok.startswith(("-", "{")):
+            if word_meta_at(metas, idx) & META_BRACE and may_expand_find_predicate(tok):
+                self.reason = "find-brace-predicate"
                 return True
             if tok not in FIND_EXEC_PREDICATES:
                 idx += 1
@@ -3665,7 +3712,7 @@ class ShellWorklist:
             ):
                 end += 1
             if end > start and not self.enqueue_stmt(
-                args[start:end], (STDIN_UNKNOWN, ""), depth + 1, metas[start:end]
+                args[start:end], (STDIN_NONE, ""), depth + 1, metas[start:end]
             ):
                 return True
             idx = end + 1
@@ -3839,7 +3886,7 @@ class ShellWorklist:
             return True
         if sub == "bisect" and len(args) > 1 and args[0] == "run":
             return not self.enqueue_stmt(
-                args[1:], (STDIN_UNKNOWN, ""), depth + 1, metas[1:]
+                args[1:], (STDIN_NONE, ""), depth + 1, metas[1:]
             )
         return False
 
@@ -3916,7 +3963,7 @@ def matches_conflict_side(raw_command):
         return False
     worklist = ShellWorklist("conflict")
     worklist.enqueue_raw(raw_command, 0)
-    return worklist.run()
+    return (worklist.reason or CONFLICT_SIDE_PATTERN) if worklist.run() else ""
 
 
 def matches_privilege_command(raw_command):
@@ -5135,7 +5182,7 @@ func warnPreservedCheckpoint(s *adoptSession, ready, written bool) {
 // TestPriorEvasionHookDigests_Boundary_CurrentRenderingRecorded fails until a changed rendering
 // is recorded here, so the next release still refreshes it (evasion_prior_test.go).
 var priorEvasionHookDigests = map[string]string{
-	"e39a9b55c3e5e5694a431f3a143187da5e9c62cee49657f1d607435ee39672fc": "require local shell input and inspect attached rebase commands",
+	"ac9c53d6cf15aecdd9b71a82a5f170fec730a557f1cfe47ba5c9199542325f13": "accept only literal shell commands, plain script paths or sole literal input",
 	"efd684e3c5df8832aa0776b2c0d65b136bd810cca43ab0abc5d423555578a14e": "refuse whole-side conflict resolution on non-generated paths",
 	"6c6f93592ceb1781566f9862c45fc645c59bf8d232074797c1f27ffd3d67691c": "refuse commit/am argument lists with runtime splitting",
 	"07b82432098bf77cfbaa590d926183831786af235b577a2a8ca9f9d1e68056aa": "splitting Git option values retain uncertainty before the subcommand",

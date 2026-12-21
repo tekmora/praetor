@@ -130,9 +130,8 @@ var suSpec = optionSpec{
 }
 
 var shellSpec = optionSpec{
-	shortReq: "oO", shortFlags: "ilrsDabefhkmnptuvxBCEHPTc",
-	longReq:   []string{"init-file", "rcfile"},
-	longFlags: []string{"debug", "debugger", "dump-po-strings", "dump-strings", "help", "login", "noediting", "noprofile", "norc", "posix", "pretty-print", "restricted", "verbose", "version"},
+	shortFlags: "ilrsDabefhkmnptuvxBCEHPTc",
+	longFlags:  []string{"debug", "login", "noediting", "noprofile", "norc", "posix", "restricted", "verbose"},
 }
 
 var gitGlobalSpec = optionSpec{
