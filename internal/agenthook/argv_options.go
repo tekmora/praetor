@@ -129,9 +129,35 @@ var suSpec = optionSpec{
 	longFlags: []string{"preserve-environment", "login", "fast", "pty", "no-pty", "help", "version"},
 }
 
-var shellSpec = optionSpec{
+// Shell tables contain only options whose arity the guard understands.
+// In particular, fish -C runs code and -D, -p and -f cannot be treated as flags.
+var bashSpec = optionSpec{
+	shortReq:   "oO",
 	shortFlags: "ilrsDabefhkmnptuvxBCEHPTc",
 	longFlags:  []string{"debug", "login", "noediting", "noprofile", "norc", "posix", "restricted", "verbose"},
+}
+
+var bourneSpec = optionSpec{shortReq: "o", shortFlags: "abcefhiklmnprstuvx"}
+var zshSpec = optionSpec{shortReq: "o", shortFlags: "abcefhiklmnprstuvxDF"}
+var fishSpec = optionSpec{
+	shortFlags: "cilnNP",
+	longFlags:  []string{"interactive", "login", "no-config", "no-execute", "private"},
+}
+
+// shellOptions selects an exact basename after removing a numeric version suffix.
+func shellOptions(prog string) *optionSpec {
+	switch shellVersion.ReplaceAllString(prog, "") {
+	case "bash", "rbash":
+		return &bashSpec
+	case "sh", "dash", "ksh", "ksh93", "mksh", "oksh", "lksh", "posh", "yash", "ash", "hush":
+		return &bourneSpec
+	case "zsh", "rzsh":
+		return &zshSpec
+	case "fish":
+		return &fishSpec
+	default:
+		return nil
+	}
 }
 
 var gitGlobalSpec = optionSpec{

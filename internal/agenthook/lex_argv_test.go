@@ -960,11 +960,10 @@ func TestShellLauncherBoundaries(t *testing.T) {
 	})
 }
 
-// TestShellRedirectShapes refuses any redirect other than a sole literal script on fd 0.
+// TestShellRedirectShapes requires a sole literal redirect when stdin supplies the script.
 func TestShellRedirectShapes(t *testing.T) {
 	const body = "\necho ok\nEND"
 	runLexScenariosWithReason(t, []lexScenario{
-		{"quoted_push_name", "'git push' 0>&3", false},
 		{"dup_out", "sh <<END 0>&3" + body, false},
 		{"move_out", "bash <<END 0>&3-" + body, false},
 		{"dup_in", "sh <<END 0<&3" + body, false},
@@ -977,8 +976,6 @@ func TestShellRedirectShapes(t *testing.T) {
 		{"dev_input", "sh <//dev/./fd/3", false},
 		{"proc_input", "sh < /proc/123/fd/8", false},
 		{"process_input", "sh < <(echo ok)", false},
-		{"command_extra", "bash -c true 0>&3", false},
-		{"file_extra", "sh script 2>&1", false},
 		{"wrapped_extra", "env busybox ash <<END 0>&3" + body, false},
 		{"dynamic_document", "bash <<END\n$CODE\nEND", false},
 		{"dynamic_string", "bash <<< \"$CODE\"", false},
@@ -1030,7 +1027,7 @@ func TestShellInterpreterCoverage(t *testing.T) {
 	var bare []lexScenario
 	for _, name := range []string{
 		"sh", "bash", "dash", "zsh", "ksh", "ksh93", "mksh", "oksh", "lksh", "posh",
-		"yash", "rbash", "rzsh", "/opt/customsh", "setup.sh", "'git push'", "busybox sh", "busybox ash", "busybox hush",
+		"yash", "rbash", "rzsh", "fish", "ash", "hush", "zsh-5.9", "fish-4", "busybox sh", "busybox ash", "busybox hush",
 	} {
 		bare = append(bare, lexScenario{name, name, false})
 	}
@@ -1044,13 +1041,129 @@ func TestShellInterpreterCoverage(t *testing.T) {
 		{"coproc_command", "bash -c 'coproc true'", false},
 	}, "shell-coproc")
 	runLexScenarioSuite(t, []lexScenario{
-		{"custom_command", "/opt/customsh -c 'sudo id'", false},
+		{"custom_command", "/opt/customsh -c 'sudo id'", true},
 		{"busybox_document", "busybox hush <<END\ngit merge -s ours main\nEND", false},
 		{"ksh93_string", "ksh93 <<< 'sudo id'", false},
 		{"find_brace_exec", "find . {-exec,-ok} sudo id +", false},
 		{"find_brace_execdir", "find . -exec{dir,dir} sudo id +", false},
 		{"find_brace_okdir", "find . -o{k..k}dir sudo id +", false},
 	})
+}
+
+// TestShellFamilyOptions checks that value and startup flags cannot hide a second command.
+func TestShellFamilyOptions(t *testing.T) {
+	runLexScenariosWithReason(t, []lexScenario{
+		{"fish_debug", "fish -D 1 -c 'sudo id'", false},
+		{"fish_profile", "fish -p x -c 'sudo id'", false},
+		{"fish_features", "fish -f x -c 'git merge -s ours main'", false},
+		{"fish_init", "fish -C 'sudo id' -c true", false},
+		{"fish_long_init", "fish --init-command='sudo id' script", false},
+		{"fish_bundle", "fish -iC 'sudo id' script", false},
+		{"fish_second_command", "fish -c true -c 'sudo id'", false},
+		{"fish_late_init", "fish -c true -C 'sudo id'", false},
+		{"fish_debug_output", "fish -o file -c true", false},
+		{"fish_bash_flag", "fish --noprofile -c true", false},
+		{"versioned", "/usr/bin/fish-3.6.1 -p x -c 'sudo id'", false},
+		{"bash_fish_flag", "bash -N -c true", false},
+		{"dash_bash_flag", "dash -O extglob script", false},
+		{"unknown", "zsh-5.9 --mystery script", false},
+	}, "shell-option")
+	runLexScenarioSuite(t, []lexScenario{
+		{"fish_no_config", "fish -N -c 'echo ok'", true},
+		{"fish_conflict", "fish --no-config -c 'git merge -s ours main'", false},
+		{"fish_privilege", "fish -c 'sudo id'", false},
+		{"versioned_bash", "bash-5.2 -c 'sudo id'", false},
+		{"versioned_zsh", "zsh-5.9 -c 'echo ok'", true},
+		{"bash_flags", "bash -fp -c true", true},
+	})
+}
+
+// TestShellStartupAssignments keeps startup state local to the command and its wrappers.
+func TestShellStartupAssignments(t *testing.T) {
+	var denied []lexScenario
+	for _, name := range []string{"BASH_ENV", "ENV", "PS4", "SHELLOPTS", "PROMPT_COMMAND"} {
+		denied = append(denied,
+			lexScenario{name, name + "=x bash -c true", false},
+			lexScenario{"env_" + name, "env -i " + name + "=x nice sh script", false},
+		)
+	}
+	denied = append(denied,
+		lexScenario{"prefix_wrapper", "BASH_ENV=x env busybox sh script", false},
+		lexScenario{"split", "env -S 'PS4=x bash script'", false},
+	)
+	runLexScenariosWithReason(t, denied, "shell-startup")
+	runLexScenarioSuite(t, []lexScenario{
+		{"other_program", "env ENV=x printenv ENV; sh script", true},
+		{"data", "echo PS4=x; bash script", true},
+		{"unset", "env -u BASH_ENV bash script", true},
+	})
+}
+
+// TestShellRelativeScripts resolves descriptor paths at the invocation directory.
+func TestShellRelativeScripts(t *testing.T) {
+	runLexScenariosWithReason(t, []lexScenario{
+		{"root", "exec 3<<<'sudo id'; cd /; sh dev/fd/3", false},
+		{"wrapped", "cd / && env nice bash ./proc/self/fd/3; cd sub", false},
+		{"device", "cd /dev && sh fd/3", false},
+		{"nested", "cd / && bash -c 'sh dev/fd/3'", false},
+		{"env", "env -C / sh dev/fd/3", false},
+		{"env_long", "env --chdir=/ sh proc/self/fd/3", false},
+		{"builtin_cd", "builtin cd /; sh dev/fd/3", false},
+		{"command_cd", "command cd / && sh proc/self/fd/3", false},
+		{"stack", "pushd / && sh dev/fd/3", false},
+		{"dynamic", "cd \"$dir\"; bash script", false},
+		{"unresolved", "cd missing-dir && sh script", false},
+	}, "shell-script-path")
+	runLexScenarioSuite(t, []lexScenario{
+		{"ordinary", "cd sub && sh ./run.sh", true},
+		{"root_file", "cd /; sh opt/tools/build.sh", true},
+		{"relative_data", "cd sub && bash dev/tools.sh", true},
+	})
+}
+
+// TestShellAllowedInvocations covers the reported false refusals by command shape.
+func TestShellAllowedInvocations(t *testing.T) {
+	var allowed []lexScenario
+	for _, name := range []string{
+		"ssh", "mongosh", "chsh", "./x.sh", "./run.sh", "/opt/customsh", "'git push'", "bash-foo",
+	} {
+		for _, prefix := range []string{"", "nice ", "env FOO=1 "} {
+			allowed = append(allowed, lexScenario{prefix + name, prefix + name, true})
+		}
+	}
+	for _, cmd := range []string{
+		"bash --version", "bash --help", "fish --version", "ssh -p 22 host", "mongosh --eval 'db.stats()'",
+		"bash -c 'make' 2>&1", "bash script.sh > out.log", "bash script.sh < input.txt",
+		"bash -c true 0>&3", "sh script 2>&1", "bash -c 'echo ok' <input >output 2>&1",
+		`bash -c "echo $HOME"`, `bash -c "make -j$(nproc)"`, "sh script <<END\ndata\nEND",
+	} {
+		allowed = append(allowed, lexScenario{cmd, cmd, true})
+	}
+	runLexScenarioSuite(t, allowed)
+}
+
+// TestShellSourceParity checks redirects, expansions and physical line continuations.
+func TestShellSourceParity(t *testing.T) {
+	runLexScenariosWithReason(t, []lexScenario{
+		{"command_redirect", "bash -c 'sudo id' 2>&1", false},
+		{"redirect_subst", "bash script >$(sudo id)", false},
+		{"continued_privilege", "su\\\ndo id", false},
+		{"continued_nested", "sh -c 'su\\\ndo id'", false},
+		{"quoted_word", "sh <<'EOF'\nsu\\\ndo id\nEOF", false},
+	}, privilegeCommandSource)
+	runLexScenariosWithReason(t, []lexScenario{
+		{"dynamic_head", `bash -c "$code arg"`, false},
+		{"dynamic_suffix", `bash -c "su${suffix} id"`, false},
+		{"dynamic_subst", `bash -c "echo $(sudo id)"`, false},
+	}, "shell-dynamic")
+	runLexScenarioSuite(t, []lexScenario{
+		{"quoted_continuation", "sh <<'EOF'\n\\\necho ok\nEOF", true},
+		{"quoted_lone", "sh <<'EOF'\n\\\nEOF", true},
+	})
+	runLexScenariosWithReason(t, []lexScenario{
+		{"expandable_continuation", "sh <<EOF\n\\\necho ok\nEOF", false},
+		{"expandable_word", "sh <<EOF\nsu\\\ndo id\nEOF", false},
+	}, "shell-redirection")
 }
 
 // TestShellShapeTwins preserves ordinary scripts and non-executable data.

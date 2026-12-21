@@ -28,6 +28,7 @@ const (
 const (
 	wordMetaBrace uint8 = 1 << iota
 	wordMetaDynamic
+	wordMetaQuoted
 )
 
 type stdinKind uint8
@@ -197,7 +198,7 @@ func (e *shellExtractor) visitStmt(item lexStmtItem) {
 	}
 }
 
-// scanShellRedirects inspects every substitution but accepts only one local fd-0 literal.
+// scanShellRedirects inspects every substitution. Only stdin scripts need a sole fd-0 literal.
 func (e *shellExtractor) scanShellRedirects(redirs []*syntax.Redirect) shellStdin {
 	if len(redirs) > maxLexWords {
 		e.incomplete = true
@@ -236,6 +237,10 @@ func (e *shellExtractor) classifyStdinRedir(r *syntax.Redirect) shellStdin {
 // classifyHeredocStdin extracts literal heredoc script text or returns stdinUnknown on outer expansions.
 func (e *shellExtractor) classifyHeredocStdin(r *syntax.Redirect) shellStdin {
 	quotedDelim := strings.ContainsAny(e.sliceRawSource(r.Word), "'\"\\")
+	// The parser removes escaped newlines before constructing unquoted body literals.
+	if !quotedDelim && e.continuedHeredoc(r) {
+		return shellStdin{kind: stdinUnknown}
+	}
 	body, ok := literalHdocBody(r.Hdoc, quotedDelim)
 	if !ok {
 		return shellStdin{kind: stdinUnknown}
@@ -244,6 +249,16 @@ func (e *shellExtractor) classifyHeredocStdin(r *syntax.Redirect) shellStdin {
 		body = stripLeadingTabsPerLine(body)
 	}
 	return shellStdin{kind: stdinScript, script: body}
+}
+
+// continuedHeredoc checks physical body lines, including a leading bare backslash.
+func (e *shellExtractor) continuedHeredoc(r *syntax.Redirect) bool {
+	start, end := int(r.Word.End().Offset()), int(r.ClosePos.Offset())
+	if !r.ClosePos.IsValid() || end < start || end > len(e.src) {
+		return true
+	}
+	_, body, _ := strings.Cut(e.src[start:end], "\n")
+	return strings.Contains(body, "\\\n") || strings.Contains(body, "\\\r\n")
 }
 
 // literalHdocBody extracts raw literal heredoc lines when no outer-shell expansion occurs.
@@ -518,6 +533,11 @@ func classifyWordMeta(w *syntax.Word) uint8 {
 	}
 	if !wordIsStaticLiteral(w) {
 		m |= wordMetaDynamic
+		if len(w.Parts) == 1 {
+			if _, quoted := w.Parts[0].(*syntax.DblQuoted); quoted {
+				m |= wordMetaQuoted
+			}
+		}
 	}
 	return m
 }
@@ -637,7 +657,7 @@ func (e *shellExtractor) appendWordPart(out *strings.Builder, stack []lexWordPar
 		}
 	case *syntax.CmdSubst:
 		e.enqueueSubst(part.Stmts)
-		out.WriteString("$()")
+		out.WriteString(e.substitutionMarker(part, cur.inDbl))
 	case *syntax.ProcSubst:
 		e.enqueueSubst(part.Stmts)
 		out.WriteString("$()")
@@ -645,6 +665,14 @@ func (e *shellExtractor) appendWordPart(out *strings.Builder, stack []lexWordPar
 		out.WriteString(e.renderExprPart(cur.part))
 	}
 	return stack
+}
+
+// substitutionMarker retains the one supported numeric expansion for -c argument checks.
+func (e *shellExtractor) substitutionMarker(part *syntax.CmdSubst, quoted bool) string {
+	if quoted && e.sliceRawSource(part) == "$(nproc)" {
+		return "$(nproc)"
+	}
+	return "$()"
 }
 
 // scanExprSubstitutions traverses expression nodes iteratively to enqueue command/process substitutions.

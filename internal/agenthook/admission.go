@@ -266,7 +266,7 @@ func (c *admissionCheck) judge(command string) Verdict {
 
 // judgeInDir evaluates simple commands with workDir as the base repository directory.
 func (c *admissionCheck) judgeInDir(ctx context.Context, workDir, command string) Verdict {
-	if name := matchedPrivilegeProgram(command); name != "" {
+	if name := matchedPrivilegeProgram(command, workDir); name != "" {
 		return Verdict{Outcome: Deny, Reason: refusal("HISS", evasionMessage+"; privilege escalation prohibited: "+name)}
 	}
 	lines, ok := hiss.ShellCode(command, admissionMaxLines)

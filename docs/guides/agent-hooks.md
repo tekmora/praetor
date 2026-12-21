@@ -903,31 +903,41 @@ The guard checks each decoded `$'...'` ANSI-C segment up to its first NUL byte
 (`\0`, `\x00`, `\u0000`, `\U00000000`, `\c@`), so `-s $'ours\0ignored'` still
 selects the forbidden `ours` strategy. A literal NUL in the command is refused.
 
-The guard treats any program whose basename ends in `sh`, plus `ksh93`, as a
-shell. This includes restricted shells and the `sh`, `ash` and `hush` applets
-of BusyBox. Choose one script source per simple command.
+The guard recognizes the shell names `bash`, `sh`, `dash`, `zsh`, `ksh`, `ksh93`,
+`mksh`, `oksh`, `lksh`, `posh`, `yash`, `rbash`, `rzsh`, `fish`, `ash` and `hush`.
+It checks the basename, accepts a numeric version suffix such as `zsh-5.9`
+and unwraps BusyBox applets such as `busybox sh`. Commands such as `ssh`,
+`mongosh`, `chsh` and `./run.sh` remain ordinary executables.
 
 | Source | Accepted example | What the guard checks |
 | --- | --- | --- |
 | Literal command | `bash -c 'git status'` | The guard parses the command text as a script. |
-| Script file | `bash -o pipefail ./build.sh` | The path must be literal and outside `/dev` and `/proc` after path normalization. The guard does not read the file. |
+| Script file | `bash -o pipefail ./build.sh` | The guard resolves a literal path against the invocation directory, including preceding `cd` and local `env -C` changes. It refuses an unresolved directory or a path under `/dev` or `/proc`. |
 | Standard input | `bash -s <<< 'git status'` | Attach one literal here-document (`<<` or `<<-`) or here-string (`<<<`) to descriptor 0. The guard parses its text as a script. |
 
-A second redirect, a descriptor duplication or a redirect on the command or
-file forms triggers `shell-redirection`. A pipe, an earlier `exec` or a redirect
-on an enclosing group, loop or function cannot supply a literal script
-(`shell-stdin-unknown`). Process substitutions and expanded script operands
-trigger `shell-dynamic`. Device and process paths trigger `shell-script-path`.
-Use a separate option and value for `-o` or `-O`. A bundle containing either
-letter, an unknown option or a missing command triggers `shell-option`.
-The guard refuses `coproc` commands wherever they occur (`shell-coproc`).
+Only scripts read from standard input require a single redirect. A second
+redirect or descriptor duplication there triggers `shell-redirection`. A pipe,
+an earlier `exec` or an enclosing group cannot supply a literal script
+(`shell-stdin-unknown`). Commands and script files keep their data redirects,
+including `bash -c 'make' 2>&1` and `bash build.sh <input >log`. The guard
+still checks executable substitutions in redirect targets.
+
+An expanded script path or command word triggers `shell-dynamic`. A simple
+double-quoted command can use `$HOME`, `${HOME}` or `$(nproc)` in its arguments,
+as in `bash -c "make -j$(nproc)"`. Device, process and unresolved relative
+script paths trigger `shell-script-path`. The guard checks only supported
+options for each shell family. Give `-o` and Bash's `-O` separate values.
+Unknown options, a missing command and fish options such as `-C`, `-D`, `-p`
+and `-f` trigger `shell-option`. Assigning `BASH_ENV`, `ENV`, `PS4`, `SHELLOPTS`
+or `PROMPT_COMMAND` on a shell invocation, directly or through `env`, triggers
+`shell-startup`. The guard refuses `coproc` commands (`shell-coproc`).
 
 These restrictions leave data here-documents available to `cat`, `python3 -`,
 `git commit -F -` and `gh pr create --body-file -`. The guard distinguishes
 brace-expanded paths and patterns in `find` from expansions that can form
 `-exec`, `-execdir`, `-ok` or `-okdir`. See `TestShellStdinOwnership`,
-`TestShellRedirectShapes`, `TestShellScriptShapes`, `TestShellInterpreterCoverage`
-and `TestShellShapeTwins` in `internal/agenthook/lex_argv_test.go`.
+`TestShellRedirectShapes`, `TestShellRelativeScripts`, `TestShellFamilyOptions`
+and `TestShellStartupAssignments` in `internal/agenthook/lex_argv_test.go`.
 
 The guard refuses the command if a parse error or an exhausted statement, word,
 word-part, option, nesting or worklist bound prevents a complete scan, including
@@ -956,12 +966,19 @@ Each `git -C` must resolve even if a later `..` would cancel it. Within one
 directory is attached or separate (`TestConflictSidePhysicalChdirHops`,
 `TestConflictEnvFinalChdir`, `TestConflictEnvGovernedTarget`).
 
-The residual risks include aliases and configuration defined elsewhere,
-runtime code built by `eval`, variable indirection, and commands supplied by
-remote shells or launcher shells. The merge check examines the result. At pre-push,
-[`praetorctl merge-check`](git-hooks.md#commit-checks-ci-re-runs) inspects merge
-commits for dropped work. This check cannot prevent the original command from
-overwriting a working-tree file.
+The guard does not read script files. A write followed by execution, such as
+`echo x > a.sh; bash a.sh`, can therefore run unchecked file contents.
+Other residual risks include aliases and configuration defined elsewhere,
+runtime code built by `eval`, variable indirection and remote commands.
+
+The adopted pre-push hook runs
+[`praetorctl merge-check`](git-hooks.md#commit-checks-ci-re-runs) on updates
+where both object IDs are nonzero. On the first push of a new branch, Git
+supplies an all-zero remote ID and the hook skips that range. Check it
+separately before pushing, for example with
+`praetorctl merge-check --range=origin/main..HEAD` when `origin/main` is the
+base. This check finds dropped work in merge commits. It cannot prevent the
+original command from overwriting a working-tree file.
 
 The rules see only the commands that reach the pre-tool hook. A `core.hooksPath` set by any
 other route fails `praetorctl audit`

@@ -477,21 +477,20 @@ func evasionRedirectCases() []struct {
 	}
 }
 
-// evasionSegmentMutants builds independent regressions of the retained parsing defences.
-func evasionSegmentMutants() []struct {
+type evasionMutant struct {
 	name, before, after, command string
 	want                         int
-} {
-	return []struct {
-		name, before, after, command string
-		want                         int
-	}{
+}
+
+// evasionSegmentMutants builds independent regressions of the retained parsing defences.
+func evasionSegmentMutants() []evasionMutant {
+	return []evasionMutant{
 		{
 			"old span", "for segment in segments:", "for segment in [(text, bool(re.search(READ_ONLY_VETO, text)))]:",
 			`git commit -m 'fix' && git log -1 "$ref" | tail -n 1`, 2,
 		},
 		{
-			"exempt unsplit", "segments, READ_ONLY_EXEMPT_1)", "segments, None)",
+			"exempt unsplit", "segments, READ_ONLY_EXEMPT_1,", "segments, None,",
 			`git commit -m 'message $name' && tail -n 1`, 2,
 		},
 		{
@@ -534,8 +533,24 @@ func evasionSegmentMutants() []struct {
 
 // TestEmittedEvasionSegmentMutants proves both whole-command matching paths regress.
 func TestEmittedEvasionSegmentMutants(t *testing.T) {
+	runEvasionMutants(t, evasionSegmentMutants())
+}
+
+// TestEmittedShellMutants proves each shell regression independently changes the verdict.
+func TestEmittedShellMutants(t *testing.T) {
+	runEvasionMutants(t, []evasionMutant{
+		{"drop_fish_table", `"fish": FISH_SPEC`, `"fish": BASH_SPEC`, "fish -p x -c 'sudo id'", 0},
+		{"widen_suffix", "if shell:", "if prog.endswith(\"sh\"):\n            shell = BASH_SPEC", "./x.sh", 2},
+		{"redirect_on_command", `if mode == "s" or idx == len(args):`,
+			`if mode == "s" or idx == len(args) or kind != STDIN_NONE:`, "bash -c 'make' 2>&1", 2},
+	})
+}
+
+// runEvasionMutants compares each altered rendering to the unmodified interceptor.
+func runEvasionMutants(t *testing.T, cases []evasionMutant) {
+	t.Helper()
 	python, fixed := emittedInterceptor(t)
-	for _, tc := range evasionSegmentMutants() {
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rendered := buildBlockEvasionPY()
 			mutant := strings.Replace(rendered, tc.before, tc.after, 1)
@@ -652,7 +667,7 @@ func TestEmittedEvasionGuardSegments(t *testing.T) {
 		}
 	}
 	if !strings.Contains(guard, conflict) || !strings.Contains(guard, evasionCommandSegments) ||
-		!strings.Contains(guard, "search_command(pattern, text, segments, READ_ONLY_EXEMPT_PATTERNS[0])") {
+		!strings.Contains(guard, "pattern, text, segments, READ_ONLY_EXEMPT_PATTERNS[0], cwd=cwd") {
 		t.Fatal("engine guard segmentation differs; regenerate with PRAETOR_UPDATE_EMITTED_FIXTURES=1")
 	}
 }

@@ -6,6 +6,7 @@ package agenthook
 
 import (
 	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -47,6 +48,10 @@ var (
 		"\"", "",
 		"\\", "/",
 	)
+	shellDataExpansion  = regexp.MustCompile(`\$HOME\b|\$\{HOME\}|\$\(nproc\)`)
+	shellSimpleCommand  = regexp.MustCompile(`^[a-zA-Z0-9_./-]+[ \t]+[a-zA-Z0-9_./:=,+@% \t-]+$`)
+	shellVersion        = regexp.MustCompile(`-[0-9]+(?:\.[0-9]+)*$`)
+	shellStartup        = []string{"BASH_ENV", "ENV", "PS4", "SHELLOPTS", "PROMPT_COMMAND"}
 	findPredicateStart  = regexp.MustCompile(`(?:^|[{},])-`)
 	nestWordPattern     = regexp.MustCompile(`(?:sh|ksh93|\b(?:eval|coproc|flock|busybox))\b`)
 	conflictWordPattern = regexp.MustCompile(`\b(?:checkout|restore|merge|pull|rebase|cherry|revert|submodule|bisect|config)\b`)
@@ -55,7 +60,14 @@ var (
 	envWordPattern      = regexp.MustCompile(`\benv\b`)
 )
 
+// shellScope travels with queued wrappers and scripts, never with sibling commands.
+type shellScope struct {
+	dir     string
+	startup bool
+}
+
 type shellWorkItem struct {
+	scope shellScope
 	argv  []string
 	meta  []uint8
 	raw   string
@@ -65,6 +77,7 @@ type shellWorkItem struct {
 }
 
 type shellWorklist struct {
+	scope      shellScope
 	mode       shellRuleMode
 	items      []shellWorkItem
 	matched    string
@@ -73,13 +86,13 @@ type shellWorklist struct {
 }
 
 // conflictRefusal names the rejected shell shape or the whole-side Git rule.
-func conflictRefusal(rawCommand string) string {
+func conflictRefusal(rawCommand, workDir string) string {
 	if !mayMatchConflictSide(rawCommand) {
 		return ""
 	}
 	wl := shellWorklist{
 		mode:  ruleConflict,
-		items: []shellWorkItem{{raw: rawCommand, isRaw: true, depth: 0}},
+		items: []shellWorkItem{{raw: rawCommand, isRaw: true, scope: shellScope{dir: resolveInitialConflictDir(workDir)}}},
 	}
 	if !wl.run() {
 		return ""
@@ -91,18 +104,18 @@ func conflictRefusal(rawCommand string) string {
 }
 
 // matchesPrivilegeCommand reports whether rawCommand invokes a privilege escalation command.
-func matchesPrivilegeCommand(rawCommand string) bool {
-	return matchedPrivilegeProgram(rawCommand) != ""
+func matchesPrivilegeCommand(rawCommand, workDir string) bool {
+	return matchedPrivilegeProgram(rawCommand, workDir) != ""
 }
 
 // matchedPrivilegeProgram returns the privilege escalator name matched in rawCommand, or "".
-func matchedPrivilegeProgram(rawCommand string) string {
+func matchedPrivilegeProgram(rawCommand, workDir string) string {
 	if !mayMatchPrivilegeCommand(rawCommand) {
 		return ""
 	}
 	wl := shellWorklist{
 		mode:  rulePrivilege,
-		items: []shellWorkItem{{raw: rawCommand, isRaw: true, depth: 0}},
+		items: []shellWorkItem{{raw: rawCommand, isRaw: true, scope: shellScope{dir: resolveInitialConflictDir(workDir)}}},
 	}
 	if wl.run() {
 		return wl.matched
@@ -222,6 +235,7 @@ func (w *shellWorklist) run() bool {
 	head := 0
 	for ; head < len(w.items) && head < maxShellWorkItems; head++ {
 		item := w.items[head]
+		w.scope = item.scope
 		if item.depth > MaxShellNestDepth {
 			w.matched = "nested-shell-depth"
 			return true
@@ -255,11 +269,31 @@ func (w *shellWorklist) expandRawItem(item shellWorkItem) bool {
 		return false
 	}
 	for i := 0; i < len(stmts); i++ {
-		if !w.enqueueStmtMeta(stmts[i].argv, stmts[i].meta, stmts[i].stdin, item.depth) {
+		stmt := stmts[i]
+		if !w.enqueueStmtMeta(stmt.argv, stmt.meta, stmt.stdin, item.depth) {
 			return false
 		}
+		w.scope.dir = nextShellDirectory(stmt.argv, w.scope.dir)
 	}
 	return true
+}
+
+// nextShellDirectory snapshots cd before wrappers are queued out of source order.
+// Directory stack operations cannot be resolved from one command's payload.
+func nextShellDirectory(words []string, dir string) string {
+	idx := skipShellCommandPrelude(words)
+	for idx < len(words) && (words[idx] == "command" || words[idx] == "builtin") {
+		idx = skipDashFlags(words, idx+1, true)
+	}
+	if idx < len(words) {
+		switch words[idx] {
+		case "cd":
+			return resolveConflictCD(words[idx+1:], dir)
+		case "pushd", "popd":
+			return ""
+		}
+	}
+	return dir
 }
 
 // enqueueArgv appends a non-empty argv item without stdin metadata or returns false on bound overflow.
@@ -275,7 +309,7 @@ func (w *shellWorklist) enqueueStmtMeta(argv []string, meta []uint8, in shellStd
 	if len(argv) > maxLexWords || len(w.items) >= maxShellWorkItems {
 		return false
 	}
-	w.items = append(w.items, shellWorkItem{argv: argv, meta: meta, stdin: in, depth: depth})
+	w.items = append(w.items, shellWorkItem{scope: w.scope, argv: argv, meta: meta, stdin: in, depth: depth})
 	return true
 }
 
@@ -310,7 +344,7 @@ func (w *shellWorklist) enqueueRaw(raw string, depth int) bool {
 	if len(w.items) >= maxShellWorkItems {
 		return false
 	}
-	w.items = append(w.items, shellWorkItem{raw: raw, depth: depth, isRaw: true})
+	w.items = append(w.items, shellWorkItem{scope: w.scope, raw: raw, depth: depth, isRaw: true})
 	return true
 }
 
@@ -344,11 +378,12 @@ func (w *shellWorklist) inspectArgv(words []string, meta []uint8, in shellStdin,
 
 // dispatchProgram routes prog to nested shell, su, git, env, flock, find, busybox or wrapper handlers.
 func (w *shellWorklist) dispatchProgram(prog string, args []string, meta []uint8, in shellStdin, depth int) bool {
+	if spec := shellOptions(prog); spec != nil {
+		return w.handlePosixShell(spec, args, meta, in, depth)
+	}
 	switch {
 	case prog == "eval":
 		return w.handleEval(args, depth)
-	case strings.HasSuffix(prog, "sh") || prog == "ksh93":
-		return w.handlePosixShell(args, meta, in, depth)
 	case prog == "su":
 		return w.handleSu(args, meta, depth)
 	case isConflictGitProgram(prog):
@@ -380,15 +415,16 @@ func (w *shellWorklist) dispatchAuxLauncher(prog string, args []string, meta []u
 	return w.handleGenericWrapper(prog, spec, args, meta, in, depth)
 }
 
-// inspectAssignmentTokens checks inline or declaration GIT_CONFIG_* assignments for conflict or shell aliases.
+// inspectAssignmentTokens tracks shell startup state and checks Git config overrides.
 func (w *shellWorklist) inspectAssignmentTokens(tokens []string, meta []uint8, depth int) bool {
 	sawCount, sawKey := false, false
-	for i := 0; i < len(tokens) && i < maxLexWords; i++ {
+	for i := range min(len(tokens), maxLexWords) {
 		name, ok := shellAssignmentName(tokens[i])
 		if !ok {
 			continue
 		}
 		w.cdPath = w.cdPath || name == "CDPATH"
+		w.scope.startup = w.scope.startup || slices.Contains(shellStartup, name)
 		_, val, _ := strings.Cut(tokens[i], "=")
 		dyn := wordMetaAt(meta, i)&wordMetaDynamic != 0 || strings.Contains(tokens[i], envSplitDollarMarker)
 		if w.inspectSingleGitConfigAssign(name, val, dyn, &sawCount, &sawKey, depth) {
@@ -498,8 +534,12 @@ func (w *shellWorklist) handleEval(args []string, depth int) bool {
 }
 
 // handlePosixShell accepts one script source and queues literal code for the same policy.
-func (w *shellWorklist) handlePosixShell(args []string, meta []uint8, in shellStdin, depth int) bool {
-	script, scan, reason := shellScript(args, meta, in)
+func (w *shellWorklist) handlePosixShell(spec *optionSpec, args []string, meta []uint8, in shellStdin, depth int) bool {
+	if w.scope.startup {
+		w.matched = "shell-startup"
+		return true
+	}
+	script, scan, reason := shellScript(spec, args, meta, in, w.scope.dir)
 	if reason != "" {
 		w.matched = reason
 		return true
@@ -512,32 +552,37 @@ func (w *shellWorklist) handlePosixShell(args []string, meta []uint8, in shellSt
 }
 
 // shellScript separates literal -c, plain script files and local literal input.
-func shellScript(args []string, meta []uint8, in shellStdin) (string, bool, string) {
-	idx, mode, reason := shellOperand(args, meta)
+func shellScript(spec *optionSpec, args []string, meta []uint8, in shellStdin, dir string) (string, bool, string) {
+	if len(args) == 1 && (args[0] == "--version" || args[0] == "--help") {
+		return "", false, ""
+	}
+	idx, mode, reason := shellOperand(spec, args, meta)
 	if reason != "" {
 		return "", false, reason
 	}
 	if mode == 's' || idx == len(args) {
-		switch in.kind {
-		case stdinScript:
-			return in.script, true, ""
-		case stdinNone:
-			return "", false, "shell-stdin-unknown"
-		default:
-			return "", false, "shell-redirection"
-		}
+		return stdinShellScript(in)
 	}
-	if mode != 'c' && !plainShellPath(args[idx]) {
+	if mode != 'c' && !plainShellPath(args[idx], dir) {
 		return "", false, "shell-script-path"
-	}
-	if in.kind != stdinNone {
-		return "", false, "shell-redirection"
 	}
 	return args[idx], mode == 'c', ""
 }
 
+// stdinShellScript enforces redirect ownership only when stdin supplies the script.
+func stdinShellScript(in shellStdin) (string, bool, string) {
+	switch in.kind {
+	case stdinScript:
+		return in.script, true, ""
+	case stdinNone:
+		return "", false, "shell-stdin-unknown"
+	default:
+		return "", false, "shell-redirection"
+	}
+}
+
 // plainShellPath checks the literal POSIX spelling without opening the script.
-func plainShellPath(name string) bool {
+func plainShellPath(name, dir string) bool {
 	if name == "" || name == "-" || strings.HasSuffix(name, "/") {
 		return false
 	}
@@ -545,20 +590,30 @@ func plainShellPath(name string) bool {
 	if clean == "." || clean == ".." {
 		return false
 	}
-	if !path.IsAbs(clean) && !strings.HasPrefix(clean, "../") {
-		return true
+	if !path.IsAbs(clean) {
+		if dir == "" || (strings.HasPrefix(clean, "../") && !ordinaryShellRoot(path.Clean("/"+clean))) {
+			return false
+		}
+		clean = path.Join(filepath.ToSlash(dir), clean)
 	}
-	// A parent-relative path can reach the filesystem root from an unknown cwd.
-	root, _, _ := strings.Cut(strings.TrimPrefix(path.Clean("/"+clean), "/"), "/")
+	return ordinaryShellRoot(clean)
+}
+
+// ordinaryShellRoot excludes device and process trees, including descriptor aliases.
+func ordinaryShellRoot(clean string) bool {
+	root, _, _ := strings.Cut(strings.TrimPrefix(clean, "/"), "/")
 	return root != "dev" && root != "proc"
 }
 
 // shellOperand consumes only known options and literal values before the script.
-func shellOperand(args []string, meta []uint8) (int, byte, string) {
+func shellOperand(spec *optionSpec, args []string, meta []uint8) (int, byte, string) {
 	var mode byte
 	idx := 0
 	for idx < len(args) && idx < maxLexWords {
 		tok := args[idx]
+		if spec == &fishSpec && mode == 'c' {
+			break
+		}
 		if tok == "--" || tok == "-" {
 			idx++
 			break
@@ -566,55 +621,70 @@ func shellOperand(args []string, meta []uint8) (int, byte, string) {
 		if len(tok) < 2 || !strings.ContainsRune("-+", rune(tok[0])) {
 			break
 		}
-		step, next := shellOption(args, idx, mode)
+		step, next := shellOption(spec, args, idx, mode)
 		if step == 0 {
 			return 0, 0, "shell-option"
 		}
 		idx, mode = idx+step, next
 	}
-	return checkShellOperand(args, meta, idx, mode)
+	return checkShellOperand(spec, args, meta, idx, mode)
 }
 
 // checkShellOperand excludes expansions that could change the selected source.
-func checkShellOperand(args []string, meta []uint8, idx int, mode byte) (int, byte, string) {
-	if hasEnvSplitExpansion(args) || hasBraceMeta(meta) {
+func checkShellOperand(spec *optionSpec, args []string, meta []uint8, idx int, mode byte) (int, byte, string) {
+	if hasEnvSplitExpansion(args) || hasBraceMeta(meta) || dynamicShellSource(args, meta, idx, mode) {
 		return 0, 0, "shell-dynamic"
 	}
-	for i := 0; i <= idx && i < len(meta); i++ {
-		if meta[i]&wordMetaDynamic != 0 {
-			return 0, 0, "shell-dynamic"
-		}
-	}
-	if mode == 'c' && idx == len(args) {
+	// Fish can execute additional -c and -C arguments after the first command.
+	if mode == 'c' && (idx == len(args) || spec == &fishSpec && idx+1 != len(args)) {
 		return 0, 0, "shell-option"
 	}
 	return idx, mode, ""
 }
 
+// dynamicShellSource permits known data expansions only after a literal command word.
+func dynamicShellSource(args []string, meta []uint8, idx int, mode byte) bool {
+	for _, m := range sliceMetaRange(meta, 0, idx) {
+		if m&wordMetaDynamic != 0 {
+			return true
+		}
+	}
+	m := wordMetaAt(meta, idx)
+	if m&wordMetaDynamic == 0 {
+		return false
+	}
+	if mode != 'c' || m&wordMetaQuoted == 0 || idx >= len(args) {
+		return true
+	}
+	return !shellSimpleCommand.MatchString(shellDataExpansion.ReplaceAllString(args[idx], "@"))
+}
+
 // shellOption returns zero width for unknown, ambiguous or competing source flags.
-func shellOption(args []string, idx int, mode byte) (int, byte) {
+func shellOption(spec *optionSpec, args []string, idx int, mode byte) (int, byte) {
 	tok := args[idx]
-	switch tok {
-	case "-o", "-O", "+o", "+O":
+	if strings.HasPrefix(tok, "--") {
+		if slices.Contains(spec.longFlags, tok[2:]) {
+			return 1, mode
+		}
+		return 0, 0
+	}
+	if len(tok) == 2 && strings.ContainsRune(spec.shortReq, rune(tok[1])) {
 		if idx+1 >= len(args) || args[idx+1] == "" || !isShellIdentByte(args[idx+1][0], false) {
 			return 0, 0
 		}
 		return 2, mode
 	}
-	if strings.HasPrefix(tok, "--") {
-		if slices.Contains(shellSpec.longFlags, tok[2:]) {
-			return 1, mode
-		}
-		return 0, 0
-	}
-	return shellShortFlags(tok, mode)
+	return shellShortFlags(spec, tok, mode)
 }
 
 // shellShortFlags accepts only argument-free flags in bundles, with one source selector.
-func shellShortFlags(tok string, mode byte) (int, byte) {
+func shellShortFlags(spec *optionSpec, tok string, mode byte) (int, byte) {
+	if spec == &fishSpec && (tok[0] != '-' || strings.Contains(tok[:len(tok)-1], "c")) {
+		return 0, 0
+	}
 	for i := 1; i < len(tok); i++ {
 		flag := tok[i]
-		if !strings.ContainsRune(shellSpec.shortFlags, rune(flag)) {
+		if !strings.ContainsRune(spec.shortFlags, rune(flag)) {
 			return 0, 0
 		}
 		if flag == 'c' || flag == 's' {
@@ -720,7 +790,7 @@ func stepSuShortBundle(args []string, idx int) (bool, string, int) {
 
 // handleEnv unwraps GNU env options, ENV=VAL assignments, and -S / --split-string splicing.
 func (w *shellWorklist) handleEnv(args []string, meta []uint8, in shellStdin, depth int) bool {
-	spec := wrapperSpecs["env"]
+	base := w.scope.dir
 	for i := 0; i < len(args) && i < maxLexWords; i++ {
 		tok := args[i]
 		if tok == "--" || tok == "-" {
@@ -733,7 +803,7 @@ func (w *shellWorklist) handleEnv(args []string, meta []uint8, in shellStdin, de
 			w.matched = "env-option-expansion"
 			return true
 		}
-		handled, bad := w.stepEnvOption(spec, args, meta, &i, in, depth)
+		handled, bad := w.stepEnvOption(base, args, meta, &i, in, depth)
 		if handled {
 			return bad
 		}
@@ -759,10 +829,10 @@ func (w *shellWorklist) enqueueAfterEnvAssignments(args []string, meta []uint8, 
 }
 
 // stepEnvOption processes one env option at *idx, handling -S / --split-string splicing.
-func (w *shellWorklist) stepEnvOption(spec optionSpec, args []string, meta []uint8, idx *int, in shellStdin, depth int) (bool, bool) {
+func (w *shellWorklist) stepEnvOption(base string, args []string, meta []uint8, idx *int, in shellStdin, depth int) (bool, bool) {
 	tok := args[*idx]
 	if strings.HasPrefix(tok, "--") {
-		return w.stepEnvLongOption(spec, args, meta, idx, in, depth)
+		return w.stepEnvLongOption(base, args, meta, idx, in, depth)
 	}
 	for j := 1; j < len(tok); j++ {
 		ch := tok[j]
@@ -773,7 +843,11 @@ func (w *shellWorklist) stepEnvOption(spec optionSpec, args []string, meta []uin
 			}
 			return true, w.spliceEnvSplit(rawSplit, rest, restMeta, in, depth)
 		}
-		if strings.ContainsRune(spec.shortReq, rune(ch)) {
+		if ch == 'C' {
+			target, _, _, _ := sliceAttachedOrNextMeta(args, meta, *idx, j+1)
+			w.scope.dir = joinConflictDir(base, target)
+		}
+		if strings.ContainsRune(wrapperSpecs["env"].shortReq, rune(ch)) {
 			if j+1 == len(tok) {
 				*idx++
 			}
@@ -784,21 +858,21 @@ func (w *shellWorklist) stepEnvOption(spec optionSpec, args []string, meta []uin
 }
 
 // stepEnvLongOption resolves a long option on env, splicing on --split-string or branching on ambiguity.
-func (w *shellWorklist) stepEnvLongOption(spec optionSpec, args []string, meta []uint8, idx *int, in shellStdin, depth int) (bool, bool) {
+func (w *shellWorklist) stepEnvLongOption(base string, args []string, meta []uint8, idx *int, in shellStdin, depth int) (bool, bool) {
 	name, val, hasEq := strings.Cut(args[*idx][2:], "=")
-	canonical, kind, ambigReq := resolveLongOption(spec, name)
-	if canonical == "split-string" {
-		if hasEq {
-			return true, w.spliceEnvSplit(val, args[*idx+1:], sliceMeta(meta, *idx+1), in, depth)
-		}
-		if *idx+1 >= len(args) {
-			return true, false
-		}
-		return true, w.spliceEnvSplit(args[*idx+1], args[*idx+2:], sliceMeta(meta, *idx+2), in, depth)
-	}
+	canonical, kind, ambigReq := resolveLongOption(wrapperSpecs["env"], name)
 	if kind == optReq && !hasEq {
 		*idx++
-		return false, false
+		if *idx >= len(args) {
+			return true, false
+		}
+		val = args[*idx]
+	}
+	switch canonical {
+	case "split-string":
+		return true, w.spliceEnvSplit(val, args[*idx+1:], sliceMeta(meta, *idx+1), in, depth)
+	case "chdir":
+		w.scope.dir = joinConflictDir(base, val)
 	}
 	if kind == optAmbiguous && ambigReq && !hasEq {
 		return true, w.branchAmbiguousEnv(args, meta, *idx, in, depth)

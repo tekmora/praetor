@@ -222,7 +222,7 @@
    "payload": {"tool_input": {"command": "git commit -m pre-set && git log -n 5"}}},
   {"name": "allow-count-flag-with-veto-word-inside-longer-word", "allow": true,
    "payload": {"tool_input": {"command": "git commit -m reset && git log -n 5"}}},
-  {"name": "deny-shell-suffix-without-script", "allow": false,
+  {"name": "allow-direct-script-before-commit", "allow": true,
    "payload": {"tool_input": {"command": "setup.sh; git commit -m x && git log -n 5"}}},
   {"name": "allow-count-flag-with-unlisted-word-at-command-start", "allow": true,
    "payload": {"tool_input": {"command": "setup; git commit -m x && git log -n 5"}}},

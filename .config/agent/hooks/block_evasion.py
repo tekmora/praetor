@@ -549,12 +549,12 @@ class CommandSpans:
         raise ValueError("invalid shell command: unterminated here-document")
 
 
-def search_command(pattern, text, segments, short_pattern):
+def search_command(pattern, text, segments, short_pattern, *, cwd=""):
     """Dispatch lexed shell rules or search short commit/am flags across spans."""
     if pattern == CONFLICT_SIDE_PATTERN:
-        return matches_conflict_side(text)
+        return matches_conflict_side(text, cwd)
     if pattern == PRIVILEGE_PATTERN:
-        return matches_privilege_command(text)
+        return matches_privilege_command(text, cwd)
     if pattern != short_pattern:
         return search(pattern, text)
     for segment in segments:
@@ -607,6 +607,7 @@ STDIN_UNKNOWN = 0
 STDIN_SCRIPT = 1
 META_BRACE = 1
 META_DYNAMIC = 2
+META_QUOTED = 4
 ENV_SPLIT_DOLLAR = "\x00$"
 CONFLICT_EXHAUSTED_SUB = "\x00exhausted"
 DIRECT_PRIVILEGE_PROGRAMS = ("sudo", "doas", "pkexec", "run0")
@@ -1045,7 +1046,12 @@ SU_SPEC = make_spec(
     ),
 )
 
-SHELL_SPEC = make_spec(
+SHELL_VERSION = re.compile(r"-[0-9]+(?:\.[0-9]+)*\Z")
+SHELL_STARTUP = ("BASH_ENV", "ENV", "PS4", "SHELLOPTS", "PROMPT_COMMAND")
+SHELL_DATA_EXPANSION = re.compile(r"\$HOME\b|\$\{HOME\}|\$\(nproc\)", re.ASCII)
+SHELL_SIMPLE_COMMAND = re.compile(r"[a-zA-Z0-9_./-]+[ \t]+[a-zA-Z0-9_./:=,+@% \t-]+")
+BASH_SPEC = make_spec(
+    short_req="oO",
     short_flags="ilrsDabefhkmnptuvxBCEHPTc",
     long_flags=(
         "debug",
@@ -1058,6 +1064,21 @@ SHELL_SPEC = make_spec(
         "verbose",
     ),
 )
+
+BOURNE_SPEC = make_spec(short_req="o", short_flags="abcefhiklmnprstuvx")
+ZSH_SPEC = make_spec(short_req="o", short_flags="abcefhiklmnprstuvxDF")
+FISH_SPEC = make_spec(
+    short_flags="cilnNP",
+    long_flags=("interactive", "login", "no-config", "no-execute", "private"),
+)
+SHELL_SPECS = {
+    **dict.fromkeys(("bash", "rbash"), BASH_SPEC),
+    **dict.fromkeys(("zsh", "rzsh"), ZSH_SPEC),
+    **dict.fromkeys(
+        "sh dash ksh ksh93 mksh oksh lksh posh yash ash hush".split(), BOURNE_SPEC
+    ),
+    "fish": FISH_SPEC,
+}
 
 GIT_GLOBAL_SPEC = make_spec(
     short_req="Cc",
@@ -1806,7 +1827,8 @@ class ShellPreScanner:
         inner, end, ok = scan_balanced_parens(self.text, self.pos + 2)
         self.complete = self.complete and ok
         self.substs.append(inner)
-        self.out.append("$()" if in_dbl else '"$()"')
+        marker = "$(nproc)" if in_dbl and inner == "nproc" else "$()"
+        self.out.append(marker if in_dbl else '"$()"')
         self.pos = end
 
     def replace_arith_substs(self, inner):
@@ -1999,7 +2021,7 @@ class ShellPreScanner:
             self.pos = end + (1 if nl >= 0 else 0)
             check = line.lstrip("\t") if strip_tabs else line
             if check == delim:
-                return "\n".join(lines), True
+                return "\n".join([*lines, ""]), True
             lines.append(line)
         self.complete = False
         return "\n".join(lines), False
@@ -2089,6 +2111,7 @@ class PosixWordSplitter:
         self.pos = 0
         self.punct = punctuation_chars
         self.last_dyn = False
+        self.last_quoted = False
         self.last_brace = False
         escaped_punct = re.escape(punctuation_chars)
         self.plain_re = re.compile("[^ \\t\\r'\"\\\\" + escaped_punct + "]+")
@@ -2116,6 +2139,7 @@ class PosixWordSplitter:
     def next_token(self):
         """Return (token, is_op, is_fd, ok), with token=None at clean EOF."""
         self.last_dyn = False
+        self.last_quoted = False
         self.last_brace = False
         self.skip_ignorable()
         if self.pos >= self.length:
@@ -2137,6 +2161,7 @@ class PosixWordSplitter:
     def read_word(self):
         """Consume one POSIX word across quotes and backslash escapes within piece bounds."""
         buf, skel = [], []
+        double_start = self.text[self.pos] == '"'
         plain, has_tok, is_dyn = True, False, False
         for _ in range(SHELL_WORD_LIMIT):
             if self.pos >= self.length or self.text[self.pos] in (self.punct + " \t\r"):
@@ -2154,6 +2179,7 @@ class PosixWordSplitter:
         skel_str = "".join(skel)
         self.last_brace = ("{" in skel_str) and has_unquoted_brace_exp(skel_str)
         self.last_dyn = is_dyn or self.last_brace
+        self.last_quoted = double_start and skel == ["q"]
         if self.pos < self.length and self.text[self.pos] not in (self.punct + " \t\r"):
             return ("".join(buf) if has_tok else None), False, False, False
         tok = "".join(buf)
@@ -2258,6 +2284,8 @@ class ShellStatementBuilder:
                 wmeta = (META_BRACE if splitter.last_brace else 0) | (
                     META_DYNAMIC if splitter.last_dyn else 0
                 )
+                if splitter.last_quoted and splitter.last_dyn:
+                    wmeta |= META_QUOTED
                 self.feed_token(tok, is_op, is_fd, wmeta)
             if not tok_ok:
                 ok = False
@@ -2667,17 +2695,42 @@ def may_expand_find_predicate(word):
     return False
 
 
-def shell_option(args, idx, mode):
+def next_shell_directory(words, directory):
+    """Snapshot the directory before queued wrappers run out of source order."""
+    idx = skip_shell_prelude(words)
+    while idx < len(words) and words[idx] in ("command", "builtin"):
+        idx += 1
+        while idx < len(words) and words[idx].startswith("-"):
+            idx += 1
+            if words[idx - 1] == "--":
+                break
+    if idx < len(words):
+        if words[idx] == "cd":
+            start = idx + 1
+            return resolve_conflict_cd(words[start:], directory)
+        if words[idx] in ("pushd", "popd"):
+            return ""
+    return directory
+
+
+def shell_option(spec, args, idx, mode):
     """Return zero width for unknown, ambiguous or competing source flags."""
     tok = args[idx]
-    if tok in ("-o", "-O", "+o", "+O"):
+    if tok.startswith("--"):
+        return (1, mode) if tok[2:] in spec["lf"] else (0, "")
+    if spec is FISH_SPEC and (tok[0] != "-" or "c" in tok[:-1]):
+        return 0, ""
+    if len(tok) == 2 and tok[1] in spec["sr"]:
         if idx + 1 >= len(args) or not re.match(r"[a-zA-Z_]", args[idx + 1]):
             return 0, ""
         return 2, mode
-    if tok.startswith("--"):
-        return (1, mode) if tok[2:] in SHELL_SPEC["lf"] else (0, "")
+    return shell_short_flags(spec, tok, mode)
+
+
+def shell_short_flags(spec, tok, mode):
+    """Accept only known argument-free flags and one source selector."""
     for flag in tok[1:]:
-        if flag not in SHELL_SPEC["sf"]:
+        if flag not in spec["sf"]:
             return 0, ""
         if flag in "cs":
             if mode or tok[0] != "-":
@@ -2686,50 +2739,76 @@ def shell_option(args, idx, mode):
     return 1, mode
 
 
-def shell_operand(args, metas):
+def shell_operand(spec, args, metas):
     """Consume only known options and literal values before the script."""
     idx, mode = 0, ""
     while idx < len(args) and idx < SHELL_WORD_LIMIT:
         tok = args[idx]
+        if spec is FISH_SPEC and mode == "c":
+            break
         if tok in ("--", "-"):
             idx += 1
             break
         if len(tok) < 2 or tok[0] not in "-+":
             break
-        step, mode = shell_option(args, idx, mode)
+        step, mode = shell_option(spec, args, idx, mode)
         if not step:
             return 0, "", "shell-option"
         idx += step
-    return check_shell_operand(args, metas, idx, mode)
+    return check_shell_operand(spec, args, metas, idx, mode)
 
 
-def check_shell_operand(args, metas, idx, mode):
+def check_shell_operand(spec, args, metas, idx, mode):
     """Exclude expansions that could change the selected source."""
     if has_env_split_expansion(args) or has_brace_meta(metas):
         return 0, "", "shell-dynamic"
-    if any(m & META_DYNAMIC for m in metas[: idx + 1]):
+    if dynamic_shell_source(args, metas, idx, mode):
         return 0, "", "shell-dynamic"
-    if mode == "c" and idx == len(args):
+    if mode == "c" and (idx == len(args) or spec is FISH_SPEC and idx + 1 != len(args)):
         return 0, "", "shell-option"
     return idx, mode, ""
 
 
-def plain_shell_path(name):
-    """Check the literal POSIX spelling without opening the script."""
+def dynamic_shell_source(args, metas, idx, mode):
+    """Permit known data expansions only after a literal command word."""
+    if any(m & META_DYNAMIC for m in metas[:idx]):
+        return True
+    meta = word_meta_at(metas, idx)
+    if not meta & META_DYNAMIC:
+        return False
+    if mode != "c" or not meta & META_QUOTED or idx >= len(args):
+        return True
+    return not SHELL_SIMPLE_COMMAND.fullmatch(SHELL_DATA_EXPANSION.sub("@", args[idx]))
+
+
+def ordinary_shell_root(clean):
+    """Exclude device and process trees, including descriptor aliases."""
+    return clean.lstrip("/").partition("/")[0] not in ("dev", "proc")
+
+
+def plain_shell_path(name, directory):
+    """Check a literal script path relative to the effective execution directory."""
     if not name or name == "-" or name.endswith("/"):
         return False
     clean = os.path.normpath(name).replace(os.sep, "/")
     if clean in (".", ".."):
         return False
-    if not clean.startswith(("/", "../")):
-        return True
-    rooted = os.path.normpath("/" + clean.lstrip("/")).replace(os.sep, "/")
-    return rooted.lstrip("/").partition("/")[0] not in ("dev", "proc")
+    if not clean.startswith("/"):
+        if not directory:
+            return False
+        if clean.startswith("../") and not ordinary_shell_root(
+            os.path.normpath("/" + clean)
+        ):
+            return False
+        clean = os.path.normpath(os.path.join(directory, clean)).replace(os.sep, "/")
+    return ordinary_shell_root(clean)
 
 
-def shell_script(args, metas, stdin_info):
+def shell_script(spec, args, metas, stdin_info, directory):
     """Separate literal -c, plain script files and local literal input."""
-    idx, mode, reason = shell_operand(args, metas)
+    if len(args) == 1 and args[0] in ("--version", "--help"):
+        return None, ""
+    idx, mode, reason = shell_operand(spec, args, metas)
     if reason:
         return None, reason
     kind, body = stdin_info
@@ -2738,10 +2817,8 @@ def shell_script(args, metas, stdin_info):
             return body, ""
         reason = "shell-stdin-unknown" if kind == STDIN_NONE else "shell-redirection"
         return None, reason
-    if mode != "c" and not plain_shell_path(args[idx]):
+    if mode != "c" and not plain_shell_path(args[idx], directory):
         return None, "shell-script-path"
-    if kind != STDIN_NONE:
-        return None, "shell-redirection"
     return (args[idx] if mode == "c" else None), ""
 
 
@@ -2842,13 +2919,15 @@ def git_cfg_params_tainted(raw):
 class ShellWorklist:
     """Bounded iterative evaluator for conflict-side and privilege command rules."""
 
-    def __init__(self, mode):
+    def __init__(self, mode, cwd=""):
         """Initialize worklist for 'conflict' or 'privilege' evaluation."""
         self.mode = mode
         self.reason = ""
         self.items = []
         self.cd_path = False
         self.changes_dir = False
+        self.directory = resolve_initial_conflict_dir(cwd)
+        self.startup = False
 
     def enqueue_argv(self, argv, depth):
         """Append a non-empty argv item without stdin metadata or return False on overflow."""
@@ -2860,21 +2939,24 @@ class ShellWorklist:
             return True
         if len(argv) > SHELL_WORD_LIMIT or len(self.items) >= SHELL_WORK_LIMIT:
             return False
-        self.items.append((argv, list(metas), "", stdin_info, depth, False))
+        scope = self.directory, self.startup
+        self.items.append((argv, list(metas), "", stdin_info, depth, False, scope))
         return True
 
     def enqueue_raw(self, raw, depth):
         """Append a nested raw command string at depth or return False on overflow."""
         if len(self.items) >= SHELL_WORK_LIMIT:
             return False
-        self.items.append(([], [], raw, (STDIN_NONE, ""), depth, True))
+        scope = self.directory, self.startup
+        self.items.append(([], [], raw, (STDIN_NONE, ""), depth, True, scope))
         return True
 
     def run(self):
         """Process queued commands iteratively without recursion (HISS-01)."""
         head = 0
         while head < len(self.items) and head < SHELL_WORK_LIMIT:
-            argv, metas, raw, stdin_info, depth, is_raw = self.items[head]
+            argv, metas, raw, stdin_info, depth, is_raw, scope = self.items[head]
+            self.directory, self.startup = scope
             head += 1
             if depth > MAX_SHELL_NEST_DEPTH:
                 return True
@@ -2891,9 +2973,11 @@ class ShellWorklist:
         stmts, complete = lex_shell_statements(raw)
         if not complete:
             return False
-        return all(
-            self.enqueue_stmt(entry[0], entry[1], depth, entry[2]) for entry in stmts
-        )
+        for words, stdin_info, metas in stmts:
+            if not self.enqueue_stmt(words, stdin_info, depth, metas):
+                return False
+            self.directory = next_shell_directory(words, self.directory)
+        return True
 
     def inspect_argv(self, words, metas, stdin_info, depth):
         """Strip prelude words, inspect assignments and evaluate one simple command."""
@@ -2925,6 +3009,7 @@ class ShellWorklist:
             if not name:
                 continue
             self.cd_path |= name == "CDPATH"
+            self.startup |= name in SHELL_STARTUP
             val = tok.partition("=")[2]
             dyn = bool(word_meta_at(metas, idx) & META_DYNAMIC) or (
                 ENV_SPLIT_DOLLAR in tok
@@ -2954,8 +3039,9 @@ class ShellWorklist:
         """Route prog to nested shell, su, git, env, flock, find, busybox or wrappers."""
         if prog == "eval":
             return self.handle_eval(args, depth)
-        if prog.endswith("sh") or prog == "ksh93":
-            return self.handle_posix_shell(args, metas, stdin_info, depth)
+        shell = SHELL_SPECS.get(SHELL_VERSION.sub("", prog))
+        if shell:
+            return self.handle_posix_shell(shell, args, metas, stdin_info, depth=depth)
         if prog == "su":
             return self.handle_su(args, metas, depth)
         if prog == "git":
@@ -2995,9 +3081,14 @@ class ShellWorklist:
         rest = args[1:] if args and args[0] == "--" else args
         return bool(rest) and not self.enqueue_raw(" ".join(rest), depth + 1)
 
-    def handle_posix_shell(self, args, metas, stdin_info, depth):
+    def handle_posix_shell(self, spec, args, metas, stdin_info, *, depth):
         """Accept one script source and queue literal code for the same policy."""
-        script, self.reason = shell_script(args, metas, stdin_info)
+        if self.startup:
+            self.reason = "shell-startup"
+            return True
+        script, self.reason = shell_script(
+            spec, args, metas, stdin_info, self.directory
+        )
         if self.reason:
             return True
         return script is not None and not self.enqueue_raw(script, depth + 1)
@@ -3015,7 +3106,7 @@ class ShellWorklist:
 
     def handle_env(self, args, metas, stdin_info, depth):
         """Unwrap GNU env options, post-option assignments and -S/--split-string."""
-        spec = WRAPPER_SPECS["env"]
+        base = self.directory
         idx = 0
         while idx < len(args) and idx < SHELL_WORD_LIMIT:
             tok = args[idx]
@@ -3027,7 +3118,7 @@ class ShellWorklist:
             if ENV_SPLIT_DOLLAR in tok or (word_meta_at(metas, idx) & META_BRACE):
                 return True
             done, bad, idx = self.step_env_option(
-                spec, args, metas, idx, stdin_info=stdin_info, depth=depth
+                base, args, metas, idx, stdin_info=stdin_info, depth=depth
             )
             if done:
                 return bad
@@ -3042,12 +3133,12 @@ class ShellWorklist:
             return True
         return not self.enqueue_stmt(args[idx:], stdin_info, depth, metas[idx:])
 
-    def step_env_option(self, spec, args, metas, idx, *, stdin_info, depth):
+    def step_env_option(self, base, args, metas, idx, *, stdin_info, depth):
         """Process one env option token at idx, splicing -S / --split-string."""
         tok = args[idx]
         if tok.startswith("--"):
             return self.step_env_long(
-                spec, args, metas, idx, stdin_info=stdin_info, depth=depth
+                base, args, metas, idx, stdin_info=stdin_info, depth=depth
             )
         for pos in range(1, len(tok)):
             ch = tok[pos]
@@ -3055,7 +3146,12 @@ class ShellWorklist:
                 return self.splice_short_env_split(
                     args, metas, idx, pos + 1, stdin_info=stdin_info, depth=depth
                 )
-            if ch in spec["sr"]:
+            if ch == "C":
+                start = pos + 1
+                nxt = idx + 1
+                target = tok[start:] or (args[nxt] if nxt < len(args) else "")
+                self.directory = join_conflict_dir(base, target)
+            if ch in WRAPPER_SPECS["env"]["sr"]:
                 return False, False, idx + (2 if pos + 1 == len(tok) else 1)
         return False, False, idx + 1
 
@@ -3079,29 +3175,23 @@ class ShellWorklist:
             return True, bad, idx
         return True, False, idx
 
-    def step_env_long(self, spec, args, metas, idx, *, stdin_info, depth):
+    def step_env_long(self, base, args, metas, idx, *, stdin_info, depth):
         """Resolve a long option on env, splicing --split-string or branching."""
         name, sep, val = args[idx][2:].partition("=")
-        canonical, kind, ambig_req = resolve_long_option(spec, name)
-        nxt, after = idx + 1, idx + 2
-        if canonical == "split-string":
-            if sep:
-                bad = self.splice_env_split(
-                    val, args[nxt:], metas[nxt:], stdin_info=stdin_info, depth=depth
-                )
-                return True, bad, idx
+        canonical, kind, ambig_req = resolve_long_option(WRAPPER_SPECS["env"], name)
+        nxt = idx + 1
+        if kind == "req" and not sep:
             if nxt >= len(args):
                 return True, False, idx
+            val = args[nxt]
+            nxt += 1
+        if canonical == "split-string":
             bad = self.splice_env_split(
-                args[nxt],
-                args[after:],
-                metas[after:],
-                stdin_info=stdin_info,
-                depth=depth,
+                val, args[nxt:], metas[nxt:], stdin_info=stdin_info, depth=depth
             )
             return True, bad, idx
-        if kind == "req" and not sep:
-            return False, False, after
+        if canonical == "chdir":
+            self.directory = join_conflict_dir(base, val)
         if kind == "ambig" and ambig_req and not sep:
             bad = self.branch_wrapper(
                 "env", args, metas, idx, stdin_info=stdin_info, depth=depth
@@ -3422,20 +3512,20 @@ class ShellWorklist:
         return idx < len(args) and not self.enqueue_raw(" ".join(args[idx:]), depth + 1)
 
 
-def matches_conflict_side(raw_command):
+def matches_conflict_side(raw_command, cwd=""):
     """Report whether raw_command invokes whole-side Git conflict resolution."""
     if not may_match_conflict_side(raw_command):
         return False
-    worklist = ShellWorklist("conflict")
+    worklist = ShellWorklist("conflict", cwd)
     worklist.enqueue_raw(raw_command, 0)
     return (worklist.reason or CONFLICT_SIDE_PATTERN) if worklist.run() else ""
 
 
-def matches_privilege_command(raw_command):
+def matches_privilege_command(raw_command, cwd=""):
     """Report whether raw_command invokes a privilege escalator."""
     if not may_match_privilege_command(raw_command):
         return False
-    worklist = ShellWorklist("privilege")
+    worklist = ShellWorklist("privilege", cwd)
     worklist.enqueue_raw(raw_command, 0)
     return worklist.run()
 
@@ -4351,7 +4441,9 @@ def audit_command(command_str: str, cwd: str = "") -> bool:
             text = judged
         else:
             text = command_str
-        match = search_command(pattern, text, segments, READ_ONLY_EXEMPT_PATTERNS[0])
+        match = search_command(
+            pattern, text, segments, READ_ONLY_EXEMPT_PATTERNS[0], cwd=cwd
+        )
         if match:
             if match == CONFLICT_SIDE_PATTERN and allows_generated_conflict_side(
                 raw_command, cwd
