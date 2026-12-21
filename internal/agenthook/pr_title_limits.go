@@ -37,7 +37,7 @@ type prTitleGitReader func(context.Context, string, ...string) (string, error)
 
 // evaluatePRTitleLimitsWith keeps the no-policy fast path ahead of repository inspection.
 func evaluatePRTitleLimitsWith(ctx context.Context, canonical Canonical, in Invocation, runGit prTitleGitReader) Verdict {
-	if canonical.Command == "" {
+	if !ghWordPattern.MatchString(canonical.Command) {
 		return Verdict{Outcome: Allow}
 	}
 	ctx, cancel := context.WithTimeout(ctx, forgeTextReadTimeout)
@@ -46,21 +46,28 @@ func evaluatePRTitleLimitsWith(ctx context.Context, canonical Canonical, in Invo
 	if settingsErr == nil && len(settings.PRTitleLimits) == 0 {
 		return Verdict{Outcome: Allow}
 	}
-	calls, err := collectGHWriteCalls(canonical.Command, commandBase(canonical, in.WorkDir))
+	candidates, err := collectPRTitleCalls(canonical.Command, commandBase(canonical, in.WorkDir))
 	if err != nil {
-		return forgeTextDeny("shell reader: "+err.Error(), false)
+		if !rawPRTitleWrite.MatchString(canonical.Command) {
+			return Verdict{Outcome: Allow}
+		}
+		return prTitleLimitDeny("shell reader: " + err.Error())
 	}
-	candidates := explicitPRTitleCalls(calls)
 	if len(candidates) == 0 {
 		return Verdict{Outcome: Allow}
 	}
 	if settingsErr != nil {
 		return prTitleLimitDeny("operator forge settings unavailable: " + settingsErr.Error())
 	}
+	return judgePRTitles(ctx, candidates, settings.PRTitleLimits, in.Getenv, runGit)
+}
+
+// judgePRTitles keeps distinct uncertainty notices until a title is refused.
+func judgePRTitles(ctx context.Context, candidates []ghPRTitleCall, limits []config.PRTitleLimit, getenv func(string) string, runGit prTitleGitReader) Verdict {
 	var notices []string
 	for i := 0; i < len(candidates) && i < maxForgeTextSegments; i++ {
 		candidate := candidates[i]
-		verdict := judgePRTitle(ctx, candidate, settings.PRTitleLimits, in.Getenv, runGit)
+		verdict := judgePRTitle(ctx, candidate, limits, getenv, runGit)
 		if verdict.Outcome != Allow {
 			return verdict
 		}
@@ -69,11 +76,11 @@ func evaluatePRTitleLimitsWith(ctx context.Context, canonical Canonical, in Invo
 	return Verdict{Outcome: Allow, Notice: strings.Join(notices, "; ")}
 }
 
-// explicitPRTitleCalls selects create calls with an explicit title or unknown shorthand.
+// explicitPRTitleCalls selects title-setting actions with explicit titles or unknown shorthand.
 func explicitPRTitleCalls(calls []ghWriteCall) []ghPRTitleCall {
 	var candidates []ghPRTitleCall
 	for i := 0; i < len(calls) && i < maxForgeTextSegments; i++ {
-		if !calls[i].prCreate {
+		if !calls[i].prTitle {
 			continue
 		}
 		candidate := ghPRTitleOptions(calls[i].args)
@@ -131,7 +138,9 @@ func ghPRValueFlag(word string) bool {
 	switch word {
 	case "-a", "--assignee", "--attach", "-B", "--base", "-b", "--body", "-F", "--body-file",
 		"-H", "--head", "-l", "--label", "-m", "--milestone", "-p", "--project",
-		"--recover", "-r", "--reviewer", "-T", "--template", "--hostname":
+		"--recover", "-r", "--reviewer", "-T", "--template", "--hostname",
+		"--add-assignee", "--add-label", "--add-project", "--add-reviewer",
+		"--remove-assignee", "--remove-label", "--remove-project", "--remove-reviewer":
 		return true
 	default:
 		return false
@@ -166,6 +175,9 @@ func judgePRTitle(ctx context.Context, candidate ghPRTitleCall, limits []config.
 
 // resolvePRTitleCandidate validates raw flag syntax before using the shared decoded value.
 func resolvePRTitleCandidate(ctx context.Context, candidate ghPRTitleCall, getenv func(string) string, runGit prTitleGitReader) (string, error) {
+	if candidate.call.uncertain != "" {
+		return "", fmt.Errorf("%s", candidate.call.uncertain)
+	}
 	if candidate.repoRaw != "" && (candidate.repo == "" || unresolvedPRTitleArgument(candidate.repoRaw)) {
 		return "", fmt.Errorf("repository flag is empty or contains unresolved shell syntax")
 	}
@@ -187,7 +199,7 @@ func prTitleRepositoryLimit(target string, limits []config.PRTitleLimit, uncerta
 // judgePRTitleMaximum preserves refusal details and refuses unresolved title syntax.
 func judgePRTitleMaximum(candidate ghPRTitleCall, label string, maximum int) Verdict {
 	if candidate.unknown != "" {
-		return prTitleLimitDeny(fmt.Sprintf("%s: unknown shorthand %q in gh pr create option cluster", label, candidate.unknown))
+		return prTitleLimitDeny(fmt.Sprintf("%s: unknown shorthand %q in gh pr option cluster", label, candidate.unknown))
 	}
 	if unresolvedPRTitleArgument(candidate.argument) {
 		return prTitleLimitDeny(fmt.Sprintf("%s: title argument %q contains unresolved shell syntax", label, candidate.argument))

@@ -243,7 +243,7 @@ func TestPRTitleLimitsURLAndCommandBoundaries(t *testing.T) {
 		{`GH_REPO=http://github.com/example/widget gh pr create -t ok`, "example/other", false},
 		{`gh pr create -R example/other -t "$TITLE"`, "example/widget", false},
 		{`gh pr create -t ok; gh pr create -t "` + long + `"`, "example/widget", true},
-		{`gh pr edit 1 --title "` + long + `"`, "example/widget", false},
+		{`gh pr edit 1 --title "` + long + `"`, "example/widget", true},
 		{`gh issue create --title "` + long + `"`, "example/widget", false},
 		{`gh pr create -R invalid -t ok`, "example/widget", false},
 		{`gh pr create --title ok -- --title "` + long + `"`, "example/widget", false},
@@ -449,6 +449,7 @@ func prTitleCertainCases() []prTitleRepositoryCase {
 // prTitleUncertainCases covers ambiguous environments, configurations and malformed URLs.
 func prTitleUncertainCases() []prTitleRepositoryCase {
 	cases := []prTitleRepositoryCase{
+		{name: "unknown prefix over wide origin", command: "GH_HOST=other.example gh pr create", commands: [][]string{{"remote", "add", "origin", "https://github.com/example/wide.git"}}, reason: "command-prefix"},
 		{name: "env prefix without flag", command: "env GH_REPO=example/wide gh pr create", reason: "wrapper"},
 		{name: "invalid flag", command: "gh pr create -R invalid", reason: "repository"},
 		{name: "expanded flag", command: "gh pr create -R $TARGET", reason: "unresolved shell syntax"},
@@ -643,6 +644,133 @@ func TestPRTitleLimitsSpacedSubshell(t *testing.T) {
 		got := evaluatePRTitleLimits(t.Context(), Canonical{Command: command}, Invocation{Forge: &settings})
 		if (got.Outcome == Deny) != (count == 81) {
 			t.Fatalf("length %d: %+v", count, got)
+		}
+	}
+}
+
+// TestPRTitleLimitsWriteActions checks both title flags and the last repository flag.
+func TestPRTitleLimitsWriteActions(t *testing.T) {
+	root := repository(t, false)
+	for _, action := range []string{"create", "new", "edit 12"} {
+		t.Run(action, func(t *testing.T) {
+			prefix := "gh -R example/other pr " + action + " --repo example/widget "
+			assertPRTitleBoundary(t, root, prefix+"--title=", "", "")
+			assertPRTitleBoundary(t, root, prefix+"-t ", "", "")
+			assertTitleLimitVerdict(t, root, prefix+"-Rexample/other -t "+strings.Repeat("x", 65), "", false)
+		})
+	}
+	for _, args := range []string{"--body ok", "--add-label -team", "--remove-reviewer --title", "-- -t ignored"} {
+		assertTitleLimitVerdict(t, root, "gh pr edit 12 -R example/widget "+args, "", false)
+	}
+}
+
+// TestPRTitleLimitsHiddenCalls pairs each executable shape with the minimum cap boundary.
+func TestPRTitleLimitsHiddenCalls(t *testing.T) {
+	for _, tc := range []struct{ name, before, after string }{
+		{"then", "if true; then ", "; fi"},
+		{"else", "if false; then :; else ", "; fi"},
+		{"do", "for i in 1; do ", "; done"},
+		{"negated", "! ", ""},
+		{"redirect", ">out ", ""},
+		{"function", "f() { ", "; }; f"},
+		{"function keyword", "function f { ", "; }; f"},
+		{"shell options", "bash -o pipefail -c '", "'"},
+		{"shell input", "bash <<'EOF'\n", "\nEOF"},
+		{"expandable document", "cat <<EOF\n$(", ")\nEOF"},
+		{"shell", "bash -c '", "'"},
+		{"eval", "eval '", "'"},
+		{"substitution", `echo "$(`, `)"`},
+		{"backticks", "echo `", "`"},
+		{"mixed", "gh pr create -R example/wide -t ok; ! ", ""},
+		{"same arguments", "gh pr create -R example/wide -t " + strings.Repeat("é", 21) + "; ! ", ""},
+		{"nested", "gh pr create -R example/wide -t ok --body \"$(", ")\""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, action := range []string{"create", "new", "edit 42"} {
+				assertMinimumTitleLimit(t, tc.before+"gh pr "+action+" -R example/wide -t ", tc.after, "shell")
+			}
+		})
+	}
+}
+
+// assertMinimumTitleLimit distinguishes the smallest cap from a known wider repository.
+func assertMinimumTitleLimit(t *testing.T, before, after, reason string) {
+	t.Helper()
+	settings := config.ForgeSettings{PRTitleLimits: []config.PRTitleLimit{{Repo: "example/wide", Max: 80}, {Repo: "example/strict", Max: 20}}}
+	for count := 20; count <= 21; count++ {
+		command := before + strings.Repeat("é", count) + after
+		got := evaluatePRTitleLimits(t.Context(), Canonical{Command: command}, Invocation{Forge: &settings})
+		if (got.Outcome == Deny) != (count > 20) || !strings.Contains(got.Reason+got.Notice, reason) {
+			t.Errorf("%s: expected minimum cap and %q, got %+v", command, reason, got)
+		}
+		if count > 20 && !strings.Contains(got.Reason, "title length 21 exceeds limit 20") {
+			t.Errorf("wrong measurement for %s: %s", command, got.Reason)
+		}
+	}
+}
+
+// TestPRTitleLimitsPriorTargetChange rejects stale checkout and environment observations.
+func TestPRTitleLimitsPriorTargetChange(t *testing.T) {
+	for _, earlier := range []string{
+		"export GH_REPO=example/strict", "GH_REPO=example/strict", "export GH_HOST=other.example",
+		"if true; then export GH_HOST=other.example; fi",
+		"git remote set-url origin https://github.com/example/strict.git",
+		"git -C . config remote.origin.url https://github.com/example/strict.git",
+		"git config url.https://github.com/example/strict.insteadOf https://github.com/example/wide",
+	} {
+		t.Run(earlier, func(t *testing.T) {
+			assertMinimumTitleLimit(t, earlier+" && gh pr create -R example/wide --title ", "", "earlier")
+		})
+	}
+}
+
+// TestPRTitleLimitsUnrelatedCommands protects ungoverned commands from title-reader errors.
+func TestPRTitleLimitsUnrelatedCommands(t *testing.T) {
+	root := repository(t, false)
+	getenv := titleLimitEnvironment(t, "")
+	for _, tc := range []struct{ name, command string }{
+		{"heredoc", "git commit -F - <<'EOF'\nIt's ready\nEOF"},
+		{"heredoc with gh example", "git commit -F - <<'EOF'\nIt's an example of gh pr create\nEOF"},
+		{"segments", strings.Repeat("echo ok;", maxForgeTextSegments+1)},
+		{"words", "echo" + strings.Repeat(" x", maxForgeTextWords)},
+		{"other gh command", `gh issue create --title "unclosed`},
+		{"quoted data", "echo 'gh pr create -t " + strings.Repeat("x", 65) + "'"},
+		{"commit example", "git commit -F - <<'EOF'\ngh pr create -R example/widget -t " + strings.Repeat("x", 65) + "\nEOF"},
+		{"read remote", "git config --get remote.origin.url; gh pr edit 2 -R example/other -t " + strings.Repeat("x", 65)},
+		{"later assignment", "gh pr create -R example/other -t " + strings.Repeat("x", 65) + "; export GH_HOST=other.example"},
+		{"inert substitution", "echo '$(gh pr new -t " + strings.Repeat("x", 65) + ")'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := evaluatePRTitleLimits(t.Context(), Canonical{Command: tc.command}, Invocation{Getenv: getenv})
+			if got.Outcome != Allow || got.Notice != "" {
+				t.Errorf("unexpected title verdict: %+v", got)
+			}
+			response := runPreToolCommand(t, root, tc.command, getenv)
+			if response.ExitCode != 0 {
+				t.Errorf("unrelated command denied: %s", response.Stderr)
+			}
+		})
+	}
+}
+
+// TestPRTitleLimitsReaderErrors pins title-specific refusals on uninspectable writes.
+func TestPRTitleLimitsReaderErrors(t *testing.T) {
+	root := repository(t, false)
+	for _, command := range []string{`gh pr new --title "unclosed`, strings.Repeat("true;", maxForgeTextSegments) + "gh pr edit -t ok"} {
+		got := assertTitleLimitVerdict(t, root, command, "", true)
+		if !strings.Contains(got.Reason, "shell reader") || strings.Contains(got.Reason, forgeTextRefRuleName) {
+			t.Errorf("wrong reader error: %+v", got)
+		}
+	}
+}
+
+// TestPRTitleLimitsNotice preserves uncertainty through both dispatch and checkout skips.
+func TestPRTitleLimitsNotice(t *testing.T) {
+	for _, governed := range []bool{false, true} {
+		root := repository(t, governed)
+		response := runPreToolCommand(t, root, "env gh pr create -t ok", titleLimitEnvironment(t, ""))
+		if response.ExitCode != 0 || !strings.Contains(string(response.Stderr), "target repository uncertain") {
+			t.Errorf("governed=%t: exit %d, stderr %s", governed, response.ExitCode, response.Stderr)
 		}
 	}
 }

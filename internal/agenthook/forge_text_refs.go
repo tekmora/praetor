@@ -35,10 +35,11 @@ var (
 	errHookOperatorForgeSettings = errors.New("operator forge settings unavailable")
 	ghAPIScopedPath              = regexp.MustCompile(`(?i)(?:^|/)(?:issues|pulls|comments)(?:/|$|\?)`)
 	ghWriteWordPattern           = regexp.MustCompile(ghWriteWordSource(scopedGHActions))
+	ghWordPattern                = regexp.MustCompile(`\bg(?:['"\\]|\\\r?\n)*h\b`)
 	catSubstPattern              = regexp.MustCompile(`\$\(\s*cat(?:\s+--)?\s+([^\s<>|;&)]+)\s*\)`)
 	scopedGHActions              = map[string]map[string]bool{
 		"issue":   {"create": true, "edit": true, "comment": true, "close": true, "reopen": true},
-		"pr":      {"create": true, "edit": true, "comment": true, "review": true, "close": true, "reopen": true, "merge": true},
+		"pr":      {"create": true, "new": true, "edit": true, "comment": true, "review": true, "close": true, "reopen": true, "merge": true},
 		"release": {"create": true, "edit": true},
 	}
 	ghAPIValueFlags = map[string]bool{
@@ -69,13 +70,14 @@ type ghTextFile struct {
 }
 
 // ghWriteCall holds the raw command text, resolved file arguments and any file-collection
-// refusal for a single scoped gh write invocation, plus arguments and create classification.
+// refusal for a single scoped gh write invocation, plus arguments and title classification.
 type ghWriteCall struct {
 	raw           string
 	files         []ghTextFile
 	fileErr       string
 	dir           string
-	prCreate      bool
+	prTitle       bool
+	uncertain     string
 	args          []string
 	repoEnv       *string
 	wrapped       bool
@@ -95,6 +97,9 @@ type ghDirPolicy struct {
 // refuses unreadable text and foreign references. Manifest defects are stated findings,
 // never a refusal of a write containing no active reference.
 func evaluateForgeTextRefs(ctx context.Context, canonical Canonical, root string, in Invocation) Verdict {
+	if !ghWordPattern.MatchString(canonical.Command) {
+		return Verdict{Outcome: Allow}
+	}
 	ctx, cancel := context.WithTimeout(ctx, forgeTextReadTimeout)
 	defer cancel()
 	baseDir := commandBase(canonical, in.WorkDir)
@@ -256,6 +261,7 @@ func collectGHWriteCalls(command, baseDir string) ([]ghWriteCall, error) {
 		return nil, err
 	}
 	var calls []ghWriteCall
+	var earlierChange string
 	dirStack := []string{baseDir}
 	start, segments := 0, 0
 	for i := 0; i <= len(fields) && i <= maxForgeTextWords; i++ {
@@ -269,13 +275,14 @@ func collectGHWriteCalls(command, baseDir string) ([]ghWriteCall, error) {
 		segWords := fields[start:i]
 		dirStack = pushSubshellLevel(dirStack, countSubshellOpeners(segWords))
 		closers := min(subshellClosers(segWords, countSubshellClosers(segWords)), max(0, len(dirStack)-1))
-		if closers > 0 {
-			segWords = trimSegmentTrailingParens(segWords, closers)
-		}
+		segWords = trimSegmentTrailingParens(segWords, closers)
 		call, nextDir, ok := parseSegmentGHCall(command, segWords, dirStack[len(dirStack)-1])
 		dirStack[len(dirStack)-1] = nextDir
 		if ok {
+			call.uncertain = earlierChange
 			calls = append(calls, call)
+		} else if call.uncertain != "" {
+			earlierChange = call.uncertain
 		}
 		dirStack = popSubshellLevel(dirStack, closers)
 		start = i + 1
@@ -585,7 +592,7 @@ func parseSegmentGHCall(fullCommand string, words []string, workDir string) (ghW
 		return ghWriteCall{}, workDir, false
 	}
 	if commandName(word) != "gh" {
-		return ghWriteCall{}, workDir, false
+		return ghWriteCall{uncertain: prTitleTargetChange(word, args, words)}, workDir, false
 	}
 	subcmd, rest, ok := classifyGHCall(args)
 	if !ok {
@@ -596,9 +603,14 @@ func parseSegmentGHCall(fullCommand string, words []string, workDir string) (ghW
 	if readsStdin {
 		raw = fullCommand
 	}
-	prCreate := subcmd == "pr" && unquoteShellWord(args[len(args)-len(rest)-1]) == "create"
+	prTitle := isPRTitleAction(subcmd, args, rest)
 	repoEnv, prefixUnknown := ghCommandRepository(words[:len(words)-len(args)-1])
-	return ghWriteCall{raw: raw, files: files, fileErr: fileErr, dir: cmdDir, prCreate: prCreate, args: args, repoEnv: repoEnv, wrapped: wrapped, prefixUnknown: prefixUnknown}, workDir, true
+	return ghWriteCall{raw: raw, files: files, fileErr: fileErr, dir: cmdDir, prTitle: prTitle, args: args, repoEnv: repoEnv, wrapped: wrapped, prefixUnknown: prefixUnknown}, workDir, true
+}
+
+// isPRTitleAction checks the action immediately before the classified argument tail.
+func isPRTitleAction(subcmd string, args, rest []string) bool {
+	return subcmd == "pr" && prTitleActions[unquoteShellWord(args[len(args)-len(rest)-1])]
 }
 
 // classifyGHCall identifies the gh subcommand and remaining arguments for a scoped write

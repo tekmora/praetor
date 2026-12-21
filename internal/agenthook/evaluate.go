@@ -93,11 +93,25 @@ func judge(ctx context.Context, row Registration, canonical Canonical, in Invoca
 		// it (a controller session with LEFTHOOK=0 lost its question tool to Environment).
 		return evaluateWorkerQuestion(row, canonical, readSessionRole(in.Getenv))
 	}
-	if row.Event == EventPreTool {
-		if verdict := evaluatePRTitleLimits(ctx, canonical, in); verdict.Outcome != Allow {
-			return verdict
-		}
+	if row.Event != EventPreTool {
+		return judgeWorkspace(ctx, row, canonical, in)
 	}
+	title := evaluatePRTitleLimits(ctx, canonical, in)
+	if title.Outcome != Allow {
+		return title
+	}
+	verdict := judgeWorkspace(ctx, row, canonical, in)
+	switch verdict.Outcome {
+	case Skip:
+		verdict.Reason = appendLaneNotice(title.Notice, verdict.Reason)
+	case Allow:
+		verdict.Notice = appendLaneNotice(title.Notice, verdict.Notice)
+	}
+	return verdict
+}
+
+// judgeWorkspace applies checkout governance, environment checks and event policy.
+func judgeWorkspace(ctx context.Context, row Registration, canonical Canonical, in Invocation) Verdict {
 	root, verdict, ok := resolveGovernedRoot(ctx, row, canonical, in)
 	if !ok {
 		if verdict.Outcome == Deny {

@@ -45,7 +45,7 @@ func resolveCommandRoot(ctx context.Context, root string, canonical Canonical, i
 // "(cd dir" or "{ cd dir", is read through.
 // Missing paths, non-directories, malformed shell text,
 // and derived Git probe errors are ignored; payload probe errors still fail closed. Exceeding
-// the shared shell reader's field/line bounds fails closed so padding cannot hide operands.
+// the shared shell reader's bounds fails closed when any directory operand is possible.
 // A git-dir named .git is probed through its parent work tree; other paths use repositoryRoot
 // directly, so a bare/detached git-dir without a discoverable work tree is ignored. All probes
 // use repositoryRoot's isolated, context-bounded RunGitProbe. Each syntactic directory operand
@@ -73,6 +73,11 @@ func commandTargetRoot(ctx context.Context, command, base string) (string, error
 }
 
 func derivedShellFields(command string) ([]string, error) {
+	// Every directory selector in commandDirectories requires an option, assignment,
+	// cd or pushd. Retain the reader for escapes that could splice those words.
+	if !strings.ContainsAny(command, "-=\\") && !strings.Contains(command, "cd") && !strings.Contains(command, "pushd") {
+		return nil, nil
+	}
 	fields, err := forge.ShellFields(command)
 	if errors.Is(err, forge.ErrShellReadLimit) {
 		return nil, err
