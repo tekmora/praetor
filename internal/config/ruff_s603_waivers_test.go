@@ -78,6 +78,8 @@ var ruffS603Waiver = regexp.MustCompile(strings.NewReplacer("{space}", ruffS603S
 const (
 	// maxRuffS603Files bounds the tracked Python files the reader lists and reads (HISS-02).
 	maxRuffS603Files = 100000
+	// maxRuffS603WaiversPerFile bounds the noqa S603 matches counted in one Python file (HISS-02).
+	maxRuffS603WaiversPerFile = 1024
 	// maxRuffS603Bytes bounds one Python file the reader reads; a larger one fails the reader.
 	maxRuffS603Bytes = 8 << 20
 	// maxRuffS603ListBytes bounds the git listing at the most RunGitBytes allows, 16 MiB: about 160
@@ -88,23 +90,49 @@ const (
 	ruffS603GitTimeout = time.Minute
 )
 
+// ruffS603WaiverCounts groups waived path occurrences in first-seen order.
+func ruffS603WaiverCounts(waived []string) ([]string, map[string]int) {
+	counts := make(map[string]int, len(waived))
+	var order []string
+	for index := 0; index < len(waived) && index < maxRuffS603Files; index++ {
+		if counts[waived[index]] == 0 {
+			order = append(order, waived[index])
+		}
+		counts[waived[index]]++
+	}
+	return order, counts
+}
+
+// ruffS603PathFindings checks one waived file's waiver count (exactly one) and live exception entry.
+func ruffS603PathFindings(path string, count int, entries []Exception, today time.Time, used []bool) []string {
+	var findings []string
+	if count > 1 {
+		findings = append(findings, fmt.Sprintf("%s: holds %d noqa S603 lines, want exactly 1", path, count))
+	}
+	live, expired := ExceptionFor(entries, path, today, used)
+	switch {
+	case live != nil:
+	case expired != nil:
+		findings = append(findings, fmt.Sprintf("%s: the S603 exception expired %s; renew it or remove the noqa line", path, expired.Expires))
+	default:
+		findings = append(findings, fmt.Sprintf("%s: noqa S603 line without an S603 exception entry in %s", path, ManifestFileName))
+	}
+	return findings
+}
+
 // ruffS603Findings is the reader of the S603 exception entries (ExceptionRuleRuffS603): waived
-// lists the tracked Python files holding a noqa S603 comment, entries the manifest's S603 entries.
-// Each waived file needs a live entry for its path (it holds through its expires day). An expired
-// entry and a missing one both fail the file, and an entry that names no waived file is stale and
-// fails too, so the list and the comments cannot drift apart (AGENTS.md rule 14).
+// lists each tracked Python file occurrence holding a noqa S603 comment, entries the manifest's
+// S603 entries. Each waived file may hold at most one noqa S603 comment and needs a live entry
+// for its path (through its expires day). A second waiver in one file, an expired entry, a missing
+// one and a stale entry each fail, so the list and the single-start rule cannot drift apart
+// (AGENTS.md rule 14).
 func ruffS603Findings(waived []string, entries []Exception, today time.Time) []string {
 	used := make([]bool, len(entries))
+	order, counts := ruffS603WaiverCounts(waived)
 	var findings []string
-	for index := 0; index < len(waived) && index < maxRuffS603Files; index++ {
-		live, expired := ExceptionFor(entries, waived[index], today, used)
-		switch {
-		case live != nil:
-		case expired != nil:
-			findings = append(findings, fmt.Sprintf("%s: the S603 exception expired %s; renew it or remove the noqa line", waived[index], expired.Expires))
-		default:
-			findings = append(findings, fmt.Sprintf("%s: noqa S603 line without an S603 exception entry in %s", waived[index], ManifestFileName))
-		}
+	for index := 0; index < len(order) && index < maxRuffS603Files; index++ {
+		path := order[index]
+		findings = append(findings, ruffS603PathFindings(path, counts[path], entries, today, used)...)
 	}
 	for index := 0; index < len(entries) && index < MaxExceptions; index++ {
 		if !used[index] {
@@ -128,12 +156,24 @@ func readRuffS603File(path string) ([]byte, error) {
 	return body, err
 }
 
-// trackedRuffS603Paths returns how many tracked Python files root holds and the paths among them
-// that carry a noqa S603 comment, each name exactly as git lists it. A name is never rewritten: git
-// keeps every byte but NUL on a POSIX host, so ".config\lefthook\scripts\launch.py" is a file of
-// its own, not the slash path that has an exception entry, and it fails as a waiver without an
-// entry (an entry's path holds no backslash, ValidateExceptions). A listing that fails is an error,
-// never an empty answer.
+// appendFileRuffS603Waivers appends rel to waived once per noqa S603 match in body.
+func appendFileRuffS603Waivers(waived []string, rel string, body []byte) ([]string, error) {
+	matches := ruffS603Waiver.FindAllIndex(body, maxRuffS603WaiversPerFile+1)
+	if len(matches) > maxRuffS603WaiversPerFile {
+		return nil, fmt.Errorf("%s exceeds %d noqa S603 lines", rel, maxRuffS603WaiversPerFile)
+	}
+	for match := 0; match < len(matches) && match < maxRuffS603WaiversPerFile; match++ {
+		waived = append(waived, rel)
+	}
+	return waived, nil
+}
+
+// trackedRuffS603Paths returns how many tracked Python files root holds and the path occurrences
+// among them that carry a noqa S603 comment (once per matching comment), each name as git lists it.
+// A name is never rewritten: git keeps every byte but NUL on a POSIX host, so
+// ".config\lefthook\scripts\launch.py" is a file of its own, not the slash path that has an
+// exception entry, and it fails as a waiver without an entry (an entry's path holds no backslash,
+// ValidateExceptions). A listing that fails is an error, never an empty answer.
 func trackedRuffS603Paths(ctx context.Context, root string) (int, []string, error) {
 	// RunGitBytes is the audited exec entry point that keeps the bytes: it carries the context
 	// deadline and the hardened git environment, and cancels at the bound instead of cutting the
@@ -154,8 +194,9 @@ func trackedRuffS603Paths(ctx context.Context, root string) (int, []string, erro
 		if err != nil {
 			return 0, nil, err
 		}
-		if ruffS603Waiver.Match(body) {
-			waived = append(waived, names[index])
+		waived, err = appendFileRuffS603Waivers(waived, names[index], body)
+		if err != nil {
+			return 0, nil, err
 		}
 	}
 	return len(names), waived, nil
@@ -236,6 +277,7 @@ func TestRuffS603FindingsEachDirection(t *testing.T) {
 		{"live passes", []string{"a/launch.py"}, []Exception{entry("a/launch.py", "2027-04-16")}, nil},
 		{"expires today passes", []string{"a/launch.py"}, []Exception{entry("a/launch.py", "2026-12-17")}, nil},
 		{"two copies two entries pass", []string{"a/launch.py", "b/launch.py"}, []Exception{entry("a/launch.py", "2027-04-16"), entry("b/launch.py", "2027-04-16")}, nil},
+		{"second waiver in one file fails", []string{"a/common.py", "a/common.py"}, []Exception{entry("a/common.py", "2027-04-16")}, []string{"a/common.py: holds 2 noqa S603 lines, want exactly 1"}},
 		{"no waiver no entry passes", nil, nil, nil},
 		{"expired fails", []string{"a/launch.py"}, []Exception{entry("a/launch.py", "2026-12-16")}, []string{"a/launch.py: the S603 exception expired 2026-12-16"}},
 		{"expires nothing fails", []string{"a/launch.py"}, []Exception{entry("a/launch.py", "")}, []string{"a/launch.py: the S603 exception expired"}},
@@ -924,9 +966,24 @@ func TestTrackedRuffS603PathsKeepsBackslashNames(t *testing.T) {
 	if want := []string{launcher, lookalike}; !slices.Equal(waived, want) {
 		t.Fatalf("waived = %q, want %q", waived, want)
 	}
-	got := ruffS603Findings(waived, []Exception{ruffS603LiveEntry(launcher)}, ruffS603Today)
-	if len(got) != 1 || !strings.HasPrefix(got[0], lookalike+": noqa S603 line without an S603 exception entry") {
+	if got := ruffS603Findings(waived, []Exception{ruffS603LiveEntry(launcher)}, ruffS603Today); len(got) != 1 || !strings.HasPrefix(got[0], lookalike+": noqa S603 line without an S603 exception entry") {
 		t.Errorf("findings = %q, want one for %q", got, lookalike)
+	}
+}
+
+// Negative: a tracked Python file holding two noqa S603 waivers fails even when a live S603
+// exception entry exists for its path; each entry authorizes a single waived process start.
+func TestRuffS603SecondWaiverInOneFileFails(t *testing.T) {
+	const commonPy = ".config/lefthook/scripts/common.py"
+	twoWaivers := ruffS603WaiverLine + "y = g()  # noqa: S603, RUF100 2026-12-19\n"
+	root := ruffS603RepoWith(t, [][2]string{{commonPy, twoWaivers}})
+	waived := ruffS603ScanWaived(t, root)
+	if want := []string{commonPy, commonPy}; !slices.Equal(waived, want) {
+		t.Fatalf("waived = %q, want %q", waived, want)
+	}
+	got := ruffS603Findings(waived, []Exception{ruffS603LiveEntry(commonPy)}, ruffS603Today)
+	if len(got) != 1 || !strings.HasPrefix(got[0], commonPy+": holds 2 noqa S603 lines, want exactly 1") {
+		t.Fatalf("findings = %q, want single-waiver count failure for %s", got, commonPy)
 	}
 }
 

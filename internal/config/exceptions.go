@@ -117,10 +117,11 @@ const ExceptionRuleCodespell = "codespell"
 const ExceptionRuleUILatencySource = "ui-latency-source"
 
 // ExceptionRuleRuffS603 is the ruff rule S603 (subprocess call, check for execution of untrusted
-// input): an entry names one hook launcher copy by path, never by glob (as for HISS-11, one
+// input): an entry names one hook script by path, never by glob (as for HISS-11, one
 // entry per file: a glob would excuse every file it matches under one reason and one expiry),
-// whose one process start carries the dated "# noqa: S603" line, so the waiver has a reviewed
-// record with an expiry in this list.
+// whose single process start carries the dated "# noqa: S603" line (see
+// docs/guides/git-hooks.md#the-hook-scripts-themselves-run-on-windows), so the waiver has a
+// reviewed record with an expiry in this list.
 // TestRuffS603WaiversHaveLiveEntries (ruff_s603_waivers_test.go) reads the entries: every tracked
 // Python file with such a noqa comment needs a live entry for its path, so an expired or missing
 // entry fails like any other exception, and an entry for a path without the comment is stale and
@@ -620,7 +621,7 @@ func (e Exception) declaredLintersTargetProblem() string {
 
 // pathOnlyRules are the rules whose entry names one file by path, never a glob: the gate reads
 // each file's entry on its own, so one glob entry would excuse every file it matches under one
-// reason and one expiry. HISS-11 names one release workflow, S603 one hook launcher copy.
+// reason and one expiry. HISS-11 names one release workflow, S603 one hook script.
 var pathOnlyRules = []string{ExceptionRuleSupplyChain, ExceptionRuleRuffS603}
 
 // pathOrGlobTargetProblem checks that path and glob are mutually exclusive and well-formed,

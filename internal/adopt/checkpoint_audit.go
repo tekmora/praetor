@@ -21,7 +21,7 @@ import (
 // fails until a changed script is recorded in both.
 var currentCheckpointDigests = map[string]string{
 	checkpointScript:   "4d59e27c706b22d727038f98761485607de76e096822027b37506ccd9fe6074e",
-	checkpointCommon:   "666c751e53a77c44cce1a6625dec06161681931763a21eeebc8d1318f4d77b56",
+	checkpointCommon:   "8fe80dd3ef309f545917ee03fddca6f74a1e3c6edbf81a71c107517109aa0401",
 	checkpointLauncher: "577b85ce8fa4eb90aae8fa84b251ed828315baf5a20f5f249e346b74f49df622",
 }
 

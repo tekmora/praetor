@@ -198,35 +198,84 @@ def reap_command_group(root):
     return True
 
 
-# What shutil.which finds on Windows, absolute on every host the tests run on.
-TASKKILL_PATH = os.path.abspath(os.path.join(os.sep, "Windows", "System32", "taskkill.exe"))
+# SystemRoot on Windows and its System32\taskkill.exe, absolute on every host the tests run on.
+SYSTEM_ROOT = os.path.abspath(os.path.join(os.sep, "Windows"))
+TASKKILL_PATH = str(Path(SYSTEM_ROOT) / "System32" / "taskkill.exe")
+
+
+class _TreePopenDouble:
+    """Popen double whose __exit__ calls an unbounded wait(), matching subprocess.Popen."""
+
+    def __init__(self, target=None, *, survives_kill=False):
+        self._target = target
+        self._survives_kill = survives_kill
+        self.returncode = None
+        self.wait_timeouts = []
+        self.killed = 0
+
+    def wait(self, timeout=None):
+        self.wait_timeouts.append(timeout)
+        if timeout is None and self.returncode is None:
+            raise AssertionError("unbounded Popen.wait() called on a running tree killer")
+        if self._target is not None:
+            result = self._target.wait(timeout=timeout)
+            self.returncode = result
+            return result
+        if self.returncode is None:
+            if self._survives_kill or not self.killed:
+                raise subprocess.TimeoutExpired("taskkill", timeout)
+            self.returncode = -9
+        return self.returncode
+
+    def kill(self):
+        self.killed += 1
+        if self._target is not None:
+            self._target.kill()
+            return
+        if not self._survives_kill:
+            self.returncode = -9
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, _value, _tb):
+        if exc_type is not KeyboardInterrupt:
+            self.wait()
 
 
 @contextlib.contextmanager
-def replaced_tree_kill(killer, tree=None, error=None, lookup=None):
-    """Run a hook step where no process group exists and shutil.which finds killer for taskkill.
+def replaced_tree_kill(system_root=SYSTEM_ROOT, tree=None, error=None, path_prefix=None):
+    """Run a hook step where no process group exists and SystemRoot names the system folder.
 
-    The tree kill common._start is asked for is replaced: tree (or one that exits at once) is
-    its process, or error is raised instead; every other start is the real one, so the direct
-    kill underneath reaps the real child. Yields the list of tree-kill argv requested.
+    The sleeping test child (sys.executable) starts for real so the direct kill underneath
+    reaps it; every other process start common._start is asked for is recorded in requested and
+    answered with tree wrapped in _TreePopenDouble (or error), so Popen.__exit__ is exercised
+    faithfully and a planted PATH entry never runs.
     """
     requested, real_start = [], common._start
 
     def start(args, **options):
-        if args and args[0] == killer:
-            requested.append(list(args))
-            if error is not None:
-                raise error
-            return contextlib.nullcontext(tree or mock.Mock(wait=mock.Mock(return_value=0)))
-        return real_start(args, **options)
+        if args and args[0] == sys.executable:
+            return real_start(args, **options)
+        requested.append(list(args))
+        if error is not None:
+            raise error
+        if isinstance(tree, _TreePopenDouble):
+            return tree
+        target = tree or mock.Mock(wait=mock.Mock(return_value=0))
+        return _TreePopenDouble(target)
 
+    env = {key: value for key, value in os.environ.items() if key.upper() != "SYSTEMROOT"}
+    if system_root is not None:
+        env["SystemRoot"] = system_root
+    if path_prefix is not None:
+        env["PATH"] = f"{path_prefix}{os.pathsep}{env.get('PATH', '')}"
     with (
         mock.patch("common.os", _WithoutProcessGroup()),
-        mock.patch.object(common.shutil, "which", return_value=killer if lookup is None else lookup) as which,
+        mock.patch.dict(os.environ, env, clear=True),
         mock.patch.object(common, "_start", side_effect=start),
     ):
         yield requested
-    which.assert_called_with("taskkill")
 
 
 class _WithoutProcessGroup:
@@ -5689,41 +5738,197 @@ exit 1
         ``taskkill`` is replaced so the assertion is about what was requested; the direct kill
         underneath it still reaps the real child this test started.
         """
-        requested = self.tree_kill_requests(killer=TASKKILL_PATH)
+        requested = self.tree_kill_requests()
         self.assertEqual([args[:4] for args in requested], [[TASKKILL_PATH, "/F", "/T", "/PID"]])
 
-    def tree_kill_requests(self, killer, tree=None, error=None, lookup=None):
-        """Time out a sleeping child under replaced_tree_kill; return the tree-kill argv asked.
-
-        Whatever the tree kill does, the direct kill reaps the child: run names the timeout, never
-        a start failure, and ends long before the child's 10 s sleep would."""
+    def tree_kill_requests(self, system_root=SYSTEM_ROOT, tree=None, path_prefix=None):
+        """Time out a sleeping child under replaced_tree_kill; return the tree-kill argv asked."""
         started = time.monotonic()
-        with replaced_tree_kill(killer, tree, error, lookup) as requested, self.assertRaises(HookError) as raised:
+        with (
+            replaced_tree_kill(system_root, tree=tree, path_prefix=path_prefix) as requested,
+            self.assertRaises(HookError) as raised,
+        ):
             run([sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.05)
         self.assertIn("timed out", str(raised.exception))
         self.assertLess(time.monotonic() - started, 5, "the child outlived the tree kill")
         return requested
 
-    def test_tree_kill_runs_taskkill_by_its_absolute_path_or_not_at_all(self):
-        """S607: taskkill starts only by the path shutil.which resolves. Negative: where none is
-        found no tree kill starts, and the direct kill still reaps the child (run returns)."""
-        self.assertEqual(self.tree_kill_requests(killer=None), [])
+    def tree_kill_failure(self, system_root=SYSTEM_ROOT, tree=None, error=None):
+        """Time out a sleeping child when tree kill fails; return (requested, error message)."""
+        started = time.monotonic()
+        with (
+            replaced_tree_kill(system_root, tree=tree, error=error) as requested,
+            self.assertRaises(HookError) as raised,
+        ):
+            run([sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.05)
+        self.assertLess(time.monotonic() - started, 5, "the child outlived the failed tree kill")
+        return requested, str(raised.exception)
 
-    def test_tree_kill_takes_a_relative_lookup_absolute(self):
-        """Boundary (CodeRabbit 4989127815): shutil.which answers with a relative path for a
-        relative PATH entry; the tree kill starts taskkill by that path made absolute."""
-        relative = os.path.join("tools", "taskkill")
-        requested = self.tree_kill_requests(killer=os.path.abspath(relative), lookup=relative)
-        self.assertEqual([args[0] for args in requested], [os.path.abspath(relative)])
+    def test_tree_kill_ignores_planted_taskkill_on_path(self):
+        """SystemRoot\\System32\\taskkill.exe runs even when PATH leads with a planted taskkill."""
+        with tempfile.TemporaryDirectory(prefix="praetor-taskkill-") as temp:
+            planted = Path(temp) / "planted"
+            planted.mkdir()
+            for name in ("taskkill", "taskkill.exe"):
+                entry = planted / name
+                entry.write_text("#!/bin/sh\nexit 0\n", newline="\n")
+                entry.chmod(0o755)
+            alt_root = str(Path(temp) / "AltWindows")
+            alt_killer = str(Path(alt_root) / "System32" / "taskkill.exe")
+            for prefix in (str(planted), os.path.relpath(planted)):
+                with self.subTest(path_prefix=prefix):
+                    requested = self.tree_kill_requests(system_root=alt_root, path_prefix=prefix)
+                    self.assertEqual([args[:4] for args in requested],
+                                     [[alt_killer, "/F", "/T", "/PID"]])
 
-    def test_tree_kill_that_fails_or_hangs_leaves_the_direct_kill(self):
-        """Boundary: a tree kill that cannot start, or outlives its timeout (then is killed
-        itself), costs the direct kill nothing; run still ends with the child reaped."""
-        failed = self.tree_kill_requests(killer=TASKKILL_PATH, error=OSError("planted"))
+    def test_tree_kill_refuses_unset_or_non_absolute_system_root(self):
+        """Unset, relative, traversing or non-printable SystemRoot fails loud and reaps child."""
+        invalid = (
+            None,
+            "",
+            os.path.join("tools", "Windows"),
+            os.path.join(SYSTEM_ROOT, os.pardir, "Windows"),
+            SYSTEM_ROOT + "\x1b",
+        )
+        for bad in invalid:
+            with self.subTest(system_root=bad):
+                requested, message = self.tree_kill_failure(system_root=bad)
+                self.assertEqual(requested, [])
+                self.assertIn("SystemRoot", message)
+                self.assertIn("taskkill", message)
+
+    def test_tree_kill_missing_system_taskkill_raises_named_error(self):
+        """Missing SystemRoot\\System32\\taskkill.exe fails loud naming the path tried."""
+        with tempfile.TemporaryDirectory(prefix="praetor-noroot-") as temp:
+            expected = str(Path(temp) / "System32" / "taskkill.exe")
+            env = {**os.environ, "SystemRoot": temp}
+            for runner in (
+                lambda: run([sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.05),
+                lambda: common.run_bounded(
+                    [sys.executable, "-c", "import time; time.sleep(10)"],
+                    timeout=0.05,
+                    grace=0.3,
+                ),
+            ):
+                started = time.monotonic()
+                with (
+                    mock.patch("common.os", _WithoutProcessGroup()),
+                    mock.patch.dict(os.environ, env, clear=True),
+                    self.assertRaises(HookError) as raised,
+                ):
+                    runner()
+                self.assertLess(time.monotonic() - started, 5, "the child outlived the direct kill")
+                self.assertIn("missing system taskkill", str(raised.exception))
+                self.assertIn(expected, str(raised.exception))
+
+    def test_tree_kill_that_fails_or_hangs_reaps_child_and_names_failure(self):
+        """Boundary: a tree kill that cannot start or hangs still reaps the child and fails loud."""
+        failed, message = self.tree_kill_failure(error=OSError("planted"))
         self.assertEqual(len(failed), 1)
+        self.assertIn(TASKKILL_PATH, message)
         hung = mock.Mock(wait=mock.Mock(side_effect=subprocess.TimeoutExpired("taskkill", 5)))
-        self.assertEqual(len(self.tree_kill_requests(killer=TASKKILL_PATH, tree=hung)), 1)
+        requested, hung_msg = self.tree_kill_failure(tree=hung)
+        self.assertEqual(len(requested), 1)
         hung.kill.assert_called_once_with()
+        self.assertIn(TASKKILL_PATH, hung_msg)
+
+    def test_tree_kill_hang_bounds_post_kill_reap_without_exit_wait(self):
+        """Hung taskkill uses bounded post-kill wait, never unbounded Popen.__exit__ wait."""
+        for survives in (False, True):
+            with self.subTest(survives_kill=survives):
+                hung = _TreePopenDouble(survives_kill=survives)
+                started = time.monotonic()
+                with replaced_tree_kill(SYSTEM_ROOT, hung), self.assertRaises(HookError) as raised:
+                    common.run_bounded(
+                        [sys.executable, "-c", "import time; time.sleep(10)"],
+                        timeout=0.05,
+                        grace=0.3,
+                    )
+                self.assertLess(time.monotonic() - started, 0.05 + 2 * 0.3 + 1.0)
+                self.assertEqual(hung.killed, 1)
+                self.assertEqual(len(hung.wait_timeouts), 2)
+                self.assertTrue(all(t is not None and 0 < t <= 0.3 for t in hung.wait_timeouts))
+                self.assertIn(TASKKILL_PATH, str(raised.exception))
+                self.assertIn("TimeoutExpired", str(raised.exception))
+        if os.name != "nt":
+            with tempfile.TemporaryDirectory(prefix="praetor-hung-killer-") as temp:
+                killer = Path(temp) / "System32" / "taskkill.exe"
+                killer.parent.mkdir(parents=True)
+                killer.write_text(
+                    f"#!{sys.executable}\nimport time\ntime.sleep(30)\n",
+                    newline="\n",
+                )
+                killer.chmod(0o755)
+                env = {**os.environ, "SystemRoot": temp}
+                started = time.monotonic()
+                with (
+                    mock.patch("common.os", _WithoutProcessGroup()),
+                    mock.patch.dict(os.environ, env, clear=True),
+                    self.assertRaises(HookError) as raised,
+                ):
+                    common.run_bounded(
+                        [sys.executable, "-c", "import time; time.sleep(10)"],
+                        timeout=0.05,
+                        grace=0.3,
+                    )
+                self.assertLess(time.monotonic() - started, 0.05 + 2 * 0.3 + 1.5)
+                self.assertIn("TimeoutExpired", str(raised.exception))
+
+    def test_tree_kill_refuses_invalid_or_own_pids(self):
+        """_kill_process_tree rejects non-int, bool, <= 1, own PID and own group before taskkill."""
+        bad_pids = [None, "123", "123 /IM explorer.exe", 12.5, True, False, -5, -1, 0, 1, os.getpid()]
+        if hasattr(os, "getpgrp"):
+            bad_pids.append(os.getpgrp())
+        for bad in bad_pids:
+            with self.subTest(pid=bad):
+                proc = mock.Mock(pid=bad)
+                with replaced_tree_kill(SYSTEM_ROOT) as requested, self.assertRaises(HookError) as raised:
+                    common._kill_process_tree(proc, timeout=0.1)
+                self.assertEqual(requested, [])
+                proc.kill.assert_not_called()
+                self.assertIn("PID", str(raised.exception))
+        valid_pid = max(2, os.getpid() + 1000)
+        if hasattr(os, "getpgrp") and valid_pid == os.getpgrp():
+            valid_pid += 1
+        valid_proc = mock.Mock(pid=valid_pid)
+        with replaced_tree_kill(SYSTEM_ROOT) as requested:
+            common._kill_process_tree(valid_proc, timeout=0.1)
+        self.assertEqual(requested, [[TASKKILL_PATH, "/F", "/T", "/PID", str(valid_pid)]])
+        valid_proc.kill.assert_called_once_with()
+        # Windows os has no getpgrp; own-PID guard still rejects os.getpid() without AttributeError.
+        win_os = mock.Mock(spec=["environ", "getpid", "name", "pardir", "path", "sep"])
+        win_os.getpid.return_value = os.getpid()
+        win_os.environ, win_os.pardir, win_os.sep = os.environ, os.pardir, os.sep
+        own_proc = mock.Mock(pid=os.getpid())
+        with mock.patch("common.os", win_os), self.assertRaisesRegex(HookError, "PID"):
+            common._kill_process_tree(own_proc, timeout=0.1)
+        own_proc.kill.assert_not_called()
+
+    def test_start_refuses_string_or_bytes_argv(self):
+        """_start refuses str, bytes and bytearray instead of splitting them into characters."""
+        for bad in ("git", "", b"git", b"", bytearray(b"git")):
+            for caller in (common._start, run, common.run_bounded):
+                with self.subTest(bad=bad, caller=caller.__name__), mock.patch.object(
+                    common.subprocess, "Popen"
+                ) as popen, self.assertRaisesRegex(HookError, "argv"):
+                    caller(bad)
+                popen.assert_not_called()
+
+    def test_start_refuses_empty_argv_and_shell(self):
+        """_start refuses empty argument sequences with HookError and keeps refusing shell=True."""
+        for empty in ([], (), iter(())):
+            with self.subTest(empty=type(empty).__name__), mock.patch.object(
+                common.subprocess, "Popen"
+            ) as popen, self.assertRaisesRegex(HookError, "empty"):
+                common._start(empty)
+            popen.assert_not_called()
+        for caller in (run, common.run_bounded):
+            with self.subTest(caller=caller.__name__), self.assertRaisesRegex(HookError, "empty"):
+                caller([])
+        with self.assertRaises(TypeError):
+            common._start([sys.executable, "-c", "pass"], shell=True)
+        with common._start((sys.executable, "-c", "pass")) as proc:
+            self.assertEqual(proc.wait(timeout=5), 0)
 
     @unittest.skipUnless(hasattr(os, "killpg"), "Windows has no process group; _kill_bounded "
                          "asks taskkill for the tree there, as the case above proves")
@@ -5810,7 +6015,7 @@ exit 1
                                    timeout=0.5, grace=0.3)
             self.assertLess(time.monotonic() - started, 0.5 + 2 * 0.3 + 1.5)
         tree = mock.Mock(wait=mock.Mock(return_value=0))
-        with replaced_tree_kill(TASKKILL_PATH, tree), self.assertRaises(HookError):
+        with replaced_tree_kill(SYSTEM_ROOT, tree), self.assertRaises(HookError):
             common.run_bounded([sys.executable, "-c", "import time; time.sleep(10)"],
                                timeout=0.05, grace=0.3)
         tree.wait.assert_called_once_with(timeout=0.3)

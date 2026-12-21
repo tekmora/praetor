@@ -64,9 +64,8 @@ var priorCheckpointDigests = map[string]map[string]string{
 		"4d59e27c706b22d727038f98761485607de76e096822027b37506ccd9fe6074e": "checkpoint remote and base names judged by git check-ref-format",
 	},
 	checkpointCommon: {
-		"4b643baa98a41174f3d19ec379e8143d75f573e93372339eba4c3a7cbf053b9b": "one process start waives ruff S603; taskkill runs by its absolute path",
+		"8fe80dd3ef309f545917ee03fddca6f74a1e3c6edbf81a71c107517109aa0401": "bounded system-root taskkill, validated process start and RUF100-clean S603 waiver",
 		"850d83674f95e0b6ddcb66ed4acfa0b390734ded4969e5cb382b2193c9237092": "checkpoint name checks retain bounded Git diagnostics",
-		"666c751e53a77c44cce1a6625dec06161681931763a21eeebc8d1318f4d77b56": "taskkill by absolute path with bounded Git diagnostics for name checks",
 		"c1c74e9d3ecfc87e3afb9b6db19500a961c8e8235a1d38540a4a54b04f1cd278": "checkpoint timeouts name bounded command and limit (#1983)",
 		"a8d89c11f41cb3a5ca6497e84ec5dd66e38cb83c9916b56f0985f9fd8a9d854f": "missing hook tools name their restore command",
 		"385b25fdbb89d0d8a4d1e6ee2a3dbf570e2a058c8c308a2363aaf77b0871b7b1": "complete emitted docstrings and explained empty handlers",

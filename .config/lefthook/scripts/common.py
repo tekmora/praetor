@@ -114,6 +114,7 @@ def require_tool(name):
 
 
 KILL_TREE_TIMEOUT = 10
+KILL_REAP_TIMEOUT = 0.5
 # The praetor CLI runs each git or go command in a process group of its own. Asked to stop by a
 # catchable signal, it forwards that signal to each command's group, waits up to its
 # util.CommandWaitDelay (5 s) for them, and kills the rest
@@ -164,19 +165,13 @@ def _kill_bounded(process, sig=signal.SIGTERM, grace=None):
     whole process group is stopped -- a bounded command that forks must not leave orphans behind.
     ``stop_process_group`` asks it with ``sig`` first and kills it only after ``STOP_GRACE``.
     That call is POSIX-only: on Windows ``os.killpg`` does not exist, and the timeout path
-    raised ``AttributeError`` instead of reporting that a process had exceeded its bound. The
-    failure therefore appeared only when a gate was already failing, which is the worst time to
-    lose the reason.
+    raised ``AttributeError`` instead of reporting that a process had exceeded its bound.
 
     Windows has no process group to signal, and ``Popen.kill`` terminates the direct child
-    alone, so a grandchild outlived its bound and the timeout test observed it writing its
-    marker after the parent had been killed (#135). ``taskkill /F /T`` walks descendants by
-    parent process id, which is the platform's own answer to the same question, and the direct
-    kill stays as the floor for the case where it cannot run.
-
-    Both callers share this one function, so neither grows its own copy. ``grace`` bounds the
-    wait for the group, or for the tree killer, in place of ``STOP_GRACE`` and
-    ``KILL_TREE_TIMEOUT``.
+    alone, so a grandchild outlived its bound (#135). ``_kill_process_tree`` runs
+    ``SystemRoot\\System32\\taskkill.exe /F /T`` (never ``PATH``), always kills the direct
+    child, and raises ``HookError`` if the system tree killer is missing or fails. ``grace``
+    bounds the wait in place of ``STOP_GRACE`` and ``KILL_TREE_TIMEOUT``.
     """
     try:
         if hasattr(os, "killpg"):
@@ -243,49 +238,107 @@ def _await_group_exit(process, grace):
 
 
 def _start(args, **options):
-    """Start argv: the one process start of the hook scripts.
+    """Start a validated non-empty argv for the checkpoint bundle scripts.
 
-    Every hook process starts here, as an argument list from the hook code with no shell, so ruff
-    S603 is waived on the one call below; the engine's exceptions list holds the dated entry for it
-    (answer engine-ruff-s603-generic-launch-20261217). Any other process start still fails S603.
+    Every process started by the checkpoint bundle scripts (this module and checkpoint.py)
+    runs here as an argument sequence with no shell, so ruff S603 and RUF100 are waived on the
+    one call below; the engine's exceptions list holds the dated entry for it. Any other
+    process start in the checkpoint bundle scripts still fails S603.
     """
-    return subprocess.Popen(list(args), shell=False, **options)  # noqa: S603 2026-12-19
+    if isinstance(args, (str, bytes, bytearray)):
+        raise HookError(
+            "checkpoint process argv must be an argument sequence, not str or bytes"
+        )
+    argv = list(args)
+    if not argv:
+        raise HookError("checkpoint process argv must not be empty")
+    return subprocess.Popen(  # noqa: S603, RUF100 2026-12-19
+        argv, shell=False, **options
+    )
+
+
+def _system_taskkill():
+    """Return SystemRoot\\System32\\taskkill.exe, refusing an unset or unsafe SystemRoot."""
+    root = os.environ.get("SystemRoot", "")
+    if not root or not root.isprintable():
+        raise HookError(
+            "SystemRoot is unset or invalid, so system taskkill.exe cannot be located"
+        )
+    candidate = Path(root)
+    if not candidate.is_absolute() or os.pardir in candidate.parts:
+        raise HookError(
+            "SystemRoot is not a clean absolute path, so system taskkill.exe cannot be located"
+        )
+    return str(candidate / "System32" / "taskkill.exe")
+
+
+def _valid_tree_pid(pid):
+    """Return True when pid is an integer above 1 and neither this process nor its group."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return False
+    return pid != os.getpid() and not (hasattr(os, "getpgrp") and pid == os.getpgrp())
+
+
+def _run_tree_killer(killer, pid, timeout):
+    """Run system taskkill.exe for pid with bounded wait and post-kill reap."""
+    try:
+        tree = _start(
+            [killer, "/F", "/T", "/PID", str(pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            tree.wait(timeout=timeout)
+        except BaseException:
+            reap = max(0.001, min(timeout / 2, KILL_REAP_TIMEOUT))
+            with contextlib.suppress(OSError):
+                tree.kill()
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                tree.wait(timeout=reap)
+            raise
+    except FileNotFoundError as error:
+        raise HookError(
+            f"missing system taskkill.exe at {killer}; "
+            "child process tree could not be stopped"
+        ) from error
+    except (OSError, subprocess.SubprocessError) as error:
+        raise HookError(
+            f"system taskkill.exe at {killer} failed ({type(error).__name__}); "
+            "child process tree could not be stopped"
+        ) from error
 
 
 def _kill_process_tree(process, timeout=KILL_TREE_TIMEOUT):
-    """Kill a child and its descendants where no process group exists to signal.
-
-    taskkill runs by the absolute path ``shutil.which`` finds; where none is found (every host but
-    Windows) no tree killer runs, and the direct kill below is what remains, as when it fails.
-    """
-    killer = shutil.which("taskkill")
-    if killer is not None:
-        # which answers with a relative path for a relative PATH entry; the start takes it absolute.
-        killer = os.path.abspath(killer)
-        try:
-            with _start(
-                [killer, "/F", "/T", "/PID", str(process.pid)],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            ) as tree:
-                try:
-                    tree.wait(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    tree.kill()
-        except (OSError, subprocess.SubprocessError):
-            pass  # The tree killer failed to start or stop; the direct kill below is what remains.
-    process.kill()
+    """Stop a child and descendants via SystemRoot\\System32\\taskkill.exe."""
+    pid = process.pid
+    if not _valid_tree_pid(pid):
+        raise HookError(
+            f"invalid target PID {pid!r}; child process tree could not be stopped"
+        )
+    try:
+        _run_tree_killer(_system_taskkill(), pid, timeout)
+    finally:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            process.kill()
 
 
 def _stop_bounded(process, grace=None):
-    """Stop a bounded child and reap it; with ``grace``, each of the two waits takes at most that.
+    """Stop a bounded child and reap it; with ``grace``, cleanup takes at most ``2 * grace``.
 
     A stop therefore adds at most ``2 * grace`` seconds to the timeout that triggered it, which
     is what a native hook's budget reserves for it.
     """
-    _kill_bounded(process, grace=grace)
-    process.wait(timeout=5 if grace is None else grace)
+    deadline = None if grace is None else time.monotonic() + 2 * grace
+    try:
+        _kill_bounded(process, grace=grace)
+    finally:
+        limit = (
+            5
+            if deadline is None
+            else max(0.001, min(grace, deadline - time.monotonic()))
+        )
+        process.wait(timeout=limit)
 
 
 class _SharedBound:
