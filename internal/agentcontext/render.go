@@ -567,7 +567,7 @@ func projectionFrameWith(path, header string) string {
 
 // WithPriorProjectionHeader returns content, a projection CompileContent rendered for path,
 // rewritten with the pre-MD041 disable line earlier compile-context releases wrote, and
-// whether content opened with path's current header.
+// whether content opened with path's exact current header followed by a newline or EOF.
 func WithPriorProjectionHeader(path, content string) (string, bool) {
 	prefix := ""
 	for i := 0; i < len(vendorTargets); i++ {
@@ -577,11 +577,11 @@ func WithPriorProjectionHeader(path, content string) (string, bool) {
 		}
 	}
 	current := prefix + generatedDisable + "\n" + generatedNotice
-	if !strings.HasPrefix(content, current) {
+	rest, ok := strings.CutPrefix(content, current)
+	if !ok || (rest != "" && !strings.HasPrefix(rest, "\n")) {
 		return "", false
 	}
-	prior := prefix + priorGeneratedDisable + "\n" + generatedNotice
-	return prior + content[len(current):], true
+	return prefix + priorGeneratedDisable + "\n" + generatedNotice + rest, true
 }
 
 const cursorFrontmatter = "---\ndescription: Canonical agent instructions\nglobs: \"*\"\nalwaysApply: true\n---\n\n"

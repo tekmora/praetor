@@ -151,7 +151,7 @@ func assertFoldForProjectionFrame(t *testing.T, agents string, frameFor func(str
 
 	const cursor = ".cursor/rules/hiss-invariants.mdc"
 	editedCursor := frameFor(cursor) + note + "\n"
-	if only := vendorOnlyText(editedCursor, agents, agentcontext.ProjectionFrame(cursor), agentcontext.PriorProjectionFrame(cursor)); only != note {
+	if only := vendorOnlyText(editedCursor, agents, agentcontext.ProjectionFrame(cursor)); only != note {
 		t.Fatalf("Cursor vendorOnlyText = %q, want %q", only, note)
 	}
 

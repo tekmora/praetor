@@ -35,17 +35,20 @@ var (
 
 // markdownScan is the state of one pass over a document.
 type markdownScan struct {
-	lines    []string
-	offset   int
-	inFence  bool
-	marker   string // the opening fence's run of backticks or tildes while inFence
-	inList   bool
-	inTable  bool
-	disabled map[string]bool
-	initial  map[string]bool
-	stack    []map[string]bool
-	h1       int
-	findings []string
+	lines         []string
+	offset        int
+	inFence       bool
+	marker        string // the opening fence's run of backticks or tildes while inFence
+	inList        bool
+	inTable       bool
+	checkMD041    bool
+	allowPreamble bool
+	md041Done     bool
+	disabled      map[string]bool
+	initial       map[string]bool
+	stack         []map[string]bool
+	h1            int
+	findings      []string
 }
 
 // MarkdownFindings reports where md breaks the markdownlint rules Praetor's generators
@@ -73,6 +76,18 @@ func MarkdownFindings(md string) []string {
 // MarkdownFindingsWith reports where md breaks markdownlint rules with the rules in off
 // turned off at document start, simulating a repository-level markdownlint configuration.
 func MarkdownFindingsWith(md string, off ...string) []string {
+	return scanMarkdown(md, false, false, off...)
+}
+
+// MarkdownFindingsMD041 reports MarkdownFindings alongside MD041 (first-line-heading) under
+// allowPreamble, sharing one front-matter, pragma and capture/restore pass (HISS-19).
+func MarkdownFindingsMD041(md string, allowPreamble bool, off ...string) []string {
+	return scanMarkdown(md, true, allowPreamble, off...)
+}
+
+// scanMarkdown runs one bounded rule pass over md.
+func scanMarkdown(md string, checkMD041, allowPreamble bool, off ...string) []string {
+	md = strings.ReplaceAll(md, "\r\n", "\n")
 	lines := strings.Split(strings.TrimSuffix(md, "\n"), "\n")
 	if len(lines) > maxMarkdownLines {
 		return []string{fmt.Sprintf("document exceeds %d lines", maxMarkdownLines)}
@@ -83,10 +98,12 @@ func MarkdownFindingsWith(md string, off ...string) []string {
 		disabled[rule] = true
 	}
 	scan := &markdownScan{
-		lines:    lines[start:],
-		offset:   start,
-		disabled: disabled,
-		initial:  cloneRules(disabled),
+		lines:         lines[start:],
+		offset:        start,
+		checkMD041:    checkMD041,
+		allowPreamble: allowPreamble,
+		disabled:      disabled,
+		initial:       cloneRules(disabled),
 	}
 	if !strings.HasSuffix(md, "\n") || strings.HasSuffix(md, "\n\n") {
 		scan.report(len(scan.lines)-1, "MD047", "document must end with exactly one newline")
@@ -148,22 +165,49 @@ func (s *markdownScan) line(i int) {
 	if s.inFence {
 		return
 	}
-	if m := markdownDisable.FindStringSubmatch(text); m != nil {
-		s.toggle(m[1] == "disable", strings.Fields(m[2]))
+	s.pragma(text)
+	if s.blank(i) && !s.empty(i) {
+		// A comment-only line separates blocks the way a blank line does.
+		s.inList = false
+		return
 	}
-	if m := markdownScope.FindStringSubmatch(text); m != nil {
+	s.firstHeading(i, text)
+	s.structure(i, text)
+}
+
+// pragma applies a markdownlint disable, enable, capture or restore comment on text.
+func (s *markdownScan) pragma(text string) {
+	trimmed := strings.TrimSpace(text)
+	if m := markdownDisable.FindStringSubmatch(trimmed); m != nil {
+		s.toggle(m[1] == "disable", strings.Fields(m[2]))
+		return
+	}
+	if m := markdownScope.FindStringSubmatch(trimmed); m != nil {
 		if m[1] == "capture" {
 			s.capture()
 		} else {
 			s.restore()
 		}
 	}
-	if s.blank(i) && !s.empty(i) {
-		// A comment-only line separates blocks the way a blank line does.
-		s.inList = false
+}
+
+// firstHeading applies MD041 (first-line-heading) when checkMD041 is enabled.
+func (s *markdownScan) firstHeading(i int, text string) {
+	if !s.checkMD041 || s.md041Done || s.blank(i) {
 		return
 	}
-	s.structure(i, text)
+	trimmed := strings.TrimSpace(text)
+	if markdownHeading.MatchString(trimmed) {
+		if !strings.HasPrefix(trimmed, "# ") {
+			s.report(i, "MD041", "first line in a file should be a top-level heading")
+		}
+		s.md041Done = true
+		return
+	}
+	if !s.allowPreamble {
+		s.report(i, "MD041", "first line in a file should be a top-level heading")
+		s.md041Done = true
+	}
 }
 
 // lineLength applies MD013 as markdownlint's relaxed pattern `^.{79}.*\s.*$` does: a line
@@ -203,10 +247,12 @@ func (s *markdownScan) fenceLine(marker, rest string) bool {
 
 // fence applies MD031 to an opening or closing fence line whose run is marker.
 func (s *markdownScan) fence(i int, marker string) {
-	if !s.inFence && !s.blank(i-1) {
-		s.report(i, "MD031", "fence must follow a blank line")
-	}
-	if s.inFence && !s.blank(i+1) {
+	if !s.inFence {
+		s.firstHeading(i, marker)
+		if !s.blank(i - 1) {
+			s.report(i, "MD031", "fence must follow a blank line")
+		}
+	} else if !s.blank(i + 1) {
 		s.report(i, "MD031", "fence must be followed by a blank line")
 	}
 	s.inFence = !s.inFence
@@ -244,7 +290,7 @@ func (s *markdownScan) restore() {
 // toggle applies a disable or enable comment; no rule names means every rule.
 func (s *markdownScan) toggle(disable bool, rules []string) {
 	if len(rules) == 0 {
-		rules = []string{"MD012", "MD013", "MD022", "MD025", "MD031", "MD032", "MD058"}
+		rules = []string{"MD012", "MD013", "MD022", "MD025", "MD031", "MD032", "MD041", "MD058"}
 	}
 	for i := 0; i < len(rules); i++ {
 		s.disabled[rules[i]] = disable

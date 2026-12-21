@@ -57,8 +57,7 @@ func foldAuthoredVendorContext(ctx context.Context, s *adoptSession, clients []s
 		if !found || prior.isPriorProjection(paths[i], before) {
 			continue
 		}
-		if block := vendorOnlyText(string(before), text+"\n"+harness,
-			agentcontext.ProjectionFrame(paths[i]), agentcontext.PriorProjectionFrame(paths[i])); block != "" {
+		if block := vendorOnlyText(string(before), text+"\n"+harness, agentcontext.ProjectionFrame(paths[i])); block != "" {
 			text = appendFold(text, paths[i], block)
 			folded = append(folded, paths[i])
 		}
@@ -95,27 +94,19 @@ func (s *adoptSession) agentsSource(ctx context.Context) ([]byte, bool, error) {
 	return data, exists, nil
 }
 
-// addFrameLines adds every non-empty trimmed line of frames to have.
-func addFrameLines(have map[string]bool, frames []string) {
-	for i := 0; i < len(frames) && i < maxTranspileTargets; i++ {
-		for line := range lineSet(frames[i]) {
-			have[line] = true
-		}
-	}
-}
-
 // vendorOnlyText returns the text of vendor, a vendor context file, that agents lacks. A file a
 // person wrote counts whole, unless every line of it already stands in agents. A compiled
 // projection someone edited counts only for its lines agents lacks, without the comment lines
-// and the lines of frames (agentcontext.ProjectionFrame and PriorProjectionFrame)
-// compile-context writes, so the projection's own frame, the Cursor frontmatter and both the
-// prior MD013-only and current MD013+MD041 headers included, is never folded.
-func vendorOnlyText(vendor, agents string, frames ...string) string {
+// and the lines of frame (agentcontext.ProjectionFrame) compile-context writes, so the
+// projection's own frame, the Cursor frontmatter included, is never folded.
+func vendorOnlyText(vendor, agents, frame string) string {
 	vendor = strings.ReplaceAll(vendor, "\r\n", "\n")
 	compiled := agentcontext.IsCompiledProjection(vendor)
 	have := lineSet(agents)
 	if compiled {
-		addFrameLines(have, frames)
+		for line := range lineSet(frame) {
+			have[line] = true
+		}
 	}
 	lines := strings.Split(vendor, "\n")
 	missing := make([]string, 0, len(lines))

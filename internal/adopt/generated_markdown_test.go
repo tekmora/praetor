@@ -2,7 +2,6 @@ package adopt
 
 import (
 	"context"
-	"fmt"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -227,58 +226,6 @@ func TestHarnessLintScopeStaysInsideTheHarnessBoundary(t *testing.T) {
 	}
 }
 
-const maxProjectionLintLines = 2048
-
-// applyMD041Pragma updates MD041 disable state from a single-line HTML markdownlint comment.
-func applyMD041Pragma(trimmed string, disabled bool) bool {
-	inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(trimmed, "<!--"), "-->"))
-	fields := strings.Fields(inner)
-	if len(fields) == 0 {
-		return disabled
-	}
-	if fields[0] != "markdownlint-disable" && fields[0] != "markdownlint-enable" {
-		return disabled
-	}
-	if len(fields) == 1 || slices.Contains(fields[1:], "MD041") {
-		return fields[0] == "markdownlint-disable"
-	}
-	return disabled
-}
-
-// md041Finding checks markdownlint MD041 (first-line-heading) after optional YAML front matter.
-func md041Finding(md string, allowPreamble bool) string {
-	lines := strings.Split(strings.TrimSuffix(strings.ReplaceAll(md, "\r\n", "\n"), "\n"), "\n")
-	start, _ := util.FrontMatterEnd(lines, maxProjectionLintLines)
-	disabled := false
-	for i := start; i < len(lines) && i < maxProjectionLintLines; i++ {
-		trimmed := strings.TrimSpace(lines[i])
-		if trimmed == "" {
-			continue
-		}
-		if strings.HasPrefix(trimmed, "<!--") && strings.HasSuffix(trimmed, "-->") {
-			disabled = applyMD041Pragma(trimmed, disabled)
-			continue
-		}
-		if strings.HasPrefix(trimmed, "# ") || disabled {
-			return ""
-		}
-		if allowPreamble && !strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		return fmt.Sprintf("line %d: MD041 first line in a file should be a top-level heading (%q)", i+1, trimmed)
-	}
-	return ""
-}
-
-// projectionMarkdownFindings combines testsupport.MarkdownFindings with MD041 under allowPreamble.
-func projectionMarkdownFindings(md string, allowPreamble bool) []string {
-	findings := testsupport.MarkdownFindings(md)
-	if f := md041Finding(md, allowPreamble); f != "" {
-		findings = append(findings, f)
-	}
-	return findings
-}
-
 // pinnedRepoMarkdownlintConfig verifies tools/markdownlint/markdownlint-cli2.yaml enables defaults and MD041.
 func pinnedRepoMarkdownlintConfig(t *testing.T, defaultMD041 bool) string {
 	t.Helper()
@@ -336,7 +283,7 @@ func TestCompileContextProjectionsPassDefaultMarkdownlint_3D(t *testing.T) {
 		}
 		for _, f := range res.Files {
 			for _, allowPreamble := range []bool{false, true} {
-				if findings := projectionMarkdownFindings(f.Content, allowPreamble); len(findings) != 0 {
+				if findings := testsupport.MarkdownFindingsMD041(f.Content, allowPreamble); len(findings) != 0 {
 					t.Errorf("%s %s (allowPreamble=%v) breaks markdownlint: %v\n%s", label, f.RelativePath, allowPreamble, findings, f.Content)
 				}
 			}
@@ -356,7 +303,7 @@ func assertPriorHeaderFailsMD041(t *testing.T) {
 		if f.RelativePath != "CLAUDE.md" && f.RelativePath != ".gemini/GEMINI.md" {
 			continue
 		}
-		findings := strings.Join(projectionMarkdownFindings(priorMD013OnlyProjection(f.Content), false), "\n")
+		findings := strings.Join(testsupport.MarkdownFindingsMD041(priorMD013OnlyProjection(f.Content), false), "\n")
 		if !strings.Contains(findings, "MD041") {
 			t.Errorf("prior MD013-only %s did not fail default MD041: %s", f.RelativePath, findings)
 		}
@@ -369,7 +316,7 @@ func assertPriorHeaderFailsMD041(t *testing.T) {
 		if f.RelativePath == ".github/copilot-instructions.md" {
 			continue
 		}
-		findings := strings.Join(projectionMarkdownFindings(priorMD013OnlyProjection(f.Content), true), "\n")
+		findings := strings.Join(testsupport.MarkdownFindingsMD041(priorMD013OnlyProjection(f.Content), true), "\n")
 		if !strings.Contains(findings, "MD041") {
 			t.Errorf("prior MD013-only %s with client section did not fail repo MD041: %s", f.RelativePath, findings)
 		}

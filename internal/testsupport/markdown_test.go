@@ -220,3 +220,41 @@ func TestMarkdownTableRowsUnderHeading_3D(t *testing.T) {
 		t.Fatalf("CRLF rows length %d differs from LF length %d", len(crlfGot), len(got))
 	}
 }
+
+// TestMarkdownFindingsMD041_3D covers positive, negative and boundary MD041 checks via markdownScan.
+func TestMarkdownFindingsMD041_3D(t *testing.T) {
+	cleanCases := []struct {
+		name     string
+		doc      string
+		preamble bool
+		off      []string
+	}{
+		{"h1-first", "# Heading\n\nBody.\n", false, nil},
+		{"preamble-before-h1", "Preamble.\n\n# Heading\n\nBody.\n", true, nil},
+		{"preamble-only", "@AGENTS.md\n", true, nil},
+		{"frontmatter-plus-disable", "---\nalwaysApply: true\n---\n\n<!-- markdownlint-disable MD013 MD041 -->\n\n@AGENTS.md\n", false, nil},
+		{"bare-disable-crlf", "<!-- markdownlint-disable -->\r\n\r\n@AGENTS.md\r\n", false, nil},
+		{"repo-off", "@AGENTS.md\n", false, []string{"MD041"}},
+	}
+	for _, tc := range cleanCases {
+		if findings := MarkdownFindingsMD041(tc.doc, tc.preamble, tc.off...); len(findings) != 0 {
+			t.Errorf("%s: unexpected findings %v", tc.name, findings)
+		}
+	}
+	failCases := []struct {
+		name     string
+		doc      string
+		preamble bool
+	}{
+		{"pointer-default", "<!-- markdownlint-disable MD013 -->\n\n@AGENTS.md\n", false},
+		{"h2-after-preamble", "@AGENTS.md\n\n## Section\n\nBody.\n", true},
+		{"fence-first", "```bash\necho ok\n```\n", false},
+		{"restored-before-h2", "<!-- markdownlint-capture -->\n<!-- markdownlint-disable MD041 -->\n<!-- markdownlint-restore -->\n\n## Section\n\nBody.\n", true},
+	}
+	for _, tc := range failCases {
+		findings := strings.Join(MarkdownFindingsMD041(tc.doc, tc.preamble), "\n")
+		if !strings.Contains(findings, "MD041") {
+			t.Errorf("%s: expected MD041 finding, got %q", tc.name, findings)
+		}
+	}
+}

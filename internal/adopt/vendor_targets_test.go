@@ -252,7 +252,53 @@ func TestAdopt_PriorHeaderProjectionsSynchronizedWithoutBackup(t *testing.T) {
 		t.Fatalf("backup root created for unedited prior-header projections: %v", err)
 	}
 	requireCurrentVendorPointers(t, repoPath)
+	assertHandEditedHeaderVariantsReplacedWithBackup(t, repoPath, source)
 	assertEditedPriorHeaderProjectionFoldsAndBacksUp(t)
+}
+
+// assertHandEditedHeaderVariantsReplacedWithBackup verifies non-exact header edits back up and replace.
+func assertHandEditedHeaderVariantsReplacedWithBackup(t *testing.T, repoPath, source string) {
+	t.Helper()
+	const currentDisable = "<!-- markdownlint-disable MD013 MD041 -->"
+	full := filepath.Join(repoPath, vendorContextFile)
+	current := mustRead(t, full)
+	prior, ok := agentcontext.WithPriorProjectionHeader(vendorContextFile, current)
+	if !ok {
+		t.Fatal("CLAUDE.md did not open with current header")
+	}
+	agentsBefore := mustRead(t, filepath.Join(repoPath, agentsFile))
+	variants := []struct {
+		name string
+		body string
+	}{
+		{"disable-md013-md041-md033", strings.Replace(current, currentDisable, "<!-- markdownlint-disable MD013 MD041 MD033 -->", 1)},
+		{"disable-md041-md013-swapped", strings.Replace(current, currentDisable, "<!-- markdownlint-disable MD041 MD013 -->", 1)},
+		{"disable-md041-only", strings.Replace(current, currentDisable, "<!-- markdownlint-disable MD041 -->", 1)},
+		{"bare-markdownlint-disable", strings.Replace(current, currentDisable, "<!-- markdownlint-disable -->", 1)},
+		{"extra-comment-above-header", "<!-- hand-added comment -->\n" + current},
+		{"extra-comment-above-prior-header", "<!-- hand-added comment -->\n" + prior},
+		{"tampered-notice-line", strings.Replace(current, "DO NOT EDIT DIRECTLY. -->", "DO NOT EDIT DIRECTLY. --> trailing", 1)},
+	}
+	for _, tc := range variants {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.body == current || tc.body == prior {
+				t.Fatalf("variant %s matched canonical current or prior text", tc.name)
+			}
+			mustWrite(t, full, tc.body)
+			rep := readoptWith(t, repoPath, source, AdoptOptions{})
+			entry := replacedEntry(t, rep, vendorContextFile)
+			if len(rep.Replaced()) != 1 {
+				t.Fatalf("replaced = %+v, want only %s", rep.Replaced(), vendorContextFile)
+			}
+			if got := mustRead(t, backupNamedIn(t, repoPath, entry.Details)); got != tc.body {
+				t.Fatalf("backup = %q, want %q", got, tc.body)
+			}
+			if mustRead(t, filepath.Join(repoPath, agentsFile)) != agentsBefore {
+				t.Fatal("comment-only header edit mutated AGENTS.md")
+			}
+			requireCurrentVendorPointers(t, repoPath)
+		})
+	}
 }
 
 // assertEditedPriorHeaderProjectionFoldsAndBacksUp checks an adopter edit on an old-header file.

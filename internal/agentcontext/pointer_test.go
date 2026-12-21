@@ -127,22 +127,62 @@ func TestProjectionFrameReadersAcceptPriorAndCurrentHeaders_3D(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, f := range res.Files {
-		target := vendorTargets[i]
-		prior, ok := WithPriorProjectionHeader(f.RelativePath, f.Content)
-		if !ok || strings.Contains(prior, "MD041") || !strings.Contains(prior, "<!-- markdownlint-disable MD013 -->\n") {
-			t.Fatalf("%s: WithPriorProjectionHeader = (%q, %v)", f.RelativePath, prior, ok)
-		}
-		if !IsCompiledProjection(f.Content) || !IsCompiledProjection(prior) {
-			t.Errorf("%s: IsCompiledProjection rejected current or prior header", f.RelativePath)
-		}
-		if !strings.HasPrefix(ProjectionFrame(f.RelativePath), target.prefix+"<!-- markdownlint-disable MD013 MD041 -->\n") {
-			t.Errorf("%s: ProjectionFrame lacks MD013 MD041 disable", f.RelativePath)
-		}
-		if !strings.HasPrefix(PriorProjectionFrame(f.RelativePath), target.prefix+"<!-- markdownlint-disable MD013 -->\n") {
-			t.Errorf("%s: PriorProjectionFrame lacks MD013-only disable", f.RelativePath)
-		}
+		assertTargetProjectionHeaders(t, vendorTargets[i], f.Content)
+		assertPriorHeaderRefusesVariants(t, vendorTargets[i], f.Content)
 	}
 	assertProjectionFrameReaderNegatives(t)
+}
+
+// assertTargetProjectionHeaders verifies positive and EOF-boundary header rewriting for target.
+func assertTargetProjectionHeaders(t *testing.T, target vendorTarget, content string) {
+	t.Helper()
+	prior, ok := WithPriorProjectionHeader(target.path, content)
+	if !ok || strings.Contains(prior, "MD041") || !strings.Contains(prior, priorGeneratedDisable+"\n") {
+		t.Fatalf("%s: WithPriorProjectionHeader = (%q, %v)", target.path, prior, ok)
+	}
+	if !IsCompiledProjection(content) || !IsCompiledProjection(prior) {
+		t.Errorf("%s: IsCompiledProjection rejected current or prior header", target.path)
+	}
+	if !strings.HasPrefix(ProjectionFrame(target.path), target.prefix+generatedDisable+"\n") {
+		t.Errorf("%s: ProjectionFrame lacks MD013 MD041 disable", target.path)
+	}
+	if !strings.HasPrefix(PriorProjectionFrame(target.path), target.prefix+priorGeneratedDisable+"\n") {
+		t.Errorf("%s: PriorProjectionFrame lacks MD013-only disable", target.path)
+	}
+}
+
+// assertPriorHeaderRefusesVariants verifies hand-edited disable variants and tampered notices fail closed.
+func assertPriorHeaderRefusesVariants(t *testing.T, target vendorTarget, compiled string) {
+	t.Helper()
+	eofHeader := target.prefix + generatedDisable + "\n" + generatedNotice
+	wantEOF := target.prefix + priorGeneratedDisable + "\n" + generatedNotice
+	if gotEOF, okEOF := WithPriorProjectionHeader(target.path, eofHeader); !okEOF || gotEOF != wantEOF {
+		t.Fatalf("%s: EOF header WithPriorProjectionHeader = (%q, %v), want (%q, true)", target.path, gotEOF, okEOF, wantEOF)
+	}
+	cases := []struct {
+		name string
+		text string
+	}{
+		{"md013-md041-md033", strings.Replace(compiled, generatedDisable, "<!-- markdownlint-disable MD013 MD041 MD033 -->", 1)},
+		{"swapped-md041-md013", strings.Replace(compiled, generatedDisable, "<!-- markdownlint-disable MD041 MD013 -->", 1)},
+		{"md041-only", strings.Replace(compiled, generatedDisable, "<!-- markdownlint-disable MD041 -->", 1)},
+		{"bare-disable", strings.Replace(compiled, generatedDisable, "<!-- markdownlint-disable -->", 1)},
+		{"prior-md013-only", strings.Replace(compiled, generatedDisable, priorGeneratedDisable, 1)},
+		{"extra-comment-above-header", "<!-- local comment -->\n" + compiled},
+		{"extra-comment-above-disable", strings.Replace(compiled, generatedDisable, "<!-- local comment -->\n"+generatedDisable, 1)},
+		{"tampered-notice-line", strings.Replace(compiled, generatedNotice, generatedNotice+" trailing", 1)},
+		{"tampered-notice-eof", eofHeader + " trailing"},
+	}
+	for _, tc := range cases {
+		t.Run(target.client+"/"+tc.name, func(t *testing.T) {
+			if tc.text == compiled {
+				t.Fatalf("mutation produced unchanged projection")
+			}
+			if got, ok := WithPriorProjectionHeader(target.path, tc.text); ok || got != "" {
+				t.Fatalf("WithPriorProjectionHeader accepted variant: (%q, %v)", got, ok)
+			}
+		})
+	}
 }
 
 // assertProjectionFrameReaderNegatives checks authored text and unknown target paths.
