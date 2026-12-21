@@ -321,7 +321,6 @@ The hook uses an allow-list (`resolvePRTitleRepository` in `internal/agenthook/p
 
 There is no default-limit setting: `forge.pr_title_limits` contains repository records only. No configured limits means no command, environment or Git target inspection and no refusal by this rule. Settings-read failures still deny by name. Directory tracking reuses `collectGHWriteCalls` and `walkCommandWords`; shell words, flags and prefix assignments retain the shared readers. Static inspection never evaluates shell substitutions in title or repository arguments.
 
-
 Implementation and boundary evidence: `internal/agenthook/pr_title_limits.go`, `TestPRTitleLimitsPreToolPlants65And64`, `TestPRTitleLimitsResolutionAndForms`, `TestPRTitleLimitsRepositoryOrder`, `TestPRTitleLimitsEveryPreToolClient`, and `internal/config/operator_pr_title_limits_test.go`.
 
 ## Clock on every prompt
