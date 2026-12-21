@@ -253,27 +253,37 @@ build job: either through `actions/upload-artifact` in the build job paired with
 from an upstream build job), or through `subject-digest` set to `${{ needs.<job>.outputs.<id> }}`
 (optionally prefixed with `sha256:`). Any `${{ needs.<job>.outputs.<id> }}` used for the download
 `name` or `subject-digest` must be declared in that direct `needs` build job's `outputs` as a
-single `${{ steps.<step>.outputs.<name> }}` expression of a runnable step that itself builds or
-pushes (`docker/build-push-action`, `goreleaser/goreleaser-action` running `release` or `build`, a
-build command, or `docker push`, `docker buildx push`, `docker buildx imagetools create`,
-`helm push` or `oras push` after a build step); undeclared outputs, literal values, caller
-`inputs.` expressions, compound expressions and `run:` echo-only steps stay Level 2. The build job
-must run a build step before uploading or finishing: `go build`, `cargo build`, `docker build` or
+single `${{ steps.<step>.outputs.<name> }}` expression. The audit follows the referenced key. A
+download name written to `$GITHUB_OUTPUT` must match an upload by that same job. A literal name
+or one containing `${{ github.run_id }}` can establish that match. For digests the audit recognises
+the `digest` output of `docker/build-push-action`, a standalone push of a literal target after a
+build, or a direct checksum of the file named by `go build -o`. For example, after
+`go build -o dist/app ./cmd/standardsctl` the same step can write
+`echo "sum=sha256:$(sha256sum dist/app | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"`.
+Missing or duplicate keys, caller-supplied values and unrecognised writes stay Level 2.
+
+The build job must run a build step before uploading or finishing. The audit recognises
+`go build`, `cargo build`, `docker build` or
 `docker buildx build`, `goreleaser release` or `build` (as a command or through
 `goreleaser/goreleaser-action`), `docker/build-push-action`, `make` running a target, or an
 `npm run build`, `pnpm build` or `yarn build`. A bare `make`, and `make` with `--version`, `-n` or
 another option that only prints or checks, builds nothing the audit can rely on
 (`TestMeasureProvenanceNeedsAMakeTarget`). Because a called workflow shares its caller's workflow
 run and [`github` context](https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations),
-any artefact from outside an upstream build job (an unmatched or colliding artifact name from the
-caller, a caller job invoking another reusable workflow, or a racing sibling job outside `needs`; a
-bare or wildcard-leading `download-artifact`; another `run-id` or `repository`; a caller `inputs.`
-digest; or an `actions/download-artifact` or `gh run download` in the build job before uploading)
-stays Level 2. So does an `actions/cache` or `actions/cache/restore` step in the build job before
-the upload whose `path` overlaps the attestation's subjects, or any cache restore in the build job
-before a digest attestation (`TestMeasureProvenanceCountsACacheRestoreOfTheAttestedFiles`). The
-build step is recognised by its command, not by what it produces, so `make lint` in the build job
-counts as a build.
+the audit checks for colliding uploads from the caller, other reusable calls and racing sibling
+jobs. Unread upstream reusable calls count as potential uploads. A download without a name or
+literal pattern prefix, or one specifying `artifact-ids`, `run-id` or `repository`, stays Level 2.
+So does a build job that imports files with `actions/download-artifact` or `gh run download`
+before uploading. Each positive subject
+must fall inside a known download directory. Downloading into `dist/built` cannot establish the
+origin of `dist/**/*.tar.gz`. Unresolved path expressions stay Level 2.
+
+The audit compares each `actions/cache` or `actions/cache/restore` path with the upload sources
+in the build job. Restoring `staging` and uploading it stays Level 2 even when the attestation
+job downloads it into `dist`. A disjoint dependency cache remains eligible. Any restore in the
+build job rules out a digest attestation at Level 3
+(`TestMeasureProvenanceCountsACacheRestoreOfTheAttestedFiles`). The audit recognises a build
+by its command, so even `make lint` in the build job counts as a build.
 
 The SLSA generator's `generator_generic_slsa3.yml` is credited Level 3 although the caller's job
 builds the artefacts and hands the generator their digests (`base64-subjects`), the shape that

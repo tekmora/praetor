@@ -3,6 +3,7 @@ package forge
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -155,11 +156,106 @@ func TestMeasureProvenanceIsolatesLevel3SigningFromBuild(t *testing.T) {
 		level3OutputNegativeCases(),
 		level3PermissionNegativeCases(),
 		level3SiblingRaceNegativeCases(),
+		level3OutputOriginCases(),
+		level3SelectionCases(),
+		level3TransferPathCases(),
+		level3CollisionBoundCases(),
 	}
 	for i := 0; i < len(groups); i++ {
 		for name, tc := range groups[i] {
 			t.Run(name, func(t *testing.T) { assertIsolationCase(t, tc) })
 		}
+	}
+}
+
+func level3OutputOriginCases() map[string]isolationProvenanceCase {
+	digest := func(step, key string) string {
+		return digestIsolatedWorkflow("    outputs:\n      digest: ${{ steps.build.outputs."+key+" }}\n",
+			"      - id: build\n        "+step+"\n", "${{ needs.build.outputs.digest }}")
+	}
+	const script = "run: |\n          go build ./...\n          echo \"digest=${{ inputs.digest }}\" >> \"$GITHUB_OUTPUT\""
+	const docker = "uses: docker/build-push-action@v7"
+	const hash = "run: |\n          go build -o dist/app ./cmd/app\n          echo \"sum=sha256:$(sha256sum dist/app | cut -d' ' -f1)\" >> \"$GITHUB_OUTPUT\""
+	named := func(value string) string {
+		base := isolatedWorkflow("      - id: build\n        run: |\n          make dist\n"+
+			"          echo \"artifact="+value+"\" >> \"$GITHUB_OUTPUT\"\n"+uploadDistStep,
+			strings.Replace(downloadDistStep, "name: dist", "name: ${{ needs.build.outputs.name }}", 1)+attestStep)
+		return strings.Replace(base, "    steps:", "    outputs:\n      name: ${{ steps.build.outputs.artifact }}\n    steps:", 1)
+	}
+	caller := strings.Replace(buildsInTheCallerRelease, "name: dist", "name: caller-dist", 1)
+	return map[string]isolationProvenanceCase{
+		"caller digest written by build":   {reusable: digest(script, "digest"), level: SLSABuildL2, reason: importedAttestation},
+		"indirect digest written by build": {reusable: digest(strings.Replace(script, "${{ inputs.digest }}", "$DIGEST", 1), "digest"), level: SLSABuildL2, reason: importedAttestation},
+		"unwritten key on build":           {reusable: digest(script, "other"), level: SLSABuildL2, reason: unbuiltAttestation},
+		"wrong action output":              {reusable: digest(docker, "metadata"), level: SLSABuildL2, reason: unbuiltAttestation},
+		"build action digest key":          {reusable: digest(docker, "digest"), level: SLSABuildL3},
+		"hash of built file":               {reusable: digest(hash, "sum"), level: SLSABuildL3},
+		"hash of unrelated file":           {reusable: digest(strings.Replace(hash, "sha256sum dist/app", "sha256sum other", 1), "sum"), level: SLSABuildL2, reason: importedAttestation},
+		"output selects caller upload":     {caller: caller, reusable: named("caller-dist"), level: SLSABuildL2, reason: importedAttestation},
+		"output selects own upload":        {caller: caller, reusable: named("dist"), level: SLSABuildL3},
+		"output lacks matching upload":     {reusable: named("another"), level: SLSABuildL2, reason: importedAttestation},
+		"output reused as upload name":     {reusable: strings.Replace(named("dist"), "name: dist", "name: ${{ steps.build.outputs.artifact }}", 1), level: SLSABuildL3},
+		"duplicate output write":           {reusable: named("dist\" >> \"$GITHUB_OUTPUT\"\n          echo \"artifact=dist"), level: SLSABuildL2, reason: unbuiltAttestation},
+		"distinct output keys":             {reusable: named("dist\" >> \"$GITHUB_OUTPUT\"\n          echo \"other=logs"), level: SLSABuildL3},
+	}
+}
+
+func level3SelectionCases() map[string]isolationProvenanceCase {
+	upload := strings.Replace(uploadDistStep, "name: dist", "name: dist-linux", 1)
+	download := strings.Replace(downloadDistStep, "name: dist", "pattern: dist-*", 1)
+	base := isolatedWorkflow("      - run: make dist\n"+upload, download+attestStep)
+	ids := strings.Replace(base, "pattern: dist-*", "pattern: dist-*\n          artifact-ids: ${{ inputs.ids }}", 1)
+	prep := strings.Replace(base, "needs: [build]", "needs: [build, prep]", 1) + "  prep:\n    permissions: {}\n"
+	return map[string]isolationProvenanceCase{
+		"ids override pattern":     {reusable: ids, level: SLSABuildL2, reason: importedAttestation},
+		"pattern alone":            {reusable: base, level: SLSABuildL3},
+		"dynamic download pattern": {reusable: strings.Replace(base, "pattern: dist-*", "pattern: dist-${{ inputs.pattern }}", 1), level: SLSABuildL2, reason: importedAttestation},
+		"unknown upstream call":    {reusable: prep + "    uses: ./.github/workflows/prepare.yml\n", level: SLSABuildL2, reason: importedAttestation},
+		"known upstream steps":     {reusable: prep + "    runs-on: ubuntu-latest\n    steps:\n      - run: echo ready\n", level: SLSABuildL3},
+	}
+}
+
+func level3TransferPathCases() map[string]isolationProvenanceCase {
+	build := "      - run: make dist\n" + strings.Replace(uploadDistStep, "path: dist", "path: staging", 1)
+	cached := func(path string) string {
+		return isolatedWorkflow("      - uses: actions/cache/restore@v5\n        with:\n          key: cached\n          path: "+path+"\n"+build, downloadDistStep+attestStep)
+	}
+	transfer := func(dir, subject string) string {
+		return isolatedWorkflow(build, "      - uses: actions/checkout@v7\n"+
+			strings.Replace(downloadDistStep, "path: dist", "path: "+dir, 1)+strings.Replace(attestStep, "dist/*.tar.gz", subject, 1))
+	}
+	return map[string]isolationProvenanceCase{
+		"cache at upload source":      {reusable: cached("staging"), level: SLSABuildL2, reason: importedAttestation},
+		"cache outside upload source": {reusable: cached("vendor"), level: SLSABuildL3},
+		"cache only at destination":   {reusable: cached("dist"), level: SLSABuildL3},
+		"expression upload source":    {reusable: strings.Replace(cached("vendor"), "path: staging", "path: ${{ inputs.path }}", 1), level: SLSABuildL2, reason: importedAttestation},
+		"unresolved cache source":     {reusable: cached("other/${{ inputs.dir }}"), level: SLSABuildL2, reason: importedAttestation},
+		"ancestor subject glob":       {reusable: transfer("dist/built", "dist/**/*.tar.gz"), level: SLSABuildL2, reason: unbuiltAttestation},
+		"descendant subject glob":     {reusable: transfer("dist", "dist/built/*.tar.gz"), level: SLSABuildL3},
+		"expression download":         {reusable: transfer("${{ runner.temp }}/safe", "dist/*.tar.gz"), level: SLSABuildL2, reason: unbuiltAttestation},
+		"literal workspace download":  {reusable: transfer(".", "dist/*.tar.gz"), level: SLSABuildL3},
+		"expression subject":          {reusable: transfer("dist", "dist/${{ inputs.file }}"), level: SLSABuildL2, reason: unbuiltAttestation},
+		"glob parent traversal":       {reusable: transfer("dist", "dist/**/../../file"), level: SLSABuildL2, reason: unbuiltAttestation},
+		"missing subject":             {reusable: transfer("dist", "''"), level: SLSABuildL2, reason: unbuiltAttestation},
+		"late uncovered subject":      {reusable: transfer("dist", strings.Repeat("dist/file,", maxRunScriptFields)+"other/file"), level: SLSABuildL2, reason: unbuiltAttestation},
+	}
+}
+
+// Put the last caller upload just beyond the old diagnostic limit.
+func level3CollisionBoundCases() map[string]isolationProvenanceCase {
+	var jobs strings.Builder
+	for i := 0; i <= maxUncreditedCalls && i < (maxJobsPerFile-1)*maxStepsPerJob; i++ {
+		if i%maxStepsPerJob == 0 {
+			fmt.Fprintf(&jobs, "  prep%03d:\n    runs-on: ubuntu-latest\n    steps:\n", i/maxStepsPerJob)
+		}
+		fmt.Fprintf(&jobs, "      - uses: actions/upload-artifact@v7\n        with: {name: log%d, path: logs}\n", i)
+	}
+	caller := reusableJob("./.github/workflows/attest.yml") + jobs.String()
+	collision := strings.Replace(caller, fmt.Sprintf("name: log%d,", maxUncreditedCalls), "name: dist,", 1)
+	base := isolatedWorkflow("      - run: make dist\n"+uploadDistStep, downloadDistStep+attestStep)
+	return map[string]isolationProvenanceCase{
+		"late caller collision":       {caller: collision, reusable: base, level: SLSABuildL2, reason: importedAttestation},
+		"late disjoint caller upload": {caller: caller, reusable: base, level: SLSABuildL3},
 	}
 }
 
@@ -588,9 +684,8 @@ func TestMeasureProvenanceNeedsAMakeTarget(t *testing.T) {
 // A cache restore of the files a reusable workflow attests brings in what an earlier run built,
 // like a download (review of #330). Positive: a cache outside the workspace or of another
 // directory leaves the attestation Level 3. Negative: a cache of the attested directory, or of a
-// file below the attested pattern, makes it Level 2 and names the reason. Boundary: an
-// attestation by digest, or of a workspace-wide pattern, cannot be told apart from the cache, so
-// any restore makes it Level 2.
+// file below the upload pattern, makes it Level 2 and names the reason. A workspace-wide
+// subject outside the download stays Level 2 even when the cache misses the upload.
 func TestMeasureProvenanceCountsACacheRestoreOfTheAttestedFiles(t *testing.T) {
 	cache := func(action, path string) string {
 		return "      - uses: " + action + "\n        with:\n          key: k\n          path: " + path + "\n"
@@ -600,32 +695,18 @@ func TestMeasureProvenanceCountsACacheRestoreOfTheAttestedFiles(t *testing.T) {
 		cache("actions/cache@v5", "node_modules")+"      - id: push\n        uses: docker/build-push-action@v7\n",
 		"${{ needs.build.outputs.digest }}")
 	attestAll := "      - uses: actions/attest-build-provenance@v4\n        with:\n          subject-path: '*.tar.gz'\n"
-	cases := map[string]struct {
-		reusable string
-		level    int
-	}{
-		"a module cache outside the workspace":      {isolatedWorkflow(cache("actions/cache@v5", "~/go/pkg/mod")+build+uploadDistStep, downloadDistStep+attestStep), SLSABuildL3},
-		"a cache of another directory":              {isolatedWorkflow(cache("actions/cache/restore@v5", "node_modules")+build+uploadDistStep, downloadDistStep+attestStep), SLSABuildL3},
-		"a cache of the attested directory":         {isolatedWorkflow(cache("actions/cache/restore@v5", "dist")+build+uploadDistStep, downloadDistStep+attestStep), SLSABuildL2},
-		"a cache of a file below the pattern":       {isolatedWorkflow(cache("actions/cache@v5", "./dist/app.tar.gz")+build+uploadDistStep, downloadDistStep+attestStep), SLSABuildL2},
-		"an attestation by digest after a cache":    {digestBuild, SLSABuildL2},
-		"a workspace-wide pattern after a cache":    {isolatedWorkflow(cache("actions/cache@v5", "vendor")+build+uploadDistStep, downloadDistStep+attestAll), SLSABuildL2},
-		"a cache restore after the upload":          {isolatedWorkflow(build+uploadDistStep+cache("actions/cache/restore@v5", "dist"), downloadDistStep+attestStep), SLSABuildL3},
-		"a negated cache path excludes the subject": {isolatedWorkflow(cache("actions/cache@v5", "'!dist'")+build+uploadDistStep, downloadDistStep+attestStep), SLSABuildL3},
+	cases := map[string]isolationProvenanceCase{
+		"a module cache outside the workspace":      {reusable: isolatedWorkflow(cache("actions/cache@v5", "~/go/pkg/mod")+build+uploadDistStep, downloadDistStep+attestStep), level: SLSABuildL3},
+		"a cache of another directory":              {reusable: isolatedWorkflow(cache("actions/cache/restore@v5", "node_modules")+build+uploadDistStep, downloadDistStep+attestStep), level: SLSABuildL3},
+		"a cache of the attested directory":         {reusable: isolatedWorkflow(cache("actions/cache/restore@v5", "dist")+build+uploadDistStep, downloadDistStep+attestStep), level: SLSABuildL2, reason: importedAttestation},
+		"a cache of a file below the pattern":       {reusable: isolatedWorkflow(cache("actions/cache@v5", "./dist/app.tar.gz")+build+uploadDistStep, downloadDistStep+attestStep), level: SLSABuildL2, reason: importedAttestation},
+		"an attestation by digest after a cache":    {reusable: digestBuild, level: SLSABuildL2, reason: importedAttestation},
+		"a workspace-wide pattern after a cache":    {reusable: isolatedWorkflow(cache("actions/cache@v5", "vendor")+build+uploadDistStep, downloadDistStep+attestAll), level: SLSABuildL2, reason: unbuiltAttestation},
+		"a cache restore after the upload":          {reusable: isolatedWorkflow(build+uploadDistStep+cache("actions/cache/restore@v5", "dist"), downloadDistStep+attestStep), level: SLSABuildL3},
+		"a negated cache path excludes the subject": {reusable: isolatedWorkflow(cache("actions/cache@v5", "'!dist'")+build+uploadDistStep, downloadDistStep+attestStep), level: SLSABuildL3},
 	}
 	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			got := measure(t, map[string]string{
-				releaseWorkflow:                reusableJob("./.github/workflows/attest.yml"),
-				".github/workflows/attest.yml": tc.reusable,
-			})
-			if got.Level != tc.level {
-				t.Fatalf("MeasureProvenance = %+v; want Level %d", got, tc.level)
-			}
-			if tc.level == SLSABuildL2 && !strings.Contains(strings.Join(got.Uncredited, "\n"), importedAttestation) {
-				t.Fatalf("Uncredited = %q; want the import named", got.Uncredited)
-			}
-		})
+		t.Run(name, func(t *testing.T) { assertIsolationCase(t, tc) })
 	}
 }
 

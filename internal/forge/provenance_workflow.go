@@ -71,6 +71,9 @@ const (
 	// maxUncreditedCalls bounds the uncredited calls one workflow records: one per job, plus
 	// one per job of each reusable workflow a job calls (HISS-02).
 	maxUncreditedCalls = maxJobsPerFile * maxJobsPerFile
+	// Each caller job can invoke a full reusable workflow. Include the attesting workflow's
+	// own siblings as well, even when every job uploads at every step.
+	maxExternalUploads = (maxJobsPerFile + 1) * maxJobsPerFile * maxStepsPerJob
 	// maxWorkflowIDBytes bounds a workflow job or output identifier (HISS-02).
 	maxWorkflowIDBytes = 128
 	// provenanceTimeout bounds one measurement (HISS-02).
@@ -404,11 +407,12 @@ func reusableUploadedNames(called reusableProvenance) []string {
 	return collectReusableUploads(called, nil)
 }
 
-// siblingUploadedNames returns artefact names uploaded by runnable jobs of called outside
-// upstreamNeeds that do not depend on attestID and therefore race in the workflow run.
+// siblingUploadedNames excludes upstream step jobs judged by matchingUploads. Upstream
+// reusable calls have no parsed steps, so keep their unknown uploads in the collision set.
 func siblingUploadedNames(called reusableProvenance, attestID string, upstreamNeeds []string) []string {
 	return collectReusableUploads(called, func(id string) bool {
-		return id == attestID || slices.Contains(upstreamNeeds, id) || slices.Contains(upstreamJobIDs(&called.spec, id), attestID)
+		_, parsed := called.jobs[id]
+		return id == attestID || (parsed && slices.Contains(upstreamNeeds, id)) || slices.Contains(upstreamJobIDs(&called.spec, id), attestID)
 	})
 }
 
@@ -533,13 +537,12 @@ const (
 type artifactUpload struct {
 	name            string
 	built, imported bool
-	cached          []string
 }
 
 // artifactDownload records one actions/download-artifact step in a job.
 type artifactDownload struct {
 	name, pattern, path string
-	externalRun         bool
+	unresolvedSource    bool
 }
 
 // attestationCall records one GitHub provenance attestation step and the downloads before it.
@@ -549,14 +552,13 @@ type attestationCall struct {
 	downloads []artifactDownload
 }
 
-// stepOutputState classifies whether a step ID in a job belongs to a single build or push step.
-type stepOutputState uint8
+// A build output can identify an uploaded artefact or carry a digest. Neither proves the other.
+type buildOutput struct {
+	name   string
+	digest bool
+}
 
-const (
-	stepOutputUntrusted stepOutputState = iota + 1
-	stepOutputBuiltOrPushed
-	stepOutputDuplicate
-)
+type buildOutputs map[string]buildOutput
 
 // jobProvenance accumulates what the steps of one job do, in file order.
 type jobProvenance struct {
@@ -571,7 +573,7 @@ type jobProvenance struct {
 	uploads      []artifactUpload
 	downloads    []artifactDownload
 	attestations []attestationCall
-	stepOutputs  map[string]stepOutputState
+	stepOutputs  map[string]buildOutputs
 	// signedProvenance: a cosign attestation of an SLSA provenance type, or of a statement this
 	// tool's provenance command wrote earlier in the job.
 	signedProvenance bool
@@ -581,29 +583,93 @@ type jobProvenance struct {
 	cosign    bool
 }
 
-// recordStepOutput records whether a runnable step's ID produced outputs from a build or push step.
-func (j *jobProvenance) recordStepOutput(rawID string, buildsOrPushes bool) {
+// recordStepOutputs keeps only outputs of a uniquely identified step, including when a
+// duplicate step writes no outputs.
+func (j *jobProvenance) recordStepOutputs(rawID string, outputs buildOutputs) {
 	id := strings.TrimSpace(rawID)
 	if id == "" {
 		return
 	}
 	if j.stepOutputs == nil {
-		j.stepOutputs = make(map[string]stepOutputState)
+		j.stepOutputs = make(map[string]buildOutputs)
 	}
 	if _, exists := j.stepOutputs[id]; exists {
-		j.stepOutputs[id] = stepOutputDuplicate
-		return
+		outputs = nil
 	}
-	if buildsOrPushes {
-		j.stepOutputs[id] = stepOutputBuiltOrPushed
-		return
-	}
-	j.stepOutputs[id] = stepOutputUntrusted
+	j.stepOutputs[id] = outputs
 }
 
-// hasBuildOrPushStep reports whether stepID uniquely identifies a runnable build or push step.
-func (j jobProvenance) hasBuildOrPushStep(stepID string) bool {
-	return j.stepOutputs[stepID] == stepOutputBuiltOrPushed
+// scriptBuildOutputs accepts a build followed only by simple output writes. Unknown
+// commands could change the file or overwrite an earlier key.
+func scriptBuildOutputs(fields []string, built, pushed bool) buildOutputs {
+	first := commandSegment(fields)
+	if pushed && standalonePush(fields) {
+		return buildOutputs{"digest": {digest: true}}
+	}
+	if !built || !runsBuild(first) {
+		return nil
+	}
+	outputs := make(buildOutputs)
+	for i := len(first); i < len(fields) && i < maxRunScriptFields; {
+		if fields[i] != ";" {
+			return nil
+		}
+		cmd := commandSegment(fields[i+1:])
+		if len(cmd) > 0 && !outputs.recordWrite(first, cmd) {
+			return nil
+		}
+		i += 1 + len(cmd)
+	}
+	return outputs
+}
+
+var (
+	artifactOutputName = regexp.MustCompile(`^(?:[a-zA-Z0-9_.-]|\$\{\{ *github\.run_id *}})+$`)
+	literalBuildPath   = regexp.MustCompile(`^[a-zA-Z0-9_./][a-zA-Z0-9_./-]*$`)
+	literalPushTarget  = regexp.MustCompile(`^[a-zA-Z0-9_./][a-zA-Z0-9_./:@-]*$`)
+)
+
+// Only the digest of a standalone push of one literal target retains push credit.
+func standalonePush(fields []string) bool {
+	for i := 0; i < len(pushCommands); i++ {
+		if len(fields) == len(pushCommands[i])+1 && runsCommand(fields, pushCommands[i:i+1]) {
+			return literalPushTarget.MatchString(fields[len(fields)-1])
+		}
+	}
+	return false
+}
+
+// recordWrite recognises echo "key=value" >> "$GITHUB_OUTPUT". An unknown value
+// remains untrusted even when the script also writes another, known output.
+func (outputs buildOutputs) recordWrite(build, cmd []string) bool {
+	if len(cmd) != 4 || cmd[0] != "echo" || cmd[2] != ">>" || cmd[3] != "\"$GITHUB_OUTPUT\"" {
+		return false
+	}
+	body, quoted := strings.CutPrefix(cmd[1], "\"")
+	body, closed := strings.CutSuffix(body, "\"")
+	key, value, assigned := strings.Cut(body, "=")
+	if !quoted || !closed || !assigned || !validWorkflowID(key) {
+		return false
+	}
+	if _, duplicate := outputs[key]; duplicate {
+		return false
+	}
+	outputs[key] = classifyBuildOutput(build, value)
+	return true
+}
+
+// classifyBuildOutput accepts stable names and a checksum of the file explicitly
+// produced by the preceding go build. Arbitrary substitutions have no known origin.
+func classifyBuildOutput(build []string, value string) buildOutput {
+	if artifactOutputName.MatchString(value) {
+		return buildOutput{name: value}
+	}
+	if len(build) == 5 && build[0] == "go" && build[1] == "build" && build[2] == "-o" &&
+		literalBuildPath.MatchString(build[3]) && literalBuildPath.MatchString(build[4]) &&
+		stripSHA256Prefix(value) == "$(sha256sum "+build[3]+" | cut -d' ' -f1)" {
+		return buildOutput{digest: true}
+	}
+	return buildOutput{}
 }
 
 // evidence returns the level and signing the job's steps reach on their own.
@@ -622,8 +688,8 @@ func (j *jobProvenance) evidence() workflowEvidence {
 // GoReleaser command of it read on its own (invocations).
 func (j *jobProvenance) read(ctx context.Context, repoPath string, step *workflowStep) error {
 	if action := actionPath(step.Uses); action != "" {
-		builds, err := j.readAction(ctx, repoPath, step, action)
-		j.recordStepOutput(step.ID, builds)
+		outputs, err := j.readAction(ctx, repoPath, step, action)
+		j.recordStepOutputs(step.ID, outputs)
 		return err
 	}
 	if strings.TrimSpace(step.Run) != "" {
@@ -634,7 +700,7 @@ func (j *jobProvenance) read(ctx context.Context, repoPath string, step *workflo
 		return err
 	}
 	builds, pushes := j.readScript(fields)
-	j.recordStepOutput(step.ID, builds || (j.built && pushes))
+	j.recordStepOutputs(step.ID, scriptBuildOutputs(fields, builds, j.built && pushes))
 	calls := invocations(fields, goreleaserBinary)
 	for i := 0; i < len(calls) && i < maxRunScriptFields; i++ {
 		if err := j.readGoreleaser(ctx, repoPath, calls[i]); err != nil {
@@ -646,7 +712,7 @@ func (j *jobProvenance) read(ctx context.Context, repoPath string, step *workflo
 
 // readAction records one uses: step: GitHub's attestation actions, an artefact upload or
 // download, a cache restore, an image build, or a GoReleaser release.
-func (j *jobProvenance) readAction(ctx context.Context, repoPath string, step *workflowStep, action string) (bool, error) {
+func (j *jobProvenance) readAction(ctx context.Context, repoPath string, step *workflowStep, action string) (buildOutputs, error) {
 	if !isolatedAttestActions[action] {
 		j.hasExtraStep = true
 	}
@@ -661,11 +727,11 @@ func (j *jobProvenance) readAction(ctx context.Context, repoPath string, step *w
 		j.cached = append(j.cached, stepInputList(*step, "path")...)
 	case action == dockerBuildPushAction:
 		j.built = true
-		return true, nil
+		return buildOutputs{"digest": {digest: true}}, nil
 	case action == goreleaserActionPath:
-		return j.readGoreleaserAction(ctx, repoPath, step)
+		return nil, j.readGoreleaserAction(ctx, repoPath, step)
 	}
-	return false, nil
+	return nil, nil
 }
 
 // attest records one GitHub provenance attestation step and the downloads that preceded it.
@@ -689,10 +755,10 @@ func (j *jobProvenance) recordDownload(step workflowStep) {
 		return
 	}
 	j.downloads = append(j.downloads, artifactDownload{
-		name:        strings.TrimSpace(stepInput(step, "name")),
-		pattern:     strings.TrimSpace(stepInput(step, "pattern")),
-		path:        strings.TrimSpace(stepInput(step, "path")),
-		externalRun: strings.TrimSpace(stepInput(step, "run-id")) != "" || strings.TrimSpace(stepInput(step, "repository")) != "",
+		name:             strings.TrimSpace(stepInput(step, "name")),
+		pattern:          strings.TrimSpace(stepInput(step, "pattern")),
+		path:             strings.TrimSpace(stepInput(step, "path")),
+		unresolvedSource: stepInput(step, "artifact-ids") != "" || stepInput(step, "run-id") != "" || stepInput(step, "repository") != "",
 	})
 }
 
@@ -702,11 +768,14 @@ func (j *jobProvenance) recordUpload(step workflowStep) {
 		return
 	}
 	name := cmp.Or(strings.TrimSpace(stepInput(step, "name")), defaultArtifactName)
+	if id, key, ok := scopedOutputRef(name, "steps."); ok && j.stepOutputs[id][key].name != "" {
+		name = j.stepOutputs[id][key].name
+	}
+	sources := stepInputList(step, "path")
 	j.uploads = append(j.uploads, artifactUpload{
 		name:     name,
 		built:    j.built,
-		imported: j.imported,
-		cached:   slices.Clone(j.cached),
+		imported: j.imported || cacheImports(j.cached, sources),
 	})
 }
 
@@ -892,14 +961,14 @@ func literalPermissionScalar(node *yaml.Node) (string, bool) {
 // from a needed build job of the reusable workflow, and its subjects must come from those
 // downloads or from a needed build job's digest output.
 func (c attestationContext) callGap(att attestationCall) string {
-	paths, gap := c.downloadsGap(att.downloads, att.subjects)
+	paths, gap := c.downloadsGap(att.downloads)
 	if gap != "" {
 		return gap
 	}
-	if len(att.digests) > 0 {
+	if len(att.digests) > 0 && len(att.subjects) == 0 {
 		return c.digestsGap(att.digests)
 	}
-	if len(paths) == 0 || !downloadsCoverSubjects(paths, att.subjects) {
+	if len(att.digests) > 0 || !downloadsCoverSubjects(paths, att.subjects) {
 		return unbuiltAttestation
 	}
 	return ""
@@ -907,10 +976,10 @@ func (c attestationContext) callGap(att attestationCall) string {
 
 // downloadsGap validates every actions/download-artifact step that ran before an attestation and
 // collects the extraction paths of those downloads.
-func (c attestationContext) downloadsGap(downloads []artifactDownload, subjects []string) ([]string, string) {
+func (c attestationContext) downloadsGap(downloads []artifactDownload) ([]string, string) {
 	paths := make([]string, 0, len(downloads))
 	for i := 0; i < len(downloads) && i < maxStepsPerJob; i++ {
-		if gap := c.singleDownloadGap(downloads[i], subjects); gap != "" {
+		if gap := c.singleDownloadGap(downloads[i]); gap != "" {
 			return nil, gap
 		}
 		paths = append(paths, downloads[i].path)
@@ -920,9 +989,12 @@ func (c attestationContext) downloadsGap(downloads []artifactDownload, subjects 
 
 // singleDownloadGap checks one actions/download-artifact step against the uploads of needed
 // sibling jobs and any colliding caller or non-upstream sibling uploads.
-func (c attestationContext) singleDownloadGap(dl artifactDownload, subjects []string) string {
-	if dl.externalRun || (dl.name == "" && dl.pattern == "") {
+func (c attestationContext) singleDownloadGap(dl artifactDownload) string {
+	if dl.unresolvedSource || (dl.name == "" && dl.pattern == "") {
 		return importedAttestation
+	}
+	if !resolvedPath(dl.path) || strings.ContainsAny(dl.path, "*?[{!") {
+		return unbuiltAttestation
 	}
 	uploads, gap := c.matchingUploads(dl)
 	if gap != "" {
@@ -931,12 +1003,12 @@ func (c attestationContext) singleDownloadGap(dl artifactDownload, subjects []st
 	if len(uploads) == 0 {
 		return importedAttestation
 	}
-	return judgeMatchedUploads(uploads, subjects, c.externalUploads)
+	return judgeMatchedUploads(uploads)
 }
 
 // matchingUploads resolves the upstream sibling uploads a download-artifact step can select.
 func (c attestationContext) matchingUploads(dl artifactDownload) ([]artifactUpload, string) {
-	if dl.name != "" && dl.pattern != "" {
+	if dl.name != "" && dl.pattern != "" || strings.Contains(dl.pattern, "${{") {
 		return nil, importedAttestation
 	}
 	if dl.name != "" {
@@ -959,16 +1031,18 @@ func (c attestationContext) uploadsByName(name string) ([]artifactUpload, string
 		if !slices.Contains(c.directNeeds, needID) {
 			return nil, importedAttestation
 		}
-		if gap := c.buildStepOutputGap(needID, outputID, true); gap != "" {
+		output, gap := c.buildStepOutput(needID, outputID, true)
+		if gap != "" {
 			return nil, gap
 		}
-		uploads := c.jobs[needID].uploads
-		if len(uploads) == 0 {
-			return nil, unbuiltAttestation
+		name = output.name
+		if name == "" || !hasExactUploadName(c.jobs[needID].uploads, name) {
+			return nil, importedAttestation
 		}
-		return uploads, ""
+	} else if strings.Contains(name, "${{") {
+		return nil, importedAttestation
 	}
-	if strings.Contains(name, "${{") {
+	if anyUploadCollides(c.externalUploads, name) {
 		return nil, importedAttestation
 	}
 	uploads := c.collectUpstreamUploads(func(uploadName string) bool { return uploadNamesMayCollide(uploadName, name) })
@@ -1014,12 +1088,11 @@ func (c attestationContext) collectUpstreamUploads(match func(string) bool) []ar
 	return matched
 }
 
-// judgeMatchedUploads verifies that every matched upstream artifact upload was built without
-// external imports, cache overlap, or caller and sibling name collisions.
-func judgeMatchedUploads(uploads []artifactUpload, subjects, externalUploads []string) string {
+// judgeMatchedUploads verifies that every possible source was built without imports.
+func judgeMatchedUploads(uploads []artifactUpload) string {
 	for i := 0; i < len(uploads) && i < maxJobsPerFile*maxStepsPerJob; i++ {
 		up := uploads[i]
-		if anyUploadCollides(externalUploads, up.name) || up.imported || cacheImports(up.cached, subjects) {
+		if up.imported {
 			return importedAttestation
 		}
 		if !up.built {
@@ -1032,23 +1105,33 @@ func judgeMatchedUploads(uploads []artifactUpload, subjects, externalUploads []s
 // downloadsCoverSubjects reports whether every non-negated attested subject path or checksums
 // file falls inside at least one downloaded directory.
 func downloadsCoverSubjects(downloadPaths, subjects []string) bool {
+	if len(subjects) > maxRunScriptFields {
+		return false
+	}
 	positive := 0
 	for i := 0; i < len(subjects) && i < maxRunScriptFields; i++ {
 		if strings.HasPrefix(strings.TrimSpace(subjects[i]), "!") {
 			continue
 		}
 		positive++
-		if !anyPathOverlaps(downloadPaths, literalPrefix(subjects[i])) {
+		if !resolvedPath(subjects[i]) || !downloadContains(downloadPaths, literalPrefix(subjects[i])) {
 			return false
 		}
 	}
-	return positive > 0 || len(subjects) == 0
+	return positive > 0
 }
 
-// anyPathOverlaps reports whether any directory in dirs overlaps target under pathsOverlap.
-func anyPathOverlaps(dirs []string, target string) bool {
+// resolvedPath rejects expressions and parent segments before glob-prefix extraction
+// can discard them. Backslashes have runner-dependent path semantics.
+func resolvedPath(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	return !strings.Contains(raw, "${{") && !strings.ContainsAny(raw, "\\\r\n") && !strings.Contains("/"+raw+"/", "/../")
+}
+
+// downloadContains requires a directory equal to or above the subject's literal prefix.
+func downloadContains(dirs []string, target string) bool {
 	for i := 0; i < len(dirs) && i < maxStepsPerJob; i++ {
-		if pathsOverlap(literalPrefix(dirs[i]), target) {
+		if pathContains(literalPrefix(dirs[i]), target) {
 			return true
 		}
 	}
@@ -1057,6 +1140,9 @@ func anyPathOverlaps(dirs []string, target string) bool {
 
 // digestsGap checks every subject-digest value of an attestation step.
 func (c attestationContext) digestsGap(digests []string) string {
+	if len(digests) > maxRunScriptFields {
+		return unbuiltAttestation
+	}
 	for i := 0; i < len(digests) && i < maxRunScriptFields; i++ {
 		if gap := c.singleDigestGap(digests[i]); gap != "" {
 			return gap
@@ -1079,40 +1165,41 @@ func (c attestationContext) singleDigestGap(digest string) string {
 		return unbuiltAttestation
 	}
 	up, exists := c.jobs[needID]
-	if !exists || up.imported || cacheImports(up.cached, nil) {
+	if !exists || up.imported || len(up.cached) > 0 {
 		return importedAttestation
 	}
-	if gap := c.buildStepOutputGap(needID, outputID, false); gap != "" {
+	output, gap := c.buildStepOutput(needID, outputID, false)
+	if gap != "" {
 		return gap
 	}
-	if !up.built {
+	if !up.built || !output.digest {
 		return unbuiltAttestation
 	}
 	return ""
 }
 
-// buildStepOutputGap verifies that needID declares outputID as a single steps.<id>.outputs.<name>
-// expression produced by a runnable build or push step of needID.
-func (c attestationContext) buildStepOutputGap(needID, outputID string, emptyImports bool) string {
-	needJob, ok := c.spec.Jobs[needID]
-	if !ok {
-		return importedAttestation
-	}
+// buildStepOutput resolves a direct job output to the specific key written by a build or push.
+func (c attestationContext) buildStepOutput(needID, outputID string, emptyImports bool) (buildOutput, string) {
+	needJob := c.spec.Jobs[needID]
 	expr, declared := needJob.Outputs[outputID]
 	if !declared || strings.TrimSpace(expr) == "" {
 		if emptyImports {
-			return importedAttestation
+			return buildOutput{}, importedAttestation
 		}
-		return unbuiltAttestation
+		return buildOutput{}, unbuiltAttestation
 	}
 	if strings.Contains(expr, "inputs.") {
-		return importedAttestation
+		return buildOutput{}, importedAttestation
 	}
-	stepID, ok := stepOutputStepID(expr)
-	if !ok || !c.jobs[needID].hasBuildOrPushStep(stepID) {
-		return unbuiltAttestation
+	stepID, key, ok := scopedOutputRef(expr, "steps.")
+	output, written := c.jobs[needID].stepOutputs[stepID][key]
+	if !ok || !written {
+		return buildOutput{}, unbuiltAttestation
 	}
-	return ""
+	if output == (buildOutput{}) {
+		return buildOutput{}, importedAttestation
+	}
+	return output, ""
 }
 
 // needsOutputRef parses an expression of the form ${{ needs.<job>.outputs.<name> }} (with an
@@ -1123,12 +1210,6 @@ func needsOutputRef(raw string, allowSHA256Prefix bool) (jobID, outputID string,
 		trimmed = stripSHA256Prefix(trimmed)
 	}
 	return scopedOutputRef(trimmed, "needs.")
-}
-
-// stepOutputStepID parses a single ${{ steps.<id>.outputs.<name> }} expression and returns <id>.
-func stepOutputStepID(raw string) (string, bool) {
-	stepID, _, ok := scopedOutputRef(raw, "steps.")
-	return stepID, ok
 }
 
 // scopedOutputRef parses one ${{ <prefix><owner>.outputs.<name> }} expression into <owner>, <name>.
@@ -1248,9 +1329,12 @@ func anyUploadCollides(uploads []string, target string) bool {
 	return anyUploadMatches(uploads, func(name string) bool { return uploadNamesMayCollide(name, target) })
 }
 
-// anyUploadMatches reports whether any entry in uploads satisfies match within maxUncreditedCalls.
+// anyUploadMatches treats an unscannable collection as a possible collision.
 func anyUploadMatches(uploads []string, match func(string) bool) bool {
-	for i := 0; i < len(uploads) && i < maxUncreditedCalls; i++ {
+	if len(uploads) > maxExternalUploads {
+		return true
+	}
+	for i := 0; i < len(uploads) && i < maxExternalUploads; i++ {
 		if match(uploads[i]) {
 			return true
 		}
@@ -1263,23 +1347,34 @@ func stepInputList(step workflowStep, key string) []string {
 	return strings.FieldsFunc(stepInput(step, key), func(r rune) bool { return r == '\n' || r == ',' })
 }
 
-// cacheImports reports whether a cache restore brought in files an attestation names: a cached
-// path and a subject path overlap when the literal directory before the first glob character of
-// one contains the other. An attestation naming no subject path (subject-digest,
-// subject-checksums) cannot be told apart, so any restore counts. A cached path outside the
-// workspace (~ or /) never holds a relative subject.
-func cacheImports(cached, subjects []string) bool {
-	if len(cached) > 0 && len(subjects) == 0 {
+// cacheImports compares restores with the upload sources in the build job's workspace,
+// before the download can rename the directory. Unknown paths cannot prove separation.
+func cacheImports(cached, sources []string) bool {
+	if len(sources) == 0 || !resolvedPaths(cached) || !resolvedPaths(sources) {
 		return true
 	}
 	for i := 0; i < len(cached) && i < maxRunScriptFields; i++ {
-		for k := 0; k < len(subjects) && k < maxRunScriptFields; k++ {
-			if pathsOverlap(literalPrefix(cached[i]), literalPrefix(subjects[k])) {
+		dir := literalPrefix(cached[i])
+		for k := 0; k < len(sources) && k < maxRunScriptFields; k++ {
+			source := literalPrefix(sources[k])
+			if pathContains(dir, source) || pathContains(source, dir) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+func resolvedPaths(paths []string) bool {
+	if len(paths) > maxRunScriptFields {
+		return false
+	}
+	for i := 0; i < len(paths) && i < maxRunScriptFields; i++ {
+		if !resolvedPath(paths[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 // literalPrefix returns the cleaned directory of a path pattern before its first glob
@@ -1299,30 +1394,25 @@ func literalPrefix(pattern string) string {
 	return pattern
 }
 
-// pathsOverlap reports whether two literal directories (literalPrefix) can hold a common file:
-// one is the other or below it, or one is the workspace root "" and the other is relative.
-func pathsOverlap(a, b string) bool {
-	outside := func(p string) bool { return strings.HasPrefix(p, "~") || strings.HasPrefix(p, "/") }
-	switch {
-	case a == "" || b == "":
-		return !outside(a) && !outside(b)
-	case a == b:
-		return true
+// pathContains treats an empty literal prefix as the workspace, excluding external paths.
+func pathContains(dir, target string) bool {
+	if dir == "" {
+		return !strings.HasPrefix(target, "~") && !strings.HasPrefix(target, "/")
 	}
-	return strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
+	return dir == target || strings.HasPrefix(target, dir+"/")
 }
 
 // readGoreleaserAction records a goreleaser-action step. Without args the action names no
 // command, so it is read as neither a build nor a release.
-func (j *jobProvenance) readGoreleaserAction(ctx context.Context, repoPath string, step *workflowStep) (bool, error) {
+func (j *jobProvenance) readGoreleaserAction(ctx context.Context, repoPath string, step *workflowStep) error {
 	args, ok := step.With["args"].(string)
 	if !ok {
-		return false, nil
+		return nil
 	}
 	fields := strings.Fields(args)
 	builds := runsCommand(slices.Concat([]string{goreleaserBinary}, fields), buildCommands[:])
 	j.built = j.built || builds
-	return builds, j.readGoreleaser(ctx, repoPath, fields)
+	return j.readGoreleaser(ctx, repoPath, fields)
 }
 
 // runsCommand reports whether fields start with one of commands: its program by base name
@@ -1367,7 +1457,7 @@ func (j *jobProvenance) readScript(fields []string) (builds, pushes bool) {
 			if out := provenanceOutput(commandSegment(fields[i+2:])); out != "" {
 				j.outputs = append(j.outputs, out)
 			}
-		case runsCommand(fields[i:], buildCommands[:]), runsMakeTarget(fields[i:]):
+		case runsBuild(fields[i:]):
 			j.built = true
 			builds = true
 		case runsCommand(fields[i:], pushCommands[:]):
@@ -1377,6 +1467,10 @@ func (j *jobProvenance) readScript(fields []string) (builds, pushes bool) {
 		}
 	}
 	return builds, pushes
+}
+
+func runsBuild(fields []string) bool {
+	return runsCommand(fields, buildCommands[:]) || runsMakeTarget(fields)
 }
 
 // runsMakeTarget reports whether fields start with make running a target: a bare make, or one
