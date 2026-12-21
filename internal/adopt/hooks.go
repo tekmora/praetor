@@ -1198,7 +1198,7 @@ func buildFallbackPreCommitScript() string {
 // hooks are activated for the rendering praetor wrote. The engine launcher is reconciled
 // independently of whether lefthook.yml is written (#1172).
 func reconcileGitHooks(ctx context.Context, s *adoptSession) error {
-	existing, exists, err := s.readExistingLefthook()
+	existing, exists, err := s.readExistingLefthook(ctx)
 	if err != nil {
 		return err
 	}
@@ -1268,6 +1268,11 @@ func keepLefthookConfig(ctx context.Context, s *adoptSession, identity lefthookI
 	if _, err := reconcileCheckpointLifecycle(ctx, s, vendored); err != nil {
 		return err
 	}
+	if existing == nil {
+		s.report.recordSkipped(lefthookFile, "lefthook.yml is not a regular file. It was kept, --force included, and not activated. "+
+			"To check pushed refs, "+docstringsBridge()+". To replace the entry, "+lefthookRegenerateHint)
+		return reconcileEvasionHook(ctx, s, false)
+	}
 	if !identity.canonical {
 		merged, err := reconcilePushDocstrings(ctx, s, existing)
 		if err != nil {
@@ -1326,8 +1331,7 @@ type lefthookTarget struct {
 //   - Under --force, a CRLF checkout of the current rendering is rewritten with its LF bytes:
 //     the scaffold verifies such a copy, so it would stay bytes activation refuses.
 //
-// The scaffold reads lefthook.yml only as a regular file, so a symlinked one is kept and
-// reported unverified, --force included.
+// readExistingLefthook routes nonregular roots to keepLefthookConfig before rendering.
 func (s *adoptSession) writeLefthookConfig(ctx context.Context, target lefthookTarget, existing []byte, prior bool) (bool, error) {
 	current := buildLefthookYAMLFor(target.shape, target.checkpoint)
 	match := matchCurrentLefthook(existing, target.shape)
@@ -1534,7 +1538,7 @@ func (s *adoptSession) recordLefthookInstall(hookPath string, installed bool) {
 // configuration praetor scaffolds for this repository's shape, i.e. safe to activate without
 // review. A shape it cannot read activates nothing.
 func (s *adoptSession) lefthookConfigIsPraetor(ctx context.Context) bool {
-	data, exists, err := s.readExistingLefthook()
+	data, exists, err := s.readExistingLefthook(ctx)
 	if err != nil || !exists {
 		return false
 	}

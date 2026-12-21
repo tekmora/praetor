@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/cordanaLLM/praetor/internal/gating"
+	"github.com/cordanaLLM/praetor/internal/lefthookconfig"
 	"github.com/cordanaLLM/praetor/internal/util"
 	"go.yaml.in/yaml/v3"
 )
@@ -341,13 +342,12 @@ func resolveHook(ctx context.Context, root, value string) error {
 	if !ok || !validHookName(hook) || !validHookName(command) {
 		return fmt.Errorf("unresolved evidence pointer %q", "hook:"+value)
 	}
-	files, err := hookFiles(ctx, root)
+	layers, err := lefthookconfig.PolicyLayers(ctx, root)
 	if err != nil {
 		return fmt.Errorf("unresolved evidence pointer %q", "hook:"+value)
 	}
-	for i := 0; i < len(files); i++ {
-		data, readErr := readFile(ctx, root, files[i])
-		if readErr == nil && hasHookCommand(data, hook, command) {
+	for _, layer := range layers {
+		if hasHookCommand(layer, hook, command) {
 			return nil
 		}
 	}
@@ -366,56 +366,6 @@ func validHookName(value string) bool {
 	return regexp.MustCompile(`^[A-Za-z0-9_.-]+$`).MatchString(value)
 }
 
-func hookFiles(ctx context.Context, root string) ([]string, error) {
-	queue, files := []string{"lefthook.yml"}, []string{}
-	seen := map[string]bool{}
-	for i := 0; i < len(queue) && i < 16; i++ {
-		file := queue[i]
-		if seen[file] {
-			return nil, fmt.Errorf("lefthook extensions form a cycle")
-		}
-		data, err := readFile(ctx, root, file)
-		if err != nil {
-			return nil, err
-		}
-		seen[file], files = true, append(files, file)
-		extends, err := checkedExtensions(data, len(queue))
-		if err != nil {
-			return nil, err
-		}
-		queue = append(queue, extends...)
-	}
-	return files, nil
-}
-
-// checkedExtensions are the extends entries of one lefthook file: at most 16 files in all, each a safe relative path
-// below .config/lefthook/.
-func checkedExtensions(data []byte, queued int) ([]string, error) {
-	extends, err := lefthookExtends(data)
-	if err != nil {
-		return nil, err
-	}
-	if queued+len(extends) > 16 {
-		return nil, fmt.Errorf("lefthook extensions exceed 16 files")
-	}
-	for j := 0; j < len(extends); j++ {
-		if !safeRelative(extends[j]) || !strings.HasPrefix(extends[j], ".config/lefthook/") {
-			return nil, fmt.Errorf("unsafe lefthook extension")
-		}
-	}
-	return extends, nil
-}
-
-func lefthookExtends(data []byte) ([]string, error) {
-	var document struct {
-		Extends []string `yaml:"extends"`
-	}
-	if err := yaml.Unmarshal(data, &document); err != nil {
-		return nil, fmt.Errorf("decode lefthook YAML: %w", err)
-	}
-	return document.Extends, nil
-}
-
 func hasYAMLMember(data []byte, parent, child string) bool {
 	var document yaml.Node
 	if yaml.Unmarshal(data, &document) != nil || len(document.Content) != 1 {
@@ -425,13 +375,20 @@ func hasYAMLMember(data []byte, parent, child string) bool {
 	return util.YAMLMappingValue(parentNode, child) != nil
 }
 
-func hasHookCommand(data []byte, hook, command string) bool {
-	var document yaml.Node
-	if yaml.Unmarshal(data, &document) != nil || len(document.Content) != 1 {
+// hasHookCommand resolves the same map keys for each declared job container.
+func hasHookCommand(layer map[string]any, hook, command string) bool {
+	section, ok := layer[hook].(map[string]any)
+	if !ok {
 		return false
 	}
-	hookNode := util.YAMLMappingValue(document.Content[0], hook)
-	return util.YAMLMappingValue(util.YAMLMappingValue(hookNode, "commands"), command) != nil ||
-		util.YAMLMappingValue(util.YAMLMappingValue(hookNode, "scripts"), command) != nil ||
-		util.YAMLMappingValue(util.YAMLMappingValue(hookNode, "jobs"), command) != nil
+	for _, key := range []string{"commands", "scripts", "jobs"} {
+		jobs, ok := section[key].(map[string]any)
+		if !ok {
+			continue
+		}
+		if _, ok := jobs[command]; ok {
+			return true
+		}
+	}
+	return false
 }

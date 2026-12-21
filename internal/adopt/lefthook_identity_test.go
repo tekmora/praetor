@@ -394,19 +394,20 @@ func assertKeptNotCanonical(t *testing.T, body, want string) {
 	}
 }
 
-// Boundary: extends is recognised as a string, as a list and with a ./ prefix. A different
+// Boundary: extends accepts lists with a ./ prefix and ignores scalars. A different
 // extends target, a configuration missing one generated job and one that does not parse are
 // kept, each reason saying why; a long job list is counted and truncated.
 func TestClassifyLefthookConfig_Boundary_ExtendsAndJobDeltaEdges(t *testing.T) {
 	current := buildLefthookYAML()
 	for _, body := range []string{
-		"extends: .config/lefthook/praetor.yml\n",
+		"extends: [.config/lefthook/praetor.yml]\n",
 		"extends:\n  - other.yml\n  - ./.config/lefthook/praetor.yml\n",
 	} {
 		if got := classifyLefthookConfig([]byte(body), lefthookShape{languages: lefthookJobLanguages}); !got.canonical || got.reason == "" {
 			t.Errorf("extends not recognised in %q: %+v", body, got)
 		}
 	}
+	assertKeptNotCanonical(t, "extends: .config/lefthook/praetor.yml\n", lacksAllGeneratedJobs())
 	assertKeptNotCanonical(t, "extends:\n  - .config/lefthook/other.yml\n", lacksAllGeneratedJobs())
 	missingOne := strings.Replace(current, "    gate:\n", "    gate-renamed:\n", 1) + "extra:\n  commands:\n    x:\n      run: 'true'\n"
 	assertKeptNotCanonical(t, missingOne, "It lacks 1 generated jobs (pre-push/commands/gate) and adds 2 (extra/commands/x, pre-push/commands/gate-renamed).")

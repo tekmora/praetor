@@ -71,7 +71,7 @@ func (s *adoptSession) plannedHookActivation(ctx context.Context) (hookActivatio
 		return hooksNone, fmt.Errorf("resolve adoption.decline for the harness: %w", err)
 	}
 	if declined {
-		_, exists, err := s.readExistingLefthook()
+		_, exists, err := s.readExistingLefthook(ctx)
 		if err != nil {
 			return hooksNone, err
 		}
@@ -112,7 +112,7 @@ func lefthookRunnable(ctx context.Context) bool {
 // the prediction cannot tell, the harness under-claims rather than credit a gate the repository
 // may not get. TestGeneratedPipelinesPredictGitHooks replays each case against the step.
 func (s *adoptSession) plannedLefthookOwned(ctx context.Context) (bool, error) {
-	existing, exists, err := s.readExistingLefthook()
+	existing, exists, err := s.readExistingLefthook(ctx)
 	if err != nil {
 		return false, err
 	}

@@ -29,7 +29,11 @@ func docstringsBridge() string {
 // reconcilePushDocstrings merges only the missing job. A repository-owned configuration
 // never enters the activation path, even when the merge succeeds.
 func reconcilePushDocstrings(ctx context.Context, s *adoptSession, existing []byte) (bool, error) {
-	merged, err := mergePushDocstrings(ctx, s.repoPath, existing)
+	plan := pushMerge{existing: existing}
+	merged, err := plan.prepare(ctx, s.repoPath)
+	for _, path := range plan.layers.Untracked {
+		s.report.addWarning("Adoption ignored untracked layer %q. Check its pre-push jobs for duplicate docstrings checks and use_stdin conflicts before installing hooks.", path)
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return false, ctx.Err()
@@ -40,32 +44,65 @@ func reconcilePushDocstrings(ctx context.Context, s *adoptSession, existing []by
 	if merged == nil {
 		return false, nil
 	}
-	return true, publishAdoptionMerge(ctx, s, lefthookFile, existing, merged,
-		"Added the docstrings pre-push job with use_stdin to the repository's Lefthook configuration. "+
-			"Hooks were not activated. Review the commands before running lefthook install.")
+	return plan.publish(ctx, s, merged)
 }
 
-// mergePushDocstrings checks command identity independently of job names. Only the main
+// pushMerge binds a proposed edit to the inputs inspected during planning.
+type pushMerge struct {
+	existing []byte
+	layers   lefthookconfig.Inspection
+}
+
+// publish applies the planned edit through the shared snapshot writer.
+func (plan *pushMerge) publish(ctx context.Context, s *adoptSession, merged []byte) (bool, error) {
+	if err := plan.layers.Verify(ctx, s.repoPath); err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		s.report.addWarning("lefthook.yml: docstrings merge cancelled (%s). Review the changed configuration and rerun adopt.", err)
+		return false, nil
+	}
+	err := publishAdoptionMerge(ctx, s, lefthookFile, plan.existing, merged,
+		"Added the docstrings pre-push job with use_stdin to the repository's Lefthook configuration. "+
+			"Hooks were not activated. Review the commands before running lefthook install.")
+	return err == nil, err
+}
+
+// prepare checks command identity independently of job names. Only the main
 // document is edited, even when pre-push is inherited from another file.
-func mergePushDocstrings(ctx context.Context, root string, existing []byte) ([]byte, error) {
-	jobs, found, err := lefthookconfig.EffectiveHook(ctx, root, existing, "pre-push")
+func (plan *pushMerge) prepare(ctx context.Context, root string) ([]byte, error) {
+	plan.layers.TrackedOnly = true
+	jobs, found, err := plan.layers.EffectiveHook(ctx, root, plan.existing, "pre-push")
 	if err != nil {
 		return nil, err
 	}
 	if !found {
 		return nil, errors.New("no pre-push hook configured")
 	}
-	occupied := false
+	covered, err := pushCoverageStatus(jobs)
+	if err != nil || covered {
+		return nil, err
+	}
+	return appendPushDocstrings(ctx, plan.existing)
+}
+
+// pushCoverageStatus requires the push command and stdin on the same enabled job.
+// Inspect every reader even when an earlier job already covers the pushed range.
+func pushCoverageStatus(jobs []lefthookconfig.Job) (bool, error) {
+	covered, occupied := false, false
 	for _, job := range jobs {
-		if runsDocstrings(job.Run) {
-			return nil, nil
+		if job.UseStdin {
+			if !runsDocstrings(job.Run) || covered {
+				return false, fmt.Errorf("pre-push job %q requests use_stdin. Keep one reader and replay the ref updates for commands/docstrings", job.Name)
+			}
+			covered = true
 		}
 		occupied = occupied || job.Name == "commands/docstrings"
 	}
-	if occupied {
-		return nil, errors.New("another job uses the docstrings name")
+	if occupied && !covered {
+		return false, errors.New("another job uses the docstrings name")
 	}
-	return appendPushDocstrings(ctx, existing)
+	return covered, nil
 }
 
 // runsDocstrings matches actual shell invocations, excluding comments and echoed examples.

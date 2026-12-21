@@ -5,6 +5,7 @@
 package adopt
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -70,15 +71,16 @@ func assertPushMerge(t *testing.T, rep *AdoptReport, got string) {
 
 // TestAdoptDocstringsEffective checks direct, inherited and local jobs under repository names.
 func TestAdoptDocstringsEffective(t *testing.T) {
-	const own = "pre-push:\n  jobs:\n    - name: coverage\n      run: praetorctl docstrings check --pre-push\n"
+	const own = pushCoverage
 	for _, tc := range []struct {
 		name, main string
 		files      map[string]string
 	}{
 		{"own", own, nil},
-		{"explicit flag", customPush + "    own: {run: standardsctl docstrings check --path . --pre-push=true}\n", nil},
+		{"forwarding inherited", customPush + "    own: {run: praetorctl docstrings check --pre-push}\n", map[string]string{"lefthook-local.yml": "pre-push:\n  commands:\n    own: {use_stdin: true}\n"}},
+		{"explicit flag", customPush + "    own: {run: standardsctl docstrings check --path . --pre-push=true, use_stdin: true}\n", nil},
 		{"group sibling", "pre-push:\n  jobs:\n    - name: checks\n      group:\n        jobs:\n" +
-			"          - {name: coverage, run: praetorctl docstrings check --pre-push}\n",
+			"          - {name: coverage, run: praetorctl docstrings check --pre-push, use_stdin: true}\n",
 			map[string]string{"lefthook-local.yml": "pre-push:\n  jobs:\n    - name: checks\n" +
 				"      group: {jobs: [{name: lint, run: make lint}]}\n"}},
 		{"extends", "extends: [policy.yml]\n" + customPush, map[string]string{"policy.yml": own}},
@@ -87,7 +89,7 @@ func TestAdoptDocstringsEffective(t *testing.T) {
 		{"local extends", customPush, map[string]string{".config/lefthook-local.yaml": "extends: [base.yml]\n", "base.yml": own}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			root, rep := adoptMarkedRepoOrStep(t, "own-push", tc.files, tc.main, false)
+			root, rep := trackedPush(t, tc.main, tc.files)
 			assertLefthookKept(t, root, rep, tc.main)
 			if strings.Contains(strings.Join(rep.Warnings, "\n"), pushCheck) {
 				t.Fatalf("existing check needs no bridge: %v", rep.Warnings)
@@ -108,6 +110,12 @@ func TestAdoptDocstringsMissing(t *testing.T) {
 		files      map[string]string
 	}{
 		{"list", "pre-push:\n  jobs:\n    - run: make verify\n", nil},
+		{"no forwarding", customPush + "    manual: {run: praetorctl docstrings check --pre-push}\n", nil},
+		{"forwarding off", customPush + "    manual: {run: praetorctl docstrings check --pre-push, use_stdin: false}\n", nil},
+		{"disabled group", customPush + "  jobs: [{only: false, group: {jobs: [{name: reader, run: cat, use_stdin: true}]}}]\n", nil},
+		{"disabled reader", customPush + "    refs: {run: cat, use_stdin: true, only: false}\n", nil},
+		{"skip job", customPush + "    own: {run: praetorctl docstrings check --pre-push, use_stdin: true, skip: true}\n", nil},
+		{"scalar policy", "extends: .config/lefthook/praetor.yml\n" + customPush, nil},
 		{"manual check", customPush + "    manual: {run: praetorctl docstrings check}\n", nil},
 		{"flag off", customPush + "    manual: {run: praetorctl docstrings check --pre-push=false}\n", nil},
 		{"path value", customPush + "    manual: {run: praetorctl docstrings check --path --pre-push}\n", nil},
@@ -115,16 +123,19 @@ func TestAdoptDocstringsMissing(t *testing.T) {
 		{"other hook", "pre-commit:\n  jobs: [{run: praetorctl docstrings check --pre-push}]\n" + customPush, nil},
 		{"echo", customPush + "    example: {run: echo praetorctl docstrings check --pre-push}\n", nil},
 		{"inherited push", "extends: [base.yml]\n", map[string]string{"base.yml": customPush}},
-		{"overridden", customPush + "    own: {run: praetorctl docstrings check --pre-push}\n",
-			map[string]string{"lefthook-local.yml": "pre-push:\n  commands:\n    own: {run: make verify}\n"}},
+		{"overridden", customPush + "    own: {run: praetorctl docstrings check --pre-push, use_stdin: true}\n",
+			map[string]string{"lefthook-local.yml": "pre-push:\n  commands:\n    own: {run: make verify, use_stdin: false}\n"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			root, rep := adoptMarkedRepoOrStep(t, "missing-push", tc.files, tc.main, false)
+			root, rep := trackedPush(t, tc.main, tc.files)
 			got := mustRead(t, filepath.Join(root, lefthookFile))
 			if !hasAction(rep, lefthookFile, actionMerge) || strings.Count(got, pushCheck) != 1 || !strings.Contains(got, "use_stdin: true") {
 				t.Fatalf("missing managed job: %s", got)
 			}
-			if !strings.HasPrefix(got, tc.main) {
+			// A commands map can precede a jobs list. Remove just the inserted job
+			// before comparing the original bytes, including any following siblings.
+			original := strings.Replace(got, lefthookDocstringsJob(), "", 1)
+			if !strings.HasPrefix(original, tc.main) {
 				t.Fatalf("original jobs changed: %s", got)
 			}
 		})
@@ -147,6 +158,7 @@ func TestAdoptDocstringsUnsafe(t *testing.T) {
 		name, main string
 		files      map[string]string
 	}{
+		{"local collision", customPush, map[string]string{"lefthook-local.yml": customPush + "    docstrings: {run: make local}\n"}},
 		{"collision", customPush + "    docstrings: {run: make local}\n", nil},
 		{"flow CRLF", "# keep\r\npre-push: {commands: {gate: {run: make verify}}}\r\n", nil},
 		{"only false", "pre-push:\n  only: false\n  commands:\n    gate: {run: make verify}\n", nil},
@@ -155,11 +167,165 @@ func TestAdoptDocstringsUnsafe(t *testing.T) {
 		{"invalid local", customPush, map[string]string{"lefthook-local.yml": "pre-push: [\n"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			root, rep := adoptMarkedRepoOrStep(t, "unsafe-push", tc.files, tc.main, false)
+			root, rep := trackedPush(t, tc.main, tc.files)
 			assertLefthookKept(t, root, rep, tc.main)
 			if !strings.Contains(strings.Join(rep.Warnings, "\n"), pushCheck) {
 				t.Fatalf("missing bridge: %v", rep.Warnings)
 			}
 		})
 	}
+}
+
+const pushCoverage = "pre-push:\n  jobs:\n    - name: coverage\n      run: praetorctl docstrings check --pre-push\n      use_stdin: true\n"
+
+// trackedPush stages the repository policy so every clone sees the same additional layers.
+func trackedPush(t *testing.T, main string, files map[string]string) (string, *AdoptReport) {
+	t.Helper()
+	root := newTestRepo(t, "push")
+	mustWrite(t, filepath.Join(root, lefthookFile), main)
+	for path, body := range files {
+		mustWrite(t, filepath.Join(root, path), body)
+	}
+	stageAdoptPaths(t, root, ".")
+	return root, adoptPush(t, AdoptOptions{Path: root, LockSourceRoot: newAdoptLockSource(t)})
+}
+
+// TestAdoptDocstringsStdin refuses a second reader in every supported job container.
+func TestAdoptDocstringsStdin(t *testing.T) {
+	const reader = "pre-push:\n  commands:\n    refs: {run: read-refs, use_stdin: true}\n"
+	for _, tc := range []struct {
+		name, main, reader string
+		files              map[string]string
+	}{
+		{"root", reader, "refs", nil},
+		{"already covered", pushCoverage + "  scripts:\n    second.sh: {use_stdin: true}\n", "second.sh", nil},
+		{"flag off", customPush + "    manual: {run: praetorctl docstrings check --pre-push=false, use_stdin: true}\n", "manual", nil},
+		{"path value", customPush + "    manual: {run: praetorctl docstrings check --path --pre-push, use_stdin: true}\n", "manual", nil},
+		{"terminator", customPush + "    manual: {run: praetorctl docstrings check -- --pre-push, use_stdin: true}\n", "manual", nil},
+		{"echo", customPush + "    manual: {run: echo praetorctl docstrings check --pre-push, use_stdin: true}\n", "manual", nil},
+		{"manual", customPush + "    manual: {run: praetorctl docstrings check, use_stdin: true}\n", "manual", nil},
+		{"extended", "extends: [base.yml]\n" + customPush, "refs", map[string]string{"base.yml": reader}},
+		{"local", customPush, "refs", map[string]string{"lefthook-local.yml": reader}},
+		{"script", customPush + "  scripts:\n    refs.sh: {use_stdin: true}\n", "refs.sh", nil},
+		{"nested", customPush + "  jobs: [{group: {jobs: [{name: reader, run: read-refs, use_stdin: true}]}}]\n", "reader", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, rep := trackedPush(t, tc.main, tc.files)
+			assertLefthookKept(t, root, rep, tc.main)
+			warning := strings.Join(rep.Warnings, "\n")
+			for _, want := range []string{tc.reader, "use_stdin", "commands/docstrings", pushCheck} {
+				if !strings.Contains(warning, want) {
+					t.Errorf("missing %q in %s", want, warning)
+				}
+			}
+		})
+	}
+}
+
+// TestAdoptDocstringsUntracked ensures clone-specific jobs only inform the warning.
+func TestAdoptDocstringsUntracked(t *testing.T) {
+	for _, tc := range []struct{ name, path, body string }{
+		{"coverage", "lefthook-local.yml", pushCoverage},
+		{"name", "lefthook-local.yml", customPush + "    docstrings: {run: custom}\n"},
+		{"stdin", "lefthook-local.yml", customPush + "    refs: {run: cat, use_stdin: true}\n"},
+		{"invalid", "lefthook-local.yml", "pre-push: [\n"},
+		{"extension", "base.yml", pushCoverage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := newTestRepo(t, "untracked")
+			mustWrite(t, filepath.Join(root, lefthookFile), "extends: [base.yml]\n"+customPush)
+			stageAdoptPaths(t, root, lefthookFile)
+			mustWrite(t, filepath.Join(root, tc.path), tc.body)
+			rep := adoptPush(t, AdoptOptions{Path: root, LockSourceRoot: newAdoptLockSource(t)})
+			warning := strings.Join(rep.Warnings, "\n")
+			if !hasAction(rep, lefthookFile, actionMerge) || !strings.Contains(warning, "untracked") || !strings.Contains(warning, tc.path) || mustRead(t, filepath.Join(root, tc.path)) != tc.body {
+				t.Fatalf("untracked layer changed the decision or lacked guidance: %v, %s", rep.ActionDetails, warning)
+			}
+		})
+	}
+}
+
+// TestAdoptDocstringsLayerChange edits a dependency after planning and before publication.
+func TestAdoptDocstringsLayerChange(t *testing.T) {
+	const main = "extends: [base.yml]\n" + customPush
+	for _, tc := range []struct{ name, path, body string }{
+		{"stable", "", ""},
+		{"name", "nested.yml", customPush + "    docstrings: {run: other}\n"},
+		{"reader", "lefthook-local.yaml", pushCoverage},
+		{"new local", ".lefthook-local.yml", pushCoverage},
+		{"staged local", "lefthook-local.yml", pushCoverage},
+		{"comment", "base.yml", "# edited\nextends: [nested.yml]\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := newTestRepo(t, "race")
+			for path, body := range map[string]string{lefthookFile: main, "base.yml": "extends: [nested.yml]\n", "nested.yml": "{}\n", "lefthook-local.yaml": "{}\n"} {
+				mustWrite(t, filepath.Join(root, path), body)
+			}
+			stageAdoptPaths(t, root, ".")
+			if tc.name == "staged local" {
+				mustWrite(t, filepath.Join(root, tc.path), tc.body)
+			}
+			plan := pushMerge{existing: []byte(main)}
+			merged, err := plan.prepare(t.Context(), root)
+			if err != nil || merged == nil {
+				t.Fatalf("plan: %v, %s", err, merged)
+			}
+			if tc.path != "" {
+				mustWrite(t, filepath.Join(root, tc.path), tc.body)
+				stageAdoptPaths(t, root, tc.path)
+			}
+			assertPushPublication(t, root, plan, merged, tc.path)
+		})
+	}
+}
+
+// assertPushPublication checks both the on-disk bytes and the recorded merge outcome.
+func assertPushPublication(t *testing.T, root string, plan pushMerge, merged []byte, changed string) {
+	t.Helper()
+	s := &adoptSession{repoPath: root, report: &AdoptReport{}}
+	wrote, err := plan.publish(t.Context(), s, merged)
+	got := mustRead(t, filepath.Join(root, lefthookFile))
+	if err != nil || wrote != (changed == "") || hasAction(s.report, lefthookFile, actionMerge) != wrote {
+		t.Fatalf("wrote=%v err=%v report=%+v", wrote, err, s.report)
+	}
+	if wrote && got != string(merged) {
+		t.Fatal("stable plan was not published")
+	}
+	if !wrote && (got != string(plan.existing) || !strings.Contains(strings.Join(s.report.Warnings, "\n"), changed)) {
+		t.Fatalf("stale edit or missing guidance: %s %v", got, s.report.Warnings)
+	}
+}
+
+// TestAdoptDocstringsNonregular checks that preview and publication both skip unsafe roots.
+func TestAdoptDocstringsNonregular(t *testing.T) {
+	for _, kind := range []string{"symlink", "directory"} {
+		t.Run(kind, func(t *testing.T) {
+			root := newTestRepo(t, "nonregular")
+			target := nonregularPushRoot(t, root, kind)
+			for _, dry := range []bool{true, false} {
+				rep := adoptPush(t, AdoptOptions{Path: root, LockSourceRoot: newAdoptLockSource(t), DryRun: dry, Force: true})
+				if !hasAction(rep, lefthookFile, actionSkip) || hasAction(rep, lefthookFile, actionMerge) || !strings.Contains(lefthookDetails(rep), "regular file") || mustRead(t, target) != customPush {
+					t.Errorf("dry=%v: %s, warnings %v", dry, lefthookDetails(rep), rep.Warnings)
+				}
+			}
+		})
+	}
+}
+
+// nonregularPushRoot places a mergeable hook behind the symlink and returns its target.
+func nonregularPushRoot(t *testing.T, root, kind string) string {
+	t.Helper()
+	path := filepath.Join(root, lefthookFile)
+	target := filepath.Join(root, "real.yml")
+	mustWrite(t, target, customPush)
+	if kind == "symlink" {
+		if err := os.Symlink(target, path); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a fixture directory needs the owner search bit; 0o700 is least privilege
+	} else if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	return target
 }

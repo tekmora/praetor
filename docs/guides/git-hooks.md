@@ -869,19 +869,27 @@ counted, exported or unexported and test functions included. The mode (`error`, 
 `1` below threshold, `warning` reports uncovered functions and exits `0`, `off` skips the check, and a read or configuration failure exits `2`. Adopter repositories run the same
 check in `lefthook.yml` with `use_stdin: true` so Git supplies the ref updates.
 
-Run `praetorctl adopt --dry-run` to preview the merge. For a repository-owned `pre-push` hook,
-adoption looks for `docstrings check --pre-push` under any job name in `lefthook.yml`,
-its repository-relative `extends` files and the first Lefthook local override, including
-that file's extensions. Named groups inherit children that an override leaves in place.
-A plain `docstrings check` does not read Git's pushed refs, so adoption keeps that job and
-adds `pre-push.commands.docstrings` with `use_stdin: true` when the push check is missing.
-Review the commands before running `lefthook install` (`TestAdoptDocstringsEffective`,
-`TestAdoptDocstringsMissing`, `TestAdoptDocstringsMerge`).
+Run `praetorctl adopt --dry-run` to preview the merge. A repository-owned `pre-push` hook
+already covers pushed refs when the same enabled job runs `docstrings check --pre-push`
+and sets `use_stdin: true`. A plain check selects a different range. Without stdin the
+push check receives no updates. Adoption keeps those jobs and adds
+`pre-push.commands.docstrings` when the name and stdin are available. Review the commands
+before running `lefthook install` (`TestAdoptDocstringsEffective`, `TestAdoptDocstringsMissing`).
 
-Adoption leaves the file unchanged and explains how to forward Git's ref updates if the
-job name is occupied, the hook is disabled with `skip: true` or `only: false`, or the
-configuration cannot be inspected or edited safely. This includes flow-style mappings
-that would require rewriting the file (`TestAdoptDocstringsUnsafe`).
+Adoption reads the root `lefthook.yml`, tracked repository-relative extensions and the
+first tracked local override with its extensions. An untracked layer triggers guidance
+for this clone only. Use a list for `extends`. Lefthook ignores scalars, skips missing
+files and avoids loading the main list again when the local list matches. Even an empty
+or null local file wins over later names. Named groups retain inherited children
+(`TestEffectiveHookLoaderParity`, `TestAdoptDocstringsUntracked`).
+
+Adoption keeps one stdin reader. If another job already requests stdin, the warning
+names the conflict so you can arrange to replay the updates. An occupied job name,
+a disabled hook (`skip: true` or `only: false`), a nonregular root, or a layout that
+cannot be preserved also leaves the file unchanged. Adoption rechecks the inspected
+layers before writing. If a layer changes, review the edits and rerun adoption
+(`TestAdoptDocstringsStdin`, `TestAdoptDocstringsUnsafe`, `TestAdoptDocstringsNonregular`,
+`TestAdoptDocstringsLayerChange`).
 
 Without Lefthook, the fallback covers pre-commit only. In a separate pre-push runner,
 forward Git's ref updates on standard input and propagate the check's failure
