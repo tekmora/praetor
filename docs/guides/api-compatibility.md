@@ -184,6 +184,32 @@ changed, without `--force`; an edited one still needs `--force`
 `internal/adopt/api_system_packages_test.go`, `TestPriorRendering_RecognisesRenderingsOfOtherSettings`
 in `internal/managedasset/manifest_render_test.go`).
 
+### When the time limits affect your repository
+
+**The gate exits with status 2.** A comparison that took more than 25 minutes
+could finish under the old 55-minute gate in a 60-minute job. It now stops at
+25 minutes. Raising only the workflow timeout leaves the gate's own deadline
+unchanged. A module exception never excuses a missed deadline. See
+`TestGate_BuildExceptionDeadline` in `tools/apicompat/gate/main_review_test.go`.
+Issue #2201 tracks a configurable gate budget.
+
+**The job succeeds but `praetorctl audit` warns.** Let `S` be the slowest job
+duration in minutes across the last three successful default-branch runs
+(or fewer if available). The `job-timeout` rule accepts timeouts from
+`1.25 × S` through `max(30, 4 × S)` (`internal/forge/job_timeout_audit.go`).
+Above 7.5 minutes the upper bound rises. At 10 minutes, the 45-minute timeout
+exceeds the 40-minute ceiling. At 25 minutes, the 30-minute timeout falls
+below the 31.25-minute minimum.
+
+To silence the warning, add a dated `job-timeout` exception in
+`.standards.yaml` for `.github/workflows/praetor-api.yml`. Editing
+`timeout-minutes` makes the workflow fail the audit check against the
+manifest's rendering.
+
+The budget reflects shorter runs on `main`. The 95th percentile in `20-watts`
+was 0.80 minutes over 20 runs. The engine's maximum was 0.72 minutes over
+40 runs (`git show -s 9ad1132bd`).
+
 ### A module that cannot be built even so
 
 A module whose packages do not build on the runner even with the packages installed takes an
