@@ -538,28 +538,28 @@ dependencies:
       status: gap
       notes: External PyPI dependency requiring a target framework adapter or evaluation
     - package: '@astrojs/sitemap'
-      version: 3.7.4
+      version: 3.7.8
       language: typescript
       ecosystem: npm
       capability: ui.external.astrojs_sitemap
       status: gap
       notes: External npm dependency requiring a target framework adapter or evaluation
     - package: '@astrojs/starlight'
-      version: 0.42.9
+      version: 0.43.3
       language: typescript
       ecosystem: npm
       capability: ui.external.astrojs_starlight
       status: gap
       notes: External npm dependency requiring a target framework adapter or evaluation
     - package: astro
-      version: 7.4.7
+      version: 7.5.2
       language: typescript
       ecosystem: npm
       capability: ui.external.astro
       status: gap
       notes: External npm dependency requiring a target framework adapter or evaluation
     - package: sharp
-      version: 0.35.5
+      version: 0.35.6
       language: typescript
       ecosystem: npm
       capability: ui.external.sharp
@@ -711,4 +711,4 @@ readiness:
     total_third_party_deps: 85
     covered_deps: 0
     gap_deps: 85
-updated_at: 2026-12-12T23:14:17.722601687Z
+updated_at: 2026-12-21T17:32:39.216902414Z
