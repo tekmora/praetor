@@ -116,6 +116,18 @@ const ExceptionRuleCodespell = "codespell"
 // a missing ui.input_latency_source when a categorized exception names the owner who supplies it.
 const ExceptionRuleUILatencySource = "ui-latency-source"
 
+// ExceptionRuleRuffS603 is the ruff rule S603 (subprocess call, check for execution of untrusted
+// input): an entry names one hook script by path, never by glob (as for HISS-11, one
+// entry per file: a glob would excuse every file it matches under one reason and one expiry),
+// whose single process start carries the dated "# noqa: S603" line (see
+// docs/guides/git-hooks.md#the-hook-scripts-themselves-run-on-windows), so the waiver has a
+// reviewed record with an expiry in this list.
+// TestRuffS603WaiversHaveLiveEntries (ruff_s603_waivers_test.go) reads the entries: every tracked
+// Python file with such a noqa comment needs a live entry for its path, so an expired or missing
+// entry fails like any other exception, and an entry for a path without the comment is stale and
+// fails too. Ruff itself decides whether a call is flagged; the entry records and bounds the waiver.
+const ExceptionRuleRuffS603 = "S603"
+
 // exceptionRules lists rules an exceptions entry may name. HISS IDs come from the single HISS
 // registry; the other entries are the non-HISS gates that read this list.
 var exceptionRules = append(hisscatalog.RuleIDs(),
@@ -123,6 +135,7 @@ var exceptionRules = append(hisscatalog.RuleIDs(),
 	ExceptionRuleRootLicenseNotice, ExceptionRuleReuseAnnotationOrder, ExceptionRuleDeclaredLinters, ExceptionRuleReleaseToken, ExceptionRuleTestTimeout, ExceptionRuleJobTimeout, ExceptionRuleMutants,
 	ExceptionRuleBacklogCapsDefects, ExceptionRuleBacklogCapsTasks, ExceptionRuleBacklogCapsQuestions, ExceptionRuleBacklogCapsForgeAlerts,
 	ExceptionRuleCodespell, ExceptionRuleGosec, ExceptionRuleNodeAudit, ExceptionRuleUILatencySource, ExceptionRuleGoTestNetns,
+	ExceptionRuleRuffS603,
 )
 
 // workflowRuleExamples maps workflow-scoped rules to the example workflow a refusal names.
@@ -606,10 +619,15 @@ func (e Exception) declaredLintersTargetProblem() string {
 	return ""
 }
 
+// pathOnlyRules are the rules whose entry names one file by path, never a glob: the gate reads
+// each file's entry on its own, so one glob entry would excuse every file it matches under one
+// reason and one expiry. HISS-11 names one release workflow, S603 one hook script.
+var pathOnlyRules = []string{ExceptionRuleSupplyChain, ExceptionRuleRuffS603}
+
 // pathOrGlobTargetProblem checks that path and glob are mutually exclusive and well-formed,
-// enforcing single-file path targets on HISS scanner entries and HISS-11 supply-chain entries.
+// enforcing single-file path targets on HISS scanner entries and the pathOnlyRules.
 func (e Exception) pathOrGlobTargetProblem() string {
-	if e.Rule == ExceptionRuleSupplyChain && (e.Path == "" || e.Glob != "") {
+	if slices.Contains(pathOnlyRules, e.Rule) && (e.Path == "" || e.Glob != "") {
 		return fmt.Sprintf("rule %s must name one file by path, not a glob", e.Rule)
 	}
 	if (e.Path == "") == (e.Glob == "") {

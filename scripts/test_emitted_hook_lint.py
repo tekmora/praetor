@@ -36,7 +36,11 @@ The policy is the one such a repository gets without configuring anything, per l
   Python 3.12, and `ruff format --check`. ruff's formatter reproduces black's, so the one
   formatting policy (black's default width) is checked by both tools; flake8 and E501 are
   limits, not formats. The hook sources are formatted by black alone, checked by flake8,
-  and held to ruff's PLR rules (adopter ignore of PLR0913 and PLR2004 applied).
+  and held to ruff's PLR rules (adopter ignore of PLR0913 and PLR2004 applied). The
+  checkpoint scripts adoption copies are held to ruff S603 and S607 with no per-file ignore,
+  as an adopter's S rules read them: their one process start carries the dated waiver the
+  engine's exceptions list records (with RUF100 so an adopter selecting RUF100 without S
+  reports no unused noqa), and no argv names a partial executable path.
 - YAML: yamllint in strict mode with its defaults.
 - Go: gofmt, gofumpt and `go vet` on each package directory alone, with no build tag.
 - Shell: shellcheck at its defaults, and shfmt -d with the layout every emitted script keeps
@@ -59,12 +63,14 @@ taken only from there and a missing or mismatched tool, system tools included, f
 a gate that cannot run is not a passing gate (HISS-21).
 """
 
+import io
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import tokenize
 import unittest
 from pathlib import Path
 
@@ -86,7 +92,8 @@ GO_PINNED_TOOLS = ("gofumpt", "shfmt")
 # compare, and required (not skipped) where PRAETOR_HOOK_LINT_BIN is set.
 SYSTEM_TOOLS = ("go", "gofmt", "shellcheck")
 # Lint names whose executable is not their own name.
-EXECUTABLE = {"ruff-check": "ruff", "ruff-format": "ruff", "ruff-plr": "ruff", "go-vet": "go"}
+EXECUTABLE = {"ruff-check": "ruff", "ruff-format": "ruff", "ruff-plr": "ruff",
+              "ruff-process": "ruff", "ruff-ruf100": "ruff", "go-vet": "go"}
 # One lint run over a handful of small files; a hung tool must fail, not hang the gate.
 LINT_TIMEOUT_SECONDS = 120
 # Building and running the export compiles the registry's packages once.
@@ -96,6 +103,19 @@ FLAKE8_MAX_LINE = 100
 YAMLLINT_MAX_LINE = 80
 # Hook scripts use inline literals and multi-argument utilities (ignored by adopters, e.g. imago).
 RUFF_HOOK_PLR_IGNORE = ("PLR0913", "PLR2004")
+# The process rules an adopter's ruff S selection applies to the checkpoint scripts adoption
+# copies (order engine-amussis-emitted-files-gates-20261218).
+RUFF_PROCESS_RULES = ("S603", "S607")
+CHECKPOINT_SCRIPTS = ".config/lefthook/scripts/"
+# The dated S603 waiver a planted source carries, joined at run time: the S603 exception reader
+# (internal/config/ruff_s603_waivers_test.go) reads tracked text, and a literal of the comment
+# form here would need an exceptions entry for this file.
+PLANTED_S603_WAIVER = "  #" + " noqa: S603, RUF100 2026-12-19"
+PLANTED_BARE_S603_WAIVER = "  #" + " noqa: S603 2026-12-19"
+# The checkpoint common module on main this change replaced: three unwaived process starts
+# and taskkill by bare name.
+PREVIOUS_CHECKPOINT_COMMON = (ROOT / "internal" / "adopt" / "testdata" / "checkpoint" / "common"
+                              / "ref-name-git.common.py.txt")
 # black's default width, which ruff's formatter reproduces.
 BLACK_LINE_LENGTH = 88
 # The Python release every managed script must run on (#845).
@@ -123,6 +143,30 @@ EMITTED_CONSTANTS = (
     ("internal/adopt/engine_launcher.go", "engineLauncherFile", RENDERED),
 )
 VERSION = re.compile(r"(\d+(?:\.\d+)+)")
+MAX_SCRIPT_TOKENS = 100000
+# Comment body after '#' that suppresses ruff S603 (built without '#' so tracked waiver scans
+# do not read this harness as a waived Python file).
+S603_WAIVER_SEGMENT = re.compile(
+    r"^\s*(?:"
+    r"(?:(?:ruff|flake8)\s*:\s*)?(?i:noqa)"
+    r"(?:\s*:(?:.*[^A-Za-z_])?S603(?:[^0-9a-z_]|$)|\s*$|\s+[^:\s])"
+    r"|ruff\s*:\s*(?:disable|ignore)\s*\[[^\]]*\bS603\b[^\]]*\]"
+    r")"
+)
+
+
+def s603_waiver_count(text):
+    """Count Python comment lines in `text` that suppress ruff S603."""
+    count = 0
+    tokens = tokenize.generate_tokens(io.StringIO(text).readline)
+    for index, token in enumerate(tokens):
+        if index >= MAX_SCRIPT_TOKENS:
+            raise AssertionError("script exceeded token scan bound")
+        if token.type != tokenize.COMMENT:
+            continue
+        if any(S603_WAIVER_SEGMENT.search(part) for part in token.string.split("#")[1:32]):
+            count += 1
+    return count
 
 
 def go_constant(relative, name):
@@ -323,6 +367,9 @@ class LintCase(unittest.TestCase):
                              "--line-length", str(width), *paths]],
             "ruff-plr": [[executable, "check", *ruff[1:], "--select", "PLR",
                           "--ignore", ",".join(RUFF_HOOK_PLR_IGNORE), *paths]],
+            "ruff-process": [[executable, "check", *ruff[1:], "--select",
+                              ",".join(RUFF_PROCESS_RULES), *paths]],
+            "ruff-ruf100": [[executable, "check", *ruff[1:], "--select", "RUF100", *paths]],
             "gofmt": [[executable, "-l", "."]],
             "gofumpt": [[executable, "-l", "."]],
             "go-vet": [[executable, "vet", f"./{directory}"] for directory in go_package_dirs(paths)],
@@ -353,6 +400,15 @@ class LintCase(unittest.TestCase):
     def assertLintPasses(self, name, files, **options):
         code, output = self.lint(name, files, **options)
         self.assertEqual(code, 0, f"{name} rejected {sorted(files)}:\n{output}")
+
+    def assertCheckpointProcessPolicy(self, files):
+        expected = {CHECKPOINT_SCRIPTS + "checkpoint.py": 0,
+                    CHECKPOINT_SCRIPTS + "common.py": 1}
+        self.assertEqual(sorted(files), sorted(expected))
+        actual = {path: s603_waiver_count(text) for path, text in files.items()}
+        self.assertEqual(actual, expected,
+                         f"checkpoint S603 waiver count drifted: {actual} != {expected}")
+        self.assertLintPasses("ruff-process", files)
 
     def assertLintFails(self, name, files, expected, **options):
         code, output = self.lint(name, files, **options)
@@ -406,6 +462,23 @@ class EmittedSourcesTest(LintCase):
 
     def test_ruff_plr_accepts_hook_python(self):
         self.assertLintPasses("ruff-plr", self.hooks((".py",)))
+
+    def test_ruff_process_rules_accept_the_checkpoint_scripts(self):
+        """Positive: checkpoint scripts pass ruff S603 and S607 with one S603 waiver.
+        block_evasion.py, another family's hook, keeps one S603 finding that order
+        engine-amussis-emitted-files-gates-20261218 settles in its block_evasion slice."""
+        files = {path: text for path, text in self.hooks((".py",)).items()
+                 if path.startswith(CHECKPOINT_SCRIPTS)}
+        self.assertCheckpointProcessPolicy(files)
+
+    def test_ruff_ruf100_accepts_checkpoint_common(self):
+        """Positive: common.py and block_evasion.py pass ruff RUF100 when S is not selected.
+        checkpoint.py keeps a lone BLE001 noqa outside this slice."""
+        files = {path: text for path, text in self.hooks((".py",)).items()
+                 if not path.endswith("checkpoint.py")}
+        self.assertEqual(sorted(files), [".config/agent/hooks/block_evasion.py",
+                                         CHECKPOINT_SCRIPTS + "common.py"])
+        self.assertLintPasses("ruff-ruf100", files)
 
 
 class ManagedAssetsTest(LintCase):
@@ -517,6 +590,51 @@ class PolicyFixtureTest(LintCase):
                   "".join(f"    if x == {i}: return {i}\n" for i in range(7)) +
                   "    return -1\n")
         self.assertLintFails("ruff-plr", {"returns.py": source}, "PLR0911")
+
+    def test_ruff_process_rules_reject_a_second_process_start(self):
+        source = ("import subprocess\n\n\ndef start(args):\n"
+                  f"    return subprocess.Popen(args){PLANTED_S603_WAIVER}\n\n\n"
+                  "def again(args):\n    return subprocess.run(args, check=False)\n")
+        self.assertLintFails("ruff-process", {"two_starts.py": source}, "S603")
+
+    def test_checkpoint_s603_waiver_budget_rejects_a_second_waiver(self):
+        one = ("import subprocess\n\n\ndef start(args):\n"
+               f"    return subprocess.Popen(args){PLANTED_S603_WAIVER}\n")
+        two = (one + "\n\ndef second(args):\n"
+               f"    return subprocess.Popen(args){PLANTED_S603_WAIVER}\n")
+        ble_only = "VALUE = 1  #" + " noqa: BLE001\n"
+        self.assertCheckpointProcessPolicy(
+            {CHECKPOINT_SCRIPTS + "checkpoint.py": ble_only,
+             CHECKPOINT_SCRIPTS + "common.py": one})
+        for bad_checkpoint, bad_common in (
+            ("VALUE = 1\n", two),
+            (one, one),
+            ("VALUE = 1\n", one + "VALUE = 2  #" + " noqa\n"),
+            ("VALUE = 1\n", "#" + " ruff: ignore[S603]\n" + one),
+        ):
+            with self.subTest(checkpoint=bad_checkpoint, common=bad_common), \
+                    self.assertRaisesRegex(AssertionError, "S603 waiver"):
+                self.assertCheckpointProcessPolicy(
+                    {CHECKPOINT_SCRIPTS + "checkpoint.py": bad_checkpoint,
+                     CHECKPOINT_SCRIPTS + "common.py": bad_common})
+
+    def test_ruff_process_rules_reject_a_partial_executable_path(self):
+        source = ("import subprocess\n\n"
+                  f'subprocess.run(["taskkill", "/F"], check=False){PLANTED_S603_WAIVER}\n')
+        self.assertLintFails("ruff-process", {"taskkill.py": source}, "S607")
+
+    def test_ruff_process_rules_reject_the_previous_checkpoint_common(self):
+        previous = PREVIOUS_CHECKPOINT_COMMON.read_text(encoding="utf-8")
+        self.assertLintFails("ruff-process", {"common.py": previous}, "S607")
+        self.assertLintFails("ruff-process", {"common.py": previous}, "S603")
+
+    def test_ruff_ruf100_rejects_an_s603_noqa_without_ruf100(self):
+        call = "import subprocess\n\nsubprocess.Popen(['/bin/true'])"
+        self.assertLintFails("ruff-ruf100", {"common.py": f"{call}{PLANTED_BARE_S603_WAIVER}\n"},
+                             "RUF100")
+        clean = f"{call}{PLANTED_S603_WAIVER}\n"
+        self.assertLintPasses("ruff-ruf100", {"common.py": clean})
+        self.assertLintPasses("ruff-process", {"common.py": clean})
 
     def test_gofmt_rejects_unformatted_go(self):
         self.assertLintPasses("gofmt", {"ok/main.go": "package main\n\nfunc main() {\n\tprintln(1)\n}\n"})
@@ -697,7 +815,7 @@ class ResolutionTest(unittest.TestCase):
         self.assertTrue(required)
 
     def test_lint_names_map_to_their_executables(self):
-        for name in ("ruff-check", "ruff-format", "ruff-plr"):
+        for name in ("ruff-check", "ruff-format", "ruff-plr", "ruff-process", "ruff-ruf100"):
             self.assertEqual(EXECUTABLE[name], "ruff")
         self.assertEqual(EXECUTABLE["go-vet"], "go")
 
