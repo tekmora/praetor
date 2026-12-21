@@ -225,71 +225,48 @@ The measured level is the highest one any job reaches, following the
 | 2 | `actions/attest-build-provenance`, or `actions/attest` without `sbom-path` and without a non-SLSA predicate, in the job; `cosign attest` or `attest-blob` with an SLSA provenance `--type`; or `cosign attest-blob --statement` over the file `praetorctl provenance -out` (or a `>` redirect) wrote earlier in the job |
 | 3 | The job calls a reusable workflow of `slsa-framework/slsa-github-generator` whose name ends in `_slsa3.yml` by a `vX.Y.Z` tag, or it calls a reusable workflow of this repository (`./.github/workflows/<file>`, `on: workflow_call`) that separates the build from an isolated attestation job with both signing permissions. The isolation and handoff checks below apply to local calls. |
 
-SLSA v1.0 and [v1.1](https://slsa.dev/spec/v1.1/requirements) Build L3 (`Provenance is Unforgeable` and
-`Isolated`) state that secret material used for authenticating provenance "MUST NOT be accessible
-to the environment running the user-defined build steps" and that a build must not reach build
-platform secrets such as the provenance signing key ([levels](https://slsa.dev/spec/v1.0/levels):
-"prevent secret material used to sign the provenance from being accessible to the user-defined
-build steps"). GitHub's [Build Level 3 guide](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/increase-security-rating)
-requires the reusable workflow that builds the software to generate the artifact attestations as
-well, and says nothing about job layout, while GitHub Actions grants `id-token: write` per job so
-every step in an attesting job reaches the signing identity. Building and attesting in the same
-job, running any extra `run:` step or action beyond `actions/checkout`,
-`actions/download-artifact` and GitHub's attestation actions (`actions/attest-build-provenance`,
-`actions/attest`, `actions/attest-sbom`) in the attesting job, granting `id-token: write` or
-`attestations: write` at workflow level or on an upstream build job, or omitting `permissions` on
-an upstream build job (which then inherits the workflow's default token permissions) therefore measures
-Level 2 and names that clause (`TestMeasureProvenanceIsolatesLevel3SigningFromBuild` in
-`internal/forge/provenance_workflow_test.go`).
+For a local reusable workflow, the audit checks whether user-defined build steps can reach
+the signing identity. This implements a conservative reading of
+[SLSA Build L3 isolation](https://slsa.dev/spec/v1.1/requirements) for the workflow files
+the audit can inspect. A local GitHub provenance attestation stays at Level 2 if any of the
+following checks fails. The audit reports the first unmet condition.
 
-For a local call to reach Level 3, the attestation job must grant both `id-token: write` and
-`attestations: write`. The calling job's `permissions` must allow both writes. If the calling job
-omits that block, the audit checks the caller workflow's permissions. If both are absent, the
-files show no explicit ceiling. The audit cannot verify repository defaults. The reusable
-workflow must withhold both writes at workflow level and explicitly on each upstream build job.
+- **Signing job.** Give the job only one `actions/download-artifact` step followed by
+  `actions/attest-build-provenance` or `actions/attest` steps. Each attestation must generate
+  its own provenance. Supply only `subject-path`. A caller or build job could supply the
+  contents of a `predicate-path`, a digest or a checksums file.
+- **Execution environment.** Omit `env` from the reusable workflow, the signing job and its
+  steps. Omit `container` and `services` from the signer. The signer permits no `run` steps,
+  checkout, cache, setup actions or other actions, even after signing. The calling job, the
+  upload job and the signing job must each run without a matrix.
+- **Handoff.** Set the download's `name` and `path` to literal strings. Use no other inputs,
+  condition or `continue-on-error`. The name must identify one upload from a direct `needs`
+  dependency of the signing job in this reusable workflow. Expressions, patterns, other
+  runs and ambiguous uploads stay at Level 2. The audit checks for collisions with caller
+  jobs, other reusable calls and sibling jobs.
+- **Subjects.** Each path or glob must be inside the download directory. For example, a
+  download into `dist/built` covers `dist/built/*.tar.gz`. It cannot cover `dist/**/*.tar.gz`
+  or `dist/built-extra/*`. Use workspace-relative paths with simple file names and optional
+  `*` or `?` wildcards in the subjects. Expressions, parent segments and all negation
+  patterns stay at Level 2.
+- **Permissions.** Grant both `id-token: write` and `attestations: write` to the signing job.
+  The reusable workflow must grant neither at workflow level. Every other job in that
+  workflow must explicitly withhold both, including jobs outside the signer's dependencies.
+  A missing block alone cannot establish the effective permissions. The audit checks the
+  calling job's permissions or, if absent, the caller workflow's permissions. An explicit
+  declaration must allow both writes. When neither is declared the files show no explicit
+  ceiling and the audit cannot verify repository defaults.
 
-The attestation job must depend via `needs` on a separate build job of that same reusable
-workflow. It takes its subjects either through `actions/upload-artifact` in the build job paired with
-`actions/download-artifact` in the attestation job (matched by literal `name`, by
-`${{ needs.<job>.outputs.<id> }}`, or by a `pattern` with a literal prefix covering the attested
-`subject-path` or `subject-checksums` when every upload in the run that can match that prefix comes
-from an upstream build job), or through `subject-digest` set to `${{ needs.<job>.outputs.<id> }}`
-(optionally prefixed with `sha256:`). Any `${{ needs.<job>.outputs.<id> }}` used for the download
-`name` or `subject-digest` must be declared in that direct `needs` build job's `outputs` as a
-single `${{ steps.<step>.outputs.<name> }}` expression. The audit follows the referenced key. A
-download name written to `$GITHUB_OUTPUT` must identify exactly one upload by that same job.
-If another upload could match when the download runs, even through a dynamic name, the call
-stays at Level 2. A literal name or one containing `${{ github.run_id }}` can establish the match.
-For digests the audit recognises the `digest` output of `docker/build-push-action`,
-a standalone push of a literal target after a
-build, or a direct checksum of the file named by `go build -o`. For example, after
-`go build -o dist/app ./cmd/standardsctl` the same step can write
-`echo "sum=sha256:$(sha256sum dist/app | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"`.
-Missing or duplicate keys, caller-supplied values and unrecognised writes stay Level 2.
+The upload must follow a recognised build. The audit recognises `go build`, `cargo build`,
+`docker build`, `docker buildx build`, `docker/build-push-action`, GoReleaser build or release,
+`make` running a target, and npm, pnpm or yarn build scripts. It recognises commands by name,
+so even `make lint` counts. A download or possible cache restore before upload disqualifies
+the handoff. This includes `actions/cache`, setup actions with caching and Buildx
+`cache-from`. The audit cannot establish which files a build copied from a cache.
 
-The build job must run a build step before uploading or finishing. The audit recognises
-`go build`, `cargo build`, `docker build` or
-`docker buildx build`, `goreleaser release` or `build` (as a command or through
-`goreleaser/goreleaser-action`), `docker/build-push-action`, `make` running a target, or an
-`npm run build`, `pnpm build` or `yarn build`. A bare `make`, and `make` with `--version`, `-n` or
-another option that only prints or checks, builds nothing the audit can rely on
-(`TestMeasureProvenanceNeedsAMakeTarget`). Because a called workflow shares its caller's workflow
-run and [`github` context](https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations),
-the audit checks for colliding uploads from the caller, other reusable calls and racing sibling
-jobs. Unread upstream reusable calls count as potential uploads. A download without a name or
-literal pattern prefix, or one specifying `artifact-ids`, `run-id` or `repository`, stays Level 2.
-So does a build job that imports files with `actions/download-artifact` or `gh run download`
-before uploading. Each positive subject must fall inside a known download directory. Downloading
-into `dist/built` covers `dist/built/*.tar.gz`. A broader glob such as `dist/**/*.tar.gz` could
-also select files from checkout. Unresolved expressions and repeated leading `!` markers stay
-Level 2.
-
-The audit compares each `actions/cache` or `actions/cache/restore` path with the upload sources
-in the build job. Restoring `staging` and uploading it stays Level 2 even when the attestation
-job downloads it into `dist`. A disjoint dependency cache remains eligible. Any restore in the
-build job rules out a digest attestation at Level 3
-(`TestMeasureProvenanceCountsACacheRestoreOfTheAttestedFiles`). The audit recognises a build
-by its command, so even `make lint` in the build job counts as a build.
+See `TestMeasureProvenanceIsolatesLevel3SigningFromBuild`, `TestMeasureProvenanceNeedsAMakeTarget`
+and `TestMeasureProvenanceCountsACacheRestoreOfTheAttestedFiles` in
+`internal/forge/provenance_workflow_test.go` for accepted and rejected examples.
 
 The SLSA generator's `generator_generic_slsa3.yml` is credited Level 3 although the caller's job
 builds the artefacts and hands the generator their digests (`base64-subjects`), the shape that
@@ -308,8 +285,9 @@ its provenance only from a tag; a reusable workflow called from a reusable workf
 reusable workflow of this repository whose attestation job shares its job with build or user steps
 or attests artefacts not produced by a build job of that reusable workflow.
 
-A job or step whose `if:` is the literal `false` (or `${{ false }}`) never runs and counts for
-nothing; any other condition is read as running. A command an `echo` or `printf` prints does not
+A job or step whose `if:` is the literal `false` (or `${{ false }}`) contributes no build or
+signing evidence. The isolation check still inspects all declared signing steps and job
+grants. The audit treats other conditions as potentially runnable. A command an `echo` or `printf` prints does not
 run, so `echo cosign sign is todo` signs nothing (`TestMeasureProvenanceSkipsWhatNeverRuns`).
 Every workflow is measured, not only the ones a tag push starts, and the failure line names the
 one it read.

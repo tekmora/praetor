@@ -1,3 +1,3 @@
 type: fixed
-title: Require isolated signing and trace each attested file or digest to a build job without signing permissions before crediting a reusable workflow with SLSA Build Level 3
+title: Require a dedicated signer and one named artefact from a direct build dependency for local reusable workflows to earn SLSA Build Level 3
 breaking: true
