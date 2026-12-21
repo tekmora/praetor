@@ -52,12 +52,12 @@ const (
 	reusableReleaseCall = "on:\n  push:\n    tags: ['v*']\njobs:\n  build:\n    uses: ./.github/workflows/build.yml\n"
 	// sameJobReusableBuild builds and attests in one job, which leaves id-token: write reachable from build steps (Level 2).
 	sameJobReusableBuild = "on: workflow_call\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n" + directAttestation
-	// isolatedReusableBuild uploads a named artefact from its build job and attests it in a needed attestation job without build steps (Level 3).
+	// isolatedReusableBuild uploads a named artefact from its least-privilege build job and attests it in a needed attestation job without build steps (Level 3).
 	isolatedReusableBuild = "on: workflow_call\njobs:\n" +
-		"  build:\n    runs-on: ubuntu-latest\n    steps:\n" +
+		"  build:\n    permissions:\n      contents: read\n    runs-on: ubuntu-latest\n    steps:\n" +
 		"      - run: make dist\n" +
 		"      - uses: actions/upload-artifact@v7\n        with:\n          name: dist\n          path: dist\n" +
-		"  attest:\n    needs: [build]\n    runs-on: ubuntu-latest\n    steps:\n" +
+		"  attest:\n    needs: [build]\n    permissions:\n      contents: read\n      id-token: write\n      attestations: write\n    runs-on: ubuntu-latest\n    steps:\n" +
 		"      - uses: actions/download-artifact@v8\n        with:\n          name: dist\n          path: dist\n" +
 		"      - uses: actions/attest-build-provenance@v4\n        with:\n          subject-path: dist/*\n"
 )

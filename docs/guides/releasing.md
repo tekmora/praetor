@@ -223,7 +223,7 @@ The measured level is the highest one any job reaches, following the
 | :--- | :--- |
 | 1 | `praetorctl provenance` writes a statement and nothing signs it |
 | 2 | `actions/attest-build-provenance`, or `actions/attest` without `sbom-path` and without a non-SLSA predicate, in the job; `cosign attest` or `attest-blob` with an SLSA provenance `--type`; or `cosign attest-blob --statement` over the file `praetorctl provenance -out` (or a `>` redirect) wrote earlier in the job |
-| 3 | The job calls a reusable workflow of `slsa-framework/slsa-github-generator` whose name ends in `_slsa3.yml`, by a `vX.Y.Z` tag; or it calls a reusable workflow of this repository (`./.github/workflows/<file>`, `on: workflow_call`) that builds the artefacts in one job and runs GitHub's attestation action in a separate isolated job (`needs`) with no build or user `run:` steps |
+| 3 | The job calls a reusable workflow of `slsa-framework/slsa-github-generator` whose name ends in `_slsa3.yml`, by a `vX.Y.Z` tag; or it calls a reusable workflow of this repository (`./.github/workflows/<file>`, `on: workflow_call`) that builds the artefacts in a least-privilege build job (`permissions` declared without `id-token: write` or `attestations: write`, and neither granted at workflow level) and runs GitHub's attestation action in a separate isolated job (`needs`) with no build or user `run:` steps |
 
 SLSA v1.0 and [v1.1](https://slsa.dev/spec/v1.1/requirements) Build L3 (`Provenance is Unforgeable` and
 `Isolated`) state that secret material used for authenticating provenance "MUST NOT be accessible
@@ -234,31 +234,43 @@ build steps"). GitHub's [Build Level 3 guide](https://docs.github.com/en/actions
 requires the reusable workflow that builds the software to generate the artifact attestations as
 well, and says nothing about job layout, while GitHub Actions grants `id-token: write` per job so
 every step in an attesting job reaches the signing identity. Building and attesting in the same
-job, or running any extra `run:` step or action beyond `actions/checkout`,
+job, running any extra `run:` step or action beyond `actions/checkout`,
 `actions/download-artifact` and GitHub's attestation actions (`actions/attest-build-provenance`,
-`actions/attest`, `actions/attest-sbom`) in the attesting job, therefore measures Level 2 and
-names that clause (`TestMeasureProvenanceIsolatesLevel3SigningFromBuild` in
+`actions/attest`, `actions/attest-sbom`) in the attesting job, granting `id-token: write` or
+`attestations: write` at workflow level or on an upstream build job, or omitting `permissions` on
+an upstream build job (which then inherits the caller's signing permissions) therefore measures
+Level 2 and names that clause (`TestMeasureProvenanceIsolatesLevel3SigningFromBuild` in
 `internal/forge/provenance_workflow_test.go`).
 
-For a reusable workflow of this repository to reach Level 3, its attestation job must depend via
+For a reusable workflow of this repository to reach Level 3, its top-level `permissions` block
+must grant neither `id-token: write` nor `attestations: write`, each upstream build job must
+explicitly declare `permissions` withholding both scopes, and its attestation job must depend via
 `needs` on a separate build job of that same reusable workflow and take its subjects from that
 build job: either through `actions/upload-artifact` in the build job paired with
-`actions/download-artifact` in the attestation job (matched by `name`, by
+`actions/download-artifact` in the attestation job (matched by literal `name`, by
 `${{ needs.<job>.outputs.<id> }}`, or by a `pattern` with a literal prefix covering the attested
-`subject-path` or `subject-checksums`), or through `subject-digest` set to
-`${{ needs.<job>.outputs.<id> }}` (optionally prefixed with `sha256:`). The build job must run a
-build step before uploading or finishing: `go build`, `cargo build`, `docker build` or
+`subject-path` or `subject-checksums` when every upload in the run that can match that prefix comes
+from an upstream build job), or through `subject-digest` set to `${{ needs.<job>.outputs.<id> }}`
+(optionally prefixed with `sha256:`). Any `${{ needs.<job>.outputs.<id> }}` used for the download
+`name` or `subject-digest` must be declared in that direct `needs` build job's `outputs` as a
+single `${{ steps.<step>.outputs.<name> }}` expression of a runnable step that itself builds or
+pushes (`docker/build-push-action`, `goreleaser/goreleaser-action` running `release` or `build`, a
+build command, or `docker push`, `docker buildx push`, `docker buildx imagetools create`,
+`helm push` or `oras push` after a build step); undeclared outputs, literal values, caller
+`inputs.` expressions, compound expressions and `run:` echo-only steps stay Level 2. The build job
+must run a build step before uploading or finishing: `go build`, `cargo build`, `docker build` or
 `docker buildx build`, `goreleaser release` or `build` (as a command or through
 `goreleaser/goreleaser-action`), `docker/build-push-action`, `make` running a target, or an
 `npm run build`, `pnpm build` or `yarn build`. A bare `make`, and `make` with `--version`, `-n` or
 another option that only prints or checks, builds nothing the audit can rely on
 (`TestMeasureProvenanceNeedsAMakeTarget`). Because a called workflow shares its caller's workflow
 run and [`github` context](https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations),
-any artefact from the caller's run (an unmatched or colliding artifact name, a bare or
-wildcard-leading `download-artifact`, another `run-id` or `repository`, a caller `inputs.` digest,
-or an `actions/download-artifact` or `gh run download` in the build job before uploading) stays
-Level 2. So does an `actions/cache` or `actions/cache/restore` step in the build job before the
-upload whose `path` overlaps the attestation's subjects, or any cache restore in the build job
+any artefact from outside an upstream build job (an unmatched or colliding artifact name from the
+caller, a caller job invoking another reusable workflow, or a racing sibling job outside `needs`; a
+bare or wildcard-leading `download-artifact`; another `run-id` or `repository`; a caller `inputs.`
+digest; or an `actions/download-artifact` or `gh run download` in the build job before uploading)
+stays Level 2. So does an `actions/cache` or `actions/cache/restore` step in the build job before
+the upload whose `path` overlaps the attestation's subjects, or any cache restore in the build job
 before a digest attestation (`TestMeasureProvenanceCountsACacheRestoreOfTheAttestedFiles`). The
 build step is recognised by its command, not by what it produces, so `make lint` in the build job
 counts as a build.
