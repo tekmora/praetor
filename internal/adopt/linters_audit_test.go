@@ -531,6 +531,78 @@ func TestAuditDeclaredLinters_Applicability_Present(t *testing.T) {
 	}
 }
 
+func TestAuditDeclaredLinters_GitOpsIaC(t *testing.T) {
+	const profile = "gitops-infra.yaml"
+	policy := &config.EffectivePolicy{CatalogArtifacts: []config.PolicyArtifact{{
+		RelativePath: ".config/archetypes/" + profile,
+		Content:      []byte(mustRead(t, filepath.Join(shippedCatalog, profile))),
+	}}}
+	const action = "uses: aquasecurity/trivy-action@master\n        with:\n          scan-type: "
+	const hook = "run: lefthook run pre-commit"
+	cases := []struct {
+		name, step, hookCommand string
+		pass                    bool
+	}{
+		{"config CLI", "run: trivy config --exit-code 1 .", "", true},
+		{"multiline", "run: |\n          echo scanning\n          trivy config .", "", true},
+		{"config action", action + "'config'", "", true},
+		{"config hook", hook, "trivy config .", true},
+		{"checkov", "run: trivy fs . && checkov -d .", "", true},
+		{"neither", "run: echo ready", "", false},
+		{"image", "run: trivy image app", "", false},
+		{"fs", "run: trivy fs config", "", false},
+		{"fs action", action + "fs", "", false},
+		{"separate inputs", action + "image\n      - uses: example/other@v1\n        with:\n          scan-type: config", "", false},
+		{"default action", "uses: aquasecurity/trivy-action@master", "", false},
+		{"unrelated action", "uses: example/other@v1\n        with:\n          scan-type: config", "", false},
+		{"misleading hook name", hook, "trivy fs .", false},
+		{"echo", "run: echo trivy config .", "", false},
+		{"skipped", "if: false\n        run: trivy config .", "", false},
+		{"advisory", "continue-on-error: true\n        run: trivy config .", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeLinterFixtureFile(t, root, "Dockerfile", "FROM scratch\n")
+			writeLinterFixtureFile(t, root, ".github/workflows/ci.yml", workflowRunning("yamllint .")+"      - "+tc.step+"\n")
+			if tc.hookCommand != "" {
+				writeLinterFixtureFile(t, root, "lefthook.yml", "pre-commit:\n  commands:\n    trivy-config:\n      run: "+tc.hookCommand+"\n")
+			}
+			out, err := AuditDeclaredLinters(t.Context(), DeclaredLintersOptions{RootDir: root, Policy: policy, Today: testToday})
+			if tc.pass {
+				if err != nil || !strings.Contains(out, "[PASS]") || strings.Contains(out, "[SKIP] checkov") {
+					t.Fatalf("want IaC requirement satisfied, got %q, %v", out, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), `checkov or trivy config: declared by profile "gitops-infra"`) {
+				t.Fatalf("want missing IaC finding naming both alternatives, got %q, %v", out, err)
+			}
+		})
+	}
+}
+
+func TestAuditDeclaredLinters_ExplicitCheckov(t *testing.T) {
+	root := t.TempDir()
+	writeLinterFixtureFile(t, root, "infra/main.tf", "terraform {}\n")
+	writeLinterFixtureFile(t, root, ".github/workflows/ci.yml", workflowRunning("trivy config ."))
+	for name, withProfile := range map[string]bool{"facet alone": false, "facet and profile": true} {
+		t.Run(name, func(t *testing.T) {
+			policy := singleLinterPolicy("security:high", "checkov")
+			if withProfile {
+				policy.CatalogArtifacts = append(policy.CatalogArtifacts, config.PolicyArtifact{
+					RelativePath: ".config/archetypes/gitops-infra.yaml",
+					Content:      []byte("id: gitops-infra\nname: GitOps\nlinters: [checkov]\n"),
+				})
+			}
+			_, err := AuditDeclaredLinters(t.Context(), DeclaredLintersOptions{
+				RootDir: root, Policy: policy, Today: testToday,
+			})
+			if err == nil || !strings.Contains(err.Error(), "checkov: declared by facet") {
+				t.Fatalf("explicit checkov declaration outside gitops-infra must still fail, got %v", err)
+			}
+		})
+	}
+}
+
 // 19. Unknown linter: always required (fail closed).
 func TestAuditDeclaredLinters_UnknownLinterRequired(t *testing.T) {
 	ctx := t.Context()

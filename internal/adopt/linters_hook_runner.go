@@ -25,7 +25,7 @@ import (
 // hook, limited to the hooks or jobs the step names. A hook starts a linter when its ID or name
 // names it (forge.NameRunsTool) or its command runs it (forge.CommandRunsTool). A runner whose
 // configuration is absent starts nothing.
-func hookRunLinters(ctx context.Context, rootDir string, candidates []string) (map[string]bool, error) {
+func hookRunLinters(ctx context.Context, rootDir string, candidates []config.DeclaredLinter) (map[string]bool, error) {
 	runs, err := forge.MeasureWorkflowHookRuns(ctx, rootDir)
 	if err != nil || len(runs) == 0 {
 		return nil, err
@@ -54,12 +54,14 @@ type runnerHook struct {
 }
 
 // markStartedLinters marks each candidate one of hooks starts.
-func markStartedLinters(ctx context.Context, hooks []runnerHook, candidates []string, started map[string]bool) {
-	for c := 0; c < len(candidates); c++ {
-		for h := 0; h < len(hooks) && !started[candidates[c]]; h++ {
-			if forge.NameRunsTool(hooks[h].name, candidates[c]) ||
-				(hooks[h].command != "" && forge.CommandRunsTool(ctx, hooks[h].command, candidates[c])) {
-				started[candidates[c]] = true
+func markStartedLinters(ctx context.Context, hooks []runnerHook, candidates []config.DeclaredLinter, started map[string]bool) {
+	for _, linter := range candidates {
+		for h := 0; h < len(hooks) && !started[linter.Name]; h++ {
+			hook := hooks[h]
+			if forge.NameRunsTool(hook.name, linter.Name) ||
+				(hook.command != "" && forge.CommandRunsTool(ctx, hook.command, linter.Name)) ||
+				runsEquivalentCommand(hook.command, linter.Equivalents) {
+				started[linter.Name] = true
 			}
 		}
 	}

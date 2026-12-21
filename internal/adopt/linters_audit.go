@@ -194,12 +194,15 @@ func checkMissingWorkflowLinters(ctx context.Context, rootDir string, applicable
 	if err != nil {
 		return nil, err
 	}
-	viaHooks, err := hookRunLinters(ctx, rootDir, names)
+	viaHooks, err := hookRunLinters(ctx, rootDir, applicable)
 	if err != nil {
 		return nil, err
 	}
 	for name := range viaHooks {
 		present[name] = true
+	}
+	if err := measureWorkflowEquivalents(ctx, rootDir, applicable, present); err != nil {
+		return nil, err
 	}
 	var missing []config.DeclaredLinter
 	for _, l := range applicable {
@@ -619,7 +622,7 @@ func (j declaredLintersJudgement) failure() string {
 	if len(j.unexcused) > 0 {
 		lines = append(lines, fmt.Sprintf("[FAIL] %s: %d declared linter(s) not run by any workflow:", declaredLintersGate, len(j.unexcused)))
 		for _, u := range j.unexcused {
-			lines = append(lines, fmt.Sprintf("  - %s: declared by %s, not run by any workflow", u.Name, u.Source))
+			lines = append(lines, fmt.Sprintf("  - %s: declared by %s, not run by any workflow", acceptedLinters(u), u.Source))
 		}
 		for _, u := range j.unexcused {
 			if exp, ok := j.expired[u.Name]; ok {

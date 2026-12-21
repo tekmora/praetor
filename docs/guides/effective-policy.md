@@ -57,6 +57,13 @@ A profile or facet can declare linters, for example `security:high` declares `gi
 The verdict names each missing linter and the profile or facet that declared it
 (`config.EffectivePolicy.DeclaredLinters` in `internal/config/effective_linters.go`).
 
+For `gitops-infra`, a Dockerfile or other infrastructure template requires either Checkov
+or a Trivy config scan. Run `checkov -d .` or `trivy config .` in a workflow or a hook
+that CI runs. The `aquasecurity/trivy-action` step also qualifies with `scan-type: config`.
+An image or filesystem scan alone satisfies only the profile's separate `trivy` declaration.
+The exception key for the infrastructure requirement remains `checkov`
+(`TestAuditDeclaredLinters_GitOpsIaC`).
+
 A step runs a linter when its `uses:` action, or a command in its `run:`, invokes the tool:
 
 - the program itself, or a runner that names it: `npx`, `bunx`, `uvx`, `pipx run`, `pnpm dlx`,

@@ -18,6 +18,24 @@ import (
 type DeclaredLinter struct {
 	Name   string
 	Source string
+	// Equivalents can satisfy this declaration. Name remains the exception key.
+	Equivalents []LinterEquivalent
+}
+
+// LinterEquivalent names a program and the action input selecting the same scan mode.
+type LinterEquivalent struct {
+	Program, Mode, Action, ModeInput string
+}
+
+type linterSource struct {
+	kind, id string
+}
+
+// Each profile or facet defines alternatives for its own declarations.
+var linterEquivalents = map[linterSource]map[string][]LinterEquivalent{
+	{"profile", "gitops-infra"}: {
+		"checkov": {{Program: "trivy", Mode: "config", Action: "aquasecurity/trivy-action", ModeInput: "scan-type"}},
+	},
 }
 
 // DeclaredLinters returns every linter declared by the profiles and facets retained in
@@ -41,7 +59,7 @@ func (p *EffectivePolicy) DeclaredLinters(ctx context.Context) ([]DeclaredLinter
 	}
 
 	facetDir := path.Join(archetypeDirName, facetDirName)
-	sources := make(map[string][]string)
+	sources := make(map[string][]linterSource)
 
 	for i := 0; i < len(p.CatalogArtifacts) && i < maxPolicyLayers; i++ {
 		if err := ctx.Err(); err != nil {
@@ -52,22 +70,22 @@ func (p *EffectivePolicy) DeclaredLinters(ctx context.Context) ([]DeclaredLinter
 		if err != nil {
 			return nil, err
 		}
-		source := formatArtifactSource(artifact.RelativePath, facetDir, archetype.ID)
+		source := artifactLinterSource(artifact.RelativePath, facetDir, archetype.ID)
 		recordLinterSources(sources, archetype.Controls.Linters, source)
 	}
 
 	return formatDeclaredLinters(sources), nil
 }
 
-func formatArtifactSource(relPath, facetDir, id string) string {
+func artifactLinterSource(relPath, facetDir, id string) linterSource {
 	kind := "profile"
 	if path.Dir(relPath) == facetDir {
 		kind = "facet"
 	}
-	return fmt.Sprintf("%s %q", kind, id)
+	return linterSource{kind, id}
 }
 
-func recordLinterSources(sources map[string][]string, linters []string, source string) {
+func recordLinterSources(sources map[string][]linterSource, linters []string, source linterSource) {
 	for _, linter := range linters {
 		if !slices.Contains(sources[linter], source) {
 			sources[linter] = append(sources[linter], source)
@@ -75,13 +93,19 @@ func recordLinterSources(sources map[string][]string, linters []string, source s
 	}
 }
 
-func formatDeclaredLinters(sources map[string][]string) []DeclaredLinter {
+func formatDeclaredLinters(sources map[string][]linterSource) []DeclaredLinter {
 	result := make([]DeclaredLinter, 0, len(sources))
 	for name, srcList := range sources {
-		result = append(result, DeclaredLinter{
-			Name:   name,
-			Source: strings.Join(srcList, ", "),
-		})
+		labels := make([]string, len(srcList))
+		for i, source := range srcList {
+			labels[i] = fmt.Sprintf("%s %q", source.kind, source.id)
+		}
+		linter := DeclaredLinter{Name: name, Source: strings.Join(labels, ", ")}
+		// A second declaration may require the original tool explicitly.
+		if len(srcList) == 1 {
+			linter.Equivalents = slices.Clone(linterEquivalents[srcList[0]][name])
+		}
+		result = append(result, linter)
 	}
 	slices.SortFunc(result, func(a, b DeclaredLinter) int {
 		return cmp.Compare(a.Name, b.Name)
