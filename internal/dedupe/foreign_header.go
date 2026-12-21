@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 
 	"github.com/cordanaLLM/praetor/internal/util"
 )
@@ -24,132 +25,187 @@ const (
 
 var licenceMarker = regexp.MustCompile(`(?i)\b(?:SPDX-License-Identifier|SPDX-FileCopyrightText|licen[cs]e)\b`)
 
-// jscpdInputs checks each explicit argument before header detection. A single
-// licence requires mirroring all eligible files to preserve jscpd's path order.
-func jscpdInputs(ctx context.Context, dir string, files []string, roots []rootMapping) ([]string, map[string]string, error) {
-	if len(files) > maxForeignScanFiles {
-		return nil, nil, fmt.Errorf("foreign files count %d exceeds limit %d", len(files), maxForeignScanFiles)
-	}
-	inputs := make([]string, 0, len(files))
-	for i := 0; i < len(files) && i < maxForeignScanFiles; i++ {
-		input, err := readJscpdInput(ctx, files[i], roots)
-		if err != nil {
-			return nil, nil, err
-		}
-		if input.path == "" {
-			continue
-		}
-		if len(leadingLicence(input.rel, input.data)) != 0 {
-			return mirrorJscpdInputs(ctx, dir, files, roots)
-		}
-		inputs = append(inputs, input.path)
-	}
-	return inputs, nil, nil
-}
+// readJscpdContent lets tests count confined reads separately from scanner arguments.
+var readJscpdContent = util.ReadConfinedLimited
+
+// Hold a bounded prefix until the first licence. Spill larger prefixes to the
+// private mirror so a late licence never requires rereading the sources.
+const maxPendingJscpdBytes = 8 << 20
 
 type jscpdInput struct {
-	path string
-	root string
-	rel  string
-	data []byte
+	path, original, rel string
+	data                []byte
 }
 
-// readJscpdInput returns a zero input for files skipped in both passes.
-// Keep the read limit even after the size check in case the file grows.
-func readJscpdInput(ctx context.Context, path string, roots []rootMapping) (jscpdInput, error) {
-	if err := ctx.Err(); err != nil {
-		return jscpdInput{}, err
-	}
-	loc := resolveFileLocation(rawJscpdFile{Name: path}, roots, true)
-	if loc.Root == "" || !filepath.IsLocal(loc.Path) {
-		return jscpdInput{}, fmt.Errorf("input outside scan roots: %q", path)
-	}
-	target, info, err := jscpdTarget(path, loc.Root)
-	if err != nil || target == "" {
-		return jscpdInput{}, err
-	}
-	if !info.Mode().IsRegular() || info.Size() > maxJscpdInputBytes {
-		return jscpdInput{}, nil
-	}
-	if target != path {
-		loc = resolveFileLocation(rawJscpdFile{Name: target}, roots, true)
-	}
-	data, err := util.ReadConfinedLimited(loc.Root, loc.Path, maxJscpdInputBytes)
-	if errors.Is(err, util.ErrFileTooLarge) {
-		return jscpdInput{}, nil
-	}
-	return jscpdInput{path: target, root: loc.Root, rel: loc.Path, data: data}, err
+type jscpdMirror struct {
+	dir       string
+	pending   []jscpdInput
+	size      int
+	required  bool
+	paths     []string
+	originals map[string]string
 }
 
-// jscpdTarget mirrors jscpd's absolute-mode canonicalization within the
-// input's own root. Dangling, looping and escaping links supply no scan argument.
-func jscpdTarget(path, root string) (string, os.FileInfo, error) {
-	info, err := os.Lstat(path)
-	if err != nil || info.Mode()&os.ModeSymlink == 0 {
-		return path, info, err
-	}
-	target, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		// Go's filepath.walkSymlinks returns a plain error at its link limit.
-		if errors.Is(err, os.ErrNotExist) || err.Error() == "EvalSymlinks: too many links" {
-			return "", nil, nil
-		}
-		return "", nil, err
-	}
-	abs, err := filepath.Abs(root)
-	if err != nil {
-		return "", nil, err
-	}
-	realRoot, err := filepath.EvalSymlinks(abs)
-	if err != nil || !util.WithinRoot(realRoot, target) {
-		return "", nil, err
-	}
-	rel, err := filepath.Rel(realRoot, target)
-	if err != nil {
-		return "", nil, err
-	}
-	path = filepath.Join(abs, rel)
-	info, err = os.Lstat(path)
-	return path, info, err
-}
-
-// mirrorJscpdInputs stages each target once. In absolute mode jscpd orders
-// and reports files by canonical path, even when only the root is a symlink.
-func mirrorJscpdInputs(ctx context.Context, dir string, files []string, roots []rootMapping) ([]string, map[string]string, error) {
-	dir, err := filepath.EvalSymlinks(dir)
-	if err != nil {
-		return nil, nil, err
+// jscpdInputs selects each canonical target once, retaining direct arguments
+// unless a leading licence requires the whole set to be mirrored.
+func jscpdInputs(ctx context.Context, dir string, files []string, roots []rootMapping, report *DedupeReport) ([]string, map[string]string, error) {
+	if len(files) > maxForeignScanFiles {
+		return nil, nil, fmt.Errorf("foreign files count %d exceeds limit %d", len(files), maxForeignScanFiles)
 	}
 	resolved, err := canonicalJscpdRoots(ctx, roots)
 	if err != nil {
 		return nil, nil, err
 	}
-	inputs := make([]string, 0, len(files))
-	originals := make(map[string]string, len(files))
+	seen := make(map[string]bool, len(files))
+	paths := make([]string, 0, len(files))
+	mirror := jscpdMirror{dir: dir}
+	// Count omissions directly. Scanned files in another root must not
+	// cancel an unscanned file of the same language in the main root.
+	report.Unscanned = make(map[string]int)
 	for i := 0; i < len(files) && i < maxForeignScanFiles; i++ {
-		input, err := readJscpdInput(ctx, files[i], roots)
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		input, reason, err := readJscpdInput(files[i], roots, resolved, seen)
 		if err != nil {
 			return nil, nil, err
 		}
-		if input.path == "" {
+		if reason != "" {
+			report.skipForeignInput(files[i], reason)
 			continue
 		}
-		original := filepath.Join(resolved[input.root], input.rel)
-		rel := filepath.Join("inputs", input.rel)
-		if len(roots) > 1 {
-			rel = jscpdAcrossPath(original)
+		paths = append(paths, input.path)
+		if err := mirror.add(ctx, input, len(roots) > 1); err != nil {
+			return nil, nil, err
 		}
-		staged := filepath.Join(dir, rel)
-		if _, exists := originals[staged]; exists {
-			continue
-		}
-		if err := stageJscpdInput(dir, rel, input.data); err != nil {
-			return nil, nil, fmt.Errorf("stage %q: %w", input.path, err)
-		}
-		inputs = append(inputs, staged)
-		originals[staged] = original
 	}
-	return inputs, originals, nil
+	if mirror.required {
+		return mirror.paths, mirror.originals, nil
+	}
+	return paths, nil, nil
+}
+
+// readJscpdInput checks eligibility and canonical identity before opening a file.
+// The confined read also enforces the limit if the file grows after Lstat.
+func readJscpdInput(path string, roots []rootMapping, resolved map[string]string, seen map[string]bool) (jscpdInput, string, error) {
+	loc := resolveFileLocation(rawJscpdFile{Name: path}, roots, true)
+	if loc.Root == "" || !filepath.IsLocal(loc.Path) {
+		return jscpdInput{}, "", fmt.Errorf("input outside scan roots: %q", path)
+	}
+	input, reason, err := jscpdTarget(path, loc, resolved[loc.Root])
+	if err != nil || reason != "" {
+		return jscpdInput{}, reason, err
+	}
+	if seen[input.original] {
+		return jscpdInput{}, "duplicate target", nil
+	}
+	seen[input.original] = true
+	input.data, err = readJscpdContent(loc.Root, input.rel, maxJscpdInputBytes)
+	if errors.Is(err, util.ErrFileTooLarge) {
+		return jscpdInput{}, "oversized", nil
+	}
+	return input, "", err
+}
+
+// jscpdTarget keeps the lexical root for confined reads and the canonical
+// target for deduplication and restoration of staged report paths.
+func jscpdTarget(path string, loc FileLocation, realRoot string) (jscpdInput, string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return jscpdInput{}, "", err
+	}
+	input := jscpdInput{path: path, rel: loc.Path, original: filepath.Join(realRoot, loc.Path)}
+	if info.Mode()&os.ModeSymlink != 0 {
+		input, err = resolveJscpdLink(path, realRoot)
+		if err != nil {
+			reason, linkErr := jscpdLinkError(err)
+			return jscpdInput{}, reason, linkErr
+		}
+		if input.path == "" {
+			return jscpdInput{}, "escaping link", nil
+		}
+		info, err = os.Lstat(input.path)
+		if err != nil {
+			return jscpdInput{}, "", err
+		}
+	}
+	if !info.Mode().IsRegular() {
+		return jscpdInput{}, "non-regular file", nil
+	}
+	if info.Size() > maxJscpdInputBytes {
+		return jscpdInput{}, "oversized", nil
+	}
+	return input, "", nil
+}
+
+// resolveJscpdLink rejects links outside their own root, even across repositories.
+func resolveJscpdLink(path, realRoot string) (jscpdInput, error) {
+	target, err := filepath.EvalSymlinks(path)
+	if err != nil || !util.WithinRoot(realRoot, target) {
+		return jscpdInput{}, err
+	}
+	rel, err := filepath.Rel(realRoot, target)
+	if err != nil {
+		return jscpdInput{}, err
+	}
+	return jscpdInput{path: target, original: target, rel: rel}, nil
+}
+
+// jscpdLinkError classifies broken links and propagates other filesystem errors.
+func jscpdLinkError(err error) (string, error) {
+	switch {
+	case errors.Is(err, os.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
+		return "dangling link", nil
+	// filepath.walkSymlinks returns a plain error at its link limit.
+	case errors.Is(err, syscall.ELOOP), err.Error() == "EvalSymlinks: too many links":
+		return "looping link", nil
+	default:
+		return "", err
+	}
+}
+
+// add buffers plain inputs until a licence or the byte bound forces staging.
+func (m *jscpdMirror) add(ctx context.Context, input jscpdInput, across bool) error {
+	m.required = m.required || len(leadingLicence(input.rel, input.data)) != 0
+	if across {
+		input.rel = jscpdAcrossPath(input.original)
+	} else {
+		input.rel = filepath.Join("inputs", input.rel)
+	}
+	m.pending = append(m.pending, input)
+	m.size += cap(input.data)
+	if !m.required && m.size < maxPendingJscpdBytes {
+		return nil
+	}
+	return m.flush(ctx)
+}
+
+// flush writes each pending source once and releases its contents.
+func (m *jscpdMirror) flush(ctx context.Context) error {
+	if m.originals == nil {
+		dir, err := filepath.EvalSymlinks(m.dir)
+		if err != nil {
+			return err
+		}
+		m.dir = dir
+		m.originals = make(map[string]string)
+	}
+	for i := 0; i < len(m.pending) && i < maxForeignScanFiles; i++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		input := m.pending[i]
+		if err := stageJscpdInput(m.dir, input.rel, input.data); err != nil {
+			return fmt.Errorf("stage %q: %w", input.path, err)
+		}
+		staged := filepath.Join(m.dir, input.rel)
+		m.paths = append(m.paths, staged)
+		m.originals[staged] = input.original
+	}
+	clear(m.pending)
+	m.pending = m.pending[:0]
+	m.size = 0
+	return nil
 }
 
 // A nested root can sort between files of its parent. Preserve the entire

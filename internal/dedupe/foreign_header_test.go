@@ -6,6 +6,7 @@ package dedupe
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"os"
@@ -116,7 +117,7 @@ func assertJscpdGroups(t *testing.T, ctx context.Context, root, bin string, file
 	}) {
 		t.Fatal("direct scan found no clone spanning two files")
 	}
-	staged, err := executeJscpd(ctx, root, bin, files, roots)
+	staged, err := executeJscpd(ctx, root, bin, files, roots, &DedupeReport{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,13 +129,111 @@ func assertJscpdGroups(t *testing.T, ctx context.Context, root, bin string, file
 	}
 }
 
+// TestJscpdTargetOnce counts reads and arguments even when a late header triggers staging.
+func TestJscpdTargetOnce(t *testing.T) {
+	for _, kind := range []string{"file", "across"} {
+		for _, mode := range []string{"direct", "mirror"} {
+			t.Run(kind+"/"+mode, func(t *testing.T) {
+				checkJscpdTargetOnce(t, kind, mode)
+			})
+		}
+	}
+}
+
+// jscpdAliasFixture aliases either a source or the entire main repository.
+func jscpdAliasFixture(t *testing.T, kind, mode string) ([]string, []rootMapping) {
+	t.Helper()
+	root := t.TempDir()
+	target := filepath.Join(root, "a.py")
+	alias := filepath.Join(root, "alias.py")
+	link := target
+	var across []string
+	if kind == "across" {
+		link, alias = root, filepath.Join(t.TempDir(), "alias")
+		across = []string{alias}
+	}
+	if err := os.Symlink(link, alias); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if kind == "across" {
+		alias = filepath.Join(alias, "a.py")
+	}
+	roots, _, _, err := normalizeScanRoots(root, across)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := []string{target, alias, filepath.Join(root, "b.py")}
+	for _, path := range []string{target, files[2]} {
+		body := "pass\n"
+		if mode == "mirror" && path == files[2] {
+			body = "# licence\n" + body
+		}
+		if err := os.WriteFile(path, []byte(body), util.SecureFilePerm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return files, roots
+}
+
+// checkJscpdTargetOnce checks both the read count and the arguments passed to jscpd.
+func checkJscpdTargetOnce(t *testing.T, kind, mode string) {
+	t.Helper()
+	files, roots := jscpdAliasFixture(t, kind, mode)
+	reads := make(map[string]int)
+	saved := readJscpdContent
+	t.Cleanup(func() { readJscpdContent = saved })
+	readJscpdContent = func(dir, rel string, limit int64) ([]byte, error) {
+		reads[rel]++
+		return saved(dir, rel, limit)
+	}
+	report := &DedupeReport{}
+	inputs, originals, err := jscpdInputs(t.Context(), t.TempDir(), files, roots, report)
+	if err != nil || len(inputs) != 2 || (originals != nil) != (mode == "mirror") {
+		t.Errorf("inputs = %q, originals = %v, error = %v", inputs, originals, err)
+	}
+	if !maps.Equal(reads, map[string]int{"a.py": 1, "b.py": 1}) {
+		t.Errorf("reads = %v, want each target once", reads)
+	}
+	if report.ForeignSkippedInputs["duplicate target"] != 1 || len(report.Unscanned) != 0 {
+		t.Errorf("alias skips = %v, unscanned = %v", report.ForeignSkippedInputs, report.Unscanned)
+	}
+}
+
+// TestJscpdPendingLimit verifies that a late licence retains the spilled prefix in order.
+func TestJscpdPendingLimit(t *testing.T) {
+	root := t.TempDir()
+	mirror := jscpdMirror{dir: root}
+	const count = maxPendingJscpdBytes / maxJscpdInputBytes
+	for i := 0; i < count; i++ {
+		name := strconv.Itoa(i) + ".py"
+		input := jscpdInput{rel: name, original: name, data: make([]byte, maxJscpdInputBytes)}
+		if err := mirror.add(t.Context(), input, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(mirror.pending) != 0 || mirror.required || len(mirror.paths) != count {
+		t.Fatal("plain prefix must spill at the bound without forcing mirrored arguments")
+	}
+	last := jscpdInput{rel: "last.py", original: "last.py", data: []byte("# licence\n")}
+	if err := mirror.add(t.Context(), last, false); err != nil {
+		t.Fatal(err)
+	}
+	if !mirror.required || len(mirror.paths) != count+1 || mirror.originals[mirror.paths[0]] != "0.py" {
+		t.Fatalf("incomplete mirror after spill: %v", mirror.paths)
+	}
+	assertJscpdInput(t, mirror.paths[count], []byte("         \n"))
+}
+
 // TestJscpdInputsSkip checks that a skipped file neither triggers nor breaks mirroring.
 func TestJscpdInputsSkip(t *testing.T) {
-	for _, kind := range []string{"oversized", "dangling", "loop", "outside"} {
-		t.Run(kind, func(t *testing.T) {
+	for _, tc := range []struct{ kind, reason string }{
+		{"oversized", "oversized"}, {"dangling", "dangling link"}, {"loop", "looping link"},
+		{"outside", "escaping link"}, {"enotdir", "dangling link"}, {"directory", "non-regular file"},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
 			root := t.TempDir()
 			bad := filepath.Join(root, "skip.py")
-			plantSkippedInput(t, root, bad, kind)
+			plantSkippedInput(t, root, bad, tc.kind)
 			scope, err := gitSourceFiles(t.Context(), root)
 			if err != nil || !slices.Equal(scope.foreignFiles, []string{"skip.py"}) {
 				t.Fatalf("tracked inputs = %q, err = %v", scope.foreignFiles, err)
@@ -142,9 +241,36 @@ func TestJscpdInputsSkip(t *testing.T) {
 			for _, name := range []string{"direct", "mirror"} {
 				t.Run(name, func(t *testing.T) {
 					checkJscpdSkip(t, root, bad, name == "mirror")
+					checkJscpdSkipReport(t, root, tc.reason)
 				})
 			}
 		})
+	}
+}
+
+// checkJscpdSkipReport checks that the JSON report explains the gap in coverage.
+func checkJscpdSkipReport(t *testing.T, root, reason string) {
+	t.Helper()
+	testsupport.UseFakeJscpd(t, "jscpd "+JscpdVersion)
+	report, err := ScanRepoContext(t.Context(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.ForeignScanned["python"] != 1 || report.Unscanned["python"] != 1 {
+		t.Errorf("scanned = %v, unscanned = %v, want one of each", report.ForeignScanned, report.Unscanned)
+	}
+	if !strings.Contains(report.ForeignScanner, reason+" (1 file)") || report.ForeignSkipped != "" {
+		t.Errorf("scanner = %q, skipped scan = %q", report.ForeignScanner, report.ForeignSkipped)
+	}
+	data, err := json.Marshal(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result struct {
+		Skipped map[string]int `json:"foreign_skipped_inputs"`
+	}
+	if err := json.Unmarshal(data, &result); err != nil || !maps.Equal(result.Skipped, map[string]int{reason: 1}) {
+		t.Errorf("skipped = %v, error = %v, want one %q", result.Skipped, err, reason)
 	}
 }
 
@@ -159,10 +285,17 @@ func plantSkippedInput(t *testing.T, root, path, kind string) {
 		}
 	} else {
 		target := "missing.py"
-		if kind == "loop" {
+		switch kind {
+		case "loop":
 			target = filepath.Base(path)
-		}
-		if kind == "outside" {
+		case "directory":
+			target = "."
+		case "enotdir":
+			if err := util.WriteFileConfined(root, "plain", nil, util.SecureFilePerm); err != nil {
+				t.Fatal(err)
+			}
+			target = filepath.Join("plain", "child.py")
+		case "outside":
 			target = filepath.Join(t.TempDir(), "outside.py")
 			if err := os.WriteFile(target, []byte("# licence\n"), util.SecureFilePerm); err != nil {
 				t.Fatal(err)
@@ -174,6 +307,34 @@ func plantSkippedInput(t *testing.T, root, path, kind string) {
 	}
 	testsupport.InitGitRepoWithOrigin(t, root, "")
 	testsupport.RunFixtureGit(t, root, []string{"add", "skip.py"})
+}
+
+// TestJscpdAcrossRootAtLimit puts the only source in the last additional root.
+func TestJscpdAcrossRootAtLimit(t *testing.T) {
+	root := t.TempDir()
+	paths := make([]string, maxForeignScanRoots)
+	for i := 0; i < maxForeignScanRoots; i++ {
+		paths[i] = filepath.Join(root, "root-"+strconv.Itoa(i))
+		if err := util.MkdirConfined(root, filepath.Base(paths[i]), util.SecureDirPerm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	roots, main, _, err := normalizeScanRoots(paths[maxAcrossRoots], paths[:maxAcrossRoots])
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := roots[maxAcrossRoots]
+	if err := util.WriteFileConfined(last.abs, "last.py", []byte("pass\n"), util.SecureFilePerm); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := canonicalJscpdRoots(t.Context(), roots)
+	if err != nil || resolved[last.raw] != canonicalTestPath(t, last.abs) {
+		t.Errorf("last canonical root = %q, error = %v", resolved[last.raw], err)
+	}
+	files, _, err := collectAcrossRootsFiles(t.Context(), main, roots, nil, 0)
+	if err != nil || !slices.Equal(files, []string{filepath.Join(last.abs, "last.py")}) {
+		t.Errorf("last root files = %q, error = %v", files, err)
+	}
 }
 
 // checkJscpdSkip puts the skipped entry before detection or after the header that triggers staging.
@@ -192,7 +353,7 @@ func checkJscpdSkip(t *testing.T, root, bad string, mirror bool) {
 		t.Fatal(err)
 	}
 	roots := []rootMapping{{raw: root, abs: root}}
-	inputs, originals, err := jscpdInputs(ctx, t.TempDir(), files, roots)
+	inputs, originals, err := jscpdInputs(ctx, t.TempDir(), files, roots, &DedupeReport{})
 	if err != nil || len(inputs) != 1 {
 		t.Fatalf("inputs = %q, err = %v, want only keep.py", inputs, err)
 	}
@@ -224,7 +385,7 @@ func TestJscpdInputsMirrorAtByteLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	files := []string{filepath.Join(root, rel), filepath.Join(root, "other.py")}
-	inputs, originals, err := jscpdInputs(ctx, stage, files, []rootMapping{{raw: root, abs: root}})
+	inputs, originals, err := jscpdInputs(ctx, stage, files, []rootMapping{{raw: root, abs: root}}, &DedupeReport{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +456,7 @@ func TestJscpdInputsNestedRootOrder(t *testing.T) {
 		}
 		files = append(files, filepath.Join(root, path))
 	}
-	inputs, originals, err := jscpdInputs(ctx, t.TempDir(), files, roots)
+	inputs, originals, err := jscpdInputs(ctx, t.TempDir(), files, roots, &DedupeReport{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,21 +471,21 @@ func TestJscpdInputsRejectOutOfBounds(t *testing.T) {
 	defer cancel()
 	root, stage := t.TempDir(), t.TempDir()
 	roots := []rootMapping{{raw: root, abs: root}}
-	if _, _, err := jscpdInputs(ctx, stage, make([]string, maxForeignScanFiles+1), roots); err == nil {
+	if _, _, err := jscpdInputs(ctx, stage, make([]string, maxForeignScanFiles+1), roots, &DedupeReport{}); err == nil {
 		t.Error("excess file count accepted")
 	}
-	if _, _, err := jscpdInputs(ctx, stage, []string{stage}, roots); err == nil {
+	if _, _, err := jscpdInputs(ctx, stage, []string{stage}, roots, &DedupeReport{}); err == nil {
 		t.Error("input outside scan roots accepted")
 	}
 	if err := util.WriteFileConfined(root, "large.py", make([]byte, maxJscpdInputBytes+1), util.SecureFilePerm); err != nil {
 		t.Fatal(err)
 	}
 	files := []string{filepath.Join(root, "large.py")}
-	if pairs, err := executeJscpd(ctx, root, "must-not-run", files, roots); err != nil || len(pairs) != 0 {
+	if pairs, err := executeJscpd(ctx, root, "must-not-run", files, roots, &DedupeReport{}); err != nil || len(pairs) != 0 {
 		t.Errorf("all-skipped scan = %v, %v, want no invocation", pairs, err)
 	}
 	cancel()
-	if _, _, err := jscpdInputs(ctx, stage, files, roots); !errors.Is(err, context.Canceled) {
+	if _, _, err := jscpdInputs(ctx, stage, files, roots, &DedupeReport{}); !errors.Is(err, context.Canceled) {
 		t.Errorf("cancelled scan error = %v, want context.Canceled", err)
 	}
 }
@@ -356,6 +517,7 @@ func TestForeignLeadingLicence(t *testing.T) {
 		{"python", "app.py", "\xef\xbb\xbf#!/usr/bin/python\n\n" + hash, hash},
 		{"yaml", "flow.yml", hash + "name: example", hash},
 		{"markdown", "README.md", html + "\n# Heading", html},
+		{"unsupported", "main.zig", slash + "const x = 1;", ""},
 		{"directive", "a.c", "#define LICENSE 1\n" + slash, ""},
 		{"heading", "README.md", "# License\n" + html, ""},
 		{"ordinary_first", "a.c", "/* overview */\n" + block, ""},

@@ -1533,6 +1533,7 @@ func TestForeignScan_Integration_RealBinary(t *testing.T) {
 	verifyRealBinaryReport(t, report)
 }
 
+// REUSE-IgnoreStart
 // Long enough to meet both jscpd thresholds by itself, even inside a function.
 const reuseNotice = `/*
  * SPDX-FileCopyrightText: 2026 Example contributors
@@ -1546,6 +1547,8 @@ const reuseNotice = `/*
  * conditions set out in the licence accompanying this distribution.
  */
 `
+
+// REUSE-IgnoreEnd
 
 // TestForeignScan_LeadingLicence verifies that foreign duplicate scanning ignores identical leading licence headers while still detecting duplicated code or in-body licence notices.
 func TestForeignScan_LeadingLicence(t *testing.T) {
