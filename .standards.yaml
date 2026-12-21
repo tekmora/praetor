@@ -195,7 +195,7 @@ exceptions:
     expires: "2027-03-22"
   - rule: "HISS-19"
     path: ".config/lefthook/scripts/test_hooks.py"
-    fingerprint: "a71d3a3fa2ef"
+    fingerprint: "44b8f167b7db"
     category: "D"
     reason: "category D: planted parallel test cases within one test module until shared helpers land (#161)"
     entered: "2026-11-22"
