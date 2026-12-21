@@ -5766,7 +5766,11 @@ exit 1
 
     def test_tree_kill_ignores_planted_taskkill_on_path(self):
         """SystemRoot\\System32\\taskkill.exe runs even when PATH leads with a planted taskkill."""
-        with tempfile.TemporaryDirectory(prefix="praetor-taskkill-") as temp:
+        # The checkout and temporary directory can be on different Windows drives.
+        with (
+            tempfile.TemporaryDirectory(prefix="praetor-taskkill-") as temp,
+            contextlib.chdir(temp),
+        ):
             planted = Path(temp) / "planted"
             planted.mkdir()
             for name in ("taskkill", "taskkill.exe"):
