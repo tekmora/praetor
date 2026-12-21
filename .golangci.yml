@@ -11,11 +11,10 @@ run:
   timeout: 10m
   tests: true
   relative-path-mode: gitroot
-  # tools/apicompat/gate/main.go builds only under this tag, which keeps the gate program out of
-  # ./... patterns; with the tag on, main.go is built and its placeholder.go (the opposite
-  # constraint, which ./... reaches without the tag) is not, so no file is linted twice.
+  # Lint the standalone gate programs in place of their default-build placeholders.
   build-tags:
     - apicompatgate
+    - secretsgate
 
 linters:
   default: none
@@ -126,6 +125,12 @@ linters:
       # go run, so it cannot import internal/util; each of its commands is exec.CommandContext
       # under a deadline of its own (tools/apicompat/gate/main.go).
       - path: tools/apicompat/gate/
+        linters:
+          - forbidigo
+      # The standalone secrets gate cannot import internal/util. TestSecretsGateForbidigoMatchesAssets
+      # checks this path expression against secrets.AssetPaths().
+      - path: ^(tools/secrets/gate/main\.go|tools/secrets/gate/rules_gen\.go|tools/secrets/gate/placeholder\.go)$
+        text: exec\.CommandContext
         linters:
           - forbidigo
       # praetor:generated-exceptions begin (praetorctl linters exceptions; never edit by hand)

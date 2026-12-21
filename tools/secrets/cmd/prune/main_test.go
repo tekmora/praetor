@@ -15,6 +15,7 @@ import (
 	"github.com/cordanaLLM/praetor/tools/secrets"
 )
 
+// TestPruneAllowance checks that pruning reports the reason and preserves every other baseline entry.
 func TestPruneAllowance(t *testing.T) {
 	t.Chdir(filepath.Join("..", ".."))
 	dir := secrets.BuildCleanRepo(t)
@@ -39,6 +40,7 @@ func TestPruneAllowance(t *testing.T) {
 	}
 }
 
+// checkInvalidPruneFlags checks that incomplete or ambiguous requests fail without reporting a removal.
 func checkInvalidPruneFlags(t *testing.T, dir string) {
 	t.Helper()
 	var out bytes.Buffer

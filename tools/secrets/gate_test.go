@@ -238,6 +238,7 @@ func TestGate_RefScoping_3D(t *testing.T) {
 	})
 }
 
+// TestGate_IncompleteHistory checks exit 2 for missing objects and scanner diagnostics even after a zero scanner exit.
 func TestGate_IncompleteHistory(t *testing.T) {
 	for _, blobless := range []bool{false, true} {
 		dir, _ := secrets.BuildIncompleteHistory(t, blobless)

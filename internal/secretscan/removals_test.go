@@ -22,6 +22,7 @@ import (
 	"github.com/cordanaLLM/praetor/tools/secrets/rules"
 )
 
+// seedAllowances writes one HISS-12 baseline entry per fingerprint in input order.
 func seedAllowances(t *testing.T, dir string, fingerprints ...string) {
 	t.Helper()
 	base := &baseline.Baseline{Version: 1}
@@ -35,6 +36,7 @@ func seedAllowances(t *testing.T, dir string, fingerprints ...string) {
 	}
 }
 
+// assertRecordRefused checks the refusal message and verifies that the baseline bytes are unchanged.
 func assertRecordRefused(t *testing.T, opts secretscan.RecordOptions, want ...string) {
 	t.Helper()
 	path := filepath.Join(opts.Dir, secretscan.BaselineFile)
@@ -57,6 +59,7 @@ func assertRecordRefused(t *testing.T, opts secretscan.RecordOptions, want ...st
 	}
 }
 
+// TestRecordBaseline_Guards protects existing allowances against scan errors, unreadable baselines and foreign-only refs.
 func TestRecordBaseline_Guards(t *testing.T) {
 	t.Run("scan error", func(t *testing.T) {
 		dir, _ := seedReachableStaleBaseline(t)
@@ -86,6 +89,7 @@ func TestRecordBaseline_Guards(t *testing.T) {
 	})
 }
 
+// TestRecordBaseline_IncompleteHistory checks that missing blobs and scanner diagnostics prevent a clean verdict.
 func TestRecordBaseline_IncompleteHistory(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -106,6 +110,7 @@ func TestRecordBaseline_IncompleteHistory(t *testing.T) {
 	})
 }
 
+// assertScanRefused checks that both scanning and recording reject an incomplete result.
 func assertScanRefused(t *testing.T, opts secretscan.Options, want string) {
 	t.Helper()
 	if report, err := secretscan.Check(t.Context(), opts); err == nil || report != nil || !strings.Contains(err.Error(), want) {
@@ -114,6 +119,7 @@ func assertScanRefused(t *testing.T, opts secretscan.Options, want string) {
 	assertRecordRefused(t, secretscan.RecordOptions{Options: opts}, want)
 }
 
+// TestRecordBaseline_UnverifiableRemedy checks that fingerprints without commit IDs require explicit pruning.
 func TestRecordBaseline_UnverifiableRemedy(t *testing.T) {
 	for _, fp := range []string{"", "opaque"} {
 		dir := secrets.BuildCleanRepo(t)
@@ -124,6 +130,7 @@ func TestRecordBaseline_UnverifiableRemedy(t *testing.T) {
 	}
 }
 
+// TestRecordBaseline_Prune checks that a reasoned prune removes only the selected unverifiable allowance.
 func TestRecordBaseline_Prune(t *testing.T) {
 	dir, commit := secrets.BuildForeignRemoteLeakRepo(t)
 	fp := commit + ":creds.py:generic-api-key:1"
@@ -150,6 +157,7 @@ func TestRecordBaseline_Prune(t *testing.T) {
 	}
 }
 
+// TestRecordBaseline_PruneRefusals rejects ambiguous keys, current findings and incomplete history.
 func TestRecordBaseline_PruneRefusals(t *testing.T) {
 	dir := secrets.BuildCleanRepo(t)
 	seedAllowances(t, dir, "same", "same", "live")
@@ -164,6 +172,7 @@ func TestRecordBaseline_PruneRefusals(t *testing.T) {
 	assertRecordRefused(t, opts, "git rev-list")
 }
 
+// TestRecordBaseline_InterruptedWithPartialReport rejects partial findings from an interrupted scanner.
 func TestRecordBaseline_InterruptedWithPartialReport(t *testing.T) {
 	dir, _ := seedReachableStaleBaseline(t)
 	opts := defaultOptions(dir)
@@ -171,6 +180,7 @@ func TestRecordBaseline_InterruptedWithPartialReport(t *testing.T) {
 	assertScanRefused(t, opts, "scanner interrupted")
 }
 
+// TestRecordBaseline_IncompleteReport rejects empty, null and oversized reports before they can replace the baseline.
 func TestRecordBaseline_IncompleteReport(t *testing.T) {
 	for name, report := range map[string]string{"empty": "", "null": "null", "truncated by judge": "[" + strings.Repeat("{},", rules.MaxJudgedFindings) + "{}]"} {
 		t.Run(name, func(t *testing.T) {

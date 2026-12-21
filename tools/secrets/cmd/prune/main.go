@@ -18,6 +18,7 @@ import (
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
+// main reports prune failures on stderr and exits 2 unless help was requested.
 func main() {
 	if err := run(os.Args[1:], os.Stdout); err != nil && !errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(os.Stderr, err)
@@ -25,6 +26,7 @@ func main() {
 	}
 }
 
+// run validates a single fingerprint and reason, then reports the removal after recording succeeds.
 func run(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("prune", flag.ContinueOnError)
 	dir := fs.String("path", ".", "Repository root")

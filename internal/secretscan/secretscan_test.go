@@ -316,6 +316,7 @@ func TestCheck_Baseline_3D(t *testing.T) {
 	t.Run("stale baseline entry reports stale without failing", testBaselineStaleEntryPasses)
 }
 
+// testBaselineNewFindingFails checks that a stale allowance cannot excuse a new fingerprint.
 func testBaselineNewFindingFails(t *testing.T) {
 	dir := secrets.BuildCleanRepo(t)
 	base := &baseline.Baseline{
@@ -340,6 +341,7 @@ func testBaselineNewFindingFails(t *testing.T) {
 	}
 }
 
+// testBaselineMatchedFindingPasses checks that a matched finding passes and counts toward the baselined total.
 func testBaselineMatchedFindingPasses(t *testing.T) {
 	dir := secrets.BuildCleanRepo(t)
 	base := &baseline.Baseline{
@@ -367,6 +369,7 @@ func testBaselineMatchedFindingPasses(t *testing.T) {
 	}
 }
 
+// testBaselineStaleEntryPasses checks that an unused allowance is reported without failing the scan.
 func testBaselineStaleEntryPasses(t *testing.T) {
 	dir := secrets.BuildCleanRepo(t)
 	base := &baseline.Baseline{
@@ -393,6 +396,7 @@ func testBaselineStaleEntryPasses(t *testing.T) {
 	}
 }
 
+// TestRecordBaseline_3D checks the reason requirement for increases, preservation of other rules and omission of secret text.
 func TestRecordBaseline_3D(t *testing.T) {
 	dir := t.TempDir()
 	initial := &baseline.Baseline{

@@ -473,6 +473,7 @@ func createTempReportPath() (string, error) {
 	return reportPath, nil
 }
 
+// runGitleaks runs the scanner under a deadline and validates the report against its exit status and diagnostics.
 func runGitleaks(ctx context.Context, opts Options) ([]Finding, error) {
 	reportPath, err := createTempReportPath()
 	if err != nil {

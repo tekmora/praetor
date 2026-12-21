@@ -56,6 +56,7 @@ func runGitCommand(t testing.TB, dir string, args ...string) string {
 	return out
 }
 
+// initBaseRepo creates a temporary Git repository with isolated configuration and the fixture's Gitleaks rules.
 func initBaseRepo(t testing.TB) (string, recipeConfig) {
 	t.Helper()
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)

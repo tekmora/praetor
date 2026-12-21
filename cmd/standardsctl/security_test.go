@@ -483,6 +483,7 @@ func checkAdoptWorkflowResolvedGo(t *testing.T, file string, wantCalls int) {
 	}
 }
 
+// TestSecuritySecrets_Negative_FindingExitsThree checks that a blocking finding prints its commit and rule and exits 3.
 func TestSecuritySecrets_Negative_FindingExitsThree(t *testing.T) {
 	dir := secrets.BuildCleanRepo(t)
 	reportJSON := `[{"RuleID":"generic-api-key","File":"creds.py","StartLine":1,"Commit":"1122334455667788990011223344556677889900","Fingerprint":"fp1"}]`
@@ -509,6 +510,7 @@ func TestSecuritySecrets_Negative_FindingExitsThree(t *testing.T) {
 	}
 }
 
+// TestSecuritySecrets_Positive_CleanPasses checks that an empty report exits zero with a clean history summary.
 func TestSecuritySecrets_Positive_CleanPasses(t *testing.T) {
 	dir := secrets.BuildCleanRepo(t)
 	run := func(_ context.Context, _ string, _ string, args ...string) (string, error) {
@@ -594,6 +596,7 @@ func TestSecuritySecrets_BaselineRefusal(t *testing.T) {
 	}
 }
 
+// TestSecuritySecrets_BaselineLifecycle_3D checks that recording omits secret text and enforces the baseline on later scans.
 func TestSecuritySecrets_BaselineLifecycle_3D(t *testing.T) {
 	dir := secrets.BuildCleanRepo(t)
 	oneFinding := `[{"RuleID":"generic-api-key","File":"creds.py","StartLine":3,"Commit":"aaaa","Secret":"SYNTH-REDACT-ME","Match":"KEY=SYNTH-REDACT-ME","Fingerprint":"synth-fp-1"}]`
@@ -612,6 +615,7 @@ func TestSecuritySecrets_BaselineLifecycle_3D(t *testing.T) {
 	assertSecuritySecretsBaselineVerdicts(t, dir, oneFinding, stubSecretsReportRunner)
 }
 
+// assertSecuritySecretsBaselineVerdicts checks matching and stale entries and requires a reason for increases.
 func assertSecuritySecretsBaselineVerdicts(t *testing.T, dir, oneFinding string, runReport func(string, error) govuln.Runner) {
 	t.Helper()
 	var stdout, stderr bytes.Buffer
