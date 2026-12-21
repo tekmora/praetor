@@ -201,7 +201,7 @@ func roundNineStdinShellCases() []lexScenario {
 		{"r9_stdin_twin_hdoc_quoted_allow", "sh <<'EOF'\ngit status\nEOF", true},
 		{"r9_stdin_twin_hdoc_unquoted_allow", "bash <<EOF\necho ok\nEOF", true},
 		{"r9_stdin_twin_hstr_allow", "zsh <<< 'git status'", true},
-		{"r9_stdin_twin_pipe_echo_allow", "echo 'git status' | sh", true},
+		{"r9_stdin_pipe_echo_refused", "echo 'git status' | sh", false},
 		{"r9_stdin_twin_script_file_allow", "sh script.sh", true},
 		{"r9_stdin_twin_pipe_cat_allow", "echo 'sudo id' | cat", true},
 	}
@@ -871,4 +871,79 @@ func BenchmarkLexArgvHangAndGrowthSeries(b *testing.B) {
 			}
 		})
 	}
+}
+
+// TestShellStdinOwnership requires a scanned input redirect on the interpreter itself.
+func TestShellStdinOwnership(t *testing.T) {
+	const doc = " <<'EOF'\nsudo id\nEOF"
+	const merge = " <<'EOF'\ngit merge -s ours main\nEOF"
+	const safe = " <<'EOF'\necho ok\nEOF"
+	runLexScenarioSuite(t, []lexScenario{
+		{"bare", "sh", false},
+		{"if_condition", "if sh; then :; fi" + doc, false},
+		{"if_merge", "if sh; then :; fi" + merge, false},
+		{"elif_condition", "if false; then :; elif bash; then :; fi" + doc, false},
+		{"while_condition", "while dash; do :; done" + merge, false},
+		{"until_condition", "until zsh; do :; done" + doc, false},
+		{"for_body", "for x in a; do ksh; done" + safe, false},
+		{"case_body", "case x in x) mksh;; esac" + safe, false},
+		{"function_body", "f() { sh; }; f" + doc, false},
+		{"brace_group", "{ busybox sh; }" + safe, false},
+		{"subshell", "(ash)" + safe, false},
+		{"pipe_if", "echo 'sudo id' | if sh; then :; fi", false},
+		{"pipe_while", "echo 'git merge -s ours main' | while sh; do :; done", false},
+		{"exec_fd0", "exec 0<source; env sh -s arg", false},
+		{"other_fd", "sh 3<<< 'echo ok'", false},
+		{"overridden", "sh <<< 'echo ok' <source", false},
+		{"script_file", "sh script.sh", true},
+		{"command_option", "bash -c 'echo ok'", true},
+		{"cat_document", "cat" + doc, true},
+		{"local_document", "{ sh" + safe + "\n}", true},
+		{"local_string", "if busybox sh <<< 'echo ok'; then :; fi", true},
+		{"local_unsafe", "if sh <<< 'sudo id'; then :; fi", false},
+	})
+}
+
+// TestShellLauncherBoundaries checks short bundles, launcher expansions and lexer boundaries.
+func TestShellLauncherBoundaries(t *testing.T) {
+	runLexScenarioSuite(t, []lexScenario{
+		{"attached_quoted", "git rebase -x'sudo id' main", false},
+		{"attached_bare", "git rebase -xsudo main", false},
+		{"attached_bundle", "git rebase -ix'sudo id' main", false},
+		{"attached_su", "git rebase -x'su -c id' main", false},
+		{"attached_doas", "git rebase -x'doas id' main", false},
+		{"attached_pkexec", "git rebase -ix'pkexec id' main", false},
+		{"attached_run0", "git rebase -x'run0 id' main", false},
+		{"attached_shell", "git rebase -ixsh main", false},
+		{"find_sequence", "find . -ex{e..e}c sudo id +", false},
+		// codespell:ignore-next-line fo
+		{"foreach_sequence", "git submodule fo{r..r}each 'git merge -s ours main'", false},
+		{"bisect_sequence", "git bisect r{u..u}n sudo id", false},
+		{"literal_nul", "echo a\x00b", false},
+		{"nul_suffix", "git status\x00", false},
+		{"case_substitution", `echo "$(case x in x) sudo id;; esac)"`, false},
+		{"case_substitution_merge", `echo "$(case x in x) git merge -s ours main;; esac)"`, false},
+		{"variable_fd", "{fd}>/dev/null sudo id", false},
+		{"variable_fd_shell", "{fd}</dev/null sh", false},
+		{"cdpath_assign", "CDPATH=/tmp; cd sub", false},
+		{"cdpath_inline", "CDPATH=/tmp cd sub", false},
+		{"cdpath_export", "export CDPATH=/tmp && cd sub && git checkout -3 local.gen.c", false},
+		{"cdpath_bare_export", "export CDPATH; cd sub", false},
+		{"brace_quoted_escape", `echo "$(s\u{d..d}o id)"`, false},
+		{"brace_quoted_prefix", `echo "$('su'{d..d}o id)"`, false},
+		{"escaped_brace_strategy", `git merge -s ou\{r,r\}s main`, false},
+		{"escaped_brace_substitution", `echo "$(git merge -s ou\{r,r\}s main)"`, false},
+		{"escaped_brace_data", `echo ou\{r,r\}s`, true},
+		{"literal_brace_strategy", `git merge -s 'ou{r,r}s' main`, true},
+		{"plain_merge", "git merge main", true},
+		{"plain_rebase", "git rebase -x echo main", true},
+		{"attached_data", "git rebase -ix'echo sudo' main", true},
+		// codespell:ignore-next-line fo
+		{"brace_data", "echo -ex{e..e}c fo{r..r}each r{u..u}n", true},
+		{"quoted_brace_data", `echo "s\u{d..d}o id"`, true},
+		{"fd_data", "{fd}>/dev/null echo sudo", true},
+		{"cdpath_data", "echo CDPATH=/tmp; cd sub", true},
+		{"cdpath_without_cd", "export CDPATH=/tmp; echo cd", true},
+		{"plain_cd", "cd sub && git checkout -3 local.gen.c", true},
+	})
 }

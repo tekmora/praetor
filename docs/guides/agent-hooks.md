@@ -901,17 +901,20 @@ assignments, `git rebase -x` / `--exec`, `git submodule foreach`,
 
 The guard checks each decoded `$'...'` ANSI-C segment up to its first NUL byte
 (`\0`, `\x00`, `\u0000`, `\U00000000`, `\c@`), so `-s $'ours\0ignored'` still
-selects the forbidden `ours` strategy. Literal here-documents (`<<`, `<<-`),
-here-strings (`<<<`) and plain static `echo` pipelines feeding `sh`, `bash`,
-`dash`, `ash`, `ksh`, `zsh` or `mksh` on standard input are re-lexed as scripts.
-The guard fails closed on arbitrary pipes, input file redirections and
-here-strings or other scripts expanded by the outer shell before the receiving
-shell reads them.
+selects the forbidden `ours` strategy. A literal NUL in the command is refused.
+
+When `sh`, `bash`, `dash`, `ash`, `ksh`, `zsh`, `mksh` or `busybox sh` reads a
+script from standard input, attach a literal here-document (`<<`, `<<-`) or
+here-string (`<<<`) directly to that command. The guard scans its text as a
+script. It refuses inherited input, pipelines (including `echo`), input files
+and scripts expanded by the outer shell. A redirect on an enclosing group,
+loop or function cannot supply the script for this check
+(`TestShellStdinOwnership`).
 
 The guard refuses the command if a parse error or an exhausted statement, word,
 word-part, option, nesting or worklist bound prevents a complete scan, including
 inside nested substitutions. It also refuses unquoted Bash brace expansions in
-command, wrapper or conflict-option positions, dynamic `-s` / `--strategy` /
+command, wrapper, launcher or conflict-option positions, dynamic `-s` / `--strategy` /
 `--stage` operands, and unescaped `$` expansions inside `env -S` /
 `--split-string` executable, option or Git tokens (`TestShellLexWordParity`,
 `TestRoundNineCodeRabbitScenarios`). Commands inside `$(...)` and backticks get
@@ -928,6 +931,8 @@ be followed by `git add`, `git status` or a per-hunk merge such as
 `git rebase --exec`, `git submodule foreach` or `git bisect run` cannot share
 the exemption (`TestConflictSideCommandList`).
 
+The guard refuses `cd` when the same command assigns or exports `CDPATH` because
+the shell may search a different directory (`TestShellLauncherBoundaries`).
 Each `git -C` must resolve even if a later `..` would cancel it. Within one
 `env` invocation only the final `-C` or `--chdir` takes effect, whether the
 directory is attached or separate (`TestConflictSidePhysicalChdirHops`,
@@ -935,11 +940,9 @@ directory is attached or separate (`TestConflictSidePhysicalChdirHops`,
 
 The residual risks include aliases and configuration defined elsewhere,
 runtime code built by `eval`, variable indirection, and commands supplied by
-remote shells or launcher shells. For each of these forms, the checks examine
-the merge result. The staged merge check proposed in
-PR #2182 would inspect the index before commit. At pre-push,
+remote shells or launcher shells. The merge check examines the result. At pre-push,
 [`praetorctl merge-check`](git-hooks.md#commit-checks-ci-re-runs) inspects merge
-commits for dropped work. Neither check prevents the original command from
+commits for dropped work. This check cannot prevent the original command from
 overwriting a working-tree file.
 
 The rules see only the commands that reach the pre-tool hook. A `core.hooksPath` set by any

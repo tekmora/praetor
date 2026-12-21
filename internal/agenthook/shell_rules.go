@@ -69,9 +69,11 @@ type shellWorkItem struct {
 }
 
 type shellWorklist struct {
-	mode    shellRuleMode
-	items   []shellWorkItem
-	matched string
+	mode       shellRuleMode
+	items      []shellWorkItem
+	matched    string
+	cdPath     bool
+	changesDir bool
 }
 
 // matchesConflictSide reports whether rawCommand invokes whole-side Git conflict resolution.
@@ -130,14 +132,16 @@ func mayMatchConflictSide(raw string) bool {
 	return matchesAnyView(flat, pathFlat, conflictWordPattern) || strings.Contains(flat, "alias.")
 }
 
-// mayMatchPrivilegeCommand applies a fast word-bounded prefilter for privilege escalators.
+// mayMatchPrivilegeCommand also admits rebase to the lexer. In -ixsudo
+// the exec operand has no leading word boundary after the short option.
 func mayMatchPrivilegeCommand(raw string) bool {
 	flat := quoteStripReplacer.Replace(raw)
 	pathFlat := quotePathReplacer.Replace(raw)
 	if hasShellNestTrigger(raw, flat, pathFlat) || matchesAnyView(flat, pathFlat, privWordPattern) {
 		return true
 	}
-	return matchesAnyView(flat, pathFlat, gitWordPattern) && strings.Contains(flat, "config") && strings.Contains(flat, "alias.")
+	return matchesAnyView(flat, pathFlat, gitWordPattern) &&
+		(strings.Contains(flat, "rebase") || (strings.Contains(flat, "config") && strings.Contains(flat, "alias.")))
 }
 
 // matchesAnyView reports whether re matches either the escape-collapsed or path-normalized text view.
@@ -147,6 +151,9 @@ func matchesAnyView(flat, pathFlat string, re *regexp.Regexp) bool {
 
 // hasShellNestTrigger reports whether raw or normalized text views may invoke nested command lexing.
 func hasShellNestTrigger(raw, flat, pathFlat string) bool {
+	if strings.IndexByte(raw, 0) >= 0 || strings.Contains(flat, "CDPATH") {
+		return true
+	}
 	if strings.Contains(raw, "$'") || mayExpandBraces(raw, flat) {
 		return true
 	}
@@ -222,6 +229,10 @@ func (w *shellWorklist) run() bool {
 		if w.inspectArgv(item.argv, item.meta, item.stdin, item.depth) {
 			return true
 		}
+	}
+	if w.cdPath && w.changesDir {
+		w.matched = "cdpath"
+		return true
 	}
 	if head < len(w.items) {
 		w.matched = "worklist-bound"
@@ -312,8 +323,10 @@ func (w *shellWorklist) inspectArgv(words []string, meta []uint8, in shellStdin,
 	prog := commandName(words[idx])
 	args := words[idx+1:]
 	argMeta := sliceMeta(meta, idx+1)
-	if slices.Contains(shellDeclBuiltins, prog) && w.inspectAssignmentTokens(args, argMeta, depth) {
-		return true
+	w.changesDir = w.changesDir || prog == "cd"
+	if slices.Contains(shellDeclBuiltins, prog) {
+		w.cdPath = w.cdPath || slices.Contains(args, "CDPATH")
+		return w.inspectAssignmentTokens(args, argMeta, depth)
 	}
 	if slices.Contains(directPrivilegePrograms, prog) && w.mode == rulePrivilege {
 		w.matched = prog
@@ -365,6 +378,7 @@ func (w *shellWorklist) inspectAssignmentTokens(tokens []string, meta []uint8, d
 		if !ok {
 			continue
 		}
+		w.cdPath = w.cdPath || name == "CDPATH"
 		_, val, _ := strings.Cut(tokens[i], "=")
 		dyn := wordMetaAt(meta, i)&wordMetaDynamic != 0 || strings.Contains(tokens[i], envSplitDollarMarker)
 		if w.inspectSingleGitConfigAssign(name, val, dyn, &sawCount, &sawKey, depth) {
@@ -490,11 +504,11 @@ func (w *shellWorklist) handlePosixShell(args []string, meta []uint8, in shellSt
 	if !readsStdin {
 		return false
 	}
-	if in.kind == stdinUnknown {
+	if in.kind != stdinScript {
 		w.matched = "shell-stdin-unknown"
 		return true
 	}
-	if in.kind == stdinScript && !w.enqueueRaw(in.script, depth+1) {
+	if !w.enqueueRaw(in.script, depth+1) {
 		w.matched = "worklist-bound"
 		return true
 	}
@@ -979,21 +993,31 @@ func beforeEquals(s string) string {
 // handleFind extracts -exec, -execdir, -ok and -okdir command spans up to ; or + for inspection.
 func (w *shellWorklist) handleFind(args []string, meta []uint8, depth int) bool {
 	for i := 0; i < len(args) && i < maxLexWords; i++ {
+		if wordMetaAt(meta, i)&wordMetaBrace != 0 && strings.IndexAny(args[i], "-{") == 0 {
+			w.matched = "find-brace-predicate"
+			return true
+		}
 		if !slices.Contains(findExecPredicates, args[i]) {
 			continue
 		}
 		start := i + 1
-		end := start
-		for end < len(args) && end < maxLexWords && args[end] != ";" && args[end] != "+" {
-			end++
-		}
-		if end > start && !w.enqueueStmtMeta(args[start:end], sliceMetaRange(meta, start, end), shellStdin{}, depth+1) {
+		end := findExecEnd(args, start)
+		if !w.enqueueStmtMeta(args[start:end], sliceMetaRange(meta, start, end), shellStdin{}, depth+1) {
 			w.matched = "worklist-bound"
 			return true
 		}
 		i = end
 	}
 	return false
+}
+
+// findExecEnd locates the terminator after a find command predicate.
+func findExecEnd(args []string, start int) int {
+	end := start
+	for end < len(args) && end < maxLexWords && args[end] != ";" && args[end] != "+" {
+		end++
+	}
+	return end
 }
 
 // handleBusybox unwraps busybox <applet> <args...> invocations.
@@ -1153,8 +1177,12 @@ func (w *shellWorklist) inspectGitShellSubcommand(sub string, args []string, met
 	case "rebase":
 		return w.enqueueRebaseExecCommands(args, depth)
 	case "submodule":
-		return w.enqueueSubmoduleForeach(args, depth)
+		return w.enqueueSubmoduleForeach(args, meta, depth)
 	case "bisect":
+		if wordMetaAt(meta, 0)&wordMetaBrace != 0 {
+			w.matched = "bisect-brace-command"
+			return true
+		}
 		if len(args) > 1 && args[0] == "run" && !w.enqueueStmtMeta(args[1:], sliceMeta(meta, 1), shellStdin{}, depth+1) {
 			w.matched = "worklist-bound"
 			return true
@@ -1245,8 +1273,12 @@ func (w *shellWorklist) enqueueAttachedOrNextRaw(args []string, idx *int, pos, d
 }
 
 // enqueueSubmoduleForeach extracts the shell command passed to git submodule foreach.
-func (w *shellWorklist) enqueueSubmoduleForeach(args []string, depth int) bool {
+func (w *shellWorklist) enqueueSubmoduleForeach(args []string, meta []uint8, depth int) bool {
 	idx := skipDashFlags(args, 0, false)
+	if hasBraceMeta(sliceMetaRange(meta, 0, idx+1)) {
+		w.matched = "submodule-brace-command"
+		return true
+	}
 	if idx >= len(args) || args[idx] != "foreach" {
 		return false
 	}

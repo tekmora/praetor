@@ -748,9 +748,8 @@ SHELL_PRELUDE_KEYWORDS = (
 )
 POSIX_SHELL_PROGRAMS = ("sh", "bash", "dash", "ash", "ksh", "zsh", "mksh")
 EXPLICIT_STDIN_PATHS = ("/dev/stdin", "/dev/fd/0", "/proc/self/fd/0")
-STDIN_NONE = 0
+STDIN_UNKNOWN = 0
 STDIN_SCRIPT = 1
-STDIN_UNKNOWN = 2
 META_BRACE = 1
 META_DYNAMIC = 2
 ENV_SPLIT_DOLLAR = "\x00$"
@@ -2313,7 +2312,10 @@ class PosixWordSplitter:
             return ("".join(buf) if has_tok else None), False, False, False
         tok = "".join(buf)
         adj = self.pos < self.length and self.text[self.pos] not in " \t\r"
-        return tok, False, (plain and tok.isdigit() and adj), True
+        is_fd = tok.isdigit() or (
+            tok.startswith("{") and tok.endswith("}") and is_shell_ident(tok[1:-1])
+        )
+        return tok, False, (plain and is_fd and adj), True
 
     def step_word_piece(self, ch, buf, skel, at_start):
         """Consume one plain, single-quoted, double-quoted or escaped piece."""
@@ -2331,7 +2333,7 @@ class PosixWordSplitter:
             if piece:
                 buf.append(piece)
                 skel.append("q")
-            return ok, emitted, emitted, False
+            return ok, emitted, emitted, piece == "{"
         hit = self.plain_re.match(self.text, self.pos)
         seg = hit[0] if hit is not None else ch
         self.pos = hit.end() if hit is not None else self.pos + 1
@@ -2383,25 +2385,21 @@ class PosixWordSplitter:
 class ShellStatementBuilder:
     """Convert POSIX word and operator tokens into simple-command statements with stdin."""
 
-    def __init__(self, cleaned, hdocs=()):
+    def __init__(self, cleaned, hdocs=(), *, nested=False):
         """Initialize token stream state, statement accumulator and stdin tracking."""
         self.cleaned = cleaned
+        self.nested = nested
         self.hdocs = hdocs
         self.stmts = []
         self.current = []
         self.cur_meta = []
-        self.cur_stdin = (STDIN_NONE, "")
-        self.pipe_stdin = (STDIN_NONE, "")
-        self.cur_out_redir = False
-        self.stage_simple = True
-        self.stage_cmds = 0
+        self.cur_stdin = (STDIN_UNKNOWN, "")
         self.prev_fd = False
         self.skip_redir = False
         self.redir_op = ""
         self.redir_fd0 = False
         self.after_lparen = False
-        self.group_stack = []
-        self.last_group = None
+        self.group_depth = 0
         self.complete = True
 
     def build(self):
@@ -2438,9 +2436,8 @@ class ShellStatementBuilder:
             self.consume_redir_target(tok, bool(wmeta & META_DYNAMIC))
             return
         if not self.current and tok in ("{", "}"):
-            self.handle_brace_group(tok)
+            self.group_boundary(tok == "{")
             return
-        self.last_group = None
         if len(self.current) < SHELL_WORD_LIMIT:
             self.current.append(tok)
             self.cur_meta.append(wmeta)
@@ -2448,34 +2445,19 @@ class ShellStatementBuilder:
             self.complete = False
         self.prev_fd = is_fd
 
-    def handle_brace_group(self, tok):
-        """Track { ... } compound groups so trailing stdin redirections attach inside."""
-        self.stage_simple = False
-        if tok == "{":
-            if len(self.group_stack) < SHELL_WORD_LIMIT:
-                self.group_stack.append((len(self.stmts), self.inherited_stdin()))
-            else:
-                self.complete = False
-            return
+    def group_boundary(self, opening):
+        """End the local statement without inheriting input across a group."""
         self.flush()
-        if self.group_stack:
-            g_start, _ = self.group_stack.pop()
-            self.last_group = (g_start, len(self.stmts))
+        self.group_depth = max(0, self.group_depth + (1 if opening else -1))
+        if self.group_depth > SHELL_WORD_LIMIT:
+            self.complete = False
 
     def consume_redir_target(self, tok, is_dyn):
-        """Attach an fd-0 redirection target to the active statement or closed group."""
+        """Only an fd-0 redirect on this simple command can supply a script."""
         self.skip_redir = False
         self.prev_fd = False
-        if not self.redir_fd0:
-            return
-        new_stdin = self.resolve_redir_stdin(tok, is_dyn)
-        if not self.current and self.last_group is not None:
-            g_start, g_end = self.last_group
-            for idx in range(g_start, g_end):
-                if self.stmts[idx][1][0] == STDIN_NONE:
-                    self.stmts[idx][1] = new_stdin
-        else:
-            self.cur_stdin = new_stdin
+        if self.redir_fd0:
+            self.cur_stdin = self.resolve_redir_stdin(tok, is_dyn)
 
     def resolve_redir_stdin(self, tok, is_dyn):
         """Classify a <<, <<< or < target token into literal script or unknown stdin."""
@@ -2499,7 +2481,10 @@ class ShellStatementBuilder:
             self.after_lparen = False
             return
         self.after_lparen = False
-        self.handle_control_operator(op)
+        if op in ("(", ")"):
+            self.group_boundary(op == "(")
+        else:
+            self.flush()
 
     def begin_redirection(self, op):
         """Record pending redirection state and pop any adjacent descriptor token."""
@@ -2509,56 +2494,10 @@ class ShellStatementBuilder:
             self.cur_meta.pop()
         is_in = op in STDIN_REDIR_OPERATORS
         self.redir_fd0 = is_in and (fd_tok in ("", "0"))
-        if not self.redir_fd0:
-            self.cur_out_redir = True
         self.prev_fd = False
         self.skip_redir = True
         self.redir_op = op
         self.after_lparen = False
-
-    def handle_control_operator(self, op):
-        """Split statements on pipes, subshell parens or list separators."""
-        if op == "(":
-            self.flush()
-            self.stage_simple = False
-            if len(self.group_stack) < SHELL_WORD_LIMIT:
-                self.group_stack.append((len(self.stmts), self.inherited_stdin()))
-            else:
-                self.complete = False
-            return
-        if op == ")":
-            self.flush()
-            self.stage_simple = False
-            if self.group_stack:
-                g_start, _ = self.group_stack.pop()
-                self.last_group = (g_start, len(self.stmts))
-            return
-        if op in ("|", "|&"):
-            next_pipe = self.classify_pipe_stage()
-            self.flush()
-            self.pipe_stdin = next_pipe
-            self.stage_simple, self.stage_cmds, self.last_group = True, 0, None
-            return
-        self.flush()
-        self.pipe_stdin = (STDIN_NONE, "")
-        self.stage_simple, self.stage_cmds, self.last_group = True, 0, None
-
-    def classify_pipe_stage(self):
-        """Extract literal script text from a simple echo pipe stage or STDIN_UNKNOWN."""
-        if not self.stage_simple or self.stage_cmds > 0 or self.cur_out_redir:
-            return (STDIN_UNKNOWN, "")
-        if not self.current or self.current[0] != "echo" or any(self.cur_meta):
-            return (STDIN_UNKNOWN, "")
-        args = self.current[1:]
-        if (args and args[0].startswith("-")) or any("\\" in arg for arg in args):
-            return (STDIN_UNKNOWN, "")
-        return (STDIN_SCRIPT, " ".join(args))
-
-    def inherited_stdin(self):
-        """Return active stdin from the innermost open group or current pipeline."""
-        if self.group_stack:
-            return self.group_stack[-1][1]
-        return self.pipe_stdin
 
     def is_func_header(self):
         """Report whether current holds a POSIX function declaration header before '('."""
@@ -2570,20 +2509,17 @@ class ShellStatementBuilder:
         """Normalize and append any pending simple command with its resolved stdin."""
         self.prev_fd = False
         self.skip_redir = False
+        eff_stdin = self.cur_stdin
+        self.cur_stdin = (STDIN_UNKNOWN, "")
         if not self.current:
-            self.cur_stdin = (STDIN_NONE, "")
-            self.cur_out_redir = False
             return
         words, metas = self.current, self.cur_meta
-        eff_stdin = (
-            self.cur_stdin
-            if self.cur_stdin[0] != STDIN_NONE
-            else self.inherited_stdin()
-        )
         self.current, self.cur_meta = [], []
-        self.cur_stdin = (STDIN_NONE, "")
-        self.cur_out_redir = False
-        self.stage_cmds += 1
+        # A pattern's ')' may have ended the substitution before its case body.
+        if self.nested and "case" in words:
+            idx = skip_shell_prelude(words)
+            if idx < len(words) and words[idx] == "case":
+                self.complete = False
         norm, nmeta = normalize_stmt_with_meta(words, metas)
         if not norm:
             return
@@ -2602,6 +2538,8 @@ def is_shell_ident(word):
 
 def lex_shell_statements(command):
     """Lex command and nested substitutions into [argv, stdin_info] pairs and completeness."""
+    if "\x00" in command:
+        return [], False
     queue = [command]
     stmts = []
     complete = True
@@ -2611,7 +2549,8 @@ def lex_shell_statements(command):
             break
         scanner = ShellPreScanner(queue[idx])
         cleaned, substs, pre_ok = scanner.run()
-        built, lex_ok = ShellStatementBuilder(cleaned, scanner.hdocs).build()
+        builder = ShellStatementBuilder(cleaned, scanner.hdocs, nested=idx > 0)
+        built, lex_ok = builder.build()
         complete = complete and pre_ok and lex_ok
         for entry in built:
             if len(stmts) < SHELL_LEX_LIMIT:
@@ -2798,6 +2737,8 @@ def has_unquoted_brace_candidate(raw):
 
 def has_shell_nest_trigger(raw, flat, path_flat):
     """Report whether raw or normalized text views can invoke nested command lexing."""
+    if "\x00" in raw or "CDPATH" in flat:
+        return True
     if "$'" in raw or may_expand_braces(raw, flat):
         return True
     if matches_any_view(flat, path_flat, NEST_WORD_RE):
@@ -2818,16 +2759,14 @@ def may_match_conflict_side(raw):
 
 
 def may_match_privilege_command(raw):
-    """Fast O(N) word-bounded prefilter before lexing for privilege escalators."""
+    """Lex rebase even when an attached exec operand lacks a word boundary."""
     flat, path_flat = strip_quotes_views(raw)
     if has_shell_nest_trigger(raw, flat, path_flat) or matches_any_view(
         flat, path_flat, PRIV_WORD_RE
     ):
         return True
-    return (
-        matches_any_view(flat, path_flat, GIT_WORD_RE)
-        and "config" in flat
-        and "alias." in flat
+    return matches_any_view(flat, path_flat, GIT_WORD_RE) and (
+        "rebase" in flat or ("config" in flat and "alias." in flat)
     )
 
 
@@ -3004,10 +2943,12 @@ class ShellWorklist:
         """Initialize worklist for 'conflict' or 'privilege' evaluation."""
         self.mode = mode
         self.items = []
+        self.cd_path = False
+        self.changes_dir = False
 
     def enqueue_argv(self, argv, depth):
         """Append a non-empty argv item without stdin metadata or return False on overflow."""
-        return self.enqueue_stmt(argv, (STDIN_NONE, ""), depth)
+        return self.enqueue_stmt(argv, (STDIN_UNKNOWN, ""), depth)
 
     def enqueue_stmt(self, argv, stdin_info, depth, metas=()):
         """Append a non-empty argv item with stdin and word metadata within bounds."""
@@ -3022,7 +2963,7 @@ class ShellWorklist:
         """Append a nested raw command string at depth or return False on overflow."""
         if len(self.items) >= SHELL_WORK_LIMIT:
             return False
-        self.items.append(([], [], raw, (STDIN_NONE, ""), depth, True))
+        self.items.append(([], [], raw, (STDIN_UNKNOWN, ""), depth, True))
         return True
 
     def run(self):
@@ -3039,7 +2980,7 @@ class ShellWorklist:
                 continue
             if self.inspect_argv(argv, metas, stdin_info, depth):
                 return True
-        return head < len(self.items)
+        return head < len(self.items) or (self.cd_path and self.changes_dir)
 
     def expand_raw_item(self, raw, depth):
         """Lex raw into statements with metadata and enqueue them within bounds."""
@@ -3062,10 +3003,10 @@ class ShellWorklist:
         prog = command_base_name(words[idx])
         nxt = idx + 1
         args, ameta = words[nxt:], metas[nxt:]
-        if prog in SHELL_DECL_BUILTINS and self.inspect_assign_tokens(
-            args, ameta, depth
-        ):
-            return True
+        self.changes_dir |= prog == "cd"
+        if prog in SHELL_DECL_BUILTINS:
+            self.cd_path |= "CDPATH" in args
+            return self.inspect_assign_tokens(args, ameta, depth)
         if prog in DIRECT_PRIVILEGE_PROGRAMS and self.mode == "privilege":
             return True
         return self.dispatch_program(
@@ -3079,6 +3020,7 @@ class ShellWorklist:
             name = shell_assignment_name(tok)
             if not name:
                 continue
+            self.cd_path |= name == "CDPATH"
             val = tok.partition("=")[2]
             dyn = bool(word_meta_at(metas, idx) & META_DYNAMIC) or (
                 ENV_SPLIT_DOLLAR in tok
@@ -3155,11 +3097,9 @@ class ShellWorklist:
             return not self.enqueue_raw(cmd_str, depth + 1)
         if not reads_in:
             return False
-        if stdin_info[0] == STDIN_UNKNOWN:
+        if stdin_info[0] != STDIN_SCRIPT:
             return True
-        return stdin_info[0] == STDIN_SCRIPT and not self.enqueue_raw(
-            stdin_info[1], depth + 1
-        )
+        return not self.enqueue_raw(stdin_info[1], depth + 1)
 
     def handle_su(self, args, metas, depth):
         """Refuse su -c/--command under privilege mode and re-lex command otherwise."""
@@ -3320,7 +3260,10 @@ class ShellWorklist:
         """Extract -exec, -execdir, -ok and -okdir argv spans up to ; or +."""
         idx = 0
         while idx < len(args) and idx < SHELL_WORD_LIMIT:
-            if args[idx] not in FIND_EXEC_PREDICATES:
+            tok = args[idx]
+            if word_meta_at(metas, idx) & META_BRACE and tok.startswith(("-", "{")):
+                return True
+            if tok not in FIND_EXEC_PREDICATES:
                 idx += 1
                 continue
             start = idx + 1
@@ -3332,7 +3275,7 @@ class ShellWorklist:
             ):
                 end += 1
             if end > start and not self.enqueue_stmt(
-                args[start:end], (STDIN_NONE, ""), depth + 1, metas[start:end]
+                args[start:end], (STDIN_UNKNOWN, ""), depth + 1, metas[start:end]
             ):
                 return True
             idx = end + 1
@@ -3501,10 +3444,12 @@ class ShellWorklist:
         if sub == "rebase":
             return self.enqueue_rebase_exec(args, depth)
         if sub == "submodule":
-            return self.enqueue_submodule_foreach(args, depth)
+            return self.enqueue_submodule_foreach(args, metas, depth)
+        if sub == "bisect" and word_meta_at(metas, 0) & META_BRACE:
+            return True
         if sub == "bisect" and len(args) > 1 and args[0] == "run":
             return not self.enqueue_stmt(
-                args[1:], (STDIN_NONE, ""), depth + 1, metas[1:]
+                args[1:], (STDIN_UNKNOWN, ""), depth + 1, metas[1:]
             )
         return False
 
@@ -3556,11 +3501,14 @@ class ShellWorklist:
                 return False, idx + (2 if pos + 1 == len(tok) else 1)
         return False, idx + 1
 
-    def enqueue_submodule_foreach(self, args, depth):
+    def enqueue_submodule_foreach(self, args, metas, depth):
         """Extract the shell command passed to git submodule foreach."""
         idx = 0
         while idx < len(args) and idx < CONFLICT_LIMIT and args[idx].startswith("-"):
             idx += 1
+        end = idx + 1
+        if has_brace_meta(metas[:end]):
+            return True
         if idx >= len(args) or args[idx] != "foreach":
             return False
         idx += 1

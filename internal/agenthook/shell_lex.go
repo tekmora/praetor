@@ -33,9 +33,8 @@ const (
 type stdinKind uint8
 
 const (
-	stdinNone stdinKind = iota
+	stdinUnknown stdinKind = iota
 	stdinScript
-	stdinUnknown
 )
 
 type shellStdin struct {
@@ -52,7 +51,6 @@ type lexedShellStmt struct {
 type lexStmtItem struct {
 	stmt   *syntax.Stmt
 	prefix []string
-	stdin  shellStdin
 }
 
 type lexWordPart struct {
@@ -87,6 +85,9 @@ func LexShellCommands(command string) ([][]string, bool) {
 
 // lexShellStatements extracts simple commands together with stdin script metadata and completeness.
 func lexShellStatements(command string) ([]lexedShellStmt, bool) {
+	if strings.IndexByte(command, 0) >= 0 {
+		return nil, false
+	}
 	parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
 	file, err := parser.Parse(strings.NewReader(command), "")
 	if err != nil {
@@ -95,8 +96,8 @@ func lexShellStatements(command string) ([]lexedShellStmt, bool) {
 	if file == nil {
 		return nil, false
 	}
-	ex := shellExtractor{src: command}
-	ex.pushStmts(file.Stmts, shellStdin{})
+	ex := shellExtractor{src: command, incomplete: err != nil}
+	ex.pushStmts(file.Stmts)
 	for steps := 0; steps < maxLexStmts && !ex.partOverflow; steps++ {
 		if len(ex.stack) == 0 {
 			if len(ex.substQueue) == 0 {
@@ -104,7 +105,7 @@ func lexShellStatements(command string) ([]lexedShellStmt, bool) {
 			}
 			next := ex.substQueue[0]
 			ex.substQueue = ex.substQueue[1:]
-			ex.pushStmts(next, shellStdin{})
+			ex.pushStmts(next)
 			continue
 		}
 		item := ex.stack[len(ex.stack)-1]
@@ -114,7 +115,7 @@ func lexShellStatements(command string) ([]lexedShellStmt, bool) {
 	if len(ex.stack) > 0 || len(ex.substQueue) > 0 {
 		ex.incomplete = true
 	}
-	return ex.stmts, err == nil && !ex.incomplete
+	return ex.stmts, !ex.incomplete
 }
 
 // recoverPrefixAST re-parses the clean prefix preceding a syntax error (e.g. unclosed trailing quote).
@@ -150,10 +151,10 @@ func (e *shellExtractor) pushStmtItem(item lexStmtItem) {
 }
 
 // pushStmts pushes statements in reverse order so LIFO pop visits them in source order.
-func (e *shellExtractor) pushStmts(stmts []*syntax.Stmt, in shellStdin) {
+func (e *shellExtractor) pushStmts(stmts []*syntax.Stmt) {
 	for i := len(stmts) - 1; i >= 0; i-- {
 		if stmts[i] != nil {
-			e.pushStmtItem(lexStmtItem{stmt: stmts[i], stdin: in})
+			e.pushStmtItem(lexStmtItem{stmt: stmts[i]})
 		}
 	}
 }
@@ -187,7 +188,7 @@ func (e *shellExtractor) visitStmt(item lexStmtItem) {
 	if item.stmt == nil {
 		return
 	}
-	in := e.scanRedirsAndResolveStdin(item.stmt.Redirs, item.stdin)
+	in := e.scanRedirsAndResolveStdin(item.stmt.Redirs)
 	if item.stmt.Cmd != nil {
 		e.visitCommand(item.stmt.Cmd, item.prefix, in)
 	} else if len(item.prefix) > 0 {
@@ -196,7 +197,8 @@ func (e *shellExtractor) visitStmt(item lexStmtItem) {
 }
 
 // scanRedirsAndResolveStdin extracts substitutions in redirections and tracks fd-0 stdin content.
-func (e *shellExtractor) scanRedirsAndResolveStdin(redirs []*syntax.Redirect, in shellStdin) shellStdin {
+func (e *shellExtractor) scanRedirsAndResolveStdin(redirs []*syntax.Redirect) shellStdin {
+	var in shellStdin
 	if len(redirs) > maxLexWords {
 		e.incomplete = true
 	}
@@ -284,7 +286,8 @@ func stripLeadingTabsPerLine(body string) string {
 	return strings.Join(lines, "\n")
 }
 
-// visitCommand dispatches simple and compound AST commands onto the iterative stack.
+// visitCommand keeps literal stdin local to a simple command. A compound
+// redirect or pipeline cannot establish what a child interpreter will read.
 func (e *shellExtractor) visitCommand(cmd syntax.Command, prefix []string, in shellStdin) {
 	switch node := cmd.(type) {
 	case *syntax.CallExpr:
@@ -292,63 +295,13 @@ func (e *shellExtractor) visitCommand(cmd syntax.Command, prefix []string, in sh
 	case *syntax.DeclClause:
 		e.emitDeclClause(node, prefix, in)
 	case *syntax.TimeClause:
-		e.visitTimeClause(node, prefix, in)
+		e.visitTimeClause(node, prefix)
 	case *syntax.BinaryCmd:
-		e.visitBinaryCmd(node, prefix, in)
+		e.pushStmtItem(lexStmtItem{stmt: node.Y})
+		e.pushStmtItem(lexStmtItem{stmt: node.X, prefix: prefix})
 	default:
-		e.visitCompoundCommand(cmd, in)
+		e.visitCompoundCommand(cmd)
 	}
-}
-
-// visitBinaryCmd pushes binary command branches, propagating pipe producer stdin across | and |&.
-func (e *shellExtractor) visitBinaryCmd(node *syntax.BinaryCmd, prefix []string, in shellStdin) {
-	rhsIn := in
-	if node.Op == syntax.Pipe || node.Op == syntax.PipeAll {
-		rhsIn = e.classifyPipeProducer(node.X)
-	}
-	e.pushStmtItem(lexStmtItem{stmt: node.Y, stdin: rhsIn})
-	e.pushStmtItem(lexStmtItem{stmt: node.X, prefix: prefix, stdin: in})
-}
-
-// classifyPipeProducer extracts literal script text from a simple echo pipe stage or returns stdinUnknown.
-func (e *shellExtractor) classifyPipeProducer(stmt *syntax.Stmt) shellStdin {
-	call, ok := plainEchoPipeCall(stmt)
-	if !ok || !wordIsStaticLiteral(call.Args[0]) || e.renderWord(call.Args[0]) != "echo" {
-		return shellStdin{kind: stdinUnknown}
-	}
-	rendered, ok := e.collectLiteralEchoArgs(call.Args[1:])
-	if !ok {
-		return shellStdin{kind: stdinUnknown}
-	}
-	return shellStdin{kind: stdinScript, script: strings.Join(rendered, " ")}
-}
-
-// plainEchoPipeCall unwraps stmt into a simple unmodified CallExpr eligible for literal pipe analysis.
-func plainEchoPipeCall(stmt *syntax.Stmt) (*syntax.CallExpr, bool) {
-	if stmt == nil || stmt.Negated || stmt.Background || len(stmt.Redirs) > 0 {
-		return nil, false
-	}
-	call, ok := stmt.Cmd.(*syntax.CallExpr)
-	if !ok || len(call.Assigns) > 0 || len(call.Args) == 0 || len(call.Args) > maxLexWords {
-		return nil, false
-	}
-	return call, true
-}
-
-// collectLiteralEchoArgs renders static backslash-free echo operands without leading option flags.
-func (e *shellExtractor) collectLiteralEchoArgs(args []*syntax.Word) ([]string, bool) {
-	rendered := make([]string, 0, len(args))
-	for i := 0; i < len(args); i++ {
-		if !wordIsStaticLiteral(args[i]) {
-			return nil, false
-		}
-		val := e.renderWord(args[i])
-		if strings.Contains(val, "\\") || (i == 0 && strings.HasPrefix(val, "-")) {
-			return nil, false
-		}
-		rendered = append(rendered, val)
-	}
-	return rendered, true
 }
 
 // wordIsStaticLiteral reports whether w consists exclusively of quote/literal text without expansions.
@@ -390,21 +343,21 @@ func partIsStaticLiteral(part syntax.WordPart, atWordStart bool) bool {
 }
 
 // visitCompoundCommand pushes child statements or expression trees of compound shell clauses.
-func (e *shellExtractor) visitCompoundCommand(cmd syntax.Command, in shellStdin) {
+func (e *shellExtractor) visitCompoundCommand(cmd syntax.Command) {
 	switch node := cmd.(type) {
 	case *syntax.Subshell:
-		e.pushStmts(node.Stmts, in)
+		e.pushStmts(node.Stmts)
 	case *syntax.Block:
-		e.pushStmts(node.Stmts, in)
+		e.pushStmts(node.Stmts)
 	case *syntax.IfClause:
-		e.visitIfClause(node, in)
+		e.visitIfClause(node)
 	case *syntax.WhileClause:
-		e.pushStmts(node.Do, in)
-		e.pushStmts(node.Cond, shellStdin{})
+		e.pushStmts(node.Do)
+		e.pushStmts(node.Cond)
 	case *syntax.ForClause:
-		e.visitForClause(node, in)
+		e.visitForClause(node)
 	case *syntax.CaseClause:
-		e.visitCaseClause(node, in)
+		e.visitCaseClause(node)
 	default:
 		e.visitAuxCompoundCommand(cmd)
 	}
@@ -415,12 +368,12 @@ func (e *shellExtractor) visitAuxCompoundCommand(cmd syntax.Command) {
 	switch node := cmd.(type) {
 	case *syntax.FuncDecl:
 		if node.Body != nil {
-			e.pushStmts([]*syntax.Stmt{node.Body}, shellStdin{})
+			e.pushStmts([]*syntax.Stmt{node.Body})
 		}
 	case *syntax.CoprocClause:
 		e.scanWordSubstitutions(node.Name)
 		if node.Stmt != nil {
-			e.pushStmts([]*syntax.Stmt{node.Stmt}, shellStdin{})
+			e.pushStmts([]*syntax.Stmt{node.Stmt})
 		}
 	case *syntax.TestClause:
 		e.scanExprSubstitutions(node.X)
@@ -437,7 +390,7 @@ func (e *shellExtractor) visitAuxCompoundCommand(cmd syntax.Command) {
 }
 
 // visitIfClause pushes if/elif/else branches iteratively without recursion.
-func (e *shellExtractor) visitIfClause(root *syntax.IfClause, in shellStdin) {
+func (e *shellExtractor) visitIfClause(root *syntax.IfClause) {
 	var chain []*syntax.IfClause
 	for cur := root; cur != nil; cur = cur.Else {
 		if len(chain) >= maxLexStmts {
@@ -447,13 +400,13 @@ func (e *shellExtractor) visitIfClause(root *syntax.IfClause, in shellStdin) {
 		chain = append(chain, cur)
 	}
 	for i := len(chain) - 1; i >= 0; i-- {
-		e.pushStmts(chain[i].Then, in)
-		e.pushStmts(chain[i].Cond, shellStdin{})
+		e.pushStmts(chain[i].Then)
+		e.pushStmts(chain[i].Cond)
 	}
 }
 
 // visitForClause extracts substitutions in word or C-style loop headers and pushes loop body statements.
-func (e *shellExtractor) visitForClause(node *syntax.ForClause, in shellStdin) {
+func (e *shellExtractor) visitForClause(node *syntax.ForClause) {
 	switch loop := node.Loop.(type) {
 	case *syntax.WordIter:
 		if len(loop.Items) > maxLexWords {
@@ -467,18 +420,18 @@ func (e *shellExtractor) visitForClause(node *syntax.ForClause, in shellStdin) {
 		e.scanExprSubstitutions(loop.Cond)
 		e.scanExprSubstitutions(loop.Post)
 	}
-	e.pushStmts(node.Do, in)
+	e.pushStmts(node.Do)
 }
 
 // visitCaseClause extracts substitutions in case patterns and pushes item bodies.
-func (e *shellExtractor) visitCaseClause(node *syntax.CaseClause, in shellStdin) {
+func (e *shellExtractor) visitCaseClause(node *syntax.CaseClause) {
 	e.scanWordSubstitutions(node.Word)
 	if len(node.Items) > maxLexStmts {
 		e.incomplete = true
 	}
 	limit := min(len(node.Items), maxLexStmts)
 	for i := limit - 1; i >= 0; i-- {
-		e.pushStmts(node.Items[i].Stmts, in)
+		e.pushStmts(node.Items[i].Stmts)
 	}
 	for i := 0; i < limit; i++ {
 		if len(node.Items[i].Patterns) > maxLexWords {
@@ -492,16 +445,16 @@ func (e *shellExtractor) visitCaseClause(node *syntax.CaseClause, in shellStdin)
 }
 
 // visitTimeClause prepends "time" (and "-p" for POSIX format) onto the timed statement.
-func (e *shellExtractor) visitTimeClause(node *syntax.TimeClause, prefix []string, in shellStdin) {
+func (e *shellExtractor) visitTimeClause(node *syntax.TimeClause, prefix []string) {
 	nextPrefix := append(append([]string(nil), prefix...), "time")
 	if node.PosixFormat {
 		nextPrefix = append(nextPrefix, "-p")
 	}
 	if node.Stmt == nil {
-		e.appendStmt(nextPrefix, make([]uint8, len(nextPrefix)), in)
+		e.appendStmt(nextPrefix, make([]uint8, len(nextPrefix)), shellStdin{})
 		return
 	}
-	e.pushStmtItem(lexStmtItem{stmt: node.Stmt, prefix: nextPrefix, stdin: in})
+	e.pushStmtItem(lexStmtItem{stmt: node.Stmt, prefix: nextPrefix})
 }
 
 // emitCallExpr renders prefix assignments and arguments of a simple command, recording word truncation.
