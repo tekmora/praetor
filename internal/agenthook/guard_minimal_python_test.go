@@ -207,7 +207,8 @@ func collectAllGuardSuitePayloads(t *testing.T, root string) ([]string, [][]byte
 		names = append(names, "corpus/"+fc.Name)
 		payloads = append(payloads, fc.Payload)
 	}
-	for _, sc := range append(roundFiveInputScenarios(), lexArgvBoundaryScenarios()...) {
+	allLex := append(append([]lexScenario(nil), roundFiveInputScenarios()...), lexArgvBoundaryScenarios()...)
+	for _, sc := range append(allLex, roundNineCodeRabbitScenarios()...) {
 		names = append(names, "lex/"+sc.name)
 		payloads = append(payloads, commandPayload(t, map[string]any{
 			"cwd": root, "tool_input": map[string]string{"command": sc.command},

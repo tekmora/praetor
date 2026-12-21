@@ -45,6 +45,12 @@ func conflictSideFixture(t *testing.T) string {
 	if err := os.WriteFile(filepath.Join(root, "sub", ".gitattributes"), []byte("local.gen.c linguist-generated=true\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	stageConflictFixtureFiles(
+		t, root,
+		"gen.pb.go", "a.pb.go", "api_gen.go", "not_gen.go", "unset_gen.go",
+		"README.md", "src/a.c", "src/model.pb.go", "src/service.pb.go",
+		"sub/local.gen.c", "sub/x", "x", "f", "gendir/gen.pb.go",
+	)
 	return root
 }
 
@@ -393,7 +399,12 @@ func TestConflictSideLimits(t *testing.T) {
 // TestConflictSideAttrOutput constructs 256 NUL-delimited records totaling exactly 64 KiB, plus or minus one byte.
 func TestConflictSideAttrOutput(t *testing.T) {
 	root := conflictSideFixture(t)
+	blob := strings.TrimSpace(testsupport.RunFixtureGit(t, root, []string{"rev-parse", ":gen.pb.go"}))
 	const padding = 256 - len(".pb.go\x00linguist-generated\x00set\x00")
+	for _, delta := range []int{-1, 0, 1} {
+		longName := strings.Repeat("a", padding+delta) + ".pb.go"
+		testsupport.RunFixtureGit(t, root, []string{"update-index", "--add", "--cacheinfo", "100644," + blob + "," + longName})
+	}
 	for _, delta := range []int{-1, 0, 1} {
 		t.Run(strconv.Itoa(maxConflictAttrBytes+delta), func(t *testing.T) {
 			ops := slices.Repeat([]string{strings.Repeat("a", padding) + ".pb.go"}, 256)
@@ -464,5 +475,120 @@ func TestConflictSidePatternBinding(t *testing.T) {
 	result := runGuardScript(t, testsupport.PythonInterpreter(t), script, nil, nil, conflictGuardEnv())
 	if result.exit == 0 || !bytes.Contains(result.stderr, []byte("missing conflict-side rule")) {
 		t.Fatalf("missing conflict-side binding: exit %d, stderr %s", result.exit, result.stderr)
+	}
+}
+
+// assertAllThreeConflictGuards verifies Go, engine Python and emitted Python agree on command in cwd.
+func assertAllThreeConflictGuards(
+	t *testing.T, interpreter, engineAbs, emittedAbs, cwd, command string, wantAllow bool,
+) {
+	t.Helper()
+	assertConflictParity(t, interpreter, engineAbs, cwd, cwd, command, wantAllow)
+	raw := commandPayload(t, map[string]any{"cwd": cwd, "tool_input": map[string]string{"command": command}})
+	emitted := runConflictGuardInDir(t, interpreter, emittedAbs, cwd, raw, conflictGuardEnv())
+	if (emitted.exit == 0) != wantAllow {
+		t.Errorf("emitted %q (cwd=%q): exit=%d wantAllow=%v stderr=%q",
+			command, cwd, emitted.exit, wantAllow, emitted.stderr)
+	}
+}
+
+// stageConflictFixtureFiles writes and stages each relative file path in repo.
+func stageConflictFixtureFiles(t *testing.T, repo string, relPaths ...string) {
+	t.Helper()
+	for _, rel := range relPaths {
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- fixture directory traversal requires owner execute bit
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("fixture\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	testsupport.RunFixtureGit(t, repo, append([]string{"add", "--"}, relPaths...))
+}
+
+// TestConflictSidePhysicalChdirHops verifies physical symlink resolution and fail-closed unresolvable hops on git -C and env -C.
+func TestConflictSidePhysicalChdirHops(t *testing.T) {
+	outer := repository(t, true)
+	sibling := repository(t, true)
+	if err := os.WriteFile(filepath.Join(outer, ".gitattributes"), []byte("f linguist-generated=true\n*.pb.go linguist-generated\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sibling, ".gitattributes"), []byte("*.pb.go linguist-generated\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stageConflictFixtureFiles(t, outer, "f", "gen.pb.go")
+	stageConflictFixtureFiles(t, sibling, "f", "gen.pb.go", "sub/keep.txt")
+	interpreter := testsupport.PythonInterpreter(t)
+	engineAbs, err := filepath.Abs(pythonGuard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emittedAbs, err := filepath.Abs(emittedPythonGuard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range []string{
+		"git -C missing_hop -C .. checkout --theirs gen.pb.go",
+		"env -C missing_hop -C .. git checkout --theirs gen.pb.go",
+	} {
+		assertAllThreeConflictGuards(t, interpreter, engineAbs, emittedAbs, outer, cmd, false)
+	}
+	if err := os.Symlink(filepath.Join(sibling, "sub"), filepath.Join(outer, "link")); err != nil {
+		t.Skipf("symlink creation unavailable on current platform (%v) (HISS-21)", err)
+	}
+	for _, tc := range []struct {
+		name, command string
+		wantAllow     bool
+	}{
+		{"git_C_two_hops_plain_refused", "git -C link -C .. checkout --theirs f", false},
+		{"git_C_joined_hop_plain_refused", "git -C link/.. checkout --theirs f", false},
+		{"env_C_two_hops_plain_refused", "env -C link -C .. git checkout --theirs f", false},
+		{"env_chdir_eq_hops_plain_refused", "env --chdir=link --chdir=.. git checkout --theirs f", false},
+		{"twin_git_C_two_hops_generated_allow", "git -C link -C .. checkout --theirs gen.pb.go", true},
+		{"twin_env_C_two_hops_generated_allow", "env -C link -C .. git checkout --theirs gen.pb.go", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertAllThreeConflictGuards(t, interpreter, engineAbs, emittedAbs, outer, tc.command, tc.wantAllow)
+		})
+	}
+}
+
+// TestConflictSideAbsentDirectoryAndIndexOperands verifies absent worktree directory operands fail closed while missing generated index files pass.
+func TestConflictSideAbsentDirectoryAndIndexOperands(t *testing.T) {
+	root := conflictSideFixture(t)
+	stageConflictFixtureFiles(t, root, "gendir/plain.c", "missing_gen.pb.go", "gen.pb.go")
+	if err := os.RemoveAll(filepath.Join(root, "gendir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(root, "missing_gen.pb.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "untracked.pb.go"), []byte("untracked\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	interpreter := testsupport.PythonInterpreter(t)
+	engineAbs, err := filepath.Abs(pythonGuard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emittedAbs, err := filepath.Abs(emittedPythonGuard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, command string
+		wantAllow     bool
+	}{
+		{"absent_worktree_gendir_checkout_refused", "git checkout --theirs -- gendir", false},
+		{"absent_worktree_gendir_restore_refused", "git restore --ours gendir", false},
+		{"untracked_generated_not_in_index_refused", "git checkout --theirs untracked.pb.go", false},
+		{"twin_missing_worktree_indexed_gen_allow", "git checkout --theirs -- missing_gen.pb.go", true},
+		{"twin_present_indexed_gen_allow", "git checkout --theirs -- gen.pb.go", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertAllThreeConflictGuards(t, interpreter, engineAbs, emittedAbs, root, tc.command, tc.wantAllow)
+		})
 	}
 }

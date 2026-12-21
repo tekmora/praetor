@@ -1137,7 +1137,18 @@ SHELL_PRELUDE_KEYWORDS = (
     "coproc",
 )
 POSIX_SHELL_PROGRAMS = ("sh", "bash", "dash", "ash", "ksh", "zsh", "mksh")
+EXPLICIT_STDIN_PATHS = ("/dev/stdin", "/dev/fd/0", "/proc/self/fd/0")
+STDIN_NONE = 0
+STDIN_SCRIPT = 1
+STDIN_UNKNOWN = 2
+META_BRACE = 1
+META_DYNAMIC = 2
+ENV_SPLIT_DOLLAR = "\x00$"
+CONFLICT_EXHAUSTED_SUB = "\x00exhausted"
 DIRECT_PRIVILEGE_PROGRAMS = ("sudo", "doas", "pkexec", "run0")
+SHELL_DECL_BUILTINS = ("export", "declare", "typeset", "readonly")
+FIND_EXEC_PREDICATES = ("-exec", "-execdir", "-ok", "-okdir")
+COPROC_COMPOUND_HEADS = ("{", "if", "while", "until", "for", "select", "case")
 CONFLICT_SUBCOMMANDS = (
     "checkout",
     "restore",
@@ -1203,6 +1214,7 @@ CONFLICT_INDEX_SAFE_LONG = (
 )
 
 QUOTE_STRIP_TABLE = str.maketrans("", "", "'\"\\")
+QUOTE_PATH_TABLE = str.maketrans({"'": "", '"': "", "\\": "/"})
 ANSI_SIMPLE_ESCAPES = {
     "a": "\a",
     "b": "\b",
@@ -1234,6 +1246,7 @@ SHELL_OPERATORS = (
     ";;&",
     "&>>",
     "<<<",
+    "<<",
     ";;",
     ";&",
     "&&",
@@ -1254,12 +1267,25 @@ SHELL_OPERATORS = (
     "<",
     ">",
 )
-REDIR_OPERATORS = {"&>>", "<<<", "&>", ">>", ">&", "<&", "<>", ">|", "<", ">"}
+REDIR_OPERATORS = {"&>>", "<<<", "<<", "&>", ">>", ">&", "<&", "<>", ">|", "<", ">"}
+STDIN_REDIR_OPERATORS = {"<<<", "<<", "<", "<&", "<>"}
 COMPOUND_DROP_WORDS = {"fi", "done", "}", "esac", "for", "select", "case"}
-SHELL_SPECIAL_RE = re.compile(r'[\\\'"$#<>\n\x60]')
+SHELL_SPECIAL_RE = re.compile(r'[\\\'"$#<>\n\x60(]')
 DBL_SPECIAL_RE = re.compile(r'[\\"$\x60]')
 DBL_WORD_RE = re.compile(r'[\\"]')
-HERE_OPEN_RE = re.compile(r'^<<(-?)[ \t]*("[^"]*"|\'[^\']*\'|\\?[-A-Za-z0-9_.]+)')
+HERE_OPEN_RE = re.compile(
+    r'^<<(-?)[ \t]*((?:\\.|"[^"\n]*"|\'[^\'\n]*\'|[^ \t\r\n;|&()<>"\'\\])+)'
+)
+BRACE_SEQ_RE = re.compile(
+    r"^(?:[+-]?\d+\.\.[+-]?\d+|[A-Za-z]\.\.[A-Za-z])(?:\.\.[+-]?\d+)?$"
+)
+NEST_WORD_RE = re.compile(r"\b(?:eval|sh|bash|dash|ash|ksh|zsh|mksh|flock|busybox)\b")
+CONFLICT_WORD_RE = re.compile(
+    r"\b(?:checkout|restore|merge|pull|rebase|cherry|revert|submodule|bisect|config)\b"
+)
+PRIV_WORD_RE = re.compile(r"\b(?:sudo|doas|pkexec|run0|su)\b")
+GIT_WORD_RE = re.compile(r"\bgit\b")
+ENV_WORD_RE = re.compile(r"\benv\b")
 
 
 def make_spec(
@@ -1970,7 +1996,7 @@ def match_prefix_long_option(spec, prefix):
 
 
 def decode_ansi_c(raw):
-    """Decode Bash $'...' ANSI-C backslash escape sequences."""
+    """Decode Bash $'...' ANSI-C escapes and truncate at the first decoded NUL."""
     out = []
     idx = 0
     for _ in range(len(raw) + 1):
@@ -1984,7 +2010,7 @@ def decode_ansi_c(raw):
         piece, used = decode_ansi_escape(raw[nxt:])
         out.append(piece)
         idx += 1 + used
-    return "".join(out)
+    return "".join(out).split("\x00", 1)[0]
 
 
 def decode_ansi_escape(rest):
@@ -2115,6 +2141,75 @@ def append_backtick_escape(text, pos, in_dbl, out):
     return pos + 1
 
 
+def classify_heredoc_stdin(body, strip_tabs, expandable, closed):
+    """Classify one heredoc body into literal stdin script or unknown input."""
+    if not closed or (expandable and any(ch in body for ch in "$\\\x60")):
+        return (STDIN_UNKNOWN, "")
+    if strip_tabs:
+        body = "\n".join(line.lstrip("\t") for line in body.split("\n"))
+    return (STDIN_SCRIPT, body)
+
+
+def unquote_heredoc_delim(raw):
+    """Strip quotes and backslashes from a heredoc delimiter and report expandability."""
+    out = []
+    state = [0, "", False]
+    for _ in range(len(raw) + 1):
+        if state[0] >= len(raw):
+            break
+        step_heredoc_delim_char(raw, state, out)
+    return "".join(out), not state[2]
+
+
+def step_heredoc_delim_char(raw, state, out):
+    """Advance one character in raw heredoc delimiter under state=[pos, quote, quoted]."""
+    pos, quote = state[0], state[1]
+    ch = raw[pos]
+    if quote:
+        if ch == quote:
+            state[1], state[0] = "", pos + 1
+            return
+        if (
+            ch == "\\"
+            and quote == '"'
+            and pos + 1 < len(raw)
+            and raw[pos + 1] in '"\\$\x60'
+        ):
+            out.append(raw[pos + 1])
+            state[0] = pos + 2
+            return
+        out.append(ch)
+        state[0] = pos + 1
+        return
+    if ch in ("'", '"'):
+        state[1], state[2], state[0] = ch, True, pos + 1
+    elif ch == "\\" and pos + 1 < len(raw):
+        out.append(raw[pos + 1])
+        state[2], state[0] = True, pos + 2
+    else:
+        out.append(ch)
+        state[0] = pos + 1
+
+
+def has_unquoted_brace_exp(skel):
+    """Report whether unquoted word skeleton skel holds a Bash {a,b} or {x..y} expansion."""
+    stack = []
+    for idx, ch in enumerate(skel):
+        if ch == "{":
+            kind = "p" if (idx > 0 and skel[idx - 1] == "$") else "b"
+            stack.append([kind, False, idx])
+        elif ch == "," and stack and stack[-1][0] == "b":
+            stack[-1][1] = True
+        elif ch == "}" and stack:
+            kind, has_comma, start = stack.pop()
+            lo = start + 1
+            if kind == "b" and (
+                has_comma or BRACE_SEQ_RE.match(skel[lo:idx]) is not None
+            ):
+                return True
+    return False
+
+
 class ShellPreScanner:
     """Normalize comments, continuations, $'...', heredocs and substitutions for word splitting."""
 
@@ -2125,6 +2220,7 @@ class ShellPreScanner:
         self.out = []
         self.substs = []
         self.heredocs = []
+        self.hdocs = []
         self.complete = True
 
     def run(self):
@@ -2137,13 +2233,14 @@ class ShellPreScanner:
             hit = SHELL_SPECIAL_RE.search(self.text, pos)
             if hit is None:
                 self.out.append(self.text[pos:])
+                self.pos = limit
                 break
             hit_start = hit.start()
             if hit_start > pos:
                 self.out.append(self.text[pos:hit_start])
             self.pos = hit_start
             self.step_special(self.text[hit_start])
-        if self.heredocs:
+        if self.pos < limit or self.heredocs:
             self.complete = False
         return "".join(self.out), self.substs, self.complete
 
@@ -2161,8 +2258,8 @@ class ShellPreScanner:
             self.step_backtick(False)
         elif ch == "#":
             self.step_comment()
-        elif ch in "<>":
-            self.step_angle()
+        elif ch in "<>(":
+            self.step_angle_or_paren(ch)
         else:
             self.step_newline()
 
@@ -2216,6 +2313,7 @@ class ShellPreScanner:
             self.pos = hit_start
             if self.step_double_special(self.text[hit_start]):
                 return
+        self.complete = False
 
     def step_double_special(self, ch):
         """Handle one special character inside double quotes; return True on closing '\"'."""
@@ -2233,7 +2331,7 @@ class ShellPreScanner:
         return False
 
     def step_double_backslash(self):
-        """Unescape \\$, backtick and line continuations inside double quotes."""
+        """Preserve escaped \\$ and backtick while dropping line continuations."""
         if self.text.startswith("\\\n", self.pos):
             self.pos += 2
         elif self.text.startswith("\\\r\n", self.pos):
@@ -2242,9 +2340,6 @@ class ShellPreScanner:
             self.complete = False
             self.out.append("\\")
             self.pos += 1
-        elif self.text[self.pos + 1] in ("$", "\x60"):
-            self.out.append(self.text[self.pos + 1])
-            self.pos += 2
         else:
             pos = self.pos
             stop = pos + 2
@@ -2256,16 +2351,65 @@ class ShellPreScanner:
         inner, end, ok = scan_balanced_parens(self.text, self.pos + 2)
         self.complete = self.complete and ok
         self.substs.append(inner)
-        self.out.append("$()" if in_dbl else "'$()'")
+        self.out.append("$()" if in_dbl else '"$()"')
         self.pos = end
 
+    def replace_arith_substs(self, inner):
+        """Extract $(...) and backticks inside $((...)) and escape for double quotes."""
+        buf = []
+        pos = 0
+        for _ in range(len(inner) + 1):
+            if pos >= len(inner):
+                break
+            ch = inner[pos]
+            if ch == "\\":
+                pos = self.append_arith_escape(inner, pos, buf)
+            elif inner.startswith("$(", pos) and not inner.startswith("$((", pos):
+                sub, pos, ok = scan_balanced_parens(inner, pos + 2)
+                self.complete = self.complete and ok
+                self.substs.append(sub)
+                buf.append("$()")
+            elif ch == "\x60":
+                sub, pos, ok = scan_backtick_body(inner, pos + 1, False)
+                self.complete = self.complete and ok
+                self.substs.append(sub)
+                buf.append("$()")
+            else:
+                buf.append("\\" + ch if ch in '"\\' else ch)
+                pos += 1
+        return "".join(buf)
+
+    def append_arith_escape(self, inner, pos, buf):
+        """Handle backslash continuations or escaped characters inside $((...))."""
+        if inner.startswith("\\\n", pos):
+            return pos + 2
+        if inner.startswith("\\\r\n", pos):
+            return pos + 3
+        if pos + 1 >= len(inner):
+            self.complete = False
+            buf.append("\\\\")
+            return pos + 1
+        nxt = inner[pos + 1]
+        buf.append("\\\\" + ("\\" + nxt if nxt in '"\\' else nxt))
+        return pos + 2
+
+    def try_step_arith_exp(self, in_dbl):
+        """Consume $((...)) arithmetic expansion or fail closed on $( (...) ) subshells."""
+        inner, end, ok = scan_balanced_parens(self.text, self.pos + 3)
+        if ok and (end >= len(self.text) or self.text[end] != ")"):
+            self.complete = False
+            return False
+        closed = ok and end < len(self.text)
+        self.complete = self.complete and closed
+        rendered = self.replace_arith_substs(inner)
+        token = "$((" + rendered + ("))" if closed else "")
+        self.out.append(token if in_dbl else ('"' + token + '"'))
+        self.pos = min(end + 1, len(self.text))
+        return True
+
     def step_double_dollar(self):
-        """Extract $(...) inside double quotes while keeping $((...)) arithmetic text."""
-        if self.text.startswith("$((", self.pos):
-            inner, end, ok = scan_balanced_parens(self.text, self.pos + 2)
-            self.complete = self.complete and ok
-            self.out.append("$(" + inner + (")" if ok else ""))
-            self.pos = end
+        """Extract $(...) and nested substitutions inside $((...)) in double quotes."""
+        if self.text.startswith("$((", self.pos) and self.try_step_arith_exp(True):
             return
         if self.text.startswith("$(", self.pos):
             self.step_paren_subst(True)
@@ -2280,12 +2424,8 @@ class ShellPreScanner:
         elif self.text.startswith('$"', self.pos):
             self.pos += 1
             self.step_double_quote()
-        elif self.text.startswith("$((", self.pos):
-            inner, end, ok = scan_balanced_parens(self.text, self.pos + 2)
-            self.complete = self.complete and ok
-            clean = inner.replace("\\\r\n", "").replace("\\\n", "")
-            self.out.append(quote_single_literal("$(" + clean + (")" if ok else "")))
-            self.pos = end
+        elif self.text.startswith("$((", self.pos) and self.try_step_arith_exp(False):
+            return
         elif self.text.startswith("$(", self.pos):
             self.step_paren_subst(False)
         else:
@@ -2316,7 +2456,7 @@ class ShellPreScanner:
         inner, end, ok = scan_backtick_body(self.text, self.pos + 1, in_dbl)
         self.complete = self.complete and ok
         self.substs.append(inner)
-        self.out.append("$()" if in_dbl else "'$()'")
+        self.out.append("$()" if in_dbl else '"$()"')
         self.pos = end
 
     def step_comment(self):
@@ -2328,22 +2468,48 @@ class ShellPreScanner:
         nl = self.text.find("\n", self.pos)
         self.pos = len(self.text) if nl < 0 else nl
 
+    def step_angle_or_paren(self, ch):
+        """Dispatch unquoted '(' arithmetic checks or '<'/'>' redirections."""
+        if ch == "(":
+            self.step_lparen()
+        else:
+            self.step_angle()
+
+    def step_lparen(self):
+        """Consume standalone ((...)) arithmetic clauses or emit literal '('."""
+        if self.text.startswith("((", self.pos):
+            inner, end, ok = scan_balanced_parens(self.text, self.pos + 2)
+            if not ok:
+                self.complete = False
+                self.replace_arith_substs(inner)
+                self.pos = len(self.text)
+                return
+            if end < len(self.text) and self.text[end] == ")":
+                self.replace_arith_substs(inner)
+                self.out.append(" ")
+                self.pos = end + 1
+                return
+        self.out.append("(")
+        self.pos += 1
+
     def step_angle(self):
-        """Recognize <(...) / >(...) process substitutions and << here-documents."""
+        """Recognize <(...) / >(...) process substitutions, <<< here-strings and << heredocs."""
         if self.text.startswith(("<(", ">("), self.pos):
             self.step_paren_subst(False)
             return
-        if self.text.startswith("<<", self.pos) and not self.text.startswith(
-            "<<<", self.pos
-        ):
+        if self.text.startswith("<<<", self.pos):
+            self.out.append("<<<")
+            self.pos += 3
+            return
+        if self.text.startswith("<<", self.pos):
             pos = self.pos
             match = HERE_OPEN_RE.match(self.text[pos:])
             if match is not None:
-                raw_delim = match[2]
-                delim = raw_delim.strip("\"'")
-                if raw_delim.startswith("\\"):
-                    delim = raw_delim[1:]
-                self.heredocs.append((delim, match[1] == "-", delim == raw_delim))
+                delim, expandable = unquote_heredoc_delim(match[2])
+                hdoc_id = len(self.hdocs)
+                self.hdocs.append((STDIN_UNKNOWN, ""))
+                self.heredocs.append((hdoc_id, delim, match[1] == "-", expandable))
+                self.out.append("<<'\x00H" + str(hdoc_id) + "'")
                 self.pos += match.end()
                 return
         self.out.append(self.text[self.pos])
@@ -2357,10 +2523,13 @@ class ShellPreScanner:
             return
         pending = self.heredocs
         self.heredocs = []
-        for delim, strip_tabs, expandable in pending:
-            body = self.consume_heredoc_body(delim, strip_tabs)
+        for hdoc_id, delim, strip_tabs, expandable in pending:
+            body, closed = self.consume_heredoc_body(delim, strip_tabs)
             if expandable and ("$(" in body or "\x60" in body):
                 self.extract_heredoc_substs(body)
+            self.hdocs[hdoc_id] = classify_heredoc_stdin(
+                body, strip_tabs, expandable, closed
+            )
 
     def consume_heredoc_body(self, delim, strip_tabs):
         """Read up to 256 lines of one here-document body until delim."""
@@ -2375,10 +2544,10 @@ class ShellPreScanner:
             self.pos = end + (1 if nl >= 0 else 0)
             check = line.lstrip("\t") if strip_tabs else line
             if check == delim:
-                return "\n".join(lines)
+                return "\n".join(lines), True
             lines.append(line)
         self.complete = False
-        return "\n".join(lines)
+        return "\n".join(lines), False
 
     def extract_heredoc_substs(self, body):
         """Extract $(...) and backtick substitutions inside an expandable here-document."""
@@ -2417,23 +2586,27 @@ def split_operator_cluster(cluster):
     return ops
 
 
-def normalize_shell_statement(words):
-    """Strip compound shell keywords so simple-command argv matches AST extraction."""
+def normalize_stmt_with_meta(words, metas):
+    """Strip compound shell keywords and named coproc/function headers with aligned meta."""
     idx = 0
     while idx < len(words) and words[idx] in SHELL_PRELUDE_KEYWORDS:
-        if words[idx] == "!":
-            idx += 1
+        if (
+            words[idx] == "coproc"
+            and idx + 2 < len(words)
+            and words[idx + 2] in COPROC_COMPOUND_HEADS
+        ):
+            idx += 2
             continue
         idx += 1
-    trimmed = words[idx:]
+    trimmed, tmeta = words[idx:], metas[idx:]
     if not trimmed or trimmed[0] in COMPOUND_DROP_WORDS:
-        return []
+        return [], []
     if trimmed[0] == "function":
-        rest = trimmed[2:]
+        rest, rmeta = trimmed[2:], tmeta[2:]
         if rest and rest[0] == "{":
-            rest = rest[1:]
-        return rest
-    return trimmed
+            return rest[1:], rmeta[1:]
+        return rest, rmeta
+    return trimmed, tmeta
 
 
 def step_posix_backslash(text, pos, in_dbl):
@@ -2460,6 +2633,8 @@ class PosixWordSplitter:
         self.length = len(text)
         self.pos = 0
         self.punct = punctuation_chars
+        self.last_dyn = False
+        self.last_brace = False
         escaped_punct = re.escape(punctuation_chars)
         self.plain_re = re.compile("[^ \\t\\r'\"\\\\" + escaped_punct + "]+")
 
@@ -2485,6 +2660,8 @@ class PosixWordSplitter:
 
     def next_token(self):
         """Return (token, is_op, is_fd, ok), with token=None at clean EOF."""
+        self.last_dyn = False
+        self.last_brace = False
         self.skip_ignorable()
         if self.pos >= self.length:
             return None, False, False, True
@@ -2503,45 +2680,55 @@ class PosixWordSplitter:
         return self.text[start:stop], True, False, True
 
     def read_word(self):
-        """Consume one POSIX word across quotes and backslash escapes."""
-        buf = []
-        plain, has_tok = True, False
-        for _ in range(self.length - self.pos + 1):
-            if self.pos >= self.length:
+        """Consume one POSIX word across quotes and backslash escapes within piece bounds."""
+        buf, skel = [], []
+        plain, has_tok, is_dyn = True, False, False
+        for _ in range(SHELL_WORD_LIMIT):
+            if self.pos >= self.length or self.text[self.pos] in (self.punct + " \t\r"):
                 break
-            ch = self.text[self.pos]
-            if ch in self.punct or ch in " \t\r":
-                break
-            ok, quoted, emitted = self.step_word_piece(ch, buf)
+            at_start = not has_tok and plain
+            ok, quoted, emitted, piece_dyn = self.step_word_piece(
+                self.text[self.pos], buf, skel, at_start
+            )
+            is_dyn = is_dyn or piece_dyn
             if not ok:
+                self.last_dyn = is_dyn
                 return ("".join(buf) if has_tok else None), False, False, False
             plain = plain and not quoted
             has_tok = has_tok or emitted
+        skel_str = "".join(skel)
+        self.last_brace = ("{" in skel_str) and has_unquoted_brace_exp(skel_str)
+        self.last_dyn = is_dyn or self.last_brace
+        if self.pos < self.length and self.text[self.pos] not in (self.punct + " \t\r"):
+            return ("".join(buf) if has_tok else None), False, False, False
         tok = "".join(buf)
         adj = self.pos < self.length and self.text[self.pos] not in " \t\r"
         return tok, False, (plain and tok.isdigit() and adj), True
 
-    def step_word_piece(self, ch, buf):
+    def step_word_piece(self, ch, buf, skel, at_start):
         """Consume one plain, single-quoted, double-quoted or escaped piece."""
         if ch == "'":
-            return self.step_single_quoted(buf), True, True
+            skel.append("q")
+            return self.step_single_quoted(buf), True, True, False
         if ch == '"':
-            return self.step_double_quoted(buf), True, True
+            skel.append("q")
+            ok, dbl_dyn = self.step_double_quoted(buf)
+            return ok, True, True, dbl_dyn
         if ch == "\\":
             piece, self.pos, ok, emitted = step_posix_backslash(
                 self.text, self.pos, False
             )
             if piece:
                 buf.append(piece)
-            return ok, emitted, emitted
+                skel.append("q")
+            return ok, emitted, emitted, False
         hit = self.plain_re.match(self.text, self.pos)
-        if hit is not None:
-            buf.append(hit[0])
-            self.pos = hit.end()
-        else:
-            buf.append(ch)
-            self.pos += 1
-        return True, False, True
+        seg = hit[0] if hit is not None else ch
+        self.pos = hit.end() if hit is not None else self.pos + 1
+        buf.append(seg)
+        skel.append(seg)
+        seg_dyn = (at_start and seg.startswith("~")) or any(c in "$*?[{" for c in seg)
+        return True, False, True, seg_dyn
 
     def step_single_quoted(self, buf):
         """Consume literal bytes through closing single quote or fail closed."""
@@ -2555,61 +2742,82 @@ class PosixWordSplitter:
         return True
 
     def step_double_quoted(self, buf):
-        """Consume double-quoted text with POSIX backslash rules or fail closed."""
+        """Consume double-quoted text with POSIX backslash rules and track unescaped $."""
         self.pos += 1
         qbuf = []
+        dbl_dyn = False
         for _ in range(self.length - self.pos + 1):
             if self.pos >= self.length:
-                return False
+                return False, dbl_dyn
             hit = DBL_WORD_RE.search(self.text, self.pos)
             if hit is None:
                 self.pos = self.length
-                return False
+                return False, dbl_dyn
             start, hit_pos = self.pos, hit.start()
             if hit_pos > start:
-                qbuf.append(self.text[start:hit_pos])
+                seg = self.text[start:hit_pos]
+                dbl_dyn = dbl_dyn or ("$" in seg)
+                qbuf.append(seg)
             if self.text[hit_pos] == '"':
                 self.pos = hit_pos + 1
                 buf.extend(qbuf)
-                return True
+                return True, dbl_dyn
             piece, self.pos, ok, _ = step_posix_backslash(self.text, hit_pos, True)
             if not ok:
-                return False
+                return False, dbl_dyn
             if piece:
                 qbuf.append(piece)
-        return False
+        return False, dbl_dyn
 
 
 class ShellStatementBuilder:
-    """Convert POSIX word and operator tokens into simple-command word lists."""
+    """Convert POSIX word and operator tokens into simple-command statements with stdin."""
 
-    def __init__(self, cleaned):
-        """Initialize token stream state and statement accumulator."""
+    def __init__(self, cleaned, hdocs=()):
+        """Initialize token stream state, statement accumulator and stdin tracking."""
         self.cleaned = cleaned
-        self.commands = []
+        self.hdocs = hdocs
+        self.stmts = []
         self.current = []
+        self.cur_meta = []
+        self.cur_stdin = (STDIN_NONE, "")
+        self.pipe_stdin = (STDIN_NONE, "")
+        self.cur_out_redir = False
+        self.stage_simple = True
+        self.stage_cmds = 0
         self.prev_fd = False
         self.skip_redir = False
+        self.redir_op = ""
+        self.redir_fd0 = False
         self.after_lparen = False
+        self.group_stack = []
+        self.last_group = None
+        self.complete = True
 
     def build(self):
-        """Tokenize self.cleaned with PosixWordSplitter and return (commands, ok)."""
+        """Tokenize self.cleaned with PosixWordSplitter and return (stmts, ok)."""
         splitter = PosixWordSplitter(self.cleaned, punctuation_chars="();<>|&\n")
         ok = True
-        bound = min(len(self.cleaned) + 1, SHELL_LEX_LIMIT)
-        for _ in range(bound):
+        eof_seen = False
+        for _ in range(len(self.cleaned) + 1):
             tok, is_op, is_fd, tok_ok = splitter.next_token()
             if tok is not None:
-                self.feed_token(tok, is_op, is_fd)
+                wmeta = (META_BRACE if splitter.last_brace else 0) | (
+                    META_DYNAMIC if splitter.last_dyn else 0
+                )
+                self.feed_token(tok, is_op, is_fd, wmeta)
             if not tok_ok:
                 ok = False
                 break
             if tok is None:
+                eof_seen = True
                 break
+        if not eof_seen:
+            ok = False
         self.flush()
-        return self.commands, ok
+        return self.stmts, ok and self.complete
 
-    def feed_token(self, tok, is_op, is_fd):
+    def feed_token(self, tok, is_op, is_fd, wmeta):
         """Route one token as either unquoted punctuation or a shell word."""
         if is_op:
             for op in split_operator_cluster(tok):
@@ -2617,31 +2825,130 @@ class ShellStatementBuilder:
             return
         self.after_lparen = False
         if self.skip_redir:
-            self.skip_redir = False
-            self.prev_fd = False
+            self.consume_redir_target(tok, bool(wmeta & META_DYNAMIC))
             return
+        if not self.current and tok in ("{", "}"):
+            self.handle_brace_group(tok)
+            return
+        self.last_group = None
         if len(self.current) < SHELL_WORD_LIMIT:
             self.current.append(tok)
+            self.cur_meta.append(wmeta)
+        else:
+            self.complete = False
         self.prev_fd = is_fd
 
+    def handle_brace_group(self, tok):
+        """Track { ... } compound groups so trailing stdin redirections attach inside."""
+        self.stage_simple = False
+        if tok == "{":
+            if len(self.group_stack) < SHELL_WORD_LIMIT:
+                self.group_stack.append((len(self.stmts), self.inherited_stdin()))
+            else:
+                self.complete = False
+            return
+        self.flush()
+        if self.group_stack:
+            g_start, _ = self.group_stack.pop()
+            self.last_group = (g_start, len(self.stmts))
+
+    def consume_redir_target(self, tok, is_dyn):
+        """Attach an fd-0 redirection target to the active statement or closed group."""
+        self.skip_redir = False
+        self.prev_fd = False
+        if not self.redir_fd0:
+            return
+        new_stdin = self.resolve_redir_stdin(tok, is_dyn)
+        if not self.current and self.last_group is not None:
+            g_start, g_end = self.last_group
+            for idx in range(g_start, g_end):
+                if self.stmts[idx][1][0] == STDIN_NONE:
+                    self.stmts[idx][1] = new_stdin
+        else:
+            self.cur_stdin = new_stdin
+
+    def resolve_redir_stdin(self, tok, is_dyn):
+        """Classify a <<, <<< or < target token into literal script or unknown stdin."""
+        if self.redir_op == "<<" and tok.startswith("\x00H") and tok[2:].isdigit():
+            hid = int(tok[2:])
+            return self.hdocs[hid] if hid < len(self.hdocs) else (STDIN_UNKNOWN, "")
+        if self.redir_op == "<<<":
+            return (STDIN_UNKNOWN, "") if is_dyn else (STDIN_SCRIPT, tok)
+        return (STDIN_UNKNOWN, "")
+
     def handle_operator(self, op):
-        """Apply redirection stripping or statement splitting for one shell operator."""
+        """Apply redirection stripping, subshell grouping or statement/pipe splitting."""
         if op in REDIR_OPERATORS:
-            if self.prev_fd and op not in ("&>", "&>>") and self.current:
-                self.current.pop()
-            self.prev_fd = False
-            self.skip_redir = True
-            self.after_lparen = False
+            self.begin_redirection(op)
             return
         if op == "(" and self.is_func_header():
-            self.current = []
+            self.current, self.cur_meta = [], []
             self.after_lparen = True
             return
         if op == ")" and self.after_lparen and not self.current:
             self.after_lparen = False
             return
         self.after_lparen = False
+        self.handle_control_operator(op)
+
+    def begin_redirection(self, op):
+        """Record pending redirection state and pop any adjacent descriptor token."""
+        fd_tok = ""
+        if self.prev_fd and op not in ("&>", "&>>") and self.current:
+            fd_tok = self.current.pop()
+            self.cur_meta.pop()
+        is_in = op in STDIN_REDIR_OPERATORS
+        self.redir_fd0 = is_in and (fd_tok in ("", "0"))
+        if not self.redir_fd0:
+            self.cur_out_redir = True
+        self.prev_fd = False
+        self.skip_redir = True
+        self.redir_op = op
+        self.after_lparen = False
+
+    def handle_control_operator(self, op):
+        """Split statements on pipes, subshell parens or list separators."""
+        if op == "(":
+            self.flush()
+            self.stage_simple = False
+            if len(self.group_stack) < SHELL_WORD_LIMIT:
+                self.group_stack.append((len(self.stmts), self.inherited_stdin()))
+            else:
+                self.complete = False
+            return
+        if op == ")":
+            self.flush()
+            self.stage_simple = False
+            if self.group_stack:
+                g_start, _ = self.group_stack.pop()
+                self.last_group = (g_start, len(self.stmts))
+            return
+        if op in ("|", "|&"):
+            next_pipe = self.classify_pipe_stage()
+            self.flush()
+            self.pipe_stdin = next_pipe
+            self.stage_simple, self.stage_cmds, self.last_group = True, 0, None
+            return
         self.flush()
+        self.pipe_stdin = (STDIN_NONE, "")
+        self.stage_simple, self.stage_cmds, self.last_group = True, 0, None
+
+    def classify_pipe_stage(self):
+        """Extract literal script text from a simple echo pipe stage or STDIN_UNKNOWN."""
+        if not self.stage_simple or self.stage_cmds > 0 or self.cur_out_redir:
+            return (STDIN_UNKNOWN, "")
+        if not self.current or self.current[0] != "echo" or any(self.cur_meta):
+            return (STDIN_UNKNOWN, "")
+        args = self.current[1:]
+        if (args and args[0].startswith("-")) or any("\\" in arg for arg in args):
+            return (STDIN_UNKNOWN, "")
+        return (STDIN_SCRIPT, " ".join(args))
+
+    def inherited_stdin(self):
+        """Return active stdin from the innermost open group or current pipeline."""
+        if self.group_stack:
+            return self.group_stack[-1][1]
+        return self.pipe_stdin
 
     def is_func_header(self):
         """Report whether current holds a POSIX function declaration header before '('."""
@@ -2650,15 +2957,30 @@ class ShellStatementBuilder:
         return len(self.current) == 2 and self.current[0] == "function"
 
     def flush(self):
-        """Normalize and append any pending simple command."""
+        """Normalize and append any pending simple command with its resolved stdin."""
         self.prev_fd = False
         self.skip_redir = False
         if not self.current:
+            self.cur_stdin = (STDIN_NONE, "")
+            self.cur_out_redir = False
             return
-        norm = normalize_shell_statement(self.current)
-        self.current = []
-        if norm and len(self.commands) < SHELL_LEX_LIMIT:
-            self.commands.append(norm)
+        words, metas = self.current, self.cur_meta
+        eff_stdin = (
+            self.cur_stdin
+            if self.cur_stdin[0] != STDIN_NONE
+            else self.inherited_stdin()
+        )
+        self.current, self.cur_meta = [], []
+        self.cur_stdin = (STDIN_NONE, "")
+        self.cur_out_redir = False
+        self.stage_cmds += 1
+        norm, nmeta = normalize_stmt_with_meta(words, metas)
+        if not norm:
+            return
+        if len(self.stmts) < SHELL_LEX_LIMIT:
+            self.stmts.append([norm, eff_stdin, nmeta])
+        else:
+            self.complete = False
 
 
 def is_shell_ident(word):
@@ -2668,10 +2990,10 @@ def is_shell_ident(word):
     return all(ch.isalnum() or ch == "_" for ch in word[1:])
 
 
-def lex_shell_commands(command):
-    """Lex command and nested command substitutions into word lists via POSIX word splitting."""
+def lex_shell_statements(command):
+    """Lex command and nested substitutions into [argv, stdin_info] pairs and completeness."""
     queue = [command]
-    commands = []
+    stmts = []
     complete = True
     idx = 0
     for _ in range(SHELL_WORK_LIMIT):
@@ -2679,16 +3001,28 @@ def lex_shell_commands(command):
             break
         scanner = ShellPreScanner(queue[idx])
         cleaned, substs, pre_ok = scanner.run()
-        cmds, lex_ok = ShellStatementBuilder(cleaned).build()
+        built, lex_ok = ShellStatementBuilder(cleaned, scanner.hdocs).build()
         complete = complete and pre_ok and lex_ok
-        for cmd in cmds:
-            if len(commands) < SHELL_LEX_LIMIT:
-                commands.append(cmd)
+        for entry in built:
+            if len(stmts) < SHELL_LEX_LIMIT:
+                stmts.append(entry)
+            else:
+                complete = False
         for sub in substs:
             if len(queue) < SHELL_WORK_LIMIT:
                 queue.append(sub)
+            else:
+                complete = False
         idx += 1
-    return commands, complete
+    if idx < len(queue):
+        complete = False
+    return stmts, complete
+
+
+def lex_shell_commands(command):
+    """Lex command and nested command substitutions into word lists via POSIX word splitting."""
+    stmts, complete = lex_shell_statements(command)
+    return [entry[0] for entry in stmts], complete
 
 
 def split_env_string(raw):
@@ -2696,28 +3030,32 @@ def split_env_string(raw):
     if len(raw) > MAX_SCAN_CHARS:
         return [], False
     tokens, word = [], []
-    state = [0, "", False, False]
+    state = [0, "", False, False, True]
     for _ in range(len(raw) + 1):
         if state[0] >= len(raw) or state[3]:
             break
         if not step_env_split(raw, state, word, tokens):
             flush_env_word(state, word, tokens)
             return tokens, False
+    if state[0] < len(raw) and not state[3]:
+        return tokens, False
     flush_env_word(state, word, tokens)
-    return tokens, not state[1]
+    return tokens, (not state[1]) and state[4]
 
 
 def flush_env_word(state, word, tokens):
-    """Flush one accumulated env -S token if active."""
+    """Flush one accumulated env -S token or mark overflow past SHELL_WORD_LIMIT."""
     if state[2]:
         if len(tokens) < SHELL_WORD_LIMIT:
             tokens.append("".join(word))
+        else:
+            state[4] = False
         word.clear()
         state[2] = False
 
 
 def step_env_split(raw, state, word, tokens):
-    """Advance one character or escape in env -S under state=[pos, quote, in_word, stop]."""
+    """Advance one character or escape in env -S under state=[pos, quote, in_word, stop, ok]."""
     pos, quote = state[0], state[1]
     ch = raw[pos]
     if quote == "'":
@@ -2728,7 +3066,7 @@ def step_env_split(raw, state, word, tokens):
             return True
         if ch == "\\":
             return step_env_escape(raw, state, word, tokens, True)
-        word.append(ch)
+        word.append(ENV_SPLIT_DOLLAR if ch == "$" else ch)
         state[0] = pos + 1
         return True
     return step_env_unquoted(raw, state, word, tokens, ch)
@@ -2767,7 +3105,7 @@ def step_env_unquoted(raw, state, word, tokens, ch):
     if ch == "\\":
         return step_env_escape(raw, state, word, tokens, False)
     state[2] = True
-    word.append(ch)
+    word.append(ENV_SPLIT_DOLLAR if ch == "$" else ch)
     state[0] = pos + 1
     return True
 
@@ -2804,32 +3142,78 @@ def command_base_name(word):
     return base[:-4] if base.endswith(".exe") else base
 
 
-def strip_quotes_flat(raw):
-    """Strip line continuations, quotes and backslashes for O(N) C-level prefiltering."""
-    return raw.replace("\\\r\n", "").replace("\\\n", "").translate(QUOTE_STRIP_TABLE)
+def strip_quotes_views(raw):
+    """Return (escape_collapsed_flat, path_normalized_flat) for O(N) prefiltering."""
+    joined = raw.replace("\\\r\n", "").replace("\\\n", "")
+    return joined.translate(QUOTE_STRIP_TABLE), joined.translate(QUOTE_PATH_TABLE)
 
 
-def has_shell_nest_trigger(raw, flat):
-    """Report whether raw or flat can invoke nested command lexing."""
-    if "$'" in raw or any(kw in flat for kw in ("eval", "sh", "flock")):
+def matches_any_view(flat, path_flat, pattern):
+    """Report whether pattern matches either normalized text view."""
+    return pattern.search(flat) is not None or (
+        path_flat != flat and pattern.search(path_flat) is not None
+    )
+
+
+def has_unquoted_brace_candidate(raw):
+    """Report whether raw contains an unquoted '{' outside ${...} with ',' or '..'."""
+    if "{" not in raw or "}" not in raw or ("," not in raw and ".." not in raw):
+        return False
+    quote, idx = "", 0
+    while idx < len(raw):
+        ch = raw[idx]
+        if quote:
+            if ch == "\\" and quote == '"':
+                idx += 2
+                continue
+            if ch == quote:
+                quote = ""
+            idx += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "\\":
+            idx += 2
+            continue
+        elif ch == "{" and (idx == 0 or raw[idx - 1] != "$"):
+            return True
+        idx += 1
+    return False
+
+
+def has_shell_nest_trigger(raw, flat, path_flat):
+    """Report whether raw or normalized text views can invoke nested command lexing."""
+    if "$'" in raw or has_unquoted_brace_candidate(raw):
         return True
-    return "env" in flat and ("S" in flat or "--s" in flat)
+    if matches_any_view(flat, path_flat, NEST_WORD_RE):
+        return True
+    return matches_any_view(flat, path_flat, ENV_WORD_RE) and (
+        "S" in flat or "--s" in flat
+    )
 
 
 def may_match_conflict_side(raw):
-    """Fast O(N) substring prefilter before lexing for whole-side conflict rules."""
-    flat = strip_quotes_flat(raw)
-    if has_shell_nest_trigger(raw, flat):
+    """Fast O(N) word-bounded prefilter before lexing for whole-side conflict rules."""
+    flat, path_flat = strip_quotes_views(raw)
+    if has_shell_nest_trigger(raw, flat, path_flat) or "GIT_CONFIG" in flat:
         return True
-    return "git" in flat and any(sub in flat for sub in CONFLICT_SUBCOMMANDS)
+    if not matches_any_view(flat, path_flat, GIT_WORD_RE):
+        return False
+    return matches_any_view(flat, path_flat, CONFLICT_WORD_RE) or "alias." in flat
 
 
 def may_match_privilege_command(raw):
-    """Fast O(N) substring prefilter before lexing for privilege escalators."""
-    flat = strip_quotes_flat(raw)
-    if has_shell_nest_trigger(raw, flat):
+    """Fast O(N) word-bounded prefilter before lexing for privilege escalators."""
+    flat, path_flat = strip_quotes_views(raw)
+    if has_shell_nest_trigger(raw, flat, path_flat) or matches_any_view(
+        flat, path_flat, PRIV_WORD_RE
+    ):
         return True
-    return any(name in flat for name in ("doas", "pkexec", "run0", "su"))
+    return (
+        matches_any_view(flat, path_flat, GIT_WORD_RE)
+        and "config" in flat
+        and "alias." in flat
+    )
 
 
 def shell_assignment_name(token):
@@ -2853,38 +3237,55 @@ def skip_shell_prelude(words):
     return idx
 
 
-def extract_shell_dash_c(args):
-    """Parse sh/bash options and return (cmd_str, True) when -c is active."""
-    saw_c = False
-    idx = 0
+def has_env_split_expansion(tokens):
+    """Report whether any token holds an unescaped env -S dollar expansion."""
+    return any(ENV_SPLIT_DOLLAR in tok for tok in tokens)
+
+
+def parse_shell_invocation(args):
+    """Classify sh/bash arguments into (cmd_str, has_c, reads_stdin)."""
+    saw_c, saw_s, idx = False, False, 0
     while idx < len(args) and idx < SHELL_WORD_LIMIT:
         tok = args[idx]
         if tok in ("--", "-"):
             idx += 1
-            return (args[idx], True) if saw_c and idx < len(args) else ("", False)
+            break
+        if not saw_c and tok in ("--help", "--version"):
+            return "", False, False
         if tok.startswith("--"):
             _, kind, _ = resolve_long_option(SHELL_SPEC, tok[2:].partition("=")[0])
             idx += 2 if kind == "req" and "=" not in tok else 1
             continue
         if len(tok) > 1 and tok[0] in "-+":
-            has_c, consumes = scan_shell_short_bundle(tok)
+            has_c, has_s, consumes = scan_shell_short_bundle(tok)
             saw_c = saw_c or (tok[0] == "-" and has_c)
+            saw_s = saw_s or (tok[0] == "-" and has_s)
             idx += 2 if consumes else 1
             continue
-        return (args[idx], True) if saw_c else ("", False)
-    return "", False
+        break
+    return classify_post_opt_shell(args, idx, saw_c, saw_s)
+
+
+def classify_post_opt_shell(args, idx, saw_c, saw_s):
+    """Resolve -c command strings or stdin execution from post-option shell args."""
+    if saw_c:
+        return (args[idx], True, False) if idx < len(args) else ("", False, False)
+    reads_in = saw_s or idx >= len(args) or args[idx] in EXPLICIT_STDIN_PATHS
+    return "", False, reads_in
 
 
 def scan_shell_short_bundle(tok):
-    """Scan a sh/bash short option bundle for -c and value-taking -o/-O."""
-    has_c = False
+    """Scan a sh/bash short option bundle for -c, -s and value-taking -o/-O."""
+    has_c, has_s = False, False
     for pos in range(1, len(tok)):
         ch = tok[pos]
         if ch == "c":
             has_c = True
+        elif ch == "s":
+            has_s = True
         elif ch in SHELL_SPEC["sr"]:
-            return has_c, pos + 1 == len(tok)
-    return has_c, False
+            return has_c, has_s, pos + 1 == len(tok)
+    return has_c, has_s, False
 
 
 def parse_su_command_option(args):
@@ -2948,6 +3349,39 @@ def wrapper_short_consumes_next(spec, tok):
     return False
 
 
+def word_meta_at(metas, idx):
+    """Return per-word metadata bitmask at idx or 0 when absent."""
+    return metas[idx] if 0 <= idx < len(metas) else 0
+
+
+def has_brace_meta(metas):
+    """Report whether any entry in metas carries META_BRACE."""
+    return any(m & META_BRACE for m in metas)
+
+
+def is_conflict_git_cfg_key(raw_key):
+    """Report whether raw_key affects Git aliases, pull strategy or attributes."""
+    lower = raw_key.strip().lower()
+    if not lower or lower == "pull.twohead" or lower.startswith("alias."):
+        return True
+    return lower in CONFLICT_TAINTED_CFG or lower.startswith(("attr.", "includeif."))
+
+
+def git_cfg_params_tainted(raw):
+    """Report whether GIT_CONFIG_PARAMETERS names alias, strategy or attribute keys."""
+    lower = raw.lower()
+    return any(
+        needle in lower
+        for needle in (
+            "alias.",
+            "pull.twohead",
+            "attr.",
+            "includeif.",
+            *CONFLICT_TAINTED_CFG,
+        )
+    )
+
+
 class ShellWorklist:
     """Bounded iterative evaluator for conflict-side and privilege command rules."""
 
@@ -2957,75 +3391,165 @@ class ShellWorklist:
         self.items = []
 
     def enqueue_argv(self, argv, depth):
-        """Append a non-empty argv item or return False on worklist overflow."""
+        """Append a non-empty argv item without stdin metadata or return False on overflow."""
+        return self.enqueue_stmt(argv, (STDIN_NONE, ""), depth)
+
+    def enqueue_stmt(self, argv, stdin_info, depth, metas=()):
+        """Append a non-empty argv item with stdin and word metadata within bounds."""
         if not argv:
             return True
-        if len(self.items) >= SHELL_WORK_LIMIT:
+        if len(argv) > SHELL_WORD_LIMIT or len(self.items) >= SHELL_WORK_LIMIT:
             return False
-        self.items.append((argv, "", depth, False))
+        self.items.append((argv, list(metas), "", stdin_info, depth, False))
         return True
 
     def enqueue_raw(self, raw, depth):
         """Append a nested raw command string at depth or return False on overflow."""
         if len(self.items) >= SHELL_WORK_LIMIT:
             return False
-        self.items.append(([], raw, depth, True))
+        self.items.append(([], [], raw, (STDIN_NONE, ""), depth, True))
         return True
 
     def run(self):
         """Process queued commands iteratively without recursion (HISS-01)."""
         head = 0
         while head < len(self.items) and head < SHELL_WORK_LIMIT:
-            argv, raw, depth, is_raw = self.items[head]
+            argv, metas, raw, stdin_info, depth, is_raw = self.items[head]
             head += 1
             if depth > MAX_SHELL_NEST_DEPTH:
                 return True
             if is_raw:
-                cmds, _ = lex_shell_commands(raw)
-                if not all(self.enqueue_argv(cmd, depth) for cmd in cmds):
+                if not self.expand_raw_item(raw, depth):
                     return True
                 continue
-            if self.inspect_argv(argv, depth):
+            if self.inspect_argv(argv, metas, stdin_info, depth):
                 return True
-        return False
+        return head < len(self.items)
 
-    def inspect_argv(self, words, depth):
-        """Strip prelude words and evaluate one simple-command argv."""
+    def expand_raw_item(self, raw, depth):
+        """Lex raw into statements with metadata and enqueue them within bounds."""
+        stmts, complete = lex_shell_statements(raw)
+        if not complete:
+            return False
+        return all(
+            self.enqueue_stmt(entry[0], entry[1], depth, entry[2]) for entry in stmts
+        )
+
+    def inspect_argv(self, words, metas, stdin_info, depth):
+        """Strip prelude words, inspect assignments and evaluate one simple command."""
         idx = skip_shell_prelude(words)
+        if self.inspect_assign_tokens(words[:idx], metas[:idx], depth):
+            return True
         if idx >= len(words):
             return False
+        if ENV_SPLIT_DOLLAR in words[idx] or (word_meta_at(metas, idx) & META_BRACE):
+            return True
         prog = command_base_name(words[idx])
         nxt = idx + 1
-        args = words[nxt:]
+        args, ameta = words[nxt:], metas[nxt:]
+        if prog in SHELL_DECL_BUILTINS and self.inspect_assign_tokens(
+            args, ameta, depth
+        ):
+            return True
         if prog in DIRECT_PRIVILEGE_PROGRAMS and self.mode == "privilege":
             return True
-        return self.dispatch_program(prog, args, depth)
+        return self.dispatch_program(
+            prog, args, ameta, stdin_info=stdin_info, depth=depth
+        )
 
-    def dispatch_program(self, prog, args, depth):
-        """Route prog to nested shell, su, git, env, flock or wrapper handlers."""
-        if prog in ("eval", *POSIX_SHELL_PROGRAMS):
-            return self.handle_nested_shell(prog, args, depth)
-        if prog == "su":
-            return self.handle_su(args, depth)
-        if prog == "git":
-            return self.mode == "conflict" and git_argv_triggers_conflict(args)
-        if prog == "env":
-            return self.handle_env(args, depth)
-        if prog == "flock":
-            return self.handle_flock(args, depth)
-        spec = WRAPPER_SPECS.get(prog)
-        return self.handle_wrapper(prog, spec, args, depth) if spec else False
+    def inspect_assign_tokens(self, tokens, metas, depth):
+        """Check inline or declaration GIT_CONFIG_* assignments for aliases or overrides."""
+        state = [False, False]
+        for idx, tok in enumerate(tokens[:SHELL_WORD_LIMIT]):
+            name = shell_assignment_name(tok)
+            if not name:
+                continue
+            val = tok.partition("=")[2]
+            dyn = bool(word_meta_at(metas, idx) & META_DYNAMIC) or (
+                ENV_SPLIT_DOLLAR in tok
+            )
+            if self.inspect_git_cfg_assign(name, val, dyn, state=state, depth=depth):
+                return True
+        return self.mode == "conflict" and state[0] and not state[1]
 
-    def handle_nested_shell(self, prog, args, depth):
-        """Re-lex eval operands or sh/bash -c command strings at depth+1."""
+    def inspect_git_cfg_assign(self, name, val, dyn, *, state, depth):
+        """Evaluate one GIT_CONFIG_* NAME=VAL pair for shell aliases or conflict keys."""
+        if name.startswith("GIT_CONFIG_VALUE_") and val.startswith("!"):
+            if not self.enqueue_raw(val[1:], depth + 1):
+                return True
+        if self.mode != "conflict":
+            return False
+        if name == "GIT_CONFIG_COUNT":
+            state[0] = True
+            return dyn
+        if name == "GIT_CONFIG_PARAMETERS":
+            return dyn or git_cfg_params_tainted(val)
+        if name.startswith("GIT_CONFIG_KEY_"):
+            state[1] = True
+            return dyn or is_conflict_git_cfg_key(val)
+        return False
+
+    def dispatch_program(self, prog, args, metas, *, stdin_info, depth):
+        """Route prog to nested shell, su, git, env, flock, find, busybox or wrappers."""
         if prog == "eval":
-            rest = args[1:] if args and args[0] == "--" else args
-            return bool(rest) and not self.enqueue_raw(" ".join(rest), depth + 1)
-        cmd_str, ok = extract_shell_dash_c(args)
-        return ok and not self.enqueue_raw(cmd_str, depth + 1)
+            return self.handle_eval(args, depth)
+        if prog in POSIX_SHELL_PROGRAMS:
+            return self.handle_posix_shell(args, metas, stdin_info, depth)
+        if prog == "su":
+            return self.handle_su(args, metas, depth)
+        if prog == "git":
+            return self.handle_git(args, metas, depth)
+        if prog == "env":
+            return self.handle_env(args, metas, stdin_info, depth)
+        return self.dispatch_aux_launcher(
+            prog, args, metas, stdin_info=stdin_info, depth=depth
+        )
 
-    def handle_su(self, args, depth):
+    def dispatch_aux_launcher(self, prog, args, metas, *, stdin_info, depth):
+        """Route flock, find, busybox and generic option-table wrappers."""
+        if prog == "flock":
+            return self.handle_flock(args, metas, stdin_info, depth)
+        if prog == "find":
+            return self.handle_find(args, metas, depth)
+        if prog == "busybox":
+            return (
+                bool(args)
+                and not args[0].startswith("-")
+                and not self.enqueue_stmt(args, stdin_info, depth + 1, metas)
+            )
+        spec = WRAPPER_SPECS.get(prog)
+        if not spec:
+            return False
+        return self.handle_wrapper(
+            prog, spec, args, metas, stdin_info=stdin_info, depth=depth
+        )
+
+    def handle_eval(self, args, depth):
+        """Re-lex joined eval operands at depth+1."""
+        if has_env_split_expansion(args):
+            return True
+        rest = args[1:] if args and args[0] == "--" else args
+        return bool(rest) and not self.enqueue_raw(" ".join(rest), depth + 1)
+
+    def handle_posix_shell(self, args, metas, stdin_info, depth):
+        """Re-lex sh/bash -c command strings or stdin scripts, refusing dynamic stdin."""
+        if has_env_split_expansion(args) or has_brace_meta(metas):
+            return True
+        cmd_str, has_c, reads_in = parse_shell_invocation(args)
+        if has_c:
+            return not self.enqueue_raw(cmd_str, depth + 1)
+        if not reads_in:
+            return False
+        if stdin_info[0] == STDIN_UNKNOWN:
+            return True
+        return stdin_info[0] == STDIN_SCRIPT and not self.enqueue_raw(
+            stdin_info[1], depth + 1
+        )
+
+    def handle_su(self, args, metas, depth):
         """Refuse su -c/--command under privilege mode and re-lex command otherwise."""
+        if has_env_split_expansion(args) or has_brace_meta(metas):
+            return True
         hit, cmd_str = parse_su_command_option(args)
         if not hit:
             return False
@@ -3033,88 +3557,134 @@ class ShellWorklist:
             return True
         return bool(cmd_str) and not self.enqueue_raw(cmd_str, depth + 1)
 
-    def handle_env(self, args, depth):
+    def handle_env(self, args, metas, stdin_info, depth):
         """Unwrap GNU env options, post-option assignments and -S/--split-string."""
         spec = WRAPPER_SPECS["env"]
         idx = 0
         while idx < len(args) and idx < SHELL_WORD_LIMIT:
             tok = args[idx]
-            if tok in ("--", "-"):
-                return self.enqueue_after_env_assigns(args, idx + 1, depth)
-            if not tok.startswith("-"):
-                return self.enqueue_after_env_assigns(args, idx, depth)
-            done, bad, idx = self.step_env_option(spec, args, idx, depth)
+            if tok in ("--", "-") or not tok.startswith("-"):
+                start = idx + (1 if tok in ("--", "-") else 0)
+                return self.enqueue_after_env_assigns(
+                    args, metas, start, stdin_info=stdin_info, depth=depth
+                )
+            if ENV_SPLIT_DOLLAR in tok or (word_meta_at(metas, idx) & META_BRACE):
+                return True
+            done, bad, idx = self.step_env_option(
+                spec, args, metas, idx, stdin_info=stdin_info, depth=depth
+            )
             if done:
                 return bad
         return False
 
-    def enqueue_after_env_assigns(self, args, idx, depth):
+    def enqueue_after_env_assigns(self, args, metas, start, *, stdin_info, depth):
         """Skip post-option NAME=VAL words on env and enqueue the target command."""
+        idx = start
         while idx < len(args) and idx < SHELL_WORD_LIMIT and "=" in args[idx]:
             idx += 1
-        return not self.enqueue_argv(args[idx:], depth)
+        if self.inspect_assign_tokens(args[start:idx], metas[start:idx], depth):
+            return True
+        return not self.enqueue_stmt(args[idx:], stdin_info, depth, metas[idx:])
 
-    def step_env_option(self, spec, args, idx, depth):
+    def step_env_option(self, spec, args, metas, idx, *, stdin_info, depth):
         """Process one env option token at idx, splicing -S / --split-string."""
         tok = args[idx]
         if tok.startswith("--"):
-            return self.step_env_long(spec, args, idx, depth)
+            return self.step_env_long(
+                spec, args, metas, idx, stdin_info=stdin_info, depth=depth
+            )
         for pos in range(1, len(tok)):
             ch = tok[pos]
             if ch == "S":
-                return self.splice_short_env_split(args, idx, pos + 1, depth)
+                return self.splice_short_env_split(
+                    args, metas, idx, pos + 1, stdin_info=stdin_info, depth=depth
+                )
             if ch in spec["sr"]:
                 return False, False, idx + (2 if pos + 1 == len(tok) else 1)
         return False, False, idx + 1
 
-    def splice_short_env_split(self, args, idx, pos, depth):
+    def splice_short_env_split(self, args, metas, idx, pos, *, stdin_info, depth):
         """Extract attached or separate -S argument and splice split tokens."""
         tok = args[idx]
-        nxt = idx + 1
-        after = idx + 2
+        nxt, after = idx + 1, idx + 2
         if pos < len(tok):
-            return True, self.splice_env_split(tok[pos:], args[nxt:], depth), idx
+            bad = self.splice_env_split(
+                tok[pos:], args[nxt:], metas[nxt:], stdin_info=stdin_info, depth=depth
+            )
+            return True, bad, idx
         if nxt < len(args):
-            return True, self.splice_env_split(args[nxt], args[after:], depth), idx
+            bad = self.splice_env_split(
+                args[nxt],
+                args[after:],
+                metas[after:],
+                stdin_info=stdin_info,
+                depth=depth,
+            )
+            return True, bad, idx
         return True, False, idx
 
-    def step_env_long(self, spec, args, idx, depth):
+    def step_env_long(self, spec, args, metas, idx, *, stdin_info, depth):
         """Resolve a long option on env, splicing --split-string or branching."""
         name, sep, val = args[idx][2:].partition("=")
         canonical, kind, ambig_req = resolve_long_option(spec, name)
-        nxt = idx + 1
-        after = idx + 2
+        nxt, after = idx + 1, idx + 2
         if canonical == "split-string":
             if sep:
-                return True, self.splice_env_split(val, args[nxt:], depth), idx
+                bad = self.splice_env_split(
+                    val, args[nxt:], metas[nxt:], stdin_info=stdin_info, depth=depth
+                )
+                return True, bad, idx
             if nxt >= len(args):
                 return True, False, idx
-            return True, self.splice_env_split(args[nxt], args[after:], depth), idx
+            bad = self.splice_env_split(
+                args[nxt],
+                args[after:],
+                metas[after:],
+                stdin_info=stdin_info,
+                depth=depth,
+            )
+            return True, bad, idx
         if kind == "req" and not sep:
             return False, False, after
         if kind == "ambig" and ambig_req and not sep:
-            return True, self.branch_wrapper("env", args, idx, depth), idx
+            bad = self.branch_wrapper(
+                "env", args, metas, idx, stdin_info=stdin_info, depth=depth
+            )
+            return True, bad, idx
         return False, False, nxt
 
-    def splice_env_split(self, raw_split, rest, depth):
+    def splice_env_split(self, raw_split, rest, rest_meta, *, stdin_info, depth):
         """Split raw_split per GNU env -S and enqueue spliced env command at depth+1."""
-        split_tokens, _ = split_env_string(raw_split)
-        return not self.enqueue_argv(["env", *split_tokens, *rest], depth + 1)
+        split_tokens, ok = split_env_string(raw_split)
+        if not ok:
+            return True
+        spliced_meta = [0] * (1 + len(split_tokens)) + list(rest_meta)
+        return not self.enqueue_stmt(
+            ["env", *split_tokens, *rest], stdin_info, depth + 1, spliced_meta
+        )
 
-    def branch_wrapper(self, prog, args, idx, depth):
+    def branch_wrapper(self, prog, args, metas, idx, *, stdin_info, depth):
         """Explore both 0-arg and 1-arg interpretations of an ambiguous prefix."""
-        nxt = idx + 1
-        after = idx + 2
-        ok1 = self.enqueue_argv([prog, *args[nxt:]], depth)
+        nxt, after = idx + 1, idx + 2
+        ok1 = self.enqueue_stmt(
+            [prog, *args[nxt:]], stdin_info, depth, [0, *metas[nxt:]]
+        )
         ok2 = True
         if after <= len(args):
-            ok2 = self.enqueue_argv([prog, *args[after:]], depth)
+            ok2 = self.enqueue_stmt(
+                [prog, *args[after:]], stdin_info, depth, [0, *metas[after:]]
+            )
         return not (ok1 and ok2)
 
-    def handle_flock(self, args, depth):
+    def handle_flock(self, args, metas, stdin_info, depth):
         """Unwrap flock options, <file> operand, and exact post-file -c/--command."""
         after_opts, branched, overflow = self.consume_wrapper_opts(
-            "flock", WRAPPER_SPECS["flock"], args, depth
+            "flock",
+            WRAPPER_SPECS["flock"],
+            args,
+            metas,
+            stdin_info=stdin_info,
+            depth=depth,
         )
         if branched:
             return overflow
@@ -3122,44 +3692,84 @@ class ShellWorklist:
         if after_file >= len(args):
             return False
         if args[after_file] in ("-c", "--command"):
+            if word_meta_at(metas, after_file) & META_BRACE:
+                return True
             return after_file + 1 < len(args) and not self.enqueue_raw(
                 args[after_file + 1], depth + 1
             )
-        return not self.enqueue_argv(args[after_file:], depth)
+        return not self.enqueue_stmt(
+            args[after_file:], stdin_info, depth, metas[after_file:]
+        )
 
-    def handle_wrapper(self, prog, spec, args, depth):
+    def handle_find(self, args, metas, depth):
+        """Extract -exec, -execdir, -ok and -okdir argv spans up to ; or +."""
+        idx = 0
+        while idx < len(args) and idx < SHELL_WORD_LIMIT:
+            if args[idx] not in FIND_EXEC_PREDICATES:
+                idx += 1
+                continue
+            start = idx + 1
+            end = start
+            while (
+                end < len(args)
+                and end < SHELL_WORD_LIMIT
+                and args[end] not in (";", "+")
+            ):
+                end += 1
+            if end > start and not self.enqueue_stmt(
+                args[start:end], (STDIN_NONE, ""), depth + 1, metas[start:end]
+            ):
+                return True
+            idx = end + 1
+        return False
+
+    def handle_wrapper(self, prog, spec, args, metas, *, stdin_info, depth):
         """Unwrap a generic wrapper command using its option specification."""
         after_opts, branched, overflow = self.consume_wrapper_opts(
-            prog, spec, args, depth
+            prog, spec, args, metas, stdin_info=stdin_info, depth=depth
         )
         if branched:
             return overflow
-        cmd_idx = after_opts + spec["pos"]
+        start = after_opts + spec["pos"]
+        cmd_idx = start
         while spec["assign"] and cmd_idx < len(args) and "=" in args[cmd_idx]:
             cmd_idx += 1
-        return cmd_idx < len(args) and not self.enqueue_argv(args[cmd_idx:], depth)
+        if start < cmd_idx and self.inspect_assign_tokens(
+            args[start:cmd_idx], metas[start:cmd_idx], depth
+        ):
+            return True
+        return cmd_idx < len(args) and not self.enqueue_stmt(
+            args[cmd_idx:], stdin_info, depth, metas[cmd_idx:]
+        )
 
-    def consume_wrapper_opts(self, prog, spec, args, depth):
+    def consume_wrapper_opts(self, prog, spec, args, metas, *, stdin_info, depth):
         """Advance past wrapper options until -- or the first positional operand."""
         idx = 0
         while idx < len(args) and idx < SHELL_WORD_LIMIT:
             tok = args[idx]
-            if spec["assign"] and not tok.startswith("-") and "=" in tok:
-                idx += 1
-                continue
             if tok == "--":
                 return idx + 1, False, False
+            if (word_meta_at(metas, idx) & META_BRACE) or (ENV_SPLIT_DOLLAR in tok):
+                return idx, True, True
+            if spec["assign"] and not tok.startswith("-") and "=" in tok:
+                nxt_i = idx + 1
+                if self.inspect_assign_tokens(args[idx:nxt_i], metas[idx:nxt_i], depth):
+                    return idx, True, True
+                idx = nxt_i
+                continue
             if not tok.startswith("-") or tok == "-":
                 return idx, False, False
             if spec["num"] and len(tok) > 1 and tok[1:].isdigit():
                 idx += 1
                 continue
-            branched, bad, idx = self.step_wrapper_opt(prog, spec, args, idx, depth)
+            branched, bad, idx = self.step_wrapper_opt(
+                prog, spec, args, metas, idx=idx, stdin_info=stdin_info, depth=depth
+            )
             if branched:
                 return idx, True, bad
         return len(args), False, False
 
-    def step_wrapper_opt(self, prog, spec, args, idx, depth):
+    def step_wrapper_opt(self, prog, spec, args, metas, *, idx, stdin_info, depth):
         """Advance idx past one long or short option on a generic wrapper."""
         tok = args[idx]
         if not tok.startswith("--"):
@@ -3170,8 +3780,181 @@ class ShellWorklist:
         if kind == "req" and not sep:
             return False, False, idx + 2
         if kind == "ambig" and ambig_req and not sep:
-            return True, self.branch_wrapper(prog, args, idx, depth), idx
+            bad = self.branch_wrapper(
+                prog, args, metas, idx, stdin_info=stdin_info, depth=depth
+            )
+            return True, bad, idx
         return False, False, idx + 1
+
+    def handle_git(self, args, metas, depth):
+        """Evaluate git global config overrides, shell subcommands and conflict flags."""
+        if has_env_split_expansion(args):
+            return True
+        sub_idx, sub, hit = self.scan_git_global_rules(args, metas, depth)
+        if hit or not sub:
+            return hit
+        sub_args, sub_meta = args[sub_idx:], metas[sub_idx:]
+        if self.inspect_git_shell_sub(sub, sub_args, sub_meta, depth):
+            return True
+        if self.mode != "conflict":
+            return False
+        triggered, _, _ = parse_conflict_subcommand(sub, sub_args, sub_meta)
+        return triggered
+
+    def scan_git_global_rules(self, args, metas, depth):
+        """Walk git global options, checking -c, --config-env, braces and budget."""
+        idx = 0
+        for _ in range(CONFLICT_LIMIT):
+            if idx >= len(args):
+                return len(args), "", False
+            if word_meta_at(metas, idx) & META_BRACE:
+                return len(args), "", True
+            tok = args[idx]
+            if tok == "--":
+                sub = args[idx + 1] if idx + 1 < len(args) else ""
+                bad = bool(
+                    idx + 1 < len(args) and (word_meta_at(metas, idx + 1) & META_BRACE)
+                )
+                return min(idx + 2, len(args)), sub, bad
+            if not tok.startswith("-") or tok == "-":
+                return idx + 1, tok, False
+            idx, hit = self.step_git_global_rule(args, metas, idx, depth)
+            if hit:
+                return len(args), "", True
+        return len(args), CONFLICT_EXHAUSTED_SUB, self.mode == "conflict"
+
+    def step_git_global_rule(self, args, metas, idx, depth):
+        """Advance past one git global option while checking -c and --config-env."""
+        tok = args[idx]
+        if tok.startswith("--"):
+            return self.step_git_global_rule_long(args, metas, idx)
+        for pos in range(1, len(tok)):
+            ch = tok[pos]
+            if ch == "C":
+                nxt_idx, _, _ = consume_git_bundle_val(args, idx, pos + 1)
+                return nxt_idx, False
+            if ch == "c":
+                nxt_idx, kv, bad = consume_git_bundle_val(args, idx, pos + 1)
+                val_idx = nxt_idx - 1
+                dyn = bool(word_meta_at(metas, val_idx) & (META_DYNAMIC | META_BRACE))
+                hit = (bad and self.mode == "conflict") or self.inspect_git_cfg_pair(
+                    kv, dyn, depth
+                )
+                return nxt_idx, hit
+        return idx + 1, False
+
+    def step_git_global_rule_long(self, args, metas, idx):
+        """Check long git global options, inspecting --config-env overrides."""
+        name, sep, val = args[idx][2:].partition("=")
+        canonical, kind, _ = resolve_long_option(GIT_GLOBAL_SPEC, name)
+        if canonical == "config-env":
+            if sep:
+                dyn = bool(word_meta_at(metas, idx) & META_DYNAMIC)
+                return idx + 1, self.inspect_git_cfg_env(val, dyn)
+            if idx + 1 >= len(args):
+                return idx + 1, self.mode == "conflict"
+            dyn = bool(word_meta_at(metas, idx + 1) & (META_DYNAMIC | META_BRACE))
+            return idx + 2, self.inspect_git_cfg_env(args[idx + 1], dyn)
+        step = 2 if kind == "req" and not sep else 1
+        return min(idx + step, len(args)), False
+
+    def inspect_git_cfg_pair(self, pair, dyn, depth):
+        """Inspect git -c KEY=VAL for alias definitions and pull.twohead=ours."""
+        key, sep, val = pair.partition("=")
+        lower = key.strip().lower()
+        if lower.startswith("alias."):
+            if not sep or dyn:
+                return True
+            target = val[1:] if val.startswith("!") else ("git " + val)
+            return not self.enqueue_raw(target, depth + 1)
+        if self.mode == "conflict" and lower == "pull.twohead":
+            return (not sep) or dyn or val.strip().lower() == "ours"
+        return False
+
+    def inspect_git_cfg_env(self, pair, dyn):
+        """Inspect git --config-env=KEY=ENVVAR overrides."""
+        if dyn:
+            return True
+        key, sep, _ = pair.partition("=")
+        lower = key.strip().lower()
+        if lower.startswith("alias."):
+            return True
+        return self.mode == "conflict" and ((not sep) or is_conflict_git_cfg_key(lower))
+
+    def inspect_git_shell_sub(self, sub, args, metas, depth):
+        """Enqueue shell commands from git rebase -x/--exec, submodule foreach, bisect."""
+        if sub == "rebase":
+            return self.enqueue_rebase_exec(args, depth)
+        if sub == "submodule":
+            return self.enqueue_submodule_foreach(args, depth)
+        if sub == "bisect" and len(args) > 1 and args[0] == "run":
+            return not self.enqueue_stmt(
+                args[1:], (STDIN_NONE, ""), depth + 1, metas[1:]
+            )
+        return False
+
+    def enqueue_rebase_exec(self, args, depth):
+        """Extract -x and --exec shell command strings from git rebase arguments."""
+        spec = GIT_SUBCOMMAND_SPECS["rebase"]
+        idx = 0
+        for _ in range(CONFLICT_LIMIT):
+            if idx >= len(args) or args[idx] == "--":
+                return False
+            tok = args[idx]
+            if tok.startswith("--"):
+                bad, idx = self.step_rebase_long_exec(spec, args, idx, depth)
+            elif len(tok) > 1 and tok.startswith("-"):
+                bad, idx = self.step_rebase_short_exec(spec, args, idx, depth)
+            else:
+                bad, idx = False, idx + 1
+            if bad:
+                return True
+        return False
+
+    def step_rebase_long_exec(self, spec, args, idx, depth):
+        """Inspect one long option on git rebase for --exec."""
+        name, sep, val = args[idx][2:].partition("=")
+        canonical, kind, _ = resolve_long_option(spec, name)
+        if canonical == "exec":
+            if sep:
+                return not self.enqueue_raw(val, depth + 1), idx + 1
+            if idx + 1 >= len(args):
+                return False, idx + 1
+            return not self.enqueue_raw(args[idx + 1], depth + 1), idx + 2
+        step = 2 if kind == "req" and not sep else 1
+        return False, idx + step
+
+    def step_rebase_short_exec(self, spec, args, idx, depth):
+        """Inspect one short option bundle on git rebase for -x."""
+        tok = args[idx]
+        for pos in range(1, len(tok)):
+            ch = tok[pos]
+            if ch == "x":
+                tail_pos = pos + 1
+                tail = tok[tail_pos:]
+                if tail:
+                    return not self.enqueue_raw(tail, depth + 1), idx + 1
+                if idx + 1 >= len(args):
+                    return False, idx + 1
+                return not self.enqueue_raw(args[idx + 1], depth + 1), idx + 2
+            if ch in spec["sr"]:
+                return False, idx + (2 if pos + 1 == len(tok) else 1)
+        return False, idx + 1
+
+    def enqueue_submodule_foreach(self, args, depth):
+        """Extract the shell command passed to git submodule foreach."""
+        idx = 0
+        while idx < len(args) and idx < CONFLICT_LIMIT and args[idx].startswith("-"):
+            idx += 1
+        if idx >= len(args) or args[idx] != "foreach":
+            return False
+        idx += 1
+        while idx < len(args) and idx < CONFLICT_LIMIT and args[idx].startswith("-"):
+            if args[idx] == "--":
+                idx += 1
+                break
+            idx += 1
+        return idx < len(args) and not self.enqueue_raw(" ".join(args[idx:]), depth + 1)
 
 
 def matches_conflict_side(raw_command):
@@ -3195,13 +3978,15 @@ def matches_privilege_command(raw_command):
 def argv_list_matches_conflict(cmds):
     """Report whether any pre-split argv command invokes whole-side Git conflict resolution."""
     worklist = ShellWorklist("conflict")
-    for cmd in cmds[:SHELL_WORK_LIMIT]:
-        worklist.enqueue_argv(cmd, 0)
+    if not all(worklist.enqueue_argv(cmd, 0) for cmd in cmds):
+        return True
     return worklist.run()
 
 
 def git_argv_triggers_conflict(args):
     """Report whether git arguments select a conflict-side subcommand option."""
+    if has_env_split_expansion(args):
+        return True
     sub, sub_args, _, _ = parse_git_conflict_global(args, "")
     triggered, _, _ = parse_conflict_subcommand(sub, sub_args)
     return triggered
@@ -3248,7 +4033,7 @@ class ConflictTokens:
                 break
             if not self.step():
                 return None
-        if self.quote or not self.flush_statement():
+        if self.pos < len(self.command) or self.quote or not self.flush_statement():
             return None
         return self.statements
 
@@ -3413,11 +4198,12 @@ def allows_generated_conflict_side(command, cwd=""):
 
 
 def resolve_initial_conflict_dir(cwd):
-    """Resolve the hook input cwd or fall back to the process working directory."""
+    """Resolve the hook input cwd physically or fall back to the process cwd."""
     try:
-        return os.path.abspath(cwd if cwd else os.getcwd())
+        resolved = os.path.realpath(cwd if cwd else os.getcwd(), strict=True)
     except OSError:
         return ""
+    return resolved if os.path.isdir(resolved) else ""
 
 
 def evaluate_conflict_statement(tokens, current_dir):
@@ -3430,9 +4216,13 @@ def evaluate_conflict_statement(tokens, current_dir):
     if cmd in ("cd", "pushd", "popd"):
         return current_dir, True, False
     if not is_conflict_git_program(cmd):
-        has_git = argv_list_matches_conflict([tokens]) or any(
-            is_conflict_git_program(tok) or is_env_split_option_token(tok)
-            for tok in rest[:CONFLICT_LIMIT]
+        has_git = (
+            len(rest) > CONFLICT_LIMIT
+            or argv_list_matches_conflict([tokens])
+            or any(
+                is_conflict_git_program(tok) or is_env_split_option_token(tok)
+                for tok in rest
+            )
         )
         return current_dir, has_git, False
     return evaluate_git_conflict_call(rest, current_dir, stmt_dir)
@@ -3440,8 +4230,8 @@ def evaluate_conflict_statement(tokens, current_dir):
 
 def conflict_git_declaration(cmd, args):
     """Refuse bare exports and assignments affecting later calls."""
-    return cmd in ("export", "declare", "typeset", "readonly") and any(
-        arg.startswith("GIT_") for arg in args[:CONFLICT_LIMIT]
+    return cmd in ("export", "declare", "typeset", "readonly") and (
+        len(args) > CONFLICT_LIMIT or any(arg.startswith("GIT_") for arg in args)
     )
 
 
@@ -3469,7 +4259,7 @@ def unwrap_conflict_prelude(tokens, base_dir):
     idx = 0
     for _ in range(CONFLICT_LIMIT):
         if idx >= len(tokens):
-            break
+            return "", [], directory, tainted
         tok = tokens[idx]
         name = conflict_assignment_name(tok)
         if name:
@@ -3485,7 +4275,7 @@ def unwrap_conflict_prelude(tokens, base_dir):
             continue
         nxt = idx + 1
         return tok, tokens[nxt:], directory, tainted
-    return "", [], directory, tainted
+    return "", [], "", True
 
 
 def conflict_assignment_name(token):
@@ -3503,7 +4293,7 @@ def consume_conflict_env(tokens, start, base_dir):
     idx = start
     for _ in range(CONFLICT_LIMIT):
         if idx >= len(tokens):
-            break
+            return len(tokens), directory, tainted
         tok = tokens[idx]
         if tok == "--":
             return idx + 1, directory, tainted
@@ -3516,7 +4306,7 @@ def consume_conflict_env(tokens, start, base_dir):
             return idx, directory, tainted
         idx, directory, bad = step_conflict_env_option(tokens, idx, directory)
         tainted |= bad
-    return len(tokens), directory, tainted
+    return len(tokens), "", True
 
 
 def step_conflict_env_option(tokens, idx, directory):
@@ -3548,32 +4338,42 @@ def separate_conflict_env_option(tokens, idx, directory):
 
 
 def resolve_conflict_cd(args, base_dir):
-    """Resolve a static cd destination or return empty string when unresolved."""
+    """Resolve a static cd destination when lexical and physical paths agree."""
     items = args[1:] if args and args[0] == "--" else args
     if len(items) != 1 or items[0] in ("", "-"):
         return ""
-    return join_conflict_dir(base_dir, items[0])
+    physical = join_conflict_dir(base_dir, items[0])
+    if not physical:
+        return ""
+    raw = items[0] if os.path.isabs(items[0]) else os.path.join(base_dir, items[0])
+    lexical = os.path.normpath(raw)
+    if os.path.normcase(physical) != os.path.normcase(lexical):
+        return ""
+    return physical
 
 
 def join_conflict_dir(base_dir, target):
-    """Join target onto base_dir, refusing unresolved shell characters."""
+    """Resolve target physically from base_dir, refusing unresolved hops."""
     if not base_dir or not target or target.startswith("~"):
         return ""
     if any(ch in "$\x60*?[]{}\x00\r\n" for ch in target):
         return ""
-    if os.path.isabs(target):
-        return os.path.normpath(target)
-    return os.path.normpath(os.path.join(base_dir, target))
+    candidate = target if os.path.isabs(target) else os.path.join(base_dir, target)
+    try:
+        resolved = os.path.realpath(candidate, strict=True)
+    except OSError:
+        return ""
+    return resolved if os.path.isdir(resolved) else ""
 
 
 def parse_git_conflict_global(tokens, base_dir):
-    """Consume git global options, chaining -C paths and marking unsafe flags."""
+    """Consume git global options, chaining physical -C hops and failing closed on budget."""
     directory = base_dir
     tainted = False
     idx = 0
     for _ in range(CONFLICT_LIMIT):
         if idx >= len(tokens):
-            break
+            return "", [], directory, tainted
         tok = tokens[idx]
         nxt = idx + 1
         after = idx + 2
@@ -3584,7 +4384,7 @@ def parse_git_conflict_global(tokens, base_dir):
             return sub, tokens[after:], directory, True
         idx, directory, bad = step_git_conflict_global(tokens, idx, directory)
         tainted |= bad
-    return "", [], directory, tainted
+    return CONFLICT_EXHAUSTED_SUB, [], "", True
 
 
 def step_git_conflict_global(tokens, idx, directory):
@@ -3636,62 +4436,67 @@ def consume_git_bundle_val(tokens, idx, pos):
 
 
 def is_tainted_git_config(pair):
-    """Refuse git -c overrides that redirect attributes or working tree roots."""
+    """Refuse git -c overrides that redirect attributes, roots, aliases or strategy."""
     key, sep, _ = pair.partition("=")
     if not sep or not key:
         return True
-    lower = key.strip().lower()
-    return lower in CONFLICT_TAINTED_CFG or lower.startswith(("attr.", "includeif."))
+    return is_conflict_git_cfg_key(key)
 
 
-def parse_conflict_subcommand(sub, args):
+def parse_conflict_subcommand(sub, args, metas=()):
     """Classify a git subcommand and extract path operands on conflict flags."""
+    if sub == CONFLICT_EXHAUSTED_SUB:
+        return True, [], False
     if sub in STRATEGY_SUBCOMMANDS:
-        return parse_conflict_strategy(sub, args), [], False
+        return parse_conflict_strategy(sub, args, metas), [], False
     if sub in ("checkout", "restore"):
-        return parse_conflict_checkout_restore(sub, args)
+        return parse_conflict_checkout_restore(sub, args, metas)
     if sub == "checkout-index":
-        return parse_conflict_checkout_index(args)
+        return parse_conflict_checkout_index(args, metas)
     return False, [], True
 
 
-def parse_conflict_strategy(sub, args):
-    """Parse merge/pull/rebase/cherry-pick/revert against GIT_SUBCOMMAND_SPECS."""
+def parse_conflict_strategy(sub, args, metas=()):
+    """Parse merge/pull/rebase/cherry-pick/revert with brace and dynamic checks."""
     spec = GIT_SUBCOMMAND_SPECS[sub]
     idx = 0
     for _ in range(CONFLICT_LIMIT):
         if idx >= len(args):
-            break
+            return False
         tok = args[idx]
         if tok == "--":
             return False
+        if word_meta_at(metas, idx) & META_BRACE:
+            return True
         if not tok.startswith("-") or tok == "-":
             idx += 1
             continue
         if tok.startswith("--"):
-            hit, idx = step_strategy_long(spec, args, idx)
+            hit, idx = step_strategy_long(spec, args, metas, idx)
         else:
-            hit, idx = step_strategy_short(spec, args, idx)
+            hit, idx = step_strategy_short(spec, args, metas, idx)
         if hit:
             return True
-    return False
+    return idx < len(args)
 
 
-def step_strategy_long(spec, args, idx):
-    """Resolve one long option on a strategy subcommand, consuming values including --."""
+def step_strategy_long(spec, args, metas, idx):
+    """Resolve one long option on a strategy subcommand, refusing ours or dynamic."""
     name, sep, val = args[idx][2:].partition("=")
     canonical, kind, _ = resolve_long_option(spec, name)
     if canonical == "strategy":
         if sep:
-            return val == "ours", idx + 1
+            dyn = bool(word_meta_at(metas, idx) & META_DYNAMIC)
+            return val == "ours" or dyn, idx + 1
         if idx + 1 < len(args):
-            return args[idx + 1] == "ours", idx + 2
+            dyn = bool(word_meta_at(metas, idx + 1) & META_DYNAMIC)
+            return args[idx + 1] == "ours" or dyn, idx + 2
         return False, idx + 1
     step = 2 if kind == "req" and not sep else 1
     return False, idx + step
 
 
-def step_strategy_short(spec, args, idx):
+def step_strategy_short(spec, args, metas, idx):
     """Scan a single-dash bundle letter by letter on a strategy subcommand."""
     tok = args[idx]
     strategy_req = "s" in spec["sr"]
@@ -3702,7 +4507,7 @@ def step_strategy_short(spec, args, idx):
                 if is_signoff_ours_tail(tok, pos, args, idx):
                     return True, idx + 1
                 continue
-            return check_required_short_strategy(tok, pos, args, idx)
+            return check_required_short_strategy(tok, pos, args, metas, idx)
         if ch in spec["sr"]:
             return False, idx + (2 if pos + 1 == len(tok) else 1)
         if ch in spec["so"] and pos + 1 < len(tok):
@@ -3710,13 +4515,15 @@ def step_strategy_short(spec, args, idx):
     return False, idx + 1
 
 
-def check_required_short_strategy(tok, pos, args, idx):
+def check_required_short_strategy(tok, pos, args, metas, idx):
     """Handle -s when it takes a required strategy value (merge/pull/rebase)."""
     tail_pos = pos + 1
     if tail_pos < len(tok):
-        return tok[tail_pos:] == "ours", idx + 1
+        dyn = bool(word_meta_at(metas, idx) & META_DYNAMIC)
+        return tok[tail_pos:] == "ours" or dyn, idx + 1
     if idx + 1 < len(args):
-        return args[idx + 1] == "ours", idx + 2
+        dyn = bool(word_meta_at(metas, idx + 1) & META_DYNAMIC)
+        return args[idx + 1] == "ours" or dyn, idx + 2
     return False, idx + 1
 
 
@@ -3728,33 +4535,37 @@ def is_signoff_ours_tail(tok, pos, args, idx):
     return idx + 1 < len(args) and args[idx + 1] == "ours"
 
 
-def scan_conflict_path_subcommand(args, step_opt):
+def scan_conflict_path_subcommand(args, metas, step_opt):
     """Scan options and path operands of path-scoped Git conflict subcommands."""
     after_sep, triggered, valid = False, False, True
     operands = []
     idx = 0
     for _ in range(CONFLICT_LIMIT):
         if idx >= len(args):
-            break
+            return triggered, operands, valid
         tok = args[idx]
         if not after_sep and tok == "--":
             after_sep = True
             idx += 1
+        elif not after_sep and (word_meta_at(metas, idx) & META_BRACE):
+            return True, [], False
         elif not after_sep and tok.startswith("-") and tok != "-":
-            trig, ok, idx = step_opt(args, idx)
+            trig, ok, idx = step_opt(args, metas, idx)
             triggered = triggered or trig
             valid = valid and ok
         else:
             operands.append(tok)
             idx += 1
+    if idx < len(args):
+        return True, [], False
     return triggered, operands, valid
 
 
-def parse_conflict_checkout_restore(sub, args):
+def parse_conflict_checkout_restore(sub, args, metas=()):
     """Parse git checkout or restore for --ours/--theirs and path operands."""
     spec = GIT_SUBCOMMAND_SPECS[sub]
     return scan_conflict_path_subcommand(
-        args, lambda argv, i: step_checkout_restore_opt(sub, spec, argv, i)
+        args, metas, lambda argv, _, i: step_checkout_restore_opt(sub, spec, argv, i)
     )
 
 
@@ -3798,12 +4609,12 @@ def step_checkout_restore_short(sub, spec, tok, idx):
     return triggered, valid, idx + 1
 
 
-def parse_conflict_checkout_index(args):
+def parse_conflict_checkout_index(args, metas=()):
     """Parse git checkout-index for --stage=2/3 and path operands."""
-    return scan_conflict_path_subcommand(args, classify_checkout_index_flag)
+    return scan_conflict_path_subcommand(args, metas, classify_checkout_index_flag)
 
 
-def classify_checkout_index_flag(args, idx):
+def classify_checkout_index_flag(args, metas, idx):
     """Inspect one git checkout-index option token against GIT_SUBCOMMAND_SPECS."""
     tok = args[idx]
     if not tok.startswith("--"):
@@ -3813,20 +4624,24 @@ def classify_checkout_index_flag(args, idx):
     name, sep, val = tok[2:].partition("=")
     canonical, kind, _ = resolve_long_option(spec, name)
     if canonical == "stage":
-        return step_checkout_index_stage(args, idx, sep, val)
+        return step_checkout_index_stage(args, metas, idx, sep=sep, val=val)
     if not sep and canonical in CONFLICT_INDEX_SAFE_LONG:
         return False, True, idx + 1
     step = 2 if kind == "req" and not sep else 1
     return False, False, idx + step
 
 
-def step_checkout_index_stage(args, idx, sep, val):
+def step_checkout_index_stage(args, metas, idx, *, sep, val):
     """Resolve --stage=<n> or --stage <n> on git checkout-index."""
     if sep:
+        if word_meta_at(metas, idx) & META_DYNAMIC:
+            return True, False, idx + 1
         trig, ok = classify_stage_value(val)
         return trig, ok, idx + 1
     if idx + 1 >= len(args):
         return True, False, idx + 1
+    if word_meta_at(metas, idx + 1) & META_DYNAMIC:
+        return True, False, idx + 2
     trig, ok = classify_stage_value(args[idx + 1])
     return trig, ok, idx + 2
 
@@ -3848,20 +4663,23 @@ def valid_conflict_operand(directory, operand):
 
 
 def all_operands_linguist_generated(directory, operands):
-    """Verify every operand resolves to linguist-generated set or true in directory."""
+    """Verify every operand matches its exact index entry and linguist-generated attribute."""
     if not operands or len(operands) > CONFLICT_LIMIT or not os.path.isdir(directory):
         return False
-    if not all(
-        valid_conflict_operand(directory, op) for op in operands[:CONFLICT_LIMIT]
-    ):
+    if not all(valid_conflict_operand(directory, op) for op in operands):
+        return False
+    if not operands_match_git_index(directory, operands):
         return False
     stdout = run_conflict_check_attr(directory, operands)
-    if not stdout:
-        return False
+    return bool(stdout) and check_linguist_attr_records(stdout, operands)
+
+
+def check_linguist_attr_records(stdout, operands):
+    """Verify NUL-delimited git check-attr records mark every operand linguist-generated."""
     fields = stdout.decode("utf-8", errors="replace").split("\x00")
     if len(fields) != 3 * len(operands) + 1 or fields[-1] != "":
         return False
-    for index, operand in enumerate(operands[:CONFLICT_LIMIT]):
+    for index, operand in enumerate(operands):
         base = 3 * index
         if (
             fields[base] != operand
@@ -3870,6 +4688,28 @@ def all_operands_linguist_generated(directory, operands):
         ):
             return False
     return True
+
+
+def operands_match_git_index(directory, operands):
+    """Verify git ls-files resolves operands solely to the operands themselves."""
+    stdout = run_conflict_git_probe(
+        directory,
+        [
+            "ls-files",
+            "-z",
+            "--cached",
+            "--deduplicate",
+            "--error-unmatch",
+            "--",
+            *operands,
+        ],
+    )
+    if not stdout or not stdout.endswith(b"\x00"):
+        return False
+    entries = stdout[:-1].decode("utf-8", errors="replace").split("\x00")
+    if len(entries) > CONFLICT_LIMIT:
+        return False
+    return set(entries) == set(operands)
 
 
 def conflict_probe_environment():
@@ -3887,8 +4727,8 @@ def conflict_probe_environment():
     }
 
 
-def run_conflict_check_attr(directory, operands):
-    """Match util.GitProbeArgs for this read, in conflict_probe_environment."""
+def run_conflict_git_probe(directory, git_args):
+    """Run an isolated read-only git probe in conflict_probe_environment."""
     environment = conflict_probe_environment()
     try:
         result = subprocess.run(
@@ -3898,11 +4738,7 @@ def run_conflict_check_attr(directory, operands):
                 "core.fsmonitor=false",
                 "-c",
                 "core.hooksPath=" + os.devnull,
-                "check-attr",
-                "-z",
-                "linguist-generated",
-                "--",
-                *operands,
+                *git_args,
             ],
             cwd=directory,
             env=environment,
@@ -3918,6 +4754,13 @@ def run_conflict_check_attr(directory, operands):
     if max(len(result.stdout), len(result.stderr)) > CONFLICT_ATTR_BYTES:
         return b""
     return result.stdout
+
+
+def run_conflict_check_attr(directory, operands):
+    """Match util.GitProbeArgs for this read, in conflict_probe_environment."""
+    return run_conflict_git_probe(
+        directory, ["check-attr", "-z", "linguist-generated", "--", *operands]
+    )
 
 
 `
@@ -4282,7 +5125,7 @@ func warnPreservedCheckpoint(s *adoptSession, ready, written bool) {
 // TestPriorEvasionHookDigests_Boundary_CurrentRenderingRecorded fails until a changed rendering
 // is recorded here, so the next release still refreshes it (evasion_prior_test.go).
 var priorEvasionHookDigests = map[string]string{
-	"52ad212cdfeb15547919534c5dfcd483ad58f75aaa5fef92f2735bc6da47df92": "pure-Python POSIX word splitter and option-table argv evaluation without shlex",
+	"ecd373eaa2621d536fc10bed74dee482ffaa21c6a6e8f80afcf0300145cf0671": "pure-Python POSIX word splitter and option-table argv evaluation without shlex",
 	"efd684e3c5df8832aa0776b2c0d65b136bd810cca43ab0abc5d423555578a14e": "refuse whole-side conflict resolution on non-generated paths",
 	"6c6f93592ceb1781566f9862c45fc645c59bf8d232074797c1f27ffd3d67691c": "refuse commit/am argument lists with runtime splitting",
 	"07b82432098bf77cfbaa590d926183831786af235b577a2a8ca9f9d1e68056aa": "splitting Git option values retain uncertainty before the subcommand",

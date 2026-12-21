@@ -1268,10 +1268,13 @@ for byte in `.config/agent/hooks/block_evasion.py` and rendered into adopted int
   Git uses `-s` for sign-off on `cherry-pick` and `revert`. The guard allows ordinary sign-off
   such as `cherry-pick -s HEAD` and still refuses bundles ending in `s ours` or `sours`.
 
-Both conflict-side and privilege rules lex the raw command into shell words first
-(`LexShellCommands` via `mvdan.cc/sh/v3/syntax` in `internal/agenthook/shell_lex.go`, and
-`lex_shell_commands` via POSIX `shlex` with punctuation characters in
-`.config/agent/hooks/block_evasion.py` and `internal/adopt/hooks.go`), resolving single, double
+Both conflict-side and privilege rules lex the command into shell words.
+Go's `LexShellCommands` uses `mvdan.cc/sh/v3/syntax` in
+`internal/agenthook/shell_lex.go`. In `.config/agent/hooks/block_evasion.py`
+and its template in `internal/adopt/hooks.go`, `lex_shell_commands` calls
+`lex_shell_statements`, which uses `ShellStatementBuilder.build` to split
+words with the bounded pure-Python `PosixWordSplitter`.
+Both implementations resolve single, double
 and ANSI-C `$'...'` quotes, backslash escapes, line continuations and adjacent concatenation
 (`-s'ours'`, `"--strategy"=ours`) before matching whole command words (so substrings inside words
 such as `digit` or `tiramisu` never match). Each Git subcommand and launcher parses `argv`

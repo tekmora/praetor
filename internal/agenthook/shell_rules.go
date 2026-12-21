@@ -5,6 +5,7 @@
 package agenthook
 
 import (
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -25,11 +26,17 @@ var (
 	posixShellPrograms = []string{
 		"sh", "bash", "dash", "ash", "ksh", "zsh", "mksh",
 	}
+	explicitStdinPaths = []string{
+		"/dev/stdin", "/dev/fd/0", "/proc/self/fd/0",
+	}
 	directPrivilegePrograms = []string{
 		"sudo", "doas", "pkexec", "run0",
 	}
-	conflictSubcommandNames = []string{
-		"checkout", "restore", "merge", "pull", "rebase", "cherry-pick", "revert",
+	shellDeclBuiltins = []string{
+		"export", "declare", "typeset", "readonly",
+	}
+	findExecPredicates = []string{
+		"-exec", "-execdir", "-ok", "-okdir",
 	}
 	quoteStripReplacer = strings.NewReplacer(
 		"\\\r\n", "",
@@ -38,11 +45,25 @@ var (
 		"\"", "",
 		"\\", "",
 	)
+	quotePathReplacer = strings.NewReplacer(
+		"\\\r\n", "",
+		"\\\n", "",
+		"'", "",
+		"\"", "",
+		"\\", "/",
+	)
+	nestWordPattern     = regexp.MustCompile(`\b(?:eval|sh|bash|dash|ash|ksh|zsh|mksh|flock|busybox)\b`)
+	conflictWordPattern = regexp.MustCompile(`\b(?:checkout|restore|merge|pull|rebase|cherry|revert|submodule|bisect|config)\b`)
+	privWordPattern     = regexp.MustCompile(`\b(?:sudo|doas|pkexec|run0|su)\b`)
+	gitWordPattern      = regexp.MustCompile(`\bgit\b`)
+	envWordPattern      = regexp.MustCompile(`\benv\b`)
 )
 
 type shellWorkItem struct {
 	argv  []string
+	meta  []uint8
 	raw   string
+	stdin shellStdin
 	depth int
 	isRaw bool
 }
@@ -88,59 +109,98 @@ func matchedPrivilegeProgram(rawCommand string) string {
 // argvListMatchesConflict evaluates pre-split argv commands for conflict-side Git invocations.
 func argvListMatchesConflict(cmds [][]string) bool {
 	wl := shellWorklist{mode: ruleConflict}
-	for i := 0; i < len(cmds) && len(wl.items) < maxShellWorkItems; i++ {
-		wl.items = append(wl.items, shellWorkItem{argv: cmds[i], depth: 0})
+	for i := 0; i < len(cmds); i++ {
+		if !wl.enqueueArgv(cmds[i], 0) {
+			return true
+		}
 	}
 	return wl.run()
 }
 
-// mayMatchConflictSide applies a fast unquoted-substring prefilter before invoking the shell parser.
+// mayMatchConflictSide applies a fast word-bounded prefilter before invoking the shell parser.
 func mayMatchConflictSide(raw string) bool {
 	flat := quoteStripReplacer.Replace(raw)
-	if hasShellNestTrigger(raw, flat) {
+	pathFlat := quotePathReplacer.Replace(raw)
+	if hasShellNestTrigger(raw, flat, pathFlat) || strings.Contains(flat, "GIT_CONFIG") {
 		return true
 	}
-	if !strings.Contains(flat, "git") {
+	if !matchesAnyView(flat, pathFlat, gitWordPattern) {
 		return false
 	}
-	for _, sub := range conflictSubcommandNames {
-		if strings.Contains(flat, sub) {
-			return true
-		}
-	}
-	return false
+	return matchesAnyView(flat, pathFlat, conflictWordPattern) || strings.Contains(flat, "alias.")
 }
 
-// mayMatchPrivilegeCommand applies a fast unquoted-substring prefilter for privilege escalators.
+// mayMatchPrivilegeCommand applies a fast word-bounded prefilter for privilege escalators.
 func mayMatchPrivilegeCommand(raw string) bool {
 	flat := quoteStripReplacer.Replace(raw)
-	if hasShellNestTrigger(raw, flat) {
+	pathFlat := quotePathReplacer.Replace(raw)
+	if hasShellNestTrigger(raw, flat, pathFlat) || matchesAnyView(flat, pathFlat, privWordPattern) {
 		return true
 	}
-	for _, name := range []string{"doas", "pkexec", "run0", "su"} {
-		if strings.Contains(flat, name) {
+	return matchesAnyView(flat, pathFlat, gitWordPattern) && strings.Contains(flat, "config") && strings.Contains(flat, "alias.")
+}
+
+// matchesAnyView reports whether re matches either the escape-collapsed or path-normalized text view.
+func matchesAnyView(flat, pathFlat string, re *regexp.Regexp) bool {
+	return re.MatchString(flat) || (pathFlat != flat && re.MatchString(pathFlat))
+}
+
+// hasShellNestTrigger reports whether raw or normalized text views may invoke nested command lexing.
+func hasShellNestTrigger(raw, flat, pathFlat string) bool {
+	if strings.Contains(raw, "$'") || hasUnquotedBraceCandidate(raw) {
+		return true
+	}
+	if matchesAnyView(flat, pathFlat, nestWordPattern) {
+		return true
+	}
+	return matchesAnyView(flat, pathFlat, envWordPattern) && (strings.Contains(flat, "S") || strings.Contains(flat, "--s"))
+}
+
+// hasUnquotedBraceCandidate reports whether raw contains an unquoted '{' outside ${...} alongside ',' or '..'.
+func hasUnquotedBraceCandidate(raw string) bool {
+	if !hasBraceCandidateMarkers(raw) {
+		return false
+	}
+	var quote byte
+	for i := 0; i < len(raw); i++ {
+		if quote != 0 {
+			i, quote = stepQuotedBraceScan(raw, i, quote)
+			continue
+		}
+		ch := raw[i]
+		if ch == '\'' || ch == '"' {
+			quote = ch
+		} else if ch == '\\' {
+			i++
+		} else if ch == '{' && (i == 0 || raw[i-1] != '$') {
 			return true
 		}
 	}
 	return false
 }
 
-// hasShellNestTrigger reports whether raw or quote-stripped flat may invoke nested command lexing.
-func hasShellNestTrigger(raw, flat string) bool {
-	if strings.Contains(raw, "$'") {
-		return true
+// hasBraceCandidateMarkers checks whether raw contains '{', '}' and either ',' or '..'.
+func hasBraceCandidateMarkers(raw string) bool {
+	return strings.Contains(raw, "{") && strings.Contains(raw, "}") &&
+		(strings.Contains(raw, ",") || strings.Contains(raw, ".."))
+}
+
+// stepQuotedBraceScan advances one index inside single or double quotes while respecting \" and \\.
+func stepQuotedBraceScan(raw string, idx int, quote byte) (int, byte) {
+	ch := raw[idx]
+	if ch == '\\' && quote == '"' {
+		return idx + 1, quote
 	}
-	for _, kw := range []string{"eval", "sh", "flock"} {
-		if strings.Contains(flat, kw) {
-			return true
-		}
+	if ch == quote {
+		return idx, 0
 	}
-	return strings.Contains(flat, "env") && (strings.Contains(flat, "S") || strings.Contains(flat, "--s"))
+	return idx, quote
 }
 
 // run processes the bounded iterative worklist without recursion (HISS-01).
 func (w *shellWorklist) run() bool {
-	for head := 0; head < len(w.items) && head < maxShellWorkItems; head++ {
+	head := 0
+	for ; head < len(w.items) && head < maxShellWorkItems; head++ {
 		item := w.items[head]
 		if item.depth > MaxShellNestDepth {
 			w.matched = "nested-shell-depth"
@@ -153,34 +213,72 @@ func (w *shellWorklist) run() bool {
 			}
 			continue
 		}
-		if w.inspectArgv(item.argv, item.depth) {
+		if w.inspectArgv(item.argv, item.meta, item.stdin, item.depth) {
 			return true
 		}
+	}
+	if head < len(w.items) {
+		w.matched = "worklist-bound"
+		return true
 	}
 	return false
 }
 
-// expandRawItem lexes item.raw and enqueues its extracted simple commands at item.depth.
+// expandRawItem lexes item.raw and enqueues its extracted simple commands, failing closed when incomplete.
 func (w *shellWorklist) expandRawItem(item shellWorkItem) bool {
-	cmds, _ := LexShellCommands(item.raw)
-	for i := 0; i < len(cmds); i++ {
-		if !w.enqueueArgv(cmds[i], item.depth) {
+	stmts, complete := lexShellStatements(item.raw)
+	if !complete {
+		return false
+	}
+	for i := 0; i < len(stmts); i++ {
+		if !w.enqueueStmtMeta(stmts[i].argv, stmts[i].meta, stmts[i].stdin, item.depth) {
 			return false
 		}
 	}
 	return true
 }
 
-// enqueueArgv appends a non-empty argv item or returns false when the worklist bound is exceeded.
+// enqueueArgv appends a non-empty argv item without stdin metadata or returns false on bound overflow.
 func (w *shellWorklist) enqueueArgv(argv []string, depth int) bool {
+	return w.enqueueStmtMeta(argv, nil, shellStdin{}, depth)
+}
+
+// enqueueStmtMeta appends a non-empty argv item with word metadata and stdin or returns false on overflow.
+func (w *shellWorklist) enqueueStmtMeta(argv []string, meta []uint8, in shellStdin, depth int) bool {
 	if len(argv) == 0 {
 		return true
 	}
-	if len(w.items) >= maxShellWorkItems {
+	if len(argv) > maxLexWords || len(w.items) >= maxShellWorkItems {
 		return false
 	}
-	w.items = append(w.items, shellWorkItem{argv: argv, depth: depth})
+	w.items = append(w.items, shellWorkItem{argv: argv, meta: meta, stdin: in, depth: depth})
 	return true
+}
+
+// sliceMeta returns meta[start:] when start is in range, or nil otherwise.
+func sliceMeta(meta []uint8, start int) []uint8 {
+	if start >= 0 && start < len(meta) {
+		return meta[start:]
+	}
+	return nil
+}
+
+// sliceMetaRange returns meta[start:end] clamped safely to meta's length.
+func sliceMetaRange(meta []uint8, start, end int) []uint8 {
+	if start < 0 || start >= len(meta) || end <= start {
+		return nil
+	}
+	return meta[start:min(end, len(meta))]
+}
+
+// hasBraceMeta reports whether any element in meta carries wordMetaBrace.
+func hasBraceMeta(meta []uint8) bool {
+	for i := 0; i < len(meta) && i < maxLexWords; i++ {
+		if meta[i]&wordMetaBrace != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // enqueueRaw appends a nested raw shell string at depth or returns false on worklist overflow.
@@ -193,44 +291,130 @@ func (w *shellWorklist) enqueueRaw(raw string, depth int) bool {
 }
 
 // inspectArgv strips leading assignments/keywords and evaluates one simple command argv.
-func (w *shellWorklist) inspectArgv(words []string, depth int) bool {
+func (w *shellWorklist) inspectArgv(words []string, meta []uint8, in shellStdin, depth int) bool {
 	idx := skipShellCommandPrelude(words)
+	if w.inspectAssignmentTokens(words[:idx], sliceMetaRange(meta, 0, idx), depth) {
+		return true
+	}
 	if idx >= len(words) {
 		return false
 	}
+	if strings.Contains(words[idx], envSplitDollarMarker) || wordMetaAt(meta, idx)&wordMetaBrace != 0 {
+		w.matched = "dynamic-command"
+		return true
+	}
 	prog := commandName(words[idx])
 	args := words[idx+1:]
-	if slices.Contains(directPrivilegePrograms, prog) {
-		if w.mode == rulePrivilege {
-			w.matched = prog
-			return true
-		}
+	argMeta := sliceMeta(meta, idx+1)
+	if slices.Contains(shellDeclBuiltins, prog) && w.inspectAssignmentTokens(args, argMeta, depth) {
+		return true
 	}
-	return w.dispatchProgram(prog, args, depth)
+	if slices.Contains(directPrivilegePrograms, prog) && w.mode == rulePrivilege {
+		w.matched = prog
+		return true
+	}
+	return w.dispatchProgram(prog, args, argMeta, in, depth)
 }
 
-// dispatchProgram routes prog to nested shell, su, git, env, flock or generic wrapper handlers.
-func (w *shellWorklist) dispatchProgram(prog string, args []string, depth int) bool {
+// dispatchProgram routes prog to nested shell, su, git, env, flock, find, busybox or wrapper handlers.
+func (w *shellWorklist) dispatchProgram(prog string, args []string, meta []uint8, in shellStdin, depth int) bool {
 	switch {
 	case prog == "eval":
 		return w.handleEval(args, depth)
 	case slices.Contains(posixShellPrograms, prog):
-		return w.handlePosixShell(args, depth)
+		return w.handlePosixShell(args, meta, in, depth)
 	case prog == "su":
-		return w.handleSu(args, depth)
+		return w.handleSu(args, meta, depth)
 	case isConflictGitProgram(prog):
-		return w.mode == ruleConflict && gitArgvTriggersConflict(args)
+		return w.handleGit(args, meta, depth)
 	case prog == "env":
-		return w.handleEnv(args, depth)
+		return w.handleEnv(args, meta, in, depth)
 	case prog == "flock":
-		return w.handleFlock(args, depth)
+		return w.handleFlock(args, meta, in, depth)
 	default:
-		spec, ok := wrapperSpecs[prog]
-		if !ok {
-			return false
-		}
-		return w.handleGenericWrapper(prog, spec, args, depth)
+		return w.dispatchAuxLauncher(prog, args, meta, in, depth)
 	}
+}
+
+// dispatchAuxLauncher routes find, busybox, and generic option-table wrappers.
+func (w *shellWorklist) dispatchAuxLauncher(prog string, args []string, meta []uint8, in shellStdin, depth int) bool {
+	switch prog {
+	case "find":
+		return w.handleFind(args, meta, depth)
+	case "busybox":
+		return w.handleBusybox(args, meta, in, depth)
+	}
+	spec, ok := wrapperSpecs[prog]
+	if !ok {
+		return false
+	}
+	return w.handleGenericWrapper(prog, spec, args, meta, in, depth)
+}
+
+// inspectAssignmentTokens checks inline or declaration GIT_CONFIG_* assignments for conflict or shell aliases.
+func (w *shellWorklist) inspectAssignmentTokens(tokens []string, meta []uint8, depth int) bool {
+	sawCount, sawKey := false, false
+	for i := 0; i < len(tokens) && i < maxLexWords; i++ {
+		name, ok := shellAssignmentName(tokens[i])
+		if !ok {
+			continue
+		}
+		_, val, _ := strings.Cut(tokens[i], "=")
+		dyn := wordMetaAt(meta, i)&wordMetaDynamic != 0 || strings.Contains(tokens[i], envSplitDollarMarker)
+		if w.inspectSingleGitConfigAssign(name, val, dyn, &sawCount, &sawKey, depth) {
+			return true
+		}
+	}
+	if w.mode == ruleConflict && sawCount && !sawKey {
+		w.matched = "git-config-count"
+		return true
+	}
+	return false
+}
+
+// inspectSingleGitConfigAssign checks one NAME=VAL assignment against GIT_CONFIG_* override rules.
+func (w *shellWorklist) inspectSingleGitConfigAssign(name, val string, dyn bool, sawCount, sawKey *bool, depth int) bool {
+	if strings.HasPrefix(name, "GIT_CONFIG_VALUE_") && strings.HasPrefix(val, "!") {
+		if !w.enqueueRaw(val[1:], depth+1) {
+			w.matched = "worklist-bound"
+			return true
+		}
+	}
+	if w.mode != ruleConflict {
+		return false
+	}
+	switch {
+	case name == "GIT_CONFIG_COUNT":
+		*sawCount = true
+		return dyn
+	case name == "GIT_CONFIG_PARAMETERS":
+		return dyn || gitConfigParametersTainted(val)
+	case strings.HasPrefix(name, "GIT_CONFIG_KEY_"):
+		*sawKey = true
+		return dyn || isConflictGitConfigKey(val)
+	}
+	return false
+}
+
+// gitConfigParametersTainted reports whether a GIT_CONFIG_PARAMETERS string names conflict or alias keys.
+func gitConfigParametersTainted(raw string) bool {
+	lower := strings.ToLower(raw)
+	for _, needle := range []string{"alias.", "pull.twohead", "attr.", "includeif.", "include.path", "core.attributesfile", "core.worktree", "core.bare"} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasEnvSplitExpansion reports whether any token holds an unescaped env -S dollar expansion.
+func hasEnvSplitExpansion(tokens []string) bool {
+	for i := 0; i < len(tokens) && i < maxLexWords; i++ {
+		if strings.Contains(tokens[i], envSplitDollarMarker) {
+			return true
+		}
+	}
+	return false
 }
 
 // skipShellCommandPrelude skips leading NAME=VALUE/NAME+=VALUE assignments and shell prelude words.
@@ -266,6 +450,10 @@ func shellAssignmentName(token string) (string, bool) {
 
 // handleEval re-lexes joined eval operands at depth+1.
 func (w *shellWorklist) handleEval(args []string, depth int) bool {
+	if hasEnvSplitExpansion(args) {
+		w.matched = "eval-env-split"
+		return true
+	}
 	if len(args) > 0 && args[0] == "--" {
 		args = args[1:]
 	}
@@ -279,82 +467,119 @@ func (w *shellWorklist) handleEval(args []string, depth int) bool {
 	return false
 }
 
-// handlePosixShell parses sh/bash options and re-lexes the -c command operand at depth+1.
-func (w *shellWorklist) handlePosixShell(args []string, depth int) bool {
-	cmdStr, ok := extractShellDashC(args)
-	if !ok {
+// handlePosixShell parses sh/bash options and inspects either -c command operands or stdin scripts.
+func (w *shellWorklist) handlePosixShell(args []string, meta []uint8, in shellStdin, depth int) bool {
+	if hasEnvSplitExpansion(args) || hasBraceMeta(meta) {
+		w.matched = "shell-dynamic-option"
+		return true
+	}
+	cmdStr, hasC, readsStdin := parseShellInvocation(args)
+	if hasC {
+		if !w.enqueueRaw(cmdStr, depth+1) {
+			w.matched = "worklist-bound"
+			return true
+		}
 		return false
 	}
-	if !w.enqueueRaw(cmdStr, depth+1) {
+	if !readsStdin {
+		return false
+	}
+	if in.kind == stdinUnknown {
+		w.matched = "shell-stdin-unknown"
+		return true
+	}
+	if in.kind == stdinScript && !w.enqueueRaw(in.script, depth+1) {
 		w.matched = "worklist-bound"
 		return true
 	}
 	return false
 }
 
-// extractShellDashC scans POSIX/Bash shell options and returns the -c command string when present.
-func extractShellDashC(args []string) (string, bool) {
-	sawC := false
-	for i := 0; i < len(args) && i < maxLexWords; {
-		tok := args[i]
+// parseShellInvocation classifies sh/bash arguments into -c operand mode or stdin script mode.
+func parseShellInvocation(args []string) (string, bool, bool) {
+	sawC, sawS, idx := false, false, 0
+	for idx < len(args) && idx < maxLexWords {
+		tok := args[idx]
 		if tok == "--" || tok == "-" {
-			return pickShellDashCOperand(args, i+1, sawC)
+			idx++
+			break
 		}
-		nextIdx, nextSawC, isOpt := stepShellOptionToken(args, i, sawC)
+		if !sawC && (tok == "--help" || tok == "--version") {
+			return "", false, false
+		}
+		nextIdx, nextC, nextS, isOpt := stepShellOptionToken(args, idx, sawC, sawS)
 		if !isOpt {
-			return pickShellDashCOperand(args, i, sawC)
+			break
 		}
-		i, sawC = nextIdx, nextSawC
+		idx, sawC, sawS = nextIdx, nextC, nextS
 	}
-	return "", false
+	return classifyPostOptionShellArgs(args, idx, sawC, sawS)
 }
 
-// stepShellOptionToken consumes one long or short sh/bash option at idx and updates sawC.
-func stepShellOptionToken(args []string, idx int, sawC bool) (int, bool, bool) {
+// classifyPostOptionShellArgs resolves -c command strings or stdin execution from post-option arguments.
+func classifyPostOptionShellArgs(args []string, idx int, sawC, sawS bool) (string, bool, bool) {
+	if sawC {
+		if idx < len(args) {
+			return args[idx], true, false
+		}
+		return "", false, false
+	}
+	if sawS || idx >= len(args) || slices.Contains(explicitStdinPaths, args[idx]) {
+		return "", false, true
+	}
+	return "", false, false
+}
+
+// stepShellOptionToken consumes one long or short sh/bash option at idx and updates sawC and sawS.
+func stepShellOptionToken(args []string, idx int, sawC, sawS bool) (int, bool, bool, bool) {
 	tok := args[idx]
 	if strings.HasPrefix(tok, "--") {
 		_, kind, _ := resolveLongOption(shellSpec, beforeEquals(tok[2:]))
+		step := 1
 		if kind == optReq && !strings.Contains(tok, "=") {
-			return idx + 2, sawC, true
+			step = 2
 		}
-		return idx + 1, sawC, true
+		return idx + step, sawC, sawS, true
 	}
-	if len(tok) > 1 && (tok[0] == '-' || tok[0] == '+') {
-		hasC, consumes := scanShellShortBundle(tok)
-		nextSawC := sawC || (tok[0] == '-' && hasC)
-		if consumes {
-			return idx + 2, nextSawC, true
-		}
-		return idx + 1, nextSawC, true
+	if len(tok) <= 1 || (tok[0] != '-' && tok[0] != '+') {
+		return idx, sawC, sawS, false
 	}
-	return idx, sawC, false
+	return stepShellShortOption(tok, idx, sawC, sawS)
 }
 
-// scanShellShortBundle scans a single-dash or single-plus shell option bundle for -c and -o/-O.
-func scanShellShortBundle(tok string) (hasC bool, consumesNext bool) {
+// stepShellShortOption resolves a single-dash or single-plus option bundle on sh/bash.
+func stepShellShortOption(tok string, idx int, sawC, sawS bool) (int, bool, bool, bool) {
+	hasC, hasS, consumes := scanShellShortBundle(tok)
+	isMinus := tok[0] == '-'
+	step := 1
+	if consumes {
+		step = 2
+	}
+	return idx + step, sawC || (isMinus && hasC), sawS || (isMinus && hasS), true
+}
+
+// scanShellShortBundle scans a single-dash or single-plus shell option bundle for -c, -s and -o/-O.
+func scanShellShortBundle(tok string) (hasC, hasS, consumesNext bool) {
 	for j := 1; j < len(tok); j++ {
 		ch := tok[j]
-		if ch == 'c' {
+		switch {
+		case ch == 'c':
 			hasC = true
-			continue
-		}
-		if strings.ContainsRune(shellSpec.shortReq, rune(ch)) {
-			return hasC, j+1 == len(tok)
+		case ch == 's':
+			hasS = true
+		case strings.ContainsRune(shellSpec.shortReq, rune(ch)):
+			return hasC, hasS, j+1 == len(tok)
 		}
 	}
-	return hasC, false
-}
-
-// pickShellDashCOperand returns args[idx] when -c was active and an operand remains.
-func pickShellDashCOperand(args []string, idx int, sawC bool) (string, bool) {
-	if !sawC || idx >= len(args) {
-		return "", false
-	}
-	return args[idx], true
+	return hasC, hasS, false
 }
 
 // handleSu checks su options for -c / --command / --session-command across all argument positions.
-func (w *shellWorklist) handleSu(args []string, depth int) bool {
+func (w *shellWorklist) handleSu(args []string, meta []uint8, depth int) bool {
+	if hasEnvSplitExpansion(args) || hasBraceMeta(meta) {
+		w.matched = "su-dynamic-option"
+		return true
+	}
 	triggered, cmdStr := parseSuCommandOption(args)
 	if !triggered {
 		return false
@@ -441,17 +666,21 @@ func stepSuShortBundle(args []string, idx int) (bool, string, int) {
 }
 
 // handleEnv unwraps GNU env options, ENV=VAL assignments, and -S / --split-string splicing.
-func (w *shellWorklist) handleEnv(args []string, depth int) bool {
+func (w *shellWorklist) handleEnv(args []string, meta []uint8, in shellStdin, depth int) bool {
 	spec := wrapperSpecs["env"]
 	for i := 0; i < len(args) && i < maxLexWords; i++ {
 		tok := args[i]
 		if tok == "--" || tok == "-" {
-			return w.enqueueAfterEnvAssignments(args, i+1, depth)
+			return w.enqueueAfterEnvAssignments(args, meta, i+1, in, depth)
 		}
 		if !strings.HasPrefix(tok, "-") {
-			return w.enqueueAfterEnvAssignments(args, i, depth)
+			return w.enqueueAfterEnvAssignments(args, meta, i, in, depth)
 		}
-		handled, bad := w.stepEnvOption(spec, args, &i, depth)
+		if strings.Contains(tok, envSplitDollarMarker) || wordMetaAt(meta, i)&wordMetaBrace != 0 {
+			w.matched = "env-option-expansion"
+			return true
+		}
+		handled, bad := w.stepEnvOption(spec, args, meta, &i, in, depth)
 		if handled {
 			return bad
 		}
@@ -460,11 +689,16 @@ func (w *shellWorklist) handleEnv(args []string, depth int) bool {
 }
 
 // enqueueAfterEnvAssignments skips post-option NAME=VAL arguments on env and enqueues the command.
-func (w *shellWorklist) enqueueAfterEnvAssignments(args []string, idx, depth int) bool {
+func (w *shellWorklist) enqueueAfterEnvAssignments(args []string, meta []uint8, start int, in shellStdin, depth int) bool {
+	idx := start
 	for idx < len(args) && idx < maxLexWords && strings.Contains(args[idx], "=") {
 		idx++
 	}
-	if !w.enqueueArgv(args[min(idx, len(args)):], depth) {
+	if w.inspectAssignmentTokens(args[start:idx], sliceMetaRange(meta, start, idx), depth) {
+		return true
+	}
+	pos := min(idx, len(args))
+	if !w.enqueueStmtMeta(args[pos:], sliceMeta(meta, pos), in, depth) {
 		w.matched = "worklist-bound"
 		return true
 	}
@@ -472,19 +706,19 @@ func (w *shellWorklist) enqueueAfterEnvAssignments(args []string, idx, depth int
 }
 
 // stepEnvOption processes one env option at *idx, handling -S / --split-string splicing.
-func (w *shellWorklist) stepEnvOption(spec optionSpec, args []string, idx *int, depth int) (bool, bool) {
+func (w *shellWorklist) stepEnvOption(spec optionSpec, args []string, meta []uint8, idx *int, in shellStdin, depth int) (bool, bool) {
 	tok := args[*idx]
 	if strings.HasPrefix(tok, "--") {
-		return w.stepEnvLongOption(spec, args, idx, depth)
+		return w.stepEnvLongOption(spec, args, meta, idx, in, depth)
 	}
 	for j := 1; j < len(tok); j++ {
 		ch := tok[j]
 		if ch == 'S' {
-			rawSplit, rest, ok := sliceAttachedOrNext(args, *idx, j+1)
+			rawSplit, rest, restMeta, ok := sliceAttachedOrNextMeta(args, meta, *idx, j+1)
 			if !ok {
 				return true, false
 			}
-			return true, w.spliceEnvSplit(rawSplit, rest, depth)
+			return true, w.spliceEnvSplit(rawSplit, rest, restMeta, in, depth)
 		}
 		if strings.ContainsRune(spec.shortReq, rune(ch)) {
 			if j+1 == len(tok) {
@@ -497,34 +731,34 @@ func (w *shellWorklist) stepEnvOption(spec optionSpec, args []string, idx *int, 
 }
 
 // stepEnvLongOption resolves a long option on env, splicing on --split-string or branching on ambiguity.
-func (w *shellWorklist) stepEnvLongOption(spec optionSpec, args []string, idx *int, depth int) (bool, bool) {
+func (w *shellWorklist) stepEnvLongOption(spec optionSpec, args []string, meta []uint8, idx *int, in shellStdin, depth int) (bool, bool) {
 	name, val, hasEq := strings.Cut(args[*idx][2:], "=")
 	canonical, kind, ambigReq := resolveLongOption(spec, name)
 	if canonical == "split-string" {
 		if hasEq {
-			return true, w.spliceEnvSplit(val, args[*idx+1:], depth)
+			return true, w.spliceEnvSplit(val, args[*idx+1:], sliceMeta(meta, *idx+1), in, depth)
 		}
 		if *idx+1 >= len(args) {
 			return true, false
 		}
-		return true, w.spliceEnvSplit(args[*idx+1], args[*idx+2:], depth)
+		return true, w.spliceEnvSplit(args[*idx+1], args[*idx+2:], sliceMeta(meta, *idx+2), in, depth)
 	}
 	if kind == optReq && !hasEq {
 		*idx++
 		return false, false
 	}
 	if kind == optAmbiguous && ambigReq && !hasEq {
-		return true, w.branchAmbiguousEnv(args, *idx, depth)
+		return true, w.branchAmbiguousEnv(args, meta, *idx, in, depth)
 	}
 	return false, false
 }
 
 // branchAmbiguousEnv explores both 0-arg and 1-arg interpretations of an ambiguous env prefix.
-func (w *shellWorklist) branchAmbiguousEnv(args []string, idx, depth int) bool {
-	ok1 := w.enqueueArgv(append([]string{"env"}, args[idx+1:]...), depth)
+func (w *shellWorklist) branchAmbiguousEnv(args []string, meta []uint8, idx int, in shellStdin, depth int) bool {
+	ok1 := w.enqueueWrapperTail("env", args[idx+1:], sliceMeta(meta, idx+1), in, depth)
 	ok2 := true
 	if idx+2 <= len(args) {
-		ok2 = w.enqueueArgv(append([]string{"env"}, args[idx+2:]...), depth)
+		ok2 = w.enqueueWrapperTail("env", args[idx+2:], sliceMeta(meta, idx+2), in, depth)
 	}
 	if !ok1 || !ok2 {
 		w.matched = "worklist-bound"
@@ -534,51 +768,59 @@ func (w *shellWorklist) branchAmbiguousEnv(args []string, idx, depth int) bool {
 }
 
 // spliceEnvSplit tokenizes rawSplit with GNU env -S rules and splices before rest at depth+1.
-func (w *shellWorklist) spliceEnvSplit(rawSplit string, rest []string, depth int) bool {
-	splitTokens, _ := splitEnvString(rawSplit)
-	spliced := make([]string, 0, len(splitTokens)+len(rest))
+func (w *shellWorklist) spliceEnvSplit(rawSplit string, rest []string, restMeta []uint8, in shellStdin, depth int) bool {
+	splitTokens, complete := splitEnvString(rawSplit)
+	if !complete {
+		w.matched = "env-split-incomplete"
+		return true
+	}
+	spliced := make([]string, 0, 1+len(splitTokens)+len(rest))
+	spliced = append(spliced, "env")
 	spliced = append(spliced, splitTokens...)
 	spliced = append(spliced, rest...)
-	if !w.enqueueArgv(append([]string{"env"}, spliced...), depth+1) {
+	splicedMeta := make([]uint8, 1+len(splitTokens)+len(rest))
+	copy(splicedMeta[1+len(splitTokens):], restMeta)
+	if !w.enqueueStmtMeta(spliced, splicedMeta, in, depth+1) {
 		w.matched = "worklist-bound"
 		return true
 	}
 	return false
 }
 
-// sliceAttachedOrNext returns the remainder of args[idx] from pos, or args[idx+1], plus remaining args.
-func sliceAttachedOrNext(args []string, idx, pos int) (string, []string, bool) {
+// sliceAttachedOrNextMeta returns the remainder of args[idx] from pos, or args[idx+1], plus remaining args/meta.
+func sliceAttachedOrNextMeta(args []string, meta []uint8, idx, pos int) (string, []string, []uint8, bool) {
 	if pos < len(args[idx]) {
-		return args[idx][pos:], args[idx+1:], true
+		return args[idx][pos:], args[idx+1:], sliceMeta(meta, idx+1), true
 	}
 	if idx+1 < len(args) {
-		return args[idx+1], args[idx+2:], true
+		return args[idx+1], args[idx+2:], sliceMeta(meta, idx+2), true
 	}
-	return "", nil, false
+	return "", nil, nil, false
 }
 
 // handleFlock unwraps util-linux flock options, <file>, and exact post-file -c / --command.
-func (w *shellWorklist) handleFlock(args []string, depth int) bool {
+func (w *shellWorklist) handleFlock(args []string, meta []uint8, in shellStdin, depth int) bool {
 	spec := wrapperSpecs["flock"]
-	afterOpts, branched, overflow := w.consumeWrapperOptions("flock", spec, args, depth)
+	afterOpts, branched, overflow := w.consumeWrapperOptions("flock", spec, args, meta, in, depth)
 	if branched {
 		return overflow
-	}
-	if afterOpts >= len(args) {
-		return false
 	}
 	afterFile := afterOpts + 1
 	if afterFile >= len(args) {
 		return false
 	}
 	if args[afterFile] == "-c" || args[afterFile] == "--command" {
+		if wordMetaAt(meta, afterFile)&wordMetaBrace != 0 {
+			w.matched = "flock-brace-option"
+			return true
+		}
 		if afterFile+1 < len(args) && !w.enqueueRaw(args[afterFile+1], depth+1) {
 			w.matched = "worklist-bound"
 			return true
 		}
 		return false
 	}
-	if !w.enqueueArgv(args[afterFile:], depth) {
+	if !w.enqueueStmtMeta(args[afterFile:], sliceMeta(meta, afterFile), in, depth) {
 		w.matched = "worklist-bound"
 		return true
 	}
@@ -586,19 +828,23 @@ func (w *shellWorklist) handleFlock(args []string, depth int) bool {
 }
 
 // handleGenericWrapper unwraps a wrapper command using its optionSpec and positional count.
-func (w *shellWorklist) handleGenericWrapper(prog string, spec optionSpec, args []string, depth int) bool {
-	afterOpts, branched, overflow := w.consumeWrapperOptions(prog, spec, args, depth)
+func (w *shellWorklist) handleGenericWrapper(prog string, spec optionSpec, args []string, meta []uint8, in shellStdin, depth int) bool {
+	afterOpts, branched, overflow := w.consumeWrapperOptions(prog, spec, args, meta, in, depth)
 	if branched {
 		return overflow
 	}
 	cmdIdx := afterOpts + spec.positional
+	assignStart := cmdIdx
 	for spec.allowAssignments && cmdIdx < len(args) && strings.Contains(args[cmdIdx], "=") {
 		cmdIdx++
+	}
+	if assignStart < cmdIdx && w.inspectAssignmentTokens(args[assignStart:cmdIdx], sliceMetaRange(meta, assignStart, cmdIdx), depth) {
+		return true
 	}
 	if cmdIdx >= len(args) {
 		return false
 	}
-	if !w.enqueueArgv(args[cmdIdx:], depth) {
+	if !w.enqueueStmtMeta(args[cmdIdx:], sliceMeta(meta, cmdIdx), in, depth) {
 		w.matched = "worklist-bound"
 		return true
 	}
@@ -606,25 +852,44 @@ func (w *shellWorklist) handleGenericWrapper(prog string, spec optionSpec, args 
 }
 
 // consumeWrapperOptions advances past wrapper options until -- or first non-option argument.
-func (w *shellWorklist) consumeWrapperOptions(prog string, spec optionSpec, args []string, depth int) (int, bool, bool) {
+func (w *shellWorklist) consumeWrapperOptions(prog string, spec optionSpec, args []string, meta []uint8, in shellStdin, depth int) (int, bool, bool) {
 	for i := 0; i < len(args) && i < maxLexWords; i++ {
 		tok := args[i]
 		if tok == "--" {
 			return i + 1, false, false
 		}
+		if w.isBlockedWrapperOptionToken(tok, wordMetaAt(meta, i)) {
+			return i, true, true
+		}
 		skip, stop := classifyNonDashWrapperToken(spec, tok)
 		if skip {
+			if w.isBlockedWrapperAssign(args, meta, i, depth) {
+				return i, true, true
+			}
 			continue
 		}
 		if stop {
 			return i, false, false
 		}
-		branched, overflow := w.advanceDashWrapperOption(prog, spec, args, &i, depth)
-		if branched {
+		if branched, overflow := w.advanceDashWrapperOption(prog, spec, args, meta, &i, in, depth); branched {
 			return i, true, overflow
 		}
 	}
 	return len(args), false, false
+}
+
+// isBlockedWrapperOptionToken refuses wrapper option tokens carrying brace or env -S expansions.
+func (w *shellWorklist) isBlockedWrapperOptionToken(tok string, meta uint8) bool {
+	if meta&wordMetaBrace != 0 || strings.Contains(tok, envSplitDollarMarker) {
+		w.matched = "wrapper-option-expansion"
+		return true
+	}
+	return false
+}
+
+// isBlockedWrapperAssign inspects an inline NAME=VAL wrapper token for GIT_CONFIG_* overrides.
+func (w *shellWorklist) isBlockedWrapperAssign(args []string, meta []uint8, idx, depth int) bool {
+	return strings.Contains(args[idx], "=") && w.inspectAssignmentTokens(args[idx:idx+1], sliceMetaRange(meta, idx, idx+1), depth)
 }
 
 // classifyNonDashWrapperToken checks inline assignments, signed numeric flags, and positional boundaries.
@@ -642,10 +907,10 @@ func classifyNonDashWrapperToken(spec optionSpec, tok string) (skip, stop bool) 
 }
 
 // advanceDashWrapperOption processes one long or short dash option at *idx on a wrapper.
-func (w *shellWorklist) advanceDashWrapperOption(prog string, spec optionSpec, args []string, idx *int, depth int) (bool, bool) {
+func (w *shellWorklist) advanceDashWrapperOption(prog string, spec optionSpec, args []string, meta []uint8, idx *int, in shellStdin, depth int) (bool, bool) {
 	tok := args[*idx]
 	if strings.HasPrefix(tok, "--") {
-		return w.stepWrapperLongOption(prog, spec, args, idx, depth)
+		return w.stepWrapperLongOption(prog, spec, args, meta, idx, in, depth)
 	}
 	if wrapperShortConsumesNext(spec, tok) {
 		*idx++
@@ -654,7 +919,7 @@ func (w *shellWorklist) advanceDashWrapperOption(prog string, spec optionSpec, a
 }
 
 // stepWrapperLongOption advances *idx for one long option, branching on mixed-arity ambiguity.
-func (w *shellWorklist) stepWrapperLongOption(prog string, spec optionSpec, args []string, idx *int, depth int) (bool, bool) {
+func (w *shellWorklist) stepWrapperLongOption(prog string, spec optionSpec, args []string, meta []uint8, idx *int, in shellStdin, depth int) (bool, bool) {
 	name, _, hasEq := strings.Cut(args[*idx][2:], "=")
 	_, kind, ambigReq := resolveLongOption(spec, name)
 	if kind == optReq && !hasEq {
@@ -662,10 +927,10 @@ func (w *shellWorklist) stepWrapperLongOption(prog string, spec optionSpec, args
 		return false, false
 	}
 	if kind == optAmbiguous && ambigReq && !hasEq {
-		ok1 := w.enqueueWrapperTail(prog, args[*idx+1:], depth)
+		ok1 := w.enqueueWrapperTail(prog, args[*idx+1:], sliceMeta(meta, *idx+1), in, depth)
 		ok2 := true
 		if *idx+2 <= len(args) {
-			ok2 = w.enqueueWrapperTail(prog, args[*idx+2:], depth)
+			ok2 = w.enqueueWrapperTail(prog, args[*idx+2:], sliceMeta(meta, *idx+2), in, depth)
 		}
 		return true, !ok1 || !ok2
 	}
@@ -673,11 +938,11 @@ func (w *shellWorklist) stepWrapperLongOption(prog string, spec optionSpec, args
 }
 
 // enqueueWrapperTail re-enqueues remaining arguments after an ambiguous wrapper flag.
-func (w *shellWorklist) enqueueWrapperTail(prog string, tail []string, depth int) bool {
+func (w *shellWorklist) enqueueWrapperTail(prog string, tail []string, tailMeta []uint8, in shellStdin, depth int) bool {
 	if prog != "" {
-		return w.enqueueArgv(append([]string{prog}, tail...), depth)
+		return w.enqueueStmtMeta(append([]string{prog}, tail...), append([]uint8{0}, tailMeta...), in, depth)
 	}
-	return w.enqueueArgv(tail, depth)
+	return w.enqueueStmtMeta(tail, tailMeta, in, depth)
 }
 
 // wrapperShortConsumesNext scans a short option bundle and reports whether it consumes args[i+1].
@@ -705,9 +970,296 @@ func beforeEquals(s string) string {
 	return head
 }
 
-// gitArgvTriggersConflict reports whether git args invoke a conflict-side subcommand flag.
-func gitArgvTriggersConflict(args []string) bool {
-	sub, subArgs, _, _ := parseGitConflictGlobal(args, "")
-	triggered, _, _ := parseConflictSubcommand(sub, subArgs)
+// handleFind extracts -exec, -execdir, -ok and -okdir command spans up to ; or + for inspection.
+func (w *shellWorklist) handleFind(args []string, meta []uint8, depth int) bool {
+	for i := 0; i < len(args) && i < maxLexWords; i++ {
+		if !slices.Contains(findExecPredicates, args[i]) {
+			continue
+		}
+		start := i + 1
+		end := start
+		for end < len(args) && end < maxLexWords && args[end] != ";" && args[end] != "+" {
+			end++
+		}
+		if end > start && !w.enqueueStmtMeta(args[start:end], sliceMetaRange(meta, start, end), shellStdin{}, depth+1) {
+			w.matched = "worklist-bound"
+			return true
+		}
+		i = end
+	}
+	return false
+}
+
+// handleBusybox unwraps busybox <applet> <args...> invocations.
+func (w *shellWorklist) handleBusybox(args []string, meta []uint8, in shellStdin, depth int) bool {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return false
+	}
+	if !w.enqueueStmtMeta(args, meta, in, depth+1) {
+		w.matched = "worklist-bound"
+		return true
+	}
+	return false
+}
+
+// handleGit evaluates Git global options (-c alias.*, pull.twohead, --config-env), shell subcommands and conflict flags.
+func (w *shellWorklist) handleGit(args []string, meta []uint8, depth int) bool {
+	if hasEnvSplitExpansion(args) {
+		if w.mode == ruleConflict {
+			return true
+		}
+		w.matched = "git-env-split"
+		return true
+	}
+	subIdx, sub, hit := w.scanGitGlobalForRules(args, meta, depth)
+	if hit {
+		return true
+	}
+	if sub == "" {
+		return false
+	}
+	subArgs := args[subIdx:]
+	subMeta := sliceMeta(meta, subIdx)
+	if w.inspectGitShellSubcommand(sub, subArgs, subMeta, depth) {
+		return true
+	}
+	if w.mode != ruleConflict {
+		return false
+	}
+	triggered, _, _ := parseConflictSubcommandMeta(sub, subArgs, subMeta)
 	return triggered
+}
+
+// scanGitGlobalForRules walks git global options, checking config overrides, braces and budget limits.
+func (w *shellWorklist) scanGitGlobalForRules(args []string, meta []uint8, depth int) (int, string, bool) {
+	steps := 0
+	for i := 0; i < len(args); i++ {
+		if steps >= maxConflictTokens {
+			return len(args), conflictExhaustedSub, w.mode == ruleConflict
+		}
+		steps++
+		if wordMetaAt(meta, i)&wordMetaBrace != 0 {
+			w.matched = "git-brace-option"
+			return len(args), "", true
+		}
+		tok := args[i]
+		if tok == "--" {
+			if i+1 < len(args) {
+				return i + 2, args[i+1], wordMetaAt(meta, i+1)&wordMetaBrace != 0
+			}
+			return len(args), "", false
+		}
+		if !strings.HasPrefix(tok, "-") || tok == "-" {
+			return i + 1, tok, false
+		}
+		nextIdx, hit := w.stepGitGlobalRuleOption(args, meta, i, depth)
+		if hit {
+			return len(args), "", true
+		}
+		i = nextIdx
+	}
+	return len(args), "", false
+}
+
+// stepGitGlobalRuleOption advances past one long or short git global option while checking -c and --config-env.
+func (w *shellWorklist) stepGitGlobalRuleOption(args []string, meta []uint8, idx, depth int) (int, bool) {
+	tok := args[idx]
+	if strings.HasPrefix(tok, "--") {
+		return w.stepGitGlobalRuleLong(args, meta, idx)
+	}
+	for j := 1; j < len(tok); j++ {
+		switch tok[j] {
+		case 'C':
+			nextIdx, _, _ := consumeGitGlobalBundleValue(args, idx, j+1)
+			return nextIdx, false
+		case 'c':
+			nextIdx, kv, bad := consumeGitGlobalBundleValue(args, idx, j+1)
+			dyn := wordMetaAt(meta, nextIdx)&wordMetaDynamic != 0 || wordMetaAt(meta, nextIdx)&wordMetaBrace != 0
+			return nextIdx, (bad && w.mode == ruleConflict) || w.inspectGitConfigPairForRules(kv, dyn, depth)
+		}
+	}
+	return idx, false
+}
+
+// stepGitGlobalRuleLong checks long git global options, inspecting --config-env overrides.
+func (w *shellWorklist) stepGitGlobalRuleLong(args []string, meta []uint8, idx int) (int, bool) {
+	name, val, hasEq := strings.Cut(args[idx][2:], "=")
+	canonical, kind, _ := resolveLongOption(gitGlobalSpec, name)
+	if canonical == "config-env" {
+		if hasEq {
+			return idx, w.inspectGitConfigEnvForRules(val, wordMetaAt(meta, idx)&wordMetaDynamic != 0)
+		}
+		if idx+1 >= len(args) {
+			return idx, w.mode == ruleConflict
+		}
+		dyn := wordMetaAt(meta, idx+1)&wordMetaDynamic != 0 || wordMetaAt(meta, idx+1)&wordMetaBrace != 0
+		return idx + 1, w.inspectGitConfigEnvForRules(args[idx+1], dyn)
+	}
+	if kind == optReq && !hasEq {
+		return min(idx+1, len(args)-1), false
+	}
+	return idx, false
+}
+
+// inspectGitConfigPairForRules evaluates a git -c KEY=VAL override for alias commands and pull.twohead=ours.
+func (w *shellWorklist) inspectGitConfigPairForRules(kv string, dyn bool, depth int) bool {
+	key, val, hasEq := strings.Cut(kv, "=")
+	lower := strings.ToLower(strings.TrimSpace(key))
+	if strings.HasPrefix(lower, "alias.") {
+		if !hasEq || dyn {
+			w.matched = "git-alias-dynamic"
+			return true
+		}
+		target := "git " + val
+		if strings.HasPrefix(val, "!") {
+			target = val[1:]
+		}
+		if !w.enqueueRaw(target, depth+1) {
+			w.matched = "worklist-bound"
+			return true
+		}
+		return false
+	}
+	if w.mode == ruleConflict && lower == "pull.twohead" {
+		return !hasEq || dyn || strings.EqualFold(strings.TrimSpace(val), "ours")
+	}
+	return false
+}
+
+// inspectGitConfigEnvForRules evaluates git --config-env=KEY=ENVVAR overrides.
+func (w *shellWorklist) inspectGitConfigEnvForRules(kv string, dyn bool) bool {
+	if dyn {
+		w.matched = "git-config-env-dynamic"
+		return true
+	}
+	key, _, hasEq := strings.Cut(kv, "=")
+	lower := strings.ToLower(strings.TrimSpace(key))
+	if strings.HasPrefix(lower, "alias.") {
+		w.matched = "git-config-env-alias"
+		return true
+	}
+	return w.mode == ruleConflict && (!hasEq || isConflictGitConfigKey(lower))
+}
+
+// inspectGitShellSubcommand enqueues shell commands carried by git rebase -x/--exec, submodule foreach, and bisect run.
+func (w *shellWorklist) inspectGitShellSubcommand(sub string, args []string, meta []uint8, depth int) bool {
+	switch sub {
+	case "rebase":
+		return w.enqueueRebaseExecCommands(args, depth)
+	case "submodule":
+		return w.enqueueSubmoduleForeach(args, depth)
+	case "bisect":
+		if len(args) > 1 && args[0] == "run" && !w.enqueueStmtMeta(args[1:], sliceMeta(meta, 1), shellStdin{}, depth+1) {
+			w.matched = "worklist-bound"
+			return true
+		}
+	}
+	return false
+}
+
+// enqueueRebaseExecCommands extracts -x and --exec shell command strings from git rebase arguments.
+func (w *shellWorklist) enqueueRebaseExecCommands(args []string, depth int) bool {
+	spec := gitSubcommandSpecs["rebase"]
+	for i := 0; i < len(args) && i < maxConflictTokens; i++ {
+		tok := args[i]
+		if tok == "--" {
+			return false
+		}
+		if strings.HasPrefix(tok, "--") {
+			if w.stepRebaseLongExec(spec, args, &i, depth) {
+				return true
+			}
+			continue
+		}
+		if strings.HasPrefix(tok, "-") && len(tok) > 1 && w.stepRebaseShortExec(spec, args, &i, depth) {
+			return true
+		}
+	}
+	return false
+}
+
+// stepRebaseLongExec inspects one long option on git rebase for --exec.
+func (w *shellWorklist) stepRebaseLongExec(spec optionSpec, args []string, idx *int, depth int) bool {
+	name, val, hasEq := strings.Cut(args[*idx][2:], "=")
+	canonical, kind, _ := resolveLongOption(spec, name)
+	if canonical == "exec" {
+		cmd := val
+		if !hasEq {
+			if *idx+1 >= len(args) {
+				return false
+			}
+			*idx++
+			cmd = args[*idx]
+		}
+		if !w.enqueueRaw(cmd, depth+1) {
+			w.matched = "worklist-bound"
+			return true
+		}
+		return false
+	}
+	if kind == optReq && !hasEq {
+		*idx++
+	}
+	return false
+}
+
+// stepRebaseShortExec inspects one short option bundle on git rebase for -x.
+func (w *shellWorklist) stepRebaseShortExec(spec optionSpec, args []string, idx *int, depth int) bool {
+	tok := args[*idx]
+	for j := 1; j < len(tok); j++ {
+		ch := tok[j]
+		if ch == 'x' {
+			return w.enqueueAttachedOrNextRaw(args, idx, j+1, depth)
+		}
+		if strings.ContainsRune(spec.shortReq, rune(ch)) {
+			if j+1 == len(tok) {
+				*idx++
+			}
+			return false
+		}
+	}
+	return false
+}
+
+// enqueueAttachedOrNextRaw consumes an attached tail or args[*idx+1] and enqueues it as raw shell.
+func (w *shellWorklist) enqueueAttachedOrNextRaw(args []string, idx *int, pos, depth int) bool {
+	cmd := args[*idx][pos:]
+	if cmd == "" {
+		if *idx+1 >= len(args) {
+			return false
+		}
+		*idx++
+		cmd = args[*idx]
+	}
+	if !w.enqueueRaw(cmd, depth+1) {
+		w.matched = "worklist-bound"
+		return true
+	}
+	return false
+}
+
+// enqueueSubmoduleForeach extracts the shell command passed to git submodule foreach.
+func (w *shellWorklist) enqueueSubmoduleForeach(args []string, depth int) bool {
+	idx := skipDashFlags(args, 0, false)
+	if idx >= len(args) || args[idx] != "foreach" {
+		return false
+	}
+	cmdStart := skipDashFlags(args, idx+1, true)
+	if cmdStart < len(args) && !w.enqueueRaw(strings.Join(args[cmdStart:], " "), depth+1) {
+		w.matched = "worklist-bound"
+		return true
+	}
+	return false
+}
+
+// skipDashFlags advances past leading '-' options up to maxConflictTokens, optionally consuming '--'.
+func skipDashFlags(args []string, start int, consumeSep bool) int {
+	idx := start
+	for idx < len(args) && idx < maxConflictTokens && strings.HasPrefix(args[idx], "-") {
+		if consumeSep && args[idx] == "--" {
+			return idx + 1
+		}
+		idx++
+	}
+	return idx
 }

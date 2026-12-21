@@ -1200,9 +1200,9 @@ register:
   # complete prompt, hook-diagnostic, and MCP runtime inventory selected below;
   # deleting one value or selector fails the gate.
   sources:
-    expected: 305
+    expected: 306
     not_applicable: 143
-    sha256: "sha256:e61a4c6f63cfdf30dc2934f1892f19d3bbadbaed2d79c6f9f5cd384b784925b5"
+    sha256: "sha256:4df80245968f7bc3295e7f834dab0d5a47b45824192fa47ace5730f927e847e3"
     inputs:
       - path: ".paperclip/harness.json"
         surface: prompts

@@ -832,6 +832,20 @@ text. A command is denied when it
   searching the directory stays allowed);
 - runs `adopt`, `conform`, `bootstrap` or a `needs` scan, report, migration or epic
   against the workstation dev root instead of a leaf repository (DEV-01);
+- resolves a Git conflict by taking a whole file side (`git checkout` or
+  `git restore` with `--ours`, `--theirs`, `-2` or `-3`; `git checkout-index`
+  with `--stage=2` or `--stage=3`; `git merge`, `git pull`, `git rebase`,
+  `git cherry-pick` or `git revert` with `-s ours` or `--strategy=ours`; or
+  configuration/alias indirection via `git -c pull.twohead=ours`,
+  `git -c alias.<name>=...`, `--config-env` and `GIT_CONFIG_*`). Path-scoped
+  `checkout`, `restore` and `checkout-index` calls are exempted only when every
+  `git -C` and `env -C` / `--chdir` hop resolves physically to an existing
+  directory and every path operand matches an exact cached Git index entry
+  (`git ls-files --cached --error-unmatch`) whose `linguist-generated` attribute
+  resolves to set/true (`internal/agenthook/policy_conflict_side.go`,
+  `TestConflictSideAllowedAndGeneratedExemption`,
+  `TestConflictSidePhysicalChdirHops`,
+  `TestConflictSideAbsentDirectoryAndIndexOperands`);
 - runs a privilege escalator at command position: `sudo`, `doas`, `pkexec`,
   `run0`, or `su` with `-c` / `--command`. There is no allow-list or bypass.
   The rule covers line starts, shell separators, subshells, substitutions and
@@ -870,11 +884,47 @@ prompt and post-tool registrations in `registrationTable`
 (`internal/agenthook/registrations.go`): the engine renders no OpenCode
 before-tool guard, so this refusal is **not enforced for OpenCode**.
 
-The text screen still scans literal here-document bodies. A quoted here-document
-containing `$(sudo true)` is therefore refused even though the shell would print
-that body without executing a substitution. Ordinary argument and quoted-string
-mentions above are covered by the replay fixtures; complete shell interpretation
-is outside this text rule.
+### Scope of the pre-tool conflict guard
+
+The whole-side conflict rule and the privilege rule evaluate parsed command
+words and option arities rather than flat line substrings
+(`internal/agenthook/shell_lex.go`, `internal/agenthook/shell_rules.go`,
+`internal/agenthook/argv_options.go`, and the pure-Python `PosixWordSplitter`
+plus `ShellWorklist` in `internal/adopt/hooks.go`, verified without `shlex` by
+`TestGuardsRunWithoutShlexOnSuitePayloads`). Quoted data arguments and quoted
+here-documents bound to non-shell commands remain inert data, while executable
+substitutions inside command, process, parameter and arithmetic expansions,
+`[[ ... ]]` test clauses, `(( ... ))` and `let` arithmetic clauses, array
+assignments, `git rebase -x` / `--exec`, `git submodule foreach`,
+`git bisect run`, `find -exec` and `busybox` are extracted and inspected.
+
+The guard checks each decoded `$'...'` ANSI-C segment up to its first NUL byte
+(`\0`, `\x00`, `\u0000`, `\U00000000`, `\c@`), so `-s $'ours\0ignored'` still
+selects the forbidden `ours` strategy. Literal here-documents (`<<`, `<<-`),
+here-strings (`<<<`) and plain static `echo` pipelines feeding `sh`, `bash`,
+`dash`, `ash`, `ksh`, `zsh` or `mksh` on standard input are re-lexed as scripts.
+The guard fails closed on arbitrary pipes, input file redirections and
+here-strings or other scripts expanded by the outer shell before the receiving
+shell reads them.
+
+The guard refuses the command if a parse error or an exhausted statement, word,
+word-part, option, nesting or worklist bound prevents a complete scan, including
+inside nested substitutions. It also refuses unquoted Bash brace expansions in
+command, wrapper or conflict-option positions, dynamic `-s` / `--strategy` /
+`--stage` operands, and unescaped `$` expansions inside `env -S` /
+`--split-string` executable, option or Git tokens (`TestShellLexWordParity`,
+`TestRoundNineCodeRabbitScenarios`). For generated files, the guard denies the
+exemption if any physical `git -C` or `env -C` hop fails, even when a later `..`
+would remove that directory from the path (`TestConflictSidePhysicalChdirHops`).
+
+The residual risks include aliases and configuration defined elsewhere,
+runtime code built by `eval`, variable indirection, and commands supplied by
+remote shells or launcher shells. For each of these forms, the checks examine
+the merge result. The staged merge check proposed in
+PR #2182 would inspect the index before commit. At pre-push,
+[`praetorctl merge-check`](git-hooks.md#commit-checks-ci-re-runs) inspects merge
+commits for dropped work. Neither check prevents the original command from
+overwriting a working-tree file.
 
 The rules see only the commands that reach the pre-tool hook. A `core.hooksPath` set by any
 other route fails `praetorctl audit`
@@ -968,9 +1018,11 @@ interceptor (`internal/agenthook/testdata/pre-tool/cases.json`).
 
 ### Where the rules live
 
-The sources live in `internal/agenthook/policy.go` (`builtinEvasion`, `builtinDevRoot`).
-The privilege rule's generator, `internal/agenthook/policy_privilege.go`, shares launcher
-option arities with admission and skips quoted data while retaining substitutions.
+The sources live in `internal/agenthook/policy.go` (`builtinEvasion`, `builtinDevRoot`),
+`internal/agenthook/policy_conflict_side.go` and `internal/agenthook/policy_privilege.go`,
+backed by the shared shell lexer and option-table worklist in
+`internal/agenthook/shell_lex.go`, `internal/agenthook/shell_rules.go` and
+`internal/agenthook/argv_options.go`.
 `.config/agent/hooks/block_evasion.py` carries the evasion list, the dev-root rule and the
 read-only exemption byte for byte (`TestPythonGuardCarriesTheBuiltinEvasionList`,
 `TestPythonGuardCarriesTheBuiltinDevRootRule`,

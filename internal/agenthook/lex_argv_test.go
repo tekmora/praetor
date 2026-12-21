@@ -113,6 +113,147 @@ func lexArgvBoundaryScenarios() []lexScenario {
 	}
 }
 
+// roundNineCodeRabbitScenarios returns planted negative and twin allow cases for the round-9 review threads.
+func roundNineCodeRabbitScenarios() []lexScenario {
+	out := append([]lexScenario(nil), roundNineAnsiAndBudgetCases()...)
+	out = append(out, roundNineExprAndEnvSplitCases()...)
+	out = append(out, roundNineStdinShellCases()...)
+	return append(out, roundNineReviewParityCases()...)
+}
+
+// roundNineAnsiAndBudgetCases covers ANSI-C NUL truncation, conflict-scan budgets and argv/lexer limits.
+func roundNineAnsiAndBudgetCases() []lexScenario {
+	return []lexScenario{
+		{"r9_ansi_nul_merge_s_ours", `git merge -s $'ours\0ignored' topic`, false},
+		{"r9_ansi_nul_strategy_eq_ours", `git merge --strategy=$'ours\0x' topic`, false},
+		{"r9_ansi_nul_checkout_theirs", `git checkout $'--theirs\0x' README.md`, false},
+		{"r9_ansi_nul_exec_git", `$'git\0ignored' checkout --ours README.md`, false},
+		{"r9_ansi_nul_hex_git", `$'git\x00ignored' checkout --ours README.md`, false},
+		{"r9_ansi_nul_unicode4_ours", `git merge -s $'ours\u0000x' topic`, false},
+		{"r9_ansi_nul_unicode8_ours", `git merge -s $'ours\U00000000x' topic`, false},
+		{"r9_ansi_nul_ctrl_at_ours", `git merge -s $'ours\c@x' topic`, false},
+		{"r9_ansi_nul_concat_outside_sudo", `$'su\0ignored'do -n true`, false},
+		{"r9_ansi_nul_twin_ort_allow", `git merge -s $'ort\0ours' topic`, true},
+		{"r9_ansi_nul_twin_echo_allow", `echo $'hello\0sudo' world`, true},
+		{"r9_budget_merge_256_q_ours", "git merge " + strings.Repeat("-q ", 256) + "-s ours topic", false},
+		{"r9_budget_merge_1_q_ours", "git merge -q -s ours topic", false},
+		{"r9_budget_global_256_p_merge_ours", "git " + strings.Repeat("-p ", 256) + "merge -s ours topic", false},
+		{"r9_budget_checkout_256_q_theirs", "git checkout " + strings.Repeat("-q ", 256) + "--theirs README.md", false},
+		{"r9_budget_twin_merge_255_q_allow", "git merge " + strings.Repeat("-q ", 255) + "topic", true},
+		{"r9_budget_twin_global_255_p_allow", "git " + strings.Repeat("-p ", 255) + "merge -X theirs topic", true},
+		{"r9_budget_twin_checkout_254_q_allow", "git checkout " + strings.Repeat("-q ", 254) + "main", true},
+		{"r9_argv_trunc_env_511_assign_sudo", "env " + strings.Repeat("A= ", 511) + "sudo true", false},
+		{"r9_argv_trunc_env_511_assign_merge", "env " + strings.Repeat("A= ", 511) + "git merge -s ours topic", false},
+		{"r9_env_S_trunc_512_assign_sudo", "env -S '" + strings.Repeat("A= ", 512) + "sudo true'", false},
+		{"r9_word_parts_trunc_513_sudo", strings.Repeat("''", 513) + "sudo true", false},
+		{"r9_stmt_redir_trunc_2048_sudo", strings.Repeat(">/dev/null\n", 2048) + "sudo true", false},
+		{"r9_stmt_work_trunc_513_sudo", strings.Repeat(":\n", 513) + "sudo true", false},
+		{"r9_argv_twin_env_509_assign_echo", "env " + strings.Repeat("A= ", 509) + "echo ok", true},
+		{"r9_env_S_twin_509_assign_echo", "env -S '" + strings.Repeat("A= ", 509) + "echo ok'", true},
+		{"r9_word_parts_twin_64_echo", strings.Repeat("''", 64) + "echo sudo", true},
+		{"r9_stmt_work_twin_200_echo", strings.Repeat(":\n", 200) + "echo sudo", true},
+	}
+}
+
+// roundNineExprAndEnvSplitCases covers expression command substitutions and env -S dollar expansions.
+func roundNineExprAndEnvSplitCases() []lexScenario {
+	return []lexScenario{
+		{"r9_expr_param_default_sudo", `echo ${x:-$(sudo id)}`, false},
+		{"r9_expr_dbl_param_default_sudo", `echo "${x:-$(sudo id)}"`, false},
+		{"r9_expr_param_subscript_sudo", `echo ${arr[$(sudo id)]}`, false},
+		{"r9_expr_arith_unquoted_sudo", `echo $(( $(sudo true) + 1 ))`, false},
+		{"r9_expr_arith_dbl_quoted_sudo", `echo "$(( $(sudo true) + 1 ))"`, false},
+		{"r9_expr_arith_conflict_theirs", `echo $(( $(git checkout --theirs README.md) ))`, false},
+		{"r9_expr_test_clause_sudo", `[[ $(sudo id) == x ]]`, false},
+		{"r9_expr_arith_cmd_sudo", `(( $(sudo true) + 1 ))`, false},
+		{"r9_expr_arith_cmd_conflict", `(( $(git merge -s ours main) + 1 ))`, false},
+		{"r9_expr_twin_arith_plain", `echo $((1 + 1))`, true},
+		{"r9_expr_twin_arith_dbl_plain", `echo "$((1 + 1))"`, true},
+		{"r9_expr_twin_param_literal", `echo ${x:-sudo}`, true},
+		{"r9_expr_twin_test_clause_plain", `[[ sudo == sudo ]]`, true},
+		{"r9_expr_twin_arith_cmd_plain", `(( 1 + 1 == 2 ))`, true},
+		{"r9_env_S_var_exec_git_conflict", `CMD=git env -S '${CMD} checkout --ours README.md'`, false},
+		{"r9_env_S_var_exec_sudo", `CMD=sudo env -S '${CMD} true'`, false},
+		{"r9_env_S_var_wrapped_exec_git", `CMD=git env -S 'nice -n 5 ${CMD} merge -s ours main'`, false},
+		{"r9_env_S_var_opt_exec", `OPT=-S env -S '${OPT} "sudo id"'`, false},
+		{"r9_env_S_var_git_sub_conflict", `SUB=checkout env -S 'git ${SUB} --ours README.md'`, false},
+		{"r9_env_S_twin_echo_arg_var", `env -S 'echo ${USER}'`, true},
+		{"r9_env_S_twin_assign_val_var", `env -S 'PYTHONPATH=/opt:${PYTHONPATH} python3 -V'`, true},
+		{"r9_env_S_twin_escaped_dollar", `env -S '\${CMD} hi'`, true},
+	}
+}
+
+// roundNineStdinShellCases covers heredoc, here-string and pipeline stdin scripts into shell interpreters.
+func roundNineStdinShellCases() []lexScenario {
+	return []lexScenario{
+		{"r9_stdin_hdoc_quoted_sh_sudo", "sh <<'EOF'\nsudo id\nEOF", false},
+		{"r9_stdin_hdoc_unquoted_bash_merge", "bash <<EOF\ngit merge -s ours main\nEOF", false},
+		{"r9_stdin_hdoc_dash_tabs_sudo", "dash <<-'EOF'\n\tsudo true\nEOF", false},
+		{"r9_stdin_hstr_zsh_sudo", "zsh <<< 'sudo id'", false},
+		{"r9_stdin_hstr_ksh_conflict", "ksh <<< 'git checkout --theirs README.md'", false},
+		{"r9_stdin_pipe_echo_sh_sudo", "echo 'sudo id' | sh", false},
+		{"r9_stdin_pipe_printf_bash_refused", `printf 'git status\n' | bash`, false},
+		{"r9_stdin_pipe_cat_sh_refused", "cat payload.sh | sh", false},
+		{"r9_stdin_file_redir_sh_refused", "sh < payload.sh", false},
+		{"r9_stdin_hdoc_expanded_var_refused", "sh <<EOF\n$CMD id\nEOF", false},
+		{"r9_stdin_hstr_expanded_var_refused", `bash <<< "$CMD"`, false},
+		{"r9_stdin_pipe_wrapped_sh_s", "echo 'sudo id' | env -i sh -s arg1", false},
+		{"r9_stdin_twin_hdoc_quoted_allow", "sh <<'EOF'\ngit status\nEOF", true},
+		{"r9_stdin_twin_hdoc_unquoted_allow", "bash <<EOF\necho ok\nEOF", true},
+		{"r9_stdin_twin_hstr_allow", "zsh <<< 'git status'", true},
+		{"r9_stdin_twin_pipe_echo_allow", "echo 'git status' | sh", true},
+		{"r9_stdin_twin_script_file_allow", "sh script.sh", true},
+		{"r9_stdin_twin_pipe_cat_allow", "echo 'sudo id' | cat", true},
+	}
+}
+
+// roundNineReviewParityCases covers here-strings, heredoc delimiters, shifts, coprocs, braces, aliases and subcommand launchers.
+func roundNineReviewParityCases() []lexScenario {
+	return []lexScenario{
+		{"r9_rev_hstr_cat_then_merge", "cat <<< x\ngit merge -s ours main", false},
+		{"r9_rev_hstr_subst_merge", `read -r o <<< "$(git merge -s ours main)"`, false},
+		{"r9_rev_array_assign_merge", "A=(1 2) git merge -s ours main", false},
+		{"r9_rev_subshell_double_paren_merge", "((git merge -s ours main); true)", false},
+		{"r9_rev_subst_double_paren_merge", "echo $((git merge -s ours main); echo 1)", false},
+		{"r9_rev_subst_double_paren_failclosed", "echo $((git rebase main); echo 1)", false},
+		{"r9_rev_hdoc_dollar_delim_merge", "cat <<$x\nbody\n$x\ngit merge -s ours main", false},
+		{"r9_rev_hdoc_slash_delim_merge", "cat <<E/F\nbody\nE/F\ngit merge -s ours main", false},
+		{"r9_rev_hdoc_colon_delim_sudo", "cat <<E:F\nbody\nE:F\nsudo id", false},
+		{"r9_rev_arith_shift_then_merge", "((x=1<<2))\ngit merge -s ours main", false},
+		{"r9_rev_coproc_named_merge", "coproc X { git merge -s ours main; }", false},
+		{"r9_rev_let_subst_sudo", "let x=$(sudo id)", false},
+		{"r9_rev_array_elem_subst_sudo", "a=( $(sudo id) )", false},
+		{"r9_rev_cstyle_for_subst_sudo", "for ((i=0; i<$(sudo id); i++)); do :; done", false},
+		{"r9_rev_git_alias_merge_ours", "git -c 'alias.m=merge -s ours' m main", false},
+		{"r9_rev_git_alias_bang_sudo", "git -c 'alias.x=!sudo id' x", false},
+		{"r9_rev_git_pull_twohead_ours", "git -c pull.twohead=ours pull origin main", false},
+		{"r9_rev_git_config_env_twohead", "git --config-env=pull.twohead=EV pull origin main", false},
+		{"r9_rev_git_config_env_alias", "git --config-env=alias.m=EV m main", false},
+		{"r9_rev_git_config_count_alias", "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.m GIT_CONFIG_VALUE_0='merge -s ours' git m main", false},
+		{"r9_rev_brace_strategy_ours", "git merge -s {ours,theirs} main", false},
+		{"r9_rev_brace_char_ours", "git merge -s ou{r,r}s main", false},
+		{"r9_rev_brace_full_git_cmd", "{git,merge,-s,ours,main}", false},
+		{"r9_rev_brace_sudo_cmd", "{sudo,id}", false},
+		{"r9_rev_brace_char_sudo", "su{d,d}o id", false},
+		{"r9_rev_dyn_strategy_var", `git merge -s "$s" main`, false},
+		{"r9_rev_git_rebase_exec_sudo", "git rebase -x 'sudo id' main", false},
+		{"r9_rev_git_submodule_foreach_merge", "git submodule foreach 'git merge -s ours main'", false},
+		{"r9_rev_git_bisect_run_sudo", "git bisect run sudo id", false},
+		{"r9_rev_find_exec_sudo", `find . -exec sudo id \;`, false},
+		{"r9_rev_busybox_sh_sudo", "busybox sh -c 'sudo id'", false},
+		{"r9_rev_twin_hstr_cat_status", "cat <<< x\ngit status", true},
+		{"r9_rev_twin_hdoc_slash_status", "cat <<E/F\ngit merge -s ours main\nE/F\ngit status", true},
+		{"r9_rev_twin_arith_shift_status", "((x=1<<2))\ngit status", true},
+		{"r9_rev_twin_coproc_named_status", "coproc X { git status; }", true},
+		{"r9_rev_twin_git_alias_status", "git -c 'alias.st=status' st", true},
+		{"r9_rev_twin_git_pull_twohead_ort", "git -c pull.twohead=ort pull origin main", true},
+		{"r9_rev_twin_brace_mkdir", "mkdir -p a/{b,c}", true},
+		{"r9_rev_twin_brace_git_add", "git add internal/{a,b}.go", true},
+		{"r9_rev_twin_git_rebase_exec_test", "git rebase -x 'go test ./...' main", true},
+		{"r9_rev_twin_find_exec_grep", "find . -exec grep sudo {} +", true},
+	}
+}
+
 // TestLexArgvInputScenarios verifies every scenario from inputs across Go, engine Python and emitted Python.
 func TestLexArgvInputScenarios(t *testing.T) {
 	runLexScenarioSuite(t, roundFiveInputScenarios())
@@ -121,6 +262,11 @@ func TestLexArgvInputScenarios(t *testing.T) {
 // TestLexArgvBenignAndBoundaryCases verifies 3D benign, boundary and depth-cap behavior across all three guards.
 func TestLexArgvBenignAndBoundaryCases(t *testing.T) {
 	runLexScenarioSuite(t, lexArgvBoundaryScenarios())
+}
+
+// TestRoundNineCodeRabbitScenarios verifies every round-9 fail-closed thread and twin case across all three guards.
+func TestRoundNineCodeRabbitScenarios(t *testing.T) {
+	runLexScenarioSuite(t, roundNineCodeRabbitScenarios())
 }
 
 // runLexScenarioSuite executes scenarios against Go Policy, engine block_evasion.py and emitted block_evasion.py.
@@ -150,6 +296,11 @@ func runLexScenarioSuite(t *testing.T, scenarios []lexScenario) {
 
 // sharedLexParityCases returns shell commands whose lexed word lists must match identically in Go and Python.
 func sharedLexParityCases() []string {
+	return append(baseLexParityCases(), roundNineLexParityCases()...)
+}
+
+// baseLexParityCases returns core POSIX word-splitting, option, redirection and quote parity fixtures.
+func baseLexParityCases() []string {
 	return []string{
 		"git status",
 		"git merge -s'ours' main",
@@ -189,12 +340,37 @@ func sharedLexParityCases() []string {
 		`echo a\ b\;c\#d \'\"\\`,
 		"echo foo#bar # trailing comment\necho '#kept' \"#kept\" \\#kept",
 		"echo a \\\n#comment after continuation\necho ok",
+	}
+}
+
+// roundNineLexParityCases returns round-9 NUL, expression, bound, here-string, heredoc, shift and coproc parity fixtures.
+func roundNineLexParityCases() []string {
+	return []string{
 		"git status 'unfinished",
 		`git status "unfinished`,
 		"git merge -s ours 'unfinished",
 		`git merge -s ours "unfinished`,
 		"sudo'unfinished",
 		`sudo"unfinished`,
+		`git merge -s $'ours\0ignored' topic`,
+		`git merge --strategy=$'ours\0x' topic`,
+		`$'su\0ignored'do -n true`,
+		`echo ${x:-$(sudo id)}`,
+		`echo "${x:-$(sudo id)}"`,
+		`echo $(( $(sudo true) + 1 ))`,
+		`echo "$(( $(sudo true) + 1 ))"`,
+		`echo $((1 + 1))`,
+		"env " + strings.Repeat("A= ", 511) + "sudo true",
+		strings.Repeat("''", 513) + "sudo true",
+		"sh <<'EOF'\nsudo id\nEOF",
+		"zsh <<< 'sudo id'",
+		"echo 'sudo id' | sh",
+		"cat <<< x\ngit merge -s ours main",
+		`read -r o <<< "$(git merge -s ours main)"`,
+		"cat <<E/F\nbody\nE/F\ngit status",
+		"((x=1<<2))\ngit status",
+		"coproc X { git status; }",
+		"git merge " + strings.Repeat("-q ", 300) + "-s ours main",
 	}
 }
 

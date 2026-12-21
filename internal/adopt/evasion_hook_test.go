@@ -1365,7 +1365,14 @@ func TestEmittedInterceptorSearchesLikeTheEngineGuard(t *testing.T) {
 func TestEmittedInterceptorEnforcesConflictSideAndGeneratedExemption(t *testing.T) {
 	python, script := emittedInterceptor(t)
 	repo := newTestRepo(t, "conflict-side")
-	mustWrite(t, filepath.Join(repo, ".gitattributes"), "*.pb.go linguist-generated\n")
+	mustWrite(t, filepath.Join(repo, ".gitattributes"), "*.pb.go linguist-generated\ngendir linguist-generated=true\n")
+	mustWrite(t, filepath.Join(repo, "gen.pb.go"), "// generated\n")
+	mustWrite(t, filepath.Join(repo, "README.md"), "# readme\n")
+	mustWrite(t, filepath.Join(repo, "gendir", "plain.c"), "int x;\n")
+	testsupport.RunFixtureGit(t, repo, []string{"add", "--", "gen.pb.go", "README.md", "gendir/plain.c"})
+	if err := os.RemoveAll(filepath.Join(repo, "gendir")); err != nil {
+		t.Fatal(err)
+	}
 	builtin, err := agenthook.NewPolicy(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1393,6 +1400,9 @@ func TestEmittedInterceptorEnforcesConflictSideAndGeneratedExemption(t *testing.
 		{"include override", "git -c include.path=other restore -3 gen.pb.go", false},
 		{"restore bundle generated", "git restore -3W gen.pb.go", true},
 		{"mixed generated and plain", "git checkout --theirs gen.pb.go README.md", false},
+		{"absent directory gendir", "git checkout --theirs -- gendir", false},
+		{"ansi nul strategy", `git merge -s $'ours\0ignored' main`, false},
+		{"env -S dollar exec", `CMD=git env -S '${CMD} checkout --ours README.md'`, false},
 		{"checkout theirs generated", "git checkout --theirs gen.pb.go", true},
 		{"merge -X theirs allowed", "git merge -X theirs main", true},
 	} {

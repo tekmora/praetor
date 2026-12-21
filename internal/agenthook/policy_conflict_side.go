@@ -8,6 +8,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -21,6 +22,7 @@ const (
 	maxConflictOperands   = 256
 	maxConflictAttrBytes  = 64 << 10
 	conflictAttrTimeout   = 5 * time.Second
+	conflictExhaustedSub  = "\x00exhausted"
 )
 
 // ConflictSideSource is the built-in command rule refusing whole-side conflict resolution.
@@ -87,7 +89,7 @@ func conflictStatements(command string) ([][]string, bool) {
 			return nil, false
 		}
 	}
-	if tok.quote != 0 || !tok.flushStatement() {
+	if tok.pos < len(tok.command) || tok.quote != 0 || !tok.flushStatement() {
 		return nil, false
 	}
 	return tok.statements, true
@@ -300,7 +302,7 @@ func allowsGeneratedConflictSide(ctx context.Context, command, workDir string) b
 	return exempted > 0
 }
 
-// resolveInitialConflictDir resolves the hook payload cwd or falls back to the process working directory.
+// resolveInitialConflictDir resolves the hook payload cwd physically or falls back to the process working directory.
 func resolveInitialConflictDir(workDir string) string {
 	base := workDir
 	if base == "" {
@@ -314,7 +316,20 @@ func resolveInitialConflictDir(workDir string) string {
 	if err != nil {
 		return ""
 	}
-	return abs
+	return resolvePhysicalDir(abs)
+}
+
+// resolvePhysicalDir evaluates symlinks on candidate and verifies it names an existing directory.
+func resolvePhysicalDir(candidate string) string {
+	resolved, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return ""
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || !info.IsDir() {
+		return ""
+	}
+	return resolved
 }
 
 // evaluateConflictStatement judges one shell statement, returning updated cwd, whether a conflict-side command ran, and whether it passed.
@@ -339,7 +354,10 @@ func evaluateConflictStatement(ctx context.Context, tokens []string, currentDir 
 func conflictGitDeclaration(cmd string, args []string) bool {
 	switch cmd {
 	case "export", "declare", "typeset", "readonly":
-		for i := 0; i < len(args) && i < maxConflictTokens; i++ {
+		if len(args) > maxConflictTokens {
+			return true
+		}
+		for i := 0; i < len(args); i++ {
 			if strings.HasPrefix(args[i], "GIT_") {
 				return true
 			}
@@ -379,7 +397,12 @@ func isConflictGitProgram(token string) bool {
 func unwrapConflictPrelude(tokens []string, baseDir string) (string, []string, string, bool) {
 	dir := baseDir
 	tainted := false
-	for i := 0; i < len(tokens) && i < maxConflictTokens; i++ {
+	steps := 0
+	for i := 0; i < len(tokens); i++ {
+		if steps >= maxConflictTokens {
+			return "", nil, "", true
+		}
+		steps++
 		tok := tokens[i]
 		if name, ok := conflictAssignmentName(tok); ok {
 			tainted = tainted || strings.HasPrefix(name, "GIT_")
@@ -426,7 +449,12 @@ func isShellIdentByte(ch byte, allowDigit bool) bool {
 func consumeConflictEnv(tokens []string, start int, baseDir string) (int, string, bool) {
 	dir := baseDir
 	tainted := false
-	for i := start; i < len(tokens) && i < maxConflictTokens; i++ {
+	steps := 0
+	for i := start; i < len(tokens); i++ {
+		if steps >= maxConflictTokens {
+			return len(tokens), "", true
+		}
+		steps++
 		tok := tokens[i]
 		if tok == "--" {
 			return i + 1, dir, tainted
@@ -490,7 +518,7 @@ func separateEnvOption(tokens []string, idx int, dir string) (int, string, bool)
 	return idx, dir, true
 }
 
-// resolveConflictCD resolves a static cd target directory or returns empty string when unresolved.
+// resolveConflictCD resolves a static cd target directory when lexical and physical paths agree.
 func resolveConflictCD(args []string, baseDir string) string {
 	if len(args) > 0 && args[0] == "--" {
 		args = args[1:]
@@ -498,10 +526,29 @@ func resolveConflictCD(args []string, baseDir string) string {
 	if len(args) != 1 || args[0] == "" || args[0] == "-" {
 		return ""
 	}
-	return joinConflictDir(baseDir, args[0])
+	physical := joinConflictDir(baseDir, args[0])
+	if physical == "" {
+		return ""
+	}
+	lexical := filepath.Clean(filepath.FromSlash(args[0]))
+	if !filepath.IsAbs(lexical) {
+		lexical = filepath.Join(baseDir, lexical)
+	}
+	if !equalResolvedPath(physical, lexical) {
+		return ""
+	}
+	return physical
 }
 
-// joinConflictDir joins target onto baseDir, refusing unresolved shell characters or missing baseDir.
+// equalResolvedPath compares two cleaned filesystem paths using platform case sensitivity.
+func equalResolvedPath(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+// joinConflictDir resolves target physically from baseDir, refusing unresolved hops or metacharacters.
 func joinConflictDir(baseDir, target string) string {
 	if baseDir == "" || target == "" || strings.HasPrefix(target, "~") {
 		return ""
@@ -509,17 +556,23 @@ func joinConflictDir(baseDir, target string) string {
 	if strings.ContainsAny(target, "$`*?[]{}\x00\r\n") {
 		return ""
 	}
-	if filepath.IsAbs(target) {
-		return filepath.Clean(target)
+	candidate := filepath.FromSlash(target)
+	if !filepath.IsAbs(candidate) {
+		candidate = baseDir + string(os.PathSeparator) + candidate
 	}
-	return filepath.Join(baseDir, target)
+	return resolvePhysicalDir(candidate)
 }
 
-// parseGitConflictGlobal consumes git global options, chaining -C paths and flagging unsafe overrides.
+// parseGitConflictGlobal consumes git global options, chaining physical -C hops and failing closed on budget exhaustion.
 func parseGitConflictGlobal(tokens []string, baseDir string) (string, []string, string, bool) {
 	dir := baseDir
 	tainted := false
-	for i := 0; i < len(tokens) && i < maxConflictTokens; i++ {
+	steps := 0
+	for i := 0; i < len(tokens); i++ {
+		if steps >= maxConflictTokens {
+			return conflictExhaustedSub, nil, "", true
+		}
+		steps++
 		tok := tokens[i]
 		if !strings.HasPrefix(tok, "-") || tok == "-" {
 			return tok, tokens[i+1:], dir, tainted
@@ -601,66 +654,100 @@ func consumeGitGlobalBundleValue(tokens []string, idx, pos int) (int, string, bo
 	return idx + 1, tokens[idx+1], false
 }
 
-// isTaintedGitConfigPair refuses git -c overrides that can redirect attribute or worktree resolution.
+// isTaintedGitConfigPair refuses git -c overrides that redirect attributes, worktree roots, aliases or merge strategy.
 func isTaintedGitConfigPair(kv string) bool {
 	key, _, ok := strings.Cut(kv, "=")
 	if !ok || key == "" {
 		return true
 	}
-	lower := strings.ToLower(strings.TrimSpace(key))
+	return isConflictGitConfigKey(key)
+}
+
+// isConflictGitConfigKey reports whether a Git config key affects conflict strategy, aliases or attribute resolution.
+func isConflictGitConfigKey(rawKey string) bool {
+	lower := strings.ToLower(strings.TrimSpace(rawKey))
+	if lower == "" || lower == "pull.twohead" || strings.HasPrefix(lower, "alias.") {
+		return true
+	}
 	return slices.Contains(conflictTaintedConfigKeys, lower) || strings.HasPrefix(lower, "attr.") || strings.HasPrefix(lower, "includeif.")
+}
+
+// wordMetaAt returns the metadata byte for index i or 0 when out of bounds.
+func wordMetaAt(meta []uint8, i int) uint8 {
+	if i >= 0 && i < len(meta) {
+		return meta[i]
+	}
+	return 0
 }
 
 // parseConflictSubcommand classifies a git subcommand and extracts path operands when conflict-side flags appear.
 func parseConflictSubcommand(sub string, args []string) (bool, []string, bool) {
+	return parseConflictSubcommandMeta(sub, args, nil)
+}
+
+// parseConflictSubcommandMeta classifies a git subcommand using per-word brace and dynamic metadata.
+func parseConflictSubcommandMeta(sub string, args []string, meta []uint8) (bool, []string, bool) {
+	if sub == conflictExhaustedSub {
+		return true, nil, false
+	}
 	if slices.Contains(conflictStrategySubcommands, sub) {
-		return parseConflictStrategySubcommand(sub, args), nil, false
+		return parseConflictStrategySubcommandMeta(sub, args, meta), nil, false
 	}
 	switch sub {
 	case "checkout", "restore":
-		return parseConflictCheckoutOrRestore(sub, args)
+		return parseConflictCheckoutOrRestoreMeta(sub, args, meta)
 	case "checkout-index":
-		return parseConflictCheckoutIndex(args)
+		return parseConflictCheckoutIndexMeta(args, meta)
 	default:
 		return false, nil, true
 	}
 }
 
-// parseConflictStrategySubcommand parses merge/pull/rebase/cherry-pick/revert against gitSubcommandSpecs.
-func parseConflictStrategySubcommand(sub string, args []string) bool {
+// parseConflictStrategySubcommandMeta parses merge/pull/rebase/cherry-pick/revert with brace and dynamic checks.
+func parseConflictStrategySubcommandMeta(sub string, args []string, meta []uint8) bool {
 	spec := gitSubcommandSpecs[sub]
-	for i := 0; i < len(args) && i < maxConflictTokens; i++ {
+	steps := 0
+	for i := 0; i < len(args); i++ {
+		if steps >= maxConflictTokens {
+			return true
+		}
+		steps++
 		tok := args[i]
 		if tok == "--" {
 			return false
 		}
+		if wordMetaAt(meta, i)&wordMetaBrace != 0 {
+			return true
+		}
 		if !strings.HasPrefix(tok, "-") || tok == "-" {
 			continue
 		}
-		if strings.HasPrefix(tok, "--") {
-			if stepStrategyLongOption(spec, args, &i) {
-				return true
-			}
-			continue
-		}
-		if stepStrategyShortBundle(spec, args, &i) {
+		if stepStrategyOptionMeta(spec, args, meta, &i) {
 			return true
 		}
 	}
 	return false
 }
 
-// stepStrategyLongOption resolves one long option on a strategy subcommand, consuming values including --.
-func stepStrategyLongOption(spec optionSpec, args []string, idx *int) bool {
+// stepStrategyOptionMeta dispatches one long or short option on a strategy subcommand.
+func stepStrategyOptionMeta(spec optionSpec, args []string, meta []uint8, idx *int) bool {
+	if strings.HasPrefix(args[*idx], "--") {
+		return stepStrategyLongOptionMeta(spec, args, meta, idx)
+	}
+	return stepStrategyShortBundleMeta(spec, args, meta, idx)
+}
+
+// stepStrategyLongOptionMeta resolves one long option on a strategy subcommand, refusing ours or dynamic strategy values.
+func stepStrategyLongOptionMeta(spec optionSpec, args []string, meta []uint8, idx *int) bool {
 	name, val, hasEq := strings.Cut(args[*idx][2:], "=")
 	canonical, kind, _ := resolveLongOption(spec, name)
 	if canonical == "strategy" {
 		if hasEq {
-			return val == "ours"
+			return val == "ours" || wordMetaAt(meta, *idx)&wordMetaDynamic != 0
 		}
 		if *idx+1 < len(args) {
 			*idx++
-			return args[*idx] == "ours"
+			return args[*idx] == "ours" || wordMetaAt(meta, *idx)&wordMetaDynamic != 0
 		}
 		return false
 	}
@@ -670,12 +757,12 @@ func stepStrategyLongOption(spec optionSpec, args []string, idx *int) bool {
 	return false
 }
 
-// stepStrategyShortBundle scans a single-dash bundle letter by letter on a strategy subcommand.
-func stepStrategyShortBundle(spec optionSpec, args []string, idx *int) bool {
+// stepStrategyShortBundleMeta scans a single-dash bundle letter by letter on a strategy subcommand.
+func stepStrategyShortBundleMeta(spec optionSpec, args []string, meta []uint8, idx *int) bool {
 	tok := args[*idx]
 	shortStrategyReq := strings.ContainsRune(spec.shortReq, 's')
 	for j := 1; j < len(tok); j++ {
-		matched, stop := stepStrategyShortLetter(spec, shortStrategyReq, tok, j, args, idx)
+		matched, stop := stepStrategyShortLetterMeta(spec, shortStrategyReq, tok, j, args, meta, idx)
 		if stop {
 			return matched
 		}
@@ -683,12 +770,12 @@ func stepStrategyShortBundle(spec optionSpec, args []string, idx *int) bool {
 	return false
 }
 
-// stepStrategyShortLetter inspects one letter at pos inside a strategy subcommand short bundle.
-func stepStrategyShortLetter(spec optionSpec, shortStrategyReq bool, tok string, pos int, args []string, idx *int) (bool, bool) {
+// stepStrategyShortLetterMeta inspects one letter at pos inside a strategy subcommand short bundle.
+func stepStrategyShortLetterMeta(spec optionSpec, shortStrategyReq bool, tok string, pos int, args []string, meta []uint8, idx *int) (bool, bool) {
 	ch := tok[pos]
 	if ch == 's' {
 		if shortStrategyReq {
-			return checkRequiredShortStrategy(tok, pos, args, idx), true
+			return checkRequiredShortStrategyMeta(tok, pos, args, meta, idx), true
 		}
 		if isSignoffOursTail(tok, pos, args, *idx) {
 			return true, true
@@ -704,14 +791,14 @@ func stepStrategyShortLetter(spec optionSpec, shortStrategyReq bool, tok string,
 	return false, strings.ContainsRune(spec.shortOpt, rune(ch)) && pos+1 < len(tok)
 }
 
-// checkRequiredShortStrategy handles -s when it takes a mandatory strategy value (merge/pull/rebase).
-func checkRequiredShortStrategy(tok string, pos int, args []string, idx *int) bool {
+// checkRequiredShortStrategyMeta handles -s when it takes a mandatory strategy value (merge/pull/rebase).
+func checkRequiredShortStrategyMeta(tok string, pos int, args []string, meta []uint8, idx *int) bool {
 	if pos+1 < len(tok) {
-		return tok[pos+1:] == "ours"
+		return tok[pos+1:] == "ours" || wordMetaAt(meta, *idx)&wordMetaDynamic != 0
 	}
 	if *idx+1 < len(args) {
 		*idx++
-		return args[*idx] == "ours"
+		return args[*idx] == "ours" || wordMetaAt(meta, *idx)&wordMetaDynamic != 0
 	}
 	return false
 }
@@ -734,31 +821,44 @@ func allCharsInSet(s, allowed string) bool {
 	return true
 }
 
-// scanConflictPathSubcommand scans options and path operands of a path-scoped Git conflict subcommand.
-func scanConflictPathSubcommand(args []string, stepOpt func([]string, *int) (bool, bool)) (bool, []string, bool) {
+// scanConflictPathSubcommandMeta scans options and path operands, failing closed on brace options or budget exhaustion.
+func scanConflictPathSubcommandMeta(args []string, meta []uint8, stepOpt func([]string, []uint8, *int) (bool, bool)) (bool, []string, bool) {
 	afterDashDash, triggered, valid := false, false, true
 	var operands []string
-	for i := 0; i < len(args) && i < maxConflictTokens; i++ {
-		tok := args[i]
-		if !afterDashDash && tok == "--" {
-			afterDashDash = true
-			continue
+	steps := 0
+	for i := 0; i < len(args); i++ {
+		if steps >= maxConflictTokens {
+			return true, nil, false
 		}
-		if !afterDashDash && strings.HasPrefix(tok, "-") && tok != "-" {
-			trig, ok := stepOpt(args, &i)
-			triggered = triggered || trig
-			valid = valid && ok
-			continue
+		steps++
+		if !afterDashDash {
+			if args[i] == "--" {
+				afterDashDash = true
+				continue
+			}
+			if wordMetaAt(meta, i)&wordMetaBrace != 0 {
+				return true, nil, false
+			}
+			if isDashOptionToken(args[i]) {
+				trig, ok := stepOpt(args, meta, &i)
+				triggered, valid = triggered || trig, valid && ok
+				continue
+			}
 		}
-		operands = append(operands, tok)
+		operands = append(operands, args[i])
 	}
 	return triggered, operands, valid
 }
 
-// parseConflictCheckoutOrRestore parses git checkout or git restore for --ours/--theirs and path operands.
-func parseConflictCheckoutOrRestore(sub string, args []string) (bool, []string, bool) {
+// isDashOptionToken reports whether tok is a non-stdin option beginning with '-'.
+func isDashOptionToken(tok string) bool {
+	return len(tok) > 1 && tok[0] == '-'
+}
+
+// parseConflictCheckoutOrRestoreMeta parses git checkout or git restore with brace-expansion refusal.
+func parseConflictCheckoutOrRestoreMeta(sub string, args []string, meta []uint8) (bool, []string, bool) {
 	spec := gitSubcommandSpecs[sub]
-	return scanConflictPathSubcommand(args, func(argv []string, idx *int) (bool, bool) {
+	return scanConflictPathSubcommandMeta(args, meta, func(argv []string, _ []uint8, idx *int) (bool, bool) {
 		return stepCheckoutRestoreOption(sub, spec, argv, idx)
 	})
 }
@@ -821,13 +921,13 @@ func stepCheckoutRestoreShort(sub string, spec optionSpec, tok string, idx *int)
 	return triggered, valid
 }
 
-// parseConflictCheckoutIndex parses git checkout-index for --stage=2/3 and path operands.
-func parseConflictCheckoutIndex(args []string) (bool, []string, bool) {
-	return scanConflictPathSubcommand(args, classifyCheckoutIndexFlag)
+// parseConflictCheckoutIndexMeta parses git checkout-index for --stage=2/3 and dynamic stage values.
+func parseConflictCheckoutIndexMeta(args []string, meta []uint8) (bool, []string, bool) {
+	return scanConflictPathSubcommandMeta(args, meta, classifyCheckoutIndexFlagMeta)
 }
 
-// classifyCheckoutIndexFlag inspects one git checkout-index option token against gitSubcommandSpecs.
-func classifyCheckoutIndexFlag(args []string, idx *int) (bool, bool) {
+// classifyCheckoutIndexFlagMeta inspects one git checkout-index option token against gitSubcommandSpecs.
+func classifyCheckoutIndexFlagMeta(args []string, meta []uint8, idx *int) (bool, bool) {
 	tok := args[*idx]
 	if !strings.HasPrefix(tok, "--") {
 		return false, len(tok) > 1 && allCharsInSet(tok[1:], "uqfn")
@@ -836,14 +936,7 @@ func classifyCheckoutIndexFlag(args []string, idx *int) (bool, bool) {
 	name, val, hasEq := strings.Cut(tok[2:], "=")
 	canonical, kind, _ := resolveLongOption(spec, name)
 	if canonical == "stage" {
-		if hasEq {
-			return classifyStageValue(val)
-		}
-		if *idx+1 >= len(args) {
-			return true, false
-		}
-		*idx++
-		return classifyStageValue(args[*idx])
+		return resolveCheckoutIndexStageMeta(args, meta, idx, val, hasEq)
 	}
 	if !hasEq && slices.Contains(conflictIndexSafeLong, canonical) {
 		return false, true
@@ -852,6 +945,21 @@ func classifyCheckoutIndexFlag(args []string, idx *int) (bool, bool) {
 		*idx++
 	}
 	return false, false
+}
+
+// resolveCheckoutIndexStageMeta resolves --stage=<n> or --stage <n> on git checkout-index, failing closed on dynamic values.
+func resolveCheckoutIndexStageMeta(args []string, meta []uint8, idx *int, val string, hasEq bool) (bool, bool) {
+	if !hasEq {
+		if *idx+1 >= len(args) {
+			return true, false
+		}
+		*idx++
+		val = args[*idx]
+	}
+	if wordMetaAt(meta, *idx)&wordMetaDynamic != 0 {
+		return true, false
+	}
+	return classifyStageValue(val)
 }
 
 // classifyStageValue reports whether a checkout-index --stage value triggers stage 2/3 and whether it is valid.
@@ -884,9 +992,9 @@ func hasConflictDirectorySuffix(op string) bool {
 	return false
 }
 
-// allOperandsLinguistGenerated verifies every operand resolves to linguist-generated set or true in dir.
+// allOperandsLinguistGenerated verifies every operand matches its exact index entry and resolves to linguist-generated.
 func allOperandsLinguistGenerated(ctx context.Context, dir string, operands []string) bool {
-	if !validConflictOperandsInDir(dir, operands) {
+	if !validConflictOperandsInDir(dir, operands) || !operandsMatchGitIndex(ctx, dir, operands) {
 		return false
 	}
 	argv := append([]string{"check-attr", "-z", "linguist-generated", "--"}, operands...)
@@ -895,6 +1003,39 @@ func allOperandsLinguistGenerated(ctx context.Context, dir string, operands []st
 		return false
 	}
 	return verifyLinguistAttrRecords(res.Stdout, operands)
+}
+
+// operandsMatchGitIndex verifies git ls-files resolves operands solely to the operands themselves.
+func operandsMatchGitIndex(ctx context.Context, dir string, operands []string) bool {
+	argv := append([]string{"ls-files", "-z", "--cached", "--deduplicate", "--error-unmatch", "--"}, operands...)
+	res, err := util.RunGitProbeWithin(ctx, dir, maxConflictAttrBytes, conflictAttrTimeout, argv...)
+	if err != nil {
+		return false
+	}
+	return verifyExactIndexOperandSet(res.Stdout, operands)
+}
+
+// verifyExactIndexOperandSet checks NUL-terminated ls-files paths equal the unique set of operands.
+func verifyExactIndexOperandSet(stdout []byte, operands []string) bool {
+	if len(stdout) == 0 || stdout[len(stdout)-1] != 0 {
+		return false
+	}
+	want := make(map[string]bool, len(operands))
+	for i := 0; i < len(operands) && i < maxConflictOperands; i++ {
+		want[operands[i]] = true
+	}
+	entries := strings.Split(string(stdout[:len(stdout)-1]), "\x00")
+	if len(entries) > maxConflictOperands {
+		return false
+	}
+	got := make(map[string]bool, len(want))
+	for i := 0; i < len(entries); i++ {
+		if !want[entries[i]] {
+			return false
+		}
+		got[entries[i]] = true
+	}
+	return len(got) == len(want)
 }
 
 // validConflictOperandsInDir validates dir and every path operand before invoking git check-attr.
