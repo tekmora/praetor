@@ -181,3 +181,11 @@ func boundedCommand(ctx context.Context, dir, name string, stdin io.Reader, args
 	}
 	return cmd, nil
 }
+
+type commandStderrKey struct{}
+
+// WithCommandStderr makes RunCommand pass bounded stderr to observe on success and failure.
+// The observer runs synchronously before RunCommand returns and must treat the bytes as read-only.
+func WithCommandStderr(ctx context.Context, observe func([]byte)) context.Context {
+	return context.WithValue(ctx, commandStderrKey{}, observe)
+}

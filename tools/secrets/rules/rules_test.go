@@ -5,10 +5,13 @@
 package rules_test
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/cordanaLLM/praetor/tools/secrets"
 	"github.com/cordanaLLM/praetor/tools/secrets/rules"
 )
 
@@ -200,4 +203,29 @@ func TestJudge_3D(t *testing.T) {
 			t.Errorf("expected 1 stale entry, got %d", len(res.Stale))
 		}
 	})
+}
+
+// TestParseScanReport distinguishes a findings exit from a failed or interrupted scan.
+func TestParseScanReport(t *testing.T) {
+	finding := []byte(`[{"Fingerprint":"found"}]`)
+	for _, tc := range []struct {
+		status    error
+		log       string
+		wantError bool
+	}{
+		{nil, "INF scan completed", false},
+		{secrets.ScannerExit(1), "WRN leaks found", false},
+		{secrets.ScannerExit(2), "", true},
+		{errors.Join(secrets.ScannerExit(1), context.DeadlineExceeded), "", true},
+		{nil, "ERR [git] fatal: bad object", true},
+		{secrets.ScannerExit(1), "ERR stderr is not empty", true},
+	} {
+		got, err := rules.ParseScanReport(finding, tc.status, tc.log)
+		if (err != nil) != tc.wantError || (!tc.wantError && len(got) != 1) {
+			t.Errorf("exit %v log %q: %v, %v", tc.status, tc.log, got, err)
+		}
+	}
+	if _, err := rules.ParseScanReport([]byte("[]"), secrets.ScannerExit(1), ""); err == nil {
+		t.Error("empty report excused a failure")
+	}
 }

@@ -237,3 +237,16 @@ func TestGate_RefScoping_3D(t *testing.T) {
 		}
 	})
 }
+
+func TestGate_IncompleteHistory(t *testing.T) {
+	for _, blobless := range []bool{false, true} {
+		dir, _ := secrets.BuildIncompleteHistory(t, blobless)
+		if out, code := runGateCLI(t, dir, ""); code != 2 || !strings.Contains(out, "git rev-list") {
+			t.Errorf("blobless=%t: exit %d, want incomplete object walk: %s", blobless, code, out)
+		}
+	}
+	secrets.InstallPartialScanner(t)
+	if out, code := runGateCLI(t, secrets.BuildCleanRepo(t), ""); code != 2 || !strings.Contains(out, "stderr is not empty") {
+		t.Errorf("scanner diagnostic: exit %d, want incomplete scan: %s", code, out)
+	}
+}

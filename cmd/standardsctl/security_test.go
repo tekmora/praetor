@@ -484,7 +484,7 @@ func checkAdoptWorkflowResolvedGo(t *testing.T, file string, wantCalls int) {
 }
 
 func TestSecuritySecrets_Negative_FindingExitsThree(t *testing.T) {
-	dir := t.TempDir()
+	dir := secrets.BuildCleanRepo(t)
 	reportJSON := `[{"RuleID":"generic-api-key","File":"creds.py","StartLine":1,"Commit":"1122334455667788990011223344556677889900","Fingerprint":"fp1"}]`
 	run := func(_ context.Context, _ string, _ string, args ...string) (string, error) {
 		for i := 0; i < len(args); i++ {
@@ -494,7 +494,7 @@ func TestSecuritySecrets_Negative_FindingExitsThree(t *testing.T) {
 				}
 			}
 		}
-		return "", errors.New("exit status 1")
+		return "", secrets.ScannerExit(1)
 	}
 	var stdout, stderr bytes.Buffer
 	err := dispatchSecurity([]string{"secrets", "--path=" + dir}, run, &stdout, &stderr)
@@ -510,7 +510,7 @@ func TestSecuritySecrets_Negative_FindingExitsThree(t *testing.T) {
 }
 
 func TestSecuritySecrets_Positive_CleanPasses(t *testing.T) {
-	dir := t.TempDir()
+	dir := secrets.BuildCleanRepo(t)
 	run := func(_ context.Context, _ string, _ string, args ...string) (string, error) {
 		for i := 0; i < len(args); i++ {
 			if args[i] == "--report-path" && i+1 < len(args) {
@@ -572,7 +572,7 @@ func TestSecuritySecrets_BaselineRefusal(t *testing.T) {
 			args := []string{"secrets", "--path=" + tc.dir, "--record-baseline", "--reason=accepted"}
 			finding := fmt.Sprintf(`[{"RuleID":"generic-api-key","File":"creds.py","StartLine":3,"Fingerprint":%q}]`, tc.fingerprint)
 			var stdout, stderr bytes.Buffer
-			if err := dispatchSecurity(args, stubSecretsReportRunner(finding, errors.New("exit 1")), &stdout, &stderr); err != nil {
+			if err := dispatchSecurity(args, stubSecretsReportRunner(finding, secrets.ScannerExit(1)), &stdout, &stderr); err != nil {
 				t.Fatalf("seed baseline: %v: %s", err, stderr.String())
 			}
 			path := filepath.Join(tc.dir, ".standards-baseline.json")
@@ -595,10 +595,10 @@ func TestSecuritySecrets_BaselineRefusal(t *testing.T) {
 }
 
 func TestSecuritySecrets_BaselineLifecycle_3D(t *testing.T) {
-	dir := t.TempDir()
+	dir := secrets.BuildCleanRepo(t)
 	oneFinding := `[{"RuleID":"generic-api-key","File":"creds.py","StartLine":3,"Commit":"aaaa","Secret":"SYNTH-REDACT-ME","Match":"KEY=SYNTH-REDACT-ME","Fingerprint":"synth-fp-1"}]`
 	var stdout, stderr bytes.Buffer
-	err := dispatchSecurity([]string{"secrets", "--path=" + dir, "--record-baseline"}, stubSecretsReportRunner(oneFinding, errors.New("exit 1")), &stdout, &stderr)
+	err := dispatchSecurity([]string{"secrets", "--path=" + dir, "--record-baseline"}, stubSecretsReportRunner(oneFinding, secrets.ScannerExit(1)), &stdout, &stderr)
 	if err != nil || exitCode(err) != 0 {
 		t.Fatalf("initial record failed: err=%v stderr=%s", err, stderr.String())
 	}
@@ -615,7 +615,7 @@ func TestSecuritySecrets_BaselineLifecycle_3D(t *testing.T) {
 func assertSecuritySecretsBaselineVerdicts(t *testing.T, dir, oneFinding string, runReport func(string, error) govuln.Runner) {
 	t.Helper()
 	var stdout, stderr bytes.Buffer
-	err := dispatchSecurity([]string{"secrets", "--path=" + dir}, runReport(oneFinding, errors.New("exit 1")), &stdout, &stderr)
+	err := dispatchSecurity([]string{"secrets", "--path=" + dir}, runReport(oneFinding, secrets.ScannerExit(1)), &stdout, &stderr)
 	if err != nil || !strings.Contains(stdout.String(), "secrets: PASS: zero blocking secret findings (1 baselined)") {
 		t.Fatalf("baselined check failed: err=%v stdout=%q stderr=%q", err, stdout.String(), stderr.String())
 	}
@@ -628,13 +628,13 @@ func assertSecuritySecretsBaselineVerdicts(t *testing.T, dir, oneFinding string,
 	twoFindings := `[{"RuleID":"generic-api-key","File":"creds.py","StartLine":3,"Commit":"aaaa","Fingerprint":"synth-fp-1"},{"RuleID":"aws-access-token","File":"b.py","StartLine":8,"Commit":"bbbb","Fingerprint":"synth-fp-2"}]`
 	stdout.Reset()
 	stderr.Reset()
-	err = dispatchSecurity([]string{"secrets", "--path=" + dir, "--record-baseline"}, runReport(twoFindings, errors.New("exit 1")), &stdout, &stderr)
+	err = dispatchSecurity([]string{"secrets", "--path=" + dir, "--record-baseline"}, runReport(twoFindings, secrets.ScannerExit(1)), &stdout, &stderr)
 	if exitCode(err) != secretsIncompleteExit {
 		t.Fatalf("record increase without reason: exit=%d, want %d", exitCode(err), secretsIncompleteExit)
 	}
 	stdout.Reset()
 	stderr.Reset()
-	err = dispatchSecurity([]string{"secrets", "--path=" + dir, "--record-baseline", "--reason=accepted"}, runReport(twoFindings, errors.New("exit 1")), &stdout, &stderr)
+	err = dispatchSecurity([]string{"secrets", "--path=" + dir, "--record-baseline", "--reason=accepted"}, runReport(twoFindings, secrets.ScannerExit(1)), &stdout, &stderr)
 	if err != nil || !strings.Contains(stdout.String(), "secrets: recorded 2 HISS-12 finding(s)") {
 		t.Fatalf("record increase with reason failed: err=%v stdout=%q stderr=%q", err, stdout.String(), stderr.String())
 	}

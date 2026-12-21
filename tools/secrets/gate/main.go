@@ -109,6 +109,11 @@ func loadEnvironmentExceptions(today time.Time) ([]Entry, error) {
 }
 
 func executeGitleaks(ctx context.Context, dir, cfg string) (findings []Finding, err error) {
+	walk := exec.CommandContext(ctx, "git", ObjectWalkArgs(logOpts)...)
+	walk.Dir = dir
+	if err := walk.Run(); err != nil {
+		return nil, fmt.Errorf("git rev-list object walk failed: fetch or repair missing history and retry: %w", err)
+	}
 	if _, err := exec.LookPath("gitleaks"); err != nil {
 		return nil, fmt.Errorf("gitleaks not found on PATH: %w", err)
 	}
@@ -137,25 +142,7 @@ func executeGitleaks(ctx context.Context, dir, cfg string) (findings []Finding, 
 		}
 		return nil, fmt.Errorf("read gitleaks report: %w", readErr)
 	}
-	return parseGateReport(data, runErr, out)
-}
-
-func parseGateReport(data []byte, runErr error, out []byte) ([]Finding, error) {
-	trimmed := strings.TrimSpace(string(data))
-	if len(trimmed) == 0 {
-		if runErr != nil {
-			return nil, fmt.Errorf("gitleaks did not complete: %w: %s", runErr, out)
-		}
-		return nil, nil
-	}
-	var findings []Finding
-	if err := json.Unmarshal(data, &findings); err != nil {
-		return nil, fmt.Errorf("unmarshal report JSON: %w", err)
-	}
-	if len(findings) == 0 && runErr != nil {
-		return nil, fmt.Errorf("gitleaks did not complete: %w: %s", runErr, out)
-	}
-	return findings, nil
+	return ParseScanReport(data, runErr, string(out))
 }
 
 func reportGateResult(res Result, stdout, stderr io.Writer) int {

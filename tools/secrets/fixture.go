@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/cordanaLLM/praetor/internal/testsupport"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -57,6 +58,8 @@ func runGitCommand(t testing.TB, dir string, args ...string) string {
 
 func initBaseRepo(t testing.TB) (string, recipeConfig) {
 	t.Helper()
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	recipe, err := loadRecipeConfig()
 	if err != nil {
 		t.Fatalf("load recipe: %v", err)
@@ -142,11 +145,11 @@ func BuildRepoWithFile(t testing.TB, gitleaksConfig []byte, relPath, content str
 	if err := os.WriteFile(filepath.Join(dir, ".gitleaks.toml"), gitleaksConfig, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	target := filepath.Join(dir, filepath.FromSlash(relPath))
-	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+	target := filepath.FromSlash(relPath)
+	if err := util.MkdirConfined(dir, filepath.Dir(target), util.SecureDirPerm); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(target, []byte(content), 0o600); err != nil {
+	if err := util.WriteFileConfined(dir, target, []byte(content), util.SecureFilePerm); err != nil {
 		t.Fatal(err)
 	}
 	runGitCommand(t, dir, "add", ".")
@@ -222,3 +225,51 @@ func stringsTrim(s string) string {
 	}
 	return s
 }
+
+// BuildIncompleteHistory leaves every commit reachable but makes a historical blob unavailable.
+func BuildIncompleteHistory(t testing.TB, blobless bool) (string, string) {
+	t.Helper()
+	dir, commit := BuildMergeLeakRepo(t)
+	if blobless {
+		runGitCommand(t, dir, "config", "uploadpack.allowFilter", "true")
+		clone := t.TempDir()
+		runGitCommand(t, dir, "clone", "--no-local", "--no-checkout", "--filter=blob:none", dir, clone)
+		runGitCommand(t, clone, "checkout", "HEAD", "--", ".gitleaks.toml")
+		runGitCommand(t, clone, "remote", "set-url", "origin", filepath.Join(clone, "missing"))
+		return clone, commit
+	}
+	blob := stringsTrim(runGitCommand(t, dir, "rev-parse", commit+":creds.py"))
+	path := filepath.Join(dir, ".git", "objects", blob[:2], blob[2:])
+	if err := os.Rename(path, path+".missing"); err != nil {
+		t.Fatal(err)
+	}
+	return dir, commit
+}
+
+// InstallPartialScanner simulates a successful gitleaks process reporting a failed git log only on stderr.
+func InstallPartialScanner(t testing.TB) {
+	t.Helper()
+	dir := t.TempDir()
+	testsupport.BuildExecutable(t, dir, "gitleaks", `package main
+import ("fmt"; "os")
+func main() {
+	for i := 1; i+1 < len(os.Args); i++ {
+		if os.Args[i] == "--report-path" {
+			if err := os.WriteFile(os.Args[i+1], []byte("[]"), 0600); err != nil { os.Exit(2) }
+			fmt.Fprintln(os.Stderr, "ERR stderr is not empty")
+			return
+		}
+	}
+	os.Exit(2)
+}`)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// ScannerExit supplies the process status of a stub scanner without parsing error strings.
+type ScannerExit int
+
+// ExitCode matches the status accessor on exec.ExitError.
+func (e ScannerExit) ExitCode() int { return int(e) }
+
+// Error renders the process status for diagnostics.
+func (e ScannerExit) Error() string { return fmt.Sprintf("exit status %d", e) }

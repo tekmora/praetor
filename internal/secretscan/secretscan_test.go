@@ -317,7 +317,7 @@ func TestCheck_Baseline_3D(t *testing.T) {
 }
 
 func testBaselineNewFindingFails(t *testing.T) {
-	dir := t.TempDir()
+	dir := secrets.BuildCleanRepo(t)
 	base := &baseline.Baseline{
 		Version: 1,
 		Infractions: []baseline.Infraction{
@@ -330,7 +330,7 @@ func testBaselineNewFindingFails(t *testing.T) {
 	reportJSON := `[{"RuleID":"generic-api-key","File":"creds.py","StartLine":2,"Commit":"aaaa","Fingerprint":"synth-fp-new"}]`
 	report, err := secretscan.Check(t.Context(), secretscan.Options{
 		Dir: dir,
-		Run: stubReportRunner(reportJSON, fmt.Errorf("exit status 1")),
+		Run: stubReportRunner(reportJSON, secrets.ScannerExit(1)),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -341,7 +341,7 @@ func testBaselineNewFindingFails(t *testing.T) {
 }
 
 func testBaselineMatchedFindingPasses(t *testing.T) {
-	dir := t.TempDir()
+	dir := secrets.BuildCleanRepo(t)
 	base := &baseline.Baseline{
 		Version: 1,
 		Infractions: []baseline.Infraction{
@@ -354,7 +354,7 @@ func testBaselineMatchedFindingPasses(t *testing.T) {
 	reportJSON := `[{"RuleID":"generic-api-key","File":"creds.py","StartLine":1,"Commit":"aaaa","Fingerprint":"synth-fp-1"}]`
 	report, err := secretscan.Check(t.Context(), secretscan.Options{
 		Dir: dir,
-		Run: stubReportRunner(reportJSON, fmt.Errorf("exit status 1")),
+		Run: stubReportRunner(reportJSON, secrets.ScannerExit(1)),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -368,7 +368,7 @@ func testBaselineMatchedFindingPasses(t *testing.T) {
 }
 
 func testBaselineStaleEntryPasses(t *testing.T) {
-	dir := t.TempDir()
+	dir := secrets.BuildCleanRepo(t)
 	base := &baseline.Baseline{
 		Version: 1,
 		Infractions: []baseline.Infraction{
@@ -407,12 +407,12 @@ func TestRecordBaseline_3D(t *testing.T) {
 	}
 	oneFinding := `[{"RuleID":"generic-api-key","File":"creds.py","StartLine":4,"Commit":"aaaa","Secret":"SYNTH-DO-NOT-WRITE","Match":"KEY=SYNTH-DO-NOT-WRITE","Fingerprint":"synth-fp-1"}]`
 	if _, err := secretscan.RecordBaseline(t.Context(), secretscan.RecordOptions{
-		Options: secretscan.Options{Dir: dir, Run: stubReportRunner(oneFinding, fmt.Errorf("exit status 1"))},
+		Options: secretscan.Options{Dir: dir, Run: stubReportRunner(oneFinding, secrets.ScannerExit(1))},
 	}); err == nil {
 		t.Fatal("expected count increase without --reason to be refused")
 	}
 	res, err := secretscan.RecordBaseline(t.Context(), secretscan.RecordOptions{
-		Options: secretscan.Options{Dir: dir, Run: stubReportRunner(oneFinding, fmt.Errorf("exit status 1"))},
+		Options: secretscan.Options{Dir: dir, Run: stubReportRunner(oneFinding, secrets.ScannerExit(1))},
 		Reason:  "adoption baseline",
 	})
 	if err != nil {
@@ -430,7 +430,7 @@ func TestRecordBaseline_3D(t *testing.T) {
 	}
 	twoFindings := `[{"RuleID":"generic-api-key","File":"creds.py","StartLine":4,"Commit":"aaaa","Fingerprint":"synth-fp-1"},{"RuleID":"aws-access-token","File":"b.py","StartLine":8,"Commit":"bbbb","Fingerprint":"synth-fp-2"}]`
 	if _, err := secretscan.RecordBaseline(t.Context(), secretscan.RecordOptions{
-		Options: secretscan.Options{Dir: dir, Run: stubReportRunner(twoFindings, fmt.Errorf("exit status 1"))},
+		Options: secretscan.Options{Dir: dir, Run: stubReportRunner(twoFindings, secrets.ScannerExit(1))},
 	}); err == nil {
 		t.Fatal("expected second record with more findings and no reason to be refused")
 	}
@@ -488,7 +488,7 @@ func testRecordBaselineFindingsWritesCurrentOnly(t *testing.T) {
 	dir, stale := seedReachableStaleBaseline(t)
 	currentFinding := `[{"RuleID":"generic-api-key","File":"creds.py","StartLine":4,"Commit":"aaaa","Fingerprint":"synth-fp-current"}]`
 	res, err := secretscan.RecordBaseline(t.Context(), secretscan.RecordOptions{
-		Options: secretscan.Options{Dir: dir, Run: stubReportRunner(currentFinding, fmt.Errorf("exit status 1"))},
+		Options: secretscan.Options{Dir: dir, Run: stubReportRunner(currentFinding, secrets.ScannerExit(1))},
 		Reason:  "record current secret finding",
 	})
 	if err != nil {

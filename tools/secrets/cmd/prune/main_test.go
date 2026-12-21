@@ -1,0 +1,53 @@
+// SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+//
+// SPDX-License-Identifier: EUPL-1.2
+
+package main
+
+import (
+	"bytes"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/cordanaLLM/praetor/internal/baseline"
+	"github.com/cordanaLLM/praetor/internal/secretscan"
+	"github.com/cordanaLLM/praetor/tools/secrets"
+)
+
+func TestPruneAllowance(t *testing.T) {
+	t.Chdir(filepath.Join("..", ".."))
+	dir := secrets.BuildCleanRepo(t)
+	path := filepath.Join(dir, secretscan.BaselineFile)
+	kept := baseline.Infraction{RuleID: "HISS-04", FilePath: "main.go", Fingerprint: "kept"}
+	base := &baseline.Baseline{Version: 1, Infractions: []baseline.Infraction{
+		kept, {RuleID: secretscan.BaselineRuleID, FilePath: "old.py", Fingerprint: "reviewed"},
+		{RuleID: secretscan.BaselineRuleID, FilePath: "other.py", Fingerprint: "other"},
+	}}
+	if err := baseline.SaveBaseline(path, base); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	checkInvalidPruneFlags(t, dir)
+	err := run([]string{"--path=" + dir, "--prune=reviewed", "--reason=squashed branch"}, &out)
+	if err != nil || !strings.Contains(out.String(), "reviewed") || !strings.Contains(out.String(), "squashed branch") {
+		t.Fatalf("missing audit output: %v %q", err, out.String())
+	}
+	got, err := baseline.LoadBaseline(path)
+	if err != nil || len(got.Infractions) != 2 || got.Infractions[0] != kept || got.Infractions[1] != base.Infractions[2] {
+		t.Fatalf("unexpected debt after prune: %+v %v", got, err)
+	}
+}
+
+func checkInvalidPruneFlags(t *testing.T, dir string) {
+	t.Helper()
+	var out bytes.Buffer
+	for _, args := range [][]string{
+		{"--reason=ignored"}, {"--prune=reviewed"}, {"--prune=reviewed", "--reason=  "},
+		{"--prune=reviewed", "--reason=x", "extra"}, {"--prune=reviewed", "--prune=other", "--reason=x"},
+	} {
+		if err := run(append([]string{"--path=" + dir}, args...), &out); err == nil || out.Len() != 0 {
+			t.Fatalf("accepted %q: %v %q", args, err, out.String())
+		}
+	}
+}

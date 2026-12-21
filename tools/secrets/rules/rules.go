@@ -7,7 +7,11 @@
 package rules
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+
 	"path"
 	"path/filepath"
 	"strings"
@@ -307,4 +311,36 @@ func matchFinding(rel, ruleID, fingerprint string, entries []Entry, today time.T
 		}
 	}
 	return excused
+}
+
+// ObjectWalkArgs checks connectivity without buffering a list of every tree and blob.
+func ObjectWalkArgs(logOpts string) []string {
+	return append([]string{"rev-list", "--objects", "--missing=error", "--quiet"}, strings.Fields(logOpts)...)
+}
+
+// ParseScanReport rejects incomplete scans even when gitleaks wrote partial findings.
+// Gitleaks 8.30.1 can report a failed git log only through its logger (sources/git.go).
+func ParseScanReport(data []byte, runErr error, diagnostics string) ([]Finding, error) {
+	if strings.Contains(diagnostics, "stderr is not empty") || strings.Contains(diagnostics, "[git] ") {
+		return nil, errors.New("gitleaks git log failed (stderr is not empty): repair or fetch missing history and retry")
+	}
+	var findings []Finding
+	decodeErr := json.Unmarshal(data, &findings)
+	if runErr != nil && (len(findings) == 0 || !findingsExit(runErr)) {
+		return nil, fmt.Errorf("gitleaks did not complete: %w", runErr)
+	}
+	if decodeErr != nil {
+		return nil, fmt.Errorf("unmarshal gitleaks report: %w", decodeErr)
+	}
+	if findings == nil || len(findings) > MaxJudgedFindings {
+		return nil, fmt.Errorf("invalid gitleaks report: expected an array of at most %d findings", MaxJudgedFindings)
+	}
+	return findings, nil
+}
+
+// findingsExit accepts the default gitleaks finding status only for an uninterrupted run.
+func findingsExit(err error) bool {
+	var exit interface{ ExitCode() int }
+	return errors.As(err, &exit) && exit.ExitCode() == 1 &&
+		!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
 }

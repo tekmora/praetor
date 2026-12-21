@@ -179,3 +179,23 @@ func TestRunCommandBytesCleansDescendants(t *testing.T) {
 		t.Fatal("descendant survived cancellation")
 	}
 }
+
+// TestRunCommandStderrCapture keeps stdout parseable and reports diagnostics on either exit.
+func TestRunCommandStderrCapture(t *testing.T) {
+	for _, tc := range []struct {
+		mode, out, diagnostic string
+		failed                bool
+	}{
+		{"exact", "exact\n\x00", "diagnostic\n", false},
+		{"failure", "partial", "failure evidence", true},
+		{"boundary", "0123456789012345", "", false},
+	} {
+		ctx, binary := bytesHelper(t, tc.mode)
+		var got string
+		ctx = WithCommandStderr(ctx, func(data []byte) { got = string(data) })
+		out, err := RunCommand(ctx, "", binary, "-test.run=^TestCommandBytesHelper$")
+		if (err != nil) != tc.failed || got != tc.diagnostic || out != tc.out {
+			t.Errorf("%s: output %q diagnostic %q error %v", tc.mode, out, got, err)
+		}
+	}
+}
