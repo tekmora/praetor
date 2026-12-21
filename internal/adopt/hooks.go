@@ -4485,13 +4485,7 @@ def step_strategy_long(spec, args, metas, idx):
     name, sep, val = args[idx][2:].partition("=")
     canonical, kind, _ = resolve_long_option(spec, name)
     if canonical == "strategy":
-        if sep:
-            dyn = bool(word_meta_at(metas, idx) & META_DYNAMIC)
-            return val == "ours" or dyn, idx + 1
-        if idx + 1 < len(args):
-            dyn = bool(word_meta_at(metas, idx + 1) & META_DYNAMIC)
-            return args[idx + 1] == "ours" or dyn, idx + 2
-        return False, idx + 1
+        return check_strategy_value(args, metas, idx, val if sep else None)
     step = 2 if kind == "req" and not sep else 1
     return False, idx + step
 
@@ -4507,7 +4501,8 @@ def step_strategy_short(spec, args, metas, idx):
                 if is_signoff_ours_tail(tok, pos, args, idx):
                     return True, idx + 1
                 continue
-            return check_required_short_strategy(tok, pos, args, metas, idx)
+            tail_pos = pos + 1
+            return check_strategy_value(args, metas, idx, tok[tail_pos:] or None)
         if ch in spec["sr"]:
             return False, idx + (2 if pos + 1 == len(tok) else 1)
         if ch in spec["so"] and pos + 1 < len(tok):
@@ -4515,16 +4510,15 @@ def step_strategy_short(spec, args, metas, idx):
     return False, idx + 1
 
 
-def check_required_short_strategy(tok, pos, args, metas, idx):
-    """Handle -s when it takes a required strategy value (merge/pull/rebase)."""
-    tail_pos = pos + 1
-    if tail_pos < len(tok):
-        dyn = bool(word_meta_at(metas, idx) & META_DYNAMIC)
-        return tok[tail_pos:] == "ours" or dyn, idx + 1
-    if idx + 1 < len(args):
-        dyn = bool(word_meta_at(metas, idx + 1) & META_DYNAMIC)
-        return args[idx + 1] == "ours" or dyn, idx + 2
-    return False, idx + 1
+def check_strategy_value(args, metas, idx, value):
+    """Check the inline or next strategy word, keeping an empty --strategy= inline."""
+    if value is None:
+        idx += 1
+        if idx >= len(args):
+            return False, idx
+        value = args[idx]
+    dynamic = bool(word_meta_at(metas, idx) & META_DYNAMIC)
+    return value == "ours" or dynamic, idx + 1
 
 
 def is_signoff_ours_tail(tok, pos, args, idx):
@@ -5125,7 +5119,7 @@ func warnPreservedCheckpoint(s *adoptSession, ready, written bool) {
 // TestPriorEvasionHookDigests_Boundary_CurrentRenderingRecorded fails until a changed rendering
 // is recorded here, so the next release still refreshes it (evasion_prior_test.go).
 var priorEvasionHookDigests = map[string]string{
-	"ecd373eaa2621d536fc10bed74dee482ffaa21c6a6e8f80afcf0300145cf0671": "pure-Python POSIX word splitter and option-table argv evaluation without shlex",
+	"1abdf500ca4752977a6d19b7d8ba885192a8362abbefb70e65445b1bce6120a0": "pure-Python POSIX word splitter and option-table argv evaluation without shlex",
 	"efd684e3c5df8832aa0776b2c0d65b136bd810cca43ab0abc5d423555578a14e": "refuse whole-side conflict resolution on non-generated paths",
 	"6c6f93592ceb1781566f9862c45fc645c59bf8d232074797c1f27ffd3d67691c": "refuse commit/am argument lists with runtime splitting",
 	"07b82432098bf77cfbaa590d926183831786af235b577a2a8ca9f9d1e68056aa": "splitting Git option values retain uncertainty before the subcommand",

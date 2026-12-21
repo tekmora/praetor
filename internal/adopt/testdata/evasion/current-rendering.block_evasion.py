@@ -4095,13 +4095,7 @@ def step_strategy_long(spec, args, metas, idx):
     name, sep, val = args[idx][2:].partition("=")
     canonical, kind, _ = resolve_long_option(spec, name)
     if canonical == "strategy":
-        if sep:
-            dyn = bool(word_meta_at(metas, idx) & META_DYNAMIC)
-            return val == "ours" or dyn, idx + 1
-        if idx + 1 < len(args):
-            dyn = bool(word_meta_at(metas, idx + 1) & META_DYNAMIC)
-            return args[idx + 1] == "ours" or dyn, idx + 2
-        return False, idx + 1
+        return check_strategy_value(args, metas, idx, val if sep else None)
     step = 2 if kind == "req" and not sep else 1
     return False, idx + step
 
@@ -4117,7 +4111,8 @@ def step_strategy_short(spec, args, metas, idx):
                 if is_signoff_ours_tail(tok, pos, args, idx):
                     return True, idx + 1
                 continue
-            return check_required_short_strategy(tok, pos, args, metas, idx)
+            tail_pos = pos + 1
+            return check_strategy_value(args, metas, idx, tok[tail_pos:] or None)
         if ch in spec["sr"]:
             return False, idx + (2 if pos + 1 == len(tok) else 1)
         if ch in spec["so"] and pos + 1 < len(tok):
@@ -4125,16 +4120,15 @@ def step_strategy_short(spec, args, metas, idx):
     return False, idx + 1
 
 
-def check_required_short_strategy(tok, pos, args, metas, idx):
-    """Handle -s when it takes a required strategy value (merge/pull/rebase)."""
-    tail_pos = pos + 1
-    if tail_pos < len(tok):
-        dyn = bool(word_meta_at(metas, idx) & META_DYNAMIC)
-        return tok[tail_pos:] == "ours" or dyn, idx + 1
-    if idx + 1 < len(args):
-        dyn = bool(word_meta_at(metas, idx + 1) & META_DYNAMIC)
-        return args[idx + 1] == "ours" or dyn, idx + 2
-    return False, idx + 1
+def check_strategy_value(args, metas, idx, value):
+    """Check the inline or next strategy word, keeping an empty --strategy= inline."""
+    if value is None:
+        idx += 1
+        if idx >= len(args):
+            return False, idx
+        value = args[idx]
+    dynamic = bool(word_meta_at(metas, idx) & META_DYNAMIC)
+    return value == "ours" or dynamic, idx + 1
 
 
 def is_signoff_ours_tail(tok, pos, args, idx):
