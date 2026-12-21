@@ -222,8 +222,12 @@ The measured level is the highest one any job reaches, following the
 | Level | What a job shows |
 | :--- | :--- |
 | 1 | `praetorctl provenance` writes a statement and nothing signs it |
-| 2 | `actions/attest-build-provenance`, or `actions/attest` without `sbom-path` and without a non-SLSA predicate, in the job; `cosign attest` or `attest-blob` with an SLSA provenance `--type`; or `cosign attest-blob --statement` over the file `praetorctl provenance -out` (or a `>` redirect) wrote earlier in the job |
+| 2 | The job runs `actions/attest-build-provenance` or `actions/attest` in provenance mode. It can also use `cosign attest` or `attest-blob` with an SLSA provenance `--type`, or `cosign attest-blob --statement` over the file `praetorctl provenance -out` (or a `>` redirect) wrote earlier in the job. |
 | 3 | The job calls a reusable workflow of `slsa-framework/slsa-github-generator` whose name ends in `_slsa3.yml` by a `vX.Y.Z` tag, or it calls a reusable workflow of this repository (`./.github/workflows/<file>`, `on: workflow_call`) that separates the build from an isolated attestation job with both signing permissions. The isolation and handoff checks below apply to local calls. |
+
+For `actions/attest`, omit `sbom-path` and use the default provenance mode or an explicit
+SLSA provenance `predicate-type`. A `predicate-path` or inline `predicate` without a type
+earns no provenance credit. A supplied SLSA predicate can earn at most Level 2.
 
 For a local reusable workflow, the audit checks whether user-defined build steps can reach
 the signing identity. This implements a conservative reading of
@@ -243,7 +247,9 @@ following checks fails. The audit reports the first unmet condition.
   condition or `continue-on-error`. The name must identify one upload from a direct `needs`
   dependency of the signing job in this reusable workflow. Expressions, patterns, other
   runs and ambiguous uploads stay at Level 2. The audit checks for collisions with caller
-  jobs, other reusable calls and sibling jobs.
+  jobs, other reusable calls and sibling jobs. A local action can hide an upload of any
+  name. Keep steps whose `uses` value starts with `./` out of the upload job and jobs that
+  can run before or alongside the signer.
 - **Subjects.** Each path or glob must be inside the download directory. For example, a
   download into `dist/built` covers `dist/built/*.tar.gz`. It cannot cover `dist/**/*.tar.gz`
   or `dist/built-extra/*`. Use workspace-relative paths with simple file names and optional
@@ -252,20 +258,29 @@ following checks fails. The audit reports the first unmet condition.
 - **Permissions.** Grant both `id-token: write` and `attestations: write` to the signing job.
   The reusable workflow must grant neither at workflow level. Every other job in that
   workflow must explicitly withhold both, including jobs outside the signer's dependencies.
-  A missing block alone cannot establish the effective permissions. The audit checks the
-  calling job's permissions or, if absent, the caller workflow's permissions. An explicit
-  declaration must allow both writes. When neither is declared the files show no explicit
-  ceiling and the audit cannot verify repository defaults.
+  The calling job must also grant both writes. Its `permissions` block takes precedence
+  over the caller workflow's block. If the job omits the block, the workflow must grant
+  both writes. Omitting both blocks leaves the call at Level 2.
 
-The upload must follow a recognised build. The audit recognises `go build`, `cargo build`,
-`docker build`, `docker buildx build`, `docker/build-push-action`, GoReleaser build or release,
-`make` running a target, and npm, pnpm or yarn build scripts. It recognises commands by name,
-so even `make lint` counts. A download or possible cache restore before upload disqualifies
-the handoff. This includes `actions/cache`, setup actions with caching and Buildx
-`cache-from`. The audit cannot establish which files a build copied from a cache.
+The upload must follow a recognised build. Every runnable `run` step in the upload job
+must use only the commands below, including each command in a pipeline or a multi-line
+script. The audit names the first unrecognised command as a possible import. Use literal
+arguments and assignments such as `GOOS=linux`. Shell substitutions and dynamic targets
+leave the call at Level 2.
 
-See `TestMeasureProvenanceIsolatesLevel3SigningFromBuild`, `TestMeasureProvenanceNeedsAMakeTarget`
-and `TestMeasureProvenanceCountsACacheRestoreOfTheAttestedFiles` in
+| Purpose | Allowed commands |
+| :--- | :--- |
+| Build | `go build`, `cargo build`, `make` with a literal target, `docker build`, `docker buildx build`, `goreleaser build`, `goreleaser release` |
+| Package build | `npm run build`, `pnpm build`, `pnpm run build`, `yarn build`, `yarn run build` |
+| Preparation alone earns no build credit | `go test`, `npm ci` |
+
+The audit also recognises `docker/build-push-action` and GoReleaser build or release
+actions. It checks command names without inspecting recipes or package scripts, so even
+`make lint` counts. A download or possible cache restore before upload disqualifies the
+handoff. This includes `actions/cache`, setup actions with caching and Buildx `cache-from`.
+
+See `TestMeasureProvenanceIsolatesLevel3SigningFromBuild`, `TestMeasureProvenanceBuildCommands`,
+`TestMeasureProvenanceNeedsAMakeTarget` and `TestMeasureProvenanceCountsACacheRestoreOfTheAttestedFiles` in
 `internal/forge/provenance_workflow_test.go` for accepted and rejected examples.
 
 The SLSA generator's `generator_generic_slsa3.yml` is credited Level 3 although the caller's job

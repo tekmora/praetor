@@ -91,15 +91,27 @@ var cosignSigningCommands = map[string]bool{"sign": true, "sign-blob": true, "at
 // cosignProvenanceTypes are the cosign --type shorthands for an SLSA provenance predicate.
 var cosignProvenanceTypes = map[string]bool{"slsaprovenance": true, "slsaprovenance02": true, "slsaprovenance1": true}
 
-// buildCommands are the run: commands read as a build step: a compiler, an image build, a
-// GoReleaser release or build, or a package script named build. Each is the program by its base
-// name and then its arguments as written. make running a target counts too (runsMakeTarget).
-// Such a step marks a reusable workflow's build job, and drops an attesting job to Level 2 when
-// it runs in the job that signs provenance (MeasureProvenance).
-var buildCommands = [...][]string{
-	{"go", "build"}, {"cargo", "build"}, {"goreleaser", "release"}, {"goreleaser", "build"},
-	{"docker", "build"}, {"docker", "buildx", "build"},
-	{"npm", "run", "build"}, {"pnpm", "build"}, {"pnpm", "run", "build"}, {"yarn", "build"}, {"yarn", "run", "build"},
+// buildCommands lists the command prefixes allowed in a Level 3 build job.
+// Tests and dependency installation alone do not establish a build. Make
+// also needs a target, checked by runsMakeTarget.
+var buildCommands = [...]struct {
+	prefix []string
+	builds bool
+}{
+	{[]string{"go", "build"}, true},
+	{[]string{"go", "test"}, false},
+	{[]string{makeBinary}, true},
+	{[]string{"cargo", "build"}, true},
+	{[]string{"goreleaser", "release"}, true},
+	{[]string{"goreleaser", "build"}, true},
+	{[]string{"docker", "build"}, true},
+	{[]string{"docker", "buildx", "build"}, true},
+	{[]string{"npm", "ci"}, false},
+	{[]string{"npm", "run", "build"}, true},
+	{[]string{"pnpm", "build"}, true},
+	{[]string{"pnpm", "run", "build"}, true},
+	{[]string{"yarn", "build"}, true},
+	{[]string{"yarn", "run", "build"}, true},
 }
 
 // makeValueOptions are the GNU make options whose value is the next field, so that field names
@@ -117,10 +129,6 @@ var makeNoBuildOptions = map[string]bool{
 	"-n": true, "--just-print": true, "--dry-run": true, "--recon": true, "-q": true, "--question": true,
 	"-p": true, "--print-data-base": true, "-v": true, "--version": true, "-h": true, "--help": true,
 }
-
-// importCommands are the run: commands that download an artefact another job of the workflow
-// run uploaded, as downloadArtifactAction does.
-var importCommands = [...][]string{{"gh", "run", "download"}}
 
 // ProvenanceMeasurement is what a repository's workflow files show about the provenance and
 // signatures its releases carry. It is read from the files alone: no published attestation,
@@ -335,7 +343,7 @@ func (r provenanceReader) callerJob(spec *workflowSpec, jobs map[string]jobProve
 	caller := provenanceCaller{uploads: r.callerArtifactsBefore(spec, jobs, jobID)}
 	if job.Strategy.Matrix.Kind != 0 {
 		caller.gap = "calling job uses a matrix"
-	} else if missing, declared := missingSigningWrites(&job.Permissions, &spec.Permissions); declared && missing != "" {
+	} else if missing := missingSigningWrites(&job.Permissions, &spec.Permissions); missing != "" {
 		caller.gap = "caller permissions do not grant " + missing
 	}
 	return evaluateReusableWorkflow(called, caller), nil
@@ -476,7 +484,7 @@ func (r provenanceReader) steps(steps []workflowStep) (jobProvenance, error) {
 	return job, nil
 }
 
-// artifactUpload snapshots a build job's state at one actions/upload-artifact step.
+// artifactUpload records a visible upload and its build state, or an unknown source.
 type artifactUpload struct {
 	name            string
 	built, imported bool
@@ -485,6 +493,7 @@ type artifactUpload struct {
 // jobProvenance accumulates what the steps of one job do, in file order.
 type jobProvenance struct {
 	githubAttested bool
+	unknownCommand string
 	// An upload must follow a build and precede any artefact or cache import.
 	built, imported bool
 	uploads         []artifactUpload
@@ -540,6 +549,9 @@ func (j *jobProvenance) readAction(ctx context.Context, repoPath string, step *w
 			built:    j.built,
 			imported: j.imported,
 		})
+	case strings.HasPrefix(action, "./"):
+		// Local actions can wrap an upload with any name, even after a visible upload.
+		j.uploads = append(j.uploads, artifactUpload{name: unknownArtifactUpload})
 	case action == dockerBuildPushAction:
 		j.built = true
 	case action == goreleaserActionPath:
@@ -635,13 +647,13 @@ func (called reusableProvenance) signingGap(jobID string, job *workflowJob, call
 	if gap != "" {
 		return gap
 	}
-	if gap := called.uploadGap(name, job.NeedIDs(), caller.uploads); gap != "" {
+	if gap := called.uploadGap(name, jobID, caller.uploads); gap != "" {
 		return gap
 	}
 	if gap := permissionsIsolationGap(&called.spec, jobID); gap != "" {
 		return gap
 	}
-	if missing, _ := missingSigningWrites(&job.Permissions, &called.spec.Permissions); missing != "" {
+	if missing := missingSigningWrites(&job.Permissions, &called.spec.Permissions); missing != "" {
 		return "attestation job " + jobID + " does not grant " + missing
 	}
 	return caller.gap
@@ -750,16 +762,19 @@ func insideDownload(dir, subject string) bool {
 
 // uploadGap accepts one exact upload from a direct dependency. No job output
 // or transitive dependency can substitute for the job that uploaded the bytes.
-func (called reusableProvenance) uploadGap(name string, needs, callerUploads []string) string {
+func (called reusableProvenance) uploadGap(name, signer string, callerUploads []string) string {
 	if anyUploadCollides(callerUploads, name) {
 		return "another caller job may upload the downloaded artefact"
 	}
-	id, source := called.matchingUpload(name)
+	id, source := called.matchingUpload(name, signer)
+	job := called.spec.Jobs[signer]
 	switch {
-	case source == nil || source.name != name || !slices.Contains(needs, id):
+	case source == nil || source.name != name || !slices.Contains(job.NeedIDs(), id):
 		return "download requires one matching upload from a direct needs job"
 	case called.spec.Jobs[id].Strategy.Matrix.Kind != 0:
 		return "upload job uses a matrix"
+	case called.jobs[id].unknownCommand != "":
+		return fmt.Sprintf("build job may import external content via %q", called.jobs[id].unknownCommand)
 	case !source.built:
 		return "upload precedes any recognised build in its job"
 	case source.imported:
@@ -768,17 +783,27 @@ func (called reusableProvenance) uploadGap(name string, needs, callerUploads []s
 	return ""
 }
 
+// uploadsBefore excludes jobs that depend on the signer. An unread nested
+// workflow can upload any name, just like a local action.
+func (called reusableProvenance) uploadsBefore(id, signer string) []artifactUpload {
+	job := called.spec.Jobs[id]
+	uploads := called.jobs[id].uploads
+	if job.Uses != "" && !ghworkflow.NeverRuns(job.If) {
+		uploads = []artifactUpload{{name: unknownArtifactUpload}}
+	}
+	if len(uploads) != 0 && slices.Contains(upstreamJobIDs(&called.spec, id), signer) {
+		return nil
+	}
+	return uploads
+}
+
 // matchingUpload returns no source if another upload could match the same
-// literal name. Nested calls have unknown uploads.
-func (called reusableProvenance) matchingUpload(name string) (owner string, source *artifactUpload) {
+// literal name before signing.
+func (called reusableProvenance) matchingUpload(name, signer string) (owner string, source *artifactUpload) {
 	ids := ghworkflow.SortedJobIDs(called.spec.Jobs)
 	for i := 0; i < len(ids) && i < maxJobsPerFile; i++ {
 		id := ids[i]
-		job := called.spec.Jobs[id]
-		if job.Uses != "" && !ghworkflow.NeverRuns(job.If) {
-			return "", nil
-		}
-		uploads := called.jobs[id].uploads
+		uploads := called.uploadsBefore(id, signer)
 		for k := 0; k < len(uploads) && k < maxStepsPerJob; k++ {
 			if !uploadMayMatch(uploads[k].name, name) {
 				continue
@@ -812,15 +837,14 @@ func anyUploadCollides(uploads []string, name string) bool {
 }
 
 // missingSigningWrites checks the job's own declaration or, when absent, its workflow
-// default. With no declaration the caller imposes no visible ceiling, but the signer
-// still needs evidence of both writes.
-func missingSigningWrites(job, workflow *yaml.Node) (string, bool) {
+// default. Both caller and signer must show both writes in the files.
+func missingSigningWrites(job, workflow *yaml.Node) string {
 	granted, declared, valid := signingPermissions(job)
 	if !declared {
-		granted, declared, valid = signingPermissions(workflow)
+		granted, _, valid = signingPermissions(workflow)
 	}
 	if valid && slices.Contains(granted, allSigningWrites) {
-		return "", declared
+		return ""
 	}
 	required := [...]string{idTokenPermissionScope + ": write", attestationsPermissionScope + ": write"}
 	var missing []string
@@ -829,7 +853,7 @@ func missingSigningWrites(job, workflow *yaml.Node) (string, bool) {
 			missing = append(missing, required[i])
 		}
 	}
-	return strings.Join(missing, " and "), declared
+	return strings.Join(missing, " and ")
 }
 
 // permissionsIsolationGap requires an explicit restriction on every other job.
@@ -952,26 +976,29 @@ func (j *jobProvenance) readGoreleaserAction(ctx context.Context, repoPath strin
 		return nil
 	}
 	fields := strings.Fields(args)
-	builds := runsCommand(slices.Concat([]string{goreleaserBinary}, fields), buildCommands[:])
+	builds, _ := classifyBuildCommand(slices.Concat([]string{goreleaserBinary}, fields))
 	j.built = j.built || builds
 	return j.readGoreleaser(ctx, repoPath, fields)
 }
 
-// runsCommand reports whether fields start with one of commands: its program by base name
-// (commandName), then each of its arguments as written.
-func runsCommand(fields []string, commands [][]string) bool {
-	for i := 0; i < len(commands); i++ {
-		command := commands[i]
-		if len(command) > 0 && len(fields) >= len(command) && commandName(fields[0]) == command[0] &&
-			slices.Equal(fields[1:len(command)], command[1:]) {
-			return true
+// classifyBuildCommand distinguishes a build from an allowed preparation
+// command. Match complete words so an argument cannot stand in for a program.
+func classifyBuildCommand(fields []string) (builds, allowed bool) {
+	for i := 0; i < len(buildCommands); i++ {
+		cmd := buildCommands[i]
+		if len(fields) < len(cmd.prefix) || !slices.Equal(fields[:len(cmd.prefix)], cmd.prefix) {
+			continue
 		}
+		if fields[0] == makeBinary && !runsMakeTarget(fields) {
+			return false, false
+		}
+		return cmd.builds, true
 	}
-	return false
+	return false, false
 }
 
-// attestsProvenance excludes SBOMs and custom predicates. A predicate file
-// without an explicit type can reach Level 2 at most (signingSubjects).
+// attestsProvenance excludes SBOMs and requires an explicit SLSA type
+// for a supplied predicate, whether inline or in a file.
 func attestsProvenance(step workflowStep) bool {
 	if stepInput(step, "sbom-path") != "" {
 		return false
@@ -979,11 +1006,16 @@ func attestsProvenance(step workflowStep) bool {
 	if predicateType := stepInput(step, "predicate-type"); predicateType != "" {
 		return strings.HasPrefix(predicateType, slsaProvenancePredicate)
 	}
-	return stepInput(step, "predicate") == ""
+	return stepInput(step, "predicate") == "" && stepInput(step, "predicate-path") == ""
 }
 
 // readScript records build, import and signing commands, ignoring printed fields.
 func (j *jobProvenance) readScript(fields []string) {
+	for i := 0; i < len(fields) && i < maxRunScriptFields; {
+		segment := commandSegment(fields[i:])
+		j.readBuildCommand(segment)
+		i += len(segment) + 1
+	}
 	printed := printedFields(fields)
 	for i := 0; i < len(fields) && i < maxRunScriptFields; i++ {
 		switch {
@@ -997,16 +1029,29 @@ func (j *jobProvenance) readScript(fields []string) {
 			if out := provenanceOutput(commandSegment(fields[i+2:])); out != "" {
 				j.outputs = append(j.outputs, out)
 			}
-		case runsBuild(fields[i:]):
-			j.built = true
-		case runsCommand(fields[i:], importCommands[:]):
-			j.imported = true
 		}
 	}
 }
 
-func runsBuild(fields []string) bool {
-	return runsCommand(fields, buildCommands[:]) || runsMakeTarget(fields)
+// readBuildCommand permits literal assignment prefixes such as GOOS=linux.
+// Check the original words too, since an assignment or argument can run a
+// substitution even when the program itself is recognised.
+func (j *jobProvenance) readBuildCommand(segment []string) {
+	if len(segment) == 0 {
+		return
+	}
+	start := 0
+	for start < len(segment)-1 && start < maxRunScriptFields {
+		if _, _, ok := ShellAssignment(segment[start]); !ok {
+			break
+		}
+		start++
+	}
+	builds, allowed := classifyBuildCommand(segment[start:])
+	j.built = j.built || builds
+	if j.unknownCommand == "" && (!allowed || !plainScriptLine(strings.Join(segment, " "))) {
+		j.unknownCommand = segment[start]
+	}
 }
 
 // runsMakeTarget reports whether fields start with make running a target: a bare make, or one

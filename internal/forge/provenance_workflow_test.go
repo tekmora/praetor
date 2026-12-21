@@ -11,9 +11,11 @@ import (
 // releaseWorkflow is the path every single-workflow case writes.
 const releaseWorkflow = ".github/workflows/release.yml"
 
-// reusableJob wraps one job-level uses: into a workflow document a tag push starts.
+const callerSigningGrant = "    permissions: {id-token: write, attestations: write}\n"
+
+// reusableJob gives the calling job both signing writes.
 func reusableJob(uses string) string {
-	return "on:\n  push:\n    tags: ['v*']\njobs:\n  provenance:\n    uses: " + uses + "\n"
+	return "on:\n  push:\n    tags: ['v*']\njobs:\n  provenance:\n" + callerSigningGrant + "    uses: " + uses + "\n"
 }
 
 // calledWorkflow wraps steps into a single-job reusable workflow document (on: workflow_call).
@@ -92,6 +94,12 @@ func provenanceLevelCases() map[string]struct {
 			map[string]string{releaseWorkflow: sbomJob("      - uses: Actions/Attest@v4\n        with:\n          subject-path: dist/*\n")}, SLSABuildL2},
 		"actions/attest with an SLSA predicate type is Level 2": {
 			map[string]string{releaseWorkflow: sbomJob("      - uses: actions/attest@v4\n        with:\n          predicate-type: https://slsa.dev/provenance/v1\n          predicate-path: p.json\n")}, SLSABuildL2},
+		"predicate path without type": {
+			map[string]string{
+				releaseWorkflow: reusableJob("./.github/workflows/build.yml"),
+				".github/workflows/build.yml": isolatedWorkflow("      - run: make dist\n"+uploadDistStep,
+					downloadDistStep+strings.Replace(attestStep, "attest-build-provenance@", "attest@", 1)+"          predicate-path: dist/provenance.json\n"),
+			}, 0},
 		"actions/attest of an SBOM is no provenance": {
 			map[string]string{releaseWorkflow: sbomJob("      - uses: actions/attest@v4\n        with:\n          sbom-path: sbom.json\n")}, 0},
 		"actions/attest of a custom predicate is no provenance": {
@@ -172,6 +180,8 @@ func TestMeasureProvenanceIsolatesLevel3SigningFromBuild(t *testing.T) {
 		level3SelectionCases(),
 		level3TransferPathCases(),
 		level3CollisionBoundCases(),
+		level3LocalActionCases(),
+		level3BuildStepCases(),
 	}
 	for i := 0; i < len(groups); i++ {
 		for name, tc := range groups[i] {
@@ -220,7 +230,6 @@ func level3SignerShapeCases() map[string]isolationProvenanceCase {
 		"signer cache":                         {reusable: extra("actions/cache@v5"), level: SLSABuildL2, reason: "attestation job runs actions/cache"},
 		"signer setup cache":                   {reusable: extra("actions/setup-go@v6\n        with: {cache: true}"), level: SLSABuildL2, reason: "attestation job runs actions/setup-go"},
 		"signer buildx cache":                  {reusable: extra("docker/setup-buildx-action@v3\n        with: {cache-from: type=gha}"), level: SLSABuildL2, reason: "attestation job runs docker/setup-buildx-action"},
-		"predicate path without type":          {reusable: generic + "          predicate-path: dist/provenance.json\n", level: SLSABuildL2, reason: "attestation specifies predicate-path"},
 		"build supplied predicate file":        {reusable: predicate + "          predicate-path: dist/provenance.json\n", level: SLSABuildL2, reason: "attestation specifies predicate-path"},
 		"build supplied inline predicate":      {reusable: predicate + "          predicate: '{}'\n", level: SLSABuildL2, reason: "attestation specifies predicate"},
 		"predicate input case variant":         {reusable: generic + "          PREDICATE-PATH: dist/p.json\n", level: SLSABuildL2, reason: "attestation requires only subject-path"},
@@ -361,6 +370,77 @@ func level3TransferPathCases() map[string]isolationProvenanceCase {
 		"glob parent traversal":             {reusable: transfer("dist", "dist/**/../../file"), level: SLSABuildL2, reason: "subject-path must stay inside"},
 		"missing subject":                   {reusable: transfer("dist", "''"), level: SLSABuildL2, reason: "attestation requires only subject-path"},
 		"late uncovered subject":            {reusable: transfer("dist", strings.Repeat("dist/file,", maxRunScriptFields)+"other/file"), level: SLSABuildL2, reason: "subject-path must stay inside"},
+	}
+}
+
+// level3LocalActionCases covers opaque uploads in jobs that can race the signer.
+func level3LocalActionCases() map[string]isolationProvenanceCase {
+	const local = "      - uses: ./.github/actions/package\n"
+	const build = "      - run: make dist\n" + uploadDistStep
+	const other = "  other:\n    permissions: {}\n    runs-on: ubuntu-latest\n    steps:\n" + local
+	const ambiguous = "download requires one matching upload from a direct needs job"
+	base := isolatedWorkflow(build, downloadDistStep+attestStep)
+	caller := reusableJob("./.github/workflows/attest.yml")
+	after := func(id string) string {
+		return strings.Replace(other, "    permissions:", "    needs: "+id+"\n    permissions:", 1)
+	}
+	return map[string]isolationProvenanceCase{
+		"local action in uploader":  {reusable: isolatedWorkflow(local+build, downloadDistStep+attestStep), level: SLSABuildL2, reason: ambiguous},
+		"local action after upload": {reusable: isolatedWorkflow(build+local, downloadDistStep+attestStep), level: SLSABuildL2, reason: ambiguous},
+		"local action in sibling":   {reusable: base + other, level: SLSABuildL2, reason: ambiguous},
+		"local action in caller":    {caller: caller + other, reusable: base, level: SLSABuildL2, reason: "another caller job may upload"},
+		"local action after caller": {caller: caller + after("provenance"), reusable: base, level: SLSABuildL3},
+		"local action after signer": {reusable: base + after("attest"), level: SLSABuildL3},
+		"skipped local action":      {reusable: base + other + "        if: false\n", level: SLSABuildL3},
+	}
+}
+
+// level3BuildStepCases checks the whole upload job and requires a real build
+// even when every command is allowed.
+func level3BuildStepCases() map[string]isolationProvenanceCase {
+	const build = "      - run: make dist\n" + uploadDistStep
+	const fetch = "      - run: curl https://example.org/a\n"
+	const reason = "build job may import external content via \"curl\""
+	workflow := func(steps string) string { return isolatedWorkflow(steps, downloadDistStep+attestStep) }
+	return map[string]isolationProvenanceCase{
+		"fetch in earlier step":        {reusable: workflow(fetch + build), level: SLSABuildL2, reason: reason},
+		"fetch alone":                  {reusable: workflow(fetch + uploadDistStep), level: SLSABuildL2, reason: reason},
+		"unknown command after upload": {reusable: workflow(build + fetch), level: SLSABuildL2, reason: reason},
+		"skipped fetch":                {reusable: workflow(fetch + "        if: false\n" + build), level: SLSABuildL3},
+		"preparation alone":            {reusable: workflow("      - run: npm ci && go test ./... # go build ./...\n" + uploadDistStep), level: SLSABuildL2, reason: "upload precedes any recognised build"},
+	}
+}
+
+// TestMeasureProvenanceBuildCommands checks every command and arguments
+// that can execute shell code.
+func TestMeasureProvenanceBuildCommands(t *testing.T) {
+	cases := map[string]struct {
+		script, rejected string
+	}{
+		"minimal local build":     {"make dist", ""},
+		"Go test and build":       {"go test ./... && GOOS=linux go build ./...", ""},
+		"npm install and build":   {"npm ci\nnpm run build", ""},
+		"cargo build":             {"cargo build --release", ""},
+		"curl before build":       {"curl -o dist/a https://example.org/a\nmake dist", "curl"},
+		"wget after build":        {"go build ./...;wget https://example.org", "wget"},
+		"API pipeline":            {"gh api /repos/owner/repo | make dist", "gh"},
+		"git before build":        {"git fetch origin && cargo build", "git"},
+		"arbitrary executable":    {"./prepare && make dist", "./prepare"},
+		"first unknown command":   {"go test ./...; python prep.py; wget x; make dist", "python"},
+		"dynamic make target":     {"make $TARGET", "make"},
+		"command substitution":    {"go build -o \"$(curl example.org)\" ./...", "go"},
+		"assignment substitution": {"GOOS=$(tool) go build ./...", "go"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			steps := "      - run: |\n          " + strings.ReplaceAll(tc.script, "\n", "\n          ") + "\n"
+			want := isolationProvenanceCase{reusable: isolatedWorkflow(steps+uploadDistStep, downloadDistStep+attestStep), level: SLSABuildL3}
+			if tc.rejected != "" {
+				want.level = SLSABuildL2
+				want.reason = fmt.Sprintf("build job may import external content via %q", tc.rejected)
+			}
+			assertIsolationCase(t, want)
+		})
 	}
 }
 
@@ -511,7 +591,7 @@ func level3ArtifactSourceNegativeCases() map[string]isolationProvenanceCase {
 			reusable: isolatedWorkflow("      - run: make dist\n"+uploadDistStep,
 				"      - uses: actions/download-artifact@v8\n        with:\n          name: dist\n          path: dist\n          run-id: 42\n"+attestStep), level: SLSABuildL2, reason: "download permits only name and path"},
 		"build job importing artefact before upload gives Level 2": {
-			reusable: isolatedWorkflow("      - run: |\n          gh run download \"$RUN_ID\" -n dist\n          make dist\n"+uploadDistStep, downloadDistStep+attestStep), level: SLSABuildL2, reason: "build job imports"},
+			reusable: isolatedWorkflow("      - run: |\n          gh run download \"$RUN_ID\" -n dist\n          make dist\n"+uploadDistStep, downloadDistStep+attestStep), level: SLSABuildL2, reason: "build job may import external content via \"gh\""},
 		"skipped build job with if false gives Level 2": {
 			reusable: strings.Replace(isolatedWorkflow("      - run: make dist\n"+uploadDistStep, downloadDistStep+attestStep),
 				"  build:\n", "  build:\n    if: false\n", 1), level: SLSABuildL2, reason: "download requires one matching upload from a direct needs job"},
@@ -520,7 +600,7 @@ func level3ArtifactSourceNegativeCases() map[string]isolationProvenanceCase {
 		"GoReleaser check in build job is no build": {
 			reusable: isolatedWorkflow("      - uses: goreleaser/goreleaser-action@v7\n        with:\n          args: check\n"+uploadDistStep, downloadDistStep+attestStep), level: SLSABuildL2, reason: "upload precedes any recognised build"},
 		"a build named only in a comment": {
-			reusable: isolatedWorkflow("      - run: echo ok # go build ./...\n"+uploadDistStep, downloadDistStep+attestStep), level: SLSABuildL2, reason: "upload precedes any recognised build"},
+			reusable: isolatedWorkflow("      - run: echo ok # go build ./...\n"+uploadDistStep, downloadDistStep+attestStep), level: SLSABuildL2, reason: "build job may import external content via \"echo\""},
 		"upload before build step in build job is no build": {
 			reusable: isolatedWorkflow(uploadDistStep+"      - run: make dist\n", downloadDistStep+attestStep), level: SLSABuildL2, reason: "upload precedes any recognised build"},
 		"download path outside attested subject-path": {
@@ -577,7 +657,7 @@ func level3SigningGrantCases() map[string]isolationProvenanceCase {
 	const grant = "{id-token: write, attestations: write}"
 	const signer = "    permissions:\n      contents: read\n      id-token: write\n      attestations: write\n"
 	base := isolatedWorkflow("      - run: make dist\n"+uploadDistStep, downloadDistStep+attestStep)
-	caller := reusableJob("./.github/workflows/attest.yml")
+	caller := strings.Replace(reusableJob("./.github/workflows/attest.yml"), callerSigningGrant, "", 1)
 	callWith := func(perms string) string {
 		return strings.Replace(caller, "    uses:", "    permissions: "+perms+"\n    uses:", 1)
 	}
@@ -585,6 +665,10 @@ func level3SigningGrantCases() map[string]isolationProvenanceCase {
 		return strings.Replace(base, signer, "    permissions: "+perms+"\n", 1)
 	}
 	return map[string]isolationProvenanceCase{
+		"caller without permissions": {
+			caller: caller, reusable: base, level: SLSABuildL2, reason: "caller permissions do not grant id-token: write and attestations: write"},
+		"invalid caller overrides workflow grant": {
+			caller: "permissions: write-all\n" + callWith("${{ inputs.permissions }}"), reusable: base, level: SLSABuildL2, reason: "caller permissions do not grant"},
 		"caller workflow withholds id-token": {
 			caller: "permissions: {attestations: write}\n" + caller, reusable: base, level: SLSABuildL2, reason: "caller permissions do not grant id-token: write"},
 		"caller job withholds attestations": {

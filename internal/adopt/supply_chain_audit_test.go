@@ -49,7 +49,7 @@ const (
 	syftSBOM          = "      - run: syft dir:dist -o spdx-json=sbom.spdx.json\n"
 	generatorCall     = "  provenance:\n    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0\n"
 	// reusableReleaseCall invokes the repository's local reusable build workflow on a tag push.
-	reusableReleaseCall = "on:\n  push:\n    tags: ['v*']\njobs:\n  build:\n    uses: ./.github/workflows/build.yml\n"
+	reusableReleaseCall = "on:\n  push:\n    tags: ['v*']\njobs:\n  build:\n    permissions: {id-token: write, attestations: write}\n    uses: ./.github/workflows/build.yml\n"
 	// sameJobReusableBuild builds and attests in one job, which leaves id-token: write reachable from build steps (Level 2).
 	sameJobReusableBuild = "on: workflow_call\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n" + directAttestation
 	// isolatedReusableBuild uploads a named artefact from its least-privilege build job and attests it in a needed attestation job without build steps (Level 3).
