@@ -5,6 +5,7 @@
 package forge
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
@@ -20,7 +21,7 @@ func TestRequiredCheckCancellation(t *testing.T) {
 			doc = strings.Replace(doc, ghworkflow.HostedGateConcurrencyCancel, cancel, 1)
 			out := auditTriggers(t, triggerRepository(t, map[string]string{"matrix.yml": doc}))
 			for _, want := range []string{"[WARN]", ".github/workflows/matrix.yml:", "pull_request and " + event,
-				ghworkflow.HostedGateConcurrencyGroup, "required check", "rerun"} {
+				ghworkflow.HostedGateConcurrencyGroup, "required check", "github.event_name"} {
 				if !strings.Contains(out, want) {
 					t.Errorf("missing %q in %s", want, out)
 				}
@@ -38,6 +39,7 @@ func TestRequiredCheckCancellationBoundaries(t *testing.T) {
 		{"PR only cancels", pair, "ci", ghworkflow.HostedGateConcurrencyCancel, "", "can cancel"},
 		{"unrelated cancellation", pair, "ci", "${{ github.event_name == 'push' }}", "", "replace a pending"},
 		{"unrelated event", "[pull_request, merge_group]", ghworkflow.HostedGateConcurrencyGroup, "true", "", ""},
+		{"push ref", "[pull_request, push]", "${{ github.workflow }}-${{ github.ref }}", "true", "", ""},
 		{"other shared event", "[pull_request, push]", "ci", "true", "", "can cancel"},
 		// Disabling in-progress cancellation still leaves one pending slot.
 		{"disabled", pair, "ci", "false", "", "replace a pending"},
@@ -60,6 +62,9 @@ func TestRequiredCheckCancellationBoundaries(t *testing.T) {
 			}
 			doc += "\njobs:\n  gate:\n" + tc.option + "    runs-on: ubuntu-latest\n    steps:\n" + ghworkflow.HostedGateDraftStep + gateRunStep
 			out := auditTriggers(t, triggerRepository(t, map[string]string{"ci.yml": doc}))
+			if tc.want == "replace a pending" && strings.Contains(out, "can cancel") {
+				t.Fatalf("unrelated event must not cancel in progress: %s", out)
+			}
 			if tc.want == "" && strings.Contains(out, "concurrency group") || !strings.Contains(out, tc.want) {
 				t.Fatalf("want concurrency diagnostic %q, got %s", tc.want, out)
 			}
@@ -72,11 +77,19 @@ func TestWorkflowConcurrencyQueues(t *testing.T) {
 	for _, tc := range []struct{ group, want string }{
 		{"ci", "replace a pending"},
 		{"{group: ci, queue: single}", "replace a pending"},
-		{"{group: ci, queue: max}", "queue is full"},
+		{"{group: ci, queue: max}", ""},
+		{"~", ""}, {"", ""}, {"''", ""}, {"{group: null}", ""},
+		{"*shared", "can cancel"},
 	} {
 		t.Run(tc.group, func(t *testing.T) {
-			doc := strings.Replace(hostedGateWorkflow, "jobs:", "  pull_request_review:\nconcurrency: "+tc.group+"\njobs:", 1)
+			doc := "defaults: &shared {group: ci, cancel-in-progress: true}\n" + strings.Replace(hostedGateWorkflow, "jobs:", "  pull_request_review:\nconcurrency: "+tc.group+"\njobs:", 1)
 			out := auditTriggers(t, triggerRepository(t, map[string]string{"ci.yml": doc}))
+			if tc.want == "" {
+				if strings.Contains(out, "concurrency group") {
+					t.Fatalf("unexpected finding: %s", out)
+				}
+				return
+			}
 			if !strings.Contains(out, "[WARN]") || !strings.Contains(out, tc.want) {
 				t.Fatalf("want warning about %q, got %s", tc.want, out)
 			}
@@ -106,5 +119,64 @@ func TestWorkflowConcurrencyPartialContexts(t *testing.T) {
 				t.Fatalf("ruleset must reject partial inventory, got %v, %v", names, err)
 			}
 		})
+	}
+}
+
+// TestWorkflowConcurrencyLengthBounds plants understood expressions on both sides of each limit.
+func TestWorkflowConcurrencyLengthBounds(t *testing.T) {
+	const comparison = "github.event_name == 'pull_request'"
+	for _, n := range []int{maxConditionLength, maxConditionLength + 1} {
+		group := strings.Repeat("x", n)
+		doc := strings.Replace(hostedGateWorkflow, "jobs:", "  pull_request_review:\nconcurrency: "+group+"\njobs:", 1)
+		out := auditTriggers(t, triggerRepository(t, map[string]string{"ci.yml": doc}))
+		if strings.Contains(out, "[NOTE]") != (n > maxConditionLength) || strings.Contains(out, group) || !strings.Contains(out, "github.event_name") {
+			t.Errorf("group length %d: unexpected diagnostic %.300s", n, out)
+		}
+		expr := strings.Replace(comparison, "==", strings.Repeat(" ", n-len(comparison))+"==", 1)
+		cancel := yamlNode(t, "${{ "+expr+" }}")
+		if pairCancellation(&cancel, "pull_request_review") != (n == maxConditionLength) {
+			t.Errorf("cancel length %d", n)
+		}
+	}
+}
+
+// TestReviewReleaseWriteExpression evaluates the rendered job guards with the existing boolean reducer.
+func TestReviewReleaseWriteExpression(t *testing.T) {
+	spec, err := ghworkflow.Parse([]byte(ghworkflow.RenderReviewHoldReleaseWorkflow()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer, reader := spec.Jobs["release"], spec.Jobs["inspect"]
+	scopes, _ := writeScopes(&writer.Permissions)
+	if grantsWrite(&spec.Permissions) || grantsWrite(&reader.Permissions) || len(scopes) != 1 || scopes[0] != "actions" {
+		t.Error("only release may request write access")
+	}
+	for _, tc := range []struct {
+		event, ref, workflow string
+		fork, write, inspect bool
+	}{
+		{"schedule", "", "", false, true, false},
+		{"workflow_dispatch", "refs/heads/main", "", false, true, false},
+		{"workflow_dispatch", "refs/heads/topic", "", false, false, false},
+		{"pull_request_review", "refs/pull/1/merge", "refs/pull/1/merge", false, false, true},
+		{"pull_request_review_comment", "refs/pull/1/merge", "", false, false, true},
+		{"pull_request_review", "refs/pull/1/merge", "refs/heads/main", true, false, true},
+		{"pull_request_review", "refs/pull/1/merge", "refs/heads/main", false, true, false},
+		{"pull_request_review", "refs/heads/main", "refs/heads/topic", false, false, true},
+		{"pull_request_review", "", "", false, false, true},
+	} {
+		facts := strings.NewReplacer(
+			ghworkflow.ReviewHoldReleaseCondition(), "true",
+			"github.event_name == 'schedule'", strconv.FormatBool(tc.event == "schedule"),
+			"github.event_name == 'pull_request_review'", strconv.FormatBool(tc.event == "pull_request_review"),
+			"github.event_name == 'pull_request_review_comment'", strconv.FormatBool(tc.event == "pull_request_review_comment"),
+			"github.event.pull_request.head.repo.full_name != github.repository", strconv.FormatBool(tc.fork),
+			"github.event.repository.default_branch != ''", "true",
+			"github.workflow_ref == format('{0}/.github/workflows/review-hold-release.yml@refs/heads/{1}', github.repository, github.event.repository.default_branch)", strconv.FormatBool(tc.workflow == "refs/heads/main"),
+			"github.workflow_ref == ''", strconv.FormatBool(tc.workflow == ""),
+			"github.ref == format('refs/heads/{0}', github.event.repository.default_branch)", strconv.FormatBool(tc.ref == "refs/heads/main"),
+		)
+		requireJobRuns(t, "release "+tc.event, facts.Replace(writer.If), "fixture/repo", pullRequestRun{}, tc.write)
+		requireJobRuns(t, "inspect "+tc.event, facts.Replace(reader.If), "fixture/repo", pullRequestRun{}, tc.inspect)
 	}
 }

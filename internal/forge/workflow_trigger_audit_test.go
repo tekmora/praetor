@@ -159,8 +159,8 @@ func TestAuditWorkflowTriggers_Negative_ReportsEachWastedRun(t *testing.T) {
 			t.Errorf("%s: output lacks %q:\n%s", name, tc.want, out)
 		}
 		if !strings.HasSuffix(out, "workflows start runs this check counts as wasted (findings: 1); reported, not enforced, "+
-			"because HISS-18's failure action is a CI optimization gate. Move each gate to the hosted gate shape "+
-			"(docs/guides/workflow-triggers.md), or declare a workflow that must run on every branch or draft in the exceptions "+
+			"because HISS-18's failure action is a CI optimization gate. Apply the listed repairs "+
+			"(docs/guides/workflow-triggers.md), or document an intentional trigger policy in the exceptions "+
 			"list of .standards.yaml (rule HISS-18, its path, a reason, and an expiry at most 90 days ahead).") {
 			t.Errorf("%s: the verdict does not report exactly one finding:\n%s", name, out)
 		}

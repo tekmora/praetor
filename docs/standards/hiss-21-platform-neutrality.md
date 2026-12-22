@@ -93,32 +93,39 @@ fail closed with the cause named. Collections accept at most 20 pages of 100 ent
 REST page holds because exhaustion has not been proved. A bot with no published check or status
 cannot be detected by this counter.
 
-`.github/workflows/review-hold-release.yml` serializes release attempts. It runs on submitted or
-dismissed reviews, created/edited/deleted review comments, completed check runs (`check_run: types: [completed]`),
-commit statuses (`status`), manual dispatch and every 15 minutes (`schedule`). A bot finishing emits a
-check run or commit status rather than a review event, so `check_run` and `status` triggers release answered
-review holds as soon as external bots complete without waiting for the next schedule tick. These triggers,
-like schedule and workflow dispatch, run only from the workflow file on the default branch; a pull request
-that adds or changes the release workflow is released by hand (`gh run rerun --failed`) until it lands.
-The job condition restricts runs on `check_run` and `status` events to review bots declared in
-`ReviewHoldBots`, ignoring unrelated checks and pending statuses. For each open PR within the same page
-bound, it inspects the newest `portability.yml` pull request run on that head. A completed failure
-needs the hold title on a failed job of the current attempt. A cancelled first attempt can have
-no jobs, so it qualifies without an annotation, including after a manual cancellation. A later
-cancelled attempt needs a manual rerun to avoid restarting the matrix indefinitely. A writable scan reruns
-the whole workflow only after both review counts reach zero and it rechecks the completed attempt
-and the open, non-draft PR head. Busy or successful runs and unrelated failures stay untouched.
-On a read failure the scan skips that PR, prints `Review hold release read failed` with its
-number, continues scanning other PRs and exits 1 at the end.
+`.github/workflows/review-hold-release.yml` serializes writes in the canonical repository.
+Submitted or dismissed reviews and created, edited or deleted review comments inspect only
+the PR in the event payload. [GitHub loads the workflow from the event ref](https://docs.github.com/en/actions/concepts/workflows-and-actions/workflows),
+which for a [review](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_review)
+is the PR merge branch. Only the release job requests Actions write access. It accepts a
+schedule or a [workflow ref](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#github-context)
+for this file on the default branch. If the workflow ref is absent it checks the full event
+ref against the default branch. Fork reviews and reviews without a trusted ref run a separate
+read-only inspection and defer writes. Both jobs use the same inline steps, with read access
+to pull requests, checks and statuses. Neither checks out PR code.
 
-The release script is rendered inline by `RenderReviewHoldReleaseWorkflow`. It never checks out
-PR code. It requests Actions write and pull-request, Checks and commit-status read
-permissions. Fork runs with an empty `pull_requests` array match the PR by both head repository
-full name and head SHA. Runs with PR associations retain the PR-number match.
-[Fork review events have read-only access](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_review).
-The triggering event determines access for the entire scan. A read-only scan names each deferred
-run in a notice and leaves the write to the default branch's scheduled scan every 15 minutes.
-Separate job concurrency groups keep a fork review from replacing a pending writable scan.
+The 15-minute schedule lists open PRs by descending creation time. Completed check runs
+and non-pending statuses matching `ReviewHoldBots`, plus manual dispatches, can release
+answered holds across the same list. Each collection is bounded at 20 pages of 100 items.
+A full final page fails closed, so a complete scan covers at most 1,999 PRs within the
+15-minute job timeout. It can release one held run per PR, but makes at most one cancelled
+restart request in total. Only schedules and writable single-PR reviews can recover cancellations.
+
+For each PR the scan selects the newest `portability.yml` pull request run on the head.
+It matches the PR number or, for an empty association list, the head repository and SHA.
+A failure needs the hold title on a failed job of this attempt. A cancelled first attempt
+can qualify before any job starts, including after a manual cancellation. Later cancellations
+need manual recovery. Both paths require zero unresolved threads and pending bot reviews,
+a completed unchanged attempt and the same open, non-draft head. For a cancellation,
+[mergeable](https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request) must be true.
+A conflict or a pending computation defers recovery. Busy and successful runs stay untouched.
+
+At 29 days from `created_at`, the summary says `needs new head` and the scan skips the run.
+This leaves a day of margin under the [30-day rerun limit](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs).
+The forge's age refusal produces a notice. Other refusals and read errors fail the scan
+after it visits the remaining PRs. `TestReviewReleaseWriteExpression` exercises the job guards
+and `TestReviewReleaseMixedScan` checks the separate bounds on holds and cancellations.
+
 The pilot covers this platform workflow. Adoption rollout can reuse `RenderReviewHoldStep`, `RenderReviewCheckStep` and the same counter.
 Committed copies are checked against their renderers by `TestReviewHoldRendering`, and
 `TestReviewHoldCounter` / `TestReviewHoldRelease` execute the actual Bash and jq against API

@@ -94,7 +94,7 @@ func TestReviewHoldReleaseTextModeJQ(t *testing.T) {
 	if err != nil {
 		t.Fatalf("release failed: %v; %s", err, out)
 	}
-	want := append([][]string{reviewRESTCall("pulls?state=open&sort=created&direction=asc", 1)}, reviewReleaseCalls("1", 5)...)
+	want := append([][]string{reviewRESTCall("pulls?state=open&sort=created&direction=desc", 1)}, reviewReleaseCalls("1", 5)...)
 	assertReviewCalls(t, dir, want)
 	reruns, err := readReviewFixture(t, dir, "reruns")
 	if err != nil || string(reruns) != "42\n" {

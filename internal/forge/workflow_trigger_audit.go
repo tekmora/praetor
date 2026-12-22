@@ -813,7 +813,7 @@ func reportedWorkflowTriggers(group []workflowTriggerFinding, expired *config.Ex
 	lines := make([]string, 0, len(group)+1)
 	if expired != nil {
 		lines = append(lines, fmt.Sprintf("[WARN] %s: the exceptions entry (rule %s, %s) expired on %s, so the findings "+
-			"below are reported as if it were not declared; move the workflow to the hosted gate shape, or renew the entry "+
+			"below are reported as if it were not declared; apply the listed repairs, or renew the entry "+
 			"with a new reason and expiry.", workflowTriggerGate, expired.Rule, expired.Target(), expired.Expires))
 	}
 	for i := 0; i < len(group) && i < 2*maxJobsPerFile; i++ {
@@ -832,8 +832,8 @@ func workflowTriggerVerdict(read, reported, reportedWorkflows, excepted, unreadE
 			workflowTriggerGate, ghworkflow.Dir)
 	case reported > 0:
 		return fmt.Sprintf("[WARN] %s: %d of %d workflows start runs this check counts as wasted (findings: %d); "+
-			"reported, not enforced, because HISS-18's failure action is a CI optimization gate. Move each gate to the "+
-			"hosted gate shape (%s), or declare a workflow that must run on every branch or draft in the exceptions list "+
+			"reported, not enforced, because HISS-18's failure action is a CI optimization gate. Apply the listed "+
+			"repairs (%s), or document an intentional trigger policy in the exceptions list "+
 			"of .standards.yaml (rule %s, its path, a reason, and an expiry at most %d days ahead).", workflowTriggerGate,
 			reportedWorkflows, read, reported, workflowTriggerGuide, config.ExceptionRuleWorkflowTriggers, config.MaxExceptionDays)
 	}

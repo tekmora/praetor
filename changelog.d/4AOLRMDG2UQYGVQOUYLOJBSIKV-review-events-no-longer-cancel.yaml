@@ -1,2 +1,2 @@
 type: fixed
-title: Review events no longer cancel platform checks. Scheduled scans recover cancelled runs and deferred fork reviews. The workflow audit warns when shared groups can drop pending or running checks.
+title: Review events inspect only their own pull request. Each scheduled scan recovers at most one recent cancelled platform run without merge conflicts. The workflow audit flags shared groups that can displace required checks.

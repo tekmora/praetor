@@ -166,13 +166,30 @@ PR checks blocking merge. Check the event and commit on the run when
 
 **Recovery.** Resolve open threads and wait for bot reviews to finish. The
 [release workflow](../standards/hiss-21-platform-neutrality.md#review-hold-before-heavy-work)
-checks the newest `pull_request` run on the current head. It retries a cancelled first attempt
-(even before a job started) or a failure marked `Gate held: review open`. A cancellation on
-a later attempt requires a manual rerun. A fork review has
-read-only access. Its notice names the run deferred to the default branch's `schedule`
-scan, configured every 15 minutes with `actions: write`. For manual recovery, open that run
-in Actions and choose **Re-run all jobs**. A
-[rerun preserves the original event's commit and ref](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs).
+looks at the newest `pull_request` run on the current head. Each scheduled scan visits open
+PRs newest first and attempts at most one cancelled run. A cancellation qualifies only on
+attempt 1, even if no job started. The PR must be open, ready for review and free of merge
+conflicts. If GitHub is still computing mergeability, the next scan checks again. Failures
+marked `Gate held: review open` can still be released on every qualifying PR in the scan.
+
+A review or review comment checks only its own PR.
+[GitHub selects the workflow at the event ref](https://docs.github.com/en/actions/concepts/workflows-and-actions/workflows).
+[Reviews](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_review)
+and [review comments](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_review_comment)
+use the PR merge ref, which can include edits to the release workflow. The read-only job
+reports deferred runs. The default branch's schedule runs every 15 minutes. If the forge
+cannot identify a trusted ref, reviews stay read-only. A workflow guard cannot enforce
+policy against a branch that removes the guard itself.
+
+**Manual recovery.** For a later cancellation, open the original PR run in Actions and choose
+**Re-run all jobs**. Automation stops at 29 days from run creation, leaving a day before
+[GitHub's 30-day rerun limit](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs).
+For `needs new head`, push a new commit. The scan does not replace legacy
+`pull_request_review` results. If one still blocks merge, start a fresh head.
+
+**Forks.** The release workflow checks `PRAETOR_CANONICAL_REPOSITORY`. Setting
+`PRAETOR_FORK_PORTABILITY=enabled` alone enables the matrix without automatic release
+or recovery. In that case use manual recovery for both held and cancelled runs.
 
 **After a green review gate.** Another bot check or pending status on the same head does
 not reset the green result. The release workflow cannot hold merge on that signal.
@@ -188,11 +205,15 @@ The audit uses the repository's required-context selector and compares `pull_req
 each other trigger at workflow level. It recognizes literal groups and substitutions for
 `github.workflow`, `github.event_name`, `github.run_id`, and the nested PR number or head SHA
 with an optional run-ID fallback. It also recognizes `github.ref` and `github.sha` for review
-and review-comment events. Cancellation may be a boolean or an expression comparing
+and review-comment events. A push ref and an open PR merge ref are distinct. Cancellation
+may be a boolean or an expression comparing
 `github.event_name` with a literal using `==` or `!=`, optionally joining two comparisons with
 `||`. Either incoming event can cancel its counterpart. A proven shared group warns even
 when cancellation is false, omitted or dynamic. The default queue replaces a pending run.
-With `queue: max`, an arrival can instead be dropped when the queue is full. An unknown
+Include `${{ github.event_name }}` in the group or separate the triggers.
+The audit accepts [`queue: max`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#concurrency)
+because it keeps pending runs. The queue holds up to 100 and cannot be combined with
+`cancel-in-progress: true`. An unknown
 group expression or an unread call with no independently proven required context gets a
 `[NOTE]`. An unread call cannot hide a proven sibling job. Ruleset generation still
 requires the complete inventory. `TestEmittedWorkflowConcurrency` covers adopter renderings.
@@ -338,6 +359,8 @@ A finding is one line, and the last line counts them and names both ways out:
 
 ## Limits
 
+- The concurrency check compares workflow-level groups within one file. It cannot detect
+  job-level collisions or groups shared across workflow files. Check those groups separately.
 - A reusable workflow of another repository cannot be read, so a job calling one is reported.
 - The audit reads three things from a job condition: whether a `pull_request` run can start the
   job at all, whether it reads `github.event.pull_request.draft`, and whether the job has a

@@ -14,17 +14,53 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
+const concurrencyRepair = "Include github.event_name in the group or separate the triggers"
+
+// concurrencyNode follows the same bounded alias chains as matrix expansion.
+// Preserve an unread alias as an unknown expression instead of dropping it.
+func concurrencyNode(node *yaml.Node) *yaml.Node {
+	if node == nil {
+		return nil
+	}
+	resolved, err := resolveAlias(node)
+	if err != nil {
+		return node
+	}
+	return resolved
+}
+
+// concurrencyGroup accepts shorthand and mapping forms. A multi-run queue does
+// not replace the previous pending run when a second event arrives.
+func concurrencyGroup(policy *yaml.Node) *yaml.Node {
+	if policy != nil && policy.Kind == yaml.MappingNode {
+		queue := concurrencyNode(util.YAMLMappingValue(policy, "queue"))
+		if queue != nil && queue.Value == "max" {
+			return nil
+		}
+		policy = concurrencyNode(util.YAMLMappingValue(policy, "group"))
+	}
+	if policy == nil || policy.Kind == 0 || policy.Tag == "!!null" {
+		return nil
+	}
+	if policy.Kind == yaml.ScalarNode && strings.TrimSpace(policy.Value) == "" {
+		return nil
+	}
+	return policy
+}
+
 // concurrencyFinding checks workflow-level run loss only where the ruleset
 // selector finds required contexts. Resolve guarded jobs against the same manifest.
 func (w *triggerWorkflow) concurrencyFinding(file workflowFile, called calledWorkflows, root string) *workflowTriggerFinding {
 	if !triggersOnEveryPullRequest(&w.spec.On) {
 		return nil
 	}
-	group := util.YAMLMappingValue(&w.spec.Concurrency, "group")
-	if w.spec.Concurrency.Kind == yaml.ScalarNode {
-		group = &w.spec.Concurrency
+	policy := concurrencyNode(&w.spec.Concurrency)
+	group := concurrencyGroup(policy)
+	if group == nil {
+		return nil
 	}
-	finding := w.cancellingPair(group)
+	cancel := concurrencyNode(util.YAMLMappingValue(policy, "cancel-in-progress"))
+	finding := w.cancellingPair(group, cancel)
 	if finding == nil {
 		return nil
 	}
@@ -40,16 +76,15 @@ func (w *triggerWorkflow) concurrencyFinding(file workflowFile, called calledWor
 		return nil
 	}
 	finding.Note = true
-	finding.Problem = fmt.Sprintf("cannot determine required checks for concurrency group %q (%q)", group.Value, err)
+	finding.Problem = fmt.Sprintf("cannot determine required checks for concurrency group %q (%q). %s",
+		util.TruncateExcerpt(group.Value, util.MaxErrorBodyPreview), err, concurrencyRepair)
 	return finding
 }
 
 // cancellingPair prefers a proven collision to an undecided expression. A
 // single example is enough to identify the workflow and the shared group.
-func (w *triggerWorkflow) cancellingPair(group *yaml.Node) *workflowTriggerFinding {
-	if group == nil {
-		return nil
-	}
+func (w *triggerWorkflow) cancellingPair(group, cancel *yaml.Node) *workflowTriggerFinding {
+	display := util.TruncateExcerpt(group.Value, util.MaxErrorBodyPreview)
 	var note *workflowTriggerFinding
 	events := workflowTriggers(&w.spec.On)
 	for i := 0; i < len(events) && i < maxJobsPerFile; i++ {
@@ -62,11 +97,10 @@ func (w *triggerWorkflow) cancellingPair(group *yaml.Node) *workflowTriggerFindi
 		switch {
 		case !groupKnown:
 			f.Note = true
-			f.Problem = fmt.Sprintf("cannot determine whether events share concurrency group %q", group.Value)
+			f.Problem = fmt.Sprintf("cannot determine whether events share concurrency group %q. %s", display, concurrencyRepair)
 			note = &f
 		case shared:
-			f.Problem = fmt.Sprintf("share concurrency group %q where %s. Separate the triggers and rerun the original held pull_request run",
-				group.Value, w.runLoss(event.name))
+			f.Problem = fmt.Sprintf("share concurrency group %q where %s. %s", display, runLoss(cancel, event.name), concurrencyRepair)
 			return &f
 		}
 	}
@@ -74,12 +108,7 @@ func (w *triggerWorkflow) cancellingPair(group *yaml.Node) *workflowTriggerFindi
 }
 
 // runLoss names the proven risk even when the in-progress policy is dynamic.
-func (w *triggerWorkflow) runLoss(event string) string {
-	queue := util.YAMLMappingValue(&w.spec.Concurrency, "queue")
-	if queue != nil && queue.Value == "max" {
-		return "a run with required checks can be dropped when the queue is full"
-	}
-	cancel := util.YAMLMappingValue(&w.spec.Concurrency, "cancel-in-progress")
+func runLoss(cancel *yaml.Node, event string) string {
 	if cancel != nil && pairCancellation(cancel, event) {
 		return "one event can cancel the other's required checks in progress or replace a pending run"
 	}
@@ -115,7 +144,9 @@ func sharedGroupField(expr, event string) (shared, known bool) {
 		return true, true
 	case eventNameExpression, "github.run_id":
 		return false, true
-	case "github.ref", "github.sha":
+	case "github.ref":
+		return review, review || event == pushEvent
+	case "github.sha":
 		return review, review
 	default:
 		// The remaining allowed fields are nested under github.event.pull_request.
