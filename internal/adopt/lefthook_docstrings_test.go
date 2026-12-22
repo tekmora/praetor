@@ -184,6 +184,8 @@ func TestAdoptDocstringsUnsafe(t *testing.T) {
 		{"script group", customPush + "  jobs: [{script: refs.sh, group: {jobs: [{run: " + pushCheck + ", use_stdin: true}]}}]\n", nil},
 		{"mixed group", customPush + "  jobs: [{run: make lint, group: {jobs: [{run: " + pushCheck + ", use_stdin: true}]}}]\n", nil},
 		{"cycle", "extends: [base.yml]\n" + customPush, map[string]string{"base.yml": "extends: [base.yml]\n"}},
+		{"tracked JSONC", "extends: [.config/lefthook/base.jsonc]\n" + customPush, map[string]string{".config/lefthook/base.jsonc": "{}\n"}},
+		{"root with remotes", "remotes: [{git_url: https://example.invalid/hooks}]\n" + customPush, nil},
 		{"escape", "extends: [../outside.yml]\n" + customPush, nil},
 		{"invalid local", customPush, map[string]string{"lefthook-local.yml": "pre-push: [\n"}},
 	} {

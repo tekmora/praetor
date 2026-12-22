@@ -20,8 +20,9 @@ import (
 
 const maxConfigs = 32
 
-// Inspection records the inputs to one hook decision. TrackedOnly limits optional
-// layers to files in the Git index. The supplied main document is always the edit target.
+// Inspection records the inputs to one hook decision. The zero value uses strict
+// adoption rules for formats and remotes. TrackedOnly limits optional layers to
+// files in the Git index. The supplied main document is always the edit target.
 type Inspection struct {
 	TrackedOnly bool
 	Untracked   []string
@@ -95,6 +96,7 @@ func (in *Inspection) EffectiveHook(ctx context.Context, root string, main []byt
 
 // PolicyLayers returns the root and its declared policy files for rule evidence.
 // Registry evidence requires all files and confines extensions to .config/lefthook/.
+// It reads local declarations as YAML regardless of suffix and never follows remotes.
 func PolicyLayers(ctx context.Context, root string) ([]map[string]any, error) {
 	in := Inspection{policy: true}
 	main, _, err := in.read(ctx, root, "lefthook.yml")
@@ -136,10 +138,11 @@ func (in *Inspection) read(ctx context.Context, root, path string) (map[string]a
 		return nil, src.exists, nil
 	}
 	var parsed map[string]any
-	switch filepath.Ext(path) {
-	case ".yml", ".yaml", ".json":
+	ext := filepath.Ext(path)
+	switch {
+	case in.policy, ext == ".yml", ext == ".yaml", ext == ".json":
 		err = util.DecodeYAMLDocument(data, &parsed, util.YAMLDocumentOptions{AllowEmpty: true})
-	case ".toml":
+	case ext == ".toml":
 		err = util.DecodeTOML(path, data, &parsed)
 	default:
 		return nil, src.exists, fmt.Errorf("unsupported Lefthook configuration %q", path)
@@ -174,7 +177,7 @@ func (in *Inspection) layers(ctx context.Context, root string, main map[string]a
 	var pending []any
 	for i := 0; i < limit; i++ {
 		layer := layers[i]
-		if layer["remotes"] != nil {
+		if !in.policy && layer["remotes"] != nil {
 			return nil, errors.New("cannot inspect remote Lefthook configurations")
 		}
 		paths := Extensions(layer)

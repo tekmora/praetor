@@ -326,3 +326,31 @@ func TestResolveHookExtensions(t *testing.T) {
 		})
 	}
 }
+
+// TestResolveHookLocalEvidence checks local declarations independently of remote policy and file suffix.
+func TestResolveHookLocalEvidence(t *testing.T) {
+	const hook = "pre-push: {commands: {guard: {run: test}}}\n"
+	const remote = "remotes: [{git_url: https://example.invalid/hooks, configs: [.config/lefthook/remote.yml]}]\n"
+	for _, tc := range []struct {
+		name, main, path, body string
+		want                   bool
+	}{
+		{"JSONC extension", "extends: [.config/lefthook/base.jsonc]\n", ".config/lefthook/base.jsonc", hook, true},
+		{"YAML in TOML extension", "extends: [.config/lefthook/base.toml]\n", ".config/lefthook/base.toml", hook, true},
+		{"malformed JSONC extension", "extends: [.config/lefthook/base.jsonc]\n" + hook, ".config/lefthook/base.jsonc", "[", false},
+		{"root with remotes", remote + hook, "", "", true},
+		{"extension with remotes", "extends: [.config/lefthook/base.yml]\n", ".config/lefthook/base.yml", remote + hook, true},
+		{"remote only", remote, ".config/lefthook/remote.yml", hook, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeTestFile(t, root, "lefthook.yml", tc.main)
+			if tc.path != "" {
+				writeTestFile(t, root, tc.path, tc.body)
+			}
+			if err := resolveHook(t.Context(), root, "pre-push.guard"); (err == nil) != tc.want {
+				t.Fatalf("resolved = %v, want %v: %v", err == nil, tc.want, err)
+			}
+		})
+	}
+}
