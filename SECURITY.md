@@ -8,9 +8,10 @@ the CLI, MCP server, generated workflows, or agent hooks.
 
 ## Reporting a Vulnerability
 
-Use GitHub's private vulnerability reporting: open this repository's **Security**
-tab and choose **Report a vulnerability** ([report form](https://github.com/cordanaLLM/praetor/security/advisories/new)). Include the affected version, the
-impact, and steps to reproduce the issue.
+Use GitHub's
+[private report form](https://github.com/tekmora/praetor/security/advisories/new)
+or open this repository's **Security** tab and choose **Report a vulnerability**.
+Include the affected version, the impact, and steps to reproduce the issue.
 
 Do not use public issues to report vulnerabilities.
 

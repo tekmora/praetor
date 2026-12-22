@@ -247,9 +247,7 @@ func TestAuditCommunityHealthSecurityPolicyPrecedence(t *testing.T) {
 // than treating a policy that cannot be read as absent or falling back to another file.
 func TestAuditCommunityHealthSecurityPolicyReadFailure(t *testing.T) {
 	root := t.TempDir()
-	if err := os.Mkdir(filepath.Join(root, "SECURITY.md"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	mkdirAll(t, filepath.Join(root, "SECURITY.md"))
 	if err := auditSecurityPolicy(t.Context(), &config.Manifest{}, root, actionsForge{}); err == nil ||
 		!strings.Contains(err.Error(), "read SECURITY.md") {
 		t.Fatalf("directory policy must fail: %v", err)

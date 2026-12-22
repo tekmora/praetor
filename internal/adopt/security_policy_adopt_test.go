@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/cordanaLLM/praetor/internal/config"
 )
 
 // TestAdoptSecurityPolicy_GitHub_Default verifies that adoption of a GitHub repository
@@ -279,6 +281,48 @@ func TestAdoptSecurityPolicy_DeclaredChannel_Wins(t *testing.T) {
 				t.Fatalf("want %q and no %q, got:\n%s", tc.want, tc.absent, content)
 			}
 		})
+	}
+}
+
+// TestAdoptSecurityPolicy_ManifestRepository checks that a fork checkout links the
+// report form the audit expects, even when origin names a different owner and repository.
+func TestAdoptSecurityPolicy_ManifestRepository(t *testing.T) {
+	repo := newTestRepo(t, "widget-fork")
+	writeOriginRemote(t, repo, "https://github.com/contributor/widget-fork.git")
+	mustWrite(t, filepath.Join(repo, "go.mod"), "module example.com/widget\n\ngo 1.27\n")
+	mustWrite(t, filepath.Join(repo, manifestFile), `version: 1
+repository:
+  owner: acme
+  name: widget
+  forge: github
+security:
+  channel: private-reporting
+`)
+	if _, err := Adopt(t.Context(), sourceAdoptOptions(t, repo, false)); err != nil {
+		t.Fatal(err)
+	}
+	content := mustRead(t, filepath.Join(repo, securityFile))
+	if !strings.Contains(content, "(https://github.com/acme/widget/security/advisories/new)") ||
+		strings.Contains(content, "contributor/widget-fork") {
+		t.Fatalf("expected only the manifest repository's report form, got:\n%s", content)
+	}
+}
+
+// TestSecurityPolicyRepositoryBoundaries keeps incomplete identities together and
+// refuses to insert an invalid manifest path into the report link.
+func TestSecurityPolicyRepositoryBoundaries(t *testing.T) {
+	s := &adoptSession{
+		identity: repoIdentity{host: "github.com", path: "acme/widget"},
+		declared: &config.Manifest{Repository: config.RepositoryMetadata{Owner: "other"}},
+	}
+	content, reason := s.securityPolicyContent(config.SecurityChannelPrivateReporting, nil)
+	if reason != "" || !strings.Contains(content, "(https://github.com/acme/widget/security/advisories/new)") {
+		t.Fatalf("partial manifest should keep the origin path, got %q, %q", content, reason)
+	}
+	s.declared.Repository.Name = ".."
+	content, reason = s.securityPolicyContent(config.SecurityChannelPrivateReporting, nil)
+	if content != "" || !strings.Contains(reason, "invalid GitHub repository name") {
+		t.Fatalf("invalid repository should prevent scaffolding, got %q, %q", content, reason)
 	}
 }
 

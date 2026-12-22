@@ -708,11 +708,20 @@ func (s *adoptSession) securityPolicyContent(channel config.SecurityChannel, pol
 		return "", fmt.Sprintf("security policy not scaffolded: %s %s links this repository's report form, but no origin remote names its host and path; add the origin remote, or declare %s contact with security.contact in %s, or decline security-policy",
 			config.SecurityChannelKey, channel, config.SecurityChannelKey, config.ManifestFileName)
 	}
-	base := "https://" + s.identity.host + "/" + s.identity.path
+	host := "https://" + s.identity.host + "/"
 	if channel == config.SecurityChannelConfidentialIssues {
-		return buildGitLabSecurityPolicy(base), ""
+		return buildGitLabSecurityPolicy(host + s.identity.path), ""
 	}
-	return buildSecurityPolicy(base), ""
+	// Audit checks a complete manifest identity even when origin points to a fork.
+	path := s.identity.path
+	if s.declared != nil && s.declared.Repository.Owner != "" && s.declared.Repository.Name != "" {
+		repo := s.declared.Repository
+		if err := util.ValidateGitHubRepositoryIdentity(repo.Owner, repo.Name); err != nil {
+			return "", fmt.Sprintf("security policy not scaffolded: %v in %s", err, config.ManifestFileName)
+		}
+		path = repo.Owner + "/" + repo.Name
+	}
+	return buildSecurityPolicy(host + path), ""
 }
 
 // buildSecurityPolicy renders GitHub private reporting channel instructions without a
