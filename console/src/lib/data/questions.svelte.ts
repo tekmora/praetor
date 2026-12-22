@@ -18,6 +18,7 @@ interface StoredOutcome {
 	atRevision: string | number;
 }
 
+/** Keep a recorded choice bound to the revision that accepted it. */
 function matchesStoredRevision(question: Question, stored: StoredOutcome): boolean {
 	if (question.revision === stored.atRevision) return true;
 	return stored.outcome.state === 'answered' && question.revision === stored.outcome.revision;
@@ -37,32 +38,39 @@ export class QuestionsStore {
 	#loadController: AbortController | undefined;
 	#submitControllers: AbortController[] = [];
 
+	/** Inject transport options without starting a request during construction. */
 	constructor(options: QuestionsClientOptions = {}) {
 		this.options = options;
 	}
 
+	/** Distinguish the first load from a missing endpoint or a failed request. */
 	get pending(): boolean {
 		return !this.loaded && !this.absent && this.error === undefined;
 	}
 
+	/** A successful empty inbox still counts as a completed load. */
 	get loaded(): boolean {
 		return this.lastGoodAt !== undefined;
 	}
 
+	/** Keep answer controls locked until the operator is authenticated again. */
 	get signinRequired(): boolean {
 		return !this.authenticated || this.error?.kind === 'signin';
 	}
 
+	/** Hide stale outcomes when a question ID is reused for a new revision. */
 	outcomeFor(question: Question): Outcome | null {
 		const stored = this.#outcomes[question.id];
 		if (!stored) return null;
 		return matchesStoredRevision(question, stored) ? stored.outcome : null;
 	}
 
+	/** Lock all answer controls after an authentication failure. */
 	requireSignin(): void {
 		this.authenticated = false;
 	}
 
+	/** Prefer a replacement question to applying an old answer to its revision. */
 	recordOutcome(
 		questionId: string,
 		sentRevision: string | number,
@@ -88,6 +96,7 @@ export class QuestionsStore {
 		};
 	}
 
+	/** Reconcile the latest list with matching local confirmations. */
 	#applyEntries(entries: readonly QuestionEntry[], now: number): void {
 		const nextOutcomes: Record<string, StoredOutcome> = {};
 		for (const { question, outcome } of entries) {
@@ -108,6 +117,7 @@ export class QuestionsStore {
 		this.lastGoodAt = now;
 	}
 
+	/** Discard the previous outcome before replacing a changed question. */
 	#applyFreshQuestion(question: Question): void {
 		const next = { ...this.#outcomes };
 		delete next[question.id];
@@ -118,6 +128,7 @@ export class QuestionsStore {
 		}
 	}
 
+	/** Cancel the previous load and ignore late responses from older requests. */
 	async refresh(now: () => number = Date.now): Promise<void> {
 		const ticket = ++this.#sequence;
 		this.#loadController?.abort();
@@ -148,6 +159,7 @@ export class QuestionsStore {
 		this.error = result.error;
 	}
 
+	/** Submit against the captured revision and retain the server outcome. */
 	async submit(request: SubmitRequest, signal?: AbortSignal): Promise<SubmitResult> {
 		const controller = new AbortController();
 		const onAbort = () => controller.abort();
@@ -166,6 +178,7 @@ export class QuestionsStore {
 		}
 	}
 
+	/** Invalidate outstanding reads when the view is disposed. */
 	abort(): void {
 		this.#sequence++;
 		this.loading = false;

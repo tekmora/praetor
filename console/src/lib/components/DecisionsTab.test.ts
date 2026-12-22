@@ -51,11 +51,13 @@ interface MemoryRecorder {
 	urls: string[];
 }
 
+/** Retain the history of storage writes for the privacy assertions. */
 function createRecorder(): MemoryRecorder {
 	const entries = new Map<string, string>();
 	const urls: string[] = [];
 	const storage: SafeStorage = {
 		get: (k) => entries.get(k) ?? null,
+		/** Capture writes so later removal cannot conceal a storage leak. */
 		set: (k, v) => {
 			entries.set(k, v);
 			return true;
@@ -64,6 +66,7 @@ function createRecorder(): MemoryRecorder {
 	return { storage, entries, urls };
 }
 
+/** Report private markers that escaped into persistent browser state. */
 function findPrivateLeaks(recorder: MemoryRecorder, secrets: readonly string[]): string[] {
 	const surfaces: [string, string][] = [
 		['url', `${location.search}${location.hash}`],
@@ -84,6 +87,7 @@ function findPrivateLeaks(recorder: MemoryRecorder, secrets: readonly string[]):
 	return hits;
 }
 
+/** Return JSON with the same content type as the authenticated endpoint. */
 function jsonResponse(body: unknown, status = 200): Response {
 	return new Response(JSON.stringify(body), {
 		status,
@@ -91,6 +95,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 	});
 }
 
+/** Prepare the public status data independently of private question loading. */
 async function setupStatusSlot() {
 	const slot = new FileSlot('status');
 	await slot.refresh({ fetchImpl: stubFetch({ status: {} }) });
@@ -172,6 +177,7 @@ test('while one submission is pending, other questions stay interactive and focu
 	let resolveAlpha!: (res: Response) => void;
 	const alphaGate = new Promise<Response>((r) => (resolveAlpha = r));
 	const questions = new QuestionsStore({
+		/** Hold one submission open while the other row remains interactive. */
 		fetchImpl: async (input, init) => {
 			if (init?.method !== 'POST') return jsonResponse({ questions: [qAlpha, qBeta] });
 			if (String(input).includes('synthetic-q-alpha')) return alphaGate;
@@ -221,6 +227,7 @@ test('401 on submit preserves selection, locks rows, and recovers when re-authen
 	const slot = await setupStatusSlot();
 	let authed = false;
 	const questions = new QuestionsStore({
+		/** Simulate session expiry during a write rather than the initial load. */
 		fetchImpl: async (_input, init) => {
 			if (init?.method === 'POST') {
 				return authed
@@ -283,6 +290,7 @@ test('409 conflict with fresh revision reloads choices, clears selection and sub
 	};
 	const postedBodies: unknown[] = [];
 	const questions = new QuestionsStore({
+		/** Replace the stale question with the revision returned by the server. */
 		fetchImpl: async (_input, init) => {
 			if (init?.method === 'POST') {
 				const body = JSON.parse(String(init.body)) as { revision: string; choiceId: string };
@@ -333,6 +341,7 @@ test('offline and 503 failures keep public decisions usable and allow retry with
 	let online = false;
 	const questions = new QuestionsStore({
 		isOnline: () => online,
+		/** Exercise retry after a transient failure without recording an answer. */
 		fetchImpl: async (_input, init) => {
 			if (!online) throw new TypeError('Failed to fetch');
 			if (init?.method === 'POST') return new Response('unavailable', { status: 503 });
@@ -376,6 +385,7 @@ test('planted private leak check catches storage, URL and fixture leaks', () => 
 	]);
 });
 
+/** Keep confirmed choices across remounts to model server persistence. */
 function createStatefulQuestionsBackend(): typeof fetch {
 	let answered = false;
 	return async (_input, init) => {
@@ -458,6 +468,7 @@ test('unmounting during in-flight submit aborts the request without unhandled er
 	const slot = await setupStatusSlot();
 	let postSignal: AbortSignal | undefined;
 	const questions = new QuestionsStore({
+		/** Observe the abort signal when the row disappears during submission. */
 		fetchImpl: (_input, init) => {
 			if (init?.method !== 'POST') return Promise.resolve(jsonResponse({ questions: [qAlpha] }));
 			postSignal = init.signal ?? undefined;

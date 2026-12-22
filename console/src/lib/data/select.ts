@@ -82,6 +82,7 @@ export function filterDecisions(
 		.map(({ d }) => d);
 }
 
+/** Search question text, rationale and choices without storing a search index. */
 export function filterQuestions(list: readonly Question[], q: string): Question[] {
 	const t = terms(q);
 	if (t.length === 0) return [...list];

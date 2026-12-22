@@ -25,6 +25,7 @@ const sampleQuestion: Question = {
 	]
 };
 
+/** Encode test replies with the wire format used by the console. */
 function jsonResponse(body: unknown, status = 200): Response {
 	return new Response(JSON.stringify(body), {
 		status,
@@ -123,6 +124,7 @@ test('fetchQuestions classifies 503 unavailable, offline, network, timeout and c
 	});
 
 	const offline = await fetchQuestions({
+		/** Simulate a rejected request while the browser reports it is offline. */
 		fetchImpl: async () => {
 			throw new TypeError('Failed to fetch');
 		},
@@ -131,6 +133,7 @@ test('fetchQuestions classifies 503 unavailable, offline, network, timeout and c
 	expect(offline.kind === 'error' && offline.error.kind).toBe('offline');
 
 	const net = await fetchQuestions({
+		/** Reject the request while online to exercise the network error path. */
 		fetchImpl: async () => {
 			throw new TypeError('Failed to fetch');
 		},
@@ -340,6 +343,7 @@ type CanonicalEntries = Extract<
 	{ kind: 'ok' }
 >['entries'];
 
+/** Load canonical records through the same parser as the live endpoint. */
 async function canonicalLoad(...entries: unknown[]): Promise<CanonicalEntries> {
 	const fetchImpl = vi.fn(async () => jsonResponse({ questions: entries }));
 	const result = await fetchQuestions({ fetchImpl });
@@ -347,6 +351,7 @@ async function canonicalLoad(...entries: unknown[]): Promise<CanonicalEntries> {
 	return result.entries;
 }
 
+/** Exercise submission with a controlled status and response body. */
 function canonicalSubmit(body: unknown, status = 200, choiceId = canonicalChoiceId) {
 	return submitQuestionAnswer(
 		{ questionId: canonicalId, revision: canonicalRevision, choiceId },
@@ -413,11 +418,13 @@ test.each([
 	await expect(canonicalSubmit({ ...canonicalConfirmed, ...mutation })).rejects.toThrow();
 });
 
+/** Model an ambiguous write without automatically repeating the POST. */
 async function lostResponse(entries: unknown[], choiceId = canonicalChoiceId) {
 	const methods: string[] = [];
 	const result = submitQuestionAnswer(
 		{ questionId: canonicalId, revision: canonicalRevision, choiceId },
 		{
+			/** Lose the write response and serve authoritative state on the next read. */
 			fetchImpl: async (_url, init) => {
 				methods.push(init?.method ?? 'GET');
 				if (init?.method === 'POST') throw new TypeError('Connection lost after recording');

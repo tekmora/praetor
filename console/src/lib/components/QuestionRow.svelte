@@ -51,7 +51,10 @@ accessible polite live status, and authoritative server-confirmed settlement.
 	let statusEl: HTMLElement | undefined = $state();
 	let selectedId = $state<string | null>(null);
 	let pending = $state(false);
-	let phase = $state<'idle' | 'failed' | 'auth'>('idle');
+	type Phase = 'idle' | 'failed' | 'auth';
+	type SettledResult = Extract<SubmitResult, { kind: 'confirmed' | 'conflict' }>;
+
+	let phase = $state<Phase>('idle');
 	let message = $state('');
 	let notice = $state('');
 	let localOutcome = $state<Outcome | null>(null);
@@ -71,6 +74,7 @@ accessible polite live status, and authoritative server-confirmed settlement.
 	const statusText = $derived(computeStatus(outcome, notice, message, authenticated, question));
 	const buttonLabel = $derived(computeButtonLabel(pending, phase));
 
+	/** Use the choice label only when it belongs to the displayed question. */
 	function describeOutcome(q: Question, o: Outcome): string {
 		if (o.state === 'answered') {
 			const c = q.choices.find((x) => x.id === o.choiceId);
@@ -80,6 +84,7 @@ accessible polite live status, and authoritative server-confirmed settlement.
 		return 'This question changed. Load the latest version before answering.';
 	}
 
+	/** Prefer a confirmed result over transient progress or sign-in messages. */
 	function computeStatus(
 		currentOutcome: Outcome | null,
 		currentNotice: string,
@@ -94,14 +99,13 @@ accessible polite live status, and authoritative server-confirmed settlement.
 		return isAuth ? '' : 'Sign in to answer this question.';
 	}
 
-	function computeButtonLabel(
-		isPending: boolean,
-		currentPhase: 'idle' | 'failed' | 'auth'
-	): string {
+	/** Distinguish a retry from the first attempt and an in-flight submission. */
+	function computeButtonLabel(isPending: boolean, currentPhase: Phase): string {
 		if (isPending) return 'Submitting…';
 		return currentPhase === 'idle' ? 'Submit answer' : 'Retry';
 	}
 
+	/** Associate each option with its available explanatory text. */
 	function choiceDescribedBy(base: string, c: Choice): string | undefined {
 		const ids = [c.recommended ? `${base}-r` : '', c.description ? `${base}-d` : ''].filter(
 			Boolean
@@ -109,14 +113,14 @@ accessible polite live status, and authoritative server-confirmed settlement.
 		return ids.length > 0 ? ids.join(' ') : undefined;
 	}
 
+	/** Check focus before replacing controls so other rows keep focus. */
 	function rowHasFocus(el: HTMLElement | undefined): boolean {
 		if (!el) return false;
 		return el.contains(document.activeElement) || document.activeElement === document.body;
 	}
 
-	function isSettledResult(
-		result: SubmitResult
-	): result is Extract<SubmitResult, { kind: 'confirmed' | 'conflict' }> {
+	/** Only confirmed and conflicting responses carry a definitive outcome. */
+	function isSettledResult(result: SubmitResult): result is SettledResult {
 		return Boolean(result) && (result.kind === 'confirmed' || result.kind === 'conflict');
 	}
 
@@ -156,6 +160,7 @@ accessible polite live status, and authoritative server-confirmed settlement.
 		};
 	});
 
+	/** Clear feedback from the previous choice when the selection changes. */
 	function select(id: string): void {
 		selectedId = id;
 		if (phase === 'failed') {
@@ -170,6 +175,7 @@ accessible polite live status, and authoritative server-confirmed settlement.
 		if (e.key === 'Enter') e.preventDefault();
 	}
 
+	/** Preserve the server result if a parent view cannot refresh. */
 	function notify(fn: (() => void) | undefined): string {
 		try {
 			fn?.();
@@ -179,10 +185,8 @@ accessible polite live status, and authoritative server-confirmed settlement.
 		}
 	}
 
-	async function applyOutcome(
-		result: Extract<SubmitResult, { kind: 'confirmed' | 'conflict' }>,
-		sent: SubmitRequest
-	): Promise<void> {
+	/** Apply a result only to the mounted revision that sent the answer. */
+	async function applyOutcome(result: SettledResult, sent: SubmitRequest): Promise<void> {
 		const current = question.id === sent.questionId && question.revision === sent.revision;
 		if (!mounted) return;
 		if (!current) {
@@ -206,6 +210,7 @@ accessible polite live status, and authoritative server-confirmed settlement.
 		}
 	}
 
+	/** Separate recoverable submission errors from definitive outcomes. */
 	async function settle(result: SubmitResult, sent: SubmitRequest): Promise<void> {
 		if (!mounted) return;
 		if (result.kind === 'unauthenticated') {
@@ -220,6 +225,7 @@ accessible polite live status, and authoritative server-confirmed settlement.
 		await applyOutcome(result, sent);
 	}
 
+	/** Capture the selected revision before yielding to the network. */
 	async function onsubmit(e: SubmitEvent): Promise<void> {
 		e.preventDefault();
 		const choiceId = selected;

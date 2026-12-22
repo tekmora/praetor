@@ -19,6 +19,7 @@ export type Reply = {
 	hang?: boolean;
 };
 
+/** Build a response for the requested fixture and simulated HTTP status. */
 function replyResponse(name: DataFile | undefined, reply: Reply): Response {
 	if (reply.type === 'opaqueredirect') {
 		return Object.defineProperty(Response.error(), 'type', { value: reply.type });

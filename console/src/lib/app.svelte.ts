@@ -31,6 +31,7 @@ function graphCount(data: ConsoleData, f: Filters): number {
 	return wins.length + items.length;
 }
 
+/** Count only rows that would appear in each tab for the current search. */
 function searchCounts(
 	data: ConsoleData,
 	questions: readonly Question[],
@@ -57,6 +58,7 @@ export class ConsoleApp {
 	#options: AppOptions;
 	#scrollTimer: ReturnType<typeof setTimeout> | undefined;
 
+	/** Share the transport settings between static data and private questions. */
 	constructor(options: AppOptions = {}) {
 		this.#options = options;
 		this.data = new ConsoleData({ fetchImpl: options.fetchImpl, timeoutMs: options.timeoutMs });
@@ -69,6 +71,7 @@ export class ConsoleApp {
 		this.view = new ViewState({ storage: this.storage, writeUrl: options.writeUrl });
 	}
 
+	/** Surface an expired session even when cached files remain readable. */
 	get signinRequired(): boolean {
 		return this.data.signinRequired || this.questions.signinRequired;
 	}
@@ -79,6 +82,7 @@ export class ConsoleApp {
 		return f.q.trim() ? searchCounts(this.data, this.questions.items, f) : {};
 	}
 
+	/** Refresh both sources together when the operator requests an update. */
 	async refresh(): Promise<void> {
 		await Promise.all([this.data.refresh(), this.questions.refresh()]);
 	}
@@ -89,6 +93,7 @@ export class ConsoleApp {
 		void first.then(() => this.restoreScroll());
 		void this.questions.refresh();
 		const stopLive = startLive({
+			/** Poll private questions with status updates unless the endpoint is absent. */
 			refresh: (names) => {
 				void this.data.refresh(names);
 				if (names.includes('status') && !this.questions.absent) {

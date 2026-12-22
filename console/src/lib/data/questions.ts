@@ -3,26 +3,31 @@
 // Same-origin typed transport boundary for private operator questions (/api/v1/questions).
 import { DEFAULT_TIMEOUT_MS, isSigninResponse } from './load.ts';
 
+type Revision = string | number;
+type NativeRecord = Record<string, unknown>;
+type Parsed<T> = { ok: true; value: T } | { ok: false };
+type Answer = Extract<Outcome, { state: 'answered' }>;
+
 export type Choice = { id: string; label: string; description?: string; recommended?: boolean };
 
 export type Question = {
 	id: string;
-	revision: string | number;
+	revision: Revision;
 	text: string;
 	rationale?: string;
 	choices: Choice[];
 };
 
-export type SubmitRequest = { questionId: string; revision: string | number; choiceId: string };
+export type SubmitRequest = { questionId: string; revision: Revision; choiceId: string };
 
 /** Authoritative, server-reported state. Never construct this optimistically. */
 export type Outcome =
-	| { state: 'answered'; choiceId: string; revision: string | number }
+	| { state: 'answered'; choiceId: string; revision: Revision }
 	| { state: 'closed' }
-	| { state: 'revised'; revision: string | number };
+	| { state: 'revised'; revision: Revision };
 
 export type SubmitResult =
-	| { kind: 'confirmed'; outcome: Extract<Outcome, { state: 'answered' }> }
+	| { kind: 'confirmed'; outcome: Answer }
 	| { kind: 'conflict'; outcome: Outcome; question?: Question }
 	| { kind: 'unauthenticated' };
 
@@ -55,36 +60,43 @@ export interface QuestionsClientOptions {
 
 export const QUESTIONS_URL = '/api/v1/questions';
 
+/** Encode the question ID as a single path segment. */
 export function answerUrl(questionId: string): string {
 	if (!questionId) throw new Error('Question id is required');
 	return `${QUESTIONS_URL}/${encodeURIComponent(questionId)}/answer`;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+/** Exclude arrays and null before reading named JSON fields. */
+function isRecord(value: unknown): value is NativeRecord {
 	return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
+/** Reject missing and blank identifiers at the transport boundary. */
 function nonEmptyString(value: unknown): string | undefined {
 	return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
+/** Distinguish an omitted string from a malformed optional field. */
 function optionalString(value: unknown): { ok: true; value?: string } | { ok: false } {
 	if (value === undefined || value === null || value === '') return { ok: true };
 	return typeof value === 'string' ? { ok: true, value } : { ok: false };
 }
 
+/** Preserve explicit false while rejecting non-boolean values. */
 function optionalBoolean(value: unknown): { ok: true; value?: boolean } | { ok: false } {
 	if (value === undefined || value === null) return { ok: true };
 	return typeof value === 'boolean' ? { ok: true, value } : { ok: false };
 }
 
-export function isRevision(value: unknown): value is string | number {
+/** Accept only supported revision types without coercing between them. */
+export function isRevision(value: unknown): value is Revision {
 	return (
 		(typeof value === 'string' && value.length > 0) ||
 		(typeof value === 'number' && Number.isFinite(value))
 	);
 }
 
+/** Validate one option before exposing its label or recommendation. */
 function parseChoice(raw: unknown): Choice | undefined {
 	if (!isRecord(raw)) return undefined;
 	const id = nonEmptyString(raw.id);
@@ -98,6 +110,7 @@ function parseChoice(raw: unknown): Choice | undefined {
 	return out;
 }
 
+/** Validate the choice set before allowing a selection. */
 function parseChoices(raw: unknown): Choice[] | undefined {
 	if (!Array.isArray(raw)) return undefined;
 	const seen = new Set<string>();
@@ -111,17 +124,16 @@ function parseChoices(raw: unknown): Choice[] | undefined {
 	return choices;
 }
 
-function parseAnswered(
-	raw: Record<string, unknown>,
-	fallbackRevision?: string | number
-): Extract<Outcome, { state: 'answered' }> | undefined {
+/** Bind an answer to its revision, using the envelope revision when allowed. */
+function parseAnswered(raw: NativeRecord, fallbackRevision?: Revision): Answer | undefined {
 	const choiceId = nonEmptyString(raw.choiceId);
 	const rev = raw.revision === undefined ? fallbackRevision : raw.revision;
 	if (!choiceId || !isRevision(rev)) return undefined;
 	return { state: 'answered', choiceId, revision: rev };
 }
 
-function parseOutcome(raw: unknown, fallbackRevision?: string | number): Outcome | undefined {
+/** Normalize stored answer and closure states into row outcomes. */
+function parseOutcome(raw: unknown, fallbackRevision?: Revision): Outcome | undefined {
 	if (!isRecord(raw)) return undefined;
 	if (raw.state === 'answered') return parseAnswered(raw, fallbackRevision);
 	if (raw.state === 'closed') return { state: 'closed' };
@@ -131,29 +143,26 @@ function parseOutcome(raw: unknown, fallbackRevision?: string | number): Outcome
 	return undefined;
 }
 
-function parseExplicitOutcome(
-	value: unknown,
-	revision: string | number
-): { ok: true; value: Outcome } | { ok: false } {
+/** Reject a malformed explicit outcome instead of reopening the row. */
+function parseExplicitOutcome(value: unknown, revision: Revision): Parsed<Outcome> {
 	const parsed = parseOutcome(value, revision);
 	return parsed && parsed.state !== 'revised' ? { ok: true, value: parsed } : { ok: false };
 }
 
-function parseAnswerField(
-	value: unknown,
-	revision: string | number
-): { ok: true; value: Outcome } | { ok: false } {
+/** Decode the answer form used by older list responses. */
+function parseAnswerField(value: unknown, revision: Revision): Parsed<Outcome> {
 	const parsed = isRecord(value) ? parseAnswered(value, revision) : undefined;
 	return parsed ? { ok: true, value: parsed } : { ok: false };
 }
 
-type NativeRecord = Record<string, unknown>;
 type NativeEvidence = { state: string; revision: string; choice?: string; replacement?: string };
 
+/** Identify native responses before attempting compatibility parsing. */
 function hasNativeStatus(body: NativeRecord): boolean {
 	return body.row !== undefined || body.receipt !== undefined || isRecord(body.status);
 }
 
+/** Require the row and its envelope to agree on ID, revision and state. */
 function matchingNativeState(
 	id: string,
 	src: NativeRecord,
@@ -170,6 +179,7 @@ function matchingNativeState(
 	return { state, revision };
 }
 
+/** Match the receipt to the same question and revision as the row. */
 function matchingReceipt(
 	id: string,
 	native: NativeEvidence,
@@ -183,6 +193,7 @@ function matchingReceipt(
 	return receipt;
 }
 
+/** Require consistent evidence for the recorded choice. */
 function answeredEvidence(
 	id: string,
 	native: NativeEvidence,
@@ -197,6 +208,7 @@ function answeredEvidence(
 	return { ...native, choice: String(match.choice_id) };
 }
 
+/** Reject receipt data that contradicts an unanswered state. */
 function unselectedEvidence(
 	native: NativeEvidence,
 	row: NativeRecord,
@@ -217,6 +229,7 @@ function unselectedEvidence(
 	return native.state === 'pending' && nonEmptyString(row.supersededBy) ? native : undefined;
 }
 
+/** Cross-check the native envelope, row and receipt before trusting an outcome. */
 function canonicalEvidence(
 	id: string,
 	record: NativeRecord,
@@ -235,7 +248,8 @@ function canonicalEvidence(
 	return unselectedEvidence(native, row, src, record.receipt);
 }
 
-function parseStoredNative(raw: NativeRecord): { ok: true; value: Outcome | null } | { ok: false } {
+/** Map native server states to the corresponding stored outcome. */
+function parseStoredNative(raw: NativeRecord): Parsed<Outcome | null> {
 	const ev = typeof raw.id === 'string' ? canonicalEvidence(raw.id, raw, true) : undefined;
 	if (!ev) return { ok: false };
 	if (ev.state === 'pending') return { ok: true, value: null };
@@ -247,10 +261,8 @@ function parseStoredNative(raw: NativeRecord): { ok: true; value: Outcome | null
 	return { ok: true, value: { state: 'closed' } };
 }
 
-function parseStoredOutcome(
-	raw: Record<string, unknown>,
-	revision: string | number
-): { ok: true; value: Outcome | null } | { ok: false } {
+/** Handle old and current formats without silently discarding invalid evidence. */
+function parseStoredOutcome(raw: NativeRecord, revision: Revision): Parsed<Outcome | null> {
 	if (raw.row !== undefined || raw.receipt !== undefined) return parseStoredNative(raw);
 
 	if (raw.outcome !== undefined && raw.outcome !== null) {
@@ -265,6 +277,7 @@ function parseStoredOutcome(
 		: { ok: false };
 }
 
+/** Validate the question and its stored outcome as a single unit. */
 export function parseQuestionEntry(raw: unknown): QuestionEntry | undefined {
 	if (!isRecord(raw) || !isRevision(raw.revision)) return undefined;
 	const id = nonEmptyString(raw.id);
@@ -280,6 +293,7 @@ export function parseQuestionEntry(raw: unknown): QuestionEntry | undefined {
 		: { question, outcome: outcome.value };
 }
 
+/** Reject the entire list if any entry fails validation. */
 export function parseQuestionsPayload(raw: unknown): QuestionEntry[] | undefined {
 	if (!isRecord(raw) || !Array.isArray(raw.questions)) return undefined;
 	const entries: QuestionEntry[] = [];
@@ -291,6 +305,7 @@ export function parseQuestionsPayload(raw: unknown): QuestionEntry[] | undefined
 	return entries;
 }
 
+/** Combine caller cancellation with a bounded transport timeout. */
 function linkAbort(external?: AbortSignal, timeoutMs = DEFAULT_TIMEOUT_MS) {
 	const controller = new AbortController();
 	let timedOut = false;
@@ -305,6 +320,7 @@ function linkAbort(external?: AbortSignal, timeoutMs = DEFAULT_TIMEOUT_MS) {
 		signal: controller.signal,
 		wasTimeout: () => timedOut,
 		wasCancelled: () => Boolean(external?.aborted),
+		/** Release the timeout and external abort listener after each request. */
 		cleanup: () => {
 			clearTimeout(timer);
 			external?.removeEventListener('abort', onExternal);
@@ -312,10 +328,12 @@ function linkAbort(external?: AbortSignal, timeoutMs = DEFAULT_TIMEOUT_MS) {
 	};
 }
 
+/** Use browser connectivity as a hint when classifying failed requests. */
 function defaultOnline(): boolean {
 	return typeof navigator === 'undefined' || navigator.onLine !== false;
 }
 
+/** Distinguish timeouts, offline operation and transport errors. */
 function classifyFetchFailure(
 	abort: ReturnType<typeof linkAbort>,
 	timeoutMs: number,
@@ -346,6 +364,7 @@ function classifyFetchFailure(
 	};
 }
 
+/** Keep malformed JSON separate from a valid empty inbox. */
 function parseJsonResponse(text: string): QuestionsLoadResult {
 	let parsed: unknown;
 	try {
@@ -371,6 +390,7 @@ function parseJsonResponse(text: string): QuestionsLoadResult {
 			};
 }
 
+/** Load private questions without caching operator data. */
 export async function fetchQuestions(
 	opts: QuestionsClientOptions = {},
 	signal?: AbortSignal
@@ -412,19 +432,22 @@ export async function fetchQuestions(
 	}
 }
 
-function parseOptionalFreshQuestion(body: Record<string, unknown>): QuestionEntry | undefined {
+/** Validate a replacement question supplied with a conflict. */
+function parseOptionalFreshQuestion(body: NativeRecord): QuestionEntry | undefined {
 	if (body.question === undefined) return undefined;
 	const entry = parseQuestionEntry(body.question);
 	if (!entry) throw new Error('Invalid fresh question in server response');
 	return entry;
 }
 
+/** Return a terminal conflict with the replacement row when available. */
 function conflictResult(outcome: Outcome, fresh?: QuestionEntry): SubmitResult {
 	return fresh
 		? { kind: 'conflict', outcome, question: fresh.question }
 		: { kind: 'conflict', outcome };
 }
 
+/** Validate native conflict evidence against the attempted submission. */
 function parseNativeConflict(body: NativeRecord, request: SubmitRequest): SubmitResult {
 	const ev = canonicalEvidence(request.questionId, body, false);
 	if (!ev || body.outcome !== 'conflict') throw new Error('Invalid canonical conflict response');
@@ -442,6 +465,7 @@ function parseNativeConflict(body: NativeRecord, request: SubmitRequest): Submit
 	return conflictResult({ state: 'closed' }, cf);
 }
 
+/** Decode conflict responses without treating a stale write as accepted. */
 function parseConflictPayload(text: string, request: SubmitRequest): SubmitResult {
 	const body: unknown = JSON.parse(text);
 	if (!isRecord(body)) throw new Error('Invalid conflict response');
@@ -463,7 +487,8 @@ function parseConflictPayload(text: string, request: SubmitRequest): SubmitResul
 	throw new Error('Unrecognized conflict payload');
 }
 
-function extractSuccessOutcome(body: Record<string, unknown>): Outcome | undefined {
+/** Read the outcome from supported success envelopes. */
+function extractSuccessOutcome(body: NativeRecord): Outcome | undefined {
 	if (isRecord(body.outcome)) return parseOutcome(body.outcome);
 	if (isRecord(body.answer)) {
 		const fallback = isRevision(body.revision) ? body.revision : undefined;
@@ -472,6 +497,7 @@ function extractSuccessOutcome(body: Record<string, unknown>): Outcome | undefin
 	return parseOutcome(body);
 }
 
+/** Confirm only a native receipt matching the submitted answer. */
 function parseNativeSuccess(body: NativeRecord, request: SubmitRequest): SubmitResult {
 	const ev = canonicalEvidence(request.questionId, body, false);
 	if (
@@ -489,6 +515,7 @@ function parseNativeSuccess(body: NativeRecord, request: SubmitRequest): SubmitR
 	};
 }
 
+/** Check the returned choice and revision before reporting success. */
 function parseSuccessPayload(text: string, request: SubmitRequest): SubmitResult {
 	const body: unknown = JSON.parse(text);
 	if (!isRecord(body)) throw new Error('Invalid answer confirmation');
@@ -504,6 +531,7 @@ function parseSuccessPayload(text: string, request: SubmitRequest): SubmitResult
 	return { kind: 'confirmed', outcome };
 }
 
+/** Send one answer and classify the response before attempting recovery. */
 async function postQuestionAnswer(
 	request: SubmitRequest,
 	opts: QuestionsClientOptions = {},
@@ -537,6 +565,7 @@ async function postQuestionAnswer(
 	}
 }
 
+/** Compare the stored choice and revision with the interrupted submission. */
 function outcomeFromReadback(
 	entry: QuestionEntry,
 	request: SubmitRequest
@@ -561,6 +590,7 @@ function outcomeFromReadback(
 		: { kind: 'conflict', outcome, question };
 }
 
+/** Read back server state after an ambiguous response without repeating the write. */
 async function recoverSubmitOutcome(
 	request: SubmitRequest,
 	opts: QuestionsClientOptions,
@@ -578,6 +608,7 @@ async function recoverSubmitOutcome(
 	return outcomeFromReadback(entry, request);
 }
 
+/** Reconcile ambiguous writes while respecting cancellation and authentication. */
 export async function submitQuestionAnswer(
 	request: SubmitRequest,
 	opts: QuestionsClientOptions = {},

@@ -38,13 +38,16 @@ function startTimer(opts: LiveOptions): () => void {
 	const setI = opts.setIntervalImpl ?? setInterval;
 	const clearI = opts.clearIntervalImpl ?? clearInterval;
 	let handle: ReturnType<typeof setInterval> | undefined;
+	/** Clear the timer handle so repeated visibility events remain idempotent. */
 	const pause = () => {
 		if (handle !== undefined) clearI(handle);
 		handle = undefined;
 	};
+	/** Start the periodic refresh for all public data files. */
 	const schedule = () => {
 		handle = setI(() => opts.refresh(DATA_FILES), opts.intervalMs);
 	};
+	/** Refresh once on return and avoid background polling while hidden. */
 	const onVisibility = () => {
 		if (document.hidden) pause();
 		else if (handle === undefined) {

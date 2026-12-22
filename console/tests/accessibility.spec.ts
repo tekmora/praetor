@@ -6,6 +6,7 @@ import { TABS, type Tab } from '../src/lib/view/state.svelte.ts';
 import { scan } from './axe';
 import { traverse } from './keyboard';
 
+/** Wait for the requested tab before measuring accessibility or layout. */
 async function ready(page: Page, tab: Tab): Promise<void> {
 	await page.goto(`/?tab=${tab}`);
 	await expect(page.locator(`#tab-${tab}`)).toHaveAttribute('aria-selected', 'true');
