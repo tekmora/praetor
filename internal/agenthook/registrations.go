@@ -38,7 +38,7 @@ func (r Registration) Command() string {
 
 // ServedBy reports whether a hook handler's command line already runs this row's evaluator:
 // the engine call itself under any path to praetorctl or standardsctl, the skew guard this
-// repository's tracked files use (praetor_hook.py <client> <event>), or, for the pre-tool row,
+// repository's tracked files use (praetor_hook.py <client> <event>), or, for shell calls,
 // one of the Python adapters the engine call replaced. Adoption asks it before registering a
 // row, so a repository that already wires the evaluator is not given a second copy that runs
 // the same policy twice on every call.
@@ -56,7 +56,8 @@ func (r Registration) ServedBy(commandLine string) bool {
 func (r Registration) servedFrom(name string, rest []string) bool {
 	switch {
 	case r.Event == EventPreTool && slices.Contains(preToolAdapters, name):
-		return true
+		// A wildcard shell adapter never evaluates structured forge arguments.
+		return !strings.Contains(r.Matcher, ForgeWriteToolPattern)
 	case name == skewGuardScript:
 		return r.invokedBy(rest)
 	case name == util.PraetorCLI || name == util.LegacyCLI:
@@ -130,6 +131,21 @@ func NativeHookFile(client string) (HookFile, bool) {
 // start-up room, so the launcher's stated fallback lands before the client gives up.
 const stopTimeout = 90 * time.Second
 
+// MCP names checked 2026-12-22. Claude Code (2.1.353 docs) and Codex CLI
+// 0.169.1 use mcp__SERVER__TOOL (https://code.claude.com/docs/en/hooks,
+// https://developers.openai.com/de-DE/docs/hooks). Gemini CLI v0.74.0 uses
+// mcp_SERVER_TOOL and splits at the first underscore after mcp_
+// (https://geminicli.com/docs/hooks/reference/ and https://geminicli.com/docs/tools/mcp-server/).
+// Antigravity 1.6.1 matches all tools, including call_mcp_tool and eager
+// mcp_SERVER_TOOL (https://antigravity.google/docs/hooks/). OpenCode V1
+// uses SERVER_TOOL and tool.execute.before (https://opencode.ai/docs/mcp-servers/,
+// https://opencode.ai/docs/build/plugins/migrate-v1/).
+var (
+	doubleForgeMatcher   = forgeWriteMatcher(`^mcp__.+__`, `^mcp__.+__`)
+	geminiForgeMatcher   = forgeWriteMatcher(`^mcp_[^_]+_`, `^mcp_[^_]+_`)
+	openCodeForgeMatcher = forgeWriteMatcher(`^.+_`, `^[^_]+_`)
+)
+
 // registrationTable is the support matrix of the entrypoint. A pair without a row is
 // rejected before any input is read. The checkpoint rows (pre-edit, post-tool, stop) reach
 // the native clients only (H2); Lefthook keeps its H1 rows until its jobs are re-pointed at
@@ -155,6 +171,7 @@ var registrationTable = []Registration{
 	// Codex builds a PreToolUse payload for every function tool, codex-rs/core/src/tools/registry.rs
 	// pre_tool_use_payload, main read 2026-12-07; Gemini CLI's BeforeTool matches every tool name).
 	{Client: "claude", Event: EventPreTool, NativeEvent: "PreToolUse", Matcher: "^AskUserQuestion$", Timeout: 15 * time.Second},
+	{Client: "claude", Event: EventPreTool, NativeEvent: "PreToolUse", Matcher: doubleForgeMatcher, Timeout: 15 * time.Second},
 	{Client: "claude", Event: EventPreEdit, NativeEvent: "PreToolUse", Matcher: "^(Edit|Write)$", Timeout: 15 * time.Second},
 	{Client: "claude", Event: EventPostTool, NativeEvent: "PostToolUse", Timeout: 60 * time.Second},
 	{Client: "claude", Event: EventStop, NativeEvent: "Stop", Timeout: stopTimeout},
@@ -178,6 +195,7 @@ var registrationTable = []Registration{
 	{Client: "codex", Event: EventPrompt, NativeEvent: "UserPromptSubmit", Timeout: 15 * time.Second},
 	{Client: "codex", Event: EventPreTool, NativeEvent: "PreToolUse", Matcher: "^Bash$", Timeout: 15 * time.Second},
 	{Client: "codex", Event: EventPreTool, NativeEvent: "PreToolUse", Matcher: "^request_user_input$", Timeout: 15 * time.Second},
+	{Client: "codex", Event: EventPreTool, NativeEvent: "PreToolUse", Matcher: doubleForgeMatcher, Timeout: 15 * time.Second},
 	{Client: "codex", Event: EventPostTool, NativeEvent: "PostToolUse", Timeout: 60 * time.Second},
 	{Client: "codex", Event: EventStop, NativeEvent: "Stop", Timeout: stopTimeout},
 	{Client: "codex", Event: EventPreDispatch, NativeEvent: "PreToolUse", Matcher: "^spawn_agent$", Timeout: 15 * time.Second},
@@ -185,6 +203,7 @@ var registrationTable = []Registration{
 	{Client: "gemini", Event: EventPrompt, NativeEvent: "BeforeAgent", Timeout: 15 * time.Second},
 	{Client: "gemini", Event: EventPreTool, NativeEvent: "BeforeTool", Matcher: "^run_shell_command$", Timeout: 15 * time.Second},
 	{Client: "gemini", Event: EventPreTool, NativeEvent: "BeforeTool", Matcher: "^ask_user$", Timeout: 15 * time.Second},
+	{Client: "gemini", Event: EventPreTool, NativeEvent: "BeforeTool", Matcher: geminiForgeMatcher, Timeout: 15 * time.Second},
 	{Client: "gemini", Event: EventPreEdit, NativeEvent: "BeforeTool", Matcher: "^(replace|write_file)$", Timeout: 15 * time.Second},
 	{Client: "gemini", Event: EventPostTool, NativeEvent: "AfterTool", Timeout: 60 * time.Second},
 	{Client: "gemini", Event: EventStop, NativeEvent: "AfterAgent", Timeout: stopTimeout},
@@ -207,6 +226,7 @@ var registrationTable = []Registration{
 	// the current message list. The plugin routes the newest message's role to prompt or
 	// post-tool, preserving the same clock builder as command-hook clients.
 	{Client: "opencode", Event: EventPrompt, NativeEvent: "messages.transform"},
+	{Client: "opencode", Event: EventPreTool, NativeEvent: "tool.execute.before", Matcher: openCodeForgeMatcher, Timeout: 15 * time.Second},
 	{Client: "opencode", Event: EventPostTool, NativeEvent: "messages.transform"},
 }
 

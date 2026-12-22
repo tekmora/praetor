@@ -3,9 +3,11 @@ package adopt
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/cordanaLLM/praetor/internal/agenthook"
 	"github.com/cordanaLLM/praetor/internal/classify"
 	"github.com/cordanaLLM/praetor/internal/testsupport"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 const claudeHookFile = ".claude/settings.json"
@@ -190,9 +193,9 @@ func TestReconcileAgentHooks_Positive_JoinsExactMatcherGroup(t *testing.T) {
 func TestReconcileAgentHooks_LiteralMatcherPerClient(t *testing.T) {
 	adapter := `{"type": "command", "command": "python3", "args": [".config/agent/hooks/block_evasion.py"]}`
 	s := hookSession(t, false)
-	served := `{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [` + adapter + `]}, ` + questionGroups[claudeHookFile] + `]}}`
+	served := `{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [` + adapter + `]}, ` + nonCommandGroups[claudeHookFile] + `]}}`
 	joined := `{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "lint.sh"}]}]}}`
-	gemini := `{"hooks": {"BeforeTool": [{"matcher": "^run_shell_command$", "hooks": [` + adapter + `]}, ` + questionGroups[".gemini/settings.json"] + `]}}`
+	gemini := `{"hooks": {"BeforeTool": [{"matcher": "^run_shell_command$", "hooks": [` + adapter + `]}, ` + nonCommandGroups[".gemini/settings.json"] + `]}}`
 	mustWrite(t, hookPath(s, claudeHookFile), served)
 	mustWrite(t, hookPath(s, ".codex/hooks.json"), joined)
 	mustWrite(t, hookPath(s, ".gemini/settings.json"), gemini)
@@ -217,12 +220,22 @@ func TestReconcileAgentHooks_LiteralMatcherPerClient(t *testing.T) {
 	}
 }
 
-// questionGroups are, per native client, the group registering the engine's pre-tool call for
-// the client's structured question tool, the second pre-tool row (agenthook registrations).
-var questionGroups = map[string]string{
-	claudeHookFile:          `{"matcher": "^AskUserQuestion$", "hooks": [{"type": "command", "command": "praetorctl hook claude pre-tool", "timeout": 15}]}`,
-	".codex/hooks.json":     `{"matcher": "^request_user_input$", "hooks": [{"type": "command", "command": "praetorctl hook codex pre-tool", "timeout": 15}]}`,
-	".gemini/settings.json": `{"matcher": "^ask_user$", "hooks": [{"type": "command", "command": "praetorctl hook gemini pre-tool", "timeout": 15000}]}`,
+// nonCommandGroups completes hand-written command fixtures with question and forge groups.
+var nonCommandGroups = map[string]string{
+	claudeHookFile:          `{"matcher": "^AskUserQuestion$", "hooks": [{"type": "command", "command": "praetorctl hook claude pre-tool", "timeout": 15}]}` + ", " + forgeGroup(claudeHookFile),
+	".codex/hooks.json":     `{"matcher": "^request_user_input$", "hooks": [{"type": "command", "command": "praetorctl hook codex pre-tool", "timeout": 15}]}` + ", " + forgeGroup(".codex/hooks.json"),
+	".gemini/settings.json": `{"matcher": "^ask_user$", "hooks": [{"type": "command", "command": "praetorctl hook gemini pre-tool", "timeout": 15000}]}` + ", " + forgeGroup(".gemini/settings.json"),
+}
+
+// forgeGroup uses the registered expression so fixtures never carry a second tool grammar.
+func forgeGroup(rel string) string {
+	file, _ := agenthook.NativeHookFile(agentClientOf(rel))
+	for _, row := range preToolHooks(agentClientOf(rel), file) {
+		if strings.Contains(row.Matcher, agenthook.ForgeWriteToolPattern) {
+			return fmt.Sprintf(`{"matcher":%q,"hooks":[{"type":"command","command":%q,"timeout":%d}]}`, row.Matcher, row.Command, row.Timeout)
+		}
+	}
+	return "{}"
 }
 
 // commandOnlyEngineFiles are, per native client, a hook file registering the engine's pre-tool
@@ -234,12 +247,12 @@ var commandOnlyEngineFiles = map[string]string{
 }
 
 // anchoredEngineFiles are, per native client, a hook file registering the engine's pre-tool
-// call for both pre-tool rows under the anchored form of each row's matcher, the shape an
+// call for all pre-tool rows under the anchored form of each row's matcher, the shape an
 // adopter writes by hand.
 var anchoredEngineFiles = map[string]string{
-	claudeHookFile:          `{"hooks": {"PreToolUse": [{"matcher": "^Bash$", "hooks": [{"type": "command", "command": "praetorctl hook claude pre-tool", "timeout": 15}]}, ` + questionGroups[claudeHookFile] + `]}}`,
-	".codex/hooks.json":     `{"hooks": {"PreToolUse": [{"matcher": "^Bash$", "hooks": [{"type": "command", "command": "praetorctl hook codex pre-tool", "timeout": 15}]}, ` + questionGroups[".codex/hooks.json"] + `]}}`,
-	".gemini/settings.json": `{"hooks": {"BeforeTool": [{"matcher": "^run_shell_command$", "hooks": [{"type": "command", "command": "praetorctl hook gemini pre-tool", "timeout": 15000}]}, ` + questionGroups[".gemini/settings.json"] + `]}}`,
+	claudeHookFile:          `{"hooks": {"PreToolUse": [{"matcher": "^Bash$", "hooks": [{"type": "command", "command": "praetorctl hook claude pre-tool", "timeout": 15}]}, ` + nonCommandGroups[claudeHookFile] + `]}}`,
+	".codex/hooks.json":     `{"hooks": {"PreToolUse": [{"matcher": "^Bash$", "hooks": [{"type": "command", "command": "praetorctl hook codex pre-tool", "timeout": 15}]}, ` + nonCommandGroups[".codex/hooks.json"] + `]}}`,
+	".gemini/settings.json": `{"hooks": {"BeforeTool": [{"matcher": "^run_shell_command$", "hooks": [{"type": "command", "command": "praetorctl hook gemini pre-tool", "timeout": 15000}]}, ` + nonCommandGroups[".gemini/settings.json"] + `]}}`,
 }
 
 // agentClientOf names the client whose hook file rel is.
@@ -335,7 +348,7 @@ func TestReconcileAgentHooks_Negative_ForeignGeminiEntriesKept(t *testing.T) {
 	lint := `{"type": "command", "command": "lint.sh", "timeout": 5000}`
 	engine := `{"type": "command", "command": "praetorctl hook gemini pre-tool", "timeout": 15000}`
 	foreignGroup := `{"matcher": "^read_file$", "hooks": [{"type": "command", "command": "audit.sh"}]}`
-	served := map[string]string{rel: `{"hooks": {"BeforeTool": [` + foreignGroup + `, {"matcher": "^run_shell_command$", "hooks": [` + lint + `, ` + engine + `]}, ` + questionGroups[rel] + `]}}`}
+	served := map[string]string{rel: `{"hooks": {"BeforeTool": [` + foreignGroup + `, {"matcher": "^run_shell_command$", "hooks": [` + lint + `, ` + engine + `]}, ` + nonCommandGroups[rel] + `]}}`}
 	s := hookSession(t, false)
 	mustWrite(t, hookPath(s, rel), served[rel])
 	if err := reconcileAgentHooks(context.Background(), s); err != nil {
@@ -377,7 +390,7 @@ func TestReconcileAgentHooks_Boundary_BareAndAnchoredGeminiEntries(t *testing.T)
 		"both":                   {engine + ", " + guard, prefix + copyNote + againNote + "; adoption leaves"},
 	} {
 		both := map[string]string{rel: `{"hooks": {"BeforeTool": [{"matcher": "^run_shell_command$", "hooks": [` + engine + `]},` +
-			` {"matcher": "run_shell_command", "hooks": [` + tc.bare + `]}, ` + questionGroups[rel] + `]}}`}
+			` {"matcher": "run_shell_command", "hooks": [` + tc.bare + `]}, ` + nonCommandGroups[rel] + `]}}`}
 		for _, dryRun := range []bool{false, true} {
 			s := hookSession(t, dryRun)
 			mustWrite(t, hookPath(s, rel), both[rel])
@@ -402,7 +415,7 @@ func TestReconcileAgentHooks_Positive_ExistingEvaluatorIsNotDuplicated(t *testin
 	existing := `{"hooks": {"PreToolUse": [{"matcher": "^Bash$", "hooks": [{"type": "command", "command": "python3",` +
 		` "args": ["-B", "${CLAUDE_PROJECT_DIR}/.config/agent/hooks/command_guard.py"], "timeout": 15}]},` +
 		` {"matcher": "^AskUserQuestion$", "hooks": [{"type": "command", "command": ` +
-		`"python3 -B \"${CLAUDE_PROJECT_DIR}/.config/agent/hooks/praetor_hook.py\" claude pre-tool", "timeout": 15}]}]}}`
+		`"python3 -B \"${CLAUDE_PROJECT_DIR}/.config/agent/hooks/praetor_hook.py\" claude pre-tool", "timeout": 15}]},` + forgeGroup(claudeHookFile) + `]}}`
 	mustWrite(t, hookPath(s, claudeHookFile), existing)
 	if err := reconcileAgentHooks(context.Background(), s); err != nil {
 		t.Fatal(err)
@@ -508,7 +521,7 @@ func TestReconcileAgentHooks_Negative_FormerBackupPathNotWrittenThrough(t *testi
 // adoption in open(2) (BUG-822): the confined read checks the file type before it opens it.
 func TestReconcileAgentHooks_Negative_FIFORefused(t *testing.T) {
 	s := hookSession(t, true)
-	if err := os.MkdirAll(filepath.Dir(hookPath(s, claudeHookFile)), 0o755); err != nil {
+	if err := util.MkdirSecure(filepath.Dir(hookPath(s, claudeHookFile)), util.SecureDirPerm); err != nil {
 		t.Fatal(err)
 	}
 	testsupport.MakeFIFO(t, hookPath(s, claudeHookFile))
@@ -591,4 +604,58 @@ func TestReconcileAgentHooks_Boundary_EmptySelectionAndEmptyFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireHandler(t, []byte(mustRead(t, hookPath(empty, claudeHookFile))), "PreToolUse", "^Bash$", "praetorctl hook claude pre-tool", 15)
+}
+
+// TestForgeHookAdoption covers a new file, a foreign group and a byte-stable second adoption.
+func TestForgeHookAdoption(t *testing.T) {
+	for _, tc := range [...]struct{ client, event, tool string }{
+		{"claude", "PreToolUse", "mcp__github__issue_write"},
+		{"codex", "PreToolUse", "mcp__gitea__add_labels_to_issue"},
+		{"gemini", "BeforeTool", "mcp_gitlab_create_label"},
+	} {
+		for _, existing := range [...]bool{false, true} {
+			checkForgeAdoption(t, tc.client, tc.event, tc.tool, existing)
+		}
+	}
+}
+
+// checkForgeAdoption exercises the same merge twice against one native hook document.
+func checkForgeAdoption(t *testing.T, client, event, tool string, existing bool) {
+	t.Helper()
+	s := hookSession(t, false)
+	file, _ := agenthook.NativeHookFile(client)
+	path := hookPath(s, file.Path)
+	if existing {
+		mustWrite(t, path, `{"hooks":{"`+event+`":[{"matcher":"^Other$","hooks":[{"type":"command","command":"audit.sh","timeout":8}]}]}}`)
+	}
+	if err := reconcileAgentHooks(t.Context(), s); err != nil {
+		t.Fatal(err)
+	}
+	first := mustRead(t, path)
+	if existing {
+		requireHandler(t, []byte(first), event, "^Other$", "audit.sh", 8)
+	}
+	requireForgeHandler(t, client, event, tool, []byte(first))
+	if err := reconcileAgentHooks(t.Context(), s); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustRead(t, path); got != first {
+		t.Errorf("%s changed on second adoption", file.Path)
+	}
+}
+
+// requireForgeHandler checks both registration cardinality and the emitted timeout unit.
+func requireForgeHandler(t *testing.T, client, event, tool string, raw []byte) {
+	t.Helper()
+	file, _ := agenthook.NativeHookFile(client)
+	count := 0
+	for _, row := range preToolHooks(client, file) {
+		if regexp.MustCompile(row.Matcher).MatchString(tool) {
+			requireHandler(t, raw, event, row.Matcher, row.Command, float64(row.Timeout))
+			count += len(registeredHandlers(t, raw, event, row.Matcher))
+		}
+	}
+	if count != 1 {
+		t.Errorf("%s has %d handlers for %s", client, count, tool)
+	}
 }

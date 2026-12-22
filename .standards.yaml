@@ -1473,6 +1473,11 @@ needs:
     - "ast.analyzer"
     - "telemetry.logging"
 
+hooks:
+  refused_labels:
+    - name: hold
+      reason: "Solo development requires no sign-off holds. Record landing freezes on the ledger freeze line."
+
 # Forge organisations whose issues and pull requests may be referenced in link form; a reference
 # to any other owner is refused in pull request bodies and commit messages, because the forge
 # posts a back-reference into that thread (order engine-fr-rule-checks-20261027).

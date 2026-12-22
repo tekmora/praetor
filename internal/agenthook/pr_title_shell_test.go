@@ -78,7 +78,7 @@ func TestPRTitleLimitsLaunchers(t *testing.T) {
 		"parallel '" + call + "' ::: 1", "docker run image " + call,
 		"alias publish='" + call + "'; publish", "gh alias set publish 'pr create -t ok'",
 		"alias g=gh; g pr new -t ok", "cmd=gh; \"$cmd\" pr edit 1 -t ok",
-		"\"$cmd\" pr create -t ok", "gh api repos/example/wide/pulls -f title=ok",
+		"\"$cmd\" pr create -t ok",
 		"gh api -X PATCH /repos/example/wide/pulls/42 --input -",
 		"(cd x && " + call + ")", "echo $(" + call + ")", "/usr/bin/" + call,
 		"gh pr edit 2 -t ok; echo complete", "gh pr new -t ok | cat",

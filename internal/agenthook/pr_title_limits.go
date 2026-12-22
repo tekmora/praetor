@@ -18,45 +18,50 @@ import (
 
 // ghPRTitleCall retains the title and repository inputs of one literal command.
 type ghPRTitleCall struct {
-	dir           string
-	repoEnv       *string
-	prefixUnknown bool
-	title         string
-	repo          string
-	repoRaw       string
-	explicit      bool
-	unknown       string
-	nodeTarget    bool
-}
-
-// evaluatePRTitleLimits checks explicit titles before checkout governance can skip a command.
-func evaluatePRTitleLimits(ctx context.Context, canonical Canonical, in Invocation) Verdict {
-	return evaluatePRTitleLimitsWith(ctx, canonical, in, util.RunGit)
+	dir            string
+	repoEnv        *string
+	prefixUnknown  bool
+	title          string
+	repo           string
+	repoRaw        string
+	explicit       bool
+	unknown        string
+	nodeTarget     bool
+	indirectTarget bool
+	titleOpaque    string
 }
 
 // prTitleGitReader shares the bounded git runner and permits deterministic failure fixtures.
 type prTitleGitReader func(context.Context, string, ...string) (string, error)
 
-// evaluatePRTitleLimitsWith selects writes before settings I/O and checks policy before Git.
-func evaluatePRTitleLimitsWith(ctx context.Context, canonical Canonical, in Invocation, runGit prTitleGitReader) Verdict {
-	candidate, err := plainPRTitleCall(canonical.Command, commandBase(canonical, in.WorkDir))
-	if err == nil && !candidate.explicit && candidate.unknown == "" {
-		return Verdict{Outcome: Allow}
-	}
+// judgeForgeTitles skips policy I/O for reads and inspects every title in a batch.
+func judgeForgeTitles(ctx context.Context, writes []forgeWrite, in Invocation, runGit prTitleGitReader) Verdict {
 	ctx, cancel := context.WithTimeout(ctx, forgeTextReadTimeout)
 	defer cancel()
-	settings, settingsErr := loadOperatorForgeSettings(ctx, in)
-	if settingsErr == nil && len(settings.PRTitleLimits) == 0 {
-		return Verdict{Outcome: Allow}
+	result := Verdict{Outcome: Allow}
+	for i := 0; i < len(writes) && i < maxForgeTextSegments; i++ {
+		candidate := writes[i].target
+		if !candidate.hasTitle() {
+			continue
+		}
+		settings, err := loadOperatorForgeSettings(ctx, in)
+		if err != nil {
+			return prTitleLimitDeny("operator forge settings unavailable: " + err.Error())
+		}
+		in.Forge = &settings
+		verdict := judgePRTitle(ctx, candidate, settings.PRTitleLimits, in.Getenv, runGit)
+		if verdict.Outcome == Deny {
+			return verdict
+		}
+		if verdict.Notice != "" {
+			result = verdict
+		}
 	}
-	if err != nil {
-		return prTitleLimitDeny("shell reader: " + err.Error() + ". Run the title change separately as a plain command such as gh pr create --repo OWNER/REPO --title 'Title' (or gh pr new / gh pr edit).")
-	}
-	if settingsErr != nil {
-		return prTitleLimitDeny("operator forge settings unavailable: " + settingsErr.Error())
-	}
-	return judgePRTitle(ctx, candidate, settings.PRTitleLimits, in.Getenv, runGit)
+	return result
 }
+
+// hasTitle includes unresolved title operands.
+func (c ghPRTitleCall) hasTitle() bool { return c.explicit || c.unknown != "" || c.titleOpaque != "" }
 
 // ghPRTitleOptions reads title and repository flags through the shared gh flag reader.
 func ghPRTitleOptions(candidate ghPRTitleCall, args []string) ghPRTitleCall {
@@ -86,9 +91,6 @@ func ghPRTitleOptions(candidate ghPRTitleCall, args []string) ghPRTitleCall {
 // ghDecodedFlag decodes the whole shell argument once and preserves its raw spelling.
 func ghDecodedFlag(args []string, i int, short, long string) (string, string, int, bool) {
 	value, next, matched, _ := flagValue(args, i, short, short, long)
-	if next != i {
-		value = unquoteShellWord(value)
-	}
 	return value, args[next], next, matched
 }
 
@@ -101,9 +103,10 @@ func ghPRValueFlag(word string) bool {
 		word = option
 	}
 	switch word {
-	case "-a", "--assignee", "--attach", "-B", "--base", "-b", "--body", "-F", "--body-file",
+	case "-t", "--title", "-R", "--repo", "-a", "--assignee", "--attach", "-B", "--base", "-b", "--body", "-F", "--body-file",
 		"-H", "--head", "-l", "--label", "-m", "--milestone", "-p", "--project",
 		"--recover", "-r", "--reviewer", "-T", "--template", "--hostname",
+		"--parent", "--add-sub-issue", "--remove-sub-issue", "--add-blocked-by", "--remove-blocked-by", "--add-blocking", "--remove-blocking",
 		"--add-assignee", "--add-label", "--add-project", "--add-reviewer",
 		"--remove-assignee", "--remove-label", "--remove-project", "--remove-reviewer":
 		return true
@@ -152,6 +155,9 @@ func prTitleRepositoryLimit(target string, limits []config.PRTitleLimit, uncerta
 
 // judgePRTitleMaximum counts code points in the decoded literal title.
 func judgePRTitleMaximum(candidate ghPRTitleCall, label string, maximum int) Verdict {
+	if candidate.titleOpaque != "" {
+		return prTitleLimitDeny("shell reader: " + candidate.titleOpaque + ". Run the title change separately as a plain command such as gh pr create --repo OWNER/REPO --title 'Title' (or gh pr new / gh pr edit).")
+	}
 	if candidate.unknown != "" {
 		return prTitleLimitDeny(fmt.Sprintf("%s: unknown shorthand %q in gh pr option cluster", label, candidate.unknown))
 	}
@@ -164,6 +170,9 @@ func judgePRTitleMaximum(candidate ghPRTitleCall, label string, maximum int) Ver
 
 // resolvePRTitleRepository accepts only literal direct targets or a single unchanged remote.
 func resolvePRTitleRepository(ctx context.Context, call ghPRTitleCall, getenv func(string) string, runGit prTitleGitReader) (string, error) {
+	if call.indirectTarget {
+		return "", fmt.Errorf("indirect shell target cannot be established")
+	}
 	if call.nodeTarget {
 		return "", fmt.Errorf("GraphQL node ID does not select a known repository")
 	}

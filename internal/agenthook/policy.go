@@ -431,6 +431,11 @@ func scanCommandSpans(command string) ([]shellSpan, []shellInput, error) {
 	if !shellCommitPattern.MatchString(joinLineContinuations(command)) {
 		return []shellSpan{{command, readOnlyVetoPattern.MatchString(command)}}, nil, nil
 	}
+	return readCommandSpans(command)
+}
+
+// readCommandSpans also exposes executable here-document inputs to the forge decoder.
+func readCommandSpans(command string) ([]shellSpan, []shellInput, error) {
 	s := shellSpans{command: command, judged: []byte(command), wordStart: -1, executionStart: -1,
 		whole: shellStatePattern.MatchString(command) || shellBoundaryVetoPattern.MatchString(command)}
 	for s.position < len(command) {

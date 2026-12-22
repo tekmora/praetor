@@ -6,7 +6,6 @@ package config
 
 import (
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -21,22 +20,6 @@ const MaxPRTitleLimits = 64
 type PRTitleLimit struct {
 	Repo string `json:"repo"`
 	Max  int    `json:"max"`
-}
-
-// decodePRTitleLimits decodes a bounded sequence of strict repo/max mappings.
-func decodePRTitleLimits(node *yaml.Node, path string) ([]PRTitleLimit, error) {
-	if node.Kind != yaml.SequenceNode || len(node.Content) > MaxPRTitleLimits {
-		return nil, fmt.Errorf("%s must be a list of at most %d records", path, MaxPRTitleLimits)
-	}
-	limits := make([]PRTitleLimit, 0, len(node.Content))
-	for i := 0; i < len(node.Content) && i < MaxPRTitleLimits; i++ {
-		limit, err := decodePRTitleLimit(node.Content[i], path)
-		if err != nil {
-			return nil, err
-		}
-		limits = append(limits, limit)
-	}
-	return limits, nil
 }
 
 // decodePRTitleLimit requires a repository string and integer max, refusing unknown keys.
@@ -91,31 +74,5 @@ func ValidatePRTitleLimits(limits []PRTitleLimit) error {
 		}
 		seen[key] = true
 	}
-	return nil
-}
-
-// mergePRTitleLimits merges by case-insensitive repository key, with later layers winning.
-func (m *operatorMerge) mergePRTitleLimits(layer string, setting OperatorSetting) error {
-	merged := slices.Clone(m.values[setting.Path].PRTitleLimits)
-	indices := make(map[string]int, len(merged))
-	for i := 0; i < len(merged) && i < MaxPRTitleLimits; i++ {
-		indices[strings.ToLower(merged[i].Repo)] = i
-	}
-	for i := 0; i < len(setting.PRTitleLimits) && i < MaxPRTitleLimits; i++ {
-		limit := setting.PRTitleLimits[i]
-		key := strings.ToLower(limit.Repo)
-		if index, ok := indices[key]; ok {
-			merged[index] = limit
-		} else {
-			indices[key] = len(merged)
-			merged = append(merged, limit)
-		}
-	}
-	if err := ValidatePRTitleLimits(merged); err != nil {
-		return fmt.Errorf("merged %s: %w", setting.Path, err)
-	}
-	setting.PRTitleLimits = merged
-	m.values[setting.Path] = cloneSetting(setting)
-	m.contribute(setting.Path, layer)
 	return nil
 }

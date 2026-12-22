@@ -14,13 +14,14 @@ import (
 // OperatorSetting is one decoded key of an operator section (operatorSectionNames). Path is
 // the dotted key, for example clients.selected.agy.required. A scalar carries its canonical
 // text in Value, a sequence of strings carries List, hooks.python carries Argv, and
-// forge.pr_title_limits carries typed repository records.
+// forge.pr_title_limits and hooks.refused_labels carry typed records.
 type OperatorSetting struct {
 	Path          string
 	Value         string
 	List          []string
 	Argv          [][]string
 	PRTitleLimits []PRTitleLimit
+	RefusedLabels []RefusedLabel
 	Line          int
 }
 
@@ -107,7 +108,9 @@ func decodeSettingValue(node *yaml.Node, path string, spec settingSpec) (Operato
 	case kindArgv:
 		setting.Argv, err = argvSequence(node, path)
 	case kindPRTitleLimits:
-		setting.PRTitleLimits, err = decodePRTitleLimits(node, path)
+		setting.PRTitleLimits, err = decodeRecords(node, path, spec.maxItems, decodePRTitleLimit)
+	case kindRefusedLabels:
+		setting.RefusedLabels, err = decodeRecords(node, path, spec.maxItems, decodeRefusedLabel)
 	default:
 		setting.Value, err = stringScalar(node, path)
 	}

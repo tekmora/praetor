@@ -131,6 +131,12 @@ func (d Dialect) decodeNativeTool(event Event, object map[string]json.RawMessage
 		canonical.Command, err = commandOf(object)
 	} else if slices.Contains(d.optionalCommandTools, canonical.Tool) {
 		canonical.Command, err = optionalCommandOf(object)
+	} else {
+		canonical.ToolInput = object["tool_input"]
+		if d.Client == "opencode" {
+			// Give SERVER_TOOL the same namespace boundary as eager MCP names.
+			canonical.Tool = "mcp_" + canonical.Tool
+		}
 	}
 	if err != nil {
 		return Canonical{}, err
@@ -243,7 +249,11 @@ func (d Dialect) encodeDelivery(canonical Canonical, verdict Verdict) Response {
 	return Response{Stdout: append(data, '\n')}
 }
 
-func openCodeEncode(_ Dialect, canonical Canonical, verdict Verdict) Response {
+// openCodeEncode returns the clock context or the exit status consumed by the forge plugin.
+func openCodeEncode(d Dialect, canonical Canonical, verdict Verdict) Response {
+	if canonical.Event == EventPreTool && verdict.Outcome == Allow {
+		return d.encodeAllow(canonical, verdict)
+	}
 	if verdict.AddedContext != "" {
 		data, err := json.Marshal(map[string]string{"additionalContext": verdict.AddedContext})
 		if err != nil {

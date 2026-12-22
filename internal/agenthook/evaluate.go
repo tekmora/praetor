@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/state"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // Evaluation budgets (3.3 of the rollout spec), each inside its registration's own timeout
@@ -94,13 +95,14 @@ func judge(ctx context.Context, row Registration, canonical Canonical, in Invoca
 		return evaluateWorkerQuestion(row, canonical, readSessionRole(in.Getenv))
 	}
 	if row.Event != EventPreTool {
-		return judgeWorkspace(ctx, row, canonical, in)
+		return judgeWorkspace(ctx, row, canonical, in, nil)
 	}
-	title := evaluatePRTitleLimits(ctx, canonical, in)
+	writes := decodeForgeWrites(ctx, canonical, in.WorkDir)
+	title := judgeForgeTitles(ctx, writes, in, util.RunGit)
 	if title.Outcome != Allow {
 		return title
 	}
-	verdict := judgeWorkspace(ctx, row, canonical, in)
+	verdict := judgeWorkspace(ctx, row, canonical, in, writes)
 	switch verdict.Outcome {
 	case Skip:
 		verdict.Reason = appendLaneNotice(title.Notice, verdict.Reason)
@@ -111,8 +113,13 @@ func judge(ctx context.Context, row Registration, canonical Canonical, in Invoca
 }
 
 // judgeWorkspace applies checkout governance, environment checks and event policy.
-func judgeWorkspace(ctx context.Context, row Registration, canonical Canonical, in Invocation) Verdict {
+func judgeWorkspace(ctx context.Context, row Registration, canonical Canonical, in Invocation, writes []forgeWrite) Verdict {
 	root, verdict, ok := resolveGovernedRoot(ctx, row, canonical, in)
+	if row.Event == EventPreTool && verdict.Outcome != Deny {
+		if labels := evaluateRefusedLabels(ctx, writes, root, in); labels.Outcome != Allow {
+			return labels
+		}
+	}
 	if !ok {
 		if verdict.Outcome == Deny {
 			return verdict

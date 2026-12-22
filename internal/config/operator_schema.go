@@ -56,6 +56,7 @@ const (
 	kindList                             // sequence of strings
 	kindArgv                             // sequence of candidates: a string or a sequence of strings
 	kindPRTitleLimits                    // sequence of repository title-limit records
+	kindRefusedLabels                    // sequence of label refusals
 	kindEntry                            // clients.selected.<id>, framework.targets.<language>: lists the entry, holds its keys
 	kindMapping                          // a nested mapping with keys of its own
 )
@@ -63,11 +64,11 @@ const (
 type mergeRule uint8
 
 const (
-	ruleReplace       mergeRule = iota // a later layer replaces the value
-	ruleTighten                        // once a layer sets strict, a later layer cannot move away
-	ruleAppend                         // lists append, de-duplicated, bound applied to the result
-	rulePRTitleLimits                  // repository-keyed records, later layer wins
-	ruleConflict                       // two different non-empty values are an error
+	ruleReplace  mergeRule = iota // a later layer replaces the value
+	ruleTighten                   // once a layer sets strict, a later layer cannot move away
+	ruleAppend                    // lists append, de-duplicated, bound applied to the result
+	ruleRecords                   // records merged by case-insensitive key
+	ruleConflict                  // two different non-empty values are an error
 )
 
 type settingCheck func(layer string, setting OperatorSetting) error
@@ -102,6 +103,7 @@ var operatorSpecs = map[string]settingSpec{
 	"clients.selected.*.permissions.manage": {kind: kindBool},
 	"clients.selected.*.permissions.allow":  {kind: kindList, rule: ruleAppend, maxItems: MaxPermissionGrants, check: grantList},
 	"hooks":                                 {kind: kindMapping},
+	"hooks.refused_labels":                  {kind: kindRefusedLabels, rule: ruleRecords, maxItems: MaxRefusedLabels, check: refusedLabelsSetting},
 	"hooks.scope":                           {rule: ruleTighten, strict: HookScopeAll, check: oneOf(HookScopeGoverned, HookScopeAll)},
 	"hooks.command_policy":                  {kind: kindMapping},
 	"hooks.command_policy.deny":             {kind: kindList, rule: ruleAppend, maxItems: MaxCommandPolicyDenyPatterns, check: denyList},
@@ -136,7 +138,7 @@ var operatorSpecs = map[string]settingSpec{
 	"framework.targets.*.checkout":          {host: true, check: frameworkCheckout},
 	"framework.migration_branch":            {check: optional(branchName)},
 	"forge":                                 {kind: kindMapping},
-	"forge.pr_title_limits":                 {kind: kindPRTitleLimits, rule: rulePRTitleLimits, maxItems: MaxPRTitleLimits, check: prTitleLimitsSetting},
+	"forge.pr_title_limits":                 {kind: kindPRTitleLimits, rule: ruleRecords, maxItems: MaxPRTitleLimits, check: prTitleLimitsSetting},
 	"forge.own_organizations":               {kind: kindList, maxItems: MaxOwnOrganizations, check: ownOrganizationList},
 	"forge.default_owner":                   {check: optional(githubOwner)},
 	"forge.reconcile_repos":                 {kind: kindList, maxItems: MaxReconcileRepos, check: repositoryList},

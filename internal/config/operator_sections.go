@@ -184,6 +184,8 @@ type ForgeSettings struct {
 	OwnOrganizations []string `json:"own_organizations,omitzero"`
 	// PRTitleLimits bounds explicit pull request titles for configured repositories.
 	PRTitleLimits []PRTitleLimit `json:"pr_title_limits,omitzero"`
+	// RefusedLabels carries hooks.refused_labels alongside the other pre-tool forge rules.
+	RefusedLabels []RefusedLabel `json:"refused_labels,omitzero"`
 }
 
 // DefaultClaimStale is the built-in stale window of an issue claim.

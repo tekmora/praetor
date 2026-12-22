@@ -337,6 +337,7 @@ Every string passes the literal rule shared with the MCP registry
 | `clients.selected.<id>.permissions.manage` | `false` | boolean; `true` appends the listed grants to the client's own list and never removes or widens one |
 | `clients.selected.<id>.permissions.allow` | `[]` | at most 32 literals of up to 512 bytes, merged across layers |
 | `hooks.scope` | `governed` | `governed` guards repositories that carry `.standards.yaml`; `all` guards every workspace |
+| `hooks.refused_labels` | `[]` | up to 64 records with `name`, `reason` and optional `repo` in owner/name form. Layers merge by repository and whole label using Unicode simple folding. [Pre-tool label refusals](agent-hooks.md#refused-labels) apply even outside governed checkouts |
 | `hooks.command_policy.deny` | `[]` | at most 64 RE2 patterns of up to 512 bytes, compiled at load |
 | `hooks.merge.helper` | empty (off) | a command name or path consisting of one unquoted shell word without spaces; later layers replace it, including with empty to disable; refuses direct `gh pr merge` and names the helper |
 | `hooks.admission.enforce` | `false` | boolean; `true` refuses heavy commands outside `praetorctl admit` ([heavy-step admission](agent-hooks.md#heavy-step-admission)) |
@@ -420,7 +421,7 @@ without these sections keeps the digest it had before they existed
 | `forge.default_owner` | empty | a GitHub owner: 1 to 39 letters, digits and single hyphens | the last owner step of `config.ResolveRepositoryIdentity`, used by `needs epic --publish`, `issue`, `milestone`, `project`, `init` and `forge sync-wiki` |
 | `forge.reconcile_repos` | `[]` | at most 256 `<owner>/<name>` coordinates | the `issue reconcile` scope when `--repos` is not given; without either, the current repository |
 | `forge.review_bot` | empty | a GitHub owner, optionally followed by `[bot]` | validated and sealed; `forge.AssignReviewers` takes the bot list from its caller, and no command passes this key yet |
-| `forge.pr_title_limits` | `[]` | at most 64 `{repo: owner/name, max: integer}` records; `max` from 20 to 256; no default-limit field | the pre-tool hook counts explicit `gh pr create` titles in Unicode code points; certain targets use their own case-insensitive repository limit, uncertain targets use the smallest configured maximum ([target shapes](agent-hooks.md#pull-request-title-limits)) |
+| `forge.pr_title_limits` | `[]` | at most 64 `{repo: owner/name, max: integer}` records; `max` from 20 to 256; no default-limit field | the pre-tool hook counts explicit CLI, REST, GraphQL and MCP pull request titles in Unicode code points; edit URLs take precedence over `-R`, known targets use their own case-insensitive repository limit, uncertain targets use the smallest configured maximum ([target shapes](agent-hooks.md#pull-request-title-limits)) |
 | `forge.claim_stale` | empty, meaning 6 hours | a duration from `10m` to `720h` | the window after which an issue claim without an update may be taken over (`praetorctl issue claim`, [issue claims](issue-claims.md)) |
 | `topology.org_containers` | `[]` | at most 64 names of lowercase letters, digits, `.`, `_` and `-`, merged across layers | `praetorctl topology audit` and `topology clean`, which add the names to the built-in containers (`topology.OrgContainers`) |
 
