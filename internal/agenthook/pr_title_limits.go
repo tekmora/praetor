@@ -6,6 +6,7 @@ package agenthook
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"unicode/utf8"
@@ -39,7 +40,7 @@ type prTitleGitReader func(context.Context, string, ...string) (string, error)
 
 // evaluatePRTitleLimitsWith selects writes before settings I/O and checks policy before Git.
 func evaluatePRTitleLimitsWith(ctx context.Context, canonical Canonical, in Invocation, runGit prTitleGitReader) Verdict {
-	candidate, err := plainPRTitleCall(canonical.Command, commandBase(canonical, in.WorkDir))
+	candidate, err := preToolTitleCall(canonical, in.WorkDir)
 	if err == nil && !candidate.explicit && candidate.unknown == "" {
 		return Verdict{Outcome: Allow}
 	}
@@ -49,6 +50,9 @@ func evaluatePRTitleLimitsWith(ctx context.Context, canonical Canonical, in Invo
 	if settingsErr == nil && len(settings.PRTitleLimits) == 0 {
 		return Verdict{Outcome: Allow}
 	}
+	if err != nil && len(canonical.ToolInput) != 0 {
+		return prTitleLimitDeny("tool title must be a literal string")
+	}
 	if err != nil {
 		return prTitleLimitDeny("shell reader: " + err.Error() + ". Run the title change separately as a plain command such as gh pr create --repo OWNER/REPO --title 'Title' (or gh pr new / gh pr edit).")
 	}
@@ -56,6 +60,23 @@ func evaluatePRTitleLimitsWith(ctx context.Context, canonical Canonical, in Invo
 		return prTitleLimitDeny("operator forge settings unavailable: " + settingsErr.Error())
 	}
 	return judgePRTitle(ctx, candidate, settings.PRTitleLimits, in.Getenv, runGit)
+}
+
+// preToolTitleCall keeps structured titles literal and uses only the tool's target.
+func preToolTitleCall(c Canonical, workDir string) (ghPRTitleCall, error) {
+	if len(c.ToolInput) == 0 {
+		return plainPRTitleCall(c.Command, commandBase(c, workDir))
+	}
+	input, issue, ok := forgeWriteInput(c)
+	if !ok || !strings.Contains(issue, "pull_request") || len(input.Title) == 0 {
+		return ghPRTitleCall{}, nil
+	}
+	call := input.target()
+	call.explicit = true
+	if err := json.Unmarshal(input.Title, &call.title); err != nil {
+		return ghPRTitleCall{}, fmt.Errorf("decode tool title: %w", err)
+	}
+	return call, nil
 }
 
 // ghPRTitleOptions reads title and repository flags through the shared gh flag reader.

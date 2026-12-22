@@ -133,9 +133,11 @@ func TestAdmissionPrivilegePrograms(t *testing.T) {
 	}
 }
 
+// TestRegistrationPrivilegeOpenCodeGap keeps the forge-only adapter out of shell coverage.
 func TestRegistrationPrivilegeOpenCodeGap(t *testing.T) {
-	if _, err := ParseArguments("opencode", "pre-tool"); err == nil {
-		t.Fatal("OpenCode now serves pre-tool: extend privilege replay and update the documented gap")
+	row, err := ParseArguments("opencode", "pre-tool")
+	if err != nil || row.Matcher == "" || len(selectedForgeRows(t, "opencode", row.NativeEvent, "bash")) != 0 {
+		t.Fatalf("OpenCode forge plugin must leave shell calls outside its matcher: %+v, %v", row, err)
 	}
 }
 

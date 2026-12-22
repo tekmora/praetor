@@ -160,6 +160,8 @@ described under [Rollout](#rollout-engine-skew-never-blocks-a-client).
 | Client | Event | Native event | Matcher | Budget | Registration string |
 | :-- | :-- | :-- | :-- | :-- | :-- |
 | `claude` | `pre-tool` | `PreToolUse` | `^Bash$` | 15 s | `praetorctl hook claude pre-tool` |
+| `claude` | `pre-tool` | `PreToolUse` | `^AskUserQuestion$` | 15 s | `praetorctl hook claude pre-tool` |
+| `claude` | `pre-tool` | `PreToolUse` | `mcp__SERVER__TOOL` forge writes | 15 s | `praetorctl hook claude pre-tool` |
 | `claude` | `pre-edit` | `PreToolUse` | `^(Edit\|Write)$` | 15 s | `praetorctl hook claude pre-edit` |
 | `claude` | `post-tool` | `PostToolUse` | none | 60 s | `praetorctl hook claude post-tool` |
 | `claude` | `stop` | `Stop` | none | 90 s | `praetorctl hook claude stop` |
@@ -174,11 +176,15 @@ described under [Rollout](#rollout-engine-skew-never-blocks-a-client).
 | `claude` | `post-return` | `SubagentStop` | `^.+$` | 60 s | `praetorctl hook claude post-return` |
 | `claude` | `subagent-start` | `SubagentStart` | `^.+$` | 15 s | `praetorctl hook claude subagent-start` |
 | `codex` | `pre-tool` | `PreToolUse` | `^Bash$` | 15 s | `praetorctl hook codex pre-tool` |
+| `codex` | `pre-tool` | `PreToolUse` | `^request_user_input$` | 15 s | `praetorctl hook codex pre-tool` |
+| `codex` | `pre-tool` | `PreToolUse` | `mcp__SERVER__TOOL` forge writes | 15 s | `praetorctl hook codex pre-tool` |
 | `codex` | `post-tool` | `PostToolUse` | none | 60 s | `praetorctl hook codex post-tool` |
 | `codex` | `stop` | `Stop` | none | 90 s | `praetorctl hook codex stop` |
 | `codex` | `pre-dispatch` | `PreToolUse` | `^spawn_agent$` | 15 s | `praetorctl hook codex pre-dispatch` |
 | `codex` | `post-return` | `SubagentStop` | none | 60 s | `praetorctl hook codex post-return` |
 | `gemini` | `pre-tool` | `BeforeTool` | `^run_shell_command$` | 15 s (written as ms) | `praetorctl hook gemini pre-tool` |
+| `gemini` | `pre-tool` | `BeforeTool` | `^ask_user$` | 15 s (written as ms) | `praetorctl hook gemini pre-tool` |
+| `gemini` | `pre-tool` | `BeforeTool` | `mcp_SERVER_TOOL` forge writes | 15 s (written as ms) | `praetorctl hook gemini pre-tool` |
 | `gemini` | `pre-edit` | `BeforeTool` | `^(replace\|write_file)$` | 15 s (written as ms) | `praetorctl hook gemini pre-edit` |
 | `gemini` | `post-tool` | `AfterTool` | none | 60 s (written as ms) | `praetorctl hook gemini post-tool` |
 | `gemini` | `stop` | `AfterAgent` | none | 90 s (written as ms) | `praetorctl hook gemini stop` |
@@ -188,6 +194,7 @@ described under [Rollout](#rollout-engine-skew-never-blocks-a-client).
 | `agy` | `pre-tool` | `PreToolUse` | `*` | 30 s | `praetorctl hook agy pre-tool` |
 | `agy` | `pre-dispatch` | `PreToolUse` | `invoke_subagent` | 30 s | `praetorctl hook agy pre-dispatch` |
 | `agy` | `stop` | `Stop` | none | 30 s | `praetorctl hook agy stop` |
+| `opencode` | `pre-tool` | `tool.execute.before` | `SERVER_TOOL` forge writes | 15 s | `praetorctl hook opencode pre-tool` |
 
 Claude Code (2.1.314 and later) also runs the `^Bash$` pre-tool row on the shell command a
 `Monitor` call starts. The claude dialect reads that command from the Monitor payload's
@@ -311,7 +318,7 @@ forge:
 
 The list defaults to empty and accepts at most 64 records with `max` from 20 to 256. Repository names compare case-insensitively. Layers merge by repository key, with the later layer winning; an empty list preserves earlier records. Duplicate keys within a layer, malformed repositories, invalid maxima and merged lists over 64 records are refused by `config.ValidatePRTitleLimits` (`internal/config/operator_pr_title_limits.go`).
 
-Every registered `pre-tool` client checks `gh pr create`, its alias `gh pr new` and `gh pr edit` before checkout governance, including in ungoverned checkouts. The hook counts Unicode code points in the last explicit `--title` or `-t` value after shell unquoting. Separate, attached short and `=VALUE` forms work. A title at the limit passes. A longer title triggers `pr-title-limit` with the target, measured length, limit and title.
+Every client with a shell registration checks `gh pr create`, its alias `gh pr new` and `gh pr edit` before checkout governance, including in ungoverned checkouts. The hook counts Unicode code points in the last explicit `--title` or `-t` value after shell unquoting. Separate, attached short and `=VALUE` forms work. A title at the limit passes. A longer title triggers `pr-title-limit` with the target, measured length, limit and title.
 
 Run one plain command with literal arguments. For example, to supply a body on standard input, use
 
@@ -337,7 +344,7 @@ An empty list disables this rule. There is no default cap. Settings-read failure
 
 ## Refused labels
 
-Set `hooks.refused_labels` in a fleet or workstation document to apply a rule wherever the pre-tool hook runs. A checkout can add rules in its own `.standards.yaml`. The built-in list is empty. For example, a project that records freezes in a release log can use
+Set `hooks.refused_labels` in the fleet YAML document selected by `--fleet-config`, `PRAETOR_FLEET_CONFIG` or the installed `praetor/install.json` field `settings.fleet.path`, in that order. The manifest records the document path and digest. Refresh the installation after changing a digest-bound document. A workstation document or a checkout's `.standards.yaml` can add rules. The built-in list is empty. For example, a project that records freezes in a release log can use
 
 ```yaml
 hooks:
@@ -353,7 +360,15 @@ Each list and the merged operator list accept up to 64 records. Each record requ
 
 The hook checks issue and pull request creation (`--label` or `-l`), edits (`--add-label`), `gh label create`, REST label additions and replacements, and label fields on issue writes. Reads and removals pass this check. Use literal names such as `gh issue edit 42 --add-label 'needs review'`. The hook refuses unresolved label operands, opaque input on label endpoints and GraphQL `addLabelsToLabelable` mutations when a rule applies. It makes no forge request to resolve node IDs.
 
-For MCP, the native pre-tool event must reach `praetorctl hook <client> pre-tool`. The evaluator checks the tool suffix and structured arguments independently of the server name. A matcher limited to shell commands cannot deliver MCP events. See `internal/agenthook/registrations.go`, `TestRefusedLabelTools` and `TestRefusedLabelSelectedSettings`.
+### Routing forge tools
+
+Re-run adoption with the updated engine to add one forge group to each selected native hook file. [Claude Code](https://code.claude.com/docs/en/hooks) and [Codex](https://developers.openai.com/codex/hooks) use `mcp__SERVER__TOOL`. [Gemini CLI](https://geminicli.com/docs/hooks/reference/) uses `mcp_SERVER_TOOL`. Use a hyphen for a [Gemini server name](https://geminicli.com/docs/tools/mcp-server/) containing several words. An underscore separates the server from the tool.
+
+The rows use `ForgeWriteToolPattern` in `internal/agenthook/refused_labels_api.go` for issue, pull request and label writes such as `issue_write`, `update_pull_request`, `add_labels_to_issue`, `label_write` and `create_label`. The matcher excludes named reads, search and file edits. A mixed-purpose `label` or `labels` tool reaches the evaluator so it can inspect the method and allow reads and removals. [Antigravity](https://antigravity.google/docs/hooks/) already sends every tool through its wildcard row. The handler reads both eager MCP arguments and the nested `ToolName` and `Arguments` of `call_mcp_tool`.
+
+The same event checks an explicit `title` on a pull request write against `forge.pr_title_limits`. Both guards use `repository_full_name` or `owner` and `repo` from the payload. Without a known target the strictest applicable rule wins. See `TestForgeWriteRegistration`, `TestForgeWriteBoundary` and `TestForgeHookAdoption`.
+
+For **OpenCode V1**, run `go run ./internal/agenthook/opencode` from the engine source tree and save its stdout as `.opencode/plugins/praetor-forge.js` in the target project. The [V1 callback](https://opencode.ai/docs/build/plugins/migrate-v1/) checks the tool name before starting `praetorctl` and throws the refusal reason on a nonzero exit. Install the matching engine on `PATH`. This plugin is separate from the clock plugin and native adoption. Regenerate it when the matcher changes. The V2 plugin API differs.
 
 ## Clock on every prompt
 
@@ -922,10 +937,8 @@ their registered Go dialects. Antigravity’s tracked plugin registers `praetorc
 its adjacent `praetor_hook.py` launcher; checkpoint and stop hooks remain
 unregistered. The native Python compatibility guards for
 Claude Code, Gemini CLI and Codex run the shared Lefthook command-policy job;
-adoption renders the same text rules from `BuiltinRules`. OpenCode has only
-prompt and post-tool registrations in `registrationTable`
-(`internal/agenthook/registrations.go`): the engine renders no OpenCode
-before-tool guard, so this refusal is **not enforced for OpenCode**.
+adoption renders the same text rules from `BuiltinRules`. The OpenCode V1 forge plugin
+selects MCP writes only. OpenCode shell calls remain outside this privilege check.
 
 The text screen still scans literal here-document bodies. A quoted here-document
 containing `$(sudo true)` is therefore refused even though the shell would print
@@ -1078,10 +1091,11 @@ report entry says so, and one warning per run gives the reason (`backupExisting`
 `TestReconcileAgentHooks_Negative_UnignoredBackupRootTakesNoBackup`). Adoption no longer
 writes `<file>.bak` beside the hook file; a copy an earlier release left there is reported as
 a warning and never removed. A handler that already runs the evaluator (the engine
-call, the skew guard `praetor_hook.py`, or one of the Python pre-tool adapters) counts as
+call, the skew guard `praetor_hook.py`, or a legacy Python adapter for shell calls) counts as
 registered when its group's matcher selects the same tools as the row's, matches every tool
 (absent, `*`, `.*`), or is the bare `NAME` of a `^NAME$` row, and the file stays byte for byte
-as it was (`Registration.ServedBy`, `coversMatcher` in `internal/clientjson/hooks.go`). A
+as it was (`Registration.ServedBy`, `coversMatcher` in `internal/clientjson/hooks.go`).
+A legacy shell adapter cannot inspect structured forge writes, even under a wildcard matcher. A
 handler under another matcher, such as `^(Edit|Write)$`, `Bash.*` or `^Bash`, does not guard
 exactly the shell tool, so the row is still registered. When more than one handler serves the
 row, the first in file order is reported as the registration and each further one in a
@@ -1762,8 +1776,8 @@ Both diagnostics stay in internal Caveman register. `readSessionRole` reads
 `PRAETOR_SESSION_ROLE` and `PRAETOR_SESSION_ASK_HINT` at most once per hook invocation through
 `Invocation.Getenv`. An unset role, `controller`, or any other value leaves both `pre-tool`
 and `stop` unchanged, and a worker calling any other tool still passes to normal command
-policy. Each command-hook client has two built-in `pre-tool` rows in
-`internal/agenthook/registrations.go`: one selects its command tool, the other its question
+policy. Each native hook file has three built-in `pre-tool` rows in
+`internal/agenthook/registrations.go`. They select forge writes, the command tool and the question
 tool (`^AskUserQuestion$`, `^request_user_input$`, `^ask_user$`), so adoption registers the
 question tool with the same `praetorctl hook <client> pre-tool` call, and this repository's
 `.claude/settings.json`, `.codex/hooks.json` and `.gemini/settings.json` route it through

@@ -83,15 +83,24 @@ func (w *labelWrite) addJSONLabels(raw json.RawMessage) {
 	}
 }
 
-// Match complete tool suffixes independently of the server namespace.
-var (
-	issueLabelTool = regexp.MustCompile(`(?:^|[_.:/-])(?:(?:create|update|edit|write)_(?:issue|pull_request)|(?:issue|pull_request)_write)$`)
-	labelTool      = regexp.MustCompile(`(?:^|__|[.:/])labels?$|(?:^|[_.:/-])(?:labels?_(?:write|create|pr|issue)|(?:issue|pull_request)_(?:add|set)_labels?|` +
-		`(?:add|set|replace|update|create|write)_(?:(?:issue|pr|pull_request)_)?labels?(?:_(?:to|on|for)_(?:issue|pr|pull_request))?)$`)
-)
+// ForgeWriteToolPattern matches explicit write names. The first capture identifies
+// issue and pull request tools, where "name" is not a label definition.
+// Keep the common subset of JavaScript, Rust regex and Go regexp.
+const ForgeWriteToolPattern = `(?:((?:create|update|edit|write)_(?:issue|pull_request)|(?:issue|pull_request)_write)|` +
+	`labels?_(?:write|create|pr|issue)|(?:issue|pull_request)_(?:add|set)_labels?|` +
+	`(?:add|set|replace|update|create|write)_(?:(?:issue|pr|pull_request)_)?labels?(?:_(?:to|on|for)_(?:issue|pr|pull_request))?)`
 
-// labelToolInput decodes only native forge operands, never text embedded in bodies.
-type labelToolInput struct {
+// forgeWriteMatcher also routes method-based label tools. Their short names need
+// an unambiguous separator so the last word of get_label cannot select a row.
+func forgeWriteMatcher(prefix, methodPrefix string) string {
+	return `(?:` + methodPrefix + `labels?|` + prefix + ForgeWriteToolPattern + `)$`
+}
+
+var forgeWriteName = regexp.MustCompile(forgeWriteMatcher(`(?:^|[_.:/-])`, `(?:^|__|[.:/]|^mcp_[^_]+_)`))
+
+// forgeToolInput decodes only native forge operands, never text embedded in bodies.
+type forgeToolInput struct {
+	Title    json.RawMessage `json:"title"`
 	Method   string          `json:"method"`
 	Action   string          `json:"action"`
 	Owner    string          `json:"owner"`
@@ -102,19 +111,28 @@ type labelToolInput struct {
 	Labels   json.RawMessage `json:"labels"`
 }
 
+// forgeWriteInput classifies structured operands for both pre-tool guards.
+func forgeWriteInput(c Canonical) (forgeToolInput, string, bool) {
+	tool := strings.ToLower(c.Tool)
+	match := forgeWriteName.FindStringSubmatch(tool)
+	if match == nil {
+		return forgeToolInput{}, "", false
+	}
+	var input forgeToolInput
+	if json.Unmarshal(c.ToolInput, &input) != nil || input.nonAdding() {
+		return forgeToolInput{}, "", false
+	}
+	return input, match[1], true
+}
+
 // toolLabelWrite recognises label definitions and issue writes carrying label arguments.
 func toolLabelWrite(c Canonical) labelWrite {
-	tool := strings.ToLower(c.Tool)
-	labels := labelTool.MatchString(tool)
-	if !labels && !issueLabelTool.MatchString(tool) {
-		return labelWrite{}
-	}
-	var input labelToolInput
-	if json.Unmarshal(c.ToolInput, &input) != nil || input.nonAdding() {
+	input, issue, ok := forgeWriteInput(c)
+	if !ok {
 		return labelWrite{}
 	}
 	w := labelWrite{target: input.target()}
-	if labels && input.Name != "" {
+	if issue == "" && input.Name != "" {
 		w.names = append(w.names, input.Name)
 	}
 	if input.Label != "" {
@@ -140,7 +158,7 @@ func (w *labelWrite) addToolLabels(raw json.RawMessage) {
 }
 
 // target uses only explicit MCP coordinates. The tool can target a different checkout.
-func (in labelToolInput) target() ghPRTitleCall {
+func (in forgeToolInput) target() ghPRTitleCall {
 	if in.FullName != "" {
 		return ghPRTitleCall{repo: in.FullName, repoRaw: in.FullName}
 	}
@@ -152,7 +170,7 @@ func (in labelToolInput) target() ghPRTitleCall {
 }
 
 // nonAdding exempts read and deletion methods of multi-purpose tools.
-func (in labelToolInput) nonAdding() bool {
+func (in forgeToolInput) nonAdding() bool {
 	for _, op := range [...]string{in.Method, in.Action} {
 		switch strings.ToLower(op) {
 		case "get", "read", "list", "delete", "remove", "remove_labels", "remove_label":

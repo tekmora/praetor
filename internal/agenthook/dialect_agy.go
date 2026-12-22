@@ -169,6 +169,9 @@ func agyDecodePreTool(d Dialect, payload []byte) (Canonical, error) {
 		return canonical, nil // no tool call at all: nothing to classify, allow
 	}
 	canonical.Tool = doc.ToolCall.Name
+	if canonical.Tool == "call_mcp_tool" {
+		return agyMCPCall(canonical, doc.ToolCall.Args)
+	}
 	if !agyIsCommandTool(d, canonical.Tool) {
 		canonical.ToolInput = doc.ToolCall.Args
 		return canonical, nil
@@ -179,6 +182,26 @@ func agyDecodePreTool(d Dialect, payload []byte) (Canonical, error) {
 	}
 	canonical.Command = command
 	return canonical, nil
+}
+
+// agyMCPCall unwraps one lazy tool invocation. Never interpret its tool as a shell command.
+func agyMCPCall(c Canonical, raw json.RawMessage) (Canonical, error) {
+	var call struct {
+		ToolName  string
+		Arguments json.RawMessage
+	}
+	if err := json.Unmarshal(raw, &call); err != nil || call.ToolName == "" {
+		return Canonical{}, errors.New("call_mcp_tool requires ToolName")
+	}
+	c.Tool, c.ToolInput = call.ToolName, call.Arguments
+	if len(c.ToolInput) > 0 && c.ToolInput[0] == '"' {
+		var text string
+		if err := json.Unmarshal(c.ToolInput, &text); err != nil || !json.Valid([]byte(text)) {
+			return Canonical{}, errors.New("call_mcp_tool Arguments must contain JSON")
+		}
+		c.ToolInput = json.RawMessage(text)
+	}
+	return c, nil
 }
 
 func agyDecodeStop(payload []byte) (Canonical, error) {

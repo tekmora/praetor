@@ -17,18 +17,17 @@ import (
 )
 
 // TestRegistrationsPerClient pins each client's registration rows in table order: the native
-// command-hook clients carry two pre-tool rows, one for the command tool and one for the
-// structured question tool, and an unknown or miscased client has none.
+// command-hook clients carry pre-tool rows for commands, questions and forge writes, and an unknown or miscased client has none.
 func TestRegistrationsPerClient(t *testing.T) {
 	for client, events := range map[string][]Event{
-		"claude": {EventPrompt, EventPreTool, EventPreTool, EventPreEdit, EventPostTool, EventStop, EventPreDispatch, EventDispatchReceipt,
+		"claude": {EventPrompt, EventPreTool, EventPreTool, EventPreTool, EventPreEdit, EventPostTool, EventStop, EventPreDispatch, EventDispatchReceipt,
 			EventDispatchAbort, EventDispatchAbort, EventPreHandback, EventHandbackReceipt, EventHandbackAbort,
 			EventHandbackAbort, EventPostReturn, EventSubagentStart},
-		"codex":    {EventPrompt, EventPreTool, EventPreTool, EventPostTool, EventStop, EventPreDispatch, EventPostReturn}, // no pre-edit row: measured fact, section 1
-		"gemini":   {EventPrompt, EventPreTool, EventPreTool, EventPreEdit, EventPostTool, EventStop, EventPreDispatch},
+		"codex":    {EventPrompt, EventPreTool, EventPreTool, EventPreTool, EventPostTool, EventStop, EventPreDispatch, EventPostReturn}, // no pre-edit row: measured fact, section 1
+		"gemini":   {EventPrompt, EventPreTool, EventPreTool, EventPreTool, EventPreEdit, EventPostTool, EventStop, EventPreDispatch},
 		"lefthook": {EventPreTool, EventEnvironment}, // checkpoint rows land in H4
 		"agy":      {EventPrompt, EventPreTool, EventPreDispatch, EventStop},
-		"opencode": {EventPrompt, EventPostTool},
+		"opencode": {EventPrompt, EventPreTool, EventPostTool},
 	} {
 		rows := Registrations(client)
 		if len(rows) != len(events) {
@@ -62,6 +61,9 @@ func TestNativePreToolRowSelectsTheCommandTool(t *testing.T) {
 	for _, row := range registrationTable {
 		if _, ok := NativeHookFile(row.Client); !ok || row.Event != EventPreTool {
 			continue
+		}
+		if strings.HasSuffix(row.Matcher, ForgeWriteToolPattern+")$") {
+			continue // TestForgeWriteRegistration checks this third pre-tool row.
 		}
 		dialect, _ := DialectFor(row.Client)
 		question := "^" + questionTools[row.Client] + "$"

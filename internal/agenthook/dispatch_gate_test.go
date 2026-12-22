@@ -7,7 +7,6 @@ package agenthook
 import (
 	"context"
 	"errors"
-	"os"
 	"path/filepath"
 	"testing"
 )
@@ -16,12 +15,7 @@ import (
 func writeHookFile(t *testing.T, root, rel, body string) {
 	t.Helper()
 	path := filepath.Join(root, filepath.FromSlash(rel))
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeTestFixtureFile(t, path, body)
 }
 
 // hookDocument is a hook file registering command under event with matcher.
@@ -128,8 +122,8 @@ func TestDispatchGateClients(t *testing.T) {
 func TestNativeHooks(t *testing.T) {
 	claudeFile, _ := NativeHookFile("claude")
 	hooks := NativeHooks("claude", claudeFile, EventPreTool)
-	if len(hooks) != 2 || hooks[0].Matcher != "^Bash$" || hooks[1].Matcher != "^AskUserQuestion$" {
-		t.Fatalf("claude pre-tool handlers = %+v, want the command row and the question-tool row", hooks)
+	if len(hooks) != 3 || hooks[2].Matcher != doubleForgeMatcher || hooks[0].Matcher != "^Bash$" || hooks[1].Matcher != "^AskUserQuestion$" {
+		t.Fatalf("claude pre-tool handlers = %+v, want command, question and forge rows", hooks)
 	}
 	for _, hook := range hooks {
 		if hook.Event != "PreToolUse" || hook.Command != "praetorctl hook claude pre-tool" || hook.Timeout != 15 || !hook.ExactLiteral {
