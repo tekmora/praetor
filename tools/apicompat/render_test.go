@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -133,19 +134,21 @@ func TestRenderWorkflow_Negative_RefusesWhatItCannotRender(t *testing.T) {
 func TestRenderWorkflow_InstallBudget(t *testing.T) {
 	t.Parallel()
 	settings := Settings{SystemPackages: []string{"libudev-dev"}}
-	const base = "    timeout-minutes: 30\n"
-	for _, replacement := range [...]string{"", base + base, "    timeout-minutes: 31\n"} {
+	timeoutLine := func(minutes int) string { return "    timeout-minutes: " + strconv.Itoa(minutes) + "\n" }
+	base := timeoutLine(baseJobMinutes)
+	for _, replacement := range [...]string{"", base + base, timeoutLine(baseJobMinutes + 1)} {
 		plain := strings.Replace(Workflow, base, replacement, 1)
 		if _, err := RenderWorkflow(plain, settings); err == nil {
 			t.Errorf("accepted job timeout %q", replacement)
 		}
 	}
 	rendered := mustRender(t, settings)
-	const extended = "    timeout-minutes: 45\n"
-	if !strings.Contains(rendered, extended) {
+	const withInstall = baseJobMinutes + InstallTimeoutMinutes
+	extended := timeoutLine(withInstall)
+	if !strings.Contains(rendered, "\n"+extended) {
 		t.Fatalf("package job lacks %q", extended)
 	}
-	for _, replacement := range [...]string{"", base, extended + extended, "    timeout-minutes: 44\n"} {
+	for _, replacement := range [...]string{"", base, extended + extended, timeoutLine(withInstall - 1)} {
 		edited := strings.Replace(rendered, extended, replacement, 1)
 		if _, ok := StripSettings(edited); ok {
 			t.Errorf("recognised edited package job timeout %q", replacement)

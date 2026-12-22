@@ -73,6 +73,10 @@ func TestGateSourceStaysOutOfPackagePatterns(t *testing.T) {
 // gate through env, the step names the gate program by its asset path, and the only other
 // command is the draft step's.
 func TestWorkflowRunsTheGate(t *testing.T) {
+	// Callers can assign the untyped constant directly to their own string type.
+	type workflowText string
+	const _ workflowText = Workflow
+
 	copyBytes, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(WorkflowFile)))
 	if err != nil {
 		t.Fatal(err)
