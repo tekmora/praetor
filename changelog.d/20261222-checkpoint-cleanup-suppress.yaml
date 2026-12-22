@@ -1,0 +1,2 @@
+type: fixed
+title: Checkpoint session records now use an explicit cleanup guard so adopter checks recognize that a failed temporary file removal preserves the original write error

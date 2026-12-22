@@ -1067,11 +1067,9 @@ def _write_session_record(sessions_dir, record_file, paths):
         tmp = None
     finally:
         if tmp is not None:
-            try:
+            # Best-effort cleanup must preserve the original atomic-write failure.
+            with contextlib.suppress(OSError):
                 tmp.unlink(missing_ok=True)
-            except OSError:
-                # Best-effort cleanup must preserve the original atomic-write failure.
-                pass
 
 
 def ensure_session_record(root, session_hash, budget):

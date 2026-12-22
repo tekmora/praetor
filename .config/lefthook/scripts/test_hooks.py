@@ -7172,5 +7172,26 @@ class CommitRange(unittest.TestCase):
         return command(self.repo, "git", "rev-parse", ref).stdout.decode().strip()
 
 
+class SessionRecord(unittest.TestCase):
+    """Checkpoint session record writes and cleanup."""
+
+    def test_session_record_cleanup_preserves_replace_error(self):
+        """A failed unlink must not hide the original session record write error."""
+        failure = OSError("replace failed")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            record = root / "session.json"
+            with (
+                mock.patch.object(common.os, "replace", side_effect=failure) as replace,
+                mock.patch.object(
+                    Path, "unlink", autospec=True, side_effect=OSError("unlink failed")
+                ) as unlink,
+                self.assertRaises(OSError) as raised,
+            ):
+                common._write_session_record(root, record, set())
+            self.assertIs(raised.exception, failure)
+            unlink.assert_called_once_with(replace.call_args.args[0], missing_ok=True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
