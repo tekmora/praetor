@@ -113,6 +113,110 @@ func TestCheckpointSourceModeRefresh(t *testing.T) {
 	}
 }
 
+// TestCheckpointModeRepair keeps matching bytes in place and refuses edits after observation.
+func TestCheckpointModeRepair(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no POSIX execute bit")
+	}
+	const current = "#!/bin/sh\necho one\n"
+	sc := scaffold{rel: checkpointScript, content: []byte(current), perm: execPerm, verifiedExecutable: true}
+	for _, tc := range [...]struct {
+		name, text string
+		wantMode   os.FileMode
+	}{
+		{"matching bytes", current, execPerm},
+		{"swapped bytes", "#!/bin/sh\necho two\n", filePerm},
+		{"appended bytes", current + "#", filePerm},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &adoptSession{repoPath: t.TempDir(), report: &AdoptReport{}}
+			path := filepath.Join(s.repoPath, filepath.FromSlash(sc.rel))
+			actual, before := observeCheckpointSwap(t, path, current, tc.text)
+			_, err := s.verifyScaffoldMode(t.Context(), sc, actual)
+			if tc.text == current && err != nil {
+				t.Fatal(err)
+			}
+			if tc.text != current && (err == nil || !strings.Contains(err.Error(), "changed before mode repair")) {
+				t.Errorf("expected a stale checkpoint refusal, got %v", err)
+			}
+			assertSameCheckpoint(t, path, before)
+			assertCheckpointFile(t, s.repoPath, sc.rel, tc.text, tc.wantMode)
+		})
+	}
+}
+
+// observeCheckpointSwap captures the checkout bytes before planting a different script.
+func observeCheckpointSwap(t *testing.T, path, current, text string) ([]byte, os.FileInfo) {
+	t.Helper()
+	mustWrite(t, path, current)
+	actual, _, err := contextopt.ObserveSnapshot(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text != current {
+		mustWrite(t, path+".swap", text)
+		if err := os.Rename(path+".swap", path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(path, filePerm); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return actual, before
+}
+
+// assertSameCheckpoint rejects a replacement even if its contents and mode match.
+func assertSameCheckpoint(t *testing.T, path string, before os.FileInfo) {
+	t.Helper()
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, after) {
+		t.Error("mode repair replaced the checkpoint file")
+	}
+}
+
+// TestCheckpointModePinnedDescriptor swaps the path after open and checks both files.
+func TestCheckpointModePinnedDescriptor(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no POSIX execute bit")
+	}
+	root := t.TempDir()
+	path := filepath.Join(root, "script")
+	current := checkpointFixtureTexts[checkpointScript]
+	mustWrite(t, path, current)
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := file.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	before, err := file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, path+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, path, "replacement")
+	if err := os.Chmod(path, filePerm); err != nil {
+		t.Fatal(err)
+	}
+	if err := chmodVerifiedScript(t.Context(), file, before, []byte(current), execPerm); err != nil {
+		t.Fatal(err)
+	}
+	assertCheckpointFile(t, root, "script.moved", current, execPerm)
+	assertCheckpointFile(t, root, "script", "replacement", filePerm)
+}
+
 // TestCheckpointSourceModeFollowsContent changes which bundle path starts with a shebang.
 func TestCheckpointSourceModeFollowsContent(t *testing.T) {
 	s := &adoptSession{repoPath: t.TempDir(), report: &AdoptReport{}}

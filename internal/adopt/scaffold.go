@@ -1,10 +1,14 @@
 package adopt
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/gating"
@@ -248,11 +252,6 @@ func (s *adoptSession) refreshPriorScaffold(ctx context.Context, full string, sc
 // (reconcileManagedFamilyFile) use.
 func (s *adoptSession) replacePriorText(ctx context.Context, full string, actual []byte, crlf bool, sc scaffold, detail string) error {
 	content := []byte(util.RestoreLineEndings(string(sc.content), crlf))
-	return s.refreshScaffold(ctx, full, actual, content, sc, detail)
-}
-
-// refreshScaffold publishes the verified bytes and mode or records the same change for a dry run.
-func (s *adoptSession) refreshScaffold(ctx context.Context, full string, actual, content []byte, sc scaffold, detail string) error {
 	if !s.opts.DryRun {
 		if err := s.publishPriorRefresh(ctx, full, actual, content, sc); err != nil {
 			return fmt.Errorf("refresh %s: %w", sc.rel, err)
@@ -321,7 +320,7 @@ func (s *adoptSession) recordExistingScaffold(ctx context.Context, full string, 
 		s.report.addWarning("%s: existing file preserved but not compared with the scaffold: %v", sc.rel, err)
 		return scaffoldUnverified, nil
 	case identical:
-		return s.verifyScaffoldMode(ctx, full, sc, actual)
+		return s.verifyScaffoldMode(ctx, sc, actual)
 	}
 	note := scaffoldDriftNote(sc.auditLocked, actual, sc.content, s.forceCommand())
 	s.report.recordReconciled(sc.rel, note)
@@ -331,19 +330,80 @@ func (s *adoptSession) recordExistingScaffold(ctx context.Context, full string, 
 
 // verifyScaffoldMode repairs a matching checkpoint script using its observed checkout bytes.
 // Windows has no POSIX execute bit to reconcile.
-func (s *adoptSession) verifyScaffoldMode(ctx context.Context, full string, sc scaffold, actual []byte) (scaffoldState, error) {
+func (s *adoptSession) verifyScaffoldMode(ctx context.Context, sc scaffold, actual []byte) (scaffoldState, error) {
 	if sc.verifiedExecutable {
-		info, err := os.Lstat(full)
+		changed, err := s.repairScaffoldMode(ctx, sc, actual)
 		if err != nil {
-			return 0, fmt.Errorf("inspect mode of %s: %w", sc.rel, err)
+			return 0, fmt.Errorf("verify mode of %s: %w", sc.rel, err)
 		}
-		if info.Mode().Perm() != sc.perm {
-			detail := fmt.Sprintf("Restored file mode to %04o", sc.perm)
-			return scaffoldWritten, s.refreshScaffold(ctx, full, actual, actual, sc, detail)
+		if changed {
+			s.planDryRunWrite(sc.rel, actual)
+			s.report.recordReconciled(sc.rel, fmt.Sprintf("Restored file mode to %04o", sc.perm))
+			return scaffoldWritten, nil
 		}
 	}
 	s.report.recordReconciled(sc.rel, sc.verified)
 	return scaffoldIdentical, nil
+}
+
+// repairScaffoldMode pins the script's parent and serializes repairs with snapshot writers.
+func (s *adoptSession) repairScaffoldMode(ctx context.Context, sc scaffold, actual []byte) (changed bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, contextopt.MaxDuration)
+	defer cancel()
+	rel := filepath.FromSlash(sc.rel)
+	dir, err := contextopt.OpenDirectoryIn(ctx, s.repoPath, filepath.Dir(rel))
+	if err != nil {
+		return false, err
+	}
+	defer func() { err = errors.Join(err, dir.Close()) }()
+	name := filepath.Base(rel)
+	before, err := dir.Lstat(name)
+	if err != nil {
+		return false, err
+	}
+	if !before.Mode().IsRegular() {
+		return false, errors.New("checkpoint script must be a regular file")
+	}
+	if before.Mode().Perm() == sc.perm {
+		return false, nil
+	}
+	if s.opts.DryRun {
+		return true, nil
+	}
+	unlock, err := contextopt.LockDirectory(ctx, dir)
+	if err != nil {
+		return false, err
+	}
+	defer func() { err = errors.Join(err, unlock()) }()
+	// A FIFO swapped in after Lstat must not block the open.
+	file, err := dir.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false, err
+	}
+	defer func() { err = errors.Join(err, file.Close()) }()
+	return true, chmodVerifiedScript(ctx, file, before, actual, sc.perm)
+}
+
+// chmodVerifiedScript compares the exact checkout bytes and changes only the descriptor it read.
+func chmodVerifiedScript(ctx context.Context, file *os.File, before os.FileInfo, actual []byte, mode os.FileMode) error {
+	opened, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(before, opened) {
+		return errors.New("checkpoint script changed while opening")
+	}
+	data, err := io.ReadAll(io.LimitReader(file, int64(len(actual))+1))
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(data, actual) {
+		return errors.New("checkpoint script changed before mode repair")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return file.Chmod(mode)
 }
 
 // replaceScaffold overwrites the drifted file at full, which held actual, with sc.content under
