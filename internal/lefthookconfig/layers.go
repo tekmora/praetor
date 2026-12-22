@@ -20,33 +20,58 @@ import (
 
 const maxConfigs = 32
 
-// Inspection records the inputs to one hook decision. The zero value uses strict
-// adoption rules for formats and remotes. TrackedOnly limits optional layers to
-// files in the Git index. The supplied main document is always the edit target.
+// Inspection binds the configuration exported from Git to its publication guard.
 type Inspection struct {
-	TrackedOnly bool
-	Untracked   []string
-	sources     []source
-	policy      bool
+	Untracked []string
+	sources   []source
+	files     map[string][]byte
+	policy    bool
 }
 
-// source distinguishes a missing candidate from an empty file and tracks index membership.
+// source tracks worktree and index independently, including missing candidates.
 type source struct {
-	path              string
-	digest            [sha256.Size]byte
-	exists, untracked bool
+	path, object              string
+	digest                    [sha256.Size]byte
+	exists, untracked, onDisk bool
 }
 
-// observe reads a confined snapshot and checks Git membership only for existing layers.
+// observe keeps the worktree guard while reading adoption inputs from the index.
+// A deleted working copy must not hide a tracked override.
 func (in *Inspection) observe(ctx context.Context, root, path string) (source, []byte, error) {
 	data, exists, err := contextopt.ObserveSnapshotIn(ctx, root, filepath.FromSlash(path))
-	src := source{path: path, exists: exists, digest: sha256.Sum256(data)}
-	if err != nil || !exists || !in.TrackedOnly {
+	src := source{path: path, exists: exists, onDisk: exists, digest: sha256.Sum256(data)}
+	if err != nil || in.policy {
 		return src, data, err
 	}
-	untracked, err := util.GitUntrackedPaths(ctx, root, []string{path})
-	src.untracked = len(untracked) != 0
-	return src, data, err
+	src.object, err = indexObject(ctx, root, path)
+	if err != nil || src.object == "" {
+		src.untracked = exists
+		return src, nil, err
+	}
+	blob, err := util.RunGitProbe(ctx, root, contextopt.MaxSourceBytes, "cat-file", "blob", src.object)
+	if err != nil {
+		return src, nil, fmt.Errorf("export indexed blob: %w", err)
+	}
+	src.exists = true
+	return src, blob.Stdout, nil
+}
+
+// indexObject accepts a single regular stage-zero entry. Reading blobs directly
+// avoids checkout filters and exporting unrelated repository files or symlinks.
+func indexObject(ctx context.Context, root, path string) (string, error) {
+	result, err := util.RunGitProbe(ctx, root, contextopt.MaxSourceBytes, "--literal-pathspecs", "ls-files", "--stage", "-z", "--", path)
+	if err != nil {
+		return "", fmt.Errorf("list index: %w", err)
+	}
+	if len(result.Stdout) == 0 {
+		return "", nil
+	}
+	meta, name, _ := strings.Cut(string(result.Stdout), "\t")
+	fields := strings.Fields(meta)
+	if name != path+"\x00" || len(fields) != 3 || fields[2] != "0" || (fields[0] != "100644" && fields[0] != "100755") {
+		return "", fmt.Errorf("expected a regular, unconflicted index entry for %q", path)
+	}
+	return fields[1], nil
 }
 
 // Verify compares every inspected layer, including absent higher-priority local names,
@@ -64,34 +89,31 @@ func (in *Inspection) Verify(ctx context.Context, root string) error {
 	return nil
 }
 
-// EffectiveHook reads the supplied root, its extensions and the first local override.
-// Lefthook skips a local extension list identical to the main list (loader.go:194).
-func (in *Inspection) EffectiveHook(ctx context.Context, root string, main []byte, hook string) ([]Job, bool, error) {
-	in.sources = nil
-	in.Untracked = nil
-	var parsed map[string]any
-	if err := util.DecodeYAMLDocument(main, &parsed, util.YAMLDocumentOptions{}); err != nil {
-		return nil, false, fmt.Errorf("decode Lefthook configuration: %w", err)
-	}
-	layers, err := in.layers(ctx, root, parsed)
+// Inspect gathers the tracked root, its extensions and the first tracked local
+// override. Only Lefthook decides how their hooks combine.
+func (in *Inspection) Inspect(ctx context.Context, root string, main []byte) error {
+	*in = Inspection{files: make(map[string][]byte)}
+	parsed, _, err := in.read(ctx, root, "lefthook.yml")
 	if err != nil {
-		return nil, false, err
+		return err
+	}
+	indexed, _ := util.NormalizeLineEndings(string(in.files["lefthook.yml"]))
+	current, _ := util.NormalizeLineEndings(string(main))
+	if parsed == nil || current != indexed {
+		return errors.New("stage lefthook.yml before inspecting its pre-push hook")
+	}
+	if _, err := in.layers(ctx, root, parsed); err != nil {
+		return err
 	}
 	local, err := in.localConfig(ctx, root)
-	if err != nil {
-		return nil, false, err
+	if err != nil || local == nil {
+		return err
 	}
-	if local != nil {
-		if reflect.DeepEqual(Extensions(parsed), Extensions(local)) {
-			delete(local, "extends")
-		}
-		overrides, err := in.layers(ctx, root, local)
-		if err != nil {
-			return nil, false, err
-		}
-		layers = append(layers, overrides...)
+	if reflect.DeepEqual(Extensions(parsed), Extensions(local)) {
+		delete(local, "extends")
 	}
-	return mergedJobs(layers, hook)
+	_, err = in.layers(ctx, root, local)
+	return err
 }
 
 // PolicyLayers returns the root and its declared policy files for rule evidence.
@@ -136,6 +158,9 @@ func (in *Inspection) read(ctx context.Context, root, path string) (map[string]a
 			return nil, src.exists, fmt.Errorf("missing Lefthook policy %q", path)
 		}
 		return nil, src.exists, nil
+	}
+	if !in.policy {
+		in.files[path] = data
 	}
 	var parsed map[string]any
 	ext := filepath.Ext(path)
@@ -214,6 +239,9 @@ func (in *Inspection) extensionPath(value any) (string, error) {
 		return "", fmt.Errorf("unsupported Lefthook configuration path %q", path)
 	}
 	clean := filepath.ToSlash(filepath.Clean(path))
+	if strings.EqualFold(strings.SplitN(clean, "/", 2)[0], ".git") {
+		return "", fmt.Errorf("unsafe Lefthook extension %q", path)
+	}
 	if in.policy && !strings.HasPrefix(clean, ".config/lefthook/") {
 		return "", fmt.Errorf("unsafe Lefthook extension %q", path)
 	}

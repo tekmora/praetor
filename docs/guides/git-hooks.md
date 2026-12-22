@@ -869,48 +869,55 @@ counted, exported or unexported and test functions included. The mode (`error`, 
 `1` below threshold, `warning` reports uncovered functions and exits `0`, `off` skips the check, and a read or configuration failure exits `2`. Adopter repositories run the same
 check in `lefthook.yml` with `use_stdin: true` so Git supplies the ref updates.
 
-Run `praetorctl adopt --dry-run` to preview the merge. Adoption credits a single
-unconditional command that reads Git's ref updates, checks the repository root
-and uses the configured threshold. For example, set `use_stdin: true` and
-`run: sh .config/lefthook/engine.sh docstrings check --pre-push`. You can also
-invoke the installed `praetorctl` or `standardsctl` by name. Adoption rejects
-path-qualified CLI and shell names, wrapper scripts, pipelines and threshold
-overrides (`TestPushPlainCall`).
+Stage `lefthook.yml` and any shared extensions, then run `praetorctl adopt --dry-run`.
+The scaffold and the adoption merge use the same job. If you already have a
+docstrings command, replace its body with the three fields below and keep its name.
 
-Adoption checks the whole job after merging tracked overrides. The only accepted
-fields are `name`, `run`, `use_stdin`, `skip: false`, `only: true`, `fail_text` and
-`timeout`. Each enclosing job may contain only `name` and `group`. Lefthook appends
-`args` to the command, and a job or group can change `PATH` through `env`. If a
-warning identifies a non-plain docstrings call, check these fields in every layer
-and remove any filters or shell logic that could skip or mask the check
-(`TestPushConditional`, `TestAdoptDocstringsNonPlain`).
+```yaml
+pre-push:
+  commands:
+    docstrings:
+      use_stdin: true
+      files: git ls-files --cached --others -- .config/lefthook/engine.sh
+      run: sh {files} docstrings check --pre-push
+```
 
-When coverage is missing, adoption preserves existing jobs and adds
-`pre-push.commands.docstrings` if the hook is unconditional and the name and stdin
-are available. Review the commands before running `lefthook install`
-(`TestAdoptDocstringsEffective`, `TestAdoptDocstringsMissing`).
+Lefthook 2.2.2 can skip a plain command before it reads stdin when its estimate
+of pushed files is empty. This happens, for example, when you push another branch
+while HEAD matches its upstream, or when the diff contains only deletions.
+The `files` command supplies the launcher itself, so Lefthook substitutes its
+path and runs the check independently of that estimate. Keep
+`.config/lefthook/engine.sh` in the checkout and commit it with the hook.
+The check takes its ranges from Git's stdin. A deleted ref has no new range
+to check (`TestDocstringsRealPush`, `TestRunDocstrings_PrePush`).
 
-Adoption reads the root `lefthook.yml`, tracked repository-relative extensions and the
-first tracked local override with its extensions. An untracked layer triggers guidance
-for this clone only. Use a list for `extends`. Lefthook ignores scalars, skips missing
-files and avoids loading the main list again when the local list matches. Even an empty
-or null local file wins over later names. Named groups retain inherited children.
-Adoption leaves the file unchanged for an unsupported tracked `.jsonc` layer or
-a repeated extension that exists on disk, even if it is untracked
-(`TestEffectiveHookLoaderParity`, `TestAdoptDocstringsUntracked`, `TestTrackedLayerRefusals`).
+Adoption leaves an existing plain command in place and warns about the gap.
+It adds no second reader. A different `files` command, extra arguments, environment
+overrides or conditional groups can change or suppress the check. Review the
+merged job and its enclosing groups if adoption reports a non-plain call
+(`TestAdoptDocstringsEffective`, `TestAdoptDocstringsNonPlain`, `TestPushConditional`).
 
-Lefthook 2.2.2 caches stdin and replays it to sequential readers after EOF.
-Parallel readers can race for the same input. Adoption therefore refuses to add a
-second reader, even for sequential jobs or when an existing reader is conditional.
-Use a boolean for `use_stdin`. Adoption reserves stdin for any value except
-`false` or null on an enabled job, since Lefthook also accepts `"true"` and `1`.
-Group parents do not read stdin. A job that mixes `group`
-with `run` or `script`, an occupied job name, a disabled or conditional hook, a
-nonregular root or a layout that cannot be preserved also leaves the file unchanged
-(`TestEffectiveGroup`, `TestEffectiveMixedGroup`). Adoption rechecks the inspected
-layers before writing. If a layer changes, review the edits and rerun adoption
-(`TestAdoptDocstringsStdin`, `TestAdoptDocstringsUnsafe`, `TestAdoptDocstringsNonregular`,
-`TestAdoptDocstringsLayerChange`).
+For a repository-owned configuration, adoption exports the indexed configuration
+files into a temporary Git repository and runs `lefthook dump --format=json`.
+It resolves Lefthook through `LEFTHOOK_BIN`, PATH or `mise which lefthook`.
+An untracked local override can affect your own pushes, so review it separately.
+Only the indexed layers count toward shared coverage. If the root differs from
+the index, stage your intended edits first. Unsupported or unsafe extensions,
+a missing runner, a failed or timed-out dump, or invalid output leave the file
+unchanged with manual guidance (`TestPushDumpRefusals`, `TestPushIndexOnly`,
+`TestAdoptDocstringsUntracked`, `TestTrackedLayerRefusals`).
+
+When the merged hook is unconditional and both the name and stdin are free,
+adoption adds `pre-push.commands.docstrings` to a copy of the root. It runs the
+dump again and writes only if the managed job survives with `use_stdin: true`.
+It checks for changes to the inspected files and index before writing. Review
+the result before running `lefthook install` (`TestRealDumpReplay`,
+`TestAdoptDocstringsMissing`, `TestAdoptDocstringsLayerChange`).
+
+Lefthook 2.2.2 caches stdin for sequential readers. Parallel readers can race for
+the same input. Adoption treats another enabled reader in the dump as a conflict,
+even if it runs conditionally. Use a boolean for `use_stdin`. Inspect the dump to
+see how Lefthook interpreted a quoted or numeric value (`TestAdoptDocstringsStdin`).
 
 Without Lefthook, the fallback covers pre-commit only. In a separate pre-push runner,
 forward Git's ref updates on standard input and propagate the check's failure

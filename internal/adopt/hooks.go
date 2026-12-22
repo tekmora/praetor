@@ -257,7 +257,7 @@ func lefthookPrePushJobs(shape lefthookShape) string {
 
 // lefthookDocstringsJob renders the same stdin-consuming command for scaffolds and merges.
 func lefthookDocstringsJob() string {
-	return "    docstrings:\n      use_stdin: true\n" + lefthookRun(lefthookGovernedCommand(docstringsArgs))
+	return "    docstrings:\n      use_stdin: true\n      files: " + docstringsFiles + "\n" + lefthookRun(docstringsRun)
 }
 
 // reuseLintCommand renders the run line of the reuse-lint job: reuse lint at the release line
@@ -1294,6 +1294,8 @@ func keptLefthookLauncherNote() string {
 	return "existing lefthook.yml does not call the engine launcher yet; run hooks through sh " + engineLauncherFile + " <args>"
 }
 
+// lefthookCallsEngineLauncher recognizes literal launcher paths and the managed
+// files substitution when deciding whether to show the launcher setup note.
 func lefthookCallsEngineLauncher(existing []byte) bool {
 	var parsed map[string]any
 	if err := yaml.Unmarshal(existing, &parsed); err != nil {
@@ -1301,7 +1303,7 @@ func lefthookCallsEngineLauncher(existing []byte) bool {
 	}
 	jobs := lefthookconfig.Jobs(parsed)
 	for i := 0; i < len(jobs) && i < maxLefthookJobs; i++ {
-		if strings.Contains(jobs[i].Run, engineLauncherFile) {
+		if strings.Contains(jobs[i].Run, engineLauncherFile) || runsManagedPush(jobs[i]) {
 			return true
 		}
 	}
@@ -1480,8 +1482,7 @@ func reconcileEvasionHook(ctx context.Context, s *adoptSession, vendored bool) e
 
 // activateGitHooks installs hooks through lefthook, or the fallback hook when lefthook
 // is unavailable. It never activates a lefthook.yml that praetor did not write: hook
-// commands are shell executed at the adopter's next commit. A dry run installs nothing and
-// records the hook the run would install (planHookActivation).
+// commands are shell executed at the adopter's next commit. A dry run records the planned hook without installing it.
 func (s *adoptSession) activateGitHooks(ctx context.Context, lefthookWritten bool) error {
 	if !lefthookWritten && !s.lefthookConfigIsPraetor(ctx) {
 		s.report.recordSkipped(lefthookFile, "existing lefthook.yml is not byte for byte a Praetor rendering adoption can activate; "+
@@ -1494,11 +1495,16 @@ func (s *adoptSession) activateGitHooks(ctx context.Context, lefthookWritten boo
 		return nil
 	}
 	hookPath := filepath.Join(hooksDir, preCommitHook)
+	bin, err := lefthookconfig.Binary(ctx, s.repoPath)
+	if err != nil {
+		return s.installFallbackHook(hookPath)
+	}
 	if s.opts.DryRun {
-		return s.planHookActivation(hookPath)
+		s.recordLefthookInstall(hookPath, fileExists(hookPath))
+		return nil
 	}
 	installed := fileExists(hookPath)
-	if _, err := util.RunCommand(ctx, s.repoPath, "lefthook", "install"); err == nil {
+	if _, err := util.RunCommand(ctx, s.repoPath, bin, "install"); err == nil {
 		if !fileExists(hookPath) {
 			s.report.addError("git hooks: lefthook install completed but %s was not created", hookPath)
 			return nil
@@ -1507,20 +1513,6 @@ func (s *adoptSession) activateGitHooks(ctx context.Context, lefthookWritten boo
 		return nil
 	}
 	return s.installFallbackHook(hookPath)
-}
-
-// planHookActivation records, in a dry run, the pre-commit hook activateGitHooks installs at
-// hookPath, and installs nothing: lefthook install when lefthook is on PATH, else the fallback
-// hook, which installFallbackHook plans without writing. Only running lefthook install shows
-// whether it succeeds; one that fails installs the fallback hook at the same path, so the planned
-// path and whether it is created or reconciled hold either way. The dry run used to skip hook
-// activation, so the hook the real run installs under .git/hooks was never previewed (#366).
-func (s *adoptSession) planHookActivation(hookPath string) error {
-	if _, err := exec.LookPath("lefthook"); err != nil {
-		return s.installFallbackHook(hookPath)
-	}
-	s.recordLefthookInstall(hookPath, fileExists(hookPath))
-	return nil
 }
 
 // recordLefthookInstall records the pre-commit hook lefthook install leaves at hookPath: created,

@@ -18,7 +18,14 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-const docstringsArgs = "docstrings check --pre-push"
+// A nonempty substitution bypasses Lefthook 2.2.2's HEAD-based push-file
+// estimate. Git supplies the one launcher path, including before it is staged.
+const (
+	docstringsArgs  = "docstrings check --pre-push"
+	docstringsFiles = "git ls-files --cached --others -- " + engineLauncherFile
+	docstringsRun   = "sh {files} " + docstringsArgs
+	managedPushName = "commands/docstrings"
+)
 
 // docstringsBridge describes how another hook runner can forward Git's ref updates.
 func docstringsBridge() string {
@@ -58,7 +65,7 @@ func (plan *pushMerge) publish(ctx context.Context, s *adoptSession, merged []by
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
-		s.report.addWarning("lefthook.yml: docstrings merge cancelled (%s). Review the changed configuration and rerun adopt.", err)
+		s.report.addWarning("lefthook.yml: docstrings merge cancelled (%q). Review the changed configuration and rerun adopt.", err.Error())
 		return false, nil
 	}
 	err := publishAdoptionMerge(ctx, s, lefthookFile, plan.existing, merged,
@@ -70,8 +77,14 @@ func (plan *pushMerge) publish(ctx context.Context, s *adoptSession, merged []by
 // prepare checks command identity independently of job names. Only the main
 // document is edited, even when pre-push is inherited from another file.
 func (plan *pushMerge) prepare(ctx context.Context, root string) ([]byte, error) {
-	plan.layers.TrackedOnly = true
-	jobs, found, err := plan.layers.EffectiveHook(ctx, root, plan.existing, "pre-push")
+	if err := plan.layers.Inspect(ctx, root, plan.existing); err != nil {
+		return nil, err
+	}
+	bin, err := lefthookconfig.Binary(ctx, root)
+	if err != nil {
+		return nil, fmt.Errorf("resolve lefthook: %w", err)
+	}
+	jobs, found, err := plan.layers.DumpHook(ctx, bin, nil, "pre-push")
 	if err != nil {
 		return nil, err
 	}
@@ -82,26 +95,73 @@ func (plan *pushMerge) prepare(ctx context.Context, root string) ([]byte, error)
 	if err != nil || covered {
 		return nil, err
 	}
-	return appendPushDocstrings(ctx, plan.existing)
+	edited, err := appendPushDocstrings(ctx, plan.existing)
+	if err != nil {
+		return nil, err
+	}
+	if err = plan.checkEdit(ctx, bin, edited); err != nil {
+		return nil, fmt.Errorf("pre-push/%s conflict after append: %w", managedPushName, err)
+	}
+	return edited, nil
 }
 
-// pushCoverageStatus requires the push command and stdin on the same enabled job.
-// Inspect every reader even when an earlier job already covers the pushed range.
-func pushCoverageStatus(jobs []lefthookconfig.Job) (bool, error) {
-	covered, occupied := false, false
-	for _, job := range jobs {
-		if job.UseStdin {
-			if err := checkPushReader(job, covered); err != nil {
-				return false, err
-			}
-			covered = true
-		}
-		occupied = occupied || job.Name == "commands/docstrings"
+// checkEdit requires the inserted command itself to survive every tracked override.
+func (plan *pushMerge) checkEdit(ctx context.Context, bin string, edited []byte) error {
+	jobs, _, err := plan.layers.DumpHook(ctx, bin, edited, "pre-push")
+	if err != nil {
+		return err
 	}
-	if occupied && !covered {
+	if _, err := pushCoverageStatus(jobs); err != nil {
+		return err
+	}
+	for _, job := range jobs {
+		if job.Name == managedPushName && job.UseStdin && runsManagedPush(job) {
+			return nil
+		}
+	}
+	return errors.New("merged hook lacks the managed command with use_stdin")
+}
+
+// runsManagedPush admits exactly one files substitution. Any other files command
+// can return an empty list or substitute a different program.
+func runsManagedPush(job lefthookconfig.Job) bool {
+	return job.Run == docstringsRun && job.Files == docstringsFiles
+}
+
+// pushCoverageStatus checks every reader before returning a coverage verdict.
+func pushCoverageStatus(jobs []lefthookconfig.Job) (bool, error) {
+	var reader bool
+	var conflict error
+	occupied := false
+	for _, job := range jobs {
+		occupied = occupied || job.Name == managedPushName
+
+		if !job.UseStdin {
+			continue
+		}
+		if conflict == nil {
+			conflict = checkPushReader(job, reader)
+		}
+		reader = true
+	}
+	if gap := legacyPushGap(jobs); gap != nil || conflict != nil {
+		return false, errors.Join(gap, conflict)
+	}
+	if occupied && !reader {
 		return false, errors.New("another job uses the docstrings name")
 	}
-	return covered, nil
+	return reader, nil
+}
+
+// legacyPushGap gives the replacement even when another job also reads stdin.
+func legacyPushGap(jobs []lefthookconfig.Job) error {
+	for _, job := range jobs {
+		if job.Files == "" && runsDocstrings(job.Run) {
+			return fmt.Errorf("pre-push job %q can be skipped when Lefthook estimates no pushed files (other branch or deletions only). "+
+				"Replace its body with {use_stdin: true, files: %s, run: '%s'}", job.Name, docstringsFiles, docstringsRun)
+		}
+	}
+	return nil
 }
 
 // docstringsMention selects a diagnostic only. It never grants coverage.
@@ -109,12 +169,12 @@ var docstringsMention = regexp.MustCompile(`\bdocstrings\s+check\b`)
 
 // checkPushReader distinguishes a changed check from an uncertain or competing stdin reader.
 func checkPushReader(job lefthookconfig.Job, covered bool) error {
-	plain := runsDocstrings(job.Run)
+	plain := runsManagedPush(job) || (job.Files == "" && runsDocstrings(job.Run))
 	if !plain && docstringsMention.MatchString(job.Run+job.RejectedRun) {
 		return fmt.Errorf("pre-push job %q requests use_stdin with a non-plain docstrings call. "+
 			"Review the command, job options and enclosing groups", job.Name)
 	}
-	if !plain || covered || job.UncertainStdin {
+	if !plain || covered {
 		return fmt.Errorf("pre-push job %q requests use_stdin. "+
 			"Lefthook 2.2.2 replays stdin sequentially, but parallel readers can race. "+
 			"Review stdin delivery before adding commands/docstrings", job.Name)

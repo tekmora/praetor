@@ -27,8 +27,8 @@ type Job struct {
 	RejectedRun string
 	// UseStdin reports whether the job can read Git's hook input, even conditionally.
 	UseStdin bool
-	// UncertainStdin marks an effective reader whose input delivery is unproven.
-	UncertainStdin bool
+	// Files is the command supplying the merged job’s {files} substitution.
+	Files string
 }
 
 // Path names the job as hook/kind/name, such as pre-commit/commands/gofmt.
@@ -89,6 +89,7 @@ func appendMapJobs(jobs []Job, hook, kind string, group any) []Job {
 		job := Job{Hook: hook, Name: kind + "/" + names[i], UseStdin: usesStdin(body)}
 		if kind == "commands" {
 			job.Run = field(body, "run")
+			job.Files = field(body, "files")
 		}
 		jobs = append(jobs, job)
 	}
@@ -104,7 +105,7 @@ func appendListJobs(jobs []Job, hook string, list any) []Job {
 	for i := 0; i < len(entries) && len(jobs) < MaxJobs; i++ {
 		entry := asMap(entries[i])
 		jobs = append(jobs, Job{
-			Hook: hook, Name: listJobName(entry, i), Run: listJobRun(entry),
+			Hook: hook, Name: listJobName(entry, i), Run: listJobRun(entry), Files: field(entry, "files"),
 			UseStdin: entry["group"] == nil && usesStdin(entry),
 		})
 	}

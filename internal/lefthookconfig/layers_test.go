@@ -21,10 +21,12 @@ func TestInspectionTrackedOnly(t *testing.T) {
 	const path = "base.yml"
 	main := []byte("extends: [base.yml]\n")
 	writeLayer(t, filepath.Join(root, path), "pre-push: {commands: {refs: {run: cat, use_stdin: true}}}\n")
-	in := Inspection{TrackedOnly: true}
-	jobs, found, err := in.EffectiveHook(t.Context(), root, main, "pre-push")
-	if err != nil || found || len(jobs) != 0 || !slices.Equal(in.Untracked, []string{path}) {
-		t.Fatalf("untracked: %+v, found %t, ignored %q, err %v", jobs, found, in.Untracked, err)
+	in := Inspection{}
+	writeLayer(t, filepath.Join(root, "lefthook.yml"), string(main))
+	testsupport.RunFixtureGit(t, root, []string{"add", "lefthook.yml"})
+	err := in.Inspect(t.Context(), root, main)
+	if err != nil || in.files[path] != nil || !slices.Equal(in.Untracked, []string{path}) {
+		t.Fatalf("untracked: ignored %q, err %v", in.Untracked, err)
 	}
 	if err := in.Verify(t.Context(), root); err != nil {
 		t.Fatal(err)
@@ -39,9 +41,9 @@ func TestInspectionTrackedOnly(t *testing.T) {
 // assertTrackedReader confirms that a fresh inspection clears both ignored paths and old snapshots.
 func assertTrackedReader(t *testing.T, in *Inspection, root string, main []byte) {
 	t.Helper()
-	jobs, found, err := in.EffectiveHook(t.Context(), root, main, "pre-push")
-	if err != nil || !found || len(jobs) != 1 || !jobs[0].UseStdin || len(in.Untracked) != 0 {
-		t.Fatalf("tracked: %+v, found %t, ignored %q, err %v", jobs, found, in.Untracked, err)
+	err := in.Inspect(t.Context(), root, main)
+	if err != nil || !strings.Contains(string(in.files["base.yml"]), "use_stdin: true") || len(in.Untracked) != 0 {
+		t.Fatalf("tracked: ignored %q, err %v", in.Untracked, err)
 	}
 	if err := in.Verify(t.Context(), root); err != nil {
 		t.Fatal(err)
@@ -56,7 +58,10 @@ func TestInspectionVerify(t *testing.T) {
 			writeLayer(t, filepath.Join(root, "base.yml"), "{}\n")
 			var in Inspection
 			main := []byte("extends: [base.yml, missing.yml]\n")
-			if _, _, err := in.EffectiveHook(t.Context(), root, main, "pre-push"); err != nil {
+			testsupport.InitGitRepoWithOrigin(t, root, "")
+			writeLayer(t, filepath.Join(root, "lefthook.yml"), string(main))
+			testsupport.RunFixtureGit(t, root, []string{"add", "."})
+			if err := in.Inspect(t.Context(), root, main); err != nil {
 				t.Fatal(err)
 			}
 			if err := in.Verify(t.Context(), root); err != nil {
@@ -135,10 +140,12 @@ func TestTrackedLayerRefusals(t *testing.T) {
 			if filepath.Ext(tc.path) == ".jsonc" {
 				testsupport.RunFixtureGit(t, root, []string{"add", "--", tc.path})
 			}
-			in := Inspection{TrackedOnly: true}
-			jobs, found, err := in.EffectiveHook(t.Context(), root, []byte(tc.main), "pre-push")
-			if err == nil || !strings.Contains(err.Error(), tc.want) || found || len(jobs) != 0 {
-				t.Fatalf("want %q, got %+v, found %t, err %v", tc.want, jobs, found, err)
+			in := Inspection{}
+			writeLayer(t, filepath.Join(root, "lefthook.yml"), tc.main)
+			testsupport.RunFixtureGit(t, root, []string{"add", "lefthook.yml"})
+			err := in.Inspect(t.Context(), root, []byte(tc.main))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want %q, got %v", tc.want, err)
 			}
 		})
 	}

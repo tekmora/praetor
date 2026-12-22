@@ -5,6 +5,7 @@
 package adopt
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -35,6 +36,8 @@ func TestAdoptDocstringsMerge(t *testing.T) {
 	path := filepath.Join(root, lefthookFile)
 	original := crlfText(customPush + "post-commit:\n  commands:\n    notify: {run: make notify}\n")
 	mustWrite(t, path, original)
+	stageAdoptPaths(t, root, lefthookFile)
+	stubAppend(t, recordedDumps(t)["missing"])
 	opts := AdoptOptions{Path: root, LockSourceRoot: newAdoptLockSource(t), DryRun: true}
 	preview := adoptPush(t, opts)
 	if !hasAction(preview, lefthookFile, actionMerge) || !strings.Contains(lefthookDetails(preview), "docstrings") {
@@ -48,6 +51,7 @@ func TestAdoptDocstringsMerge(t *testing.T) {
 	got := mustRead(t, path)
 	assertPushMerge(t, rep, got)
 	opts.Force = true
+	stageAdoptPaths(t, root, lefthookFile)
 	again := adoptPush(t, opts)
 	if hasAction(again, lefthookFile, actionMerge) || mustRead(t, path) != got || installedHook(t, root) != "none" {
 		t.Fatal("repeat adoption changed or activated repository hooks")
@@ -66,18 +70,22 @@ func assertPushMerge(t *testing.T, rep *AdoptReport, got string) {
 		t.Fatal(err)
 	}
 	job := decodedJob(t, parsed, "pre-push", "docstrings")
-	if job["use_stdin"] != true || job["run"] != pushCheck {
+	if job["use_stdin"] != true || job["run"] != alwaysRun || job["files"] != alwaysFiles {
 		t.Fatalf("wrong docstrings job: %v", job)
 	}
 }
 
-// TestAdoptDocstringsEffective checks direct, inherited and local jobs under repository names.
+// TestAdoptDocstringsEffective preserves legacy commands and explains their push gap.
 func TestAdoptDocstringsEffective(t *testing.T) {
 	const own = pushCoverage
 	for _, tc := range []struct {
 		name, main string
 		files      map[string]string
 	}{
+		{"numeric zero check", strings.Replace(pushCoverage, "stdin: true", "stdin: 0", 1), nil},
+		{"ambiguous check", strings.Replace(pushCoverage, "stdin: true", "stdin: 'false'", 1), nil},
+		{"forwarding off", customPush + "    manual: {run: praetorctl docstrings check --pre-push, use_stdin: false}\n", nil},
+		{"no forwarding", customPush + "    manual: {run: praetorctl docstrings check --pre-push}\n", nil},
 		{"own", own, nil},
 		{"allowed fields", own + "      fail_text: fix docs\n      timeout: 15s\n      skip: false\n      only: true\n", nil},
 		{"trim horizontal and newline", customPush + "    own: {run: \"  \\t" + pushCheck + "\\n\\t \", use_stdin: true}\n", nil},
@@ -99,8 +107,11 @@ func TestAdoptDocstringsEffective(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			root, rep := trackedPush(t, tc.main, tc.files)
 			assertLefthookKept(t, root, rep, tc.main)
-			if strings.Contains(strings.Join(rep.Warnings, "\n"), pushCheck) {
-				t.Fatalf("existing check needs no bridge: %v", rep.Warnings)
+			warning := strings.Join(rep.Warnings, "\n")
+			for _, want := range []string{"other branch", "deletions only", alwaysRun, alwaysFiles, "use_stdin: true", pushCheck} {
+				if !strings.Contains(warning, want) {
+					t.Errorf("missing replacement %q in %v", want, rep.Warnings)
+				}
 			}
 			for path, body := range tc.files {
 				if mustRead(t, filepath.Join(root, path)) != body {
@@ -117,9 +128,9 @@ func TestAdoptDocstringsMissing(t *testing.T) {
 		name, main string
 		files      map[string]string
 	}{
+		{"quoted false", strings.Replace("pre-push:\n  commands:\n    refs: {run: read-refs, use_stdin: true}\n", "stdin: true", "stdin: 'false'", 1), nil},
+		{"ambiguous zero", strings.Replace("pre-push:\n  commands:\n    refs: {run: read-refs, use_stdin: true}\n", "stdin: true", "stdin: 0", 1), nil},
 		{"list", "pre-push:\n  jobs:\n    - run: make verify\n", nil},
-		{"no forwarding", customPush + "    manual: {run: praetorctl docstrings check --pre-push}\n", nil},
-		{"forwarding off", customPush + "    manual: {run: praetorctl docstrings check --pre-push, use_stdin: false}\n", nil},
 		{"parent stdin", customPush + "  jobs: [{use_stdin: true, group: {jobs: [{run: make lint}]}}]\n", nil},
 		{"TOML local", customPush, map[string]string{"lefthook-local.toml": "[pre-push.commands.other]\nrun = 'make lint'\n"}},
 		{"JSON local", customPush, map[string]string{"lefthook-local.json": `{"pre-push":{"commands":{"other":{"run":"make lint"}}}}`}},
@@ -141,7 +152,7 @@ func TestAdoptDocstringsMissing(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			root, rep := trackedPush(t, tc.main, tc.files)
 			got := mustRead(t, filepath.Join(root, lefthookFile))
-			if !hasAction(rep, lefthookFile, actionMerge) || strings.Count(got, pushCheck) != 1 || !strings.Contains(got, "use_stdin: true") {
+			if !hasAction(rep, lefthookFile, actionMerge) || strings.Count(got, alwaysRun) != 1 || !strings.Contains(got, "use_stdin: true") {
 				t.Fatalf("missing managed job: %s", got)
 			}
 			// A commands map can precede a jobs list. Remove just the inserted job
@@ -210,6 +221,9 @@ func trackedPush(t *testing.T, main string, files map[string]string) (string, *A
 		mustWrite(t, filepath.Join(root, path), body)
 	}
 	stageAdoptPaths(t, root, ".")
+	if record := recordedDumps(t)[t.Name()]; record != nil {
+		stubAppend(t, record)
+	}
 	return root, adoptPush(t, AdoptOptions{Path: root, LockSourceRoot: newAdoptLockSource(t)})
 }
 
@@ -222,14 +236,10 @@ func TestAdoptDocstringsStdin(t *testing.T) {
 	}{
 		{"root", reader, "refs", nil},
 		{"unrelated filename", strings.Replace(reader, "read-refs", "cat docstrings.txt", 1), "refs", nil},
-		{"ambiguous check", strings.Replace(pushCoverage, "stdin: true", "stdin: 'false'", 1), "coverage", nil},
-		{"numeric zero check", strings.Replace(pushCoverage, "stdin: true", "stdin: 0", 1), "coverage", nil},
 		{"already covered", pushCoverage + "  scripts:\n    second.sh: {use_stdin: true}\n", "second.sh", nil},
 		{"two checks", pushCoverage + "    - {name: second, run: " + pushCheck + ", use_stdin: true}\n", "second", nil},
 		{"string true", strings.Replace(reader, "stdin: true", "stdin: 'true'", 1), "refs", nil},
 		{"integer one", strings.Replace(reader, "stdin: true", "stdin: 1", 1), "refs", nil},
-		{"ambiguous zero", strings.Replace(reader, "stdin: true", "stdin: 0", 1), "refs", nil},
-		{"quoted false", strings.Replace(reader, "stdin: true", "stdin: 'false'", 1), "refs", nil},
 		{"extended", "extends: [base.yml]\n" + customPush, "refs", map[string]string{"base.yml": reader}},
 		{"local", customPush, "refs", map[string]string{"lefthook-local.yml": reader}},
 		{"script", customPush + "  scripts:\n    refs.sh: {use_stdin: true}\n", "refs.sh", nil},
@@ -239,6 +249,9 @@ func TestAdoptDocstringsStdin(t *testing.T) {
 			root, rep := trackedPush(t, tc.main, tc.files)
 			assertLefthookKept(t, root, rep, tc.main)
 			warning := strings.Join(rep.Warnings, "\n")
+			if tc.name == "two checks" && !strings.Contains(warning, alwaysRun) {
+				t.Fatalf("missing replacement alongside conflict: %s", warning)
+			}
 			for _, want := range []string{tc.reader, "use_stdin", "sequential", "parallel", "commands/docstrings", pushCheck} {
 				if !strings.Contains(warning, want) {
 					t.Errorf("missing %q in %s", want, warning)
@@ -305,6 +318,7 @@ func TestAdoptDocstringsUntracked(t *testing.T) {
 			mustWrite(t, filepath.Join(root, lefthookFile), "extends: [base.yml]\n"+customPush)
 			stageAdoptPaths(t, root, lefthookFile)
 			mustWrite(t, filepath.Join(root, tc.path), tc.body)
+			stubAppend(t, recordedDumps(t)["missing"])
 			rep := adoptPush(t, AdoptOptions{Path: root, LockSourceRoot: newAdoptLockSource(t)})
 			warning := strings.Join(rep.Warnings, "\n")
 			if !hasAction(rep, lefthookFile, actionMerge) || !strings.Contains(warning, "untracked") || !strings.Contains(warning, tc.path) || mustRead(t, filepath.Join(root, tc.path)) != tc.body {
@@ -334,6 +348,7 @@ func TestAdoptDocstringsLayerChange(t *testing.T) {
 			if tc.name == "staged local" {
 				mustWrite(t, filepath.Join(root, tc.path), tc.body)
 			}
+			stubAppend(t, recordedDumps(t)["missing"])
 			plan := pushMerge{existing: []byte(main)}
 			merged, err := plan.prepare(t.Context(), root)
 			if err != nil || merged == nil {
@@ -453,9 +468,20 @@ func TestPushPlainCall(t *testing.T) {
 // assertUncoveredPush checks both safe insertion and refusal to add a second reader.
 func assertUncoveredPush(t *testing.T, fields string) {
 	t.Helper()
-	root := t.TempDir()
+	root := newTestRepo(t, "conditional")
 	for _, stdin := range []bool{true, false} {
 		main := fmt.Sprintf("%s    own: {%s, use_stdin: %t}\n", customPush, fields, stdin)
+		mustWrite(t, filepath.Join(root, lefthookFile), main)
+		stageAdoptPaths(t, root, lefthookFile)
+		var config map[string]any
+		if err := yaml.Unmarshal([]byte(main), &config); err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stubAppend(t, data)
 		plan := pushMerge{existing: []byte(main)}
 		got, err := plan.prepare(t.Context(), root)
 		if stdin {

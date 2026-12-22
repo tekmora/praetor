@@ -174,7 +174,8 @@ func TestLefthookRendering_Positive_FoldsWithoutChangingValues(t *testing.T) {
 		}
 		decodedCommands(t, prior, "pre-push")["docstrings"] = map[string]any{
 			"use_stdin": true,
-			"run":       lefthookGovernedCommand("docstrings check --pre-push"),
+			"files":     alwaysFiles,
+			"run":       alwaysRun,
 		}
 		injectDecodedJob(prior, "pre-push", "merge-check", map[string]any{
 			"run":       mergeCheckPrePushCommand(),

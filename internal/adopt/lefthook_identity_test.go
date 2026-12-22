@@ -47,6 +47,7 @@ func adoptLefthookFixtureOrStep(t *testing.T, name, lefthook string, force, whol
 	t.Helper()
 	repoPath := newTestRepo(t, name)
 	mustWrite(t, filepath.Join(repoPath, lefthookFile), lefthook)
+	stageAdoptPaths(t, repoPath, lefthookFile)
 	rep, err := adoptOrStep(t, AdoptOptions{LockSourceRoot: newAdoptLockSource(t), Path: repoPath, Force: force}, whole, reconcileGitHooks)
 	if err != nil {
 		t.Fatalf("Adopt: %v", err)
@@ -105,6 +106,7 @@ func TestAdopt_Positive_CRLFPriorLefthookMigratedAndActivated(t *testing.T) {
 // edit and old commands survive, and adoption never activates it.
 func TestAdopt_Negative_EditedPriorLefthookPreserved(t *testing.T) {
 	edited := string(readPriorLefthookFixtures(t)["root-go.lefthook.yml"]) + "# local edit\n"
+	stubAppend(t, recordedDumps(t)["missing"])
 	repoPath, rep := adoptLefthookFixture(t, "edited-prior", edited, false)
 	if got := mustRead(t, filepath.Join(repoPath, lefthookFile)); strings.Replace(got, lefthookDocstringsJob(), "", 1) != edited ||
 		!strings.Contains(got, lefthookDocstringsJob()) {

@@ -7,51 +7,40 @@ package lefthookconfig
 import (
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 
 	"github.com/cordanaLLM/praetor/internal/contextopt"
+	"github.com/cordanaLLM/praetor/internal/strictjson"
 )
 
-// mergedJobs resolves named overrides before using the same job reader as the raw config.
-func mergedJobs(layers []map[string]any, hook string) ([]Job, bool, error) {
-	commands := map[string]any{}
-	scripts := map[string]any{}
-	section := map[string]any{}
-	found := false
-	for _, layer := range layers {
-		raw, exists := layer[hook]
-		if !exists {
-			continue
-		}
-		found = true
-		body := asMap(raw)
-		group, jobs, err := hookCommands(body)
-		if err != nil {
-			return nil, false, fmt.Errorf("%s: %w", hook, err)
-		}
-		incoming := asMap(body["scripts"])
-		if len(commands)+len(scripts)+len(group)+len(incoming)+len(jobs) > MaxJobs {
-			return nil, false, fmt.Errorf("too many %s jobs", hook)
-		}
-		overlayNamed(commands, group)
-		overlayNamed(scripts, incoming)
-		if err := overlayList(section, jobs); err != nil {
-			return nil, false, fmt.Errorf("%s: %w", hook, err)
-		}
+// dumpJobs reads only the hook Lefthook actually produced. An empty hook is
+// distinct from one absent from the dump, and neither proves coverage.
+func dumpJobs(data []byte, hook string) ([]Job, bool, error) {
+	var config map[string]any
+	opts := strictjson.Options{MaxBytes: contextopt.MaxSourceBytes, MaxDepth: MaxJobs*3 + 4, Names: strictjson.ExactNames}
+	if err := strictjson.Decode(data, &config, opts); err != nil {
+		return nil, false, fmt.Errorf("invalid lefthook dump JSON: %w", err)
 	}
-	return commandJobs(hook, commands, scripts, groupJobs(section), found)
+	if config == nil {
+		return nil, false, errors.New("invalid lefthook dump JSON object")
+	}
+	raw, found := config[hook]
+	if !found {
+		return nil, false, nil
+	}
+	body := asMap(raw)
+	if asMap(config["templates"])["files"] != nil {
+		return nil, false, errors.New("custom Lefthook template overrides {files}")
+	}
+	commands, entries, err := hookCommands(body)
+	if err != nil {
+		return nil, false, fmt.Errorf("%s: %w", hook, err)
+	}
+	return commandJobs(hook, commands, asMap(body["scripts"]), entries)
 }
 
-// overlayNamed retains fields omitted from overrides of commands and scripts.
-func overlayNamed(dest, incoming map[string]any) {
-	for name, job := range incoming {
-		dest[name] = overlayJob(asMap(dest[name]), asMap(job))
-	}
-}
-
-// hookCommands validates hook containers before merging their contents.
+// hookCommands validates hook containers in a merged dump.
 func hookCommands(section map[string]any) (map[string]any, []any, error) {
 	if section == nil || !unconditional(section) {
 		return nil, nil, errors.New("invalid or disabled hook, or conditional execution")
@@ -67,12 +56,6 @@ func hookCommands(section map[string]any) (map[string]any, []any, error) {
 	return group, jobs, nil
 }
 
-// listOverlay pairs one hook or group with its incoming sibling list.
-type listOverlay struct {
-	group    map[string]any
-	incoming []any
-}
-
 // groupJobs reads the list shared by a hook and each of its nested groups.
 func groupJobs(group map[string]any) []any {
 	jobs, ok := group["jobs"].([]any)
@@ -82,69 +65,16 @@ func groupJobs(group map[string]any) []any {
 	return jobs
 }
 
-// overlayList mirrors Lefthook's mergeJobsSlice with a queue. Each incoming job
-// can enqueue at most one group, so the budget covers the root and MaxJobs children.
-func overlayList(section map[string]any, jobs []any) error {
-	queue := []listOverlay{{section, jobs}}
-	remaining := MaxJobs
-	for i := 0; i < len(queue) && i <= MaxJobs; i++ {
-		list := queue[i]
-		if len(list.incoming) > remaining || len(groupJobs(list.group)) > MaxJobs {
-			return errors.New("too many nested job overrides")
-		}
-		remaining -= len(list.incoming)
-		queue = list.merge(queue)
-		if len(groupJobs(list.group)) > MaxJobs {
-			return errors.New("too many merged jobs")
-		}
-	}
-	return nil
-}
-
-// merge indexes inherited siblings only. A matching group keeps its children
-// until their own overrides are applied, even when the new group has no jobs.
-func (list listOverlay) merge(queue []listOverlay) []listOverlay {
-	entries := groupJobs(list.group)
-	index := make(map[string]map[string]any, len(entries))
-	for _, entry := range entries {
-		job := asMap(entry)
-		index[field(job, "name")] = job
-	}
-	for _, entry := range list.incoming {
-		job := asMap(entry)
-		name := field(job, "name")
-		base := index[name]
-		if name == "" || base == nil {
-			entries = append(entries, entry)
-			continue
-		}
-		inherited := asMap(base["group"])
-		override := asMap(job["group"])
-		overlayJob(base, job)
-		if inherited != nil && override != nil {
-			queue = append(queue, listOverlay{inherited, groupJobs(override)})
-			base["group"] = inherited
-		}
-	}
-	list.group["jobs"] = entries
-	return queue
-}
-
-// unconditional accepts explicit enablement, but no filters, alternate working
-// directory or interactive input that could replace Git's stdin.
+// unconditional permits only known hook options that do not restrict execution.
 func unconditional(body map[string]any) bool {
-	if skip := body["skip"]; skip != nil && skip != false {
-		return false
-	}
-	if only := body["only"]; only != nil && only != true {
-		return false
-	}
-	for _, key := range [...]string{"glob", "tags", "root", "files", "exclude", "file_types", "exclude_tags"} {
-		if body[key] != nil {
-			return false
-		}
-	}
-	return body["interactive"] == nil || body["interactive"] == false
+	return onlyKeys(body, "commands", "scripts", "jobs", "parallel", "follow", "skip", "only") && enabled(body)
+}
+
+// enabled accepts explicit enablement and the default without filters.
+func enabled(body map[string]any) bool {
+	skip, hasSkip := body["skip"]
+	only, hasOnly := body["only"]
+	return (!hasSkip || skip == false) && (!hasOnly || only == true)
 }
 
 // effectiveChildren refuses ambiguous jobs before following group edges. Lefthook
@@ -177,34 +107,23 @@ func onlyKeys(body map[string]any, keys ...string) bool {
 // Lefthook appends args to run and passes a group wrapper's env to its children.
 func plainJob(job map[string]any) bool {
 	if _, grouped := job["group"]; grouped {
-		return onlyKeys(job, "name", "group")
+		return onlyKeys(job, "name", "group") && onlyKeys(asMap(job["group"]), "jobs", "parallel")
 	}
-	if skip, set := job["skip"]; set && skip != false {
-		return false
-	}
-	if only, set := job["only"]; set && only != true {
-		return false
-	}
-	return onlyKeys(job, "name", "run", "use_stdin", "skip", "only", "fail_text", "timeout")
+	return enabled(job) && onlyKeys(job, "name", "run", "use_stdin", "skip", "only", "fail_text", "timeout", "files")
 }
 
-// filterRun keeps the original text for diagnostics and reserves stdin even for a rejected call.
+// filterRun preserves the rejected text for diagnostics. Admission of a files
+// command depends on the exact pair of files and run, checked by the caller.
 func (j *Job) filterRun(body map[string]any, filtered bool) {
-	if filtered {
+	if filtered || (j.UseStdin && body["use_stdin"] != true) {
 		j.RejectedRun = field(body, "run")
 		j.Run = ""
-	}
-	// A possible reader can prevent insertion without proving stdin delivery.
-	switch body["use_stdin"] {
-	case true, "true", 1, int64(1):
-	default:
-		j.UncertainStdin = j.UseStdin
 	}
 }
 
 // commandJobs exposes only unconditional run lines, while keeping every possible
 // stdin reader. Filters on a group apply to all its descendants.
-func commandJobs(hook string, commands, scripts map[string]any, entries []any, found bool) ([]Job, bool, error) {
+func commandJobs(hook string, commands, scripts map[string]any, entries []any) ([]Job, bool, error) {
 	if len(commands)+len(scripts)+len(entries) > MaxJobs {
 		return nil, false, fmt.Errorf("too many %s jobs", hook)
 	}
@@ -235,21 +154,5 @@ func commandJobs(hook string, commands, scripts map[string]any, entries []any, f
 	for i, entry := range entries {
 		jobs[offset+i].filterRun(asMap(entry), filtered[i])
 	}
-	return jobs, found, nil
-}
-
-// overlayJob keeps inherited fields when an override changes only part of a named job.
-func overlayJob(base, override map[string]any) map[string]any {
-	if base == nil {
-		return override
-	}
-	prior := field(base, "run")
-	maps.Copy(base, override)
-	if run := field(override, "run"); strings.Contains(run, "{cmd}") {
-		// Avoid expanding an unbounded template. Keep the placeholder visible to the caller.
-		if len(prior) <= (contextopt.MaxSourceBytes-len(run))/strings.Count(run, "{cmd}") {
-			base["run"] = strings.ReplaceAll(run, "{cmd}", prior)
-		}
-	}
-	return base
+	return jobs, true, nil
 }

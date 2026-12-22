@@ -63,7 +63,8 @@ pre-push:
         ~/go/bin >&2; exit 1; fi
     docstrings:
       use_stdin: true
-      run: sh .config/lefthook/engine.sh docstrings check --pre-push
+      files: git ls-files --cached --others -- .config/lefthook/engine.sh
+      run: sh {files} docstrings check --pre-push
     merge-check:
       use_stdin: true
       run: >-
