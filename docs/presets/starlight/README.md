@@ -123,6 +123,13 @@ critical advisory that `.config/security/npm-audit-exceptions.json` does not nam
 with a reason and an unexpired date; the file currently names none. Run
 `npm audit --package-lock-only` here before you commit a changed lock.
 
+Three `overrides` in `package.json` lift packages below Astro. The one for `css-select` gives
+`svgo` version 7.0.0, the first that works with the repaired `domutils` 4. The preset itself never
+runs `svgo`. If you add Astro's SVG optimizer, know that this release matches some elements wrongly: a selector such as
+`g:has(> g:not(.a) rect)` also takes the inner group. The fix is in the css-select repository and
+not released yet. `overrides` is an npm field: pnpm and Yarn 1 read their own and would install the
+older packages, so keep `npm ci` or carry the entries over.
+
 The preset targets Astro 7 and Starlight 0.43. It requires Node.js 22.23.4 or newer.
 `astro.config.mjs` sets `scopedStyleStrategy` to `where` to preserve the selector specificity
 of earlier Starlight releases. The content collection is configured in

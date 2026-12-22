@@ -549,7 +549,7 @@ jobs:
         id: changed
         uses: ./.github/actions/changed-paths
         with:
-          paths: "docs/presets .github/workflows/ci.yml internal/seo internal/adopt internal/managedasset tools/markdownlint cmd/standardsctl tools/figures"
+          paths: "docs/presets .github/workflows/ci.yml internal/seo internal/adopt internal/managedasset tools/markdownlint cmd/standardsctl tools/figures scripts/check_preset_selectors.mjs"
 
       - name: Setup Python Toolchain
         if: steps.changed.outputs.run == 'true'

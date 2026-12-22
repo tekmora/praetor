@@ -19,13 +19,31 @@ const element = (name, children = []) => {
 const leaf = element('p');
 const root = element('div', [leaf]);
 
-for (const [kind, select] of [
-  ['import', await import(pathToFileURL(require.resolve('css-select')).href)],
-  ['require', require('css-select')],
-]) {
-  const found = select.selectAll('div > p.a:first-child', [root]);
-  if (found.length !== 1 || found[0] !== leaf || select.selectOne('p', [root]) !== leaf || !select.is(leaf, 'p')) {
-    throw new Error(`css-select (${kind}) does not find the element with its default adapter`);
+// finds reports whether a css-select module finds the one element with its default adapter; a TypeError counts as no.
+const finds = (select) => {
+  try {
+    const found = select.selectAll('div > p.a:first-child', [root]);
+    return found.length === 1 && found[0] === leaf && select.selectOne('p', [root]) === leaf && select.is(leaf, 'p');
+  } catch (error) {
+    console.error(`  ${error}`);
+    return false;
+  }
+};
+
+const select = require('css-select');
+// Planted modules first: a check that takes one of these for sound says nothing about the installed one.
+const planted = {
+  'throws like css-select 6 on domutils 4': { ...select, selectAll: () => { throw new TypeError('planted: adapter.isTag is not a function'); } },
+  'finds nothing': { ...select, selectAll: () => [] },
+  'finds another element': { ...select, selectOne: () => root },
+  'matches nothing': { ...select, is: () => false },
+};
+for (const [name, broken] of Object.entries(planted)) {
+  if (finds(broken)) throw new Error(`this check accepts a css-select that ${name}`);
+}
+for (const [kind, installed] of [['import', await import(pathToFileURL(require.resolve('css-select')).href)], ['require', select]]) {
+  if (!finds(installed)) {
+    throw new Error(`css-select (${kind}) does not work with the domutils installed beside it: move the overrides in package.json together`);
   }
 }
-console.log('css-select: default adapter works');
+console.log('css-select: default adapter works, four planted faults refused');
