@@ -419,6 +419,8 @@ func plantCanary(dir, tmp string, git Git) (string, error) {
 	return git(tmp, commit, "hash-object", "-t", "commit", "-w", "--stdin")
 }
 
+const logTraceName = "log-events"
+
 // ScanHistory requires the synthetic finding and Git's own successful log exit in the same scan.
 func ScanHistory(dir string, git Git, scan HistoryScan) (findings []Finding, err error) {
 	if err := VerifyHistory(dir, git); err != nil {
@@ -433,11 +435,16 @@ func ScanHistory(dir string, git Git, scan HistoryScan) (findings []Finding, err
 		return nil, err
 	}
 	defer func() { err = errors.Join(err, os.RemoveAll(tmp)) }()
+	root, err := os.OpenRoot(tmp)
+	if err != nil {
+		return nil, fmt.Errorf("open history scan directory: %w", err)
+	}
+	defer func() { err = errors.Join(err, root.Close()) }()
 	commit, err := plantCanary(dir, tmp, git)
 	if err != nil {
 		return nil, fmt.Errorf("plant history canary: %w", err)
 	}
-	trace := filepath.Join(tmp, "log-events")
+	trace := filepath.Join(tmp, logTraceName)
 	env := append(GitEnvironment(), "GIT_ALTERNATE_OBJECT_DIRECTORIES="+strconv.Quote(filepath.Join(tmp, "objects")),
 		"GIT_ATTR_SOURCE="+commit, "GIT_TRACE2_EVENT="+trace)
 	findings, err = scan(strings.TrimSuffix(opts, " --")+" "+commit+" --", env)
@@ -448,7 +455,7 @@ func ScanHistory(dir string, git Git, scan HistoryScan) (findings []Finding, err
 	if err != nil {
 		return nil, err
 	}
-	if err = verifyLogExit(trace); err != nil {
+	if err = verifyLogExit(root); err != nil {
 		return nil, err
 	}
 	return findings, nil
@@ -491,9 +498,21 @@ func (log *logExit) observe(line []byte) error {
 	return nil
 }
 
+// openLogTrace rejects links and confines the open even if the entry changes after Lstat.
+func openLogTrace(root *os.Root) (*os.File, error) {
+	info, err := root.Lstat(logTraceName)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("expected a regular file")
+	}
+	return root.Open(logTraceName)
+}
+
 // verifyLogExit requires positive completion even if Git emitted the canary before dying.
-func verifyLogExit(path string) (err error) {
-	file, err := os.Open(path)
+func verifyLogExit(root *os.Root) (err error) {
+	file, err := openLogTrace(root)
 	if err != nil {
 		return fmt.Errorf("missing git log completion trace: %w", err)
 	}

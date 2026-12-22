@@ -7,6 +7,9 @@ package rules_test
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -203,6 +206,102 @@ func TestJudge_3D(t *testing.T) {
 			t.Errorf("expected 1 stale entry, got %d", len(res.Stale))
 		}
 	})
+}
+
+// scanWithTrace lets the scanner fixture control the trace while returning a valid canary.
+func scanWithTrace(t *testing.T, prepare func(string)) error {
+	t.Helper()
+	git := func(_, _ string, args ...string) (string, error) {
+		if slices.Equal(args, []string{"rev-parse", "--is-shallow-repository"}) {
+			return "false", nil
+		}
+		return "fixture", nil
+	}
+	_, err := rules.ScanHistory(t.TempDir(), git, func(_ string, env []string) ([]rules.Finding, error) {
+		for _, setting := range env {
+			if trace, ok := strings.CutPrefix(setting, "GIT_TRACE2_EVENT="); ok {
+				prepare(trace)
+				return []rules.Finding{{
+					Commit: "fixture", File: rules.CanaryFile, RuleID: "generic-api-key", StartLine: 1,
+				}}, nil
+			}
+		}
+		return nil, errors.New("scanner received no trace destination")
+	})
+	return err
+}
+
+const successfulLog = `{"event":"cmd_name","name":"log","sid":"test"}
+{"event":"exit","code":0,"sid":"test"}
+`
+
+// writeTrace puts the fixture at the exact destination supplied to Git.
+func writeTrace(t *testing.T, trace, data string) {
+	t.Helper()
+	if err := os.WriteFile(trace, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestScanHistoryTrace checks completion and both bounds with a successful exit before the padding.
+func TestScanHistoryTrace(t *testing.T) {
+	const oversized = "incomplete git log: missing successful exit or oversized trace"
+	kibLine := "{}" + strings.Repeat(" ", 1021) + "\n"
+	for _, tc := range []struct{ name, data, want string }{
+		{"present", successfulLog, ""},
+		{"missing", "", "missing git log completion trace"},
+		{"line limit", successfulLog + strings.Repeat("{}\n", 99998), ""},
+		{"too many lines", successfulLog + strings.Repeat("{}\n", 99999), oversized},
+		{"too many bytes", successfulLog + strings.Repeat(kibLine, 16<<10), oversized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := scanWithTrace(t, func(trace string) {
+				if tc.data != "" {
+					writeTrace(t, trace, tc.data)
+				}
+			})
+			if tc.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.HasPrefix(err.Error(), tc.want) {
+				t.Fatalf("ScanHistory error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// replaceTraceWithLink uses a relative link inside the directory so Root.Open alone would follow it.
+func replaceTraceWithLink(t *testing.T, trace string, outside bool) {
+	t.Helper()
+	writeTrace(t, trace, successfulLog)
+	target := filepath.Join(filepath.Dir(trace), "valid-log")
+	if outside {
+		target = filepath.Join(t.TempDir(), "valid-log")
+	}
+	if err := os.Rename(trace, target); err != nil {
+		t.Fatal(err)
+	}
+	if !outside {
+		target = filepath.Base(target)
+	}
+	if err := os.Symlink(target, trace); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+}
+
+// TestScanHistoryTraceSymlink rejects a redirected trace even when the target proves a successful exit.
+func TestScanHistoryTraceSymlink(t *testing.T) {
+	for _, name := range []string{"outside", "inside"} {
+		t.Run(name, func(t *testing.T) {
+			err := scanWithTrace(t, func(trace string) {
+				replaceTraceWithLink(t, trace, name == "outside")
+			})
+			if err == nil || !strings.HasPrefix(err.Error(), "missing git log completion trace") {
+				t.Fatalf("ScanHistory accepted linked trace or returned wrong error: %v", err)
+			}
+		})
+	}
 }
 
 // TestParseScanReport distinguishes a findings exit from a failed or interrupted scan.
