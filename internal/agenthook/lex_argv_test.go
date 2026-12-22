@@ -593,26 +593,48 @@ func TestGetoptWrapperAndGitOptionTables_Negative_DriftedSpec(t *testing.T) {
 			t.Fatal("planted arity drift on git merge --message was not rejected")
 		}
 	}
-	verifySudoHelpOptionalArgAndDrift(t)
 }
 
-// verifySudoHelpOptionalArgAndDrift checks sudo's split --preserve-env[=list] rows, version-skew flags and planted arity drift.
-func verifySudoHelpOptionalArgAndDrift(t *testing.T) {
-	t.Helper()
-	const sudoHelpSample = "Options:\n" +
+// TestSudoPreserveEnvHelp keeps the command after bare --preserve-env visible in both dialects.
+func TestSudoPreserveEnvHelp(t *testing.T) {
+	const classic = "Options:\n" +
 		"  -A, --askpass                 use a helper program for password prompting\n" +
 		"  -E, --preserve-env            preserve user environment when running command\n" +
 		"      --preserve-env=list       preserve specific environment variables\n" +
 		"  -u, --user=user               run command (or edit file) as specified user name or ID\n" +
 		"      --future-vendor-flag=val  hypothetical distro-specific option\n"
-	if err := validateWrapperSpecAgainstHelp("sudo", wrapperSpecs["sudo"], sudoHelpSample); err != nil {
-		t.Fatalf("sudo split optional-argument help failed: %v", err)
-	}
+	// Option spelling from sudo-rs 86f38748ccf4, bin/input/sudo-rs-help.txt (Apache-2.0 OR MIT).
+	const sudoRS = "      --preserve-env=list\n"
+	// A required value would consume the command word (e.g. git) after the bare option.
 	plantedSudo := wrapperSpecs["sudo"]
 	plantedSudo.longOpt = nil
 	plantedSudo.longReq = append(slices.Clone(plantedSudo.longReq), "preserve-env")
-	if err := validateWrapperSpecAgainstHelp("sudo", plantedSudo, sudoHelpSample); err == nil {
-		t.Fatal("planted optReq drift on sudo --preserve-env was not rejected")
+	for _, tc := range []struct{ name, help string }{{"classic", classic}, {"sudo-rs", sudoRS}} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := validateWrapperSpecAgainstHelp("sudo", wrapperSpecs["sudo"], tc.help); err != nil {
+				t.Error(err)
+			}
+			if err := validateWrapperSpecAgainstHelp("sudo", plantedSudo, tc.help); err == nil {
+				t.Error("accepted a required value for sudo --preserve-env")
+			}
+		})
+	}
+}
+
+// TestSudoPreserveEnvHelpBoundaries rejects optional specs outside the sudo-rs spelling.
+func TestSudoPreserveEnvHelpBoundaries(t *testing.T) {
+	for _, tc := range []struct{ name, tool, option, row string }{
+		{"other option", "sudo", "user", "--user=user"},
+		{"other wrapper", "env", "preserve-env", "--preserve-env=list"},
+		{"separate value", "sudo", "preserve-env", "--preserve-env LIST"},
+		{"flag only", "sudo", "preserve-env", "--preserve-env"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := optionSpec{longOpt: []string{tc.option}}
+			if err := validateWrapperSpecAgainstHelp(tc.tool, spec, "  "+tc.row); err == nil {
+				t.Errorf("accepted optional value for %s %s", tc.tool, tc.row)
+			}
+		})
 	}
 }
 
@@ -652,7 +674,7 @@ func readInstalledWrapperHelp(t *testing.T, tool string) string {
 	}
 	res, runErr := util.RunCommandBytes(ctx, "", binPath, 1<<16, "--help")
 	text := string(res.Stdout) + string(res.Stderr)
-	if len(parseHelpLongOptions(text)) == 0 {
+	if len(parseHelpLongOptions(tool, text)) == 0 {
 		t.Skipf("%s --help exposes no GNU long-option table in current environment (%v: %s) (HISS-21)", tool, runErr, strings.TrimSpace(text))
 	}
 	return text
@@ -700,11 +722,11 @@ var (
 )
 
 // parseHelpLongOptions extracts long option names and arities (optReq, optOpt, optFlag) from CLI help output.
-func parseHelpLongOptions(helpText string) map[string]optKind {
+func parseHelpLongOptions(tool, helpText string) map[string]optKind {
 	found := make(map[string]optKind)
 	aliases := make(map[string]string)
 	for _, line := range strings.Split(helpText, "\n") {
-		recordHelpOptionLine(line, found, aliases)
+		recordHelpOptionLine(tool, line, found, aliases)
 	}
 	for opt, target := range aliases {
 		if targetKind, ok := found[target]; ok && found[opt] == optFlag {
@@ -715,7 +737,7 @@ func parseHelpLongOptions(helpText string) map[string]optKind {
 }
 
 // recordHelpOptionLine parses one indented CLI help option row into found and aliases.
-func recordHelpOptionLine(line string, found map[string]optKind, aliases map[string]string) {
+func recordHelpOptionLine(tool, line string, found map[string]optKind, aliases map[string]string) {
 	if !helpOptionLineRE.MatchString(line) {
 		return
 	}
@@ -723,7 +745,7 @@ func recordHelpOptionLine(line string, found map[string]optKind, aliases map[str
 	var lastOpt string
 	for _, m := range helpLongOptRE.FindAllStringSubmatch(parts[0], -1) {
 		lastOpt = m[1]
-		next := classifyHelpAritySuffix(m[2])
+		next := classifyHelpAritySuffix(tool, lastOpt, m[2])
 		prev, exists := found[m[1]]
 		found[m[1]] = mergeHelpOptionKind(prev, exists, next)
 	}
@@ -743,7 +765,12 @@ func mergeHelpOptionKind(prev optKind, exists bool, next optKind) optKind {
 }
 
 // classifyHelpAritySuffix classifies a help option's value suffix into optFlag, optOpt or optReq.
-func classifyHelpAritySuffix(suffix string) optKind {
+func classifyHelpAritySuffix(tool, name, suffix string) optKind {
+	// sudo-rs lists only --preserve-env=list. Like classic sudo, it takes a list
+	// only after '=' (sudo-rs 86f38748ccf4, src/sudo/cli/mod.rs:541).
+	if tool == "sudo" && name == "preserve-env" && suffix == "=" {
+		return optOpt
+	}
 	if strings.HasPrefix(suffix, "[=") {
 		return optOpt
 	}
@@ -758,7 +785,7 @@ func validateWrapperSpecAgainstHelp(tool string, spec optionSpec, helpText strin
 	if tool == "flock" && (slices.Contains(spec.longReq, "command") || slices.Contains(spec.longFlags, "command")) {
 		return fmt.Errorf("flock spec lists --command, which util-linux flock getopt does not accept")
 	}
-	parsed := parseHelpLongOptions(helpText)
+	parsed := parseHelpLongOptions(tool, helpText)
 	delete(parsed, "command")
 	if tool == "xargs" && parsed["max-lines"] == optReq {
 		// GNU xargs --help writes "-L, --max-lines=MAX-LINES", while xargs.c longopts declares optional_argument.
@@ -769,7 +796,7 @@ func validateWrapperSpecAgainstHelp(tool string, spec optionSpec, helpText strin
 
 // validateGitSpecAgainstHelp compares documented long-option arities in git <sub> -h against spec.
 func validateGitSpecAgainstHelp(sub string, spec optionSpec, helpText string) error {
-	return compareDocumentedLongArities("git "+sub, spec, parseHelpLongOptions(helpText))
+	return compareDocumentedLongArities("git "+sub, spec, parseHelpLongOptions("git", helpText))
 }
 
 // compareDocumentedLongArities verifies every documented option modeled by spec has the matching arity class.
