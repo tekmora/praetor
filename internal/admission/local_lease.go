@@ -68,6 +68,17 @@ func localLeaseOwnerPID(marker string) (int, bool) {
 // ticket first (local_queue.go). On success the caller owns release until its step finishes,
 // and any ticket cleanup failure goes to the admission log.
 func (w Waiter) WaitLocal(ctx context.Context, label string, limit int) (Verdict, func() error, error) {
+	return w.WaitLocalStep(ctx, &Step{Label: label}, limit)
+}
+
+// WaitLocalStep reserves a local slot and associates the command identity file with step.
+// The caller releases the reservation on every exit, including failure to start.
+func (w Waiter) WaitLocalStep(ctx context.Context, step *Step, limit int) (Verdict, func() error, error) {
+	if step == nil {
+		return Verdict{}, nil, errors.New("admit: missing local step")
+	}
+	step.mainPath = ""
+	label := step.Label
 	if err := CheckLocalPlatform(); err != nil {
 		return Verdict{}, nil, err
 	}
@@ -82,7 +93,9 @@ func (w Waiter) WaitLocal(ctx context.Context, label string, limit int) (Verdict
 	if err != nil {
 		return Verdict{}, nil, fmt.Errorf("admission %s: queue ticket: %w", label, err)
 	}
-	return w.waitLocalInQueue(ctx, label, limit, ticket)
+	verdict, release, err := w.waitLocalInQueue(ctx, label, limit, ticket)
+	step.mainPath = ticket.mainPath
+	return verdict, release, err
 }
 
 // waitLocalInQueue polls for a slot while holding ticket, leaves the queue on every path, and keeps a granted
