@@ -1,2 +1,2 @@
 type: fixed
-title: The stop hook now denies an exhausted local gh_guard throttle instead of allowing the stop with a notice. It reports the last review failure, preserves known threads and defers GitHub budget or locked keyring refusals. The four-second inventory normally fits two tries and a twelve-second batch can fit four.
+title: The stop hook denies an exhausted local gh_guard throttle and keeps known review threads visible. A locked keyring ends retries immediately, even when another pull request hits a throttle that denies the stop. Command failures keep their pull request names and stderr alongside simultaneous deadline failures. GitHub budget refusals still defer the check.

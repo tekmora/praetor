@@ -48,9 +48,9 @@ type stopReviewCache struct {
 }
 
 type stopReviewReadError struct {
-	err, diagnostic error
-	limited         *forge.ErrRateLimited
-	tries           int
+	err, diagnostic, joined error
+	limited                 *forge.ErrRateLimited
+	tries                   int
 }
 
 type stopReviewResult struct {
@@ -223,15 +223,12 @@ const stopReviewBatchPrefix = "Own pull request review batch failed: "
 // walkStopReviewReadErrors carries each path's diagnostic and rate metadata to bounded leaves.
 // A false result means unchecked nodes remain.
 func walkStopReviewReadErrors(err error, visit func(stopReviewReadError)) bool {
-	pending := []stopReviewReadError{{err: err, diagnostic: err}}
+	pending := []stopReviewReadError{{err: err}}
 	for checked := 0; checked < maxStopReviewReadErrors && len(pending) > 0; checked++ {
 		next := pending[0]
 		pending = pending[1:]
 		if next.err == nil {
 			continue
-		}
-		if limited, ok := next.err.(*forge.ErrRateLimited); ok { //nolint:errorlint // Inspect this node only; errors.As would traverse unchecked joins beyond the bound.
-			next.limited = limited
 		}
 		if joined, ok := next.err.(interface{ Unwrap() []error }); ok {
 			var complete bool
@@ -241,6 +238,7 @@ func walkStopReviewReadErrors(err error, visit func(stopReviewReadError)) bool {
 			}
 			continue
 		}
+		next.selectDiagnostic()
 		if child := errors.Unwrap(next.err); child != nil {
 			next.err = child
 			pending = append(pending, next)
@@ -251,18 +249,36 @@ func walkStopReviewReadErrors(err error, visit func(stopReviewReadError)) bool {
 	return len(pending) == 0
 }
 
+// selectDiagnostic keeps the wrapper chain on this branch. Only a command exit
+// owns the command wrapper outside cleanup joins. Replace the embedded join with
+// that exit so the wrapper's PR name and stderr survive without sibling messages.
+func (read *stopReviewReadError) selectDiagnostic() {
+	if read.joined != nil {
+		if _, exit := read.err.(interface{ ExitCode() int }); exit {
+			read.diagnostic = errors.New(strings.Replace(read.diagnostic.Error(), read.joined.Error(), read.err.Error(), 1))
+			return
+		}
+		read.diagnostic, read.joined, read.limited = nil, nil, nil
+	}
+	if read.diagnostic == nil {
+		read.diagnostic = read.err
+	}
+	if limited, ok := read.err.(*forge.ErrRateLimited); ok { //nolint:errorlint // Inspect this node only, within the walk bound.
+		read.limited = limited
+	}
+}
+
 // appendStopReviewReadChildren preserves path metadata while bounding joined-child expansion.
 func appendStopReviewReadChildren(pending []stopReviewReadError, parent stopReviewReadError, children []error) ([]stopReviewReadError, bool) {
 	if len(children) > maxStopReviewReadErrors-len(pending) {
 		return pending, false
 	}
+	if parent.diagnostic != nil && parent.joined == nil {
+		parent.joined = parent.err
+	}
 	for _, child := range children {
 		next := parent
 		next.err = child
-		// Command cleanup joins even a single error. Only separate siblings start new diagnostics.
-		if len(children) > 1 {
-			next.diagnostic = child
-		}
 		pending = append(pending, next)
 	}
 	return pending, true
@@ -271,8 +287,7 @@ func appendStopReviewReadChildren(pending []stopReviewReadError, parent stopRevi
 // stopReviewLeafFailure classifies a bounded leaf with path metadata and appends any missing retry suffix once.
 func stopReviewLeafFailure(read stopReviewReadError, class stopReviewReadClass, prefix string) Verdict {
 	if class == reviewKeyring {
-		_, detail, _ := strings.Cut(read.diagnostic.Error(), keyringLockedPrefix)
-		return Verdict{Outcome: Allow, Notice: "review inventory deferred: " + keyringLockedPrefix + detail}
+		return Verdict{Outcome: Allow, Notice: "review inventory deferred: " + read.diagnostic.Error()}
 	}
 	if class != reviewBudget {
 		reason := read.diagnostic.Error()
@@ -283,7 +298,11 @@ func stopReviewLeafFailure(read stopReviewReadError, class stopReviewReadClass, 
 		return Verdict{Outcome: Deny, Reason: prefix + reason}
 	}
 	limited := read.limited
-	notice := "review inventory deferred: GitHub rate limited: " + limited.Error()
+	var cause error = limited
+	if read.joined != nil {
+		cause = read.diagnostic
+	}
+	notice := "review inventory deferred: GitHub rate limited: " + cause.Error()
 	if limited.Bucket != "" && limited.Remaining != "" && limited.Limit != "" {
 		reset := limited.Reset
 		if reset == "" {

@@ -33,9 +33,10 @@ const (
 
 // stopReviewReadResult keeps the last command error separate from the decision and its full text.
 type stopReviewReadResult struct {
-	class      stopReviewReadClass
-	err        error
-	diagnostic Verdict
+	class         stopReviewReadClass
+	keyringLocked bool
+	err           error
+	diagnostic    Verdict
 }
 
 // classify separates the guard's locked-keyring refusal from retryable local pacing.
@@ -64,7 +65,7 @@ func retryStopReviewRead[T any](ctx context.Context, prefix string, read func(co
 		var err error
 		value, err = read(ctx)
 		result = describeStopReviewRead(err, prefix, tries)
-		if result.class != reviewThrottled {
+		if result.class != reviewThrottled || result.keyringLocked {
 			if tries > 1 && result.class == reviewOrdinary {
 				result.class = reviewThrottled
 			}
@@ -85,6 +86,7 @@ func describeStopReviewRead(err error, prefix string, tries int) stopReviewReadR
 	}
 	complete := walkStopReviewReadErrors(err, func(read stopReviewReadError) {
 		class := read.classify()
+		result.keyringLocked = result.keyringLocked || class == reviewKeyring
 		result.class = max(result.class, class)
 		if class == reviewThrottled || tries > 1 {
 			read.tries = tries

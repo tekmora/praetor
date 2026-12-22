@@ -1562,10 +1562,10 @@ The final read determines what the hook reports.
 
 - A successful retry uses the latest snapshot for each pull request. Earlier snapshots survive when a later batch omits that pull request.
 - A GitHub budget refusal, including exit 75 with a parsed bucket, defers the check even after a local throttle. The notice includes the available numbers, for example `review inventory deferred: graphql 37 of 100, reset 22:45`. GitHub's stated API or secondary rate limits without numbers retain the cause in the notice.
-- A locked keyring (`gh_guard: keyring locked:` on exit 75) defers immediately and shows the wrapper's unlock instructions.
+- A locked keyring (`gh_guard: keyring locked:` on exit 75) ends retries immediately and shows the wrapper's unlock instructions. If another pull request hits a local throttle or an ordinary failure in the same attempt, that failure denies the stop without another wait. A simultaneous GitHub budget refusal adds a second notice.
 - An exhausted local throttle now denies the stop. An ordinary failure after a throttle also denies. Both report the last failure and try count without using a cached verdict. An ordinary failure without a prior throttle remains eligible for the completed-read fallback.
 
-A deferral names unread pull requests when the inventory is known. It allows the stop unless a known unresolved thread, another simultaneous failure or another stop check denies it. Partial reads and deferrals never replace a completed cache entry. The next stop retries the read. The bounded error walk preserves command diagnostics and individual pull request names across wrappers and joins. Unchecked errors deny the stop.
+A deferral names unread pull requests when the inventory is known. It allows the stop unless a known unresolved thread, another simultaneous failure or another stop check denies it. Partial reads and deferrals never replace a completed cache entry. The next stop retries the read. The bounded error walk keeps each command's pull request name, exit status and stderr together (`TestStopReviewLockedAndThrottledPRs`). When a command exits as its deadline expires, the deadline appears once as a separate denial (`TestStopReviewCommandDeadline`). Unchecked errors deny the stop.
 
 Regression coverage lives in `internal/agenthook/stop_reviews_retry_test.go`, `internal/agenthook/stop_reviews_rate_limit_test.go` and `internal/forge/review_rate_limit_test.go`.
 
