@@ -6,38 +6,39 @@ package agenthook
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
-// labelWrite contains only additions. Opaque additions need a literal command.
-type labelWrite struct {
+// forgeWrite records one operation, its target, title and added labels.
+type forgeWrite struct {
 	target ghPRTitleCall
 	names  []string
-	opaque bool
+	opaque string
+	kind   string
 }
 
+// hasLabels includes unresolved additions.
+func (w forgeWrite) hasLabels() bool { return w.opaque != "" || len(w.names) > 0 }
+
 // addList checks the bound before SplitCSV can truncate an operand.
-func (w *labelWrite) addList(value string) {
+func (w *forgeWrite) addList(value string) {
 	if strings.Count(value, ",") >= util.MaxCSVFields {
-		w.opaque = true
+		w.opaque = "oversized label list"
 		return
 	}
 	w.names = append(w.names, util.SplitCSV(value)...)
 	if len(w.names) > maxForgeTextWords {
-		w.opaque = true
+		w.opaque = "oversized label list"
 	}
 }
 
 // evaluateRefusedLabels checks operator rules even when ordinary workspace policy would skip.
-func evaluateRefusedLabels(ctx context.Context, c Canonical, root string, in Invocation) Verdict {
-	writes := commandLabelWrites(c.Command, commandBase(c, in.WorkDir))
-	if tool := toolLabelWrite(c); tool.opaque || len(tool.names) > 0 {
-		writes = append(writes, tool)
-	}
-	if len(writes) == 0 {
+func evaluateRefusedLabels(ctx context.Context, writes []forgeWrite, root string, in Invocation) Verdict {
+	if !slices.ContainsFunc(writes, forgeWrite.hasLabels) {
 		return Verdict{Outcome: Allow}
 	}
 	ctx, cancel := context.WithTimeout(ctx, forgeTextReadTimeout)
@@ -72,11 +73,11 @@ func repositoryLabelRules(ctx context.Context, root string, rules []config.Refus
 
 // judge resolves a repository at most once, only for matching scoped rules.
 // Uncertain targets retain every applicable refusal, like the strictest title cap.
-func (w labelWrite) judge(ctx context.Context, rules []config.RefusedLabel, in Invocation) Verdict {
+func (w forgeWrite) judge(ctx context.Context, rules []config.RefusedLabel, in Invocation) Verdict {
 	target, resolved := "", false
 	for i := 0; i < len(rules) && i < 2*config.MaxRefusedLabels; i++ {
 		rule := rules[i]
-		if !w.opaque && !w.contains(rule.Name) {
+		if w.opaque == "" && !w.contains(rule.Name) {
 			continue
 		}
 		if rule.Repo != "" && !resolved {
@@ -90,8 +91,8 @@ func (w labelWrite) judge(ctx context.Context, rules []config.RefusedLabel, in I
 			continue
 		}
 		detail := fmt.Sprintf("label %q refused. %s", rule.Name, rule.Reason)
-		if w.opaque {
-			detail = "Cannot verify label names. Use literal names, e.g. gh issue edit NUMBER --add-label 'NAME'. " + detail
+		if w.opaque != "" {
+			detail = "Cannot verify label names in " + w.kind + " (" + w.opaque + "). Use literal names, e.g. gh issue edit NUMBER --add-label 'NAME'. " + detail
 		}
 		return refusedLabelDeny(detail)
 	}
@@ -104,9 +105,10 @@ func outsideLabelScope(scope, target string) bool {
 }
 
 // contains matches a whole label, preserving similar names.
-func (w labelWrite) contains(name string) bool {
+func (w forgeWrite) contains(name string) bool {
+	folded := config.FoldLabel(name)
 	for i := 0; i < len(w.names) && i < maxForgeTextWords; i++ {
-		if strings.EqualFold(w.names[i], name) {
+		if config.FoldLabel(w.names[i]) == folded {
 			return true
 		}
 	}

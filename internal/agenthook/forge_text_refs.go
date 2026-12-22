@@ -33,6 +33,7 @@ const (
 
 var (
 	errHookOperatorForgeSettings = errors.New("operator forge settings unavailable")
+	ghAPICluster                 = regexp.MustCompile(`^-i+([XfFHqpt])`)
 	ghAPIScopedPath              = regexp.MustCompile(`(?i)(?:^|/)(?:issues|pulls|comments)(?:/|$|\?)`)
 	ghWriteWordPattern           = regexp.MustCompile(ghWriteWordSource(scopedGHActions))
 	ghWordPattern                = regexp.MustCompile(`\bg(?:['"\\]|\\\r?\n)*h\b`)
@@ -654,13 +655,14 @@ func isScopedGHAPI(args []string) bool {
 type ghAPIRequest struct {
 	endpoint, method string
 	scoped, input    bool
+	inputPath        string
 	fields           []ghAPIField
 }
 
 // ghAPIField distinguishes typed fields (which can load files) from raw values.
 type ghAPIField struct {
-	key, value string
-	typed      bool
+	key, value     string
+	typed, dynamic bool
 }
 
 // writes follows gh api's implicit POST for fields and explicit read overrides.
@@ -685,7 +687,7 @@ func scanGHAPIArgs(args []string) ghAPIRequest {
 			i = next
 			continue
 		}
-		if ghAPIValueFlags[tok] {
+		if ghAPIValueFlags[ghAPICluster.ReplaceAllString(tok, "-$1")] {
 			i++
 		} else if !strings.HasPrefix(tok, "-") {
 			request.endpoint = tok
@@ -699,6 +701,7 @@ func scanGHAPIArgs(args []string) ghAPIRequest {
 func (request *ghAPIRequest) addField(field ghAPIField) {
 	if field.key == "" {
 		request.input = true
+		request.inputPath = field.value
 		return
 	}
 	request.fields = append(request.fields, field)
@@ -707,16 +710,20 @@ func (request *ghAPIRequest) addField(field ghAPIField) {
 // parseGHAPIFieldFlag returns a decoded field or an empty key for opaque input.
 func parseGHAPIFieldFlag(args []string, i int, tok string) (ghAPIField, int, bool) {
 	if tok == "--input" || strings.HasPrefix(tok, "--input=") {
-		_, next, ok, _ := flagValue(args, i, "", "--input")
-		return ghAPIField{}, next, ok
+		value, raw, next, ok := ghDecodedFlag(args, i, "", "--input")
+		if unresolvedPRTitleArgument(raw) {
+			value = ""
+		}
+		return ghAPIField{value: value}, next, ok
 	}
-	value, _, next, typed := ghDecodedFlag(args, i, "-F", "--field")
+	value, raw, next, typed := ghDecodedFlag(args, i, "-F", "--field")
 	matched := typed
 	if !typed {
-		value, _, next, matched = ghDecodedFlag(args, i, "-f", "--raw-field")
+		value, raw, next, matched = ghDecodedFlag(args, i, "-f", "--raw-field")
 	}
 	key, value, _ := strings.Cut(value, "=")
-	return ghAPIField{key, value, typed}, next, matched
+	_, operand, _ := strings.Cut(raw, "=")
+	return ghAPIField{key: key, value: value, typed: typed, dynamic: unresolvedPRTitleArgument(raw) && unresolvedPRTitleArgument(operand)}, next, matched
 }
 
 // extractGHCallFiles collects file paths referenced by gh flags and $(cat <path>)
@@ -771,7 +778,7 @@ func collectFlagFiles(subcmd string, args []string, workDir string) ([]ghTextFil
 // isStdinTarget reports whether rawPath names standard input (-, /dev/stdin or /dev/fd/0)
 // rather than a regular file path, refusing other paths so they are resolved on disk.
 func isStdinTarget(rawPath string) bool {
-	target := unquoteTarget(strings.TrimSpace(rawPath))
+	target := rawPath
 	if target == "-" {
 		return true
 	}
@@ -810,7 +817,7 @@ func extractFlagFile(subcmd string, args []string, i int) (string, int, bool, bo
 }
 
 // flagValue parses separate, inline (=) or attached short flag values at args[i] for
-// names, refusing a matched flag whose value is missing or empty.
+// names. All forms return the decoded argument, never shell source.
 func flagValue(args []string, i int, short string, names ...string) (string, int, bool, bool) {
 	tok := unquoteShellWord(args[i])
 	for j := 0; j < len(names) && j < 4; j++ {
@@ -818,7 +825,7 @@ func flagValue(args []string, i int, short string, names ...string) (string, int
 			if i+1 >= len(args) {
 				return tok, i, true, false
 			}
-			return args[i+1], i + 1, true, true
+			return unquoteShellWord(args[i+1]), i + 1, true, true
 		}
 		if val, ok := strings.CutPrefix(tok, names[j]+"="); ok {
 			return val, i, true, val != ""
@@ -832,6 +839,9 @@ func shortFlagValue(args []string, i int, tok, short string) (string, int, bool,
 	if short == "" || strings.HasPrefix(tok, "--") {
 		return "", i, false, false
 	}
+	if member := ghAPICluster.FindStringSubmatch(tok); member != nil && short == "-"+member[1] {
+		return clusterValue(args, i, tok[len(member[0]):])
+	}
 	if strings.HasPrefix(tok, short) && len(tok) > len(short) {
 		return tok[len(short):], i, true, true
 	}
@@ -839,14 +849,19 @@ func shortFlagValue(args []string, i int, tok, short string) (string, int, bool,
 	if option != short {
 		return "", i, false, false
 	}
+	return clusterValue(args, i, tail)
+}
+
+// clusterValue consumes an attached or separate operand after a boolean shorthand cluster.
+func clusterValue(args []string, i int, tail string) (string, int, bool, bool) {
 	if tail != "" {
 		value := strings.TrimPrefix(tail, "=")
 		return value, i, true, value != ""
 	}
 	if i+1 < len(args) {
-		return args[i+1], i + 1, true, true
+		return unquoteShellWord(args[i+1]), i + 1, true, true
 	}
-	return tok, i, true, false
+	return unquoteShellWord(args[i]), i, true, false
 }
 
 // ghCreateShortOption stops at the first value shorthand or unknown cluster member.
@@ -874,15 +889,14 @@ func ghCreateShortOption(tok string) (option, tail, unknown string) {
 // extractAPIFieldFile extracts the file path from a gh api key=@path field assignment,
 // refusing assignments without @ or with an empty path after @.
 func extractAPIFieldFile(raw string) (string, bool, bool) {
-	_, val, ok := strings.Cut(unquoteTarget(raw), "=")
+	_, val, ok := strings.Cut(raw, "=")
 	if !ok {
 		return "", false, false
 	}
-	val = unquoteTarget(strings.TrimSpace(val))
 	if !strings.HasPrefix(val, "@") {
 		return "", false, false
 	}
-	path := unquoteTarget(strings.TrimSpace(val[1:]))
+	path := val[1:]
 	if path == "" {
 		return val, true, false
 	}
@@ -898,18 +912,18 @@ func extractCatSubstFiles(segment string) ([]string, bool) {
 	}
 	var paths []string
 	for i := 0; i < len(matches) && i < maxForgeTextFiles; i++ {
-		arg := unquoteTarget(matches[i][1])
+		arg := unquoteShellWord(matches[i][1])
 		if arg != "" && !strings.HasPrefix(arg, "-") {
-			paths = append(paths, matches[i][1])
+			paths = append(paths, arg)
 		}
 	}
 	return paths, false
 }
 
 // resolveGHTextFile cleans and resolves rawPath against workDir into a ghTextFile with its
-// refusal label, refusing empty paths after unquoting.
+// refusal label, preserving every byte of the already decoded path.
 func resolveGHTextFile(rawPath, workDir string) (ghTextFile, bool) {
-	cleaned := homeTarget(unquoteTarget(strings.TrimSpace(rawPath)))
+	cleaned := rawPath
 	if cleaned == "" {
 		return ghTextFile{label: rawPath}, false
 	}

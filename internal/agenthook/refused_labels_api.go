@@ -9,44 +9,6 @@ import (
 	"strings"
 )
 
-var (
-	labelEndpoint = regexp.MustCompile(`(?i)^/?repos/([^/]+/[^/]+)/(labels|(?:issues|pulls)(?:/[^/]+(?:/labels)?)?)/?$`)
-	labelMutation = regexp.MustCompile(`\b(?:addLabelsToLabelable|createLabel)\b`)
-)
-
-// apiLabelWrite checks the method and path selected by the shared gh api scanner.
-func apiLabelWrite(request ghAPIRequest) labelWrite {
-	if !request.writes() || request.method == "DELETE" {
-		return labelWrite{}
-	}
-	path, _, _ := strings.Cut(request.endpoint, "?")
-	if strings.TrimPrefix(path, "/") == "graphql" {
-		return graphqlLabelWrite(request)
-	}
-	match := labelEndpoint.FindStringSubmatch(path)
-	if match == nil {
-		return labelWrite{}
-	}
-	resource := strings.ToLower(match[2])
-	w := labelWrite{target: ghPRTitleCall{repo: match[1], repoRaw: match[1]}}
-	definition := resource == "labels"
-	w.opaque = request.input && (definition || strings.HasSuffix(resource, "/labels"))
-	for i := 0; i < len(request.fields) && i < maxForgeTextWords; i++ {
-		f := request.fields[i]
-		if f.labelField(definition) {
-			w.addAPIField(f)
-		}
-	}
-	return w
-}
-
-// graphqlLabelWrite treats node IDs as opaque without fetching data from the forge.
-func graphqlLabelWrite(request ghAPIRequest) labelWrite {
-	query, _, err := request.literalField("query")
-	adds := prTitleMutation.MatchString(query) && labelMutation.MatchString(query)
-	return labelWrite{target: ghPRTitleCall{nodeTarget: true}, opaque: err != nil || adds}
-}
-
 // labelField separates label definitions from issue payloads.
 func (f ghAPIField) labelField(definition bool) bool {
 	if definition {
@@ -56,9 +18,9 @@ func (f ghAPIField) labelField(definition bool) bool {
 }
 
 // addAPIField treats file references, placeholders and shell expansions as opaque.
-func (w *labelWrite) addAPIField(f ghAPIField) {
-	if f.indirect() || strings.ContainsAny(f.value, "$`") {
-		w.opaque = true
+func (w *forgeWrite) addAPIField(f ghAPIField) {
+	if f.indirect() {
+		w.opaque = "unresolved labels"
 		return
 	}
 	if f.key == "labels" {
@@ -69,12 +31,12 @@ func (w *labelWrite) addAPIField(f ghAPIField) {
 }
 
 // addJSONLabels accepts a label array or a comma-separated scalar, without following references.
-func (w *labelWrite) addJSONLabels(raw json.RawMessage) {
+func (w *forgeWrite) addJSONLabels(raw json.RawMessage) {
 	text := strings.TrimSpace(string(raw))
 	if strings.HasPrefix(text, "[") {
 		var names []string
 		if json.Unmarshal(raw, &names) != nil || len(names) > maxForgeTextWords {
-			w.opaque = true
+			w.opaque = "unresolved labels"
 			return
 		}
 		w.names = append(w.names, names...)
@@ -125,13 +87,19 @@ func forgeWriteInput(c Canonical) (forgeToolInput, string, bool) {
 	return input, match[1], true
 }
 
-// toolLabelWrite recognises label definitions and issue writes carrying label arguments.
-func toolLabelWrite(c Canonical) labelWrite {
+// toolForgeWrites decodes structured arguments once, retaining both guarded fields.
+func toolForgeWrites(c Canonical) []forgeWrite {
 	input, issue, ok := forgeWriteInput(c)
 	if !ok {
-		return labelWrite{}
+		return nil
 	}
-	w := labelWrite{target: input.target()}
+	w := forgeWrite{target: input.target(), kind: "forge tool"}
+	if strings.Contains(issue, "pull_request") && len(input.Title) > 0 {
+		w.target.explicit = true
+		if json.Unmarshal(input.Title, &w.target.title) != nil {
+			w.target.titleOpaque = "tool title must be a literal string"
+		}
+	}
 	if issue == "" && input.Name != "" {
 		w.names = append(w.names, input.Name)
 	}
@@ -139,11 +107,11 @@ func toolLabelWrite(c Canonical) labelWrite {
 		w.names = append(w.names, input.Label)
 	}
 	w.addToolLabels(input.Labels)
-	return w
+	return []forgeWrite{w}
 }
 
 // addToolLabels keeps an absent field and an empty replacement list inert.
-func (w *labelWrite) addToolLabels(raw json.RawMessage) {
+func (w *forgeWrite) addToolLabels(raw json.RawMessage) {
 	if len(raw) == 0 {
 		return
 	}
@@ -153,7 +121,7 @@ func (w *labelWrite) addToolLabels(raw json.RawMessage) {
 	} else if strings.HasPrefix(string(raw), "[") {
 		w.addJSONLabels(raw)
 	} else {
-		w.opaque = true
+		w.opaque = "unresolved labels"
 	}
 }
 

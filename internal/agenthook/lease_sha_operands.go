@@ -26,7 +26,11 @@ func commandSHAOperands(name string, args []string) []commitSHAOperand {
 
 // appendSHAOperand accepts a whole hex word only; expansions and substitutions stay runtime data.
 func appendSHAOperand(out []commitSHAOperand, raw, flag string, minLength int) []commitSHAOperand {
-	value := unquoteShellWord(raw)
+	return appendLiteralSHA(out, unquoteShellWord(raw), flag, minLength)
+}
+
+// appendLiteralSHA checks an already decoded operand.
+func appendLiteralSHA(out []commitSHAOperand, value, flag string, minLength int) []commitSHAOperand {
 	if len(value) >= minLength && literalCommitSHA.MatchString(value) {
 		return append(out, commitSHAOperand{value: value, flag: flag})
 	}
@@ -60,7 +64,6 @@ func flagSHAOperands(args []string, flag string, minLength int, lease bool) []co
 			continue
 		}
 		i = next
-		value = unquoteShellWord(value)
 		if lease {
 			var found bool
 			_, value, found = strings.Cut(value, ":")
@@ -68,7 +71,7 @@ func flagSHAOperands(args []string, flag string, minLength int, lease bool) []co
 				continue
 			}
 		}
-		out = appendSHAOperand(out, value, flag, minLength)
+		out = appendLiteralSHA(out, value, flag, minLength)
 	}
 	return out
 }

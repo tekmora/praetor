@@ -508,17 +508,18 @@ func assertPRTitleRepositoryCase(t *testing.T, tc prTitleRepositoryCase) {
 		}
 		return ""
 	}
-	candidate, err := plainPRTitleCall(tc.command+" -t ok", root)
+	writes := decodeForgeWrites(ctx, Canonical{Command: tc.command + " -t ok"}, root)
 	if tc.reason == "wrapper" || tc.reason == "unresolved shell syntax" {
 		assertPRTitleShapeDenied(t, tc.command+" -t ok")
-		if err == nil || !strings.Contains(err.Error(), tc.reason) {
+		if _, _, err := literalGHCommand(tc.command + " -t ok"); err == nil || !strings.Contains(err.Error(), tc.reason) {
 			t.Fatalf("expected %s, got %v", tc.reason, err)
 		}
 		return
 	}
-	if err != nil || !candidate.explicit {
-		t.Fatalf("plain call %+v: %v", candidate, err)
+	if len(writes) != 1 || !writes[0].target.explicit {
+		t.Fatalf("expected one explicit title, got %+v", writes)
 	}
+	candidate := writes[0].target
 	assertPRTitleCaseResolution(t, ctx, candidate, getenv, tc)
 	maximum := 20
 	if tc.want != "" {
@@ -748,4 +749,14 @@ func TestPRTitleLimitsNotice(t *testing.T) {
 			t.Errorf("governed=%t: exit %d, stderr %s", governed, response.ExitCode, response.Stderr)
 		}
 	}
+}
+
+// evaluatePRTitleLimits isolates title decisions from unrelated workspace guards.
+func evaluatePRTitleLimits(ctx context.Context, c Canonical, in Invocation) Verdict {
+	return evaluatePRTitleLimitsWith(ctx, c, in, util.RunGit)
+}
+
+// evaluatePRTitleLimitsWith injects the fixture Git reader after normal command decoding.
+func evaluatePRTitleLimitsWith(ctx context.Context, c Canonical, in Invocation, runGit prTitleGitReader) Verdict {
+	return judgeForgeTitles(ctx, decodeForgeWrites(ctx, c, in.WorkDir), in, runGit)
 }

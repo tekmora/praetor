@@ -6,6 +6,7 @@ package config
 import (
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/cordanaLLM/praetor/internal/util"
 	"go.yaml.in/yaml/v3"
@@ -27,7 +28,21 @@ type RefusedLabel struct {
 }
 
 // key identifies the scope and name independently of display case.
-func (r RefusedLabel) key() string { return strings.ToLower(r.Repo + "\x00" + r.Name) }
+func (r RefusedLabel) key() string { return FoldLabel(r.Repo + "\x00" + r.Name) }
+
+// FoldLabel maps each Unicode simple-fold class to its smallest rune for merging and matching.
+func FoldLabel(name string) string {
+	return strings.Map(func(r rune) rune {
+		for step := 0; step < unicode.MaxRune; step++ {
+			next := unicode.SimpleFold(r)
+			if next <= r {
+				return next
+			}
+			r = next
+		}
+		return r
+	}, name)
+}
 
 // UnmarshalYAML gives manifest records the same strict scalar checks as operator records.
 func (r *RefusedLabel) UnmarshalYAML(node *yaml.Node) error {

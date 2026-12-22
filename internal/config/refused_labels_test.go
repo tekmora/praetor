@@ -70,3 +70,20 @@ func TestRefusedLabelLayers(t *testing.T) {
 		})
 	}
 }
+
+// TestRefusedLabelFold requires all equivalent spellings to merge at the original position.
+func TestRefusedLabelFold(t *testing.T) {
+	for _, pair := range [][2]string{{"Hold", "hold"}, {"Σ", "ς"}, {"σ", "ς"}, {"Σ", "σ"}} {
+		t.Run(pair[0]+pair[1], func(t *testing.T) {
+			const doc = "hooks: {refused_labels: [{name: %s, reason: %s}]}"
+			policy, err := loadOperatorDocs(t, fmt.Sprintf(doc, pair[0], "old"), fmt.Sprintf(doc, pair[1], "new"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rules := policy.OperatorSettings().Forge.RefusedLabels
+			if len(rules) != 1 || rules[0].Reason != "new" {
+				t.Errorf("merged rules = %+v", rules)
+			}
+		})
+	}
+}

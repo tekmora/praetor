@@ -11,8 +11,8 @@ import (
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
-// TestOpenCodePlugin runs the emitted V1 callback with an in-memory Bun subprocess double.
-func TestOpenCodePlugin(t *testing.T) {
+// TestOpenCodeForgePlugin runs the emitted V1 callback with an in-memory Bun subprocess double.
+func TestOpenCodeForgePlugin(t *testing.T) {
 	source, err := plugin()
 	if err != nil {
 		t.Fatal(err)
