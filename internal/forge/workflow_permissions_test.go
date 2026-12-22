@@ -565,3 +565,29 @@ func pullRequestWorkflowsIn(t *testing.T, root string) int {
 	}
 	return audited
 }
+
+// TestPullRequestPermissionAliases exercises inheritance and overrides through the public guard.
+func TestPullRequestPermissionAliases(t *testing.T) {
+	for name, tc := range map[string]struct{ defaults, own, want string }{
+		"mapping":    {"&rights {contents: write}", "*rights", "contents"},
+		"level":      {"{contents: &grant write}", "{issues: *grant}", "issues"},
+		"read":       {"{contents: write}", "*read", ""},
+		"expression": {"{contents: write}", "${{ inputs.permissions }}", "contents"},
+		"partial":    {"{contents: write}", "{issues: write, packages: '${{ inputs.level }}'}", "contents,issues"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			doc := "on: pull_request\nx-read: &read {contents: read}\npermissions: " + tc.defaults + "\njobs:\n  build:\n    permissions: " + tc.own + "\n    runs-on: ubuntu-latest\n    steps: [{run: make dist}]\n"
+			found, err := AuditPullRequestPermissions(t.Context(), sbomRepo(t, map[string]string{releaseWorkflow: doc}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for i := 0; i < len(found) && i < maxPermissionScopes; i++ {
+				got = append(got, found[i].Scope)
+			}
+			if strings.Join(got, ",") != tc.want {
+				t.Errorf("scopes %v, want %s", got, tc.want)
+			}
+		})
+	}
+}

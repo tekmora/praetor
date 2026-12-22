@@ -1,3 +1,3 @@
 type: fixed
-title: Require GitHub-hosted build and signing jobs, pinned signing actions, explicit grants and a single isolated artefact handoff for local SLSA Build Level 3. Require unconditional dependencies, default Bash build commands with listed flags, checkout of the same repository and explicit setup cache opt-outs. Reject unknown uploaders and untyped predicates. Allow a separate literal SBOM upload.
+title: Require a GitHub-hosted producer with only listed job keys, step keys, action inputs and build commands for local SLSA Build Level 3. Use a separate signing job with pinned actions, explicit grants and one named handoff. Unlisted forms such as builder actions and custom GoReleaser configs stay at Level 2. Skipped signers earn no credit. Resolve permission aliases and retain inherited writes for unreadable job overrides.
 breaking: true

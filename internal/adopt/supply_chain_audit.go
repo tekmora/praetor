@@ -25,7 +25,7 @@ const supplyChainGate = "Supply chain (HISS-11)"
 const supplyChainScope = "Measured from the workflow files under .github/workflows; published attestations and signatures were not checked."
 
 // supplyChainGuide is the document that says how a release workflow reaches each level.
-const supplyChainGuide = "docs/guides/releasing.md"
+const supplyChainGuide = "https://github.com/tekmora/praetor/blob/main/docs/guides/releasing.md#level-3-workflow-grammar"
 
 // SupplyChainOptions is what AuditSupplyChain reads: the repository root, the resolved policy,
 // the manifest's exceptions list (the gate reads the entries of config.ExceptionRuleSupplyChain)
@@ -284,8 +284,9 @@ func slsaLevelRemedy(declared int) string {
 			"build job (a direct needs dependency) into a subdirectory and attest only its files. " +
 			"Use explicit permissions to grant id-token: write and attestations: write to the caller and signer, " +
 			"withholding both at reusable workflow level and explicitly in every other job there. " +
-			"Keep all needs unconditional. Use the default bash shell and follow the command and flag allow-list " +
-			"and action allow-list in docs/guides/releasing.md. Disable setup caches (cache, package-manager-cache, cache-image, cache-binary). " +
+			"Keep all needs unconditional. Omit env, container, services, defaults, continue-on-error and if from the producer and its steps. " +
+			"Use the default bash shell. Follow the producer key, command and flag tables and action allow-list at " + supplyChainGuide + ". " +
+			"Disable setup caches (cache, package-manager-cache, cache-image, cache-binary). Build in a run script using listed commands and sign separately. " +
 			"Alternatively, call slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@<vX.Y.Z>."
 	case declared == forge.SLSABuildL2:
 		return "Level 2 needs provenance signed on the hosted runner, such as actions/attest-build-provenance in the release job."

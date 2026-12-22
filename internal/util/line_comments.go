@@ -11,7 +11,7 @@ import (
 const maxCommentScanLines = 100000
 
 // StripHashComments removes "#" comments from YAML or shell text, line by line: a "#" that
-// starts a line (after indentation) or follows whitespace starts a comment running to the
+// starts a line (after indentation) or follows unescaped whitespace starts a comment running to the
 // end of that line. A "#" inside a token, such as a URL fragment or "a#b", or inside a
 // quoted string, such as `echo "a # b"`, is kept (StripComments). Text longer than the scan
 // bound is refused rather than passed through half-stripped.
@@ -75,7 +75,7 @@ func StripComments(line string, syntax CommentSyntax, open string) (string, stri
 		}
 		step, closer, stop := commentAt(line, pos, syntax)
 		if stop {
-			return strings.TrimRight(code.String(), " \t"), ""
+			return trimCommentBlanks(code.String()), ""
 		}
 		if closer != "" {
 			pos, open, cut = pos+step, closer, true
@@ -111,9 +111,27 @@ func commentAt(line string, pos int, syntax CommentSyntax) (int, string, bool) {
 	return 1, "", false
 }
 
-// startsWord reports whether pos starts the line or follows a blank.
+// trimCommentBlanks preserves a quoted blank before the separating blanks.
+// Trimming it would turn the preceding backslash into a line continuation.
+func trimCommentBlanks(code string) string {
+	trimmed := strings.TrimRight(code, " \t")
+	if len(trimmed) < len(code) && !startsWord(code, len(trimmed)+1) {
+		return code[:len(trimmed)+1]
+	}
+	return trimmed
+}
+
+// startsWord reports whether pos starts the line or follows an unescaped blank.
 func startsWord(line string, pos int) bool {
-	return pos == 0 || line[pos-1] == ' ' || line[pos-1] == '\t'
+	if pos == 0 {
+		return true
+	}
+	if line[pos-1] != ' ' && line[pos-1] != '\t' {
+		return false
+	}
+	// An odd run of backslashes quotes the blank into the preceding word.
+	prefix := line[:pos-1]
+	return (len(prefix)-len(strings.TrimRight(prefix, `\`)))%2 == 0
 }
 
 // lineMarkerAt reports whether rest opens with marker as a comment: a marker that ends in a

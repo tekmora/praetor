@@ -275,54 +275,104 @@ following checks fails. The audit reports the first unmet condition.
 
 ### Level 3 workflow grammar
 
-The audit gives local signing Level 3 only when the workflow shows an unconditional
-build before the matching upload. It checks workflow text. It cannot inspect a Make
-recipe, a package script, the contents of an archive or the machine that ran a job.
-For example, even `make lint` names a target. Review the recipe and verify the
-published artefact separately.
+For local Level 3, the producer is the job that uploads the files the signer downloads.
+Every key, action input and command in that job must match the tables below, including
+steps after the upload. Run at least one **Build** command before the upload. **Prepare**
+commands alone earn no build credit. A reachable GitHub provenance attestation stays at
+Level 2 if the producer falls outside this grammar.
 
-| Scope | Accepted form |
+The audit reads workflow text. It cannot verify installed tools, lock files, dependencies,
+Make recipes, package scripts, runtime substitutions or archive contents. Review those
+separately. For example, `make lint` satisfies the target syntax even if it builds nothing.
+
+<!-- producer-grammar -->
+
+| Scope | Allowed keys |
 | :--- | :--- |
-| Caller, signer, uploader and all their transitive `needs` | Omit `if` or use literal `true` or `${{ true }}`. Omit `continue-on-error`. A skipped prerequisite can skip the entire chain. |
-| Upload and signing steps | Use the same unconditional form. Omit `env` from the upload job and its steps. |
-| Upload scripts | Use the hosted Linux or macOS default Bash shell. Omit `shell`, job and workflow `defaults.run.shell`, and containers. Keep working directories inside the checkout. Windows PowerShell scripts are outside this grammar. |
-| Control flow | Separate simple commands with newlines. A final line may chain commands with `&&`. A later command could mask a skipped build. Use separate steps for longer chains. |
-| Arguments | Use plain literal words. Only `GOOS`, `GOARCH` and `CGO_ENABLED` assignments may precede the command. Use relative paths without parent segments. |
+| Job | `name`, `runs-on`, `needs`, `permissions`, `timeout-minutes`, `steps`, `outputs` |
+| Step | `name`, `id`, `uses`, `with`, `run` |
 
-Every runnable command in the upload job must match this command and flag allow-list.
-A value option takes one literal word, separated by a space or `=`. Omit unlisted
-flags, shell substitutions, pipes, semicolons, background commands, branches, loops
-and error recovery such as `|| true`. Put preparatory checks on their own lines.
+| Command | Role | Switches | Value options |
+| :--- | :--- | :--- | :--- |
+| `go build` | Build | `-trimpath`, `-race`, `-v` | `-o`, `-tags`, `-ldflags` |
+| `go test` | Prepare | `-race`, `-v`, `-short` | `-count`, `-tags` |
+| `go mod download` | Prepare | None | None |
+| `mkdir -p` | Prepare | None | None |
+| `cargo test` | Prepare | None | None |
+| `corepack enable` | Prepare | None | None |
+| `pnpm install --frozen-lockfile` | Prepare | None | None |
+| `yarn install --immutable` | Prepare | None | None |
+| `yarn install --frozen-lockfile` | Prepare | None | None |
+| `make` | Build | None | `-C`, `-j` |
+| `cargo build` | Build | `--release`, `--locked`, `--workspace`, `--all-features`, `--no-default-features` | `-p`, `--package`, `--target`, `--features`, `--bin` |
+| `goreleaser release` | Build | `--clean` | None |
+| `goreleaser build` | Build | `--clean` | None |
+| `docker build` | Build | `--pull`, `--no-cache` | `-t`, `--tag`, `-f`, `--file`, `--target`, `--platform`, `-o`, `--output` |
+| `docker buildx build` | Build | `--pull`, `--no-cache` | `-t`, `--tag`, `-f`, `--file`, `--target`, `--platform`, `-o`, `--output` |
+| `npm ci` | Prepare | None | None |
+| `npm run build` | Build | None | None |
+| `pnpm build` | Build | None | None |
+| `pnpm run build` | Build | None | None |
+| `yarn build` | Build | None | None |
+| `yarn run build` | Build | None | None |
 
-| Command | Switches | Value options and operands |
+| Action | Required input | Allowed inputs and values |
 | :--- | :--- | :--- |
-| `go build` | `-trimpath`, `-race`, `-v` | `-o`, `-tags`, package paths |
-| `go test` (preparation) | `-race`, `-v`, `-short` | `-count`, `-tags`, package paths |
-| `make` | None | `-C` inside the checkout, `-j` with a count, optional `VERSION=value` and at least one target |
-| `cargo build` | `--release`, `--locked`, `--workspace`, `--all-features`, `--no-default-features` | `-p`, `--package`, `--target`, `--features`, `--bin` |
-| `docker build`, `docker buildx build` | `--pull`, `--no-cache` | `-t`, `--tag`, `-f`, `--file`, `--target`, `--platform`, `-o`, `--output` and one local context (`.` or `./subdir`) |
-| `goreleaser build`, `goreleaser release` | `--clean` | None |
-| `npm ci` (preparation), `npm run build`, `pnpm build`, `pnpm run build`, `yarn build`, `yarn run build` | None | None |
+| `actions/checkout` | None | `fetch-depth=count`, `repository=${{ github.repository }}` |
+| `actions/setup-go` | cache | `cache=false`, `go-version=version`, `go-version-file=path` |
+| `actions/setup-node` | package-manager-cache | `node-version=version`, `node-version-file=path`, `package-manager-cache=false` |
+| `actions/upload-artifact` | path | `if-no-files-found=error`, `name=name`, `path=path` |
+| `docker/setup-buildx-action` | cache-binary | `cache-binary=false` |
+| `docker/setup-qemu-action` | cache-image | `cache-image=false` |
 
-Use this action allow-list before the upload. A build command such as
-`go build -o dist/app .` must produce the files before the upload step.
+<!-- /producer-grammar -->
 
-| Action | Required inputs |
-| :--- | :--- |
-| `actions/checkout` | Omit `repository` or use `${{ github.repository }}`. Omit `ref` and `path` to use the default checkout. |
-| `actions/setup-go` | Set `cache: false` |
-| `actions/setup-node` | Set `package-manager-cache: false` and omit `cache` |
-| `docker/setup-qemu-action` | Set `cache-image: false` |
-| `docker/setup-buildx-action` | Set `cache-binary: false` |
-| `actions/upload-artifact` | Use a distinct literal name for an earlier upload, such as `sbom` before `dist`. |
+- **Job and steps.** Use literal outputs. Omit `env`, `defaults`, `container`, `services`,
+  `strategy`, `continue-on-error` and `if`, even when the value looks harmless. Each step
+  runs one script or one listed action. Use the hosted Linux or macOS default Bash shell
+  with no explicit `shell` or workflow shell override. Keep the working directory inside
+  the checkout. The caller, signer and other dependencies must omit `continue-on-error`
+  and omit `if` or use literal `true` or `${{ true }}`.
+- **Action inputs.** The tables use `key=value` to show the allowed YAML key and value.
+  Replace `count` with decimal digits, `name` and `version` with literal letters, digits,
+  dots, underscores or hyphens, and `path` with a literal checkout-relative path without
+  parent segments. Use the other values exactly as shown. Omit `archive` because disabling
+  archiving can change the upload name. A separate literal upload such as `sbom` can
+  precede `dist`. Keep unknown uploaders, including local actions and
+  `actions/upload-artifact/merge`, out of parallel jobs and caller jobs that could race
+  with the signer.
+- **Scripts.** Separate commands with newlines. A final list may use `&&` on one logical
+  line. Only a backslash immediately followed by a newline joins lines. Put comments
+  on separate lines. Omit carriage returns, here-documents, inline comments, shell
+  substitutions, pipes, `;`, `||` and background operators. Expressions are rejected even
+  in comments, with the sole script exception of the Go stamps below.
+- **Arguments.** Use plain literal words. Only `GOOS`, `GOARCH` and `CGO_ENABLED` may
+  precede a command as assignments. Separate value options with a space or `=`. Use
+  relative package paths for Go, one checkout-relative directory for `mkdir -p`, and
+  one local context (`.` or `./subdir`) for Docker. Make requires a literal target and
+  permits `VERSION=value`. Use a count for `-j` or `-count`. Keep `-C`, `-f` and `--file`
+  inside the checkout.
+- **Go stamps.** Use only `-s`, `-w` and `-X package.name=value` or `-X=package.name=value`
+  in `-ldflags`. Quote the whole flag list when it contains spaces. The value can be
+  a literal, `${{ github.sha }}` or `${{ github.ref_name }}`. Prefer the SHA. Only
+  interpolate a ref name when you control its characters.
 
-Use the Docker cache opt-outs throughout the upload job. Omit `--cache-from`,
-`--cache-to` and `--build-context`. Move unrecognised actions to a job that needs the
-signer, or to a caller job that needs the reusable call. A local action, an unknown
-remote action or `actions/upload-artifact/merge` could publish the same name from a
-parallel job. The audit also recognises the download and signing actions above and
-`actions/cache`, `actions/cache/restore` and `actions/cache/save` as non-uploaders.
-They still cannot precede the signed upload in the build job.
+### Repair a producer that stays at Level 2
+
+Use the listed commands in a `run` script with a separate signing job. If the build
+requires an unlisted action or flag, use the tagged SLSA generator described below.
+These examples assume the other isolation requirements are met and the tools are available.
+
+| Tool | Level 3 example | Level 2 example | Repair |
+| :--- | :--- | :--- | :--- |
+| Go | `go build -ldflags "-s -w -X main.version=${{ github.sha }}" .` | `go build -ldflags=-extld=tool .` | Remove the external linker or use the generator. |
+| Make | `make -j 4 release` | `make -j4 release` | Separate the count from the flag. |
+| Cargo | `cargo test && cargo build --workspace` | `cargo build --config custom.toml` | Use the checked-in defaults. |
+| npm | `npm ci && npm run build` | `npm install && npm run build` | Install from the lock file with `npm ci`. |
+| pnpm | `pnpm install --frozen-lockfile && pnpm run build` | `pnpm -r build` | Use the locked install and a package build script. |
+| Yarn | `yarn install --immutable && yarn build` | `yarn install && yarn build` | Require an immutable or frozen lock file. |
+| Docker | `docker buildx build --platform linux/amd64,linux/arm64 .` | `docker/build-push-action` or `--cache-from` | Build in a script without an imported cache. |
+| GoReleaser | `goreleaser release --clean` | `goreleaser/goreleaser-action` or `--config` | Use the command with its default configuration. |
 
 Consumers should check the signing workflow as well as the repository. Replace the
 example owner, repository, archive and reusable workflow with the expected values.
@@ -332,7 +382,7 @@ gh attestation verify dist/app.tar.gz --repo owner/project \
   --signer-workflow owner/project/.github/workflows/attest.yml
 ```
 
-See `TestLevel3OrdinaryLayouts`, `TestLevel3ClosedCommands`, `TestLevel3Execution` and
+See `TestProducerGuide`, `TestProducerLayouts`, `TestLevel3OrdinaryLayouts`, `TestLevel3ClosedCommands`, `TestLevel3Execution` and
 `TestLevel3PossibleUploaders` in `internal/forge/provenance_workflow_test.go`.
 
 The SLSA generator's `generator_generic_slsa3.yml` is credited Level 3 although the caller's job
@@ -350,8 +400,10 @@ The audit reports unreadable remote calls, unverified generator refs and nested 
 calls. It checks every workflow, including those without a tag trigger.
 
 A job or step with literal `if: false` or `if: ${{ false }}` contributes no build or
-signing evidence. A conditional signer can show a signing step without proving that
-it runs. Its call earns at most Level 2. The audit still checks every declared signer
+signing evidence. A missing dependency or cycle also prevents credit.
+GitHub propagates [skipped dependencies](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idneeds)
+through the chain. A job with its own [status function](https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#status-check-functions)
+can override the implicit success check. A conditional signer that may run earns at most Level 2. The audit still checks every declared signer
 step and job grant. Text printed by `echo` or `printf` provides no signing evidence.
 
 `enforce_cosign` needs a `cosign sign`, `sign-blob`, `attest` or `attest-blob` step, or a
