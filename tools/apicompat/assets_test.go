@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -72,6 +73,10 @@ func TestGateSourceStaysOutOfPackagePatterns(t *testing.T) {
 // gate through env, the step names the gate program by its asset path, and the only other
 // command is the draft step's.
 func TestWorkflowRunsTheGate(t *testing.T) {
+	// Callers can assign the untyped constant directly to their own string type.
+	type workflowText string
+	const _ workflowText = Workflow
+
 	copyBytes, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(WorkflowFile)))
 	if err != nil {
 		t.Fatal(err)
@@ -85,6 +90,9 @@ func TestWorkflowRunsTheGate(t *testing.T) {
 	}
 	if err := ghworkflow.HostedGateFault(&spec, "api-compatibility", ghworkflow.HostedGateDefaultBranch); err != nil {
 		t.Fatalf("the workflow departs from the hosted gate shape: %v", err)
+	}
+	if got := spec.Jobs["api-compatibility"].TimeoutMinutes.Value; got != strconv.Itoa(baseJobMinutes) {
+		t.Errorf("api-compatibility job timeout-minutes = %q, want %d", got, baseJobMinutes)
 	}
 	runs, err := forge.WorkflowRuns([]byte(Workflow))
 	if err != nil {

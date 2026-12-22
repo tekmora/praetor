@@ -73,6 +73,10 @@ const (
 // (docs/guides/api-compatibility.md).
 // The job keeps module and build caches of its own, keyed by its job name, instead of
 // setup-go's shared one (internal/forge/go_cache_checks.go).
+// The literal timeout keeps Workflow an untyped string constant. TestWorkflowRunsTheGate
+// checks it against baseJobMinutes. RenderWorkflow adds InstallTimeoutMinutes for packages.
+// The job-timeout audit takes the slowest job duration d in minutes across the latest three
+// successful workflow runs. The timeout must be at least 1.25 × d and at most max(30, 4 × d).
 //
 // Audit locks an adopter's copy to these bytes, so the text holds to the policies an adopter
 // may enforce without being able to edit it: every action is pinned by full commit SHA with its
@@ -91,7 +95,7 @@ jobs:
   api-compatibility:
     name: Go API Compatibility
     runs-on: ubuntu-26.04
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
 ` + ghworkflow.HostedGateDraftStep + `      - name: Checkout source` + ghworkflow.HostedGateStepIf + `
         # yamllint disable-line rule:line-length
@@ -138,6 +142,10 @@ jobs:
 // internal/managedasset/testdata/shipped/api-compatibility.sha256 records every text ever
 // shipped, and TestShippedTextLedger fails until each outgoing text is listed here.
 var priorDigests = map[string]string{
+	// The 25-minute gate before the run deadline took precedence over module exceptions.
+	"2b5315551609e6e9c8ab5766f3ea569d82d4c1f7c60f78d96a76d8e1d91f5dc0": Directory + "/" + GateFile,
+	// The gate with a 55-minute deadline for the former 60-minute job.
+	"6a3656c422cf9f6500a0671fe15c27253219e4fcc9d4a8d3678dbf476b1037ae": Directory + "/" + GateFile,
 	"b1b8cda8e5e0f06c5f8d58e4df59fa7c567b599382da19854228466696b157a6": WorkflowFile, // before review events shared the PR concurrency group
 	"0b93b127b9d26320e4e8566881fed76f6eeaf66724d42cb4c215d3a21b5ee59f": WorkflowFile, // before review events shared the PR concurrency group
 	// Emitted sources before complete docstring coverage and explained suppressions.
@@ -203,6 +211,9 @@ var priorDigests = map[string]string{
 	"2e42c9c296492a39b5657e364b9bffc589731aaa96f676d3c320d1650896c3d9": WorkflowFile,
 	// The draft skip rendering before the compare step set TMPDIR to the runner temp (#1907).
 	"7adb370198f73023178d900ad25735b5959691f7260b89224e55a2c3e0b399a9": WorkflowFile,
+	// The standard and draft skip workflows with a 60-minute job timeout.
+	"eac9e468a3d39856bd1150977195458b9c5578662a9c7ae3b43c5ee1e56763c7": WorkflowFile,
+	"deb24884572be4e7607813569a8ca971aaa6919e1980f278b39e5b4d4a07868f": WorkflowFile,
 }
 
 var assetNames = [...]string{GateFile, PlaceholderFile}

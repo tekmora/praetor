@@ -15,10 +15,14 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/cordanaLLM/praetor/internal/ghworkflow"
+	"github.com/cordanaLLM/praetor/tools/apicompat"
 )
 
 type mockTracker struct {
@@ -270,18 +274,46 @@ func TestBuildModule_Positive_SkipsTestOnlyRequirements(t *testing.T) {
 	}
 }
 
-// Boundary: download retries stay within the 60-minute CI job and divide remaining context budget.
-func TestRetryModuleGo_Boundary_RetryLoopBoundedByJobAndContextDeadline(t *testing.T) {
+// workflowTimeout reads the job clock independently of the install step's clock.
+func workflowTimeout(t *testing.T, settings apicompat.Settings) time.Duration {
+	t.Helper()
+	rendered, err := apicompat.RenderWorkflow(apicompat.Workflow, settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := ghworkflow.Parse([]byte(rendered))
+	if err != nil {
+		t.Fatal(err)
+	}
+	minutes, err := strconv.Atoi(spec.Jobs["api-compatibility"].TimeoutMinutes.Value)
+	if err != nil {
+		t.Fatalf("api-compatibility timeout-minutes: %v", err)
+	}
+	return time.Duration(minutes) * time.Minute
+}
+
+// TestGateTimeoutsFitWorkflow reserves setup time even when the install uses its entire budget.
+func TestGateTimeoutsFitWorkflow(t *testing.T) {
 	t.Parallel()
-	const ciJobTimeout = 60 * time.Minute
-	if runTimeout >= ciJobTimeout {
-		t.Errorf("runTimeout = %v, must be less than %v CI job limit", runTimeout, ciJobTimeout)
+	plain := workflowTimeout(t, apicompat.Settings{})
+	packages := workflowTimeout(t, apicompat.Settings{SystemPackages: []string{"libudev-dev", "libgl-dev"}})
+	const base = runTimeout + 5*time.Minute
+	const withInstall = base + apicompat.InstallTimeoutMinutes*time.Minute
+	if plain != base || packages != withInstall {
+		t.Errorf("job timeouts without/with packages = %v/%v, want %v/%v", plain, packages, base, withInstall)
+	}
+	if moduleTimeout > runTimeout {
+		t.Errorf("moduleTimeout %v exceeds runTimeout %v", moduleTimeout, runTimeout)
 	}
 	maxRetrySpan := downloadAttempts*downloadTimeout + firstBackoff + secondBackoff
-	if maxRetrySpan >= ciJobTimeout {
-		t.Errorf("three stalled download attempts can take %v, exceeding %v CI job limit", maxRetrySpan, ciJobTimeout)
+	if maxRetrySpan >= runTimeout {
+		t.Errorf("stalled downloads can take %v, want less than runTimeout %v", maxRetrySpan, runTimeout)
 	}
+}
 
+// Boundary: download retries divide the remaining context budget.
+func TestRetryModuleGo_Boundary_RetryLoopBoundedByJobAndContextDeadline(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
 		ctx, cancel := context.WithTimeout(t.Context(), 450*time.Millisecond)

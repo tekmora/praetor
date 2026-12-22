@@ -165,6 +165,14 @@ with exactly the declared names, one per line so that no line passes yamllint's 
 the text before the key existed (`TestRenderWorkflow_Boundary_EmptySettingsKeepTheBytes`). Nothing
 sets `CGO_ENABLED`: a module is never compared with cgo silently switched off.
 
+The job timeout is **5 minutes for setup and cleanup + 25 minutes for the gate + 15 minutes
+only when `api.system_packages` is nonempty**. That gives the job 30 minutes without packages
+and 45 minutes with them, regardless of the number of packages. Checkout, Go setup, cache
+restores and gate startup share the five minutes with reporting and cleanup. The gate starts
+its own timer after installation. If setup overruns its allowance, the job can still time out
+before the gate finishes (`TestGateTimeoutsFitWorkflow` in
+`tools/apicompat/gate/download_retry_test.go`).
+
 The rendering is per repository, like the default-branch rendering above
 (`adopt.FamilyForRepository`): audit locks the copy to the rendering for this repository's
 manifest, so a hand-edited copy fails and so does a copy rendered for other packages
@@ -175,6 +183,34 @@ changed, without `--force`; an edited one still needs `--force`
 (`TestAdoptRefreshesUneditedRenderingsWhenTheManifestChanges` in
 `internal/adopt/api_system_packages_test.go`, `TestPriorRendering_RecognisesRenderingsOfOtherSettings`
 in `internal/managedasset/manifest_render_test.go`).
+
+### When the time limits affect your repository
+
+**The gate exits with status 2 if its 25-minute deadline expires.** The previous
+gate allowed 55 minutes in a 60-minute job. Raising the job timeout cannot
+extend the gate's deadline. A module exception never excuses a missed gate deadline. See
+`TestGate_BuildExceptionDeadline` in `tools/apicompat/gate/main_review_test.go`.
+Issue #2201 tracks a configurable gate budget.
+
+**A build can time out sooner.** The gate divides the remaining time among
+up to three `go list -export ./...` attempts. Even with all 25 minutes left,
+reserving 5 and 15 seconds for retries leaves about 8 minutes 13 seconds for
+the first attempt. The gate stops a longer build and retries it while time remains.
+
+**A `job-timeout` warning does not fail `praetorctl audit`.** Let `S` be the
+job's slowest duration in minutes across the last three successful default-branch
+workflow runs (or fewer if available). The rule accepts timeouts from
+`1.25 × S` through `max(30, 4 × S)` (`internal/forge/job_timeout_audit.go`).
+With system packages, the 45-minute timeout exceeds the upper bound whenever
+`S` is **below 11.25 minutes**. Without packages, the 30-minute timeout falls
+below the minimum when `S` exceeds 24 minutes. A successful push run can
+finish without comparing any modules if there is no base revision.
+
+To silence the warning, add a `job-timeout` exception for
+`.github/workflows/praetor-api.yml` to `exceptions` in `.standards.yaml`.
+Give a reason, category and expiry date. Renew the exception when it expires
+if the warning still applies. Editing `timeout-minutes` makes the workflow
+fail the audit check against the manifest's rendering.
 
 ### A module that cannot be built even so
 
@@ -192,9 +228,11 @@ exceptions:
 
 The entry follows the rules of the exceptions list (one line of reason, an expiry within the category interval (A: stated, at most 90 days; B: 3 days, C: 10 days, D: 120 days; uncategorized: 90 days), no repeats; `config.ValidateExceptions`) and takes a `path` to one `go.mod`, never a glob,
 and no `${{` in the reason, because the workflow carries the entries to the gate in the
-environment variable `APICOMPAT_EXCEPTIONS`; the gate reads no manifest. While the entry holds,
-through the end of its `expires` day in UTC, a build failure of that module is not a failure: the
-gate prints `not compared`, with the reason and the expiry, in its report and as a warning
+environment variable `APICOMPAT_EXCEPTIONS`; the gate reads no manifest. A live exception excuses
+only that module's build failure, through the end of its `expires` day in UTC. If the gate's
+run deadline expires, the gate always fails with status 2, even during the last module's build
+(`TestGate_BuildExceptionDeadline` in `tools/apicompat/gate/main_review_test.go`).
+For an excused failure the gate prints `not compared`, with the reason and expiry, in its report and as a warning
 annotation, compares the other modules and exits as if the module were absent from the comparison.
 A module that builds is compared whatever the list says. Once the entry expired, or without one,
 the build failure fails the gate with status 2 as before, naming the expired entry
@@ -258,7 +296,7 @@ binary you built.
    excuses it (`TestBuildModule_Positive_FirstDownloadFailsThenSucceeds`,
    `TestBuildModule_Positive_SkipsTestOnlyRequirements`,
    `TestBuildModule_Negative_EveryDownloadFails`,
-   `TestBuildModule_Boundary_RetryLoopBoundedByJobAndContextDeadline`,
+   `TestRetryModuleGo_Boundary_RetryLoopBoundedByJobAndContextDeadline`,
    `TestGate_Negative_ExceptionForModulePlusDownloadFailureStillFailsGate` in
    `tools/apicompat/gate/download_retry_test.go`). It then runs `go list -export ./...` at `HEAD`, so a
    module whose packages do not build fails instead of reading as empty (unless a live
@@ -373,9 +411,9 @@ PRAETOR_UPDATE_SHIPPED_TEXTS=1 go test ./internal/managedasset -run 'TestShipped
 
 Both Go files are formatted with gofumpt and pass `go vet` without a tag for the placeholder and
 with `-tags apicompatgate` for the gate, because audit locks them byte for byte and an adopter
-cannot reformat them. `TestManagedAssetsAreLintClean` in
-`internal/managedasset/lint_clean_test.go` holds every managed asset of every family to that kind
-of default (see [Locked assets and linters](figures.md#locked-assets-and-linters)).
+cannot reformat them. `scripts/test_emitted_hook_lint.py` checks the managed Go files
+with gofmt, gofumpt and untagged `go vet` (see
+[Locked assets and linters](figures.md#locked-assets-and-linters)).
 
 Praetor lints, vets and scans the gate with its build tag (`make lint`, `make sec`,
 `.golangci.yml` `run.build-tags`) and tests it by building the embedded bytes

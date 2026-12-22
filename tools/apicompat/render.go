@@ -23,8 +23,16 @@ const (
 	ExceptionsEnv = "APICOMPAT_EXCEPTIONS"
 	// InstallStepName names the step that installs api.system_packages.
 	InstallStepName = "Install system packages for the Go build"
+	// Setup includes checkout, cache restores, gate startup, reporting and cleanup.
+	setupMinutes = 5
+	// The standalone gate cannot import this package. TestGateTimeoutsFitWorkflow
+	// checks both job budgets against its actual runTimeout.
+	gateMinutes = 25
 	// InstallTimeoutMinutes bounds the install step.
 	InstallTimeoutMinutes = 15
+	baseJobMinutes        = setupMinutes + gateMinutes
+	packageJobMinutes     = baseJobMinutes + InstallTimeoutMinutes
+	jobTimeoutPrefix      = "\n    timeout-minutes: "
 )
 
 const (
@@ -87,11 +95,30 @@ func exceptionsLines(entries []ModuleException) (string, error) {
 	return exceptionsComment + exceptionsKey + string(quoted) + "\n", nil
 }
 
-// RenderWorkflow returns plain, a rendering of Workflow for any default branch, with the
-// settings applied: the install step directly before the gate step, and the exceptions in the
-// gate step's environment. Empty settings return plain unchanged, so a repository that declares
-// neither keeps today's bytes. A plain that lacks either insertion point is an error.
+// replaceJobTimeout changes exactly one job deadline, never a step's timeout.
+func replaceJobTimeout(text string, from, to int) (string, bool) {
+	before := jobTimeoutPrefix + strconv.Itoa(from) + "\n"
+	if strings.Count(text, jobTimeoutPrefix) != 1 || !strings.Contains(text, before) {
+		return "", false
+	}
+	return strings.Replace(text, before, jobTimeoutPrefix+strconv.Itoa(to)+"\n", 1), true
+}
+
+// RenderWorkflow applies settings to Workflow for any default branch. The install step
+// extends the job by its full timeout. Exceptions alone leave the job deadline unchanged.
 func RenderWorkflow(plain string, settings Settings) (string, error) {
+	if len(settings.SystemPackages) > 0 {
+		var ok bool
+		plain, ok = replaceJobTimeout(plain, baseJobMinutes, packageJobMinutes)
+		if !ok {
+			return "", fmt.Errorf("the API compatibility workflow needs one %d-minute job timeout", baseJobMinutes)
+		}
+	}
+	return renderSteps(plain, settings)
+}
+
+// renderSteps inserts the package step and the gate's exceptions environment.
+func renderSteps(plain string, settings Settings) (string, error) {
 	if settings.Empty() {
 		return plain, nil
 	}
@@ -115,12 +142,18 @@ func RenderWorkflow(plain string, settings Settings) (string, error) {
 	return rendered, nil
 }
 
-// StripSettings is RenderWorkflow's inverse: it returns the plain workflow text behind a
-// rendering, and ok only when text is exactly RenderWorkflow of that plain text with the
-// settings it carries. An edited step or line, or any other deviation, returns false, so only
-// Praetor's own output is recognised. Text that carries no settings returns itself with ok.
+// StripSettings reverses RenderWorkflow after verifying the rendered steps byte for byte.
+// Earlier 60-minute jobs kept the same timeout with packages. Leave that line intact
+// so adoption can check the stripped text against its ledger of shipped workflows.
 func StripSettings(text string) (plain string, ok bool) {
-	return ghworkflow.StripRendering(text, readSettings, RenderWorkflow)
+	plain, ok = ghworkflow.StripRendering(text, readSettings, renderSteps)
+	if !ok || !strings.Contains(text, installStepOpen) {
+		return plain, ok
+	}
+	if strings.Contains(plain, jobTimeoutPrefix+"60\n") {
+		return plain, strings.Count(plain, jobTimeoutPrefix) == 1
+	}
+	return replaceJobTimeout(plain, packageJobMinutes, baseJobMinutes)
 }
 
 // readSettings cuts the install step and the exceptions env lines out of text and parses what
