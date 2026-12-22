@@ -469,7 +469,7 @@ entries:
       - "npm:micromark-extension-mdxjs"
   - name: "parse5"
     url: "https://github.com/inikulin/parse5"
-    detail: "8.0.1"
+    detail: "8.1.1"
     section: "shipped"
     kind: "dependency"
     relation: "integrated"
