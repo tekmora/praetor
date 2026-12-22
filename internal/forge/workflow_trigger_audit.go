@@ -88,7 +88,7 @@ func (f workflowTriggerFinding) String() string {
 // (#817). It reads every workflow under .github/workflows and reports, naming the file, the line
 // and the trigger:
 //
-//   - a required check whose workflow lets one event cancel another in the same group;
+//   - a required check whose workflow lets another event displace a pending or running check in the same group;
 //   - a push trigger that runs on every branch: no branches or tags filter, only a
 //     branches-ignore filter, or a branches pattern of asterisks alone;
 //   - a job a pull_request run starts that runs its work on a draft pull request: its first step

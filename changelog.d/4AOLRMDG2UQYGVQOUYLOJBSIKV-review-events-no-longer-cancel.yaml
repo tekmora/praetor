@@ -1,2 +1,2 @@
 type: fixed
-title: Review events no longer cancel or duplicate required platform checks, and the workflow audit warns when events can cancel each other.
+title: Review events no longer cancel platform checks. Scheduled scans recover cancelled runs and deferred fork reviews. The workflow audit warns when shared groups can drop pending or running checks.

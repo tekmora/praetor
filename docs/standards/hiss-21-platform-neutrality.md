@@ -102,19 +102,24 @@ like schedule and workflow dispatch, run only from the workflow file on the defa
 that adds or changes the release workflow is released by hand (`gh run rerun --failed`) until it lands.
 The job condition restricts runs on `check_run` and `status` events to review bots declared in
 `ReviewHoldBots`, ignoring unrelated checks and pending statuses. For each open PR within the same page
-bound, it inspects the newest `portability.yml` PR run on that head and its current attempt's failed-job
-annotations. It reruns a completed failed run only when the hold title is present and the shared counter
-now returns zero for both counts. It rechecks the run attempt and PR head immediately before rerunning;
-unrelated failures are left alone. Rerunning the workflow also reruns its other jobs. Each pull request's
-release scan now runs isolated: a read failure fails only that pull request (no rerun for it), prints
-`Review hold release read failed` naming it, the scan continues for the others, and the job exits 1 at the end.
+bound, it inspects the newest `portability.yml` pull request run on that head. A completed failure
+needs the hold title on a failed job of the current attempt. A cancelled first attempt can have
+no jobs, so it qualifies without an annotation, including after a manual cancellation. A later
+cancelled attempt needs a manual rerun to avoid restarting the matrix indefinitely. A writable scan reruns
+the whole workflow only after both review counts reach zero and it rechecks the completed attempt
+and the open, non-draft PR head. Busy or successful runs and unrelated failures stay untouched.
+On a read failure the scan skips that PR, prints `Review hold release read failed` with its
+number, continues scanning other PRs and exits 1 at the end.
 
-The release script is rendered inline by `RenderReviewHoldReleaseWorkflow`; it never checks out
-PR code. Its token has Actions write and pull-request, Checks and commit-status read
+The release script is rendered inline by `RenderReviewHoldReleaseWorkflow`. It never checks out
+PR code. It requests Actions write and pull-request, Checks and commit-status read
 permissions. Fork runs with an empty `pull_requests` array match the PR by both head repository
-full name and head SHA; runs with PR associations retain the PR-number match. Review-event tokens
-on forks may lack write permission; the scheduled workflow on the default branch provides the
-retry path after this workflow lands there. The pilot covers this platform workflow; adoption rollout can reuse `RenderReviewHoldStep`, `RenderReviewCheckStep` and the same counter.
+full name and head SHA. Runs with PR associations retain the PR-number match.
+[Fork review events have read-only access](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_review).
+The triggering event determines access for the entire scan. A read-only scan names each deferred
+run in a notice and leaves the write to the default branch's scheduled scan every 15 minutes.
+Separate job concurrency groups keep a fork review from replacing a pending writable scan.
+The pilot covers this platform workflow. Adoption rollout can reuse `RenderReviewHoldStep`, `RenderReviewCheckStep` and the same counter.
 Committed copies are checked against their renderers by `TestReviewHoldRendering`, and
 `TestReviewHoldCounter` / `TestReviewHoldRelease` execute the actual Bash and jq against API
 fixtures without accessing the forge.
@@ -676,5 +681,7 @@ to its end, so every main commit gets a verdict. `ci.yml`, `codeql.yml`, `consol
 `review-hold-release.yml` listens for submitted and dismissed reviews. It can retry a held
 `pull_request` run without starting a competing matrix. A thread opened after a green run
 still blocks merge under `required_review_thread_resolution` in `.github/rulesets/main.json`.
+Pending bot work alone does not reset a green gate. Recheck the head's bot checks, statuses
+and reviews before landing.
 See [required checks per event](../guides/workflow-triggers.md#required-checks-per-event)
 for recovery after a cancellation.

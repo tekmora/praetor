@@ -343,12 +343,24 @@ func workflowContextJobs(data []byte, identity string, called calledWorkflows) (
 	if !triggersOnEveryPullRequest(&spec.On) {
 		return nil, nil
 	}
+	jobs, err := provenContextJobs(&spec, identity, called)
+	if err != nil {
+		return nil, err
+	}
+	return jobs, nil
+}
+
+// provenContextJobs retains independent proofs for the trigger audit even when
+// another job cannot be expanded. Ruleset and rename callers require a complete
+// inventory through workflowContextJobs.
+func provenContextJobs(spec *workflowSpec, identity string, called calledWorkflows) (map[string][]string, error) {
 	if len(spec.Jobs) > maxJobsPerFile {
 		return nil, fmt.Errorf("workflow exceeds %d jobs", maxJobsPerFile)
 	}
 	ids := sortedJobIDs(spec.Jobs)
-	covered := aggregateCoveredJobs(&spec, ids)
+	covered := aggregateCoveredJobs(spec, ids)
 	contexts := make(map[string][]string)
+	var firstErr error
 	for i := 0; i < len(ids) && i < maxJobsPerFile; i++ {
 		job := spec.Jobs[ids[i]]
 		if covered[ids[i]] || !requiredJob(&job, identity) {
@@ -356,11 +368,16 @@ func workflowContextJobs(data []byte, identity string, called calledWorkflows) (
 		}
 		names, err := requiredJobContexts(ids[i], job, called, identity)
 		if err != nil {
-			return nil, err
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
-		contexts[ids[i]] = names
+		if len(names) != 0 {
+			contexts[ids[i]] = names
+		}
 	}
-	return contexts, nil
+	return contexts, firstErr
 }
 
 // requiredJobContexts returns the contexts of one required job: those of the reusable workflow

@@ -283,6 +283,10 @@ const reviewFixtureStub = `#!/usr/bin/env bash
 set -euo pipefail
 MSYS2_ARG_CONV_EXCL='*' jq --binary -cn --args '$ARGS.positional' -- "$@" >> "$FIXTURE_DIR/calls"
 if [[ "$1 $2" == 'run rerun' ]]; then
+  if [[ -f "$FIXTURE_DIR/read-only" ]]; then
+    echo 'HTTP 403: Resource not accessible by integration' >&2
+    exit 1
+  fi
   printf '%s\n' "$3" >> "$FIXTURE_DIR/reruns"
   exit 0
 fi
@@ -542,6 +546,7 @@ func TestReviewHoldRelease(t *testing.T) {
 		{"rerun already started", "current-run.json", `{"status":"queued","run_attempt":2}`, false, 3},
 		{"latest attempt changed", "current-run.json", `{"status":"completed","run_attempt":2}`, false, 3},
 		{"head moved", "current-pr.json", `{"state":"open","head":{"sha":"new-head"}}`, false, 4},
+		{"now draft", "current-pr.json", `{"state":"open","draft":true,"head":{"sha":"head"}}`, false, 4},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -563,6 +568,85 @@ func TestReviewHoldRelease(t *testing.T) {
 				t.Fatalf("reruns=%q want %t; %s", data, tc.rerun, out)
 			}
 		})
+	}
+}
+
+// TestReviewReleaseReadOnlyFork defers every write from the fork event, even for another PR.
+func TestReviewReleaseReadOnlyFork(t *testing.T) {
+	for _, event := range []string{"pull_request_review", "pull_request_review_comment", "schedule"} {
+		t.Run(event, func(t *testing.T) {
+			dir := reviewFixtures(t)
+			writeReviewFixture(t, dir, "read-only", "")
+			writeReviewFixture(t, dir, "prs.json", `[{"number":1,"head":{"sha":"head","repo":{"full_name":"fixture/repo"}}}]`)
+			fork := event != "schedule"
+			prefix := "GITHUB_EVENT_NAME=" + event + "\nFORK_REVIEW=" + strconv.FormatBool(fork) + "\n"
+			out, err := runReviewScript(t, dir, prefix+reviewHoldReleaseScript)
+			if !fork {
+				if err == nil || !strings.Contains(out, "HTTP 403") {
+					t.Fatalf("unexpected write denial must fail: %s %v", out, err)
+				}
+				return
+			}
+			if err != nil || !strings.Contains(out, "::notice::") || !strings.Contains(out, "run 42") ||
+				!strings.Contains(out, "schedule") || !strings.Contains(out, "15 minutes") {
+				t.Fatalf("missing fork deferral: %s %v", out, err)
+			}
+			want := append([][]string{reviewRESTCall("pulls?state=open&sort=created&direction=asc", 1)}, reviewReleaseCalls("1", 1)...)
+			assertReviewCalls(t, dir, want)
+		})
+	}
+}
+
+// TestReviewReleaseForkRouting pins the event predicate, writable scan and isolated queue.
+func TestReviewReleaseForkRouting(t *testing.T) {
+	rendered := RenderReviewHoldReleaseWorkflow()
+	const fork = "(github.event_name == 'pull_request_review' || github.event_name == 'pull_request_review_comment') && github.event.pull_request.head.repo.full_name != github.repository"
+	for _, want := range []string{
+		"FORK_REVIEW: ${{ " + fork + " }}",
+		"group: ${{ " + fork + " && 'review-hold-release-fork' || 'review-hold-release' }}",
+		"schedule:\n    - cron: '*/15 * * * *'",
+		"permissions:\n  actions: write",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("missing release routing %q", want)
+		}
+	}
+}
+
+// TestReviewReleaseCancelledPR recovers a cancelled run even before any job could annotate it.
+func TestReviewReleaseCancelledPR(t *testing.T) {
+	for _, tc := range []struct{ name, file, data, want string }{
+		{"clear", "", "", "42\n"},
+		{"pending", "checks.json", `{"check_runs":[{"name":"CodeRabbit","status":"queued"}]}`, ""},
+		{"superseded attempt", "current-run.json", `{"status":"completed","run_attempt":2}`, ""},
+		{"head moved", "current-pr.json", `{"state":"open","head":{"sha":"other"}}`, ""},
+		{"closed", "current-pr.json", `{"state":"closed","head":{"sha":"head"}}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := reviewFixtures(t)
+			runs, err := readReviewFixture(t, dir, "runs.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeReviewFixture(t, dir, "runs.json", strings.Replace(string(runs), "failure", "cancelled", 1))
+			writeReviewFixture(t, dir, "jobs.json", `{"jobs":[]}`)
+			if tc.file != "" {
+				writeReviewFixture(t, dir, tc.file, tc.data)
+			}
+			assertReviewReleasePass(t, dir, "schedule", tc.want)
+		})
+	}
+}
+
+// TestReviewReleaseCancelledRetry stops repeated cancellations from scheduling the matrix forever.
+func TestReviewReleaseCancelledRetry(t *testing.T) {
+	dir := reviewFixtures(t)
+	writeReviewFixture(t, dir, "runs.json", `{"workflow_runs":[{"id":42,"run_number":8,"run_attempt":2,"head_sha":"head","event":"pull_request","status":"completed","conclusion":"cancelled","pull_requests":[{"number":1}]}]}`)
+	writeReviewFixture(t, dir, "current-run.json", `{"status":"completed","run_attempt":2}`)
+	assertReviewReleasePass(t, dir, "schedule", "")
+	summary, err := readReviewFixture(t, dir, "summary")
+	if err != nil || !strings.Contains(string(summary), "run 42 attempt 2") || !strings.Contains(string(summary), "manual rerun") {
+		t.Fatalf("missing manual recovery instructions: %q, %v", summary, err)
 	}
 }
 
@@ -682,14 +766,19 @@ func assertReleaseWorkflowRendered(t *testing.T) {
 // updateReviewHoldPortability regenerates only the rendered barrier step when explicitly requested.
 func updateReviewHoldPortability(t *testing.T, data []byte) []byte {
 	t.Helper()
-	if os.Getenv(updateReviewHoldWorkflowEnv) != "1" {
-		return data
-	}
 	pattern := regexp.MustCompile(`(?m)^      - name: Stop while review is open\n(?:        .*\n)*`)
 	if matches := pattern.FindAll(data, -1); len(matches) != 1 {
 		t.Fatalf("rendered barrier steps=%d; want 1 (review-gate only)", len(matches))
 	}
-	updated := pattern.ReplaceAllString(string(data), RenderReviewHoldStep(false))
+	// Preserve GraphQL and shell variables literally. Exercise the update on
+	// every read so a broken replacement cannot silently corrupt the next write.
+	updated := pattern.ReplaceAllLiteralString(string(data), RenderReviewHoldStep(false))
+	if os.Getenv(updateReviewHoldWorkflowEnv) != "1" {
+		if updated != string(data) {
+			t.Fatal("regenerating the review barrier would change portability.yml")
+		}
+		return data
+	}
 	if err := os.WriteFile("../../.github/workflows/portability.yml", []byte(updated), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -1111,7 +1200,7 @@ func TestReviewReleaseOriginalEvent(t *testing.T) {
 	assertReviewReleasePass(t, dir, "pull_request_review", "42\n")
 }
 
-// TestReviewReleaseAfterGreen leaves a successful matrix alone even on a new review.
+// TestReviewReleaseAfterGreen leaves a successful matrix alone even on a new review or bot check.
 func TestReviewReleaseAfterGreen(t *testing.T) {
 	dir := reviewFixtures(t)
 	runs, err := readReviewFixture(t, dir, "runs.json")
@@ -1119,6 +1208,7 @@ func TestReviewReleaseAfterGreen(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeReviewFixture(t, dir, "threads.json", `{"data":{"repository":{"pullRequest":{"headRefOid":"head","reviewThreads":{"nodes":[{"isResolved":false}],"pageInfo":{"hasNextPage":false}}}}}}`)
+	writeReviewFixture(t, dir, "checks.json", `{"check_runs":[{"name":"CodeRabbit","status":"in_progress"}]}`)
 	writeReviewFixture(t, dir, "runs.json", strings.ReplaceAll(string(runs), `"conclusion":"failure"`, `"conclusion":"success"`))
 	assertReviewReleasePass(t, dir, "pull_request_review", "")
 	want := append([][]string{reviewRESTCall("pulls?state=open&sort=created&direction=asc", 1)}, reviewReleaseCalls("1", 0)...)

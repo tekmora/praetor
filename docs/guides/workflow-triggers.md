@@ -25,7 +25,7 @@ Each finding names the workflow file, the line of the trigger or job, and what s
 | A job that needs a job held back on a draft, whatever its condition and its own first step | GitHub skips a job whose need failed or was skipped unless its condition runs it after one, and reports the skip as successful, which a required check accepts, so a draft passes the job without its work; its own draft step never runs. The check does not read the status functions in the condition ([Limits](#limits)). Each job of a chain is reported, naming the need that holds it back. | `TestAuditWorkflowTriggers_JobsSkippedThroughNeeds`, `TestAuditWorkflowTriggers_NeedSkipWhateverTheCondition`, `TestAuditWorkflowTriggers_NeedsChainAtTheJobBound` |
 | Jobs whose `needs` form a cycle, or need a job on one | No order runs them, so the check cannot say what they do on a draft. One finding names them all, on the line of the first of them. | `TestAuditWorkflowTriggers_ReportsNeedsCycle` |
 | A `pull_request` trigger whose jobs stop on a draft but that does not list `ready_for_review` in `types` | Marking the draft ready starts no run, so its failed check stands until the next push. | same |
-| Two events can cancel each other’s required checks in a shared workflow concurrency group | The replacement run can leave the original event without a passing result. See [Required checks per event](#required-checks-per-event). | `TestRequiredCheckCancellation`, `TestRequiredCheckCancellationBoundaries` |
+| Two events share a workflow concurrency group that can drop required checks | A new run can replace a pending run even with in-progress cancellation disabled. See [Required checks per event](#required-checks-per-event). | `TestRequiredCheckCancellationBoundaries`, `TestWorkflowConcurrencyQueues`, `TestWorkflowConcurrencyPartialContexts` |
 | A step in a `pull_request` workflow or branch-`push` workflow running a full-tree command without a guard limiting it to default branch, tags or schedule | Commands such as `pre-commit run --all-files`, `prek run --all-files`, `lefthook run <hook> --all-files`, any `--all-files` flag, `molecule test --all`, or `pre-commit/action` without `extra_args` (its default is `--all-files`) scan the entire repository on every pull request or branch push instead of scoping to changed files. A job or step condition counts as a guard only when it names the default branch, a tag or `schedule` and carries no `\|\|`, `!=` or negation, which could run the step on a pull request again. | `TestAuditWorkflowTriggers_FullTree_Negative_PullRequestPreCommitAllFiles`, `TestAuditWorkflowTriggers_FullTree_Negative_MoleculeAll`, `TestAuditWorkflowTriggers_FullTree_PushFilters`, `TestAuditWorkflowTriggers_FullTree_Negative_WideningConditions`, `TestAuditWorkflowTriggers_FullTree_PreCommitAction` |
 
 The draft check excludes `pull_request_target` and `issue_comment` triggers. The permission audit covers
@@ -119,8 +119,8 @@ no finding:
   plus `github.event.pull_request.number || github.run_id`, and `cancel-in-progress` is true
   only for `pull_request`. A new push to a pull request cancels that pull request's older run.
   The gates leave review events to a separate workflow. Pushes, merge groups and dispatches
-  get their own run IDs because GitHub replaces the older pending run of
-  a group whenever a newer one joins, even without `cancel-in-progress`: a group keyed on the
+  get their own run IDs because GitHub's default queue replaces the older pending run of
+  a group whenever a newer one joins, even without `cancel-in-progress`. A group keyed on the
   branch would drop queued pushes to `main`. Workflows without a `pull_request` trigger
   (Praetor's own `adopt.yml`, `adopt-comment.yml`, `release-binaries.yml`, `wiki-sync.yml`) carry
   no group, since a run-id group would change nothing there. Every `actions/checkout` step in an emitted gate sets
@@ -164,13 +164,25 @@ it can cancel the PR run and repeat the matrix. A green review run can leave the
 PR checks blocking merge. Check the event and commit on the run when
 [troubleshooting required checks](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks).
 
-**Recovery for an already cancelled run.** In Actions, open Platform Neutrality for the current
-head, select the cancelled `pull_request` run and choose **Re-run all jobs**. A
+**Recovery.** Resolve open threads and wait for bot reviews to finish. The
+[release workflow](../standards/hiss-21-platform-neutrality.md#review-hold-before-heavy-work)
+checks the newest `pull_request` run on the current head. It retries a cancelled first attempt
+(even before a job started) or a failure marked `Gate held: review open`. A cancellation on
+a later attempt requires a manual rerun. A fork review has
+read-only access. Its notice names the run deferred to the default branch's `schedule`
+scan, configured every 15 minutes with `actions: write`. For manual recovery, open that run
+in Actions and choose **Re-run all jobs**. A
 [rerun preserves the original event's commit and ref](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs).
-For a failed run marked `Gate held: review open`, resolve the threads and wait for pending
-bot reviews. The [release workflow](../standards/hiss-21-platform-neutrality.md#review-hold-before-heavy-work)
-retries that same run once clear. If a thread opens after success, the branch rule requires
-resolution before merge. The green matrix stays green.
+
+**After a green review gate.** Another bot check or pending status on the same head does
+not reset the green result. The release workflow cannot hold merge on that signal.
+[Rerunning the gate also reruns its dependent jobs](https://docs.github.com/en/rest/actions/workflow-runs#re-run-a-job-from-a-workflow-run),
+including the platform matrix, so reviews leave successful runs alone.
+The main and LTS rules in `.github/rulesets/main.json` require thread resolution. That
+rule covers new unresolved threads only. At the landing gate, check the current head again,
+[wait for pending checks and statuses](agent-hooks.md#own-pull-request-review-check-and-background-wait)
+and address review findings, including review bodies without threads. A green platform result
+alone cannot establish that review is complete.
 
 The audit uses the repository's required-context selector and compares `pull_request` with
 each other trigger at workflow level. It recognizes literal groups and substitutions for
@@ -178,8 +190,12 @@ each other trigger at workflow level. It recognizes literal groups and substitut
 with an optional run-ID fallback. It also recognizes `github.ref` and `github.sha` for review
 and review-comment events. Cancellation may be a boolean or an expression comparing
 `github.event_name` with a literal using `==` or `!=`, optionally joining two comparisons with
-`||`. Either incoming event can cancel its counterpart. An unsupported expression produces
-a `[NOTE]` for manual review. `TestEmittedWorkflowConcurrency` covers the adopter renderings.
+`||`. Either incoming event can cancel its counterpart. A proven shared group warns even
+when cancellation is false, omitted or dynamic. The default queue replaces a pending run.
+With `queue: max`, an arrival can instead be dropped when the queue is full. An unknown
+group expression or an unread call with no independently proven required context gets a
+`[NOTE]`. An unread call cannot hide a proven sibling job. Ruleset generation still
+requires the complete inventory. `TestEmittedWorkflowConcurrency` covers adopter renderings.
 
 ## Platform Neutrality pull request scope
 

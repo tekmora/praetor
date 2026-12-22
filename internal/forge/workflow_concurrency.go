@@ -14,36 +14,39 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-// concurrencyFinding checks workflow-level cancellation only where the ruleset
+// concurrencyFinding checks workflow-level run loss only where the ruleset
 // selector finds required contexts. Resolve guarded jobs against the same manifest.
 func (w *triggerWorkflow) concurrencyFinding(file workflowFile, called calledWorkflows, root string) *workflowTriggerFinding {
-	cancel := util.YAMLMappingValue(&w.spec.Concurrency, "cancel-in-progress")
-	if cancel == nil || !triggersOnEveryPullRequest(&w.spec.On) {
+	if !triggersOnEveryPullRequest(&w.spec.On) {
 		return nil
 	}
 	group := util.YAMLMappingValue(&w.spec.Concurrency, "group")
-	finding := w.cancellingPair(group, cancel)
+	if w.spec.Concurrency.Kind == yaml.ScalarNode {
+		group = &w.spec.Concurrency
+	}
+	finding := w.cancellingPair(group)
 	if finding == nil {
 		return nil
 	}
-	identity, err := guardIdentity([]workflowFile{file}, root)
+	identity, identityErr := guardIdentity([]workflowFile{file}, root)
+	jobs, err := provenContextJobs(&w.spec, identity, called)
+	if len(jobs) > 0 {
+		return finding
+	}
+	if identityErr != nil {
+		err = identityErr
+	}
 	if err == nil {
-		var names []string
-		names, err = workflowCallContextsIn(file.Data, identity, called)
-		if err == nil && len(names) == 0 {
-			return nil
-		}
+		return nil
 	}
-	if err != nil {
-		finding.Note = true
-		finding.Problem = fmt.Sprintf("cannot determine required checks for concurrency group %q (%q)", group.Value, err)
-	}
+	finding.Note = true
+	finding.Problem = fmt.Sprintf("cannot determine required checks for concurrency group %q (%q)", group.Value, err)
 	return finding
 }
 
 // cancellingPair prefers a proven collision to an undecided expression. A
 // single example is enough to identify the workflow and the shared group.
-func (w *triggerWorkflow) cancellingPair(group, cancel *yaml.Node) *workflowTriggerFinding {
+func (w *triggerWorkflow) cancellingPair(group *yaml.Node) *workflowTriggerFinding {
 	if group == nil {
 		return nil
 	}
@@ -55,20 +58,32 @@ func (w *triggerWorkflow) cancellingPair(group, cancel *yaml.Node) *workflowTrig
 			continue
 		}
 		shared, groupKnown := sharedPRGroup(group, event.name)
-		cancels, cancelKnown := pairCancellation(cancel, event.name)
 		f := workflowTriggerFinding{Workflow: w.path, Line: event.line, Trigger: pullRequestEvent + " and " + auditJobID(event.name)}
 		switch {
-		case !groupKnown || !cancelKnown:
+		case !groupKnown:
 			f.Note = true
-			f.Problem = fmt.Sprintf("cannot determine cancellation for concurrency group %q with cancel-in-progress %q", group.Value, cancel.Value)
+			f.Problem = fmt.Sprintf("cannot determine whether events share concurrency group %q", group.Value)
 			note = &f
-		case shared && cancels:
-			f.Problem = fmt.Sprintf("share concurrency group %q where one event can cancel the other's required checks. "+
-				"Separate the triggers and rerun the original held pull_request run", group.Value)
+		case shared:
+			f.Problem = fmt.Sprintf("share concurrency group %q where %s. Separate the triggers and rerun the original held pull_request run",
+				group.Value, w.runLoss(event.name))
 			return &f
 		}
 	}
 	return note
+}
+
+// runLoss names the proven risk even when the in-progress policy is dynamic.
+func (w *triggerWorkflow) runLoss(event string) string {
+	queue := util.YAMLMappingValue(&w.spec.Concurrency, "queue")
+	if queue != nil && queue.Value == "max" {
+		return "a run with required checks can be dropped when the queue is full"
+	}
+	cancel := util.YAMLMappingValue(&w.spec.Concurrency, "cancel-in-progress")
+	if cancel != nil && pairCancellation(cancel, event) {
+		return "one event can cancel the other's required checks in progress or replace a pending run"
+	}
+	return "one event can replace a pending run with required checks"
 }
 
 // Only these substitutions have known values across the two payloads. In
@@ -113,17 +128,17 @@ var cancelEvents = regexp.MustCompile(`^github\.event_name\s*(?:==|!=)\s*'[a-z_]
 
 // pairCancellation checks both directions because the incoming run decides
 // whether to cancel the run already in progress.
-func pairCancellation(cancel *yaml.Node, event string) (cancels, known bool) {
+func pairCancellation(cancel *yaml.Node, event string) bool {
 	expr, closed := ghworkflow.UnwrapExpression(cancel.Value)
 	if !closed || cancel.Kind != yaml.ScalarNode || len(expr) > maxConditionLength {
-		return false, false
+		return false
 	}
 	switch expr {
 	case "true", "false":
-		return expr == "true", true
+		return expr == "true"
 	}
 	if !strings.HasPrefix(strings.TrimSpace(cancel.Value), expressionOpen) || !cancelEvents.MatchString(expr) {
-		return false, false
+		return false
 	}
-	return !excludesEvent(expr, pullRequestEvent) || !excludesEvent(expr, event), true
+	return !excludesEvent(expr, pullRequestEvent) || !excludesEvent(expr, event)
 }
