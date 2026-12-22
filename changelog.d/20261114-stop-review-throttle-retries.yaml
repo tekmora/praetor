@@ -1,2 +1,2 @@
 type: fixed
-title: The stop hook finds local gh_guard throttles across joined errors, keeps review snapshots across retries, and uses 1 s, 2 s, and 4 s waits that fit three inventory tries or four largest-batch tries with a read reserve, while preserving GitHub-budget deferrals.
+title: The stop hook now denies an exhausted local gh_guard throttle instead of allowing the stop with a notice. It reports the last review failure, preserves known threads and defers GitHub budget or locked keyring refusals. The four-second inventory normally fits two tries and a twelve-second batch can fit four.
