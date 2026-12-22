@@ -66,6 +66,8 @@ function sourceCodeHead({ name, repository, programmingLanguage, runtimePlatform
 export default defineConfig({
   site,
   base: basePath(site),
+  // Keep the low-specificity selectors Starlight used before 0.43.
+  scopedStyleStrategy: 'where',
   integrations: [
     starlight({
       title: 'example-org/example-repo Documentation',

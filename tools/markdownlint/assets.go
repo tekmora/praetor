@@ -294,21 +294,92 @@ func Read(name string) ([]byte, error) {
 var (
 	numericNodeVersionPattern = regexp.MustCompile(`^v?([0-9]+)(?:\.[0-9]+){0,2}$`)
 	aliasNodeVersionPattern   = regexp.MustCompile(`^(?:lts/(?:\*|-[0-9]+|[a-z]+)|node|latest|current)$`)
-	nodeFloorPattern          = regexp.MustCompile(`^>=([0-9]+)(?:\.[0-9]+)*$`)
+	versionSegmentPattern     = regexp.MustCompile(`^[0-9]+$`)
 )
+
+// NodeVersion represents a numeric Node release or minimum floor (major, minor, patch).
+type NodeVersion struct {
+	Major int
+	Minor int
+	Patch int
+}
+
+// Compare returns -1 if v < other, 0 if v == other, and 1 if v > other.
+func (v NodeVersion) Compare(other NodeVersion) int {
+	if v.Major != other.Major {
+		if v.Major < other.Major {
+			return -1
+		}
+		return 1
+	}
+	if v.Minor != other.Minor {
+		if v.Minor < other.Minor {
+			return -1
+		}
+		return 1
+	}
+	if v.Patch != other.Patch {
+		if v.Patch < other.Patch {
+			return -1
+		}
+		return 1
+	}
+	return 0
+}
+
+// String formats the version as major.minor.patch.
+func (v NodeVersion) String() string {
+	return fmt.Sprintf("%d.%d.%d", v.Major, v.Minor, v.Patch)
+}
+
+// ParseNodeVersion parses X, X.Y or X.Y.Z with an optional leading v and outer whitespace.
+func ParseNodeVersion(s string) (NodeVersion, error) {
+	return parseNumericNodeVersion(strings.TrimPrefix(strings.TrimSpace(s), "v"))
+}
+
+// parseNumericNodeVersion requires one to three decimal segments without a tag or whitespace.
+func parseNumericNodeVersion(s string) (NodeVersion, error) {
+	parts := strings.SplitN(s, ".", 4)
+	if len(parts) > 3 {
+		return NodeVersion{}, fmt.Errorf("%q is not a valid Node version", s)
+	}
+	// strings.Split returns at least one part; an empty one fails the numeric check.
+	var segments [3]int
+	for i := 0; i < len(parts) && i < len(segments); i++ {
+		if !versionSegmentPattern.MatchString(parts[i]) {
+			return NodeVersion{}, fmt.Errorf("%q segment %q is not numeric", s, parts[i])
+		}
+		n, err := strconv.Atoi(parts[i])
+		if err != nil {
+			return NodeVersion{}, fmt.Errorf("%q segment %q: %w", s, parts[i], err)
+		}
+		segments[i] = n
+	}
+	return NodeVersion{Major: segments[0], Minor: segments[1], Patch: segments[2]}, nil
+}
+
+// ParseNodeFloor returns the NodeVersion floor of an engines.node range of the form >=22.12.0.
+// Any other form is an error, so a range this reader does not understand fails the check.
+func ParseNodeFloor(engine string) (NodeVersion, error) {
+	trimmed := strings.TrimSpace(engine)
+	if !strings.HasPrefix(trimmed, ">=") {
+		return NodeVersion{}, fmt.Errorf("engines.node %q is not a minimum like >=22.12.0", engine)
+	}
+	v, err := parseNumericNodeVersion(trimmed[2:])
+	if err != nil {
+		return NodeVersion{}, fmt.Errorf("engines.node %q: %w", engine, err)
+	}
+	return v, nil
+}
 
 // parseNodeFloor returns the major of an engines.node range of the form >=22.12.0. Any other form
 // is an error, so a range this reader does not understand fails the check instead of passing it.
 func parseNodeFloor(engine string) (int, error) {
-	matches := nodeFloorPattern.FindStringSubmatch(strings.TrimSpace(engine))
-	if matches == nil {
-		return 0, fmt.Errorf("engines.node %q in %s/package.json is not a minimum like >=22.12.0", engine, Directory)
-	}
-	floor, err := strconv.Atoi(matches[1])
+	v, err := ParseNodeFloor(engine)
 	if err != nil {
-		return 0, fmt.Errorf("engines.node %q in %s/package.json: %w", engine, Directory, err)
+		return 0, fmt.Errorf("%s/package.json: %w", Directory, err)
 	}
-	return floor, nil
+	return v.Major, nil
 }
 
 // nodeFloor returns the lowest Node major the gate's locked install declares it runs on.

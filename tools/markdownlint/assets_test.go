@@ -958,6 +958,93 @@ func TestNodeFloorFailsClosed(t *testing.T) {
 	}
 }
 
+// Positive, negative and boundary: ParseNodeFloor reads >= minimums with up to three numeric
+// segments and refuses every other form.
+func TestParseNodeFloorSemver(t *testing.T) {
+	cases := []struct {
+		name      string
+		engine    string
+		wantFloor NodeVersion
+		wantErr   bool
+	}{
+		{name: "semver >=22.23.4", engine: ">=22.23.4", wantFloor: NodeVersion{22, 23, 4}},
+		{name: "two-part >=22.12", engine: ">=22.12", wantFloor: NodeVersion{22, 12, 0}},
+		{name: "single-part >=20", engine: ">=20", wantFloor: NodeVersion{20, 0, 0}},
+		{name: "outer spaces", engine: " >=22.23.4 ", wantFloor: NodeVersion{22, 23, 4}},
+		{name: "spaced", engine: ">= 22.23.4", wantErr: true},
+		{name: "prefixed", engine: ">=v22.23.4", wantErr: true},
+		{name: "extra segment", engine: ">=22.23.4.0", wantErr: true},
+		{name: "caret", engine: "^22", wantErr: true},
+		{name: "empty", engine: "", wantErr: true},
+		{name: "non-numeric", engine: ">=x.y", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseNodeFloor(tc.engine)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("ParseNodeFloor(%q) = %s, want error", tc.engine, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseNodeFloor(%q) unexpected error: %v", tc.engine, err)
+			}
+			if got != tc.wantFloor {
+				t.Fatalf("ParseNodeFloor(%q) = %s, want %s", tc.engine, got, tc.wantFloor)
+			}
+		})
+	}
+}
+
+// Negative: ParseNodeFloor's error names no file, so a preset caller is not pointed at the gate's
+// package.json; the gate's own reader adds that path.
+func TestParseNodeFloorErrorOmitsFilePath(t *testing.T) {
+	_, err := ParseNodeFloor("^22")
+	if err == nil {
+		t.Fatal("ParseNodeFloor(^22) expected error, got nil")
+	}
+	if strings.Contains(err.Error(), "package.json") {
+		t.Fatalf("ParseNodeFloor error %q should not name package.json", err.Error())
+	}
+	_, err = parseNodeFloor("^22")
+	if err == nil {
+		t.Fatal("parseNodeFloor(^22) expected error, got nil")
+	}
+	if !strings.Contains(err.Error(), Directory+"/package.json") {
+		t.Fatalf("parseNodeFloor error %q does not contain %s/package.json", err.Error(), Directory)
+	}
+}
+
+// TestParseNodeVersion accepts release tags and rejects malformed or overflowing segments.
+func TestParseNodeVersion(t *testing.T) {
+	want := NodeVersion{22, 23, 4}
+	if got, err := ParseNodeVersion("v22.23.4"); err != nil || got != want {
+		t.Fatalf("ParseNodeVersion(v22.23.4) = %v, %v, want %v", got, err, want)
+	}
+	for _, input := range [...]string{"22.23.4.0", "22.x.4", "22..4", "22.23.18446744073709551616"} {
+		if got, err := ParseNodeVersion(input); err == nil {
+			t.Errorf("ParseNodeVersion(%q) = %v, want error", input, got)
+		}
+	}
+}
+
+// Boundary: Compare orders versions by major, minor and patch, and equal versions compare 0.
+func TestNodeVersionCompare(t *testing.T) {
+	base := NodeVersion{22, 23, 4}
+	if got := base.Compare(base); got != 0 {
+		t.Errorf("%s.Compare(%s) = %d, want 0", base, base, got)
+	}
+	for _, next := range [...]NodeVersion{{23, 0, 0}, {22, 24, 0}, {22, 23, 5}} {
+		if got := base.Compare(next); got != -1 {
+			t.Errorf("%s.Compare(%s) = %d, want -1", base, next, got)
+		}
+		if got := next.Compare(base); got != 1 {
+			t.Errorf("%s.Compare(%s) = %d, want 1", next, base, got)
+		}
+	}
+}
+
 func setupNodeStepFault(workflowYAML string) string {
 	spec, err := ghworkflow.Parse([]byte(workflowYAML))
 	if err != nil {

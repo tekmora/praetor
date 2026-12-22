@@ -137,8 +137,17 @@ ships as a new Praetor text, and a plain `praetorctl adopt` replaces an
 unedited earlier lock, `package.json` and `verify.mjs` without `--force`
 (`priorDigests` in `tools/markdownlint/assets.go`).
 
-The locked configuration is hermetic. The lint child reads the rules from the
-`config` mapping of `tools/markdownlint/markdownlint-cli2.yaml` and hands the
+Documentation presets with a package lock declare their own Node minimum.
+`docs/presets/starlight/package.json` sets `engines.node` to `>=22.23.4` to
+meet Astro's requirement. `TestPresetNodeFloorMatchesLockedDependencies` in
+`internal/managedasset/preset_floor_test.go` rejects a lock with no dependencies
+and checks that each locked dependency's Node range admits the declared minimum.
+It accepts `>=`, `^` and bare versions, including alternatives joined by `||`.
+It also checks optional platform binaries, except for sharp's 32-bit Windows
+binary, whose exception is documented in `optionalPlatformExceptions`.
+
+The Markdown gate's locked configuration is hermetic. The lint child reads
+rules from `config` in `tools/markdownlint/markdownlint-cli2.yaml` and hands the
 library each file's text as a string, so the library opens no file and finds no
 configuration of its own. The file keeps its name and the `noProgress` key
 `markdownlint-cli2` read, so adopted copies need no change; any other key is

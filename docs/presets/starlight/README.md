@@ -123,7 +123,9 @@ critical advisory that `.config/security/npm-audit-exceptions.json` does not nam
 with a reason and an unexpired date; the file currently names none. Run
 `npm audit --package-lock-only` here before you commit a changed lock.
 
-The preset targets Astro 7 and Starlight 0.42. The content collection is configured in
+The preset targets Astro 7 and Starlight 0.43. It requires Node.js 22.23.4 or newer.
+`astro.config.mjs` sets `scopedStyleStrategy` to `where` to preserve the selector specificity
+of earlier Starlight releases. The content collection is configured in
 `src/content.config.ts` with Starlight's `docsLoader()` (the Content Layer layout Starlight 0.30+
 requires). The sidebar groups **Standards & Invariants** and **Guides** each list the pages of
 `src/content/docs/standards/` and `src/content/docs/guides/` through an `autogenerate` entry in
