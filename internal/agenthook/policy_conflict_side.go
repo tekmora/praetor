@@ -288,7 +288,7 @@ func allowsGeneratedConflictSide(ctx context.Context, command, workDir string) b
 	if !ok || len(statements) == 0 {
 		return false
 	}
-	currentDir := resolveInitialConflictDir(workDir)
+	currentDir := resolveInitialConflictDir(ctx, workDir)
 	exempted := false
 	for i := 0; i < len(statements) && i < maxConflictStatements; i++ {
 		nextDir, matched, allowed := evaluateConflictStatement(ctx, statements[i], currentDir, exempted)
@@ -302,7 +302,7 @@ func allowsGeneratedConflictSide(ctx context.Context, command, workDir string) b
 }
 
 // resolveInitialConflictDir resolves the hook payload cwd physically or falls back to the process working directory.
-func resolveInitialConflictDir(workDir string) string {
+func resolveInitialConflictDir(ctx context.Context, workDir string) string {
 	base := workDir
 	if base == "" {
 		wd, err := os.Getwd()
@@ -315,11 +315,31 @@ func resolveInitialConflictDir(workDir string) string {
 	if err != nil {
 		return ""
 	}
-	return resolvePhysicalDir(abs)
+	return resolvePhysicalDir(ctx, abs)
 }
 
-// resolvePhysicalDir evaluates symlinks on candidate and verifies it names an existing directory.
-func resolvePhysicalDir(candidate string) string {
+// resolvePhysicalDir limits the wait for symlink and directory checks that cannot take a context.
+func resolvePhysicalDir(ctx context.Context, candidate string) string {
+	ctx, cancel := context.WithTimeout(ctx, preToolBudget)
+	defer cancel()
+	if ctx.Err() != nil {
+		return ""
+	}
+	result := make(chan string, 1)
+	go func() { result <- physicalDirectory(candidate) }()
+	select {
+	case <-ctx.Done():
+		return ""
+	case physical := <-result:
+		if ctx.Err() != nil {
+			return ""
+		}
+		return physical
+	}
+}
+
+// physicalDirectory resolves symlinks and verifies the result names an existing directory.
+func physicalDirectory(candidate string) string {
 	resolved, err := filepath.EvalSymlinks(candidate)
 	if err != nil {
 		return ""
@@ -333,12 +353,12 @@ func resolvePhysicalDir(candidate string) string {
 
 // evaluateConflictStatement judges one shell statement, returning updated cwd, whether a conflict-side command ran, and whether it passed.
 func evaluateConflictStatement(ctx context.Context, tokens []string, currentDir string, exempted bool) (string, bool, bool) {
-	cmd, rest, stmtDir, tainted := unwrapConflictPrelude(tokens, currentDir)
+	cmd, rest, stmtDir, tainted := unwrapConflictPrelude(ctx, tokens, currentDir)
 	switch {
 	case tainted || conflictGitDeclaration(cmd, rest):
 		return currentDir, true, false
 	case cmd == "cd" && tokens[0] == "cd":
-		return resolveConflictCD(rest, stmtDir), false, true
+		return resolveConflictCD(ctx, rest, stmtDir), false, true
 	case isConflictGitProgram(cmd):
 		return evaluateGitConflictCall(ctx, rest, currentDir, stmtDir, exempted)
 	case slices.Contains(conflictShellReads, cmd):
@@ -367,7 +387,7 @@ func conflictGitDeclaration(cmd string, args []string) bool {
 // evaluateGitConflictCall permits only known reads before the side take. Later writes cannot
 // invalidate that decision, but no nested command may inherit it.
 func evaluateGitConflictCall(ctx context.Context, args []string, currentDir, stmtDir string, exempted bool) (string, bool, bool) {
-	sub, subArgs, gitDir, optTainted := parseGitConflictGlobal(args, stmtDir)
+	sub, subArgs, gitDir, optTainted := parseGitConflictGlobal(ctx, args, stmtDir)
 	if optTainted || gitDir == "" {
 		return currentDir, false, false
 	}
@@ -450,7 +470,7 @@ func isConflictGitProgram(token string) bool {
 }
 
 // unwrapConflictPrelude strips leading assignments, shell keywords and env wrappers, tracking directory and GIT_* taints.
-func unwrapConflictPrelude(tokens []string, baseDir string) (string, []string, string, bool) {
+func unwrapConflictPrelude(ctx context.Context, tokens []string, baseDir string) (string, []string, string, bool) {
 	dir := baseDir
 	tainted := false
 	steps := 0
@@ -468,7 +488,7 @@ func unwrapConflictPrelude(tokens []string, baseDir string) (string, []string, s
 			continue
 		}
 		if tok == "env" {
-			nextIdx, nextDir, envTainted := consumeConflictEnv(tokens, i+1, dir)
+			nextIdx, nextDir, envTainted := consumeConflictEnv(ctx, tokens, i+1, dir)
 			dir = nextDir
 			tainted = tainted || envTainted
 			i = nextIdx - 1
@@ -502,7 +522,7 @@ func isShellIdentByte(ch byte, allowDigit bool) bool {
 }
 
 // consumeConflictEnv resolves only the last chdir operand, relative to this env invocation.
-func consumeConflictEnv(tokens []string, start int, baseDir string) (int, string, bool) {
+func consumeConflictEnv(ctx context.Context, tokens []string, start int, baseDir string) (int, string, bool) {
 	target := "."
 	tainted := false
 	i := start
@@ -523,7 +543,7 @@ func consumeConflictEnv(tokens []string, start int, baseDir string) (int, string
 		i, target, bad = stepConflictEnvOption(tokens, i, target)
 		tainted = tainted || bad
 	}
-	return i, joinConflictDir(baseDir, target), tainted
+	return i, joinConflictDir(ctx, baseDir, target), tainted
 }
 
 // stepConflictEnvOption records a pending chdir without resolving superseded operands.
@@ -544,14 +564,14 @@ func stepConflictEnvOption(tokens []string, idx int, target string) (int, string
 }
 
 // resolveConflictCD resolves a static cd target directory when lexical and physical paths agree.
-func resolveConflictCD(args []string, baseDir string) string {
+func resolveConflictCD(ctx context.Context, args []string, baseDir string) string {
 	if len(args) > 0 && args[0] == "--" {
 		args = args[1:]
 	}
 	if len(args) != 1 || args[0] == "" || args[0] == "-" {
 		return ""
 	}
-	physical := joinConflictDir(baseDir, args[0])
+	physical := joinConflictDir(ctx, baseDir, args[0])
 	if physical == "" {
 		return ""
 	}
@@ -574,7 +594,7 @@ func equalResolvedPath(a, b string) bool {
 }
 
 // joinConflictDir resolves target physically from baseDir, refusing unresolved hops or metacharacters.
-func joinConflictDir(baseDir, target string) string {
+func joinConflictDir(ctx context.Context, baseDir, target string) string {
 	if baseDir == "" || target == "" || strings.HasPrefix(target, "~") {
 		return ""
 	}
@@ -585,11 +605,11 @@ func joinConflictDir(baseDir, target string) string {
 	if !filepath.IsAbs(candidate) {
 		candidate = baseDir + string(os.PathSeparator) + candidate
 	}
-	return resolvePhysicalDir(candidate)
+	return resolvePhysicalDir(ctx, candidate)
 }
 
 // parseGitConflictGlobal consumes git global options, chaining physical -C hops and failing closed on budget exhaustion.
-func parseGitConflictGlobal(tokens []string, baseDir string) (string, []string, string, bool) {
+func parseGitConflictGlobal(ctx context.Context, tokens []string, baseDir string) (string, []string, string, bool) {
 	dir := baseDir
 	tainted := false
 	steps := 0
@@ -605,7 +625,7 @@ func parseGitConflictGlobal(tokens []string, baseDir string) (string, []string, 
 		if tok == "--" {
 			return subcommandAfterSeparator(tokens, i, dir)
 		}
-		nextIdx, nextDir, bad := stepGitConflictGlobalOption(tokens, i, dir)
+		nextIdx, nextDir, bad := stepGitConflictGlobalOption(ctx, tokens, i, dir)
 		dir = nextDir
 		tainted = tainted || bad
 		i = nextIdx
@@ -622,12 +642,12 @@ func subcommandAfterSeparator(tokens []string, idx int, dir string) (string, []s
 }
 
 // stepGitConflictGlobalOption processes a single git global option token against gitGlobalSpec.
-func stepGitConflictGlobalOption(tokens []string, idx int, dir string) (int, string, bool) {
+func stepGitConflictGlobalOption(ctx context.Context, tokens []string, idx int, dir string) (int, string, bool) {
 	tok := tokens[idx]
 	if strings.HasPrefix(tok, "--") {
 		return stepGitGlobalLong(tokens, idx, dir)
 	}
-	return stepGitGlobalShort(tokens, idx, dir)
+	return stepGitGlobalShort(ctx, tokens, idx, dir)
 }
 
 // stepGitGlobalLong processes a long git global option against gitGlobalSpec.
@@ -644,7 +664,7 @@ func stepGitGlobalLong(tokens []string, idx int, dir string) (int, string, bool)
 }
 
 // stepGitGlobalShort scans a single-dash git global option bundle (-p, -P, -C, -c).
-func stepGitGlobalShort(tokens []string, idx int, dir string) (int, string, bool) {
+func stepGitGlobalShort(ctx context.Context, tokens []string, idx int, dir string) (int, string, bool) {
 	tok := tokens[idx]
 	tainted := false
 	for j := 1; j < len(tok); j++ {
@@ -652,7 +672,7 @@ func stepGitGlobalShort(tokens []string, idx int, dir string) (int, string, bool
 		case 'C':
 			nextIdx, nextDir, bad := consumeGitGlobalBundleValue(tokens, idx, j+1)
 			if !bad && nextDir != "" {
-				dir = joinConflictDir(dir, nextDir)
+				dir = joinConflictDir(ctx, dir, nextDir)
 			} else if bad {
 				dir = ""
 			}

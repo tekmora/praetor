@@ -1582,9 +1582,7 @@ SU_SPEC = make_spec(
 
 SHELL_VERSION = re.compile(r"-[0-9]+(?:\.[0-9]+)*\Z")
 SHELL_STARTUP = ("BASH_ENV", "ENV", "PS4", "SHELLOPTS", "PROMPT_COMMAND")
-SHELL_DESCRIPTOR = re.compile(
-    r"(?:^|/)(?:(?:[0-9]+|stdin|stdout|stderr)\Z|(?:fd|dev|proc|self|\.\.)(?:/|\Z))"
-)
+SHELL_SCRIPT_SUFFIXES = (".sh", ".bash", ".zsh", ".ksh", ".fish", ".csh")
 SHELL_LINK_OPTION = re.compile(r"^(?:--symbolic|-[^-]*s.*)\Z")
 CSH_SPEC = make_spec(short_flags="cefnsVvXx")
 PWSH_SPEC = make_spec(long_flags=("noprofile", "nologo", "noninteractive"))
@@ -3249,38 +3247,27 @@ def shell_builtin_index(words):
     return idx
 
 
-def shell_flag_state(args, flag, enabled):
-    """Follow set and declaration switches, including short option bundles."""
-    for opt in args[:SHELL_WORD_LIMIT]:
-        if len(opt) < 2 or opt == "--" or opt[0] not in "+-":
+def enables_allexport(args):
+    """Check all option bundles, including those after a named option."""
+    for idx, opt in enumerate(args[:SHELL_WORD_LIMIT]):
+        if opt == "--":
             break
-        if flag in opt:
-            enabled = opt[0] == "-"
-    return enabled
-
-
-def names_startup(words):
-    """Recognize assignment names without inspecting their values."""
-    return any(shell_assignment_name(word) in SHELL_STARTUP for word in words)
-
-
-def persistent_startup(words, idx, auto_export):
-    """Carry declarations and auto-exported assignments only to later statements."""
-    if idx == len(words):
-        return auto_export and names_startup(words)
-    prog = command_base_name(words[idx])
-    start = idx + 1
-    args = words[start:]
-    if prog in ("export", "readonly"):
-        return names_startup(args)
-    if prog in ("declare", "typeset"):
-        exported = auto_export or shell_flag_state(args, "x", False)
-        return exported and names_startup(args)
-    if prog == "env":
-        start = skip_dash_flags(args, 0)
-        tail = args[start:]
-        return skip_shell_prelude(tail) == len(tail) and names_startup(tail)
+        if not opt.startswith("-"):
+            continue
+        following = args[idx + 1] if idx + 1 < len(args) else ""
+        if "a" in opt or ("o" in opt and following == "allexport"):
+            return True
     return False
+
+
+def startup_builtin(prog, args):
+    """Recognize bare names and assignments in declarations and set operands."""
+    if prog != "set" and prog not in SHELL_DECL_BUILTINS:
+        return False
+    for word in args[:SHELL_WORD_LIMIT]:
+        if (shell_assignment_name(word) or word) in SHELL_STARTUP:
+            return True
+    return prog == "set" and enables_allexport(args)
 
 
 def next_shell_directory(words, directory):
@@ -3382,7 +3369,7 @@ def plain_shell_path(name, directory):
         return False
     if not clean.startswith("/"):
         if not directory:
-            return not SHELL_DESCRIPTOR.search(name)
+            return name.endswith(SHELL_SCRIPT_SUFFIXES)
         if clean.startswith("../") and not ordinary_shell_root(
             os.path.normpath("/" + clean)
         ):
@@ -3459,15 +3446,13 @@ def step_su_short_bundle(args, idx):
     return False, "", idx + 1
 
 
-def wrapper_short_consumes_next(spec, tok):
-    """Report whether a short option bundle on a wrapper consumes the next word."""
-    for pos in range(1, len(tok)):
-        ch = tok[pos]
-        if ch in spec["sr"]:
-            return pos + 1 == len(tok)
-        if ch in spec["so"]:
-            return False
-    return False
+def systemd_changes_dir(option, value, attached, args, idx):
+    """Check direct directory switches and attached or separate properties."""
+    if option in ("working-directory", "same-dir"):
+        return True
+    if not attached and idx + 1 < len(args):
+        value = args[idx + 1]
+    return option == "property" and value.startswith("WorkingDirectory=")
 
 
 def word_meta_at(metas, idx):
@@ -3515,6 +3500,7 @@ class ShellWorklist:
         self.changes_dir = False
         self.directory = resolve_initial_conflict_dir(cwd)
         self.startup = False
+        self.saw_shell = False
 
     def enqueue_argv(self, argv, depth):
         """Append a non-empty argv item without stdin metadata or return False on overflow."""
@@ -3526,24 +3512,24 @@ class ShellWorklist:
             return True
         if len(argv) > SHELL_WORD_LIMIT or len(self.items) >= SHELL_WORK_LIMIT:
             return False
-        scope = self.directory, self.startup
-        self.items.append((argv, list(metas), "", stdin_info, depth, False, scope))
+        self.items.append(
+            (argv, list(metas), "", stdin_info, depth, False, self.directory)
+        )
         return True
 
     def enqueue_raw(self, raw, depth):
         """Append a nested raw command string at depth or return False on overflow."""
         if len(self.items) >= SHELL_WORK_LIMIT:
             return False
-        scope = self.directory, self.startup
-        self.items.append(([], [], raw, (STDIN_NONE, ""), depth, True, scope))
+        self.items.append(([], [], raw, (STDIN_NONE, ""), depth, True, self.directory))
         return True
 
     def run(self):
         """Process queued commands iteratively without recursion (HISS-01)."""
         head = 0
         while head < len(self.items) and head < SHELL_WORK_LIMIT:
-            argv, metas, raw, stdin_info, depth, is_raw, scope = self.items[head]
-            self.directory, self.startup = scope
+            argv, metas, raw, stdin_info, depth, is_raw, cwd = self.items[head]
+            self.directory = cwd
             head += 1
             if depth > MAX_SHELL_NEST_DEPTH:
                 return True
@@ -3553,6 +3539,9 @@ class ShellWorklist:
                 continue
             if self.inspect_argv(argv, metas, stdin_info, depth):
                 return True
+        if self.startup and self.saw_shell:
+            self.reason = "shell-startup"
+            return True
         return head < len(self.items) or (self.cd_path and self.changes_dir)
 
     def expand_raw_item(self, raw, depth):
@@ -3560,15 +3549,10 @@ class ShellWorklist:
         stmts, complete = lex_shell_statements(raw)
         if not complete:
             return False
-        auto_export = False
         for words, stdin_info, metas in stmts:
             if not self.enqueue_stmt(words, stdin_info, depth, metas):
                 return False
             idx = shell_builtin_index(words)
-            self.startup |= persistent_startup(words, idx, auto_export)
-            if idx < len(words) and command_base_name(words[idx]) == "set":
-                start = idx + 1
-                auto_export = shell_flag_state(words[start:], "a", auto_export)
             self.directory = next_shell_directory(words[idx:], self.directory)
         return True
 
@@ -3585,6 +3569,7 @@ class ShellWorklist:
         nxt = idx + 1
         args, ameta = words[nxt:], metas[nxt:]
         self.changes_dir |= prog == "cd"
+        self.startup |= startup_builtin(prog, args)
         if prog in SHELL_DECL_BUILTINS:
             self.cd_path |= "CDPATH" in args
             return self.inspect_assign_tokens(args, ameta, depth)
@@ -3676,6 +3661,7 @@ class ShellWorklist:
 
     def handle_posix_shell(self, spec, args, metas, stdin_info, *, depth):
         """Accept one script source and queue literal code for the same policy."""
+        self.saw_shell = True
         if self.startup:
             self.reason = "shell-startup"
             return True
@@ -3917,14 +3903,36 @@ class ShellWorklist:
                 return idx, True, bad
         return len(args), False, False
 
+    def wrapper_short_consumes_next(self, prog, spec, args, idx):
+        """Track directory flags up to the first option taking a value."""
+        tok = args[idx]
+        for pos in range(1, len(tok)):
+            ch = tok[pos]
+            start = pos + 1
+            if prog == "systemd-run" and (
+                ch == "d"
+                or ch == "p"
+                and systemd_changes_dir(
+                    "property", tok[start:], start < len(tok), args, idx
+                )
+            ):
+                self.directory = ""
+            if ch in spec["sr"]:
+                return start == len(tok)
+            if ch in spec["so"]:
+                return False
+        return False
+
     def step_wrapper_opt(self, prog, spec, args, metas, *, idx, stdin_info, depth):
         """Advance idx past one long or short option on a generic wrapper."""
         tok = args[idx]
         if not tok.startswith("--"):
-            step = 2 if wrapper_short_consumes_next(spec, tok) else 1
-            return False, False, idx + step
-        name, sep, _ = tok[2:].partition("=")
-        _, kind, ambig_req = resolve_long_option(spec, name)
+            takes_value = self.wrapper_short_consumes_next(prog, spec, args, idx)
+            return False, False, idx + (2 if takes_value else 1)
+        name, sep, value = tok[2:].partition("=")
+        option, kind, ambig_req = resolve_long_option(spec, name)
+        if prog == "systemd-run" and systemd_changes_dir(option, value, sep, args, idx):
+            self.directory = ""
         if kind == "req" and not sep:
             return False, False, idx + 2
         if kind == "ambig" and ambig_req and not sep:
@@ -5335,7 +5343,7 @@ func warnPreservedCheckpoint(s *adoptSession, ready, written bool) {
 // TestPriorEvasionHookDigests_Boundary_CurrentRenderingRecorded fails until a changed rendering
 // is recorded here, so the next release still refreshes it (evasion_prior_test.go).
 var priorEvasionHookDigests = map[string]string{
-	"71b03293caff8aa342798f7673d1f2c34774d12fcd6b0421bba9d1e9bb15eff8": "track startup assignments and refuse dynamic shell sources",
+	"989dbcd63159887f4a714cee22344f883c67e6cd4dbec8f7f5f092aecee31203": "refuse shell startup names and restrict scripts in unknown directories",
 	"efd684e3c5df8832aa0776b2c0d65b136bd810cca43ab0abc5d423555578a14e": "refuse whole-side conflict resolution on non-generated paths",
 	"6c6f93592ceb1781566f9862c45fc645c59bf8d232074797c1f27ffd3d67691c": "refuse commit/am argument lists with runtime splitting",
 	"07b82432098bf77cfbaa590d926183831786af235b577a2a8ca9f9d1e68056aa": "splitting Git option values retain uncertainty before the subcommand",

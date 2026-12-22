@@ -925,18 +925,23 @@ still checks executable substitutions in redirect targets.
 
 An expanded script path or any parameter, command or arithmetic expansion
 that builds the `-c` argument triggers `shell-dynamic`. This includes
-`bash -c "echo $HOME"` and `bash -c "make -j$(nproc)"`. Single quotes in
+`bash -c "echo $HOME"` and `bash -c "make -j$(nproc)"`. An unescaped dollar
+in double quotes also triggers this check in `bash -c "echo $'ok'"`. Single quotes in
 `bash -c 'echo "$HOME"'` pass literal text for the guard to scan.
 
-The guard reports `shell-script-path` for relative paths that could name a
-descriptor when it loses track of the directory. It checks for a final
-component made of digits or named `stdin`, `stdout` or `stderr`, and for
-`fd`, `dev`, `proc`, `self` or `..` anywhere as a complete component.
-For example, after `cd "$REPO"`, `bash run.sh` passes and
-`sh dev/fd/3` fails. The same check applies after a dynamic, missing,
-symlinked or physical (`-P`) directory change, `pushd`, `popd`, `eval`,
-`source`, `.`, `time` or symbolic link creation. With `find -execdir` and
-`-okdir` it applies only to the launched command.
+When the working directory is unknown, a relative script path must end in
+`.sh`, `.bash`, `.zsh`, `.ksh`, `.fish` or `.csh`. Other relative operands
+trigger `shell-script-path`. For example, `cd "$REPO" && bash run.sh`
+passes and `cd /proc/self; sh environ` fails. A known directory still permits
+extensionless scripts outside the device and process trees.
+
+The directory becomes unknown after a dynamic, missing, symlinked or physical
+(`-P`) directory change, a resolution timeout, `pushd`, `popd`, `eval`,
+`source`, `.`, `time` or detected symbolic link creation. With `find -execdir`
+and `-okdir` this restriction applies only to the launched command. The same
+restriction applies to the command wrapped by `systemd-run` with
+`--working-directory`, `--same-dir` (`-d`) or a `WorkingDirectory=` property
+passed through `-p` or `--property`.
 
 The guard checks supported options for each shell family. Give `-o` and
 Bash's `-O` separate values. Unknown options, a missing command and fish
@@ -944,21 +949,22 @@ options such as `-C`, `-D`, `-p` and `-f` trigger `shell-option`. Use a
 single command argument with `pwsh -Command` or `pwsh -c`. The guard also
 recognizes `pwsh -File` and `pwsh -f`. It refuses `coproc` (`shell-coproc`).
 
-Assigning `BASH_ENV`, `ENV`, `PS4`, `SHELLOPTS` or `PROMPT_COMMAND` to a
-shell triggers `shell-startup`, including through a wrapper. The guard checks
-names regardless of value, so it deliberately refuses `ENV=prod bash deploy.sh`
-and `PS4='+ ' bash -x s.sh`. A later shell in the same command also triggers
-this refusal after `export`, `declare -x`, `typeset -x`, `readonly`, a bare
-assignment under `set -a`, or an assignment-only `env`. An `env` assignment
-with an explicit child command applies to that child.
+A shell invocation triggers `shell-startup` if the same command line assigns
+`BASH_ENV`, `ENV`, `PS4`, `SHELLOPTS` or `PROMPT_COMMAND`, or names one as an
+operand of `export`, `declare`, `typeset`, `readonly` or `set`. The guard also
+refuses `set -a` and `set -o allexport`, including bundled options, on a line
+with a shell invocation. Order, export status and subsequent changes do not
+matter. This deliberately refuses both `ENV=prod bash deploy.sh` and
+`bash script; export BASH_ENV`. Run unrelated declarations separately.
 
 These restrictions leave data here-documents available to `cat`, `python3 -`,
 `git commit -F -` and `gh pr create --body-file -`. The guard distinguishes
 brace-expanded paths and patterns in `find` from expansions that can form
 `-exec`, `-execdir`, `-ok` or `-okdir`. See `TestShellStdinOwnership`,
 `TestShellRedirectShapes`, `TestShellRelativeScripts`, `TestShellFamilyOptions`,
-`TestAdditionalShellFamilies`, `TestShellSourceParity` and
-`TestShellStartupAssignments` in `internal/agenthook/lex_argv_test.go`.
+`TestAdditionalShellFamilies`, `TestShellSourceParity`, `TestShellStartupAssignments`,
+`TestShellStartupLine`, `TestShellUnknownDirectory`, `TestShellDirectoryTimeout`
+and `TestShellSystemdDirectory` in `internal/agenthook/lex_argv_test.go`.
 
 The guard refuses the command if a parse error or an exhausted statement, word,
 word-part, option, nesting or worklist bound prevents a complete scan, including
@@ -987,14 +993,15 @@ Each `git -C` must resolve even if a later `..` would cancel it. Within one
 directory is attached or separate (`TestConflictSidePhysicalChdirHops`,
 `TestConflictEnvFinalChdir`, `TestConflictEnvGovernedTarget`).
 
-The guard does not read script files. A write followed by execution, such as
-`echo x > a.sh; bash a.sh`, can therefore run unchecked file contents.
-Other residual risks include aliases and configuration defined elsewhere,
-runtime code built by `eval`, variable indirection and remote commands.
-The guard scans literal commands with a shared shell grammar. It cannot
-model every interpreter dialect, runtime change to the filesystem or
-branch of a script. Startup assignments persist in the scan even when a
-later command might undo them.
+The guard scans literal commands with a shared shell grammar. Residual risks include
+
+- control flow through loops, functions, traps and conditional branches
+- aliases, configuration and commands loaded from sourced files
+- runtime text built by `eval`, variable indirection and remote commands
+- filesystem changes, including unrecognized `ln` forms and links created at runtime
+- writes followed by execution, such as `echo x > a.sh; bash a.sh`, because the
+  guard does not read script files
+- syntax and expansion rules specific to individual interpreter dialects.
 
 The adopted pre-push hook runs
 [`praetorctl merge-check`](git-hooks.md#commit-checks-ci-re-runs) on updates

@@ -329,22 +329,41 @@ func partIsStaticLiteral(part syntax.WordPart, atWordStart bool) bool {
 		if atWordStart && strings.HasPrefix(p.Value, "~") {
 			return false
 		}
-		return !strings.ContainsAny(p.Value, "*?[{")
+		return !strings.ContainsAny(p.Value, "*?[{") && !hasUnescapedDollar(p.Value)
 	case *syntax.SglQuoted:
 		return true
 	case *syntax.DblQuoted:
-		if len(p.Parts) > maxWordParts {
-			return false
-		}
-		for i := 0; i < len(p.Parts); i++ {
-			if _, ok := p.Parts[i].(*syntax.Lit); !ok {
-				return false
-			}
-		}
-		return true
+		return staticDoubleQuote(p.Parts)
 	default:
 		return false
 	}
+}
+
+// staticDoubleQuote rejects expansions and unescaped dollars left in literal parts.
+func staticDoubleQuote(parts []syntax.WordPart) bool {
+	if len(parts) > maxWordParts {
+		return false
+	}
+	for _, part := range parts {
+		lit, ok := part.(*syntax.Lit)
+		if !ok || hasUnescapedDollar(lit.Value) {
+			return false
+		}
+	}
+	return true
+}
+
+// hasUnescapedDollar treats escaped pairs as literal, matching the Python word scanner.
+func hasUnescapedDollar(value string) bool {
+	for i := 0; i < len(value); i++ {
+		switch value[i] {
+		case '\\':
+			i++
+		case '$':
+			return true
+		}
+	}
+	return false
 }
 
 // visitCompoundCommand pushes child statements or expression trees of compound shell clauses.

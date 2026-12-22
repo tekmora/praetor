@@ -1104,14 +1104,41 @@ func TestShellStartupAssignments(t *testing.T) {
 	)
 	runLexScenariosWithReason(t, denied, "shell-startup")
 	runLexScenarioSuite(t, []lexScenario{
-		{"other_program", "env ENV=x printenv ENV; sh script", true},
 		{"data", "echo PS4=x; bash script", true},
-		{"local_declaration", "declare BASH_ENV=x; bash script", true},
-		{"unexported", "set -a; set +a; BASH_ENV=x; bash script", true},
-		{"earlier", "bash script; export BASH_ENV=x", true},
-		{"nested", "bash -c 'export PS4=x'; bash script", true},
+		{"no_shell", "export BASH_ENV; set -a; echo ok", true},
+		{"disabled", "set +a; set +o allexport; bash script", true},
+		{"other_option", "set -o errexit; bash script", true},
+		{"similar_name", "export BASH_ENV_FILE; bash script", true},
 		{"unset", "env -u BASH_ENV bash script", true},
 	})
+}
+
+// TestShellStartupLine refuses startup names and allexport in either statement order.
+func TestShellStartupLine(t *testing.T) {
+	runLexScenariosWithReason(t, []lexScenario{
+		{"assign_first", "BASH_ENV=/dev/fd/3; export BASH_ENV; bash script", false},
+		{"export_first", "export BASH_ENV; BASH_ENV=/dev/fd/3; bash script", false},
+		{"trace", "PS4='$(id)'; export PS4; bash -x script", false},
+		{"named", "set -o allexport; BASH_ENV=/dev/fd/3; bash script", false},
+		{"after_value", "set -o errexit -a; BASH_ENV=/dev/fd/3; bash script", false},
+		{"bare_assignment", "BASH_ENV=x; bash script", false},
+		{"export", "export BASH_ENV; bash script", false},
+		{"declare", "declare -g ENV; bash script", false},
+		{"typeset", "typeset PS4; bash script", false},
+		{"readonly", "readonly SHELLOPTS; bash script", false},
+		{"set_operand", "set -- PROMPT_COMMAND; bash script", false},
+		{"set_assignment", "set ENV=x; bash script", false},
+		{"local_declaration", "declare BASH_ENV=x; bash script", false},
+		{"unexported", "set -a; set +a; BASH_ENV=x; bash script", false},
+		{"earlier", "bash script; export BASH_ENV=x", false},
+		{"nested", "bash -c 'export PS4=x'; bash script", false},
+		{"other_program", "env ENV=x printenv ENV; sh script", false},
+		{"bundle", "set -eau; bash script", false},
+		{"bundle_named", "set -eo allexport; bash script", false},
+		{"named_only", "set -o allexport; bash script", false},
+		{"late_flag", "bash script; set -o errexit -a", false},
+		{"builtin", "builtin export PS4; bash script", false},
+	}, "shell-startup")
 }
 
 // TestShellRelativeScripts resolves descriptor paths at the invocation directory.
@@ -1143,8 +1170,7 @@ func TestShellRelativeScripts(t *testing.T) {
 	}, "shell-script-path")
 	runLexScenarioSuite(t, []lexScenario{
 		{"ordinary", "cd sub && sh ./run.sh", true},
-		{"dynamic", "cd \"$dir\"; bash script", true},
-		{"unresolved", "cd missing-dir && sh script", true},
+		{"quoted_repo", `cd "$REPO" && bash scripts/check.sh`, true},
 		{"toplevel", `cd "$(git rev-parse --show-toplevel)" && bash scripts/check.sh`, true},
 		{"repo", "cd $REPO && bash run.sh", true},
 		{"push", "pushd sub && bash x.sh", true},
@@ -1153,6 +1179,44 @@ func TestShellRelativeScripts(t *testing.T) {
 		{"find_scope", "find / -execdir sh run.sh ';' -exec sh dev/local ';'; sh 3", true},
 		{"root_file", "cd /; sh opt/tools/build.sh", true},
 		{"relative_data", "cd sub && bash dev/tools.sh", true},
+	})
+}
+
+// TestShellUnknownDirectory admits only the listed suffixes on relative paths.
+func TestShellUnknownDirectory(t *testing.T) {
+	runLexScenariosWithReason(t, []lexScenario{
+		{"process", "cd /proc/self; sh environ", false},
+		{"thread", "cd /proc/thread-self; sh environ", false},
+		{"task", "cd /proc/self; sh task/1/environ", false},
+		{"dynamic", `cd "$dir"; bash script`, false},
+		{"unresolved", "cd missing-dir && sh script", false},
+		{"extra_suffix", "pushd sub; sh x.sh.bak", false},
+		{"unsupported", "popd; sh x.tcsh", false},
+	}, "shell-script-path")
+	var allowed []lexScenario
+	for _, suffix := range []string{".sh", ".bash", ".zsh", ".ksh", ".fish", ".csh"} {
+		allowed = append(allowed, lexScenario{suffix, "pushd sub; sh scripts/run" + suffix, true})
+	}
+	runLexScenarioSuite(t, append(allowed, lexScenario{"absolute", "pushd sub; sh /opt/run", true}))
+}
+
+// TestShellSystemdDirectory checks wrapper-local directory switches and property values.
+func TestShellSystemdDirectory(t *testing.T) {
+	runLexScenariosWithReason(t, []lexScenario{
+		{"pipe", "systemd-run --user --pipe --wait --collect -p WorkingDirectory=/ sh dev/stdin <<< 'id'", false},
+		{"short_attached", "systemd-run -qpWorkingDirectory=/ sh environ", false},
+		{"property", "systemd-run --property=WorkingDirectory=/ sh environ", false},
+		{"property_value", "systemd-run --property WorkingDirectory=/ sh environ", false},
+		{"directory", "systemd-run --working-directory=/ sh environ", false},
+		{"separate", "systemd-run --working-directory / sh environ", false},
+		{"same", "systemd-run --same-dir sh environ", false},
+		{"short_same", "systemd-run -qd sh environ", false},
+	}, "shell-script-path")
+	runLexScenarioSuite(t, []lexScenario{
+		{"other_property", "systemd-run -p MemoryHigh=1G sh script", true},
+		{"other_value", "systemd-run --description=WorkingDirectory=/ sh script", true},
+		{"local", "systemd-run --same-dir sh x.sh; sh script", true},
+		{"argument", "systemd-run sh script --same-dir", true},
 	})
 }
 
@@ -1187,6 +1251,8 @@ func TestShellSourceParity(t *testing.T) {
 		{"quoted_word", "sh <<'EOF'\nsu\\\ndo id\nEOF", false},
 	}, privilegeCommandSource)
 	runLexScenariosWithReason(t, []lexScenario{
+		{"literal_dollar", `bash -c "echo $'ok'"`, false},
+		{"trailing_dollar", `bash -c "echo $"`, false},
 		{"home", `bash -c "echo $HOME"`, false},
 		{"poisoned", `HOME='x; sudo id'; bash -c "echo $HOME"`, false},
 		{"braced", `bash -c "echo ${HOME}"`, false},
@@ -1218,6 +1284,7 @@ func TestShellShapeTwins(t *testing.T) {
 		{"stdin_script", "bash -s arg 0<<'END'\necho ok\nEND", true},
 		{"standalone_option", "bash -o pipefail script.sh", true},
 		{"command_bundle", "bash -euc 'echo ok'", true},
+		{"escaped_dollar", `bash -c "echo \$"`, true},
 		{"literal_command", "sh -c 'echo \"$HOME\"'", true},
 		{"relative", "sh ./dir/script.sh", true},
 		{"absolute", "ksh93 /opt/scripts/run", true},
@@ -1278,5 +1345,30 @@ func TestShellDirectoryBudget(t *testing.T) {
 	}
 	if dir := nextShellDirectory(t.Context(), []string{"cd", "link"}, root); dir != "" {
 		t.Errorf("symlink resolution returned %q", dir)
+	}
+}
+
+// TestShellDirectoryTimeout pins the refusal path when directory resolution times out.
+func TestShellDirectoryTimeout(t *testing.T) {
+	root := t.TempDir()
+	ctx, cancel := context.WithTimeout(t.Context(), 0)
+	defer cancel()
+	if reason := conflictRefusal(ctx, "sh script", root); reason != "shell-script-path" {
+		t.Errorf("initial directory after timeout: got %q, want shell-script-path", reason)
+	}
+	for _, command := range []string{"cd .; sh script", "env -C . sh script", "env --chdir=. sh script"} {
+		w := shellWorklist{items: []shellWorkItem{{raw: command, isRaw: true, dir: root}}}
+		if !w.run(ctx) || w.matched != "shell-script-path" {
+			t.Errorf("%q after timeout: got %q, want shell-script-path", command, w.matched)
+		}
+	}
+	if reason := conflictRefusal(ctx, "cd .; sh script.sh", root); reason != "" {
+		t.Errorf("suffixed script after timeout: %q", reason)
+	}
+	for _, words := range [][]string{{"cd", "."}, {"env", "-C", ".", "git", "status"}, {"git", "-C", ".", "status"}} {
+		dir, _, allowed := evaluateConflictStatement(ctx, words, root, false)
+		if allowed && dir != "" {
+			t.Errorf("%q retained directory %q after timeout", words, dir)
+		}
 	}
 }

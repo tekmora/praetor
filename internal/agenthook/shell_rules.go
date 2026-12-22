@@ -49,7 +49,7 @@ var (
 		"\"", "",
 		"\\", "/",
 	)
-	shellDescriptor     = regexp.MustCompile(`(?:^|/)(?:(?:[0-9]+|stdin|stdout|stderr)$|(?:fd|dev|proc|self|\.\.)(?:/|$))`)
+	shellScriptSuffixes = []string{".sh", ".bash", ".zsh", ".ksh", ".fish", ".csh"}
 	shellLinkOption     = regexp.MustCompile(`^(?:--symbolic|-[^-]*s.*)$`)
 	shellVersion        = regexp.MustCompile(`-[0-9]+(?:\.[0-9]+)*$`)
 	shellStartup        = []string{"BASH_ENV", "ENV", "PS4", "SHELLOPTS", "PROMPT_COMMAND"}
@@ -61,14 +61,8 @@ var (
 	envWordPattern      = regexp.MustCompile(`\benv\b`)
 )
 
-// shellScope snapshots the directory and startup state at each invocation.
-type shellScope struct {
-	dir     string
-	startup bool
-}
-
 type shellWorkItem struct {
-	scope shellScope
+	dir   string
 	argv  []string
 	meta  []uint8
 	raw   string
@@ -78,7 +72,9 @@ type shellWorkItem struct {
 }
 
 type shellWorklist struct {
-	scope      shellScope
+	dir        string
+	startup    bool
+	sawShell   bool
 	mode       shellRuleMode
 	items      []shellWorkItem
 	matched    string
@@ -93,7 +89,7 @@ func conflictRefusal(ctx context.Context, rawCommand, workDir string) string {
 	}
 	wl := shellWorklist{
 		mode:  ruleConflict,
-		items: []shellWorkItem{{raw: rawCommand, isRaw: true, scope: shellScope{dir: resolveInitialConflictDir(workDir)}}},
+		items: []shellWorkItem{{raw: rawCommand, isRaw: true, dir: resolveInitialConflictDir(ctx, workDir)}},
 	}
 	if !wl.run(ctx) {
 		return ""
@@ -116,7 +112,7 @@ func matchedPrivilegeProgram(ctx context.Context, rawCommand, workDir string) st
 	}
 	wl := shellWorklist{
 		mode:  rulePrivilege,
-		items: []shellWorkItem{{raw: rawCommand, isRaw: true, scope: shellScope{dir: resolveInitialConflictDir(workDir)}}},
+		items: []shellWorkItem{{raw: rawCommand, isRaw: true, dir: resolveInitialConflictDir(ctx, workDir)}},
 	}
 	if wl.run(ctx) {
 		return wl.matched
@@ -238,7 +234,7 @@ func (w *shellWorklist) run(ctx context.Context) bool {
 	head := 0
 	for ; head < len(w.items) && head < maxShellWorkItems; head++ {
 		item := w.items[head]
-		w.scope = item.scope
+		w.dir = item.dir
 		if item.depth > MaxShellNestDepth {
 			w.matched = "nested-shell-depth"
 			return true
@@ -250,9 +246,18 @@ func (w *shellWorklist) run(ctx context.Context) bool {
 			}
 			continue
 		}
-		if w.inspectArgv(item.argv, item.meta, item.stdin, item.depth) {
+		if w.inspectArgv(ctx, item.argv, item.meta, item.stdin, item.depth) {
 			return true
 		}
+	}
+	return w.finishScan(head)
+}
+
+// finishScan combines facts across the whole command, independent of worklist order.
+func (w *shellWorklist) finishScan(head int) bool {
+	if w.startup && w.sawShell {
+		w.matched = "shell-startup"
+		return true
 	}
 	if w.cdPath && w.changesDir {
 		w.matched = "cdpath"
@@ -271,15 +276,13 @@ func (w *shellWorklist) expandRawItem(ctx context.Context, item shellWorkItem) b
 	if !complete {
 		return false
 	}
-	autoExport := false
 	for i := range min(len(stmts), maxLexStmts) {
 		stmt := stmts[i]
 		if !w.enqueueStmtMeta(stmt.argv, stmt.meta, stmt.stdin, item.depth) {
 			return false
 		}
 		idx := shellBuiltinIndex(stmt.argv)
-		w.scope.advanceStartup(stmt.argv, idx, &autoExport)
-		w.scope.dir = nextShellDirectory(ctx, stmt.argv[idx:], w.scope.dir)
+		w.dir = nextShellDirectory(ctx, stmt.argv[idx:], w.dir)
 	}
 	return len(stmts) <= maxLexStmts
 }
@@ -293,56 +296,40 @@ func shellBuiltinIndex(words []string) int {
 	return idx
 }
 
-// advanceStartup carries declarations and auto-exported assignments only to later statements.
-func (s *shellScope) advanceStartup(words []string, idx int, autoExport *bool) {
-	if idx == len(words) {
-		s.startup = s.startup || *autoExport && namesStartup(words)
+// trackBuiltin collects directory and startup effects across the whole command line.
+func (w *shellWorklist) trackBuiltin(prog string, args []string) {
+	w.changesDir = w.changesDir || prog == "cd"
+	if prog != "set" && !slices.Contains(shellDeclBuiltins, prog) {
 		return
 	}
-	prog, args := commandName(words[idx]), words[idx+1:]
-	if prog == "set" {
-		*autoExport = shellFlagState(args, "a", *autoExport)
+	w.startup = w.startup || prog == "set" && enablesAllexport(args)
+	for i := range min(len(args), maxLexWords) {
+		name, assigned := shellAssignmentName(args[i])
+		if !assigned {
+			name = args[i]
+		}
+		if slices.Contains(shellStartup, name) {
+			w.startup = true
+			return
+		}
 	}
-	s.startup = s.startup || persistentStartup(prog, args, *autoExport)
 }
 
-// persistentStartup excludes env assignments scoped to an explicit child command.
-func persistentStartup(prog string, args []string, autoExport bool) bool {
-	switch prog {
-	case "export", "readonly":
-		return namesStartup(args)
-	case "declare", "typeset":
-		return (autoExport || shellFlagState(args, "x", false)) && namesStartup(args)
-	case "env":
-		tail := args[skipDashFlags(args, 0, true):]
-		return skipShellCommandPrelude(tail) == len(tail) && namesStartup(tail)
-	}
-	return false
-}
-
-// namesStartup recognizes assignment names without inspecting their values.
-func namesStartup(words []string) bool {
-	for i := range min(len(words), maxLexWords) {
-		name, ok := shellAssignmentName(words[i])
-		if ok && slices.Contains(shellStartup, name) {
+// enablesAllexport checks every option bundle, including those after a named option.
+func enablesAllexport(args []string) bool {
+	for i := range min(len(args), maxLexWords) {
+		opt := args[i]
+		if opt == "--" {
+			break
+		}
+		if !strings.HasPrefix(opt, "-") {
+			continue
+		}
+		if strings.Contains(opt, "a") || strings.Contains(opt, "o") && i+1 < len(args) && args[i+1] == "allexport" {
 			return true
 		}
 	}
 	return false
-}
-
-// shellFlagState follows set and declaration switches, including short option bundles.
-func shellFlagState(args []string, flag string, enabled bool) bool {
-	for i := range min(len(args), maxLexWords) {
-		opt := args[i]
-		if len(opt) < 2 || opt == "--" || !strings.ContainsAny(opt[:1], "+-") {
-			break
-		}
-		if strings.Contains(opt, flag) {
-			enabled = opt[0] == '-'
-		}
-	}
-	return enabled
 }
 
 // nextShellDirectory invalidates locations affected by opaque commands or link creation.
@@ -352,7 +339,7 @@ func nextShellDirectory(ctx context.Context, words []string, dir string) string 
 	}
 	switch commandName(words[0]) {
 	case "cd":
-		return boundedShellCD(ctx, words[1:], dir)
+		return resolveConflictCD(ctx, words[1:], dir)
 	case "pushd", "popd", "eval", "source", ".", "time":
 		return ""
 	case "ln":
@@ -361,21 +348,6 @@ func nextShellDirectory(ctx context.Context, words []string, dir string) string 
 		}
 	}
 	return dir
-}
-
-// boundedShellCD limits the wait for filesystem calls that cannot accept a context.
-func boundedShellCD(ctx context.Context, args []string, dir string) string {
-	if ctx.Err() != nil {
-		return ""
-	}
-	result := make(chan string, 1)
-	go func() { result <- resolveConflictCD(args, dir) }()
-	select {
-	case <-ctx.Done():
-		return ""
-	case physical := <-result:
-		return physical
-	}
 }
 
 // enqueueArgv appends a non-empty argv item without stdin metadata or returns false on bound overflow.
@@ -391,7 +363,7 @@ func (w *shellWorklist) enqueueStmtMeta(argv []string, meta []uint8, in shellStd
 	if len(argv) > maxLexWords || len(w.items) >= maxShellWorkItems {
 		return false
 	}
-	w.items = append(w.items, shellWorkItem{scope: w.scope, argv: argv, meta: meta, stdin: in, depth: depth})
+	w.items = append(w.items, shellWorkItem{dir: w.dir, argv: argv, meta: meta, stdin: in, depth: depth})
 	return true
 }
 
@@ -426,12 +398,12 @@ func (w *shellWorklist) enqueueRaw(raw string, depth int) bool {
 	if len(w.items) >= maxShellWorkItems {
 		return false
 	}
-	w.items = append(w.items, shellWorkItem{scope: w.scope, raw: raw, depth: depth, isRaw: true})
+	w.items = append(w.items, shellWorkItem{dir: w.dir, raw: raw, depth: depth, isRaw: true})
 	return true
 }
 
 // inspectArgv strips leading assignments/keywords and evaluates one simple command argv.
-func (w *shellWorklist) inspectArgv(words []string, meta []uint8, in shellStdin, depth int) bool {
+func (w *shellWorklist) inspectArgv(ctx context.Context, words []string, meta []uint8, in shellStdin, depth int) bool {
 	idx := skipShellCommandPrelude(words)
 	if w.inspectAssignmentTokens(words[:idx], sliceMetaRange(meta, 0, idx), depth) {
 		return true
@@ -446,7 +418,7 @@ func (w *shellWorklist) inspectArgv(words []string, meta []uint8, in shellStdin,
 	prog := commandName(words[idx])
 	args := words[idx+1:]
 	argMeta := sliceMeta(meta, idx+1)
-	w.changesDir = w.changesDir || prog == "cd"
+	w.trackBuiltin(prog, args)
 	if slices.Contains(shellDeclBuiltins, prog) {
 		w.cdPath = w.cdPath || slices.Contains(args, "CDPATH")
 		return w.inspectAssignmentTokens(args, argMeta, depth)
@@ -455,11 +427,11 @@ func (w *shellWorklist) inspectArgv(words []string, meta []uint8, in shellStdin,
 		w.matched = prog
 		return true
 	}
-	return w.dispatchProgram(prog, args, argMeta, in, depth)
+	return w.dispatchProgram(ctx, prog, args, argMeta, in, depth)
 }
 
 // dispatchProgram routes prog to nested shell, su, git, env, flock, find, busybox or wrapper handlers.
-func (w *shellWorklist) dispatchProgram(prog string, args []string, meta []uint8, in shellStdin, depth int) bool {
+func (w *shellWorklist) dispatchProgram(ctx context.Context, prog string, args []string, meta []uint8, in shellStdin, depth int) bool {
 	if spec := shellOptions(prog); spec != nil {
 		return w.handlePosixShell(spec, args, meta, in, depth)
 	}
@@ -471,7 +443,7 @@ func (w *shellWorklist) dispatchProgram(prog string, args []string, meta []uint8
 	case isConflictGitProgram(prog):
 		return w.handleGit(args, meta, depth)
 	case prog == "env":
-		return w.handleEnv(args, meta, in, depth)
+		return w.handleEnv(ctx, args, meta, in, depth)
 	case prog == "flock":
 		return w.handleFlock(args, meta, in, depth)
 	default:
@@ -506,7 +478,7 @@ func (w *shellWorklist) inspectAssignmentTokens(tokens []string, meta []uint8, d
 			continue
 		}
 		w.cdPath = w.cdPath || name == "CDPATH"
-		w.scope.startup = w.scope.startup || slices.Contains(shellStartup, name)
+		w.startup = w.startup || slices.Contains(shellStartup, name)
 		_, val, _ := strings.Cut(tokens[i], "=")
 		dyn := wordMetaAt(meta, i)&wordMetaDynamic != 0 || strings.Contains(tokens[i], envSplitDollarMarker)
 		if w.inspectSingleGitConfigAssign(name, val, dyn, &sawCount, &sawKey, depth) {
@@ -617,11 +589,12 @@ func (w *shellWorklist) handleEval(args []string, depth int) bool {
 
 // handlePosixShell accepts one script source and queues literal code for the same policy.
 func (w *shellWorklist) handlePosixShell(spec *optionSpec, args []string, meta []uint8, in shellStdin, depth int) bool {
-	if w.scope.startup {
+	w.sawShell = true
+	if w.startup {
 		w.matched = "shell-startup"
 		return true
 	}
-	script, scan, reason := shellScript(spec, args, meta, in, w.scope.dir)
+	script, scan, reason := shellScript(spec, args, meta, in, w.dir)
 	if reason != "" {
 		w.matched = reason
 		return true
@@ -674,7 +647,7 @@ func plainShellPath(name, dir string) bool {
 	}
 	if !path.IsAbs(clean) {
 		if dir == "" {
-			return !shellDescriptor.MatchString(name)
+			return slices.Contains(shellScriptSuffixes, path.Ext(name))
 		}
 		if strings.HasPrefix(clean, "../") && !ordinaryShellRoot(path.Clean("/"+clean)) {
 			return false
@@ -897,8 +870,8 @@ func stepSuShortBundle(args []string, idx int) (bool, string, int) {
 }
 
 // handleEnv unwraps GNU env options, ENV=VAL assignments, and -S / --split-string splicing.
-func (w *shellWorklist) handleEnv(args []string, meta []uint8, in shellStdin, depth int) bool {
-	base := w.scope.dir
+func (w *shellWorklist) handleEnv(ctx context.Context, args []string, meta []uint8, in shellStdin, depth int) bool {
+	base := w.dir
 	for i := 0; i < len(args) && i < maxLexWords; i++ {
 		tok := args[i]
 		if tok == "--" || tok == "-" {
@@ -911,7 +884,7 @@ func (w *shellWorklist) handleEnv(args []string, meta []uint8, in shellStdin, de
 			w.matched = "env-option-expansion"
 			return true
 		}
-		handled, bad := w.stepEnvOption(base, args, meta, &i, in, depth)
+		handled, bad := w.stepEnvOption(ctx, base, args, meta, &i, in, depth)
 		if handled {
 			return bad
 		}
@@ -937,10 +910,10 @@ func (w *shellWorklist) enqueueAfterEnvAssignments(args []string, meta []uint8, 
 }
 
 // stepEnvOption processes one env option at *idx, handling -S / --split-string splicing.
-func (w *shellWorklist) stepEnvOption(base string, args []string, meta []uint8, idx *int, in shellStdin, depth int) (bool, bool) {
+func (w *shellWorklist) stepEnvOption(ctx context.Context, base string, args []string, meta []uint8, idx *int, in shellStdin, depth int) (bool, bool) {
 	tok := args[*idx]
 	if strings.HasPrefix(tok, "--") {
-		return w.stepEnvLongOption(base, args, meta, idx, in, depth)
+		return w.stepEnvLongOption(ctx, base, args, meta, idx, in, depth)
 	}
 	for j := 1; j < len(tok); j++ {
 		ch := tok[j]
@@ -953,7 +926,7 @@ func (w *shellWorklist) stepEnvOption(base string, args []string, meta []uint8, 
 		}
 		if ch == 'C' {
 			target, _, _, _ := sliceAttachedOrNextMeta(args, meta, *idx, j+1)
-			w.scope.dir = joinConflictDir(base, target)
+			w.dir = joinConflictDir(ctx, base, target)
 		}
 		if strings.ContainsRune(wrapperSpecs["env"].shortReq, rune(ch)) {
 			if j+1 == len(tok) {
@@ -966,7 +939,7 @@ func (w *shellWorklist) stepEnvOption(base string, args []string, meta []uint8, 
 }
 
 // stepEnvLongOption resolves a long option on env, splicing on --split-string or branching on ambiguity.
-func (w *shellWorklist) stepEnvLongOption(base string, args []string, meta []uint8, idx *int, in shellStdin, depth int) (bool, bool) {
+func (w *shellWorklist) stepEnvLongOption(ctx context.Context, base string, args []string, meta []uint8, idx *int, in shellStdin, depth int) (bool, bool) {
 	name, val, hasEq := strings.Cut(args[*idx][2:], "=")
 	canonical, kind, ambigReq := resolveLongOption(wrapperSpecs["env"], name)
 	if kind == optReq && !hasEq {
@@ -980,7 +953,7 @@ func (w *shellWorklist) stepEnvLongOption(base string, args []string, meta []uin
 	case "split-string":
 		return true, w.spliceEnvSplit(val, args[*idx+1:], sliceMeta(meta, *idx+1), in, depth)
 	case "chdir":
-		w.scope.dir = joinConflictDir(base, val)
+		w.dir = joinConflictDir(ctx, base, val)
 	}
 	if kind == optAmbiguous && ambigReq && !hasEq {
 		return true, w.branchAmbiguousEnv(args, meta, *idx, in, depth)
@@ -1147,7 +1120,7 @@ func (w *shellWorklist) advanceDashWrapperOption(prog string, spec optionSpec, a
 	if strings.HasPrefix(tok, "--") {
 		return w.stepWrapperLongOption(prog, spec, args, meta, idx, in, depth)
 	}
-	if wrapperShortConsumesNext(spec, tok) {
+	if w.wrapperShortConsumesNext(prog, spec, args, *idx) {
 		*idx++
 	}
 	return false, false
@@ -1155,8 +1128,11 @@ func (w *shellWorklist) advanceDashWrapperOption(prog string, spec optionSpec, a
 
 // stepWrapperLongOption advances *idx for one long option, branching on mixed-arity ambiguity.
 func (w *shellWorklist) stepWrapperLongOption(prog string, spec optionSpec, args []string, meta []uint8, idx *int, in shellStdin, depth int) (bool, bool) {
-	name, _, hasEq := strings.Cut(args[*idx][2:], "=")
-	_, kind, ambigReq := resolveLongOption(spec, name)
+	name, value, hasEq := strings.Cut(args[*idx][2:], "=")
+	canonical, kind, ambigReq := resolveLongOption(spec, name)
+	if prog == "systemd-run" && systemdChangesDir(canonical, value, hasEq, args, *idx) {
+		w.dir = ""
+	}
 	if kind == optReq && !hasEq {
 		*idx++
 		return false, false
@@ -1180,10 +1156,28 @@ func (w *shellWorklist) enqueueWrapperTail(prog string, tail []string, tailMeta 
 	return w.enqueueStmtMeta(tail, tailMeta, in, depth)
 }
 
-// wrapperShortConsumesNext scans a short option bundle and reports whether it consumes args[i+1].
-func wrapperShortConsumesNext(spec optionSpec, tok string) bool {
+// systemdChangesDir checks direct directory switches and attached or separate properties.
+func systemdChangesDir(option, value string, attached bool, args []string, idx int) bool {
+	switch option {
+	case "same-dir", "working-directory", "d":
+		return true
+	case "property", "p":
+		if !attached && idx+1 < len(args) {
+			value = args[idx+1]
+		}
+		return strings.HasPrefix(value, "WorkingDirectory=")
+	}
+	return false
+}
+
+// wrapperShortConsumesNext tracks directory flags up to the first option taking a value.
+func (w *shellWorklist) wrapperShortConsumesNext(prog string, spec optionSpec, args []string, idx int) bool {
+	tok := args[idx]
 	for j := 1; j < len(tok); j++ {
 		ch := rune(tok[j])
+		if prog == "systemd-run" && systemdChangesDir(tok[j:j+1], tok[j+1:], j+1 < len(tok), args, idx) {
+			w.dir = ""
+		}
 		if strings.ContainsRune(spec.shortReq, ch) {
 			return j+1 == len(tok)
 		}
@@ -1217,12 +1211,12 @@ func (w *shellWorklist) handleFind(args []string, meta []uint8, depth int) bool 
 		}
 		start := i + 1
 		end := findExecEnd(args, start)
-		dir := w.scope.dir
+		dir := w.dir
 		if args[i] == "-execdir" || args[i] == "-okdir" {
-			w.scope.dir = ""
+			w.dir = ""
 		}
 		queued := w.enqueueStmtMeta(args[start:end], sliceMetaRange(meta, start, end), shellStdin{}, depth+1)
-		w.scope.dir = dir
+		w.dir = dir
 		if !queued {
 			w.matched = "worklist-bound"
 			return true
