@@ -1,10 +1,9 @@
 # Workflow trigger audit
 
 `praetorctl audit` and the MCP `standards_audit` read every workflow under `.github/workflows`
-and report the triggers that start runs nobody needs: a push that runs on every branch, and a
-pull request job that runs in full on a draft. This is the HISS-18 (CI efficiency) check on a
-repository's own workflows. One adopter repository measured more than 1,000 workflow runs a day
-from exactly these two shapes (#817).
+and report broad push triggers, draft work and events that can cancel required checks.
+This is the HISS-18 (CI efficiency) check on a repository's own workflows. One adopter
+measured more than 1,000 daily runs from broad push triggers and draft work (#817).
 
 The check is one function, `forge.AuditWorkflowTriggers` in
 `internal/forge/workflow_trigger_audit.go`, and both audits call it
@@ -26,9 +25,10 @@ Each finding names the workflow file, the line of the trigger or job, and what s
 | A job that needs a job held back on a draft, whatever its condition and its own first step | GitHub skips a job whose need failed or was skipped unless its condition runs it after one, and reports the skip as successful, which a required check accepts, so a draft passes the job without its work; its own draft step never runs. The check does not read the status functions in the condition ([Limits](#limits)). Each job of a chain is reported, naming the need that holds it back. | `TestAuditWorkflowTriggers_JobsSkippedThroughNeeds`, `TestAuditWorkflowTriggers_NeedSkipWhateverTheCondition`, `TestAuditWorkflowTriggers_NeedsChainAtTheJobBound` |
 | Jobs whose `needs` form a cycle, or need a job on one | No order runs them, so the check cannot say what they do on a draft. One finding names them all, on the line of the first of them. | `TestAuditWorkflowTriggers_ReportsNeedsCycle` |
 | A `pull_request` trigger whose jobs stop on a draft but that does not list `ready_for_review` in `types` | Marking the draft ready starts no run, so its failed check stands until the next push. | same |
+| Two events can cancel each other’s required checks in a shared workflow concurrency group | The replacement run can leave the original event without a passing result. See [Required checks per event](#required-checks-per-event). | `TestRequiredCheckCancellation`, `TestRequiredCheckCancellationBoundaries` |
 | A step in a `pull_request` workflow or branch-`push` workflow running a full-tree command without a guard limiting it to default branch, tags or schedule | Commands such as `pre-commit run --all-files`, `prek run --all-files`, `lefthook run <hook> --all-files`, any `--all-files` flag, `molecule test --all`, or `pre-commit/action` without `extra_args` (its default is `--all-files`) scan the entire repository on every pull request or branch push instead of scoping to changed files. A job or step condition counts as a guard only when it names the default branch, a tag or `schedule` and carries no `\|\|`, `!=` or negation, which could run the step on a pull request again. | `TestAuditWorkflowTriggers_FullTree_Negative_PullRequestPreCommitAllFiles`, `TestAuditWorkflowTriggers_FullTree_Negative_MoleculeAll`, `TestAuditWorkflowTriggers_FullTree_PushFilters`, `TestAuditWorkflowTriggers_FullTree_Negative_WideningConditions`, `TestAuditWorkflowTriggers_FullTree_PreCommitAction` |
 
-`pull_request_target` and `issue_comment` triggers are not judged; the permission audit covers
+The draft check excludes `pull_request_target` and `issue_comment` triggers. The permission audit covers
 them (`forge.AuditPullRequestPermissions`).
 
 ## What passes
@@ -118,9 +118,8 @@ no finding:
   `ghworkflow.HostedGateConcurrency` right after its trigger block: the group is the workflow
   plus `github.event.pull_request.number || github.run_id`, and `cancel-in-progress` is true
   only for `pull_request`. A new push to a pull request cancels that pull request's older run.
-  Review events carry the number only under `pull_request`, so the key reads it there and a
-  review-triggered run joins its pull request's group instead of a group of its own. Every
-  other event gets a group of its own run id, because GitHub replaces the older pending run of
+  The gates leave review events to a separate workflow. Pushes, merge groups and dispatches
+  get their own run IDs because GitHub replaces the older pending run of
   a group whenever a newer one joins, even without `cancel-in-progress`: a group keyed on the
   branch would drop queued pushes to `main`. Workflows without a `pull_request` trigger
   (Praetor's own `adopt.yml`, `adopt-comment.yml`, `release-binaries.yml`, `wiki-sync.yml`) carry
@@ -155,6 +154,32 @@ no finding:
 On a draft, each required check therefore fails with the annotation the checkpoint planner reads
 as `draft_pending` ([checkpoint cadence](checkpoint-cadence.md)); marking the pull request ready
 starts the run that replaces the failure on the same head commit.
+
+## Required checks per event
+
+Keep the required platform jobs on `pull_request`. A submitted or dismissed review carries
+the same pull request number. If it starts the same workflow in the same
+[concurrency group](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#concurrency),
+it can cancel the PR run and repeat the matrix. A green review run can leave the cancelled
+PR checks blocking merge. Check the event and commit on the run when
+[troubleshooting required checks](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks).
+
+**Recovery for an already cancelled run.** In Actions, open Platform Neutrality for the current
+head, select the cancelled `pull_request` run and choose **Re-run all jobs**. A
+[rerun preserves the original event's commit and ref](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs).
+For a failed run marked `Gate held: review open`, resolve the threads and wait for pending
+bot reviews. The [release workflow](../standards/hiss-21-platform-neutrality.md#review-hold-before-heavy-work)
+retries that same run once clear. If a thread opens after success, the branch rule requires
+resolution before merge. The green matrix stays green.
+
+The audit uses the repository's required-context selector and compares `pull_request` with
+each other trigger at workflow level. It recognizes literal groups and substitutions for
+`github.workflow`, `github.event_name`, `github.run_id`, and the nested PR number or head SHA
+with an optional run-ID fallback. It also recognizes `github.ref` and `github.sha` for review
+and review-comment events. Cancellation may be a boolean or an expression comparing
+`github.event_name` with a literal using `==` or `!=`, optionally joining two comparisons with
+`||`. Either incoming event can cancel its counterpart. An unsupported expression produces
+a `[NOTE]` for manual review. `TestEmittedWorkflowConcurrency` covers the adopter renderings.
 
 ## Platform Neutrality pull request scope
 
@@ -308,7 +333,7 @@ A finding is one line, and the last line counts them and names both ways out:
   step and runs with `if: always()`, which does fail a draft through its failed need. Only the
   [opt-in draft skip](#the-opt-in-draft-skip) passes through the proven `always()` aggregate;
   for any other such workflow, declare it in the exceptions list.
-- The audit does not read which jobs the ruleset requires, so every job of a need chain is
+- The draft check does not read which jobs the ruleset requires, so every job of a need chain is
   reported, not only the required one.
 - A job with a condition of its own that needs a job a `pull_request` run never starts is judged
   alone, as if it had no needs: `always()` runs it on every pull request.

@@ -39,14 +39,12 @@ const (
     }
   }
 }`
-	// ReviewHoldCondition runs the barrier on pull_request and pull_request_review events
-	// for non-draft PRs. pull_request_review (submitted, dismissed) re-evaluates when a
-	// review lands or is dismissed; resolving a thread fires pull_request_review_thread,
-	// which this workflow does not subscribe to — review-hold-release.yml handles that.
-	ReviewHoldCondition = "(github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && " + HostedGateNotDraft
+	// ReviewHoldCondition checks non-draft pull requests. Review events only wake
+	// the release workflow, which reruns the original held pull_request attempt.
+	ReviewHoldCondition = "github.event_name == 'pull_request' && " + HostedGateNotDraft
 	// ReviewHoldClear guards later steps even when they deliberately run after failure.
 	// Non-PR events do not count reviews; PR reads must explicitly produce clear=true.
-	ReviewHoldClear = "(github.event_name != 'pull_request' && github.event_name != 'pull_request_review' || steps.review-hold.outputs.clear == 'true')"
+	ReviewHoldClear = "(github.event_name != 'pull_request' || steps.review-hold.outputs.clear == 'true')"
 	// HostedGateLegReady guards heavy legs after review clearance, including steps run after failure.
 	HostedGateLegReady = ReviewHoldClear + " && !cancelled() && " + HostedGateNotDraft
 	// ReviewCheckMessage is the annotation and summary body for the review-check step.

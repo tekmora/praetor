@@ -26,26 +26,26 @@ on:
     branches:
       - main
       - 'lts-*'
+  # A review shares the PR number and could cancel required checks on this head.
+  # Only review-hold-release.yml handles reviews and reruns the original held run.
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     branches:
       - main
       - 'lts-*'
-  pull_request_review:
-    types: [submitted, dismissed]
   merge_group:
     types: [checks_requested]
   workflow_dispatch:
 
 concurrency:
-  # Pull request runs replace an older run of the same pull request; a push or scheduled run
-  # gets its own group and is never cancelled, so every main commit gets its verdict (#1566:
-  # a run per merge cancelled the 60 to 100 minute Windows job of the commit before).
-  # pull_request_review events cancel a held run so the fresh review state is evaluated.
+  # Only a new PR run can supersede an earlier attempt. A thread opened after
+  # success blocks merge through the ruleset's required thread resolution.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Pushes, merge groups and manual runs each get their own group so a later
+  # merge cannot cancel the previous commit's Windows job (#1566).
   group: >-
     ${{ github.workflow }}-${{ github.event.pull_request.number ||
     github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_review' }}
 
 permissions:
   contents: read
@@ -135,7 +135,7 @@ jobs:
           exit 1
       - name: Stop while review is open
         id: review-hold
-        if: (github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && github.event.pull_request.draft != true
+        if: github.event_name == 'pull_request' && github.event.pull_request.draft != true
         timeout-minutes: 15
         shell: bash
         env:

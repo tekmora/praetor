@@ -72,6 +72,7 @@ type workflowTriggerFinding struct {
 	Trigger  string
 	Job      string
 	Problem  string
+	Note     bool
 }
 
 // String names the file, the line and the trigger or job, then the problem.
@@ -80,13 +81,14 @@ func (f workflowTriggerFinding) String() string {
 	if f.Job != "" {
 		subject += " job " + f.Job
 	}
-	return fmt.Sprintf("%s:%d: %s %s", f.Workflow, f.Line, subject, f.Problem)
+	return fmt.Sprintf("%s:%d: %s %s", auditJobID(f.Workflow), f.Line, subject, f.Problem)
 }
 
 // AuditWorkflowTriggers is the HISS-18 workflow trigger check the CLI and MCP audits share
 // (#817). It reads every workflow under .github/workflows and reports, naming the file, the line
 // and the trigger:
 //
+//   - a required check whose workflow lets one event cancel another in the same group;
 //   - a push trigger that runs on every branch: no branches or tags filter, only a
 //     branches-ignore filter, or a branches pattern of asterisks alone;
 //   - a job a pull_request run starts that runs its work on a draft pull request: its first step
@@ -159,9 +161,11 @@ func workflowTriggerFindings(ctx context.Context, opts WorkflowTriggerOptions) (
 		callees[strings.TrimPrefix(workflows[i].path, plannedWorkflowDir)] = &workflows[i].spec
 	}
 	unread := resolveExternalCallees(ctx, workflows, callees, opts)
+	called := newCalledWorkflows(files)
 	var findings []workflowTriggerFinding
 	for i := 0; i < len(workflows) && i < maxWorkflowFiles; i++ {
-		findings = append(findings, workflows[i].findings(callees)...)
+		collision := workflows[i].concurrencyFinding(files[i], called, opts.Root)
+		findings = append(findings, workflows[i].findings(callees, collision)...)
 	}
 	return len(workflows), findings, unread, nil
 }
@@ -324,8 +328,11 @@ func jobKeyLines(document *yaml.Node) map[string]int {
 
 // findings lists what the push and pull_request triggers of w start that the check counts as
 // wasted, in line order. callees holds every workflow of the repository by file name.
-func (w *triggerWorkflow) findings(callees map[string]*workflowSpec) []workflowTriggerFinding {
+func (w *triggerWorkflow) findings(callees map[string]*workflowSpec, collision *workflowTriggerFinding) []workflowTriggerFinding {
 	var findings []workflowTriggerFinding
+	if collision != nil {
+		findings = append(findings, *collision)
+	}
 	if push, declared := declaredTrigger(&w.spec.On, pushEvent); declared {
 		if problem := pushProblem(push.value); problem != "" {
 			findings = append(findings, workflowTriggerFinding{Workflow: w.path, Line: push.line, Trigger: pushEvent, Problem: problem})
@@ -746,6 +753,12 @@ func judgeWorkflowTriggers(read int, findings []workflowTriggerFinding, entries 
 			"repository at the pinned commit %s, which was not read (%s), so what the job does on a draft is not judged.",
 			workflowTriggerGate, unread[i].Workflow, unread[i].Line, unread[i].Job, unread[i].Action, unread[i].SHA, unread[i].Reason))
 	}
+	findings = slices.DeleteFunc(findings, func(f workflowTriggerFinding) bool {
+		if f.Note {
+			lines = append(lines, "[NOTE] "+workflowTriggerGate+": "+f.String()+".")
+		}
+		return f.Note
+	})
 	groups := findingsByWorkflow(findings)
 	reported, reportedWorkflows, excepted := 0, 0, 0
 	for i := 0; i < len(groups) && i < maxWorkflowFiles; i++ {

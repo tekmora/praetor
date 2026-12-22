@@ -13,6 +13,8 @@ import (
 	"testing"
 
 	"github.com/cordanaLLM/praetor/internal/config"
+	"github.com/cordanaLLM/praetor/internal/forge"
+	"github.com/cordanaLLM/praetor/internal/ghworkflow"
 	"github.com/cordanaLLM/praetor/internal/managedasset"
 )
 
@@ -274,5 +276,29 @@ func TestFamilyWorkflowsReadTheDefaultBranchRendering(t *testing.T) {
 	mustWrite(t, filepath.Join(root, config.ManifestFileName), "version: 1\nrepository:\n  owner: acme\n  name: gates\n  default_branch: \"a b\"\n")
 	if files, err := familyWorkflows(t.Context(), root, managedasset.Families()); err == nil {
 		t.Fatalf("an invalid declared default branch rendered %d workflows", len(files))
+	}
+}
+
+// TestEmittedWorkflowConcurrency audits managed gates, flavor variants and both licence gates.
+func TestEmittedWorkflowConcurrency(t *testing.T) {
+	workflows := emittedWorkflows(t)
+	if len(workflows) > ghworkflow.MaxFiles {
+		t.Fatalf("too many emitted workflows to audit: %d", len(workflows))
+	}
+	for i := 0; i < len(workflows) && i < ghworkflow.MaxFiles; i++ {
+		checkEmittedConcurrency(t, workflows[i].Path, workflows[i].Content)
+	}
+	checkEmittedConcurrency(t, "reuse", mustReuseWorkflow(t, forge.FallbackDefaultBranch))
+	checkEmittedConcurrency(t, "licence", renderPluranoLicenceWorkflow(forge.FallbackDefaultBranch, forge.PluranoHoristesLicenceWorkflowSHA))
+}
+
+// checkEmittedConcurrency runs the offline trigger audit on one adopter workflow.
+func checkEmittedConcurrency(t *testing.T, name, workflow string) {
+	t.Helper()
+	root := t.TempDir()
+	mustWrite(t, filepath.Join(root, ghworkflow.Dir, "gate.yml"), workflow)
+	out, err := forge.AuditWorkflowTriggers(t.Context(), forge.WorkflowTriggerOptions{Root: root})
+	if err != nil || strings.Contains(out, "concurrency group") {
+		t.Errorf("%s: %v\n%s", name, err, out)
 	}
 }

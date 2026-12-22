@@ -1072,19 +1072,57 @@ func assertReviewReleaseStatusBoundary(t *testing.T, statusConjunct string) {
 	}
 }
 
-// TestReviewHoldConditionIncludesPullRequestReview proves the review hold
-// barrier fires on pull_request_review events (submitted, dismissed) so a
-// resolved thread or dismissed review triggers a fresh evaluation.
-func TestReviewHoldConditionIncludesPullRequestReview(t *testing.T) {
-	if !strings.Contains(ReviewHoldCondition, "pull_request_review") {
-		t.Fatal("ReviewHoldCondition must include pull_request_review")
+// TestReviewHoldEventOwnership keeps review events on the release path alone.
+func TestReviewHoldEventOwnership(t *testing.T) {
+	matrix := loadPortabilityWorkflow(t)
+	if util.YAMLMappingValue(&matrix.On, "pull_request") == nil {
+		t.Fatal("platform checks require a pull_request trigger")
 	}
-	if !strings.Contains(ReviewHoldClear, "pull_request_review") {
-		t.Fatal("ReviewHoldClear must exclude pull_request_review from the pass-through")
+	if ReviewHoldCondition != "github.event_name == 'pull_request' && "+HostedGateNotDraft ||
+		ReviewHoldClear != "(github.event_name != 'pull_request' || steps.review-hold.outputs.clear == 'true')" {
+		t.Fatal("only non-draft pull_request runs must wait for explicit clearance")
 	}
-	if !strings.Contains(HostedGateLegReady, "pull_request_review") {
-		t.Fatal("HostedGateLegReady inherits ReviewHoldClear; pull_request_review missing")
+	release, err := Parse([]byte(RenderReviewHoldReleaseWorkflow()))
+	if err != nil {
+		t.Fatal(err)
 	}
+	for event, types := range map[string][]string{
+		"pull_request_review":         {"submitted", "dismissed"},
+		"pull_request_review_comment": {"created", "edited", "deleted"},
+	} {
+		if util.YAMLMappingValue(&matrix.On, event) != nil {
+			t.Errorf("%s starts a duplicate platform run", event)
+		}
+		if !slices.Equal(sequenceValues(onlyKey(util.YAMLMappingValue(&release.On, event), "types")), types) {
+			t.Errorf("release must handle %s activities %v", event, types)
+		}
+	}
+}
+
+// TestReviewReleaseOriginalEvent keeps a newer review run from displacing the held PR run.
+func TestReviewReleaseOriginalEvent(t *testing.T) {
+	dir := reviewFixtures(t)
+	runs, err := readReviewFixture(t, dir, "runs.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const review = `{"id":43,"run_number":9,"head_sha":"head","event":"pull_request_review","status":"completed","conclusion":"success","pull_requests":[{"number":1}]},`
+	writeReviewFixture(t, dir, "runs.json", strings.Replace(string(runs), "[", "["+review, 1))
+	assertReviewReleasePass(t, dir, "pull_request_review", "42\n")
+}
+
+// TestReviewReleaseAfterGreen leaves a successful matrix alone even on a new review.
+func TestReviewReleaseAfterGreen(t *testing.T) {
+	dir := reviewFixtures(t)
+	runs, err := readReviewFixture(t, dir, "runs.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeReviewFixture(t, dir, "threads.json", `{"data":{"repository":{"pullRequest":{"headRefOid":"head","reviewThreads":{"nodes":[{"isResolved":false}],"pageInfo":{"hasNextPage":false}}}}}}`)
+	writeReviewFixture(t, dir, "runs.json", strings.ReplaceAll(string(runs), `"conclusion":"failure"`, `"conclusion":"success"`))
+	assertReviewReleasePass(t, dir, "pull_request_review", "")
+	want := append([][]string{reviewRESTCall("pulls?state=open&sort=created&direction=asc", 1)}, reviewReleaseCalls("1", 0)...)
+	assertReviewCalls(t, dir, want)
 }
 
 // TestReviewHoldGateJobConstants proves the gate-job pattern constants exist
