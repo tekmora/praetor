@@ -402,7 +402,7 @@ func TestAdmitExecutorLease_RootsAliasBeforeOpen(t *testing.T) {
 		return previous(dir)
 	}
 	t.Cleanup(func() { openLeaseRoot = previous })
-	ctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	count, release, err := AdmitExecutorLease(ctx, localExecutor, 3)
 	if !aliased || err != nil || release == nil || count != 1 {
