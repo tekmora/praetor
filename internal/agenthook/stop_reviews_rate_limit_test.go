@@ -38,7 +38,7 @@ func (f *rateLimitedStopReviews) ReadBatch(ctx context.Context, repo string, num
 }
 
 // installRateLimitedStopReviews installs a reader and identity without invoking git or gh.
-func installRateLimitedStopReviews(t *testing.T, reader *rateLimitedStopReviews) (string, string) {
+func installRateLimitedStopReviews(t *testing.T, reader forge.ReviewReader) (string, string) {
 	t.Helper()
 	root := t.TempDir()
 	path := filepath.Join(root, "praetor-stop-reviews.json")
@@ -71,9 +71,13 @@ func testStopReviewRateLimitedDeferral(t *testing.T, phase string) {
 		fixture.err = failure
 	}
 	root, path := installRateLimitedStopReviews(t, fixture)
+	wantNotice := "review inventory deferred: graphql 37 of 100, reset 22:45"
+	if phase == "batch" {
+		wantNotice += "; unread: #7"
+	}
 	for range 2 {
 		verdict := evaluateStopReviewThreads(t.Context(), root)
-		if verdict.Outcome != Allow || verdict.Reason != "" || verdict.Notice != "review inventory deferred: graphql 37 of 100, reset 22:45" {
+		if verdict.Outcome != Allow || verdict.Reason != "" || verdict.Notice != wantNotice {
 			t.Fatalf("paced %s: %+v", phase, verdict)
 		}
 		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
@@ -129,7 +133,7 @@ func TestStopReviewPartialRateLimit(t *testing.T) {
 // assertPartialRateLimitedStopVerdict requires known findings and the deferral notice without unread denials.
 func assertPartialRateLimitedStopVerdict(t *testing.T, verdict Verdict, outcome Outcome) {
 	t.Helper()
-	if verdict.Outcome != outcome || verdict.Notice != "review inventory deferred: graphql 0 of 100, reset 22:45" {
+	if verdict.Outcome != outcome || verdict.Notice != "review inventory deferred: graphql 0 of 100, reset 22:45; unread: #8" {
 		t.Fatalf("partial read: %+v", verdict)
 	}
 	if outcome == Deny && (!strings.Contains(verdict.Reason, "example/widget#7 has 1 unresolved") ||
@@ -179,6 +183,7 @@ func TestStopReviewJoinedRateLimits(t *testing.T) {
 
 // TestStopReviewErrorWalkBound refuses oversized joined errors instead of hiding unread failures.
 func TestStopReviewErrorWalkBound(t *testing.T) {
+	installStopReviewRetryClock(t)
 	failures := make([]error, 4*forge.MaxReviewPullRequests+1)
 	for i := range failures {
 		failures[i] = &forge.ErrRateLimited{Cause: errors.New("paced read")}
@@ -222,7 +227,11 @@ func TestStopReviewRateLimitWithoutNumbers(t *testing.T) {
 				fixture.err = limited
 			}
 			verdict := readStopReviews(t.Context(), fixture, "example/widget", time.Now())
-			if verdict.Outcome != Allow || verdict.Notice != "review inventory deferred: GitHub rate limited: "+message {
+			wantNotice := "review inventory deferred: GitHub rate limited: " + message
+			if phase == "batch" {
+				wantNotice += "; unread: #7"
+			}
+			if verdict.Outcome != Allow || verdict.Notice != wantNotice {
 				t.Fatalf("%s %s: %+v", phase, message, verdict)
 			}
 		}
