@@ -173,9 +173,9 @@ func TestStopReviewThrottleRetryLimit(t *testing.T) {
 	ctx, cancel := context.WithDeadline(t.Context(), now.Add(time.Minute))
 	defer cancel()
 	tries := 0
-	_, result := retryStopReviewRead(ctx, stopReviewBatchPrefix, func(context.Context) (int, error) {
+	result := retryStopReviewRead(ctx, stopReviewBatchPrefix, nil, func(context.Context) (map[int]forge.ReviewSnapshot, error) {
 		tries++
-		return 0, stopReviewExit(75)
+		return nil, stopReviewExit(75)
 	})
 	if tries != 4 || fmt.Sprint(*sleeps) != "[1s 2s 4s]" || result.class != reviewThrottled {
 		t.Fatalf("tries=%d sleeps=%v err=%v", tries, *sleeps, result.err)
@@ -202,7 +202,7 @@ func TestStopReviewJoinedThrottleExhaustion(t *testing.T) {
 	reader := &throttledStopReviews{stopReviewFixture: reviewFixture(), failures: 100,
 		failure: errors.Join(fmt.Errorf("read example/widget#7: %w", commandErr),
 			fmt.Errorf("read example/widget#8: %w", commandErr))}
-	_, result := retryStopReviewRead(ctx, stopReviewBatchPrefix, func(ctx context.Context) (map[int]forge.ReviewSnapshot, error) {
+	result := retryStopReviewRead(ctx, stopReviewBatchPrefix, nil, func(ctx context.Context) (map[int]forge.ReviewSnapshot, error) {
 		return reader.ReadBatch(ctx, "example/widget", []int{7, 8})
 	})
 	got := result.diagnostic
@@ -228,12 +228,12 @@ func TestStopReviewRetryMetadata(t *testing.T) {
 	inner := fmt.Errorf("page: %w", errors.Join(errors.New("read #7"), errors.New("read #8")))
 	outer := fmt.Errorf("batch: %w", errors.Join(inner, errors.New("read #9")))
 	tries := 0
-	_, result := retryStopReviewRead(ctx, stopReviewBatchPrefix, func(context.Context) (int, error) {
+	result := retryStopReviewRead(ctx, stopReviewBatchPrefix, nil, func(context.Context) (map[int]forge.ReviewSnapshot, error) {
 		tries++
 		if tries == 1 {
-			return 0, stopReviewExit(75)
+			return nil, stopReviewExit(75)
 		}
-		return 0, outer
+		return nil, outer
 	})
 	got := result.diagnostic
 	if got.Outcome != Deny || got.Notice != "" || strings.Contains(got.Reason, "exit status 75") || !errors.Is(result.err, outer) {
@@ -286,17 +286,17 @@ func TestStopReviewThrottleWalkBound(t *testing.T) {
 	for range maxStopReviewReadErrors - 1 {
 		failure = fmt.Errorf("wrapped: %w", failure)
 	}
-	if describeStopReviewRead(failure, "", 1).class != reviewOrdinary {
+	if new(stopReviewFailures).describeStopReviewRead(failure, "", 1).class != reviewOrdinary {
 		t.Fatal("exact-bound ordinary error treated as throttle")
 	}
-	if describeStopReviewRead(fmt.Errorf("overflow: %w", failure), "", 1).class != reviewThrottled {
+	if new(stopReviewFailures).describeStopReviewRead(fmt.Errorf("overflow: %w", failure), "", 1).class != reviewThrottled {
 		t.Fatal("unchecked error allowed past walk bound")
 	}
 	failures := make([]error, maxStopReviewReadErrors+1)
 	for i := range failures {
 		failures[i] = stopReviewExit(1)
 	}
-	if describeStopReviewRead(errors.Join(failures...), "", 1).class != reviewThrottled {
+	if new(stopReviewFailures).describeStopReviewRead(errors.Join(failures...), "", 1).class != reviewThrottled {
 		t.Fatal("unchecked joined errors allowed past width bound")
 	}
 }
@@ -371,9 +371,9 @@ func TestStopReviewThrottlePhaseTries(t *testing.T) {
 			ctx, cancel := context.WithDeadline(t.Context(), now.Add(tc.budget))
 			defer cancel()
 			tries := 0
-			_, result := retryStopReviewRead(ctx, stopReviewBatchPrefix, func(context.Context) (int, error) {
+			result := retryStopReviewRead(ctx, stopReviewBatchPrefix, nil, func(context.Context) (map[int]forge.ReviewSnapshot, error) {
 				tries++
-				return 0, stopReviewExit(75)
+				return nil, stopReviewExit(75)
 			})
 			if tries != tc.tries || fmt.Sprint(*sleeps) != tc.sleeps || result.class != reviewThrottled ||
 				!strings.Contains(result.diagnostic.Reason, fmt.Sprintf("after %d tries", tc.tries)) {
@@ -432,7 +432,7 @@ func TestStopReviewCommandDeadline(t *testing.T) {
 		t.Skip("RunCommandBytes terminates the child directly on Windows without SIGTERM")
 	}
 	const command = "read example/widget#7: read review page: gh review read: exit status "
-	const deadline = "batch: context deadline exceeded"
+	const deadline = "batch: read example/widget#7: read review page: gh review read: context deadline exceeded"
 	for _, tc := range []struct {
 		name                   string
 		code                   int
@@ -453,7 +453,7 @@ func TestStopReviewCommandDeadline(t *testing.T) {
 			if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &exit) || exit.ExitCode() != tc.code {
 				t.Fatalf("expected exit %d joined with deadline, got %v", tc.code, err)
 			}
-			got := describeStopReviewRead(err, "batch: ", 1).diagnostic
+			got := new(stopReviewFailures).describeStopReviewRead(err, "batch: ", 1).diagnostic
 			if got.Outcome != Deny || got.Reason != tc.reason || got.Notice != tc.notice {
 				t.Fatalf("got %+v, want reason %q notice %q", got, tc.reason, tc.notice)
 			}
@@ -469,11 +469,11 @@ func TestStopReviewLockedAndThrottledPRs(t *testing.T) {
 	locked := forge.GHReviewReader{Dir: t.TempDir(), Run: stopReviewThrottleCommand(t, 75, lockedMessage)}
 	throttled := forge.GHReviewReader{Dir: t.TempDir(), Run: stopReviewThrottleCommand(t, 75, localCapMessage)}
 	reads := 0
-	_, result := retryStopReviewRead(ctx, "batch: ", func(ctx context.Context) (int, error) {
+	result := retryStopReviewRead(ctx, "batch: ", nil, func(ctx context.Context) (map[int]forge.ReviewSnapshot, error) {
 		reads++
 		_, first := locked.Read(ctx, "example/widget", 7)
 		_, second := throttled.Read(ctx, "example/widget", 8)
-		return 0, errors.Join(first, second)
+		return nil, errors.Join(first, second)
 	})
 	const command = ": read review page: gh review read: exit status 75: "
 	const notice = "review inventory deferred: read example/widget#7" + command + lockedMessage
