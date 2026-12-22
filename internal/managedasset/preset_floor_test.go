@@ -135,7 +135,7 @@ func packageRequiredFloor(pkgName, spec string, declaredFloor markdownassets.Nod
 		if floor != nil && floor.Compare(highestBound) > 0 {
 			highestBound = *floor
 		}
-		if ok && (best == nil || floor.Compare(*best) > 0) {
+		if ok && (best == nil || floor.Compare(*best) < 0) {
 			best = floor
 		}
 	}
@@ -158,16 +158,26 @@ func declaredPresetFloor(manifestData []byte) (markdownassets.NodeVersion, error
 	return floor, nil
 }
 
-// lockedPackageNames returns the sorted package keys of a preset lock, the root entry left out.
-func lockedPackageNames(lock presetPackageLock) []string {
-	keys := make([]string, 0, len(lock.Packages))
+// lockedPackageNames validates the dependency count before sorting the non-root package keys.
+func lockedPackageNames(lock presetPackageLock) ([]string, error) {
+	count := len(lock.Packages)
+	if _, hasRoot := lock.Packages[""]; hasRoot {
+		count--
+	}
+	if count == 0 {
+		return nil, errors.New("preset package-lock.json has no locked packages")
+	}
+	if count > maxLockedPackages {
+		return nil, fmt.Errorf("preset package-lock.json has %d packages, above the check limit %d", count, maxLockedPackages)
+	}
+	keys := make([]string, 0, count)
 	for k := range lock.Packages {
 		if k != "" {
 			keys = append(keys, k)
 		}
 	}
 	slices.Sort(keys)
-	return keys
+	return keys, nil
 }
 
 // judgeLockedPackage returns the floor a locked package needs on declaredFloor, or the
@@ -200,9 +210,9 @@ func CheckPresetNodeFloor(manifestData, lockData []byte) (*markdownassets.NodeVe
 	if err := json.Unmarshal(lockData, &lock); err != nil {
 		return nil, fmt.Errorf("decode preset package-lock.json: %w", err)
 	}
-	keys := lockedPackageNames(lock)
-	if len(keys) > maxLockedPackages {
-		return nil, fmt.Errorf("preset package-lock.json has %d packages, above the check limit %d", len(keys), maxLockedPackages)
+	keys, err := lockedPackageNames(lock)
+	if err != nil {
+		return nil, err
 	}
 	var fold presetFloorFold
 	for i := 0; i < len(keys); i++ {
@@ -310,40 +320,84 @@ func TestPresetNodeFloorMatchesLockedDependencies(t *testing.T) {
 	}
 }
 
-// Negative: a planted locked package requiring a newer Node than declared fails, naming
-// both the offending package and its range.
-func TestPresetNodeFloorRejectsHigherLockedDependency(t *testing.T) {
-	presets := openPresetsRoot(t)
-	manifestData, found := readPresetFile(t, presets, "starlight/package.json")
+// requireStarlightFile reads a required fixture from the shipped preset.
+func requireStarlightFile(t *testing.T, presets *os.Root, name string) []byte {
+	t.Helper()
+	data, found := readPresetFile(t, presets, "starlight/"+name)
 	if !found {
-		t.Fatal("docs/presets/starlight/package.json is missing")
+		t.Fatalf("docs/presets/starlight/%s is missing", name)
 	}
+	return data
+}
+
+// TestStarlightScopedStyleStrategy guards the preset's low-specificity selectors.
+func TestStarlightScopedStyleStrategy(t *testing.T) {
+	config := requireStarlightFile(t, openPresetsRoot(t), "astro.config.mjs")
+	where := regexp.MustCompile(`(?m)^\s*scopedStyleStrategy:\s*('where'|"where"),?\s*$`)
+	if !where.Match(config) {
+		t.Fatal("starlight/astro.config.mjs must set scopedStyleStrategy to 'where'")
+	}
+	for _, invalid := range [...]string{"", "// scopedStyleStrategy: 'where',", "scopedStyleStrategy: 'class',"} {
+		if where.MatchString(invalid) {
+			t.Errorf("accepted inactive or incorrect style setting %q", invalid)
+		}
+	}
+}
+
+// TestPresetNodeFloorRejectsEmptyLock requires at least one dependency besides the root.
+func TestPresetNodeFloorRejectsEmptyLock(t *testing.T) {
+	manifest := []byte(`{"engines":{"node":">=22.23.4"}}`)
+	for _, lock := range [...]string{
+		`{}`, `{"packages":null}`, `{"packages":{}}`, `{"packages":{"":{}}}`,
+		`{"lockfileVersion":1,"dependencies":{"astro":{"version":"1.0.0"}}}`,
+	} {
+		if _, err := CheckPresetNodeFloor(manifest, []byte(lock)); err == nil || !strings.Contains(err.Error(), "no locked packages") {
+			t.Errorf("lock %s returned %v, want a refusal naming the missing dependencies", lock, err)
+		}
+	}
+}
+
+// TestPresetNodeFloorOverlappingBranches takes the lower of two admitting alternatives.
+func TestPresetNodeFloorOverlappingBranches(t *testing.T) {
+	declared := markdownassets.NodeVersion{Major: 22, Minor: 23, Patch: 4}
+	for _, spec := range [...]string{"^22.0.0 || >=22.13.0", ">=22.13.0 || ^22.0.0"} {
+		best, highest, err := packageRequiredFloor("overlap", spec, declared)
+		if err != nil || best == nil || best.String() != "22.0.0" || highest.String() != "22.13.0" {
+			t.Errorf("%q returned %v, %v, %v, want minimum 22.0.0 and highest bound 22.13.0", spec, best, highest, err)
+		}
+	}
+}
+
+// plantNodeRequirement adds a dependency with the given engines.node range to a real lock.
+func plantNodeRequirement(t *testing.T, lockData []byte, pkg, spec string) []byte {
+	t.Helper()
 	var lock presetPackageLock
-	lockData, found := readPresetFile(t, presets, "starlight/package-lock.json")
-	if !found {
-		t.Fatal("docs/presets/starlight/package-lock.json is missing")
-	}
 	if err := json.Unmarshal(lockData, &lock); err != nil {
 		t.Fatal(err)
 	}
-	// Plant a package needing >=99.0.0
-	const plantedPkg = "node_modules/planted-future-pkg"
-	const plantedRange = ">=99.0.0"
-	lock.Packages[plantedPkg] = struct {
-		Optional bool `json:"optional"`
-		Engines  struct {
-			Node string `json:"node"`
-		} `json:"engines"`
-	}{
-		Engines: struct {
-			Node string `json:"node"`
-		}{Node: plantedRange},
+	if lock.Packages == nil {
+		t.Fatal("cannot plant a dependency in a lock without packages")
 	}
+	entry := lock.Packages[pkg]
+	entry.Engines.Node = spec
+	lock.Packages[pkg] = entry
 	tamperedLock, err := json.Marshal(lock)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = CheckPresetNodeFloor(manifestData, tamperedLock)
+	return tamperedLock
+}
+
+// Negative: a planted locked package requiring a newer Node than declared fails, naming
+// both the offending package and its range.
+func TestPresetNodeFloorRejectsHigherLockedDependency(t *testing.T) {
+	presets := openPresetsRoot(t)
+	manifestData := requireStarlightFile(t, presets, "package.json")
+	lockData := requireStarlightFile(t, presets, "package-lock.json")
+	const plantedPkg = "node_modules/planted-future-pkg"
+	const plantedRange = ">=99.0.0"
+	tamperedLock := plantNodeRequirement(t, lockData, plantedPkg, plantedRange)
+	_, err := CheckPresetNodeFloor(manifestData, tamperedLock)
 	if err == nil {
 		t.Fatal("planted >=99.0.0 package requirement was accepted")
 	}

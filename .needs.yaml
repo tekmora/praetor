@@ -545,14 +545,14 @@ dependencies:
       status: gap
       notes: External npm dependency requiring a target framework adapter or evaluation
     - package: '@astrojs/starlight'
-      version: 0.43.3
+      version: 0.43.4
       language: typescript
       ecosystem: npm
       capability: ui.external.astrojs_starlight
       status: gap
       notes: External npm dependency requiring a target framework adapter or evaluation
     - package: astro
-      version: 7.5.2
+      version: 7.5.3
       language: typescript
       ecosystem: npm
       capability: ui.external.astro

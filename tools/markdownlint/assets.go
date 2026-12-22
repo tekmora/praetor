@@ -332,9 +332,14 @@ func (v NodeVersion) String() string {
 	return fmt.Sprintf("%d.%d.%d", v.Major, v.Minor, v.Patch)
 }
 
-// ParseNodeVersion parses a numeric Node version string (X, X.Y, or X.Y.Z) into a NodeVersion.
+// ParseNodeVersion parses X, X.Y or X.Y.Z with an optional leading v and outer whitespace.
 func ParseNodeVersion(s string) (NodeVersion, error) {
-	parts := strings.Split(strings.TrimPrefix(strings.TrimSpace(s), "v"), ".")
+	return parseNumericNodeVersion(strings.TrimPrefix(strings.TrimSpace(s), "v"))
+}
+
+// parseNumericNodeVersion requires one to three decimal segments without a tag or whitespace.
+func parseNumericNodeVersion(s string) (NodeVersion, error) {
+	parts := strings.SplitN(s, ".", 4)
 	if len(parts) > 3 {
 		return NodeVersion{}, fmt.Errorf("%q is not a valid Node version", s)
 	}
@@ -360,8 +365,7 @@ func ParseNodeFloor(engine string) (NodeVersion, error) {
 	if !strings.HasPrefix(trimmed, ">=") {
 		return NodeVersion{}, fmt.Errorf("engines.node %q is not a minimum like >=22.12.0", engine)
 	}
-	rest := strings.TrimSpace(trimmed[2:])
-	v, err := ParseNodeVersion(rest)
+	v, err := parseNumericNodeVersion(trimmed[2:])
 	if err != nil {
 		return NodeVersion{}, fmt.Errorf("engines.node %q: %w", engine, err)
 	}
