@@ -408,11 +408,16 @@ func startAdmitSubprocessLeaseHolder(t *testing.T, executor string) func() {
 	return stop
 }
 
+// completeProbeWait is the --wait of a refusal whose text comes from a finished probe. The probe starts the stub
+// ssh, which took longer than 150 ms on a host at load 40 and turned the refusal into a timeout (2026-12-22).
+// It exceeds the two seconds one probe may take, so the wait never cuts a probe short.
+const completeProbeWait = "3s"
+
 // TestRunAdmit_RemoteNoCoresRefused proves that executors lacking both configured core counts and cgroup quotas are refused.
 func TestRunAdmit_RemoteNoCoresRefused(t *testing.T) {
 	f := newAdmitFixture(t)
 	f.inventoryRaw(t, `{"name":"no-cores","ssh_host":"no-cores","ssh_user":"fixture","workspace_root":"`+f.root+`","memory_gib":64,"class":"cpu-offload"}`)
-	out, log, code := runAdmitCaptured(t, "--wait", "150ms", "--", "sh", "-c", "echo ran")
+	out, log, code := runAdmitCaptured(t, "--wait", completeProbeWait, "--", "sh", "-c", "echo ran")
 	if code != 75 || out != "" || !strings.Contains(log, "executor no-cores: no core count (list cores missing, cpu.max unlimited)") {
 		t.Fatalf("no cores: %d %q %q", code, out, log)
 	}
@@ -479,7 +484,7 @@ func assertEvictionAndLocalFallback(t *testing.T, host string) {
 func TestRunAdmit_RemoteHeadroomUsesPodCgroup(t *testing.T) {
 	f := newAdmitFixture(t)
 	f.inventory(t, "headroom", "unreadable-cgroup")
-	out, log, code := runAdmitCaptured(t, "--wait", "150ms", "--", "sh", "-c", "echo ran")
+	out, log, code := runAdmitCaptured(t, "--wait", completeProbeWait, "--", "sh", "-c", "echo ran")
 	if code != 75 || out != "" || !strings.Contains(log, "headroom held: available 6.0 GiB < 12.0 GiB") ||
 		!strings.Contains(log, "unreadable-cgroup skipped: probe failed: \"executor unreadable-cgroup: pod cgroup counters unreadable\"") {
 		t.Fatalf("pod headroom hold: %d %q %q", code, out, log)
