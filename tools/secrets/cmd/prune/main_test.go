@@ -6,12 +6,16 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/cordanaLLM/praetor/internal/baseline"
 	"github.com/cordanaLLM/praetor/internal/secretscan"
+	"github.com/cordanaLLM/praetor/internal/testsupport"
 	"github.com/cordanaLLM/praetor/tools/secrets"
 )
 
@@ -28,15 +32,46 @@ func TestPruneAllowance(t *testing.T) {
 	if err := baseline.SaveBaseline(path, base); err != nil {
 		t.Fatal(err)
 	}
-	var out bytes.Buffer
 	checkInvalidPruneFlags(t, dir)
-	err := run([]string{"--path=" + dir, "--prune=reviewed", "--reason=squashed branch"}, &out)
+	args := []string{"--path=" + dir, "--prune=reviewed", "--reason=squashed branch"}
+	t.Run("missing scanner", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		checkMissingScanner(t, path, args)
+	})
+
+	bin := t.TempDir()
+	testsupport.BuildFakeGitleaks(t, bin)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	var out bytes.Buffer
+	err := run(args, &out)
 	if err != nil || !strings.Contains(out.String(), "reviewed") || !strings.Contains(out.String(), "squashed branch") {
 		t.Fatalf("missing audit output: %v %q", err, out.String())
 	}
 	got, err := baseline.LoadBaseline(path)
 	if err != nil || len(got.Infractions) != 2 || got.Infractions[0] != kept || got.Infractions[1] != base.Infractions[2] {
 		t.Fatalf("unexpected debt after prune: %+v %v", got, err)
+	}
+}
+
+// checkMissingScanner verifies that a failed scanner lookup leaves the baseline and audit output untouched.
+func checkMissingScanner(t *testing.T, path string, args []string) {
+	t.Helper()
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	err = run(args, &out)
+	lookup, ok := errors.AsType[*exec.Error](err)
+	if !ok || lookup.Name != secretscan.DefaultScanner || !errors.Is(err, exec.ErrNotFound) {
+		t.Errorf("expected %q lookup failure, got %v", secretscan.DefaultScanner, err)
+	}
+	if out.Len() != 0 {
+		t.Errorf("unexpected audit output on refusal: %q", out.String())
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("baseline changed on refusal: %v", err)
 	}
 }
 
