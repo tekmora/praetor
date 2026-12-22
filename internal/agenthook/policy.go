@@ -233,6 +233,7 @@ var builtinEvasion = []string{
 	lineThroughFirstWord(ghWords...) + ghAPIPullsTail,
 	lineThroughFirstWord(ghWords...) + ghGraphQLTail,
 	lineThroughFirstWord(httpFetchWords...) + httpMergeTail,
+	ConflictSideSource,
 	privilegeCommandSource,
 }
 
@@ -431,8 +432,10 @@ func scanCommandSpans(command string) ([]shellSpan, []shellInput, error) {
 	if !shellCommitPattern.MatchString(joinLineContinuations(command)) {
 		return []shellSpan{{command, readOnlyVetoPattern.MatchString(command)}}, nil, nil
 	}
-	s := shellSpans{command: command, judged: []byte(command), wordStart: -1, executionStart: -1,
-		whole: shellStatePattern.MatchString(command) || shellBoundaryVetoPattern.MatchString(command)}
+	s := shellSpans{
+		command: command, judged: []byte(command), wordStart: -1, executionStart: -1,
+		whole: shellStatePattern.MatchString(command) || shellBoundaryVetoPattern.MatchString(command),
+	}
 	for s.position < len(command) {
 		if !s.step() || s.err != nil {
 			return nil, nil, s.err
@@ -894,9 +897,8 @@ type BuiltinRule struct {
 	RequiredAny []string
 }
 
-// RefusalPrefix is the refusal a match of the rule prints ahead of its Source: the whole
-// deny reason is RefusalPrefix() + Source, bounded to MaxReasonBytes. It is empty
-// for an invariant without built-in wording.
+// RefusalPrefix precedes the matched source or shell refusal code in the bounded
+// diagnostic. It is empty for an invariant without built-in wording.
 func (r BuiltinRule) RefusalPrefix() string {
 	message, ok := builtinMessages[r.Invariant]
 	if !ok {
@@ -911,7 +913,10 @@ func BuiltinRules() []BuiltinRule {
 	rules := make([]BuiltinRule, 0, len(builtinEvasion)+1)
 	for _, source := range builtinEvasion {
 		rule := BuiltinRule{Source: source, Invariant: "HISS", ReadOnlyExempt: slices.Contains(readOnlyExemptRules, source)}
-		if source == privilegeCommandSource {
+		switch source {
+		case ConflictSideSource:
+			rule.RequiredAny = []string{"git"}
+		case privilegeCommandSource:
 			rule.RequiredAny = slices.Clone(privilegeNames)
 		}
 		rules = append(rules, rule)
@@ -1005,6 +1010,7 @@ func (p *Policy) commandRulesIn(ctx context.Context, command, workDir string) Ve
 	if p == nil {
 		return Verdict{Outcome: Deny, Reason: "[BLOCKED BY HISS] no command policy is loaded"}
 	}
+	rawCommand := command
 	segments, err := commandSegments(command)
 	if err != nil {
 		return Verdict{Outcome: Deny, Reason: InvalidInputRefusal + err.Error()}
@@ -1012,15 +1018,30 @@ func (p *Policy) commandRulesIn(ctx context.Context, command, workDir string) Ve
 	command = joinLineContinuations(command)
 	judged := withoutReadOnlyWords(command)
 	for _, rule := range p.rules {
-		text := command
-		if rule.readOnlyExempt {
-			text = judged
-		}
-		if containsRequiredLiteral(text, rule.requiredAny) && rule.matchesCommand(text, segments) {
-			return Verdict{Outcome: Deny, Reason: boundReason(rule.prefix + rule.source)}
+		if source, hit := p.ruleRefusal(ctx, rule, rawCommand, command, judged, workDir, segments); hit {
+			return Verdict{Outcome: Deny, Reason: boundReason(rule.prefix + source)}
 		}
 	}
 	return p.commandFallback(ctx, command, workDir)
+}
+
+// ruleRefusal returns the matching source or a more specific shell refusal.
+func (p *Policy) ruleRefusal(ctx context.Context, rule denyRule, raw, command, judged, workDir string, segments []shellSpan) (string, bool) {
+	if rule.source == ConflictSideSource {
+		source := conflictRefusal(ctx, raw, workDir)
+		if source == ConflictSideSource && allowsGeneratedConflictSide(ctx, raw, workDir) {
+			return "", false
+		}
+		return source, source != ""
+	}
+	if rule.source == privilegeCommandSource {
+		return rule.source, matchesPrivilegeCommand(ctx, raw, workDir)
+	}
+	text := command
+	if rule.readOnlyExempt {
+		text = judged
+	}
+	return rule.source, containsRequiredLiteral(text, rule.requiredAny) && rule.matchesCommand(text, segments)
 }
 
 // commandFallback applies admission and worktree checks after the deny rules pass.

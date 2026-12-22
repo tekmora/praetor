@@ -274,8 +274,9 @@ guard by one byte. `TestRegistrationTableMatchesTheTrackedClientFiles` and
    `--git-dir` and `--work-tree`, leading `GIT_DIR`/`GIT_WORK_TREE` assignments,
    `cd`/`pushd` (also behind a `(` or `{` opener), and `env -C`/`--chdir`. A governed
    target activates command policy even from an ungoverned workspace or a directory outside
-   any repository. Relative paths start at the payload workspace, with repeated Git `-C`
-   paths chained in order; a bare `~` or a leading `~/` is the home directory. Other
+   any repository. Repeated Git `-C` paths chain in order. Each `env` uses its final
+   `-C` or `--chdir` relative to the directory where that `env` starts.
+   A bare `~` or a leading `~/` is the home directory. Other
    expansions, missing targets and target probe errors are ignored; more than 16 directory
    operands fails closed (`internal/agenthook/command_targets.go`). Under `hooks.scope: all`
    a `pre-tool` command outside any repository is judged too (`judgedEverywhere`).
@@ -832,6 +833,20 @@ text. A command is denied when it
   searching the directory stays allowed);
 - runs `adopt`, `conform`, `bootstrap` or a `needs` scan, report, migration or epic
   against the workstation dev root instead of a leaf repository (DEV-01);
+- resolves a Git conflict by taking a whole file side (`git checkout` or
+  `git restore` with `--ours`, `--theirs`, `-2` or `-3`; `git checkout-index`
+  with `--stage=2` or `--stage=3`; `git merge`, `git pull`, `git rebase`,
+  `git cherry-pick` or `git revert` with `-s ours` or `--strategy=ours`; or
+  configuration/alias indirection via `git -c pull.twohead=ours`,
+  `git -c alias.<name>=...`, `--config-env` and `GIT_CONFIG_*`). Path-scoped
+  `checkout`, `restore` and `checkout-index` calls are exempted only when every
+  Git `-C` hop and each effective `env` directory resolve physically to an existing
+  directory and every path operand matches an exact cached Git index entry
+  (`git ls-files --cached --error-unmatch`) whose `linguist-generated` attribute
+  resolves to set/true (`internal/agenthook/policy_conflict_side.go`,
+  `TestConflictSideAllowedAndGeneratedExemption`,
+  `TestConflictSidePhysicalChdirHops`,
+  `TestConflictSideAbsentDirectoryAndIndexOperands`);
 - runs a privilege escalator at command position: `sudo`, `doas`, `pkexec`,
   `run0`, or `su` with `-c` / `--command`. There is no allow-list or bypass.
   The rule covers line starts, shell separators, subshells, substitutions and
@@ -870,11 +885,145 @@ prompt and post-tool registrations in `registrationTable`
 (`internal/agenthook/registrations.go`): the engine renders no OpenCode
 before-tool guard, so this refusal is **not enforced for OpenCode**.
 
-The text screen still scans literal here-document bodies. A quoted here-document
-containing `$(sudo true)` is therefore refused even though the shell would print
-that body without executing a substitution. Ordinary argument and quoted-string
-mentions above are covered by the replay fixtures; complete shell interpretation
-is outside this text rule.
+### Scope of the pre-tool conflict guard
+
+The whole-side conflict rule and the privilege rule evaluate parsed command
+words and option arities rather than flat line substrings
+(`internal/agenthook/shell_lex.go`, `internal/agenthook/shell_rules.go`,
+`internal/agenthook/argv_options.go`, and the pure-Python `PosixWordSplitter`
+plus `ShellWorklist` in `internal/adopt/hooks.go`, verified without `shlex` by
+`TestGuardsRunWithoutShlexOnSuitePayloads`). Quoted data arguments and quoted
+here-documents bound to non-shell commands remain inert data, while executable
+substitutions inside command, process, parameter and arithmetic expansions,
+`[[ ... ]]` test clauses, `(( ... ))` and `let` arithmetic clauses, array
+assignments, `git rebase -x` / `--exec`, `git submodule foreach`,
+`git bisect run`, `find -exec` and `busybox` are extracted and inspected.
+
+The guard checks each decoded `$'...'` ANSI-C segment up to its first NUL byte
+(`\0`, `\x00`, `\u0000`, `\U00000000`, `\c@`), so `-s $'ours\0ignored'` still
+selects the forbidden `ours` strategy. A literal NUL in the command is refused.
+
+The guard recognizes the shell names `bash`, `sh`, `dash`, `zsh`, `ksh`, `ksh93`,
+`mksh`, `oksh`, `lksh`, `posh`, `yash`, `rbash`, `rzsh`, `fish`, `ash`, `hush`,
+`csh`, `tcsh` and `pwsh`.
+It checks the basename, accepts a numeric version suffix such as `zsh-5.9`
+and unwraps BusyBox applets such as `busybox sh`. Commands such as `ssh`,
+`mongosh`, `chsh` and `./run.sh` remain ordinary executables.
+
+| Source | Accepted example | What the guard checks |
+| --- | --- | --- |
+| Literal command | `bash -c 'git status'` | The guard parses the command text as a script. |
+| Script file | `bash -o pipefail ./build.sh` | All three guards resolve literal paths against the invocation directory, including preceding `cd` and local `env -C` changes. They refuse paths under `/dev` or `/proc`. When the directory is unknown, relative paths require a listed script suffix. |
+| Standard input | `bash -s <<< 'git status'` | Attach one literal here-document (`<<` or `<<-`) or here-string (`<<<`) to descriptor 0. The guard parses its text as a script. |
+
+Only scripts read from standard input require a single redirect. A second
+redirect or descriptor duplication there triggers `shell-redirection`. A pipe,
+an earlier `exec` or an enclosing group cannot supply a literal script
+(`shell-stdin-unknown`). Commands and script files keep their data redirects,
+including `bash -c 'make' 2>&1` and `bash build.sh <input >log`. The guard
+still checks executable substitutions in redirect targets.
+
+An expanded script path or any parameter, command or arithmetic expansion
+that builds the `-c` argument triggers `shell-dynamic`. This includes
+`bash -c "echo $HOME"` and `bash -c "make -j$(nproc)"`. An unescaped dollar
+in double quotes also triggers this check in `bash -c "echo $'ok'"`. Single quotes in
+`bash -c 'echo "$HOME"'` pass literal text for the guard to scan.
+
+When the working directory is unknown, a relative script path must end in
+`.sh`, `.bash`, `.zsh`, `.ksh`, `.fish` or `.csh`. Other relative operands
+trigger `shell-script-path`. For example, `cd "$REPO" && bash run.sh`
+passes and `cd /proc/self; sh environ` fails. A known directory still permits
+extensionless scripts outside the device and process trees.
+
+After a conditional `cd`, the destination applies only along the same `&&`
+success chain. For example, `test -d sub && cd sub && sh build` can use
+`sub`, but `test -d sub && cd sub; sh build` triggers `shell-script-path`.
+This rule covers the right side of `&&` and `||`, conditional and loop bodies,
+case arms, functions, background jobs and pipelines.
+
+The directory also becomes unknown after a dynamic, missing, symlinked or
+physical (`-P`) directory change, `pushd`, `popd`, `eval`, `source`, `.`, `time`
+or detected symbolic link creation. The Go policy limits directory lookups to
+the remaining pre-tool budget (at most ten seconds) and treats a timeout as
+an unknown directory. The repository and adopted Python guards call
+`os.path.realpath` and `os.path.isdir` without a lookup timeout.
+
+With `find -execdir` and `-okdir`, only the launched command has an unknown
+directory. The same restriction applies to the command wrapped by `systemd-run` with
+`--working-directory`, `--same-dir` (`-d`) or a `WorkingDirectory=` property
+passed through `-p` or `--property`.
+
+The guard checks supported options for each shell family. Give `-o` and
+Bash's `-O` separate values. Unknown options, a missing command and fish
+options such as `-C`, `-D`, `-p` and `-f` trigger `shell-option`. Use a
+single command argument with `pwsh -Command` or `pwsh -c`. The guard also
+recognizes `pwsh -File` and `pwsh -f`. It refuses `coproc` (`shell-coproc`).
+
+A shell invocation triggers `shell-startup` if the same command line assigns
+`BASH_ENV`, `ENV`, `PS4`, `SHELLOPTS` or `PROMPT_COMMAND`, or names one as an
+operand of `export`, `declare`, `typeset`, `readonly` or `set`. This includes
+`systemd-run -E` and `--setenv` with attached or separate values. A bare
+startup name imports the variable and triggers the same refusal. The guard also
+refuses `set -a` and `set -o allexport`, including bundled options, on a line
+with a shell invocation. Order, export status and subsequent changes do not
+matter. This deliberately refuses both `ENV=prod bash deploy.sh` and
+`bash script; export BASH_ENV`. Run unrelated declarations separately.
+
+These restrictions leave data here-documents available to `cat`, `python3 -`,
+`git commit -F -` and `gh pr create --body-file -`. The guard distinguishes
+brace-expanded paths and patterns in `find` from expansions that can form
+`-exec`, `-execdir`, `-ok` or `-okdir`. See `TestShellStdinOwnership`,
+`TestShellRedirectShapes`, `TestShellRelativeScripts`, `TestShellFamilyOptions`,
+`TestAdditionalShellFamilies`, `TestShellSourceParity`, `TestShellStartupAssignments`,
+`TestShellStartupLine`, `TestShellSystemdStartup`, `TestShellConditionalDirectory`,
+`TestShellOrdinaryCommands`, `TestShellUnknownDirectory`, `TestShellDirectoryTimeout`
+and `TestShellSystemdDirectory` in `internal/agenthook/lex_argv_test.go`.
+
+The guard refuses the command if a parse error or an exhausted statement, word,
+word-part, option, nesting or worklist bound prevents a complete scan, including
+inside nested substitutions. It also refuses unquoted Bash brace expansions in
+command, wrapper, launcher or conflict-option positions, dynamic `-s` / `--strategy` /
+`--stage` operands, and unescaped `$` expansions inside `env -S` /
+`--split-string` executable, option or Git tokens (`TestShellLexWordParity`,
+`TestRoundNineCodeRabbitScenarios`). Commands inside `$(...)` and backticks get
+their own brace checks even within double quotes. Quoted brace text passed as
+an argument stays data (`TestQuotedBraceSubstitutions`).
+
+The guard checks the index and attributes before any statement runs. Group
+generated paths in one checkout or restore. Run earlier writes separately so
+the guard can check the resulting state. A preceding `git status` or read-only
+`git config` query is allowed. A config write, an index or attribute change,
+or an unrecognized command prevents the exemption. A generated checkout may
+be followed by `git add`, `git status` or a per-hunk merge such as
+`git merge -X theirs main`. A command-line alias or nested command such as
+`git rebase --exec`, `git submodule foreach` or `git bisect run` cannot share
+the exemption (`TestConflictSideCommandList`).
+
+The guard refuses `cd` when the same command assigns or exports `CDPATH` because
+the shell may search a different directory (`TestShellLauncherBoundaries`).
+Each `git -C` must resolve even if a later `..` would cancel it. Within one
+`env` invocation only the final `-C` or `--chdir` takes effect, whether the
+directory is attached or separate (`TestConflictSidePhysicalChdirHops`,
+`TestConflictEnvFinalChdir`, `TestConflictEnvGovernedTarget`).
+
+The guard scans literal commands with a shared shell grammar. Residual risks include
+
+- control flow through loops, functions, traps and conditional branches
+- aliases, configuration and commands loaded from sourced files
+- runtime text built by `eval`, variable indirection and remote commands
+- filesystem changes, including unrecognized `ln` forms and links created at runtime
+- writes followed by execution, such as `echo x > a.sh; bash a.sh`, because the
+  guard does not read script files
+- syntax and expansion rules specific to individual interpreter dialects.
+
+The adopted pre-push hook runs
+[`praetorctl merge-check`](git-hooks.md#commit-checks-ci-re-runs) on updates
+where both object IDs are nonzero. On the first push of a new branch, Git
+supplies an all-zero remote ID and the hook skips that range. Check it
+separately before pushing, for example with
+`praetorctl merge-check --range=origin/main..HEAD` when `origin/main` is the
+base. This check finds dropped work in merge commits. It cannot prevent the
+original command from overwriting a working-tree file.
 
 The rules see only the commands that reach the pre-tool hook. A `core.hooksPath` set by any
 other route fails `praetorctl audit`
@@ -968,9 +1117,11 @@ interceptor (`internal/agenthook/testdata/pre-tool/cases.json`).
 
 ### Where the rules live
 
-The sources live in `internal/agenthook/policy.go` (`builtinEvasion`, `builtinDevRoot`).
-The privilege rule's generator, `internal/agenthook/policy_privilege.go`, shares launcher
-option arities with admission and skips quoted data while retaining substitutions.
+The sources live in `internal/agenthook/policy.go` (`builtinEvasion`, `builtinDevRoot`),
+`internal/agenthook/policy_conflict_side.go` and `internal/agenthook/policy_privilege.go`,
+backed by the shared shell lexer and option-table worklist in
+`internal/agenthook/shell_lex.go`, `internal/agenthook/shell_rules.go` and
+`internal/agenthook/argv_options.go`.
 `.config/agent/hooks/block_evasion.py` carries the evasion list, the dev-root rule and the
 read-only exemption byte for byte (`TestPythonGuardCarriesTheBuiltinEvasionList`,
 `TestPythonGuardCarriesTheBuiltinDevRootRule`,

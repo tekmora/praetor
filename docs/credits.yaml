@@ -264,6 +264,19 @@ entries:
       - "go.mod"
     packages:
       - "go:go.yaml.in/yaml/v3"
+  - name: "sh v3 (shell parser, pronounced ess-aitch)"
+    url: "https://github.com/mvdan/sh"
+    detail: "(`mvdan.cc/sh/v3` v3.15.0)"
+    section: "shipped"
+    kind: "dependency"
+    relation: "shipped"
+    license: "BSD-3-Clause"
+    notice: "© 2016, Daniel Martí"
+    use: "Parses shell commands for agent hooks"
+    paths:
+      - "go.mod"
+    packages:
+      - "go:mvdan.cc/sh/v3"
   - name: "SchemaStore Claude Code settings schema"
     url: "https://github.com/SchemaStore/schemastore"
     detail: "(`claude-code-settings.json` at commit `ce64da2`)"

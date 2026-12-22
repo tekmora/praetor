@@ -14,6 +14,7 @@ require (
 require (
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
 	golang.org/x/text v0.42.0 // indirect
+	mvdan.cc/sh/v3 v3.15.0 // indirect
 )
 
 replace github.com/cordanaLLM/praetor => ../..

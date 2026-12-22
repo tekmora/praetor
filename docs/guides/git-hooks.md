@@ -1249,6 +1249,77 @@ empty and deletion-only changes, malformed syntax/messages/protocols, negative
 vet/race controls, embedded-input and reverse-dependency scope, governance gate
 selection and every configured stage. It never disables the user's hooks.
 
+## Whole-side conflict resolution in the command guard
+
+Resolve conflicts inside their markers so hunks already applied on either side are not dropped.
+While `praetorctl merge-check` (`internal/mergecheck`) inspects merge commits at `pre-push`, the
+pre-tool command guard blocks whole-file side selection before Git overwrites the working tree or
+index during any conflict state (merge, rebase, cherry-pick, revert or stash apply).
+
+The built-in rule `ConflictSideSource` (`internal/agenthook/policy_conflict_side.go`), carried byte
+for byte in `.config/agent/hooks/block_evasion.py` and rendered into adopted interceptors by
+`buildBlockEvasionPY` (`internal/adopt/hooks.go`), refuses:
+
+- `git checkout` and `git restore` with `--ours`, `--theirs` (including unambiguous option prefixes)
+  or stage flags `-2` and `-3` anywhere in a short option bundle such as `-3q`, `-23` or `-3W`.
+- `git checkout-index` with `--stage=2`, `--stage=3`, `--stage 2` or `--stage 3`.
+- `git merge`, `pull`, `rebase`, `cherry-pick` and `revert` with `--strategy=ours`, `--strategy ours`,
+  `-s ours` or `-sours`. The guard scans each bundle until an option takes a value for that
+  subcommand. It refuses `rebase -kfs ours` and `pull -4sours` even when an earlier switch is
+  hidden from short help. In `merge -msours`, the message option consumes `sours`.
+  Git uses `-s` for sign-off on `cherry-pick` and `revert`. The guard allows ordinary sign-off
+  such as `cherry-pick -s HEAD` and still refuses bundles ending in `s ours` or `sours`.
+
+Both conflict-side and privilege rules lex the command into shell words.
+Go's `LexShellCommands` uses `mvdan.cc/sh/v3/syntax` in
+`internal/agenthook/shell_lex.go`. In `.config/agent/hooks/block_evasion.py`
+and its template in `internal/adopt/hooks.go`, `lex_shell_commands` calls
+`lex_shell_statements`, which uses `ShellStatementBuilder.build` to split
+words with the bounded pure-Python `PosixWordSplitter`.
+Both implementations resolve single, double
+and ANSI-C `$'...'` quotes, backslash escapes, line continuations and adjacent concatenation
+(`-s'ours'`, `"--strategy"=ours`) before matching whole command words (so substrings inside words
+such as `digit` or `tiramisu` never match). Each Git subcommand and launcher parses `argv`
+against option tables (`internal/agenthook/argv_options.go`): value-taking options consume the
+following word even when it is `--` (`git merge -m -- -s ours main`), short bundles scan letter by
+letter, and unambiguous long option prefixes resolve across `env`, `timeout`, `nice`, `stdbuf`,
+`ionice`, `flock`, `xargs`, `time`, `systemd-run` and `sudo` (`flock` has no `--command` getopt
+entry and checks exact `-c` or `--command` only after `<file>`, so `flock --co 2 lock` resolves
+`--conflict-exit-code`). Nested command strings (`env -S` and `--split-string` prefixes, `sh -c`,
+`bash -c`, `eval`, `flock <file> -c` and `su -c` / `--command` / `--session-command`) re-lex in a
+bounded iterative loop capped at `MaxShellNestDepth` (`8`) without recursion (HISS-01), refusing
+depths above the cap while allowing benign inner commands such as `env -S 'git status'`. An
+unparsed launcher cannot qualify for the generated-file exemption.
+
+Per-hunk merge options (`git merge -X ours`, `git merge -X theirs`, `--strategy-option=...`),
+base-stage reads (`git checkout-index --stage=1`), branch checkouts (`git checkout <branch>`),
+staged restores (`git restore --staged <path>`) and quoted text that only names `--theirs` stay
+allowed.
+
+Generated files take one side at each conflict stop and are regenerated once at the tip. A
+`checkout`, `restore` or `checkout-index` command matched by `ConflictSideSource` is therefore
+allowed when every path operand resolves to `linguist-generated` set or `true` in `.gitattributes`,
+queried with a 5-second timeout through `git check-attr -z linguist-generated -- <paths...>` in the
+hook payload's `cwd` (falling back to the process working directory) after applying `cd dir &&`, `env -C`
+and `git -C` directory hops (`allowsGeneratedConflictSide` in
+`internal/agenthook/policy_conflict_side.go`, `allows_generated_conflict_side` in
+`.config/agent/hooks/block_evasion.py` and `internal/adopt/hooks.go`). Both guards run Git with
+a fresh environment that excludes user and system Git configuration and system attributes.
+The exemption requires a predictable working directory. Background jobs, pipelines, `||` and
+independent commands after a directory change fail closed. Strategy refusals always apply.
+The exemption also fails closed on
+missing operands, `.` or `..`, existing directories or trailing slashes, globs, braces, pathspec
+magic (`:...`), tilde or backslash escapes, shell expansions, `--pathspec-from-file`,
+`checkout-index -a` or `--stdin`, attribute or repository root overrides (`--git-dir`,
+`--work-tree`, `--attr-source`, assigned or exported `GIT_*` variables, `-c core.attributesFile`,
+`-c include.path` and conditional includes), and any `git check-attr` error or timeout.
+Limits are 256 statements, 256 tokens per statement, 256 operands per attribute query and
+64 KiB per output stream. Regression tests include `TestConflictSideWholeFileRefused`,
+`TestConflictSideAllowedAndGeneratedExemption` and `TestConflictSideCwdFallbackAndGitFailure` in
+`internal/agenthook/conflict_side_test.go`, plus
+`TestEmittedInterceptorEnforcesConflictSideAndGeneratedExemption` in
+`internal/adopt/evasion_hook_test.go`.
+
 ## Native Codex command guard
 
 The Git hook policy above is shared by humans and coding agents. This section

@@ -76,29 +76,30 @@ type wrapperSpec struct {
 	positional int
 }
 
+// getoptValues expands long options that take a value. Exact names win even
+// when they prefix another name. Flag-only competitors also count for ambiguity.
+func getoptValues(values []string, flags ...string) []string {
+	counts := make(map[string]int)
+	for _, name := range append(slices.Clone(values), flags...) {
+		for end := 3; end <= len(name); end++ {
+			counts[name[:end]]++
+		}
+	}
+	result := slices.Clone(values)
+	for _, name := range values {
+		for end := 3; end < len(name); end++ {
+			if counts[name[:end]] == 1 {
+				result = append(result, name[:end])
+			}
+		}
+	}
+	return result
+}
+
 // admissionWrappers are the commands looked through to the command they run, so `nice -n 10
 // make` and `systemd-run --user --scope -p MemoryMax=8G -- go test ./...` are judged as make
-// and go test.
-var admissionWrappers = map[string]wrapperSpec{
-	"chrt":    {positional: 1},
-	"command": {},
-	"builtin": {},
-	"env":     {values: []string{"-u", "--unset", "-C", "--chdir"}},
-	"exec":    {values: []string{"-a"}},
-	"flock":   {values: []string{"-w", "--timeout", "-E", "--conflict-exit-code"}, positional: 1},
-	"ionice":  {values: []string{"-c", "--class", "-n", "--classdata", "-p", "--pid", "-P", "--pgid", "-u", "--uid"}},
-	"nice":    {values: []string{"-n", "--adjustment"}},
-	"nohup":   {},
-	"setsid":  {},
-	"stdbuf":  {values: []string{"-i", "-o", "-e"}},
-	"systemd-run": {values: []string{"-p", "--property", "-u", "--unit", "-E", "--setenv", "--slice", "-M", "--machine", "-H", "--host",
-		"--uid", "--gid", "--nice", "--working-directory", "--description"}},
-	"taskset": {positional: 1},
-	"time":    {values: []string{"-f", "--format", "-o", "--output"}},
-	"timeout": {values: []string{"-k", "--kill-after", "-s", "--signal"}, positional: 1},
-	"xargs": {values: []string{"-a", "--arg-file", "-d", "--delimiter", "-E", "-e", "-I", "-i", "-L", "-l", "-n", "--max-args",
-		"-P", "--max-procs", "-s", "--max-chars"}},
-}
+// and go test. Derived from wrapperSpecs in argv_options.go (HISS-19).
+var admissionWrappers = buildAdmissionWrappers()
 
 // admissionPrelude are the shell words that may stand before a command name in one segment.
 var admissionPrelude = []string{"!", "if", "then", "else", "elif", "do", "while", "until"}
@@ -265,6 +266,9 @@ func (c *admissionCheck) judge(command string) Verdict {
 
 // judgeInDir evaluates simple commands with workDir as the base repository directory.
 func (c *admissionCheck) judgeInDir(ctx context.Context, workDir, command string) Verdict {
+	if name := matchedPrivilegeProgram(ctx, command, workDir); name != "" {
+		return Verdict{Outcome: Deny, Reason: refusal("HISS", evasionMessage+"; privilege escalation prohibited: "+name)}
+	}
 	lines, ok := hiss.ShellCode(command, admissionMaxLines)
 	if !ok {
 		return Verdict{Outcome: Deny, Reason: refusal("HISS", "heavy-step check: command unreadable (open quote, open here-document "+
@@ -296,7 +300,7 @@ func (c *admissionCheck) segment(ctx context.Context, workDir string, words []st
 	}
 	for depth := 0; i < len(words) && depth < admissionMaxWrappers; depth++ {
 		name := commandName(words[i])
-		if privilegeInvocationPattern.MatchString(strings.Join(append([]string{name}, words[i+1:]...), " ")) {
+		if isPrivilegeArgv(name, words[i+1:]) {
 			return refusal("HISS", evasionMessage+"; privilege escalation prohibited: "+name), ""
 		}
 		if nextStep, isAdmit := admitStep(name, words, i); isAdmit {

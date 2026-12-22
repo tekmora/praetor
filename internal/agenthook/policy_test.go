@@ -89,20 +89,17 @@ func TestPolicyWordBoundaryIsTheStricterOne(t *testing.T) {
 	}
 }
 
-// TestBuiltinRules pins the exported list adoption renders into its interceptor: every
-// built-in rule in evaluation order, each embeddable in a Python raw string, and a fresh
-// slice per call so a caller cannot change the policy.
-func TestBuiltinRules(t *testing.T) {
+// TestBuiltinEvasionRules pins the rules, order, exemptions and required literals.
+func TestBuiltinEvasionRules(t *testing.T) {
 	rules := BuiltinRules()
 	if len(rules) != len(builtinEvasion)+1 || !reflect.DeepEqual(rules[len(rules)-1], BuiltinRule{Source: builtinDevRoot, Invariant: "DEV-01"}) {
 		t.Fatalf("unexpected rule list: %+v", rules)
 	}
+	literals := map[string][]string{ConflictSideSource: {"git"}, privilegeCommandSource: privilegeNames}
 	exempt := 0
 	for index, rule := range rules[:len(builtinEvasion)] {
 		want := BuiltinRule{Source: builtinEvasion[index], Invariant: "HISS", ReadOnlyExempt: slices.Contains(readOnlyExemptRules, rule.Source)}
-		if rule.Source == privilegeCommandSource {
-			want.RequiredAny = privilegeNames
-		}
+		want.RequiredAny = literals[rule.Source]
 		if !reflect.DeepEqual(rule, want) {
 			t.Errorf("rule %d: %+v", index, rule)
 		}
@@ -113,6 +110,11 @@ func TestBuiltinRules(t *testing.T) {
 	if exempt != 2 || !rules[1].ReadOnlyExempt || !rules[3].ReadOnlyExempt {
 		t.Errorf("the read-only exemption covers %d rules, want the short skip flag and the skip variable", exempt)
 	}
+}
+
+// TestBuiltinRules checks embedding and independence of the exported slices.
+func TestBuiltinRules(t *testing.T) {
+	rules := BuiltinRules()
 	for _, rule := range rules {
 		if strings.ContainsAny(rule.Source, "\"\n") || strings.HasSuffix(rule.Source, `\`) {
 			t.Errorf("rule %q cannot be written as a Python raw string", rule.Source)

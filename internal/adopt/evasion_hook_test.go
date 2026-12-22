@@ -477,45 +477,80 @@ func evasionRedirectCases() []struct {
 	}
 }
 
-// evasionSegmentMutants builds independent regressions of the retained parsing defences.
-func evasionSegmentMutants() []struct {
+type evasionMutant struct {
 	name, before, after, command string
 	want                         int
-} {
-	return []struct {
-		name, before, after, command string
-		want                         int
-	}{
-		{"old span", "for segment in segments:", "for segment in [(text, bool(re.search(READ_ONLY_VETO, text)))]:",
-			`git commit -m 'fix' && git log -1 "$ref" | tail -n 1`, 2},
-		{"exempt unsplit", "segments, READ_ONLY_EXEMPT_1)", "segments, None)",
-			`git commit -m 'message $name' && tail -n 1`, 2},
-		{"redirection veto", "    if not commit_command(command, short_pattern):",
+}
+
+// evasionSegmentMutants builds independent regressions of the retained parsing defences.
+func evasionSegmentMutants() []evasionMutant {
+	return []evasionMutant{
+		{
+			"old span", "for segment in segments:", "for segment in [(text, bool(re.search(READ_ONLY_VETO, text)))]:",
+			`git commit -m 'fix' && git log -1 "$ref" | tail -n 1`, 2,
+		},
+		{
+			"exempt unsplit", "segments, READ_ONLY_EXEMPT_1,", "segments, None,",
+			`git commit -m 'message $name' && tail -n 1`, 2,
+		},
+		{
+			"redirection veto", "    if not commit_command(command, short_pattern):",
 			"    if re.search(r\"[<>]\", command):\n        return [(command, True)], []\n    if not commit_command(command, short_pattern):",
-			`git commit -m x 2>&1 | tail -n 1`, 2},
-		{"positional expansion", "self.uncertain |= self.word_expansion", "self.uncertain |= False",
-			`git commit "$x" && git log -n 1`, 0},
-		{"process execution", "if self.command.startswith((\"<(\", \">(\"), self.position):", "if False:",
-			`git commit <(printf %s -n)`, 0},
-		{"runtime-only message parameter", "if self.git_command and self.arguments_uncertain and not self.stack:",
-			"if False:", evasionRoundTenCases()[0].command, 0},
-		{"runtime-only positional array", "if self.git_command and self.arguments_uncertain and not self.stack:",
-			"if False:", evasionRoundTenCases()[1].command, 0},
-		{"argument uncertainty", "self.arguments_uncertain |= self.command_word_seen and self.word_splitting",
-			"self.arguments_uncertain |= False", `git commit -m $(printf '') -m -n`, 0},
-		{"pre-subcommand uncertainty", "self.arguments_uncertain |= self.command_word_seen and self.word_splitting",
+			`git commit -m x 2>&1 | tail -n 1`, 2,
+		},
+		{
+			"positional expansion", "self.uncertain |= self.word_expansion", "self.uncertain |= False",
+			`git commit "$x" && git log -n 1`, 0,
+		},
+		{
+			"process execution", "if self.command.startswith((\"<(\", \">(\"), self.position):", "if False:",
+			`git commit <(printf %s -n)`, 0,
+		},
+		{
+			"runtime-only message parameter", "if self.git_command and self.arguments_uncertain and not self.stack:",
+			"if False:", evasionRoundTenCases()[0].command, 0,
+		},
+		{
+			"runtime-only positional array", "if self.git_command and self.arguments_uncertain and not self.stack:",
+			"if False:", evasionRoundTenCases()[1].command, 0,
+		},
+		{
+			"argument uncertainty", "self.arguments_uncertain |= self.command_word_seen and self.word_splitting",
+			"self.arguments_uncertain |= False", `git commit -m $(printf '') -m -n`, 0,
+		},
+		{
+			"pre-subcommand uncertainty", "self.arguments_uncertain |= self.command_word_seen and self.word_splitting",
 			"self.arguments_uncertain |= bool(self.git_command) and self.word_splitting",
-			evasionRoundNineCases()[0].command, 0},
-		{"escaped boundary", "if not self.word_boundary():",
+			evasionRoundNineCases()[0].command, 0,
+		},
+		{
+			"escaped boundary", "if not self.word_boundary():",
 			"if self.position > 0 and self.command[self.position - 1] not in \" \\t\\n;|&(\":",
-			`git commit -m fix\ #note -n`, 0},
+			`git commit -m fix\ #note -n`, 0,
+		},
 	}
 }
 
 // TestEmittedEvasionSegmentMutants proves both whole-command matching paths regress.
 func TestEmittedEvasionSegmentMutants(t *testing.T) {
+	runEvasionMutants(t, evasionSegmentMutants())
+}
+
+// TestEmittedShellMutants proves each shell regression independently changes the verdict.
+func TestEmittedShellMutants(t *testing.T) {
+	runEvasionMutants(t, []evasionMutant{
+		{"drop_fish_table", `"fish": FISH_SPEC`, `"fish": BASH_SPEC`, "fish -p x -c 'sudo id'", 0},
+		{"widen_suffix", "if shell:", "if prog.endswith(\"sh\"):\n            shell = BASH_SPEC", "./x.sh", 2},
+		{"redirect_on_command", `if mode == "s" or idx == len(args):`,
+			`if mode == "s" or idx == len(args) or kind != STDIN_NONE:`, "bash -c 'make' 2>&1", 2},
+	})
+}
+
+// runEvasionMutants compares each altered rendering to the unmodified interceptor.
+func runEvasionMutants(t *testing.T, cases []evasionMutant) {
+	t.Helper()
 	python, fixed := emittedInterceptor(t)
-	for _, tc := range evasionSegmentMutants() {
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rendered := buildBlockEvasionPY()
 			mutant := strings.Replace(rendered, tc.before, tc.after, 1)
@@ -597,9 +632,16 @@ func TestEmittedEvasionGuardSegments(t *testing.T) {
 	path := filepath.Join("..", "..", filepath.FromSlash(evasionHookFile))
 	guard := mustRead(t, path)
 	guard = strings.ReplaceAll(guard, "\r\n", "\n")
+	conflict := `CONFLICT_SIDE_PATTERN = r"` + agenthook.ConflictSideSource + `"`
 	if os.Getenv(updateEmittedFixturesEnv) == "1" {
+		declaration := regexp.MustCompile(`(?m)^CONFLICT_SIDE_PATTERN = r".*"$`)
+		guard = declaration.ReplaceAllLiteralString(guard, conflict)
+		rules := agenthook.BuiltinRules()
+		privilege := rules[len(rules)-2].Source
+		last := regexp.MustCompile(`(?m)^    CONFLICT_SIDE_PATTERN,\n    r".*",$`)
+		guard = last.ReplaceAllLiteralString(guard, "    CONFLICT_SIDE_PATTERN,\n    r\""+privilege+"\",")
 		guard = strings.Replace(guard, "import shlex\n", "", 1)
-		marker := "# Every match of the privilege rule"
+		marker := "# Every match of these command rules"
 		guard = removeGuardSegments(t, guard, marker)
 		guard = strings.Replace(guard, marker, evasionCommandSegments+marker, 1)
 		if !strings.Contains(guard, "    raw_command = command_str\n") {
@@ -624,8 +666,8 @@ func TestEmittedEvasionGuardSegments(t *testing.T) {
 			mustWrite(t, filepath.Join(priorEvasionFixtures, "before-command-segments.block_evasion.py"), current)
 		}
 	}
-	if !strings.Contains(guard, evasionCommandSegments) ||
-		!strings.Contains(guard, "search_command(pattern, text, segments, READ_ONLY_EXEMPT_PATTERNS[0])") {
+	if !strings.Contains(guard, conflict) || !strings.Contains(guard, evasionCommandSegments) ||
+		!strings.Contains(guard, "pattern, text, segments, READ_ONLY_EXEMPT_PATTERNS[0], cwd=cwd") {
 		t.Fatal("engine guard segmentation differs; regenerate with PRAETOR_UPDATE_EMITTED_FIXTURES=1")
 	}
 }
@@ -685,9 +727,9 @@ func interceptorRules(t *testing.T, python, script string) [][2]string {
 	return loadInterceptorModule(t, python, script).Rules
 }
 
-// The emitted interceptor carries every declared prefilter from the Go policy
-// without changing any pattern or refusal in the previous unfiltered rendering.
-func TestInterceptorPrefiltersMatchTheGoPolicy(t *testing.T) {
+// Pin the current prefilters and compare the two historical renderings
+// immediately before and after the first privilege prefilter.
+func TestEmittedInterceptorPrefiltersMatchTheGoPolicy(t *testing.T) {
 	python, script := emittedInterceptor(t)
 	want := map[string][]string{}
 	for _, rule := range agenthook.BuiltinRules() {
@@ -696,9 +738,19 @@ func TestInterceptorPrefiltersMatchTheGoPolicy(t *testing.T) {
 		}
 	}
 	current := loadInterceptorModule(t, python, script)
-	previous := renderedModule(t, python, string(readFixtureDir(t, priorEvasionFixtures)["unfiltered-privilege.block_evasion.py"]))
-	if !reflect.DeepEqual(current.Rules, previous.Rules) {
+	fixtures := readFixtureDir(t, priorEvasionFixtures)
+	prefiltered := renderedModule(t, python, string(fixtures["privilege-prefilter.block_evasion.py"]))
+	unfiltered := renderedModule(t, python, string(fixtures["unfiltered-privilege.block_evasion.py"]))
+	if !reflect.DeepEqual(prefiltered.Rules, unfiltered.Rules) {
 		t.Fatal("prefilter changed the rule text or refusals")
+	}
+	// Both launcher patterns changed. Keep historical refusals and all other
+	// rules pinned, checking the two new sources against the Go policy.
+	rules := agenthook.BuiltinRules()
+	expected := slices.Insert(slices.Clone(unfiltered.Rules), 14, [2]string{agenthook.ConflictSideSource, unfiltered.Rules[14][1]})
+	expected[15][0] = rules[15].Source
+	if !reflect.DeepEqual(current.Rules, expected) {
+		t.Fatal("rendered command rules or refusals differ from the policy")
 	}
 	if !reflect.DeepEqual(current.Prefilters, want) || len(current.Prefilters) == 0 {
 		t.Errorf("prefilters %v, want %v", current.Prefilters, want)
@@ -1320,5 +1372,177 @@ func TestEmittedInterceptorSearchesLikeTheEngineGuard(t *testing.T) {
 	}
 	if !strings.Contains(rendered, "return search(pattern, text)") || strings.Contains(rendered, "        if re.search(pattern, text):\n") {
 		t.Fatal("the rendered interceptor does not judge its rules through search")
+	}
+}
+
+// TestEmittedInterceptorEnforcesConflictSideAndGeneratedExemption verifies the adopted
+// interceptor refuses whole-side conflict resolution unless every path is linguist-generated.
+func TestEmittedInterceptorEnforcesConflictSideAndGeneratedExemption(t *testing.T) {
+	python, script := emittedInterceptor(t)
+	repo := newTestRepo(t, "conflict-side")
+	mustWrite(t, filepath.Join(repo, ".gitattributes"), "*.pb.go linguist-generated\ngendir linguist-generated=true\n")
+	mustWrite(t, filepath.Join(repo, "gen.pb.go"), "// generated\n")
+	mustWrite(t, filepath.Join(repo, "README.md"), "# readme\n")
+	mustWrite(t, filepath.Join(repo, "gendir", "plain.c"), "int x;\n")
+	testsupport.RunFixtureGit(t, repo, []string{"add", "--", "gen.pb.go", "README.md", "gendir/plain.c"})
+	if err := os.RemoveAll(filepath.Join(repo, "gendir")); err != nil {
+		t.Fatal(err)
+	}
+	builtin, err := agenthook.NewPolicy(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRefusal := builtin.Command("git checkout --theirs README.md").Reason + "\n"
+	gitEnv := []string{"GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_CONFIG_NOSYSTEM=1"}
+	for _, tc := range []struct {
+		name, command string
+		wantAllow     bool
+	}{
+		{"checkout theirs plain", "git checkout --theirs README.md", false},
+		{"restore ours plain", "git restore --ours src/a.c", false},
+		{"checkout-index stage 3", "git checkout-index --stage=3 x", false},
+		{"merge strategy ours", "git merge -s ours main", false},
+		{"wrapped digit first", "timeout 5 env -iu X git checkout -3q f", false},
+		{"cherry-pick ours", "git cherry-pick --strategy=ours main", false},
+		{"chained pull bundle", "git checkout -3 gen.pb.go && git pull -fs ours", false},
+		{"chained rebase bundle", "git checkout -3 gen.pb.go && git rebase -msours main", false},
+		{"chained hidden flag", "git checkout -3 gen.pb.go && git rebase -kfs ours", false},
+		{"chained revert signoff", "git checkout -3 gen.pb.go && git revert -s --strategy=ours HEAD", false},
+		{"chained split prefix", "git checkout -3 gen.pb.go && nice env --sp 'git status'", false},
+		{"chained cherry-pick strategy", "git checkout -3 gen.pb.go && git cherry-pick --strategy ours HEAD", false},
+		{"chained split", "git checkout -3 gen.pb.go && nice env -Sgit checkout -3 f", false},
+		{"export override", "export GIT_DIR=.git; git checkout -3 gen.pb.go", false},
+		{"include override", "git -c include.path=other restore -3 gen.pb.go", false},
+		{"restore bundle generated", "git restore -3W gen.pb.go", true},
+		{"mixed generated and plain", "git checkout --theirs gen.pb.go README.md", false},
+		{"absent directory gendir", "git checkout --theirs -- gendir", false},
+		{"ansi nul strategy", `git merge -s $'ours\0ignored' main`, false},
+		{"env -S dollar exec", `CMD=git env -S '${CMD} checkout --ours README.md'`, false},
+		{"checkout theirs generated", "git checkout --theirs gen.pb.go", true},
+		{"merge -X theirs allowed", "git merge -X theirs main", true},
+	} {
+		raw, err := json.Marshal(map[string]any{"cwd": repo, "tool_input": map[string]string{"command": tc.command}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		code, stderr := runInterceptorOutput(t, python, script, raw, gitEnv)
+		wantCode, wantStderr := 2, wantRefusal
+		if tc.wantAllow {
+			wantCode, wantStderr = 0, ""
+		}
+		if code != wantCode || stderr != wantStderr {
+			t.Errorf("%s: code=%d stderr=%q, want code=%d stderr=%q", tc.name, code, stderr, wantCode, wantStderr)
+		}
+	}
+}
+
+// TestEmittedConflictPatternMissing removes the conflict rule before the interceptor binds its exemptions.
+func TestEmittedConflictPatternMissing(t *testing.T) {
+	python, script := emittedInterceptor(t)
+	rendered := buildBlockEvasionPY()
+	before, after, ok := strings.Cut(rendered, "\nRULES = [\n")
+	if !ok {
+		t.Fatal("missing RULES")
+	}
+	after = strings.Replace(after, "\n]\n", "\n]\nRULES[:] = [r for r in RULES if r[0] != CONFLICT_SIDE_PATTERN]\n", 1)
+	mustWrite(t, script, before+"\nRULES = [\n"+after)
+	code, stderr := runInterceptorOutput(t, python, script, nil, nil, "git status")
+	if code != 2 || !strings.Contains(stderr, "missing conflict-side rule") {
+		t.Fatalf("missing binding: exit %d, stderr %s", code, stderr)
+	}
+}
+
+// Exercise both matchers directly so a missing literal cannot mask backtracking.
+// Bound the child too, since an ambiguous launcher can stall inside re.search.
+func TestEmittedConflictPrivilegeLauncherBounds(t *testing.T) {
+	python, emitted := emittedInterceptor(t)
+	engine := filepath.Join("..", "..", filepath.FromSlash(evasionHookFile))
+	const program = `import re, runpy, sys, time
+guard = runpy.run_path(sys.argv[1])
+patterns = guard.get("BLOCKED_PATTERNS") or [row[0] for row in guard["RULES"]]
+conflict = guard["CONFLICT_SIDE_PATTERN"]
+for rule, pattern in (("conflict", conflict), ("privilege", patterns[patterns.index(conflict) + 1])):
+    matcher = re.compile(pattern)
+    for name, prefix in (
+        ("timeout", "timeout -s " * 30),
+        ("timeout prefix", "timeout --sig " * 30),
+        ("unset prefix", "env --un " * 30),
+        ("flock", "flock -w flock -w " * 12),
+        ("assignment", "X=/bin/env " * 30),
+        ("option", "env --arg=/bin/env " * 30),
+    ):
+        command = prefix + "git status"
+        start = time.perf_counter()
+        if matcher.search(command) or guard["search"](pattern, command):
+            raise AssertionError((rule, name, "unexpected refusal"))
+        elapsed = (time.perf_counter() - start) * 1000
+        print(rule, name, "%.3f ms" % elapsed, flush=True)
+        if elapsed >= 100:
+            raise AssertionError((rule, name, elapsed))
+if tuple(guard["RULE_PREFILTERS"].get(conflict, ())) != ("git",):
+    raise AssertionError("missing git prefilter")
+`
+	for name, script := range map[string]string{"engine": engine, "emitted": emitted} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			res, err := util.RunCommandBytes(ctx, "", python, 4096, "-B", "-c", program, script)
+			t.Logf("%s", res.Stdout)
+			if err != nil {
+				t.Fatalf("launcher bounds: %v: %s", err, res.Stderr)
+			}
+		})
+	}
+}
+
+// TestEmittedAndEngineGuardPrivilegeSearchPrefilterContract verifies search() keeps the literal prefilter contract while command evaluation uses the shell lexer.
+func TestEmittedAndEngineGuardPrivilegeSearchPrefilterContract(t *testing.T) {
+	python, emitted := emittedInterceptor(t)
+	engine := filepath.Join("..", "..", filepath.FromSlash(evasionHookFile))
+	// Plain attribute swaps, no unittest: the gate's minimal Python lacks unittest and shlex.
+	const program = `import runpy, sys
+
+guard = runpy.run_path(sys.argv[1])
+re_mod = guard["re"]
+orig_search = re_mod.search
+pattern = guard["PRIVILEGE_PATTERN"]
+
+def forbid_search(*_args):
+    raise AssertionError("regex ran")
+
+try:
+    re_mod.search = forbid_search
+    assert not guard["search"](pattern, "x" * guard["MAX_SCAN_CHARS"])
+    for name in ("sudo", "doas", "pkexec", "run0", "su"):
+        calls = []
+        re_mod.search = lambda p, t, c=calls: (c.append((p, t)) or True)
+        assert guard["search"](pattern, "echo " + name), name
+        assert calls == [(pattern, "echo " + name)], calls
+    calls = []
+    re_mod.search = lambda p, t, c=calls: (c.append((p, t)) or True)
+    assert guard["search"]("custom", "x")
+    assert calls == [("custom", "x")], calls
+
+    planted = runpy.run_path(sys.argv[1])
+    planted["RULE_PREFILTERS"].clear()
+    re_mod.search = forbid_search
+    caught = False
+    try:
+        planted["search"](planted["PRIVILEGE_PATTERN"], "x" * 64)
+    except AssertionError as err:
+        caught = str(err) == "regex ran"
+    assert caught, "planted cleared prefilter did not invoke regex"
+finally:
+    re_mod.search = orig_search
+`
+	for name, script := range map[string]string{"engine": engine, "emitted": emitted} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			res, err := util.RunCommandBytes(ctx, "", python, 4096, "-B", "-c", program, script)
+			if err != nil {
+				t.Fatalf("%s prefilter contract: %v: %s", name, err, res.Stderr)
+			}
+		})
 	}
 }

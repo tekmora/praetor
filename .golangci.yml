@@ -1653,17 +1653,7 @@ linters:
       - path: ^internal/agenthook/policy_test\.go$
         linters:
           - gocognit
-        text: func `TestBuiltinRules`
-      # baseline #1030
-      - path: ^internal/agenthook/policy_test\.go$
-        linters:
-          - gocognit
         text: func `TestRefusalWording`
-      # baseline #1030
-      - path: ^internal/agenthook/policy_test\.go$
-        linters:
-          - gocyclo
-        text: func `TestBuiltinRules`
       # baseline #1030
       - path: ^internal/agenthook/policy_test\.go$
         linters:
