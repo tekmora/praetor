@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -84,8 +85,8 @@ func TestRecordBaseline_Guards(t *testing.T) {
 		fp := commit + ":creds.py:generic-api-key:1"
 		seedAllowances(t, dir, fp)
 		opts := defaultOptions(dir)
-		opts.Run = stubReportRunner("[]", nil)
-		assertRecordRefused(t, secretscan.RecordOptions{Options: opts}, fp, "outside the scanned history", "--prune", "--reason")
+		opts.Run = blobRuleStub
+		assertRecordRefused(t, secretscan.RecordOptions{Options: opts}, fp, "still matches")
 	})
 }
 
@@ -119,7 +120,7 @@ func assertScanRefused(t *testing.T, opts secretscan.Options, want string) {
 	assertRecordRefused(t, secretscan.RecordOptions{Options: opts}, want)
 }
 
-// TestRecordBaseline_UnverifiableRemedy checks that fingerprints without commit IDs require explicit pruning.
+// TestRecordBaseline_UnverifiableRemedy checks that missing commit IDs require correction before retirement.
 func TestRecordBaseline_UnverifiableRemedy(t *testing.T) {
 	for _, fp := range []string{"", "opaque"} {
 		dir := secrets.BuildCleanRepo(t)
@@ -130,7 +131,7 @@ func TestRecordBaseline_UnverifiableRemedy(t *testing.T) {
 	}
 }
 
-// TestRecordBaseline_Prune checks that a reasoned prune removes only the selected unverifiable allowance.
+// TestRecordBaseline_Prune checks that a reasoned prune removes only the selected unreachable allowance.
 func TestRecordBaseline_Prune(t *testing.T) {
 	dir, commit := secrets.BuildForeignRemoteLeakRepo(t)
 	fp := commit + ":creds.py:generic-api-key:1"
@@ -144,24 +145,28 @@ func TestRecordBaseline_Prune(t *testing.T) {
 		opts.Prune = bad
 		assertRecordRefused(t, opts, "--prune", bad)
 	}
-	for i, key := range []string{fp, "opaque", "creds.py:3:HISS-12"} {
+	for _, key := range []string{fp, "opaque", "creds.py:3:HISS-12"} {
 		opts.Prune = key
-		result, err := secretscan.RecordBaseline(t.Context(), opts)
-		if err != nil {
-			t.Fatalf("prune %q: %v", key, err)
-		}
-		got, err := baseline.LoadBaseline(result.Path)
-		if err != nil || len(got.Infractions) != 3-i || got.Infractions[0].LineNumber != i+2 || got.Infractions[2-i].Fingerprint != reachable {
-			t.Fatalf("prune %q changed unrelated allowances: %+v %v", key, got, err)
-		}
+		assertRecordRefused(t, opts, "--prune", key)
+	}
+	secrets.DeleteRef(t, dir, "refs/remotes/upstream/leak")
+	opts.Prune = fp
+	result, err := secretscan.RecordBaseline(t.Context(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := baseline.LoadBaseline(result.Path)
+	if err != nil || len(got.Infractions) != 3 || got.Infractions[0].LineNumber != 2 || got.Infractions[2].Fingerprint != reachable {
+		t.Fatalf("unrelated allowances changed: %v", err)
 	}
 }
 
 // TestRecordBaseline_PruneRefusals rejects ambiguous keys, current findings and incomplete history.
 func TestRecordBaseline_PruneRefusals(t *testing.T) {
 	dir := secrets.BuildCleanRepo(t)
-	seedAllowances(t, dir, "same", "same", "live")
-	opts := secretscan.RecordOptions{Options: defaultOptions(dir), Prune: "same", Reason: "reviewed"}
+	same := strings.Repeat("a", 40) + ":creds.py:generic-api-key:1"
+	seedAllowances(t, dir, same, same, "live")
+	opts := secretscan.RecordOptions{Options: defaultOptions(dir), Prune: same, Reason: "reviewed"}
 	opts.Run = stubReportRunner(`[{"Fingerprint":"live","File":"creds.py","RuleID":"generic-api-key"}]`, nil)
 	assertRecordRefused(t, opts, "ambiguous")
 	opts.Prune = "live"
@@ -204,21 +209,30 @@ func TestRecordBaseline_CorruptBlob(t *testing.T) {
 	if err := os.WriteFile(path, []byte("corrupt"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	assertScanRefused(t, defaultOptions(dir), "git")
+	opts := defaultOptions(dir)
+	opts.Run = stubReportRunner("[]", nil)
+	assertScanRefused(t, opts, "git log failed")
 }
 
 // TestRecordBaseline_RevListLimit plants a reachable ID before overflow. A partial list proves nothing.
 func TestRecordBaseline_RevListLimit(t *testing.T) {
 	dir, stale := seedReachableStaleBaseline(t)
 	commit, _, _ := strings.Cut(stale, ":")
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
 	bin := t.TempDir()
 	testsupport.BuildExecutable(t, bin, "git", fmt.Sprintf(`package main
-import ("fmt"; "os"; "slices"; "strings")
+import ("fmt"; "os"; "os/exec"; "slices"; "strings")
 func main(){
-	if slices.Contains(os.Args,"--objects") {return}
+	if !slices.Contains(os.Args,"rev-list") || slices.Contains(os.Args,"--objects") {
+ c:=exec.Command(%q,os.Args[1:]...);c.Stdin=os.Stdin;c.Stdout=os.Stdout;c.Stderr=os.Stderr
+ if c.Run()!=nil{os.Exit(2)};return
+ }
 	fmt.Println(%q)
 	fmt.Print(strings.Repeat("x",%d))
-}`, commit, util.MaxCommandOutputBytes))
+}`, git, commit, util.MaxCommandOutputBytes))
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	opts := defaultOptions(dir)
 	opts.Run = stubReportRunner("[]", nil)

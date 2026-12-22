@@ -47,8 +47,12 @@ func run(args []string, out io.Writer) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), secretscan.ScanTimeout)
 	defer cancel()
-	_, err := secretscan.RecordBaseline(ctx, secretscan.RecordOptions{
-		Options: secretscan.Options{Dir: *dir, Run: util.RunCommand}, Reason: *reason, Prune: key,
+	scanner, err := secretscan.ResolveScanner(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = secretscan.RecordBaseline(ctx, secretscan.RecordOptions{
+		Options: secretscan.Options{Dir: *dir, Run: util.RunCommand, Scanner: []string{scanner}}, Reason: *reason, Prune: key,
 	})
 	if err != nil {
 		return err

@@ -7,13 +7,19 @@
 package rules
 
 import (
+	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-
+	"io"
+	"os"
 	"path"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -313,9 +319,196 @@ func matchFinding(rel, ruleID, fingerprint string, entries []Entry, today time.T
 	return excused
 }
 
-// ObjectWalkArgs checks connectivity without buffering a list of every tree and blob.
-func ObjectWalkArgs(logOpts string) []string {
-	return append([]string{"rev-list", "--objects", "--missing=error", "--quiet"}, strings.Fields(logOpts)...)
+// LogOpts selects local branches, tags, origin and the checked-out revision.
+// Only a verified unborn HEAD may be omitted. Git must produce plain, unfiltered patches.
+const LogOpts = "--full-history --branches --tags --remotes=origin -m --no-color --no-ext-diff --no-textconv --no-decorate --format=medium --date-order HEAD --"
+
+// Git runs a bounded plumbing command in a specified directory with literal standard input.
+type Git func(dir, input string, args ...string) (string, error)
+
+// HistoryScan runs the scanner with the supplied log options and child environment overrides.
+type HistoryScan func(logOpts string, env []string) ([]Finding, error)
+
+// ScannerEnvironment isolates Git from runtime configuration and repository overrides.
+// Keep only the program search path and platform runtime directories.
+func ScannerEnvironment(settings []string) []string {
+	env := slices.Clone(settings)
+	for _, key := range []string{"PATH", "SystemRoot", "TMP", "TEMP", "TMPDIR"} {
+		if value, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+value)
+		}
+	}
+	return env
+}
+
+// GitEnvironment fixes Git's configuration sources, diagnostics and object lookup.
+func GitEnvironment() []string {
+	return []string{"GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_CONFIG_NOSYSTEM=1", "GIT_ATTR_NOSYSTEM=1",
+		"GIT_NO_REPLACE_OBJECTS=1", "GIT_NO_LAZY_FETCH=1", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C"}
+}
+
+// VerifyHistory checks every ref, including refs outside the finding scope and detached HEAD.
+// Git's --all includes HEAD when it exists and accepts a repository with no commits.
+func VerifyHistory(dir string, git Git) error {
+	shallow, err := git(dir, "", "rev-parse", "--is-shallow-repository")
+	if err != nil {
+		return fmt.Errorf("git rev-parse --is-shallow-repository failed: %w", err)
+	}
+	if shallow != "false" {
+		return fmt.Errorf("incomplete history: shallow repository (git reported %q), fetch full history and retry", shallow)
+	}
+	if _, err := git(dir, "", "rev-list", "--objects", "--missing=error", "--quiet", "--all"); err != nil {
+		return fmt.Errorf("git rev-list object walk failed: fetch or repair missing history and retry: %w", err)
+	}
+	return nil
+}
+
+// historyOptions omits HEAD only when the symbolic target is demonstrably absent.
+func historyOptions(dir string, git Git) (string, error) {
+	if _, err := git(dir, "", "rev-parse", "--verify", "--quiet", "HEAD"); err == nil {
+		return LogOpts, nil
+	}
+	ref, err := git(dir, "", "symbolic-ref", "--quiet", "HEAD")
+	if err != nil {
+		return "", fmt.Errorf("cannot verify detached HEAD: %w", err)
+	}
+	_, err = git(dir, "", "show-ref", "--exists", ref)
+	if err == nil {
+		return "", fmt.Errorf("HEAD target %q exists but cannot be resolved", ref)
+	}
+	var status interface{ ExitCode() int }
+	if !errors.As(err, &status) || status.ExitCode() != 2 {
+		return "", fmt.Errorf("cannot verify unborn HEAD at %q: %w", ref, err)
+	}
+	return strings.Replace(LogOpts, " HEAD --", " --", 1), nil
+}
+
+// CanaryFile names the synthetic control path in both scan modes.
+const CanaryFile = "praetor-scan-canary.py"
+
+// CanaryLine generates an inert high-entropy assignment for the default generic-api-key rule.
+func CanaryLine() string {
+	hash := sha256.Sum256([]byte("praetor synthetic history scan control"))
+	return fmt.Sprintf("api_key = %q\n", base64.RawURLEncoding.EncodeToString(hash[:])[:40])
+}
+
+// plantCanary creates an independent root in a disposable object database of the same format.
+// Its tree contains no attributes. Its early timestamp puts the control behind ordinary history.
+func plantCanary(dir, tmp string, git Git) (string, error) {
+	format, err := git(dir, "", "rev-parse", "--show-object-format")
+	if err != nil {
+		return "", err
+	}
+	if _, err = git(tmp, "", "init", "--bare", "--quiet", "--template=", "--object-format="+format); err != nil {
+		return "", err
+	}
+	blob, err := git(tmp, CanaryLine(), "hash-object", "-w", "--stdin")
+	if err != nil {
+		return "", err
+	}
+	tree, err := git(tmp, "100644 blob "+blob+"\t"+CanaryFile+"\n", "mktree")
+	if err != nil {
+		return "", err
+	}
+	const identity = "Control <control@example.invalid> 1 +0000\n"
+	commit := "tree " + tree + "\nauthor " + identity + "committer " + identity + "\n" + filepath.Base(tmp) + "\n"
+	return git(tmp, commit, "hash-object", "-t", "commit", "-w", "--stdin")
+}
+
+// ScanHistory requires the synthetic finding and Git's own successful log exit in the same scan.
+func ScanHistory(dir string, git Git, scan HistoryScan) (findings []Finding, err error) {
+	if err := VerifyHistory(dir, git); err != nil {
+		return nil, err
+	}
+	opts, err := historyOptions(dir, git)
+	if err != nil {
+		return nil, err
+	}
+	tmp, err := os.MkdirTemp("", "praetor-history-*")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, os.RemoveAll(tmp)) }()
+	commit, err := plantCanary(dir, tmp, git)
+	if err != nil {
+		return nil, fmt.Errorf("plant history canary: %w", err)
+	}
+	trace := filepath.Join(tmp, "log-events")
+	env := append(GitEnvironment(), "GIT_ALTERNATE_OBJECT_DIRECTORIES="+strconv.Quote(filepath.Join(tmp, "objects")),
+		"GIT_ATTR_SOURCE="+commit, "GIT_TRACE2_EVENT="+trace)
+	findings, err = scan(strings.TrimSuffix(opts, " --")+" "+commit+" --", env)
+	if err != nil {
+		return nil, err
+	}
+	findings, err = WithoutCanary(findings, commit)
+	if err != nil {
+		return nil, err
+	}
+	if err = verifyLogExit(trace); err != nil {
+		return nil, err
+	}
+	return findings, nil
+}
+
+// WithoutCanary removes just the control finding, never an identically named file in another commit.
+func WithoutCanary(findings []Finding, commit string) ([]Finding, error) {
+	for i, f := range findings {
+		if f.Commit == commit && f.File == CanaryFile && f.RuleID == "generic-api-key" && f.StartLine == 1 {
+			return slices.Delete(findings, i, i+1), nil
+		}
+	}
+	return nil, errors.New("incomplete scan: synthetic generic-api-key canary not found; check scanner, rules and git log")
+}
+
+// logExit records Git's log session independently of other child commands.
+type logExit struct {
+	session  string
+	complete bool
+}
+
+// observe pairs Git Trace2 command and exit events by session ID.
+func (log *logExit) observe(line []byte) error {
+	var event struct {
+		Event, Name, SID string
+		Code             *int
+	}
+	if err := json.Unmarshal(line, &event); err != nil {
+		return fmt.Errorf("invalid git log trace: %w", err)
+	}
+	if event.Event == "cmd_name" && event.Name == "log" {
+		if log.session != "" || event.SID == "" {
+			return errors.New("ambiguous git log completion trace")
+		}
+		log.session = event.SID
+	}
+	if event.Event == "exit" && log.session != "" && event.SID == log.session {
+		log.complete = event.Code != nil && *event.Code == 0
+	}
+	return nil
+}
+
+// verifyLogExit requires positive completion even if Git emitted the canary before dying.
+func verifyLogExit(path string) (err error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("missing git log completion trace: %w", err)
+	}
+	defer func() { err = errors.Join(err, file.Close()) }()
+	input := &io.LimitedReader{R: file, N: 16 << 20}
+	lines := bufio.NewScanner(input)
+	var log logExit
+	for i := 0; i < 100000 && lines.Scan(); i++ {
+		if err := log.observe(lines.Bytes()); err != nil {
+			return err
+		}
+	}
+	if err := lines.Err(); err != nil {
+		return fmt.Errorf("read git log trace: %w", err)
+	}
+	if input.N == 0 || lines.Scan() || !log.complete {
+		return errors.New("incomplete git log: missing successful exit or oversized trace")
+	}
+	return nil
 }
 
 // ParseScanReport rejects incomplete scans even when gitleaks wrote partial findings.

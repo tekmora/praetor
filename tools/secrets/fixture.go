@@ -15,6 +15,7 @@ import (
 
 	"github.com/cordanaLLM/praetor/internal/testsupport"
 	"github.com/cordanaLLM/praetor/internal/util"
+	"github.com/cordanaLLM/praetor/tools/secrets/rules"
 )
 
 type recipeConfig struct {
@@ -274,3 +275,29 @@ func (e ScannerExit) ExitCode() int { return int(e) }
 
 // Error renders the process status for diagnostics.
 func (e ScannerExit) Error() string { return fmt.Sprintf("exit status %d", e) }
+
+// BuildHistoryScanner builds a scanner fixture which reads the real log before reporting the control.
+func BuildHistoryScanner(t testing.TB, dir, report string) string {
+	t.Helper()
+	return testsupport.BuildExecutable(t, dir, "gitleaks", fmt.Sprintf(`package main
+import ("os";"os/exec";"strings";"encoding/json";"bytes")
+func main(){
+ if os.Getenv("LC_ALL")!="C"{os.Exit(2)}
+ var rows []map[string]any
+ if json.Unmarshal([]byte(%q),&rows)!=nil{os.Exit(2)}
+ for i,arg:=range os.Args{
+  if flags,ok:=strings.CutPrefix(arg,"--log-opts=");ok{
+   words:=strings.Fields(flags)
+   data,err:=exec.Command("git",append([]string{"log","-p","-U0"},words...)...).Output()
+   if err!=nil||len(words)<2||!bytes.Contains(data,[]byte(%q)){os.Exit(2)}
+   rows=append(rows,map[string]any{"Commit":words[len(words)-2],"File":%q,"RuleID":"generic-api-key","StartLine":1})
+  }
+  if arg=="--report-path"&&i+1<len(os.Args){
+   data,err:=json.Marshal(rows)
+   if err!=nil||os.WriteFile(os.Args[i+1],data,0600)!=nil{os.Exit(2)}
+   return
+  }
+ }
+ os.Exit(2)
+}`, report, rules.CanaryLine(), rules.CanaryFile))
+}

@@ -21,6 +21,7 @@ import (
 	"github.com/cordanaLLM/praetor/internal/testsupport"
 	"github.com/cordanaLLM/praetor/internal/util"
 	"github.com/cordanaLLM/praetor/tools/secrets"
+	"github.com/cordanaLLM/praetor/tools/secrets/rules"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -59,7 +60,8 @@ func assertLogOptsMissesFinding(t *testing.T, dir, logOpts, label string) {
 		filtered := make([]string, 0, len(args))
 		for _, a := range args {
 			if strings.HasPrefix(a, "--log-opts=") {
-				filtered = append(filtered, "--log-opts="+logOpts)
+				words := strings.Fields(a)
+				filtered = append(filtered, "--log-opts="+logOpts+" "+words[len(words)-2]+" --")
 			} else {
 				filtered = append(filtered, a)
 			}
@@ -297,17 +299,65 @@ func TestSecretScan_RefScoping_3D(t *testing.T) {
 	})
 }
 
+// stubReportRunner exercises Git's real log and adds only a witnessed control to a fixture report.
 func stubReportRunner(reportJSON string, exitErr error) secretscan.Runner {
-	return func(_ context.Context, _, _ string, args ...string) (string, error) {
-		for i := 0; i < len(args); i++ {
-			if args[i] == "--report-path" && i+1 < len(args) {
-				if err := os.WriteFile(args[i+1], []byte(reportJSON), 0o600); err != nil {
-					return "", err
-				}
+	return func(ctx context.Context, dir, _ string, args ...string) (string, error) {
+		report := reportJSON
+		if strings.HasPrefix(report, "[") && strings.HasSuffix(report, "]") {
+			commit, err := stubControl(ctx, dir, args)
+			if err != nil {
+				return "", err
 			}
+			return writeStubReport(report, commit, args, exitErr)
 		}
-		return "", exitErr
+		return writeStubReport(report, "", args, exitErr)
 	}
+}
+
+// writeStubReport preserves malformed inputs for the report parser tests.
+func writeStubReport(report, commit string, args []string, exitErr error) (string, error) {
+	if strings.HasPrefix(report, "[") && strings.HasSuffix(report, "]") {
+		control := fmt.Sprintf(`{"File":%q,"RuleID":"generic-api-key","Commit":%q,"StartLine":1}`, rules.CanaryFile, commit)
+		if report == "[]" {
+			report = "[" + control + "]"
+		} else {
+			report = "[" + control + "," + report[1:]
+		}
+	}
+	for i, a := range args {
+		if a == "--report-path" && i+1 < len(args) {
+			if err := os.WriteFile(args[i+1], []byte(report), 0o600); err != nil {
+				return "", err
+			}
+			return "", exitErr
+		}
+	}
+	return "", fmt.Errorf("report argument missing")
+}
+
+// stubControl checks that the synthetic input actually reached this scanner.
+func stubControl(ctx context.Context, dir string, args []string) (string, error) {
+	for _, arg := range args {
+		if flags, ok := strings.CutPrefix(arg, "--log-opts="); ok {
+			words := strings.Fields(flags)
+			log, err := util.RunGit(ctx, dir, append([]string{"log", "-p", "-U0"}, words...)...)
+			if err != nil {
+				return "", fmt.Errorf("git log failed: %w", err)
+			}
+			if len(words) < 2 || !strings.Contains(log, strings.TrimSpace(rules.CanaryLine())) {
+				return "", fmt.Errorf("canary absent from git log")
+			}
+			return words[len(words)-2], nil
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(dir, rules.CanaryFile))
+	if err != nil {
+		return "", fmt.Errorf("missing file control: %w", err)
+	}
+	if string(data) != rules.CanaryLine() {
+		return "", fmt.Errorf("wrong file control")
+	}
+	return "", nil
 }
 
 func TestCheck_Baseline_3D(t *testing.T) {
@@ -398,7 +448,7 @@ func testBaselineStaleEntryPasses(t *testing.T) {
 
 // TestRecordBaseline_3D checks the reason requirement for increases, preservation of other rules and omission of secret text.
 func TestRecordBaseline_3D(t *testing.T) {
-	dir := t.TempDir()
+	dir := secrets.BuildCleanRepo(t)
 	initial := &baseline.Baseline{
 		Version: 1,
 		Infractions: []baseline.Infraction{
@@ -452,14 +502,14 @@ func TestRecordBaseline_StaleHISS12RemovedAndCurrentWritten(t *testing.T) {
 func seedReachableStaleBaseline(t *testing.T) (string, string) {
 	t.Helper()
 	dir := secrets.BuildCleanRepo(t)
-	stale := runGitInTest(t, dir, "rev-parse", "HEAD") + ":old_secret.py:generic-api-key:2"
+	stale := runGitInTest(t, dir, "rev-parse", "HEAD") + ":README.md:generic-api-key:2"
 	initial := &baseline.Baseline{
 		Version:          1,
 		Repository:       "acme/widgets",
 		TotalInfractions: 2,
 		Infractions: []baseline.Infraction{
 			{RuleID: "HISS-04", FilePath: "main.go", LineNumber: 10, Message: "complexity", Fingerprint: "main.go:HISS-04:fn:f#1"},
-			{RuleID: secretscan.BaselineRuleID, FilePath: "old_secret.py", LineNumber: 2, Message: "generic-api-key", Fingerprint: stale},
+			{RuleID: secretscan.BaselineRuleID, FilePath: "README.md", LineNumber: 2, Message: "generic-api-key", Fingerprint: stale},
 		},
 	}
 	baselinePath := filepath.Join(dir, secretscan.BaselineFile)
@@ -492,8 +542,13 @@ func testRecordBaselineFindingsWritesCurrentOnly(t *testing.T) {
 	dir, stale := seedReachableStaleBaseline(t)
 	currentFinding := `[{"RuleID":"generic-api-key","File":"creds.py","StartLine":4,"Commit":"aaaa","Fingerprint":"synth-fp-current"}]`
 	res, err := secretscan.RecordBaseline(t.Context(), secretscan.RecordOptions{
-		Options: secretscan.Options{Dir: dir, Run: stubReportRunner(currentFinding, secrets.ScannerExit(1))},
-		Reason:  "record current secret finding",
+		Options: secretscan.Options{Dir: dir, Run: func(ctx context.Context, dir, name string, args ...string) (string, error) {
+			if args[0] == "dir" {
+				return stubReportRunner("[]", nil)(ctx, dir, name, args...)
+			}
+			return stubReportRunner(currentFinding, secrets.ScannerExit(1))(ctx, dir, name, args...)
+		}},
+		Reason: "record current secret finding",
 	})
 	if err != nil {
 		t.Fatalf("RecordBaseline with current finding failed: %v", err)
@@ -642,7 +697,7 @@ func TestResolveScanner_MiseShim_Failures(t *testing.T) {
 
 func mkdirAll(t *testing.T, dir string) {
 	t.Helper()
-	if err := os.MkdirAll(dir, 0o750); err != nil {
+	if err := util.MkdirSecure(dir, util.SecureDirPerm); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -669,6 +724,7 @@ func verifyMiseShimFailure(t *testing.T, miseSource string, setup func(t *testin
 	}
 }
 
+// TestResolveScanner_PlantedMiseUntrustedProof verifies scanner resolution under an isolated home.
 func TestResolveScanner_PlantedMiseUntrustedProof(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink creation requires privileges on windows")
@@ -676,7 +732,7 @@ func TestResolveScanner_PlantedMiseUntrustedProof(t *testing.T) {
 	normalHome := t.TempDir()
 	isolatedHome := t.TempDir()
 	realDir := t.TempDir()
-	realGitleaks := testsupport.BuildFakeGitleaks(t, realDir)
+	realGitleaks := secrets.BuildHistoryScanner(t, realDir, "[]")
 	shimDir := t.TempDir()
 	miseBin := testsupport.BuildFakeMise(t, shimDir, normalHome, realGitleaks)
 	if err := os.Symlink(miseBin, filepath.Join(shimDir, "gitleaks")); err != nil {
@@ -729,8 +785,9 @@ func TestResolveScanner_PlantedMiseUntrustedProof(t *testing.T) {
 	}
 }
 
+// TestUnexcusedSecretInfractions compares unexcused findings with recorded debt.
 func TestUnexcusedSecretInfractions(t *testing.T) {
-	dir := t.TempDir()
+	dir := secrets.BuildCleanRepo(t)
 	writeManifest(t, dir, []config.Exception{
 		{
 			Rule:        config.ExceptionRuleSecrets,
@@ -746,7 +803,7 @@ func TestUnexcusedSecretInfractions(t *testing.T) {
 		{"RuleID":"generic-api-key","File":"blocking.py","StartLine":10,"Fingerprint":"fp-blocking"},
 		{"RuleID":"generic-api-key","File":"excused.py","StartLine":20,"Fingerprint":"fp-excused"}
 	]`
-	fakeGitleaks := testsupport.BuildFakeGitleaks(t, dir, reportJSON)
+	fakeGitleaks := secrets.BuildHistoryScanner(t, dir, reportJSON)
 	opts := secretscan.Options{
 		Dir:     dir,
 		Scanner: []string{fakeGitleaks},

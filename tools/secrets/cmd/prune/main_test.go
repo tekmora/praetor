@@ -15,7 +15,7 @@ import (
 
 	"github.com/cordanaLLM/praetor/internal/baseline"
 	"github.com/cordanaLLM/praetor/internal/secretscan"
-	"github.com/cordanaLLM/praetor/internal/testsupport"
+
 	"github.com/cordanaLLM/praetor/tools/secrets"
 )
 
@@ -23,28 +23,29 @@ import (
 func TestPruneAllowance(t *testing.T) {
 	t.Chdir(filepath.Join("..", ".."))
 	dir := secrets.BuildCleanRepo(t)
+	key := strings.Repeat("a", 40) + ":old.py:generic-api-key:1"
 	path := filepath.Join(dir, secretscan.BaselineFile)
 	kept := baseline.Infraction{RuleID: "HISS-04", FilePath: "main.go", Fingerprint: "kept"}
 	base := &baseline.Baseline{Version: 1, Infractions: []baseline.Infraction{
-		kept, {RuleID: secretscan.BaselineRuleID, FilePath: "old.py", Fingerprint: "reviewed"},
+		kept, {RuleID: secretscan.BaselineRuleID, FilePath: "old.py", Fingerprint: key},
 		{RuleID: secretscan.BaselineRuleID, FilePath: "other.py", Fingerprint: "other"},
 	}}
 	if err := baseline.SaveBaseline(path, base); err != nil {
 		t.Fatal(err)
 	}
 	checkInvalidPruneFlags(t, dir)
-	args := []string{"--path=" + dir, "--prune=reviewed", "--reason=squashed branch"}
+	args := []string{"--path=" + dir, "--prune=" + key, "--reason=squashed branch"}
 	t.Run("missing scanner", func(t *testing.T) {
 		t.Setenv("PATH", t.TempDir())
 		checkMissingScanner(t, path, args)
 	})
 
 	bin := t.TempDir()
-	testsupport.BuildFakeGitleaks(t, bin)
+	secrets.BuildHistoryScanner(t, bin, "[]")
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	var out bytes.Buffer
 	err := run(args, &out)
-	if err != nil || !strings.Contains(out.String(), "reviewed") || !strings.Contains(out.String(), "squashed branch") {
+	if err != nil || !strings.Contains(out.String(), key) || !strings.Contains(out.String(), "squashed branch") {
 		t.Fatalf("missing audit output: %v %q", err, out.String())
 	}
 	got, err := baseline.LoadBaseline(path)

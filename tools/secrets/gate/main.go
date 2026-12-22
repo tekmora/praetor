@@ -24,15 +24,8 @@ import (
 )
 
 const (
-	scanTimeout   = 12 * time.Minute // full history of every ref; see secretscan.ScanTimeout
-	defaultConfig = ".gitleaks.toml"
-	// logOpts reads full history and merge commits (#1237). Order
-	// engine-secretscan-foreign-remote-refs-20261025: read only the repository's
-	// own refs (branches, tags, origin) and HEAD, attached or detached.
-	// --ignore-missing skips an unborn HEAD and trailing -- disambiguates
-	// the revision from a worktree path named HEAD.
-	logOpts = "--full-history --ignore-missing --branches --tags --remotes=origin -m HEAD --"
-
+	scanTimeout    = 12 * time.Minute // full history of every ref; see secretscan.ScanTimeout
+	defaultConfig  = ".gitleaks.toml"
 	exitPass       = 0
 	exitIncomplete = 2
 	exitFinding    = 3
@@ -107,13 +100,31 @@ func loadEnvironmentExceptions(today time.Time) ([]Entry, error) {
 	return entries, nil
 }
 
-// executeGitleaks verifies the Git object walk before running Gitleaks and validating its report.
-func executeGitleaks(ctx context.Context, dir, cfg string) (findings []Finding, err error) {
-	walk := exec.CommandContext(ctx, "git", ObjectWalkArgs(logOpts)...)
-	walk.Dir = dir
-	if err := walk.Run(); err != nil {
-		return nil, fmt.Errorf("git rev-list object walk failed: fetch or repair missing history and retry: %w", err)
+// executeGitleaks uses the same object checks, control and completion proof as the engine.
+func executeGitleaks(ctx context.Context, dir, cfg string) ([]Finding, error) {
+	return ScanHistory(dir, gateGit(ctx), func(logOpts string, env []string) ([]Finding, error) {
+		return gateScan(ctx, dir, cfg, logOpts, env)
+	})
+}
+
+// gateGit retains the failing command's diagnostic without mixing it with object IDs.
+func gateGit(ctx context.Context) Git {
+	return func(dir, input string, args ...string) (string, error) {
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Dir = dir
+		cmd.Env = ScannerEnvironment(GitEnvironment())
+		cmd.Stdin = strings.NewReader(input)
+		out, err := cmd.Output()
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return "", fmt.Errorf("%w: %q", err, strings.TrimSpace(string(exit.Stderr)))
+		}
+		return strings.TrimSpace(string(out)), err
 	}
+}
+
+// gateScan runs the installed scanner and reads its private report.
+func gateScan(ctx context.Context, dir, cfg, logOpts string, env []string) (findings []Finding, err error) {
 	if _, err := exec.LookPath("gitleaks"); err != nil {
 		return nil, fmt.Errorf("gitleaks not found on PATH: %w", err)
 	}
@@ -128,11 +139,12 @@ func executeGitleaks(ctx context.Context, dir, cfg string) (findings []Finding, 
 	defer func() { err = errors.Join(err, os.Remove(reportPath)) }()
 
 	cmdArgs := []string{
-		"detect", "--no-banner", "--redact", "--config", cfg,
+		"git", "--no-banner", "--redact", "--config", cfg,
 		"--log-opts=" + logOpts, "--report-format", "json", "--report-path", reportPath,
 	}
 	cmd := exec.CommandContext(ctx, "gitleaks", cmdArgs...)
 	cmd.Dir = dir
+	cmd.Env = ScannerEnvironment(env)
 	out, runErr := cmd.CombinedOutput()
 
 	data, readErr := os.ReadFile(reportPath)

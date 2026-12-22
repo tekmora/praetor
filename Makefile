@@ -202,6 +202,7 @@ GO_SECURITY_TOOL := go tool -modfile=$(CURDIR)/tools/go/go.mod
 # the pinned gitleaks outside that bound: a new Go toolchain starts with a cold build cache,
 # and its download and compile pushed the #1905 scan past the deadline.
 secrets:
+	go test -count=1 -tags secretsgate ./tools/secrets/gate/
 	$(GO_SECURITY_TOOL) gitleaks version >/dev/null
 	go run ./cmd/standardsctl security secrets -- $(GO_SECURITY_TOOL) gitleaks
 
