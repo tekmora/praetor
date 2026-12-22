@@ -1215,6 +1215,7 @@ func TestLevel3DockerSetupAndCheckout(t *testing.T) {
 		"foreign checkout":   {checkout + "        with: {repository: other/project, path: src}\n", "actions/checkout"},
 		"custom path":        {checkout + "        with: {path: src}\n", "actions/checkout"},
 		"custom ref":         {checkout + "        with: {ref: other}\n", "actions/checkout"},
+		"branch as repo":     {checkout + "        with: {repository: '${{ github.head_ref }}'}\n", "actions/checkout"},
 		"same repo":          {checkout + "        with: {repository: '${{ github.repository }}'}\n", ""},
 		"alternate spelling": {checkout + "        with: {REPOSITORY: other/project}\n", "actions/checkout"},
 	} {
@@ -1457,10 +1458,48 @@ func TestEscapedBlankReaders(t *testing.T) {
 	}
 }
 
+// TestProducerStamps checks expansion in the original shell quoting context.
+func TestProducerStamps(t *testing.T) {
+	t.Run("ref expression", func(t *testing.T) {
+		script := `go build -ldflags "-X main.version=${{ github.ref_name }}" .`
+		checkProducer(t, buildScriptWorkflow(script), 2, "injection", `-ldflags "-X main.version=$GITHUB_REF_NAME"`)
+	})
+	for name, script := range map[string]string{
+		"ref":        `go build -ldflags "-X main.version=$GITHUB_REF_NAME" .`,
+		"braced ref": `go build -ldflags="-s -X=main.version=${GITHUB_REF_NAME}" .`,
+		"sha":        `go build -ldflags "-X main.rev=$GITHUB_SHA -w" .`,
+		"braced sha": `go build -ldflags="-X=main.rev=${GITHUB_SHA}" .`,
+	} {
+		t.Run(name, func(t *testing.T) { checkProducer(t, buildScriptWorkflow(script), 3) })
+	}
+	for name, script := range map[string]string{
+		"unquoted":          `go build -ldflags=-X=main.version=$GITHUB_REF_NAME .`,
+		"single quoted":     `go build -ldflags '-X main.rev=${GITHUB_SHA}' .`,
+		"outside quotes":    `go build -ldflags "-X main.version="$GITHUB_REF_NAME .`,
+		"default":           `go build -ldflags "-X main.version=${GITHUB_REF_NAME:-dev}" .`,
+		"substitution":      `go build -ldflags "-X main.version=${GITHUB_REF_NAME/v/}" .`,
+		"command":           `go build -ldflags "-X main.version=$(id)" .`,
+		"other variable":    `go build -ldflags "-X main.version=$GITHUB_REF" .`,
+		"other braced":      `go build -ldflags "-X main.version=${VERSION}" .`,
+		"prefix":            `go build -ldflags "-X main.version=v$GITHUB_REF_NAME" .`,
+		"suffix":            `go build -ldflags "-X main.version=${GITHUB_REF_NAME}.dev" .`,
+		"concatenated":      `go build -ldflags "-X main.version=$GITHUB_REF_NAME$GITHUB_SHA" .`,
+		"second variable":   `go build -ldflags "-X main.version=$GITHUB_REF_NAME -X main.rev=$GITHUB_SHA" .`,
+		"assignment":        `GOOS=$GITHUB_SHA go build .`,
+		"override":          `GITHUB_REF_NAME=dev go build -ldflags "-X main.version=$GITHUB_REF_NAME" .`,
+		"other flag":        `go build -o "$GITHUB_SHA" .`,
+		"sha outside stamp": `go build -o "${{ github.sha }}" .`,
+		"split expression":  "go build -ldflags \"-X main.rev=$\\\n{{ github.sha }}\" .",
+		"comment":           "# $GITHUB_REF_NAME\ngo build .",
+		"pull request":      `go build -ldflags "-X main.version=${{ github.event.pull_request.title }}" .`,
+	} {
+		t.Run(name, func(t *testing.T) { checkProducer(t, buildScriptWorkflow(script), 2, "build job") })
+	}
+}
+
 // TestProducerLayouts checks supported preparations and workflows outside the grammar.
 func TestProducerLayouts(t *testing.T) {
 	for name, script := range map[string]string{
-		"version":        `go build -ldflags "-X main.version=${{ github.ref_name }}" .`,
 		"revision":       `go build -ldflags="-s -w -X main.rev=${{ github.sha }}" .`,
 		"literal":        `go build -ldflags=-X=main.version=1.0.0 .`,
 		"modules":        "go mod download\ngo build .",

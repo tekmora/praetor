@@ -188,8 +188,9 @@ func inputMatches(form, value string) bool {
 }
 
 const (
-	stampPattern = `\$\{\{ github\.(sha|ref_name) \}\}`
-	linkerFlag   = `(-s|-w|-X([ \t]+|=)[a-zA-Z0-9_./-]+\.[a-zA-Z0-9_]+=([a-zA-Z0-9_./+-]+|` + stampPattern + `))`
+	stampPattern  = `\$\{\{ github\.sha \}\}`
+	stampVariable = `\$(GITHUB_(REF_NAME|SHA)|\{GITHUB_(REF_NAME|SHA)\})`
+	linkerFlag    = `(-s|-w|-X([ \t]+|=)[a-zA-Z0-9_./-]+\.[a-zA-Z0-9_]+=([a-zA-Z0-9_./+-]+|` + stampPattern + `|` + stampVariable + `))`
 )
 
 var (
@@ -199,7 +200,8 @@ var (
 )
 
 // rawBuildGap checks characters before shell field splitting can erase them.
-// Only the two stamp expressions survive to the linker argument grammar.
+// Actions substitutes expressions before Bash parses the script. Only the
+// hexadecimal commit SHA can safely enter the script this way.
 func rawBuildGap(script string) string {
 	if invalidRunControl.MatchString(script) || strings.Contains(script, "<<") {
 		return "build job contains a control character or here-document"
@@ -208,8 +210,14 @@ func rawBuildGap(script string) string {
 	if strings.Contains(joined, `\`) {
 		return "build job allows a backslash only for line continuation"
 	}
-	if strings.Contains(stampValue.ReplaceAllString(script, ""), "${{") {
-		return "build job contains an unsupported expression"
+	// Remove real SHA expressions before joining lines. A split opener only
+	// looks like an Actions expression after the shell reader joins it.
+	remaining := strings.ReplaceAll(stampValue.ReplaceAllString(script, ""), "\\\n", "")
+	if strings.Contains(remaining, "${{") {
+		return `build job risks script injection from an expression. For a ref name use -ldflags "-X main.version=$GITHUB_REF_NAME"`
+	}
+	if strings.Count(remaining, "$") > 1 {
+		return "build job permits only one shell variable per script"
 	}
 	if invalidComment.MatchString(joined) || continuedComment.MatchString(script) {
 		return "build job comments require a separate line without expressions or continuations"
@@ -218,12 +226,16 @@ func rawBuildGap(script string) string {
 }
 
 var (
-	invalidComment   = regexp.MustCompile(`(?m)^[ \t]*([^ \t\n][^\n]*#|#[^\n]*\$\{\{)`)
+	invalidComment   = regexp.MustCompile(`(?m)^[ \t]*([^ \t\n][^\n]*#|#[^\n]*\$)`)
 	continuedComment = regexp.MustCompile(`(?m)(^[ \t]*#[^\n]*\\$|\\\n[ \t]*#)`)
 )
 
-// linkerFlags accepts only stripping and literal or repository version stamps.
+// linkerFlags requires double quotes around the full list for shell expansion.
+// The anchored grammar then checks that the variable fills one entire -X value.
 func linkerFlags(value string) bool {
+	if !strings.HasPrefix(value, `"`) && strings.Contains(stampValue.ReplaceAllString(value, ""), "$") {
+		return false
+	}
 	if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0] {
 		value = value[1 : len(value)-1]
 	}

@@ -344,8 +344,8 @@ separately. For example, `make lint` satisfies the target syntax even if it buil
 - **Scripts.** Separate commands with newlines. A final list may use `&&` on one logical
   line. Only a backslash immediately followed by a newline joins lines. Put comments
   on separate lines. Omit carriage returns, here-documents, inline comments, shell
-  substitutions, pipes, `;`, `||` and background operators. Expressions are rejected even
-  in comments, with the sole script exception of the Go stamps below.
+  substitutions, pipes, `;`, `||` and background operators. Use dollar signs only
+  for the Go stamps below. Keep them out of comments.
 - **Arguments.** Use plain literal words. Only `GOOS`, `GOARCH` and `CGO_ENABLED` may
   precede a command as assignments. Separate value options with a space or `=`. Use
   relative package paths for Go, one checkout-relative directory for `mkdir -p`, and
@@ -353,9 +353,14 @@ separately. For example, `make lint` satisfies the target syntax even if it buil
   permits `VERSION=value`. Use a count for `-j` or `-count`. Keep `-C`, `-f` and `--file`
   inside the checkout.
 - **Go stamps.** Use only `-s`, `-w` and `-X package.name=value` or `-X=package.name=value`
-  in `-ldflags`. Quote the whole flag list when it contains spaces. The value can be
-  a literal, `${{ github.sha }}` or `${{ github.ref_name }}`. Prefer the SHA. Only
-  interpolate a ref name when you control its characters.
+  in `-ldflags`. Quote the whole flag list when it contains spaces. Level 3 accepts
+  literals and the 40 hexadecimal digits of `${{ github.sha }}`, the only allowed
+  Actions expression in a script. You can also use one shell variable per script
+  as the entire `-X` value inside a double-quoted flag list. Use `$GITHUB_REF_NAME`,
+  `${GITHUB_REF_NAME}`, `$GITHUB_SHA` or `${GITHUB_SHA}`.
+  Direct `${{ github.ref_name }}` interpolation stays at Level 2 because
+  [Actions substitutes the ref before Bash parses the script](https://docs.github.com/en/actions/concepts/security/script-injections),
+  so a tag can inject commands even inside quotes.
 
 ### Repair a producer that stays at Level 2
 
@@ -365,6 +370,7 @@ These examples assume the other isolation requirements are met and the tools are
 
 | Tool | Level 3 example | Level 2 example | Repair |
 | :--- | :--- | :--- | :--- |
+| Go version | `go build -ldflags "-X main.version=$GITHUB_REF_NAME" .` | `go build -ldflags "-X main.version=${{ github.ref_name }}" .` | Expand the runner variable inside double quotes. |
 | Go | `go build -ldflags "-s -w -X main.version=${{ github.sha }}" .` | `go build -ldflags=-extld=tool .` | Remove the external linker or use the generator. |
 | Make | `make -j 4 release` | `make -j4 release` | Separate the count from the flag. |
 | Cargo | `cargo test && cargo build --workspace` | `cargo build --config custom.toml` | Use the checked-in defaults. |
@@ -382,7 +388,7 @@ gh attestation verify dist/app.tar.gz --repo owner/project \
   --signer-workflow owner/project/.github/workflows/attest.yml
 ```
 
-See `TestProducerGuide`, `TestProducerLayouts`, `TestLevel3OrdinaryLayouts`, `TestLevel3ClosedCommands`, `TestLevel3Execution` and
+See `TestProducerGuide`, `TestProducerStamps`, `TestProducerLayouts`, `TestLevel3OrdinaryLayouts`, `TestLevel3ClosedCommands`, `TestLevel3Execution` and
 `TestLevel3PossibleUploaders` in `internal/forge/provenance_workflow_test.go`.
 
 The SLSA generator's `generator_generic_slsa3.yml` is credited Level 3 although the caller's job
