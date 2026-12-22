@@ -705,6 +705,7 @@ jobs:
             exit 1
           fi
           npm ci --no-audit --no-fund
+          node "$praetor/scripts/check_preset_selectors.mjs"
           verify() {
             node tools/figures/build.mjs site --config astro.config.mjs --docs src/content/docs --site dist --base "$2"
             node "$praetor/tools/figures/smoke.mjs" --site "$fixture/dist" --base "$2" --expect-svg
