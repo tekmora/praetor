@@ -186,29 +186,31 @@ in `internal/managedasset/manifest_render_test.go`).
 
 ### When the time limits affect your repository
 
-**The gate exits with status 2.** A comparison that took more than 25 minutes
-could finish under the old 55-minute gate in a 60-minute job. It now stops at
-25 minutes. Raising only the workflow timeout leaves the gate's own deadline
-unchanged. A module exception never excuses a missed deadline. See
+**The gate exits with status 2 if its 25-minute deadline expires.** The previous
+gate allowed 55 minutes in a 60-minute job. Raising the job timeout cannot
+extend the gate's deadline. A module exception never excuses a missed gate deadline. See
 `TestGate_BuildExceptionDeadline` in `tools/apicompat/gate/main_review_test.go`.
 Issue #2201 tracks a configurable gate budget.
 
-**The job succeeds but `praetorctl audit` warns.** Let `S` be the slowest job
-duration in minutes across the last three successful default-branch runs
-(or fewer if available). The `job-timeout` rule accepts timeouts from
+**A build can time out sooner.** The gate divides the remaining time among
+up to three `go list -export ./...` attempts. Even with all 25 minutes left,
+reserving 5 and 15 seconds for retries leaves about 8 minutes 13 seconds for
+the first attempt. The gate stops a longer build and retries it while time remains.
+
+**A `job-timeout` warning does not fail `praetorctl audit`.** Let `S` be the
+job's slowest duration in minutes across the last three successful default-branch
+workflow runs (or fewer if available). The rule accepts timeouts from
 `1.25 × S` through `max(30, 4 × S)` (`internal/forge/job_timeout_audit.go`).
-Above 7.5 minutes the upper bound rises. At 10 minutes, the 45-minute timeout
-exceeds the 40-minute ceiling. At 25 minutes, the 30-minute timeout falls
-below the 31.25-minute minimum.
+With system packages, the 45-minute timeout exceeds the upper bound whenever
+`S` is **below 11.25 minutes**. Without packages, the 30-minute timeout falls
+below the minimum when `S` exceeds 24 minutes. A successful push run can
+finish without comparing any modules if there is no base revision.
 
-To silence the warning, add a dated `job-timeout` exception in
-`.standards.yaml` for `.github/workflows/praetor-api.yml`. Editing
-`timeout-minutes` makes the workflow fail the audit check against the
-manifest's rendering.
-
-The budget reflects shorter runs on `main`. The 95th percentile in `20-watts`
-was 0.80 minutes over 20 runs. The engine's maximum was 0.72 minutes over
-40 runs (`git show -s 9ad1132bd`).
+To silence the warning, add a `job-timeout` exception for
+`.github/workflows/praetor-api.yml` to `exceptions` in `.standards.yaml`.
+Give a reason, category and expiry date. Renew the exception when it expires
+if the warning still applies. Editing `timeout-minutes` makes the workflow
+fail the audit check against the manifest's rendering.
 
 ### A module that cannot be built even so
 
@@ -294,7 +296,7 @@ binary you built.
    excuses it (`TestBuildModule_Positive_FirstDownloadFailsThenSucceeds`,
    `TestBuildModule_Positive_SkipsTestOnlyRequirements`,
    `TestBuildModule_Negative_EveryDownloadFails`,
-   `TestBuildModule_Boundary_RetryLoopBoundedByJobAndContextDeadline`,
+   `TestRetryModuleGo_Boundary_RetryLoopBoundedByJobAndContextDeadline`,
    `TestGate_Negative_ExceptionForModulePlusDownloadFailureStillFailsGate` in
    `tools/apicompat/gate/download_retry_test.go`). It then runs `go list -export ./...` at `HEAD`, so a
    module whose packages do not build fails instead of reading as empty (unless a live
@@ -409,9 +411,9 @@ PRAETOR_UPDATE_SHIPPED_TEXTS=1 go test ./internal/managedasset -run 'TestShipped
 
 Both Go files are formatted with gofumpt and pass `go vet` without a tag for the placeholder and
 with `-tags apicompatgate` for the gate, because audit locks them byte for byte and an adopter
-cannot reformat them. `TestManagedAssetsAreLintClean` in
-`internal/managedasset/lint_clean_test.go` holds every managed asset of every family to that kind
-of default (see [Locked assets and linters](figures.md#locked-assets-and-linters)).
+cannot reformat them. `scripts/test_emitted_hook_lint.py` checks the managed Go files
+with gofmt, gofumpt and untagged `go vet` (see
+[Locked assets and linters](figures.md#locked-assets-and-linters)).
 
 Praetor lints, vets and scans the gate with its build tag (`make lint`, `make sec`,
 `.golangci.yml` `run.build-tags`) and tests it by building the embedded bytes

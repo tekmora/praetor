@@ -91,9 +91,13 @@ func TestRenderWorkflow_Positive_ExceptionsReachTheGateEnvironment(t *testing.T)
 		{Path: "go.mod", Reason: "second", Expires: "2026-11-01"},
 	}
 	rendered := mustRender(t, Settings{Exceptions: entries})
+	if plain, ok := StripSettings(rendered); !ok || plain != Workflow {
+		t.Error("exceptions alone did not strip to the shipped workflow")
+	}
 	var workflow struct {
 		Jobs map[string]struct {
-			Steps []struct {
+			TimeoutMinutes int `yaml:"timeout-minutes"`
+			Steps          []struct {
 				Env map[string]string `yaml:"env"`
 			} `yaml:"steps"`
 		} `yaml:"jobs"`
@@ -101,7 +105,11 @@ func TestRenderWorkflow_Positive_ExceptionsReachTheGateEnvironment(t *testing.T)
 	if err := util.DecodeYAMLDocument([]byte(rendered), &workflow, util.YAMLDocumentOptions{}); err != nil {
 		t.Fatalf("the rendered workflow is no YAML of the expected shape: %v", err)
 	}
-	steps := workflow.Jobs["api-compatibility"].Steps
+	job := workflow.Jobs["api-compatibility"]
+	if job.TimeoutMinutes != 30 {
+		t.Errorf("job timeout with exceptions alone = %d, want 30", job.TimeoutMinutes)
+	}
+	steps := job.Steps
 	raw, ok := steps[len(steps)-1].Env[ExceptionsEnv]
 	if !ok {
 		t.Fatalf("the gate step carries no %s: %v", ExceptionsEnv, steps[len(steps)-1].Env)
@@ -167,8 +175,23 @@ func TestStripSettings_PreviousInstallBudget(t *testing.T) {
 	step := installStep([]string{"libudev-dev"})
 	previous := strings.Replace(plain, compareStepMarker, step+compareStepMarker, 1)
 	if got, ok := StripSettings(previous); !ok || got != plain {
-		t.Fatal("previous package workflow did not strip to its shipped text")
+		t.Error("previous package workflow did not strip to its shipped text")
 	}
+	t.Run("draft-skip", func(t *testing.T) {
+		data, err := os.ReadFile("testdata/prior/praetor-api.before-timeout-draft-skip.yml")
+		if err != nil {
+			t.Fatal(err)
+		}
+		skipStep := strings.Replace(step, ghworkflow.HostedGateStepIf, "", 1)
+		skip := strings.Replace(string(data), compareStepMarker, skipStep+compareStepMarker, 1)
+		restored, ok := ghworkflow.UnrenderDraftSkip(skip)
+		if !ok || restored != previous {
+			t.Fatal("draft-skip copy did not restore the previous package workflow")
+		}
+		if got, ok := StripSettings(restored); !ok || got != plain {
+			t.Fatal("previous draft-skip package workflow did not strip to its shipped text")
+		}
+	})
 }
 
 // Positive: StripSettings is RenderWorkflow's inverse for Praetor's own output, packages and
