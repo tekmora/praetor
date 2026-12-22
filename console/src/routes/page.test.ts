@@ -50,3 +50,14 @@ test('the page shows no sign-in note when all files load', async () => {
 	await findByText(/^Generated /);
 	expect(queryByRole('alert', { name: 'Sign-in required' })).toBeNull();
 });
+
+test('a 401 from /api/v1/questions surfaces the single sign-in note even when static files load', async () => {
+	const base = stubFetch({ cards: {}, graph: {}, status: {} });
+	vi.stubGlobal('fetch', (async (input: RequestInfo | URL, init?: RequestInit) => {
+		if (String(input) === '/api/v1/questions') return new Response('', { status: 401 });
+		return base(input, init);
+	}) as typeof fetch);
+	const { getByRole, getAllByRole } = render(Page);
+	await waitFor(() => expect(getByRole('alert', { name: 'Sign-in required' })).toBeTruthy());
+	expect(getAllByRole('link', { name: 'sign in again' })).toHaveLength(1);
+});

@@ -19,11 +19,11 @@ export type Reply = {
 	hang?: boolean;
 };
 
-function replyResponse(name: DataFile, reply: Reply): Response {
+function replyResponse(name: DataFile | undefined, reply: Reply): Response {
 	if (reply.type === 'opaqueredirect') {
 		return Object.defineProperty(Response.error(), 'type', { value: reply.type });
 	}
-	const text = reply.raw ?? JSON.stringify(reply.body ?? fixture(name));
+	const text = reply.raw ?? JSON.stringify(reply.body ?? (name ? fixture(name) : undefined));
 	return new Response(text, { status: reply.status ?? 200, headers: reply.headers });
 }
 
@@ -33,10 +33,11 @@ export function stubFetch(
 ): typeof fetch {
 	const calls: Record<string, number> = {};
 	return (async (input: RequestInfo | URL, init?: RequestInit) => {
-		const name = /(cards|graph|status)\.json/.exec(String(input))?.[1] as DataFile;
-		calls[name] = (calls[name] ?? 0) + 1;
-		const entry = replies[name];
-		const reply = typeof entry === 'function' ? entry(calls[name]) : (entry ?? { status: 404 });
+		const name = /(cards|graph|status)\.json/.exec(String(input))?.[1] as DataFile | undefined;
+		const key = name ?? String(input);
+		calls[key] = (calls[key] ?? 0) + 1;
+		const entry = name ? replies[name] : undefined;
+		const reply = typeof entry === 'function' ? entry(calls[key]) : (entry ?? { status: 404 });
 		if (reply.error) throw reply.error;
 		if (reply.hang) {
 			return new Promise((_, reject) =>

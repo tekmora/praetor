@@ -53,7 +53,7 @@
 						id: 'act:refresh',
 						title: 'Refresh data now',
 						group: 'Actions',
-						run: () => void data.refresh()
+						run: () => void app.refresh()
 					},
 					{
 						id: 'act:theme',
@@ -76,8 +76,10 @@
 					: 'Reconnecting'
 	);
 	const newest = $derived(
-		Math.max(0, ...[data.cards, data.graph, data.status].map((s) => s.lastGoodAt ?? 0)) ||
-			undefined
+		Math.max(
+			0,
+			...[data.cards, data.graph, data.status, app.questions].map((s) => s.lastGoodAt ?? 0)
+		) || undefined
 	);
 
 	function setMode(next: ThemeMode): void {
@@ -143,9 +145,15 @@
 		<h1>Praetor console</h1>
 		<p class="live" role="status">
 			<span class={`dot ${app.live?.state ?? 'idle'}`} aria-hidden="true"></span>
-			{liveText}{#if newest}<span class="when"> · updated {formatUtc(newest)}</span>{/if}
+			{liveText}{#if newest}<span class="when"> · checked {formatUtc(newest)}</span>{/if}
 		</p>
 		<div class="tools">
+			<button
+				type="button"
+				class="palette-btn"
+				disabled={data.status.loading || app.questions.loading}
+				onclick={() => void app.refresh()}>Refresh</button
+			>
 			<button
 				type="button"
 				class="palette-btn"
@@ -167,7 +175,7 @@
 			oninput={(e) => view.setFilter('q', e.currentTarget.value)}
 		/>
 	</div>
-	{#if data.signinRequired}
+	{#if app.signinRequired}
 		<p class="signin" role="alert" aria-label="Sign-in required">
 			Signed out: <a href={location.href.split('#')[0]} data-sveltekit-reload>sign in again</a
 			>
@@ -190,7 +198,7 @@
 		{#if view.tab === 'now'}
 			<NowTab slot={data.cards} {view} />
 		{:else if view.tab === 'decisions'}
-			<DecisionsTab slot={data.status} {view} />
+			<DecisionsTab slot={data.status} questions={app.questions} {view} />
 		{:else if view.tab === 'fleet'}
 			<FleetTab slot={data.status} {view} />
 		{:else if view.tab === 'graph'}

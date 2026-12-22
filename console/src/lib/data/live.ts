@@ -37,9 +37,28 @@ export function intervalFromSeconds(raw: string | undefined): number {
 function startTimer(opts: LiveOptions): () => void {
 	const setI = opts.setIntervalImpl ?? setInterval;
 	const clearI = opts.clearIntervalImpl ?? clearInterval;
-	const handle = setI(() => opts.refresh(DATA_FILES), opts.intervalMs);
+	let handle: ReturnType<typeof setInterval> | undefined;
+	const pause = () => {
+		if (handle !== undefined) clearI(handle);
+		handle = undefined;
+	};
+	const schedule = () => {
+		handle = setI(() => opts.refresh(DATA_FILES), opts.intervalMs);
+	};
+	const onVisibility = () => {
+		if (document.hidden) pause();
+		else if (handle === undefined) {
+			schedule();
+			opts.refresh(DATA_FILES);
+		}
+	};
+	if (!document.hidden) schedule();
+	document.addEventListener('visibilitychange', onVisibility);
 	opts.onState?.('timer', 'polling');
-	return () => clearI(handle);
+	return () => {
+		document.removeEventListener('visibilitychange', onVisibility);
+		pause();
+	};
 }
 
 function startEvents(opts: LiveOptions, url: string): () => void {

@@ -1,9 +1,12 @@
 // Wiring for the page: data, view state, live updates, theme and scroll keeping.
 import { tick } from 'svelte';
+import { QuestionsStore } from './data/questions.svelte.ts';
+import type { Question, QuestionsClientOptions } from './data/questions.ts';
 import {
 	filterCards,
 	filterDecisions,
 	filterFrontier,
+	filterQuestions,
 	filterQuickWins,
 	filterSessions
 } from './data/select.ts';
@@ -12,7 +15,7 @@ import { intervalFromSeconds, startLive, type LiveMode, type LiveState } from '.
 import { browserStorage, type SafeStorage } from './view/storage.ts';
 import { ViewState, type Filters, type Tab } from './view/state.svelte.ts';
 
-export interface AppOptions {
+export interface AppOptions extends QuestionsClientOptions {
 	storage?: SafeStorage;
 	writeUrl?: (query: string) => void;
 	eventsUrl?: string;
@@ -28,18 +31,26 @@ function graphCount(data: ConsoleData, f: Filters): number {
 	return wins.length + items.length;
 }
 
-function searchCounts(data: ConsoleData, f: Filters): Partial<Record<Tab, number>> {
+function searchCounts(
+	data: ConsoleData,
+	questions: readonly Question[],
+	f: Filters
+): Partial<Record<Tab, number>> {
 	const status = data.status.data;
+	const visibleQuestions = filterQuestions(questions, f.q);
 	return {
 		now: filterCards(data.cards.data?.cards ?? [], { ...f, cardState: '', cardWhere: '' }).length,
-		decisions: filterDecisions(status?.decisions ?? [], f.q).length,
+		decisions:
+			filterDecisions(status?.decisions ?? [], f.q, visibleQuestions).length +
+			visibleQuestions.length,
 		fleet: filterSessions(status?.sessions ?? [], f.q).length,
 		graph: graphCount(data, f)
 	};
 }
 
 export class ConsoleApp {
-	readonly data = new ConsoleData();
+	readonly data: ConsoleData;
+	readonly questions: QuestionsStore;
 	readonly view: ViewState;
 	readonly storage: SafeStorage;
 	live = $state<{ mode: LiveMode; state: LiveState } | undefined>(undefined);
@@ -48,26 +59,51 @@ export class ConsoleApp {
 
 	constructor(options: AppOptions = {}) {
 		this.#options = options;
+		this.data = new ConsoleData({ fetchImpl: options.fetchImpl, timeoutMs: options.timeoutMs });
+		this.questions = new QuestionsStore({
+			fetchImpl: options.fetchImpl,
+			timeoutMs: options.timeoutMs,
+			isOnline: options.isOnline
+		});
 		this.storage = options.storage ?? browserStorage();
 		this.view = new ViewState({ storage: this.storage, writeUrl: options.writeUrl });
+	}
+
+	get signinRequired(): boolean {
+		return this.data.signinRequired || this.questions.signinRequired;
 	}
 
 	/** Counts per tab of what the search box matches; empty while there is no query. */
 	get counts(): Partial<Record<Tab, number>> {
 		const f = this.view.filters;
-		return f.q.trim() ? searchCounts(this.data, f) : {};
+		return f.q.trim() ? searchCounts(this.data, this.questions.items, f) : {};
+	}
+
+	async refresh(): Promise<void> {
+		await Promise.all([this.data.refresh(), this.questions.refresh()]);
 	}
 
 	start(params: URLSearchParams): () => void {
 		this.view.restore(params);
 		const first = this.data.refresh();
 		void first.then(() => this.restoreScroll());
-		return startLive({
-			refresh: (names) => void this.data.refresh(names),
+		void this.questions.refresh();
+		const stopLive = startLive({
+			refresh: (names) => {
+				void this.data.refresh(names);
+				if (names.includes('status') && !this.questions.absent) {
+					void this.questions.refresh();
+				}
+			},
 			eventsUrl: this.#options.eventsUrl,
 			intervalMs: intervalFromSeconds(this.#options.refreshSeconds),
 			onState: (mode, state) => (this.live = { mode, state })
 		});
+		return () => {
+			clearTimeout(this.#scrollTimer);
+			stopLive();
+			this.questions.abort();
+		};
 	}
 
 	async selectTab(tab: Tab): Promise<void> {

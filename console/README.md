@@ -5,6 +5,8 @@
 
 The static console for Praetor (Latin for a magistrate, pronounced “PREE-tor”) reads `cards.json`, `graph.json` and `status.json` beside `index.html`. Development, tests and screenshots use only the synthetic files in `fixtures/`. Production deployment supplies its own three files; the build contains no fleet data.
 
+When an authenticated backend serves same-origin `GET /api/v1/questions`, the Decisions tab also renders interactive operator questions and posts explicit replies to `POST /api/v1/questions/{id}/answer` (`{ revision, choiceId }`). On a static deployment where `/api/v1/questions` returns `404`, existing `status.json` decisions remain usable without an error alert. Private question payloads and answers stay in memory only and are never written to public JSON fixtures, static files, `localStorage`, URL queries, Service Workers or console logs.
+
 Use Node.js 24 or newer and pnpm 10.28.0. From `console/`:
 
 ```bash
