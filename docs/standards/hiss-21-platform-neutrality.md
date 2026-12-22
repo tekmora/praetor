@@ -80,7 +80,7 @@ by `go -C tools/schemacheck test -timeout 30m ./...`. Its network checks skip wi
 
 ### Review hold before heavy work
 
-A dedicated `review-gate` job runs the review-hold polling barrier once for the entire workflow. On `pull_request` and `pull_request_review` (submitted, dismissed) events, it polls unresolved threads and pending bot reviews every 30 seconds for up to 10 minutes, continuing as soon as both counts are zero. If review remains open at the deadline, the job fails with annotation title **`Gate held: review open`**, writes the unresolved-thread count and pending bot check names to its summary. The step escapes the title and message without quoted patterns, because macOS runners use `/bin/bash` 3.2, which keeps quotes inside `${var//pattern/replacement}`; a static test refuses quoted forms. The step declares an explicit `timeout-minutes: 15` (`ghworkflow.ReviewHoldStepTimeoutMinutes`). The wall-clock polling deadline permits at most 20 retries after the initial snapshot. Each recount retains the 20-page bound across 3 API collections (at most 60 requests); the final recount may finish after the polling deadline. A 4-second per-request sizing budget allows 240 seconds for that recount, plus 60 seconds for parsing and cleanup: 600 + 240 + 60 = 900 seconds. This budget is not a client-side HTTP timeout; the runner step timeout also bounds stalled API calls.
+A dedicated `review-gate` job runs the review-hold polling barrier once for the entire workflow. On non-draft `pull_request` runs, it polls unresolved threads and pending bot reviews every 30 seconds for up to 10 minutes, continuing as soon as both counts are zero. If review remains open at the deadline, the job fails with annotation title **`Gate held: review open`**, writes the unresolved-thread count and pending bot check names to its summary. The step escapes the title and message without quoted patterns, because macOS runners use `/bin/bash` 3.2, which keeps quotes inside `${var//pattern/replacement}`; a static test refuses quoted forms. The step declares an explicit `timeout-minutes: 15` (`ghworkflow.ReviewHoldStepTimeoutMinutes`). The wall-clock polling deadline permits at most 20 retries after the initial snapshot. Each recount retains the 20-page bound across 3 API collections (at most 60 requests); the final recount may finish after the polling deadline. A 4-second per-request sizing budget allows 240 seconds for that recount, plus 60 seconds for parsing and cleanup: 600 + 240 + 60 = 900 seconds. This budget is not a client-side HTTP timeout; the runner step timeout also bounds stalled API calls.
 
 Matrix legs (harness for Linux/macOS, windows-shard for Windows) depend on `review-gate` through `needs: [review-gate]`. Each carries a step-level gate check: a `review-check` step that always runs on non-draft PRs (`ReviewCheckCondition`), reads `needs.review-gate.result` from an environment variable, exits 0 on success and exits 1 with an annotation on failure. Every heavy step then requires `steps.review-check.outcome == 'success'` (`ReviewHoldGateCheck`, fail closed): a skipped, errored or failed review-check blocks all heavy steps. The `!cancelled()` job-level condition keeps the matrix leg running so it emits the held annotation rather than silently skipping. The `windows` aggregate depends only on `windows-shard` (transitive hold, no direct `review-gate` dependency). Push, merge-group and manual runs retain their existing behavior.
 
@@ -93,30 +93,41 @@ fail closed with the cause named. Collections accept at most 20 pages of 100 ent
 REST page holds because exhaustion has not been proved. A bot with no published check or status
 cannot be detected by this counter.
 
-`.github/workflows/review-hold-release.yml` serializes release attempts. It runs on submitted or
-dismissed reviews, created/edited/deleted review comments, completed check runs (`check_run: types: [completed]`),
-commit statuses (`status`), manual dispatch and every 15 minutes (`schedule`). A bot finishing emits a
-check run or commit status rather than a review event, so `check_run` and `status` triggers release answered
-review holds as soon as external bots complete without waiting for the next schedule tick. These triggers,
-like schedule and workflow dispatch, run only from the workflow file on the default branch; a pull request
-that adds or changes the release workflow is released by hand (`gh run rerun --failed`) until it lands.
-The job condition restricts runs on `check_run` and `status` events to review bots declared in
-`ReviewHoldBots`, ignoring unrelated checks and pending statuses. For each open PR within the same page
-bound, it inspects the newest `portability.yml` PR run on that head and its current attempt's failed-job
-annotations. It reruns a completed failed run only when the hold title is present and the shared counter
-now returns zero for both counts. It rechecks the run attempt and PR head immediately before rerunning;
-unrelated failures are left alone. Rerunning the workflow also reruns its other jobs. Each pull request's
-release scan now runs isolated: a read failure fails only that pull request (no rerun for it), prints
-`Review hold release read failed` naming it, the scan continues for the others, and the job exits 1 at the end.
+`.github/workflows/review-hold-release.yml` serializes writes in the canonical repository.
+Submitted or dismissed reviews and created, edited or deleted review comments inspect only
+the PR in the event payload. [GitHub loads the workflow from the event ref](https://docs.github.com/en/actions/concepts/workflows-and-actions/workflows),
+which for a [review](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_review)
+is the PR merge branch. Only the release job requests Actions write access. It accepts a
+schedule or a [workflow ref](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#github-context)
+for this file on the default branch. If the workflow ref is absent it checks the full event
+ref against the default branch. Fork reviews and reviews without a trusted ref run a separate
+read-only inspection and defer writes. Both jobs use the same inline steps, with read access
+to pull requests, checks and statuses. Neither checks out PR code.
 
-The release script is rendered inline by `RenderReviewHoldReleaseWorkflow`; it never checks out
-PR code. Its token has Actions write and pull-request, Checks and commit-status read
-permissions. Fork runs with an empty `pull_requests` array match the PR by both head repository
-full name and head SHA; runs with PR associations retain the PR-number match. Review-event tokens
-on forks may lack write permission; the scheduled workflow on the default branch provides the
-retry path after this workflow lands there. The pilot covers this platform workflow; adoption rollout can reuse `RenderReviewHoldStep`, `RenderReviewCheckStep` and the same counter.
-The platform workflow shares its inline script through a YAML anchor to stay within the metadata
-reader size bound. Committed copies are checked against their renderers by `TestReviewHoldRendering`, and
+The 15-minute schedule lists open PRs by descending creation time. Completed check runs
+and non-pending statuses matching `ReviewHoldBots`, plus manual dispatches, can release
+answered holds across the same list. Each collection is bounded at 20 pages of 100 items.
+A full final page fails closed, so a complete scan covers at most 1,999 PRs within the
+15-minute job timeout. It can release one held run per PR, but makes at most one cancelled
+restart request in total. Only schedules and writable single-PR reviews can recover cancellations.
+
+For each PR the scan selects the newest `portability.yml` pull request run on the head.
+It matches the PR number or, for an empty association list, the head repository and SHA.
+A failure needs the hold title on a failed job of this attempt. A cancelled first attempt
+can qualify before any job starts, including after a manual cancellation. Later cancellations
+need manual recovery. Both paths require zero unresolved threads and pending bot reviews,
+a completed unchanged attempt and the same open, non-draft head. For a cancellation,
+[mergeable](https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request) must be true.
+A conflict or a pending computation defers recovery. Busy and successful runs stay untouched.
+
+At 29 days from `created_at`, the summary says `needs new head` and the scan skips the run.
+This leaves a day of margin under the [30-day rerun limit](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs).
+The forge's age refusal produces a notice. Other refusals and read errors fail the scan
+after it visits the remaining PRs. `TestReviewReleaseWriteExpression` exercises the job guards
+and `TestReviewReleaseMixedScan` checks the separate bounds on holds and cancellations.
+
+The pilot covers this platform workflow. Adoption rollout can reuse `RenderReviewHoldStep`, `RenderReviewCheckStep` and the same counter.
+Committed copies are checked against their renderers by `TestReviewHoldRendering`, and
 `TestReviewHoldCounter` / `TestReviewHoldRelease` execute the actual Bash and jq against API
 fixtures without accessing the forge.
 
@@ -673,8 +684,11 @@ of #1492 cancelled a re-run in its last step. The workflow now uses the hosted g
 the same pull request, and a push, scheduled or dispatched run is grouped by its run id and runs
 to its end, so every main commit gets a verdict. `ci.yml`, `codeql.yml`, `console.yml` and
 `security.yml` follow the same rule. The group reads the pull request number from
-`github.event.pull_request.number`, which review payloads carry too. Of these workflows, only
-`portability.yml` declares a `pull_request_review` trigger: a review submitted or dismissed
-starts a portability run in that pull request's group and replaces the older run, where the
-earlier `github.event.number` key gave each review run a group of its own (52 queued runs on
-2026-11-15).
+`github.event.pull_request.number`, which review payloads carry too. Only
+`review-hold-release.yml` listens for submitted and dismissed reviews. It can retry a held
+`pull_request` run without starting a competing matrix. A thread opened after a green run
+still blocks merge under `required_review_thread_resolution` in `.github/rulesets/main.json`.
+Pending bot work alone does not reset a green gate. Recheck the head's bot checks, statuses
+and reviews before landing.
+See [required checks per event](../guides/workflow-triggers.md#required-checks-per-event)
+for recovery after a cancellation.

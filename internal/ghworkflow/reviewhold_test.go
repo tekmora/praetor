@@ -161,16 +161,16 @@ func TestReviewHoldReleaseBusyScheduled(t *testing.T) {
 			busy := strings.Replace(string(completed), `"status":"completed","conclusion":"failure"`, `"status":"`+status+`","conclusion":null`, 1)
 			writeReviewFixture(t, dir, "runs.json", busy)
 			assertReviewReleasePass(t, dir, "check_run", "")
-			want := append([][]string{reviewRESTCall("pulls?state=open&sort=created&direction=asc", 1)}, reviewReleaseCalls("1", 0)...)
+			want := append([][]string{reviewRESTCall("pulls?state=open&sort=created&direction=desc", 1)}, reviewReleaseCalls("1", 0)...)
 			assertReviewCalls(t, dir, want)
 			writeReviewFixture(t, dir, "runs.json", string(completed))
 			assertReviewReleasePass(t, dir, "schedule", "42\n")
-			want = append(want, reviewRESTCall("pulls?state=open&sort=created&direction=asc", 1))
+			want = append(want, reviewRESTCall("pulls?state=open&sort=created&direction=desc", 1))
 			want = append(want, reviewReleaseCalls("1", 5)...)
 			assertReviewCalls(t, dir, want)
 			writeReviewFixture(t, dir, "runs.json", busy)
 			assertReviewReleasePass(t, dir, "schedule", "42\n")
-			want = append(want, reviewRESTCall("pulls?state=open&sort=created&direction=asc", 1))
+			want = append(want, reviewRESTCall("pulls?state=open&sort=created&direction=desc", 1))
 			want = append(want, reviewReleaseCalls("1", 0)...)
 			assertReviewCalls(t, dir, want)
 		})
@@ -283,6 +283,11 @@ const reviewFixtureStub = `#!/usr/bin/env bash
 set -euo pipefail
 MSYS2_ARG_CONV_EXCL='*' jq --binary -cn --args '$ARGS.positional' -- "$@" >> "$FIXTURE_DIR/calls"
 if [[ "$1 $2" == 'run rerun' ]]; then
+  if [[ -f "$FIXTURE_DIR/refusal" ]]; then cat "$FIXTURE_DIR/refusal" >&2; exit 1; fi
+  if [[ -f "$FIXTURE_DIR/read-only" ]]; then
+    echo 'HTTP 403: Resource not accessible by integration' >&2
+    exit 1
+  fi
   printf '%s\n' "$3" >> "$FIXTURE_DIR/reruns"
   exit 0
 fi
@@ -301,11 +306,15 @@ case "$endpoint" in
     else cat "$FIXTURE_DIR/checks.json"; fi ;;
   */statuses) cat "$FIXTURE_DIR/statuses.json" ;;
   */pulls\?*) cat "$FIXTURE_DIR/prs.json" ;;
-  */portability.yml/runs\?*) cat "$FIXTURE_DIR/runs.json" ;;
+  */portability.yml/runs\?*)
+    if [[ -f "$FIXTURE_DIR/runs-$PR_NUMBER.json" ]]; then cat "$FIXTURE_DIR/runs-$PR_NUMBER.json"
+    else cat "$FIXTURE_DIR/runs.json"; fi ;;
   */attempts/*/jobs) cat "$FIXTURE_DIR/jobs.json" ;;
   */annotations) cat "$FIXTURE_DIR/annotations.json" ;;
-  */actions/runs/42) cat "$FIXTURE_DIR/current-run.json" ;;
-  */pulls/[12]) cat "$FIXTURE_DIR/current-pr.json" ;;
+  */actions/runs/[0-9]*) cat "$FIXTURE_DIR/current-run.json" ;;
+  */pulls/[0-9]*)
+    if [[ -f "$FIXTURE_DIR/current-pr-$PR_NUMBER.json" ]]; then cat "$FIXTURE_DIR/current-pr-$PR_NUMBER.json"
+    else cat "$FIXTURE_DIR/current-pr.json"; fi ;;
   *) echo "unexpected stub call: $*" >&2; exit 2 ;;
 esac
 `
@@ -322,11 +331,12 @@ func reviewFixtures(t *testing.T) string {
 		"checks.json":      `{"check_runs":[{"name":"CodeRabbit","status":"completed","app":{"slug":"coderabbitai"}}]}`,
 		"statuses.json":    `[]`,
 		"prs.json":         `[{"number":1,"head":{"sha":"head","repo":{"full_name":"fixture/fork"}}}]`,
-		"runs.json":        `{"workflow_runs":[{"id":42,"run_number":8,"run_attempt":1,"head_sha":"head","event":"pull_request","status":"completed","conclusion":"failure","pull_requests":[{"number":1}]}]}`,
+		"runs.json":        `{"workflow_runs":[{"id":42,"created_at":"` + reviewCreatedAt(time.Hour) + `","run_number":8,"run_attempt":1,"head_sha":"head","event":"pull_request","status":"completed","conclusion":"failure","pull_requests":[{"number":1}]}]}`,
 		"jobs.json":        `{"jobs":[{"conclusion":"failure","check_run_url":"https://api.github.com/repos/fixture/repo/check-runs/7"}]}`,
 		"annotations.json": `[{"title":"Gate held: review open","annotation_level":"failure"}]`,
 		"current-run.json": `{"status":"completed","run_attempt":1}`,
-		"current-pr.json":  `{"state":"open","head":{"sha":"head"}}`,
+		"current-pr.json":  `{"state":"open","draft":false,"mergeable":true,"head":{"sha":"head"}}`,
+		"event.json":       `{"pull_request":{"number":1,"head":{"sha":"head","repo":{"full_name":"fixture/fork"}}}}`,
 	}
 	writeReviewStub(t, dir)
 	for name, data := range files {
@@ -456,7 +466,7 @@ func runReviewScript(t *testing.T, dir, script string) (string, error) {
 	writeReviewFixture(t, dir, "review-script.sh", "export PATH=\"$PWD:$PATH\"\n"+script)
 	environment := append(os.Environ(),
 		"FIXTURE_DIR=.", "GITHUB_REPOSITORY=fixture/repo", "PR_NUMBER=1", "HEAD_SHA=head",
-		"RUNNER_TEMP=.", "GITHUB_STEP_SUMMARY=summary", "GITHUB_OUTPUT=outputs")
+		"GITHUB_EVENT_PATH=event.json", "GITHUB_EVENT_NAME=schedule", "RUNNER_TEMP=.", "GITHUB_STEP_SUMMARY=summary", "GITHUB_OUTPUT=outputs")
 	ctx, err = util.WithCommandEnvironment(ctx, environment)
 	if err != nil {
 		t.Fatal(err)
@@ -535,13 +545,14 @@ func TestReviewHoldRelease(t *testing.T) {
 		{"fork sha differs", "runs.json", reviewForkRun("fixture/fork", "other-head"), false, 0},
 		{"fork repository missing", "runs.json", reviewForkRun("", "head"), false, 0},
 		{"fork association differs", "runs.json", strings.Replace(reviewForkRun("fixture/fork", "head"), `"pull_requests":[]`, `"pull_requests":[{"number":2}]`, 1), false, 0},
-		{"newest run queued", "runs.json", `{"workflow_runs":[{"id":42,"run_number":8,"run_attempt":1,"head_sha":"head","event":"pull_request","status":"completed","conclusion":"failure","pull_requests":[{"number":1}]},{"id":43,"run_number":9,"head_sha":"head","event":"pull_request","status":"queued","pull_requests":[{"number":1}]}]}`, false, 0},
+		{"newest run queued", "runs.json", `{"workflow_runs":[{"id":42,"created_at":"` + reviewCreatedAt(time.Hour) + `","run_number":8,"run_attempt":1,"head_sha":"head","event":"pull_request","status":"completed","conclusion":"failure","pull_requests":[{"number":1}]},{"id":43,"run_number":9,"head_sha":"head","event":"pull_request","status":"queued","pull_requests":[{"number":1}]}]}`, false, 0},
 		{"still open", "threads.json", `{"data":{"repository":{"pullRequest":{"headRefOid":"head","reviewThreads":{"nodes":[{"isResolved":false}],"pageInfo":{"hasNextPage":false}}}}}}`, false, 2},
 		{"still pending bot", "checks.json", `{"check_runs":[{"name":"CodeRabbit","status":"queued"}]}`, false, 2},
 		{"unrelated failure", "annotations.json", `[{"title":"test failed","annotation_level":"failure"}]`, false, 1},
 		{"rerun already started", "current-run.json", `{"status":"queued","run_attempt":2}`, false, 3},
 		{"latest attempt changed", "current-run.json", `{"status":"completed","run_attempt":2}`, false, 3},
-		{"head moved", "current-pr.json", `{"state":"open","head":{"sha":"new-head"}}`, false, 4},
+		{"head moved", "current-pr.json", `{"state":"open","draft":false,"mergeable":true,"head":{"sha":"new-head"}}`, false, 4},
+		{"now draft", "current-pr.json", `{"state":"open","draft":true,"head":{"sha":"head"}}`, false, 4},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -550,7 +561,7 @@ func TestReviewHoldRelease(t *testing.T) {
 				writeReviewFixture(t, dir, tc.file, tc.data)
 			}
 			out, err := runReviewScript(t, dir, reviewHoldReleaseScript)
-			want := append([][]string{reviewRESTCall("pulls?state=open&sort=created&direction=asc", 1)}, reviewReleaseCalls("1", tc.phase)...)
+			want := append([][]string{reviewRESTCall("pulls?state=open&sort=created&direction=desc", 1)}, reviewReleaseCalls("1", tc.phase)...)
 			assertReviewCalls(t, dir, want)
 			if err != nil {
 				t.Fatalf("out=%s err=%v", out, err)
@@ -566,9 +577,87 @@ func TestReviewHoldRelease(t *testing.T) {
 	}
 }
 
+// TestReviewReleaseReadOnlyFork defers the event run and keeps unexpected write denials fatal.
+func TestReviewReleaseReadOnlyFork(t *testing.T) {
+	for _, event := range []string{"pull_request_review", "pull_request_review_comment", "schedule"} {
+		t.Run(event, func(t *testing.T) {
+			dir := reviewFixtures(t)
+			writeReviewFixture(t, dir, "read-only", "")
+			fork := event != "schedule"
+			prefix := "GITHUB_EVENT_NAME=" + event + "\nREAD_ONLY=" + strconv.FormatBool(fork) + "\n"
+			out, err := runReviewScript(t, dir, prefix+reviewHoldReleaseScript)
+			if !fork {
+				if err == nil || !strings.Contains(out, "HTTP 403") {
+					t.Fatalf("unexpected write denial must fail: %s %v", out, err)
+				}
+				return
+			}
+			if err != nil || !strings.Contains(out, "::notice::") || !strings.Contains(out, "run 42") ||
+				!strings.Contains(out, "schedule") || !strings.Contains(out, "15 minutes") {
+				t.Fatalf("missing fork deferral: %s %v", out, err)
+			}
+			assertReviewCalls(t, dir, reviewReleaseCalls("1", 1))
+		})
+	}
+}
+
+// TestReviewReleaseForkRouting pins the event predicate, writable scan and isolated queue.
+func TestReviewReleaseForkRouting(t *testing.T) {
+	rendered := RenderReviewHoldReleaseWorkflow()
+	for _, want := range []string{
+		"READ_ONLY: 'true'",
+		"group: review-hold-inspect-${{ github.event.pull_request.number }}",
+		"group: review-hold-release\n",
+		"schedule:\n    - cron: '*/15 * * * *'",
+		"permissions:\n      actions: write",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("missing release routing %q", want)
+		}
+	}
+}
+
+// TestReviewReleaseCancelledPR recovers a cancelled run even before any job could annotate it.
+func TestReviewReleaseCancelledPR(t *testing.T) {
+	for _, tc := range []struct{ name, file, data, want string }{
+		{"clear", "", "", "42\n"},
+		{"pending", "checks.json", `{"check_runs":[{"name":"CodeRabbit","status":"queued"}]}`, ""},
+		{"superseded attempt", "current-run.json", `{"status":"completed","run_attempt":2}`, ""},
+		{"head moved", "current-pr.json", `{"state":"open","draft":false,"mergeable":true,"head":{"sha":"other"}}`, ""},
+		{"draft", "current-pr.json", `{"state":"open","draft":true,"mergeable":true,"head":{"sha":"head"}}`, ""},
+		{"closed", "current-pr.json", `{"state":"closed","draft":false,"mergeable":true,"head":{"sha":"head"}}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := reviewFixtures(t)
+			runs, err := readReviewFixture(t, dir, "runs.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeReviewFixture(t, dir, "runs.json", strings.Replace(string(runs), "failure", "cancelled", 1))
+			writeReviewFixture(t, dir, "jobs.json", `{"jobs":[]}`)
+			if tc.file != "" {
+				writeReviewFixture(t, dir, tc.file, tc.data)
+			}
+			assertReviewReleasePass(t, dir, "schedule", tc.want)
+		})
+	}
+}
+
+// TestReviewReleaseCancelledRetry stops repeated cancellations from scheduling the matrix forever.
+func TestReviewReleaseCancelledRetry(t *testing.T) {
+	dir := reviewFixtures(t)
+	writeReviewFixture(t, dir, "runs.json", `{"workflow_runs":[{"id":42,"created_at":"`+reviewCreatedAt(time.Hour)+`","run_number":8,"run_attempt":2,"head_sha":"head","event":"pull_request","status":"completed","conclusion":"cancelled","pull_requests":[{"number":1}]}]}`)
+	writeReviewFixture(t, dir, "current-run.json", `{"status":"completed","run_attempt":2}`)
+	assertReviewReleasePass(t, dir, "schedule", "")
+	summary, err := readReviewFixture(t, dir, "summary")
+	if err != nil || !strings.Contains(string(summary), "run 42 attempt 2") || !strings.Contains(string(summary), "manual rerun") {
+		t.Fatalf("missing manual recovery instructions: %q, %v", summary, err)
+	}
+}
+
 // reviewForkRun builds a failed fork run without a pull-request association.
 func reviewForkRun(repository, sha string) string {
-	return `{"workflow_runs":[{"id":42,"run_number":8,"run_attempt":1,"head_sha":"` + sha +
+	return `{"workflow_runs":[{"id":42,"created_at":"` + reviewCreatedAt(time.Hour) + `","run_number":8,"run_attempt":1,"head_sha":"` + sha +
 		`","head_repository":{"full_name":"` + repository +
 		`"},"event":"pull_request","status":"completed","conclusion":"failure","pull_requests":[]}]}`
 }
@@ -620,7 +709,7 @@ func TestReviewHoldReleaseLargePayload(t *testing.T) {
 		writeReviewFixture(t, dir, name, strings.Replace(string(data), "{", "{"+padding, 1))
 	}
 	out, err := runReviewScript(t, dir, reviewHoldReleaseScript)
-	want := [][]string{reviewRESTCall("pulls?state=open&sort=created&direction=asc", 1)}
+	want := [][]string{reviewRESTCall("pulls?state=open&sort=created&direction=desc", 1)}
 	want = append(want, reviewReleaseCalls("1", 1)...)
 	want = append(want, reviewCountCalls("1", 1, 2, true)...)
 	want = append(want, reviewReleaseCalls("1", 5)[6:]...)
@@ -682,14 +771,19 @@ func assertReleaseWorkflowRendered(t *testing.T) {
 // updateReviewHoldPortability regenerates only the rendered barrier step when explicitly requested.
 func updateReviewHoldPortability(t *testing.T, data []byte) []byte {
 	t.Helper()
-	if os.Getenv(updateReviewHoldWorkflowEnv) != "1" {
-		return data
-	}
 	pattern := regexp.MustCompile(`(?m)^      - name: Stop while review is open\n(?:        .*\n)*`)
 	if matches := pattern.FindAll(data, -1); len(matches) != 1 {
 		t.Fatalf("rendered barrier steps=%d; want 1 (review-gate only)", len(matches))
 	}
-	updated := pattern.ReplaceAllString(string(data), RenderReviewHoldStep(false))
+	// Preserve GraphQL and shell variables literally. Exercise the update on
+	// every read so a broken replacement cannot silently corrupt the next write.
+	updated := pattern.ReplaceAllLiteralString(string(data), RenderReviewHoldStep(false))
+	if os.Getenv(updateReviewHoldWorkflowEnv) != "1" {
+		if updated != string(data) {
+			t.Fatal("regenerating the review barrier would change portability.yml")
+		}
+		return data
+	}
 	if err := os.WriteFile("../../.github/workflows/portability.yml", []byte(updated), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -766,7 +860,7 @@ func TestReviewHoldReleaseReadFailure(t *testing.T) {
 	dir := reviewFixtures(t)
 	writeReviewFixture(t, dir, "read-error", "")
 	out, err := runReviewScript(t, dir, reviewHoldReleaseScript)
-	want := append([][]string{reviewRESTCall("pulls?state=open&sort=created&direction=asc", 1)}, reviewReleaseCalls("1", 1)...)
+	want := append([][]string{reviewRESTCall("pulls?state=open&sort=created&direction=desc", 1)}, reviewReleaseCalls("1", 1)...)
 	want = append(want, reviewCountCalls("1", 1, 0, false)...)
 	assertReviewCalls(t, dir, want)
 	if err == nil || !strings.Contains(out, "thread read failed") {
@@ -813,10 +907,10 @@ func TestReviewHoldReleaseIsolatesPRReadFailure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := reviewFixtures(t)
 			writeReviewFixture(t, dir, "prs.json", `[{"number":1,"head":{"sha":"head"}},{"number":2,"head":{"sha":"head"}}]`)
-			writeReviewFixture(t, dir, "runs.json", `{"workflow_runs":[{"id":42,"run_number":8,"run_attempt":1,"head_sha":"head","event":"pull_request","status":"completed","conclusion":"failure","pull_requests":[{"number":1},{"number":2}]}]}`)
+			writeReviewFixture(t, dir, "runs.json", `{"workflow_runs":[{"id":42,"created_at":"`+reviewCreatedAt(time.Hour)+`","run_number":8,"run_attempt":1,"head_sha":"head","event":"pull_request","status":"completed","conclusion":"failure","pull_requests":[{"number":1},{"number":2}]}]}`)
 			writeReviewFixture(t, dir, "fail-endpoint-1", tc.endpoint)
 			out, err := runReviewScript(t, dir, reviewHoldReleaseScript)
-			want := append([][]string{reviewRESTCall("pulls?state=open&sort=created&direction=asc", 1)}, reviewReleaseCalls("1", 5)[:tc.calls]...)
+			want := append([][]string{reviewRESTCall("pulls?state=open&sort=created&direction=desc", 1)}, reviewReleaseCalls("1", 5)[:tc.calls]...)
 			want = append(want, reviewReleaseCalls("2", 5)...)
 			assertReviewCalls(t, dir, want)
 			if err == nil || !strings.Contains(out, "::error title=Review hold release read failed::pull request 1:") || !strings.Contains(out, tc.cause) {
@@ -986,7 +1080,7 @@ func TestReviewHoldReleaseJobConditionBoundary(t *testing.T) {
 		t.Fatalf("parse rendered release workflow: %v", err)
 	}
 	condition := spec.Jobs["release"].If
-	conjuncts := reviewReleaseConditionConjuncts(t, condition)
+	conjuncts := reviewReleaseConditionConjuncts(t, strings.TrimSuffix(condition, " && "+releaseWritable))
 	canonicalConjunct := conjuncts[0]
 	if canonicalConjunct != "github.repository == (vars.PRAETOR_CANONICAL_REPOSITORY || 'tekmora/praetor')" {
 		t.Errorf("unexpected canonical conjunct: %s", canonicalConjunct)
@@ -1072,19 +1166,57 @@ func assertReviewReleaseStatusBoundary(t *testing.T, statusConjunct string) {
 	}
 }
 
-// TestReviewHoldConditionIncludesPullRequestReview proves the review hold
-// barrier fires on pull_request_review events (submitted, dismissed) so a
-// resolved thread or dismissed review triggers a fresh evaluation.
-func TestReviewHoldConditionIncludesPullRequestReview(t *testing.T) {
-	if !strings.Contains(ReviewHoldCondition, "pull_request_review") {
-		t.Fatal("ReviewHoldCondition must include pull_request_review")
+// TestReviewHoldEventOwnership keeps review events on the release path alone.
+func TestReviewHoldEventOwnership(t *testing.T) {
+	matrix := loadPortabilityWorkflow(t)
+	if util.YAMLMappingValue(&matrix.On, "pull_request") == nil {
+		t.Fatal("platform checks require a pull_request trigger")
 	}
-	if !strings.Contains(ReviewHoldClear, "pull_request_review") {
-		t.Fatal("ReviewHoldClear must exclude pull_request_review from the pass-through")
+	if ReviewHoldCondition != "github.event_name == 'pull_request' && "+HostedGateNotDraft ||
+		ReviewHoldClear != "(github.event_name != 'pull_request' || steps.review-hold.outputs.clear == 'true')" {
+		t.Fatal("only non-draft pull_request runs must wait for explicit clearance")
 	}
-	if !strings.Contains(HostedGateLegReady, "pull_request_review") {
-		t.Fatal("HostedGateLegReady inherits ReviewHoldClear; pull_request_review missing")
+	release, err := Parse([]byte(RenderReviewHoldReleaseWorkflow()))
+	if err != nil {
+		t.Fatal(err)
 	}
+	for event, types := range map[string][]string{
+		"pull_request_review":         {"submitted", "dismissed"},
+		"pull_request_review_comment": {"created", "edited", "deleted"},
+	} {
+		if util.YAMLMappingValue(&matrix.On, event) != nil {
+			t.Errorf("%s starts a duplicate platform run", event)
+		}
+		if !slices.Equal(sequenceValues(onlyKey(util.YAMLMappingValue(&release.On, event), "types")), types) {
+			t.Errorf("release must handle %s activities %v", event, types)
+		}
+	}
+}
+
+// TestReviewReleaseOriginalEvent keeps a newer review run from displacing the held PR run.
+func TestReviewReleaseOriginalEvent(t *testing.T) {
+	dir := reviewFixtures(t)
+	runs, err := readReviewFixture(t, dir, "runs.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const review = `{"id":43,"run_number":9,"head_sha":"head","event":"pull_request_review","status":"completed","conclusion":"success","pull_requests":[{"number":1}]},`
+	writeReviewFixture(t, dir, "runs.json", strings.Replace(string(runs), "[", "["+review, 1))
+	assertReviewReleasePass(t, dir, "pull_request_review", "42\n")
+}
+
+// TestReviewReleaseAfterGreen leaves a successful matrix alone even on a new review or bot check.
+func TestReviewReleaseAfterGreen(t *testing.T) {
+	dir := reviewFixtures(t)
+	runs, err := readReviewFixture(t, dir, "runs.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeReviewFixture(t, dir, "threads.json", `{"data":{"repository":{"pullRequest":{"headRefOid":"head","reviewThreads":{"nodes":[{"isResolved":false}],"pageInfo":{"hasNextPage":false}}}}}}`)
+	writeReviewFixture(t, dir, "checks.json", `{"check_runs":[{"name":"CodeRabbit","status":"in_progress"}]}`)
+	writeReviewFixture(t, dir, "runs.json", strings.ReplaceAll(string(runs), `"conclusion":"failure"`, `"conclusion":"success"`))
+	assertReviewReleasePass(t, dir, "pull_request_review", "")
+	assertReviewCalls(t, dir, reviewReleaseCalls("1", 0))
 }
 
 // TestReviewHoldGateJobConstants proves the gate-job pattern constants exist
@@ -1172,5 +1304,161 @@ func TestReviewCheckStepRendering(t *testing.T) {
 	}
 	if !strings.Contains(step, "exit 1") {
 		t.Fatal("step must exit non-zero to hold the gate")
+	}
+}
+
+// reviewCreatedAt formats an API timestamp relative to the runner clock.
+func reviewCreatedAt(age time.Duration) string {
+	return time.Now().Add(-age).UTC().Format(time.RFC3339)
+}
+
+// cancelledReviewRun gives each PR its own run and an explicit creation time.
+func cancelledReviewRun(number int, age time.Duration) string {
+	id := strconv.Itoa(number)
+	created := reviewCreatedAt(age)
+	return `{"workflow_runs":[{"id":` + id + `,"run_number":8,"run_attempt":1,"head_sha":"head","event":"pull_request","status":"completed","conclusion":"cancelled","created_at":"` + created + `","pull_requests":[{"number":` + id + `}]}]}`
+}
+
+// reviewFleet supplies a newest-first page and a different response for each PR.
+func reviewFleet(t *testing.T, count int) string {
+	t.Helper()
+	dir := reviewFixtures(t)
+	var prs []string
+	for i := count; i > 0 && i <= 80; i-- {
+		id := strconv.Itoa(i)
+		prs = append(prs, `{"number":`+id+`,"head":{"sha":"head"}}`)
+		writeReviewFixture(t, dir, "runs-"+id+".json", cancelledReviewRun(i, time.Hour))
+	}
+	writeReviewFixture(t, dir, "prs.json", "["+strings.Join(prs, ",")+"]")
+	return dir
+}
+
+// TestReviewReleaseCancelledScope plants ten cancellations and an unrelated review.
+func TestReviewReleaseCancelledScope(t *testing.T) {
+	for _, tc := range []struct{ event, want string }{
+		{"schedule", "10\n"}, {"pull_request_review", "1\n"}, {"pull_request_review_comment", "1\n"},
+		{"check_run", ""}, {"status", ""}, {"workflow_dispatch", ""},
+	} {
+		t.Run(tc.event, func(t *testing.T) {
+			dir := reviewFleet(t, 10)
+			assertReviewReleasePass(t, dir, tc.event, tc.want)
+			if strings.HasPrefix(tc.event, "pull_request_review") {
+				calls, err := readReviewFixture(t, dir, "calls")
+				if err != nil || strings.Contains(string(calls), "pulls?") || strings.Count(string(calls), "portability.yml/runs") != 1 {
+					t.Fatalf("review scanned unrelated PRs: %s %v", calls, err)
+				}
+			}
+		})
+	}
+}
+
+// TestReviewReleaseCancelledEligibility rejects stale, conflicting and undecided candidates.
+func TestReviewReleaseCancelledEligibility(t *testing.T) {
+	const day = 24 * time.Hour
+	for _, tc := range []struct {
+		name            string
+		age             time.Duration
+		mergeable, want string
+	}{
+		{"recent", 28 * day, "true", "1\n"}, {"boundary", 29 * day, "true", ""}, {"old", 31 * day, "true", ""},
+		{"conflict", day, "false", ""}, {"unknown", day, "null", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := reviewFixtures(t)
+			writeReviewFixture(t, dir, "runs.json", cancelledReviewRun(1, tc.age))
+			writeReviewFixture(t, dir, "current-pr.json", `{"state":"open","draft":false,"head":{"sha":"head"},"mergeable":`+tc.mergeable+`}`)
+			assertReviewReleasePass(t, dir, "schedule", tc.want)
+			if tc.age >= 29*day {
+				summary, err := readReviewFixture(t, dir, "summary")
+				if err != nil || strings.Count(string(summary), "\n") != 1 || !strings.Contains(string(summary), "needs new head") {
+					t.Fatalf("expected one age notice, got %q %v", summary, err)
+				}
+			}
+		})
+	}
+}
+
+// TestReviewReleaseCancelledMetadata requires actionable failures for omitted fields.
+func TestReviewReleaseCancelledMetadata(t *testing.T) {
+	for _, field := range []string{"id", "run_attempt", "created_at"} {
+		t.Run(field, func(t *testing.T) {
+			dir := reviewFixtures(t)
+			writeReviewFixture(t, dir, "runs.json", strings.Replace(cancelledReviewRun(1, time.Hour), `"`+field+`":`, `"missing":`, 1))
+			out, err := runReviewScript(t, dir, reviewHoldReleaseScript)
+			if err == nil || !strings.Contains(out, field) {
+				t.Fatalf("want %s failure: %s %v", field, out, err)
+			}
+			if _, err := readReviewFixture(t, dir, "reruns"); !os.IsNotExist(err) {
+				t.Fatalf("unexpected rerun: %v", err)
+			}
+		})
+	}
+}
+
+// TestReviewReleaseCancelledRefusal recognizes only the forge's age refusal.
+func TestReviewReleaseCancelledRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		message string
+		notice  bool
+	}{
+		{"HTTP 403: This workflow run was created over a month ago", true},
+		{"HTTP 403: Resource not accessible by integration", false},
+	} {
+		dir := reviewFleet(t, 2)
+		writeReviewFixture(t, dir, "refusal", tc.message)
+		out, err := runReviewScript(t, dir, reviewHoldReleaseScript)
+		if (err == nil) != tc.notice || strings.Contains(out, "::notice::") != tc.notice {
+			t.Errorf("refusal %q: %v %s", tc.message, err, out)
+		}
+		calls, readErr := readReviewFixture(t, dir, "calls")
+		if readErr != nil || strings.Count(string(calls), `"rerun"`) != 1 {
+			t.Errorf("expected a single attempt, got %s %v", calls, readErr)
+		}
+	}
+}
+
+// TestReviewReleaseMixedScan skips a conflict and leaves answered holds outside the recovery cap.
+func TestReviewReleaseMixedScan(t *testing.T) {
+	dir := reviewFleet(t, 5)
+	writeReviewFixture(t, dir, "current-pr-5.json", `{"state":"open","draft":false,"head":{"sha":"head"},"mergeable":false}`)
+	for _, id := range []int{1, 2} {
+		held := strings.Replace(cancelledReviewRun(id, time.Hour), "cancelled", "failure", 1)
+		writeReviewFixture(t, dir, "runs-"+strconv.Itoa(id)+".json", held)
+	}
+	assertReviewReleasePass(t, dir, "schedule", "4\n2\n1\n")
+}
+
+// TestReviewReleaseExpiredScans never sends a refused age retry, including for a held run.
+func TestReviewReleaseExpiredScans(t *testing.T) {
+	dir := reviewFleet(t, 2)
+	writeReviewFixture(t, dir, "runs-2.json", cancelledReviewRun(2, 31*24*time.Hour))
+	writeReviewFixture(t, dir, "runs-1.json", strings.Replace(cancelledReviewRun(1, 31*24*time.Hour), "cancelled", "failure", 1))
+	writeReviewFixture(t, dir, "refusal", "HTTP 403: This workflow run was created over a month ago")
+	for range 2 {
+		assertReviewReleasePass(t, dir, "schedule", "")
+	}
+	calls, err := readReviewFixture(t, dir, "calls")
+	if err != nil || strings.Contains(string(calls), `"rerun"`) {
+		t.Fatalf("expired rerun attempted: %s %v", calls, err)
+	}
+}
+
+// TestReviewReleaseCurrentAttemptMissing distinguishes unread metadata from a superseded run.
+func TestReviewReleaseCurrentAttemptMissing(t *testing.T) {
+	dir := reviewFleet(t, 1)
+	writeReviewFixture(t, dir, "current-run.json", `{"status":"completed"}`)
+	out, err := runReviewScript(t, dir, reviewHoldReleaseScript)
+	if err == nil || !strings.Contains(out, "run_attempt") {
+		t.Fatalf("want run_attempt failure during revalidation: %s %v", out, err)
+	}
+}
+
+// TestReviewReleaseRefusalEscaping keeps multiline forge errors inside one annotation.
+func TestReviewReleaseRefusalEscaping(t *testing.T) {
+	dir := reviewFleet(t, 1)
+	writeReviewFixture(t, dir, "refusal", "HTTP 403: unexpected refusal\n::notice::not a notice")
+	out, err := runReviewScript(t, dir, reviewHoldReleaseScript)
+	if err == nil || !strings.Contains(out, "unexpected refusal%0A::notice::") || strings.Contains(out, "\n::notice::") {
+		t.Fatalf("expected escaped failure, got %q %v", out, err)
 	}
 }

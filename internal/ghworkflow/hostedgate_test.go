@@ -198,12 +198,13 @@ func checkEngineWorkflowConcurrency(t *testing.T, workflows fs.FS, name string) 
 	if got := scalarValue(&spec.Concurrency, "group"); got != HostedGateConcurrencyGroup {
 		t.Errorf("group = %q, want %q", got, HostedGateConcurrencyGroup)
 	}
-	want := HostedGateConcurrencyCancel
-	if util.YAMLMappingValue(&spec.On, "pull_request_review") != nil {
-		want = "${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_review' }}"
+	for _, event := range [...]string{"pull_request_review", "pull_request_review_comment"} {
+		if util.YAMLMappingValue(&spec.On, event) != nil {
+			t.Errorf("%s must not start a second required check run", event)
+		}
 	}
-	if got := scalarValue(&spec.Concurrency, "cancel-in-progress"); got != want {
-		t.Errorf("cancel-in-progress = %q, want %q", got, want)
+	if got := scalarValue(&spec.Concurrency, "cancel-in-progress"); got != HostedGateConcurrencyCancel {
+		t.Errorf("cancel-in-progress = %q, want %q", got, HostedGateConcurrencyCancel)
 	}
 }
 
