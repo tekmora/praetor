@@ -913,7 +913,7 @@ and unwraps BusyBox applets such as `busybox sh`. Commands such as `ssh`,
 | Source | Accepted example | What the guard checks |
 | --- | --- | --- |
 | Literal command | `bash -c 'git status'` | The guard parses the command text as a script. |
-| Script file | `bash -o pipefail ./build.sh` | The guard resolves a literal path against the invocation directory, including preceding `cd` and local `env -C` changes. It refuses paths under `/dev` or `/proc` and checks descriptor names when the directory is uncertain. |
+| Script file | `bash -o pipefail ./build.sh` | All three guards resolve literal paths against the invocation directory, including preceding `cd` and local `env -C` changes. They refuse paths under `/dev` or `/proc`. When the directory is unknown, relative paths require a listed script suffix. |
 | Standard input | `bash -s <<< 'git status'` | Attach one literal here-document (`<<` or `<<-`) or here-string (`<<<`) to descriptor 0. The guard parses its text as a script. |
 
 Only scripts read from standard input require a single redirect. A second
@@ -935,11 +935,21 @@ trigger `shell-script-path`. For example, `cd "$REPO" && bash run.sh`
 passes and `cd /proc/self; sh environ` fails. A known directory still permits
 extensionless scripts outside the device and process trees.
 
-The directory becomes unknown after a dynamic, missing, symlinked or physical
-(`-P`) directory change, a resolution timeout, `pushd`, `popd`, `eval`,
-`source`, `.`, `time` or detected symbolic link creation. With `find -execdir`
-and `-okdir` this restriction applies only to the launched command. The same
-restriction applies to the command wrapped by `systemd-run` with
+After a conditional `cd`, the destination applies only along the same `&&`
+success chain. For example, `test -d sub && cd sub && sh build` can use
+`sub`, but `test -d sub && cd sub; sh build` triggers `shell-script-path`.
+This rule covers the right side of `&&` and `||`, conditional and loop bodies,
+case arms, functions, background jobs and pipelines.
+
+The directory also becomes unknown after a dynamic, missing, symlinked or
+physical (`-P`) directory change, `pushd`, `popd`, `eval`, `source`, `.`, `time`
+or detected symbolic link creation. The Go policy limits directory lookups to
+the remaining pre-tool budget (at most ten seconds) and treats a timeout as
+an unknown directory. The repository and adopted Python guards call
+`os.path.realpath` and `os.path.isdir` without a lookup timeout.
+
+With `find -execdir` and `-okdir`, only the launched command has an unknown
+directory. The same restriction applies to the command wrapped by `systemd-run` with
 `--working-directory`, `--same-dir` (`-d`) or a `WorkingDirectory=` property
 passed through `-p` or `--property`.
 
@@ -951,7 +961,9 @@ recognizes `pwsh -File` and `pwsh -f`. It refuses `coproc` (`shell-coproc`).
 
 A shell invocation triggers `shell-startup` if the same command line assigns
 `BASH_ENV`, `ENV`, `PS4`, `SHELLOPTS` or `PROMPT_COMMAND`, or names one as an
-operand of `export`, `declare`, `typeset`, `readonly` or `set`. The guard also
+operand of `export`, `declare`, `typeset`, `readonly` or `set`. This includes
+`systemd-run -E` and `--setenv` with attached or separate values. A bare
+startup name imports the variable and triggers the same refusal. The guard also
 refuses `set -a` and `set -o allexport`, including bundled options, on a line
 with a shell invocation. Order, export status and subsequent changes do not
 matter. This deliberately refuses both `ENV=prod bash deploy.sh` and
@@ -963,7 +975,8 @@ brace-expanded paths and patterns in `find` from expansions that can form
 `-exec`, `-execdir`, `-ok` or `-okdir`. See `TestShellStdinOwnership`,
 `TestShellRedirectShapes`, `TestShellRelativeScripts`, `TestShellFamilyOptions`,
 `TestAdditionalShellFamilies`, `TestShellSourceParity`, `TestShellStartupAssignments`,
-`TestShellStartupLine`, `TestShellUnknownDirectory`, `TestShellDirectoryTimeout`
+`TestShellStartupLine`, `TestShellSystemdStartup`, `TestShellConditionalDirectory`,
+`TestShellOrdinaryCommands`, `TestShellUnknownDirectory`, `TestShellDirectoryTimeout`
 and `TestShellSystemdDirectory` in `internal/agenthook/lex_argv_test.go`.
 
 The guard refuses the command if a parse error or an exhausted statement, word,

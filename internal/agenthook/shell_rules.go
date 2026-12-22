@@ -276,13 +276,22 @@ func (w *shellWorklist) expandRawItem(ctx context.Context, item shellWorkItem) b
 	if !complete {
 		return false
 	}
+	conditionalDir := false
 	for i := range min(len(stmts), maxLexStmts) {
 		stmt := stmts[i]
 		if !w.enqueueStmtMeta(stmt.argv, stmt.meta, stmt.stdin, item.depth) {
 			return false
 		}
 		idx := shellBuiltinIndex(stmt.argv)
-		w.dir = nextShellDirectory(ctx, stmt.argv[idx:], w.dir)
+		words := stmt.argv[idx:]
+		if len(words) > 0 && commandName(words[0]) == "cd" {
+			conditionalDir = stmt.flow.conditional
+		}
+		w.dir = nextShellDirectory(ctx, words, w.dir)
+		if conditionalDir && !stmt.flow.andNext {
+			w.dir = ""
+			conditionalDir = false
+		}
 	}
 	return len(stmts) <= maxLexStmts
 }
@@ -1130,8 +1139,8 @@ func (w *shellWorklist) advanceDashWrapperOption(prog string, spec optionSpec, a
 func (w *shellWorklist) stepWrapperLongOption(prog string, spec optionSpec, args []string, meta []uint8, idx *int, in shellStdin, depth int) (bool, bool) {
 	name, value, hasEq := strings.Cut(args[*idx][2:], "=")
 	canonical, kind, ambigReq := resolveLongOption(spec, name)
-	if prog == "systemd-run" && systemdChangesDir(canonical, value, hasEq, args, *idx) {
-		w.dir = ""
+	if prog == "systemd-run" {
+		w.trackSystemdOption(canonical, value, hasEq, args, *idx)
 	}
 	if kind == optReq && !hasEq {
 		*idx++
@@ -1156,27 +1165,30 @@ func (w *shellWorklist) enqueueWrapperTail(prog string, tail []string, tailMeta 
 	return w.enqueueStmtMeta(tail, tailMeta, in, depth)
 }
 
-// systemdChangesDir checks direct directory switches and attached or separate properties.
-func systemdChangesDir(option, value string, attached bool, args []string, idx int) bool {
+// trackSystemdOption handles attached and separate directory and environment options.
+func (w *shellWorklist) trackSystemdOption(option, value string, attached bool, args []string, idx int) {
+	if !attached && idx+1 < len(args) {
+		value = args[idx+1]
+	}
 	switch option {
 	case "same-dir", "working-directory", "d":
-		return true
+		w.dir = ""
 	case "property", "p":
-		if !attached && idx+1 < len(args) {
-			value = args[idx+1]
+		if strings.HasPrefix(value, "WorkingDirectory=") {
+			w.dir = ""
 		}
-		return strings.HasPrefix(value, "WorkingDirectory=")
+	case "setenv", "E":
+		w.startup = w.startup || slices.Contains(shellStartup, beforeEquals(value))
 	}
-	return false
 }
 
-// wrapperShortConsumesNext tracks directory flags up to the first option taking a value.
+// wrapperShortConsumesNext tracks wrapper flags up to the first option taking a value.
 func (w *shellWorklist) wrapperShortConsumesNext(prog string, spec optionSpec, args []string, idx int) bool {
 	tok := args[idx]
 	for j := 1; j < len(tok); j++ {
 		ch := rune(tok[j])
-		if prog == "systemd-run" && systemdChangesDir(tok[j:j+1], tok[j+1:], j+1 < len(tok), args, idx) {
-			w.dir = ""
+		if prog == "systemd-run" {
+			w.trackSystemdOption(tok[j:j+1], tok[j+1:], j+1 < len(tok), args, idx)
 		}
 		if strings.ContainsRune(spec.shortReq, ch) {
 			return j+1 == len(tok)

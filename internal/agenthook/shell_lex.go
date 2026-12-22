@@ -43,13 +43,21 @@ type shellStdin struct {
 	script string
 }
 
+// shellFlow marks commands that may be skipped and continuations reached on success.
+type shellFlow struct {
+	conditional bool
+	andNext     bool
+}
+
 type lexedShellStmt struct {
+	flow  shellFlow
 	argv  []string
 	meta  []uint8
 	stdin shellStdin
 }
 
 type lexStmtItem struct {
+	flow   shellFlow
 	stmt   *syntax.Stmt
 	prefix []string
 }
@@ -65,6 +73,7 @@ type sourceSpan struct {
 }
 
 type shellExtractor struct {
+	flow         shellFlow
 	src          string
 	stmts        []lexedShellStmt
 	stack        []lexStmtItem
@@ -106,6 +115,7 @@ func lexShellStatements(command string) ([]lexedShellStmt, bool) {
 			}
 			next := ex.substQueue[0]
 			ex.substQueue = ex.substQueue[1:]
+			ex.flow = shellFlow{}
 			ex.pushStmts(next)
 			continue
 		}
@@ -148,6 +158,7 @@ func (e *shellExtractor) pushStmtItem(item lexStmtItem) {
 		e.incomplete = true
 		return
 	}
+	item.flow.conditional = item.flow.conditional || e.flow.conditional || item.stmt.Background
 	e.stack = append(e.stack, item)
 }
 
@@ -181,7 +192,7 @@ func (e *shellExtractor) appendStmt(words []string, meta []uint8, in shellStdin)
 		e.incomplete = true
 		return
 	}
-	e.stmts = append(e.stmts, lexedShellStmt{argv: words, meta: meta, stdin: in})
+	e.stmts = append(e.stmts, lexedShellStmt{flow: e.flow, argv: words, meta: meta, stdin: in})
 }
 
 // visitStmt processes one syntax.Stmt node and its redirections.
@@ -189,6 +200,7 @@ func (e *shellExtractor) visitStmt(item lexStmtItem) {
 	if item.stmt == nil {
 		return
 	}
+	e.flow = item.flow
 	in := e.scanShellRedirects(item.stmt.Redirs)
 	if item.stmt.Cmd != nil {
 		e.visitCommand(item.stmt.Cmd, item.prefix, in)
@@ -302,8 +314,11 @@ func (e *shellExtractor) visitCommand(cmd syntax.Command, prefix []string, in sh
 	case *syntax.TimeClause:
 		e.visitTimeClause(node, prefix)
 	case *syntax.BinaryCmd:
-		e.pushStmtItem(lexStmtItem{stmt: node.Y})
-		e.pushStmtItem(lexStmtItem{stmt: node.X, prefix: prefix})
+		pipe := node.Op == syntax.Pipe || node.Op == syntax.PipeAll
+		right := shellFlow{conditional: true, andNext: !pipe && e.flow.andNext}
+		left := shellFlow{conditional: pipe, andNext: node.Op == syntax.AndStmt}
+		e.pushStmtItem(lexStmtItem{stmt: node.Y, flow: right})
+		e.pushStmtItem(lexStmtItem{stmt: node.X, prefix: prefix, flow: left})
 	default:
 		e.visitCompoundCommand(cmd)
 	}
@@ -368,6 +383,10 @@ func hasUnescapedDollar(value string) bool {
 
 // visitCompoundCommand pushes child statements or expression trees of compound shell clauses.
 func (e *shellExtractor) visitCompoundCommand(cmd syntax.Command) {
+	switch cmd.(type) {
+	case *syntax.IfClause, *syntax.WhileClause, *syntax.ForClause, *syntax.CaseClause, *syntax.FuncDecl:
+		e.flow.conditional = true
+	}
 	switch node := cmd.(type) {
 	case *syntax.Subshell:
 		e.pushStmts(node.Stmts)

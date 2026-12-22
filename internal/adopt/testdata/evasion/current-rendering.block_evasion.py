@@ -2412,7 +2412,12 @@ class ShellStatementBuilder:
         self.skip_redir = False
         self.redir_op = ""
         self.after_lparen = False
-        self.group_depth = 0
+        self.groups = []
+        self.function_body = False
+        self.compound_depth = 0
+        self.previous_op = ""
+        self.job_start = 0
+        self.command_start = 0
         self.complete = True
 
     def build(self):
@@ -2448,6 +2453,9 @@ class ShellStatementBuilder:
         if self.skip_redir:
             self.consume_redir_target(tok, bool(wmeta & META_DYNAMIC))
             return
+        if tok == "{" and len(self.current) == 2 and self.current[0] == "function":
+            self.current, self.cur_meta = [], []
+            self.function_body = True
         if not self.current and tok in ("{", "}"):
             self.group_boundary(tok == "{")
             return
@@ -2461,9 +2469,20 @@ class ShellStatementBuilder:
     def group_boundary(self, opening):
         """End the local statement without inheriting input across a group."""
         self.flush()
-        self.group_depth = max(0, self.group_depth + (1 if opening else -1))
-        if self.group_depth > SHELL_WORD_LIMIT:
-            self.complete = False
+        if opening:
+            if len(self.groups) >= SHELL_WORD_LIMIT:
+                self.complete = False
+                return
+            self.groups.append(
+                (self.compound_depth, self.job_start, self.command_start)
+            )
+            if self.function_body or self.previous_op in ("&&", "||", "|", "|&"):
+                self.compound_depth += 1
+            self.job_start = self.command_start = len(self.stmts)
+        elif self.groups:
+            self.compound_depth, self.job_start, self.command_start = self.groups.pop()
+        self.function_body = False
+        self.previous_op = ""
 
     def consume_redir_target(self, tok, is_dyn):
         """Only a sole literal redirect can supply the script."""
@@ -2491,12 +2510,28 @@ class ShellStatementBuilder:
             return
         if op == ")" and self.after_lparen and not self.current:
             self.after_lparen = False
+            self.function_body = True
             return
         self.after_lparen = False
         if op in ("(", ")"):
             self.group_boundary(op == "(")
         else:
-            self.flush()
+            self.finish_list(op)
+
+    def finish_list(self, op):
+        """A trailing & applies to the whole job and a pipe to its last command or group."""
+        continued = self.previous_op in ("&&", "||", "|", "|&")
+        if op == "\n" and not self.current and continued:
+            return
+        self.flush(op)
+        if op in ("&", "|", "|&"):
+            start = self.job_start if op == "&" else self.command_start
+            for idx in range(start, len(self.stmts)):
+                self.stmts[idx][3] = (True, self.stmts[idx][3][1])
+        self.previous_op = op
+        self.command_start = len(self.stmts)
+        if op not in ("&&", "||", "|", "|&"):
+            self.job_start = self.command_start
 
     def begin_redirection(self, op):
         """Record pending redirection state and pop any adjacent descriptor token."""
@@ -2517,7 +2552,21 @@ class ShellStatementBuilder:
             return True
         return len(self.current) == 2 and self.current[0] == "function"
 
-    def flush(self):
+    def statement_flow(self, words, op):
+        """Track compound bodies and the operators bounding a simple command."""
+        for word in words[:SHELL_WORD_LIMIT]:
+            if word in ("if", "while", "until", "for", "select", "case"):
+                self.compound_depth += 1
+            elif word in ("fi", "done", "esac"):
+                self.compound_depth = max(0, self.compound_depth - 1)
+            if word not in SHELL_PRELUDE_KEYWORDS:
+                break
+        pipeline = self.previous_op in ("|", "|&")
+        guarded = self.previous_op in ("&&", "||")
+        conditional = self.compound_depth > 0 or guarded or pipeline
+        return conditional, op == "&&" and not pipeline
+
+    def flush(self, op=""):
         """Normalize and append any pending simple command with its resolved stdin."""
         self.prev_fd = False
         self.skip_redir = False
@@ -2527,6 +2576,7 @@ class ShellStatementBuilder:
             return
         words, metas = self.current, self.cur_meta
         self.current, self.cur_meta = [], []
+        flow = self.statement_flow(words, op)
         # A pattern's ')' may have ended the substitution before its case body.
         idx = skip_shell_prelude(words)
         head = words[idx] if idx < len(words) else ""
@@ -2536,12 +2586,12 @@ class ShellStatementBuilder:
             self.append_command(["coproc"], (STDIN_NONE, ""), [])
         norm, nmeta = normalize_stmt_with_meta(words, metas)
         if norm:
-            self.append_command(norm, eff_stdin, nmeta)
+            self.append_command(norm, eff_stdin, nmeta, flow)
 
-    def append_command(self, words, stdin_info, metas):
+    def append_command(self, words, stdin_info, metas, flow=(False, False)):
         """Keep coprocess markers and ordinary commands under the same bound."""
         if len(self.stmts) < SHELL_LEX_LIMIT:
-            self.stmts.append([words, stdin_info, metas])
+            self.stmts.append([words, stdin_info, metas, flow])
         else:
             self.complete = False
 
@@ -2554,7 +2604,7 @@ def is_shell_ident(word):
 
 
 def lex_shell_statements(command):
-    """Lex command and nested substitutions into [argv, stdin_info] pairs and completeness."""
+    """Lex command and nested substitutions into statements with stdin, word and flow metadata."""
     if "\x00" in command:
         return [], False
     queue = [command]
@@ -3054,15 +3104,6 @@ def step_su_short_bundle(args, idx):
     return False, "", idx + 1
 
 
-def systemd_changes_dir(option, value, attached, args, idx):
-    """Check direct directory switches and attached or separate properties."""
-    if option in ("working-directory", "same-dir"):
-        return True
-    if not attached and idx + 1 < len(args):
-        value = args[idx + 1]
-    return option == "property" and value.startswith("WorkingDirectory=")
-
-
 def word_meta_at(metas, idx):
     """Return per-word metadata bitmask at idx or 0 when absent."""
     return metas[idx] if 0 <= idx < len(metas) else 0
@@ -3157,11 +3198,17 @@ class ShellWorklist:
         stmts, complete = lex_shell_statements(raw)
         if not complete:
             return False
-        for words, stdin_info, metas in stmts:
+        conditional_dir = False
+        for words, stdin_info, metas, (conditional, and_next) in stmts:
             if not self.enqueue_stmt(words, stdin_info, depth, metas):
                 return False
             idx = shell_builtin_index(words)
+            if idx < len(words) and command_base_name(words[idx]) == "cd":
+                conditional_dir = conditional
             self.directory = next_shell_directory(words[idx:], self.directory)
+            if conditional_dir and not and_next:
+                self.directory = ""
+                conditional_dir = False
         return True
 
     def inspect_argv(self, words, metas, stdin_info, depth):
@@ -3511,20 +3558,25 @@ class ShellWorklist:
                 return idx, True, bad
         return len(args), False, False
 
+    def track_systemd_option(self, option, value, attached, args, idx):
+        """Handle attached and separate directory and environment options."""
+        if not attached and idx + 1 < len(args):
+            value = args[idx + 1]
+        if option in ("E", "setenv"):
+            self.startup |= value.partition("=")[0] in SHELL_STARTUP
+        elif option in ("d", "working-directory", "same-dir") or (
+            option in ("p", "property") and value.startswith("WorkingDirectory=")
+        ):
+            self.directory = ""
+
     def wrapper_short_consumes_next(self, prog, spec, args, idx):
-        """Track directory flags up to the first option taking a value."""
+        """Track wrapper flags up to the first option taking a value."""
         tok = args[idx]
         for pos in range(1, len(tok)):
             ch = tok[pos]
             start = pos + 1
-            if prog == "systemd-run" and (
-                ch == "d"
-                or ch == "p"
-                and systemd_changes_dir(
-                    "property", tok[start:], start < len(tok), args, idx
-                )
-            ):
-                self.directory = ""
+            if prog == "systemd-run":
+                self.track_systemd_option(ch, tok[start:], start < len(tok), args, idx)
             if ch in spec["sr"]:
                 return start == len(tok)
             if ch in spec["so"]:
@@ -3539,8 +3591,8 @@ class ShellWorklist:
             return False, False, idx + (2 if takes_value else 1)
         name, sep, value = tok[2:].partition("=")
         option, kind, ambig_req = resolve_long_option(spec, name)
-        if prog == "systemd-run" and systemd_changes_dir(option, value, sep, args, idx):
-            self.directory = ""
+        if prog == "systemd-run":
+            self.track_systemd_option(option, value, sep, args, idx)
         if kind == "req" and not sep:
             return False, False, idx + 2
         if kind == "ambig" and ambig_req and not sep:

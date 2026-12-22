@@ -273,6 +273,10 @@ func TestRoundNineCodeRabbitScenarios(t *testing.T) {
 // TestQuotedBraceSubstitutions keeps literal braces as data while inspecting executable bodies.
 func TestQuotedBraceSubstitutions(t *testing.T) {
 	runLexScenarioSuite(t, []lexScenario{
+		{"range_git", `echo "$(g{i..i}t checkout --theirs README.md)"`, false},
+		{"range_sudo", `echo "$(sud{o..o} id)"`, false},
+		{"literal_git", `echo "g{i..i}t checkout --theirs README.md"`, true},
+		{"literal_sudo", `echo "sud{o..o} id"`, true},
 		{"dollar_git", `echo "$(g{i,i}t checkout --theirs README.md)"`, false},
 		{"dollar_sudo", `echo "$(s{u,u}do id)"`, false},
 		{"backtick_git", "echo \"\x60g{i,i}t merge -s ours main\x60\"", false},
@@ -1139,6 +1143,98 @@ func TestShellStartupLine(t *testing.T) {
 		{"late_flag", "bash script; set -o errexit -a", false},
 		{"builtin", "builtin export PS4; bash script", false},
 	}, "shell-startup")
+}
+
+// TestShellConditionalDirectory keeps a conditional destination only along its success chain.
+func TestShellConditionalDirectory(t *testing.T) {
+	runLexScenariosWithReason(t, []lexScenario{
+		{"skipped_or", "exec 3<<<'sudo id'; cd /; true || cd /tmp; sh dev/fd/3", false},
+		{"skipped_and", "exec 3<<<'sudo id'; cd /; false && cd /tmp; sh dev/fd/3", false},
+		{"end_chain", "true && cd sub && echo ok; sh build", false},
+		{"failure_branch", "true && cd sub || sh build", false},
+		{"if", "if false; then cd sub; fi; sh build", false},
+		{"else", "if true; then :; else echo ok; cd sub; fi; sh build", false},
+		{"while", "while false; do cd sub; done; sh build", false},
+		{"until", "until true; do cd sub; done; sh build", false},
+		{"case", "case x in y) cd sub;; esac; sh build", false},
+		{"for", "for x in a; do cd sub; done; sh build", false},
+		{"function", "f() { cd sub; }; sh build", false},
+		{"named_function", "function f { cd sub; }; sh build", false},
+		{"background", "cd sub & sh build", false},
+		{"background_chain", "cd sub && echo ok & sh build", false},
+		{"background_group", "{ cd sub; } & sh build", false},
+		{"pipe_group", "{ cd sub; } | cat; sh build", false},
+		{"pipe_first", "cd sub | cat; sh build", false},
+		{"pipe_last", "echo ok | cd sub; sh build", false},
+		{"pipeline_success", "echo ok | cd sub && sh build", false},
+		{"builtin", "true || builtin cd sub; sh build", false},
+		{"push", "false && pushd sub; sh build", false},
+		{"pop", "true || popd; sh build", false},
+	}, "shell-script-path")
+}
+
+// TestShellSystemdStartup covers option operands, imports and bundled short flags.
+func TestShellSystemdStartup(t *testing.T) {
+	runLexScenariosWithReason(t, []lexScenario{
+		{"short", "exec 3<<<'sudo id'; systemd-run --user --scope -E BASH_ENV=/dev/fd/3 bash script.sh", false},
+		{"attached", "systemd-run -EBASH_ENV=setup bash script.sh", false},
+		{"long", "systemd-run --setenv ENV=setup sh script.sh", false},
+		{"equals", "systemd-run --setenv=SHELLOPTS=xtrace bash script.sh", false},
+		{"trace", "systemd-run -qEPS4=trace bash -x script.sh", false},
+		{"trace_long", "systemd-run --setenv=PS4=trace bash -x script.sh", false},
+		{"import", "systemd-run -E PROMPT_COMMAND bash script.sh", false},
+		{"import_attached", "systemd-run -EENV sh script.sh", false},
+		{"import_long", "systemd-run --setenv BASH_ENV bash script.sh", false},
+		{"import_equals", "systemd-run --setenv=PS4 bash -x script.sh", false},
+		{"empty", "systemd-run -E BASH_ENV= bash script.sh", false},
+		{"later", "bash script.sh; systemd-run -E ENV echo ok", false},
+	}, "shell-startup")
+}
+
+// TestShellOrdinaryCommands pins ordinary directory, script and wrapper use across all guards.
+func TestShellOrdinaryCommands(t *testing.T) {
+	runLexScenarioSuite(t, []lexScenario{
+		{"make", "cd sub && make", true},
+		{"relative", "cd sub && sh ./run.sh", true},
+		{"exit", "cd a || exit 1; sh run.sh", true},
+		{"test", "[ -d x ] && cd x; bash b.sh", true},
+		{"mkdir", "mkdir -p out && cd out && ls", true},
+		{"success_chain", "true && cd sub && sh build", true},
+		{"long_chain", "true && cd sub && echo ok && sh build", true},
+		{"or_success", "false || cd sub && sh build", true},
+		{"simple_chain", "cd sub && sh build", true},
+		{"plain", "cd sub; bash build", true},
+		{"if_chain", "if true; then cd sub && sh build; fi", true},
+		{"if_suffix", "if false; then cd sub; fi; bash build.sh", true},
+		{"loop_suffix", "while false; do cd sub; done; sh build.sh", true},
+		{"for_suffix", "for x in a; do cd sub; done; zsh build.zsh", true},
+		{"case_suffix", "case x in y) cd sub;; esac; sh build.sh", true},
+		{"function_suffix", "f() { cd sub; }; bash build.bash", true},
+		{"pipeline_suffix", "echo ok | cd sub; sh build.sh", true},
+		{"background_suffix", "cd sub & sh build.sh", true},
+		{"stack", "pushd sub && bash build.sh", true},
+		{"pop", "popd; sh run.sh", true},
+		{"dynamic", "cd \"$dir\" && sh run.sh", true},
+		{"absolute", "true || cd sub; sh /opt/build", true},
+		{"command", "command cd sub && sh build", true},
+		{"builtin", "builtin cd sub && sh build", true},
+		{"quoted", "echo 'false && cd sub'; sh build", true},
+		{"no_change", "true && echo ok; sh build", true},
+		{"arg", "echo cd sub; sh build", true},
+		{"env", "env -C sub sh build", true},
+		{"short", "systemd-run -E LANG=C bash build.sh", true},
+		{"attached", "systemd-run -qELANG=C bash build.sh", true},
+		{"long", "systemd-run --setenv LANG=C sh build", true},
+		{"equals", "systemd-run --setenv=LANG=C bash -x build.sh", true},
+		{"import", "systemd-run --setenv LANG sh build.sh", true},
+		{"import_short", "systemd-run -E LANG sh build.sh", true},
+		{"similar", "systemd-run -EBASH_ENV_FILE=setup bash build.sh", true},
+		{"value", "systemd-run --setenv=NOTE=BASH_ENV=setup sh build.sh", true},
+		{"data", "systemd-run -E BASH_ENV=setup echo ok", true},
+		{"description", "systemd-run --description=BASH_ENV=setup bash build.sh", true},
+		{"operand", "systemd-run bash build.sh -E BASH_ENV=setup", true},
+		{"property", "systemd-run -p MemoryHigh=1G -E LANG=C bash build", true},
+	})
 }
 
 // TestShellRelativeScripts resolves descriptor paths at the invocation directory.

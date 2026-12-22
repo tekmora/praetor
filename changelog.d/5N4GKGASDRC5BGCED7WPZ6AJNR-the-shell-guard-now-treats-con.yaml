@@ -1,0 +1,3 @@
+type: fixed
+title: The shell guard now treats conditional directory changes as uncertain outside their success chain and checks shell startup variables passed through systemd-run.
+issue: '#2202'
