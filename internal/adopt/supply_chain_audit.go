@@ -284,6 +284,8 @@ func slsaLevelRemedy(declared int) string {
 			"build job (a direct needs dependency) into a subdirectory and attest only its files. " +
 			"Use explicit permissions to grant id-token: write and attestations: write to the caller and signer, " +
 			"withholding both at reusable workflow level and explicitly in every other job there. " +
+			"Keep all needs unconditional. Use the default bash shell and follow the command and flag allow-list " +
+			"and action allow-list in docs/guides/releasing.md. Disable setup caches (cache, package-manager-cache, cache-image, cache-binary). " +
 			"Alternatively, call slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@<vX.Y.Z>."
 	case declared == forge.SLSABuildL2:
 		return "Level 2 needs provenance signed on the hosted runner, such as actions/attest-build-provenance in the release job."

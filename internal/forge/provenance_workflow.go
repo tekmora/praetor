@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/ghworkflow"
+	"github.com/cordanaLLM/praetor/internal/util"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -86,44 +87,36 @@ var cosignSigningCommands = map[string]bool{"sign": true, "sign-blob": true, "at
 // cosignProvenanceTypes are the cosign --type shorthands for an SLSA provenance predicate.
 var cosignProvenanceTypes = map[string]bool{"slsaprovenance": true, "slsaprovenance02": true, "slsaprovenance1": true}
 
-// buildCommands lists the command prefixes allowed in a Level 3 build job.
-// Tests and dependency installation alone do not establish a build. Make
-// also needs a target, checked by runsMakeTarget.
-var buildCommands = [...]struct {
-	prefix []string
-	builds bool
-}{
-	{[]string{"go", "build"}, true},
-	{[]string{"go", "test"}, false},
-	{[]string{makeBinary}, true},
-	{[]string{"cargo", "build"}, true},
-	{[]string{"goreleaser", "release"}, true},
-	{[]string{"goreleaser", "build"}, true},
-	{[]string{"docker", "build"}, true},
-	{[]string{"docker", "buildx", "build"}, true},
-	{[]string{"npm", "ci"}, false},
-	{[]string{"npm", "run", "build"}, true},
-	{[]string{"pnpm", "build"}, true},
-	{[]string{"pnpm", "run", "build"}, true},
-	{[]string{"yarn", "build"}, true},
-	{[]string{"yarn", "run", "build"}, true},
+// buildCommand describes a closed command line. Switches stand alone, options
+// consume one literal value, and operands are checked separately from flags.
+type buildCommand struct {
+	prefix            []string
+	builds            bool
+	switches, options []string
 }
 
-// makeValueOptions are the GNU make options whose value is the next field, so that field names
-// no target.
-var makeValueOptions = map[string]bool{
-	"-C": true, "--directory": true, "-f": true, "--file": true, "--makefile": true, "-I": true, "--include-dir": true,
-	"-o": true, "--old-file": true, "--assume-old": true, "-W": true, "--what-if": true, "--new-file": true, "--assume-new": true,
-}
-
-// makeCountOptions take an optional number as the next field.
-var makeCountOptions = map[string]bool{"-j": true, "--jobs": true, "-l": true, "--load-average": true, "--max-load": true}
-
-// makeNoBuildOptions make make print, check or describe instead of running a recipe.
-var makeNoBuildOptions = map[string]bool{
-	"-n": true, "--just-print": true, "--dry-run": true, "--recon": true, "-q": true, "--question": true,
-	"-p": true, "--print-data-base": true, "-v": true, "--version": true, "-h": true, "--help": true,
-}
+var (
+	dockerSwitches = []string{"--pull", "--no-cache"}
+	dockerOptions  = []string{"-t", "--tag", "-f", "--file", "--target", "--platform", "-o", "--output"}
+	buildCommands  = [...]buildCommand{
+		{[]string{"go", "build"}, true, []string{"-trimpath", "-race", "-v"}, []string{"-o", "-tags"}},
+		{[]string{"go", "test"}, false, []string{"-race", "-v", "-short"}, []string{"-count", "-tags"}},
+		{[]string{makeBinary}, true, nil, []string{"-C", "-j"}},
+		{[]string{"cargo", "build"}, true, []string{"--release", "--locked", "--workspace", "--all-features", "--no-default-features"}, []string{"-p", "--package", "--target", "--features", "--bin"}},
+		{[]string{"goreleaser", "release"}, true, []string{"--clean"}, nil},
+		{[]string{"goreleaser", "build"}, true, []string{"--clean"}, nil},
+		{[]string{"docker", "build"}, true, dockerSwitches, dockerOptions},
+		{[]string{"docker", "buildx", "build"}, true, dockerSwitches, dockerOptions},
+		{[]string{"npm", "ci"}, false, nil, nil},
+		{[]string{"npm", "run", "build"}, true, nil, nil},
+		{[]string{"pnpm", "build"}, true, nil, nil},
+		{[]string{"pnpm", "run", "build"}, true, nil, nil},
+		{[]string{"yarn", "build"}, true, nil, nil},
+		{[]string{"yarn", "run", "build"}, true, nil, nil},
+	}
+	buildAssignment = regexp.MustCompile(`^(GOOS|GOARCH|CGO_ENABLED)=[a-zA-Z0-9_]+$`)
+	buildValue      = regexp.MustCompile(`^[a-zA-Z0-9_.][a-zA-Z0-9_.,:/=+-]*$`)
+)
 
 // ProvenanceMeasurement is what a repository's workflow files show about the provenance and
 // signatures its releases carry. It is read from the files alone: no published attestation,
@@ -329,13 +322,13 @@ func (r provenanceReader) callerJob(spec *workflowSpec, jobs map[string]jobProve
 	}
 	name, local := strings.CutPrefix(uses, localWorkflowPrefix)
 	if !local {
-		return remoteReusableWorkflow(uses), nil
+		return remoteReusableWorkflow(uses, executionGap(spec, jobID)), nil
 	}
 	called, ok := r.called[name]
 	if !ok {
 		return workflowEvidence{}, fmt.Errorf("calls %s, which is no reusable workflow (on: workflow_call) in %s", uses, ghworkflow.Dir)
 	}
-	caller := provenanceCaller{uploads: r.callerArtifactsBefore(spec, jobs, jobID)}
+	caller := provenanceCaller{uploads: r.callerArtifactsBefore(spec, jobs, jobID), executionGap: executionGap(spec, jobID)}
 	if job.Strategy.Matrix.Kind != 0 {
 		caller.gap = "calling job uses a matrix"
 	} else if missing := missingSigningWrites(&job.Permissions, &spec.Permissions); missing != "" {
@@ -406,8 +399,9 @@ func uploadNames(uploads []artifactUpload) []string {
 
 // provenanceCaller keeps run-wide uploads and the permission ceiling specific to one call.
 type provenanceCaller struct {
-	uploads []string
-	gap     string
+	uploads      []string
+	executionGap string
+	gap          string
 }
 
 // evaluateReusableWorkflow folds the evidence of every runnable job under this caller.
@@ -433,7 +427,7 @@ func calledJobEvidence(called reusableProvenance, jobID string, job *workflowJob
 		return workflowEvidence{uncredited: []string{uses + ": a reusable workflow called from a reusable workflow is not followed"}}
 	}
 	if uses != "" {
-		return remoteReusableWorkflow(uses)
+		return remoteReusableWorkflow(uses, cmp.Or(executionGap(&called.spec, jobID), caller.executionGap))
 	}
 	steps := called.jobs[jobID]
 	evidence := steps.evidence()
@@ -450,7 +444,7 @@ func calledJobEvidence(called reusableProvenance, jobID string, job *workflowJob
 
 // remoteReusableWorkflow credits a call to a reusable workflow in another repository: Level 3
 // for the SLSA generator called by a vX.Y.Z tag, nothing for any other, which cannot be read.
-func remoteReusableWorkflow(uses string) workflowEvidence {
+func remoteReusableWorkflow(uses, gap string) workflowEvidence {
 	path, ref, _ := strings.Cut(uses, "@")
 	name, generator := strings.CutPrefix(strings.ToLower(path), slsaGeneratorWorkflows)
 	switch {
@@ -458,6 +452,9 @@ func remoteReusableWorkflow(uses string) workflowEvidence {
 		return workflowEvidence{uncredited: []string{uses + ": a reusable workflow in another repository is not read"}}
 	case !slsaGeneratorTag.MatchString(ref):
 		return workflowEvidence{uncredited: []string{uses + ": the SLSA generator's provenance verifies only when it is called by a vX.Y.Z tag"}}
+	}
+	if gap != "" {
+		return workflowEvidence{level: SLSABuildL2, uncredited: []string{uses + ": " + gap}}
 	}
 	return workflowEvidence{level: SLSABuildL3}
 }
@@ -483,13 +480,14 @@ func (r provenanceReader) steps(steps []workflowStep) (jobProvenance, error) {
 type artifactUpload struct {
 	name, importAction string
 	built              bool
-	localAction        string
+	opaqueAction       string
 }
 
 // jobProvenance accumulates what the steps of one job do, in file order.
 type jobProvenance struct {
 	githubAttested bool
-	unknownCommand string
+	commandGap     string
+	operatorGap    string
 	// An upload must follow a build and precede any artefact or cache import.
 	built        bool
 	importAction string
@@ -521,10 +519,11 @@ func (j *jobProvenance) read(ctx context.Context, repoPath string, step *workflo
 	if action := actionPath(step.Uses); action != "" {
 		return j.readAction(ctx, repoPath, step, action)
 	}
-	fields, err := scriptFields(step.Run)
+	fields, err := shellFields(step.Run, "\n")
 	if err != nil {
 		return err
 	}
+	j.operatorGap = cmp.Or(j.operatorGap, buildOperatorGap(fields))
 	j.readScript(fields)
 	calls := invocations(fields, goreleaserBinary)
 	for i := 0; i < len(calls) && i < maxRunScriptFields; i++ {
@@ -544,15 +543,15 @@ func (j *jobProvenance) readAction(ctx context.Context, repoPath string, step *w
 			importAction: j.importAction,
 		})
 	}
+	if !knownUploadBehavior(action) {
+		j.uploads = append(j.uploads, artifactUpload{name: unknownArtifactUpload, opaqueAction: step.Uses})
+	}
 	if j.importAction == "" && !allowedBuildAction(action, step) {
 		j.importAction, _, _ = strings.Cut(strings.TrimSpace(step.Uses), "@")
 	}
 	switch {
 	case action == attestBuildProvenanceAction, action == attestAction && attestsProvenance(*step):
 		j.githubAttested = true
-	case strings.HasPrefix(action, "./"):
-		// Local actions can wrap an upload with any name, even after a visible upload.
-		j.uploads = append(j.uploads, artifactUpload{name: unknownArtifactUpload, localAction: step.Uses})
 	case action == dockerBuildPushAction:
 		j.built = true
 	case action == goreleaserActionPath:
@@ -576,16 +575,39 @@ func buildInput(step *workflowStep, key string) string {
 	return stepInput(*step, key)
 }
 
+// knownUploadBehavior also recognises non-uploading actions that can
+// import files. Those remain forbidden before the signed upload.
+func knownUploadBehavior(action string) bool {
+	if _, known := buildActions[action]; known {
+		return true
+	}
+	switch action {
+	case downloadArtifactAction, attestAction, attestBuildProvenanceAction, "actions/cache", "actions/cache/restore", "actions/cache/save":
+		return true
+	}
+	return false
+}
+
 // buildActions maps each permitted action before upload to its cache opt-out input.
 // Checkout has no package cache. Setup-node can also request a cache explicitly.
 var buildActions = map[string]string{
-	"actions/checkout":   "",
-	"actions/setup-go":   "cache",
-	"actions/setup-node": "package-manager-cache",
+	"actions/checkout":           "",
+	uploadArtifactAction:         "",
+	"docker/setup-qemu-action":   "cache-image",
+	"docker/setup-buildx-action": "cache-binary",
+	"actions/setup-go":           "cache",
+	"actions/setup-node":         "package-manager-cache",
 }
 
 // allowedBuildAction requires explicit cache opt-out wherever setup can restore files.
 func allowedBuildAction(action string, step *workflowStep) bool {
+	if action == "actions/checkout" {
+		repo := buildInput(step, "repository")
+		return (repo == "" || repo == "${{ github.repository }}") && buildInput(step, "ref") == "" && buildInput(step, "path") == ""
+	}
+	if action == uploadArtifactAction {
+		return literalArtifactName.MatchString(cmp.Or(buildInput(step, "name"), defaultArtifactName))
+	}
 	input, known := buildActions[action]
 	if !known || input == "" {
 		return known
@@ -593,35 +615,64 @@ func allowedBuildAction(action string, step *workflowStep) bool {
 	return buildInput(step, input) == "false" && (input == "cache" || buildInput(step, "cache") == "")
 }
 
-// upstreamJobIDs returns every runnable job ID in spec reachable through needs: from startID, in
-// discovery order, bounded by maxJobsPerFile without recursion (HISS-01, HISS-02).
+// upstreamJobIDs includes skipped needs. Their dependants can be skipped in
+// turn, so dropping even one such edge would make a dead signer look live.
 func upstreamJobIDs(spec *workflowSpec, startID string) []string {
-	start, ok := spec.Jobs[startID]
-	if !ok {
-		return nil
-	}
-	seen := make(map[string]bool, len(spec.Jobs))
-	queue := activeNeedIDs(spec, start.NeedIDs(), seen)
-	for i := 0; i < len(queue) && i < maxJobsPerFile; i++ {
+	seen := map[string]bool{startID: true}
+	queue := []string{startID}
+	for i := 0; i < len(queue) && i <= maxJobsPerFile; i++ {
 		job := spec.Jobs[queue[i]]
-		queue = append(queue, activeNeedIDs(spec, job.NeedIDs(), seen)...)
+		ids := job.NeedIDs()
+		for k := 0; k < len(ids) && k < maxJobsPerFile; k++ {
+			if !seen[ids[k]] {
+				seen[ids[k]] = true
+				queue = append(queue, ids[k])
+			}
+		}
 	}
-	return queue
+	return queue[1:]
 }
 
-// activeNeedIDs filters ids to runnable jobs of spec not yet in seen, marking each seen.
-func activeNeedIDs(spec *workflowSpec, ids []string, seen map[string]bool) []string {
-	var added []string
-	for i := 0; i < len(ids) && i < maxJobsPerFile; i++ {
-		id := ids[i]
-		job, exists := spec.Jobs[id]
-		if !exists || ghworkflow.NeverRuns(job.If) || seen[id] {
-			continue
-		}
-		seen[id] = true
-		added = append(added, id)
+// executionGap checks the job itself and its entire dependency chain.
+func executionGap(spec *workflowSpec, id string) string {
+	ids := append([]string{id}, upstreamJobIDs(spec, id)...)
+	if len(ids) > maxJobsPerFile {
+		return "job dependency chain exceeds the job limit"
 	}
-	return added
+	for i := 0; i < len(ids) && i < maxJobsPerFile; i++ {
+		job, ok := spec.Jobs[ids[i]]
+		switch {
+		case !ok:
+			return fmt.Sprintf("job %s is missing from needs", ids[i])
+		case !unconditional(job.If, job.ContinueOnError):
+			return fmt.Sprintf("job %s must run unconditionally and stop on error", ids[i])
+		case !validBuildNeeds(&job):
+			return fmt.Sprintf("job %s has unreadable needs", ids[i])
+		}
+	}
+	_, cycle := util.DependencyOrder(ids, func(id string) []string {
+		job := spec.Jobs[id]
+		return job.NeedIDs()
+	})
+	if len(cycle) != 0 {
+		return "job dependency cycle prevents execution"
+	}
+	return ""
+}
+
+// validBuildNeeds refuses malformed or truncated dependency lists.
+func validBuildNeeds(job *workflowJob) bool {
+	if job.Needs.Kind == 0 {
+		return true
+	}
+	ids := ghworkflow.StringList(&job.Needs)
+	return ids != nil && slices.Equal(job.NeedIDs(), ids)
+}
+
+// unconditional accepts the literal true in either workflow spelling.
+func unconditional(condition, continued string) bool {
+	expression, closed := ghworkflow.UnwrapExpression(condition)
+	return continued == "" && (condition == "" || closed && expression == "true")
 }
 
 // attestationIsolationGap returns the first local Level 3 requirement the files cannot show.
@@ -656,13 +707,16 @@ func (called reusableProvenance) signingGap(jobID string, job *workflowJob, call
 	if gap := called.uploadGap(name, jobID, caller.uploads); gap != "" {
 		return gap
 	}
+	if gap := executionGap(&called.spec, jobID); gap != "" {
+		return gap
+	}
 	if gap := permissionsIsolationGap(&called.spec, jobID); gap != "" {
 		return gap
 	}
 	if missing := missingSigningWrites(&job.Permissions, &called.spec.Permissions); missing != "" {
 		return "attestation job " + jobID + " does not grant " + missing
 	}
-	return caller.gap
+	return cmp.Or(caller.executionGap, caller.gap)
 }
 
 // signingSteps admits one download followed by provenance actions. Inspect the entire
@@ -718,7 +772,7 @@ func signingDownload(step *workflowStep) (name, dir, gap string) {
 		return "", "", "download requires a workspace subdirectory"
 	case len(step.With) != 2:
 		return "", "", "download permits only name and path"
-	case step.If != "" || step.ContinueOnError != "":
+	case !unconditional(step.If, step.ContinueOnError):
 		return "", "", "download must run unconditionally and stop on error"
 	}
 	return name, slashpath.Clean(dir), ""
@@ -727,6 +781,9 @@ func signingDownload(step *workflowStep) (name, dir, gap string) {
 // signingSubjects accepts paths only. Neither a digest nor a checksums file shows
 // where the subjects it identifies came from.
 func signingSubjects(step *workflowStep, dir string) string {
+	if !unconditional(step.If, step.ContinueOnError) {
+		return "attestation must run unconditionally and stop on error"
+	}
 	if _, ok := step.With["predicate-path"]; ok {
 		return "attestation specifies predicate-path instead of generating provenance"
 	}
@@ -780,13 +837,28 @@ func (called reusableProvenance) uploadGap(name, signer string, callerUploads []
 	id, source := called.matchingUpload(name, signer)
 	job := called.spec.Jobs[signer]
 	const missing = "download requires one matching upload from a direct needs job"
-	if source != nil && source.localAction != "" {
-		return fmt.Sprintf("%s. Local action %q may upload any name", missing, source.localAction)
+	if source != nil && source.opaqueAction != "" {
+		return called.opaqueUploadGap(id, source, missing)
 	}
 	if source == nil || source.name != name || !slices.Contains(job.NeedIDs(), id) {
 		return missing
 	}
 	return called.producerGap(id, source)
+}
+
+// opaqueUploadGap keeps the first import diagnostic for the producer,
+// including when the same action can also publish arbitrary artefacts.
+func (called reusableProvenance) opaqueUploadGap(id string, source *artifactUpload, missing string) string {
+	if strings.HasPrefix(source.opaqueAction, "./") {
+		return fmt.Sprintf("%s. Local action %q may upload any name", missing, source.opaqueAction)
+	}
+	for i := 0; i < len(called.jobs[id].uploads) && i < maxStepsPerJob; i++ {
+		upload := called.jobs[id].uploads[i]
+		if upload.opaqueAction == "" && upload.importAction != "" {
+			return fmt.Sprintf("build job imports cannot be ruled out for %q (unknown uploader %q)", upload.importAction, source.opaqueAction)
+		}
+	}
+	return fmt.Sprintf("unknown uploader %q may upload any name", source.opaqueAction)
 }
 
 // producerGap checks the runner and build evidence for the unique direct upload.
@@ -796,12 +868,55 @@ func (called reusableProvenance) producerGap(id string, source *artifactUpload) 
 		return "upload job uses a matrix"
 	case !hostedRunner(called.spec.Jobs[id].RunsOn):
 		return "upload job requires a GitHub-hosted runner"
-	case called.jobs[id].unknownCommand != "":
-		return fmt.Sprintf("build job may import external content via %q", called.jobs[id].unknownCommand)
+	case called.jobs[id].commandGap != "":
+		return called.jobs[id].commandGap
+	case called.jobs[id].operatorGap != "":
+		return called.jobs[id].operatorGap
 	case source.importAction != "":
 		return fmt.Sprintf("build job imports cannot be ruled out for %q", source.importAction)
 	case !source.built:
 		return "upload precedes any recognised build in its job"
+	}
+	job := called.spec.Jobs[id]
+	return uploadExecutionGap(&called.spec, &job)
+}
+
+// uploadExecutionGap requires the hosted Bash invocation. Explicit shell
+// templates and PowerShell have different line and error handling.
+func uploadExecutionGap(spec *workflowSpec, job *workflowJob) string {
+	if job.Env.Kind != 0 {
+		return "upload job declares env"
+	}
+	for i := 0; i < len(job.Steps) && i < maxStepsPerJob; i++ {
+		step := &job.Steps[i]
+		if ghworkflow.NeverRuns(step.If) {
+			continue
+		}
+		if !unconditional(step.If, step.ContinueOnError) || step.Env.Kind != 0 {
+			return "upload job step must run unconditionally, stop on error and omit env"
+		}
+		if gap := uploadStepGap(spec, job, step); gap != "" {
+			return gap
+		}
+	}
+	return ""
+}
+
+// uploadStepGap checks setup cache defaults even after the visible upload.
+func uploadStepGap(spec *workflowSpec, job *workflowJob, step *workflowStep) string {
+	if step.RunLine == 0 {
+		action := actionPath(step.Uses)
+		if strings.HasPrefix(action, "docker/setup-") && !allowedBuildAction(action, step) {
+			return fmt.Sprintf("build job imports cannot be ruled out for %q", action)
+		}
+		return ""
+	}
+	if ghworkflow.StepShellValue(spec, job, step) != "" || ghworkflow.StepShell(spec, job, step) != "bash" {
+		return "upload job requires the default bash shell"
+	}
+	dir := cmp.Or(step.WorkingDirectory, job.Defaults.Run.WorkingDirectory, spec.Defaults.Run.WorkingDirectory, ".")
+	if !checkoutPath(dir) {
+		return "upload job working directory must stay inside the checkout"
 	}
 	return ""
 }
@@ -820,7 +935,7 @@ func (called reusableProvenance) uploadsBefore(id, signer string) []artifactUplo
 	return uploads
 }
 
-// matchingUpload identifies the unique candidate or the local action that
+// matchingUpload identifies the unique candidate or the opaque action that
 // prevents proving uniqueness. Multiple matching uploads return no source.
 func (called reusableProvenance) matchingUpload(name, signer string) (owner string, source *artifactUpload) {
 	ids := ghworkflow.SortedJobIDs(called.spec.Jobs)
@@ -828,8 +943,8 @@ func (called reusableProvenance) matchingUpload(name, signer string) (owner stri
 		id := ids[i]
 		uploads := called.uploadsBefore(id, signer)
 		for k := 0; k < len(uploads) && k < maxStepsPerJob; k++ {
-			if uploads[k].localAction != "" {
-				return "", &uploads[k]
+			if uploads[k].opaqueAction != "" {
+				return id, &uploads[k]
 			}
 			if !uploadMayMatch(uploads[k].name, name) {
 				continue
@@ -941,18 +1056,16 @@ func (j *jobProvenance) readGoreleaserAction(ctx context.Context, repoPath strin
 
 // classifyBuildCommand distinguishes a build from an allowed preparation
 // command. Match complete words so an argument cannot stand in for a program.
-func classifyBuildCommand(fields []string) (builds, allowed bool) {
+func classifyBuildCommand(fields []string) (builds bool, gap string) {
 	for i := 0; i < len(buildCommands); i++ {
 		cmd := buildCommands[i]
 		if len(fields) < len(cmd.prefix) || !slices.Equal(fields[:len(cmd.prefix)], cmd.prefix) {
 			continue
 		}
-		if fields[0] == makeBinary && !runsMakeTarget(fields) {
-			return false, false
-		}
-		return cmd.builds, true
+		gap = cmd.argumentGap(fields[len(cmd.prefix):])
+		return cmd.builds && gap == "", gap
 	}
-	return false, false
+	return false, "Unrecognised command"
 }
 
 // attestsProvenance excludes SBOMs and requires an explicit SLSA type
@@ -991,55 +1104,144 @@ func (j *jobProvenance) readScript(fields []string) {
 	}
 }
 
-// readBuildCommand permits literal assignment prefixes such as GOOS=linux.
-// Check the original words too, since an assignment or argument can run a
-// substitution even when the program itself is recognised.
+// buildOperatorGap normalises newlines for the existing signing readers.
+// A failed left side of && can skip the build and still reach a later line
+// under bash -e. Only a final AND list makes step success imply every command ran.
+func buildOperatorGap(fields []string) string {
+	chained, ended := false, false
+	var gap string
+	for i := 0; i < len(fields) && i < maxRunScriptFields; i++ {
+		switch field := fields[i]; {
+		case field == "\n":
+			fields[i] = ";"
+			ended = chained
+		case ended:
+			gap = "build job has another command after an && list"
+		case field == "&&":
+			chained = true
+			if incompleteChain(fields, i) {
+				gap = "build job has an incomplete && list"
+			}
+		case commandSeparators[field]:
+			gap = fmt.Sprintf("build job uses unsupported operator %q", field)
+		}
+	}
+	return gap
+}
+
+// incompleteChain distinguishes a trailing operator from a complete AND list.
+func incompleteChain(fields []string, i int) bool {
+	return i == 0 || i+1 == len(fields) || commandSeparators[fields[i-1]] || fields[i+1] == "\n"
+}
+
+// readBuildCommand admits only literal Go target settings before the program.
+// Other environment variables may supply flags or replace the executable.
 func (j *jobProvenance) readBuildCommand(segment []string) {
 	if len(segment) == 0 {
 		return
 	}
 	start := 0
+	valid := true
 	for start < len(segment)-1 && start < maxRunScriptFields {
 		if _, _, ok := ShellAssignment(segment[start]); !ok {
 			break
 		}
+		valid = valid && buildAssignment.MatchString(segment[start])
 		start++
 	}
-	builds, allowed := classifyBuildCommand(segment[start:])
+	builds, gap := classifyBuildCommand(segment[start:])
+	if !valid {
+		gap = "Unsupported assignment"
+	}
 	j.built = j.built || builds
-	if j.unknownCommand == "" && (!allowed || !plainScriptLine(strings.Join(segment, " "))) {
-		j.unknownCommand = segment[start]
+	if j.commandGap == "" && gap != "" {
+		j.commandGap = fmt.Sprintf("build job may import external content via %q. %s", segment[start], gap)
 	}
 }
 
-// runsMakeTarget reports whether fields start with make running a target: a bare make, or one
-// that only prints, checks or describes (makeNoBuildOptions), builds nothing a step can be
-// sure of.
-func runsMakeTarget(fields []string) bool {
-	if len(fields) == 0 || commandName(fields[0]) != makeBinary {
-		return false
+// argumentGap counts operands only after consuming all flag values.
+// Report the flag name without echoing user-supplied values.
+func (cmd buildCommand) argumentGap(args []string) string {
+	if len(args) > maxRunScriptFields {
+		return "Too many arguments"
 	}
-	args := commandSegment(fields[1:])
-	value, target := false, false
+	operands := 0
 	for i := 0; i < len(args) && i < maxRunScriptFields; i++ {
-		switch arg := args[i]; {
-		case value:
-			value = false
-		case makeNoBuildOptions[arg]:
-			return false
-		case makeOptionTakesValue(args, i):
-			value = true
-		case !strings.HasPrefix(arg, "-") && !strings.Contains(arg, "="):
-			target = true
+		switch {
+		case strings.HasPrefix(args[i], "-"):
+			next, ok := cmd.option(args, i)
+			if !ok {
+				key, _, _ := strings.Cut(args[i], "=")
+				return fmt.Sprintf("Unsupported flag or value for %q", key)
+			}
+			i = next
+		case !cmd.operand(args[i]):
+			return "Unsupported operand"
+		case !strings.Contains(args[i], "="):
+			operands++
 		}
 	}
-	return target
+	return cmd.operandGap(operands)
 }
 
-// makeOptionTakesValue reports whether args[i] is a make option whose value is args[i+1]:
-// always for makeValueOptions, and for makeCountOptions when a count follows.
-func makeOptionTakesValue(args []string, i int) bool {
-	return makeValueOptions[args[i]] || makeCountOptions[args[i]] && i+1 < len(args) && isCount(args[i+1])
+// operandGap requires an explicit Make target and exactly one Docker context.
+func (cmd buildCommand) operandGap(count int) string {
+	switch {
+	case cmd.prefix[0] == makeBinary && count == 0:
+		return "Make requires a literal target"
+	case cmd.prefix[0] == "docker" && count != 1:
+		return "Docker requires one local context"
+	}
+	return ""
+}
+
+// option matches the whole flag, including the distinction between switches
+// and options with a separate or equals-delimited value.
+func (cmd buildCommand) option(args []string, i int) (int, bool) {
+	if slices.Contains(cmd.switches, args[i]) {
+		return i, true
+	}
+	key, value, attached := strings.Cut(args[i], "=")
+	if !slices.Contains(cmd.options, key) {
+		return i, false
+	}
+	if !attached {
+		i++
+		if i >= len(args) {
+			return i, false
+		}
+		value = args[i]
+	}
+	switch key {
+	case "-j", "-count":
+		return i, isCount(value)
+	case "-C", "-f", "--file":
+		return i, checkoutPath(value)
+	default:
+		return i, buildValue.MatchString(value) && !strings.Contains(value, "../")
+	}
+}
+
+// checkoutPath disallows absolute paths and any parent component.
+func checkoutPath(value string) bool {
+	return literalDownloadPath.MatchString(value) && !strings.Contains("/"+value+"/", "/../") && !strings.HasPrefix(value, "-")
+}
+
+// operand admits package paths, local Docker contexts or literal Make targets.
+func (cmd buildCommand) operand(value string) bool {
+	switch cmd.prefix[0] {
+	case "go":
+		return checkoutPath(value)
+	case "docker":
+		return checkoutPath(value) && (value == "." || strings.HasPrefix(value, "./"))
+	case makeBinary:
+		if version, ok := strings.CutPrefix(value, "VERSION="); ok {
+			return literalArtifactName.MatchString(version)
+		}
+		return checkoutPath(value)
+	default:
+		return false
+	}
 }
 
 // isCount reports whether field is a decimal count, such as the value of make -j.

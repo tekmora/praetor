@@ -113,7 +113,8 @@ func TestAuditSupplyChainFailsDeclarationsAboveTheMeasurement(t *testing.T) {
 			map[string]string{".github/workflows/release.yml": releaseSteps(directAttestation)},
 			supplyChainPolicy(3, false, false),
 			[]string{"declares SLSA Build Level 3 but the workflows reach Level 2 (.github/workflows/release.yml)",
-				"isolated reusable workflow", "direct needs", "explicit permissions", "id-token: write", "attestations: write", "without a matrix", "GitHub-hosted"}},
+				"isolated reusable workflow", "direct needs", "explicit permissions", "id-token: write", "attestations: write", "without a matrix", "GitHub-hosted",
+				"command and flag", "action allow-list", "default bash", "cache-image", "cache-binary", "docs/guides/releasing.md"}},
 		"Level 3 declared over a same-job reusable workflow": {
 			map[string]string{".github/workflows/release.yml": reusableReleaseCall, ".github/workflows/build.yml": sameJobReusableBuild},
 			supplyChainPolicy(3, false, false),

@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"math/rand/v2"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -208,21 +210,25 @@ func level3RunnerAndPinCases() map[string]isolationProvenanceCase {
 		return strings.Replace(base, action+"@"+signerPin, action+"@"+ref, 1)
 	}
 	return map[string]isolationProvenanceCase{
-		"shared persistent runner": {reusable: runners("self-hosted", "self-hosted"), level: SLSABuildL2, reason: sign},
-		"self-hosted signer":       {reusable: runners("ubuntu-latest", "self-hosted"), level: SLSABuildL2, reason: sign},
-		"self-hosted uploader":     {reusable: runners("self-hosted", "ubuntu-latest"), level: SLSABuildL2, reason: upload},
-		"custom uploader":          {reusable: runners("ubuntu-24.04-private", "ubuntu-latest"), level: SLSABuildL2, reason: upload},
-		"custom signer":            {reusable: runners("ubuntu-latest", "pool"), level: SLSABuildL2, reason: sign},
-		"mixed labels":             {reusable: runners("[ubuntu-latest, self-hosted]", "ubuntu-latest"), level: SLSABuildL2, reason: upload},
-		"runner group":             {reusable: runners("ubuntu-latest", "{group: local, labels: ubuntu-latest}"), level: SLSABuildL2, reason: sign},
-		"runner expression":        {reusable: runners("ubuntu-latest", "${{ inputs.runner }}"), level: SLSABuildL2, reason: sign},
-		"missing runner":           {reusable: strings.Replace(base, "    runs-on: ubuntu-latest\n", "", 1), level: SLSABuildL2, reason: upload},
-		"hosted runners":           {reusable: runners("[ubuntu-24.04]", "macos-15"), level: SLSABuildL3},
-		"hosted windows":           {reusable: runners("windows-2025", "ubuntu-22.04-arm"), level: SLSABuildL3},
-		"download main":            {reusable: ref("download-artifact", "main"), level: SLSABuildL2, reason: pin + "download-artifact"},
-		"signing branch":           {reusable: ref("attest-build-provenance", "release/next"), level: SLSABuildL2, reason: pin + "attest-build-provenance"},
-		"signing tag":              {reusable: ref("attest-build-provenance", "v4"), level: SLSABuildL2, reason: pin + "attest-build-provenance"},
-		"later short pin":          {reusable: base + strings.Replace(attestStep, signerPin, signerPin[:7], 1), level: SLSABuildL2, reason: pin + "attest-build-provenance"},
+		"shared persistent runner":  {reusable: runners("self-hosted", "self-hosted"), level: SLSABuildL2, reason: sign},
+		"self-hosted signer":        {reusable: runners("ubuntu-latest", "self-hosted"), level: SLSABuildL2, reason: sign},
+		"self-hosted uploader":      {reusable: runners("self-hosted", "ubuntu-latest"), level: SLSABuildL2, reason: upload},
+		"custom uploader":           {reusable: runners("ubuntu-24.04-private", "ubuntu-latest"), level: SLSABuildL2, reason: upload},
+		"custom signer":             {reusable: runners("ubuntu-latest", "pool"), level: SLSABuildL2, reason: sign},
+		"mixed labels":              {reusable: runners("[ubuntu-latest, self-hosted]", "ubuntu-latest"), level: SLSABuildL2, reason: upload},
+		"runner group":              {reusable: runners("ubuntu-latest", "{group: local, labels: ubuntu-latest}"), level: SLSABuildL2, reason: sign},
+		"runner expression":         {reusable: runners("ubuntu-latest", "${{ inputs.runner }}"), level: SLSABuildL2, reason: sign},
+		"missing runner":            {reusable: strings.Replace(base, "    runs-on: ubuntu-latest\n", "", 1), level: SLSABuildL2, reason: upload},
+		"hosted runners":            {reusable: runners("[ubuntu-24.04]", "macos-15"), level: SLSABuildL3},
+		"hosted windows signer":     {reusable: runners("ubuntu-22.04-arm", "windows-2025"), level: SLSABuildL3},
+		"hosted windows uploader":   {reusable: runners("windows-2025", "ubuntu-22.04-arm"), level: SLSABuildL2, reason: "upload job requires the default bash shell"},
+		"single label lists":        {reusable: runners("[ubuntu-latest]", "[macos-latest]"), level: SLSABuildL3},
+		"expression in runner list": {reusable: runners("[ubuntu-latest, '${{ inputs.label }}']", "[ubuntu-latest]"), level: SLSABuildL2, reason: upload},
+		"empty runner list":         {reusable: runners("[]", "[ubuntu-latest]"), level: SLSABuildL2, reason: upload},
+		"download main":             {reusable: ref("download-artifact", "main"), level: SLSABuildL2, reason: pin + "download-artifact"},
+		"signing branch":            {reusable: ref("attest-build-provenance", "release/next"), level: SLSABuildL2, reason: pin + "attest-build-provenance"},
+		"signing tag":               {reusable: ref("attest-build-provenance", "v4"), level: SLSABuildL2, reason: pin + "attest-build-provenance"},
+		"later short pin":           {reusable: base + strings.Replace(attestStep, signerPin, signerPin[:7], 1), level: SLSABuildL2, reason: pin + "attest-build-provenance"},
 	}
 }
 
@@ -616,7 +622,7 @@ func digestIsolatedWorkflow(outputs, buildSteps, digestExpr string) string {
 		"      - uses: actions/attest@" + signerPin + "\n        with:\n          subject-name: ghcr.io/acme/app\n          subject-digest: " + digestExpr + "\n"
 }
 
-// level3HistoricalIsolationCases keeps the original case names, including superseded Level 3 expectations.
+// level3HistoricalIsolationCases checks older digest and selector layouts against the current grammar.
 func level3HistoricalIsolationCases() map[string]isolationProvenanceCase {
 	digestBuild := func(digestExpr string) string {
 		return digestIsolatedWorkflow("    outputs:\n      digest: ${{ steps.push.outputs.digest }}\n",
@@ -641,26 +647,26 @@ func level3HistoricalIsolationCases() map[string]isolationProvenanceCase {
 		"      - run: make dist\n"+uploadDistStep,
 		downloadDistStep+"      - uses: actions/attest-build-provenance@"+signerPin+"\n        with:\n          subject-checksums: dist/checksums.txt\n",
 	)
-	disjointSibling := matrixDownload + "  logs:\n    permissions:\n      contents: read\n    runs-on: ubuntu-latest\n    steps:\n" +
-		"      - uses: actions/upload-artifact@v7\n        with:\n          name: logs-linux\n          path: logs\n"
+	disjointSibling := isolatedWorkflow("      - run: make dist\n"+uploadDistStep, downloadDistStep+attestStep) +
+		"  logs:\n    permissions: {}\n    runs-on: ubuntu-latest\n    steps:\n" + strings.Replace(uploadDistStep, "name: dist", "name: logs-linux", 1)
 	return map[string]isolationProvenanceCase{
 		"separate attest job consuming own build job artefact gives Level 3": {
 			reusable: isolatedWorkflow("      - run: GOOS=linux go build -o dist/app ./cmd/app\n"+uploadDistStep, downloadDistStep+attestStep), level: SLSABuildL3},
-		"GoReleaser build job and checkout plus SBOM in attest job gives Level 3": {
+		"GoReleaser build job and checkout plus SBOM in attest job stays Level 2": {
 			reusable: isolatedWorkflow(goreleaserStep+uploadDistStep,
 				"      - uses: actions/checkout@v7\n"+downloadDistStep+attestStep+"      - uses: actions/attest-sbom@v4\n        with:\n          subject-path: dist/*.tar.gz\n          sbom-path: dist/sbom.spdx.json\n"), level: SLSABuildL2, reason: "attestation job runs actions/checkout"},
-		"separate attest job consuming own build job digest output gives Level 3":                {reusable: digestBuild("${{ needs.build.outputs.digest }}"), level: SLSABuildL2, reason: "attestation requires only subject-path"},
-		"separate attest job consuming sha256-prefixed build job digest output gives Level 3":    {reusable: digestBuild("sha256:${{ needs.build.outputs.digest }}"), level: SLSABuildL2, reason: "attestation requires only subject-path"},
-		"separate attest job consuming push step digest output after build gives Level 3":        {reusable: pushStepDigest, level: SLSABuildL2, reason: "attestation requires only subject-path"},
-		"separate attest job downloading via needs output gives Level 3":                         {reusable: outputNameDownload, level: SLSABuildL2, reason: "download requires a literal artefact name"},
-		"separate attest job downloading matrix build artefacts by prefix pattern gives Level 3": {reusable: matrixDownload, level: SLSABuildL2, reason: "download requires a literal artefact name"},
-		"sibling job outside needs uploading non-matching prefix stays Level 3":                  {reusable: disjointSibling, level: SLSABuildL2, reason: "download requires a literal artefact name"},
-		"separate attest job attesting subject-checksums from own build job gives Level 3":       {reusable: checksumsAttest, level: SLSABuildL2, reason: "attestation requires only subject-path"},
+		"separate attest job consuming own build job digest output stays Level 2":                {reusable: digestBuild("${{ needs.build.outputs.digest }}"), level: SLSABuildL2, reason: "attestation requires only subject-path"},
+		"separate attest job consuming sha256-prefixed build job digest output stays Level 2":    {reusable: digestBuild("sha256:${{ needs.build.outputs.digest }}"), level: SLSABuildL2, reason: "attestation requires only subject-path"},
+		"separate attest job consuming push step digest output after build stays Level 2":        {reusable: pushStepDigest, level: SLSABuildL2, reason: "attestation requires only subject-path"},
+		"separate attest job downloading via needs output stays Level 2":                         {reusable: outputNameDownload, level: SLSABuildL2, reason: "download requires a literal artefact name"},
+		"separate attest job downloading matrix build artefacts by prefix pattern stays Level 2": {reusable: matrixDownload, level: SLSABuildL2, reason: "download requires a literal artefact name"},
+		"disjoint literal sibling stays Level 3":                                                 {reusable: disjointSibling, level: SLSABuildL3},
+		"separate attest job attesting subject-checksums from own build job stays Level 2":       {reusable: checksumsAttest, level: SLSABuildL2, reason: "attestation requires only subject-path"},
 		"workflow read permissions plus empty build permissions stay Level 3": {
 			reusable: "permissions:\n  contents: read\n" + strings.Replace(isolatedWorkflow("      - run: make dist\n"+uploadDistStep, downloadDistStep+attestStep),
 				"    permissions:\n      contents: read\n", "    permissions: {}\n", 1), level: SLSABuildL3},
-		"never-run extra step in attest job stays Level 3": {
-			reusable: isolatedWorkflow("      - run: make dist\n"+uploadDistStep, downloadDistStep+"      - if: false\n        run: echo skipped\n"+attestStep), level: SLSABuildL2, reason: "attestation job contains a run step"},
+		"never-run extra step still violates signer isolation": {
+			reusable: buildScriptWorkflow("make dist") + "      - if: false\n        run: echo skipped\n", level: SLSABuildL2, reason: "attestation job contains a run step"},
 	}
 }
 
@@ -846,32 +852,23 @@ func level3PermissionNegativeCases() map[string]isolationProvenanceCase {
 	}
 }
 
-// Keep the original prefix-collision fixtures even though the selector itself
-// now disqualifies them. Literal collisions are covered separately.
+// level3SiblingRaceNegativeCases uses a valid literal download so only the second upload disqualifies the call.
 func level3SiblingRaceNegativeCases() map[string]isolationProvenanceCase {
-	matrixBase := isolatedWorkflow(
-		"      - run: go build -o dist/app ./cmd/app\n      - uses: actions/upload-artifact@v7\n        with:\n          name: dist-${{ matrix.os }}\n          path: dist\n",
-		"      - uses: actions/download-artifact@"+signerPin+"\n        with:\n          pattern: dist-*\n          path: dist\n"+attestStep,
-	)
-	siblingRace := matrixBase + "  sibling:\n    permissions:\n      contents: read\n    runs-on: ubuntu-latest\n    steps:\n" +
-		"      - uses: actions/upload-artifact@v7\n        with:\n          name: dist-extra\n          path: dist\n"
-	unbuiltUpstream := "on:\n  workflow_call:\njobs:\n" +
-		"  prep:\n    permissions:\n      contents: read\n    runs-on: ubuntu-latest\n    steps:\n" +
-		"      - uses: actions/upload-artifact@v7\n        with:\n          name: dist-prep\n          path: dist\n" +
-		strings.TrimPrefix(strings.Replace(matrixBase, "    needs: [build]\n", "    needs: [prep, build]\n", 1), "on:\n  workflow_call:\njobs:\n")
-	callerReusable := "on:\n  push:\n    tags: ['v*']\njobs:\n  prep:\n    uses: ./.github/workflows/prep.yml\n  attest:\n    needs: [prep]\n    uses: ./.github/workflows/attest.yml\n"
-	prepReusable := "on:\n  workflow_call:\njobs:\n  stage:\n    runs-on: ubuntu-latest\n    steps:\n" +
-		"      - uses: actions/upload-artifact@v7\n        with:\n          name: dist-caller\n          path: dist\n"
-	callerRemote := "on:\n  push:\n    tags: ['v*']\njobs:\n  prep:\n    uses: acme/shared/.github/workflows/prep.yml@v1\n  attest:\n    uses: ./.github/workflows/attest.yml\n"
+	base := isolatedWorkflow("      - run: go build -o dist/app ./cmd/app\n"+uploadDistStep, downloadDistStep+attestStep)
+	siblingRace := base + "  sibling:\n    permissions: {}\n    runs-on: ubuntu-latest\n    steps:\n" + uploadDistStep
+	unbuiltUpstream := strings.Replace(siblingRace, "[build]", "[sibling, build]", 1)
+	callerReusable := reusableJob("./.github/workflows/attest.yml") + "  prep:\n    uses: ./.github/workflows/prep.yml\n"
+	prepReusable := calledWorkflow(uploadDistStep)
+	callerRemote := reusableJob("./.github/workflows/attest.yml") + "  prep:\n    uses: acme/shared/.github/workflows/prep.yml@v1\n"
 	return map[string]isolationProvenanceCase{
-		"sibling job outside needs uploading matching prefix races and gives Level 2": {
-			reusable: siblingRace, level: SLSABuildL2, reason: "download requires a literal artefact name"},
-		"upstream unbuilt job uploading matching prefix beside build job gives Level 2": {
-			reusable: unbuiltUpstream, level: SLSABuildL2, reason: "download requires a literal artefact name"},
-		"caller job calling local reusable workflow that uploads matching prefix gives Level 2": {
-			caller: callerReusable, reusable: matrixBase,
+		"sibling job outside needs uploading the same name races and gives Level 2": {
+			reusable: siblingRace, level: SLSABuildL2, reason: "download requires one matching upload from a direct needs job"},
+		"upstream unbuilt job uploading the same name beside build job gives Level 2": {
+			reusable: unbuiltUpstream, level: SLSABuildL2, reason: "download requires one matching upload from a direct needs job"},
+		"caller job calling local reusable workflow that uploads the same name gives Level 2": {
+			caller: callerReusable, reusable: base,
 			extraFiles: map[string]string{".github/workflows/prep.yml": prepReusable},
-			level:      SLSABuildL2, reason: "download requires a literal artefact name"},
+			level:      SLSABuildL2, reason: "another caller job may upload"},
 		"caller job calling remote reusable workflow before download-artifact gives Level 2": {
 			caller: callerRemote, reusable: isolatedWorkflow("      - run: make dist\n"+uploadDistStep, downloadDistStep+attestStep),
 			level: SLSABuildL2, reason: "another caller job may upload"},
@@ -1099,5 +1096,224 @@ func TestMeasureProvenanceSkipsWhatNeverRuns(t *testing.T) {
 				t.Fatalf("MeasureProvenance = %+v; want Level %d and signed=%t", got, tc.level, tc.signed)
 			}
 		})
+	}
+}
+
+// buildScriptWorkflow runs one script before the isolated handoff.
+func buildScriptWorkflow(script string) string {
+	return isolatedWorkflow("      - run: |\n          "+strings.ReplaceAll(script, "\n", "\n          ")+"\n"+uploadDistStep, downloadDistStep+attestStep)
+}
+
+// TestLevel3ClosedCommands refuses control flow, ambiguous operands and unlisted flags.
+func TestLevel3ClosedCommands(t *testing.T) {
+	for name, script := range map[string]string{
+		"dry run": "go build -n ./cmd/app", "unknown flag": "go build --unlisted .",
+		"or": "go test . || go build -o dist/app .", "semicolon": "go test .; go build .",
+		"background": "go build . & go test .", "pipe": "go build . | go test .",
+		"masked chain": "go test . && go build .\ngo test ./...",
+		"branch":       "if go test .; then go build .; fi", "loop": "for x in a; do go build .; done",
+		"while": "while go test .; do go build .; done", "subshell": "(go build .)",
+		"function": "f() { go build .; }", "exit": "exit 0\ngo build .",
+		"set": "set +e\ngo build .", "true": "go build . || true",
+		"make print": "make --just-print dist", "make outside": "make -C ../other dist",
+		"make flags": "make MAKEFLAGS=n dist", "make implicit flags": "MAKEFLAGS=n make dist",
+		"Go env": "GOFLAGS=-n go build .", "Go flag quotes": "go build '-n' .",
+		"missing value": "go build -o", "hidden flag": "go build -o -n .",
+		"cargo dry run": "cargo build --dry-run", "node dry run": "npm run build --dry-run",
+		"docker cache":  "docker build --cache-from type=gha .",
+		"buildx cache":  "docker buildx build --cache-from=type=gha .",
+		"export cache":  "docker buildx build --cache-to type=gha .",
+		"other context": "docker build --build-context x=https://example.org/repo .",
+		"remote":        "docker build https://example.org/repo", "outside": "docker build ../other",
+		"missing context": "docker build -t app", "missing target": "make -C dist",
+	} {
+		t.Run(name, func(t *testing.T) {
+			assertIsolationCase(t, isolationProvenanceCase{reusable: buildScriptWorkflow(script), level: SLSABuildL2, reason: "build job"})
+		})
+	}
+}
+
+// TestLevel3Execution checks the shell, execution conditions and complete needs graph.
+func TestLevel3Execution(t *testing.T) {
+	base := buildScriptWorkflow("go build .")
+	caller := reusableJob("./.github/workflows/attest.yml")
+	const shell = "upload job requires the default bash shell"
+	const skip = "  skip:\n    if: false\n    permissions: {}\n    runs-on: ubuntu-latest\n    steps: [{run: echo skipped}]\n"
+	const via = "  via:\n    needs: skip\n    permissions: {}\n    runs-on: ubuntu-latest\n    steps: [{run: echo via}]\n"
+	const job = "job "
+	change := func(from, to string) string { return strings.Replace(base, from, to, 1) }
+	for name, tc := range map[string]struct{ workflow, call, reason string }{
+		"step shell":       {change("- run:", "- shell: python\n        run:"), "", shell},
+		"job shell":        {change("  build:\n", "  build:\n    defaults: {run: {shell: bash}}\n"), "", shell},
+		"workflow shell":   {"defaults: {run: {shell: pwsh}}\n" + base, "", shell},
+		"windows join":     {strings.Replace(buildScriptWorkflow("go b\\\nuild ."), "ubuntu-latest", "[windows-latest]", 1), "", shell},
+		"container shell":  {change("  build:\n", "  build:\n    container: alpine\n"), "", shell},
+		"need":             {change("[build]", "[build, skip]") + skip, "", job + "skip"},
+		"transitive need":  {change("[build]", "[build, via]") + skip + via, "", job + "skip"},
+		"uploader need":    {change("  build:\n", "  build:\n    needs: skip\n") + skip, "", job + "skip"},
+		"caller need":      {base, caller + "    needs: via\n" + skip + via, job + "skip"},
+		"missing need":     {change("[build]", "[build, missing]"), "", job + "missing"},
+		"call condition":   {base, caller + "    if: github.ref\n", job + "provenance"},
+		"signer condition": {change("    needs:", "    if: always()\n    needs:"), "", job + "attest"},
+		"build condition":  {change("  build:\n", "  build:\n    if: inputs.run\n"), "", job + "build"},
+		"step condition":   {change("- run:", "- if: inputs.run\n        run:"), "", "upload job step"},
+		"step failure":     {change("- run:", "- continue-on-error: true\n        run:"), "", "upload job step"},
+		"job failure":      {change("  build:\n", "  build:\n    continue-on-error: true\n"), "", job + "build"},
+		"upload condition": {change(uploadDistStep, uploadDistStep+"        if: inputs.send\n"), "", "upload job step"},
+		"attest condition": {base + "        if: inputs.sign\n", "", "attestation must"},
+		"true literal":     {change("    needs:", "    if: ${{ true }}\n    needs:"), caller + "    if: true\n", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			want := isolationProvenanceCase{reusable: tc.workflow, caller: tc.call, level: SLSABuildL2, reason: tc.reason}
+			if tc.reason == "" {
+				want.level = SLSABuildL3
+			}
+			assertIsolationCase(t, want)
+		})
+	}
+}
+
+// TestLevel3PossibleUploaders distinguishes competing uploads from downstream jobs.
+func TestLevel3PossibleUploaders(t *testing.T) {
+	base := buildScriptWorkflow("go build .")
+	caller := reusableJob("./.github/workflows/attest.yml")
+	const sibling = "  other:\n    permissions: {}\n    runs-on: ubuntu-latest\n    steps:\n"
+	for _, action := range []string{"vendor/publish@v1", "actions/upload-artifact/merge@v4"} {
+		step := "      - uses: " + action + "\n"
+		for name, tc := range map[string]isolationProvenanceCase{
+			"sibling":      {reusable: base + sibling + step, level: SLSABuildL2, reason: "unknown uploader"},
+			"caller":       {caller: caller + sibling + step, reusable: base, level: SLSABuildL2, reason: "another caller job may upload"},
+			"after upload": {reusable: strings.Replace(base, uploadDistStep, uploadDistStep+step, 1), level: SLSABuildL2, reason: "unknown uploader"},
+			"downstream":   {reusable: base + sibling + step + "    needs: attest\n", level: SLSABuildL3},
+		} {
+			t.Run(action+"/"+name, func(t *testing.T) { assertIsolationCase(t, tc) })
+		}
+	}
+}
+
+// TestLevel3DockerSetupAndCheckout checks both independent cache opt-outs and checkout identity.
+func TestLevel3DockerSetupAndCheckout(t *testing.T) {
+	const qemu = "      - uses: docker/setup-qemu-action@v3\n"
+	const buildx = "      - uses: docker/setup-buildx-action@v4\n"
+	const imageOff = qemu + "        with: {cache-image: false}\n"
+	const binaryOff = buildx + "        with: {cache-binary: false}\n"
+	const checkout = "      - uses: actions/checkout@v7\n"
+	const build = "      - run: docker buildx build --platform linux/amd64 --output type=local,dest=dist .\n"
+	for name, tc := range map[string]struct{ steps, refused string }{
+		"both defaults":      {checkout + qemu + buildx, "docker/setup-qemu-action"},
+		"image default":      {checkout + qemu + binaryOff, "docker/setup-qemu-action"},
+		"binary default":     {checkout + imageOff + buildx, "docker/setup-buildx-action"},
+		"both disabled":      {checkout + imageOff + binaryOff, ""},
+		"foreign checkout":   {checkout + "        with: {repository: other/project, path: src}\n", "actions/checkout"},
+		"custom path":        {checkout + "        with: {path: src}\n", "actions/checkout"},
+		"custom ref":         {checkout + "        with: {ref: other}\n", "actions/checkout"},
+		"same repo":          {checkout + "        with: {repository: '${{ github.repository }}'}\n", ""},
+		"alternate spelling": {checkout + "        with: {REPOSITORY: other/project}\n", "actions/checkout"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			want := isolationProvenanceCase{reusable: isolatedWorkflow(tc.steps+build+uploadDistStep, downloadDistStep+attestStep), level: SLSABuildL3}
+			if tc.refused != "" {
+				want.level, want.reason = SLSABuildL2, fmt.Sprintf("build job imports cannot be ruled out for %q", tc.refused)
+			}
+			assertIsolationCase(t, want)
+		})
+	}
+}
+
+// Exercise the entire reader on 60 distinct edits per class, with reproducible values.
+func TestLevel3GeneratedMutations(t *testing.T) {
+	base := buildScriptWorkflow("go build .")
+	assertIsolationCase(t, isolationProvenanceCase{reusable: base, level: SLSABuildL3})
+	rng := rand.NewChaCha8([32]byte{21, 88, 9})
+	operators := [...]string{"||", ";", "|", "&"}
+	for i := 0; i < 60; i++ {
+		id := fmt.Sprintf("%d_%x", i, rng.Uint64())
+		edits := [...]struct{ class, from, to string }{
+			{"operator", "go build .", "go test ./pkg" + id + " " + operators[rng.Uint64()%4] + " go build ."},
+			{"flag", "go build .", "go build --unknown-" + id + " ."},
+			{"step", "      - run:", "      - run: ./prepare-" + id + "\n      - run:"},
+			{"action", uploadDistStep, uploadDistStep + "      - uses: vendor/action-" + id + "@v1\n"},
+			{"condition", "    needs:", "    if: inputs.run_" + id + "\n    needs:"},
+		}
+		for _, edit := range edits {
+			workflow := strings.Replace(base, edit.from, edit.to, 1)
+			got := measure(t, map[string]string{releaseWorkflow: reusableJob("./.github/workflows/attest.yml"), ".github/workflows/attest.yml": workflow})
+			if got.Level != SLSABuildL2 || len(got.Uncredited) != 1 || !strings.Contains(got.Uncredited[0], "because ") {
+				t.Errorf("%s %s: got %+v, want Level 2 with reason", edit.class, id, got)
+			}
+		}
+	}
+}
+
+// TestLevel3OrdinaryLayouts exercises common release commands and a disjoint SBOM.
+func TestLevel3OrdinaryLayouts(t *testing.T) {
+	for name, script := range map[string]string{
+		"Go binary": "go build -trimpath -o dist/app ./cmd/app",
+		"Go cross":  "GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o dist/app .",
+		"Go tests":  "go test -race ./... && go build -o dist/app .",
+		"npm":       "npm ci\nnpm run build", "pnpm": "pnpm run build", "yarn": "yarn build",
+		"Rust": "cargo build --locked --release", "Rust workspace": "cargo build --workspace --release --all-features",
+		"Docker": "docker build -t app:v1 .", "Buildx": "docker buildx build --platform linux/amd64 --output type=local,dest=dist .",
+		"GoReleaser": "goreleaser release --clean", "make": "make -C src -j 4 VERSION=1.2.3 dist",
+	} {
+		t.Run(name, func(t *testing.T) {
+			assertIsolationCase(t, isolationProvenanceCase{reusable: buildScriptWorkflow(script), level: SLSABuildL3})
+		})
+	}
+	sbom := strings.ReplaceAll(uploadDistStep, "dist", "sbom")
+	assertIsolationCase(t, isolationProvenanceCase{reusable: isolatedWorkflow("      - run: make dist\n"+sbom+uploadDistStep, downloadDistStep+attestStep), level: SLSABuildL3})
+}
+
+// TestProvenanceShippedWorkflows reads the shipped renderings and tagged generator calls.
+func TestProvenanceShippedWorkflows(t *testing.T) {
+	paths, err := filepath.Glob(engineRoot + "/templates/testdata/rendered/*/*.yml/*.yml")
+	if err != nil || len(paths) == 0 || len(paths) > maxTemplateFiles {
+		t.Fatalf("rendered workflows: %d, %v", len(paths), err)
+	}
+	for _, path := range paths {
+		got := measure(t, map[string]string{releaseWorkflow: readOptionalFile(t, path)})
+		if got.Level != 0 {
+			t.Errorf("%s: unexpected provenance %+v", path, got)
+		}
+	}
+	for _, generator := range []string{"generator_generic_slsa3.yml", "builder_go_slsa3.yml"} {
+		got := measure(t, map[string]string{releaseWorkflow: reusableJob(slsaGeneratorWorkflows + generator + "@v2.1.0")})
+		if got.Level != SLSABuildL3 {
+			t.Errorf("%s: %+v", generator, got)
+		}
+	}
+}
+
+// TestLevel3ClosedBoundaries covers malformed graphs and execution context overrides.
+func TestLevel3ClosedBoundaries(t *testing.T) {
+	base := buildScriptWorkflow("go build .")
+	replace := func(from, to string) string { return strings.Replace(base, from, to, 1) }
+	const cycle = "  check:\n    needs: check\n    permissions: {}\n    runs-on: ubuntu-latest\n    steps: [{run: echo check}]\n"
+	for name, tc := range map[string]struct{ workflow, reason string }{
+		"cycle":                     {replace("[build]", "[build, check]") + cycle, "job dependency cycle"},
+		"malformed need":            {replace("  build:\n", "  build:\n    needs: {foo: true}\n"), "job build has unreadable needs"},
+		"outside working directory": {replace("- run:", "- working-directory: ../src\n        run:"), "upload job working directory"},
+		"job env":                   {replace("  build:\n", "  build:\n    env: {GOFLAGS: -n}\n"), "upload job declares env"},
+		"step env":                  {replace("- run:", "- env: {GOFLAGS: -n}\n        run:"), "upload job step"},
+		"dry run reason":            {buildScriptWorkflow("go build -n ."), `build job may import external content via "go". Unsupported flag or value for "-n"`},
+		"late qemu default":         {replace(uploadDistStep, uploadDistStep+"      - uses: docker/setup-qemu-action@v3\n"), "build job imports"},
+		"late buildx default":       {replace(uploadDistStep, uploadDistStep+"      - uses: docker/setup-buildx-action@v4\n"), "build job imports"},
+		"trailing and":              {buildScriptWorkflow("go build . &&"), "build job has an incomplete"},
+		"unreadable earlier upload": {replace(uploadDistStep, strings.Replace(uploadDistStep, "name: dist", "name: sbom-${{ inputs.suffix }}", 1)+uploadDistStep), "build job imports"},
+		"quoted flag":               {buildScriptWorkflow("go build \"-n\" ."), "build job"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assertIsolationCase(t, isolationProvenanceCase{reusable: tc.workflow, level: SLSABuildL2, reason: tc.reason})
+		})
+	}
+}
+
+// TestLevel3GeneratorNeeds requires the generator call itself to be reachable.
+func TestLevel3GeneratorNeeds(t *testing.T) {
+	caller := reusableJob(slsaGeneratorWorkflows+"generator_generic_slsa3.yml@v2.1.0") +
+		"    needs: skip\n  skip:\n    if: false\n    runs-on: ubuntu-latest\n    steps: [{run: echo skipped}]\n"
+	got := measure(t, map[string]string{releaseWorkflow: caller})
+	if got.Level != SLSABuildL2 || !strings.Contains(strings.Join(got.Uncredited, " "), "job skip") {
+		t.Fatalf("generator with skipped need: %+v", got)
 	}
 }

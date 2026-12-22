@@ -1,3 +1,3 @@
 type: fixed
-title: Require GitHub-hosted build and signing jobs, pinned signing actions, explicit grants and a single isolated artefact handoff for local SLSA Build Level 3. Reject possible imports before upload and exclude untyped predicates from provenance credit.
+title: Require GitHub-hosted build and signing jobs, pinned signing actions, explicit grants and a single isolated artefact handoff for local SLSA Build Level 3. Require unconditional dependencies, default Bash build commands with listed flags, checkout of the same repository and explicit setup cache opt-outs. Reject unknown uploaders and untyped predicates. Allow a separate literal SBOM upload.
 breaking: true

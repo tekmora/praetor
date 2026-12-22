@@ -252,7 +252,7 @@ following checks fails. The audit reports the first unmet condition.
   checkout, cache, setup actions or other actions, even after signing. The calling job, the
   upload job and the signing job must each run without a matrix.
 - **Handoff.** Set the download's `name` and `path` to literal strings. Use no other inputs,
-  condition or `continue-on-error`. Download into a subdirectory of the workspace. A path
+  dynamic condition or `continue-on-error`. Download into a subdirectory of the workspace. A path
   such as `.` or `././` would let the signer cover the entire workspace. The name must
   match exactly one upload from a direct `needs` dependency in this reusable workflow.
   The audit compares names case-sensitively. For example, `Dist` and `dist` differ.
@@ -273,35 +273,67 @@ following checks fails. The audit reports the first unmet condition.
   over the caller workflow's block. If the job omits the block, the workflow must grant
   both writes. Omitting both blocks leaves the call at Level 2.
 
-The upload must follow a recognised build. Every runnable `run` step in the upload job
-must use only the commands below, including each command in a pipeline or a multi-line
-script. The audit names the first unrecognised command as a possible import. Use literal
-arguments and assignments such as `GOOS=linux`. Shell substitutions and dynamic targets
-leave the call at Level 2.
+### Level 3 workflow grammar
 
-| Purpose | Allowed commands |
+The audit gives local signing Level 3 only when the workflow shows an unconditional
+build before the matching upload. It checks workflow text. It cannot inspect a Make
+recipe, a package script, the contents of an archive or the machine that ran a job.
+For example, even `make lint` names a target. Review the recipe and verify the
+published artefact separately.
+
+| Scope | Accepted form |
 | :--- | :--- |
-| Build | `go build`, `cargo build`, `make` with a literal target, `docker build`, `docker buildx build`, `goreleaser build`, `goreleaser release` |
-| Package build | `npm run build`, `pnpm build`, `pnpm run build`, `yarn build`, `yarn run build` |
-| Preparation alone earns no build credit | `go test`, `npm ci` |
+| Caller, signer, uploader and all their transitive `needs` | Omit `if` or use literal `true` or `${{ true }}`. Omit `continue-on-error`. A skipped prerequisite can skip the entire chain. |
+| Upload and signing steps | Use the same unconditional form. Omit `env` from the upload job and its steps. |
+| Upload scripts | Use the hosted Linux or macOS default Bash shell. Omit `shell`, job and workflow `defaults.run.shell`, and containers. Keep working directories inside the checkout. Windows PowerShell scripts are outside this grammar. |
+| Control flow | Separate simple commands with newlines. A final line may chain commands with `&&`. A later command could mask a skipped build. Use separate steps for longer chains. |
+| Arguments | Use plain literal words. Only `GOOS`, `GOARCH` and `CGO_ENABLED` assignments may precede the command. Use relative paths without parent segments. |
 
-The audit checks command names without inspecting recipes or package scripts, so even
-`make lint` counts. Before the upload, use only these actions in the build job.
+Every runnable command in the upload job must match this command and flag allow-list.
+A value option takes one literal word, separated by a space or `=`. Omit unlisted
+flags, shell substitutions, pipes, semicolons, background commands, branches, loops
+and error recovery such as `|| true`. Put preparatory checks on their own lines.
+
+| Command | Switches | Value options and operands |
+| :--- | :--- | :--- |
+| `go build` | `-trimpath`, `-race`, `-v` | `-o`, `-tags`, package paths |
+| `go test` (preparation) | `-race`, `-v`, `-short` | `-count`, `-tags`, package paths |
+| `make` | None | `-C` inside the checkout, `-j` with a count, optional `VERSION=value` and at least one target |
+| `cargo build` | `--release`, `--locked`, `--workspace`, `--all-features`, `--no-default-features` | `-p`, `--package`, `--target`, `--features`, `--bin` |
+| `docker build`, `docker buildx build` | `--pull`, `--no-cache` | `-t`, `--tag`, `-f`, `--file`, `--target`, `--platform`, `-o`, `--output` and one local context (`.` or `./subdir`) |
+| `goreleaser build`, `goreleaser release` | `--clean` | None |
+| `npm ci` (preparation), `npm run build`, `pnpm build`, `pnpm run build`, `yarn build`, `yarn run build` | None | None |
+
+Use this action allow-list before the upload. A build command such as
+`go build -o dist/app .` must produce the files before the upload step.
 
 | Action | Required inputs |
 | :--- | :--- |
-| `actions/checkout` | None for this check |
+| `actions/checkout` | Omit `repository` or use `${{ github.repository }}`. Omit `ref` and `path` to use the default checkout. |
 | `actions/setup-go` | Set `cache: false` |
 | `actions/setup-node` | Set `package-manager-cache: false` and omit `cache` |
+| `docker/setup-qemu-action` | Set `cache-image: false` |
+| `docker/setup-buildx-action` | Set `cache-binary: false` |
+| `actions/upload-artifact` | Use a distinct literal name for an earlier upload, such as `sbom` before `dist`. |
 
-Any other action before upload can import files. This includes third-party setup and
-cache actions, `actions/download-artifact`, `docker/build-push-action` and
-`goreleaser/goreleaser-action`. Use a recognised build command from the table above.
+Use the Docker cache opt-outs throughout the upload job. Omit `--cache-from`,
+`--cache-to` and `--build-context`. Move unrecognised actions to a job that needs the
+signer, or to a caller job that needs the reusable call. A local action, an unknown
+remote action or `actions/upload-artifact/merge` could publish the same name from a
+parallel job. The audit also recognises the download and signing actions above and
+`actions/cache`, `actions/cache/restore` and `actions/cache/save` as non-uploaders.
+They still cannot precede the signed upload in the build job.
 
-See `TestMeasureProvenanceIsolatesLevel3SigningFromBuild`, `TestMeasureProvenanceUploaderActions`,
-`TestMeasureProvenanceBuildCommands`,
-`TestMeasureProvenanceNeedsAMakeTarget` and `TestMeasureProvenanceCountsACacheRestoreOfTheAttestedFiles` in
-`internal/forge/provenance_workflow_test.go` for accepted and rejected examples.
+Consumers should check the signing workflow as well as the repository. Replace the
+example owner, repository, archive and reusable workflow with the expected values.
+
+```bash
+gh attestation verify dist/app.tar.gz --repo owner/project \
+  --signer-workflow owner/project/.github/workflows/attest.yml
+```
+
+See `TestLevel3OrdinaryLayouts`, `TestLevel3ClosedCommands`, `TestLevel3Execution` and
+`TestLevel3PossibleUploaders` in `internal/forge/provenance_workflow_test.go`.
 
 The SLSA generator's `generator_generic_slsa3.yml` is credited Level 3 although the caller's job
 builds the artefacts and hands the generator their digests (`base64-subjects`), the shape that
@@ -313,19 +345,14 @@ checks; GitHub documents Level 3 for its attestation action only when the reusab
 attests also builds. The generator's repository states that it is no longer actively maintained
 and suggests GitHub artifact attestations instead.
 
-A workflow whose only trigger is `workflow_call` counts through the jobs that call it. Not
-credited, and named on the failure line: a reusable workflow in another repository, which a static
-read cannot open; the SLSA generator called by a branch or digest, since `slsa-verifier` accepts
-its provenance only from a tag; a reusable workflow called from a reusable workflow; and a
-reusable workflow of this repository whose attestation job shares its job with build or user steps
-or attests artefacts not produced by a build job of that reusable workflow.
+A workflow triggered only by `workflow_call` contributes evidence through its callers.
+The audit reports unreadable remote calls, unverified generator refs and nested local
+calls. It checks every workflow, including those without a tag trigger.
 
-A job or step whose `if:` is the literal `false` (or `${{ false }}`) contributes no build or
-signing evidence. The isolation check still inspects all declared signing steps and job
-grants. The audit treats other conditions as potentially runnable. A command an `echo` or `printf` prints does not
-run, so `echo cosign sign is todo` signs nothing (`TestMeasureProvenanceSkipsWhatNeverRuns`).
-Every workflow is measured, not only the ones a tag push starts, and the failure line names the
-one it read.
+A job or step with literal `if: false` or `if: ${{ false }}` contributes no build or
+signing evidence. A conditional signer can show a signing step without proving that
+it runs. Its call earns at most Level 2. The audit still checks every declared signer
+step and job grant. Text printed by `echo` or `printf` provides no signing evidence.
 
 `enforce_cosign` needs a `cosign sign`, `sign-blob`, `attest` or `attest-blob` step, or a
 GoReleaser release whose `signs`, `binary_signs` or `docker_signs` block runs cosign over some
