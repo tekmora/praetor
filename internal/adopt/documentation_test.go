@@ -592,7 +592,7 @@ func TestMergeDocumentationMakefileGNUReplay(t *testing.T) {
 	}
 	root := t.TempDir()
 	mustWrite(t, filepath.Join(root, makefileName), merged)
-	out, err := util.RunCommand(t.Context(), root, "make", "--no-print-directory", "-n", "docs-lint")
+	out, err := util.RunCommand(t.Context(), root, requireFixtureTool(t, "make"), "--no-print-directory", "-n", "docs-lint")
 	if err != nil {
 		t.Fatalf("GNU Make rejected unambiguous merged file: %s %v", out, err)
 	}
@@ -649,7 +649,7 @@ func TestAdoptionDocumentationAssetRejectsSymlink(t *testing.T) {
 	target := filepath.Join(t.TempDir(), "outside-package.json")
 	mustWrite(t, target, "preserve")
 	asset := filepath.Join(root, markdownassets.Directory, "package.json")
-	if err := os.MkdirAll(filepath.Dir(asset), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(asset), util.SecureDirPerm); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(target, asset); err != nil {

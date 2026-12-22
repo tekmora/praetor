@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -115,7 +114,7 @@ func TestVerificationMissingAndAmbiguousGatesFail(t *testing.T) {
 				t.Fatalf("missing gate claimed usable: %+v", plan)
 			}
 			mustWrite(t, filepath.Join(root, "Makefile"), buildMakefile(plan))
-			if _, err := util.RunCommand(t.Context(), root, "make", "--no-print-directory", "test"); err == nil {
+			if _, err := util.RunCommand(t.Context(), root, requireFixtureTool(t, "make"), "--no-print-directory", "test"); err == nil {
 				t.Fatal("unavailable test recipe succeeded")
 			}
 			text := verificationTestText(plan)
@@ -179,7 +178,7 @@ func TestVerificationCommandArgumentsRemainInertThroughMake(t *testing.T) {
 	command := append([]string{record}, arguments...)
 	plan := &VerificationPlan{Status: verificationDeclared, Build: [][]string{command}, Test: [][]string{command}}
 	mustWrite(t, filepath.Join(root, "Makefile"), "test:\n"+verificationRecipe(plan, plan.Test))
-	if out, err := util.RunCommand(t.Context(), root, "make", "--no-print-directory", "test"); err != nil {
+	if out, err := util.RunCommand(t.Context(), root, requireFixtureTool(t, "make"), "--no-print-directory", "test"); err != nil {
 		t.Fatalf("synthetic argv execution: %s %v", out, err)
 	}
 	if got := mustRead(t, filepath.Join(root, "received")); got != strings.Join(arguments, "\n")+"\n" {
@@ -197,17 +196,14 @@ func TestVerificationEmptyRecipesNeverSucceed(t *testing.T) {
 		root := t.TempDir()
 		plan := &VerificationPlan{Status: status, Build: [][]string{{}}, Test: [][]string{{}}}
 		mustWrite(t, filepath.Join(root, "Makefile"), buildMakefile(plan))
-		if _, err := util.RunCommand(t.Context(), root, "make", "--no-print-directory", "test"); err == nil {
+		if _, err := util.RunCommand(t.Context(), root, requireFixtureTool(t, "make"), "--no-print-directory", "test"); err == nil {
 			t.Fatalf("empty %s recipe succeeded", status)
 		}
 	}
 }
 
 func TestVerificationActualScaffoldBuildAndTestFailurePropagates(t *testing.T) {
-	makePath, err := exec.LookPath("make")
-	if err != nil {
-		t.Fatalf("make is required for scaffold execution: %v", err)
-	}
+	makePath := requireFixtureTool(t, "make")
 	for _, failure := range []string{"none", "build", "test", "audit", "caveman"} {
 		t.Run(failure, func(t *testing.T) {
 			root, plan := verificationFixture(t, map[string]string{
@@ -224,7 +220,7 @@ func TestVerificationActualScaffoldBuildAndTestFailurePropagates(t *testing.T) {
 				writeStub(t, stubs, cli, "printf '%s\\n' \"$*\" >> calls\n[ \"$1\" != '"+failure+"' ]\n")
 			}
 			writeStub(t, stubs, "gitleaks", "exit 0\n")
-			hermeticPath(t, stubs)
+			hermeticPath(t, stubs+string(os.PathListSeparator)+hookToolbox(t))
 			mustWrite(t, filepath.Join(root, "Makefile"), buildMakefile(plan))
 			// -j1 pins serial execution: this assertion compares an exact call order, and
 			// make inherits parallelism through MAKEFLAGS from whatever invoked the test.

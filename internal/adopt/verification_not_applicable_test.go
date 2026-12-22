@@ -7,7 +7,6 @@ package adopt
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -37,10 +36,7 @@ func TestAdoptRootWithoutBuildMarkerRefusesPlaceholderForm(t *testing.T) {
 // Positive: a root without build markers declares build and test targets not applicable,
 // verify-all runs the governance checks and exits 0, and AGENTS.md names the not-applicable targets.
 func TestAdoptRootWithoutBuildMarkerDeclaresTargetsNotApplicable(t *testing.T) {
-	makePath, err := exec.LookPath("make")
-	if err != nil {
-		t.Fatalf("make is required for scaffold execution: %v", err)
-	}
+	makePath := requireFixtureTool(t, "make")
 	root := newTestRepo(t, "no-build-marker-positive")
 	rep := adoptPlain(t, root, false)
 	wantReason := "no build system; verify-all checks agent context, caveman sources and audit."
@@ -113,10 +109,10 @@ func assertNotApplicableExecution(t *testing.T, root, makePath string) {
 	// checks and which a CI runner keeps outside git's directory: a stub answers for it.
 	writeStub(t, stubs, "node", "exit 0\n")
 	writeStub(t, stubs, "gitleaks", "exit 0\n")
-	// The adopted Makefile resolves the engine with "sh .config/lefthook/engine.sh", so the
-	// launcher's tools must stay reachable once hermeticPath narrows PATH to git's directory,
-	// which need not hold them (Praetor's own devcontainer keeps git in /usr/local/bin).
-	hermeticPath(t, stubs+string(os.PathListSeparator)+hookToolbox(t))
+	// Make can execute printf directly for the not-applicable recipes, without
+	// a shell to supply the builtin. Keep it alongside the launcher's tools.
+	tools := append([]string{"printf"}, hookToolNames...)
+	hermeticPath(t, stubs+string(os.PathListSeparator)+linkTools(t, tools...))
 	out, err := util.RunCommand(context.Background(), root, makePath, "--no-print-directory", "-j1", "verify-all")
 	if err != nil {
 		t.Fatalf("make verify-all failed: %v\noutput:\n%s", err, out)

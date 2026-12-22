@@ -320,7 +320,8 @@ func writeRemadeFixtureFiles(t *testing.T, dir string, files map[string]string) 
 		path := filepath.Join(dir, filepath.FromSlash(name))
 		mustWrite(t, path, body)
 		if strings.HasSuffix(name, ".sh") {
-			if err := os.Chmod(path, 0o755); err != nil {
+			// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission, go_file-permissions_rule-fileperm -- Make must execute this owner-only shell fixture
+			if err := os.Chmod(path, 0o700); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -365,7 +366,7 @@ func TestRemadeIncludeCasesMatchGNUMake(t *testing.T) {
 	gnuMake := testsupport.GNUMake(t)
 	testsupport.RequireGNUMakeShell(t, "cat", "chmod", "cp")
 	getDir := t.TempDir()
-	writeStub(t, getDir, "get", `for a in "$@"; do case "$a" in *s.*) base=$(basename "$a"); cp "$a" "${base#s.}";; esac; done`+"\n")
+	writeStub(t, getDir, "get", `for a in "$@"; do case "$a" in *s.*) base=${a##*/}; `+stubCopy(t)+` "$a" "${base#s.}";; esac; done`+"\n")
 	for _, tc := range remadeCases {
 		if runtime.GOOS == "windows" && tc.name == "makefile target remade" {
 			// HISS-21 stated skip: on the Windows runner GNU Make read the tracked text instead of

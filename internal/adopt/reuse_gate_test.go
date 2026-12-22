@@ -941,7 +941,8 @@ func TestAdopt_AdopterWithExistingReuseJob_NoSecondJobEmitted(t *testing.T) {
 
 // Positive: a temp repository with valid REUSE setup passes reuse lint using the local reuse tool.
 func TestEmittedReuseSteps_RunLocallyInTempRepo(t *testing.T) {
-	if _, err := exec.LookPath("reuse"); err != nil {
+	reuse, err := exec.LookPath("reuse")
+	if err != nil {
 		t.Skip("reuse tool not installed locally")
 	}
 	repoPath := newTestRepo(t, "temp-reuse-repo")
@@ -957,7 +958,7 @@ func TestEmittedReuseSteps_RunLocallyInTempRepo(t *testing.T) {
 	mainText := "// SPDX-FileCopyrightText: 2026 lusoris\n// SPDX-License-Identifier: MIT\n\npackage main\n"
 	mustWrite(t, filepath.Join(repoPath, "main.go"), mainText)
 
-	res, err := util.RunCommandBytes(t.Context(), repoPath, "reuse", util.MaxCommandOutputBytes, "lint")
+	res, err := util.RunCommandBytes(t.Context(), repoPath, reuse, util.MaxCommandOutputBytes, "lint")
 	output := append(res.Stdout, res.Stderr...)
 	if err != nil {
 		t.Fatalf("reuse lint failed on temp repo: %v\nOutput:\n%s", err, string(output))

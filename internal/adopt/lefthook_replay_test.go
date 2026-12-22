@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -181,14 +182,21 @@ func assertReplayReason(t *testing.T, name string, err error) {
 
 // printDump keeps shell syntax in recorded commands literal.
 func printDump(raw []byte) string {
-	return "printf '%s\\n' '" + strings.ReplaceAll(string(raw), "'", "'\\''") + "'\n"
+	return "printf '%s\\n' " + util.QuotePOSIXShellArg(string(raw)) + "\n"
+}
+
+// readDumpFile stops the stub on a failed read instead of matching empty input.
+func readDumpFile(t *testing.T, name string) string {
+	t.Helper()
+	return "contents=$(" + stubCat(t) + " " + util.QuotePOSIXShellArg(name) + ") || exit 23\n"
 }
 
 // stubAppend answers a second dump only when the exported copy contains the proposed job.
 func stubAppend(t *testing.T, initial []byte, guards ...string) {
 	t.Helper()
 	const edited = `{"pre-push":{"commands":{"docstrings":{"run":"` + alwaysRun + `","files":"` + alwaysFiles + `","use_stdin":true}}}}`
-	stubDump(t, strings.Join(guards, "\n")+"\ncase \"$(cat lefthook.yml)\" in *'"+alwaysRun+"'*) "+printDump([]byte(edited))+";; *) "+printDump(initial)+";; esac")
+	stubDump(t, strings.Join(guards, "\n")+"\n"+readDumpFile(t, lefthookFile)+
+		"case \"$contents\" in *'"+alwaysRun+"'*) "+printDump([]byte(edited))+";; *) "+printDump(initial)+";; esac")
 }
 
 // TestDocstringsRealPush checks the installed runner against a local bare remote.
@@ -244,7 +252,7 @@ func pushFixture(t *testing.T, ref string) string {
 		fixtureGit(t, root, "checkout", "main")
 	}
 	hooks := t.TempDir()
-	writeStub(t, hooks, "pre-push", "exec lefthook run pre-push \"$@\"\n")
+	writeStub(t, hooks, "pre-push", "exec "+stubLefthook(t)+" run pre-push \"$@\"\n")
 	fixtureGit(t, root, "config", "core.hooksPath", hooks)
 	return root
 }
@@ -256,24 +264,41 @@ func stubDump(t *testing.T, body string) {
 		t.Skip("POSIX shell dump fixture")
 	}
 	dir := t.TempDir()
-	writeStub(t, dir, "lefthook", "[ \"$*\" = 'dump --format=json' ] || exit 99\n"+body)
+	// Model a git exec directory without coreutils for every dump, including
+	// the replays that never call newTestRepo.
+	path := "PATH=" + util.QuotePOSIXShellArg(linkTools(t, "git")) + "\n"
+	writeStub(t, dir, "lefthook", path+"[ \"$*\" = 'dump --format=json' ] || exit 99\n"+body)
 	t.Setenv("LEFTHOOK_BIN", filepath.Join(dir, "lefthook"))
+}
+
+// TestDumpStubRejectsBareCat plants a working cat beside git's callers. The
+// dump must still fail to find it, even when git itself lives beside coreutils.
+func TestDumpStubRejectsBareCat(t *testing.T) {
+	dir := t.TempDir()
+	writeStub(t, dir, "cat", "exit 0\n")
+	hermeticPath(t, dir)
+	stubDump(t, "exec cat lefthook.yml\n")
+	_, err := util.RunCommandBytes(fixtureContext(t), dir, os.Getenv("LEFTHOOK_BIN"), util.MaxCommandOutputBytes, "dump", "--format=json")
+	if exit, ok := errors.AsType[*exec.ExitError](err); !ok || exit.ExitCode() != 127 {
+		t.Fatalf("want command not found for bare cat, got %v", err)
+	}
 }
 
 // TestPushDumpRefusals plants broken dumps and a merged hook that masks an edit.
 func TestPushDumpRefusals(t *testing.T) {
+	read := readDumpFile(t, lefthookFile)
 	for _, tc := range []struct{ name, body, want string }{
 		{"failure", "exit 17", "exit status 17"},
 		{"overflow", "printf '%1048577s' x", "output exceeds"},
-		{"timeout", "exec sleep 30", "deadline exceeded"},
-		{"post failure", `case "$(cat lefthook.yml)" in *docstrings*) exit 18;; *) echo '{"pre-push":{}}';; esac`, "exit status 18"},
+		{"timeout", "exec " + stubSleep(t) + " 30", "deadline exceeded"},
+		{"post failure", read + `case "$contents" in *docstrings*) exit 18;; *) echo '{"pre-push":{}}';; esac`, "exit status 18"},
 		{"malformed", "echo broken", "JSON"},
 		{"untrusted stdin", printDump([]byte(strings.Replace(string(recordedDumps(t)["unconditional"]), `"use_stdin":true`, `"use_stdin":"false"`, 1))), "non-plain"},
 		{"template", `echo '{"templates":{"files":"other"},"pre-push":{}}'`, "template"},
 		{"duplicate", `echo '{"pre-push":{},"pre-push":{}}'`, "JSON"},
 		{"missing", "", "lefthook"},
 		{"masked", `echo '{"pre-push":{}}'`, "commands/docstrings"},
-		{"changed", `case "$(cat lefthook.yml)" in *docstrings*) echo '{"pre-push":{"commands":{"docstrings":{"run":"cat","use_stdin":true}}}}';; *) echo '{"pre-push":{}}';; esac`, "commands/docstrings"},
+		{"changed", read + `case "$contents" in *docstrings*) echo '{"pre-push":{"commands":{"docstrings":{"run":"cat","use_stdin":true}}}}';; *) echo '{"pre-push":{}}';; esac`, "commands/docstrings"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stubDump(t, tc.body)
@@ -303,7 +328,7 @@ func TestPushIndexOnly(t *testing.T) {
 	}
 	fixtureGit(t, root, "add", "lefthook-local.yml")
 	mustWrite(t, local, "pre-push: [\n")
-	stubDump(t, "[ \"$(cat lefthook-local.yml)\" = '"+strings.TrimSpace(alwaysPush)+"' ] || exit 22\n"+printDump(recordedDumps(t)["unconditional"]))
+	stubDump(t, readDumpFile(t, "lefthook-local.yml")+"[ \"$contents\" = '"+strings.TrimSpace(alwaysPush)+"' ] || exit 22\n"+printDump(recordedDumps(t)["unconditional"]))
 	if edit, err := plan.prepare(t.Context(), root); err != nil || edit != nil {
 		t.Fatalf("index bytes lost: %s %v", edit, err)
 	}

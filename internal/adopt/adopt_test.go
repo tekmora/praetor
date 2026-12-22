@@ -43,11 +43,11 @@ func initTestGit(t *testing.T, dir string) {
 	t.Helper()
 	gitDir := filepath.Join(dir, ".git")
 	for _, sub := range []string{"objects", "refs"} {
-		if err := os.MkdirAll(filepath.Join(gitDir, sub), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Join(gitDir, sub), util.SecureDirPerm); err != nil {
 			t.Fatalf("mkdir .git/%s: %v", sub, err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o600); err != nil {
 		t.Fatalf("write HEAD: %v", err)
 	}
 }
@@ -81,22 +81,59 @@ func hermeticPath(t *testing.T, stubDir string) {
 // writeStub writes an executable shell stub named name into dir.
 func writeStub(t *testing.T, dir, name, body string) {
 	t.Helper()
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission, go_file-permissions_rule-fileperm -- only the owner may read, replace and execute the fixture script
 	if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body), 0o700); err != nil {
 		t.Fatalf("write stub %s: %v", name, err)
 	}
 }
 
-// stubMkdir resolves mkdir for a shell stub before hermeticPath narrows PATH. hermeticPath
-// keeps only git's directory, and that directory need not hold mkdir: inside a git hook
-// (the pre-push gate) git puts its exec-path first, so git resolves to /usr/lib/git-core,
-// and on macOS git lives in /usr/bin while mkdir lives in /bin.
-func stubMkdir(t *testing.T) string {
+// Resolve at package startup. Many stubs are built after newTestRepo has
+// narrowed PATH to git's directory, which can be git-core inside a hook.
+var (
+	stubCat      = stubCommand("cat")
+	stubChmod    = stubCommand("chmod")
+	stubCopy     = stubCommand("cp")
+	stubGit      = stubCommand("git")
+	stubLefthook = stubCommand("lefthook")
+	stubMkdir    = stubCommand("mkdir")
+	stubSleep    = stubCommand("sleep")
+)
+
+// fixtureTool also searches the standard POSIX tool directories when a
+// minimal starting PATH contains only Git and Go. Never widen the test PATH.
+func fixtureTool(name string) (string, error) {
+	path, err := exec.LookPath(name)
+	if !errors.Is(err, exec.ErrNotFound) || os.PathSeparator == '\\' {
+		return path, err
+	}
+	for _, dir := range filepath.SplitList(util.ScrubbedToolPath("/bin/sh")) {
+		if candidate, lookupErr := exec.LookPath(filepath.Join(dir, name)); lookupErr == nil {
+			return candidate, nil
+		}
+	}
+	return "", err
+}
+
+// requireFixtureTool fails before a missing tool can satisfy a negative assertion.
+func requireFixtureTool(t *testing.T, name string) string {
 	t.Helper()
-	path, err := exec.LookPath("mkdir")
+	path, err := fixtureTool(name)
 	if err != nil {
-		t.Skipf("mkdir required for the lefthook stub: %v", err)
+		t.Fatalf("fixture requires %s: %v", name, err)
 	}
 	return path
+}
+
+// stubCommand captures an executable now and quotes it for each shell stub.
+func stubCommand(name string) func(*testing.T) string {
+	path, err := fixtureTool(name)
+	return func(t *testing.T) string {
+		t.Helper()
+		if err != nil || !filepath.IsAbs(path) {
+			t.Skipf("shell stub requires an absolute path for %s: %q (%v)", name, path, err)
+		}
+		return util.QuotePOSIXShellArg(path)
+	}
 }
 
 // newTestRepo creates a hermetic leaf checkout named name under a fresh temp dir, whose
@@ -110,7 +147,7 @@ func newTestRepo(t *testing.T, name string) string {
 	writeStub(t, stubDir, "lefthook", "exit 1\n")
 	hermeticPath(t, stubDir)
 	repoPath := filepath.Join(t.TempDir(), name)
-	if err := os.MkdirAll(repoPath, 0o755); err != nil {
+	if err := os.MkdirAll(repoPath, util.SecureDirPerm); err != nil {
 		t.Fatalf("mkdir repo: %v", err)
 	}
 	initTestGit(t, repoPath)
@@ -120,10 +157,10 @@ func newTestRepo(t *testing.T, name string) string {
 
 func mustWrite(t *testing.T, path, content string) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), util.SecureDirPerm); err != nil {
 		t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
 	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatalf("write %s: %v", path, err)
 	}
 }
@@ -131,7 +168,7 @@ func mustWrite(t *testing.T, path, content string) {
 // restoreMode makes a deliberately unreadable fixture removable again by t.TempDir.
 func restoreMode(t *testing.T, path string) {
 	t.Helper()
-	if err := os.Chmod(path, 0o644); err != nil {
+	if err := os.Chmod(path, 0o600); err != nil {
 		t.Logf("restore mode of %s: %v", path, err)
 	}
 }
@@ -815,7 +852,7 @@ func TestAdopt_Positive_ExplicitFacetsAndSkipGitValidation(t *testing.T) {
 	writeStub(t, stubDir, "lefthook", "exit 1\n")
 	hermeticPath(t, stubDir)
 	repoPath := filepath.Join(t.TempDir(), "no-git")
-	if err := os.MkdirAll(repoPath, 0o755); err != nil {
+	if err := os.MkdirAll(repoPath, util.SecureDirPerm); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1195,7 +1232,7 @@ func TestAdoptionManifest_IdentityFromRemote(t *testing.T) {
 func TestAdoptionManifest_UnresolvedIdentityStaysEmpty(t *testing.T) {
 	requireGit(t)
 	repo := filepath.Join(t.TempDir(), "dev", "orphan")
-	if err := os.MkdirAll(repo, 0o755); err != nil {
+	if err := os.MkdirAll(repo, util.SecureDirPerm); err != nil {
 		t.Fatal(err)
 	}
 	initTestGit(t, repo)
@@ -1228,7 +1265,7 @@ func TestAdoptionManifest_UnresolvedIdentityStaysEmpty(t *testing.T) {
 func TestAdopt_UnresolvedIdentityCompletesWithoutGuessing(t *testing.T) {
 	requireGit(t)
 	repo := filepath.Join(t.TempDir(), "dev", "orphan")
-	if err := os.MkdirAll(repo, 0o755); err != nil {
+	if err := os.MkdirAll(repo, util.SecureDirPerm); err != nil {
 		t.Fatal(err)
 	}
 	initTestGit(t, repo)
@@ -1261,7 +1298,7 @@ func TestAdopt_UnresolvedIdentityCompletesWithoutGuessing(t *testing.T) {
 func TestAdoptionManifest_CheckoutLayoutIsNotIdentity(t *testing.T) {
 	requireGit(t)
 	repo := filepath.Join(t.TempDir(), "acme", "widget")
-	if err := os.MkdirAll(repo, 0o755); err != nil {
+	if err := os.MkdirAll(repo, util.SecureDirPerm); err != nil {
 		t.Fatal(err)
 	}
 	initTestGit(t, repo)
@@ -1285,7 +1322,7 @@ func TestAdoptionManifest_CheckoutLayoutIsNotIdentity(t *testing.T) {
 func TestAdopt_NoRemoteWritesNoGuessedPlatform(t *testing.T) {
 	requireGit(t)
 	repo := filepath.Join(t.TempDir(), "acme", "widget")
-	if err := os.MkdirAll(repo, 0o755); err != nil {
+	if err := os.MkdirAll(repo, util.SecureDirPerm); err != nil {
 		t.Fatal(err)
 	}
 	initTestGit(t, repo)
@@ -1343,7 +1380,7 @@ func findAdoptedText(t *testing.T, repo, text string) string {
 func TestAdopt_RerunCompletesOnceIdentityIsSet(t *testing.T) {
 	requireGit(t)
 	repo := filepath.Join(t.TempDir(), "dev", "orphan")
-	if err := os.MkdirAll(repo, 0o755); err != nil {
+	if err := os.MkdirAll(repo, util.SecureDirPerm); err != nil {
 		t.Fatal(err)
 	}
 	initTestGit(t, repo)
@@ -2146,13 +2183,13 @@ func TestAdopt_Hooks_Negative_LefthookInstallRefusesHooksPathOutsideManagedDir(t
 	stubDir := t.TempDir()
 	ran := filepath.Join(t.TempDir(), "lefthook-install-ran")
 	// The stub installs the hook where git says hooks live, like real lefthook does, and records that it ran.
-	writeStub(t, stubDir, "lefthook", "if [ \"$1\" = install ]; then : > '"+ran+"'; d=$(git rev-parse --git-path hooks) && '"+
-		stubMkdir(t)+"' -p \"$d\" && printf '#!/bin/sh\\n# lefthook stub\\n' > \"$d/pre-commit\"; fi\n")
+	writeStub(t, stubDir, "lefthook", "if [ \"$1\" = install ]; then : > "+util.QuotePOSIXShellArg(ran)+"; d=$("+stubGit(t)+" rev-parse --git-path hooks) && "+
+		stubMkdir(t)+" -p \"$d\" && printf '#!/bin/sh\\n# lefthook stub\\n' > \"$d/pre-commit\"; fi\n")
 	hermeticPath(t, stubDir)
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	repoPath := filepath.Join(t.TempDir(), "hookspath")
-	if err := os.MkdirAll(repoPath, 0o755); err != nil {
+	if err := os.MkdirAll(repoPath, util.SecureDirPerm); err != nil {
 		t.Fatal(err)
 	}
 	initTestGit(t, repoPath)
@@ -2296,7 +2333,7 @@ func TestAdopt_Hooks_Negative_HooksPathReadFailureClaimsNoValue(t *testing.T) {
 func TestAdopt_Hooks_GitlinkWorktreeUsesCommonHooksDir(t *testing.T) {
 	main := newTestRepo(t, "main-repo")
 	worktree := filepath.Join(t.TempDir(), "wt")
-	if err := os.MkdirAll(worktree, 0o755); err != nil {
+	if err := os.MkdirAll(worktree, util.SecureDirPerm); err != nil {
 		t.Fatal(err)
 	}
 	// Emulate `git worktree add`: a gitlink pointing at .git/worktrees/wt with commondir.

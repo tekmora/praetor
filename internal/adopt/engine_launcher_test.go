@@ -59,7 +59,7 @@ func (f *engineFixture) pathEngine() {
 func (f *engineFixture) cached(pin string) string {
 	f.t.Helper()
 	directory := filepath.Join(f.cache, "praetor", "engine", pin)
-	if err := os.MkdirAll(directory, 0o755); err != nil {
+	if err := os.MkdirAll(directory, util.SecureDirPerm); err != nil {
 		f.t.Fatal(err)
 	}
 	writeStub(f.t, directory, "standardsctl", "echo \"pinned-engine $*\"\n")
@@ -95,7 +95,12 @@ func lookShell() (string, error) {
 	return exec.LookPath("sh")
 }
 
-const installingGo = "mkdir -p \"$GOBIN\"\nprintf '#!/bin/sh\\necho \"installed-engine $*\"\\n' > \"$GOBIN/standardsctl\"\nchmod +x \"$GOBIN/standardsctl\"\n"
+// installingGo emulates installation into the launcher's temporary GOBIN.
+func installingGo(t *testing.T) string {
+	t.Helper()
+	return stubMkdir(t) + " -p \"$GOBIN\"\nprintf '#!/bin/sh\\necho \"installed-engine $*\"\\n' > \"$GOBIN/standardsctl\"\n" +
+		stubChmod(t) + " +x \"$GOBIN/standardsctl\"\n"
+}
 
 // Positive: a repository that pins an engine runs the pinned engine even when a different
 // praetorctl is first on PATH, and the output names neither.
@@ -115,7 +120,7 @@ func TestEngineLauncher_Positive_PinnedEngineWinsOverPath(t *testing.T) {
 func TestEngineLauncher_Positive_PraetorCommitInstallsPinnedEngine(t *testing.T) {
 	f := newEngineFixture(t)
 	f.pathEngine()
-	f.goStub(installingGo)
+	f.goStub(installingGo(t))
 	f.declare("gate.yml", "env:\n  PRAETOR_COMMIT: \""+engineCommitPin+"\"\n")
 	out, code := f.run()
 	if code != 0 || !strings.Contains(out, "installed-engine audit --offline") || strings.Contains(out, "path-engine") {
@@ -196,7 +201,7 @@ func TestEngineLauncher_Positive_PinSpellings(t *testing.T) {
 func TestEngineLauncher_Positive_InstallsOncePerPin(t *testing.T) {
 	f := newEngineFixture(t)
 	f.pathEngine()
-	f.goStub(installingGo)
+	f.goStub(installingGo(t))
 	f.declare("gate.yml", "env:\n  PRAETOR_REF: "+enginePin+"\n")
 	for i := range 2 {
 		if out, code := f.run(); code != 0 || !strings.Contains(out, "installed-engine audit --offline") || strings.Contains(out, "path-engine") {
@@ -222,7 +227,7 @@ func TestEngineLauncher_Positive_InstallsOncePerPin(t *testing.T) {
 func TestEngineLauncher_Boundary_ConcurrentColdInstalls(t *testing.T) {
 	f := newEngineFixture(t)
 	f.pathEngine()
-	f.goStub("sleep 1\n" + installingGo)
+	f.goStub(stubSleep(t) + " 1\n" + installingGo(t))
 	f.declare("gate.yml", "env:\n  PRAETOR_REF: "+enginePin+"\n")
 	job := "sh " + engineLauncherFile + " audit"
 	line := "for n in 1 2 3 4; do (" + job + " >\"out$n\" 2>&1; echo $? >\"code$n\") & done; wait"
@@ -282,7 +287,7 @@ func TestEngineLauncher_Negative_NoGoToolchainFailsClosed(t *testing.T) {
 // Boundary: an install that outlives the timeout is abandoned and fails the hook.
 func TestEngineLauncher_Boundary_InstallTimeout(t *testing.T) {
 	f := newEngineFixture(t)
-	f.goStub("sleep 30\n")
+	f.goStub(stubSleep(t) + " 30\n")
 	f.declare("gate.yml", "env:\n  PRAETOR_REF: "+enginePin+"\n")
 	start := time.Now()
 	out, code := f.run("PRAETOR_ENGINE_INSTALL_TIMEOUT=1")
@@ -432,7 +437,7 @@ func TestEngineLauncher_Negative_UnreadableWorkflowFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if chmodErr := os.Chmod(path, 0o644); chmodErr != nil && !os.IsNotExist(chmodErr) {
+		if chmodErr := os.Chmod(path, 0o600); chmodErr != nil && !os.IsNotExist(chmodErr) {
 			t.Log(chmodErr)
 		}
 	})
@@ -491,7 +496,7 @@ func TestEngineLauncher_Boundary_NoSleepSurvivesInstall(t *testing.T) {
 		t.Skip("POSIX shell stubs required: the toolbox links MSYS tools, which do not start from a link, and the stubs are shell scripts")
 	}
 	f := newEngineFixture(t)
-	f.goStub(installingGo)
+	f.goStub(installingGo(t))
 	f.declare("gate.yml", "env:\n  PRAETOR_REF: "+enginePin+"\n")
 	out, code := f.run("PRAETOR_ENGINE_INSTALL_TIMEOUT=299")
 	if code != 0 || !strings.Contains(out, "installed-engine audit --offline") {

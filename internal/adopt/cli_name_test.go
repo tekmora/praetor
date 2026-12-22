@@ -110,7 +110,7 @@ func linkTools(t *testing.T, names ...string) string {
 	t.Helper()
 	dir := t.TempDir()
 	for _, name := range names {
-		path, err := exec.LookPath(name)
+		path, err := fixtureTool(name)
 		if err != nil {
 			t.Skipf("%s required", name)
 		}
@@ -201,7 +201,7 @@ func TestLefthookGovernedCommand_Negative_FailsClosed(t *testing.T) {
 // go run fallback only ever fired inside Praetor's own checkout, where it hid a missing binary.
 func TestLefthookGovernedCommand_Boundary_SourceTreeIsNotABinary(t *testing.T) {
 	stubs, work := t.TempDir(), t.TempDir()
-	if err := os.MkdirAll(filepath.Join(work, "cmd", "standardsctl"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(work, "cmd", "standardsctl"), util.SecureDirPerm); err != nil {
 		t.Fatal(err)
 	}
 	log := filepath.Join(work, "calls.log")

@@ -211,6 +211,7 @@ func verifyMergeCheckPrePushExecutionOn(t *testing.T, isWindows bool) {
 	if isWindows {
 		t.Skip("merge-check pre-push runner executes POSIX shell scripts; unsupported on Windows (HISS-21)")
 	}
+	t.Setenv("PATH", linkTools(t, "sh", "tr"))
 	dir := t.TempDir()
 	enginePath := filepath.Join(dir, engineLauncherFile)
 	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a directory needs the owner search bit to hold entries

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -130,10 +129,7 @@ func TestAdoptCheckpointBundlePreservesNonDefaultPolicy(t *testing.T) {
 
 func TestAdoptCheckpointBundleRunsActualEvaluator(t *testing.T) {
 	// Capture the required interpreter before the Git fixture isolates PATH.
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Fatalf("checkpoint integration requires python3: %v", err)
-	}
+	python := requireFixtureTool(t, "python3")
 	session := checkpointSession(t, checkpointSourceFixture(t, false))
 	for _, name := range checkpointBundle {
 		data, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(name)))
@@ -146,9 +142,7 @@ func TestAdoptCheckpointBundleRunsActualEvaluator(t *testing.T) {
 	if err != nil || !ready {
 		t.Fatalf("actual source was not installed: ready=%v err=%v", ready, err)
 	}
-	if err := os.WriteFile(filepath.Join(session.repoPath, ".git", "HEAD"), []byte("ref: refs/heads/checkpoint/fixture\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, filepath.Join(session.repoPath, ".git", "HEAD"), "ref: refs/heads/checkpoint/fixture\n")
 	ctx, err := util.WithCommandEnvironment(t.Context(), withoutDetachedJobEnv(os.Environ()))
 	if err != nil {
 		t.Fatal(err)
