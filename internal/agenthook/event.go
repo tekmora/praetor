@@ -79,10 +79,12 @@ var ErrUnsupported = errors.New("unsupported hook client or event")
 // leaves them at their zero value; a dialect gains them only when it starts reading the
 // matching payload key, which keeps this an additive change for the existing dialects.
 type Canonical struct {
-	Event    Event
-	Tool     string
-	Command  string
-	FilePath string
+	Event Event
+	Tool  string
+	// ToolInput preserves pre-tool operands for client-independent forge checks.
+	ToolInput json.RawMessage
+	Command   string
+	FilePath  string
 	// FilePath is additive (H2): dialect.Decode does not populate it from a real payload
 	// yet (only pre-edit's normalised hand-off to checkpoint_scope.py sets it directly).
 	Workspaces []string

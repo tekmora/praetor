@@ -101,7 +101,7 @@ func ghPRValueFlag(word string) bool {
 		word = option
 	}
 	switch word {
-	case "-a", "--assignee", "--attach", "-B", "--base", "-b", "--body", "-F", "--body-file",
+	case "-t", "--title", "-R", "--repo", "-a", "--assignee", "--attach", "-B", "--base", "-b", "--body", "-F", "--body-file",
 		"-H", "--head", "-l", "--label", "-m", "--milestone", "-p", "--project",
 		"--recover", "-r", "--reviewer", "-T", "--template", "--hostname",
 		"--add-assignee", "--add-label", "--add-project", "--add-reviewer",

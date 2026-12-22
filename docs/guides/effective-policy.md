@@ -337,6 +337,7 @@ Every string passes the literal rule shared with the MCP registry
 | `clients.selected.<id>.permissions.manage` | `false` | boolean; `true` appends the listed grants to the client's own list and never removes or widens one |
 | `clients.selected.<id>.permissions.allow` | `[]` | at most 32 literals of up to 512 bytes, merged across layers |
 | `hooks.scope` | `governed` | `governed` guards repositories that carry `.standards.yaml`; `all` guards every workspace |
+| `hooks.refused_labels` | `[]` | up to 64 records with `name`, `reason` and optional `repo` in owner/name form. [Pre-tool label refusals](agent-hooks.md#refused-labels) apply even outside governed checkouts |
 | `hooks.command_policy.deny` | `[]` | at most 64 RE2 patterns of up to 512 bytes, compiled at load |
 | `hooks.merge.helper` | empty (off) | a command name or path consisting of one unquoted shell word without spaces; later layers replace it, including with empty to disable; refuses direct `gh pr merge` and names the helper |
 | `hooks.admission.enforce` | `false` | boolean; `true` refuses heavy commands outside `praetorctl admit` ([heavy-step admission](agent-hooks.md#heavy-step-admission)) |

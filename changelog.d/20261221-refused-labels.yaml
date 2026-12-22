@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: added
+title: Pre-tool hooks can refuse configured label additions and definitions in GitHub CLI and MCP calls while allowing reads and removals

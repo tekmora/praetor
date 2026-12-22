@@ -113,6 +113,11 @@ func judge(ctx context.Context, row Registration, canonical Canonical, in Invoca
 // judgeWorkspace applies checkout governance, environment checks and event policy.
 func judgeWorkspace(ctx context.Context, row Registration, canonical Canonical, in Invocation) Verdict {
 	root, verdict, ok := resolveGovernedRoot(ctx, row, canonical, in)
+	if row.Event == EventPreTool && verdict.Outcome != Deny {
+		if labels := evaluateRefusedLabels(ctx, canonical, root, in); labels.Outcome != Allow {
+			return labels
+		}
+	}
 	if !ok {
 		if verdict.Outcome == Deny {
 			return verdict

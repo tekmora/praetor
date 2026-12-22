@@ -156,6 +156,7 @@ func agyDecodeToolPayload(event Event, payload []byte) (agyPreToolPayload, Canon
 	return doc, canonical, nil
 }
 
+// agyDecodePreTool extracts command text or preserves structured operands for forge tools.
 func agyDecodePreTool(d Dialect, payload []byte) (Canonical, error) {
 	doc, canonical, err := agyDecodeToolPayload(EventPreTool, payload)
 	if err != nil {
@@ -169,7 +170,8 @@ func agyDecodePreTool(d Dialect, payload []byte) (Canonical, error) {
 	}
 	canonical.Tool = doc.ToolCall.Name
 	if !agyIsCommandTool(d, canonical.Tool) {
-		return canonical, nil // unclassified tool (or an edit tool: unverified, 3.5): allow
+		canonical.ToolInput = doc.ToolCall.Args
+		return canonical, nil
 	}
 	command, err := agyCommandOf(doc.ToolCall.Args)
 	if err != nil {

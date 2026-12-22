@@ -54,7 +54,7 @@ func (request ghAPIRequest) literalField(key string) (string, bool, error) {
 		if field.key != key {
 			continue
 		}
-		if found || field.typed && (strings.HasPrefix(field.value, "@") || prTitlePlaceholder.MatchString(field.value)) {
+		if found || field.indirect() {
 			return "", false, fmt.Errorf("gh api needs one literal %s field", key)
 		}
 		value, found = field.value, true
@@ -96,4 +96,9 @@ func graphqlTitleValue(request ghAPIRequest, input string) (string, error) {
 		return "", fmt.Errorf("invalid GraphQL title string: %w", err)
 	}
 	return title, nil
+}
+
+// indirect reports gh typed fields whose value is resolved from a file or repository.
+func (f ghAPIField) indirect() bool {
+	return f.typed && (strings.HasPrefix(f.value, "@") || prTitlePlaceholder.MatchString(f.value))
 }

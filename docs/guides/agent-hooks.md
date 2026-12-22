@@ -335,6 +335,26 @@ For `gh api`, reads of pull requests, comments and reviews pass. The hook checks
 
 An empty list disables this rule. There is no default cap. Settings-read failures refuse title writes by name. See `internal/agenthook/pr_title_limits.go`, `internal/agenthook/pr_title_shell.go`, `internal/agenthook/pr_title_api.go` and the tests `TestPRTitleLimitsRedirects`, `TestPRTitleLimitsDynamicAction`, `TestPRTitleLimitsReadCommands`, `TestPRTitleLimitsAPIFields`, `TestPRTitleLimitsGraphQL` and `TestPRTitleLimitsRepositoryOrder`.
 
+## Refused labels
+
+Set `hooks.refused_labels` in a fleet or workstation document to apply a rule wherever the pre-tool hook runs. A checkout can add rules in its own `.standards.yaml`. The built-in list is empty. For example, a project that records freezes in a release log can use
+
+```yaml
+hooks:
+  refused_labels:
+    - name: hold
+      reason: Record freezes in the release log.
+      repo: example/widget
+```
+
+Omit `repo` to cover every target. Names match whole labels without regard to case. The example allows `holding` and `on-hold` and refuses `gh pr edit 42 --add-label bug,HOLD` with the configured reason. Repository selection follows [the title rules](#pull-request-title-limits). REST paths and MCP repository arguments supply their own targets. An uncertain target keeps all matching refusals.
+
+Each list and the merged operator list accept up to 64 records. Each record requires a literal, nonblank name and reason of at most 1024 bytes each. A later operator layer can update the reason for the same repository and label. Empty lists retain earlier rules. Duplicate keys in one layer fail validation (`internal/config/refused_labels.go`).
+
+The hook checks issue and pull request creation (`--label` or `-l`), edits (`--add-label`), `gh label create`, REST label additions and replacements, and label fields on issue writes. Reads and removals pass this check. Use literal names such as `gh issue edit 42 --add-label 'needs review'`. The hook refuses unresolved label operands, opaque input on label endpoints and GraphQL `addLabelsToLabelable` mutations when a rule applies. It makes no forge request to resolve node IDs.
+
+For MCP, the native pre-tool event must reach `praetorctl hook <client> pre-tool`. The evaluator checks the tool suffix and structured arguments independently of the server name. A matcher limited to shell commands cannot deliver MCP events. See `internal/agenthook/registrations.go`, `TestRefusedLabelTools` and `TestRefusedLabelSelectedSettings`.
+
 ## Clock on every prompt
 
 Agents that estimate the time write wrong timestamps into ledgers and commit bodies, so

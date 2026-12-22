@@ -131,6 +131,8 @@ func (d Dialect) decodeNativeTool(event Event, object map[string]json.RawMessage
 		canonical.Command, err = commandOf(object)
 	} else if slices.Contains(d.optionalCommandTools, canonical.Tool) {
 		canonical.Command, err = optionalCommandOf(object)
+	} else {
+		canonical.ToolInput = object["tool_input"]
 	}
 	if err != nil {
 		return Canonical{}, err

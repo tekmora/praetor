@@ -81,13 +81,19 @@ func possiblePRTitleSegment(words []hiss.ShellCodeWord, command string) bool {
 	return mentionsPRTitleWrite(program.Value)
 }
 
-// possibleGHPRTitleWrite checks all words consumed while resolving the command,
-// including option values. An expansion can supply several positional words.
-func possibleGHPRTitleWrite(words []hiss.ShellCodeWord) bool {
+// ghSourceArgs retains raw spelling for flag and expansion checks in one segment.
+func ghSourceArgs(words []hiss.ShellCodeWord) []string {
 	args := make([]string, len(words))
 	for i := 0; i < len(words) && i < maxForgeTextWords; i++ {
 		args[i] = words[i].Text
 	}
+	return args
+}
+
+// possibleGHPRTitleWrite checks all words consumed while resolving the command,
+// including option values. An expansion can supply several positional words.
+func possibleGHPRTitleWrite(words []hiss.ShellCodeWord) bool {
+	args := ghSourceArgs(words)
 	subcmd, next, _ := nextGHPositional(args, 0)
 	if subcmd == "pr" {
 		action, after, _ := nextGHPositional(args, next)
