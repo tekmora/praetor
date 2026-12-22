@@ -85,9 +85,11 @@ func TestPolicyLayers(t *testing.T) {
 	}
 	writeLayer(t, filepath.Join(dir, "base.yml"), "extends: [.config/lefthook/nested.yml]\n")
 	writeLayer(t, filepath.Join(dir, "nested.yml"), "pre-push: {}\n")
+	writeLayer(t, filepath.Join(dir, "base.jsonc"), `{"pre-push": {"commands": {"guard": {}, /* repeated */ "guard": {}}}}`)
 	writeLayer(t, filepath.Join(root, "other.yml"), "{}\n")
 	for _, tc := range []struct{ name, path, refusal string }{
 		{"nested", ".config/lefthook/base.yml", ""},
+		{"duplicate JSONC key", ".config/lefthook/base.jsonc", `read ".config/lefthook/base.jsonc": duplicate JSON key "guard"`},
 		{"missing", ".config/lefthook/missing.yml", "missing Lefthook policy"},
 		{"outside", ".config/lefthook/../../other.yml", "unsafe Lefthook extension"},
 	} {

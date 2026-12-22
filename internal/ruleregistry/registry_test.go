@@ -327,7 +327,7 @@ func TestResolveHookExtensions(t *testing.T) {
 	}
 }
 
-// TestResolveHookLocalEvidence checks local declarations independently of remote policy and file suffix.
+// TestResolveHookLocalEvidence checks local declarations alongside remotes and legacy YAML layers.
 func TestResolveHookLocalEvidence(t *testing.T) {
 	const hook = "pre-push: {commands: {guard: {run: test}}}\n"
 	const remote = "remotes: [{git_url: https://example.invalid/hooks, configs: [.config/lefthook/remote.yml]}]\n"
@@ -335,7 +335,7 @@ func TestResolveHookLocalEvidence(t *testing.T) {
 		name, main, path, body string
 		want                   bool
 	}{
-		{"JSONC extension", "extends: [.config/lefthook/base.jsonc]\n", ".config/lefthook/base.jsonc", hook, true},
+		{"YAML in JSONC extension", "extends: [.config/lefthook/base.jsonc]\n", ".config/lefthook/base.jsonc", hook, true},
 		{"YAML in TOML extension", "extends: [.config/lefthook/base.toml]\n", ".config/lefthook/base.toml", hook, true},
 		{"malformed JSONC extension", "extends: [.config/lefthook/base.jsonc]\n" + hook, ".config/lefthook/base.jsonc", "[", false},
 		{"root with remotes", remote + hook, "", "", true},
@@ -350,6 +350,38 @@ func TestResolveHookLocalEvidence(t *testing.T) {
 			}
 			if err := resolveHook(t.Context(), root, "pre-push.guard"); (err == nil) != tc.want {
 				t.Fatalf("resolved = %v, want %v: %v", err == nil, tc.want, err)
+			}
+		})
+	}
+}
+
+// TestResolveHookPolicyFormats checks which hook a local extension actually declares.
+func TestResolveHookPolicyFormats(t *testing.T) {
+	const commented = `{
+		// Local checks
+		/* pre-commit */ "pre-push": {"commands": {"guard": {"run": "test"}}},
+	}`
+	const block = `{/* pre-commit */ "pre-push": {"commands": {"guard": {"run": "test"}}}}`
+	const duplicate = `{"pre-push": {"commands": {"guard": {}, /* repeated */ "guard": {}}}}`
+	for _, tc := range []struct {
+		name, suffix, body, pointer string
+		want                        bool
+	}{
+		{"JSONC comments and trailing comma", ".jsonc", commented, "pre-push.guard", true},
+		{"JSON comments and trailing comma", ".json", commented, "pre-push.guard", true},
+		{"block before key", ".jsonc", block, "pre-push.guard", true},
+		{"comment names no hook", ".jsonc", block, "pre-commit.guard", false},
+		{"duplicate command", ".jsonc", duplicate, "pre-push.guard", false},
+		{"TOML table", ".toml", "[pre-push.commands.guard]\nrun = 'test'\n", "pre-push.guard", true},
+		{"YAML keeps literal key", ".yaml", block, "pre-push.guard", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			path := ".config/lefthook/base" + tc.suffix
+			writeTestFile(t, root, "lefthook.yml", "extends: ["+path+"]\n")
+			writeTestFile(t, root, path, tc.body)
+			if err := resolveHook(t.Context(), root, tc.pointer); (err == nil) != tc.want {
+				t.Fatalf("%s resolved = %v, want %v: %v", tc.pointer, err == nil, tc.want, err)
 			}
 		})
 	}

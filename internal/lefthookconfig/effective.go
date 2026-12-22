@@ -14,12 +14,16 @@ import (
 	"github.com/cordanaLLM/praetor/internal/strictjson"
 )
 
+// hookJSONOptions gives policy layers and merged dumps the same bounds and case-sensitive keys.
+func hookJSONOptions() strictjson.Options {
+	return strictjson.Options{MaxBytes: contextopt.MaxSourceBytes, MaxDepth: MaxJobs*3 + 4, Names: strictjson.ExactNames}
+}
+
 // dumpJobs reads only the hook Lefthook actually produced. An empty hook is
 // distinct from one absent from the dump, and neither proves coverage.
 func dumpJobs(data []byte, hook string) ([]Job, bool, error) {
 	var config map[string]any
-	opts := strictjson.Options{MaxBytes: contextopt.MaxSourceBytes, MaxDepth: MaxJobs*3 + 4, Names: strictjson.ExactNames}
-	if err := strictjson.Decode(data, &config, opts); err != nil {
+	if err := strictjson.Decode(data, &config, hookJSONOptions()); err != nil {
 		return nil, false, fmt.Errorf("invalid lefthook dump JSON: %w", err)
 	}
 	if config == nil {

@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/cordanaLLM/praetor/internal/contextopt"
+	"github.com/cordanaLLM/praetor/internal/strictjson"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -118,7 +119,7 @@ func (in *Inspection) Inspect(ctx context.Context, root string, main []byte) err
 
 // PolicyLayers returns the root and its declared policy files for rule evidence.
 // Registry evidence requires all files and confines extensions to .config/lefthook/.
-// It reads local declarations as YAML regardless of suffix and never follows remotes.
+// It reads local declarations by suffix and never follows remotes.
 func PolicyLayers(ctx context.Context, root string) ([]map[string]any, error) {
 	in := Inspection{policy: true}
 	main, _, err := in.read(ctx, root, "lefthook.yml")
@@ -161,17 +162,11 @@ func (in *Inspection) read(ctx context.Context, root, path string) (map[string]a
 	}
 	if !in.policy {
 		in.files[path] = data
+		if !slices.Contains([]string{".yml", ".yaml", ".json", ".toml"}, filepath.Ext(path)) {
+			return nil, src.exists, fmt.Errorf("unsupported Lefthook configuration %q", path)
+		}
 	}
-	var parsed map[string]any
-	ext := filepath.Ext(path)
-	switch {
-	case in.policy, ext == ".yml", ext == ".yaml", ext == ".json":
-		err = util.DecodeYAMLDocument(data, &parsed, util.YAMLDocumentOptions{AllowEmpty: true})
-	case ext == ".toml":
-		err = util.DecodeTOML(path, data, &parsed)
-	default:
-		return nil, src.exists, fmt.Errorf("unsupported Lefthook configuration %q", path)
-	}
+	parsed, err := in.decodeLayer(path, data)
 	if err != nil {
 		return nil, src.exists, fmt.Errorf("read %q: %w", path, err)
 	}
@@ -179,6 +174,32 @@ func (in *Inspection) read(ctx context.Context, root, path string) (map[string]a
 		parsed = map[string]any{}
 	}
 	return parsed, src.exists, nil
+}
+
+// decodeLayer keeps the indexed inspection formats separate from rule evidence.
+// Legacy policy files can contain YAML under any suffix. A repeated JSON key
+// is conclusive even when YAML would treat an adjacent comment as part of the key.
+func (in *Inspection) decodeLayer(path string, data []byte) (map[string]any, error) {
+	var parsed map[string]any
+	ext := filepath.Ext(path)
+	switch {
+	case in.policy && (ext == ".json" || ext == ".jsonc"):
+		opts := hookJSONOptions()
+		opts.Dialect = strictjson.JSONC
+		opts.Messages.Duplicate = "duplicate JSON key %q"
+		err := strictjson.Decode(data, &parsed, opts)
+		if err == nil || errors.Is(err, strictjson.ErrDuplicate) {
+			return parsed, err
+		}
+	case ext == ".toml":
+		err := util.DecodeTOML(path, data, &parsed)
+		if err == nil || !in.policy {
+			return parsed, err
+		}
+	}
+	var layer map[string]any
+	err := util.DecodeYAMLDocument(data, &layer, util.YAMLDocumentOptions{AllowEmpty: true})
+	return layer, err
 }
 
 // Extensions mirrors Koanf's list-only lookup. A scalar extends names no files.

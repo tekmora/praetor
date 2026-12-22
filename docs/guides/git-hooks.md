@@ -929,6 +929,22 @@ sh .config/lefthook/engine.sh docstrings check --pre-push || exit $?
 
 If another check reads the same input, save the updates once and replay them to each check.
 
+### Hook declarations as rule evidence
+
+The rule registry resolves pointers such as `hook:pre-push.guard` in
+`lefthook.yml` and its local extensions under `.config/lefthook/`. It never
+fetches remotes. Use YAML for `.yml` and `.yaml`, TOML for `.toml` and JSONC
+for `.jsonc`. The registry also accepts comments and trailing commas in
+`.json`. Keep that file plain JSON for Lefthook 2.2.2, whose loader selects
+the JSONC parser only for `.jsonc`.
+
+For compatibility, the registry retries legacy YAML when JSONC or TOML
+parsing fails. A duplicate JSON key stops the lookup immediately. The layer
+error names the file and key, and the registry marks the pointer unresolved.
+These rules apply only to evidence. Adoption still refuses tracked `.jsonc`
+layers and remote configurations (`TestPolicyLayers`, `TestResolveHookPolicyFormats`,
+`TestResolveHookLocalEvidence`, `TestTrackedLayerRefusals`, `TestEffectiveHookRefusals`).
+
 ### Merge checks
 
 `standardsctl merge-check` (Order: engine-dropped-hunk-gate-20261027) enforces the fleet rule

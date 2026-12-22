@@ -2,4 +2,4 @@
 # SPDX-License-Identifier: EUPL-1.2
 
 type: fixed
-title: Adoption verifies pre-push docstring coverage with Lefthook’s merged configuration. Generated hooks check pushed refs even when HEAD has no matching files.
+title: Adoption verifies pre-push docstring coverage with Lefthook’s merged configuration. Generated hooks check pushed refs even when HEAD has no matching files. The rule registry resolves hooks in JSONC and TOML layers and rejects duplicate JSON keys.
