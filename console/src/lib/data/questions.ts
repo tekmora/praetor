@@ -525,6 +525,8 @@ function parseSuccessPayload(text: string, request: SubmitRequest): SubmitResult
 	const fresh = parseOptionalFreshQuestion(body);
 	const outcome = extractSuccessOutcome(body);
 	if (!outcome) throw new Error('Missing authoritative answer confirmation');
+	if (outcome.state === 'answered' && outcome.revision !== request.revision)
+		throw new Error('Answer revision mismatch');
 	if (outcome.state !== 'answered' || outcome.choiceId !== request.choiceId) {
 		return conflictResult(outcome, fresh);
 	}
@@ -566,7 +568,7 @@ async function postQuestionAnswer(
 }
 
 /** Compare the stored choice and revision with the interrupted submission. */
-function outcomeFromReadback(
+export function outcomeFromReadback(
 	entry: QuestionEntry,
 	request: SubmitRequest
 ): SubmitResult | undefined {

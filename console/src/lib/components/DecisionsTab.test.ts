@@ -223,7 +223,7 @@ test('while one submission is pending, other questions stay interactive and focu
 	);
 });
 
-test('401 on submit preserves selection, locks rows, and recovers when re-authenticated', async () => {
+test('401 on submit clears private rows and requires a fresh selection after sign-in', async () => {
 	const slot = await setupStatusSlot();
 	let authed = false;
 	const questions = new QuestionsStore({
@@ -242,36 +242,22 @@ test('401 on submit preserves selection, locks rows, and recovers when re-authen
 	const { container } = render(DecisionsTab, { slot, view, questions });
 
 	const rowAlpha = container.querySelector<HTMLElement>('[data-question-id="synthetic-q-alpha"]')!;
-	const rowBeta = container.querySelector<HTMLElement>('[data-question-id="synthetic-q-beta"]')!;
 	const alphaRadio = within(rowAlpha).getAllByRole('radio')[0] as HTMLInputElement;
-
 	await fireEvent.click(alphaRadio);
 	await fireEvent.click(within(rowAlpha).getByRole('button', { name: 'Submit answer' }));
-
 	await waitFor(() => expect(questions.signinRequired).toBe(true));
-	await waitFor(() =>
-		expect(within(rowAlpha).getByRole('status').textContent).toContain('Your session has ended.')
-	);
-	expect(alphaRadio.checked).toBe(true);
-	expect(rowAlpha.querySelector('fieldset')?.disabled).toBe(true);
-	expect(within(rowBeta).getAllByRole('radio')[0]?.matches(':disabled')).toBe(true);
-	expect(within(rowBeta).getByRole('status').textContent).toContain(
-		'Sign in to answer this question.'
-	);
-
+	expect(container.querySelector('[data-question-id]')).toBeNull();
 	authed = true;
 	await questions.refresh();
 	flushSync();
 	expect(questions.signinRequired).toBe(false);
-	expect(alphaRadio.checked).toBe(true);
-	const submitBtn = within(rowAlpha).getByRole('button', {
-		name: 'Submit answer'
-	}) as HTMLButtonElement;
-	expect(submitBtn.disabled).toBe(false);
-
-	await fireEvent.click(submitBtn);
+	const fresh = container.querySelector<HTMLElement>('[data-question-id="synthetic-q-alpha"]')!;
+	const radio = within(fresh).getAllByRole('radio')[0] as HTMLInputElement;
+	expect(radio.checked).toBe(false);
+	await fireEvent.click(radio);
+	await fireEvent.click(within(fresh).getByRole('button', { name: 'Submit answer' }));
 	await waitFor(() =>
-		expect(within(rowAlpha).getByRole('status').textContent).toContain(
+		expect(within(fresh).getByRole('status').textContent).toContain(
 			'Answer recorded: Alpha Morning.'
 		)
 	);

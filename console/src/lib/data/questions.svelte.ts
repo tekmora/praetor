@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Lusoris <lusoris@proton.me>
 // SPDX-License-Identifier: EUPL-1.2
 // In-memory reactive store for private operator questions. Never persisted to storage or URLs.
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import {
 	fetchQuestions,
+	outcomeFromReadback,
 	submitQuestionAnswer,
 	type Outcome,
 	type Question,
@@ -24,6 +26,28 @@ function matchesStoredRevision(question: Question, stored: StoredOutcome): boole
 	return stored.outcome.state === 'answered' && question.revision === stored.outcome.revision;
 }
 
+interface Retry {
+	prior: SubmitRequest;
+	request: SubmitRequest;
+}
+
+/** Compare a new selection with the interrupted write and the authoritative server row. */
+function reconcileChoice(entry: QuestionEntry, retry: Retry): SubmitResult | undefined {
+	const { prior, request } = retry;
+	const settled = outcomeFromReadback(entry, prior);
+	if (
+		settled?.kind === 'confirmed' &&
+		prior.revision === request.revision &&
+		prior.choiceId !== request.choiceId
+	)
+		return { kind: 'conflict', outcome: settled.outcome, question: entry.question };
+	const found = outcomeFromReadback(entry, request);
+	if (found) return found;
+	if (entry.outcome || !entry.question.choices.some((c) => c.id === request.choiceId))
+		throw new Error('Inconsistent answer state');
+	return undefined;
+}
+
 export class QuestionsStore {
 	items = $state<Question[]>([]);
 	error = $state<QuestionsError | undefined>(undefined);
@@ -35,6 +59,8 @@ export class QuestionsStore {
 	#outcomes = $state<Record<string, StoredOutcome>>({});
 	readonly options: QuestionsClientOptions;
 	#sequence = 0;
+	#uncertain = new SvelteMap<string, SubmitRequest>();
+	#writing = new SvelteSet<string>();
 	#loadController: AbortController | undefined;
 	#submitControllers: AbortController[] = [];
 
@@ -67,7 +93,26 @@ export class QuestionsStore {
 
 	/** Lock all answer controls after an authentication failure. */
 	requireSignin(): void {
+		this.#clearInbox();
 		this.authenticated = false;
+	}
+
+	/** Discard private state and prevent late responses from repopulating it. */
+	#clearInbox(): void {
+		this.abort();
+		this.items = [];
+		this.lastGoodAt = undefined;
+		this.#outcomes = {};
+		this.#uncertain.clear();
+		this.error = undefined;
+	}
+
+	/** Invalidate reads without cancelling unrelated submissions. */
+	#cancelRead(): void {
+		this.#sequence++;
+		this.loading = false;
+		this.#loadController?.abort();
+		this.#loadController = undefined;
 	}
 
 	/** Prefer a replacement question to applying an old answer to its revision. */
@@ -77,6 +122,8 @@ export class QuestionsStore {
 		outcome: Outcome,
 		fresh?: Question
 	): void {
+		if (!this.authenticated) return;
+		this.#cancelRead();
 		if (outcome.state === 'revised') {
 			if (fresh) {
 				this.#applyFreshQuestion(fresh);
@@ -140,7 +187,9 @@ export class QuestionsStore {
 		this.loading = false;
 		if (result.kind === 'cancelled') return;
 		if (result.kind === 'absent') {
-			if (!this.loaded) {
+			const hadData = this.loaded;
+			this.#clearInbox();
+			if (!hadData) {
 				this.absent = true;
 				this.error = undefined;
 			} else {
@@ -155,24 +204,49 @@ export class QuestionsStore {
 			this.#applyEntries(result.entries, now());
 			return;
 		}
-		if (result.error.kind === 'signin') this.authenticated = false;
+		if (result.error.kind === 'signin') this.requireSignin();
 		this.error = result.error;
 	}
 
-	/** Submit against the captured revision and retain the server outcome. */
+	/** A retry first reads the server. Only a matching open revision permits a new write. */
+	async #reconcile(retry: Retry, signal: AbortSignal): Promise<SubmitResult | undefined> {
+		const { request } = retry;
+		const result = await fetchQuestions(this.options, signal);
+		signal.throwIfAborted();
+		if (result.kind === 'error' && result.error.kind === 'signin')
+			return { kind: 'unauthenticated' };
+		if (result.kind !== 'ok') throw new Error('Answer status unavailable');
+		const matches = result.entries.filter((e) => e.question.id === request.questionId);
+		const entry = matches[0];
+		if (matches.length !== 1 || !entry?.nativeView) throw new Error('Missing unique question');
+		return reconcileChoice(entry, retry);
+	}
+
+	/** Keep the interrupted write across row unmounts and refuse concurrent sends for one ID. */
 	async submit(request: SubmitRequest, signal?: AbortSignal): Promise<SubmitResult> {
+		const id = request.questionId;
+		if (!this.authenticated) return { kind: 'unauthenticated' };
+		if (this.#writing.has(id)) throw new Error('Answer already in flight');
+		signal?.throwIfAborted();
 		const controller = new AbortController();
 		const onAbort = () => controller.abort();
-		if (signal?.aborted) controller.abort();
-		else signal?.addEventListener('abort', onAbort, { once: true });
+		signal?.addEventListener('abort', onAbort, { once: true });
 		this.#submitControllers.push(controller);
+		this.#writing.add(id);
 		try {
-			const result = await submitQuestionAnswer(request, this.options, controller.signal);
-			if (result.kind === 'unauthenticated') {
-				this.authenticated = false;
+			const prior = this.#uncertain.get(id);
+			let result = prior ? await this.#reconcile({ prior, request }, controller.signal) : undefined;
+			controller.signal.throwIfAborted();
+			if (!result) {
+				this.#uncertain.set(id, { ...request });
+				result = await submitQuestionAnswer(request, this.options, controller.signal);
 			}
+			controller.signal.throwIfAborted();
+			this.#uncertain.delete(id);
+			if (result.kind === 'unauthenticated') this.requireSignin();
 			return result;
 		} finally {
+			this.#writing.delete(id);
 			signal?.removeEventListener('abort', onAbort);
 			this.#submitControllers = this.#submitControllers.filter((c) => c !== controller);
 		}
@@ -180,10 +254,7 @@ export class QuestionsStore {
 
 	/** Invalidate outstanding reads when the view is disposed. */
 	abort(): void {
-		this.#sequence++;
-		this.loading = false;
-		this.#loadController?.abort();
-		this.#loadController = undefined;
+		this.#cancelRead();
 		for (const c of this.#submitControllers) c.abort();
 		this.#submitControllers = [];
 	}

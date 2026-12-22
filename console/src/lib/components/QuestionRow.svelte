@@ -215,7 +215,7 @@ accessible polite live status, and authoritative server-confirmed settlement.
 		if (!mounted) return;
 		if (result.kind === 'unauthenticated') {
 			phase = 'auth';
-			message = 'Your session has ended. Sign in again, then retry. Your selection is kept.';
+			message = 'Your session has ended. Sign in again to answer.';
 			message += notify(onAuthRequired);
 			return;
 		}
@@ -247,7 +247,8 @@ accessible polite live status, and authoritative server-confirmed settlement.
 		} catch {
 			if (mounted && question.id === sent.questionId && question.revision === sent.revision) {
 				phase = 'failed';
-				message = 'Could not confirm your answer. Your selection is kept. You can retry.';
+				message =
+					'Could not confirm your answer. Retry checks the server before sending again.';
 			}
 		} finally {
 			if (activeController === controller) activeController = undefined;

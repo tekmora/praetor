@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Lusoris <lusoris@proton.me>
 // SPDX-License-Identifier: EUPL-1.2
+import { QuestionsStore } from './questions.svelte.ts';
 import { expect, test, vi } from 'vitest';
 import {
 	QUESTIONS_URL,
@@ -497,4 +498,119 @@ test('a new native revision after response loss requires another selection', asy
 		question: { id: canonicalId, revision }
 	});
 	expect(methods).toEqual(['POST', 'GET']);
+});
+
+test('legacy confirmation cannot confirm the same choice at a different revision', async () => {
+	const req = { questionId: sampleQuestion.id, revision: 'rev-01', choiceId: 'win-a' };
+	await expect(
+		submitQuestionAnswer(req, {
+			fetchImpl: async () =>
+				jsonResponse({ state: 'answered', choiceId: 'win-a', revision: 'rev-02' })
+		})
+	).rejects.toThrow();
+});
+
+test.each([401, 403, 404])('HTTP %i drops previously loaded private data', async (status) => {
+	let denied = false;
+	const store = new QuestionsStore({
+		fetchImpl: async () =>
+			denied ? new Response(null, { status }) : jsonResponse({ questions: [canonicalAnswered] })
+	});
+	await store.refresh();
+	const previous = store.items[0]!;
+	expect(store.outcomeFor(previous)?.state).toBe('answered');
+	denied = true;
+	await store.refresh();
+	expect(store.items).toEqual([]);
+	expect(store.outcomeFor(previous)).toBeNull();
+	expect(store.loaded).toBe(false);
+	expect(store.signinRequired).toBe(status !== 404);
+});
+
+test.each(['replace', 'deny'])('a late GET cannot undo %s', async (operation) => {
+	let late = false;
+	const response = Promise.withResolvers<Response>();
+	const store = new QuestionsStore({
+		fetchImpl: async () => (late ? response.promise : jsonResponse({ questions: [sampleQuestion] }))
+	});
+	await store.refresh();
+	late = true;
+	const poll = store.refresh();
+	if (operation === 'deny') store.requireSignin();
+	else
+		store.recordOutcome(
+			sampleQuestion.id,
+			sampleQuestion.revision,
+			{ state: 'revised', revision: 'rev-02' },
+			{ ...sampleQuestion, revision: 'rev-02' }
+		);
+	response.resolve(jsonResponse({ questions: [sampleQuestion] }));
+	await poll;
+	expect(store.items.map((q) => q.revision)).toEqual(operation === 'deny' ? [] : ['rev-02']);
+	expect(store.loading).toBe(false);
+});
+
+test.each([true, false])(
+	'reconcile before a second POST after a lost response (abort %s)',
+	async (abort) => {
+		const methods: string[] = [];
+		const controller = new AbortController();
+		let offline = true;
+		const store = new QuestionsStore({
+			/** Simulate a committed write followed by loss of the response and first read. */
+			fetchImpl: async (_url, init) => {
+				methods.push(init?.method ?? 'GET');
+				if (offline) {
+					if (abort) controller.abort();
+					throw new Error('lost');
+				}
+				return jsonResponse({ questions: [canonicalAnswered] });
+			}
+		});
+		const request = {
+			questionId: canonicalId,
+			revision: canonicalRevision,
+			choiceId: canonicalChoiceId
+		};
+		await expect(store.submit(request, controller.signal)).rejects.toThrow();
+		offline = false;
+		const next = await store.submit({ ...request, choiceId: 'b' });
+		expect(next.kind).toBe('conflict');
+		expect(methods.filter((m) => m === 'POST')).toHaveLength(1);
+		expect(methods.at(-1)).toBe('GET');
+	}
+);
+
+test('retry waits for a unique pending row before issuing a new write', async () => {
+	const methods: string[] = [];
+	let pending = false;
+	const store = new QuestionsStore({
+		/** Keep the write ambiguous until the server confirms the revision is still open. */
+		fetchImpl: async (_url, init) => {
+			const method = init?.method ?? 'GET';
+			methods.push(method);
+			if (!pending) throw new Error('unreachable');
+			if (method === 'POST') return jsonResponse(canonicalConfirmed);
+			return jsonResponse({
+				questions: [
+					{
+						...canonicalQuestion,
+						state: 'pending',
+						row: { questionId: canonicalId, currentRevision: canonicalRevision, state: 'pending' }
+					}
+				]
+			});
+		}
+	});
+	const request = {
+		questionId: canonicalId,
+		revision: canonicalRevision,
+		choiceId: canonicalChoiceId
+	};
+	await expect(store.submit(request)).rejects.toThrow();
+	await expect(store.submit(request)).rejects.toThrow();
+	expect(methods).toEqual(['POST', 'GET', 'GET']);
+	pending = true;
+	await expect(store.submit(request)).resolves.toMatchObject({ kind: 'confirmed' });
+	expect(methods).toEqual(['POST', 'GET', 'GET', 'GET', 'POST']);
 });
