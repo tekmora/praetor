@@ -10,8 +10,10 @@ import (
 	"github.com/cordanaLLM/praetor/internal/testsupport"
 	"github.com/cordanaLLM/praetor/internal/toolpins"
 	"github.com/cordanaLLM/praetor/internal/util"
+	"github.com/cordanaLLM/praetor/tools/secrets"
 )
 
+// setupSecretsAdoptFixture commits a synthetic finding and optionally installs a scanner that reports it.
 func setupSecretsAdoptFixture(t *testing.T, withGitleaks bool) string {
 	t.Helper()
 	// Build the fake gitleaks before newTestRepo narrows PATH (hermeticPath): inside a git
@@ -20,7 +22,7 @@ func setupSecretsAdoptFixture(t *testing.T, withGitleaks bool) string {
 	if withGitleaks {
 		stubDir = t.TempDir()
 		payload := `[{"RuleID":"generic-api-key","File":"creds.py","StartLine":1,"Commit":"aaaa","Secret":"SYNTH-NEVER-SAVE","Fingerprint":"synth-adopt-fp"}]`
-		testsupport.BuildFakeGitleaks(t, stubDir, payload)
+		secrets.BuildHistoryScanner(t, stubDir, payload)
 	}
 	// The fixture commit must not read the developer's git configuration: a global
 	// commit.gpgsign needs gpg, which the hermetic PATH does not hold.
@@ -41,6 +43,21 @@ func setupSecretsAdoptFixture(t *testing.T, withGitleaks bool) string {
 		t.Setenv("PATH", stubDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	}
 	return repoPath
+}
+
+// TestAdopt_SecretsBaseline_MissingCanary rejects a successful scanner that saw no control.
+func TestAdopt_SecretsBaseline_MissingCanary(t *testing.T) {
+	stubDir := t.TempDir()
+	testsupport.BuildFakeGitleaks(t, stubDir)
+	repoPath := setupSecretsAdoptFixture(t, false)
+	t.Setenv("PATH", stubDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	rep, err := Adopt(t.Context(), readoptOptions(t, repoPath))
+	if err == nil || !strings.Contains(err.Error(), "synthetic generic-api-key canary not found") {
+		t.Fatalf("adoption error = %v, want missing canary", err)
+	}
+	if rep.BaselineStatus != "failed" {
+		t.Errorf("baseline status = %q, want failed", rep.BaselineStatus)
+	}
 }
 
 func TestAdopt_SecretsBaseline_FirstApplied(t *testing.T) {
