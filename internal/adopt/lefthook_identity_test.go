@@ -101,19 +101,20 @@ func TestAdopt_Positive_CRLFPriorLefthookMigratedAndActivated(t *testing.T) {
 	}
 }
 
-// Negative: an edited copy of an earlier rendering is not exact, so it is preserved and not
-// activated, exactly like any other configuration Praetor did not write.
+// Negative: an edited earlier rendering gains only the missing docstrings job. Its local
+// edit and old commands survive, and adoption never activates it.
 func TestAdopt_Negative_EditedPriorLefthookPreserved(t *testing.T) {
 	edited := string(readPriorLefthookFixtures(t)["root-go.lefthook.yml"]) + "# local edit\n"
 	repoPath, rep := adoptLefthookFixture(t, "edited-prior", edited, false)
-	if got := mustRead(t, filepath.Join(repoPath, lefthookFile)); got != edited {
-		t.Fatal("an edited configuration was rewritten")
+	if got := mustRead(t, filepath.Join(repoPath, lefthookFile)); strings.Replace(got, lefthookDocstringsJob(), "", 1) != edited ||
+		!strings.Contains(got, lefthookDocstringsJob()) {
+		t.Fatal("expected only the docstrings job to be added to the edited configuration")
 	}
 	if fileExists(filepath.Join(repoPath, ".git", "hooks", preCommitHook)) {
 		t.Fatal("an edited configuration was activated")
 	}
-	if !hasAction(rep, lefthookFile, actionSkip) {
-		t.Fatalf("expected the not-generated skip, got %v", rep.ActionDetails)
+	if !hasAction(rep, lefthookFile, actionMerge) {
+		t.Fatalf("expected the docstrings merge, got %v", rep.ActionDetails)
 	}
 }
 
@@ -393,19 +394,20 @@ func assertKeptNotCanonical(t *testing.T, body, want string) {
 	}
 }
 
-// Boundary: extends is recognised as a string, as a list and with a ./ prefix. A different
+// Boundary: extends accepts lists with a ./ prefix and ignores scalars. A different
 // extends target, a configuration missing one generated job and one that does not parse are
 // kept, each reason saying why; a long job list is counted and truncated.
 func TestClassifyLefthookConfig_Boundary_ExtendsAndJobDeltaEdges(t *testing.T) {
 	current := buildLefthookYAML()
 	for _, body := range []string{
-		"extends: .config/lefthook/praetor.yml\n",
+		"extends: [.config/lefthook/praetor.yml]\n",
 		"extends:\n  - other.yml\n  - ./.config/lefthook/praetor.yml\n",
 	} {
 		if got := classifyLefthookConfig([]byte(body), lefthookShape{languages: lefthookJobLanguages}); !got.canonical || got.reason == "" {
 			t.Errorf("extends not recognised in %q: %+v", body, got)
 		}
 	}
+	assertKeptNotCanonical(t, "extends: .config/lefthook/praetor.yml\n", lacksAllGeneratedJobs())
 	assertKeptNotCanonical(t, "extends:\n  - .config/lefthook/other.yml\n", lacksAllGeneratedJobs())
 	missingOne := strings.Replace(current, "    gate:\n", "    gate-renamed:\n", 1) + "extra:\n  commands:\n    x:\n      run: 'true'\n"
 	assertKeptNotCanonical(t, missingOne, "It lacks 1 generated jobs (pre-push/commands/gate) and adds 2 (extra/commands/x, pre-push/commands/gate-renamed).")

@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: fixed
+title: Adoption checks the entire merged Lefthook job before crediting pre-push docstring coverage and warns when arguments, environment overrides or a wrapper can change the check.

@@ -2,10 +2,14 @@ package adopt
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
+	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/lefthookconfig"
 	"go.yaml.in/yaml/v3"
 )
@@ -26,7 +30,7 @@ const (
 // before the current template, keyed to what produced them. Like isLegacyVerificationMakefile,
 // only these texts are recognised, in either consistent line-ending style: adoption migrates
 // them to the current rendering instead of treating its own earlier output as foreign and
-// leaving it unfixed forever (BUG-859). An edited copy matches no digest and stays untouched.
+// leaving it unfixed forever (BUG-859). Edited copies follow the repository-owned merge path.
 // The files under testdata/lefthook reproduce each digest (lefthook_identity_test.go). The
 // "Go jobs in every repository" pair carried the Go jobs whatever the repository's languages
 // (#568); the "online pre-commit audit" entries, one per language set with and without
@@ -215,15 +219,25 @@ func isCurrentLefthookConfig(data []byte, shape lefthookShape) bool {
 	return matchCurrentLefthook(data, shape).exact
 }
 
-// readExistingLefthook returns the bytes of lefthook.yml and whether it exists.
-func (s *adoptSession) readExistingLefthook() ([]byte, bool, error) {
-	full, err := repoFile(s.repoPath, lefthookFile)
-	if err != nil || !fileExists(full) {
-		return nil, false, err
+// readExistingLefthook leaves nonregular roots opaque (nil, true) so neither
+// adoption nor its preview follows a symlink or tries to read a special file.
+func (s *adoptSession) readExistingLefthook(ctx context.Context) ([]byte, bool, error) {
+	info, err := os.Lstat(filepath.Join(s.repoPath, lefthookFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
 	}
-	data, err := readRepoFile(full)
 	if err != nil {
 		return nil, false, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, true, nil
+	}
+	data, err := contextopt.ReadSnapshot(ctx, filepath.Join(s.repoPath, lefthookFile))
+	if err != nil {
+		return nil, false, err
+	}
+	if data == nil {
+		data = []byte{}
 	}
 	return data, true, nil
 }
@@ -284,7 +298,8 @@ func classifyLefthookConfig(existing []byte, shape lefthookShape) lefthookIdenti
 	}
 	missing, extra := lefthookJobDelta(lefthookJobs(parsed), shape)
 	return lefthookIdentity{reason: "existing lefthook.yml differs from the scaffold adoption writes and is no earlier " +
-		"Praetor rendering; kept, --force included, and not activated. " + describeLefthookJobDelta(missing, extra) +
+		"Praetor rendering; kept, --force included, and not activated. Comparing job names in the root file only: " +
+		describeLefthookJobDelta(missing, extra) +
 		" Merge the generated jobs by hand, or " + lefthookRegenerateHint}
 }
 
@@ -352,7 +367,7 @@ func renderedLefthookJobs(rendering string) map[string]bool {
 // extendsCanonicalPolicy reports whether a parsed configuration pulls in the canonical policy,
 // through extends or through the configs of a remotes entry (.config/lefthook/README.md).
 func extendsCanonicalPolicy(parsed map[string]any) bool {
-	if namesCanonicalPolicy(parsed["extends"]) {
+	if namesCanonicalPolicy(lefthookconfig.Extensions(parsed)) {
 		return true
 	}
 	remotes, isList := parsed["remotes"].([]any)

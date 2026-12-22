@@ -256,6 +256,7 @@ func fixtureRegistry(t *testing.T) string {
 func writeTestFile(t *testing.T, root, relative, data string) {
 	t.Helper()
 	path := filepath.Join(root, filepath.FromSlash(relative))
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a fixture directory needs the owner search bit; 0o700 is least privilege
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -294,4 +295,62 @@ func operationalDocument(count int) string {
 	}
 	builder.WriteString("\n## Text Register\n")
 	return builder.String()
+}
+
+// TestResolveHookExtensions confines evidence to the registry's directory and sixteen-file budget.
+func TestResolveHookExtensions(t *testing.T) {
+	const policy = ".config/lefthook/"
+	const hook = "pre-push:\n  commands:\n    guard: {run: test}\n"
+	for _, tc := range []struct {
+		name, path string
+		count      int
+		want       bool
+	}{
+		{"nested", policy, 15, true},
+		{"overflow", policy, 16, false},
+		{"escape", policy + "../", 1, false},
+		{"outside", "", 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			name := "lefthook.yml"
+			for i := 0; i < tc.count; i++ {
+				child := tc.path + strconv.Itoa(i) + ".yml"
+				writeTestFile(t, root, name, "extends: ["+child+"]\n")
+				name = child
+			}
+			writeTestFile(t, root, name, hook)
+			if err := resolveHook(t.Context(), root, "pre-push.guard"); (err == nil) != tc.want {
+				t.Fatalf("resolved = %v, want %v: %v", err == nil, tc.want, err)
+			}
+		})
+	}
+}
+
+// TestResolveHookLocalEvidence checks local declarations independently of remote policy and file suffix.
+func TestResolveHookLocalEvidence(t *testing.T) {
+	const hook = "pre-push: {commands: {guard: {run: test}}}\n"
+	const remote = "remotes: [{git_url: https://example.invalid/hooks, configs: [.config/lefthook/remote.yml]}]\n"
+	for _, tc := range []struct {
+		name, main, path, body string
+		want                   bool
+	}{
+		{"JSONC extension", "extends: [.config/lefthook/base.jsonc]\n", ".config/lefthook/base.jsonc", hook, true},
+		{"YAML in TOML extension", "extends: [.config/lefthook/base.toml]\n", ".config/lefthook/base.toml", hook, true},
+		{"malformed JSONC extension", "extends: [.config/lefthook/base.jsonc]\n" + hook, ".config/lefthook/base.jsonc", "[", false},
+		{"root with remotes", remote + hook, "", "", true},
+		{"extension with remotes", "extends: [.config/lefthook/base.yml]\n", ".config/lefthook/base.yml", remote + hook, true},
+		{"remote only", remote, ".config/lefthook/remote.yml", hook, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeTestFile(t, root, "lefthook.yml", tc.main)
+			if tc.path != "" {
+				writeTestFile(t, root, tc.path, tc.body)
+			}
+			if err := resolveHook(t.Context(), root, "pre-push.guard"); (err == nil) != tc.want {
+				t.Fatalf("resolved = %v, want %v: %v", err == nil, tc.want, err)
+			}
+		})
+	}
 }

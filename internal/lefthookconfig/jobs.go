@@ -23,6 +23,12 @@ type Job struct {
 	Name string
 	// Run is the job's run line, or "" for a script, a group or a job without one.
 	Run string
+	// RejectedRun retains a non-plain effective command for diagnostics only.
+	RejectedRun string
+	// UseStdin reports whether the job can read Git's hook input, even conditionally.
+	UseStdin bool
+	// UncertainStdin marks an effective reader whose input delivery is unproven.
+	UncertainStdin bool
 }
 
 // Path names the job as hook/kind/name, such as pre-commit/commands/gofmt.
@@ -79,7 +85,12 @@ func appendMapJobs(jobs []Job, hook, kind string, group any) []Job {
 	}
 	sort.Strings(names)
 	for i := 0; i < len(names) && len(jobs) < MaxJobs; i++ {
-		jobs = append(jobs, Job{Hook: hook, Name: kind + "/" + names[i], Run: field(asMap(named[names[i]]), "run")})
+		body := asMap(named[names[i]])
+		job := Job{Hook: hook, Name: kind + "/" + names[i], UseStdin: usesStdin(body)}
+		if kind == "commands" {
+			job.Run = field(body, "run")
+		}
+		jobs = append(jobs, job)
 	}
 	return jobs
 }
@@ -92,7 +103,10 @@ func appendListJobs(jobs []Job, hook string, list any) []Job {
 	}
 	for i := 0; i < len(entries) && len(jobs) < MaxJobs; i++ {
 		entry := asMap(entries[i])
-		jobs = append(jobs, Job{Hook: hook, Name: listJobName(entry, i), Run: listJobRun(entry)})
+		jobs = append(jobs, Job{
+			Hook: hook, Name: listJobName(entry, i), Run: listJobRun(entry),
+			UseStdin: entry["group"] == nil && usesStdin(entry),
+		})
 	}
 	return jobs
 }
@@ -143,4 +157,16 @@ func field(job map[string]any, key string) string {
 		return ""
 	}
 	return value
+}
+
+// usesStdin reserves input for every possible reader. Lefthook weakly decodes
+// booleans, so only absence, null, false or a disabled job rules out a read.
+func usesStdin(job map[string]any) bool {
+	value := job["use_stdin"]
+	return value != nil && value != false && !disabled(job)
+}
+
+// disabled identifies jobs that can never execute, even when a filter matches.
+func disabled(job map[string]any) bool {
+	return job["skip"] == true || job["only"] == false
 }
