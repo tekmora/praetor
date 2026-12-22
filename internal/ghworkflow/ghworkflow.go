@@ -69,25 +69,23 @@ type RunDefaults struct {
 //
 // Uses is the reusable workflow a job calls instead of running steps: a path under Dir of this
 // repository ("./.github/workflows/<file>") or "<owner>/<repo>/.github/workflows/<file>@<ref>".
-// Outputs maps each declared job output identifier to its value expression. Env is raw for the
-// reason Step.Env is.
+// Env is raw for the reason Step.Env is.
 type Job struct {
-	Name            string            `yaml:"name"`
-	Uses            string            `yaml:"uses"`
-	With            map[string]any    `yaml:"with"`
-	If              string            `yaml:"if"`
-	Needs           yaml.Node         `yaml:"needs"`
-	Outputs         map[string]string `yaml:"outputs"`
-	ContinueOnError string            `yaml:"continue-on-error"`
-	Permissions     yaml.Node         `yaml:"permissions"`
-	Env             yaml.Node         `yaml:"env"`
-	Strategy        Strategy          `yaml:"strategy"`
-	Steps           []Step            `yaml:"steps"`
-	RunsOn          yaml.Node         `yaml:"runs-on"`
-	Defaults        Defaults          `yaml:"defaults"`
-	Container       yaml.Node         `yaml:"container"`
-	Services        yaml.Node         `yaml:"services"`
-	TimeoutMinutes  yaml.Node         `yaml:"timeout-minutes"`
+	Name            string         `yaml:"name"`
+	Uses            string         `yaml:"uses"`
+	With            map[string]any `yaml:"with"`
+	If              string         `yaml:"if"`
+	Needs           yaml.Node      `yaml:"needs"`
+	ContinueOnError string         `yaml:"continue-on-error"`
+	Permissions     yaml.Node      `yaml:"permissions"`
+	Env             yaml.Node      `yaml:"env"`
+	Strategy        Strategy       `yaml:"strategy"`
+	Steps           []Step         `yaml:"steps"`
+	RunsOn          yaml.Node      `yaml:"runs-on"`
+	Defaults        Defaults       `yaml:"defaults"`
+	Container       yaml.Node      `yaml:"container"`
+	Services        yaml.Node      `yaml:"services"`
+	TimeoutMinutes  yaml.Node      `yaml:"timeout-minutes"`
 }
 
 // Step is the step subset the Go cache audit and the portability checks decide on, plus the id

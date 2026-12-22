@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/cordanaLLM/praetor/internal/ghworkflow"
+	"go.yaml.in/yaml/v3"
 )
 
 // WorkflowRunnerLabels lists the runner labels a workflow document's jobs run on, each once,
@@ -33,4 +34,26 @@ func WorkflowRunnerLabels(data []byte) ([]string, error) {
 		}
 	}
 	return labels, nil
+}
+
+// hostedRunner requires a single standard GitHub-hosted label. Inspect the shape
+// before RunnerLabels drops groups and expressions that could select another pool.
+// https://docs.github.com/en/actions/reference/runners/github-hosted-runners
+func hostedRunner(runsOn yaml.Node) bool {
+	if runsOn.Kind != yaml.ScalarNode && (runsOn.Kind != yaml.SequenceNode || len(runsOn.Content) != 1) {
+		return false
+	}
+	labels := ghworkflow.RunnerLabels(&runsOn)
+	if len(labels) != 1 {
+		return false
+	}
+	switch labels[0] {
+	case "ubuntu-latest", "ubuntu-slim", "ubuntu-22.04", "ubuntu-24.04", "ubuntu-26.04",
+		"ubuntu-22.04-arm", "ubuntu-24.04-arm", "ubuntu-26.04-arm",
+		"windows-latest", "windows-2022", "windows-2025", "windows-2025-vs2026", "windows-11-arm", "windows-11-vs2026-arm",
+		"macos-latest", "macos-15", "macos-26", "macos-15-intel", "macos-26-intel", "xcode-27":
+		return true
+	default:
+		return false
+	}
 }

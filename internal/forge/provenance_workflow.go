@@ -46,11 +46,7 @@ const (
 	defaultArtifactName = "artifact"
 	// dockerBuildPushAction builds a container image with Buildx.
 	dockerBuildPushAction = "docker/build-push-action"
-	// cacheAction and cacheRestoreAction restore files an earlier run saved, which may be the
-	// artefacts an attestation then names.
-	cacheAction        = "actions/cache"
-	cacheRestoreAction = "actions/cache/restore"
-	makeBinary         = "make"
+	makeBinary            = "make"
 	// slsaGeneratorWorkflows is where the SLSA GitHub generator keeps the reusable workflows
 	// that build or generate Level 3 provenance (generator_generic_slsa3.yml,
 	// builder_go_slsa3.yml, ...); each name ends in slsaGeneratorSuffix.
@@ -74,7 +70,6 @@ const (
 	// Unknown action inputs and unread reusable calls can match any upload.
 	unknownArtifactUpload = "${{}}"
 	// Permission shorthands and signing scopes that must not reach user-defined build steps.
-	readAllShorthand            = "read-all"
 	idTokenPermissionScope      = "id-token"
 	attestationsPermissionScope = "attestations"
 	allSigningWrites            = "write-all (id-token: write and attestations: write)"
@@ -486,8 +481,9 @@ func (r provenanceReader) steps(steps []workflowStep) (jobProvenance, error) {
 
 // artifactUpload records a visible upload and its build state, or an unknown source.
 type artifactUpload struct {
-	name            string
-	built, imported bool
+	name, importAction string
+	built              bool
+	localAction        string
 }
 
 // jobProvenance accumulates what the steps of one job do, in file order.
@@ -495,8 +491,9 @@ type jobProvenance struct {
 	githubAttested bool
 	unknownCommand string
 	// An upload must follow a build and precede any artefact or cache import.
-	built, imported bool
-	uploads         []artifactUpload
+	built        bool
+	importAction string
+	uploads      []artifactUpload
 	// signedProvenance: a cosign attestation of an SLSA provenance type, or of a statement this
 	// tool's provenance command wrote earlier in the job.
 	signedProvenance bool
@@ -540,29 +537,32 @@ func (j *jobProvenance) read(ctx context.Context, repoPath string, step *workflo
 
 // readAction records signing evidence and snapshots the build at each upload.
 func (j *jobProvenance) readAction(ctx context.Context, repoPath string, step *workflowStep, action string) error {
+	if action == uploadArtifactAction {
+		j.uploads = append(j.uploads, artifactUpload{
+			name:         cmp.Or(buildInput(step, "name"), defaultArtifactName),
+			built:        j.built,
+			importAction: j.importAction,
+		})
+	}
+	if j.importAction == "" && !allowedBuildAction(action, step) {
+		j.importAction, _, _ = strings.Cut(strings.TrimSpace(step.Uses), "@")
+	}
 	switch {
 	case action == attestBuildProvenanceAction, action == attestAction && attestsProvenance(*step):
 		j.githubAttested = true
-	case action == uploadArtifactAction:
-		j.uploads = append(j.uploads, artifactUpload{
-			name:     cmp.Or(buildInput(step, "name"), defaultArtifactName),
-			built:    j.built,
-			imported: j.imported,
-		})
 	case strings.HasPrefix(action, "./"):
 		// Local actions can wrap an upload with any name, even after a visible upload.
-		j.uploads = append(j.uploads, artifactUpload{name: unknownArtifactUpload})
+		j.uploads = append(j.uploads, artifactUpload{name: unknownArtifactUpload, localAction: step.Uses})
 	case action == dockerBuildPushAction:
 		j.built = true
 	case action == goreleaserActionPath:
 		return j.readGoreleaserAction(ctx, repoPath, step)
 	}
-	j.imported = j.imported || actionImports(action, step)
 	return nil
 }
 
 // buildInput treats alternate spellings as unknown. In particular, NAME must
-// not silently become the default upload name or CACHE-FROM an absent cache.
+// not silently become the default upload name or CACHE an absent cache.
 func buildInput(step *workflowStep, key string) string {
 	if len(step.With) > maxRunScriptFields {
 		return unknownArtifactUpload
@@ -576,17 +576,21 @@ func buildInput(step *workflowStep, key string) string {
 	return stepInput(*step, key)
 }
 
-// actionImports treats a possible restore as an import without guessing which
-// cached files a build script might copy into the upload.
-func actionImports(action string, step *workflowStep) bool {
-	switch {
-	case action == downloadArtifactAction, action == cacheAction, action == cacheRestoreAction, action == goCacheActionPath:
-		return true
-	case strings.HasPrefix(action, "actions/setup-"):
-		return buildInput(step, "cache") != "false"
-	default:
-		return buildInput(step, "cache-from") != ""
+// buildActions maps each permitted action before upload to its cache opt-out input.
+// Checkout has no package cache. Setup-node can also request a cache explicitly.
+var buildActions = map[string]string{
+	"actions/checkout":   "",
+	"actions/setup-go":   "cache",
+	"actions/setup-node": "package-manager-cache",
+}
+
+// allowedBuildAction requires explicit cache opt-out wherever setup can restore files.
+func allowedBuildAction(action string, step *workflowStep) bool {
+	input, known := buildActions[action]
+	if !known || input == "" {
+		return known
 	}
+	return buildInput(step, input) == "false" && (input == "cache" || buildInput(step, "cache") == "")
 }
 
 // upstreamJobIDs returns every runnable job ID in spec reachable through needs: from startID, in
@@ -637,6 +641,8 @@ func attestationIsolationGap(called reusableProvenance, jobID string, job *workf
 		return "attestation job declares services"
 	case job.Strategy.Matrix.Kind != 0:
 		return "attestation job uses a matrix"
+	case !hostedRunner(job.RunsOn):
+		return "attestation job requires a GitHub-hosted runner"
 	}
 	return called.signingGap(jobID, job, caller)
 }
@@ -686,6 +692,9 @@ func signingSteps(steps []workflowStep) (name, gap string) {
 		if gap != "" {
 			return "", gap
 		}
+		if !isPinnedCall(step.Uses) {
+			return "", "attestation job requires a full commit SHA for " + action
+		}
 	}
 	return name, ""
 }
@@ -705,6 +714,8 @@ func signingDownload(step *workflowStep) (name, dir, gap string) {
 		return "", "", "download requires a literal artefact name"
 	case !hasPath || !literalDownloadPath.MatchString(dir) || strings.Contains("/"+dir+"/", "/../"):
 		return "", "", "download requires a literal path inside the workspace"
+	case slashpath.Clean(dir) == ".":
+		return "", "", "download requires a workspace subdirectory"
 	case len(step.With) != 2:
 		return "", "", "download permits only name and path"
 	case step.If != "" || step.ContinueOnError != "":
@@ -757,7 +768,7 @@ func insideDownload(dir, subject string) bool {
 	if !subjectPattern.MatchString(subject) || strings.Contains("/"+subject+"/", "/../") {
 		return false
 	}
-	return dir == "." || strings.HasPrefix(slashpath.Clean(subject), dir+"/")
+	return strings.HasPrefix(slashpath.Clean(subject), dir+"/")
 }
 
 // uploadGap accepts one exact upload from a direct dependency. No job output
@@ -768,17 +779,29 @@ func (called reusableProvenance) uploadGap(name, signer string, callerUploads []
 	}
 	id, source := called.matchingUpload(name, signer)
 	job := called.spec.Jobs[signer]
+	const missing = "download requires one matching upload from a direct needs job"
+	if source != nil && source.localAction != "" {
+		return fmt.Sprintf("%s. Local action %q may upload any name", missing, source.localAction)
+	}
+	if source == nil || source.name != name || !slices.Contains(job.NeedIDs(), id) {
+		return missing
+	}
+	return called.producerGap(id, source)
+}
+
+// producerGap checks the runner and build evidence for the unique direct upload.
+func (called reusableProvenance) producerGap(id string, source *artifactUpload) string {
 	switch {
-	case source == nil || source.name != name || !slices.Contains(job.NeedIDs(), id):
-		return "download requires one matching upload from a direct needs job"
 	case called.spec.Jobs[id].Strategy.Matrix.Kind != 0:
 		return "upload job uses a matrix"
+	case !hostedRunner(called.spec.Jobs[id].RunsOn):
+		return "upload job requires a GitHub-hosted runner"
 	case called.jobs[id].unknownCommand != "":
 		return fmt.Sprintf("build job may import external content via %q", called.jobs[id].unknownCommand)
+	case source.importAction != "":
+		return fmt.Sprintf("build job imports cannot be ruled out for %q", source.importAction)
 	case !source.built:
 		return "upload precedes any recognised build in its job"
-	case source.imported:
-		return "build job imports an artefact or cache before uploading"
 	}
 	return ""
 }
@@ -797,14 +820,17 @@ func (called reusableProvenance) uploadsBefore(id, signer string) []artifactUplo
 	return uploads
 }
 
-// matchingUpload returns no source if another upload could match the same
-// literal name before signing.
+// matchingUpload identifies the unique candidate or the local action that
+// prevents proving uniqueness. Multiple matching uploads return no source.
 func (called reusableProvenance) matchingUpload(name, signer string) (owner string, source *artifactUpload) {
 	ids := ghworkflow.SortedJobIDs(called.spec.Jobs)
 	for i := 0; i < len(ids) && i < maxJobsPerFile; i++ {
 		id := ids[i]
 		uploads := called.uploadsBefore(id, signer)
 		for k := 0; k < len(uploads) && k < maxStepsPerJob; k++ {
+			if uploads[k].localAction != "" {
+				return "", &uploads[k]
+			}
 			if !uploadMayMatch(uploads[k].name, name) {
 				continue
 			}
@@ -886,86 +912,18 @@ func permissionsIsolationGap(spec *workflowSpec, signer string) string {
 	return ""
 }
 
-// signingPermissions classifies a workflow or job permissions node with an allow-list: absent
-// returns declared=false, valid=true; read-all or a literal scope mapping returns the subset of
-// id-token: write and attestations: write granted; any other shape returns valid=false.
+// signingPermissions selects the two signing grants from the shared permissions reader.
 func signingPermissions(node *yaml.Node) (granted []string, declared, valid bool) {
-	if node == nil || node.Kind == 0 || (node.Kind == yaml.ScalarNode && node.ShortTag() == "!!null") {
-		return nil, false, true
-	}
-	switch node.Kind {
-	case yaml.ScalarNode:
-		return scalarSigningPermissions(node)
-	case yaml.MappingNode:
-		return mappingSigningPermissions(node)
-	default:
-		return nil, true, false
-	}
-}
-
-// scalarSigningPermissions classifies a scalar permissions shorthand (read-all or write-all).
-func scalarSigningPermissions(node *yaml.Node) (granted []string, declared, valid bool) {
-	if node.ShortTag() != "!!str" || strings.Contains(node.Value, "${{") {
-		return nil, true, false
-	}
-	switch strings.ToLower(strings.TrimSpace(node.Value)) {
-	case readAllShorthand:
-		return nil, true, true
-	case writeAllShorthand:
-		return []string{allSigningWrites}, true, true
-	default:
-		return nil, true, false
-	}
-}
-
-// mappingSigningPermissions inspects a literal permissions mapping for id-token or attestations write.
-func mappingSigningPermissions(node *yaml.Node) (granted []string, declared, valid bool) {
-	if len(node.Content)%2 != 0 || len(node.Content) > 2*maxPermissionScopes {
-		return nil, true, false
-	}
-	for i := 0; i+1 < len(node.Content) && i < 2*maxPermissionScopes; i += 2 {
-		scopeGrant, ok := mappingEntrySigningPermission(node.Content[i], node.Content[i+1])
-		if !ok {
-			return nil, true, false
-		}
-		if scopeGrant != "" {
-			granted = append(granted, scopeGrant)
+	scopes, declared, valid := permissionWrites(node)
+	for i := 0; i < len(scopes) && i < maxPermissionScopes; i++ {
+		switch scopes[i] {
+		case allScopes:
+			return []string{allSigningWrites}, declared, valid
+		case idTokenPermissionScope, attestationsPermissionScope:
+			granted = append(granted, scopes[i]+": write")
 		}
 	}
-	return granted, true, true
-}
-
-// mappingEntrySigningPermission validates one scope: level pair in a permissions mapping and
-// returns "<scope>: write" when it grants id-token or attestations write.
-func mappingEntrySigningPermission(keyNode, valNode *yaml.Node) (granted string, valid bool) {
-	scope, ok := literalPermissionScalar(keyNode)
-	if !ok || scope == "<<" {
-		return "", false
-	}
-	scope = strings.ToLower(scope)
-	if scope != idTokenPermissionScope && scope != attestationsPermissionScope {
-		return "", true
-	}
-	level, ok := literalPermissionScalar(valNode)
-	if !ok {
-		return "", false
-	}
-	switch strings.ToLower(level) {
-	case "read", "none":
-		return "", true
-	case writeLevel:
-		return scope + ": write", true
-	default:
-		return "", false
-	}
-}
-
-// literalPermissionScalar returns a trimmed YAML string scalar when it holds no expression.
-func literalPermissionScalar(node *yaml.Node) (string, bool) {
-	if node == nil || node.Kind != yaml.ScalarNode || node.ShortTag() != "!!str" || strings.Contains(node.Value, "${{") {
-		return "", false
-	}
-	return strings.TrimSpace(node.Value), true
+	return granted, declared, valid
 }
 
 // readGoreleaserAction records a goreleaser-action step. Without args the action names no

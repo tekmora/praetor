@@ -130,23 +130,60 @@ func auditWorkflowPullRequestPermissions(name string, data []byte) ([]PullReques
 // declares anything at all. An absent key inherits; an empty mapping grants nothing, which
 // is a declaration and not an inheritance.
 func writeScopes(permissions *yaml.Node) ([]string, bool) {
-	switch permissions.Kind {
-	case yaml.ScalarNode:
-		if permissions.Value == writeAllShorthand {
-			return []string{allScopes}, true
-		}
-		return nil, permissions.Value != ""
-	case yaml.MappingNode:
-		var scopes []string
-		for i := 0; i+1 < len(permissions.Content) && i < 2*maxPermissionScopes; i += 2 {
-			if permissions.Content[i+1].Value == writeLevel {
-				scopes = append(scopes, permissions.Content[i].Value)
-			}
-		}
-		return scopes, true
-	default:
-		return nil, false
+	scopes, declared, _ := permissionWrites(permissions)
+	return scopes, declared
+}
+
+// permissionWrites reports explicit writes even in a partially readable declaration.
+// Isolation also requires valid=true so an unknown grant cannot prove a restriction.
+func permissionWrites(node *yaml.Node) (scopes []string, declared, valid bool) {
+	if node == nil || node.Kind == 0 || node.ShortTag() == "!!null" {
+		return nil, false, true
 	}
+	switch node.Kind {
+	case yaml.ScalarNode:
+		switch permissionLiteral(node) {
+		case "read-all":
+			return nil, true, true
+		case writeAllShorthand:
+			return []string{allScopes}, true, true
+		default:
+			return nil, true, false
+		}
+	case yaml.MappingNode:
+		return mappingWrites(node.Content)
+	default:
+		return nil, true, false
+	}
+}
+
+// mappingWrites reads literal scope and level pairs up to the shared scope bound.
+func mappingWrites(entries []*yaml.Node) (scopes []string, declared, valid bool) {
+	valid = len(entries)%2 == 0 && len(entries) <= 2*maxPermissionScopes
+	for i := 0; i+1 < len(entries) && i < 2*maxPermissionScopes; i += 2 {
+		scope := permissionLiteral(entries[i])
+		if scope == "" || scope == "<<" {
+			valid = false
+			continue
+		}
+		switch permissionLiteral(entries[i+1]) {
+		case writeLevel:
+			scopes = append(scopes, scope)
+		case "read", "none":
+			// Neither level grants a write.
+		default:
+			valid = false
+		}
+	}
+	return scopes, true, valid
+}
+
+// permissionLiteral normalises a literal permission string and rejects expressions.
+func permissionLiteral(node *yaml.Node) string {
+	if node == nil || node.Kind != yaml.ScalarNode || node.ShortTag() != "!!str" || strings.Contains(node.Value, "${{") {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(node.Value))
 }
 
 // reachingEvents returns, in the workflow's declaration order, the pull request events that

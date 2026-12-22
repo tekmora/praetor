@@ -307,30 +307,6 @@ func TestJob_With(t *testing.T) {
 	}
 }
 
-// Positive: declared job outputs decode each output expression by identifier. Negative: a job
-// without outputs decodes nil. Boundary: an empty mapping and a null output entry decode cleanly.
-func TestJob_Outputs(t *testing.T) {
-	doc := "on: workflow_call\njobs:\n" +
-		"  build:\n    outputs:\n      digest: ${{ steps.push.outputs.digest }}\n      artifact: ${{ steps.build.outputs.artifact }}\n" +
-		"  plain:\n    runs-on: ubuntu-latest\n" +
-		"  empty:\n    outputs: {}\n" +
-		"  blank:\n    outputs:\n      unset:\n"
-	spec, err := Parse([]byte(doc))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := spec.Jobs["build"].Outputs; got["digest"] != "${{ steps.push.outputs.digest }}" ||
-		got["artifact"] != "${{ steps.build.outputs.artifact }}" {
-		t.Fatalf("build outputs = %v", got)
-	}
-	if got := spec.Jobs["plain"].Outputs; got != nil {
-		t.Fatalf("plain outputs = %v, want nil", got)
-	}
-	if len(spec.Jobs["empty"].Outputs) != 0 || spec.Jobs["blank"].Outputs["unset"] != "" {
-		t.Fatalf("boundary outputs = %v, %v", spec.Jobs["empty"].Outputs, spec.Jobs["blank"].Outputs)
-	}
-}
-
 // Positive: literal integer timeout-minutes. Negative: missing. Boundary: expression value.
 func TestJob_TimeoutMinutes(t *testing.T) {
 	doc := "on: push\njobs:\n  a:\n    timeout-minutes: 60\n  b:\n    runs-on: ubuntu-latest\n  c:\n    timeout-minutes: ${{ inputs.timeout }}\n"

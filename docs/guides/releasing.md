@@ -236,16 +236,27 @@ the audit can inspect. A local GitHub provenance attestation stays at Level 2 if
 following checks fails. The audit reports the first unmet condition.
 
 - **Signing job.** Give the job only one `actions/download-artifact` step followed by
-  `actions/attest-build-provenance` or `actions/attest` steps. Each attestation must generate
-  its own provenance. Supply only `subject-path`. A caller or build job could supply the
-  contents of a `predicate-path`, a digest or a checksums file.
+  `actions/attest-build-provenance` or `actions/attest` steps. Pin every one of these actions
+  to a [full commit SHA](https://docs.github.com/en/actions/reference/security/secure-use#using-third-party-actions).
+  Branches and tags can move. Each attestation must generate its own provenance. Supply
+  only `subject-path`. A caller or build job could supply the contents of a `predicate-path`,
+  a digest or a checksums file.
+- **Runners.** Give the upload and signing jobs each one literal
+  [standard GitHub-hosted runner label](https://docs.github.com/en/actions/reference/runners/github-hosted-runners),
+  such as `ubuntu-24.04`. A persistent self-hosted runner can carry build state into a
+  later signing job. Custom labels, groups, expressions and mixed label lists leave the
+  audit unable to establish isolation. The audit checks the selector in the file and
+  cannot verify which machine actually ran a job.
 - **Execution environment.** Omit `env` from the reusable workflow, the signing job and its
   steps. Omit `container` and `services` from the signer. The signer permits no `run` steps,
   checkout, cache, setup actions or other actions, even after signing. The calling job, the
   upload job and the signing job must each run without a matrix.
 - **Handoff.** Set the download's `name` and `path` to literal strings. Use no other inputs,
-  condition or `continue-on-error`. The name must identify one upload from a direct `needs`
-  dependency of the signing job in this reusable workflow. Expressions, patterns, other
+  condition or `continue-on-error`. Download into a subdirectory of the workspace. A path
+  such as `.` or `././` would let the signer cover the entire workspace. The name must
+  match exactly one upload from a direct `needs` dependency in this reusable workflow.
+  The audit compares names case-sensitively. For example, `Dist` and `dist` differ.
+  An upload with no name has the default name `artifact`. Expressions, patterns, other
   runs and ambiguous uploads stay at Level 2. The audit checks for collisions with caller
   jobs, other reusable calls and sibling jobs. A local action can hide an upload of any
   name. Keep steps whose `uses` value starts with `./` out of the upload job and jobs that
@@ -274,12 +285,21 @@ leave the call at Level 2.
 | Package build | `npm run build`, `pnpm build`, `pnpm run build`, `yarn build`, `yarn run build` |
 | Preparation alone earns no build credit | `go test`, `npm ci` |
 
-The audit also recognises `docker/build-push-action` and GoReleaser build or release
-actions. It checks command names without inspecting recipes or package scripts, so even
-`make lint` counts. A download or possible cache restore before upload disqualifies the
-handoff. This includes `actions/cache`, setup actions with caching and Buildx `cache-from`.
+The audit checks command names without inspecting recipes or package scripts, so even
+`make lint` counts. Before the upload, use only these actions in the build job.
 
-See `TestMeasureProvenanceIsolatesLevel3SigningFromBuild`, `TestMeasureProvenanceBuildCommands`,
+| Action | Required inputs |
+| :--- | :--- |
+| `actions/checkout` | None for this check |
+| `actions/setup-go` | Set `cache: false` |
+| `actions/setup-node` | Set `package-manager-cache: false` and omit `cache` |
+
+Any other action before upload can import files. This includes third-party setup and
+cache actions, `actions/download-artifact`, `docker/build-push-action` and
+`goreleaser/goreleaser-action`. Use a recognised build command from the table above.
+
+See `TestMeasureProvenanceIsolatesLevel3SigningFromBuild`, `TestMeasureProvenanceUploaderActions`,
+`TestMeasureProvenanceBuildCommands`,
 `TestMeasureProvenanceNeedsAMakeTarget` and `TestMeasureProvenanceCountsACacheRestoreOfTheAttestedFiles` in
 `internal/forge/provenance_workflow_test.go` for accepted and rejected examples.
 

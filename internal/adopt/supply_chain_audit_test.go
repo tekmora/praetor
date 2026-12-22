@@ -58,8 +58,8 @@ const (
 		"      - run: make dist\n" +
 		"      - uses: actions/upload-artifact@v7\n        with:\n          name: dist\n          path: dist\n" +
 		"  attest:\n    needs: [build]\n    permissions:\n      contents: read\n      id-token: write\n      attestations: write\n    runs-on: ubuntu-latest\n    steps:\n" +
-		"      - uses: actions/download-artifact@v8\n        with:\n          name: dist\n          path: dist\n" +
-		"      - uses: actions/attest-build-provenance@v4\n        with:\n          subject-path: dist/*\n"
+		"      - uses: actions/download-artifact@0123456789abcdef0123456789abcdef01234567\n        with:\n          name: dist\n          path: dist\n" +
+		"      - uses: actions/attest-build-provenance@0123456789abcdef0123456789abcdef01234567\n        with:\n          subject-path: dist/*\n"
 )
 
 // Positive: each declaration the workflows meet passes, and the pass line states that the
@@ -113,12 +113,12 @@ func TestAuditSupplyChainFailsDeclarationsAboveTheMeasurement(t *testing.T) {
 			map[string]string{".github/workflows/release.yml": releaseSteps(directAttestation)},
 			supplyChainPolicy(3, false, false),
 			[]string{"declares SLSA Build Level 3 but the workflows reach Level 2 (.github/workflows/release.yml)",
-				"isolated reusable workflow", "own attestation job runs without build or user run: steps and attests artefacts from its own build job"}},
+				"isolated reusable workflow", "direct needs", "explicit permissions", "id-token: write", "attestations: write", "without a matrix", "GitHub-hosted"}},
 		"Level 3 declared over a same-job reusable workflow": {
 			map[string]string{".github/workflows/release.yml": reusableReleaseCall, ".github/workflows/build.yml": sameJobReusableBuild},
 			supplyChainPolicy(3, false, false),
 			[]string{"declares SLSA Build Level 3 but the workflows reach Level 2 (.github/workflows/release.yml)",
-				"own attestation job runs without build or user run: steps and attests artefacts from its own build job",
+				"direct needs", "explicit permissions", "id-token: write", "attestations: write", "without a matrix", "GitHub-hosted",
 				"Not credited: release.yml: ./.github/workflows/build.yml: its attestation is Level 2, because build steps run in the attesting job"}},
 		"Level 3 declared over another repository's reusable workflow": {
 			map[string]string{".github/workflows/release.yml": "on: push\njobs:\n  build:\n    uses: acme/shared/.github/workflows/build.yml@v1\n"},
