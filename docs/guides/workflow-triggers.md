@@ -169,8 +169,8 @@ PR checks blocking merge. Check the event and commit on the run when
 looks at the newest `pull_request` run on the current head. Each scheduled scan visits open
 PRs newest first and attempts at most one cancelled run. A cancellation qualifies only on
 attempt 1, even if no job started. The PR must be open, ready for review and free of merge
-conflicts. If GitHub is still computing mergeability, the next scan checks again. Failures
-marked `Gate held: review open` can still be released on every qualifying PR in the scan.
+conflicts. If GitHub is still computing mergeability, the next scan checks again. A run whose
+hold step failed can still be released on every qualifying PR in the scan.
 
 A review or review comment checks only its own PR.
 [GitHub selects the workflow at the event ref](https://docs.github.com/en/actions/concepts/workflows-and-actions/workflows).
@@ -233,7 +233,7 @@ ordinary packages, `internal/adopt`, and the two `cmd/standardsctl` halves. Each
 prints why it skipped; a failure still allows the later selected partitions to run and fails
 the step.
 
-- Workflow and hook configuration, pinned tool modules, `scripts/portability_selftest.py`, Go
+- Workflow and hook configuration, pinned tool modules, `scripts/portability_selftest.py`, `scripts/print_test_output.py`, Go
   configuration, a removed Go package directory (its importers match no listed package) and any
   unclassified path select the full scope.
 - Documentation selects the figure checks. Changelog fragments, root Markdown other than

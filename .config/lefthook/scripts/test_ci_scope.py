@@ -186,6 +186,7 @@ class CIScopeTests(unittest.TestCase):
             "tools/go/go.sum",
             "tools/lefthook/go.mod",
             "scripts/portability_selftest.py",
+            "scripts/print_test_output.py",
         ):
             with self.subTest(name=name):
                 self.assertEqual(ci_scope.selected_scope(self.root, [name])[0], "full")

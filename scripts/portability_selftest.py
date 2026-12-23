@@ -346,6 +346,10 @@ def child_reports(output):
     return [match.group(0) for match in CHILD_REPORT.finditer(output)]
 
 
+# What starts a child in a process group of its own, so that stop_suite reaches what it starts and nothing else.
+OWN_GROUP = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+
+
 def stop_suite(process):
     """Kill the suite's tree, then reap its leader with a bounded wait.
 
@@ -386,11 +390,6 @@ def stop_suite(process):
 def run_suite(path):
     """Execute one suite and return (ok, ran, skipped, reasons, failed, tail, children)."""
     failure = ""
-    group = (
-        {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
-        if os.name == "nt"
-        else {"start_new_session": True}
-    )
     try:
         # Regular files never wait for EOF from a grandchild holding the suite's handles.
         with (
@@ -402,7 +401,7 @@ def run_suite(path):
                 cwd=ROOT,
                 stdout=stdout,
                 stderr=stderr,
-                **group,
+                **OWN_GROUP,
             )
             try:
                 process.wait(timeout=SUITE_TIMEOUT_SECONDS)
@@ -451,22 +450,29 @@ def suite_result(returncode, output):
     return ok, ran, skipped, reasons, failed, tail, child_reports(output)
 
 
+def show_output(chunks):
+    """Print what a suite printed as text: a workflow command in it is not the driver's."""
+    # Imported here: a suite that loads this file by its path has no scripts/ on its module path.
+    from print_test_output import show
+
+    show(chunks, sys.stdout)
+
+
 def report(name, ok, ran, skipped, reasons, children=()):
     """Print one suite's line, every skip reason it gave and every child report it printed."""
     status = "PASS" if ok else "FAIL"
     print(
         f"[{status}] {name}: {ran - skipped} executed, {skipped} skipped, {ran} collected"
     )
-    for test, reason in reasons:
-        print(f"         skipped {test}: {reason}")
+    if reasons:
+        show_output(f"         skipped {test}: {reason}\n" for test, reason in reasons)
     if not children:
         return
     shown = min(len(children), MAX_CHILD_REPORTS)
     print(
         f"         signal exits of a child: {len(children)}, the first {shown} reported below"
     )
-    for block in children[:MAX_CHILD_REPORTS]:
-        print(block)
+    show_output(block + "\n" for block in children[:MAX_CHILD_REPORTS])
     print(
         f"::warning title=Self-test child ended by a signal::{name}: {len(children)} child "
         "process(es) ended by a signal; each report in this step's log names the child and "
@@ -497,9 +503,8 @@ def main(argv=None):
         total_executed += ran - skipped
         if not ok:
             failures.append(suite.as_posix())
-            for kind, test in failed:
-                print(f"         failed {kind} {test}")
-            print(tail)
+            names = [f"         failed {kind} {test}\n" for kind, test in failed]
+            show_output([*names, tail])
 
     print(f"\nTotal executed: {total_executed} (floor {args.min_executed})")
     if failures:

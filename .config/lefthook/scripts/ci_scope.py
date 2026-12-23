@@ -64,7 +64,7 @@ def path_kind(root, name):
     if (
         name in GO_CONFIG
         or name.startswith(FULL_PREFIXES)
-        or name == "scripts/portability_selftest.py"
+        or name in ("scripts/portability_selftest.py", "scripts/print_test_output.py")
     ):
         return "full"
     if name.startswith(

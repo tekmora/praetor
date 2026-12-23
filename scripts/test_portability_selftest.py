@@ -12,6 +12,7 @@ passes a healthy suite proves almost nothing on its own.
 
 import ast
 import contextlib
+import functools
 import importlib.util
 import io
 import itertools
@@ -27,6 +28,7 @@ import textwrap
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import ClassVar
 from unittest import mock
@@ -537,6 +539,7 @@ NO_SIGNAL_EXIT = (
     "as an ordinary exit code, which run_child returns without a retry"
 )
 DRIVER_PATH = Path(driver.__file__)
+PRINTER_PATH = ROOT / "scripts" / "print_test_output.py"
 
 
 def stub_argv(directory, crashes, code):
@@ -1040,6 +1043,242 @@ class ChildSuites(unittest.TestCase):
 
 # Rewrites the page's table from its rendering instead of comparing.
 UPDATE_TABLE_ENV = "PRAETOR_UPDATE_HOOK_TOOLCHAIN_TABLE"
+
+
+def runner_commands(log):
+    """Return the workflow commands GitHub's runner acts on: it trims a line and honours stop-commands.
+
+    The older form ``##[name]`` counts anywhere in a line.
+    """
+    commands, token = [], None
+    for line in (raw.strip() for raw in log.splitlines()):
+        if token is not None:
+            token = None if line == f"::{token}::" else token
+        elif line.startswith("::stop-commands::"):
+            token = line.removeprefix("::stop-commands::")
+        elif line.startswith("::") or "##[" in line:
+            commands.append(line)
+    return commands
+
+
+class TestOutputIsText(unittest.TestCase):
+    """A fixture that prints a workflow command must not annotate the job it runs in."""
+
+    HOLD = "::error title=Gate held%3A review open::check-run read failed"
+
+    def printer(self, *arguments):
+        """Run the printer and return (exit code, log with one command of the step after it)."""
+        done = driver.run_child(
+            [sys.executable, "-B", str(PRINTER_PATH), *arguments],
+            capture_output=True,
+            encoding="utf-8",
+            timeout=60,
+        )
+        self.assertNotIn(self.HOLD, done.stderr, "the runner reads the second stream too, in no order with the first")
+        return done.returncode, done.stdout + "::error::the step's own\n"
+
+    @staticmethod
+    @functools.cache
+    def loaded():
+        """The printer as a module, for what a test replaces in it."""
+        spec = importlib.util.spec_from_file_location("print_test_output_under_test", PRINTER_PATH)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def printed(self, text, as_command):
+        """Print text from a file, or from a command that writes it to both of its streams."""
+        with tempfile.TemporaryDirectory() as temp:
+            stream = Path(temp) / "run.json"
+            stream.write_text(text, encoding="utf-8")
+            if not as_command:
+                return self.printer(str(stream))
+            code = "import sys; [o.write(open(sys.argv[1], encoding='utf-8').read()) for o in (sys.stdout, sys.stderr)]"
+            return self.printer("--", sys.executable, "-c", code, str(stream))
+
+    def test_a_planted_command_is_printed_and_not_obeyed(self):
+        """The hold annotation inside test output stays readable text, in every form the job may hand it over."""
+        event = json.dumps({"Action": "output", "Package": "p", "Output": f"        {self.HOLD}\n"})
+        dropped = json.dumps({"Action": "run", "Package": "p", "Output": "not printed"})
+        for name, text in {
+            "go test event": f"{event}\n{dropped}\n",
+            "plain line": f"{self.HOLD}\n",
+            "no line end": self.HOLD,
+            "its own stop and resume": f"::stop-commands::x\n::x::\n{self.HOLD}\n",
+            "broken event": '{"Action": \n' + self.HOLD + "\n",
+        }.items():
+            for as_command in (False, True):
+                with self.subTest(name=name, as_command=as_command):
+                    code, log = self.printed(text, as_command)
+                    self.assertEqual(code, 0)
+                    self.assertIn(self.HOLD, log)
+                    self.assertEqual("not printed" in log, as_command and "not printed" in text)
+                    self.assertEqual(runner_commands(log), ["::error::the step's own"])
+
+    def test_nothing_a_test_wrote_is_left_out(self):
+        """A line that is JSON and no go test event is output of a test, however deep it nests."""
+        lines = ['{"level":"error","msg":"disk full"}', '{"Action":"deny","reason":"no grant"}', '{"Action":"fail","reason":"disk full"}', '{"Action":["run"]}', "{}", '{"a":' * 100_000, "last line"]
+        for as_command in (False, True):
+            code, log = self.printed("\n".join(lines), as_command)
+            self.assertEqual((code, [line for line in lines if line not in log]), (0, []))
+
+    def test_the_result_of_the_command_is_the_result(self):
+        """The exit code passes through, and commands work again after a failure and after a command that is not there."""
+        for code in (0, 1, 3):
+            got, log = self.printer("--", sys.executable, "-c", f"print({self.HOLD!r}); raise SystemExit({code})")
+            self.assertEqual((got, runner_commands(log)), (code, ["::error::the step's own"]))
+        got, log = self.printer("--", str(ROOT / "no-such-command"))
+        self.assertEqual((got, runner_commands(log)), (127, ["::error::the step's own"]))
+        self.assertIn("did not start", log)
+
+    @unittest.skipIf(os.name == "nt", NO_SIGNAL_EXIT)
+    def test_a_command_a_signal_ended_fails_the_step(self):
+        """A crash is no success: the code is the one a shell gives."""
+        got, log = self.printer("--", sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGTERM)")
+        self.assertEqual((got, runner_commands(log)), (128 + signal.SIGTERM, ["::error::the step's own"]))
+
+    @unittest.skipUnless(os.name == "nt", "only Windows starts npm through a batch file")
+    def test_a_batch_file_is_found_by_its_short_name(self):
+        """npm is npm.cmd on Windows, and a start by its short name finds no program."""
+        with tempfile.TemporaryDirectory() as temp:
+            (Path(temp) / "planted-shim.cmd").write_text("@exit /b 7\r\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"PATH": temp + os.pathsep + os.environ["PATH"]}):
+                self.assertEqual(self.printer("--", "planted-shim", "x")[0], 7)
+
+    def test_a_command_that_hangs_is_ended_before_its_step(self):
+        """The limit ends the command, fails the step, lets commands work again and lies below every step's own."""
+        printer = self.loaded()
+        with tempfile.TemporaryDirectory() as temp, open(Path(temp) / "log", "w+", encoding="utf-8") as log:
+            with mock.patch.object(printer, "LIMIT_S", 1):
+                code = printer.run([sys.executable, "-c", f"import time; print({self.HOLD!r}, flush=True); time.sleep(60)"], log)
+            log.seek(0)
+            text = log.read()
+        self.assertEqual((code, runner_commands(text + "::error::own\n")), (printer.TIMED_OUT, ["::error::own"]))
+        self.assertIn("was ended after 1 s", text)
+        workflow = (ROOT / ".github/workflows/portability.yml").read_text(encoding="utf-8")
+        steps = [step for step in workflow.split("\n      - name: ") if "print_test_output.py -- " in step]
+        limits = [int(found) * 60 for step in steps for found in re.findall(r"(?m)^        timeout-minutes: (\d+)$", step)]
+        self.assertEqual((len(steps), len(limits)), (8, 2))
+        self.assertLess(printer.LIMIT_S, min(limits))
+
+    def test_what_a_hanging_command_started_is_ended_with_it(self):
+        """A process the command started writes nothing behind the resume, where its line would be a command again."""
+        late = f"import time; time.sleep(4); print({self.HOLD!r}, flush=True)"
+        code = f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {late!r}]); time.sleep(60)"
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp, open(Path(temp) / "log", "w+", encoding="utf-8") as log:
+            with mock.patch.object(self.loaded(), "LIMIT_S", 2):
+                self.assertEqual(self.loaded().run([sys.executable, "-c", code], log), 124)
+            time.sleep(4)
+            log.seek(0)
+            self.assertEqual(runner_commands(log.read()), [])
+
+    def test_a_stop_of_the_printer_ends_the_command(self):
+        """The command has a process group of its own, so Ctrl-C reaches the printer alone, and the printer passes it on."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp, open(Path(temp) / "log", "w+", encoding="utf-8") as log:
+            started = []
+
+            def interrupted(command, **options):
+                process = subprocess.Popen(command, **options)
+                started.append((process, process.wait))
+                process.wait = mock.Mock(side_effect=[KeyboardInterrupt, None])
+                return process
+
+            fake = mock.Mock(wraps=subprocess, Popen=interrupted, TimeoutExpired=subprocess.TimeoutExpired, SubprocessError=subprocess.SubprocessError)
+            with mock.patch.object(self.loaded(), "subprocess", fake), self.assertRaises(KeyboardInterrupt):
+                self.loaded().run([sys.executable, "-c", "import time; time.sleep(60)"], log)
+            self.assertNotEqual(started[0][1](timeout=20), 0)
+
+    @unittest.skipIf(os.name == "nt", NO_SIGNAL_EXIT)
+    def test_a_signal_to_the_printer_ends_the_command(self):
+        """The runner stops a step with SIGTERM. The command ends too, and the log takes workflow commands again."""
+        code = "import pathlib, sys, time\nwhile True:\n    pathlib.Path(sys.argv[1]).open('a').write('x'); time.sleep(0.05)"
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(number=number), tempfile.TemporaryDirectory() as temp:
+                beat, log = Path(temp) / "beat", Path(temp) / "log"
+                with open(log, "wb") as out, subprocess.Popen(
+                        [sys.executable, "-B", str(PRINTER_PATH), "--", sys.executable, "-c", code, str(beat)], stdout=out, stderr=out) as printer:
+                    limit = time.monotonic() + 30
+                    while not (beat.exists() and beat.stat().st_size) and time.monotonic() < limit:
+                        time.sleep(0.05)
+                    printer.send_signal(number)
+                    self.assertEqual(printer.wait(timeout=30), 128 + number)
+                size = beat.stat().st_size
+                time.sleep(0.5)
+                self.assertEqual((beat.stat().st_size, size > 0), (size, True))
+                text = log.read_text(encoding="utf-8")
+                self.assertIn(f"\n::{text.partition('::stop-commands::')[2].splitlines()[0]}::\n", text)
+
+    def test_output_is_in_the_log_while_the_command_still_runs(self):
+        """A line is there before the command ends, and a child it leaves behind does not hold the step."""
+        code = ("import os, subprocess, sys, time; print('FAILED (failures=1)', flush=True);"
+                " subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)']);"
+                " limit = time.monotonic() + 40\n"
+                "while not os.path.exists(sys.argv[1]) and time.monotonic() < limit: time.sleep(0.05)\n"
+                "raise SystemExit(1)")
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp, ThreadPoolExecutor(1) as pool:
+            path, seen = Path(temp) / "log", Path(temp) / "seen"
+            with open(path, "wb") as log:
+                running = pool.submit(driver.run_child, [sys.executable, "-B", str(PRINTER_PATH), "--", sys.executable, "-c", code, str(seen)],
+                                      stdout=log, stderr=log, timeout=60)
+                limit = time.monotonic() + 30
+                while b"FAILED (failures=1)" not in path.read_bytes() and time.monotonic() < limit:
+                    time.sleep(0.05)
+                early, runs = path.read_text(encoding="utf-8"), not running.done()
+                seen.touch()
+                released = time.monotonic()
+                done = running.result(timeout=60)
+                elapsed = time.monotonic() - released
+        self.assertIn("FAILED (failures=1)", early)
+        self.assertTrue(runs, "the command had ended before the line was read")
+        self.assertEqual(done.returncode, 1, early)
+        self.assertLess(elapsed, 15)
+
+    def test_no_two_logs_share_the_token(self):
+        """A test that knows the token could end the stop."""
+        logs = {self.printer("--", sys.executable, "-c", "pass")[1] for _ in range(2)}
+        self.assertEqual(len(logs), 2)
+
+    def test_the_planted_command_would_be_obeyed_without_the_printer(self):
+        """The planted line is a workflow command: without the printer the runner would act on it."""
+        self.assertEqual(runner_commands(f"   {self.HOLD}\n"), [self.HOLD])
+
+    def test_a_missing_file_or_argument_fails(self):
+        """A file that is not there and a call without an argument end with an error, never with empty output."""
+        for arguments, code in ((["/nonexistent/run.json"], 1), ([], 2), (["--"], 2), (["a", "b"], 2)):
+            done = driver.run_child(
+                [sys.executable, "-B", str(PRINTER_PATH), *arguments],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(done.returncode, code, done.stderr)
+
+    def test_the_driver_keeps_its_own_commands_only(self):
+        """A failing suite that prints the hold annotation makes the driver fail and gives the runner no command."""
+        with tempfile.TemporaryDirectory() as temp:
+            body = f"def test_a(self):\n    self.fail({chr(10) + self.HOLD!r})\n"
+            suite = write_suite(temp, "held.py", body)
+            code, output = run_driver(temp, [suite], ["--min-executed", "1"])
+        self.assertEqual(code, 1, output)
+        self.assertIn(self.HOLD, output)
+        self.assertEqual(
+            runner_commands(output),
+            ["::error::harness self-tests failed on this platform: held.py"],
+        )
+
+    def test_the_driver_prints_names_reasons_and_child_reports_as_text(self):
+        """A skip reason, a failed subtest's name and a child report come from the suite and are no command."""
+        old, crash = "##[error]Gate held: review open", report_block(f"\n{self.HOLD}\n")
+        with tempfile.TemporaryDirectory() as temp:
+            body = (f"def test_skipped(self):\n    self.skipTest({old + ' reason'!r})\n"
+                    f"def test_named(self):\n    with self.subTest({old + ' name'!r}):\n        self.fail('x')\n"
+                    f"def test_child(self):\n    import sys\n    print({crash!r}, file=sys.stderr)\n")
+            code, output = run_driver(temp, [write_suite(temp, "held.py", body)], ["--min-executed", "1"])
+        self.assertEqual(code, 1, output)
+        for text in ("skipped test_skipped", old + " reason", old + " name", self.HOLD):
+            self.assertIn(text, output)
+        self.assertEqual([line.split("::")[1] for line in runner_commands(output)],
+                         ["warning title=Self-test child ended by a signal", "error"], output)
 
 
 class HookToolchainTable(unittest.TestCase):

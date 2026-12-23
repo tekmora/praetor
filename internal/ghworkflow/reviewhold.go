@@ -10,7 +10,12 @@ import (
 )
 
 const (
-	// ReviewHoldTitle identifies a refusal that the release workflow may reconsider.
+	// ReviewHoldStepName names the step that counts open reviews. The release workflow finds a held run by the failure of
+	// this step or of ReviewCheckStepName, so a workflow has to render both under these names.
+	ReviewHoldStepName = "Stop while review is open"
+	// ReviewCheckStepName names the step with which a heavy leg reads the result of the review gate.
+	ReviewCheckStepName = "Stop on held review"
+	// ReviewHoldTitle is the title of the annotation a held step leaves for the reader.
 	ReviewHoldTitle = "Gate held: review open"
 	// ReviewHoldBots is the case-insensitive bot pattern rendered into both scripts.
 	// Match check names/app slugs and status contexts/creator logins, including
@@ -186,7 +191,7 @@ var reviewHoldScript = renderReviewHoldScript(ReviewHoldWaitMinutes, ReviewHoldP
 // The reference parameter is retained for signature stability but ignored: the
 // gate-job pattern uses one inline step per workflow with no YAML anchors.
 func RenderReviewHoldStep(_ bool) string {
-	return "      - name: Stop while review is open\n" +
+	return "      - name: " + ReviewHoldStepName + "\n" +
 		"        id: review-hold\n" +
 		"        if: " + ReviewHoldCondition + "\n" +
 		"        timeout-minutes: " + strconv.Itoa(ReviewHoldStepTimeoutMinutes) + "\n" +
@@ -205,7 +210,7 @@ func RenderReviewHoldStep(_ bool) string {
 // (fail closed).
 func RenderReviewCheckStep() string {
 	escaped := strings.ReplaceAll(ReviewHoldTitle, ":", "%3A")
-	return "      - name: Stop on held review\n" +
+	return "      - name: " + ReviewCheckStepName + "\n" +
 		"        id: review-check\n" +
 		"        if: " + ReviewCheckCondition + "\n" +
 		"        shell: bash\n" +

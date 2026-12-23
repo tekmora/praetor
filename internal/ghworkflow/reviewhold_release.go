@@ -10,29 +10,23 @@ import (
 
 const (
 	// reviewHoldReleaseScript locates only the newest PR run on the current head.
-	// Current-attempt jobs supply their check-run annotation IDs; older attempts
+	// The jobs of the current attempt name the step that failed; older attempts
 	// must not cause an unrelated failure to be rerun indefinitely.
-	reviewHoldReleaseScript = reviewHoldLibrary + `RELEASE_TITLE='Review hold release read failed'
+	reviewHoldReleaseScript = reviewHoldLibrary +
+		"HOLD_STEP='" + ReviewHoldStepName + "'\nHOLD_CHECK_STEP='" + ReviewCheckStepName + "'\n" +
+		`RELEASE_TITLE='Review hold release read failed'
 trap 'HOLD_TITLE="$RELEASE_TITLE"; review_error' ERR
-# A failed run needs a hold on this attempt. Ignore ordinary test failures.
-require_hold_annotation() {
-  local jobs failed failed_count held job_index check_url check_id annotations
+# A failed run is held only when a hold step failed in this attempt. Its annotation proves nothing: a test that prints
+# the same workflow command makes one, and an ordinary test failure was then rerun without end.
+require_held_step() {
+  local jobs held
   HOLD_CAUSE="job read failed: run $run_id attempt $attempt"
   jobs=$(review_pages "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/attempts/$attempt/jobs" jobs)
-  failed="$REVIEW_TMP/failed.json"
-  jq --binary -c '[.[] | select(.conclusion == "failure")]' "$jobs" > "$failed"
-  failed_count=$(jq --binary 'length' "$failed")
-  held=false
-  for ((job_index=0; job_index<failed_count && job_index<2000; job_index++)); do
-    check_url=$(jq --binary -er --argjson i "$job_index" '.[$i].check_run_url' "$failed")
-    check_id="${check_url##*/}"
-    [[ "$check_id" =~ ^[0-9]+$ ]]
-    HOLD_CAUSE="annotation read failed: check $check_id"
-    annotations=$(review_pages "repos/$GITHUB_REPOSITORY/check-runs/$check_id/annotations" '')
-    if [[ $(jq --binary --arg title "$HOLD_TITLE" 'any(.[]; .title == $title and .annotation_level == "failure")' "$annotations") == true ]]; then
-      held=true
-    fi
-  done
+  HOLD_CAUSE="invalid job steps: run $run_id attempt $attempt"
+  held=$(jq --binary -r --arg hold "$HOLD_STEP" --arg check "$HOLD_CHECK_STEP" '
+    [.[] | select(.conclusion == "failure") | .steps |
+      if type == "array" then .[] else error("job without steps") end |
+      select(.conclusion == "failure" and (.name == $hold or .name == $check))] | length > 0' "$jobs")
   if [[ "$held" != true ]]; then exit 0; fi
 }
 # The serial PR scans are subshells. Reserve the shared slot before contacting
@@ -99,7 +93,7 @@ select_release_candidate() {
       select(any(.pull_requests[]; .number == $number) or
         (.pull_requests == [] and $repo != "" and .head_repository.full_name == $repo))] |
     max_by(.run_number) // {}' "$runs" > "$run"
-  # Busy runs keep their hold annotations. Every scheduled pass rescans open PRs,
+  # Busy runs keep their held steps. Every scheduled pass rescans open PRs,
   # so defer them until completion without cancelling another active leg.
   if [[ $(jq --binary -r '.status' "$run") != completed ]]; then exit 0; fi
   conclusion=$(jq --binary -r '.conclusion' "$run")
@@ -109,7 +103,7 @@ select_release_candidate() {
   run_id=$(jq --binary -er '.id | numbers | select(. > 0 and . == floor)' "$run")
   HOLD_CAUSE="missing or invalid run_attempt: run $run_id"
   attempt=$(run_attempt "$run")
-  if [[ "$conclusion" == failure ]]; then require_hold_annotation; fi
+  if [[ "$conclusion" == failure ]]; then require_held_step; fi
   require_recent_run
 }
 # Keep errexit active inside each scan; a conditional function call disables it.
