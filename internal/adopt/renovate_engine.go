@@ -167,11 +167,15 @@ func mergeRenovateAdoptionRules(ctx context.Context, s *adoptSession, data []byt
 
 // mergeEnginePin adds the workflow pin manager, which follows the engine's default branch.
 func mergeEnginePin(ctx context.Context, s *adoptSession, data []byte) ([]byte, bool, error) {
-	branch, err := renovatePinBranch(ctx, s)
+	branch, warning, err := renovatePinBranch(ctx, s.opts.LockSourceRoot, data)
 	if err != nil {
 		return nil, false, err
 	}
-	return mergeRenovatePinManager(data, branch)
+	merged, changed, err := mergeRenovatePinManager(data, branch)
+	if err == nil && warning != "" {
+		s.report.addWarning("%s", warning)
+	}
+	return merged, changed, err
 }
 
 // mergeRenovateEngineRule ensures Renovate configuration disables automatic bumps for Praetor engine packages.

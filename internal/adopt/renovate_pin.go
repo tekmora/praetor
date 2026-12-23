@@ -20,22 +20,52 @@ import (
 
 const renovatePinDescription = "praetor workflow engine commit pin: track the engine default branch"
 
-// renovatePinBranch names the branch the pin manager follows: the default branch of the engine
-// repository, as the engine checkout adoption runs from records it. Without that record it is
-// forge.FallbackDefaultBranch, and a warning says so.
-func renovatePinBranch(ctx context.Context, s *adoptSession) (string, error) {
-	branch, err := recordedEngineBranch(ctx, s.opts.LockSourceRoot)
-	if err == nil {
-		return branch, nil
+// renovatePinBranch names the branch the pin manager in data is to follow: the default branch of the engine repository, as the
+// engine checkout adoption runs from records it. Without that record a manager that is there keeps its branch, for an earlier
+// adoption may have read it, and a new one gets forge.FallbackDefaultBranch. warning says so, "" when the branch was read.
+func renovatePinBranch(ctx context.Context, lockSourceRoot string, data []byte) (branch, warning string, err error) {
+	branch, unread := recordedEngineBranch(ctx, lockSourceRoot)
+	if unread == nil {
+		return branch, "", nil
 	}
 	if ctx.Err() != nil {
-		return "", fmt.Errorf("read the engine's default branch: %w", ctx.Err())
+		return "", "", fmt.Errorf("read the engine's default branch: %w", ctx.Err())
 	}
-	s.report.addWarning("renovate-engine-branch: the Renovate manager for workflow engine pins follows branch %q, because adoption "+
+	branch, how := presentPinBranch(data), "keeps following"
+	if branch == "" {
+		branch, how = forge.FallbackDefaultBranch, "follows"
+	}
+	return branch, fmt.Sprintf("renovate-engine-branch: the Renovate manager for workflow engine pins %s branch %q, because adoption "+
 		"could not read the engine's default branch (%v). If https://%s has another default branch, rerun adopt with --lock-source-root "+
-		"naming a clone of it.",
-		forge.FallbackDefaultBranch, err, gomanifest.EngineModulePath)
-	return forge.FallbackDefaultBranch, nil
+		"naming a clone of it.", how, branch, unread, gomanifest.EngineModulePath), nil
+}
+
+// presentPinBranch is the branch the pin manager in data follows, "" when there is none or it names no branch, as the HEAD of
+// earlier releases. A document the merge refuses holds none.
+func presentPinBranch(data []byte) string {
+	text, _, err := normalizeRenovateDocument(data)
+	if err != nil {
+		return ""
+	}
+	root, err := clientjson.DecodeObject([]byte(text))
+	if err != nil {
+		return ""
+	}
+	managers, err := readRenovatePinManagers(root)
+	if err != nil {
+		return ""
+	}
+	found, err := findRenovateRule(managers, renovatePinDescription, "customManagers")
+	if err != nil || found < 0 {
+		return ""
+	}
+	var manager struct {
+		CurrentValueTemplate string `json:"currentValueTemplate"`
+	}
+	if json.Unmarshal(managers[found], &manager) != nil || manager.CurrentValueTemplate == "HEAD" || !config.ValidBranchName(manager.CurrentValueTemplate) {
+		return ""
+	}
+	return manager.CurrentValueTemplate
 }
 
 // recordedEngineBranch reads the origin HEAD that the engine checkout at root records. A fork's

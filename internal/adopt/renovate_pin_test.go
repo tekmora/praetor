@@ -197,22 +197,54 @@ func TestRenovatePinBranch(t *testing.T) {
 		{"no checkout", "", "main", "no engine checkout is in use"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := &adoptSession{opts: AdoptOptions{LockSourceRoot: tc.root}, report: &AdoptReport{}}
-			branch, err := renovatePinBranch(t.Context(), s)
+			branch, warning, err := renovatePinBranch(t.Context(), tc.root, []byte("{}"))
 			if err != nil || branch != tc.branch {
 				t.Fatalf("want %q, got %q, %v", tc.branch, branch, err)
 			}
-			warnings := strings.Join(s.report.Warnings, "\n")
-			if (warnings == "") != (tc.reason == "") || !strings.Contains(warnings, tc.reason) {
-				t.Fatalf("want a warning naming %q, got %q", tc.reason, warnings)
+			if (warning == "") != (tc.reason == "") || !strings.Contains(warning, tc.reason) {
+				t.Fatalf("want a warning naming %q, got %q", tc.reason, warning)
 			}
 		})
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	s := &adoptSession{opts: AdoptOptions{LockSourceRoot: engineCheckout(t, engine, "trunk")}, report: &AdoptReport{}}
-	if branch, err := renovatePinBranch(ctx, s); err == nil || branch != "" || len(s.report.Warnings) != 0 {
-		t.Fatalf("a cancelled read passed as a missing branch: %q, %v, %v", branch, err, s.report.Warnings)
+	if branch, warning, err := renovatePinBranch(ctx, engineCheckout(t, engine, "trunk"), []byte("{}")); err == nil || branch != "" || warning != "" {
+		t.Fatalf("a cancelled read passed as a missing branch: %q, %v, %q", branch, err, warning)
+	}
+}
+
+// TestRenovatePinManagerKeepsItsBranch pins that a branch adoption cannot read changes no manager that is there, that one which names no
+// branch gets the fallback, and that a branch which was read wins.
+func TestRenovatePinManagerKeepsItsBranch(t *testing.T) {
+	trunk, err := renderRenovatePinManager("trunk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := engineCheckout(t, "https://github.com/tekmora/praetor.git", "next")
+	for _, tc := range []struct{ name, manager, root, branch, warning string }{
+		{"unread branch", string(trunk), "", "trunk", `keeps following branch "trunk"`},
+		{"HEAD of earlier releases", headPinManager, "", "main", `follows branch "main"`},
+		{"no branch name", strings.Replace(string(trunk), `"trunk"`, `"a..b"`, 1), "", "main", `follows branch "main"`},
+		{"no value", strings.Replace(string(trunk), `"trunk"`, `7`, 1), "", "main", `follows branch "main"`},
+		{"a branch that was read", string(trunk), next, "next", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &adoptSession{opts: AdoptOptions{LockSourceRoot: tc.root}, report: &AdoptReport{}}
+			merged, changed, err := mergeEnginePin(t.Context(), s, []byte(`{"customManagers":[`+tc.manager+`]}`))
+			if err != nil || changed != (tc.branch != "trunk") {
+				t.Fatalf("changed=%v err=%v", changed, err)
+			}
+			if manager := onlyPinManager(t, string(merged)); manager.CurrentValueTemplate != tc.branch {
+				t.Fatalf("the manager follows %q, want %q", manager.CurrentValueTemplate, tc.branch)
+			}
+			if warnings := strings.Join(s.report.Warnings, "\n"); (warnings == "") != (tc.warning == "") || !strings.Contains(warnings, tc.warning) {
+				t.Fatalf("want a warning with %q, got %q", tc.warning, warnings)
+			}
+		})
+	}
+	s := &adoptSession{report: &AdoptReport{}}
+	if _, _, err := mergeEnginePin(t.Context(), s, []byte(`{"customManagers":{}}`)); err == nil || len(s.report.Warnings) != 0 {
+		t.Fatalf("a refused document must name its fault and no branch: %v, %v", err, s.report.Warnings)
 	}
 }
 
