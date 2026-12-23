@@ -160,21 +160,22 @@ func checkHeredocTrailingGoCommand(t *testing.T, commands []ShellCodeCommand, li
 	}
 }
 
-// TestShellArguments proves argument words come from the original text, with redirections removed and substitutions kept as their own commands.
+// TestShellArguments proves argument words come from the original text, with redirections marked and substitutions kept as their own commands.
 func TestShellArguments(t *testing.T) {
 	const script = "X=1; env python3 2> log -X \"$(printf dev)\" -m py\\\nt\\est"
 	commands, ok := ShellArguments(script, 2, 3)
-	if !ok || len(commands) != 3 || len(commands[2]) != 6 {
+	if !ok || len(commands) != 3 || len(commands[2]) != 7 {
 		t.Fatalf("unexpected commands %+v, ok %v", commands, ok)
 	}
 	outer := commands[2]
 	want := []ShellArgument{
-		{Code: "env", LiteralPrefix: "env", Plain: true},
-		{Code: "python3", LiteralPrefix: "python3", Plain: true},
-		{Code: "-X", LiteralPrefix: "-X", Plain: true},
-		{Code: `"$____________"`, Expanded: true},
-		{Code: "-m", LiteralPrefix: "-m", Plain: true},
-		{Code: "pyt__st", LiteralPrefix: "pytest"},
+		{Code: "env", Text: "env"},
+		{Code: "python3", Text: "python3"},
+		{Code: "2> log", Redirection: true},
+		{Code: "-X", Text: "-X"},
+		{Code: `"$____________"`, Text: ShellExpansion, Substituted: true},
+		{Code: "-m", Text: "-m"},
+		{Code: "pyt__st", Text: "pytest"},
 	}
 	if commands[0][0].Code != "printf" || commands[1][0].Code != "X=1" || !reflect.DeepEqual(outer, want) {
 		t.Errorf("lost nested command or argument evidence: %+v", commands)
@@ -197,18 +198,18 @@ func TestShellArgumentsBounds(t *testing.T) {
 	}
 }
 
-// TestShellArgumentsLiteralPrefix proves a literal dollar sign is kept apart from an expansion start.
-func TestShellArgumentsLiteralPrefix(t *testing.T) {
+// TestShellArgumentsLiteral proves a literal dollar sign is kept apart from an expansion start.
+func TestShellArgumentsLiteral(t *testing.T) {
 	for _, tc := range []struct {
-		word, prefix string
-		expanded     bool
+		word, literal string
+		expanded      bool
 	}{
 		{`'cost$HOME'`, "cost$HOME", false},
 		{`"cost\$HOME"`, "cost$HOME", false},
 		{`"cost$"`, "cost$", false},
 		{`"cost$HOME"`, "cost", true},
 		{`cost${HOME}`, "cost", true},
-		{`cost$((1+2))`, "cost", true},
+		{`cost$((1+2))`, "cost0", false},
 		{`cost$(printf x)`, "cost", true},
 	} {
 		commands, ok := ShellArguments("echo "+tc.word, 1, 2)
@@ -216,9 +217,103 @@ func TestShellArgumentsLiteralPrefix(t *testing.T) {
 			t.Fatalf("unexpected commands for %q: %+v", tc.word, commands)
 		}
 		arg := commands[len(commands)-1][1]
-		if arg.LiteralPrefix != tc.prefix || arg.Expanded != tc.expanded || arg.Plain {
-			t.Errorf("%q: got %+v, want prefix %q expanded %v", tc.word, arg, tc.prefix, tc.expanded)
+		if arg.Literal() != tc.literal || arg.Expanded() != tc.expanded || arg.Substituted != (tc.expanded || strings.Contains(tc.word, "((")) || arg.Vanishes {
+			t.Errorf("%q: got %+v, want %q without expansions, expanded %v", tc.word, arg, tc.literal, tc.expanded)
 		}
+	}
+}
+
+// TestShellArgumentsText proves that the literal text around an expansion stays readable, and that only a word made of unquoted expansions
+// can vanish. The table writes an expansion as %.
+func TestShellArgumentsText(t *testing.T) {
+	for _, tc := range []struct {
+		word, text string
+		vanishes   bool
+	}{
+		{`plain`, "plain", false},
+		{`$EXTRA`, "%", true},
+		{`$@`, "%", true},
+		{`$1`, "%", true},
+		{`${EXTRA}`, "%", true},
+		{`${EXTRA:-${OTHER:-a b}}`, "%", true},
+		{`$(printf '%s' ")" x)`, "%", true},
+		{"`printf x`", "%", true},
+		{`$((1 + (2)))`, "0", false},
+		{`$?`, "0", false},
+		{`$#`, "0", false},
+		{`${#EXTRA}`, "0", false},
+		{`$$-x`, "0-x", false},
+		{`${?}`, "0", false},
+		{`$?abc`, "0abc", false},
+		{`$#abc`, "0abc", false},
+		{`${#}`, "0", false},
+		{`${A}${B}`, "%%", true},
+		{`"$EXTRA"`, "%", false},
+		{`$A""`, "%", false},
+		{`""$A`, "%", false},
+		{`$1abc`, "%abc", false},
+		{`${EXTRA}echo`, "%echo", false},
+		{`${EXTRA}_`, "%_", false},
+		{`$EXTRA/echo`, "%/echo", false},
+		{`$(printf x)echo`, "%echo", false},
+		{`-${EMPTY}m`, "-%m", false},
+		{`-"${EMPTY}"'m'`, "-%m", false},
+		{`-${A:-$B}m${C}pytest`, "-%m%pytest", false},
+		{`'${NO}'m`, "${NO}m", false},
+		{`$'echo'`, "echo", false},
+		{`-$'m'`, "-m", false},
+		{`$'a\tb'`, "%", false},
+		{`<(printf x)`, "%", false},
+	} {
+		commands, ok := ShellArguments("echo "+tc.word, 1, 4)
+		if !ok || len(commands) == 0 {
+			t.Fatalf("%q unreadable: %+v", tc.word, commands)
+		}
+		words := commands[len(commands)-1]
+		if want := strings.ReplaceAll(tc.text, "%", ShellExpansion); len(words) != 2 || words[1].Text != want || words[1].Vanishes != tc.vanishes {
+			t.Errorf("%q: got %+v, want text %q vanishes %v", tc.word, words, want, tc.vanishes)
+		}
+	}
+}
+
+// TestShellArgumentsRedirections proves that a redirection keeps its descriptor and operand, and its place between the words.
+func TestShellArgumentsRedirections(t *testing.T) {
+	for script, want := range map[string]string{
+		"a >b c":               "a [>b] c",
+		"a 2> b c":             "a [2> b] c",
+		"a c 2>&1 >b":          "a c [2>&1] [>b]",
+		"a {out}>b c":          "a [{out}>b] c",
+		"a {out[0]}>b c":       "a [{out[0]}>b] c",
+		"a {o-t}>b c":          "a {o-t} [>b] c",
+		"a c>b":                "a c [>b]",
+		"a &>>b c":             "a [&>>b] c",
+		"a >\"$(true)\" c":     "a [>\"$______\"] c",
+		"a <<END c\nbody\nEND": "a [<<___] c",
+	} {
+		commands, ok := ShellArguments(script, 3, 2)
+		if !ok || len(commands) == 0 {
+			t.Fatalf("%q unreadable", script)
+		}
+		var got []string
+		for _, word := range commands[len(commands)-1] {
+			if word.Redirection {
+				got = append(got, "["+word.Code+"]")
+				continue
+			}
+			got = append(got, word.Code)
+		}
+		if text := strings.Join(got, " "); text != want {
+			t.Errorf("%q: got %q, want %q", script, text, want)
+		}
+	}
+}
+
+// TestShellArgumentsText_ManyExpansions reads a word of 100000 expansions.
+func TestShellArgumentsText_ManyExpansions(t *testing.T) {
+	const count = 100000
+	commands, ok := ShellArguments("echo "+strings.Repeat("${A}", count), 1, 2)
+	if !ok || len(commands) != 1 || commands[0][1].Text != strings.Repeat(ShellExpansion, count) || !commands[0][1].Vanishes {
+		t.Fatalf("a word of %d expansions was misread, ok %v", count, ok)
 	}
 }
 
@@ -313,7 +408,7 @@ func TestShellArguments_SubstitutionKeepsItsDollarSign(t *testing.T) {
 				push = command
 			}
 		}
-		if len(push) != 4 || !push[3].Expanded || strings.Count(push[3].Code, "$") != 1 || len(push[3].Code) != len(word) {
+		if len(push) != 4 || !push[3].Expanded() || strings.Count(push[3].Code, "$") != 1 || len(push[3].Code) != len(word) {
 			t.Errorf("%s: %+v", word, push)
 		}
 	}

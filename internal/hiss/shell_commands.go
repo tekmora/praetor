@@ -35,7 +35,8 @@ var (
 	shellRedirection     = regexp.MustCompile(`^[0-9]*(?:[<>]|&>)`)
 	shellRedirectionOnly = regexp.MustCompile(`^[0-9]*` + shellRedirectOperator + `$`)
 	shellRedirectStart   = regexp.MustCompile(`^` + shellRedirectOperator)
-	shellDescriptor      = regexp.MustCompile(`^[0-9]+$`)
+	// shellDescriptor is what may touch a redirection: a number, or the {name} for which bash opens a new one.
+	shellDescriptor = regexp.MustCompile(`^(?:[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\})$`)
 )
 
 const shellRedirectOperator = `(?:&>>?|<<<|<<-?|>>|[<>]&|<>|>\||[<>])`
@@ -72,10 +73,18 @@ var shellInterpreters = map[string]bool{
 }
 
 // shellCmd is one simple command: the operator before it, its words and their offsets.
+// redirects holds the redirections that an argument list leaves out of the words.
 type shellCmd struct {
-	sep   string
-	words []string
-	at    []int
+	sep       string
+	words     []string
+	at        []int
+	redirects []shellRedirect
+}
+
+// shellRedirect is one redirection with its descriptor and operand, and where it starts.
+type shellRedirect struct {
+	at   int
+	code string
 }
 
 // splitShellCommands cuts a logical line of code into its simple commands. A process
@@ -148,7 +157,10 @@ func (t *shellTokenizer) redirectOperator(i int) string {
 // adjacent descriptor belongs to the operator. Quotes and substitutions in the
 // operand already occupy single word fragments in the lexer's current view.
 func (t *shellTokenizer) redirect(i int, op string) int {
-	if t.start >= 0 && (op[0] == '&' || !shellDescriptor.MatchString(t.text[t.start:i])) {
+	from := i
+	if t.start >= 0 && op[0] != '&' && shellDescriptor.MatchString(t.text[t.start:i]) {
+		from = t.start
+	} else {
 		t.cur.addWord(t.text, t.start, i)
 	}
 	t.start = -1
@@ -159,6 +171,7 @@ func (t *shellTokenizer) redirect(i int, op string) int {
 	for i < len(t.text) && strings.IndexByte(" \t;&|()<>", t.text[i]) < 0 {
 		i++
 	}
+	t.cur.redirects = append(t.cur.redirects, shellRedirect{at: from, code: t.text[from:i]})
 	return i
 }
 

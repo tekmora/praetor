@@ -150,9 +150,12 @@ func (r *shellCodeReader) scanToken(text string, i int, code *strings.Builder) i
 		part := r.lines[r.physical]
 		if r.words.arguments != nil && shellExpansionAt(text[i:], before, r.lex.top(), len(r.lex.stack) > depth) {
 			view := r.words.views[len(r.words.views)-1]
-			view.expansions = append(view.expansions, view.source.Len())
+			view.expand(text[i:], len(r.lex.stack) > depth, depth)
 		}
 		r.words.token(r.text[i:next], code.String()[length:], before, &r.lex, depth, r.physical, part.rawStart+i-part.start)
+		if len(r.lex.stack) < depth {
+			r.words.views[len(r.words.views)-1].closeExpansions(len(r.lex.stack))
+		}
 	}
 	return next
 }

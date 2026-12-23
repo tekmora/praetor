@@ -5,6 +5,7 @@
 package hiss
 
 import (
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -28,14 +29,44 @@ type ShellCodeCommand struct {
 	Words  []ShellCodeWord
 }
 
-// ShellArgument retains masked code for diagnostics and the decoded literal prefix for
-// option parsing. Plain words contain no quoting, escapes or expansion syntax.
+// ShellExpansion stands for one expansion in the text of a ShellArgument. No shell word can hold this byte.
+const ShellExpansion = "\x00"
+
+// ShellArgument is one word of a simple command, or a redirection between its words.
 type ShellArgument struct {
-	Code, LiteralPrefix string
-	Expanded, Plain     bool
+	// Code is the masked code of the word, for diagnostics and patterns.
+	Code string
+	// Text is the word with its quotes and escapes read and each outermost expansion written as one ShellExpansion, a number that is
+	// never empty, such as $? or an arithmetic expansion, as 0.
+	Text string
+	// Vanishes reports a word of unquoted expansions alone. The shell drops it when all of them are empty.
+	Vanishes bool
+	// Substituted reports that the shell puts something in for a part of the word, a number included. Its Text is then not what a program gets.
+	Substituted bool
+	// Redirection reports a redirection with its operand, which is no argument.
+	Redirection bool
 }
 
-// ShellArguments returns simple commands before wrapper resolution, without redirections.
+// Expanded reports whether the word holds an expansion that can be empty.
+func (a ShellArgument) Expanded() bool {
+	return strings.Contains(a.Text, ShellExpansion)
+}
+
+// Literal returns the word as the shell reads it when each of its expansions is empty.
+func (a ShellArgument) Literal() string {
+	return strings.ReplaceAll(a.Text, ShellExpansion, "")
+}
+
+// shellExpansionSpan is one expansion of a view: its first byte and the byte behind it. depth is the lexer depth
+// that ends an expansion with a closing sign; end is 0 while it is open.
+type shellExpansionSpan struct {
+	start, end, depth int
+}
+
+// shellParameter is an expansion without braces: a name, one digit or one special parameter.
+var shellParameter = regexp.MustCompile(`^\$(?:[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-])`)
+
+// ShellArguments returns simple commands before wrapper resolution, with their redirections marked as such.
 // Each substitution supplies its own commands and remains part of its enclosing argument.
 // maxCommands bounds the entire script, including nested commands.
 func ShellArguments(script string, maxLines, maxCommands int) ([][]ShellArgument, bool) {
@@ -92,8 +123,29 @@ type shellCodeView struct {
 	code, source strings.Builder
 	line         int
 	removed      []int
-	expansions   []int
-	origins      []shellSourceOrigin
+	expansions   []shellExpansionSpan
+	// open are the positions in expansions that still wait for their closing sign, the innermost last.
+	open    []int
+	origins []shellSourceOrigin
+}
+
+// expand records the expansion that starts at the end of the source read so far.
+func (v *shellCodeView) expand(text string, opened bool, depth int) {
+	span := shellExpansionSpan{start: v.source.Len(), depth: depth}
+	if opened {
+		v.open = append(v.open, len(v.expansions))
+	} else {
+		span.end = span.start + len(shellParameter.FindString(text))
+	}
+	v.expansions = append(v.expansions, span)
+}
+
+// closeExpansions ends the open expansions whose closing sign was the last token read, now that the lexer is back at depth.
+func (v *shellCodeView) closeExpansions(depth int) {
+	for last := len(v.open) - 1; last >= 0 && v.expansions[v.open[last]].depth >= depth; last-- {
+		v.expansions[v.open[last]].end = v.source.Len()
+		v.open = v.open[:last]
+	}
 }
 
 // shellSourceOrigin maps one contiguous part of a command view to its script byte offset.
@@ -261,22 +313,60 @@ func (w *shellCodeWords) collectArguments(view *shellCodeView, commands []shellC
 	}
 }
 
-// arguments decodes only the literal part before the first expansion in each word.
+// arguments reads the words and redirections of a command in the order of the source.
 func (v *shellCodeView) arguments(cmd shellCmd) []ShellArgument {
-	args := make([]ShellArgument, len(cmd.words))
+	args := make([]ShellArgument, 0, len(cmd.words)+len(cmd.redirects))
+	redirects := cmd.redirects
 	for i, code := range cmd.words {
-		start := cmd.at[i]
-		end := start + len(code)
-		prefixEnd := end
-		if j := sort.SearchInts(v.expansions, start); j < len(v.expansions) {
-			prefixEnd = min(end, v.expansions[j])
+		for len(redirects) > 0 && redirects[0].at < cmd.at[i] {
+			args, redirects = append(args, ShellArgument{Code: redirects[0].code, Redirection: true}), redirects[1:]
 		}
-		args[i] = ShellArgument{
-			Code: code, LiteralPrefix: v.spelling(start, prefixEnd),
-			Expanded: prefixEnd < end, Plain: prefixEnd == end && code == v.source.String()[start:end],
-		}
+		arg := v.argumentText(cmd.at[i], cmd.at[i]+len(code))
+		arg.Code = code
+		args = append(args, arg)
+	}
+	for _, redirect := range redirects {
+		args = append(args, ShellArgument{Code: redirect.code, Redirection: true})
 	}
 	return args
+}
+
+// argumentText reads the quotes and escapes of the word start..end and writes each outermost expansion as one mark or number.
+func (v *shellCodeView) argumentText(start, end int) ShellArgument {
+	first := sort.Search(len(v.expansions), func(i int) bool { return v.expansions[i].start >= start })
+	source := v.source.String()
+	var word strings.Builder
+	at, vanishes, substituted := start, true, false
+	for i := first; i < len(v.expansions) && v.expansions[i].start < end; i++ {
+		span := v.expansions[i]
+		if span.start < at {
+			continue // inside the expansion before it
+		}
+		until := min(max(span.end, span.start+1), end)
+		value, quote, empties := shellExpansionText(source[span.start:until])
+		vanishes = vanishes && empties && span.start == at
+		substituted = substituted || !quote
+		word.WriteString(v.spelling(at, span.start) + value)
+		at = until
+	}
+	word.WriteString(v.spelling(at, end))
+	return ShellArgument{Text: word.String(), Vanishes: vanishes && at == end, Substituted: substituted}
+}
+
+// shellNumber is an expansion that is always a number: the last status, the argument count, the process id, a length or arithmetic.
+var shellNumber = regexp.MustCompile(`^\$(?:[?#$]$|\{[?#$]\}$|\{#|\(\()`)
+
+// shellExpansionText returns the text for an expansion of the lexer, whether it is a $'...' quote, which is read as it stands, and whether the
+// shell can drop it when it is empty. A quote with an escape, which is not decoded, stays an expansion.
+func shellExpansionText(source string) (text string, quote, empties bool) {
+	if shellNumber.MatchString(source) {
+		return "0", false, false
+	}
+	inner, quoted := strings.CutPrefix(source, "$'")
+	if quoted && !strings.Contains(inner, `\`) {
+		return strings.TrimSuffix(inner, "'"), true, false
+	}
+	return ShellExpansion, false, !quoted && strings.IndexByte("$`", source[0]) >= 0
 }
 
 // sourceWords builds ShellCodeWord records for command arguments by extracting matched source and values.
