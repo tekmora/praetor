@@ -1856,9 +1856,21 @@ move without writing it.
 
 For adopters with an existing safely editable Renovate configuration, adoption also merges
 a `customManagers` regex manager for these workflow pins. It uses Renovate's
-[`git-refs` datasource](https://docs.renovatebot.com/modules/datasource/git-refs/) with
-`currentValueTemplate: HEAD` and captures the SHA as `currentDigest`, so the bot can move
-pins to the engine's default branch between adoptions. Its dependency name,
+[`git-refs` datasource](https://docs.renovatebot.com/modules/datasource/git-refs/) and
+captures the SHA as `currentDigest`, so the bot can move pins to the engine's default branch
+between adoptions. `currentValueTemplate` names that branch, as the origin of the engine
+checkout (`--lock-source-root`) records it. In every other case a manager that is there keeps
+its branch, a new one gets `main`, and the warning `renovate-engine-branch` says so: no
+checkout is named, it cannot be read, it records no usable branch, or its origin is another
+repository than the engine's on github.com, such as a fork or an SSH host alias
+(`TestRenovatePinBranch`, `TestRenovatePinManagerKeepsItsBranch`). Renovate looks the value up among branches
+and tags only, so the `HEAD` that earlier releases wrote never found an update. The next
+adoption replaces such a manager in place.
+
+A commit found this way has no release time. If a `minimumReleaseAge` applies to this
+dependency, Renovate's defaults (`minimumReleaseAgeBehaviour: timestamp-required` and
+`internalChecksFilter: strict`) keep the update pending. A package rule that sets
+`minimumReleaseAge` to `null` for this dependency lifts that. Its dependency name,
 `praetor-workflow-engine-pin`, sits outside the engine package names disabled for
 coordinated asset updates. Existing custom managers remain in place; no Renovate configuration
 is created when none exists. A repository restricting `enabledManagers` must include

@@ -662,7 +662,7 @@ func assertReuseUnlisted(t *testing.T, tc reuseUnlistedCase) {
 			t.Fatalf("%s: existing workflow was modified: got %s, want %s", tc.name, got, tc.workflow)
 		}
 	}
-	if tc.warn && len(rep.Warnings) == 0 {
-		t.Errorf("%s: expected a warning for the kept copy, got none", tc.name)
+	if named := strings.Contains(strings.Join(rep.Warnings, "\n"), reuseWorkflowFile); tc.warn && !named {
+		t.Errorf("%s: no warning names the kept copy: %v", tc.name, rep.Warnings)
 	}
 }
