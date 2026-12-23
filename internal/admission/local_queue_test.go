@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/sentinel"
@@ -351,31 +352,46 @@ func tickets(t *testing.T, dir string) []string {
 	return names
 }
 
-// Positive and negative: WaitLocal behind an older waiter is refused at its deadline naming the earlier waiter, and
-// once that waiter left the line it is admitted; it leaves no ticket of its own behind either way.
-func TestWaitLocal_WaitsInLine(t *testing.T) {
-	ctx, _, _ := localRootsFixture(t, true)
-	older := queueWaiters(t, ctx, 1)[0]
-	var log bytes.Buffer
-	w, _ := waiter([]sentinel.HostStats{host(20, 50, 10)}, nil, 20*time.Millisecond, &log)
-	_, release, err := w.WaitLocal(ctx, "newer", 1)
+// requireWaitBehind checks that a timed-out waiter names its predecessor and removes only its own ticket.
+func requireWaitBehind(t *testing.T, ctx context.Context, older *localTicket) {
+	t.Helper()
+	queued := pollingWaiter(time.Millisecond)
+	queued.MaxWait = 20 * time.Millisecond
+	_, release, err := queued.WaitLocal(ctx, "newer", 1)
 	if err == nil || release != nil || !strings.Contains(err.Error(), "1 earlier waiters first") {
 		t.Fatalf("WaitLocal behind an older waiter: release %v, err %v", release != nil, err)
 	}
 	if left := tickets(t, older.dir); len(left) != 1 || left[0] != older.name() {
 		t.Fatalf("tickets after a refused wait: %v, want only the older one", left)
 	}
-	if err := older.leave(); err != nil {
-		t.Fatal(err)
-	}
-	_, release, err = w.WaitLocal(ctx, "newer", 1)
-	if err != nil || release == nil {
-		t.Fatalf("WaitLocal first in line: release %v, err %v", release != nil, err)
-	}
-	if err := release(); err != nil {
-		t.Fatal(err)
-	}
-	if left := tickets(t, older.dir); len(left) != 0 {
-		t.Fatalf("tickets after an admitted wait: %v", left)
-	}
+}
+
+// TestWaitLocal_WaitsInLine requires admission on the first reading once the older waiter leaves.
+func TestWaitLocal_WaitsInLine(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, _, _ := localRootsFixture(t, true)
+		older := queueWaiters(t, ctx, 1)[0]
+		requireWaitBehind(t, ctx, older)
+		if err := older.leave(); err != nil {
+			t.Fatal(err)
+		}
+		// A slow host reading can outlast the refusal budget even with a free slot.
+		var log bytes.Buffer
+		first, calls := waiter([]sentinel.HostStats{host(20, 50, 10)}, nil, 30*time.Second, &log)
+		read := first.Read
+		first.Read = func() (sentinel.HostStats, error) {
+			time.Sleep(30 * time.Millisecond)
+			return read()
+		}
+		_, release, err := first.WaitLocal(ctx, "newer", 1)
+		if err != nil || release == nil || *calls != 1 {
+			t.Fatalf("WaitLocal first in line: release %v, err %v, readings %d", release != nil, err, *calls)
+		}
+		if err := release(); err != nil {
+			t.Fatal(err)
+		}
+		if left := tickets(t, older.dir); len(left) != 0 {
+			t.Fatalf("tickets after an admitted wait: %v", left)
+		}
+	})
 }
