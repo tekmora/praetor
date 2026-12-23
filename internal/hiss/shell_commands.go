@@ -31,8 +31,9 @@ var (
 	shellAssignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=`)
 	// shellRedirection is a redirection word; shellRedirectionOnly is one whose target is the
 	// next word.
-	shellRedirection     = regexp.MustCompile(`^[0-9]*(?:[<>]|&>)`)
-	shellRedirectionOnly = regexp.MustCompile(`^[0-9]*(?:[<>]{1,2}|&>|>&|<&)$`)
+	shellRedirection      = regexp.MustCompile(`^[0-9]*(?:[<>]|&>)`)
+	shellRedirectionOnly  = regexp.MustCompile(`^[0-9]*(?:[<>]{1,2}|&>|>&|<&)$`)
+	shellRedirectOperator = regexp.MustCompile(`^(?:&>>?|<<<|<<|<>|<&|>>|>\||>&|[<>])`)
 )
 
 // shellOperators are the control operators, longest first.
@@ -71,6 +72,7 @@ type shellCmd struct {
 	sep   string
 	words []string
 	at    []int
+	input bool
 }
 
 // splitShellCommands cuts a logical line of code into its simple commands. A process
@@ -80,12 +82,19 @@ type shellCmd struct {
 // pattern list at the end of a line is not lost. Inside a [[ ... ]] test nothing is an
 // operator: the regular expression of `[[ $f =~ \.(sh|bash)$ ]]` pipes nothing anywhere.
 func splitShellCommands(text string) []shellCmd {
-	t := shellTokenizer{text: text, start: -1}
-	for i := 0; i < len(text) && len(t.cmds) < maxShellCommands; {
+	commands, _ := splitShellCommandsBounded(text, maxShellCommands, false)
+	return commands
+}
+
+// splitShellCommandsBounded optionally separates redirects from argv and retains stdin use.
+func splitShellCommandsBounded(text string, limit int, redirects bool) ([]shellCmd, bool) {
+	t := shellTokenizer{text: text, start: -1, redirects: redirects}
+	i := 0
+	for i < len(text) && len(t.cmds) < limit {
 		i = t.step(i)
 	}
-	t.cur.addWord(text, t.start, len(text))
-	return append(t.cmds, t.cur)
+	t.finishWord(len(text))
+	return append(t.cmds, t.cur), i >= len(text)
 }
 
 // shellTokenizer carries splitShellCommands' state through one logical line.
@@ -97,6 +106,8 @@ type shellTokenizer struct {
 	start int
 	// test is true inside [[ ... ]].
 	test bool
+	// redirects enables argv extraction without redirect targets.
+	redirects, redirectTarget bool
 }
 
 // step reads the byte at i and returns the index of the next one to read.
@@ -108,17 +119,61 @@ func (t *shellTokenizer) step(i int) int {
 		}
 	}
 	if !t.test {
+		if next := t.redirect(i); next > i {
+			return next
+		}
 		if op := shellOperatorAt(t.text, i); op != "" {
 			return t.operator(i, op)
 		}
+		if t.groupBrace(i) {
+			return t.operator(i, t.text[i:i+1])
+		}
 	}
 	if t.text[i] == ' ' || t.text[i] == '\t' {
-		t.cur.addWord(t.text, t.start, i)
-		t.start = -1
+		t.finishWord(i)
 	} else if t.start < 0 {
 		t.start = i
 	}
 	return i + 1
+}
+
+// redirect skips a file descriptor and operator, leaving the following word as its target.
+func (t *shellTokenizer) redirect(i int) int {
+	if !t.redirects || !strings.ContainsRune("<>&", rune(t.text[i])) {
+		return i
+	}
+	op := shellRedirectOperator.FindString(t.text[i:])
+	if op == "" {
+		return i
+	}
+	input := op[0] == '<'
+	if t.start >= 0 && strings.Trim(t.text[t.start:i], "0123456789") == "" && op[0] != '&' {
+		input = input && strings.Trim(t.text[t.start:i], "0") == ""
+		t.start = -1
+	}
+	t.finishWord(i)
+	t.redirectTarget = true
+	t.cur.input = t.cur.input || input
+	return i + len(op)
+}
+
+// groupBrace identifies standalone brace operators for source-argv consumers.
+func (t *shellTokenizer) groupBrace(i int) bool {
+	if !t.redirects || !strings.ContainsRune("{}", rune(t.text[i])) || t.start >= 0 || len(t.cur.words) != 0 {
+		return false
+	}
+	return i+1 == len(t.text) || strings.ContainsRune(" \t;&|()<>", rune(t.text[i+1]))
+}
+
+// finishWord records an argument unless it is the target of an opted-in redirect.
+func (t *shellTokenizer) finishWord(end int) {
+	if t.start < 0 {
+		return
+	}
+	if !t.redirectTarget {
+		t.cur.addWord(t.text, t.start, end)
+	}
+	t.start, t.redirectTarget = -1, false
 }
 
 // testBracket returns the width of the [[ that opens a test or the ]] that closes it at i,
@@ -138,12 +193,12 @@ func (t *shellTokenizer) testBracket(i int) int {
 
 // operator ends the command being read at the operator op at i and starts the next one.
 func (t *shellTokenizer) operator(i int, op string) int {
-	t.cur.addWord(t.text, t.start, i)
+	t.finishWord(i)
 	if op == "<(" || op == ">(" {
 		t.cur.addWord(t.text, i, i+2)
 	}
 	t.cmds = append(t.cmds, t.cur)
-	t.cur, t.start = shellCmd{sep: op}, -1
+	t.cur, t.redirectTarget = shellCmd{sep: op}, false
 	return i + len(op)
 }
 

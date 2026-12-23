@@ -17,43 +17,50 @@ import (
 // stalled after cancellation. Its worker releases the slot when the filesystem returns.
 var pushManifestReadSlot = make(chan struct{}, 1)
 
-// pushManifestReadResult carries bounded snapshot bytes and their read error to admission.
-type pushManifestReadResult struct {
-	data []byte
-	err  error
+// admissionScriptIOSlot bounds outstanding filesystem work from script inspection.
+var admissionScriptIOSlot = make(chan struct{}, 1)
+
+// admissionIOResult carries a filesystem result and its error to the waiting caller.
+type admissionIOResult[T any] struct {
+	value T
+	err   error
 }
 
 // readPushManifest bounds admission's wait around a context-aware confined snapshot.
-// Filesystem syscalls cannot always be interrupted; a buffered result lets that worker
-// finish without waiting for its caller, while the single slot caps outstanding work.
 func readPushManifest(ctx context.Context, path string, read func(context.Context, string) ([]byte, error)) ([]byte, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("manifest read requires a context")
 	}
 	ctx, cancel := context.WithTimeout(ctx, pushTargetTimeout)
 	defer cancel()
+	return awaitAdmissionIO(ctx, pushManifestReadSlot, func() ([]byte, error) { return read(ctx, path) })
+}
+
+// awaitAdmissionIO bounds waiting even when a filesystem syscall cannot be interrupted.
+// The slot caps outstanding workers and the buffered result lets an abandoned worker exit.
+func awaitAdmissionIO[T any](ctx context.Context, slot chan struct{}, work func() (T, error)) (zero T, err error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return zero, err
 	}
 	select {
-	case pushManifestReadSlot <- struct{}{}:
+	case slot <- struct{}{}:
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return zero, ctx.Err()
 	}
-	done := make(chan pushManifestReadResult, 1)
+	done := make(chan admissionIOResult[T], 1)
 	go func() {
-		defer func() { <-pushManifestReadSlot }()
-		data, err := read(ctx, path)
-		done <- pushManifestReadResult{data: data, err: err}
+		defer func() { <-slot }()
+		value, err := work()
+		done <- admissionIOResult[T]{value: value, err: err}
 	}()
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return zero, ctx.Err()
 	case result := <-done:
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return zero, err
 		}
-		return result.data, result.err
+		return result.value, result.err
 	}
 }
 

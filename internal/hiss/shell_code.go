@@ -52,7 +52,12 @@ type shellCodeReader struct {
 // newShellCodeReader constructs a shellCodeReader by splitting script lines and resolving backslash splices up to maxLines.
 func newShellCodeReader(script string, maxLines int, portableHeredoc bool) (shellCodeReader, bool) {
 	physical := strings.Split(strings.ReplaceAll(script, "\r\n", "\n"), "\n")
-	if len(physical) > maxLines {
+	lineCount := len(physical)
+	// Keep the trailing slot for lexer newline handling, but exclude it from the bound.
+	if lineCount > 1 && physical[lineCount-1] == "" {
+		lineCount--
+	}
+	if lineCount > maxLines {
 		return shellCodeReader{}, false
 	}
 	var flat strings.Builder
