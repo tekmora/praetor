@@ -19,6 +19,7 @@ import itertools
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -1187,6 +1188,71 @@ class TestOutputIsText(unittest.TestCase):
             with mock.patch.object(self.loaded(), "subprocess", fake), self.assertRaises(KeyboardInterrupt):
                 self.loaded().run([sys.executable, "-c", "import time; time.sleep(60)"], log)
             self.assertNotEqual(started[0][1](timeout=20), 0)
+
+    def ended_by(self, number, command, log, **replaced):
+        """Run command with parts of the script replaced; the signal has to end the run the way Python ends for it."""
+        before = signal.getsignal(number)
+        with contextlib.ExitStack() as stack:
+            for name, value in replaced.items():
+                stack.enter_context(mock.patch.object(self.loaded(), name, value))
+            with self.assertRaises(KeyboardInterrupt if number == signal.SIGINT else SystemExit) as ended:
+                self.loaded().run(command, log)
+        if number != signal.SIGINT:
+            self.assertEqual(ended.exception.code, 128 + number)
+        self.assertEqual(signal.getsignal(number), before)
+
+    @unittest.skipIf(os.name == "nt", NO_SIGNAL_EXIT)
+    def test_a_signal_while_the_command_starts_or_ends_leaves_nothing_behind(self):
+        """The command is a process before the script knows it, and it takes a moment to end. A signal then must not cut that short, or be forgotten."""
+        started, sleep = [], [sys.executable, "-c", "import time; time.sleep(5)"]
+
+        def starting(*numbers):
+            """A subprocess module whose Popen starts the command and then gets these signals before it returns."""
+            def start(*arguments, **options):
+                """Popen itself."""
+                started.append(subprocess.Popen(*arguments, **options))
+                for number in numbers:
+                    os.kill(os.getpid(), number)
+                return started[-1]
+            return mock.Mock(wraps=subprocess, Popen=start, TimeoutExpired=subprocess.TimeoutExpired, SubprocessError=subprocess.SubprocessError)
+
+        def missing(number):
+            """A subprocess module whose Popen gets the signal and finds no program."""
+            return mock.Mock(wraps=subprocess, Popen=lambda *_a, **_o: os.kill(os.getpid(), number) or self.no_program(),
+                             TimeoutExpired=subprocess.TimeoutExpired, SubprocessError=subprocess.SubprocessError)
+
+        def ending(number):
+            """The end of a command that gets the signal before it has ended anything."""
+            def end(process):
+                """stop_suite itself."""
+                os.kill(os.getpid(), number)
+                driver.stop_suite(process)
+            return end
+
+        for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            other = signal.SIGHUP if number == signal.SIGTERM else signal.SIGTERM
+            with self.subTest(number=number), tempfile.TemporaryFile("w+") as log:
+                self.ended_by(number, sleep, log, subprocess=starting(number, other), stop_suite=ending(other))  # the first one counts
+                self.assertEqual(started[-1].poll(), -signal.SIGKILL, "the command lives on")
+                self.ended_by(number, sleep, log, subprocess=starting(), stop_suite=ending(number), LIMIT_S=0.2)
+                self.assertEqual(started[-1].poll(), -signal.SIGKILL, "the command lives on behind its time limit")
+                self.ended_by(number, ["no-such-program"], log, subprocess=missing(number))
+
+    @unittest.skipIf(os.name == "nt", NO_SIGNAL_EXIT)
+    def test_ctrl_c_stops_the_shell_that_called_the_script(self):
+        """A shell goes on behind a command that only returns a code, and stops behind one that died of SIGINT. An ignored signal stays ignored."""
+        call = f"{shlex.quote(sys.executable)} -B {shlex.quote(str(PRINTER_PATH))} -- {shlex.quote(sys.executable)} -c 'print(\"began\", flush=True); import time; time.sleep(2)'; echo WENT-ON $?"
+        for before, said in (("", ""), ("trap '' INT; ", "WENT-ON 0")):
+            with self.subTest(before=before), subprocess.Popen(["bash", "-c", before + call], stdout=subprocess.PIPE, text=True, start_new_session=True) as shell:
+                while "began" not in shell.stdout.readline():
+                    self.assertIsNone(shell.poll())
+                os.killpg(shell.pid, signal.SIGINT)
+                self.assertEqual([line for line in shell.stdout.read().splitlines() if "WENT-ON" in line], [said] if said else [])
+
+    @staticmethod
+    def no_program():
+        """What Popen raises for a program that is not there."""
+        raise FileNotFoundError(2, "No such file or directory")
 
     @unittest.skipIf(os.name == "nt", NO_SIGNAL_EXIT)
     def test_a_signal_to_the_printer_ends_the_command(self):

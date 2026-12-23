@@ -46,21 +46,43 @@ def stopped_commands(out):
         out.flush()
 
 
-@contextlib.contextmanager
-def stopped_by_signals():
-    """Let a signal that ends this script end its command first: raise for it, as Python does for Ctrl-C."""
+class EndingSignals:
+    """A signal that ends this script ends its command first: it raises here, as Python does for Ctrl-C.
 
-    def stop(number, _frame):
-        raise SystemExit(128 + number)
+    One that comes while the command starts or is being ended waits. It would raise before anybody
+    knows the process, or leave part of it running. Ctrl-C raises KeyboardInterrupt, so this script
+    dies of SIGINT, and the shell that called it stops as well. A signal the caller ignores stays
+    ignored.
+    """
 
-    # Windows has no SIGHUP.
-    before = {number: signal.signal(number, stop)
-              for number in (getattr(signal, name, None) for name in ("SIGTERM", "SIGHUP")) if number}
-    try:
-        yield
-    finally:
-        for number, handler in before.items():
+    def __init__(self):
+        self.held, self.came = False, 0
+
+    def __enter__(self):
+        self.before = {}
+        for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+            number = getattr(signal, name, None)  # Windows has no SIGHUP
+            if number and signal.getsignal(number) is not signal.SIG_IGN:
+                self.before[number] = signal.signal(number, self.stop)
+        return self
+
+    def __exit__(self, *_error):
+        for number, handler in self.before.items():
             signal.signal(number, handler)
+
+    def stop(self, number, _frame):
+        """The handler."""
+        self.came = self.came or number
+        if not self.held:
+            self.release()
+
+    def release(self):
+        """Raise from now on, and at once for a signal that came meanwhile."""
+        self.held = False
+        if self.came == signal.SIGINT:
+            raise KeyboardInterrupt
+        if self.came:
+            raise SystemExit(128 + self.came)
 
 
 def show(chunks, out):
@@ -81,19 +103,25 @@ def run(command, out):
     """
     # Windows starts npm by its full name npm.cmd only.
     program = shutil.which(command[0]) or command[0]
-    with stopped_commands(out), stopped_by_signals():
+    with stopped_commands(out), EndingSignals() as signals:
+        signals.held = True
         try:
             process = subprocess.Popen([program, *command[1:]], stdout=out, stderr=out, **OWN_GROUP)
         except OSError as exc:
             out.write(f"{command[0]} did not start: {exc}\n")
+            signals.release()
             return NOT_STARTED
         try:
+            signals.release()
             code = process.wait(timeout=LIMIT_S)
         except subprocess.TimeoutExpired:
+            signals.held = True
             left = end(process)
             out.write(f"\n{command[0]} was ended after {LIMIT_S} s{left}\n")
+            signals.release()
             return TIMED_OUT
         except BaseException:
+            signals.held = True
             end(process)
             raise
     return code if code >= 0 else 128 - code
