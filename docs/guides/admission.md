@@ -57,12 +57,22 @@ cannot be read, is refused rather than skipped, since it may hold live leases.
 When all slots are occupied, the caller polls until a lease is released or `--wait`
 expires. The refusal names the occupancy, for example `admit: local builders 3 of 3 busy`.
 Waiters queue: each holds a ticket in the first lease directory, named by its request time
-and locked while it waits (`internal/admission/local_queue.go`). A free slot goes only to
-the first waiting tickets in queue order, as many as slots are free; a newer waiter that
-polls first is held with the number of tickets ahead of it. A dead waiter's ticket is
+and locked while it waits (`internal/admission/local_queue.go`). A free slot goes to the
+first waiting ticket that can take it; a newer waiter that polls first is held with the
+number of tickets ahead of it. A dead waiter's ticket is
 removed, and a waiter whose own host check fails parks its ticket, holding no one up, and
-takes its place back by request time once the check passes. Every waiter is still bounded
-by its own `--wait`.
+takes its place back by request time once the check passes. Every waiter is still bounded by
+its own `--wait`.
+
+Waiters may ask for different `--max-local-builders`. A waiter starts when it would also start
+if every waiter ahead of it took its turn first, and none of them loses its turn by that
+(`mayStart`, `TestMayStart_EveryShortQueue`). One whose limit is reached has no turn, so no slot
+stays free for it (`TestLocalQueue_WaiterOverItsOwnLimitHoldsNoSlot`), with one exception: the
+waiters with the highest limit in the queue leave the last slot below that limit empty while a
+waiter ahead of them is one builder away from its turn. The next builder that ends then lets that
+one in. A limit one below the highest therefore gets its turn beside a steady line, and at most one
+slot is held. A limit two or more below the highest may wait until fewer builders run, also when the
+highest belongs to a waiter that the fair share keeps behind the line.
 
 The queue order has two fair-share tiers before request time: tickets of sessions that hold
 no local lease come first, every other ticket second, each tier in request order. A session
@@ -88,6 +98,10 @@ as a held slot of no session, and an oversized one is logged once.
 
 Known limits of the local cap, each tracked for a follow-up change:
 
+- **Different limits.** A step that wants the host for itself (`--max-local-builders 1`) starts only
+  when no builder runs. Only a queue whose highest limit is 2 lets a busy host run empty for it. A step that raises its limit above
+  the others' passes the older waiters. The rules hold between waiters of the same release: a
+  ticket of an earlier one names no limit, and its waiter counts every ticket ahead.
 - **Lease store.** The count can split in two cases. Leases held in the
   `/run/user/<uid>` directory are lost when that directory is removed (the user's last
   session ends without lingering) while another user still holds the `/tmp` path. A
