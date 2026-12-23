@@ -186,7 +186,7 @@ func engineFixtureConfig(t *testing.T, data string) string {
 	if changed {
 		data = string(next)
 	}
-	next, _, err = mergeRenovatePinManager([]byte(data))
+	next, _, err = mergeRenovatePinManager([]byte(data), "main")
 	if err != nil {
 		t.Fatal(err)
 	}

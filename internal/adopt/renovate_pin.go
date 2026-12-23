@@ -4,20 +4,67 @@
 package adopt
 
 import (
+	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/cordanaLLM/praetor/internal/clientjson"
+	"github.com/cordanaLLM/praetor/internal/config"
+	"github.com/cordanaLLM/praetor/internal/forge"
 	"github.com/cordanaLLM/praetor/internal/gomanifest"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 const renovatePinDescription = "praetor workflow engine commit pin: track the engine default branch"
 
-// renderRenovatePinManager constructs the Renovate regex customManager configuration for workflow engine commit pins.
-func renderRenovatePinManager() (jsontext.Value, error) {
+// renovatePinBranch names the branch the pin manager follows: the default branch of the engine
+// repository, as the engine checkout adoption runs from records it. Without that record it is
+// forge.FallbackDefaultBranch, and a warning says so.
+func renovatePinBranch(ctx context.Context, s *adoptSession) (string, error) {
+	branch, err := recordedEngineBranch(ctx, s.opts.LockSourceRoot)
+	if err == nil {
+		return branch, nil
+	}
+	if ctx.Err() != nil {
+		return "", fmt.Errorf("read the engine's default branch: %w", ctx.Err())
+	}
+	s.report.addWarning("renovate-engine-branch: the Renovate manager for workflow engine pins follows branch %q, because adoption "+
+		"could not read the engine's default branch (%v). If https://%s has another default branch, rerun adopt with --lock-source-root "+
+		"naming a clone of it.",
+		forge.FallbackDefaultBranch, err, gomanifest.EngineModulePath)
+	return forge.FallbackDefaultBranch, nil
+}
+
+// recordedEngineBranch reads the origin HEAD that the engine checkout at root records. A fork's
+// default branch does not count: the manager reads the engine repository, which may not have it.
+func recordedEngineBranch(ctx context.Context, root string) (string, error) {
+	if root == "" {
+		return "", errors.New("no engine checkout is in use")
+	}
+	remote, err := util.ReadOriginRemote(ctx, root)
+	if err != nil {
+		return "", err
+	}
+	if remote.Host != "github.com" ||
+		(!strings.EqualFold(remote.Path, engineForgeRepository) && !strings.EqualFold(remote.Path, formerEngineForgeRepository)) {
+		return "", fmt.Errorf("the engine checkout comes from %s/%s", remote.Host, remote.Path)
+	}
+	branch, recorded, err := util.ReadOriginHeadBranch(ctx, root)
+	if err != nil {
+		return "", err
+	}
+	if !recorded || !config.ValidBranchName(branch) {
+		return "", fmt.Errorf("the engine checkout records no usable origin HEAD (%q)", branch)
+	}
+	return branch, nil
+}
+
+// renderRenovatePinManager constructs the Renovate regex customManager configuration for workflow engine commit pins
+// that follow branch.
+func renderRenovatePinManager(branch string) (jsontext.Value, error) {
 	// Keep this dependency name outside the engine module/repository namespaces disabled by
 	// renovateEngineNames. Updating a workflow pin is independent of managed asset updates.
 	manager := map[string]any{
@@ -29,7 +76,10 @@ func renderRenovatePinManager() (jsontext.Value, error) {
 		},
 		"depNameTemplate":     "praetor-workflow-engine-pin",
 		"packageNameTemplate": "https://" + gomanifest.EngineModulePath,
-		"datasourceTemplate":  "git-refs", "currentValueTemplate": "HEAD",
+		// git-refs looks the value up among heads and tags only, so the "HEAD" of earlier releases
+		// never resolved and no pin was ever updated. The value cannot be left out either: a regex
+		// manager without one is a configuration error before Renovate 44.62.2.
+		"datasourceTemplate": "git-refs", "currentValueTemplate": branch,
 	}
 	raw, err := json.Marshal(manager, json.Deterministic(true))
 	if err != nil {
@@ -39,7 +89,7 @@ func renderRenovatePinManager() (jsontext.Value, error) {
 }
 
 // mergeRenovatePinManager ensures Renovate configuration declares the custom regex manager for workflow engine pins.
-func mergeRenovatePinManager(data []byte) ([]byte, bool, error) {
+func mergeRenovatePinManager(data []byte, branch string) ([]byte, bool, error) {
 	text, crlf, err := normalizeRenovateDocument(data)
 	if err != nil {
 		return nil, false, err
@@ -56,7 +106,7 @@ func mergeRenovatePinManager(data []byte) ([]byte, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	manager, err := renderRenovatePinManager()
+	manager, err := renderRenovatePinManager(branch)
 	if err != nil {
 		return nil, false, err
 	}
@@ -113,7 +163,7 @@ func encodeRenovatePinManagers(root clientjson.Object, managers []jsontext.Value
 // renovatePinReport returns an informational summary fragment if the workflow engine pin customManager is present.
 func renovatePinReport(data []byte) string {
 	if strings.Contains(string(data), renovatePinDescription) {
-		return "; workflow engine SHA pins updated by a custom regex manager (git-refs, default branch HEAD)"
+		return "; workflow engine SHA pins updated by a custom regex manager (git-refs, the engine's default branch)"
 	}
 	return ""
 }
