@@ -28,15 +28,40 @@ const (
 	maxClientSessionEnvs = 16
 )
 
-// clientSessionEnvs lists client-exported subprocess session variables in deterministic priority order.
-// Each entry comes from a pinned client schema in internal/clientschema/upstream/:
-//   - CLAUDE_CODE_SESSION_ID: Claude Code tool, hook and MCP subprocess session ID (claude/claude-code-settings.json:1180).
-//   - CLAUDE_CODE_REMOTE_SESSION_ID: Claude Code remote cloud session ID (claude/claude-code-settings.json:1141).
+// clientSessionEnvs lists the session variables coding clients export to the commands they start, in the order they
+// are tried. A client that names both a root session and a thread of it comes with the root first, so the threads of
+// one session share its key.
 //
-// Other client schemas and adapter tables under internal/ declare no subprocess session environment variable.
+// What the environment cannot tell, and PRAETOR_SESSION_ID settles where it matters:
+//   - When one client starts another, a step carries the variables of both, and the first of this list counts, whichever
+//     client started the other: Claude Code in a step of Codex counts as a session of its own, Codex in a step of
+//     Claude Code counts to that session.
+//   - opencode and Cursor give a subagent a session of its own and export no root session, so it counts on its own.
+//   - Gemini CLI exports its session to hooks only. The steps its shell tool starts carry no session.
+//   - Antigravity names the root session in its shell commands, not in its hooks. A step of a hook of a subagent counts on
+//     its own.
+//
+// Sources, read 2026-12-23; no client schema under internal/clientschema/upstream/ declares more than the first two:
+//   - CLAUDE_CODE_SESSION_ID, CLAUDE_CODE_REMOTE_SESSION_ID: Claude Code (claude/claude-code-settings.json).
+//   - CODEX_SESSION_ID, CODEX_THREAD_ID: Codex, root session and thread (openai/codex rust-v0.169.1 codex-rs/core/src/exec_env.rs).
+//   - OPENCODE_SESSION_ID: the shell tool of opencode 2 (anomalyco/opencode v2.6.7 packages/core/src/tool/plugin/shell.ts);
+//     1.x sets none (v1.19.6).
+//   - CURSOR_CONVERSATION_ID: Cursor CLI 2026.11.22 (the installed program).
+//   - COPILOT_AGENT_SESSION_ID: GitHub Copilot CLI, for shell commands and MCP servers since 1.0.29 (its changelog.json).
+//   - ANTIGRAVITY_ROOT_CONVERSATION_ID, ANTIGRAVITY_CONVERSATION_ID: Antigravity CLI 1.6.3 (the installed program).
+//   - GEMINI_SESSION_ID: Gemini CLI, for hooks only (google-gemini/gemini-cli main, docs/hooks/index.md); its shell tool adds no
+//     session (packages/core/src/services/shellExecutionService.ts).
 var clientSessionEnvs = []string{
 	"CLAUDE_CODE_SESSION_ID",
 	"CLAUDE_CODE_REMOTE_SESSION_ID",
+	"CODEX_SESSION_ID",
+	"CODEX_THREAD_ID",
+	"OPENCODE_SESSION_ID",
+	"CURSOR_CONVERSATION_ID",
+	"COPILOT_AGENT_SESSION_ID",
+	"ANTIGRAVITY_ROOT_CONVERSATION_ID",
+	"ANTIGRAVITY_CONVERSATION_ID",
+	"GEMINI_SESSION_ID",
 }
 
 // resolveSessionKey returns the bounded SHA-256 hex key for the active session, or empty when none is set.
