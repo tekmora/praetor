@@ -111,6 +111,12 @@ const shortSkipFlagRule = `\bgit([ \t]+-[Cc][ \t]+(\x22[^\x22]*\x22|\x27[^\x27]*
 // skipVariableRule refuses the skip variable ahead of a Git call (builtinEvasion).
 const skipVariableRule = `SKIP=.*git`
 
+// noVerifyRule refuses the verify-skipping flag and its abbreviations (builtinEvasion).
+const noVerifyRule = `--no-v(e(r(i(f(y)?)?)?)?)?\b`
+
+// hooksPathRule refuses a core.hooksPath assignment in any form (builtinEvasion).
+const hooksPathRule = `(?i:core\.hookspath)(\s*=|\s+[\x22\x27]?[/~.$A-Za-z_\\])`
+
 // The in-place edit rule, find rule, GitHub merge rules and HTTP fetch merge rules
 // (builtinEvasion) are command words, the first one of their line (lineThroughFirstWord),
 // followed by a tail that starts with a `[^\n]*` gap. The words are lowercase ASCII letters with
@@ -219,11 +225,11 @@ func lineThroughFirstWord(words ...string) string {
 // The short skip flag rule and the skip variable rule judge the command without the words of
 // chained read-only commands (readOnlyExemptRules); every other rule judges the whole command.
 var builtinEvasion = []string{
-	`--no-v(e(r(i(f(y)?)?)?)?)?\b`,
+	noVerifyRule,
 	shortSkipFlagRule,
 	`LEFTHOOK=[\x22\x27]?(0|false)\b`,
 	skipVariableRule,
-	`(?i:core\.hookspath)(\s*=|\s+[\x22\x27]?[/~.$A-Za-z_\\])`,
+	hooksPathRule,
 	`\b(?i:rm|rmdir|unlink|mv|cp|ln|chmod|chown|chattr|truncate|shred|tee|del|erase|rd|ri|remove-item|move|move-item|ren|rename|rename-item|copy|copy-item|set-content|add-content|out-file|icacls|attrib)\b[^\n]*` + hooksDir,
 	lineThroughFirstWord(inPlaceEditorWords...) + inPlaceEditTail,
 	lineThroughFirstWord(findWords...) + findTail,
@@ -1025,6 +1031,19 @@ func (p *Policy) commandRulesIn(ctx context.Context, command, workDir string) Ve
 
 // commandFallback applies admission and worktree checks after the deny rules pass.
 func (p *Policy) commandFallback(ctx context.Context, command, workDir string) Verdict {
+	notice, reason := p.scriptSkipRefusal(command, workDir)
+	if reason != "" {
+		return Verdict{Outcome: Deny, Reason: boundReason(refusal("HISS", reason))}
+	}
+	verdict := p.fallbackChecks(ctx, command, workDir)
+	if verdict.Outcome == Allow {
+		verdict.Notice = appendLaneNotice(verdict.Notice, notice)
+	}
+	return verdict
+}
+
+// fallbackChecks runs the admission and worktree checks.
+func (p *Policy) fallbackChecks(ctx context.Context, command, workDir string) Verdict {
 	verdict := Verdict{Outcome: Allow}
 	if p.admission != nil {
 		if verdict = p.admission.judgeInDir(ctx, workDir, command); verdict.Outcome != Allow {
