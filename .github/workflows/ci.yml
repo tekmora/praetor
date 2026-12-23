@@ -549,7 +549,7 @@ jobs:
         id: changed
         uses: ./.github/actions/changed-paths
         with:
-          paths: "docs/presets .github/workflows/ci.yml internal/seo internal/adopt internal/managedasset tools/markdownlint cmd/standardsctl tools/figures"
+          paths: "docs/presets .github/workflows/ci.yml internal/seo internal/adopt internal/managedasset tools/markdownlint cmd/standardsctl tools/figures scripts/check_preset_selectors.mjs"
 
       - name: Setup Python Toolchain
         if: steps.changed.outputs.run == 'true'
@@ -705,6 +705,7 @@ jobs:
             exit 1
           fi
           npm ci --no-audit --no-fund
+          node "$praetor/scripts/check_preset_selectors.mjs"
           verify() {
             node tools/figures/build.mjs site --config astro.config.mjs --docs src/content/docs --site dist --base "$2"
             node "$praetor/tools/figures/smoke.mjs" --site "$fixture/dist" --base "$2" --expect-svg

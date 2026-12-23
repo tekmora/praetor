@@ -123,6 +123,19 @@ critical advisory that `.config/security/npm-audit-exceptions.json` does not nam
 with a reason and an unexpired date; the file currently names none. Run
 `npm audit --package-lock-only` here before you commit a changed lock.
 
+Three `overrides` in `package.json` lift transitive packages. The one under `svgo` gives it
+`css-select` 7.0.0, the first version that works with the repaired `domutils` 4. The preset itself
+never runs `svgo`. If you add Astro's SVG optimizer, expect other output than with `css-select` 6:
+
+- Some elements match wrongly: `g:has(> g:not(.a) rect)` also takes the inner group. This is fixed
+  in the css-select repository and not released yet.
+- It evaluates more pseudo-classes, `:hover`, `:link` and `:lang()` among them, and follows the CSS
+  specification more closely. Styles can therefore be inlined differently: `a:link`, for example,
+  becomes an inline style. Compare your SVGs before and after.
+
+`overrides` is an npm field. pnpm and Yarn read fields of their own and would install the older
+packages, so keep `npm ci` or carry the entries over.
+
 The preset targets Astro 7 and Starlight 0.43. It requires Node.js 22.23.4 or newer.
 `astro.config.mjs` sets `scopedStyleStrategy` to `where` to preserve the selector specificity
 of earlier Starlight releases. The content collection is configured in
