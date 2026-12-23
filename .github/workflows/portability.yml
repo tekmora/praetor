@@ -529,15 +529,7 @@ jobs:
           json="$RUNNER_TEMP/go-test-$RUNNER_OS.json"
           : > "$json"
           show() {
-            "$PYTHON" -B -c 'import json, sys
-          sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-          for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
-              try:
-                  event = json.loads(line) if line.startswith("{") else {"Action": "output", "Output": line}
-              except ValueError:
-                  event = {"Action": "output", "Output": line}
-              if event.get("Action") in ("output", "build-output"):
-                  sys.stdout.write(event.get("Output", ""))' "$1"
+            "$PYTHON" -B scripts/print_test_output.py "$1"
             cat "$1" >> "$json"
           }
           status=0
@@ -584,7 +576,12 @@ jobs:
         shell: bash
         run: |
           go -C tools/schemacheck vet ./...
-          go -C tools/schemacheck test -timeout 30m ./...
+          status=0
+          go -C tools/schemacheck test -json -timeout 30m ./... > "$RUNNER_TEMP/schemacheck.json" 2>&1 || status=$?
+          "$PYTHON" -B scripts/print_test_output.py "$RUNNER_TEMP/schemacheck.json"
+          exit "$status"
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path }}
 
       # The self-tests drive the real hooks, so they need the pinned hook runner and the
       # binary the hooks invoke. Both are installed per platform rather than assumed present:
@@ -741,7 +738,7 @@ jobs:
         # suites' own results on that leg; the step fails when either does.
         run: |
           status=0
-          "$PYTHON" -u -B scripts/test_portability_selftest.py || status=$?
+          "$PYTHON" -B scripts/print_test_output.py -- "$PYTHON" -u -B scripts/test_portability_selftest.py || status=$?
           "$PYTHON" -u -B scripts/portability_selftest.py --min-executed "$MIN_EXECUTED" || status=$?
           exit "$status"
         env:
@@ -770,7 +767,11 @@ jobs:
 
       - name: Markdown Gate Self-Test
         if: ${{ !cancelled() && github.event.pull_request.draft != true && steps.review-check.outcome == 'success' && steps.scope.outputs.markdown == 'true' }}
-        run: node tools/markdownlint/verify.mjs --self-test
+        shell: bash
+        run: |
+          "$PYTHON" -B scripts/print_test_output.py -- node tools/markdownlint/verify.mjs --self-test
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path }}
 
       # `make docs-figures-check` and the managed `make docs-figures` are verify-all gates, so they
       # must run on every platform: these are the commands of both targets, run directly, and
@@ -788,11 +789,13 @@ jobs:
         shell: bash
         run: |
           npm ci --prefix tools/figures --ignore-scripts --no-audit --no-fund
-          npm --prefix tools/figures test
+          "$PYTHON" -B scripts/print_test_output.py -- npm --prefix tools/figures test
           npm --prefix tools/figures run typecheck
           node tools/figures/build.mjs check
           node tools/figures/bundle.mjs --check
           node tools/figures/build.mjs sources
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path }}
 
       # `make interfig-verify` is a verify-all gate too; these are its commands. The script's
       # suite and `verify` use pathlib and the standard library only, the vendored files are
@@ -802,9 +805,9 @@ jobs:
         if: ${{ !cancelled() && github.event.pull_request.draft != true && steps.review-check.outcome == 'success' && steps.scope.outputs.interfig == 'true' }}
         shell: bash
         run: |
-          "$PYTHON" -B scripts/test_sync_interfig.py
+          "$PYTHON" -B scripts/print_test_output.py -- "$PYTHON" -B scripts/test_sync_interfig.py
           "$PYTHON" -B scripts/sync_interfig.py verify
-          node --test 'tools/figures/third_party/interfig/upstream/src/*.test.ts'
+          "$PYTHON" -B scripts/print_test_output.py -- node --test 'tools/figures/third_party/interfig/upstream/src/*.test.ts'
         env:
           PYTHON: ${{ steps.python.outputs.python-path }}
 
@@ -996,15 +999,7 @@ jobs:
           json="$RUNNER_TEMP/go-test-$RUNNER_OS.json"
           : > "$json"
           show() {
-            "$PYTHON" -B -c 'import json, sys
-          sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-          for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
-              try:
-                  event = json.loads(line) if line.startswith("{") else {"Action": "output", "Output": line}
-              except ValueError:
-                  event = {"Action": "output", "Output": line}
-              if event.get("Action") in ("output", "build-output"):
-                  sys.stdout.write(event.get("Output", ""))' "$1"
+            "$PYTHON" -B scripts/print_test_output.py "$1"
             cat "$1" >> "$json"
           }
           status=0
@@ -1051,7 +1046,12 @@ jobs:
         shell: bash
         run: |
           go -C tools/schemacheck vet ./...
-          go -C tools/schemacheck test -timeout 30m ./...
+          status=0
+          go -C tools/schemacheck test -json -timeout 30m ./... > "$RUNNER_TEMP/schemacheck.json" 2>&1 || status=$?
+          "$PYTHON" -B scripts/print_test_output.py "$RUNNER_TEMP/schemacheck.json"
+          exit "$status"
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path }}
 
       - name: Install Pinned Git Hook Toolchain
         if: ${{ !cancelled() && github.event.pull_request.draft != true && steps.review-check.outcome == 'success' && steps.scope.outputs.harness == 'true' && matrix.shard == 2 }}
@@ -1126,7 +1126,7 @@ jobs:
         shell: bash
         run: |
           status=0
-          "$PYTHON" -u -B scripts/test_portability_selftest.py || status=$?
+          "$PYTHON" -B scripts/print_test_output.py -- "$PYTHON" -u -B scripts/test_portability_selftest.py || status=$?
           "$PYTHON" -u -B scripts/portability_selftest.py --min-executed "$MIN_EXECUTED" || status=$?
           exit "$status"
         env:
@@ -1145,26 +1145,32 @@ jobs:
 
       - name: Markdown Gate Self-Test
         if: ${{ !cancelled() && github.event.pull_request.draft != true && steps.review-check.outcome == 'success' && steps.scope.outputs.markdown == 'true' && matrix.shard == 2 }}
-        run: node tools/markdownlint/verify.mjs --self-test
+        shell: bash
+        run: |
+          "$PYTHON" -B scripts/print_test_output.py -- node tools/markdownlint/verify.mjs --self-test
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path }}
 
       - name: Figure Build Check
         if: ${{ !cancelled() && github.event.pull_request.draft != true && steps.review-check.outcome == 'success' && steps.scope.outputs.figures == 'true' && matrix.shard == 2 }}
         shell: bash
         run: |
           npm ci --prefix tools/figures --ignore-scripts --no-audit --no-fund
-          npm --prefix tools/figures test
+          "$PYTHON" -B scripts/print_test_output.py -- npm --prefix tools/figures test
           npm --prefix tools/figures run typecheck
           node tools/figures/build.mjs check
           node tools/figures/bundle.mjs --check
           node tools/figures/build.mjs sources
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path }}
 
       - name: Interfig Verify Gate
         if: ${{ !cancelled() && github.event.pull_request.draft != true && steps.review-check.outcome == 'success' && steps.scope.outputs.interfig == 'true' && matrix.shard == 2 }}
         shell: bash
         run: |
-          "$PYTHON" -B scripts/test_sync_interfig.py
+          "$PYTHON" -B scripts/print_test_output.py -- "$PYTHON" -B scripts/test_sync_interfig.py
           "$PYTHON" -B scripts/sync_interfig.py verify
-          node --test 'tools/figures/third_party/interfig/upstream/src/*.test.ts'
+          "$PYTHON" -B scripts/print_test_output.py -- node --test 'tools/figures/third_party/interfig/upstream/src/*.test.ts'
         env:
           PYTHON: ${{ steps.python.outputs.python-path }}
 

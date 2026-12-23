@@ -113,7 +113,13 @@ restart request in total. Only schedules and writable single-PR reviews can reco
 
 For each PR the scan selects the newest `portability.yml` pull request run on the head.
 It matches the PR number or, for an empty association list, the head repository and SHA.
-A failure needs the hold title on a failed job of this attempt. A cancelled first attempt
+A failed run counts as held only when the step `Stop while review is open` or
+`Stop on held review` failed in this attempt, as the forge's job list names it. The annotation
+is for the reader and decides nothing: a test can print the same command, and ordinary test
+failures were once restarted for that reason. `scripts/print_test_output.py` therefore prints
+the output of the Go, schema, harness, Markdown, figure and interfig suites under GitHub's
+[`stop-commands`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands#stopping-and-starting-workflow-commands),
+and `TestPortability_TestOutputIssuesNoWorkflowCommand` keeps those steps on it. A cancelled first attempt
 can qualify before any job starts, including after a manual cancellation. Later cancellations
 need manual recovery. Both paths require zero unresolved threads and pending bot reviews,
 a completed unchanged attempt and the same open, non-draft head. For a cancellation,

@@ -509,7 +509,8 @@ func TestRenovateBranchSkipKeepsAJobRequired(t *testing.T) {
 	}
 }
 
-const markdownGateSelfTest = "node tools/markdownlint/verify.mjs --self-test"
+// markdownGateSelfTest prints through the script that keeps test output from being a workflow command (#1784).
+const markdownGateSelfTest = `"$PYTHON" -B scripts/print_test_output.py -- node tools/markdownlint/verify.mjs --self-test`
 
 // markdownGateSelfTestGap names why a job does not replay the Markdown gate self-test on
 // every leg, or returns "" when it does. A step skipped by an OS condition would restore

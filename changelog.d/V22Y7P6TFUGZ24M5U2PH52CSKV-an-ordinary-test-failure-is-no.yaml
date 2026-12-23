@@ -1,0 +1,2 @@
+type: fixed
+title: 'An ordinary test failure is no longer restarted as a review hold: the release reads which step failed, and what a test of the platform jobs prints while it runs issues no workflow command'

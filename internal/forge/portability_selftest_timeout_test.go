@@ -90,6 +90,73 @@ func TestPortability_SelftestRegressionsAndDriverRunUnbuffered(t *testing.T) {
 	}
 }
 
+// The audit reads a Go test call only where it stands by itself, so this one writes a file for the printer.
+const (
+	schemaTest   = `go -C tools/schemacheck test -json -timeout 30m ./... > ` + schemaOutput + ` 2>&1 || status=$?`
+	schemaOutput = `"$RUNNER_TEMP/schemacheck.json"`
+)
+
+const interfigSyncTest = `-- "$PYTHON" -B scripts/test_sync_interfig.py`
+
+// testOutputProblem names the first step of the platform jobs that prints test output past the printer.
+func testOutputProblem(workflow string) string {
+	const printer = `"$PYTHON" -B scripts/print_test_output.py `
+	spec, err := ghworkflow.Parse([]byte(workflow))
+	if err != nil {
+		return err.Error()
+	}
+	for _, jobID := range []string{"harness", "windows-shard"} {
+		for _, test := range []struct{ step, line string }{
+			{"Test Every Package", "show() {\n  " + printer + `"$1"` + "\n  cat \"$1\" >> \"$json\"\n}\n"},
+			{"Test The Client Schema Oracle Module", schemaTest + "\n" + printer + schemaOutput + "\nexit \"$status\"\n"},
+			{"Harness Self-Tests", printer + "-- " + selftestRegressionCommand + " || status=$?\n"},
+			{"Markdown Gate Self-Test", printer + "-- node tools/markdownlint/verify.mjs --self-test\n"},
+			{"Figure Build Check", printer + "-- npm --prefix tools/figures test\n"},
+			{"Interfig Verify Gate", printer + interfigSyncTest + "\n"},
+			{"Interfig Verify Gate", printer + "-- node --test 'tools/figures/third_party/interfig/upstream/src/*.test.ts'\n"},
+		} {
+			step, ok := findJobStep(spec.Jobs[jobID], test.step)
+			if !ok || !strings.Contains(step.Run, test.line) {
+				return jobID + ": " + test.step + " does not print through scripts/print_test_output.py"
+			}
+		}
+	}
+	return ""
+}
+
+func TestPortability_TestOutputIssuesNoWorkflowCommand(t *testing.T) {
+	workflow := readPortability(t)
+	if problem := testOutputProblem(workflow); problem != "" {
+		t.Fatal(problem)
+	}
+	for _, planted := range []struct{ from, to string }{
+		{`"$PYTHON" -B scripts/print_test_output.py "$1"`, `cat "$1"`},
+		{`"$PYTHON" -B scripts/print_test_output.py ` + schemaOutput, `cat ` + schemaOutput},
+		{schemaTest, `go -C tools/schemacheck test -json -timeout 30m ./... || status=$?`},
+		{`"$PYTHON" -B scripts/print_test_output.py -- ` + selftestRegressionCommand, selftestRegressionCommand},
+		{`"$PYTHON" -B scripts/print_test_output.py -- node tools/markdownlint/`, `node tools/markdownlint/`},
+		{`"$PYTHON" -B scripts/print_test_output.py -- npm --prefix tools/figures test`, `npm --prefix tools/figures test`},
+		{`"$PYTHON" -B scripts/print_test_output.py ` + interfigSyncTest, strings.TrimPrefix(interfigSyncTest, "-- ")},
+		{`"$PYTHON" -B scripts/print_test_output.py -- node --test`, `node --test`},
+		{"upstream/src/*.test.ts'\n", "upstream/src/*.test.ts' || true\n"},
+		{`cat "$1" >> "$json"`, `cat "$1"; cat "$1" >> "$json"`},
+	} {
+		for index := range 2 { // the Linux and macOS job, then the Windows shards
+			parts := strings.Split(workflow, planted.from)
+			if len(parts) != 3 {
+				t.Fatalf("%q stands %d times; want one per job", planted.from, len(parts)-1)
+			}
+			text := parts[0] + planted.to + parts[1] + planted.from + parts[2]
+			if index == 1 {
+				text = parts[0] + planted.from + parts[1] + planted.to + parts[2]
+			}
+			if testOutputProblem(text) == "" {
+				t.Errorf("job %d without the printer passes: %q", index, planted.to)
+			}
+		}
+	}
+}
+
 func TestPortability_SelftestTimeoutBoundariesAndPlantedDefects(t *testing.T) {
 	for _, tc := range []struct {
 		name, step, job string

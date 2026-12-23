@@ -310,7 +310,6 @@ case "$endpoint" in
     if [[ -f "$FIXTURE_DIR/runs-$PR_NUMBER.json" ]]; then cat "$FIXTURE_DIR/runs-$PR_NUMBER.json"
     else cat "$FIXTURE_DIR/runs.json"; fi ;;
   */attempts/*/jobs) cat "$FIXTURE_DIR/jobs.json" ;;
-  */annotations) cat "$FIXTURE_DIR/annotations.json" ;;
   */actions/runs/[0-9]*) cat "$FIXTURE_DIR/current-run.json" ;;
   */pulls/[0-9]*)
     if [[ -f "$FIXTURE_DIR/current-pr-$PR_NUMBER.json" ]]; then cat "$FIXTURE_DIR/current-pr-$PR_NUMBER.json"
@@ -318,6 +317,12 @@ case "$endpoint" in
   *) echo "unexpected stub call: $*" >&2; exit 2 ;;
 esac
 `
+
+// reviewFailedJob is the job list of a run whose one failed job stopped in the named step.
+func reviewFailedJob(step string) string {
+	return `{"jobs":[{"conclusion":"success","steps":[{"name":"Checkout","conclusion":"success"}]},` +
+		`{"conclusion":"failure","steps":[{"name":"Set up job","conclusion":"success"},{"name":"` + step + `","conclusion":"failure"}]}]}`
+}
 
 // reviewFixtures writes a complete clear review and held-run API fixture set.
 func reviewFixtures(t *testing.T) string {
@@ -332,8 +337,7 @@ func reviewFixtures(t *testing.T) string {
 		"statuses.json":    `[]`,
 		"prs.json":         `[{"number":1,"head":{"sha":"head","repo":{"full_name":"fixture/fork"}}}]`,
 		"runs.json":        `{"workflow_runs":[{"id":42,"created_at":"` + reviewCreatedAt(time.Hour) + `","run_number":8,"run_attempt":1,"head_sha":"head","event":"pull_request","status":"completed","conclusion":"failure","pull_requests":[{"number":1}]}]}`,
-		"jobs.json":        `{"jobs":[{"conclusion":"failure","check_run_url":"https://api.github.com/repos/fixture/repo/check-runs/7"}]}`,
-		"annotations.json": `[{"title":"Gate held: review open","annotation_level":"failure"}]`,
+		"jobs.json":        reviewFailedJob(ReviewHoldStepName),
 		"current-run.json": `{"status":"completed","run_attempt":1}`,
 		"current-pr.json":  `{"state":"open","draft":false,"mergeable":true,"head":{"sha":"head"}}`,
 		"event.json":       `{"pull_request":{"number":1,"head":{"sha":"head","repo":{"full_name":"fixture/fork"}}}}`,
@@ -428,7 +432,7 @@ func reviewReleaseCalls(number string, phase int) [][]string {
 	if phase == 0 {
 		return calls
 	}
-	calls = append(calls, reviewRESTCall("actions/runs/42/attempts/1/jobs", 1), reviewRESTCall("check-runs/7/annotations", 1))
+	calls = append(calls, reviewRESTCall("actions/runs/42/attempts/1/jobs", 1))
 	if phase == 1 {
 		return calls
 	}
@@ -473,7 +477,8 @@ func runReviewScript(t *testing.T, dir, script string) (string, error) {
 	}
 	out, err := util.RunCommandBytes(ctx, dir, bash, 1<<20, "review-script.sh")
 	if err != nil {
-		t.Logf("Bash script: %v; stdout=%s stderr=%s", err, out.Stdout, out.Stderr)
+		// Quoted: a line of this log that starts with the script's own error command would annotate the CI job.
+		t.Logf("Bash script: %v; stdout=%q stderr=%q", err, out.Stdout, out.Stderr)
 	}
 	entries, readErr := os.ReadDir(dir)
 	if readErr != nil {
@@ -548,7 +553,12 @@ func TestReviewHoldRelease(t *testing.T) {
 		{"newest run queued", "runs.json", `{"workflow_runs":[{"id":42,"created_at":"` + reviewCreatedAt(time.Hour) + `","run_number":8,"run_attempt":1,"head_sha":"head","event":"pull_request","status":"completed","conclusion":"failure","pull_requests":[{"number":1}]},{"id":43,"run_number":9,"head_sha":"head","event":"pull_request","status":"queued","pull_requests":[{"number":1}]}]}`, false, 0},
 		{"still open", "threads.json", `{"data":{"repository":{"pullRequest":{"headRefOid":"head","reviewThreads":{"nodes":[{"isResolved":false}],"pageInfo":{"hasNextPage":false}}}}}}`, false, 2},
 		{"still pending bot", "checks.json", `{"check_runs":[{"name":"CodeRabbit","status":"queued"}]}`, false, 2},
-		{"unrelated failure", "annotations.json", `[{"title":"test failed","annotation_level":"failure"}]`, false, 1},
+		{"heavy leg held", "jobs.json", reviewFailedJob(ReviewCheckStepName), true, 5},
+		// #1784: the engine's own tests print the hold annotation, so only the step that failed may count.
+		{"test failure", "jobs.json", reviewFailedJob("Test Every Package"), false, 1},
+		{"hold step passed in a failed job", "jobs.json", `{"jobs":[{"conclusion":"failure","steps":[{"name":"` + ReviewHoldStepName + `","conclusion":"success"},{"name":"Test Every Package","conclusion":"failure"}]}]}`, false, 1},
+		{"hold step failed in a job that passed", "jobs.json", `{"jobs":[{"conclusion":"success","steps":[{"name":"` + ReviewHoldStepName + `","conclusion":"failure"}]}]}`, false, 1},
+		{"failed job without a failed step", "jobs.json", `{"jobs":[{"conclusion":"failure","steps":[]}]}`, false, 1},
 		{"rerun already started", "current-run.json", `{"status":"queued","run_attempt":2}`, false, 3},
 		{"latest attempt changed", "current-run.json", `{"status":"completed","run_attempt":2}`, false, 3},
 		{"head moved", "current-pr.json", `{"state":"open","draft":false,"mergeable":true,"head":{"sha":"new-head"}}`, false, 4},
@@ -574,6 +584,20 @@ func TestReviewHoldRelease(t *testing.T) {
 				t.Fatalf("reruns=%q want %t; %s", data, tc.rerun, out)
 			}
 		})
+	}
+}
+
+// TestReviewHoldReleaseJobWithoutSteps: a failed job that names no steps says nothing about a hold, so the scan fails by
+// name and restarts nothing. An empty list is another answer: the job failed before its first step.
+func TestReviewHoldReleaseJobWithoutSteps(t *testing.T) {
+	dir := reviewFixtures(t)
+	writeReviewFixture(t, dir, "jobs.json", `{"jobs":[{"conclusion":"failure"}]}`)
+	out, err := runReviewScript(t, dir, reviewHoldReleaseScript)
+	if err == nil || !strings.Contains(out, "invalid job steps") {
+		t.Fatalf("out=%s err=%v; want invalid job steps", out, err)
+	}
+	if data, err := readReviewFixture(t, dir, "reruns"); !os.IsNotExist(err) {
+		t.Fatalf("reruns=%q, %v; want none", data, err)
 	}
 }
 
@@ -701,7 +725,7 @@ func TestReviewHoldReleaseLargePayload(t *testing.T) {
 	dir := reviewFixtures(t)
 	writeLargeReviewFixtures(t, dir)
 	padding := `"padding":"` + strings.Repeat("x", 160<<10) + `",`
-	for _, name := range []string{"threads.json", "prs.json", "runs.json", "jobs.json", "annotations.json", "current-run.json", "current-pr.json"} {
+	for _, name := range []string{"threads.json", "prs.json", "runs.json", "jobs.json", "current-run.json", "current-pr.json"} {
 		data, err := readReviewFixture(t, dir, name)
 		if err != nil {
 			t.Fatal(err)
@@ -712,7 +736,7 @@ func TestReviewHoldReleaseLargePayload(t *testing.T) {
 	want := [][]string{reviewRESTCall("pulls?state=open&sort=created&direction=desc", 1)}
 	want = append(want, reviewReleaseCalls("1", 1)...)
 	want = append(want, reviewCountCalls("1", 1, 2, true)...)
-	want = append(want, reviewReleaseCalls("1", 5)[6:]...)
+	want = append(want, reviewReleaseCalls("1", 5)[len(reviewReleaseCalls("1", 2)):]...)
 	assertReviewCalls(t, dir, want)
 	reruns, readErr := readReviewFixture(t, dir, "reruns")
 	if err != nil || readErr != nil || string(reruns) != "42\n" || strings.Contains(out, "::error") {
@@ -811,12 +835,13 @@ func assertGateLegShape(t *testing.T, spec Spec, id string) {
 	found := false
 	for _, step := range job.Steps {
 		if step.ID == "review-check" {
-			found = true
+			// The release reads this name in the job list.
+			found = step.Name == ReviewCheckStepName
 			break
 		}
 	}
 	if !found {
-		t.Errorf("%s: gate-check step missing", id)
+		t.Errorf("%s: no step review-check named %q", id, ReviewCheckStepName)
 	}
 }
 
@@ -896,12 +921,11 @@ func TestReviewHoldReleaseIsolatesPRReadFailure(t *testing.T) {
 	}{
 		{"runs", "repos/fixture/repo/actions/workflows/portability.yml/runs?event=pull_request&head_sha=head", "workflow run read failed", 1},
 		{"jobs", "repos/fixture/repo/actions/runs/42/attempts/1/jobs", "job read failed", 2},
-		{"annotations", "repos/fixture/repo/check-runs/7/annotations", "annotation read failed", 3},
-		{"threads", "graphql", "thread read failed", 4},
-		{"checks", "repos/fixture/repo/commits/head/check-runs?filter=latest", "check-run read failed", 5},
-		{"statuses", "repos/fixture/repo/commits/head/statuses", "commit-status read failed", 6},
-		{"current run", "repos/fixture/repo/actions/runs/42", "run revalidation failed", 7},
-		{"current head", "repos/fixture/repo/pulls/1", "head revalidation failed", 8},
+		{"threads", "graphql", "thread read failed", 3},
+		{"checks", "repos/fixture/repo/commits/head/check-runs?filter=latest", "check-run read failed", 4},
+		{"statuses", "repos/fixture/repo/commits/head/statuses", "commit-status read failed", 5},
+		{"current run", "repos/fixture/repo/actions/runs/42", "run revalidation failed", 6},
+		{"current head", "repos/fixture/repo/pulls/1", "head revalidation failed", 7},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
