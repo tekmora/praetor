@@ -1078,6 +1078,13 @@ class TestOutputIsText(unittest.TestCase):
         self.assertNotIn(self.HOLD, done.stderr, "the runner reads the second stream too, in no order with the first")
         return done.returncode, done.stdout + "::error::the step's own\n"
 
+    def setUp(self):
+        """The signals act as usual in these tests, whatever the caller ignores, as nohup and a background job of a shell do."""
+        for name, usual in (("SIGINT", signal.default_int_handler), ("SIGTERM", signal.SIG_DFL), ("SIGHUP", signal.SIG_DFL)):
+            number = getattr(signal, name, None)
+            if number:
+                self.addCleanup(signal.signal, number, signal.signal(number, usual) or signal.SIG_DFL)
+
     @staticmethod
     @functools.cache
     def loaded():
@@ -1239,15 +1246,146 @@ class TestOutputIsText(unittest.TestCase):
                 self.ended_by(number, ["no-such-program"], log, subprocess=missing(number))
 
     @unittest.skipIf(os.name == "nt", NO_SIGNAL_EXIT)
+    def test_a_signal_between_the_wait_and_the_end_leaves_nothing_behind(self):
+        """The signal comes when the time is up, before the script has ended anything, and in the last moment of a command that leaves a child."""
+        driver_end, driver_wait = self.loaded().end, self.loaded().wait
+        body = "import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)', sys.argv[1]]); time.sleep(float(sys.argv[2]))"
+
+        def end_later(number):
+            """The end of a command, with a signal in front of it."""
+            def end(process):
+                """end, with the signal in front of it."""
+                os.kill(os.getpid(), number)
+                return driver_end(process)
+            return end
+
+        def wait_later(number):
+            """The wait for a command, with a signal behind it."""
+            def wait(process, signals):
+                """wait, with the signal behind it."""
+                code = driver_wait(process, signals)
+                os.kill(os.getpid(), number)
+                return code
+            return wait
+
+        for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            for name, sleep, replaced in (("time is up", 60, {"end": end_later(number), "LIMIT_S": 1, "GLANCE_S": 1}), ("last moment", 0, {"wait": wait_later(number)})):
+                with self.subTest(number=number, name=name), tempfile.TemporaryDirectory() as temp, open(Path(temp) / "log", "w+", encoding="utf-8") as log:
+                    self.ended_by(number, [sys.executable, "-c", body, str(Path(temp) / "mark"), str(sleep)], log, **replaced)
+                    self.assertEqual(self.with_argument(str(Path(temp) / "mark")), [], "a process of the command lives on")
+                    log.seek(0)
+                    text = log.read()
+                    self.assertRegex(text, r"\n::[0-9a-f]{32}::\n\Z")
+                    self.assertEqual("was ended after" in text, name == "time is up")
+
+    @staticmethod
+    def with_argument(mark):
+        """The processes that have mark among their arguments, a moment after they were ended."""
+        time.sleep(0.2)
+        listed = subprocess.run(["ps", "-axww", "-o", "pid=,stat=,args="], capture_output=True, text=True, timeout=30, check=True).stdout
+        return [line for line in listed.splitlines() if mark in line and line.split()[1][0] != "Z"]
+
+    @unittest.skipIf(os.name == "nt", NO_SIGNAL_EXIT)
+    def test_the_search_reads_an_argument_behind_eighty_columns(self):
+        """A live child is found whatever COLUMNS says; ps on Linux cuts its lines there without -ww, and nothing would ever be left."""
+        with tempfile.TemporaryDirectory() as temp:
+            mark = str(Path(temp) / ("x" * 100) / "mark")
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", mark])
+            try:
+                with mock.patch.dict(os.environ, COLUMNS="80"):
+                    self.assertEqual(len(self.with_argument(mark)), 1)
+            finally:
+                child.kill()
+                child.wait(timeout=30)
+
+    @unittest.skipIf(os.name == "nt", NO_SIGNAL_EXIT)
+    def test_a_signal_while_the_log_is_stopped_waits(self):
+        """The handlers stand before the log stops taking commands, so no signal can leave it stopped."""
+        class Log:
+            """A log that sends a signal when the stop has been written."""
+
+            def __init__(self, stream, number):
+                """Wrap the stream and keep the signal for the first stop."""
+                self.stream, self.number = stream, number
+
+            def __getattr__(self, name):
+                """Everything but write is the stream's own."""
+                return getattr(self.stream, name)
+
+            def write(self, text):
+                """write itself."""
+                self.stream.write(text)
+                if text.startswith("::stop-commands::"):
+                    os.kill(os.getpid(), self.number)
+
+        for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            with self.subTest(number=number), tempfile.TemporaryFile("w+") as stream:
+                outside = mock.Mock()
+                before = signal.signal(number, outside)
+                try:
+                    self.ended_by(number, [sys.executable, "-c", "import time; time.sleep(3)"], Log(stream, number))
+                finally:
+                    signal.signal(number, before)
+                outside.assert_not_called()
+                stream.seek(0)
+                self.assertRegex(stream.read(), r"\n::[0-9a-f]{32}::\n\Z")
+
+    @unittest.skipIf(os.name == "nt", NO_SIGNAL_EXIT)
     def test_ctrl_c_stops_the_shell_that_called_the_script(self):
         """A shell goes on behind a command that only returns a code, and stops behind one that died of SIGINT. An ignored signal stays ignored."""
-        call = f"{shlex.quote(sys.executable)} -B {shlex.quote(str(PRINTER_PATH))} -- {shlex.quote(sys.executable)} -c 'print(\"began\", flush=True); import time; time.sleep(2)'; echo WENT-ON $?"
+        body = ("import pathlib, sys, time\nbegan, released = map(pathlib.Path, sys.argv[1:])\nbegan.touch()\n"
+                "for _ in range(6000):\n    if released.exists(): break\n    time.sleep(0.01)")
         for before, said in (("", ""), ("trap '' INT; ", "WENT-ON 0")):
-            with self.subTest(before=before), subprocess.Popen(["bash", "-c", before + call], stdout=subprocess.PIPE, text=True, start_new_session=True) as shell:
-                while "began" not in shell.stdout.readline():
-                    self.assertIsNone(shell.poll())
-                os.killpg(shell.pid, signal.SIGINT)
-                self.assertEqual([line for line in shell.stdout.read().splitlines() if "WENT-ON" in line], [said] if said else [])
+            with self.subTest(before=before), tempfile.TemporaryDirectory() as temp:
+                began, released, log = (Path(temp) / name for name in ("began", "released", "log"))
+                call = shlex.join([sys.executable, "-B", str(PRINTER_PATH), "--", sys.executable, "-c", body, str(began), str(released)])
+                with open(log, "wb") as out, subprocess.Popen(["bash", "-c", f"{before}{call}; echo WENT-ON $?"], stdout=out, start_new_session=True) as shell:
+                    try:
+                        limit = time.monotonic() + 30
+                        while not began.exists() and time.monotonic() < limit:
+                            time.sleep(0.02)
+                        # The command waits for the release, so the shell runs for sure when the signal comes, however late that is.
+                        self.assertEqual((began.exists(), shell.poll()), (True, None))
+                        self.signal_group(shell.pid, signal.SIGINT)
+                        if said:
+                            released.touch()
+                        shell.wait(timeout=30)
+                    finally:
+                        self.signal_group(shell.pid, signal.SIGKILL)
+                text = log.read_text(encoding="utf-8")
+                self.assertEqual([line for line in text.splitlines() if "WENT-ON" in line], [said] if said else [])
+                self.assertRegex(text, r"\n::[0-9a-f]{32}::\n")
+
+    def signal_group(self, pid, number):
+        """Signal the process group of a child that leads its own."""
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1 or pid == os.getpgrp():
+            self.fail(f"no process group of its own: {pid!r}")
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(pid, number)
+
+    @unittest.skipIf(os.name == "nt", NO_SIGNAL_EXIT)
+    def test_a_signal_that_the_caller_ignores_ends_nothing(self):
+        """nohup and its like stay in force for each of the signals, for this script and for the command."""
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            def start(*arguments, _number=number, **options):
+                """Popen, with the signal before it returns."""
+                process = subprocess.Popen(*arguments, **options)
+                os.kill(os.getpid(), _number)
+                return process
+
+            before = signal.signal(number, signal.SIG_IGN)
+            fake = mock.Mock(wraps=subprocess, Popen=start, TimeoutExpired=subprocess.TimeoutExpired, SubprocessError=subprocess.SubprocessError)
+            command = [sys.executable, "-c", f"import signal; raise SystemExit(5 if signal.getsignal({int(number)}) == signal.SIG_IGN else 6)"]
+            try:
+                with self.subTest(number=number), tempfile.TemporaryFile("w+") as log, mock.patch.object(self.loaded(), "subprocess", fake):
+                    try:
+                        code = self.loaded().run(command, log)
+                    except (KeyboardInterrupt, SystemExit) as ended:
+                        self.fail(f"the ignored signal ended the script: {ended!r}")
+                    self.assertEqual(code, 5)
+                    self.assertEqual(signal.getsignal(number), signal.SIG_IGN)
+            finally:
+                signal.signal(number, before)
 
     @staticmethod
     def no_program():

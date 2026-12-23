@@ -15,6 +15,7 @@ Usage: print_test_output.py <file>             a go test -json stream
 
 import contextlib
 import json
+import math
 import secrets
 import shutil
 import signal
@@ -28,6 +29,7 @@ OUTPUT_ACTIONS = ("output", "build-output")
 SILENT_ACTIONS = ("start", "run", "pause", "cont", "pass", "bench", "fail", "skip", "attr", "artifacts", "build-fail")
 # Below the 40 minutes of the self-test step, the only one with a time limit of its own among those that run a command through this script.
 LIMIT_S = 38 * 60
+GLANCE_S = 0.5  # how long a signal waits at most until the command is ended for it
 TIMED_OUT = 124
 NOT_STARTED = 127
 
@@ -47,38 +49,34 @@ def stopped_commands(out):
 
 
 class EndingSignals:
-    """A signal that ends this script ends its command first: it raises here, as Python does for Ctrl-C.
+    """The signals that end this script are noted, and raised when the block is left: the command is ended first.
 
-    One that comes while the command starts or is being ended waits. It would raise before anybody
-    knows the process, or leave part of it running. Ctrl-C raises KeyboardInterrupt, so this script
-    dies of SIGINT, and the shell that called it stops as well. A signal the caller ignores stays
-    ignored.
+    A handler that raises can do so at any point of the script, such as before it knows the process, or
+    between the time limit and the end of the command. The command would then live on. Ctrl-C raises
+    KeyboardInterrupt, so this script dies of SIGINT, and the shell that called it stops as well. A
+    signal the caller ignores stays ignored.
     """
 
     def __init__(self):
-        self.held, self.came = False, 0
+        """No signal has come, and no handler is replaced yet."""
+        self.came, self.before = 0, {}
 
     def __enter__(self):
-        self.before = {}
+        """Note the signals from now on, except those the caller ignores."""
         for name in ("SIGINT", "SIGTERM", "SIGHUP"):
             number = getattr(signal, name, None)  # Windows has no SIGHUP
             if number and signal.getsignal(number) is not signal.SIG_IGN:
-                self.before[number] = signal.signal(number, self.stop)
+                self.before[number] = signal.signal(number, self.note)
         return self
 
+    def note(self, number, _frame):
+        """The handler. The first signal counts."""
+        self.came = self.came or number
+
     def __exit__(self, *_error):
+        """Put the handlers back, then raise what the noted signal means."""
         for number, handler in self.before.items():
             signal.signal(number, handler)
-
-    def stop(self, number, _frame):
-        """The handler."""
-        self.came = self.came or number
-        if not self.held:
-            self.release()
-
-    def release(self):
-        """Raise from now on, and at once for a signal that came meanwhile."""
-        self.held = False
         if self.came == signal.SIGINT:
             raise KeyboardInterrupt
         if self.came:
@@ -103,28 +101,35 @@ def run(command, out):
     """
     # Windows starts npm by its full name npm.cmd only.
     program = shutil.which(command[0]) or command[0]
-    with stopped_commands(out), EndingSignals() as signals:
-        signals.held = True
+    with EndingSignals() as signals, stopped_commands(out):
         try:
             process = subprocess.Popen([program, *command[1:]], stdout=out, stderr=out, **OWN_GROUP)
         except OSError as exc:
             out.write(f"{command[0]} did not start: {exc}\n")
-            signals.release()
             return NOT_STARTED
         try:
-            signals.release()
-            code = process.wait(timeout=LIMIT_S)
-        except subprocess.TimeoutExpired:
-            signals.held = True
-            left = end(process)
-            out.write(f"\n{command[0]} was ended after {LIMIT_S} s{left}\n")
-            signals.release()
-            return TIMED_OUT
+            code = wait(process, signals)
         except BaseException:
-            signals.held = True
             end(process)
             raise
+        # A signal that came in the last moment of the command still ends what the command has started.
+        if code is None or signals.came:
+            limit = not signals.came
+            left = end(process)
+            if limit:
+                out.write(f"\n{command[0]} was ended after {LIMIT_S} s{left}\n")
+            return TIMED_OUT
     return code if code >= 0 else 128 - code
+
+
+def wait(process, signals):
+    """The exit code of the command, None when a signal came or the time was up before it ended."""
+    for _glance in range(math.ceil(LIMIT_S / GLANCE_S)):
+        if signals.came:
+            break
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            return process.wait(timeout=GLANCE_S)
+    return None
 
 
 def end(process):
