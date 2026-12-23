@@ -1,0 +1,3 @@
+type: fixed
+title: 'Heavy-step admission asks for a slot for Python test runs too: python -m pytest, tox, nox and unittest, whatever interpreter options, line continuations or redirections stand around them'
+issue: '#2103'

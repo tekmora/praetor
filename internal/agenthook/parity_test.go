@@ -402,6 +402,7 @@ func buildParityPraetorctl(t *testing.T) string {
 	return binDir
 }
 
+// TestParityWithThePythonGuardOnAdmission proves the Go policy and the Python guard refuse the same admission cases.
 func TestParityWithThePythonGuardOnAdmission(t *testing.T) {
 	interpreter := testsupport.PythonInterpreter(t)
 	fleet := filepath.Join(t.TempDir(), "fleet.yaml")
@@ -424,11 +425,14 @@ func TestParityWithThePythonGuardOnAdmission(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, cmd := range []string{"make verify-all", "make -j999"} {
+	for _, cmd := range []string{"make verify-all", "make -j999", "python3 -m py\\\ntest"} {
 		cmdPayload := commandPayload(t, map[string]any{"tool_input": map[string]string{"command": cmd}})
 		python := runGuardScript(t, interpreter, pythonGuard, cmdPayload, nil,
 			[]string{"PATH=" + binDir + string(os.PathListSeparator) + os.Getenv("PATH"), "PRAETOR_FLEET_CONFIG=" + fleet})
 		goVerdict := policy.Command(cmd)
+		if goVerdict.Outcome != Deny || python.exit == 0 {
+			t.Errorf("%q: expected refusal, Go outcome %v Python exit %d", cmd, goVerdict.Outcome, python.exit)
+		}
 		if drift := refusalDrift(cmd, python.stderr, []byte(goVerdict.Reason+"\n")); drift != "" {
 			t.Error(drift)
 		}

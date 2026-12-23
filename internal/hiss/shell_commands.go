@@ -7,6 +7,7 @@ package hiss
 import (
 	slashpath "path"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -32,8 +33,12 @@ var (
 	// shellRedirection is a redirection word; shellRedirectionOnly is one whose target is the
 	// next word.
 	shellRedirection     = regexp.MustCompile(`^[0-9]*(?:[<>]|&>)`)
-	shellRedirectionOnly = regexp.MustCompile(`^[0-9]*(?:[<>]{1,2}|&>|>&|<&)$`)
+	shellRedirectionOnly = regexp.MustCompile(`^[0-9]*` + shellRedirectOperator + `$`)
+	shellRedirectStart   = regexp.MustCompile(`^` + shellRedirectOperator)
+	shellDescriptor      = regexp.MustCompile(`^[0-9]+$`)
 )
+
+const shellRedirectOperator = `(?:&>>?|<<<|<<-?|>>|[<>]&|<>|>\||[<>])`
 
 // shellOperators are the control operators, longest first.
 var shellOperators = []string{";;&", "&&", "||", "|&", ";;", ";&", "$(", "<(", ">(", "|", ";", "&", "(", ")"}
@@ -80,8 +85,13 @@ type shellCmd struct {
 // pattern list at the end of a line is not lost. Inside a [[ ... ]] test nothing is an
 // operator: the regular expression of `[[ $f =~ \.(sh|bash)$ ]]` pipes nothing anywhere.
 func splitShellCommands(text string) []shellCmd {
-	t := shellTokenizer{text: text, start: -1}
-	for i := 0; i < len(text) && len(t.cmds) < maxShellCommands; {
+	return splitShellCommandsBounded(text, maxShellCommands, false)
+}
+
+// splitShellCommandsBounded retains one extra command to signal overflow to the caller.
+func splitShellCommandsBounded(text string, limit int, arguments bool) []shellCmd {
+	t := shellTokenizer{text: text, start: -1, arguments: arguments}
+	for i := 0; i < len(text) && len(t.cmds) < limit; {
 		i = t.step(i)
 	}
 	t.cur.addWord(text, t.start, len(text))
@@ -97,6 +107,8 @@ type shellTokenizer struct {
 	start int
 	// test is true inside [[ ... ]].
 	test bool
+	// arguments omits redirection syntax and targets from the command's argument list.
+	arguments bool
 }
 
 // step reads the byte at i and returns the index of the next one to read.
@@ -108,6 +120,9 @@ func (t *shellTokenizer) step(i int) int {
 		}
 	}
 	if !t.test {
+		if op := t.redirectOperator(i); op != "" {
+			return t.redirect(i, op)
+		}
 		if op := shellOperatorAt(t.text, i); op != "" {
 			return t.operator(i, op)
 		}
@@ -121,16 +136,48 @@ func (t *shellTokenizer) step(i int) int {
 	return i + 1
 }
 
+// redirectOperator returns the redirection operator at i, or empty when none starts there.
+func (t *shellTokenizer) redirectOperator(i int) string {
+	if !t.arguments || strings.IndexByte("<>&", t.text[i]) < 0 {
+		return ""
+	}
+	return shellRedirectStart.FindString(t.text[i:])
+}
+
+// redirect consumes an unquoted operator and its operand. Only an immediately
+// adjacent descriptor belongs to the operator. Quotes and substitutions in the
+// operand already occupy single word fragments in the lexer's current view.
+func (t *shellTokenizer) redirect(i int, op string) int {
+	if t.start >= 0 && (op[0] == '&' || !shellDescriptor.MatchString(t.text[t.start:i])) {
+		t.cur.addWord(t.text, t.start, i)
+	}
+	t.start = -1
+	i += len(op)
+	for i < len(t.text) && strings.IndexByte(" \t", t.text[i]) >= 0 {
+		i++
+	}
+	for i < len(t.text) && strings.IndexByte(" \t;&|()<>", t.text[i]) < 0 {
+		i++
+	}
+	return i
+}
+
 // testBracket returns the width of the [[ that opens a test or the ]] that closes it at i,
 // toggling the test state, or 0 when neither is there.
 func (t *shellTokenizer) testBracket(i int) int {
-	word := "[["
+	word, ends := "[[", " \t;&|)"
 	if t.test {
 		word = "]]"
 	}
+	if t.arguments && t.test {
+		ends += "<>"
+	}
 	end := i + len(word)
-	if !strings.HasPrefix(t.text[i:], word) || (end < len(t.text) && strings.IndexByte(" \t;&|)", t.text[end]) < 0) {
+	if !strings.HasPrefix(t.text[i:], word) || (end < len(t.text) && strings.IndexByte(ends, t.text[end]) < 0) {
 		return 0
+	}
+	if t.arguments && !t.test && slices.ContainsFunc(t.cur.words, func(before string) bool { return !shellOpeners[before] }) {
+		return 0 // an argument that reads [[, not a test
 	}
 	t.test = !t.test
 	return len(word)

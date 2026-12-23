@@ -28,6 +28,30 @@ type ShellCodeCommand struct {
 	Words  []ShellCodeWord
 }
 
+// ShellArgument retains masked code for diagnostics and the decoded literal prefix for
+// option parsing. Plain words contain no quoting, escapes or expansion syntax.
+type ShellArgument struct {
+	Code, LiteralPrefix string
+	Expanded, Plain     bool
+}
+
+// ShellArguments returns simple commands before wrapper resolution, without redirections.
+// Each substitution supplies its own commands and remains part of its enclosing argument.
+// maxCommands bounds the entire script, including nested commands.
+func ShellArguments(script string, maxLines, maxCommands int) ([][]ShellArgument, bool) {
+	reader, ok := newShellCodeReader(script, maxLines, false)
+	if !ok || maxCommands < 1 {
+		return nil, false
+	}
+	reader.words = newShellCodeWords(maxCommands)
+	reader.words.arguments = make([][]ShellArgument, 0)
+	reader.read(nil)
+	if !reader.readable() || reader.words.overBound {
+		return nil, false
+	}
+	return reader.words.arguments, true
+}
+
 // ShellCodeCommands reads the same shell code as ShellCode and retains source text for
 // each word. The caller can mark opaque literal spans (start byte to exclusive end byte,
 // in LF-normalized source) for text substituted by the script's host before the shell
@@ -54,8 +78,8 @@ func readShellCommandSource(script string, maxLines int, literals map[int]int, p
 	if !ok || !reader.maskLiterals(literals) {
 		return ShellCommandSource{}, false
 	}
-	words := shellCodeWords{views: []*shellCodeView{{}}}
-	reader.words = &words
+	words := newShellCodeWords(maxShellCommands)
+	reader.words = words
 	reader.read(nil)
 	if !reader.readable() || words.overBound {
 		return ShellCommandSource{}, false
@@ -68,6 +92,7 @@ type shellCodeView struct {
 	code, source strings.Builder
 	line         int
 	removed      []int
+	expansions   []int
 	origins      []shellSourceOrigin
 }
 
@@ -99,7 +124,14 @@ func (v *shellCodeView) write(raw, code string, offset int) {
 type shellCodeWords struct {
 	views     []*shellCodeView
 	commands  []ShellCodeCommand
+	arguments [][]ShellArgument
+	limit     int
 	overBound bool
+}
+
+// newShellCodeWords returns an empty word collector bounded by limit.
+func newShellCodeWords(limit int) *shellCodeWords {
+	return &shellCodeWords{views: []*shellCodeView{{}}, limit: limit}
 }
 
 // masked writes raw source text into active views without emitting corresponding code tokens.
@@ -109,10 +141,24 @@ func (w *shellCodeWords) masked(raw string, offset int) {
 	}
 }
 
+// opened masks the token that begins a nested command. The argument it stands in keeps the dollar sign of a command substitution, also of one in
+// backquotes, so a caller that reads masked words sees that the word is no plain text. The arguments further out have the sign of their own.
+func (w *shellCodeWords) opened(raw string, offset int) {
+	code := ""
+	if w.arguments != nil && (raw[0] == '$' || raw[0] == '`') {
+		code = "$"
+	}
+	last := len(w.views) - 1
+	for _, view := range w.views[:last] {
+		view.write(raw, "", offset)
+	}
+	w.views[last].write(raw, code, offset)
+}
+
 // token dispatches a scanned token to active views, tracking nesting depth and stripped quote syntax.
 func (w *shellCodeWords) token(raw, code string, before *shellFrame, lexer *shellLexer, depth, line, offset int) {
 	if len(lexer.stack) > depth && shellReadsCommands(lexer.top()) {
-		w.masked(raw, offset)
+		w.opened(raw, offset)
 		w.views = append(w.views, &shellCodeView{line: line})
 		return
 	}
@@ -173,11 +219,15 @@ func (w *shellCodeWords) newline(nextLine, offset int, commands bool) {
 	}
 }
 
-// flush parses accumulated view code into shell commands and appends resolved commands.
+// flush collects either argument lists for the full script or resolved commands per line.
 func (w *shellCodeWords) flush(view *shellCodeView) {
-	commands := splitShellCommands(view.code.String())
-	if len(commands) > maxShellCommands {
+	commands := splitShellCommandsBounded(view.code.String(), w.limit, w.arguments != nil)
+	if len(commands) > w.limit {
 		w.overBound = true
+		return
+	}
+	if w.arguments != nil {
+		w.collectArguments(view, commands)
 		return
 	}
 	for _, cmd := range commands {
@@ -195,6 +245,38 @@ func (w *shellCodeWords) flush(view *shellCodeView) {
 			Line: view.line, Prefix: prefix, Words: words[start:],
 		})
 	}
+}
+
+// collectArguments records the argument words of each command in view, each command with its own boundaries.
+func (w *shellCodeWords) collectArguments(view *shellCodeView, commands []shellCmd) {
+	for _, cmd := range commands {
+		if len(cmd.words) == 0 {
+			continue
+		}
+		if len(w.arguments) >= w.limit {
+			w.overBound = true
+			return
+		}
+		w.arguments = append(w.arguments, view.arguments(cmd))
+	}
+}
+
+// arguments decodes only the literal part before the first expansion in each word.
+func (v *shellCodeView) arguments(cmd shellCmd) []ShellArgument {
+	args := make([]ShellArgument, len(cmd.words))
+	for i, code := range cmd.words {
+		start := cmd.at[i]
+		end := start + len(code)
+		prefixEnd := end
+		if j := sort.SearchInts(v.expansions, start); j < len(v.expansions) {
+			prefixEnd = min(end, v.expansions[j])
+		}
+		args[i] = ShellArgument{
+			Code: code, LiteralPrefix: v.spelling(start, prefixEnd),
+			Expanded: prefixEnd < end, Plain: prefixEnd == end && code == v.source.String()[start:end],
+		}
+	}
+	return args
 }
 
 // sourceWords builds ShellCodeWord records for command arguments by extracting matched source and values.

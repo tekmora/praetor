@@ -160,6 +160,68 @@ func checkHeredocTrailingGoCommand(t *testing.T, commands []ShellCodeCommand, li
 	}
 }
 
+// TestShellArguments proves argument words come from the original text, with redirections removed and substitutions kept as their own commands.
+func TestShellArguments(t *testing.T) {
+	const script = "X=1; env python3 2> log -X \"$(printf dev)\" -m py\\\nt\\est"
+	commands, ok := ShellArguments(script, 2, 3)
+	if !ok || len(commands) != 3 || len(commands[2]) != 6 {
+		t.Fatalf("unexpected commands %+v, ok %v", commands, ok)
+	}
+	outer := commands[2]
+	want := []ShellArgument{
+		{Code: "env", LiteralPrefix: "env", Plain: true},
+		{Code: "python3", LiteralPrefix: "python3", Plain: true},
+		{Code: "-X", LiteralPrefix: "-X", Plain: true},
+		{Code: `"$____________"`, Expanded: true},
+		{Code: "-m", LiteralPrefix: "-m", Plain: true},
+		{Code: "pyt__st", LiteralPrefix: "pytest"},
+	}
+	if commands[0][0].Code != "printf" || commands[1][0].Code != "X=1" || !reflect.DeepEqual(outer, want) {
+		t.Errorf("lost nested command or argument evidence: %+v", commands)
+	}
+}
+
+// TestShellArgumentsBounds proves the command and word limits report truncation.
+func TestShellArgumentsBounds(t *testing.T) {
+	const script = "x\ny"
+	if commands, ok := ShellArguments(script+"\n", 3, 2); !ok || len(commands) != 2 {
+		t.Errorf("trailing newline at command limit: %+v, ok %v", commands, ok)
+	}
+	if _, ok := ShellArguments(script, 2, 0); ok {
+		t.Error("accepted a zero command limit")
+	}
+	for _, invalid := range []string{script + "\n", "echo '", "x;y;z;w", "x;y\nz;w", "x $(y) $(z) $(w)"} {
+		if _, ok := ShellArguments(invalid, 2, 3); ok {
+			t.Errorf("accepted unreadable or over-bound command %q", invalid)
+		}
+	}
+}
+
+// TestShellArgumentsLiteralPrefix proves a literal dollar sign is kept apart from an expansion start.
+func TestShellArgumentsLiteralPrefix(t *testing.T) {
+	for _, tc := range []struct {
+		word, prefix string
+		expanded     bool
+	}{
+		{`'cost$HOME'`, "cost$HOME", false},
+		{`"cost\$HOME"`, "cost$HOME", false},
+		{`"cost$"`, "cost$", false},
+		{`"cost$HOME"`, "cost", true},
+		{`cost${HOME}`, "cost", true},
+		{`cost$((1+2))`, "cost", true},
+		{`cost$(printf x)`, "cost", true},
+	} {
+		commands, ok := ShellArguments("echo "+tc.word, 1, 2)
+		if !ok || len(commands) == 0 || len(commands[len(commands)-1]) != 2 {
+			t.Fatalf("unexpected commands for %q: %+v", tc.word, commands)
+		}
+		arg := commands[len(commands)-1][1]
+		if arg.LiteralPrefix != tc.prefix || arg.Expanded != tc.expanded || arg.Plain {
+			t.Errorf("%q: got %+v, want prefix %q expanded %v", tc.word, arg, tc.prefix, tc.expanded)
+		}
+	}
+}
+
 // TestShellCodeCommands_SourceWords tests extraction of command words, source text, and values across substitutions and continuations.
 func TestShellCodeCommands_SourceWords(t *testing.T) {
 	script := "NOTE=$(printf x)#tag go test -time\\\nout \"45m\" # -timeout 99m\\\ntrue"
@@ -234,6 +296,25 @@ func TestShellCodeCommands_OpaqueSourceSpans(t *testing.T) {
 	for _, spans := range []map[int]int{{0: len(script) + 1}, {0: 6, 3: 7}} {
 		if _, ok := ShellCodeCommands(script, 1, spans); ok {
 			t.Errorf("accepted invalid opaque spans %v", spans)
+		}
+	}
+}
+
+// TestShellArguments_SubstitutionKeepsItsDollarSign: a word with a command substitution never reads as a plain name.
+func TestShellArguments_SubstitutionKeepsItsDollarSign(t *testing.T) {
+	for _, word := range []string{"$(git branch)", "`git branch`", "HEAD:$(cat name)", "refs/heads/`cat name`", `"$(cat name)"`, "$(echo $(cat name))", "$(echo `cat $(pwd)/name`)", `$(cat "$(pwd)/name")`} {
+		commands, ok := ShellArguments("git push origin "+word, 1, 4)
+		if !ok {
+			t.Fatalf("%s: unreadable", word)
+		}
+		var push []ShellArgument
+		for _, command := range commands {
+			if command[0].Code == "git" && command[1].Code == "push" {
+				push = command
+			}
+		}
+		if len(push) != 4 || !push[3].Expanded || strings.Count(push[3].Code, "$") != 1 || len(push[3].Code) != len(word) {
+			t.Errorf("%s: %+v", word, push)
 		}
 	}
 }

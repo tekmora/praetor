@@ -30,7 +30,7 @@ import (
 // Host admission for heavy commands (#1131, docs/guides/admission.md). With
 // hooks.admission.enforce set, the pre-tool policy refuses a command that starts a recognised
 // heavy step outside an admitted form, and the refusal names the admitted form. The command
-// is read the way the shell scanner reads a script (hiss.ShellCode): quoted text, comments and
+// is read the way the shell scanner reads a script (hiss.ShellArguments): quoted text, comments and
 // here-document bodies are not commands, so a commit message that mentions `make` is not a
 // heavy step. A command the reader cannot follow is refused while enforcement is on.
 
@@ -53,7 +53,8 @@ const (
 // builtinHeavyShapes are the heavy steps the engine recognises: builds, test suites, gates and
 // pushes, whose pre-push gate is a full verification. Each is RE2, matched against a command's
 // words joined by one space, from the command's base name on. hooks.admission.commands adds
-// shapes in the same form.
+// shapes in the same form. Python test runs (python -m pytest and the like) are read by
+// pythonTestShape, which follows the interpreter's own option rules instead of a pattern.
 var builtinHeavyShapes = []string{
 	`^(make|gmake|ninja)( |$)`,
 	`^go (build|install|test)( |$)`,
@@ -104,12 +105,18 @@ var admissionWrappers = map[string]wrapperSpec{
 var admissionPrelude = []string{"!", "if", "then", "else", "elif", "do", "while", "until"}
 
 var (
-	assignmentWord = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
-	labelWord      = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,30}$`)
-	gitPushPattern = regexp.MustCompile(gitPushShape)
-	// segmentSeparators end one simple command: lists, pipes, subshells, groups and command
-	// substitutions (the lexer writes a backquoted one as $(...)).
-	segmentSeparators = strings.NewReplacer(";", "\n", "&", "\n", "|", "\n", "(", "\n", ")", "\n", "{", "\n", "}", "\n")
+	// loneExpansion is a word that is one unquoted variable or substitution and nothing else, as the shell scanner masks it. The shell may turn it
+	// into nothing, an assignment or an option of the wrapper in front of it, and then the next word is the command.
+	loneExpansion = regexp.MustCompile(`^\$(?:\w+|[@*])$`)
+	// pythonInterpreter names the interpreters pythonTestShape reads: python, python3, python3.N.
+	pythonInterpreter = regexp.MustCompile(`^python(3(\.[0-9]+)?)?$`)
+	// pythonTestModule is a test-runner module, whole, or its __main__ submodule.
+	pythonTestModule = regexp.MustCompile(`^(pytest|tox|nox|unittest)(\.__main__)?$`)
+	// pythonPlainModule is a module word with nothing the shell reader masks.
+	pythonPlainModule = regexp.MustCompile(`^[A-Za-z0-9_.]+$`)
+	assignmentWord    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
+	labelWord         = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,30}$`)
+	gitPushPattern    = regexp.MustCompile(gitPushShape)
 )
 
 const (
@@ -265,18 +272,18 @@ func (c *admissionCheck) judge(command string) Verdict {
 
 // judgeInDir evaluates simple commands with workDir as the base repository directory.
 func (c *admissionCheck) judgeInDir(ctx context.Context, workDir, command string) Verdict {
-	lines, ok := hiss.ShellCode(command, admissionMaxLines)
+	segments, ok := hiss.ShellArguments(command, admissionMaxLines, admissionMaxSegments)
 	if !ok {
 		return Verdict{Outcome: Deny, Reason: refusal("HISS", "heavy-step check: command unreadable (open quote, open here-document "+
 			"or over bound); split command or write it to file first")}
 	}
-	segments := strings.Split(segmentSeparators.Replace(strings.Join(lines, "\n")), "\n")
-	if len(segments) > admissionMaxSegments {
+	if segments, ok = splitAtBraces(segments); !ok {
 		return Verdict{Outcome: Deny, Reason: refusal("HISS", fmt.Sprintf("heavy-step check: over %d simple commands; split command", admissionMaxSegments))}
 	}
 	var notice string
 	for index := 0; index < len(segments) && index < admissionMaxSegments; index++ {
-		reason, segNotice := c.segment(ctx, workDir, strings.Fields(segments[index]))
+		segment := readAdmissionSegment(segments[index])
+		reason, segNotice := c.segment(ctx, workDir, segment)
 		notice = appendLaneNotice(notice, segNotice)
 		if reason != "" {
 			return Verdict{Outcome: Deny, Reason: reason, Notice: notice}
@@ -285,10 +292,44 @@ func (c *admissionCheck) judgeInDir(ctx context.Context, workDir, command string
 	return Verdict{Outcome: Allow, Notice: notice}
 }
 
+// splitAtBraces starts a new command behind every brace that stands as a word of its own, so the first command of a group is judged whatever
+// stands in front of the group: time {, function name {, coproc {. It returns false when there are more commands than the check reads.
+func splitAtBraces(segments [][]hiss.ShellArgument) ([][]hiss.ShellArgument, bool) {
+	split := make([][]hiss.ShellArgument, 0, len(segments))
+	for i := 0; i < len(segments) && i < admissionMaxSegments; i++ {
+		rest := segments[i]
+		for len(split) <= admissionMaxSegments {
+			at := slices.IndexFunc(rest, func(word hiss.ShellArgument) bool { return word.Code == "{" || word.Code == "}" })
+			if at < 0 {
+				break
+			}
+			split, rest = append(split, rest[:at]), rest[at+1:]
+		}
+		split = append(split, rest)
+	}
+	return split, len(split) <= admissionMaxSegments
+}
+
+type admissionSegment struct {
+	words     []string
+	source    []hiss.ShellArgument
+	truncated bool
+}
+
+// readAdmissionSegment keeps masked diagnostics aligned with the lexer's arguments.
+func readAdmissionSegment(source []hiss.ShellArgument) admissionSegment {
+	n := min(len(source), admissionMaxWords)
+	segment := admissionSegment{words: make([]string, n), source: source[:n], truncated: n < len(source)}
+	for i, word := range segment.source {
+		segment.words[i] = word.Code
+	}
+	return segment
+}
+
 // segment reports whether one simple command is a heavy step, looking through the wrappers
 // before it, or a privilege escalator, and returns the refusal and any non-blocking notice.
-func (c *admissionCheck) segment(ctx context.Context, workDir string, words []string) (string, string) {
-	words = words[:min(len(words), admissionMaxWords)]
+func (c *admissionCheck) segment(ctx context.Context, workDir string, segment admissionSegment) (string, string) {
+	words := segment.words
 	i := skipPrelude(words)
 	step := pushJudgement{
 		workDir:   workDir,
@@ -306,7 +347,7 @@ func (c *admissionCheck) segment(ctx context.Context, workDir string, words []st
 			step.admitted, i = true, nextStep
 			continue
 		}
-		if shape, ok := c.shape(name, words[i+1:]); ok {
+		if shape, ok := c.shape(name, segment, i+1); ok {
 			step.name, step.shape, step.args = name, shape, words[i+1:]
 			return c.judgeStep(ctx, &step), step.notice
 		}
@@ -1141,8 +1182,12 @@ func allDigits(text string) bool {
 	return true
 }
 
-// shape returns the matched part of the first shape the command matches.
-func (c *admissionCheck) shape(name string, args []string) (string, bool) {
+// shape returns the first matching heavy step, including Python runs with interpreter options.
+func (c *admissionCheck) shape(name string, segment admissionSegment, start int) (string, bool) {
+	args := segment.words[start:]
+	if shape, ok := pythonTestShape(name, args, segment.source[start:], segment.truncated); ok {
+		return shape, true
+	}
 	text := strings.Join(append([]string{name}, args[:min(len(args), admissionShapeWords)]...), " ")
 	for index := 0; index < len(c.shapes) && index < len(builtinHeavyShapes)+config.MaxAdmissionCommands; index++ {
 		if match := c.shapes[index].FindString(text); match != "" {
@@ -1152,11 +1197,107 @@ func (c *admissionCheck) shape(name string, args []string) (string, bool) {
 	return "", false
 }
 
-// skipPrelude returns the index of the first word that is neither a variable assignment nor a
-// shell keyword that may stand before a command name.
+// pythonTestShape returns the command up to its module word ("python3 -I -m pytest") when a
+// python, python3 or python3.N command runs a test-runner module. It reads the options the way the interpreter does
+// (python3 --help, checked on CPython 3.14): flag clusters such as -IB, -W and -X with the
+// value attached or in the next word, --check-hash-based-pycs with its value in the next
+// word, and -m with the module attached (-mpytest, -Im pytest) or next. -c, a script path,
+// "-" and "--" end the options without a module. Every argument word is read, up to
+// admissionMaxWords. Unreadable modules and options cut short by the bound count as heavy.
+// A word that begins with an expansion may be an option or the script, as in python3 "$SCRIPT"
+// or python3 $FLAGS -m pytest. Behind one only a test module that stands as written is heavy.
+func pythonTestShape(name string, args []string, source []hiss.ShellArgument, truncated bool) (string, bool) {
+	if !pythonInterpreter.MatchString(name) {
+		return "", false
+	}
+	unsure := false
+	for i := 0; i < len(args) && i < admissionMaxWords; i++ {
+		if source[i].Expanded && source[i].LiteralPrefix == "" {
+			unsure = true
+			continue
+		}
+		module, next, found, stop := pythonOptionWord(args, i, pythonOptionValue(source[i]))
+		if stop {
+			return "", false
+		}
+		if found {
+			shape := strings.Join(append([]string{name}, args[:next+1]...), " ")
+			if module == "" {
+				return shape, truncated
+			}
+			return shape, pythonModuleRunsTests(module, source[next], unsure)
+		}
+		i = next
+	}
+	return name, truncated
+}
+
+// pythonOptionValue keeps an attached expansion in its option word without evaluating it.
+func pythonOptionValue(source hiss.ShellArgument) string {
+	if source.Expanded {
+		return source.LiteralPrefix + "_"
+	}
+	return source.LiteralPrefix
+}
+
+// pythonOptionWord reads the option word at args[i]: found reports -m with its module (empty
+// when -m is the last word), stop reports the end of the options without a module, and next is
+// the index of the last word the option used, so a separate -W, -X or
+// --check-hash-based-pycs value is skipped. Letters the interpreter does not know are read
+// as flags, so the scan goes on (an unknown option makes the interpreter exit anyway).
+func pythonOptionWord(args []string, i int, word string) (module string, next int, found, stop bool) {
+	switch {
+	case word == "-" || word == "--" || !strings.HasPrefix(word, "-"):
+		return "", i, false, true
+	case word == "--check-hash-based-pycs":
+		return "", i + 1, false, false
+	case strings.HasPrefix(word, "--"):
+		return "", i, false, false
+	}
+	return pythonFlagCluster(args, i, word)
+}
+
+// pythonFlagCluster reads one single-dash cluster such as -IB, -IWerror or -Impytest the way
+// pythonOptionWord describes: the first -c, -m, -W or -X in it takes the rest of the word, or
+// the next word when it ends the cluster.
+func pythonFlagCluster(args []string, i int, word string) (module string, next int, found, stop bool) {
+	for j := 1; j < len(word); j++ {
+		switch word[j] {
+		case 'c':
+			return "", i, false, true
+		case 'm':
+			if j+1 < len(word) {
+				return word[j+1:], i, true, false
+			}
+			if i+1 < len(args) {
+				return args[i+1], i + 1, true, false
+			}
+			return "", i, true, false
+		case 'W', 'X':
+			if j+1 == len(word) {
+				return "", i + 1, false, false
+			}
+			return "", i, false, false
+		}
+	}
+	return "", i, false, false
+}
+
+// pythonModuleRunsTests reports whether a -m module word runs tests: a test-runner module, or
+// a word the shell reader changed (quotes, escapes, expansions). When it is unsure that the word is a module at all, a changed word does not
+// count.
+func pythonModuleRunsTests(module string, source hiss.ShellArgument, unsure bool) bool {
+	if !source.Plain || !pythonPlainModule.MatchString(module) {
+		return !unsure
+	}
+	return pythonTestModule.MatchString(module)
+}
+
+// skipPrelude returns the index of the first word that is neither a variable assignment, a shell keyword that may stand before a command name nor a
+// loneExpansion.
 func skipPrelude(words []string) int {
 	i := 0
-	for i < len(words) && i < admissionMaxWords && (assignmentWord.MatchString(words[i]) || slices.Contains(admissionPrelude, words[i])) {
+	for i < len(words) && i < admissionMaxWords && (assignmentWord.MatchString(words[i]) || loneExpansion.MatchString(words[i]) || slices.Contains(admissionPrelude, words[i])) {
 		i++
 	}
 	return i
@@ -1177,7 +1318,7 @@ func advanceOptionWord(word string, j int, spec wrapperSpec) (newJ int, done boo
 }
 
 // commandAfter returns the index of the command a wrapper at index i runs: past its options,
-// the values they take, assignments and its positional words.
+// the values they take, assignments, its positional words and a loneExpansion.
 func commandAfter(words []string, i int, spec wrapperSpec) int {
 	positional, optionsDone := spec.positional, false
 	j := i + 1
@@ -1194,6 +1335,7 @@ func commandAfter(words []string, i int, spec wrapperSpec) int {
 		case assignmentWord.MatchString(word):
 		case positional > 0:
 			positional--
+		case loneExpansion.MatchString(word):
 		default:
 			return j
 		}

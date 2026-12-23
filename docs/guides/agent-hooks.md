@@ -1206,18 +1206,29 @@ true` in one of its operator layers ([operator settings](effective-policy.md#ope
 outside `praetorctl admit` ([admission for heavy local steps](admission.md)). The check is
 `internal/agenthook/admission.go` and runs after the deny rules.
 
-The command is read the way the HISS shell scanner reads a script (`hiss.ShellCode`):
-quoted text, comments and here-document bodies are not commands, so a commit message that
-mentions `make` or `git push` is not a heavy step. The code is split into simple commands at
-`;`, `&`, `|`, parentheses and braces. Each simple command is judged from its command name,
+The HISS shell scanner (`hiss.ShellArguments`) reads the original command, joins continued
+words and removes redirections and their targets from the argument list. Quoted text,
+comments and here-document bodies can mention heavy steps without running them.
+The scanner checks commands inside substitutions separately and keeps each substitution
+in its enclosing word. Each simple command is judged from its command name,
 after any variable assignments and the keywords that may stand before a command (`if`,
-`then`, `do`, `!` and the like). A wrapper command is looked through to the command it runs:
+`then`, `do`, `!` and the like). A word that is one unquoted variable or substitution and nothing
+else, as in `env $(cat .env) make`, may turn into nothing or into assignments, so the word behind
+it is judged as the command as well. A wrapper command is looked through to the command it runs:
 `env`, `nice`, `ionice`, `timeout`, `nohup`, `time`, `command`, `exec`, `setsid`, `stdbuf`,
 `chrt`, `taskset`, `flock`, `sudo`, `doas`, `xargs` and `systemd-run`, past their options and
 the values those options take.
 
-The built-in shapes are RE2, matched against the command's words joined by one space, from
-the base name of the command on (`builtinHeavyShapes`):
+A brace that stands alone starts a new command, so the first command in `time { ...; }` or
+`function name { ...; }` is judged too.
+
+For Python `-m` invocations, `pythonTestShape` parses interpreter options, also ones with an
+escape or in single or double quotes. A word that begins with an expansion, as in
+`python3 "$SCRIPT"`, may be an option or the script: behind it only a test module that is
+written out counts. If the 256-word limit cuts off the option scan before it can determine
+what runs, the command requires admission. The other built-in shapes use RE2 patterns
+(`builtinHeavyShapes`) matched against the words joined by one space, starting with the
+command's base name.
 
 | Shape | Covers |
 | :--- | :--- |
@@ -1226,7 +1237,7 @@ the base name of the command on (`builtinHeavyShapes`):
 | `cargo bench`, `build`, `check`, `clippy`, `install`, `test` | Rust builds and test runs |
 | `meson compile`, `meson test`, `cmake --build` | C and C++ builds |
 | `npm`, `pnpm`, `yarn` with `build`, `test` or `run build` | JavaScript builds and tests |
-| `pytest`, `tox`, `nox` | Python test runs |
+| `pytest`, `tox`, `nox`, and `python` / `python3` / `python3.N` `-m` with `pytest`, `tox`, `nox` or `unittest` (or its `.__main__`), read with the interpreter's own option rules: flag clusters, `-W` and `-X` values attached or separate, `--check-hash-based-pycs` and its value, `-m` attached; a quoted, escaped or expanded module word is refused, behind a word that begins with an expansion only a module that is written out | Python test runs |
 | `praetorctl gate run`, `standardsctl gate run` | engine gate pipeline |
 | `git push`, also after `-C dir` or `-c key=value` | the pre-push gate |
 | `docker build`, `podman build`, `buildah bud` | image builds |
@@ -1234,7 +1245,7 @@ the base name of the command on (`builtinHeavyShapes`):
 
 The `gate verify`, `gate deadline` and `gate keygen` subcommands read or print only.
 
-`hooks.admission.commands` adds shapes in the same form, for example `'^just build( |$)'`.
+`hooks.admission.commands` adds RE2 patterns, for example `'^just build( |$)'`.
 A refused command names the shape and the remote and workstation admitted forms, with a label
 taken from the command:
 
