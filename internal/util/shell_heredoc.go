@@ -20,7 +20,8 @@ const shellWordEnd = " \t;&|<>()"
 // body), and how many bytes of text the word took.
 //
 // The word ends at a blank or a shell metacharacter, so `<<EOF;` and `<<EOF >out` both name
-// EOF. A word quoted whole ('EOF', "EOF") or escaped (\EOF) is accepted. A word that is only
+// EOF. An opening parenthesis or a process substitution right behind it still belongs to the word: Bash
+// waits for a line `EOF<(x)` after `<<EOF<(x)`, and such a word is refused. A word quoted whole ('EOF', "EOF") or escaped (\EOF) is accepted. A word that is only
 // partly quoted, holds an expansion or is missing is refused, because its delimiter is not the
 // word as written and a reader that guessed would read the rest of the file as the body.
 func ShellHereDocDelimiter(text string) (delimiter string, quoted bool, width int, err error) {
@@ -42,11 +43,21 @@ func ShellHereDocDelimiter(text string) (delimiter string, quoted bool, width in
 		width = unquotedWordWidth(text)
 		delimiter = text[:width]
 	}
-	if delimiter == "" || strings.ContainsAny(delimiter, "$`'\"\\") ||
-		(width < len(text) && strings.IndexByte(shellWordEnd, text[width]) < 0) {
+	if delimiter == "" || strings.ContainsAny(delimiter, "$`'\"\\") || delimiterGoesOn(text[width:]) {
 		return "", false, 0, errors.New("unsupported heredoc delimiter")
 	}
 	return delimiter, quoted, width, nil
+}
+
+// delimiterGoesOn reports whether rest, the text behind a delimiter, still belongs to its word.
+func delimiterGoesOn(rest string) bool {
+	if rest == "" {
+		return false
+	}
+	if rest[0] == '<' || rest[0] == '>' {
+		return len(rest) > 1 && (rest[1] == '(' || rest[1] == '\\') // the line behind the backslash can go on with the parenthesis
+	}
+	return rest[0] == '(' || strings.IndexByte(shellWordEnd, rest[0]) < 0
 }
 
 // unquotedWordWidth returns the length of the unquoted shell word text starts with.

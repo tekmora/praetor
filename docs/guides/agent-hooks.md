@@ -895,7 +895,8 @@ with their command, so `git commit -m x 2>&1 | tail -n 1` passes while
 Message and file operands (`-m`, `--message`, `-F`, `--file`, `-C`, `-c`, `--author`,
 `--date`, including attached values) and here-document bodies are data, excluded from
 short-option matching. Both `git commit -m 'mention -n here'` and a `git commit -F -`
-here-document containing `-n` pass. Executable substitutions in those operands are still
+here-document containing `-n` pass, unless the command holds a form that the rule also judges as
+it stands (below). Executable substitutions in those operands are still
 inspected: `git commit -m "$(git commit -n)"` refuses. A word-starting shell comment ends
 at the newline; `git commit -m x # author's note` passes without treating its apostrophe
 as a quote (the same parity tests).
@@ -924,6 +925,37 @@ domain: `git commit` with an unmatched backtick refuses, while `printf 'unfinish
 continues through this rule. The parser also refuses commands that exceed 16 lexical
 frames, 16 pending here-documents or 256 document body lines, naming the exceeded bound
 (the same tests).
+
+The parser reads text as data in these forms:
+
+- a here-document whose delimiter is one bare word of letters, digits, `.`, `_` and `-`, the
+  same word behind a backslash, or one quoted word without `$`, backquotes, quotes and
+  backslashes, with a closing line that is the same for every shell;
+- `$(...)`, `<(...)` and backquotes, but no here-document inside backquotes;
+- `$name` and `${name}`, also with a plain operand as in `${name:-value}`, and arithmetic of
+  names, digits and `+ - * / % =`;
+- quoted text and comments.
+
+The rule also judges a command, document or substitution as it stands, messages included, at
+
+- another expansion or arithmetic, such as `$'...'`, `${ command; }` or parentheses inside
+  `((...))`, and the word `case`;
+- an array, a function definition written `name()` without a blank, or a `[` right behind a letter,
+  a digit or a `/`, as in `a[1]` or `file[0-9]`, each beside a here-document;
+- a line that a backslash joins without a blank or tab in front of it, outside double quotes;
+- a line end or a closing sign inside another substitution or group than the one in which a
+  here-document that still waits for its text began.
+
+This adds a check and replaces none, so such a form can only be refused more often. A
+literal `-n` behind the commit is then refused, also one of a later `tail -n`. A delimiter that is
+no such word, as in `<<E'OF'` or `<<EOF<(x)`, refuses a command with `git commit` or `git am`. So
+does a shift `<<` that looks like a here-document without an end, as in `$((1<<2))`. A
+message that only mentions the flag needs one of the forms above, for example
+`git commit -m "$(cat <<'EOF'` with `EOF` on a line of its own. The parser is no complete shell: a
+sign without a rule here is read as plain text.
+`TestParityHeredocForms` holds the forms, `TestParityHeredocRandomCommands` compares the Go rule
+with the guard on random commands, and `TestHeredocGuardOnlyAddsRefusals` compares the guard with
+the one before it.
 
 The short skip flag rule also preserves the read-only word exemption (#46) within each
 span. The skip variable rule applies that exemption to the whole command. Every other

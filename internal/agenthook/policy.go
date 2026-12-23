@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/cordanaLLM/praetor/internal/config"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // denyRule is one compiled pattern with its source and the refusal a match prints ahead of
@@ -313,9 +314,16 @@ func withoutReadOnlyWords(command string) string {
 const shellNestingLimit, shellHereLineLimit = 16, 256
 
 var (
-	shellStatePattern          = regexp.MustCompile(ReadOnlyVeto[strings.Index(ReadOnlyVeto, "(?i:"):])
-	shellBoundaryVetoPattern   = regexp.MustCompile(`--%|%[;&|]`)
-	shellHerePattern           = regexp.MustCompile(`^<<(-?)[ \t]*("[^"]*"|'[^']*'|[-A-Za-z0-9_]+)`)
+	shellStatePattern        = regexp.MustCompile(ReadOnlyVeto[strings.Index(ReadOnlyVeto, "(?i:"):])
+	shellBoundaryVetoPattern = regexp.MustCompile(`--%|%[;&|]`)
+	shellHereOpenerPattern   = regexp.MustCompile(`^<<(-?)[ \t]*`)
+	// The forms below are the ones the span reader knows beside $(: a parameter with a plain operand, plain arithmetic, and a dollar
+	// sign alone. At another expansion or arithmetic the rule judges the text as it stands as well (shellSpans.raw).
+	shellExpansionPattern = regexp.MustCompile(`^\$(?:\(\([A-Za-z0-9_+*/% \t-]*\)\)|[A-Za-z0-9_?#@*!$-]` +
+		`|\{[#!]?(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[?#@*!$-])(?:\[[@*0-9]+\]|[@*])?(?:[-:=+?#%/@][-A-Za-z0-9_./:@%+,=*?#]*)?\}` +
+		`|[ \t\n"'\x60.,:;/|&)=%\]}]|$)`)
+	shellArithmeticPattern     = regexp.MustCompile(`^\(\([A-Za-z0-9_+*/% \t=-]*\)\)`)
+	shellCasePattern           = regexp.MustCompile(`^case[ \t\n\\]`)
 	shellRedirectPattern       = regexp.MustCompile(`^&?[<>](?:[<>|]|&[0-9-]*)?`)
 	shellUnsupportedPattern    = regexp.MustCompile(`[^\t\x20-\x7e]|[{}^!]`)
 	shellDataOptionPattern     = regexp.MustCompile(`^(--(?:message|file|reuse-message|reedit-message|author|date)(=|$)|-[mFCc])`)
@@ -324,6 +332,13 @@ var (
 	shellCommitPattern = regexp.MustCompile(strings.ReplaceAll(
 		shortSkipFlagRule[:strings.Index(shortSkipFlagRule, `(commit\b`)]+`(commit\b|am\b)`, `\s`, pythonSpace))
 )
+
+// shellNameChars are the characters of a plain word. Behind one of them, "case" is no keyword, "[" opens an index and "(" an array or the
+// parameters of a function.
+const shellNameChars = "-_./:=@%+,~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+// shellHereWordChars are the characters of a bare delimiter.
+const shellHereWordChars = "-_.0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 // shellDocument records a pending delimiter without interpreting its body as shell syntax.
 type shellDocument struct {
@@ -347,12 +362,14 @@ type shellInput struct {
 
 // shellSpans walks raw command bytes once, using a bounded stack rather than recursion.
 type shellSpans struct {
-	command                        string
-	parts                          []shellSpan
-	stack                          []byte
-	documents                      []shellDocument
-	position, start, hereLines     int
-	whole                          bool
+	command                    string
+	parts                      []shellSpan
+	stack                      []byte
+	documents                  []shellDocument
+	position, start, hereLines int
+	whole                      bool
+	// raw has the rule judge the text as it stands as well: a form was met that the reader does not know.
+	raw                            bool
 	uncertain                      bool
 	err                            error
 	judged                         []byte
@@ -405,7 +422,16 @@ func scanShellInput(input shellInput) ([]shellSpan, []shellInput, error) {
 	for _, execution := range s.wordExecutions {
 		s.nested = append(s.nested, shellInput{text: execution})
 	}
-	return nil, s.nested, nil
+	return s.rawText(), s.nested, nil
+}
+
+// rawText is the text as it stands, for the rule to judge as well, once a form was not known. The scan goes on at such a form, so it can only
+// add a refusal.
+func (s *shellSpans) rawText() []shellSpan {
+	if !s.raw {
+		return nil
+	}
+	return []shellSpan{{s.command, true}}
 }
 
 // documentStep treats document text as data, parsing only executable substitutions.
@@ -416,7 +442,7 @@ func (s *shellSpans) documentStep() bool {
 	switch {
 	case s.command[s.position] == '\\':
 		s.position += min(2, len(s.command)-s.position)
-	case strings.HasPrefix(s.command[s.position:], "$("):
+	case s.command[s.position] == '$' && s.opensSubstitution(true):
 		return s.openExecution(')', 2)
 	case s.command[s.position] == '`':
 		return s.openExecution('`', 1)
@@ -449,9 +475,9 @@ func scanCommandSpans(command string) ([]shellSpan, []shellInput, error) {
 		return nil, nil, fmt.Errorf("invalid shell command: unterminated here-document")
 	}
 	if s.whole {
-		return []shellSpan{{string(s.judged), true}}, s.nested, nil
+		s.parts = []shellSpan{{string(s.judged), true}}
 	}
-	return s.parts, s.nested, nil
+	return append(s.parts, s.rawText()...), s.nested, nil
 }
 
 // top returns the innermost quote or substitution terminator, or zero outside constructs.
@@ -478,6 +504,7 @@ func (s *shellSpans) quotedStep() (bool, bool) {
 	switch ch {
 	case '\\':
 		s.uncertain = true
+		s.joinedLine()
 		s.position += 2
 		if s.position > len(s.command) {
 			s.err = fmt.Errorf("invalid shell command: trailing escape")
@@ -496,11 +523,46 @@ func (s *shellSpans) quotedStep() (bool, bool) {
 		return true, true
 	case '$':
 		s.markExpansion()
-		if strings.HasPrefix(s.command[s.position:], "$(") {
+		if s.opensSubstitution(s.top() == '"') {
 			return true, s.openExecution(')', 2)
 		}
 	}
 	return false, true
+}
+
+// joinedLine knows a joined line behind a blank or in quotes; elsewhere it can build an operator.
+func (s *shellSpans) joinedLine() {
+	if s.top() != '"' && s.position > 0 && strings.HasPrefix(s.command[s.position:], "\\\n") {
+		s.raw = s.raw || strings.IndexByte(" \t", s.command[s.position-1]) < 0
+	}
+}
+
+// opensSubstitution reports $( at the position. It knows the other forms of shellExpansionPattern, in text also a dollar sign before '.
+func (s *shellSpans) opensSubstitution(text bool) bool {
+	rest := s.command[s.position:]
+	if strings.HasPrefix(rest, "$(") && !strings.HasPrefix(rest, "$((") {
+		return true
+	}
+	s.raw = s.raw || !shellExpansionPattern.MatchString(rest) || !text && strings.HasPrefix(rest, "$'")
+	return strings.HasPrefix(rest, "$(")
+}
+
+// knownStart doubts a case pattern, other arithmetic, and an index or array beside a document.
+func (s *shellSpans) knownStart(ch byte) bool {
+	rest := s.command[s.position:]
+	behindName := s.position > 0 && strings.IndexByte(shellNameChars, s.command[s.position-1]) >= 0
+	switch ch {
+	case '(':
+		if strings.HasPrefix(rest, "((") {
+			return shellArithmeticPattern.MatchString(rest)
+		}
+		return !behindName || !strings.Contains(s.command, "<<")
+	case '[':
+		return !behindName || !strings.Contains(s.command, "<<")
+	case 'c':
+		return !shellCasePattern.MatchString(rest) || behindName
+	}
+	return true
 }
 
 // step advances a byte or one lexical construct; failure selects the conservative scan.
@@ -522,6 +584,7 @@ func (s *shellSpans) step() bool {
 // structuralStep interprets punctuation only outside literal double-quoted text.
 func (s *shellSpans) structuralStep() bool {
 	ch := s.command[s.position]
+	s.raw = s.raw || !s.knownStart(ch)
 	switch ch {
 	case '\'':
 		return s.singleQuote()
@@ -660,6 +723,8 @@ func (s *shellSpans) openExecution(closer byte, width int) bool {
 
 // closeFrame retains executable bodies for independent, iterative command scanning.
 func (s *shellSpans) closeFrame() {
+	// The substitution can end before its document starts.
+	s.raw = s.raw || slices.ContainsFunc(s.documents, func(document shellDocument) bool { return document.depth == len(s.stack) })
 	if len(s.stack) == s.executionDepth {
 		s.wordExecutions = append(s.wordExecutions, s.command[s.executionStart:s.position])
 		s.executionStart, s.executionDepth = -1, 0
@@ -719,6 +784,8 @@ func (s *shellSpans) comment() bool {
 	if newline := strings.IndexByte(s.command[s.position:], '\n'); newline >= 0 {
 		end = s.position + newline
 	}
+	// A backquote can end the substitution around the comment.
+	s.raw = s.raw || slices.Contains(s.stack, '`') && strings.Contains(s.command[s.position:end], "`")
 	s.mask(s.position, end)
 	s.uncertain = s.uncertain || len(s.stack) > 0
 	s.position = end
@@ -784,19 +851,7 @@ func (s *shellSpans) redirection() bool {
 	}
 	rest := s.command[s.position:]
 	if strings.HasPrefix(rest, "<<") {
-		match := shellHerePattern.FindStringSubmatch(rest)
-		if match == nil {
-			s.err = fmt.Errorf("invalid shell command: unsupported here-document delimiter")
-			return false
-		}
-		if len(s.documents) == shellNestingLimit {
-			s.err = fmt.Errorf("invalid shell command: pending here-document bound exceeded: %d", shellNestingLimit)
-			return false
-		}
-		delimiter := strings.Trim(match[2], "\"'")
-		s.documents = append(s.documents, shellDocument{delimiter, match[1] == "-", len(s.parts), len(s.stack), delimiter == match[2]})
-		s.position += len(match[0])
-		return true
+		return s.hereDocument(rest)
 	}
 	redirect := shellRedirectPattern.FindString(rest)
 	s.position += len(redirect)
@@ -804,14 +859,33 @@ func (s *shellSpans) redirection() bool {
 	return true
 }
 
-// newline consumes bounded document bodies before ending an outer command.
+// hereDocument queues a document and refuses a delimiter that is not one known word. The word is read as the lexer of the admission check
+// reads it (util.ShellHereDocDelimiter); a bare one holds shellHereWordChars alone.
+func (s *shellSpans) hereDocument(rest string) bool {
+	opener := shellHereOpenerPattern.FindStringSubmatch(rest)
+	line, _, _ := strings.Cut(rest[len(opener[0]):], "\n")
+	delimiter, quoted, width, err := util.ShellHereDocDelimiter(line)
+	if err != nil ||
+		line[0] != '\'' && line[0] != '"' && strings.Trim(delimiter, shellHereWordChars) != "" {
+		s.err = fmt.Errorf("invalid shell command: unsupported here-document delimiter")
+		return false
+	}
+	s.raw = s.raw || slices.Contains(s.stack, '`')
+	if len(s.documents) == shellNestingLimit {
+		s.err = fmt.Errorf("invalid shell command: pending here-document bound exceeded: %d", shellNestingLimit)
+		return false
+	}
+	s.documents = append(s.documents, shellDocument{delimiter, opener[1] == "-", len(s.parts), len(s.stack), !quoted})
+	s.position += len(opener[0]) + width
+	return true
+}
+
+// newline consumes bounded document bodies before ending an outer command. A document that waits outside the innermost double quotes starts
+// behind them. For one that waits at another depth beside this line the shells differ.
 func (s *shellSpans) newline() bool {
 	depth := len(s.stack)
-	hasDocument := false
-	for _, document := range s.documents {
-		hasDocument = hasDocument || document.depth == depth
-	}
-	s.uncertain = s.uncertain || depth > 0 && !hasDocument
+	waits := s.documentWaits(depth) // on its own: it also notes a doubt
+	s.uncertain = s.uncertain || depth > 0 && !waits
 	s.position++
 	if depth == 0 {
 		s.split(s.position-1, s.position)
@@ -835,8 +909,30 @@ func (s *shellSpans) newline() bool {
 	return true
 }
 
+// documentWaits reports a document whose text starts behind this line, and doubts one that waits at another depth beside it.
+func (s *shellSpans) documentWaits(depth int) bool {
+	waits, quote := false, strings.LastIndexByte(string(s.stack), '"')
+	for _, document := range s.documents {
+		waits = waits || document.depth == depth
+		s.raw = s.raw || document.depth != depth && document.depth > quote
+	}
+	return waits
+}
+
+// documentEnds compares a body line with the delimiter and doubts an end that not all shells read alike. A bare delimiter also closes on a line
+// joined over a backslash, and Bash ends a document inside a substitution at a line with a parenthesis behind the delimiter.
+func (s *shellSpans) documentEnds(line, joined string, document shellDocument) bool {
+	if document.tabs {
+		line, joined = strings.TrimLeft(line, "\t"), strings.TrimLeft(joined, "\t")
+	}
+	early := slices.Contains(s.stack, ')') && strings.HasPrefix(joined, document.delimiter) && strings.Contains(joined, ")")
+	s.raw = s.raw || early || (line == document.delimiter) != (joined == document.delimiter)
+	return line == document.delimiter
+}
+
 // documentBody consumes at most shellHereLineLimit lines, including closing delimiters.
 func (s *shellSpans) documentBody(document shellDocument) bool {
+	joined := ""
 	for s.hereLines < shellHereLineLimit && s.position < len(s.command) {
 		s.hereLines++
 		rest := s.command[s.position:]
@@ -845,11 +941,14 @@ func (s *shellSpans) documentBody(document shellDocument) bool {
 		if found {
 			s.position++
 		}
-		if document.tabs {
-			line = strings.TrimLeft(line, "\t")
-		}
-		if line == document.delimiter {
+		joined += line
+		if s.documentEnds(line, joined, document) {
 			return true
+		}
+		if document.expandable && util.EndsWithUnescapedBackslash(line) {
+			joined = joined[:len(joined)-1]
+		} else {
+			joined = ""
 		}
 	}
 	s.err = fmt.Errorf("invalid shell command: unterminated here-document")

@@ -1,0 +1,2 @@
+type: security
+title: The skip flag rule reads a here-document delimiter whole or refuses it, and also judges the raw text at shell forms it does not know. It misread the end of some here-documents and substitutions, so a commit with the skip flag behind them passed as text. The other readers of shell text refuse a delimiter that goes on behind its word
