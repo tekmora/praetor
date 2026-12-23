@@ -337,3 +337,37 @@ func TestStep_TimeoutMinutes(t *testing.T) {
 		t.Fatalf("step timeout-minutes values not preserved: %+v", steps)
 	}
 }
+
+// TestOptionalCallSecret reads a secret as optional only when the workflow is called alone and declares it so.
+func TestOptionalCallSecret(t *testing.T) {
+	const declared = "on:\n  workflow_call:\n    secrets:\n      KEY:\n        required: "
+	cases := []struct {
+		name, doc string
+		want      bool
+	}{
+		{"declared optional", declared + "false\n", true},
+		{"required", declared + "true\n", false},
+		{"text instead of a boolean", declared + "'false'\n", false},
+		{"a word YAML 1.1 reads as false", declared + "no\n", false},
+		{"nothing stated", "on:\n  workflow_call:\n    secrets:\n      KEY:\n", false},
+		{"another secret", strings.Replace(declared, "KEY", "OTHER", 1) + "false\n", false},
+		{"no secrets", "on:\n  workflow_call:\n", false},
+		{"called and pushed", declared + "false\n  push:\n", false},
+		{"trigger as text", "on: workflow_call\n", false},
+		{"no trigger", "jobs: {}\n", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			spec, err := Parse([]byte(tc.doc + "jobs: {}\n"))
+			if strings.HasPrefix(tc.doc, "jobs") {
+				spec, err = Parse([]byte(tc.doc))
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := spec.OptionalCallSecret("KEY"); got != tc.want {
+				t.Errorf("OptionalCallSecret(KEY) = %v; want %v", got, tc.want)
+			}
+		})
+	}
+}

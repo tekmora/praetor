@@ -1,0 +1,3 @@
+type: added
+title: Accept an optional GitHub App key in reusable release workflows that name their token path in the run log.
+issue: 1833

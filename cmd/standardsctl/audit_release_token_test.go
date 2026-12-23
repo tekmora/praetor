@@ -58,7 +58,7 @@ func TestAuditReleaseToken_CLI_RequiresAppToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("audit failed with valid app-token setup: %v\nOutput: %s", err, out)
 	}
-	mustContain(t, out, "[PASS] Release token: 1 release-please step takes token from a GitHub App token step.")
+	mustContain(t, out, "[PASS] Release token: 1 release-please step takes its token as docs/guides/release-token.md asks.")
 
 	writeFixtureFile(t, f.dir, ".github/workflows/release.yml", fixtureFailingReleaseWorkflow())
 	today := time.Now()

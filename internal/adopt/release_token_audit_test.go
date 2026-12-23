@@ -104,7 +104,7 @@ func TestAuditReleaseToken_Passing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AuditReleaseToken = %v; want pass", err)
 	}
-	want := "[PASS] Release token: 1 release-please step takes token from a GitHub App token step."
+	want := "[PASS] Release token: 1 release-please step takes its token as docs/guides/release-token.md asks."
 	if !strings.Contains(out, want) {
 		t.Errorf("output = %q; want %q", out, want)
 	}
@@ -314,7 +314,7 @@ func TestAuditReleaseToken_PassCount_BothExcepted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AuditReleaseToken = %v; want pass", err)
 	}
-	want := "0 release-please steps take token from a GitHub App token step; 2 excepted:"
+	want := "0 release-please steps take their token as docs/guides/release-token.md asks; 2 excepted:"
 	if !strings.Contains(out, want) {
 		t.Errorf("output = %q; want %q", out, want)
 	}
@@ -335,7 +335,7 @@ func TestAuditReleaseToken_PassCount_PartialExcepted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AuditReleaseToken = %v; want pass", err)
 	}
-	want := "2 release-please steps take token from a GitHub App token step; 1 excepted:"
+	want := "2 release-please steps take their token as docs/guides/release-token.md asks; 1 excepted:"
 	if !strings.Contains(out, want) {
 		t.Errorf("output = %q; want %q", out, want)
 	}
@@ -353,7 +353,7 @@ func TestAuditReleaseToken_PassCount_SingularBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AuditReleaseToken = %v; want pass", err)
 	}
-	want := "[PASS] Release token: 1 release-please step takes token from a GitHub App token step."
+	want := "[PASS] Release token: 1 release-please step takes its token as docs/guides/release-token.md asks."
 	if !strings.Contains(out, want) {
 		t.Errorf("output = %q; want %q", out, want)
 	}

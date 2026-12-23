@@ -462,7 +462,7 @@ func holdsOnEveryRun(condition string) bool {
 // the binding case would require a check that may always report success.
 func advisoryJob(continueOnError string) bool {
 	value := strings.TrimSpace(continueOnError)
-	return value != "" && value != "false"
+	return value != "" && !strings.EqualFold(value, "false") // YAML also writes the boolean False and FALSE
 }
 
 // jobCheckContexts returns every check context one job reports under: its name, or its id when

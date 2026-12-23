@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/ghworkflow"
 	"github.com/cordanaLLM/praetor/internal/util"
 	"go.yaml.in/yaml/v3"
@@ -56,7 +57,8 @@ func (f ReleaseTokenFinding) String() string {
 }
 
 // MeasureReleaseTokens checks every workflow under repoPath's .github/workflows:
-// any release-please step must take its token from an earlier create-github-app-token step.
+// any release-please step must take its token from an earlier create-github-app-token step. In a
+// reusable workflow whose app key is optional it may fall back to the workflow token (optionalKeyRules).
 func MeasureReleaseTokens(ctx context.Context, repoPath string) ([]ReleaseTokenFinding, int, error) {
 	if ctx == nil {
 		return nil, 0, errors.New("release token measurement requires a context")
@@ -72,7 +74,7 @@ func MeasureReleaseTokens(ctx context.Context, repoPath string) ([]ReleaseTokenF
 	var findings []ReleaseTokenFinding
 	totalSteps := 0
 	for i := 0; i < len(files) && i < ghworkflow.MaxFiles; i++ {
-		fileFindings, count, err := measureWorkflowReleaseTokens(files[i])
+		fileFindings, count, err := measureWorkflowReleaseTokens(ctx, files[i])
 		if err != nil {
 			return nil, 0, err
 		}
@@ -82,8 +84,17 @@ func MeasureReleaseTokens(ctx context.Context, repoPath string) ([]ReleaseTokenF
 	return findings, totalSteps, nil
 }
 
+// tokenWorkflow is one workflow file as the gate reads it.
+type tokenWorkflow struct {
+	path string
+	spec *ghworkflow.Spec
+	doc  *yaml.Node
+	// written reports whether every key of the file is a text of its own: no anchor, no alias and no merge key, which stand for another text.
+	written bool
+}
+
 // measureWorkflowReleaseTokens inspects one workflow file for release-please steps.
-func measureWorkflowReleaseTokens(file workflowFile) ([]ReleaseTokenFinding, int, error) {
+func measureWorkflowReleaseTokens(ctx context.Context, file workflowFile) ([]ReleaseTokenFinding, int, error) {
 	spec, err := ghworkflow.Parse(file.Data)
 	if err != nil {
 		return nil, 0, fmt.Errorf("workflow %s: %w", file.Name, err)
@@ -94,7 +105,7 @@ func measureWorkflowReleaseTokens(file workflowFile) ([]ReleaseTokenFinding, int
 		return nil, 0, fmt.Errorf("workflow %s: parse yaml node: %w", file.Name, err)
 	}
 
-	path := ghworkflow.Dir + "/" + file.Name
+	workflow := tokenWorkflow{path: ghworkflow.Dir + "/" + file.Name, spec: &spec, doc: &doc, written: config.ValidateYAMLNodes(ctx, &doc) == nil}
 	jobIDs := ghworkflow.SortedJobIDs(spec.Jobs)
 	var findings []ReleaseTokenFinding
 	totalSteps := 0
@@ -102,7 +113,7 @@ func measureWorkflowReleaseTokens(file workflowFile) ([]ReleaseTokenFinding, int
 	for i := 0; i < len(jobIDs) && i < ghworkflow.MaxJobsPerFile; i++ {
 		jobID := jobIDs[i]
 		job := spec.Jobs[jobID]
-		jobFindings, count := inspectJobReleaseTokens(path, jobID, job, &doc)
+		jobFindings, count := inspectJobReleaseTokens(workflow, jobID, &job)
 		totalSteps += count
 		findings = append(findings, jobFindings...)
 	}
@@ -110,7 +121,7 @@ func measureWorkflowReleaseTokens(file workflowFile) ([]ReleaseTokenFinding, int
 }
 
 // inspectJobReleaseTokens checks steps of a single job for release-please actions.
-func inspectJobReleaseTokens(path, jobID string, job ghworkflow.Job, doc *yaml.Node) ([]ReleaseTokenFinding, int) {
+func inspectJobReleaseTokens(workflow tokenWorkflow, jobID string, job *ghworkflow.Job) ([]ReleaseTokenFinding, int) {
 	var findings []ReleaseTokenFinding
 	count := 0
 
@@ -120,9 +131,14 @@ func inspectJobReleaseTokens(path, jobID string, job ghworkflow.Job, doc *yaml.N
 			continue
 		}
 		count++
-		line := stepLineNumber(doc, jobID, j)
-		stepFindings := evaluateReleasePleaseStep(path, jobID, j, step, job.Steps, line)
-		findings = append(findings, stepFindings...)
+		line := stepLineNumber(workflow.doc, jobID, j)
+		if stepID, falls := optionalTokenStep(step.With); falls {
+			if problem := optionalKeyProblem(workflow, jobID, job, j, stepID); problem != "" {
+				findings = append(findings, ReleaseTokenFinding{Workflow: workflow.path, JobID: jobID, Step: formatStepLabel(step, j), Line: line, Problem: problem})
+			}
+			continue
+		}
+		findings = append(findings, evaluateReleasePleaseStep(workflow.path, jobID, j, step, job.Steps, line)...)
 	}
 	return findings, count
 }
@@ -255,9 +271,17 @@ func validateAppTokenStep(step *ghworkflow.Step) []string {
 
 // isValidSecretsExpression checks if with.private-key is a single ${{ secrets.<NAME> }} expression.
 func isValidSecretsExpression(with map[string]any) bool {
+	return privateKeySecret(with) != ""
+}
+
+// privateKeySecret is the name of the secret with.private-key takes, "" when it is no single ${{ secrets.<NAME> }} expression.
+func privateKeySecret(with map[string]any) string {
 	body, ok := expressionBody(with["private-key"])
 	name, isSecret := strings.CutPrefix(body, "secrets.")
-	return ok && isSecret && name != "" && !strings.ContainsAny(name, " \t\r\n.|&()[]'\"")
+	if !ok || !isSecret || strings.ContainsAny(name, " \t\r\n.|&()[]'\"") {
+		return ""
+	}
+	return name
 }
 
 // hasAppOrClientID reports whether client-id or app-id is set to a non-empty value.
@@ -290,17 +314,22 @@ func stepJobNode(doc *yaml.Node, jobID string) *yaml.Node {
 	return jobNode
 }
 
-// stepLineNumber finds the 1-based line number for a step in the workflow YAML document.
-func stepLineNumber(doc *yaml.Node, jobID string, stepIndex int) int {
+// jobStepNode returns the node of step stepIndex of jobID under doc, nil when there is none.
+func jobStepNode(doc *yaml.Node, jobID string, stepIndex int) *yaml.Node {
 	jobNode := stepJobNode(doc, jobID)
 	if jobNode == nil {
-		return 0
+		return nil
 	}
 	steps := util.YAMLMappingValue(jobNode, "steps")
 	if steps == nil || steps.Kind != yaml.SequenceNode || stepIndex < 0 || stepIndex >= len(steps.Content) {
-		return 0
+		return nil
 	}
-	stepNode := steps.Content[stepIndex]
+	return steps.Content[stepIndex]
+}
+
+// stepLineNumber finds the 1-based line number for a step in the workflow YAML document.
+func stepLineNumber(doc *yaml.Node, jobID string, stepIndex int) int {
+	stepNode := jobStepNode(doc, jobID, stepIndex)
 	if stepNode == nil {
 		return 0
 	}

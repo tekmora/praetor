@@ -248,7 +248,7 @@ func TestServerAuditRunsTheReleaseTokenGate(t *testing.T) {
 	passingWorkflow := "on: push\njobs:\n  release:\n    runs-on: ubuntu-latest\n    steps:\n      - id: app-token\n        uses: actions/create-github-app-token@v1\n        with:\n          client-id: ${{ vars.CLIENT_ID }}\n          private-key: ${{ secrets.KEY }}\n      - uses: googleapis/release-please-action@v4\n        with:\n          token: ${{ steps.app-token.outputs.token }}\n"
 	writeFixtureFile(t, root, ".github/workflows/release.yml", passingWorkflow)
 	expectText(t, "passing release workflow", callTool(t, srv, "standards_audit", nil),
-		"[PASS] Release token: 1 release-please step takes token from a GitHub App token step.")
+		"[PASS] Release token: 1 release-please step takes its token as docs/guides/release-token.md asks.")
 }
 
 // TestServerAuditReleaseOwnPublisherDraftForm checks the draft and tag requirement through MCP.
