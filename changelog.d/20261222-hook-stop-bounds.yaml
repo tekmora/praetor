@@ -1,0 +1,2 @@
+type: fixed
+title: Hook commands bound the final wait for a stopped child, also when a grandchild on Windows keeps its output open, report failed Windows process tree termination, and keep the first error when cleanup fails.

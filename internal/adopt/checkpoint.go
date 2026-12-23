@@ -66,6 +66,7 @@ var priorCheckpointDigests = map[string]map[string]string{
 		"4d59e27c706b22d727038f98761485607de76e096822027b37506ccd9fe6074e": "checkpoint remote and base names judged by git check-ref-format",
 	},
 	checkpointCommon: {
+		"8f10caa155782e97437f4e8ec5cc8932ca4b0a3c8d32c593b76a712e1460439b": "bounded hook cleanup preserves interrupts and reports tree kill failures",
 		"7c9900d230c2f9ba9b97fcc9c5e7107089e0ee7bf2203f7dbf8bd36a7d6a4c24": "explicit suppression of session record cleanup errors",
 		"8fe80dd3ef309f545917ee03fddca6f74a1e3c6edbf81a71c107517109aa0401": "bounded system-root taskkill, validated process start and RUF100-clean S603 waiver",
 		"850d83674f95e0b6ddcb66ed4acfa0b390734ded4969e5cb382b2193c9237092": "checkpoint name checks retain bounded Git diagnostics",

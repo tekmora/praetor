@@ -1499,17 +1499,40 @@ CLI had already started:
   a component replaced between the two, rather than preventing it, and says so. Both readers
   hold one directory descriptor at a time and close every descriptor they open, also when the
   policy path turns out to be a directory (`.config/lefthook/scripts/test_checkpoint.py`).
-- **Bounded subprocess output.** `common.py` waited on pipes with `selectors`; `select()` on
-  Windows accepts only sockets, so every bounded `git` call raised `OSError`. Windows drains each
-  pipe on its own thread under the same shared byte limit and deadline.
-- **Stopping a bounded command that forked.** `common.py` stops the child's whole process group
-  when a bound is exceeded, and Windows has no process group to signal. Killing the direct child
-  alone left its children running past the bound, which is what `test_hooks.py` observed when a
-  grandchild wrote its marker after the parent had been terminated. Windows runs
-  `%SystemRoot%\System32\taskkill.exe /F /T` — resolved from a validated absolute `SystemRoot`,
-  never `PATH` — to walk the descendants, kills the direct child either way, and raises a named
-  `HookError` if `SystemRoot` is unset or not absolute or if the system `taskkill.exe` is missing
-  or fails. Both bounded runners share the one function, so the two do not diverge.
+- **Bounded subprocess output.** On Windows, `select()` accepts only sockets, so `run_bounded`
+  drains stdout and stderr on separate threads under one byte limit and deadline. Both `run`
+  and `run_bounded` close the pipes after cleanup without waiting indefinitely for a surviving
+  child (`test_hooks.py`, `test_surviving_child_never_gets_an_untimed_wait`). On Windows a pipe
+  cannot be closed while a thread waits in a read or a write on it. If a grandchild still
+  holds the pipe, the hook waits 0.2 s for its threads and then leaves the pipe to them.
+  Neither the hook nor its exit waits for that grandchild
+  (`test_grandchild_that_keeps_the_pipe_never_holds_up_the_hook`). Before Python 3.13.10, and in
+  3.14.0, a write to a child's stdin has no limit on Windows; that is `subprocess`, not the hook.
+  The hook does not name a grandchild that survives this way; the error names the command that ran
+  out of time.
+- **Stopping a bounded command that forked.** When a command exceeds a limit, `common.py`
+  signals the whole process group on POSIX. If a child ignores the signal and holds the pipes
+  open, the hook sends `SIGKILL` after the grace period
+  (`test_term_ignoring_child_holds_pipes_until_killed` in `test_hooks.py`).
+
+  On Windows the hook runs `%SystemRoot%\System32\taskkill.exe /F /T` to stop the process
+  tree. It requires a clean absolute `SystemRoot` and never searches `PATH`. An invalid root,
+  a missing executable or a failed command produces a `HookError`. The hook checks the
+  `taskkill` exit code. It accepts zero, or 128 only if it confirms that the child has
+  already exited (`test_taskkill_status_requires_confirmed_exit_for_128`). It then tries to
+  kill the direct child even if the tree stop failed
+  (`test_failed_direct_kill_reports_surviving_pid_and_tree_status`).
+
+  With an explicit grace period, the hook waits at most twice that long in total to stop
+  the command and reap the child (`test_bounded_stop_takes_at_most_twice_its_grace`), plus the
+  0.2 s for the readers on Windows. If the child survives, the hook leaves it running and
+  reports its process ID alongside any `taskkill` failure
+  (`test_stop_reports_both_tree_failure_and_surviving_pid`). The error that led to the stop
+  stays first in that text, with the command and its limit
+  (`test_first_error_stays_first_when_cleanup_fails`).
+  If cleanup follows a `KeyboardInterrupt` or `SystemExit`, the hook re-raises the original
+  exception. It adds the cleanup failure as a note to an interrupt, and writes it to stderr for
+  an exit and on Python 3.10 (`test_interrupt_precedes_cleanup_failure`).
 - **One process start in the checkpoint scripts.** Every process `common.py` and `checkpoint.py`
   start goes through `_start` in `common.py`, an argument list from tracked hook code with no
   shell. An adopter whose ruff selects the S rules reads S603 on that one call, which carries

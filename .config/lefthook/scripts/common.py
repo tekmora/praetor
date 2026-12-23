@@ -115,6 +115,8 @@ def require_tool(name):
 
 KILL_TREE_TIMEOUT = 10
 KILL_REAP_TIMEOUT = 0.5
+READER_JOIN_TIMEOUT = 0.2
+TASKKILL_NOT_FOUND = 128
 # The praetor CLI runs each git or go command in a process group of its own. Asked to stop by a
 # catchable signal, it forwards that signal to each command's group, waits up to its
 # util.CommandWaitDelay (5 s) for them, and kills the rest
@@ -279,8 +281,8 @@ def _valid_tree_pid(pid):
     return pid != os.getpid() and not (hasattr(os, "getpgrp") and pid == os.getpgrp())
 
 
-def _run_tree_killer(killer, pid, timeout):
-    """Run system taskkill.exe for pid with bounded wait and post-kill reap."""
+def _run_tree_killer(killer, pid, timeout, *, poll=None):
+    """Check taskkill's status before the direct kill can change the child's state."""
     try:
         tree = _start(
             [killer, "/F", "/T", "/PID", str(pid)],
@@ -289,14 +291,16 @@ def _run_tree_killer(killer, pid, timeout):
             stderr=subprocess.DEVNULL,
         )
         try:
-            tree.wait(timeout=timeout)
+            code = tree.wait(timeout=timeout)
         except BaseException:
-            reap = max(0.001, min(timeout / 2, KILL_REAP_TIMEOUT))
+            reap = min(timeout / 2, KILL_REAP_TIMEOUT)
             with contextlib.suppress(OSError):
                 tree.kill()
             with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                 tree.wait(timeout=reap)
             raise
+        if code == TASKKILL_NOT_FOUND and poll is not None and poll() is not None:
+            return
     except FileNotFoundError as error:
         raise HookError(
             f"missing system taskkill.exe at {killer}; "
@@ -307,6 +311,11 @@ def _run_tree_killer(killer, pid, timeout):
             f"system taskkill.exe at {killer} failed ({type(error).__name__}); "
             "child process tree could not be stopped"
         ) from error
+    if code:
+        raise HookError(
+            f"system taskkill.exe exited {code} for PID {pid}; "
+            "child process tree could not be stopped"
+        )
 
 
 def _kill_process_tree(process, timeout=KILL_TREE_TIMEOUT):
@@ -317,28 +326,110 @@ def _kill_process_tree(process, timeout=KILL_TREE_TIMEOUT):
             f"invalid target PID {pid!r}; child process tree could not be stopped"
         )
     try:
-        _run_tree_killer(_system_taskkill(), pid, timeout)
+        _run_tree_killer(_system_taskkill(), pid, timeout, poll=process.poll)
     finally:
-        with contextlib.suppress(ProcessLookupError, PermissionError):
+        with contextlib.suppress(OSError):
             process.kill()
 
 
-def _stop_bounded(process, grace=None):
-    """Stop a bounded child and reap it; with ``grace``, cleanup takes at most ``2 * grace``.
+def _note_stop_failure(primary, failure):
+    """Attach a cleanup failure to an interrupt or exit that must stay the error."""
+    # Python 3.10 has no exception notes, and no interpreter prints those of a SystemExit.
+    if hasattr(primary, "add_note") and not isinstance(primary, SystemExit):
+        primary.add_note(f"hook cleanup failed: {failure}")
+        return
+    with contextlib.suppress(OSError, ValueError):
+        print(f"hook cleanup failed: {failure}", file=sys.stderr)
 
-    A stop therefore adds at most ``2 * grace`` seconds to the timeout that triggered it, which
-    is what a native hook's budget reserves for it.
-    """
+
+def _report_stop_failure(primary, failure):
+    """Raise a cleanup failure behind its cause; never replace an interrupt or exit."""
+    if primary is None:
+        raise failure
+    if not isinstance(primary, Exception):
+        _note_stop_failure(primary, failure)
+        return
+    if isinstance(primary, subprocess.TimeoutExpired):
+        command = [primary.cmd] if isinstance(primary.cmd, str) else list(primary.cmd)
+        primary = _command_timeout(command, primary.timeout)
+    raise HookError(f"{primary}; {failure}") from primary
+
+
+def _stop_bounded(process, grace=None):
+    """Stop and reap within twice the grace, preserving the exception that triggered cleanup."""
+    primary = sys.exc_info()[1]
+    sig = signal.SIGINT if isinstance(primary, KeyboardInterrupt) else signal.SIGTERM
     deadline = None if grace is None else time.monotonic() + 2 * grace
+    failure = None
     try:
-        _kill_bounded(process, grace=grace)
+        _kill_bounded(process, sig, grace=grace)
+    except (HookError, OSError, subprocess.SubprocessError) as error:
+        failure = error
     finally:
         limit = (
-            5
-            if deadline is None
-            else max(0.001, min(grace, deadline - time.monotonic()))
+            5 if deadline is None else max(0, min(grace, deadline - time.monotonic()))
         )
-        process.wait(timeout=limit)
+        reap_error = None
+        try:
+            process.wait(timeout=limit)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            reap_error = error
+        except BaseException as interrupt:
+            if failure is not None:
+                _note_stop_failure(interrupt, failure)
+            raise
+    if reap_error is not None:
+        prefix = f"{failure}; " if failure else ""
+        failure = HookError(
+            f"{prefix}could not reap child PID {process.pid} ({type(reap_error).__name__})"
+        )
+    if failure is not None:
+        _report_stop_failure(primary, failure)
+
+
+# The thread that may still wait on a pipe of a child. ``Popen.communicate`` starts these on
+# Windows. From 3.13.10 and 3.14.1 on it writes stdin from one as well, named with an underscore.
+# The collector below uses the same two names for output.
+PIPE_THREADS = (
+    ("stdin", "_stdin_thread"),
+    ("stdout", "stdout_thread"),
+    ("stderr", "stderr_thread"),
+)
+
+
+def _close_pipes(process):
+    """Close the child's pipes, except one whose thread still waits in a read or a write.
+
+    On Windows the C runtime locks a descriptor for the whole of a blocking read or write and
+    close takes the same lock, so closing here would last until the last holder of the pipe
+    ends, a grandchild that inherited stdout for example. Such a pipe is left to its thread: a
+    daemon that keeps the stream referenced, so neither this process nor its exit waits for it.
+    """
+    deadline = time.monotonic() + READER_JOIN_TIMEOUT
+    for name, thread in PIPE_THREADS:
+        stream = getattr(process, name)
+        reader = getattr(process, thread, None)
+        if stream is None:
+            continue
+        # A thread without an identity was never started: an interrupt came in between.
+        if isinstance(reader, threading.Thread) and reader.ident is not None:
+            reader.join(max(0.0, deadline - time.monotonic()))
+            if reader.is_alive():
+                continue
+        with contextlib.suppress(OSError):
+            stream.close()
+
+
+@contextlib.contextmanager
+def _managed_child(process, grace=None):
+    """Collectors reap on success. Close pipes without Popen.__exit__'s untimed wait."""
+    try:
+        yield process
+    except BaseException:
+        _stop_bounded(process, grace)
+        raise
+    finally:
+        _close_pipes(process)
 
 
 class _SharedBound:
@@ -392,6 +483,15 @@ def _command_timeout(args, timeout):
     return HookError(f"checkpoint command timed out after {timeout:g} s: {command}")
 
 
+def _wait_rest(process, deadline, timeout):
+    """Reap a child whose output ended, in the time left; an error names the whole limit."""
+    try:
+        process.wait(timeout=max(0.001, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired as error:
+        error.timeout = timeout
+        raise
+
+
 def _bounded_output_threaded(process, timeout, maximum):
     """Collect both bounded output streams where select() cannot wait on pipes.
 
@@ -404,7 +504,11 @@ def _bounded_output_threaded(process, timeout, maximum):
     deadline = time.monotonic() + timeout
     bound = _SharedBound(maximum)
     for stream, key in ((process.stdout, "stdout"), (process.stderr, "stderr")):
-        threading.Thread(target=_drain, args=(stream, key, bound), daemon=True).start()
+        reader = threading.Thread(target=_drain, args=(stream, key, bound), daemon=True)
+        setattr(
+            process, f"{key}_thread", reader
+        )  # _close_pipes leaves a pipe to a live reader
+        reader.start()
     with bound.changed:
         done = bound.changed.wait_for(
             lambda: bound.exceeded or bound.finished == 2,
@@ -414,7 +518,7 @@ def _bounded_output_threaded(process, timeout, maximum):
             raise HookError("checkpoint command output exceeded its byte limit")
         if not done:
             raise _command_timeout(process.args, timeout)
-    process.wait(timeout=max(0.001, deadline - time.monotonic()))
+    _wait_rest(process, deadline, timeout)
     return bytes(bound.output["stdout"]), bytes(bound.output["stderr"])
 
 
@@ -429,7 +533,7 @@ def _bounded_output(process, timeout, maximum):
         # Every iteration either consumes a byte, observes EOF, or waits to deadline.
         for _ in range(maximum + 3):
             if not selector.get_map():
-                process.wait(timeout=max(0.001, deadline - time.monotonic()))
+                _wait_rest(process, deadline, timeout)
                 return bytes(output["stdout"]), bytes(output["stderr"])
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -482,20 +586,16 @@ def run_bounded(
         raise HookError("invalid checkpoint process bounds")
     collect = _bounded_output_threaded if os.name == "nt" else _bounded_output
     try:
-        with _spawn_bounded(args, cwd, env) as process:
-            try:
-                stdout, stderr = collect(process, timeout, max_output)
-            except BaseException:
-                _stop_bounded(process, grace)
-                raise
-            status = process.returncode
-            if capture_result:
-                return subprocess.CompletedProcess(args, status, stdout, stderr)
-            if status not in allowed:
-                raise HookError(f"{args[0]} exited {status}; checkpoint unverified")
-            return stdout
+        with _managed_child(_spawn_bounded(args, cwd, env), grace) as process:
+            stdout, stderr = collect(process, timeout, max_output)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise _process_error(args, timeout, error) from error
+    status = process.returncode
+    if capture_result:
+        return subprocess.CompletedProcess(args, status, stdout, stderr)
+    if status not in allowed:
+        raise HookError(f"{args[0]} exited {status}; checkpoint unverified")
+    return stdout
 
 
 def _process_error(args, timeout, error):
@@ -514,24 +614,19 @@ def run(
     settings = dict(os.environ if env is None else env)
     settings["PYTHONDONTWRITEBYTECODE"] = MANAGED_PROCESS_ENV["PYTHONDONTWRITEBYTECODE"]
     try:
-        with _start(
+        process = _start(
             args,
             cwd=cwd,
             env=settings,
             start_new_session=True,
+            # Windows communicate() readers can still hold a buffered pipe lock on timeout.
+            bufsize=0 if os.name == "nt" else -1,
             stdin=subprocess.PIPE if data is not None else None,
             stdout=subprocess.PIPE if capture else None,
             stderr=subprocess.PIPE if capture else None,
-        ) as process:
-            try:
-                stdout, stderr = process.communicate(input=data, timeout=timeout)
-            except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
-                # Ctrl-C reached only this process: the child leads a session of its own. It
-                # gets the signal the terminal would have sent it.
-                interrupted = isinstance(error, KeyboardInterrupt)
-                _kill_bounded(process, signal.SIGINT if interrupted else signal.SIGTERM)
-                process.communicate(timeout=5)
-                raise
+        )
+        with _managed_child(process):
+            stdout, stderr = process.communicate(input=data, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise HookError(f"{args[0]}: {error}") from error
     if process.returncode not in allowed:

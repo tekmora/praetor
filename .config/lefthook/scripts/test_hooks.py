@@ -7193,5 +7193,257 @@ class SessionRecord(unittest.TestCase):
             unlink.assert_called_once_with(replace.call_args.args[0], missing_ok=True)
 
 
+PIPE_HOLDER_SECONDS = 25
+PIPE_HOLDER_DRIVER = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from common import HookError, run, run_bounded
+HOLDER = (
+    "import subprocess, sys; "
+    "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(""" + str(PIPE_HOLDER_SECONDS) + """)'],"
+    " stdin=subprocess.DEVNULL, close_fds=False)"
+)
+STDIN_HOLDER = HOLDER.replace("stdin=subprocess.DEVNULL", "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL")
+try:
+    {call}
+except HookError as error:
+    print('HookError', error)
+"""
+
+
+class HookStop(unittest.TestCase):
+    """Exercise both hook runners and the Windows tree killer on every host."""
+
+    def test_taskkill_status_requires_confirmed_exit_for_128(self):
+        """Only success or a missing target confirmed by poll permits a clean stop."""
+        for code, status, ok in ((0, None, True), (128, 0, True), (128, None, False),
+                                 (5, None, False), (5, 0, False)):
+            child = mock.Mock(pid=max(os.getpid(), getattr(os, "getpgrp", os.getpid)()) + 1)
+            child.poll.return_value = status
+            tree = mock.Mock()
+            tree.wait.return_value = code
+            calls = mock.Mock()
+            calls.attach_mock(tree.wait, "wait")
+            calls.attach_mock(child.poll, "poll")
+            calls.attach_mock(child.kill, "kill")
+            with self.subTest(code=code, status=status), replaced_tree_kill(tree=tree):
+                if ok:
+                    common._kill_bounded(child, grace=0.1)
+                else:
+                    with self.assertRaisesRegex(HookError, rf"taskkill.*{code}.*tree"):
+                        common._kill_bounded(child, grace=0.1)
+                child.kill.assert_called_once_with()
+                if code == 128:
+                    self.assertEqual(calls.mock_calls, [
+                        mock.call.wait(timeout=0.1), mock.call.poll(), mock.call.kill(),
+                    ])
+
+    def test_failed_direct_kill_reports_surviving_pid_and_tree_status(self):
+        """A direct kill error must not mask taskkill's failure or a surviving child."""
+        pid = max(os.getpid(), getattr(os, "getpgrp", os.getpid)()) + 1
+        for code in (0, 5):
+            child = mock.Mock(pid=pid)
+            child.kill.side_effect = OSError("direct kill failed")
+            child.wait.side_effect = subprocess.TimeoutExpired("child", 0.1)
+            tree = mock.Mock()
+            tree.wait.return_value = code
+            with self.subTest(code=code), replaced_tree_kill(tree=tree):
+                with self.assertRaises(HookError) as raised:
+                    common._stop_bounded(child, grace=0.1)
+                child.kill.assert_called_once_with()
+                child.wait.assert_called_once()
+                self.assertLessEqual(child.wait.call_args.kwargs["timeout"], 0.1)
+                prefix = "system taskkill.*exited 5.*; " if code else ""
+                self.assertRegex(str(raised.exception),
+                                 rf"^{prefix}could not reap child PID {pid} \(TimeoutExpired\)")
+
+    @contextlib.contextmanager
+    def failing_child(self, child, failure, kill_error=None):
+        """Fail either runner during collection, with no system kill or signal."""
+        child.communicate = mock.Mock(side_effect=failure)
+        collector = "_bounded_output_threaded" if os.name == "nt" else "_bounded_output"
+        with (
+            mock.patch.object(common, "_start", return_value=child),
+            mock.patch.object(common, collector, side_effect=failure),
+            mock.patch.object(common, "_kill_bounded", side_effect=kill_error) as kill,
+        ):
+            yield kill
+
+    def test_surviving_child_never_gets_an_untimed_wait(self):
+        """A failed reap names the child and closes pipes without entering Popen.__exit__."""
+        for runner, options, limit in ((common.run_bounded, {"grace": 0.1}, 0.1), (run, {}, 5)):
+            child = _TreePopenDouble(survives_kill=True)
+            child.pid = 98765
+            child.stdin, child.stdout, child.stderr = None, io.BytesIO(), io.BytesIO()
+            timeout = subprocess.TimeoutExpired("child", 0.1)
+            with self.subTest(runner=runner.__name__), self.failing_child(child, timeout):
+                with self.assertRaisesRegex(HookError, "PID 98765"):
+                    runner(["child"], **options)
+                self.assertEqual(len(child.wait_timeouts), 1)
+                self.assertLessEqual(child.wait_timeouts[0], limit)
+                self.assertTrue(child.stdout.closed and child.stderr.closed)
+
+    def test_grandchild_that_keeps_the_pipe_never_holds_up_the_hook(self):
+        """The child exits, its own child keeps its output or its input open; the hook and its exit stay bounded.
+
+        Runs on every host: on Windows closing such a pipe lasts as long as the grandchild lives.
+        """
+        calls = ["run_bounded([sys.executable, '-c', HOLDER], timeout=2, grace=0.5)", "run([sys.executable, '-c', HOLDER], timeout=2)"]
+        if os.name != "nt" or hasattr(subprocess.Popen, "_writerthread"):  # older versions write stdin on Windows without any limit
+            calls.append("run([sys.executable, '-c', STDIN_HOLDER], data=b'x' * (4 << 20), timeout=2)")
+        with tempfile.TemporaryDirectory(prefix="praetor-holder-", ignore_cleanup_errors=True) as temp:
+            for call in calls:
+                with self.subTest(call=call), open(Path(temp) / "out", "w+b") as out:
+                    started = time.monotonic()
+                    # Files, not pipes: the grandchild must hold only the pipes of the hook.
+                    done = subprocess.run(
+                        [sys.executable, "-B", "-c", PIPE_HOLDER_DRIVER.format(call=call),
+                         str(Path(common.__file__).parent)],
+                        stdin=subprocess.DEVNULL, stdout=out, stderr=out, timeout=60, check=False)
+                    elapsed = time.monotonic() - started
+                    out.seek(0)
+                    text = out.read().decode(errors="replace")
+                    self.assertEqual(done.returncode, 0, text)
+                    self.assertIn("HookError", text)
+                    self.assertIn("timed out", text)
+                    self.assertLess(elapsed, PIPE_HOLDER_SECONDS - 5, text)
+
+    def test_pipe_of_a_waiting_reader_is_left_to_the_reader(self):
+        """A live reader or writer keeps its pipe open and costs one bounded join; a finished or unstarted one gets it closed."""
+        import threading  # here, not at the top: a moved line makes the file's duplicate exceptions stale (issue 2154)
+
+        release = threading.Event()
+        waiting = threading.Thread(target=release.wait, args=(30,), daemon=True)
+        ended = threading.Thread(target=lambda: None)
+        waiting.start()
+        ended.start()
+        try:
+            for threads, open_pipe in (((None, waiting, ended), "stdout"), ((waiting, ended, threading.Thread(target=release.wait)), "stdin")):
+                child = mock.Mock(stdin=mock.Mock(), stdout=mock.Mock(), stderr=mock.Mock(),
+                                  _stdin_thread=threads[0], stdout_thread=threads[1], stderr_thread=threads[2])
+                started = time.monotonic()
+                common._close_pipes(child)
+                self.assertLess(time.monotonic() - started, common.READER_JOIN_TIMEOUT + 1)
+                for name in ("stdin", "stdout", "stderr"):
+                    self.assertEqual(getattr(child, name).close.called, name != open_pipe, (name, open_pipe))
+        finally:
+            release.set()
+
+    def test_pipe_threads_are_the_ones_subprocess_starts(self):
+        """The cleanup looks for the threads under the names this interpreter's subprocess stores them."""
+        source = Path(subprocess.__file__).read_text(encoding="utf-8")
+        stored = set(re.findall(r"self\.(\w*std(?:in|out|err)_thread)\b", source))
+        self.assertGreaterEqual(stored, {"stdout_thread", "stderr_thread"})
+        self.assertLessEqual(stored, {thread for _, thread in common.PIPE_THREADS})
+
+    def test_wait_after_the_output_names_the_whole_limit(self):
+        """A child that closes its output and stays is reported with the limit it was given, not with the rest of it."""
+        for collector in (common._bounded_output, common._bounded_output_threaded):
+            if collector is common._bounded_output and os.name == "nt":
+                continue  # select() takes no pipes there
+            process = common._spawn_bounded([sys.executable, "-c", "import os, time; os.close(1); os.close(2); time.sleep(20)"], None, None)
+            with self.subTest(collector=collector.__name__), self.assertRaises((HookError, subprocess.TimeoutExpired)) as raised, \
+                    common._managed_child(process, 0.3):
+                collector(process, 1.5, 1024)
+            self.assertRegex(str(raised.exception), r"\b1\.5 s")
+            self.assertIsNotNone(process.poll())
+
+    def test_threaded_collector_leaves_a_held_pipe_open(self):
+        """The Windows collector names its readers to the cleanup; a survivor outside the group keeps the pipe."""
+        holder = ("import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(6)'],"
+                  " stdin=subprocess.DEVNULL, close_fds=False, start_new_session=True)")
+        process = common._spawn_bounded([sys.executable, "-c", holder], None, None)
+        started = time.monotonic()
+        with self.assertRaisesRegex(HookError, "timed out"), common._managed_child(process, 0.3):
+            common._bounded_output_threaded(process, 1.5, 1024)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertTrue(process.stdout_thread.is_alive())
+        self.assertFalse(process.stdout.closed)
+        process.stdout_thread.join(20)
+        process.stderr_thread.join(20)
+        common._close_pipes(process)
+        self.assertTrue(process.stdout.closed and process.stderr.closed)
+
+    def test_first_error_stays_first_when_cleanup_fails(self):
+        """A limit or timeout names command and limit before the cleanup failure, without directories."""
+        for primary, text in (
+            (HookError("checkpoint command output exceeded its byte limit"), "exceeded its byte limit"),
+            (subprocess.TimeoutExpired([str(Path("/secret/place/tool")), "arg"], 3), "timed out after 3 s: tool arg"),
+        ):
+            child = mock.Mock(pid=98765)
+            child.wait.side_effect = subprocess.TimeoutExpired("child", 0.1)
+            with (self.subTest(primary=type(primary).__name__), mock.patch.object(common, "_kill_bounded"),
+                  self.assertRaisesRegex(HookError, f"{text}; could not reap child PID 98765") as raised):
+                try:
+                    raise primary
+                except (HookError, subprocess.TimeoutExpired):
+                    common._stop_bounded(child, grace=0.1)
+            self.assertNotIn("secret", str(raised.exception))
+
+    def test_interrupt_in_the_last_wait_keeps_the_kill_failure(self):
+        """Ctrl-C while reaping stays the error and carries the failure seen before it."""
+        child = mock.Mock(pid=98765)
+        interrupt = KeyboardInterrupt()
+        child.wait.side_effect = interrupt
+        log = io.StringIO()
+        with (mock.patch.object(common, "_kill_bounded", side_effect=HookError("taskkill exited 5")),
+              contextlib.redirect_stderr(log), self.assertRaises(KeyboardInterrupt) as raised):
+            common._stop_bounded(child, grace=0.1)
+        self.assertIs(raised.exception, interrupt)
+        self.assertIn("taskkill exited 5", log.getvalue() + str(getattr(interrupt, "__notes__", ())))
+
+    def test_interrupt_precedes_cleanup_failure(self):
+        """Forward the signal, reap, report cleanup failure and re-raise the original object."""
+        for runner in (common.run_bounded, run):
+            for primary in (KeyboardInterrupt(), SystemExit(23)):
+                child = mock.MagicMock()
+                child.__enter__.return_value = child
+                log = io.StringIO()
+                with (
+                    self.subTest(runner=runner.__name__, error=type(primary).__name__),
+                    self.failing_child(child, primary, HookError("kill failed")) as kill,
+                    contextlib.redirect_stderr(log),
+                ):
+                    child.attach_mock(kill, "stop")
+                    with self.assertRaises(type(primary)) as raised:
+                        runner(["child"])
+                    self.assertIs(raised.exception, primary)
+                    self.assertIn("kill failed", log.getvalue() + str(getattr(primary, "__notes__", ())))
+                    if isinstance(primary, SystemExit):  # no interpreter prints the notes of an exit
+                        self.assertIn("kill failed", log.getvalue())
+                    sig = signal.SIGINT if isinstance(primary, KeyboardInterrupt) else signal.SIGTERM
+                    child.assert_has_calls([
+                        mock.call.stop(child, sig, grace=None), mock.call.wait(timeout=5),
+                    ])
+
+    def test_stop_reports_both_tree_failure_and_surviving_pid(self):
+        """A reap timeout must not erase the taskkill failure or consume a second grace."""
+        child = mock.Mock(pid=98765)
+        child.wait.side_effect = subprocess.TimeoutExpired("child", 0.1)
+        with (
+            mock.patch.object(common, "_kill_bounded", side_effect=HookError("taskkill exited 5")),
+            mock.patch.object(common.time, "monotonic", side_effect=[10, 10.15]),
+            self.assertRaisesRegex(HookError, "taskkill exited 5.*PID 98765"),
+        ):
+            common._stop_bounded(child, grace=0.1)
+        self.assertAlmostEqual(child.wait.call_args.kwargs["timeout"], 0.05)
+
+    @unittest.skipUnless(hasattr(os, "killpg"), "POSIX TERM and SIGKILL")
+    def test_term_ignoring_child_holds_pipes_until_killed(self):
+        """The child installs SIG_IGN before timeout and keeps both inherited pipes open."""
+        grace = 0.3
+        with tempfile.TemporaryDirectory(prefix="praetor-pipes-") as temp:
+            started = time.monotonic()
+            with (
+                mock.patch.object(common, "_stop_bounded", wraps=common._stop_bounded) as stop,
+                self.assertRaisesRegex(HookError, "timed out"),
+            ):
+                common.run_bounded([sys.executable, "-c", STUBBORN_CLI, temp],
+                                   timeout=0.5, grace=grace)
+            self.assertLess(time.monotonic() - started, 2 * grace + 1)
+            self.assertTrue((Path(temp) / "ready").exists())
+            self.assertEqual(stop.call_args.args[0].returncode, -signal.SIGKILL)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
