@@ -1,0 +1,3 @@
+type: added
+title: 'plan --remote compares the bypass actors of the praetor ruleset, and --fail-on-drift ends it with an error when they or the live branch protection differ from the policy. plan, audit and sync --remote read and write the repository''s own ruleset, not an inherited one of the same name.'
+breaking: false
