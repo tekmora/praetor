@@ -188,23 +188,23 @@ func evaluateSingleFile(ctx context.Context, repoDir, headRef, rel string, fileR
 	if len(functions) == 0 {
 		return nil
 	}
-	recordFunctionCoverage(rel, data, splitSourceLines(data), functions, fileRanges, rep)
+	recordFunctionCoverage(NewSource(rel, data), functions, fileRanges, rep)
 	return nil
 }
 
 // recordFunctionCoverage updates rep with coverage for functions overlapping fileRanges.
-func recordFunctionCoverage(rel string, data []byte, lines []string, functions []hiss.FunctionSpan, fileRanges []cifilter.LineRange, rep *Report) {
+func recordFunctionCoverage(src *Source, functions []hiss.FunctionSpan, fileRanges []cifilter.LineRange, rep *Report) {
 	for i := 0; i < len(functions); i++ {
 		fn := functions[i]
 		if !overlapsRanges(fn, fileRanges) {
 			continue
 		}
 		rep.Counted++
-		if HasDocstring(rel, data, lines, fn) {
+		if src.HasDocstring(fn) {
 			rep.Covered++
 		} else {
 			rep.Uncovered = append(rep.Uncovered, UncoveredFunction{
-				Path: rel,
+				Path: src.rel,
 				Line: fn.Start,
 				Name: fn.Name,
 			})
@@ -325,18 +325,39 @@ func hasShellShebang(data []byte) bool {
 	return strings.Contains(firstLine, "sh")
 }
 
-// HasDocstring reports whether fn in rel has a docstring under its language family's convention.
-func HasDocstring(rel string, data []byte, lines []string, fn hiss.FunctionSpan) bool {
-	switch resolveDocStyle(rel, data) {
+// Source is one file under the check. code is read on the first function that needs it.
+type Source struct {
+	rel   string
+	style docStyle
+	lines []string
+	code  []string
+}
+
+// NewSource splits data into lines and resolves the docstring convention of rel.
+func NewSource(rel string, data []byte) *Source {
+	return &Source{rel: rel, style: resolveDocStyle(rel, data), lines: splitSourceLines(data)}
+}
+
+// HasDocstring reports whether fn has a docstring under its language family's convention.
+func (s *Source) HasDocstring(fn hiss.FunctionSpan) bool {
+	switch s.style {
 	case docStyleCommentAbove:
-		return hasCommentAbove(lines, fn.Start)
+		return hasCommentAbove(s.lines, fn.Start) || s.hasCommentAboveSignature(util.SourceLanguage(s.rel), fn.Start)
 	case docStylePythonBody:
-		return hasPythonDocstring(lines, fn.Start, fn.End)
+		return hasPythonDocstring(s.lines, fn.Start, fn.End)
 	case docStyleShellAbove:
-		return hasShellCommentAbove(lines, fn.Start)
+		return hasShellCommentAbove(s.lines, fn.Start)
 	default:
 		return false
 	}
+}
+
+// codeLines returns the lines of the source without literals and comments.
+func (s *Source) codeLines() []string {
+	if s.code == nil {
+		s.code = hiss.CodeLines(s.rel, s.lines)
+	}
+	return s.code
 }
 
 // hasCommentAbove checks for a //, ///, /* */, or /** */ comment ending directly above startLine,
@@ -355,6 +376,11 @@ func hasCommentAbove(lines []string, startLine int) bool {
 		}
 		idx--
 	}
+	return commentEndsAt(lines, idx)
+}
+
+// commentEndsAt reports whether a //, ///, /* */, or /** */ comment ends on the line with index idx.
+func commentEndsAt(lines []string, idx int) bool {
 	if idx < 0 {
 		return false
 	}

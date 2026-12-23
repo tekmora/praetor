@@ -42,10 +42,6 @@ const vendoredDocstringExceptionReason = "category D: vendored interfig upstream
 // vendoredDocstringExceptions names only measured undocumented functions in pinned upstream source.
 var vendoredDocstringExceptions = []config.Exception{
 	{
-		Rule: "docstrings", Path: "tools/figures/third_party/interfig/upstream/src/geometry.ts", Function: "route",
-		Category: "D", Entered: "2026-11-10", Expires: "2027-03-10", Reason: vendoredDocstringExceptionReason,
-	},
-	{
 		Rule: "docstrings", Path: "tools/figures/third_party/interfig/upstream/src/geometry.ts", Function: "other",
 		Category: "D", Entered: "2026-11-10", Expires: "2027-03-10", Reason: vendoredDocstringExceptionReason,
 	},
@@ -202,9 +198,9 @@ func (s *emittedDocstringScan) checkSource(path string) error {
 	if err != nil {
 		return err
 	}
-	lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+	src := docstrings.NewSource(rel, data)
 	for _, fn := range functions {
-		if !docstrings.HasDocstring(rel, data, lines, fn) {
+		if !src.HasDocstring(fn) {
 			s.findings = append(s.findings, fmt.Sprintf("%s:%d: undocumented %s", rel, fn.Start, fn.Name))
 		}
 	}

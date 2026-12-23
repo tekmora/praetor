@@ -871,6 +871,36 @@ counted, exported or unexported and test functions included. The mode (`error`, 
 `1` below threshold, `warning` reports uncovered functions and exits `0`, `off` skips the check, and a read or configuration failure exits `2`. Adopter repositories run the same
 check in `lefthook.yml` `pre-push` via `sh .config/lefthook/engine.sh docstrings check --pre-push` with `use_stdin: true`.
 
+Put the comment directly above the declaration. When the parameter list wraps over several lines, the check also goes
+from the closing parenthesis in front of the body to the line that opens the list, 64 lines at most, and looks above
+that line (`signatureStart` in `internal/docstrings/signature.go`). It reads C, C++, CUDA, Objective-C++, Java, Kotlin,
+Swift, Rust, JavaScript, TypeScript and Svelte this way, and it only adds to what the line above the body gives.
+
+The line with the opening parenthesis has to hold the declaration up to there: a return type and a name, `fn`, `fun`,
+`func`, `constructor` or `init`, or a method name in a script. A call, a property, an annotation, a macro and a clause such
+as an initializer or `noexcept(...)` have a parenthesis too, and the comment above them does not count
+(`TestSignature_EveryHeaderAgainstEveryForeignLine`, `TestSignature_CommentInsideADeclaration`). In the C family and Java
+the line may hold nothing but words, template arguments, `*`, `&` and array brackets (`TestTypedFunction`). So a macro
+written like a type and a name, as in `ANNOTATE HOLDS(a,`, looks like a function. The code above the comment has to be
+complete, so that a comment inside a declaration stays a comment on that part (`startsDeclaration`,
+`TestStartsDeclaration`, `TestSignature_CommentInsideAScript`); directives such as `#ifdef` are passed over, 256 lines
+of code, comments and directives at most. Between the line with the parenthesis and the comment, only
+lines with attributes, annotations or decorators and nothing else may stand (`TestSignature_AttributeLines`). Each of
+them has to stand on one line, and a Rust attribute with `#!` belongs to the file or the module, so it ends the search.
+
+A wrapped declaration in another form counts as documented only when the comment stands directly above the line where
+the body starts: a return type or a `template` clause on a line of its own above the name, a return type or a clause
+such as `throws` or `where` on a line of its own below the list, a C++ or Java constructor that is a name alone inside its
+class, a C++ function that returns an rvalue reference (`&&`), a C++ operator named by another sign than `<`, `>`, `*`, `&`, `~`,
+`,` and `[]`, a C++ type with a calculation in its template arguments, a Java method that begins with its type parameters, and a declaration behind a macro that no semicolon ends. A comment inside the
+parameter list describes a parameter (`TestSignature_CommentInside`).
+
+Some functions are not in the scanners' inventory, so the check neither counts nor reports them: a declaration
+with more than 32 lines from its name to the brace, Kotlin names in backticks, extension functions of Kotlin, a script
+function whose first parameter stands on the line of its name and the next one below, Swift
+operators, generic functions and `init?`, an old-style C parameter list, a C++ `operator <` written with a space, a name with letters outside
+ASCII, and a TypeScript function whose type parameters or return type wrap onto a line of their own.
+
 `standardsctl merge-check` (Order: engine-dropped-hunk-gate-20261027) enforces the fleet rule
 requiring per-hunk conflict resolution. It scans merge commits in the pushed range (or
 `origin/<default-branch>..HEAD` in `make verify-all`), reading each merge commit's parents and
