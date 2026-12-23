@@ -27,6 +27,7 @@
 
 	let paletteOpen = $state(false);
 	let mode = $state<ThemeMode>('system');
+	let refreshing = $state(false);
 	let returnFocus: HTMLElement | null = null;
 
 	const registry = $derived(
@@ -53,7 +54,7 @@
 						id: 'act:refresh',
 						title: 'Refresh data now',
 						group: 'Actions',
-						run: () => void app.refresh()
+						run: () => void refreshNow()
 					},
 					{
 						id: 'act:theme',
@@ -81,6 +82,17 @@
 			...[data.cards, data.graph, data.status, app.questions].map((s) => s.lastGoodAt ?? 0)
 		) || undefined
 	);
+
+	/** One requested refresh at a time. Background reads leave the button alone. */
+	async function refreshNow(): Promise<void> {
+		if (refreshing) return;
+		refreshing = true;
+		try {
+			await app.refresh();
+		} finally {
+			refreshing = false;
+		}
+	}
 
 	function setMode(next: ThemeMode): void {
 		mode = next;
@@ -151,8 +163,8 @@
 			<button
 				type="button"
 				class="palette-btn"
-				disabled={data.status.loading || app.questions.loading}
-				onclick={() => void app.refresh()}>Refresh</button
+				aria-disabled={refreshing ? 'true' : undefined}
+				onclick={() => void refreshNow()}>Refresh</button
 			>
 			<button
 				type="button"
@@ -314,6 +326,10 @@
 		font: inherit;
 		font-size: 0.875rem;
 		cursor: pointer;
+	}
+
+	.palette-btn[aria-disabled='true'] {
+		cursor: progress;
 	}
 
 	kbd {

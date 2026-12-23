@@ -60,9 +60,17 @@ export interface QuestionsClientOptions {
 
 export const QUESTIONS_URL = '/api/v1/questions';
 
+/** Longest question text, rationale, label or description: the producer's own field limit. */
+const MAX_TEXT_CHARS = 100_000;
+
+/** Bound legacy IDs to the service limit and exclude URL dot segments. */
+function validQuestionId(id: string | undefined): id is string {
+	return !!id && id.length <= 128 && id !== '.' && id !== '..';
+}
+
 /** Encode the question ID as a single path segment. */
 export function answerUrl(questionId: string): string {
-	if (!questionId) throw new Error('Question id is required');
+	if (!validQuestionId(questionId)) throw new Error('Question id is required');
 	return `${QUESTIONS_URL}/${encodeURIComponent(questionId)}/answer`;
 }
 
@@ -76,10 +84,17 @@ function nonEmptyString(value: unknown): string | undefined {
 	return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
-/** Distinguish an omitted string from a malformed optional field. */
+/** Require a non-empty string that stays within the display bound. */
+function displayText(value: unknown): string | undefined {
+	const text = nonEmptyString(value);
+	return text !== undefined && text.length <= MAX_TEXT_CHARS ? text : undefined;
+}
+
+/** Distinguish an omitted string from a malformed or over-long optional field. */
 function optionalString(value: unknown): { ok: true; value?: string } | { ok: false } {
 	if (value === undefined || value === null || value === '') return { ok: true };
-	return typeof value === 'string' ? { ok: true, value } : { ok: false };
+	const text = displayText(value);
+	return text === undefined ? { ok: false } : { ok: true, value: text };
 }
 
 /** Preserve explicit false while rejecting non-boolean values. */
@@ -100,7 +115,7 @@ export function isRevision(value: unknown): value is Revision {
 function parseChoice(raw: unknown): Choice | undefined {
 	if (!isRecord(raw)) return undefined;
 	const id = nonEmptyString(raw.id);
-	const label = nonEmptyString(raw.label);
+	const label = displayText(raw.label);
 	const desc = optionalString(raw.description);
 	const rec = optionalBoolean(raw.recommended);
 	if (!id || !label || !desc.ok || !rec.ok) return undefined;
@@ -112,7 +127,7 @@ function parseChoice(raw: unknown): Choice | undefined {
 
 /** Validate the choice set before allowing a selection. */
 function parseChoices(raw: unknown): Choice[] | undefined {
-	if (!Array.isArray(raw)) return undefined;
+	if (!Array.isArray(raw) || raw.length > 32) return undefined;
 	const seen = new Set<string>();
 	const choices: Choice[] = [];
 	for (const item of raw) {
@@ -277,15 +292,28 @@ function parseStoredOutcome(raw: NativeRecord, revision: Revision): Parsed<Outco
 		: { ok: false };
 }
 
+/** An answer counts only for the revision it names, and not once a newer question replaces that. */
+export function settles(revision: Revision, outcome: Outcome, fresh?: Question): boolean {
+	if (fresh && fresh.revision !== revision) return false;
+	return outcome.state !== 'answered' || outcome.revision === revision;
+}
+
+/** A listed answer for another revision says nothing about this one: the question stays open. */
+function parseCountedOutcome(raw: NativeRecord, revision: Revision): Parsed<Outcome | null> {
+	const parsed = parseStoredOutcome(raw, revision);
+	if (!parsed.ok || !parsed.value) return parsed;
+	return settles(revision, parsed.value) ? parsed : { ok: true, value: null };
+}
+
 /** Validate the question and its stored outcome as a single unit. */
 export function parseQuestionEntry(raw: unknown): QuestionEntry | undefined {
 	if (!isRecord(raw) || !isRevision(raw.revision)) return undefined;
 	const id = nonEmptyString(raw.id);
-	const text = nonEmptyString(raw.text);
+	const text = displayText(raw.text);
 	const rationale = optionalString(raw.rationale);
 	const choices = parseChoices(raw.choices);
-	const outcome = parseStoredOutcome(raw, raw.revision);
-	if (!id || !text || !rationale.ok || !choices || !outcome.ok) return undefined;
+	const outcome = parseCountedOutcome(raw, raw.revision);
+	if (!validQuestionId(id) || !text || !rationale.ok || !choices || !outcome.ok) return undefined;
 	const question: Question = { id, revision: raw.revision, text, choices };
 	if (rationale.value !== undefined) question.rationale = rationale.value;
 	return isRecord(raw.row)
@@ -295,11 +323,14 @@ export function parseQuestionEntry(raw: unknown): QuestionEntry | undefined {
 
 /** Reject the entire list if any entry fails validation. */
 export function parseQuestionsPayload(raw: unknown): QuestionEntry[] | undefined {
-	if (!isRecord(raw) || !Array.isArray(raw.questions)) return undefined;
+	if (!isRecord(raw) || !Array.isArray(raw.questions) || raw.questions.length > 1024)
+		return undefined;
 	const entries: QuestionEntry[] = [];
+	const ids = new Set<string>();
 	for (const item of raw.questions) {
 		const entry = parseQuestionEntry(item);
-		if (!entry) return undefined;
+		if (!entry || ids.has(entry.question.id)) return undefined;
+		ids.add(entry.question.id);
 		entries.push(entry);
 	}
 	return entries;
@@ -592,6 +623,22 @@ export function outcomeFromReadback(
 		: { kind: 'conflict', outcome, question };
 }
 
+/**
+ * What a list that was read back says about a lost write. Only a recorded answer of the same
+ * revision settles it: a question that was replaced or closed since says nothing about the write,
+ * so that one stays unconfirmed.
+ */
+function settledByReadback(
+	entries: QuestionEntry[],
+	request: SubmitRequest
+): SubmitResult | undefined {
+	const matches = entries.filter((e) => e.question.id === request.questionId);
+	const entry = matches[0];
+	if (matches.length !== 1 || !entry?.nativeView) return undefined;
+	const found = outcomeFromReadback(entry, request);
+	return found?.kind === 'conflict' && found.outcome.state !== 'answered' ? undefined : found;
+}
+
 /** Read back server state after an ambiguous response without repeating the write. */
 async function recoverSubmitOutcome(
 	request: SubmitRequest,
@@ -604,10 +651,7 @@ async function recoverSubmitOutcome(
 		return res.error.kind === 'signin' ? { kind: 'unauthenticated' } : undefined;
 	}
 	if (res.kind !== 'ok') return undefined;
-	const matches = res.entries.filter((e) => e.question.id === request.questionId);
-	const entry = matches[0];
-	if (matches.length !== 1 || !entry?.nativeView) return undefined;
-	return outcomeFromReadback(entry, request);
+	return settledByReadback(res.entries, request);
 }
 
 /** Reconcile ambiguous writes while respecting cancellation and authentication. */

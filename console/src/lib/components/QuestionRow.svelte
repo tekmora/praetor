@@ -16,7 +16,7 @@ accessible polite live status, and authoritative server-confirmed settlement.
 	export type Question = QuestionShape;
 	export type SubmitRequest = SubmitRequestShape;
 	export type Outcome = OutcomeShape;
-	export type SubmitResult = SubmitResultShape;
+	export type SubmitResult = SubmitResultShape & { viewFailed?: boolean };
 
 	export type Props = {
 		question: Question;
@@ -26,10 +26,11 @@ accessible polite live status, and authoritative server-confirmed settlement.
 		authenticated: boolean;
 		/** Server-confirmed status supplied by the parent (e.g. after reconnect/refetch). */
 		outcome?: Outcome | null;
-		/** Called when an authoritative result belongs to the displayed question revision. */
-		onOutcome?: (outcome: Outcome, fresh?: Question) => void;
-		/** Called when submit reports the session is gone. Parent should set authenticated=false and re-auth. */
-		onAuthRequired?: () => void;
+		writing: boolean;
+		/** The store holds a write of this row that got no definitive reply. */
+		unconfirmed?: boolean;
+		/** Why the server did not take the last answer. */
+		refusal?: string | undefined;
 	};
 </script>
 
@@ -41,8 +42,9 @@ accessible polite live status, and authoritative server-confirmed settlement.
 		submit,
 		authenticated,
 		outcome: serverOutcome = null,
-		onOutcome,
-		onAuthRequired
+		writing,
+		unconfirmed = false,
+		refusal = undefined
 	}: Props = $props();
 
 	const uid = $props.id();
@@ -50,29 +52,30 @@ accessible polite live status, and authoritative server-confirmed settlement.
 	let root: HTMLElement | undefined = $state();
 	let statusEl: HTMLElement | undefined = $state();
 	let selectedId = $state<string | null>(null);
-	let pending = $state(false);
-	type Phase = 'idle' | 'failed' | 'auth';
+	let sending = $state(false);
+	const pending = $derived(sending || writing);
 	type SettledResult = Extract<SubmitResult, { kind: 'confirmed' | 'conflict' }>;
 
-	let phase = $state<Phase>('idle');
+	let authLost = $state(false);
 	let message = $state('');
 	let notice = $state('');
 	let localOutcome = $state<Outcome | null>(null);
 	let lastKey: string | undefined;
 	let mounted = true;
-	let activeController: AbortController | undefined;
 
 	const outcome = $derived(serverOutcome ?? localOutcome);
 	const selected = $derived(
 		selectedId !== null && question.choices.some((c) => c.id === selectedId) ? selectedId : null
 	);
 	const shown = $derived(outcome?.state === 'answered' ? outcome.choiceId : selected);
-	const locked = $derived(pending || outcome !== null || !authenticated || phase === 'auth');
+	const locked = $derived(pending || outcome !== null || !authenticated || authLost);
 	const cannotSubmit = $derived(
-		!authenticated || phase === 'auth' || outcome !== null || selected === null
+		!authenticated || authLost || outcome !== null || selected === null
 	);
-	const statusText = $derived(computeStatus(outcome, notice, message, authenticated, question));
-	const buttonLabel = $derived(computeButtonLabel(pending, phase));
+	const progress = $derived(computeProgress(message, pending, unconfirmed));
+	const lead = $derived([refusal, notice].filter(Boolean).join(' '));
+	const statusText = $derived(computeStatus(lead, outcome, progress, authenticated, question));
+	const buttonLabel = $derived(computeButtonLabel(pending, unconfirmed || authLost));
 
 	/** Use the choice label only when it belongs to the displayed question. */
 	function describeOutcome(q: Question, o: Outcome): string {
@@ -84,25 +87,33 @@ accessible polite live status, and authoritative server-confirmed settlement.
 		return 'This question changed. Load the latest version before answering.';
 	}
 
+	/** What to say about the answer while the server has named no outcome. */
+	function computeProgress(current: string, isPending: boolean, isUnconfirmed: boolean): string {
+		if (current) return current;
+		if (isPending) return 'Submitting your answer…';
+		return isUnconfirmed
+			? 'Could not confirm your answer. Retry checks the server before sending again.'
+			: '';
+	}
+
 	/** Prefer a confirmed result over transient progress or sign-in messages. */
 	function computeStatus(
+		first: string,
 		currentOutcome: Outcome | null,
-		currentNotice: string,
-		currentMessage: string,
+		currentProgress: string,
 		isAuth: boolean,
 		q: Question
 	): string {
-		if (currentOutcome) {
-			return [currentNotice, describeOutcome(q, currentOutcome)].filter(Boolean).join(' ');
-		}
-		if (currentMessage) return currentMessage;
-		return isAuth ? '' : 'Sign in to answer this question.';
+		const rest = currentOutcome
+			? describeOutcome(q, currentOutcome)
+			: currentProgress || (isAuth ? '' : 'Sign in to answer this question.');
+		return [first, rest].filter(Boolean).join(' ');
 	}
 
 	/** Distinguish a retry from the first attempt and an in-flight submission. */
-	function computeButtonLabel(isPending: boolean, currentPhase: Phase): string {
+	function computeButtonLabel(isPending: boolean, again: boolean): string {
 		if (isPending) return 'Submitting…';
-		return currentPhase === 'idle' ? 'Submit answer' : 'Retry';
+		return again ? 'Retry' : 'Submit answer';
 	}
 
 	/** Associate each option with its available explanatory text. */
@@ -116,7 +127,7 @@ accessible polite live status, and authoritative server-confirmed settlement.
 	/** Check focus before replacing controls so other rows keep focus. */
 	function rowHasFocus(el: HTMLElement | undefined): boolean {
 		if (!el) return false;
-		return el.contains(document.activeElement) || document.activeElement === document.body;
+		return el.contains(document.activeElement);
 	}
 
 	/** Only confirmed and conflicting responses carry a definitive outcome. */
@@ -131,7 +142,7 @@ accessible polite live status, and authoritative server-confirmed settlement.
 			if (lastKey !== undefined && key !== lastKey) {
 				localOutcome = null;
 				notice = '';
-				phase = 'idle';
+				authLost = false;
 				selectedId = null;
 				message = 'This question was updated. Review the options and choose again.';
 			}
@@ -143,31 +154,21 @@ accessible polite live status, and authoritative server-confirmed settlement.
 	$effect(() => {
 		if (authenticated) {
 			untrack(() => {
-				if (phase === 'auth') {
-					phase = 'idle';
+				if (authLost) {
+					authLost = false;
 					message = '';
 				}
 			});
 		}
 	});
 
-	// Abort any in-flight submission cleanly on unmount.
+	// Only the application owns the lifetime of a submission.
 	$effect(() => {
 		mounted = true;
 		return () => {
 			mounted = false;
-			activeController?.abort();
 		};
 	});
-
-	/** Clear feedback from the previous choice when the selection changes. */
-	function select(id: string): void {
-		selectedId = id;
-		if (phase === 'failed') {
-			phase = 'idle';
-			message = '';
-		}
-	}
 
 	// Selecting an option (including the recommended one) never submits.
 	// Enter inside the radio group must not trigger implicit form submission.
@@ -175,54 +176,53 @@ accessible polite live status, and authoritative server-confirmed settlement.
 		if (e.key === 'Enter') e.preventDefault();
 	}
 
-	/** Preserve the server result if a parent view cannot refresh. */
-	function notify(fn: (() => void) | undefined): string {
-		try {
-			fn?.();
-			return '';
-		} catch {
-			return ' Reload to refresh this view.';
-		}
+	/** The button may leave with the answer. Focus moved elsewhere meanwhile stays there. */
+	async function focusStatus(): Promise<void> {
+		await tick();
+		if (!rowHasFocus(root) && document.activeElement !== document.body) return;
+		if (mounted) statusEl?.focus();
+	}
+
+	/** What the row says when its question was replaced before the reply arrived. */
+	function describeReplaced(refused: boolean): string {
+		return refused
+			? 'This question was updated. Review the options and choose again.'
+			: 'The question changed while submitting. Review the latest version.';
 	}
 
 	/** Apply a result only to the mounted revision that sent the answer. */
-	async function applyOutcome(result: SettledResult, sent: SubmitRequest): Promise<void> {
-		const current = question.id === sent.questionId && question.revision === sent.revision;
+	async function applyOutcome(
+		result: SettledResult,
+		sent: SubmitRequest,
+		hadFocus: boolean
+	): Promise<void> {
 		if (!mounted) return;
-		if (!current) {
-			message = 'The question changed while submitting. Review the latest version.';
-			return;
+		if (question.id === sent.questionId && question.revision === sent.revision) {
+			notice = result.viewFailed ? 'Reload to refresh this view.' : '';
+			localOutcome = result.viewFailed ? result.outcome : null;
+			message = '';
+		} else {
+			message = describeReplaced(refusal !== undefined);
 		}
-		const syncNotice = notify(() =>
-			onOutcome?.(result.outcome, result.kind === 'conflict' ? result.question : undefined)
-		);
-		const hadFocus = rowHasFocus(root);
-		notice =
-			result.kind === 'conflict'
-				? 'Your answer was not applied because the server state changed.'
-				: '';
-		notice = (notice + syncNotice).trim();
-		localOutcome = result.outcome;
-		message = '';
-		if (hadFocus) {
-			await tick();
-			if (mounted) statusEl?.focus();
-		}
+		if (hadFocus) await focusStatus();
 	}
 
 	/** Separate recoverable submission errors from definitive outcomes. */
-	async function settle(result: SubmitResult, sent: SubmitRequest): Promise<void> {
+	async function settle(
+		result: SubmitResult,
+		sent: SubmitRequest,
+		hadFocus: boolean
+	): Promise<void> {
 		if (!mounted) return;
 		if (result.kind === 'unauthenticated') {
-			phase = 'auth';
+			authLost = true;
 			message = 'Your session has ended. Sign in again to answer.';
-			message += notify(onAuthRequired);
 			return;
 		}
 		if (!isSettledResult(result)) {
 			throw new Error('unrecognized submit result');
 		}
-		await applyOutcome(result, sent);
+		await applyOutcome(result, sent, hadFocus);
 	}
 
 	/** Capture the selected revision before yielding to the network. */
@@ -236,29 +236,23 @@ accessible polite live status, and authoritative server-confirmed settlement.
 			revision: question.revision,
 			choiceId
 		};
-		const controller = new AbortController();
-		activeController = controller;
-		pending = true;
-		phase = 'idle';
-		message = 'Submitting your answer…';
+		// Read before the send: the reply can remove the button that holds the focus.
+		const hadFocus = rowHasFocus(root);
+		sending = true;
+		authLost = false;
+		message = '';
 		try {
-			const result = await submit(sent, controller.signal);
-			await settle(result, sent);
-		} catch {
-			if (mounted && question.id === sent.questionId && question.revision === sent.revision) {
-				phase = 'failed';
-				message =
-					'Could not confirm your answer. Retry checks the server before sending again.';
-			}
+			// When the reply is lost the store keeps the attempt, and the row gets it back as `unconfirmed`.
+			const result = await submit(sent).catch(() => undefined);
+			if (result) await settle(result, sent, hadFocus);
 		} finally {
-			if (activeController === controller) activeController = undefined;
-			if (mounted) pending = false;
+			if (mounted) sending = false;
 		}
 	}
 </script>
 
 <article
-	class="q"
+	class="q framed"
 	data-question-id={question.id}
 	bind:this={root}
 	aria-labelledby="{uid}-q"
@@ -269,7 +263,7 @@ accessible polite live status, and authoritative server-confirmed settlement.
 			disabled={locked}
 			aria-describedby={question.rationale ? `${uid}-why` : undefined}
 		>
-			<legend id="{uid}-q">{question.text}</legend>
+			<legend id="{uid}-q"><bdi>{question.text}</bdi></legend>
 			{#if question.rationale}
 				<p class="why" id="{uid}-why">{question.rationale}</p>
 			{/if}
@@ -286,13 +280,13 @@ accessible polite live status, and authoritative server-confirmed settlement.
 						name="{uid}-choice"
 						value={c.id}
 						checked={shown === c.id}
-						onchange={() => select(c.id)}
+						onchange={() => (selectedId = c.id)}
 						onkeydown={blockImplicitSubmit}
 						aria-labelledby="{base}-l"
 						aria-describedby={choiceDescribedBy(base, c)}
 					/>
 					<span class="body">
-						<span class="name" id="{base}-l">{c.label}</span>
+						<span class="name" id="{base}-l"><bdi>{c.label}</bdi></span>
 						{#if c.recommended}<span class="badge" id="{base}-r">Recommended</span>{/if}
 						{#if c.description}<span class="desc" id="{base}-d">{c.description}</span
 							>{/if}
@@ -330,13 +324,7 @@ accessible polite live status, and authoritative server-confirmed settlement.
 
 <style>
 	.q {
-		min-width: 0;
 		max-inline-size: 48rem;
-		padding: var(--space-3) var(--space-4);
-		background: var(--color-card);
-		color: var(--color-card-foreground);
-		border: 1px solid var(--color-border);
-		border-radius: var(--radius-card);
 	}
 
 	fieldset {

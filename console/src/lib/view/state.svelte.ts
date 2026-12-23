@@ -1,6 +1,8 @@
 // Per-viewer view state: open tab, search, filters, expanded cards and scroll positions.
 // Tab, search and filters go to the URL (shareable, survive reload); everything also goes to
-// local storage. Live data updates never touch this object.
+// local storage. One exception: a search edited on Decisions may quote a private question, so it
+// stays in memory, out of both, until the search box is empty. Live data updates never touch this
+// object.
 import { CARD_STATES, CARD_WHERES, type CardState, type CardWhere } from '#lib/data/types.ts';
 import type { SafeStorage } from './storage.ts';
 
@@ -143,6 +145,8 @@ export class ViewState {
 	expanded = $state<string[]>([]);
 	scroll = $state<Partial<Record<Tab, number>>>({});
 	readonly #io: ViewIO;
+	/** Set by an edit on Decisions; holds until the search box is empty. */
+	#privateSearch = false;
 
 	constructor(io: ViewIO) {
 		this.#io = io;
@@ -165,11 +169,15 @@ export class ViewState {
 	}
 
 	setFilter<K extends keyof Filters>(key: K, value: Filters[K]): void {
+		if (key === 'q') {
+			this.#privateSearch = value !== '' && (this.#privateSearch || this.tab === 'decisions');
+		}
 		this.filters = { ...this.filters, [key]: value };
 		this.#save(true);
 	}
 
 	clearFilters(): void {
+		this.#privateSearch = false;
 		this.filters = { ...DEFAULT_FILTERS };
 		this.#save(true);
 	}
@@ -190,13 +198,14 @@ export class ViewState {
 	}
 
 	#save(url: boolean): void {
+		const filters = this.#privateSearch ? { ...this.filters, q: '' } : this.filters;
 		const stored: Stored = {
 			tab: this.tab,
-			filters: this.filters,
+			filters,
 			expanded: this.expanded,
 			scroll: this.scroll
 		};
 		this.#io.storage.set(STORAGE_KEY, JSON.stringify(stored));
-		if (url) this.#io.writeUrl?.(toQuery(this.tab, this.filters));
+		if (url) this.#io.writeUrl?.(toQuery(this.tab, filters));
 	}
 }

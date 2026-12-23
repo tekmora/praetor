@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Lusoris <lusoris@proton.me>
 // SPDX-License-Identifier: EUPL-1.2
-import { QuestionsStore } from './questions.svelte.ts';
-import { expect, test, vi } from 'vitest';
+import { QuestionsStore, WITHDRAWN_POLL_MS } from './questions.svelte.ts';
+import { afterEach, expect, test, vi } from 'vitest';
 import {
 	QUESTIONS_URL,
 	answerUrl,
@@ -25,6 +25,10 @@ const sampleQuestion: Question = {
 		{ id: 'win-b', label: 'Window B', description: 'Runs immediately.' }
 	]
 };
+
+afterEach(() => {
+	vi.useRealTimers();
+});
 
 /** Encode test replies with the wire format used by the console. */
 function jsonResponse(body: unknown, status = 200): Response {
@@ -483,7 +487,7 @@ test.each([
 	expect(methods).toEqual(['POST', 'GET']);
 });
 
-test('a new native revision after response loss requires another selection', async () => {
+test('a new native revision after response loss leaves the lost answer unconfirmed', async () => {
 	const revision = '8'.repeat(64);
 	const fresh = {
 		...canonicalQuestion,
@@ -492,11 +496,7 @@ test('a new native revision after response loss requires another selection', asy
 		row: { questionId: canonicalId, currentRevision: revision, state: 'pending' }
 	};
 	const { result, methods } = await lostResponse([fresh]);
-	expect(await result).toMatchObject({
-		kind: 'conflict',
-		outcome: { state: 'revised', revision },
-		question: { id: canonicalId, revision }
-	});
+	await expect(result).rejects.toThrow();
 	expect(methods).toEqual(['POST', 'GET']);
 });
 
@@ -613,4 +613,353 @@ test('retry waits for a unique pending row before issuing a new write', async ()
 	pending = true;
 	await expect(store.submit(request)).resolves.toMatchObject({ kind: 'confirmed' });
 	expect(methods).toEqual(['POST', 'GET', 'GET', 'GET', 'POST']);
+});
+
+const sampleRequest = {
+	questionId: sampleQuestion.id,
+	revision: sampleQuestion.revision,
+	choiceId: 'win-a'
+};
+
+test('a legacy pending row permits a retry only after a fresh read', async () => {
+	const methods: string[] = [];
+	let writes = 0;
+	const store = new QuestionsStore({
+		/** Simulate a transient failure and a subsequent authoritative legacy read. */
+		fetchImpl: async (_url, init) => {
+			methods.push(init?.method ?? 'GET');
+			if (init?.method !== 'POST') return jsonResponse({ questions: [sampleQuestion] });
+			if (++writes === 1) return new Response(null, { status: 503 });
+			return jsonResponse({
+				state: 'answered',
+				revision: sampleQuestion.revision,
+				choiceId: 'win-a'
+			});
+		}
+	});
+	await expect(store.submit(sampleRequest)).rejects.toThrow();
+	expect(store.unconfirmed).toBe(true);
+	await expect(store.submit(sampleRequest)).resolves.toMatchObject({ kind: 'confirmed' });
+	expect(methods).toEqual(['POST', 'GET', 'GET', 'POST']);
+	expect(store.unconfirmed).toBe(false);
+});
+
+test('a fresh question cannot inherit an old answer even when a choice ID is reused', async () => {
+	const fresh = { ...sampleQuestion, revision: 'rev-02' };
+	const store = new QuestionsStore({
+		fetchImpl: async (_url, init) =>
+			init?.method === 'POST'
+				? jsonResponse(
+						{
+							state: 'answered',
+							revision: sampleQuestion.revision,
+							choiceId: 'win-a',
+							question: fresh
+						},
+						409
+					)
+				: jsonResponse({ questions: [sampleQuestion] })
+	});
+	await store.refresh();
+	await store.submit({ ...sampleRequest, choiceId: 'win-b' });
+	expect(store.items).toEqual([fresh]);
+	expect(store.outcomeFor(fresh)).toBeNull();
+});
+
+test('the next authoritative pending row clears a local confirmation', async () => {
+	const store = new QuestionsStore({
+		fetchImpl: async (_url, init) =>
+			init?.method === 'POST'
+				? jsonResponse(canonicalConfirmed)
+				: jsonResponse({
+						questions: [
+							{
+								...canonicalQuestion,
+								state: 'pending',
+								row: {
+									questionId: canonicalId,
+									currentRevision: canonicalRevision,
+									state: 'pending'
+								}
+							}
+						]
+					})
+	});
+	await store.refresh();
+	await store.submit({
+		questionId: canonicalId,
+		revision: canonicalRevision,
+		choiceId: canonicalChoiceId
+	});
+	expect(store.outcomeFor(store.items[0]!)?.state).toBe('answered');
+	await store.refresh();
+	expect(store.outcomeFor(store.items[0]!)).toBeNull();
+});
+
+test.each(['constructor', 'toString', '__proto__'])(
+	'ordinary ID %s does not inherit an outcome',
+	(id) => {
+		const store = new QuestionsStore();
+		expect(store.outcomeFor({ ...sampleQuestion, id })).toBeNull();
+	}
+);
+
+test.each(['.', '..', 'z'.repeat(129)])(
+	'invalid path segment refused by listing and POST: %s',
+	async (id) => {
+		expect(() => answerUrl(id)).toThrow();
+		const result = await fetchQuestions({
+			fetchImpl: async () => jsonResponse({ questions: [{ ...sampleQuestion, id }] })
+		});
+		expect(result.kind).toBe('error');
+	}
+);
+
+test('duplicate questions and excessive choice lists cannot be rendered', async () => {
+	const choices = Array.from({ length: 33 }, (_, i) => ({ id: String(i), label: 'choice' }));
+	for (const questions of [[sampleQuestion, sampleQuestion], [{ ...sampleQuestion, choices }]]) {
+		const result = await fetchQuestions({ fetchImpl: async () => jsonResponse({ questions }) });
+		expect(result.kind).toBe('error');
+	}
+});
+
+test.each(['abort', 'requireSignin'] as const)(
+	'application %s cancels outstanding writes and ignores late replies',
+	async (stop) => {
+		const reply = Promise.withResolvers<Response>();
+		let signal: AbortSignal | undefined;
+		const store = new QuestionsStore({
+			/** Keep the response pending until after store disposal. */
+			fetchImpl: async (_url, init) => {
+				signal = init?.signal ?? undefined;
+				return reply.promise;
+			}
+		});
+		const pending = store.submit(sampleRequest);
+		store[stop]();
+		expect(signal?.aborted).toBe(true);
+		reply.resolve(
+			jsonResponse({ state: 'answered', revision: sampleQuestion.revision, choiceId: 'win-a' })
+		);
+		await expect(pending).rejects.toThrow();
+		expect(store.outcomeFor(sampleQuestion)).toBeNull();
+	}
+);
+
+/** Load one list into a fresh store and say whether it was taken. */
+async function loaded(questions: unknown[]) {
+	const store = new QuestionsStore({ fetchImpl: async () => jsonResponse({ questions }) });
+	await store.refresh();
+	return { store, result: store.error?.kind ?? 'ok' };
+}
+
+/** Questions with distinct IDs. */
+const many = (n: number) =>
+	Array.from({ length: n }, (_, i) => ({ ...sampleQuestion, id: `q-${i}` }));
+
+/** Choices with distinct IDs. */
+const choiceList = (n: number) =>
+	Array.from({ length: n }, (_, i) => ({ id: String(i), label: 'choice' }));
+
+test.each([
+	[1024, 'ok'],
+	[1025, 'invalid']
+])('a list of %i questions is %s', async (count, expected) => {
+	const { store, result } = await loaded(many(count));
+	expect(result).toBe(expected);
+	expect(store.items).toHaveLength(expected === 'ok' ? count : 0);
+});
+
+test.each([
+	[32, 'ok'],
+	[33, 'invalid']
+])('a question with %i choices is %s', async (count, expected) => {
+	const { result } = await loaded([{ ...sampleQuestion, choices: choiceList(count) }]);
+	expect(result).toBe(expected);
+});
+
+test.each([
+	[128, 'ok'],
+	[129, 'invalid']
+])('an ID of %i characters is %s', async (length, expected) => {
+	const { result } = await loaded([{ ...sampleQuestion, id: 'z'.repeat(length) }]);
+	expect(result).toBe(expected);
+});
+
+test.each([
+	['question text', (t: string) => ({ ...sampleQuestion, text: t })],
+	['rationale', (t: string) => ({ ...sampleQuestion, rationale: t })],
+	['choice label', (t: string) => ({ ...sampleQuestion, choices: [{ id: 'a', label: t }] })],
+	[
+		'choice description',
+		(t: string) => ({ ...sampleQuestion, choices: [{ id: 'a', label: 'A', description: t }] })
+	]
+])('the %s takes 100,000 characters and no more', async (_field, build) => {
+	expect((await loaded([build('x'.repeat(100_000))])).result).toBe('ok');
+	expect((await loaded([build('x'.repeat(100_001))])).result).toBe('invalid');
+});
+
+test.each(['__proto__', 'constructor', 'toString'])(
+	'a listed question with ID %s keeps its own outcome and inherits none',
+	async (id) => {
+		const outcome = { state: 'answered', choiceId: 'win-a', revision: 'rev-01' };
+		const answered = await loaded([{ ...sampleQuestion, id, outcome }]);
+		expect(answered.store.outcomeFor(answered.store.items[0]!)).toEqual(outcome);
+		const open = await loaded([{ ...sampleQuestion, id }]);
+		expect(open.store.outcomeFor(open.store.items[0]!)).toBeNull();
+	}
+);
+
+/** A recorded answer for one revision of the sample question. */
+const answeredAt = (revision: string) => ({
+	state: 'answered' as const,
+	choiceId: 'win-a',
+	revision
+});
+
+test('a recorded answer is not shown for another revision', async () => {
+	const { store } = await loaded([{ ...sampleQuestion, outcome: answeredAt('rev-01') }]);
+	expect(store.outcomeFor(sampleQuestion)).toEqual(answeredAt('rev-01'));
+	expect(store.outcomeFor({ ...sampleQuestion, revision: 'rev-02' })).toBeNull();
+});
+
+test('an answer the server holds for another revision is not recorded for this one', async () => {
+	const store = new QuestionsStore({
+		fetchImpl: async (_url, init) =>
+			init?.method === 'POST'
+				? jsonResponse(answeredAt('rev-02'), 409)
+				: jsonResponse({ questions: [sampleQuestion] })
+	});
+	await store.refresh();
+	await expect(store.submit(sampleRequest)).resolves.toMatchObject({ kind: 'conflict' });
+	expect(store.outcomeFor(store.items[0]!)).toBeNull();
+});
+
+test('a late reply for a replaced revision changes nothing on screen', async () => {
+	const current = { ...sampleQuestion, revision: 'rev-03', outcome: answeredAt('rev-03') };
+	const { store } = await loaded([current]);
+	const shown = store.items[0]!;
+	store.recordOutcome(shown.id, 'rev-01', answeredAt('rev-01'));
+	expect(store.outcomeFor(shown)).toEqual(answeredAt('rev-03'));
+	const between = { ...sampleQuestion, revision: 'rev-02' };
+	store.recordOutcome(shown.id, 'rev-01', { state: 'revised', revision: 'rev-02' }, between);
+	expect(store.items[0]!.revision).toBe('rev-03');
+});
+
+/** A list service whose status the test sets, with a count of the reads made. */
+function pacedService() {
+	vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+	const service = {
+		status: 200,
+		reads: 0,
+		onRead: () => {},
+		reply: (): Promise<Response> => Promise.reject(new TypeError('lost'))
+	};
+	const store = new QuestionsStore({
+		fetchImpl: async (_url, init) => {
+			if (init?.method === 'POST') return service.reply();
+			service.reads++;
+			service.onRead();
+			return service.status === 200
+				? jsonResponse({ questions: [sampleQuestion] })
+				: new Response('', { status: service.status });
+		}
+	});
+	return { service, store };
+}
+
+/** A store that has shown a list and then met a 404. */
+async function withdrawnStore() {
+	const paced = pacedService();
+	await paced.store.refresh();
+	paced.service.status = 404;
+	await paced.store.refresh();
+	return paced;
+}
+
+test('notices about a withdrawn service lead to one read in five minutes', async () => {
+	const { service, store } = await withdrawnStore();
+	const start = service.reads;
+	await store.poll();
+	await store.poll();
+	expect(service.reads - start).toBe(0);
+	service.onRead = () => void store.poll();
+	await vi.advanceTimersByTimeAsync(WITHDRAWN_POLL_MS);
+	expect(service.reads - start).toBe(1);
+	await vi.advanceTimersByTimeAsync(WITHDRAWN_POLL_MS - 1);
+	expect(service.reads - start).toBe(1);
+	await vi.advanceTimersByTimeAsync(1);
+	expect(service.reads - start).toBe(2);
+	store.abort();
+	await vi.advanceTimersByTimeAsync(WITHDRAWN_POLL_MS);
+	expect(service.reads - start).toBe(2);
+});
+
+test('notices during every read give four reads at once and one later', async () => {
+	const { service, store } = pacedService();
+	await store.refresh();
+	const start = service.reads;
+	service.onRead = () => void store.poll();
+	await store.poll();
+	expect(service.reads - start).toBe(4);
+	service.onRead = () => {};
+	await vi.advanceTimersByTimeAsync(60_000);
+	expect(service.reads - start).toBe(5);
+	await vi.advanceTimersByTimeAsync(60_000);
+	expect(service.reads - start).toBe(5);
+	store.abort();
+});
+
+test.each([401, 503])('HTTP %i ends the slow reading of a withdrawn service', async (status) => {
+	const { service, store } = await withdrawnStore();
+	await vi.advanceTimersByTimeAsync(WITHDRAWN_POLL_MS);
+	service.status = status;
+	await store.poll();
+	service.status = 200;
+	const start = service.reads;
+	await vi.advanceTimersByTimeAsync(60_000);
+	await store.poll();
+	expect(service.reads - start).toBe(1);
+	store.abort();
+});
+
+test.each([
+	['confirming', 200, { state: 'answered', choiceId: 'win-a', revision: 'rev-01' }],
+	['signed-out', 401, {}]
+])('a %s reply to an answer ends the slow reading', async (_name, status, body) => {
+	const { service, store } = pacedService();
+	await store.refresh();
+	const gate = Promise.withResolvers<Response>();
+	service.reply = () => gate.promise;
+	const sent = store.submit(sampleRequest);
+	service.status = 404;
+	await store.refresh();
+	gate.resolve(jsonResponse(body, status));
+	await sent;
+	service.status = 200;
+	const start = service.reads;
+	await store.poll();
+	expect(service.reads - start).toBe(1);
+	store.abort();
+});
+
+test('a write that cuts a running read short reads again', async () => {
+	let hold = false;
+	let held = 0;
+	const store = new QuestionsStore({
+		fetchImpl: async (_url, init) => {
+			if (init?.method === 'POST')
+				return jsonResponse({ state: 'answered', choiceId: 'win-a', revision: 'rev-01' });
+			if (!hold) return jsonResponse({ questions: [sampleQuestion] });
+			held++;
+			return new Promise<Response>(() => {});
+		}
+	});
+	await store.refresh();
+	hold = true;
+	void store.poll();
+	expect(held).toBe(1);
+	await store.submit(sampleRequest);
+	expect(held).toBe(2);
+	store.abort();
 });

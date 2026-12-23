@@ -11,6 +11,7 @@ import {
 	filterSessions
 } from './data/select.ts';
 import { ConsoleData } from './data/store.svelte.ts';
+import type { DataFile } from './data/types.ts';
 import { intervalFromSeconds, startLive, type LiveMode, type LiveState } from './data/live.ts';
 import { browserStorage, type SafeStorage } from './view/storage.ts';
 import { ViewState, type Filters, type Tab } from './view/state.svelte.ts';
@@ -84,21 +85,25 @@ export class ConsoleApp {
 
 	/** Refresh both sources together when the operator requests an update. */
 	async refresh(): Promise<void> {
-		await Promise.all([this.data.refresh(), this.questions.refresh()]);
+		await Promise.all([this.readFiles(), this.questions.refresh()]);
+	}
+
+	/** Read public files. A sign-out that one of them shows takes the private questions along. */
+	async readFiles(names?: readonly DataFile[]): Promise<void> {
+		await this.data.refresh(names);
+		if (this.data.signinRequired && this.questions.authenticated) this.questions.requireSignin();
 	}
 
 	start(params: URLSearchParams): () => void {
 		this.view.restore(params);
-		const first = this.data.refresh();
+		const first = this.readFiles();
 		void first.then(() => this.restoreScroll());
 		void this.questions.refresh();
 		const stopLive = startLive({
-			/** Poll private questions with status updates unless the endpoint is absent. */
+			/** Read private questions with status updates; the store paces and queues those reads. */
 			refresh: (names) => {
-				void this.data.refresh(names);
-				if (names.includes('status') && !this.questions.absent) {
-					void this.questions.refresh();
-				}
+				void this.readFiles(names);
+				if (names.includes('status')) void this.questions.poll();
 			},
 			eventsUrl: this.#options.eventsUrl,
 			intervalMs: intervalFromSeconds(this.#options.refreshSeconds),

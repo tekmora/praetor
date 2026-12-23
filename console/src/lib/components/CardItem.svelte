@@ -23,7 +23,7 @@ the view state (by card id), so a live data update keeps it open.
 	);
 </script>
 
-<article class="card" id={base} data-card-id={card.id} aria-labelledby={`${base}-title`}>
+<article class="card framed" id={base} data-card-id={card.id} aria-labelledby={`${base}-title`}>
 	<header>
 		<button
 			type="button"
@@ -71,13 +71,7 @@ the view state (by card id), so a live data update keeps it open.
 
 <style>
 	.card {
-		min-width: 0;
 		overflow-wrap: anywhere;
-		background: var(--color-card);
-		color: var(--color-card-foreground);
-		border: 1px solid var(--color-border);
-		border-radius: var(--radius-card);
-		padding: var(--space-3) var(--space-4);
 	}
 
 	header {
