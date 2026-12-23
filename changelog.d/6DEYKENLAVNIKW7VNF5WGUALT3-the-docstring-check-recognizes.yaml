@@ -1,0 +1,3 @@
+type: fixed
+title: The docstring check finds the comment above a function whose parameter list wraps over several lines, in the C family, Java, Kotlin, Swift, Rust, JavaScript, TypeScript and Svelte
+issue: '#1872'
