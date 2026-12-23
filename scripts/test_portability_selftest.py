@@ -506,29 +506,27 @@ class PortabilityDriver(unittest.TestCase):
         self.assertNotIn("::warning", output)
 
 
-# A child that counts its attempts in the file argv[1] names, prints one line to each stream,
-# kills itself with SIGTERM on its first argv[2] attempts and then exits with code argv[3].
-STUB_CHILD = textwrap.dedent("""
+# How each stub child starts: it counts its attempts in the file argv[1] names.
+COUNT_ATTEMPTS = textwrap.dedent("""
     import os, signal, sys
     from pathlib import Path
     count = Path(sys.argv[1])
     attempt = len(count.read_text()) + 1 if count.exists() else 1
     count.write_text("x" * attempt)
+""")
+# A child that prints one line to each stream, kills itself with SIGTERM on its first argv[2]
+# attempts and then exits with code argv[3].
+STUB_CHILD = COUNT_ATTEMPTS + textwrap.dedent("""
     print(f"out {attempt}", flush=True)
     print(f"err {attempt}", file=sys.stderr, flush=True)
     if attempt <= int(sys.argv[2]):
         os.kill(os.getpid(), signal.SIGTERM)
     sys.exit(int(sys.argv[3]))
 """)
-# A child that counts its attempts in the file argv[1] names, echoes its standard input, kills
-# itself with SIGTERM on its first attempt and then exits 0 only when standard input was not
-# empty: the scope bridge, which reads its payload from standard input, behaves this way.
-STDIN_CHILD = textwrap.dedent("""
-    import os, signal, sys
-    from pathlib import Path
-    count = Path(sys.argv[1])
-    attempt = len(count.read_text()) + 1 if count.exists() else 1
-    count.write_text("x" * attempt)
+# A child that echoes its standard input, kills itself with SIGTERM on its first attempt and then
+# exits 0 only when standard input was not empty: the scope bridge, which reads its payload from
+# standard input, behaves this way.
+STDIN_CHILD = COUNT_ATTEMPTS + textwrap.dedent("""
     data = sys.stdin.read()
     print(f"read {data!r}", flush=True)
     if attempt == 1:
