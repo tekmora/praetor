@@ -1,0 +1,3 @@
+type: fixed
+title: A waiting step whose own lower builder limit is reached no longer keeps slots from the steps behind it; one slot at most stays empty, while such a step is one builder away from its turn
+issue: '#2166'

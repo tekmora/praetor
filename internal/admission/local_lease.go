@@ -64,8 +64,8 @@ func localLeaseOwnerPID(marker string) (int, bool) {
 }
 
 // WaitLocal waits for host headroom and a builder slot in the same polling loop, in line:
-// it holds a queue ticket for its whole wait, and a free slot goes to the oldest waiting
-// ticket first (local_queue.go). On success the caller owns release until its step finishes,
+// it holds a queue ticket for its whole wait, and a free slot goes to the first waiting
+// ticket that can take it (local_queue.go). On success the caller owns release until its step finishes,
 // and any ticket cleanup failure goes to the admission log.
 func (w Waiter) WaitLocal(ctx context.Context, label string, limit int) (Verdict, func() error, error) {
 	if err := CheckLocalPlatform(); err != nil {
@@ -78,7 +78,7 @@ func (w Waiter) WaitLocal(ctx context.Context, label string, limit int) (Verdict
 	// so joining never stretches the wait past MaxWait (TestLocalBuilderCap_LockDeadline).
 	ctx, cancel := context.WithTimeout(ctx, w.MaxWait)
 	defer cancel()
-	ticket, err := joinLocalQueue(ctx, time.Now())
+	ticket, err := joinLocalQueue(ctx, time.Now(), limit)
 	if err != nil {
 		return Verdict{}, nil, fmt.Errorf("admission %s: queue ticket: %w", label, err)
 	}
@@ -136,11 +136,11 @@ func (w Waiter) localRead(limit int, ticket *localTicket, release *func() error)
 }
 
 // localBusyReason names a held slot: the builders busy and, when slots are free but owed,
-// the earlier waiters going first.
+// the waiters ahead in the queue.
 func localBusyReason(count, ahead, limit int) string {
 	reason := fmt.Sprintf("admit: local builders %d of %d busy", count, limit)
 	if ahead > 0 {
-		reason += fmt.Sprintf("; %d earlier waiters first", ahead)
+		reason += fmt.Sprintf("; %d waiters ahead in the queue", ahead)
 	}
 	return reason
 }

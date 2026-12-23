@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,9 +28,10 @@ import (
 // so a waiter that had waited an hour was refused while steps that asked later started. Each waiter now holds a ticket
 // in the first local lease root for its whole wait: a file named by its request time (so name order is queue order),
 // locked by the waiting process (a dead waiter's ticket is found unlocked and removed, like a stale lease). A free slot
-// goes only to the oldest waiting tickets, as many as there are free slots. A waiter whose own host check fails (its
+// goes to the oldest waiting ticket that can take it (mayStart). A waiter whose own host check fails (its
 // memory or swap bound) parks its ticket, keeping name and lock, so it holds no one up, and takes its place back by
-// its request time once its check passes.
+// its request time once its check passes. A ticket also names its waiter's own builder limit (--max-local-builders): while
+// that many builders run, the waiter can take no slot.
 //
 // Fair share (PR 2105): a ticket names its session's hashed key (session_key.go) and a granted lease keeps the key in a
 // sidecar, so the queue ranks in two tiers before request time: tickets of sessions that hold no local lease first,
@@ -80,8 +82,8 @@ func (t *localTicket) leave() error {
 	return errors.Join(removeErr, t.unlock())
 }
 
-// joinLocalQueue places a waiting ticket for this process, named by now, in the first local lease root.
-func joinLocalQueue(ctx context.Context, now time.Time) (*localTicket, error) {
+// joinLocalQueue places a waiting ticket for this process, named by now and its builder limit, in the first local lease root.
+func joinLocalQueue(ctx context.Context, now time.Time, limit int) (*localTicket, error) {
 	ctx, cancel := context.WithTimeout(ctx, leaseIOTimeout)
 	defer cancel()
 	var ticket *localTicket
@@ -90,7 +92,7 @@ func joinLocalQueue(ctx context.Context, now time.Time) (*localTicket, error) {
 			return fmt.Errorf("executor %s: no lease directory", localExecutor)
 		}
 		var err error
-		ticket, err = createWaitTicket(roots[0], now, currentSessionKey())
+		ticket, err = createWaitTicket(roots[0], now, limit, currentSessionKey())
 		return err
 	})
 	if err != nil && ticket != nil {
@@ -99,10 +101,10 @@ func joinLocalQueue(ctx context.Context, now time.Time) (*localTicket, error) {
 	return ticket, err
 }
 
-// createWaitTicket creates and locks a ticket file named <request time in ns>-<pid>-<random>-<session>.wait, where
-// <session> is ticketSessionPrefix and the hashed session key, or unkeyedTicketSession; the request time still leads, so
-// name order stays request order.
-func createWaitTicket(root *os.Root, now time.Time, session string) (*localTicket, error) {
+// createWaitTicket creates and locks a ticket file named <request time in ns>-<pid>-<random>-<limit>-<session>.wait, where
+// <limit> is ticketLimitPrefix and the waiter's builder limit, and <session> is ticketSessionPrefix and the hashed session
+// key, or unkeyedTicketSession; the request time still leads, so name order stays request order.
+func createWaitTicket(root *os.Root, now time.Time, limit int, session string) (*localTicket, error) {
 	if !validSessionKey(session) {
 		return nil, fmt.Errorf("executor %s: queue ticket: malformed session key", localExecutor)
 	}
@@ -114,7 +116,7 @@ func createWaitTicket(root *os.Root, now time.Time, session string) (*localTicke
 	if session != "" {
 		segment = ticketSessionPrefix + session
 	}
-	base := fmt.Sprintf("%020d-%d-%s-%s", now.UnixNano(), os.Getpid(), hex.EncodeToString(token[:]), segment)
+	base := fmt.Sprintf("%020d-%d-%s-%s%d-%s", now.UnixNano(), os.Getpid(), hex.EncodeToString(token[:]), ticketLimitPrefix, limit, segment)
 	unlock, busy, err := util.LockPrivateFile(root, base+waitTicketSuffix, os.O_RDWR|os.O_CREATE|os.O_EXCL, "executor "+localExecutor+" queue")
 	if err != nil {
 		return nil, fmt.Errorf("executor %s: queue ticket: %w", localExecutor, err)
@@ -136,7 +138,65 @@ const (
 	ticketSessionPrefix = "s"
 	// unkeyedTicketSession is the last name segment of a ticket without a session key.
 	unkeyedTicketSession = "u"
+	// ticketLimitPrefix leads the name segment before it, which carries the waiter's builder limit.
+	ticketLimitPrefix = "b"
 )
+
+// ticketLimit returns the builder limit a ticket name carries, or 0 for a ticket of a release that wrote none. Such a name
+// has the random token in that place: eight hex digits, which a b and seven decimal digits can be, but no limit is that high.
+func ticketLimit(name string) int {
+	segments := strings.Split(name, "-")
+	if len(segments) < 2 {
+		return 0
+	}
+	digits, ok := strings.CutPrefix(segments[len(segments)-2], ticketLimitPrefix)
+	limit, err := strconv.Atoi(digits)
+	if !ok || err != nil || limit < 1 || limit > maxExecutorLeaseFiles || strconv.Itoa(limit) != digits {
+		return 0
+	}
+	return limit
+}
+
+// ticketLimits returns the builder limit of each ticket (ticketLimit).
+func ticketLimits(names []string) []int {
+	limits := make([]int, len(names))
+	for i, name := range names {
+		limits[i] = ticketLimit(name)
+	}
+	return limits
+}
+
+// turnsInOrder returns the places in limits, the builder limits of waiting tickets in queue order, that start while count
+// builders run when each of them takes its turn in that order. A ticket whose own limit is reached by then has no turn. One
+// slot is held beyond that: a ticket with top, the highest limit of all that wait, leaves the last slot below its limit to a
+// ticket before it that is one builder away from its own turn. That slot stays empty until the next builder ends, or a steady
+// line of tickets with the highest limit would keep the count above the other's for good. A limit of 0 is the ticket of an
+// earlier release, which names none and has a turn in any case, as that release counted it.
+func turnsInOrder(limits []int, count, top int) []int {
+	var turns, reached []int
+	for place, own := range limits {
+		running := count + len(turns)
+		switch {
+		case own > 0 && own <= running:
+			reached = append(reached, own)
+		case own == top && own == running+1 && slices.Contains(reached, running):
+		default:
+			turns = append(turns, place)
+		}
+	}
+	return turns
+}
+
+// mayStart reports whether the ticket at place may start now, before the ones ahead of it: it has a turn when each takes its
+// own in queue order, and each of those ahead keeps its turn when one more builder runs. limits holds every waiting ticket.
+func mayStart(limits []int, place, count int) bool {
+	top := slices.Max(limits)
+	now, then := turnsInOrder(limits[:place+1], count, top), turnsInOrder(limits[:place], count+1, top)
+	if !slices.Contains(now, place) {
+		return false
+	}
+	return !slices.ContainsFunc(now[:len(now)-1], func(ahead int) bool { return !slices.Contains(then, ahead) })
+}
 
 // ticketSession returns the session key a ticket name carries, or "" for an unkeyed ticket and for a ticket of a
 // release that wrote no session segment (its last segment is the random token).
@@ -168,8 +228,8 @@ func ticketTier(name string, held map[string]bool) int {
 }
 
 // admitLocalInTurn reserves a local builder slot for the waiter holding ticket when a slot is free and no older
-// waiting ticket is owed it. It returns the live builder count, the number of waiting tickets ahead of this one and,
-// on success, the lease release; a nil release means the slot is busy or owed to an earlier waiter.
+// waiting ticket that could take it is owed it (mayStart). It returns the live builder count, the number of waiting tickets
+// ahead of this one and, on success, the lease release; a nil release means the slot is busy or owed to an earlier waiter.
 func admitLocalInTurn(ctx context.Context, limit int, ticket *localTicket) (count, ahead int, release func() error, resultErr error) {
 	ctx, cancel := context.WithTimeout(ctx, leaseIOTimeout)
 	defer cancel()
@@ -202,18 +262,20 @@ func reserveInTurn(ctx context.Context, roots []*os.Root, limit int, ticket *loc
 	if err != nil || count >= limit {
 		return count, 0, nil, err
 	}
-	ahead := slices.Index(rankWaitTickets(waiting, snapshot.sessions), ticket.name())
-	if ahead < 0 {
-		ahead = len(waiting)
+	place := slices.Index(rankWaitTickets(waiting, snapshot.sessions), ticket.name())
+	if place < 0 {
+		place, waiting = len(waiting), append(waiting, ticket.name())
 	}
-	if ahead >= limit-count {
-		return count, ahead, nil, nil
+	limits := ticketLimits(waiting)
+	limits[place] = limit
+	if !mayStart(limits, place, count) {
+		return count, place, nil, nil
 	}
 	_, release, err := createExecutorLease(ctx, localExecutor, roots[0], ticket.session)
 	if err != nil {
-		return 0, ahead, nil, err
+		return 0, place, nil, err
 	}
-	return count + 1, ahead, release, ctx.Err()
+	return count + 1, place, release, ctx.Err()
 }
 
 // liveWaitTickets merges request order across the locked roots, including tickets in a former primary root.
