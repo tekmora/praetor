@@ -44,6 +44,7 @@ const (
 // localTicket is one waiter's place in the local builder queue.
 type localTicket struct {
 	dir, base string
+	mainPath  string
 	session   string
 	parked    bool
 	unlock    func() error
@@ -209,10 +210,11 @@ func reserveInTurn(ctx context.Context, roots []*os.Root, limit int, ticket *loc
 	if ahead >= limit-count {
 		return count, ahead, nil, nil
 	}
-	_, release, err := createExecutorLease(ctx, localExecutor, roots[0], ticket.session)
+	name, release, err := createExecutorLease(ctx, localExecutor, roots[0], ticket.session)
 	if err != nil {
 		return 0, ahead, nil, err
 	}
+	ticket.mainPath = filepath.Join(roots[0].Name(), mainSidecar(name))
 	return count + 1, ahead, release, ctx.Err()
 }
 

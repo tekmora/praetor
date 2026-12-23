@@ -21,7 +21,7 @@ func AdmitExecutorLease(_ context.Context, name string, _ int) (int, func() erro
 }
 
 // localTicket has no queue on platforms without local admission.
-type localTicket struct{}
+type localTicket struct{ mainPath string }
 
 // setParked refuses platforms without local admission.
 func (*localTicket) setParked(bool) error { return CheckLocalPlatform() }

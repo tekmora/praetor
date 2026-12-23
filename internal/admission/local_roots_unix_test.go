@@ -581,13 +581,13 @@ func TestScanExecutorLeases_UnreadableSidecar_3D(t *testing.T) {
 // TestScanExecutorLeaseEntries_OrphanSidecars_3D pins CodeRabbit's PR 2105 finding: a sidecar whose lease is gone is
 // reaped under the directory lock, so orphans that released binaries leave cannot fill the cap.
 func TestScanExecutorLeaseEntries_OrphanSidecars_3D(t *testing.T) {
-	planted := []string{"held.lock", "held.session", "gone.session", "1-2-ab-u.wait"}
+	planted := []string{"held.lock", "held.session", "gone.session", "held.main", "gone.main", "1-2-ab-u.wait"}
 	for _, tc := range []struct {
 		name     string
 		executor string
 		want     []string
 	}{
-		{"positive_orphans_reaped_owned_kept", localExecutor, []string{"1-2-ab-u.wait", "held.lock", "held.session"}},
+		{"positive_orphans_reaped_owned_kept", localExecutor, []string{"1-2-ab-u.wait", "held.lock", "held.main", "held.session"}},
 		{"negative_remote_executor_keeps_every_entry", "remote", slices.Sorted(slices.Values(planted))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

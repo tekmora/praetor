@@ -96,7 +96,7 @@ Known limits of the local cap, each tracked for a follow-up change:
 - **Host and list reading.** The memory, swap and load reading and the read of the remote
   executor list are not bound by `--wait`, so a stalled filesystem can delay admission
   past it.
-- **Lease lifetime.** A lease ends with the `praetorctl admit` process. If that process
+- **Lease lifetime.** A lease lasts at most as long as the `praetorctl admit` process. If that process
   dies while a step's grandchild keeps running outside a scope, the slot is free again
   while the grandchild still builds.
 
@@ -107,6 +107,40 @@ a live local lease and that the start tick recorded in the lease matches the anc
 start tick in `/proc/<pid>/stat`. The directory lock keeps this check and stale-file reclamation mutually
 exclusive. When a holder exits, Linux releases its flock and the next reservation can
 reclaim the file.
+
+## When a local command exits
+
+A builder slot follows the command. During startup the wrapper holds an exclusive lock.
+Immediately before executing the command, a small `/bin/sh` launcher records its PID, Linux
+start tick and unified cgroup in a private `.main` file beside the lease. The command replaces
+the launcher with `exec`, keeping that identity. Once the PID disappears or its start tick
+changes, both the cap and fair-share scans ignore that reservation, even while the wrapper
+reports leftovers. An older client, an unscoped command or an unreadable identity keeps the
+lock-based count. A nested invocation shares the outer command's lifetime.
+
+A [systemd scope](https://www.freedesktop.org/software/systemd/man/latest/systemd.scope.html)
+remains active while any member survives. If the cgroup still exists, admission gives it
+150 ms to empty and reports survivors on stderr with the unit name, elapsed time, PID and
+process name. The scan covers up to 256 entries in that scope's `cgroup.procs`. A process
+left running still uses host resources and can affect headroom.
+
+For jobs whose background children should stop, use `praetorctl admit --local --stop-leftovers -- <command>`.
+This opts into a read-only lease marker on file descriptor 9. Admission sends SIGTERM only to
+a survivor that retains that marker, still belongs to the exact job cgroup and has the same
+start tick. Signalling requires a Linux pidfd. Children that close or reuse descriptor 9,
+unverified processes, `keyboxd`, `gpg-agent` and `dirmngr` are left alone. There is no
+unit-wide stop or escalation. A survivor can keep the scope active after the slot is free.
+The option applies only to the outer local scope.
+
+Before starting a local job scope, admission asks `gpgconf --list-dirs homedir` for the
+job's GnuPG home, including any inherited `GNUPGHOME`. With `use-keyboxd` in that home's
+`common.conf` and no `no-autostart`, it calls
+[`gpgconf --launch`](https://www.gnupg.org/documentation/manuals/gnupg/Invoking-gpgconf.html)
+for `keyboxd` and `gpg-agent` outside the scope. The preparation shares a one-second budget
+before the command timeout. An absent `gpgconf` skips preparation. A failure produces one
+warning and the job continues. This does not move an existing daemon or cover a command
+that changes its home after launch. Remote workspaces use the executor pod's cgroup and
+have no per-job systemd scope or daemon preparation. A local fallback uses the local rules.
 
 ## Remote executor inventory
 
@@ -360,7 +394,7 @@ On Linux with a systemd user manager the step runs in a transient scope:
 ```sh
 systemd-run --user --scope --quiet --collect --expand-environment=no \
   --unit=admit-<label>-<time> \
-  --property=MemoryHigh=16G --property=MemoryMax=24G --property=MemorySwapMax=4G -- <command>
+  --property=MemoryHigh=16G --property=MemoryMax=24G --property=MemorySwapMax=4G -- /bin/sh -c <identity-launcher> admit <record> <marker> <command>
 ```
 
 `--expand-environment=no` keeps systemd from rewriting `$` in the command's arguments. Before each
@@ -393,7 +427,9 @@ cases this guide describes:
 - `TestRun_Negative_SpikeKillsOnlyTheStep`: a step that tries to hold 1 GiB under a 128M limit with
   no swap is killed, and the test process that started it keeps running.
 
-The two scope tests skip on hosts without user scopes.
+The two live scope tests skip on hosts without user scopes. The Linux fixtures in
+`internal/admission/scope_lifetime_linux_test.go` exercise command identity, daemon startup,
+timeouts and leftover reporting with temporary homes and stub executables.
 
 ## Why not a queue tool
 

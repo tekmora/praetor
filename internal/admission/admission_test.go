@@ -239,8 +239,22 @@ func TestScopeArgsAndUnitName(t *testing.T) {
 	}
 }
 
+// scopeStub installs an executable in the isolated PATH.
+func scopeStub(t *testing.T, dir, name, body string) {
+	t.Helper()
+	// nosemgrep: go_file-permissions_rule-fileperm, go.lang.correctness.permissions.file_permission.incorrect-default-permission -- owner execution required for fixture binaries
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\nset -eu\n"+body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// requireScopes isolates GnuPG before checking whether the host offers live user scopes.
 func requireScopes(t *testing.T) {
 	t.Helper()
+	t.Setenv("GNUPGHOME", t.TempDir())
+	bin := t.TempDir()
+	scopeStub(t, bin, "gpgconf", `echo "$GNUPGHOME"`)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	if ok, why := ScopesAvailable(context.Background()); !ok {
 		t.Skipf("no user scopes here: %s", why)
 	}

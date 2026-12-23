@@ -59,7 +59,7 @@ func unitName(label string, now time.Time) string {
 }
 
 // ScopeArgs is the systemd-run argv that runs argv in its own user scope under l. The scope is
-// collected when the step ends, and --expand-environment=no keeps systemd from rewriting ${VAR}
+// collected after its last process exits, and --expand-environment=no keeps systemd from rewriting ${VAR}
 // and $$ in the step's arguments (systemd 262).
 func ScopeArgs(unit string, l Limits, argv []string) []string {
 	args := []string{"--user", "--scope", "--quiet", "--collect", "--expand-environment=no", "--unit=" + unit,
@@ -98,10 +98,16 @@ type Step struct {
 	Stderr io.Writer
 	// InheritScope runs a nested local step inside its verified parent admission.
 	InheritScope bool
+	// StopLeftovers requests selective cleanup of verified descendants in this step's scope.
+	StopLeftovers bool
+	// Timeout starts after daemon preparation. Zero retains the caller's deadline.
+	Timeout  time.Duration
+	mainPath string
+	marker   os.FileInfo
 }
 
 // Run runs the step in its own scope where the host offers scopes, and unscoped otherwise with
-// a line saying why (no silent fallback). ctx must carry the step's deadline: without one the
+// a line saying why (no silent fallback). With no step timeout or caller deadline the
 // command runner applies its short default. The step's own failure is returned unchanged, so
 // errors.As finds its *exec.ExitError.
 func Run(ctx context.Context, s Step) error {
@@ -111,13 +117,25 @@ func Run(ctx context.Context, s Step) error {
 	if err := s.Limits.Check(); err != nil {
 		return err
 	}
+	if s.Stderr == nil {
+		s.Stderr = io.Discard
+	}
 	name, args := s.Argv[0], s.Argv[1:]
 	if !s.InheritScope {
 		if ok, why := ScopesAvailable(ctx); ok {
-			name, args = "systemd-run", ScopeArgs(unitName(s.Label, time.Now()), s.Limits, s.Argv)
+			prepareGnuPG(ctx, s.Stderr)
+			started := time.Now()
+			unit := unitName(s.Label, started)
+			name, args = "systemd-run", ScopeArgs(unit, s.Limits, s.scopedCommand())
+			defer s.reportScope(ctx, unit+".scope", started)
 		} else if _, err := fmt.Fprintf(s.Stderr, "admission %s: runs unscoped, %s\n", s.Label, why); err != nil {
 			return err
 		}
+	}
+	if s.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.Timeout)
+		defer cancel()
 	}
 	return util.RunCommandPassthrough(ctx, "", name, s.Stdin, s.Stdout, s.Stderr, args...)
 }

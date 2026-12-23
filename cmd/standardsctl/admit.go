@@ -19,7 +19,7 @@ import (
 )
 
 // admitUsage is the usage line `admit` prints on a malformed call.
-const admitUsage = "usage: praetorctl admit [--local] [--max-local-builders N] [--fallback MODE] [--label L] [--memory-high 16G] [--memory-max 24G] [--memory-swap-max 4G] [--min-available-gib 12] " +
+const admitUsage = "usage: praetorctl admit [--local] [--stop-leftovers] [--max-local-builders N] [--fallback MODE] [--label L] [--memory-high 16G] [--memory-max 24G] [--memory-swap-max 4G] [--min-available-gib 12] " +
 	"[--min-swap-free-gib 15] [--max-load N] [--wait 6h] [--timeout 6h] -- <command> [args...]"
 
 const admitExecutorEnv = "PRAETOR_ADMIT_EXECUTOR"
@@ -32,16 +32,17 @@ const maxAdmitGiB = 1 << 20
 
 // admitOptions are the flags of one `admit` call.
 type admitOptions struct {
-	label        string
-	policy       admission.Policy
-	limits       admission.Limits
-	wait, poll   time.Duration
-	timeout      time.Duration
-	argv         []string
-	local        bool
-	defaultLoad  bool
-	builderLimit string
-	fallbackMode string
+	label         string
+	policy        admission.Policy
+	limits        admission.Limits
+	wait, poll    time.Duration
+	timeout       time.Duration
+	argv          []string
+	local         bool
+	stopLeftovers bool
+	defaultLoad   bool
+	builderLimit  string
+	fallbackMode  string
 }
 
 // runAdmit is `praetorctl admit`: it holds a heavy step until the host has the memory, swap and
@@ -86,12 +87,14 @@ func runLocalAdmit(ctx, waitCtx context.Context, opts admitOptions, nested bool)
 	label := opts.label + " on local (named)"
 	waiter := admission.Waiter{Policy: opts.policy, MaxWait: opts.wait, Poll: opts.poll,
 		Read: admission.HostReader("."), Sleep: admission.SleepContext, Log: os.Stderr}
+	step := admission.DefaultStep(label, opts.argv, opts.limits)
+	step.StopLeftovers, step.Timeout = opts.stopLeftovers, opts.timeout
 	var verdict admission.Verdict
 	if nested {
 		verdict, err = waiter.Wait(waitCtx, label)
 	} else {
 		var release func() error
-		verdict, release, err = waiter.WaitLocal(waitCtx, label, limit)
+		verdict, release, err = waiter.WaitLocalStep(waitCtx, &step, limit)
 		if release != nil {
 			defer func() { resultErr = errors.Join(resultErr, release()) }()
 		}
@@ -105,10 +108,7 @@ func runLocalAdmit(ctx, waitCtx context.Context, opts admitOptions, nested bool)
 	if err := logAdmitted(label, verdict); err != nil {
 		return err
 	}
-	stepCtx, stepCancel := context.WithTimeout(ctx, opts.timeout)
-	defer stepCancel()
-	step := admission.DefaultStep(label, opts.argv, opts.limits)
-	return runLocalStep(stepCtx, step, nested)
+	return runLocalStep(ctx, step, nested)
 }
 
 // runLocalStep publishes the lease owner only to its child. Nested steps retain the
@@ -251,6 +251,7 @@ func parseAdmit(args []string) (admitOptions, error) {
 	fs := flag.NewFlagSet("admit", flag.ContinueOnError)
 	label := fs.String("label", "", "name of the step in admission lines and its scope (default: the command's name)")
 	local := fs.Bool("local", false, "run on the workstation explicitly; otherwise use "+admitExecutorsEnv)
+	stop := fs.Bool("stop-leftovers", false, "send SIGTERM to verified leftover children of this local scope")
 	limitText := fs.String("max-local-builders", localBuilderDefault(), "maximum concurrent local builders (default from "+admitBuilderLimitEnv+")")
 	fallback := fs.String("fallback", "", "when a remote executor loses a step mid-run, run on the workstation if MODE is local")
 	high := fs.String("memory-high", "16G", "MemoryHigh of the step's scope: above it the kernel reclaims from the step")
@@ -278,7 +279,7 @@ func parseAdmit(args []string) (admitOptions, error) {
 		return admitOptions{}, fmt.Errorf("--fallback %q is invalid, use local", *fallback)
 	}
 	opts := admitOptions{label: *label, policy: policy, limits: admission.Limits{MemoryHigh: *high, MemoryMax: *limit, MemorySwapMax: *swapMax},
-		builderLimit: *limitText, wait: *wait, poll: *poll, timeout: *timeout, argv: argv, local: *local, defaultLoad: true, fallbackMode: *fallback}
+		stopLeftovers: *stop, builderLimit: *limitText, wait: *wait, poll: *poll, timeout: *timeout, argv: argv, local: *local, defaultLoad: true, fallbackMode: *fallback}
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "max-load" {
 			opts.defaultLoad = false

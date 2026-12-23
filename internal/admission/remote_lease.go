@@ -246,19 +246,25 @@ func createExecutorLease(ctx context.Context, name string, root *os.Root, sessio
 	var releaseErr error
 	release := func() error {
 		once.Do(func() {
-			removeErr := os.Remove(ownPath)
-			if errors.Is(removeErr, os.ErrNotExist) {
-				removeErr = nil
+			removeErr := removeLeasePath(ownPath)
+			var mainErr error
+			if name == localExecutor {
+				mainErr = removeLeasePath(mainSidecar(ownPath))
 			}
-			sidecarErr := os.Remove(sidecarPath)
-			if errors.Is(sidecarErr, os.ErrNotExist) {
-				sidecarErr = nil
-			}
-			releaseErr = errors.Join(removeErr, sidecarErr, unlock())
+			releaseErr = errors.Join(removeErr, removeLeasePath(sidecarPath), mainErr, unlock())
 		})
 		return releaseErr
 	}
 	return ownName, release, nil
+}
+
+// removeLeasePath removes a released lease or sidecar after the reservation root closed.
+func removeLeasePath(path string) error {
+	err := os.Remove(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 // removeIfPresent removes name from root; a name already gone is no error.
@@ -352,7 +358,7 @@ func (w *oversizedLeaseWarnings) warnOnce(path string, err error) {
 }
 
 // inspectPeerLease probes one peer lock file and optionally reads its local session key from the lease's sidecar.
-// The flock alone decides that the slot is taken: an oversized lease payload or a missing, oversized, malformed
+// Before command publication the flock reserves the slot. An oversized lease payload or a missing, oversized, malformed
 // or unreadable sidecar makes the holder unkeyed and never fails the scan (Sourcery and CodeRabbit on PR 2105).
 // Oversized held lease payloads and sidecars are reported once; only context cancellation propagates.
 func inspectPeerLease(ctx context.Context, name string, root *os.Root, entryName string, readKey bool) (bool, string, error) {
@@ -402,7 +408,7 @@ func peerExecutorLeaseNames(ctx context.Context, name, ownName string, root *os.
 	return peers, nil
 }
 
-// reapOrphanSidecars removes local session sidecars whose lease is gone: a released binary that reaps a stale lease
+// reapOrphanSidecars removes local sidecars whose lease is gone: a released binary that reaps a stale lease
 // leaves its sidecar behind (CodeRabbit on PR 2105: orphans fill the directory cap). The caller holds the directory
 // lock, under which every lease and its sidecar is published; each owner is checked by name, so a capped listing never
 // removes a sidecar whose owner it did not list. Waiting tickets carry their session in their name and have no sidecar.
@@ -425,12 +431,16 @@ func reapOrphanSidecars(root *os.Root, entries []os.DirEntry) ([]os.DirEntry, er
 	return kept, nil
 }
 
-// orphanSidecar reports whether name is a session sidecar whose lease (.lock) is absent.
+// orphanSidecar reports whether name is a sidecar whose lease (.lock) is absent.
 func orphanSidecar(root *os.Root, name string) (bool, error) {
-	if !strings.HasSuffix(name, sessionSidecarSuffix) {
+	suffix := sessionSidecarSuffix
+	if strings.HasSuffix(name, mainSuffix) {
+		suffix = mainSuffix
+	}
+	if !strings.HasSuffix(name, suffix) {
 		return false, nil
 	}
-	_, err := root.Lstat(strings.TrimSuffix(name, sessionSidecarSuffix) + ".lock")
+	_, err := root.Lstat(strings.TrimSuffix(name, suffix) + ".lock")
 	if errors.Is(err, os.ErrNotExist) {
 		return true, nil
 	}
@@ -494,7 +504,7 @@ func readExecutorLeaseEntries(ctx context.Context, name string, root *os.Root) (
 	return entries, nil
 }
 
-// probeExecutorLease tests whether a lease file is actively locked, removing stale unheld lock files.
+// probeExecutorLease checks the flock and local command lifetime, reclaiming only unlocked files.
 func probeExecutorLease(ctx context.Context, name string, root *os.Root, entryName string) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, fmt.Errorf("executor %s: lease scan: %w", name, err)
@@ -507,13 +517,14 @@ func probeExecutorLease(ctx context.Context, name string, root *os.Root, entryNa
 		return false, fmt.Errorf("executor %s: %w", name, err)
 	}
 	if busy {
-		return true, nil
+		return name != localExecutor || !mainEnded(ctx, root, entryName), ctx.Err()
 	}
-	removeErr := root.Remove(entryName)
-	if errors.Is(removeErr, os.ErrNotExist) {
-		removeErr = nil
+	removeErr := removeIfPresent(root, entryName)
+	var mainErr error
+	if name == localExecutor {
+		mainErr = removeIfPresent(root, mainSidecar(entryName))
 	}
-	if err := errors.Join(removeErr, removeIfPresent(root, sessionSidecar(entryName)), unlock()); err != nil {
+	if err := errors.Join(removeErr, removeIfPresent(root, sessionSidecar(entryName)), mainErr, unlock()); err != nil {
 		return false, fmt.Errorf("executor %s: remove stale lease %s: %w", name, entryName, err)
 	}
 	return false, nil

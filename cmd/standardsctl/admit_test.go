@@ -773,6 +773,8 @@ func admitStubTools(t *testing.T) {
 	}
 	bin := t.TempDir()
 	writeAdmitExecutable(t, bin, "ssh", admitFakeSSH)
+	t.Setenv("GNUPGHOME", t.TempDir())
+	writeAdmitExecutable(t, bin, "gpgconf", "#!/bin/sh\necho \"$GNUPGHOME\"\n")
 	writeAdmitExecutable(t, bin, "systemd-run", admitFakeScope)
 	writeAdmitExecutable(t, bin, "systemctl", admitFakeSystemctl)
 	writeAdmitExecutable(t, bin, "nproc", "#!/bin/sh\necho 30\n")
@@ -1138,4 +1140,21 @@ func TestRemoteWaiter_CallerDeadlineKeepsBothCauses(t *testing.T) {
 		t.Fatalf("caller deadline: got %v, want both ErrNoExecutor and context.DeadlineExceeded", err)
 	}
 	f.assertClean(t)
+}
+
+// TestAdmitStopLeftovers verifies that only an explicit admission flag enables cleanup.
+func TestAdmitStopLeftovers(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want bool
+	}{
+		{[]string{"--local", "--", "true"}, false},
+		{[]string{"--local", "--stop-leftovers", "--", "true"}, true},
+		{[]string{"--local", "--", "true", "--stop-leftovers"}, false},
+	} {
+		opts, err := parseAdmit(tc.args)
+		if err != nil || opts.stopLeftovers != tc.want {
+			t.Errorf("parse %q: stop=%v, err=%v", tc.args, opts.stopLeftovers, err)
+		}
+	}
 }
