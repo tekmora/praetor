@@ -64,18 +64,27 @@ removed, and a waiter whose own host check fails parks its ticket, holding no on
 takes its place back by request time once the check passes. Every waiter is still bounded
 by its own `--wait`.
 
-The queue order has two fair-share tiers before request time: tickets of sessions that
-hold no local lease come first, every other ticket second, each tier in request order. A
-session is the client session the step runs in: `PRAETOR_SESSION_ID` when set, else the
-client's exported session variable (`CLAUDE_CODE_SESSION_ID`, then
-`CLAUDE_CODE_REMOTE_SESSION_ID`), stored only as the first 128 bits of its SHA-256
-(`internal/admission/session_key.go`). The ticket name carries that key; a granted lease
-keeps it in a `.session` file beside the lease, which a stale lease takes along when it is
-removed. A ticket without a session key ranks in the first tier even if its session already
-holds a lease, since no lease can name it. A session alone in the queue still takes every
-free slot: the tiers order waiters and reserve nothing. A lease whose payload or session
-file is oversized or unreadable counts as a held slot of no session, and an oversized one is
-logged once.
+The queue order has two fair-share tiers before request time: tickets of sessions that hold
+no local lease come first, every other ticket second, each tier in request order. A session
+is the client session the step runs in: `PRAETOR_SESSION_ID` when set, else the session
+variable of the coding client that started the step. It is stored only as the first 128 bits
+of its SHA-256. `internal/admission/session_key.go` lists the variables in the order they
+are tried, with their sources: Claude Code, Codex, opencode 2, Cursor, GitHub Copilot and
+Antigravity for the commands their agents start, Gemini CLI for hooks only. When one client
+starts another, a step carries the variables of both and the one higher in that list counts.
+So the inner client counts as a session of its own or to the session of the outer one. A
+subagent of opencode or Cursor counts as a session of its own. A systemd user service does
+not inherit these variables, a `--scope` does. A launcher that starts a service whose steps
+ask for admission hands the session on with `--setenv=PRAETOR_SESSION_ID=<value>`, where the
+value is its own `PRAETOR_SESSION_ID` unless that is blank, else that of the first listed
+variable that is not blank, unchanged: with another one the steps in the service and those
+beside it count as two sessions. Without it the steps count to no session. A ticket name
+carries the hashed key of its session; a granted lease keeps it in a `.session` file beside
+the lease, which a stale lease takes along when it is removed. A ticket without a session
+key ranks in the first tier even if its session already holds a lease, since no lease can
+name it. A session alone in the queue still takes every free slot: the tiers order waiters
+and reserve nothing. A lease whose payload or session file is oversized or unreadable counts
+as a held slot of no session, and an oversized one is logged once.
 
 Known limits of the local cap, each tracked for a follow-up change:
 

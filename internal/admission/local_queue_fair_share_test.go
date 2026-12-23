@@ -121,20 +121,72 @@ func TestTicketSession_3D(t *testing.T) {
 	}
 }
 
+// Positive and negative: a step that carries a client's session variable counts to that session. A session that
+// holds a lease ranks behind another session's first step, and a thread of a session counts to the session.
+func TestLocalQueue_EveryClientSharesFairly(t *testing.T) {
+	// Any other name needs a source of its own: XDG_SESSION_ID, for one, is the same for every client of a login.
+	names := []string{"CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_REMOTE_SESSION_ID", "CODEX_SESSION_ID", "CODEX_THREAD_ID", "OPENCODE_SESSION_ID",
+		"CURSOR_CONVERSATION_ID", "COPILOT_AGENT_SESSION_ID", "ANTIGRAVITY_ROOT_CONVERSATION_ID", "ANTIGRAVITY_CONVERSATION_ID", "GEMINI_SESSION_ID"}
+	if !slices.Equal(clientSessionEnvs, names) {
+		t.Fatalf("the client variables are %v, want %v", clientSessionEnvs, names)
+	}
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			for _, other := range append([]string{praetorSessionEnv}, clientSessionEnvs...) {
+				t.Setenv(other, "")
+			}
+			if key := currentSessionKey(); key != "" {
+				t.Fatalf("a step without a session has the key %q", key)
+			}
+			t.Setenv(name, "one-session")
+			own := currentSessionKey()
+			if own != hashSessionKey("one-session") {
+				t.Fatalf("the client's session gives the key %q, so its steps are not counted together", own)
+			}
+			second := "00000000000000000001-1-00-s" + own + waitTicketSuffix
+			other := "00000000000000000002-1-00-s" + hashSessionKey("another-session") + waitTicketSuffix
+			if got := rankWaitTickets([]string{second, other}, map[string]bool{own: true}); got[0] != other {
+				t.Fatalf("a session that builds already goes first again: %v", got)
+			}
+		})
+	}
+	root := map[string]string{"CODEX_SESSION_ID": "root", "CODEX_THREAD_ID": "thread-a"}
+	thread := map[string]string{"CODEX_SESSION_ID": "root", "CODEX_THREAD_ID": "thread-b"}
+	if a, b := resolveSessionKey(func(k string) string { return root[k] }), resolveSessionKey(func(k string) string { return thread[k] }); a != b {
+		t.Fatal("two threads of one session count as two sessions")
+	}
+}
+
 // Positive and boundary: PRAETOR_SESSION_ID wins over the client variables, which are tried in order; the key is the
 // first 128 bits of SHA-256 (vectors computed outside the code under test), and huge inputs stay distinct.
 func TestSessionKeyPrecedence(t *testing.T) {
 	env := map[string]string{
-		praetorSessionEnv:               "praetor-override",
-		"CLAUDE_CODE_SESSION_ID":        "claude-local",
-		"CLAUDE_CODE_REMOTE_SESSION_ID": "claude-remote",
+		praetorSessionEnv:                  "praetor-override",
+		"CLAUDE_CODE_SESSION_ID":           "claude-local",
+		"CLAUDE_CODE_REMOTE_SESSION_ID":    "claude-remote",
+		"CODEX_SESSION_ID":                 "codex-root",
+		"CODEX_THREAD_ID":                  "codex-thread",
+		"OPENCODE_SESSION_ID":              "opencode",
+		"CURSOR_CONVERSATION_ID":           "cursor",
+		"COPILOT_AGENT_SESSION_ID":         "copilot",
+		"ANTIGRAVITY_ROOT_CONVERSATION_ID": "antigravity-root",
+		"ANTIGRAVITY_CONVERSATION_ID":      "antigravity",
+		"GEMINI_SESSION_ID":                "gemini",
 	}
 	getenv := func(k string) string { return env[k] }
 	for _, step := range []struct{ drop, want string }{
-		{"", "b1318035ad5a429455e2e40fa183cc83"},                       // SHA-256 of praetor-override
-		{praetorSessionEnv, "09df48642fb2e9f90d7b50140e2d445b"},        // SHA-256 of claude-local
-		{"CLAUDE_CODE_SESSION_ID", "290b5563018d5dc2b528f874af6222b6"}, // SHA-256 of claude-remote
-		{"CLAUDE_CODE_REMOTE_SESSION_ID", ""},
+		{"", "b1318035ad5a429455e2e40fa183cc83"},                                 // SHA-256 of praetor-override
+		{praetorSessionEnv, "09df48642fb2e9f90d7b50140e2d445b"},                  // SHA-256 of claude-local
+		{"CLAUDE_CODE_SESSION_ID", "290b5563018d5dc2b528f874af6222b6"},           // SHA-256 of claude-remote
+		{"CLAUDE_CODE_REMOTE_SESSION_ID", "a40d85411865314c78b7bd962af97545"},    // SHA-256 of codex-root
+		{"CODEX_SESSION_ID", "0ce4f56ca649396e8ae2ff7f3288fb88"},                 // SHA-256 of codex-thread
+		{"CODEX_THREAD_ID", "62f8e1ec095e1857446d403d1431007d"},                  // SHA-256 of opencode
+		{"OPENCODE_SESSION_ID", "46a4eebd20d881ecfc0ecb54f6d83465"},              // SHA-256 of cursor
+		{"CURSOR_CONVERSATION_ID", "3ea125d0bff386e6754b3782b300016f"},           // SHA-256 of copilot
+		{"COPILOT_AGENT_SESSION_ID", "f1c603a7f46c817f6b45e45c64d2577a"},         // SHA-256 of antigravity-root
+		{"ANTIGRAVITY_ROOT_CONVERSATION_ID", "ac0a3dfd6dddb20962cecff6ee5fe65e"}, // SHA-256 of antigravity
+		{"ANTIGRAVITY_CONVERSATION_ID", "5d72436256ada53828b51895a94bb848"},      // SHA-256 of gemini
+		{"GEMINI_SESSION_ID", ""},
 	} {
 		if step.drop != "" {
 			env[step.drop] = "   "
@@ -143,11 +195,17 @@ func TestSessionKeyPrecedence(t *testing.T) {
 			t.Fatalf("after clearing %q: key %q, want %q", step.drop, got, step.want)
 		}
 	}
+	only := func(value string) string {
+		return resolveSessionKey(func(name string) string { return map[string]string{"CODEX_SESSION_ID": value}[name] })
+	}
+	if only("codex-root\n") != only("codex-root") || only(" \t\n") != "" {
+		t.Fatal("blanks around the value count, or stand for a session")
+	}
 	huge := strings.Repeat("s", 64<<10)
-	if key := hashSessionKey(huge); key != "e4916bd20ed29191e46063f402ec709e" || !validSessionKey(key) {
+	if key := only(huge); key != "e4916bd20ed29191e46063f402ec709e" || !validSessionKey(key) {
 		t.Fatalf("oversized session key = %q", key)
 	}
-	if hashSessionKey(huge+"a") == hashSessionKey(huge+"b") {
+	if only(huge+"a") == only(huge+"b") {
 		t.Fatal("distinct oversized sessions collapsed")
 	}
 }
