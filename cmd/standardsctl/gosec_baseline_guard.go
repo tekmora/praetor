@@ -27,7 +27,7 @@ func gosecDefaultBaseline(ctx context.Context, root string) (*baseline.Baseline,
 // defaultBranchBaseline reads and parses the committed baseline file from the repository's
 // default branch, falling back to the supplied fallback baseline if uncommitted or absent.
 func defaultBranchBaseline(ctx context.Context, root, file string, fallback *baseline.Baseline) (*baseline.Baseline, error) {
-	if fallback != nil && !gitHasCommits(ctx, root) {
+	if fallback != nil && !util.GitHasCommits(ctx, root) {
 		return fallback, nil
 	}
 	branch, err := forge.RepositoryDefaultBranch(ctx, root, nil)
@@ -53,7 +53,7 @@ func defaultBranchBaseline(ctx context.Context, root, file string, fallback *bas
 // readCommittedBaseline reads the baseline file from the specified git commit tree in root
 // and validates its baseline class, returning an absent baseline if the file does not exist.
 func readCommittedBaseline(ctx context.Context, root, commit, file string) (*baseline.Baseline, error) {
-	top, err := gitTopLevel(ctx, root)
+	top, err := util.GitTopLevel(ctx, root)
 	if err != nil {
 		return nil, err
 	}

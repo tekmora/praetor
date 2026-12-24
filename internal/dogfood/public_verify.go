@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"time"
 
 	"github.com/cordanaLLM/praetor/internal/adopt"
 	"github.com/cordanaLLM/praetor/internal/baseline"
@@ -23,6 +24,16 @@ type PublicVerification struct {
 	ContextVerified  bool                    `json:"context_verified"`
 	Scan             *hiss.ScanReport        `json:"scan,omitempty"`
 	Ratchet          *baseline.RatchetResult `json:"ratchet,omitempty"`
+	// UnreadDecision is what the verdict on changed shell units no rule ran over was decided with and the report does not
+	// hold otherwise. It is absent where the checkout declares no shell-unread exception.
+	UnreadDecision *PublicUnreadDecision `json:"unread_shell_decision,omitempty"`
+}
+
+// PublicUnreadDecision is the input of one unread-shell verdict: the shell-unread entries of the checkout's manifest and the time
+// they were judged at. A saved report keeps both, because it holds no manifest and an entry expires.
+type PublicUnreadDecision struct {
+	DecidedAt  time.Time          `json:"decided_at"`
+	Exceptions []config.Exception `json:"exceptions"`
 }
 
 type publicPolicyAnchor struct {
@@ -31,6 +42,12 @@ type publicPolicyAnchor struct {
 	Scan           *hiss.ScanReport
 	ImageRefs      []baseline.Infraction
 	SecretFindings []baseline.Infraction
+	// run is what a replay holds the retained suite to; a replayed decision must be dated inside its time.
+	run repairBounds
+	// declared are the shell-unread entries committed at the source commit; a replayed decision may hold no other.
+	declared []config.Exception
+	// unreadable says that those entries could not be read, so that the case is unproven and no entry is held against them.
+	unreadable bool
 }
 
 func applyPublicAttempt(ctx context.Context, opts adopt.AdoptOptions, original publicTree, anchor publicPolicyAnchor, number int) PublicAttempt {
@@ -60,6 +77,8 @@ func applyPublicAttempt(ctx context.Context, opts adopt.AdoptOptions, original p
 	return attempt
 }
 
+// verifyPublicCheckout runs the public verification of an adopted checkout: policy, lock, baseline, context, ratchet over the
+// changed files and the changed shell units no rule ran over.
 func verifyPublicCheckout(ctx context.Context, dir string, anchor publicPolicyAnchor, changed []string) (*PublicVerification, error) {
 	result := &PublicVerification{}
 	if err := validatePublicAnchor(anchor); err != nil {
@@ -89,10 +108,33 @@ func verifyPublicCheckout(ctx context.Context, dir string, anchor publicPolicyAn
 	}
 	base := publicScanBaseline(anchor.Scan)
 	result.Ratchet = baseline.EvaluateRatchet(base, publicInfractions(result.Scan), changed)
+	result.UnreadDecision = publicUnreadDecision(policy, time.Now())
+	unread := judgePublicUnread(result.Scan, changed, result.UnreadDecision)
 	if !result.Ratchet.Passed {
-		return result, errors.New(result.Ratchet.Summary())
+		return result, errors.Join(errors.New(result.Ratchet.Summary()), unread)
 	}
-	return result, nil
+	return result, unread
+}
+
+// publicUnreadDecision is what the unread-shell verdict under policy's manifest is decided with at now, nil when the manifest
+// declares no shell-unread entry: no entry then excuses anything, whatever the day.
+func publicUnreadDecision(policy *config.EffectivePolicy, now time.Time) *PublicUnreadDecision {
+	entries := config.ExceptionsFor(policy.ManifestExceptions(), config.ExceptionRuleShellUnread)
+	if len(entries) == 0 {
+		return nil
+	}
+	return &PublicUnreadDecision{DecidedAt: now, Exceptions: entries}
+}
+
+// judgePublicUnread is praetorctl audit's verdict on changed shell units no rule ran over (config.JudgeUnreadShell), under the
+// entries and on the day of decision, or under no entry without one.
+func judgePublicUnread(scan *hiss.ScanReport, changed []string, decision *PublicUnreadDecision) error {
+	var entries []config.Exception
+	at := time.Now()
+	if decision != nil {
+		entries, at = decision.Exceptions, decision.DecidedAt
+	}
+	return config.JudgeUnreadShell(scan.Unread, changed, entries, at).Err()
 }
 
 func scanPublicTree(ctx context.Context, dir string, policy *config.EffectivePolicy) (*hiss.ScanReport, error) {

@@ -90,6 +90,8 @@ type RepairPlan struct {
 	EstimatedCost      float64      `json:"estimated_cost"`
 	Jobs               []RepairJob  `json:"jobs"`
 	Scope              string       `json:"scope"`
+	// Unproven names the verified cases this replay could not prove; they make no job.
+	Unproven []RepairUnprovenCase `json:"unproven,omitempty"`
 }
 
 // PlanRepairs makes at most eight deterministic local jobs from completed suite evidence.
@@ -102,7 +104,7 @@ func PlanRepairs(ctx context.Context, report *SuiteReport, policy RepairPolicy) 
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	reportSum, err := validateRepairReport(ctx, report)
+	reportSum, unproven, err := validateRepairReport(ctx, report)
 	if err != nil {
 		return nil, err
 	}
@@ -110,7 +112,7 @@ func PlanRepairs(ctx context.Context, report *SuiteReport, policy RepairPolicy) 
 	if err != nil && !errors.Is(err, router.ErrNoEligibleModel) {
 		return nil, err
 	}
-	plan := &RepairPlan{Version: 1, Status: "no_failures", ReportSHA256: reportSum, ConfigSHA256: report.ConfigSHA256,
+	plan := &RepairPlan{Version: 1, Status: "no_failures", Unproven: unproven, ReportSHA256: reportSum, ConfigSHA256: report.ConfigSHA256,
 		RoutingSHA256: routingSum, Policy: policy, Jobs: []RepairJob{}, Scope: "Local review-only triage; configured cost and supplied capacity declarations, not provider availability, current prices, measured quality, quota reservation, execution or verified repair"}
 	if err := populateRepairPlan(ctx, plan, report, route, usage); err != nil {
 		if len(plan.Jobs) > 0 {
@@ -188,13 +190,7 @@ func makeRepairJob(result SuiteCase, reportSum string, policy RepairPolicy) (Rep
 	} else {
 		evidence.InputSHA256 = repairBytesHash([]byte(result.Repository))
 	}
-	excerpt := result.Error
-	if len(excerpt) > 2048 {
-		excerpt = excerpt[:2048]
-		for len(excerpt) > 0 && !utf8.ValidString(excerpt) {
-			excerpt = excerpt[:len(excerpt)-1]
-		}
-	}
+	excerpt := repairExcerpt(result.Error)
 	evidence.ErrorExcerpt, evidence.ErrorTruncated = excerpt, len(excerpt) != len(result.Error)
 	job := RepairJob{ID: repairBytesHash([]byte(reportSum + ":" + evidence.CaseSHA256)), Instructions: repairOwnedInstructions(policy),
 		UntrustedEvidence: evidence, Register: policy.Register, RegisterSource: policy.RegisterSource,
@@ -204,6 +200,18 @@ func makeRepairJob(result SuiteCase, reportSum string, policy RepairPolicy) (Rep
 		return job, err
 	}
 	return job, nil
+}
+
+// repairExcerpt is text cut to at most 2048 bytes, at the end of a character.
+func repairExcerpt(text string) string {
+	if len(text) <= 2048 {
+		return text
+	}
+	excerpt := text[:2048]
+	for len(excerpt) > 0 && !utf8.ValidString(excerpt) {
+		excerpt = excerpt[:len(excerpt)-1]
+	}
+	return excerpt
 }
 
 // repairOwnedInstructions preserves human-facing prose. An internal register gets the

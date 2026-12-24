@@ -5,33 +5,37 @@
 package util
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 )
 
 func TestSplitCSV_Positive(t *testing.T) {
-	if got := SplitCSV(" go , test,docs "); !slices.Equal(got, []string{"go", "test", "docs"}) {
-		t.Fatalf("SplitCSV = %q", got)
+	if got, err := SplitCSV(" go , test,docs "); err != nil || !slices.Equal(got, []string{"go", "test", "docs"}) {
+		t.Fatalf("SplitCSV = %q, %v", got, err)
 	}
 }
 
 func TestSplitCSV_Negative(t *testing.T) {
 	for _, raw := range []string{"", "   ", "\t"} {
-		if got := SplitCSV(raw); got != nil {
-			t.Errorf("SplitCSV(%q) = %q, want nil", raw, got)
+		if got, err := SplitCSV(raw); err != nil || got != nil {
+			t.Errorf("SplitCSV(%q) = %q, %v, want nil", raw, got, err)
 		}
 	}
-	if got := SplitCSV(" , ,"); len(got) != 0 {
-		t.Errorf("blank fields must be dropped: %q", got)
+	if got, err := SplitCSV(" , ,"); err != nil || len(got) != 0 {
+		t.Errorf("blank fields must be dropped: %q, %v", got, err)
 	}
 }
 
 func TestSplitCSV_Boundary(t *testing.T) {
-	if got := SplitCSV(strings.Repeat("a,", MaxCSVFields-1) + "a"); len(got) != MaxCSVFields {
-		t.Fatalf("a list of %d fields must be read whole: %d", MaxCSVFields, len(got))
+	// Blank fields count for nothing against the bound.
+	if got, err := SplitCSV(strings.Repeat("a,,", MaxCSVFields-1) + "a"); err != nil || len(got) != MaxCSVFields {
+		t.Fatalf("a list of %d fields must be read whole: %d, %v", MaxCSVFields, len(got), err)
 	}
-	if got := SplitCSV(strings.Repeat("a,", MaxCSVFields) + "a"); len(got) != MaxCSVFields {
-		t.Fatalf("a list past %d fields must stop at the bound: %d", MaxCSVFields, len(got))
+	got, err := SplitCSV(strings.Repeat("a,", MaxCSVFields) + "a")
+	want := fmt.Sprintf("holds %d names, more than the bound of %d", MaxCSVFields+1, MaxCSVFields)
+	if err == nil || got != nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("a list past %d fields must be refused: %d fields, %v", MaxCSVFields, len(got), err)
 	}
 }

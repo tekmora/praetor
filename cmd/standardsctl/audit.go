@@ -142,6 +142,11 @@ func parseAuditOptions(args []string) (*auditOptions, error) {
 		return nil, err
 	}
 
+	touchedFiles, err := util.SplitCSV(*touched)
+	if err != nil {
+		return nil, fmt.Errorf("[FAIL] --touched: %w", err)
+	}
+
 	rootDir := filepath.Dir(*manifestPath)
 	policy.Root, policy.ManifestPath, policy.Audit = rootDir, *manifestPath, true
 	return &auditOptions{
@@ -150,7 +155,7 @@ func parseAuditOptions(args []string) (*auditOptions, error) {
 		baselinePath:    resolveCompanion(rootDir, *baselinePath, ".standards-baseline.json"),
 		agentsPath:      resolveCompanion(rootDir, *agentsPath, "AGENTS.md"),
 		baseRef:         *baseRef,
-		touched:         util.SplitCSV(*touched),
+		touched:         touchedFiles,
 		debtDeltaReason: resolveDebtDeltaReason(*debtDelta),
 		allViolations:   *allViolations,
 		offline:         *offline,
@@ -314,7 +319,14 @@ func auditBaselineAndInvariants(ctx context.Context, opts *auditOptions) error {
 		return err
 	}
 
-	unread := reportUnreadTouched(scanRep.Unread, touched)
+	// A touched unit no shell rule ran over fails unless an exceptions entry holds for it. The failure follows the ratchet
+	// verdict, so that one run shows both.
+	changed, err := unreadChangeSet(ctx, opts, scanRep.Unread, touched)
+	if err != nil {
+		return err
+	}
+	unread := config.JudgeUnreadShell(scanRep.Unread, changed, opts.effective.ManifestExceptions(), time.Now())
+	printLines(unread.Notices)
 
 	ratchet := baseline.EvaluateRatchetWithOptions(hissBase, current, touched,
 		baseline.RatchetOptions{DebtDelta: opts.debtDeltaReason != ""})
@@ -325,14 +337,14 @@ func auditBaselineAndInvariants(ctx context.Context, opts *auditOptions) error {
 			opts.debtDeltaReason)
 	}
 	if !ratchet.Passed {
-		return auditRatchetRejection(ctx, opts, scanOpts, hissBase, current, ratchet)
+		return errors.Join(auditRatchetRejection(ctx, opts, scanOpts, hissBase, current, ratchet), unread.Err())
 	}
 	printInvariantVerdict(scanRep, fmt.Sprintf("%d active violations within %d baselined limit (%s) (skipped: %d ignored directories, %d symlinks, %d oversize files, %d non-regular files)",
-		ratchet.CurrentCount, base.Count(), touchedSummary(len(touched), unread), scanRep.Skips.DirCount,
+		ratchet.CurrentCount, base.Count(), touchedSummary(len(changed), unread.Held), scanRep.Skips.DirCount,
 		scanRep.Skips.Symlinks, scanRep.Skips.Oversize, scanRep.Skips.Irregular)+" ("+opts.baselinePath+")")
 	fmt.Printf("[PASS] %s: %d active infractions within %d recorded\n", opts.baselinePath, ratchet.CurrentCount, base.Count())
 
-	return auditRatchetPassed(ctx, opts, base, ratchet)
+	return errors.Join(auditRatchetPassed(ctx, opts, base, ratchet), unread.Err())
 }
 
 // auditRatchetRejection returns an error describing why the ratchet failed.
@@ -343,12 +355,9 @@ func auditRatchetRejection(ctx context.Context, opts *auditOptions, scanOpts his
 	return fmt.Errorf("[FAIL] %s: %s", opts.baselinePath, describeRejection(ctx, opts.rootDir, opts.baselinePath, scanOpts, base, current, ratchet, opts.allViolations))
 }
 
+// auditedInfractions returns the scan's findings the ratchet judges: those no HISS scanner exception of the manifest excuses.
 func auditedInfractions(scanRep *hiss.ScanReport, opts *auditOptions) ([]baseline.Infraction, error) {
-	var exceptions []config.Exception
-	if opts.effective != nil && opts.effective.Manifest != nil {
-		exceptions = opts.effective.Manifest.Exceptions
-	}
-	violations, err := applyHISSExceptions(scanRep, exceptions, config.ExceptionDay(time.Now()))
+	violations, err := applyHISSExceptions(scanRep, opts.effective.ManifestExceptions(), config.ExceptionDay(time.Now()))
 	if err != nil {
 		return nil, err
 	}

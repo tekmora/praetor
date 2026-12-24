@@ -1927,33 +1927,134 @@ for the commits since the merge base. The list is read NUL-separated, so a file 
 quote, such as one with an umlaut, is a touched file like any other
 (`TestAuditBaselineAndInvariants_Boundary_GitQuotedNameNamed`).
 
+The list from Git is empty only where there is nothing to compare: the audited root is in no
+repository, or `HEAD` is a branch without a commit. A repository that Git cannot read fails the
+audit with Git's reason: a broken configuration, `HEAD`, branch or `.git` file, a repository Git
+refuses to use, or one on a host where `git` does not start
+(`TestGitChangeSet_Negative_DamagedRepository` and `TestGitChangeSet_Boundary_NoGitProgram` in
+[`internal/util/git_changed_test.go`](https://github.com/cordanaLLM/praetor/blob/main/internal/util/git_changed_test.go)).
+A directory in no repository needs no `git` program.
+
+Listing the changed files runs no program that a configuration names. Git reads no global or system
+configuration here and runs no filesystem monitor, hook, external diff, text conversion, clean filter
+or process filter, and starts nothing inside a submodule. A file that a filter would clean is compared
+as it lies on disk, so it can be listed although Git with the filter calls it unchanged. A rename
+lists both names, so a clone without the old blobs needs none
+(`TestGitChangeSet_Negative_RunsNoConfiguredProgram` and `TestGitChangeSet_Boundary_PartialClone` in
+[`internal/util/git_unchanged_test.go`](https://github.com/cordanaLLM/praetor/blob/main/internal/util/git_unchanged_test.go)).
+Nothing is fetched for the list, so in a clone that lacks the trees of the base
+(`--filter=tree:0`) the audit fails with Git's reason.
+
+A change set, from Git or from `--touched`, holds at most 10000 files. A longer one is refused with
+both numbers and is never cut to the bound, so split the change
+(`TestGitChangeSet_Boundary_Bound` for the list from Git,
+`TestAudit_Boundary_TouchedListReadWholeOrRefused` for `--touched`,
+`TestUnreadShellChangeSet_Boundary_Bound` for the list from Git with the new files of unread units
+in it).
+
 ### A touched shell unit that was not read
 
 The HISS shell rules run over a script or a `run:` block only when the shell reader followed all of
-it. `praetorctl audit` names each one of a touched file that no rule ran over, so a change to it is
-not taken for checked:
+it. A change to one they did not run over is not verified, so `praetorctl audit` fails it. The
+failure follows the ratchet verdict, names each unit with its line and cause, and shows both ways
+out:
 
 ```text
-[UNSCANNED] touched tools/run.sh:4: single quote still open at the end of the script; no shell rule ran over it, so it is not verified.
+[FAIL] Unread shell: touched tools/run.sh:4: single quote still open at the end of the script; no shell rule ran over it, so it is not verified.
+[FAIL] Unread shell: rewrite the construct so the shell reader follows it, or declare the file, or renew its entry, in the exceptions list of .standards.yaml (docs/guides/adoption-verification.md), for example:
+  - rule: shell-unread
+    path: "tools/run.sh"
+    category: C
+    entered: "2026-12-24"
+    expires: "2027-01-03"
+    reason: "why the construct cannot be rewritten yet"
 ```
+
+1. Rewrite the construct so that the reader follows it. A regular expression that holds `((` behind
+   `=~` goes into a variable: `pattern='^((a)|b)$'`, then `[[ $value =~ $pattern ]]`. In a workflow
+   with a YAML syntax fault, repair the YAML. Split a workflow with more than 64 jobs, or with a job
+   of more than 128 steps, into smaller ones: other checks of the audit refuse it too, so an entry
+   does not let it pass.
+2. Or declare the file in the `exceptions` list of `.standards.yaml` with rule `shell-unread`. The
+   entry names one file by `path`, never a glob, and takes a `reason`, a `category` and an `expires`
+   date like every other entry
+   ([exception fields](clang-tidy-coverage.md#exceptions)). This is the way out for a script. For a
+   `run:` block, rewrite first: other checks of the audit read workflows too and can refuse one
+   whatever the entry says.
+
+Add the entry in the commit that upgrades praetor: an engine without this gate refuses a manifest
+that names `shell-unread`.
+
+Under a live entry this check passes and prints the unit with the entry's reason and expiry:
+
+```text
+[UNSCANNED] touched tools/run.sh:4: single quote still open at the end of the script; no shell rule ran over it, so it is not verified. Excused until 2027-01-03: why the construct cannot be rewritten yet
+```
+
+- An expired entry excuses nothing: the unit fails and the line says that the entry expired.
+- An entry whose file holds no unread unit fails, changed or not, like the stale entries of the other
+  gates. Remove it once the script is read.
+- A unit of a file outside the change set does not fail and is not printed.
+- A unit counts as changed unless `HEAD`, or with `--base` the merge base, holds what its file holds
+  on disk: the same bytes, or the same bytes once each CRLF of the file is read as LF. So a new
+  script fails before it is added and after, also when it is added while the audit reads, and so does
+  an edit of a file Git was told to assume unchanged. Outside a repository nothing counts as new. A
+  list given with `--touched` is taken as it is
+  (`TestAuditBaselineAndInvariants_Negative_UnreadScriptStagedDuringRead`,
+  `TestServerAuditRefusesUnreadShellStagedDuringRead`,
+  `TestUnreadShellChangeSet_3D_ProvenUnchanged`).
+- Git converts nothing for that comparison. A conversion such as `ident` or `working-tree-encoding`
+  can turn an edited file back into its blob, so a file that one of them rewrites on checkout counts
+  as changed although nobody edited it; declare it, or take the attribute off the file. A file over
+  16 MiB that differs from its blob counts as changed too
+  (`TestGitUnchangedSince_Negative_EditGitWouldConvertAway` and
+  `TestGitUnchangedSince_Boundary_ConvertedCheckoutAndSize` in
+  [`internal/util/git_unchanged_test.go`](https://github.com/cordanaLLM/praetor/blob/main/internal/util/git_unchanged_test.go)).
+- Paths are compared with the separators of the platform. On Unix a backslash is part of a file
+  name, so `dir/script.sh` and a file named `dir\script.sh` are two files, and an entry or a change
+  of one says nothing about the other. No entry can name a file whose name holds a backslash or a
+  glob character, so its failure asks for a rewrite or a new name.
 
 The line is where the cause starts: where the quote, substitution, here-document or brace group that
 never ends opens, the line the reader gave up on, or the brace that closes no group. It is left out
 where there is none. In a workflow this holds inside a literal `run: |` block: for a `run:` value of
 another style, an unclosed `${{`, a NUL byte and a bound, the line is the one the `run:` value starts
-on, so look for the cause from there on. Up to twenty units are named and the rest are counted. The
-verdict line counts their files apart from the clean ones, as in `(2 touched files clean, 1 not read)`.
-The exit code does not change: these lines report a gap and fail nothing.
+on, so look for the cause from there on. Up to twenty units are named and the rest are counted, the
+excused and the failing ones apart. The verdict line counts their files apart from the clean ones, as
+in `(2 touched files clean, 1 not read)`.
 
-A unit is named when it is a shell script or an `sh` or `bash` `run:` block that the reader could
-not follow, holds a NUL byte, has a `${{` that no `}}` closes, or is past a bound of the scan (a
-`run:` block over 64 KiB, or one after the first 512 of its workflow, counted job by job in job ID
-order and step by step within a job, whatever each step's shell, so not by its place in the file). A
-workflow that cannot be parsed is named as a whole. Scripts and blocks of a shell no rule reads, such
-as `zsh` or `pwsh`, are not named, and neither is a file the scan leaves out: an ignored path, a
-symlink or a file over the scan's size bound.
+A unit is one shell script or `sh` or `bash` `run:` block that the reader could not follow, holds a
+NUL byte, has a `${{` that no `}}` closes, or is past a bound of the scan (a `run:` block over 64 KiB,
+or one after the first 512 of its workflow, counted job by job in job ID order and step by step within
+a job, whatever each step's shell, so not by its place in the file). A workflow the parser refuses is
+one unit as a whole, and the cause names the parser's reason: a YAML syntax fault, more than 64 jobs,
+or a job with more than 128 steps. Scripts and blocks of a shell no rule reads, such as `zsh` or
+`pwsh`, are no units, and neither is a file the scan leaves out: an ignored path, a symlink, a file
+over the scan's size bound or a workflow file past the first 64 of the repository.
+
+The same judgement (`config.JudgeUnreadShell`, in
+[`internal/config/shell_unread.go`](https://github.com/cordanaLLM/praetor/blob/main/internal/config/shell_unread.go))
+runs on these surfaces:
+
+| Surface | Change set it judges |
+| :--- | :--- |
+| `praetorctl audit` | `--touched`; else the uncommitted changes, with `--base` the commits since the merge base, and every unread unit not shown unchanged. |
+| MCP `standards_audit` | The uncommitted changes of the served tree and every unread unit `HEAD` does not hold as it is. It takes no base. |
+| Dogfood public-checkout verification | The files the adoption changed. |
+
+A dogfood report keeps the `shell-unread` entries its verdict used and the time it judged them.
+[`dogfood repairs`](dogfood-repairs.md#evidence-and-bounds) replays the verdict on those, so an entry
+that has expired since does not change a recorded result. It takes only entries that the manifest
+committed at the source commit declares. A new verification judges on its own day.
+
+In a clean tree a unit fails only `praetorctl audit --base=<ref>`, or `--touched` with its name. So CI
+has to run it with the base; this repository's CI does on pull requests. `praetorctl gate run` does
+not judge unread units: its HISS stage takes no base.
+
 `TestAuditBaselineAndInvariants_*Unread*` in
-[`cmd/standardsctl/audit_unread_test.go`](https://github.com/cordanaLLM/praetor/blob/main/cmd/standardsctl/audit_unread_test.go)
+[`cmd/standardsctl/audit_unread_test.go`](https://github.com/cordanaLLM/praetor/blob/main/cmd/standardsctl/audit_unread_test.go),
+`TestJudgeUnreadShell*` in
+[`internal/config/shell_unread_test.go`](https://github.com/cordanaLLM/praetor/blob/main/internal/config/shell_unread_test.go)
 and `TestScan_*` in
 [`internal/hiss/unread_test.go`](https://github.com/cordanaLLM/praetor/blob/main/internal/hiss/unread_test.go)
 hold these cases.

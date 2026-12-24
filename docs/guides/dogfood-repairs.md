@@ -32,9 +32,75 @@ symlinks, special files, non-UTF-8 JSON, unpaired Unicode surrogates, duplicate
 member names at any depth with case variants included (`internal/strictjson`),
 unknown fields, missing required fields and explicit null required scalars. Optional fields follow the exact representation emitted by
 `RunSuite`: omit empty `omitempty` fields. Parsing is bounded to 32 nesting levels
-and 262,144 JSON tokens. The reader never opens source, checkout or log paths named
-inside the report. A 30-second context bounds each operation; regular filesystem
-reads themselves remain subject to the kernel's I/O behavior.
+and 262,144 JSON tokens. The reader never opens source or log paths named inside the
+report, and reads a retained checkout for the one comparison below. A 30-second
+context bounds each operation; regular filesystem reads themselves remain subject
+to the kernel's I/O behavior.
+
+A public checkout that declares `shell-unread` exceptions adds `unread_shell_decision` to each
+verification attempt: the entries and the time of the
+[unread shell verdict](adoption-verification.md#a-touched-shell-unit-that-was-not-read). The loader
+judges the changed unread units again on those, never on the day it runs. It refuses a time outside
+the days of the run, an entry that no manifest of that day could declare, an entry that excuses
+nothing and a changed unit without a live entry. A report without the field that holds such a unit,
+saved before the field existed or edited, asks for a new run. An engine without the field refuses a
+report that has it as holding an unknown field.
+
+The entries sit in the report they are checked in, so the loader also reads `.standards.yaml` at
+`source_sha` in the recorded `checkout`, with `git cat-file` and without replace refs, and refuses an
+entry that this committed manifest does not declare. Git runs for that in an empty bare repository of
+its own, in a temporary folder it removes afterwards, which borrows the checkout's object folder. So
+no configuration of the checkout is read, and an `include` or `includeIf` in it opens no file. Git reads
+no multi-pack index of that folder, since one can name a pack anywhere.
+An edit of the report or of the working tree
+adds no entry. This binds the entries alone, and does not make the report tamper-proof: it is not
+signed, and whoever can write it can also take a unit out of its scan or a file out of
+`changed_files`, or name another commit.
+
+A verified case with such entries whose checkout or committed manifest cannot be read, a checkout
+refused by name below included, is not proven. That refusal stays with the case. Beside a failed or
+context-skipped case the report loads, the jobs of those cases are planned, started and read as
+before, and the plan, the summary of `dogfood repairs`, `status` and `run` name the case under
+`unproven` with the reason. With no other case to plan, the report is refused with that reason, so it
+never yields `no_failures`: run the suite again. Every other defect of the report refuses it as a
+whole, an entry the readable manifest does not declare included. A deadline that ends during the
+replay is reported as such and names no case unproven.
+
+The report names that checkout, so the loader opens it only below the folder it read the report
+from; a report that `RunSuite` returns, not yet loaded from a file, is held to its run directory. A
+suite writes `report.json` into its run directory and keeps each checkout below it, as
+`case-NN/public-loop-*/repo-NN/checkout`, so read the report where the suite wrote it: from a copy in
+another folder such a case is not proven. Refused by name are a relative path, a path with a dot-dot element,
+one that resolves outside the folder with links followed, and a checkout that is not a directory of
+its own, a Windows junction included, whose `.git` or `.git/objects` is none, or that has a
+`commondir` or an alternates file. So are
+an entry below `.git/objects` that is neither a folder nor a regular file, such as a linked fan-out
+folder, pack or loose object, more than 100000 entries below it, and a path to it that holds a line
+end. Nothing is opened before every recorded entry holds up on the report alone, an entry that names
+no unread unit included.
+
+`TestRepairReplaysWaivedUnreadShell`, `TestRepairReplaysExpiredUnreadWaiver`,
+`TestRepairRefusesUndeclaredUnreadWaiver`, `TestRepairRefusesTamperedUnreadDecision`,
+`TestRepairReadsOnlyARetainedCheckoutBelowItsReport`,
+`TestRepairReadsNoCheckoutForAnEntryThatMatchesNothing`,
+`TestRepairReadsManifestAtSourceCommitNotHead` and `TestRepairReadsTheCheckoutOfASuiteRun` in
+[`internal/dogfood/public_unread_test.go`](https://github.com/cordanaLLM/praetor/blob/main/internal/dogfood/public_unread_test.go),
+and `TestRepairReadsNoConfigurationOfTheRetainedCheckout`, `TestRepairRefusesLinkedObjects`,
+`TestRepairObjectWalk_Boundary_EntryBound`, `TestRepairRefusesACheckoutPathWithALineEnd` and
+`TestRepairRemovesItsReadingRepository` in
+[`internal/dogfood/repair_checkout_test.go`](https://github.com/cordanaLLM/praetor/blob/main/internal/dogfood/repair_checkout_test.go),
+and `TestRepairPlansAFailedCaseBesideAnUnprovenOne`,
+`TestRepairRefusesAnUnprovenCaseWithNothingElseToPlan`,
+`TestRepairRefusesEveryOtherDefectBesideAnUnprovenCase` and
+`TestRepairStatusReadsAnAttemptBesideAnUnprovenCase` in
+[`internal/dogfood/repair_unproven_test.go`](https://github.com/cordanaLLM/praetor/blob/main/internal/dogfood/repair_unproven_test.go)
+and
+[`internal/dogfood/repair_status_test.go`](https://github.com/cordanaLLM/praetor/blob/main/internal/dogfood/repair_status_test.go),
+with `TestRepairReadsNoPackThroughAMultiPackIndex`,
+`TestRepairRefusesAnUnprovenCaseBesideAProvenOne`, `TestRepairReturnsAnEndedContextNotAnUnprovenCase`
+and, in
+[`internal/dogfood/repair_unix_test.go`](https://github.com/cordanaLLM/praetor/blob/main/internal/dogfood/repair_unix_test.go),
+`TestRepairObjectWalkRefusesAPipe` and `TestRepairRefusesALinkedCheckoutFolder`, hold these cases.
 
 Each failed or context-skipped case produces one job in report order. IDs bind
 canonical JSON hashes of the complete report and case, including the immutable

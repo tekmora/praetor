@@ -114,7 +114,7 @@ func CheckBuildCurrent(ctx context.Context, root string, build Build) error {
 	if !objectNamePattern.MatchString(build.Revision) {
 		return staleBuild(build, "stamps no comparable revision")
 	}
-	absRoot, err := resolvedRoot(root)
+	absRoot, err := util.ResolveAbsolutePath(root)
 	if err != nil {
 		return fmt.Errorf("workstation: resolve checkout %s: %w", root, err)
 	}
@@ -227,16 +227,6 @@ func checkoutModule(root string) string {
 	}
 	module, _ := gomanifest.ModuleDirective(data)
 	return module
-}
-
-// resolvedRoot returns root as a clean, absolute, symlink-resolved path, the form
-// util.WithinRoot compares and os.Executable resolves to.
-func resolvedRoot(root string) (string, error) {
-	abs, err := filepath.Abs(root)
-	if err != nil {
-		return "", err
-	}
-	return filepath.EvalSymlinks(abs)
 }
 
 // changedBuildInputs lists the Go build inputs that differ between revision and root's

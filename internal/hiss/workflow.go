@@ -133,7 +133,7 @@ func (workflowLanguage) scan(src sourceFile, rep *ScanReport, opts ScanOptions) 
 		steps, err = ghworkflow.RunSteps(&spec)
 	}
 	if err != nil {
-		rep.noteUnread(src.rel, 0, causeWorkflow)
+		rep.noteUnread(src.rel, 0, workflowCause(err))
 		return false
 	}
 	file := &ScanReport{}

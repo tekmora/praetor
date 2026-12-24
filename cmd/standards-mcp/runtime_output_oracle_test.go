@@ -26,7 +26,7 @@ const (
 	maxOutputOracleFiles            = 128
 	maxOutputOracleFileBytes        = 1 << 20
 	maxOutputOracleTotalBytes       = 8 << 20
-	expectedMCPOutputCallsiteDigest = "sha256:582efa35b3a87440339c1d7b27b8b4590e65c21da496fd94bab1729bae11d55f" // The audit summary names a ruleset compared in part as skipped. Census unchanged.
+	expectedMCPOutputCallsiteDigest = "sha256:6e9a67abb3551798803d9a175c0f6a512bc41acb8edd21154d5eb7391cc8d3a2" // The unread shell verdict moved audit callsites; census unchanged.
 )
 
 type outputCallsite struct{ identity, kind string }

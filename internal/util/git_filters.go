@@ -49,6 +49,33 @@ func configuredStatusFilters(ctx context.Context, query gitFilterQuery, dir stri
 	return slices.Compact(keys), nil
 }
 
+// maxGitFilterOverrides bounds the filter commands one inspection switches off (HISS-02).
+const maxGitFilterOverrides = 128
+
+// gitFiltersOff returns the command-line overrides under which an inspection of dir runs no clean or process filter its
+// repository configuration defines. It serves a read that must judge the files and so cannot refuse them, as
+// RefuseGitStatusFilters refuses a status. A file Git would have cleaned then compares as it lies on disk, so such a
+// comparison reads it as changed unless the text on disk is the committed text. A driver name that -c cannot spell, one holding
+// "=", and a list past the bound are errors: no read runs with a filter left on.
+func gitFiltersOff(ctx context.Context, dir string) ([]string, error) {
+	keys, err := configuredStatusFilters(ctx, gitFilterQuery{probe: RunGitProbe, keys: statusFilterKeys}, dir)
+	if err != nil {
+		return nil, err
+	}
+	if len(keys) > maxGitFilterOverrides {
+		return nil, fmt.Errorf("%s configures %d git filter commands, more than the bound of %d", dir, len(keys), maxGitFilterOverrides)
+	}
+	overrides := make([]string, 0, 4*len(keys))
+	for i := 0; i < len(keys) && i < maxGitFilterOverrides; i++ {
+		driver := filterDriverName(keys[i])
+		if strings.Contains(driver, "=") {
+			return nil, fmt.Errorf("git filter %q in %s cannot be switched off on a command line; rename it", driver, dir)
+		}
+		overrides = append(overrides, "-c", keys[i]+"=", "-c", "filter."+driver+".required=false")
+	}
+	return overrides, nil
+}
+
 // selectedFilterDrivers maps each value the filter attribute takes on a tracked path of dir's
 // repository to the first such path, relative to dir. Git resolves the attribute itself, from
 // the files probe lets it read -- .gitattributes files at every level, $GIT_DIR/info/attributes,
