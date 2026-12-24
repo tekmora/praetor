@@ -989,7 +989,7 @@ func TestAdopt_PluranoRendersLicenceCaller(t *testing.T) {
 			if got != want {
 				t.Fatalf("rendered workflow mismatch:\ngot:\n%s\nwant:\n%s", got, want)
 			}
-			if !strings.Contains(got, "uses: "+pluranoHoristesLicenceAction+"@"+pluranoHoristesLicenceWorkflowSHA+"  # "+pluranoHoristesLicencePinDate) {
+			if !strings.Contains(got, "uses: "+pluranoHoristesLicenceAction+"@"+pluranoHoristesLicenceWorkflowSHA+"  # "+pluranoHoristesPinBranch) {
 				t.Fatalf("workflow lacks expected pinned uses line:\n%s", got)
 			}
 			if !hasAction(s.report, reuseWorkflowFile, actionCreate) {
@@ -1175,6 +1175,70 @@ func TestAdopt_PluranoRefusesNonSHACaller(t *testing.T) {
 				t.Errorf("isReuseRendering: rendered=%v, err=%v; want refusal error", rendered, renderErr)
 			}
 		})
+	}
+}
+
+// The caller is labelled with the branch its pin comes from. Renovate looks the label up as a tag or a branch, and a date is neither,
+// so it named a failed lookup in every repository that had one. A plain run renews a dated label, keeps the pin beside it, moved by
+// Renovate or not, and keeps any other label.
+func TestAdopt_PluranoCallerLabel(t *testing.T) {
+	const moved = "1111222233334444555566667777888899990000"
+	current := renderPluranoLicenceWorkflow(forge.FallbackDefaultBranch, pluranoHoristesLicenceWorkflowSHA)
+	if !strings.Contains(current, "@"+pluranoHoristesLicenceWorkflowSHA+"  # main\n") {
+		t.Fatalf("the rendered caller does not name the branch:\n%s", current)
+	}
+	for name, tc := range map[string]struct{ sha, label, want string }{
+		"dated":           {pluranoHoristesLicenceWorkflowSHA, "2026-10-19", "main"},
+		"dated and moved": {moved, "2026-10-19", "main"},
+		"branch":          {moved, "main", "main"},
+		"release":         {moved, "v1.2.0", "v1.2.0"},
+		"date and more":   {moved, "2026-10-19-hotfix", "2026-10-19-hotfix"},
+		"date and note":   {moved, "2026-10-19 own note", "2026-10-19 own note"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			checkPluranoLabel(t, tc.sha, tc.label, tc.want)
+		})
+	}
+}
+
+// checkPluranoLabel adopts twice over a caller that pins sha with label and wants the label want beside the same commit.
+func checkPluranoLabel(t *testing.T, sha, label, want string) {
+	t.Helper()
+	repoPath := newTestRepo(t, "plurano-label")
+	writeOriginRemote(t, repoPath, "https://github.com/plurano/repo.git")
+	mustWrite(t, filepath.Join(repoPath, supplychain.ReuseFile), "version = 1\n")
+	workflowPath := filepath.Join(repoPath, filepath.FromSlash(reuseWorkflowFile))
+	for _, style := range []func(string) string{func(text string) string { return text }, crlfText} {
+		caller := func(label string) string {
+			return style(strings.Replace(renderPluranoLicenceWorkflow(forge.FallbackDefaultBranch, sha), "  # main\n", "  # "+label+"\n", 1))
+		}
+		mustWrite(t, workflowPath, caller(label))
+		checkRelabelled(t, repoPath, label, caller(want))
+	}
+	pin := pluranoHoristesLicenceAction + "@" + sha
+	quoted := strings.Replace(renderPluranoLicenceWorkflow(forge.FallbackDefaultBranch, sha), pin+"  # main", `"`+pin+`"  # `+label, 1)
+	mustWrite(t, workflowPath, quoted)
+	checkRelabelled(t, repoPath, label, strings.Replace(quoted, "# "+label, "# "+want, 1))
+}
+
+// checkRelabelled audits the caller in repoPath, adopts twice and wants exactly text, without a replacement by --force.
+func checkRelabelled(t *testing.T, repoPath, label, text string) {
+	t.Helper()
+	workflowPath := filepath.Join(repoPath, filepath.FromSlash(reuseWorkflowFile))
+	if err := AuditPluranoLicenceCaller(t.Context(), repoPath, "plurano"); err != nil {
+		t.Errorf("the audit refuses the label %q: %v", label, err)
+	}
+	for range 2 {
+		_, session, err := prepareAdoption(t.Context(), AdoptOptions{LockSourceRoot: newAdoptLockSource(t), Path: repoPath})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := reconcileReuseGate(t.Context(), session); err != nil {
+			t.Fatal(err)
+		}
+		if got := mustRead(t, workflowPath); got != text || hasAction(session.report, reuseWorkflowFile, actionReplace) {
+			t.Fatalf("label %q became:\n%q", label, got)
+		}
 	}
 }
 
