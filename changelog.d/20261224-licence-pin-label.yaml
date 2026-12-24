@@ -1,0 +1,3 @@
+type: fixed
+title: 'adopt: the licence workflow of a plurano repository labels its plurano/horistes pin with the branch main; Renovate could not look up the date that stood there. In an otherwise current file a plain run replaces the date and keeps the pinned commit'
+breaking: false

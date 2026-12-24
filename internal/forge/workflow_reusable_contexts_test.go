@@ -250,7 +250,7 @@ func TestReusableCallContexts_JobNameExpression(t *testing.T) {
 // including a root input, to planned workflows and the rendered ruleset.
 func TestReusableCallContexts_PinnedExternalWorkflow(t *testing.T) {
 	callerContent := "on:\n  pull_request:\njobs:\n  licence:\n    name: Licence\n" +
-		"    uses: " + PluranoHoristesLicenceAction + "@" + PluranoHoristesLicenceWorkflowSHA + "  # " + PluranoHoristesLicencePinDate + "\n"
+		"    uses: " + PluranoHoristesLicenceAction + "@" + PluranoHoristesLicenceWorkflowSHA + "  # " + PluranoHoristesPinBranch + "\n"
 
 	// Positive: RequiredStatusContextsPlanned / RenderRulesetForRepository for a temp repo holding the plurano caller -> "Licence / REUSE lint".
 	root := t.TempDir()
@@ -359,7 +359,7 @@ func TestPinnedHoristesLicenceSpec_RefusesInvalidPin(t *testing.T) {
 // Positive: the pinned external secret scan caller contributes its status context.
 func TestReusableCallContexts_PinnedExternalSecretScan(t *testing.T) {
 	callerContent := "on:\n  pull_request:\njobs:\n  secrets:\n    name: Secrets\n" +
-		"    uses: " + PluranoHoristesSecretScanAction + "@" + PluranoHoristesSecretScanWorkflowSHA + "  # " + PluranoHoristesSecretScanPinDate + "\n" +
+		"    uses: " + PluranoHoristesSecretScanAction + "@" + PluranoHoristesSecretScanWorkflowSHA + "  # " + PluranoHoristesPinBranch + "\n" +
 		"    with:\n      runner: ubuntu-26.04\n"
 
 	root := t.TempDir()
@@ -449,7 +449,7 @@ func TestPinnedHoristesSecretScanSpec_RefusesInvalidPin(t *testing.T) {
 // Positive: the pinned external release please caller contributes its status context.
 func TestReusableCallContexts_PinnedExternalReleasePlease(t *testing.T) {
 	callerContent := "on:\n  pull_request:\njobs:\n  release:\n    name: Release\n" +
-		"    uses: " + PluranoHoristesReleasePleaseAction + "@" + PluranoHoristesReleasePleaseWorkflowSHA + "  # " + PluranoHoristesReleasePleasePinDate + "\n" +
+		"    uses: " + PluranoHoristesReleasePleaseAction + "@" + PluranoHoristesReleasePleaseWorkflowSHA + "  # " + PluranoHoristesPinBranch + "\n" +
 		"    with:\n      runner: ubuntu-26.04\n      app_client_id: release-app\n" +
 		"    secrets:\n      app_private_key: ${{ secrets.APP_PRIVATE_KEY }}\n"
 
@@ -543,7 +543,7 @@ func TestPinnedHoristesReleasePleaseSpec_RefusesInvalidPin(t *testing.T) {
 // Positive: the pinned external hook copy caller contributes its status context.
 func TestReusableCallContexts_PinnedExternalHookCopy(t *testing.T) {
 	callerContent := "on:\n  pull_request:\njobs:\n  hooks:\n    name: Hooks\n" +
-		"    uses: " + PluranoHoristesHookCopyAction + "@" + PluranoHoristesHookCopyWorkflowSHA + "  # " + PluranoHoristesHookCopyPinDate + "\n" +
+		"    uses: " + PluranoHoristesHookCopyAction + "@" + PluranoHoristesHookCopyWorkflowSHA + "  # " + PluranoHoristesPinBranch + "\n" +
 		"    with:\n      runner: ubuntu-26.04\n      hooks_path: .config/hooks\n"
 
 	root := t.TempDir()
@@ -680,7 +680,7 @@ func TestEvaluateCalledJobName(t *testing.T) {
 // Positive: the pinned external workflow check caller contributes its status context.
 func TestReusableCallContexts_PinnedExternalWorkflowCheck(t *testing.T) {
 	callerContent := "on:\n  pull_request:\njobs:\n  workflows:\n    name: Workflows\n" +
-		"    uses: " + PluranoHoristesWorkflowCheckAction + "@" + PluranoHoristesWorkflowCheckWorkflowSHA + "  # " + PluranoHoristesWorkflowCheckPinDate + "\n" +
+		"    uses: " + PluranoHoristesWorkflowCheckAction + "@" + PluranoHoristesWorkflowCheckWorkflowSHA + "  # " + PluranoHoristesPinBranch + "\n" +
 		"    with:\n      runner: ubuntu-26.04\n"
 
 	root := t.TempDir()

@@ -28,41 +28,34 @@ const (
 	reusableContextSeparator = " / "
 	maxExprTokens            = 64
 	maxExprStack             = 32
+	// PluranoHoristesPinBranch labels a pinned call of a plurano/horistes workflow: the branch its commit
+	// comes from. Renovate looks the label up as a tag or a branch; a date gave it a failed lookup.
+	PluranoHoristesPinBranch = "main"
 	// PluranoHoristesLicenceAction is the reusable workflow path called in plurano-owned repositories.
 	PluranoHoristesLicenceAction = "plurano/horistes/.github/workflows/licence.yml"
 	// PluranoHoristesLicenceWorkflowSHA is the commit SHA of plurano/horistes .github/workflows/licence.yml
 	// pinned in the hosted REUSE gate for plurano-owned repositories (read 2026-10-19).
 	PluranoHoristesLicenceWorkflowSHA = "5a2700ef8898bc377f0f9d13d5c95abf54f0fa4c"
-	// PluranoHoristesLicencePinDate names when PluranoHoristesLicenceWorkflowSHA was read.
-	PluranoHoristesLicencePinDate = "2026-10-19"
 	// PluranoHoristesSecretScanAction is the reusable workflow path called for secret scanning in plurano-owned repositories.
 	PluranoHoristesSecretScanAction = "plurano/horistes/.github/workflows/secret-scan.yml" // #nosec G101 -- a workflow path; "Secret" names the scan, no credential
 	// PluranoHoristesSecretScanWorkflowSHA is the commit SHA of plurano/horistes .github/workflows/secret-scan.yml
 	// pinned for secret scanning (read 2026-10-26).
 	PluranoHoristesSecretScanWorkflowSHA = "c736fac69552061fb795ac49951c5284a3f5d041" // #nosec G101 -- a public commit id, no credential
-	// PluranoHoristesSecretScanPinDate names when PluranoHoristesSecretScanWorkflowSHA was read.
-	PluranoHoristesSecretScanPinDate = "2026-10-26"
 	// PluranoHoristesReleasePleaseAction is the reusable workflow path called for release pull requests and releases in plurano-owned repositories.
 	PluranoHoristesReleasePleaseAction = "plurano/horistes/.github/workflows/release-please.yml"
 	// PluranoHoristesReleasePleaseWorkflowSHA is the commit SHA of plurano/horistes .github/workflows/release-please.yml
 	// pinned for release management (read 2026-10-26).
 	PluranoHoristesReleasePleaseWorkflowSHA = "c9632c6f9a06ccd560ffe4e1637649bcf19221db"
-	// PluranoHoristesReleasePleasePinDate names when PluranoHoristesReleasePleaseWorkflowSHA was read.
-	PluranoHoristesReleasePleasePinDate = "2026-10-26"
 	// PluranoHoristesHookCopyAction is the reusable workflow path called for hook copy drift checks in plurano-owned repositories.
 	PluranoHoristesHookCopyAction = "plurano/horistes/.github/workflows/hook-copy.yml"
 	// PluranoHoristesHookCopyWorkflowSHA is the commit SHA of plurano/horistes .github/workflows/hook-copy.yml
 	// pinned for hook copy drift verification (read 2026-10-26).
 	PluranoHoristesHookCopyWorkflowSHA = "c9632c6f9a06ccd560ffe4e1637649bcf19221db"
-	// PluranoHoristesHookCopyPinDate names when PluranoHoristesHookCopyWorkflowSHA was read.
-	PluranoHoristesHookCopyPinDate = "2026-10-26"
 	// PluranoHoristesWorkflowCheckAction is the reusable workflow path called for workflow checks in plurano-owned repositories.
 	PluranoHoristesWorkflowCheckAction = "plurano/horistes/.github/workflows/workflow-check.yml"
 	// PluranoHoristesWorkflowCheckWorkflowSHA is the commit SHA of plurano/horistes .github/workflows/workflow-check.yml
 	// pinned for workflow checks (read 2026-10-27).
 	PluranoHoristesWorkflowCheckWorkflowSHA = "0cf1751b0a80090b6385098500fdacf377b3cdef"
-	// PluranoHoristesWorkflowCheckPinDate names when PluranoHoristesWorkflowCheckWorkflowSHA was read.
-	PluranoHoristesWorkflowCheckPinDate = "2026-10-27"
 )
 
 // pinnedReusableWorkflow is a known external reusable workflow the engine pins.

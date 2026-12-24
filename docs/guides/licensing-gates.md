@@ -67,7 +67,9 @@ Adoption writes two jobs:
   as a reusable workflow caller invoking `plurano/horistes/.github/workflows/licence.yml` pinned by full
   40-hex commit SHA rather than copying the steps and requirements lock into the repository. The byte-lock
   audit accepts any 40-hex SHA pin (enabling Renovate's `github-actions` manager to update it without failing
-  drift verification) and refuses unpinned refs or tags (`TestAdopt_PluranoRendersLicenceCaller`,
+  drift verification) and refuses unpinned refs or tags. The comment behind the pin names the branch `main`,
+  which Renovate can look up. Earlier releases wrote a date there, which it could not. In a caller that is
+  otherwise current a plain adoption run replaces the date and keeps the commit (`TestAdopt_PluranoCallerLabel`, `TestAdopt_PluranoRendersLicenceCaller`,
   `TestAdopt_PluranoAcceptsBumpedSHA`, `TestAdopt_PluranoRefusesNonSHACaller` in
   `internal/adopt/reuse_gate_test.go`). A plurano repository holding an unedited copy of the older standalone
   workflow is refreshed to the caller on adoption (`TestAdopt_PluranoRefreshesCopiedReuseWorkflow`);

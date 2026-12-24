@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"regexp"
 	"strings"
 
 	"github.com/cordanaLLM/praetor/internal/config"
@@ -40,8 +41,8 @@ const (
 	// pluranoHoristesLicenceWorkflowSHA is the commit SHA of plurano/horistes .github/workflows/licence.yml
 	// pinned in the hosted REUSE gate for plurano-owned repositories (read 2026-10-19).
 	pluranoHoristesLicenceWorkflowSHA = forge.PluranoHoristesLicenceWorkflowSHA
-	// pluranoHoristesLicencePinDate names when pluranoHoristesLicenceWorkflowSHA was read.
-	pluranoHoristesLicencePinDate = forge.PluranoHoristesLicencePinDate
+	// pluranoHoristesPinBranch labels the pin: the branch its commit comes from.
+	pluranoHoristesPinBranch = forge.PluranoHoristesPinBranch
 	// pluranoOrgName is the organization name whose repositories use the reusable workflow caller.
 	pluranoOrgName = "plurano"
 )
@@ -173,11 +174,11 @@ func renderPluranoLicenceWorkflow(branch, sha string) string {
 		"jobs:\n" +
 		"  licence:\n" +
 		"    name: Licence\n" +
-		"    uses: " + pluranoHoristesLicenceAction + "@" + sha + "  # " + pluranoHoristesLicencePinDate + "\n"
+		"    uses: " + pluranoHoristesLicenceAction + "@" + sha + "  # " + pluranoHoristesPinBranch + "\n"
 }
 
 // normalisePluranoCaller normalises any 40-hex commit SHA in a plurano licence caller workflow
-// to pluranoHoristesLicenceWorkflowSHA and its canonical pin date comment for digest comparison.
+// to pluranoHoristesLicenceWorkflowSHA and its branch label for digest comparison.
 // It returns the normalised text and whether a plurano licence caller was found.
 // If the caller uses a non-40-hex ref (a tag, a branch, or a short SHA), it returns an error.
 func normalisePluranoCaller(workflow string) (string, bool, error) {
@@ -202,7 +203,7 @@ func normalisePluranoCaller(workflow string) (string, bool, error) {
 		if !hasAt || !forge.IsFullCommitSHA(ref) {
 			return "", false, fmt.Errorf("plurano licence caller %s: reference %q is not a 40-hex commit SHA", reuseWorkflowFile, val)
 		}
-		lines[i] = "    uses: " + pluranoHoristesLicenceAction + "@" + pluranoHoristesLicenceWorkflowSHA + "  # " + pluranoHoristesLicencePinDate
+		lines[i] = "    uses: " + pluranoHoristesLicenceAction + "@" + pluranoHoristesLicenceWorkflowSHA + "  # " + pluranoHoristesPinBranch
 	}
 	if !found {
 		return "", false, nil
@@ -318,6 +319,7 @@ func (s *adoptSession) reuseWorkflow(branch string) (string, error) {
 	return reuseWorkflow(branch)
 }
 
+// activePluranoWorkflow keeps an unedited caller with the commit it holds, which Renovate may have moved, and renews a dated label.
 func (s *adoptSession) activePluranoWorkflow(ctx context.Context, branch, defaultWorkflow string) (string, error) {
 	existing, exists, err := contextopt.ObserveSnapshotIn(ctx, s.repoPath, reuseWorkflowFile)
 	if err != nil || !exists {
@@ -332,10 +334,17 @@ func (s *adoptSession) activePluranoWorkflow(ctx context.Context, branch, defaul
 	}
 	expected := renderPluranoLicenceWorkflow(branch, pluranoHoristesLicenceWorkflowSHA)
 	if equal, err := util.CanonicalTextEquivalent([]byte(normalised), []byte(expected)); err == nil && equal {
-		return string(existing), nil
+		// scaffoldFile writes a rendering in the line endings of the file, so this one has LF alone.
+		text, _ := util.NormalizeLineEndings(string(existing))
+		return datedPluranoPin.ReplaceAllString(text, "${1}"+pluranoHoristesPinBranch), nil
 	}
 	return defaultWorkflow, nil
 }
+
+// datedPluranoPin matches the uses: line that calls the shared licence workflow at a full commit whose
+// label is a date and nothing else, as earlier releases wrote it. A pin named inside a label is none.
+var datedPluranoPin = regexp.MustCompile(`(?m)^([ \t]*(?:-[ \t]+)?uses:[ \t]*["']?` + regexp.QuoteMeta(pluranoHoristesLicenceAction) +
+	`@[0-9a-fA-F]{40}["']?[ \t]+#[ \t]*)[0-9]{4}-[0-9]{2}-[0-9]{2}[ \t]*$`)
 
 func (s *adoptSession) scaffoldActiveReuseGate(ctx context.Context, branch string) error {
 	prior, err := s.reusePriorDigests(ctx)
