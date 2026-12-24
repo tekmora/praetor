@@ -131,12 +131,14 @@ const RepositoryRulesetPath = ".github/rulesets/main.json"
 //
 // Adoption's branch-ruleset step and flavor apply both write this rendering, so a repository
 // either one scaffolded carries the file sync and the audit validate (ValidateRepositoryRuleset).
-func RenderRulesetForRepository(ctx context.Context, repoPath string, policy config.BranchProtectionPolicy, planned map[string][]byte) ([]byte, []string, error) {
+// A job only a run can name is left out; opts may name it (OnUnresolvedCheck).
+func RenderRulesetForRepository(ctx context.Context, repoPath string, policy config.BranchProtectionPolicy, planned map[string][]byte, opts ...ContextOption) ([]byte, []string, error) {
 	branch, err := RepositoryDefaultBranch(ctx, repoPath, nil)
 	if err != nil {
 		return nil, nil, fmt.Errorf("render %s: %w", RepositoryRulesetPath, err)
 	}
-	contexts, err := RequiredStatusContextsPlanned(ctx, repoPath, planned, ForMergeQueue(policy.MergeQueue), WithDeclaredStatusContexts(policy.StatusContexts))
+	selection := append(slices.Clone(opts), ForMergeQueue(policy.MergeQueue), WithDeclaredStatusContexts(policy.StatusContexts))
+	contexts, err := RequiredStatusContextsPlanned(ctx, repoPath, planned, selection...)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -69,17 +69,32 @@ func (s *adoptSession) reconcileSecretsBaseline(ctx context.Context, full string
 		Run:     util.RunCommand,
 	}
 	if s.report.BaselineStatus == "existing" {
-		rep, err := secretscan.Check(scanCtx, opts)
+		found, err := s.countSecretFindings(scanCtx, opts)
 		if err != nil {
 			return fmt.Errorf("secrets baseline scan: %w", err)
 		}
-		s.report.recordNotApplicable("secrets", fmt.Sprintf("Recorded %d HISS-12 secret finding(s) into %s (reason: %s)", len(rep.Blocking)+len(rep.Baselined), baselineFile, secretsAdoptionReason))
+		s.report.recordNotApplicable("secrets", fmt.Sprintf("Recorded %d HISS-12 secret finding(s) into %s (reason: %s)", found, baselineFile, secretsAdoptionReason))
 		return nil
 	}
 	if s.opts.DryRun {
 		return s.dryRunSecretsBaseline(scanCtx, opts)
 	}
 	return s.recordSecretsBaseline(scanCtx, opts, current)
+}
+
+// countSecretFindings counts the findings no HISS-12 exception excuses, beside a kept baseline.
+// A dry run with the README migration still ahead counts without reading the baseline: it leaves
+// the file as it is, and the scan's loader refuses the mixed entries a real run has moved by now.
+func (s *adoptSession) countSecretFindings(ctx context.Context, opts secretscan.Options) (int, error) {
+	if s.opts.DryRun && s.baselineMigration != nil && s.baselineMigration.Moved > 0 {
+		infractions, err := secretscan.UnexcusedSecretInfractions(ctx, opts)
+		return len(infractions), err
+	}
+	report, err := secretscan.Check(ctx, opts)
+	if err != nil {
+		return 0, err
+	}
+	return len(report.Blocking) + len(report.Baselined), nil
 }
 
 func (s *adoptSession) dryRunSecretsBaseline(ctx context.Context, opts secretscan.Options) error {

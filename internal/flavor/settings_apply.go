@@ -125,7 +125,9 @@ func applyRuleset(ctx context.Context, repoPath string, opts ApplyOptions, basel
 	if baseline.err != nil {
 		return SettingOutcome{}, baseline.err
 	}
-	content, contexts, err := forge.RenderRulesetForRepository(ctx, repoPath, baseline.inputs.Policy, nil)
+	var unnamed []string
+	content, contexts, err := forge.RenderRulesetForRepository(ctx, repoPath, baseline.inputs.Policy, nil,
+		forge.OnUnresolvedCheck(func(check forge.UnresolvedCheck) { unnamed = append(unnamed, check.String()) }))
 	if err != nil {
 		return SettingOutcome{}, fmt.Errorf("render %s: %w", forge.RepositoryRulesetPath, err)
 	}
@@ -137,7 +139,7 @@ func applyRuleset(ctx context.Context, repoPath string, opts ApplyOptions, basel
 	if err != nil {
 		return SettingOutcome{}, fmt.Errorf("read the merge_group triggers: %w", err)
 	}
-	if len(omissions) > 0 {
+	if omissions = append(unnamed, omissions...); len(omissions) > 0 {
 		notes := omissions
 		if outcome.Note != "" {
 			notes = append([]string{outcome.Note}, omissions...)

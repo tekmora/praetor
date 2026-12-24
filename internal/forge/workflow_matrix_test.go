@@ -294,14 +294,14 @@ func TestMatrixContexts_Boundary_UnreadMatrixOfAConditionalJob(t *testing.T) {
 	}
 }
 
-// Positive: a selection reads only the named workflows, so a workflow elsewhere whose contexts no
-// file shows fails the full inventory but not the selection.
+// Positive: a selection reads only the named workflows, so a workflow elsewhere that the full
+// inventory refuses does not fail the selection.
 func TestRequiredStatusContextsOf_Positive_ReadsOnlyTheNamedWorkflows(t *testing.T) {
 	root := t.TempDir()
 	writeWorkflowFixture(t, root, "docs.yml", "on: pull_request\njobs:\n  docs:\n    name: Documentation Governance\n")
-	writeWorkflowFixture(t, root, "ci.yml", "on: pull_request\njobs:\n  test:\n    strategy:\n      matrix: ${{ fromJSON(vars.LEGS) }}\n")
+	writeWorkflowFixture(t, root, "ci.yml", "on: pull_request\njobs:\n  test:\n    strategy:\n      matrix: linux\n")
 	if _, err := RequiredStatusContexts(t.Context(), root); err == nil {
-		t.Fatal("the full inventory accepted a matrix no file shows")
+		t.Fatal("the full inventory accepted a matrix GitHub rejects")
 	}
 	got, err := RequiredStatusContextsOf(t.Context(), root, []string{".github/workflows/docs.yml"})
 	if err != nil || !slices.Equal(got, []string{"Documentation Governance"}) {

@@ -1,0 +1,4 @@
+type: fixed
+title: A workflow job with a `name` or `matrix` expression only a run can resolve no longer stops adoption; it is left out of the required status checks with a warning naming workflow and job
+issue: 2250
+breaking: false

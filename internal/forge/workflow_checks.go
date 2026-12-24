@@ -150,11 +150,12 @@ func requiredStatusContextsIn(ctx context.Context, repository string, opts conte
 
 // filesContextsIn collects, in file order, the required check contexts of every workflow in files
 // inside the repository named identity (workflowCallContextsIn), reading the workflows a job
-// calls from called.
-func filesContextsIn(files []workflowFile, called calledWorkflows, identity string) ([]string, error) {
+// calls from called. A job only a run can name is left out and passed to report; with a nil
+// report it fails the collection (leftOut).
+func filesContextsIn(files []workflowFile, called calledWorkflows, identity string, report func(UnresolvedCheck)) ([]string, error) {
 	var contexts []string
 	for i := 0; i < len(files) && i < maxWorkflowFiles; i++ {
-		jobs, err := workflowCallContextsIn(files[i].Data, identity, called)
+		jobs, err := reportedCallContextsIn(files[i].Data, identity, called, leftOut(report, files[i].Name))
 		if err != nil {
 			return nil, fmt.Errorf("workflow %s: %w", files[i].Name, err)
 		}
@@ -322,7 +323,13 @@ func workflowContextsIn(data []byte, identity string) ([]string, error) {
 // covers (aggregateCoveredJobs) is a required check. A job that calls a reusable workflow
 // reports under the called workflow's jobs, not its own name (reusableCallContexts, #1212).
 func workflowCallContextsIn(data []byte, identity string, called calledWorkflows) ([]string, error) {
-	jobs, err := workflowContextJobs(data, identity, called)
+	return reportedCallContextsIn(data, identity, called, nil)
+}
+
+// reportedCallContextsIn is workflowCallContextsIn leaving out, through omit, the jobs only a
+// run can name (workflowContextJobs).
+func reportedCallContextsIn(data []byte, identity string, called calledWorkflows, omit func(UnresolvedCheck)) ([]string, error) {
+	jobs, err := workflowContextJobs(data, identity, called, omit)
 	if err != nil {
 		return nil, err
 	}
@@ -335,7 +342,8 @@ func workflowCallContextsIn(data []byte, identity string, called calledWorkflows
 
 // workflowContextJobs preserves job IDs while expanding the required contexts, so audit can
 // distinguish a renamed job from an unrelated new requirement without a second selector.
-func workflowContextJobs(data []byte, identity string, called calledWorkflows) (map[string][]string, error) {
+// A job only a run can name is passed to omit instead of failing the call; a nil omit fails it.
+func workflowContextJobs(data []byte, identity string, called calledWorkflows, omit func(UnresolvedCheck)) (map[string][]string, error) {
 	var spec workflowSpec
 	if err := yaml.Unmarshal(data, &spec); err != nil {
 		return nil, fmt.Errorf("parse: %w", err)
@@ -343,7 +351,7 @@ func workflowContextJobs(data []byte, identity string, called calledWorkflows) (
 	if !triggersOnEveryPullRequest(&spec.On) {
 		return nil, nil
 	}
-	jobs, err := provenContextJobs(&spec, identity, called)
+	jobs, err := provenContextJobs(&spec, identity, called, omit)
 	if err != nil {
 		return nil, err
 	}
@@ -352,13 +360,13 @@ func workflowContextJobs(data []byte, identity string, called calledWorkflows) (
 
 // provenContextJobs retains independent proofs for the trigger audit even when
 // another job cannot be expanded. Ruleset and rename callers require a complete
-// inventory through workflowContextJobs.
-func provenContextJobs(spec *workflowSpec, identity string, called calledWorkflows) (map[string][]string, error) {
+// inventory through workflowContextJobs, or name what is left out through omit.
+func provenContextJobs(spec *workflowSpec, identity string, called calledWorkflows, omit func(UnresolvedCheck)) (map[string][]string, error) {
 	if len(spec.Jobs) > maxJobsPerFile {
 		return nil, fmt.Errorf("workflow exceeds %d jobs", maxJobsPerFile)
 	}
 	ids := sortedJobIDs(spec.Jobs)
-	covered := aggregateCoveredJobs(spec, ids)
+	covered := aggregateCoveredJobs(spec, ids, jobCheckContexts)
 	contexts := make(map[string][]string)
 	var firstErr error
 	for i := 0; i < len(ids) && i < maxJobsPerFile; i++ {
@@ -366,9 +374,11 @@ func provenContextJobs(spec *workflowSpec, identity string, called calledWorkflo
 		if covered[ids[i]] || !requiredJob(&job, identity) {
 			continue
 		}
-		names, err := requiredJobContexts(ids[i], job, called, identity)
+		names, err := requiredJobContexts(ids[i], job, called, identity, omit)
 		if err != nil {
-			if firstErr == nil {
+			if omit != nil && isUnshownName(err) {
+				omit(UnresolvedCheck{Job: ids[i], Reason: err})
+			} else if firstErr == nil {
 				firstErr = err
 			}
 			continue
@@ -382,9 +392,9 @@ func provenContextJobs(spec *workflowSpec, identity string, called calledWorkflo
 
 // requiredJobContexts returns the contexts of one required job: those of the reusable workflow
 // it calls (reusableCallContexts), or its own (jobCheckContexts).
-func requiredJobContexts(id string, job workflowJob, called calledWorkflows, identity string) ([]string, error) {
+func requiredJobContexts(id string, job workflowJob, called calledWorkflows, identity string, omit func(UnresolvedCheck)) ([]string, error) {
 	if strings.TrimSpace(job.Uses) != "" {
-		return reusableCallContexts(id, job, called, identity)
+		return reusableCallContexts(id, job, called, identity, omit)
 	}
 	return jobCheckContexts(id, job)
 }
@@ -463,17 +473,21 @@ func advisoryJob(continueOnError string) bool {
 // branch would be permanently unmergeable by a generator that thought it was protecting it.
 // Emitting the literal text is the same defect class this repository keeps removing: a value
 // nothing evaluated, presented as one something did. So a name that holds an expression outside
-// a matrix job is refused: nothing in the file evaluates it.
+// a matrix job is refused: nothing in the file evaluates it. A name rejectedName refuses is
+// refused in every selection.
 func jobCheckContexts(id string, job workflowJob) ([]string, error) {
 	name := job.Name
 	if name == "" {
 		name = id
 	}
+	if err := rejectedName(name); err != nil {
+		return nil, fmt.Errorf("job %q: name %q: %w", id, name, err)
+	}
 	if matrix := &job.Strategy.Matrix; matrix.ShortTag() != "!!null" {
 		return matrixJobContexts(id, name, matrix)
 	}
 	if strings.Contains(name, expressionOpen) {
-		return nil, fmt.Errorf("job %q: name %q holds an expression but the job declares no strategy.matrix to evaluate it from; a required check context that no run reports blocks the branch permanently; report the result through an aggregate job with a literal name", id, name)
+		return nil, unshownName{fmt.Errorf("job %q: name %q holds an expression but the job declares no strategy.matrix to evaluate it from; a required check context that no run reports blocks the branch permanently; report the result through an aggregate job with a literal name", id, name)}
 	}
 	return []string{name}, nil
 }

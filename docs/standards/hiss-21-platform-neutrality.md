@@ -392,13 +392,16 @@ anchored node anywhere in the matrix, as GitHub Actions reads it
 This is not cosmetic. A required status check whose context no run ever reports does not fail a
 pull request — it leaves it *expected* forever, so a generator that emitted `${{ matrix.name }}`
 verbatim, or a constant name without its leg values, would permanently block the branch it
-believed it was protecting. `forge.RequiredStatusContexts` therefore refuses, with the shape
-named, every matrix whose contexts the file cannot show: an unresolved expression, a matrix,
-axis or `include` list that is itself an expression, a value whose printed form differs from its
-spelling (an unquoted `3.10` is the number 3.1), a name that is empty or begins with
-whitespace once evaluated (`${{ matrix.prefix }} Build` with an empty prefix), and the YAML merge
-key `<<`, which GitHub Actions does not read. None is ever passed through as a literal
-(`TestMatrixContexts_Negative_RefusesWhatTheFileCannotShow`). Whitespace an empty value leaves at
+believed it was protecting. `forge.RequiredStatusContexts` therefore never guesses. It leaves
+out, and names, a job whose contexts the file cannot show
+([jobs only a run can name](../adoption.md#jobs-only-a-run-can-name)): an unresolved expression,
+a matrix, axis or `include` list that is itself an expression, a value whose printed form differs
+from its spelling (an unquoted `3.10` is the number 3.1), and a name that is empty or begins with
+whitespace once evaluated (`${{ matrix.prefix }} Build` with an empty prefix). It refuses a
+broken matrix, such as one using the YAML merge key `<<`, which GitHub Actions does not read, a
+job name with an unclosed expression, and a context or function a job name does not get; any
+other faulty expression is left out with the warning, not refused. None is ever passed through
+as a literal (`TestMatrixContexts_Negative_RefusesWhatTheFileCannotShow`). Whitespace an empty value leaves at
 the end of an evaluated name is dropped, as GitHub drops it: `Build ${{ matrix.suffix }}` with an
 empty suffix reports `Build`, the way tokio's `features exclude ${{ matrix.name }}` reports
 `features exclude`.

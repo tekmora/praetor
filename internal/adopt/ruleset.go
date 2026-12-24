@@ -69,7 +69,8 @@ func reconcileBranchRuleset(ctx context.Context, s *adoptSession) error {
 	if err != nil {
 		return err
 	}
-	content, contexts, err := forge.RenderRulesetForRepository(ctx, s.repoPath, policy, planned)
+	leftOut := forge.OnUnresolvedCheck(func(check forge.UnresolvedCheck) { s.report.addWarning("%s", check) })
+	content, contexts, err := forge.RenderRulesetForRepository(ctx, s.repoPath, policy, planned, leftOut)
 	if err != nil {
 		return err
 	}

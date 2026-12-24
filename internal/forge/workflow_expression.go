@@ -6,6 +6,7 @@ package forge
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"unicode"
@@ -102,26 +103,6 @@ func defaultExprValue(specNode *yaml.Node) (exprValue, bool) {
 	return exprValue{text: defNode.Value}, true
 }
 
-// callerInputs maps the caller job's with values to literal exprValues. Any value holding
-// an expression or of an unsupported type returns ok=false so the expression is unresolved.
-func callerInputs(with map[string]any) (map[string]exprValue, bool) {
-	if len(with) == 0 {
-		return make(map[string]exprValue), true
-	}
-	if len(with) > maxMatrixKeys {
-		return nil, false
-	}
-	res := make(map[string]exprValue, len(with))
-	for k, v := range with {
-		val, ok := callerLiteralValue(v)
-		if !ok {
-			return nil, false
-		}
-		res[k] = val
-	}
-	return res, true
-}
-
 func callerLiteralValue(v any) (exprValue, bool) {
 	switch val := v.(type) {
 	case string:
@@ -143,15 +124,19 @@ func callerLiteralValue(v any) (exprValue, bool) {
 }
 
 // resolveInputs combines the called workflow's input defaults overlaid by the caller's
-// literal with values. A with value holding an expression causes ok=false.
+// literal with values. A with value holding an expression or of an unsupported type settles
+// nothing: its input is left out, default included, so a name that reads it stays unresolved.
 func resolveInputs(spec *workflowSpec, with map[string]any) (map[string]exprValue, bool) {
-	callerMap, ok := callerInputs(with)
-	if !ok {
+	if len(with) > maxMatrixKeys {
 		return nil, false
 	}
 	inputs := workflowCallDefaults(spec)
-	for k, v := range callerMap {
-		inputs[k] = v
+	for key, value := range with {
+		if literal, ok := callerLiteralValue(value); ok {
+			inputs[key] = literal
+			continue
+		}
+		maps.DeleteFunc(inputs, func(name string, _ exprValue) bool { return strings.EqualFold(name, key) })
 	}
 	return inputs, true
 }

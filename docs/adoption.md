@@ -200,6 +200,8 @@ required when the job reports on every pull request:
   nothing then verifies the Renovate pull request it merges.
 - The job is not advisory: `continue-on-error` is absent or `false`.
 - No proven aggregate job needs it directly (see the aggregate rule below).
+- The workflow file shows the name of every check the job reports (see
+  [Jobs only a run can name](#jobs-only-a-run-can-name)).
 
 Any other condition makes the job optional, a status function joined with anything else
 (`always() && ...`) included. GitHub reports a job its condition skipped as successful, so a lane
@@ -362,6 +364,56 @@ requires (`TestSync_Remote_KeepsLiveLeafChecksAndAddsTheAggregate` in
 `cmd/standardsctl/sync_remote_aggregate_test.go`). Remove the leaf checks from ruleset
 `praetor-main-protection` by hand in the repository's ruleset settings, then run
 `praetorctl plan --remote` to read the result back.
+
+### Jobs only a run can name
+
+Some check names cannot be read from the workflow file: a `name:` that reads anything but
+`matrix.<variable>` (such as `${{ startsWith(matrix.os, 'macos-') && 'macOS' || 'Linux' }}` or
+`${{ github.ref }}`), a matrix value or a whole matrix that is an expression, a value the name
+would carry that is a mapping, a list or a number spelled otherwise than it prints (an unquoted
+`3.10`), or a leg whose name would be empty. A context spelled by guess is never reported and
+blocks the branch, so such a job is left out of the required checks and the run goes on:
+
+- adoption, flavor apply and `sync` warn once per left-out job, naming the workflow and the job,
+  and a passing audit notes it
+  (`TestAdopt_Positive_UnresolvableJobNameIsLeftOutWithOneWarning`,
+  `TestAuditBranchProtection_PositiveNegative_NotesTheJobLeftOut`,
+  `TestApplyFlavor_PositiveNegative_UnresolvableJobNameIsNoted`,
+  `TestSync_UnresolvableJobNameIsWarnedOnce`, `TestOnUnresolvedCheck_Boundary_OneWarningPerCalledJob`).
+  Behind a merge queue that includes a job of a workflow without `merge_group`
+  (`TestOnUnresolvedCheck_PositiveNegative_WorkflowTheQueueLeavesOut`);
+- in a reusable workflow only that job is left out, and the other jobs of the called workflow
+  stay required (`TestRequiredStatusContexts_PositiveBoundary_ReusableKeepsItsOtherJobs`). In a
+  called job without a matrix, `${{ inputs.<name> }}` is resolved where the call passes a literal
+  value, or passes none and the input has a literal default
+  (`TestRequiredStatusContexts_PositiveBoundary_EachCallInputSettlesAlone`);
+- an aggregate with such a name covers the jobs it needs only while a named aggregate covers it
+  in turn; otherwise they stay required
+  (`TestRequiredStatusContexts_PositiveNegativeBoundary_UnnamedAggregateUnderANamedOne`).
+
+To require a left-out check, give the job a literal name, report it through an aggregate job, or
+declare the reported names in [`status_contexts`](#declared-status-contexts). A required job that
+only `needs` the left-out one does not do that: it is skipped when that job fails, and GitHub takes a
+skipped required check as passed.
+
+These faults in a workflow still stop the run:
+
+- a broken matrix, such as an empty axis, an axis, `include` or `exclude` that is not a list, or
+  an `exclude` entry naming no axis, also beside a value only a run knows
+  (`TestRequiredStatusContexts_Negative_RejectedMatrixBesideARunTimeValue`);
+- a job name with an expression, or a string in one, that is not closed;
+- a job name that reads a context `jobs.<job_id>.name` does not get (it gets `github`, `needs`,
+  `strategy`, `matrix`, `vars` and `inputs`), or that calls a status function or `hashFiles`
+  ([context availability](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#context-availability),
+  `TestRequiredStatusContexts_Negative_NameGitHubRejects`).
+
+Praetor checks no other part of an expression. A name with an unknown function, an empty
+expression, a trailing operator or an open parenthesis is left out with the warning, although
+GitHub does not run such a workflow. A matrix with an axis only a run knows is not held against
+GitHub's limit of 256 legs. A `strategy` that is an expression as a whole stops the run, although
+GitHub can run it. The selection is `forge.RequiredStatusContexts`; the warning is
+`forge.OnUnresolvedCheck`
+([`internal/forge/workflow_unresolved.go`](https://github.com/tekmora/praetor/blob/main/internal/forge/workflow_unresolved.go)).
 
 ### Declared status contexts
 

@@ -23,6 +23,9 @@ import (
 // A present ruleset must be the one the policy renders for the repository's required status
 // checks (forge.ValidateRepositoryRuleset). The audit used to check only that the file existed,
 // so "{}" and a ruleset with zero approvals and no signature rule were reported verified.
+//
+// A pass names, one line each, the jobs the required status checks leave out because only a
+// workflow run can name them (forge.OnUnresolvedCheck).
 func AuditBranchProtectionWithPolicy(ctx context.Context, manifest *config.Manifest, rootDir string, policy *config.ResolvedPolicy) (string, error) {
 	if err := auditInputsPresent(ctx, manifest, rootDir, policy); err != nil {
 		return "", err
@@ -39,11 +42,16 @@ func AuditBranchProtectionWithPolicy(ctx context.Context, manifest *config.Manif
 	if !RulesetRequired(policy.BranchProtection) {
 		return "[PASS] Branch protection ruleset not required by policy.", nil
 	}
-	skip, err := auditRulesetContent(ctx, manifest, rootDir, policy.BranchProtection)
-	if err != nil || skip != "" {
-		return skip, err
+	var notes strings.Builder
+	leftOut := forge.OnUnresolvedCheck(func(check forge.UnresolvedCheck) { notes.WriteString("\n  [NOTE] " + check.String()) })
+	skip, err := auditRulesetContent(ctx, manifest, rootDir, policy.BranchProtection, leftOut)
+	if err != nil {
+		return "", err
 	}
-	return fmt.Sprintf("[PASS] Branch protection & merge ruleset %s verified.", rulesetFile), nil
+	if skip != "" {
+		return skip + notes.String(), nil
+	}
+	return fmt.Sprintf("[PASS] Branch protection & merge ruleset %s verified.%s", rulesetFile, notes.String()), nil
 }
 
 // rulesetSkipPrefix starts the line of a ruleset audit that left required checks uncompared.
@@ -91,7 +99,7 @@ func auditInputsPresent(ctx context.Context, manifest *config.Manifest, rootDir 
 // declaration first) and its workflow-derived required status checks: the rendering adoption
 // and flavor apply write. Offline, the checks of a call it may not read are taken from the file
 // (forge.UnreadCalls), and the returned line names them.
-func auditRulesetContent(ctx context.Context, manifest *config.Manifest, rootDir string, policy config.BranchProtectionPolicy) (string, error) {
+func auditRulesetContent(ctx context.Context, manifest *config.Manifest, rootDir string, policy config.BranchProtectionPolicy, opts ...forge.ContextOption) (string, error) {
 	data, exists, err := contextopt.ObserveSnapshot(ctx, filepath.Join(rootDir, filepath.FromSlash(rulesetFile)))
 	if err != nil {
 		return "", fmt.Errorf("[FAIL] Branch protection ruleset %s could not be read: %w", rulesetFile, err)
@@ -100,8 +108,8 @@ func auditRulesetContent(ctx context.Context, manifest *config.Manifest, rootDir
 		return "", fmt.Errorf("[FAIL] Branch protection ruleset %s is missing while policy requires linear history or signed commits; run 'praetorctl sync' to reconcile", rulesetFile)
 	}
 	unread := forge.NewUnreadCalls(data)
-	contexts, err := forge.RequiredStatusContexts(ctx, rootDir, forge.ForMergeQueue(policy.MergeQueue),
-		forge.WithDeclaredStatusContexts(policy.StatusContexts), forge.WithUnreadCalls(unread))
+	contexts, err := forge.RequiredStatusContexts(ctx, rootDir, append(opts, forge.ForMergeQueue(policy.MergeQueue),
+		forge.WithDeclaredStatusContexts(policy.StatusContexts), forge.WithUnreadCalls(unread))...)
 	if err != nil {
 		return "", fmt.Errorf("[FAIL] Branch protection ruleset audit failed: discover required status checks: %w", err)
 	}

@@ -139,6 +139,31 @@ func TestAdopt_SecretsBaseline_DryRun(t *testing.T) {
 	}
 }
 
+// Boundary (#2250): a debt baseline that still awaits the README migration plans. The dry run
+// leaves the file as it is, so the secret scan's own loader must not read it; the real run then
+// moves the README entries.
+func TestAdopt_SecretsBaseline_Boundary_PendingReadmeMigration(t *testing.T) {
+	repo := setupSecretsAdoptFixture(t, true)
+	pending := `{"version":1,"total_infractions":2,"infractions":[{"rule_id":"HISS-07","file_path":"creds.py"},{"rule_id":"README-01","file_path":"README.md"}]}`
+	mustWrite(t, filepath.Join(repo, baselineFile), pending)
+	opts := readoptOptions(t, repo)
+	opts.DryRun = true
+	if _, err := Adopt(t.Context(), opts); err != nil {
+		t.Fatalf("dry run over a baseline awaiting migration: %v", err)
+	}
+	if got := mustRead(t, filepath.Join(repo, baselineFile)); got != pending {
+		t.Fatalf("the dry run changed the baseline: %s", got)
+	}
+	opts.DryRun = false
+	rep, err := Adopt(t.Context(), opts)
+	if err != nil {
+		t.Fatalf("adopt over a baseline awaiting migration: %v", err)
+	}
+	if !contains(rep.CreatedFiles, ".readme-baseline.json") {
+		t.Errorf("the README entries were not moved: %v", rep.CreatedFiles)
+	}
+}
+
 func TestAdopt_SecretsBaseline_GitleaksAbsent(t *testing.T) {
 	repoPath := setupSecretsAdoptFixture(t, false)
 	opts := readoptOptions(t, repoPath)

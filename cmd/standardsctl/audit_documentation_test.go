@@ -647,24 +647,32 @@ func documentationAuditFixture(t *testing.T) string {
 const dynamicMatrixWorkflow = "on: pull_request\njobs:\n  analyze:\n    name: Analyze (${{ matrix.language }})\n" +
 	"    strategy:\n      matrix: ${{ fromJSON(vars.LANGUAGES) }}\n"
 
+// rejectedMatrixWorkflow is a workflow GitHub rejects: its matrix is no mapping of axes.
+const rejectedMatrixWorkflow = "on: pull_request\njobs:\n  analyze:\n    strategy:\n      matrix: linux\n"
+
 // Positive: with the branch ruleset declined, the documentation gate compares only its own
-// workflow's context, so a workflow elsewhere whose contexts no file shows does not fail it (#324).
+// workflow's context, so a workflow elsewhere that the full inventory refuses does not fail it (#324).
 func TestAuditDocumentationGate_Positive_DeclinedRulesetReadsOnlyItsWorkflow(t *testing.T) {
 	root := documentationAuditFixture(t)
-	writeFixtureFile(t, root, ".github/workflows/analyze.yml", dynamicMatrixWorkflow)
+	writeFixtureFile(t, root, ".github/workflows/analyze.yml", rejectedMatrixWorkflow)
 	if err := docGate(t.Context(), declinedBranchRulesetManifest("docs:seo-portal"), root); err != nil {
 		t.Fatalf("declined ruleset audit read a workflow it never compares: %v", err)
 	}
 }
 
-// Negative: while the ruleset is checked, every workflow's contexts are needed, and one no file
-// shows still fails closed.
-func TestAuditDocumentationGate_Negative_CheckedRulesetNeedsEveryContext(t *testing.T) {
+// Negative and Boundary: while the ruleset is checked, every workflow is read, so one GitHub
+// rejects fails closed. A context only a run knows is none the ruleset needs (#2250).
+func TestAuditDocumentationGate_NegativeBoundary_CheckedRulesetReadsEveryWorkflow(t *testing.T) {
 	root := documentationAuditFixture(t)
+	manifest := &config.Manifest{Facets: []string{"docs:seo-portal"}}
 	writeFixtureFile(t, root, ".github/workflows/analyze.yml", dynamicMatrixWorkflow)
-	err := docGate(t.Context(), &config.Manifest{Facets: []string{"docs:seo-portal"}}, root)
+	if err := docGate(t.Context(), manifest, root); err != nil {
+		t.Fatalf("checked ruleset needs a context only a run knows: %v", err)
+	}
+	writeFixtureFile(t, root, ".github/workflows/analyze.yml", rejectedMatrixWorkflow)
+	err := docGate(t.Context(), manifest, root)
 	if err == nil || !strings.Contains(err.Error(), "Discover hosted documentation context") {
-		t.Fatalf("checked ruleset accepted a context no file shows: %v", err)
+		t.Fatalf("checked ruleset passed over a workflow GitHub rejects: %v", err)
 	}
 }
 
@@ -762,7 +770,8 @@ func TestAuditDocumentationScratchIgnores_SymlinkRefused(t *testing.T) {
 
 	t.Run("real .workingdir directory passes as today", func(t *testing.T) {
 		root := documentationAuditFixture(t)
-		if err := os.MkdirAll(filepath.Join(root, ".workingdir"), 0o755); err != nil {
+		// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a fixture directory needs the owner search bit; 0o700 is least privilege
+		if err := os.MkdirAll(filepath.Join(root, ".workingdir"), 0o700); err != nil {
 			t.Fatal(err)
 		}
 		if err := docGate(t.Context(), manifest, root); err != nil {
