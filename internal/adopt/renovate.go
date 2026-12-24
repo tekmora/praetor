@@ -193,7 +193,7 @@ func findRenovateConfig(ctx context.Context, s *adoptSession, paths []string) (s
 	if err != nil {
 		return "", nil, false, reportUninspectableRenovate(ctx, s, packageJSONFile, paths, err)
 	}
-	if exists && packageJSONConfiguresRenovate(ctx, data) {
+	if _, configured := packageJSONMember(ctx, data, "renovate"); exists && configured {
 		return packageJSONFile, data, true, nil
 	}
 	s.report.recordNotApplicable(renovateReportPath, "No Renovate configuration found; none created")
@@ -226,18 +226,17 @@ func uninspectableReason(ctx context.Context, err error) (string, error) {
 	return "it cannot be read safely (" + err.Error() + ")", nil
 }
 
-// packageJSONConfiguresRenovate reports whether data is a strict JSON object with a
-// top-level "renovate" member.
-func packageJSONConfiguresRenovate(ctx context.Context, data []byte) bool {
+// packageJSONMember returns the top-level member name of data, the key under which a tool reads
+// its configuration from package.json, where data is one strict JSON object that has it.
+func packageJSONMember(ctx context.Context, data []byte, name string) (jsontext.Value, bool) {
 	if clientjson.Validate(ctx, data) != nil {
-		return false
+		return nil, false
 	}
 	object, err := clientjson.DecodeObject(data)
 	if err != nil {
-		return false
+		return nil, false
 	}
-	_, found := object.Get("renovate")
-	return found
+	return object.Get(name)
 }
 
 // renovateManagedPaths returns the managed paths of every family the active facets enable,

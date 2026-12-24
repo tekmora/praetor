@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"github.com/cordanaLLM/praetor/internal/baseline"
 	"github.com/cordanaLLM/praetor/internal/config"
@@ -126,13 +127,11 @@ func (s *adoptSession) recordSecretsBaseline(ctx context.Context, opts secretsca
 }
 
 func (s *adoptSession) scaffoldSecretsGateAssets(ctx context.Context) error {
-	names := secretsassets.Names()
-	for i := 0; i < len(names) && i < secretsassets.MaxAssets; i++ {
-		data, err := secretsassets.Read(names[i])
+	for _, rel := range secretsGatePaths() {
+		data, err := secretsassets.Read(strings.TrimPrefix(rel, secretsassets.Directory+"/"))
 		if err != nil {
 			return err
 		}
-		rel := filepath.ToSlash(filepath.Join(secretsassets.Directory, names[i]))
 		if _, err := s.scaffoldFile(ctx, scaffold{
 			rel: rel, perm: filePerm, content: data, auditLocked: true,
 			created:  "Scaffolded locked secrets gate program",

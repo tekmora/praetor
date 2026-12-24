@@ -37,3 +37,19 @@ func TestSkillDirs_Boundary_NoSeparateDirectory(t *testing.T) {
 		}
 	}
 }
+
+// Positive: the copy directories of every client are listed whatever a repository selects.
+// Negative: the canonical .agents directories, which no client owns, are not among them.
+// Boundary: a client without a directory of its own contributes no empty entry.
+func TestClientCopyDirs(t *testing.T) {
+	personas, skills := ClientCopyDirs()
+	wantPersonas := []string{".claude/agents", ".github/agents", ".gemini/agents", ".codex/agents"}
+	if !slices.Equal(personas, wantPersonas) || !slices.Equal(skills, []string{".claude/skills"}) {
+		t.Fatalf("ClientCopyDirs() = %v, %v", personas, skills)
+	}
+	for _, dir := range append(personas, skills...) {
+		if dir == "" || dir == ".agents/agents" || dir == ".agents/skills" {
+			t.Errorf("ClientCopyDirs() lists %q", dir)
+		}
+	}
+}

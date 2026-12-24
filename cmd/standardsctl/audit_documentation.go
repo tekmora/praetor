@@ -277,7 +277,7 @@ func auditDocumentationGateDisabled(
 		}
 	}
 	if !declines.formatter {
-		if err := adopt.VerifyFormatterIgnore(ctx, rootDir, families); err != nil {
+		if err := auditFormatterIgnore(ctx, rootDir, families); err != nil {
 			return fmt.Errorf("[FAIL] Disabled documentation formatter inventory is stale: %w", err)
 		}
 	}
@@ -527,10 +527,19 @@ func auditDocumentationLocalWiring(
 	if declines.formatter {
 		return nil
 	}
-	if err := adopt.VerifyFormatterIgnore(ctx, rootDir, families); err != nil {
+	if err := auditFormatterIgnore(ctx, rootDir, families); err != nil {
 		return fmt.Errorf("[FAIL] Documentation formatter inventory is stale: %w", err)
 	}
 	return nil
+}
+
+// auditFormatterIgnore verifies the formatter inventory and prints what it could not read.
+func auditFormatterIgnore(ctx context.Context, rootDir string, families []managedasset.Family) error {
+	warning, err := adopt.VerifyFormatterIgnore(ctx, rootDir, families)
+	if warning != "" {
+		fmt.Printf("[WARN] %s\n", warning)
+	}
+	return err
 }
 
 func auditDocumentationMakefileWiring(ctx context.Context, rootDir string) error {

@@ -136,7 +136,7 @@ var declineContracts = map[string]declineContract{
 	"dev-container":          {audit: DeclineAuditSkipped},
 	"makefile":               {audit: DeclineAuditSkipped},
 	"editors":                {audit: DeclineAuditNone},
-	"formatter-ignore":       {audit: DeclineAuditSkipped},
+	formatterIgnoreStep:      {audit: DeclineAuditSkipped},
 	"renovate-ignore":        {audit: DeclineAuditNone},
 	"actionlint-labels":      {audit: DeclineAuditNone},
 	"coderabbit":             {audit: DeclineAuditNone},

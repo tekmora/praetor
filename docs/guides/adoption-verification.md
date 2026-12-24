@@ -414,7 +414,9 @@ while replacing prior UI Makefile renderings on refresh.
 When `README.md` exists, adoption owns only the region between
 `<!-- praetor:readme-governance:start -->` and
 `<!-- praetor:readme-governance:end -->`. It refreshes that region from the
-recorded debt baseline and preserves content outside it. The badge says
+recorded debt baseline and preserves content outside it. Where Prettier runs,
+the block carries a range ignore inside its markers
+([formatter protection](../adoption.md#formatter-protection)). The badge says
 **HISS Adopted**, never **HISS Compliant**: a baseline records existing scanner
 debt, while only a commit-bound signed Exit-0 receipt proves that a particular
 verification run passed.

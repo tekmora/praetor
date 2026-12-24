@@ -53,7 +53,7 @@ func blockBody(content string) ([]string, bool, error) {
 // blockState parses the facts renderBlock writes into the lines between the markers.
 // RecordedState then proves the parse by rendering it again through Verify.
 func blockState(lines []string, owner, name string) (State, error) {
-	var state State
+	state := State{RangeIgnore: rangeIgnored(lines)}
 	if slices.Contains(lines, documentationLine) {
 		state.DocumentationEnabled = true
 		state.RepositoryOwner, state.RepositoryName = owner, name

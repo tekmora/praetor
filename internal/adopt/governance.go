@@ -455,6 +455,9 @@ func reconcileReadme(ctx context.Context, s *adoptSession) error {
 	if err != nil {
 		return s.readmeStateError(err)
 	}
+	if state.RangeIgnore, err = s.readmeRangeIgnore(ctx, string(data)); err != nil {
+		return err
+	}
 	raw := string(data)
 	input := raw
 	if s.opts.Force {

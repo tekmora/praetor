@@ -29,6 +29,11 @@ const (
 	debtPendingLine    = debtBaselineLead + "is not recorded;"
 	debtRecordedLine   = debtBaselineLead + "anchors the debt ratchet at"
 	debtRecordedSuffix = "; audit forbids growth."
+
+	// rangeIgnoreStart and rangeIgnoreEnd are Prettier's Markdown range ignore. Without it
+	// Prettier puts an empty line inside each marker, and audit reads the block as stale (#371).
+	rangeIgnoreStart = "<!-- prettier-ignore-start -->"
+	rangeIgnoreEnd   = "<!-- prettier-ignore-end -->"
 )
 
 var (
@@ -96,6 +101,9 @@ type State struct {
 	// RepositoryHost is the lower-case host of the forge that serves RepositoryOwner/
 	// RepositoryName, as the origin remote names it; empty when unknown.
 	RepositoryHost string
+	// RangeIgnore keeps a formatter out of the block. Adoption sets it where Prettier runs;
+	// audit and `docs readme` read it back from content (RangeIgnored).
+	RangeIgnore bool
 }
 
 // Reconcile returns content with one current managed block. Human-authored content and
@@ -204,8 +212,16 @@ const (
 // a list item: MD004 takes a document's list marker style from its first list, and a block
 // near the top would otherwise impose its marker on every list the README keeps.
 func renderBlock(state State, customHISSBadge bool) string {
+	body := renderBody(state, customHISSBadge)
+	if state.RangeIgnore {
+		body = append(append([]string{rangeIgnoreStart}, body...), rangeIgnoreEnd)
+	}
+	return strings.Join(append(append([]string{Start}, body...), End), "\n")
+}
+
+// renderBody renders the lines of the block between its markers.
+func renderBody(state State, customHISSBadge bool) []string {
 	var lines, definitions []string
-	lines = append(lines, Start)
 	if !customHISSBadge {
 		badge, links := renderHISSBadge(state)
 		lines = append(lines, badge)
@@ -216,7 +232,7 @@ func renderBlock(state State, customHISSBadge bool) string {
 		lines = append(lines, badge)
 		definitions = append(definitions, links...)
 	}
-	if len(lines) > 1 {
+	if len(lines) > 0 {
 		lines = append(lines, "")
 	}
 	lines = append(lines,
@@ -240,7 +256,19 @@ func renderBlock(state State, customHISSBadge bool) string {
 	if len(definitions) > 0 {
 		lines = append(append(lines, ""), definitions...)
 	}
-	return strings.Join(append(lines, End), "\n")
+	return lines
+}
+
+// RangeIgnored reports whether content's managed block opens with the range ignore. Content
+// without a readable block reports false.
+func RangeIgnored(content string) bool {
+	lines, managed, err := blockBody(content)
+	return err == nil && managed && rangeIgnored(lines)
+}
+
+// rangeIgnored is RangeIgnored over the lines between the block's markers.
+func rangeIgnored(lines []string) bool {
+	return len(lines) > 0 && lines[0] == rangeIgnoreStart
 }
 
 func validateState(state State) error {

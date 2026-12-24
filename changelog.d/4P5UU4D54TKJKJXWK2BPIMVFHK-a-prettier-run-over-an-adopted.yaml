@@ -1,0 +1,3 @@
+type: fixed
+title: A Prettier run over an adopted repository that configures Prettier leaves every file that audit or compile-context compares alone. The .prettierignore block is now derived from what adoption writes and anchored at the repository root, and the README governance block carries a range ignore where Prettier runs. A plain adopt replaces the earlier block, which audit still accepts. Prettier now also counts as configured through a prettier key in package.json or package.yaml and through every file name its documentation lists, so audit of a repository whose configuration counts only now asks for .prettierignore until the next adopt.
+issue: '#371'

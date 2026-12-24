@@ -540,7 +540,7 @@ func adoptSteps() []namedStep {
 		// the command the same run scaffolded, and every later run found them differing from
 		// the template, a warning adoption never clears because it does not overwrite them.
 		{"editors", reconcileEditors},
-		{"formatter-ignore", reconcileFormatterIgnore},
+		{formatterIgnoreStep, reconcileFormatterIgnore},
 		{"renovate-ignore", reconcileRenovateIgnore},
 		{"actionlint-labels", reconcileActionlintLabels},
 		{"coderabbit", reconcileCodeRabbit},

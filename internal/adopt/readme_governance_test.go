@@ -10,6 +10,7 @@ import (
 	"github.com/cordanaLLM/praetor/internal/baseline"
 	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/readmepresentation"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 const (
@@ -482,4 +483,28 @@ func TestAdopt_FirstBaselineAndKeptBaselineHonorReadmeGate(t *testing.T) {
 		LockSourceRoot: lockRoot, Path: repoPath, RecordBaseline: true,
 	})
 	assertKeptRatchet(t, &keptRep.BaselineRatchets[1], false, 1, 1)
+}
+
+// Positive (#371): where Prettier runs, the block adoption writes carries the range ignore.
+// Negative: a repository without Prettier gets the block as before and no .prettierignore.
+func TestAdoptReadmeGovernanceRangeIgnoreFollowsPrettier(t *testing.T) {
+	for name, prettier := range map[string]bool{"prettier": true, "without": false} {
+		t.Run(name, func(t *testing.T) {
+			repoPath := newTestRepo(t, "readme-range-"+name)
+			mustWrite(t, filepath.Join(repoPath, readmeFile), "# Demo\n")
+			if prettier {
+				mustWrite(t, filepath.Join(repoPath, ".prettierrc"), "{}\n")
+			}
+			if _, err := Adopt(t.Context(), goldenAdoptOptions(t, repoPath)); err != nil {
+				t.Fatal(err)
+			}
+			content := mustRead(t, filepath.Join(repoPath, readmeFile))
+			if got := strings.Contains(content, "<!-- prettier-ignore-start -->"); got != prettier {
+				t.Fatalf("range ignore present=%v with Prettier=%v:\n%s", got, prettier, content)
+			}
+			if got := util.FileExists(filepath.Join(repoPath, prettierIgnoreFile)); got != prettier {
+				t.Fatalf("%s present=%v with Prettier=%v", prettierIgnoreFile, got, prettier)
+			}
+		})
+	}
 }

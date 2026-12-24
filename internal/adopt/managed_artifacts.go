@@ -6,12 +6,19 @@ package adopt
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/managedasset"
+	"github.com/cordanaLLM/praetor/internal/nodemanifest"
+	"github.com/cordanaLLM/praetor/internal/readmegovernance"
+	"github.com/cordanaLLM/praetor/internal/util"
+	"go.yaml.in/yaml/v3"
 )
 
 // Adoption writes files whose bytes it later compares, and until now it told the adopter's
@@ -22,8 +29,8 @@ import (
 // and misleading from the adopter's: it reads as a hand edit, so the first instinct is to hunt
 // for one rather than to look at the formatter that swept the tree (#116).
 //
-// The contract "these bytes are mine" existed only in praetor's head. Naming the set once, here,
-// is what lets it be told to anything else.
+// The contract "these bytes are mine" existed only in praetor's head. Composing the set once
+// (formatter_inventory.go) is what lets it be told to anything else.
 
 const (
 	// managedIgnoreBegin and managedIgnoreEnd delimit the block adoption owns inside an
@@ -31,23 +38,25 @@ const (
 	// preserved on every re-run.
 	managedIgnoreBegin = "# BEGIN praetor-managed artifacts (praetorctl adopt)"
 	managedIgnoreEnd   = "# END praetor-managed artifacts"
+	// packageYAMLFile is pnpm's form of package.json.
+	packageYAMLFile = "package.yaml"
 	// prettierIgnoreFile is the JS/TS ecosystem's ignore file. It is the first formatter to be
 	// told, because it is the one that surfaced the defect; the set itself is language-neutral.
 	prettierIgnoreFile = ".prettierignore"
 	// maxIgnoreLines bounds the ignore file this rewrite reads (HISS-02).
 	maxIgnoreLines = 4096
+	// formatterIgnoreStep is the adoption step that declares the block, the name
+	// adoption.decline takes.
+	formatterIgnoreStep = "formatter-ignore"
 )
 
 // FormatterIgnoreFile is the formatter inventory reconciled by adoption when present.
 const FormatterIgnoreFile = prettierIgnoreFile
 
-// managedArtifacts returns every path adoption writes and later compares as owned content: the
-// fixed set and the managed paths of families, the managed asset families the active facets
-// enable (EnabledManagedFamilies).
-//
-// This is the single source for that set. The paths were previously only constants scattered
-// across the package, which is why nothing could enumerate them for any other purpose.
-func managedArtifacts(families []managedasset.Family) []string {
+// earlierManagedArtifacts is the list the releases before anchored patterns rendered: a frozen
+// record of their block, so audit accepts it until a plain adopt replaces it. A file adoption
+// writes now belongs in managedArtifacts alone.
+func earlierManagedArtifacts(families []managedasset.Family) []string {
 	paths := []string{
 		manifestFile,
 		lockFile,
@@ -80,9 +89,9 @@ const (
 )
 
 // ManagedFormatterIgnoreBlock renders the exact formatter inventory for the managed asset
-// families the active facets enable.
+// families the active facets enable, in a repository that pins no upstream skill.
 func ManagedFormatterIgnoreBlock(families []managedasset.Family) string {
-	return renderFormatterIgnoreBlock(managedFormatterHeader, families)
+	return renderFormatterIgnoreBlock(managedFormatterHeader, managedArtifacts(families, nil))
 }
 
 // formatterTailBlock is the managed-artifact block adoption owns at the tail of the
@@ -94,9 +103,9 @@ func formatterTailBlock() managedTailBlock {
 	}
 }
 
-func renderFormatterIgnoreBlock(header string, families []managedasset.Family) string {
+func renderFormatterIgnoreBlock(header string, paths []string) string {
 	lines := strings.Split(strings.TrimSuffix(header, "\n"), "\n")
-	return formatterTailBlock().render(append(lines, managedArtifacts(families)...))
+	return formatterTailBlock().render(append(lines, paths...))
 }
 
 // mergeManagedIgnore returns the ignore file content with the managed block present exactly
@@ -113,51 +122,68 @@ func mergeFormatterIgnoreBlock(existing, block string) (string, error) {
 	return formatterTailBlock().merge(existing, block)
 }
 
-// VerifyManagedFormatterIgnore accepts only the converged managed block for the enabled
-// families, or, while no family is enabled, the historical rendering of the pre-documentation
-// inventory that differs only in its comment.
+// VerifyManagedFormatterIgnore accepts only a converged managed block for the enabled
+// families: the current rendering, or one an earlier release wrote (acceptedFormatterBlocks).
 func VerifyManagedFormatterIgnore(existing string, families []managedasset.Family) error {
-	merged, err := mergeManagedIgnore(existing, families)
-	if err != nil {
-		return err
-	}
-	if merged == existing {
-		return nil
-	}
-	if len(families) == 0 {
-		historical, err := mergeFormatterIgnoreBlock(existing, renderFormatterIgnoreBlock(historicalFormatterHeader, nil))
+	return verifyFormatterBlock(existing, families, nil)
+}
+
+func verifyFormatterBlock(existing string, families []managedasset.Family, pinnedSkills []string) error {
+	for _, block := range acceptedFormatterBlocks(families, pinnedSkills) {
+		merged, err := mergeFormatterIgnoreBlock(existing, block)
 		if err != nil {
 			return err
 		}
-		if historical == existing {
+		if merged == existing {
 			return nil
 		}
 	}
 	return fmt.Errorf("%s managed artifact block is stale", prettierIgnoreFile)
 }
 
+// acceptedFormatterBlocks returns the current rendering and the earlier ones: the unanchored
+// list and, while no family is enabled, the same list under the comment written before the
+// documentation facet.
+func acceptedFormatterBlocks(families []managedasset.Family, pinnedSkills []string) []string {
+	blocks := []string{
+		renderFormatterIgnoreBlock(managedFormatterHeader, managedArtifacts(families, pinnedSkills)),
+		renderFormatterIgnoreBlock(managedFormatterHeader, earlierManagedArtifacts(families)),
+	}
+	if len(families) == 0 {
+		blocks = append(blocks, renderFormatterIgnoreBlock(historicalFormatterHeader, earlierManagedArtifacts(nil)))
+	}
+	return blocks
+}
+
 // VerifyFormatterIgnore checks the facet-aware inventory when Prettier is configured or an
 // ignore file already exists. A configured formatter without the managed ignore file is stale.
-func VerifyFormatterIgnore(ctx context.Context, repoPath string, families []managedasset.Family) error {
+// Without the file, warning names a package manifest that could not be read for a "prettier" key.
+func VerifyFormatterIgnore(
+	ctx context.Context, repoPath string, families []managedasset.Family,
+) (warning string, err error) {
 	full, err := repoFile(repoPath, prettierIgnoreFile)
 	if err != nil {
-		return err
+		return "", err
 	}
 	data, exists, err := contextopt.ObserveSnapshot(ctx, full)
 	if err != nil {
-		return err
+		return "", err
 	}
-	required, err := formatterIgnoreRequired(ctx, repoPath)
+	required, warning, err := formatterIgnoreRequired(ctx, repoPath)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if !exists {
 		if required {
-			return fmt.Errorf("%s is required when Prettier is configured", prettierIgnoreFile)
+			return warning, fmt.Errorf("%s is required when Prettier is configured", prettierIgnoreFile)
 		}
-		return nil
+		return warning, nil
 	}
-	return VerifyManagedFormatterIgnore(string(data), families)
+	pinned, err := pinnedSkillNames(ctx, repoPath)
+	if err != nil {
+		return "", err
+	}
+	return "", verifyFormatterBlock(string(data), families, pinned)
 }
 
 // reconcileFormatterIgnore declares the managed artifacts to the adopter's formatter.
@@ -174,32 +200,66 @@ func reconcileFormatterIgnore(ctx context.Context, s *adoptSession) error {
 	if err != nil {
 		return err
 	}
-	applicable, err := formatterIgnoreApplicable(ctx, s, exists)
+	applicable, err := formatterIgnoreApplicable(ctx, s)
 	if err != nil || !applicable {
 		return err
 	}
-	families, err := enabledManagedFamiliesForSession(ctx, s)
+	block, err := sessionFormatterBlock(ctx, s)
 	if err != nil {
-		return fmt.Errorf("resolve the managed families for the formatter inventory: %w", err)
+		return err
 	}
-	merged, err := mergeManagedIgnore(string(data), families)
+	merged, err := mergeFormatterIgnoreBlock(string(data), block)
 	if err != nil {
 		return err
 	}
 	return publishFormatterIgnore(ctx, s, full, data, merged, exists)
 }
 
-func formatterIgnoreApplicable(ctx context.Context, s *adoptSession, exists bool) (bool, error) {
-	if exists {
-		return true, nil
+// sessionFormatterBlock renders the block for the repository the session adopts.
+func sessionFormatterBlock(ctx context.Context, s *adoptSession) (string, error) {
+	families, err := enabledManagedFamiliesForSession(ctx, s)
+	if err != nil {
+		return "", fmt.Errorf("resolve the managed families for the formatter inventory: %w", err)
 	}
-	required, err := formatterIgnoreRequired(ctx, s.repoPath)
-	if err != nil || required {
-		return required, err
+	pinned, err := pinnedSkillNames(ctx, s.repoPath)
+	if err != nil {
+		return "", err
+	}
+	return renderFormatterIgnoreBlock(managedFormatterHeader, managedArtifacts(families, pinned)), nil
+}
+
+func formatterIgnoreApplicable(ctx context.Context, s *adoptSession) (bool, error) {
+	runs, err := s.detectPrettier(ctx)
+	if err != nil || runs {
+		return runs, err
 	}
 	s.report.recordReconciled(prettierIgnoreFile,
 		"No Prettier configuration found; managed artifacts not declared to a formatter this repository does not run")
 	return false, nil
+}
+
+// prettierRuns reports whether Prettier formats the repository at repoPath: it holds an ignore
+// file or a Prettier configuration. warning is formatterIgnoreRequired's.
+func prettierRuns(ctx context.Context, repoPath string) (runs bool, warning string, err error) {
+	full, err := repoFile(repoPath, prettierIgnoreFile)
+	if err != nil {
+		return false, "", err
+	}
+	_, exists, err := contextopt.ObserveSnapshot(ctx, full)
+	if err != nil || exists {
+		return exists, "", err
+	}
+	return formatterIgnoreRequired(ctx, repoPath)
+}
+
+// detectPrettier is prettierRuns for the session's repository, its warning recorded once however
+// many steps ask.
+func (s *adoptSession) detectPrettier(ctx context.Context) (bool, error) {
+	runs, warning, err := prettierRuns(ctx, s.repoPath)
+	if warning != "" && !slices.Contains(s.report.Warnings, warning) {
+		s.report.addWarning("%s", warning)
+	}
+	return runs, err
 }
 
 func publishFormatterIgnore(
@@ -224,31 +284,83 @@ func publishFormatterIgnore(
 	return nil
 }
 
-func formatterIgnoreRequired(ctx context.Context, repoPath string) (bool, error) {
+// formatterIgnoreRequired reports whether the repository at repoPath configures Prettier: it
+// holds one of prettierConfigFiles, or a package manifest that declares it (prettierKeyDeclared,
+// whose warning it passes on).
+func formatterIgnoreRequired(ctx context.Context, repoPath string) (required bool, warning string, err error) {
 	for index := 0; index < len(prettierConfigFiles); index++ {
 		full, err := repoFile(repoPath, prettierConfigFiles[index])
 		if err != nil {
-			return false, err
+			return false, "", err
 		}
 		_, exists, err := contextopt.ObserveSnapshot(ctx, full)
 		if err != nil {
-			return false, err
+			return false, "", err
 		}
 		if exists {
-			return true, nil
+			return true, "", nil
 		}
 	}
-	return false, nil
+	required, warning = prettierKeyDeclared(ctx, repoPath)
+	return required, warning, ctx.Err()
 }
 
-// prettierConfigFiles are the configuration names whose presence means Prettier runs here.
+// prettierKeyDeclared reports whether package.json or package.yaml holds a "prettier" key with a
+// value other than null. A link inside the repository is followed, as Prettier follows it. A
+// manifest that does not parse declares nothing, since Prettier cannot read it either. One that
+// cannot be read (over 1 MiB, a folder, a link out of the repository) declares nothing and is
+// named in warning: looking for the key must not fail a repository that passed without it.
+func prettierKeyDeclared(ctx context.Context, repoPath string) (declared bool, warning string) {
+	var unread []string
+	for _, manifest := range []struct {
+		file     string
+		declares func(context.Context, []byte) bool
+	}{{packageJSONFile, packageJSONDeclaresPrettier}, {packageYAMLFile, packageYAMLDeclaresPrettier}} {
+		data, err := util.ReadConfinedLimited(repoPath, manifest.file, nodemanifest.MaxManifestBytes)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+		case err != nil:
+			unread = append(unread, fmt.Sprintf("%s cannot be read, so it declares no Prettier: %v", manifest.file, err))
+		default:
+			declared = declared || manifest.declares(ctx, data)
+		}
+	}
+	return declared, strings.Join(unread, "; ")
+}
+
+func packageJSONDeclaresPrettier(ctx context.Context, data []byte) bool {
+	value, found := packageJSONMember(ctx, data, "prettier")
+	return found && value.Kind() != 'n'
+}
+
+func packageYAMLDeclaresPrettier(_ context.Context, data []byte) bool {
+	var manifest map[string]any
+	return yaml.Unmarshal(data, &manifest) == nil && manifest["prettier"] != nil
+}
+
+// readmeRangeIgnore reports whether the README block gets the range ignore: where Prettier runs.
+// With formatter-ignore declined the repository's Prettier files are the operator's, so one
+// adoption cannot read does not fail the run: the block keeps what content's block has.
+func (s *adoptSession) readmeRangeIgnore(ctx context.Context, content string) (bool, error) {
+	runs, err := s.detectPrettier(ctx)
+	if err == nil || ctx.Err() != nil {
+		return runs, err
+	}
+	declined, declineErr := ArtifactDeclined(s.declined, formatterIgnoreStep)
+	if declineErr != nil || !declined {
+		return false, errors.Join(err, declineErr)
+	}
+	s.report.addWarning("%s: cannot tell whether Prettier runs (%v); the block keeps the range ignore it has", readmeFile, err)
+	return readmegovernance.RangeIgnored(content), nil
+}
+
+// prettierConfigFiles are the configuration files Prettier reads, in its order of precedence, as
+// https://prettier.io/docs/configuration listed them on 2026-12-24.
 var prettierConfigFiles = []string{
 	".prettierrc",
-	".prettierrc.json",
-	".prettierrc.yaml",
-	".prettierrc.yml",
-	".prettierrc.js",
-	"prettier.config.js",
-	"prettier.config.mjs",
-	"prettier.config.cjs",
+	".prettierrc.json", ".prettierrc.yml", ".prettierrc.yaml", ".prettierrc.json5",
+	".prettierrc.js", "prettier.config.js", ".prettierrc.ts", "prettier.config.ts",
+	".prettierrc.mjs", "prettier.config.mjs", ".prettierrc.mts", "prettier.config.mts",
+	".prettierrc.cjs", "prettier.config.cjs", ".prettierrc.cts", "prettier.config.cts",
+	".prettierrc.toml",
 }

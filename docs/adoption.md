@@ -692,7 +692,7 @@ writes any (`TestAdoptionScaffoldTable_MatchesTheStepChain` in
 | `api-compatibility-gate` | `tools/apicompat/gate/`, `.github/workflows/praetor-api.yml` (facet `api:public-contract`, tracked `go.mod`) |
 | `makefile` | `Makefile` with the `verify-all` target |
 | `editors` | `.editorconfig`, `.vscode/`, `.idea/`, `.zed/`, `.helix/`, `.fleet/`, `.nvim.lua`, `lua/`, `.dir-locals.el`, `standards.sublime-project`, `.clang-tidy` where the profile calls for it |
-| `formatter-ignore` | `.prettierignore` entries for managed artifacts, where a formatter is configured |
+| `formatter-ignore` | `.prettierignore` entries for the files adoption writes and compares, where Prettier runs ([formatter protection](#formatter-protection)) |
 | `renovate-ignore` | the managed-file and engine-update suppression rules, plus the workflow engine pin custom manager, in an existing Renovate configuration; none is created |
 | `actionlint-labels` | `.github/actionlint.yaml` runner labels |
 | `coderabbit` | `.coderabbit.yaml`: `reviews.auto_review.drafts`, `reviews.auto_review.base_branches` and a catch-all `reviews.path_instructions` entry |
@@ -810,6 +810,73 @@ The groups with behavior of their own:
     and no `reuse-lint` job is rendered, a declined step removes an unedited `reuse.yml` an
     earlier adoption wrote, and `lefthook.yml` migrates to the rendering without the job
     (`internal/adopt/reuse_decline_test.go`).
+
+### Formatter protection
+
+Audit and `compile-context --verify` compare files adoption writes, so a repository-wide
+formatter run must not rewrite them. Where Prettier runs, adoption declares them in a block at the
+end of `.prettierignore` (`internal/adopt/formatter_inventory.go`). Prettier runs where the
+repository root holds a `.prettierignore`, a `package.json` or `package.yaml` with a
+`"prettier"` key, or one of the configuration files the
+[Prettier documentation](https://prettier.io/docs/configuration) listed on 2026-12-24:
+`.prettierrc`, `.prettierrc.json`, `.prettierrc.yml`, `.prettierrc.yaml`, `.prettierrc.json5`,
+`.prettierrc.toml`, and `.prettierrc.*` or `prettier.config.*` ending in `js`, `mjs`, `cjs`,
+`ts`, `mts` or `cts`. Elsewhere adoption writes neither the block nor the README range ignore.
+A `package.json` or `package.yaml` that cannot be read (over 1 MiB, a folder, a link out of the
+repository) declares no Prettier, and neither does `"prettier": null`.
+
+With `formatter-ignore` declined, a linked `.prettierrc` does not fail the run: the README block
+keeps the range ignore it has, and adoption warns. A linked `.prettierignore` still fails the run
+where `docs:seo-portal` is not enabled, since adoption reads that file before it removes the
+documentation gate.
+
+Every entry starts with `/`, so it matches at the repository root alone: your
+`packages/x/AGENTS.md` is still formatted. The block lists:
+
+| Entries | Why |
+| :-- | :-- |
+| `AGENTS.md`, `AGENTS.readonly.md`, `CLAUDE.md` and the other compiled context files | projections are compared byte for byte with what `AGENTS.md` compiles to |
+| `.agents/agents/`, `.agents/skills/`, the persona directories of every client (`.claude/agents/` and the like), the register skills and pinned upstream skills under `.claude/skills/`, the plugin copies | copies are compared with their canonical source |
+| `.config/archetypes/`, `.standards.lock`, the debt and README baselines | the lock pins the catalog by digest |
+| the DevContainer bundle, `praetor-source.*.b64` included | audit compares it with its recorded inputs |
+| the managed gate files and workflows, the secrets gate, the REUSE gate, the Paperclip harness | locked text, or a rendering adoption refreshes while it is unedited |
+| `lefthook.yml`, the hook scripts and launchers, the checkpoint policy, `.config/praetor/engine.mk` | hooks run them; adoption refreshes unedited earlier texts |
+| editor settings adoption keeps current, such as `.vscode/settings.json` | adoption and `editors verify` read them as it wrote them |
+| `.github/rulesets/main.json`, `.config/labels.yaml`, `Makefile`, `.gitignore`, `.gitattributes` | owned renderings and managed blocks |
+
+Your own skills under `.claude/skills/` are not listed. A persona directory is listed whole, your
+own personas included, because `compile-context` copies them too.
+
+Files that stay yours to format:
+
+| Files | Why |
+| :-- | :-- |
+| `.standards.yaml` | your declaration; every gate reads it as YAML, not by its bytes |
+| `README.md` | only the governance block is managed, and it guards itself (below) |
+| `package.json`, `renovate.json` | yours. Adoption never edits `package.json`. Into an existing Renovate configuration it merges up to two `packageRules` entries (managed files, engine packages) and one `customManagers` entry (workflow engine pin), which Renovate reads as JSON |
+| `.claude/settings.json`, `.codex/hooks.json`, `.gemini/settings.json`, `.coderabbit.yaml`, `.github/actionlint.yaml` | adoption merges its entries into your file, and they are read as data |
+| `CONTRIBUTING.md`, `SECURITY.md`, the pull request template, `docs/adr/`, flavor templates such as `ci.yml`, `security.yml`, `.golangci.yml`, `ruff.toml`, `eslint.config.mjs` | scaffolded once and yours afterwards |
+| `.clang-tidy`, `.editorconfig`, `.idea/workspace.xml`, `.nvim.lua`, `.dir-locals.el` | developer-owned editor files, never replaced |
+| `.node-version` | yours once written |
+
+In `README.md`, the block opens with `<!-- prettier-ignore-start -->` and closes with
+`<!-- prettier-ignore-end -->` inside the Praetor markers. Audit reads from the block whether it
+carries the pair.
+
+An earlier release counted fewer configurations. Where yours counts only now, such as a
+`"prettier"` key, `prettier.config.ts` or `.prettierrc.toml`, and `formatter-ignore` is not declined,
+`praetorctl audit` fails with
+`.prettierignore is required when Prettier is configured` until a plain `praetorctl adopt` writes
+the file.
+
+`praetorctl audit` also accepts the block an earlier release wrote, a shorter list without the
+leading `/`. A plain `praetorctl adopt` replaces it and adds the README range ignore. If Prettier
+already rewrote files under the earlier block, restore them from version control before you run
+adopt. Otherwise adoption can read a rewritten context projection as text of yours and fold it
+into `AGENTS.md`.
+
+A test adopts real repositories and fails for every written file that is neither in the block nor
+listed as yours (`cmd/standardsctl/audit_formatter_inventory_e2e_test.go`).
 
 ### Organisation .github repositories
 

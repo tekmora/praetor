@@ -684,9 +684,10 @@ DevContainer rule or is not at the end of the file (`TestAuditFigureFamilyGolden
 formatter paths, or a structurally declared hosted status context instead of
 silently treating them as active. Operator-owned files at the same paths, prose
 that mentions a marker, and unrelated ruleset metadata are not claimed by the
-disabled facet. A `.prettierignore` inventory written before this gate existed
-differs from the current one only in its comment line and still passes while
-the facet is disabled; the next `praetorctl adopt` rewrites the comment.
+disabled facet. A `.prettierignore` block an earlier release wrote still passes,
+with the facet enabled or disabled, and the next `praetorctl adopt` replaces it
+([formatter protection](../adoption.md#formatter-protection)). The block written
+before this gate existed passes only while the facet is disabled.
 
 The hosted workflow (this repository's own `.github/workflows/praetor-docs.yml`)
 and the template `adopt.DocumentationWorkflow()` emits to adopters
