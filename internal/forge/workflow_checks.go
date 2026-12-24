@@ -94,7 +94,7 @@ func requiredStatusContexts(ctx context.Context, repoPath string, planned map[st
 	if err != nil {
 		return nil, err
 	}
-	called := newCalledWorkflows(files)
+	called := auditCalledWorkflows(ctx, files)
 	if selected != nil {
 		files = slices.DeleteFunc(files, func(file workflowFile) bool { return !selected[file.Name] })
 	}
@@ -145,7 +145,7 @@ func requiredStatusContextsIn(ctx context.Context, repository string, opts conte
 	if err != nil {
 		return nil, err
 	}
-	return selectContexts(files, newCalledWorkflows(files), repository, opts)
+	return selectContexts(files, auditCalledWorkflows(ctx, files), repository, opts)
 }
 
 // filesContextsIn collects, in file order, the required check contexts of every workflow in files

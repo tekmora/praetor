@@ -687,15 +687,39 @@ func auditManagedGitIgnoreBlock(ctx context.Context, rootDir string) (string, er
 
 // auditDocumentationHostedWiring checks that the hosted documentation workflows report their
 // contexts and, unless declined, that the ruleset is the one protection renders for the
-// repository's default branch (forge.RepositoryDefaultBranch) and those contexts.
+// repository's default branch (forge.RepositoryDefaultBranch) and those contexts. Offline, the
+// checks of a call it may not read are taken from the file (forge.UnreadCalls) and named.
 func auditDocumentationHostedWiring(
 	ctx context.Context, manifest *config.Manifest, protection config.BranchProtectionPolicy, rootDir string, rulesetDeclined bool,
 ) error {
 	families := adopt.DocumentationFamilies()
-	contexts, err := hostedDocumentationContexts(ctx, rootDir, families, rulesetDeclined, protection.MergeQueue, forge.WithDeclaredStatusContexts(protection.StatusContexts))
+	// The ruleset is read first, for the checks of a call not read; a failed read is reported after the workflows.
+	var ruleset []byte
+	var readErr error
+	var unread *forge.UnreadCalls
+	if !rulesetDeclined {
+		ruleset, readErr = contextopt.ReadSnapshot(ctx, filepath.Join(rootDir, ".github", "rulesets", "main.json"))
+		unread = forge.NewUnreadCalls(ruleset)
+	}
+	contexts, err := hostedDocumentationContexts(ctx, rootDir, families, rulesetDeclined, protection.MergeQueue,
+		forge.WithDeclaredStatusContexts(protection.StatusContexts), forge.WithUnreadCalls(unread))
 	if err != nil {
 		return fmt.Errorf("[FAIL] Discover hosted documentation context: %w", err)
 	}
+	if err := requireDocumentationContexts(families, contexts); err != nil {
+		return err
+	}
+	if rulesetDeclined {
+		return nil
+	}
+	if readErr != nil {
+		return fmt.Errorf("[FAIL] Read documentation branch ruleset: %w", readErr)
+	}
+	return auditDocumentationRuleset(ctx, manifest, protection, rootDir, ruleset, contexts, unread)
+}
+
+// requireDocumentationContexts fails when a hosted documentation workflow does not report its family's required context.
+func requireDocumentationContexts(families []managedasset.Family, contexts []string) error {
 	for index := 0; index < len(families) && index < managedasset.MaxFamilies; index++ {
 		family := families[index]
 		if family.StatusContext != "" && !slices.Contains(contexts, family.StatusContext) {
@@ -703,19 +727,23 @@ func auditDocumentationHostedWiring(
 				family.Kind, family.StatusContext)
 		}
 	}
-	if rulesetDeclined {
-		return nil
-	}
-	ruleset, err := contextopt.ReadSnapshot(ctx, filepath.Join(rootDir, ".github", "rulesets", "main.json"))
-	if err != nil {
-		return fmt.Errorf("[FAIL] Read documentation branch ruleset: %w", err)
-	}
+	return nil
+}
+
+// auditDocumentationRuleset compares the committed ruleset with the one protection renders for contexts.
+func auditDocumentationRuleset(
+	ctx context.Context, manifest *config.Manifest, protection config.BranchProtectionPolicy, rootDir string,
+	ruleset []byte, contexts []string, unread *forge.UnreadCalls,
+) error {
 	defaultBranch, err := forge.RepositoryDefaultBranch(ctx, rootDir, manifest)
 	if err != nil {
 		return fmt.Errorf("[FAIL] Documentation branch ruleset audit failed: %w", err)
 	}
-	if err := forge.ValidateRepositoryRuleset(ruleset, defaultBranch, protection, contexts); err != nil {
+	if err := unread.Validate(ruleset, defaultBranch, protection, contexts); err != nil {
 		return fmt.Errorf("[FAIL] Documentation required status context is not reconciled in the branch ruleset: %w", err)
+	}
+	if skip := adopt.RulesetSkipLine(unread); skip != "" {
+		fmt.Println(skip)
 	}
 	return nil
 }

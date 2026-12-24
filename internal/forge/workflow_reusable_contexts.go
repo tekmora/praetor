@@ -1,11 +1,13 @@
 package forge
 
 import (
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
+	"github.com/cordanaLLM/praetor/internal/ghworkflow"
 	"github.com/cordanaLLM/praetor/internal/util"
-	"go.yaml.in/yaml/v3"
 )
 
 const (
@@ -194,82 +196,134 @@ var knownPinnedExternalWorkflows = map[string]pinnedReusableWorkflow{
 // a reusable workflow of this repository (localWorkflowPrefix) reads the jobs it runs. Each
 // document is parsed once, on its first call.
 type calledWorkflows struct {
-	data   map[string][]byte
-	parsed map[string]*workflowSpec
+	data    map[string][]byte
+	parsed  map[string]*resolvedWorkflow
+	resolve func(util.PinnedAction) (*workflowSpec, string)
+	offline bool         // the audit may not ask the forge
+	unread  *UnreadCalls // where the checks of a call refused offline come from; nil refuses them
 }
 
 // newCalledWorkflows indexes files by name. A caller that selects some workflows indexes all of
 // them, so a selected workflow can call one that is not selected.
 func newCalledWorkflows(files []workflowFile) calledWorkflows {
-	called := calledWorkflows{data: make(map[string][]byte, len(files)), parsed: map[string]*workflowSpec{}}
+	called := calledWorkflows{data: make(map[string][]byte, len(files)), parsed: map[string]*resolvedWorkflow{}}
 	for i := 0; i < len(files) && i < maxWorkflowFiles; i++ {
 		called.data[files[i].Name] = files[i].Data
 	}
 	return called
 }
 
-// spec returns the reusable workflow uses names, which job, the calling job, calls. A workflow
-// of another repository is refused unless it matches a known external reusable workflow the engine
-// pins at the pinned commit SHA. So is a local name that is no workflow of this repository
-// declaring workflow_call.
-func (c calledWorkflows) spec(job, uses string) (*workflowSpec, error) {
-	trimmed := strings.TrimSpace(uses)
-	name, local := strings.CutPrefix(trimmed, localWorkflowPrefix)
+// resolvedWorkflow records the file whose jobs are being expanded. A zero origin
+// means the caller's tree, including planned writes or the selected local commit.
+type resolvedWorkflow struct {
+	*workflowSpec
+	origin util.PinnedAction
+}
+
+// spec resolves ./ relative to the file containing the call, including at a foreign commit.
+func (c calledWorkflows) spec(call reusableCall) (*resolvedWorkflow, error) {
+	uses := strings.TrimSpace(call.uses)
+	name, local := strings.CutPrefix(uses, localWorkflowPrefix)
 	if !local {
-		return c.externalSpec(job, trimmed)
+		return c.externalSpec(call.job, uses)
+	}
+	if call.origin.Action != "" {
+		return c.foreignSibling(call, name)
 	}
 	if spec, ok := c.parsed[name]; ok {
 		return spec, nil
 	}
-	// Files are indexed by name, so a call into a subdirectory, where GitHub runs no
-	// reusable workflow, finds none.
 	data, ok := c.data[name]
 	if !ok {
-		return nil, fmt.Errorf("job %q calls %s, which is no workflow in %s", job, uses, plannedWorkflowDir)
+		return nil, fmt.Errorf("job %q calls %s, which is no workflow in %s", call.job, uses, plannedWorkflowDir)
 	}
-	var spec workflowSpec
-	if err := yaml.Unmarshal(data, &spec); err != nil {
-		return nil, fmt.Errorf("job %q calls %s: parse: %w", job, uses, err)
+	spec, err := ghworkflow.Parse(data)
+	if err != nil {
+		return nil, fmt.Errorf("job %q calls %s: %w", call.job, uses, err)
 	}
-	if _, reusable := eventTrigger(&spec.On, workflowCallEvent); !reusable {
-		return nil, fmt.Errorf("job %q calls %s, which declares no %s trigger", job, uses, workflowCallEvent)
+	if reason := invalidCallee(&spec); reason != "" {
+		return nil, fmt.Errorf("job %q calls %s, which %s", call.job, uses, reason)
 	}
-	if len(spec.Jobs) > maxJobsPerFile {
-		return nil, fmt.Errorf("job %q calls %s, which exceeds %d jobs", job, uses, maxJobsPerFile)
-	}
-	c.parsed[name] = &spec
-	return &spec, nil
+	c.parsed[name] = &resolvedWorkflow{workflowSpec: &spec}
+	return c.parsed[name], nil
 }
 
-// externalSpec resolves an external reusable workflow against the engine's pinned table.
-func (c calledWorkflows) externalSpec(job, uses string) (*workflowSpec, error) {
+// foreignSibling inherits only the verified repository and commit. The filename
+// must still name a workflow directly under .github/workflows.
+func (c calledWorkflows) foreignSibling(call reusableCall, name string) (*resolvedWorkflow, error) {
+	path := plannedWorkflowDir + name
+	if _, ok := plannedWorkflowName(path); !ok || strings.ContainsAny(name, "@\\") || strconv.Quote(name) != `"`+name+`"` {
+		return nil, fmt.Errorf("job %q in %s calls invalid workflow path %q", call.job, call.origin.Action, call.uses)
+	}
+	owner, repo, _, err := externalCoordinates(call.origin)
+	if err != nil {
+		return nil, err
+	}
+	pin := util.PinnedAction{Action: owner + "/" + repo + "/" + path, SHA: call.origin.SHA}
+	return c.verifiedSpec(call.job, pin)
+}
+
+// externalSpec admits only known external workflows. Embedded job definitions
+// describe one file and cannot establish the contents of another file.
+func (c calledWorkflows) externalSpec(job, uses string) (*resolvedWorkflow, error) {
 	pin, pinned := util.ParseSHAPin(uses)
 	entry, known := knownPinnedExternalWorkflows[pin.Action]
-	if known && pinned {
-		if pin.SHA == entry.sha {
-			if spec, ok := c.parsed[uses]; ok {
-				return spec, nil
-			}
-			var spec workflowSpec
-			if err := yaml.Unmarshal([]byte(entry.yaml), &spec); err != nil {
-				return nil, fmt.Errorf("job %q calls %s: parse: %w", job, uses, err)
-			}
-			c.parsed[uses] = &spec
-			return &spec, nil
-		}
-		return nil, fmt.Errorf("job %q calls the reusable workflow %s at %s; only the pinned commit %s is supported "+
-			"(move the engine pin (%s) first)", job, pin.Action, pin.SHA, entry.sha, entry.pinName)
+	if !pinned || !known {
+		return nil, unsupportedWorkflow(job, uses)
 	}
+	if pin.SHA != entry.sha {
+		return c.verifiedSpec(job, pin)
+	}
+	if spec, ok := c.parsed[uses]; ok {
+		return spec, nil
+	}
+	spec, reason := parseExternalCallee([]byte(entry.yaml), pin)
+	if spec == nil {
+		return nil, fmt.Errorf("embedded workflow %s: %q", uses, reason)
+	}
+	ids := sortedJobIDs(spec.Jobs)
+	for i := 0; i < len(ids) && i < maxJobsPerFile; i++ {
+		id := ids[i]
+		if nested := spec.Jobs[id].Uses; nested != "" {
+			return nil, fmt.Errorf("embedded workflow %s job %q calls %q: nested calls require a complete workflow", uses, id, nested)
+		}
+	}
+	c.parsed[uses] = &resolvedWorkflow{spec, pin}
+	return c.parsed[uses], nil
+}
 
-	return nil, fmt.Errorf("job %q calls the reusable workflow %s of another repository; its jobs, and so the "+
-		"check contexts \"<job> / <called job>\" the forge reports for it, cannot be read here, and a required "+
-		"check context that no run reports blocks the branch permanently", job, uses)
+// unsupportedWorkflow keeps untrusted references on one line and gives a repair for the actual caller.
+func unsupportedWorkflow(job, uses string) error {
+	action, _, _ := strings.Cut(uses, "@")
+	repair := "unknown workflow; move the reusable workflow into this repository and call it with ./.github/workflows/<file>"
+	if _, known := knownPinnedExternalWorkflows[action]; known {
+		repair = "invalid pin; pin this workflow to a full commit SHA on its default branch"
+	}
+	ref := strconv.Quote(uses)
+	return fmt.Errorf("job %q calls the reusable workflow %s of another repository: %s", job, ref[1:len(ref)-1], repair)
+}
+
+// verifiedSpec shares the per-command cache for direct and nested foreign reads.
+func (c calledWorkflows) verifiedSpec(job string, pin util.PinnedAction) (*resolvedWorkflow, error) {
+	if c.resolve == nil {
+		return nil, fmt.Errorf("job %q calls %s@%s: %s", job, pin.Action, pin.SHA, offlineWorkflowReason(pin, "no reusable workflow reader configured"))
+	}
+	spec, reason := c.resolve(pin)
+	if spec == nil {
+		refusal := fmt.Sprintf("job %q calls %s@%s: %q", job, pin.Action, pin.SHA, reason)
+		if c.offline {
+			return nil, &WorkflowOfflineError{refusal}
+		}
+		return nil, errors.New(refusal)
+	}
+	return &resolvedWorkflow{spec, pin}, nil
 }
 
 // reusableCall is one call still to expand: the contexts of the job that makes it, the
 // workflow it calls, the calling job's id for messages, the level the called workflow
 // runs at (the workflow a trigger starts is level 1), and the with inputs passed by the caller.
 type reusableCall struct {
+	origin   util.PinnedAction
 	prefixes []string
 	uses     string
 	job      string
@@ -298,7 +352,9 @@ func reusableCallContexts(id string, job workflowJob, called calledWorkflows, id
 		}
 		found, calls, err := expandReusableCall(queue[next], called, identity)
 		if err != nil {
-			return nil, err
+			if found, err = called.unread.take(queue[next].prefixes, err); err != nil {
+				return nil, err
+			}
 		}
 		contexts = append(contexts, found...)
 		if len(contexts) > maxReusableContexts {
@@ -312,12 +368,12 @@ func reusableCallContexts(id string, job workflowJob, called calledWorkflows, id
 // expandReusableCall returns the contexts the jobs of one called workflow report and the calls
 // its jobs make in turn, one level deeper.
 func expandReusableCall(call reusableCall, called calledWorkflows, identity string) ([]string, []reusableCall, error) {
-	spec, err := called.spec(call.job, call.uses)
+	spec, err := called.spec(call)
 	if err != nil {
 		return nil, nil, err
 	}
 	ids := sortedJobIDs(spec.Jobs)
-	covered := aggregateCoveredJobs(spec, ids)
+	covered := aggregateCoveredJobs(spec.workflowSpec, ids)
 	var contexts []string
 	var calls []reusableCall
 	for i := 0; i < len(ids) && i < maxJobsPerFile; i++ {
@@ -325,7 +381,7 @@ func expandReusableCall(call reusableCall, called calledWorkflows, identity stri
 		if covered[ids[i]] || !requiredJob(&job, identity) {
 			continue
 		}
-		names, err := calledJobContexts(ids[i], job, spec, call.with)
+		names, err := calledJobContexts(ids[i], job, spec.workflowSpec, call.with)
 		if err != nil {
 			return nil, nil, fmt.Errorf("%s: %w", call.uses, err)
 		}
@@ -338,7 +394,7 @@ func expandReusableCall(call reusableCall, called calledWorkflows, identity stri
 			return nil, nil, fmt.Errorf("%s: job %q calls %s at level %d, deeper than the %d levels GitHub runs",
 				call.uses, ids[i], job.Uses, call.level+1, maxReusableLevels)
 		}
-		calls = append(calls, reusableCall{prefixes: joined, uses: job.Uses, job: ids[i], level: call.level + 1, with: job.With})
+		calls = append(calls, reusableCall{origin: spec.origin, prefixes: joined, uses: job.Uses, job: ids[i], level: call.level + 1, with: job.With})
 	}
 	return contexts, calls, nil
 }

@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/cordanaLLM/praetor/internal/contextopt"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 const (
@@ -25,7 +26,7 @@ const (
 	maxOutputOracleFiles            = 128
 	maxOutputOracleFileBytes        = 1 << 20
 	maxOutputOracleTotalBytes       = 8 << 20
-	expectedMCPOutputCallsiteDigest = "sha256:c18a3bb0b91832a4975fc58612c77b49cb04532b549df3dfdb09c52e2c91656b" // Context registry import moved capability callsites; census unchanged.
+	expectedMCPOutputCallsiteDigest = "sha256:582efa35b3a87440339c1d7b27b8b4590e65c21da496fd94bab1729bae11d55f" // The audit summary names a ruleset compared in part as skipped. Census unchanged.
 )
 
 type outputCallsite struct{ identity, kind string }
@@ -1190,7 +1191,7 @@ func exercise() { consume(nil) }
 func TestIndependentOutputCensusFileBound(t *testing.T) {
 	root := t.TempDir()
 	directory := filepath.Join(root, "cmd", "standards-mcp")
-	if err := os.MkdirAll(directory, 0o700); err != nil {
+	if err := os.MkdirAll(directory, util.SecureDirPerm); err != nil {
 		t.Fatal(err)
 	}
 	for index := 0; index <= maxOutputOracleFiles; index++ {

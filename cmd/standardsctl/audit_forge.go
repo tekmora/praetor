@@ -33,30 +33,13 @@ var (
 	// actionsForgeEndpoint is the GitHub REST API the live forge checks read. Tests point it
 	// at a stand-in forge; nothing else changes it.
 	actionsForgeEndpoint = util.DefaultGitHubAPIBase
-	// resolveActionsToken finds the token the live forge checks read with: GITHUB_TOKEN,
-	// GH_TOKEN, then the gh CLI session, and the reason a gh on PATH refused the read for a
-	// temporary cause (util.ResolveAuthTokenRefusal). TestMain replaces it, so no test reads
-	// the operator's credential or asks the real forge.
-	resolveActionsToken = func(ctx context.Context) (string, string) { return util.ResolveAuthTokenRefusal(ctx, "") }
+	// TestMain supplies a stub. A nil resolver selects the shared forge login.
+	resolveActionsToken func(context.Context) (string, string)
 )
 
-// missingForgeLogin is the reason a live forge check gives when no token was found.
-const missingForgeLogin = "no forge token: set GITHUB_TOKEN or GH_TOKEN, or sign in with gh"
-
-// actionsToken resolves the live forge checks' token, or the reason they are not made: a gh
-// that refused the token read for a temporary cause, such as a guard wrapper while the login
-// keyring is locked, is a skip naming that refusal (skipped), reported at once instead of after
-// the forge deadline and never as a pass; no token at all is missingForgeLogin.
-func actionsToken(ctx context.Context) (token, notMade string, skipped bool) {
-	token, refusal := resolveActionsToken(ctx)
-	switch {
-	case refusal != "":
-		return "", "forge not read, skipped: gh refused the token read: " + refusal, true
-	case token == "":
-		return "", missingForgeLogin, false
-	default:
-		return token, "", false
-	}
+// workflowAccess shares the CLI login and endpoint across the live and reusable workflow checks.
+func workflowAccess() forge.WorkflowAccess {
+	return forge.WorkflowAccess{Endpoint: actionsForgeEndpoint, ResolveToken: resolveActionsToken}
 }
 
 // visibilityReader reads what visibility the repository has on the forge: forge.GitHubDriver,
@@ -98,11 +81,10 @@ func openActionsForge(ctx context.Context, rootDir string, repo config.Repositor
 	if err := verifyOriginIdentity(ctx, rootDir, actionsForgeHost, repo.Owner, repo.Name); err != nil {
 		return actionsForge{notMade: err.Error()}
 	}
-	token, notMade, skipped := actionsToken(ctx)
-	if token == "" {
+	driver, notMade, skipped := workflowAccess().Open(ctx)
+	if driver == nil {
 		return actionsForge{notMade: notMade, skipped: skipped}
 	}
-	driver := forge.NewGitHubDriver(token, actionsForgeEndpoint)
 	driver.SetRepository(repo.Owner, repo.Name)
 	return actionsForge{reader: driver, protection: driver, visibility: driver}
 }

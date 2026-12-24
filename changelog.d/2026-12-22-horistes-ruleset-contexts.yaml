@@ -1,0 +1,4 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+type: fixed
+title: The required checks of a repository that calls the shared Horistes workflows come from the commit it pins, in every command and MCP tool. An offline audit takes only the checks of a call it cannot expand from the committed ruleset, names them and compares everything else.

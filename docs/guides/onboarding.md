@@ -43,7 +43,9 @@ lock would pin; without it the dry run exits 1 with `new lock pins require an ex
 lock source root`. The files adoption writes are listed step by step in
 [What Adoption Scaffolds Automatically](../adoption.md#what-adoption-scaffolds-automatically).
 `--offline` makes the audit read nothing from the forge: the live Actions permission, workflow
-run and branch-protection checks report as not made.
+run and branch-protection checks report as not made. So do the required checks of a job that
+calls [a shared workflow at a commit the engine does not hold](licensing-gates.md); the rest of
+the committed ruleset is still compared.
 
 HISS debt is recorded in `.standards-baseline.json`; README presentation debt uses
 `.readme-baseline.json`, with independent per-file counts and ratchets. To enforce

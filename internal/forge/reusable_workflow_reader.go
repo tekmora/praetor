@@ -78,7 +78,7 @@ func (g *GitHubDriver) ReusableWorkflowAt(ctx context.Context, owner, repo, path
 // readReusableWorkflowResponse reads and checks the response bytes, enforcing the 256 KiB bound.
 func readReusableWorkflowResponse(resp *http.Response, owner, repo, path, sha string) ([]byte, error) {
 	if resp.StatusCode == http.StatusNotFound {
-		return nil, fmt.Errorf("reusable workflow %s/%s/%s@%s: %w", owner, repo, path, sha, ErrRepositoryNotVisible)
+		return nil, fmt.Errorf("reusable workflow %s/%s/%s@%s: %w; verify the file exists at this commit and is readable", owner, repo, path, sha, ErrRepositoryNotVisible)
 	}
 	if resp.ContentLength > maxReusableWorkflowBytes {
 		return nil, fmt.Errorf("reusable workflow %s/%s/%s@%s: content length %d exceeds %d bytes",

@@ -12,12 +12,10 @@ import (
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
-// version is written with -X main.version: by the release config (.goreleaser.yaml) for a
-// release, and as dev-<source SHA256> by scripts/dev_mcp.py for a development build. It must
-// stay an empty var: the linker cannot write a const, and a non-empty default is reported by
-// every build that was not given one. Without it the server reports what the build can prove
-// through internal/buildid, the identity standardsctl and standards-lsp of the same build
-// report too (#666).
+// version is injected with -X main.version by .goreleaser.yaml for releases
+// and as dev-<source SHA256> by scripts/dev_mcp.py for development builds.
+// Keep the default empty so unstamped binaries use the buildid.Running
+// fallback shared with standardsctl and standards-lsp (#666).
 var version = ""
 
 // authTokenEnv names the environment variable consulted when -auth-token is empty.
@@ -29,6 +27,7 @@ func main() {
 	port := flag.Int("port", 8080, "Port for http/sse transport")
 	rootDir := flag.String("root", ".", "Repository root directory; every path argument is confined to it")
 	allowOutside := flag.Bool("allow-outside-root", false, "Permit path arguments that resolve outside -root (cross-repository adoption, workstation harvests)")
+	auditOffline := flag.Bool("audit-offline", false, "Prevent standards_audit forge reads and pinned workflow reads during adoption and dogfooding")
 	allowRemote := flag.Bool("allow-remote-benchmarks", false, "Permit standards_dogfood to clone the curated public benchmark repositories")
 	authToken := flag.String("auth-token", "", "Bearer token required on every http/sse request (default: $"+authTokenEnv+"); mandatory when -host is not loopback")
 	origins := flag.String("allowed-origins", "", "Comma-separated browser origins accepted on http/sse in addition to loopback (e.g. https://ide.example)")
@@ -57,6 +56,7 @@ func main() {
 		Build:                 build,
 		AllowOutsideRoot:      *allowOutside,
 		AllowRemoteBenchmarks: *allowRemote,
+		AuditOffline:          *auditOffline,
 		AuthToken:             token,
 		AllowedOrigins:        util.SplitCSV(*origins),
 		ToolsMode:             *toolsMode,

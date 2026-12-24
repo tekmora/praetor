@@ -234,6 +234,25 @@ func verifyRemoteRepository(ctx context.Context, rootDir string, repo config.Rep
 	return verifyOriginIdentity(ctx, rootDir, host, repo.Owner, repo.Name)
 }
 
+// remoteWorkflowContext shares the remote command's endpoint and explicit or CI token.
+// Local sync uses the audit login. Check origin before the first remote workflow read,
+// which can precede sync's write preflight.
+func remoteWorkflowContext(ctx context.Context, remote bool, opts remoteSyncOptions, root string, repo config.RepositoryMetadata) context.Context {
+	if !remote {
+		return workflowAuditContext(ctx, false)
+	}
+	access := forge.WorkflowAccess{
+		Endpoint: opts.endpoint, MissingToken: ErrRemoteTokenMissing.Error(),
+		ResolveToken: func(context.Context) (string, string) { return resolveSyncToken(opts.token), "" },
+	}
+	return forge.WithWorkflowAudit(ctx, func(ctx context.Context) (*forge.GitHubDriver, string) {
+		if err := verifyRemoteRepository(ctx, root, repo, opts.host); err != nil {
+			return nil, err.Error()
+		}
+		return access.Reader(ctx)
+	})
+}
+
 // reconcileRemoteForge pushes the branch protection ruleset, the label taxonomy and the
 // repository metadata and returns every failure: a missing credential, an unset or foreign
 // repository identity, a topic GitHub would refuse, or a rejected API call.
@@ -535,6 +554,7 @@ func runSync(args []string) error {
 	}
 
 	rootDir := filepath.Dir(flags.configPath)
+	ctx = remoteWorkflowContext(ctx, flags.remote, flags.remoteOpts, rootDir, manifest.Repository)
 	contexts, err := forge.RequiredStatusContexts(ctx, rootDir, forge.ForMergeQueue(manifest.Overrides.DeclaresMergeQueue()), forge.WithDeclaredStatusContexts(manifest.Overrides.DeclaredStatusContexts()))
 	if err != nil {
 		return fmt.Errorf("discover repository workflow checks: %w", err)

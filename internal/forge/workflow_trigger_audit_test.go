@@ -557,6 +557,35 @@ func TestAuditWorkflowTriggers_ExternalReusable_ReaderErrorSkips(t *testing.T) {
 	}
 }
 
+// TestAuditWorkflowTriggers_RefusedByTheRulesetAudit: a pin the ruleset audit does not accept, here a commit outside the default branch, is still
+// judged on drafts when the check has a reader of its own, once. Without one the line names the refusal. A pin that audit accepts is not read twice.
+func TestAuditWorkflowTriggers_RefusedByTheRulesetAudit(t *testing.T) {
+	const ref = PluranoHoristesLicenceAction + "@" + rawForgeSHA
+	root := triggerRepository(t, map[string]string{"ci.yml": strings.Replace(testExternalCaller, testExternalRef, ref, 1)})
+	refused := WithWorkflowAudit(t.Context(), func(context.Context) (*GitHubDriver, string) { return nil, "commit outside default branch" })
+	judge := func(ctx context.Context, reader ReusableWorkflowReader) string {
+		t.Helper()
+		out, err := AuditWorkflowTriggers(ctx, WorkflowTriggerOptions{Root: root, Today: triggersToday, Callees: reader, CalleesNotRead: "no reader"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	reader := newMapReusableReader()
+	reader.files[ref] = []byte("on: workflow_call\njobs:\n  gate:\n    runs-on: x\n    steps:\n      - run: make check\n")
+	if out := judge(refused, reader); !strings.Contains(out, "[WARN]") || strings.Contains(out, "[SKIP]") || reader.calls[ref] != 1 {
+		t.Errorf("own reader: %d reads:\n%s", reader.calls[ref], out)
+	}
+	if out := judge(refused, nil); strings.Contains(out, "[WARN]") || !strings.Contains(out, "which was not read (commit outside default branch)") {
+		t.Errorf("no reader:\n%s", out)
+	}
+	accepted := context.WithValue(t.Context(), workflowAuditKey{}, &workflowAudit{results: map[string]calleeResult{ref: {spec: &workflowSpec{}}}})
+	before := reader.calls[ref]
+	if judge(accepted, reader); reader.calls[ref] != before {
+		t.Errorf("a pin the ruleset audit accepted was read again")
+	}
+}
+
 // Boundary: callee without workflow_call trigger -> SKIP line naming reason.
 // Order: engine-hiss18-cross-repo-reusable-20261027.
 func TestAuditWorkflowTriggers_ExternalReusable_MissingWorkflowCallTriggerSkips(t *testing.T) {

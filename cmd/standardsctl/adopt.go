@@ -67,7 +67,6 @@ func runAdopt(args []string) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), adoptTimeout)
 	defer cancel()
-
 	resolvedLockSource, err := resolveLockSourceRoot(*lockSource, "--lock-source-root")
 	if err != nil {
 		return err

@@ -10,6 +10,7 @@ import (
 
 	"github.com/cordanaLLM/praetor/internal/buildid"
 	"github.com/cordanaLLM/praetor/internal/config"
+	"github.com/cordanaLLM/praetor/internal/forge"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -352,8 +353,9 @@ func commandContext(timeout time.Duration) (context.Context, context.CancelFunc)
 
 // dispatchCommandFrom runs cmd under root, the process context main.main owns. A command
 // that cleans up after itself (needsSignalRootContext) runs under root cancelled by the
-// termination signals instead.
+// termination signals instead. Every command reads called workflows through the same login.
 func dispatchCommandFrom(root context.Context, cmd string, args []string) error {
+	forge.UseWorkflowReader(func(ctx context.Context) (*forge.GitHubDriver, string) { return workflowAccess().Reader(ctx) })
 	if rootCtx == nil && needsSignalRootContext(cmd, args) {
 		// The same signals util.TerminateCommandsOnSignal handles, ignored ones left ignored,
 		// forwarded to the running command groups; the root context is cancelled instead of
