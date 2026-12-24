@@ -28,7 +28,8 @@ export function fileUrl(name: DataFile, base?: string): string {
 	return `${base ?? '.'}/${name}.json`;
 }
 
-function isSigninResponse(res: Response): boolean {
+/** Recognize authentication responses before attempting JSON decoding. */
+export function isSigninResponse(res: Response): boolean {
 	return (
 		res.type === 'opaqueredirect' ||
 		res.status === 401 ||

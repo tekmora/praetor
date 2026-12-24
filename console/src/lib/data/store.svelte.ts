@@ -1,7 +1,10 @@
 // Reactive holder for the three data files. Stale-while-revalidate: a refresh that fails keeps
 // the last good data and records the error beside it, so a tab shows both.
-import { loadFile, type LoadError, type LoadOptions } from './load.ts';
+import { loadFile, type LoadError, type LoadOptions, type LoadResult } from './load.ts';
 import { DATA_FILES, type DataFile, type FileShapes } from './types.ts';
+
+/** What one read of one file got. `read` numbers the reads of that file in the order they left. */
+export type FileAnswer<K extends DataFile = DataFile> = LoadResult<K> & { file: K; read: number };
 
 export class FileSlot<K extends DataFile> {
 	readonly name: K;
@@ -21,12 +24,22 @@ export class FileSlot<K extends DataFile> {
 		return this.data === undefined && this.error === undefined;
 	}
 
-	async refresh(opts: LoadOptions, now: () => number = Date.now): Promise<void> {
-		const ticket = ++this.#sequence;
+	/**
+	 * Resolves to what this read applied. A read that a newer one replaced applies nothing, but the
+	 * file or the sign-in answer it got was still given, so that is resolved too, under its number.
+	 */
+	async refresh(
+		opts: LoadOptions,
+		now: () => number = Date.now
+	): Promise<FileAnswer<K> | undefined> {
+		const read = ++this.#sequence;
 		this.loading = true;
 		const result = await loadFile(this.name, opts);
+		const answer = { ...result, file: this.name, read };
 		// A slower, older request must not overwrite a newer answer.
-		if (ticket !== this.#sequence) return;
+		if (read !== this.#sequence) {
+			return result.ok || result.error.kind === 'signin' ? answer : undefined;
+		}
 		this.loading = false;
 		if (result.ok) {
 			this.data = result.data;
@@ -35,6 +48,7 @@ export class FileSlot<K extends DataFile> {
 		} else {
 			this.error = result.error;
 		}
+		return answer;
 	}
 }
 
@@ -48,15 +62,13 @@ export class ConsoleData {
 		this.options = options;
 	}
 
-	get signinRequired(): boolean {
-		return DATA_FILES.some((name) => this.slot(name).error?.kind === 'signin');
-	}
-
 	slot(name: DataFile): FileSlot<DataFile> {
 		return this[name] as FileSlot<DataFile>;
 	}
 
-	async refresh(names: readonly DataFile[] = DATA_FILES): Promise<void> {
-		await Promise.all(names.map((name) => this.slot(name).refresh(this.options)));
+	/** What the reads of this call said. A slot may still hold an older file's error. */
+	async refresh(names: readonly DataFile[] = DATA_FILES): Promise<FileAnswer[]> {
+		const reads = names.map((name) => this.slot(name).refresh(this.options));
+		return (await Promise.all(reads)).filter((result) => result !== undefined);
 	}
 }

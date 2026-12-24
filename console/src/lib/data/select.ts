@@ -1,5 +1,6 @@
 // Search and filter helpers shared by the tabs and the command palette.
 import type { Filters } from '#lib/view/state.svelte.ts';
+import type { Question } from './questions.ts';
 import type { Card, Decision, FrontierItem, QuickWin, Session } from './types.ts';
 
 /** Terms of a search query, lowercased; an empty list matches everything. */
@@ -67,13 +68,33 @@ function timeKey(at: string | undefined): number {
 }
 
 /** Open decisions, oldest first (stable for equal or missing times). */
-export function filterDecisions(list: readonly Decision[], q: string): Decision[] {
+export function filterDecisions(
+	list: readonly Decision[],
+	q: string,
+	visibleQuestions: readonly Question[] = []
+): Decision[] {
+	const shown = new Set(visibleQuestions.map((question) => question.id));
 	const t = terms(q);
 	return list
 		.map((d, i) => ({ d, i }))
-		.filter(({ d }) => matches(t, d.id, d.kind, d.from, d.at))
+		.filter(({ d }) => !shown.has(d.id) && matches(t, d.id, d.kind, d.from, d.at))
 		.sort((a, b) => timeKey(a.d.at) - timeKey(b.d.at) || a.i - b.i)
 		.map(({ d }) => d);
+}
+
+/** Search question text, rationale and choices without storing a search index. */
+export function filterQuestions(list: readonly Question[], q: string): Question[] {
+	const t = terms(q);
+	if (t.length === 0) return [...list];
+	return list.filter((item) =>
+		matches(
+			t,
+			item.id,
+			item.text,
+			item.rationale,
+			...item.choices.flatMap((c) => [c.label, c.description])
+		)
+	);
 }
 
 export function filterSessions(list: readonly Session[], q: string): Session[] {

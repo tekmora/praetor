@@ -14,7 +14,7 @@ activate them.
 	}
 
 	let { active, counts, onselect }: Props = $props();
-	const buttons: Partial<Record<Tab, HTMLButtonElement>> = {};
+	const buttons = $state<Partial<Record<Tab, HTMLButtonElement>>>({});
 
 	function move(event: KeyboardEvent): void {
 		const keys: Record<string, number> = { ArrowRight: 1, ArrowLeft: -1, Home: -99, End: 99 };

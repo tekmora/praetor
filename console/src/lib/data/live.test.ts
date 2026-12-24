@@ -65,3 +65,27 @@ test('the refresh interval has a default and a floor', () => {
 	expect(intervalFromSeconds('5')).toBe(5_000);
 	expect(intervalFromSeconds('90')).toBe(90_000);
 });
+
+test('hidden tabs defer polling and refresh once on return, even after several missed ticks', () => {
+	vi.useFakeTimers();
+	const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+	const refresh = vi.fn();
+	const stop = startLive({ refresh, intervalMs: 10_000 });
+	try {
+		vi.advanceTimersByTime(35_000);
+		expect(refresh).not.toHaveBeenCalled();
+		hidden.mockReturnValue(false);
+		document.dispatchEvent(new Event('visibilitychange'));
+		expect(refresh).toHaveBeenCalledTimes(1);
+		vi.advanceTimersByTime(5_000);
+		expect(refresh).toHaveBeenCalledTimes(1);
+		stop();
+		document.dispatchEvent(new Event('visibilitychange'));
+		vi.advanceTimersByTime(20_000);
+		expect(refresh).toHaveBeenCalledTimes(1);
+	} finally {
+		stop();
+		hidden.mockRestore();
+		vi.useRealTimers();
+	}
+});

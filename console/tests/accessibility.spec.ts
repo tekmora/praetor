@@ -6,10 +6,11 @@ import { TABS, type Tab } from '../src/lib/view/state.svelte.ts';
 import { scan } from './axe';
 import { traverse } from './keyboard';
 
+/** Wait for the requested tab before measuring accessibility or layout. */
 async function ready(page: Page, tab: Tab): Promise<void> {
 	await page.goto(`/?tab=${tab}`);
 	await expect(page.locator(`#tab-${tab}`)).toHaveAttribute('aria-selected', 'true');
-	await expect(page.locator('.live')).toContainText('updated');
+	await expect(page.locator('.live')).toContainText('checked');
 	await expect(page.getByTestId('skeleton')).toHaveCount(0);
 	await expect(page.getByRole('alert')).toHaveCount(0);
 }
@@ -161,3 +162,66 @@ async function assertNoMotion(page: Page): Promise<void> {
 	);
 	expect(moving).toEqual([]);
 }
+
+const syntheticQuestions = [
+	{
+		id: 'synthetic-a11y-1',
+		revision: 'rev-1',
+		text: 'Choose synthetic rollout schedule',
+		rationale: 'Morning rollout aligns with synthetic verification.',
+		choices: [
+			{
+				id: 'opt-a',
+				label: 'Morning window',
+				description: 'Runs after synthetic batch verification.',
+				recommended: true
+			},
+			{ id: 'opt-b', label: 'Evening window', description: 'Defers by twelve hours.' }
+		]
+	},
+	{
+		id: 'synthetic-a11y-2',
+		revision: 2,
+		text: 'Recorded synthetic question',
+		choices: [{ id: 'opt-done', label: 'Confirmed option' }],
+		outcome: { state: 'answered', choiceId: 'opt-done', revision: 2 }
+	}
+];
+
+test('decisions: private questions pass WCAG 2.2 AA, contrast and 360px layout', async ({
+	page
+}) => {
+	await page.route('/api/v1/questions', (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({ questions: syntheticQuestions })
+		})
+	);
+	await page.route('/api/v1/questions/*/answer', (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({ state: 'answered', choiceId: 'opt-a', revision: 'rev-1' })
+		})
+	);
+	await ready(page, 'decisions');
+	const firstRow = page.locator('[data-question-id="synthetic-a11y-1"]');
+	await expect(firstRow).toBeVisible();
+	expect((await scan(page)).violations).toEqual([]);
+
+	await firstRow.getByRole('radio').first().check();
+	expect((await scan(page)).violations).toEqual([]);
+
+	await firstRow.getByRole('button', { name: 'Submit answer' }).click();
+	await expect(firstRow.getByRole('status')).toContainText('Answer recorded: Morning window.');
+	await expect(firstRow.getByRole('status')).toBeFocused();
+	expect((await scan(page)).violations).toEqual([]);
+
+	await page.setViewportSize({ width: 360, height: 900 });
+	expect(
+		await page.evaluate(
+			() => document.documentElement.scrollWidth <= document.documentElement.clientWidth
+		)
+	).toBe(true);
+});

@@ -50,10 +50,10 @@ test('changes go to storage and the shareable part to the URL', () => {
 	const storage = memory();
 	const writeUrl = vi.fn();
 	const view = new ViewState({ storage, writeUrl });
-	view.setTab('decisions');
+	view.setTab('fleet');
 	view.setFilter('q', 'a b');
 	view.toggleExpanded('C7');
-	expect(writeUrl).toHaveBeenLastCalledWith('tab=decisions&q=a%20b');
+	expect(writeUrl).toHaveBeenLastCalledWith('tab=fleet&q=a%20b');
 	expect(writeUrl).toHaveBeenCalledTimes(2);
 	const stored = JSON.parse(storage.map.get(STORAGE_KEY) ?? '{}');
 	expect(stored.expanded).toEqual(['C7']);
@@ -89,4 +89,52 @@ test('a storage that throws on every call still lets the view work', () => {
 	);
 	expect(() => quota.set('k', 'v')).not.toThrow();
 	expect(quota.get('k')).toBeNull();
+});
+
+test('private search stays in memory across scroll saves and tab changes', () => {
+	const storage = memory();
+	const writeUrl = vi.fn();
+	const view = new ViewState({ storage, writeUrl });
+	view.setTab('decisions');
+	view.setFilter('q', 'synthetic-private-choice');
+	view.setScroll('decisions', 100);
+	view.setTab('fleet');
+	expect(view.filters.q).toBe('synthetic-private-choice');
+	expect(storage.map.get(STORAGE_KEY)).not.toContain('synthetic-private-choice');
+	expect(JSON.stringify(writeUrl.mock.calls)).not.toContain('synthetic-private-choice');
+});
+
+/** A view over recorded storage and addresses. */
+function recorded() {
+	const storage = memory();
+	const writeUrl = vi.fn<(query: string) => void>();
+	const view = new ViewState({ storage, writeUrl });
+	const saved = () =>
+		(JSON.parse(storage.map.get(STORAGE_KEY) ?? '{}') as { filters: { q: string } }).filters.q;
+	return { view, saved, address: () => writeUrl.mock.calls.at(-1)?.[0] };
+}
+
+test('a private search stays unsaved until the box is empty, whichever tab edits it', () => {
+	const { view, saved, address } = recorded();
+	view.setTab('decisions');
+	view.setFilter('q', 'private maintenance wording');
+	view.setTab('now');
+	view.setFilter('q', 'private maintenance wordin');
+	expect([saved(), address()]).toEqual(['', '']);
+	view.setFilter('q', 'p');
+	view.setTab('fleet');
+	expect([saved(), address()]).toEqual(['', 'tab=fleet']);
+	view.setFilter('q', '');
+	view.setFilter('q', 'public term');
+	expect([saved(), address()]).toEqual(['public term', 'tab=fleet&q=public%20term']);
+});
+
+test('clearing the filters ends the private search', () => {
+	const { view, saved } = recorded();
+	view.setTab('decisions');
+	view.setFilter('q', 'private words');
+	view.clearFilters();
+	view.setTab('now');
+	view.setFilter('q', 'public term');
+	expect(saved()).toBe('public term');
 });
