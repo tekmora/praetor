@@ -1,0 +1,4 @@
+type: fixed
+title: The generated pre-push security job demands govulncheck only in a repository that tracks a Go module
+issue: 2251
+breaking: false

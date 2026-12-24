@@ -1,6 +1,6 @@
 # Local Git hooks
 
-Missing tools fail closed with their names and restore advice. The native hook adapters report `lefthook not found on PATH` and suggest `go -C <repo>/tools/lefthook install github.com/evilmartians/lefthook/v2`, followed by `lefthook version` for read-back. The security gate reports missing `govulncheck` or `gosec` with `go -C <repo> install -modfile=tools/go/go.mod <package>` when that pin file exists, retaining its previous advice otherwise. These commands select the repository's versions; `scripts/test_checkpoint_hooks.py` and `TestRequireScannerRestore_3D` in `internal/gating/gating_test.go` cover the diagnostics.
+Missing tools fail closed with their names and restore advice. The native hook adapters report `lefthook not found on PATH` and suggest `go -C <repo>/tools/lefthook install github.com/evilmartians/lefthook/v2`, followed by `lefthook version` for read-back. The security gate reports missing `govulncheck` or `gosec` with an install through `tools/go` where `tools/go/go.mod` declares the tool, to be run in the directory the gate ran in, and otherwise with `go install <package>@<version>` at the version Praetor pins, which works in any folder (`flavor.GovulnInstallGuide`, `flavor.GosecInstallGuide`, `TestScannerInstallHints_Positive_RunInAnEmptyFolder`). These commands select the repository's versions or the engine's pins; `scripts/test_checkpoint_hooks.py` and `TestRequireScannerRestore_3D` in `internal/gating/gating_test.go` cover the diagnostics.
 
 Install Lefthook 2.1.14 or newer, then run `make hooks` and `make hooks-check`.
 The configuration is tested with 2.1.14. Python 3.10 or newer, GNU Make, Git, a POSIX `sh`
@@ -588,7 +588,7 @@ module does not require re-adoption:
 
 | Detected | Pre-commit jobs | Pre-push jobs | Each runs only where |
 | --- | --- | --- | --- |
-| Tracked Go modules (`go.mod` at any discoverable depth) | `gofmt` (`gofmt -w` on staged files), `govet` (`sh .config/lefthook/engine.sh go vet`, one `go vet ./...` per tracked module) | `security` (`sh .config/lefthook/engine.sh security govuln`, one symbol-level scan per tracked module; skipped when `govulncheck` is not installed) | Go files are staged for `gofmt`/`govet`; the engine discovers modules at hook time |
+| Tracked Go modules (`go.mod` at any discoverable depth) | `gofmt` (`gofmt -w` on staged files), `govet` (`sh .config/lefthook/engine.sh go vet`, one `go vet ./...` per tracked module) | `security` (`sh .config/lefthook/engine.sh security govuln`, one symbol-level scan per tracked module; passes with "no tracked Go modules" where there is none, without needing `govulncheck`, and skips a module without Go packages; for any other it fails and names the install command where the scanner is missing) | Go files are staged for `gofmt`/`govet`; the engine discovers modules at hook time |
 | Rust (`Cargo.toml`) | `rustfmt` (`cargo fmt --all --check`), `clippy` (the gate's own `cargo clippy --workspace --all-targets -- -D warnings`, `gating.CargoClippyArgs`) | none: `gate run` runs `cargo audit` for a `Cargo.lock` | Rust files are staged and the root holds `Cargo.toml` |
 | no Rust marker | the Go jobs plus governance jobs | the Go security job plus governance jobs | Go jobs statefully skip when Git tracks no discoverable module |
 
@@ -646,7 +646,9 @@ An existing `lefthook.yml` is classified before anything is installed (`classify
   checkpoint jobs, so those adopters get `audit --offline` before a commit on a plain run
   (`TestAdopt_Boundary_OnlinePreCommitAuditMigratesWithoutForce`), and the renderings whose `gate`
   job ran without `--admit-unsupported`, so a Meson repository's pushes stop being refused on a
-  plain run (`TestAdopt_Boundary_StrictPrePushGateMigratesWithoutForce`), and the Go renderings
+  plain run (`TestAdopt_Boundary_StrictPrePushGateMigratesWithoutForce`), the renderings whose
+  `security` job demanded `govulncheck` in a repository without a `go.mod`
+  (`TestAdopt_Positive_PriorLefthookMigratedAndActivated`), and the Go renderings
   whose `security` job ran `govulncheck ./...`, so a Go repository gets the vulnerability gate on a
   plain run (`TestAdopt_Boundary_PlainGovulncheckMigratesWithoutForce`).
 - **Any other file** is the repository's. It is kept byte for byte, `--force` included, and not

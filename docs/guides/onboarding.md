@@ -272,9 +272,11 @@ a Go library.
   schedule. It installs both scanners through `tools/go/go.mod` when that module declares them,
   and otherwise in a throwaway module pinned to the versions of the engine's own tools module,
   never `@latest`, so an adoption pull request fails on the same findings main would (#1371).
-  The flavor's tool list and the security stage give the same pinned install advice for a
-  missing gosec (`flavor.GosecInstallGuide`), with the `golang.org/x/tools` floor Go 1.27.2
-  export data needs.
+  The flavor's tool list gives a pinned install command for a missing govulncheck or gosec
+  (`flavor.GovulnInstallGuide`, `flavor.GosecInstallGuide`), which runs in any folder and builds
+  gosec with the `golang.org/x/tools` Go 1.27.2 export data needs. The security stage gives the
+  same one, or, where `tools/go/go.mod` declares the scanner, that module's own command, to be run
+  in the directory the gate ran in (`flavor.ScannerInstallGuide`).
 - The Go flavor's tool list prints golangci-lint as
   `go tool -modfile=tools/lint/go.mod golangci-lint run --allow-serial-runners`, so a second lint
   on the same machine waits for the first one's lock instead of failing (#855).

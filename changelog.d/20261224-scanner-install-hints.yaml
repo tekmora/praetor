@@ -1,0 +1,4 @@
+type: fixed
+title: The govulncheck and gosec install hints of the Go flavors install the pinned versions from any folder
+issue: 1039
+breaking: false
