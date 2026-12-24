@@ -1,0 +1,2 @@
+type: fixed
+title: 'Supply chain: a source literal `localhost/NAME:TAG`, the name of an image built on the machine, needs no digest pin; remove a HISS-11 exception that covered nothing else'

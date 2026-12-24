@@ -165,7 +165,8 @@ Every dependency manifest must be cryptographically pinned:
   failing on any resolvable reference lacking an `@sha256:` digest pin unless recorded in
   `.standards-baseline.json` (`rule_id: "HISS-11"`, via `praetorctl baseline --record-image-refs --reason "<why>"` or recorded
   once at adoption) or excused by a live `HISS-11` entry in `.standards.yaml`. References whose
-  registry host is `invalid` or ends in `.invalid` (RFC 2606) are ignored; unresolvable references
+  registry host is `invalid` or ends in `.invalid` (RFC 2606) are ignored, and so are source literals
+  of the form `localhost/<repo>:<tag>`, the name of an image built on the machine; unresolvable references
   (template expressions, build arguments, shell variables, `@NAME@` substitution tokens, or an
   unparseable workflow) and links that leave the repository, which are never followed, are reported
   via `[INFO]` with their count and sample locations and are not judged as blocking violations.
