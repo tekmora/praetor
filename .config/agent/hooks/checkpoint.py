@@ -6,16 +6,20 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / ".config/lefthook/scripts"))
 from common import (
+    MAX_ACTION_LENGTH,
+    MAX_CHECKPOINT_ACTIONS,
     MAX_WORKTREES,
     SESSION_ENV,
     HookBudget,
     HookError,
     _write_session_record,
+    list_for_other_checkout,
     prepare_checkpoint_session,
     refuse_after,
     require_tool,
@@ -41,10 +45,23 @@ STOPPING = {"Stop", "AfterAgent"}
 HOOK_BUDGET = 42
 STATE_TIMEOUT = 20
 CHECKPOINT_TIMEOUT = 30
+JOB_START_MARGIN = 0.5
 JOB_GRACE = 6
 HOOK_STOP = 2 * JOB_GRACE
 HOOK_LIMIT = 55
 ANSWERED = threading.Lock()
+
+
+def _job_report(raw, marker, job):
+    """Read the single execution result among the shared job's output lines."""
+    rows = [
+        line.removeprefix(marker)
+        for line in raw.decode().splitlines()
+        if line.startswith(marker)
+    ]
+    if len(rows) != 1:
+        raise ValueError(f"shared {job} job returned no unique execution result")
+    return json.loads(rows[0])
 
 
 def verify_state(root=ROOT, budget=None):
@@ -58,14 +75,7 @@ def verify_state(root=ROOT, budget=None):
         max_output=LIMIT,
         grace=JOB_GRACE,
     )
-    rows = [
-        line.removeprefix(STATE_MARKER)
-        for line in raw.decode().splitlines()
-        if line.startswith(STATE_MARKER)
-    ]
-    if len(rows) != 1:
-        raise ValueError("shared state job returned no unique execution result")
-    report = json.loads(rows[0])
+    report = _job_report(raw, STATE_MARKER, "state")
     if (
         not isinstance(report, dict)
         or type(report.get("schema_version")) is not int
@@ -75,6 +85,27 @@ def verify_state(root=ROOT, budget=None):
         raise ValueError("shared state job did not verify ledger freshness")
 
 
+def _valid_actions(actions):
+    """Keep the shared job's action count and each message within the protocol limits."""
+    return (
+        isinstance(actions, list)
+        and len(actions) <= MAX_CHECKPOINT_ACTIONS
+        and all(isinstance(item, str) and len(item) <= MAX_ACTION_LENGTH for item in actions)
+    )
+
+
+def _valid_deferral(report):
+    """A deferred job must explain why it has no outstanding actions."""
+    if report.get("deferred") is not True:
+        return True
+    return (
+        not report["due"]
+        and not report["actions"]
+        and isinstance(report.get("deferral"), str)
+        and bool(report["deferral"])
+    )
+
+
 def checkpoint(event, root=ROOT, budget=None, env=None):
     """Require execution of the configured shared job, not just exit zero."""
     budget = HookBudget(HOOK_BUDGET) if budget is None else budget
@@ -82,6 +113,15 @@ def checkpoint(event, root=ROOT, budget=None, env=None):
     cmd_env = dict(os.environ)
     if env:
         cmd_env.update(env)
+    start_ns = time.time_ns()
+    timeout = budget.timeout(CHECKPOINT_TIMEOUT)
+    if event == "stop":
+        grant = timeout - JOB_START_MARGIN
+        if grant <= 0:
+            raise HookError("checkpoint budget spent before job startup")
+        cmd_env["PRAETOR_CHECKPOINT_BUDGET"] = str(grant)
+        end_ns = start_ns + int(grant * 1_000_000_000)
+        cmd_env["PRAETOR_CHECKPOINT_DEADLINE_MS"] = str(end_ns // 1_000_000)
     raw = run_bounded(
         [
             "lefthook",
@@ -91,38 +131,24 @@ def checkpoint(event, root=ROOT, budget=None, env=None):
             "--no-auto-install",
         ],
         cwd=root,
-        timeout=budget.timeout(CHECKPOINT_TIMEOUT),
+        timeout=timeout,
         max_output=LIMIT,
         grace=JOB_GRACE,
         env=cmd_env,
     )
-    rows = [
-        line.removeprefix(MARKER)
-        for line in raw.decode().splitlines()
-        if line.startswith(MARKER)
-    ]
-    if len(rows) != 1:
-        raise ValueError("shared checkpoint job returned no unique execution result")
-    report = json.loads(rows[0])
+    return _checkpoint_report(raw)
+
+
+def _checkpoint_report(raw):
+    """Decode the unique result marker and validate the stop disposition."""
+    report = _job_report(raw, MARKER, "checkpoint")
     if (
         not isinstance(report, dict)
         or report.get("schema_version") != 1
         or type(report.get("enabled")) is not bool
         or type(report.get("due")) is not bool
-        or not isinstance(report.get("actions"), list)
-        or len(report["actions"]) > 16
-        or not all(
-            isinstance(item, str) and len(item) <= 1024 for item in report["actions"]
-        )
-        or (
-            report.get("deferred") is True
-            and (
-                report["due"]
-                or report["actions"]
-                or not isinstance(report.get("deferral"), str)
-                or not report["deferral"]
-            )
-        )
+        or not _valid_actions(report.get("actions"))
+        or not _valid_deferral(report)
     ):
         raise ValueError("shared checkpoint job returned an invalid result")
     if report["due"] and not report["actions"]:
@@ -161,13 +187,22 @@ def lifecycle_event(payload):
 
 
 def _prepare_session(payload, root, budget, stopping):
-    """Prepare session record and environment variable for checkpoint."""
+    """Prepare the session record and the job's session variable.
+
+    The variable is empty when there is no session to judge by, so that a value the client was
+    started with never takes its place.
+    """
     try:
         session_hash = prepare_checkpoint_session(payload, root, budget, stopping)
+        # A linked checkout can carry an older evaluator, which reads the list alone. Without
+        # a list of every owned worktree it gets no session, and judges by recent activity.
+        if session_hash and stopping and root != ROOT:
+            if not list_for_other_checkout(root, session_hash, budget):
+                session_hash = ""
     except (HookError, OSError, ValueError) as error:
         print("Praetor checkpoint adapter: " + str(error)[:1000], file=sys.stderr)
-        return None
-    return {SESSION_ENV: session_hash} if session_hash else None
+        session_hash = ""
+    return {SESSION_ENV: session_hash}
 
 
 def respond(payload, budget=None):

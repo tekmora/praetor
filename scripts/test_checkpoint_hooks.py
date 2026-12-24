@@ -1208,6 +1208,19 @@ class NativeLefthook(unittest.TestCase):
         record = self.root / ".git/praetor-checkpoint/sessions" / (ADAPTER.session_hash_for("own-session") + ".json")
         self.assertEqual(json.loads(record.read_text()), [str(own.resolve())])
 
+    def test_go_stop_without_tool_history_excludes_other_session(self):
+        """A new session does not inherit a concurrent session's dirty checkout."""
+        other = self.linked_worktree(self.root / ".claude/worktrees/other", "checkpoint/other")
+        (other / "README.md").write_text("other session dirty\n")
+        result = self.engine_checkpoint("post-tool", "other-session", {"command": str(other)})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        sessions = self.root / ".git/praetor-checkpoint/sessions"
+        record = sessions / (ADAPTER.session_hash_for("other-session") + ".json")
+        self.assertEqual(json.loads(record.read_text()), [str(other.resolve())])
+        self.assertFalse((sessions / (ADAPTER.session_hash_for("new-session") + ".json")).exists())
+        result = self.engine_checkpoint("stop", "new-session")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_go_tool_records_owned_worktree_and_stop_blocks_it(self):
         own = self.linked_worktree(self.root / ".claude/worktrees/own", "checkpoint/own")
         (own / "README.md").write_text("owned dirty\n")
@@ -1245,10 +1258,12 @@ class NativeLefthook(unittest.TestCase):
 
     @unittest.skipUnless(Path("/proc/self/cmdline").is_file(), "live gate identity requires Linux /proc")
     def test_live_gate_worktrees_skip_here_and_under_other_linked_checkout(self):
+        """A live gate can own scratch worktrees under either linked checkout."""
         scratch = self.root / ".workingdir/gate-process"
         scratch.mkdir(parents=True)
         executable = scratch / "praetorctl"
-        shutil.copy(sys.executable, executable)
+        # A relocated Python binary can lose the path to its standard library.
+        executable.symlink_to(sys.executable)
         (scratch / "gate").write_text(
             "import os, time\nfrom pathlib import Path\n"
             "Path('pid.tmp').write_text(str(os.getpid()))\n"

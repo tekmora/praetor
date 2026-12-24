@@ -70,17 +70,24 @@ What this means in practice:
   timed-out run is an error, never a block, `codex-rs/hooks/src/events/pre_tool_use.rs`).
   So each adapter draws every process it starts from one budget (`HookBudget` in
   `common.py`): 10 s for the before-tool guards, registered at 15 s, and 42 s for
-  `checkpoint.py`, registered at 60 s. The checkout lookup takes at most 2 s per Git call
-  from that budget, and a step that overruns is stopped within a short grace. A backstop
+  the post-tool `checkpoint.py` adapter, registered at 60 s. Each Git call in the checkout
+  lookup gets at most 2 s from that budget, with a short grace period to stop. A backstop
   timer (`refuse_after`) answers for the adapter at 12 s or 55 s, whatever it is still
   blocked on, such as a child in uninterruptible sleep on a stalled file system. A guard
   then exits 2; `checkpoint.py` blocks a stop and annotates a tool event.
-  When `checkpoint.py` fails, the reason the adapter prints carries its stderr and, when
-  exactly one stdout result marker holds an error, `checkpoint evaluator: <error>`; an
-  absent, empty, invalid or duplicate marker and empty stderr are each named
+  The Go stop hook passes the remaining [checkpoint budget](git-hooks.md#local-git-hooks)
+  in `PRAETOR_CHECKPOINT_BUDGET` (at most 30 s) to both session preparation and evaluation.
+  It also sends `PRAETOR_CHECKPOINT_DEADLINE_MS` so interpreter startup counts.
+  The fallback adapter reserves 0.5 s before sending both values to Lefthook.
+  The worktree scan reserves 0.5 s for checkout stability and 0.5 s to report.
+  Invalid or spent grants block the stop before Git starts.
+  If a step fails, the Go hook reports the evaluator's stderr, including `checkpoint step: <name>`,
+  and adds `checkpoint evaluator: <error>` when exactly one stdout result marker holds
+  an error. On exit zero, a missing or duplicate marker leads the diagnostic, ahead of
+  any step trace. The hook also names empty or invalid markers and empty stderr
   (`checkpointFailureReason` in `internal/agenthook/python.go`).
-  `test_every_adapter_answers_before_its_client_gives_up` checks this arithmetic against
-  every registration, and
+  `test_every_adapter_answers_before_its_client_gives_up` checks the Python adapters'
+  budgets against their registrations, and
   `test_registered_hooks_fail_closed_before_the_client_timeout_when_git_stalls` runs the
   Claude registrations against a Git that never answers.
 - **Gemini and Codex keep a fixed session directory**, so no drift is possible there.
@@ -199,7 +206,7 @@ Codex carries no `pre-edit` row: it registers no native pre-edit event today. Th
 rows above exist in the table and answer real calls. Of them, the tracked registration
 files (`.claude/settings.json`, `.codex/hooks.json`, `.gemini/settings.json`) name only
 `stop`, through the launcher (`praetor_hook.py <client> stop`, 90 s so the launcher's probes
-and the engine's 50 s stop budget fit; `TestStopLauncherTimeouts`); `post-tool` and
+and the engine's 54 s stop budget fit; `TestStopLauncherTimeouts`); `post-tool` and
 `pre-edit` still run the Python adapters. Lefthook's own checkpoint jobs (`agent-checkpoint-tool`, `agent-checkpoint-pre-edit`,
 `agent-checkpoint-stop`) still call the Python adapters directly; those flips, and adoption
 rendering the `stop` rows, are a later change (see
@@ -764,8 +771,9 @@ reported, non-blocking error; AGY gets its allow answer and exit 0 instead. The 
 handback rows and 30 s for `post-return`, so a slow engine still gives its own verdict and a
 late deny stays a deny. Both 5 s probes plus that wait end before the 60 s `post-return`
 rows give up (`TestLauncherTimeoutsOutwaitEngineBudgets`). The `stop` call waits longer
-(`STOP_RUN_TIMEOUT`, 60 s): the engine reads own PR reviews (4 s), verifies the ledger (20 s), and then runs the
-checkpoint check (30 s), and its client timeout is 90 s (`TestStopLauncherTimeouts`). On a shorter row the client's own
+(`STOP_RUN_TIMEOUT`, 60 s). The engine shares its 54 s stop budget across PR reviews
+(up to 16 s), ledger verification (up to 20 s) and the checkpoint (up to 30 s).
+The client timeout is 90 s (`TestStopLauncherTimeouts`). On a shorter row the client's own
 timeout comes first: 15 s for the dispatch and handback rows, and 30 s for AGY, which
 documents nothing about a timed-out hook. Malformed guard
 arguments keep exit 2, as the engine does for malformed arguments; the tracked strings are
@@ -1764,11 +1772,26 @@ stop check runs, and no separate switch exists. Fixtures for every case and clie
 The Go post-tool and stop hooks reuse the Python adapter's session recorder through
 `checkpoint.py --prepare-session`. The shared helpers in `common.py` hash the
 payload's session ID to the first 16 hexadecimal SHA-256 characters, record touched
-linked worktrees in a bounded, atomically replaced JSON list under the Git common
-directory, and return only that hash. Go passes it as `PRAETOR_CHECKPOINT_SESSION`
+linked worktrees under the Git common directory (one marker file each, and a bounded
+JSON list for earlier releases), and return only that hash. Go passes it as `PRAETOR_CHECKPOINT_SESSION`
 to the evaluator; another session's worktree does not block this session's stop.
-Missing session IDs use the named `worktree ownership unknown: judged by recent
-activity` fallback. A preparation failure is reported and blocks stop.
+Go sets the variable empty when it has no hash to pass, so an inherited value is never
+used. An evaluator of an earlier release reads the list alone, so a stop passes it the hash
+only while that list names every marked worktree and no `pending-` file remains
+(`checkpointSessionScope` in `internal/agenthook/checkpoint_record.go`,
+`TestStopCheckpointListOnlyEvaluator`).
+A session with an ID and no record owns no other worktree, as long as records can be written;
+a list that is there is read from a read-only store too.
+A missing session ID, a `pending-` file of a recorder that did not end, an unreadable session file
+or records that cannot be written where no list is there trigger the
+`worktree ownership unknown: judged by recent activity` fallback. A recorder compares every
+listed worktree, also beyond the 1,024 that a stop judges. A tool listing that times out or
+exceeds 1 MiB leaves its `pending-` file, so ownership stays unknown even if a later tool
+succeeds; the [checkpoint cadence guide](checkpoint-cadence.md) names the way out.
+Overlapping recorders of one session keep the
+worktrees of each other. A recorder that is cut off before its `pending-` file is there, as in
+a store that turned read-only, leaves no trace; its tool hook reports the failure. A
+preparation failure is reported and blocks stop.
 
 Gate scratch paths beneath any linked checkout of the same repository are skipped
 only when `/proc/<pid>/cmdline` identifies `praetorctl gate` for the PID in

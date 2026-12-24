@@ -117,14 +117,14 @@ exceptions:
     expires: "2027-02-20"
   - rule: "HISS-19"
     path: ".agents/plugins/praetor/praetor_hook.py"
-    fingerprint: "8bf7d6ad9958"
+    fingerprint: "79deb8f70ce1"
     category: "D"
     reason: "category D: mirrored agent hook; canonical copy should render from .agents/plugins/praetor into .config/agent/hooks (#161)"
     entered: "2026-11-22"
     expires: "2027-03-22"
   - rule: "HISS-19"
     path: ".config/agent/hooks/praetor_hook.py"
-    fingerprint: "8bf7d6ad9958"
+    fingerprint: "79deb8f70ce1"
     category: "D"
     reason: "category D: mirrored agent hook; canonical copy should render from .agents/plugins/praetor into .config/agent/hooks (#161)"
     entered: "2026-11-22"
@@ -1205,9 +1205,9 @@ register:
   # complete prompt, hook-diagnostic, and MCP runtime inventory selected below;
   # deleting one value or selector fails the gate.
   sources:
-    expected: 306
+    expected: 307
     not_applicable: 143
-    sha256: "sha256:a91d20290b38d8170bfc6bd251c3e91671307d33bda7520cc8ae5a715ab4c14b"
+    sha256: "sha256:bf14d9e2ed938570fabe00626d99c26a3a877df100b840f2f29066c35761d012"
     inputs:
       - path: ".paperclip/harness.json"
         surface: prompts

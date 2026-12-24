@@ -4,9 +4,13 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/testsupport"
 )
 
@@ -19,15 +23,10 @@ func loadShippedCheckpointScript(t *testing.T) string {
 	return string(data)
 }
 
+// seedCheckpointScript installs the evaluator in a temporary repository.
 func seedCheckpointScript(t *testing.T, root, text string) {
 	t.Helper()
-	dir := filepath.Join(root, checkpointScriptDir)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "checkpoint.py"), []byte(text), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeTestFixtureFile(t, checkpointScript(root, "checkpoint.py"), text)
 }
 
 func TestCheckpointSessionPreparationValidatesHashAndFailsClosed(t *testing.T) {
@@ -174,5 +173,175 @@ func TestCheckpointSessionPreparation_CurrentEvaluatorFlowsHash(t *testing.T) {
 	}
 	if ctx == nil {
 		t.Fatal("expected non-nil context")
+	}
+}
+
+// TestStopCheckpointSlowStartup requires a result marker before Go cancels the listing.
+// How long the listing may take is measured by test_slow_listing_exceeds_stop_budget in
+// .config/lefthook/scripts/test_checkpoint.py: a test of this package may not fail on elapsed time.
+func TestStopCheckpointSlowStartup(t *testing.T) {
+	root := repository(t, true)
+	common, err := os.ReadFile(filepath.Join("..", "..", checkpointScriptDir, "common.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFixtureFile(t, checkpointScript(root, "common.py"), string(common))
+	const slowListing = `import common, sys
+spawn = common._spawn_bounded
+def delayed(args, cwd, env):
+    if args[:3] == ["git", "worktree", "list"]:
+        args = [sys.executable, "-B", "-c", "import time; time.sleep(20)"]
+    return spawn(args, cwd, env)
+common._spawn_bounded = delayed
+`
+	// The script itself starts late: a launcher in front of it would end first, or leave the script behind, where only one process is stopped.
+	seedCheckpointScript(t, root, "import time; time.sleep(1.5)\n"+slowListing+loadShippedCheckpointScript(t))
+	argv, err := ResolveInterpreter(os.Getenv, interpreterCandidates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := Invocation{Getenv: os.Getenv, Settings: config.HookSettings{Python: [][]string{argv}}}
+	// Before the listing, the grant also has to pay for this late start, 0.5 s kept for the stability check, the time kept to
+	// end children (0.6 s, 1.5 s on Windows, where taskkill.exe has to start first), the interpreter and the Git steps. Three
+	// seconds left 0.4 s for the last two, and a hosted macOS runner needed more. Ten leave over six seconds on every host.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	got := evaluateStopCheckpoint(ctx, root, Canonical{}, in)
+	if got.Outcome != Deny || ctx.Err() != nil ||
+		!strings.Contains(got.Reason, "checkpoint evaluator: worktree listing: checkpoint command timed out") {
+		t.Fatalf("want the listing timeout report before cancellation, got %+v", got)
+	}
+}
+
+// TestStopCheckpointPriorEvaluator exercises the scripts of the last release, which know a duration only, with the current engine.
+func TestStopCheckpointPriorEvaluator(t *testing.T) {
+	root := repository(t, true)
+	for name, fixture := range map[string]string{"common": "bounded-stop.common.py.txt", "checkpoint": "ref-name-git.checkpoint.py"} {
+		path := filepath.Join("..", "adopt", "testdata", "checkpoint", name, fixture)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTestFixtureFile(t, checkpointScript(root, name+".py"), string(data))
+	}
+	got := evaluateStopCheckpoint(t.Context(), root, Canonical{ConversationID: "legacy"}, Invocation{Getenv: os.Getenv})
+	if got.Outcome != Allow {
+		t.Fatalf("prior evaluator failed: %+v", got)
+	}
+}
+
+// TestStopCheckpointRemainingBudget observes the grant in the evaluator process after preparation.
+func TestStopCheckpointRemainingBudget(t *testing.T) {
+	const echo = `package main
+import (
+    "fmt"
+    "os"
+    "slices"
+    "strconv"
+)
+func main() {
+    if slices.Contains(os.Args, "--prepare-session") {
+        grant, err := strconv.ParseFloat(os.Getenv("PRAETOR_CHECKPOINT_BUDGET"), 64)
+        if err != nil || grant <= 0 || grant > 30 {
+            fmt.Fprintln(os.Stderr, "invalid preparation budget", grant)
+            os.Exit(1)
+        }
+        fmt.Println("PRAETOR_CHECKPOINT_SESSION=0123456789abcdef")
+        return
+    }
+    fmt.Printf("PRAETOR_CHECKPOINT_RESULT={\"schema_version\":1,\"enabled\":true,\"due\":true,\"actions\":[\"budget=%s\"]}\n", os.Getenv("PRAETOR_CHECKPOINT_BUDGET"))
+}
+`
+	root := repository(t, true)
+	seedCheckpointScript(t, root, loadShippedCheckpointScript(t))
+	stub := testsupport.BuildExecutable(t, t.TempDir(), "python3", echo)
+	in := Invocation{Getenv: os.Getenv, Settings: config.HookSettings{Python: [][]string{{stub}}}}
+	t.Setenv("PRAETOR_CHECKPOINT_BUDGET", "99")
+	for _, limit := range []time.Duration{12 * time.Second, time.Minute} {
+		ctx, cancel := context.WithTimeout(t.Context(), limit)
+		verdict := evaluateStopCheckpoint(ctx, root, Canonical{ConversationID: "session"}, in)
+		cancel()
+		_, after, _ := strings.Cut(verdict.Reason, "budget=")
+		raw, _, _ := strings.Cut(after, ". ")
+		got, err := strconv.ParseFloat(raw, 64)
+		ceiling := min(limit, stopCheckpointBudget)
+		if err != nil || !(got > 0 && got <= ceiling.Seconds()) {
+			t.Errorf("limit %v: want seconds remaining after preparation, got %+v", limit, verdict)
+		}
+	}
+}
+
+// TestCheckpointEnvironmentBoundaries measures the grant after a known preparation interval.
+func TestCheckpointEnvironmentBoundaries(t *testing.T) {
+	t.Setenv(checkpointBudgetEnv, "99")
+	t.Setenv(checkpointDeadlineEnv, "99")
+	synctest.Test(t, func(t *testing.T) {
+		expired, cancel := context.WithTimeout(t.Context(), 0)
+		defer cancel()
+		long, stop := context.WithTimeout(t.Context(), time.Minute)
+		defer stop()
+		short, finish := context.WithTimeout(t.Context(), 12*time.Second)
+		defer finish()
+		time.Sleep(1500 * time.Millisecond)
+		for _, tc := range []struct {
+			ctx         context.Context
+			event, want string
+		}{
+			{expired, "stop", "0"},
+			{short, "stop", "10.5"},
+			{long, "stop", "30"},
+			{long, "tool", ""},
+			{context.Background(), "stop", ""},
+		} {
+			checkBudgetGrant(t, tc.ctx, tc.event, tc.want)
+		}
+	})
+}
+
+// checkBudgetGrant requires matching overrides or complete absence of both variables.
+func checkBudgetGrant(t *testing.T, ctx context.Context, event, want string) {
+	t.Helper()
+	var grants, deadlines []string
+	for _, entry := range checkpointEnvironment(ctx, event, "") {
+		if value, ok := strings.CutPrefix(entry, checkpointBudgetEnv+"="); ok {
+			grants = append(grants, value)
+		}
+		if value, ok := strings.CutPrefix(entry, checkpointDeadlineEnv+"="); ok {
+			deadlines = append(deadlines, value)
+		}
+	}
+	if want == "" {
+		if len(grants)+len(deadlines) != 0 {
+			t.Errorf("%s inherited grants %q or deadlines %q", event, grants, deadlines)
+		}
+		return
+	}
+	if strings.Join(grants, ",") != want {
+		t.Errorf("%s grants = %q, want %q", event, grants, want)
+	}
+	duration, err := time.ParseDuration(want + "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	end := strconv.FormatInt(time.Now().Add(duration).UnixMilli(), 10)
+	if strings.Join(deadlines, ",") != end {
+		t.Errorf("%s deadlines = %q, want %q", event, deadlines, end)
+	}
+}
+
+// TestStopMarkerBeforeTrace keeps the marker diagnosis ahead of progress noise on exit zero.
+func TestStopMarkerBeforeTrace(t *testing.T) {
+	root := repository(t, true)
+	_, getenv := buildStub(t, "python3")
+	t.Setenv("PRAETOR_STUB_STDERR", "checkpoint step: checkout stability\n")
+	in := Invocation{Getenv: getenv, Settings: config.HookSettings{Python: [][]string{{"python3"}}}}
+	for _, n := range []int{0, 2} {
+		stubStdout(t, strings.Repeat(cleanReport, n))
+		got := evaluateStopCheckpoint(t.Context(), root, Canonical{}, in)
+		first, _, _ := strings.Cut(got.Reason, "\n")
+		if got.Outcome != Deny || !strings.Contains(first, "expected exactly one PRAETOR_CHECKPOINT_RESULT") ||
+			!strings.Contains(got.Reason, "checkout stability") {
+			t.Errorf("markers=%d: %q", n, got.Reason)
+		}
 	}
 }

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Focused real-Git tests for the read-only checkpoint planner."""
 
+import ast
 import contextlib
 import errno
 import importlib.util
@@ -47,6 +48,11 @@ def git(root, *args, check=True):
 
 
 ROOT = Path(__file__).resolve().parents[3]
+DEADLINE_ENV = "PRAETOR_CHECKPOINT_DEADLINE_MS"
+# A test that delays one Git command past the grant still has to get to it: this grant leaves
+# room for the undelayed steps before it on a slow host, and the delay outlives the grant.
+ROOMY_GRANT = 12
+PAST_GRANT = 20
 
 
 ADAPTER_SPEC = importlib.util.spec_from_file_location(
@@ -289,9 +295,30 @@ class CheckpointAdapterTests(unittest.TestCase):
                 else:
                     self.assertEqual(result["decision"], "block")
 
+    def test_adapter_report_bounds_and_deferral(self):
+        """Check action limits and deferral consistency at the result marker."""
+        report = dict(schema_version=1, enabled=True, due=True, actions=["x" * 1024] * 16)
+
+        def encoded(**changes):
+            """Encode one report using the checkpoint job's wire format."""
+            return (ADAPTER.MARKER + json.dumps(report | changes)).encode()
+
+        self.assertEqual(ADAPTER._checkpoint_report(encoded()), report)
+        deferred = dict(deferred=True, due=False, actions=[], deferral="detached")
+        self.assertEqual(ADAPTER._checkpoint_report(encoded(**deferred)), report | deferred)
+        for change in (dict(actions=["x"] * 17), dict(actions=["x" * 1025]),
+                       dict(actions=[1]), dict(actions=[]), dict(deferred=True),
+                       dict(deferred, deferral=""), dict(deferred, actions=["push"])):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                ADAPTER._checkpoint_report(encoded(**change))
+
 
 class CheckpointTests(unittest.TestCase):
     def setUp(self):
+        # The grants in these tests are counted with this reserve, on every platform.
+        grace = mock.patch.object(common, "CHECKPOINT_GRACE", 0.05)
+        grace.start()
+        self.addCleanup(grace.stop)
         self.temp = tempfile.TemporaryDirectory(prefix="praetor-checkpoint-")
         self.root = Path(self.temp.name)
         self.external_paths = []
@@ -502,6 +529,1156 @@ class CheckpointTests(unittest.TestCase):
         with mock.patch.object(checkpoint, "_run", side_effect=fake):
             result = checkpoint.inspect_checkpoint(self.root, "stop")
         return result, calls
+
+    def delayed_git(self, command, seconds):
+        """Delay one Git command in a child, retaining real cleanup and timeout behavior."""
+        spawn = common._spawn_bounded
+
+        def delay(args, cwd, env):
+            """Keep the current checkout fast when simulating slow linked diffs."""
+            if args[:len(command)] == command and (command[1] != "diff" or cwd != self.root):
+                driver = f"import os,sys,time; time.sleep({seconds}); os.execvp('git', sys.argv[1:])"
+                return spawn([sys.executable, "-B", "-c", driver, *args], cwd, env)
+            return spawn(args, cwd, env)
+
+        return mock.patch.object(common, "_spawn_bounded", delay)
+
+    def slow_listing(self, seconds, delay=1.5):
+        """Exercise a slow worktree listing under the specified grant."""
+        with (
+            self.delayed_git(["git", "worktree", "list"], delay),
+            mock.patch.dict(os.environ, {"PRAETOR_CHECKPOINT_BUDGET": seconds}),
+        ):
+            return checkpoint.inspect_checkpoint(self.root, "stop")
+
+    def test_slow_workers_keep_findings_and_stability(self):
+        """Exhaust the scan under the scan ceiling and under the real grant."""
+        paths = [self.add_linked_worktree(f"checkpoint/worker-{i}") for i in range(3)]
+        for path in paths:
+            (path / "dirty").touch()
+        linked, active = {path.resolve() for path in paths}, checkpoint.run_bounded
+        for grant in (False, True):
+            limits, ceiling = [], ROOMY_GRANT if grant else 5
+
+            def record(args, *, timeout, capture_result=False, limits=limits, **kwargs):
+                """Note what each diff of a linked worktree may take."""
+                if args[1] == "diff" and Path(kwargs["cwd"]).resolve() in linked:
+                    limits.append(timeout)
+                return active(args, timeout=timeout, capture_result=capture_result, **kwargs)
+
+            with self.subTest(grant=grant), contextlib.ExitStack() as stack:
+                if grant:
+                    env = {checkpoint.BUDGET_ENV: str(ROOMY_GRANT)}
+                    stack.enter_context(mock.patch.dict(os.environ, env))
+                else:
+                    stack.enter_context(mock.patch.object(checkpoint, "WORKTREE_CHECK_BUDGET", ceiling))
+                stack.enter_context(mock.patch.object(checkpoint, "run_bounded", record))
+                # The shared deadline has to end a diff, not the cap of one command.
+                stack.enter_context(mock.patch.object(checkpoint, "TIMEOUT", PAST_GRANT))
+                stack.enter_context(self.delayed_git(["git", "diff"], PAST_GRANT))
+                trace = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+                start = time.monotonic()
+                result = checkpoint.inspect_checkpoint(self.root, "stop")
+                elapsed = time.monotonic() - start
+                print(f"slow workers, grant={grant}: {elapsed:.3f} s", file=sys.__stderr__)
+                # Within the grant; under the ceiling alone no delayed diff is waited for.
+                self.assertLess(elapsed, ROOMY_GRANT + 0.2 if grant else PAST_GRANT)
+                self.assertTrue(limits and max(limits) <= ceiling, limits)
+                self.assertNotIn("error", result)
+                self.assertTrue(result["due"])
+                self.assertIn("checkout stability", trace.getvalue())
+                actions = " ".join(result["actions"])
+                self.assertIn("3 unread", actions)
+                for path in paths:
+                    self.assertIn(str(path.resolve()), actions)
+                self.assertIn("budget exhausted", actions)
+
+    def test_partial_report_fits_adapter(self):
+        """A long path and a full set of findings must fit the fallback protocol."""
+        result = dict(actions=[*checkpoint.PUBLIC_ACTIONS, checkpoint.PUSH_ACTION])
+        records = [({"path": "deep/" * 250 + str(i), "branch": "topic"}, [checkpoint.BUDGET_REASON])
+                   for i in range(25)]
+        with mock.patch.object(checkpoint, "_bounded_worktree_records", return_value=(records, "failed", 3)):
+            checkpoint._add_unfinished_worktrees(self.root, CONFIG, result)
+        budget = checkpoint._StopBudget(1)
+        budget.phase = "checkout stability"
+        with mock.patch.object(checkpoint._STOP, "budget", budget):
+            checkpoint._report_failure(result, common.HookError("timed out"))
+        self.assertLessEqual(len(result["actions"]), 16)
+        self.assertTrue(all(len(item) <= 1024 for item in result["actions"]))
+        self.assertIn("25 unread", " ".join(result["actions"]))
+        self.assertIn("3 pushed", " ".join(result["actions"]))
+        self.assertIn("checkout stability", result["actions"][-1])
+
+    def test_stability_timeout_keeps_due_actions(self):
+        """Even a stalled final check cannot hide a dirty linked checkout."""
+        path = self.add_linked_worktree()
+        (path / "dirty").touch()
+        with mock.patch.object(checkpoint, "_validate_stability", side_effect=common.HookError("timed out")):
+            result = checkpoint.inspect_checkpoint(self.root, "stop")
+        self.assertNotIn("error", result)
+        self.assertTrue(result["due"])
+        self.assertIn(str(path.resolve()), result["actions"][0])
+        self.assertIn("checkout stability: timed out", result["actions"][-1])
+
+    def test_overflow_without_publication_is_named_like_a_read_worktree(self):
+        """A disabled policy reports an unread worktree and enforces it no more than a dirty one."""
+        self.write_config(dict(CONFIG, enabled=False))
+        self.add_linked_worktree()
+        with mock.patch.object(common, "MAX_WORKTREES", 1):
+            result = checkpoint.inspect_checkpoint(self.root, "stop")
+        self.assertEqual((result["enabled"], result["due"]), (False, True))
+        self.assertIn("1 unread", result["actions"][0])
+
+    def test_pr_deadline_keeps_error_count_and_previous_finding(self):
+        """A last failed lookup at the scan boundary leaves the other records intact."""
+        entry = {"path": "dirty", "branch": "topic"}
+        judged = ([(entry, ["public changes"])], [(entry, [], "pushed")] * 2)
+
+        def expired(root, cfg, branches, deadline):
+            """Finish the request exactly at the scan deadline."""
+            clock.return_value = deadline
+            return None, "listing timed out"
+
+        with (
+            mock.patch.object(time, "monotonic", return_value=100) as clock,
+            mock.patch.dict(os.environ, {checkpoint.BUDGET_ENV: "2.0"}),
+            mock.patch.object(checkpoint, "_judge_worktree_candidates", return_value=judged),
+            mock.patch.object(checkpoint, "_pull_request_states", expired),
+        ):
+            result = checkpoint.inspect_checkpoint(self.root, "stop")
+        self.assertNotIn("error", result)
+        self.assertTrue(result["due"])
+        self.assertIn("public changes", result["actions"][0])
+        self.assertIn("listing timed out", result["actions"][-1])
+        self.assertIn("2 pushed", result["actions"][-1])
+
+    def test_final_success_at_expiry_is_refused(self):
+        """No next Git call is needed to detect a late successful answer."""
+        def late(args, *, capture_result=False, **kwargs):
+            """Return success right at expiry."""
+            clock.return_value = 101
+            return b"late"
+
+        with (
+            mock.patch.object(time, "monotonic", return_value=100) as clock,
+            mock.patch.object(checkpoint, "run_bounded", late),
+            self.assertRaises(checkpoint._BudgetExhausted),
+        ):
+            checkpoint._git(self.root, "diff", budget=common.HookBudget(1))
+
+    @unittest.skipUnless(hasattr(os, "killpg"), "POSIX process groups")
+    def test_stubborn_diff_leaves_report_time(self):
+        """A Git process ignoring SIGTERM must be gone before the outer deadline."""
+        spawn = common._spawn_bounded
+        groups = []
+
+        def stubborn(args, cwd, env):
+            """Record the PID of a real session leader that needs SIGKILL."""
+            if args[:2] != ["git", "diff"]:
+                return spawn(args, cwd, env)
+            driver = "import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(16)"
+            child = spawn([sys.executable, "-B", "-c", driver], cwd, env)
+            groups.append(child.pid)
+            return child
+
+        with (
+            mock.patch.object(common, "_spawn_bounded", stubborn),
+            mock.patch.dict(os.environ, {checkpoint.BUDGET_ENV: "3"}),
+        ):
+            start = time.monotonic()
+            result = checkpoint.inspect_checkpoint(self.root, "stop")
+            elapsed = time.monotonic() - start
+        print(f"stubborn diff: {elapsed:.3f} s", file=sys.stderr)
+        self.assertIn("timed out", result["error"])
+        self.assertLess(elapsed, 3.2)
+        self.assertEqual(len(groups), 1)
+        # macOS answers EPERM, not ESRCH, for a group that holds nothing but a dead process.
+        self.assertFalse(common._signal_group(groups[0], 0), "the stubborn process still runs")
+
+    def test_stop_preparation_uses_grant(self):
+        """The native bridge passes the grant through without creating ownership data."""
+        for value, lower, upper in (("1.5", 0, 1), ("9", 5, 8.5)):
+            payload = io.BytesIO(b'{"session_id":"fixture"}')
+            with (
+                self.subTest(grant=value),
+                mock.patch.dict(os.environ, {checkpoint.BUDGET_ENV: value}),
+                mock.patch.object(sys, "stdin", mock.Mock(buffer=payload)),
+                mock.patch.object(checkpoint, "prepare_checkpoint_session",
+                                  wraps=common.prepare_checkpoint_session) as prepare,
+                mock.patch.object(common, "run_bounded", side_effect=AssertionError("started Git")),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(checkpoint.main(["--event", "stop", "--prepare-session"]), 0)
+                limit = prepare.call_args.args[2].timeout(30)
+                self.assertTrue(lower < limit <= upper, limit)
+
+    def test_adapter_grants_less_than_outer_timeout(self):
+        """Measure the grant at the fallback job boundary without launching Lefthook."""
+        raw = ADAPTER.MARKER + json.dumps(dict(schema_version=1, enabled=True, due=False, actions=[]))
+        with (
+            mock.patch.object(time, "time_ns", return_value=100_000_000_000),
+            mock.patch.object(time, "monotonic", return_value=50),
+            mock.patch.dict(os.environ, {DEADLINE_ENV: "999999"}),
+            mock.patch.object(ADAPTER, "require_tool"),
+            mock.patch.object(ADAPTER, "run_bounded", return_value=raw.encode()) as run,
+        ):
+            ADAPTER.checkpoint("stop", budget=common.HookBudget(7))
+        options = run.call_args.kwargs
+        grant = float(options["env"].get(checkpoint.BUDGET_ENV, 0))
+        self.assertTrue(0 < grant < options["timeout"] <= 7, options["timeout"])
+        self.assertEqual(options["env"].get(DEADLINE_ENV), str(100000 + int(grant * 1000)))
+
+    def test_stop_lists_worktrees_once(self):
+        """One process supplies every worktree field even with several candidates."""
+        self.add_linked_worktree()
+        self.add_linked_worktree("checkpoint/second")
+        with mock.patch.object(common, "_spawn_bounded", wraps=common._spawn_bounded) as start:
+            result, _ = self.observe_worktrees()
+        self.assertNotIn("error", result)
+        self.assertEqual(sum(call.args[0][:3] == ["git", "worktree", "list"] for call in start.call_args_list), 1)
+
+    def test_partial_pair_missing_listing_has_a_repair(self):
+        """Refuse the older helper explicitly even if every other API is present."""
+        with mock.patch.object(common, "listed_worktrees"):
+            del common.listed_worktrees
+            result = checkpoint.inspect_checkpoint(self.root, "stop")
+        self.assertIn("listed_worktrees", result["error"])
+        self.assertIn("restore", result["error"].lower())
+
+    def test_timeout_marks_ownership_unread_even_after_another_tool(self):
+        """A partial ownership record must never exclude an unobserved dirty tree."""
+        path = self.add_linked_worktree()
+        (path / "dirty").touch()
+        payload = {"session_id": "partial", "tool_input": {"path": str(path)}}
+        budget = common.HookBudget(10)
+        with self.delayed_git(["git", "worktree", "list"], 3):
+            with self.assertRaisesRegex(common.HookError, "timed out after 2 s"):
+                common.record_tool_worktrees(payload, self.root, budget)
+        self.assert_recorder_did_not_end("partial")
+        payload["tool_input"] = {"path": str(self.root)}
+        common.record_tool_worktrees(payload, self.root, budget)
+        session = common.prepare_checkpoint_session(payload, self.root, budget, True)
+        self.assert_unknown_ownership(session)
+
+    def assert_unknown_ownership(self, session):
+        """A missing observation keeps recent unfinished work visible at stop."""
+        with mock.patch.dict(os.environ, {checkpoint.SESSION_ENV: session}):
+            result, _ = self.observe_worktrees()
+        self.assertNotIn("error", result)
+        self.assertTrue(result["due"])
+        self.assertIn(checkpoint.OWNERSHIP_UNKNOWN_REASON, result["actions"][0])
+
+    def test_missing_session_record_owns_nothing(self):
+        """A valid session with no record owns none of the recent dirty worktrees."""
+        (self.add_linked_worktree() / "dirty").touch()
+        with mock.patch.dict(os.environ, {checkpoint.SESSION_ENV: common.session_hash_for("new")}):
+            result, _ = self.observe_worktrees()
+        self.assertNotIn("error", result)
+        self.assertFalse(result["due"])
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "a mode does not keep this user out")
+    def test_records_that_cannot_be_written_leave_ownership_unknown(self):
+        """A recorder that left no trace is not read as a session that owns nothing."""
+        path = self.add_linked_worktree()
+        (path / "dirty").touch()
+        payload = {"session_id": "closed", "tool_input": {"path": str(path)}}
+        root = self.root.resolve()
+        record = self.session_record("closed")
+        for folder in (root / ".git" / "praetor-checkpoint", record.parent, record.with_suffix(".d")):
+            folder.mkdir()
+            folder.chmod(0o500)
+            try:
+                with self.assertRaises(PermissionError):
+                    common.record_tool_worktrees(payload, root, common.HookBudget(10))
+                session = common.prepare_checkpoint_session(payload, root, common.HookBudget(10), True)
+                self.assert_unknown_ownership(session)
+            finally:
+                folder.chmod(0o700)
+        before = sorted(record.parent.rglob("*"))
+        self.assertEqual(common.session_worktrees(record), set())
+        self.assertEqual(sorted(record.parent.rglob("*")), before, "the attempt leaves nothing behind")
+
+    def test_probe_file_is_no_mark(self):
+        """A probe that another evaluator has not removed yet, or never will, changes nothing."""
+        path = self.add_linked_worktree()
+        self.record_tool("probed", path)
+        record = self.session_record("probed")
+        owned = {str(path.resolve())}
+        self.assertEqual(common.session_worktrees(record), owned)
+        (record.with_suffix(".d") / f"{common.PROBE_PREFIX}1-2").touch()
+        self.assertEqual(common.session_worktrees(record), owned)
+        with mock.patch.object(Path, "unlink", side_effect=PermissionError("in use")):
+            self.assertEqual(common.session_worktrees(record), owned)
+
+    def test_dangling_link_in_the_records_leaves_ownership_unknown(self):
+        """A recorder fails at a link without a target, so the missing record says nothing."""
+        root = self.root.resolve()
+        record = self.session_record("linked")
+        for place in (root / ".git" / "praetor-checkpoint", record.parent, record.with_suffix(".d")):
+            with self.subTest(place=place.name):
+                try:
+                    place.symlink_to(root / "nowhere", target_is_directory=True)
+                except OSError as error:
+                    self.skipTest(f"no link here: {error}")
+                self.assertIsNone(common.session_worktrees(record))
+                place.unlink()
+                place.mkdir()
+        self.assertEqual(common.session_worktrees(record), set())
+
+    def test_interrupted_tool_leaves_unread_marker(self):
+        """An interrupted recording cannot masquerade as an untouched session."""
+        payload = {"session_id": "interrupted", "tool_input": {"path": str(self.root)}}
+        with (
+            mock.patch.object(common, "_touched_paths", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            common.record_tool_worktrees(payload, self.root, common.HookBudget(5))
+        self.assert_recorder_did_not_end("interrupted")
+
+    def session_record(self, session_id):
+        """The list of one session; its markers are in the folder of the same name."""
+        sessions = self.root.resolve() / ".git" / "praetor-checkpoint" / "sessions"
+        return sessions / f"{common.session_hash_for(session_id)}.json"
+
+    def assert_recorder_did_not_end(self, session_id):
+        """The file of the recorder stays, and the owned worktrees are unknown."""
+        record = self.session_record(session_id)
+        self.assertEqual(len(list(record.with_suffix(".d").glob("pending-*"))), 1)
+        self.assertIsNone(common.session_worktrees(record))
+
+    def record_tool(self, session_id, path, seconds=10):
+        """Run one post-tool recorder that names path, on the resolved root that its callers hand it."""
+        payload = {"session_id": session_id, "tool_input": {"path": str(path)}}
+        common.record_tool_worktrees(payload, self.root.resolve(), common.HookBudget(seconds))
+
+    def test_overlapping_recorders_keep_both_worktrees(self):
+        """A recorder that starts and ends while another one lists loses nothing of either."""
+        paths = [self.add_linked_worktree(), self.add_linked_worktree("checkpoint/second")]
+        first, second = (str(path.resolve()) for path in paths)
+        record, listing = self.session_record("overlap"), common._touched_paths
+        seen = []
+
+        def overlapped(payload, root, budget):
+            """Let the second recorder run completely inside the listing of the first."""
+            if not seen:
+                seen.append("running")
+                self.record_tool("overlap", second)
+                seen.append(common.session_worktrees(record))
+            return listing(payload, root, budget)
+
+        with mock.patch.object(common, "_touched_paths", side_effect=overlapped):
+            self.record_tool("overlap", first)
+        self.assertEqual(seen, ["running", None])
+        self.assertEqual(common.session_worktrees(record), {first, second})
+        self.assertEqual(json.loads(record.read_text()), sorted([first, second]))
+        # The older list can lose a worktree to a late writer. The markers still name it.
+        record.write_text(json.dumps([first]))
+        self.assertEqual(common.session_worktrees(record), {first, second})
+        self.record_tool("overlap", self.root)
+        self.assertEqual(json.loads(record.read_text()), sorted([first, second]))
+
+    def test_damaged_session_files_leave_ownership_unknown(self):
+        """No marker that is unreadable, too much or a dangling link reads as no worktree."""
+        path = self.add_linked_worktree()
+        self.record_tool("damaged", path)
+        record = self.session_record("damaged")
+        marks = record.with_suffix(".d")
+        marker = next(marks.glob("*.json"))
+        self.assertEqual(len(common.session_worktrees(record)), 1)
+        with mock.patch.object(common, "MAX_WORKTREES", 0):
+            self.assertIsNone(common.session_worktrees(record))
+        for text in ("", "[]", "{"):
+            marker.write_text(text)
+            with self.subTest(text=text):
+                self.assertIsNone(common.session_worktrees(record))
+        marker.write_text(json.dumps("x" * common.MAX_RECORD_BYTES))
+        self.assertIsNone(common.session_worktrees(record))
+        self.record_tool("damaged", path)
+        self.assertEqual(common.session_worktrees(record), {str(path.resolve())})
+
+    def test_dangling_session_links_leave_ownership_unknown(self):
+        """A link to nothing is damage, not a session without tools."""
+        for suffix in (".json", ".d"):
+            link = self.session_record("dangling" + suffix).with_suffix(suffix)
+            link.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                link.symlink_to(self.root / "absent", target_is_directory=suffix == ".d")
+            except OSError as error:
+                self.skipTest(f"symlink unavailable: {error}")
+            with self.subTest(suffix=suffix):
+                self.assertIsNone(common.session_worktrees(link.with_suffix(".json")))
+
+    def test_recorder_waits_for_a_reader_of_the_shared_list(self):
+        """Windows refuses to replace a file that is read. A refusal that lasts fails the recorder."""
+        path, write = self.add_linked_worktree(), common._write_session_record
+        for name, refusals in (("reader leaves", 2), ("reader stays", common.LIST_ATTEMPTS)):
+            answers = [PermissionError("list is read")] * refusals
+
+            def refuse(*args, answers=answers):
+                """Refuse as often as the case says, then write."""
+                if answers:
+                    raise answers.pop()
+                return write(*args)
+
+            # The clock of common.py alone: subprocess polls a slow child with the shared time.sleep.
+            clock = mock.Mock(wraps=time, sleep=mock.Mock())
+            with (
+                self.subTest(name=name),
+                mock.patch.object(common, "_write_session_record", side_effect=refuse),
+                mock.patch.object(common, "time", clock),
+            ):
+                if refusals < common.LIST_ATTEMPTS:
+                    self.record_tool("waits", path)
+                    record = self.root / ".git/praetor-checkpoint/sessions"
+                    lists = [json.loads(p.read_text()) for p in record.glob("*.json")]
+                    self.assertEqual(lists, [[str(path.resolve())]])
+                else:
+                    with self.assertRaises(PermissionError):
+                        self.record_tool("refused", path)
+                    owned = common.session_worktrees(self.session_record("refused"))
+                    self.assertEqual(owned, {str(path.resolve())})
+                pauses = [mock.call(common.LIST_PAUSE)] * min(refusals, common.LIST_ATTEMPTS - 1)
+                self.assertEqual(clock.sleep.call_args_list, pauses)
+
+    def refused_list(self):
+        """Every replacement of a session list fails for good, as with a list Windows keeps open."""
+        write = common._write_session_json
+
+        def refuse(sessions_dir, target, value):
+            """Refuse the list; a marker lies one folder below it and is written."""
+            if target.parent == sessions_dir:
+                raise PermissionError("list stays")
+            return write(sessions_dir, target, value)
+
+        return mock.patch.object(common, "_write_session_json", refuse)
+
+    def released_evaluator(self):
+        """The evaluator of the last release, as an older linked checkout carries it."""
+        folder = Path(tempfile.mkdtemp(prefix="praetor-released-"))
+        self.external_paths.append(folder)
+        fixtures = ROOT / "internal/adopt/testdata/checkpoint"
+        shutil.copyfile(fixtures / "checkpoint/ref-name-git.checkpoint.py", folder / "checkpoint.py")
+        shutil.copyfile(fixtures / "common/bounded-stop.common.py.txt", folder / "common.py")
+        return folder / "checkpoint.py"
+
+    def stop_through_adapter(self, checkout, session_id, evaluator):
+        """The adapter of this repository stops in checkout, whose Lefthook job runs evaluator."""
+        run = common.run_bounded
+
+        def job(args, **options):
+            """Run the evaluator where Lefthook would, with the environment of the adapter."""
+            self.assertEqual(args[:2], ["lefthook", "run"])
+            command = [sys.executable, "-B", str(evaluator), "--event", "stop", "--marker"]
+            self.job_env = options.get("env")
+            return run(command, allowed=(0, 1), **options)
+
+        payload = {"hook_event_name": "Stop", "session_id": session_id, "cwd": str(checkout)}
+        with (
+            mock.patch.object(ADAPTER, "ROOT", self.root.resolve()),
+            mock.patch.object(ADAPTER, "require_tool"),
+            mock.patch.object(ADAPTER, "verify_state"),
+            mock.patch.object(ADAPTER, "run_bounded", job),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            return ADAPTER.respond(payload)
+
+    def checkouts_beside_foreign_work(self):
+        """A clean linked checkout for the session and another session's unfinished one."""
+        here = self.add_linked_worktree("checkpoint/here")
+        foreign = self.add_linked_worktree("checkpoint/foreign")
+        (foreign / "dirty").touch()
+        return here, foreign
+
+    def test_older_linked_evaluator_reads_a_session_without_tools_as_owning_nothing(self):
+        """The released evaluator takes a missing list for unknown ownership, so it is written."""
+        older, _ = self.checkouts_beside_foreign_work()
+        self.assertEqual(self.stop_through_adapter(older, "fresh", self.released_evaluator()), {})
+        self.assertEqual(json.loads(self.session_record("fresh").read_text()), [])
+
+    def test_older_linked_evaluator_still_reads_a_missed_event_as_unknown(self):
+        """No list is written over a gap: a recorder that did not end stays visible."""
+        older, foreign = self.checkouts_beside_foreign_work()
+        with (
+            mock.patch.object(common, "_touched_paths", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.record_tool("missed", foreign)
+        result = self.stop_through_adapter(older, "missed", self.released_evaluator())
+        self.assertEqual(result["decision"], "block")
+        self.assertIn(checkpoint.OWNERSHIP_UNKNOWN_REASON, result["reason"])
+        self.assertFalse(self.session_record("missed").exists())
+
+    def test_older_linked_evaluator_gets_no_session_for_markers_without_a_list(self):
+        """A stop copies no marker into a list. With work marked there only, the older evaluator
+        judges by recent activity."""
+        older, foreign = self.checkouts_beside_foreign_work()
+        owned = self.add_linked_worktree()
+        (owned / "dirty").touch()
+        with self.refused_list(), self.assertRaises(PermissionError):
+            self.record_tool("marked", owned)
+        result = self.stop_through_adapter(older, "marked", self.released_evaluator())
+        self.assert_stop_names_unknown_ownership(result, owned)
+        self.assertIn(str(foreign.resolve()), result["reason"])
+        self.assertFalse(self.session_record("marked").exists())
+
+    def test_older_linked_evaluator_gets_no_stale_list(self):
+        """A list that stays behind the markers is not handed on: the ownership is unknown there."""
+        older, _ = self.checkouts_beside_foreign_work()
+        owned = self.add_linked_worktree()
+        (owned / "dirty").touch()
+        self.record_tool("stale", self.root)
+        with self.refused_list():
+            with self.assertRaises(PermissionError):
+                self.record_tool("stale", owned)
+            result = self.stop_through_adapter(older, "stale", self.released_evaluator())
+        self.assertIn(str(owned.resolve()), result["reason"])
+        self.assertIn(checkpoint.OWNERSHIP_UNKNOWN_REASON, result["reason"])
+
+    def session_in_older_checkout(self):
+        """A pushed repository: an older checkout, a clean worktree and a dirty one to own."""
+        self.add_remote()
+        older, foreign = self.checkouts_beside_foreign_work()
+        first = self.add_linked_worktree("checkpoint/first")
+        owned = self.add_linked_worktree()
+        (owned / "dirty").touch()
+        return older, foreign, first, owned
+
+    def assert_stop_names_unknown_ownership(self, answer, owned):
+        """The stop is judged by recent activity, so the unrecorded work is in it."""
+        reason = answer.get("reason", "")
+        self.assertIn(str(owned.resolve()), reason)
+        self.assertIn(checkpoint.OWNERSHIP_UNKNOWN_REASON, reason)
+
+    def test_older_linked_evaluator_gets_no_session_while_ownership_is_unknown(self):
+        """An earlier tool wrote the list. It lacks what a later observation did not finish."""
+        older, _, first, owned = self.session_in_older_checkout()
+        evaluator, listing, answers = self.released_evaluator(), common._touched_paths, {}
+
+        def stopping(*args):
+            """Stop while the recorder still lists."""
+            answers["running"] = self.stop_through_adapter(older, "running", evaluator)
+            return listing(*args)
+
+        for route in ("killed", "running", "damaged"):
+            self.record_tool(route, first)
+        with (
+            mock.patch.object(common, "_touched_paths", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.record_tool("killed", owned)
+        answers["killed"] = self.stop_through_adapter(older, "killed", evaluator)
+        with mock.patch.object(common, "_touched_paths", side_effect=stopping):
+            self.record_tool("running", owned, seconds=60)
+        with self.refused_list(), self.assertRaises(PermissionError):
+            self.record_tool("damaged", owned)
+        marks = self.session_record("damaged").with_suffix(".d")
+        name = json.dumps(str(owned.resolve()))
+        next(m for m in marks.glob("*.json") if m.read_text() == name).write_text("{")
+        answers["damaged"] = self.stop_through_adapter(older, "damaged", evaluator)
+        self.assertEqual(sorted(answers), ["damaged", "killed", "running"])
+        for route, answer in answers.items():
+            with self.subTest(route=route):
+                self.assert_stop_names_unknown_ownership(answer, owned)
+
+    def test_older_linked_evaluator_stop_writes_over_no_list(self):
+        """A list that is behind the markers stays as the recorders left it."""
+        older, _, first, owned = self.session_in_older_checkout()
+        self.record_tool("kept", first)
+        with self.refused_list(), self.assertRaises(PermissionError):
+            self.record_tool("kept", owned)
+        record = self.session_record("kept")
+        before = (record.read_bytes(), record.stat().st_mtime_ns)
+        with mock.patch.object(common, "_write_session_json", side_effect=AssertionError("a stop wrote")):
+            answer = self.stop_through_adapter(older, "kept", self.released_evaluator())
+        self.assert_stop_names_unknown_ownership(answer, owned)
+        self.assertEqual((record.read_bytes(), record.stat().st_mtime_ns), before)
+
+    def test_older_linked_evaluator_gets_the_session_back_with_the_next_tool_call(self):
+        """A list that was refused once is written by the next recorder, and the stop uses it."""
+        older, foreign, _, owned = self.session_in_older_checkout()
+        with self.refused_list(), self.assertRaises(PermissionError):
+            self.record_tool("again", owned)
+        evaluator = self.released_evaluator()
+        self.assert_stop_names_unknown_ownership(self.stop_through_adapter(older, "again", evaluator), owned)
+        self.record_tool("again", self.root)
+        reason = self.stop_through_adapter(older, "again", evaluator)["reason"]
+        self.assertIn(str(owned.resolve()), reason)
+        self.assertNotIn(str(foreign.resolve()), reason)
+        self.assertNotIn(checkpoint.OWNERSHIP_UNKNOWN_REASON, reason)
+
+    def released_common(self):
+        """common.py of the last release, as a recorder in an older checkout runs it."""
+        path = self.released_evaluator().parent / "common.py"
+        spec = importlib.util.spec_from_file_location("released_common", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def stop_while_an_earlier_recorder_adds(self, checkout, session_id, path, after):
+        """Stop, and let a recorder of the last release add path right after read number `after` of
+        the list. Returns the answer and whether the preparation read the list that often."""
+        released, evaluator = self.released_common(), self.released_evaluator()
+        read, reads = common._read_session_record, []
+
+        def reading(record_file):
+            """Read, then let the whole earlier recorder run."""
+            found = read(record_file)
+            reads.append(True)
+            if len(reads) == after:
+                payload = {"session_id": session_id, "tool_input": {"path": str(path)}}
+                released.record_tool_worktrees(payload, self.root.resolve(), released.HookBudget(60))
+            return found
+
+        with mock.patch.object(common, "_read_session_record", reading):
+            answer = self.stop_through_adapter(checkout, session_id, evaluator)
+        return answer, len(reads) >= after
+
+    def test_older_linked_evaluator_keeps_what_an_earlier_recorder_adds_during_a_stop(self):
+        """A recorder of the last release writes the list and no marker: a stop that replaced the
+        list would drop its addition without trace."""
+        older, _, first, owned = self.session_in_older_checkout()
+        late = self.add_linked_worktree("checkpoint/late")
+        (late / "dirty").touch()
+        fired = 0
+        for after in range(1, 9):
+            session = f"late-{after}"
+            self.record_tool(session, first)
+            with self.refused_list(), self.assertRaises(PermissionError):
+                self.record_tool(session, owned)  # marked, not listed
+            answer, ran = self.stop_while_an_earlier_recorder_adds(older, session, late, after)
+            if not ran:
+                break
+            fired += 1
+            with self.subTest(after=after):
+                self.assertIn(str(late.resolve()), json.loads(self.session_record(session).read_text()))
+                self.assertIn(str(late.resolve()), answer.get("reason", ""))
+        self.assertGreaterEqual(fired, 2)
+
+    def test_older_linked_evaluator_gets_no_session_while_a_recorder_writes_the_list(self):
+        """The later of two recorders is complete when the earlier one writes its older list over
+        it: a stop in between finds a complete list that is about to lose a worktree."""
+        older, _, first, owned = self.session_in_older_checkout()
+        write, answers = common._write_session_record, []
+
+        def overtaken(sessions_dir, record_file, paths):
+            """Let the other recorder and a stop run between the read and the write of a list."""
+            if not answers:
+                answers.append(None)
+                self.record_tool("overlap", owned)
+                self.assertIn(str(owned.resolve()), json.loads(record_file.read_text()))
+                answers[0] = self.stop_through_adapter(older, "overlap", self.released_evaluator())
+            return write(sessions_dir, record_file, paths)
+
+        with mock.patch.object(common, "_write_session_record", overtaken):
+            self.record_tool("overlap", first)
+        self.assertNotIn(str(owned.resolve()), json.loads(self.session_record("overlap").read_text()))
+        self.assert_stop_names_unknown_ownership(answers[0], owned)
+        # The next stop compares the regressed list with the markers and passes on no session.
+        self.assert_stop_names_unknown_ownership(
+            self.stop_through_adapter(older, "overlap", self.released_evaluator()), owned
+        )
+
+    def inherited_values(self, own):
+        """Values a client can have been started with: this session's, another one's, no hash."""
+        self.record_tool("other", self.root)  # an empty list: that session owns nothing
+        return {
+            "own hash": common.session_hash_for(own),
+            "foreign hash": common.session_hash_for("other"),
+            "rubbish": "not-a-hash",
+        }
+
+    def test_older_linked_evaluator_gets_no_inherited_session_when_rejected(self):
+        """The stop names no session, so a value the client was started with must not name one."""
+        older, _, first, owned = self.session_in_older_checkout()
+        self.record_tool("killed", first)
+        with (
+            mock.patch.object(common, "_touched_paths", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.record_tool("killed", owned)
+        evaluator = self.released_evaluator()
+        for name, preset in self.inherited_values("killed").items():
+            with self.subTest(preset=name), mock.patch.dict(os.environ, {checkpoint.SESSION_ENV: preset}):
+                answer = self.stop_through_adapter(older, "killed", evaluator)
+                self.assert_stop_names_unknown_ownership(answer, owned)
+                self.assertEqual(self.job_env.get(checkpoint.SESSION_ENV), "")
+
+    def test_a_failed_preparation_or_a_missing_id_gets_no_inherited_session(self):
+        """In the adapter's own checkout as in an older one."""
+        older, _, _, owned = self.session_in_older_checkout()
+        current = ROOT / ".config/lefthook/scripts/checkpoint.py"
+        routes = ((self.root, current), (older, self.released_evaluator()))
+        failed = mock.patch.object(ADAPTER, "prepare_checkpoint_session", side_effect=OSError("no record"))
+        cases = (("preparation fails", "fails", failed), ("no session id", "", contextlib.nullcontext()))
+        for name, preset in self.inherited_values("fails").items():
+            for case, session, context in cases:
+                for checkout, evaluator in routes:
+                    with (
+                        self.subTest(preset=name, case=case, checkout=checkout.name),
+                        mock.patch.dict(os.environ, {checkpoint.SESSION_ENV: preset}),
+                        context,
+                    ):
+                        answer = self.stop_through_adapter(checkout, session, evaluator)
+                        self.assertEqual(self.job_env.get(checkpoint.SESSION_ENV), "")
+                        self.assert_stop_names_unknown_ownership(answer, owned)
+
+    def test_an_accepted_session_replaces_an_inherited_one(self):
+        """The hash of the payload's session is handed over, whatever the client was started with."""
+        older, foreign, _, owned = self.session_in_older_checkout()
+        self.record_tool("accepted", owned)
+        for name, preset in self.inherited_values("fails").items():
+            with self.subTest(preset=name), mock.patch.dict(os.environ, {checkpoint.SESSION_ENV: preset}):
+                reason = self.stop_through_adapter(older, "accepted", self.released_evaluator())["reason"]
+                self.assertEqual(self.job_env.get(checkpoint.SESSION_ENV), common.session_hash_for("accepted"))
+                self.assertIn(str(owned.resolve()), reason)
+                self.assertNotIn(str(foreign.resolve()), reason)
+
+    def assert_stop_judges_the_session(self, checkout, evaluator, owned, foreign):
+        """The stop names the session's own work and no other one's."""
+        reason = self.stop_through_adapter(checkout, "sealed", evaluator).get("reason", "")
+        self.assertIn(str(owned.resolve()), reason)
+        self.assertNotIn(str(foreign.resolve()), reason)
+        self.assertNotIn(checkpoint.OWNERSHIP_UNKNOWN_REASON, reason)
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "a mode does not keep this user out")
+    def test_a_list_that_is_there_is_read_from_a_read_only_store(self):
+        """A list that reads in full with no recorder left open needs no write access."""
+        older, foreign, _, owned = self.session_in_older_checkout()
+        self.record_tool("sealed", owned)
+        record = self.session_record("sealed")
+        marks = record.with_suffix(".d")
+        current = ROOT / ".config/lefthook/scripts/checkpoint.py"
+        routes = ((self.root, current), (older, self.released_evaluator()))
+        folders = (record.parent.parent, record.parent, marks)
+
+        def sealed(check):
+            """Run check while no file can be created in the store."""
+            present = [folder for folder in folders if folder.exists()]
+            for folder in present:
+                folder.chmod(0o500)
+            try:
+                check()
+            finally:
+                for folder in present:
+                    folder.chmod(0o700)
+
+        def known():
+            """Both evaluators judge the session's own work alone."""
+            self.assertEqual(common.session_worktrees(record), {str(owned.resolve())})
+            for checkout, evaluator in routes:
+                with self.subTest(checkout=checkout.name):
+                    self.assert_stop_judges_the_session(checkout, evaluator, owned, foreign)
+
+        self.record_tool("idle", self.root)
+        idle = self.session_record("idle")
+        with self.subTest(records="a session that owns nothing"):
+            folders += (idle.with_suffix(".d"),)
+            sealed(lambda: self.assertEqual(self.stop_through_adapter(older, "idle", routes[1][1]), {}))
+        with self.subTest(records="list and markers"):
+            sealed(known)
+        (marks / f"{common.PENDING_PREFIX}left").touch()
+        with self.subTest(records="a recorder that did not end"):
+            sealed(lambda: self.assertIsNone(common.session_worktrees(record)))
+        shutil.rmtree(marks)
+        with self.subTest(records="a list alone, as an earlier release leaves it"):
+            sealed(known)
+
+    def test_a_list_an_earlier_recorder_creates_during_a_stop_is_kept(self):
+        """A stop creates an empty list only where none is, whenever another one appears."""
+        older, _, _, owned = self.session_in_older_checkout()
+        for after in range(1, 9):
+            session = f"new-{after}"
+            _, ran = self.stop_while_an_earlier_recorder_adds(older, session, owned, after)
+            if not ran:
+                break
+            with self.subTest(after=after):
+                listed = json.loads(self.session_record(session).read_text())
+                self.assertEqual(listed, [str(owned.resolve())])
+
+    def test_stop_in_the_adapters_own_checkout_writes_no_list(self):
+        """Adapter and evaluator are of one version there, and a stop creates no ownership data."""
+        self.checkouts_beside_foreign_work()
+        evaluator = ROOT / ".config/lefthook/scripts/checkpoint.py"
+        self.assertEqual(self.stop_through_adapter(self.root, "own", evaluator), {})
+        self.assertFalse(self.session_record("own").exists())
+
+    def test_a_list_that_cannot_be_written_leaves_ownership_known(self):
+        """Every touched worktree is marked; only the copy for an earlier evaluator is missing."""
+        self.add_remote()
+        owned = self.add_linked_worktree()
+        _, foreign = self.checkouts_beside_foreign_work()
+        record = self.session_record("unlisted")
+        with self.refused_list(), self.assertRaises(PermissionError):
+            self.record_tool("unlisted", owned)
+        self.assertEqual(common.session_worktrees(record), {str(owned.resolve())})
+        self.record_tool("unlisted", self.root)
+        self.assertEqual(json.loads(record.read_text()), [str(owned.resolve())])
+        evaluator = ROOT / ".config/lefthook/scripts/checkpoint.py"
+        self.assertEqual(self.stop_through_adapter(self.root, "unlisted", evaluator), {})
+        (owned / "dirty").touch()
+        reason = self.stop_through_adapter(self.root, "unlisted", evaluator)["reason"]
+        self.assertIn(str(owned.resolve()), reason)
+        self.assertNotIn(str(foreign.resolve()), reason)
+        self.assertNotIn(checkpoint.OWNERSHIP_UNKNOWN_REASON, reason)
+
+    def test_only_marked_worktrees_end_an_observation(self):
+        """A recorder stopped while it marks stays unknown; one stopped while it lists does not."""
+        owned = self.add_linked_worktree()
+        for step, ends in (("_mark_worktrees", False), ("_list_marked_worktrees", True)):
+            with (
+                self.subTest(step=step),
+                mock.patch.object(common, step, side_effect=KeyboardInterrupt),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                self.record_tool(step, owned)
+            with self.subTest(step=step):
+                known = {str(owned.resolve())} if ends else None
+                self.assertEqual(common.session_worktrees(self.session_record(step)), known)
+
+    def test_recorder_compares_every_listed_worktree_beyond_the_limit(self):
+        """The limit bounds what a stop judges. A call over it leaves no gap that stays for good."""
+        paths = [self.add_linked_worktree(), self.add_linked_worktree("checkpoint/second")]
+        record, beyond = self.session_record("overflow"), str(paths[1].resolve())
+        with mock.patch.object(common, "MAX_WORKTREES", 1):
+            self.assertEqual(len(common.listed_worktrees(self.root, common.HookBudget(10)).unread), 2)
+            self.record_tool("overflow", paths[1])
+            self.assertEqual(common.session_worktrees(record), {beyond})
+        self.record_tool("overflow", self.root)
+        self.assertEqual(common.session_worktrees(record), {beyond})
+
+    def test_a_listing_over_the_byte_bound_leaves_ownership_unknown(self):
+        """What a call did not list stays unknown: no later call can tell what that one touched."""
+        path = self.add_linked_worktree()
+        with mock.patch.object(common, "SESSION_INPUT_LIMIT", 16), self.assertRaises(common.HookError):
+            self.record_tool("cut", path)
+        self.assert_recorder_did_not_end("cut")
+        self.record_tool("cut", path)
+        self.assertIsNone(common.session_worktrees(self.session_record("cut")))
+
+    def test_unread_worktrees_of_other_sessions_do_not_block(self):
+        """Beyond the limit only possible work of this session, a gate and unnamed paths stay."""
+        judged, beyond = self.add_linked_worktree(), self.add_linked_worktree("checkpoint/second")
+        cases = (("nothing", [], None), ("judged", [judged], None), ("beyond", [beyond], 1))
+        with mock.patch.object(common, "MAX_WORKTREES", 2):
+            for name, owned, unread in cases:
+                with self.subTest(owned=name):
+                    result = self.observe_as_session(owned)
+                    self.assertEqual(result.get("unread_worktrees"), unread)
+                    self.assertEqual(result["due"], bool(owned))
+            ledger = self.root / ".workingdir" / "OPEN.md"
+            ledger.parent.mkdir(exist_ok=True)
+            ledger.write_text(f"- [ ] unit | worktree: `{beyond.name}` | next: push\n")
+            self.assertFalse(self.observe_as_session([beyond])["due"])  # named in OPEN.md
+
+    def test_unread_gate_checkout_of_another_session_stays(self):
+        """The gate path alone keeps an unread scratch checkout due, whoever started it."""
+        gate = {"path": str(self.root / ".standards" / "worktrees" / "gate-2147483647-1")}
+        other = {"path": str(self.root / "other")}
+        self.assertEqual(checkpoint._possibly_owned([gate, other], set(), set()), [gate])
+        for owned in (None, {"/elsewhere"}):
+            with self.subTest(owned=owned):
+                left = checkpoint._possibly_owned([gate, other], set(), owned)
+                self.assertEqual(left, [gate, other])
+
+    def test_scan_deadline_between_candidates_keeps_the_rest_unread(self):
+        """The worktrees after the one that used up the time are named, not judged."""
+        paths = [self.add_linked_worktree(), self.add_linked_worktree("checkpoint/second")]
+        budget, looked = common.HookBudget(30), []
+
+        def spend(_entry, path, **_options):
+            """Judge the first worktree and leave no time for the second."""
+            looked.append(path)
+            budget.expires = 0
+            return True
+
+        with mock.patch.object(checkpoint, "_unfinished_candidate", side_effect=spend):
+            candidates, unread = checkpoint._recent_unnamed_worktrees(
+                self.root, self.root / ".git", checkpoint._open_worktrees(""), budget
+            )
+        self.assertEqual(looked, [paths[0].resolve()])
+        self.assertEqual([path for _entry, path in candidates], looked)
+        self.assertEqual([Path(path).resolve() for path in unread], [paths[1].resolve()])
+
+    def unread_without_time(self, listed, owned):
+        """The worktrees named as unread when no time was left to look at any of the listed ones."""
+        with (
+            mock.patch.object(common, "listed_worktrees", return_value=listed),
+            mock.patch.object(checkpoint, "_resolve_worktrees", return_value=[]),
+        ):
+            candidates, unread = checkpoint._recent_unnamed_worktrees(
+                self.root, self.root / ".git", checkpoint._open_worktrees(""), common.HookBudget(30), owned
+            )
+        self.assertEqual(candidates, [])
+        return unread
+
+    def test_unread_worktrees_leave_out_what_the_listing_excludes(self):
+        """This checkout and entries without files are not unread work, though nothing was resolved."""
+        linked = self.add_linked_worktree()
+        listed = common.listed_worktrees(self.root, common.HookBudget(30))
+        self.assertEqual(len(listed), 2)
+        listed += [{"path": "/bare.git", "bare": True}, {"path": "/gone", "prunable": "gitdir file points to nothing"}]
+        self.assertEqual([Path(p).resolve() for p in self.unread_without_time(listed, None)], [linked.resolve()])
+
+    def test_unread_gate_below_an_unread_checkout_stays(self):
+        """A gate checkout stays, also when its own checkout was not looked at and nobody of this session owns it.
+        Git lists it by the new path of a checkout that was moved, and that one by the old path."""
+        linked = str(self.add_linked_worktree())
+        gates = [f"{at}/.standards/worktrees/gate-2147483647-1" for at in (linked, linked + "-moved")]
+        listed = common.listed_worktrees(self.root, common.HookBudget(30))
+        listed += [{"path": gate} for gate in gates]
+        self.assertEqual(self.unread_without_time(listed, set()), gates)
+        listed.unread, listed[:] = list(listed), []  # beyond the limit of the listing
+        self.assertEqual(self.unread_without_time(listed, set()), gates)
+
+    def test_stop_grace_fits_the_way_children_are_stopped(self):
+        """A signal needs 50 ms; taskkill.exe has to start first and gets half a second."""
+        for groups, expected in ((True, 0.05), (False, 0.5)):
+            with self.subTest(process_groups=groups), contextlib.ExitStack() as stack:
+                if groups or hasattr(os, "killpg"):  # Windows has none that could be taken away
+                    stack.enter_context(mock.patch.object(os, "killpg", create=True))
+                if not groups and hasattr(os, "killpg"):
+                    del os.killpg
+                spec = importlib.util.spec_from_file_location("common_copy", common.__file__)
+                loaded = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(loaded)
+                self.assertEqual(loaded.CHECKPOINT_GRACE, expected)
+
+    def test_unreadable_session_record_keeps_recent_worktrees(self):
+        """Malformed data and failed reads both leave ownership unknown."""
+        (self.add_linked_worktree() / "dirty").touch()
+        session = common.session_hash_for("broken")
+        record = self.root / ".git" / "praetor-checkpoint" / "sessions" / f"{session}.json"
+        record.parent.mkdir(parents=True)
+        record.write_text("invalid")
+        for kind in ("malformed", "directory"):
+            if kind == "directory":
+                record.unlink()
+                record.mkdir()
+            with self.subTest(kind=kind):
+                self.assert_unknown_ownership(session)
+
+    def test_827_worktrees_and_named_overflow(self):
+        """Resolve synthetic admin directories and judge the last of 827 entries."""
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [Path(directory, f"w{i}") for i in range(827)]
+            for path in paths:
+                (path / ".git").mkdir(parents=True)
+            listing = b"".join(b"worktree " + os.fsencode(path) + b"\0\0" for path in paths)
+            for limit in (None, 825):
+                with self.subTest(limit=limit), contextlib.ExitStack() as stack:
+                    if limit:
+                        stack.enter_context(mock.patch.object(common, "MAX_WORKTREES", limit))
+                    stack.enter_context(mock.patch.object(common, "run_bounded", return_value=listing))
+                    judge = stack.enter_context(mock.patch.object(checkpoint, "_judge_worktree", side_effect=self.synthetic_judge))
+                    start = time.monotonic()
+                    result = checkpoint.inspect_checkpoint(self.root, "stop")
+                    elapsed = time.monotonic() - start
+                    print(f"827 synthetic worktrees: {judge.call_count} judged in {elapsed:.3f} s", file=sys.stderr)
+                    self.assertEqual(judge.call_count, limit or 827)
+                    self.assertTrue(result["due"])
+                    self.assertIn("w826", " ".join(result["actions"]))
+                    if limit:
+                        self.assertIn("2 unread", " ".join(result["actions"]))
+
+    @staticmethod
+    def synthetic_judge(root, cfg, entry, path, budget):
+        """Only the final directory has unfinished work."""
+        return entry, ["dirty"] if path.name == "w826" else [], ""
+
+    def test_shared_listing_preserves_fields_and_record_limit(self):
+        """Both callers see the same bounded records, including the final unterminated one."""
+        raw = (b"worktree /a b\0HEAD head\0branch refs/heads/x\0\0"
+               b"worktree /b\0detached\0prunable reason\0\0worktree /c\0bare")
+        with mock.patch.object(common, "run_bounded", return_value=raw):
+            budget = common.HookBudget(5)
+            entries = common.listed_worktrees(self.root, budget)
+            self.assertEqual(entries, [
+                {"path": "/a b", "HEAD": "head", "branch": "refs/heads/x"},
+                {"path": "/b", "detached": True, "prunable": True},
+                {"path": "/c", "bare": True},
+            ])
+            with mock.patch.object(common, "MAX_WORKTREES", 2):
+                self.assertEqual(common.listed_worktrees(self.root, budget), entries[:2])
+
+    def test_slow_listing_within_stop_budget(self):
+        """A listing taking longer than one second still finds the dirty checkout."""
+        path = self.add_linked_worktree()
+        (path / "dirty").touch()
+        result = self.slow_listing("15")
+        self.assertNotIn("error", result)
+        self.assertEqual(result["unfinished_worktrees"][0]["path"], str(path.resolve()))
+
+    def test_slow_listing_exceeds_stop_budget(self):
+        """The refusal identifies the phase when the listing outlives the grant."""
+        # The native hooks also hand over the session and the wall time at which the grant ends; adopted older ones
+        # do not.
+        for native in (False, True):
+            with self.subTest(native=native), mock.patch.dict(os.environ):
+                if native:
+                    os.environ[DEADLINE_ENV] = str(time.time_ns() // 1_000_000 + ROOMY_GRANT * 1000)
+                    os.environ[checkpoint.SESSION_ENV] = "0123456789abcdef"
+                trace = io.StringIO()
+                with contextlib.redirect_stderr(trace):
+                    start = time.monotonic()
+                    result = self.slow_listing(str(ROOMY_GRANT), delay=PAST_GRANT)
+                    elapsed = time.monotonic() - start
+                # The shared deadline ends it 1.1 s before the grant; a cap of the listing's own, far sooner.
+                self.assertTrue(ROOMY_GRANT - 1.5 < elapsed < ROOMY_GRANT + 0.2, elapsed)
+                self.assertEqual(trace.getvalue().splitlines()[-1], "checkpoint step: worktree listing")
+                self.assertEqual(result["publication_status"], "error")
+                self.assertRegex(result["error"], "worktree listing.*timed out")
+                self.assertTrue(result["due"])
+                self.assertIn("worktree listing", result["actions"][0])
+
+    def test_invalid_or_spent_stop_budget_starts_no_git(self):
+        """Invalid, non-finite and spent grants fail before even the first name check."""
+        for raw in ("", "bad", "inf", "nan", "-1", "0", "0.5"):
+            with (
+                self.subTest(raw=raw),
+                mock.patch.dict(os.environ, {"PRAETOR_CHECKPOINT_BUDGET": raw}),
+                mock.patch.object(common, "_spawn_bounded", side_effect=AssertionError("started Git")),
+            ):
+                result = checkpoint.inspect_checkpoint(self.root, "stop")
+                self.assertEqual(result["publication_status"], "error")
+                self.assertIn("PRAETOR_CHECKPOINT_BUDGET", result["error"])
+
+    def test_invalid_stop_deadline_refuses_before_git(self):
+        """Reject expired, malformed and beyond-grant wall times before any command."""
+        for raw in ("", "bad", "nan", "-1", "99999", "100000", "100600", "103001", "9" * 1000):
+            with (
+                self.subTest(deadline=raw),
+                mock.patch.object(time, "time_ns", return_value=100_000_000_000),
+                mock.patch.dict(os.environ, {checkpoint.BUDGET_ENV: "3", DEADLINE_ENV: raw}),
+                mock.patch.object(common, "_spawn_bounded", side_effect=AssertionError("started Git")),
+            ):
+                result = checkpoint.inspect_checkpoint(self.root, "stop")
+                self.assertIn(DEADLINE_ENV, result["error"])
+
+    def test_stop_deadline_charges_startup_once(self):
+        """The wall clock sets the initial remainder, then only monotonic time counts."""
+        for raw, expected in (("103000", 2.4), ("101500", 0.9)):
+            with (
+                self.subTest(deadline=raw),
+                mock.patch.dict(os.environ, {checkpoint.BUDGET_ENV: "3", DEADLINE_ENV: raw}),
+                mock.patch.object(time, "time_ns", return_value=100_000_000_000) as wall,
+                mock.patch.object(time, "monotonic", return_value=50) as clock,
+            ):
+                budget = checkpoint._stop_budget()
+                self.assertAlmostEqual(budget.timeout(30), expected)
+                clock.return_value += 0.25
+                for step in (0, 200_000_000_000):
+                    wall.return_value = step
+                    self.assertAlmostEqual(budget.timeout(30), expected - 0.25)
+
+    def test_stop_grant_default_and_cap(self):
+        """Both standalone and granted stops reserve reporting and child cleanup."""
+        with mock.patch.object(time, "monotonic", return_value=100):
+            for raw, expected in ((None, 129.4), ("300", 129.4), ("2.25", 101.65)):
+                with self.subTest(raw=raw), mock.patch.dict(os.environ):
+                    os.environ.pop(DEADLINE_ENV, None)
+                    if raw is None:
+                        os.environ.pop("PRAETOR_CHECKPOINT_BUDGET", None)
+                    else:
+                        os.environ["PRAETOR_CHECKPOINT_BUDGET"] = raw
+                    self.assertAlmostEqual(checkpoint._stop_budget().expires, expected)
+
+    def test_stop_commands_share_one_deadline(self):
+        """A duration-only caller still bounds configuration, workers and final stability."""
+        self.add_linked_worktree()
+        seen = []
+        active = checkpoint.run_bounded
+
+        def record(args, *, timeout, capture_result=False, **kwargs):
+            """Observe each effective timeout and its end at the process boundary."""
+            seen.append((args[1], timeout, time.monotonic() + timeout))
+            return active(args, timeout=timeout, capture_result=capture_result, **kwargs)
+
+        # Some twenty Git children run here, so twice the grant. With the caps of single commands
+        # above it, each limit is what is left of the grant.
+        grant, caps = 2 * ROOMY_GRANT, 60
+        with (
+            mock.patch.dict(os.environ, {"PRAETOR_CHECKPOINT_BUDGET": str(grant)}),
+            mock.patch.object(checkpoint, "TIMEOUT", caps),
+            mock.patch.object(checkpoint, "REF_CHECK_TIMEOUT", caps),
+            mock.patch.object(checkpoint, "WORKTREE_CHECK_BUDGET", caps),
+            mock.patch.object(checkpoint, "run_bounded", record),
+            mock.patch.object(common, "run_bounded", record),
+            mock.patch.object(checkpoint, "_landed", return_value=True),
+        ):
+            os.environ.pop(DEADLINE_ENV, None)
+            result = checkpoint.inspect_checkpoint(self.root, "stop")
+        self.assertNotIn("error", result)
+        self.assertEqual(seen[0][0], "check-ref-format")
+        self.assertIn("worktree", [name for name, _, _ in seen])
+        self.assertGreaterEqual(sum(name == "diff" for name, _, _ in seen), 9)
+        self.assertTrue(all(1 < limit <= grant for _, limit, _ in seen), seen)
+        stability = max(i for i, (name, _, _) in enumerate(seen) if name == "symbolic-ref")
+        ends = [end for _, _, end in seen]
+        # One deadline until the stability check, which gets back the half second held for it.
+        self.assertLess(max(ends[:stability]) - min(ends[:stability]), 0.8, seen)
+        self.assertGreater(ends[stability], ends[stability - 1] + 0.3, seen)
+        for phase in (seen[:stability], seen[stability:]):
+            limits = [limit for _, limit, _ in phase]
+            self.assertEqual(limits, sorted(limits, reverse=True))
+
+    def test_open_index_preserves_literal_names_and_boundaries(self):
+        """Dotted tokens, non-ASCII names and paths with spaces keep literal boundaries."""
+        names = checkpoint._open_worktrees("branch=fix/a.b. topic+é. /tmp/two words. dir-x")
+        for branch, held in (("fix/a.b", True), ("fix/a", False), ("a.b", False),
+                             ("topic+é", True), ("topic+é2", False)):
+            with self.subTest(branch=branch):
+                self.assertEqual(checkpoint._held_name(names, "branches", branch), held)
+        self.assertTrue(checkpoint._held_path(names, "/tmp/two words"))
+        self.assertFalse(checkpoint._held_path(names, "/tmp/two word"))
+        self.assertTrue(checkpoint._held_name(names, "directories", "dir-x"))
+
+    def test_open_ledger_opened_once_per_stop(self):
+        """Multiple candidates share one bounded OPEN.md read."""
+        self.add_linked_worktree()
+        self.add_linked_worktree("checkpoint/second")
+        ledger = self.root / ".workingdir" / "OPEN.md"
+        ledger.parent.mkdir()
+        ledger.write_text("checkpoint/orphan checkpoint/second")
+        opened = []
+        original = Path.open
+
+        def counted(path, *args, **kwargs):
+            """Count only opens of this ledger, including a duplicate read."""
+            if path == ledger:
+                opened.append(path)
+            return original(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", counted):
+            result = checkpoint.inspect_checkpoint(self.root, "stop")
+        self.assertNotIn("error", result)
+        self.assertEqual(result["unfinished_worktrees"], [])
+        self.assertEqual(opened, [ledger])
+
+    def test_recent_clock_follows_admin_stat(self):
+        """The listing can update the index after stop began."""
+        path = self.add_linked_worktree()
+        (path / "dirty").touch()
+        admin = checkpoint._gitdir(path, self.root / ".git")
+        now = int(time.time()) + 60
+        os.utime(admin / "index", (now, now))
+        original = Path.stat
+        sampled = False
+
+        def stat(item, *args, **kwargs):
+            """Advance the clock when the evaluator observes the new index."""
+            nonlocal sampled
+            info = original(item, *args, **kwargs)
+            if item == admin / "index":
+                sampled = True
+            return info
+
+        with (
+            mock.patch.object(Path, "stat", stat),
+            mock.patch.object(time, "time", side_effect=lambda: now if sampled else now - 60),
+        ):
+            result = checkpoint.inspect_checkpoint(self.root, "stop")
+        self.assertEqual(result["unfinished_worktrees"][0]["path"], str(path.resolve()))
 
     def test_stop_linked_public_change_blocks_and_names_worktree(self):
         path = self.add_linked_worktree()
@@ -1003,7 +2180,7 @@ class CheckpointTests(unittest.TestCase):
         with (
             mock.patch.object(time, "monotonic", return_value=100) as clock,
             mock.patch.object(checkpoint, "_git_common_dir", return_value=self.root),
-            mock.patch.object(checkpoint, "_recent_unnamed_worktrees", return_value=[]),
+            mock.patch.object(checkpoint, "_recent_unnamed_worktrees", return_value=([], [])),
             mock.patch.object(checkpoint, "_judge_worktree_candidates", return_value=judged),
             mock.patch.object(checkpoint, "_pull_request_states", side_effect=listing),
             mock.patch.object(checkpoint, "run_bounded", slow_git),
@@ -2282,6 +3459,110 @@ class CheckedPolicyRead(PolicyRoot):
         self.assertIsNone(checkpoint._policy_bytes_checked(self.root / "absent"))
 
 
+# The statements that set the time limit of the worktree listing, as source. A change to one of them shows
+# here under any condition; a run shows a limit only under the environment it runs with. A limit added in
+# another place can stay unseen by both. It makes a slow listing end as unverified, never as verified.
+LISTING_LIMIT = {
+    "calls": [
+        "_recent_unnamed_worktrees: "
+        "listed = common.listed_worktrees(root, budget, cap=WORKTREE_CHECK_BUDGET)"
+    ],
+    "ceiling": ["WORKTREE_CHECK_BUDGET = 22"],
+    "child": ["budget.timeout(cap)"],
+    "rebound": [],
+    "deadlines": [
+        "__init__: self.expires = time.monotonic() + seconds",
+        "_bounded_worktree_records: budget.expires = deadline",
+        "_bounded_worktree_records: budget.expires = min(deadline - STABILITY_RESERVE, "
+        "time.monotonic() + WORKTREE_CHECK_BUDGET - 2 * common.CHECKPOINT_GRACE)",
+        "charge_startup: self.expires = min(self.expires, now + remaining - reserve)",
+    ],
+}
+
+
+# The names that carry the limit, by function on the path.
+LISTING_NAMES = {
+    "_recent_unnamed_worktrees": {"budget"},
+    "listed_worktrees": {"budget", "cap"},
+    "run_bounded": {"timeout"},
+}
+
+
+def listing_limit(planner, shared):
+    """Read `LISTING_LIMIT` off the source of checkpoint.py and common.py. A statement counts with the innermost
+    function around it; `rebound` names a function on the path that sets one of its limit names again."""
+    found = {key: [] for key in LISTING_LIMIT}
+    for source in (planner, shared):
+        tree = ast.parse(source)
+        functions = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)]
+        settings = (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.NamedExpr)
+        for node in (item for item in ast.walk(tree) if isinstance(item, settings)):
+            line = ast.unparse(node)
+            around = [item for item in functions if item.lineno <= node.lineno <= item.end_lineno]
+            owner = max(around, key=lambda item: item.lineno).name if around else "<module>"
+            stored = (item for item in ast.walk(node) if isinstance(getattr(item, "ctx", None), ast.Store))
+            targets = [ast.unparse(item) for item in stored]
+            if any(target.endswith(".expires") for target in targets):
+                found["deadlines"].append(f"{owner}: {line}")
+            if "WORKTREE_CHECK_BUDGET" in targets:
+                found["ceiling"].append(line)
+            if LISTING_NAMES.get(owner, set()) & set(targets):
+                found["rebound"].append(f"{owner}: {line}")
+        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+        if source is planner:
+            named = [node for node in calls if ast.unparse(node.func).endswith("listed_worktrees")]
+            for function in functions:
+                found["calls"] += [f"{function.name}: {ast.unparse(line)}" for line in function.body
+                                   if any(node in named for node in ast.walk(line))]
+        else:
+            listing = next(node for node in functions if node.name == "listed_worktrees")
+            for node in ast.walk(listing):
+                if isinstance(node, ast.Call) and ast.unparse(node.func) == "run_bounded":
+                    found["child"] += [ast.unparse(word.value) for word in node.keywords if word.arg == "timeout"]
+    return {key: sorted(lines) for key, lines in found.items()}
+
+
+class ListingLimit(unittest.TestCase):
+    """The stop listing takes the shared deadline and no limit of its own at the places `LISTING_LIMIT` names."""
+
+    planner = (Path(__file__).parent / "checkpoint.py").read_text(encoding="utf-8")
+    shared = (Path(__file__).parent / "common.py").read_text(encoding="utf-8")
+
+    def test_listing_takes_the_shared_deadline_alone(self):
+        """Positive: the shipped scripts hold the one path of the limit."""
+        self.maxDiff = None
+        self.assertEqual(listing_limit(self.planner, self.shared), LISTING_LIMIT)
+
+    def test_a_limit_of_its_own_shows_under_any_condition(self):
+        """Negative: a cap, a deadline or a child limit under a variable no test sets is found at those places."""
+        when = 'os.environ.get("PRAETOR_UNSET_IN_EVERY_TEST")'
+        cap, top = "cap=WORKTREE_CHECK_BUDGET", "class CheckpointError("
+        call = "    listed = common.listed_worktrees(root, budget, cap=WORKTREE_CHECK_BUDGET)\n"
+        child = "        timeout=budget.timeout(cap),\n        max_output=SESSION_INPUT_LIMIT,\n"
+        bounds = '        raise HookError("invalid checkpoint process bounds")\n'
+        scan = "        time.monotonic() + WORKTREE_CHECK_BUDGET - 2 * common.CHECKPOINT_GRACE,\n"
+        for name, old, new in (
+            ("cap", cap, f"cap=5 if {when} else WORKTREE_CHECK_BUDGET"),
+            ("smaller cap", cap, "cap=11"),
+            ("own budget", "worktrees(root, budget,", f"worktrees(root, HookBudget(5) if {when} else budget,"),
+            ("budget set again", call, f"    if {when}:\n        budget = HookBudget(5)\n" + call),
+            ("deadline moved", call, f"    if {when}:\n        budget.expires -= 5\n" + call),
+            ("second call", call, f"    if {when}:\n    " + call.replace(cap, "cap=5") + call),
+            ("scan ceiling", scan, scan.replace("WORKTREE", f"(5 if {when} else 0) + WORKTREE")),
+            ("ceiling set again", top, f"if {when}:\n    WORKTREE_CHECK_BUDGET = 5\n\n\n" + top),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(self.planner.count(old), 1)
+                self.assertNotEqual(listing_limit(self.planner.replace(old, new), self.shared), LISTING_LIMIT)
+        for name, old, new in (
+            ("child limit", child, child.replace("budget", f"5 if {when} else budget", 1)),
+            ("runner limit", bounds, bounds + f"    if {when}:\n        timeout = min(timeout, 5)\n"),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(self.shared.count(old), 1)
+                self.assertNotEqual(listing_limit(self.planner, self.shared.replace(old, new)), LISTING_LIMIT)
+
+
 # The top-level modules the minimal Python of the devcontainer (python3-minimal 3.14.4, image of
 # 2026-10-17) imports, measured inside that image. The checkpoint bundle runs there on adoption,
 # so a stdlib module it lacks (concurrent.futures and queue are two) fails every adopter's hook.
@@ -2297,8 +3578,6 @@ class MinimalPythonBundle(unittest.TestCase):
 
     def bundle_imports(self, name):
         """Return the modules a bundled script imports, without the optional shlex import."""
-        import ast
-
         tree = ast.parse((Path(__file__).parent / name).read_text())
         # Only the optional migration hint can run without shlex. Exercise its
         # refusal below, and still reject any unconditional import of shlex.

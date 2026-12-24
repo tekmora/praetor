@@ -198,8 +198,8 @@ func TestCheckpointFailureReason(t *testing.T) {
 		{"failed with blank stderr", runErr, " \n\t", "exit status 1; no checkpoint result marker; stderr empty"},
 		{"failed at cap", runErr, exact, "exit status 1: " + exact + "; no checkpoint result marker"},
 		{"failed above cap", runErr, " \n" + exact + "x\n", "exit status 1: " + cutAbove + "; no checkpoint result marker"},
-		{"success with stderr", nil, " \nscript warning\n\t", "script warning"},
-		{"success above cap unchanged", nil, exact + "x", exact + "x"},
+		{"success with stderr", nil, " \nscript warning\n\t", markerErr.Error() + ": script warning"},
+		{"success above cap", nil, exact + "x", markerErr.Error() + ": " + cutAbove},
 		{"success without stderr", nil, "", markerErr.Error()},
 		{"success with blank stderr", nil, " \n\t", markerErr.Error()},
 	} {

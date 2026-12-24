@@ -105,6 +105,7 @@ func TestReconcileCheckpointBundle_Boundary_VendoredPriorScriptKept(t *testing.T
 	session := checkpointSession(t, checkpointSourceFixture(t, true))
 	prior := firstPriorCheckpointText(t, checkpointScript)
 	mustWrite(t, filepath.Join(session.repoPath, filepath.FromSlash(checkpointScript)), prior)
+	mustWrite(t, filepath.Join(session.repoPath, filepath.FromSlash(checkpointCommon)), firstPriorCheckpointText(t, checkpointCommon))
 	if ready, err := reconcileCheckpointBundle(context.Background(), session, true); err != nil || !ready {
 		t.Fatalf("ready=%v err=%v", ready, err)
 	}
