@@ -47,6 +47,8 @@ type ApplyReport struct {
 	// (AltPaths or Search). A file under the canonical name beside it would be a second
 	// configuration, one the tool ignores or one that contradicts the file in use.
 	CoveredTemplates []CoveredTemplate `json:"covered_templates,omitempty"`
+	// Notes holds what apply says about the bodies it wrote or refreshed (TemplateItem.Notes).
+	Notes []string `json:"notes,omitempty"`
 	// Settings records what apply did with each required setting, in the flavor's order
 	// (SettingOutcome). An apply with ApplyOptions.TemplatesOnly records none.
 	Settings          []SettingOutcome `json:"settings,omitempty"`
@@ -274,7 +276,9 @@ func templateDisposition(repoPath string, tmpl TemplateItem, force bool) (templa
 	if !filepath.IsLocal(tmpl.Path) || path.Clean(tmpl.Path) != tmpl.Path {
 		return templateSkipped, "", fmt.Errorf("template path must remain within the repository: %s", tmpl.Path)
 	}
-	if force {
+	present := presentNames(repoPath, tmpl)
+	rival := len(present) > 0 && present[0] != tmpl.Path
+	if force && (!rival || !tmpl.namesByContent()) {
 		return templateCreated, "", nil
 	}
 	// TemplateSatisfied is the audit's question: does a valid file inside the repository
@@ -285,16 +289,37 @@ func templateDisposition(repoPath string, tmpl TemplateItem, force bool) (templa
 	// same holds for a searched name: yamllint reads .yamllint.yaml ahead of .yamllint.yml, so
 	// a scaffolded .yamllint.yml beside it would be configuration nothing reads. The audit
 	// keeps reporting the file's content; apply only declines to add a rival.
-	present := presentNames(repoPath, tmpl)
-	if len(present) > 0 && present[0] != tmpl.Path {
+	if rival {
 		return templateCovered, present[0], nil
 	}
-	// Past this point any file present is the canonical one, first in lookup order; a second
-	// entry is an alternative beside it, which blocks a rewrite the same way.
-	if len(present) > 1 || (len(tmpl.Prior) == 0 && TemplateSatisfied(repoPath, tmpl)) {
+	if keptAsFound(repoPath, tmpl, present) {
 		return templateSkipped, "", nil
 	}
 	return templateCreated, "", nil
+}
+
+// keptAsFound reports whether an apply without --force leaves what tmpl's names hold. Past a
+// rival, any file present is the canonical one, first in lookup order; a second entry is an
+// alternative beside it, which blocks a rewrite the same way. A template with earlier texts
+// still goes on: only an unedited earlier text is rewritten, and it is Praetor's own whatever
+// stands beside it. A link at its path is the exception, skipped before any earlier text is
+// looked for: that read refuses a link, which failed the whole apply (#1205).
+func keptAsFound(repoPath string, tmpl TemplateItem, present []string) bool {
+	if len(tmpl.Prior) > 0 {
+		return ownLink(repoPath, tmpl)
+	}
+	return len(present) > 1 || TemplateSatisfied(repoPath, tmpl)
+}
+
+// ownLink reports whether tmpl, which is refreshed from earlier texts, finds a symbolic link at
+// its path. Such a link is the repository's own file: without --force an apply neither reads
+// an earlier text through it nor writes it.
+func ownLink(repoPath string, tmpl TemplateItem) bool {
+	if len(tmpl.Prior) == 0 {
+		return false
+	}
+	info, err := os.Lstat(filepath.Join(repoPath, filepath.FromSlash(tmpl.Path)))
+	return err == nil && info.Mode()&os.ModeSymlink != 0
 }
 
 // templateContent resolves a template's body from its generator or its embedded source,
@@ -330,8 +355,13 @@ const (
 	templateRefreshed
 )
 
+// applySingleTemplate scaffolds one template and records its outcome, and its notes where apply
+// wrote the file, in report.
 func applySingleTemplate(ctx context.Context, repoPath string, tmpl TemplateItem, run templateRun, report *ApplyReport) {
 	outcome, note, err := scaffoldTemplateWith(ctx, repoPath, tmpl, run)
+	if err == nil && tmpl.Notes != nil && (outcome == templateCreated || outcome == templateRefreshed) {
+		report.Notes = append(report.Notes, tmpl.Notes(repoPath)...)
+	}
 	switch {
 	case err != nil:
 		report.Errors = append(report.Errors, err.Error())

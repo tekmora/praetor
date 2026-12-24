@@ -1,0 +1,224 @@
+// SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+//
+// SPDX-License-Identifier: EUPL-1.2
+
+package flavor_test
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/cordanaLLM/praetor/internal/flavor"
+	"github.com/cordanaLLM/praetor/internal/util"
+)
+
+// pythonProject returns a python-ml repository: a pyproject.toml declaring torch, the given
+// extra lines under [project], and the given further files.
+func pythonProject(t *testing.T, project string, files map[string]string) string {
+	t.Helper()
+	all := map[string]string{
+		"pyproject.toml": "[project]\nname = \"p\"\nversion = \"0\"\ndependencies = [\"torch\"]\n" + project,
+	}
+	for name, body := range files {
+		all[name] = body
+	}
+	return repoWithFiles(t, all)
+}
+
+// applyPythonML applies python-ml without --force and fails the test on any error.
+func applyPythonML(t *testing.T, repo string, force bool) *flavor.ApplyReport {
+	t.Helper()
+	report, err := flavor.ApplyFlavor(t.Context(), repo, "python-ml", force)
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	return report
+}
+
+// scaffoldedRuff decodes the ruff.toml at the root of repo.
+func scaffoldedRuff(t *testing.T, repo string) map[string]any {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(repo, "ruff.toml"))
+	if err != nil {
+		t.Fatalf("read ruff.toml: %v", err)
+	}
+	var document map[string]any
+	if err := util.DecodeTOML("ruff.toml", data, &document); err != nil {
+		t.Fatal(err)
+	}
+	return document
+}
+
+// Positive: #1205. ruff reads the target from requires-python of the pyproject.toml beside a
+// ruff.toml that sets none, so the scaffold sets none: a fixed target overrules what the project
+// supports, and at py314 ruff format writes "except A, B:", which Python 3.12 cannot parse.
+func TestApplyFlavor_Positive_PythonMLLeavesTheTargetToRequiresPython(t *testing.T) {
+	for _, requires := range []string{"requires-python = \">=3.12\"\n", "requires-python = \">=3.14\"\n", ""} {
+		repo := pythonProject(t, requires, nil)
+		applyPythonML(t, repo, false)
+		if target, set := scaffoldedRuff(t, repo)["target-version"]; set {
+			t.Errorf("%q: the scaffolded ruff.toml sets target-version %v", requires, target)
+		}
+	}
+}
+
+// Negative: a ruff.toml beside pyproject.toml takes precedence over [tool.ruff] there, so a
+// project that configures ruff in pyproject.toml gets none, --force included.
+func TestApplyFlavor_Negative_PythonMLKeepsTheProjectsOwnRuffTable(t *testing.T) {
+	for _, force := range []bool{false, true} {
+		repo := pythonProject(t, "requires-python = \">=3.12\"\n\n[tool.ruff.lint]\nselect = [\"E\"]\n", nil)
+		applyPythonML(t, repo, force)
+		if _, err := os.Stat(filepath.Join(repo, "ruff.toml")); !os.IsNotExist(err) {
+			t.Errorf("force=%v: ruff.toml was written over [tool.ruff]: %v", force, err)
+		}
+		if audit := auditPythonML(t, repo); strings.Contains(strings.Join(missingPaths(audit), " "), "ruff.toml") {
+			t.Errorf("force=%v: the audit reports ruff.toml missing although pyproject.toml configures ruff", force)
+		}
+	}
+}
+
+// ruffPriorFixtures holds each ruff.toml an earlier release scaffolded.
+const ruffPriorFixtures = "testdata/ruff-prior"
+
+// ruffTemplate returns python-ml's ruff.toml template.
+func ruffTemplate(t *testing.T) flavor.TemplateItem {
+	t.Helper()
+	f, err := flavor.Get("python-ml")
+	if err != nil {
+		t.Fatalf("python-ml is not registered: %v", err)
+	}
+	return f.RequiredTemplates()[0]
+}
+
+// Every recorded earlier text has a fixture and every fixture is recorded.
+func TestRuffPriorTextsAreRecorded(t *testing.T) {
+	assertPriorFixturesRecorded(t, ruffTemplate(t).Prior, readPriorFixtures(t, ruffPriorFixtures), ruffPriorFixtures)
+}
+
+// Positive: an unedited earlier scaffold, which set a fixed target, is refreshed without --force
+// in its own line-ending style, so a plain re-adoption repairs it. One beside [tool.ruff], which
+// it overrules, is refreshed too and the report says to delete it.
+func TestApplyFlavor_Positive_PythonMLRefreshesAnEarlierTarget(t *testing.T) {
+	for name, text := range readPriorFixtures(t, ruffPriorFixtures) {
+		for _, table := range []string{"", "\n[tool.ruff]\nline-length = 90\n"} {
+			for _, crlf := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s table=%t crlf=%t", name, table != "", crlf), func(t *testing.T) {
+					assertEarlierRuffRefreshed(t, util.RestoreLineEndings(text, crlf), table)
+				})
+			}
+		}
+	}
+}
+
+// assertEarlierRuffRefreshed applies python-ml over the earlier scaffold text beside a project
+// with the [tool.ruff] table, "" for none.
+func assertEarlierRuffRefreshed(t *testing.T, text, table string) {
+	t.Helper()
+	repo := pythonProject(t, "requires-python = \">=3.12\"\n"+table, map[string]string{"ruff.toml": text})
+	report := applyPythonML(t, repo, false)
+	if _, set := scaffoldedRuff(t, repo)["target-version"]; set {
+		t.Errorf("the earlier target stays")
+	}
+	if !slices.Equal(report.RefreshedTemplates, []string{"ruff.toml"}) {
+		t.Errorf("refreshed %v", report.RefreshedTemplates)
+	}
+	if said := strings.Contains(strings.Join(report.Notes, "\n"), "takes precedence over [tool.ruff]"); said != (table != "") {
+		t.Errorf("notes %v", report.Notes)
+	}
+}
+
+// Negative: an edited earlier scaffold is the repository's and is kept, target and all.
+func TestApplyFlavor_Negative_PythonMLKeepsAnEditedRuffConfig(t *testing.T) {
+	edited := readPriorFixtures(t, ruffPriorFixtures)["py314.ruff.toml"] + "# ours\n"
+	repo := pythonProject(t, "", map[string]string{"ruff.toml": edited})
+	report := applyPythonML(t, repo, false)
+	got, err := os.ReadFile(filepath.Join(repo, "ruff.toml"))
+	if err != nil || string(got) != edited {
+		t.Fatalf("an edited ruff.toml changed: %q, %v", got, err)
+	}
+	if len(report.RefreshedTemplates) != 0 || len(report.Notes) != 0 || !slices.Contains(report.SkippedTemplates, "ruff.toml") {
+		t.Errorf("refreshed %v notes %v skipped %v", report.RefreshedTemplates, report.Notes, report.SkippedTemplates)
+	}
+}
+
+// Boundary: the report states a project that declares no requires-python, with and without a
+// pyproject.toml, and says nothing about one that declares it.
+func TestApplyFlavor_Boundary_PythonMLStatesAnUndeclaredPython(t *testing.T) {
+	undeclared := map[string]string{
+		"no requires-python": pythonProject(t, "", nil),
+		"no pyproject.toml":  repoWithFiles(t, map[string]string{"requirements.txt": "torch\n"}),
+	}
+	for name, repo := range undeclared {
+		report := applyPythonML(t, repo, false)
+		if len(report.Notes) != 1 || !strings.Contains(report.Notes[0], "declares no requires-python") {
+			t.Errorf("%s: notes %v", name, report.Notes)
+		}
+	}
+	declared := applyPythonML(t, pythonProject(t, "requires-python = \">=3.9\"\n", nil), false)
+	if len(declared.Notes) != 0 {
+		t.Errorf("a declared requires-python raised notes: %v", declared.Notes)
+	}
+}
+
+// Boundary: ruff takes .ruff.toml over ruff.toml, and pyproject.toml only where it has a
+// [tool.ruff] table, an empty one included.
+func TestApplyFlavor_Boundary_PythonMLNamesTheRuffConfigInUse(t *testing.T) {
+	inUse := map[string]string{
+		".ruff.toml":     pythonProject(t, "", map[string]string{".ruff.toml": "line-length = 90\n"}),
+		"pyproject.toml": pythonProject(t, "\n[tool.ruff]\n", nil),
+	}
+	for name, repo := range inUse {
+		report := applyPythonML(t, repo, false)
+		want := []flavor.CoveredTemplate{{Path: "ruff.toml", InUse: name}}
+		if !slices.Equal(report.CoveredTemplates, want) || len(report.CreatedTemplates) != 0 {
+			t.Errorf("%s: covered %+v created %v", name, report.CoveredTemplates, report.CreatedTemplates)
+		}
+	}
+	other := pythonProject(t, "\n[tool.black]\nline-length = 90\n", nil)
+	if report := applyPythonML(t, other, false); !slices.Equal(report.CreatedTemplates, []string{"ruff.toml"}) {
+		t.Errorf("another tool's table: created %v covered %+v", report.CreatedTemplates, report.CoveredTemplates)
+	}
+}
+
+// Negative: a pyproject.toml that cannot be parsed may configure ruff, so nothing is written
+// beside it and the report says why.
+func TestApplyFlavor_Negative_PythonMLWithholdsBesideAnUnreadableProject(t *testing.T) {
+	repo := repoWithFiles(t, map[string]string{"pyproject.toml": "[project\ndependencies = [\"torch\"]\n"})
+	report := applyPythonML(t, repo, false)
+	if _, err := os.Stat(filepath.Join(repo, "ruff.toml")); !os.IsNotExist(err) {
+		t.Errorf("ruff.toml was written: %v", err)
+	}
+	if len(report.UnmetTemplates) != 1 || !strings.Contains(report.UnmetTemplates[0], "cannot be read") {
+		t.Errorf("unmet %v", report.UnmetTemplates)
+	}
+}
+
+// auditPythonML audits repo as python-ml.
+func auditPythonML(t *testing.T, repo string) *flavor.FlavorAuditReport {
+	t.Helper()
+	report, err := flavor.AuditFlavor(repo, "python-ml")
+	if err != nil {
+		t.Fatalf("audit: %v", err)
+	}
+	return report
+}
+
+// Boundary: ruff reads a pyproject.toml that starts with a byte-order mark, so apply reads it
+// too: its table counts, and a project without one gets the scaffold.
+func TestApplyFlavor_Boundary_PythonMLReadsAProjectWithAByteOrderMark(t *testing.T) {
+	const project = "\ufeff[project]\nname = \"p\"\nversion = \"0\"\ndependencies = [\"torch\"]\n"
+	for table, created := range map[string]bool{"": true, "\n[tool.ruff]\nline-length = 90\n": false} {
+		repo := repoWithFiles(t, map[string]string{"pyproject.toml": project + table})
+		report := applyPythonML(t, repo, false)
+		if slices.Contains(report.CreatedTemplates, "ruff.toml") != created || len(report.UnmetTemplates) != 0 {
+			t.Errorf("table %q: created %v unmet %v", table, report.CreatedTemplates, report.UnmetTemplates)
+		}
+		if missing := missingPaths(auditPythonML(t, repo)); slices.Contains(missing, "ruff.toml") {
+			t.Errorf("table %q: the audit reports ruff.toml missing", table)
+		}
+	}
+}

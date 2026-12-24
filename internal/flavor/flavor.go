@@ -51,6 +51,10 @@ type TemplateItem struct {
 	// it needs is committed.
 	Resolve func(ctx context.Context, repoPath string) (facts templates.Context, missing string) `json:"-"`
 
+	// Notes returns what flavor apply says about a body it wrote or refreshed, one line each:
+	// what the file leaves to the repository (ApplyReport.Notes).
+	Notes func(repoPath string) []string `json:"-"`
+
 	// Prior maps the digest (util.CanonicalTextDigest) of every text an earlier release
 	// scaffolded at Path to what produced it. A file at Path holding one of them, in one
 	// consistent line-ending style, is Praetor output nobody edited: flavor apply refreshes it
@@ -94,6 +98,19 @@ type ConfigSearch struct {
 	Tool string `json:"tool"`
 	// Names lists every name the tool looks for, the one it reads first at the front.
 	Names []string `json:"names"`
+	// Reads, when set, decides whether the tool takes a present name as its configuration:
+	// ruff reads pyproject.toml only where it has a [tool.ruff] table. A name it does not read
+	// counts as absent. Such a search names the configuration in use by content, so not even
+	// --force writes Path beside another name it reads (templateDisposition).
+	Reads func(repoPath, name string) bool `json:"-"`
+}
+
+// namesByContent reports whether t's search decides by content which file the tool reads.
+func (t TemplateItem) namesByContent() bool { return t.Search != nil && t.Search.Reads != nil }
+
+// reads reports whether the tool searching for t takes the present name as its configuration.
+func (t TemplateItem) reads(repoPath, name string) bool {
+	return t.Search == nil || t.Search.Reads == nil || t.Search.Reads(repoPath, name)
 }
 
 // names returns every name t is accepted under, in lookup order: the tool's search order

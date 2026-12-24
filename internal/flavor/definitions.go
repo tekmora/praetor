@@ -315,9 +315,11 @@ func declaresMLDependency(path string) bool {
 // maxMLMarkers bounds the marker scan (HISS-02).
 const maxMLMarkers = 32
 
+// RequiredTemplates lists ruff.toml, which ruff's own configuration names satisfy (ruffSearch).
 func (f *PythonMLFlavor) RequiredTemplates() []TemplateItem {
 	return []TemplateItem{
-		{Path: "ruff.toml", Description: "Fast Python linter and formatter config", Source: "python/ruff.toml.tmpl", Validator: assignsTOMLKey},
+		{Path: ruffConfigFile, Description: "Fast Python linter and formatter config", Source: "python/ruff.toml.tmpl",
+			Validator: assignsRuffKey, Search: ruffSearch(), Prior: priorRuffDigests, Resolve: ruffFacts, Notes: ruffNotes},
 	}
 }
 

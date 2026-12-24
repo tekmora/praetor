@@ -301,6 +301,7 @@ func printFlavorApplyReport(dir string, report *flavor.ApplyReport) {
 	printApplyEntries("Kept Existing Config", coveredEntries(report.CoveredTemplates))
 	// One per line: each entry names a path and what the repository lacks for its body.
 	printApplyEntries("Unmet Requirement", report.UnmetTemplates)
+	printApplyEntries("Note", report.Notes)
 	printApplyEntries("Settings", settingEntries(report.Settings))
 	fmt.Printf("  WorkingDir State:     %v\n", report.WorkingDirCreated)
 

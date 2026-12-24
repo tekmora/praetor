@@ -1,5 +1,9 @@
+# No target-version: ruff reads it from requires-python of the pyproject.toml
+# beside this file, and applies its own default where that states none.
 line-length = 100
-target-version = "py314"
+# Praetor's own scripts: its audit compares their text, and the hooks run them on the host's
+# python3, which can be older than the release this project targets.
+extend-exclude = [".config/agent/hooks", ".config/lefthook/scripts", "tools/figures/mkdocs_hook.py"]
 
 [lint]
 select = ["E", "F", "I", "N", "UP", "B", "A", "C4", "T20", "SIM"]

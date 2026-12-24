@@ -1,0 +1,4 @@
+type: fixed
+title: The python-ml flavor's ruff.toml sets no target-version, so ruff reads it from requires-python instead of writing Python 3.14 syntax into every project; it excludes Praetor's own hook scripts, a project that configures ruff itself gets no ruff.toml, an unedited earlier ruff.toml is refreshed on the next adoption, and a symbolic link at ruff.toml or rustfmt.toml is left in place
+issue: '#1205'
+breaking: false
