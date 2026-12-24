@@ -28,7 +28,7 @@ const maxBuildSettings = 256
 // Identity is what a binary can prove about which praetor it is. At most one of Release and
 // Revision is set; Unknown says why neither is.
 type Identity struct {
-	// Release is reported verbatim: a version injected with -X main.version, or the tag a
+	// Release is the release tag: from a version injected with -X main.version, or the tag a
 	// `go install module@vX.Y.Z` build records as its module version.
 	Release string
 	// Revision is a commit shortened to ShortRevisionLen, from Go's VCS stamp or from the
@@ -58,7 +58,7 @@ func RunningInfo() *debug.BuildInfo {
 }
 
 // Identify resolves what a build can prove, strongest source first: an injected release
-// version, Go's VCS stamp, then the module version Go records in the build information.
+// version under the name of its tag, Go's VCS stamp, then the module version Go records in the build information.
 //
 // The module version is the only identity a `go install module@version` build carries. That
 // build compiles from the module cache, where Go records no vcs.* settings, but Main.Version
@@ -66,7 +66,7 @@ func RunningInfo() *debug.BuildInfo {
 // three is unknown with a reason, never a plausible-looking version.
 func Identify(injected string, info *debug.BuildInfo) Identity {
 	if trimmed := strings.TrimSpace(injected); trimmed != "" {
-		return Identity{Release: trimmed}
+		return Identity{Release: releaseTag(trimmed)}
 	}
 	if info == nil {
 		return Identity{Unknown: "no build information"}
@@ -171,9 +171,25 @@ func pseudoVersionRevision(moduleVersion string) (string, bool) {
 	return match[1], true
 }
 
+// releaseTag is the tag of an injected release version: goreleaser injects v1.2.3 as 1.2.3. Adoption writes the release
+// into pins, and a `go install` build names the tag. Any other text stays as it is.
+func releaseTag(version string) string {
+	if _, ok := semver.Parse("v" + version); ok {
+		return "v" + version
+	}
+	return version
+}
+
 // Identified reports whether id proves a release version or VCS revision.
 func (id Identity) Identified() bool {
 	return id.Release != "" || id.Revision != ""
+}
+
+// Differs reports whether two identities prove two builds: two releases or two revisions that are not equal. A release and
+// a revision may name one build, so they prove nothing.
+func (id Identity) Differs(other Identity) bool {
+	comparable := id.Release != "" && other.Release != "" || id.Revision != "" && other.Revision != ""
+	return comparable && !id.Equal(other)
 }
 
 // Equal reports whether two identities prove the same release or revision.

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cordanaLLM/praetor/internal/buildid"
 	"github.com/cordanaLLM/praetor/internal/clientjson"
 	"github.com/cordanaLLM/praetor/internal/config"
 )
@@ -22,7 +23,7 @@ func TestRenovateEngineAdoptionReadback(t *testing.T) {
 	if err := reconcileRenovateIgnore(t.Context(), s); err != nil {
 		t.Fatal(err)
 	}
-	line, err := AuditRenovateEngineBumps(t.Context(), root)
+	line, err := AuditRenovateEngineBumps(t.Context(), root, buildid.Identity{})
 	checkRepositoryVerdict(t, line, err, false, "renovate-engine-bumps")
 	first := mustRead(t, filepath.Join(root, "renovate.json"))
 	assertRenovateEnginePins(t, first)
@@ -80,7 +81,7 @@ func TestRenovateEngineUnsafeLaterEnable(t *testing.T) {
 	text := strings.TrimSuffix(strings.TrimSpace(string(data)), "]\n}")
 	text += ", {\"matchPackageNames\":[\"github.com/cordanaLLM/praetor\"],\"enabled\":true}]\n}\n"
 	mustWrite(t, filepath.Join(root, "renovate.json"), text)
-	line, err := AuditRenovateEngineBumps(t.Context(), root)
+	line, err := AuditRenovateEngineBumps(t.Context(), root, buildid.Identity{})
 	checkRepositoryVerdict(t, line, err, true, "renovate-engine-bumps")
 	s := &adoptSession{repoPath: root, report: &AdoptReport{}}
 	if err := reconcileRenovateIgnore(t.Context(), s); err != nil {
@@ -126,7 +127,7 @@ func TestRenovateEngineMovedNameGrace(t *testing.T) {
 			pinRenovateEngineClock(t, tc.at)
 			root := t.TempDir()
 			mustWrite(t, filepath.Join(root, "renovate.json"), tc.data)
-			line, err := AuditRenovateEngineBumps(t.Context(), root)
+			line, err := AuditRenovateEngineBumps(t.Context(), root, buildid.Identity{})
 			checkRepositoryVerdict(t, line, err, tc.fail, "renovate-engine-bumps")
 			if !tc.fail && (!strings.HasPrefix(line, "[WARN] ") || !strings.Contains(line, "tekmora/praetor")) {
 				t.Fatalf("grace line %q: want a [WARN] naming the moved identity", line)
@@ -150,7 +151,7 @@ func TestRenovateEngineUnsafeInputs(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			mustWrite(t, filepath.Join(root, tc.file), tc.data)
-			line, err := AuditRenovateEngineBumps(t.Context(), root)
+			line, err := AuditRenovateEngineBumps(t.Context(), root, buildid.Identity{})
 			checkRepositoryVerdict(t, line, err, true, "renovate-engine-bumps")
 		})
 	}
@@ -198,6 +199,6 @@ func TestRenovateEngineEquivalentRulesTogether(t *testing.T) {
 	root := t.TempDir()
 	data := `{"packageRules":[{"matchPackageNames":["github.com/cordanaLLM/praetor","github.com/cordanaLLM/praetor/**"],"enabled":false},{"matchPackageNames":["cordanaLLM/praetor","cordanaLLM/praetor/**","tekmora/praetor","tekmora/praetor/**"],"enabled":false}]}`
 	mustWrite(t, filepath.Join(root, "renovate.json"), data)
-	line, err := AuditRenovateEngineBumps(t.Context(), root)
+	line, err := AuditRenovateEngineBumps(t.Context(), root, buildid.Identity{})
 	checkRepositoryVerdict(t, line, err, false, "renovate-engine-bumps")
 }

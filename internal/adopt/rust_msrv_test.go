@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cordanaLLM/praetor/internal/buildid"
 	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 )
@@ -210,7 +211,7 @@ func TestRepositoryChecksCancellationAndEngine(t *testing.T) {
 	cancel()
 	checks := []func() (string, error){
 		func() (string, error) { return AuditEditorSelection(ctx, &config.Manifest{}, root) },
-		func() (string, error) { return AuditRenovateEngineBumps(ctx, root) },
+		func() (string, error) { return AuditRenovateEngineBumps(ctx, root, buildid.Identity{}) },
 		func() (string, error) { return AuditRustMSRV(ctx, nil, root) },
 	}
 	for i, check := range checks {
@@ -224,7 +225,7 @@ func TestRepositoryChecksCancellationAndEngine(t *testing.T) {
 	manifest := &config.Manifest{}
 	for _, check := range []func() (string, error){
 		func() (string, error) { return AuditEditorSelection(t.Context(), manifest, engine) },
-		func() (string, error) { return AuditRenovateEngineBumps(t.Context(), engine) },
+		func() (string, error) { return AuditRenovateEngineBumps(t.Context(), engine, buildid.Identity{}) },
 		func() (string, error) { return AuditRustMSRV(t.Context(), manifest, engine) },
 	} {
 		line, err := check()

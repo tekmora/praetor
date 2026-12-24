@@ -1,0 +1,4 @@
+# SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+type: fixed
+title: A released binary names itself by its tag, such as v0.1.0. A repository on that tag counts as pinned to it, and the go get command adoption suggests names a version that exists.

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cordanaLLM/praetor/internal/buildid"
 	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/testsupport"
 )
@@ -81,7 +82,7 @@ func TestRepositoryChecksRenovate(t *testing.T) {
 			if tc.module != "" {
 				mustWrite(t, filepath.Join(root, "go.mod"), tc.module)
 			}
-			line, err := AuditRenovateEngineBumps(t.Context(), root)
+			line, err := AuditRenovateEngineBumps(t.Context(), root, buildid.Identity{})
 			checkRepositoryVerdict(t, line, err, tc.fail, "renovate-engine-bumps")
 			if !strings.Contains(line+fmt.Sprint(err), tc.want) {
 				t.Fatalf("missing %q: %s %v", tc.want, line, err)

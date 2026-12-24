@@ -40,33 +40,47 @@ func (p workflowEnginePin) String() string {
 
 // readWorkflowEnginePins scans workflow manifests in .github/workflows for Praetor engine commit declarations.
 func readWorkflowEnginePins(ctx context.Context, s *adoptSession) ([]workflowEnginePin, error) {
-	dir, err := repoFile(s.repoPath, ghworkflow.Dir)
+	pins := []workflowEnginePin{}
+	err := eachWorkflow(ctx, s, func(rel string, data []byte) error {
+		pins = append(pins, workflowPinsIn(rel, data)...)
+		if len(pins) > contextopt.MaxSourceBytes {
+			return fmt.Errorf("engine pin discovery exceeds %d declarations", contextopt.MaxSourceBytes)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
+	}
+	return pins, nil
+}
+
+// eachWorkflow hands every workflow manifest under .github/workflows to visit, read under the adoption read contract.
+func eachWorkflow(ctx context.Context, s *adoptSession, visit func(rel string, data []byte) error) error {
+	dir, err := repoFile(s.repoPath, ghworkflow.Dir)
+	if err != nil {
+		return err
 	}
 	entries, err := os.ReadDir(dir)
 	if os.IsNotExist(err) {
-		return nil, nil
+		return nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read engine pins in %s: %w", ghworkflow.Dir, err)
+		return fmt.Errorf("read engine pins in %s: %w", ghworkflow.Dir, err)
 	}
 	paths, err := workflowEnginePinPaths(entries)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	pins := []workflowEnginePin{}
 	for i := 0; i < len(paths) && i < ghworkflow.MaxFiles; i++ {
 		data, _, err := observeAdoptionInput(ctx, s, paths[i])
 		if err != nil {
-			return nil, err
+			return err
 		}
-		pins = append(pins, workflowPinsIn(paths[i], data)...)
-		if len(pins) > contextopt.MaxSourceBytes {
-			return nil, fmt.Errorf("engine pin discovery exceeds %d declarations", contextopt.MaxSourceBytes)
+		if err := visit(paths[i], data); err != nil {
+			return err
 		}
 	}
-	return pins, nil
+	return nil
 }
 
 // workflowEnginePinPaths filters directory entries to workflow manifests under .github/workflows and enforces ghworkflow.MaxFiles.
@@ -85,6 +99,12 @@ func workflowEnginePinPaths(entries []os.DirEntry) ([]string, error) {
 	return paths, nil
 }
 
+// launcherReadsPin reports whether the hook engine launcher takes ref, declared under name, as a pin: it notes and ignores a
+// PRAETOR_COMMIT that is no full lower-case commit id (declared_pins in engineLauncherTemplate).
+func launcherReadsPin(name, ref string) bool {
+	return name != "PRAETOR_COMMIT" || len(ref) == 40 && fullOrShortCommit.MatchString(ref) && ref == strings.ToLower(ref)
+}
+
 // workflowPinsIn locates PRAETOR_COMMIT and PRAETOR_REF declarations and byte offsets in workflow content.
 func workflowPinsIn(rel string, data []byte) []workflowEnginePin {
 	pins := []workflowEnginePin{}
@@ -92,7 +112,7 @@ func workflowPinsIn(rel string, data []byte) []workflowEnginePin {
 	for i := 0; i < len(matches) && i < contextopt.MaxSourceBytes; i++ {
 		m := matches[i]
 		name, sha := string(data[m[2]:m[3]]), string(data[m[4]:m[5]])
-		if name == "PRAETOR_COMMIT" && (len(sha) != 40 || sha != strings.ToLower(sha)) {
+		if !launcherReadsPin(name, sha) {
 			continue
 		}
 		pins = append(pins, workflowEnginePin{file: rel, name: name, sha: sha,

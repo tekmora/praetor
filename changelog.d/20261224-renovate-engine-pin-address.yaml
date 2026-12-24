@@ -1,0 +1,3 @@
+type: fixed
+title: 'adopt: the Renovate engine pin manager names the current engine repository and changes only itself; audit fails while it differs, and warns while every engine pin of the repository is proven to be another build'
+issue: "2009"

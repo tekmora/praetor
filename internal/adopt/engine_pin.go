@@ -3,9 +3,11 @@ package adopt
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/cordanaLLM/praetor/internal/buildid"
+	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/gomanifest"
 )
@@ -47,6 +49,70 @@ func reportStaleEnginePin(ctx context.Context, s *adoptSession) error {
 	}
 	return nil
 }
+
+// declaredPinPattern is a pin line the hook engine launcher reads: a commit id or a release tag (declared_pins in
+// engineLauncherTemplate).
+var declaredPinPattern = regexp.MustCompile(fmt.Sprintf(workflowPinPattern, "PRAETOR_COMMIT|PRAETOR_REF",
+	`[0-9a-fA-F]{7,40}|v[0-9]+\.[0-9]+\.[0-9]+[-+._0-9A-Za-z]*`))
+
+// usesPinPattern is a ref of the engine's action or reusable workflows, which the launcher reads as the pin where no
+// line declares one (uses_pins in engineLauncherTemplate).
+var usesPinPattern = regexp.MustCompile(`(?m)^[\t ]*(?:-[\t ]*)?uses:[\t ]*["']?` + engineUsesRepositoryPattern() +
+	`/\.github/(?:actions/praetor-adopt|workflows/[^@\s"']*)@(?<currentDigest>[^\s"'#]+)`)
+
+// declaredEngineBuilds returns the engine builds the repository says its checks run: the workflow pins the hook engine
+// launcher reads and the tools module requirement; without either, the lock's pinned_version. A value that identifies no
+// build, as a branch or a catalog lock, is left out.
+func declaredEngineBuilds(ctx context.Context, s *adoptSession) ([]buildid.Identity, error) {
+	declared, uses := []buildid.Identity{}, []buildid.Identity{}
+	err := eachWorkflow(ctx, s, func(_ string, data []byte) error {
+		declared = append(declared, engineRefs(declaredPinPattern, data)...)
+		uses = append(uses, engineRefs(usesPinPattern, data)...)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(declared) == 0 {
+		declared = uses
+	}
+	data, exists, err := contextopt.ObserveSnapshotIn(ctx, s.repoPath, toolsModuleFile)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", toolsModuleFile, err)
+	}
+	if version, ok := pinnedEngineVersion(data); exists && ok && buildid.FromModuleVersion(version).Identified() {
+		declared = append(declared, buildid.FromModuleVersion(version))
+	}
+	if len(declared) > 0 {
+		return declared, nil
+	}
+	version, ok := config.ReadLockPinnedVersion(ctx, s.repoPath)
+	if locked := buildid.FromLockVersion(version); ok && locked.Identified() {
+		return []buildid.Identity{locked}, nil
+	}
+	return nil, nil
+}
+
+// engineRefs returns the builds the currentDigest captures of pattern in data name.
+func engineRefs(pattern *regexp.Regexp, data []byte) []buildid.Identity {
+	builds := []buildid.Identity{}
+	for _, match := range pattern.FindAllSubmatch(data, contextopt.MaxSourceBytes) {
+		ref := string(match[pattern.SubexpIndex("currentDigest")])
+		if pattern == declaredPinPattern && !launcherReadsPin(string(match[1]), ref) {
+			continue
+		}
+		if fullOrShortCommit.MatchString(ref) {
+			ref = strings.ToLower(ref)
+		}
+		if build := buildid.FromLockVersion(ref); build.Identified() {
+			builds = append(builds, build)
+		}
+	}
+	return builds
+}
+
+// fullOrShortCommit is a commit id as a pin may write it.
+var fullOrShortCommit = regexp.MustCompile(`^[0-9a-fA-F]{7,40}$`)
 
 // pinnedEngineVersion returns the engine version a tools module requires, when it declares the
 // engine tool (engineToolPackage) and requires the engine module.

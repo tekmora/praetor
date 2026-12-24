@@ -10,11 +10,15 @@ import (
 	"unicode"
 )
 
-// engineForgeRepository mirrors the public identity in the engine's .standards.yaml.
+// engineForgeRepository mirrors the public identity in the engine's .standards.yaml. It is the one setting an address
+// written for adopters comes from. The Go module path keeps the former owner, which leads here only while the forge
+// redirects it (TestRenovateEngineAdoptionReadback holds the two files together).
 // Installed adopters run outside the engine checkout, so carry both forge identities with them.
 const (
 	engineForgeRepository       = "tekmora/praetor"
 	formerEngineForgeRepository = "cordanaLLM/praetor"
+	engineForgeHost             = "github.com"
+	engineForgeURL              = "https://" + engineForgeHost + "/" + engineForgeRepository
 )
 
 // engineUsesRepositoryPattern builds a case-insensitive POSIX ERE from the two slugs.

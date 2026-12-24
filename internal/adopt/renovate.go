@@ -349,24 +349,23 @@ func publishRenovateConfig(ctx context.Context, s *adoptSession, rel string, dat
 // renovatePublishDetail returns the report action and detail of a rewrite whose managed entry
 // lists declared of the managed paths.
 func renovatePublishDetail(managed, declared int) (string, string) {
-	const reindented = "; the file is re-indented with two spaces"
 	switch {
 	case managed == 0:
 		return actionRemove, "Removed the Praetor-managed packageRules entry: no Praetor-managed file needs it"
 	case declared == 0:
-		return actionRemove, "Removed the Praetor-managed packageRules entry: the configuration's own rules already disable Renovate for every Praetor-managed file" + reindented
+		return actionRemove, "Removed the Praetor-managed packageRules entry: the configuration's own rules already disable Renovate for every Praetor-managed file"
 	case declared < managed:
-		return actionMerge, fmt.Sprintf("Declared to Renovate, in a packageRules entry that disables their updates, the %d of %d Praetor-managed files its own rules do not already disable", declared, managed) + reindented
+		return actionMerge, fmt.Sprintf("Declared to Renovate, in a packageRules entry that disables their updates, the %d of %d Praetor-managed files its own rules do not already disable", declared, managed)
 	}
-	return actionMerge, "Declared the Praetor-managed files to Renovate in a packageRules entry that disables their updates" + reindented
+	return actionMerge, "Declared the Praetor-managed files to Renovate in a packageRules entry that disables their updates"
 }
 
 // mergeRenovateRule returns data with at most one managed packageRules entry, listing the
 // paths no adopter rule already covers (uncoveredRenovatePaths), or none when that leaves no
 // path; those declared paths; and whether that changed anything. An entry already equal to
-// the rule, in any formatting, is a no-op. Every other member and entry keeps its order and
-// value; the rewritten document is re-indented with two spaces (clientjson.Object.Encode)
-// in data's line-ending style. A *renovateUnsafeError marks a document it will not rewrite.
+// the rule, in any formatting, is a no-op. Only the managed entry is written, in data's
+// indentation and line-ending style (encodeRenovateArray). A *renovateUnsafeError marks a
+// document it will not rewrite.
 func mergeRenovateRule(ctx context.Context, data []byte, paths []string) ([]byte, []string, bool, error) {
 	text, crlf, err := normalizeRenovateDocument(data)
 	if err != nil {
@@ -391,15 +390,21 @@ func mergeRenovateRule(ctx context.Context, data []byte, paths []string) ([]byte
 	if err != nil || !changed {
 		return nil, declared, false, err
 	}
-	encodedRules, err := json.Marshal(next)
+	encoded, err := encodeRenovateArray(text, "packageRules", next)
 	if err != nil {
-		return nil, nil, false, fmt.Errorf("encode Renovate packageRules: %w", err)
-	}
-	encoded, err := root.With("packageRules", encodedRules).Encode()
-	if err != nil {
-		return nil, nil, false, fmt.Errorf("encode Renovate configuration: %w", err)
+		return nil, nil, false, err
 	}
 	return []byte(util.RestoreLineEndings(string(encoded), crlf)), declared, true, nil
+}
+
+// encodeRenovateArray returns text with its array member holding entries. Adoption writes its own entries only: every
+// other byte of the adopter's file stays as written (clientjson.ReplaceArray).
+func encodeRenovateArray(text, member string, entries []jsontext.Value) ([]byte, error) {
+	encoded, err := clientjson.ReplaceArray([]byte(text), member, entries)
+	if err != nil {
+		return nil, fmt.Errorf("encode Renovate %s: %w", member, err)
+	}
+	return encoded, nil
 }
 
 // renovatePackageRules returns the packageRules entries of root; none when root declares no
@@ -467,7 +472,7 @@ func withRenovateRule(rules []jsontext.Value, paths []string) ([]jsontext.Value,
 		}
 		return append(rules, rule), true, nil
 	}
-	if sameJSON(rules[found], rule) {
+	if clientjson.SameValue(rules[found], rule) {
 		return rules, false, nil
 	}
 	next := append([]jsontext.Value(nil), rules...)
@@ -563,16 +568,6 @@ func supportedRenovatePatterns(raw jsontext.Value) ([]string, bool) {
 		}
 	}
 	return patterns, true
-}
-
-// sameJSON reports whether a and b hold the same JSON value, member order and formatting
-// aside (RFC 8785 canonical form).
-func sameJSON(a, b jsontext.Value) bool {
-	left, right := a.Clone(), b.Clone()
-	if left.Canonicalize() != nil || right.Canonicalize() != nil {
-		return false
-	}
-	return string(left) == string(right)
 }
 
 // A wildcard in a required value represents a namespace. Matching its literal spelling
