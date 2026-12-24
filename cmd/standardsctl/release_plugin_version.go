@@ -13,7 +13,9 @@ import (
 	"github.com/cordanaLLM/praetor/internal/compiler"
 )
 
-// runPluginReleaseVersion parses the release hook's explicit version; no environment or Git discovery is used.
+// runPluginReleaseVersion stamps the release version into the shipped plugin manifest, or with
+// --check, the release hook's form, only compares it. The version is explicit; no environment or
+// Git discovery is used.
 func runPluginReleaseVersion(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -21,6 +23,7 @@ func runPluginReleaseVersion(args []string) error {
 	fs := flag.NewFlagSet("plugin-version", flag.ContinueOnError)
 	version := fs.String("version", "", "GoReleaser's tag-derived release version (required)")
 	root := fs.String("root", ".", "Repository containing the shipped plugin")
+	check := fs.Bool("check", false, "Write nothing; fail unless the manifest already carries the release version")
 	if _, err := parseInterspersed(fs, args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -29,6 +32,9 @@ func runPluginReleaseVersion(args []string) error {
 	}
 	if *version == "" || fs.NArg() != 0 {
 		return fmt.Errorf("plugin-version requires --version and accepts no positional arguments")
+	}
+	if *check {
+		return compiler.CheckPluginReleaseVersion(ctx, *root, *version)
 	}
 	return compiler.StampPluginReleaseVersion(ctx, *root, *version)
 }

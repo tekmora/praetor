@@ -47,6 +47,20 @@ func goCaches() map[string]string {
 	return caches
 }
 
+// GoCacheEnv returns GOPATH, GOMODCACHE and GOCACHE as environment entries, to append to an
+// environment that replaces HOME (HermeticGitEnv), so a go command there reuses the host caches
+// instead of downloading every module into a temporary directory.
+func GoCacheEnv() []string {
+	caches := goCaches()
+	env := make([]string, 0, len(caches))
+	for _, key := range []string{"GOPATH", "GOMODCACHE", "GOCACHE"} {
+		if dir, ok := caches[key]; ok {
+			env = append(env, key+"="+dir)
+		}
+	}
+	return env
+}
+
 // removeTree makes every directory under root writable, then removes root: a read-only directory
 // (a Go module cache, a packed Git object store) left behind by a test never blocks the removal.
 // The walk runs inside an os.Root, so a symlink below root never leads the chmod outside it.

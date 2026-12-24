@@ -115,8 +115,9 @@ func TestStampPluginReleaseVersion_Negative(t *testing.T) {
 	}
 }
 
-// The release must consume the same tag-derived .Version as the binary stamp and actually
-// package the stamped plugin. Removing either configuration entry invalidates this contract.
+// The release must check the plugin against the same tag-derived .Version as the binary stamp,
+// without writing it (#2252), and actually package the plugin. Removing either configuration
+// entry invalidates this contract.
 func TestPluginVersion_ReleaseConfiguration(t *testing.T) {
 	data, err := fs.ReadFile(os.DirFS(filepath.Join("..", "..")), ".goreleaser.yaml")
 	if err != nil {
@@ -129,16 +130,49 @@ func TestPluginVersion_ReleaseConfiguration(t *testing.T) {
 	if err := yaml.Unmarshal(data, &config); err != nil {
 		t.Fatal(err)
 	}
-	const hook = "go run ./cmd/standardsctl release plugin-version --version={{.Version}}"
+	const hook = "go run ./cmd/standardsctl release plugin-version --check --version={{.Version}}"
 	if !slices.Contains(config.Before.Hooks, hook) {
-		t.Fatal("release no longer stamps the plugin from the binaries' version source")
+		t.Fatal("release no longer checks the plugin against the binaries' version source")
 	}
 	if len(config.Archives) == 0 || len(config.Archives) > 16 {
 		t.Fatalf("unexpected archive count %d", len(config.Archives))
 	}
 	for i := 0; i < len(config.Archives) && i < 16; i++ {
-		if !slices.Contains(config.Archives[i].Files, ".agents/plugins/praetor/**/*") {
-			t.Errorf("archive %d omits the stamped plugin", i)
+		// GoReleaser takes a folder whole; "**/*" ships no file that lies directly in it.
+		if !slices.Contains(config.Archives[i].Files, ".agents/plugins/praetor") {
+			t.Errorf("archive %d omits the plugin or a part of it", i)
 		}
+	}
+}
+
+// Positive, Negative and Boundary (#2252): the release hook's check accepts the committed release
+// version, or a snapshot of a development line, refuses anything else, and writes nothing.
+func TestCheckPluginReleaseVersion_PositiveNegativeBoundary(t *testing.T) {
+	cases := []struct {
+		name, manifest, release, problem string
+	}{
+		{"release committed", "0.1.0", "0.1.0", ""},
+		{"snapshot of the development line", "0.1.1-dev", "0.1.1-snapshot", ""},
+		{"snapshot below the development line", "0.1.0-dev", "0.0.1-snapshot", ""},
+		{"release still on the development line", "0.1.0-dev", "0.1.0", "release plugin-version --version=0.1.0"},
+		{"snapshot after a release without the next dev line", "0.1.0", "0.1.1-snapshot", "differs from release"},
+		{"release candidate from the development line", "0.1.0-dev", "0.1.0-rc.1", "differs from release"},
+		{"tag prefix", "0.1.0", "v0.1.0", "malformed release SemVer"},
+	}
+	for i := 0; i < len(cases) && i < 16; i++ {
+		tc := cases[i]
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			manifest := `{"version":"` + tc.manifest + `","name":"praetor"}`
+			writeRegisterFixture(t, root, PluginManifestRel, manifest)
+			err := CheckPluginReleaseVersion(t.Context(), root, tc.release)
+			if (tc.problem == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), tc.problem)) {
+				t.Errorf("CheckPluginReleaseVersion(%q over %q) = %v, want %q", tc.release, tc.manifest, err, tc.problem)
+			}
+			data, readErr := os.ReadFile(filepath.Join(root, filepath.FromSlash(PluginManifestRel)))
+			if readErr != nil || string(data) != manifest {
+				t.Errorf("the check changed the manifest: %q, %v", data, readErr)
+			}
+		})
 	}
 }

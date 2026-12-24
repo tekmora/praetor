@@ -45,3 +45,18 @@ func TestPluginReleaseVersion_Negative(t *testing.T) {
 		}
 	}
 }
+
+// Positive and Negative (#2252): --check compares without writing.
+func TestPluginReleaseVersion_Check(t *testing.T) {
+	root := t.TempDir()
+	path := writeFixtureFile(t, root, compiler.PluginManifestRel, `{"name":"praetor","version":"0.1.0-dev"}`)
+	if err := runRelease([]string{"plugin-version", "--check", "--root=" + root, "--version=0.1.0"}); err == nil {
+		t.Error("the development manifest passed a release check")
+	}
+	if err := runRelease([]string{"plugin-version", "--check", "--root=" + root, "--version=0.1.0-snapshot"}); err != nil {
+		t.Errorf("snapshot check: %v", err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != `{"name":"praetor","version":"0.1.0-dev"}` {
+		t.Errorf("the check wrote the manifest: %q, %v", data, err)
+	}
+}

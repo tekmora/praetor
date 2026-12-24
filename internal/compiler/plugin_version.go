@@ -51,6 +51,50 @@ func readPluginVersion(ctx context.Context, rootDir string) (map[string]jsontext
 	return manifest, version, nil
 }
 
+// parseReleaseVersion reads GoReleaser's .Version: SemVer without the tag's "v".
+func parseReleaseVersion(releaseVersion string) (semver.Version, error) {
+	parsed, ok := semver.Parse(releaseVersion)
+	if !ok || strings.TrimSpace(releaseVersion) != releaseVersion || strings.HasPrefix(releaseVersion, "v") {
+		return semver.Version{}, fmt.Errorf("malformed release SemVer version %q", releaseVersion)
+	}
+	return parsed, nil
+}
+
+// developmentVersion is the manifest line a release is prepared from.
+func developmentVersion(release semver.Version) string {
+	return fmt.Sprintf("%d.%d.%d-dev", release.Major, release.Minor, release.Patch)
+}
+
+// snapshotPrerelease is the pre-release .goreleaser.yaml's snapshot.version_template appends,
+// developmentPrerelease the one a manifest carries between releases.
+const (
+	snapshotPrerelease    = "snapshot"
+	developmentPrerelease = "dev"
+)
+
+// CheckPluginReleaseVersion is the release hook's check, and it writes nothing: a hook that
+// rewrote the manifest before the build made Go stamp every binary vcs.modified=true (#2252).
+// The release commit already carries the version GoReleaser derives from its tag
+// (StampPluginReleaseVersion, run before the commit). A snapshot publishes nothing, so it is
+// also built from any development line, but not from a released version: the manifest moves to
+// the next "-dev" version after a release.
+func CheckPluginReleaseVersion(ctx context.Context, rootDir, releaseVersion string) error {
+	_, current, err := readPluginVersion(ctx, rootDir)
+	if err != nil {
+		return err
+	}
+	parsed, err := parseReleaseVersion(releaseVersion)
+	if err != nil {
+		return err
+	}
+	line, _ := semver.Parse(current) // readPluginVersion refused what does not parse.
+	if current == releaseVersion || (parsed.Prerelease == snapshotPrerelease && line.Prerelease == developmentPrerelease) {
+		return nil
+	}
+	return fmt.Errorf("%s: version %q differs from release %q: set it in the release commit with "+
+		"`praetorctl release plugin-version --version=%s`", PluginManifestRel, current, releaseVersion, releaseVersion)
+}
+
 // StampPluginReleaseVersion takes its version from GoReleaser's tag-derived .Version, the
 // same source as main.version. It accepts the matching development line or an exact rerun;
 // a different release line fails before any write. Unrelated manifest fields survive.
@@ -59,11 +103,11 @@ func StampPluginReleaseVersion(ctx context.Context, rootDir, releaseVersion stri
 	if err != nil {
 		return err
 	}
-	parsed, ok := semver.Parse(releaseVersion)
-	if !ok || strings.TrimSpace(releaseVersion) != releaseVersion || strings.HasPrefix(releaseVersion, "v") {
-		return fmt.Errorf("malformed release SemVer version %q", releaseVersion)
+	parsed, err := parseReleaseVersion(releaseVersion)
+	if err != nil {
+		return err
 	}
-	development := fmt.Sprintf("%d.%d.%d-dev", parsed.Major, parsed.Minor, parsed.Patch)
+	development := developmentVersion(parsed)
 	if current != releaseVersion && current != development {
 		return fmt.Errorf("%s: version %q disagrees with release %q (expected %s)", PluginManifestRel, current, releaseVersion, development)
 	}

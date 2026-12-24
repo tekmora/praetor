@@ -118,6 +118,26 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # A binary built from a changed checkout carries vcs.modified=true and cannot be traced to
+      # its tag (#2252). dist/artifacts.json names every binary GoReleaser built; a run that names
+      # none fails too. The release stays a draft on a failure.
+      - name: Refuse A Binary With A Dirty Stamp
+        run: |
+          checked=0
+          while read -r binary; do
+            info=$(go version -m "$binary")
+            if grep -qF '+dirty' <<< "$info" || ! grep -qF 'vcs.modified=false' <<< "$info"; then
+              echo "$binary was not built from an unchanged checkout:" >&2
+              grep -E 'vcs\.|[[:space:]]mod[[:space:]]' <<< "$info" >&2
+              exit 1
+            fi
+            checked=$((checked + 1))
+          done < <(jq -r '.[] | select(.type == "Binary") | .path' dist/artifacts.json)
+          if [ "$checked" -eq 0 ]; then
+            echo "dist/artifacts.json names no binary, so no stamp was checked" >&2
+            exit 1
+          fi
+
       - name: Verify The Checksums Bundle Against This Workflow
         run: |
           cosign verify-blob \

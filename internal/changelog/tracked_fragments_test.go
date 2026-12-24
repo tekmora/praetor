@@ -32,6 +32,11 @@ const maxTrackedFragments = 4096
 func TestTrackedFragments_Positive_RenderIntoCopy(t *testing.T) {
 	root := t.TempDir()
 	copyTrackedChangelog(t, root)
+	// The release commit has rendered every fragment and tracks none, so the copy always holds one.
+	added := filepath.Join(root, "changelog.d", "00000000-render-copy.yaml")
+	if err := os.WriteFile(added, []byte("type: added\ntitle: A fragment of the render test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := RenderReleaseContext(context.Background(), root, "0.0.0-test", "2026-09-18"); err != nil {
 		t.Fatalf("rendering the tracked fragments failed; `praetorctl release` would too: %v", err)
