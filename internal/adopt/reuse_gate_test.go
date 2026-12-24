@@ -1194,6 +1194,7 @@ func TestAdopt_PluranoCallerLabel(t *testing.T) {
 		"release":         {moved, "v1.2.0", "v1.2.0"},
 		"date and more":   {moved, "2026-10-19-hotfix", "2026-10-19-hotfix"},
 		"date and note":   {moved, "2026-10-19 own note", "2026-10-19 own note"},
+		"dated pin named": {moved, "was " + pluranoHoristesLicenceAction + "@" + moved + "  # 2026-10-19", "was " + pluranoHoristesLicenceAction + "@" + moved + "  # 2026-10-19"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			checkPluranoLabel(t, tc.sha, tc.label, tc.want)

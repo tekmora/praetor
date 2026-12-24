@@ -341,9 +341,9 @@ func (s *adoptSession) activePluranoWorkflow(ctx context.Context, branch, defaul
 	return defaultWorkflow, nil
 }
 
-// datedPluranoPin matches the call of the shared licence workflow at a full commit whose label is a
-// date and nothing else, as earlier releases wrote it.
-var datedPluranoPin = regexp.MustCompile(`(?m)(` + regexp.QuoteMeta(pluranoHoristesLicenceAction) +
+// datedPluranoPin matches the uses: line that calls the shared licence workflow at a full commit whose
+// label is a date and nothing else, as earlier releases wrote it. A pin named inside a label is none.
+var datedPluranoPin = regexp.MustCompile(`(?m)^([ \t]*(?:-[ \t]+)?uses:[ \t]*["']?` + regexp.QuoteMeta(pluranoHoristesLicenceAction) +
 	`@[0-9a-fA-F]{40}["']?[ \t]+#[ \t]*)[0-9]{4}-[0-9]{2}-[0-9]{2}[ \t]*$`)
 
 func (s *adoptSession) scaffoldActiveReuseGate(ctx context.Context, branch string) error {
