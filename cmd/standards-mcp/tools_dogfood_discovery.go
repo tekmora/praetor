@@ -43,7 +43,7 @@ func (s *Server) runDogfoodDiscovery(ctx context.Context, args map[string]any) (
 func discoveryToolSummary(report *dogfood.DiscoveryReport, runErr error) map[string]any {
 	result := map[string]any{"verified": false}
 	if runErr != nil {
-		result["error"] = util.TruncateExcerpt(runErr.Error(), 2048)
+		result["error"] = util.TruncateOutput(runErr.Error(), 2048)
 		result["error_truncated"] = len(runErr.Error()) > 2048
 	}
 	if report == nil {

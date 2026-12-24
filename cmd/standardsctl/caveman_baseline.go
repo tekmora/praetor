@@ -334,7 +334,7 @@ func baselineGitError(err error, stderr []byte) error {
 	if diagnostic == "" {
 		return err
 	}
-	return fmt.Errorf("%w: %s", err, util.TruncateExcerpt(diagnostic, maxBaselineDiagnosticBytes))
+	return fmt.Errorf("%w: %s", err, util.TruncateOutput(diagnostic, maxBaselineDiagnosticBytes))
 }
 
 // measureBaselineFile measures one file on both sides; a side that lacks it measures zero.

@@ -292,3 +292,29 @@ func TestIsTransientPrefetchError_3D(t *testing.T) {
 		}
 	}
 }
+
+// Positive and negative (HISS-15): a kill phrase in the middle of a standard error so long that the error text leaves
+// it out is still found and the download is retried once; without the phrase there is no retry.
+func TestPrefetchRetry_KillPhraseInTheMiddleOfStandardError(t *testing.T) {
+	for _, tc := range []struct {
+		phrase    string
+		downloads int
+	}{{"go: module x@v1: git fetch: signal: killed", 2}, {"go: module x@v1: unknown revision", 1}} {
+		stderr := strings.Repeat("e", 30<<10) + "\n" + tc.phrase + "\n" + strings.Repeat("e", 200<<10)
+		downloads := 0
+		run := func(_ context.Context, _, _ string, args ...string) (string, error) {
+			if args[1] != "download" {
+				return "", nil
+			}
+			downloads++
+			if downloads > 1 {
+				return "", nil
+			}
+			return "", util.CommandDiagnostic(errors.New("exit status 1"), []byte(stderr))
+		}
+		_, err := prefetchDependencies(t.Context(), t.TempDir(), run)
+		if downloads != tc.downloads || (err == nil) != (tc.downloads == 2) {
+			t.Errorf("%q: %d download call(s), failed %v; want %d", tc.phrase, downloads, err != nil, tc.downloads)
+		}
+	}
+}

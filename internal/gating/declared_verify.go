@@ -30,9 +30,14 @@ const (
 	DeclaredVerifyGuardEnv = "PRAETOR_GATE_DECLARED_VERIFY"
 	// maxMakefileBytes bounds the Makefile read to find the target (HISS-02).
 	maxMakefileBytes = 4 << 20
-	// maxDeclaredVerifyDiagnostic bounds the command output quoted in a failed stage's reason;
+	// maxDeclaredVerifyDiagnostic bounds the end of one stream that a failed stage's reason quotes;
 	// the command's own streams are bounded by util.RunCommand.
 	maxDeclaredVerifyDiagnostic = 2048
+	// maxDeclaredVerifyReason bounds the whole quote of a failed stage's reason: the end of each of the two streams,
+	// the exit status, the labels and the note of a passed capture cap.
+	maxDeclaredVerifyReason = 2*maxDeclaredVerifyDiagnostic + 512
+	// maxVerifyStatusBytes bounds the exit status, or the reason there is none, before the standard error.
+	maxVerifyStatusBytes = 256
 )
 
 // makefileNames are the names GNU Make reads a makefile under, in the order it tries them.
@@ -112,8 +117,8 @@ func declaresVerifyTarget(repoDir string) bool {
 }
 
 // declaredVerifyFailure names the command, its exit code or why it has none, and the end of
-// what it reported.
-func declaredVerifyFailure(ctx context.Context, bound time.Duration, origin string, err error) error {
+// what it reported (declaredVerifyDiagnostic).
+func declaredVerifyFailure(ctx context.Context, bound time.Duration, origin, stdout string, err error) error {
 	outcome := "failed to run"
 	var exit interface{ ExitCode() int }
 	switch {
@@ -122,13 +127,45 @@ func declaredVerifyFailure(ctx context.Context, bound time.Duration, origin stri
 	case errors.As(err, &exit):
 		outcome = fmt.Sprintf("exited %d", exit.ExitCode())
 	}
-	return fmt.Errorf("declared verification %s %s: %s", declaredVerifyCommand, outcome, tail(err.Error(), maxDeclaredVerifyDiagnostic))
+	return fmt.Errorf("declared verification %s %s: %s", declaredVerifyCommand, outcome, declaredVerifyDiagnostic(stdout, err))
 }
 
-// tail keeps the last limit bytes of text, where a failing command's final report usually is.
+// The labels of the two streams in a reason that quotes both. The exit status stands before the label of standard
+// error, so a tail that leaves out the start of that stream never takes the status with it; make's own report of the
+// failed recipe stays the last line.
+const (
+	verifyStdoutLabel = "stdout:\n"
+	verifyStderrLabel = "\nstderr:\n"
+	// tailMark stands before a tail whose start was left out.
+	tailMark = "..."
+)
+
+// declaredVerifyDiagnostic quotes the end of err, and of stdout where the command wrote any, since a test run names
+// its failed test on either stream. Each stream has its own maxDeclaredVerifyDiagnostic bytes, so output on one never
+// takes room from the other; the whole quote stays within maxDeclaredVerifyReason. A stream past the capture cap is
+// named first: what is quoted is then the last that was captured.
+func declaredVerifyDiagnostic(stdout string, err error) string {
+	note := ""
+	var over *util.OutputLimitError
+	if errors.As(err, &over) {
+		note = over.Error() + ", so what followed was not captured; last captured lines: "
+	}
+	if stdout == "" {
+		return note + tail(err.Error(), maxDeclaredVerifyDiagnostic)
+	}
+	status, stderr := util.FailureParts(err)
+	quote := note + verifyStdoutLabel + tail(stdout, maxDeclaredVerifyDiagnostic) + "\n" + tail(status, maxVerifyStatusBytes)
+	if stderr != "" {
+		quote += verifyStderrLabel + tail(stderr, maxDeclaredVerifyDiagnostic)
+	}
+	return quote
+}
+
+// tail keeps the last limit bytes of text, where a failing command's final report usually is. The cut falls between
+// runes, as in util.TruncateOutput.
 func tail(text string, limit int) string {
 	if len(text) <= limit {
 		return text
 	}
-	return "..." + text[len(text)-limit:]
+	return tailMark + strings.ToValidUTF8(text[len(text)-limit:], "")
 }

@@ -96,6 +96,20 @@ func TruncateExcerpt(s string, limit int) string {
 	return s[:limit] + "... [truncated]"
 }
 
+// outputCut stands where TruncateOutput left text out.
+const outputCut = "\n... [truncated] ...\n"
+
+// TruncateOutput shortens the output of a command to at most limit bytes of it and keeps both ends: the first quarter, which names what ran, and
+// the end, where a failing command says why. TruncateExcerpt keeps the start alone, and a test run of 23 minutes lost the name of its failed test.
+// Both cuts fall between runes: the bytes of a rune a cut split are left out, as is any other byte of a kept part that is no UTF-8.
+func TruncateOutput(s string, limit int) string {
+	if limit <= 0 || len(s) <= limit {
+		return s
+	}
+	head := limit / 4
+	return strings.ToValidUTF8(s[:head], "") + outputCut + strings.ToValidUTF8(s[len(s)-(limit-head):], "")
+}
+
 // WriteFileNoFollow writes data to path, refusing to write through a symbolic link.
 //
 // os.WriteFile follows symlinks and truncates their target, so a repository that ships a
@@ -502,9 +516,9 @@ const maxCommandDiagnosticBytes = MaxErrorBodyBytes
 //
 // Standard error never mixes into the returned text, which callers parse as paths, JSON or
 // tokens: a warning printed by a successful run is not data (BUG-847). When the command
-// fails, the error carries up to 64 KiB of its standard error, so the reason still reaches
-// whoever reports the failure, and the returned text is the standard output produced
-// before the failure. errors.Is and errors.As still see the underlying *exec.ExitError and
+// fails, the error holds all of its captured standard error and its text quotes up to 64 KiB of it, start and end, so
+// the reason still reaches whoever reports the failure; FailureText and FailureParts give a reader all of it. The
+// returned text is the standard output produced before the failure. errors.Is and errors.As still see the underlying *exec.ExitError and
 // context error.
 //
 // RunCommand shares RunCommandBytes' execution boundary (HISS-19). HISS-02: a nil context,
@@ -538,7 +552,46 @@ func withCommandDiagnostic(err error, stderr []byte) error {
 		// and exits 0, which a nil err wrapped with %w turned into "%!w(<nil>): ..." (#1822 CI).
 		return err
 	}
-	return fmt.Errorf("%w: %s", err, TruncateExcerpt(diagnostic, maxCommandDiagnosticBytes))
+	return &diagnosticError{cause: err, stderr: diagnostic}
+}
+
+// diagnosticError is a failed command's error with its standard error. Its text quotes the start and the end of that
+// stream; FailureText gives a reader that looks for a marker all of it.
+type diagnosticError struct {
+	cause  error
+	stderr string
+}
+
+// Error names the cause and quotes the standard error within maxCommandDiagnosticBytes.
+func (e *diagnosticError) Error() string {
+	return e.cause.Error() + ": " + TruncateOutput(e.stderr, maxCommandDiagnosticBytes)
+}
+
+// Unwrap keeps the underlying *exec.ExitError and context error visible to errors.Is and errors.As.
+func (e *diagnosticError) Unwrap() error { return e.cause }
+
+// FailureParts splits a failed command's error into what failed, such as its exit status, and its whole captured
+// standard error. For an error that carries none, status is err's text and stderr is empty. err must not be nil.
+func FailureParts(err error) (status, stderr string) {
+	var failed *diagnosticError
+	if !errors.As(err, &failed) {
+		return err.Error(), ""
+	}
+	return failed.cause.Error(), failed.stderr
+}
+
+// FailureText returns the text of err followed by the whole captured standard error of the failed command it carries,
+// or the text of err alone when it carries none; "" for nil. A reader that looks for a marker in a failure uses it,
+// since err.Error() leaves out the middle of a long standard error.
+func FailureText(err error) string {
+	if err == nil {
+		return ""
+	}
+	var failed *diagnosticError
+	if !errors.As(err, &failed) {
+		return err.Error()
+	}
+	return err.Error() + "\n" + failed.stderr
 }
 
 // CommandDiagnostic appends a failed command's trimmed standard error, at most

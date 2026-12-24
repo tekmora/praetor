@@ -437,9 +437,21 @@ func TestFindRuntimeBoundsAHungProbe(t *testing.T) {
 	if !errors.Is(err, ErrImageUnavailable) || !strings.Contains(err.Error(), "context deadline exceeded") {
 		t.Errorf("a hung probe must end at its bound and refuse, got %v", err)
 	}
-	long := &probingRunner{down: map[string]error{"docker": errors.New(strings.Repeat("x", 4*probeExcerptBytes))}}
+	long := &probingRunner{down: map[string]error{"docker": errors.New(strings.Repeat("x", 4*probeExcerptBytes) + " the reason")}}
 	_, err = FindRuntime(t.Context(), t.TempDir(), Host{GOOS: "linux", LookPath: onPath("docker"), Run: long.run})
 	if err == nil || strings.Count(err.Error(), "x") > probeExcerptBytes+1 || !strings.Contains(err.Error(), "[truncated]") {
 		t.Errorf("a long diagnostic must be truncated to %d bytes, got %d", probeExcerptBytes, len(err.Error()))
+	}
+	if err != nil && !strings.Contains(err.Error(), " the reason") {
+		t.Errorf("a long diagnostic lost its end: %v", err)
+	}
+}
+
+// Negative (HISS-15): a long answer of docker that is no JSON list is refused with its end, where an error message
+// stands, within the bound of a probe quote.
+func TestRootlessDockerQuotesTheEndOfAnAnswerThatIsNoList(t *testing.T) {
+	_, err := rootlessDocker(strings.Repeat("y", 4*probeExcerptBytes) + " the reason")
+	if err == nil || !strings.Contains(err.Error(), " the reason") || strings.Count(err.Error(), "y") > probeExcerptBytes {
+		t.Errorf("want a bounded quote that keeps the end of the answer, got %v", err)
 	}
 }

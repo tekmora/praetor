@@ -9,8 +9,11 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 const cacheMissExample = "could not import fmt (open /home/test/.cache/go-build/ab/entry-d: no such file or directory)"
@@ -140,5 +143,25 @@ func TestRetryCacheMissSuccessfulDiagnostic(t *testing.T) {
 	}, func(string) error { t.Fatal("successful command retried"); return nil })
 	if out, err := run(ctx, t.TempDir(), "go", "list", "./..."); calls != 1 || err != nil || out != cacheMissExample {
 		t.Fatalf("calls=%d out=%q err=%v", calls, out, err)
+	}
+}
+
+// TestRetryCacheMissReadsTheWholeStandardError: the signature is found in the middle of a standard error so long
+// that the error text leaves it out.
+func TestRetryCacheMissReadsTheWholeStandardError(t *testing.T) {
+	filler := strings.Repeat("# example.test/pkg\n", util.MaxErrorBodyBytes/16)
+	failure := util.CommandDiagnostic(errors.New("exit status 1"), []byte(filler+cacheMissExample+"\n"+filler+filler))
+	if strings.Contains(failure.Error(), cacheMissExample) {
+		t.Fatal("the fixture does not reach past the cut of the error text")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	calls := 0
+	run := RetryCacheMiss(func(context.Context, string, string, ...string) (string, error) {
+		calls++
+		return "", failure
+	}, func(string) error { return nil })
+	if _, err := run(ctx, t.TempDir(), "go", "test"); !errors.Is(err, failure) || calls != 2 {
+		t.Errorf("calls=%d err=%v, want one retry", calls, err != nil)
 	}
 }

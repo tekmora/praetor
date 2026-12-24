@@ -15,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // declaredVerifyRepo is a committed Python root (pyproject.toml, no go.mod, no Cargo.lock) whose
@@ -213,6 +215,7 @@ type exitCodeError struct{ code int }
 func (e exitCodeError) Error() string { return "exit status" }
 func (e exitCodeError) ExitCode() int { return e.code }
 
+// TestDeclaredVerifyFailureNamesTheOutcome: the reason names the command and how it ended, within its bound.
 func TestDeclaredVerifyFailureNamesTheOutcome(t *testing.T) {
 	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
@@ -232,7 +235,7 @@ func TestDeclaredVerifyFailureNamesTheOutcome(t *testing.T) {
 		{"long output keeps its end", context.Background(), "default", errors.New(long), []string{"...", "last line"}},
 	}
 	for _, tc := range cases {
-		got := declaredVerifyFailure(tc.ctx, 2*time.Minute, tc.origin, tc.err).Error()
+		got := declaredVerifyFailure(tc.ctx, 2*time.Minute, tc.origin, "", tc.err).Error()
 		for _, want := range tc.want {
 			if !strings.Contains(got, want) {
 				t.Errorf("%s: %q does not name %q", tc.name, got, want)
@@ -323,5 +326,104 @@ func TestToolchainMarkers_Positive_FixedOrder(t *testing.T) {
 	want := []string{"go.mod", "Cargo.lock", "package.json with one lockfile"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("toolchainMarkers = %v, want %v", got, want)
+	}
+}
+
+// Positive (HISS-15): a failing verify-all that names its failed case on standard output is quoted with it.
+func TestRunGatedPipeline_Negative_DeclaredVerifyFailureQuotesStdout(t *testing.T) {
+	requireMake(t)
+	// As below another make, such as make verify-all in CI: it would add a line for each directory it enters and leaves.
+	t.Setenv("MAKELEVEL", "1")
+	t.Setenv("MAKEFLAGS", "w")
+	rep := gatedRun(t, declaredVerifyRepo(t, "@echo 'Failed selftests: planted_case'; exit 1"), RunOptions{AdmitUnsupported: true})
+	got := rep.Stages[len(rep.Stages)-1]
+	if got.Name != stageDeclaredVerify || got.Status != StageFailed {
+		t.Fatalf("last stage %s %s, want the declared verification failed: %+v", got.Name, got.Status, rep.Stages)
+	}
+	if !strings.Contains(got.Message, "stdout:\nFailed selftests: planted_case\nexit status 2\nstderr:\n") {
+		t.Errorf("reason %q does not quote standard output under its label", got.Message)
+	}
+	if !recipeStatus.MatchString(got.Message) {
+		t.Errorf("reason %q does not name the recipe status (%s)", got.Message, recipeStatus)
+	}
+}
+
+// 3D (HISS-15): each stream keeps its own end of maxDeclaredVerifyDiagnostic bytes, the exit status stands before the
+// standard error under its label, and the whole quote stays within maxDeclaredVerifyReason.
+func TestDeclaredVerifyDiagnosticQuotesBothStreams(t *testing.T) {
+	long := func(last string) string { return strings.Repeat("x", 3*maxDeclaredVerifyDiagnostic) + last }
+	end := func(text string) string {
+		if len(text) <= maxDeclaredVerifyDiagnostic {
+			return text
+		}
+		return tailMark + text[len(text)-maxDeclaredVerifyDiagnostic:]
+	}
+	trailed := "Failed selftests: planted_case\n" + strings.Repeat("t", 1800)
+	for _, tc := range []struct{ name, stdout, stderr string }{
+		{"both long", long("out end"), long("err end")},
+		{"long output, name before a trailer on stderr", long("out end"), trailed},
+		{"output over half the bound, long stderr", strings.Repeat("o", 1200), long(trailed)},
+		{"short output", "out end", long("err end")},
+		{"short error", long("out end"), "err end"},
+	} {
+		got := declaredVerifyDiagnostic(tc.stdout, util.CommandDiagnostic(errors.New("exit status 2"), []byte(tc.stderr)))
+		want := "stdout:\n" + end(tc.stdout) + "\nexit status 2\nstderr:\n" + end(tc.stderr)
+		if got != want {
+			t.Errorf("%s: quote of %d bytes, want %d: it does not hold both ends in full", tc.name, len(got), len(want))
+		}
+		if len(got) > maxDeclaredVerifyReason {
+			t.Errorf("%s: quote of %d bytes passes the bound of the whole reason", tc.name, len(got))
+		}
+	}
+}
+
+// Boundary (HISS-15): an error without standard error gets no label for one, and without standard output the reason
+// quotes the error alone, unlabelled.
+func TestDeclaredVerifyDiagnosticOfOneStream(t *testing.T) {
+	bare := errors.New("exit status 2")
+	if got := declaredVerifyDiagnostic("out end", bare); got != "stdout:\nout end\nexit status 2" {
+		t.Errorf("without standard error: %q", got)
+	}
+	got := declaredVerifyDiagnostic("", util.CommandDiagnostic(bare, []byte("err end")))
+	if got != "exit status 2: err end" {
+		t.Errorf("without standard output: %q", got)
+	}
+}
+
+// A run cut by its bound keeps the standard output it wrote: the reason quotes it.
+func TestDeclaredVerifyFailureAtTheBoundKeepsStdout(t *testing.T) {
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	err := util.CommandDiagnostic(errors.New("signal: killed"), []byte("err end"))
+	got := declaredVerifyFailure(expired, 2*time.Minute, "default", "Failed selftests: planted_case", err).Error()
+	for _, want := range []string{"did not finish within 2m0s (default)", "stdout:\nFailed selftests: planted_case\n", "err end"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("reason %q does not hold %q", got, want)
+		}
+	}
+}
+
+// A stream past the capture cap: the reason names the cap and ends with the last line that was captured.
+func TestDeclaredVerifyDiagnosticNamesTheCaptureCap(t *testing.T) {
+	over := errors.Join(errors.New("signal: killed"), &util.OutputLimitError{Limit: util.MaxCommandOutputBytes})
+	err := util.CommandDiagnostic(over, []byte(strings.Repeat("filler\n", util.MaxErrorBodyBytes)+"last captured line"))
+	for _, stdout := range []string{"", strings.Repeat("o", 3*maxDeclaredVerifyDiagnostic)} {
+		got := declaredVerifyDiagnostic(stdout, err)
+		if !strings.HasPrefix(got, "command output exceeds 16777216 bytes per stream, so what followed was not captured") {
+			t.Errorf("reason does not name the cap first: %q", got[:80])
+		}
+		if !strings.HasSuffix(got, "\nlast captured line") {
+			t.Errorf("reason does not end with the last captured line: %q", got[len(got)-80:])
+		}
+		if len(got) > maxDeclaredVerifyReason {
+			t.Errorf("quote of %d bytes is not bounded", len(got))
+		}
+	}
+}
+
+// Boundary (HISS-15): the cut of a tail never splits a rune.
+func TestTailCutsBetweenRunes(t *testing.T) {
+	if got := tail("xx€abcde", 6); got != tailMark+"abcde" {
+		t.Errorf("tail split a rune: %q", got)
 	}
 }

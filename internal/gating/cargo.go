@@ -78,7 +78,7 @@ func requireCargo(cfg *stageConfig) error {
 // fired while the stage's context was still live, it says so rather than reporting a finding;
 // a cut by the run's deadline is named by attributeRunCut instead.
 func commandFailure(ctx, cmdCtx context.Context, what string, bound time.Duration, out string, maxBytes int, err error) error {
-	excerpt := util.TruncateExcerpt(out, maxBytes)
+	excerpt := util.TruncateOutput(out, maxBytes)
 	if cmdCtx.Err() != nil && ctx.Err() == nil {
 		return fmt.Errorf("%s did not finish within its %s bound, so this is not a finding: %w: %s",
 			what, bound, err, excerpt)
@@ -218,7 +218,7 @@ func runCargoSuite(tCtx context.Context, cfg *stageConfig, bound time.Duration, 
 	if len(wrapper) > 0 {
 		what = strings.Join(wrapper, " ") + " " + what
 	}
-	excerpt := util.TruncateExcerpt(out, maxCargoOutputBytes)
+	excerpt := util.TruncateOutput(out, maxCargoOutputBytes)
 	if cutErr := cutError(tCtx, what, bound, "", dir, fmt.Sprintf("%s [%v]", excerpt, err)); cutErr != nil {
 		return cutErr
 	}

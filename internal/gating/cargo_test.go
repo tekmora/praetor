@@ -532,7 +532,7 @@ func TestCommandFailure_FormatsErrorAndTruncates(t *testing.T) {
 
 	liveCmdCtx := t.Context()
 	regErr := commandFailure(ctx, liveCmdCtx, "tool step", 5*time.Second, "abcdefghijklmnopqrstuvwxyz", 10, errors.New("exit status 1"))
-	if !strings.Contains(regErr.Error(), "tool step failed: exit status 1: abcdefghij") {
+	if message := regErr.Error(); !strings.HasPrefix(message, "tool step failed: exit status 1: ab\n") || !strings.HasSuffix(message, "\nstuvwxyz") {
 		t.Errorf("want truncated regular error message, got: %v", regErr)
 	}
 }

@@ -9,6 +9,8 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 const (
@@ -33,7 +35,8 @@ func RetryCacheMiss(run Runner, note func(dir string) error) Runner {
 		if err == nil || ctx.Err() != nil || !cacheMissCommand(name) {
 			return out, err
 		}
-		if !isCacheMiss(out) && !isCacheMiss(err.Error()) {
+		// util.FailureText holds the whole captured standard error: err.Error() leaves out the middle of a long one.
+		if !isCacheMiss(out) && !isCacheMiss(util.FailureText(err)) {
 			return out, err
 		}
 		out, err = run(ctx, dir, name, args...)

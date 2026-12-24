@@ -120,13 +120,17 @@ func TestDiscoveryMCPAllowsOfflinePublicPlanWithoutRemoteOptIn(t *testing.T) {
 	}
 }
 
+// TestDiscoveryMCPSummaryBoundsErrors: a long discovery error stays bounded in the tool result, says so, and keeps its end.
 func TestDiscoveryMCPSummaryBoundsErrors(t *testing.T) {
-	summary := discoveryToolSummary(nil, errors.New(strings.Repeat("upstream observation failed\n", 200)))
+	summary := discoveryToolSummary(nil, errors.New(strings.Repeat("upstream observation failed\n", 200)+"the reason"))
 	encoded, err := json.Marshal(summary)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(encoded) > 2400 || summary["error_truncated"] != true || summary["verified"] != false {
 		t.Fatalf("unbounded error response: %d bytes", len(encoded))
+	}
+	if text, ok := summary["error"].(string); !ok || !strings.HasSuffix(text, "\nthe reason") {
+		t.Fatalf("a long error lost its end: %q", summary["error"])
 	}
 }

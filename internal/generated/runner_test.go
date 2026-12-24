@@ -150,3 +150,16 @@ func TestBlocks_3D(t *testing.T) {
 		t.Fatalf("a fenced marker is no marker: %v, %v", found, err)
 	}
 }
+
+// TestDescribeFailure_Boundary_LongOutputKeepsItsEnd: the reason a long failing generator gives last reaches the report.
+func TestDescribeFailure_Boundary_LongOutputKeepsItsEnd(t *testing.T) {
+	stderr := "first line\n" + strings.Repeat("progress line\n", maxFailureExcerpt) + "ERROR: the reason"
+	got := describeFailure(renderJob{argv: []string{"gen", "docs"}}, util.CommandBytes{Stderr: []byte(stderr)},
+		errors.New("exit status 1"), nil)
+	if !strings.HasPrefix(got, "gen docs failed: exit status 1: first line\n") || !strings.HasSuffix(got, "\nERROR: the reason") {
+		t.Errorf("want the start and the end of the output, got %d bytes ending %q", len(got), got[max(0, len(got)-60):])
+	}
+	if len(got) > maxFailureExcerpt+200 {
+		t.Errorf("failure of %d bytes is not bounded", len(got))
+	}
+}

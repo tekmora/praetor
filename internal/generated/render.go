@@ -124,7 +124,7 @@ func describeFailure(job renderJob, result util.CommandBytes, err, cut error) st
 	}
 	message := fmt.Sprintf("%s failed: %s", strings.Join(job.argv, " "), reason)
 	if output != "" {
-		message += ": " + util.TruncateExcerpt(output, maxFailureExcerpt)
+		message += ": " + util.TruncateOutput(output, maxFailureExcerpt)
 	}
 	return message
 }

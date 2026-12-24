@@ -12,6 +12,15 @@ import (
 // CommandBytes retains exact bounded stdout and stderr, including partial failure output.
 type CommandBytes struct{ Stdout, Stderr []byte }
 
+// OutputLimitError says a stream of a command passed its capture cap: the command was stopped, and what followed
+// was never read.
+type OutputLimitError struct{ Limit int }
+
+// Error names the cap the stream passed.
+func (e *OutputLimitError) Error() string {
+	return fmt.Sprintf("command output exceeds %d bytes per stream", e.Limit)
+}
+
 type commandBuffer struct {
 	buffer   bytes.Buffer
 	limit    int
@@ -131,6 +140,8 @@ func attachCommandStreams(cmd *exec.Cmd, streams commandStreams, out, diagnostic
 	}
 }
 
+// runBoundedCommand runs name with args in dir and captures each stream up to maxBytes. A stream past that cap stops the
+// command and adds an OutputLimitError to the returned error.
 func runBoundedCommand(ctx context.Context, dir, name string, maxBytes int, streams commandStreams, args []string) (result CommandBytes, resultErr error) {
 	if err := validateBoundedCommandInputs(ctx, maxBytes); err != nil {
 		return CommandBytes{}, err
@@ -153,7 +164,7 @@ func runBoundedCommand(ctx context.Context, dir, name string, maxBytes int, stre
 		err = cmd.Wait()
 	}
 	if out.overflow || diagnostic.overflow {
-		err = errors.Join(err, fmt.Errorf("command output exceeds %d bytes per stream", maxBytes))
+		err = errors.Join(err, &OutputLimitError{Limit: maxBytes})
 	}
 	if ctx.Err() != nil {
 		err = errors.Join(err, ctx.Err())

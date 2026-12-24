@@ -707,13 +707,14 @@ func TestRunCommand_Negative_FailureCarriesStandardError(t *testing.T) {
 	}
 }
 
+// TestRunCommand_Boundary_DiagnosticAndOutputCaps: a loud failure keeps its last words within the bound, and output is held at its cap.
 func TestRunCommand_Boundary_DiagnosticAndOutputCaps(t *testing.T) {
 	ctx, binary := bytesHelper(t, "loudfailure")
 	_, err := RunCommand(ctx, "", binary, "-test.run=^TestCommandBytesHelper$")
 	if err == nil {
 		t.Fatal("failing command reported success")
 	}
-	if message := err.Error(); !strings.HasSuffix(message, "... [truncated]") ||
+	if message := err.Error(); !strings.HasSuffix(message, "the reason") || !strings.Contains(message, outputCut) ||
 		len(message) > maxCommandDiagnosticBytes+256 {
 		t.Fatalf("diagnostic not bounded: %d bytes", len(message))
 	}

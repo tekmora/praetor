@@ -1,6 +1,7 @@
 package needs
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -87,5 +88,17 @@ func TestMeasureUmbrellaSwitchUnmappedSkipsGoList(t *testing.T) {
 	writeFixture(t, vendored, "vendor/modules.txt", "# example.com/kit v1.0.0\n")
 	if mode := moduleGraphMode(vendored); mode != "-mod=vendor" {
 		t.Fatalf("a vendoring project reads %s", mode)
+	}
+}
+
+// Boundary (HISS-15): a long go list diagnostic stays one bounded line that keeps its start and its end.
+func TestMeasurementReasonKeepsBothEndsOnOneLine(t *testing.T) {
+	err := errors.New("go: first line\n" + strings.Repeat("go: progress\n", maxMeasurementReasonBytes) + "go: the reason")
+	got := measurementReason(err)
+	if !strings.HasPrefix(got, "go: first line ") || !strings.HasSuffix(got, " go: the reason") || strings.Contains(got, "\n") {
+		t.Errorf("want both ends on one line, got %d bytes: %q", len(got), got)
+	}
+	if len(got) > maxMeasurementReasonBytes+len(" ... [truncated] ... ") {
+		t.Errorf("reason of %d bytes is not bounded", len(got))
 	}
 }

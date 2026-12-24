@@ -199,7 +199,7 @@ func FindRuntime(ctx context.Context, dir string, host Host) (Runtime, error) {
 		rootless, err := probeRuntime(ctx, host.Run, dir, name, path)
 		if err != nil {
 			notes = append(notes, fmt.Sprintf("%s is on PATH but `%s info` failed: %s", name, name,
-				util.TruncateExcerpt(err.Error(), probeExcerptBytes)))
+				util.TruncateOutput(err.Error(), probeExcerptBytes)))
 			continue
 		}
 		return Runtime{Name: name, Path: path, Rootless: rootless}, nil
@@ -241,7 +241,7 @@ func rootlessDocker(out string) (bool, error) {
 	}
 	var options []string
 	if err := json.Unmarshal([]byte(out), &options); err != nil {
-		return false, fmt.Errorf("docker reported its security options as %q, not a JSON list: %w", util.TruncateExcerpt(out, probeExcerptBytes), err)
+		return false, fmt.Errorf("docker reported its security options as %q, not a JSON list: %w", util.TruncateOutput(out, probeExcerptBytes), err)
 	}
 	for i := 0; i < len(options) && i < MaxLoopLimit; i++ {
 		if slices.Contains(strings.Split(options[i], ","), "name=rootless") {

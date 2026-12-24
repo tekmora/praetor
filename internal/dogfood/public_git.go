@@ -16,6 +16,9 @@ import (
 
 type publicSource struct{ url, sha string }
 
+// maxPublicGitExcerpt bounds how much of a failed git step's output its error quotes.
+const maxPublicGitExcerpt = 2048
+
 var publicSHA = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 var publicGitHubRepository = regexp.MustCompile(`^https://github\.com/[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9._-]{1,100}$`)
 
@@ -168,23 +171,30 @@ func untrustedCloneContext(ctx context.Context, dir, protocols string) (context.
 	return util.WithCommandEnvironment(ctx, env)
 }
 
+// publicGitError names a failed git step of a public clone, with what git wrote to standard output.
+func publicGitError(step string, err error, output string) error {
+	return fmt.Errorf("%s: %w (%s)", step, err, util.TruncateOutput(output, maxPublicGitExcerpt))
+}
+
+// clonePublicSource clones source into target without templates or checkout hooks, detaches at its pinned commit where
+// one is given, and returns the commit it stands on.
 func clonePublicSource(ctx context.Context, source publicSource, target string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, DefaultRemoteTimeout)
 	defer cancel()
 	output, err := util.RunGit(ctx, "", "clone", "--template=", "--depth", "1", "--single-branch", "--no-checkout", "--", source.url, target)
 	if err != nil {
-		return "", fmt.Errorf("clone: %w (%s)", err, util.TruncateExcerpt(output, 2048))
+		return "", publicGitError("clone", err, output)
 	}
 	ref := "HEAD"
 	if source.sha != "" {
 		output, err = util.RunGit(ctx, target, "fetch", "--depth", "1", "--no-tags", "origin", source.sha)
 		if err != nil {
-			return "", fmt.Errorf("fetch pinned commit: %w (%s)", err, util.TruncateExcerpt(output, 2048))
+			return "", publicGitError("fetch pinned commit", err, output)
 		}
 		ref = "FETCH_HEAD"
 	}
 	if output, err = util.RunGit(ctx, target, "checkout", "--detach", ref); err != nil {
-		return "", fmt.Errorf("checkout: %w (%s)", err, util.TruncateExcerpt(output, 2048))
+		return "", publicGitError("checkout", err, output)
 	}
 	output, err = util.RunGit(ctx, target, "rev-parse", "--verify", "HEAD")
 	if err != nil {

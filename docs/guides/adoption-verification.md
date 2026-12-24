@@ -1122,8 +1122,9 @@ instead of it ([`internal/gating/cargo.go`](https://github.com/cordanaLLM/praeto
     dependency.
   - The directory grows like any `target/`; delete it to reclaim the space, and the next run
     rebuilds it.
-- A failing command's standard output is cut at 64 KiB in the stage reason; `util.RunCommand`
-  already bounds its standard error the same way.
+- A failing command's standard output is cut to 64 KiB in the stage reason, keeping its first
+  quarter and its end around a `... [truncated] ...` mark; `util.RunCommand` quotes its standard
+  error the same way.
 
 [`internal/gating/cargo_test.go`](https://github.com/cordanaLLM/praetor/blob/main/internal/gating/cargo_test.go) replays each outcome
 through a recording command runner, and the `TestCargoTargetDir_*` cases pin the shared directory.
@@ -1503,7 +1504,12 @@ Node lockfile selects a toolchain stage, and the target is declared, the stage r
 - **Non-zero exit:** fails the stage and refuses the push. The reason names the command, its exit
   code and the end of its output, for example
   `declared verification make verify-all exited 2: ... Error 1` (GNU Make exits 2 when a recipe
-  fails).
+  fails). When the command wrote standard output, the reason quotes the end of both streams:
+  `stdout:` and up to 2048 bytes of it, then the exit status, then `stderr:` and up to 2048 bytes of
+  that. Neither stream takes room from the other. A stream past the 16 MiB capture cap stops the
+  command; the reason then names the cap first and quotes the last lines that were captured. A
+  failed command's error text keeps the first quarter and the end of a standard error longer than
+  64 KiB and leaves the middle out, marked `... [truncated] ...`.
 - **Exit 0:** passes the stage (`make verify-all exited 0`). The run is admitted, and the receipt
   stage says the command ran and passed but signs no receipt. Signing a receipt for such a run is
   a separate question.

@@ -21,6 +21,8 @@ const (
 	transferTimeout = 6 * time.Hour
 	// maxRcloneOutput caps captured rclone stdout and stderr per stream.
 	maxRcloneOutput = 16 << 20
+	// maxRcloneExcerpt bounds how much of rclone's standard error an error quotes.
+	maxRcloneExcerpt = 512
 	// maxRemoteArchives bounds a remote listing (HISS-02).
 	maxRemoteArchives = 10000
 	// rcloneDirNotFound and rcloneFileNotFound are rclone's documented exit codes.
@@ -81,8 +83,9 @@ func (r Rclone) stream(ctx context.Context, stdin io.Reader, stdout io.Writer, a
 	return nil
 }
 
+// rcloneError names the rclone verb and the cause, with the start and the end of what rclone wrote to standard error.
 func rcloneError(verb string, err error, stderr []byte) error {
-	excerpt := strings.TrimSpace(util.TruncateExcerpt(string(stderr), 512))
+	excerpt := util.TruncateOutput(strings.TrimSpace(string(stderr)), maxRcloneExcerpt)
 	if excerpt == "" {
 		return fmt.Errorf("rclone %s: %w", verb, err)
 	}
