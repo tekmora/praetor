@@ -21,7 +21,22 @@ type ReplaceOptions struct {
 	ExpectedLimit int64
 	// VerifiedExecutable permits mode 0755 for a shebang script from a verified source.
 	VerifiedExecutable bool
+	// KeepAccess publishes a verified script with the permission bits of the file it replaces,
+	// capped by Mode, as every other replacement does, instead of with Mode itself. It gives
+	// the replacement up with ErrAccessWouldChange when the new file would have another owner,
+	// group, access list or number of hard links, or when the platform does not tell
+	// (comparesAccess).
+	KeepAccess bool
 }
+
+// ErrStageRefused and ErrAccessWouldChange mark a replacement that was given up with the old file
+// untouched and no pending file left, so another way of writing may follow.
+var (
+	// ErrStageRefused: the directory takes no new file.
+	ErrStageRefused = errors.New("the directory takes no new file")
+	// ErrAccessWouldChange: the new file is not proven to be as reachable as the old one (KeepAccess).
+	ErrAccessWouldChange = errors.New("a new file would not keep the owner, group, hard links and extended attributes, such as an access list")
+)
 
 // ReplaceSnapshot publishes bounded UTF-8 text through a pinned parent directory.
 // Cooperative writers serialize on that directory (LockDirectory: the writers of one process
@@ -76,6 +91,9 @@ func ReplaceRootSnapshot(ctx context.Context, root *os.Root, name string, data [
 // ReplaceRootSnapshot: it serializes on root, re-checks the prior snapshot, stages the
 // replacement and publishes it.
 func replaceInRoot(ctx context.Context, root *os.Root, name string, data []byte, options ReplaceOptions) (err error) {
+	if options.KeepAccess && !comparesAccess {
+		return ErrAccessWouldChange
+	}
 	unlock, err := LockDirectory(ctx, root)
 	if err != nil {
 		return err
@@ -91,10 +109,40 @@ func replaceInRoot(ctx context.Context, root *os.Root, name string, data []byte,
 		return fmt.Errorf("stage snapshot (inspect %s): %w", stagedPath(root, stage), err)
 	}
 	defer func() { err = errors.Join(err, file.Close()) }()
-	if err := publishSnapshot(ctx, root, name, stage, file, mode, options); err != nil {
+	err = publishSnapshot(ctx, root, name, stage, file, mode, options)
+	if errors.Is(err, ErrAccessWouldChange) {
+		return withdrawStage(root, stage, err)
+	}
+	if err != nil {
 		return fmt.Errorf("publish snapshot (inspect %s): %w", stagedPath(root, stage), err)
 	}
 	return SyncDirectory(ctx, root)
+}
+
+// withdrawStage removes the pending file of a replacement given up for reason. A file it cannot
+// remove is named, and the error is then no longer reason, so no other write hides it.
+func withdrawStage(root *os.Root, stage string, reason error) error {
+	if err := root.Remove(stage); err != nil {
+		return fmt.Errorf("%s; remove the pending file %s: %w", reason.Error(), stagedPath(root, stage), err)
+	}
+	return reason
+}
+
+// verifyAccess compares the sealed stage with the file it would replace.
+func verifyAccess(root *os.Root, name string, stage *os.File) (err error) {
+	old, err := openSource(root, name)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, old.Close()) }()
+	same, err := sameAccess(old, stage)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrAccessWouldChange, err)
+	}
+	if !same {
+		return ErrAccessWouldChange
+	}
+	return nil
 }
 
 // stagedPath names the staging entry the way the operator has to look for it. Every
@@ -217,7 +265,7 @@ func verifyReplacement(ctx context.Context, root *os.Root, name string, options 
 	if !bytes.Equal(current.Bytes(), options.Expected) {
 		return 0, fmt.Errorf("snapshot changed before replacement: %s", name)
 	}
-	if options.VerifiedExecutable {
+	if options.VerifiedExecutable && !options.KeepAccess {
 		return options.Mode, nil
 	}
 	return options.Mode & info.Mode().Perm(), nil
@@ -228,6 +276,9 @@ func stageSnapshot(ctx context.Context, root *os.Root, name string, data []byte)
 		return nil, err
 	}
 	file, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, os.ErrPermission) {
+		return nil, fmt.Errorf("%w: %w", ErrStageRefused, err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -252,6 +303,11 @@ func publishSnapshot(ctx context.Context, root *os.Root, name, stage string, fil
 	}()
 	if err := sealStage(ctx, file, mode); err != nil {
 		return err
+	}
+	if options.KeepAccess {
+		if err := verifyAccess(root, name, file); err != nil {
+			return err
+		}
 	}
 	// A per-call observer can sample the sealed stage at the last boundary before
 	// publication. Cancellation here races the rename or link, as it does for any caller.

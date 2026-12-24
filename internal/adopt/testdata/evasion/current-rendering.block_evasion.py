@@ -505,7 +505,7 @@ def scan_shell_input(source, short_pattern):
     if spans.documents:
         raise ValueError("invalid shell command: unterminated here-document")
     spans.nested.extend((execution, False) for execution in spans.word_executions)
-    return [], spans.nested
+    return spans.raw_text(), spans.nested
 
 
 def scan_command_spans(command, short_pattern):
@@ -523,18 +523,42 @@ def scan_command_spans(command, short_pattern):
     if spans.documents:
         raise ValueError("invalid shell command: unterminated here-document")
     if spans.whole:
-        return [("".join(spans.judged), True)], spans.nested
-    return spans.parts, spans.nested
+        spans.parts = [("".join(spans.judged), True)]
+    return spans.parts + spans.raw_text(), spans.nested
 
 
 class CommandSpans:
-    """Walk raw shell spans with bounded frames and here-document body lines."""
+    """Walk raw shell spans with bounded frames and here-document body lines.
+
+    The patterns below list the expansions and arithmetic that this reader knows. At another one,
+    and where a line, a document or a substitution can end elsewhere, the walk goes on and the
+    rule judges the text as it stands as well (raw), so this can only add a refusal. An unknown
+    delimiter is refused. A sign without a pattern is read as a plain one.
+    """
 
     nesting_limit = 16
     here_line_limit = 256
     state_start = READ_ONLY_VETO.index("(?i:")
     state_pattern = READ_ONLY_VETO[state_start:]
-    here_pattern = r"^<<(-?)[ \t]*(\"[^\"]*\"|'[^']*'|[-A-Za-z0-9_]+)"
+    here_opener = re.compile(r"<<(-?)[ \t]*")
+    # The whole delimiter word: bare, escaped at its start, or quoted as one. An opening parenthesis
+    # or a process substitution behind it still belongs to the word.
+    here_word = re.compile(
+        r"(\\?[-A-Za-z0-9_.]+|'[^\n$\x60'\"\\]+'|\"[^\n$\x60'\"\\]+\")"
+        r"(?=[ \t\n;&|)]|[<>](?!\(|\\\r?(?:\n|\Z))|$)"
+    )
+    # A substitution, a parameter with a plain operand, plain arithmetic, or a sign alone.
+    expansion_pattern = re.compile(
+        r"\$(?:\((?!\()|\(\([A-Za-z0-9_+*/% \t-]*\)\)|[A-Za-z0-9_?#@*!$-]"
+        r"|\{[#!]?(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[?#@*!$-])(?:\[[@*0-9]+\]|[@*])?"
+        r"(?:[-:=+?#%/@][-A-Za-z0-9_./:@%+,=*?#]*)?\}"
+        r"|(?=[ \t\n\"'\x60.,:;/|&)=%\]}]|$))"
+    )
+    arithmetic_pattern = re.compile(r"\(\([A-Za-z0-9_+*/% \t=-]*\)\)")
+    case_pattern = re.compile(r"case[ \t\n\\]")
+    name_characters = (
+        "-_./:=@%+,~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    )
     redirect_pattern = r"^&?[<>](?:[<>|]|&[0-9-]*)?"
     data_option_pattern = re.compile(
         r"^(--(?:message|file|reuse-message|reedit-message|author|date)(=|$)|-[mFCc])"
@@ -555,11 +579,16 @@ class CommandSpans:
         self.word_start = self.execution_start = -1
         self.execution_depth = 0
         self.next_data = self.redirect_data = self.word_expansion = False
-        self.word_splitting = False
+        self.word_splitting = self.raw = False
         self.arguments_uncertain = False
         self.command_word_seen = False
         self.git_command = ""
         self.word_executions, self.nested = [], []
+        self.holds_document = "<<" in command
+
+    def raw_text(self):
+        """The text as it stands, for the rule to judge as well, once a form was not known."""
+        return [(self.command, True)] if self.raw else []
 
     def top(self):
         """Return the innermost quote or substitution terminator."""
@@ -577,6 +606,7 @@ class CommandSpans:
         ch = self.command[self.position]
         if ch == "\\":
             self.uncertain = True
+            self.joined_line()
             self.position += 2
             if self.position > len(self.command):
                 raise ValueError("invalid shell command: trailing escape")
@@ -592,9 +622,22 @@ class CommandSpans:
             return True, True
         if ch == "$":
             self.mark_expansion()
-            if self.command.startswith("$(", self.position):
+            if self.opens_substitution(self.top() == '"'):
                 return True, self.open_execution(")", 2)
         return False, True
+
+    def joined_line(self):
+        """Know a joined line behind a blank or in quotes; elsewhere it can build an operator."""
+        position = self.position
+        if self.top() != '"' and self.command.startswith("\\\n", position):
+            self.raw |= position > 0 and self.command[position - 1] not in " \t"
+
+    def opens_substitution(self, text):
+        """Report $( at the position; know the other listed expansions, in text also $'."""
+        quoted = self.command.startswith("$'", self.position) and not text
+        known = self.expansion_pattern.match(self.command, self.position)
+        self.raw |= quoted or known is None
+        return self.command.startswith("$(", self.position)
 
     def step(self):
         """Advance a word or construct, retaining double-quoted punctuation."""
@@ -616,6 +659,7 @@ class CommandSpans:
     def structural_step(self):
         """Interpret punctuation only outside literal double-quoted text."""
         ch = self.command[self.position]
+        self.raw |= ch in "([c" and not self.known_start(ch)
         if ch == "'":
             return self.single_quote()
         if ch in "()":
@@ -623,6 +667,21 @@ class CommandSpans:
         if ch == "#":
             return self.comment()
         return self.boundary_step(ch)
+
+    def known_start(self, ch):
+        """Doubt a case pattern, other arithmetic, and an index or array beside a document."""
+        command, position = self.command, self.position
+        if ch == "(" and command.startswith("((", position):
+            return self.arithmetic_pattern.match(command, position) is not None
+        behind_name = position > 0 and command[position - 1] in self.name_characters
+        if ch == "(":
+            return not (behind_name and self.holds_document)
+        if ch == "[":
+            return not (behind_name and self.holds_document)
+        if ch == "c" and self.case_pattern.match(command, position):
+            # Behind a dollar sign the letters are a parameter name, as in $case, and no keyword.
+            return behind_name or command.endswith("$", 0, position)
+        return True
 
     def boundary_step(self, ch):
         """Handle boundaries, redirections and ordinary unquoted characters."""
@@ -725,6 +784,7 @@ class CommandSpans:
 
     def close_frame(self):
         """Retain executable bodies for independent iterative command scans."""
+        self.raw |= any(document[3] == len(self.stack) for document in self.documents)
         if len(self.stack) == self.execution_depth:
             start, end = self.execution_start, self.position
             self.word_executions.append(self.command[start:end])
@@ -775,6 +835,8 @@ class CommandSpans:
         end = self.command.find("\n", self.position)
         if end < 0:
             end = len(self.command)
+        start = self.position
+        self.raw |= "\x60" in self.stack and "\x60" in self.command[start:end]
         self.mask(self.position, end)
         self.uncertain |= bool(self.stack)
         self.position = end
@@ -796,7 +858,7 @@ class CommandSpans:
         ch = self.command[self.position]
         if ch == "\\":
             self.position += min(2, len(self.command) - self.position)
-        elif self.command.startswith("$(", self.position):
+        elif ch == "$" and self.opens_substitution(True):
             return self.open_execution(")", 2)
         elif ch == "\x60":
             return self.open_execution("\x60", 1)
@@ -852,27 +914,7 @@ class CommandSpans:
         position = self.position
         rest = self.command[position:]
         if rest.startswith("<<"):
-            match = re.match(self.here_pattern, rest)
-            if match is None:
-                raise ValueError(
-                    "invalid shell command: unsupported here-document delimiter"
-                )
-            if len(self.documents) == self.nesting_limit:
-                raise ValueError(
-                    "invalid shell command: pending here-document bound exceeded: 16"
-                )
-            delimiter = match[2].strip("\"'")
-            self.documents.append(
-                (
-                    delimiter,
-                    match[1] == "-",
-                    len(self.parts),
-                    len(self.stack),
-                    delimiter == match[2],
-                )
-            )
-            self.position += match.end()
-            return True
+            return self.here_document()
         redirect = re.match(self.redirect_pattern, rest)[0]
         self.position += len(redirect)
         self.redirect_data = not self.stack and not any(
@@ -880,9 +922,41 @@ class CommandSpans:
         )
         return True
 
+    def here_document(self):
+        """Queue a document; refuse a delimiter that is not one known word."""
+        opener = self.here_opener.match(self.command, self.position)
+        word = self.here_word.match(self.command, opener.end())
+        if word is None:
+            raise ValueError(
+                "invalid shell command: unsupported here-document delimiter"
+            )
+        self.raw |= "\x60" in self.stack
+        if len(self.documents) == self.nesting_limit:
+            raise ValueError(
+                "invalid shell command: pending here-document bound exceeded: 16"
+            )
+        delimiter = word[1].strip("\"'\\")
+        self.documents.append(
+            (
+                delimiter,
+                opener[1] == "-",
+                len(self.parts),
+                len(self.stack),
+                delimiter == word[1],
+            )
+        )
+        self.position = word.end()
+        return True
+
     def newline(self):
-        """Consume bounded document bodies before ending an outer command."""
+        """Consume bounded document bodies before ending an outer command.
+
+        A document that waits outside the innermost double quotes starts behind them. For one that
+        waits at another depth beside this line the shells differ.
+        """
         depth = len(self.stack)
+        quote = max((i for i, ch in enumerate(self.stack) if ch == '"'), default=-1)
+        self.raw |= any(quote < doc[3] != depth for doc in self.documents)
         has_document = any(doc[3] == depth for doc in self.documents)
         self.uncertain |= depth > 0 and not has_document
         self.position += 1
@@ -894,15 +968,29 @@ class CommandSpans:
                 remaining.append(document)
                 continue
             body_start = self.position
-            self.document_body(document[0], document[1])
+            self.document_body(document)
             self.document_data(document, body_start)
         self.documents = remaining
         if depth == 0:
             self.start = self.position
         return True
 
-    def document_body(self, delimiter, tabs):
+    def document_ends(self, line, joined, document):
+        """Compare a body line with the delimiter; doubt an end that not all shells read alike.
+
+        A bare delimiter also closes on a line joined over a backslash, and Bash ends a document
+        inside a substitution at a line with a parenthesis behind the delimiter.
+        """
+        delimiter, tabs = document[:2]
+        if tabs:
+            line, joined = line.lstrip("\t"), joined.lstrip("\t")
+        early = ")" in self.stack and joined.startswith(delimiter) and ")" in joined
+        self.raw |= early or (line == delimiter) != (joined == delimiter)
+        return line == delimiter
+
+    def document_body(self, document):
         """Consume bounded body lines; refuse unterminated or over-bound input."""
+        joined = ""
         while self.here_lines < self.here_line_limit:
             if self.position >= len(self.command):
                 break
@@ -910,10 +998,11 @@ class CommandSpans:
             position = self.position
             line, found, _ = self.command[position:].partition("\n")
             self.position += len(line) + bool(found)
-            if tabs:
-                line = line.lstrip("\t")
-            if line == delimiter:
+            joined += line
+            if self.document_ends(line, joined, document):
                 return True
+            trailing = len(line) - len(line.rstrip("\\"))
+            joined = joined[:-1] if document[4] and trailing % 2 else ""
         if self.here_lines == self.here_line_limit:
             raise ValueError(
                 "invalid shell command: here-document body-line bound exceeded: 256"

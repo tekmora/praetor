@@ -1900,6 +1900,42 @@ and `TestAudit_Positive_TouchedCountNamesBaselined` in
 [`cmd/standardsctl/audit_stale_baseline_test.go`](https://github.com/cordanaLLM/praetor/blob/main/cmd/standardsctl/audit_stale_baseline_test.go)
 pin the split, its line-shift case and the explanations.
 
+Without `--touched`, the change set is what `git diff` lists for the working tree and, with `--base`,
+for the commits since the merge base. The list is read NUL-separated, so a file whose name Git would
+quote, such as one with an umlaut, is a touched file like any other
+(`TestAuditBaselineAndInvariants_Boundary_GitQuotedNameNamed`).
+
+### A touched shell unit that was not read
+
+The HISS shell rules run over a script or a `run:` block only when the shell reader followed all of
+it. `praetorctl audit` names each one of a touched file that no rule ran over, so a change to it is
+not taken for checked:
+
+```text
+[UNSCANNED] touched tools/run.sh:4: single quote still open at the end of the script; no shell rule ran over it, so it is not verified.
+```
+
+The line is where the cause starts: where the quote, substitution, here-document or brace group that
+never ends opens, the line the reader gave up on, or the brace that closes no group. It is left out
+where there is none. In a workflow this holds inside a literal `run: |` block: for a `run:` value of
+another style, an unclosed `${{`, a NUL byte and a bound, the line is the one the `run:` value starts
+on, so look for the cause from there on. Up to twenty units are named and the rest are counted. The
+verdict line counts their files apart from the clean ones, as in `(2 touched files clean, 1 not read)`.
+The exit code does not change: these lines report a gap and fail nothing.
+
+A unit is named when it is a shell script or an `sh` or `bash` `run:` block that the reader could
+not follow, holds a NUL byte, has a `${{` that no `}}` closes, or is past a bound of the scan (a
+`run:` block over 64 KiB, or one after the first 512 of its workflow, counted job by job in job ID
+order and step by step within a job, whatever each step's shell, so not by its place in the file). A
+workflow that cannot be parsed is named as a whole. Scripts and blocks of a shell no rule reads, such
+as `zsh` or `pwsh`, are not named, and neither is a file the scan leaves out: an ignored path, a
+symlink or a file over the scan's size bound.
+`TestAuditBaselineAndInvariants_*Unread*` in
+[`cmd/standardsctl/audit_unread_test.go`](https://github.com/cordanaLLM/praetor/blob/main/cmd/standardsctl/audit_unread_test.go)
+and `TestScan_*` in
+[`internal/hiss/unread_test.go`](https://github.com/cordanaLLM/praetor/blob/main/internal/hiss/unread_test.go)
+hold these cases.
+
 ### Separate README presentation debt
 
 `.standards-baseline.json` carries HISS debt, `.readme-baseline.json` carries

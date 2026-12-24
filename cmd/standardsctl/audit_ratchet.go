@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -18,6 +19,8 @@ import (
 const (
 	// maxTouchedFiles bounds the change set considered by the touched-file clean rule.
 	maxTouchedFiles = 10000
+	// maxNamedUnread bounds the touched units not read that one audit names (HISS-02).
+	maxNamedUnread = 20
 	// maxStaleFlag names the audit flag that bounds stale baseline entries (#349).
 	maxStaleFlag = "max-stale-baseline-entries"
 )
@@ -45,6 +48,51 @@ func auditRatchetPassed(ctx context.Context, opts *auditOptions, base *baseline.
 		return err
 	}
 	return auditBaselineGrowth(ctx, opts, base)
+}
+
+// reportUnreadTouched names each touched unit that no shell rule ran over (hiss.UnreadUnit), with its line and cause, up to
+// maxNamedUnread, and counts the rest. It changes no verdict. It returns how many entries of the change set hold such a unit,
+// which the verdict line must not call clean.
+func reportUnreadTouched(unread []hiss.UnreadUnit, touched []string) int {
+	changed := make(map[string]bool, len(touched))
+	for _, path := range touched {
+		changed[baseline.NormalizePath(path)] = true
+	}
+	held, units := make(map[string]bool), 0
+	for _, unit := range unread {
+		path := baseline.NormalizePath(unit.Path)
+		if !changed[path] {
+			continue
+		}
+		held[path], units = true, units+1
+		if units > maxNamedUnread {
+			continue
+		}
+		place := path
+		if unit.Line > 0 {
+			place = fmt.Sprintf("%s:%d", path, unit.Line)
+		}
+		fmt.Printf("[UNSCANNED] touched %s: %s; no shell rule ran over it, so it is not verified.\n", place, unit.Cause)
+	}
+	if units > maxNamedUnread {
+		fmt.Printf("[UNSCANNED] %d more touched unit(s) not read.\n", units-maxNamedUnread)
+	}
+	files := 0
+	for _, path := range touched {
+		if held[baseline.NormalizePath(path)] {
+			files++
+		}
+	}
+	return files
+}
+
+// touchedSummary words the change set of the verdict line: the files judged clean and, apart from them, those with a unit that
+// was not read.
+func touchedSummary(touched, unread int) string {
+	if unread == 0 {
+		return fmt.Sprintf("%d touched files clean", touched)
+	}
+	return fmt.Sprintf("%d touched files clean, %d not read", touched-unread, unread)
 }
 
 // auditStaleBaseline reports the baseline entries no current violation accounts for (#349): a
@@ -130,27 +178,29 @@ func gitChangedFiles(ctx context.Context, dir, baseRef string) ([]string, error)
 		return nil, nil
 	}
 
-	diffs := [][]string{{"diff", "--name-only", "HEAD"}}
+	diffs := [][]string{{"diff", "--name-only", "-z", "HEAD"}}
 	if baseRef != "" {
 		if err := requireBaseCommit(ctx, dir, baseRef); err != nil {
 			return nil, err
 		}
-		diffs = append(diffs, []string{"diff", "--name-only", baseRef + "...HEAD"})
+		diffs = append(diffs, []string{"diff", "--name-only", "-z", baseRef + "...HEAD"})
 	}
 
 	seen := make(map[string]struct{})
 	var files []string
 	for i := 0; i < len(diffs); i++ {
-		out, err := util.RunGit(ctx, dir, diffs[i]...)
+		// NUL-separated, so git quotes no name.
+		out, err := util.RunGitBytes(ctx, dir, util.MaxCommandOutputBytes, diffs[i]...)
 		if err != nil {
-			return nil, fmt.Errorf("[FAIL] git %s failed: %w", strings.Join(diffs[i], " "), err)
+			return nil, fmt.Errorf("[FAIL] git %s failed: %w: %s", strings.Join(diffs[i], " "), err, bytes.TrimSpace(out.Stderr))
 		}
-		for _, line := range splitLines(out, maxTouchedFiles) {
-			if _, dup := seen[line]; dup {
+		names := strings.Split(string(out.Stdout), "\x00")
+		for j := 0; j < len(names) && j < maxTouchedFiles; j++ {
+			if _, dup := seen[names[j]]; dup || names[j] == "" {
 				continue
 			}
-			seen[line] = struct{}{}
-			files = append(files, line)
+			seen[names[j]] = struct{}{}
+			files = append(files, names[j])
 		}
 	}
 	return files, nil
@@ -219,19 +269,6 @@ func cleanTouched(raw []string) []string {
 		touched = append(touched, filepath.Clean(filepath.FromSlash(trimmed)))
 	}
 	return touched
-}
-
-// splitLines splits command output into at most limit trimmed, non-empty lines.
-func splitLines(out string, limit int) []string {
-	raw := strings.Split(out, "\n")
-	lines := make([]string, 0, len(raw))
-	for i := 0; i < len(raw) && len(lines) < limit; i++ {
-		trimmed := strings.TrimSpace(raw[i])
-		if trimmed != "" {
-			lines = append(lines, trimmed)
-		}
-	}
-	return lines
 }
 
 // auditBaselineGrowth enforces the HISS-13 monotonic debt invariant across commits: when

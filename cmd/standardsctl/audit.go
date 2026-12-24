@@ -314,6 +314,8 @@ func auditBaselineAndInvariants(ctx context.Context, opts *auditOptions) error {
 		return err
 	}
 
+	unread := reportUnreadTouched(scanRep.Unread, touched)
+
 	ratchet := baseline.EvaluateRatchetWithOptions(hissBase, current, touched,
 		baseline.RatchetOptions{DebtDelta: opts.debtDeltaReason != ""})
 	if opts.debtDeltaReason != "" {
@@ -325,8 +327,8 @@ func auditBaselineAndInvariants(ctx context.Context, opts *auditOptions) error {
 	if !ratchet.Passed {
 		return auditRatchetRejection(ctx, opts, scanOpts, hissBase, current, ratchet)
 	}
-	printInvariantVerdict(scanRep, fmt.Sprintf("%d active violations within %d baselined limit (%d touched files clean) (skipped: %d ignored directories, %d symlinks, %d oversize files, %d non-regular files)",
-		ratchet.CurrentCount, base.Count(), len(touched), scanRep.Skips.DirCount,
+	printInvariantVerdict(scanRep, fmt.Sprintf("%d active violations within %d baselined limit (%s) (skipped: %d ignored directories, %d symlinks, %d oversize files, %d non-regular files)",
+		ratchet.CurrentCount, base.Count(), touchedSummary(len(touched), unread), scanRep.Skips.DirCount,
 		scanRep.Skips.Symlinks, scanRep.Skips.Oversize, scanRep.Skips.Irregular)+" ("+opts.baselinePath+")")
 	fmt.Printf("[PASS] %s: %d active infractions within %d recorded\n", opts.baselinePath, ratchet.CurrentCount, base.Count())
 

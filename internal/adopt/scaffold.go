@@ -2,12 +2,14 @@ package adopt
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"syscall"
 
 	"github.com/cordanaLLM/praetor/internal/contextopt"
@@ -265,20 +267,102 @@ func (s *adoptSession) replacePriorText(ctx context.Context, full string, actual
 // snapshotModeBits are the permission ceiling for ordinary text snapshots.
 const snapshotModeBits os.FileMode = 0o644
 
-// publishPriorRefresh writes content over actual at full. A text scaffold is replaced bound to
-// actual, so a file edited in between is not overwritten; a confined one goes through the
-// root-pinned writer compile-context uses (contextopt.ReplaceSnapshotIn), so a symlink at or
-// below the repository is refused rather than written through. Verified checkpoint scripts
-// use that replacement with their distribution mode. The interceptor still uses writeRepoFile.
+// publishPriorRefresh writes content over actual at full. The replacement is bound to actual: it is
+// staged beside the file, the bytes are compared again and the stage is renamed over it, so a file
+// edited before that comparison is not overwritten and an interrupted run leaves no half a file. A confined
+// scaffold goes through the root-pinned writer compile-context uses (contextopt.ReplaceSnapshotIn),
+// so a symlink at or below the repository is refused rather than written through, and so does a
+// verified checkpoint script, with its distribution mode. The interceptor is published by
+// publishInterceptorRefresh.
 func (s *adoptSession) publishPriorRefresh(ctx context.Context, full string, actual, content []byte, sc scaffold) error {
-	options := contextopt.ReplaceOptions{Expected: actual, Exists: true, Mode: sc.perm, VerifiedExecutable: sc.verifiedExecutable}
+	executable := sc.verifiedExecutable || sc.perm&^snapshotModeBits != 0
+	options := contextopt.ReplaceOptions{Expected: actual, Exists: true, Mode: sc.perm, VerifiedExecutable: executable}
 	switch {
 	case sc.confined || sc.verifiedExecutable:
 		return contextopt.ReplaceSnapshotIn(ctx, s.repoPath, filepath.FromSlash(sc.rel), content, options)
-	case sc.perm&^snapshotModeBits != 0:
-		return writeRepoFile(full, content, sc.perm)
+	case executable:
+		return s.publishInterceptorRefresh(ctx, full, content, sc, options)
 	}
 	return contextopt.ReplaceSnapshot(ctx, full, content, options)
+}
+
+// publishInterceptorRefresh replaces the interceptor with the reach the earlier write in place had: a symlink that stays inside
+// the repository is followed, a file that takes no write is refused and the permission bits are kept up to sc.perm, so 0775
+// becomes 0755. A new file is renamed over it only on Linux, where the engine can prove that owner, group, access list and hard
+// links stay the same. Elsewhere, where they would change, and in a directory that takes no new file it is rewritten in place, bound to the same
+// bytes, and the report warns: such a write is not atomic. A publish that failed later has left a pending file, so its error stands.
+func (s *adoptSession) publishInterceptorRefresh(ctx context.Context, full string, content []byte, sc scaffold,
+	options contextopt.ReplaceOptions) error {
+	root, rel, err := resolvedBelow(s.repoPath, full)
+	if err != nil {
+		return err
+	}
+	if err := takesWrite(filepath.Join(root, rel)); err != nil {
+		return err
+	}
+	options.KeepAccess = true
+	reason := "a new file could lose its access list, which adoption compares on Linux alone"
+	if cmp.Or(s.goos, runtime.GOOS) == "linux" {
+		staged := s.stageInterceptor
+		if staged == nil {
+			staged = contextopt.ReplaceSnapshotIn
+		}
+		err = staged(ctx, root, rel, content, options)
+		switch {
+		case errors.Is(err, contextopt.ErrStageRefused):
+			reason = "its directory takes no new file"
+		case errors.Is(err, contextopt.ErrAccessWouldChange):
+			reason = err.Error()
+		default:
+			return err
+		}
+	}
+	if err := contextopt.RewriteSnapshotIn(ctx, root, rel, content, options); err != nil {
+		return interceptorRewriteError(sc.rel, err)
+	}
+	s.report.addWarning("%s: %s, so it was rewritten in place; an interrupted run could have left it partial", sc.rel, reason)
+	return nil
+}
+
+// interceptorRewriteError adds the way back to the error of a write in place that was cut off: a later run keeps the partial file
+// as an edited one.
+func interceptorRewriteError(rel string, err error) error {
+	if errors.Is(err, contextopt.ErrPartialRewrite) {
+		return fmt.Errorf("%s: %w; delete it and re-run adopt", rel, err)
+	}
+	return err
+}
+
+// resolvedBelow resolves the directory of full and returns the resolved repository and full's place below it, so a writer that
+// follows no symlink reaches the file a path through links names. A directory outside the repository is refused.
+func resolvedBelow(repoPath, full string) (root, rel string, err error) {
+	abs, err := filepath.Abs(repoPath)
+	if err != nil {
+		return "", "", err
+	}
+	if root, err = util.ResolveExistingAncestor(abs); err != nil {
+		return "", "", err
+	}
+	dir, err := util.ResolveExistingAncestor(filepath.Dir(full))
+	if err != nil {
+		return "", "", err
+	}
+	rel, err = filepath.Rel(root, filepath.Join(dir, filepath.Base(full)))
+	if err != nil || !filepath.IsLocal(rel) {
+		return "", "", fmt.Errorf("%w: %s leaves the repository", util.ErrPathEscapesRoot, full)
+	}
+	return root, rel, nil
+}
+
+// takesWrite opens path for writing and closes it again, changing nothing. A file the write in place could not open stays refused,
+// although a rename over it needs no right on the file itself.
+func takesWrite(path string) (err error) {
+	// #nosec G304 -- path is the resolved interceptor below the adopted repository (resolvedBelow).
+	file, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return fmt.Errorf("the file takes no write, so it is kept: %w", err)
+	}
+	return file.Close()
 }
 
 // writeScaffold persists sc at full unless the session is a dry run, through the root-pinned

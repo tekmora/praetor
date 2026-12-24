@@ -895,7 +895,8 @@ with their command, so `git commit -m x 2>&1 | tail -n 1` passes while
 Message and file operands (`-m`, `--message`, `-F`, `--file`, `-C`, `-c`, `--author`,
 `--date`, including attached values) and here-document bodies are data, excluded from
 short-option matching. Both `git commit -m 'mention -n here'` and a `git commit -F -`
-here-document containing `-n` pass. Executable substitutions in those operands are still
+here-document containing `-n` pass, unless the command holds a form that the rule also judges as
+it stands (below). Executable substitutions in those operands are still
 inspected: `git commit -m "$(git commit -n)"` refuses. A word-starting shell comment ends
 at the newline; `git commit -m x # author's note` passes without treating its apostrophe
 as a quote (the same parity tests).
@@ -924,6 +925,39 @@ domain: `git commit` with an unmatched backtick refuses, while `printf 'unfinish
 continues through this rule. The parser also refuses commands that exceed 16 lexical
 frames, 16 pending here-documents or 256 document body lines, naming the exceeded bound
 (the same tests).
+
+The parser reads text as data in these forms:
+
+- a here-document whose delimiter is one bare word of letters, digits, `.`, `_` and `-`, the
+  same word behind a backslash, or one quoted word without `$`, backquotes, quotes and
+  backslashes, with a closing line that is the same for every shell;
+- `$(...)`, `<(...)` and backquotes, but no here-document inside backquotes;
+- `$name` and `${name}`, also with a plain operand as in `${name:-value}`, and arithmetic of
+  names, digits and `+ - * / %` in `$((...))` or `((...))`, with `=` in `((...))` alone;
+- quoted text and comments.
+
+The rule also judges a command, document or substitution as it stands, messages included, at
+
+- another expansion or arithmetic, such as `$'...'`, `${ command; }` or parentheses inside
+  `((...))`, and the word `case`;
+- an array, a function definition written `name()` without a blank, or a `[` right behind a letter,
+  a digit or one of `-_./:=@%+,~`, as in `a[1]` or `*.[ch]`, each beside a here-document;
+- a line that a backslash joins without a blank or tab in front of it, outside double quotes;
+- a line of a here-document inside `$(...)`, `<(...)` or other parentheses that begins with the
+  delimiter and holds a `)`, as in `EOF done (see above)`, where Bash can end the document early;
+- a line end or a closing sign inside another substitution or group than the one in which a
+  here-document that still waits for its text began.
+
+This adds a check and replaces none, so such a form can only be refused more often. A
+literal `-n` behind the commit is then refused, also one of a later `tail -n`. A delimiter that is
+no such word, as in `<<E'OF'` or `<<EOF<(x)`, refuses a command with `git commit` or `git am`. So
+does a shift `<<` that looks like a here-document without an end, as in `$((1<<2))`. A
+message that only mentions the flag needs one of the forms above, for example
+`git commit -m "$(cat <<'EOF'` with `EOF` on a line of its own. The parser is no complete shell: a
+sign without a rule here is read as plain text.
+`TestParityHeredocForms` holds the forms, `TestParityHeredocRandomCommands` compares the Go rule
+with the guard on random commands, and `TestHeredocGuardOnlyAddsRefusals` compares the guard with
+the one before it.
 
 The short skip flag rule also preserves the read-only word exemption (#46) within each
 span. The skip variable rule applies that exemption to the whole command. Every other
@@ -996,6 +1030,32 @@ and blocks with exit 2 on any input that is not one JSON object with a nonempty
 `tool_input.command`, including empty stdin, a JSON array and other clients' native shapes,
 which are the dialects `praetorctl hook` owns. `internal/adopt/evasion_hook_test.go` replays
 the corpus above against the rendered script.
+
+A plain `adopt` refreshes an interceptor that still holds an earlier rendering. Beside a
+`lefthook.yml` that extends the canonical policy it does not: the interceptor then belongs to that
+vendored bundle and is updated with it ([Hook files adoption
+keeps](git-hooks.md#hook-files-adoption-keeps)). On Linux the new script is staged beside the old
+one and renamed over it, after the old one was compared once more with the bytes that were read; an
+edit that lands between that comparison and the rename is lost. That happens only where the new file
+has the owner, the group and the extended attributes of the old one, which hold its access list and
+security label, and where the old one has no second hard link. The script keeps its permission bits
+up to `0755`, so group and other write bits are dropped and `0775` becomes `0755`. A symlinked
+folder above the hooks folder is followed while it stays inside the repository; one that leaves it
+is refused, and so is a file that takes no write. A hooks folder or script that is a symlink itself
+is not read, so the file is kept and reported as not compared.
+
+Otherwise the script is rewritten in place, through the one handle its bytes are compared through,
+so whoever could run it still can. That is the case where a new file would differ in one of these,
+where the folder takes no new file, and always on macOS and Windows, whose access lists `adopt`
+cannot read. The folder is locked during the write except on Windows, where the lock would be a new
+file in it. The write is not atomic, an edit that another program makes between the comparison and
+the write is lost, and the report warns after it. When the staged publish fails later, for example
+at the rename, `adopt` stops and names the pending file instead. A run cut off in the middle can
+leave a partial script, which a later run keeps as edited, also under `--force`. Delete it and run
+`adopt` again, which writes the current rendering. Restoring it from Git helps only where it was
+committed; if that text is an earlier rendering, run `adopt` afterwards to refresh it
+(`TestRefreshInterceptor_*` in `internal/adopt/evasion_publish_test.go` and
+`internal/adopt/evasion_publish_windows_test.go`).
 
 Adoption also registers the engine's own pre-tool call, `praetorctl hook <client> pre-tool`
 (ADR-0011 decision 1), and no other row, in the hook file of every agent client that

@@ -117,6 +117,9 @@ type ScanReport struct {
 	// Coverage is present on newly executed scans. A missing value in a retained
 	// report means coverage was not recorded, not that every source was analyzed.
 	Coverage *ScanCoverage `json:"coverage,omitempty"`
+	// Unread names the shell scripts and run: blocks no shell rule ran over (unread.go), so that a gate which judges one of them
+	// cannot call it clean. They are counted in Coverage as unscanned too.
+	Unread []UnreadUnit `json:"unread,omitempty"`
 	// Complexity lists the Go functions whose cyclomatic, cognitive or statement values
 	// exceed their limits. It is measured and reported, never enforced: nothing in it counts
 	// toward TotalInfractions, Breakdown, the debt baseline or any gate verdict.

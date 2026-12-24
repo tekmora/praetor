@@ -124,13 +124,16 @@ func (workflowLanguage) claims(sourceFile) bool { return true }
 
 func (workflowLanguage) fileBound() int { return ghworkflow.MaxFiles }
 
+// scan applies the shell rules to the run: blocks of one workflow. It names in rep.Unread the sh and bash blocks it did not
+// read, or the workflow as a whole where it cannot be parsed, for which it reports false.
 func (workflowLanguage) scan(src sourceFile, rep *ScanReport, opts ScanOptions) bool {
 	spec, err := ghworkflow.Parse(src.data)
-	if err != nil {
-		return false
+	var steps []ghworkflow.RunStep
+	if err == nil {
+		steps, err = ghworkflow.RunSteps(&spec)
 	}
-	steps, err := ghworkflow.RunSteps(&spec)
 	if err != nil {
+		rep.noteUnread(src.rel, 0, causeWorkflow)
 		return false
 	}
 	file := &ScanReport{}
@@ -139,6 +142,9 @@ func (workflowLanguage) scan(src sourceFile, rep *ScanReport, opts ScanOptions) 
 		if i >= maxWorkflowRunBlocks || !scanRunBlock(src.rel, steps[i].Step, shell, file, opts) {
 			rep.Coverage.recordUnscannedRunBlock(runBlockLabel(shell))
 		}
+		if i >= maxWorkflowRunBlocks && shellLanguages[shell] {
+			file.noteUnread(src.rel, steps[i].Step.RunLine, causeBlockCount)
+		}
 	}
 	recordInLineOrder(rep, file)
 	return true
@@ -146,19 +152,27 @@ func (workflowLanguage) scan(src sourceFile, rep *ScanReport, opts ScanOptions) 
 
 // scanRunBlock applies the shell rules to one step's run: block, started by shell, and records
 // its findings in file at their workflow lines. It reports false for a block it did not read: a
-// shell the shell scanner does not read, a block past the byte bound or holding a NUL byte, and
-// one the shell scanner declined.
+// shell the shell scanner does not read, and, named in file.Unread, a block past the byte bound
+// or holding a NUL byte, one with an unclosed expression and one the shell scanner declined.
 func scanRunBlock(rel string, step *ghworkflow.Step, shell string, file *ScanReport, opts ScanOptions) bool {
-	if !shellLanguages[shell] || len(step.Run) > maxRunBlockBytes || strings.IndexByte(step.Run, 0) >= 0 {
+	if !shellLanguages[shell] {
+		return false
+	}
+	if cause := runBlockBound(step.Run); cause != "" {
+		file.noteUnread(rel, step.RunLine, cause)
 		return false
 	}
 	blanked, closed := blankExpressions(step.Run)
 	if !closed {
+		file.noteUnread(rel, step.RunLine, causeExpression)
 		return false
 	}
 	block := &ScanReport{}
 	script := sourceFile{rel: rel, data: []byte(blanked)}
 	if !scanShellLines(rel, script.lfLines(), shellInterp{known: true, bash: shell == "bash"}, block, opts) {
+		for _, unit := range block.Unread {
+			file.noteUnread(rel, WorkflowRunLine(step, unit.Line), unit.Cause)
+		}
 		return false
 	}
 	for _, v := range block.Violations {

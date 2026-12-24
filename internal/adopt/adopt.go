@@ -188,6 +188,11 @@ type adoptSession struct {
 	verification      *VerificationPlan
 	// declared is the repository's existing manifest read before the chain runs.
 	declared *config.Manifest
+	// stageInterceptor publishes a refreshed interceptor through a staged file; nil is contextopt.ReplaceSnapshotIn. A test sets
+	// it to put an edit between a refused stage and the write in place.
+	stageInterceptor func(ctx context.Context, root, rel string, data []byte, options contextopt.ReplaceOptions) error
+	// goos is the platform the interceptor refresh is published for; empty is runtime.GOOS. A test sets it to run either path.
+	goos string
 	// declined carries adoption.decline from the repository's existing manifest, read before
 	// the chain runs so a repository's recorded decision applies to the run that follows it,
 	// joined with organisation community health files declined by default in a .github repository.
