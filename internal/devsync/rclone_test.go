@@ -156,3 +156,15 @@ func TestRealRclonePlainDirectoryRemote(t *testing.T) {
 		t.Fatalf("absent directory remote = %v, %v", archives, err)
 	}
 }
+
+// TestRcloneError_Boundary_LongStderrKeepsItsEnd: the line rclone ends on reaches the error.
+func TestRcloneError_Boundary_LongStderrKeepsItsEnd(t *testing.T) {
+	cause := errors.New("exit status 1")
+	stderr := "first line\n" + strings.Repeat("NOTICE: progress\n", maxRcloneExcerpt) + "Failed to copy: the reason\n"
+	got := rcloneError("copy", cause, []byte(stderr))
+	message := got.Error()
+	if !errors.Is(got, cause) || !strings.HasPrefix(message, "rclone copy: exit status 1: first line\n") ||
+		!strings.HasSuffix(message, "\nFailed to copy: the reason") || len(message) > maxRcloneExcerpt+200 {
+		t.Errorf("want a bounded error with the start and the end of stderr, got %d bytes: %q", len(message), message)
+	}
+}

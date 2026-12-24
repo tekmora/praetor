@@ -298,7 +298,7 @@ func checkpointFailureReason(runErr, markerErr error, result util.CommandBytes) 
 		case json.Unmarshal([]byte(line), &report) != nil:
 			reason += "; checkpoint result JSON invalid"
 		case report.Error != "":
-			reason += "; checkpoint evaluator: " + util.TruncateExcerpt(report.Error, util.MaxErrorBodyBytes)
+			reason += "; checkpoint evaluator: " + util.TruncateOutput(report.Error, util.MaxErrorBodyBytes)
 		default:
 			reason += "; checkpoint evaluator error empty"
 		}

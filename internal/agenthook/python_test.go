@@ -172,12 +172,20 @@ func TestCheckpointScriptPath(t *testing.T) {
 	}
 }
 
+// cutAboveCap is the quote of exact followed by one "x", one byte over the cap: the first quarter of the cap, the
+// mark of the cut, and the last three quarters, which end with that byte.
+func cutAboveCap(exact string) string {
+	head := len(exact) / 4
+	return exact[:head] + "\n... [truncated] ...\n" + exact[:len(exact)-head-1] + "x"
+}
+
 // TestCheckpointFailureReason pins the reason text for a failed run's stderr shapes, including the
 // named empty parts when neither stderr nor a marker carries text.
 func TestCheckpointFailureReason(t *testing.T) {
 	runErr := errors.New("exit status 1")
 	markerErr := errors.New("missing checkpoint marker")
 	exact := strings.Repeat("e", util.MaxErrorBodyBytes)
+	cutAbove := cutAboveCap(exact)
 	for _, tc := range []struct {
 		name   string
 		runErr error
@@ -189,7 +197,7 @@ func TestCheckpointFailureReason(t *testing.T) {
 		{"failed without stderr", runErr, "", "exit status 1; no checkpoint result marker; stderr empty"},
 		{"failed with blank stderr", runErr, " \n\t", "exit status 1; no checkpoint result marker; stderr empty"},
 		{"failed at cap", runErr, exact, "exit status 1: " + exact + "; no checkpoint result marker"},
-		{"failed above cap", runErr, " \n" + exact + "x\n", "exit status 1: " + exact + "... [truncated]; no checkpoint result marker"},
+		{"failed above cap", runErr, " \n" + exact + "x\n", "exit status 1: " + cutAbove + "; no checkpoint result marker"},
 		{"success with stderr", nil, " \nscript warning\n\t", "script warning"},
 		{"success above cap unchanged", nil, exact + "x", exact + "x"},
 		{"success without stderr", nil, "", markerErr.Error()},
@@ -217,7 +225,7 @@ func TestCheckpointFailureReasonMarker(t *testing.T) {
 		{"invalid", checkpointResultMarker + `{`, "", "checkpoint result JSON invalid; stderr empty"},
 		{"duplicate", strings.Repeat(checkpointResultMarker+reported+"\n", 2), "", "no unique checkpoint result marker; stderr empty"},
 		{"at cap", checkpointResultMarker + `{"error":"` + exact + `"}`, "", "checkpoint evaluator: " + exact + "; stderr empty"},
-		{"above cap", checkpointResultMarker + `{"error":"` + exact + `x"}`, "warn", "checkpoint evaluator: " + exact + "... [truncated]"},
+		{"above cap", checkpointResultMarker + `{"error":"` + exact + `x"}`, "warn", "checkpoint evaluator: " + cutAboveCap(exact)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := checkpointFailureReason(errors.New("exit status 1"), nil,

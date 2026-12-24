@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -323,5 +324,16 @@ func TestCavemanDeltaRow(t *testing.T) {
 	}
 	if got := cavemanDeltaTotal(2, before.plus(after), after); got != "total: inputs=2 bytes=23->4 (-19) tokens_est=6->1 (-5)" {
 		t.Errorf("total = %q", got)
+	}
+}
+
+// Boundary (HISS-15): a long git diagnostic stays bounded and keeps the line git ends on.
+func TestBaselineGitErrorKeepsTheEndOfTheDiagnostic(t *testing.T) {
+	cause := errors.New("exit status 128")
+	got := baselineGitError(cause, []byte("first line\n"+strings.Repeat("warning: progress\n", maxBaselineDiagnosticBytes)+"fatal: the reason\n"))
+	message := got.Error()
+	if !errors.Is(got, cause) || !strings.HasPrefix(message, "exit status 128: first line\n") ||
+		!strings.HasSuffix(message, "\nfatal: the reason") || len(message) > maxBaselineDiagnosticBytes+200 {
+		t.Errorf("want a bounded error with both ends of the diagnostic, got %d bytes", len(message))
 	}
 }

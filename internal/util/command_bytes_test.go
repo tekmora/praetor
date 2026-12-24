@@ -44,6 +44,20 @@ func TestRunCommandBytesExactAndFailureOutput(t *testing.T) {
 	}
 }
 
+// TestRunCommandBytesCapNamesTheLimit: whichever stream passes its cap, standard error alone included, the error names the cap.
+func TestRunCommandBytesCapNamesTheLimit(t *testing.T) {
+	for _, mode := range []string{"overflow", "stderr"} {
+		ctx, binary := bytesHelper(t, mode)
+		_, err := RunCommandBytes(ctx, "", binary, 16, "-test.run=^TestCommandBytesHelper$")
+		var over *OutputLimitError
+		if !errors.As(err, &over) || over.Limit != 16 || !strings.Contains(err.Error(), "command output exceeds 16 bytes per stream") {
+			t.Errorf("%s past the cap is not named: %v", mode, err)
+		}
+	}
+}
+
+// TestRunCommandBytesCapsAndCancellation: an overflow is refused with its evidence, an invalid cap or context is refused, and a deadline
+// ends the command.
 func TestRunCommandBytesCapsAndCancellation(t *testing.T) {
 	ctx, binary := bytesHelper(t, "overflow")
 	r, err := RunCommandBytes(ctx, "", binary, 16, "-test.run=^TestCommandBytesHelper$")
@@ -143,7 +157,7 @@ func runCommandHelper(mode string) int {
 		err = errors.Join(err, writeString(os.Stderr, "warning: not data\n"))
 	case "loudfailure":
 		_, err = fmt.Fprint(os.Stdout, "partial")
-		err = errors.Join(err, writeString(os.Stderr, strings.Repeat("e", maxCommandDiagnosticBytes+1024)))
+		err = errors.Join(err, writeString(os.Stderr, strings.Repeat("e", maxCommandDiagnosticBytes+1024)+"the reason"))
 		code = 8
 	case "atcap":
 		err = writeString(os.Stdout, strings.Repeat("o", MaxCommandOutputBytes))

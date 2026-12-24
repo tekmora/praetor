@@ -130,7 +130,8 @@ func transientPrefetchReason(err error) (string, bool) {
 	if reason, ok := exitErrorKillReason(err); ok {
 		return reason, true
 	}
-	return textKillReason(err.Error())
+	// util.FailureText holds the whole captured standard error: err.Error() leaves out the middle of a long one.
+	return textKillReason(util.FailureText(err))
 }
 
 // exitErrorKillReason extracts the signal or 137/143 exit code from an exec.ExitError,

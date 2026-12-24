@@ -111,7 +111,7 @@ func runOneTestPrepare(tCtx context.Context, tc toolchain, wrapper, cmd []string
 	if err == nil {
 		return nil
 	}
-	excerpt := util.TruncateExcerpt(out, MaxTestPrepareOutputBytes)
+	excerpt := util.TruncateOutput(out, MaxTestPrepareOutputBytes)
 	if cutErr := cutError(tCtx, "test_prepare "+what, bound, "", dir, fmt.Sprintf("%s [%v]", excerpt, err)); cutErr != nil {
 		return cutErr
 	}

@@ -99,10 +99,11 @@ func measureUmbrellaSwitch(ctx context.Context, dir, umbrella string, unmapped [
 	return graph.measureSwitch(umbrella, replacements), nil
 }
 
-// classifyModuleGraphError classifies a go list failure into its cause.
+// classifyModuleGraphError classifies a go list failure into its cause. It looks for the marker in all the command wrote: the text of the error
+// leaves out the middle of a long output.
 func classifyModuleGraphError(err error) string {
 	reason := measurementReason(err)
-	lower := strings.ToLower(err.Error())
+	lower := strings.ToLower(util.FailureText(err))
 	switch {
 	case errors.Is(err, exec.ErrNotFound) || strings.Contains(lower, "executable file not found"):
 		return "go binary not found: " + reason
@@ -116,9 +117,11 @@ func classifyModuleGraphError(err error) string {
 	}
 }
 
-// measurementReason renders a go list failure on one bounded line.
+// measurementReason renders a go list failure on one bounded line that keeps its start and its end.
 func measurementReason(err error) string {
-	return util.TruncateExcerpt(strings.Join(strings.Fields(err.Error()), " "), maxMeasurementReasonBytes)
+	cut := util.TruncateOutput(strings.Join(strings.Fields(err.Error()), " "), maxMeasurementReasonBytes)
+	// The mark of the cut stands on its own line; joining the fields again puts it back on the one line.
+	return strings.Join(strings.Fields(cut), " ")
 }
 
 // listModuleGraph runs go list over the project at dir without network access. The -mod

@@ -228,10 +228,12 @@ func nodeAuditArgs(manager string, yarnClassic bool) []string {
 	}
 }
 
+// isNetworkFailure reports whether a command's output or its failure names a network error.
 func isNetworkFailure(out string, err error) bool {
 	combined := strings.ToLower(out)
 	if err != nil {
-		combined += " " + strings.ToLower(err.Error())
+		// The whole captured standard error: err.Error() leaves out the middle of a long one.
+		combined += " " + strings.ToLower(util.FailureText(err))
 	}
 	markers := []string{
 		"enotfound",
@@ -373,7 +375,7 @@ func handleAuditError(ctx, aCtx context.Context, manager, what, out string, runE
 	if aCtx.Err() != nil && ctx.Err() == nil {
 		return commandFailure(ctx, aCtx, what, NodeAuditTimeout, out, maxNodeOutputBytes, runErr)
 	}
-	excerpt := util.TruncateExcerpt(out, maxNodeOutputBytes)
+	excerpt := util.TruncateOutput(out, maxNodeOutputBytes)
 	if isAuditNetworkFailure(manager, out, runErr) {
 		return fmt.Errorf("%s audit requires network access but failed: %w: %s", manager, runErr, excerpt)
 	}
@@ -474,24 +476,26 @@ func parseNodeManifestIn(dir *os.Root) (nodemanifest.Manifest, error) {
 	return manifest, nil
 }
 
+// runNodeScript runs one package script in dir and names the start and the end of its output when it fails.
 func runNodeScript(tCtx context.Context, cfg *stageConfig, bound time.Duration, dir, manager, script string) error {
 	what := manager + " run " + script
 	out, err := cfg.run(tCtx, dir, manager, "run", script)
 	if err == nil {
 		return nil
 	}
-	excerpt := util.TruncateExcerpt(out, maxNodeOutputBytes)
+	excerpt := util.TruncateOutput(out, maxNodeOutputBytes)
 	if cutErr := cutError(tCtx, what, bound, "", dir, fmt.Sprintf("%s [%v]", excerpt, err)); cutErr != nil {
 		return cutErr
 	}
 	return fmt.Errorf("%s failed in %s: %s (%w)", what, dir, excerpt, err)
 }
 
+// runNodeWorktreeScripts installs the locked packages in dir, then runs the test and lint scripts the package declares.
 func runNodeWorktreeScripts(tCtx context.Context, cfg *stageConfig, bound time.Duration, dir, manager string, installArgs []string, hasTest, hasLint bool) error {
 	installWhat := manager + " " + strings.Join(installArgs, " ")
 	out, err := cfg.run(tCtx, dir, manager, installArgs...)
 	if err != nil {
-		excerpt := util.TruncateExcerpt(out, maxNodeOutputBytes)
+		excerpt := util.TruncateOutput(out, maxNodeOutputBytes)
 		if cutErr := cutError(tCtx, installWhat, bound, "", dir, fmt.Sprintf("%s [%v]", excerpt, err)); cutErr != nil {
 			return cutErr
 		}

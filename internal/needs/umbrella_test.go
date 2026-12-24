@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // umbrellaContract describes a placeholder framework whose umbrella package groups three
@@ -468,6 +470,7 @@ func TestReportRepoWithFrameworkNilFrameworkError(t *testing.T) {
 
 // classifyModuleGraphError maps go list errors to informative cause labels.
 func TestUmbrellaMeasurementLabels(t *testing.T) {
+	filler := strings.Repeat("e", 2*util.MaxErrorBodyBytes) // the error text leaves out the middle of an output this long
 	cases := []struct {
 		err  error
 		want string
@@ -477,6 +480,7 @@ func TestUmbrellaMeasurementLabels(t *testing.T) {
 		{errors.New("cannot run toolchain local"), "toolchain refused by GOTOOLCHAIN=local:"},
 		{errors.New("module lookup disabled by GOPROXY=off"), "module graph unavailable offline:"},
 		{errors.New("missing go.sum entry"), "module graph unavailable offline:"},
+		{util.CommandDiagnostic(errors.New("exit status 1"), []byte(filler+" missing go.sum entry "+filler+filler)), "module graph unavailable offline:"},
 		{errors.New("updates to go.mod needed"), "module graph unavailable offline:"},
 		{errors.New("unexpected token in go.mod"), "go list failed:"},
 	}

@@ -383,14 +383,14 @@ func executeDeclaredVerify(tCtx context.Context, cfg *stageConfig, dir string, b
 		return fmt.Errorf("%s: %w", declaredVerifyCommand, envErr)
 	}
 
-	_, runErr := cfg.run(runCtx, dir, "make", declaredVerifyTarget)
+	out, runErr := cfg.run(runCtx, dir, "make", declaredVerifyTarget)
 
 	if diffErr := verifyFolderFingerprints(cfg.repoDir, folders, beforeFPs); diffErr != nil {
 		return diffErr
 	}
 
 	if runErr != nil {
-		return declaredVerifyFailure(tCtx, bound, origin, runErr)
+		return declaredVerifyFailure(tCtx, bound, origin, out, runErr)
 	}
 	return nil
 }
