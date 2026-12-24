@@ -46,7 +46,10 @@ const (
 // (engineLauncherFile, #906). The "before merge-check gate" entries, one per language set with
 // and without checkpoint jobs, REUSE job, and tool-module scanner, are the renderings before the
 // pre-push merge-check gate refused merge commits dropping first-parent work
-// (Order: engine-dropped-hunk-gate-20261027).
+// (Order: engine-dropped-hunk-gate-20261027). The "govulncheck demanded without a module" entries,
+// one per language set with and without the REUSE job and the checkpoint jobs, are the renderings
+// whose pre-push security job refused a push from a repository without any go.mod wherever
+// govulncheck was not installed (#2251); the tool-module rendering had no such guard.
 var priorLefthookDigests = map[string]string{
 	"b42730d0163c379cbd04622339fd63bc3cd9715599f256c85c12ea94d19be984": "before docstrings job, governance jobs only",
 	"3b94e71702d2bbcdbedc9880ccc3d627895eb1251a437277842cea5b8a05f017": "before docstrings job, governance jobs only, checkpoint jobs",
@@ -166,6 +169,14 @@ var priorLefthookDigests = map[string]string{
 	"2681812cd4b8d0789f633cf4b154fa488fd097094082711b464a911b3bbe1a5f": "engine from PATH, Go and Rust jobs, checkpoint jobs",
 	"914f94f2ffc841524179447d91d30bc371703f17f01210a4815173bd03c4cc03": "engine from PATH, Go and Rust jobs, REUSE job",
 	"473316395ce9616099baf56df3d3cd399fbd2e961c5faa47150ee0483d7a685a": "engine from PATH, Go and Rust jobs, REUSE job, checkpoint jobs",
+	"9635bd8277da7b99723f2014ef318c79e93f6c275a07d3a53c0c78900185d5bc": "govulncheck demanded without a module, Go jobs",
+	"e4fc64d46ca3c0b185a1ad0f7f6e18401e6661ed861b2db38dee0c3b92d2ed81": "govulncheck demanded without a module, Go jobs, checkpoint jobs",
+	"9331936c47d641e5de808385b876c7666d822c4ed60cabbf0974870f0d6fd216": "govulncheck demanded without a module, Go jobs, REUSE job",
+	"08a25a0fde1c1d33aca38435566af2db40702f73566fc0b6d073ff6cfde9885c": "govulncheck demanded without a module, Go jobs, REUSE job, checkpoint jobs",
+	"f8e7f156c8aec7038849b9b58ee16976b1bb86fa8a1a1edcb7038e1fccfca322": "govulncheck demanded without a module, Go and Rust jobs",
+	"8bc8c3f25ad4edb8b73b99e4483f26cde5b389ec14d2ace6e88d4ddc4c872dcc": "govulncheck demanded without a module, Go and Rust jobs, checkpoint jobs",
+	"bac8a19622e776fad876af0ec4af3cfff7325007bd6c34844da74b3384f0aec1": "govulncheck demanded without a module, Go and Rust jobs, REUSE job",
+	"411467e88678cf0f74692832f08a59143a1fd9a03df3f35284bee7d1d79051f7": "govulncheck demanded without a module, Go and Rust jobs, REUSE job, checkpoint jobs",
 }
 
 // lefthookIdentity is what adoption concluded about an existing lefthook.yml.

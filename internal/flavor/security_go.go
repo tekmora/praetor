@@ -27,14 +27,17 @@ const (
 	gitleaksToolPackage = gitleaksModule
 )
 
-// GosecInstallGuide is the one install advice for a missing gosec (flavor tool lists, the gate's
-// security stage). A go install of gosec at any version, @latest included, resolves the
-// golang.org/x/tools its own go.mod names, below toolpins.XToolsFloor; only a module
-// that requires the floor raises it, so the advice names the tools module.
-const GosecInstallGuide = "go install -modfile=" + gomanifest.ToolModuleFile + " " + gosecToolPackage +
-	" (the tools module requires " + gosecModule + " " + toolpins.GosecVersion +
-	" and golang.org/x/tools " + toolpins.XToolsVersion +
-	" or later; a bare go install of gosec builds an x/tools too old for the go1.27.2 export data)"
+// GosecInstallGuide and GovulnInstallGuide are the one install command each for a missing
+// scanner (flavor tool lists, the gate's security stage, `security govuln`). Each runs in any
+// folder, outside a checkout with a tools module too, and installs the version toolpins holds.
+// The pinned gosec's own go.mod names a golang.org/x/tools at or above toolpins.XToolsFloor, so
+// no tools module has to raise it; an older gosec, or @latest of one, may build an x/tools that
+// cannot read current export data. TestScannerInstallHints_Positive_RunInAnEmptyFolder runs both
+// commands and reads the versions back.
+const (
+	GosecInstallGuide  = "go install " + gosecToolPackage + "@" + toolpins.GosecVersion
+	GovulnInstallGuide = "go install " + govulnToolPackage + "@" + toolpins.GovulnVersion
+)
 
 // ScannerInstallGuide uses the tools module only when it declares the selected scanner.
 func ScannerInstallGuide(repoPath, binary, fallback string) string {

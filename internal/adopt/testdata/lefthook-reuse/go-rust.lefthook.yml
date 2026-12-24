@@ -59,11 +59,7 @@ pre-push:
   parallel: false
   commands:
     security:
-      run: >-
-        if command -v govulncheck >/dev/null 2>&1; then sh
-        .config/lefthook/engine.sh security govuln; else echo govulncheck is not
-        installed, install it with go install
-        golang.org/x/vuln/cmd/govulncheck@latest >&2; exit 1; fi
+      run: sh .config/lefthook/engine.sh security govuln
     secrets:
       run: >-
         if command -v gitleaks >/dev/null 2>&1; then sh

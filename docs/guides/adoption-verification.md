@@ -1332,11 +1332,15 @@ and installs both commands from that module. Module selection raises the scanner
 `internal/toolpins/pins.go`; `TestGoSecurityVersionsMatchToolsModule` fails with an
 update instruction when Renovate moves the tools module without them.
 
-When the security stage finds no `gosec` on the workstation, it prints the same pinned form as
-its install advice (`flavor.GosecInstallGuide`, `internal/flavor/security_go.go`): install
-through the tools module, whose `golang.org/x/tools` is at least
-`toolpins.XToolsFloor`. A bare `go install` of `gosec@latest` selects an older
-x/tools, whose analyzer cannot read Go 1.27.2 export data and fails on every package.
+When the security stage finds no scanner on the workstation, its install advice is one command:
+through the repository's tools module where that declares the scanner, and otherwise
+`go install <package>@<version>` at the version in `internal/toolpins/pins.go`
+(`flavor.GovulnInstallGuide` and `flavor.GosecInstallGuide`,
+`internal/flavor/security_go.go`), which runs in any folder. The pinned gosec's own `go.mod` names
+a `golang.org/x/tools` at or above `toolpins.XToolsFloor`; an older gosec, such as the one
+`gosec@latest` once selected, cannot read Go 1.27.2 export data and fails on every package.
+`TestScannerInstallHints_Positive_RunInAnEmptyFolder` runs both commands and reads the built
+versions back; it needs the module proxy and skips with the reason without it.
 
 Praetor does not create or alter an adopter's tools module. A missing or partial tools module is
 the normal fallback case, so flavor apply still writes the workflow and flavor audit accepts it

@@ -128,33 +128,25 @@ func TestCargoJobs_Boundary_NestedManifestAndRustGlob(t *testing.T) {
 	}
 }
 
-// Boundary: a nested go.mod is discovered by the engine; a module without govulncheck installed
-// still fails the push with an install instruction, and no praetorctl fails closed.
-func TestGoModuleJobs_Boundary_NestedModuleAndMissingScanner(t *testing.T) {
+// Boundary (#2251): the job asks the engine wherever it runs, without a PATH check of its own,
+// so the engine alone decides whether a tracked module needs the scanner; a missing praetorctl
+// still fails closed.
+func TestGoModuleJobs_Boundary_ScannerLeftToTheEngine(t *testing.T) {
 	stubs, work := t.TempDir(), t.TempDir()
 	log := filepath.Join(work, "calls.log")
-	recordingStub(t, stubs, util.PraetorCLI, log, 0)
+	recordingStub(t, stubs, util.PraetorCLI, log, 2)
 	mustWrite(t, filepath.Join(work, "tooling", "go.mod"), "module example.com/tooling\n")
-	scannerStubs := t.TempDir()
-	recordingStub(t, scannerStubs, util.PraetorCLI, log, 0)
-	recordingStub(t, scannerStubs, "govulncheck", log, 0)
-	if out, code := runHookLine(t, "sh", goJobRun(t, "pre-push", "security"), scannerStubs, work); code != 0 {
-		t.Errorf("untracked nested module: exit %d, output %q", code, out)
+	run := goJobRun(t, "pre-push", "security")
+	if strings.Contains(run, "command -v") {
+		t.Errorf("the job checks PATH before the engine can look for a module: %q", run)
 	}
-	called := mustRead(t, log)
-	initGitTestRepo(t, work)
-	gitRunCmd(t, work, "add", "tooling/go.mod")
-	gitRunCmd(t, work, "commit", "-m", "nested module")
-	mustWrite(t, filepath.Join(work, "go.mod"), "module example.com/demo\n")
-	if out, code := runHookLine(t, "sh", goJobRun(t, "pre-push", "security"), stubs, work); code != 1 || !strings.Contains(out, "govulncheck is not installed") || !strings.Contains(out, "go install") {
-		t.Errorf("missing scanner: exit %d, output %q", code, out)
+	if out, code := runHookLine(t, "sh", run, stubs, work); code != 2 {
+		t.Errorf("engine refusal: exit %d, want 2, output %q", code, out)
 	}
-	if got := mustRead(t, log); got != called {
-		t.Errorf("the gate ran without govulncheck: %s", got)
+	if got := mustRead(t, log); got != util.PraetorCLI+" security govuln\n" {
+		t.Errorf("calls = %q", got)
 	}
-	scannerOnly := t.TempDir()
-	recordingStub(t, scannerOnly, "govulncheck", log, 0)
-	if out, code := runHookLine(t, "sh", goJobRun(t, "pre-push", "security"), scannerOnly, work); code != 1 || !strings.Contains(out, "neither praetorctl nor standardsctl") {
+	if out, code := runHookLine(t, "sh", run, t.TempDir(), work); code != 1 || !strings.Contains(out, "neither praetorctl nor standardsctl") {
 		t.Errorf("missing praetorctl: exit %d, output %q", code, out)
 	}
 }
@@ -205,7 +197,7 @@ func TestGoModuleJobs_Positive_ToolModuleGovulncheck(t *testing.T) {
 }
 
 // Positive (#1315): adoption inspects tools/go/go.mod and renders the go tool scanner form when
-// govulncheck is pinned, and the requiredToolGuard form otherwise.
+// govulncheck is pinned, and the engine's own scanner lookup otherwise (#2251).
 func TestAdopt_Positive_ToolModuleRendersGoToolSecurity(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -257,8 +249,8 @@ func TestAdopt_Positive_ToolModuleRendersGoToolSecurity(t *testing.T) {
 				if strings.Contains(content, "go tool") && strings.Contains(content, "govulncheck") {
 					t.Errorf("unexpected %q in lefthook.yml:\n%s", govulnToolScanner, content)
 				}
-				if !strings.Contains(content, "command -v govulncheck") || !strings.Contains(content, "exit 1") {
-					t.Errorf("expected failing PATH check in lefthook.yml:\n%s", content)
+				if strings.Contains(content, "command -v govulncheck") || !strings.Contains(content, "security govuln\n") {
+					t.Errorf("expected the unguarded security gate in lefthook.yml:\n%s", content)
 				}
 			}
 		})

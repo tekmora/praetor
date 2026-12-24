@@ -14,7 +14,6 @@ import (
 
 	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/forge"
-	"github.com/cordanaLLM/praetor/internal/govuln"
 	"github.com/cordanaLLM/praetor/internal/hisscatalog"
 	"github.com/cordanaLLM/praetor/internal/testsupport"
 	"github.com/cordanaLLM/praetor/internal/toolpins"
@@ -134,8 +133,8 @@ func TestEmittedHookFixturesMatchTheRendering(t *testing.T) {
 // commands in a Go repository and lefthook_identity.go sees the same jobs. The values that
 // changed since are the pre-commit audit, which now passes --offline (preCommitAuditArgs), the
 // pre-push gate, which now passes --admit-unsupported (prePushGateArgs), the pre-push security job,
-// which now runs the Go vulnerability gate (govulnGateArgs) and fails closed when govulncheck is
-// missing, and the two checkpoint jobs, which now
+// which now runs the Go vulnerability gate (govulnGateArgs), whose command refuses a module
+// without govulncheck (#2251), and the two checkpoint jobs, which now
 // start their interpreter through the launcher (lefthookPythonCommand); the unfolded renderings ran
 // the first two without, ran govulncheck ./... and named python3, and nothing else differs.
 //
@@ -168,7 +167,7 @@ func TestLefthookRendering_Positive_FoldsWithoutChangingValues(t *testing.T) {
 		if security["run"] != goModuleCommand("govulncheck", optionalToolCommand("govulncheck", "./...")) {
 			t.Fatalf("%s: the pre-push security job did not run govulncheck ./...: %v", name, security["run"])
 		}
-		security["run"] = requiredToolGuard(govuln.DefaultScanner, govulnInstallHint, lefthookGovernedCommand(govulnGateArgs))
+		security["run"] = lefthookGovernedCommand(govulnGateArgs)
 		decodedCommands(t, prior, "pre-push")["secrets"] = map[string]any{
 			"run": requiredToolGuard("gitleaks", gitleaksInstallHint, lefthookGovernedCommand("security secrets")),
 		}

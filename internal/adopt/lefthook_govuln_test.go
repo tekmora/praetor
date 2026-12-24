@@ -25,9 +25,10 @@ var plainGovulncheckRenderings = []struct {
 	{"plain-govulncheck-go-rust", map[string]string{"go.mod": goModMarker, "Cargo.toml": cargoTOMLBody}, lefthookJobLanguages},
 }
 
-// Positive (#778, #1315): every rendering holding Go jobs runs the Go vulnerability gate in its pre-push
-// security job, spelled from govulnGateArgs. When toolGovuln is declared, it runs govulncheck
-// through the tool module; otherwise it checks PATH and fails when missing.
+// Positive (#778, #1315, #2251): every rendering holding Go jobs runs the Go vulnerability gate in
+// its pre-push security job, spelled from govulnGateArgs. When toolGovuln is declared, it runs
+// govulncheck through the tool module; otherwise it names no scanner and checks no PATH, so the
+// engine decides whether a tracked module needs one.
 func TestLefthookSecurityJob_Positive_RunsTheVulnerabilityGate(t *testing.T) {
 	for _, languages := range lefthookLanguageSets {
 		for _, checkpoint := range []bool{false, true} {
@@ -54,13 +55,8 @@ func TestLefthookSecurityJob_Positive_RunsTheVulnerabilityGate(t *testing.T) {
 					if strings.Contains(run, "command -v govulncheck") {
 						t.Errorf("toolGovuln=true: security job checks PATH: %q", run)
 					}
-				} else {
-					if !strings.Contains(run, "sh "+engineLauncherFile+" "+govulnGateArgs+";") {
-						t.Errorf("toolGovuln=false: security job runs %q, want governed gate", run)
-					}
-					if !strings.Contains(run, "command -v govulncheck") || !strings.Contains(run, "exit 1") {
-						t.Errorf("toolGovuln=false: security job should fail when missing on PATH: %q", run)
-					}
+				} else if run != "sh "+engineLauncherFile+" "+govulnGateArgs {
+					t.Errorf("toolGovuln=false: security job runs %q, want the governed gate alone", run)
 				}
 			}
 		}

@@ -15,7 +15,6 @@ import (
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/gating"
 	"github.com/cordanaLLM/praetor/internal/gomanifest"
-	"github.com/cordanaLLM/praetor/internal/govuln"
 	"github.com/cordanaLLM/praetor/internal/hisscatalog"
 	"github.com/cordanaLLM/praetor/internal/lefthookconfig"
 	"github.com/cordanaLLM/praetor/internal/supplychain"
@@ -45,18 +44,18 @@ const (
 	// npm, Python) is admitted without a receipt, its unverified languages named, instead of every
 	// push being refused (#648); a Go or Cargo root is refused as before when its stages did not run.
 	prePushGateArgs = "gate run --path=. --" + gating.AdmitUnsupportedFlag
-	// govulnGateArgs is the Go vulnerability gate the generated pre-push security job runs where
-	// govulncheck is installed: govulncheck at symbol level, judged against the repository's
+	// govulnGateArgs is the Go vulnerability gate the generated pre-push security job runs:
+	// govulncheck at symbol level over every tracked module, judged against the repository's
 	// OpenVEX document (internal/govuln), the check the gate run's security stage makes. The job
-	// ran `govulncheck ./...` before, which failed on a called symbol only (#778).
+	// ran `govulncheck ./...` before, which failed on a called symbol only (#778). The command
+	// itself decides where the scanner is needed: without a tracked go.mod, or in a module without
+	// Go packages, it says the scan does not apply; elsewhere it refuses a missing govulncheck (#2251).
 	govulnGateArgs = "security govuln"
 	// toolGoModFile is the repository-relative path to the Go tool module that pins CLI tools.
 	toolGoModFile = gomanifest.ToolModuleFile
 	// govulnToolScanner is the scanner command that runs govulncheck through the repository's
 	// tool module.
 	govulnToolScanner = "go tool -modfile=" + toolGoModFile + " govulncheck"
-	// govulnInstallHint is the instruction printed when a declared tool is missing on PATH.
-	govulnInstallHint = "go install golang.org/x/vuln/cmd/govulncheck@latest"
 	// govulnModule is the module path of the Go vulnerability scanner.
 	govulnModule = "golang.org/x/vuln"
 	// govulnToolPackage is the package path run with go tool.
@@ -243,13 +242,11 @@ func lefthookPreCommitJobs(languages hisscatalog.Language) string {
 func lefthookPrePushJobs(shape lefthookShape) string {
 	jobs := ""
 	if shape.languages&hisscatalog.LanguageGo != 0 {
-		var command string
+		args := govulnGateArgs
 		if shape.toolGovuln {
-			command = lefthookGovernedCommand(govulnGateArgs + " -- " + govulnToolScanner)
-		} else {
-			command = requiredToolGuard(govuln.DefaultScanner, govulnInstallHint, lefthookGovernedCommand(govulnGateArgs))
+			args += " -- " + govulnToolScanner
 		}
-		jobs += "    security:\n" + lefthookRun(command)
+		jobs += "    security:\n" + lefthookRun(lefthookGovernedCommand(args))
 	}
 	secretsCmd := requiredToolGuard("gitleaks", gitleaksInstallHint, lefthookGovernedCommand("security secrets"))
 	docstringsCmd := lefthookGovernedCommand("docstrings check --pre-push")

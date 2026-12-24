@@ -363,7 +363,8 @@ func xtoolsMeetsFloor(t *testing.T, version string) bool {
 }
 
 // TestGoSecurityXToolsVersionMeetsTheExportDataFloor: the pinned golang.org/x/tools is at or above
-// the floor, and the one gosec install guide names the tools module and both pins, never @latest.
+// the floor, and each install guide names its pinned version, never @latest or a tools module
+// only the engine's checkout holds.
 func TestGoSecurityXToolsVersionMeetsTheExportDataFloor(t *testing.T) {
 	for version, want := range map[string]bool{"v0.49.0": false, toolpins.XToolsFloor: true, "v0.52.0": true} {
 		if got := xtoolsMeetsFloor(t, version); got != want {
@@ -374,14 +375,12 @@ func TestGoSecurityXToolsVersionMeetsTheExportDataFloor(t *testing.T) {
 		t.Errorf("toolpins.XToolsVersion %s is below the floor %s: gosec cannot read go1.27.2 export data",
 			toolpins.XToolsVersion, toolpins.XToolsFloor)
 	}
-	guide := flavor.GosecInstallGuide
-	for _, want := range []string{"-modfile=" + gomanifest.ToolModuleFile, toolpins.GosecVersion, "golang.org/x/tools " + toolpins.XToolsVersion} {
-		if !strings.Contains(guide, want) {
-			t.Errorf("gosec install guide lacks %q: %s", want, guide)
+	for guide, version := range map[string]string{
+		flavor.GosecInstallGuide: toolpins.GosecVersion, flavor.GovulnInstallGuide: toolpins.GovulnVersion,
+	} {
+		if !strings.HasSuffix(guide, "@"+version) || strings.Contains(guide, "-modfile") {
+			t.Errorf("install guide %q does not install %s from any folder", guide, version)
 		}
-	}
-	if strings.Contains(guide, "@latest") {
-		t.Errorf("gosec install guide installs @latest: %s", guide)
 	}
 }
 

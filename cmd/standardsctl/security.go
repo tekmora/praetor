@@ -11,10 +11,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/cordanaLLM/praetor/internal/flavor"
 	"github.com/cordanaLLM/praetor/internal/gating"
 	"github.com/cordanaLLM/praetor/internal/govuln"
 	"github.com/cordanaLLM/praetor/internal/secretscan"
@@ -235,7 +237,7 @@ func reportGovulnModule(ctx context.Context, root, module string, scanner []stri
 	report, err := govuln.Check(ctx, govuln.Options{Dir: dir, VEXRoot: root, Scanner: scanner, Run: run})
 	elapsed := time.Since(start).Round(time.Millisecond)
 	if err != nil {
-		writeErr := writeWithStatus(stderr, fmt.Sprintf("govuln: %s: no verdict: %s (%v)\n", module, err, elapsed), 0)
+		writeErr := writeWithStatus(stderr, fmt.Sprintf("govuln: %s: no verdict: %s (%v)\n%s", module, err, elapsed, installAdvice(root, scanner, err)), 0)
 		return govulnIncompleteExit, writeErr
 	}
 	if report.Failed() {
@@ -249,6 +251,18 @@ func reportGovulnModule(ctx context.Context, root, module string, scanner []stri
 	notes := prefixedLines("govuln: ", report.Lines(true)) + prefixedLines("govuln: note: ", report.UnusedLines())
 	text := notes + fmt.Sprintf("govuln: PASS: %s (module: %s, elapsed: %v)\n", report.Summary(), module, elapsed)
 	return 0, writeWithStatus(stdout, text, 0)
+}
+
+// installAdvice names the default scanner and how to install it where it is not on PATH, with the
+// command on a line of its own; "" for any other failure. The generated pre-push job leaves that
+// refusal to this command, which needs the scanner only where Git tracks Go packages (#2251).
+func installAdvice(root string, scanner []string, err error) string {
+	byName := len(scanner) == 0 || (len(scanner) == 1 && scanner[0] == govuln.DefaultScanner)
+	if !byName || !errors.Is(err, exec.ErrNotFound) {
+		return ""
+	}
+	return "govuln: " + govuln.DefaultScanner + " is not installed. Install it, in the directory of this run, with:\n" +
+		flavor.ScannerInstallGuide(root, govuln.DefaultScanner, flavor.GovulnInstallGuide) + "\n"
 }
 
 // moduleCacheRetry reports at most one retry note per module, including failed retries

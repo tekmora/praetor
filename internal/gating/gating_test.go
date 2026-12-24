@@ -477,7 +477,7 @@ type scannerRestoreCase struct{ binary, pkg, fallback string }
 func TestRequireScannerRestore_3D(t *testing.T) {
 	for _, pinned := range []bool{true, false} {
 		for _, scanner := range []scannerRestoreCase{
-			{"govulncheck", "golang.org/x/vuln/cmd/govulncheck", "go install golang.org/x/vuln/cmd/govulncheck@latest"},
+			{"govulncheck", "golang.org/x/vuln/cmd/govulncheck", flavor.GovulnInstallGuide},
 			{"gosec", "github.com/securego/gosec/v2/cmd/gosec", flavor.GosecInstallGuide},
 		} {
 			t.Run(fmt.Sprintf("%s/pinned=%v", scanner.binary, pinned), func(t *testing.T) {

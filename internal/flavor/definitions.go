@@ -120,10 +120,11 @@ func (f *GoServiceFlavor) RequiredSettings() []SettingItem {
 	}
 }
 
+// RequiredToolchains lists the binaries a Go service needs on PATH, each with the way to install it.
 func (f *GoServiceFlavor) RequiredToolchains() []ToolchainItem {
 	return []ToolchainItem{
 		{Binary: "go", Purpose: "Go Compiler & Toolchain", InstallGuide: "https://golang.org/dl/"},
-		{Binary: "govulncheck", Purpose: "Go vulnerability detection", InstallGuide: "go install golang.org/x/vuln/cmd/govulncheck@latest"},
+		{Binary: "govulncheck", Purpose: "Go vulnerability detection", InstallGuide: GovulnInstallGuide},
 		{Binary: "gosec", Purpose: "Go AST security scanner", InstallGuide: GosecInstallGuide},
 		{Binary: "golangci-lint", Purpose: "Go unified linter", InstallGuide: "go tool -modfile=tools/lint/go.mod golangci-lint run --allow-serial-runners"},
 	}
@@ -160,10 +161,11 @@ func (f *GoLibraryFlavor) RequiredSettings() []SettingItem {
 	}
 }
 
+// RequiredToolchains lists the binaries a Go library needs on PATH, each with the way to install it.
 func (f *GoLibraryFlavor) RequiredToolchains() []ToolchainItem {
 	return []ToolchainItem{
 		{Binary: "go", Purpose: "Go Compiler & Toolchain", InstallGuide: "https://golang.org/dl/"},
-		{Binary: "govulncheck", Purpose: "Go vulnerability detection", InstallGuide: "go install golang.org/x/vuln/cmd/govulncheck@latest"},
+		{Binary: "govulncheck", Purpose: "Go vulnerability detection", InstallGuide: GovulnInstallGuide},
 		{Binary: "gosec", Purpose: "Go AST security scanner", InstallGuide: GosecInstallGuide},
 	}
 }

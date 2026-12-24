@@ -624,7 +624,7 @@ func runGoSecurity(ctx context.Context, cfg *stageConfig) (string, error) {
 		return "", skipped("dry run: govulncheck and gosec not run")
 	}
 
-	if err := requireScanner(cfg, govuln.DefaultScanner, "go install golang.org/x/vuln/cmd/govulncheck@latest"); err != nil {
+	if err := requireScanner(cfg, govuln.DefaultScanner, flavor.GovulnInstallGuide); err != nil {
 		return "", err
 	}
 	if err := requireScanner(cfg, "gosec", flavor.GosecInstallGuide); err != nil {
