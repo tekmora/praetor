@@ -742,9 +742,10 @@ func gitAnsweredMissingRemote(ctx context.Context, err error) bool {
 
 // GitAnsweredUnset reports whether err is git's answer that a requested key or ref is unset
 // (exit status 1) rather than a read that did not complete. A context that ended during the
-// call is never an answer, whatever status the stopped process reported.
+// call is never an answer, whatever status the stopped process reported: ctx, or the call's
+// own time limit, which err then carries. Windows ends a stopped process with status 1.
 func GitAnsweredUnset(ctx context.Context, err error) bool {
-	if ctx != nil && ctx.Err() != nil {
+	if ctx != nil && ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return false
 	}
 	var exitErr *exec.ExitError

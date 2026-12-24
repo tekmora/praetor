@@ -248,7 +248,7 @@ func TestSignatureStart_Bounds(t *testing.T) {
 }
 
 // TestSource_GoAndLiterals: a Go function starts at its func keyword already, and parentheses in literals and comments are no
-// part of a declaration.
+// part of a declaration. A comment behind a literal in a ${...} documents the function below it.
 func TestSource_GoAndLiterals(t *testing.T) {
 	for _, tc := range []struct {
 		file, source string
@@ -258,6 +258,7 @@ func TestSource_GoAndLiterals(t *testing.T) {
 		{"a.go", "package a\n\n// d\nvar x = f(1)\nfunc A(\n\ta int,\n) {\n}\n", 0},
 		{"a.c", "/* d */\nint bar(const char *a, /* ) */\n        char b)\n{\n}\n", 1},
 		{"a.kt", "// d\nfun a(\n  x: String = \")(\",\n) {\n}\n", 1},
+		{"a.ts", "const p = `${(() => {\n  const K = 'k'\n  // d\n  function f(\n    a,\n  ) {\n  }\n})()}`\n", 1},
 	} {
 		if covered, counted := coveredIn(t, tc.file, tc.source); covered != tc.want || counted != 1 {
 			t.Errorf("%s: %d of %d covered, want %d:\n%s", tc.file, covered, counted, tc.want, tc.source)
@@ -361,8 +362,8 @@ func TestStartsDeclaration(t *testing.T) {
 			"let a = /* later */": false, "a => ": false, "f(": false, "[": false, "a ?": false, "b:": false, "a &&": false, "a ||": false, "a +": false,
 			"a -": false, "a *": false, "a /": false, "a <": false, "a.": false, "a++": true, "a--": true, "class A extends": false, "class A implements": false,
 			"import * as a from 'b'": true, "let a = // b = c": false, "let a = /* b = c */": false, "let a = \"\" // b=": true, "a[\"x=y\"] = \"z\"": true,
-			"a[\"x=y\"] = // z=\"z\"": false, "a = b = \"\"": true, "x = 1;\n#error =": false, "#error = 'a'": true, "a" + strings.Repeat("=", maxEqualsSigns) + " \"\"": true,
-			"a" + strings.Repeat("=", maxEqualsSigns+1) + " \"\"": false,
+			"a[\"x=y\"] = // z=\"z\"": false, "a = b = \"\"": true, "x = 1;\n#error =": false, "#error = 'a'": true, "a" + strings.Repeat("=", 80) + " \"\"": true,
+			"let a = /* b */ 'c'": true, "let a = 'b' /* c */": true, "/* a\n*/ let b = 'c'": true, "`a\nb` + c = 'd'": true, "let a = `b\n${c}`": true, "let a = `b\nc`": true, "'use strict'": true,
 		},
 		"kotlin": {"val a: Int?": true, "val a: List<Int>?": true, "import a.b.*": true, "val a =": false, "a ?": false, "val t = \"x\"": true, "a * ": false},
 		"swift":  {"var a: [Int]?": true, "#if DEBUG": true, "let a =\n#if DEBUG": false, "let a =": false},
@@ -370,7 +371,8 @@ func TestStartsDeclaration(t *testing.T) {
 		for text, want := range lines {
 			raw := strings.Split(text, "\n")
 			rel := "a." + map[string]string{"cpp": "cpp", "javascript": "js", "kotlin": "kt", "swift": "swift"}[language]
-			if got := startsDeclaration(language, rel, hiss.CodeLines(rel, raw), raw); got != want {
+			code, literal := hiss.CodeLines(rel, raw)
+			if got := startsDeclaration(language, code, literal); got != want {
 				t.Errorf("%s: %q complete: %v, want %v", language, text, got, want)
 			}
 		}

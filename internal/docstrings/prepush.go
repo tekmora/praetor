@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/forge"
@@ -21,8 +22,10 @@ const (
 	maxPrePushLines     = 4096
 	maxPrePushLineBytes = 4096
 	maxLsRemoteLines    = 64
+	maxLandedBases      = 16
 	prePushReadTimeout  = 30 * time.Second
 	defaultRemoteName   = "origin"
+	checkpointPrefix    = "checkpoint/"
 )
 
 // PrePushUpdate represents one non-delete ref update line from git's pre-push stdin protocol.
@@ -45,13 +48,51 @@ func DefaultBaseRef(ctx context.Context, repoDir, remote string) (string, string
 		remote = defaultRemoteName
 	}
 	if branch := remoteDefaultBranch(ctx, repoDir, remote); branch != "" {
-		return remote + "/" + branch, "remote", nil
+		return remote + "/" + branch, remoteAnswer, nil
 	}
 	branch, err := forge.RepositoryDefaultBranch(ctx, repoDir, nil)
 	if err != nil {
 		return "", "", fmt.Errorf("resolve default branch: %w", err)
 	}
 	return remote + "/" + branch, "local", nil
+}
+
+// remoteAnswer marks a default branch that the remote itself named. Any other one is read from the local copies and may be stale.
+const remoteAnswer = "remote"
+
+// DefaultRef is the default branch as <remote>/<branch>, with the answer that named it ("remote" or "local").
+type DefaultRef struct{ Name, Source string }
+
+// tracking is the full name of the remote-tracking branch, so that no local branch or tag of the same short name takes its place.
+func (d DefaultRef) tracking() string { return "refs/remotes/" + d.Name }
+
+// direct returns the full name of the tracking branch of d when a merge base with it may take work out of the count. It refuses what
+// the pre-push hook of this repository refuses as a base (new_branch_base, pin_target and target_default_ref in
+// .config/lefthook/scripts/hooks.py): a symbolic ref, which can stand for any history, and a checkpoint branch, whose commits have
+// passed no strict gate.
+func (d DefaultRef) direct(ctx context.Context, repoDir string) (string, error) {
+	ref := d.tracking()
+	if _, branch, _ := strings.Cut(d.Name, "/"); strings.HasPrefix(branch, checkpointPrefix) {
+		return "", fmt.Errorf("%s is a checkpoint branch", ref)
+	}
+	// git answers 0 with the target for a symbolic ref, and 1 for a ref of its own and for one that is not there.
+	target, err := readGit(ctx, repoDir, "symbolic-ref", "--quiet", "--", ref)
+	switch {
+	case err == nil:
+		return "", fmt.Errorf("%s is a symbolic ref to %s", ref, target)
+	case !util.GitAnsweredUnset(ctx, err):
+		return "", fmt.Errorf("symbolic ref %s not read: %w", ref, err)
+	}
+	return ref, nil
+}
+
+// AskDefaultRef returns a function that asks remote for its default branch at the first call and keeps the answer. All ranges of one push
+// share it, because a remote that does not answer costs the whole limit of a read each time.
+func AskDefaultRef(ctx context.Context, repoDir, remote string) func() (DefaultRef, error) {
+	return sync.OnceValues(func() (DefaultRef, error) {
+		name, source, err := DefaultBaseRef(ctx, repoDir, remote)
+		return DefaultRef{Name: name, Source: source}, err
+	})
 }
 
 // remoteDefaultBranch queries <remote>'s symbolic HEAD via `git ls-remote --symref <remote> HEAD`,
@@ -179,30 +220,121 @@ func isZeroOID(oid string) bool {
 	return true
 }
 
-// ResolvePrePushBase resolves the base commit OID for a pushed update or returns a skip reason.
-func ResolvePrePushBase(ctx context.Context, repoDir, remote, localOID, remoteOID string) (string, string) {
-	if !isZeroOID(remoteOID) && isAncestorCommit(ctx, repoDir, remoteOID, localOID) {
-		return remoteOID, ""
+// ResolvePrePushBase resolves the base commit OID for a pushed update or returns a skip reason. The replaced remote head is the base when
+// git answers that the new head holds it. A new branch, a rewritten one and a question that git did not answer take the merge base with
+// the default branch instead: a range from there leaves out only what the default branch holds. defaultRef is called in those cases only.
+func ResolvePrePushBase(ctx context.Context, repoDir, localOID, remoteOID string, defaultRef func() (DefaultRef, error)) (string, string) {
+	var unread string
+	if !isZeroOID(remoteOID) {
+		held, err := isAncestorCommit(ctx, repoDir, remoteOID, localOID)
+		if held {
+			return remoteOID, ""
+		}
+		if err != nil {
+			unread = "; " + err.Error()
+		}
 	}
-	defaultRef, source, err := DefaultBaseRef(ctx, repoDir, remote)
+	base, reason := defaultBase(ctx, repoDir, localOID, defaultRef)
+	if base == "" {
+		reason += unread
+	}
+	return base, reason
+}
+
+// defaultBase returns the merge base of localOID with the default branch, or "" and why there is none.
+func defaultBase(ctx context.Context, repoDir, localOID string, defaultRef func() (DefaultRef, error)) (string, string) {
+	ref, err := defaultRef()
 	if err != nil {
 		return "", err.Error()
 	}
-	gitCtx, cancel := context.WithTimeout(ctx, gitReadTimeout)
-	defer cancel()
-	out, err := util.RunGit(gitCtx, repoDir, "merge-base", localOID, defaultRef)
-	if err != nil || strings.TrimSpace(out) == "" {
-		return "", fmt.Sprintf("no merge base with %s (%s)", defaultRef, source)
+	out, err := readGit(ctx, repoDir, "merge-base", localOID, ref.tracking())
+	if err != nil || out == "" {
+		return "", noMergeBase(ctx, fmt.Sprintf("no merge base with %s (%s)", ref.Name, ref.Source), err)
 	}
-	return strings.TrimSpace(out), ""
+	return out, ""
 }
 
-// isAncestorCommit reports whether ancestor is a local commit reachable from oid. A force push
-// of rewritten history leaves the old remote head unreachable; diffing against it would count
-// every commit the rebase picked up, so the caller falls back to the merge base instead.
-func isAncestorCommit(ctx context.Context, repoDir, ancestor, oid string) bool {
+// noMergeBase completes the reason why git gave no merge base. A read that failed is named, so it does not pass for two histories
+// without a common commit.
+func noMergeBase(ctx context.Context, reason string, err error) string {
+	if err == nil || util.GitAnsweredUnset(ctx, err) {
+		return reason
+	}
+	return fmt.Sprintf("%s: %v", reason, err)
+}
+
+// LandedMerge returns what base..head holds from a merge of the default branch: base as the old head of the range, and every merge base
+// of head and the default branch. It does so when the range holds a commit that remote already has and base lacks one of those merge bases.
+// A range of new commits alone returns the zero value, and defaultRef, which asks the remote, is not called for it. The note names the
+// reason when the merge bases stay unknown, the tracking branch may not vouch for them (direct) or git does not answer whether base holds
+// one of them; every changed function of the range counts then.
+func LandedMerge(ctx context.Context, repoDir, remote, base, head string, defaultRef func() (DefaultRef, error)) (Landed, string) {
+	bases, note := landedBases(ctx, repoDir, remote, base, head, defaultRef)
+	for _, merged := range bases {
+		held, err := isAncestorCommit(ctx, repoDir, merged, base)
+		if err != nil {
+			return Landed{}, err.Error()
+		}
+		if !held {
+			return Landed{Old: base, Defaults: bases}, ""
+		}
+	}
+	return Landed{}, note
+}
+
+// landedBases returns every merge base of head and the default branch when base..head holds a commit that remote already has, and the
+// reason when they stay unknown or are not to be trusted.
+func landedBases(ctx context.Context, repoDir, remote, base, head string, defaultRef func() (DefaultRef, error)) (bases []string, note string) {
+	all, err := readGit(ctx, repoDir, "rev-list", "--count", base+".."+head)
+	if err != nil {
+		return nil, fmt.Sprintf("commits of the range unknown: %v", err)
+	}
+	own, err := readGit(ctx, repoDir, "rev-list", "--count", base+".."+head, "--not", "--remotes="+remote)
+	if err != nil {
+		return nil, fmt.Sprintf("new commits of the range unknown: %v", err)
+	}
+	if strings.TrimSpace(all) == strings.TrimSpace(own) {
+		return nil, ""
+	}
+	ref, err := defaultRef()
+	if err != nil {
+		return nil, err.Error()
+	}
+	if ref.Source != remoteAnswer {
+		return nil, remote + " did not name its default branch"
+	}
+	tracking, err := ref.direct(ctx, repoDir)
+	if err != nil {
+		return nil, err.Error()
+	}
+	out, err := readGit(ctx, repoDir, "merge-base", "--all", head, tracking)
+	bases = strings.Fields(out)
+	if err != nil || len(bases) == 0 {
+		return nil, noMergeBase(ctx, "no merge base with "+ref.Name, err)
+	}
+	if len(bases) > maxLandedBases {
+		return nil, fmt.Sprintf("%d merge bases with %s, more than %d", len(bases), ref.Name, maxLandedBases)
+	}
+	return bases, ""
+}
+
+// readGit runs one local git command with a time limit of its own, so a slow answer of the remote before it takes nothing from it.
+func readGit(ctx context.Context, repoDir string, args ...string) (string, error) {
 	gitCtx, cancel := context.WithTimeout(ctx, gitReadTimeout)
 	defer cancel()
-	_, err := util.RunGit(gitCtx, repoDir, "merge-base", "--is-ancestor", ancestor, oid)
-	return err == nil
+	return util.RunGit(gitCtx, repoDir, args...)
+}
+
+// isAncestorCommit tells whether ancestor is a commit reachable from oid, as git answers it: exit status 0 for yes, 1 for no. Every other
+// end is no answer and comes back as an error that names the question: a commit that is not held here, such as the remote head that a
+// force push replaces, a failed read and a time limit.
+func isAncestorCommit(ctx context.Context, repoDir, ancestor, oid string) (bool, error) {
+	_, err := readGit(ctx, repoDir, "merge-base", "--is-ancestor", ancestor, oid)
+	switch {
+	case err == nil:
+		return true, nil
+	case util.GitAnsweredUnset(ctx, err):
+		return false, nil
+	}
+	return false, fmt.Errorf("whether %s is in %s not read: %w", ancestor, oid, err)
 }

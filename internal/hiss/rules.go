@@ -216,6 +216,10 @@ type literalStripper struct {
 	// substitutions holds, per open ${...} of a template literal, the depth of the braces the
 	// substitution's own code opened, so its closing brace is told apart from theirs.
 	substitutions []int
+	// literalLast tells whether the line read last ends on a literal that is closed there: what is
+	// left of such a line ends on the sign in front of the literal, or is blank. A line of the code
+	// in a ${...} counts like any other; one that ends on the ${ itself ends on code.
+	literalLast bool
 }
 
 // open reports whether a multi-line span is still open: a comment, a string or a template
@@ -228,6 +232,7 @@ func (s *literalStripper) open() bool {
 // cross-line state. Each line must be passed exactly once and in order.
 func (s *literalStripper) strip(line string) string {
 	var b strings.Builder
+	s.literalLast = false
 	for i := 0; i < len(line); {
 		if s.fence != "" {
 			i = s.consumeFence(line, i)
@@ -239,13 +244,19 @@ func (s *literalStripper) strip(line string) string {
 		}
 		if strings.HasPrefix(line[i:], s.syn.lineComment) {
 			if !s.urlAt(line, i) {
-				return b.String()
+				break
 			}
 			i += len(s.syn.lineComment)
 			continue
 		}
-		i = s.copyOne(line, i, &b)
+		copied := b.Len()
+		next := s.copyOne(line, i, &b)
+		if blank := line[i] == ' ' || line[i] == '\t'; !blank {
+			s.literalLast = b.Len() == copied
+		}
+		i = next
 	}
+	s.literalLast = s.literalLast && (s.fence == "" || s.fence == blockCommentClose)
 	return b.String()
 }
 
@@ -255,6 +266,7 @@ func (s *literalStripper) strip(line string) string {
 // ends with this line unless the line ends in a backslash too, so a string the stripper
 // misreads can never hold the rest of the file.
 func (s *literalStripper) consumeFence(line string, i int) int {
+	s.literalLast = s.literalLast || s.fence != blockCommentClose
 	if s.fence == templateFence {
 		return s.consumeTemplate(line, i)
 	}
@@ -279,7 +291,7 @@ func (s *literalStripper) openFence(line string, i int) (int, bool) {
 	if s.syn.tripleQuotes {
 		for _, fence := range []string{`"""`, `'''`} {
 			if strings.HasPrefix(line[i:], fence) {
-				s.fence = fence
+				s.fence, s.literalLast = fence, true
 				return i + len(fence), true
 			}
 		}
@@ -289,7 +301,7 @@ func (s *literalStripper) openFence(line string, i int) (int, bool) {
 		return i + 2, true
 	}
 	if s.syn.templates && line[i] == '`' {
-		s.fence = templateFence
+		s.fence, s.literalLast = templateFence, true
 		return i + 1, true
 	}
 	return i, false
@@ -307,7 +319,7 @@ func (s *literalStripper) consumeTemplate(line string, i int) int {
 			s.fence = ""
 			return j + 1
 		case strings.HasPrefix(line[j:], "${") && len(s.substitutions) < maxTemplateNesting:
-			s.fence = ""
+			s.fence, s.literalLast = "", false
 			s.substitutions = append(s.substitutions, 0)
 			return j + 2
 		}

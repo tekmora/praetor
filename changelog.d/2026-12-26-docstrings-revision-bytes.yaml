@@ -1,0 +1,2 @@
+type: fixed
+title: "The docstring check of a revision reads each file as git holds it, so a changed function below leading blank lines is counted"

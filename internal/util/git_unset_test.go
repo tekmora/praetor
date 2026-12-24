@@ -74,6 +74,8 @@ func TestGitAnsweredUnset_Positive_MissingKeyUnderLiveContext(t *testing.T) {
 	}
 }
 
+// TestGitAnsweredUnset_Boundary_ContextAndWrapping: exit status 1 is an answer through wrapping and with no context, and never once a context
+// has ended, the caller's or the call's own.
 func TestGitAnsweredUnset_Boundary_ContextAndWrapping(t *testing.T) {
 	err1 := gitExitError(t, gitUnsetDir(t), 1, missingKeyArgs...)
 	var nilCtx context.Context
@@ -92,6 +94,13 @@ func TestGitAnsweredUnset_Boundary_ContextAndWrapping(t *testing.T) {
 	defer cancelExpired()
 	if GitAnsweredUnset(expired, err1) {
 		t.Error("an expired context is never an answer, whatever the exit status")
+	}
+	// A call with a time limit of its own reports it in its error while the context of the caller lives on. Windows ends the stopped
+	// process with status 1, so the status alone would read as an answer.
+	for _, ended := range []error{context.DeadlineExceeded, context.Canceled} {
+		if GitAnsweredUnset(context.Background(), errors.Join(err1, ended)) {
+			t.Errorf("a call stopped by its own context (%v) is never an answer", ended)
+		}
 	}
 }
 
