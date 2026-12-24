@@ -140,7 +140,7 @@ func TestRenovateIgnorePositiveDeclaresManagedFilesOnce(t *testing.T) {
 		t.Fatalf("members %v, want %v", memberNames(root), want)
 	}
 	if limit, _ := root.Get("prConcurrentLimit"); string(limit) != "1.50e1" || len(rules) != 3 ||
-		!sameJSON(rules[0], jsontext.Value(`{"matchManagers":["github-actions"],"pinDigests":true}`)) {
+		!clientjson.SameValue(rules[0], jsontext.Value(`{"matchManagers":["github-actions"],"pinDigests":true}`)) {
 		t.Fatalf("adopter settings changed:\n%s", first)
 	}
 	if detail := findActionDetail(report.ActionDetails, "renovate.json"); !strings.Contains(detail, "Declared the Praetor-managed files") {
@@ -371,7 +371,7 @@ func TestMergeRenovateRule(t *testing.T) {
 	out, _, changed, err := mergeRenovateRule(ctx, data, []string{"new.yml"})
 	if _, managed, rules := renovateTestRules(t, string(out)); err != nil || !changed || len(rules) != 2 ||
 		len(managed) != 1 || managed[0].Enabled || !slices.Equal(managed[0].MatchFileNames, []string{"new.yml"}) ||
-		!sameJSON(rules[1], jsontext.Value(own)) {
+		!clientjson.SameValue(rules[1], jsontext.Value(own)) {
 		t.Fatalf("stale entry not replaced in place: changed=%v err=%v\n%s", changed, err, out)
 	}
 	out, _, changed, err = mergeRenovateRule(ctx, data, nil)
@@ -464,7 +464,7 @@ func TestRenovateIgnorePositiveAcceptsAnEquivalentAdopterRule(t *testing.T) {
 	}
 	got := mustRead(t, path)
 	if _, own, rules := renovateTestRules(t, got); len(own) != 0 || len(rules) != 3 ||
-		!sameJSON(rules[0], jsontext.Value(adopterOwnRenovateRule)) || !sameJSON(rules[1], jsontext.Value(equivalentRenovateRule)) {
+		!clientjson.SameValue(rules[0], jsontext.Value(adopterOwnRenovateRule)) || !clientjson.SameValue(rules[1], jsontext.Value(equivalentRenovateRule)) {
 		t.Fatalf("managed entry not removed, or an adopter rule changed:\n%s", got)
 	}
 	if detail := findActionDetail(report.ActionDetails, "renovate.json"); !strings.Contains(detail, "own rules already disable Renovate for every Praetor-managed file") {
@@ -495,7 +495,7 @@ func TestRenovateIgnoreNegativeDeclaresOnlyUncoveredPaths(t *testing.T) {
 	if len(managed) != 1 || managed[0].Enabled || !slices.Equal(managed[0].MatchFileNames, uncovered) {
 		t.Fatalf("want one disabled entry over the uncovered workflows, gate and bundle only, got %+v\n%s", managed, got)
 	}
-	if len(rules) != 4 || !sameJSON(rules[0], jsontext.Value(adopterOwnRenovateRule)) || !sameJSON(rules[1], jsontext.Value(partial)) {
+	if len(rules) != 4 || !clientjson.SameValue(rules[0], jsontext.Value(adopterOwnRenovateRule)) || !clientjson.SameValue(rules[1], jsontext.Value(partial)) {
 		t.Fatalf("adopter rules reordered or changed:\n%s", got)
 	}
 	if detail := findActionDetail(report.ActionDetails, "renovate.json"); !strings.Contains(detail, fmt.Sprintf("the %d of %d Praetor-managed files", len(uncovered), len(withBundleFixturePaths(renovateManagedFixturePaths)))) {

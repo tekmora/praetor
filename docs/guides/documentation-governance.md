@@ -747,10 +747,13 @@ tells the adopter's Renovate to leave the managed files alone
   an escape is not counted. No later rule sets `enabled` to anything but
   `false`, since Renovate applies `packageRules` in order. A rule adoption
   cannot read this way costs a redundant entry, never an unprotected file.
-- Every other member and entry keeps its order and value. The file is
-  re-indented with two spaces when the entry is added or changed; an entry
-  already present, however formatted, leaves the file untouched, so a formatter
-  and adoption do not take turns rewriting it.
+- Adoption writes its own entries and no other byte: indentation, member order,
+  one-line arrays, string escapes, line ends and the final newline stay as
+  written (`clientjson.ReplaceArray`). An entry of the same members changes only
+  in the values that differ; a new entry follows the last one in the file's own
+  indentation. An entry already equal in value, however formatted, leaves the
+  file untouched, so a formatter and adoption do not take turns rewriting it
+  (`TestRenovatePinRepairKeepsAdopterFormat`).
 - A file it cannot read or rewrite without risking the adopter's settings is
   reported with the entry to add by hand and left byte for byte, and adoption
   goes on with its other steps: a symbolic link, a directory or other
@@ -1220,6 +1223,13 @@ engine rule. Adoption reports an unsafe configuration and leaves its bytes intac
 of reordering adopter rules. The engine repository itself is exempt by its Go module
 identity, and audit prints `[SKIP]`. A repository without Renovate configuration prints a
 stated `[PASS]` and receives no new configuration.
+
+The same gate judges the workflow pin manager that adoption adds beside that entry
+([workflow engine pins](../adoption.md#renovate-manager-for-workflow-engine-pins)). Where the
+configuration holds the manager, it has to match what the auditing engine writes; audit
+names the file, each member that differs, with both values where they are plain strings, and the
+repair. A repository whose pins are all proven to be other engine builds than the auditing one gets
+a `[WARN]` instead, since nothing in it changed. A configuration without the manager is not judged.
 
 Discovery and rewrite safety follow the existing `renovate-ignore` rules above. A
 configuration that requires manual editing receives the entries to add. After editing,

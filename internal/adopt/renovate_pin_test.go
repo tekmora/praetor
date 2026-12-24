@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cordanaLLM/praetor/internal/clientjson"
 	"github.com/cordanaLLM/praetor/internal/testsupport"
 )
 
@@ -35,7 +36,7 @@ func TestRenovateWorkflowPinManager(t *testing.T) {
 	before := mustRead(t, filepath.Join(root, "renovate.json"))
 	manager := onlyPinManager(t, before)
 	if manager.CustomType != "regex" || manager.DatasourceTemplate != "git-refs" || manager.CurrentValueTemplate != "main" ||
-		manager.PackageNameTemplate != "https://github.com/cordanaLLM/praetor" || manager.DepNameTemplate == "cordanaLLM/praetor" {
+		manager.PackageNameTemplate != currentPinAddress || manager.DepNameTemplate == "cordanaLLM/praetor" {
 		t.Fatalf("manager cannot update the pin independently of engine suppression: %+v", manager)
 	}
 	if warnings := strings.Join(s.report.Warnings, "\n"); !strings.Contains(warnings, "renovate-engine-branch:") {
@@ -136,7 +137,7 @@ func TestRenovatePinManagerPreservesAdopterManager(t *testing.T) {
 	if err := json.Unmarshal(merged, &config); err != nil {
 		t.Fatal(err)
 	}
-	if len(config.CustomManagers) != 2 || !sameJSON(config.CustomManagers[0], jsontext.Value(own)) {
+	if len(config.CustomManagers) != 2 || !clientjson.SameValue(config.CustomManagers[0], jsontext.Value(own)) {
 		t.Fatal("adopter manager changed")
 	}
 }
@@ -168,7 +169,7 @@ func assertCustomManagers(t *testing.T, data []byte, want ...jsontext.Value) {
 	if err := json.Unmarshal(data, &config); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.EqualFunc(config.CustomManagers, want, sameJSON) {
+	if !slices.EqualFunc(config.CustomManagers, want, clientjson.SameValue) {
 		t.Fatalf("custom managers differ: %s", data)
 	}
 }

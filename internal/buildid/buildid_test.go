@@ -280,6 +280,42 @@ func lockVersionCases() map[string]Identity {
 	}
 }
 
+// TestIdentifyNamesTheTag: goreleaser injects v1.2.3 as 1.2.3, but a pin written from the identity has to name the tag.
+func TestIdentifyNamesTheTag(t *testing.T) {
+	for injected, want := range map[string]string{
+		"1.2.3": "v1.2.3", " 0.1.0\n": "v0.1.0", "1.2.3-rc.1": "v1.2.3-rc.1", "v1.2.3": "v1.2.3",
+		"nightly": "nightly", "1.2": "1.2", "1.2.3 custom": "1.2.3 custom",
+	} {
+		if got := Identify(injected, nil); got.Release != want {
+			t.Errorf("Identify(%q) = %q, want %q", injected, got.Release, want)
+		}
+	}
+	if !Identify("1.2.3", nil).Equal(FromModuleVersion("v1.2.3")) {
+		t.Error("a release binary and its module version are two builds")
+	}
+}
+
+// TestIdentityDiffers: only two releases or two revisions can be told apart; a tag and a commit may name one build.
+func TestIdentityDiffers(t *testing.T) {
+	release, revision := Identity{Release: "v1.0.0"}, Identity{Revision: "32a35c812345"}
+	for _, tc := range []struct {
+		name string
+		a, b Identity
+		want bool
+	}{
+		{"two releases", release, Identity{Release: "v2.0.0"}, true},
+		{"one release", release, Identity{Release: "v1.0.0"}, false},
+		{"two revisions", revision, Identity{Revision: "18c50fc7476a"}, true},
+		{"a revision and its short form", revision, Identity{Revision: "32a35c8"}, false},
+		{"a release and a revision", release, revision, false},
+		{"nothing known", Identity{Unknown: "none"}, release, false},
+	} {
+		if got := tc.a.Differs(tc.b); got != tc.want || tc.b.Differs(tc.a) != tc.want {
+			t.Errorf("%s: Differs = %v, want %v both ways", tc.name, got, tc.want)
+		}
+	}
+}
+
 // TestIdentityEqual_3D tests identity equality across releases, revisions, and prefixes.
 func TestIdentityEqual_3D(t *testing.T) {
 	idShort := Identity{Revision: "32a35c8"}

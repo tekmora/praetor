@@ -41,7 +41,8 @@ unreleased commits has to ask for them, for example `@main`.
 `praetorctl`, `standards-mcp` and `standards-lsp` each declare `var version = ""` in
 package `main`, which every `.goreleaser.yaml` build writes with
 `-X main.version={{.Version}}`. All three resolve what they report through
-`buildid.Running` in `internal/buildid/buildid.go`: the injected release first, then
+`buildid.Running` in `internal/buildid/buildid.go`: the injected release first, under the
+name of its tag (`0.1.0` is reported as `v0.1.0`, the name a pin needs), then
 Go's VCS stamp (the 12-character commit, suffixed `-dirty` for a modified tree), then the
 module version a `go install` build records, otherwise `unknown (<reason>)`. So
 `praetorctl version`, `standards-mcp -version`, `standards-lsp -version` and the

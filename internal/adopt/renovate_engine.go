@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cordanaLLM/praetor/internal/buildid"
 	"github.com/cordanaLLM/praetor/internal/clientjson"
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/gomanifest"
@@ -40,8 +41,9 @@ func engineRepository(ctx context.Context, root string) (bool, error) {
 	return module == gomanifest.EngineModulePath, nil
 }
 
-// AuditRenovateEngineBumps verifies engine suppression through adoption's config discovery.
-func AuditRenovateEngineBumps(ctx context.Context, root string) (string, error) {
+// AuditRenovateEngineBumps verifies engine suppression through adoption's config discovery, and that the workflow pin
+// manager there holds what running, the auditing engine, writes (auditRenovatePinRule).
+func AuditRenovateEngineBumps(ctx context.Context, root string, running buildid.Identity) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, contextopt.MaxDuration)
 	defer cancel()
 	engine, err := engineRepository(ctx, root)
@@ -76,7 +78,7 @@ func AuditRenovateEngineBumps(ctx context.Context, root string) (string, error) 
 	if changed {
 		return renovateEngineMissing(ctx, rel, data, renovateEngineNow())
 	}
-	return "[PASS] renovate-engine-bumps: " + rel + " disables engine packages; updates arrive through coordinated adoption.", nil
+	return auditRenovatePinRule(ctx, s, rel, data, running)
 }
 
 // renovateEngineGraceUntil ends the grace for a managed engine rule that covers the former engine identity but
@@ -199,13 +201,9 @@ func mergeRenovateEngineRule(ctx context.Context, data []byte) ([]byte, bool, er
 	if err != nil || !changed {
 		return nil, changed, err
 	}
-	raw, err := json.Marshal(next)
+	encoded, err := encodeRenovateArray(text, "packageRules", next)
 	if err != nil {
-		return nil, false, fmt.Errorf("encode engine rules: %w", err)
-	}
-	encoded, err := root.With("packageRules", raw).Encode()
-	if err != nil {
-		return nil, false, fmt.Errorf("encode engine configuration: %w", err)
+		return nil, false, err
 	}
 	return []byte(util.RestoreLineEndings(string(encoded), crlf)), true, nil
 }

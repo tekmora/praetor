@@ -1857,8 +1857,16 @@ old SHA and new SHA. An identical pin, a tag or branch ref, and a repository wit
 commit pin keep their bytes; absence is reported explicitly. A dry run reports the planned
 move without writing it.
 
+The repository audits also enforce [selected agent-context files](guides/agents-and-clients/index.md#keep-tracked-context-within-the-selected-clients),
+[coordinated engine updates](guides/documentation-governance.md#coordinate-engine-updates)
+and [declared Rust compiler minima](guides/rust-flavors.md).
+
+### Renovate manager for workflow engine pins
+
 For adopters with an existing safely editable Renovate configuration, adoption also merges
-a `customManagers` regex manager for these workflow pins. It uses Renovate's
+a `customManagers` regex manager for these workflow pins. Its `packageNameTemplate` is the
+engine's forge repository, `https://github.com/tekmora/praetor`. The Go module path keeps the
+former owner, which leads there only while GitHub redirects it. The manager uses Renovate's
 [`git-refs` datasource](https://docs.renovatebot.com/modules/datasource/git-refs/) and
 captures the SHA as `currentDigest`, so the bot can move pins to the engine's default branch
 between adoptions. `currentValueTemplate` names that branch, as the origin of the engine
@@ -1868,7 +1876,8 @@ checkout is named, it cannot be read, it records no usable branch, or its origin
 repository than the engine's on github.com, such as a fork or an SSH host alias
 (`TestRenovatePinBranch`, `TestRenovatePinManagerKeepsItsBranch`). Renovate looks the value up among branches
 and tags only, so the `HEAD` that earlier releases wrote never found an update. The next
-adoption replaces such a manager in place.
+adoption repairs such a manager in place: it writes the two values that differ and leaves
+every other byte of the file alone.
 
 A commit found this way has no release time. If a `minimumReleaseAge` applies to this
 dependency, Renovate's defaults (`minimumReleaseAgeBehaviour: timestamp-required` and
@@ -1882,6 +1891,21 @@ JSONC, JSON5 and other unsafe configurations retain the existing
 warning-and-preserve behavior. The planted history, refusal, dry-run and manager cases live in
 `internal/adopt/workflow_engine_pin_test.go` and `internal/adopt/renovate_pin_test.go`.
 
-The repository audits also enforce [selected agent-context files](guides/agents-and-clients/index.md#keep-tracked-context-within-the-selected-clients),
-[coordinated engine updates](guides/documentation-governance.md#coordinate-engine-updates)
-and [declared Rust compiler minima](guides/rust-flavors.md).
+`praetorctl audit` (gate `renovate-engine-bumps`) compares an existing manager with what the
+auditing engine writes, on the branch the manager follows. A difference fails and names the
+file, each member that differs, with both values where they are plain strings, and the repair:
+`praetorctl adopt`, or what to write by hand where adoption does not: in `.jsonc`, `.json5` and
+`package.json`, with `renovate-ignore` declined, and beside a managed-files entry that stands there
+twice. A Renovate file that is not strict JSON, or a configuration that holds the engine rule or this
+manager twice, fails with that finding alone; a `package.json` that is not strict JSON is not read.
+A difference is a `[WARN]` while every engine pin of the repository is proven to be another build
+than the auditing one, because nothing in the repository changed. A commit and a release cannot be compared, so a commit pin fails under a
+released engine, and a tag under one built from a commit. The pins read are those the hook launcher
+reads (`PRAETOR_REF`, `PRAETOR_COMMIT`, else the `uses:` refs of the engine's action and
+reusable workflows) and the `tools/go/go.mod` requirement; without either, the
+`pinned_version` of `.standards.lock` when it names a build. A repository that pins nothing
+fails, as does an auditing binary that records no release or revision (`go run`). Commit ids
+carry no order, so a pin newer than the auditing engine warns as an older one does. A
+configuration without the manager is not judged (`TestRenovatePinAuditPinnedElsewhere`,
+`TestRenovatePinAuditJudgesOnlyItsRule`, `TestRenovatePinAuditDeclinedStep`,
+`TestRenovatePinAuditRepairOfAFileAdoptionLeavesAlone`).

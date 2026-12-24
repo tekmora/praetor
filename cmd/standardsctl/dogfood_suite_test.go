@@ -45,7 +45,7 @@ func engineVersion(t *testing.T, path string) string {
 }
 
 // Positive, negative and boundary: dogfood suite and discovery reports name the build
-// `praetorctl version` prints (#689). An injected release is recorded verbatim; an unstamped
+// `praetorctl version` prints (#689). An injected release is recorded as its tag; an unstamped
 // test build without an injection, and a blank injection, record what the binary proves,
 // never an empty or invented version.
 func TestDogfoodCLIReportsRecordTheBinaryIdentity(t *testing.T) {
