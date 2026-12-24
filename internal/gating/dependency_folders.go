@@ -383,7 +383,8 @@ func executeDeclaredVerify(tCtx context.Context, cfg *stageConfig, dir string, b
 		return fmt.Errorf("%s: %w", declaredVerifyCommand, envErr)
 	}
 
-	out, runErr := cfg.run(runCtx, dir, "make", declaredVerifyTarget)
+	// Below another make the lines on entered directories would take room in the shortened reason.
+	out, runErr := cfg.run(runCtx, dir, "make", "--no-print-directory", declaredVerifyTarget)
 
 	if diffErr := verifyFolderFingerprints(cfg.repoDir, folders, beforeFPs); diffErr != nil {
 		return diffErr

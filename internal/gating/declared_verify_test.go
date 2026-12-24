@@ -332,6 +332,9 @@ func TestToolchainMarkers_Positive_FixedOrder(t *testing.T) {
 // Positive (HISS-15): a failing verify-all that names its failed case on standard output is quoted with it.
 func TestRunGatedPipeline_Negative_DeclaredVerifyFailureQuotesStdout(t *testing.T) {
 	requireMake(t)
+	// As below another make, such as make verify-all in CI: it would add a line for each directory it enters and leaves.
+	t.Setenv("MAKELEVEL", "1")
+	t.Setenv("MAKEFLAGS", "w")
 	rep := gatedRun(t, declaredVerifyRepo(t, "@echo 'Failed selftests: planted_case'; exit 1"), RunOptions{AdmitUnsupported: true})
 	got := rep.Stages[len(rep.Stages)-1]
 	if got.Name != stageDeclaredVerify || got.Status != StageFailed {
