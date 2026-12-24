@@ -485,7 +485,10 @@ func checkAdoptWorkflowResolvedGo(t *testing.T, file string, wantCalls int) {
 func TestSecuritySecrets_Negative_FindingExitsThree(t *testing.T) {
 	dir := t.TempDir()
 	reportJSON := `[{"RuleID":"generic-api-key","File":"creds.py","StartLine":1,"Commit":"1122334455667788990011223344556677889900","Fingerprint":"fp1"}]`
-	run := func(_ context.Context, _ string, _ string, args ...string) (string, error) {
+	run := func(_ context.Context, _, name string, args ...string) (string, error) {
+		if name == "git" {
+			return stubHeadCommit, nil
+		}
 		for i := 0; i < len(args); i++ {
 			if args[i] == "--report-path" && i+1 < len(args) {
 				if writeErr := os.WriteFile(args[i+1], []byte(reportJSON), 0o600); writeErr != nil {
@@ -510,7 +513,10 @@ func TestSecuritySecrets_Negative_FindingExitsThree(t *testing.T) {
 
 func TestSecuritySecrets_Positive_CleanPasses(t *testing.T) {
 	dir := t.TempDir()
-	run := func(_ context.Context, _ string, _ string, args ...string) (string, error) {
+	run := func(_ context.Context, _, name string, args ...string) (string, error) {
+		if name == "git" {
+			return stubHeadCommit, nil
+		}
 		for i := 0; i < len(args); i++ {
 			if args[i] == "--report-path" && i+1 < len(args) {
 				if writeErr := os.WriteFile(args[i+1], []byte("[]"), 0o600); writeErr != nil {
@@ -544,8 +550,14 @@ func TestSecuritySecrets_Negative_UsageErrorExitsTwo(t *testing.T) {
 	}
 }
 
+// stubHeadCommit is what a stubbed secrets runner answers to the git reads that resolve HEAD.
+var stubHeadCommit = strings.Repeat("a", 40)
+
 func stubSecretsReportRunner(jsonText string, runErr error) govuln.Runner {
-	return func(_ context.Context, _, _ string, args ...string) (string, error) {
+	return func(_ context.Context, _, name string, args ...string) (string, error) {
+		if name == "git" {
+			return stubHeadCommit, nil
+		}
 		for i := 0; i < len(args); i++ {
 			if args[i] == "--report-path" && i+1 < len(args) {
 				if err := os.WriteFile(args[i+1], []byte(jsonText), 0o600); err != nil {

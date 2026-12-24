@@ -106,6 +106,41 @@ func TestCheck_PlantedMergeOnly_PositiveAndNegative(t *testing.T) {
 	checkPlantedMergeWithM(t, dir, mergeHash)
 }
 
+// The history scan judges every repository shape of secrets.HeadCases as the hosted gate does: a secret HEAD or a ref reaches is found
+// (Negative), a commit only another remote reaches and an empty repository pass (Positive), and a HEAD git cannot resolve ends the run
+// without a verdict (Boundary) (#1749).
+func TestCheck_HeadIsRead_3D(t *testing.T) {
+	if _, err := exec.LookPath("gitleaks"); err != nil {
+		t.Skip("gitleaks not installed on PATH")
+	}
+	for _, c := range secrets.HeadCases() {
+		t.Run(c.Name, func(t *testing.T) {
+			dir, leak := c.Build(t)
+			report, err := secretscan.Check(t.Context(), defaultOptions(dir))
+			checkHeadVerdict(t, c.Want, leak, report, err)
+		})
+	}
+}
+
+// checkHeadVerdict judges one secretscan.Check result against the verdict of its HeadCase.
+func checkHeadVerdict(t *testing.T, want, leak string, report *secretscan.Report, err error) {
+	t.Helper()
+	if want == secrets.HeadIncomplete {
+		if err == nil {
+			t.Fatalf("want no verdict, got %+v", report)
+		}
+		return
+	}
+	if err != nil || report.Failed() != (want == secrets.HeadFound) {
+		t.Fatalf("want %s: %+v, %v", want, report, err)
+	}
+	for _, finding := range report.Blocking {
+		if finding.Commit != leak {
+			t.Errorf("finding commit = %q, want %q", finding.Commit, leak)
+		}
+	}
+}
+
 func checkOrdinaryLeak(t *testing.T, exceptions []config.Exception) *secretscan.Report {
 	t.Helper()
 	dir, _ := secrets.BuildOrdinaryLeakRepo(t)
@@ -277,8 +312,15 @@ func TestCheck_RefScoping_3D(t *testing.T) {
 	})
 }
 
+// stubHeadCommit is what a stubbed runner answers to the git reads that resolve HEAD.
+var stubHeadCommit = strings.Repeat("a", 40)
+
+// stubReportRunner answers the git reads with stubHeadCommit and a scan with reportJSON and exitErr.
 func stubReportRunner(reportJSON string, exitErr error) secretscan.Runner {
-	return func(_ context.Context, _, _ string, args ...string) (string, error) {
+	return func(_ context.Context, _, name string, args ...string) (string, error) {
+		if name == "git" {
+			return stubHeadCommit, nil
+		}
 		for i := 0; i < len(args); i++ {
 			if args[i] == "--report-path" && i+1 < len(args) {
 				if err := os.WriteFile(args[i+1], []byte(reportJSON), 0o600); err != nil {
@@ -709,8 +751,12 @@ func TestResolveScanner_PlantedMiseUntrustedProof(t *testing.T) {
 	}
 }
 
+// Positive and Negative: a finding without a live exception is an infraction of the baseline rule.
 func TestUnexcusedSecretInfractions(t *testing.T) {
 	dir := t.TempDir()
+	if out, err := util.RunGit(t.Context(), dir, "init", "--quiet"); err != nil {
+		t.Fatalf("init: %v: %s", err, out)
+	}
 	writeManifest(t, dir, []config.Exception{
 		{
 			Rule:        config.ExceptionRuleSecrets,

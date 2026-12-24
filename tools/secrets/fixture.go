@@ -142,16 +142,196 @@ func BuildRepoWithFile(t testing.TB, gitleaksConfig []byte, relPath, content str
 	if err := os.WriteFile(filepath.Join(dir, ".gitleaks.toml"), gitleaksConfig, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	target := filepath.Join(dir, filepath.FromSlash(relPath))
+	writeFixtureFile(t, dir, relPath, content)
+	runGitCommand(t, dir, "add", ".")
+	runGitCommand(t, dir, "commit", "--quiet", "-m", "init")
+	return dir
+}
+
+// BuildDetachedHeadLeakRepo creates a repository with a clean main branch and a planted secret in a
+// commit only the detached HEAD reaches.
+func BuildDetachedHeadLeakRepo(t testing.TB) (string, string) {
+	t.Helper()
+	dir, leakHash := BuildForeignRemoteLeakRepo(t)
+	DeleteRef(t, dir, "refs/remotes/upstream/leak")
+	runGitCommand(t, dir, "checkout", "--quiet", "--detach", leakHash)
+	return dir, leakHash
+}
+
+// The verdicts a HeadCase expects of the history scan.
+const (
+	HeadFound      = "found"      // the planted secret is a finding that names its commit
+	HeadPass       = "pass"       // the scan passes
+	HeadIncomplete = "incomplete" // HEAD cannot be resolved: no verdict, never a pass
+)
+
+// HeadCase is one repository shape that both readers of the history scan, secretscan.Check and the
+// hosted gate, must judge alike (#1749). Build returns the repository and the planted commit.
+type HeadCase struct {
+	Name  string
+	Want  string
+	Build func(testing.TB) (string, string)
+}
+
+// HeadCases is the table both readers are tested with.
+func HeadCases() []HeadCase {
+	tag, branch := "refs/tags/HEAD", "refs/heads/HEAD"
+	return []HeadCase{
+		{"tracked file named HEAD", HeadFound, leakThen(addFile("HEAD"))},
+		{"tracked folder named HEAD", HeadFound, leakThen(addFile("HEAD/keep"))},
+		{"tag named HEAD, secret on main", HeadFound, leakThen(addRef(tag))},
+		{"branch named HEAD, secret on main", HeadFound, leakThen(addRef(branch))},
+		{"tag named HEAD, secret on detached HEAD", HeadFound, detachedThen(tag)},
+		{"branch named HEAD, secret on detached HEAD", HeadFound, detachedThen(branch)},
+		{"file named as the commit id of HEAD", HeadFound, leakThen(addFileNamedAsHead)},
+		{"detached HEAD", HeadFound, BuildDetachedHeadLeakRepo},
+		{"merge alone on detached HEAD", HeadFound, buildDetachedMergeLeakRepo},
+		{"detached on a commit of another remote", HeadFound, buildDetachedForeignRepo},
+		{"commit of another remote, HEAD on main", HeadPass, BuildForeignRemoteLeakRepo},
+		{"orphan HEAD, secret on a branch", HeadFound, leakThen(orphanHead)},
+		{"no remote", HeadFound, BuildOrdinaryLeakRepo},
+		{"shallow clone that only HEAD reaches", HeadFound, buildShallowLeakRepo},
+		{"ref to a missing object beside a secret", HeadFound, leakThen(breakFile("refs/heads/broken", missingObject))},
+		{"empty repository", HeadPass, buildEmptyRepo},
+		{"detached at a missing object", HeadIncomplete, leakThen(breakFile("HEAD", missingObject))},
+		{"branch of HEAD at a missing object", HeadIncomplete, leakThen(breakFile("refs/heads/main", missingObject))},
+		{"branch of HEAD unreadable", HeadIncomplete, leakThen(breakFile("refs/heads/main", "garbage"))},
+		{"no repository", HeadIncomplete, leakThen(removeGitDir)},
+	}
+}
+
+// missingObject is an object name no fixture repository holds.
+const missingObject = "1111111111111111111111111111111111111111"
+
+// leakThen commits a secret on main and then lets shape change the repository around it.
+func leakThen(shape func(testing.TB, string)) func(testing.TB) (string, string) {
+	return func(t testing.TB) (string, string) {
+		t.Helper()
+		dir, leak := BuildOrdinaryLeakRepo(t)
+		shape(t, dir)
+		return dir, leak
+	}
+}
+
+// writeFixtureFile writes content to the slash-separated path rel below dir.
+func writeFixtureFile(t testing.TB, dir, rel, content string) {
+	t.Helper()
+	target := filepath.Join(dir, filepath.FromSlash(rel))
 	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(target, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runGitCommand(t, dir, "add", ".")
-	runGitCommand(t, dir, "commit", "--quiet", "-m", "init")
-	return dir
+}
+
+// addFile commits a file at rel, so that its first path element competes with a revision name.
+func addFile(rel string) func(testing.TB, string) {
+	return func(t testing.TB, dir string) {
+		t.Helper()
+		writeFixtureFile(t, dir, rel, "clean\n")
+		runGitCommand(t, dir, "add", rel)
+		runGitCommand(t, dir, "commit", "--quiet", "-m", "add "+rel)
+	}
+}
+
+// addFileNamedAsHead leaves an untracked file that carries the commit id of HEAD as its name.
+func addFileNamedAsHead(t testing.TB, dir string) {
+	t.Helper()
+	writeFixtureFile(t, dir, stringsTrim(runGitCommand(t, dir, "rev-parse", "HEAD")), "clean\n")
+}
+
+// addRef creates a ref that porcelain git refuses to name HEAD and update-ref accepts, with newer
+// files above the secret.
+func addRef(ref string) func(testing.TB, string) {
+	return func(t testing.TB, dir string) {
+		t.Helper()
+		burySecret(t, dir)
+		UpdateRef(t, dir, ref, "refs/heads/main")
+	}
+}
+
+// burySecret commits 32 files on top of HEAD. gitleaks abandons the walk when git warns, at a moment
+// that varies: with the planted commit last in the walk it does not reach the secret by luck.
+func burySecret(t testing.TB, dir string) {
+	t.Helper()
+	for i := 0; i < 32; i++ {
+		writeFixtureFile(t, dir, fmt.Sprintf("newer/%02d", i), "clean\n")
+	}
+	runGitCommand(t, dir, "add", "newer")
+	runGitCommand(t, dir, "commit", "--quiet", "-m", "newer files")
+}
+
+// detachedThen leaves the secret on the detached HEAD alone and points ref at the clean main.
+func detachedThen(ref string) func(testing.TB) (string, string) {
+	return func(t testing.TB) (string, string) {
+		t.Helper()
+		dir, leak := BuildDetachedHeadLeakRepo(t)
+		addRef(ref)(t, dir)
+		return dir, leak
+	}
+}
+
+// orphanHead puts HEAD on a branch that has no commit yet.
+func orphanHead(t testing.TB, dir string) {
+	t.Helper()
+	runGitCommand(t, dir, "checkout", "--quiet", "--orphan", "unborn")
+}
+
+// breakFile writes content into the git directory, past the checks update-ref makes.
+func breakFile(rel, content string) func(testing.TB, string) {
+	return func(t testing.TB, dir string) {
+		t.Helper()
+		writeFixtureFile(t, dir, ".git/"+rel, content+"\n")
+	}
+}
+
+// removeGitDir leaves a directory that is no repository.
+func removeGitDir(t testing.TB, dir string) {
+	t.Helper()
+	// Renamed, not removed: git writes read-only objects, which Windows refuses to delete here.
+	if err := os.Rename(filepath.Join(dir, ".git"), filepath.Join(dir, "not-git")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// buildDetachedMergeLeakRepo moves main behind the merge of BuildMergeLeakRepo, which only the
+// detached HEAD then reaches.
+func buildDetachedMergeLeakRepo(t testing.TB) (string, string) {
+	t.Helper()
+	dir, merge := BuildMergeLeakRepo(t)
+	runGitCommand(t, dir, "checkout", "--quiet", "--detach")
+	runGitCommand(t, dir, "branch", "--force", "main", merge+"^1")
+	return dir, merge
+}
+
+// buildDetachedForeignRepo detaches HEAD on the commit that another remote's ref holds.
+func buildDetachedForeignRepo(t testing.TB) (string, string) {
+	t.Helper()
+	dir, leak := BuildForeignRemoteLeakRepo(t)
+	runGitCommand(t, dir, "checkout", "--quiet", "--detach", leak)
+	return dir, leak
+}
+
+// buildShallowLeakRepo clones one commit deep, detaches and deletes every ref, as a CI checkout of
+// one commit leaves it.
+func buildShallowLeakRepo(t testing.TB) (string, string) {
+	t.Helper()
+	source, leak := BuildOrdinaryLeakRepo(t)
+	dir := filepath.Join(t.TempDir(), "shallow")
+	runGitCommand(t, source, "clone", "--quiet", "--no-local", "--depth=1", source, dir)
+	runGitCommand(t, dir, "checkout", "--quiet", "--detach")
+	for _, ref := range []string{"refs/heads/main", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"} {
+		runGitCommand(t, dir, "update-ref", "--no-deref", "-d", ref)
+	}
+	return dir, leak
+}
+
+// buildEmptyRepo has the scan configuration and no commit.
+func buildEmptyRepo(t testing.TB) (string, string) {
+	t.Helper()
+	dir, _ := initBaseRepo(t)
+	return dir, ""
 }
 
 // BuildForeignRemoteLeakRepo creates a repository with a clean main branch and a
