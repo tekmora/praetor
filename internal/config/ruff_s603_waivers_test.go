@@ -75,6 +75,30 @@ var ruffS603Waiver = regexp.MustCompile(strings.NewReplacer("{space}", ruffS603S
 		`|ruff[{space}]*:[{space}]*(?:disable|ignore)[{space}]*\[[^\]\r\n]*\bS603\b[^\]\r\n]*\]` +
 		`)`))
 
+// lineWaiver is one inline suppression the exceptions list records: rule is the rule its entries
+// name, pattern finds the comment, spared, when set, answers that a match waives nothing of the
+// rule after all, comment and entry are the words a finding uses for the comment and the entry
+// (article stands before entry), and directive names the comment to remove. With refuseLoneCR a
+// file that holds a carriage return without a line feed behind it is an error: the tools do not
+// agree whether it ends a line, so no reading of its comments is safe.
+type lineWaiver struct {
+	rule      string
+	pattern   *regexp.Regexp
+	spared    func(match []byte) bool
+	comment   string
+	article   string
+	entry     string
+	directive string
+
+	refuseLoneCR bool
+}
+
+// ruffS603LineWaiver is the ruff S603 noqa comment.
+var ruffS603LineWaiver = lineWaiver{
+	rule: ExceptionRuleRuffS603, pattern: ruffS603Waiver,
+	comment: "noqa S603", article: "an", entry: "S603", directive: "noqa",
+}
+
 const (
 	// maxRuffS603Files bounds the tracked Python files the reader lists and reads (HISS-02).
 	maxRuffS603Files = 100000
@@ -103,19 +127,21 @@ func ruffS603WaiverCounts(waived []string) ([]string, map[string]int) {
 	return order, counts
 }
 
-// ruffS603PathFindings checks one waived file's waiver count (exactly one) and live exception entry.
-func ruffS603PathFindings(path string, count int, entries []Exception, today time.Time, used []bool) []string {
+// waiverPathFindings checks one waived file's waiver count (exactly one) and live exception entry.
+func waiverPathFindings(waiver lineWaiver, path string, count int, entries []Exception, today time.Time, used []bool) []string {
 	var findings []string
 	if count > 1 {
-		findings = append(findings, fmt.Sprintf("%s: holds %d noqa S603 lines, want exactly 1", path, count))
+		findings = append(findings, fmt.Sprintf("%s: holds %d %s lines, want exactly 1", path, count, waiver.comment))
 	}
 	live, expired := ExceptionFor(entries, path, today, used)
 	switch {
 	case live != nil:
 	case expired != nil:
-		findings = append(findings, fmt.Sprintf("%s: the S603 exception expired %s; renew it or remove the noqa line", path, expired.Expires))
+		findings = append(findings, fmt.Sprintf("%s: the %s exception expired %s; renew it or remove the %s line",
+			path, waiver.entry, expired.Expires, waiver.directive))
 	default:
-		findings = append(findings, fmt.Sprintf("%s: noqa S603 line without an S603 exception entry in %s", path, ManifestFileName))
+		findings = append(findings, fmt.Sprintf("%s: %s line without %s %s exception entry in %s",
+			path, waiver.comment, waiver.article, waiver.entry, ManifestFileName))
 	}
 	return findings
 }
@@ -127,16 +153,22 @@ func ruffS603PathFindings(path string, count int, entries []Exception, today tim
 // one and a stale entry each fail, so the list and the single-start rule cannot drift apart
 // (AGENTS.md rule 14).
 func ruffS603Findings(waived []string, entries []Exception, today time.Time) []string {
+	return waiverFindings(ruffS603LineWaiver, waived, entries, today)
+}
+
+// waiverFindings judges the waived path occurrences of one suppression against its entries.
+func waiverFindings(waiver lineWaiver, waived []string, entries []Exception, today time.Time) []string {
 	used := make([]bool, len(entries))
 	order, counts := ruffS603WaiverCounts(waived)
 	var findings []string
 	for index := 0; index < len(order) && index < maxRuffS603Files; index++ {
 		path := order[index]
-		findings = append(findings, ruffS603PathFindings(path, counts[path], entries, today, used)...)
+		findings = append(findings, waiverPathFindings(waiver, path, counts[path], entries, today, used)...)
 	}
 	for index := 0; index < len(entries) && index < MaxExceptions; index++ {
 		if !used[index] {
-			findings = append(findings, fmt.Sprintf("%s: stale S603 exception, no tracked Python file holds a noqa S603 line for it", entries[index].Target()))
+			findings = append(findings, fmt.Sprintf("%s: stale %s exception, no tracked Python file holds a %s line for it",
+				entries[index].Target(), waiver.entry, waiver.comment))
 		}
 	}
 	return findings
@@ -156,14 +188,19 @@ func readRuffS603File(path string) ([]byte, error) {
 	return body, err
 }
 
-// appendFileRuffS603Waivers appends rel to waived once per noqa S603 match in body.
-func appendFileRuffS603Waivers(waived []string, rel string, body []byte) ([]string, error) {
-	matches := ruffS603Waiver.FindAllIndex(body, maxRuffS603WaiversPerFile+1)
+// appendFileWaivers appends rel to waived once per match of the suppression in body.
+func appendFileWaivers(waiver lineWaiver, waived []string, rel string, body []byte) ([]string, error) {
+	if waiver.refuseLoneCR && bytes.Count(body, []byte("\r")) != bytes.Count(body, []byte("\r\n")) {
+		return nil, fmt.Errorf("%s holds a carriage return without a line feed: Semgrep reads a %s comment across it, Python ends the line there", rel, waiver.comment)
+	}
+	matches := waiver.pattern.FindAll(body, maxRuffS603WaiversPerFile+1)
 	if len(matches) > maxRuffS603WaiversPerFile {
-		return nil, fmt.Errorf("%s exceeds %d noqa S603 lines", rel, maxRuffS603WaiversPerFile)
+		return nil, fmt.Errorf("%s exceeds %d %s lines", rel, maxRuffS603WaiversPerFile, waiver.comment)
 	}
 	for match := 0; match < len(matches) && match < maxRuffS603WaiversPerFile; match++ {
-		waived = append(waived, rel)
+		if waiver.spared == nil || !waiver.spared(matches[match]) {
+			waived = append(waived, rel)
+		}
 	}
 	return waived, nil
 }
@@ -175,6 +212,11 @@ func appendFileRuffS603Waivers(waived []string, rel string, body []byte) ([]stri
 // exception entry, and it fails as a waiver without an entry (an entry's path holds no backslash,
 // ValidateExceptions). A listing that fails is an error, never an empty answer.
 func trackedRuffS603Paths(ctx context.Context, root string) (int, []string, error) {
+	return trackedWaiverPaths(ctx, root, ruffS603LineWaiver)
+}
+
+// trackedWaiverPaths is trackedRuffS603Paths for any inline suppression.
+func trackedWaiverPaths(ctx context.Context, root string, waiver lineWaiver) (int, []string, error) {
 	// RunGitBytes is the audited exec entry point that keeps the bytes: it carries the context
 	// deadline and the hardened git environment, and cancels at the bound instead of cutting the
 	// listing short. RunGit trims its output, which would drop the leading space of a tracked name
@@ -194,7 +236,7 @@ func trackedRuffS603Paths(ctx context.Context, root string) (int, []string, erro
 		if err != nil {
 			return 0, nil, err
 		}
-		waived, err = appendFileRuffS603Waivers(waived, names[index], body)
+		waived, err = appendFileWaivers(waiver, waived, names[index], body)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -231,6 +273,13 @@ func ruffS603HoldsGitEntry(root string) (bool, error) {
 // entry; there the test skips and says why, and the run in the real checkout reads the files. A
 // root with a .git entry always scans, and every git error then fails the test.
 func TestRuffS603WaiversHaveLiveEntries(t *testing.T) {
+	checkWaiversHaveLiveEntries(t, ruffS603LineWaiver)
+}
+
+// checkWaiversHaveLiveEntries reads this repository's manifest and tracked Python files for one
+// inline suppression.
+func checkWaiversHaveLiveEntries(t *testing.T, waiver lineWaiver) {
+	t.Helper()
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatal(err)
@@ -244,18 +293,18 @@ func TestRuffS603WaiversHaveLiveEntries(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), ruffS603GitTimeout)
 	defer cancel()
-	scanned, waived, err := trackedRuffS603Paths(ctx, root)
+	scanned, waived, err := trackedWaiverPaths(ctx, root, waiver)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if scanned == 0 {
 		t.Fatal("the reader found no tracked Python file; a scan that reads nothing proves nothing")
 	}
-	entries, err := LoadExceptionsFor(ctx, root, ExceptionRuleRuffS603)
+	entries, err := LoadExceptionsFor(ctx, root, waiver.rule)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, finding := range ruffS603Findings(waived, entries, time.Now()) {
+	for _, finding := range waiverFindings(waiver, waived, entries, time.Now()) {
 		t.Error(finding)
 	}
 }

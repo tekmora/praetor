@@ -16,10 +16,19 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 
 class HookError(Exception):
     """An actionable local gate failure."""
+
+
+class ProcessResult(NamedTuple):
+    """Exit status and both bounded streams of a finished child (``capture_result``)."""
+
+    returncode: int
+    stdout: bytes
+    stderr: bytes
 
 
 # The bootstrap and failure diagnostics use the same repository-owned Lefthook pin.
@@ -243,9 +252,12 @@ def _start(args, **options):
     """Start a validated non-empty argv for the checkpoint bundle scripts.
 
     Every process started by the checkpoint bundle scripts (this module and checkpoint.py)
-    runs here as an argument sequence with no shell, so ruff S603 and RUF100 are waived on the
-    one call below; the engine's exceptions list holds the dated entry for it. Any other
-    process start in the checkpoint bundle scripts still fails S603.
+    runs here as an argument sequence with no shell, so the one call below waives ruff S603 and
+    the Semgrep subprocess audit rule; the engine's exceptions list holds a dated entry for each.
+    Both rules pass some further starts, such as a plain call that lists literals alone with the
+    full path of its program; the engine's hook lint refuses a second subprocess call written in
+    these scripts. The noqa also lists E501, because the Semgrep rule id alone is longer than a
+    line, and RUF100.
     """
     if isinstance(args, (str, bytes, bytearray)):
         raise HookError(
@@ -254,7 +266,7 @@ def _start(args, **options):
     argv = list(args)
     if not argv:
         raise HookError("checkpoint process argv must not be empty")
-    return subprocess.Popen(  # noqa: S603, RUF100 2026-12-19
+    return subprocess.Popen(  # noqa: S603, E501, RUF100 2026-12-19  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit - 2026-12-24 argv from tracked hook code without a shell
         argv, shell=False, **options
     )
 
@@ -592,7 +604,7 @@ def run_bounded(
         raise _process_error(args, timeout, error) from error
     status = process.returncode
     if capture_result:
-        return subprocess.CompletedProcess(args, status, stdout, stderr)
+        return ProcessResult(status, stdout, stderr)
     if status not in allowed:
         raise HookError(f"{args[0]} exited {status}; checkpoint unverified")
     return stdout

@@ -128,6 +128,17 @@ const ExceptionRuleUILatencySource = "ui-latency-source"
 // fails too. Ruff itself decides whether a call is flagged; the entry records and bounds the waiver.
 const ExceptionRuleRuffS603 = "S603"
 
+// ExceptionRuleSemgrepSubprocessAudit is the Semgrep registry rule that reports a subprocess call
+// whose program is not a literal: an entry names one hook script by path, never by glob (as for
+// S603), whose single process start carries the dated nosemgrep comment naming this rule (see
+// docs/guides/git-hooks.md#the-hook-scripts-themselves-run-on-windows), so the suppression has a
+// reviewed record with an expiry in this list.
+// TestSemgrepSubprocessWaiversHaveLiveEntries (semgrep_subprocess_waivers_test.go) reads the
+// entries: a tracked Python file needs a live entry for its path when a comment of it holds the
+// word Semgrep reads as a suppression, unless that comment plainly suppresses another rule, and an
+// entry for a path without such a comment is stale and fails too.
+const ExceptionRuleSemgrepSubprocessAudit = "python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit"
+
 // exceptionRules lists rules an exceptions entry may name. HISS IDs come from the single HISS
 // registry; the other entries are the non-HISS gates that read this list.
 var exceptionRules = append(hisscatalog.RuleIDs(),
@@ -135,7 +146,7 @@ var exceptionRules = append(hisscatalog.RuleIDs(),
 	ExceptionRuleRootLicenseNotice, ExceptionRuleReuseAnnotationOrder, ExceptionRuleDeclaredLinters, ExceptionRuleReleaseToken, ExceptionRuleTestTimeout, ExceptionRuleJobTimeout, ExceptionRuleMutants,
 	ExceptionRuleBacklogCapsDefects, ExceptionRuleBacklogCapsTasks, ExceptionRuleBacklogCapsQuestions, ExceptionRuleBacklogCapsForgeAlerts,
 	ExceptionRuleCodespell, ExceptionRuleGosec, ExceptionRuleNodeAudit, ExceptionRuleUILatencySource, ExceptionRuleGoTestNetns,
-	ExceptionRuleRuffS603,
+	ExceptionRuleRuffS603, ExceptionRuleSemgrepSubprocessAudit,
 )
 
 // workflowRuleExamples maps workflow-scoped rules to the example workflow a refusal names.
@@ -621,8 +632,9 @@ func (e Exception) declaredLintersTargetProblem() string {
 
 // pathOnlyRules are the rules whose entry names one file by path, never a glob: the gate reads
 // each file's entry on its own, so one glob entry would excuse every file it matches under one
-// reason and one expiry. HISS-11 names one release workflow, S603 one hook script.
-var pathOnlyRules = []string{ExceptionRuleSupplyChain, ExceptionRuleRuffS603}
+// reason and one expiry. HISS-11 names one release workflow, S603 and the Semgrep subprocess audit
+// rule one hook script each.
+var pathOnlyRules = []string{ExceptionRuleSupplyChain, ExceptionRuleRuffS603, ExceptionRuleSemgrepSubprocessAudit}
 
 // pathOrGlobTargetProblem checks that path and glob are mutually exclusive and well-formed,
 // enforcing single-file path targets on HISS scanner entries and the pathOnlyRules.

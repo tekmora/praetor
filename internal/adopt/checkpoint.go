@@ -66,6 +66,7 @@ var priorCheckpointDigests = map[string]map[string]string{
 		"4d59e27c706b22d727038f98761485607de76e096822027b37506ccd9fe6074e": "checkpoint remote and base names judged by git check-ref-format",
 	},
 	checkpointCommon: {
+		"92ac50ac2a6f94da0757fdd1a5b79c549ed3825e3ff9719aa74bcebd190cd86f": "own process result type and one suppressed process start under the Semgrep audit rule",
 		"8f10caa155782e97437f4e8ec5cc8932ca4b0a3c8d32c593b76a712e1460439b": "bounded hook cleanup preserves interrupts and reports tree kill failures",
 		"7c9900d230c2f9ba9b97fcc9c5e7107089e0ee7bf2203f7dbf8bd36a7d6a4c24": "explicit suppression of session record cleanup errors",
 		"8fe80dd3ef309f545917ee03fddca6f74a1e3c6edbf81a71c107517109aa0401": "bounded system-root taskkill, validated process start and RUF100-clean S603 waiver",

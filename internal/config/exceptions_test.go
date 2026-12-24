@@ -1243,3 +1243,40 @@ func TestException_UILatencySource(t *testing.T) {
 		t.Fatalf("foreign path must be refused, got: %v", err)
 	}
 }
+
+// Positive: an entry of the Semgrep subprocess audit rule naming one hook script with category D
+// passes. Negative: the rule's short id is no known rule, and a glob target is refused, which would
+// excuse every file it matches under one reason and one expiry. Boundary: D allows 120 days from
+// the entered date and refuses the 121st.
+func TestValidateExceptionsSemgrepSubprocessAudit(t *testing.T) {
+	today := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+	valid := Exception{
+		Rule:     ExceptionRuleSemgrepSubprocessAudit,
+		Path:     ".config/lefthook/scripts/common.py",
+		Reason:   "the hook scripts' one process start carries the dated suppression",
+		Category: "D",
+		Entered:  "2026-12-24",
+		Expires:  "2027-04-23",
+	}
+	if err := ValidateExceptions([]Exception{valid}, today); err != nil {
+		t.Fatalf("valid Semgrep subprocess audit exception refused: %v", err)
+	}
+
+	short := valid
+	short.Rule = "dangerous-subprocess-use-audit"
+	if err := ValidateExceptions([]Exception{short}, today); err == nil || !strings.Contains(err.Error(), "is not a rule any gate reads") {
+		t.Fatalf("short rule id accepted: %v", err)
+	}
+
+	globbed := valid
+	globbed.Path, globbed.Glob = "", "**/common.py"
+	if err := ValidateExceptions([]Exception{globbed}, today); err == nil || !strings.Contains(err.Error(), "must name one file by path, not a glob") {
+		t.Fatalf("glob exception accepted: %v", err)
+	}
+
+	late := valid
+	late.Expires = "2027-04-24"
+	if err := ValidateExceptions([]Exception{late}, today); err == nil || !strings.Contains(err.Error(), "requires expires") {
+		t.Fatalf("exception past its 120 days accepted: %v", err)
+	}
+}

@@ -132,7 +132,8 @@ held to black, flake8, yamllint, `ruff check` and `ruff format --check` (Python)
 and `go vet` (Go) and shellcheck (shell); the policy is in the script's docstring and in the
 [figures guide](figures.md#locked-assets-and-linters). The checkpoint scripts adoption copies are
 held to ruff S603 and S607 as well (`common.py` also to `RUF100` without `S`), with no
-configuration, as an adopter's rules read them.
+configuration, as an adopter's rules read them, and to one program start with one Semgrep
+suppression on it ([below](#the-hook-scripts-themselves-run-on-windows)).
 
 The gate also lints the two hook files adoption renders from templates in
 `internal/adopt/hooks.go`: the root `lefthook.yml` (`buildLefthookYAMLFor`) and
@@ -1566,11 +1567,36 @@ CLI had already started:
 - **One process start in the checkpoint scripts.** Every process `common.py` and `checkpoint.py`
   start goes through `_start` in `common.py`, an argument list from tracked hook code with no
   shell. An adopter whose ruff selects the S rules reads S603 on that one call, which carries
-  `# noqa: S603, RUF100` with the date the engine's exceptions list records (`.standards.yaml`,
-  rule `S603`), and S607 on none; including `RUF100` keeps the directive clean for an adopter
-  whose ruff selects `RUF100` without `S`. Any other process start in the checkpoint scripts still
-  fails S603. `scripts/test_emitted_hook_lint.py` holds the checkpoint scripts to S603 and S607,
-  and `common.py` to `RUF100`.
+  `# noqa: S603, E501, RUF100` with the date the engine's exceptions list records
+  (`.standards.yaml`, rule `S603`), and S607 on none; including `RUF100` keeps the directive clean
+  for an adopter whose ruff selects `RUF100` without `S`. Ruff reports another start under S603
+  where its argument list is not made of literals alone, and under S607 where the path is partial.
+  `scripts/test_emitted_hook_lint.py` holds the checkpoint scripts to S603 and S607, and
+  `common.py` to `RUF100`.
+
+  Semgrep's registry rule
+  `python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit`
+  reports that call too. The same line carries `# nosemgrep:` with that rule id alone and the
+  reason, and the engine's exceptions list holds its own dated entry under the rule id, so an
+  adopter needs none. The line also lists `E501` in its `noqa`, because the rule id alone is
+  longer than a line. `run_bounded(capture_result=True)` returns the module's own `ProcessResult`
+  (`returncode`, `stdout`, `stderr`): the rule reports a `subprocess.CompletedProcess(...)` call as
+  well, although it starts nothing. Neither rule reports every second start: a plain call such as
+  `subprocess.run(["/usr/bin/true"])`, literals alone and the full path, passes both.
+
+  The registry rule is not vendored, so no gate runs Semgrep with it.
+  `scripts/test_emitted_hook_lint.py` checks the source instead. It holds the whole line of the
+  one start to a constant, at the line of the call, and refuses the word `nosem` on any other
+  line of the checkpoint scripts, and a carriage return that ends no CRLF in them. In the syntax
+  tree it refuses a further start through `subprocess` or `os`, with a literal program or not, an
+  import of `asyncio`, `importlib`, `multiprocessing` or `pty`, and `__import__`. It does not see
+  a start reached through `getattr`, a module bound to another name, `ctypes` or another module,
+  or `exec` and `eval`.
+
+  The entries of the exceptions list have a reader of their own
+  (`internal/config/semgrep_subprocess_waivers_test.go`). It reads the comments of every tracked
+  Python file and refuses a file with such a carriage return. Semgrep also obeys the word inside
+  a string or a docstring; outside the checkpoint scripts no check refuses that.
 - **The sandbox's user mapping.** `sandbox.py` passed `--user $(id -u):$(id -g)` so a bind mount
   keeps host ownership. `os.getuid` does not exist on Windows, where Docker Desktop maps that
   ownership itself, so the flag is omitted there.
