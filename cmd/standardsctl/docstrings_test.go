@@ -7,9 +7,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -230,6 +233,122 @@ func TestRunDocstrings_PrePush(t *testing.T) {
 	time.Sleep(time.Millisecond)
 	if err := runDocstringsPrePush(shortCtx, dir, nil, strings.NewReader(line)); commandExitCode(io.Discard, err) != 2 {
 		t.Fatalf("expired pre-push stdin context: want exit 2, got err=%v", err)
+	}
+}
+
+// TestRunDocstrings_PrePushOwnFunctions: a merge of the default branch is not charged to the pushed branch, by --pre-push and by --own-functions.
+func TestRunDocstrings_PrePushOwnFunctions(t *testing.T) {
+	dir := initDocstringsFixtureRepo(t, map[string]string{"pkg/a.go": "package pkg\n"})
+	commit := func(rel, body string) string {
+		writeDocstringsFixtureFile(t, dir, rel, "package pkg\n\n"+body)
+		runDocstringsGit(t, dir, "add", rel)
+		runDocstringsGit(t, dir, "commit", "-q", "-m", rel)
+		return runDocstringsGitOut(t, dir, "rev-parse", "HEAD")
+	}
+	fork := runDocstringsGitOut(t, dir, "rev-parse", "HEAD")
+	landed := commit("pkg/main.go", "func FromMain() {}\n")
+	runDocstringsGit(t, dir, "update-ref", "refs/remotes/origin/main", landed)
+	remote := filepath.Join(t.TempDir(), "remote.git") // it names main as its default branch
+	runDocstringsGit(t, dir, "init", "-q", "--bare", "-b", "main", remote)
+	runDocstringsGit(t, dir, "push", "-q", remote, landed+":refs/heads/main")
+	runDocstringsGit(t, dir, "config", "remote.origin.url", remote)
+	runDocstringsGit(t, dir, "checkout", "-q", "-b", "topic", fork)
+	pushed := commit("pkg/b.go", "// B is documented.\nfunc B() {}\n")
+	runDocstringsGit(t, dir, "merge", "-q", "--no-edit", landed)
+	merged := runDocstringsGitOut(t, dir, "rev-parse", "HEAD")
+	bare := commit("pkg/c.go", "func C() {}\n")
+	for _, tc := range []struct {
+		name, head string
+		want       int
+	}{{"merge alone", merged, 0}, {"own bare function behind it", bare, 1}} {
+		line := "refs/heads/topic " + tc.head + " refs/heads/topic " + pushed + "\n"
+		if out, code := runDocstringsWithStdin(t, line, "check", "--path="+dir, "--pre-push"); code != tc.want {
+			t.Errorf("--pre-push, %s: want exit %d, got %d:\n%s", tc.name, tc.want, code, out)
+		}
+		if out, code := runDocstringsCaptured(t, "check", "--path="+dir, "--base="+pushed, "--head="+tc.head, "--own-functions"); code != tc.want {
+			t.Errorf("--own-functions, %s: want exit %d, got %d:\n%s", tc.name, tc.want, code, out)
+		}
+	}
+	if _, code := runDocstringsCaptured(t, "check", "--path="+dir, "--base="+pushed, "--head="+merged); code != 1 {
+		t.Errorf("a plain range counts every line of it: want exit 1, got %d", code)
+	}
+	for _, args := range [][]string{{"--own-functions"}, {"--own-functions", "--base=" + pushed}, {"--own-functions", "--head=" + merged}} {
+		if out, code := runDocstringsCaptured(t, append([]string{"check", "--path=" + dir}, args...)...); code != 2 {
+			t.Errorf("%v: want exit 2, got %d:\n%s", args, code, out)
+		}
+	}
+	runDocstringsGit(t, dir, "update-ref", "refs/remotes/origin/other", landed)
+	runDocstringsGit(t, dir, "update-ref", "-d", "refs/remotes/origin/main")
+	out, code := runDocstringsCaptured(t, "check", "--path="+dir, "--base="+pushed, "--head="+merged, "--own-functions")
+	if code != 1 || !strings.Contains(out, "functions of merged commits count too (") {
+		t.Errorf("default branch not known here: want exit 1 and the reason, got %d:\n%s", code, out)
+	}
+}
+
+// standInGit puts a shell script in front of git: it notes each call of command in the returned file and answers that call with answer.
+func standInGit(t *testing.T, command, answer string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in for git is a POSIX shell script")
+	}
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	calls := filepath.Join(bin, "calls")
+	script := "#!/bin/sh\ncase \"$*\" in *" + command + "*) echo asked >> '" + calls + "'; " + answer + " ;; esac\nexec '" + git + "' \"$@\"\n"
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission, go_file-permissions_rule-fileperm -- the stand-in for git has to be executable; 0o700 is least privilege
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o700); err != nil { //nolint:gosec // an executable stand-in
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return calls
+}
+
+// TestRunDocstrings_PrePushDeadline: a check whose time is up ends with exit 2 and never as a skipped ref. Here the remote uses it up.
+func TestRunDocstrings_PrePushDeadline(t *testing.T) {
+	dir := initDocstringsFixtureRepo(t, map[string]string{"pkg/a.go": "package pkg\n"})
+	head := runDocstringsGitOut(t, dir, "rev-parse", "HEAD")
+	standInGit(t, "ls-remote", "exec sleep 60")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	line := "refs/heads/feat " + head + " refs/heads/feat " + strings.Repeat("0", 40) + "\n"
+	if err := runDocstringsPrePush(ctx, dir, nil, strings.NewReader(line)); commandExitCode(io.Discard, err) != 2 {
+		t.Fatalf("time used up by the remote: want exit 2, got err=%v", err)
+	}
+}
+
+// TestRunDocstrings_PrePushAsksOnce: the refs of one push share one question to the remote, and a push of new commits asks none.
+func TestRunDocstrings_PrePushAsksOnce(t *testing.T) {
+	dir := initDocstringsFixtureRepo(t, map[string]string{"pkg/a.go": "package pkg\n"})
+	base := runDocstringsGitOut(t, dir, "rev-parse", "HEAD")
+	var heads []string
+	for _, name := range []string{"one", "two"} {
+		writeDocstringsFixtureFile(t, dir, "pkg/"+name+".go", "package pkg\n")
+		runDocstringsGit(t, dir, "add", ".")
+		runDocstringsGit(t, dir, "commit", "-q", "-m", name)
+		heads = append(heads, runDocstringsGitOut(t, dir, "rev-parse", "HEAD"))
+	}
+	calls := standInGit(t, "ls-remote", "exit 1")
+	for _, tc := range []struct {
+		name, remote string
+		want         int
+	}{{"new commits over an old head", base, 0}, {"two new branches", strings.Repeat("0", 40), 1}} {
+		var lines strings.Builder
+		for i, head := range heads {
+			fmt.Fprintf(&lines, "refs/heads/b%d %s refs/heads/b%d %s\n", i, head, i, tc.remote)
+		}
+		if out, code := runDocstringsWithStdin(t, lines.String(), "check", "--path="+dir, "--pre-push"); code != 0 {
+			t.Fatalf("%s: want exit 0, got %d:\n%s", tc.name, code, out)
+		}
+		asked, err := os.ReadFile(calls)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		if got := strings.Count(string(asked), "asked"); got != tc.want {
+			t.Errorf("%s: the remote was asked %d times, want %d", tc.name, got, tc.want)
+		}
 	}
 }
 

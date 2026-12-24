@@ -280,12 +280,13 @@ def check_docstring_range(base, head):
 
     Without a pushed-range base the range would be the whole history, whose old functions
     this push did not touch, so the check is skipped with that reason; CI checks the pull
-    request range against its base either way.
+    request range against its base either way. Functions that a merge of the default branch
+    brought are left out: they are not this push's work.
     """
     if not base:
         print("Docstring check: skipped, no pushed-range base; CI checks pull request range")
         return
-    cli(["docstrings", "check", f"--base={base}", f"--head={head}"])
+    cli(["docstrings", "check", f"--base={base}", f"--head={head}", "--own-functions"])
 
 
 def check_merge_range(base, head):

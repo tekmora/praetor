@@ -383,7 +383,7 @@ func TestResolvePrePushBase_RewrittenBranch_3D(t *testing.T) {
 		{"unknown remote head uses the merge base", rewritten, strings.Repeat("d", 40), mainOID},
 	}
 	for _, tc := range cases {
-		got, skip := docstrings.ResolvePrePushBase(t.Context(), dir, "origin", tc.local, tc.remote)
+		got, skip := docstrings.ResolvePrePushBase(t.Context(), dir, tc.local, tc.remote, docstrings.AskDefaultRef(t.Context(), dir, "origin"))
 		if skip != "" || got != tc.want {
 			t.Fatalf("%s: got base %q skip %q, want %q", tc.name, got, skip, tc.want)
 		}
@@ -419,7 +419,7 @@ func TestDefaultBaseRef_RemoteSymrefOverStaleLocal_3D(t *testing.T) {
 	runGitCmd(t, dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/feat")
 
 	assertDefaultBaseRef(t, "reachable remote", dir, "origin/main", "remote")
-	base, skip := docstrings.ResolvePrePushBase(t.Context(), dir, "origin", featOID, strings.Repeat("0", 40))
+	base, skip := docstrings.ResolvePrePushBase(t.Context(), dir, featOID, strings.Repeat("0", 40), docstrings.AskDefaultRef(t.Context(), dir, "origin"))
 	if skip != "" || base != mainOID {
 		t.Fatalf("ResolvePrePushBase with stale local origin/HEAD: got base=%q skip=%q, want %q", base, skip, mainOID)
 	}
