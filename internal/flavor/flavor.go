@@ -103,6 +103,17 @@ type ConfigSearch struct {
 	// counts as absent. Such a search names the configuration in use by content, so not even
 	// --force writes Path beside another name it reads (templateDisposition).
 	Reads func(repoPath, name string) bool `json:"-"`
+	// Valid, when set, judges the content of one name in place of the template's Validator, for a tool
+	// that takes its configuration in another form from each file.
+	Valid func(name string, content []byte) bool `json:"-"`
+}
+
+// valid reports whether content is a configuration the template accepts under name.
+func (t TemplateItem) valid(name string, content []byte) bool {
+	if t.Search != nil && t.Search.Valid != nil {
+		return t.Search.Valid(name, content)
+	}
+	return t.Validator == nil || t.Validator(content)
 }
 
 // namesByContent reports whether t's search decides by content which file the tool reads.

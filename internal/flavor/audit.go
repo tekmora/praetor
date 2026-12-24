@@ -367,7 +367,7 @@ func presentNames(repoPath string, t TemplateItem) []string {
 
 // TemplateSatisfied reports whether the repository carries the template under its
 // canonical path or any accepted alternative, as a regular file whose content satisfies
-// the template's validator.
+// the template's validator, or the one its search order names (ConfigSearch.Valid).
 //
 // Presence used to be the whole check. The scaffolder wrote a one-line comment for every
 // template it had no body for, and the audit then scored that comment as the workflow,
@@ -386,7 +386,7 @@ func TemplateSatisfied(repoPath string, t TemplateItem) bool {
 	}
 	for i := 0; i < len(candidates) && i < maxTemplateCandidates; i++ {
 		content, ok := readRequiredFile(repoPath, candidates[i])
-		if ok && (t.Validator == nil || t.Validator(content)) {
+		if ok && t.valid(candidates[i], content) {
 			return true
 		}
 	}

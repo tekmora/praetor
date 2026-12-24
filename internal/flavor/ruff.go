@@ -7,6 +7,7 @@ package flavor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 
 	"github.com/cordanaLLM/praetor/internal/gomanifest"
@@ -40,22 +41,33 @@ var priorRuffDigests = map[string]string{
 // ruffSearch lists the files ruff takes its configuration from in one directory, in its order:
 // .ruff.toml, then ruff.toml, then pyproject.toml where it has a [tool.ruff] table.
 func ruffSearch() *ConfigSearch {
-	return &ConfigSearch{Tool: "ruff", Names: []string{".ruff.toml", ruffConfigFile, pyprojectFile}, Reads: ruffReads}
+	return &ConfigSearch{Tool: "ruff", Names: []string{".ruff.toml", ruffConfigFile, pyprojectFile}, Reads: ruffReads, Valid: validRuffConfig}
 }
 
-// pyproject is what the ruff scaffold reads of pyproject.toml.
-type pyproject struct {
-	Project struct {
-		RequiresPython string `toml:"requires-python"`
-	} `toml:"project"`
-	// Tool is read by key: an empty [tool.ruff] table decodes to a present key only.
-	Tool map[string]any `toml:"tool"`
-}
+// pyproject is a decoded pyproject.toml. It is read by exact key, as ruff reads it: a struct would take
+// [Tool.ruff] for [tool.ruff], and would not show a table header that holds nothing.
+type pyproject map[string]any
 
 // configuresRuff reports whether the manifest has a [tool.ruff] table, an empty one included.
 func (p pyproject) configuresRuff() bool {
-	_, ok := p.Tool["ruff"]
-	return ok
+	tool, ok := p["tool"].(map[string]any)
+	if !ok {
+		return false
+	}
+	_, table := tool["ruff"].(map[string]any)
+	return table
+}
+
+// requiresPython is the Python range the project states, or "".
+func (p pyproject) requiresPython() string {
+	project, ok := p["project"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	if text, ok := project["requires-python"].(string); ok {
+		return text
+	}
+	return ""
 }
 
 // readPyproject decodes the root pyproject.toml of repoPath. A repository without one decodes to
@@ -69,14 +81,51 @@ func readPyproject(repoPath string) (pyproject, error) {
 	if err != nil {
 		return document, err
 	}
+	return decodePyproject(data)
+}
+
+// decodePyproject reads a pyproject.toml whose tables have the shape the format gives them. Any other
+// is an error, not a manifest without ruff: ruff also reads a tool that is an array.
+func decodePyproject(data []byte) (pyproject, error) {
+	var document pyproject
 	// ruff reads past a byte-order mark, which the TOML decoder refuses.
-	err = util.DecodeTOML(pyprojectFile, gomanifest.TrimBOM(data), &document)
-	return document, err
+	if err := util.DecodeTOML(pyprojectFile, gomanifest.TrimBOM(data), &document); err != nil {
+		return nil, err
+	}
+	for _, key := range []string{"tool", "project"} {
+		if value, set := document[key]; set {
+			if _, table := value.(map[string]any); !table {
+				return nil, fmt.Errorf("parse %s: %s is no table", pyprojectFile, key)
+			}
+		}
+	}
+	if project, ok := document["project"].(map[string]any); ok {
+		if _, text := project["requires-python"].(string); !text && project["requires-python"] != nil {
+			return nil, fmt.Errorf("parse %s: requires-python is no text", pyprojectFile)
+		}
+	}
+	return document, nil
 }
 
 // assignsRuffKey is assignsTOMLKey for a file ruff reads, which may start with a byte-order
 // mark the TOML decoder refuses.
 func assignsRuffKey(content []byte) bool { return assignsTOMLKey(gomanifest.TrimBOM(content)) }
+
+// validRuffConfig judges content as ruff reads it from name. In pyproject.toml the [tool.ruff] table
+// is the configuration, an empty one included. In its own files ruff refuses a tool table as an
+// unknown field, a bare [tool] header included, so that content configures nothing.
+func validRuffConfig(name string, content []byte) bool {
+	if name == pyprojectFile {
+		document, err := decodePyproject(content)
+		return err == nil && document.configuresRuff()
+	}
+	var document map[string]any
+	if util.DecodeTOML(name, gomanifest.TrimBOM(content), &document) != nil {
+		return false
+	}
+	_, tool := document["tool"]
+	return !tool && assignsRuffKey(content)
+}
 
 // ruffReads reports whether ruff takes name as configuration: every searched name but
 // pyproject.toml, which ruff reads as configuration only where it has a [tool.ruff] table. A
@@ -107,7 +156,7 @@ func ruffNotes(repoPath string) []string {
 		return nil
 	}
 	var notes []string
-	if document.Project.RequiresPython == "" {
+	if document.requiresPython() == "" {
 		notes = append(notes, ruffConfigFile+" sets no target-version and "+pyprojectFile+
 			" declares no requires-python, so ruff applies its own default release")
 	}

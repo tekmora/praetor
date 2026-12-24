@@ -184,9 +184,58 @@ func TestApplyFlavor_Boundary_PythonMLNamesTheRuffConfigInUse(t *testing.T) {
 	}
 }
 
+// Boundary: an empty [tool.ruff] table of pyproject.toml is the project's configuration for the audit
+// as well, with nothing else in the file. In ruff's own files that table is an unknown field, and a
+// file that holds only comments sets nothing: the audit reports both.
+func TestAuditFlavor_Boundary_PythonMLAcceptsAnEmptyRuffTable(t *testing.T) {
+	for _, tc := range []struct {
+		name, file, text string
+		covered, missing bool
+	}{
+		{"empty table alone", "pyproject.toml", "[tool.ruff]\n", true, false},
+		{"empty table behind a byte-order mark", "pyproject.toml", "\ufeff[tool.ruff]\n", true, false},
+		{"empty table with a comment", "pyproject.toml", "[tool.ruff]\n# line-length = 90\n", true, false},
+		{"commented table", "pyproject.toml", "# [tool.ruff]\n", false, false},
+		{"another empty table", "pyproject.toml", "[tool.black]\n", false, false},
+		{"comment-only ruff.toml", "ruff.toml", "# line-length = 90\n", false, true},
+		{"empty other table in ruff.toml", "ruff.toml", "[lint]\n", false, true},
+		{"project table in ruff.toml", "ruff.toml", "[tool.ruff]\n", false, true},
+		{"filled project table in ruff.toml", "ruff.toml", "[tool.ruff]\nline-length = 90\n", false, true},
+		{"project table in .ruff.toml", ".ruff.toml", "\ufeff[tool.ruff.lint]\nselect = [\"E\"]\n", true, true},
+		{"setting in ruff.toml", "ruff.toml", "line-length = 90\n", false, false},
+		{"bare tool header behind a setting", "ruff.toml", "line-length = 90\n[tool]\n", false, true},
+		{"another tool in ruff.toml", "ruff.toml", "line-length = 90\n[tool.black]\n", false, true},
+		{"no table in pyproject.toml", "pyproject.toml", "[tool]\nruff = false\n", false, false},
+		{"an array of tables", "pyproject.toml", "[[tool.ruff]]\n", false, false},
+		{"other case in pyproject.toml", "pyproject.toml", "[Tool.ruff]\nline-length = 90\n", false, false},
+		{"tables of the project and an empty one", "pyproject.toml", "[project]\nname = \"p\"\n[tool.ruff]\n", true, false},
+	} {
+		repo := repoWithFiles(t, map[string]string{"requirements.txt": "torch\n", tc.file: tc.text})
+		report := applyPythonML(t, repo, false)
+		if covered := len(report.CoveredTemplates) == 1; covered != tc.covered {
+			t.Errorf("%s: covered %+v created %v", tc.name, report.CoveredTemplates, report.CreatedTemplates)
+		}
+		if missing := slices.Contains(missingPaths(auditPythonML(t, repo)), "ruff.toml"); missing != tc.missing {
+			t.Errorf("%s: the audit reports ruff.toml missing = %v, want %v", tc.name, missing, tc.missing)
+		}
+	}
+}
+
 // Negative: a pyproject.toml that cannot be parsed may configure ruff, so nothing is written
 // beside it and the report says why.
 func TestApplyFlavor_Negative_PythonMLWithholdsBesideAnUnreadableProject(t *testing.T) {
+	for name, text := range map[string]string{
+		"tool as an array of tables": "[[tool]]\nline-length = 90\n", "tool as an array": "tool = [{line-length = 90}]\n", "tool as a value": "tool = 1\n",
+		"project as a value": "project = \"x\"\n[tool.ruff]\n", "requires-python as a number": "[project]\nrequires-python = 3\n[tool.ruff]\n",
+	} {
+		repo := repoWithFiles(t, map[string]string{"requirements.txt": "torch\n", "pyproject.toml": text})
+		if report := applyPythonML(t, repo, false); len(report.CreatedTemplates) != 0 || len(report.CoveredTemplates) != 0 {
+			t.Errorf("%s: created %v, covered %v", name, report.CreatedTemplates, report.CoveredTemplates)
+		}
+		if missing := missingPaths(auditPythonML(t, repo)); !slices.Contains(missing, "ruff.toml") {
+			t.Errorf("%s: the audit reports %v", name, missing)
+		}
+	}
 	repo := repoWithFiles(t, map[string]string{"pyproject.toml": "[project\ndependencies = [\"torch\"]\n"})
 	report := applyPythonML(t, repo, false)
 	if _, err := os.Stat(filepath.Join(repo, "ruff.toml")); !os.IsNotExist(err) {
