@@ -5,8 +5,11 @@
 // breadth first until no new state appears. Two orders that end in the same state (see key()) are
 // followed once. The server may serve or refuse each request as it likes, so any number of
 // sign-outs and new sign-ins is among the orders. What the page must show comes from the class
-// Rule below, which keeps everything heard and shares no code with the app.
-import { expect, test, vi } from 'vitest';
+// Rule below, which keeps everything heard and shares no code with the app. Each order is played
+// on a new app from its start: a request under way holds functions of the store that are half run,
+// and those cannot be copied.
+import { beforeAll, expect, test, vi } from 'vitest';
+import { ABORTED, clock, installHost, settled } from '../../test/model-host.ts';
 import { ConsoleApp } from '../app.svelte.ts';
 import { safeStorage } from '../view/storage.ts';
 import { WITHDRAWN_POLL_MS } from './questions.svelte.ts';
@@ -46,8 +49,6 @@ const FILES: readonly File[] = ['cards', 'graph'];
 /** Far above what a search finds, so reaching it means it did not come to an end. */
 const LIMIT = 60_000;
 
-/** Microtask turns that carry one event through the app. */
-const TURNS = 24;
 const QUESTION = { id: 'q', revision: 'r1', text: 'Synthetic', choices: [{ id: 'a', label: 'A' }] };
 const RECORDED = { state: 'answered', choiceId: 'a', revision: 'r1' };
 const LIST = JSON.stringify({ questions: [QUESTION] });
@@ -219,6 +220,9 @@ interface Held {
 	resolve: (result: unknown) => void;
 }
 
+/** Of each file, the oldest open and the newest counting sign-in. */
+type Signins = (number | undefined)[][];
+
 class World {
 	readonly rule = new Rule();
 	readonly app: ConsoleApp;
@@ -237,7 +241,7 @@ class World {
 
 	/** A fresh page whose first read is under way. */
 	constructor() {
-		vi.clearAllTimers();
+		clock.reset();
 		reader.load = () => this.#file();
 		this.app = new ConsoleApp({
 			fetchImpl: this.#fetch,
@@ -279,7 +283,7 @@ class World {
 			keep(request);
 			init.signal?.addEventListener('abort', () => {
 				this.#forget(request);
-				reject(new DOMException('aborted', 'AbortError'));
+				reject(ABORTED);
 			});
 		});
 	}
@@ -314,7 +318,7 @@ class World {
 		if (this.read) letters.push('L', 'O', 'E', 'M');
 		if (this.post) letters.push('C', 'P', 'X', 'Y', 'Z');
 		if (this.retry) letters.push('y', 'z', 'w', 'v');
-		if (!letters.length && vi.getTimerCount() > 0) letters.push('T');
+		if (!letters.length && clock.count() > 0) letters.push('T');
 		return letters;
 	}
 
@@ -324,7 +328,7 @@ class World {
 		if ('FGfgHhkij'.includes(letter)) this.#onFiles(letter as FileLetter);
 		else if ('nrTa'.includes(letter)) this.#onPage(letter as PageLetter);
 		else this.#reply(letter as ReadReply | AnswerReply | RetryReply);
-		for (let turn = 0; turn < TURNS; turn++) await null;
+		await settled();
 	}
 
 	/** An event of the public files. */
@@ -339,7 +343,7 @@ class World {
 	#onPage(letter: PageLetter): void {
 		if (letter === 'n') this.#notice();
 		else if (letter === 'r') void this.store.refresh();
-		else if (letter === 'T') vi.advanceTimersByTime(WITHDRAWN_POLL_MS);
+		else if (letter === 'T') clock.advance(WITHDRAWN_POLL_MS);
 		else this.#submit();
 	}
 
@@ -439,7 +443,7 @@ class World {
 		const { store, rule } = this;
 		const out = store.signinRequired;
 		const waiting = (this.post ? 1 : 0) + (this.retry ? 1 : 0);
-		const unasked = !this.read && vi.getTimerCount() === waiting;
+		const unasked = !this.read && clock.count() === waiting;
 		const found: [boolean, string][] = [
 			[rule.out && !out, 'signed in although the rule says signed out'],
 			[!rule.out && out, 'signed out without a cause'],
@@ -475,9 +479,11 @@ class World {
 
 	/** What the app shows, what the rule holds, and how the numbers it may compare are ordered. */
 	key(): string {
+		const counting = this.rule.counting();
+		const signins = this.#signins(counting);
 		const pending = [this.read, this.post, this.retry].map((r) => r?.sent);
-		const held = this.held.map((h) => this.#heldAgainst(h));
-		const order = [this.#files(), pending.map((sent) => this.#against(sent)), held];
+		const held = this.held.map((h) => this.#heldAgainst(h, counting, signins));
+		const order = [this.#files(signins), pending.map((sent) => this.#against(sent, signins)), held];
 		return JSON.stringify([this.#shown(), this.#kept(), order]);
 	}
 
@@ -514,23 +520,22 @@ class World {
 			rule.update.sent > 0,
 			this.noticed,
 			this.#bad(),
-			vi.getTimerCount(),
+			clock.count(),
 			read && [post && read.sent < post.sent, retry && read.sent < retry.sent]
 		];
 	}
 
 	/** Of each file: is a sign-in left for the service, and did an update leave after it. */
-	#files(): unknown[] {
+	#files(signins: Signins): unknown[] {
 		const { rule } = this;
-		return this.#signins().map(([oldest, newest]) => [
+		return signins.map(([oldest, newest]) => [
 			oldest !== undefined,
 			newest !== undefined && newest > rule.update.sent
 		]);
 	}
 
 	/** The oldest open and the newest counting sign-in of each file. */
-	#signins(): (number | undefined)[][] {
-		const counting = this.rule.counting();
+	#signins(counting: Rule['signins']): Signins {
 		return FILES.map((file) => {
 			const mine = counting.filter((s) => s.file === file);
 			return [mine.find((s) => s.at > this.rule.listed)?.at, mine.at(-1)?.at];
@@ -541,13 +546,13 @@ class World {
 	 * A held file read: whether a newer one has left, and how its number and send stand to the
 	 * sign-ins that its answer would end or follow. The service never compares its send.
 	 */
-	#heldAgainst({ sent, read }: Held): unknown[] {
+	#heldAgainst({ sent, read }: Held, counting: Rule['signins'], signins: Signins): unknown[] {
 		const { rule } = this;
-		const mine = rule.counting().filter((s) => s.file === 'cards');
+		const mine = counting.filter((s) => s.file === 'cards');
 		const ends = [mine.find((s) => s.at > rule.listed), mine.at(-1)].map(
 			(s) => s !== undefined && read > s.read
 		);
-		const after = this.#signins().map(([, newest]) => newest !== undefined && sent > newest);
+		const after = signins.map(([, newest]) => newest !== undefined && sent > newest);
 		return [
 			this.#fileReads.cards === read,
 			read > rule.good.cards,
@@ -558,10 +563,10 @@ class World {
 	}
 
 	/** How the send of a request under way stands to everything that was heard before. */
-	#against(sent: number | undefined): unknown {
+	#against(sent: number | undefined, signins: Signins): unknown {
 		if (sent === undefined) return undefined;
 		const { rule } = this;
-		const after = this.#signins().map((file) => file.map((at) => at !== undefined && sent > at));
+		const after = signins.map((file) => file.map((at) => at !== undefined && sent > at));
 		const newest = Math.max(rule.listed, rule.refusal, rule.gone);
 		const marks = [rule.listed, newest, rule.news, rule.refusal, rule.update.sent, rule.update.at];
 		return [after, marks.map((mark) => sent > mark)];
@@ -571,7 +576,7 @@ class World {
 /** A new app taken through these events. */
 async function replay(letters: readonly Letter[]): Promise<World> {
 	const world = new World();
-	for (let turn = 0; turn < TURNS; turn++) await null;
+	await settled();
 	for (const letter of letters) await world.act(letter);
 	return world;
 }
@@ -629,39 +634,99 @@ async function expand(graph: Graph, state: number, note: Note): Promise<void> {
 	}
 }
 
-/** Every state the app can reach in this scope, each found by its shortest order of events. */
-async function explore(
-	scope: string
-): Promise<{ states: number; events: number; found: string[] }> {
-	const found = new Map<string, string>();
-	const note: Note = (name, letters) => {
-		if (!found.has(name)) found.set(name, `${name}: ${letters.join('')}`);
-	};
-	const graph: Graph = { scope, orders: [[]], answered: [[]], ids: new Map(), events: 0 };
-	// A broken app may never stop branching; the bound keeps the search finite.
-	for (let state = 0; state < graph.orders.length && graph.orders.length < LIMIT; state++) {
-		await expand(graph, state, note);
+/**
+ * The search of one set: every state the app can reach with its events, each found by its shortest
+ * order of them, breadth first. The cases of a set share it and take it forward piece by piece.
+ */
+class Search {
+	readonly #graph: Graph;
+	readonly #found = new Map<string, string>();
+	#state = 0;
+	#tail: Promise<void> = Promise.resolve();
+
+	/** Start at the state in which nothing has happened yet, with the events of `scope`. */
+	constructor(scope: string) {
+		this.#graph = { scope, orders: [[]], answered: [[]], ids: new Map(), events: 0 };
 	}
-	const loop = onCycle(graph.answered);
-	if (loop !== undefined) note('the reads do not end', graph.orders[loop]!);
-	return { states: graph.orders.length, events: graph.events, found: [...found.values()] };
+
+	/** Expand the states before this one, as far as no other case has. */
+	upTo(end: number): Promise<void> {
+		this.#tail = this.#tail.then(() => this.#expand(end));
+		return this.#tail;
+	}
+
+	/** Take each state before `end` through every event; new states join the list behind it. */
+	async #expand(end: number): Promise<void> {
+		const graph = this.#graph;
+		// A broken app may never stop branching; the bound keeps the search finite.
+		for (; this.#state < end && this.#state < graph.orders.length; this.#state++) {
+			if (graph.orders.length >= LIMIT) return;
+			await expand(graph, this.#state, this.#note);
+		}
+	}
+
+	/** Keep the first order that broke a rule; the search is breadth first, so it is a shortest one. */
+	readonly #note: Note = (name, letters) => {
+		if (!this.#found.has(name)) this.#found.set(name, `${name}: ${letters.join('')}`);
+	};
+
+	/** One line for each broken rule, with the order of events that broke it. */
+	get found(): string[] {
+		return [...this.#found.values()];
+	}
+
+	/** Once the search is at its end: note reads that do not, and say what it covered. */
+	complete(): { states: number; events: number; found: string[] } {
+		const graph = this.#graph;
+		const loop = onCycle(graph.answered);
+		if (loop !== undefined) this.#note('the reads do not end', graph.orders[loop]!);
+		return { states: graph.orders.length, events: graph.events, found: this.found };
+	}
 }
 
-test.each([
-	['one file, replies of the service and of an answer', 'FGnrTaLOEMCPXYZ'],
-	['two files', 'FGfgnrTLOEM'],
-	['held and replaced reads', 'FGHhkijrTLOEM'],
-	['a retry and the read before it', 'FGnrTayzwvLOCPXYZ']
-])(
-	'no order of events breaks the session: %s',
-	async (_name, scope) => {
-		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
-		const result = await explore(scope);
-		vi.useRealTimers();
-		expect(result.found).toEqual([]);
-		// A search that stopped early would prove nothing.
-		expect(result.states).toBeGreaterThan(1_000);
-		expect(result.states).toBeLessThan(LIMIT);
+/**
+ * The sets of events. `states` and `events` are what the search of a set must find: another number
+ * means that the search no longer covers what it did. A long search is cut into cases at the
+ * states in `cuts`, so that each case stays far under its time limit.
+ */
+const SETS = [
+	{
+		name: 'one file, replies of the service and of an answer',
+		scope: 'FGnrTaLOEMCPXYZ',
+		states: 5_127,
+		events: 45_479,
+		cuts: []
 	},
-	20_000
-);
+	{ name: 'two files', scope: 'FGfgnrTLOEM', states: 9_429, events: 90_385, cuts: [] },
+	{
+		name: 'held and replaced reads',
+		scope: 'FGHhkijrTLOEM',
+		states: 18_204,
+		events: 191_313,
+		cuts: [7_000, 13_000]
+	},
+	{
+		name: 'a retry and the read before it',
+		scope: 'FGnrTayzwvLOCPXYZ',
+		states: 1_295,
+		events: 11_538,
+		cuts: []
+	}
+];
+
+// What it returns puts the host's own functions back once the cases of this file are over.
+beforeAll(() => installHost());
+
+for (const { name, scope, states, events, cuts } of SETS) {
+	const search = new Search(scope);
+	for (const [part, end] of [...cuts, Infinity].entries()) {
+		const piece = cuts.length ? `, part ${part + 1} of ${cuts.length + 1}` : '';
+		test(`no order of events breaks the session: ${name}${piece}`, async () => {
+			await search.upTo(end);
+			expect(search.found).toEqual([]);
+			if (end !== Infinity) return;
+			// The last case of a set: the search is complete and covers what it must.
+			expect(search.complete()).toEqual({ states, events, found: [] });
+		}, 20_000);
+	}
+}
