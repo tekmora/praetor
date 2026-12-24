@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -74,9 +75,26 @@ func TestRunChildPassesStreamsAndExitCode(t *testing.T) {
 	}
 }
 
+// TestRunChildLeavesTheServerCacheOut: the server gets the switch whatever the caller has set, and the rest of the environment as it is.
+func TestRunChildLeavesTheServerCacheOut(t *testing.T) {
+	t.Setenv("PRAETOR_DECISION_HELPER_MODE", "environment")
+	for _, callers := range []string{"", "0"} {
+		t.Setenv("DECIDED_NO_CACHE", callers)
+		var stdout bytes.Buffer
+		err := runChild(t.Context(), os.Args[0], []string{"-test.run=TestDecisionChildHelper"}, strings.NewReader(""), &stdout, io.Discard)
+		if err != nil || stdout.String() != "DECIDED_NO_CACHE=1 PRAETOR_DECISION_HELPER_MODE=environment" {
+			t.Errorf("caller's value %q: the server saw %q, err=%v", callers, stdout.String(), err)
+		}
+	}
+}
+
 func TestDecisionChildHelper(t *testing.T) {
-	if os.Getenv("PRAETOR_DECISION_HELPER_MODE") == "" {
+	switch os.Getenv("PRAETOR_DECISION_HELPER_MODE") {
+	case "":
 		return
+	case "environment":
+		fmt.Printf("DECIDED_NO_CACHE=%s PRAETOR_DECISION_HELPER_MODE=environment", os.Getenv("DECIDED_NO_CACHE"))
+		os.Exit(0)
 	}
 	value := os.Getenv("PRAETOR_DECISION_HELPER_EXIT")
 	if _, err := io.Copy(os.Stdout, os.Stdin); err != nil {

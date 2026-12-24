@@ -37,6 +37,8 @@ const (
 	MaxRecordBytes = 1 << 20
 	maxScanEntries = 20000
 	maxBinaryBytes = 512 << 20
+	// exportTimeout bounds one export, the wait for another one included.
+	exportTimeout = 2 * time.Minute
 )
 
 // decided-mcp 0.31.2 hashes were checked against the release SHA256SUMS on 2026-10-16.
@@ -65,6 +67,7 @@ func Transform(text string) string {
 	return text[:match[2]] + updated + text[match[1]:]
 }
 
+// statusValue is the known status that a status line starts with, or nothing.
 func statusValue(line string) string {
 	values := []string{"Proposed", "Accepted", "Superseded", "Deprecated"}
 	for i := 0; i < len(values) && i < 4; i++ {
@@ -76,59 +79,69 @@ func statusValue(line string) string {
 	return ""
 }
 
-// Export rebuilds outDir/decisions from ADR records. Empty outDir selects the
-// repository cache; a nonempty outDir is an explicit caller-selected destination.
+// Export brings outDir/decisions to the ADR records by building a new folder and putting it in the place of the old one. Empty outDir
+// selects the repository cache; a nonempty outDir is an explicit caller-selected destination.
 func Export(ctx context.Context, repoRoot, outDir string) (Report, error) {
+	return exportWith(ctx, repoRoot, outDir, diskOps())
+}
+
+// exportWith is Export with the given calls that change the disk.
+func exportWith(ctx context.Context, repoRoot, outDir string, ops corpusOps) (Report, error) {
 	if ctx == nil {
 		return Report{}, errors.New("decision export requires a context")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, exportTimeout)
 	defer cancel()
-	if err := ctx.Err(); err != nil {
+	repo, err := openRepository(ctx, repoRoot)
+	if err != nil {
 		return Report{}, err
+	}
+	var records []exportedRecord
+	err = withCorpus(ctx, corpusRoot(repo, outDir), func(base *os.Root) (changeErr error) {
+		if records, changeErr = readRecords(ctx, repo); changeErr != nil {
+			return changeErr
+		}
+		return replaceExport(ctx, ops, base, records)
+	})
+	if err != nil {
+		return Report{}, fmt.Errorf("export ADR decision corpus: %w", err)
+	}
+	return reportOf(records), nil
+}
+
+// openRepository is the absolute path of an existing repository folder.
+func openRepository(ctx context.Context, repoRoot string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	repo, err := filepath.Abs(repoRoot)
 	if err != nil {
-		return Report{}, fmt.Errorf("resolve repository root: %w", err)
+		return "", fmt.Errorf("resolve repository root: %w", err)
 	}
 	root, err := contextopt.OpenDirectory(ctx, repo)
 	if err != nil {
-		return Report{}, fmt.Errorf("open repository root: %w", err)
+		return "", fmt.Errorf("open repository root: %w", err)
 	}
 	if err := root.Close(); err != nil {
-		return Report{}, fmt.Errorf("close repository root: %w", err)
+		return "", fmt.Errorf("close repository root: %w", err)
 	}
-	if outDir == "" {
-		outDir = filepath.Join(repo, ".standards", "cache", "decisions")
-	} else if !filepath.IsAbs(outDir) {
-		outDir = filepath.Join(repo, outDir)
-	}
-	if err := exportRecords(ctx, repo, outDir); err != nil {
-		return Report{}, fmt.Errorf("export ADR decision corpus: %w", err)
-	}
-	return collectExportReport(ctx, repo)
+	return repo, nil
 }
 
-func collectExportReport(ctx context.Context, repo string) (report Report, err error) {
-	report = Report{Written: []string{}, Skipped: []string{"README.md", "0000-template.md"}}
-	root, err := contextopt.OpenDirectoryIn(ctx, repo, adr.RecordDirectory)
-	if errors.Is(err, os.ErrNotExist) {
-		return report, nil
+// reportOf names the sources of the records and the scaffold files that are never records.
+func reportOf(records []exportedRecord) Report {
+	report := Report{Written: []string{}, Skipped: []string{"README.md", "0000-template.md"}}
+	for i := 0; i < len(records) && i < MaxRecords; i++ {
+		report.Written = append(report.Written, records[i].source)
 	}
-	if err != nil {
-		return Report{}, err
-	}
-	defer func() { err = errors.Join(err, root.Close()) }()
-	names, err := adrNames(root)
-	if err != nil {
-		return Report{}, err
-	}
-	for i := 0; i < len(names) && i < maxScanEntries; i++ {
-		if names[i] != "README.md" && names[i] != "0000-template.md" {
-			report.Written = append(report.Written, names[i])
-		}
-	}
-	return report, nil
+	return report
+}
+
+// exportedRecord is one ADR as the corpus holds it.
+type exportedRecord struct {
+	source  string // file name below docs/adr
+	name    string // file name in the corpus
+	content []byte
 }
 
 // readExportedRecord reads and transforms one ADR entry if it is a valid decision document.
@@ -143,58 +156,47 @@ func readExportedRecord(ctx context.Context, source *os.Root, name string) (*exp
 	if len(data) > MaxRecordBytes {
 		return nil, fmt.Errorf("%s/%s exceeds %d bytes", adr.RecordDirectory, name, MaxRecordBytes)
 	}
-	return &exportedRecord{name: "adr-" + strings.TrimSuffix(name, ".md") + ".md", content: []byte(Transform(string(data)))}, nil
+	corpusName := "adr-" + strings.TrimSuffix(name, ".md") + ".md"
+	return &exportedRecord{source: name, name: corpusName, content: []byte(Transform(string(data)))}, nil
 }
 
-func exportRecords(ctx context.Context, repo, outDir string) (err error) {
+// readRecords reads the ADR records of repo, sorted by name. A repository without the record folder has none.
+func readRecords(ctx context.Context, repo string) (records []exportedRecord, err error) {
 	source, err := contextopt.OpenDirectoryIn(ctx, repo, adr.RecordDirectory)
 	if errors.Is(err, os.ErrNotExist) {
-		return rebuildCorpus(ctx, outDir, nil)
+		return nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { err = errors.Join(err, source.Close()) }()
 	names, err := adrNames(source)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	records := make([]exportedRecord, 0, len(names))
 	for i := 0; i < len(names) && i < maxScanEntries; i++ {
 		record, readErr := readExportedRecord(ctx, source, names[i])
 		if readErr != nil {
-			return readErr
+			return nil, readErr
 		}
 		if record == nil {
 			continue
 		}
 		if len(records) >= MaxRecords {
-			return fmt.Errorf("ADR records exceed %d", MaxRecords)
+			return nil, fmt.Errorf("ADR records exceed %d", MaxRecords)
 		}
 		records = append(records, *record)
 	}
-	return rebuildCorpus(ctx, outDir, records)
+	return records, nil
 }
 
-type exportedRecord struct {
-	name    string
-	content []byte
-}
-
-func adrNames(root *os.Root) (names []string, err error) {
-	dir, err := root.Open(".")
+// adrNames lists the Markdown files of root, sorted.
+func adrNames(root *os.Root) ([]string, error) {
+	entries, err := readEntries(root, ".")
 	if err != nil {
 		return nil, err
 	}
-	defer func() { err = errors.Join(err, dir.Close()) }()
-	entries, err := dir.ReadDir(maxScanEntries + 1)
-	if err != nil && !errors.Is(err, io.EOF) {
-		return nil, err
-	}
-	if len(entries) > maxScanEntries {
-		return nil, fmt.Errorf("ADR directory exceeds %d entries", maxScanEntries)
-	}
-	names = make([]string, 0, len(entries))
+	names := make([]string, 0, len(entries))
 	for i := 0; i < len(entries) && i < maxScanEntries; i++ {
 		if !entries[i].IsDir() && strings.HasSuffix(entries[i].Name(), ".md") {
 			names = append(names, entries[i].Name())
@@ -204,46 +206,21 @@ func adrNames(root *os.Root) (names []string, err error) {
 	return names, nil
 }
 
-func rebuildCorpus(ctx context.Context, outDir string, records []exportedRecord) (err error) {
-	if err := contextopt.EnsureDirectory(ctx, outDir, 0o755); err != nil {
-		return err
-	}
-	root, err := contextopt.OpenDirectory(ctx, outDir)
+// readEntries lists one folder, up to maxScanEntries.
+func readEntries(root *os.Root, name string) (entries []os.DirEntry, err error) {
+	dir, err := root.Open(name)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer func() { err = errors.Join(err, root.Close()) }()
-	if err := root.RemoveAll("decisions"); err != nil {
-		return fmt.Errorf("remove previous decisions corpus: %w", err)
+	defer func() { err = errors.Join(err, dir.Close()) }()
+	entries, err = dir.ReadDir(maxScanEntries + 1)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
 	}
-	if err := root.MkdirAll("decisions/adr", 0o755); err != nil {
-		return fmt.Errorf("create ADR corpus directory: %w", err)
+	if len(entries) > maxScanEntries {
+		return nil, fmt.Errorf("folder exceeds %d entries", maxScanEntries)
 	}
-	for i := 0; i < len(records) && i < MaxRecords; i++ {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := writeCorpusRecord(root, records[i]); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func writeCorpusRecord(root *os.Root, record exportedRecord) error {
-	path := filepath.Join("decisions", "adr", record.name)
-	file, err := root.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-	if err != nil {
-		return fmt.Errorf("create corpus record %s: %w", record.name, err)
-	}
-	written, writeErr := file.Write(record.content)
-	if writeErr == nil && written != len(record.content) {
-		writeErr = io.ErrShortWrite
-	}
-	if err := errors.Join(writeErr, file.Close()); err != nil {
-		return fmt.Errorf("write corpus record %s: %w", record.name, err)
-	}
-	return nil
+	return entries, nil
 }
 
 // PinCheck requires the PATH binary to match the checked release digest.
@@ -279,14 +256,16 @@ func verifiedBinary(ctx context.Context) (string, error) {
 	return resolved, nil
 }
 
-// Serve exports the current repository corpus, verifies decided-mcp, then runs
-// it with the MCP stdio streams connected directly to the terminal client.
+// Serve verifies decided-mcp, publishes the current repository corpus, then runs it on that folder with the MCP stdio streams connected
+// directly to the terminal client. The server runs for a day at most.
 func Serve(ctx context.Context, repoRoot, outDir string) error {
 	return serve(ctx, repoRoot, outDir, verifiedBinary, runChild)
 }
 
+// serverRunner runs the server binary with its arguments and streams.
 type serverRunner func(context.Context, string, []string, io.Reader, io.Writer, io.Writer) error
 
+// serve is Serve with the given pin check and server runner.
 func serve(ctx context.Context, repoRoot, outDir string, check func(context.Context) (string, error), runner serverRunner) error {
 	if ctx == nil || check == nil || runner == nil {
 		return errors.New("decision serve requires a context, pin check and server runner")
@@ -294,20 +273,25 @@ func serve(ctx context.Context, repoRoot, outDir string, check func(context.Cont
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	repo, err := filepath.Abs(repoRoot)
-	if err != nil {
-		return fmt.Errorf("resolve repository root: %w", err)
-	}
-	if _, err := Export(ctx, repo, outDir); err != nil {
-		return err
-	}
+	// A server that cannot start leaves the folders of the running ones alone.
 	binary, err := check(ctx)
 	if err != nil {
 		return err
 	}
-	return runner(ctx, binary, []string{"--root", corpusRoot(repo, outDir)}, os.Stdin, os.Stdout, os.Stderr)
+	repo, err := openRepository(ctx, repoRoot)
+	if err != nil {
+		return err
+	}
+	root, err := serveCorpus(ctx, repo, outDir, diskOps())
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, maxServeLifetime)
+	defer cancel()
+	return runner(ctx, binary, []string{"--root", root}, os.Stdin, os.Stdout, os.Stderr)
 }
 
+// corpusRoot is the output directory of a repository: the given one, or the repository cache.
 func corpusRoot(repoRoot, outDir string) string {
 	if outDir == "" {
 		return filepath.Join(repoRoot, ".standards", "cache", "decisions")
@@ -318,7 +302,16 @@ func corpusRoot(repoRoot, outDir string) string {
 	return outDir
 }
 
+// noServerCache keeps decided-mcp from its cache in the home directory. The cache knows a record by its content and stores the path it was
+// read from, so a server would open the file of another folder that holds, or held, an equal record.
+const noServerCache = "DECIDED_NO_CACHE"
+
+// runChild runs the server with the given streams until it ends, and without the server's cache.
 func runChild(ctx context.Context, binary string, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	ctx, err := util.WithCommandEnvironmentEntry(ctx, noServerCache, "1")
+	if err != nil {
+		return fmt.Errorf("run decided-mcp: %w", err)
+	}
 	if err := util.RunCommandPassthrough(ctx, "", binary, stdin, stdout, stderr, args...); err != nil {
 		return fmt.Errorf("run decided-mcp: %w", err)
 	}

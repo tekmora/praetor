@@ -7,7 +7,17 @@ package util
 import (
 	"errors"
 	"os"
+	"syscall"
 )
+
+// windowsSharingViolation is ERROR_SHARING_VIOLATION; the same number has another meaning elsewhere.
+const windowsSharingViolation = syscall.Errno(32)
+
+// WindowsFileInUse reports whether err is Windows refusing to replace or remove a file that another process has open. Other platforms
+// allow both, and the reader keeps the content it opened.
+func WindowsFileInUse(err error, goos string) bool {
+	return WindowsPendingDelete(err, goos) || goos == "windows" && errors.Is(err, windowsSharingViolation)
+}
 
 // WindowsPendingDelete reports whether err is Windows refusing access to a lock file while
 // its deletion is still pending, which is another caller's Remove a moment earlier: Windows
