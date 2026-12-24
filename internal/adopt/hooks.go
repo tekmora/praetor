@@ -598,20 +598,55 @@ const evasionCommandSegments = `def commit_command(command, short_pattern):
     return search(domain, join_line_continuations(command))
 
 
+class CommandSegments(list):
+    """Retain raw command text alongside parsed short-flag spans."""
+
+    def __init__(self, parts, raw_command):
+        """Store short-flag spans and the unjoined source command."""
+        super().__init__(parts)
+        self.raw_command = raw_command
+
+
 def command_segments(command, short_pattern):
     """Scan executable message bodies iteratively, with no recursive parser calls."""
-    queue, parts = [(command, False)], []
+    return CommandSegments(walk_shell_queue(command, short_pattern, True), command)
+
+
+def heredoc_commands(raw_command, fallback, short_pattern):
+    """Return executable commands with literal here-document bodies masked."""
+    try:
+        commands = walk_shell_queue(raw_command, short_pattern, False)
+    except ValueError:
+        return [fallback]
+    return commands or [fallback]
+
+
+def walk_shell_queue(command, short_pattern, commit_only):
+    """Walk queued shell inputs iteratively without recursive parser calls."""
+    queue, items = [(command, False)], []
     for index in range(len(command) + 1):
         if index >= len(queue):
             break
-        spans, nested = scan_shell_input(queue[index], short_pattern)
-        parts.extend(spans)
+        produced, nested = scan_queue_entry(queue[index], short_pattern, commit_only)
+        items.extend(produced)
         queue.extend(nested)
         if len(queue) > len(command) + 1:
             raise ValueError(
                 f"invalid shell command: executable span bound exceeded: {len(command) + 1}"
             )
-    return parts
+    return items
+
+
+def scan_queue_entry(source, short_pattern, commit_only):
+    """Dispatch one queue entry to commit-span or masked-command extraction."""
+    if commit_only:
+        return scan_shell_input(source, short_pattern)
+    command, document = source
+    if document:
+        _, nested = scan_shell_input(source, short_pattern)
+        return [], nested
+    _, judged, nested = walk_command_spans(command, short_pattern)
+    return [join_line_continuations(judged)], nested
 
 
 def scan_shell_input(source, short_pattern):
@@ -636,6 +671,12 @@ def scan_command_spans(command, short_pattern):
     """Mask data operands while collecting executable message substitutions."""
     if not commit_command(command, short_pattern):
         return [(command, bool(re.search(READ_ONLY_VETO, command)))], []
+    parts, _, nested = walk_command_spans(command, short_pattern)
+    return parts, nested
+
+
+def walk_command_spans(command, short_pattern):
+    """Walk command text and return short-flag spans, masked text and nested work."""
     spans = CommandSpans(command, short_pattern)
     for _ in range(len(command)):
         if spans.position >= len(command):
@@ -646,9 +687,10 @@ def scan_command_spans(command, short_pattern):
         raise ValueError("invalid shell command: unbalanced shell stack")
     if spans.documents:
         raise ValueError("invalid shell command: unterminated here-document")
+    judged = "".join(spans.judged)
     if spans.whole:
-        return [("".join(spans.judged), True)], spans.nested
-    return spans.parts, spans.nested
+        return [(judged, True)], judged, spans.nested
+    return spans.parts, judged, spans.nested
 
 
 class CommandSpans:
@@ -658,7 +700,7 @@ class CommandSpans:
     here_line_limit = 256
     state_start = READ_ONLY_VETO.index("(?i:")
     state_pattern = READ_ONLY_VETO[state_start:]
-    here_pattern = r"^<<(-?)[ \t]*(\"[^\"]*\"|'[^']*'|[-A-Za-z0-9_]+)"
+    here_pattern = r"^<<(-?)[ \t]*(\"[^\"]*\"|'[^']*'|\\[-A-Za-z0-9_]+|[-A-Za-z0-9_]+)"
     redirect_pattern = r"^&?[<>](?:[<>|]|&[0-9-]*)?"
     data_option_pattern = re.compile(
         r"^(--(?:message|file|reuse-message|reedit-message|author|date)(=|$)|-[mFCc])"
@@ -985,7 +1027,7 @@ class CommandSpans:
                 raise ValueError(
                     "invalid shell command: pending here-document bound exceeded: 16"
                 )
-            delimiter = match[2].strip("\"'")
+            delimiter = match[2].strip("\"'").lstrip("\\")
             self.documents.append(
                 (
                     delimiter,
@@ -1045,9 +1087,25 @@ class CommandSpans:
         raise ValueError("invalid shell command: unterminated here-document")
 
 
+def search_process_kill(pattern, text, segments, short_pattern):
+    """Search process-kill patterns after masking literal here-document bodies."""
+    literals = RULE_PREFILTERS.get(pattern, ())
+    if not any(literal in text for literal in literals):
+        return False
+    raw = getattr(segments, "raw_command", text)
+    if "<<" not in raw:
+        return search(pattern, text)
+    for candidate in heredoc_commands(raw, text, short_pattern):
+        if search(pattern, candidate):
+            return True
+    return False
+
+
 def search_command(pattern, text, segments, short_pattern):
-    """Search short commit/am flags after each span's read-only exemption."""
+    """Search short commit/am flags and process kills with shell-span masking."""
     if pattern != short_pattern:
+        if "pkill" in RULE_PREFILTERS.get(pattern, ()):
+            return search_process_kill(pattern, text, segments, short_pattern)
         return search(pattern, text)
     for segment in segments:
         text, veto = segment
@@ -1084,7 +1142,7 @@ func interceptorRefusals() []interceptorRefusal {
 	}
 	seen := map[string]bool{}
 	for _, rule := range agenthook.BuiltinRules() {
-		if name := ruleRefusalName(rule.Invariant); !seen[name] {
+		if name := ruleRefusalName(rule.RefusalKey()); !seen[name] {
 			seen[name] = true
 			refusals = append(refusals, interceptorRefusal{name, rule.RefusalPrefix()})
 		}
@@ -1092,10 +1150,10 @@ func interceptorRefusals() []interceptorRefusal {
 	return refusals
 }
 
-// ruleRefusalName is the Python name of the refusal a rule of invariant prints ahead of its
-// pattern: HISS_REFUSAL, DEV_01_REFUSAL.
-func ruleRefusalName(invariant string) string {
-	return strings.ToUpper(strings.ReplaceAll(invariant, "-", "_")) + "_REFUSAL"
+// ruleRefusalName is the Python name of the refusal a rule of key prints ahead of its
+// pattern: HISS_REFUSAL, PROCESS_KILL_REFUSAL, DEV_01_REFUSAL.
+func ruleRefusalName(key string) string {
+	return strings.ToUpper(strings.ReplaceAll(key, "-", "_")) + "_REFUSAL"
 }
 
 // buildBlockEvasionPY renders the interceptor from the engine's command policy: the built-in
@@ -1117,7 +1175,7 @@ func buildBlockEvasionPY() string {
 	}
 	exemptCount := 0
 	for _, rule := range agenthook.BuiltinRules() {
-		rules.WriteString(pythonPairEntry(pyToken{rule.Source, pyRaw}, pyToken{ruleRefusalName(rule.Invariant), pyName}))
+		rules.WriteString(pythonPairEntry(pyToken{rule.Source, pyRaw}, pyToken{ruleRefusalName(rule.RefusalKey()), pyName}))
 		if rule.ReadOnlyExempt {
 			exemptCount++
 			name := "READ_ONLY_EXEMPT_" + strconv.Itoa(exemptCount)
@@ -1414,6 +1472,7 @@ func warnPreservedCheckpoint(s *adoptSession, ready, written bool) {
 // TestPriorEvasionHookDigests_Boundary_CurrentRenderingRecorded fails until a changed rendering
 // is recorded here, so the next release still refreshes it (evasion_prior_test.go).
 var priorEvasionHookDigests = map[string]string{
+	"d662d5097efc00db0e0dccfbb58bf0dfcfa993335fac53bd73c9e1c765a39e44": "process-pattern kill refusal (pkill -f, pgrep -f into kill, killall -r)",
 	"6c6f93592ceb1781566f9862c45fc645c59bf8d232074797c1f27ffd3d67691c": "refuse commit/am argument lists with runtime splitting",
 	"07b82432098bf77cfbaa590d926183831786af235b577a2a8ca9f9d1e68056aa": "splitting Git option values retain uncertainty before the subcommand",
 	"48e31ba22b03e31c38f447d2f31bedb0cc7b38e65913a50d4530c9d183ac8c51": "quoted array expansions retain splitting inside data operands",

@@ -44,6 +44,30 @@ func TestRunGoldensPerDialect(t *testing.T) {
 	}
 }
 
+// TestRunProcessKillGoldensPerDialect checks one refused pkill -f call and one allowed
+// pgrep -af call across every preToolClients dialect.
+func TestRunProcessKillGoldensPerDialect(t *testing.T) {
+	root := repository(t, true)
+	allowed := []byte(`{"tool_input":{"command":"pgrep -af worker"}}`)
+	denied := []byte(`{"tool_input":{"command":"pkill -f worker"}}`)
+	wantPrefix := "[BLOCKED BY HISS] " + processKillMessage + "; pattern: "
+	for _, client := range preToolClients {
+		allow := serve(t, client, "pre-tool", root, allowed)
+		wantStdout := ""
+		if client == "lefthook" {
+			wantStdout = CommandPolicyMarker + "\n"
+		}
+		if allow.ExitCode != 0 || string(allow.Stdout) != wantStdout || len(allow.Stderr) != 0 {
+			t.Errorf("%s pgrep -af allow golden: %+v", client, allow)
+		}
+		deny := serve(t, client, "pre-tool", root, denied)
+		if deny.ExitCode != denyExit(client) || len(deny.Stdout) != 0 ||
+			!strings.HasPrefix(string(deny.Stderr), wantPrefix) || !bytes.HasSuffix(deny.Stderr, []byte("\n")) {
+			t.Errorf("%s pkill -f deny golden: %+v", client, deny)
+		}
+	}
+}
+
 func TestRunReplaysThePythonSuitePayloads(t *testing.T) {
 	root := repository(t, true)
 	withOperator := policy(t, organisationContainerPattern)
