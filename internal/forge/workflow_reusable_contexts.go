@@ -322,6 +322,8 @@ type reusableCall struct {
 	job      string
 	level    int
 	with     map[string]any
+	// caller is the job of the workflow being selected that the chain of calls starts at.
+	caller string
 }
 
 // reusableCallContexts returns the check contexts a job that calls a reusable workflow reports
@@ -331,19 +333,20 @@ type reusableCall struct {
 // with those of every job of the called workflow that is itself required there (requiredJob,
 // less what a proven aggregate covers, as for a workflow a trigger starts), each named the same
 // way, matrix legs included. A called job that calls another workflow is followed through a
-// work list, never by recursion (HISS-01), down to GitHub's limit of maxReusableLevels.
-func reusableCallContexts(id string, job workflowJob, called calledWorkflows, identity string) ([]string, error) {
+// work list, never by recursion (HISS-01), down to GitHub's limit of maxReusableLevels. A called
+// job only a run can name is passed to omit and the others stay; a nil omit fails the call.
+func reusableCallContexts(id string, job workflowJob, called calledWorkflows, identity string, omit func(UnresolvedCheck)) ([]string, error) {
 	callers, err := jobCheckContexts(id, job)
 	if err != nil {
 		return nil, err
 	}
-	queue := []reusableCall{{prefixes: callers, uses: job.Uses, job: id, level: 2, with: job.With}}
+	queue := []reusableCall{{prefixes: callers, uses: job.Uses, job: id, level: 2, with: job.With, caller: id}}
 	var contexts []string
 	for next := 0; next < len(queue); next++ {
 		if next >= maxReusableCalls {
 			return nil, fmt.Errorf("job %q: its reusable workflow calls exceed %d", id, maxReusableCalls)
 		}
-		found, calls, err := expandReusableCall(queue[next], called, identity)
+		found, calls, err := expandReusableCall(queue[next], called, identity, omit)
 		if err != nil {
 			if found, err = called.unread.take(queue[next].prefixes, err); err != nil {
 				return nil, err
@@ -360,13 +363,15 @@ func reusableCallContexts(id string, job workflowJob, called calledWorkflows, id
 
 // expandReusableCall returns the contexts the jobs of one called workflow report and the calls
 // its jobs make in turn, one level deeper.
-func expandReusableCall(call reusableCall, called calledWorkflows, identity string) ([]string, []reusableCall, error) {
+func expandReusableCall(call reusableCall, called calledWorkflows, identity string, omit func(UnresolvedCheck)) ([]string, []reusableCall, error) {
 	spec, err := called.spec(call)
 	if err != nil {
 		return nil, nil, err
 	}
 	ids := sortedJobIDs(spec.Jobs)
-	covered := aggregateCoveredJobs(spec.workflowSpec, ids)
+	covered := aggregateCoveredJobs(spec.workflowSpec, ids, func(id string, job workflowJob) ([]string, error) {
+		return calledJobContexts(id, job, spec.workflowSpec, call.with)
+	})
 	var contexts []string
 	var calls []reusableCall
 	for i := 0; i < len(ids) && i < maxJobsPerFile; i++ {
@@ -374,9 +379,12 @@ func expandReusableCall(call reusableCall, called calledWorkflows, identity stri
 		if covered[ids[i]] || !requiredJob(&job, identity) {
 			continue
 		}
-		names, err := calledJobContexts(ids[i], job, spec.workflowSpec, call.with)
+		names, err := calledNames(ids[i], job, spec, call, omit)
 		if err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", call.uses, err)
+			return nil, nil, err
+		}
+		if len(names) == 0 {
+			continue
 		}
 		joined := joinReusableContexts(call.prefixes, names)
 		if strings.TrimSpace(job.Uses) == "" {
@@ -387,9 +395,27 @@ func expandReusableCall(call reusableCall, called calledWorkflows, identity stri
 			return nil, nil, fmt.Errorf("%s: job %q calls %s at level %d, deeper than the %d levels GitHub runs",
 				call.uses, ids[i], job.Uses, call.level+1, maxReusableLevels)
 		}
-		calls = append(calls, reusableCall{origin: spec.origin, prefixes: joined, uses: job.Uses, job: ids[i], level: call.level + 1, with: job.With})
+		calls = append(calls, reusableCall{origin: spec.origin, prefixes: joined, uses: job.Uses, job: ids[i], level: call.level + 1, with: job.With, caller: call.caller})
 	}
 	return contexts, calls, nil
+}
+
+// calledNames returns the contexts of one job of a called workflow, or none when only a run can
+// name it and omit takes it. A workflow read from another repository is named there, with its commit.
+func calledNames(id string, job workflowJob, spec *resolvedWorkflow, call reusableCall, omit func(UnresolvedCheck)) ([]string, error) {
+	names, err := calledJobContexts(id, job, spec.workflowSpec, call.with)
+	if err == nil {
+		return names, nil
+	}
+	if omit == nil || !isUnshownName(err) {
+		return nil, fmt.Errorf("%s: %w", call.uses, err)
+	}
+	workflow := strings.TrimPrefix(strings.TrimSpace(call.uses), "./")
+	if spec.origin.Action != "" {
+		workflow = spec.origin.Action + "@" + spec.origin.SHA
+	}
+	omit(UnresolvedCheck{Workflow: workflow, Job: id, CallerJob: call.caller, Reason: err})
+	return nil, nil
 }
 
 // calledJobContexts resolves a job's name expression before computing its check contexts.

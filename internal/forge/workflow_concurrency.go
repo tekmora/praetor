@@ -65,7 +65,7 @@ func (w *triggerWorkflow) concurrencyFinding(file workflowFile, called calledWor
 		return nil
 	}
 	identity, identityErr := guardIdentity([]workflowFile{file}, root)
-	jobs, err := provenContextJobs(&w.spec, identity, called)
+	jobs, err := provenContextJobs(&w.spec, identity, called, nil)
 	if len(jobs) > 0 {
 		return finding
 	}

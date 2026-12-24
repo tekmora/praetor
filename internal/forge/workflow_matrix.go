@@ -40,10 +40,11 @@ const (
 
 // matrixValue is one matrix variable's value as a job name renders it. unknown is empty for a
 // value that renders as its text; otherwise it says why the file alone cannot tell what the value
-// renders as (newMatrixValue).
+// renders as (newMatrixValue), and runtime that the value holds an expression.
 type matrixValue struct {
 	text    string
 	unknown string
+	runtime bool
 }
 
 // matrixCell is one matrix variable, keyed as the workflow spells it.
@@ -115,7 +116,7 @@ func matrixJobContexts(id, name string, matrix *yaml.Node) ([]string, error) {
 	for i := 0; i < len(legs) && i < maxMatrixLegs; i++ {
 		reported, err := legContext(name, legs[i])
 		if err != nil {
-			return nil, fmt.Errorf("job %q: leg %d leaves %q unresolved: %w; a required check context that no run reports blocks the branch permanently", id, i, name, err)
+			return nil, unshownName{fmt.Errorf("job %q: leg %d leaves %q unresolved: %w; a required check context that no run reports blocks the branch permanently", id, i, name, err)}
 		}
 		if !seen[reported] {
 			seen[reported] = true
@@ -139,7 +140,7 @@ func expandMatrix(node *yaml.Node) ([]matrixLeg, error) {
 	if err != nil {
 		return nil, err
 	}
-	if legs, err = excludeLegs(legs, spec.axes, spec.exclude); err != nil {
+	if legs, err = excludeLegs(legs, spec.exclude); err != nil {
 		return nil, err
 	}
 	// Include only adds legs, so a count already past the ceiling is refused before the merge.
@@ -157,31 +158,62 @@ func expandMatrix(node *yaml.Node) ([]matrixLeg, error) {
 	return legs, nil
 }
 
-// parseMatrix reads a strategy.matrix mapping. A matrix, axis, or include or exclude list that is
-// one expression is evaluated only when the workflow runs, so it is refused with that shape named.
-// An alias anywhere in the matrix stands for the node its anchor marks (resolveAlias).
+// parseMatrix reads a strategy.matrix mapping. A matrix, axis, include or exclude list, or entry
+// that is one expression is evaluated only when the workflow runs, so it is refused with that
+// shape named (shapeError). That refusal is returned only after the rest of the matrix was read,
+// so a shape GitHub rejects is reported instead, wherever it stands. An alias anywhere in the
+// matrix stands for the node its anchor marks (resolveAlias).
 func parseMatrix(node *yaml.Node) (matrixSpec, error) {
 	matrix, err := resolveAlias(node)
 	if err != nil {
 		return matrixSpec{}, fmt.Errorf("strategy.matrix: %w", err)
 	}
 	if matrix.Kind != yaml.MappingNode {
-		return matrixSpec{}, fmt.Errorf("strategy.matrix is %s, not a mapping of axes", matrixShape(matrix))
+		return matrixSpec{}, shapeError(matrix, "strategy.matrix", "a mapping of axes")
 	}
 	if len(matrix.Content) > 2*maxMatrixKeys {
 		return matrixSpec{}, fmt.Errorf("strategy.matrix exceeds %d variables", maxMatrixKeys)
 	}
 	var spec matrixSpec
+	var unshown error
 	for i := 0; i+1 < len(matrix.Content) && i < 2*maxMatrixKeys; i += 2 {
 		key, err := matrixKey("strategy.matrix", matrix.Content[i])
 		if err != nil {
 			return matrixSpec{}, err
 		}
-		if err := spec.add(key, matrix.Content[i+1]); err != nil {
+		err = spec.add(key, matrix.Content[i+1])
+		if err != nil && !isUnshownName(err) {
 			return matrixSpec{}, err
 		}
+		unshown = cmp.Or(unshown, err)
 	}
-	return spec, nil
+	if err := declaredExcludes(spec.axes, spec.exclude); err != nil {
+		return matrixSpec{}, err
+	}
+	return spec, unshown
+}
+
+// declaredExcludes refuses an exclude entry naming a variable no axis declares, as GitHub refuses
+// the workflow ("Matrix exclude key ... does not match any key within the matrix").
+func declaredExcludes(axes []matrixAxis, exclude [][]matrixCell) error {
+	for i := 0; i < len(exclude) && i < maxMatrixLegs; i++ {
+		for j := 0; j < len(exclude[i]) && j < maxMatrixKeys; j++ {
+			if !declaresAxis(axes, exclude[i][j].key) {
+				return fmt.Errorf("strategy.matrix.exclude entry %d names %q, which no axis declares", i, exclude[i][j].key)
+			}
+		}
+	}
+	return nil
+}
+
+// shapeError refuses a matrix node that is not the kind GitHub needs at where. An expression gets
+// its kind only when the workflow runs, so that refusal is one of an unnamed job (unshownName).
+func shapeError(node *yaml.Node, where, want string) error {
+	err := fmt.Errorf("%s is %s, not %s", where, matrixShape(node), want)
+	if node.Kind == yaml.ScalarNode && strings.Contains(node.Value, expressionOpen) {
+		return unshownName{err}
+	}
+	return err
 }
 
 // resolveAlias returns the node an alias names, following at most maxAliasHops aliases in a loop
@@ -240,7 +272,8 @@ func parseMatrixAxis(key string, node *yaml.Node) (matrixAxis, error) {
 		return matrixAxis{}, fmt.Errorf("matrix axis %q: %w", key, err)
 	}
 	if list.Kind != yaml.SequenceNode {
-		return matrixAxis{}, fmt.Errorf("matrix axis %q is %s, not a list", key, matrixShape(list))
+		// The axis stays declared, so an exclude entry may name it.
+		return matrixAxis{key: key}, shapeError(list, fmt.Sprintf("matrix axis %q", key), "a list")
 	}
 	if len(list.Content) == 0 {
 		return matrixAxis{}, fmt.Errorf("matrix axis %q has no values", key)
@@ -262,20 +295,22 @@ func parseMatrixEntries(key string, node *yaml.Node) ([][]matrixCell, error) {
 		return nil, fmt.Errorf("strategy.matrix.%s: %w", key, err)
 	}
 	if list.Kind != yaml.SequenceNode {
-		return nil, fmt.Errorf("strategy.matrix.%s is %s, not a list", key, matrixShape(list))
+		return nil, shapeError(list, "strategy.matrix."+key, "a list")
 	}
 	if len(list.Content) > maxMatrixLegs {
 		return nil, fmt.Errorf("strategy.matrix.%s exceeds %d entries", key, maxMatrixLegs)
 	}
 	entries := make([][]matrixCell, 0, len(list.Content))
+	var unshown error
 	for i := 0; i < len(list.Content) && i < maxMatrixLegs; i++ {
 		cells, err := parseMatrixEntry(fmt.Sprintf("strategy.matrix.%s entry %d", key, i), list.Content[i])
-		if err != nil {
+		if err != nil && !isUnshownName(err) {
 			return nil, err
 		}
+		unshown = cmp.Or(unshown, err)
 		entries = append(entries, cells)
 	}
-	return entries, nil
+	return entries, unshown
 }
 
 // parseMatrixEntry reads one include or exclude entry, a mapping of variables; where names it.
@@ -285,7 +320,7 @@ func parseMatrixEntry(where string, node *yaml.Node) ([]matrixCell, error) {
 		return nil, fmt.Errorf("%s: %w", where, err)
 	}
 	if entry.Kind != yaml.MappingNode {
-		return nil, fmt.Errorf("%s is %s, not a mapping", where, matrixShape(entry))
+		return nil, shapeError(entry, where, "a mapping")
 	}
 	if len(entry.Content) > 2*maxMatrixKeys {
 		return nil, fmt.Errorf("%s exceeds %d variables", where, maxMatrixKeys)
@@ -333,7 +368,7 @@ func newMatrixValue(alias *yaml.Node) matrixValue {
 		return matrixValue{unknown: "cannot be read: " + err.Error()}
 	}
 	if node.Kind != yaml.ScalarNode || strings.Contains(node.Value, expressionOpen) || node.ShortTag() == "!!null" {
-		return matrixValue{unknown: "is " + matrixShape(node)}
+		return matrixValue{unknown: "is " + matrixShape(node), runtime: holdsExpression(node)}
 	}
 	if !canonicalScalar(node) {
 		return matrixValue{unknown: fmt.Sprintf("is the %s %s, spelled otherwise than its value formats; quote it", node.ShortTag(), node.Value)}
@@ -387,17 +422,8 @@ func axisCombinations(axes []matrixAxis) ([]matrixLeg, error) {
 	return legs, nil
 }
 
-// excludeLegs drops every combination an exclude entry partially matches (entryMatches). An
-// exclude entry naming a variable no axis declares is refused, as GitHub refuses the workflow
-// ("Matrix exclude key ... does not match any key within the matrix").
-func excludeLegs(legs []matrixLeg, axes []matrixAxis, exclude [][]matrixCell) ([]matrixLeg, error) {
-	for i := 0; i < len(exclude) && i < maxMatrixLegs; i++ {
-		for j := 0; j < len(exclude[i]) && j < maxMatrixKeys; j++ {
-			if !declaresAxis(axes, exclude[i][j].key) {
-				return nil, fmt.Errorf("strategy.matrix.exclude entry %d names %q, which no axis declares", i, exclude[i][j].key)
-			}
-		}
-	}
+// excludeLegs drops every combination an exclude entry partially matches (entryMatches).
+func excludeLegs(legs []matrixLeg, exclude [][]matrixCell) ([]matrixLeg, error) {
 	kept := make([]matrixLeg, 0, len(legs))
 	for i := 0; i < len(legs) && i < maxMatrixProduct; i++ {
 		excluded, err := matchesAnyEntry(legs[i].base, exclude)
@@ -459,9 +485,14 @@ func entryMatches(base, entry []matrixCell) (bool, error) {
 // differ only in case, cannot be compared from the file: which legs exist depends on the answer.
 func valuesEqual(key string, left, right matrixValue) (bool, error) {
 	for _, value := range [...]matrixValue{left, right} {
-		if value.unknown != "" {
-			return false, fmt.Errorf("matrix variable %q %s", key, value.unknown)
+		if value.unknown == "" {
+			continue
 		}
+		err := fmt.Errorf("matrix variable %q %s", key, value.unknown)
+		if left.runtime || right.runtime {
+			return false, unshownName{err}
+		}
+		return false, err
 	}
 	if left.text != right.text && strings.EqualFold(left.text, right.text) {
 		return false, fmt.Errorf("matrix variable %q compares %q with %q, which differ only in case", key, left.text, right.text)

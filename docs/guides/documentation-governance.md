@@ -886,8 +886,8 @@ writes the documentation context into it, disabling the facet does not ask
 **Documentation Governance** but neither requires nor rejects that context in
 the ruleset. With no ruleset to compare, audit reads only the documentation
 workflow to find that context (`forge.RequiredStatusContextsOf`), so another
-workflow whose check contexts its file cannot show, such as a matrix built from
-an expression, does not fail the gate
+workflow that the full inventory refuses, such as one whose matrix is no mapping
+of axes, does not fail the gate
 (`TestAuditDocumentationGate_Positive_DeclinedRulesetReadsOnlyItsWorkflow`).
 
 The other declinable steps behind the gate's surfaces follow the same rule.

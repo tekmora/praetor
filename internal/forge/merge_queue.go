@@ -40,6 +40,9 @@ type contextOptions struct {
 	mergeQueue bool
 	declared   []string
 	unread     *UnreadCalls
+	// unresolved receives each job left out because only a run can name it; newContextOptions
+	// sets it, and a zero contextOptions selects strictly (leftOut).
+	unresolved func(UnresolvedCheck)
 }
 
 // WithDeclaredStatusContexts adds the repository's explicit allow-list to workflow contexts.
@@ -57,7 +60,7 @@ func ForMergeQueue(on bool) ContextOption {
 }
 
 func newContextOptions(opts []ContextOption) contextOptions {
-	var resolved contextOptions
+	resolved := contextOptions{unresolved: func(UnresolvedCheck) {}}
 	for i := 0; i < len(opts) && i < maxJobsPerFile; i++ {
 		opts[i](&resolved)
 	}
@@ -90,8 +93,8 @@ func triggersOnMergeGroup(on *yaml.Node) bool {
 // splitMergeGroupFiles partitions files into the workflows that trigger on merge_group and the
 // findings for those that do not and would otherwise require a context in the repository named
 // identity. A workflow that requires no context loses nothing in a queue and is no finding, and neither is a call that was not read
-// (UnreadCalls.probe).
-func splitMergeGroupFiles(files []workflowFile, called calledWorkflows, identity string) (kept []workflowFile, findings []MergeQueueFinding, err error) {
+// (UnreadCalls.probe). A job of such a workflow that only a run can name goes to report, as no finding can list it (leftOut).
+func splitMergeGroupFiles(files []workflowFile, called calledWorkflows, identity string, report func(UnresolvedCheck)) (kept []workflowFile, findings []MergeQueueFinding, err error) {
 	called.unread = called.unread.probe() // the contexts read here are those of workflows a queue leaves out
 	for i := 0; i < len(files) && i < maxWorkflowFiles; i++ {
 		var spec workflowSpec
@@ -102,7 +105,7 @@ func splitMergeGroupFiles(files []workflowFile, called calledWorkflows, identity
 			kept = append(kept, files[i])
 			continue
 		}
-		contexts, err := workflowCallContextsIn(files[i].Data, identity, called)
+		contexts, err := reportedCallContextsIn(files[i].Data, identity, called, leftOut(report, files[i].Name))
 		if err != nil {
 			return nil, nil, fmt.Errorf("workflow %s: %w", files[i].Name, err)
 		}
@@ -121,13 +124,13 @@ func selectContexts(files []workflowFile, called calledWorkflows, identity strin
 	}
 	called.unread = opts.unread
 	if opts.mergeQueue {
-		kept, _, err := splitMergeGroupFiles(files, called, identity)
+		kept, _, err := splitMergeGroupFiles(files, called, identity, opts.unresolved)
 		if err != nil {
 			return nil, err
 		}
 		files = kept
 	}
-	contexts, err := filesContextsIn(files, called, identity)
+	contexts, err := filesContextsIn(files, called, identity, opts.unresolved)
 	if err != nil {
 		return nil, err
 	}
@@ -165,7 +168,7 @@ func MergeQueueFindings(ctx context.Context, repoPath string, planned map[string
 	}
 	called := auditCalledWorkflows(ctx, files)
 	called.unread = newContextOptions(opts).unread
-	_, findings, err := splitMergeGroupFiles(files, called, identity)
+	_, findings, err := splitMergeGroupFiles(files, called, identity, func(UnresolvedCheck) {})
 	return findings, err
 }
 

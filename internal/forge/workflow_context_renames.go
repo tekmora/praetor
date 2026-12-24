@@ -114,14 +114,14 @@ func requiredContextJobs(ctx context.Context, files []workflowFile, repository s
 	jobs := make(map[string]contextRenameJob)
 	called := auditCalledWorkflows(ctx, files)
 	if opts.mergeQueue {
-		kept, _, err := splitMergeGroupFiles(files, called, repository)
+		kept, _, err := splitMergeGroupFiles(files, called, repository, opts.unresolved)
 		if err != nil {
 			return nil, err
 		}
 		files = kept
 	}
 	for i := 0; i < len(files) && i < maxWorkflowFiles; i++ {
-		contexts, err := workflowContextJobs(files[i].Data, repository, called)
+		contexts, err := workflowContextJobs(files[i].Data, repository, called, leftOut(opts.unresolved, files[i].Name))
 		if err != nil {
 			return nil, fmt.Errorf("workflow %s: %w", files[i].Name, err)
 		}

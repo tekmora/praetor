@@ -205,6 +205,8 @@ type remoteSyncInputs struct {
 	contexts []string
 	// labels is the taxonomy from .config/labels.yaml, as forge.ParseLabelTaxonomy read it.
 	labels []forge.Label
+	// leftOut names each job the forge selection leaves out that the local one did not name.
+	leftOut forge.ContextOption
 }
 
 // preflightRemoteForge runs every check a --remote sync can decide before its first forge
@@ -296,7 +298,7 @@ func reconcileRemoteRuleset(ctx context.Context, gh *forge.GitHubDriver, rootDir
 	}
 	repository := gh.Owner + "/" + gh.Repo
 	queued := in.policy.MergeQueue
-	contexts, omitted, err := remoteStatusContexts(ctx, rootDir, repository, queued, in.contexts, forge.WithDeclaredStatusContexts(in.policy.StatusContexts))
+	contexts, omitted, err := remoteStatusContexts(ctx, rootDir, repository, queued, in.contexts, forge.WithDeclaredStatusContexts(in.policy.StatusContexts), in.leftOut)
 	if err != nil {
 		return err
 	}
@@ -555,7 +557,8 @@ func runSync(args []string) error {
 
 	rootDir := filepath.Dir(flags.configPath)
 	ctx = remoteWorkflowContext(ctx, flags.remote, flags.remoteOpts, rootDir, manifest.Repository)
-	contexts, err := forge.RequiredStatusContexts(ctx, rootDir, forge.ForMergeQueue(manifest.Overrides.DeclaresMergeQueue()), forge.WithDeclaredStatusContexts(manifest.Overrides.DeclaredStatusContexts()))
+	leftOut := warnUnresolvedOnce()
+	contexts, err := forge.RequiredStatusContexts(ctx, rootDir, forge.ForMergeQueue(manifest.Overrides.DeclaresMergeQueue()), forge.WithDeclaredStatusContexts(manifest.Overrides.DeclaredStatusContexts()), leftOut)
 	if err != nil {
 		return fmt.Errorf("discover repository workflow checks: %w", err)
 	}
@@ -580,7 +583,7 @@ func runSync(args []string) error {
 	}
 
 	if flags.remote {
-		in := remoteSyncInputs{manifest: manifest, branch: branch, policy: &policy.BranchProtection, contexts: contexts, labels: labels}
+		in := remoteSyncInputs{manifest: manifest, branch: branch, policy: &policy.BranchProtection, contexts: contexts, labels: labels, leftOut: leftOut}
 		if err := reconcileRemoteForge(ctx, rootDir, in, flags.remoteOpts); err != nil {
 			return fmt.Errorf("remote forge sync failed: %w", err)
 		}
@@ -590,6 +593,18 @@ func runSync(args []string) error {
 
 	fmt.Printf("Local sync checks finished: labels and ruleset verified; %d companion checks missing.\n", missing)
 	return nil
+}
+
+// warnUnresolvedOnce prints each job a selection leaves out once, however many selections of one
+// sync name it: the workflows are read for the local ruleset and again for the forge.
+func warnUnresolvedOnce() forge.ContextOption {
+	warned := make(map[string]bool)
+	return forge.OnUnresolvedCheck(func(check forge.UnresolvedCheck) {
+		if line := check.String(); !warned[line] {
+			warned[line] = true
+			fmt.Println("  [WARN] " + line)
+		}
+	})
 }
 
 // verifySyncLocal verifies the companion files, then reconciles the ruleset of the default

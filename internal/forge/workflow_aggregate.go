@@ -29,17 +29,47 @@ const needsResultsPrefix = "contains(needs.*.result,"
 // branch protected while a skipped lane, a planner that proves nothing and a matrix whose legs a
 // skip never reports cannot hold a pull request (#76). A job the aggregate reaches only through
 // another job is not covered: when it fails, the job between is skipped, and a skipped need does
-// not fail the aggregate.
-func aggregateCoveredJobs(spec *workflowSpec, ids []string) map[string]bool {
+// not fail the aggregate. contextsOf names a job's checks as spec is read: jobCheckContexts, or
+// calledJobContexts with the inputs of a call.
+//
+// An aggregate only a run can name is never required itself, so it covers its needs only while a
+// named aggregate covers it, directly or through further covered ones: the named one fails when
+// it does.
+func aggregateCoveredJobs(spec *workflowSpec, ids []string, contextsOf func(string, workflowJob) ([]string, error)) map[string]bool {
+	needs, named := aggregateNeeds(spec, ids, contextsOf)
 	covered := make(map[string]bool)
-	for i := 0; i < len(ids) && i < maxJobsPerFile; i++ {
-		job := spec.Jobs[ids[i]]
-		needs := provenAggregateNeeds(spec, &job)
-		for j := 0; j < len(needs) && j < maxJobsPerFile; j++ {
-			covered[needs[j]] = true
+	// The work list holds each named aggregate, and each unnamed job once it is covered.
+	for next := 0; next < len(named) && next < 2*maxJobsPerFile; next++ {
+		behind := needs[named[next]]
+		for j := 0; j < len(behind) && j < maxJobsPerFile; j++ {
+			if covered[behind[j]] {
+				continue
+			}
+			covered[behind[j]] = true
+			if !slices.Contains(named, behind[j]) {
+				named = append(named, behind[j])
+			}
 		}
 	}
 	return covered
+}
+
+// aggregateNeeds returns what each proven aggregate of spec needs and fails on, and the ids of
+// those whose checks contextsOf can name.
+func aggregateNeeds(spec *workflowSpec, ids []string, contextsOf func(string, workflowJob) ([]string, error)) (needs map[string][]string, named []string) {
+	needs = make(map[string][]string)
+	for i := 0; i < len(ids) && i < maxJobsPerFile; i++ {
+		job := spec.Jobs[ids[i]]
+		proven := provenAggregateNeeds(spec, &job)
+		if len(proven) == 0 {
+			continue
+		}
+		needs[ids[i]] = proven
+		if _, err := contextsOf(ids[i], job); !isUnshownName(err) {
+			named = append(named, ids[i])
+		}
+	}
+	return needs, named
 }
 
 // aggregateGuard is the leading Renovate skip and repository guard an aggregate's condition
