@@ -91,7 +91,7 @@ func TestRewriteSnapshotIn_Boundary_ModeCapped(t *testing.T) {
 		if err := os.Chmod(path, have); err != nil {
 			t.Fatal(err)
 		}
-		options := ReplaceOptions{Expected: []byte("#!/bin/sh\n"), Exists: true, Mode: 0o755, VerifiedExecutable: true, KeepMode: true}
+		options := ReplaceOptions{Expected: []byte("#!/bin/sh\n"), Exists: true, Mode: 0o755, VerifiedExecutable: true, KeepAccess: true}
 		if err := RewriteSnapshotIn(t.Context(), root, "script", []byte("#!/bin/sh\n:\n"), options); err != nil {
 			t.Fatal(err)
 		}
@@ -105,8 +105,9 @@ func TestRewriteSnapshotIn_Boundary_ModeCapped(t *testing.T) {
 	}
 }
 
-// KeepMode publishes a verified script with the bits the replaced file had, capped by Mode; without it the script gets Mode.
-func TestReplaceSnapshotIn_Boundary_KeepMode(t *testing.T) {
+// KeepAccess publishes a verified script with the bits the replaced file had, capped by Mode; without it the script gets Mode. It is
+// refused where the engine cannot read who has access.
+func TestReplaceSnapshotIn_Boundary_KeepAccess(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows has no permission bits to keep")
 	}
@@ -122,17 +123,30 @@ func TestReplaceSnapshotIn_Boundary_KeepMode(t *testing.T) {
 		if err := os.Chmod(path, tc.have); err != nil {
 			t.Fatal(err)
 		}
-		options := ReplaceOptions{Expected: []byte("#!/bin/sh\n"), Exists: true, Mode: 0o755, VerifiedExecutable: true, KeepMode: tc.keep}
-		if err := ReplaceSnapshotIn(t.Context(), root, "script", []byte("#!/bin/sh\n:\n"), options); err != nil {
-			t.Fatal(err)
+		options := ReplaceOptions{Expected: []byte("#!/bin/sh\n"), Exists: true, Mode: 0o755, VerifiedExecutable: true, KeepAccess: tc.keep}
+		err := ReplaceSnapshotIn(t.Context(), root, "script", []byte("#!/bin/sh\n:\n"), options)
+		if tc.keep && !comparesAccess {
+			if !errors.Is(err, ErrAccessWouldChange) {
+				t.Errorf("keep over %v: %v", tc.have, err)
+			}
+			continue
 		}
-		info, err := os.Stat(path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info.Mode().Perm() != tc.want {
-			t.Errorf("keep %v over %v: mode %v, want %v", tc.keep, tc.have, info.Mode().Perm(), tc.want)
-		}
+		wantMode(t, path, tc.want)
+	}
+}
+
+// wantMode checks the permission bits of path.
+func wantMode(t *testing.T, path string, want os.FileMode) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != want {
+		t.Errorf("mode %v, want %v", info.Mode().Perm(), want)
 	}
 }
 

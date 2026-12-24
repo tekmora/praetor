@@ -16,9 +16,9 @@ import (
 )
 
 // RewriteSnapshotIn writes data into the existing file rel below root while it still holds options.Expected, for a directory that
-// takes no new entry, and for Windows, where a rename over the file would replace its access list. rel is confined as
+// takes no new entry, and where a new file would not keep who has access (ErrAccessWouldChange). rel is confined as
 // ReplaceSnapshotIn confines it, and the file keeps its identity, its access list and its permission bits up to options.Mode, the
-// bits a staged replacement with KeepMode would give it. The directory is locked as ReplaceSnapshotIn locks it, except on Windows
+// bits a staged replacement with KeepAccess would give it. The directory is locked as ReplaceSnapshotIn locks it, except on Windows
 // (lockRewrite). It is not atomic: an interrupted run can leave a partial file, so a caller takes it only where
 // ReplaceSnapshotIn cannot serve, and says so.
 func RewriteSnapshotIn(ctx context.Context, root, rel string, data []byte, options ReplaceOptions) (err error) {

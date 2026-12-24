@@ -37,6 +37,9 @@ func refreshInterceptor(t *testing.T, observed, onDisk string) (string, os.FileI
 
 // The refresh writes the interceptor beside the old one and renames it over it, so no reader and no interrupted run sees half a file.
 func TestPublishPriorRefresh_Positive_InterceptorReplacedNotRewritten(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the engine compares access on Linux alone, so the refresh writes in place here")
+	}
 	const earlier = "#!/usr/bin/env python3\n# earlier rendering\n"
 	full, before, err := refreshInterceptor(t, earlier, earlier)
 	if err != nil {
@@ -260,7 +263,7 @@ func TestRefreshInterceptor_Negative_EditedBeforeWriteInPlaceKept(t *testing.T) 
 	s := &adoptSession{repoPath: repo, goos: "linux", report: &AdoptReport{DebtBreakdown: map[string]int{}}}
 	s.stageInterceptor = func(context.Context, string, string, []byte, contextopt.ReplaceOptions) error {
 		mustWrite(t, full, edited)
-		return fs.ErrPermission
+		return contextopt.ErrStageRefused
 	}
 	sc := scaffold{rel: evasionHookFile, perm: execPerm, content: []byte(buildBlockEvasionPY())}
 	err := s.publishPriorRefresh(context.Background(), full, []byte(earlierInterceptor(t)), sc.content, sc)
@@ -275,15 +278,68 @@ func TestRefreshInterceptor_Negative_EditedBeforeWriteInPlaceKept(t *testing.T) 
 	}
 }
 
-// On Windows a rename hands the new file the access list of its folder, and the directory lock is a new file beside the target. The
-// interceptor is rewritten in place there: nothing is staged, the file keeps its identity, and the report says so.
-func TestRefreshInterceptor_Positive_WindowsRewrittenInPlace(t *testing.T) {
+// A staged publish that fails once the pending file exists is reported as it is: the write in place would hide the file it names.
+func TestRefreshInterceptor_Negative_LatePublishFailureReported(t *testing.T) {
+	repo, full := plantInterceptor(t)
+	s := &adoptSession{repoPath: repo, goos: "linux", report: &AdoptReport{DebtBreakdown: map[string]int{}}}
+	s.stageInterceptor = func(context.Context, string, string, []byte, contextopt.ReplaceOptions) error {
+		return fmt.Errorf("publish snapshot (inspect hooks/.praetor-x.pending): %w", fs.ErrPermission)
+	}
+	err := reconcileEvasionHook(context.Background(), s, false)
+	if err == nil || !strings.Contains(err.Error(), ".praetor-x.pending") {
+		t.Errorf("the pending file is not named: %v", err)
+	}
+	if mustRead(t, full) != earlierInterceptor(t) {
+		t.Error("the interceptor was rewritten in place")
+	}
+}
+
+// An interceptor that a new file would take away from its group or its access list is rewritten in place, and the report says why.
+func TestRefreshInterceptor_Boundary_AccessWouldChange(t *testing.T) {
 	repo, full := plantInterceptor(t)
 	before, err := os.Stat(full)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &adoptSession{repoPath: repo, goos: "windows", report: &AdoptReport{DebtBreakdown: map[string]int{}}}
+	s := &adoptSession{repoPath: repo, goos: "linux", report: &AdoptReport{DebtBreakdown: map[string]int{}}}
+	s.stageInterceptor = func(_ context.Context, _, _ string, _ []byte, options contextopt.ReplaceOptions) error {
+		if !options.KeepAccess {
+			t.Error("the publish does not ask for the same access")
+		}
+		return contextopt.ErrAccessWouldChange
+	}
+	if err := reconcileEvasionHook(context.Background(), s, false); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	after, err := os.Stat(full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mustRead(t, full) != buildBlockEvasionPY() || !os.SameFile(before, after) {
+		t.Error("want the current rendering in the same file")
+	}
+	if got := strings.Join(s.report.Warnings, "\n"); !strings.Contains(got, "rewritten in place") || !strings.Contains(got, "group") {
+		t.Errorf("the report does not name the write in place and its reason: %q", got)
+	}
+}
+
+// Windows and macOS keep an access list the engine cannot read, and on Windows the directory lock is a new file beside the target. The
+// interceptor is rewritten in place there: nothing is staged, the file keeps its identity, and the report says so.
+func TestRefreshInterceptor_Positive_RewrittenInPlaceWithoutReadableAccess(t *testing.T) {
+	for _, goos := range []string{"windows", "darwin"} {
+		t.Run(goos, func(t *testing.T) { checkRewrittenInPlace(t, goos) })
+	}
+}
+
+// checkRewrittenInPlace refreshes an earlier interceptor as on goos.
+func checkRewrittenInPlace(t *testing.T, goos string) {
+	t.Helper()
+	repo, full := plantInterceptor(t)
+	before, err := os.Stat(full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &adoptSession{repoPath: repo, goos: goos, report: &AdoptReport{DebtBreakdown: map[string]int{}}}
 	s.stageInterceptor = func(context.Context, string, string, []byte, contextopt.ReplaceOptions) error {
 		t.Error("the refresh staged a replacement")
 		return errors.New("staged")

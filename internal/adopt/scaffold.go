@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -289,8 +288,9 @@ func (s *adoptSession) publishPriorRefresh(ctx context.Context, full string, act
 
 // publishInterceptorRefresh replaces the interceptor with the reach the earlier write in place had: a symlink that stays inside
 // the repository is followed, a file that takes no write is refused and the permission bits are kept up to sc.perm, so 0775
-// becomes 0755. On Windows it is rewritten in place, bound to the same bytes, because a renamed file takes the access list of its
-// directory; so it is elsewhere in a directory that takes no new file. The report warns either way: such a write is not atomic.
+// becomes 0755. A new file is renamed over it only on Linux, where the engine can prove that owner, group, access list and hard
+// links stay the same. Elsewhere, where they would change, and in a directory that takes no new file it is rewritten in place, bound to the same
+// bytes, and the report warns: such a write is not atomic. A publish that failed later has left a pending file, so its error stands.
 func (s *adoptSession) publishInterceptorRefresh(ctx context.Context, full string, content []byte, sc scaffold,
 	options contextopt.ReplaceOptions) error {
 	root, rel, err := resolvedBelow(s.repoPath, full)
@@ -300,17 +300,22 @@ func (s *adoptSession) publishInterceptorRefresh(ctx context.Context, full strin
 	if err := takesWrite(filepath.Join(root, rel)); err != nil {
 		return err
 	}
-	options.KeepMode = true
-	reason := "a rename would replace its Windows access list"
-	if cmp.Or(s.goos, runtime.GOOS) != "windows" {
+	options.KeepAccess = true
+	reason := "a new file could lose its access list, which adoption compares on Linux alone"
+	if cmp.Or(s.goos, runtime.GOOS) == "linux" {
 		staged := s.stageInterceptor
 		if staged == nil {
 			staged = contextopt.ReplaceSnapshotIn
 		}
-		if err = staged(ctx, root, rel, content, options); !errors.Is(err, fs.ErrPermission) {
+		err = staged(ctx, root, rel, content, options)
+		switch {
+		case errors.Is(err, contextopt.ErrStageRefused):
+			reason = "its directory takes no new file"
+		case errors.Is(err, contextopt.ErrAccessWouldChange):
+			reason = err.Error()
+		default:
 			return err
 		}
-		reason = "its directory takes no new file"
 	}
 	if err := contextopt.RewriteSnapshotIn(ctx, root, rel, content, options); err != nil {
 		return interceptorRewriteError(sc.rel, err)
