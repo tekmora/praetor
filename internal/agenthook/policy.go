@@ -233,6 +233,7 @@ var builtinEvasion = []string{
 	lineThroughFirstWord(ghWords...) + ghAPIPullsTail,
 	lineThroughFirstWord(ghWords...) + ghGraphQLTail,
 	lineThroughFirstWord(httpFetchWords...) + httpMergeTail,
+	keyringCommandSource,
 	privilegeCommandSource,
 }
 
@@ -911,7 +912,11 @@ func BuiltinRules() []BuiltinRule {
 	rules := make([]BuiltinRule, 0, len(builtinEvasion)+1)
 	for _, source := range builtinEvasion {
 		rule := BuiltinRule{Source: source, Invariant: "HISS", ReadOnlyExempt: slices.Contains(readOnlyExemptRules, source)}
-		if source == privilegeCommandSource {
+		switch source {
+		case keyringCommandSource:
+			rule.Invariant = keyringInvariant
+			rule.RequiredAny = slices.Clone(keyringLiterals)
+		case privilegeCommandSource:
 			rule.RequiredAny = slices.Clone(privilegeNames)
 		}
 		rules = append(rules, rule)
@@ -920,7 +925,7 @@ func BuiltinRules() []BuiltinRule {
 }
 
 // builtinMessages words a built-in rule's denial by the invariant it enforces.
-var builtinMessages = map[string]string{"HISS": evasionMessage, "DEV-01": topologyMessage}
+var builtinMessages = map[string]string{"HISS": evasionMessage, "DEV-01": topologyMessage, keyringInvariant: keyringMessage}
 
 // Policy is the compiled command policy: built-in rules first, operator rules after,
 // followed by two opt-in act checks configured under hooks.*:
