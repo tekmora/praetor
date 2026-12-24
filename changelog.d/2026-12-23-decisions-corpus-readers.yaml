@@ -1,0 +1,2 @@
+type: fixed
+title: "`praetorctl decisions serve` and `export` no longer change a corpus folder that another client reads. Each server starts on a folder that is never written again, named after its records, and without the cache of `decided-mcp`, which could open files of another folder; `export` builds a new folder and puts it in place (one step on Linux where the filesystem can, two renames elsewhere); equal records are not written; `serve` no longer writes `decisions/`"

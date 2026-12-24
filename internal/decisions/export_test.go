@@ -3,6 +3,7 @@ package decisions
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,6 +29,43 @@ func TestTransform(t *testing.T) {
 				t.Fatalf("Transform() = %q, want %q", got, test.want)
 			}
 		})
+	}
+}
+
+// TestExport_Boundary_OneRecordMoreOrLess: an export notices a record that came or went also when every other one is equal.
+func TestExport_Boundary_OneRecordMoreOrLess(t *testing.T) {
+	repo := t.TempDir()
+	records := sources(t, repo, map[string]string{"0001.md": "one\n"})
+	mustExport(t, repo)
+	sources(t, repo, map[string]string{"0002.md": "two\n"})
+	mustExport(t, repo)
+	if got, want := corpusAt(t, corpusRoot(repo, "")), map[string]string{"adr-0001.md": "one\n", "adr-0002.md": "two\n"}; !maps.Equal(got, want) {
+		t.Errorf("after a new record the corpus holds %q, want %q", got, want)
+	}
+	if err := os.Remove(filepath.Join(records, "0002.md")); err != nil {
+		t.Fatal(err)
+	}
+	mustExport(t, repo)
+	if got, want := corpusAt(t, corpusRoot(repo, "")), map[string]string{"adr-0001.md": "one\n"}; !maps.Equal(got, want) {
+		t.Errorf("after a removed record the corpus holds %q, want %q", got, want)
+	}
+}
+
+// TestExport_Negative_UnreadableExportIsReplaced: a record that nobody may read does not stop the exports after it.
+func TestExport_Negative_UnreadableExportIsReplaced(t *testing.T) {
+	repo := t.TempDir()
+	sources(t, repo, map[string]string{"0001.md": "one\n"})
+	mustExport(t, repo)
+	record := filepath.Join(corpusRoot(repo, ""), "decisions", "adr", "adr-0001.md")
+	if err := os.Chmod(record, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.ReadFile(record); err == nil {
+		t.Skip("this user or platform reads a file without permission")
+	}
+	mustExport(t, repo)
+	if got := corpusAt(t, corpusRoot(repo, ""))["adr-0001.md"]; got != "one\n" {
+		t.Errorf("the export holds %q", got)
 	}
 }
 
