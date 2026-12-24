@@ -1,0 +1,134 @@
+// SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+//
+// SPDX-License-Identifier: EUPL-1.2
+
+package contextopt
+
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+)
+
+// rewritePlanted runs RewriteSnapshotIn over a file holding onDisk, as a caller that observed observed.
+func rewritePlanted(t *testing.T, onDisk, observed, data string) (string, os.FileInfo, error) {
+	t.Helper()
+	root := t.TempDir()
+	path := filepath.Join(root, "script")
+	if err := os.WriteFile(path, []byte(onDisk), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	options := ReplaceOptions{Expected: []byte(observed), Exists: true, Mode: 0o644}
+	return path, before, RewriteSnapshotIn(t.Context(), root, "script", []byte(data), options)
+}
+
+// The rewrite keeps the file and its mode, and a shorter text leaves nothing of the longer one behind.
+func TestRewriteSnapshotIn_Positive_SameFileShorterText(t *testing.T) {
+	path, before, err := rewritePlanted(t, "a long earlier text\n", "a long earlier text\n", "short\n")
+	if err != nil {
+		t.Fatalf("rewrite: %v", err)
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "short\n" || !os.SameFile(before, after) || after.Mode() != before.Mode() {
+		t.Errorf("got %q, same file %v, mode %v", data, os.SameFile(before, after), after.Mode())
+	}
+}
+
+// A file that no longer holds the observed text, and a target that is absent or a link, are refused and left as they are.
+func TestRewriteSnapshotIn_Negative_ChangedAbsentOrLinked(t *testing.T) {
+	path, _, err := rewritePlanted(t, "edited\n", "earlier\n", "new\n")
+	if err == nil {
+		t.Error("rewrite over changed bytes reported no error")
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "edited\n" {
+		t.Errorf("edit lost: %q %v", data, err)
+	}
+	root := filepath.Dir(path)
+	options := ReplaceOptions{Expected: []byte("edited\n"), Exists: true, Mode: 0o644}
+	if err := RewriteSnapshotIn(t.Context(), root, "absent", []byte("new\n"), options); err == nil {
+		t.Error("an absent file was rewritten")
+	}
+	if err := RewriteSnapshotIn(t.Context(), root, "script", []byte("new\n"), ReplaceOptions{Mode: 0o644}); err == nil {
+		t.Error("a rewrite without an observed file was taken")
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	if err := os.Symlink("script", filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := RewriteSnapshotIn(t.Context(), root, "link", []byte("new\n"), options); err == nil {
+		t.Error("a symlink was written through")
+	}
+}
+
+// The rewrite removes the bits above the ceiling, as a staged replacement does, and keeps the ones below it.
+func TestRewriteSnapshotIn_Boundary_ModeCapped(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no permission bits to cap")
+	}
+	for have, want := range map[os.FileMode]os.FileMode{0o775: 0o755, 0o700: 0o700, 0o777: 0o755} {
+		root := t.TempDir()
+		path := filepath.Join(root, "script")
+		if err := os.WriteFile(path, []byte("#!/bin/sh\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, have); err != nil {
+			t.Fatal(err)
+		}
+		options := ReplaceOptions{Expected: []byte("#!/bin/sh\n"), Exists: true, Mode: 0o755, VerifiedExecutable: true, KeepMode: true}
+		if err := RewriteSnapshotIn(t.Context(), root, "script", []byte("#!/bin/sh\n:\n"), options); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != want {
+			t.Errorf("over %v: mode %v, want %v", have, info.Mode().Perm(), want)
+		}
+	}
+}
+
+// KeepMode publishes a verified script with the bits the replaced file had, capped by Mode; without it the script gets Mode.
+func TestReplaceSnapshotIn_Boundary_KeepMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no permission bits to keep")
+	}
+	for _, tc := range []struct {
+		keep       bool
+		have, want os.FileMode
+	}{{true, 0o700, 0o700}, {true, 0o777, 0o755}, {false, 0o700, 0o755}} {
+		root := t.TempDir()
+		path := filepath.Join(root, "script")
+		if err := os.WriteFile(path, []byte("#!/bin/sh\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, tc.have); err != nil {
+			t.Fatal(err)
+		}
+		options := ReplaceOptions{Expected: []byte("#!/bin/sh\n"), Exists: true, Mode: 0o755, VerifiedExecutable: true, KeepMode: tc.keep}
+		if err := ReplaceSnapshotIn(t.Context(), root, "script", []byte("#!/bin/sh\n:\n"), options); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != tc.want {
+			t.Errorf("keep %v over %v: mode %v, want %v", tc.keep, tc.have, info.Mode().Perm(), tc.want)
+		}
+	}
+}

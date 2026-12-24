@@ -19,3 +19,11 @@ func openSource(root *os.Root, name string) (*os.File, error) {
 	}
 	return root.Open(name)
 }
+
+// openRewrite opens an existing file for a rewrite in place.
+func openRewrite(root *os.Root, name string) (*os.File, error) {
+	if runtime.GOOS != "windows" {
+		return nil, fmt.Errorf("context snapshots require Unix or Windows")
+	}
+	return root.OpenFile(name, os.O_RDWR, 0)
+}

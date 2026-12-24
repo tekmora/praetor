@@ -669,7 +669,7 @@ class CommandSpans:
     # or a process substitution behind it still belongs to the word.
     here_word = re.compile(
         r"(\\?[-A-Za-z0-9_.]+|'[^\n$\x60'\"\\]+'|\"[^\n$\x60'\"\\]+\")"
-        r"(?=[ \t\n;&|)]|[<>](?![(\\])|$)"
+        r"(?=[ \t\n;&|)]|[<>](?!\(|\\\r?(?:\n|\Z))|$)"
     )
     # A substitution, a parameter with a plain operand, plain arithmetic, or a sign alone.
     expansion_pattern = re.compile(
@@ -803,7 +803,8 @@ class CommandSpans:
         if ch == "[":
             return not (behind_name and self.holds_document)
         if ch == "c" and self.case_pattern.match(command, position):
-            return behind_name
+            # Behind a dollar sign the letters are a parameter name, as in $case, and no keyword.
+            return behind_name or command.endswith("$", 0, position)
         return True
 
     def boundary_step(self, ch):
@@ -1502,7 +1503,7 @@ func warnPreservedCheckpoint(s *adoptSession, ready, written bool) {
 // TestPriorEvasionHookDigests_Boundary_CurrentRenderingRecorded fails until a changed rendering
 // is recorded here, so the next release still refreshes it (evasion_prior_test.go).
 var priorEvasionHookDigests = map[string]string{
-	"571ab07756288cf7799359dd70615b8f24a8b4517346f1f4bfaca4e13349d3f5": "a shell form that the reader does not know adds the raw text to what the skip flag rule judges",
+	"bb69bf46b42d714492ea798530d67319c963ab75aa26bddf61a09acaa921b778": "a shell form that the reader does not know adds the raw text to what the skip flag rule judges",
 	"6c6f93592ceb1781566f9862c45fc645c59bf8d232074797c1f27ffd3d67691c": "refuse commit/am argument lists with runtime splitting",
 	"07b82432098bf77cfbaa590d926183831786af235b577a2a8ca9f9d1e68056aa": "splitting Git option values retain uncertainty before the subcommand",
 	"48e31ba22b03e31c38f447d2f31bedb0cc7b38e65913a50d4530c9d183ac8c51": "quoted array expansions retain splitting inside data operands",

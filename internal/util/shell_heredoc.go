@@ -55,7 +55,10 @@ func delimiterGoesOn(rest string) bool {
 		return false
 	}
 	if rest[0] == '<' || rest[0] == '>' {
-		return len(rest) > 1 && (rest[1] == '(' || rest[1] == '\\') // the line behind the backslash can go on with the parenthesis
+		// A backslash that ends the line joins the next one, which can open with the parenthesis of a process substitution.
+		// Before any other byte it escapes the start of a file name, a word of its own.
+		line, _, _ := strings.Cut(rest[1:], "\n")
+		return strings.HasPrefix(line, "(") || strings.TrimSuffix(line, "\r") == `\`
 	}
 	return rest[0] == '(' || strings.IndexByte(shellWordEnd, rest[0]) < 0
 }

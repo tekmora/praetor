@@ -933,7 +933,7 @@ The parser reads text as data in these forms:
   backslashes, with a closing line that is the same for every shell;
 - `$(...)`, `<(...)` and backquotes, but no here-document inside backquotes;
 - `$name` and `${name}`, also with a plain operand as in `${name:-value}`, and arithmetic of
-  names, digits and `+ - * / % =`;
+  names, digits and `+ - * / %` in `$((...))` or `((...))`, with `=` in `((...))` alone;
 - quoted text and comments.
 
 The rule also judges a command, document or substitution as it stands, messages included, at
@@ -943,6 +943,8 @@ The rule also judges a command, document or substitution as it stands, messages 
 - an array, a function definition written `name()` without a blank, or a `[` right behind a letter,
   a digit or a `/`, as in `a[1]` or `file[0-9]`, each beside a here-document;
 - a line that a backslash joins without a blank or tab in front of it, outside double quotes;
+- a line of a here-document inside `$(...)`, `<(...)` or other parentheses that begins with the
+  delimiter and holds a `)`, as in `EOF done (see above)`, where Bash can end the document early;
 - a line end or a closing sign inside another substitution or group than the one in which a
   here-document that still waits for its text began.
 
@@ -1028,6 +1030,16 @@ and blocks with exit 2 on any input that is not one JSON object with a nonempty
 `tool_input.command`, including empty stdin, a JSON array and other clients' native shapes,
 which are the dialects `praetorctl hook` owns. `internal/adopt/evasion_hook_test.go` replays
 the corpus above against the rendered script.
+
+A plain `adopt` refreshes an interceptor that still holds an earlier rendering. The new script is
+staged beside the old one and renamed over it, only while the old one still holds the bytes that
+were read. It keeps the old permission bits up to `0755`, so group and other write bits are dropped
+and `0775` becomes `0755`. A symlinked folder above the hooks folder is followed while it stays
+inside the repository; one that leaves it is refused, and so is a file that takes no write. A hooks
+folder or script that is a symlink itself is not read, so the file is kept and reported as not
+compared. Where the folder takes no new file, the script is rewritten in place, again only while it
+holds those bytes, and the report warns that an interrupted run could leave it partial
+(`TestRefreshInterceptor_*` in `internal/adopt/evasion_publish_test.go`).
 
 Adoption also registers the engine's own pre-tool call, `praetorctl hook <client> pre-tool`
 (ADR-0011 decision 1), and no other row, in the hook file of every agent client that

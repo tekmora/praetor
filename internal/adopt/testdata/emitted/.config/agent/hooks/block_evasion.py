@@ -545,7 +545,7 @@ class CommandSpans:
     # or a process substitution behind it still belongs to the word.
     here_word = re.compile(
         r"(\\?[-A-Za-z0-9_.]+|'[^\n$\x60'\"\\]+'|\"[^\n$\x60'\"\\]+\")"
-        r"(?=[ \t\n;&|)]|[<>](?![(\\])|$)"
+        r"(?=[ \t\n;&|)]|[<>](?!\(|\\\r?(?:\n|\Z))|$)"
     )
     # A substitution, a parameter with a plain operand, plain arithmetic, or a sign alone.
     expansion_pattern = re.compile(
@@ -679,7 +679,8 @@ class CommandSpans:
         if ch == "[":
             return not (behind_name and self.holds_document)
         if ch == "c" and self.case_pattern.match(command, position):
-            return behind_name
+            # Behind a dollar sign the letters are a parameter name, as in $case, and no keyword.
+            return behind_name or command.endswith("$", 0, position)
         return True
 
     def boundary_step(self, ch):

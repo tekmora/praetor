@@ -788,7 +788,7 @@ func TestParityEvasionCommitSegments(t *testing.T) {
 // maskWithoutArgumentUncertainty drops retained splitting at the chosen mutation boundary.
 func maskWithoutArgumentUncertainty(t *testing.T, command string, beforeCommand bool) string {
 	t.Helper()
-	scanner := shellSpans{command: command, judged: []byte(command), wordStart: -1, executionStart: -1}
+	scanner := newShellSpans(command)
 	for scanner.position < len(command) {
 		if !scanner.step() {
 			t.Fatal(scanner.err)

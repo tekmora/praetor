@@ -362,7 +362,9 @@ type shellInput struct {
 
 // shellSpans walks raw command bytes once, using a bounded stack rather than recursion.
 type shellSpans struct {
-	command                    string
+	command string
+	// holdsDocument says whether the command holds <<, which makes an index or array a doubt (knownStart).
+	holdsDocument              bool
 	parts                      []shellSpan
 	stack                      []byte
 	documents                  []shellDocument
@@ -382,6 +384,13 @@ type shellSpans struct {
 	executionStart, executionDepth int
 	wordExecutions                 []string
 	nested                         []shellInput
+}
+
+// newShellSpans starts a walk over command. holdsDocument is decided here, once: knownStart asks for it at every index and
+// array, and a search of the whole command at each one made the walk quadratic.
+func newShellSpans(command string) shellSpans {
+	return shellSpans{command: command, judged: []byte(command), wordStart: -1, executionStart: -1,
+		holdsDocument: strings.Contains(command, "<<")}
 }
 
 // commandSegments isolates short-flag scans; uncertain syntax retains the whole-command scan.
@@ -407,7 +416,7 @@ func scanShellInput(input shellInput) ([]shellSpan, []shellInput, error) {
 	if !input.document {
 		return scanCommandSpans(input.text)
 	}
-	s := shellSpans{command: input.text, judged: []byte(input.text), wordStart: -1, executionStart: -1}
+	s := newShellSpans(input.text)
 	for s.position < len(s.command) {
 		if !s.documentStep() {
 			return nil, nil, s.err
@@ -457,8 +466,8 @@ func scanCommandSpans(command string) ([]shellSpan, []shellInput, error) {
 	if !shellCommitPattern.MatchString(joinLineContinuations(command)) {
 		return []shellSpan{{command, readOnlyVetoPattern.MatchString(command)}}, nil, nil
 	}
-	s := shellSpans{command: command, judged: []byte(command), wordStart: -1, executionStart: -1,
-		whole: shellStatePattern.MatchString(command) || shellBoundaryVetoPattern.MatchString(command)}
+	s := newShellSpans(command)
+	s.whole = shellStatePattern.MatchString(command) || shellBoundaryVetoPattern.MatchString(command)
 	for s.position < len(command) {
 		if !s.step() || s.err != nil {
 			return nil, nil, s.err
@@ -556,11 +565,12 @@ func (s *shellSpans) knownStart(ch byte) bool {
 		if strings.HasPrefix(rest, "((") {
 			return shellArithmeticPattern.MatchString(rest)
 		}
-		return !behindName || !strings.Contains(s.command, "<<")
+		return !behindName || !s.holdsDocument
 	case '[':
-		return !behindName || !strings.Contains(s.command, "<<")
+		return !behindName || !s.holdsDocument
 	case 'c':
-		return !shellCasePattern.MatchString(rest) || behindName
+		// Behind a dollar sign the letters are a parameter name, as in $case, and no keyword.
+		return !shellCasePattern.MatchString(rest) || behindName || strings.HasSuffix(s.command[:s.position], "$")
 	}
 	return true
 }

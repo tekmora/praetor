@@ -55,6 +55,7 @@ func heredocWordCases() []heredocCase {
 		{"process substitution on a joined line", "cat <<EOF<\\\n(x)\nEOF<(x)\nC\nEOF", true},
 		{"parenthesis behind the word", "cat <<E.F(x)\nE.F(x)\nC\nE.F", true},
 		{"word escaped at its start", "cat <<\\EOF\nEOF\nC\nEOF", true},
+		{"process substitution behind a joined input sign", "cat <<EOF>\\\n(x)\nEOF>(x)\nC\nEOF", true},
 
 		{"bare word", "cat <<EOF\nC\nEOF", false},
 		{"single quoted word", "cat <<'EOF'\nC\nEOF", false},
@@ -66,6 +67,9 @@ func heredocWordCases() []heredocCase {
 		{"no blank in front", "cat<<EOF\nC\nEOF", false},
 		{"word before a redirection", "cat <<EOF>out\nC\nEOF", false},
 		{"word before an input", "cat <<EOF<in\nC\nEOF", false},
+		{"word before an escaped file name", "cat <<EOF>\\out\nC\nEOF", false},
+		{"word before an escaped input name", "cat << EOF<\\in\nC\nEOF", false},
+		{"word before a blank and an escaped file name", "cat << EOF >\\out\nC\nEOF", false},
 		{"word before a pipe", "cat <<'EOF'|sort\nC\nEOF", false},
 		{"word before a list", "cat <<EOF;ls\nC\nEOF", false},
 		{"word with a dot at its end", "cat <<EOF.\nC\nEOF.", false},
@@ -114,6 +118,7 @@ func heredocEndCases() []heredocCase {
 		{"shift in a parameter offset", "echo ${x:1<<EOF}\nC\nEOF}", true},
 		{"opener as a default value", "echo ${x:-<<EOF}\nC\nEOF}", true},
 		{"parameter over lines behind a document", "cat <<EOF; echo ${x:-\nEOF\n}\ngit commit -m '\nEOF\nC\n: '", true},
+		{"case behind a separator with no blank", "git commit -m \"$(true;case x in x) C;; esac)\"", true},
 		{"case behind a function head", "git commit -m \"$(f()case x in x) C;; esac; f)\"", true},
 		{"case on a joined line", "git commit -m \"$( \\\ncase x in x) C;; esac)\"", true},
 		{"case pattern in a message", "git commit -m \"$(case x in x) C;; esac)\"", true},
@@ -135,6 +140,11 @@ func heredocReadCases() []heredocCase {
 	return []heredocCase{
 		{"test beside a document, with the flag of a later program", "git commit -F - <<'EOF'\nfix: x\nEOF\n[[ -n x ]] && tail -n 1 log", false},
 		{"word that ends in case", "git commit -m x && echo lowercase text | tail -n 1", false},
+		{"assignment in an arithmetic command", "((x=1)); git commit -m 'mention -n here'", false},
+		{"assignment in an arithmetic expansion in a message", "git commit -m \"mention -n $((x=1))\"", true},
+		{"text line with a parenthesis behind the delimiter in a substitution", "git commit -m \"$(cat <<'EOF'\nEOF done (see above)\n-n mentioned\nEOF\n)\"", true},
+		{"parameter named case", "case=word; echo $case && git commit -m 'mention -n here'", false},
+		{"parameter named case behind the commit", "git commit -m 'mention -n here' && echo $case | tail -n 1", false},
 		{"parameters by prefix in a message", "git commit -m \"${!prefix*}\" | tail -n 1", false},
 		{"document in a message beside a document", "git commit -F - <<A -m \"$(cat <<B\nC\nB\n)\"\nC\nA", false},
 		{"message of a commit", "git commit -m \"$(cat <<'EOF'\nfix(x): a (b)\n\n1) `-n` ${ x; } $((1<<2))\nEOF\n)\"", false},
@@ -150,6 +160,8 @@ func heredocReadCases() []heredocCase {
 		{"arithmetic and defaults beside a commit", "git commit -m x && echo \"$((1+2)) ${x:-y} ${#x} ${a[@]}\" | tail -n 1", false},
 		{"unread form without the flag", "cat <<EOF; echo ${x:-a b}\ntext\nEOF\ngit commit -m x", false},
 		{"unread delimiter without the flag", "cat <<E'OF'\ntext\nEOF\ngit commit -m x", true},
+		{"joined line behind the output sign, without the flag", "cat <<EOF>\\\n(x)\ntext\nEOF\ngit commit -m x", true},
+		{"joined line behind the input sign, without the flag", "cat <<EOF<\\\n(x)\ntext\nEOF\ngit commit -m x", true},
 		{"substitution over lines behind a document, without the flag", "git commit -m x; cat <<EOF $(\nls\n)\nEOF", false},
 		{"document without text in a substitution, without the flag", "git commit -m x; y=$(cat <<EOF)", true},
 		{"unread form in a message without the flag", "git commit -m \"$(case x in x) echo y;; esac)\"", false},
@@ -188,7 +200,7 @@ func TestParityHeredocForms(t *testing.T) {
 
 // heredocWords are the delimiters of the random commands. The guard before this reader could not read the last two.
 var heredocWords = []string{
-	"EOF", "'EOF'", `"EOF"`, "EOF<(x)", "'EOF'>(x)", "EOF(x)", "EOF<\\\n(x)", "E'OF'", `'E'OF`, `EO\F`, "EOF#", "EOF$X", `'"EOF"'`, "E$(x)", "EOF)", "EOF`", "-", "EOF]", "EOF}", "$'EOF'", `\EOF`, "EOF.x",
+	"EOF", "'EOF'", `"EOF"`, "EOF<(x)", "'EOF'>(x)", "EOF(x)", "EOF<\\\n(x)", "E'OF'", `'E'OF`, `EO\F`, "EOF#", "EOF$X", `'"EOF"'`, "E$(x)", "EOF)", "EOF`", "-", "EOF]", "EOF}", "$'EOF'", `EOF>\out`, `\EOF`, "EOF.x",
 }
 
 // heredocRandomCommand puts parts of documents, substitutions, arithmetic and quotes together at random, around one flagged line.

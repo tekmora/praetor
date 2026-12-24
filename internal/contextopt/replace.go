@@ -21,6 +21,9 @@ type ReplaceOptions struct {
 	ExpectedLimit int64
 	// VerifiedExecutable permits mode 0755 for a shebang script from a verified source.
 	VerifiedExecutable bool
+	// KeepMode publishes a verified script with the permission bits of the file it replaces,
+	// capped by Mode, as every other replacement does, instead of with Mode itself.
+	KeepMode bool
 }
 
 // ReplaceSnapshot publishes bounded UTF-8 text through a pinned parent directory.
@@ -217,7 +220,7 @@ func verifyReplacement(ctx context.Context, root *os.Root, name string, options 
 	if !bytes.Equal(current.Bytes(), options.Expected) {
 		return 0, fmt.Errorf("snapshot changed before replacement: %s", name)
 	}
-	if options.VerifiedExecutable {
+	if options.VerifiedExecutable && !options.KeepMode {
 		return options.Mode, nil
 	}
 	return options.Mode & info.Mode().Perm(), nil

@@ -18,6 +18,8 @@ import (
 const (
 	// maxTouchedFiles bounds the change set considered by the touched-file clean rule.
 	maxTouchedFiles = 10000
+	// maxNamedUnread bounds the touched units not read that one audit names (HISS-02).
+	maxNamedUnread = 20
 	// maxStaleFlag names the audit flag that bounds stale baseline entries (#349).
 	maxStaleFlag = "max-stale-baseline-entries"
 )
@@ -45,6 +47,51 @@ func auditRatchetPassed(ctx context.Context, opts *auditOptions, base *baseline.
 		return err
 	}
 	return auditBaselineGrowth(ctx, opts, base)
+}
+
+// reportUnreadTouched names each touched unit that no shell rule ran over (hiss.UnreadUnit), with its line and cause, up to
+// maxNamedUnread, and counts the rest. It changes no verdict. It returns how many entries of the change set hold such a unit,
+// which the verdict line must not call clean.
+func reportUnreadTouched(unread []hiss.UnreadUnit, touched []string) int {
+	changed := make(map[string]bool, len(touched))
+	for _, path := range touched {
+		changed[baseline.NormalizePath(path)] = true
+	}
+	held, units := make(map[string]bool), 0
+	for _, unit := range unread {
+		path := baseline.NormalizePath(unit.Path)
+		if !changed[path] {
+			continue
+		}
+		held[path], units = true, units+1
+		if units > maxNamedUnread {
+			continue
+		}
+		place := path
+		if unit.Line > 0 {
+			place = fmt.Sprintf("%s:%d", path, unit.Line)
+		}
+		fmt.Printf("[UNSCANNED] touched %s: %s; no shell rule ran over it, so it is not verified.\n", place, unit.Cause)
+	}
+	if units > maxNamedUnread {
+		fmt.Printf("[UNSCANNED] %d more touched unit(s) not read.\n", units-maxNamedUnread)
+	}
+	files := 0
+	for _, path := range touched {
+		if held[baseline.NormalizePath(path)] {
+			files++
+		}
+	}
+	return files
+}
+
+// touchedSummary words the change set of the verdict line: the files judged clean and, apart from them, those with a unit that
+// was not read.
+func touchedSummary(touched, unread int) string {
+	if unread == 0 {
+		return fmt.Sprintf("%d touched files clean", touched)
+	}
+	return fmt.Sprintf("%d touched files clean, %d not read", touched-unread, unread)
 }
 
 // auditStaleBaseline reports the baseline entries no current violation accounts for (#349): a

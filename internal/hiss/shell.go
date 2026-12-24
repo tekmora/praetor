@@ -74,13 +74,16 @@ func (shellLanguage) claims(src sourceFile) bool {
 	return shellInterpreterLine(first).known
 }
 
+// scan reads a script of a shell the rules know. It reports false for one it did not read, and names in rep.Unread one that a
+// NUL byte or its structure keeps out.
 func (shellLanguage) scan(src sourceFile, rep *ScanReport, opts ScanOptions) bool {
-	if bytes.IndexByte(src.data, 0) >= 0 {
-		return false
-	}
 	lines := src.lfLines()
 	interp := shellInterpreterLine(lines[0])
 	if interp.shebang && !interp.known {
+		return false
+	}
+	if at := bytes.IndexByte(src.data, 0); at >= 0 {
+		rep.noteUnread(src.rel, 1+bytes.Count(src.data[:at], []byte{'\n'}), causeNUL)
 		return false
 	}
 	interp.bash = interp.bash || strings.HasSuffix(strings.ToLower(src.rel), ".bash")
@@ -89,16 +92,21 @@ func (shellLanguage) scan(src sourceFile, rep *ScanReport, opts ScanOptions) boo
 
 // scanShellLines applies the shell rules to one script's lines, started as interp says, and
 // reports whether it read them. The findings are collected per script and reported only once
-// the script was read cleanly; a misread script reports none and is declined. A workflow's run:
-// block (workflow.go) is read here too, with the interpreter its step resolves to.
+// the script was read cleanly; a misread script reports none, is declined and is named in
+// rep.Unread. A workflow's run: block (workflow.go) is read here too, with the interpreter its
+// step resolves to.
 func scanShellLines(rel string, lines []string, interp shellInterp, rep *ScanReport, opts ScanOptions) bool {
 	s := &shellScanner{rel: rel, rep: &ScanReport{}, maxLOC: opts.MaxFuncLOC, interp: interp}
 	s.strict.observe(interp.args)
+	var trail shellTrail
 	for idx, line := range lines {
 		s.observe(idx+1, line)
+		trail.note(s, idx+1)
 	}
 	s.flush()
 	if s.misread() {
+		line, cause := trail.cause(s)
+		rep.noteUnread(rel, line, cause)
 		return false
 	}
 	s.reportRecursion()
@@ -115,6 +123,7 @@ func recordInLineOrder(rep, file *ScanReport) {
 	for _, v := range file.Violations {
 		recordViolation(rep, v.RuleID, v.FilePath, v.LineNumber, v.Symbol, v.Message)
 	}
+	rep.Unread = append(rep.Unread, file.Unread...)
 	rep.adoptFunctions(file)
 }
 
