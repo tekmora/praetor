@@ -1,0 +1,2 @@
+type: fixed
+title: 'The adopted checkpoint common module passes the Semgrep subprocess audit rule with no entry in an adopting repository: its one process start carries the suppression the engine''s exceptions list records, and it returns its own result type in place of subprocess.CompletedProcess'

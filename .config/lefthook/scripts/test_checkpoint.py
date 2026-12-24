@@ -2366,6 +2366,29 @@ class MinimalPythonBundle(unittest.TestCase):
             checkpoint._ordered_map(fail_on_three, list(range(6)))
 
 
+class CapturedResult(unittest.TestCase):
+    """What run_bounded hands a reader that asks for the status and both streams."""
+
+    CHILD = "import os, sys; os.write(1, b'out'); os.write(2, b'note'); sys.exit(int(sys.argv[1]))"
+
+    def child(self, status, **options):
+        return common.run_bounded([sys.executable, "-c", self.CHILD, str(status)], **options)
+
+    def test_positive_holds_the_status_and_both_streams(self):
+        result = self.child(0, capture_result=True)
+        self.assertIsInstance(result, common.ProcessResult)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"out", b"note"))
+
+    def test_negative_a_refused_status_is_returned_to_the_reader(self):
+        result = self.child(3, capture_result=True)
+        self.assertEqual((result.returncode, result.stderr), (3, b"note"))
+
+    def test_boundary_without_capture_only_an_allowed_status_returns_stdout(self):
+        self.assertEqual(self.child(3, allowed=(3,)), b"out")
+        with self.assertRaisesRegex(common.HookError, "exited 3; checkpoint unverified"):
+            self.child(3)
+
+
 class ThreadedBoundedOutput(unittest.TestCase):
     """The pipe reader Windows uses because select() there accepts only sockets."""
 

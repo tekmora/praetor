@@ -40,7 +40,11 @@ The policy is the one such a repository gets without configuring anything, per l
   checkpoint scripts adoption copies are held to ruff S603 and S607 with no per-file ignore,
   as an adopter's S rules read them: their one process start carries the dated waiver the
   engine's exceptions list records (with RUF100 so an adopter selecting RUF100 without S
-  reports no unused noqa), and no argv names a partial executable path.
+  reports no unused noqa), and no argv names a partial executable path. Semgrep's subprocess audit
+  rule is quiet on that one line, which is compared whole; the suppression word on any other line
+  of those scripts is refused. The registry rule is not vendored (Semgrep Rules License), so no
+  Semgrep runs here: the syntax tree is read for the further starts `program_starts` names, one
+  the registry rule passes included.
 - YAML: yamllint in strict mode with its defaults.
 - Go: gofmt, gofumpt and `go vet` on each package directory alone, with no build tag.
 - Shell: shellcheck at its defaults, and shfmt -d with the layout every emitted script keeps
@@ -63,6 +67,7 @@ taken only from there and a missing or mismatched tool, system tools included, f
 a gate that cannot run is not a passing gate (HISS-21).
 """
 
+import ast
 import io
 import os
 import re
@@ -73,6 +78,7 @@ import tempfile
 import tokenize
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from portability_selftest import hook_toolchain
 
@@ -112,6 +118,33 @@ CHECKPOINT_SCRIPTS = ".config/lefthook/scripts/"
 # form here would need an exceptions entry for this file.
 PLANTED_S603_WAIVER = "  #" + " noqa: S603, RUF100 2026-12-19"
 PLANTED_BARE_S603_WAIVER = "  #" + " noqa: S603 2026-12-19"
+# The Semgrep registry rule the one program start waives beside S603.
+SEMGREP_SUBPROCESS_RULE = ("python.lang.security.audit.dangerous-subprocess-use-audit."
+                           "dangerous-subprocess-use-audit")
+# The word Semgrep reads as a suppression, in any case. Its spellings are many, so none is read
+# here: the one line is compared whole, and the word on any other line is refused.
+SEMGREP_WORD = re.compile("nosem", re.I)
+# The word in two parts, and each comment marker apart from it: the engine's readers of the
+# suppression entries read tracked text and would count this file.
+PLANTED_SEMGREP_WORD = "no" + "semgrep"
+# The one line of the checkpoint scripts that may hold the word, whole: their program start.
+SEMGREP_START_LINE = ("    return subprocess.Popen(  #" + " noqa: S603, E501, RUF100 2026-12-19  # "
+                      + PLANTED_SEMGREP_WORD + ": " + SEMGREP_SUBPROCESS_RULE
+                      + " - 2026-12-24 argv from tracked hook code without a shell")
+# A checkpoint common module as the policy wants it.
+PLANTED_ONE_START = ("import subprocess\n\n\ndef _start(argv):\n" + SEMGREP_START_LINE
+                     + "\n        argv\n    )\n")
+# subprocess functions that start a program. Of the module's other calls, the registry rule
+# passes only the two exception classes: it reports a result object's constructor too.
+SUBPROCESS_STARTERS = ("Popen", "run", "call", "check_call", "check_output", "getoutput",
+                       "getstatusoutput")
+SUBPROCESS_EXCEPTIONS = ("CalledProcessError", "SubprocessError")
+# Modules with program starts of their own, refused by their import: the scripts need none.
+START_MODULES = ("asyncio", "importlib", "multiprocessing", "pty")
+OS_STARTER = re.compile(r"^(?:system|popen|startfile|fork\w*|exec\w+|spawn\w+|posix_spawn\w*)$")
+# The checkpoint common module before the one suppression and the module's own result type.
+UNSUPPRESSED_CHECKPOINT_COMMON = (ROOT / "internal" / "adopt" / "testdata" / "checkpoint"
+                                  / "common" / "bounded-stop.common.py.txt")
 # The checkpoint common module on main this change replaced: three unwaived process starts
 # and taskkill by bare name.
 PREVIOUS_CHECKPOINT_COMMON = (ROOT / "internal" / "adopt" / "testdata" / "checkpoint" / "common"
@@ -144,6 +177,7 @@ EMITTED_CONSTANTS = (
 )
 VERSION = re.compile(r"(\d+(?:\.\d+)+)")
 MAX_SCRIPT_TOKENS = 100000
+MAX_SCRIPT_NODES = 100000
 # Comment body after '#' that suppresses ruff S603 (built without '#' so tracked waiver scans
 # do not read this harness as a waived Python file).
 S603_WAIVER_SEGMENT = re.compile(
@@ -169,6 +203,81 @@ def s603_waiver_count(text):
     return count
 
 
+def hidden_start_import(node):
+    """Return the import that would hide a program start from `program_starts`, else None."""
+    if isinstance(node, ast.ImportFrom) and (node.module in ("os", "subprocess")
+                                             or str(node.module).split(".")[0] in START_MODULES):
+        return f"from {node.module} import"
+    if isinstance(node, ast.alias) and node.name in ("os", "subprocess") and node.asname:
+        return f"import {node.name} as {node.asname}"
+    if isinstance(node, ast.alias) and node.name.split(".")[0] in START_MODULES:
+        return f"import {node.name}"
+    if isinstance(node, ast.Name) and node.id == "__import__":
+        return node.id
+    return None
+
+
+def module_attribute(node):
+    """Return (module, name) of a `module.name` node, else (None, None)."""
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+        return node.value.id, node.attr
+    return None, None
+
+
+def program_start(node):
+    """Return how the syntax node starts a program, or hides that it does, else None. A starter
+    counts wherever it is named, called or not; any other subprocess call counts too."""
+    module, name = module_attribute(node)
+    if module == "subprocess" and name in SUBPROCESS_STARTERS:
+        return f"{module}.{name}"
+    if module == "os" and OS_STARTER.match(name):
+        return f"{module}.{name}"
+    if isinstance(node, ast.Call):
+        module, name = module_attribute(node.func)
+        if module == "subprocess" and name not in SUBPROCESS_STARTERS + SUBPROCESS_EXCEPTIONS:
+            return f"{module}.{name}"
+    return hidden_start_import(node)
+
+
+def program_starts(text):
+    """Return "function: start" for every program start this reads in the Python `text`, sorted,
+    naming the innermost function around each. It reads starts of subprocess and os, and imports
+    that bring others (`hidden_start_import`); a start reached through getattr, a module bound to
+    another name, ctypes or another module, or exec and eval is not seen."""
+    nodes = list(ast.walk(ast.parse(text)))
+    if len(nodes) > MAX_SCRIPT_NODES:
+        raise AssertionError("script exceeded syntax node bound")
+    functions = [node for node in nodes
+                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    found = []
+    for node in nodes:
+        start = program_start(node)
+        if start is None:
+            continue
+        around = [item for item in functions if item.lineno <= node.lineno <= item.end_lineno]
+        owner = max(around, key=lambda item: item.lineno).name if around else "<module>"
+        found.append(f"{owner}: {start}")
+    return sorted(found)
+
+
+def semgrep_word_lines(text):
+    """Return (number, line) for each line of `text`, split at line feeds alone, that holds the
+    suppression word."""
+    return [(number, line) for number, line in enumerate(text.split("\n"), 1)
+            if SEMGREP_WORD.search(line)]
+
+
+def program_start_lines(text):
+    """Return the line number of every program start `program_starts` names."""
+    return sorted(node.lineno for node in ast.walk(ast.parse(text)) if program_start(node))
+
+
+def script_text(path):
+    """Return the text of a script with CRLF line ends as LF and any other carriage return kept,
+    which `read_text` would turn into a line feed."""
+    return path.read_bytes().decode("utf-8").replace("\r\n", "\n")
+
+
 def go_constant(relative, name):
     """Return the string value of the Go constant `name` declared in `relative`, inside a
     const block or on its own `const` line."""
@@ -191,7 +300,7 @@ def emitted_sources():
 def hook_files():
     """Return {adopted path: text} of the hook sources and generated hook files."""
     return {
-        path: (ROOT / source).read_text(encoding="utf-8")
+        path: script_text(ROOT / source)
         for path, source in emitted_sources().items()
     }
 
@@ -410,6 +519,23 @@ class LintCase(unittest.TestCase):
                          f"checkpoint S603 waiver count drifted: {actual} != {expected}")
         self.assertLintPasses("ruff-process", files)
 
+    def assertCheckpointStartPolicy(self, files):
+        """The checkpoint scripts hold one program start that `program_starts` sees, in _start of
+        common.py, and the suppression word on its line alone, which is the one constant. A
+        carriage return that ends no CRLF is refused first: Python ends the line there, Semgrep
+        does not."""
+        checkpoint = CHECKPOINT_SCRIPTS + "checkpoint.py"
+        common = CHECKPOINT_SCRIPTS + "common.py"
+        self.assertEqual([path for path, text in files.items() if "\r" in text], [],
+                         "checkpoint script holds a lone carriage return")
+        self.assertEqual({path: program_starts(text) for path, text in files.items()},
+                         {checkpoint: [], common: ["_start: subprocess.Popen"]},
+                         "checkpoint program start drifted")
+        self.assertEqual({path: semgrep_word_lines(text) for path, text in files.items()},
+                         {checkpoint: [], common: [(number, SEMGREP_START_LINE) for number
+                                                   in program_start_lines(files[common])]},
+                         "checkpoint Semgrep suppression drifted")
+
     def assertLintFails(self, name, files, expected, **options):
         code, output = self.lint(name, files, **options)
         self.assertNotEqual(code, 0, f"{name} accepted {sorted(files)}")
@@ -463,13 +589,19 @@ class EmittedSourcesTest(LintCase):
     def test_ruff_plr_accepts_hook_python(self):
         self.assertLintPasses("ruff-plr", self.hooks((".py",)))
 
+    def checkpoint_scripts(self):
+        return {path: text for path, text in self.hooks((".py",)).items()
+                if path.startswith(CHECKPOINT_SCRIPTS)}
+
     def test_ruff_process_rules_accept_the_checkpoint_scripts(self):
         """Positive: checkpoint scripts pass ruff S603 and S607 with one S603 waiver.
         block_evasion.py, another family's hook, keeps one S603 finding that order
         engine-amussis-emitted-files-gates-20261218 settles in its block_evasion slice."""
-        files = {path: text for path, text in self.hooks((".py",)).items()
-                 if path.startswith(CHECKPOINT_SCRIPTS)}
-        self.assertCheckpointProcessPolicy(files)
+        self.assertCheckpointProcessPolicy(self.checkpoint_scripts())
+
+    def test_the_checkpoint_scripts_start_one_program_with_one_suppression(self):
+        """Positive: one program start, and one suppression on it naming one rule."""
+        self.assertCheckpointStartPolicy(self.checkpoint_scripts())
 
     def test_ruff_ruf100_accepts_checkpoint_common(self):
         """Positive: common.py and block_evasion.py pass ruff RUF100 when S is not selected.
@@ -617,6 +749,110 @@ class PolicyFixtureTest(LintCase):
                 self.assertCheckpointProcessPolicy(
                     {CHECKPOINT_SCRIPTS + "checkpoint.py": bad_checkpoint,
                      CHECKPOINT_SCRIPTS + "common.py": bad_common})
+
+    def assertStartPolicyFails(self, expected, common, checkpoint="VALUE = 1\n"):
+        with self.assertRaisesRegex(AssertionError, expected):
+            self.assertCheckpointStartPolicy({CHECKPOINT_SCRIPTS + "checkpoint.py": checkpoint,
+                                              CHECKPOINT_SCRIPTS + "common.py": common})
+
+    def test_checkpoint_start_policy_rejects_a_second_start(self):
+        """Negative: a second start through subprocess or os fails, in either script, with a
+        literal program or not, named without a call or behind an aliased or from import; so do a
+        result object of subprocess, an import of asyncio, importlib, multiprocessing or pty, and
+        __import__. Boundary: the exception classes and constants of subprocess start nothing."""
+        drift = "program start drifted"
+        boundary = ("\n\ndef stop(argv):\n    error = subprocess.CalledProcessError(1, argv)\n"
+                    "    return error, subprocess.SubprocessError(), subprocess.PIPE\n")
+        self.assertCheckpointStartPolicy(
+            {CHECKPOINT_SCRIPTS + "checkpoint.py": "VALUE = 1\n",
+             CHECKPOINT_SCRIPTS + "common.py": PLANTED_ONE_START + boundary})
+        for extra in (
+            "def again(argv):\n    return subprocess.Popen(argv)\n",
+            "def again():\n    return subprocess.run([\"git\"], check=False)\n",
+            "def done(argv):\n    return subprocess.CompletedProcess(argv, 0)\n",
+            "STARTER = subprocess.check_output\n",
+            "from subprocess import Popen\n",
+            "import subprocess as quiet\n",
+            "import os\n\n\ndef again(argv):\n    return os.execv(argv[0], argv)\n",
+            "import os\n\nos.system(\"git status\")\n",
+            "import asyncio\n",
+            "from asyncio import create_subprocess_exec\n",
+            "import pty\n",
+            "import multiprocessing.pool\n",
+            "import importlib\n",
+            "RUN = __import__(\"subprocess\").run\n",
+        ):
+            with self.subTest(extra=extra):
+                self.assertStartPolicyFails(drift, PLANTED_ONE_START + "\n\n" + extra)
+        self.assertStartPolicyFails(drift, PLANTED_ONE_START,
+                                    "import subprocess\n\nsubprocess.call([\"git\"])\n")
+        self.assertStartPolicyFails(drift, "VALUE = 1\n")
+
+    def test_checkpoint_start_policy_rejects_any_other_suppression(self):
+        """Negative: the word on a second line in any form, in either script, and any change of
+        the one line: a further or another rule, in front of the named one, in the reason or
+        behind a second comment, bare, without its reason, or moved off the call."""
+        drift = "Semgrep suppression drifted"
+        word = PLANTED_SEMGREP_WORD
+        named = word + ": " + SEMGREP_SUBPROCESS_RULE
+        other = word + ": some.other.rule"
+        for extra in (
+            "VALUE = 2  # " + word + "\n",
+            "# why " + word + " is wanted\n",
+            "VALUE = \"" + word + "\"\n",
+            "VALUE = 2  #" + word + "\n",
+            "VALUE = 2  # " + word.upper() + ": dangerous-subprocess-use-audit\n",
+            "VALUE = 2  # " + other + " - planted\n",
+        ):
+            with self.subTest(extra=extra):
+                self.assertStartPolicyFails(drift, PLANTED_ONE_START + extra)
+        self.assertStartPolicyFails(drift, PLANTED_ONE_START, "VALUE = 2  # " + named + "\n")
+        reason = SEMGREP_START_LINE.partition(SEMGREP_SUBPROCESS_RULE)[2]
+        for changed in (
+            SEMGREP_START_LINE + ", some.unrelated.rule",
+            SEMGREP_START_LINE + "\x0c, some.unrelated.rule",
+            SEMGREP_START_LINE.replace("code without", "code, without"),
+            SEMGREP_START_LINE.replace("# " + named, "# " + other + "  # " + named),
+            SEMGREP_START_LINE.replace("# " + named, "# " + word + "  # " + named),
+            SEMGREP_START_LINE.replace("# " + named, "# " + word + ":  # " + named),
+            SEMGREP_START_LINE.replace("# " + named, "# " + word[:-4] + "antics  # " + named),
+            SEMGREP_START_LINE.replace(named, word),
+            SEMGREP_START_LINE.replace(named, other),
+            SEMGREP_START_LINE.replace(named, named + ", some.other.rule"),
+            SEMGREP_START_LINE.replace(reason, ""),
+        ):
+            with self.subTest(line=changed):
+                self.assertNotEqual(changed, SEMGREP_START_LINE)
+                planted = PLANTED_ONE_START.replace(SEMGREP_START_LINE, changed)
+                self.assertStartPolicyFails(drift, planted)
+        moved = PLANTED_ONE_START.replace("  # " + named + reason, "")
+        self.assertStartPolicyFails(drift, "# " + named + reason + "\n" + moved)
+        head = "def _start(argv):\n"
+        quoted = moved.replace(head, head + '    """\n' + SEMGREP_START_LINE + '\n    """\n')
+        self.assertNotEqual(quoted, moved)
+        self.assertStartPolicyFails(drift, quoted)
+
+    def test_checkpoint_start_policy_rejects_a_lone_carriage_return(self):
+        """Negative: Semgrep reads the suppression on past a carriage return, so a further rule
+        behind it is refused, in either script, also as `hook_files` reads it from disk. Boundary:
+        CRLF line ends read as LF."""
+        lone = "lone carriage return"
+        joined = PLANTED_ONE_START.replace("\n        argv", "\r        argv  # , some.unrelated.rule")
+        self.assertNotEqual(joined, PLANTED_ONE_START)
+        self.assertStartPolicyFails(lone, joined)
+        self.assertStartPolicyFails(lone, PLANTED_ONE_START, "VALUE = 1\r")
+        with tempfile.TemporaryDirectory() as folder:
+            script = Path(folder) / "script.py"
+            script.write_bytes(b"A = 1\r\nB = 2\rC = 3\n")
+            with mock.patch.dict(globals(), ROOT=Path(folder),
+                                 emitted_sources=lambda: {"adopted.py": "script.py"}):
+                self.assertEqual(hook_files(), {"adopted.py": "A = 1\nB = 2\rC = 3\n"})
+
+    def test_checkpoint_start_policy_rejects_the_unsuppressed_checkpoint_common(self):
+        previous = UNSUPPRESSED_CHECKPOINT_COMMON.read_text(encoding="utf-8")
+        self.assertEqual(program_starts(previous),
+                         ["_start: subprocess.Popen", "run_bounded: subprocess.CompletedProcess"])
+        self.assertStartPolicyFails("program start drifted", previous)
 
     def test_ruff_process_rules_reject_a_partial_executable_path(self):
         source = ("import subprocess\n\n"
