@@ -29,7 +29,7 @@ func refreshInterceptor(t *testing.T, observed, onDisk string) (string, os.FileI
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &adoptSession{repoPath: repo, report: &AdoptReport{DebtBreakdown: map[string]int{}}}
+	s := &adoptSession{repoPath: repo, goos: "linux", report: &AdoptReport{DebtBreakdown: map[string]int{}}}
 	sc := scaffold{rel: evasionHookFile, perm: execPerm, content: []byte(buildBlockEvasionPY())}
 	return full, before, s.publishPriorRefresh(context.Background(), full, []byte(observed), sc.content, sc)
 }
@@ -256,7 +256,7 @@ func TestRefreshInterceptor_Boundary_DirectoryWithoutWriteRight(t *testing.T) {
 func TestRefreshInterceptor_Negative_EditedBeforeWriteInPlaceKept(t *testing.T) {
 	repo, full := plantInterceptor(t)
 	edited := earlierInterceptor(t) + "# repository note\n"
-	s := &adoptSession{repoPath: repo, report: &AdoptReport{DebtBreakdown: map[string]int{}}}
+	s := &adoptSession{repoPath: repo, goos: "linux", report: &AdoptReport{DebtBreakdown: map[string]int{}}}
 	s.stageInterceptor = func(context.Context, string, string, []byte, contextopt.ReplaceOptions) error {
 		mustWrite(t, full, edited)
 		return fs.ErrPermission
@@ -271,5 +271,50 @@ func TestRefreshInterceptor_Negative_EditedBeforeWriteInPlaceKept(t *testing.T) 
 	}
 	if len(s.report.Warnings) != 0 {
 		t.Errorf("a refused write warned: %q", s.report.Warnings)
+	}
+}
+
+// On Windows a rename hands the new file the access list of its folder, and the directory lock is a new file beside the target. The
+// interceptor is rewritten in place there: nothing is staged, the file keeps its identity, and the report says so.
+func TestRefreshInterceptor_Positive_WindowsRewrittenInPlace(t *testing.T) {
+	repo, full := plantInterceptor(t)
+	before, err := os.Stat(full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &adoptSession{repoPath: repo, goos: "windows", report: &AdoptReport{DebtBreakdown: map[string]int{}}}
+	s.stageInterceptor = func(context.Context, string, string, []byte, contextopt.ReplaceOptions) error {
+		t.Error("the refresh staged a replacement")
+		return errors.New("staged")
+	}
+	if err := reconcileEvasionHook(context.Background(), s, false); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	after, err := os.Stat(full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mustRead(t, full) != buildBlockEvasionPY() || !os.SameFile(before, after) {
+		t.Error("want the current rendering in the same file")
+	}
+	got := strings.Join(s.report.Warnings, "\n")
+	if !strings.Contains(got, "rewritten in place") || !strings.Contains(got, "access list") {
+		t.Errorf("the report does not name the write in place and its reason: %q", got)
+	}
+}
+
+// The rewrite on Windows compares the bytes too: an edited interceptor is kept, the refresh fails and nothing is reported as done.
+func TestRefreshInterceptor_Negative_WindowsEditedInBetweenKept(t *testing.T) {
+	repo, full := plantInterceptor(t)
+	edited := earlierInterceptor(t) + "# repository note\n"
+	mustWrite(t, full, edited)
+	s := &adoptSession{repoPath: repo, goos: "windows", report: &AdoptReport{DebtBreakdown: map[string]int{}}}
+	sc := scaffold{rel: evasionHookFile, perm: execPerm, content: []byte(buildBlockEvasionPY())}
+	err := s.publishPriorRefresh(context.Background(), full, []byte(earlierInterceptor(t)), sc.content, sc)
+	if err == nil || !strings.Contains(err.Error(), "changed before replacement") {
+		t.Errorf("rewrite over changed bytes: %v", err)
+	}
+	if mustRead(t, full) != edited || len(s.report.Warnings) != 0 {
+		t.Errorf("edit lost, or a refused write warned: %q", s.report.Warnings)
 	}
 }

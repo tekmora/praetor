@@ -5,6 +5,8 @@
 package contextopt
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -130,5 +132,32 @@ func TestReplaceSnapshotIn_Boundary_KeepMode(t *testing.T) {
 		if info.Mode().Perm() != tc.want {
 			t.Errorf("keep %v over %v: mode %v, want %v", tc.keep, tc.have, info.Mode().Perm(), tc.want)
 		}
+	}
+}
+
+// The directory lock on Windows is a new file beside the target, which a rewrite must not need, so it takes none there; elsewhere the
+// lock is on the directory itself and is taken.
+func TestLockRewrite_Boundary_NoDirectoryLockOnWindows(t *testing.T) {
+	root, _ := pinnedDirectory(t)
+	release := mustLock(t, t.Context(), root)
+	defer func() {
+		if err := release(); err != nil {
+			t.Error(err)
+		}
+	}()
+	unlock, err := lockRewrite(budgetContext(t, 0), root, "windows")
+	if err != nil {
+		t.Fatalf("a rewrite on windows waits for a directory lock: %v", err)
+	}
+	if err := unlock(); err != nil {
+		t.Error(err)
+	}
+	if _, err := lockRewrite(budgetContext(t, 0), root, "linux"); err == nil {
+		t.Error("a rewrite on linux passed a held directory lock")
+	}
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := lockRewrite(ended, root, "windows"); !errors.Is(err, context.Canceled) {
+		t.Errorf("an ended context: %v", err)
 	}
 }

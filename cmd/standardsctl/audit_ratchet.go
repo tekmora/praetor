@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -177,27 +178,29 @@ func gitChangedFiles(ctx context.Context, dir, baseRef string) ([]string, error)
 		return nil, nil
 	}
 
-	diffs := [][]string{{"diff", "--name-only", "HEAD"}}
+	diffs := [][]string{{"diff", "--name-only", "-z", "HEAD"}}
 	if baseRef != "" {
 		if err := requireBaseCommit(ctx, dir, baseRef); err != nil {
 			return nil, err
 		}
-		diffs = append(diffs, []string{"diff", "--name-only", baseRef + "...HEAD"})
+		diffs = append(diffs, []string{"diff", "--name-only", "-z", baseRef + "...HEAD"})
 	}
 
 	seen := make(map[string]struct{})
 	var files []string
 	for i := 0; i < len(diffs); i++ {
-		out, err := util.RunGit(ctx, dir, diffs[i]...)
+		// NUL-separated, so git quotes no name.
+		out, err := util.RunGitBytes(ctx, dir, util.MaxCommandOutputBytes, diffs[i]...)
 		if err != nil {
-			return nil, fmt.Errorf("[FAIL] git %s failed: %w", strings.Join(diffs[i], " "), err)
+			return nil, fmt.Errorf("[FAIL] git %s failed: %w: %s", strings.Join(diffs[i], " "), err, bytes.TrimSpace(out.Stderr))
 		}
-		for _, line := range splitLines(out, maxTouchedFiles) {
-			if _, dup := seen[line]; dup {
+		names := strings.Split(string(out.Stdout), "\x00")
+		for j := 0; j < len(names) && j < maxTouchedFiles; j++ {
+			if _, dup := seen[names[j]]; dup || names[j] == "" {
 				continue
 			}
-			seen[line] = struct{}{}
-			files = append(files, line)
+			seen[names[j]] = struct{}{}
+			files = append(files, names[j])
 		}
 	}
 	return files, nil
@@ -266,19 +269,6 @@ func cleanTouched(raw []string) []string {
 		touched = append(touched, filepath.Clean(filepath.FromSlash(trimmed)))
 	}
 	return touched
-}
-
-// splitLines splits command output into at most limit trimmed, non-empty lines.
-func splitLines(out string, limit int) []string {
-	raw := strings.Split(out, "\n")
-	lines := make([]string, 0, len(raw))
-	for i := 0; i < len(raw) && len(lines) < limit; i++ {
-		trimmed := strings.TrimSpace(raw[i])
-		if trimmed != "" {
-			lines = append(lines, trimmed)
-		}
-	}
-	return lines
 }
 
 // auditBaselineGrowth enforces the HISS-13 monotonic debt invariant across commits: when

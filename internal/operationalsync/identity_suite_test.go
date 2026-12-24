@@ -34,7 +34,10 @@ var identitySensitivePackages = []string{"./internal/config/...", "./internal/fo
 
 // windowsAdoptReplayFiles lists the repository-relative slash paths of Windows-specific files
 // under internal/adopt whose tests replay on Windows under TestIdentitySensitivePackagesPassUnderTheOwnerOverlay (#1381).
-var windowsAdoptReplayFiles = []string{"internal/adopt/engine_launcher_windows_test.go"}
+var windowsAdoptReplayFiles = []string{
+	"internal/adopt/engine_launcher_windows_test.go",
+	"internal/adopt/evasion_publish_windows_test.go",
+}
 
 // maxOverlaySuiteFiles bounds the tracked-file copy (HISS-02). The repository carries under
 // 2,000 tracked files today; an order of magnitude above that is still a defensive ceiling, not

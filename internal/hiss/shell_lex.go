@@ -45,10 +45,10 @@ const (
 	shellArithCommand
 )
 
-// shellFrame is one open span: its kind and the brackets its own text opened.
+// shellFrame is one open span: its kind, the line it opened on and the brackets its own text opened.
 type shellFrame struct {
-	ctx   shellContext
-	depth int
+	ctx         shellContext
+	line, depth int
 }
 
 // shellHeredoc is a here-document whose body is still to be read.
@@ -57,12 +57,16 @@ type shellHeredoc struct {
 	stripTabs    bool
 	quoted       bool
 	commandDepth int
+	// line is the line of the operator.
+	line int
 }
 
 // shellLexer carries the cross-line state of one script.
 type shellLexer struct {
 	stack []shellFrame
 	word  bool
+	// at is the number of the physical line being read, counted from 1.
+	at int
 	// pending holds here-documents until a shell newline in their command context.
 	pending []shellHeredoc
 	// bodies holds the here-documents whose bodies are being read.
@@ -79,6 +83,7 @@ type shellLexer struct {
 // line returns the code of one physical line, or reports that the line belongs to a
 // here-document body.
 func (l *shellLexer) line(text string) (string, bool) {
+	l.at++
 	if len(l.bodies) > 0 {
 		l.bodyLine(text, util.EndsWithUnescapedBackslash(text))
 		return "", true
@@ -172,12 +177,13 @@ func (l *shellLexer) top() *shellFrame {
 	return &l.stack[len(l.stack)-1]
 }
 
+// push opens a span on the current line. One past the nesting bound has the lexer give up.
 func (l *shellLexer) push(ctx shellContext) {
 	if len(l.stack) >= maxShellNesting {
 		l.misread = true
 		return
 	}
-	l.stack = append(l.stack, shellFrame{ctx: ctx})
+	l.stack = append(l.stack, shellFrame{ctx: ctx, line: l.at})
 }
 
 // pop removes the top lexer frame and sets misread when a pending heredoc was queued at the same command depth as the frame being popped.
@@ -344,7 +350,7 @@ func (l *shellLexer) redirect(text string, i int, b *strings.Builder) int {
 // heredoc reads the delimiter word of a here-document whose operator ended at i and queues the
 // body for the lines below.
 func (l *shellLexer) heredoc(text string, i int) int {
-	h := shellHeredoc{}
+	h := shellHeredoc{line: l.at}
 	if i < len(text) && text[i] == '-' {
 		h.stripTabs = true
 		i++

@@ -12,13 +12,15 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 )
 
 // RewriteSnapshotIn writes data into the existing file rel below root while it still holds options.Expected, for a directory that
-// takes no new entry and so no staged replacement. rel is confined and locked as ReplaceSnapshotIn confines and locks it, and the
-// file keeps its identity and its permission bits up to options.Mode, the bits a staged replacement with KeepMode would give it.
-// It is not atomic: an interrupted run can leave a partial file, so a caller takes it only where ReplaceSnapshotIn was refused,
-// and says so.
+// takes no new entry, and for Windows, where a rename over the file would replace its access list. rel is confined as
+// ReplaceSnapshotIn confines it, and the file keeps its identity, its access list and its permission bits up to options.Mode, the
+// bits a staged replacement with KeepMode would give it. The directory is locked as ReplaceSnapshotIn locks it, except on Windows
+// (lockRewrite). It is not atomic: an interrupted run can leave a partial file, so a caller takes it only where
+// ReplaceSnapshotIn cannot serve, and says so.
 func RewriteSnapshotIn(ctx context.Context, root, rel string, data []byte, options ReplaceOptions) (err error) {
 	if err := validateReplacement(ctx, data, options); err != nil {
 		return err
@@ -33,12 +35,22 @@ func RewriteSnapshotIn(ctx context.Context, root, rel string, data []byte, optio
 		return err
 	}
 	defer func() { err = errors.Join(err, dir.Close()) }()
-	unlock, err := LockDirectory(ctx, dir)
+	unlock, err := lockRewrite(ctx, dir, runtime.GOOS)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, unlock()) }()
 	return rewriteLocked(ctx, dir, filepath.Base(rel), data, options)
+}
+
+// lockRewrite takes the directory lock a rewrite in place holds. On Windows that lock is a claim file created beside the target,
+// which a directory that takes no new entry refuses, so none is taken there: the comparison through the one descriptor is then the
+// only guard against another writer.
+func lockRewrite(ctx context.Context, dir *os.Root, goos string) (func() error, error) {
+	if goos == "windows" {
+		return func() error { return nil }, ctx.Err()
+	}
+	return LockDirectory(ctx, dir)
 }
 
 // rewriteLocked opens name, compares the open file with options.Expected and writes data through that one descriptor.

@@ -59,13 +59,10 @@ func runBlockBound(script string) string {
 	return ""
 }
 
-// shellTrail remembers, line by line, where a script that ends up declined went wrong.
+// shellTrail remembers the two lines of a declined script that the lexer and the scanner do not keep: where each happened first.
 type shellTrail struct {
 	// declined is the line the lexer gave up on, stray the line of the first brace that closes no group.
 	declined, stray int
-	// closed is the last line behind which no quote, substitution or here-document was open, balanced the last one behind which
-	// no brace group was.
-	closed, balanced int
 }
 
 // note reads the state behind the line with the given number.
@@ -73,31 +70,25 @@ func (t *shellTrail) note(s *shellScanner, line int) {
 	if s.lex.misread && t.declined == 0 {
 		t.declined = line
 	}
-	if !s.lex.open() {
-		t.closed = line
-	}
-	if s.depth == 0 {
-		t.balanced = line
-	}
 	if s.unbalanced && t.stray == 0 {
 		t.stray = line
 	}
 }
 
-// cause names why the scanner declined the script, and the line that starts on: the line the lexer gave up on, the first line of
-// the text that never closes again, or the first closing brace with no group.
+// cause names why the scanner declined the script, and the line that starts on: the line the lexer gave up on, the line the
+// quote, substitution, here-document or brace group that never ends opened on, or the first closing brace with no group.
 func (t *shellTrail) cause(s *shellScanner) (int, string) {
 	switch {
 	case t.declined > 0:
 		return t.declined, fmt.Sprintf("here-document form, or nesting deeper than %d, that the shell reader does not follow", maxShellNesting)
 	case len(s.lex.bodies) > 0:
-		return t.closed + 1, fmt.Sprintf("here-document without a closing line %q", s.lex.bodies[0].delimiter)
+		return s.lex.bodies[0].line, fmt.Sprintf("here-document without a closing line %q", s.lex.bodies[0].delimiter)
 	case len(s.lex.stack) > 0:
-		return t.closed + 1, openSpanNames[s.lex.stack[0].ctx] + " still open at the end of the script"
+		return s.lex.stack[0].line, openSpanNames[s.lex.stack[0].ctx] + " still open at the end of the script"
 	case len(s.lex.pending) > 0:
-		return t.closed + 1, "here-document still waits for its text at the end of the script"
+		return s.lex.pending[0].line, "here-document still waits for its text at the end of the script"
 	case t.stray > 0:
 		return t.stray, "'}' closes no brace group"
 	}
-	return t.balanced + 1, "brace group still open at the end of the script"
+	return s.groupLine, "brace group still open at the end of the script"
 }

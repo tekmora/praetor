@@ -2,6 +2,7 @@ package adopt
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"syscall"
 
 	"github.com/cordanaLLM/praetor/internal/contextopt"
@@ -268,7 +270,7 @@ const snapshotModeBits os.FileMode = 0o644
 
 // publishPriorRefresh writes content over actual at full. The replacement is bound to actual: it is
 // staged beside the file, the bytes are compared again and the stage is renamed over it, so a file
-// edited in between is not overwritten and an interrupted run leaves no half a file. A confined
+// edited before that comparison is not overwritten and an interrupted run leaves no half a file. A confined
 // scaffold goes through the root-pinned writer compile-context uses (contextopt.ReplaceSnapshotIn),
 // so a symlink at or below the repository is refused rather than written through, and so does a
 // verified checkpoint script, with its distribution mode. The interceptor is published by
@@ -287,7 +289,8 @@ func (s *adoptSession) publishPriorRefresh(ctx context.Context, full string, act
 
 // publishInterceptorRefresh replaces the interceptor with the reach the earlier write in place had: a symlink that stays inside
 // the repository is followed, a file that takes no write is refused and the permission bits are kept up to sc.perm, so 0775
-// becomes 0755. In a directory that takes no new file it is rewritten in place, bound to the same bytes, and the report warns.
+// becomes 0755. On Windows it is rewritten in place, bound to the same bytes, because a renamed file takes the access list of its
+// directory; so it is elsewhere in a directory that takes no new file. The report warns either way: such a write is not atomic.
 func (s *adoptSession) publishInterceptorRefresh(ctx context.Context, full string, content []byte, sc scaffold,
 	options contextopt.ReplaceOptions) error {
 	root, rel, err := resolvedBelow(s.repoPath, full)
@@ -298,18 +301,21 @@ func (s *adoptSession) publishInterceptorRefresh(ctx context.Context, full strin
 		return err
 	}
 	options.KeepMode = true
-	staged := s.stageInterceptor
-	if staged == nil {
-		staged = contextopt.ReplaceSnapshotIn
-	}
-	err = staged(ctx, root, rel, content, options)
-	if !errors.Is(err, fs.ErrPermission) {
-		return err
+	reason := "a rename would replace its Windows access list"
+	if cmp.Or(s.goos, runtime.GOOS) != "windows" {
+		staged := s.stageInterceptor
+		if staged == nil {
+			staged = contextopt.ReplaceSnapshotIn
+		}
+		if err = staged(ctx, root, rel, content, options); !errors.Is(err, fs.ErrPermission) {
+			return err
+		}
+		reason = "its directory takes no new file"
 	}
 	if err := contextopt.RewriteSnapshotIn(ctx, root, rel, content, options); err != nil {
 		return err
 	}
-	s.report.addWarning("%s: its directory takes no new file, so it was rewritten in place; an interrupted run could have left it partial", sc.rel)
+	s.report.addWarning("%s: %s, so it was rewritten in place; an interrupted run could have left it partial", sc.rel, reason)
 	return nil
 }
 

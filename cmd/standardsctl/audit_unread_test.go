@@ -140,3 +140,24 @@ func TestReportUnreadTouched_Boundary_FilesCountedOnce(t *testing.T) {
 		t.Errorf("no change set: %d files\n%s", files, out)
 	}
 }
+
+// The change set comes from git NUL-separated: a name a line listing would quote is still the file on disk, so the touched rules and
+// the unread lines see it, from the working tree and from the commits since --base.
+func TestAuditBaselineAndInvariants_Boundary_GitQuotedNameNamed(t *testing.T) {
+	dir := initAuditE2ERepo(t)
+	writeAndCommitAuditTestFile(t, dir, "README.md", "x\n", "init")
+	writeAndCommitAuditTestFile(t, dir, "tools/läuft.sh", unreadShellScript, "add a script")
+	writeFixtureFile(t, dir, "tools/über uns.sh", unreadShellScript)
+	runGitForAuditTest(t, dir, "add", "tools/über uns.sh")
+	path := filepath.Join(dir, ".standards-baseline.json")
+	if err := baseline.SaveBaseline(path, &baseline.Baseline{Version: 1, Infractions: []baseline.Infraction{}}); err != nil {
+		t.Fatal(err)
+	}
+	opts := &auditOptions{rootDir: dir, baselinePath: path, baseRef: "HEAD~1"}
+	out, err := captureStdout(t, func() error { return auditBaselineAndInvariants(context.Background(), opts) })
+	if err != nil {
+		t.Fatalf("audit: %v\n%s", err, out)
+	}
+	mustContain(t, out, "[UNSCANNED] touched tools/läuft.sh:4: ", "[UNSCANNED] touched tools/über uns.sh:4: ",
+		"(0 touched files clean, 2 not read)")
+}

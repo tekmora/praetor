@@ -212,11 +212,11 @@ type shellScanner struct {
 	maxLOC int
 	interp shellInterp
 	lex    shellLexer
-	// depth is the brace-group depth of the code read so far.
-	depth      int
-	unbalanced bool
-	open       []shellFunc
-	closed     []shellFunc
+	// depth is the brace-group depth of the code read so far, groupLine the line the outermost open group opened on.
+	depth, groupLine int
+	unbalanced       bool
+	open             []shellFunc
+	closed           []shellFunc
 	// header is the function whose header line ended before its body brace, when headerSet.
 	header    string
 	headerSet bool
@@ -312,6 +312,9 @@ func (s *shellScanner) braces(code string, lineNum, bodyAt int, name string) {
 	for i := 0; i < len(code); i++ {
 		switch {
 		case reservedOpen(code, i):
+			if s.depth == 0 {
+				s.groupLine = lineNum
+			}
 			s.depth++
 			if i == bodyAt && len(s.open) < maxShellOpenFunctions {
 				s.open = append(s.open, shellFunc{name: name, startLine: lineNum, startCol: i, depth: s.depth})
