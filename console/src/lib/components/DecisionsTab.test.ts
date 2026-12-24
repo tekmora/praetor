@@ -214,13 +214,16 @@ test('while one submission is pending, other questions stay interactive and focu
 
 test('401 on submit clears private rows and requires a fresh selection after sign-in', async () => {
 	let authed = false;
+	let ended = false;
 	/** Simulate session expiry during a write rather than the initial load. */
 	const { container, questions } = await mountQuestions(async (_input, init) => {
 		if (init?.method === 'POST') {
+			ended = !authed;
 			return authed
 				? jsonResponse({ state: 'answered', choiceId: 'choice-alpha-1', revision: 'rev-alpha-1' })
 				: new Response('', { status: 401 });
 		}
+		if (ended && !authed) return new Response('', { status: 401 });
 		return jsonResponse({ questions: [qAlpha, qBeta] });
 	});
 
@@ -1127,6 +1130,8 @@ test('the keyboard stays in the tab when a sign-out takes the rows', async () =>
 	const { script, fetchImpl } = scriptedService();
 	const { container, questions } = await mountQuestions(fetchImpl);
 	script.write = async () => new Response('', { status: 401 });
+	// The session is over for the read that follows the refusal too.
+	script.readStatus = 401;
 	await fireEvent.click(within(rowOf(container)).getAllByRole('radio')[0]!);
 	const button = within(rowOf(container)).getByRole('button', { name: 'Submit answer' });
 	button.focus();
@@ -1237,7 +1242,9 @@ test('dismissing the only notice without a list keeps the keyboard in the notice
 	script.readStatus = 404;
 	await questions.refresh();
 	flushSync();
-	await fireEvent.click(within(container).getByRole('button', { name: 'Dismiss' }));
+	const dismiss = within(container).getByRole('button', { name: 'Dismiss' });
+	dismiss.focus();
+	await fireEvent.click(dismiss);
 	await waitFor(() =>
 		expect(document.activeElement?.getAttribute('aria-label')).toBe('Answer notices')
 	);
@@ -1271,4 +1278,207 @@ test('a sign-in ends the chance to retry, so nothing is left unconfirmed', async
 	flushSync();
 	expectNothingWaits(container, questions);
 	expect(within(rowOf(container)).getByRole('button', { name: 'Submit answer' })).toBeTruthy();
+});
+
+/** Let the reads, the render and the focus rule end. */
+async function shown(): Promise<void> {
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	flushSync();
+	await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+/** Take the next list of the service into the page. */
+async function reread(questions: QuestionsStore): Promise<void> {
+	await questions.refresh();
+	await shown();
+}
+
+const statusOf = (container: HTMLElement, id?: string) =>
+	within(rowOf(container, id)).getByRole('status');
+const radioOf = (container: HTMLElement, id?: string) =>
+	within(rowOf(container, id)).getAllByRole('radio')[0]!;
+const rowIds = (container: HTMLElement) =>
+	[...container.querySelectorAll('[data-question-id]')].map((row) =>
+		row.getAttribute('data-question-id')
+	);
+
+test.each([
+	['answered', answeredAlpha('choice-alpha-1')],
+	['closed', { ...qAlpha, state: 'closed' }]
+])('a held Retry that a later read finds %s hands over to its status', async (_n, listed) => {
+	const { container, questions, script } = await loseAnswer();
+	within(rowOf(container)).getByRole('button', { name: 'Retry' }).focus();
+	script.listed = [listed];
+	await reread(questions);
+	expect(within(rowOf(container)).queryByRole('button', { name: 'Retry' })).toBeNull();
+	expect(document.activeElement).toBe(statusOf(container));
+});
+
+test('a held button that a poll removes during the send stays handed over', async () => {
+	const { container, questions, gate, script } = await holdWrite();
+	await answerByKeyboard(rowOf(container));
+	script.listed = [answeredAlpha('choice-alpha-1')];
+	await reread(questions);
+	expect(document.activeElement).toBe(statusOf(container));
+	script.readStatus = 503;
+	gate.reject(new TypeError('lost'));
+	await sendEnded(questions);
+	expect(document.activeElement).toBe(statusOf(container));
+});
+
+test('a pressed row that moves to the end of the list keeps the keyboard', async () => {
+	const { container, questions, script } = await holdWrite([qAlpha, qBeta, qGamma]);
+	const button = await answerByKeyboard(rowOf(container));
+	const refocus = vi.spyOn(button, 'focus');
+	script.listed = [qBeta, qGamma];
+	await reread(questions);
+	expect(rowIds(container)).toEqual([qBeta.id, qGamma.id, qAlpha.id]);
+	expect(document.activeElement).toBe(button);
+	// A poll must not scroll the page after the row.
+	expect(refocus).toHaveBeenCalledWith({ preventScroll: true });
+	questions.abort();
+});
+
+test.each([qAlpha.id, qBeta.id, qGamma.id])(
+	'a new order of the rows leaves the keyboard where it was: %s',
+	async (id) => {
+		const { script, fetchImpl } = scriptedService([qAlpha, qBeta, qGamma]);
+		const { container, questions } = await mountQuestions(fetchImpl);
+		const radio = radioOf(container, id);
+		radio.focus();
+		script.listed = [qGamma, qBeta, qAlpha];
+		await reread(questions);
+		expect(rowIds(container)).toEqual([qGamma.id, qBeta.id, qAlpha.id]);
+		expect(document.activeElement).toBe(radio);
+	}
+);
+
+test('a move that announces a blur, as some browsers do, keeps the keyboard', async () => {
+	const { script, fetchImpl } = scriptedService([qAlpha, qBeta, qGamma]);
+	const { container, questions } = await mountQuestions(fetchImpl);
+	for (const proto of [Element.prototype, CharacterData.prototype]) {
+		const before = proto.before;
+		vi.spyOn(proto, 'before').mockImplementation(function (this: ChildNode, ...nodes) {
+			const active = document.activeElement as HTMLElement;
+			if (nodes.some((n) => typeof n !== 'string' && n.contains(active))) active.blur();
+			before.apply(this, nodes);
+		});
+	}
+	const radio = radioOf(container);
+	radio.focus();
+	const blurred = vi.fn();
+	radio.addEventListener('focusout', blurred);
+	script.listed = [qGamma, qBeta, qAlpha];
+	await reread(questions);
+	expect(blurred).toHaveBeenCalled();
+	expect(document.activeElement).toBe(radio);
+	vi.restoreAllMocks();
+});
+
+test('a held radio that a read locks hands over to the status line', async () => {
+	const { script, fetchImpl } = scriptedService();
+	const { container, questions } = await mountQuestions(fetchImpl);
+	radioOf(container).focus();
+	script.listed = [answeredAlpha('choice-alpha-1')];
+	await reread(questions);
+	expect(radioOf(container).matches(':disabled')).toBe(true);
+	expect(document.activeElement).toBe(statusOf(container));
+});
+
+test('a sign-out takes the held list heading and the notices take over', async () => {
+	const { script, fetchImpl } = scriptedService();
+	const { container, questions } = await mountQuestions(fetchImpl);
+	container.querySelector<HTMLElement>('#private-questions-h')!.focus();
+	script.readStatus = 401;
+	await reread(questions);
+	expect(container.querySelector('#private-questions-h')).toBeNull();
+	expect(document.activeElement?.getAttribute('aria-label')).toBe('Answer notices');
+});
+
+/** Focus a jump target the way the page does, then let its question leave. */
+async function jumpThenDrop(listed: Question) {
+	const { script, fetchImpl } = scriptedService([listed]);
+	const mounted = await mountQuestions(fetchImpl);
+	const target = mounted.container.querySelector<HTMLElement>(`#decision-${listed.id}`)!;
+	target.setAttribute('tabindex', '-1');
+	target.focus();
+	script.listed = [];
+	await reread(mounted.questions);
+	expect(target.isConnected).toBe(false);
+	return mounted;
+}
+
+test('a jump target that leaves hands over to the list heading', async () => {
+	const { container } = await jumpThenDrop(qAlpha);
+	expect(document.activeElement).toBe(container.querySelector('#private-questions-h'));
+});
+
+test('a jump target that leaves hands over to the request that takes its name', async () => {
+	await jumpThenDrop(coveredAlpha);
+	expect(document.activeElement?.id).toBe('decision-example-decision-1');
+	expect(document.activeElement?.classList.contains('row')).toBe(true);
+});
+
+test('a held Submit that a new revision disables hands over to the status line', async () => {
+	const { script, fetchImpl } = scriptedService();
+	const { container, questions } = await mountQuestions(fetchImpl);
+	await fireEvent.click(radioOf(container));
+	const button = within(rowOf(container)).getByRole('button', { name: 'Submit answer' });
+	button.focus();
+	script.listed = [{ ...qAlpha, revision: 'rev-alpha-2' }];
+	await reread(questions);
+	expect(button.isConnected).toBe(true);
+	expect(button.matches(':disabled')).toBe(true);
+	expect(document.activeElement).toBe(statusOf(container));
+});
+
+test('a removal does not pull back focus that has just gone elsewhere', async () => {
+	const { fetchImpl } = scriptedService();
+	const { container, questions } = await mountQuestions(fetchImpl);
+	radioOf(container).focus();
+	const outside = document.createElement('button');
+	document.body.append(outside);
+	outside.focus();
+	// In the same task, so the tab has not judged the blur yet when the rows leave.
+	questions.requireSignin();
+	flushSync();
+	await shown();
+	expect(container.querySelector('[data-question-id]')).toBeNull();
+	expect(document.activeElement).toBe(outside);
+	outside.remove();
+});
+
+test('focus that the operator took away is not pulled back', async () => {
+	const { script, fetchImpl } = scriptedService();
+	const { container, questions } = await mountQuestions(fetchImpl);
+	const radio = radioOf(container);
+	radio.focus();
+	radio.blur();
+	await shown();
+	script.listed = [];
+	await reread(questions);
+	expect(document.activeElement).toBe(document.body);
+});
+
+test('a reply does not fetch back focus that the operator took away', async () => {
+	const { container, questions, gate } = await holdWrite();
+	const button = await answerByKeyboard(rowOf(container));
+	button.blur();
+	await shown();
+	gate.resolve(jsonResponse(answeredReply));
+	await sendEnded(questions);
+	await shown();
+	expect(document.activeElement).toBe(document.body);
+});
+
+test('a closed tab leaves the focus alone', async () => {
+	const { script, fetchImpl } = scriptedService();
+	const { container, questions, unmount } = await mountQuestions(fetchImpl);
+	radioOf(container).focus();
+	script.listed = [];
+	await questions.refresh();
+	flushSync();
+	unmount();
+	await shown();
+	expect(document.activeElement).toBe(document.body);
 });

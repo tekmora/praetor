@@ -16,6 +16,8 @@ import {
 	type SubmitRequest,
 	type SubmitResult
 } from './questions.ts';
+import { hear, session, type Heard, type Words } from './session.ts';
+import type { FileAnswer } from './store.svelte.ts';
 
 /** A service that was there and now answers 404 is read no more often than this. */
 export const WITHDRAWN_POLL_MS = 5 * 60_000;
@@ -23,6 +25,11 @@ export const WITHDRAWN_POLL_MS = 5 * 60_000;
 const MAX_READS = 4;
 /** Pause before the one read that covers a notice beyond that cap. */
 const FOLLOW_UP_MS = 5_000;
+/** The line that stays while a service that was there answers 404. */
+const WITHDRAWN: QuestionsError = {
+	kind: 'unavailable',
+	message: 'Private questions service unavailable (HTTP 404).'
+};
 
 /** What a notice says about an answer that its row cannot show as sent. */
 const ENDINGS = {
@@ -53,6 +60,18 @@ type Attempt = { text?: string | undefined } & (
 	| { phase: 'unconfirmed'; prior: SubmitRequest }
 	| { phase: 'ended'; ending: Ending }
 );
+
+/** One public file being read. A replaced read yields the file or sign-in answer it got. */
+export type FileRead = Promise<readonly FileAnswer[]>;
+
+/** The reply to a submitted answer. */
+interface Reply {
+	result: SubmitResult;
+	/** Whether the answer itself went out. */
+	sent: boolean;
+	/** Number of the send of the request that got this reply: answer, read-back or retry read. */
+	asked: number;
+}
 
 /** An answer that ended unrecorded, shown above the list. */
 export interface AnswerNotice {
@@ -124,18 +143,20 @@ export class QuestionsStore {
 	error = $state<QuestionsError | undefined>(undefined);
 	lastGoodAt = $state<number | undefined>(undefined);
 	loading = $state(false);
-	/** True when GET /api/v1/questions returned 404 before any list arrived (static install). */
-	absent = $state(false);
-	authenticated = $state(true);
 	/** A sign-in interrupted an answer that had no definitive reply. */
 	rejected = $state(false);
 	readonly options: QuestionsClientOptions;
 	readonly #outcomes = new SvelteMap<string, StoredOutcome>();
 	readonly #attempts = new SvelteMap<string, Attempt>();
+	/**
+	 * What was heard, as far as it still counts. This store is its one owner and session() alone
+	 * says what it means: signed in or out, banner, and whether the service has to be read.
+	 */
+	#words = $state.raw<Words>({});
+	/** Numbers every send and every arrival, so words and requests have an order. */
+	#clock = 0;
 	/** A list has arrived, so a later 404 means the service was withdrawn. */
 	#served = false;
-	/** The last reply was a 404, so reads are paced. */
-	#withdrawn = false;
 	/** A 404 was read and no list since, so private rows may not outlive the sends. */
 	#listGone = false;
 	/** Rows kept only for their send: the last list no longer named them. */
@@ -204,9 +225,24 @@ export class QuestionsStore {
 		return this.lastGoodAt !== undefined;
 	}
 
+	/** Signed in unless the words say otherwise. */
+	get authenticated(): boolean {
+		return session(this.#words).signedIn;
+	}
+
 	/** Keep answer controls locked until the operator is authenticated again. */
 	get signinRequired(): boolean {
-		return !this.authenticated || this.error?.kind === 'signin';
+		return session(this.#words).banner;
+	}
+
+	/** True when GET /api/v1/questions returned 404 before any list arrived (static install). */
+	get absent(): boolean {
+		return this.#words.service?.kind === 'absent';
+	}
+
+	/** A 404 after a list had arrived, so reads are paced. */
+	get #withdrawn(): boolean {
+		return this.#words.service?.kind === 'withdrawn';
 	}
 
 	/** Hide stale outcomes when a question ID is reused for a new revision. */
@@ -216,12 +252,79 @@ export class QuestionsStore {
 		return stored.atRevision === question.revision ? stored.outcome : null;
 	}
 
-	/** Lock all answer controls after an authentication failure. */
-	requireSignin(): void {
+	/**
+	 * The one way a page signs out: drop the private data and keep the words that say so.
+	 * Without words, the service has refused just now.
+	 */
+	requireSignin(words: Words = this.#refusal()): void {
 		this.rejected ||= this.unconfirmed || this.#isSending();
 		this.#listGone = false;
 		this.#clearInbox(false);
-		this.authenticated = false;
+		this.#words = words;
+	}
+
+	/** The words after a sign-in answer, arriving now, to the request with that number. */
+	#refusal(sent?: number): Words {
+		const at = this.#tick();
+		return hear(this.#words, { from: 'refused', sent: sent ?? at, at });
+	}
+
+	/** Keep one more word. A page that it signs out drops its private data. */
+	#hear(heard: Heard): void {
+		const words = hear(this.#words, heard);
+		if (this.authenticated && !session(words).signedIn) this.requireSignin(words);
+		else this.#words = words;
+	}
+
+	/** The next number for a send or an arrival. */
+	#tick(): number {
+		return ++this.#clock;
+	}
+
+	/**
+	 * One update of the public files. The answer of each file counts as it arrives. That the
+	 * update brought a file counts when it ends, under the number it left with.
+	 */
+	async heedFiles(reads: readonly FileRead[]): Promise<void> {
+		const sent = this.#tick();
+		let good = false;
+		await Promise.all(
+			reads.map(async (read) => {
+				for (const answer of await read) {
+					good ||= answer.ok;
+					this.#heedAnswer(answer);
+				}
+			})
+		);
+		if (good) this.#heedFile({ from: 'update-good', sent, at: this.#tick() });
+	}
+
+	/** A good answer ends the older sign-ins of its file; a sign-in answer counts with its arrival. */
+	#heedAnswer(answer: FileAnswer): void {
+		const { file, read } = answer;
+		if (answer.ok) this.#heedFile({ from: 'file-good', file, read });
+		else if (answer.error.kind === 'signin') {
+			this.#heedFile({ from: 'file-signin', file, read, at: this.#tick() });
+		}
+	}
+
+	/** One word of the files: without a service it decides, with one it may call for a read. */
+	#heedFile(heard: Heard): void {
+		this.#hear(heard);
+		this.#showWithoutService();
+		this.#ask();
+	}
+
+	/** Without a service, a page that the files let in shows its line and no sign-in line. */
+	#showWithoutService(): void {
+		if (!(this.absent || this.#withdrawn) || !this.authenticated) return;
+		if (this.#withdrawn) this.error = WITHDRAWN;
+		else if (this.error?.kind === 'signin') this.error = undefined;
+	}
+
+	/** Send the read the words call for. One under way goes on, and this one follows it. */
+	#ask(): void {
+		if (!this.loading && session(this.#words).ask) void this.refresh();
 	}
 
 	/** True while any answer is under way. */
@@ -303,11 +406,8 @@ export class QuestionsStore {
 			}
 		}
 		this.#settle(entries);
-		this.#served = true;
 		this.#listGone = false;
 		this.error = undefined;
-		this.absent = false;
-		this.authenticated = true;
 		this.lastGoodAt = now;
 	}
 
@@ -355,25 +455,21 @@ export class QuestionsStore {
 		}
 	}
 
-	/** A 404 means a static install until a list has arrived; after that, a withdrawal. */
-	#handleMissingService(): void {
-		if (!this.#served) {
-			this.absent = true;
-			this.error = undefined;
-			return;
-		}
-		this.#withdrawn = true;
-		this.#listGone = true;
-		this.#showWithdrawn();
+	/** A 404 is a static install until a list has arrived; after that, a withdrawal. */
+	#applyAbsent(sent: number): void {
+		const from = this.#served ? 'withdrawn' : 'absent';
+		if (this.#served) {
+			this.#listGone = true;
+			this.#showWithdrawn();
+		} else this.error = undefined;
+		this.#hear({ from, sent });
+		this.#showWithoutService();
 	}
 
 	/** Say that the service is gone. The private rows go once no answer is under way. */
 	#showWithdrawn(): void {
 		if (!this.#isSending()) this.#clearInbox(true);
-		this.error = {
-			kind: 'unavailable',
-			message: 'Private questions service unavailable (HTTP 404).'
-		};
+		this.error = WITHDRAWN;
 	}
 
 	/** A change notice from the live feed. Each one leads to a read, at once or one later. */
@@ -388,14 +484,23 @@ export class QuestionsStore {
 		await this.refresh(now, reads);
 	}
 
-	/** Cancel the previous load. Notices that arrive during a read give more reads, up to a cap. */
+	/**
+	 * Cancel the previous load. A change notice during a read, or words that still call for one,
+	 * give one more read after it, up to a cap.
+	 */
 	async refresh(now: () => number = Date.now, cap = MAX_READS): Promise<void> {
 		for (let reads = 0; reads < cap; reads++) {
 			this.#missed = false;
-			if (!(await this.#read(now)) || !this.#missed) return;
+			if (!(await this.#read(now)) || this.loading || !this.#owes()) return;
 			if (this.#withdrawn) break;
 		}
-		this.#readLater(this.#withdrawn ? this.#wait(now()) : FOLLOW_UP_MS, now);
+		const pause = session(this.#words).ask ? 0 : FOLLOW_UP_MS;
+		this.#readLater(this.#withdrawn ? this.#wait(now()) : pause, now);
+	}
+
+	/** A change notice or the words call for one more read. */
+	#owes(): boolean {
+		return !this.absent && (this.#missed || session(this.#words).ask);
 	}
 
 	/** How long a withdrawn service still has to wait for its next read. */
@@ -426,21 +531,56 @@ export class QuestionsStore {
 		this.#loadController = controller;
 		this.loading = true;
 		this.#readAt = now();
+		const sent = this.#tick();
 		const result = await fetchQuestions(this.options, controller.signal);
 		if (ticket !== this.#sequence) return false;
 		this.loading = false;
 		if (result.kind === 'cancelled') return false;
-		this.#apply(result, now);
+		this.#apply(result, now, sent);
 		return true;
 	}
 
-	/** Take the result of one read into the view. */
-	#apply(result: Exclude<QuestionsLoadResult, { kind: 'cancelled' }>, now: () => number): void {
-		if (result.kind === 'absent') return this.#handleMissingService();
-		this.#withdrawn = false;
-		if (result.kind === 'ok') return this.#applyEntries(result.entries, now());
-		if (result.error.kind === 'signin') this.requireSignin();
-		this.error = result.error;
+	/** Take the result of one read, whose request left with the number `sent`, into the view. */
+	#apply(
+		result: Exclude<QuestionsLoadResult, { kind: 'cancelled' }>,
+		now: () => number,
+		sent: number
+	): void {
+		if (result.kind === 'absent') this.#applyAbsent(sent);
+		else if (result.kind === 'ok') this.#applyList(result.entries, sent, now());
+		else this.#applyFailure(result.error, sent, now);
+	}
+
+	/** A list that cannot let a signed-out page back in shows none of its rows. */
+	#applyList(entries: readonly QuestionEntry[], sent: number, now: number): void {
+		this.#served = true;
+		this.#hear({ from: 'reply', sent });
+		if (this.authenticated) this.#applyEntries(entries, now);
+		else this.error = undefined;
+	}
+
+	/**
+	 * The service refused a request, whatever it asked for: a list, an answer, its read-back or the
+	 * read before a retry. The page is out at once. A page that this signs out reads once at once;
+	 * a refusal of that read finds it out already, so the next read waits for a notice or new files.
+	 */
+	#turnedAway(sent: number, now: () => number = Date.now): void {
+		const was = this.authenticated;
+		this.requireSignin(this.#refusal(sent));
+		if (was) void this.refresh(now);
+	}
+
+	/** A sign-in answer is a refusal; another failure counts only when a file was waiting for it. */
+	#applyFailure(error: QuestionsError, sent: number, now: () => number): void {
+		if (error.kind === 'signin') {
+			this.#turnedAway(sent, now);
+			this.error = error;
+			return;
+		}
+		const was = this.authenticated;
+		this.#hear({ from: 'failed', sent });
+		// The failure that signs a page out leaves the banner to speak, not an error line.
+		if (this.authenticated || !was) this.error = error;
 	}
 
 	/** A retry first reads the server. Only a matching open revision permits a new write. */
@@ -469,21 +609,23 @@ export class QuestionsStore {
 		this.#attempts.set(id, { phase: 'sending', prior, lost: prior !== undefined, text });
 	}
 
-	/** Check the previous attempt before sending another answer. `sent` says whether one went. */
-	async #sendOrReconcile(
-		request: SubmitRequest,
-		signal: AbortSignal
-	): Promise<{ result: SubmitResult; sent: boolean }> {
+	/** Check the previous attempt before sending another answer. */
+	async #sendOrReconcile(request: SubmitRequest, signal: AbortSignal): Promise<Reply> {
 		const id = request.questionId;
 		const attempt = this.#attempts.get(id);
 		const prior = attempt?.phase === 'sending' ? attempt.prior : undefined;
+		const read = this.#tick();
 		const found = prior ? await this.#reconcile({ prior, request }, signal) : undefined;
 		signal.throwIfAborted();
-		if (found) return { result: found, sent: false };
+		if (found) return { result: found, sent: false, asked: read };
 		const lost = prior !== undefined;
 		const text = attempt?.text;
 		this.#attempts.set(id, { phase: 'sending', prior: { ...request }, lost, text });
-		return { result: await submitQuestionAnswer(request, this.options, signal), sent: true };
+		let asked = this.#tick();
+		// A lost answer is read back by a request of its own, and that one gets the reply.
+		const readBack = () => void (asked = this.#tick());
+		const result = await submitQuestionAnswer(request, this.options, signal, readBack);
+		return { result, sent: true, asked };
 	}
 
 	/** How a definitive reply ends the attempt. */
@@ -506,14 +648,15 @@ export class QuestionsStore {
 	/** Take a definitive reply: note what the row cannot show, then update the view. */
 	#conclude(
 		request: SubmitRequest,
-		{ result, sent }: { result: SubmitResult; sent: boolean }
+		{ result, sent, asked }: Reply
 	): SubmitResult & { viewFailed?: boolean } {
-		// Any reply shows that the service is there, so reads return to their normal pace.
-		this.#withdrawn = false;
+		// Any reply shows that the service is there, so the next read is not paced.
+		this.#readAt = 0;
 		if (result.kind === 'unauthenticated') {
-			this.requireSignin();
+			this.#turnedAway(asked);
 			return result;
 		}
+		this.#hear({ from: 'reply', sent: asked });
 		const id = request.questionId;
 		this.#end(id, this.#ending(request, result, sent), this.#attempts.get(id)?.text);
 		const fresh = result.kind === 'conflict' ? result.question : undefined;
@@ -521,8 +664,9 @@ export class QuestionsStore {
 			this.recordOutcome(id, request.revision, result.outcome, fresh);
 		} catch {
 			return { ...result, viewFailed: true };
+		} finally {
+			if (!this.loading && this.#owes()) void this.refresh();
 		}
-		if (this.#missed) void this.refresh();
 		return result;
 	}
 
@@ -535,7 +679,11 @@ export class QuestionsStore {
 		if (prior) this.#attempts.set(id, { phase: 'unconfirmed', prior, text });
 		else this.#attempts.delete(id);
 		this.#settleFromView(id);
-		if (this.#listGone) this.#showWithdrawn();
+		if (!this.#listGone) return;
+		// Clearing the rows cancels the read under way. One the words call for leaves again.
+		const cut = this.loading;
+		this.#showWithdrawn();
+		if (cut) this.#ask();
 	}
 
 	/** Keep the interrupted write across row unmounts and refuse concurrent sends for one ID. */

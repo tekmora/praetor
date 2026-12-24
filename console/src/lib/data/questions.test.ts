@@ -903,7 +903,10 @@ test('notices during every read give four reads at once and one later', async ()
 	await store.poll();
 	expect(service.reads - start).toBe(4);
 	service.onRead = () => {};
-	await vi.advanceTimersByTimeAsync(60_000);
+	// The one later read waits out its pause; a notice alone does not send it at once.
+	await vi.advanceTimersByTimeAsync(4_999);
+	expect(service.reads - start).toBe(4);
+	await vi.advanceTimersByTimeAsync(1);
 	expect(service.reads - start).toBe(5);
 	await vi.advanceTimersByTimeAsync(60_000);
 	expect(service.reads - start).toBe(5);
@@ -923,22 +926,34 @@ test.each([401, 503])('HTTP %i ends the slow reading of a withdrawn service', as
 	store.abort();
 });
 
-test.each([
-	['confirming', 200, { state: 'answered', choiceId: 'win-a', revision: 'rev-01' }],
-	['signed-out', 401, {}]
-])('a %s reply to an answer ends the slow reading', async (_name, status, body) => {
-	const { service, store } = pacedService();
-	await store.refresh();
+/** A withdrawn service with an answer under way whose reply the test releases by hand. */
+async function answeredAfterWithdrawal() {
+	const paced = pacedService();
+	await paced.store.refresh();
 	const gate = Promise.withResolvers<Response>();
-	service.reply = () => gate.promise;
-	const sent = store.submit(sampleRequest);
-	service.status = 404;
-	await store.refresh();
-	gate.resolve(jsonResponse(body, status));
+	paced.service.reply = () => gate.promise;
+	const sent = paced.store.submit(sampleRequest);
+	paced.service.status = 404;
+	await paced.store.refresh();
+	return { ...paced, gate, sent };
+}
+
+test('a confirming reply to an answer ends the slow reading', async () => {
+	const { service, store, gate, sent } = await answeredAfterWithdrawal();
+	gate.resolve(jsonResponse({ state: 'answered', choiceId: 'win-a', revision: 'rev-01' }));
 	await sent;
 	service.status = 200;
 	const start = service.reads;
 	await store.poll();
+	expect(service.reads - start).toBe(1);
+	store.abort();
+});
+
+test('a signed-out reply to an answer is followed by a read at once, however slow the pace', async () => {
+	const { service, store, gate, sent } = await answeredAfterWithdrawal();
+	const start = service.reads;
+	gate.resolve(jsonResponse({}, 401));
+	await sent;
 	expect(service.reads - start).toBe(1);
 	store.abort();
 });
@@ -962,4 +977,31 @@ test('a write that cuts a running read short reads again', async () => {
 	await store.submit(sampleRequest);
 	expect(held).toBe(2);
 	store.abort();
+});
+
+test('a sign-in heard between a read and its follow-up is asked about once', async () => {
+	const signals: (AbortSignal | null | undefined)[] = [];
+	const store = new QuestionsStore({
+		fetchImpl: async (_url, init) => {
+			signals.push(init?.signal);
+			return jsonResponse({ questions: [sampleQuestion] });
+		}
+	});
+	await store.refresh();
+	const error = { kind: 'signin' as const, message: '' };
+	const signin = { ok: false as const, error, file: 'cards' as const, read: 1 };
+	let armed = false;
+	/** The next reading of the clock is taken while the list is applied. */
+	const now = () => {
+		if (armed) void store.heedFiles([Promise.resolve([signin])]);
+		armed = false;
+		return Date.now();
+	};
+	const read = store.refresh(now);
+	armed = true;
+	await read;
+	await vi.waitFor(() => expect(store.loading).toBe(false));
+	// The first list, this read and the one ask: none of them was cut short by another.
+	expect(signals).toHaveLength(3);
+	expect(signals.map((s) => s?.aborted)).toEqual([false, false, false]);
 });

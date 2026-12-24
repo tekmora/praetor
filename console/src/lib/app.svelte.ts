@@ -11,7 +11,7 @@ import {
 	filterSessions
 } from './data/select.ts';
 import { ConsoleData } from './data/store.svelte.ts';
-import type { DataFile } from './data/types.ts';
+import { DATA_FILES, type DataFile } from './data/types.ts';
 import { intervalFromSeconds, startLive, type LiveMode, type LiveState } from './data/live.ts';
 import { browserStorage, type SafeStorage } from './view/storage.ts';
 import { ViewState, type Filters, type Tab } from './view/state.svelte.ts';
@@ -72,9 +72,9 @@ export class ConsoleApp {
 		this.view = new ViewState({ storage: this.storage, writeUrl: options.writeUrl });
 	}
 
-	/** Surface an expired session even when cached files remain readable. */
+	/** The store owns the session; the public files only report to it. */
 	get signinRequired(): boolean {
-		return this.data.signinRequired || this.questions.signinRequired;
+		return this.questions.signinRequired;
 	}
 
 	/** Counts per tab of what the search box matches; empty while there is no query. */
@@ -88,10 +88,9 @@ export class ConsoleApp {
 		await Promise.all([this.readFiles(), this.questions.refresh()]);
 	}
 
-	/** Read public files. A sign-out that one of them shows takes the private questions along. */
-	async readFiles(names?: readonly DataFile[]): Promise<void> {
-		await this.data.refresh(names);
-		if (this.data.signinRequired && this.questions.authenticated) this.questions.requireSignin();
+	/** Read public files. The session hears each answer as it arrives and, at the end, the update. */
+	async readFiles(names: readonly DataFile[] = DATA_FILES): Promise<void> {
+		await this.questions.heedFiles(names.map((name) => this.data.refresh([name])));
 	}
 
 	start(params: URLSearchParams): () => void {

@@ -96,7 +96,10 @@ accessible polite live status, and authoritative server-confirmed settlement.
 			: '';
 	}
 
-	/** Prefer a confirmed result over transient progress or sign-in messages. */
+	/**
+	 * The status line: what comes first, then the outcome or, while there is none, the progress or
+	 * the way to sign in. A confirmed outcome hides both.
+	 */
 	function computeStatus(
 		first: string,
 		currentOutcome: Outcome | null,
@@ -176,11 +179,13 @@ accessible polite live status, and authoritative server-confirmed settlement.
 		if (e.key === 'Enter') e.preventDefault();
 	}
 
-	/** The button may leave with the answer. Focus moved elsewhere meanwhile stays there. */
+	/**
+	 * Read the reply out by moving to it, if the keyboard is still in the row. The tab keeps the
+	 * focus when the reply takes the pressed button away.
+	 */
 	async function focusStatus(): Promise<void> {
 		await tick();
-		if (!rowHasFocus(root) && document.activeElement !== document.body) return;
-		if (mounted) statusEl?.focus();
+		if (mounted && rowHasFocus(root)) statusEl?.focus();
 	}
 
 	/** What the row says when its question was replaced before the reply arrived. */
@@ -190,7 +195,10 @@ accessible polite live status, and authoritative server-confirmed settlement.
 			: 'The question changed while submitting. Review the latest version.';
 	}
 
-	/** Apply a result only to the mounted revision that sent the answer. */
+	/**
+	 * Show a settled answer only on the mounted revision that sent it; otherwise say that the row
+	 * holds another question or revision by now.
+	 */
 	async function applyOutcome(
 		result: SettledResult,
 		sent: SubmitRequest,

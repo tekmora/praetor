@@ -654,16 +654,21 @@ async function recoverSubmitOutcome(
 	return settledByReadback(res.entries, request);
 }
 
-/** Reconcile ambiguous writes while respecting cancellation and authentication. */
+/**
+ * Reconcile ambiguous writes while respecting cancellation and authentication. `onReadBack` runs as
+ * the read-back of a lost reply leaves.
+ */
 export async function submitQuestionAnswer(
 	request: SubmitRequest,
 	opts: QuestionsClientOptions = {},
-	signal?: AbortSignal
+	signal?: AbortSignal,
+	onReadBack?: () => void
 ): Promise<SubmitResult> {
 	try {
 		return await postQuestionAnswer(request, opts, signal);
 	} catch (error) {
 		if (signal?.aborted) throw error;
+		onReadBack?.();
 		const recovered = await recoverSubmitOutcome(request, opts, signal);
 		if (recovered) return recovered;
 		throw error;

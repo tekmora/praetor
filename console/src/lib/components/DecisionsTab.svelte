@@ -4,11 +4,11 @@ Private operator questions (when /api/v1/questions is served) and open DECISION 
 status.json, oldest first, with who sent them and when.
 -->
 <script lang="ts">
-	import { tick } from 'svelte';
 	import type { QuestionsStore } from '#lib/data/questions.svelte.ts';
 	import { filterDecisions, filterQuestions, keyed } from '#lib/data/select.ts';
 	import type { FileSlot } from '#lib/data/store.svelte.ts';
 	import { formatUtc } from '#lib/data/time.ts';
+	import { keepFocus, type Successors } from '#lib/view/keep-focus.ts';
 	import type { ViewState } from '#lib/view/state.svelte.ts';
 	import FileStatus from './FileStatus.svelte';
 	import QuestionRow from './QuestionRow.svelte';
@@ -28,7 +28,6 @@ status.json, oldest first, with who sent them and when.
 	const emptyLine = $derived(describeEmpty(view.filters.q, questions?.items.length ?? 0));
 	const uid = $props.id();
 
-	let root: HTMLElement | undefined = $state();
 	let noticeArea: HTMLElement | undefined = $state();
 	let listHeading: HTMLElement | undefined = $state();
 
@@ -38,35 +37,35 @@ status.json, oldest first, with who sent them and when.
 		return questionCount > 0 ? 'No other request is open.' : 'No open decision.';
 	}
 
-	/** A row or a box can leave with the control that holds the focus. The notices or the list take it over. */
-	$effect.pre(() => {
-		void [questionList, questions?.items, questions?.error, questions?.loaded];
-		const active = document.activeElement;
-		const home = root?.contains(active)
-			? active?.closest('[data-question-id], .q-error')
-			: null;
-		if (home) void keepFocus(home);
-	});
+	const noticeButtons = (): HTMLElement[] =>
+		Array.from(noticeArea?.querySelectorAll('button') ?? []);
 
-	/** Focus what stays, unless the control's surroundings stayed or the focus moved on. */
-	async function keepFocus(home: Element): Promise<void> {
-		await tick();
-		if (home.isConnected || document.activeElement !== document.body) return;
-		const target = questions?.notices.length ? noticeArea : (listHeading ?? noticeArea);
-		target?.focus();
+	/** Where the focused element sits, noted while it is there. */
+	function placeOf(element: HTMLElement) {
+		return {
+			id: element.id,
+			status: element.closest('article')?.querySelector('[role="status"]'),
+			notice: noticeButtons().indexOf(element)
+		};
 	}
 
-	/** The pressed button leaves with its notice: the next notice takes over, else the list. */
-	async function dismiss(event: MouseEvent, remove: () => void): Promise<void> {
-		const buttons = () => Array.from(noticeArea?.querySelectorAll('button') ?? []);
-		const at = buttons().indexOf(event.currentTarget as HTMLButtonElement);
-		remove();
-		await tick();
-		(buttons()[at] ?? listHeading ?? noticeArea)?.focus();
+	/** The fixed order in which the tab takes the keyboard over, nearest first. */
+	function successors(element: HTMLElement, at: ReturnType<typeof placeOf>): Successors {
+		const namesake = at.id ? document.getElementById(at.id) : null;
+		if (namesake !== element) namesake?.setAttribute('tabindex', '-1');
+		return [
+			element, // moved by a new order of the rows
+			namesake, // the jump target of the same name, now in the other list
+			at.status, // the status line of its row, which stayed
+			noticeButtons()[at.notice], // the Dismiss button now in its place
+			at.notice < 0 && questions?.notices.length ? noticeArea : undefined,
+			listHeading,
+			noticeArea
+		];
 	}
 </script>
 
-<div class="tab" bind:this={root}>
+<div class="tab" {@attach keepFocus(placeOf, successors)}>
 	<div
 		class="notices"
 		role="group"
@@ -84,8 +83,7 @@ status.json, oldest first, with who sent them and when.
 					type="button"
 					class="dismiss"
 					aria-describedby="{uid}-rejected"
-					onclick={(e) => void dismiss(e, () => questions.dismissRejection())}
-					>Dismiss</button
+					onclick={() => questions.dismissRejection()}>Dismiss</button
 				>
 			</div>
 		{/if}
@@ -99,8 +97,7 @@ status.json, oldest first, with who sent them and when.
 					type="button"
 					class="dismiss"
 					aria-describedby="{uid}-n{i}"
-					onclick={(e) => void dismiss(e, () => questions?.dismissNotice(n.id))}
-					>Dismiss</button
+					onclick={() => questions?.dismissNotice(n.id)}>Dismiss</button
 				>
 			</div>
 		{/each}

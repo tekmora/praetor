@@ -168,6 +168,7 @@ export class ViewState {
 		this.#save(true);
 	}
 
+	/** Change one filter. A search typed over private questions stays out of the address and the storage. */
 	setFilter<K extends keyof Filters>(key: K, value: Filters[K]): void {
 		if (key === 'q') {
 			this.#privateSearch = value !== '' && (this.#privateSearch || this.tab === 'decisions');
@@ -176,6 +177,7 @@ export class ViewState {
 		this.#save(true);
 	}
 
+	/** Go back to the default filters. */
 	clearFilters(): void {
 		this.#privateSearch = false;
 		this.filters = { ...DEFAULT_FILTERS };
@@ -197,6 +199,7 @@ export class ViewState {
 		this.#save(false);
 	}
 
+	/** Store the view, without a private search, and with `url` show it in the address. */
 	#save(url: boolean): void {
 		const filters = this.#privateSearch ? { ...this.filters, q: '' } : this.filters;
 		const stored: Stored = {
