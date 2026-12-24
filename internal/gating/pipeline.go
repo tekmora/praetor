@@ -637,12 +637,8 @@ func runGoSecurity(ctx context.Context, cfg *stageConfig) (string, error) {
 	return runGosecModules(ctx, cfg)
 }
 
-// runGoVulnerabilityGate runs the Go vulnerability gate (internal/govuln), the implementation
-// `praetorctl security govuln` and the generated pre-push job run too: govulncheck at symbol
-// level, its uncalled advisories judged against the repository's OpenVEX document. A failing
-// advisory and a scan or document that gave no verdict both fail the stage. A clean scan leaves
-// the stage message empty, as before the gate judged findings; advisories a statement covers are
-// named, so the signed stage output records each waiver.
+// runGoSecurityModule runs the vulnerability gate and then gosec over one tracked module; a
+// module without packages is skipped with the reason.
 func runGoSecurityModule(ctx context.Context, cfg *stageConfig, module goModule) (string, error) {
 	packages, skipNote, err := resolveModulePackages(ctx, cfg, module.dir)
 	if err != nil || skipNote != "" {
@@ -734,6 +730,12 @@ func evaluateGosecModuleRatchet(repoDir, moduleDir string, allModules []goModule
 	return fmt.Sprintf("%d gosec infractions within %d baselined limit in .gosec-baseline.json", ratchet.CurrentCount, moduleBase.Count()), nil
 }
 
+// runGoVulnerabilityGate runs the Go vulnerability gate (internal/govuln), the implementation
+// `praetorctl security govuln` and the generated pre-push job run too: govulncheck at symbol
+// level, its uncalled advisories judged against the repository's OpenVEX document. A failing
+// advisory and a scan or document that gave no verdict both fail the stage. Every verdict names
+// the Go release the standard library was matched against (govuln.Report.ScannedRelease), and
+// advisories a statement covers are named, so the signed stage output records both.
 func runGoVulnerabilityGate(ctx context.Context, cfg *stageConfig, module goModule) (string, error) {
 	run := retryGoCacheMiss(cfg.run, cfg.admissionLogWriter())
 	report, err := govuln.Check(ctx, govuln.Options{Dir: module.dir, VEXRoot: cfg.repoDir, Run: govuln.Runner(run)})
@@ -741,11 +743,11 @@ func runGoVulnerabilityGate(ctx context.Context, cfg *stageConfig, module goModu
 		return "", fmt.Errorf("go vulnerability gate: %w", err)
 	}
 	if report.Failed() {
-		return "", fmt.Errorf("govulncheck found vulnerabilities: %s", report.FailureSummary())
+		return "", fmt.Errorf("govulncheck found vulnerabilities: %s; %s", report.FailureSummary(), report.ScannedRelease())
 	}
 	covered := report.Lines(true)
 	if len(covered) == 0 {
-		return "", nil
+		return report.ScannedRelease(), nil
 	}
 	return fmt.Sprintf("%s; %s", report.Summary(), strings.Join(covered, "; ")), nil
 }

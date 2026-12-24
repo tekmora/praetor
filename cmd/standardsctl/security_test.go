@@ -33,6 +33,14 @@ func govulnStream(t *testing.T, name string) string {
 	return string(data)
 }
 
+// testGoRelease is the toolchain version the stubbed runners report to the gate's probe.
+const testGoRelease = "go1.27.1"
+
+// goVersionProbe reports whether a command is the gate's `go env GOVERSION`.
+func goVersionProbe(name string, args []string) bool {
+	return name == "go" && slices.Equal(args, []string{"env", "GOVERSION"})
+}
+
 // govulnCLI runs `security govuln args` with a runner answering out and runErr, and returns its
 // output streams, the command lines the runner saw and its error.
 func govulnCLI(t *testing.T, out string, runErr error, args ...string) (string, string, []string, error) {
@@ -44,6 +52,9 @@ func govulnCLI(t *testing.T, out string, runErr error, args ...string) (string, 
 		if name == "go" && len(args) == 5 && args[0] == "list" && args[1] == "-find" &&
 			args[2] == "-f" && args[3] == "{{.ImportPath}}" && args[4] == "./..." {
 			return "example.test/security\n", nil
+		}
+		if goVersionProbe(name, args) {
+			return testGoRelease, nil
 		}
 		return out, runErr
 	}
@@ -100,7 +111,7 @@ func TestSecurityGovuln_Negative_CalledSymbolExitsOne(t *testing.T) {
 		t.Fatalf("exit %d, stdout %q, stderr %q", exitCode(err), stdout, stderr)
 	}
 	want := "go tool -modfile=" + filepath.Join(dir, "tools", "go", "go.mod") + " govulncheck " + strings.Join(govuln.ScanArgs(), " ")
-	if !slices.Equal(commands, []string{"go list -find -f {{.ImportPath}} ./...", want}) {
+	if !slices.Equal(commands, []string{"go list -find -f {{.ImportPath}} ./...", "go env GOVERSION", want}) {
 		t.Fatalf("commands = %q, want %q", commands, want)
 	}
 }
@@ -127,8 +138,8 @@ func TestSecurityGovuln_Positive_CoveredAdvisoryPasses(t *testing.T) {
 		!strings.Contains(stdout, "govuln: PASS:") || stderr != "" {
 		t.Fatalf("err %v, stdout %q, stderr %q", err, stdout, stderr)
 	}
-	if len(commands) != 2 || commands[0] != "go list -find -f {{.ImportPath}} ./..." ||
-		!strings.HasPrefix(commands[1], govuln.DefaultScanner+" -scan symbol") {
+	if len(commands) != 3 || commands[0] != "go list -find -f {{.ImportPath}} ./..." || commands[1] != "go env GOVERSION" ||
+		!strings.HasPrefix(commands[2], govuln.DefaultScanner+" -scan symbol") {
 		t.Fatalf("commands = %q", commands)
 	}
 }
@@ -209,10 +220,15 @@ func extractScannerModfile(args []string) string {
 	return ""
 }
 
+// multiModuleStubRunner answers for the Go toolchain and the scanner of a repository with several modules. It fails when the
+// scanner is given a module file that is not there.
 func multiModuleStubRunner(t *testing.T) govuln.Runner {
 	return func(_ context.Context, runDir, name string, args ...string) (string, error) {
 		if name == "go" && len(args) == 5 && args[0] == "list" && args[1] == "-find" {
 			return "example.test/pkg\n", nil
+		}
+		if goVersionProbe(name, args) {
+			return testGoRelease, nil
 		}
 		target := extractScannerModfile(args)
 		if !filepath.IsAbs(target) {

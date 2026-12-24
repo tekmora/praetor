@@ -137,6 +137,7 @@ case "$1" in
 		case "$2" in
 			CGO_ENABLED) echo "1" ;;
 			CC) echo "cc" ;;
+			GOVERSION) echo "go1.27.1" ;;
 			*) echo "" ;;
 		esac
 		;;
@@ -170,7 +171,7 @@ const stubScanner = "#!/bin/sh\nexit 0\n"
 // stubGovulncheck prints the configuration govulncheck v1.8.0 opens a clean symbol scan with: the
 // security stage reads its JSON stream (internal/govuln), and output without it is no verdict.
 const stubGovulncheck = "#!/bin/sh\necho '{\"config\": {\"protocol_version\": \"v1.0.0\", \"scanner_name\": \"govulncheck\", " +
-	"\"scanner_version\": \"v1.8.0\", \"scan_level\": \"symbol\", \"scan_mode\": \"source\"}}'\n"
+	"\"scanner_version\": \"v1.8.0\", \"go_version\": \"go1.27.1\", \"scan_level\": \"symbol\", \"scan_mode\": \"source\"}}'\n"
 
 // newHermeticGateRepo creates an isolated git repository with valid lockfiles, manifest,
 // module definition and gosec config, committed to the main branch so describeTree finds it clean.

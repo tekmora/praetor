@@ -60,10 +60,12 @@ func (v Verdict) String() string {
 
 // Report is the outcome of one completed scan.
 type Report struct {
-	Scanner  string // name and version govulncheck reported for itself
-	VEXPath  string // the repository path of the OpenVEX document
-	VEXFound bool   // false when no file exists at VEXPath
-	Verdicts []Verdict
+	Scanner   string // name and version govulncheck reported for itself
+	Toolchain string // what `go env GOVERSION` reports in the scanned module
+	Release   string // the Go release the standard library advisories were matched against
+	VEXPath   string // the repository path of the OpenVEX document
+	VEXFound  bool   // false when no file exists at VEXPath
+	Verdicts  []Verdict
 	// Unused names the advisories of not_affected statements that no finding matched, so a
 	// statement outliving its advisory is removed instead of waiving the next one.
 	Unused []string
@@ -95,12 +97,21 @@ func (r *Report) UnusedLines() []string {
 	return lines
 }
 
-// Summary is the one-line outcome: the scanner that ran and how many advisories failed and were
-// covered.
+// ScannedRelease names the Go release the standard library was matched against, and the
+// toolchain where its version is not that release.
+func (r *Report) ScannedRelease() string {
+	if r.Release == r.Toolchain {
+		return "standard library " + r.Release
+	}
+	return fmt.Sprintf("standard library %s, the release of toolchain %s", r.Release, r.Toolchain)
+}
+
+// Summary is the one-line outcome: the scanner that ran, how many advisories failed and were
+// covered, and the Go release the standard library was matched against.
 func (r *Report) Summary() string {
 	failing := len(r.Lines(false))
-	return fmt.Sprintf("%s, symbol scan: %d advisories present, %d failing, %d covered by %s",
-		r.Scanner, len(r.Verdicts), failing, len(r.Verdicts)-failing, r.VEXPath)
+	return fmt.Sprintf("%s, symbol scan: %d advisories present, %d failing, %d covered by %s; %s",
+		r.Scanner, len(r.Verdicts), failing, len(r.Verdicts)-failing, r.VEXPath, r.ScannedRelease())
 }
 
 // judge gives every advisory of the scan its verdict, in advisory order.

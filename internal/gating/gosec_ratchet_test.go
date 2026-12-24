@@ -54,6 +54,7 @@ func main() {
 	return dir
 }
 
+// gosecRatchetStageConfig is a stage over dir that runs the real gosec and a stub of the vulnerability scanner.
 func gosecRatchetStageConfig(dir string, rep *PipelineReport) *stageConfig {
 	return &stageConfig{
 		repoDir:         dir,
@@ -61,12 +62,12 @@ func gosecRatchetStageConfig(dir string, rep *PipelineReport) *stageConfig {
 		lookPath:        stubScannerLookPath,
 		rep:             rep,
 		moduleDiscovery: apiassets.TrackedModuleFiles,
-		run: func(ctx context.Context, cmdDir, name string, args ...string) (string, error) {
+		run: answerGoVersion(func(ctx context.Context, cmdDir, name string, args ...string) (string, error) {
 			if name == "govulncheck" {
 				return cleanGovulnStream, nil
 			}
 			return util.RunCommand(ctx, cmdDir, name, args...)
-		},
+		}),
 	}
 }
 
@@ -233,6 +234,7 @@ func stubScannerLookPath(name string) (string, error) {
 	return exec.LookPath(name)
 }
 
+// A gosec report that is no JSON is an error that names the security stage, in the parser and in the stage.
 func TestGosecOutput_MalformedReport_FailsStageWithError(t *testing.T) {
 	dir := t.TempDir()
 	malformed := `[main.go:34] - G204: Audit use of command execution`
@@ -254,7 +256,7 @@ func TestGosecOutput_MalformedReport_FailsStageWithError(t *testing.T) {
 		lookPath:        stubScannerLookPath,
 		rep:             rep,
 		moduleDiscovery: apiassets.TrackedModuleFiles,
-		run: func(ctx context.Context, cmdDir, name string, args ...string) (string, error) {
+		run: answerGoVersion(func(ctx context.Context, cmdDir, name string, args ...string) (string, error) {
 			switch name {
 			case "gosec":
 				return malformed, exec.ErrNotFound
@@ -262,7 +264,7 @@ func TestGosecOutput_MalformedReport_FailsStageWithError(t *testing.T) {
 				return cleanGovulnStream, nil
 			}
 			return util.RunCommand(ctx, cmdDir, name, args...)
-		},
+		}),
 	}
 	_, err := runSecurityStage(context.Background(), cfg)
 	if err == nil {

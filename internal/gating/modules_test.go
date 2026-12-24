@@ -64,9 +64,10 @@ func TestHoldsToolchainMarker_PositiveAndBoundary_UsesRealDiscovery(t *testing.T
 	}
 }
 
+// Prefetch and the security stage run in every tracked module, the nested one included.
 func TestGoStages_Positive_RunEveryTrackedModule(t *testing.T) {
 	repo, cfg, recorded := trackedModuleFixture(t, true)
-	cfg.run = func(ctx context.Context, dir, name string, args ...string) (string, error) {
+	cfg.run = answerGoVersion(func(ctx context.Context, dir, name string, args ...string) (string, error) {
 		*recorded = append(*recorded, recordedCommand{dir: dir, name: name, args: args})
 		if name == govuln.DefaultScanner {
 			return cleanGovulnStream, nil
@@ -75,7 +76,7 @@ func TestGoStages_Positive_RunEveryTrackedModule(t *testing.T) {
 			return dir + "\n", nil
 		}
 		return "", nil
-	}
+	})
 	if msg, err := runGoPrefetch(t.Context(), cfg); err != nil || !strings.Contains(msg, "go.mod") || !strings.Contains(msg, "tooling/go.mod") {
 		t.Fatalf("prefetch = %q, %v", msg, err)
 	}
@@ -205,10 +206,11 @@ func TestGoTests_Negative_NestedFailureNamesModule(t *testing.T) {
 	}
 }
 
+// Each Go stage passes with one module and with two; the log holds the time it took.
 func TestGoStages_MeasureOneVsTwoModules(t *testing.T) {
 	for _, nested := range []bool{false, true} {
 		_, cfg, recorded := trackedModuleFixture(t, nested)
-		cfg.run = func(ctx context.Context, dir, name string, args ...string) (string, error) {
+		cfg.run = answerGoVersion(func(ctx context.Context, dir, name string, args ...string) (string, error) {
 			*recorded = append(*recorded, recordedCommand{dir: dir, name: name, args: args})
 			if name == govuln.DefaultScanner {
 				return cleanGovulnStream, nil
@@ -220,7 +222,7 @@ func TestGoStages_MeasureOneVsTwoModules(t *testing.T) {
 				return map[string]string{"CGO_ENABLED": "1", "CC": "gcc"}[args[1]], nil
 			}
 			return "", nil
-		}
+		})
 		for _, stage := range []struct {
 			name string
 			run  func(context.Context, *stageConfig) (string, error)

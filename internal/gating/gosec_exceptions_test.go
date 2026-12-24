@@ -13,12 +13,14 @@ import (
 	"time"
 )
 
+// frozenGosecExceptionsConfig is a stage over the planted repository with entry in its manifest, in which gosec reports the planted
+// findings or none.
 func frozenGosecExceptionsConfig(t *testing.T, entry string, findings bool) *stageConfig {
 	t.Helper()
 	dir := setupGosecPlantedRepo(t)
 	writeFile(t, filepath.Join(dir, ".standards.yaml"), "version: 1\n"+entry)
 	cfg := gosecRatchetStageConfig(dir, &PipelineReport{})
-	cfg.run = func(_ context.Context, cmdDir, name string, _ ...string) (string, error) {
+	cfg.run = answerGoVersion(func(_ context.Context, cmdDir, name string, _ ...string) (string, error) {
 		switch name {
 		case "go":
 			return cmdDir + "\n", nil
@@ -32,7 +34,7 @@ func frozenGosecExceptionsConfig(t *testing.T, entry string, findings bool) *sta
 		default:
 			return "", fmt.Errorf("unexpected frozen runner command %s", name)
 		}
-	}
+	})
 	return cfg
 }
 

@@ -57,11 +57,16 @@ func checkSecurityCacheRetry(t *testing.T, step, message string, failures, wantC
 	t.Logf("calls=%d exit=%d notes=%d pass=%t", calls, exitCode(err), notes, wantStatus == 0)
 }
 
+// securityCacheRunner fails the named go step with message for the first failures calls and counts every call of it. It checks
+// that each command runs in dir with a deadline.
 func securityCacheRunner(t *testing.T, dir, step, message string, failures int, calls *int) govuln.Runner {
 	t.Helper()
 	return func(ctx context.Context, gotDir, name string, args ...string) (string, error) {
 		if _, ok := ctx.Deadline(); !ok || gotDir != dir || name != "go" {
 			t.Fatalf("command lost deadline, directory or executable: %s %s %v", gotDir, name, args)
+		}
+		if goVersionProbe(name, args) {
+			return testGoRelease, nil
 		}
 		if args[0] == step {
 			*calls++
@@ -72,15 +77,19 @@ func securityCacheRunner(t *testing.T, dir, step, message string, failures int, 
 		if args[0] == "list" {
 			return "example.test/security\n", nil
 		}
-		return `{"config":{"protocol_version":"v1.0.0","scanner_name":"govulncheck","scanner_version":"v1.8.0","scan_level":"symbol","scan_mode":"source"}}`, nil
+		return `{"config":{"protocol_version":"v1.0.0","scanner_name":"govulncheck","scanner_version":"v1.8.0","go_version":"go1.27.1","scan_level":"symbol","scan_mode":"source"}}`, nil
 	}
 }
 
+// A build cache miss in both go steps of one module is retried and noted once, not once per step.
 func TestSecurityGovulnCacheMissNoteOncePerModule(t *testing.T) {
 	dir := t.TempDir()
 	seedTrackedGovulnModule(t, dir)
 	calls := make(map[string]int)
-	run := func(_ context.Context, _, _ string, args ...string) (string, error) {
+	run := func(_ context.Context, _, name string, args ...string) (string, error) {
+		if goVersionProbe(name, args) {
+			return testGoRelease, nil
+		}
 		calls[args[0]]++
 		if calls[args[0]] == 1 {
 			return securityCacheMiss, errors.New("exit status 1")
@@ -88,7 +97,7 @@ func TestSecurityGovulnCacheMissNoteOncePerModule(t *testing.T) {
 		if args[0] == "list" {
 			return "example.test/pkg", nil
 		}
-		return `{"config":{"protocol_version":"v1.0.0","scanner_name":"govulncheck","scanner_version":"v1.8.0","scan_level":"symbol","scan_mode":"source"}}`, nil
+		return `{"config":{"protocol_version":"v1.0.0","scanner_name":"govulncheck","scanner_version":"v1.8.0","go_version":"go1.27.1","scan_level":"symbol","scan_mode":"source"}}`, nil
 	}
 	var stdout, stderr bytes.Buffer
 	err := dispatchSecurity([]string{"govuln", "--path=" + dir, "--", "go", "tool", "govulncheck"}, run, &stdout, &stderr)
