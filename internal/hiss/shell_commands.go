@@ -261,7 +261,8 @@ func (c *shellCases) skip(cmd shellCmd) bool {
 		return true
 	}
 	if c.awaitIn && first == "in" {
-		c.awaitIn, c.pattern = false, true
+		c.awaitIn = false
+		c.startPatterns(cmd.words[1:])
 		return true
 	}
 	c.openCase(cmd.words)
@@ -280,10 +281,19 @@ func (c *shellCases) openCase(words []string) {
 	}
 	c.depth++
 	if i+2 < len(words) && words[i+2] == "in" {
-		c.pattern = true
+		c.startPatterns(words[i+3:])
 		return
 	}
 	c.awaitIn = true
+}
+
+// startPatterns reads the words behind the `in` of a case head on the same line: esac closes a statement without items, and any other word is
+// a pattern.
+func (c *shellCases) startPatterns(words []string) {
+	c.pattern = firstWord(words) != "esac"
+	if !c.pattern {
+		c.depth--
+	}
 }
 
 // shellOperatorAt returns the control operator at i, or "". An & or | that is part of a

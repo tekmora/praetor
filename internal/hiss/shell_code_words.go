@@ -39,12 +39,17 @@ type ShellArgument struct {
 	// Text is the word with its quotes and escapes read and each outermost expansion written as one ShellExpansion, a number that is
 	// never empty, such as $? or an arithmetic expansion, as 0.
 	Text string
-	// Vanishes reports a word of unquoted expansions alone. The shell drops it when all of them are empty.
+	// Vanishes reports a word of expansions alone that the shell drops when they are empty: unquoted ones, and a list between double
+	// quotes, as "$@" or "${ARGS[@]}".
 	Vanishes bool
 	// Substituted reports that the shell puts something in for a part of the word, a number included. Its Text is then not what a program gets.
 	Substituted bool
 	// Redirection reports a redirection with its operand, which is no argument.
 	Redirection bool
+	// Joined reports that no blank stands in front, as in front of the redirection of a>b.
+	Joined bool
+	// Data reports a word of an array or of the patterns of a case statement, where no command stands.
+	Data bool
 }
 
 // Expanded reports whether the word holds an expansion that can be empty.
@@ -127,6 +132,8 @@ type shellCodeView struct {
 	// open are the positions in expansions that still wait for their closing sign, the innermost last.
 	open    []int
 	origins []shellSourceOrigin
+	// data goes on from line to line of one command context.
+	data shellDataWords
 }
 
 // expand records the expansion that starts at the end of the source read so far.
@@ -265,7 +272,7 @@ func (w *shellCodeWords) newline(nextLine, offset int, commands bool) {
 	}
 	last := len(w.views) - 1
 	w.flush(w.views[last])
-	w.views[last] = &shellCodeView{line: nextLine}
+	w.views[last] = &shellCodeView{line: nextLine, data: w.views[last].data}
 	for _, view := range w.views[:last] {
 		view.write("\n", "", offset)
 	}
@@ -299,9 +306,11 @@ func (w *shellCodeWords) flush(view *shellCodeView) {
 	}
 }
 
-// collectArguments records the argument words of each command in view, each command with its own boundaries.
+// collectArguments records the argument words of each command in view, each command with its own boundaries. The patterns of a case statement and
+// the elements of an array come too, marked as data: the caller decides, and a word that is marked wrongly is not lost.
 func (w *shellCodeWords) collectArguments(view *shellCodeView, commands []shellCmd) {
 	for _, cmd := range commands {
+		data := view.data.next(cmd)
 		if len(cmd.words) == 0 {
 			continue
 		}
@@ -309,24 +318,32 @@ func (w *shellCodeWords) collectArguments(view *shellCodeView, commands []shellC
 			w.overBound = true
 			return
 		}
-		w.arguments = append(w.arguments, view.arguments(cmd))
+		args := view.arguments(cmd)
+		for i := range args {
+			args[i].Data = data
+		}
+		w.arguments = append(w.arguments, args)
 	}
 }
 
 // arguments reads the words and redirections of a command in the order of the source.
 func (v *shellCodeView) arguments(cmd shellCmd) []ShellArgument {
 	args := make([]ShellArgument, 0, len(cmd.words)+len(cmd.redirects))
+	end := -1
+	add := func(arg ShellArgument, code string, at int) {
+		arg.Code, arg.Joined = code, at == end
+		args, end = append(args, arg), at+len(code)
+	}
 	redirects := cmd.redirects
 	for i, code := range cmd.words {
 		for len(redirects) > 0 && redirects[0].at < cmd.at[i] {
-			args, redirects = append(args, ShellArgument{Code: redirects[0].code, Redirection: true}), redirects[1:]
+			add(ShellArgument{Redirection: true}, redirects[0].code, redirects[0].at)
+			redirects = redirects[1:]
 		}
-		arg := v.argumentText(cmd.at[i], cmd.at[i]+len(code))
-		arg.Code = code
-		args = append(args, arg)
+		add(v.argumentText(cmd.at[i], cmd.at[i]+len(code)), code, cmd.at[i])
 	}
 	for _, redirect := range redirects {
-		args = append(args, ShellArgument{Code: redirect.code, Redirection: true})
+		add(ShellArgument{Redirection: true}, redirect.code, redirect.at)
 	}
 	return args
 }
@@ -336,7 +353,8 @@ func (v *shellCodeView) argumentText(start, end int) ShellArgument {
 	first := sort.Search(len(v.expansions), func(i int) bool { return v.expansions[i].start >= start })
 	source := v.source.String()
 	var word strings.Builder
-	at, vanishes, substituted := start, true, false
+	var kept keptWord
+	at, substituted := start, false
 	for i := first; i < len(v.expansions) && v.expansions[i].start < end; i++ {
 		span := v.expansions[i]
 		if span.start < at {
@@ -344,29 +362,62 @@ func (v *shellCodeView) argumentText(start, end int) ShellArgument {
 		}
 		until := min(max(span.end, span.start+1), end)
 		value, quote, empties := shellExpansionText(source[span.start:until])
-		vanishes = vanishes && empties && span.start == at
+		kept.literal(source[at:span.start])
+		kept.expansion(source[span.start:until], empties)
 		substituted = substituted || !quote
 		word.WriteString(v.spelling(at, span.start) + value)
 		at = until
 	}
+	kept.literal(source[at:end])
 	word.WriteString(v.spelling(at, end))
-	return ShellArgument{Text: word.String(), Vanishes: vanishes && at == end, Substituted: substituted}
+	return ShellArgument{Text: word.String(), Vanishes: !kept.stays, Substituted: substituted}
+}
+
+// shellList is an expansion that can be no word at all between double quotes: the arguments, an array, the keys of one, the names with a prefix
+// and what a name in a variable stands for. One with a default or an error for the empty case, as "${@:-x}", is not.
+var shellList = regexp.MustCompile(`^\$(?:@|\{(?:@|[A-Za-z_][A-Za-z0-9_]*\[@\])(?:[^-=?:]|:[^-=?])` +
+	`|\{!(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+)(?:@?\}|\[@\]\}|[#%/^,]|:[^-=?]))`)
+
+// shellFromZero is a part of the arguments that holds $0 when there are none, and so a word: it starts at 0, at the last argument or behind it,
+// and is not cut to nothing.
+var shellFromZero = regexp.MustCompile(`^\$\{@:[ \t]*(?:\([ \t]*)?(?:-1|0|\$#)[ \t]*\)?[ \t]*(?:\}|:[ \t]*[1-9])`)
+
+// keptWord reads a word from left to right and tells whether the shell keeps it when its expansions are empty. Letters keep it, and so does a
+// pair of double quotes without a list in it, which is an empty argument.
+type keptWord struct {
+	stays, quoted, list bool
+}
+
+// literal reads the source text between two expansions.
+func (k *keptWord) literal(text string) {
+	for i := 0; i < len(text) && !k.stays; i++ {
+		if !k.quoted && strings.HasPrefix(text[i:], `$"`) {
+			continue // the dollar sign of a translated quote is no text
+		}
+		k.stays = text[i] != '"' || k.quoted && !k.list
+		k.quoted, k.list = !k.quoted, false
+	}
+}
+
+// expansion reads an expansion; empties reports that it can be empty.
+func (k *keptWord) expansion(text string, empties bool) {
+	k.stays = k.stays || !empties
+	k.list = k.list || shellList.MatchString(text) && !shellFromZero.MatchString(text)
 }
 
 // shellNumber is an expansion that is always a number: the last status, the argument count, the process id, a length or arithmetic.
 var shellNumber = regexp.MustCompile(`^\$(?:[?#$]$|\{[?#$]\}$|\{#|\(\()`)
 
-// shellExpansionText returns the text for an expansion of the lexer, whether it is a $'...' quote, which is read as it stands, and whether the
-// shell can drop it when it is empty. A quote with an escape, which is not decoded, stays an expansion.
+// shellExpansionText returns the text for an expansion of the lexer, whether it is a $'...' quote, which is read with its escapes, and whether
+// the shell can drop it when it is empty.
 func shellExpansionText(source string) (text string, quote, empties bool) {
 	if shellNumber.MatchString(source) {
 		return "0", false, false
 	}
-	inner, quoted := strings.CutPrefix(source, "$'")
-	if quoted && !strings.Contains(inner, `\`) {
-		return strings.TrimSuffix(inner, "'"), true, false
+	if inner, quoted := strings.CutPrefix(source, "$'"); quoted {
+		return decodeANSIQuote(strings.TrimSuffix(inner, "'")), true, false
 	}
-	return ShellExpansion, false, !quoted && strings.IndexByte("$`", source[0]) >= 0
+	return ShellExpansion, false, strings.IndexByte("$`", source[0]) >= 0
 }
 
 // sourceWords builds ShellCodeWord records for command arguments by extracting matched source and values.

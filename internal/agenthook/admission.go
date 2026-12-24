@@ -73,10 +73,12 @@ var builtinHeavyShapes = []string{
 }
 
 // wrapperSpec describes a command that runs another one: the options that take a separate
-// value, and how many positional words precede the command it runs.
+// value, how many positional words precede the command it runs, and the options with which it
+// only looks a command up.
 type wrapperSpec struct {
 	values     []string
 	positional int
+	asks       []string
 }
 
 // admissionWrappers are the commands looked through to the command they run, so `nice -n 10
@@ -84,7 +86,7 @@ type wrapperSpec struct {
 // and go test.
 var admissionWrappers = map[string]wrapperSpec{
 	"chrt":    {positional: 1},
-	"command": {},
+	"command": {asks: []string{"-v", "-V", "-pv", "-pV"}},
 	"builtin": {},
 	"env":     {values: []string{"-u", "--unset", "-C", "--chdir"}},
 	"exec":    {values: []string{"-a"}},
@@ -297,16 +299,21 @@ func (c *admissionCheck) judgeInDir(ctx context.Context, workDir, command string
 	return Verdict{Outcome: Allow, Notice: notice}
 }
 
-// splitAtBraces starts a new command behind every brace that stands as a word of its own, so the first command of a group is judged whatever
-// stands in front of the group: time {, function name {, coproc {. It returns false when there are more commands than the check reads.
+// splitAtBraces starts a new command behind every brace that opens or ends a group, so the first command of a group is judged whatever stands
+// in front of the group: time {, function name {, coproc {. It returns false when there are more commands than the check reads.
 func splitAtBraces(segments [][]hiss.ShellArgument) ([][]hiss.ShellArgument, bool) {
-	split := make([][]hiss.ShellArgument, 0, len(segments))
+	split, open := make([][]hiss.ShellArgument, 0, len(segments)), 0
 	for i := 0; i < len(segments) && i < admissionMaxSegments; i++ {
 		rest := segments[i]
 		for len(split) <= admissionMaxSegments {
-			at := slices.IndexFunc(rest, func(word hiss.ShellArgument) bool { return word.Code == "{" || word.Code == "}" })
+			at := groupBrace(rest, open > 0)
 			if at < 0 {
 				break
+			}
+			if rest[at].Code == "{" {
+				open++
+			} else {
+				open = max(open-1, 0)
 			}
 			split, rest = append(split, rest[:at]), rest[at+1:]
 		}
@@ -315,8 +322,57 @@ func splitAtBraces(segments [][]hiss.ShellArgument) ([][]hiss.ShellArgument, boo
 	return split, len(split) <= admissionMaxSegments
 }
 
-// admissionSegment is one simple command. words and source are its arguments, written also holds its redirections as they stand, and at names
-// the place of each argument in it.
+// groupPrelude are the words that may stand in front of a brace that opens a group, besides the head of one.
+var groupPrelude = append([]string{"time", "-p", "--", "nocorrect"}, admissionPrelude...)
+
+// groupHeads are the reserved words of bash and zsh with words of their own in front of the brace: function a b {, repeat 3 {, always {, and
+// groupLoops those that take a list behind the word in, up to the end of the command: for i {, but not for x in {.
+var (
+	groupHeads = []string{"function", "repeat", "always"}
+	groupLoops = []string{"for", "select", "foreach"}
+)
+
+// groupBrace returns the index of a brace that opens or ends a group, or -1. Such a brace is the first word of a command, or only reserved words,
+// redirections and the head of the group stand in front. Behind the name of a command, as in echo { make }, it is an argument. open tells that a
+// group was opened before and is not closed: zsh ends it at a closing brace without a semicolon in front, as in { ls } always { make }.
+func groupBrace(words []hiss.ShellArgument, open bool) int {
+	at := slices.IndexFunc(words, func(word hiss.ShellArgument) bool { return word.Code == "{" || word.Code == "}" })
+	for i := 0; i < at; {
+		if i = behindGroupWord(words[:at], i); i < 0 {
+			if open {
+				return codeIndex(words, "}")
+			}
+			return -1
+		}
+	}
+	return at
+}
+
+// behindGroupWord returns the index behind the word at i, and behind what belongs to it, when a group may still open there, and -1 when it may not:
+// the word names a command, or it starts a list as in for x in {.
+func behindGroupWord(words []hiss.ShellArgument, i int) int {
+	switch word := words[i]; {
+	case word.Redirection || word.Code == "{}" || assignmentWord.MatchString(word.Code) || slices.Contains(groupPrelude, word.Code):
+		return i + 1
+	case word.Code == "coproc":
+		return min(i+2, len(words))
+	case word.Code == "[[":
+		if end := codeIndex(words[i:], "]]"); end > 0 {
+			return i + end + 1
+		}
+	case slices.Contains(groupHeads, word.Code), slices.Contains(groupLoops, word.Code) && codeIndex(words[i:], "in") < 0:
+		return len(words)
+	}
+	return -1
+}
+
+// codeIndex returns the index of the first word that reads code, or -1.
+func codeIndex(words []hiss.ShellArgument, code string) int {
+	return slices.IndexFunc(words, func(word hiss.ShellArgument) bool { return word.Code == code })
+}
+
+// admissionSegment is one simple command. words and source are its arguments, written also holds its redirections as they stand, each word with
+// the blank in front of it where there is one, and at names the place of each argument in it.
 type admissionSegment struct {
 	words     []string
 	source    []hiss.ShellArgument
@@ -337,7 +393,11 @@ func readAdmissionSegment(command []hiss.ShellArgument) admissionSegment {
 			segment.words, segment.source = append(segment.words, word.Code), append(segment.source, word)
 			segment.at = append(segment.at, len(segment.written))
 		}
-		segment.written = append(segment.written, word.Code)
+		blank := " "
+		if word.Joined {
+			blank = ""
+		}
+		segment.written = append(segment.written, blank+word.Code)
 	}
 	return segment
 }
@@ -1279,7 +1339,13 @@ func (c *admissionCheck) shape(name string, segment admissionSegment, i int) (st
 		return shape, true
 	}
 	written := segment.written[segment.at[i]+1:]
-	return matchShape(c.custom, name, strings.Fields(strings.Join(written[:min(len(written), admissionShapeWords)], " ")))
+	written = written[:min(len(written), admissionShapeWords)]
+	for _, blank := range []string{"", " "} { // as it stands, and with a blank in front of every redirection
+		if shape, ok := matchShape(c.custom, name, strings.Fields(strings.Join(written, blank))); ok {
+			return shape, true
+		}
+	}
+	return "", false
 }
 
 // matchShape matches the command name and up to admissionShapeWords words behind it, joined by one space, against shapes.
@@ -1461,15 +1527,8 @@ func commandsAfter(words []hiss.ShellArgument, i int, spec wrapperSpec) []int {
 // advance reads the word at index j as text. It returns the index and the state behind it, or that the word is the command. An expansion at the
 // end of an option is its value. A value or a positional word that is one expansion is there, since the wrapper fails without it.
 func (s wrapperScan) advance(word hiss.ShellArgument, text string, j int, spec wrapperSpec) (next int, after wrapperScan, command bool) {
-	if !s.done && text == "--" {
-		s.done = true
-		return j + 1, s, false
-	}
-	if !s.done && wrapperOption(word, text) {
-		if slices.Contains(spec.values, text) && !strings.HasSuffix(word.Text, hiss.ShellExpansion) {
-			return j + 2, s, false
-		}
-		return j + 1, s, false
+	if next, after, found := s.option(word, text, j, spec); found {
+		return next, after, false
 	}
 	switch {
 	case assignmentWord.MatchString(text):
@@ -1482,6 +1541,25 @@ func (s wrapperScan) advance(word hiss.ShellArgument, text string, j int, spec w
 	return j + 1, s, false
 }
 
+// option reads the word at index j when it is an option of the wrapper. It returns the index and the state behind the option and its value. An
+// option that only looks a command up ends the scan: nothing runs.
+func (s wrapperScan) option(word hiss.ShellArgument, text string, j int, spec wrapperSpec) (next int, after wrapperScan, found bool) {
+	switch {
+	case s.done:
+		return j, s, false
+	case text == "--":
+		s.done = true
+		return j + 1, s, true
+	case slices.Contains(spec.asks, text):
+		return admissionMaxWords, s, true
+	case !wrapperOption(word, text):
+		return j, s, false
+	case slices.Contains(spec.values, text) && !strings.HasSuffix(word.Text, hiss.ShellExpansion):
+		return j + 2, s, true
+	}
+	return j + 1, s, true
+}
+
 // wrapperOption reports whether text is an option. A word that begins with a dash is one in both readings, as -C$HOME/go. What is left of another
 // word without its expansion has to look like one: -n does, and -push.lock of "$DIR"-push.lock does not.
 func wrapperOption(word hiss.ShellArgument, text string) bool {
@@ -1491,11 +1569,20 @@ func wrapperOption(word hiss.ShellArgument, text string) bool {
 	return text != word.Text && plainOption.MatchString(text)
 }
 
-// calledNames are the names of the command a word may call, one for each reading. The letters around an empty expansion are the name: ${E}nohup is
-// nohup. A quoted blank is part of it, and a word that ends in a slash names a folder.
+// calledNames are the names of the command a word may call, one for each reading. Quotes and escapes are read: "make" and m\ake are make. The
+// letters around an empty expansion are the name: ${E}nohup is nohup. A quoted blank is part of it, and a word that ends in a slash names a folder.
+// The element of an array and the pattern of a case statement call nothing. They are still judged as they stand, with their quotes: "make" in
+// one is light, and a command that was taken for one by mistake is judged as it was before quotes were read.
 func calledNames(word hiss.ShellArgument) []string {
 	if !word.Expanded() {
-		return []string{commandName(word.Code)}
+		text := word.Text
+		if word.Data {
+			text = word.Code
+		}
+		if strings.HasSuffix(text, "/") {
+			return nil
+		}
+		return []string{commandName(wordBlanks.Replace(text))}
 	}
 	var names []string
 	for _, text := range readings(word) {

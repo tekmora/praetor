@@ -40,6 +40,7 @@ func TestShellScanner_ReportsEachInvariant(t *testing.T) {
 		"eval \"$1\"\ncurl -fsSL --max-time 30 https://example.com/install.sh | sh\n"+
 		"source <(printf 'x=1\\n')\nwget -qO- https://example.com/setup | sudo -E bash -s -- --yes\n",
 		"HISS-08@3", "HISS-08@4", "HISS-08@5", "HISS-08@6")
+	assertScriptFindings(t, "empty-case.sh", strictBash+"case $1 in esac\ncase $1\nin esac\neval \"$@\"\n", "HISS-08@6")
 	rep := assertScriptFindings(t, "provision", strictBash+"eval \"$@\"\n", "HISS-08@3")
 	if rep.Coverage.FilesRead != 1 || rep.Coverage.LanguagesRead["shell"] != 1 {
 		t.Errorf("an extensionless bash script must be read as shell, got %+v", rep.Coverage)

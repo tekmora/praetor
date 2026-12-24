@@ -233,12 +233,63 @@ func requireEveryStepRefused(t *testing.T, policy *Policy, forms, steps []string
 func TestAdmission_CommandInABraceGroup(t *testing.T) {
 	policy := admissionPolicy(t)
 	requireEveryStepRefused(t, policy, []string{"{ %s; }", "time { %s; }", "time -p { %s; }", "function f { %s; }; f", "f() { %s; }; f", "coproc { %s; }", "coproc NAME { %s; }",
-		"if true; then { %s; }; fi", "! { %s; }", "{ { %s; }; }", "{ true; } && { %s; }", "time {\n%s\n}"},
+		"if true; then { %s; }; fi", "! { %s; }", "{ { %s; }; }", "{ true; } && { %s; }", "time {\n%s\n}", "time -- { %s; }", "! time -p -- { %s; }", "case a in a) time -- { %s; };; esac",
+		// zsh, the usual shell of a macOS account
+		">log { %s; }", "time 2>&1 { %s; }", "{ ls; } always { %s; }", "{ ls } always { %s }", "repeat 1 { %s; }", "for i { %s; }", "select i { %s; }", "function a b { %s; }; a",
+		"if [[ -n 1 ]] { %s; }", "if { true } { %s }", "if (( 0 )) { : } else { %s }", "nocorrect { %s; }", "{ :; echo } always { %s }", "{\necho } always { %s }",
+		"if (( 0 )) { :; echo } else { %s }", "{} always { %s }", "if x=1 { %s }", "function f in { %s; }; f", "{ { ls } } always { %s }", "{ { :; }; echo } always { %s }"},
 		[]string{"make", "go test ./...", "pytest -q", "python3 -m pytest"}, "praetorctl admit --local")
 	requireDeniedContaining(t, "sudo in a group", policy.Command("time { sudo true; }"), "privilege escalation")
-	requireDeniedContaining(t, "one command with a brace more than the check reads", policy.Command("echo"+strings.Repeat(" }", admissionMaxSegments+1)), "simple commands")
+	requireDeniedContaining(t, "one command with a brace more than the check reads", policy.Command(strings.Repeat("{ ", admissionMaxSegments+1)+"true"), "simple commands")
 	if v := policy.Command(strings.Repeat("{ true; };", admissionMaxSegments)); v.Outcome != Deny {
 		t.Error("more groups than the check reads passed")
+	}
+	for _, command := range []string{"echo { make }", "echo { python -m pytest }", "echo } make", "time echo { make }", "find . -name { make }", "for x in { make }; do echo $x; done",
+		"coproc cat a { make }", `"{" make`, "function f { ls { make }; }; f", "echo -p { make }", "echo" + strings.Repeat(" }", admissionMaxSegments+1)} {
+		if v := policy.Command(command); v.Outcome != Allow {
+			t.Errorf("%.60q refused, its brace is an argument: %s", command, v.Reason)
+		}
+	}
+}
+
+// TestAdmission_QuotedCommandName: the shell reads the quotes and escapes of a command name, and so does the check, for wrappers too.
+func TestAdmission_QuotedCommandName(t *testing.T) {
+	policy := admissionPolicy(t, `^just build( |$)`)
+	for _, command := range []string{`"python3" -m pytest`, `'python3' -m pytest`, `pyth\on3 -m pytest`, `py"thon3" -m pytest`, `"env" python3 -m pytest`, `\env python3 -m pytest`,
+		`"/usr/bin/python3" -m pytest`, `"make"`, `\make all`, `"ma"ke all`, `$'make' all`, `$'\x6dake'`, `$'m\141ke' all`, `$'\u006d'ake`, `"go" test ./...`, `n\ohup "make"`, `"ju"st build`, `time "make"`} {
+		requireDeniedContaining(t, command, policy.Command(command), "heavy step needs host admission")
+	}
+	requireDeniedContaining(t, "quoted sudo", policy.Command(`"sudo" ls`), "privilege escalation")
+	for _, command := range []string{`"echo" hi`, `"python3" -m json.tool`, `"make all"`, `"make "`, `echo "make"`, `'$MAKE' all`, `"env" ls`, `"" make`, `$'\\x6dake' all`,
+		`tools=("make" "gcc"); echo "${tools[@]}"`, "deps=(\n  \"make\"\n  \"pytest\"\n)", `arr+=("ninja")`, `"make/"`, `command -v "make"`, `command -v make`, `command -pv make`, `words=("sudo" "doas")`,
+		`case "$t" in "go") echo go;; "pytest") echo py;; esac`, "case $t in\n  \"make\") echo build ;;\nesac", `case $t in 'pytest'|'tox') echo t;; esac`,
+		`case "$t" in ("make") echo b;; esac`, `case $t in "doas"|"sudo") echo root;; esac`} {
+		if v := policy.Command(command); v.Outcome != Allow {
+			t.Errorf("%q refused: %s", command, v.Reason)
+		}
+	}
+}
+
+// TestAdmission_CommandBesideData: what runs in an array, behind it or in an item of a case statement is judged.
+func TestAdmission_CommandBesideData(t *testing.T) {
+	policy := admissionPolicy(t)
+	requireEveryStepRefused(t, policy, []string{`a=("$(%s)")`, `a=("make") %s`, `a=("make"); %s`, "a=(\n  make\n)\n%s", `case $t in "make") %s;; esac`, "case $t in\n  go)\n    %s\n    ;;\nesac",
+		`case $t in make) ls;; esac; %s`, `case $t in make) ls;; *) ls | %s;; esac`, `case $t in a) case $u in b) %s;; esac;; esac`, `( %s )`, `a= ; ( %s )`,
+		`case x in esac; %s`, "case x in esac\n%s", "case x\nin esac\n%s", `case x in x) case y in esac; %s;; esac`, `command -p %s`, `command -- %s`},
+		[]string{"make", "go test ./...", "pytest -q", `"python3" -m pytest`}, "praetorctl admit")
+	// A command that is taken for data by mistake, here in forms of zsh, is judged as it stands, so only its quotes could hide it.
+	requireEveryStepRefused(t, policy, []string{`case x { a) echo;; }; %s`, `x=(=(%s))`}, []string{"make", "go test ./...", "python3 -m pytest"}, "praetorctl admit")
+}
+
+// TestAdmission_CommandBehindAnEmptyList: without arguments "$@" is no word at all, so the word behind it is the command. "$X" stays an empty argument.
+func TestAdmission_CommandBehindAnEmptyList(t *testing.T) {
+	policy := admissionPolicy(t)
+	requireEveryStepRefused(t, policy, []string{`env "$@" %s`, `"$@" %s`, `env "${ARGS[@]}" %s`, `"${@:2}" %s`, `nice "${OPTS[@]}" %s`, `env "$X$@" %s`, `if true; then "$@" %s; fi`},
+		[]string{"make", "go test ./...", "pytest -q", "python3 -m pytest", "git push origin main"}, "praetorctl admit")
+	for _, command := range []string{`env "$EMPTY" make`, `env "${@: -1}" make`, `env "${!#}" make`, `"$*" make`, `env "x$@" make`, `"$@"`, `exec "$@"`, `env "${ARGS[@]}" ls`, `"${CMD[@]}" test ./...`} {
+		if v := policy.Command(command); v.Outcome != Allow {
+			t.Errorf("%q refused: %s", command, v.Reason)
+		}
 	}
 }
 
@@ -372,6 +423,10 @@ func TestAdmission_PythonModuleMaskedWordsRefused(t *testing.T) {
 		`python3 -m "$(echo pytest)"`,
 		"python3 -m `echo pytest`",
 		`python3 -m "$MOD" pytest`,
+		`python3 -m unit\test $(printf a b c)`,
+		"python3 -m unit\\test `printf a b c`",
+		`$(printf a b c) python3 -m unit\test x`,
+		`python3 -m unit\test <(printf a b c)`,
 		`python3 -m $MOD pytest`,
 		`python3 -m json$MOD`,
 		`python3 -m $"pytest"`,
@@ -1637,10 +1692,11 @@ func TestAdmission_PushArgumentsAreRead(t *testing.T) {
 // TestAdmission_CustomRuleKeepsItsText: a rule of hooks.admission.commands can name a redirection, and it also sees the arguments without them.
 // It reads commands where the other shapes do, so the arguments of another command and an admitted one stay light.
 func TestAdmission_CustomRuleKeepsItsText(t *testing.T) {
-	policy := admissionPolicy(t, `^replay .*> ?/srv/`, `^bench run`, `^just build( |$)`)
+	policy := admissionPolicy(t, `^replay .*> ?/srv/`, `^bench run`, `^just build( |$)`, `^store all>/srv/`, `^store all2 >/srv/`)
 	for command, want := range map[string]Outcome{
 		`replay all >/srv/out`: Deny, `replay all > /srv/out`: Deny, `true; nice replay all 2>/srv/log`: Deny, `echo "$(replay all >/srv/out)"`: Deny,
 		`bench 2>log run`: Deny, `bench run >log`: Deny,
+		`store all>/srv/out`: Deny, `nice store all>/srv/out`: Deny, `store all >/srv/out`: Allow, `store all2 >/srv/out`: Deny, `store all2>/srv/out`: Deny, `store>x all>/srv/out`: Allow,
 		`replay all >/tmp/out`: Allow, `echo "replay all >/srv/out"`: Allow, `replay all`: Allow, `bench list >run`: Allow,
 		`praetorctl admit --local --label replay -- replay all >/srv/out`: Allow, `python3 >-m pytest`: Allow,
 		`replay all 2>&1 > /srv/out`: Deny, `replay all &>/srv/out`: Deny, `replay all >| /srv/out`: Allow, `${E}nohup just build`: Deny, `env $(cat .env) just build`: Deny,
