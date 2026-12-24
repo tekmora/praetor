@@ -81,10 +81,26 @@ func rewriteLocked(ctx context.Context, dir *os.Root, name string, data []byte, 
 	if err := prepareRewrite(ctx, file, opened.Mode().Perm(), options.Mode); err != nil {
 		return err
 	}
-	if _, err := file.WriteAt(data, 0); err != nil {
-		return err
+	return writeThrough(file, data)
+}
+
+// ErrPartialRewrite marks a rewrite in place that failed after it had begun.
+var ErrPartialRewrite = errors.New("the file may hold only a part of the new text")
+
+// writeThrough writes data over the text of file and ends the file behind it.
+func writeThrough(file interface {
+	io.WriterAt
+	Truncate(size int64) error
+	Sync() error
+}, data []byte) error {
+	_, err := file.WriteAt(data, 0)
+	if err == nil {
+		err = errors.Join(file.Truncate(int64(len(data))), file.Sync())
 	}
-	return errors.Join(file.Truncate(int64(len(data))), file.Sync())
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrPartialRewrite, err)
+	}
+	return nil
 }
 
 // prepareRewrite is the last step before the write: the deadline, and the permission bits have capped by ceiling, so that a

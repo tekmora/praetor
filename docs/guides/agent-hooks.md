@@ -1031,7 +1031,9 @@ and blocks with exit 2 on any input that is not one JSON object with a nonempty
 which are the dialects `praetorctl hook` owns. `internal/adopt/evasion_hook_test.go` replays
 the corpus above against the rendered script.
 
-A plain `adopt` refreshes an interceptor that still holds an earlier rendering. On Linux and macOS the
+A plain `adopt` refreshes an interceptor that still holds an earlier rendering. Beside a `lefthook.yml`
+that extends the canonical policy it does not: the interceptor then belongs to that vendored bundle and is
+updated with it ([Hook files adoption keeps](git-hooks.md#hook-files-adoption-keeps)). On Linux and macOS the
 new script is staged beside the old one and renamed over it, after the old one was compared once more
 with the bytes that were read; an edit that lands between that comparison and the rename is lost.
 The script keeps its permission bits up to `0755`, so group and other write bits are dropped and
@@ -1044,8 +1046,9 @@ renamed file would take the access list of its folder, and the folder lock would
 so neither is used. The same write in place happens elsewhere where the folder takes no new file, under
 the lock on the folder. It is not atomic, an edit that another program makes between the comparison and
 the write is lost, and the report warns after it. A run cut off in the middle can leave a partial
-script, which a later run keeps as edited, also under `--force`; restore it from Git before you rely on
-the hook again (`TestRefreshInterceptor_*` in `internal/adopt/evasion_publish_test.go` and
+script, which a later run keeps as edited, also under `--force`. Delete it and run `adopt` again, which
+writes the current rendering. Restoring it from Git helps only where it was committed; if that text is an
+earlier rendering, run `adopt` afterwards to refresh it (`TestRefreshInterceptor_*` in `internal/adopt/evasion_publish_test.go` and
 `internal/adopt/evasion_publish_windows_test.go`).
 
 Adoption also registers the engine's own pre-tool call, `praetorctl hook <client> pre-tool`

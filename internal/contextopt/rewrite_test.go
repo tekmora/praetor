@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -159,5 +160,31 @@ func TestLockRewrite_Boundary_NoDirectoryLockOnWindows(t *testing.T) {
 	cancel()
 	if _, err := lockRewrite(ended, root, "windows"); !errors.Is(err, context.Canceled) {
 		t.Errorf("an ended context: %v", err)
+	}
+}
+
+// cutFile fails at the step it names, as a full disk or a size limit does.
+type cutFile struct{ step string }
+
+func (f cutFile) at(step string) error {
+	if f.step == step {
+		return errors.New("no space at " + step)
+	}
+	return nil
+}
+
+func (f cutFile) WriteAt(p []byte, _ int64) (int, error) { return 0, f.at("write") }
+func (f cutFile) Truncate(int64) error                   { return f.at("truncate") }
+func (f cutFile) Sync() error                            { return f.at("sync") }
+
+// A write that fails once it has begun says that the file may hold a part of the text, and still names the cause.
+func TestWriteThrough_Negative_CutOffIsNamed(t *testing.T) {
+	for _, step := range []string{"write", "truncate", "sync"} {
+		if err := writeThrough(cutFile{step}, []byte("x")); !errors.Is(err, ErrPartialRewrite) || !strings.Contains(err.Error(), "no space at "+step) {
+			t.Errorf("%s: %v", step, err)
+		}
+	}
+	if err := writeThrough(cutFile{}, []byte("x")); err != nil {
+		t.Errorf("a whole write: %v", err)
 	}
 }

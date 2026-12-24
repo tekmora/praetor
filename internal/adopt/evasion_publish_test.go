@@ -7,6 +7,7 @@ package adopt
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -300,6 +301,18 @@ func TestRefreshInterceptor_Positive_WindowsRewrittenInPlace(t *testing.T) {
 	got := strings.Join(s.report.Warnings, "\n")
 	if !strings.Contains(got, "rewritten in place") || !strings.Contains(got, "access list") {
 		t.Errorf("the report does not name the write in place and its reason: %q", got)
+	}
+}
+
+// A write in place that was cut off names the way back: adoption would keep the partial file as an edited one.
+func TestInterceptorRewriteError(t *testing.T) {
+	cut := interceptorRewriteError("hook.py", fmt.Errorf("%w: disk full", contextopt.ErrPartialRewrite))
+	if !errors.Is(cut, contextopt.ErrPartialRewrite) || !strings.Contains(cut.Error(), "hook.py") || !strings.Contains(cut.Error(), "delete it and re-run adopt") {
+		t.Errorf("cut off: %v", cut)
+	}
+	whole := interceptorRewriteError("hook.py", errors.New("snapshot changed"))
+	if whole == nil || whole.Error() != "snapshot changed" || interceptorRewriteError("hook.py", nil) != nil {
+		t.Error("a write that never began is reported as cut off")
 	}
 }
 

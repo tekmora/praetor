@@ -313,10 +313,19 @@ func (s *adoptSession) publishInterceptorRefresh(ctx context.Context, full strin
 		reason = "its directory takes no new file"
 	}
 	if err := contextopt.RewriteSnapshotIn(ctx, root, rel, content, options); err != nil {
-		return err
+		return interceptorRewriteError(sc.rel, err)
 	}
 	s.report.addWarning("%s: %s, so it was rewritten in place; an interrupted run could have left it partial", sc.rel, reason)
 	return nil
+}
+
+// interceptorRewriteError adds the way back to the error of a write in place that was cut off: a later run keeps the partial file
+// as an edited one.
+func interceptorRewriteError(rel string, err error) error {
+	if errors.Is(err, contextopt.ErrPartialRewrite) {
+		return fmt.Errorf("%s: %w; delete it and re-run adopt", rel, err)
+	}
+	return err
 }
 
 // resolvedBelow resolves the directory of full and returns the resolved repository and full's place below it, so a writer that
