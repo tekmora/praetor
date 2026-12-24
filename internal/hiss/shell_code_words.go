@@ -5,6 +5,7 @@
 package hiss
 
 import (
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -26,6 +27,65 @@ type ShellCodeCommand struct {
 	Line   int
 	Prefix []ShellCodeWord
 	Words  []ShellCodeWord
+}
+
+// ShellExpansion stands for one expansion in the text of a ShellArgument. No shell word can hold this byte.
+const ShellExpansion = "\x00"
+
+// ShellArgument is one word of a simple command, or a redirection between its words.
+type ShellArgument struct {
+	// Code is the masked code of the word, for diagnostics and patterns.
+	Code string
+	// Text is the word with its quotes and escapes read and each outermost expansion written as one ShellExpansion, a number that is
+	// never empty, such as $? or an arithmetic expansion, as 0.
+	Text string
+	// Vanishes reports a word of expansions alone that the shell drops when they are empty: unquoted ones, and a list between double
+	// quotes, as "$@" or "${ARGS[@]}".
+	Vanishes bool
+	// Substituted reports that the shell puts something in for a part of the word, a number included. Its Text is then not what a program gets.
+	Substituted bool
+	// Redirection reports a redirection with its operand, which is no argument.
+	Redirection bool
+	// Joined reports that no blank stands in front, as in front of the redirection of a>b.
+	Joined bool
+	// Data reports a word of an array or of the patterns of a case statement, where no command stands.
+	Data bool
+}
+
+// Expanded reports whether the word holds an expansion that can be empty.
+func (a ShellArgument) Expanded() bool {
+	return strings.Contains(a.Text, ShellExpansion)
+}
+
+// Literal returns the word as the shell reads it when each of its expansions is empty.
+func (a ShellArgument) Literal() string {
+	return strings.ReplaceAll(a.Text, ShellExpansion, "")
+}
+
+// shellExpansionSpan is one expansion of a view: its first byte and the byte behind it. depth is the lexer depth
+// that ends an expansion with a closing sign; end is 0 while it is open.
+type shellExpansionSpan struct {
+	start, end, depth int
+}
+
+// shellParameter is an expansion without braces: a name, one digit or one special parameter.
+var shellParameter = regexp.MustCompile(`^\$(?:[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-])`)
+
+// ShellArguments returns simple commands before wrapper resolution, with their redirections marked as such.
+// Each substitution supplies its own commands and remains part of its enclosing argument.
+// maxCommands bounds the entire script, including nested commands.
+func ShellArguments(script string, maxLines, maxCommands int) ([][]ShellArgument, bool) {
+	reader, ok := newShellCodeReader(script, maxLines, false)
+	if !ok || maxCommands < 1 {
+		return nil, false
+	}
+	reader.words = newShellCodeWords(maxCommands)
+	reader.words.arguments = make([][]ShellArgument, 0)
+	reader.read(nil)
+	if !reader.readable() || reader.words.overBound {
+		return nil, false
+	}
+	return reader.words.arguments, true
 }
 
 // ShellCodeCommands reads the same shell code as ShellCode and retains source text for
@@ -54,8 +114,8 @@ func readShellCommandSource(script string, maxLines int, literals map[int]int, p
 	if !ok || !reader.maskLiterals(literals) {
 		return ShellCommandSource{}, false
 	}
-	words := shellCodeWords{views: []*shellCodeView{{}}}
-	reader.words = &words
+	words := newShellCodeWords(maxShellCommands)
+	reader.words = words
 	reader.read(nil)
 	if !reader.readable() || words.overBound {
 		return ShellCommandSource{}, false
@@ -68,7 +128,31 @@ type shellCodeView struct {
 	code, source strings.Builder
 	line         int
 	removed      []int
-	origins      []shellSourceOrigin
+	expansions   []shellExpansionSpan
+	// open are the positions in expansions that still wait for their closing sign, the innermost last.
+	open    []int
+	origins []shellSourceOrigin
+	// data goes on from line to line of one command context.
+	data shellDataWords
+}
+
+// expand records the expansion that starts at the end of the source read so far.
+func (v *shellCodeView) expand(text string, opened bool, depth int) {
+	span := shellExpansionSpan{start: v.source.Len(), depth: depth}
+	if opened {
+		v.open = append(v.open, len(v.expansions))
+	} else {
+		span.end = span.start + len(shellParameter.FindString(text))
+	}
+	v.expansions = append(v.expansions, span)
+}
+
+// closeExpansions ends the open expansions whose closing sign was the last token read, now that the lexer is back at depth.
+func (v *shellCodeView) closeExpansions(depth int) {
+	for last := len(v.open) - 1; last >= 0 && v.expansions[v.open[last]].depth >= depth; last-- {
+		v.expansions[v.open[last]].end = v.source.Len()
+		v.open = v.open[:last]
+	}
 }
 
 // shellSourceOrigin maps one contiguous part of a command view to its script byte offset.
@@ -99,7 +183,14 @@ func (v *shellCodeView) write(raw, code string, offset int) {
 type shellCodeWords struct {
 	views     []*shellCodeView
 	commands  []ShellCodeCommand
+	arguments [][]ShellArgument
+	limit     int
 	overBound bool
+}
+
+// newShellCodeWords returns an empty word collector bounded by limit.
+func newShellCodeWords(limit int) *shellCodeWords {
+	return &shellCodeWords{views: []*shellCodeView{{}}, limit: limit}
 }
 
 // masked writes raw source text into active views without emitting corresponding code tokens.
@@ -109,10 +200,24 @@ func (w *shellCodeWords) masked(raw string, offset int) {
 	}
 }
 
+// opened masks the token that begins a nested command. The argument it stands in keeps the dollar sign of a command substitution, also of one in
+// backquotes, so a caller that reads masked words sees that the word is no plain text. The arguments further out have the sign of their own.
+func (w *shellCodeWords) opened(raw string, offset int) {
+	code := ""
+	if w.arguments != nil && (raw[0] == '$' || raw[0] == '`') {
+		code = "$"
+	}
+	last := len(w.views) - 1
+	for _, view := range w.views[:last] {
+		view.write(raw, "", offset)
+	}
+	w.views[last].write(raw, code, offset)
+}
+
 // token dispatches a scanned token to active views, tracking nesting depth and stripped quote syntax.
 func (w *shellCodeWords) token(raw, code string, before *shellFrame, lexer *shellLexer, depth, line, offset int) {
 	if len(lexer.stack) > depth && shellReadsCommands(lexer.top()) {
-		w.masked(raw, offset)
+		w.opened(raw, offset)
 		w.views = append(w.views, &shellCodeView{line: line})
 		return
 	}
@@ -167,17 +272,21 @@ func (w *shellCodeWords) newline(nextLine, offset int, commands bool) {
 	}
 	last := len(w.views) - 1
 	w.flush(w.views[last])
-	w.views[last] = &shellCodeView{line: nextLine}
+	w.views[last] = &shellCodeView{line: nextLine, data: w.views[last].data}
 	for _, view := range w.views[:last] {
 		view.write("\n", "", offset)
 	}
 }
 
-// flush parses accumulated view code into shell commands and appends resolved commands.
+// flush collects either argument lists for the full script or resolved commands per line.
 func (w *shellCodeWords) flush(view *shellCodeView) {
-	commands := splitShellCommands(view.code.String())
-	if len(commands) > maxShellCommands {
+	commands := splitShellCommandsBounded(view.code.String(), w.limit, w.arguments != nil)
+	if len(commands) > w.limit {
 		w.overBound = true
+		return
+	}
+	if w.arguments != nil {
+		w.collectArguments(view, commands)
 		return
 	}
 	for _, cmd := range commands {
@@ -195,6 +304,120 @@ func (w *shellCodeWords) flush(view *shellCodeView) {
 			Line: view.line, Prefix: prefix, Words: words[start:],
 		})
 	}
+}
+
+// collectArguments records the argument words of each command in view, each command with its own boundaries. The patterns of a case statement and
+// the elements of an array come too, marked as data: the caller decides, and a word that is marked wrongly is not lost.
+func (w *shellCodeWords) collectArguments(view *shellCodeView, commands []shellCmd) {
+	for _, cmd := range commands {
+		data := view.data.next(cmd)
+		if len(cmd.words) == 0 {
+			continue
+		}
+		if len(w.arguments) >= w.limit {
+			w.overBound = true
+			return
+		}
+		args := view.arguments(cmd)
+		for i := range args {
+			args[i].Data = data
+		}
+		w.arguments = append(w.arguments, args)
+	}
+}
+
+// arguments reads the words and redirections of a command in the order of the source.
+func (v *shellCodeView) arguments(cmd shellCmd) []ShellArgument {
+	args := make([]ShellArgument, 0, len(cmd.words)+len(cmd.redirects))
+	end := -1
+	add := func(arg ShellArgument, code string, at int) {
+		arg.Code, arg.Joined = code, at == end
+		args, end = append(args, arg), at+len(code)
+	}
+	redirects := cmd.redirects
+	for i, code := range cmd.words {
+		for len(redirects) > 0 && redirects[0].at < cmd.at[i] {
+			add(ShellArgument{Redirection: true}, redirects[0].code, redirects[0].at)
+			redirects = redirects[1:]
+		}
+		add(v.argumentText(cmd.at[i], cmd.at[i]+len(code)), code, cmd.at[i])
+	}
+	for _, redirect := range redirects {
+		add(ShellArgument{Redirection: true}, redirect.code, redirect.at)
+	}
+	return args
+}
+
+// argumentText reads the quotes and escapes of the word start..end and writes each outermost expansion as one mark or number.
+func (v *shellCodeView) argumentText(start, end int) ShellArgument {
+	first := sort.Search(len(v.expansions), func(i int) bool { return v.expansions[i].start >= start })
+	source := v.source.String()
+	var word strings.Builder
+	var kept keptWord
+	at, substituted := start, false
+	for i := first; i < len(v.expansions) && v.expansions[i].start < end; i++ {
+		span := v.expansions[i]
+		if span.start < at {
+			continue // inside the expansion before it
+		}
+		until := min(max(span.end, span.start+1), end)
+		value, quote, empties := shellExpansionText(source[span.start:until])
+		kept.literal(source[at:span.start])
+		kept.expansion(source[span.start:until], empties)
+		substituted = substituted || !quote
+		word.WriteString(v.spelling(at, span.start) + value)
+		at = until
+	}
+	kept.literal(source[at:end])
+	word.WriteString(v.spelling(at, end))
+	return ShellArgument{Text: word.String(), Vanishes: !kept.stays, Substituted: substituted}
+}
+
+// shellList is an expansion that can be no word at all between double quotes: the arguments, an array, the keys of one, the names with a prefix
+// and what a name in a variable stands for. One with a default or an error for the empty case, as "${@:-x}", is not.
+var shellList = regexp.MustCompile(`^\$(?:@|\{(?:@|[A-Za-z_][A-Za-z0-9_]*\[@\])(?:[^-=?:]|:[^-=?])` +
+	`|\{!(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+)(?:@?\}|\[@\]\}|[#%/^,]|:[^-=?]))`)
+
+// shellFromZero is a part of the arguments that holds $0 when there are none, and so a word: it starts at 0, at the last argument or behind it,
+// and is not cut to nothing.
+var shellFromZero = regexp.MustCompile(`^\$\{@:[ \t]*(?:\([ \t]*)?(?:-1|0|\$#)[ \t]*\)?[ \t]*(?:\}|:[ \t]*[1-9])`)
+
+// keptWord reads a word from left to right and tells whether the shell keeps it when its expansions are empty. Letters keep it, and so does a
+// pair of double quotes without a list in it, which is an empty argument.
+type keptWord struct {
+	stays, quoted, list bool
+}
+
+// literal reads the source text between two expansions.
+func (k *keptWord) literal(text string) {
+	for i := 0; i < len(text) && !k.stays; i++ {
+		if !k.quoted && strings.HasPrefix(text[i:], `$"`) {
+			continue // the dollar sign of a translated quote is no text
+		}
+		k.stays = text[i] != '"' || k.quoted && !k.list
+		k.quoted, k.list = !k.quoted, false
+	}
+}
+
+// expansion reads an expansion; empties reports that it can be empty.
+func (k *keptWord) expansion(text string, empties bool) {
+	k.stays = k.stays || !empties
+	k.list = k.list || shellList.MatchString(text) && !shellFromZero.MatchString(text)
+}
+
+// shellNumber is an expansion that is always a number: the last status, the argument count, the process id, a length or arithmetic.
+var shellNumber = regexp.MustCompile(`^\$(?:[?#$]$|\{[?#$]\}$|\{#|\(\()`)
+
+// shellExpansionText returns the text for an expansion of the lexer, whether it is a $'...' quote, which is read with its escapes, and whether
+// the shell can drop it when it is empty.
+func shellExpansionText(source string) (text string, quote, empties bool) {
+	if shellNumber.MatchString(source) {
+		return "0", false, false
+	}
+	if inner, quoted := strings.CutPrefix(source, "$'"); quoted {
+		return decodeANSIQuote(strings.TrimSuffix(inner, "'")), true, false
+	}
+	return ShellExpansion, false, strings.IndexByte("$`", source[0]) >= 0
 }
 
 // sourceWords builds ShellCodeWord records for command arguments by extracting matched source and values.

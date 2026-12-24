@@ -160,6 +160,240 @@ func checkHeredocTrailingGoCommand(t *testing.T, commands []ShellCodeCommand, li
 	}
 }
 
+// TestShellArguments proves argument words come from the original text, with redirections marked and substitutions kept as their own commands.
+func TestShellArguments(t *testing.T) {
+	const script = "X=1; env python3 2> log -X \"$(printf dev)\" -m py\\\nt\\est"
+	commands, ok := ShellArguments(script, 2, 3)
+	if !ok || len(commands) != 3 || len(commands[2]) != 7 {
+		t.Fatalf("unexpected commands %+v, ok %v", commands, ok)
+	}
+	outer := commands[2]
+	want := []ShellArgument{
+		{Code: "env", Text: "env"},
+		{Code: "python3", Text: "python3"},
+		{Code: "2> log", Redirection: true},
+		{Code: "-X", Text: "-X"},
+		{Code: `"$____________"`, Text: ShellExpansion, Substituted: true},
+		{Code: "-m", Text: "-m"},
+		{Code: "pyt__st", Text: "pytest"},
+	}
+	if commands[0][0].Code != "printf" || commands[1][0].Code != "X=1" || !reflect.DeepEqual(outer, want) {
+		t.Errorf("lost nested command or argument evidence: %+v", commands)
+	}
+}
+
+// TestShellArgumentsBounds proves the command and word limits report truncation.
+func TestShellArgumentsBounds(t *testing.T) {
+	const script = "x\ny"
+	if commands, ok := ShellArguments(script+"\n", 3, 2); !ok || len(commands) != 2 {
+		t.Errorf("trailing newline at command limit: %+v, ok %v", commands, ok)
+	}
+	if _, ok := ShellArguments(script, 2, 0); ok {
+		t.Error("accepted a zero command limit")
+	}
+	for _, invalid := range []string{script + "\n", "echo '", "x;y;z;w", "x;y\nz;w", "x $(y) $(z) $(w)"} {
+		if _, ok := ShellArguments(invalid, 2, 3); ok {
+			t.Errorf("accepted unreadable or over-bound command %q", invalid)
+		}
+	}
+}
+
+// TestShellArgumentsLiteral proves a literal dollar sign is kept apart from an expansion start.
+func TestShellArgumentsLiteral(t *testing.T) {
+	for _, tc := range []struct {
+		word, literal string
+		expanded      bool
+	}{
+		{`'cost$HOME'`, "cost$HOME", false},
+		{`"cost\$HOME"`, "cost$HOME", false},
+		{`"cost$"`, "cost$", false},
+		{`"cost$HOME"`, "cost", true},
+		{`cost${HOME}`, "cost", true},
+		{`cost$((1+2))`, "cost0", false},
+		{`cost$(printf x)`, "cost", true},
+	} {
+		commands, ok := ShellArguments("echo "+tc.word, 1, 2)
+		if !ok || len(commands) == 0 || len(commands[len(commands)-1]) != 2 {
+			t.Fatalf("unexpected commands for %q: %+v", tc.word, commands)
+		}
+		arg := commands[len(commands)-1][1]
+		if arg.Literal() != tc.literal || arg.Expanded() != tc.expanded || arg.Substituted != (tc.expanded || strings.Contains(tc.word, "((")) || arg.Vanishes {
+			t.Errorf("%q: got %+v, want %q without expansions, expanded %v", tc.word, arg, tc.literal, tc.expanded)
+		}
+	}
+}
+
+// TestShellArgumentsText proves that the literal text around an expansion stays readable, and that only a word made of expansions can vanish:
+// unquoted ones, or a list between double quotes. The table writes an expansion as %.
+func TestShellArgumentsText(t *testing.T) {
+	for _, tc := range []struct {
+		word, text string
+		vanishes   bool
+	}{
+		{`plain`, "plain", false},
+		{`$EXTRA`, "%", true},
+		{`$@`, "%", true},
+		{`$1`, "%", true},
+		{`${EXTRA}`, "%", true},
+		{`${EXTRA:-${OTHER:-a b}}`, "%", true},
+		{`$(printf '%s' ")" x)`, "%", true},
+		{"`printf x`", "%", true},
+		{`$((1 + (2)))`, "0", false},
+		{`$?`, "0", false},
+		{`$#`, "0", false},
+		{`${#EXTRA}`, "0", false},
+		{`$$-x`, "0-x", false},
+		{`${?}`, "0", false},
+		{`$?abc`, "0abc", false},
+		{`$#abc`, "0abc", false},
+		{`${#}`, "0", false},
+		{`${A}${B}`, "%%", true},
+		{`"$EXTRA"`, "%", false},
+		{`$A""`, "%", false},
+		{`""$A`, "%", false},
+		{`$1abc`, "%abc", false},
+		{`${EXTRA}echo`, "%echo", false},
+		{`${EXTRA}_`, "%_", false},
+		{`$EXTRA/echo`, "%/echo", false},
+		{`$(printf x)echo`, "%echo", false},
+		{`-${EMPTY}m`, "-%m", false},
+		{`-"${EMPTY}"'m'`, "-%m", false},
+		{`-${A:-$B}m${C}pytest`, "-%m%pytest", false},
+		{`'${NO}'m`, "${NO}m", false},
+		{`$'echo'`, "echo", false},
+		{`-$'m'`, "-m", false},
+		{`$'a\tb'`, "a\tb", false},
+		{`$'\x6d\141\u006b\U00000065'`, "make", false},
+		{`$'\x6dake'\'`, "make'", false},
+		{`$'a\'\"\?\\b'`, `a'"?\b`, false},
+		{`$'\q\cA\e\400'`, "\\q\x01\x1b", false},
+		{`$'ma\0ke'`, "ma", false},
+		{`$'\xzz'`, `\xzz`, false},
+		{`$'\x{6d}ake'`, "make", false},
+		{`<(printf x)`, "%", false},
+	} {
+		requireArgumentText(t, tc.word, tc.text, tc.vanishes)
+	}
+}
+
+// requireArgumentText reads word as the argument of a command and compares its text, with % for an expansion, and whether it can vanish.
+func requireArgumentText(t *testing.T, word, text string, vanishes bool) {
+	t.Helper()
+	commands, ok := ShellArguments("echo "+word, 1, 4)
+	if !ok || len(commands) == 0 {
+		t.Fatalf("%q unreadable: %+v", word, commands)
+	}
+	words := commands[len(commands)-1]
+	if want := strings.ReplaceAll(text, "%", ShellExpansion); len(words) != 2 || words[1].Text != want || words[1].Vanishes != vanishes {
+		t.Errorf("%q: got %+v, want text %q vanishes %v", word, words, want, vanishes)
+	}
+}
+
+// TestShellArgumentsText_QuotedLists proves that a list between double quotes can be no word at all, and that a quoted scalar stays one.
+func TestShellArgumentsText_QuotedLists(t *testing.T) {
+	for _, tc := range []struct {
+		word, text string
+		vanishes   bool
+	}{
+		{`"$@"`, "%", true},
+		{`"${@}"`, "%", true},
+		{`"${@:2}"`, "%", true},
+		{`"${@: -1}"`, "%", false},
+		{`"${@: -1:1}"`, "%", false},
+		{`"${@: -2}"`, "%", true},
+		{`"${@:(-2)}"`, "%", true},
+		{`"${@: -1:0}"`, "%", true},
+		{`"${@:0:0}"`, "%", true},
+		{`"${@:$#}"x`, "%x", false},
+		{`"${@:(-1)}"`, "%", false},
+		{`"${@:0}"`, "%", false},
+		{`"${@:0:1}"`, "%", false},
+		{`"${@:$#}"`, "%", false},
+		{`"${@:$N}"`, "%", true},
+		{`"${ARGS[@]: -1}"`, "%", true},
+		{`$"$@"`, "%", true},
+		{`$"x"`, "x", false},
+		{`"${ARGS[@]}"`, "%", true},
+		{`"${ARGS[@]/a/b}"`, "%", true},
+		{`"${!ARGS[@]}"`, "%", true},
+		{`"${!PRE@}"`, "%", true},
+		{`"${!REF}"`, "%", true},
+		{`"${!1}"`, "%", true},
+		{`"${!ARGS[*]}"`, "%", false},
+		{`"${!PRE*}"`, "%", false},
+		{`"${!REF:-x}"`, "%", false},
+		{`"${!#}"`, "%", false},
+		{`"$@""$@"`, "%%", true},
+		{`"$A$@"`, "%%", true},
+		{`$A"$@"`, "%%", true},
+		{`"$@"$A`, "%%", true},
+		{`"$*"`, "%", false},
+		{`"${ARGS[*]}"`, "%", false},
+		{`"${ARGS[0]}"`, "%", false},
+		{`"${@:-x}"`, "%", false},
+		{`"${ARGS[@]:-}"`, "%", false},
+		{`"${ARGS[@]-}"`, "%", false},
+		{`"${#ARGS[@]}"`, "0", false},
+		{`"$@""$A"`, "%%", false},
+		{`"$@"""`, "%", false},
+		{`"$@"''`, "%", false},
+		{`x"$@"`, "x%", false},
+		{`"x$@"`, "x%", false},
+		{`"$@ "`, "% ", false},
+	} {
+		requireArgumentText(t, tc.word, tc.text, tc.vanishes)
+	}
+}
+
+// TestShellArgumentsRedirections proves that a redirection keeps its descriptor and operand, and its place between the words. A + stands where
+// no blank does.
+func TestShellArgumentsRedirections(t *testing.T) {
+	for script, want := range map[string]string{
+		"a >b c":               "a [>b] c",
+		"a 2> b c":             "a [2> b] c",
+		"a c 2>&1 >b":          "a c [2>&1] [>b]",
+		"a {out}>b c":          "a [{out}>b] c",
+		"a {out[0]}>b c":       "a [{out[0]}>b] c",
+		"a {o-t}>b c":          "a {o-t} +[>b] c",
+		"a c>b":                "a c +[>b]",
+		"a c>b d":              "a c +[>b] d",
+		"a>b":                  "a +[>b]",
+		"a c>b>d":              "a c +[>b] +[>d]",
+		"a \"c\">b":            "a \"_\" +[>b]",
+		"a &>>b c":             "a [&>>b] c",
+		"a >\"$(true)\" c":     "a [>\"$______\"] c",
+		"a <<END c\nbody\nEND": "a [<<___] c",
+	} {
+		commands, ok := ShellArguments(script, 3, 2)
+		if !ok || len(commands) == 0 {
+			t.Fatalf("%q unreadable", script)
+		}
+		var got []string
+		for _, word := range commands[len(commands)-1] {
+			text := word.Code
+			if word.Redirection {
+				text = "[" + text + "]"
+			}
+			if word.Joined {
+				text = "+" + text
+			}
+			got = append(got, text)
+		}
+		if text := strings.Join(got, " "); text != want {
+			t.Errorf("%q: got %q, want %q", script, text, want)
+		}
+	}
+}
+
+// TestShellArgumentsText_ManyExpansions reads a word of 100000 expansions.
+func TestShellArgumentsText_ManyExpansions(t *testing.T) {
+	const count = 100000
+	commands, ok := ShellArguments("echo "+strings.Repeat("${A}", count), 1, 2)
+	if !ok || len(commands) != 1 || commands[0][1].Text != strings.Repeat(ShellExpansion, count) || !commands[0][1].Vanishes {
+		t.Fatalf("a word of %d expansions was misread, ok %v", count, ok)
+	}
+}
+
 // TestShellCodeCommands_SourceWords tests extraction of command words, source text, and values across substitutions and continuations.
 func TestShellCodeCommands_SourceWords(t *testing.T) {
 	script := "NOTE=$(printf x)#tag go test -time\\\nout \"45m\" # -timeout 99m\\\ntrue"
@@ -234,6 +468,71 @@ func TestShellCodeCommands_OpaqueSourceSpans(t *testing.T) {
 	for _, spans := range []map[int]int{{0: len(script) + 1}, {0: 6, 3: 7}} {
 		if _, ok := ShellCodeCommands(script, 1, spans); ok {
 			t.Errorf("accepted invalid opaque spans %v", spans)
+		}
+	}
+}
+
+// TestShellArguments_SubstitutionKeepsItsDollarSign: a word with a command substitution never reads as a plain name.
+func TestShellArguments_SubstitutionKeepsItsDollarSign(t *testing.T) {
+	for _, word := range []string{"$(git branch)", "`git branch`", "HEAD:$(cat name)", "refs/heads/`cat name`", `"$(cat name)"`, "$(echo $(cat name))", "$(echo `cat $(pwd)/name`)", `$(cat "$(pwd)/name")`} {
+		commands, ok := ShellArguments("git push origin "+word, 1, 4)
+		if !ok {
+			t.Fatalf("%s: unreadable", word)
+		}
+		var push []ShellArgument
+		for _, command := range commands {
+			if command[0].Code == "git" && command[1].Code == "push" {
+				push = command
+			}
+		}
+		if len(push) != 4 || !push[3].Expanded() || strings.Count(push[3].Code, "$") != 1 || len(push[3].Code) != len(word) {
+			t.Errorf("%s: %+v", word, push)
+		}
+	}
+}
+
+// TestShellArguments_DataIsMarked proves that the elements of an array and the patterns of a case statement are marked, and that what runs
+// beside them is not: a substitution in one, the command behind an array, the items of the statement and what follows it. The table writes a ~ in
+// front of a command that is data.
+func TestShellArguments_DataIsMarked(t *testing.T) {
+	for script, want := range map[string]string{
+		`a=("make" gcc); b`:                      "a=|~\"____\" gcc|b",
+		"a=(\n  \"make\"\n  # x\n  pytest\n)\nb": "a=|~\"____\"|~pytest|b",
+		`local -a a+=(make) c`:                   "local -a a+=|~make|c",
+		`a=($(make x) y); b`:                     "make x|a=|~$________ y|b",
+		`a=(b (make) c) d`:                       "a=|~b|~make|~c|d",
+		`a=(b) make`:                             "a=|~b|make",
+		`a= b (make)`:                            "a= b|make",
+		"a=\n(make)":                             "a=|make",
+		`case $t in make|"go") a;; (tox) b;; esac; c`:    "case $t in make|~\"__\"|a|~tox|b|esac|c",
+		"case $t in\n  make) a ;;\n  *)\n    b\nesac\nc": "case $t in|~make|a|~*|b|esac|c",
+		"case $t\nin make) a;; esac":                     "case $t|~in make|a|esac",
+		`case $t in $(make)) a;; esac`:                   "make|case $t in $______|a|esac",
+		`x=$(case $t in (make) a;; esac); b`:             "case $t in|~make|a|esac|x=$____________________________|b",
+		`echo case x in make; make`:                      "echo case x in make|make",
+		`case x in esac; make`:                           "case x in esac|make",
+		"case x in esac\nmake":                           "case x in esac|make",
+		"case x\nin esac\nmake":                          "case x|~in esac|make",
+		`case x in a) case y in esac; make;; esac; b`:    "case x in a|case y in esac|make|esac|b",
+	} {
+		commands, ok := ShellArguments(script, 10, 20)
+		if !ok {
+			t.Errorf("%q unreadable", script)
+			continue
+		}
+		var got []string
+		for _, command := range commands {
+			mark, words := "", make([]string, len(command))
+			for i, word := range command {
+				words[i] = word.Code
+				if word.Data {
+					mark = "~"
+				}
+			}
+			got = append(got, mark+strings.Join(words, " "))
+		}
+		if text := strings.Join(got, "|"); text != want {
+			t.Errorf("%q: got %q, want %q", script, text, want)
 		}
 	}
 }

@@ -976,7 +976,7 @@ func NewPolicy(operatorDeny []string) (*Policy, error) {
 var lineContinuationReplacer = strings.NewReplacer("\\\r\n", " ", "\\\n", " ")
 
 // joinLineContinuations replaces backslash line continuations (a backslash followed by \r\n or
-// \n) with a single space before any rule runs.
+// \n) with a single space for the pattern rules. Admission needs the original shell input.
 func joinLineContinuations(command string) string {
 	return lineContinuationReplacer.Replace(command)
 }
@@ -1009,10 +1009,10 @@ func (p *Policy) commandRulesIn(ctx context.Context, command, workDir string) Ve
 	if err != nil {
 		return Verdict{Outcome: Deny, Reason: InvalidInputRefusal + err.Error()}
 	}
-	command = joinLineContinuations(command)
-	judged := withoutReadOnlyWords(command)
+	joined := joinLineContinuations(command)
+	judged := withoutReadOnlyWords(joined)
 	for _, rule := range p.rules {
-		text := command
+		text := joined
 		if rule.readOnlyExempt {
 			text = judged
 		}
@@ -1020,11 +1020,11 @@ func (p *Policy) commandRulesIn(ctx context.Context, command, workDir string) Ve
 			return Verdict{Outcome: Deny, Reason: boundReason(rule.prefix + rule.source)}
 		}
 	}
-	return p.commandFallback(ctx, command, workDir)
+	return p.commandFallback(ctx, command, joined, workDir)
 }
 
 // commandFallback applies admission and worktree checks after the deny rules pass.
-func (p *Policy) commandFallback(ctx context.Context, command, workDir string) Verdict {
+func (p *Policy) commandFallback(ctx context.Context, command, joined, workDir string) Verdict {
 	verdict := Verdict{Outcome: Allow}
 	if p.admission != nil {
 		if verdict = p.admission.judgeInDir(ctx, workDir, command); verdict.Outcome != Allow {
@@ -1032,7 +1032,7 @@ func (p *Policy) commandFallback(ctx context.Context, command, workDir string) V
 		}
 	}
 	if p.worktrees != nil {
-		if wtVerdict := p.worktrees.judge(ctx, command, workDir); wtVerdict.Outcome != Allow {
+		if wtVerdict := p.worktrees.judge(ctx, joined, workDir); wtVerdict.Outcome != Allow {
 			return wtVerdict
 		}
 	}

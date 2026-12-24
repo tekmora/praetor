@@ -1206,18 +1206,42 @@ true` in one of its operator layers ([operator settings](effective-policy.md#ope
 outside `praetorctl admit` ([admission for heavy local steps](admission.md)). The check is
 `internal/agenthook/admission.go` and runs after the deny rules.
 
-The command is read the way the HISS shell scanner reads a script (`hiss.ShellCode`):
-quoted text, comments and here-document bodies are not commands, so a commit message that
-mentions `make` or `git push` is not a heavy step. The code is split into simple commands at
-`;`, `&`, `|`, parentheses and braces. Each simple command is judged from its command name,
-after any variable assignments and the keywords that may stand before a command (`if`,
-`then`, `do`, `!` and the like). A wrapper command is looked through to the command it runs:
+The HISS shell scanner (`hiss.ShellArguments`) reads the original command, joins continued
+words and removes redirections and their targets from the argument list. Quoted text,
+comments and here-document bodies can mention heavy steps without running them.
+The scanner checks commands inside substitutions separately and keeps each substitution in its
+enclosing word. Each simple command is judged from its command name, after any variable assignments
+and the keywords that may stand before a command (`if`, `then`, `do`, `!` and the like). An
+expansion, a variable or a substitution, can hold a text or nothing, and the check follows both for
+the command name and the words of a wrapper. A word of unquoted expansions alone, as in `env $(cat
+.env) make`, may turn into nothing or into assignments, so the word behind it is judged as the
+command. A list between double quotes, `"$@"` or `"${ARGS[@]}"`, is no word when it is empty
+either, while `"$X"` stays an empty argument. In a word with other letters these can be the whole name: `${PREFIX}nohup make` may run
+`make`, `${PREFIX}echo make` prints a word. Numbers such as `$?` and `$((1+2))` are never empty and
+read as `0`. The value of an option and the file or time that a wrapper such as `flock` or
+`timeout` expects are taken to be there: `nice -n $N echo make` is light. The quotes and escapes of
+a command name are read: `"make"`, `m\ake` and `$'\x6dake'` are `make`. In an array and in the
+patterns of a `case` statement they are not, so `tools=("make" "gcc")` is light. `command -v make`
+looks a command up and runs none. A wrapper command is
+looked through to the command it runs:
 `env`, `nice`, `ionice`, `timeout`, `nohup`, `time`, `command`, `exec`, `setsid`, `stdbuf`,
 `chrt`, `taskset`, `flock`, `sudo`, `doas`, `xargs` and `systemd-run`, past their options and
 the values those options take.
 
-The built-in shapes are RE2, matched against the command's words joined by one space, from
-the base name of the command on (`builtinHeavyShapes`):
+A brace that opens or ends a group starts a new command, so the first command in `time { ...; }` or
+`function name { ...; }` is judged too, also in the forms of zsh such as `repeat 3 { ...; }`.
+Behind a command name it is an argument, as in `echo { make }`. A name that a brace expansion or a
+glob spells (`mak{e,}`) and the commands in `${ ...; }` of bash 5.3 are not read.
+
+For Python `-m` invocations, `pythonTestShape` parses interpreter options, also ones with an
+escape or in single or double quotes. A word that begins with an expansion, as in
+`python3 "$SCRIPT"`, may be an option or the script: behind it only a test module that is
+written out counts, in a word of its own or attached to `-m`, bare or quoted. An expansion can
+be empty here as well: `python3 -${EMPTY}m pytest` requires admission. If the 256-word limit cuts
+off the option scan before it can determine what runs, the command requires admission. The other
+built-in shapes use RE2 patterns (`builtinHeavyShapes`) matched against the words joined by one
+space, starting with the command's base name: once with an underscore for each expansion, once
+with nothing in its place. Quotes are read, and a blank inside a word is an underscore.
 
 | Shape | Covers |
 | :--- | :--- |
@@ -1226,7 +1250,7 @@ the base name of the command on (`builtinHeavyShapes`):
 | `cargo bench`, `build`, `check`, `clippy`, `install`, `test` | Rust builds and test runs |
 | `meson compile`, `meson test`, `cmake --build` | C and C++ builds |
 | `npm`, `pnpm`, `yarn` with `build`, `test` or `run build` | JavaScript builds and tests |
-| `pytest`, `tox`, `nox` | Python test runs |
+| `pytest`, `tox`, `nox`, and `python` / `python3` / `python3.N` `-m` with `pytest`, `tox`, `nox` or `unittest` (or its `.__main__`), read with the interpreter's own option rules: flag clusters, `-W` and `-X` values attached or separate, `--check-hash-based-pycs` and its value, `-m` attached; a module word with an expansion is refused, behind a word that begins with an expansion only a test module that is written out | Python test runs |
 | `praetorctl gate run`, `standardsctl gate run` | engine gate pipeline |
 | `git push`, also after `-C dir` or `-c key=value` | the pre-push gate |
 | `docker build`, `podman build`, `buildah bud` | image builds |
@@ -1234,7 +1258,12 @@ the base name of the command on (`builtinHeavyShapes`):
 
 The `gate verify`, `gate deadline` and `gate keygen` subcommands read or print only.
 
-`hooks.admission.commands` adds shapes in the same form, for example `'^just build( |$)'`.
+`hooks.admission.commands` adds RE2 patterns, for example `'^just build( |$)'`. These patterns
+are matched twice against up to 16 words behind the command name: against the arguments, and
+against the arguments with the redirections between them, so a pattern such as
+`'^replay .*> ?/srv/'` can name one. A redirection is matched as written and with a blank in front
+of it; behind the command name there is always one. The first list has no redirections, so an anchored pattern also covers the command with
+its output redirected. The content of quotes is masked there.
 A refused command names the shape and the remote and workstation admitted forms, with a label
 taken from the command:
 

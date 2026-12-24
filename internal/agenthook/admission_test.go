@@ -7,6 +7,7 @@ package agenthook
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,7 @@ import (
 	"github.com/cordanaLLM/praetor/internal/admission"
 	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/forge"
+	"github.com/cordanaLLM/praetor/internal/hiss"
 	"github.com/cordanaLLM/praetor/internal/sentinel"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
@@ -171,6 +173,468 @@ func TestAdmission_GateRunOnly(t *testing.T) {
 		if v := policy.Command(command); v.Outcome != Allow {
 			t.Errorf("%q refused: %s", command, v.Reason)
 		}
+	}
+}
+
+// TestAdmission_PythonModuleRunnersRefused verifies that python, python3 and python3.N -m test
+// runner invocations are refused outside admission across interpreter flags and wrappers.
+func TestAdmission_PythonModuleRunnersRefused(t *testing.T) {
+	policy := admissionPolicy(t)
+	for _, tc := range []struct {
+		command, label string
+	}{
+		{"python -m pytest", "python-pytest"},
+		{"python -m tox", "python-tox"},
+		{"python -m nox", "python-nox"},
+		{"python -m unittest", "python-unittest"},
+		{"python3 -m pytest", "python3-pytest"},
+		{"python3 -m tox", "python3-tox"},
+		{"python3 -m nox", "python3-nox"},
+		{"python3 -m unittest", "python3-unittest"},
+		{"python3.13 -m pytest", "python3.13-pytest"},
+		{"python3.13 -m tox", "python3.13-tox"},
+		{"python3.13 -m nox", "python3.13-nox"},
+		{"python3.13 -m unittest", "python3.13-unittest"},
+		{"python3 -m pytest -q tests", "python3-pytest"},
+		{"python3.13 -m unittest discover", "python3.13-unittest"},
+		{"python3 -I -B -m unittest discover", "python3-unittest"},
+		{"python3 -IB -m pytest", "python3-pytest"},
+		{"python3 -u -E -s -S -O -OO -m pytest", "python3-pytest"},
+		{"python3 -q -b -bb -d -v -x -m unittest", "python3-unittest"},
+		{"python -X dev -m pytest", "python-pytest"},
+		{"python -Xdev -m unittest", "python-unittest"},
+		{"python -W error -m pytest", "python-pytest"},
+		{"python -Werror -m unittest", "python-unittest"},
+		{"env PYTHONPATH=. python3 -m pytest", "python3-pytest"},
+		{"nice -n 10 python3 -m unittest", "python3-unittest"},
+		{"ionice -c 3 time python3 -I -B -m unittest discover", "python3-unittest"},
+	} {
+		requireDeniedContaining(t, tc.command, policy.Command(tc.command),
+			"PRAETOR_ADMIT_EXECUTORS=<executor list> praetorctl admit --label "+tc.label+" -- <command>",
+			"praetorctl admit --local --label "+tc.label+" -- <command>")
+	}
+	if v, err := CheckAdmission(config.AdmissionSettings{Enforce: true}, "python3 -I -B -m unittest discover"); err != nil || v.Outcome != Deny {
+		t.Fatalf("CheckAdmission python -m negative: %v %v", v, err)
+	}
+}
+
+// requireEveryStepRefused puts each heavy step into each form, a format with one %s, and wants a refusal that names want.
+func requireEveryStepRefused(t *testing.T, policy *Policy, forms, steps []string, want string) {
+	t.Helper()
+	for _, form := range forms {
+		for _, step := range steps {
+			command := fmt.Sprintf(form, step)
+			requireDeniedContaining(t, command, policy.Command(command), want)
+		}
+	}
+}
+
+// TestAdmission_CommandInABraceGroup: the first command of a group is judged whatever stands in front of the brace.
+func TestAdmission_CommandInABraceGroup(t *testing.T) {
+	policy := admissionPolicy(t)
+	requireEveryStepRefused(t, policy, []string{"{ %s; }", "time { %s; }", "time -p { %s; }", "function f { %s; }; f", "f() { %s; }; f", "coproc { %s; }", "coproc NAME { %s; }",
+		"if true; then { %s; }; fi", "! { %s; }", "{ { %s; }; }", "{ true; } && { %s; }", "time {\n%s\n}", "time -- { %s; }", "! time -p -- { %s; }", "case a in a) time -- { %s; };; esac",
+		// zsh, the usual shell of a macOS account
+		">log { %s; }", "time 2>&1 { %s; }", "{ ls; } always { %s; }", "{ ls } always { %s }", "repeat 1 { %s; }", "for i { %s; }", "select i { %s; }", "function a b { %s; }; a",
+		"if [[ -n 1 ]] { %s; }", "if { true } { %s }", "if (( 0 )) { : } else { %s }", "nocorrect { %s; }", "{ :; echo } always { %s }", "{\necho } always { %s }",
+		"if (( 0 )) { :; echo } else { %s }", "{} always { %s }", "if x=1 { %s }", "function f in { %s; }; f", "{ { ls } } always { %s }", "{ { :; }; echo } always { %s }"},
+		[]string{"make", "go test ./...", "pytest -q", "python3 -m pytest"}, "praetorctl admit --local")
+	requireDeniedContaining(t, "sudo in a group", policy.Command("time { sudo true; }"), "privilege escalation")
+	requireDeniedContaining(t, "one command with a brace more than the check reads", policy.Command(strings.Repeat("{ ", admissionMaxSegments+1)+"true"), "simple commands")
+	if v := policy.Command(strings.Repeat("{ true; };", admissionMaxSegments)); v.Outcome != Deny {
+		t.Error("more groups than the check reads passed")
+	}
+	for _, command := range []string{"echo { make }", "echo { python -m pytest }", "echo } make", "time echo { make }", "find . -name { make }", "for x in { make }; do echo $x; done",
+		"coproc cat a { make }", `"{" make`, "function f { ls { make }; }; f", "echo -p { make }", "echo" + strings.Repeat(" }", admissionMaxSegments+1)} {
+		if v := policy.Command(command); v.Outcome != Allow {
+			t.Errorf("%.60q refused, its brace is an argument: %s", command, v.Reason)
+		}
+	}
+}
+
+// TestAdmission_QuotedCommandName: the shell reads the quotes and escapes of a command name, and so does the check, for wrappers too.
+func TestAdmission_QuotedCommandName(t *testing.T) {
+	policy := admissionPolicy(t, `^just build( |$)`)
+	for _, command := range []string{`"python3" -m pytest`, `'python3' -m pytest`, `pyth\on3 -m pytest`, `py"thon3" -m pytest`, `"env" python3 -m pytest`, `\env python3 -m pytest`,
+		`"/usr/bin/python3" -m pytest`, `"make"`, `\make all`, `"ma"ke all`, `$'make' all`, `$'\x6dake'`, `$'m\141ke' all`, `$'\u006d'ake`, `"go" test ./...`, `n\ohup "make"`, `"ju"st build`, `time "make"`} {
+		requireDeniedContaining(t, command, policy.Command(command), "heavy step needs host admission")
+	}
+	requireDeniedContaining(t, "quoted sudo", policy.Command(`"sudo" ls`), "privilege escalation")
+	for _, command := range []string{`"echo" hi`, `"python3" -m json.tool`, `"make all"`, `"make "`, `echo "make"`, `'$MAKE' all`, `"env" ls`, `"" make`, `$'\\x6dake' all`,
+		`tools=("make" "gcc"); echo "${tools[@]}"`, "deps=(\n  \"make\"\n  \"pytest\"\n)", `arr+=("ninja")`, `"make/"`, `command -v "make"`, `command -v make`, `command -pv make`, `words=("sudo" "doas")`,
+		`case "$t" in "go") echo go;; "pytest") echo py;; esac`, "case $t in\n  \"make\") echo build ;;\nesac", `case $t in 'pytest'|'tox') echo t;; esac`,
+		`case "$t" in ("make") echo b;; esac`, `case $t in "doas"|"sudo") echo root;; esac`} {
+		if v := policy.Command(command); v.Outcome != Allow {
+			t.Errorf("%q refused: %s", command, v.Reason)
+		}
+	}
+}
+
+// TestAdmission_CommandBesideData: what runs in an array, behind it or in an item of a case statement is judged.
+func TestAdmission_CommandBesideData(t *testing.T) {
+	policy := admissionPolicy(t)
+	requireEveryStepRefused(t, policy, []string{`a=("$(%s)")`, `a=("make") %s`, `a=("make"); %s`, "a=(\n  make\n)\n%s", `case $t in "make") %s;; esac`, "case $t in\n  go)\n    %s\n    ;;\nesac",
+		`case $t in make) ls;; esac; %s`, `case $t in make) ls;; *) ls | %s;; esac`, `case $t in a) case $u in b) %s;; esac;; esac`, `( %s )`, `a= ; ( %s )`,
+		`case x in esac; %s`, "case x in esac\n%s", "case x\nin esac\n%s", `case x in x) case y in esac; %s;; esac`, `command -p %s`, `command -- %s`},
+		[]string{"make", "go test ./...", "pytest -q", `"python3" -m pytest`}, "praetorctl admit")
+	// A command that is taken for data by mistake, here in forms of zsh, is judged as it stands, so only its quotes could hide it.
+	requireEveryStepRefused(t, policy, []string{`case x { a) echo;; }; %s`, `x=(=(%s))`}, []string{"make", "go test ./...", "python3 -m pytest"}, "praetorctl admit")
+}
+
+// TestAdmission_CommandBehindAnEmptyList: without arguments "$@" is no word at all, so the word behind it is the command. "$X" stays an empty argument.
+func TestAdmission_CommandBehindAnEmptyList(t *testing.T) {
+	policy := admissionPolicy(t)
+	requireEveryStepRefused(t, policy, []string{`env "$@" %s`, `"$@" %s`, `env "${ARGS[@]}" %s`, `"${@:2}" %s`, `nice "${OPTS[@]}" %s`, `env "$X$@" %s`, `if true; then "$@" %s; fi`},
+		[]string{"make", "go test ./...", "pytest -q", "python3 -m pytest", "git push origin main"}, "praetorctl admit")
+	for _, command := range []string{`env "$EMPTY" make`, `env "${@: -1}" make`, `env "${!#}" make`, `"$*" make`, `env "x$@" make`, `"$@"`, `exec "$@"`, `env "${ARGS[@]}" ls`, `"${CMD[@]}" test ./...`} {
+		if v := policy.Command(command); v.Outcome != Allow {
+			t.Errorf("%q refused: %s", command, v.Reason)
+		}
+	}
+}
+
+// TestAdmission_CommandBehindAnExpansion: a lone variable or substitution may turn into nothing, so the word behind it is judged as a command. One in the
+// place of a command name, in a test or in a word with other text hides none.
+func TestAdmission_CommandBehindAnExpansion(t *testing.T) {
+	policy := admissionPolicy(t)
+	requireEveryStepRefused(t, policy, []string{"env $(cat .env | xargs) %s", "env `cat .env` %s", "$(true) %s", "nice $(cat opts) %s", "xargs $(cat opts) %s", "if true; then $(true) %s; fi",
+		"env $(cat $(pwd)/.env) %s", "nice $(cat `pwd`/opts) %s", "env `cat $(pwd)/.env` %s", `env $(grep -v '^#' "$(git rev-parse --show-toplevel)/.env" | xargs) %s`,
+		"$(echo $(true)) %s", "env $* %s", "$@ %s", "PATH=/x $(true) %s", "env $EXTRA %s", "nohup ${OPTS} %s", "systemd-run --user --scope $(cat opts) %s", "echo [[ ; %s", "grep -F [[ notes.txt && %s", "[[ -f .env ]]>/dev/null && %s"},
+		[]string{"make", "go test ./...", "pytest -q", "python3 -m pytest", "git push origin main"}, "praetorctl admit")
+	requireDeniedContaining(t, "sudo behind a substitution", policy.Command("env $(cat x) sudo ls"), "privilege escalation")
+	for _, command := range []string{"$PYTHON script.py", "$EDITOR Makefile", "env $(cat .env) ls", "$HOME/bin/tool make", "$(dirname x)/run make", "if [[ $a == b && $c == make ]]; then ls; fi",
+		"! [[ -f x || make ]]", "while [[ $x =~ (go test) ]]; do ls; done", "time { true; }", "find . -name x -exec echo {} +", "echo '{ make; }'", "function f { ls; }; f", "awk '{ print $1 }' make"} {
+		if v := policy.Command(command); v.Outcome != Allow {
+			t.Errorf("%q refused: %s", command, v.Reason)
+		}
+	}
+}
+
+// TestAdmission_PythonBehindAnExpandedWord: a word that begins with an expansion is an option or the script, so only a test module behind it counts.
+func TestAdmission_PythonBehindAnExpandedWord(t *testing.T) {
+	policy := admissionPolicy(t)
+	for command, want := range map[string]Outcome{
+		`python3 $PYFLAGS -m pytest`: Deny, `python3 "$PYFLAGS" -m pytest`: Deny, `python3 -B "${ARGS[@]}" -m unittest`: Deny, `python3 $(echo -I) -m pytest`: Deny,
+		`python3 "$SCRIPT"`: Allow, `python3 "$SCRIPT" --mode x`: Allow, `python3 "$SCRIPT" -m "$MODE"`: Allow, `python3 "$DIR/run.py" -m pytest.ini`: Allow,
+		`python3 "$SCRIPT" file -m pytest`: Allow, `python3 "$SCRIPT" ` + strings.Repeat("x ", admissionMaxWords): Allow,
+		// An expansion can be empty, so the literal letters around it are options, and a quoted module is as good as a bare one.
+		`python3 -${EMPTY}m pytest`: Deny, `python3 -"$EMPTY"m unittest`: Deny, `python3 ${EMPTY}-m pytest`: Deny, `python3 -I${EMPTY}m pytest`: Deny,
+		`python3 -${EMPTY}mpytest`: Deny, `python3 $FLAGS -m 'pytest'`: Deny, `python3 $FLAGS -m "unittest" discover`: Deny, `python3 $FLAGS -m py\test`: Deny,
+		`python3 -${OPT} run.py`: Allow, `python3 -${OPT}m json.tool`: Allow, `python3 -W${KIND}m run.py`: Allow, `python3 -${OPT}c 'pass' -m pytest`: Allow,
+		`python3 $DIR-main.py`: Allow, `python3 $FLAGS -m 'json.tool'`: Allow, `python3 $DIR-c x.py`: Allow,
+		// The module can be attached to its option, and an expansion can stand in each of the places.
+		`python3 ${EMPTY}-mpytest`: Deny, `python3 "${EMPTY}-mpytest"`: Deny, `python3 ${EMPTY}-mtox`: Deny, `python3 ${EMPTY}-munittest discover`: Deny,
+		`python3 ${EMPTY}-Bmpytest -q`: Deny, `python3 ${EMPTY}-Impytest`: Deny, `python3 ${EMPTY}-m pytest$EMPTY`: Deny, `python3 $FLAGS -m pytest$EMPTY`: Deny,
+		`python3 $FLAGS -m ${EMPTY}pytest`: Deny, `python3 $FLAGS -m py${EMPTY}test`: Deny, `python3 $FLAGS -m$EMPTY pytest`: Deny, `python3 $FLAGS -m $EMPTY pytest`: Deny,
+		`python3 $FLAGS -m'pytest'`: Deny, `python3 $FLAGS -m"pytest"`: Deny, `python3 $FLAGS "-mpytest"`: Deny, `python3 $FLAGS -Im'pytest'`: Deny,
+		`python3 $FLAGS -mp'ytest'`: Deny, `python3 $FLAGS -m\pytest`: Deny, `python3 $FLAGS -m $'pytest'`: Deny, `python3 -W$KIND -m pytest`: Deny, `python3 -W $KIND -m pytest`: Deny,
+		`python3 $FLAGS -m $A $B pytest`: Deny, `python3 $FLAGS -m${A} ${B} pytest`: Deny, `python3 -m '$pytest'`: Deny, `python3 $FLAGS -m '$pytest'`: Allow,
+		`python3 ${EMPTY}-mjson.tool`: Allow, `python3 $FLAGS -m"json.tool"`: Allow, `python3 ${NAME}_-m pytest`: Allow, `python3 "$SCRIPT" -m "$MODE" fast`: Allow,
+	} {
+		if v := policy.Command(command); v.Outcome != want {
+			t.Errorf("%.80q: %v, want %v: %s", command, v.Outcome, want, v.Reason)
+		}
+	}
+}
+
+// TestAdmission_PythonModuleAdmittedAndLightBoundary verifies that admitted python -m test
+// runners, light python invocations, and module names with an underscore or dot suffix pass.
+func TestAdmission_PythonModuleAdmittedAndLightBoundary(t *testing.T) {
+	policy := admissionPolicy(t)
+	for _, command := range []string{
+		"praetorctl admit --label python3-unittest -- python3 -I -B -m unittest discover",
+		"praetorctl admit --local --label python3-pytest -- python3 -m pytest -q",
+		"PRAETOR_ADMIT_EXECUTORS=/etc/praetor/executors.json praetorctl admit --label python-tox -- env PYTHONPATH=. python -X dev -W error -m tox",
+		`git commit -s -m "python3 -I -B -m unittest discover"`,
+		"grep -n unittest Makefile # python3 -m pytest",
+		"python -m json.tool",
+		"python -m http.server",
+		"python -c 'pass'",
+		"python script.py",
+		"python3 -m pip install x",
+		"python3 -m pip install pytest",
+		"python3 -m venv .venv",
+		"python -m pytest_cov",
+		"python3 -m tox_ini",
+		"python3 -m nox_poetry",
+		"python3.13 -m unittest_helper",
+		"python3 -m pytest.main",
+		"python2 -m unittest",
+		"python3. -m unittest",
+		"python -c 'pass' -m pytest",
+		"python script.py -m unittest",
+	} {
+		if v := policy.Command(command); v.Outcome != Allow {
+			t.Errorf("%q refused: %s", command, v.Reason)
+		}
+	}
+	const scoped = "systemd-run --user --scope -p MemoryHigh=8G --expand-environment=no python3 -I -B -m unittest discover"
+	if v := scopeAdmissionPolicy(t, 30, 80, 32).Command(scoped); v.Outcome != Allow {
+		t.Errorf("healthy scope refused: %s", v.Reason)
+	}
+	requireDeniedContaining(t, "low memory python -m scope", scopeAdmissionPolicy(t, 8, 80, 32).Command(scoped), "8.0 GiB", "80.0 GiB")
+}
+
+// TestAdmission_PythonModuleOptionsAliasesAndLengthRefused verifies that python -m test runners
+// are refused after every interpreter option CPython reads (-P, -i, --check-hash-based-pycs and
+// its value, attached -W and -m values, letters it does not know), as unittest.__main__ or
+// pytest.__main__, and with -m past the first admissionShapeWords words (review of PR 2103).
+func TestAdmission_PythonModuleOptionsAliasesAndLengthRefused(t *testing.T) {
+	policy := admissionPolicy(t)
+	long := "python3" + strings.Repeat(" -B", 40) + " -m pytest -q"
+	for _, tc := range []struct {
+		command, label string
+	}{
+		{"python3 -P -m pytest", "python3-pytest"},
+		{"python3 -i -m unittest discover", "python3-unittest"},
+		{"python3 --check-hash-based-pycs always -m pytest", "python3-pytest"},
+		{"python3 -I --check-hash-based-pycs never -P -m tox", "python3-tox"},
+		{"python3 -IWerror -m pytest", "python3-pytest"},
+		{"python3 -IXdev -m nox", "python3-nox"},
+		{"python3 -R -m unittest", "python3-unittest"},
+		{"python3 -Im pytest", "python3-pytest"},
+		{"python3 -mpytest", "python3"},
+		{"python3 -IBmunittest discover", "python3-discover"},
+		{"python3 -m unittest.__main__ discover", "python3-unittest.__main__"},
+		{"python -m pytest.__main__ -q", "python-pytest.__main__"},
+		{long, "python3-pytest"},
+		{"env PYTHONPATH=. " + long, "python3-pytest"},
+	} {
+		requireDeniedContaining(t, tc.command, policy.Command(tc.command),
+			"praetorctl admit --local --label "+tc.label+" -- <command>")
+	}
+}
+
+// TestAdmission_PythonModuleMaskedWordsRefused verifies that a test module is found behind quotes and escapes, that a
+// module word with an expansion cannot be read and is refused, and that a quoted -W or -X value no longer hides the
+// module after it (review of PR 2103).
+func TestAdmission_PythonModuleMaskedWordsRefused(t *testing.T) {
+	policy := admissionPolicy(t)
+	for _, command := range []string{
+		`python3 -m "unittest" discover`,
+		`python3 -m 'pytest'`,
+		`python3 -m 'py'test`,
+		`python3 -m py"test"`,
+		`python3 -m pyt\est`,
+		`python3 -m"pytest"`,
+		`python3 -m $MOD`,
+		`python3 -m "$MOD"`,
+		`python3 -m ${MOD:-pytest}`,
+		`python3 -m "$(echo pytest)"`,
+		"python3 -m `echo pytest`",
+		`python3 -m "$MOD" pytest`,
+		`python3 -m unit\test $(printf a b c)`,
+		"python3 -m unit\\test `printf a b c`",
+		`$(printf a b c) python3 -m unit\test x`,
+		`python3 -m unit\test <(printf a b c)`,
+		`python3 -m $MOD pytest`,
+		`python3 -m json$MOD`,
+		`python3 -m $"pytest"`,
+		`python3 -m $'pytest'`,
+		`python3 -m $'\x70ytest'`,
+		`python3 $'-m' pytest`,
+		`python3 -$'m' pytest`,
+		`python3 -W "error" -m pytest`,
+		`python3 -X "dev" -m unittest`,
+		`python3 -m unit\test discover # unit_est`,
+		`python3 -m pyt\est; echo pyt_st`,
+		`X=1; python3 -m pyt\est; echo a b`,
+		`X=1; python3 -m pyt\est; python3 -m pyt_st`,
+		`echo "$(python3 -m pyt\est)"`,
+		`echo unit_est && python3 -m unit\test`,
+	} {
+		requireDeniedContaining(t, command, policy.Command(command), "heavy step needs host admission: python3")
+	}
+}
+
+// TestAdmission_PythonOptionSpelling proves quoted and escaped interpreter options still need admission.
+func TestAdmission_PythonOptionSpelling(t *testing.T) {
+	policy := admissionPolicy(t)
+	for _, command := range []string{
+		`python3 "-I" -m unittest`,
+		`python3 \-B -m pytest`,
+		`python3 '-m' unittest`,
+		`X=1; env python3 "-I" -m unittest; echo a b c`,
+		"echo 'x y'\r\npython3 \"-I\" \\\n-m unittest",
+	} {
+		requireDeniedContaining(t, command, policy.Command(command), "heavy step needs host admission: python3")
+	}
+	for _, command := range []string{
+		`python3 "my script.py" -m unittest`,
+		`python3 "-c" "pass" -m pytest`,
+		`python3 "-W" -m pytest`,
+		`python3 "-I" -m json.tool`,
+		`python3 -m "json.tool"`,
+		`python3 -m 'json'.tool`,
+		`X=1; python3 -m json.tool; echo "a" "b"`,
+	} {
+		if v := policy.Command(command); v.Outcome != Allow {
+			t.Errorf("%q refused: %s", command, v.Reason)
+		}
+	}
+}
+
+// TestAdmission_PythonShellArguments proves line continuations, redirections, literal dollars and substitutions cannot hide a test-runner module.
+func TestAdmission_PythonShellArguments(t *testing.T) {
+	policy := admissionPolicy(t)
+	for _, command := range []string{
+		"python3 -m py\\\ntest",
+		"pyth\\\r\non3 -\\\nm unittest",
+		"python3 2>/dev/null -m unittest",
+		"python3 2> /dev/null -m unittest",
+		`python3 -m > "output file" pytest`,
+		"python3 -I>/dev/null 2>&1 -m unittest",
+		"python3 -m pytest>log",
+		"env < input python3 &>> log -m pytest",
+		"{ python3 <<< input -m unittest; }",
+		"python3 <<'END' -m pytest\nignored\nEND",
+		"2>log python3 -m unittest",
+		"python3 {out}>log -m pytest",
+		"python3 {out}> log -m pytest",
+		"{out}<input python3 -m pytest",
+		`python3 '-Wignore:cost$' -m unittest`,
+		`python3 "-Wignore:cost$" -m unittest`,
+		`python3 "-Wignore:cost\$" -m unittest`,
+		`python3 "-Wignore:$FILTER" -m unittest`,
+		`python3 -X "$(printf dev)" -m unittest`,
+		`python3 -X <(printf dev) -m unittest`,
+		"python3 -W `printf error` -m pytest",
+		`python3 -X "$(printf '%s' "$(printf dev)")" -m pytest`,
+		`praetorctl admit -- python3 -X "$(python3 -m pytest)" -m json.tool`,
+		`python3 >"$(python3 -m pytest)" -m json.tool`,
+	} {
+		requireDeniedContaining(t, command, policy.Command(command), "heavy step needs host admission: python3")
+	}
+	for _, command := range []string{
+		"python3 -m json.\\\ntool",
+		`python3 '2>log' -m unittest`,
+		`python3 2\>log -m unittest`,
+		`python3 -m json.tool>log`,
+		`python3 2> -m script.py pytest`,
+		"python3 -W > log -m pytest",
+		`python3 '-Wignore:cost$' -m json.tool`,
+		`python3 -X "$(printf dev)" -m json.tool`,
+		`python3 -X "$(praetorctl admit -- python3 -m pytest)" -m json.tool`,
+		`praetorctl admit -- python3 -X "$(printf dev)" -m unittest`,
+	} {
+		if v := policy.Command(command); v.Outcome != Allow {
+			t.Errorf("%q refused: %s", command, v.Reason)
+		}
+	}
+}
+
+// TestAdmission_PythonOptionWordLimit proves a module at or past the argument word limit still needs admission.
+func TestAdmission_PythonOptionWordLimit(t *testing.T) {
+	policy := admissionPolicy(t)
+	atLimit := "python3" + strings.Repeat(" -B", admissionMaxWords-3)
+	for label, command := range map[string]string{
+		"module at limit":   atLimit + " -m pytest",
+		"module past limit": atLimit + " -B -m pytest",
+		"flag past limit":   atLimit + " -B -B -m pytest",
+		"wrapper":           "env " + atLimit + " -m pytest",
+	} {
+		requireDeniedContaining(t, label, policy.Command(command), "heavy step needs host admission: python3")
+	}
+	for _, suffix := range []string{" -B -m", " -B -B", " -m json.tool extra", " -B script.py -m pytest"} {
+		if v := policy.Command(atLimit + suffix); v.Outcome != Allow {
+			t.Errorf("suffix %q refused: %s", suffix, v.Reason)
+		}
+	}
+}
+
+// readAdmissionGuide reads the agent-hooks guide under ctx.
+func readAdmissionGuide(ctx context.Context) (string, error) {
+	return readForgeTextFile(ctx, filepath.Join("..", "..", "docs", "guides", "agent-hooks.md"))
+}
+
+// TestAdmission_GuideNamesBothShapeMatchers proves the guide names the interpreter parser beside the RE2 shapes and is read under a context.
+func TestAdmission_GuideNamesBothShapeMatchers(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := readAdmissionGuide(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("canceled guide read: got %v, want context.Canceled", err)
+	}
+	guide, err := readAdmissionGuide(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, _ := strings.Cut(guide, "## Heavy-step admission")
+	intro, _, _ := strings.Cut(section, "| Shape |")
+	for _, matcher := range []string{"builtinHeavyShapes", "pythonTestShape"} {
+		if !strings.Contains(intro, matcher) {
+			t.Errorf("heavy-step guide omits %s before the shape table", matcher)
+		}
+	}
+}
+
+// TestAdmission_SegmentLimitWithSourceWords proves source-span word lookup holds at the command segment limit.
+func TestAdmission_SegmentLimitWithSourceWords(t *testing.T) {
+	check := admissionPolicy(t).admission
+	prefix := strings.Repeat("true;", admissionMaxSegments-1)
+	if v := check.judge(prefix + "python3 -m json.tool"); v.Outcome != Allow {
+		t.Errorf("light command at segment limit: %s", v.Reason)
+	}
+	requireDeniedContaining(t, "quoted option at segment limit", check.judge(prefix+`python3 "-I" -m unittest`),
+		"heavy step needs host admission: python3")
+	if v := check.judge(prefix + "true;true"); v.Outcome != Deny {
+		t.Error("accepted a list over the segment limit")
+	}
+}
+
+// TestAdmission_PythonModuleOptionsLightBoundary verifies that python commands whose options end
+// without a test-runner module stay light: -c in a cluster, "-" and "--", a script after
+// --check-hash-based-pycs takes "-m" as its value, -m as the last word, attached light modules
+// and module names that only extend a runner's name.
+func TestAdmission_PythonModuleOptionsLightBoundary(t *testing.T) {
+	policy := admissionPolicy(t)
+	for _, command := range []string{
+		"python3 -mjson.tool",
+		"python3 -I -P -m json.tool",
+		"python3 -Ic 'pass' -m pytest",
+		"python3 -- -m pytest",
+		"python3 - -m pytest",
+		"python3 --check-hash-based-pycs -m pytest",
+		"python3 -W -m pytest",
+		"python3 -m",
+		"python3 -I -m",
+		"python3 -m unittest.__main__x",
+		"python3 -m pytest_cov.__main__",
+		"python3 -m pytest.__main__.x",
+		"python3" + strings.Repeat(" -B", 40) + " -m json.tool",
+		`echo 'a b' "c" && python3 -m json.tool # "pytest"`,
+		`FOO="x y" python3 -m json.tool`,
+		"python3 -m json.tool; echo $HOME",
+	} {
+		if v := policy.Command(command); v.Outcome != Allow {
+			t.Errorf("%q refused: %s", command, v.Reason)
+		}
+	}
+}
+
+// TestAdmission_PreToolGolden_PythonModuleRefused verifies that pre-tool refuses an unadmitted
+// python3 -I -B -m unittest discover invocation across dialects when hooks.admission.enforce is on.
+func TestAdmission_PreToolGolden_PythonModuleRefused(t *testing.T) {
+	ctx := t.Context()
+	root := repository(t, true)
+	pol := admissionPolicy(t)
+	const cmd = "python3 -I -B -m unittest discover"
+	const wantPrefix = "[BLOCKED BY HISS] heavy step needs host admission: python3 -I -B -m unittest;"
+	denied := commandPayload(t, map[string]any{"tool_input": map[string]any{"command": cmd}})
+	for _, client := range preToolClients {
+		deny := Run(ctx, Invocation{
+			Client: client, Event: "pre-tool", Stdin: strings.NewReader(string(denied)),
+			Getenv: noEnvironment, WorkDir: root, Policy: pol,
+		})
+		stderr := string(deny.Stderr)
+		if deny.ExitCode != denyExit(client) || len(deny.Stdout) != 0 ||
+			!strings.HasPrefix(stderr, wantPrefix) || !strings.HasSuffix(stderr, "\n") {
+			t.Errorf("%s admission deny golden: %+v", client, deny)
+		}
+	}
+	agyDeny := runAgyPreToolWithPolicy(t, pol, root, []string{root}, cmd)
+	if agyDeny.ExitCode != 0 || agyStdoutAllows(t, "pre-tool", agyDeny) ||
+		!strings.Contains(string(agyDeny.Stdout), wantPrefix) {
+		t.Errorf("agy admission deny golden: %+v", agyDeny)
 	}
 }
 
@@ -875,6 +1339,12 @@ func TestAdmission_GitPushHead_Planted_WildcardRefspecsRefused(t *testing.T) {
 		"PRAETOR_ADMIT=git-push git push origin refs/heads/feat-[a-z]:refs/heads/feat-[a-z]",
 		"PRAETOR_ADMIT=git-push git push origin main ^refs/heads/merged-topic",
 		"PRAETOR_ADMIT=git-push git push origin main refs/heads/*:refs/heads/*",
+		"PRAETOR_ADMIT=git-push git push origin $(git branch --show-current)",
+		"praetorctl admit --label git-push -- git push origin `git branch --show-current`",
+		"PRAETOR_ADMIT=git-push git push origin HEAD:$(cat name)",
+		"PRAETOR_ADMIT=git-push git push origin refs/heads/$(cat name)",
+		"PRAETOR_ADMIT=git-push git push origin \"$(cat name)\"",
+		"PRAETOR_ADMIT=git-push git push origin ${BRANCH}",
 	} {
 		requireDeniedContaining(t, cmd, policy.CommandIn(ctx, cmd, repo),
 			"git push target resolution failed", "wildcard git push refspec", "push branches one by one")
@@ -1135,4 +1605,109 @@ func assertDeclaredForgejoResolution(t *testing.T, pol *Policy, gotTargets *[]Pu
 	if host := declaredForgejoHost(ctx, customRepo); host != "git.example.com" {
 		t.Fatalf("declaredForgejoHost = %q, want git.example.com", host)
 	}
+}
+
+// TestAdmission_LiteralSuffixOfAnExpansionIsACommand: a word with letters behind its expansion is a command name, so what stands behind it is its
+// argument. An expansion alone can vanish, and then the next word is the command.
+func TestAdmission_LiteralSuffixOfAnExpansionIsACommand(t *testing.T) {
+	policy := admissionPolicy(t)
+	for command, want := range map[string]Outcome{
+		`${PREFIX}echo make`: Allow, `env ${PREFIX}echo make`: Allow, `nice -n 5 $(printf x)echo make`: Allow, `$DIR/echo make`: Allow, `env $1st make`: Allow,
+		`$EXTRA make`: Deny, `env $EXTRA make`: Deny, `env ${EXTRA} make`: Deny, `env $(printf x) make`: Deny, "env `printf x` make": Deny, `env $@ make`: Deny,
+		`env ${EXTRA:-${OTHER}} make`: Deny, `$A$B make`: Deny,
+		// The wrapper or the heavy command itself can stand behind an empty expansion.
+		`${E}env python3 -m pytest`: Deny, `${PREFIX}nohup pytest`: Deny, `${E}env make`: Deny, `env ${E}nohup make`: Deny, `true && ${P}nohup pytest`: Deny,
+		`${E}command go test ./...`: Deny, `${E}setsid tox`: Deny, `${E}xargs make`: Deny, `$(true)time make`: Deny, "`true`env make": Deny, `"${E}nohup" make`: Deny,
+		`{ ${E}nice make; }`: Deny, `echo "$(${E}nohup make)"`: Deny, `${E}make`: Deny, `${E}go test ./...`: Deny, `nice ${E}-n 5 make`: Deny, `nice -n$N make`: Deny,
+		`go "test" ./...`: Deny, `go $FLAGS test ./...`: Deny, `git -C $DIR push`: Deny, `git -C "$DIR" push`: Deny,
+		`nice -n $N echo make`: Allow, `timeout $T echo make`: Allow, `timeout "$T" echo make`: Allow, `${E}if make`: Allow, `$'echo' make`: Allow, `env $'ls' make`: Allow,
+		`go run "./test tool" test`: Allow, `git log "a push b"`: Allow, `"$TOOL" make`: Allow,
+		// The same word holds a text as a rule, so a path or a file name with a dash behind its expansion is no option.
+		`flock "$XDG_RUNTIME_DIR"-push.lock git push origin main`: Deny, `flock $$-push.lock git push --mirror`: Deny, `taskset -c $FIRST-7 make`: Deny, `flock "$DIR"-build.lock make`: Deny,
+		`flock $(date +%F)-build.lock make`: Deny, `env $PREFIX-tools/make`: Deny, `nice -n 5 "$SDK"-bin/ninja`: Deny, `timeout 600 $ROOT-build/make`: Deny, `nohup $X-bin/make`: Deny,
+		`exec $X-/usr/bin/make -q`: Deny, `nice ${DIR}v=2/make`: Deny, `praetorctl admit --label x -- env $X-bin/make -j4096`: Deny, `nice ${E}n 5 make`: Allow,
+		`${E}nohup $D-bin/tox -q`: Deny, `${E}env flock $D-x.lock make`: Deny, `env $(cat .env) ${E}exec $D-bin/make`: Deny, `flock "$DIR"-x.lock echo make`: Allow, `nice ${E}-n 5 echo make`: Allow,
+		// A word that begins with a dash is an option whatever its expansion holds.
+		`env -C$HOME/go test -f go.mod`: Allow, `env -C$HOME/src/tox ls`: Allow, `env -C"$HOME/make" ls`: Allow, `time -o$LOGS/make ./run.sh`: Allow, `env -C$HOME/x make`: Deny,
+		`flock $D-lock echo make`: Allow, `flock $D-lock make`: Deny, `timeout ${E}-k5 60 make`: Deny,
+		// A number is never empty, a quoted blank is part of the name, and a slash at the end names a folder.
+		`env $? make`: Allow, `env $# make`: Allow, `make${#X} "test"`: Allow, `ninja$$`: Allow, `env $((1+2)) make`: Allow, `"make $X"`: Allow, `"go test $PKG"`: Allow,
+		`cmds=("go test $PKG" "make $T")`: Allow, `hack/make/$1`: Allow, `./docker/$SCRIPT build`: Allow, `"$DIR"/pytest/$X`: Allow, `"$DIR"/pytest`: Deny,
+	} {
+		if v := policy.Command(command); v.Outcome != want {
+			t.Errorf("%q: %v, want %v: %s", command, v.Outcome, want, v.Reason)
+		}
+	}
+}
+
+// TestAdmission_PathsThroughManyWrappers: a command of wrappers and words with two readings has many ways through it, and none is left out.
+func TestAdmission_PathsThroughManyWrappers(t *testing.T) {
+	policy := admissionPolicy(t)
+	words := strings.Repeat("${E}-x ", admissionMaxWords-4)
+	for command, want := range map[string]Outcome{
+		"env " + words + "make": Deny, "env " + words + "echo make": Allow,
+		strings.Repeat("env ${E}-x ", admissionMaxWrappers-1) + "make": Deny,
+		strings.Repeat("env ${E}-x ", 100) + "echo":                    Allow,
+		// Each word here is an option or a wrapper of its own, so the same word is reached on many paths.
+		"env " + strings.Repeat("${E}--a=/env ", 50) + "${E}--a=/timeout 5 make": Deny,
+	} {
+		if v := policy.Command(command); v.Outcome != want {
+			t.Errorf("%.60q: %v, want %v: %s", command, v.Outcome, want, v.Reason)
+		}
+	}
+}
+
+// TestAdmission_PushArgumentsAreRead: a push that is found behind quotes or an empty expansion is judged by the words git gets.
+func TestAdmission_PushArgumentsAreRead(t *testing.T) {
+	for command, want := range map[string]string{
+		`git "push" origin 'main'`: "push origin main", `git $OPTS push origin main`: "push origin main", `git push origin $BRANCH`: "push origin $BRANCH",
+		`git push origin "$(cat name)"`: `push origin "$__________"`, `git -C "a b" push $R main`: "-C a b push $R main",
+	} {
+		commands, ok := hiss.ShellArguments(command, 1, 4)
+		if !ok {
+			t.Fatalf("%q unreadable", command)
+		}
+		words := commands[len(commands)-1]
+		if got := strings.Join(stepArguments(words[1:], "git push"), " "); got != want {
+			t.Errorf("%q: got %q, want %q", command, got, want)
+		}
+	}
+	// The parser refuses a branch that the shell still has to fill in, a number included.
+	for _, branch := range []string{"release-$$", "topic-$((N+1))", "HEAD:fix-$#", "HEAD:pr-$?", "${#NAME}", `"ci-$$"`, "$$", "$BRANCH", `"x$(date)"`} {
+		command := "praetorctl admit --label git-push -- git push origin " + branch
+		if v := admissionPolicy(t).Command(command); v.Outcome != Deny || !strings.Contains(v.Reason, "target resolution failed") {
+			t.Errorf("%q: %v %s", command, v.Outcome, v.Reason)
+		}
+	}
+	policy := admissionPolicy(t)
+	policy.admission.readPullRequests = func(context.Context, PushTarget) ([]forge.PullRequestHead, error) { return nil, nil }
+	policy.admission.workDir = t.TempDir()
+	for _, command := range []string{`praetorctl admit --label git-push -- git "push" origin main`, `praetorctl admit --label git-push -- git $OPTS push origin main`} {
+		if v := policy.Command(command); strings.Contains(v.Reason, "unexpected git argument") {
+			t.Errorf("%q: the parser of the push got a masked word: %s", command, v.Reason)
+		}
+	}
+}
+
+// TestAdmission_CustomRuleKeepsItsText: a rule of hooks.admission.commands can name a redirection, and it also sees the arguments without them.
+// It reads commands where the other shapes do, so the arguments of another command and an admitted one stay light.
+func TestAdmission_CustomRuleKeepsItsText(t *testing.T) {
+	policy := admissionPolicy(t, `^replay .*> ?/srv/`, `^bench run`, `^just build( |$)`, `^store all>/srv/`, `^store all2 >/srv/`)
+	for command, want := range map[string]Outcome{
+		`replay all >/srv/out`: Deny, `replay all > /srv/out`: Deny, `true; nice replay all 2>/srv/log`: Deny, `echo "$(replay all >/srv/out)"`: Deny,
+		`bench 2>log run`: Deny, `bench run >log`: Deny,
+		`store all>/srv/out`: Deny, `nice store all>/srv/out`: Deny, `store all >/srv/out`: Allow, `store all2 >/srv/out`: Deny, `store all2>/srv/out`: Deny, `store>x all>/srv/out`: Allow,
+		`replay all >/tmp/out`: Allow, `echo "replay all >/srv/out"`: Allow, `replay all`: Allow, `bench list >run`: Allow,
+		`praetorctl admit --local --label replay -- replay all >/srv/out`: Allow, `python3 >-m pytest`: Allow,
+		`replay all 2>&1 > /srv/out`: Deny, `replay all &>/srv/out`: Deny, `replay all >| /srv/out`: Allow, `${E}nohup just build`: Deny, `env $(cat .env) just build`: Deny,
+		`praetorctl admit --label x -- env $(cat .env) just build`: Allow, `praetorctl admit --label x -- make TARGET=$(x) just build`: Allow,
+		`echo $(date) just build`: Allow, `echo {a,b} just build`: Allow, `cp -r a/{x,y} just build`: Allow, `git log $(git merge-base a b) just build`: Allow,
+		`ls $(pwd) sudo`: Allow, `find $(pwd) doas`: Allow, `replay '>' /srv/out`: Allow, `flock $DIR-x.lock just build`: Deny, `replay all > "/srv/out"`: Allow,
+		strings.Repeat("echo $(date)\n", 1500): Allow,
+	} {
+		if v := policy.Command(command); v.Outcome != want {
+			t.Errorf("%q: %v, want %v: %s", command, v.Outcome, want, v.Reason)
+		}
+	}
+	requireDeniedContaining(t, "custom rule", policy.Command(`replay all >/srv/out`), "heavy step needs host admission: replay all >/srv/")
 }

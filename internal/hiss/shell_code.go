@@ -148,9 +148,29 @@ func (r *shellCodeReader) scanToken(text string, i int, code *strings.Builder) i
 	next := min(r.lex.step(text, i, code), len(text))
 	if r.words != nil {
 		part := r.lines[r.physical]
+		if r.words.arguments != nil && shellExpansionAt(text[i:], before, r.lex.top(), len(r.lex.stack) > depth) {
+			view := r.words.views[len(r.words.views)-1]
+			view.expand(text[i:], len(r.lex.stack) > depth, depth)
+		}
 		r.words.token(r.text[i:next], code.String()[length:], before, &r.lex, depth, r.physical, part.rawStart+i-part.start)
+		if len(r.lex.stack) < depth {
+			r.words.views[len(r.words.views)-1].closeExpansions(len(r.lex.stack))
+		}
 	}
 	return next
+}
+
+// shellExpansionAt distinguishes expansion openers from single-quoted, escaped and
+// trailing dollar signs. The lexer consumes an escape together with its next byte.
+func shellExpansionAt(text string, frame, after *shellFrame, opened bool) bool {
+	if opened {
+		return !shellLiteralQuote(after)
+	}
+	if !shellReadsCommands(frame) && frame.ctx != shellDouble {
+		return false
+	}
+	const parameterStarts = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_@*#?$!-"
+	return text[0] == '$' && len(text) > 1 && strings.IndexByte(parameterStarts, text[1]) >= 0
 }
 
 // maskLiterals replaces opaque source spans with word bytes in the lexer's view only.

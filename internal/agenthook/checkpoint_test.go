@@ -371,15 +371,40 @@ func TestEvaluateStopHonoursStopActiveOnASecondPass(t *testing.T) {
 	}
 }
 
+// lookupContext is a context whose deadline passes when ended is closed, and not by a clock.
+type lookupContext struct {
+	context.Context
+	ended chan struct{}
+}
+
+func (c lookupContext) Done() <-chan struct{} { return c.ended }
+
+func (c lookupContext) Err() error {
+	select {
+	case <-c.ended:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
 // slowRootLookup replaces the workspace root lookup with one that outlasts every deadline, as a
-// loaded Windows runner's git rev-parse did (#1386), for the rest of the test.
-func slowRootLookup(t *testing.T) {
+// loaded Windows runner's git rev-parse did (#1386), for the rest of the test. The context it
+// returns for a run ends when that run looks the root up. With a deadline of 100 ms a loaded host
+// had not read the input by then, and the run failed for another reason.
+func slowRootLookup(t *testing.T) func() context.Context {
 	t.Helper()
 	previous := resolveWorkspaceRoot
 	t.Cleanup(func() { resolveWorkspaceRoot = previous })
+	var ended chan struct{}
 	resolveWorkspaceRoot = func(ctx context.Context, _ []string, _ string) (string, error) {
+		close(ended)
 		<-ctx.Done()
 		return "", fmt.Errorf("resolve workspace root: exit status 1\n%w", ctx.Err())
+	}
+	return func() context.Context {
+		ended = make(chan struct{})
+		return lookupContext{t.Context(), ended}
 	}
 }
 
@@ -389,16 +414,12 @@ func slowRootLookup(t *testing.T) {
 func TestRunPostToolRootLookupPastTheDeadline(t *testing.T) {
 	root := repository(t, true)
 	_, getenv := buildStub(t, "python3")
-	slowRootLookup(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	post := Run(ctx, checkpointInvocation(t, "post-tool", root, getenv, []byte(`{}`)))
+	untilLookup := slowRootLookup(t)
+	post := Run(untilLookup(), checkpointInvocation(t, "post-tool", root, getenv, []byte(`{}`)))
 	if post.ExitCode != 0 || standardClockOutput(decodeStdout(t, post)) == "" || !strings.Contains(string(post.Stderr), "unavailable") {
 		t.Errorf("a root lookup past the deadline must degrade post-tool to a skip: %+v", post)
 	}
-	preCtx, preCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer preCancel()
-	pre := Run(preCtx, checkpointInvocation(t, "pre-tool", root, getenv, []byte(`{"tool_name":"Bash","tool_input":{"command":"git status"}}`)))
+	pre := Run(untilLookup(), checkpointInvocation(t, "pre-tool", root, getenv, []byte(`{"tool_name":"Bash","tool_input":{"command":"git status"}}`)))
 	if pre.ExitCode != 2 || !strings.Contains(string(pre.Stderr), "resolve workspace root") {
 		t.Errorf("pre-tool must stay fail-closed on the same lookup: %+v", pre)
 	}

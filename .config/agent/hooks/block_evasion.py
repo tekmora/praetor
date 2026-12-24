@@ -636,7 +636,7 @@ def audit_command(command_str: str) -> bool:
             )
             return False
 
-    return check_admission(command_str)
+    return check_admission(raw_command)
 
 
 # Host admission delegation to Go (`praetorctl admission-check`) when hooks.admission.enforce
