@@ -267,6 +267,28 @@ func TestWait_Boundary_CancelledContext(t *testing.T) {
 	}
 }
 
+// Boundary: a caller that cancels while the wait sleeps is told so, also when the budget ran out before the wait
+// resumed and the timer won.
+func TestWait_Boundary_CancelledAsTheBudgetEnds(t *testing.T) {
+	for name, want := range map[string]error{"cancelled": context.Canceled, "spent": context.DeadlineExceeded} {
+		var log bytes.Buffer
+		w, _ := waiter([]sentinel.HostStats{host(4, 50, 10)}, nil, 200*time.Millisecond, &log)
+		w.Poll = time.Hour
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		w.Sleep = func(_ context.Context, d time.Duration) error {
+			if errors.Is(want, context.Canceled) {
+				cancel()
+			}
+			time.Sleep(d + time.Millisecond)
+			return nil
+		}
+		if _, err := w.Wait(ctx, "gate"); !errors.Is(err, want) || !strings.Contains(err.Error(), "still held after") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
 // Positive and negative: limits systemd reads as intended pass; fractions, signs and missing
 // units fail.
 func TestLimitsCheck(t *testing.T) {

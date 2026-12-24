@@ -317,10 +317,10 @@ func TestGitWorkingTreeChanges_Boundary_ConfiguredExcludesFileWins(t *testing.T)
 	if changes := mustChanges(t, dir); len(changes) != 0 {
 		t.Fatalf("the configured excludes file was not honoured: %v", changes)
 	}
-	if got := defaultGlobalExcludes("/xdg", "/home/u"); got != filepath.Join("/xdg", "git", "ignore") {
+	if got := defaultGitUserFile("ignore", "/xdg", "/home/u"); got != filepath.Join("/xdg", "git", "ignore") {
 		t.Fatalf("XDG_CONFIG_HOME must win for the default, got %q", got)
 	}
-	if got := defaultGlobalExcludes("", ""); got != "" {
+	if got := defaultGitUserFile("ignore", "", ""); got != "" {
 		t.Fatalf("no XDG and no HOME must yield no default, got %q", got)
 	}
 	notAFile := t.TempDir()
@@ -329,7 +329,51 @@ func TestGitWorkingTreeChanges_Boundary_ConfiguredExcludesFileWins(t *testing.T)
 	if err := os.MkdirAll(filepath.Join(notAFile, ".config", "git", "ignore"), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if args := globalExcludesArgs(t.Context(), dir); args != nil {
+	if args := GitGlobalExcludesArgs(t.Context(), dir); args != nil {
 		t.Fatalf("a directory is not an excludes file, got %v", args)
+	}
+}
+
+// TestGitWorkingTreeChanges_Boundary_RepositoryExcludesFileWithATilde: a core.excludesFile of the
+// repository outranks the user's, and its tilde is expanded, as git status does it.
+func TestGitWorkingTreeChanges_Boundary_RepositoryExcludesFileWithATilde(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the sealed probe passes no HOME on Windows")
+	}
+	dir := statusRepo(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	writeStatusFile(t, home, "user-ignore", "*.swp\n")
+	writeStatusFile(t, home, "repo-ignore", "*.bak\n")
+	writeStatusFile(t, home, ".gitconfig", "[core]\n\texcludesFile = ~/user-ignore\n")
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(home, ".gitconfig"))
+	if _, err := RunGit(t.Context(), dir, "config", "core.excludesFile", "~/repo-ignore"); err != nil {
+		t.Fatal(err)
+	}
+	writeStatusFile(t, dir, "notes.bak", "kept\n")
+	writeStatusFile(t, dir, "notes.swp", "swap\n")
+	if changes := mustChanges(t, dir); len(changes) != 1 || !strings.Contains(changes[0], "notes.swp") {
+		t.Fatalf("want notes.swp alone, got %v", changes)
+	}
+}
+
+// TestRunGitProbe_Boundary_HomeBringsNoUserFiles: the sealed probe expands a tilde of the repository's
+// settings and still reads neither the default ignore file nor the default attributes file of the user.
+func TestRunGitProbe_Boundary_HomeBringsNoUserFiles(t *testing.T) {
+	dir := statusRepo(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	writeStatusFile(t, home, filepath.Join(".config", "git", "ignore"), "notes.swp\n")
+	writeStatusFile(t, home, filepath.Join(".config", "git", "attributes"), "* filter=canary\n")
+	writeStatusFile(t, dir, "notes.swp", "swap\n")
+	listed, err := RunGitProbe(t.Context(), dir, MaxCommandOutputBytes, "ls-files", "--others", "--exclude-standard")
+	if err != nil || !strings.Contains(string(listed.Stdout), "notes.swp") {
+		t.Fatalf("the default ignore file was read: %q, %v", listed.Stdout, err)
+	}
+	attribute, err := RunGitProbe(t.Context(), dir, MaxCommandOutputBytes, "check-attr", "filter", "--", "notes.swp")
+	if err != nil || !strings.Contains(string(attribute.Stdout), "filter: unspecified") {
+		t.Fatalf("the default attributes file was read: %q, %v", attribute.Stdout, err)
 	}
 }

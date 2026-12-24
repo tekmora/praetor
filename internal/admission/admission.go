@@ -221,7 +221,11 @@ func (w Waiter) waitHeld(ctx context.Context, label string, verdict Verdict, dea
 			return nil
 		}
 	}
-	return fmt.Errorf("admission %s: still held after %s (%s), refused", label, w.MaxWait, verdict.Reason)
+	cause := ctx.Err()
+	if cause == nil {
+		cause = context.DeadlineExceeded // the clock passed it before the context's timer did
+	}
+	return fmt.Errorf("admission %s: still held after %s (%s), refused: %w", label, w.MaxWait, verdict.Reason, cause)
 }
 
 // HostReader reads the live host through internal/sentinel; path names the disk sentinel reads. The count of

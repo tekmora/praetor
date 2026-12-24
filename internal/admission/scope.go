@@ -100,6 +100,9 @@ type Step struct {
 	InheritScope bool
 	// Landing tells the step, on an executor too, that it pushes or lands a change (LandingEnv).
 	Landing bool
+	// Automatic marks a remote step nobody asked to send: the bundle has to equal the checkout, and the
+	// step may not write into it.
+	Automatic bool
 }
 
 // Run runs the step in its own scope where the host offers scopes, and unscoped otherwise with

@@ -1,8 +1,9 @@
-# Admission for heavy local steps
+# Admission for heavy steps
 
 `praetorctl admit` holds a heavy step, such as a full gate, a race-detector test run or a
-large build, until an executor has the memory, swap and load headroom it asks for. It then runs the
-step in its own memory-limited systemd scope and exits with the step's own status. The policy and
+large build, until the selected host has enough headroom. It runs the step under the host's
+memory limits and exits with the step's own status, with one exception for [a step that writes
+into the checkout](#a-step-that-writes-into-the-checkout) of an executor. The policy and
 the scope live in `internal/admission/`, the host readings in `internal/sentinel/`, and the
 command in `cmd/standardsctl/admit.go`.
 
@@ -15,14 +16,160 @@ its limit die alone.
 ## Run a step
 
 ```sh
-PRAETOR_ADMIT_EXECUTORS=/path/to/executors.json praetorctl admit --label verify-all -- make verify-all
+PRAETOR_ADMIT_EXECUTORS=/path/to/executors.json praetorctl admit --label test -- make test lint
 praetorctl admit --local --label verify-all -- make verify-all
 ```
 
-Everything after `--` is the step. `PRAETOR_ADMIT_EXECUTORS` points to the remote inventory.
-Use `--local` or `PRAETOR_ADMIT_EXECUTOR=local` to select a Linux workstation. While the workstation
-is under a threshold, the command prints one
-line per reading and keeps waiting:
+Everything after `--` is the step. Set `PRAETOR_ADMIT_EXECUTORS` to the inventory path
+for remote runs. Select the workstation explicitly with `--local` or `PRAETOR_ADMIT_EXECUTOR=local`.
+
+## Where a step runs
+
+Admission sends a step automatically only when every word matches the tables below, the checkout holds
+exactly what is staged, and Git here has nothing that the executor would miss. Use the plain program
+name. Paths to programs, wrappers, assignments, shells and unknown words keep the step local. One
+wrapper is read through: `systemd-run --user --scope` with nothing but the options of the second table.
+On an executor the pod sets the limit and no user manager runs, so the step starts there without the
+scope. A step with a `$` stays local unless the scope has `--expand-environment=no`:
+`systemd-run` would replace the variable first. If the step comes back to the workstation, it runs in
+its scope. For example, `go test -c` prints
+`may need the workstation: go test; pass --remote to send it`.
+
+| Command | Accepted words after the command |
+| :--- | :--- |
+| `go test` | `-race`, `-short`, `-v`, `-failfast`, `-json`, `-benchmem`. With a value, `-count`, `-run`, `-skip`, `-timeout`, `-p`, `-parallel`, `-tags`, `-shuffle`, `-bench`, `-benchtime`. Optional package patterns. |
+| `go vet` | `-tags` with a value, optional package patterns; not `-json`, as for `go list` |
+| `go list` | `-deps`, `-tags` with a value, optional package patterns; `-json` and `-f` can print folders of the host they run on |
+| `golangci-lint run` | Optional package patterns |
+| `gofmt -l` | One or more tracked files or directories |
+| `cargo check`, `cargo clippy`, `cargo test` | No further words |
+| `npm test`, `pnpm test` | No further words |
+| `npm run`, `pnpm run` | One of `test`, `check`, `lint`, `typecheck`, `type-check`, `format:check`, `format-check` |
+| `python3 -m unittest` | Dotted test names and tracked test files, or `discover`, alone or with tracked folders. `-v`, `-q`, `-f`, `-b` and their long forms. With a value in the next word, `-s`, `-t`, `-p`, `-k`. |
+| `python3 FILE.py` | No further words, for a file named `test_*.py` or `*_test.py` |
+| `make` | One or more of `test`, `lint`, `vet`, `check`, `unit`, `fmt-check`. Optional `-j`, `-jN` for positive N, `-s`, `-k`. |
+
+The scope is read through with these options and values only:
+
+| Option of the scope | Accepted values |
+| :--- | :--- |
+| `--quiet`, `-q`, `--collect`, `-G`, `--expand-environment=no` | none |
+| `--unit=NAME` | letters, digits, `_` and `-`, at most 200 |
+| `--nice=N` | 0 to 19 |
+| `-p MemoryHigh=`, `-p MemoryMax=` | a whole number with `K`, `M`, `G` or `T`, up to six digits, or `infinity` |
+| `-p MemorySwapMax=` | the same, or `0` |
+| `-p TasksMax=` | a whole number, or `infinity` |
+| `-p CPUQuota=` | a whole percentage |
+| `-p CPUWeight=` | 1 to 10000, or `idle` |
+| `-p IOWeight=` | 1 to 10000 |
+
+`--property=NAME=VALUE` and `-pNAME=VALUE` are read the same way. Any other option or value leaves the
+scope in place, so the step stays local and runs as written: `systemd-run` may refuse such a value, a
+`--slice` brings the limits of that slice along, and a variable, folder or user changes the step.
+
+A scope with a bound that an executor would not hold the step to keeps it on the workstation too:
+`TasksMax`, `CPUQuota`, a `MemorySwapMax` other than `infinity`, or a `MemoryMax` below the step's
+`--memory-max`, which is what the pod of an executor enforces. No bound of a pod on swap, tasks or CPU
+time is known. The line names the property, and `--remote` refuses such a step with status 2.
+`MemoryHigh` throttles a step and caps nothing, and `CPUWeight` and `IOWeight` only share a busy host,
+so they do not keep it here.
+
+Write values as `-run X`, `-run=X` or `--run=X`. Flags can follow patterns, as in
+`go test ./... -run X`. Start in the checkout root or a staged directory. Package
+patterns start with `./` and name tracked directories. The only wildcard is a trailing `/...`,
+as in `./pkg/...` or `./...`. A directory can end in a slash, as in `gofmt -l ./pkg/`.
+Admission checks the path and passes the original arguments through unchanged.
+`python3` may be followed by `-B`.
+
+A Node step needs `package.json` and the lockfile of its manager in the current directory, both
+tracked: `package-lock.json` for npm, `pnpm-lock.yaml` for pnpm. The executor has no
+`node_modules`, so it installs the locked packages before the step, without their install
+scripts. The time counts against `--timeout`. A failed install ends the step with
+`installing the Node packages failed`, so it does not read as a finding of the check. An explicit
+`--remote` run of `test` or `run` installs in the same way; in a folder without the lockfile it
+says so and installs nothing.
+
+### Why a step stayed on the workstation
+
+- `go build` can leave an executable in the current directory, which the executor deletes after the step.
+- What a step reads cannot be told from its words: a Go test opens a file in `testdata`, a Make target includes `local.mk`. So one unstaged edit or one untracked file anywhere in the checkout keeps every step local. Files that Git ignores, also by your `core.excludesFile` at any level of the configuration, are not sent and not counted. Neither are line endings that `core.autocrlf` or `core.eol` changed on checkout: the executor gets those of the index.
+- A variable that sets up a build tool keeps every step local, since it is not sent and a test can start any of these tools. [These names](#variables-that-keep-a-step-local) count.
+- An executable bit or a symbolic link that differs from the index is an edit, also where `core.fileMode` or `core.symlinks` is off, except on Windows: the executor checks both out as staged.
+- The index or `HEAD` was written while Admission compared the checkout: what it compared is then not what it would send.
+- Git can skip edits to paths marked `assume-unchanged` or `skip-worktree`, so either flag keeps the step local.
+- A submodule keeps the step local, since the executor gets the name of its commit and none of its files.
+- Make needs the checkout root and the same tracked first match for `GNUmakefile`, `makefile`, or `Makefile` so both hosts select the same rules.
+- `pytest`, `uv` and `python3 -m pytest` depend on packages of a local environment. Send them with `--remote` when the executor has what they need.
+- The self test verb of a script often needs tools of the workstation, so `python3 FILE.py selftest` stays local.
+- A missing or untracked operand, a symbolic link or a path outside the checkout cannot be matched safely to the staged tree.
+- A Git clean, smudge or process filter that a tracked file selects, such as Git LFS, makes the file here another one than the index holds, and the executor gets what the index holds. It does not matter whether the repository or the user's own Git configuration defines the filter. `--remote` still works there and reports an `unknown` count.
+- An unreadable, changing, split, oversized or unmerged index prevents admission from preparing a reliable snapshot.
+- An attributes file that no bundle holds can convert a checkout, for example with `working-tree-encoding`, `eol` or `ident`: `.git/info/attributes`, your own file (`core.attributesFile`, else the default one), the system's, or a `.gitattributes` beside tracked files that is ignored. A line counts unless it only sets `diff`. `GIT_ATTR_SOURCE` and `attr.tree` move the source of attributes and count too.
+- A shallow or partial clone, a replace ref and `.git/info/grafts` give the executor another history or content, or leave the bundle without objects. The line names which of these states it is.
+- An executor gets `HEAD` with its history and the staged index: no other branch, tag, remote or stash, and none of your Git settings. Settings files of tools outside the checkout, such as a Cargo or npm configuration in your home folder or a `go.work` above the checkout, are neither sent nor checked. Admission cannot tell from the words whether a step reads one of these: run such a step with `--local`.
+
+Admission checks the checkout a second time when the bundle for the executor is ready. If it no longer
+holds exactly what is staged, if `HEAD` or the staged tree is not what the bundle holds, or if no
+snapshot can be made of it any more, such as during a merge with conflicts, the step runs on the
+workstation after all, and one line says so. A change that was staged while the step waited
+goes along.
+
+### Variables that keep a step local
+
+Admission sends an executor no variable of the workstation and no setting of `go env -w`. Such a
+setting counts like a variable of its name. Admission knows the names in this table and no others. Run
+a test that reads another one, such as a switch of its own, with `--local`, or it runs without it. An
+empty value counts too, except for the names of Make.
+
+Your own `ssh` configuration is the one way past this. `ssh` sends the variables that `SendEnv` names
+there and the values that `SetEnv` sets there, and the executor takes those that `AcceptEnv` of its
+`sshd` allows. Admission switches neither off. For `SendEnv` it cannot: `-o SendEnv=-NAME` on its
+command line is read before your file and removes nothing that the file adds, as `ssh -G` shows. A
+`SetEnv` on that command line would take the place of yours, but Admission passes none.
+
+| For | Names (a star stands for any rest, brackets for one character) |
+| :--- | :--- |
+| Go | `GO[A-Z0-9]*`, `GO_EXTLINK_ENABLED`, `CGO_*` |
+| Programs for C, C++ and Fortran, each also with HOST\_ or TARGET\_ in front, or with an underscore and more behind | `CC`, `CPP`, `CXX`, `AR`, `AS`, `LD`, `NM`, `FC`, `RANLIB`, `STRIP` |
+| Their settings | `GCC*`, `*FLAGS`, `*FLAGS_*`, `LDLIBS`, `LOADLIBES`, `CPATH`, `COMPILER_PATH`, `*INCLUDE_PATH`, `*LIBRARY_PATH`, `LD_*`, `DYLD_*`, `PKG_CONFIG*` |
+| Cargo and Rust | `CARGO_*`, `RUST*` |
+| Python | `PYTHON*` |
+| Node; npm and pnpm in any case | `NODE_*`, `npm_config_*`, `PNPM_*` |
+| Make | `MAKEFLAGS`, `GNUMAKEFLAGS`, `MAKEFILES`, when not empty |
+| Package scripts | `CI` |
+
+These do not count, because each only names a place or a proxy, or sets how much runs or what is
+printed, cached or reported:
+
+- `GOPATH`, `GOROOT`, `GOBIN`, `GOCACHE`, `GOMODCACHE`, `GOTMPDIR`, `GOMAXPROCS`, `GOMEMLIMIT`, `GOGC`, `GOPROXY`, `GOSUMDB`, `GOPRIVATE`, `GONOPROXY`, `GONOSUMDB`, `GOTELEMETRY`, `GOTELEMETRYDIR`, `GOTOOLCHAIN_INTERNAL_*`, `GOLANGCI_LINT_CACHE`
+- `CARGO_HOME`, `CARGO_TARGET_DIR`, `CARGO_BUILD_JOBS`, `CARGO_INCREMENTAL`, `CARGO_HTTP_PROXY`, `CARGO_TERM_*`, `RUSTUP_HOME`, `RUST_BACKTRACE`
+- `PYTHONDONTWRITEBYTECODE`, `PYTHONUNBUFFERED`, `PYTHONPYCACHEPREFIX`
+- `NODE_EXTRA_CA_CERTS`, `npm_config_cache`, `npm_config_proxy`, `npm_config_https_proxy`, `npm_config_noproxy`, `PNPM_HOME`
+- `GOFLAGS=-p=N` and `MAKEFLAGS=-jN` with nothing else in them
+
+### A step that writes into the checkout
+
+Nothing written on an executor comes back. The executor lists its copy of the checkout before the step
+and after it, and only the difference counts: a file that Git converted on the way there, such as a CRLF
+blob under `eol=lf`, is no write. Each listing is made of the files as they are, unconverted, in a
+repository of its own, so no flag, setting or exclude that the step left in the copy hides anything.
+Files that a `.gitignore` of the checkout names are left out. If a file was changed,
+added or removed, it says `the step wrote into the checkout`, and a step that was sent automatically fails
+with status 1 even if it succeeded itself. Run such a step with `--local`. A step sent with
+`--remote` keeps its own status and gets the line.
+
+`--remote` skips the word and path checks, not the check of the scope above. Admission reports that
+the executor receives HEAD and the staged index and counts the unstaged and untracked files left
+behind. Counts are `unknown` if Git cannot complete a bounded listing, and the unstaged count is
+`unknown` if an index flag hides paths. A snapshot refusal stops an explicit remote run.
+Use `--local` for steps that need workstation credentials, unstaged edits or
+persistent output. Neither mode changes the words of the step or inserts `env` before an
+assignment; on an executor a plain memory scope in front of it is left out. Combining `--remote` with `--local` or `--fallback=local` is an error.
+
+## Workstation admission
+
+While the workstation is under a threshold, the command prints one line per reading
+and keeps waiting.
 
 ```text
 19:04:05 admission wait verify-all on local (named): available 8.0 GiB < 12.0 GiB
@@ -149,7 +296,7 @@ Known limits of the local cap, each tracked for a follow-up change:
   dies while a step's grandchild keeps running outside a scope, the slot is free again
   while the grandchild still builds.
 
-A nested `praetorctl admit` inside a local step rechecks host headroom and runs in the
+A nested `praetorctl admit` inside a local step defaults to rechecking host headroom and running in the
 outer step’s scope using its slot. The child environment carries the lease holder’s PID in
 `PRAETOR_ADMIT_LOCAL_LEASE_PID`. Admission verifies that an ancestor with that PID holds
 a live local lease and that the start tick recorded in the lease matches the ancestor’s
@@ -220,10 +367,19 @@ GNU coreutils over SSH. Without a `knownHosts` line its SSH host key must alread
 workstation.
 
 Admission reads `/proc/loadavg`, `/proc/meminfo`, and the pod cgroup counters under
-`/sys/fs/cgroup/` (`memory.max`, `memory.current`, `cpu.max`, `cpu.pressure`) over SSH with a
+`/sys/fs/cgroup/` (`memory.max`, `memory.current`, `memory.stat`, `cpu.max`, `cpu.pressure`) over SSH with a
 two-second bound per executor. Free memory for ranking is the lesser of `MemAvailable` and
-`memory.max` minus `memory.current`; an unreadable cgroup file makes that executor unusable for
-the wait, named on the wait line. An executor that reports no swap at all (`SwapTotal` 0, as a
+`memory.max` minus the memory in use. `inactive_file` from `memory.stat` does not count as in use:
+it is file cache, such as warm build caches, that the kernel gives back on demand. It is taken off
+`memory.current` and off the sum of `anon`, `file`, `kernel` and `sock` from the same read of
+`memory.stat`, and the larger result counts. `memory.current` is read first, so cache that grows before
+the second read would make memory in use look free by the first result alone. The second leaves out a
+part of `memory.current`, such as swap cache no process maps, or hugetlb pages where the cgroup is
+mounted with `memory_hugetlb_accounting`. So growing cache can still show too much room, by no more
+than the smaller of its growth and that part. An unreadable
+cgroup file makes that executor unusable for the wait, named on the wait line; without a readable
+`memory.stat`, or with one that lacks a counter (`kernel` came with Linux 5.18), the whole of
+`memory.current` counts as used. An executor that reports no swap at all (`SwapTotal` 0, as a
 container on a swapless node does) skips the swap floor, and the admission line says so; an
 executor with swap keeps the floor. The node's load average counts every pod on the node, so it
 does not gate a remote executor: the pod's `cpu.pressure` does. The waiting cores (the `some
@@ -235,14 +391,20 @@ cores are the lesser of the inventory `cores` and the pod `cpu.max` quota (round
 1); one bound alone when the other is absent or `max`; neither bound refuses by name. Inventory
 order breaks exact ties. Failed probes and held executors are reported by name. When `--wait`
 expires without a choice, the command returns 75 and lists the final readings or probe errors.
-A missing or unreadable inventory fails with its setting or path.
+If remote execution needs an inventory and it is missing or unreadable, the error names the setting or path.
+
+Admission disables Git hooks, filesystem monitoring and lazy fetches while inspecting the checkout.
+It runs `git write-tree` on a private copy of the worktree's index so concurrent steps never
+compete for the live index lock. The copy is limited to 16 MiB and the tree operation to 15 seconds.
+An absent index gives an empty tree.
 
 The executor unpacks a Git bundle containing the exact HEAD and staged index tree into a per-run
 directory. Before the step starts the session reads the pod's `memory.max` and refuses unless it
 equals the step's `MemoryMax` byte for byte (`max`, a different value, or an unreadable file
 refuses by name and the step does not start). The step runs in the corresponding repository
 subdirectory with a detached HEAD and the staged changes visible. Unstaged and untracked files
-stay on the workstation. Remote steps are noninteractive and stream stdout and stderr back over SSH.
+stay on the workstation. The per-run directory, which is the root of the checkout, is private (0700),
+and so is the Git data in it. The checked out files and the step get the umask 022. Remote steps are noninteractive and stream stdout and stderr back over SSH.
 Build parallelism is `cores` divided by concurrent admitted steps on that executor (at least one
 job), passed as `MAKEFLAGS=-jN` and `GOMAXPROCS=N`; the admission line names the executor, core
 source, concurrent steps and jobs. Up to 256 lease lock files are scanned per executor, and a
@@ -266,9 +428,8 @@ workstation checkout or stdin.
 | `--poll` | `1m` | time between readings while held |
 | `--timeout` | `6h` | longest the step runs once admitted |
 
-A host exactly at a threshold is admitted. In named local mode a host that stays under one
-until `--wait` passes refuses the step with `still held after ...`. A failed local reading
-refuses the step at once.
+A host exactly at a threshold is admitted. A local or remote admission that exhausts
+`--wait` returns 75 without starting the step. A failed local reading refuses the step at once.
 
 ## Scope limits
 

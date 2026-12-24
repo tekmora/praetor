@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -112,8 +113,9 @@ func measuredExecutorCores(name string, listCores *int, cpuMax []byte) (int, str
 	}
 }
 
-// remoteExecutorHeadroom is min(MemAvailable, memory.max − memory.current); a bad cgroup read fails closed.
-func remoteExecutorHeadroom(name string, stats sentinel.HostStats, memoryMax, memoryCurrent []byte) (uint64, error) {
+// remoteExecutorHeadroom is min(MemAvailable, memory.max − use); a bad cgroup read fails closed. The use is what
+// memoryInUse makes of memory.current and memory.stat.
+func remoteExecutorHeadroom(name string, stats sentinel.HostStats, memoryMax, memoryCurrent, memoryStat []byte) (uint64, error) {
 	maxBytes, maxUnlimited, err := parseCgroupBytes(memoryMax)
 	if err != nil {
 		return 0, fmt.Errorf("executor %s: pod memory.max: %w", name, err)
@@ -122,20 +124,53 @@ func remoteExecutorHeadroom(name string, stats sentinel.HostStats, memoryMax, me
 	if err != nil || currentUnlimited {
 		return 0, fmt.Errorf("executor %s: pod memory.current: invalid cgroup counter", name)
 	}
+	use := memoryInUse(current, memoryStat)
 	cgroupFree := uint64(0)
 	if maxUnlimited {
 		cgroupFree = math.MaxUint64
-	} else if maxBytes >= current {
-		cgroupFree = maxBytes - current
+	} else if maxBytes >= use {
+		cgroupFree = maxBytes - use
 	}
 	return min(stats.RAMFreeBytes, cgroupFree), nil
 }
+
+// memoryInUse is memory.current without inactive_file: file cache the kernel gives back before it kills anything, so a
+// pod full of finished build caches is free. The two come from two files, memory.current first, and cache that grows
+// between the reads would make memory in use look free. So the same difference is taken inside one read of memory.stat as
+// well, and the larger one counts. That sum leaves out a part of memory.current, such as swap cache no process maps, or
+// hugetlb pages where the cgroup mount counts them; the first difference has it. So growing cache can still show too much
+// room, by no more than the smaller of its growth and that part. A memory.stat that lacks a counter leaves the whole of
+// memory.current in use.
+func memoryInUse(current uint64, memoryStat []byte) uint64 {
+	counters := map[string]uint64{}
+	for line := range strings.Lines(string(memoryStat)) {
+		name, value, _ := strings.Cut(strings.TrimSpace(line), " ")
+		if !slices.Contains(memoryUseCounters, name) {
+			continue
+		}
+		amount, err := strconv.ParseUint(value, 10, 64)
+		if err != nil || amount > math.MaxInt64/8 { // no sum of the counters overflows
+			return current
+		}
+		counters[name] = amount
+	}
+	if len(counters) != len(memoryUseCounters) {
+		return current
+	}
+	inactive := counters["inactive_file"]
+	counted := counters["anon"] + counters["file"] + counters["kernel"] + counters["sock"]
+	return max(current-min(current, inactive), counted-min(counted, inactive))
+}
+
+// memoryUseCounters are the counters of memory.stat that memoryInUse reads. kernel came with Linux 5.18; it holds the
+// compressed swap (zswap) too.
+var memoryUseCounters = []string{"anon", "file", "kernel", "sock", "inactive_file"}
 
 // remoteProbeCommand constructs the shell command for reading load, memory, and cgroup metrics on a remote host.
 func remoteProbeCommand() string {
 	return "timeout --kill-after=1s 2s sh -c '" +
 		`cgroup=${PRAETOR_ADMIT_CGROUP_DIR:-/sys/fs/cgroup}; ` +
-		`for f in /proc/loadavg /proc/meminfo "$cgroup/memory.max" "$cgroup/memory.current" "$cgroup/cpu.max" "$cgroup/cpu.pressure"; do` +
+		`for f in /proc/loadavg /proc/meminfo "$cgroup/memory.max" "$cgroup/memory.current" "$cgroup/cpu.max" "$cgroup/cpu.pressure" "$cgroup/memory.stat"; do` +
 		` cat "$f" 2>/dev/null || echo __MISSING__; echo ` + cgroupSectionEnd +
 		` done'`
 }
@@ -143,10 +178,10 @@ func remoteProbeCommand() string {
 // parseRemoteProbeSections splits probe output into sections for load, memory, and cgroup metrics.
 func parseRemoteProbeSections(out []byte) ([][]byte, error) {
 	chunks := bytes.Split(out, []byte(cgroupSectionEnd))
-	if len(chunks) < 7 {
+	if len(chunks) < 8 {
 		return nil, errorsMissing("remote probe output too short")
 	}
-	return chunks[:6], nil
+	return chunks[:7], nil
 }
 
 // parseCPUPressureSome reads the "some avg10=" share (percent of wall time some task of the pod waited for CPU) from

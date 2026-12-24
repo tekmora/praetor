@@ -51,8 +51,8 @@ func TestRunAdmit_FallbackBudgetAfterLongRemoteStep(t *testing.T) {
 	f.inventory(t, "late-evict")
 	start := time.Now()
 	t.Setenv(admission.LandingEnv, "") // a landing step stays one when it comes back
-	out, log, code := runAdmitCaptured(t, "--landing", "--wait", "1s", "--timeout", "1m", "--poll", "10ms", "--fallback", "local",
-		"--min-available-gib", "0", "--min-swap-free-gib", "0", "--max-load", "0", "--", "sh", "-c", `echo "planted-local $PRAETOR_ADMIT_LANDING"`)
+	out, log, code := f.automatic(t, `echo "planted-local $PRAETOR_ADMIT_LANDING"`, "--landing", "--wait", "1s", "--timeout", "1m", "--poll", "10ms",
+		"--fallback", "local", "--min-available-gib", "0", "--min-swap-free-gib", "0", "--max-load", "0")
 	elapsed := time.Since(start)
 	if _, err := os.Stat(ran); err != nil {
 		t.Fatalf("remote step never started: %v (exit %d, elapsed %s, stdout %q, log %q)", err, code, elapsed, out, log)
@@ -112,7 +112,7 @@ func TestParseAdmit_Negative_Refused(t *testing.T) {
 	}
 }
 
-// A Linux step asked to start under an impossible memory threshold waits and then refuses.
+// TestRunAdmit_Negative_UnderThresholdRefused checks that a spent local wait returns 75 without starting the step.
 func TestRunAdmit_Negative_UnderThresholdRefused(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("local admission requires Linux")
@@ -129,7 +129,7 @@ func TestRunAdmit_Negative_UnderThresholdRefused(t *testing.T) {
 		}
 		return
 	}
-	if err == nil || !strings.Contains(err.Error(), "still held") || strings.Contains(out, "step-ran") {
+	if exitCodeOf(err) != 75 || !strings.Contains(err.Error(), "still held") || strings.Contains(out, "step-ran") {
 		t.Fatalf("an under-threshold step was not refused: %v, output %q", err, out)
 	}
 }
@@ -158,7 +158,7 @@ func TestRunAdmit_RemoteHeadroomAndGateStatus(t *testing.T) {
 	f.inventory(t, "adequate", "best", "busy", "down")
 	for _, status := range []int{0, 3, 255} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
-			out, log, code := runAdmitCaptured(t, "--label", "gate-fixture", "--", "sh", "-ec", `
+			out, log, code := runAdmitCaptured(t, "--remote", "--label", "gate-fixture", "--", "sh", "-ec", `
 test "$(git rev-parse HEAD)" = "$1"
 test "$(git write-tree)" = "$2"
 test "$(cat file)" = staged
@@ -184,7 +184,7 @@ exit "$3"`, "gate", f.head, f.tree, fmt.Sprint(status), "argument with 'quotes' 
 func TestRunAdmit_RemoteTieUsesLoadPerCore(t *testing.T) {
 	f := newAdmitFixture(t)
 	f.inventory(t, "tie-small", "tie-large")
-	out, log, code := runAdmitCaptured(t, "--", "sh", "-c", `printf '%s' "$ADMIT_STUB_HOST"`)
+	out, log, code := runAdmitCaptured(t, "--remote", "--", "sh", "-c", `printf '%s' "$ADMIT_STUB_HOST"`)
 	if code != 0 || out != "tie-large" || !strings.Contains(log, "on tie-large") {
 		t.Fatalf("tie result: %d %q %q", code, out, log)
 	}
@@ -197,13 +197,13 @@ func TestRunAdmit_EmptyLocalCap(t *testing.T) {
 	t.Setenv(admitLocalLeaseEnv, "")
 	t.Setenv(admitBuilderLimitEnv, "")
 	f.inventory(t, "best")
-	out, log, code := runAdmitCaptured(t, "--", "true")
+	out, log, code := runAdmitCaptured(t, "--remote", "--", "true")
 	if code != 0 || out != "" || !strings.Contains(log, "admitted true on best") {
 		t.Fatalf("remote selection: exit %d, stdout %q, stderr %q", code, out, log)
 	}
 	f.assertClean(t)
 	f.inventory(t, "evict")
-	out, log, code = runAdmitCaptured(t, "--fallback=local", "--", "true")
+	out, log, code = f.automatic(t, "true", "--fallback=local")
 	if code == 0 || out != "" || !strings.Contains(log, "admission fallback") {
 		t.Fatalf("remote loss: exit %d, stdout %q, stderr %q", code, out, log)
 	}
@@ -219,7 +219,7 @@ func TestRunAdmit_RemoteRefusesDownAndHeldByName(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newAdmitFixture(t)
 			f.inventory(t, name)
-			out, log, code := runAdmitCaptured(t, "--wait", "150ms", "--", "sh", "-c", "echo ran")
+			out, log, code := runAdmitCaptured(t, "--remote", "--wait", "150ms", "--", "sh", "-c", "echo ran")
 			if code != 75 || out != "" || !strings.Contains(log, name) || !strings.Contains(log, "no remote executor admitted") {
 				t.Fatalf("refusal for %s: %d %q %q", name, code, out, log)
 			}
@@ -233,7 +233,7 @@ func TestRunAdmit_RemoteSlowExecutorDoesNotBlockHealthy(t *testing.T) {
 	f := newAdmitFixture(t)
 	f.inventory(t, "slow", "best")
 	start := time.Now()
-	out, log, code := runAdmitCaptured(t, "--wait", "8s", "--", "sh", "-c", `printf '%s' "$ADMIT_STUB_HOST"`)
+	out, log, code := runAdmitCaptured(t, "--remote", "--wait", "8s", "--", "sh", "-c", `printf '%s' "$ADMIT_STUB_HOST"`)
 	if code != 0 || out != "best" || !strings.Contains(log, "slow skipped: probe failed") || time.Since(start) >= 6*time.Second {
 		t.Fatalf("slow executor blocked a healthy peer: %d %q %q", code, out, log)
 	}
@@ -244,7 +244,7 @@ func TestRunAdmit_RemoteSlowExecutorDoesNotBlockHealthy(t *testing.T) {
 func TestRunAdmit_RemoteTimeoutCleansWorkspace(t *testing.T) {
 	f := newAdmitFixture(t)
 	f.inventory(t, "best")
-	out, log, code := runAdmitCaptured(t, "--timeout", "150ms", "--", "sh", "-c", "echo started; sleep 15")
+	out, log, code := runAdmitCaptured(t, "--remote", "--timeout", "150ms", "--", "sh", "-c", "echo started; sleep 15")
 	if code != 124 || out != "started\n" {
 		t.Fatalf("timeout: %d %q %q", code, out, log)
 	}
@@ -267,7 +267,7 @@ func TestRunAdmit_RemoteBuildParallelism(t *testing.T) {
 	if err := os.WriteFile(stale, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	out, log, code := runAdmitCaptured(t, "--", "sh", "-c", `printf "%s %s %s\n" "$(nproc)" "$MAKEFLAGS" "$GOMAXPROCS"`)
+	out, log, code := runAdmitCaptured(t, "--remote", "--", "sh", "-c", `printf "%s %s %s\n" "$(nproc)" "$MAKEFLAGS" "$GOMAXPROCS"`)
 	if code != 0 || out != "30 -j12 12\n" || !strings.Contains(log, "cores 12 from list and pod cpu.max; 1 concurrent step(s); -j12 GOMAXPROCS=12") {
 		t.Fatalf("one step parallelism: %d %q %q", code, out, log)
 	}
@@ -276,7 +276,7 @@ func TestRunAdmit_RemoteBuildParallelism(t *testing.T) {
 	}
 	assertNoAdmitLeaseFiles(t, leaseDir)
 	stopOther := startAdmitSubprocessLeaseHolder(t, "home")
-	out, log, code = runAdmitCaptured(t, "--", "sh", "-c", `printf "%s %s %s\n" "$(nproc)" "$MAKEFLAGS" "$GOMAXPROCS"`)
+	out, log, code = runAdmitCaptured(t, "--remote", "--", "sh", "-c", `printf "%s %s %s\n" "$(nproc)" "$MAKEFLAGS" "$GOMAXPROCS"`)
 	if code != 0 || out != "30 -j6 6\n" || !strings.Contains(log, "cores 12 from list and pod cpu.max; 2 concurrent step(s); -j6 GOMAXPROCS=6") {
 		t.Fatalf("two concurrent parallelism across processes: %d %q %q", code, out, log)
 	}
@@ -305,7 +305,7 @@ func TestRunAdmit_RemoteUnreadableLeaseDirectoryRefused(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	out, log, code := runAdmitCaptured(t, "--", "sh", "-c", "echo ran")
+	out, log, code := runAdmitCaptured(t, "--remote", "--", "sh", "-c", "echo ran")
 	if code != 1 || out != "" || !strings.Contains(log, "executor home: lease directory") {
 		t.Fatalf("unreadable lease directory: %d %q %q", code, out, log)
 	}
@@ -326,7 +326,7 @@ func TestRunAdmit_RemoteLeaseCapRefused(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	out, log, code := runAdmitCaptured(t, "--", "sh", "-c", "echo ran")
+	out, log, code := runAdmitCaptured(t, "--remote", "--", "sh", "-c", "echo ran")
 	if code != 1 || out != "" || strings.Contains(log, "admitted ") ||
 		!strings.Contains(log, "executor home: lease directory exceeds lock file limit") {
 		t.Fatalf("lease cap refusal: %d %q %q", code, out, log)
@@ -418,7 +418,7 @@ const completeProbeWait = "3s"
 func TestRunAdmit_RemoteNoCoresRefused(t *testing.T) {
 	f := newAdmitFixture(t)
 	f.inventoryRaw(t, `{"name":"no-cores","ssh_host":"no-cores","ssh_user":"fixture","workspace_root":"`+f.root+`","memory_gib":64,"class":"cpu-offload"}`)
-	out, log, code := runAdmitCaptured(t, "--wait", completeProbeWait, "--", "sh", "-c", "echo ran")
+	out, log, code := runAdmitCaptured(t, "--remote", "--wait", completeProbeWait, "--", "sh", "-c", "echo ran")
 	if code != 75 || out != "" || !strings.Contains(log, "executor no-cores: no core count (list cores missing, cpu.max unlimited)") {
 		t.Fatalf("no cores: %d %q %q", code, out, log)
 	}
@@ -435,7 +435,7 @@ func TestRunAdmit_RemoteBadMemoryRefused(t *testing.T) {
 		t.Run(tc.host, func(t *testing.T) {
 			f := newAdmitFixture(t)
 			f.inventory(t, tc.host)
-			out, log, code := runAdmitCaptured(t, "--poll", "10ms", "--", "sh", "-c", "echo ran")
+			out, log, code := runAdmitCaptured(t, "--remote", "--poll", "10ms", "--", "sh", "-c", "echo ran")
 			if code != 1 || out != "" || !strings.Contains(log, tc.want) {
 				t.Fatalf("bad memory (%s): %d %q %q", tc.host, code, out, log)
 			}
@@ -455,7 +455,7 @@ func TestRunAdmit_RemoteEvictionAndFallback(t *testing.T) {
 	}
 	f := newAdmitFixture(t)
 	f.inventory(t, "best")
-	out, log, code := runAdmitCaptured(t, "--fallback", "local", "--", "sh", "-c", "exit 143")
+	out, log, code := f.automatic(t, "exit 143", "--fallback", "local")
 	if code != 143 || out != "" || strings.Contains(log, "lost the step mid-run") || strings.Contains(log, "admission fallback") {
 		t.Fatalf("completed step 143: %d %q %q", code, out, log)
 	}
@@ -467,11 +467,11 @@ func assertEvictionAndLocalFallback(t *testing.T, host string) {
 	t.Helper()
 	f := newAdmitFixture(t)
 	f.inventory(t, host)
-	out, log, code := runAdmitCaptured(t, "--", "sh", "-c", "echo ran")
+	out, log, code := runAdmitCaptured(t, "--remote", "--", "sh", "-c", "echo ran")
 	if code == 0 || !strings.Contains(log, "executor "+host+" lost the step mid-run (evicted or unreachable)") || strings.Contains(out, "ran") {
 		t.Fatalf("eviction (%s) without fallback: %d %q %q", host, code, out, log)
 	}
-	out, log, code = runAdmitCaptured(t, "--fallback", "local", "--min-available-gib", "0", "--min-swap-free-gib", "0", "--max-load", "0", "--", "sh", "-c", "echo planted-local")
+	out, log, code = f.automatic(t, "echo planted-local", "--fallback", "local", "--min-available-gib", "0", "--min-swap-free-gib", "0", "--max-load", "0")
 	if runtime.GOOS != "linux" {
 		assertLocalPlatformRefusal(t, out, log, code)
 		return
@@ -485,7 +485,7 @@ func assertEvictionAndLocalFallback(t *testing.T, host string) {
 func TestRunAdmit_RemoteHeadroomUsesPodCgroup(t *testing.T) {
 	f := newAdmitFixture(t)
 	f.inventory(t, "headroom", "unreadable-cgroup")
-	out, log, code := runAdmitCaptured(t, "--wait", completeProbeWait, "--", "sh", "-c", "echo ran")
+	out, log, code := runAdmitCaptured(t, "--remote", "--wait", completeProbeWait, "--", "sh", "-c", "echo ran")
 	if code != 75 || out != "" || !strings.Contains(log, "headroom held: available 6.0 GiB < 12.0 GiB") ||
 		!strings.Contains(log, "unreadable-cgroup skipped: probe failed: \"executor unreadable-cgroup: pod cgroup counters unreadable\"") {
 		t.Fatalf("pod headroom hold: %d %q %q", code, out, log)
@@ -538,7 +538,7 @@ func runRemoteCancellationCase(t *testing.T, f *admitFixture, executor string) {
 	marker := filepath.Join(t.TempDir(), "started")
 	done := make(chan remoteCancelPoll, 1)
 	go func() { done <- pollRemoteCancelMarker(marker, cancel, time.Sleep) }()
-	out, log, code := runAdmitCaptured(t, "--", "sh", "-c", `: > "$1"; exec sleep 15`, "step", marker)
+	out, log, code := runAdmitCaptured(t, "--remote", "--", "sh", "-c", `: > "$1"; exec sleep 15`, "step", marker)
 	assertRemoteCancelOutcome(t, executor, <-done, code, out, log)
 	f.assertClean(t)
 }
@@ -578,7 +578,7 @@ const admitSignalMarkerEnv = "ADMIT_TEST_SSH_READY"
 func TestRunAdmit_RemoteSignalClosesLease(t *testing.T) {
 	if os.Getenv(admitSignalMarkerEnv) != "" {
 		ctx := admission.WithLocalLeaseTempRoot(t.Context(), os.Getenv("ADMIT_FIXTURE_TEMP_ROOT"))
-		if err := dispatchCommandFrom(ctx, "admit", []string{"--", "true"}); err != nil {
+		if err := dispatchCommandFrom(ctx, "admit", []string{"--remote", "--", "true"}); err != nil {
 			os.Exit(commandExitCode(os.Stderr, err))
 		}
 		t.Fatal("signalled admit returned success")
@@ -638,19 +638,19 @@ func TestRunAdmit_CyclomaticLimit(t *testing.T) {
 	t.Fatal("runAdmit declaration missing")
 }
 
-// TestRunAdmit_ExecutorModeIsExplicit proves that remote execution requires an explicit inventory path or local flag, refusing unset configurations.
+// TestRunAdmit_ExecutorModeIsExplicit checks the inventory requirement for forced remote runs and both local selectors.
 func TestRunAdmit_ExecutorModeIsExplicit(t *testing.T) {
 	admitStubTools(t)
 	t.Setenv(admitExecutorEnv, "")
 	t.Setenv(admitExecutorsEnv, "")
 	step := []string{"--min-available-gib", "0", "--min-swap-free-gib", "0", "--max-load", "0", "--", "sh", "-c", "echo planted-local"}
-	out, log, code := runAdmitCaptured(t, step...)
+	out, log, code := runAdmitCaptured(t, append([]string{"--remote"}, step...)...)
 	if code != 1 || out != "" || !strings.Contains(log, admitExecutorsEnv) {
 		t.Fatalf("missing list: %d %q %q", code, out, log)
 	}
 	missing := filepath.Join(t.TempDir(), "unreadable.json")
 	t.Setenv(admitExecutorsEnv, missing)
-	out, log, code = runAdmitCaptured(t, step...)
+	out, log, code = runAdmitCaptured(t, append([]string{"--remote"}, step...)...)
 	if code != 1 || out != "" || !strings.Contains(log, missing) {
 		t.Fatalf("unreadable list: %d %q %q", code, out, log)
 	}
@@ -701,13 +701,22 @@ func runAdmitCaptured(t *testing.T, args ...string) (stdout, stderr string, code
 }
 
 type admitFixture struct {
-	root, head, tree string
+	root, head, tree, bin string
+}
+
+// automatic stages the fixture's edits, installs body as cargo and runs "cargo test", a step admission sends without --remote.
+func (f admitFixture) automatic(t *testing.T, body string, flags ...string) (string, string, int) {
+	t.Helper()
+	writeAdmitExecutable(t, f.bin, "cargo", "#!/bin/sh\n"+body+"\n")
+	admitFixtureGit(t, ".", "add", "--all", ":/")
+	return runAdmitCaptured(t, append(flags, "--", "cargo", "test")...)
 }
 
 // newAdmitFixture sets up a temporary Git repository and mock environment for testing remote admission workflows.
 func newAdmitFixture(t *testing.T) admitFixture {
 	t.Helper()
-	admitStubTools(t)
+	clearToolVariables(t)
+	bin := admitStubTools(t)
 	for _, tool := range []string{"git", "timeout", "head", "mktemp"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skipf("fake executor requires %s: %v", tool, err)
@@ -715,6 +724,7 @@ func newAdmitFixture(t *testing.T) admitFixture {
 	}
 	t.Setenv(admitExecutorEnv, "")
 	t.Setenv(admitLocalLeaseEnv, "")
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir()) // the excludes file of whoever runs the test would hide files of a fixture
 	root := filepath.Join(t.TempDir(), "remote 'workspace'")
 	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a directory the test writes files into needs the owner execute bit; 0o700 is least privilege
 	if err := os.Mkdir(root, 0o700); err != nil {
@@ -739,7 +749,7 @@ func newAdmitFixture(t *testing.T) admitFixture {
 	writeFixtureFile(t, work, "file", "unstaged\n")
 	writeFixtureFile(t, work, "untracked", "untracked\n")
 	t.Chdir(work)
-	return admitFixture{root: root, head: head, tree: tree}
+	return admitFixture{root: root, head: head, tree: tree, bin: bin}
 }
 
 // admitFixtureGit executes a Git command within the fixture directory using an isolated environment.
@@ -767,7 +777,7 @@ func admitFixtureEnvironment() []string {
 }
 
 // admitStubTools installs mock executables for SSH, systemd, and system tools into the test environment's PATH.
-func admitStubTools(t *testing.T) {
+func admitStubTools(t *testing.T) string {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("fake SSH and systemd-run require POSIX execution")
@@ -795,6 +805,7 @@ func admitStubTools(t *testing.T) {
 	previous := rootCtx
 	t.Cleanup(func() { rootCtx = previous })
 	rootCtx = admission.WithLocalLeaseTempRoot(ctx, fixtureTmp)
+	return bin
 }
 
 // writeAdmitExecutable writes an executable script into the specified directory with 0700 permissions.
@@ -871,7 +882,7 @@ stub_probe() {
     printf '__PRAETOR_CGROUP_END__\n'
     printf 'MemTotal: 67108864 kB\nMemAvailable: %s kB\nSwapTotal: 33554432 kB\nSwapFree: 33554432 kB\n' "$available"
     printf '__PRAETOR_CGROUP_END__\n'
-    for f in "$cgroup/memory.max" "$cgroup/memory.current" "$cgroup/cpu.max" "$cgroup/cpu.pressure"; do
+    for f in "$cgroup/memory.max" "$cgroup/memory.current" "$cgroup/cpu.max" "$cgroup/cpu.pressure" "$cgroup/memory.stat"; do
         cat "$f" 2>/dev/null || echo __MISSING__
         printf '__PRAETOR_CGROUP_END__\n'
     done

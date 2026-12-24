@@ -41,15 +41,19 @@ func TestAdmitLanding_TellsTheRemoteStep(t *testing.T) {
 	t.Setenv(admission.LandingEnv, "")
 	t.Setenv(admission.PushLabelEnv, "")
 	f.inventory(t, "best")
-	for want, flags := range map[string][]string{"landing=no\n": nil, "landing=1\n": {"--landing"}} {
+	for want, flags := range map[string][]string{"landing=no\n": {"--remote"}, "landing=1\n": {"--remote", "--landing"}} {
 		out, log, code := runAdmitCaptured(t, append(flags, "--", "sh", "-c", `echo "landing=${PRAETOR_ADMIT_LANDING:-no}"`)...)
 		if code != 0 || out != want || !strings.Contains(log, " on best: ") {
 			t.Errorf("want %q: exit %d, %q, %q", want, code, out, log)
 		}
 	}
+	// Sent without --remote as well, since the step is on the list.
+	if out, log, code := f.automatic(t, `echo "landing=${PRAETOR_ADMIT_LANDING:-no}"`, "--landing"); code != 0 || out != "landing=1\n" || !strings.Contains(log, " on best: ") {
+		t.Errorf("a listed step: exit %d, %q, %q", code, out, log)
+	}
 	bin := t.TempDir()
 	writeAdmitExecutable(t, bin, "a=b", "#!/bin/sh\necho \"ran $1 $PRAETOR_ADMIT_LANDING\"\nexit 7\n")
-	if out, log, code := runAdmitCaptured(t, "--landing", "--", filepath.Join(bin, "a=b"), "x y"); code != 7 || out != "ran x y 1\n" {
+	if out, log, code := runAdmitCaptured(t, "--remote", "--landing", "--", filepath.Join(bin, "a=b"), "x y"); code != 7 || out != "ran x y 1\n" {
 		t.Errorf("a program with an equals sign in its path: exit %d, %q, %q", code, out, log)
 	}
 	f.assertClean(t)
