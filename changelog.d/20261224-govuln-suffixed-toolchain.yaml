@@ -1,0 +1,4 @@
+type: fixed
+title: '`praetorctl security govuln`, the pre-push security job and the gate no longer pass a Go toolchain whose version carries a suffix, such as go1.27.1-X:nodwarf5, with every standard library advisory dropped. The scan runs against the release before the suffix and names it; a version with no release, such as a development build, is no verdict and stops the push: run the gate under a released toolchain, for example with GOTOOLCHAIN=go1.x.y'
+issue: '#1038'
+breaking: true

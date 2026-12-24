@@ -5,7 +5,8 @@
 package govuln
 
 // The streams under testdata/scan are govulncheck v1.8.0's own JSON output (-scan symbol
-// -format json) for three scratch modules requiring golang.org/x/text v0.3.7, scanned against
+// -format json; go_version is set to the release go1.27.1, the recording toolchain having
+// carried a suffix, #1038) for three scratch modules requiring golang.org/x/text v0.3.7, scanned against
 // testdata/vulndb, which holds GO-2022-1059 (CVE-2022-32149) as the Go vulnerability database
 // publishes its affected range and symbols: symbol.stream calls
 // language.ParseAcceptLanguage, package.stream imports golang.org/x/text/language and calls
@@ -32,9 +33,21 @@ type call struct {
 	args []string
 }
 
-// stubRunner answers every command with out and err and records it.
+// testRelease is the Go toolchain the stubbed scans run under.
+const testRelease = "go1.27.1"
+
+// versionProbe reports whether the command is the gate's `go env GOVERSION`.
+func versionProbe(name string, args []string) bool {
+	return name == "go" && slices.Equal(args, []string{"env", "GOVERSION"})
+}
+
+// stubRunner answers the gate's version probe with testRelease, and every other command, the
+// scans, with out and err, recording each.
 func stubRunner(out string, err error, calls *[]call) Runner {
 	return func(_ context.Context, _, name string, args ...string) (string, error) {
+		if versionProbe(name, args) {
+			return testRelease, nil
+		}
 		*calls = append(*calls, call{name: name, args: args})
 		return out, err
 	}

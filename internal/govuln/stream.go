@@ -35,6 +35,7 @@ type scanConfig struct {
 	ScannerVersion  string `json:"scanner_version"`
 	ScanLevel       string `json:"scan_level"`
 	ScanMode        string `json:"scan_mode"`
+	GoVersion       string `json:"go_version"`
 }
 
 // osvEntry is the part of an OSV entry the gate reads: the other names of the advisory, so a
@@ -64,6 +65,7 @@ type frame struct {
 // each advisory and the advisories' other names.
 type scanResult struct {
 	scanner    string
+	goVersion  string // the Go version the scanner reports it matched the standard library against
 	configured bool
 	findings   map[string]rawFinding
 	aliases    map[string][]string
@@ -121,6 +123,7 @@ func (r *scanResult) configure(c *scanConfig) error {
 			ErrScanIncomplete, c.ScanLevel, c.ScanMode)
 	}
 	r.scanner = strings.TrimSpace(c.ScannerName + " " + c.ScannerVersion)
+	r.goVersion = c.GoVersion
 	r.configured = true
 	return nil
 }

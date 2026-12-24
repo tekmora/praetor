@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -46,6 +47,8 @@ func fakeRunner(recorded *[]recordedCommand, out string, err error) commandRunne
 				return "1\n", nil
 			case "CC":
 				return "gcc\n", nil
+			case "GOVERSION":
+				return testGoRelease, nil
 			}
 		}
 		// Package-aware stages list before running their tool. Unless the case fails every
@@ -66,10 +69,24 @@ func fakeRunner(recorded *[]recordedCommand, out string, err error) commandRunne
 	}
 }
 
+// testGoRelease is the toolchain version the fake runners report to the vulnerability gate.
+const testGoRelease = "go1.27.1"
+
+// answerGoVersion answers the vulnerability gate's `go env GOVERSION` with testGoRelease, the
+// version cleanGovulnStream reports, and hands every other command to run.
+func answerGoVersion(run commandRunner) commandRunner {
+	return func(ctx context.Context, dir, name string, args ...string) (string, error) {
+		if name == "go" && slices.Equal(args, []string{"env", "GOVERSION"}) {
+			return testGoRelease, nil
+		}
+		return run(ctx, dir, name, args...)
+	}
+}
+
 // cleanGovulnStream is the stream govulncheck v1.8.0 prints for a symbol scan that finds nothing:
 // its configuration alone.
 const cleanGovulnStream = `{"config": {"protocol_version": "v1.0.0", "scanner_name": "govulncheck", ` +
-	`"scanner_version": "v1.8.0", "scan_level": "symbol", "scan_mode": "source"}}`
+	`"scanner_version": "v1.8.0", "go_version": "go1.27.1", "scan_level": "symbol", "scan_mode": "source"}}`
 
 // testInvocations returns only the race-detector runs, filtering out the toolchain
 // capability probe the stage performs first. The probe is part of the stage, not a
@@ -518,6 +535,8 @@ func assertScannerRestore(t *testing.T, pinned bool, scanner scannerRestoreCase)
 	}
 }
 
+// The security stage runs both scanners with the pinned configuration, fails when one is missing, reports a finding or lacks
+// that configuration, and does not apply without a Go module. A dry run starts neither.
 func TestRunSecurityStage_3D(t *testing.T) {
 	ctx := context.Background()
 
@@ -526,7 +545,7 @@ func TestRunSecurityStage_3D(t *testing.T) {
 	goDir := newGoModuleDir(t)
 	writeFile(t, filepath.Join(goDir, GosecConfigFile), "{\"global\":{}}\n")
 	cfg, recorded := newTestConfig(t, goDir, false)
-	cfg.run = func(ctx context.Context, dir, name string, args ...string) (string, error) {
+	cfg.run = answerGoVersion(func(ctx context.Context, dir, name string, args ...string) (string, error) {
 		*recorded = append(*recorded, recordedCommand{dir: dir, name: name, args: args})
 		switch name {
 		case "go":
@@ -535,7 +554,7 @@ func TestRunSecurityStage_3D(t *testing.T) {
 			return cleanGovulnStream, nil
 		}
 		return "", nil
-	}
+	})
 	if _, err := runSecurityStage(ctx, cfg); err != nil {
 		t.Fatalf("security stage failed: %v", err)
 	}

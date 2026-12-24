@@ -75,6 +75,7 @@ func TestGoSecurityCacheMiss(t *testing.T) {
 	}
 }
 
+// checkSecurityStageCacheRetry runs the security stage with a build cache miss in the first call of command and wants one retry.
 func checkSecurityStageCacheRetry(t *testing.T, command string) {
 	t.Helper()
 	dir := securityModule(t, "")
@@ -84,7 +85,8 @@ func checkSecurityStageCacheRetry(t *testing.T, command string) {
 	base := govulnScanner(t, dir, "module", nil)
 	calls := 0
 	cfg.run = func(ctx context.Context, dir, name string, args ...string) (string, error) {
-		if name == command {
+		// The vulnerability gate's `go env` probe is another go command, not the retried one.
+		if name == command && args[0] != "env" {
 			calls++
 			if calls == 1 {
 				return gateCacheMiss, errors.New("exit status 1")

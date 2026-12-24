@@ -1222,8 +1222,26 @@ Covered advisories and unused statements print on stdout, failures on stderr:
 
 ```text
 govuln: GO-2022-1059: golang.org/x/text/language.ParseAcceptLanguage is called (fixed in v0.3.8); no VEX statement covers a called symbol: update golang.org/x/text or stop calling it
-govuln: FAIL: govulncheck v1.8.0, symbol scan: 1 advisories present, 1 failing, 0 covered by security/vex/go.openvex.json
+govuln: FAIL: govulncheck v1.8.0, symbol scan: 1 advisories present, 1 failing, 0 covered by security/vex/go.openvex.json; standard library go1.27.1
 ```
+
+**The Go release the standard library is matched against.** govulncheck reads the Go version
+from `GOVERSION`, else from `go env GOVERSION`, and when it cannot parse it, it reports no
+standard library advisory and no error. A distribution toolchain such as `go1.27.1-X:nodwarf5`
+is such a version, and the gate passed under it (#1038). The gate therefore reads
+`go env GOVERSION` in each module, removes a suffix that follows the release (`-`, space or tab,
+as Go itself does), hands the release to govulncheck through `GOVERSION` and names it at the end
+of the summary:
+
+```text
+standard library go1.27.1, the release of toolchain go1.27.1-X:nodwarf5
+```
+
+A version with no released Go in it, such as a `devel` build, is no verdict (exit 2); run the
+gate under a released toolchain, for example with `GOTOOLCHAIN=go1.x.y`. The same holds when
+govulncheck reports another version than the release it was given. A `GOVERSION` set in the
+environment is replaced. The gate-run stage names the release with every verdict, a clean one
+included. Code: [`internal/govuln/release.go`](https://github.com/tekmora/praetor/blob/main/internal/govuln/release.go).
 
 The document lives at `security.go_vex` in `.standards.yaml`, `security/vex/go.openvex.json` by
 default (`config.RepositoryGoVEXPath` in
@@ -1363,7 +1381,7 @@ replays such a finding, without and with a statement.
 
 In `gate run` the document is a subtractive input, like the debt baseline: it must be a tracked,
 regular file ([A receipt certifies only a working tree that matches HEAD](#a-receipt-certifies-only-a-working-tree-that-matches-head)).
-A clean scan leaves the stage reason empty; advisories a statement covers are named in it, so the
+The stage reason of a clean scan names the Go release alone; advisories a statement covers are named in it too, so the
 signed stage output records each waiver. The same check runs in the pre-push `security` job of the
 `lefthook.yml` adoption writes (`govulnGateArgs` in
 [`internal/adopt/hooks.go`](https://github.com/cordanaLLM/praetor/blob/main/internal/adopt/hooks.go))

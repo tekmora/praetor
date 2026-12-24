@@ -32,6 +32,8 @@ func govulnScanner(t *testing.T, dir, stream string, scanErr error) commandRunne
 			return string(data), scanErr
 		case name == "go" && slices.Contains(args, "list"):
 			return dir + "\n", nil
+		case name == "go" && slices.Equal(args, []string{"env", "GOVERSION"}):
+			return testGoRelease, nil
 		}
 		return "", nil
 	}
@@ -94,6 +96,54 @@ func TestRunSecurityStage_Positive_CoveredAdvisoryIsRecorded(t *testing.T) {
 		if !strings.Contains(msg, want) {
 			t.Errorf("message %q does not name %q", msg, want)
 		}
+	}
+}
+
+// gateUnder runs the vulnerability gate over a module with the document vex, under a toolchain that reports version. The scanner
+// answers with the recorded stream, or finds nothing where stream is empty.
+func gateUnder(t *testing.T, version, stream, vex string) (string, error) {
+	t.Helper()
+	dir := securityModule(t, vex)
+	cfg, _ := newTestConfig(t, dir, false)
+	answer := func(context.Context, string, string, ...string) (string, error) { return cleanGovulnStream, nil }
+	if stream != "" {
+		answer = govulnScanner(t, dir, stream, nil)
+	}
+	cfg.run = func(ctx context.Context, at, command string, args ...string) (string, error) {
+		if command == "go" && slices.Equal(args, []string{"env", "GOVERSION"}) {
+			return version, nil
+		}
+		return answer(ctx, at, command, args...)
+	}
+	return runGoVulnerabilityGate(t.Context(), cfg, goModule{dir: dir})
+}
+
+// The stage message names the Go release the advisories were matched against, whether the scan is clean, covered or failing, so the
+// signed stage output shows it. A version with a suffix is named beside its release.
+func TestGoVulnerabilityGate_NamesTheScannedRelease(t *testing.T) {
+	const release, suffixed = "standard library go1.27.1", "go1.27.1-X:nodwarf5"
+	for name, tc := range map[string]struct {
+		version, stream, vex, want string
+		failing                    bool
+	}{
+		"clean":             {version: testGoRelease, want: release},
+		"clean, suffixed":   {version: suffixed, want: release + ", the release of toolchain " + suffixed},
+		"covered":           {version: testGoRelease, stream: "module", vex: moduleStatement(), want: release},
+		"failing":           {version: testGoRelease, stream: "symbol", want: release, failing: true},
+		"failing, suffixed": {version: suffixed, stream: "symbol", want: release + ", the release of toolchain " + suffixed, failing: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			msg, err := gateUnder(t, tc.version, tc.stream, tc.vex)
+			if (err != nil) != tc.failing {
+				t.Fatalf("err = %v, want failing %t", err, tc.failing)
+			}
+			if err != nil {
+				msg = err.Error()
+			}
+			if !strings.Contains(msg, tc.want) {
+				t.Errorf("message %q does not name %q", msg, tc.want)
+			}
+		})
 	}
 }
 

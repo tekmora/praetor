@@ -16,7 +16,7 @@ import (
 
 // cleanConfig is the configuration message govulncheck v1.8.0 opens a symbol scan of source with.
 const cleanConfig = `{"config": {"protocol_version": "v1.0.0", "scanner_name": "govulncheck", ` +
-	`"scanner_version": "v1.8.0", "scan_level": "symbol", "scan_mode": "source"}}`
+	`"scanner_version": "v1.8.0", "go_version": "go1.27.1", "scan_level": "symbol", "scan_mode": "source"}}`
 
 // Negative (planted defect): a scan that did not complete is no verdict, never a pass: the
 // recorded output of a scan that exited 1 after printing its configuration, empty output, output

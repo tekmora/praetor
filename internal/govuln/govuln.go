@@ -16,8 +16,15 @@
 //   - a statement justified as component_not_present or vulnerable_code_not_present covers a
 //     module finding only: once a package of the advisory is imported, the claim is false.
 //
+// The standard library is matched against a named release. govulncheck drops every standard
+// library advisory, without an error, when it cannot read the Go version, as with a distribution
+// toolchain's go1.27.1-X:nodwarf5 (#1038). Check reads `go env GOVERSION`, removes the suffix,
+// hands the release to the scanner through GOVERSION and names it in the report; a version with
+// no release (a development build), or a scanner that reports another, is no verdict.
+//
 // A scan that did not finish (govulncheck exited non-zero, printed no configuration, or scanned at
-// another level) and an OpenVEX document that does not validate are errors, never a verdict: the
+// another level), one whose Go release is unknown, and an OpenVEX document that does not validate
+// are errors, never a verdict: the
 // CLI exits 2 on them, 1 on a failing advisory and 0 otherwise. No document at the declared path
 // covers nothing, so every present advisory fails. The gate run's security stage
 // (internal/gating), the pre-push job adoption writes (internal/adopt) and `praetorctl security
@@ -127,11 +134,13 @@ func Check(ctx context.Context, opts Options) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
-	scan, err := runScan(ctx, opts.Dir, scanner, opts.Run)
+	scan, version, err := scanRelease(ctx, opts.Dir, scanner, opts.Run)
 	if err != nil {
 		return nil, err
 	}
-	return judge(scan, vex, now()), nil
+	report := judge(scan, vex, now())
+	report.Toolchain, report.Release = version.toolchain, version.release
+	return report, nil
 }
 
 // resolveScannerModfile resolves repository-relative path words of the scanner command against
