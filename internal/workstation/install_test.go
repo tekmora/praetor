@@ -197,7 +197,7 @@ func TestRestoreFromBackup_Boundary_TribunusctlAsRecorded(t *testing.T) {
 				t.Fatal(err)
 			}
 			opts.Build = fakeBuild("v2")
-			if _, err := placeAll(ctx, opts, opts.Checkout, states, backupDir); err != nil {
+			if _, err := placeAll(ctx, opts, opts.Checkout, states, new([]string)); err != nil {
 				t.Fatal(err)
 			}
 			assertContent(t, filepath.Join(opts.BinDir, "tribunusctl"), "v2:tribunusctl")

@@ -201,7 +201,7 @@ exceptions:
     expires: "2027-03-22"
   - rule: "HISS-19"
     path: ".config/lefthook/scripts/test_hooks.py"
-    fingerprint: "44b8f167b7db"
+    fingerprint: "d5f5dd8409df"
     category: "D"
     reason: "category D: planted parallel test cases within one test module until shared helpers land (#161)"
     entered: "2026-11-22"
@@ -1254,9 +1254,9 @@ register:
   # complete prompt, hook-diagnostic, and MCP runtime inventory selected below;
   # deleting one value or selector fails the gate.
   sources:
-    expected: 307
+    expected: 309
     not_applicable: 143
-    sha256: "sha256:bf14d9e2ed938570fabe00626d99c26a3a877df100b840f2f29066c35761d012"
+    sha256: "sha256:ae3782406401187736b99c2e1dce404308d3c696b925e93b07c8262c86bdb6b4"
     inputs:
       - path: ".paperclip/harness.json"
         surface: prompts
@@ -1404,6 +1404,7 @@ docs_surfaces:
     paths:
       - "internal/workstation/**"
       - "cmd/standardsctl/workstation.go"
+      - "cmd/standardsctl/workstation_backups.go"
       - "scripts/dev_install.py"
     docs:
       - "docs/guides/workstation-update.md"

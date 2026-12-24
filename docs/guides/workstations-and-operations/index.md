@@ -7,7 +7,7 @@ the engine acts on.
 Read [Workstation install and status](../workstation-update.md) first.
 
 - [Workstation install and status](../workstation-update.md): `praetorctl workstation
-  install` and `status` on every operating system.
+  install`, `status` and `backups` on every operating system.
 - [Portable DevContainer bootstrap](../devcontainer-bootstrap.md): building a devcontainer
   from an explicitly selected Praetor source snapshot.
 - [Local repository observations](../workstation-inventory.md): the workstation harvester's
