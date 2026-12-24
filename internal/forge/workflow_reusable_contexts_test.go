@@ -2,8 +2,6 @@ package forge
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -168,16 +166,7 @@ func TestReusableCallContexts_NestingBound(t *testing.T) {
 // Boundary (#1212): selecting only the calling workflow still reads the one it calls, and a
 // planned removal of the called workflow is read like the tree.
 func TestRequiredStatusContextsOf_ReadsUnselectedCalledWorkflow(t *testing.T) {
-	root := t.TempDir()
-	dir := filepath.Join(root, ".github", "workflows")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	for name, body := range map[string]string{"licence-check.yml": licenceCaller, "licence.yml": licenceCalled} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	root := triggerRepository(t, map[string]string{"licence-check.yml": licenceCaller, "licence.yml": licenceCalled})
 	got, err := RequiredStatusContextsOf(t.Context(), root, []string{".github/workflows/licence-check.yml"})
 	if err != nil || !slices.Equal(got, []string{"Licence / REUSE lint"}) {
 		t.Fatalf("selected caller: contexts %q, err %v", got, err)
@@ -316,8 +305,8 @@ func TestReusableCallContexts_PinnedExternalWorkflowRejectsOtherSources(t *testi
 	otherSHACaller := "on:\n  pull_request:\njobs:\n  licence:\n    name: Licence\n" +
 		"    uses: " + PluranoHoristesLicenceAction + "@" + otherSHA + "\n"
 	_, err = reusableContexts(t, map[string]string{"reuse.yml": otherSHACaller})
-	if err == nil || !strings.Contains(err.Error(), "move the engine pin (forge.PluranoHoristesLicenceWorkflowSHA) first") {
-		t.Fatalf("horistes at another SHA: err = %v, want engine pin instruction", err)
+	if err == nil || !strings.Contains(err.Error(), "only the engine pin "+PluranoHoristesLicenceWorkflowSHA+" (forge.PluranoHoristesLicenceWorkflowSHA) can be checked offline") {
+		t.Fatalf("horistes at another SHA: err = %v, want offline pin instruction", err)
 	}
 }
 
@@ -335,7 +324,7 @@ func TestReusableCallContexts_PinnedExternalWorkflowExplicitRoot(t *testing.T) {
 // Positive: the pinned external specification carries the upstream job id and input defaults.
 func TestPinnedHoristesLicenceSpec(t *testing.T) {
 	called := newCalledWorkflows(nil)
-	spec, err := called.spec("licence", PluranoHoristesLicenceAction+"@"+PluranoHoristesLicenceWorkflowSHA)
+	spec, err := called.spec(reusableCall{job: "licence", uses: PluranoHoristesLicenceAction + "@" + PluranoHoristesLicenceWorkflowSHA})
 	if err != nil {
 		t.Fatalf("pinned specification: %v", err)
 	}
@@ -343,7 +332,7 @@ func TestPinnedHoristesLicenceSpec(t *testing.T) {
 		"${{ inputs.root == '.' && 'REUSE lint' || format('REUSE lint ({0})', inputs.root) }}" {
 		t.Fatalf("pinned jobs = %+v, want only reuse with upstream name", spec.Jobs)
 	}
-	defaults := workflowCallDefaults(spec)
+	defaults := workflowCallDefaults(spec.workflowSpec)
 	if len(defaults) != 2 || defaults["runner"].text != "ubuntu-26.04" || defaults["root"].text != "." {
 		t.Fatalf("pinned input defaults = %+v", defaults)
 	}
@@ -409,8 +398,8 @@ func TestReusableCallContexts_PinnedExternalSecretScanRejectsOtherSources(t *tes
 	otherSHACaller := "on:\n  pull_request:\njobs:\n  secrets:\n    name: Secrets\n" +
 		"    uses: " + PluranoHoristesSecretScanAction + "@" + otherSHA + "\n"
 	_, err := reusableContexts(t, map[string]string{"secrets.yml": otherSHACaller})
-	if err == nil || !strings.Contains(err.Error(), "move the engine pin (forge.PluranoHoristesSecretScanWorkflowSHA) first") {
-		t.Fatalf("secret scan at another SHA: err = %v, want engine pin instruction", err)
+	if err == nil || !strings.Contains(err.Error(), "only the engine pin "+PluranoHoristesSecretScanWorkflowSHA+" (forge.PluranoHoristesSecretScanWorkflowSHA) can be checked offline") {
+		t.Fatalf("secret scan at another SHA: err = %v, want offline pin instruction", err)
 	}
 
 	// Negative: unpinned ref (@main) -> refused as workflow of another repository.
@@ -426,14 +415,14 @@ func TestReusableCallContexts_PinnedExternalSecretScanRejectsOtherSources(t *tes
 // Positive: the pinned external secret scan specification carries upstream job id and input defaults.
 func TestPinnedHoristesSecretScanSpec(t *testing.T) {
 	called := newCalledWorkflows(nil)
-	spec, err := called.spec("secrets", PluranoHoristesSecretScanAction+"@"+PluranoHoristesSecretScanWorkflowSHA)
+	spec, err := called.spec(reusableCall{job: "secrets", uses: PluranoHoristesSecretScanAction + "@" + PluranoHoristesSecretScanWorkflowSHA})
 	if err != nil {
 		t.Fatalf("pinned specification: %v", err)
 	}
 	if len(spec.Jobs) != 1 || spec.Jobs["scan"].Name != "Secret scan" {
 		t.Fatalf("pinned jobs = %+v, want only scan with name 'Secret scan'", spec.Jobs)
 	}
-	defaults := workflowCallDefaults(spec)
+	defaults := workflowCallDefaults(spec.workflowSpec)
 	if len(defaults) != 1 || defaults["runner"].text != "ubuntu-26.04" {
 		t.Fatalf("pinned input defaults = %+v, want runner: ubuntu-26.04", defaults)
 	}
@@ -500,8 +489,8 @@ func TestReusableCallContexts_PinnedExternalReleasePleaseRejectsOtherSources(t *
 	otherSHACaller := "on:\n  pull_request:\njobs:\n  release:\n    name: Release\n" +
 		"    uses: " + PluranoHoristesReleasePleaseAction + "@" + otherSHA + "\n"
 	_, err := reusableContexts(t, map[string]string{"release.yml": otherSHACaller})
-	if err == nil || !strings.Contains(err.Error(), "move the engine pin (forge.PluranoHoristesReleasePleaseWorkflowSHA) first") {
-		t.Fatalf("release please at another SHA: err = %v, want engine pin instruction", err)
+	if err == nil || !strings.Contains(err.Error(), "only the engine pin "+PluranoHoristesReleasePleaseWorkflowSHA+" (forge.PluranoHoristesReleasePleaseWorkflowSHA) can be checked offline") {
+		t.Fatalf("release please at another SHA: err = %v, want offline pin instruction", err)
 	}
 
 	// Negative: unpinned ref (@main) -> refused as workflow of another repository.
@@ -517,14 +506,14 @@ func TestReusableCallContexts_PinnedExternalReleasePleaseRejectsOtherSources(t *
 // Positive: the pinned external release please specification carries upstream job id and input defaults.
 func TestPinnedHoristesReleasePleaseSpec(t *testing.T) {
 	called := newCalledWorkflows(nil)
-	spec, err := called.spec("release", PluranoHoristesReleasePleaseAction+"@"+PluranoHoristesReleasePleaseWorkflowSHA)
+	spec, err := called.spec(reusableCall{job: "release", uses: PluranoHoristesReleasePleaseAction + "@" + PluranoHoristesReleasePleaseWorkflowSHA})
 	if err != nil {
 		t.Fatalf("pinned specification: %v", err)
 	}
 	if len(spec.Jobs) != 1 || spec.Jobs["release-please"].Name != "Release please" {
 		t.Fatalf("pinned jobs = %+v, want only release-please with name 'Release please'", spec.Jobs)
 	}
-	defaults := workflowCallDefaults(spec)
+	defaults := workflowCallDefaults(spec.workflowSpec)
 	if len(defaults) != 3 ||
 		defaults["runner"].text != "ubuntu-26.04" ||
 		defaults["config_file"].text != "release-please-config.json" ||
@@ -593,8 +582,8 @@ func TestReusableCallContexts_PinnedExternalHookCopyRejectsOtherSources(t *testi
 	otherSHACaller := "on:\n  pull_request:\njobs:\n  hooks:\n    name: Hooks\n" +
 		"    uses: " + PluranoHoristesHookCopyAction + "@" + otherSHA + "\n"
 	_, err := reusableContexts(t, map[string]string{"hooks.yml": otherSHACaller})
-	if err == nil || !strings.Contains(err.Error(), "move the engine pin (forge.PluranoHoristesHookCopyWorkflowSHA) first") {
-		t.Fatalf("hook copy at another SHA: err = %v, want engine pin instruction", err)
+	if err == nil || !strings.Contains(err.Error(), "only the engine pin "+PluranoHoristesHookCopyWorkflowSHA+" (forge.PluranoHoristesHookCopyWorkflowSHA) can be checked offline") {
+		t.Fatalf("hook copy at another SHA: err = %v, want offline pin instruction", err)
 	}
 
 	// Negative: unpinned ref (@main) -> refused as workflow of another repository.
@@ -610,14 +599,14 @@ func TestReusableCallContexts_PinnedExternalHookCopyRejectsOtherSources(t *testi
 // Positive: the pinned external hook copy specification carries upstream job id and input defaults.
 func TestPinnedHoristesHookCopySpec(t *testing.T) {
 	called := newCalledWorkflows(nil)
-	spec, err := called.spec("hooks", PluranoHoristesHookCopyAction+"@"+PluranoHoristesHookCopyWorkflowSHA)
+	spec, err := called.spec(reusableCall{job: "hooks", uses: PluranoHoristesHookCopyAction + "@" + PluranoHoristesHookCopyWorkflowSHA})
 	if err != nil {
 		t.Fatalf("pinned specification: %v", err)
 	}
 	if len(spec.Jobs) != 1 || spec.Jobs["check"].Name != "Hook copy" {
 		t.Fatalf("pinned jobs = %+v, want only check with name 'Hook copy'", spec.Jobs)
 	}
-	defaults := workflowCallDefaults(spec)
+	defaults := workflowCallDefaults(spec.workflowSpec)
 	if len(defaults) != 2 ||
 		defaults["runner"].text != "ubuntu-26.04" ||
 		defaults["hooks_path"].text != ".config/hooks" {
@@ -730,8 +719,8 @@ func TestReusableCallContexts_PinnedExternalWorkflowCheckRejectsOtherSources(t *
 	otherSHACaller := "on:\n  pull_request:\njobs:\n  workflows:\n    name: Workflows\n" +
 		"    uses: " + PluranoHoristesWorkflowCheckAction + "@" + otherSHA + "\n"
 	_, err := reusableContexts(t, map[string]string{"workflows.yml": otherSHACaller})
-	if err == nil || !strings.Contains(err.Error(), "move the engine pin (forge.PluranoHoristesWorkflowCheckWorkflowSHA) first") {
-		t.Fatalf("workflow check at another SHA: err = %v, want engine pin instruction", err)
+	if err == nil || !strings.Contains(err.Error(), "only the engine pin "+PluranoHoristesWorkflowCheckWorkflowSHA+" (forge.PluranoHoristesWorkflowCheckWorkflowSHA) can be checked offline") {
+		t.Fatalf("workflow check at another SHA: err = %v, want offline pin instruction", err)
 	}
 
 	// Negative: unpinned ref (@main) -> refused as workflow of another repository.
@@ -747,14 +736,14 @@ func TestReusableCallContexts_PinnedExternalWorkflowCheckRejectsOtherSources(t *
 // Positive: the pinned external workflow check specification carries upstream job id and input defaults.
 func TestPinnedHoristesWorkflowCheckSpec(t *testing.T) {
 	called := newCalledWorkflows(nil)
-	spec, err := called.spec("workflows", PluranoHoristesWorkflowCheckAction+"@"+PluranoHoristesWorkflowCheckWorkflowSHA)
+	spec, err := called.spec(reusableCall{job: "workflows", uses: PluranoHoristesWorkflowCheckAction + "@" + PluranoHoristesWorkflowCheckWorkflowSHA})
 	if err != nil {
 		t.Fatalf("pinned specification: %v", err)
 	}
 	if len(spec.Jobs) != 1 || spec.Jobs["check"].Name != "Workflow check" {
 		t.Fatalf("pinned jobs = %+v, want only check with name 'Workflow check'", spec.Jobs)
 	}
-	defaults := workflowCallDefaults(spec)
+	defaults := workflowCallDefaults(spec.workflowSpec)
 	if len(defaults) != 1 || defaults["runner"].text != "ubuntu-26.04" {
 		t.Fatalf("pinned input defaults = %+v, want runner: ubuntu-26.04", defaults)
 	}
@@ -775,5 +764,40 @@ func TestPinnedHoristesWorkflowCheckSpec_RefusesInvalidPin(t *testing.T) {
 				t.Fatalf("invalid pin: err = %v, want containing %q", err, want)
 			}
 		})
+	}
+}
+
+// TestReusableRefusalRepairs distinguishes unknown repositories from supported workflows with invalid pins.
+func TestReusableRefusalRepairs(t *testing.T) {
+	for _, tc := range []struct{ name, ref, want string }{
+		{"adopter", "acme/shared-ci/.github/workflows/test.yml@" + rawForgeSHA, "unknown workflow"},
+		{"tag", PluranoHoristesLicenceAction + "@v1", "full commit SHA"},
+		{"no jobs", "./.github/workflows/empty.yml", "no jobs"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			called := newCalledWorkflows([]workflowFile{{Name: "empty.yml", Data: []byte("on: workflow_call\n")}})
+			_, err := called.spec(reusableCall{job: "test", uses: tc.ref})
+			if err == nil || !strings.Contains(err.Error(), tc.ref) || !strings.Contains(err.Error(), tc.want) ||
+				strings.Contains(err.Error(), "use a known Horistes workflow") {
+				t.Fatalf("want %q and a relevant repair for %q, got %v", tc.want, tc.ref, err)
+			}
+		})
+	}
+}
+
+// TestEmbeddedWorkflowRefusesNestedCall prevents a mirror from resolving siblings in the checkout.
+func TestEmbeddedWorkflowRefusesNestedCall(t *testing.T) {
+	const action = "acme/fixture/.github/workflows/outer.yml"
+	knownPinnedExternalWorkflows[action] = pinnedReusableWorkflow{
+		sha:  rawForgeSHA,
+		yaml: "on: workflow_call\njobs:\n  nested: {uses: ./.github/workflows/licence.yml}\n",
+	}
+	t.Cleanup(func() { delete(knownPinnedExternalWorkflows, action) })
+	_, err := reusableContexts(t, map[string]string{
+		"ci.yml":      "on: pull_request\njobs:\n  lint:\n    uses: " + action + "@" + rawForgeSHA + "\n",
+		"licence.yml": licenceCalled,
+	})
+	if err == nil || !strings.Contains(err.Error(), action) || !strings.Contains(err.Error(), "licence.yml") {
+		t.Fatalf("want named mirror and nested call, got %v", err)
 	}
 }

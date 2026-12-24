@@ -85,8 +85,8 @@ func adoptTool(t *testing.T) mcp.Tool {
 // every clause of adopt.ForceContract, the text the CLI flag help prints, so the two cannot drift
 // (positive); the reset wording earlier releases served is gone, and source_root no longer reads as
 // optional, since force needs it (negative); force stays a boolean that defaults to false, and the
-// tool keeps its destructive, idempotent, closed-world annotations, since a forced run still
-// replaces bytes (boundary).
+// tool keeps its destructive and idempotent hints and declares external reads because it
+// can read pinned workflows while replacing files (boundary).
 func TestCreateAdoptTool_ForceStatesTheContract(t *testing.T) {
 	tool := adoptTool(t)
 	force := tool.InputSchema.Properties["force"]
@@ -106,7 +106,7 @@ func TestCreateAdoptTool_ForceStatesTheContract(t *testing.T) {
 		t.Fatalf("source_root must say force needs it: %q", source)
 	}
 	hints := tool.Annotations
-	if force.Type != "boolean" || hints.ReadOnlyHint || !hints.DestructiveHint || !hints.IdempotentHint || hints.OpenWorldHint {
+	if force.Type != "boolean" || hints.ReadOnlyHint || !hints.DestructiveHint || !hints.IdempotentHint || !hints.OpenWorldHint {
 		t.Fatalf("standards_adopt force type %q, annotations %+v", force.Type, hints)
 	}
 }

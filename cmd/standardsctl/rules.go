@@ -87,6 +87,7 @@ func rulesForgeProvider(flags rulesAuditFlags, injected protectionReader) rulere
 	}
 }
 
+// resolveRulesForge states what the declaration asserts of the forge and, with --remote, what the forge enforces.
 func resolveRulesForge(
 	ctx context.Context,
 	flags rulesAuditFlags,
@@ -101,6 +102,8 @@ func resolveRulesForge(
 	if err != nil {
 		return nil, fmt.Errorf("resolve forge assertions: %w", err)
 	}
+	// With --remote, a called workflow is read with --token and --endpoint, as sync and plan read it.
+	ctx = remoteWorkflowContext(ctx, flags.remote, flags.remoteOpts, flags.root, manifest.Repository)
 	target, err := liveProtectionTarget(ctx, flags.root, manifest, policy.BranchProtection)
 	if err != nil {
 		return nil, fmt.Errorf("resolve forge assertion target: %w", err)

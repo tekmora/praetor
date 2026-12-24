@@ -185,6 +185,7 @@ func resolveCompanion(rootDir, explicit, name string) string {
 
 // runAuditGates executes every governance gate in order, stopping at the first failure.
 func runAuditGates(ctx context.Context, manifest *config.Manifest, opts *auditOptions) error {
+	ctx = workflowAuditContext(ctx, opts.offline)
 	rootDir := opts.rootDir
 	gates := []func() error{
 		func() error { return auditRepoIdentity(manifest, rootDir) },
@@ -599,22 +600,26 @@ func auditBranchProtectionAndSupplyChain(ctx context.Context, manifest *config.M
 	return nil
 }
 
+// workflowAuditContext gives all ruleset checks the same per-audit workflow cache.
+func workflowAuditContext(ctx context.Context, offline bool) context.Context {
+	if offline {
+		return forge.WithWorkflowAudit(ctx, nil)
+	}
+	return forge.WithWorkflowAudit(ctx, workflowAccess().Reader)
+}
+
 // auditWorkflowTriggers prints the HISS-18 workflow trigger check the MCP standards_audit runs
 // too (forge.AuditWorkflowTriggers, #817), with the manifest's HISS-18 exceptions. Its findings
 // are [WARN] lines; only a check that cannot run fails the audit.
 // Order: engine-hiss18-cross-repo-reusable-20261027.
 func auditWorkflowTriggers(ctx context.Context, manifest *config.Manifest, rootDir string, offline bool) error {
 	var reader forge.ReusableWorkflowReader
-	var notRead string
-	switch {
-	case offline:
-		notRead = "--offline"
-	default:
-		token, notMade, _ := actionsToken(ctx)
-		if token == "" {
-			notRead = notMade
-		} else {
-			reader = forge.NewGitHubDriver(token, actionsForgeEndpoint)
+	notRead := "--offline"
+	if !offline {
+		driver, reason := workflowAccess().Reader(ctx)
+		notRead = reason
+		if driver != nil {
+			reader = driver
 		}
 	}
 	triggers, err := forge.AuditWorkflowTriggers(ctx, forge.WorkflowTriggerOptions{

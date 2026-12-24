@@ -56,7 +56,7 @@ func (s *Server) runAuditGates(ctx context.Context, p auditPaths) *mcp.ToolResul
 		manifest.Repository.Name, manifest.Version, effective.Evidence())
 
 	gates := s.auditGates(p, effective)
-	passed := 0
+	passed, skipped := 0, ""
 	for i := 0; i < len(gates) && i < maxAuditGates; i++ {
 		if err := ctx.Err(); err != nil {
 			report.Template("[FAIL] Audit cancelled: %v", err)
@@ -71,12 +71,16 @@ func (s *Server) runAuditGates(ctx context.Context, p auditPaths) *mcp.ToolResul
 			report.External(err.Error(), mcpTextUntrusted)
 			return mcpComposedErrorResult(report.Text())
 		}
+		if adopt.RulesetSkipped(line) {
+			skipped = "; skipped: 1 (branch protection: compared in part, see [SKIP] line)"
+			continue
+		}
 		passed++
 	}
 
-	report.Template("\nsummary: MCP audit gates; passed: %d/%d; repository: %s/%s; coverage: manifest, lockfile pins and digests, HISS ratchet, context sync, agent source caveman lint, branch protection, labels, supply chain, workflow triggers, build warnings, release token, README presentation, UI gates, hooks. "+
+	report.Template("\nsummary: MCP audit gates; passed: %d/%d%s; repository: %s/%s; coverage: manifest, lockfile pins and digests, HISS ratchet, context sync, agent source caveman lint, branch protection, labels, supply chain, workflow triggers, build warnings, release token, README presentation, UI gates, hooks. "+
 		"next: run 'praetorctl audit' for full CLI gate set: paperclip harness, runner matrix, hook activation, backlog caps.",
-		passed+1, len(gates)+1, manifest.Repository.Owner, manifest.Repository.Name)
+		passed+1, len(gates)+1, skipped, manifest.Repository.Owner, manifest.Repository.Name)
 	return mcpComposedTextResult(report.Text())
 }
 
@@ -108,7 +112,7 @@ func (s *Server) auditGates(p auditPaths, effective *config.EffectivePolicy) []a
 		func(ctx context.Context) (string, error) {
 			return forge.AuditWorkflowTriggers(ctx, forge.WorkflowTriggerOptions{
 				Root: s.rootDir, Exceptions: manifest.Exceptions, Today: time.Now(),
-				CalleesNotRead: "the MCP standards_audit reads nothing from the forge",
+				CalleesNotRead: "the MCP trigger check has no general forge reader",
 			})
 		},
 		// The CLI audit's test-timeout gate (#1381): a workflow timeout above the bound fails.
@@ -327,3 +331,17 @@ func releaseE2EAuditGates(root string, manifest *config.Manifest) []auditGate {
 		},
 	}
 }
+
+// auditWorkflowReader is opened only for an allow-listed workflow at a non-engine SHA.
+type auditWorkflowReader func(context.Context) (*forge.GitHubDriver, string)
+
+// workflowAuditContext scopes memoized calls to one request and respects server offline mode.
+func (s *Server) workflowAuditContext(ctx context.Context) context.Context {
+	if s.opts.AuditOffline {
+		return forge.WithOfflineWorkflowAudit(ctx, "-audit-offline")
+	}
+	return forge.WithWorkflowAudit(ctx, s.workflowReader)
+}
+
+// TestMain replaces this opener before constructing any server.
+var openAuditWorkflowReader = forge.WorkflowAccess{}.Reader

@@ -34,10 +34,11 @@ type RepositoryMetadataReport struct {
 
 // ghRepositoryMetadata is the part of GitHub's repository object this reconciliation reads.
 type ghRepositoryMetadata struct {
-	Description string   `json:"description"`
-	Homepage    string   `json:"homepage"`
-	Visibility  string   `json:"visibility"`
-	Topics      []string `json:"topics"`
+	DefaultBranch string   `json:"default_branch"`
+	Description   string   `json:"description"`
+	Homepage      string   `json:"homepage"`
+	Visibility    string   `json:"visibility"`
+	Topics        []string `json:"topics"`
 }
 
 // ReconcileRepositoryMetadata converges the repository's description, homepage and topics on

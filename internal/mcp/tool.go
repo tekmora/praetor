@@ -217,8 +217,8 @@ func NewMutatingTool(name string, description string, schema ToolInputSchema, ha
 // NewOpenWorldTool constructs an MCP tool specification whose execution leaves the
 // server's closed world: network egress, cloning remote repositories, spawning package
 // managers or scanning directories outside the repository. readOnly reports whether the
-// tool leaves the repository untouched; open-world tools are never marked destructive
-// because their side effects land outside the governed tree.
+// tool leaves the repository untouched; a tool made here is not marked destructive
+// because its side effects land outside the governed tree.
 func NewOpenWorldTool(name string, description string, schema ToolInputSchema, handler ToolHandler, readOnly bool, idempotent bool) (Tool, error) {
 	return newTool("open-world", name, description, schema, handler, ToolAnnotations{
 		ReadOnlyHint:    readOnly,

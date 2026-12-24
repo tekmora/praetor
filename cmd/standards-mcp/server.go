@@ -86,12 +86,9 @@ type ServerOptions struct {
 	RootDir string
 	// Version is reported in initialize and /health responses.
 	Version string
-	// Build is the binary identity Version renders (buildid.Running), which dogfood suite and
-	// discovery reports record in engine_build (#689). The zero value records what the running
-	// build information proves without an injected release.
+	// Build is the binary identity reported as engine_build by dogfood and discovery.
 	Build buildid.Identity
-	// AllowOutsideRoot permits path arguments outside RootDir (cross-repository
-	// adoption, workstation harvests). Off by default: every path is confined.
+	// AllowOutsideRoot permits paths outside RootDir for adoption and workstation harvests.
 	AllowOutsideRoot bool
 	// AllowRemoteBenchmarks permits standards_dogfood to clone public repositories.
 	AllowRemoteBenchmarks bool
@@ -112,6 +109,8 @@ type ServerOptions struct {
 	// that is absent, selects mcp.OffloadThresholdBytes; mcp.OffloadDisabled turns offloading
 	// off.
 	OffloadThreshold int
+	// AuditOffline disables audit forge reads and workflow lookups during adoption.
+	AuditOffline bool
 }
 
 // Server implements the MCP server instance.
@@ -125,7 +124,8 @@ type Server struct {
 	order     []string
 	toolsMode string
 
-	sessions *sseRegistry
+	sessions       *sseRegistry
+	workflowReader auditWorkflowReader
 
 	boundMu   sync.Mutex
 	boundHost string
@@ -167,14 +167,14 @@ func NewServerWithOptions(opts ServerOptions) (*Server, error) {
 	}
 
 	s := &Server{
-		rootDir:  root,
-		version:  opts.Version,
-		opts:     opts,
-		tools:    make(map[string]mcp.Tool),
-		order:    make([]string, 0, 32),
-		sessions: newSSERegistry(),
-
-		toolsMode: toolsMode,
+		rootDir:        root,
+		version:        opts.Version,
+		opts:           opts,
+		tools:          make(map[string]mcp.Tool),
+		order:          make([]string, 0, 32),
+		sessions:       newSSERegistry(),
+		workflowReader: openAuditWorkflowReader,
+		toolsMode:      toolsMode,
 	}
 
 	if err := s.registerStandardTools(); err != nil {
@@ -378,7 +378,7 @@ func (s *Server) createAuditTool() (mcp.Tool, error) {
 		return s.runAuditGates(ctx, p), nil
 	}
 
-	return mcp.NewReadOnlyTool("standards_audit", "Audit repository against declared HISS standards", schema, handler)
+	return mcp.NewOpenWorldTool("standards_audit", "Audit repository against declared HISS standards", schema, handler, true, true)
 }
 
 // resolveAuditPaths preserves confinement for both existing and optional audit inputs.
@@ -875,7 +875,7 @@ func (s *Server) runTool(ctx context.Context, tool mcp.Tool, args map[string]any
 	}
 	callCtx, cancel := context.WithTimeout(ctx, s.opts.ToolTimeout)
 	defer cancel()
-	return tool.Handler(callCtx, args)
+	return tool.Handler(s.workflowAuditContext(callCtx), args)
 }
 
 // servedErrorText renders a handler error for the client. Errors quote paths, file

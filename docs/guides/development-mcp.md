@@ -532,9 +532,15 @@ category when required by the cutoff rules: `entered >= 2026-10-29`, or `entered
 ([Workflow trigger audit](workflow-triggers.md),
 `TestServerAuditRunsTheWorkflowTriggerCheck` in `cmd/standards-mcp/audit_policy_test.go`,
 `TestValidateExceptionsHISS18CategoryCutoff` in `internal/config/exceptions_expiry_test.go`).
-The MCP audit reads nothing from the forge, so where the CLI reads a reusable workflow of another
-repository at the commit its caller pins, `standards_audit` prints a `[SKIP]` line naming the call
-and that reason (`TestServerAuditSkipsAPinnedCallOfAnotherRepository`).
+The read-only `standards_audit` tool and the adoption steps in `standards_adopt`,
+`standards_dogfood` and `standards_dogfood_suite` can contact GitHub for
+[known Horistes workflows](licensing-gates.md) at commits other than the engine pin.
+Start the server with `-audit-offline` to prevent those reads. Only the engine pin can supply ruleset contexts
+offline. For another commit, `standards_audit` compares the rest of the ruleset, names the checks it did not
+compare in a `[SKIP]` line and counts that gate under `skipped`, not `passed`, and `standards_adopt` refuses
+(`TestServerAuditHoristes`, `TestServerMainPassesAuditOffline`). The trigger check shares verified reads and
+reports other external calls as
+`[SKIP]` (`TestServerAuditHoristes` and `TestServerAuditSkipsAPinnedCallOfAnotherRepository`).
 
 The test-timeout gate runs right after it (`forge.AuditTestTimeouts`, #1381): a workflow or root
 `Makefile` line that sets a timeout above the 30-minute per-package bound fails the audit unless a live

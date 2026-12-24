@@ -31,7 +31,8 @@ type contextRenameJob struct {
 // checkout: the same workflow path and job ID must lose one context and gain one, or a workflow
 // must wrap its sole changed context in a reusable caller's name. Several renames grant no
 // window. Discovery uses the ruleset renderer's
-// context expansion, including reusable workflows; no forge writes or fetches occur.
+// context expansion, including reusable workflows. An external callee is read through the audit around ctx (WithWorkflowAudit), which an offline
+// audit (WithOfflineWorkflowAudit) refuses, or, without one, through the reader of the process (UseWorkflowReader).
 func RequiredStatusContextRenames(ctx context.Context, root, base, repository string, opts ...ContextOption) ([]StatusContextRename, error) {
 	if ctx == nil {
 		return nil, errors.New("context rename discovery requires a context")
@@ -50,11 +51,11 @@ func RequiredStatusContextRenames(ctx context.Context, root, base, repository st
 		return nil, err
 	}
 	options := newContextOptions(opts)
-	oldJobs, err := requiredContextJobs(before, repository, options)
+	oldJobs, err := requiredContextJobs(ctx, before, repository, options)
 	if err != nil {
 		return nil, err
 	}
-	newJobs, err := requiredContextJobs(after, repository, options)
+	newJobs, err := requiredContextJobs(ctx, after, repository, options)
 	if err != nil {
 		return nil, err
 	}
@@ -109,9 +110,9 @@ func ambiguousWorkflowRenames(oldJobs, newJobs map[string]contextRenameJob) bool
 }
 
 // requiredContextJobs indexes only required, uncovered jobs by workflow path and stable job ID.
-func requiredContextJobs(files []workflowFile, repository string, opts contextOptions) (map[string]contextRenameJob, error) {
+func requiredContextJobs(ctx context.Context, files []workflowFile, repository string, opts contextOptions) (map[string]contextRenameJob, error) {
 	jobs := make(map[string]contextRenameJob)
-	called := newCalledWorkflows(files)
+	called := auditCalledWorkflows(ctx, files)
 	if opts.mergeQueue {
 		kept, _, err := splitMergeGroupFiles(files, called, repository)
 		if err != nil {
@@ -179,7 +180,7 @@ func UnreportedStatusContexts(ctx context.Context, root, commit, repository stri
 		}
 	}
 	if report != nil {
-		unreported, err = unreportedContextsInRuns(after, repository, report, options, unreported)
+		unreported, err = unreportedContextsInRuns(ctx, after, repository, report, options, unreported)
 		if err != nil {
 			return nil, err
 		}
@@ -193,15 +194,15 @@ func unreportedContextsAtCommit(ctx context.Context, root, commit, repository st
 	if err != nil {
 		return nil, err
 	}
-	committed, err := selectContexts(before, newCalledWorkflows(before), repository, options)
+	committed, err := selectContexts(before, auditCalledWorkflows(ctx, before), repository, options)
 	if err != nil {
 		return nil, err
 	}
-	oldJobs, err := requiredContextJobs(before, repository, options)
+	oldJobs, err := requiredContextJobs(ctx, before, repository, options)
 	if err != nil {
 		return nil, err
 	}
-	newJobs, err := requiredContextJobs(after, repository, options)
+	newJobs, err := requiredContextJobs(ctx, after, repository, options)
 	if err != nil {
 		return nil, err
 	}
@@ -235,8 +236,8 @@ func workflowFilesReportedInRuns(after []workflowFile, report *WorkflowRunReport
 
 // unreportedContextsInRuns combines run and commit absence, then removes contexts with
 // explicit positive run evidence so a stale commit cannot excuse reported checks.
-func unreportedContextsInRuns(after []workflowFile, repository string, report *WorkflowRunReport, options contextOptions, fromCommit []string) ([]string, error) {
-	called := newCalledWorkflows(after)
+func unreportedContextsInRuns(ctx context.Context, after []workflowFile, repository string, report *WorkflowRunReport, options contextOptions, fromCommit []string) ([]string, error) {
+	called := auditCalledWorkflows(ctx, after)
 	declared, err := selectContexts(after, called, repository, options)
 	if err != nil {
 		return nil, err

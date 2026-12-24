@@ -105,7 +105,7 @@ var Handler = func(n int) func() int {
 func writeFixtureFile(t *testing.T, root, rel, content string) {
 	t.Helper()
 	full := filepath.Join(root, filepath.FromSlash(rel))
-	if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+	if err := os.MkdirAll(filepath.Dir(full), util.SecureDirPerm); err != nil {
 		t.Fatalf("mkdir %s: %v", full, err)
 	}
 	if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
@@ -242,18 +242,19 @@ func expectError(t *testing.T, name string, res *mcp.ToolResult, want string) {
 
 // ---- registration and protocol -------------------------------------------------------------
 
+// TestServer_Positive_RegistrationAndAnnotations checks the tool list and its access hints.
 func TestServer_Positive_RegistrationAndAnnotations(t *testing.T) {
 	srv, _ := newFixtureServer(t)
 
 	ro := mcp.ToolAnnotations{ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: false}
 	expected := map[string]mcp.ToolAnnotations{
-		"standards_audit":                   ro,
+		"standards_audit":                   {ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: true},
 		"standards_plan":                    ro,
 		"standards_compile_context":         {ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: true, OpenWorldHint: false},
 		"standards_explain_rule":            ro,
 		"standards_inspect_symbols":         ro,
 		"standards_needs_report":            ro,
-		"standards_adopt":                   {ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: true, OpenWorldHint: false},
+		"standards_adopt":                   {ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: true, OpenWorldHint: true},
 		"standards_dogfood":                 {ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: true},
 		"standards_dogfood_suite":           {ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: true},
 		"standards_dogfood_discover":        {ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: true},
@@ -748,7 +749,7 @@ func TestServer_Boundary_AuditLockfileIsDirectory(t *testing.T) {
 	if err := os.Remove(filepath.Join(root, ".standards.lock")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Mkdir(filepath.Join(root, ".standards.lock"), 0o750); err != nil {
+	if err := os.Mkdir(filepath.Join(root, ".standards.lock"), util.SecureDirPerm); err != nil {
 		t.Fatal(err)
 	}
 	audit := callTool(t, srv, "standards_audit", nil)
@@ -863,7 +864,7 @@ func TestServer_Negative_InspectSymbols(t *testing.T) {
 	res = callTool(t, srv, "standards_inspect_symbols", map[string]any{"path": "broken"})
 	expectText(t, "parse error", res, "Parse error")
 
-	if err := os.Mkdir(filepath.Join(root, "empty"), 0o750); err != nil {
+	if err := os.Mkdir(filepath.Join(root, "empty"), util.SecureDirPerm); err != nil {
 		t.Fatal(err)
 	}
 	res = callTool(t, srv, "standards_inspect_symbols", map[string]any{"path": "empty"})

@@ -1,13 +1,23 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/cordanaLLM/praetor/internal/adopt"
 	"github.com/cordanaLLM/praetor/internal/config"
+	"github.com/cordanaLLM/praetor/internal/forge"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // TestServerAuditBranchRuleset_TDD_Reproduction verifies issue #408 for MCP:
@@ -180,13 +190,7 @@ func TestServerAuditBranchRuleset_MCP_CLI_Parity(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			if tc.withRuleset {
-				dir := filepath.Join(root, ".github", "rulesets")
-				if err := os.MkdirAll(dir, 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(filepath.Join(dir, "main.json"), []byte(fixtureRuleset(t)), 0o644); err != nil {
-					t.Fatal(err)
-				}
+				writeFixtureFile(t, root, forge.RepositoryRulesetPath, fixtureRuleset(t))
 			}
 
 			// CLI path (adopt.AuditBranchProtectionWithPolicy directly)
@@ -267,4 +271,101 @@ func TestServerAuditBranchRuleset_MCP_Negative_DefaultsRulesetUnderSigningProfil
 	writeFixtureFile(t, root, ".github/rulesets/main.json", renderFixtureRuleset(t, config.DefaultPolicy().BranchProtection))
 	result := callTool(t, srv, "standards_audit", nil)
 	expectError(t, "defaults ruleset", result, "does not match the declared policy")
+}
+
+// TestServerAuditHoristes verifies network policy and check names through standards_audit.
+func TestServerAuditHoristes(t *testing.T) {
+	srv, root := newFixtureServer(t)
+	const sha = "1111222233334444555566667777888899990000"
+	const base = "/repos/plurano/horistes"
+	var reads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body string
+		switch r.URL.Path {
+		case base:
+			body = `{"default_branch":"main"}`
+		case base + "/compare/main..." + sha:
+			body = `{"status":"behind"}`
+		case base + "/contents/.github/workflows/licence.yml":
+			reads.Add(1)
+			if r.URL.Query().Get("ref") != sha {
+				t.Errorf("wrong commit %q", r.URL.RawQuery)
+			}
+			body = "on: workflow_call\njobs:\n  lint: {name: Renamed}\n"
+		default:
+			t.Errorf("unexpected request %q", r.URL.Path)
+		}
+		if _, err := w.Write([]byte(body)); err != nil {
+			t.Errorf("reply: %v", err)
+		}
+	}))
+	defer server.Close()
+	srv.workflowReader = func(context.Context) (*forge.GitHubDriver, string) {
+		return forge.NewGitHubDriver("fixture", server.URL), ""
+	}
+	data, err := forge.RenderRepositoryRuleset("main", config.DefaultPolicy().BranchProtection, []string{"Licence / Renamed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFixtureFile(t, root, forge.RepositoryRulesetPath, string(data))
+	writeFixtureFile(t, root, ".github/workflows/ci.yml", "on: pull_request\njobs:\n  lint:\n    name: Licence\n    uses: "+forge.PluranoHoristesLicenceAction+"@"+sha+"\n")
+	srv.opts.AuditOffline = true
+	preview := map[string]any{"dry_run": true, "record_baseline": false}
+	offline := callTool(t, srv, "standards_audit", nil)
+	expectText(t, "offline", offline, "[SKIP] Branch protection ruleset")
+	// A gate that compared only part of its ruleset is named as skipped, not counted as passed.
+	gates := len(srv.auditGates(auditPaths{}, &config.EffectivePolicy{})) + 1
+	expectText(t, "offline count", offline, fmt.Sprintf("passed: %d/%d; skipped: 1 (branch protection", gates-1, gates))
+	writeFixtureFile(t, root, forge.RepositoryRulesetPath, strings.Replace(string(data), `"active"`, `"disabled"`, 1))
+	expectError(t, "offline, ruleset disabled", callTool(t, srv, "standards_audit", nil), "does not match the declared policy")
+	writeFixtureFile(t, root, forge.RepositoryRulesetPath, string(data))
+	expectError(t, "offline adoption", callTool(t, srv, "standards_adopt", preview), "-audit-offline")
+	srv.opts.AuditOffline = false
+	expectText(t, "online", callTool(t, srv, "standards_audit", nil), "[PASS] Branch protection & merge ruleset")
+	expectText(t, "online adoption", callTool(t, srv, "standards_adopt", preview), "SIMULATED (DRY RUN)")
+	if reads.Load() != 2 {
+		t.Errorf("workflow reads = %d, want one per online request", reads.Load())
+	}
+}
+
+// serveMainEnv makes the test binary run main instead of the tests, so a test can give the server its flags.
+const serveMainEnv = "STANDARDS_MCP_TEST_SERVE_MAIN"
+
+// TestServerMainPassesAuditOffline: -audit-offline reaches the audit of the running server, which then asks no workflow reader.
+func TestServerMainPassesAuditOffline(t *testing.T) {
+	root := newFixtureRepo(t)
+	data, err := forge.RenderRepositoryRuleset("main", config.DefaultPolicy().BranchProtection, []string{"Licence / REUSE lint"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFixtureFile(t, root, forge.RepositoryRulesetPath, string(data))
+	writeFixtureFile(t, root, ".github/workflows/ci.yml", "on: pull_request\njobs:\n  lint:\n    name: Licence\n    uses: "+
+		forge.PluranoHoristesLicenceAction+"@1111222233334444555566667777888899990000\n")
+	const request = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"standards_audit","arguments":{}}}` + "\n"
+	t.Setenv(serveMainEnv, "1")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	for flag, want := range map[string]string{
+		"-audit-offline=true":  "rerun without -audit-offline",
+		"-audit-offline=false": "test workflow reader disabled",
+	} {
+		var out, diagnostics bytes.Buffer
+		err := util.RunCommandPassthrough(ctx, root, os.Args[0], strings.NewReader(request), &out, &diagnostics, "-root="+root, flag)
+		if err != nil || !strings.Contains(out.String(), want) {
+			t.Errorf("%s: want %q: %v\n%s%s", flag, want, err, out.String(), diagnostics.String())
+		}
+	}
+}
+
+// stubWorkflowReader refuses access without consulting any login or endpoint.
+func stubWorkflowReader(context.Context) (*forge.GitHubDriver, string) {
+	return nil, "test workflow reader disabled"
+}
+
+// TestServerWorkflowReaderIsolation checks identity before invoking any reader.
+func TestServerWorkflowReaderIsolation(t *testing.T) {
+	srv, _ := newFixtureServer(t)
+	if srv.workflowReader == nil || reflect.ValueOf(srv.workflowReader).Pointer() != reflect.ValueOf(stubWorkflowReader).Pointer() {
+		t.Fatal("TestMain must install the stub workflow reader on new servers")
+	}
 }

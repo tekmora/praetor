@@ -5,7 +5,7 @@
         "readOnlyHint": true,
         "destructiveHint": false,
         "idempotentHint": true,
-        "openWorldHint": false
+        "openWorldHint": true
       },
       "description": "Audit repository against declared HISS standards",
       "inputSchema": {

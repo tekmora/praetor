@@ -65,9 +65,16 @@ does. A job also passes when:
   (`uses: <owner>/<repo>/.github/workflows/<file>@<40-hex SHA>`) whose jobs meet the same test as
   those of a reusable workflow of this repository.
   `praetorctl audit` reads the called workflow at that commit from the forge, read only and under
-  a deadline (`forge.ReusableWorkflowReader`). When it cannot, under `--offline`, without a forge
-  token, in the MCP `standards_audit`, or when the read fails, a `[SKIP]` line names the call, the
-  pinned commit and the reason, and the job is not judged on a draft. A workflow without a
+  a deadline (`forge.ReusableWorkflowReader`). It shares verified
+  [Horistes workflow reads](licensing-gates.md) at commits other than the engine pin with the
+  ruleset audit, and reads a commit that audit refuses on its own, since the draft check only
+  warns (`TestAuditWorkflowTriggers_RefusedByTheRulesetAudit`). The MCP trigger check uses the
+  verified reads alone and skips other external calls. When a trigger check cannot read a file, including offline
+  or without a token, a `[SKIP]` line names the call, commit and reason. The job is then
+  omitted from the draft check. Required-check discovery fails when it cannot read a callee or the
+  callee declares no jobs. Only an offline audit of a committed ruleset goes on, and names the
+  checks it did not compare in a `[SKIP]` line ([licensing gates](licensing-gates.md)). It resolves a nested `./` call at the commit of the file
+  containing that call (`TestNestedWorkflowOrigin`). A workflow without a
   `pull_request` trigger has none of its callees read. A call to a moving ref of another
   repository, such as `@main` or `@v1`, is reported, since the jobs it runs can change without a
   change in the calling repository (`TestAuditWorkflowTriggers_ExternalReusable_PinnedPasses`,

@@ -139,7 +139,9 @@ func runPlan(args []string) error {
 	if !flags.remote {
 		return nil
 	}
-	return planRemoteProtection(ctx, filepath.Dir(flags.configPath), manifest, policy.BranchProtection, flags.remoteOpts, flags.failOnDrift)
+	rootDir := filepath.Dir(flags.configPath)
+	ctx = remoteWorkflowContext(ctx, flags.remote, flags.remoteOpts, rootDir, manifest.Repository)
+	return planRemoteProtection(ctx, rootDir, manifest, policy.BranchProtection, flags.remoteOpts, flags.failOnDrift)
 }
 
 // ErrPlanDrift is the exit status of plan --remote --fail-on-drift when GitHub does not enforce

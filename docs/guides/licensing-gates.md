@@ -80,6 +80,54 @@ For a plurano-owned repository with `.github/workflows/reuse.yml`, `praetorctl a
 sole job to call `plurano/horistes/.github/workflows/licence.yml` at a full commit SHA. It reports
 a copied gate or a tag, branch, or short SHA pin with `praetorctl adopt` as the repair.
 
+Required checks follow the exact workflow revision in the caller. Every command of
+the CLI and every MCP tool can read it. The CLI sets its reader once, before a command
+runs (`forge.UseWorkflowReader`, `TestDispatchGivesEveryCommandTheReader`,
+`TestWorkflowReaderCommands`). The MCP server gives each tool call a reader of its own
+(`TestServerAuditHoristes`).
+
+For the five known `plurano/horistes` workflows (`licence.yml`, `secret-scan.yml`,
+`release-please.yml`, `hook-copy.yml` and `workflow-check.yml`), each engine pin
+has an embedded job definition. Any other full SHA requires a forge read.
+Praetor compares that commit with the workflow repository's default branch and
+reads the file only for an `identical` or `behind` result. Every nested
+`./.github/workflows/...` call uses the repository and commit of the workflow
+containing it, following [GitHub's reuse rule](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#calling-a-reusable-workflow).
+An embedded definition with a nested call fails by name. A callee must declare
+`workflow_call` and at least one job (`TestNestedWorkflowOrigin`, `TestAuditHoristes`).
+
+Local sync can read those pins without writing to GitHub. Like audit, it uses
+`GITHUB_TOKEN`, `GH_TOKEN` or the GitHub CLI login. With `--remote`, `sync`, `plan` and
+`rules audit` use `--endpoint` and `--token` or the environment tokens for workflow
+reads, and read only after `origin` names the repository of the manifest. The remote
+reader never consults the CLI login (`TestRulesAuditRemoteReadsWithItsFlags`,
+`TestRemoteReaderChecksOrigin`).
+
+`praetorctl audit --offline` and the MCP server's `-audit-offline` can expand engine
+pins only. For any other commit, the checks of that call are the ones the ruleset file
+requires under the calling job's name (`<job> / ...`). The audit takes those from the
+file without comparing them and names them, with the call, in a `[SKIP]` line. It
+compares every other part of the file as always: valid JSON, enforcement, the rules,
+bypass actors, merge queue, declared checks and the checks of all other jobs
+(`TestAuditHoristesOfflineRuleset`, `TestUnreadCallsComparison`). The order of the
+listed checks is not compared in that case, and the MCP audit counts the gate as
+skipped. Behind a merge queue, the check that a merge group reports every
+required check also leaves such a call out and names it in that line: another job of
+the same name may report the check (`TestQueueFindingsLeaveOutCallsNotRead`).
+The pre-commit hook audits offline, so such a call does not block a commit.
+The pre-push hook and the hosted check audit online and compare all of it.
+
+The file must require at least one check under each such job name, so that a removed
+status rule fails offline too. A job in a workflow that a merge queue leaves out needs
+none. A called workflow whose jobs all run conditionally
+reports no required check, which an offline audit cannot tell from a removed rule: it
+fails there. None of the five workflows above has that shape at its engine pin.
+
+Caller inputs still determine names such as `Licence / REUSE lint (src)`.
+A new or renamed required job needs a matching entry in
+`.github/rulesets/main.json`. Changes to steps alone need no ruleset edit
+(`TestAuditHoristes` in `cmd/standardsctl/audit_horistes_test.go`).
+
 Praetor's own Compliance workflow installs the same lock the same way. The `reuse-lint` hook job
 names the reuse release line by `supplychain.ReuseActionVersion`, and `praetorctl bump` expects
 the same tag (`TestReuseActionPinMatchesRegistryAndEngine` in `internal/bump/release_pins_test.go`).

@@ -161,7 +161,7 @@ func workflowTriggerFindings(ctx context.Context, opts WorkflowTriggerOptions) (
 		callees[strings.TrimPrefix(workflows[i].path, plannedWorkflowDir)] = &workflows[i].spec
 	}
 	unread := resolveExternalCallees(ctx, workflows, callees, opts)
-	called := newCalledWorkflows(files)
+	called := auditCalledWorkflows(ctx, files)
 	var findings []workflowTriggerFinding
 	for i := 0; i < len(workflows) && i < maxWorkflowFiles; i++ {
 		collision := workflows[i].concurrencyFinding(files[i], called, opts.Root)
@@ -219,7 +219,7 @@ func resolveExternalCallees(ctx context.Context, workflows []triggerWorkflow, ca
 			continue
 		}
 		resolvedCount++
-		spec, reason := fetchExternalCallee(ctx, pin, opts)
+		spec, reason := triggerCallee(ctx, pin, opts)
 		if spec != nil {
 			callees[uses] = spec
 		} else {
@@ -228,6 +228,39 @@ func resolveExternalCallees(ctx context.Context, workflows []triggerWorkflow, ca
 		}
 	}
 	return recordUnreadCalls(workflows, unreadReasons)
+}
+
+// triggerCallee shares the ruleset audit's verified non-engine calls. The engine mirrors
+// omit steps, so the draft check still needs the full document at an engine pin. A commit
+// that audit refuses, such as one outside the default branch, is read like any other
+// external call when the check has a reader: it only warns, and takes no required check
+// from the file.
+func triggerCallee(ctx context.Context, pin util.PinnedAction, opts WorkflowTriggerOptions) (*workflowSpec, string) {
+	if entry, known := knownPinnedExternalWorkflows[pin.Action]; known && pin.SHA != entry.sha {
+		if audit, ok := ctx.Value(workflowAuditKey{}).(*workflowAudit); ok {
+			if spec, reason := audit.resolve(ctx, pin); spec != nil || opts.Callees == nil {
+				return spec, reason
+			}
+		}
+	}
+	return fetchExternalCallee(ctx, pin, opts)
+}
+
+// externalCoordinates validates the owner, repository and workflow path before forge reads.
+func externalCoordinates(pin util.PinnedAction) (owner, repo, path string, err error) {
+	parts := strings.Split(pin.Action, "/")
+	if len(parts) < 3 {
+		return "", "", "", fmt.Errorf("action %q has fewer than 3 path segments", pin.Action)
+	}
+	owner, repo = parts[0], parts[1]
+	path = strings.Join(parts[2:], "/")
+	if !strings.HasPrefix(path, plannedWorkflowDir) {
+		return "", "", "", fmt.Errorf("reusable workflow path %q outside %s", path, plannedWorkflowDir)
+	}
+	if err := util.ValidateGitHubRepositoryIdentity(owner, repo); err != nil {
+		return "", "", "", err
+	}
+	return owner, repo, path, nil
 }
 
 // fetchExternalCallee fetches and parses one external reusable workflow document.
@@ -240,30 +273,38 @@ func fetchExternalCallee(ctx context.Context, pin util.PinnedAction, opts Workfl
 		}
 		return nil, reason
 	}
-	parts := strings.Split(pin.Action, "/")
-	if len(parts) < 3 {
-		return nil, fmt.Sprintf("action %q has fewer than 3 path segments", pin.Action)
-	}
-	owner, repo := parts[0], parts[1]
-	path := strings.Join(parts[2:], "/")
-	if !strings.HasPrefix(path, plannedWorkflowDir) {
-		return nil, fmt.Sprintf("reusable workflow path %q outside %s", path, plannedWorkflowDir)
-	}
-	if err := util.ValidateGitHubRepositoryIdentity(owner, repo); err != nil {
+	owner, repo, path, err := externalCoordinates(pin)
+	if err != nil {
 		return nil, err.Error()
 	}
 	data, err := opts.Callees.ReusableWorkflowAt(ctx, owner, repo, path, pin.SHA)
 	if err != nil {
 		return nil, err.Error()
 	}
+	return parseExternalCallee(data, pin)
+}
+
+// parseExternalCallee validates the same document shape for trigger and ruleset audits.
+func parseExternalCallee(data []byte, pin util.PinnedAction) (*workflowSpec, string) {
 	spec, err := ghworkflow.Parse(data)
 	if err != nil {
 		return nil, fmt.Sprintf("parse reusable workflow: %v", err)
 	}
-	if _, reusable := eventTrigger(&spec.On, workflowCallEvent); !reusable {
-		return nil, fmt.Sprintf("callee %s@%s declares no %s trigger", pin.Action, pin.SHA, workflowCallEvent)
+	if reason := invalidCallee(&spec); reason != "" {
+		return nil, fmt.Sprintf("callee %s@%s %s", pin.Action, pin.SHA, reason)
 	}
 	return &spec, ""
+}
+
+// invalidCallee rejects documents that cannot describe the jobs of a reusable workflow.
+func invalidCallee(spec *workflowSpec) string {
+	if _, reusable := eventTrigger(&spec.On, workflowCallEvent); !reusable {
+		return "declares no " + workflowCallEvent + " trigger"
+	}
+	if len(spec.Jobs) == 0 {
+		return "declares no jobs; add a job to the called workflow"
+	}
+	return ""
 }
 
 // recordUnreadCalls maps unread external uses reasons to the job call sites that declare them.

@@ -39,6 +39,7 @@ type ContextOption func(*contextOptions)
 type contextOptions struct {
 	mergeQueue bool
 	declared   []string
+	unread     *UnreadCalls
 }
 
 // WithDeclaredStatusContexts adds the repository's explicit allow-list to workflow contexts.
@@ -88,8 +89,10 @@ func triggersOnMergeGroup(on *yaml.Node) bool {
 
 // splitMergeGroupFiles partitions files into the workflows that trigger on merge_group and the
 // findings for those that do not and would otherwise require a context in the repository named
-// identity. A workflow that requires no context loses nothing in a queue and is no finding.
+// identity. A workflow that requires no context loses nothing in a queue and is no finding, and neither is a call that was not read
+// (UnreadCalls.probe).
 func splitMergeGroupFiles(files []workflowFile, called calledWorkflows, identity string) (kept []workflowFile, findings []MergeQueueFinding, err error) {
+	called.unread = called.unread.probe() // the contexts read here are those of workflows a queue leaves out
 	for i := 0; i < len(files) && i < maxWorkflowFiles; i++ {
 		var spec workflowSpec
 		if err := yaml.Unmarshal(files[i].Data, &spec); err != nil {
@@ -116,6 +119,7 @@ func selectContexts(files []workflowFile, called calledWorkflows, identity strin
 	if err := (config.BranchProtectionPolicy{StatusContexts: opts.declared}).Validate(); err != nil {
 		return nil, err
 	}
+	called.unread = opts.unread
 	if opts.mergeQueue {
 		kept, _, err := splitMergeGroupFiles(files, called, identity)
 		if err != nil {
@@ -134,13 +138,14 @@ func selectContexts(files []workflowFile, called calledWorkflows, identity strin
 			contexts = append(contexts, declared)
 		}
 	}
-	return contexts, nil
+	return opts.unread.order(contexts), nil
 }
 
 // MergeQueueFindings lists, for the repository at repoPath with planned applied over its
 // workflows (RequiredStatusContextsPlanned), every workflow that requires a pull request check
-// but lacks the merge_group trigger. A nil planned reads the workflows on disk alone.
-func MergeQueueFindings(ctx context.Context, repoPath string, planned map[string][]byte) ([]MergeQueueFinding, error) {
+// but lacks the merge_group trigger. A nil planned reads the workflows on disk alone. With WithUnreadCalls, a call refused offline is
+// no finding; UnreadCalls.NotCompared names it.
+func MergeQueueFindings(ctx context.Context, repoPath string, planned map[string][]byte, opts ...ContextOption) ([]MergeQueueFinding, error) {
 	if ctx == nil {
 		return nil, errors.New("merge queue findings require a context")
 	}
@@ -158,7 +163,9 @@ func MergeQueueFindings(ctx context.Context, repoPath string, planned map[string
 	if err != nil {
 		return nil, err
 	}
-	_, findings, err := splitMergeGroupFiles(files, newCalledWorkflows(files), identity)
+	called := auditCalledWorkflows(ctx, files)
+	called.unread = newContextOptions(opts).unread
+	_, findings, err := splitMergeGroupFiles(files, called, identity)
 	return findings, err
 }
 

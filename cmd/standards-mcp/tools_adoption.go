@@ -114,7 +114,10 @@ func (s *Server) createAdoptTool() (mcp.Tool, error) {
 
 	// Adoption installs git hooks and, with force, replaces drifted audit-locked files with a
 	// backup (adopt.ForceContract): destructive, and re-runnable (idempotent) once applied.
-	return mcp.NewMutatingTool("standards_adopt", "Adopt any codebase into Praetor governance in 1 step", schema, s.runAdoptTool, true, true)
+	tool, err := mcp.NewMutatingTool("standards_adopt", "Adopt any codebase into Praetor governance in 1 step", schema, s.runAdoptTool, true, true)
+	// Keep the destructive hint while disclosing the optional pinned workflow read.
+	tool.Annotations.OpenWorldHint = true
+	return tool, err
 }
 
 // runAdoptTool adopts a repository using the running server's engine build identity.

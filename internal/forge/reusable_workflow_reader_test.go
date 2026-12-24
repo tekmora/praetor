@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -45,6 +46,13 @@ func (f *rawWorkflowForge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// failsWith accepts an error that names every part.
+func failsWith(parts ...string) func([]byte, error) bool {
+	return func(_ []byte, err error) bool {
+		return err != nil && !slices.ContainsFunc(parts, func(part string) bool { return !strings.Contains(err.Error(), part) })
+	}
+}
+
 // TestGitHubDriver_ReusableWorkflowAt verifies ReusableWorkflowAt against a stand-in forge (order
 // engine-hiss18-cross-repo-reusable-20261027). Negative: a short SHA, a path outside the workflows
 // directory and an invalid owner are refused with zero requests. Positive: 200 returns the body.
@@ -78,14 +86,14 @@ func TestGitHubDriver_ReusableWorkflowAt(t *testing.T) {
 	}{
 		{"status 200", http.StatusOK, "on: workflow_call\njobs: {}\n",
 			func(got []byte, err error) bool { return err == nil && string(got) == "on: workflow_call\njobs: {}\n" }},
+		{"status 403", http.StatusForbidden, "API rate limit exceeded",
+			failsWith("HTTP 403", "API rate limit exceeded")},
 		{"status 404", http.StatusNotFound, "Not Found",
 			func(_ []byte, err error) bool { return errors.Is(err, ErrRepositoryNotVisible) }},
 		{"status 500", http.StatusInternalServerError, "internal server fault",
-			func(_ []byte, err error) bool {
-				return err != nil && strings.Contains(err.Error(), "HTTP 500") && strings.Contains(err.Error(), "internal server fault")
-			}},
+			failsWith("HTTP 500", "internal server fault")},
 		{"body above bound", http.StatusOK, strings.Repeat("x", maxReusableWorkflowBytes+1),
-			func(_ []byte, err error) bool { return err != nil && strings.Contains(err.Error(), "exceeds") }},
+			failsWith("exceeds")},
 	}
 	for _, c := range answered {
 		forge.code, forge.body = c.code, c.body
