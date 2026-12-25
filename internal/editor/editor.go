@@ -212,7 +212,23 @@ func SynthesizeContext(ctx context.Context, opts Options) (_ *EditorConfigSet, e
 	}, nil
 }
 
+// dispatchEditorFiles returns the generated files of the enabled editors, Visual Studio's last.
 func dispatchEditorFiles(editorMap map[string]bool, arch string, plan Plan) ([]GeneratedFile, error) {
+	files := plainEditorFiles(editorMap, arch, plan)
+	// Visual Studio renders a shared template, which can fail, so it sits outside the
+	// generators that cannot. It stays last, as it was among them.
+	if !editorMap[EditorVisualStudio] {
+		return files, nil
+	}
+	tidy, err := generateVisualStudio()
+	if err != nil {
+		return nil, err
+	}
+	return append(files, tidy...), nil
+}
+
+// plainEditorFiles renders the selected editors' files of every generator that cannot fail.
+func plainEditorFiles(editorMap map[string]bool, arch string, plan Plan) []GeneratedFile {
 	var files []GeneratedFile
 	if editorMap[EditorUniversal] {
 		files = append(files, generateUniversalEditorConfig()...)
@@ -236,16 +252,24 @@ func dispatchEditorFiles(editorMap map[string]bool, arch string, plan Plan) ([]G
 			files = append(files, generator.generate(arch, plan)...)
 		}
 	}
-	// Visual Studio renders a shared template, which can fail, so it sits outside the
-	// table of generators that cannot. It stays last, as it was in the table.
-	if !editorMap[EditorVisualStudio] {
-		return files, nil
+	return files
+}
+
+// OwnedPaths lists every file the generators keep current in a workspace: what every editor's
+// generator writes, without the developer-owned files (IsPreservedEditorFile). Visual Studio's
+// one file, .clang-tidy, is developer-owned, so its generator is not asked.
+func OwnedPaths() []string {
+	all := make(map[string]bool, len(supportedEditorIDs))
+	for _, id := range supportedEditorIDs {
+		all[id] = true
 	}
-	tidy, err := generateVisualStudio()
-	if err != nil {
-		return nil, err
+	var paths []string
+	for _, file := range plainEditorFiles(all, "", Plan{}) {
+		if !IsPreservedEditorFile(file.Path) {
+			paths = append(paths, file.Path)
+		}
 	}
-	return append(files, tidy...), nil
+	return paths
 }
 
 var editorAliases = map[string]string{

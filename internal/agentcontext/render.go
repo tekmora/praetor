@@ -156,6 +156,20 @@ func SkillDirs(clients []string) (selected, excluded []string, err error) {
 	return partitionTargets(clients, func(target vendorTarget) string { return target.skillDir })
 }
 
+// ClientCopyDirs returns every persona and skill directory a client reads a copy from, in
+// registry order, whatever a repository's agent_clients selects.
+func ClientCopyDirs() (personas, skills []string) {
+	for _, target := range vendorTargets {
+		if target.personaDir != "" {
+			personas = append(personas, target.personaDir)
+		}
+		if target.skillDir != "" {
+			skills = append(skills, target.skillDir)
+		}
+	}
+	return personas, skills
+}
+
 // SelectedClients resolves a client selection to the agent client ids it keeps and the ones it
 // leaves out, both in registry order, under the same rules as the context files: nil keeps
 // every client, an empty list none, and an unknown id fails. A step that acts per client

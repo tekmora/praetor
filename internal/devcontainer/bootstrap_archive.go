@@ -69,6 +69,9 @@ func frameBootstrapArchive(data []byte) ([]BootstrapArtifact, error) {
 
 func bootstrapPartName(index int) string { return fmt.Sprintf("praetor-source.%03d.b64", index) }
 
+// SourceArchivePattern matches the file names of the source archive's parts (bootstrapPartName).
+const SourceArchivePattern = "praetor-source.*.b64"
+
 func decodeBootstrapArchive(ctx context.Context, data []byte) (files []bootstrapSourceFile, err error) {
 	reader, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {

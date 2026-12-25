@@ -56,7 +56,7 @@ func auditedReadmeState(manifest *config.Manifest, opts *auditOptions, content s
 // than from the clone's remote, so a mirror or a copy without one verifies and renders the same
 // block, and a link into another repository or onto an unknown host is stale. Audit verifies
 // the block against it and `docs readme` renders the block from it, so a rendered block passes
-// the audit.
+// the audit. The range ignore is read back from content the same way (readmegovernance.RangeIgnored).
 func readmeGovernanceState(manifest *config.Manifest, base *baseline.Baseline, baselineKnown bool, content string) (readmegovernance.State, error) {
 	documentationEnabled := false
 	if manifest != nil {
@@ -77,5 +77,6 @@ func readmeGovernanceState(manifest *config.Manifest, base *baseline.Baseline, b
 		RepositoryOwner:      owner,
 		RepositoryName:       name,
 		RepositoryHost:       readmegovernance.LinkedHost(content, owner, name),
+		RangeIgnore:          readmegovernance.RangeIgnored(content),
 	}, nil
 }

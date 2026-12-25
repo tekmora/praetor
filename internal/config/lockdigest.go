@@ -20,6 +20,8 @@ const (
 	digestPrefix = "sha256:"
 	// archetypeDirName holds the profile archetypes a lockfile pins.
 	archetypeDirName = ".config/archetypes"
+	// ArchetypeDir is the repository-relative catalog directory adoption materializes.
+	ArchetypeDir = archetypeDirName
 	// facetDirName holds the facet archetypes a lockfile pins.
 	facetDirName = "facets"
 	// emptyInputDigest is sha256 of zero bytes, the classic placeholder value.

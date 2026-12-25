@@ -5,48 +5,98 @@
 package adopt
 
 import (
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
 
-// Positive: every artifact adoption later compares byte for byte must be named, or a formatter
-// is free to rewrite the one that was left out (#116).
-func TestManagedArtifactsNameEveryComparedFile(t *testing.T) {
-	got := make(map[string]bool)
-	for _, path := range managedArtifacts(DocumentationFamilies()) {
-		got[path] = true
-	}
+// Positive (#371): the inventory is composed from the writers' own paths, every entry anchored
+// at the repository root and a directory where the set of files varies. The exhaustive proof over
+// a real adoption is TestAdoptedFormatterInventory_ClassifiesEveryOutput in cmd/standardsctl.
+func TestManagedArtifactsAreAnchoredAndComposedFromTheWriters(t *testing.T) {
+	paths := managedArtifacts(DocumentationFamilies(), nil)
 	for _, required := range []string{
-		manifestFile, lockFile, baselineFile, agentsFile, devcontainerFile,
-		lefthookFile, evasionHookFile, rulesetFile, labelsFile, paperclipFile,
-		auditorAgentFile, gatekeeperFile, DocumentationWorkflowFile,
+		"/AGENTS.md", "/AGENTS.readonly.md", "/CLAUDE.md", "/.codex/rules.md", "/.cursor/rules/hiss-invariants.mdc",
+		"/.config/archetypes/", "/.devcontainer/Dockerfile.praetor", "/.devcontainer/praetor-source.*.b64",
+		"/.agents/agents/", "/.claude/agents/", "/.agents/skills/", "/.claude/skills/social-text/",
+		"/.config/agent/checkpoint.json", "/.config/lefthook/scripts/checkpoint.py", "/.vscode/settings.json",
+		"/.paperclip/rules.md", "/.github/workflows/reuse.yml", "/tools/secrets/gate/main.go",
+		"/" + DocumentationWorkflowFile, "/tools/markdownlint/package.json", "/tools/figures/player.lock.json",
 	} {
-		if !got[required] {
-			t.Errorf("managed artifact %q is written and compared but never declared to a formatter", required)
+		if !slices.Contains(paths, required) {
+			t.Errorf("the formatter inventory lacks %q", required)
 		}
 	}
-	for _, name := range []string{
-		"package.json", "package-lock.json", "markdownlint-cli2.yaml", "verify.mjs", "no-private-scratch-links.mjs",
-	} {
-		path := "tools/markdownlint/" + name
-		if !got[path] {
-			t.Errorf("documentation gate asset %q is not protected from formatter rewrites", path)
+	for _, path := range paths {
+		if !strings.HasPrefix(path, "/") {
+			t.Errorf("unanchored entry %q matches that name in every directory", path)
+		}
+	}
+	for _, own := range []string{"/.claude/skills/", "/.clang-tidy", "/.editorconfig", "/README.md", "/package.json", "/.standards.yaml"} {
+		if slices.Contains(paths, own) {
+			t.Errorf("the formatter inventory claims %q, which holds the repository's own text", own)
 		}
 	}
 }
 
-// Boundary: the set is deterministic, so the emitted block does not churn between runs.
+// Boundary: the set is deterministic, so the emitted block does not churn between runs, and a
+// disabled documentation facet lists none of its files.
 func TestManagedArtifactsAreSortedAndUnique(t *testing.T) {
-	paths := managedArtifacts(DocumentationFamilies())
-	seen := make(map[string]bool, len(paths))
-	for i, path := range paths {
-		if seen[path] {
-			t.Errorf("duplicate managed artifact %q", path)
+	paths := managedArtifacts(DocumentationFamilies(), []string{"social-text"})
+	if !slices.IsSorted(paths) || len(slices.Compact(slices.Clone(paths))) != len(paths) {
+		t.Fatalf("managed artifacts must be sorted and unique: %v", paths)
+	}
+	for _, path := range managedArtifacts(nil, nil) {
+		if strings.HasPrefix(path, "/tools/figures/") || strings.HasPrefix(path, "/tools/markdownlint/") {
+			t.Errorf("%q is listed without the documentation facet", path)
 		}
-		seen[path] = true
-		if i > 0 && paths[i-1] > path {
-			t.Errorf("managed artifacts must be sorted: %q precedes %q", paths[i-1], path)
-		}
+	}
+}
+
+// Positive: an upstream skill the manifest pins gets its client copy listed. Negative: without
+// the pin the copy is the repository's own skill, and a manifest that does not parse is an error
+// rather than an inventory without the pins. Boundary: no manifest pins nothing.
+func TestPinnedSkillNames(t *testing.T) {
+	root := t.TempDir()
+	if names, err := pinnedSkillNames(t.Context(), root); err != nil || names != nil {
+		t.Fatalf("without a manifest: %v, %v", names, err)
+	}
+	mustWrite(t, filepath.Join(root, manifestFile), "version: 1\nskills:\n  upstream:\n"+
+		"    - repo: https://example.org/skills.git\n      tag: v1.0.0\n"+
+		"      commit: "+strings.Repeat("a1", 20)+"\n      skills: [house-style]\n")
+	names, err := pinnedSkillNames(t.Context(), root)
+	if err != nil || !slices.Equal(names, []string{"house-style"}) {
+		t.Fatalf("pinned skills = %v, %v", names, err)
+	}
+	const copyPattern = "/.claude/skills/house-style/"
+	if !slices.Contains(managedArtifacts(nil, names), copyPattern) || slices.Contains(managedArtifacts(nil, nil), copyPattern) {
+		t.Fatalf("%s must be listed exactly when the manifest pins it", copyPattern)
+	}
+	mustWrite(t, filepath.Join(root, manifestFile), "version: [\n")
+	if _, err := pinnedSkillNames(t.Context(), root); err == nil {
+		t.Fatal("an unparsable manifest yielded an inventory")
+	}
+}
+
+// Positive: the block of the earlier release passes, and merging refreshes it. Negative: that
+// block without one of its paths is stale.
+func TestVerifyManagedFormatterIgnoreAcceptsTheEarlierBlock(t *testing.T) {
+	families := DocumentationFamilies()
+	earlier := "operator-output/\n\n" + renderFormatterIgnoreBlock(managedFormatterHeader, earlierManagedArtifacts(families))
+	if err := VerifyManagedFormatterIgnore(earlier, families); err != nil {
+		t.Fatalf("the earlier block was rejected: %v", err)
+	}
+	merged, err := mergeManagedIgnore(earlier, families)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if merged == earlier || VerifyManagedFormatterIgnore(merged, families) != nil {
+		t.Fatalf("adoption did not refresh the earlier block:\n%s", merged)
+	}
+	short := strings.Replace(earlier, "\n"+lockFile+"\n", "\n", 1)
+	if err := VerifyManagedFormatterIgnore(short, families); err == nil {
+		t.Fatal("an earlier block without a managed path passed")
 	}
 }
 
@@ -87,7 +137,7 @@ func TestMergeManagedIgnoreCreatesTheBlock(t *testing.T) {
 	if !strings.Contains(merged, managedIgnoreBegin) || !strings.Contains(merged, managedIgnoreEnd) {
 		t.Fatalf("the block must be delimited, got:\n%s", merged)
 	}
-	for _, path := range managedArtifacts(DocumentationFamilies()) {
+	for _, path := range managedArtifacts(DocumentationFamilies(), nil) {
 		if !strings.Contains(merged, path) {
 			t.Errorf("merged content must name %q", path)
 		}
@@ -230,12 +280,13 @@ func TestMergeManagedIgnoreRefusesAnOversizedFile(t *testing.T) {
 }
 
 // historicalFormatterBlock reproduces, byte for byte, the block adoption wrote before the
-// documentation facet joined the inventory: the same markers and paths under the old comment.
+// documentation facet joined the inventory: the same markers and unanchored paths under the old
+// comment.
 func historicalFormatterBlock() string {
 	return managedIgnoreBegin + "\n" +
 		"# praetorctl audit compares these byte for byte. A formatter that rewrites\n" +
 		"# them fails the gate with an error that reads like a hand edit.\n" +
-		strings.Join(managedArtifacts(nil), "\n") + "\n" + managedIgnoreEnd + "\n"
+		strings.Join(earlierManagedArtifacts(nil), "\n") + "\n" + managedIgnoreEnd + "\n"
 }
 
 // Positive: an earlier adopter's .prettierignore differs from the current rendering only in the
