@@ -17,7 +17,11 @@ import (
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
-const renovatePinDescription = "praetor workflow engine commit pin: track the engine default branch"
+const (
+	renovatePinDescription = "praetor workflow engine commit pin: track the engine default branch"
+	// renovatePinDependency is the name Renovate knows the workflow engine pins by.
+	renovatePinDependency = "praetor-workflow-engine-pin"
+)
 
 // renovatePinBranch names the branch the pin manager in data is to follow: the default branch of the engine repository, as the
 // engine checkout adoption runs from records it. Without that record a manager that is there keeps its branch, for an earlier
@@ -94,6 +98,11 @@ func recordedEngineBranch(ctx context.Context, root string) (string, error) {
 // renderRenovatePinManager constructs the Renovate regex customManager configuration for workflow engine commit pins
 // that follow branch.
 func renderRenovatePinManager(branch string) (jsontext.Value, error) {
+	return renderPinManagerAt(branch, engineForgeURL)
+}
+
+// renderPinManagerAt renders the pin manager that follows branch of the repository at address.
+func renderPinManagerAt(branch, address string) (jsontext.Value, error) {
 	// Keep this dependency name outside the engine module/repository namespaces disabled by
 	// renovateEngineNames. Updating a workflow pin is independent of managed asset updates.
 	manager := map[string]any{
@@ -103,8 +112,8 @@ func renderRenovatePinManager(branch string) (jsontext.Value, error) {
 			fmt.Sprintf(workflowPinPattern, "PRAETOR_COMMIT", `[0-9a-f]{40}`),
 			fmt.Sprintf(workflowPinPattern, "PRAETOR_REF", `[0-9a-fA-F]{7,40}`),
 		},
-		"depNameTemplate":     "praetor-workflow-engine-pin",
-		"packageNameTemplate": engineForgeURL,
+		"depNameTemplate":     renovatePinDependency,
+		"packageNameTemplate": address,
 		// git-refs looks the value up among heads and tags only, so the "HEAD" of earlier releases
 		// never resolved and no pin was ever updated. The value cannot be left out either: a regex
 		// manager without one is a configuration error before Renovate 44.62.2.

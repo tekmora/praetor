@@ -4,6 +4,7 @@
 package adopt
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/jsontext"
 	"errors"
@@ -18,15 +19,17 @@ import (
 // auditRenovatePinRule judges the workflow pin manager adoption owns in the Renovate configuration data, read from rel:
 // it has to hold what running writes, on the branch the entry follows (renovatePinBranch without an engine checkout). A
 // configuration without the entry is not judged. A difference fails, except in a repository that pins only other engine
-// builds than running: nothing there changed, so it is a warning until the pin moves.
-func auditRenovatePinRule(ctx context.Context, s *adoptSession, rel string, data []byte, running buildid.Identity) (string, error) {
-	const gate = "renovate-engine-bumps: "
+// builds than running: nothing there changed, so it is a warning until the pin moves. Without a difference it returns
+// pass. kept gives the repair of an entry adoption does not rewrite, "" for one it does.
+func auditRenovatePinRule(ctx context.Context, s *adoptSession, rel string, data []byte, running buildid.Identity,
+	pass string, kept func(jsontext.Value) string) (string, error) {
+	const gate = renovateGate
 	found, want, err := differingRenovatePin(ctx, data)
 	if err != nil {
 		return "", fmt.Errorf("[FAIL] %s%s: %w", gate, rel, err)
 	}
 	if found == nil {
-		return "[PASS] " + gate + rel + " disables engine packages; updates arrive through coordinated adoption.", nil
+		return pass, nil
 	}
 	builds, err := declaredEngineBuilds(ctx, s)
 	if err != nil {
@@ -40,6 +43,7 @@ func auditRenovatePinRule(ctx context.Context, s *adoptSession, rel string, data
 	if err != nil {
 		return "", fmt.Errorf("[FAIL] %s%s: %w", gate, rel, err)
 	}
+	repair = cmp.Or(kept(found), repair)
 	fault := fmt.Sprintf("%s: the Renovate entry %q differs from what engine %s writes: %s; %s", rel, renovatePinDescription,
 		running, strings.Join(differences, ", "), repair)
 	if pinsOnlyOtherBuilds(builds, running) {

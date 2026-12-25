@@ -114,6 +114,27 @@ func TestReplaceMember_Boundary_FirstLastAndOtherTypes(t *testing.T) {
 	}
 }
 
+// Positive: the member goes with the comma that separated it and every other byte stays. Boundary: the first, the last
+// and the only member. Negative: an absent or nested member, a duplicate name and a non-object are refused.
+func TestRemoveMember(t *testing.T) {
+	for _, tc := range []struct{ name, raw, want string }{
+		{"middle", "{\r\n  \"b\": 1.50,\r\n  \"a\": [\r\n  ],\r\n  \"c\": \"\\u003c\"\r\n}\r\n", "{\r\n  \"b\": 1.50,\r\n  \"c\": \"\\u003c\"\r\n}\r\n"},
+		{"first", "{\n  \"a\": {\"x\": [1, 2]},\n  \"b\": 2\n}\n", "{\n  \"b\": 2\n}\n"},
+		{"last", "{\n  \"b\": 2,\n  \"a\": 1\n}", "{\n  \"b\": 2\n}"},
+		{"only", "{\n  \"a\": 1\n}\n", "{\n}\n"},
+		{"comma after a space", `{"a": 1 , "b": 2}`, `{ "b": 2}`},
+		{"absent", `{"b": 2}`, ""},
+		{"nested", `{"b": {"a": 1}}`, ""},
+		{"twice", `{"a": 1, "a": 2}`, ""},
+		{"no object", `["a"]`, ""},
+	} {
+		got, err := RemoveMember([]byte(tc.raw), "a")
+		if string(got) != tc.want || (err == nil) != (tc.want != "") {
+			t.Errorf("%s: RemoveMember = %q, %v; want %q", tc.name, got, err, tc.want)
+		}
+	}
+}
+
 func TestAppendMember_PreservesExistingBytesAndOrder(t *testing.T) {
 	raw := []byte("{\"note\":\"\\u003c\",\r\n \"n\":9007199254740993 }\r\n")
 	got, err := AppendMember(raw, "added", jsontext.Value(`{"ok":true}`))

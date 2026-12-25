@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: changed
+breaking: true
+title: 'adopt: a Renovate configuration that extends github>plurano/horistes in one plain form keeps no copy of a praetor entry that preset has the whole effect of, today the engine pin manager, the engine packageRules entry and, where the DevContainer paths are all it has to list, the managed-files entry. That holds for the entries an earlier release wrote too; an edited praetor entry stays and is named. Outside the plain form adoption writes what it writes without the preset and names the reason in one line. While the public preset cannot be read, adoption adds what is missing, refreshes what an earlier release wrote and leaves each edited entry as it is. The audit is stricter for an unchanged repository: a configuration that names the preset and gets one of the three entries neither from itself nor from a preset that counts passed before where only the pin manager or the managed-files entry was missing, and fails now until praetorctl adopt adds it. The audit also fails a new copy; offline, a missing entry the preset could carry is a warning that names it. Where renovate-ignore is declined the audit judges as without the preset and says so.'
