@@ -805,15 +805,19 @@ the next release line as `0.1.0-dev`; verification uses neither Git tags nor the
 binary's build identity, so shallow checkouts produce the same result. Non-release
 build identities can be commit hashes and cannot supply a marketplace SemVer version.
 
-For release archives, `.goreleaser.yaml` runs `release plugin-version --version={{.Version}}`
-before packaging the plugin. The release tag supplies both this version and the binaries'
-`main.version`. The stamper accepts the matching `X.Y.Z-dev` declaration or an exact rerun,
-refuses a missing, malformed or different release line before writing, preserves other
-manifest fields and verifies the written version. Advance the development declaration
-when preparing a new release line; a forgotten advance fails the release instead of
-shipping a stale version. This keeps the existing release tag as the source and avoids a
-second version configuration. See `internal/compiler/plugin_version_test.go` and
-`cmd/standardsctl/release_plugin_version_test.go` for negative cases and readback coverage.
+For release archives, the release commit writes the version with
+`praetorctl release plugin-version --version=X.Y.Z`, and `.goreleaser.yaml` runs the same
+command with `--check --snapshot={{.IsSnapshot}} --version={{.Version}}` before the build. The
+writing form accepts the matching `X.Y.Z-dev` declaration or an exact rerun, refuses a missing,
+malformed or different release line before writing, preserves other manifest fields and
+verifies the written version.
+The checking form writes nothing, so Go stamps the binaries from an unchanged checkout: it
+accepts exactly the tag's version, or any `-dev` declaration when GoReleaser builds a
+snapshot. A tag that only ends in `-snapshot` is a release like any other. The release tag
+supplies both this version and the binaries' `main.version`, which keeps the tag the source and
+avoids a second version configuration. When the manifest moves is described in
+[cutting a release](releasing.md#cutting-a-release). See `internal/compiler/plugin_version_test.go`
+and `cmd/standardsctl/release_plugin_version_test.go` for negative cases and readback coverage.
 The hook and archive glob use GoReleaser's documented
 [global hooks](https://goreleaser.com/customization/general/hooks/) and
 [archive files](https://goreleaser.com/customization/package/archives/).

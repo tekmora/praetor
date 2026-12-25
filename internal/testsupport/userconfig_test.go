@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -137,5 +138,37 @@ func TestIsolateUserConfig_Positive_HelperProcessReusesRoot(t *testing.T) {
 	noop()
 	if _, err := os.Stat(root); err != nil {
 		t.Fatalf("the reuse cleanup removed the parent's root: %v", err)
+	}
+}
+
+// Positive and Boundary: the cache entries follow the variables set on the host, and are resolved
+// from HOME where none is set, so a replaced HOME never moves the module cache.
+func TestGoCacheEnv_PositiveBoundary(t *testing.T) {
+	host := t.TempDir()
+	t.Setenv("GOPATH", host)
+	t.Setenv("GOMODCACHE", filepath.Join(host, "modules"))
+	t.Setenv("GOCACHE", filepath.Join(host, "build"))
+	want := []string{"GOPATH=" + host, "GOMODCACHE=" + filepath.Join(host, "modules"), "GOCACHE=" + filepath.Join(host, "build")}
+	if got := GoCacheEnv(); !slices.Equal(got, want) {
+		t.Errorf("GoCacheEnv() = %q, want %q", got, want)
+	}
+	t.Setenv("GOMODCACHE", "")
+	if got := GoCacheEnv(); !slices.Contains(got, "GOMODCACHE="+filepath.Join(host, "pkg", "mod")) {
+		t.Errorf("without GOMODCACHE: %q, want the module cache below GOPATH", got)
+	}
+}
+
+// Negative: where no variable names a place, the entries are left out, since an empty one says nothing.
+func TestGoCacheEnv_Negative_NothingNamesAPlace(t *testing.T) {
+	for _, key := range []string{"HOME", "USERPROFILE", "home", "XDG_CACHE_HOME", "LocalAppData", "GOPATH", "GOMODCACHE", "GOCACHE"} {
+		t.Setenv(key, "")
+	}
+	if got := GoCacheEnv(); len(got) != 0 {
+		t.Errorf("GoCacheEnv() = %q, want no entry", got)
+	}
+	host := t.TempDir()
+	t.Setenv("GOCACHE", host)
+	if got := GoCacheEnv(); !slices.Equal(got, []string{"GOCACHE=" + host}) {
+		t.Errorf("GoCacheEnv() = %q, want the one place that is named", got)
 	}
 }

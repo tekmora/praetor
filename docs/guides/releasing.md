@@ -129,7 +129,11 @@ so an upload after it fails; the flow never makes one (#43).
    from the Linux `praetorctl` binaries and the same license and notices files, which land
    under `/usr/local/share/praetor/` in the image, pushes a `linux/amd64` and `linux/arm64`
    manifest list with buildx's SBOM and provenance attestations, and `docker_signs` signs
-   the pushed digest keyless.
+   the pushed digest keyless. No build hook changes a tracked or unignored file, so Go stamps
+   the binaries from an unchanged checkout; the job then reads the stamp of every binary in
+   `dist/artifacts.json` with `go version -m` and fails on `+dirty` or anything but
+   `vcs.modified=false` (`TestReleaseBeforeHooks_Positive_BuildFromAnUnchangedCheckout`,
+   `TestReleaseStampCheck_PositiveNegativeBoundary`).
 3. `cosign verify-blob` checks `checksums.txt.sigstore.json` against this workflow's
    identity before anything else trusts it.
 4. `praetorctl provenance -checksums dist/checksums.txt` writes one in-toto SLSA v1.0
@@ -167,8 +171,8 @@ regenerates the notices' component tables; a new component or an unreviewed lice
 until its row is written by hand (`internal/supplychain/notices.go`). ADR-0013 records the
 design.
 
-A failure in steps 3 to 7 leaves the release a draft, but the image, and after step 7 the
-chart, are already on GHCR. A rerun of the job pushes over the same tags.
+A failure in the stamp check or in steps 3 to 7 leaves the release a draft, but the image,
+and after step 7 the chart, are already on GHCR. A rerun of the job pushes over the same tags.
 
 ### First release: make the GHCR packages public
 
@@ -194,7 +198,9 @@ docker run --rm ghcr.io/tekmora/praetor:0.0.1-snapshot-amd64 version
 token, so `--skip=sign` is required outside CI; `--skip=sbom` drops the Syft dependency.
 `GORELEASER_CURRENT_TAG` is needed while the newest tag is a moving flavor tag such as
 `bleeding`, which is not SemVer and fails the snapshot version template. The run leaves
-`<version>-snapshot-amd64` and `<version>-snapshot-arm64` images.
+`<version>-snapshot-amd64` and `<version>-snapshot-arm64` images. A snapshot needs the shipped
+plugin on a `-dev` version, so it is refused on a tagged release commit until the manifest has
+[moved to the next one](#cutting-a-release).
 
 Build Level 3 is not claimed. The provenance is generated and signed in the same job as
 the build steps, and SLSA Build Level 3 requires signing that the build steps cannot reach.
@@ -525,6 +531,18 @@ the commit that lands. The tag is therefore made after the merge, on `main`, and
    `no changelog fragments to render` and leaves `CHANGELOG.md` untouched. Commit the
    result, `.gitkeep` included, and merge it through a pull request.
 
+   For this repository, the same commit sets the version of the shipped plugin
+   (`.agents/plugins/praetor/plugin.json`), which the release only checks:
+
+   ```bash
+   praetorctl release plugin-version --version=0.1.0
+   ```
+
+   It accepts a manifest on `0.1.0-dev`. For another line, such as a minor release after
+   `0.1.1-dev`, set the `version` field to `0.2.0-dev` first. A tag on a commit whose manifest
+   differs fails in the first build hook, before anything is built
+   (`TestReleaseBeforeHooks_NegativeBoundary_DevelopmentManifest`).
+
 2. Tag the merged commit and push only the tag:
 
    ```bash
@@ -545,6 +563,12 @@ the commit that lands. The tag is therefore made after the merge, on `main`, and
 
    The flavor sync runs on the next push to `main`, every six hours, or on
    `gh workflow run sync-flavors.yml`.
+
+4. Once the tag exists, move the plugin to the next development version: set `version` in
+   `.agents/plugins/praetor/plugin.json` to the next patch with `-dev` (`0.1.1-dev` after
+   `v0.1.0`) and merge it through a pull request. The checkout then stops claiming a released
+   version, and a snapshot build, whose version GoReleaser derives as the next patch, is
+   refused until this is done. `praetorctl compile-context --verify` checks the field's form.
 
 `internal/changelog/tracked_fragments_test.go` renders the tracked fragments into a
 temporary copy on every `go test`, so a fragment that would stop step 1 fails the change

@@ -1,0 +1,4 @@
+type: fixed
+title: Release binaries are built from an unchanged checkout, and the release fails on a dirty VCS stamp
+issue: 2252
+breaking: false

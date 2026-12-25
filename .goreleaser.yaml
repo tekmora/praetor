@@ -4,12 +4,16 @@ version: 2
 
 project_name: standards
 
+# No hook may change a tracked or unignored file: Go stamps every binary built from a changed
+# checkout vcs.modified=true (#2252). internal/buildid/release_stamp_test.go runs these hooks in
+# a scratch checkout, and release-binaries.yml reads the stamp of every built binary.
 before:
   hooks:
-    # The tag-derived version also stamps main.version below. Reject a stale development
-    # release line before packaging, and bind the plugin shipped in each archive to it.
-    - go run ./cmd/standardsctl release plugin-version --version={{.Version}}
-    - go mod tidy
+    # The tag-derived version also stamps main.version below. The release commit sets the
+    # shipped plugin's version (docs/guides/releasing.md); this only refuses another one.
+    - go run ./cmd/standardsctl release plugin-version --check --snapshot={{.IsSnapshot}} --version={{.Version}}
+    # -diff reports an untidy go.mod or go.sum and writes neither.
+    - go mod tidy -diff
     # The figure player archive adopters' documentation builds fetch (docs/adr/0021): the one
     # deterministic packer, so the bytes match the digest the engine writes into an adopter's
     # tools/figures/player.lock.json. checksum and release below carry it like an archive.
@@ -105,7 +109,8 @@ archives:
       - LICENSE
       - LICENSES/*
       - THIRD-PARTY-NOTICES.md
-      - .agents/plugins/praetor/**/*
+      # The folder, not `**/*`: that form leaves out the files directly in it, plugin.json among them.
+      - .agents/plugins/praetor
 
 sboms:
   - id: cyclonedx
