@@ -58,6 +58,24 @@ func TestScoreSprawlRejectsExcessDeclarations(t *testing.T) {
 	}
 }
 
+// TestScanFileLiteralsRejectsExcessCompositeLiterals fails closed above maxCompositeLiteralsPerFile.
+func TestScanFileLiteralsRejectsExcessCompositeLiterals(t *testing.T) {
+	stmts := make([]ast.Stmt, maxCompositeLiteralsPerFile+1)
+	for i := 0; i < len(stmts) && i < maxCompositeLiteralsPerFile+1; i++ {
+		stmts[i] = &ast.ExprStmt{X: &ast.CompositeLit{Type: ast.NewIdent("T")}}
+	}
+	fn := &ast.FuncDecl{
+		Name: ast.NewIdent("many"),
+		Type: &ast.FuncType{},
+		Body: &ast.BlockStmt{List: stmts},
+	}
+	file := &ast.File{Name: ast.NewIdent("sample"), Decls: []ast.Decl{fn}}
+	err := scanFileLiterals(token.NewFileSet(), file, "sample.go", nil, map[string][]FileLocation{}, map[string]int{})
+	if err == nil {
+		t.Fatal("excess composite literals accepted")
+	}
+}
+
 // TestScoreSprawlSharedDeclarationLine attributes calls by their source position.
 func TestScoreSprawlSharedDeclarationLine(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sample.go")

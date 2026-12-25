@@ -10,6 +10,7 @@ import (
 	"go/parser"
 	"go/printer"
 	"go/token"
+	"go/types"
 	"os"
 	"path/filepath"
 	"slices"
@@ -47,8 +48,16 @@ type ExceptionEntry struct {
 	Expires string `json:"expires"`
 }
 
+const (
+	// CloneKindFunction marks a duplicate group hashed from a whole Go function body.
+	CloneKindFunction = "function"
+	// CloneKindLiteral marks a duplicate group hashed from a Go composite literal.
+	CloneKindLiteral = "literal"
+)
+
 // DuplicateGroup contains instances of duplicated code.
 type DuplicateGroup struct {
+	Kind       string           `json:"kind,omitempty"`
 	Language   string           `json:"language,omitempty"`
 	Hash       string           `json:"hash"`
 	LOC        int              `json:"loc"`
@@ -66,8 +75,17 @@ type SprawlItem struct {
 	Replacement string `json:"replacement"`
 }
 
+// funcSpan records the 1-based inclusive source line span of a scanned Go function declaration.
+type funcSpan struct {
+	start int
+	end   int
+}
+
 // DedupeReport summarizes codebase duplication and utility sprawl.
 type DedupeReport struct {
+	bodyHashes map[string]struct{}
+	funcSpans  map[string][]funcSpan
+
 	TotalFilesScanned     int              `json:"total_files_scanned"`
 	TotalFuncsScanned     int              `json:"total_funcs_scanned"`
 	SkippedGeneratedFiles int              `json:"skipped_generated_files,omitempty"`
@@ -112,6 +130,52 @@ func (r *DedupeReport) UnscannedLanguages() []string {
 	}
 	sort.Strings(languages)
 	return languages
+}
+
+// recordBodyHash marks hash as the clone key of a qualifying function body, initializing bodyHashes on first use.
+func (r *DedupeReport) recordBodyHash(hash string) {
+	if r.bodyHashes == nil {
+		r.bodyHashes = make(map[string]struct{})
+	}
+	r.bodyHashes[hash] = struct{}{}
+}
+
+// isBodyHash reports whether hash was recorded from a qualifying function body.
+func (r *DedupeReport) isBodyHash(hash string) bool {
+	_, ok := r.bodyHashes[hash]
+	return ok
+}
+
+// recordFuncSpan appends the 1-based inclusive start and end lines of a scanned function in path.
+func (r *DedupeReport) recordFuncSpan(path string, start, end int) {
+	if r.funcSpans == nil {
+		r.funcSpans = make(map[string][]funcSpan)
+	}
+	r.funcSpans[path] = append(r.funcSpans[path], funcSpan{start: start, end: end})
+}
+
+// enclosingFuncLine returns the start line of the first function span in path enclosing line,
+// scanning at most maxDeclsPerFile spans; ok is false when no scanned function encloses line,
+// as for a literal in a package-level var.
+func (r *DedupeReport) enclosingFuncLine(path string, line int) (start int, ok bool) {
+	spans := r.funcSpans[path]
+	for i := 0; i < len(spans) && i < maxDeclsPerFile; i++ {
+		if spans[i].start <= line && line <= spans[i].end {
+			return spans[i].start, true
+		}
+	}
+	return 0, false
+}
+
+// participantLine returns the start line of the function a clone location belongs to: the
+// enclosing scanned function, or for a function-body clone the location's own line. A literal
+// with no enclosing function (a package-level var) belongs to none, so ok is false and it is not
+// counted as a scanned function; its group still fails the scan through Duplicates.
+func (r *DedupeReport) participantLine(kind string, loc FileLocation) (start int, ok bool) {
+	if start, ok := r.enclosingFuncLine(loc.Path, loc.Line); ok {
+		return start, true
+	}
+	return loc.Line, kind != CloneKindLiteral
 }
 
 // ScanOptions configures a repository scan for AST clones and utility sprawl.
@@ -180,22 +244,10 @@ func ScanRepoWithOptions(ctx context.Context, opts ScanOptions) (*DedupeReport, 
 		Unscanned:            scope.unscanned,
 	}
 
-	fset := token.NewFileSet()
 	funcHashMap := make(map[string][]FileLocation)
 	funcLocMap := make(map[string]int)
-	var adopterStarts []adopterGitStart
-
-	for _, relPath := range scannableGoFiles(scope, report) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if err := scanGoFile(ctx, fset, filepath.Join(repoPath, relPath), relPath, funcHashMap, funcLocMap, engineMode, &adopterStarts, report); err != nil {
-			return nil, err
-		}
-	}
-
-	if !engineMode {
-		resolveAdopterGitSprawl(adopterStarts, report)
+	if err := scanGoFiles(ctx, repoPath, scope, funcHashMap, funcLocMap, engineMode, report); err != nil {
+		return nil, err
 	}
 
 	used := make([]bool, len(exceptions))
@@ -263,20 +315,63 @@ func validateExceptionTarget(repoPath string, entry config.Exception) error {
 	return nil
 }
 
+// scanGoFiles resolves per-package map and slice type names across scannable Go files, scans
+// each file in order, and resolves adopter-mode git sprawl when outside the engine module.
+func scanGoFiles(ctx context.Context, repoPath string, scope sourceScope, funcHashMap map[string][]FileLocation, funcLocMap map[string]int, engineMode bool, report *DedupeReport) error {
+	goFiles := scannableGoFiles(scope, report)
+	pkgTypes, err := collectPackageNonStructTypes(ctx, repoPath, goFiles)
+	if err != nil {
+		return err
+	}
+	fset := token.NewFileSet()
+	var adopterStarts []adopterGitStart
+	for i := 0; i < len(goFiles) && i < maxScopeEntries; i++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		relPath := goFiles[i]
+		if err := scanGoFileWithTypes(ctx, fset, filepath.Join(repoPath, relPath), relPath, pkgTypes, funcHashMap, funcLocMap, engineMode, &adopterStarts, report); err != nil {
+			return err
+		}
+	}
+	if !engineMode {
+		resolveAdopterGitSprawl(adopterStarts, report)
+	}
+	return nil
+}
+
 // scanGoFile counts scanned functions and collects clone and sprawl candidates with source ends.
 func scanGoFile(ctx context.Context, fset *token.FileSet, path, relPath string, hashMap map[string][]FileLocation, locMap map[string]int, engineMode bool, adopterStarts *[]adopterGitStart, report *DedupeReport) error {
+	return scanGoFileWithTypes(ctx, fset, path, relPath, nil, hashMap, locMap, engineMode, adopterStarts, report)
+}
+
+// readAndParseGoFile reads path and parses its Go AST under mode, wrapping read or parse errors with relPath.
+func readAndParseGoFile(ctx context.Context, fset *token.FileSet, path, relPath string, mode parser.Mode) (*ast.File, error) {
 	content, err := contextopt.ReadSnapshot(ctx, path)
 	if err != nil {
-		return fmt.Errorf("read dedupe source %s: %w", relPath, err)
+		return nil, fmt.Errorf("read dedupe source %s: %w", relPath, err)
 	}
-	node, err := parser.ParseFile(fset, path, content, parser.ParseComments)
+	node, err := parser.ParseFile(fset, path, content, mode)
 	if err != nil {
-		return fmt.Errorf("parse dedupe source %s: %w", relPath, err)
+		return nil, fmt.Errorf("parse dedupe source %s: %w", relPath, err)
+	}
+	return node, nil
+}
+
+// scanGoFileWithTypes parses path, enforces maxDeclsPerFile, and scans sprawl, functions, and
+// composite literals using package-level non-struct type names from pkgTypes when non-nil.
+func scanGoFileWithTypes(ctx context.Context, fset *token.FileSet, path, relPath string, pkgTypes map[pkgKey]map[string]ast.Expr, hashMap map[string][]FileLocation, locMap map[string]int, engineMode bool, adopterStarts *[]adopterGitStart, report *DedupeReport) error {
+	node, err := readAndParseGoFile(ctx, fset, path, relPath, parser.ParseComments)
+	if err != nil {
+		return err
 	}
 
 	if util.IsGeneratedGoSource(node) {
 		report.SkippedGeneratedFiles++
 		return nil
+	}
+	if len(node.Decls) > maxDeclsPerFile {
+		return fmt.Errorf("too many declarations in %s", relPath)
 	}
 	report.TotalFilesScanned++
 
@@ -285,35 +380,208 @@ func scanGoFile(ctx context.Context, fset *token.FileSet, path, relPath string, 
 	}
 
 	imports := fileImports(node)
+	scopes := resolveFileScopesForPkg(node, relPath, pkgTypes)
+	if err := scanFuncDecls(fset, node, relPath, imports, scopes, hashMap, locMap, report); err != nil {
+		return err
+	}
+	return scanFileLiteralsWithScopes(fset, node, relPath, imports, scopes, hashMap, locMap)
+}
 
-	for _, decl := range node.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
+// scanFuncDecls scans up to maxDeclsPerFile declarations in node for function bodies,
+// skipping bodyless declarations and returning the first scanFuncDecl error.
+func scanFuncDecls(fset *token.FileSet, node *ast.File, relPath string, imports map[string]string, scopes scopeInfo, hashMap map[string][]FileLocation, locMap map[string]int, report *DedupeReport) error {
+	for i := 0; i < len(node.Decls) && i < maxDeclsPerFile; i++ {
+		fn, ok := node.Decls[i].(*ast.FuncDecl)
 		if !ok || fn.Body == nil {
 			continue
 		}
-		report.TotalFuncsScanned++
-		if len(fn.Body.List) < minCloneStatements {
-			continue
+		if err := scanFuncDecl(fset, fn, relPath, imports, scopes, hashMap, locMap, report); err != nil {
+			return err
 		}
-
-		hashKey, lines, err := cloneKey(fset, fn, imports)
-		if err != nil {
-			return fmt.Errorf("print dedupe source %s: %w", relPath, err)
-		}
-		if lines < minCloneLines {
-			continue
-		}
-		pos := fset.Position(fn.Pos())
-
-		hashMap[hashKey] = append(hashMap[hashKey], FileLocation{
-			Path:     relPath,
-			Line:     pos.Line,
-			EndLine:  fset.Position(fn.End()).Line,
-			FuncName: fn.Name.Name,
-		})
-		locMap[hashKey] = lines
 	}
 	return nil
+}
+
+// scanFuncDecl counts fn, records its line span, and adds qualifying body clone keys to hashMap and locMap.
+// It returns a wrapped error when printing the normalized body fails.
+func scanFuncDecl(fset *token.FileSet, fn *ast.FuncDecl, relPath string, imports map[string]string, scopes scopeInfo, hashMap map[string][]FileLocation, locMap map[string]int, report *DedupeReport) error {
+	report.TotalFuncsScanned++
+	pos := fset.Position(fn.Pos())
+	endLine := fset.Position(fn.End()).Line
+	report.recordFuncSpan(relPath, pos.Line, endLine)
+
+	hashKey, lines, err := cloneKey(fset, fn, imports, scopes)
+	if err != nil {
+		return fmt.Errorf("print dedupe source %s: %w", relPath, err)
+	}
+	if !qualifiesBodyClone(len(fn.Body.List), lines) {
+		return nil
+	}
+	report.recordBodyHash(hashKey)
+	hashMap[hashKey] = append(hashMap[hashKey], FileLocation{
+		Path:     relPath,
+		Line:     pos.Line,
+		EndLine:  endLine,
+		FuncName: fn.Name.Name,
+	})
+	locMap[hashKey] = lines
+	return nil
+}
+
+// qualifiesBodyClone reports whether a function body meets the clone floor: at least minCloneLines
+// when stmts reaches minCloneStatements, or at least minLiteralCloneLines for fewer statements.
+func qualifiesBodyClone(stmts, lines int) bool {
+	if stmts < minCloneStatements {
+		return lines >= minLiteralCloneLines
+	}
+	return lines >= minCloneLines
+}
+
+type literalWalker struct {
+	fset     *token.FileSet
+	relPath  string
+	funcName string
+	imports  map[string]string
+	scopes   scopeInfo
+	hashMap  map[string][]FileLocation
+	locMap   map[string]int
+	count    int
+	depth    int
+	err      error
+}
+
+// scanFileLiterals resolves lexical scopes for node and hashes qualifying outermost composite
+// literals across function bodies and package-level var initializers.
+func scanFileLiterals(fset *token.FileSet, node *ast.File, relPath string, imports map[string]string, hashMap map[string][]FileLocation, locMap map[string]int) error {
+	return scanFileLiteralsWithScopes(fset, node, relPath, imports, resolveFileScopes(node), hashMap, locMap)
+}
+
+// scanFileLiteralsWithScopes walks function bodies and package-level var initializers across up
+// to maxDeclsPerFile declarations in node to hash qualifying outermost composite literals,
+// returning an error if var-spec, depth, or literal limits fail or printing returns an error.
+func scanFileLiteralsWithScopes(fset *token.FileSet, node *ast.File, relPath string, imports map[string]string, scopes scopeInfo, hashMap map[string][]FileLocation, locMap map[string]int) error {
+	w := literalWalker{
+		fset:    fset,
+		relPath: relPath,
+		imports: imports,
+		scopes:  scopes,
+		hashMap: hashMap,
+		locMap:  locMap,
+	}
+	for i := 0; i < len(node.Decls) && i < maxDeclsPerFile; i++ {
+		if err := w.scanDecl(node.Decls[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// scanDecl inspects a function body or package-level var declaration for qualifying composite literals.
+func (w *literalWalker) scanDecl(decl ast.Decl) error {
+	switch d := decl.(type) {
+	case *ast.FuncDecl:
+		if d.Body == nil {
+			return nil
+		}
+		return w.inspectRoot(d.Name.Name, d.Body)
+	case *ast.GenDecl:
+		if d.Tok != token.VAR {
+			return nil
+		}
+		return w.scanVarSpecs(d.Specs)
+	default:
+		return nil
+	}
+}
+
+// scanVarSpecs inspects initializer expressions across package-level var specs, rejecting spec
+// slices that exceed maxDeclsPerFile.
+func (w *literalWalker) scanVarSpecs(specs []ast.Spec) error {
+	if len(specs) > maxDeclsPerFile {
+		return fmt.Errorf("too many declarations in %s", w.relPath)
+	}
+	for i := 0; i < len(specs) && i < maxDeclsPerFile; i++ {
+		vs, ok := specs[i].(*ast.ValueSpec)
+		if !ok {
+			continue
+		}
+		if err := w.scanVarValues(vs.Values); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// scanVarValues inspects every initializer in values, rejecting slices above maxDeclsPerFile.
+func (w *literalWalker) scanVarValues(values []ast.Expr) error {
+	if len(values) > maxDeclsPerFile {
+		return fmt.Errorf("too many declarations in %s", w.relPath)
+	}
+	for j := 0; j < len(values) && j < maxDeclsPerFile; j++ {
+		if err := w.inspectRoot("", values[j]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// inspectRoot walks root from depth zero under funcName and returns the first walk error.
+func (w *literalWalker) inspectRoot(funcName string, root ast.Node) error {
+	w.funcName = funcName
+	w.depth = 0
+	ast.Inspect(root, w.visit)
+	return w.err
+}
+
+// visit is the ast.Inspect callback that tracks ancestor depth, fails the scan when depth reaches
+// maxLiteralWalkDepth, and prunes traversal when recordLiteral records a qualifying composite literal.
+func (w *literalWalker) visit(n ast.Node) bool {
+	if n == nil {
+		if w.depth > 0 {
+			w.depth--
+		}
+		return true
+	}
+	if w.err != nil {
+		return false
+	}
+	if w.depth >= maxLiteralWalkDepth {
+		w.err = fmt.Errorf("literal walk depth exceeds %d in %s", maxLiteralWalkDepth, w.relPath)
+		return false
+	}
+	if lit, ok := n.(*ast.CompositeLit); ok {
+		if w.recordLiteral(lit) || w.err != nil {
+			return false
+		}
+	}
+	w.depth++
+	return true
+}
+
+// recordLiteral hashes lit and records it when it spans at least minLiteralCloneLines lines,
+// setting w.err if the file exceeds maxCompositeLiteralsPerFile literals or printing fails.
+func (w *literalWalker) recordLiteral(lit *ast.CompositeLit) bool {
+	w.count++
+	if w.count > maxCompositeLiteralsPerFile {
+		w.err = fmt.Errorf("too many composite literals in %s", w.relPath)
+		return false
+	}
+	hashKey, lines, err := nodeCloneKey(w.fset, lit, w.imports, w.scopes)
+	if err != nil {
+		w.err = fmt.Errorf("print dedupe literal %s: %w", w.relPath, err)
+		return false
+	}
+	if lines < minLiteralCloneLines {
+		return false
+	}
+	w.hashMap[hashKey] = append(w.hashMap[hashKey], FileLocation{
+		Path:     w.relPath,
+		Line:     w.fset.Position(lit.Pos()).Line,
+		EndLine:  w.fset.Position(lit.End()).Line,
+		FuncName: w.funcName,
+	})
+	w.locMap[hashKey] = lines
+	return true
 }
 
 const (
@@ -325,150 +593,796 @@ const (
 	// verify-all, so the floor moves in its own change with those findings resolved.
 	minCloneStatements = 3
 	minCloneLines      = 5
+
+	// minLiteralCloneLines is the printed-line floor for two shapes the three-statement gate
+	// previously skipped: a function body with fewer than minCloneStatements statements whose
+	// printed span is non-trivial (such as a single return of a multi-field configuration
+	// struct), and an outermost ast.CompositeLit embedded inside a longer function whose
+	// surrounding statements differ. Starting at 12 printed lines keeps short struct
+	// initializers, error wrappers and small slice or map literals below the floor while
+	// catching multi-field configuration and table clones.
+	minLiteralCloneLines = 12
+
+	// maxCompositeLiteralsPerFile bounds the composite literals inspected in one Go file, and
+	// maxLiteralWalkDepth bounds the AST ancestor depth of the non-recursive literal walk (HISS-01, HISS-02).
+	maxCompositeLiteralsPerFile = 10000
+	maxLiteralWalkDepth         = 1024
 )
 
-// cloneKey hashes a function body with its locals renamed canonically and its imported
+type savedIdent struct {
+	ident *ast.Ident
+	name  string
+}
+
+// restoreIdents writes each saved identifier's original Name back in reverse order.
+func restoreIdents(saved []savedIdent) {
+	for i := len(saved) - 1; i >= 0; i-- {
+		saved[i].ident.Name = saved[i].name
+	}
+}
+
+// cloneKey hashes a function body with its lexical locals renamed canonically and its imported
 // package selectors normalized, returning the key and the printed body's line count.
 //
-// The key used to be the printed body text, so renaming one local variable in a copied
-// function produced a different hash and the pair stopped being a clone group: the cheapest
-// possible evasion of the rule. Parameters, results, the receiver and every local are now
-// renamed before printing, numbered in the order the body first uses them, so two bodies that
-// differ only in what their locals are called print identically, while a body that uses a
-// different local in the same place still differs. Numbering by use rather than declaration
-// keeps an unused receiver or parameter from shifting every later name. Imported package
-// identifiers on the left of selector expressions are normalised to the import path so that
-// an import alias does not hide a copy. The renamed body is only hashed, never shown.
-func cloneKey(fset *token.FileSet, fn *ast.FuncDecl, imports map[string]string) (string, int, error) {
-	locals := localNames(fn)
-	normalizeImportSelectors(fn.Body, imports, locals)
-	renameLocals(fn.Body, locals)
+// Parameters, results, the receiver, and block-scoped locals are numbered by first use of their
+// lexical binding, while imported package identifiers on the left of selector expressions are
+// normalized to their import path unless shadowed in the identifier's lexical scope.
+func cloneKey(fset *token.FileSet, fn *ast.FuncDecl, imports map[string]string, scopes scopeInfo) (string, int, error) {
+	return nodeCloneKey(fset, fn.Body, imports, scopes)
+}
+
+// nodeCloneKey normalizes import selectors and lexical local names in root, restores the AST after printing,
+// and returns the 8-byte SHA-256 hex digest and printed line count, or any printer error.
+func nodeCloneKey(fset *token.FileSet, root ast.Node, imports map[string]string, scopes scopeInfo) (string, int, error) {
+	savedImports, normalized := normalizeImportSelectors(root, imports, scopes.locals)
+	savedLocals := renameLocals(root, scopes, normalized)
 	var buf strings.Builder
-	if err := printer.Fprint(&buf, fset, fn.Body); err != nil {
+	err := printer.Fprint(&buf, fset, root)
+	restoreIdents(savedLocals)
+	restoreIdents(savedImports)
+	if err != nil {
 		return "", 0, err
 	}
-	body := strings.TrimSpace(buf.String())
-	h := sha256.Sum256([]byte(body))
-	return hex.EncodeToString(h[:8]), strings.Count(body, "\n") + 1, nil
+	printed := strings.TrimSpace(buf.String())
+	h := sha256.Sum256([]byte(printed))
+	return hex.EncodeToString(h[:8]), strings.Count(printed, "\n") + 1, nil
 }
 
-// localNames returns the names the function declares for itself.
-func localNames(fn *ast.FuncDecl) map[string]bool {
-	c := localCollector{names: make(map[string]bool)}
-	c.fields(fn.Recv)
-	c.fields(fn.Type.Params)
-	c.fields(fn.Type.Results)
-	ast.Inspect(fn.Body, c.visit)
-	return c.names
+// maxScopeDepth bounds nested lexical blocks and AST ancestor frames during scope resolution (HISS-02).
+const maxScopeDepth = 8192
+
+// scopeInfo holds lexical local-binding IDs and member/field exclusions resolved for a Go file.
+type scopeInfo struct {
+	locals  map[*ast.Ident]int
+	members map[*ast.Ident]bool
 }
 
-type localCollector struct {
-	names map[string]bool
+type pendingBinding struct {
+	name string
+	id   int
 }
 
-func (c *localCollector) add(expr ast.Expr) {
-	if ident, ok := expr.(*ast.Ident); ok && ident != nil && ident.Name != "_" {
-		c.names[ident.Name] = true
+type scopeFrame struct {
+	node       ast.Node
+	popBlock   bool
+	popFunc    bool
+	bodyTarget ast.Node
+	bodyBind   []pendingBinding
+	exitBind   []pendingBinding
+}
+
+// maxTypeSpecsPerPackage bounds package-level type specs collected per Go package (HISS-02).
+const maxTypeSpecsPerPackage = 4096
+
+type pkgKey struct {
+	dir  string
+	name string
+}
+
+type pkgTypeSpecs struct {
+	nonStruct map[string]ast.Expr
+	aliases   []*ast.TypeSpec
+	count     int
+	// declared holds each type name's first printed declaration; ambiguous names the type names
+	// declared more than once with different types (build-variant files of one package).
+	declared  map[string]string
+	ambiguous map[string]bool
+	// truncated is set when a type spec or declaration went unread past a collection bound: the
+	// table may then miss a build-variant struct declaration, so it is not used at all.
+	truncated bool
+}
+
+type scopeResolver struct {
+	locals      map[*ast.Ident]int
+	members     map[*ast.Ident]bool
+	nonStruct   map[string]ast.Expr
+	inferredLit map[*ast.CompositeLit]ast.Expr
+	blocks      []map[string]int
+	funcLabels  []map[string]int
+	stack       []scopeFrame
+	nextID      int
+}
+
+// resolveFileScopesForPkg resolves file scopes using package-wide non-struct types when pkgTypes
+// is non-nil, or single-file type declarations when pkgTypes is nil.
+func resolveFileScopesForPkg(node *ast.File, relPath string, pkgTypes map[pkgKey]map[string]ast.Expr) scopeInfo {
+	if pkgTypes == nil {
+		return resolveFileScopes(node)
 	}
+	return resolveFileScopesWithTypes(node, pkgTypes[filePkgKey(relPath, node)])
 }
 
-func (c *localCollector) fields(list *ast.FieldList) {
-	if list == nil {
+// resolveFileScopes resolves lexical local bindings and struct/selector member identifiers across file.
+func resolveFileScopes(file *ast.File) scopeInfo {
+	if file == nil {
+		return scopeInfo{}
+	}
+	return resolveFileScopesWithTypes(file, collectNonStructTypeNames(file))
+}
+
+// resolveFileScopesWithTypes resolves lexical local bindings and member identifiers across file
+// using nonStruct as the package's resolved map and slice type table.
+func resolveFileScopesWithTypes(file *ast.File, nonStruct map[string]ast.Expr) scopeInfo {
+	if file == nil {
+		return scopeInfo{}
+	}
+	s := scopeResolver{
+		locals:      make(map[*ast.Ident]int),
+		members:     make(map[*ast.Ident]bool),
+		nonStruct:   nonStruct,
+		inferredLit: make(map[*ast.CompositeLit]ast.Expr),
+	}
+	ast.Inspect(file, s.visit)
+	return scopeInfo{locals: s.locals, members: s.members}
+}
+
+// filePkgKey returns the directory and package-clause key identifying node's Go package.
+func filePkgKey(relPath string, node *ast.File) pkgKey {
+	var name string
+	if node != nil && node.Name != nil {
+		name = node.Name.Name
+	}
+	return pkgKey{dir: filepath.ToSlash(filepath.Dir(relPath)), name: name}
+}
+
+// collectPackageNonStructTypes collects package-level map and slice type names across goFiles,
+// grouped by directory and package clause and capped at maxTypeSpecsPerPackage specs per package.
+func collectPackageNonStructTypes(ctx context.Context, repoPath string, goFiles []string) (map[pkgKey]map[string]ast.Expr, error) {
+	pkgs := make(map[pkgKey]*pkgTypeSpecs)
+	var order []pkgKey
+	for i := 0; i < len(goFiles) && i < maxScopeEntries; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		relPath := goFiles[i]
+		node, err := readAndParseGoFile(ctx, token.NewFileSet(), filepath.Join(repoPath, relPath), relPath, parser.SkipObjectResolution)
+		if err != nil {
+			return nil, err
+		}
+		key := filePkgKey(relPath, node)
+		pkg := pkgs[key]
+		if pkg == nil {
+			pkg = &pkgTypeSpecs{nonStruct: make(map[string]ast.Expr)}
+			pkgs[key] = pkg
+			order = append(order, key)
+		}
+		pkg.collectFile(node)
+	}
+	result := make(map[pkgKey]map[string]ast.Expr, len(order))
+	for i := 0; i < len(order) && i < maxScopeEntries; i++ {
+		result[order[i]] = pkgs[order[i]].resolved()
+	}
+	return result, nil
+}
+
+// collectFile records package-level type declarations from file up to maxTypeSpecsPerPackage and
+// marks the table truncated when a declaration lies past a bound.
+func (p *pkgTypeSpecs) collectFile(file *ast.File) {
+	if file == nil {
 		return
 	}
-	for _, field := range list.List {
-		for _, name := range field.Names {
-			c.add(name)
+	if len(file.Decls) > maxDeclsPerFile {
+		p.truncated = true
+	}
+	for i := 0; i < len(file.Decls) && i < maxDeclsPerFile && !p.truncated; i++ {
+		gd, ok := file.Decls[i].(*ast.GenDecl)
+		if !ok || gd.Tok != token.TYPE {
+			continue
+		}
+		p.collectSpecs(gd.Specs)
+	}
+}
+
+// collectSpecs records map, array/slice, and identifier-alias type specs from specs up to
+// maxTypeSpecsPerPackage and marks the table truncated when a type spec lies past a bound.
+func (p *pkgTypeSpecs) collectSpecs(specs []ast.Spec) {
+	if len(specs) > maxDeclsPerFile {
+		p.truncated = true
+	}
+	for i := 0; i < len(specs) && i < maxDeclsPerFile && !p.truncated; i++ {
+		ts, ok := specs[i].(*ast.TypeSpec)
+		if !ok || ts.Name == nil {
+			continue
+		}
+		if p.count >= maxTypeSpecsPerPackage {
+			p.truncated = true
+			return
+		}
+		p.count++
+		p.noteDeclaration(ts)
+		switch ts.Type.(type) {
+		case *ast.MapType, *ast.ArrayType:
+			p.nonStruct[ts.Name.Name] = hideTypeParams(ts)
+		case *ast.Ident:
+			p.aliases = append(p.aliases, ts)
 		}
 	}
 }
 
-// visit records the declarations a body can make: short variable declarations, var and const
-// specs, range variables, closure parameters and labels.
-func (c *localCollector) visit(n ast.Node) bool {
-	switch node := n.(type) {
-	case *ast.AssignStmt:
-		if node.Tok == token.DEFINE {
-			for _, lhs := range node.Lhs {
-				c.add(lhs)
-			}
-		}
-	case *ast.ValueSpec:
-		for _, name := range node.Names {
-			c.add(name)
-		}
-	case *ast.RangeStmt:
-		if node.Tok == token.DEFINE {
-			c.add(node.Key)
-			c.add(node.Value)
-		}
-	case *ast.FuncLit:
-		c.fields(node.Type.Params)
-		c.fields(node.Type.Results)
-	case *ast.LabeledStmt:
-		c.add(node.Label)
+// typeParamPlaceholder stands for a generic type parameter in a stored type table entry. It is no
+// Go identifier, so an elided child literal of a parameter type never resolves to a package-level
+// type of the same name (Batch[Row any] []Row instantiated as Batch[Item]{{...}} is no Row literal).
+const typeParamPlaceholder = "<type parameter>"
+
+// maxTypeExprNodes bounds the nodes hideTypeParams copies from one type expression (HISS-02).
+const maxTypeExprNodes = 256
+
+// typeSlot is one type expression still to copy and the setter that stores its copy.
+type typeSlot struct {
+	src ast.Expr
+	set func(ast.Expr)
+}
+
+// hideTypeParams returns ts.Type, or for a generic spec a copy whose map, slice, array and pointer
+// parts name each type parameter by typeParamPlaceholder. Map keys and values stay map parts, so
+// direct generic-map key normalization is kept. The copy runs on an explicit stack (HISS-01).
+func hideTypeParams(ts *ast.TypeSpec) ast.Expr {
+	params := typeParamNames(ts)
+	if len(params) == 0 {
+		return ts.Type
 	}
+	var root ast.Expr
+	stack := []typeSlot{{src: ts.Type, set: func(e ast.Expr) { root = e }}}
+	for n := 0; len(stack) > 0; n++ {
+		if n >= maxTypeExprNodes {
+			return &ast.Ident{Name: typeParamPlaceholder}
+		}
+		slot := stack[len(stack)-1]
+		stack = append(stack[:len(stack)-1], copyTypeNode(slot, params)...)
+	}
+	return root
+}
+
+// typeParamNames returns the names of ts's type parameters.
+func typeParamNames(ts *ast.TypeSpec) map[string]bool {
+	names := make(map[string]bool)
+	if ts.TypeParams == nil {
+		return names
+	}
+	for i := 0; i < len(ts.TypeParams.List) && i < maxTypeExprNodes; i++ {
+		field := ts.TypeParams.List[i]
+		for j := 0; j < len(field.Names) && j < maxTypeExprNodes; j++ {
+			names[field.Names[j].Name] = true
+		}
+	}
+	return names
+}
+
+// copyTypeNode stores a copy of slot.src through slot.set and returns the child slots still to copy.
+func copyTypeNode(slot typeSlot, params map[string]bool) []typeSlot {
+	switch e := slot.src.(type) {
+	case *ast.Ident:
+		if params[e.Name] {
+			slot.set(&ast.Ident{NamePos: e.NamePos, Name: typeParamPlaceholder})
+			return nil
+		}
+	case *ast.MapType:
+		c := &ast.MapType{Map: e.Map}
+		slot.set(c)
+		return []typeSlot{{e.Key, func(x ast.Expr) { c.Key = x }}, {e.Value, func(x ast.Expr) { c.Value = x }}}
+	case *ast.ArrayType:
+		c := &ast.ArrayType{Lbrack: e.Lbrack, Len: e.Len}
+		slot.set(c)
+		return []typeSlot{{e.Elt, func(x ast.Expr) { c.Elt = x }}}
+	case *ast.StarExpr:
+		c := &ast.StarExpr{Star: e.Star}
+		slot.set(c)
+		return []typeSlot{{e.X, func(x ast.Expr) { c.X = x }}}
+	}
+	slot.set(slot.src)
+	return nil
+}
+
+// noteDeclaration records ts's printed type under its name and marks the name ambiguous when an
+// earlier declaration of it printed differently.
+func (p *pkgTypeSpecs) noteDeclaration(ts *ast.TypeSpec) {
+	if p.declared == nil {
+		p.declared, p.ambiguous = make(map[string]string), make(map[string]bool)
+	}
+	printed := types.ExprString(ts.Type)
+	if prior, seen := p.declared[ts.Name.Name]; seen && prior != printed {
+		p.ambiguous[ts.Name.Name] = true
+		return
+	}
+	p.declared[ts.Name.Name] = printed
+}
+
+// resolved returns the package's map and slice type table: a name declared with different types
+// in different files (build variants the scanner cannot choose between) is left out, as are the
+// identifier definitions that name it, so its literals keep their key spellings as struct
+// literals do; then identifier definitions of the remaining map and slice types are propagated.
+// A truncated package gets an empty table, so all of its literals keep their key spellings.
+func (p *pkgTypeSpecs) resolved() map[string]ast.Expr {
+	if p.truncated {
+		return map[string]ast.Expr{}
+	}
+	aliases := make([]*ast.TypeSpec, 0, len(p.aliases))
+	for i := 0; i < len(p.aliases) && i < maxTypeSpecsPerPackage; i++ {
+		if !p.ambiguous[p.aliases[i].Name.Name] {
+			aliases = append(aliases, p.aliases[i])
+		}
+	}
+	for name := range p.ambiguous {
+		delete(p.nonStruct, name)
+	}
+	resolveNonStructTypeAliases(p.nonStruct, aliases)
+	return p.nonStruct
+}
+
+// collectNonStructTypeNames returns package-level type names declared in file as map or array/slice types.
+func collectNonStructTypeNames(file *ast.File) map[string]ast.Expr {
+	p := pkgTypeSpecs{nonStruct: make(map[string]ast.Expr)}
+	p.collectFile(file)
+	return p.resolved()
+}
+
+// resolveNonStructTypeAliases propagates map or slice type expressions across package-level identifier type definitions.
+func resolveNonStructTypeAliases(nonStruct map[string]ast.Expr, specs []*ast.TypeSpec) {
+	for pass := 0; pass < len(specs) && pass < maxTypeSpecsPerPackage; pass++ {
+		if !propagateTypeAliasPass(nonStruct, specs) {
+			return
+		}
+	}
+}
+
+// propagateTypeAliasPass runs one alias-propagation pass over specs and reports whether nonStruct grew.
+func propagateTypeAliasPass(nonStruct map[string]ast.Expr, specs []*ast.TypeSpec) bool {
+	changed := false
+	for i := 0; i < len(specs) && i < maxTypeSpecsPerPackage; i++ {
+		ident, ok := specs[i].Type.(*ast.Ident)
+		if ok && nonStruct[ident.Name] != nil && nonStruct[specs[i].Name.Name] == nil {
+			nonStruct[specs[i].Name.Name] = nonStruct[ident.Name]
+			changed = true
+		}
+	}
+	return changed
+}
+
+// visit tracks lexical blocks, declarations, and member identifiers during a pre-order/post-order ast.Inspect walk.
+func (s *scopeResolver) visit(n ast.Node) bool {
+	if n == nil {
+		s.popFrame()
+		return true
+	}
+	if len(s.stack) >= maxScopeDepth {
+		return false
+	}
+	s.activateBodyBindings(n)
+	frame := s.enterNode(n)
+	s.stack = append(s.stack, frame)
 	return true
 }
 
-// renameLocals rewrites every use of a local in body to a placeholder numbered by first use.
-// The placeholder is not a valid Go identifier, so it cannot collide with a package-level name
-// the body also uses. A selector's member and a composite literal's key name a field rather
-// than a local, so they keep their names: renaming them would merge two bodies that read
-// different fields.
-func renameLocals(body *ast.BlockStmt, locals map[string]bool) {
-	if len(locals) == 0 {
+// activateBodyBindings binds pending function or range variables into the current block upon entering their body node.
+func (s *scopeResolver) activateBodyBindings(n ast.Node) {
+	if len(s.stack) == 0 {
 		return
 	}
-	members := make(map[*ast.Ident]bool)
-	placeholders := make(map[string]string, len(locals))
-	ast.Inspect(body, func(n ast.Node) bool {
-		switch node := n.(type) {
-		case *ast.SelectorExpr:
-			members[node.Sel] = true
-		case *ast.KeyValueExpr:
-			if key, ok := node.Key.(*ast.Ident); ok {
-				members[key] = true
+	parent := &s.stack[len(s.stack)-1]
+	if parent.bodyTarget != nil && n == parent.bodyTarget {
+		s.applyBindings(parent.bodyBind)
+		parent.bodyTarget = nil
+	}
+}
+
+// popFrame pops the top AST frame, activating any post-statement bindings and closing lexical scopes.
+func (s *scopeResolver) popFrame() {
+	if len(s.stack) == 0 {
+		return
+	}
+	frame := s.stack[len(s.stack)-1]
+	s.stack = s.stack[:len(s.stack)-1]
+	s.applyBindings(frame.exitBind)
+	if frame.popBlock && len(s.blocks) > 0 {
+		s.blocks = s.blocks[:len(s.blocks)-1]
+	}
+	if frame.popFunc && len(s.funcLabels) > 0 {
+		s.funcLabels = s.funcLabels[:len(s.funcLabels)-1]
+	}
+}
+
+// enterNode processes n on entry and returns the scopeFrame to pop when n exits.
+func (s *scopeResolver) enterNode(n ast.Node) scopeFrame {
+	switch node := n.(type) {
+	case *ast.FuncDecl:
+		return s.enterFunc(node, node.Recv, node.Type, node.Body)
+	case *ast.FuncLit:
+		return s.enterFunc(node, nil, node.Type, node.Body)
+	case ast.Stmt:
+		return s.enterStmt(node)
+	case *ast.ValueSpec:
+		return s.enterValueSpec(node)
+	case *ast.Field:
+		s.markUnboundFieldNames(node)
+	case ast.Expr:
+		s.enterExpr(node)
+	}
+	return scopeFrame{node: n}
+}
+
+// enterFunc opens a function scope and schedules receiver, parameter, and result bindings for body entry.
+func (s *scopeResolver) enterFunc(node ast.Node, recv *ast.FieldList, fnType *ast.FuncType, body *ast.BlockStmt) scopeFrame {
+	s.blocks = append(s.blocks, make(map[string]int))
+	s.funcLabels = append(s.funcLabels, make(map[string]int))
+	var pending []pendingBinding
+	pending = s.collectFieldListBindings(recv, pending)
+	if fnType != nil {
+		pending = s.collectFieldListBindings(fnType.TypeParams, pending)
+		pending = s.collectFieldListBindings(fnType.Params, pending)
+		pending = s.collectFieldListBindings(fnType.Results, pending)
+	}
+	frame := scopeFrame{node: node, popBlock: true, popFunc: true, bodyBind: pending}
+	if body != nil {
+		frame.bodyTarget = body
+	}
+	return frame
+}
+
+// collectFieldListBindings allocates binding IDs for named fields in list and appends them to dst.
+func (s *scopeResolver) collectFieldListBindings(list *ast.FieldList, dst []pendingBinding) []pendingBinding {
+	if list == nil {
+		return dst
+	}
+	for i := 0; i < len(list.List) && i < maxDeclsPerFile; i++ {
+		names := list.List[i].Names
+		for j := 0; j < len(names) && j < maxDeclsPerFile; j++ {
+			dst = s.bindNewIdent(names[j], dst)
+		}
+	}
+	return dst
+}
+
+// markUnboundFieldNames marks struct, interface, and signature-only field names so outer locals do not rename them.
+func (s *scopeResolver) markUnboundFieldNames(field *ast.Field) {
+	for i := 0; i < len(field.Names) && i < maxDeclsPerFile; i++ {
+		name := field.Names[i]
+		if name != nil && s.locals[name] == 0 {
+			s.members[name] = true
+		}
+	}
+}
+
+// enterStmt opens statement blocks and prepares short-declaration, range, and label bindings.
+func (s *scopeResolver) enterStmt(stmt ast.Stmt) scopeFrame {
+	if s.opensBlockScope(stmt) {
+		s.blocks = append(s.blocks, make(map[string]int))
+		return scopeFrame{node: stmt, popBlock: true}
+	}
+	switch node := stmt.(type) {
+	case *ast.RangeStmt:
+		return s.enterRange(node)
+	case *ast.AssignStmt:
+		return s.enterAssign(node)
+	case *ast.LabeledStmt:
+		s.bindLabel(node.Label)
+	case *ast.BranchStmt:
+		s.bindLabel(node.Label)
+	}
+	return scopeFrame{node: stmt}
+}
+
+// opensBlockScope reports whether stmt opens a new lexical block, keeping a function body in its parameter block.
+func (s *scopeResolver) opensBlockScope(stmt ast.Stmt) bool {
+	switch stmt.(type) {
+	case *ast.BlockStmt:
+		return !s.parentIsFunc()
+	case *ast.IfStmt, *ast.ForStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt, *ast.CaseClause, *ast.CommClause:
+		return true
+	default:
+		return false
+	}
+}
+
+// parentIsFunc reports whether the top frame on s.stack is a FuncDecl or FuncLit.
+func (s *scopeResolver) parentIsFunc() bool {
+	if len(s.stack) == 0 {
+		return false
+	}
+	switch s.stack[len(s.stack)-1].node.(type) {
+	case *ast.FuncDecl, *ast.FuncLit:
+		return true
+	default:
+		return false
+	}
+}
+
+// enterRange opens a range block and schedules short-declared key/value variables to enter scope at stmt.Body.
+func (s *scopeResolver) enterRange(stmt *ast.RangeStmt) scopeFrame {
+	s.blocks = append(s.blocks, make(map[string]int))
+	frame := scopeFrame{node: stmt, popBlock: true}
+	if stmt.Tok == token.DEFINE && stmt.Body != nil {
+		var pending []pendingBinding
+		pending = s.bindExprIdent(stmt.Key, pending)
+		pending = s.bindExprIdent(stmt.Value, pending)
+		frame.bodyTarget = stmt.Body
+		frame.bodyBind = pending
+	}
+	return frame
+}
+
+// enterAssign records short variable declarations on stmt.Lhs to enter scope when stmt finishes.
+func (s *scopeResolver) enterAssign(stmt *ast.AssignStmt) scopeFrame {
+	if stmt.Tok != token.DEFINE || len(s.blocks) == 0 {
+		return scopeFrame{node: stmt}
+	}
+	cur := s.blocks[len(s.blocks)-1]
+	var pending []pendingBinding
+	for i := 0; i < len(stmt.Lhs) && i < maxDeclsPerFile; i++ {
+		ident, ok := stmt.Lhs[i].(*ast.Ident)
+		if !ok || ident == nil || ident.Name == "_" {
+			continue
+		}
+		if id, exists := cur[ident.Name]; exists {
+			s.locals[ident] = id
+			continue
+		}
+		pending = s.bindNewIdent(ident, pending)
+	}
+	return scopeFrame{node: stmt, exitBind: pending}
+}
+
+// enterValueSpec schedules local var and const spec names to enter scope after their initializers finish.
+func (s *scopeResolver) enterValueSpec(spec *ast.ValueSpec) scopeFrame {
+	if len(s.blocks) == 0 {
+		return scopeFrame{node: spec}
+	}
+	var pending []pendingBinding
+	for i := 0; i < len(spec.Names) && i < maxDeclsPerFile; i++ {
+		pending = s.bindNewIdent(spec.Names[i], pending)
+	}
+	return scopeFrame{node: spec, exitBind: pending}
+}
+
+// bindExprIdent binds expr when it is a non-blank identifier and appends the binding to dst.
+func (s *scopeResolver) bindExprIdent(expr ast.Expr, dst []pendingBinding) []pendingBinding {
+	ident, ok := expr.(*ast.Ident)
+	if !ok {
+		return dst
+	}
+	return s.bindNewIdent(ident, dst)
+}
+
+// bindNewIdent assigns a fresh binding ID to ident when non-blank and appends it to dst.
+func (s *scopeResolver) bindNewIdent(ident *ast.Ident, dst []pendingBinding) []pendingBinding {
+	if ident == nil || ident.Name == "_" {
+		return dst
+	}
+	s.nextID++
+	s.locals[ident] = s.nextID
+	return append(dst, pendingBinding{name: ident.Name, id: s.nextID})
+}
+
+// bindLabel links a statement label identifier to its enclosing function's label table.
+func (s *scopeResolver) bindLabel(label *ast.Ident) {
+	if label == nil || label.Name == "_" || len(s.funcLabels) == 0 {
+		return
+	}
+	labels := s.funcLabels[len(s.funcLabels)-1]
+	id, ok := labels[label.Name]
+	if !ok {
+		s.nextID++
+		id = s.nextID
+		labels[label.Name] = id
+	}
+	s.locals[label] = id
+}
+
+// applyBindings writes pending bindings into the innermost open lexical block.
+func (s *scopeResolver) applyBindings(list []pendingBinding) {
+	if len(list) == 0 || len(s.blocks) == 0 {
+		return
+	}
+	cur := s.blocks[len(s.blocks)-1]
+	for i := 0; i < len(list) && i < maxDeclsPerFile; i++ {
+		cur[list[i].name] = list[i].id
+	}
+}
+
+// enterExpr marks selector members and composite-literal struct keys, and resolves identifier uses.
+func (s *scopeResolver) enterExpr(expr ast.Expr) {
+	switch node := expr.(type) {
+	case *ast.SelectorExpr:
+		if node.Sel != nil {
+			s.members[node.Sel] = true
+		}
+	case *ast.CompositeLit:
+		s.recordCompositeLit(node)
+	case *ast.Ident:
+		s.resolveIdent(node)
+	}
+}
+
+// resolveIdent links ident to its innermost lexical local binding when not a member or blank identifier.
+func (s *scopeResolver) resolveIdent(ident *ast.Ident) {
+	if ident == nil || ident.Name == "_" || s.members[ident] || s.locals[ident] > 0 {
+		return
+	}
+	if id := s.lookup(ident.Name); id > 0 {
+		s.locals[ident] = id
+	}
+}
+
+// lookup searches open lexical blocks from innermost to outermost for name, returning 0 when unbound.
+func (s *scopeResolver) lookup(name string) int {
+	top := len(s.blocks) - 1
+	for i := 0; i <= top && i < maxScopeDepth; i++ {
+		if id, ok := s.blocks[top-i][name]; ok {
+			return id
+		}
+	}
+	return 0
+}
+
+// recordCompositeLit marks struct field keys in lit.Elts as members while leaving map and slice keys renamable.
+func (s *scopeResolver) recordCompositeLit(lit *ast.CompositeLit) {
+	litType := resolveCompositeLitType(lit.Type, s.inferredLit[lit], s.nonStruct)
+	s.inferChildLitTypes(litType, lit.Elts)
+	if isNonStructCompositeType(litType) {
+		return
+	}
+	for i := 0; i < len(lit.Elts) && i < maxCompositeLiteralsPerFile; i++ {
+		kv, ok := lit.Elts[i].(*ast.KeyValueExpr)
+		if !ok {
+			continue
+		}
+		if key, ok := kv.Key.(*ast.Ident); ok {
+			s.members[key] = true
+		}
+	}
+}
+
+// resolveCompositeLitType returns litType (or inferred when nil), resolving named package-level
+// map and slice types recorded in nonStruct to their underlying type expression.
+func resolveCompositeLitType(litType, inferred ast.Expr, nonStruct map[string]ast.Expr) ast.Expr {
+	if litType == nil {
+		litType = inferred
+	}
+	if ident, ok := instantiatedBase(litType).(*ast.Ident); ok && nonStruct[ident.Name] != nil {
+		return nonStruct[ident.Name]
+	}
+	return litType
+}
+
+// instantiatedBase returns the generic type an instantiation names (Table for Table[string],
+// Pair for Pair[K, V]), or expr itself when it is not an instantiation.
+func instantiatedBase(expr ast.Expr) ast.Expr {
+	switch e := expr.(type) {
+	case *ast.IndexExpr:
+		return e.X
+	case *ast.IndexListExpr:
+		return e.X
+	default:
+		return expr
+	}
+}
+
+// isNonStructCompositeType reports whether expr denotes a map or array/slice composite literal type.
+func isNonStructCompositeType(expr ast.Expr) bool {
+	switch expr.(type) {
+	case *ast.MapType, *ast.ArrayType:
+		return true
+	default:
+		return false
+	}
+}
+
+// derefStar strips at most one pointer indirection from expr for composite literal element type inference.
+func derefStar(expr ast.Expr) ast.Expr {
+	if star, ok := expr.(*ast.StarExpr); ok {
+		return star.X
+	}
+	return expr
+}
+
+// recordUntypedChildLit maps expr to eltType when expr is an elided-type composite literal.
+func recordUntypedChildLit(inferred map[*ast.CompositeLit]ast.Expr, expr, eltType ast.Expr) {
+	if child, ok := expr.(*ast.CompositeLit); ok && child.Type == nil {
+		inferred[child] = eltType
+	}
+}
+
+// inferChildLitTypes records inferred composite types for untyped child literals inside map or slice literals.
+func (s *scopeResolver) inferChildLitTypes(litType ast.Expr, elts []ast.Expr) {
+	switch t := litType.(type) {
+	case *ast.ArrayType:
+		eltType := derefStar(t.Elt)
+		for i := 0; i < len(elts) && i < maxCompositeLiteralsPerFile; i++ {
+			val := elts[i]
+			if kv, ok := val.(*ast.KeyValueExpr); ok {
+				val = kv.Value
 			}
-		case *ast.Ident:
-			if locals[node.Name] && !members[node] {
-				node.Name = placeholder(placeholders, node.Name)
+			recordUntypedChildLit(s.inferredLit, val, eltType)
+		}
+	case *ast.MapType:
+		keyType := derefStar(t.Key)
+		valType := derefStar(t.Value)
+		for i := 0; i < len(elts) && i < maxCompositeLiteralsPerFile; i++ {
+			if kv, ok := elts[i].(*ast.KeyValueExpr); ok {
+				recordUntypedChildLit(s.inferredLit, kv.Key, keyType)
+				recordUntypedChildLit(s.inferredLit, kv.Value, valType)
 			}
+		}
+	}
+}
+
+// renameLocals rewrites every resolved local in root (excluding member names and normalized package
+// selectors) to a placeholder numbered by first use of its lexical binding, returning saved edits.
+func renameLocals(root ast.Node, scopes scopeInfo, normalized map[*ast.Ident]bool) []savedIdent {
+	if root == nil || len(scopes.locals) == 0 {
+		return nil
+	}
+	placeholders := make(map[int]string)
+	var saved []savedIdent
+	ast.Inspect(root, func(n ast.Node) bool {
+		ident, ok := n.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		id := scopes.locals[ident]
+		if id > 0 && !scopes.members[ident] && !normalized[ident] {
+			saved = append(saved, savedIdent{ident: ident, name: ident.Name})
+			ident.Name = bindingPlaceholder(placeholders, id)
 		}
 		return true
 	})
+	return saved
 }
 
-// placeholder returns the placeholder already given to name, or the next free one.
-func placeholder(assigned map[string]string, name string) string {
-	if canonical, ok := assigned[name]; ok {
+// bindingPlaceholder returns the placeholder already given to binding id, or assigns the next free one.
+func bindingPlaceholder(assigned map[int]string, id int) string {
+	if canonical, ok := assigned[id]; ok {
 		return canonical
 	}
 	canonical := "$" + strconv.Itoa(len(assigned))
-	assigned[name] = canonical
+	assigned[id] = canonical
 	return canonical
 }
 
-// normalizeImportSelectors replaces package identifiers on the left of selector expressions
-// with their import path, unless the identifier is shadowed by a local variable or parameter.
-func normalizeImportSelectors(body *ast.BlockStmt, imports map[string]string, locals map[string]bool) {
-	if body == nil || len(imports) == 0 {
-		return
+// normalizeImportSelectors replaces package identifiers on the left of selector expressions with
+// their import path unless shadowed in lexical scope, returning saved edits and rewritten idents.
+func normalizeImportSelectors(root ast.Node, imports map[string]string, locals map[*ast.Ident]int) ([]savedIdent, map[*ast.Ident]bool) {
+	if root == nil || len(imports) == 0 {
+		return nil, nil
 	}
-	ast.Inspect(body, func(n ast.Node) bool {
+	var saved []savedIdent
+	normalized := make(map[*ast.Ident]bool)
+	ast.Inspect(root, func(n ast.Node) bool {
 		sel, ok := n.(*ast.SelectorExpr)
 		if !ok {
 			return true
 		}
 		xIdent, ok := sel.X.(*ast.Ident)
-		if !ok {
+		if !ok || locals[xIdent] > 0 {
 			return true
 		}
-		if importPath, ok := imports[xIdent.Name]; ok && !locals[xIdent.Name] {
+		if importPath, ok := imports[xIdent.Name]; ok {
+			saved = append(saved, savedIdent{ident: xIdent, name: xIdent.Name})
 			xIdent.Name = importPath
+			normalized[xIdent] = true
 		}
 		return true
 	})
+	return saved, normalized
 }
 
 const maxFileImports = 4096
@@ -825,11 +1739,17 @@ func reportAdopterSprawl(starts []adopterGitStart, helper adopterGitFunction, re
 
 // collectDuplicates partitions duplicate groups into report Duplicates or Excepted based on exception rules and sorts each slice by hash.
 func collectDuplicates(hashMap map[string][]FileLocation, locMap map[string]int, exceptions []config.Exception, today time.Time, used []bool, report *DedupeReport) {
+	bodyGroups := collectBodyGroups(hashMap, report)
 	for hash, locs := range hashMap {
-		if len(locs) <= 1 {
+		isBody := report.isBodyHash(hash)
+		if len(locs) <= 1 || (!isBody && subsumedByBodyGroup(locs, bodyGroups)) {
 			continue
 		}
-		group, allExcepted := classifyDuplicateGroup(DuplicateGroup{Hash: hash, LOC: locMap[hash], Locations: locs}, "", exceptions, today, used, false)
+		kind := CloneKindLiteral
+		if isBody {
+			kind = CloneKindFunction
+		}
+		group, allExcepted := classifyDuplicateGroup(DuplicateGroup{Kind: kind, Hash: hash, LOC: locMap[hash], Locations: locs}, "", exceptions, today, used, false)
 		if allExcepted {
 			report.Excepted = append(report.Excepted, group)
 		} else {
@@ -842,6 +1762,59 @@ func collectDuplicates(hashMap map[string][]FileLocation, locMap map[string]int,
 	sort.Slice(report.Excepted, func(i, j int) bool {
 		return report.Excepted[i].Hash < report.Excepted[j].Hash
 	})
+}
+
+// collectBodyGroups returns the location slices of duplicate groups in hashMap whose hash came
+// from a whole function body.
+func collectBodyGroups(hashMap map[string][]FileLocation, report *DedupeReport) [][]FileLocation {
+	var groups [][]FileLocation
+	for hash, locs := range hashMap {
+		if len(locs) > 1 && report.isBodyHash(hash) {
+			groups = append(groups, locs)
+		}
+	}
+	return groups
+}
+
+// subsumedByBodyGroup reports whether any of the first maxScoreFindings groups in bodyGroups
+// encloses every location in litLocs.
+func subsumedByBodyGroup(litLocs []FileLocation, bodyGroups [][]FileLocation) bool {
+	for i := 0; i < len(bodyGroups) && i < maxScoreFindings; i++ {
+		if groupEnclosesAll(bodyGroups[i], litLocs) {
+			return true
+		}
+	}
+	return false
+}
+
+// advanceToEnclosingSpan advances bi until bodyLocs[bi] encloses target or bodyLocs is exhausted.
+func advanceToEnclosingSpan(bodyLocs []FileLocation, start int, target FileLocation) int {
+	bi := start
+	for bi < len(bodyLocs) && bi < maxScoreFindings && !spanEncloses(bodyLocs[bi], target) {
+		bi++
+	}
+	return bi
+}
+
+// groupEnclosesAll reports whether every location in litLocs is enclosed by a matching body span
+// in bodyLocs in scan order, allowing multiple literals inside the same cloned body span.
+func groupEnclosesAll(bodyLocs, litLocs []FileLocation) bool {
+	if len(bodyLocs) == 0 || len(litLocs) == 0 || len(litLocs) > maxScoreFindings {
+		return false
+	}
+	bi := 0
+	for li := 0; li < len(litLocs) && li < maxScoreFindings; li++ {
+		bi = advanceToEnclosingSpan(bodyLocs, bi, litLocs[li])
+		if bi >= len(bodyLocs) {
+			return false
+		}
+	}
+	return true
+}
+
+// spanEncloses reports whether outer and inner share a path and outer's Line..EndLine span covers inner's.
+func spanEncloses(outer, inner FileLocation) bool {
+	return outer.Path == inner.Path && outer.Line <= inner.Line && inner.EndLine <= outer.EndLine
 }
 
 const globCharacters = "*?[]\\"
@@ -958,33 +1931,46 @@ func judgeLocation(loc *FileLocation, mainRoot, hash string, exceptions []config
 // maxScoreFindings bounds the finding records inspected when scoring.
 const maxScoreFindings = 1000000
 
+// findingFunction is one participating function: its file and declaration line.
+type findingFunction struct {
+	file string
+	line int
+}
+
 // countFindingFunctions counts each file and declaration line once across all findings.
 func countFindingFunctions(report *DedupeReport) int {
-	type key struct {
-		file string
-		line int
-	}
-	seen := make(map[key]struct{})
+	seen := make(map[findingFunction]struct{})
 	if len(report.Duplicates) > maxScoreFindings || len(report.SprawlItems) > maxScoreFindings {
 		return report.TotalFuncsScanned
 	}
 	for i := 0; i < len(report.Duplicates) && i < maxScoreFindings; i++ {
-		locations := report.Duplicates[i].Locations
-		if len(locations) > maxScoreFindings {
+		if !report.addDuplicateParticipants(report.Duplicates[i], seen) {
 			return report.TotalFuncsScanned
-		}
-		for j := 0; j < len(locations) && j < maxScoreFindings; j++ {
-			loc := locations[j]
-			seen[key{loc.Path, loc.Line}] = struct{}{}
 		}
 	}
 	for i := 0; i < len(report.SprawlItems) && i < maxScoreFindings; i++ {
 		item := report.SprawlItems[i]
 		if item.funcLine > 0 {
-			seen[key{item.File, item.funcLine}] = struct{}{}
+			seen[findingFunction{item.File, item.funcLine}] = struct{}{}
 		}
 	}
 	return len(seen)
+}
+
+// addDuplicateParticipants adds the function each location of group belongs to (participantLine)
+// to seen; false when the group has more locations than maxScoreFindings, which the caller
+// scores as every scanned function.
+func (r *DedupeReport) addDuplicateParticipants(group DuplicateGroup, seen map[findingFunction]struct{}) bool {
+	if len(group.Locations) > maxScoreFindings {
+		return false
+	}
+	for j := 0; j < len(group.Locations) && j < maxScoreFindings; j++ {
+		loc := group.Locations[j]
+		if start, ok := r.participantLine(group.Kind, loc); ok {
+			seen[findingFunction{loc.Path, start}] = struct{}{}
+		}
+	}
+	return true
 }
 
 // calculateScore deducts 100 times the number of participating functions divided by scanned functions;
