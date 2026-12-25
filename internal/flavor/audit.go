@@ -351,13 +351,14 @@ const maxTemplateCandidates = 32
 
 // presentNames returns, in lookup order, each of t's names the repository carries as a file,
 // whatever its content and wherever a symbolic link there resolves: the files a tool looking
-// for those names finds. The first is the configuration in use when flavor apply decides
-// whether to scaffold, and the file a searched template's tool reads when the audit judges it.
+// for those names finds, less any its search does not read (ConfigSearch.Reads). The first is
+// the configuration in use when flavor apply decides whether to scaffold, and the file a
+// searched template's tool reads when the audit judges it.
 func presentNames(repoPath string, t TemplateItem) []string {
 	names := t.names()
 	present := make([]string, 0, len(names))
 	for i := 0; i < len(names) && i < maxTemplateCandidates; i++ {
-		if util.FileExists(filepath.Join(repoPath, filepath.FromSlash(names[i]))) {
+		if util.FileExists(filepath.Join(repoPath, filepath.FromSlash(names[i]))) && t.reads(repoPath, names[i]) {
 			present = append(present, names[i])
 		}
 	}
@@ -366,7 +367,7 @@ func presentNames(repoPath string, t TemplateItem) []string {
 
 // TemplateSatisfied reports whether the repository carries the template under its
 // canonical path or any accepted alternative, as a regular file whose content satisfies
-// the template's validator.
+// the template's validator, or the one its search order names (ConfigSearch.Valid).
 //
 // Presence used to be the whole check. The scaffolder wrote a one-line comment for every
 // template it had no body for, and the audit then scored that comment as the workflow,
@@ -385,7 +386,7 @@ func TemplateSatisfied(repoPath string, t TemplateItem) bool {
 	}
 	for i := 0; i < len(candidates) && i < maxTemplateCandidates; i++ {
 		content, ok := readRequiredFile(repoPath, candidates[i])
-		if ok && (t.Validator == nil || t.Validator(content)) {
+		if ok && t.valid(candidates[i], content) {
 			return true
 		}
 	}

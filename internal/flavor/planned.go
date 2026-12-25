@@ -100,7 +100,8 @@ func plannedFlavorName(repoPath, profile string) (string, error) {
 // (planTargetWrite) unless the body is withheld.
 func plannedBody(ctx context.Context, repoPath string, tmpl TemplateItem, repoName, owner string) (string, bool, error) {
 	disposition, _, err := templateDisposition(repoPath, tmpl, false)
-	if err != nil {
+	// Apply leaves a link to the repository, so no rendering is planned there.
+	if err != nil || ownLink(repoPath, tmpl) {
 		return "", false, err
 	}
 	outcome, _, vars := templateWithheld(ctx, repoPath, tmpl)

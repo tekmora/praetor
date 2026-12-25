@@ -1539,6 +1539,9 @@ func (s *adoptSession) recordFlavorReport(applied *flavor.ApplyReport) {
 	for _, unmet := range applied.UnmetTemplates {
 		s.report.addWarning("flavor %s did not scaffold %s", applied.Flavor, unmet)
 	}
+	for _, note := range applied.Notes {
+		s.report.addWarning("flavor %s: %s", applied.Flavor, note)
+	}
 }
 
 // listedPaths returns every path the report lists as written or verified so far, skipped

@@ -210,7 +210,9 @@ while any `AltPaths` file exists, even one the audit rejects (a comment-only `ts
 link to a config outside the repository): that file is the one the toolchain reads, and a scaffolded
 rival beside it would contradict it. The audit keeps reporting the template missing until the
 alternative's content passes. `flavor apply` lists the file it kept under `Kept Existing Config`, and
-adoption records it against that file (`covered_templates` in the apply report). `--force` is the
+adoption records it against that file (`covered_templates` in the apply report). Where the audit rejects
+a file that apply skipped or found covering a template, a note of the report names it
+(`noteRefusedFile`). `--force` is the
 exception: it writes the canonical file beside the alternative, so use it only when you mean to
 replace the alternative, and then delete the old file.
 

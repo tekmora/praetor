@@ -47,6 +47,9 @@ type ApplyReport struct {
 	// (AltPaths or Search). A file under the canonical name beside it would be a second
 	// configuration, one the tool ignores or one that contradicts the file in use.
 	CoveredTemplates []CoveredTemplate `json:"covered_templates,omitempty"`
+	// Notes holds what apply says about the bodies it wrote or refreshed (TemplateItem.Notes). An apply of a
+	// whole flavor also names each file of SkippedTemplates and CoveredTemplates that its audit does not accept.
+	Notes []string `json:"notes,omitempty"`
 	// Settings records what apply did with each required setting, in the flavor's order
 	// (SettingOutcome). An apply with ApplyOptions.TemplatesOnly records none.
 	Settings          []SettingOutcome `json:"settings,omitempty"`
@@ -120,7 +123,7 @@ func ApplyFlavorWith(ctx context.Context, repoPath string, targetFlavor string, 
 
 	// 2. Scaffold required templates, after reading what the ruleset step compares against
 	baseline := readRulesetBaseline(ctx, repoPath, opts)
-	run := templateRun{repoName: repoName, owner: owner, force: opts.Force, dryRun: opts.DryRun}
+	run := templateRun{repoName: repoName, owner: owner, force: opts.Force, dryRun: opts.DryRun, audited: true}
 	for _, tmpl := range flv.RequiredTemplates() {
 		if err := ctx.Err(); err != nil {
 			return report, err
@@ -200,6 +203,8 @@ func initApplyWorkingDir(ctx context.Context, repoPath string, dryRun bool, repo
 // renders, whether existing templates are replaced (ApplyOptions.Force), and whether the apply
 // only plans (ApplyOptions.DryRun).
 type templateRun struct {
+	// audited is set for an apply of a whole flavor, whose audit then judges what it kept (noteRefusedFile).
+	audited         bool
 	repoName, owner string
 	force, dryRun   bool
 }
@@ -274,7 +279,9 @@ func templateDisposition(repoPath string, tmpl TemplateItem, force bool) (templa
 	if !filepath.IsLocal(tmpl.Path) || path.Clean(tmpl.Path) != tmpl.Path {
 		return templateSkipped, "", fmt.Errorf("template path must remain within the repository: %s", tmpl.Path)
 	}
-	if force {
+	present := presentNames(repoPath, tmpl)
+	rival := len(present) > 0 && present[0] != tmpl.Path
+	if force && (!rival || !tmpl.namesByContent()) {
 		return templateCreated, "", nil
 	}
 	// TemplateSatisfied is the audit's question: does a valid file inside the repository
@@ -285,16 +292,37 @@ func templateDisposition(repoPath string, tmpl TemplateItem, force bool) (templa
 	// same holds for a searched name: yamllint reads .yamllint.yaml ahead of .yamllint.yml, so
 	// a scaffolded .yamllint.yml beside it would be configuration nothing reads. The audit
 	// keeps reporting the file's content; apply only declines to add a rival.
-	present := presentNames(repoPath, tmpl)
-	if len(present) > 0 && present[0] != tmpl.Path {
+	if rival {
 		return templateCovered, present[0], nil
 	}
-	// Past this point any file present is the canonical one, first in lookup order; a second
-	// entry is an alternative beside it, which blocks a rewrite the same way.
-	if len(present) > 1 || (len(tmpl.Prior) == 0 && TemplateSatisfied(repoPath, tmpl)) {
+	if keptAsFound(repoPath, tmpl, present) {
 		return templateSkipped, "", nil
 	}
 	return templateCreated, "", nil
+}
+
+// keptAsFound reports whether an apply without --force leaves what tmpl's names hold. Past a
+// rival, any file present is the canonical one, first in lookup order; a second entry is an
+// alternative beside it, which blocks a rewrite the same way. A template with earlier texts
+// still goes on: only an unedited earlier text is rewritten, and it is Praetor's own whatever
+// stands beside it. A link at its path is the exception, skipped before any earlier text is
+// looked for: that read refuses a link, which failed the whole apply (#1205).
+func keptAsFound(repoPath string, tmpl TemplateItem, present []string) bool {
+	if len(tmpl.Prior) > 0 {
+		return ownLink(repoPath, tmpl)
+	}
+	return len(present) > 1 || TemplateSatisfied(repoPath, tmpl)
+}
+
+// ownLink reports whether tmpl, which is refreshed from earlier texts, finds a symbolic link at
+// its path. Such a link is the repository's own file: without --force an apply neither reads
+// an earlier text through it nor writes it.
+func ownLink(repoPath string, tmpl TemplateItem) bool {
+	if len(tmpl.Prior) == 0 {
+		return false
+	}
+	info, err := os.Lstat(filepath.Join(repoPath, filepath.FromSlash(tmpl.Path)))
+	return err == nil && info.Mode()&os.ModeSymlink != 0
 }
 
 // templateContent resolves a template's body from its generator or its embedded source,
@@ -330,23 +358,38 @@ const (
 	templateRefreshed
 )
 
+// applySingleTemplate scaffolds one template and records its outcome, and its notes where apply
+// wrote the file, in report.
 func applySingleTemplate(ctx context.Context, repoPath string, tmpl TemplateItem, run templateRun, report *ApplyReport) {
 	outcome, note, err := scaffoldTemplateWith(ctx, repoPath, tmpl, run)
+	if err == nil && tmpl.Notes != nil && (outcome == templateCreated || outcome == templateRefreshed) {
+		report.Notes = append(report.Notes, tmpl.Notes(repoPath)...)
+	}
 	switch {
 	case err != nil:
 		report.Errors = append(report.Errors, err.Error())
 	case outcome == templateSkipped:
 		report.SkippedTemplates = append(report.SkippedTemplates, tmpl.Path)
+		report.noteRefusedFile(repoPath, tmpl, run, tmpl.Path)
 	case outcome == templateRefreshed:
 		report.RefreshedTemplates = append(report.RefreshedTemplates, tmpl.Path)
 	case outcome == templateCovered:
 		report.CoveredTemplates = append(report.CoveredTemplates, CoveredTemplate{Path: tmpl.Path, InUse: note})
+		report.noteRefusedFile(repoPath, tmpl, run, note)
 	case outcome == templateDeferred:
 		report.DeferredTemplates = append(report.DeferredTemplates, fmt.Sprintf("%s (%s)", tmpl.Path, note))
 	case outcome == templateUnmet:
 		report.UnmetTemplates = append(report.UnmetTemplates, fmt.Sprintf("%s: %s", tmpl.Path, note))
 	default:
 		report.CreatedTemplates = append(report.CreatedTemplates, tmpl.Path)
+	}
+}
+
+// noteRefusedFile says that the kept file does not satisfy the audit of the flavor, such as a .ruff.toml that
+// holds only comments, so that an apply does not end without a word where the audit then fails.
+func (r *ApplyReport) noteRefusedFile(repoPath string, tmpl TemplateItem, run templateRun, kept string) {
+	if run.audited && !TemplateSatisfied(repoPath, tmpl) {
+		r.Notes = append(r.Notes, fmt.Sprintf("%s is kept, but the flavor audit does not accept it for %s", kept, tmpl.Path))
 	}
 }
 
