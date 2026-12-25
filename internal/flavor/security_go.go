@@ -94,6 +94,12 @@ func securityWorkflowFacts(ctx context.Context, repoPath string) (templates.Cont
 	return facts, ""
 }
 
+// securityWorkflowVariants lists the two scanner installs the Security Scan body branches between (securityWorkflowFacts).
+func securityWorkflowVariants() []templates.Context {
+	return []templates.Context{{}, {GoSecurity: templates.GoSecurityContext{DeclaredScanners: true}}}
+}
+
+// declaresSecurityScanners reports whether the go.mod in data declares all three scanners as tools.
 func declaresSecurityScanners(data []byte) bool {
 	return gomanifest.DeclaresTool(data, govulnModule, govulnToolPackage) &&
 		gomanifest.DeclaresTool(data, gosecModule, gosecToolPackage) &&

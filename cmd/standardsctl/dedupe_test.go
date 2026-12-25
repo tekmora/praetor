@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -926,4 +927,54 @@ func TestRunDedupeScan_Planted_NotApplicableWrongStubReturnsError(t *testing.T) 
 	if jsonErr == nil {
 		t.Fatal("expected not-applicable fixture with wrong stub to return error in --json mode, got nil")
 	}
+}
+
+// TestRunDedupeScan_EngineWrittenFile_3D: the command asks adopt.EngineTexts, so a duplicate inside an unedited hook script of the engine is
+// listed and passes, and one added line makes the same duplicate fail.
+func TestRunDedupeScan_EngineWrittenFile_3D(t *testing.T) {
+	const rel = ".config/lefthook/scripts/checkpoint.py"
+	script := readFixtureFile(t, filepath.Join("..", ".."), rel)
+	dir := dedupeFixtureDir(t, "main.go", "package main\nfunc main() {}\n")
+	planted := writeFixtureFile(t, dir, rel, script)
+	t.Setenv("PRAETOR_TEST_FAKE_JSCPD", "1")
+	t.Setenv("PRAETOR_JSCPD_BIN", os.Args[0])
+	t.Setenv("PRAETOR_TEST_FAKE_JSCPD_REPORT_CONTENT", fmt.Sprintf(`{"duplicates":[{"format":"python","lines":12,"tokens":60,
+		"firstFile":{"name":%q,"start":1,"end":12},
+		"secondFile":{"name":%q,"start":30,"end":41}}]}`, planted, planted))
+
+	out, err := captureStdout(t, func() error { return runDedupeScan([]string{dir}) })
+	if err != nil {
+		t.Fatalf("a duplicate inside the engine's own script must pass: %v\n%s", err, out)
+	}
+	mustContain(t, out, "Foreign Duplicate Blocks in Files the Engine Writes, Fixed There (1):", rel)
+
+	// The text an earlier engine shipped there passes too, and the report says which it is.
+	earlier := readFixtureFile(t, filepath.Join("..", ".."), "internal/adopt/testdata/checkpoint/checkpoint/promote-14.checkpoint.py")
+	writeFixtureFile(t, dir, rel, earlier)
+	out, err = captureStdout(t, func() error { return runDedupeScan([]string{dir}) })
+	if err != nil {
+		t.Fatalf("a duplicate inside an earlier text of the engine's script must pass: %v\n%s", err, out)
+	}
+	mustContain(t, out, rel, "[earlier engine text]")
+
+	writeFixtureFile(t, dir, rel, script+"# one line of the repository\n")
+	_, err = captureStdout(t, func() error { return runDedupeScan([]string{dir}) })
+	mustErrContain(t, err, "1 foreign duplicate block group")
+}
+
+// TestRunDedupeScan_EngineTextsUnresolved_Warns: a check that cannot be resolved is named on stderr, and the scan then has none, so it counts
+// those files as the repository's own.
+func TestRunDedupeScan_EngineTextsUnresolved_Warns(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	out, err := captureStderr(t, func() error {
+		if engineTexts(ctx, t.TempDir()) != nil {
+			return errors.New("a check was resolved without the manifest being read")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustContain(t, out, "[WARN] dedupe scan: the files adoption writes count as the repository's own")
 }

@@ -38,6 +38,10 @@ type FileLocation struct {
 	FuncName string `json:"func_name,omitempty"`
 	Root     string `json:"root,omitempty"`
 	Expired  string `json:"expired,omitempty"`
+	// EngineNote says, for a file the engine writes (ScanOptions.Managed), that it holds an earlier engine text, or what ends a finding in it.
+	EngineNote string `json:"engine_note,omitempty"`
+	// expiredFingerprint is the fingerprint of the expired entry Expired dates, so two such entries of one file are told apart.
+	expiredFingerprint string
 }
 
 // ExceptionEntry records one manifest exception that excuses a duplicate block.
@@ -73,9 +77,11 @@ type DedupeReport struct {
 	SkippedGeneratedFiles int              `json:"skipped_generated_files,omitempty"`
 	Duplicates            []DuplicateGroup `json:"duplicates"`
 	Excepted              []DuplicateGroup `json:"excepted,omitempty"`
-	SprawlItems           []SprawlItem     `json:"sprawl_items"`
-	StaleExceptions       []string         `json:"stale_exceptions,omitempty"`
-	NotCheckedExceptions  []string         `json:"not_checked_exceptions,omitempty"`
+	// Managed holds the native groups that lie only in engine text, as ForeignManaged holds the foreign ones.
+	Managed              []DuplicateGroup `json:"managed,omitempty"`
+	SprawlItems          []SprawlItem     `json:"sprawl_items"`
+	StaleExceptions      []string         `json:"stale_exceptions,omitempty"`
+	NotCheckedExceptions []string         `json:"not_checked_exceptions,omitempty"`
 	// FindingFunctions is the score's numerator: the distinct scanned functions that take part
 	// in a duplicate or sprawl finding (#241 asks for the raw counts beside the ratio).
 	FindingFunctions int     `json:"finding_functions"`
@@ -95,6 +101,9 @@ type DedupeReport struct {
 	ForeignDuplicates []DuplicateGroup `json:"foreign_duplicates,omitempty"`
 	// ForeignExcepted holds foreign groups fully excused by live HISS-19 exceptions.
 	ForeignExcepted []DuplicateGroup `json:"foreign_excepted,omitempty"`
+	// ForeignManaged holds foreign groups that lie only in files holding a text the engine writes or wrote there (ScanOptions.Managed). They
+	// are fixed in the engine and do not fail this repository.
+	ForeignManaged []DuplicateGroup `json:"foreign_managed,omitempty"`
 	// ForeignScanner records the name and version of the foreign scanner when executed.
 	ForeignScanner string `json:"foreign_scanner,omitempty"`
 	// ForeignSkipped records why the foreign scan was skipped, if applicable.
@@ -124,6 +133,10 @@ type ScanOptions struct {
 	Exceptions []config.Exception
 	// Today is the date against which exception expiry is judged. If zero, time.Now() is used.
 	Today time.Time
+	// Managed judges text, the file at relPath of this repository, against what the engine writes there (adopt.EngineTexts): engine reports a
+	// text it writes or wrote at that path, and note is shown beside a location in the file (FileLocation.EngineNote). A nil function counts
+	// every file as the repository's own.
+	Managed func(relPath string, text []byte) (engine bool, note string, err error)
 }
 
 // ScanRepo scans a repository for function-level clones and utility sprawl.
@@ -203,7 +216,9 @@ func ScanRepoWithOptions(ctx context.Context, opts ScanOptions) (*DedupeReport, 
 	if err := scanForeign(ctx, repoPath, opts.AcrossRoots, scope, report); err != nil {
 		return nil, fmt.Errorf("scan foreign duplicates: %w", err)
 	}
-	classifyForeignDuplicates(repoPath, exceptions, today, used, report)
+	if err := classifyDuplicates(exceptions, today, used, newManagedTexts(repoPath, engineMode, opts.Managed), report); err != nil {
+		return nil, err
+	}
 	collectStaleExceptions(exceptions, used, report)
 	calculateScore(report)
 	return report, nil
@@ -950,7 +965,7 @@ func judgeLocation(loc *FileLocation, mainRoot, hash string, exceptions []config
 		live, expired = config.DedupeExceptionFor(exceptions, loc.Path, hash, loc.Line, today, used)
 	}
 	if live == nil && expired != nil {
-		loc.Expired = expired.Expires
+		loc.Expired, loc.expiredFingerprint = expired.Expires, expired.Fingerprint
 	}
 	return live
 }

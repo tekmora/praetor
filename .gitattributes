@@ -218,6 +218,11 @@ console/fixtures/* text eol=lf
 # A11Y-CHECK1 test schema bytes and data fixtures remain stable across checkouts.
 internal/flavor/testdata/a11y-matrix/*.json text eol=lf
 
+# The earlier ruff.toml and Markdown gate texts: the engine-text tests of internal/adopt digest them beside the
+# other earlier texts, so every checkout keeps their LF bytes (HISS-21).
+internal/flavor/testdata/ruff-prior/** text eol=lf
+tools/markdownlint/testdata/prior/** text eol=lf
+
 # BEGIN praetor managed attributes (praetorctl adopt)
 # praetorctl audit hashes these files; keep their checkout bytes the same on every platform.
 .devcontainer/Dockerfile.praetor text eol=lf

@@ -48,6 +48,15 @@ func (m Manager) Lockfiles() []string {
 	return nil
 }
 
+// Managers returns every known Manager, npm first.
+func Managers() []Manager {
+	managers := make([]Manager, 0, len(managerLockfiles))
+	for _, entry := range managerLockfiles {
+		managers = append(managers, entry.manager)
+	}
+	return managers
+}
+
 // AllLockfiles returns every known Manager's root lockfiles, npm's first.
 func AllLockfiles() []string {
 	var all []string

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cordanaLLM/praetor/internal/flavor"
 	"github.com/cordanaLLM/praetor/internal/testsupport"
 	"github.com/cordanaLLM/praetor/templates"
 )
@@ -40,12 +41,13 @@ type branchingVariant struct {
 }
 
 // branchingYAMLTemplates maps each YAML template whose actions read repository facts to every
-// combination of the values of the fields it reads.
+// combination of the values of the fields it reads, as the flavor catalog lists them.
 func branchingYAMLTemplates() map[string][]branchingVariant {
+	const dart, security, node = "flutter/analysis_options.yaml.tmpl", "go/security-go.yml.tmpl", "node/ci-node.yml.tmpl"
 	return map[string][]branchingVariant{
-		"flutter/analysis_options.yaml.tmpl": dartLintVariants(),
-		"go/security-go.yml.tmpl":            goSecurityVariants(),
-		"node/ci-node.yml.tmpl":              nodeVariants(),
+		dart:     listedVariants(dart, dartVariantName),
+		security: listedVariants(security, goSecurityVariantName),
+		node:     listedVariants(node, func(facts templates.Context) string { return nodeVariantName(facts.Node) }),
 	}
 }
 
@@ -60,40 +62,40 @@ func renderedYAMLTemplates() map[string][]branchingVariant {
 	return rendered
 }
 
-func dartLintVariants() []branchingVariant {
-	variants := make([]branchingVariant, 0, 3)
-	for _, lints := range []string{"", "lints", "flutter_lints"} {
-		ctx := sampleContext
-		ctx.DartLints = lints
-		name := lints
-		if name == "" {
-			name = "none"
-		}
-		variants = append(variants, branchingVariant{name: name, ctx: ctx})
-	}
-	return variants
-}
-
-func goSecurityVariants() []branchingVariant {
-	fallback := sampleContext
-	declared := sampleContext
-	declared.GoSecurity.DeclaredScanners = true
-	return []branchingVariant{{name: "fallback", ctx: fallback}, {name: "tools-module", ctx: declared}}
-}
-
-// nodeVariants is every manager with every combination of the Yarn facts, so a fact that
-// changed another manager's body would add a rendering the committed set lacks.
-func nodeVariants() []branchingVariant {
-	variants := make([]branchingVariant, 0, 32)
-	for _, manager := range []string{"npm", "pnpm", "yarn", "bun"} {
-		for flags := range 8 {
-			node := templates.NodeContext{Manager: manager, YarnBerry: flags&4 != 0, Lint: flags&2 != 0, Build: flags&1 != 0}
-			ctx := sampleContext
-			ctx.Node = node
-			variants = append(variants, branchingVariant{name: nodeVariantName(node), ctx: ctx})
+// listedVariants returns the fact sets the flavor catalog lists for the body at source
+// (flavor.TemplateItem.Variants) with the sample identity, each under the name label gives it, so
+// the committed renderings and the dedupe scan read one list. A body no flavor lists has none.
+func listedVariants(source string, label func(templates.Context) string) []branchingVariant {
+	for _, flv := range flavor.List() {
+		for _, item := range flv.RequiredTemplates() {
+			if item.Source != source {
+				continue
+			}
+			variants := make([]branchingVariant, 0, len(item.Variants))
+			for _, facts := range item.Variants {
+				facts.RepoName, facts.Owner = sampleContext.RepoName, sampleContext.Owner
+				variants = append(variants, branchingVariant{name: label(facts), ctx: facts})
+			}
+			return variants
 		}
 	}
-	return variants
+	return nil
+}
+
+// dartVariantName names a Dart config rendering after the lint package it includes.
+func dartVariantName(facts templates.Context) string {
+	if facts.DartLints == "" {
+		return "none"
+	}
+	return facts.DartLints
+}
+
+// goSecurityVariantName names a Security Scan rendering after the scanner install it takes.
+func goSecurityVariantName(facts templates.Context) string {
+	if facts.GoSecurity.DeclaredScanners {
+		return "tools-module"
+	}
+	return "fallback"
 }
 
 func nodeVariantName(node templates.NodeContext) string {

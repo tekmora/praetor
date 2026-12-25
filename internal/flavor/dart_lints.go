@@ -34,6 +34,15 @@ func dartAnalysisFacts(_ context.Context, repoPath string) (templates.Context, s
 	return templates.Context{DartLints: declaredDartLints(repoPath)}, ""
 }
 
+// dartAnalysisVariants lists the config without an include and one for each lint package the body can include (dartAnalysisFacts).
+func dartAnalysisVariants() []templates.Context {
+	variants := []templates.Context{{}}
+	for _, name := range dartLintPackages {
+		variants = append(variants, templates.Context{DartLints: name})
+	}
+	return variants
+}
+
 // declaredDartLints returns the preferred lint package pubspec.yaml declares, or "".
 func declaredDartLints(repoPath string) string {
 	data, err := util.ReadConfinedLimited(repoPath, "pubspec.yaml", maxSettingBytes)

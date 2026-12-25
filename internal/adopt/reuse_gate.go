@@ -303,11 +303,21 @@ func (s *adoptSession) reconcileInactiveReuseGate(ctx context.Context) error {
 }
 
 func (s *adoptSession) repoOwner() string {
-	if s.identity.owner != "" {
-		return s.identity.owner
+	var manifest *config.Manifest
+	if s.policy != nil {
+		manifest = s.policy.Manifest
 	}
-	if s.policy != nil && s.policy.Manifest != nil {
-		return s.policy.Manifest.Repository.Owner
+	return gateOwner(s.identity.owner, manifest)
+}
+
+// gateOwner is the owner whose hosted REUSE gate a repository gets (isPluranoOwner): the origin remote's, else the one manifest names.
+// Adoption writes by it and EngineTexts reads by it.
+func gateOwner(origin string, manifest *config.Manifest) string {
+	if origin != "" {
+		return origin
+	}
+	if manifest != nil {
+		return manifest.Repository.Owner
 	}
 	return ""
 }
