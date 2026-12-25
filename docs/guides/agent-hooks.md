@@ -1356,6 +1356,96 @@ contributor's `<home>/dev` and passes the same on every machine; set `PRAETOR_DE
 your workstation there (`TestTopologyAudit_SkipUnconfigured_3D` in
 `cmd/standardsctl/devroot_test.go`).
 
+## Git config writes
+
+`git config a.b c.d` stores `c.d` as the value of `a.b`, although it looks like a read of two
+keys. One such call, `git config commit.gpgsign gpg.format`, made every commit of a
+repository and of its linked worktrees fail. The command policy therefore refuses a
+`git config` call that stores a value which is the name of a Git setting. The refusal names
+both words and the read form, one key per call: `git config --get <key>`.
+
+The check is part of the command policy and has no switch of its own
+(`internal/agenthook/git_config.go`). It runs where the policy runs (step 6 of
+[One invocation](#one-invocation)): in a governed repository, for a command that acts in one,
+and everywhere under `hooks.scope: all`. Under the default `governed` scope the same call
+anywhere else is skipped, not refused, a `--global` write too.
+
+A call stores a value when it has two operands or more, or is `set KEY VALUE`. Git reads
+options only in front of the first operand (`builtin/config.c`, Git 2.98.0), so in
+`git config a.b c.d --get` the word `--get` is a third operand and the call writes. The check
+reads it the same way. `set` reads its own options in front of the key.
+
+A value is the name of a setting when the list of the installed Git (`git help -c`) holds it,
+as `commit.gpgSign`, or when it fills a listed form that ends in a listed variable, as
+`remote.origin.url` fills `remote.<name>.url` and `http.example.sslVerify` fills
+`http.<url>.*`. Case does not matter. A text with blanks, `@`, `:` or a slash is no name, so
+mail addresses, `scp` addresses, URLs and paths pass. Names a user makes up, such as
+`alias.st`, pass, and so do host and file names such as `http.corp.example` or `alias.js`. A
+file, program or host that has the name of a listed setting is refused: give a full path, a
+URL or `host:port`. Git looks a bare program name up on `PATH`, so `./name` does not mean the
+same. Git is asked for the list at most once per hook run, and only for a value of that
+shape. If the list cannot be read, such a value is refused.
+
+Without `-f` or `--file` a write is judged in every scope. With one, the last one counts, and
+the write is judged when the file ends as `.git/config`, `config.worktree`, `.gitconfig`,
+`.config/git/config` or `etc/gitconfig`. `--no-file` takes the file back, as in Git, and
+`--no-blob` takes back a `--blob`.
+
+A relative file is read from every folder the command may stand in. The check does not follow
+the order of the commands, because a substitution runs behind the change of folder in front of
+it and a loop may repeat a write: it first collects every `cd` and `pushd` of the whole command
+and then judges each write from the hook's working folder and from every folder those can lead
+to, in any order, also a change behind the write. `env -C`, `git -C` and `systemd-run`
+(`--working-directory`, `-p WorkingDirectory=`) name the folder of their own command.
+Behind `systemd-run` the folders from before are judged too, which can refuse a write that would
+be fine. At most 32 folders of at most 4096 bytes are kept; `cd a; cd b; cd c` already makes
+more. A file whose place cannot be told is judged too: a relative one in a command that
+holds `cd "$dir"`, `cd -`, `popd` or changes that lead to more folders than those, or a path
+that holds a variable.
+
+Not refused: `--get`, `-l`, `-e` and the other read and edit options in front of the first
+operand, the verbs `get`, `list`, `unset`, `rename-section`, `remove-section` and `edit`, a
+call with one key, `--blob`, and a `-f` file that is none of the above.
+
+The command is read as [heavy-step admission](#heavy-step-admission) reads it: Git's global
+options, wrappers such as `env`, `nice` and `timeout`, chained commands and command
+substitutions, but for those inside another expansion (see the limits). Where that reader cannot
+follow a command (an open quote, more than 4096 lines), each line is read by itself, and in
+plain words where the line cannot be read either. Such a line with more than 4096 commands is
+refused when it may name `config`, `cd`, `pushd` or `popd`: split the line.
+
+Limits. The check does not see a write that is:
+
+- run outside a governed repository under the default `hooks.scope: governed`, with `--global`
+  too;
+- text for a shell to read: `bash -c`, `sh -c`, `eval`;
+- in a script file, or in a here-document of a command the reader can follow;
+- run through any program that is not one of those wrappers, such as `find -exec`, `ssh`,
+  `docker exec`, `kubectl exec`, `watch`, `parallel`, `strace` or `git submodule foreach`, or through
+  `coproc` or the string of `env -S`;
+- behind a Git alias, as `git -c alias.c=config c ...`;
+- built from a variable or a brace expansion: `git config commit.gpgsign "$V"`,
+  `git config $k gpg.format`, `git config commit.gpgsign {gpg.format,x}`;
+- aimed by `-f` at a configuration of another name, such as the `config` of a bare repository
+  whose folder does not end in `.git`, a folder spelled `.GIT`, or a file that another one
+  includes;
+- run in another folder by a wrapper option in another spelling: shortened (`env --chd`,
+  `systemd-run --working-dir`) or bundled (`env -iC dir`);
+- behind a wrapper option whose separate value the check does not know, as `systemd-run -C name` or
+  `--capsule name`;
+- spelled with `$'…'` on a line with an open quote, which is read in plain words;
+- behind the `)` of a `case` pattern inside `$( )`, which the shell reader takes for the end of
+  the substitution;
+- in a substitution inside a parameter or an arithmetic expansion, as in `${x:-$(git config ...)}`
+  or `$(( $(git config ...) ))`: the shell reader leaves those out;
+- aimed at a folder that only a repeated change reaches, in a loop (`for i in 1 2; do cd ..;
+  done`) or in a function called more than once, that a symbolic link or `CDPATH` names, or that
+  a change inside `eval` or a sourced text leads to;
+- of a name that Git does not list, or whose subsection holds `/`, `:` or `@`.
+
+`internal/agenthook/git_config_test.go` replays refused, allowed and boundary commands. The
+adopted Python interceptor does not carry this check.
+
 ## Heavy-step admission
 
 Heavy-step admission is off by default. A host turns it on with `hooks.admission.enforce:

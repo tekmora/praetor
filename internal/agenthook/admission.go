@@ -413,11 +413,24 @@ type admissionPath struct {
 // each word once for each kind of admission in front of it.
 func (c *admissionCheck) segment(ctx context.Context, workDir string, segment admissionSegment) (string, string) {
 	start := skipPrelude(segment.source)
-	paths := []admissionPath{{at: start, step: pushJudgement{workDir: workDir, pushLabel: assignedAdmissionLabel(segment.words[:start])}}}
+	first := admissionPath{at: start, step: pushJudgement{workDir: workDir, pushLabel: assignedAdmissionLabel(segment.words[:start])}}
+	return walkCommandPaths(segment, first, func(path admissionPath, name string) ([]admissionPath, string, string) {
+		return c.follow(ctx, segment, path, name)
+	})
+}
+
+// commandVisit judges the command called name at the word a path has reached: it returns the paths behind that command, or a refusal, and a
+// non-blocking notice.
+type commandVisit func(path admissionPath, name string) (next []admissionPath, reason, notice string)
+
+// walkCommandPaths follows the paths visit returns through one simple command, from first on, each word once for each kind of admission in front
+// of it, and returns the first refusal and the notices. The admission check and the git config write guard read wrappers through it.
+func walkCommandPaths(segment admissionSegment, first admissionPath, visit commandVisit) (string, string) {
+	paths := []admissionPath{first}
 	seen, notice := map[[2]int]bool{}, ""
-	for n := 0; n < len(paths) && n < admissionMaxPaths && start < len(segment.words); n++ {
+	for n := 0; n < len(paths) && n < admissionMaxPaths && first.at < len(segment.words); n++ {
 		for _, name := range calledNames(segment.source[paths[n].at]) {
-			next, reason, stepNotice := c.follow(ctx, segment, paths[n], name)
+			next, reason, stepNotice := visit(paths[n], name)
 			notice = appendLaneNotice(notice, stepNotice)
 			if reason != "" {
 				return reason, notice
@@ -452,22 +465,32 @@ func (c *admissionCheck) follow(ctx context.Context, segment admissionSegment, p
 	if privilegeInvocationPattern.MatchString(strings.Join(append([]string{name}, words[i+1:]...), " ")) {
 		return nil, refusal("HISS", evasionMessage+"; privilege escalation prohibited: "+name), ""
 	}
+	if _, isAdmit := admitStep(name, words, i); !isAdmit {
+		if shape, ok := c.shape(name, segment, i); ok {
+			step.name, step.shape, step.args = name, shape, stepArguments(segment.source[i+1:], shape)
+			reason = c.judgeStep(ctx, &step)
+			return nil, reason, step.notice
+		}
+	}
+	return wrappedPaths(segment, path, name), "", ""
+}
+
+// wrappedPaths returns the paths to the commands that `praetorctl admit` or a wrapper called name, at the word a path has reached, may run, and
+// none for another command.
+func wrappedPaths(segment admissionSegment, path admissionPath, name string) []admissionPath {
+	words, i, step := segment.words, path.at, path.step
 	if nextStep, isAdmit := admitStep(name, words, i); isAdmit {
 		if nextStep < 0 {
-			return nil, "", ""
+			return nil
 		}
 		step.admitted = true
-		return []admissionPath{{at: nextStep, depth: path.depth + 1, step: step}}, "", ""
-	}
-	if shape, ok := c.shape(name, segment, i); ok {
-		step.name, step.shape, step.args = name, shape, stepArguments(segment.source[i+1:], shape)
-		reason = c.judgeStep(ctx, &step)
-		return nil, reason, step.notice
+		return []admissionPath{{at: nextStep, depth: path.depth + 1, step: step}}
 	}
 	spec, wrapper := admissionWrappers[name]
 	if !wrapper {
-		return nil, "", ""
+		return nil
 	}
+	var next []admissionPath
 	for _, at := range commandsAfter(segment.source, i, spec) {
 		if name == "systemd-run" {
 			step.sawSystemdRun = true
@@ -475,7 +498,7 @@ func (c *admissionCheck) follow(ctx context.Context, segment admissionSegment, p
 		}
 		next = append(next, admissionPath{at: at, depth: path.depth + 1, step: step})
 	}
-	return next, "", ""
+	return next
 }
 
 // stepArguments returns the arguments a heavy step is judged by: the masked code of each word. The parser of git push gets a word that the shell

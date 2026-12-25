@@ -1230,8 +1230,10 @@ func BuiltinRules() []BuiltinRule {
 // builtinMessages words a built-in rule's denial by the invariant it enforces.
 var builtinMessages = map[string]string{"HISS": evasionMessage, "DEV-01": topologyMessage}
 
-// Policy is the compiled command policy: built-in rules first, operator rules after,
-// followed by two opt-in act checks configured under hooks.*:
+// Policy is the compiled command policy: built-in rules first, operator rules after, then
+// the act checks. The git config write guard (git_config.go) is always on: it refuses a
+// `git config` write whose value is the name of a Git setting. Two further checks are
+// opt-in, configured under hooks.*:
 //
 //   - hooks.admission.enforce (admission.go): refuses heavy build, test, gate and push
 //     commands outside `praetorctl admit` or an admitted systemd-run scope, and caps -j.
@@ -1248,6 +1250,8 @@ type Policy struct {
 	worktrees *worktreeCheck
 	// workDir is the default working directory Command uses when CommandIn is not called directly.
 	workDir string
+	// settings holds the names of Git's settings for the git config write guard; nil is the cache of the installed git.
+	settings *settingNameCache
 }
 
 // WithWorkDir sets the default working directory Policy.Command resolves relative paths against.
@@ -1331,9 +1335,12 @@ func (p *Policy) commandRulesIn(ctx context.Context, command, workDir string) Ve
 	return p.commandFallback(ctx, command, joined, workDir)
 }
 
-// commandFallback applies admission and worktree checks after the deny rules pass.
+// commandFallback applies the git config write guard, admission and worktree checks after the deny rules pass.
 func (p *Policy) commandFallback(ctx context.Context, command, joined, workDir string) Verdict {
-	verdict := Verdict{Outcome: Allow}
+	verdict := p.judgeGitConfig(ctx, command, workDir)
+	if verdict.Outcome != Allow {
+		return verdict
+	}
 	if p.admission != nil {
 		if verdict = p.admission.judgeInDir(ctx, workDir, command); verdict.Outcome != Allow {
 			return verdict
