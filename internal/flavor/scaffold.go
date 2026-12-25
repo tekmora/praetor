@@ -47,7 +47,8 @@ type ApplyReport struct {
 	// (AltPaths or Search). A file under the canonical name beside it would be a second
 	// configuration, one the tool ignores or one that contradicts the file in use.
 	CoveredTemplates []CoveredTemplate `json:"covered_templates,omitempty"`
-	// Notes holds what apply says about the bodies it wrote or refreshed (TemplateItem.Notes).
+	// Notes holds what apply says about the bodies it wrote or refreshed (TemplateItem.Notes). An apply of a
+	// whole flavor also names each file of SkippedTemplates and CoveredTemplates that its audit does not accept.
 	Notes []string `json:"notes,omitempty"`
 	// Settings records what apply did with each required setting, in the flavor's order
 	// (SettingOutcome). An apply with ApplyOptions.TemplatesOnly records none.
@@ -122,7 +123,7 @@ func ApplyFlavorWith(ctx context.Context, repoPath string, targetFlavor string, 
 
 	// 2. Scaffold required templates, after reading what the ruleset step compares against
 	baseline := readRulesetBaseline(ctx, repoPath, opts)
-	run := templateRun{repoName: repoName, owner: owner, force: opts.Force, dryRun: opts.DryRun}
+	run := templateRun{repoName: repoName, owner: owner, force: opts.Force, dryRun: opts.DryRun, audited: true}
 	for _, tmpl := range flv.RequiredTemplates() {
 		if err := ctx.Err(); err != nil {
 			return report, err
@@ -202,6 +203,8 @@ func initApplyWorkingDir(ctx context.Context, repoPath string, dryRun bool, repo
 // renders, whether existing templates are replaced (ApplyOptions.Force), and whether the apply
 // only plans (ApplyOptions.DryRun).
 type templateRun struct {
+	// audited is set for an apply of a whole flavor, whose audit then judges what it kept (noteRefusedFile).
+	audited         bool
 	repoName, owner string
 	force, dryRun   bool
 }
@@ -367,16 +370,26 @@ func applySingleTemplate(ctx context.Context, repoPath string, tmpl TemplateItem
 		report.Errors = append(report.Errors, err.Error())
 	case outcome == templateSkipped:
 		report.SkippedTemplates = append(report.SkippedTemplates, tmpl.Path)
+		report.noteRefusedFile(repoPath, tmpl, run, tmpl.Path)
 	case outcome == templateRefreshed:
 		report.RefreshedTemplates = append(report.RefreshedTemplates, tmpl.Path)
 	case outcome == templateCovered:
 		report.CoveredTemplates = append(report.CoveredTemplates, CoveredTemplate{Path: tmpl.Path, InUse: note})
+		report.noteRefusedFile(repoPath, tmpl, run, note)
 	case outcome == templateDeferred:
 		report.DeferredTemplates = append(report.DeferredTemplates, fmt.Sprintf("%s (%s)", tmpl.Path, note))
 	case outcome == templateUnmet:
 		report.UnmetTemplates = append(report.UnmetTemplates, fmt.Sprintf("%s: %s", tmpl.Path, note))
 	default:
 		report.CreatedTemplates = append(report.CreatedTemplates, tmpl.Path)
+	}
+}
+
+// noteRefusedFile says that the kept file does not satisfy the audit of the flavor, such as a .ruff.toml that
+// holds only comments, so that an apply does not end without a word where the audit then fails.
+func (r *ApplyReport) noteRefusedFile(repoPath string, tmpl TemplateItem, run templateRun, kept string) {
+	if run.audited && !TemplateSatisfied(repoPath, tmpl) {
+		r.Notes = append(r.Notes, fmt.Sprintf("%s is kept, but the flavor audit does not accept it for %s", kept, tmpl.Path))
 	}
 }
 

@@ -219,6 +219,56 @@ func TestAuditFlavor_Boundary_PythonMLAcceptsAnEmptyRuffTable(t *testing.T) {
 	}
 }
 
+// Negative and Positive: where apply keeps a file the audit then refuses, its report says so, with --force
+// as well, since ruff would never read a ruff.toml beside a .ruff.toml. A file that sets something draws no note.
+func TestApplyFlavor_PythonMLNamesAKeptFileTheAuditRefuses(t *testing.T) {
+	for _, tc := range []struct {
+		file, text     string
+		force, refused bool
+	}{
+		{".ruff.toml", "", false, true}, {".ruff.toml", "# ruff's defaults\n", true, true}, {"ruff.toml", "# line-length = 90\n", false, true},
+		{".ruff.toml", "line-length = 90\n", false, false}, {"ruff.toml", "line-length = 90\n", false, false}, {"pyproject.toml", "[tool.ruff]\n", true, false},
+	} {
+		repo := repoWithFiles(t, map[string]string{"requirements.txt": "torch\n", tc.file: tc.text})
+		notes := applyPythonML(t, repo, tc.force).Notes
+		named := slices.ContainsFunc(notes, func(note string) bool {
+			return strings.HasPrefix(note, tc.file+" is kept, but the flavor audit does not accept it for ruff.toml")
+		})
+		if missing := slices.Contains(missingPaths(auditPythonML(t, repo)), "ruff.toml"); named != tc.refused || missing != tc.refused {
+			t.Errorf("%s %q, force %v: named %v, missing for the audit %v, want both %v: %v", tc.file, tc.text, tc.force, named, missing, tc.refused, notes)
+		}
+	}
+}
+
+// Negative: a template applied outside its flavor draws no note, since the audit of that repository does not read it.
+func TestApplyTemplates_Negative_NoNoteWithoutAnAudit(t *testing.T) {
+	repo := repoWithFiles(t, map[string]string{"go.mod": "module example.test/m\n", ".gosec.json": "{}\n"})
+	report, err := flavor.ApplyTemplates(t.Context(), repo, "go", []flavor.TemplateItem{flavor.GosecTemplate()}, flavor.ApplyOptions{})
+	if err != nil || !slices.Equal(report.SkippedTemplates, []string{".gosec.json"}) || len(report.Notes) != 0 {
+		t.Fatalf("skipped %v, notes %v, %v", report.SkippedTemplates, report.Notes, err)
+	}
+	whole, err := flavor.ApplyFlavor(t.Context(), repo, "go-service", false)
+	if err != nil || !slices.Contains(whole.Notes, ".gosec.json is kept, but the flavor audit does not accept it for .gosec.json") {
+		t.Fatalf("an apply of the whole flavor: notes %v, %v", whole.Notes, err)
+	}
+}
+
+// Boundary: a table the project adds behind apply's back is not lost in silence: the audit names pyproject.toml as
+// ignored beside the ruff.toml in use.
+func TestAuditFlavor_Boundary_PythonMLNamesAnIgnoredProjectTable(t *testing.T) {
+	repo := repoWithFiles(t, map[string]string{"requirements.txt": "torch\n"})
+	if created := applyPythonML(t, repo, false).CreatedTemplates; !slices.Contains(created, "ruff.toml") {
+		t.Fatalf("created %v", created)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "pyproject.toml"), []byte("[tool.ruff]\nline-length = 90\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	shadowed := auditPythonML(t, repo).ShadowedTemplates
+	if len(shadowed) != 1 || shadowed[0].InUse != "ruff.toml" || !slices.Equal(shadowed[0].Ignored, []string{"pyproject.toml"}) {
+		t.Errorf("shadowed %+v", shadowed)
+	}
+}
+
 // Negative: a pyproject.toml that cannot be parsed may configure ruff, so nothing is written
 // beside it and the report says why.
 func TestApplyFlavor_Negative_PythonMLWithholdsBesideAnUnreadableProject(t *testing.T) {

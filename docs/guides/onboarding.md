@@ -211,10 +211,12 @@ a Go library.
   so. A project that configures ruff itself (`.ruff.toml`, or `[tool.ruff]` in `pyproject.toml`)
   gets no `ruff.toml`, `--force` included: ruff reads `.ruff.toml` ahead of `ruff.toml`, so the
   new file would be a configuration nothing reads, and it reads `ruff.toml` ahead of
-  `[tool.ruff]`, which the new file would overrule. The scaffold excludes Praetor's own Python
-  scripts, which the hooks run on the host's `python3`. An unedited `ruff.toml` of an earlier
-  release is refreshed on the next adoption (`internal/flavor/ruff_test.go`). A symbolic link
-  at `ruff.toml` or `rustfmt.toml` is left in place (`internal/flavor/own_link_test.go`).
+  `[tool.ruff]`, which the new file would overrule. A `.ruff.toml` that is empty or holds only
+  comments stays too. The audit asks for a setting in it, and apply says so. The scaffold excludes
+  Praetor's own Python scripts, which the hooks run on the host's `python3`. An unedited
+  `ruff.toml` of an earlier release is refreshed on the next adoption
+  (`internal/flavor/ruff_test.go`). A symbolic link at `ruff.toml` or `rustfmt.toml` is left in
+  place (`internal/flavor/own_link_test.go`).
 - `os-image` is matched by `packer/*.pkr.hcl`, `mkosi.conf`, `build/mkosi.conf` or Kconfig
   fragments under `kconfig/` (a kernel forge), and is tried
   **before** the language flavors. An image forge carries a `go.mod` for its build CLI and a

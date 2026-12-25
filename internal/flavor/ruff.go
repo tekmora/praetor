@@ -117,9 +117,11 @@ func decodePyproject(data []byte) (pyproject, error) {
 // mark the TOML decoder refuses.
 func assignsRuffKey(content []byte) bool { return assignsTOMLKey(gomanifest.TrimBOM(content)) }
 
-// validRuffConfig judges content as ruff reads it from name. In pyproject.toml the [tool.ruff] table
-// is the configuration, an empty one included. In its own files ruff refuses a tool table as an
-// unknown field, a bare [tool] header included, so that content configures nothing.
+// validRuffConfig judges the shape of content as a ruff configuration under name: that it is TOML and
+// holds a setting where ruff looks for one. It does not know ruff's options, so a wrong name or value is
+// left to ruff. In pyproject.toml the [tool.ruff] table is the configuration, an empty one included. In
+// its own files ruff refuses a tool table as an unknown field, a bare [tool] header included, so that
+// content configures nothing.
 func validRuffConfig(name string, content []byte) bool {
 	if name == pyprojectFile {
 		document, err := decodePyproject(content)
