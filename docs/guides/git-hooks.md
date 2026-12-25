@@ -96,9 +96,37 @@ or its change in the base that pull request names. The pull request state of the
 one repository-wide listing, tried up to three times with a bounded backoff (1 s, then 2 s) inside
 the worktree check budget; a listing that still fails keeps the stop due with one line naming the
 lookup error and the count of pushed branches left unverified, instead of one finding per
-worktree. A Git or forge command that overruns its limit is reported with the limit and at most
-four command words, for example `checkpoint command timed out after 1 s: git -C <path> status`
-(`run_bounded` in `.config/lefthook/scripts/common.py`; no environment is printed). The rules and the naming forms are in the
+worktree.
+
+Go sends the remaining seconds in `PRAETOR_CHECKPOINT_BUDGET` and the end time
+in `PRAETOR_CHECKPOINT_DEADLINE_MS` before session preparation and again before
+evaluation. The fallback adapter sends both values before launching the shared job.
+
+| Stop phase | Clock and limit |
+| --- | --- |
+| Launch and Python startup | The evaluator subtracts the current wall time from the Unix deadline in milliseconds. It refuses a spent deadline or a remainder above the grant. |
+| Evaluation | One monotonic deadline limits all reads to the smaller of the remaining time and the grant, capped at 30 seconds. Later wall clock changes cannot extend it. |
+| Older caller or standalone run | Without an absolute deadline, the monotonic timer starts in Python with the supplied duration or a 30-second default. |
+
+Malformed or spent grants block the stop before Git starts. Older evaluators
+continue to use the duration alone.
+
+The linked-worktree scan gets up to 22 seconds within that deadline. It leaves 0.5 seconds
+for checkout stability and 0.5 seconds to report. Each deadline includes up to 0.05 seconds
+to stop a child and another 0.05 seconds to reap it; on Windows, where `taskkill.exe` has to
+start first, both are 0.5 seconds (`CHECKPOINT_GRACE`). A timeout names the step, the limit
+and up to four command words (`run_bounded` in `.config/lefthook/scripts/common.py`).
+
+One `git worktree list --porcelain -z` supplies the scan. Within the 1 MiB output limit,
+the evaluator checks up to 1,024 entries. It counts and names unread worktrees when
+the list or the scan exceeds its limit. A tool call records ownership against every listed
+entry, so this limit does not leave a session's ownership unknown. Earlier findings remain
+due, including an unsuccessful pull request lookup and the number of affected pushed branches.
+The report shows up to 20 unfinished records, with a count of the remainder.
+See `test_827_worktrees_and_named_overflow` and `test_slow_workers_keep_findings_and_stability`
+in `.config/lefthook/scripts/test_checkpoint.py`.
+
+For the ledger naming rules, see the
 [checkpoint cadence guide](checkpoint-cadence.md).
 
 The configured remote, configured base and each merged pull request's base must be strings of
@@ -972,14 +1000,20 @@ Beside a `lefthook.yml` that extends the canonical policy, the interceptor and t
 scripts belong to that vendored bundle and are never refreshed
 (`TestReconcileEvasionHook_Boundary_VendoredPriorKeptAndUnreadableUnverified`,
 `TestReconcileCheckpointBundle_Boundary_VendoredPriorScriptKept`,
-`TestAdopt_Boundary_CanonicalLefthookKeepsEarlierCheckpoint`). A missing script is installed,
-except `checkpoint.py` beside an older `common.py`: it would call functions the helper lacks, so
-adoption installs nothing and names both files. Restore both from the Praetor commit the vendored
-policy names (`TestVendoredHelper_OlderOneStopsANewEvaluator`). Beside any other kept
-`lefthook.yml`, the checkpoint row above applies, except that an edited copy leaves every bundle
-file as it is without failing the lifecycle, since the kept file may run its own scripts. The
-audit then names the edited file in its warning instead of a plain adopt run, which would not
-refresh the bundle. Adoption reconciles
+`TestAdopt_Boundary_CanonicalLefthookKeepsEarlierCheckpoint`). Adoption fills a missing
+`checkpoint.py` or `common.py` only if its partner is missing or matches the verified source.
+When the missing file would sit beside a different version, adoption refuses the
+installation before writing any bundle file. Restore both scripts from the same
+reviewed checkout and rerun adoption (`TestVendoredHelper_RefusesMixedPair`).
+A script that is no readable regular file, a symlink for example, is refused as well,
+because nothing can compare it. When both scripts can be read, adoption keeps them
+together and reports one note if either differs from the source. It still installs a missing launcher and local
+policy (`TestVendoredHelper_OneScriptRelease`).
+
+Beside any other kept `lefthook.yml`, the checkpoint row above applies until a
+bundle file has local edits. Then the same rules for preserving existing files and
+filling gaps apply, including on dry runs (`TestVendoredHelper_CustomConfig`).
+The audit names the edited file because another adopt run would keep it. Adoption reconciles
 `.config/lefthook/engine.sh` and `.config/praetor/engine.mk` independently of whether `lefthook.yml`
 is written (#1172): a repository whose own hook file is kept still receives the launcher and Makefile include
 to resolve its pinned engine, without overwriting or activating its hook file. Earlier releases renamed a

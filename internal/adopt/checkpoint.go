@@ -46,6 +46,7 @@ type checkpointSource struct {
 // recorded here (checkpoint_prior_test.go).
 var priorCheckpointDigests = map[string]map[string]string{
 	checkpointScript: {
+		"a7292df6ea8d0363a4e585c3fc3157024dec1d90bee3b996eb29c0f93780e385": "stop reads share one time budget and the report keeps what they found",
 		"f83bd89938ab00581becbc160d59c1df866f2bcf01f7ab4b8103a6dba05746a2": "checkpoint remote mismatch names the organization move repair",
 		"6d22fbcab1cdd08efcb0975ad0c09cfc46107346365e16a05e06b2ce9b565691": "complete emitted docstrings and explained empty handlers",
 		"54130726f2c6830a763a2485b849293d4c014e34c308596cc3e28d5330e6fc3f": "stop checkpoint retries PR listing and collapses failure",
@@ -66,6 +67,7 @@ var priorCheckpointDigests = map[string]map[string]string{
 		"4d59e27c706b22d727038f98761485607de76e096822027b37506ccd9fe6074e": "checkpoint remote and base names judged by git check-ref-format",
 	},
 	checkpointCommon: {
+		"d8fb517d19de74031ef5e8d30dc30631931266185af6e22068c0f10b3465d968": "worktree listing shares the caller budget and keeps what it found",
 		"92ac50ac2a6f94da0757fdd1a5b79c549ed3825e3ff9719aa74bcebd190cd86f": "own process result type and one suppressed process start under the Semgrep audit rule",
 		"8f10caa155782e97437f4e8ec5cc8932ca4b0a3c8d32c593b76a712e1460439b": "bounded hook cleanup preserves interrupts and reports tree kill failures",
 		"7c9900d230c2f9ba9b97fcc9c5e7107089e0ee7bf2203f7dbf8bd36a7d6a4c24": "explicit suppression of session record cleanup errors",
@@ -105,8 +107,8 @@ var priorCheckpointDigests = map[string]map[string]string{
 // repository's lefthook.yml extends the canonical policy, whose scripts are vendored from one
 // reviewed Praetor commit with it: existing script text stays as it is, never refreshed, so
 // policy and scripts never mix versions (BUG-858), and only missing ones are installed, the
-// evaluator not beside an older helper (vendoredHelperFits). A matching script can still have
-// its distribution mode restored.
+// evaluator and its helper always together (vendoredHelperFits). A matching script can still
+// have its distribution mode restored.
 func reconcileCheckpointBundle(ctx context.Context, s *adoptSession, vendored bool) (bool, error) {
 	if s.opts.LockSourceRoot == "" {
 		return false, errors.New("no explicit verified checkpoint source root")
@@ -139,7 +141,7 @@ func reconcileCheckpointBundle(ctx context.Context, s *adoptSession, vendored bo
 // unit: a file adoption keeps (keptCheckpointSource) is found before any file is written,
 // reported, and leaves the lifecycle unavailable, so no file of the bundle is installed or
 // refreshed beside one that stays. With vendored set, each file goes on its own unless the
-// kept helper is too old for the evaluator (vendoredHelperFits).
+// evaluator and helper would mix versions (vendoredHelperFits).
 func installCheckpointSources(ctx context.Context, s *adoptSession, sources []checkpointSource, vendored bool) error {
 	if !vendored {
 		kept, err := keptCheckpointSource(ctx, s, sources)
@@ -149,8 +151,12 @@ func installCheckpointSources(ctx context.Context, s *adoptSession, sources []ch
 		if kept >= 0 {
 			return installCheckpointSource(ctx, s, sources[kept], false)
 		}
-	} else if err := vendoredHelperFits(ctx, s, sources); err != nil {
-		return err
+	} else {
+		var err error
+		sources, err = vendoredHelperFits(ctx, s, sources)
+		if err != nil {
+			return err
+		}
 	}
 	for i := 0; i < len(sources) && i < maxCheckpointSources; i++ {
 		if err := installCheckpointSource(ctx, s, sources[i], vendored); err != nil {
@@ -160,21 +166,32 @@ func installCheckpointSources(ctx context.Context, s *adoptSession, sources []ch
 	return nil
 }
 
-// vendoredHelperFits refuses to install checkpoint.py beside an older vendored common.py. The
-// evaluator calls functions of its helper, so it would fail at its first run, and another
-// adoption would keep the older helper again: the owner brings both from one Praetor commit. An
-// older evaluator beside a new helper runs, since the helper keeps what it already offered.
-func vendoredHelperFits(ctx context.Context, s *adoptSession, sources []checkpointSource) error {
+// vendoredHelperFits removes a complete, locally owned pair from the install plan.
+// Only filling a gap can introduce a version mismatch. One script often changes alone.
+func vendoredHelperFits(ctx context.Context, s *adoptSession, sources []checkpointSource) ([]checkpointSource, error) {
 	script, err := bundleFileStateOf(ctx, s, sources, checkpointScript)
-	if err != nil || script != bundleFileMissing {
-		return err
+	if err != nil {
+		return nil, err
 	}
 	helper, err := bundleFileStateOf(ctx, s, sources, checkpointCommon)
-	if err != nil || helper != bundleFileOther {
-		return err
+	if err != nil {
+		return nil, err
 	}
-	return fmt.Errorf("%s is missing, and the kept %s is not the text it runs with: "+
-		"restore both from the Praetor commit the vendored policy names, then adopt again", checkpointScript, checkpointCommon)
+	if script != bundleFileOther && helper != bundleFileOther {
+		return sources, nil
+	}
+	if script == bundleFileMissing || helper == bundleFileMissing {
+		missing, kept := checkpointScript, checkpointCommon
+		if helper == bundleFileMissing {
+			missing, kept = kept, missing
+		}
+		return nil, fmt.Errorf("%s is missing, and the kept %s differs from the verified source: "+
+			"restore both scripts from the same reviewed checkout, then adopt again", missing, kept)
+	}
+	s.report.addWarning("Kept checkpoint.py and common.py together. The pair differs from the verified source.")
+	return slices.DeleteFunc(slices.Clone(sources), func(source checkpointSource) bool {
+		return source.path == checkpointScript || source.path == checkpointCommon
+	}), nil
 }
 
 // bundleFileState says how a bundle file of the repository compares with its verified source.
@@ -183,7 +200,7 @@ type bundleFileState int
 const (
 	bundleFileMissing bundleFileState = iota
 	bundleFileCurrent                 // the verified text, line endings aside
-	bundleFileOther                   // another text, or one that could not be read
+	bundleFileOther                   // a different vendored text
 )
 
 // bundleFileStateOf compares the repository's copy of the bundle file rel with its source.
@@ -200,14 +217,14 @@ func bundleFileStateOf(ctx context.Context, s *adoptSession, sources []checkpoin
 	if source < 0 {
 		return bundleFileOther, fmt.Errorf("%s is no file of the checkpoint bundle", rel)
 	}
-	return bundleTextState(actual, exists, readErr, sources[source].data), nil
+	if readErr != nil {
+		return bundleFileOther, fmt.Errorf("cannot verify vendored %s: %q", rel, readErr.Error())
+	}
+	return bundleTextState(actual, exists, sources[source].data), nil
 }
 
-// bundleTextState judges an observed file; one that could not be read (readErr) is another text.
-func bundleTextState(actual []byte, exists bool, readErr error, source []byte) bundleFileState {
-	if readErr != nil {
-		return bundleFileOther
-	}
+// bundleTextState compares an observed file with its verified source.
+func bundleTextState(actual []byte, exists bool, source []byte) bundleFileState {
 	if !exists {
 		return bundleFileMissing
 	}

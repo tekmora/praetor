@@ -149,7 +149,7 @@ func TestAdoptCheckpointBundleRunsActualEvaluator(t *testing.T) {
 	if err != nil || !ready {
 		t.Fatalf("actual source was not installed: ready=%v err=%v", ready, err)
 	}
-	if err := os.WriteFile(filepath.Join(session.repoPath, ".git", "HEAD"), []byte("ref: refs/heads/checkpoint/fixture\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(session.repoPath, ".git", "HEAD"), []byte("ref: refs/heads/checkpoint/fixture\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	ctx, err := util.WithCommandEnvironment(t.Context(), withoutDetachedJobEnv(os.Environ(), t.TempDir()))
@@ -178,7 +178,7 @@ func TestAdoptCheckpointBundle_Positive_VendoredScriptsSurviveForce(t *testing.T
 	session := checkpointSession(t, checkpointSourceFixture(t, true))
 	session.opts.Force = true
 	vendored := "#!/usr/bin/env python3\nprint('vendored')\n"
-	mustWrite(t, filepath.Join(session.repoPath, filepath.FromSlash(checkpointScript)), vendored)
+	placeBundleFiles(t, session, map[string]string{checkpointScript: vendored, checkpointCommon: olderBundleText})
 	ready, err := reconcileCheckpointBundle(context.Background(), session, true)
 	if err != nil || !ready {
 		t.Fatalf("vendored bundle: ready=%v err=%v", ready, err)
@@ -186,8 +186,11 @@ func TestAdoptCheckpointBundle_Positive_VendoredScriptsSurviveForce(t *testing.T
 	if got := mustRead(t, filepath.Join(session.repoPath, filepath.FromSlash(checkpointScript))); got != vendored {
 		t.Fatalf("--force replaced the vendored checkpoint script:\n%s", got)
 	}
-	if got := mustRead(t, filepath.Join(session.repoPath, filepath.FromSlash(checkpointCommon))); !strings.Contains(got, "HookError") {
-		t.Fatalf("missing vendored script not installed: %q", got)
+	if got := mustRead(t, filepath.Join(session.repoPath, filepath.FromSlash(checkpointCommon))); got != olderBundleText {
+		t.Fatalf("--force replaced the vendored helper: %q", got)
+	}
+	if got := mustRead(t, filepath.Join(session.repoPath, filepath.FromSlash(checkpointLauncher))); got != checkpointFixtureTexts[checkpointLauncher] {
+		t.Fatalf("missing launcher not installed: %q", got)
 	}
 }
 

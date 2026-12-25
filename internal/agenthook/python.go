@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -267,22 +268,23 @@ func readAdoptedScript(ctx context.Context, path string) (data []byte, err error
 	return data, inspectCtx.Err()
 }
 
-func verifyCheckpointEvaluator(ctx context.Context, script string) error {
+// verifyCheckpointEvaluator returns the text of an adopted evaluator that can prepare a session.
+func verifyCheckpointEvaluator(ctx context.Context, script string) ([]byte, error) {
 	data, err := readAdoptedScript(ctx, script)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			return err
+			return nil, err
 		}
-		return checkpointRefreshError(script)
+		return nil, checkpointRefreshError(script)
 	}
 	if !checkpointSupportsPrepareSession(data) {
-		return checkpointRefreshError(script)
+		return nil, checkpointRefreshError(script)
 	}
-	return nil
+	return data, nil
 }
 
 // checkpointFailureReason retains bounded stderr and the evaluator's result error on
-// failure, naming empty diagnostics; otherwise it prefers trimmed stderr over the marker error.
+// failure. On exit zero, lead with the marker error before any progress trace.
 func checkpointFailureReason(runErr, markerErr error, result util.CommandBytes) string {
 	if runErr != nil {
 		reason := util.CommandDiagnostic(runErr, result.Stderr).Error()
@@ -307,42 +309,78 @@ func checkpointFailureReason(runErr, markerErr error, result util.CommandBytes) 
 		}
 		return reason
 	}
-	if stderr := strings.TrimSpace(string(result.Stderr)); stderr != "" {
-		return stderr
-	}
-	return markerErr.Error()
+	return util.CommandDiagnostic(markerErr, result.Stderr).Error()
 }
 
-// checkpointSessionContext reuses the Python ownership recorder and passes only its hash
-// to the evaluator. InheritedEnvironment retains the canonical Git-variable scrub.
-func checkpointSessionContext(ctx context.Context, argv []string, root, event string, canonical Canonical) (context.Context, error) {
-	hash := ""
-	if strings.TrimFunc(canonical.ConversationID, isPythonSpace) != "" {
-		script := checkpointScript(root, "checkpoint.py")
-		if err := verifyCheckpointEvaluator(ctx, script); err != nil {
-			return nil, fmt.Errorf("checkpoint session preparation: %w", err)
-		}
-		payload, err := json.Marshal(map[string]any{
-			"session_id": canonical.ConversationID, "tool_name": canonical.Tool,
-			"tool_input": canonical.CheckpointInput,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("checkpoint session payload: %w", err)
-		}
-		result, runErr := runInterpreter(ctx, argv, root, script,
-			[]string{"--event", event, "--prepare-session"}, payload)
-		line, markerErr := extractMarker(result.Stdout, "PRAETOR_CHECKPOINT_SESSION=")
-		if runErr != nil || markerErr != nil {
-			if strings.Contains(string(result.Stderr), "unrecognized arguments") || strings.Contains(string(result.Stdout), "unrecognized arguments") {
-				return nil, fmt.Errorf("checkpoint session preparation: %w", checkpointRefreshError(script))
-			}
-			return nil, fmt.Errorf("checkpoint session preparation: %s", checkpointFailureReason(runErr, markerErr, result))
-		}
-		decoded, err := hex.DecodeString(line)
-		if err != nil || len(decoded) != 8 || line != strings.ToLower(line) {
-			return nil, errors.New("checkpoint session preparation returned an invalid hash")
-		}
-		hash = line
+const (
+	checkpointBudgetEnv   = "PRAETOR_CHECKPOINT_BUDGET"
+	checkpointDeadlineEnv = "PRAETOR_CHECKPOINT_DEADLINE_MS"
+)
+
+// checkpointEnvironment samples the remaining stop time before each launch. The wall
+// deadline charges startup, while older evaluators still receive the duration, even zero.
+func checkpointEnvironment(ctx context.Context, event, hash string) []string {
+	overrides := []string{"PRAETOR_CHECKPOINT_SESSION=" + hash}
+	if deadline, ok := ctx.Deadline(); ok && event == "stop" {
+		now := time.Now()
+		left := min(stopCheckpointBudget, max(0, deadline.Sub(now)))
+		return util.InheritedEnvironment(append(overrides,
+			checkpointBudgetEnv+"="+strconv.FormatFloat(left.Seconds(), 'f', -1, 64),
+			checkpointDeadlineEnv+"="+strconv.FormatInt(now.Add(left).UnixMilli(), 10),
+		))
 	}
-	return util.WithCommandEnvironment(ctx, util.InheritedEnvironment([]string{"PRAETOR_CHECKPOINT_SESSION=" + hash}))
+	return util.FilterEnvironment(util.InheritedEnvironment(overrides), func(name string) bool {
+		return name == checkpointBudgetEnv || name == checkpointDeadlineEnv
+	})
+}
+
+// checkpointSessionContext reuses the Python ownership recorder and passes its hash
+// and any stop deadline to the evaluator. The session variable is always overridden, empty where
+// there is no hash to judge by. InheritedEnvironment retains the canonical Git-variable scrub.
+func checkpointSessionContext(ctx context.Context, argv []string, root, event string, canonical Canonical) (context.Context, error) {
+	if strings.TrimFunc(canonical.ConversationID, isPythonSpace) == "" {
+		return util.WithCommandEnvironment(ctx, checkpointEnvironment(ctx, event, ""))
+	}
+	script := checkpointScript(root, "checkpoint.py")
+	evaluator, err := verifyCheckpointEvaluator(ctx, script)
+	if err != nil {
+		return nil, fmt.Errorf("checkpoint session preparation: %w", err)
+	}
+	payload, err := json.Marshal(map[string]any{
+		"session_id": canonical.ConversationID, "tool_name": canonical.Tool,
+		"tool_input": canonical.CheckpointInput,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("checkpoint session payload: %w", err)
+	}
+	prepareCtx, err := util.WithCommandEnvironment(ctx, checkpointEnvironment(ctx, event, ""))
+	if err != nil {
+		return nil, fmt.Errorf("checkpoint session environment: %w", err)
+	}
+	result, runErr := runInterpreter(prepareCtx, argv, root, script,
+		[]string{"--event", event, "--prepare-session"}, payload)
+	hash, err := checkpointSessionHash(script, result, runErr)
+	if err != nil {
+		return nil, err
+	}
+	if event == "stop" {
+		hash = checkpointSessionScope(ctx, root, evaluator, hash)
+	}
+	return util.WithCommandEnvironment(ctx, checkpointEnvironment(ctx, event, hash))
+}
+
+// checkpointSessionHash accepts one canonical hash from a successful ownership recorder.
+func checkpointSessionHash(script string, result util.CommandBytes, runErr error) (string, error) {
+	line, markerErr := extractMarker(result.Stdout, "PRAETOR_CHECKPOINT_SESSION=")
+	if runErr != nil || markerErr != nil {
+		if strings.Contains(string(result.Stderr), "unrecognized arguments") || strings.Contains(string(result.Stdout), "unrecognized arguments") {
+			return "", fmt.Errorf("checkpoint session preparation: %w", checkpointRefreshError(script))
+		}
+		return "", fmt.Errorf("checkpoint session preparation: %s", checkpointFailureReason(runErr, markerErr, result))
+	}
+	decoded, err := hex.DecodeString(line)
+	if err != nil || len(decoded) != 8 || line != strings.ToLower(line) {
+		return "", errors.New("checkpoint session preparation returned an invalid hash")
+	}
+	return line, nil
 }

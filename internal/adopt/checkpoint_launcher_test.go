@@ -165,14 +165,96 @@ func TestVendoredHelper_OlderOneStopsANewEvaluator(t *testing.T) {
 	}
 }
 
-// Positive: beside the verified helper a missing checkpoint.py is installed. Boundary: an older
-// evaluator still gets the missing helper, and a complete older pair stays as it is.
+// A missing partner beside a differing script would introduce a mix.
+func TestVendoredHelper_RefusesMixedPair(t *testing.T) {
+	for _, kept := range []string{checkpointScript, checkpointCommon} {
+		session := checkpointSession(t, checkpointSourceFixture(t, true))
+		session.opts.Force = true
+		placeBundleFiles(t, session, map[string]string{kept: checkpointFixtureTexts[kept] + olderBundleText})
+		ready, err := reconcileCheckpointBundle(t.Context(), session, true)
+		if err == nil || ready || !strings.Contains(err.Error(), checkpointScript) || !strings.Contains(err.Error(), checkpointCommon) {
+			t.Errorf("kept %s: ready=%v err=%v, want both files named", kept, ready, err)
+		}
+		if got := missingBundleFiles(session, checkpointScript, checkpointCommon, checkpointLauncher, checkpointPolicy); len(got) != 3 {
+			t.Errorf("unexpected write beside kept %s: missing %v", kept, got)
+		}
+	}
+}
+
+// TestVendoredHelper_OneScriptRelease replays 12229aae4 over its parent, with the same helper.
+func TestVendoredHelper_OneScriptRelease(t *testing.T) {
+	source := checkpointSourceFixture(t, true)
+	session := checkpointSession(t, source)
+	scripts := readFixtureDir(t, checkpointFixtureDir(checkpointScript))
+	common := readFixtureDir(t, checkpointFixtureDir(checkpointCommon))["go-session-owner.common.py"]
+	mustWrite(t, filepath.Join(source, checkpointScript), string(scripts["landed-merged-pr.checkpoint.py"]))
+	mustWrite(t, filepath.Join(source, checkpointCommon), string(common))
+	kept := map[string]string{checkpointScript: string(scripts["pr-lookup-retry.checkpoint.py"]), checkpointCommon: string(common)}
+	placeBundleFiles(t, session, kept)
+	checkPreservedPair(t, session, kept)
+}
+
+// TestVendoredHelper_CustomConfig keeps either edited script through preview and application.
+func TestVendoredHelper_CustomConfig(t *testing.T) {
+	for _, edited := range []string{checkpointScript, checkpointCommon} {
+		for _, dry := range []bool{false, true} {
+			session := checkpointSession(t, checkpointSourceFixture(t, true))
+			session.opts.DryRun = dry
+			kept := map[string]string{checkpointScript: checkpointFixtureTexts[checkpointScript], checkpointCommon: checkpointFixtureTexts[checkpointCommon]}
+			kept[edited] += "# local change\n"
+			mustWrite(t, filepath.Join(session.repoPath, lefthookFile), "pre-commit: {}\n")
+			placeBundleFiles(t, session, kept)
+			if !keptConfigOwnsCheckpoint(t.Context(), session) {
+				t.Fatal("edited script must stay with the custom configuration")
+			}
+			checkPreservedPair(t, session, kept)
+		}
+	}
+}
+
+// checkPreservedPair verifies the status note, missing lifecycle files and untouched scripts.
+func checkPreservedPair(t *testing.T, session *adoptSession, kept map[string]string) {
+	t.Helper()
+	if ready, err := reconcileCheckpointBundle(t.Context(), session, true); !ready || err != nil {
+		t.Fatalf("complete pair: ready=%v err=%v", ready, err)
+	}
+	if len(session.report.Warnings) != 1 || !hasWarningContaining(session.report, "checkpoint.py and common.py") {
+		t.Errorf("want one pair status note, got %q", session.report.Warnings)
+	}
+	for name, text := range kept {
+		if got := mustRead(t, filepath.Join(session.repoPath, name)); got != text {
+			t.Errorf("changed %s", name)
+		}
+	}
+	for _, name := range []string{checkpointLauncher, checkpointPolicy} {
+		if !hasAction(session.report, name, actionCreate) || fileExists(filepath.Join(session.repoPath, name)) == session.opts.DryRun {
+			t.Errorf("missing planned or applied %s, dry=%t", name, session.opts.DryRun)
+		}
+	}
+}
+
+// Two unreadable scripts cannot establish a complete older pair.
+func TestVendoredHelper_UnreadablePair(t *testing.T) {
+	session := checkpointSession(t, checkpointSourceFixture(t, true))
+	for _, rel := range []string{checkpointScript, checkpointCommon} {
+		mustWrite(t, filepath.Join(session.repoPath, filepath.FromSlash(rel), "child"), "directory")
+	}
+	ready, err := reconcileCheckpointBundle(t.Context(), session, true)
+	if err == nil || ready || !strings.Contains(err.Error(), checkpointScript) {
+		t.Fatalf("ready=%v err=%v, want the unreadable evaluator named", ready, err)
+	}
+	if got := missingBundleFiles(session, checkpointLauncher, checkpointPolicy); len(got) != 2 {
+		t.Fatalf("unexpected write beside unreadable scripts: missing %v", got)
+	}
+}
+
+// Complete a verified half and preserve a complete older pair.
 func TestVendoredHelper_FittingOnesAreCompleted(t *testing.T) {
 	script, helper := checkpointFixtureTexts[checkpointScript]+olderBundleText, checkpointFixtureTexts[checkpointCommon]
 	for name, kept := range map[string]map[string]string{
-		"verified helper": {checkpointCommon: helper},
-		"older evaluator": {checkpointScript: script},
-		"older pair":      {checkpointScript: script, checkpointCommon: helper + olderBundleText},
+		"verified helper":    {checkpointCommon: helper},
+		"verified evaluator": {checkpointScript: checkpointFixtureTexts[checkpointScript]},
+		"older pair":         {checkpointScript: script, checkpointCommon: helper + olderBundleText},
 	} {
 		t.Run(name, func(t *testing.T) {
 			session := checkpointSession(t, checkpointSourceFixture(t, true))

@@ -90,34 +90,65 @@ When provided, `require_checks` must be true. Praetor enables it and names its
 standards, compliance and security gates. Local-only repositories perform no
 remote check requests.
 
-On stop, the evaluator checks linked worktrees. The Go hook and native Python
-adapter share the session helpers in `.config/lefthook/scripts/common.py` and
-write an ownership record on tool events (`PostToolUse`, `AfterTool`) into
-`<git common dir>/praetor-checkpoint/sessions/<sha256(session_id)[:16]>.json`,
-recording worktrees whose resolved paths are named as whole paths or entered via
-`EnterWorktree`. On `Stop` and `AfterAgent`, both paths pass `PRAETOR_CHECKPOINT_SESSION`
-so only worktrees owned by the stopping session are judged. A gate scratch worktree at
+On stop, the evaluator checks linked worktrees. The Go hook and native Python adapter
+share the session helpers in `.config/lefthook/scripts/common.py` and write an
+ownership record on tool events (`PostToolUse`, `AfterTool`) into `<git common
+dir>/praetor-checkpoint/sessions/<sha256(session_id)[:16]>.json`, recording worktrees
+whose resolved paths are named as whole paths or entered via `EnterWorktree`. On
+`Stop` and `AfterAgent`, both paths pass `PRAETOR_CHECKPOINT_SESSION` so only
+worktrees owned by the stopping session are judged. A gate scratch worktree at
 `<linked checkout>/.standards/worktrees/gate-<pid>-<n>` is skipped only while
 `/proc/<pid>/cmdline` identifies a live `praetorctl gate` process. This applies
-beneath every linked checkout of the same repository. A dead, reused, or
-unreadable PID keeps the scratch worktree due with a named owner-PID reason,
-even outside the session record. Systems without `/proc` retain those worktrees.
-Session records are bounded and atomically replaced; raw session IDs are never
-stored. When the session environment variable is absent or no readable session
-record exists (such as during manual stop runs or for clients without a session
-id), the evaluator falls back to judging linked worktrees with Git admin-file
+beneath every linked checkout of the same repository. A dead, reused, or unreadable
+PID keeps the scratch worktree due with a named owner-PID reason, even outside the
+session record. Systems without `/proc` retain those worktrees. Session records are
+bounded and atomically replaced; raw session IDs are never stored. A session with an
+ID and no record owns no other worktree, as long as records can be written: the evaluator
+tries that with a `probe-` file, which it removes and never reads. A list that is there is
+read without that test, so a read-only store keeps its ownership; a tool call made after the
+store turned read-only leaves no trace in it, and the stop does not see what that call
+touched. Tool calls of one session can overlap, so
+each owned worktree also has a marker file of its own in
+`<sha256(session_id)[:16]>.d/` beside the list, and the evaluator reads both. The list
+stays for checkouts of an earlier release. Each recorder puts a `pending-` file there
+before it lists worktrees and removes only its own one, once every worktree it found
+has its marker and its write of the list has ended, whether or not that write worked. So
+a stop never takes a list for complete while a recorder can still replace it with an
+older one. It compares every listed worktree, also beyond the 1,024 that a stop
+judges. A listing over 1 MiB, a spent time budget or a killed recorder leaves the file in
+place, and no later call can tell which worktrees the missed one touched: the session stays
+judged by recent activity. To get session scope back, start a new client session, which has
+a new ID and record, or name the unrelated work in `.workingdir/OPEN.md`. The list is
+written after the markers, so a list that cannot be written fails the recorder and leaves
+the ownership known.
+
+A stop can run the evaluator of an older checkout, which reads the list alone. A stop never
+replaces a list that is there, because a recorder of such a checkout rewrites it without a
+marker and its addition would be lost. Instead the Go hook (for an evaluator that does not
+read the markers) and the native Python adapter (for every checkout but its own) check the
+list against the markers and pass on no session while a marker is missing from the list or
+a `pending-` file remains. That evaluator then judges by recent activity; the next tool call
+writes a missing marker into the list. The adapter also creates an empty list where a
+session owns nothing and none is there. Both set `PRAETOR_CHECKPOINT_SESSION` empty when
+they pass on no session, so a value the client was started with is never used. If the
+session ID is absent, a `pending-` file remains, a session file cannot be read or no list is
+there and no record can be written, the evaluator
+of this release falls back to judging linked worktrees with Git admin-file
 activity in the last 24 hours, and reports `worktree ownership unknown: judged by
-recent activity` on each finding. The checkout running the hook is excluded.
-Recent unnamed worktrees with public changes, commits not on a remote, or a
-pushed advance without an open or merged PR keep the stop checkpoint due, unless
-the worktree is clean and its net change since its merge base is already in the
-remote base (its reversed patch applies to a temporary index of the base): a branch
-landed through a squash or a train is finished without a pull request of its own
-head. A clean worktree whose only finding is commits not on a remote is also looked
-up in the bounded pull request listing: it is finished when a merged pull request
-carried its exact HEAD, or when its net change is in the base that pull request
-names. This also covers a pull request that landed on another branch, such as
-an operations repository's role branch.
+recent activity` on each finding. A worktree beyond 1,024, or one the scan had no time
+for, is reported as unread, unless OPEN.md names it or every worktree the session owns
+was judged. A path of the gate layout stays in that report in the second case, with a
+live gate as well, because nothing is read about it. The checkout running the hook is
+excluded. Recent unnamed worktrees with public changes, commits not on a remote, or a
+pushed advance without an open or merged PR keep the stop checkpoint due, unless the
+worktree is clean and its net change since its merge base is already in the remote
+base (its reversed patch applies to a temporary index of the base): a branch landed
+through a squash or a train is finished without a pull request of its own head. A
+clean worktree whose only finding is commits not on a remote is also looked up in the
+bounded pull request listing: it is finished when a merged pull request carried its
+exact HEAD, or when its net change is in the base that pull request names. This also
+covers a pull request that landed on another branch, such as an operations
+repository's role branch.
 
 Before calling Git, the evaluator skips any base that is not a string of 1–200
 characters, starts with a dash, equals `HEAD`, contains a NUL or cannot be passed
@@ -133,7 +164,9 @@ For an accepted base, the evaluator resolves the exact remote-tracking ref with
 counts only while `HEAD` and the tracking ref still name the commits it was made for.
 Merged bases without a common ancestor are no match, and the next one is checked. A missing ref
 or failed lookup leaves the finding in place. If the worktree check runs out of
-time, the finding includes the exhausted budget.
+time, earlier findings remain due. The report names unread worktrees and gives
+their count. The [scan limits](git-hooks.md#local-git-hooks) leave time for the
+final checkout check and the report.
 If checkpoint publication is disabled or has no configured
 repository, PR state is skipped and reported.
 
@@ -142,7 +175,9 @@ To keep a worktree visible without blocking this turn, name it in
 name counts when nothing on either side continues it: `branch=feat/x`,
 `.../worktrees/x` and a sentence ending in `x.` name the worktree, while
 `feat/x2`, `old-x` and `x.old` do not. Include an id, branch, last step, and next step so the next turn
-can resume it. The evaluator reads this ledger only and does not change it.
+can resume it. The evaluator opens the ledger once per stop and indexes names and paths
+for all candidates. It samples the clock after reading each worktree's Git file times,
+so updates during the listing count as recent activity.
 The optional backward-compatible `enforce_batch_scope` field enables native
 file-tool admission once due: Claude `Edit`/`Write` and Gemini `replace`/
 `write_file` must name one target path, which is allowed only when it is already
