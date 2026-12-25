@@ -123,7 +123,12 @@ jobs:
       # none fails too. The release stays a draft on a failure.
       - name: Refuse A Binary With A Dirty Stamp
         run: |
-          checked=0
+          # An assignment, not a process substitution: a list jq could not read to its end fails the step.
+          paths=$(jq -r '.[] | select(.type == "Binary") | .path' dist/artifacts.json)
+          if [ -z "$paths" ]; then
+            echo "dist/artifacts.json names no binary, so no stamp was checked" >&2
+            exit 1
+          fi
           while read -r binary; do
             info=$(go version -m "$binary")
             if grep -qF '+dirty' <<< "$info" || ! grep -qF 'vcs.modified=false' <<< "$info"; then
@@ -131,12 +136,7 @@ jobs:
               grep -E 'vcs\.|[[:space:]]mod[[:space:]]' <<< "$info" >&2
               exit 1
             fi
-            checked=$((checked + 1))
-          done < <(jq -r '.[] | select(.type == "Binary") | .path' dist/artifacts.json)
-          if [ "$checked" -eq 0 ]; then
-            echo "dist/artifacts.json names no binary, so no stamp was checked" >&2
-            exit 1
-          fi
+          done <<< "$paths"
 
       - name: Verify The Checksums Bundle Against This Workflow
         run: |

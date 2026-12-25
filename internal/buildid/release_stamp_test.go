@@ -140,8 +140,8 @@ func (c releaseCheckout) runBeforeHooks(t *testing.T, version string, snapshot b
 	return "", nil
 }
 
-// pluginRelease is the release the copy's development manifest line leads to. On the release commit
-// itself the manifest holds that release already, so the copy gets its development line back.
+// pluginRelease is the release the copy's development manifest line leads to. On a release commit the
+// manifest holds a release or a candidate such as 0.1.0-rc.1, so the copy gets its development line back.
 func pluginRelease(t *testing.T, dir string) string {
 	t.Helper()
 	path := filepath.Join(dir, filepath.FromSlash(pluginManifest))
@@ -155,9 +155,9 @@ func pluginRelease(t *testing.T, dir string) string {
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		t.Fatal(err)
 	}
-	release, _, development := strings.Cut(manifest.Version, "-")
-	if !development {
-		line := strings.Replace(string(data), `"`+release+`"`, `"`+release+`-dev"`, 1)
+	release, prerelease, _ := strings.Cut(manifest.Version, "-")
+	if prerelease != "dev" {
+		line := strings.Replace(string(data), `"`+manifest.Version+`"`, `"`+release+`-dev"`, 1)
 		if err := os.WriteFile(path, []byte(line), 0o600); err != nil {
 			t.Fatal(err)
 		}

@@ -157,3 +157,18 @@ func TestGoCacheEnv_PositiveBoundary(t *testing.T) {
 		t.Errorf("without GOMODCACHE: %q, want the module cache below GOPATH", got)
 	}
 }
+
+// Negative: where no variable names a place, the entries are left out, since an empty one says nothing.
+func TestGoCacheEnv_Negative_NothingNamesAPlace(t *testing.T) {
+	for _, key := range []string{"HOME", "USERPROFILE", "home", "XDG_CACHE_HOME", "LocalAppData", "GOPATH", "GOMODCACHE", "GOCACHE"} {
+		t.Setenv(key, "")
+	}
+	if got := GoCacheEnv(); len(got) != 0 {
+		t.Errorf("GoCacheEnv() = %q, want no entry", got)
+	}
+	host := t.TempDir()
+	t.Setenv("GOCACHE", host)
+	if got := GoCacheEnv(); !slices.Equal(got, []string{"GOCACHE=" + host}) {
+		t.Errorf("GoCacheEnv() = %q, want the one place that is named", got)
+	}
+}
