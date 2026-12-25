@@ -31,7 +31,7 @@ func TestJoinLocalQueue_CleansUpAfterRootCloseFailure(t *testing.T) {
 	closeLeaseRoot = func(root *os.Root) error {
 		return errors.Join(closeRoot(root), closeErr)
 	}
-	ticket, err := joinLocalQueue(ctx, time.Now(), queueTestLimit)
+	ticket, err := joinLocalQueue(ctx, time.Now(), queueTestLimit, false)
 	if ticket != nil {
 		t.Cleanup(func() {
 			if err := ticket.leave(); err != nil {
@@ -167,7 +167,7 @@ func plantParkedQueueOverflow(t *testing.T, dir string, allLive bool) string {
 // parkFixtureTicket creates a locked parked ticket whose file and lock are cleaned up when the test ends.
 func parkFixtureTicket(t *testing.T, root *os.Root, at int) *localTicket {
 	t.Helper()
-	ticket, err := createWaitTicket(root, time.Unix(0, int64(at)), queueTestLimit, "")
+	ticket, err := createWaitTicket(root, time.Unix(0, int64(at)), queueTestLimit, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,7 +248,7 @@ func queueWaiters(t *testing.T, ctx context.Context, times ...int64) []*localTic
 // queueLimited joins one ticket whose waiter starts no step beside limit or more builders.
 func queueLimited(t *testing.T, ctx context.Context, at int64, limit int) *localTicket {
 	t.Helper()
-	ticket, err := joinLocalQueue(ctx, time.Unix(0, at), limit)
+	ticket, err := joinLocalQueue(ctx, time.Unix(0, at), limit, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -693,9 +693,9 @@ func TestWaitLocal_WaitsInLine(t *testing.T) {
 		var log bytes.Buffer
 		first, calls := waiter([]sentinel.HostStats{host(20, 50, 10)}, nil, 30*time.Second, &log)
 		read := first.Read
-		first.Read = func() (sentinel.HostStats, error) {
+		first.Read = func(ctx context.Context) (sentinel.HostStats, error) {
 			time.Sleep(30 * time.Millisecond)
-			return read()
+			return read(ctx)
 		}
 		_, release, err := first.WaitLocal(ctx, "newer", 1)
 		if err != nil || release == nil || *calls != 1 {

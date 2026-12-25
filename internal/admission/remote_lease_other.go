@@ -30,7 +30,7 @@ func (*localTicket) setParked(bool) error { return CheckLocalPlatform() }
 func (*localTicket) leave() error { return nil }
 
 // joinLocalQueue refuses platforms without local admission.
-func joinLocalQueue(context.Context, time.Time, int) (*localTicket, error) {
+func joinLocalQueue(context.Context, time.Time, int, bool) (*localTicket, error) {
 	return nil, CheckLocalPlatform()
 }
 

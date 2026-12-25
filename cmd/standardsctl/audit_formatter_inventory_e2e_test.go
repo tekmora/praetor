@@ -147,12 +147,7 @@ func (r adoptedFormatterRepo) git(t *testing.T, args ...string) string {
 // praetorctlIn runs praetorctl with arguments in the repository and returns its exit code.
 func (r adoptedFormatterRepo) praetorctlIn(t *testing.T, arguments ...string) (int, string) {
 	t.Helper()
-	binary, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv(adoptProcessArgs, strings.Join(arguments, "\n"))
-	return runProcess(t, r.root, binary, adoptProcessRun)
+	return praetorctlAt(t, r.root, arguments...)
 }
 
 // run runs praetorctl in the repository and fails the test on any exit code but 0.
@@ -258,8 +253,10 @@ func rewriteFixtureFile(t *testing.T, root, rel string) {
 // protected or left to the adopter for a stated reason; a formatter that rewrites everything
 // left out keeps audit, compile-context --verify and a second adopt green.
 func TestAdoptedFormatterInventory_ClassifiesEveryOutput(t *testing.T) {
+	t.Parallel()
 	for _, fixture := range formatterFixtures {
 		t.Run(fixture.name, func(t *testing.T) {
+			t.Parallel()
 			repo := adoptFormatterFixture(t, fixture)
 			repo.run(t, "audit", "--offline")
 			ignored := ignoredByBlock(t, repo, repo.outputs)
@@ -302,6 +299,7 @@ func assertIssueOutputsProtected(t *testing.T, repo adoptedFormatterRepo, ignore
 // protected projection is refused by compile-context --verify, and an adopter's own file named
 // like a managed one in a sub-directory stays formatted.
 func TestAdoptedFormatterInventory_Planted(t *testing.T) {
+	t.Parallel()
 	repo := adoptFormatterFixture(t, formatterFixtures[0])
 	planted := []string{".config/praetor/new-writer.json", "packages/x/AGENTS.md", "packages/x/lefthook.yml"}
 	outputs := append(slices.Clone(repo.outputs), planted...)
@@ -318,6 +316,7 @@ func TestAdoptedFormatterInventory_Planted(t *testing.T) {
 // Boundary: a .prettierignore block of the earlier release still passes audit, and a plain
 // adopt replaces it with the current one.
 func TestAdoptedFormatterInventory_EarlierBlockRefreshed(t *testing.T) {
+	t.Parallel()
 	repo := adoptFormatterFixture(t, formatterFixtures[0])
 	current := readFixtureFile(t, repo.root, adopt.FormatterIgnoreFile)
 	earlier := earlierFormatterBlock(current)

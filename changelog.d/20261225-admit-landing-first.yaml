@@ -1,0 +1,3 @@
+type: added
+title: "`praetorctl admit` lets a waiting commit, push or landing step (`git commit`, `git push`, `gh pr merge` or `--landing`) go before the builds of this release or a later one that wait for a local slot, and holds it by an estimate of the threads that really run, without niced ones, instead of the one-minute load average. A build is held by either figure"
+breaking: true

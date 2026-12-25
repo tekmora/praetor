@@ -19,7 +19,7 @@ import (
 // pollingWaiter admits on every host reading and sleeps poll between readings, as praetorctl admit -poll does.
 func pollingWaiter(poll time.Duration) Waiter {
 	return Waiter{Policy: policy, MaxWait: 10 * time.Second, Poll: poll, Log: io.Discard, Sleep: SleepContext,
-		Read: func() (sentinel.HostStats, error) { return host(20, 50, 10), nil }}
+		Read: func(context.Context) (sentinel.HostStats, error) { return host(20, 50, 10), nil }}
 }
 
 // Planted (order engine-admit-fifo-20261210-20watts-measure): 20-watts PR 582 verify-all, polling every minute,

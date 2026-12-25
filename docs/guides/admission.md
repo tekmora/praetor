@@ -32,7 +32,7 @@ Once the host has room, it prints one admission line, runs the step and returns 
 ends:
 
 ```text
-19:09:05 admitted verify-all on local (named): available 21.4 GiB, swap free 52.0 GiB, load 9.3
+19:09:05 admitted verify-all on local (named): available 21.4 GiB, swap free 52.0 GiB, load 9.3, 11 threads running
 ```
 
 An agent runs `praetorctl admit` as a background command. Its client then reports the step's end,
@@ -64,6 +64,38 @@ removed, and a waiter whose own host check fails parks its ticket, holding no on
 takes its place back by request time once the check passes. Every waiter is still bounded by
 its own `--wait`.
 
+### Pushes and landings go first
+
+A step that commits, pushes or lands a change goes before every other step of this release or a later one
+that waits for a local slot, since finished work that waits holds up more than work that starts. Admission knows `git commit`,
+`git push` and `gh pr merge` by their words, also behind a program such as `env` or `systemd-run`, so
+`echo git push` counts too. A script that does so says it with `--landing`. There is no aging: while pushes keep coming
+without a pause, a waiting build gets no slot.
+
+Such a step is held by the threads that run, not by the load average. The load average also counts
+threads that wait for a disk, and it follows a change slowly. Admission reads the number of threads
+that run or wait for a CPU 16 times within 75 milliseconds (`/proc/loadavg`), leaves its own thread out
+and compares the mean with `--max-load`. A build is held by either figure. The bounds for memory and
+swap hold for every step.
+
+Threads with a nice value above 0 are left out, since they give way to others. The kernel names no number
+for them, so this is an estimate: the mean is reduced by the share of the CPU time that niced threads had
+in user mode over the same 75 milliseconds (`/proc/stat`,
+`TestRunningThreads_LeavesNicedOnesOut`). The time in the kernel is booked for all threads together and
+counts as that of the others. On busy CPUs niced threads get less time than their number, so some of them
+still count. The load average does not hold a landing step at any height.
+
+What an admitted landing step admits itself, such as the race tests of a pre-push gate, is judged
+the same way (`PRAETOR_ADMIT_LANDING=1`), and so is a push in the
+[assignment form](#worktree-isolated-sessions) with its gate. Where the number of threads cannot be read, the load
+average holds a landing step too.
+
+The variable is a hint and no proof that a push was admitted: whoever sets it could give `--landing` as well. It
+changes the place in the queue and the CPU figure. The number of slots, the bounds for memory and swap and
+the checks of a gate do not depend on it.
+
+### Waiters with different limits
+
 Waiters may ask for different `--max-local-builders`. A waiter starts when it would also start
 if every waiter ahead of it took its turn first, and none of them loses its turn by that
 (`mayStart`, `TestMayStart_EveryShortQueue`). One whose limit is reached has no turn, so no slot
@@ -74,7 +106,10 @@ one in. A limit one below the highest therefore gets its turn beside a steady li
 slot is held. A limit two or more below the highest may wait until fewer builders run, also when the
 highest belongs to a waiter that the fair share keeps behind the line.
 
-The queue order has two fair-share tiers before request time: tickets of sessions that hold
+### Order of the queue
+
+Tickets of [pushes and landings](#pushes-and-landings-go-first) come before all others. Within both
+groups the queue order has two fair-share tiers before request time: tickets of sessions that hold
 no local lease come first, every other ticket second, each tier in request order. A session
 is the client session the step runs in: `PRAETOR_SESSION_ID` when set, else the session
 variable of the coding client that started the step. It is stored only as the first 128 bits
@@ -225,7 +260,8 @@ workstation checkout or stdin.
 | :--- | :--- | :--- |
 | `--min-available-gib` | `12` | least `MemAvailable` the host must report |
 | `--min-swap-free-gib` | `15` | least `SwapFree` the host must report |
-| `--max-load` | 1.25 per CPU | highest one-minute load average |
+| `--max-load` | 1.25 per CPU | highest one-minute load average, and highest number of threads that run or wait for a CPU |
+| `--landing` | off | the step pushes or lands a change ([pushes go first](#pushes-and-landings-go-first)) |
 | `--wait` | `6h` | longest the step is held; after it the step is refused |
 | `--poll` | `1m` | time between readings while held |
 | `--timeout` | `6h` | longest the step runs once admitted |
@@ -292,8 +328,8 @@ through `env`, or an assignment after the command does not admit the push. The a
 only to its own simple command: `PRAETOR_ADMIT=git-push git push; make` still refuses `make`.
 
 This form requests admission; it does not exempt a push. The hook reads the live host through
-`internal/admission` and applies `HostCappedPolicy` and `Judge`, retaining the load limit as well
-as the memory and swap bounds. A host exactly at the thresholds is admitted. Under pressure,
+`internal/admission` and applies `HostCappedPolicy` and `Judge`, retaining the limit on running
+threads as well as the memory and swap bounds. A host exactly at the thresholds is admitted. Under pressure,
 the hook refuses immediately with the readings and advice to wait and retry; a failed host
 reading also refuses. The assignment does not start a scope or wait for headroom itself.
 

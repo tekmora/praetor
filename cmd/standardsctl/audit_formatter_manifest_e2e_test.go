@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/cordanaLLM/praetor/internal/adopt"
@@ -98,8 +99,10 @@ func assertManifestWarnings(t *testing.T, command string, form manifestForm, out
 // .prettierignore, and name an unreadable manifest and the reason once. A form adoption already
 // refused for another reason is planted in an adopted tree and judged by the documentation gate.
 func TestAdoptedFormatterInventory_ManifestDeclaresNoPrettier(t *testing.T) {
+	t.Parallel()
 	for name, form := range manifestForms {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			repo := newFormatterRepo(t, form.fixture())
 			code, out := repo.praetorctlIn(t, repo.adopt...)
 			if code != 0 {
@@ -119,6 +122,9 @@ func TestAdoptedFormatterInventory_ManifestDeclaresNoPrettier(t *testing.T) {
 	}
 }
 
+// inProcessAudit lets one parallel case at a time collect the standard output of this process.
+var inProcessAudit sync.Mutex
+
 // auditManifestForm audits the adopted repository. A package.json folder, oversized file or
 // outside link already fails the Renovate gate, which reads it too, so those forms run the
 // documentation gate alone, the one that looks for Prettier.
@@ -132,6 +138,8 @@ func auditManifestForm(t *testing.T, repo adoptedFormatterRepo, name string, for
 		assertManifestWarnings(t, "audit", form, out)
 		return
 	}
+	inProcessAudit.Lock() // both calls below collect the standard output of this process
+	defer inProcessAudit.Unlock()
 	effective, err := auditManifestAndLockfileQuiet(t, repo.root)
 	if err != nil {
 		t.Fatal(err)

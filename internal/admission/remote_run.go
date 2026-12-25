@@ -202,7 +202,12 @@ func closeLease(lease *os.File) error {
 
 // remoteCommand formats the POSIX shell invocation for setting up and running the remote workspace step.
 func remoteCommand(executor Executor, step Step, snapshot gitSnapshot, timeout time.Duration, jobs int, memoryMaxBytes uint64) string {
-	stepArgs := append([]string{"timeout", "--kill-after=5s", timeoutSeconds(timeout)}, step.Argv...)
+	stepArgs := []string{"timeout", "--kill-after=5s", timeoutSeconds(timeout)}
+	if step.Landing {
+		// A shell sets the variable: env would take a program whose path holds "=" for another assignment.
+		stepArgs = append(stepArgs, "sh", "-c", "export "+LandingEnv+`=1; exec "$@"`, "praetor-admit")
+	}
+	stepArgs = append(stepArgs, step.Argv...)
 	args := []string{"timeout", "--kill-after=15s", timeoutSeconds(timeout + remoteOverhead), "sh", "-c", remoteWorkspaceScript,
 		"praetor-admit", executor.Name, executor.WorkspaceRoot, strconv.FormatInt(snapshot.size, 10), snapshot.objectFormat,
 		snapshot.head, snapshot.tree, snapshot.prefix, strconv.FormatUint(memoryMaxBytes, 10),

@@ -48,7 +48,7 @@ const (
 	// admissionShapeWords is how many words of a command its shapes see.
 	admissionShapeWords = 16
 	// admissionLabelEnv is a segment-local label for a live-judged isolated push.
-	admissionLabelEnv = "PRAETOR_ADMIT"
+	admissionLabelEnv = admission.PushLabelEnv
 	gitPushShape      = `^git( -[Cc] [^ ]+)* push( |$)`
 )
 
@@ -163,7 +163,7 @@ type admissionCheck struct {
 	scopeForm        bool
 	divisor          int
 	workDir          string
-	readHost         func() (sentinel.HostStats, error)
+	readHost         func(context.Context) (sentinel.HostStats, error)
 	numCPU           func() int
 	readPullRequests PullRequestHeadReader
 }
@@ -241,7 +241,7 @@ func CheckAdmission(settings config.AdmissionSettings, command string) (Verdict,
 
 // WithAdmissionHost overrides the host reader and CPU count of an enforcing policy in tests
 // (order engine-hook-build-scope-gate-20261027).
-func (p *Policy) WithAdmissionHost(readHost func() (sentinel.HostStats, error), cores int) *Policy {
+func (p *Policy) WithAdmissionHost(readHost func(context.Context) (sentinel.HostStats, error), cores int) *Policy {
 	if p == nil || p.admission == nil {
 		return p
 	}
@@ -533,7 +533,7 @@ func (c *admissionCheck) judgeStep(ctx context.Context, step *pushJudgement) str
 	}
 	label := stepLabel(step.name, step.shape, step.args)
 	if c.scopeForm && step.sawSystemdRun {
-		return c.judgeScope(step.shape, label, step.scopeMissing)
+		return c.judgeScope(ctx, step.shape, label, step.scopeMissing)
 	}
 	return admissionRefusal(step.shape, label)
 }
@@ -557,35 +557,37 @@ func assignedAdmissionLabel(prelude []string) string {
 // an admitted systemd-run scope) and then verifies that the destination branch on the remote
 // forge is not headed by a MERGED or CLOSED pull request without an OPEN one.
 func (c *admissionCheck) judgePush(ctx context.Context, step *pushJudgement) string {
-	if reason := c.judgePushAdmission(step); reason != "" {
+	if reason := c.judgePushAdmission(ctx, step); reason != "" {
 		return reason
 	}
 	return c.judgePushHead(ctx, step)
 }
 
 // judgePushAdmission verifies whether the push command has valid host admission.
-func (c *admissionCheck) judgePushAdmission(step *pushJudgement) string {
+func (c *admissionCheck) judgePushAdmission(ctx context.Context, step *pushJudgement) string {
 	if step.admitted {
 		return ""
 	}
 	if step.pushLabel != "" {
-		return c.judgePushHost(step.shape, step.pushLabel)
+		return c.judgePushHost(ctx, step.shape, step.pushLabel)
 	}
 	if c.scopeForm && step.sawSystemdRun {
-		return c.judgeScope(step.shape, "git-push", step.scopeMissing)
+		return c.judgeScope(ctx, step.shape, "git-push", step.scopeMissing)
 	}
 	return admissionRefusal(step.shape, "git-push")
 }
 
-// judgePushHost admits the assignment form against live memory, swap and load readings. Unlike
-// praetorctl admit it refuses immediately under pressure so the client can retry later.
-func (c *admissionCheck) judgePushHost(shape, label string) string {
-	stats, err := c.readHost()
+// judgePushHost admits the assignment form against live memory and swap readings and the threads that run, as
+// praetorctl admit does for a push. Unlike that it refuses immediately under pressure so the client can retry later.
+func (c *admissionCheck) judgePushHost(ctx context.Context, shape, label string) string {
+	stats, err := c.readHost(ctx)
 	if err != nil {
 		return refusal("HISS", fmt.Sprintf("heavy step isolated push host reading failed for %s (%s): %v; "+
 			"retry when host readings are available (docs/guides/admission.md)", shape, label, err))
 	}
-	verdict := admission.Judge(stats, admission.HostCappedPolicy(stats))
+	policy := admission.HostCappedPolicy(stats)
+	policy.Landing = true
+	verdict := admission.Judge(stats, policy)
 	if !verdict.Admit {
 		return refusal("HISS", fmt.Sprintf("heavy step isolated push refused for %s (%s): %s (readings: %s); "+
 			"wait for headroom and retry (docs/guides/admission.md)", shape, label, verdict.Reason, admission.ReadingsText(stats)))
@@ -1187,7 +1189,7 @@ func isForgejoHost(host string) bool {
 
 // judgeScope verifies a systemd-run scope wrapper and checks live host memory and swap readings
 // through internal/admission (order engine-hook-build-scope-gate-20261027).
-func (c *admissionCheck) judgeScope(shape, label string, missing []string) string {
+func (c *admissionCheck) judgeScope(ctx context.Context, shape, label string, missing []string) string {
 	if len(missing) > 0 {
 		return refusal("HISS", fmt.Sprintf("heavy step systemd-run scope incomplete for %s: missing %s; "+
 			"run: systemd-run --user --scope -p MemoryHigh=8G --expand-environment=no <command>, "+
@@ -1195,7 +1197,7 @@ func (c *admissionCheck) judgeScope(shape, label string, missing []string) strin
 			"praetorctl admit --local --label %s -- <command> (docs/guides/admission.md)",
 			shape, strings.Join(missing, ", "), label, label))
 	}
-	stats, err := c.readHost()
+	stats, err := c.readHost(ctx)
 	if err != nil {
 		return refusal("HISS", fmt.Sprintf("heavy step systemd-run scope host reading failed for %s: %v (docs/guides/admission.md)", shape, err))
 	}

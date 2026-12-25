@@ -138,12 +138,13 @@ func TestRaceStageScope_Negative_ScopeOffRunsUnscoped(t *testing.T) {
 
 // Boundary: admission holds two readings then admits (planted reader) -> two held lines, then the run.
 func TestRaceStageScope_Boundary_AdmissionHoldTwoReadingsThenAdmits(t *testing.T) {
+	t.Setenv(GateAdmissionEnv, "")
 	repoDir := newHermeticGitRepo(t)
 	seedGoModule(t, repoDir)
 	cfg, _ := newTestConfig(t, repoDir, false)
 
 	heldCount := 0
-	cfg.hostReader = func() (sentinel.HostStats, error) {
+	cfg.hostReader = func(context.Context) (sentinel.HostStats, error) {
 		heldCount++
 		if heldCount <= 3 { // the first reading sizes the policy (admission.HostCappedPolicy), the next two are held
 			return sentinel.HostStats{
@@ -186,10 +187,11 @@ func TestRaceStageScope_Boundary_AdmissionHoldTwoReadingsThenAdmits(t *testing.T
 
 // Boundary: the stage context ending while held fails naming the reason.
 func TestRaceStageScope_Boundary_ContextCancellationWhileHeldFailsWithReason(t *testing.T) {
+	t.Setenv(GateAdmissionEnv, "")
 	repoDir := newGoModuleDir(t)
 	cfg, _ := newTestConfig(t, repoDir, false)
 
-	cfg.hostReader = func() (sentinel.HostStats, error) {
+	cfg.hostReader = func(context.Context) (sentinel.HostStats, error) {
 		return sentinel.HostStats{
 			RAMTotalBytes: 64 * (1 << 30),
 			RAMFreeBytes:  8 * (1 << 30),
@@ -289,7 +291,7 @@ func TestRaceStageScope_Positive_SmallHostIsAdmitted(t *testing.T) {
 	seedGoModule(t, repoDir)
 	cfg, _ := newTestConfig(t, repoDir, false)
 	const gib = uint64(1) << 30
-	cfg.hostReader = func() (sentinel.HostStats, error) {
+	cfg.hostReader = func(context.Context) (sentinel.HostStats, error) {
 		return sentinel.HostStats{RAMTotalBytes: 8 * gib, RAMFreeBytes: 3 * gib, SwapMeasured: true, SwapTotalBytes: 4 * gib, SwapFreeBytes: 3 * gib}, nil
 	}
 	var logBuf bytes.Buffer
@@ -311,7 +313,7 @@ func TestRaceStageScope_Positive_AdmissionOffSkipsTheWait(t *testing.T) {
 	repoDir := newHermeticGitRepo(t)
 	cfg, _ := newTestConfig(t, repoDir, false)
 	reads := 0
-	cfg.hostReader = func() (sentinel.HostStats, error) {
+	cfg.hostReader = func(context.Context) (sentinel.HostStats, error) {
 		reads++
 		return sentinel.HostStats{RAMTotalBytes: 64 << 30, RAMFreeBytes: 1 << 30, CPULoadMeasured: true, CPULoad1Min: 99}, nil
 	}
@@ -325,13 +327,34 @@ func TestRaceStageScope_Positive_AdmissionOffSkipsTheWait(t *testing.T) {
 	}
 }
 
+// TestRaceStageScope_LandingGoesByRunningThreads: the race tests of a push are held like the push, by the threads that run.
+func TestRaceStageScope_LandingGoesByRunningThreads(t *testing.T) {
+	cfg, _ := newTestConfig(t, newHermeticGitRepo(t), false)
+	bound := admission.DefaultPolicy().MaxLoad1
+	cfg.hostReader = func(context.Context) (sentinel.HostStats, error) {
+		return sentinel.HostStats{RAMTotalBytes: 64 << 30, RAMFreeBytes: 60 << 30, CPULoadMeasured: true, CPULoad1Min: bound + 10, RunningMeasured: true, RunningThreads: 1}, nil
+	}
+	cfg.admissionLog = &bytes.Buffer{}
+	t.Setenv(GateAdmissionEnv, "")
+	t.Setenv(admission.PushLabelEnv, "")
+	for value, held := range map[string]bool{"1": false, "": true, "0": true} {
+		t.Setenv(admission.LandingEnv, value)
+		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+		err := waitRaceAdmission(ctx, cfg)
+		cancel()
+		if (err != nil) != held {
+			t.Errorf("%s=%q: held %v, want %v (%v)", admission.LandingEnv, value, err != nil, held, err)
+		}
+	}
+}
+
 // TestRaceStageScope_Negative_AdmissionOtherValueStillWaits: any value but "off" keeps the wait.
 func TestRaceStageScope_Negative_AdmissionOtherValueStillWaits(t *testing.T) {
 	t.Setenv(GateAdmissionEnv, "0")
 	repoDir := newHermeticGitRepo(t)
 	cfg, _ := newTestConfig(t, repoDir, false)
 	reads := 0
-	cfg.hostReader = func() (sentinel.HostStats, error) {
+	cfg.hostReader = func(context.Context) (sentinel.HostStats, error) {
 		reads++
 		return sentinel.HostStats{RAMTotalBytes: 64 << 30, RAMFreeBytes: 20 << 30, SwapMeasured: true, SwapFreeBytes: 20 << 30}, nil
 	}

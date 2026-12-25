@@ -100,11 +100,12 @@ func waitRaceAdmission(ctx context.Context, cfg *stageConfig) error {
 		}
 		return nil
 	}
-	first, err := cfg.hostReaderFunc()()
+	first, err := cfg.hostReaderFunc()(ctx)
 	if err != nil {
 		return fmt.Errorf("admission race: read the host: %w", err)
 	}
 	policy := admission.HostCappedPolicy(first)
+	policy.Landing = admission.LandingEnvironment()
 	maxWait := TestStageTimeout
 	if deadline, ok := ctx.Deadline(); ok {
 		if left := time.Until(deadline); left > 0 {

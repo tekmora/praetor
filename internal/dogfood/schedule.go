@@ -54,14 +54,14 @@ type scheduleSession struct {
 	root       *os.Root
 	now        func() time.Time
 	runner     scheduleRunner
-	hostReader func() (sentinel.HostStats, error)
+	hostReader func(context.Context) (sentinel.HostStats, error)
 }
 
-func scheduleTick(ctx context.Context, path string, execute bool, now func() time.Time, runner scheduleRunner, hostReader func() (sentinel.HostStats, error)) (*ScheduleReport, error) {
+func scheduleTick(ctx context.Context, path string, execute bool, now func() time.Time, runner scheduleRunner, hostReader func(context.Context) (sentinel.HostStats, error)) (*ScheduleReport, error) {
 	return scheduleTickWithinRoot(ctx, path, "", execute, now, runner, hostReader)
 }
 
-func scheduleTickWithinRoot(ctx context.Context, path, inputRoot string, execute bool, now func() time.Time, runner scheduleRunner, hostReader func() (sentinel.HostStats, error)) (report *ScheduleReport, err error) {
+func scheduleTickWithinRoot(ctx context.Context, path, inputRoot string, execute bool, now func() time.Time, runner scheduleRunner, hostReader func(context.Context) (sentinel.HostStats, error)) (report *ScheduleReport, err error) {
 	if ctx == nil {
 		return nil, errors.New("schedule requires a context")
 	}
@@ -117,7 +117,7 @@ func acquireScheduleLock(root *os.Root, execute bool) (func() error, bool, error
 	return release, busy, nil
 }
 
-func inspectScheduleSession(ctx context.Context, snapshot *scheduleSnapshot, report *ScheduleReport, root *os.Root, locked, execute bool, now func() time.Time, runner scheduleRunner, hostReader func() (sentinel.HostStats, error)) error {
+func inspectScheduleSession(ctx context.Context, snapshot *scheduleSnapshot, report *ScheduleReport, root *os.Root, locked, execute bool, now func() time.Time, runner scheduleRunner, hostReader func(context.Context) (sentinel.HostStats, error)) error {
 	state, err := readScheduleState(ctx, root)
 	if err != nil {
 		return err
@@ -143,7 +143,7 @@ func (s *scheduleSession) runWhenHostAdmitted(ctx context.Context) error {
 	if read == nil {
 		read = admission.HostReader(s.snapshot.config.SourceRoot)
 	}
-	stats, err := read()
+	stats, err := read(ctx)
 	if err != nil {
 		return fmt.Errorf("schedule host admission: read host: %w", err)
 	}

@@ -50,8 +50,9 @@ func TestRunAdmit_FallbackBudgetAfterLongRemoteStep(t *testing.T) {
 	f := newAdmitFixture(t)
 	f.inventory(t, "late-evict")
 	start := time.Now()
-	out, log, code := runAdmitCaptured(t, "--wait", "1s", "--timeout", "1m", "--poll", "10ms", "--fallback", "local",
-		"--min-available-gib", "0", "--min-swap-free-gib", "0", "--max-load", "0", "--", "sh", "-c", "echo planted-local")
+	t.Setenv(admission.LandingEnv, "") // a landing step stays one when it comes back
+	out, log, code := runAdmitCaptured(t, "--landing", "--wait", "1s", "--timeout", "1m", "--poll", "10ms", "--fallback", "local",
+		"--min-available-gib", "0", "--min-swap-free-gib", "0", "--max-load", "0", "--", "sh", "-c", `echo "planted-local $PRAETOR_ADMIT_LANDING"`)
 	elapsed := time.Since(start)
 	if _, err := os.Stat(ran); err != nil {
 		t.Fatalf("remote step never started: %v (exit %d, elapsed %s, stdout %q, log %q)", err, code, elapsed, out, log)
@@ -60,7 +61,7 @@ func TestRunAdmit_FallbackBudgetAfterLongRemoteStep(t *testing.T) {
 	if elapsed < 1900*time.Millisecond {
 		t.Fatalf("remote loss was not delayed past --wait: elapsed %s (exit %d, stdout %q, log %q)", elapsed, code, out, log)
 	}
-	if code != 0 || out != "planted-local\n" || strings.Count(log, "admission fallback: running on local") != 1 ||
+	if code != 0 || out != "planted-local 1\n" || strings.Count(log, "admission fallback: running on local") != 1 ||
 		!strings.Contains(log, "admission fallback: running on local after executor late-evict lost the step mid-run") {
 		t.Fatalf("fallback after a remote step longer than --wait: %d %q %q", code, out, log)
 	}
@@ -118,7 +119,7 @@ func TestRunAdmit_Negative_UnderThresholdRefused(t *testing.T) {
 	}
 	needShell(t)
 	admitStubTools(t)
-	stats, readErr := admission.HostReader(".")()
+	stats, readErr := admission.HostReader(".")(t.Context())
 	out, err := captureStdout(t, func() error {
 		return runAdmit([]string{"--local", "--min-available-gib", "1000000", "--wait", "1s", "--poll", "200ms", "--", "sh", "-c", "echo step-ran"})
 	})
@@ -757,10 +758,10 @@ func admitFixtureGit(t *testing.T, dir string, args ...string) string {
 	return out
 }
 
-// admitFixtureEnvironment drops inherited admission selectors and Git variables, and isolates Git config.
+// admitFixtureEnvironment drops inherited admission selectors, marks and Git variables, and isolates Git config.
 func admitFixtureEnvironment() []string {
 	env := util.FilterEnvironment(os.Environ(), func(name string) bool {
-		return name == admitLocalLeaseEnv || name == admitExecutorEnv || strings.HasPrefix(strings.ToUpper(name), "GIT_")
+		return name == admitLocalLeaseEnv || name == admitExecutorEnv || name == admission.LandingEnv || name == admission.PushLabelEnv || strings.HasPrefix(strings.ToUpper(name), "GIT_")
 	})
 	return append(env, "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
 }

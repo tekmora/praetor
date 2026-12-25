@@ -98,6 +98,8 @@ type Step struct {
 	Stderr io.Writer
 	// InheritScope runs a nested local step inside its verified parent admission.
 	InheritScope bool
+	// Landing tells the step, on an executor too, that it pushes or lands a change (LandingEnv).
+	Landing bool
 }
 
 // Run runs the step in its own scope where the host offers scopes, and unscoped otherwise with

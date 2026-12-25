@@ -19,7 +19,7 @@ import (
 )
 
 // admitUsage is the usage line `admit` prints on a malformed call.
-const admitUsage = "usage: praetorctl admit [--local] [--max-local-builders N] [--fallback MODE] [--label L] [--memory-high 16G] [--memory-max 24G] [--memory-swap-max 4G] [--min-available-gib 12] " +
+const admitUsage = "usage: praetorctl admit [--local] [--landing] [--max-local-builders N] [--fallback MODE] [--label L] [--memory-high 16G] [--memory-max 24G] [--memory-swap-max 4G] [--min-available-gib 12] " +
 	"[--min-swap-free-gib 15] [--max-load N] [--wait 6h] [--timeout 6h] -- <command> [args...]"
 
 const admitExecutorEnv = "PRAETOR_ADMIT_EXECUTOR"
@@ -108,6 +108,11 @@ func runLocalAdmit(ctx, waitCtx context.Context, opts admitOptions, nested bool)
 	stepCtx, stepCancel := context.WithTimeout(ctx, opts.timeout)
 	defer stepCancel()
 	step := admission.DefaultStep(label, opts.argv, opts.limits)
+	if opts.policy.Landing {
+		if stepCtx, err = util.WithCommandEnvironmentEntry(stepCtx, admission.LandingEnv, "1"); err != nil {
+			return err
+		}
+	}
 	return runLocalStep(stepCtx, step, nested)
 }
 
@@ -205,7 +210,9 @@ func runAdmittedRemoteStep(ctx, waitCtx context.Context, opts admitOptions, exec
 	if err != nil {
 		return err
 	}
-	code, err := admission.RunRemote(ctx, executor, admission.DefaultStep(opts.label, opts.argv, opts.limits), opts.timeout, info.Jobs, memoryMax)
+	step := admission.DefaultStep(opts.label, opts.argv, opts.limits)
+	step.Landing = opts.policy.Landing
+	code, err := admission.RunRemote(ctx, executor, step, opts.timeout, info.Jobs, memoryMax)
 	if errors.Is(err, admission.ErrExecutorLost) && opts.fallbackMode == "local" {
 		if _, werr := fmt.Fprintf(os.Stderr, "%s admission fallback: running on local after executor %s lost the step mid-run\n",
 			time.Now().Format("15:04:05"), executor.Name); werr != nil {
@@ -251,6 +258,7 @@ func parseAdmit(args []string) (admitOptions, error) {
 	fs := flag.NewFlagSet("admit", flag.ContinueOnError)
 	label := fs.String("label", "", "name of the step in admission lines and its scope (default: the command's name)")
 	local := fs.Bool("local", false, "run on the workstation explicitly; otherwise use "+admitExecutorsEnv)
+	landing := fs.Bool("landing", false, "the step pushes or lands a change: it goes before builds and is judged by the running threads (git push, git commit and gh pr merge are known)")
 	limitText := fs.String("max-local-builders", localBuilderDefault(), "maximum concurrent local builders (default from "+admitBuilderLimitEnv+")")
 	fallback := fs.String("fallback", "", "when a remote executor loses a step mid-run, run on the workstation if MODE is local")
 	high := fs.String("memory-high", "16G", "MemoryHigh of the step's scope: above it the kernel reclaims from the step")
@@ -262,7 +270,7 @@ func parseAdmit(args []string) (admitOptions, error) {
 	policy := admission.DefaultPolicy()
 	minAvail := fs.Uint64("min-available-gib", policy.MinAvailableBytes>>30, "least MemAvailable, in GiB, the host must report")
 	minSwap := fs.Uint64("min-swap-free-gib", policy.MinSwapFreeBytes>>30, "least SwapFree, in GiB, the host must report")
-	maxLoad := fs.Float64("max-load", policy.MaxLoad1, "highest one-minute load average admitted (default 1.25 per CPU)")
+	maxLoad := fs.Float64("max-load", policy.MaxLoad1, "highest one-minute load average and number of running threads admitted (default 1.25 per CPU); a landing step is judged by the threads")
 	argv, err := parseInterspersed(fs, args)
 	if err != nil {
 		return admitOptions{}, err
@@ -274,6 +282,7 @@ func parseAdmit(args []string) (admitOptions, error) {
 	if err != nil {
 		return admitOptions{}, err
 	}
+	policy.Landing = *landing || admission.LandingStep(argv) || admission.LandingEnvironment()
 	if *fallback != "" && *fallback != "local" {
 		return admitOptions{}, fmt.Errorf("--fallback %q is invalid, use local", *fallback)
 	}

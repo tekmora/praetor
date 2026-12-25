@@ -28,7 +28,7 @@ import (
 // so a waiter that had waited an hour was refused while steps that asked later started. Each waiter now holds a ticket
 // in the first local lease root for its whole wait: a file named by its request time (so name order is queue order),
 // locked by the waiting process (a dead waiter's ticket is found unlocked and removed, like a stale lease). A free slot
-// goes to the oldest waiting ticket that can take it (mayStart). A waiter whose own host check fails (its
+// goes to the first waiting ticket in rank order (rankWaitTickets) that can take it (mayStart). A waiter whose own host check fails (its
 // memory or swap bound) parks its ticket, keeping name and lock, so it holds no one up, and takes its place back by
 // its request time once its check passes. A ticket also names its waiter's own builder limit (--max-local-builders): while
 // that many builders run, the waiter can take no slot.
@@ -37,6 +37,10 @@ import (
 // sidecar, so the queue ranks in two tiers before request time: tickets of sessions that hold no local lease first,
 // every other ticket second. A ticket without a session key ranks in the first tier, as no lease can name its session.
 // One session with many steps no longer takes every builder while other sessions wait.
+//
+// Landing first (order engine-admit-pushes-before-builds-20261225): the ticket of a step that pushes or lands a change
+// (LandingStep) says so and ranks before every other ticket, whatever its session holds; among each other landing tickets
+// rank as above. An earlier release reads such a name as any other ticket.
 
 const (
 	waitTicketSuffix = ".wait"
@@ -82,8 +86,9 @@ func (t *localTicket) leave() error {
 	return errors.Join(removeErr, t.unlock())
 }
 
-// joinLocalQueue places a waiting ticket for this process, named by now and its builder limit, in the first local lease root.
-func joinLocalQueue(ctx context.Context, now time.Time, limit int) (*localTicket, error) {
+// joinLocalQueue places a waiting ticket for this process, named by now, its builder limit and whether it lands a change, in
+// the first local lease root.
+func joinLocalQueue(ctx context.Context, now time.Time, limit int, landing bool) (*localTicket, error) {
 	ctx, cancel := context.WithTimeout(ctx, leaseIOTimeout)
 	defer cancel()
 	var ticket *localTicket
@@ -92,7 +97,7 @@ func joinLocalQueue(ctx context.Context, now time.Time, limit int) (*localTicket
 			return fmt.Errorf("executor %s: no lease directory", localExecutor)
 		}
 		var err error
-		ticket, err = createWaitTicket(roots[0], now, limit, currentSessionKey())
+		ticket, err = createWaitTicket(roots[0], now, limit, currentSessionKey(), landing)
 		return err
 	})
 	if err != nil && ticket != nil {
@@ -103,8 +108,9 @@ func joinLocalQueue(ctx context.Context, now time.Time, limit int) (*localTicket
 
 // createWaitTicket creates and locks a ticket file named <request time in ns>-<pid>-<random>-<limit>-<session>.wait, where
 // <limit> is ticketLimitPrefix and the waiter's builder limit, and <session> is ticketSessionPrefix and the hashed session
-// key, or unkeyedTicketSession; the request time still leads, so name order stays request order.
-func createWaitTicket(root *os.Root, now time.Time, limit int, session string) (*localTicket, error) {
+// key, or unkeyedTicketSession; landingTicket stands before the limit of a landing step. The request time still leads, so name
+// order stays request order.
+func createWaitTicket(root *os.Root, now time.Time, limit int, session string, landing bool) (*localTicket, error) {
 	if !validSessionKey(session) {
 		return nil, fmt.Errorf("executor %s: queue ticket: malformed session key", localExecutor)
 	}
@@ -116,7 +122,11 @@ func createWaitTicket(root *os.Root, now time.Time, limit int, session string) (
 	if session != "" {
 		segment = ticketSessionPrefix + session
 	}
-	base := fmt.Sprintf("%020d-%d-%s-%s%d-%s", now.UnixNano(), os.Getpid(), hex.EncodeToString(token[:]), ticketLimitPrefix, limit, segment)
+	random := hex.EncodeToString(token[:])
+	if landing {
+		random += "-" + landingTicket
+	}
+	base := fmt.Sprintf("%020d-%d-%s-%s%d-%s", now.UnixNano(), os.Getpid(), random, ticketLimitPrefix, limit, segment)
 	unlock, busy, err := util.LockPrivateFile(root, base+waitTicketSuffix, os.O_RDWR|os.O_CREATE|os.O_EXCL, "executor "+localExecutor+" queue")
 	if err != nil {
 		return nil, fmt.Errorf("executor %s: queue ticket: %w", localExecutor, err)
@@ -140,7 +150,16 @@ const (
 	unkeyedTicketSession = "u"
 	// ticketLimitPrefix leads the name segment before it, which carries the waiter's builder limit.
 	ticketLimitPrefix = "b"
+	// landingTicket is the name segment before that one in a ticket of a step that pushes or lands a change. The random
+	// segment, which stands there otherwise, has eight digits.
+	landingTicket = "land"
 )
+
+// ticketLands reports whether a ticket belongs to a step that pushes or lands a change.
+func ticketLands(name string) bool {
+	segments := strings.Split(name, "-")
+	return len(segments) > 3 && segments[len(segments)-3] == landingTicket
+}
 
 // ticketLimit returns the builder limit a ticket name carries, or 0 for a ticket of a release that wrote none. Such a name
 // has the random token in that place: eight hex digits, which a b and seven decimal digits can be, but no limit is that high.
@@ -210,8 +229,8 @@ func ticketSession(name string) string {
 	return key
 }
 
-// rankWaitTickets orders waiting tickets in the two fair-share tiers, each in request (name) order: tickets whose
-// session holds no local lease first, then tickets of sessions in held.
+// rankWaitTickets orders waiting tickets: those of landing steps first, and within both groups in the two fair-share tiers,
+// each in request (name) order: tickets whose session holds no local lease first, then tickets of sessions in held.
 func rankWaitTickets(waiting []string, held map[string]bool) []string {
 	slices.SortStableFunc(waiting, func(a, b string) int {
 		return cmp.Or(cmp.Compare(ticketTier(a, held), ticketTier(b, held)), strings.Compare(a, b))
@@ -219,12 +238,16 @@ func rankWaitTickets(waiting []string, held map[string]bool) []string {
 	return waiting
 }
 
-// ticketTier is 1 when the ticket's session holds a local lease, else 0.
+// ticketTier is 1 when the ticket's session holds a local lease, else 0, and 2 more for a step that lands nothing.
 func ticketTier(name string, held map[string]bool) int {
+	tier := 0
 	if key := ticketSession(name); key != "" && held[key] {
-		return 1
+		tier = 1
 	}
-	return 0
+	if !ticketLands(name) {
+		tier += 2
+	}
+	return tier
 }
 
 // admitLocalInTurn reserves a local builder slot for the waiter holding ticket when a slot is free and no older

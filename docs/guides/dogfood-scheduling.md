@@ -82,8 +82,9 @@ new run is admitted, after at least `retry_seconds` since the previous start.
 A clock rollback delays admission. No reset or force-execution command exists.
 
 A due run waits for the race stage's host admission policy: memory and swap bounds
-are capped to the host's size, and measured one-minute load must be at most 1.25
-times its CPU count (`admission.HostCappedPolicy`). A held tick returns `host_held`
+are capped to the host's size, and the measured one-minute load and the number of
+running threads must each be at most 1.25 times its CPU count
+(`admission.HostCappedPolicy`). A held tick returns `host_held`
 with `host_reason`; the next tick retries, with no attempt or failure counted.
 Status-only reads stay `due` without reading the host. A host read error stops the tick.
 

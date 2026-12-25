@@ -2,6 +2,7 @@ package sentinel
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Invariant configuration constants for host resource protection.
@@ -25,6 +27,7 @@ const (
 var (
 	defaultMeminfoPath = "/proc/meminfo"
 	loadavgPath        = "/proc/loadavg"
+	procStatPath       = "/proc/stat"
 )
 
 // HostStats holds measured system metrics for memory, disk, and CPU load.
@@ -40,6 +43,12 @@ type HostStats struct {
 	// three loads are then zero, which an idle Linux host can also report, so zero alone cannot
 	// say whether anything was measured.
 	CPULoadMeasured bool `json:"cpu_load_measured"`
+	// RunningThreads is the mean number of threads that ran or waited for a CPU over 75 ms, without the one
+	// that reads it and without the share of niced ones. The load average also counts threads blocked on a
+	// disk and follows a change slowly.
+	// RunningMeasured is false where nothing read it (RunningThreads, Linux).
+	RunningThreads  float64 `json:"running_threads"`
+	RunningMeasured bool    `json:"running_measured"`
 	// SwapTotalBytes and SwapFreeBytes are meminfo's SwapTotal and SwapFree; SwapMeasured is false
 	// where the platform has no such source (macOS, Windows), as CPULoadMeasured is for the load.
 	SwapTotalBytes uint64 `json:"swap_total_bytes"`
@@ -393,6 +402,103 @@ func readHostCPULoad() (load1, load5, load15 float64, measured bool, resultErr e
 
 	load1, load5, load15, resultErr = parseLoadavg(f)
 	return load1, load5, load15, resultErr == nil, resultErr
+}
+
+// On a host at a load of 45, 25 such means had a standard deviation of 7.5, single readings one of 17.
+const (
+	runningSamples = 16
+	runningPause   = 5 * time.Millisecond
+)
+
+// RunningThreads reads the mean of HostStats.RunningThreads; measured is false on a platform without it
+// and on a line it does not know. When ctx ends, the mean is that of the readings made until then.
+//
+// Threads with a nice value above 0 give way to others, so they hold nobody. The kernel does not count them
+// apart, but it books their time in user mode apart, and the mean is reduced by the share of that time. The
+// time in the kernel is booked for all threads together and counts as that of the others. On busy CPUs niced
+// threads get less time than their number, so some of them still count.
+func RunningThreads(ctx context.Context) (mean float64, measured bool) {
+	sum, readings := 0, 0
+	before, known := readCPUTimes()
+	for i := range runningSamples {
+		if i > 0 && !pause(ctx, runningPause) {
+			break
+		}
+		running, ok := readRunning()
+		if !ok {
+			return 0, false
+		}
+		sum += max(running-1, 0) // the thread that reads the line runs as well
+		readings++
+	}
+	mean = float64(sum) / float64(readings)
+	if after, still := readCPUTimes(); known && still {
+		mean *= after.othersSince(before)
+	}
+	return mean, true
+}
+
+// readRunning reads the number of threads that run or wait for a CPU, the reading one among them.
+func readRunning() (int, bool) {
+	line, err := os.ReadFile(loadavgPath)
+	if err != nil {
+		return 0, false
+	}
+	fields := strings.Fields(string(line))
+	if len(fields) < 4 {
+		return 0, false
+	}
+	text, _, split := strings.Cut(fields[3], "/")
+	running, err := strconv.Atoi(text)
+	return running, split && err == nil && running >= 0
+}
+
+// cpuTimes holds the time all CPUs spent on threads, in clock ticks: niced ones in user mode, and all else.
+type cpuTimes struct{ others, niced uint64 }
+
+// othersSince returns the share, 0 to 1, that threads without a nice value had since before.
+func (c cpuTimes) othersSince(before cpuTimes) float64 {
+	if c.others < before.others || c.niced < before.niced {
+		return 1
+	}
+	others, niced := c.others-before.others, c.niced-before.niced
+	if others+niced == 0 {
+		return 1
+	}
+	return float64(others) / float64(others+niced)
+}
+
+// readCPUTimes reads the first line of /proc/stat: "cpu", the time in user mode without niced threads, that of
+// niced ones, the time in the kernel.
+func readCPUTimes() (cpuTimes, bool) {
+	data, err := os.ReadFile(procStatPath)
+	if err != nil {
+		return cpuTimes{}, false
+	}
+	line, _, _ := strings.Cut(string(data), "\n")
+	fields := strings.Fields(line)
+	if len(fields) < 4 || fields[0] != "cpu" {
+		return cpuTimes{}, false
+	}
+	var ticks [3]uint64
+	for i := range ticks {
+		if ticks[i], err = strconv.ParseUint(fields[i+1], 10, 64); err != nil {
+			return cpuTimes{}, false
+		}
+	}
+	return cpuTimes{others: ticks[0] + ticks[2], niced: ticks[1]}, true
+}
+
+// pause waits for d and reports whether ctx still stands.
+func pause(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 // parseLoadavg extracts 1, 5, and 15-minute load averages from reader.

@@ -16,7 +16,7 @@ import (
 	"github.com/cordanaLLM/praetor/internal/sentinel"
 )
 
-func admittedScheduleHost() (sentinel.HostStats, error) {
+func admittedScheduleHost(context.Context) (sentinel.HostStats, error) {
 	return sentinel.HostStats{RAMTotalBytes: 64 << 30, RAMFreeBytes: 32 << 30,
 		SwapMeasured: true, SwapTotalBytes: 64 << 30, SwapFreeBytes: 32 << 30,
 		CPULoadMeasured: true}, nil
@@ -56,14 +56,14 @@ func dueScheduleTime() time.Time { return fixedScheduleTime().Add(time.Minute) }
 
 func TestScheduleHostHeldPreservesAttemptState(t *testing.T) {
 	path, cfg, before := scheduleAdmissionFixture(t)
-	stats, err := admittedScheduleHost()
+	stats, err := admittedScheduleHost(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	bound := admission.HostCappedPolicy(stats).MaxLoad1
 	stats.CPULoad1Min = bound + 1
 	reads, runs := 0, 0
-	read := func() (sentinel.HostStats, error) { reads++; return stats, nil }
+	read := func(context.Context) (sentinel.HostStats, error) { reads++; return stats, nil }
 	runner := func(ctx context.Context, opts SuiteOptions) (*SuiteReport, error) {
 		runs++
 		return verifiedScheduleRunner(ctx, opts)
@@ -100,13 +100,13 @@ func assertScheduleHostJSON(t *testing.T, report *ScheduleReport, wantReason str
 
 func TestScheduleHostAdmissionAtLoadBoundaryRunsOnce(t *testing.T) {
 	path, _, _ := scheduleAdmissionFixture(t)
-	stats, err := admittedScheduleHost()
+	stats, err := admittedScheduleHost(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	stats.CPULoad1Min = admission.HostCappedPolicy(stats).MaxLoad1
 	reads, runs := 0, 0
-	read := func() (sentinel.HostStats, error) { reads++; return stats, nil }
+	read := func(context.Context) (sentinel.HostStats, error) { reads++; return stats, nil }
 	runner := func(ctx context.Context, opts SuiteOptions) (*SuiteReport, error) {
 		runs++
 		return verifiedScheduleRunner(ctx, opts)
@@ -124,7 +124,7 @@ func TestScheduleHostReadErrorPreservesAttemptState(t *testing.T) {
 	path, cfg, before := scheduleAdmissionFixture(t)
 	wantErr := errors.New("host metrics unavailable")
 	reads, runs := 0, 0
-	read := func() (sentinel.HostStats, error) { reads++; return sentinel.HostStats{}, wantErr }
+	read := func(context.Context) (sentinel.HostStats, error) { reads++; return sentinel.HostStats{}, wantErr }
 	runner := func(ctx context.Context, opts SuiteOptions) (*SuiteReport, error) {
 		runs++
 		return verifiedScheduleRunner(ctx, opts)
@@ -141,7 +141,7 @@ func TestScheduleHostReadErrorPreservesAttemptState(t *testing.T) {
 
 func TestScheduleStatusDoesNotReadHost(t *testing.T) {
 	path, cfg, before := scheduleAdmissionFixture(t)
-	read := func() (sentinel.HostStats, error) {
+	read := func(context.Context) (sentinel.HostStats, error) {
 		t.Error("status read host")
 		return sentinel.HostStats{}, errors.New("host must not be read")
 	}

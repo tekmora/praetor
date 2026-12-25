@@ -268,7 +268,7 @@ type stageConfig struct {
 	modulesDiscovered bool
 	moduleDiscovery   func(context.Context, string) ([]string, error)
 	scopesAvailable   func(context.Context) (bool, string)
-	hostReader        func() (sentinel.HostStats, error)
+	hostReader        func(context.Context) (sentinel.HostStats, error)
 	admissionSleep    func(context.Context, time.Duration) error
 	admissionLog      io.Writer
 	admissionPoll     time.Duration
@@ -286,7 +286,7 @@ func (c *stageConfig) scopesAvailableFunc() func(context.Context) (bool, string)
 	return admission.ScopesAvailable
 }
 
-func (c *stageConfig) hostReaderFunc() func() (sentinel.HostStats, error) {
+func (c *stageConfig) hostReaderFunc() func(context.Context) (sentinel.HostStats, error) {
 	if c.hostReader != nil {
 		return c.hostReader
 	}
