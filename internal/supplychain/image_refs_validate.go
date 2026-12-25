@@ -74,7 +74,10 @@ func appendImageRefFinding(findings []ImageRefFinding, file string, line int, re
 
 // isUnpinnedQualifiedImageLiteral reports whether lit is a fully qualified container image
 // reference ("<registry-host>/<repo>:<tag>") lacking an @sha256: digest pin. Plain host:port
-// values without "/<repo>:<tag>" never match.
+// values without "/<repo>:<tag>" never match, and neither does "localhost/<repo>:<tag>": podman build
+// gives that name to an image without a registry (podman-build(1), --tag), so a literal of it names an
+// image of the machine, which has no digest to pin. Where a file has an image pulled, as a workflow, a
+// manifest or a FROM line does, the same name asks a registry on port 443 and appendImageRefFinding flags it.
 func isUnpinnedQualifiedImageLiteral(lit string) bool {
 	if lit == "" || strings.ContainsAny(lit, " \t\r\n") || strings.Contains(lit, "://") {
 		return false
@@ -102,7 +105,7 @@ func isRegistryHost(host string) bool {
 	if !isHostnameToken(hostname) {
 		return false
 	}
-	return strings.Contains(hostname, ".") || hasPort || hostname == "localhost"
+	return strings.Contains(hostname, ".") || hasPort
 }
 
 // isNumericPort reports whether port consists of 1 to 5 decimal digit characters.

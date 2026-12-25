@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -261,6 +262,44 @@ func runtimeImageRefCases(digest string) []imageRefSurfaceCase {
 	}
 }
 
+// localImageRefCases: an image built on the machine beside names of registries that only look like it.
+func localImageRefCases() []imageRefSurfaceCase {
+	return []imageRefSurfaceCase{
+		{
+			name: "images built on the machine have no registry and no digest",
+			file: "trim.py",
+			content: "images = [f(\"gate\", 20, \"localhost/mine:2\"), \"localhost/team/worker:v2\"]\n" +
+				"near = [\"localhost.example/team/worker:v2\", \"localhost:5000/mine:2\", \"mylocalhost.io/mine:2\"]\n",
+			wantRefs: []string{"localhost.example/team/worker:v2", "localhost:5000/mine:2", "mylocalhost.io/mine:2"},
+		},
+		{
+			name:     "a literal of Go for an image of the machine",
+			file:     "trim.go",
+			content:  "package p\nconst a = \"localhost/mine:2\"\nconst b = \"localhost\"\nconst c = \"mine/tool:2\"\nconst d = \"localhost:5000/mine:2\"\n",
+			wantRefs: []string{"localhost:5000/mine:2"},
+		},
+		{
+			name:     "a build file pulls it when the machine has none",
+			file:     "Containerfile",
+			content:  "FROM localhost/base:1 AS builder\nFROM localhost:5000/base:1\n",
+			wantRefs: []string{"localhost/base:1", "localhost:5000/base:1"},
+		},
+		{
+			name:     "a workflow pulls it from a registry of the runner",
+			file:     ".github/workflows/ci.yml",
+			content:  "jobs:\n  test:\n    container: localhost/a:1\n    services:\n      b:\n        image: localhost/b:1\n    steps:\n      - uses: docker://localhost/c:1\n",
+			wantRefs: []string{"localhost/a:1", "localhost/b:1", "docker://localhost/c:1"},
+		},
+		{
+			name:     "a manifest pulls it on every node",
+			file:     "deploy/pod.yaml",
+			content:  "spec:\n  containers:\n    - image: localhost/a:1\n",
+			wantRefs: []string{"localhost/a:1"},
+		},
+	}
+}
+
+// TestCollectImageRefFindingsSurfaces_3D reads every surface that names an image: build files, manifests, workflows and source literals.
 func TestCollectImageRefFindingsSurfaces_3D(t *testing.T) {
 	const digest = "4a7b9f0e1c2d3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b"
 	cases := []imageRefSurfaceCase{
@@ -296,7 +335,7 @@ func TestCollectImageRefFindingsSurfaces_3D(t *testing.T) {
 			wantRefs: []string{"postgres:16-alpine"},
 		},
 	}
-	cases = append(cases, runtimeImageRefCases(digest)...)
+	cases = slices.Concat(cases, runtimeImageRefCases(digest), localImageRefCases())
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := CollectImageRefFindings(tc.file, tc.content)
