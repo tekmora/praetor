@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@proton.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: changed
+title: "A merge gate that begins with the hosted gate's draft step is read as a proven aggregate: the jobs it needs are no longer required checks beside it, and on a draft it reports the annotation the checkpoint planner reads as draft pending. A repository with such a gate gets the shorter list at its next ruleset sync; remove the old leaf checks from the live ruleset by hand"

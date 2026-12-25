@@ -286,8 +286,12 @@ cannot read keeps the jobs it needs required beside it, as before. A proven aggr
   draft pull request (`internal/forge/workflow_draft_skip.go`) when every job it needs begins with
   the hosted gate's draft step and is covered;
 - is not advisory and passes when every job it needs succeeded;
-- has only steps of the two shapes below. Any other step, such as a checkout, is refused: a step
-  can change what a later one runs.
+- may begin with the hosted gate's draft step, exactly as adoption renders it. On a draft that
+  step fails the gate with the annotation the checkpoint planner reads as draft pending; on any
+  other run it is skipped and changes nothing (`TestAggregateMayBeginWithTheDraftStep` in
+  `internal/forge`);
+- has, apart from that first step, only steps of the two shapes below. Any other step, such as a
+  checkout, is refused: a step can change what a later one runs.
 
 The first shape is an exit step: a `run:` step with no `continue-on-error` and no `env:`, under the
 runner's default shell or `shell:` `bash`, `sh`, `pwsh`, `powershell` or `cmd` (a custom template

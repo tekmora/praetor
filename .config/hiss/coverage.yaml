@@ -1042,7 +1042,7 @@ rules:
         mechanism: >-
           internal/forge.AnalyzeCommit (regexes at internal/forge/pr.go:69-73), applied by two
           commands: standardsctl forge check-commits --base=<ref> --head=HEAD in the CI step
-          'Enforce HISS-14 Migration Footers (Commit Lint)' at .github/workflows/ci.yml:208-210
+          'Enforce HISS-14 Migration Footers (Commit Lint)' of the harness job in .github/workflows/ci.yml
           under if: github.event_name == 'pull_request', over every commit of the pull request;
           and standardsctl forge check-message on the message file in this repository's commit-msg
           hook (.config/lefthook/praetor.yml commit-msg, check_message in
@@ -1132,11 +1132,12 @@ rules:
         state: partial
         runner: forge
         mechanism: >-
-          The CI step 'Enforce Statement Coverage Floor (HISS-15 coverage gate)' in
-          .github/workflows/ci.yml: go tool cover -func total versus COVERAGE_FLOOR=65, fed by make
-          verify-all's go test -race -covermode=atomic -coverprofile. Plus praetorctl forge
-          validate-pr, which rejects a PR body lacking a checked 3D-testing box (self-attestation, not
-          a measurement). internal/difftest SYNTHESIZES 3D tests but analyses none.
+          The CI step 'Enforce Statement Coverage Floor (HISS-15 coverage gate)' of the coverage job
+          in .github/workflows/ci.yml: go tool cover -func total versus COVERAGE_FLOOR=65, fed by the
+          go test -race -covermode=atomic -coverprofile runs of make verify-all and the race shards,
+          merged by tools/testshard. Plus praetorctl forge validate-pr, which rejects a PR body
+          lacking a checked 3D-testing box (self-attestation, not a measurement). internal/difftest
+          SYNTHESIZES 3D tests but analyses none.
         rationale: >-
           Replayed the CI awk logic with real coverage profiles. positive/untested-public-func.go
           measured 0.0% -> below the 65% floor -> the gate reports it. negative/clamp.go +

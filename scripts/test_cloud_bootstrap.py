@@ -17,12 +17,15 @@ BOOTSTRAP = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(BOOTSTRAP)
 REMOTE = {"CLAUDE_CODE_REMOTE": "true", "PATH": os.pathsep.join(["/usr/local/bin", "/usr/bin"])}
 WORKFLOWS = ("ci.yml", "portability.yml")
+# ci.yml installs through its composite test toolchain action, portability.yml in its own steps.
+TOOLCHAIN_USE = "./.github/actions/test-toolchain"
+TOOLCHAIN = ".github/actions/test-toolchain/action.yml"
 
 
 def lefthook_pin_problems(root):
     """What breaks the one lefthook pin under root: go.mod in tools/lefthook holds the tool directive and names one
-    version, go.sum verifies that version, and the bootstrap and the workflows build or install from that module with no
-    second pin. The version is read from go.mod and never written here, so a lefthook update needs no edit of this test
+    version, go.sum verifies that version, and the bootstrap and the workflows (ci.yml through its toolchain action)
+    build or install from that module with no second pin. The version is read from go.mod and never written here, so a lefthook update needs no edit of this test
     (order engine-bundle-20261026112535-lefthook-pin: a pinned v2.1.14 refused the update to v2.2.2)."""
     module_dir = Path(root) / BOOTSTRAP.LEFTHOOK_MODULE
     module = (module_dir / "go.mod").read_text(encoding="utf-8")
@@ -32,18 +35,23 @@ def lefthook_pin_problems(root):
         return problems + [f"go.mod names {len(versions)} lefthook versions, not one"]
     if f"{BOOTSTRAP.LEFTHOOK} {versions[0]} h1:" not in (module_dir / "go.sum").read_text(encoding="utf-8"):
         problems.append(f"go.sum does not verify lefthook {versions[0]}")
-    sources = [(str(SCRIPT), Path(root) / SCRIPT)] + [(w, Path(root) / ".github/workflows" / w) for w in WORKFLOWS]
-    for name, path in sources:
-        text = path.read_text(encoding="utf-8")
-        if name in WORKFLOWS and f"go install -C {BOOTSTRAP.LEFTHOOK_MODULE} {BOOTSTRAP.LEFTHOOK}\n" not in text:
-            problems.append(f"{name} does not install lefthook from {BOOTSTRAP.LEFTHOOK_MODULE}")
-        if f"{BOOTSTRAP.LEFTHOOK}@" in text:
+    workflows = Path(root) / ".github/workflows"
+    sources = [(str(SCRIPT), Path(root) / SCRIPT)] + [(w, workflows / w) for w in WORKFLOWS]
+    for name, path in sources + [(TOOLCHAIN, Path(root) / TOOLCHAIN)]:
+        if f"{BOOTSTRAP.LEFTHOOK}@" in path.read_text(encoding="utf-8"):
             problems.append(f"{name} keeps a second lefthook pin")
+    for name, path in ((TOOLCHAIN, Path(root) / TOOLCHAIN), ("portability.yml", workflows / "portability.yml")):
+        install = f"go install -C {BOOTSTRAP.LEFTHOOK_MODULE} {BOOTSTRAP.LEFTHOOK}\n"
+        if install not in path.read_text(encoding="utf-8"):
+            problems.append(f"{name} does not install lefthook from {BOOTSTRAP.LEFTHOOK_MODULE}")
+    if f"uses: {TOOLCHAIN_USE}\n" not in (workflows / "ci.yml").read_text(encoding="utf-8"):
+        problems.append(f"ci.yml does not use {TOOLCHAIN_USE}")
     return problems
 
 
 def plant_lefthook_pin(root, version, script_extra="", workflow_extra=""):
-    """A minimal tree for lefthook_pin_problems: go.mod and go.sum at version, the bootstrap, and both workflows."""
+    """A minimal tree for lefthook_pin_problems: go.mod and go.sum at version, the bootstrap, the toolchain action and
+    both workflows."""
     module_dir = Path(root) / BOOTSTRAP.LEFTHOOK_MODULE
     module_dir.mkdir(parents=True, exist_ok=True)
     (module_dir / "go.mod").write_text(f"module x\n\ntool {BOOTSTRAP.LEFTHOOK}\n\nrequire (\n"
@@ -51,10 +59,13 @@ def plant_lefthook_pin(root, version, script_extra="", workflow_extra=""):
     (module_dir / "go.sum").write_text(f"{BOOTSTRAP.LEFTHOOK} {version} h1:x=\n", encoding="utf-8")
     (Path(root) / SCRIPT).parent.mkdir(parents=True, exist_ok=True)
     (Path(root) / SCRIPT).write_text(f'LEFTHOOK = "{BOOTSTRAP.LEFTHOOK}"\n' + script_extra, encoding="utf-8")
+    install = f"run: go install -C {BOOTSTRAP.LEFTHOOK_MODULE} {BOOTSTRAP.LEFTHOOK}\n"
+    (Path(root) / TOOLCHAIN).parent.mkdir(parents=True, exist_ok=True)
+    (Path(root) / TOOLCHAIN).write_text(install, encoding="utf-8")
     (Path(root) / ".github/workflows").mkdir(parents=True, exist_ok=True)
+    bodies = {"ci.yml": f"uses: {TOOLCHAIN_USE}\n", "portability.yml": install}
     for workflow in WORKFLOWS:
-        (Path(root) / ".github/workflows" / workflow).write_text(
-            f"run: go install -C {BOOTSTRAP.LEFTHOOK_MODULE} {BOOTSTRAP.LEFTHOOK}\n" + workflow_extra, encoding="utf-8")
+        (Path(root) / ".github/workflows" / workflow).write_text(bodies[workflow] + workflow_extra, encoding="utf-8")
 
 
 class Which:
@@ -119,6 +130,16 @@ class CloudBootstrap(unittest.TestCase):
             self.assertEqual(lefthook_pin_problems(root), [
                 f"{SCRIPT} keeps a second lefthook pin", "ci.yml keeps a second lefthook pin",
                 "portability.yml keeps a second lefthook pin"])
+
+    def test_lefthook_pin_reads_where_ci_installs(self):
+        with tempfile.TemporaryDirectory(prefix="praetor-lefthook-pin-") as temp:
+            root = Path(temp)
+            plant_lefthook_pin(root, "v9.9.9")
+            (root / TOOLCHAIN).write_text("run: lefthook version\n", encoding="utf-8")
+            (root / ".github/workflows/ci.yml").write_text("run: make verify-all\n", encoding="utf-8")
+            self.assertEqual(lefthook_pin_problems(root), [
+                f"{TOOLCHAIN} does not install lefthook from {BOOTSTRAP.LEFTHOOK_MODULE}",
+                f"ci.yml does not use {TOOLCHAIN_USE}"])
 
     def test_refused_hosts_are_named(self):
         stderr = ('go: verifying module: Get "https://sum.golang.org/lookup/x@v1": Forbidden\n'

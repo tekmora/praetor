@@ -1275,8 +1275,10 @@ module-level finding has no package to scope by. When the full gate runs, `gate 
 same check.
 
 CI sets `TEST_COVERPROFILE` to an explicit temporary file and obtains coverage
-from the race run inside `make verify-all`. The same run must meet the 65%
-statement-coverage floor; CI does not execute a second full race suite.
+from its race runs: the one inside `make verify-all` and the shards that run the
+remaining packages ([the standards gate in CI](contributing.md#the-standards-gate-in-ci)).
+Their merged profile must meet the 65% statement-coverage floor; CI runs each test
+under the race detector once.
 
 The sandbox runner requires Docker and the explicitly selected local
 `praetor-dev:audit` image. Override its name with `PRAETOR_SANDBOX_IMAGE`. It clones

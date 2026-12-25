@@ -41,8 +41,12 @@ permissions:
   pull-requests: read
 
 jobs:
-  verify:
-    name: Standards & Invariant Verification Gate
+  # The gate runs in parts: this harness (everything make verify-all runs, without the tests of
+  # the sharded packages), the race shards that run those tests, and the check that every one of
+  # them ran once and that the merged coverage meets the floor. The job verify below is the
+  # required check over all three.
+  harness:
+    name: Verification Harness
     # Skipped on a Renovate pull request, one the Renovate app (renovate[bot]) opened from a
     # renovate/ branch: the update is taken over on a signed-off branch whose own pull request runs
     # this job, and a rebase of every open Renovate branch would otherwise fill every runner. A
@@ -60,7 +64,8 @@ jobs:
     # per commit: on the 49-commit engine train of 2026-10-19 it took 15.5 minutes, the job's
     # green run took 53.2 minutes and three runs hit the 60-minute ceiling (run 39358925324),
     # while main's runs took 36 to 49 minutes. 75 is 1.34 times the slowest green run (71.3 ->
-    # 75), until the job is made faster or the per-commit checks are split out (#729).
+    # 75). Those runs held every Go test; the two slowest packages now run in the race shards, and
+    # the bound stays until this job has measured runs of its own.
     timeout-minutes: 75
 
     steps:
@@ -113,78 +118,13 @@ jobs:
         id: filter
         run: go run ./cmd/standardsctl ci filter --base="${{ steps.base.outputs.base_ref }}" --head=HEAD --env
 
-      - name: Setup Node Toolchain
-        if: steps.filter.outputs.skip_heavy_gates != 'true' || steps.filter.outputs.run_docs == 'true' || github.event_name == 'push'
-        uses: actions/setup-node@v7
+      - name: Setup Test Toolchain
+        uses: ./.github/actions/test-toolchain
         with:
-          node-version: '24'
-          cache: npm
-          cache-dependency-path: |
-            editors/vscode/package-lock.json
-            tools/figures/package-lock.json
-            tools/markdownlint/package-lock.json
-
-      # tools/go/go.mod is the one version source for the security scanners (Renovate keeps
-      # it current); the Makefile runs them through `go tool` from the same file, and the
-      # installed binaries serve the hook self-tests that call gosec from PATH.
-      - name: Install Security Toolchains (govulncheck & gosec)
-        if: steps.filter.outputs.run_security != 'false' || github.event_name == 'push'
-        run: go install -modfile=tools/go/go.mod golang.org/x/vuln/cmd/govulncheck github.com/securego/gosec/v2/cmd/gosec
-
-      - name: Install Pinned Git Hook Toolchain
-        if: steps.filter.outputs.skip_heavy_gates != 'true' || github.event_name == 'push'
-        run: |
-          go install -C tools/lefthook github.com/evilmartians/lefthook/v2
-          lefthook version
-
-      # Pinned, not inherited. Four steps below run `python3` -- the semgrep venv, the
-      # docs-drift check, the commit hook re-run and the MkDocs install -- and without this the
-      # interpreter is whatever the runner image ships: ubuntu-24.04 shipped 3.12 and
-      # ubuntu-26.04 ships 3.14.4, so the OS bump alone changed them all. It also takes the mkdocs
-      # `pip install` off a PEP-668 system interpreter. Unconditional because those
-      # steps are gated on different conditions. Keep it equal to the setup-python
-      # version pages.yml and portability.yml pin.
-      - name: Setup Python Toolchain
-        id: python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.14'
-
-      # The venv itself is not cached: it embeds absolute paths and a Python patch bump
-      # would restore a broken one. The wheel cache is what the install time actually goes
-      # on, and it is keyed on the pinned requirements, so it is exact rather than rolling.
-      #
-      # The key carries the resolved interpreter version because runner.os is the literal
-      # "Linux" on every Ubuntu image: without it an entry populated under 3.12 restores
-      # onto a 3.14 job and hands it wheels built for the wrong ABI tag. It carries the
-      # runner image for the same reason the Go keys do, read off the go-cache action's
-      # own output rather than resolved a second time here: a wheel built against the
-      # 24.04 C library must not restore onto 26.04.
-      - name: Restore Python Wheel Cache
-        if: steps.filter.outputs.skip_heavy_gates != 'true' || github.event_name == 'push'
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/pip
-          key: praetor-pip-${{ runner.os }}-${{ steps.gocache.outputs.image }}-py${{ steps.python.outputs.python-version }}-${{ hashFiles('.config/semgrep/requirements.txt', '.config/hook-lint/requirements.txt') }}
-          restore-keys: |
-            praetor-pip-${{ runner.os }}-${{ steps.gocache.outputs.image }}-py${{ steps.python.outputs.python-version }}-
-
-      - name: Install Pinned HISS Rule Test Engine
-        if: steps.filter.outputs.skip_heavy_gates != 'true' || github.event_name == 'push'
-        run: |
-          python3 -m venv "$RUNNER_TEMP/praetor-semgrep"
-          "$RUNNER_TEMP/praetor-semgrep/bin/python" -m pip install -r .config/semgrep/requirements.txt
-          echo "$RUNNER_TEMP/praetor-semgrep/bin" >> "$GITHUB_PATH"
-
-      # make hooks-lint (part of verify-all) lints the canonical hook sources with the
-      # tools from this hash-locked lock. The venv stays off PATH so its packages cannot
-      # shadow another step's python3; PRAETOR_HOOK_LINT_BIN points the gate at it and makes a
-      # missing or mismatched tool fail the gate instead of skipping it.
-      - name: Install Pinned Hook Lint Toolchain
-        run: |
-          python3 -m venv "$RUNNER_TEMP/praetor-hook-lint"
-          "$RUNNER_TEMP/praetor-hook-lint/bin/python" -m pip install --require-hashes -r .config/hook-lint/requirements.txt
-          echo "PRAETOR_HOOK_LINT_BIN=$RUNNER_TEMP/praetor-hook-lint/bin" >> "$GITHUB_ENV"
+          image: ${{ steps.gocache.outputs.image }}
+          heavy: ${{ steps.filter.outputs.skip_heavy_gates != 'true' || github.event_name == 'push' }}
+          node: ${{ steps.filter.outputs.skip_heavy_gates != 'true' || steps.filter.outputs.run_docs == 'true' || github.event_name == 'push' }}
+          security: ${{ steps.filter.outputs.run_security != 'false' || github.event_name == 'push' }}
 
       - name: Check Spelling and Staged Spelling Tests
         # Prose-only changes need spelling checks too. Both paths use .codespellrc.
@@ -193,15 +133,6 @@ jobs:
           export PATH="$RUNNER_TEMP/praetor-hook-lint/bin:$PATH"
           codespell --config .codespellrc .
           python3 -m unittest discover -s .config/lefthook/scripts -p test_spelling.py -q
-
-      - name: Install Pinned Go Hook Lint Tools
-        if: steps.filter.outputs.skip_heavy_gates != 'true' || github.event_name == 'push'
-        run: |
-          # gofumpt and shfmt join the venv's bin directory from tools/go/go.mod, the one version
-          # source for Go tools (Renovate keeps it current); ruff comes from the hash lock above.
-          # scripts/test_emitted_hook_lint.py fails instead of skipping any tool that is missing
-          # or not the pinned version while PRAETOR_HOOK_LINT_BIN is set.
-          GOBIN="$RUNNER_TEMP/praetor-hook-lint/bin" go install -modfile=tools/go/go.mod mvdan.cc/gofumpt mvdan.cc/sh/v3/cmd/shfmt
 
       - name: Verify Canonical Skill Command Flags
         if: steps.filter.outputs.skip_heavy_gates != 'true' || github.event_name == 'push'
@@ -365,14 +296,206 @@ jobs:
         run: make devcontainer-freshness
 
       # Heavy changes use the complete local authority once, including race tests,
-      # context, audit, all configured linters, vulnerability and AST security scans.
-      # Lightweight changes retain their selective governance checks below.
+      # context, audit, all configured linters, vulnerability and AST security scans. Only the
+      # tests of the sharded packages are left out (Makefile, SHARDED_TEST_PACKAGES): the race
+      # shards run them. Lightweight changes retain their selective governance checks below.
       - name: Full Verification Harness Gate
         if: steps.filter.outputs.skip_heavy_gates != 'true' || github.event_name == 'push'
         env:
-          TEST_COVERPROFILE: ${{ runner.temp }}/praetor-coverage.out
+          TEST_COVERPROFILE: ${{ runner.temp }}/go-test/coverage-harness.out
           GITHUB_EVENT_BEFORE: ${{ github.event_name == 'push' && github.event.before || '' }}
-        run: make verify-all
+        run: |
+          mkdir -p "$RUNNER_TEMP/go-test"
+          packages="$(make -s --no-print-directory harness-test-packages)"
+          make verify-all TEST_PACKAGES="$packages"
+
+      - name: Upload Harness Coverage Profile
+        if: steps.filter.outputs.skip_heavy_gates != 'true' || github.event_name == 'push'
+        uses: actions/upload-artifact@v7
+        with:
+          name: go-test-harness
+          path: ${{ runner.temp }}/go-test/coverage-harness.out
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+      - name: Run Repository Governance Audit (HISS Invariants & Rulesets)
+        if: steps.filter.outputs.skip_heavy_gates == 'true' && steps.filter.outputs.run_audit != 'false' && github.event_name != 'push'
+        run: go run ./cmd/standardsctl audit
+
+      # The growth guards of audit --base (the HISS-13 debt baseline and the lint baseline of #1030)
+      # otherwise run only in the pre-push hook, and a push with its hooks skipped carries no proof of
+      # them. A baseline lint rule has no expiry, so a hand-added one would hide an over-cap function
+      # for good (TestCIRunsTheBaselineGrowthGuard).
+      - name: Baseline Growth Guard (debt and lint baselines)
+        if: github.event_name == 'pull_request' && steps.filter.outputs.run_audit != 'false'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "${BASE_SHA}"
+          go run ./cmd/standardsctl audit --base="$BASE_SHA"
+
+      - name: Verify Binary Compilation
+        if: steps.filter.outputs.skip_heavy_gates != 'true' || github.event_name == 'push'
+        run: make build
+
+  # The race tests of the packages that outgrew one runner: at 30 minutes per package,
+  # cmd/standardsctl no longer finished beside internal/adopt. Each shard asks go test -list for
+  # their tests and takes its share (tools/testshard), so no list of names is written by hand.
+  # strategy.job-total is the shard count: a change to the matrix alone changes it.
+  race-shard:
+    name: Go Race Tests (shard ${{ matrix.shard }})
+    if: "!(startsWith(github.head_ref, 'renovate/') && github.event.pull_request.user.login == 'renovate[bot]')"
+    runs-on: ubuntu-26.04
+    # Above the 30 minutes go test allows one package, so that go names the test that hung.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+
+    steps:
+      # The hosted gate's draft step (see the harness job).
+      - name: Stop on a draft pull request
+        if: github.event.pull_request.draft == true
+        shell: bash
+        env:
+          TITLE: Gate not run on a draft
+          MESSAGE: >-
+            The gate did not run because the pull request is a draft.
+            It runs when the pull request is marked ready for review.
+        run: |
+          echo "::error title=$TITLE::$MESSAGE"
+          echo "$MESSAGE" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+
+      - name: Checkout Source Code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Setup Go Toolchain
+        id: setup-go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Restore Go Module And Build Caches
+        id: gocache
+        uses: ./.github/actions/go-cache
+        with:
+          job: ci-race-shard
+          go-version: ${{ steps.setup-go.outputs.go-version }}
+
+      - name: Detect Changed Paths & Evaluate CI Filter
+        id: base
+        uses: ./.github/actions/changed-paths
+      - name: Evaluate CI Filter
+        id: filter
+        run: go run ./cmd/standardsctl ci filter --base="${{ steps.base.outputs.base_ref }}" --head=HEAD --env
+
+      - name: Setup Test Toolchain
+        uses: ./.github/actions/test-toolchain
+        with:
+          image: ${{ steps.gocache.outputs.image }}
+          heavy: ${{ steps.filter.outputs.skip_heavy_gates != 'true' || github.event_name == 'push' }}
+          node: ${{ steps.filter.outputs.skip_heavy_gates != 'true' || steps.filter.outputs.run_docs == 'true' || github.event_name == 'push' }}
+          security: ${{ steps.filter.outputs.run_security != 'false' || github.event_name == 'push' }}
+
+      - name: Race Tests Of This Shard
+        if: steps.filter.outputs.skip_heavy_gates != 'true' || github.event_name == 'push'
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ strategy.job-total }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/go-test"
+          make test-shard TEST_SHARD="$SHARD" TEST_SHARDS="$SHARDS" TEST_SHARD_DIR="$RUNNER_TEMP/go-test"
+
+      - name: Upload Shard Results
+        if: steps.filter.outputs.skip_heavy_gates != 'true' || github.event_name == 'push'
+        uses: actions/upload-artifact@v7
+        with:
+          name: go-test-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/go-test
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+  # Every test go test -list names for the sharded packages ran in exactly one shard, and the
+  # statement coverage of the harness and all shards together meets the floor.
+  coverage:
+    name: Go Test Count And Coverage Floor
+    needs: [harness, race-shard]
+    # !cancelled() keeps this job running after a part that stopped, so that it reports a draft
+    # instead of being skipped, which a check reads as success; the step behind the draft step
+    # then ends it.
+    if: "!(startsWith(github.head_ref, 'renovate/') && github.event.pull_request.user.login == 'renovate[bot]') && !cancelled()"
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+
+    steps:
+      # The hosted gate's draft step (see the harness job).
+      - name: Stop on a draft pull request
+        if: github.event.pull_request.draft == true
+        shell: bash
+        env:
+          TITLE: Gate not run on a draft
+          MESSAGE: >-
+            The gate did not run because the pull request is a draft.
+            It runs when the pull request is marked ready for review.
+        run: |
+          echo "::error title=$TITLE::$MESSAGE"
+          echo "$MESSAGE" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+
+      - name: Require The Harness And Every Shard
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
+        run: |
+          echo "::error::the harness or a race shard did not succeed, so its tests and coverage are not judged"
+          exit 1
+
+      - name: Checkout Source Code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Setup Go Toolchain
+        id: setup-go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Restore Go Module And Build Caches
+        id: gocache
+        uses: ./.github/actions/go-cache
+        with:
+          job: ci-coverage
+          go-version: ${{ steps.setup-go.outputs.go-version }}
+
+      - name: Detect Changed Paths & Evaluate CI Filter
+        id: base
+        uses: ./.github/actions/changed-paths
+      - name: Evaluate CI Filter
+        id: filter
+        run: go run ./cmd/standardsctl ci filter --base="${{ steps.base.outputs.base_ref }}" --head=HEAD --env
+
+      - name: Download Test Results And Coverage Profiles
+        if: steps.filter.outputs.skip_heavy_gates != 'true' || github.event_name == 'push'
+        uses: actions/download-artifact@v8
+        with:
+          pattern: go-test-*
+          path: ${{ runner.temp }}/go-test
+          merge-multiple: true
+
+      - name: Require Every Sharded Test To Have Run Once
+        if: steps.filter.outputs.skip_heavy_gates != 'true' || github.event_name == 'push'
+        env:
+          TEST_COVERPROFILE: ${{ runner.temp }}/praetor-coverage.out
+        run: make test-shard-check TEST_SHARD_DIR="$RUNNER_TEMP/go-test" TEST_COVERPROFILE="$TEST_COVERPROFILE"
 
       - name: Enforce Statement Coverage Floor (HISS-15 coverage gate)
         if: steps.filter.outputs.skip_heavy_gates != 'true' || github.event_name == 'push'
@@ -396,32 +519,43 @@ jobs:
             }
           }'
 
-      - name: Run Repository Governance Audit (HISS Invariants & Rulesets)
-        if: steps.filter.outputs.skip_heavy_gates == 'true' && steps.filter.outputs.run_audit != 'false' && github.event_name != 'push'
-        run: go run ./cmd/standardsctl audit
+  # The required check of this workflow. It fails unless every part of the gate succeeded. A part
+  # a change does not need still runs and skips its heavy steps (ci filter), so a part that was
+  # skipped did not run, and one that did not succeed means the gate did not pass.
+  verify:
+    name: Standards & Invariant Verification Gate
+    needs: [harness, race-shard, coverage]
+    if: "!(startsWith(github.head_ref, 'renovate/') && github.event.pull_request.user.login == 'renovate[bot]') && always()"
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
 
-      # The growth guards of audit --base (the HISS-13 debt baseline and the lint baseline of #1030)
-      # otherwise run only in the pre-push hook, and a push with its hooks skipped carries no proof of
-      # them. A baseline lint rule has no expiry, so a hand-added one would hide an over-cap function
-      # for good (TestCIRunsTheBaselineGrowthGuard).
-      - name: Baseline Growth Guard (debt and lint baselines)
-        if: github.event_name == 'pull_request' && steps.filter.outputs.run_audit != 'false'
+    steps:
+      # The hosted gate's draft step (see the harness job).
+      - name: Stop on a draft pull request
+        if: github.event.pull_request.draft == true
+        shell: bash
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          TITLE: Gate not run on a draft
+          MESSAGE: >-
+            The gate did not run because the pull request is a draft.
+            It runs when the pull request is marked ready for review.
         run: |
-          git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "${BASE_SHA}"
-          go run ./cmd/standardsctl audit --base="$BASE_SHA"
+          echo "::error title=$TITLE::$MESSAGE"
+          echo "$MESSAGE" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
 
-      - name: Verify Binary Compilation
-        if: steps.filter.outputs.skip_heavy_gates != 'true' || github.event_name == 'push'
-        run: make build
+      - name: Require Every Part Of The Gate
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
+        run: |
+          echo "::error::a part of the gate failed, was cancelled or did not run"
+          exit 1
 
   # The release pipeline and the update bot are configured in files that nothing else
   # compiles or executes, so a key that a tool stopped accepting rots silently until a
   # release or a bot run fails. Both validators are run against the files themselves.
   # Linux-only by nature: they are CI configuration checks, not a gate over host
   # behaviour, so there is nothing for a macOS or Windows runner to prove (HISS-21).
-  # Unlike the verify job it also runs on Renovate pull requests: it runs no tool unless one of
+  # Unlike the parts of the standards gate it also runs on Renovate pull requests: it runs no tool unless one of
   # the files changed, and Renovate's configuration migration pull request edits renovate.json.
   config-validation:
     name: Release & Bot Configuration Validation
@@ -429,7 +563,7 @@ jobs:
     timeout-minutes: 10
 
     steps:
-      # The hosted gate's draft step (see the verify job).
+      # The hosted gate's draft step (see the harness job).
       - name: Stop on a draft pull request
         if: github.event.pull_request.draft == true
         shell: bash
@@ -515,7 +649,7 @@ jobs:
   # job (HISS-21).
   docs-presets:
     name: Documentation Preset Builds
-    # Skipped on a Renovate pull request for the reason the verify job states.
+    # Skipped on a Renovate pull request for the reason the harness job states.
     if: "!(startsWith(github.head_ref, 'renovate/') && github.event.pull_request.user.login == 'renovate[bot]')"
     runs-on: ubuntu-26.04
     timeout-minutes: 15
@@ -525,7 +659,7 @@ jobs:
       PRESET_SUBPATH_URL: https://docs.example.invalid/preset/
 
     steps:
-      # The hosted gate's draft step (see the verify job).
+      # The hosted gate's draft step (see the harness job).
       - name: Stop on a draft pull request
         if: github.event.pull_request.draft == true
         shell: bash
