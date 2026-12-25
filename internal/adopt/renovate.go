@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/cordanaLLM/praetor/internal/buildid"
 	"github.com/cordanaLLM/praetor/internal/clientjson"
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/devcontainer"
@@ -135,8 +136,8 @@ type renovateRule struct {
 // reconcileRenovateIgnore keeps the managed family files out of the adopter's Renovate
 // updates. It never creates a Renovate configuration: a repository without one is left
 // alone. A configuration it cannot read or edit safely (a symbolic link or unreadable file,
-// JSON5, JSONC comments, package.json, a malformed or ambiguous packageRules) is reported
-// with the rule to add by hand and left untouched.
+// JSON5, JSONC comments, package.json, a malformed or ambiguous packageRules) is reported,
+// with what to do by hand, and left untouched.
 func reconcileRenovateIgnore(ctx context.Context, s *adoptSession) error {
 	paths, err := renovateManagedPaths(ctx, s)
 	if err != nil {
@@ -146,22 +147,34 @@ func reconcileRenovateIgnore(ctx context.Context, s *adoptSession) error {
 	if err != nil || !found {
 		return err
 	}
-	if !renovateStrictJSONFiles[rel] {
-		return reportRenovateUnsafe(s, rel, paths, "its file name marks JSONC or JSON5, which a rewrite cannot keep")
+	if reason := unwrittenName(rel); reason != "" {
+		return reportRenovateUnsafe(ctx, s, rel, data, paths, reason)
 	}
-	merged, declared, changed, err := mergeRenovateAdoptionRules(ctx, s, data, paths)
+	merge, err := mergeRenovateAdoptionRules(ctx, s, data, paths)
 	var unsafe *renovateUnsafeError
 	if errors.As(err, &unsafe) {
-		return reportRenovateUnsafe(s, rel, paths, unsafe.reason)
+		return reportRenovateUnsafe(ctx, s, rel, data, paths, unsafe.reason)
 	}
 	if err != nil {
 		return err
 	}
-	if !changed {
+	if !merge.changed {
 		recordRenovateUnchanged(s, rel, len(paths) > 0 || strings.Contains(string(data), renovateEngineDescription))
+		merge.report(s, rel)
 		return nil
 	}
-	return publishRenovateConfig(ctx, s, rel, data, merged, len(paths), len(declared))
+	return publishRenovateConfig(ctx, s, rel, data, len(paths), merge)
+}
+
+// unwrittenName says why praetorctl adopt does not write a Renovate configuration of the name rel, "" where it does.
+func unwrittenName(rel string) string {
+	switch {
+	case renovateStrictJSONFiles[rel]:
+		return ""
+	case rel == packageJSONFile:
+		return "adoption does not rewrite " + packageJSONFile
+	}
+	return "its file name marks JSONC or JSON5, which a rewrite cannot keep"
 }
 
 // recordRenovateUnchanged reports a configuration that already holds what adoption wants:
@@ -210,7 +223,7 @@ func reportUninspectableRenovate(ctx context.Context, s *adoptSession, rel strin
 	if err != nil {
 		return err
 	}
-	return reportRenovateUnsafe(s, rel, paths, reason)
+	return reportRenovateUnsafe(ctx, s, rel, nil, paths, reason)
 }
 
 // uninspectableReason returns the report reason for a third-party configuration candidate the
@@ -289,22 +302,23 @@ func generatedDevContainerPaths(ctx context.Context, s *adoptSession) ([]string,
 	return devcontainer.UpdateBotBundleFiles(devcontainerFile), nil
 }
 
-// reportRenovateUnsafe records a configuration left untouched, with the rule to add by hand
-// when one is wanted.
-func reportRenovateUnsafe(s *adoptSession, rel string, paths []string, reason string) error {
-	rules := make([]jsontext.Value, 0, 2)
-	if len(paths) > 0 {
-		rule, err := renderRenovateRule(paths)
-		if err != nil {
-			return err
-		}
-		rules = append(rules, rule)
+// reportRenovateUnsafe records a configuration left untouched, with what to do by hand
+// where anything is. data is the text of rel, nil where it was not read.
+func reportRenovateUnsafe(ctx context.Context, s *adoptSession, rel string, data []byte, paths []string, reason string) error {
+	if rel == packageJSONFile {
+		data, _ = packageJSONMember(ctx, data, "renovate")
 	}
-	engine, err := json.Marshal(renovateRule{Description: renovateEngineDescription, MatchPackageNames: renovateEngineNames()})
+	preset, err := readSharedPreset(ctx, s.repoPath, data)
 	if err != nil {
-		return fmt.Errorf("render engine rule: %w", err)
+		return err
 	}
-	rules = append(rules, engine)
+	if preset.judged() {
+		return reportRenovateByHand(ctx, s, rel, data, paths, preset, reason)
+	}
+	rules, err := renovateEntriesByHand(paths)
+	if err != nil {
+		return err
+	}
 	encoded, err := json.Marshal(rules)
 	if err != nil {
 		return fmt.Errorf("render Renovate instructions: %w", err)
@@ -312,6 +326,133 @@ func reportRenovateUnsafe(s *adoptSession, rel string, paths []string, reason st
 	s.report.recordSkipped(rel, "Renovate configuration left untouched: "+reason+
 		"; add these entries to packageRules so Renovate leaves Praetor-managed files and engine pins alone: "+string(encoded))
 	return nil
+}
+
+// reportRenovateByHand reports, for a configuration adoption leaves beside the shared preset, what to do by hand: take
+// out its entries and add those the preset does not have the effect of then. Where the text cannot be rewritten it says
+// what the audit says.
+func reportRenovateByHand(ctx context.Context, s *adoptSession, rel string, data []byte, paths []string, preset sharedPreset,
+	reason string) error {
+	engineRepo, err := engineRepository(ctx, s.repoPath)
+	if err != nil {
+		return err
+	}
+	c := sessionCase(ctx, s, rel, preset, buildid.Identity{})
+	c.engine, c.paths = engineRepo, func() ([]string, error) { return paths, nil }
+	c.landed = func() ([]string, string) { return nil, "" }
+	note := preset.note(data)
+	if c.passes(ctx, data) {
+		given := ""
+		if note == "" {
+			given = ", " + renovateSharedPreset + " or the configuration gives each"
+		} else {
+			s.report.addWarning("renovate-shared-preset: %s:%s", rel, note)
+		}
+		s.report.recordReconciled(rel, "Renovate configuration left untouched: "+reason+"; no entry is missing"+given)
+		return nil
+	}
+	advice, err := c.byHand(ctx, s.opts.LockSourceRoot, data, paths)
+	if err != nil {
+		return err
+	}
+	if note != "" {
+		note = "." + note
+	}
+	s.report.recordSkipped(rel, "Renovate configuration left untouched: "+reason+"; "+advice+note)
+	return nil
+}
+
+// passes reports whether the audit finds nothing in data that a repair ends.
+func (c renovateCase) passes(ctx context.Context, data []byte) bool {
+	findings, _, err := c.judge(ctx, data)
+	return err == nil && !slices.ContainsFunc(findings, func(f renovateFinding) bool { return f.fail || f.mend })
+}
+
+// byHand returns the edits that leave data as adoption would write it: of its entries, each one the preset has the effect
+// of goes and each other one is what adoption writes, for the engine's default branch where a checkout records it.
+func (c renovateCase) byHand(ctx context.Context, lockSourceRoot string, data []byte, paths []string) (string, error) {
+	all := map[string]bool{}
+	for _, kind := range ownedKinds {
+		all[kind.name] = c.manages(kind.name)
+	}
+	rest, _ := takeOut(data, all)
+	refusal, _, err := c.adoptionWrites(ctx, rest)
+	if err != nil {
+		return "", err
+	}
+	if refusal != "" {
+		return byHandRepair(c.rel, refusal, "change that first"), nil
+	}
+	branch, _, err := renovatePinBranch(ctx, lockSourceRoot, rest)
+	if err != nil {
+		return "", err
+	}
+	owned, err := c.preset.entries(rest, paths, branch)
+	if err != nil {
+		return "", err
+	}
+	steps, err := c.handSteps(data, owned)
+	if err != nil {
+		return "", err
+	}
+	return "to repair by hand: " + strings.Join(steps, ", then "), nil
+}
+
+// handSteps returns what byHand says of the entries owned beside the preset: the names to take out of data in one step,
+// then one step for each entry to add.
+func (c renovateCase) handSteps(data []byte, owned [3]ownedEntry) ([]string, error) {
+	var out, add []string
+	for _, entry := range owned {
+		if !c.manages(entry.name) {
+			continue
+		}
+		entries, err := renovateEntries(data, entry.member)
+		if err != nil {
+			return nil, err
+		}
+		held := slices.DeleteFunc(entries, func(one jsontext.Value) bool { return !entry.under(one) })
+		writes := !entry.covered() && entry.want != nil
+		if writes && len(held) == 1 && entry.copy(held[0]) {
+			continue
+		}
+		if len(held) > 0 {
+			out = append(out, fmt.Sprintf("%s entry %q", entry.member, entry.description))
+		}
+		if writes {
+			add = append(add, "add "+compactJSON(entry.want)+" to "+entry.member)
+		}
+	}
+	if len(out) == 0 {
+		return add, nil
+	}
+	return append([]string{"remove " + strings.Join(out, ", ") + " from " + c.rel}, add...), nil
+}
+
+// compactJSON returns value on one line, or as it is where it cannot be rewritten.
+func compactJSON(value jsontext.Value) string {
+	compact := value.Clone()
+	if err := compact.Compact(); err != nil {
+		return string(value)
+	}
+	return string(compact)
+}
+
+// renovateEntriesByHand renders the entries a person adds to a configuration that does not name the shared preset: the
+// managed files and the engine packages.
+func renovateEntriesByHand(paths []string) ([]jsontext.Value, error) {
+	var rules []jsontext.Value
+	if len(paths) > 0 {
+		rule, err := renderRenovateRule(paths)
+		if err != nil {
+			return nil, err
+		}
+		rules = append(rules, rule)
+	}
+	engine, err := renderRenovateEngineRule()
+	if err != nil {
+		return nil, err
+	}
+	return append(rules, engine), nil
 }
 
 func renderRenovateRule(paths []string) (jsontext.Value, error) {
@@ -322,9 +463,10 @@ func renderRenovateRule(paths []string) (jsontext.Value, error) {
 	return raw, nil
 }
 
-// publishRenovateConfig writes merged over data and reports the rewrite: managed counts the
-// paths Renovate must leave alone, declared those the managed entry lists.
-func publishRenovateConfig(ctx context.Context, s *adoptSession, rel string, data, merged []byte, managed, declared int) error {
+// publishRenovateConfig writes what merge made of data and reports the rewrite: managed counts
+// the paths Renovate must leave alone, merge.declared are those the managed entry lists.
+func publishRenovateConfig(ctx context.Context, s *adoptSession, rel string, data []byte, managed int, merge *renovateMerge) error {
+	merged := merge.data
 	if !s.opts.DryRun {
 		full, err := repoFile(s.repoPath, rel)
 		if err != nil {
@@ -335,12 +477,18 @@ func publishRenovateConfig(ctx context.Context, s *adoptSession, rel string, dat
 			return fmt.Errorf("update %s: %w", rel, err)
 		}
 	}
-	action, detail := renovatePublishDetail(managed, declared)
+	action, detail := renovatePublishDetail(managed, len(merge.declared))
+	if merge.files != "" {
+		action, detail = actionMerge, merge.files
+	}
+	if len(merge.removed) > 0 {
+		action = actionRemove
+	}
 	if strings.Contains(string(merged), renovateEngineDescription) {
 		action = actionMerge
 		detail += "; engine packages disabled for coordinated adoption updates"
 	}
-	detail += renovatePinReport(merged)
+	detail += renovatePinReport(merged) + merge.report(s, rel)
 	s.report.recordReconciledAs(rel, action, detail)
 	return nil
 }

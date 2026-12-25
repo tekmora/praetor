@@ -2000,7 +2000,8 @@ repository than the engine's on github.com, such as a fork or an SSH host alias
 (`TestRenovatePinBranch`, `TestRenovatePinManagerKeepsItsBranch`). Renovate looks the value up among branches
 and tags only, so the `HEAD` that earlier releases wrote never found an update. The next
 adoption repairs such a manager in place: it writes the two values that differ and leaves
-every other byte of the file alone.
+every other byte of the file alone. Beside the shared preset described below, where it counts
+and carries the pins, adoption removes such a manager instead.
 
 A commit found this way has no release time. If a `minimumReleaseAge` applies to this
 dependency, Renovate's defaults (`minimumReleaseAgeBehaviour: timestamp-required` and
@@ -2014,13 +2015,25 @@ JSONC, JSON5 and other unsafe configurations retain the existing
 warning-and-preserve behavior. The planted history, refusal, dry-run and manager cases live in
 `internal/adopt/workflow_engine_pin_test.go` and `internal/adopt/renovate_pin_test.go`.
 
+A repository that extends `github>plurano/horistes` in the plain form for which that preset
+counts gets the manager from it where the preset carries one equal to what adoption writes, for the
+branch `main`. Adoption then writes none and removes each manager the engine wrote, in this release
+or an earlier one; an edited manager stays and is named. Where the preset carries no such manager,
+or the engine's default branch is another, adoption writes or keeps the manager in the repository.
+Audit fails a configuration that names the preset where neither it nor the preset gives a manager.
+`--offline` reads no preset and warns there instead, for a configuration in the plain form alone:
+one outside it, for example with `ignorePaths`, fails offline too
+([shared entries](guides/documentation-governance.md#leave-shared-entries-to-the-preset)).
+
 `praetorctl audit` (gate `renovate-engine-bumps`) compares an existing manager with what the
 auditing engine writes, on the branch the manager follows. A difference fails and names the
-file, each member that differs, with both values where they are plain strings, and the repair:
-`praetorctl adopt`, or what to write by hand where adoption does not: in `.jsonc`, `.json5` and
-`package.json`, with `renovate-ignore` declined, and beside a managed-files entry that stands there
-twice. A Renovate file that is not strict JSON, or a configuration that holds the engine rule or this
-manager twice, fails with that finding alone; a `package.json` that is not strict JSON is not read.
+file, each member that differs, with both values where they are plain strings, and the one repair:
+remove the named entries, then run `praetorctl adopt`, or the sentence for a file adoption does not
+write ([how the audit says to
+repair](guides/documentation-governance.md#how-the-audit-says-to-repair)). A declared exception with
+rule `renovate-engine-bumps` keeps an edit. A Renovate file that is not strict JSON fails with that
+finding alone. A configuration that holds the engine rule or this manager twice fails and names that
+beside its other findings. A `package.json` that is not strict JSON is not read.
 A difference is a `[WARN]` while every engine pin of the repository is proven to be another build
 than the auditing one, because nothing in the repository changed. A commit and a release cannot be compared, so a commit pin fails under a
 released engine, and a tag under one built from a commit. The pins read are those the hook launcher
@@ -2029,6 +2042,7 @@ reusable workflows) and the `tools/go/go.mod` requirement; without either, the
 `pinned_version` of `.standards.lock` when it names a build. A repository that pins nothing
 fails, as does an auditing binary that records no release or revision (`go run`). Commit ids
 carry no order, so a pin newer than the auditing engine warns as an older one does. A
-configuration without the manager is not judged (`TestRenovatePinAuditPinnedElsewhere`,
+configuration without the manager is not judged unless it names the shared preset
+(`TestRenovatePinAuditPinnedElsewhere`,
 `TestRenovatePinAuditJudgesOnlyItsRule`, `TestRenovatePinAuditDeclinedStep`,
-`TestRenovatePinAuditRepairOfAFileAdoptionLeavesAlone`).
+`TestRenovatePinAuditRemovesDoubledEntries`).

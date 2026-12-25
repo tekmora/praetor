@@ -1,0 +1,364 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": [
+    "Defaults for every repository of the family: the recommended base, a sign-off line on the commits of the bot, non-major updates in one batch per manager, proposed at any time (pin and digest updates in a batch of their own), major updates in their own proposals, vulnerability fixes and own releases in their own immediate proposals, three days of waiting after a release except for a fix of a known vulnerability, which carries the label security for the merge train and is rebased as soon as it falls behind and, for a Go module, may move the required version itself because go.mod holds no locked version, no edit mark for the generated-file commits of the merge-train app, the bot merges minor and patch updates, and pin and digest updates of own releases once every check on the head is green and the release age is met, other pin and digest updates mostly carry no release date and are not merged by the bot, major updates and lock file refreshes are never merged by the bot, go mod tidy after a Go module update, updates to tool versions paired with archive checksums, the commit a workflow pins the Praetor engine by, no proposal for other engine packages or for a version inside a file the engine writes, no proposal for the machine a job runs on, and no lookup at a registry name reserved for examples; own releases of the family's organisations wait for no release age; digest updates of container images wait for no release age, and those of outside images are proposed in their own batch, which the bot does not merge; forks of outside projects keep three days.",
+    "The PR header carries the repository template's description and verification checklist, with every box unticked; CI runs the required checks."
+  ],
+  "extends": [
+    "config:recommended",
+    ":gitSignOff"
+  ],
+  "minimumReleaseAge": "3 days",
+  "internalChecksFilter": "strict",
+  "minimumReleaseAgePackageManagerSync": true,
+  "osvVulnerabilityAlerts": true,
+  "vulnerabilityAlerts": {
+    "minimumReleaseAge": null,
+    "addLabels": [
+      "security"
+    ],
+    "rebaseWhen": "behind-base-branch"
+  },
+  "gomod": {
+    "vulnerabilityAlerts": {
+      "rangeStrategy": "auto"
+    }
+  },
+  "automerge": false,
+  "platformAutomerge": false,
+  "gitIgnoredAuthors": [
+    "342223998+plurano-merge-train[bot]@users.noreply.github.com"
+  ],
+  "postUpdateOptions": [
+    "gomodTidy"
+  ],
+  "prHeader": "## Description\n\nRenovate proposes this dependency update under the family preset. The table below lists each package and its version change, and the release notes follow.\n\n## Pre-Merge Verification Checklist\n\nThe bot ticks nothing; CI runs the repository's required gate on this pull request; items no check decides still need a reviewer's look.\n\n- [ ] The repository's own verification passed\n- [ ] Tests cover the changed behaviour\n- [ ] Commit messages adhere to Conventional Commits format\n\n",
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Update cargo-deny when its version precedes an archive checksum.",
+      "managerFilePatterns": [
+        "/(^|/)\\.github/workflows/[^/]+\\.ya?ml$/",
+        "/(^|/)tool-versions\\.env$/"
+      ],
+      "matchStrings": [
+        "(?:^|\\n)[ \\t]*CARGO_DENY_VERSION[ \\t]*[:=][ \\t]*[\"']?(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)[\"']?(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*\\r?\\n(?:[ \\t]*#[^\\r\\n]*\\r?\\n)*[ \\t]*CARGO_DENY_(?:SHA256(?:_(?:LINUX|MACOS|DARWIN|WINDOWS)(?:_(?:X64|X86_64|AMD64|ARM64|AARCH64|GNU|MUSL|MSVC))*)?|(?:LINUX|MACOS|DARWIN|WINDOWS)(?:_(?:X64|X86_64|AMD64|ARM64|AARCH64|GNU|MUSL|MSVC))*_SHA256)[ \\t]*[:=][ \\t]*[\"']?[0-9a-fA-F]{64}[\"']?(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*(?:\\r?\\n|$)"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "EmbarkStudios/cargo-deny",
+      "extractVersionTemplate": "^v?(?<version>.+)$"
+    },
+    {
+      "customType": "regex",
+      "description": "Update cargo-semver-checks when its version precedes an archive checksum.",
+      "managerFilePatterns": [
+        "/(^|/)\\.github/workflows/[^/]+\\.ya?ml$/",
+        "/(^|/)tool-versions\\.env$/"
+      ],
+      "matchStrings": [
+        "(?:^|\\n)[ \\t]*CARGO_SEMVER_CHECKS_VERSION[ \\t]*[:=][ \\t]*[\"']?(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)[\"']?(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*\\r?\\n(?:[ \\t]*#[^\\r\\n]*\\r?\\n)*[ \\t]*CARGO_SEMVER_CHECKS_(?:SHA256(?:_(?:LINUX|MACOS|DARWIN|WINDOWS)(?:_(?:X64|X86_64|AMD64|ARM64|AARCH64|GNU|MUSL|MSVC))*)?|(?:LINUX|MACOS|DARWIN|WINDOWS)(?:_(?:X64|X86_64|AMD64|ARM64|AARCH64|GNU|MUSL|MSVC))*_SHA256)[ \\t]*[:=][ \\t]*[\"']?[0-9a-fA-F]{64}[\"']?(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*(?:\\r?\\n|$)"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "obi1kenobi/cargo-semver-checks",
+      "extractVersionTemplate": "^v?(?<version>.+)$"
+    },
+    {
+      "customType": "regex",
+      "description": "Update gitleaks when its version precedes an archive checksum.",
+      "managerFilePatterns": [
+        "/(^|/)\\.github/workflows/[^/]+\\.ya?ml$/",
+        "/(^|/)tool-versions\\.env$/"
+      ],
+      "matchStrings": [
+        "(?:^|\\n)[ \\t]*GITLEAKS_VERSION[ \\t]*[:=][ \\t]*[\"']?(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)[\"']?(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*\\r?\\n(?:[ \\t]*#[^\\r\\n]*\\r?\\n)*[ \\t]*GITLEAKS_(?:SHA256(?:_(?:LINUX|MACOS|DARWIN|WINDOWS)(?:_(?:X64|X86_64|AMD64|ARM64|AARCH64|GNU|MUSL|MSVC))*)?|(?:LINUX|MACOS|DARWIN|WINDOWS)(?:_(?:X64|X86_64|AMD64|ARM64|AARCH64|GNU|MUSL|MSVC))*_SHA256)[ \\t]*[:=][ \\t]*[\"']?[0-9a-fA-F]{64}[\"']?(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*(?:\\r?\\n|$)"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "gitleaks/gitleaks",
+      "extractVersionTemplate": "^v?(?<version>.+)$"
+    },
+    {
+      "customType": "regex",
+      "description": "Update golangci-lint when its version precedes an archive checksum.",
+      "managerFilePatterns": [
+        "/(^|/)\\.github/workflows/[^/]+\\.ya?ml$/",
+        "/(^|/)tool-versions\\.env$/"
+      ],
+      "matchStrings": [
+        "(?:^|\\n)[ \\t]*GOLANGCI_LINT_VERSION[ \\t]*[:=][ \\t]*[\"']?(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)[\"']?(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*\\r?\\n(?:[ \\t]*#[^\\r\\n]*\\r?\\n)*[ \\t]*GOLANGCI_LINT_(?:SHA256(?:_(?:LINUX|MACOS|DARWIN|WINDOWS)(?:_(?:X64|X86_64|AMD64|ARM64|AARCH64|GNU|MUSL|MSVC))*)?|(?:LINUX|MACOS|DARWIN|WINDOWS)(?:_(?:X64|X86_64|AMD64|ARM64|AARCH64|GNU|MUSL|MSVC))*_SHA256)[ \\t]*[:=][ \\t]*[\"']?[0-9a-fA-F]{64}[\"']?(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*(?:\\r?\\n|$)"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "golangci/golangci-lint",
+      "extractVersionTemplate": "^v?(?<version>.+)$"
+    },
+    {
+      "customType": "regex",
+      "description": "Update trivy when its version precedes an archive checksum.",
+      "managerFilePatterns": [
+        "/(^|/)\\.github/workflows/[^/]+\\.ya?ml$/",
+        "/(^|/)tool-versions\\.env$/"
+      ],
+      "matchStrings": [
+        "(?:^|\\n)[ \\t]*TRIVY_VERSION[ \\t]*[:=][ \\t]*[\"']?(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)[\"']?(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*\\r?\\n(?:[ \\t]*#[^\\r\\n]*\\r?\\n)*[ \\t]*TRIVY_(?:SHA256(?:_(?:LINUX|MACOS|DARWIN|WINDOWS)(?:_(?:X64|X86_64|AMD64|ARM64|AARCH64|GNU|MUSL|MSVC))*)?|(?:LINUX|MACOS|DARWIN|WINDOWS)(?:_(?:X64|X86_64|AMD64|ARM64|AARCH64|GNU|MUSL|MSVC))*_SHA256)[ \\t]*[:=][ \\t]*[\"']?[0-9a-fA-F]{64}[\"']?(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*(?:\\r?\\n|$)"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "aquasecurity/trivy",
+      "extractVersionTemplate": "^v?(?<version>.+)$"
+    },
+    {
+      "customType": "regex",
+      "description": "Update cargo-mutants when its version precedes an archive checksum.",
+      "managerFilePatterns": [
+        "/(^|/)\\.github/workflows/[^/]+\\.ya?ml$/",
+        "/(^|/)tool-versions\\.env$/"
+      ],
+      "matchStrings": [
+        "(?:^|\\n)[ \\t]*CARGO_MUTANTS_VERSION[ \\t]*[:=][ \\t]*[\"']?(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)[\"']?(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*\\r?\\n(?:[ \\t]*#[^\\r\\n]*\\r?\\n)*[ \\t]*CARGO_MUTANTS_(?:SHA256(?:_(?:LINUX|MACOS|DARWIN|WINDOWS)(?:_(?:X64|X86_64|AMD64|ARM64|AARCH64|GNU|MUSL|MSVC))*)?|(?:LINUX|MACOS|DARWIN|WINDOWS)(?:_(?:X64|X86_64|AMD64|ARM64|AARCH64|GNU|MUSL|MSVC))*_SHA256)[ \\t]*[:=][ \\t]*[\"']?[0-9a-fA-F]{64}[\"']?(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*(?:\\r?\\n|$)"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "sourcefrog/cargo-mutants",
+      "extractVersionTemplate": "^v?(?<version>.+)$"
+    },
+    {
+      "customType": "regex",
+      "description": "praetor workflow engine commit pin: track the engine default branch",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/[^/]+\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "(?m)^[\\t ]*(PRAETOR_COMMIT)[\\t ]*[:=][\\t ]*[\"']?(?<currentDigest>[0-9a-f]{40})[\"']?[\\t ]*(#[^\\r\\n]*)?\\r?$",
+        "(?m)^[\\t ]*(PRAETOR_REF)[\\t ]*[:=][\\t ]*[\"']?(?<currentDigest>[0-9a-fA-F]{7,40})[\"']?[\\t ]*(#[^\\r\\n]*)?\\r?$"
+      ],
+      "currentValueTemplate": "main",
+      "datasourceTemplate": "git-refs",
+      "depNameTemplate": "praetor-workflow-engine-pin",
+      "packageNameTemplate": "https://github.com/tekmora/praetor"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Which release of a hosted machine a job runs on is decided in the repository, not proposed.",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchDepTypes": [
+        "github-runner"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Non-major updates share one batch per manager, are proposed at any time and are merged by the bot on green checks; a major update stays its own proposal; a repository rule that names its own group keeps its own branch (a templated group name needs its own groupSlug).",
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "digest",
+        "pin",
+        "pinDigest"
+      ],
+      "groupName": "{{manager}} non-major",
+      "groupSlug": "{{{groupName}}}",
+      "automerge": true
+    },
+    {
+      "description": "Digest and pin updates mostly carry no release date, and their release age then never counts as met. The bot does not merge them and they get their own batch: one of them would hold back a whole batch.",
+      "matchUpdateTypes": [
+        "digest",
+        "pin",
+        "pinDigest"
+      ],
+      "automerge": false,
+      "groupName": "{{manager}} pins and digests",
+      "groupSlug": "{{{groupName}}}"
+    },
+    {
+      "description": "Digest and pin updates of own releases wait for no release age, so the bot merges them.",
+      "matchDatasources": [
+        "github-tags",
+        "github-releases",
+        "github-digest",
+        "github-release-attachments",
+        "go",
+        "npm"
+      ],
+      "matchUpdateTypes": [
+        "digest",
+        "pin",
+        "pinDigest"
+      ],
+      "matchPackageNames": [
+        "/^(github\\.com\\/|@)?(lusoris|cordanallm|golusoris|vmafx|tekmora|plurano|vidiko|jellysin|goph-arr)\\//i"
+      ],
+      "automerge": true
+    },
+    {
+      "description": "Digest and pin updates of own container images wait for no release age, so the bot merges them.",
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchUpdateTypes": [
+        "digest",
+        "pin",
+        "pinDigest"
+      ],
+      "matchPackageNames": [
+        "/^ghcr\\.io\\/(lusoris|cordanallm|golusoris|vmafx|tekmora|plurano|vidiko|jellysin|goph-arr)\\//i"
+      ],
+      "automerge": true
+    },
+    {
+      "description": "Forks of outside projects keep the release age, so the bot does not merge their undated digest and pin updates.",
+      "matchUpdateTypes": [
+        "digest",
+        "pin",
+        "pinDigest"
+      ],
+      "matchPackageNames": [
+        "/^(github\\.com\\/|ghcr\\.io\\/)?(lusoris\\/(llama-swap|controller-tools|hindsight|vulkan-validationlayers|helm-charts|paperclip|model_server|paperclip-aperture)|vmafx\\/netflix-vmaf-contributions)(\\/|$)/i"
+      ],
+      "automerge": false
+    },
+    {
+      "description": "Own GitHub releases wait for no release age and stay their own proposals at any time.",
+      "matchDatasources": [
+        "github-tags",
+        "github-releases",
+        "github-digest",
+        "github-release-attachments"
+      ],
+      "matchPackageNames": [
+        "/^(lusoris|cordanallm|golusoris|vmafx|tekmora|plurano|vidiko|jellysin|goph-arr)\\//i"
+      ],
+      "minimumReleaseAge": null,
+      "groupName": null,
+      "schedule": []
+    },
+    {
+      "description": "Own Go modules wait for no release age and stay their own proposals at any time.",
+      "matchDatasources": [
+        "go"
+      ],
+      "matchPackageNames": [
+        "/^github\\.com\\/(lusoris|cordanallm|golusoris|vmafx|tekmora|plurano|vidiko|jellysin|goph-arr)\\//i"
+      ],
+      "minimumReleaseAge": null,
+      "groupName": null,
+      "schedule": []
+    },
+    {
+      "description": "Own container images wait for no release age and stay their own proposals at any time.",
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchPackageNames": [
+        "/^ghcr\\.io\\/(lusoris|cordanallm|golusoris|vmafx|tekmora|plurano|vidiko|jellysin|goph-arr)\\//i"
+      ],
+      "minimumReleaseAge": null,
+      "groupName": null,
+      "schedule": []
+    },
+    {
+      "description": "praetor-managed engine: updates arrive in one coordinated adoption pull request",
+      "matchPackageNames": [
+        "github.com/cordanaLLM/praetor",
+        "github.com/cordanaLLM/praetor/**",
+        "github.com/cordanaLLM/praetor/cmd/standardsctl",
+        "cordanaLLM/praetor",
+        "cordanaLLM/praetor/**",
+        "tekmora/praetor",
+        "tekmora/praetor/**"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "The Praetor engine pin waits for no release age, stays its own proposal at any time and is not merged by the bot: green checks do not show that the repository was adopted again with that engine.",
+      "matchDatasources": [
+        "git-refs"
+      ],
+      "matchPackageNames": [
+        "/^https:\\/\\/github\\.com\\/(cordanallm|tekmora)\\/praetor(\\.git)?$/i"
+      ],
+      "automerge": false,
+      "minimumReleaseAge": null,
+      "groupName": null,
+      "schedule": []
+    },
+    {
+      "description": "Own npm packages wait for no release age and stay their own proposals at any time.",
+      "matchDatasources": [
+        "npm"
+      ],
+      "matchPackageNames": [
+        "/^@(lusoris|cordanallm|golusoris|vmafx|tekmora|plurano|vidiko|jellysin|goph-arr)\\//i"
+      ],
+      "minimumReleaseAge": null,
+      "groupName": null,
+      "schedule": []
+    },
+    {
+      "description": "Registry names reserved for documentation and tests (RFC 2606) are never looked up: no such registry exists, so each lookup only fails.",
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchPackageNames": [
+        "/^[^\\/]+\\.(example|invalid|test|localhost)(:[0-9]+)?\\//i",
+        "/^localhost(:[0-9]+)?\\//i",
+        "/^([^\\/]+\\.)?example\\.(com|net|org)(:[0-9]+)?\\//i"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Digest updates of outside container images wait for no release age, since a re-pushed tag restarts the age; without an age the bot does not merge them, so they get their own batch.",
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchUpdateTypes": [
+        "digest"
+      ],
+      "matchPackageNames": [
+        "!/^ghcr\\.io\\/(lusoris|cordanallm|golusoris|vmafx|tekmora|plurano|vidiko|jellysin|goph-arr)\\//i"
+      ],
+      "minimumReleaseAge": null,
+      "automerge": false,
+      "groupName": "{{manager}} image digests",
+      "groupSlug": "{{{groupName}}}",
+      "prBodyNotes": [
+        "Digest updates of container images wait for no release age because a re-pushed tag restarts the age, except digests of forks of outside projects, which keep three days."
+      ]
+    },
+    {
+      "description": "Forks of outside projects keep the three-day release age.",
+      "matchPackageNames": [
+        "/^(github\\.com\\/|ghcr\\.io\\/)?(lusoris\\/(llama-swap|controller-tools|hindsight|vulkan-validationlayers|helm-charts|paperclip|model_server|paperclip-aperture)|vmafx\\/netflix-vmaf-contributions)(\\/|$)/i"
+      ],
+      "minimumReleaseAge": "3 days"
+    },
+    {
+      "description": "praetor-managed files: praetorctl adopt writes them with their versions, which move with an engine release and not with a proposal of the bot",
+      "matchRepositories": [
+        "!tekmora/praetor"
+      ],
+      "matchFileNames": [
+        ".config/reuse/requirements.txt",
+        ".devcontainer/Dockerfile.praetor",
+        ".devcontainer/devcontainer.json",
+        ".github/workflows/praetor-api.yml",
+        ".github/workflows/praetor-docs.yml",
+        "tools/apicompat/gate/main.go",
+        "tools/figures/player.lock.json",
+        "tools/markdownlint/package-lock.json",
+        "tools/markdownlint/package.json"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "praetor-managed REUSE gate: the engine writes it and its versions move with an engine release; the plurano organisation's copy calls the shared licence workflow, whose commit the bot keeps current there",
+      "matchRepositories": [
+        "!plurano/*",
+        "!tekmora/praetor"
+      ],
+      "matchFileNames": [
+        ".github/workflows/reuse.yml"
+      ],
+      "enabled": false
+    }
+  ]
+}

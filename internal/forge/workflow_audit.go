@@ -252,16 +252,24 @@ func offlineWorkflowReason(pin util.PinnedAction, reason string) string {
 	return fmt.Sprintf("%s; only the engine pin %s (%s) can be checked offline", reason, entry.sha, entry.pinName)
 }
 
+// workflowAuditOf returns the audit around ctx, else one that reads through the opener of the process, or nil when neither
+// is there.
+func workflowAuditOf(ctx context.Context) *workflowAudit {
+	if audit, ok := ctx.Value(workflowAuditKey{}).(*workflowAudit); ok {
+		return audit
+	}
+	if open := processReader.Load(); open != nil {
+		return newWorkflowAudit(*open)
+	}
+	return nil
+}
+
 // auditCalledWorkflows binds lookups to the discovery deadline, including committed workflows.
 func auditCalledWorkflows(ctx context.Context, files []workflowFile) calledWorkflows {
 	called := newCalledWorkflows(files)
-	audit, ok := ctx.Value(workflowAuditKey{}).(*workflowAudit)
-	if !ok {
-		open := processReader.Load()
-		if open == nil {
-			return called
-		}
-		audit = newWorkflowAudit(*open)
+	audit := workflowAuditOf(ctx)
+	if audit == nil {
+		return called
 	}
 	called.offline = audit.open == nil
 	called.resolve = func(pin util.PinnedAction) (*workflowSpec, string) { return audit.resolve(ctx, pin) }
