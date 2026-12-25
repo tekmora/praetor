@@ -121,6 +121,14 @@ that reproduces its digest, as `TestRustfmtPriorTextsAreEarlierRenderings`
 template, whose earlier texts sit in `internal/flavor/testdata/ci-prior` with the data extension
 `flavor.CIWorkflowPriorExtension` (`.txt`), keeping frozen workflow bytes out of workflow analysis.
 
+A template whose body reads a fact from `Resolve` also lists the values of that fact in `Variants`:
+one `templates.Context` for each combination of the listed values, every other field left empty.
+Praetor renders each of them to know its own text again, so a file written before a fact of the
+repository changed still counts as unedited engine text, for example in the duplicate scan. A new
+fact without a variant fails `TestTemplateVariantsCoverEveryFact`
+(`internal/flavor/template_variants_test.go`). Free text has no variants, because no list can hold
+it: the owner, the repository name, the UI routes and the UI API pattern.
+
 A CI workflow template takes its trigger and draft handling from the hosted gate shape
 (`internal/ghworkflow/hostedgate.go`) through the template functions `hostedGateOn`,
 `hostedGateConcurrency`, `hostedGateDraftStep` and `hostedGateStepIf` (`templates/hostedgate.go`)
