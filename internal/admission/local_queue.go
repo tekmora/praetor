@@ -51,8 +51,10 @@ const (
 type localTicket struct {
 	dir, base string
 	session   string
-	parked    bool
-	unlock    func() error
+	// policy is what the waiter is admitted under, recorded beside the lease it gets (publishLeasePolicy).
+	policy *Policy
+	parked bool
+	unlock func() error
 }
 
 // name is the ticket's current file name.
@@ -294,9 +296,12 @@ func reserveInTurn(ctx context.Context, roots []*os.Root, limit int, ticket *loc
 	if !mayStart(limits, place, count) {
 		return count, place, nil, nil
 	}
-	_, release, err := createExecutorLease(ctx, localExecutor, roots[0], ticket.session)
+	name, release, err := createExecutorLease(ctx, localExecutor, roots[0], ticket.session)
 	if err != nil {
 		return 0, place, nil, err
+	}
+	if err := publishLeasePolicy(roots[0], name, ticket.policy); err != nil {
+		return 0, place, nil, errors.Join(err, release())
 	}
 	return count + 1, place, release, ctx.Err()
 }

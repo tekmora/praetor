@@ -1,0 +1,2 @@
+type: fixed
+title: "The race-detector stage of `praetorctl gate run` inside a step that `praetorctl admit` admitted on the workstation waits by that step's load limit and landing mark, and by the lower of its and the host's memory and swap bounds, instead of the host default. An admitted push therefore no longer waits by another, stricter limit while it holds a builder slot. If the admission of that step ends during the wait, the stage waits once more by the host default. The gate log says which limits applied"

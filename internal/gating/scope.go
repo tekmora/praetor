@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/admission"
+	"github.com/cordanaLLM/praetor/internal/sentinel"
 )
 
 const (
@@ -100,12 +101,30 @@ func waitRaceAdmission(ctx context.Context, cfg *stageConfig) error {
 		}
 		return nil
 	}
+	// The holder of the lease can end during the wait, and its slot goes to another step. Its limits count no longer then,
+	// so the stage waits once more, by the default.
+	for range 2 {
+		leased, err := waitRaceOnce(ctx, cfg)
+		if err != nil || !leased {
+			return err
+		}
+		if _, err := admission.InheritedLocalPolicy(ctx, os.Getenv(admission.LocalLeaseEnv)); err == nil {
+			return nil
+		}
+	}
+	return nil
+}
+
+// waitRaceOnce waits by the limits racePolicy finds and says whether they came from an admission lease.
+func waitRaceOnce(ctx context.Context, cfg *stageConfig) (bool, error) {
 	first, err := cfg.hostReaderFunc()(ctx)
 	if err != nil {
-		return fmt.Errorf("admission race: read the host: %w", err)
+		return false, fmt.Errorf("admission race: read the host: %w", err)
 	}
-	policy := admission.HostCappedPolicy(first)
-	policy.Landing = admission.LandingEnvironment()
+	policy, leased, err := racePolicy(ctx, cfg, first)
+	if err != nil {
+		return leased, err
+	}
 	maxWait := TestStageTimeout
 	if deadline, ok := ctx.Deadline(); ok {
 		if left := time.Until(deadline); left > 0 {
@@ -123,11 +142,37 @@ func waitRaceAdmission(ctx context.Context, cfg *stageConfig) error {
 	verdict, err := waiter.Wait(ctx, "race")
 	if err != nil {
 		if verdict.Reason != "" && !strings.Contains(err.Error(), verdict.Reason) {
-			return fmt.Errorf("admission race held (%s): %w", verdict.Reason, err)
+			return leased, fmt.Errorf("admission race held (%s): %w", verdict.Reason, err)
 		}
-		return fmt.Errorf("admission race: %w", err)
+		return leased, fmt.Errorf("admission race: %w", err)
 	}
-	return nil
+	return leased, nil
+}
+
+// racePolicy is what the race stage waits by. Inside an admitted local step it takes the limits that step was admitted
+// under, from the verified admission lease: without them an admitted push waits a second time, by another limit, while it
+// holds a builder slot. Everywhere else it is the default capped by the host. The log says which, and why; the second result
+// says whether a lease gave them.
+//
+// The other readers of that default take no lease's limits: the agent hook (internal/agenthook) judges a command before
+// any admission covers it and refuses instead of waiting, and a scheduled dogfood run (internal/dogfood) reports a held
+// host instead of waiting. Neither leaves a slot idle.
+func racePolicy(ctx context.Context, cfg *stageConfig, host sentinel.HostStats) (admission.Policy, bool, error) {
+	policy := admission.HostCappedPolicy(host)
+	policy.Landing = admission.LandingEnvironment()
+	outer, err := admission.InheritedLocalPolicy(ctx, os.Getenv(admission.LocalLeaseEnv))
+	leased := err == nil
+	var note string
+	if !leased {
+		note = "host default limits: " + strings.ReplaceAll(err.Error(), "\n", "; ")
+	} else {
+		policy = policy.Within(outer)
+		note = "limits of the admitted step it runs in: " + policy.LimitsText()
+	}
+	if _, err := fmt.Fprintf(cfg.admissionLogWriter(), "admission race: %s\n", note); err != nil {
+		return policy, leased, fmt.Errorf("admission race: write the log: %w", err)
+	}
+	return policy, leased, nil
 }
 
 // raceTestCommand builds the test execution command line and descriptive message, prefixing wrapper when set and wrapping in systemd-run if scoped.

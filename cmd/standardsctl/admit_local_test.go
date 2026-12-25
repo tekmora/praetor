@@ -80,6 +80,8 @@ func localBuilderFixture(t *testing.T, limit string) {
 	t.Setenv(localMarkerSetting, "")
 	t.Setenv(admitExecutorEnv, "")
 	t.Setenv(admitExecutorsEnv, "")
+	t.Setenv(admission.LandingEnv, "") // the gate of an admitted push hands both to its tests
+	t.Setenv(admission.PushLabelEnv, "")
 	admitStubTools(t)
 }
 
