@@ -893,7 +893,8 @@ with their command, so `git commit -m x 2>&1 | tail -n 1` passes while
 `TestEmittedEvasionCommitSegments`).
 
 Message and file operands (`-m`, `--message`, `-F`, `--file`, `-C`, `-c`, `--author`,
-`--date`, including attached values) and here-document bodies are data, excluded from
+`--date`, including attached values) of a direct Git command, and here-document bodies that only
+data programs receive ([below](#when-a-text-is-data)), are data, excluded from
 short-option matching. Both `git commit -m 'mention -n here'` and a `git commit -F -`
 here-document containing `-n` pass, unless the command holds a form that the rule also judges as
 it stands (below). Executable substitutions in those operands are still
@@ -930,7 +931,9 @@ The parser reads text as data in these forms:
 
 - a here-document whose delimiter is one bare word of letters, digits, `.`, `_` and `-`, the
   same word behind a backslash, or one quoted word without `$`, backquotes, quotes and
-  backslashes, with a closing line that is the same for every shell;
+  backslashes, with a closing line that is the same for every shell. Behind a bare delimiter a
+  line that ends in a backslash is joined with the next one before it is compared, as Bash does,
+  and a command behind that closing line is read as a command;
 - `$(...)`, `<(...)` and backquotes, but no here-document inside backquotes;
 - `$name` and `${name}`, also with a plain operand as in `${name:-value}`, and arithmetic of
   names, digits and `+ - * / %` in `$((...))` or `((...))`, with `=` in `((...))` alone;
@@ -960,11 +963,13 @@ with the guard on random commands, and `TestHeredocGuardOnlyAddsRefusals` compar
 the one before it.
 
 The short skip flag rule also preserves the read-only word exemption (#46) within each
-span. The skip variable rule applies that exemption to the whole command. Every other
-rule, and every operator rule, judges the whole command. The word exemption requires:
+span, a span's first command included. The skip variable rule applies that exemption to the
+whole command. Every other rule, and every operator rule, judges the whole command. The word
+exemption requires:
 
 - The read-only command follows a plain separator, `;`, `&&`, `||` or `|`, with nothing but
-  blanks (space, tab) between the separator and the command name.
+  blanks (space, tab) between the separator and the command name. For the short skip flag rule,
+  the start of a span counts as such a separator.
 - The command is `git log`, `git show`, `git status`, `git diff` or `git rev-parse` (also
   after `git --no-pager`), `head`, `tail`, `grep`, `wc`, or `sed` with `-n` as its first word.
 - The dropped words are made of letters, digits and `-_./:=@,+~*?` only. The first other
@@ -999,6 +1004,91 @@ exported shapes the rules keep refusing. It also pins the veto's word edges (a l
 start of the command, after a separator, after a hyphen and inside a longer word), so a
 changed anchor fails the replay in the Go policy, in praetor's own guard and in the emitted
 interceptor (`internal/agenthook/testdata/pre-tool/cases.json`).
+
+### When a text is data
+
+A shell runs whatever text it receives, so the rule takes a text as data only where it can name
+the receiver. Anything else is read as commands, with the same rules as a command typed
+directly.
+
+Quoted message and file operands are data when the command word is `git`, or a path to it,
+behind nothing but assignments, redirections and reserved words. Behind another program, such as
+`eval`, `sh -c`, `xargs`, `env -S`, `ssh`, `sudo`, `nice`, `timeout` or a wrapper the reader
+does not know, the words are judged as they stand. So are they when the command redefines
+`git`, also in the words of `eval` or `alias` or through `BASH_ALIASES`. A backslash at a line end is taken out before a word is read, so `cd r && \` followed by
+`git commit` on the next line is a direct Git command.
+
+A here-document is data when every program that can receive it is on the allow list:
+
+- the programs of its pipeline, of every substitution in their words and redirections, and of
+  every command around a substitution it stands in;
+- every program of the command, when the document stands inside or is piped into a group,
+  brace group, loop, condition, `case` or process substitution;
+- every program of the command, when the command defines a function, uses `alias`, `coproc`,
+  `exec`, `function` or `hash`, or has `eval` define, redirect or expand something.
+
+The list holds programs that take a text as data, such as `cat`, `tee`, `grep` and `jq`, `git`
+and `gh` behind the subcommands that read text (`git commit -F -`, `gh pr create
+--body-file -`), and `python`, `node`, `perl` and `ruby`, whose program is no shell text. An
+option that has a listed program run another one takes it off the list: `sort
+--compress-program`, `rg --pre`, `install --strip-program` and `git grep -O`, also cut short.
+`nice`, `timeout`, `env`, `nohup` and the other wrappers that hand their input on are looked
+through to the program they start; `env -S` is not. A shell, `source`, `ssh`, `sed`, `awk`,
+`xargs`, `kubectl`, any unknown name and a name built by a variable or substitution are not on
+the list. A document that no data program receives is read as commands; if it cannot be read as
+shell text, it is judged as it stands.
+
+This refuses some texts that are prose. A document for a program off the list is refused when it
+holds a sentence that reads like a commit with the skip flag, or with arguments the text does
+not hold, as in `git commit [options]` or `git commit $FLAGS`. The same holds for a document
+inside a loop or condition whose command also runs a program off the list, such as `make`.
+Write such a text with the client's file tool instead.
+
+`xargs` and `parallel` append their input to the command, so `git commit` or `git am` behind
+them, also in a `sh -c` script, refuses with the unknown-argument-list message. It passes when
+`--` ends the options behind a word that takes no value. With `xargs -I` or `-i` it passes only
+when the input goes into message and file operands, or behind such a `--`; `-L`, `-l`, and `-n`
+or `--max-args` above 1, give that mode up.
+
+#### A text inside a substitution
+
+A here-document inside `$(...)`, backquotes or a process substitution is data only where the
+whole substitution is one operand of:
+
+- `-m`, also bundled as in `-am` or attached as in `-m"$(...)"`, `--message`, `--body`,
+  `--notes` or `--title` of `git` or `gh`, with `$(...)` in double quotes;
+- `-F` of `git` or `gh`, with `<(...)`.
+
+Everywhere else the text is read as commands: a variable, `+=`, `export`, `declare`, `set --`,
+`printf -v`, an array, an argument of another program, `eval`. What a later command does with
+it is not looked at. A command that reads `$_` has no such place. A document inside backquotes
+is judged as it stands, and `git commit -F <(...)` stays refused for its unknown argument list.
+
+A text refused this way goes through a file: write it with the client's file tool, then use
+`git commit -F FILE` or `gh ... --body-file FILE`.
+
+These are not followed, so a skip flag in them passes:
+
+- a script or a pipe file that a command writes and a later part runs, as in
+  `cat > x.sh <<'EOF'` followed by `bash x.sh`, or through `mkfifo`;
+- a text that `git` or `gh` stores and a later command reads back and runs;
+- a shell that a program of another language starts, as with `os.system` in Python;
+- a command inside a quoted text that another program runs, where `xargs` supplies the flag, as
+  in `bash -c 'printf %s -n | xargs git commit'` or `env -S 'xargs git commit'`;
+- a function or alias that a sourced file or process substitution defines under the name of
+  `git` or of a listed program;
+- a flag in quotes or behind a backslash, as in `git commit "-n"`;
+- a word that a backslash at a line end cuts in two, as in `git com\` followed by `mit`.
+
+CI re-runs the commit checks on every pull request
+([commit checks CI re-runs](git-hooks.md#commit-checks-ci-re-runs)).
+
+`TestParityShellInputForms` and `TestEmittedEvasionShellInputForms` replay the forms of
+`internal/agenthook/testdata/shell-input/cases.json` against the Go rule, the guard and the
+adopted interceptor. `TestEmittedEvasionSegmentMutants` plants the defects that
+`internal/adopt/evasion_heredoc_test.go` and `evasion_hook_test.go` list, one at a time.
+`TestPythonGuardCarriesTheShellInputLists` holds the lists and patterns of the two readers equal,
+and `TestShellReaderLongCommandBound` bounds the reading of a long command.
 
 ### Where the rules live
 

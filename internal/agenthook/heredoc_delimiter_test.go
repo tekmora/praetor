@@ -153,7 +153,7 @@ func heredocReadCases() []heredocCase {
 		{"last text line of two backslashes", "cat <<EOF\nC\nx\\\\\nEOF", false},
 		{"text line with a parenthesis outside a substitution", "cat <<EOF\nEOFError (y)\nC\nEOF", false},
 		{"joined text lines", "cat <<EOF\nx\\\ny\nC\nEOF", false},
-		{"delimiter at the start of a text line", "x=$(cat <<EOF\nEOFx\nC\nEOF\n)", false},
+		{"delimiter at the start of a text line", "git commit -m \"$(cat <<EOF\nEOFx\nC\nEOF\n)\"", false},
 		{"plain parameters", "cat <<EOF\n${HOME} ${x:-y} \\${ z $5 it's\nC\nEOF", false},
 		{"function substitution in single quotes", "git commit -m '${ C; }'", false},
 		{"continued command line", "git commit \\\n  -F - <<EOF\nC\nEOF", false},
@@ -295,9 +295,20 @@ func TestParityHeredocRandomCommands(t *testing.T) {
 	}
 }
 
+// reportNewlyAllowed fails a command that was refused before and passes now. A command whose document can end on a joined line
+// is left out: Bash ends it there, and the guard before this reader waited for a physical line, so it judged what stands in the
+// document or refused the document as unterminated.
+func reportNewlyAllowed(t *testing.T, command string) {
+	t.Helper()
+	if strings.Contains(command, "EO\\\nF") || strings.Contains(command, "\\\nEOF") {
+		return
+	}
+	t.Errorf("refused before and allowed now: %q", command)
+}
+
 // TestHeredocGuardOnlyAddsRefusals: whatever the guard refused before it knew these forms, it refuses still. The two delimiters that it
-// reads now and could not before are left out. A form that the reader does not
-// know once ended its scan, and a flag in a variable or in an ANSI string behind it passed.
+// reads now and could not before are left out, and so is a refusal of a command with a joined closing line. A form that the reader does
+// not know once ended its scan, and a flag in a variable or in an ANSI string behind it passed.
 func TestHeredocGuardOnlyAddsRefusals(t *testing.T) {
 	random := rand.New(rand.NewPCG(20261223, 2))
 	flagged := []string{heredocFlagged, "F=-n; git commit -m x $F", "git commit -m x $'-n'", `git commit -m "${1:-a b}" $F`, "git commit -m x"}
@@ -310,7 +321,7 @@ func TestHeredocGuardOnlyAddsRefusals(t *testing.T) {
 	for i, command := range commands {
 		switch {
 		case !before[i] && now[i]:
-			t.Errorf("refused before and allowed now: %q", command)
+			reportNewlyAllowed(t, command)
 		case !before[i]:
 			kept++
 		case !now[i]:

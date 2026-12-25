@@ -515,7 +515,7 @@ func evasionSegmentMutants() []struct {
 // TestEmittedEvasionSegmentMutants proves both whole-command matching paths regress.
 func TestEmittedEvasionSegmentMutants(t *testing.T) {
 	python, fixed := emittedInterceptor(t)
-	for _, tc := range evasionSegmentMutants() {
+	for _, tc := range slices.Concat(evasionSegmentMutants(), evasionShellInputMutants(), evasionShellReviewMutants()) {
 		t.Run(tc.name, func(t *testing.T) {
 			rendered := buildBlockEvasionPY()
 			mutant := strings.Replace(rendered, tc.before, tc.after, 1)
@@ -697,6 +697,13 @@ func TestInterceptorPrefiltersMatchTheGoPolicy(t *testing.T) {
 	}
 	current := loadInterceptorModule(t, python, script)
 	previous := renderedModule(t, python, string(readFixtureDir(t, priorEvasionFixtures)["unfiltered-privilege.block_evasion.py"]))
+	// Since that rendering the skip flag rule names the way out in its refusal; nothing else differs.
+	skipFlag := agenthook.BuiltinRules()[1]
+	for i := range previous.Rules {
+		if previous.Rules[i][0] == skipFlag.Source {
+			previous.Rules[i][1] = skipFlag.RefusalPrefix()
+		}
+	}
 	if !reflect.DeepEqual(current.Rules, previous.Rules) {
 		t.Fatal("prefilter changed the rule text or refusals")
 	}

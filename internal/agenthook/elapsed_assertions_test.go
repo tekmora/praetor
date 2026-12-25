@@ -13,8 +13,10 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/testsupport"
@@ -27,8 +29,17 @@ func TestCorrelationElapsedAssertions(t *testing.T) {
 	if err != nil || len(paths) == 0 {
 		t.Fatalf("enumerate package tests: %v (%d paths)", err, len(paths))
 	}
-	// Exceptions are keyed by file:function and must explain why wall time is required.
-	allow := map[string]string{}
+	// Exceptions are keyed by file:function, explain why wall time is required and name the day they were added and expire.
+	allow := map[string]string{
+		"shell_consumers_test.go:TestShellReaderLongCommandBound": "a walk that rescans the words of a command shows only as time: " +
+			"the quadratic one took 81 s on this command, against a bound of 2 s, one minute under the race detector " +
+			"(category D, added 2026-12-25, expires 2027-04-24)",
+	}
+	for key, reason := range allow {
+		if err := timingExceptionLive(reason, time.Now()); err != nil {
+			t.Errorf("timing exception %s: %v", key, err)
+		}
+	}
 	for _, path := range paths {
 		findings, err := elapsedAssertions(ctx, path, nil, allow)
 		if err != nil {
@@ -38,6 +49,26 @@ func TestCorrelationElapsedAssertions(t *testing.T) {
 			t.Error(finding)
 		}
 	}
+}
+
+// timingExceptionDays reads the day an exception was added and the day it expires.
+var timingExceptionDays = regexp.MustCompile(`added (\d{4}-\d{2}-\d{2}), expires (\d{4}-\d{2}-\d{2})`)
+
+// timingExceptionLive refuses an exception without both days, one that ends before it begins and one past its last day.
+func timingExceptionLive(reason string, now time.Time) error {
+	found := timingExceptionDays.FindStringSubmatch(reason)
+	if found == nil {
+		return errors.New("name the day added and the day it expires")
+	}
+	added, addedErr := time.Parse(time.DateOnly, found[1])
+	expires, expiresErr := time.Parse(time.DateOnly, found[2])
+	if err := errors.Join(addedErr, expiresErr); err != nil {
+		return fmt.Errorf("unreadable day: %w", err)
+	}
+	if !added.Before(expires) || now.After(expires.AddDate(0, 0, 1)) {
+		return fmt.Errorf("expired on %s: renew it with a new reason or remove the exception", found[2])
+	}
+	return nil
 }
 
 // elapsedAssertions finds ordered elapsed-time comparisons controlling test failures.
@@ -249,6 +280,27 @@ func TestCorrelationElapsedAssertionsPlanted(t *testing.T) {
 	cancel()
 	if _, err := elapsedAssertions(canceled, path, nil, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled context did not fail closed: %v", err)
+	}
+}
+
+// TestTimingExceptionExpiry refuses an exception that is undated, reversed, unreadable or past its last day.
+func TestTimingExceptionExpiry(t *testing.T) {
+	day := time.Date(2027, 1, 10, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name, reason string
+		live         bool
+	}{
+		{"inside its days", "why, added 2027-01-01, expires 2027-01-11", true},
+		{"on its last day", "why, added 2027-01-01, expires 2027-01-10", true},
+		{"a day past", "why, added 2027-01-01, expires 2027-01-09", false},
+		{"no days", "why", false},
+		{"no expiry", "why, added 2027-01-01", false},
+		{"ends before it begins", "why, added 2027-02-01, expires 2027-01-20", false},
+		{"no such day", "why, added 2027-13-01, expires 2027-12-01", false},
+	} {
+		if err := timingExceptionLive(tc.reason, day); (err == nil) != tc.live {
+			t.Errorf("%s: error %v, want live %v", tc.name, err, tc.live)
+		}
 	}
 }
 

@@ -2,6 +2,7 @@ package agenthook
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -56,7 +57,7 @@ func builtinRule(rule BuiltinRule, message string) denyRule {
 	return denyRule{
 		pattern:        regexp.MustCompile(strings.ReplaceAll(rule.Source, `\s`, pythonSpace)),
 		source:         rule.Source,
-		prefix:         rulePrefix(rule.Invariant, message),
+		prefix:         rulePrefix(rule.Invariant, message+rule.wayOut()),
 		readOnlyExempt: rule.ReadOnlyExempt,
 		requiredAny:    slices.Clone(rule.RequiredAny),
 	}
@@ -69,7 +70,9 @@ func builtinRule(rule BuiltinRule, message string) denyRule {
 // compares its full refusal text with this package's for every case, so neither drifts.
 // The wording is caveman (internal register): the census rejects articles and copulas.
 const (
-	evasionMessage  = "verification evasion prohibited; commits, pushes and tool calls pass verification gates"
+	evasionMessage = "verification evasion prohibited; commits, pushes and tool calls pass verification gates"
+	// skipFlagWayOut follows a refusal that a text which only names the skip flag can cause.
+	skipFlagWayOut  = "; message naming such flag goes through file: git commit -F FILE, gh --body-file FILE"
 	topologyMessage = "adoption or needs target: workstation dev root; repositories live inside organization folders as leaf Git repositories"
 	operatorMessage = "command matches operator command policy"
 	// InvalidInputRefusal prefixes the refusal of hook input no dialect reads; the reason the
@@ -346,6 +349,8 @@ type shellDocument struct {
 	tabs         bool
 	owner, depth int
 	expandable   bool
+	// opener is the place of the << sign.
+	opener int
 }
 
 // shellSpan retains the raw exemption veto after message data has been masked.
@@ -354,11 +359,36 @@ type shellSpan struct {
 	veto bool
 }
 
-// shellInput distinguishes executable text from expandable here-document data.
+// shellKind is what a queued text is.
+type shellKind uint8
+
+const (
+	shellCommands   shellKind = iota // commands
+	shellExpansions                  // a here-document with expansions
+	shellRun                         // a document that a program can run
+)
+
+// shellInput is one text to scan.
 type shellInput struct {
-	text     string
-	document bool
+	text string
+	kind shellKind
 }
+
+// shellQueued is a text to scan and how many documents that a program runs stand around it.
+type shellQueued struct {
+	input shellInput
+	depth int
+}
+
+// shellBody is one document that the walk has read: its opener and the place of its text.
+type shellBody struct {
+	opener, start, end int
+	// expands says that the delimiter is bare, so the shell edits the text before its receiver reads it.
+	expands bool
+}
+
+// errShellUnknownArguments refuses a commit or am command whose arguments are not all in the text.
+var errShellUnknownArguments = errors.New("argument list unknown at scan time: write arguments literally or quote expansion")
 
 // shellSpans walks raw command bytes once, using a bounded stack rather than recursion.
 type shellSpans struct {
@@ -384,25 +414,38 @@ type shellSpans struct {
 	executionStart, executionDepth int
 	wordExecutions                 []string
 	nested                         []shellInput
+	// skeleton is the command with its texts blanked, bodies are the documents read, closing is where the last one ended.
+	skeleton []byte
+	bodies   []shellBody
+	closing  int
+	// spanWords are the words of the command being read, without redirected files.
+	spanWords []string
+	// direct says that git itself runs the subcommand.
+	direct bool
 }
 
 // newShellSpans starts a walk over command. holdsDocument is decided here, once: knownStart asks for it at every index and
 // array, and a search of the whole command at each one made the walk quadratic.
 func newShellSpans(command string) shellSpans {
 	return shellSpans{command: command, judged: []byte(command), wordStart: -1, executionStart: -1,
-		holdsDocument: strings.Contains(command, "<<")}
+		holdsDocument: strings.Contains(command, "<<"), skeleton: []byte(command)}
 }
 
 // commandSegments isolates short-flag scans; uncertain syntax retains the whole-command scan.
 func commandSegments(command string) ([]shellSpan, error) {
-	queue := []shellInput{{text: command}}
+	queue := []shellQueued{{input: shellInput{text: command}}}
+	seen := map[shellInput]bool{}
 	var parts []shellSpan
 	for i := 0; i < len(queue) && i <= len(command); i++ {
-		spans, nested, err := scanShellInput(queue[i])
+		spans, found, err := scanShellInput(queue[i].input)
 		if err != nil {
 			return nil, err
 		}
 		parts = append(parts, spans...)
+		nested, err := unreadShellInputs(seen, found, queue[i].depth)
+		if err != nil {
+			return nil, err
+		}
 		queue = append(queue, nested...)
 		if len(queue) > len(command)+1 {
 			return nil, fmt.Errorf("invalid shell command: executable span bound exceeded: %d", len(command)+1)
@@ -411,10 +454,46 @@ func commandSegments(command string) ([]shellSpan, error) {
 	return parts, nil
 }
 
+// unreadShellInputs queues the nested texts not queued yet; a document that a program runs is one level deeper.
+func unreadShellInputs(seen map[shellInput]bool, found []shellInput, depth int) ([]shellQueued, error) {
+	var nested []shellQueued
+	for _, input := range found {
+		if seen[input] {
+			continue
+		}
+		seen[input] = true
+		level := depth
+		if input.kind == shellRun {
+			level++
+		}
+		if level > shellNestingLimit {
+			return nil, fmt.Errorf("invalid shell command: document nesting bound exceeded: %d", shellNestingLimit)
+		}
+		nested = append(nested, shellQueued{input, level})
+	}
+	return nested, nil
+}
+
+// scanDocumentCommands reads a document that a program can run; a text that is no shell is judged as it stands.
+func scanDocumentCommands(text string) ([]shellSpan, []shellInput, error) {
+	spans, nested, err := scanCommandSpans(text)
+	switch {
+	case errors.Is(err, errShellUnknownArguments):
+		// The text may only name the skip flag: the refusal says where such a text goes.
+		return nil, nil, fmt.Errorf("%w%s", errShellUnknownArguments, skipFlagWayOut)
+	case err == nil:
+		return spans, nested, nil
+	}
+	return []shellSpan{{text, true}}, nil, nil
+}
+
 // scanShellInput chooses command parsing or executable extraction from document data.
 func scanShellInput(input shellInput) ([]shellSpan, []shellInput, error) {
-	if !input.document {
+	switch input.kind {
+	case shellCommands:
 		return scanCommandSpans(input.text)
+	case shellRun:
+		return scanDocumentCommands(input.text)
 	}
 	s := newShellSpans(input.text)
 	for s.position < len(s.command) {
@@ -473,7 +552,12 @@ func scanCommandSpans(command string) ([]shellSpan, []shellInput, error) {
 			return nil, nil, s.err
 		}
 	}
-	s.split(len(command), len(command))
+	return s.finish()
+}
+
+// finish closes the walk. It refuses what is left open and returns the spans to judge and the documents to read as commands.
+func (s *shellSpans) finish() ([]shellSpan, []shellInput, error) {
+	s.split(len(s.command), len(s.command))
 	if s.err != nil {
 		return nil, nil, s.err
 	}
@@ -486,7 +570,47 @@ func scanCommandSpans(command string) ([]shellSpan, []shellInput, error) {
 	if s.whole {
 		s.parts = []shellSpan{{string(s.judged), true}}
 	}
-	return append(s.parts, s.rawText()...), s.nested, nil
+	documents, err := s.documentCommands()
+	if err != nil {
+		return nil, nil, err
+	}
+	// Looked for in the skeleton: a message or a document that only names such a definition gives git no meaning.
+	s.raw = s.raw || shellRedefinesGit.Match(s.skeleton)
+	return append(s.parts, s.rawText()...), append(s.nested, documents...), nil
+}
+
+// documentCommands refuses an xargs that can feed a commit and returns the documents a program can run.
+func (s *shellSpans) documentCommands() ([]shellInput, error) {
+	joined := strings.ReplaceAll(s.command, "\\\n", "")
+	listing := slices.ContainsFunc(shellListed, func(name string) bool { return strings.Contains(joined, name) })
+	if len(s.bodies) == 0 && !listing {
+		return nil, nil
+	}
+	listed := newCommandList(s.command, s.skeleton)
+	s.raw = s.raw || listed.redefines
+	commits := func(text string) bool { return shellCommitPattern.MatchString(joinLineContinuations(text)) }
+	if listed.appends(commits) {
+		return nil, errShellUnknownArguments
+	}
+	var found []shellInput
+	for _, body := range s.bodies {
+		if !listed.readsData(body.opener) {
+			found = append(found, s.documentInputs(body)...)
+		}
+	}
+	return found, nil
+}
+
+// documentInputs are the readings of a document that a program can run: as written and, behind a bare delimiter, as its
+// receiver gets it.
+func (s *shellSpans) documentInputs(body shellBody) []shellInput {
+	text := s.command[body.start:body.end]
+	inputs := []shellInput{{text, shellRun}}
+	if body.expands && strings.Contains(text, `\`) {
+		unescaped := shellEscaped.ReplaceAllStringFunc(text, func(sign string) string { return strings.TrimPrefix(sign[1:], "\n") })
+		inputs = append(inputs, shellInput{strings.ReplaceAll(unescaped, `\-`, "-"), shellRun})
+	}
+	return inputs
 }
 
 // top returns the innermost quote or substitution terminator, or zero outside constructs.
@@ -514,6 +638,7 @@ func (s *shellSpans) quotedStep() (bool, bool) {
 	case '\\':
 		s.uncertain = true
 		s.joinedLine()
+		s.blankEscape()
 		s.position += 2
 		if s.position > len(s.command) {
 			s.err = fmt.Errorf("invalid shell command: trailing escape")
@@ -537,6 +662,16 @@ func (s *shellSpans) quotedStep() (bool, bool) {
 		}
 	}
 	return false, true
+}
+
+// blankEscape takes an escaped byte out of the skeleton. A joined line is no sign and no blank: it is marked, and the list
+// of commands puts the word together.
+func (s *shellSpans) blankEscape() {
+	mark := byte('_')
+	if strings.HasPrefix(s.command[s.position:], "\\\n") {
+		mark = 0
+	}
+	s.blank(s.position, s.position+2, mark)
 }
 
 // joinedLine knows a joined line behind a blank or in quotes; elsewhere it can build an operator.
@@ -585,6 +720,7 @@ func (s *shellSpans) step() bool {
 	}
 	if s.top() == '"' {
 		s.uncertain = s.uncertain || s.command[s.position] == '\n'
+		s.blank(s.position, s.position+1, '_')
 		s.position++
 		return true
 	}
@@ -644,10 +780,15 @@ func (s *shellSpans) finishWord(end int) {
 	if s.wordStart < 0 {
 		return
 	}
+	if !s.skipJoinedLines(end) {
+		s.wordStart = -1
+		return
+	}
 	word := s.command[s.wordStart:end]
 	s.enterGitCommand(word, end)
 	data := s.nextData || s.redirectData
 	s.maskWord(word, end)
+	s.noteWord(word, end)
 	s.commandWordSeen = s.commandWordSeen || !s.redirectData
 	for _, execution := range s.wordExecutions {
 		s.nested = append(s.nested, shellInput{text: execution})
@@ -658,6 +799,15 @@ func (s *shellSpans) finishWord(end int) {
 	s.wordStart, s.executionStart = -1, -1
 	s.wordExpansion, s.wordSplitting, s.redirectData = false, false, false
 	s.wordExecutions = nil
+}
+
+// skipJoinedLines moves the start of the word behind the joined lines in front of it: a backslash at a line end joins the
+// lines before words are read. It reports false where no word is left: joined lines alone, or a blank in front of a redirection.
+func (s *shellSpans) skipJoinedLines(end int) bool {
+	for s.wordStart+2 <= end && strings.HasPrefix(s.command[s.wordStart:end], "\\\n") {
+		s.wordStart += 2
+	}
+	return s.wordStart < end
 }
 
 // maskWord excludes data while retaining splitting after the command word, before any subcommand.
@@ -671,13 +821,25 @@ func (s *shellSpans) maskWord(word string, end int) {
 	s.argumentsUncertain = s.argumentsUncertain || s.commandWordSeen && s.wordSplitting
 }
 
+// noteWord keeps the words of the command, without redirected files and descriptor numbers.
+func (s *shellSpans) noteWord(word string, end int) {
+	descriptor := allDigits(word) && end < len(s.command) && strings.IndexByte("<>", s.command[end]) >= 0
+	if !s.redirectData && !descriptor && (len(s.spanWords) > 0 || !shellPrefixWord(word)) {
+		s.spanWords = append(s.spanWords, word)
+	}
+}
+
 // enterGitCommand identifies the first Git subcommand before interpreting its operands.
 func (s *shellSpans) enterGitCommand(word string, end int) {
 	if s.gitCommand != "" || word != "commit" && word != "am" {
 		return
 	}
+	if slices.Contains(shellReaders, shellProgramName(s.spanWords)) {
+		return
+	}
 	if shellCommitPattern.MatchString(joinLineContinuations(s.command[s.start:end])) {
 		s.gitCommand = word
+		s.direct = strings.TrimLeft(shellProgramName(s.spanWords), `\`) == "git"
 	}
 }
 
@@ -686,7 +848,8 @@ func (s *shellSpans) dataOffset(word string) int {
 	if s.nextData || s.redirectData {
 		return 0
 	}
-	if s.gitCommand != "commit" {
+	// Behind another program, as eval or a wrapper, the quoted words can be commands.
+	if s.gitCommand != "commit" || !s.direct {
 		return -1
 	}
 	option := shellDataOptionPattern.FindString(word)
@@ -701,6 +864,13 @@ func (s *shellSpans) dataOffset(word string) int {
 func (s *shellSpans) mask(start, end int) {
 	for i := start; i < end; i++ {
 		s.judged[i] = ' '
+	}
+}
+
+// blank takes a text that is no shell syntax out of the skeleton.
+func (s *shellSpans) blank(start, end int, mark byte) {
+	for i := start; i < end && i < len(s.skeleton); i++ {
+		s.skeleton[i] = mark
 	}
 }
 
@@ -797,6 +967,7 @@ func (s *shellSpans) comment() bool {
 	// A backquote can end the substitution around the comment.
 	s.raw = s.raw || slices.Contains(s.stack, '`') && strings.Contains(s.command[s.position:end], "`")
 	s.mask(s.position, end)
+	s.blank(s.position, end, ' ')
 	s.uncertain = s.uncertain || len(s.stack) > 0
 	s.position = end
 	return true
@@ -806,9 +977,11 @@ func (s *shellSpans) comment() bool {
 func (s *shellSpans) documentData(document shellDocument, start int) {
 	body := s.command[start:s.position]
 	s.mask(start, s.position)
+	s.blank(start, s.position, ' ')
+	s.bodies = append(s.bodies, shellBody{document.opener, start, s.closing, document.expandable})
 	if document.expandable && strings.ContainsAny(body, "$`") {
 		s.wordExpansion = true
-		s.nested = append(s.nested, shellInput{text: body, document: true})
+		s.nested = append(s.nested, shellInput{text: body, kind: shellExpansions})
 	}
 }
 
@@ -832,6 +1005,7 @@ func (s *shellSpans) singleQuote() bool {
 		return false
 	}
 	s.uncertain = s.uncertain || strings.ContainsAny(s.command[s.position:s.position+end+2], "\r\n")
+	s.blank(s.position+1, s.position+end+1, '_')
 	s.position += end + 2
 	return true
 }
@@ -840,11 +1014,13 @@ func (s *shellSpans) singleQuote() bool {
 func (s *shellSpans) split(end, next int) {
 	s.finishWord(end)
 	if s.gitCommand != "" && s.argumentsUncertain && len(s.stack) == 0 {
-		s.err = fmt.Errorf("argument list unknown at scan time: write arguments literally or quote expansion")
+		s.err = errShellUnknownArguments
 		return
 	}
 	part := string(s.judged[s.start:end])
-	s.whole = s.whole || s.uncertain && shellCommitPattern.MatchString(joinLineContinuations(part))
+	if !slices.Contains(shellReaders, shellProgramName(s.spanWords)) {
+		s.whole = s.whole || s.uncertain && shellCommitPattern.MatchString(joinLineContinuations(part))
+	}
 	s.parts = append(s.parts, shellSpan{part, readOnlyVetoPattern.MatchString(s.command[s.start:end])})
 	s.start = next
 	s.uncertain = false
@@ -852,6 +1028,7 @@ func (s *shellSpans) split(end, next int) {
 	s.argumentsUncertain = false
 	s.commandWordSeen = false
 	s.gitCommand = ""
+	s.spanWords = nil
 }
 
 // redirection retains descriptor duplication and document openers in their owning span.
@@ -885,7 +1062,7 @@ func (s *shellSpans) hereDocument(rest string) bool {
 		s.err = fmt.Errorf("invalid shell command: pending here-document bound exceeded: %d", shellNestingLimit)
 		return false
 	}
-	s.documents = append(s.documents, shellDocument{delimiter, opener[1] == "-", len(s.parts), len(s.stack), !quoted})
+	s.documents = append(s.documents, shellDocument{delimiter, opener[1] == "-", len(s.parts), len(s.stack), !quoted, s.position})
 	s.position += len(opener[0]) + width
 	return true
 }
@@ -899,6 +1076,9 @@ func (s *shellSpans) newline() bool {
 	s.position++
 	if depth == 0 {
 		s.split(s.position-1, s.position)
+		if s.err != nil {
+			return false
+		}
 	}
 	remaining := make([]shellDocument, 0, len(s.documents))
 	for _, document := range s.documents {
@@ -929,22 +1109,26 @@ func (s *shellSpans) documentWaits(depth int) bool {
 	return waits
 }
 
-// documentEnds compares a body line with the delimiter and doubts an end that not all shells read alike. A bare delimiter also closes on a line
-// joined over a backslash, and Bash ends a document inside a substitution at a line with a parenthesis behind the delimiter.
+// documentEnds compares a logical line with the delimiter and doubts an end that not all shells read alike. Behind a bare delimiter Bash joins
+// a line that ends in a backslash before it compares; behind a quoted one the joined line is the line itself. Bash also ends a document inside
+// a substitution at a line with a parenthesis behind the delimiter.
 func (s *shellSpans) documentEnds(line, joined string, document shellDocument) bool {
 	if document.tabs {
 		line, joined = strings.TrimLeft(line, "\t"), strings.TrimLeft(joined, "\t")
 	}
 	early := slices.Contains(s.stack, ')') && strings.HasPrefix(joined, document.delimiter) && strings.Contains(joined, ")")
 	s.raw = s.raw || early || (line == document.delimiter) != (joined == document.delimiter)
-	return line == document.delimiter
+	return joined == document.delimiter
 }
 
 // documentBody consumes at most shellHereLineLimit lines, including closing delimiters.
 func (s *shellSpans) documentBody(document shellDocument) bool {
-	joined := ""
+	joined, goesOn := "", false
 	for s.hereLines < shellHereLineLimit && s.position < len(s.command) {
 		s.hereLines++
+		if !goesOn { // the closing line starts where its logical line starts
+			s.closing = s.position
+		}
 		rest := s.command[s.position:]
 		line, _, found := strings.Cut(rest, "\n")
 		s.position += len(line)
@@ -955,7 +1139,8 @@ func (s *shellSpans) documentBody(document shellDocument) bool {
 		if s.documentEnds(line, joined, document) {
 			return true
 		}
-		if document.expandable && util.EndsWithUnescapedBackslash(line) {
+		goesOn = document.expandable && util.EndsWithUnescapedBackslash(line)
+		if goesOn {
 			joined = joined[:len(joined)-1]
 		} else {
 			joined = ""
@@ -976,7 +1161,8 @@ func (r denyRule) matchesCommand(text string, segments []shellSpan) bool {
 	for _, segment := range segments {
 		text := segment.text
 		if !segment.veto {
-			text = withoutReadOnlyWords(text)
+			// A command starts here, as behind a separator: a read-only one keeps its words.
+			text = withoutReadOnlyWords(";" + text)
 		}
 		if strings.Contains(text, "-") && r.matches(strings.ReplaceAll(joinLineContinuations(text), "\n", " ")) {
 			return true
@@ -1011,7 +1197,20 @@ func (r BuiltinRule) RefusalPrefix() string {
 	if !ok {
 		return ""
 	}
-	return rulePrefix(r.Invariant, message)
+	return rulePrefix(r.Invariant, message+r.wayOut())
+}
+
+// SkipFlag reports the rule of the short skip flag, whose refusal names the way out for a text that only names the flag.
+func (r BuiltinRule) SkipFlag() bool {
+	return r.Source == shortSkipFlagRule
+}
+
+// wayOut is what the refusal of the rule adds to the message of its invariant.
+func (r BuiltinRule) wayOut() string {
+	if r.SkipFlag() {
+		return skipFlagWayOut
+	}
+	return ""
 }
 
 // BuiltinRules returns the engine's built-in command rules in evaluation order, evasion
