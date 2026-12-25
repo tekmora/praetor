@@ -73,35 +73,28 @@ func compileSampleFixture(t *testing.T) (string, string, *CompileResult) {
 	return dir, source, res
 }
 
+// slowTargetWrite is the time a run has to leave for one target. On a busy Windows runner whole runs
+// took 10.9 and 12.3 seconds and ended at the former 10-second budget (#1518).
+const slowTargetWrite = 12 * time.Second
+
+// TestTranspilerWriteOutputsSlowWithinBound reads the time a target gets from its context. It used to
+// wait and write a real file inside a bound scaled down to 600 ms, and a busy Windows runner reached
+// that bound.
 func TestTranspilerWriteOutputsSlowWithinBound(t *testing.T) {
-	// Scale the production bound and a 12-second target write by 100. The old
-	// 10-second budget (100ms scaled) expires on .windsurfrules; the publish-sized
-	// budget completes and verifies. Other targets skip disk inside the bound
-	// because real runner disk time (Windows spent the 480ms margin on other files,
-	// PR #1568 run 40080898893, 2026-10-24) would consume the budget before
-	// .windsurfrules completes, the same reason documented on deadlineCaseBound. An
-	// initial unbounded pass populates all targets so Verify checks them.
 	dir, source, res := compileSampleFixture(t)
-	if err := NewTranspiler().WriteOutputs(res, dir); err != nil {
-		t.Fatal(err)
-	}
 	tr := NewTranspiler()
-	tr.Bound = DefaultAgentBound / 100
+	var left time.Duration
 	tr.writeTarget = func(ctx context.Context, root, rel string, data []byte) error {
-		if rel != ".windsurfrules" {
-			return nil
-		}
-		timer := time.NewTimer(120 * time.Millisecond)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			return ctx.Err()
+		if deadline, ok := ctx.Deadline(); ok && rel == ".windsurfrules" {
+			left = time.Until(deadline)
 		}
 		return writeConfinedText(ctx, root, rel, data)
 	}
 	if err := tr.WriteOutputs(res, dir); err != nil {
-		t.Fatalf("scaled 12s target write exceeded bound %s: %v", tr.Bound, err)
+		t.Fatal(err)
+	}
+	if left < slowTargetWrite {
+		t.Fatalf("target .windsurfrules has %s of bound %s left; a slow write needs %s", left, tr.bound(), slowTargetWrite)
 	}
 	if err := tr.Verify(source, dir); err != nil {
 		t.Fatalf("verify written outputs: %v", err)
