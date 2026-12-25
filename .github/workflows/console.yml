@@ -37,7 +37,7 @@ jobs:
       run:
         working-directory: console
     steps:
-      # The hosted gate's draft step (see the verify job in ci.yml).
+      # The hosted gate's draft step (see the harness job in ci.yml).
       - name: Stop on a draft pull request
         if: github.event.pull_request.draft == true
         shell: bash

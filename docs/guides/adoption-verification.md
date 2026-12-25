@@ -2128,9 +2128,11 @@ unpinned receipt verifiers reject missing or mismatched scoped reasons.
 
 Without this flag, `gate run` keeps `go test -race ./...` for every tracked Go
 module. `--race-packages=./...` explicitly selects the whole root module; explicit
-pre-push scopes apply only to that module. CI's `Full Verification Harness Gate`
-in `.github/workflows/ci.yml` invokes `make verify-all`; its `test` target in
-`Makefile` still runs the full `./...` race suite and supplies no scope flag.
+pre-push scopes apply only to that module. The engine's CI supplies no scope flag and
+still runs the full race suite, in parts: `Full Verification Harness Gate` in
+`.github/workflows/ci.yml` invokes `make verify-all` over every package but two, and
+the race shards run those two
+([the standards gate in CI](contributing.md#the-standards-gate-in-ci)).
 The executable cases live in `internal/gating/race_packages_test.go`,
 `internal/lockdown/race_packages_test.go`, and
 `.config/lefthook/scripts/test_race_packages.py`.

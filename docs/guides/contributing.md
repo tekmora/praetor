@@ -134,6 +134,31 @@ Contributors who installed `@nizos/probity` globally on their `PATH` may substit
      `Platform Neutrality (Windows)`, `Documentation Governance`, and
      `Go Vulnerability & AST Security Scan`.
 
+### The standards gate in CI
+
+`Standards & Invariant Verification Gate` is the required check of `.github/workflows/ci.yml`. It
+runs no test itself. It fails unless all of its parts succeeded, and a part that failed, was
+cancelled or did not run turns it red (`TestCIGateFailsOnEveryPart` in
+`internal/forge/ci_shard_gate_test.go`).
+
+| Job | Runs |
+| :--- | :--- |
+| `harness` | `make verify-all` over every package but the sharded ones, and the governance steps |
+| `race-shard` | the race tests of the sharded packages, split into shards (`make test-shard`) |
+| `coverage` | the test count check and the 65% statement-coverage floor (`make test-shard-check`) |
+
+The sharded packages are `./cmd/standardsctl` and `./internal/adopt` (`SHARDED_TEST_PACKAGES` in
+the `Makefile`): their race tests outgrew the 30 minutes `go test` allows one package on one
+runner. Nothing changes locally: `make test` and `make verify-all` run every package.
+
+No list of test names is kept. Each shard asks `go test -list` for the tests, fuzz tests and
+examples of those packages, sorts the names and takes every Nth one (`tools/testshard`). The
+`coverage` job then fails unless every listed test passed or skipped in exactly one shard. To
+change the number of shards, edit the `shard:` matrix of `race-shard`; nothing else names it.
+
+A documentation-only change still starts every part. Each part skips its heavy steps after the
+CI filter, so the gate reads success without running the suite.
+
 ## Renovate pull requests
 
 A Renovate pull request is not merged as opened. The landing pipeline takes each one over on a
@@ -147,7 +172,7 @@ account `renovate[bot]` opened it. Each of these jobs leads its condition with
 
 | Workflow | Job skipped on a Renovate pull request |
 | :--- | :--- |
-| `.github/workflows/ci.yml` | `Standards & Invariant Verification Gate`, `Documentation Preset Builds` |
+| `.github/workflows/ci.yml` | `Standards & Invariant Verification Gate` with its parts ([above](#the-standards-gate-in-ci)), `Documentation Preset Builds` |
 | `.github/workflows/portability.yml` | the three `Platform Neutrality` legs |
 | `.github/workflows/security.yml` | `Go Vulnerability & AST Security Scan` |
 | `.github/workflows/pages.yml` | `Build Documentation Site (canonical repository only)` |

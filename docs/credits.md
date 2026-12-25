@@ -193,11 +193,12 @@ whose use names a template.
 | [actions/cache](https://github.com/actions/cache) | Workflows; Go CI templates | action, used by CI | MIT |
 | [actions/checkout](https://github.com/actions/checkout) | Workflows; every CI template | action, used by CI | MIT |
 | [actions/deploy-pages](https://github.com/actions/deploy-pages) | Workflows | action, used by CI | MIT |
+| [actions/download-artifact](https://github.com/actions/download-artifact) | Workflows; test results and coverage profiles of the CI shards | action, used by CI | MIT |
 | [actions/setup-go](https://github.com/actions/setup-go) | Workflows; Go CI templates | action, used by CI | MIT |
 | [actions/setup-java](https://github.com/actions/setup-java) | JVM CI template | action, integrated | MIT |
 | [actions/setup-node](https://github.com/actions/setup-node) | Workflows; Node CI template | action, used by CI | MIT |
 | [actions/setup-python](https://github.com/actions/setup-python) | Workflows | action, used by CI | MIT |
-| [actions/upload-artifact](https://github.com/actions/upload-artifact) | Workflows; per-test timing files of the portability matrix | action, used by CI | MIT |
+| [actions/upload-artifact](https://github.com/actions/upload-artifact) | Workflows; test results and coverage profiles between CI jobs, per-test timing files of the portability matrix | action, used by CI | MIT |
 | [actions/upload-pages-artifact](https://github.com/actions/upload-pages-artifact) | Workflows | action, used by CI | MIT |
 | [anchore/sbom-action](https://github.com/anchore/sbom-action) | Workflows: installs Syft | action, used by CI | Apache-2.0 |
 | [Azure/setup-helm](https://github.com/Azure/setup-helm) | Workflows: installs Helm | action, used by CI | MIT |

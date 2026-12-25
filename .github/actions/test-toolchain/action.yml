@@ -1,0 +1,109 @@
+name: Test toolchain
+description: >
+  The tools the Go tests and make verify-all call. The harness job and the race shards both take
+  this one definition, so a shard cannot run with fewer tools than the harness and skip a test.
+  The job checks the repository out, sets up Go and restores the Go caches before it.
+
+inputs:
+  image:
+    description: The runner image the go-cache step keyed its caches on, for the wheel cache key.
+    required: true
+  heavy:
+    description: '"true" when the run takes the heavy gates: ci filter did not skip them, or it is a push.'
+    required: true
+  node:
+    description: '"true" when the run needs Node: a heavy run, or a documentation change.'
+    required: true
+  security:
+    description: '"true" when the run needs the security scanners.'
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Setup Node Toolchain
+      if: inputs.node == 'true'
+      uses: actions/setup-node@v7
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: |
+          editors/vscode/package-lock.json
+          tools/figures/package-lock.json
+          tools/markdownlint/package-lock.json
+
+    # tools/go/go.mod is the one version source for the security scanners (Renovate keeps
+    # it current); the Makefile runs them through `go tool` from the same file, and the
+    # installed binaries serve the hook self-tests that call gosec from PATH.
+    - name: Install Security Toolchains (govulncheck & gosec)
+      if: inputs.security == 'true'
+      shell: bash
+      run: go install -modfile=tools/go/go.mod golang.org/x/vuln/cmd/govulncheck github.com/securego/gosec/v2/cmd/gosec
+
+    - name: Install Pinned Git Hook Toolchain
+      if: inputs.heavy == 'true'
+      shell: bash
+      run: |
+        go install -C tools/lefthook github.com/evilmartians/lefthook/v2
+        lefthook version
+
+    # Pinned, not inherited. The semgrep venv here and the docs-drift check, the commit hook
+    # re-run, the MkDocs install and the shard report of the calling jobs run `python3`, and
+    # without this the interpreter is whatever the runner image ships: ubuntu-24.04 shipped 3.12
+    # and ubuntu-26.04 ships 3.14.4, so the OS bump alone changed them all. It also takes the
+    # mkdocs `pip install` off a PEP-668 system interpreter. Unconditional because those steps
+    # are gated on different conditions. Keep it equal to the setup-python version pages.yml and
+    # portability.yml pin.
+    - name: Setup Python Toolchain
+      id: python
+      uses: actions/setup-python@v7
+      with:
+        python-version: '3.14'
+
+    # The venv itself is not cached: it embeds absolute paths and a Python patch bump
+    # would restore a broken one. The wheel cache is what the install time actually goes
+    # on, and it is keyed on the pinned requirements, so it is exact rather than rolling.
+    #
+    # The key carries the resolved interpreter version because runner.os is the literal
+    # "Linux" on every Ubuntu image: without it an entry populated under 3.12 restores
+    # onto a 3.14 job and hands it wheels built for the wrong ABI tag. It carries the
+    # runner image for the same reason the Go keys do, read off the go-cache action's
+    # own output rather than resolved a second time here: a wheel built against the
+    # 24.04 C library must not restore onto 26.04.
+    - name: Restore Python Wheel Cache
+      if: inputs.heavy == 'true'
+      uses: actions/cache@v6
+      with:
+        path: ~/.cache/pip
+        key: praetor-pip-${{ runner.os }}-${{ inputs.image }}-py${{ steps.python.outputs.python-version }}-${{ hashFiles('.config/semgrep/requirements.txt', '.config/hook-lint/requirements.txt') }}
+        restore-keys: |
+          praetor-pip-${{ runner.os }}-${{ inputs.image }}-py${{ steps.python.outputs.python-version }}-
+
+    - name: Install Pinned HISS Rule Test Engine
+      if: inputs.heavy == 'true'
+      shell: bash
+      run: |
+        python3 -m venv "$RUNNER_TEMP/praetor-semgrep"
+        "$RUNNER_TEMP/praetor-semgrep/bin/python" -m pip install -r .config/semgrep/requirements.txt
+        echo "$RUNNER_TEMP/praetor-semgrep/bin" >> "$GITHUB_PATH"
+
+    # make hooks-lint (part of verify-all) lints the canonical hook sources with the
+    # tools from this hash-locked lock. The venv stays off PATH so its packages cannot
+    # shadow another step's python3; PRAETOR_HOOK_LINT_BIN points the gate at it and makes a
+    # missing or mismatched tool fail the gate instead of skipping it.
+    - name: Install Pinned Hook Lint Toolchain
+      shell: bash
+      run: |
+        python3 -m venv "$RUNNER_TEMP/praetor-hook-lint"
+        "$RUNNER_TEMP/praetor-hook-lint/bin/python" -m pip install --require-hashes -r .config/hook-lint/requirements.txt
+        echo "PRAETOR_HOOK_LINT_BIN=$RUNNER_TEMP/praetor-hook-lint/bin" >> "$GITHUB_ENV"
+
+    - name: Install Pinned Go Hook Lint Tools
+      if: inputs.heavy == 'true'
+      shell: bash
+      run: |
+        # gofumpt and shfmt join the venv's bin directory from tools/go/go.mod, the one version
+        # source for Go tools (Renovate keeps it current); ruff comes from the hash lock above.
+        # scripts/test_emitted_hook_lint.py fails instead of skipping any tool that is missing
+        # or not the pinned version while PRAETOR_HOOK_LINT_BIN is set.
+        GOBIN="$RUNNER_TEMP/praetor-hook-lint/bin" go install -modfile=tools/go/go.mod mvdan.cc/gofumpt mvdan.cc/sh/v3/cmd/shfmt

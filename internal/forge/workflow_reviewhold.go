@@ -11,12 +11,19 @@ import (
 	"github.com/cordanaLLM/praetor/internal/ghworkflow"
 )
 
-// aggregateResultStart skips a canonical leading hold or refuses an absent required barrier.
+// aggregateResultStart skips a canonical leading hold or draft step, or refuses an absent required
+// barrier. The hosted gate's draft step (beginsWithDraftStep) fails the job on a draft and is
+// skipped otherwise, so it leaves what the result steps do unchanged; with it, the required check
+// an aggregate reports carries the draft annotation the checkpoint planner reads as draft pending.
 func aggregateResultStart(spec *workflowSpec, job *workflowJob) (int, bool) {
 	if canonicalReviewHoldStep(&job.Steps[0]) {
 		return 1, true
 	}
-	return 0, !aggregateNeedsReviewHold(spec, job)
+	start := 0
+	if beginsWithDraftStep(job) {
+		start = 1
+	}
+	return start, !aggregateNeedsReviewHold(spec, job)
 }
 
 // canonicalReviewHoldStep accepts only the shared renderer's barrier, without execution overrides.

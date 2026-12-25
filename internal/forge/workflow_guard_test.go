@@ -285,12 +285,13 @@ func TestPortabilityFollowsTheRepositoryVariable(t *testing.T) {
 }
 
 // renovateSkippingJobs are the engine's pull request jobs that lead their condition with
-// renovateBranchSkip, keyed "<workflow>/<job id>": Go tests, the Platform Neutrality legs, the
-// preset builds, the security scan and the documentation site. Every other job of a pull request
-// workflow keeps running on a Renovate branch, the DCO and REUSE gate included, and the
-// portability stated-reason job runs there because its condition negates the matrix's.
+// renovateBranchSkip, keyed "<workflow>/<job id>": the parts of the standards gate and the gate
+// over them, the Platform Neutrality legs, the preset builds, the security scan and the
+// documentation site. Every other job of a pull request workflow keeps running on a Renovate
+// branch, the DCO and REUSE gate included, and the portability stated-reason job runs there
+// because its condition negates the matrix's.
 var renovateSkippingJobs = []string{
-	"ci.yml/docs-presets", "ci.yml/verify", "pages.yml/build",
+	"ci.yml/coverage", "ci.yml/docs-presets", "ci.yml/harness", "ci.yml/race-shard", "ci.yml/verify", "pages.yml/build",
 	"portability.yml/harness", "portability.yml/review-gate", "portability.yml/windows",
 	"security.yml/security",
 }
@@ -326,8 +327,8 @@ func renovateSkipConditions(t *testing.T, workflows map[string][]byte) map[strin
 
 // Positive: exactly the heavy pull request jobs skip a Renovate branch. Negative: the DCO and
 // REUSE gate, the configuration validation and the documentation governance gate do not.
-// Boundary: every skipping job stays a required context, and the stated-reason job does not
-// become one.
+// Boundary: every skipping check stays a required context (the parts of the standards gate report
+// through the gate), and the stated-reason job does not become one.
 func TestRenovateBranchesSkipOnlyTheHeavyPullRequestJobs(t *testing.T) {
 	workflows, identity := engineWorkflows(t)
 	got := slices.Sorted(maps.Keys(renovateSkipConditions(t, workflows)))
@@ -1039,9 +1040,9 @@ func TestVerifyJobRunsDocsAuditOnRunDocs(t *testing.T) {
 	if err := yaml.Unmarshal(workflows["ci.yml"], &spec); err != nil {
 		t.Fatalf("parse ci.yml: %v", err)
 	}
-	verify := spec.Jobs["verify"]
-	if gap := docsAuditConditionGap(verify); gap != "" {
-		t.Fatalf("verify job: %s", gap)
+	harness := spec.Jobs["harness"]
+	if gap := docsAuditConditionGap(harness); gap != "" {
+		t.Fatalf("harness job: %s", gap)
 	}
 
 	cases := []struct {

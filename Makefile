@@ -21,6 +21,17 @@ TEST_COVERPROFILE ?=
 TEST_PACKAGES = $(shell go list ./...)$(if $(filter-out 0,$(.SHELLSTATUS)),$(error go list failed while selecting test packages))
 # Only compiled test binaries enter the shared sandbox namespace; the Go tool stays outside.
 GO_TEST := go run "$(CURDIR)/cmd/standardsctl" go test
+# The packages whose race tests outgrew one CI runner. There the race-shard jobs run their tests
+# (test-shard) and the harness job runs verify-all over every other package (TEST_PACKAGES set to
+# harness-test-packages). Both read these names, so what the harness leaves out the shards run.
+# Everywhere else make test and make verify-all run every package.
+SHARDED_CLI_PACKAGE := ./cmd/standardsctl
+SHARDED_ADOPT_PACKAGE := ./internal/adopt
+SHARDED_TEST_PACKAGES := $(SHARDED_CLI_PACKAGE) $(SHARDED_ADOPT_PACKAGE)
+# One shard of those tests, and the check over the results of all shards (tools/testshard).
+TEST_SHARD :=
+TEST_SHARDS :=
+TEST_SHARD_DIR :=
 
 all: build
 
@@ -49,6 +60,31 @@ ifneq ($(TEST_COVERPROFILE),)
 else
 	PRAETOR_NATIVE_FIXTURE_GATE=$(NATIVE_FIXTURE_SCOPE) $(GO_TEST) -v -race -timeout 30m $(TEST_PACKAGES)
 endif
+
+# The import paths of every package but the sharded ones, for the harness job.
+.PHONY: harness-test-packages
+harness-test-packages:
+	@echo $(filter-out $(shell go list $(SHARDED_TEST_PACKAGES))$(if $(filter-out 0,$(.SHELLSTATUS)),$(error go list failed for the sharded test packages)),$(TEST_PACKAGES))
+
+# The same race run as test, for the names of one shard. The results stay in TEST_SHARD_DIR for
+# test-shard-check; print_test_output.py prints them into the log, where no line of a test is read
+# as a workflow command. The go test line names each sharded package: the test-timeout audit
+# reads it word for word.
+.PHONY: test-shard test-shard-check
+test-shard:
+	$(if $(TEST_SHARD_DIR),,$(error TEST_SHARD_DIR names no directory for the shard results))
+	set -e; \
+		pattern=$$(go run ./tools/testshard plan -race -shard=$(TEST_SHARD) -shards=$(TEST_SHARDS) $(SHARDED_TEST_PACKAGES)); \
+		events="$(TEST_SHARD_DIR)/events-shard-$(TEST_SHARD).json"; status=0; \
+		profile="$(TEST_SHARD_DIR)/coverage-shard-$(TEST_SHARD).out"; \
+		$(GO_TEST) -json -race -timeout 30m -covermode=atomic -coverprofile="$$profile" -run "$$pattern" $(SHARDED_CLI_PACKAGE) $(SHARDED_ADOPT_PACKAGE) > "$$events" || status=$$?; \
+		python3 -B scripts/print_test_output.py "$$events"; \
+		exit $$status
+
+# Fails unless the shards ran every test go test -list names exactly once, then writes their
+# profiles and the harness profile (TEST_SHARD_DIR/coverage-harness.out) into TEST_COVERPROFILE.
+test-shard-check:
+	go run ./tools/testshard check -race -dir="$(TEST_SHARD_DIR)" -profile="$(TEST_COVERPROFILE)" $(SHARDED_TEST_PACKAGES)
 
 stress:
 	$(GO_TEST) -v -race ./internal/stress/...

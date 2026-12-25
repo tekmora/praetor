@@ -55,7 +55,7 @@ downloads:
   - id: "github.com/golangci/golangci-lint"
     path: ".config/lefthook/scripts/checks.py"
   - id: "github.com/evilmartians/lefthook"
-    path: ".github/workflows/ci.yml"
+    path: ".github/actions/test-toolchain/action.yml"
   - id: "helm"
     path: ".github/workflows/release-binaries.yml"
   - id: "nodejs.org"
@@ -735,7 +735,7 @@ entries:
     license: "MIT"
     use: "Workflows; Go CI templates"
     paths:
-      - ".github/workflows/ci.yml"
+      - ".github/actions/test-toolchain/action.yml"
       - "templates/go/ci-go.yml.tmpl"
     packages:
       - "action:actions/cache"
@@ -762,6 +762,17 @@ entries:
       - ".github/workflows/pages.yml"
     packages:
       - "action:actions/deploy-pages"
+  - name: "actions/download-artifact"
+    url: "https://github.com/actions/download-artifact"
+    section: "actions"
+    kind: "action"
+    relation: "used by CI"
+    license: "MIT"
+    use: "Workflows; test results and coverage profiles of the CI shards"
+    paths:
+      - ".github/workflows/ci.yml"
+    packages:
+      - "action:actions/download-artifact"
   - name: "actions/setup-go"
     url: "https://github.com/actions/setup-go"
     section: "actions"
@@ -793,6 +804,7 @@ entries:
     license: "MIT"
     use: "Workflows; Node CI template"
     paths:
+      - ".github/actions/test-toolchain/action.yml"
       - ".github/workflows/ci.yml"
       - "templates/node/ci-node.yml.tmpl"
     packages:
@@ -805,6 +817,7 @@ entries:
     license: "MIT"
     use: "Workflows"
     paths:
+      - ".github/actions/test-toolchain/action.yml"
       - ".github/workflows/ci.yml"
     packages:
       - "action:actions/setup-python"
@@ -814,8 +827,9 @@ entries:
     kind: "action"
     relation: "used by CI"
     license: "MIT"
-    use: "Workflows; per-test timing files of the portability matrix"
+    use: "Workflows; test results and coverage profiles between CI jobs, per-test timing files of the portability matrix"
     paths:
+      - ".github/workflows/ci.yml"
       - ".github/workflows/portability.yml"
     packages:
       - "action:actions/upload-artifact"
@@ -1573,7 +1587,7 @@ entries:
     use: "Git hooks; CI and the cloud session bootstrap build the tool of `tools/lefthook/go.mod`"
     paths:
       - "lefthook.yml"
-      - ".github/workflows/ci.yml"
+      - ".github/actions/test-toolchain/action.yml"
       - "tools/lefthook/go.mod"
       - ".config/agent/hooks/cloud_bootstrap.py"
     packages:

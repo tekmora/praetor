@@ -41,7 +41,7 @@ rules:
     evidence: [workflow:praetor-api.yml#api-compatibility, forge:required_checks]
   - id: HISS-15
     class: ci-gate
-    evidence: [workflow:ci.yml#verify, forge:required_checks]
+    evidence: [workflow:ci.yml#coverage, forge:required_checks]
   - id: HISS-16
     class: hook
     evidence: [hook:pre-commit.staged-checks, forge:required_checks]
@@ -50,7 +50,7 @@ rules:
     evidence: [hook:agent-state-stop.state-verify]
   - id: HISS-18
     class: ci-gate
-    evidence: [workflow:ci.yml#verify]
+    evidence: [workflow:ci.yml#harness]
   - id: HISS-19
     class: ci-gate
     evidence: [make:dedupe]
@@ -86,7 +86,7 @@ rules:
     evidence: [hook:agent-state-stop.state-verify]
   - id: AGENTS-OP-11
     class: ci-gate
-    evidence: [workflow:ci.yml#verify]
+    evidence: [workflow:ci.yml#harness]
   - id: AGENTS-OP-12
     class: hook
     evidence: [hook:commit-msg.message-policy]
