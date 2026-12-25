@@ -250,6 +250,9 @@ var priorDigests = map[string]string{
 	"87f7cc9faa643eef8a86740b5f57f25ca8d9f2d68b7ebc0394bb63c25f3cdef1": Directory + "/verify.mjs",
 	// Outgoing review-round text; fixture: verify.review-round2.mjs.txt.
 	"e76683cb6512305e74558ed38288570a653e1e093338cb3999428c0633c26971": Directory + "/verify.mjs",
+	// package.json and package-lock.json on parse5 8.0.1 before the 8.1.1 update (GHSA-wp8c-jm64-5g84).
+	"154815f5ca6f8328f4d73a473ae27717042ea71c0e2faeadb81fe6f4e8aa1624": Directory + "/package.json",
+	"d17327f29300200731db5c52e6b25bf776cd4c5ff618851eb40621fd19fb0cf7": Directory + "/package-lock.json",
 }
 
 var assetNames = [...]string{
