@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -18,6 +20,7 @@ import (
 	"github.com/cordanaLLM/praetor/internal/dedupe"
 	"github.com/cordanaLLM/praetor/internal/testsupport"
 	"github.com/cordanaLLM/praetor/internal/util"
+	"github.com/cordanaLLM/praetor/tools/secrets"
 )
 
 func TestScanRepo_Positive_DuplicatesAndSprawl(t *testing.T) {
@@ -235,6 +238,34 @@ func TestScanRepo_Boundary_ManagedAssetIsExempt(t *testing.T) {
 	}
 	if len(report.SprawlItems) == 0 || report.Passed {
 		t.Fatal("a file beside the managed asset was exempt too")
+	}
+}
+
+// TestScanRepo_Boundary_SecretsGate limits direct git execution to the emitted gate files.
+func TestScanRepo_Boundary_SecretsGate(t *testing.T) {
+	const source = `package main
+import ("context"; "os/exec")
+func walk(ctx context.Context) { _ = exec.CommandContext(ctx, "git", "rev-list", "HEAD") }
+`
+	dir := t.TempDir()
+	writeFile(t, dir, "go.mod", "module github.com/cordanaLLM/praetor\n")
+	writeFile(t, dir, secrets.Directory+"/"+secrets.GateFile, source)
+	report, err := dedupe.ScanRepo(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report.Passed || len(report.SprawlItems) != 0 {
+		t.Fatalf("emitted secrets gate reported sprawl: %+v", report.SprawlItems)
+	}
+
+	const sibling = secrets.Directory + "/gate/other.go"
+	writeFile(t, dir, sibling, source)
+	report, err = dedupe.ScanRepo(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Passed || len(report.SprawlItems) != 1 || report.SprawlItems[0].File != sibling {
+		t.Fatalf("want a single git finding in %s, got %+v", sibling, report.SprawlItems)
 	}
 }
 
@@ -813,11 +844,19 @@ func TestCadenceRejectsLinkedStateDirectory(t *testing.T) {
 	}
 }
 
-// golangciConfig is the slice of .golangci.yml this package's advice has to agree with:
-// linters.settings.forbidigo.forbid, where each entry carries the pattern it forbids, the
-// package the symbol comes from, and the message golangci-lint prints instead.
+// golangciConfig holds the build tags, forbidden calls and exclusions mirrored by the sprawl tests.
 type golangciConfig struct {
+	Run struct {
+		BuildTags []string `yaml:"build-tags"`
+	} `yaml:"run"`
 	Linters struct {
+		Exclusions struct {
+			Rules []struct {
+				Path    string   `yaml:"path"`
+				Text    string   `yaml:"text"`
+				Linters []string `yaml:"linters"`
+			} `yaml:"rules"`
+		} `yaml:"exclusions"`
 		Settings struct {
 			Forbidigo struct {
 				Forbid []struct {
@@ -844,9 +883,8 @@ func auditedHelpers(advice string) []string {
 	return names
 }
 
-// forbiddenExecMessage returns the forbidigo message .golangci.yml prints for a direct
-// os/exec constructor, and reports whether the rule is still there at all.
-func forbiddenExecMessage(t *testing.T) (string, bool) {
+// readGolangciConfig loads the repository lint rules for the sprawl parity checks.
+func readGolangciConfig(t *testing.T) golangciConfig {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join("..", "..", ".golangci.yml"))
 	if err != nil {
@@ -856,6 +894,35 @@ func forbiddenExecMessage(t *testing.T) (string, bool) {
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		t.Fatalf("parse .golangci.yml: %v", err)
 	}
+	return cfg
+}
+
+// TestSecretsGateForbidigoMatchesAssets pins the lint tag and exact paths to the emitted inventory.
+func TestSecretsGateForbidigoMatchesAssets(t *testing.T) {
+	cfg := readGolangciConfig(t)
+	if !slices.Contains(cfg.Run.BuildTags, secrets.BuildTag) {
+		t.Errorf("golangci-lint must build the gate with tag %s", secrets.BuildTag)
+	}
+	paths := secrets.AssetPaths()
+	for i := 0; i < len(paths) && i < secrets.MaxAssets; i++ {
+		paths[i] = regexp.QuoteMeta(paths[i])
+	}
+	want := "^(" + strings.Join(paths, "|") + ")$"
+	rules := cfg.Linters.Exclusions.Rules
+	for i := 0; i < len(rules) && i < 4096; i++ {
+		rule := rules[i]
+		if rule.Path == want && rule.Text == `exec\.CommandContext` && slices.Equal(rule.Linters, []string{"forbidigo"}) {
+			return
+		}
+	}
+	t.Fatalf("missing forbidigo exclusion for exec.CommandContext at %s", want)
+}
+
+// forbiddenExecMessage returns the forbidigo message .golangci.yml prints for a direct
+// os/exec constructor, and reports whether the rule is still there at all.
+func forbiddenExecMessage(t *testing.T) (string, bool) {
+	t.Helper()
+	cfg := readGolangciConfig(t)
 	for _, rule := range cfg.Linters.Settings.Forbidigo.Forbid {
 		if strings.Contains(rule.Pkg, "os/exec") && strings.Contains(rule.Pattern, "Command") {
 			return rule.Msg, true

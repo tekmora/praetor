@@ -21,6 +21,8 @@ import (
 	"github.com/cordanaLLM/praetor/internal/ghworkflow"
 	"github.com/cordanaLLM/praetor/internal/govuln"
 	"github.com/cordanaLLM/praetor/internal/testsupport"
+	"github.com/cordanaLLM/praetor/internal/util"
+	"github.com/cordanaLLM/praetor/tools/secrets"
 )
 
 // govulnStream reads one of govulncheck v1.8.0's recorded streams (internal/govuln/testdata/scan).
@@ -127,7 +129,7 @@ func TestSecurityGovuln_Positive_CoveredAdvisoryPasses(t *testing.T) {
 		`"timestamp": "` + yesterday + `", "version": 1, "statements": [{"vulnerability": {"name": "GO-2022-1059"}, ` +
 		`"status": "not_affected", "justification": "vulnerable_code_not_present", "impact_statement": "No package of it is built."}]}`
 	path := filepath.Join(dir, "security", "vex", "go.openvex.json")
-	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+	if err := util.MkdirSecure(filepath.Dir(path), util.SecureDirPerm); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, []byte(vex), 0o600); err != nil {
@@ -167,20 +169,21 @@ func TestSecurityGovuln_Positive_EmptyModuleSkips(t *testing.T) {
 	}
 }
 
+// seedTrackedMultiModule tracks the root and nested modules and leaves the tools module untracked.
 func seedTrackedMultiModule(t *testing.T, dir string) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.test/root\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	subDir := filepath.Join(dir, "sub")
-	if err := os.MkdirAll(subDir, 0o750); err != nil {
+	if err := util.MkdirSecure(subDir, util.SecureDirPerm); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(subDir, "go.mod"), []byte("module example.test/root/sub\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	toolsDir := filepath.Join(dir, "tools", "go")
-	if err := os.MkdirAll(toolsDir, 0o750); err != nil {
+	if err := util.MkdirSecure(toolsDir, util.SecureDirPerm); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(toolsDir, "go.mod"), []byte("module example.test/tools\n"), 0o600); err != nil {
@@ -194,6 +197,7 @@ func seedTrackedMultiModule(t *testing.T, dir string) {
 	}
 }
 
+// seedVEXDocument gives both modules a current statement for the fixture advisory.
 func seedVEXDocument(t *testing.T, dir string) {
 	t.Helper()
 	yesterday := time.Now().UTC().Add(-24 * time.Hour).Format(time.RFC3339)
@@ -202,7 +206,7 @@ func seedVEXDocument(t *testing.T, dir string) {
 		`"status": "not_affected", "justification": "vulnerable_code_not_present", "impact_statement": "No package built."}]}`
 	for _, sub := range []string{"", "sub"} {
 		path := filepath.Join(dir, sub, "security", "vex", "go.openvex.json")
-		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		if err := util.MkdirSecure(filepath.Dir(path), util.SecureDirPerm); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(path, []byte(vex), 0o600); err != nil {
@@ -498,19 +502,11 @@ func checkAdoptWorkflowResolvedGo(t *testing.T, file string, wantCalls int) {
 	}
 }
 
+// TestSecuritySecrets_Negative_FindingExitsThree checks that a blocking finding prints its commit and rule and exits 3.
 func TestSecuritySecrets_Negative_FindingExitsThree(t *testing.T) {
-	dir := t.TempDir()
+	dir := secrets.BuildCleanRepo(t)
 	reportJSON := `[{"RuleID":"generic-api-key","File":"creds.py","StartLine":1,"Commit":"1122334455667788990011223344556677889900","Fingerprint":"fp1"}]`
-	run := func(_ context.Context, _ string, _ string, args ...string) (string, error) {
-		for i := 0; i < len(args); i++ {
-			if args[i] == "--report-path" && i+1 < len(args) {
-				if writeErr := os.WriteFile(args[i+1], []byte(reportJSON), 0o600); writeErr != nil {
-					return "", writeErr
-				}
-			}
-		}
-		return "", errors.New("exit status 1")
-	}
+	run := stubSecretsReportRunner(t, reportJSON, secrets.ScannerExit(1))
 	var stdout, stderr bytes.Buffer
 	err := dispatchSecurity([]string{"secrets", "--path=" + dir}, run, &stdout, &stderr)
 	if exitCode(err) != secretsFindingExit {
@@ -524,18 +520,10 @@ func TestSecuritySecrets_Negative_FindingExitsThree(t *testing.T) {
 	}
 }
 
+// TestSecuritySecrets_Positive_CleanPasses checks that an empty report exits zero with a clean history summary.
 func TestSecuritySecrets_Positive_CleanPasses(t *testing.T) {
-	dir := t.TempDir()
-	run := func(_ context.Context, _ string, _ string, args ...string) (string, error) {
-		for i := 0; i < len(args); i++ {
-			if args[i] == "--report-path" && i+1 < len(args) {
-				if writeErr := os.WriteFile(args[i+1], []byte("[]"), 0o600); writeErr != nil {
-					return "", writeErr
-				}
-			}
-		}
-		return "", nil
-	}
+	dir := secrets.BuildCleanRepo(t)
+	run := stubSecretsReportRunner(t, "[]", nil)
 	var stdout, stderr bytes.Buffer
 	err := dispatchSecurity([]string{"secrets", "--path=" + dir}, run, &stdout, &stderr)
 	if err != nil || exitCode(err) != 0 {
@@ -543,6 +531,18 @@ func TestSecuritySecrets_Positive_CleanPasses(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "secrets: PASS: zero secret findings in history") {
 		t.Errorf("stdout does not report PASS summary: %s", stdout.String())
+	}
+}
+
+// TestSecuritySecrets_MissingCanary requires a specific failure even when the scanner exits zero.
+func TestSecuritySecrets_MissingCanary(t *testing.T) {
+	dir := secrets.BuildCleanRepo(t)
+	bin := testsupport.BuildFakeGitleaks(t, t.TempDir())
+	var stdout, stderr bytes.Buffer
+	err := dispatchSecurity([]string{"secrets", "--path=" + dir, "--", bin}, util.RunCommand, &stdout, &stderr)
+	if exitCode(err) != secretsIncompleteExit || stdout.Len() != 0 ||
+		!strings.Contains(stderr.String(), "secrets: no verdict: incomplete scan: synthetic generic-api-key canary not found") {
+		t.Fatalf("missing canary: exit %d, stdout %q, stderr %q", exitCode(err), stdout.String(), stderr.String())
 	}
 }
 
@@ -560,24 +560,69 @@ func TestSecuritySecrets_Negative_UsageErrorExitsTwo(t *testing.T) {
 	}
 }
 
-func stubSecretsReportRunner(jsonText string, runErr error) govuln.Runner {
-	return func(_ context.Context, _, _ string, args ...string) (string, error) {
-		for i := 0; i < len(args); i++ {
-			if args[i] == "--report-path" && i+1 < len(args) {
-				if err := os.WriteFile(args[i+1], []byte(jsonText), 0o600); err != nil {
-					return "", err
-				}
-			}
+// stubSecretsReportRunner supplies fixture findings after a real history walk.
+func stubSecretsReportRunner(t *testing.T, jsonText string, runErr error) govuln.Runner {
+	t.Helper()
+	bin := secrets.BuildHistoryScanner(t, t.TempDir(), jsonText)
+	return func(ctx context.Context, dir, _ string, args ...string) (string, error) {
+		out, err := util.RunCommand(ctx, dir, bin, args...)
+		if err != nil {
+			return out, err
 		}
-		return "", runErr
+		return out, runErr
 	}
 }
 
+// TestSecuritySecrets_BaselineRefusal keeps the original file intact even with an increase rationale.
+func TestSecuritySecrets_BaselineRefusal(t *testing.T) {
+	// The history walk must succeed before Git can fail to read a missing original blob.
+	dir := secrets.BuildCleanRepo(t)
+	head, err := util.RunGit(t.Context(), dir, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = ":creds.py:generic-api-key:3"
+	for _, tc := range []struct {
+		name, dir, fingerprint, reason string
+	}{
+		{"missing commit", secrets.BuildCleanRepo(t), strings.Repeat("a", 40) + key, "outside the scanned history"},
+		{"unknown fingerprint", secrets.BuildCleanRepo(t), "opaque-fingerprint", "without a commit ID"},
+		{"git failure", dir, head + key, "git cat-file blob"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := []string{"secrets", "--path=" + tc.dir, "--record-baseline", "--reason=accepted"}
+			finding := fmt.Sprintf(`[{"RuleID":"generic-api-key","File":"creds.py","StartLine":3,"Fingerprint":%q}]`, tc.fingerprint)
+			var stdout, stderr bytes.Buffer
+			if err := dispatchSecurity(args, stubSecretsReportRunner(t, finding, secrets.ScannerExit(1)), &stdout, &stderr); err != nil {
+				t.Fatalf("seed baseline: %v: %s", err, stderr.String())
+			}
+			path := filepath.Join(tc.dir, ".standards-baseline.json")
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stdout.Reset()
+			stderr.Reset()
+			err = dispatchSecurity(args, stubSecretsReportRunner(t, "[]", nil), &stdout, &stderr)
+			if exitCode(err) != secretsIncompleteExit || stdout.Len() != 0 ||
+				!strings.Contains(stderr.String(), tc.fingerprint) || !strings.Contains(stderr.String(), tc.reason) {
+				t.Errorf("re-record: exit %d, stdout %q, stderr %q", exitCode(err), stdout.String(), stderr.String())
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("baseline changed or unreadable after refusal: %v", err)
+			}
+		})
+	}
+}
+
+// TestSecuritySecrets_BaselineLifecycle_3D checks that recording omits secret text and enforces the baseline on later scans.
 func TestSecuritySecrets_BaselineLifecycle_3D(t *testing.T) {
-	dir := t.TempDir()
+	dir := secrets.BuildCleanRepo(t)
 	oneFinding := `[{"RuleID":"generic-api-key","File":"creds.py","StartLine":3,"Commit":"aaaa","Secret":"SYNTH-REDACT-ME","Match":"KEY=SYNTH-REDACT-ME","Fingerprint":"synth-fp-1"}]`
 	var stdout, stderr bytes.Buffer
-	err := dispatchSecurity([]string{"secrets", "--path=" + dir, "--record-baseline"}, stubSecretsReportRunner(oneFinding, errors.New("exit 1")), &stdout, &stderr)
+	run := stubSecretsReportRunner(t, oneFinding, secrets.ScannerExit(1))
+	err := dispatchSecurity([]string{"secrets", "--path=" + dir, "--record-baseline"}, run, &stdout, &stderr)
 	if err != nil || exitCode(err) != 0 {
 		t.Fatalf("initial record failed: err=%v stderr=%s", err, stderr.String())
 	}
@@ -588,32 +633,34 @@ func TestSecuritySecrets_BaselineLifecycle_3D(t *testing.T) {
 	if strings.Contains(string(raw), "SYNTH-REDACT-ME") {
 		t.Fatalf("secret leaked into baseline: %s", string(raw))
 	}
-	assertSecuritySecretsBaselineVerdicts(t, dir, oneFinding, stubSecretsReportRunner)
+	assertSecuritySecretsBaselineVerdicts(t, dir, run)
 }
 
-func assertSecuritySecretsBaselineVerdicts(t *testing.T, dir, oneFinding string, runReport func(string, error) govuln.Runner) {
+// assertSecuritySecretsBaselineVerdicts checks matching and stale entries and requires a reason for increases.
+func assertSecuritySecretsBaselineVerdicts(t *testing.T, dir string, run govuln.Runner) {
 	t.Helper()
 	var stdout, stderr bytes.Buffer
-	err := dispatchSecurity([]string{"secrets", "--path=" + dir}, runReport(oneFinding, errors.New("exit 1")), &stdout, &stderr)
+	err := dispatchSecurity([]string{"secrets", "--path=" + dir}, run, &stdout, &stderr)
 	if err != nil || !strings.Contains(stdout.String(), "secrets: PASS: zero blocking secret findings (1 baselined)") {
 		t.Fatalf("baselined check failed: err=%v stdout=%q stderr=%q", err, stdout.String(), stderr.String())
 	}
 	stdout.Reset()
 	stderr.Reset()
-	err = dispatchSecurity([]string{"secrets", "--path=" + dir}, runReport("[]", nil), &stdout, &stderr)
+	err = dispatchSecurity([]string{"secrets", "--path=" + dir}, stubSecretsReportRunner(t, "[]", nil), &stdout, &stderr)
 	if err != nil || !strings.Contains(stdout.String(), "secrets: stale baseline entry: creds.py:3 [generic-api-key] (synth-fp-1)") {
 		t.Fatalf("stale check failed: err=%v stdout=%q stderr=%q", err, stdout.String(), stderr.String())
 	}
 	twoFindings := `[{"RuleID":"generic-api-key","File":"creds.py","StartLine":3,"Commit":"aaaa","Fingerprint":"synth-fp-1"},{"RuleID":"aws-access-token","File":"b.py","StartLine":8,"Commit":"bbbb","Fingerprint":"synth-fp-2"}]`
 	stdout.Reset()
 	stderr.Reset()
-	err = dispatchSecurity([]string{"secrets", "--path=" + dir, "--record-baseline"}, runReport(twoFindings, errors.New("exit 1")), &stdout, &stderr)
+	increased := stubSecretsReportRunner(t, twoFindings, secrets.ScannerExit(1))
+	err = dispatchSecurity([]string{"secrets", "--path=" + dir, "--record-baseline"}, increased, &stdout, &stderr)
 	if exitCode(err) != secretsIncompleteExit {
 		t.Fatalf("record increase without reason: exit=%d, want %d", exitCode(err), secretsIncompleteExit)
 	}
 	stdout.Reset()
 	stderr.Reset()
-	err = dispatchSecurity([]string{"secrets", "--path=" + dir, "--record-baseline", "--reason=accepted"}, runReport(twoFindings, errors.New("exit 1")), &stdout, &stderr)
+	err = dispatchSecurity([]string{"secrets", "--path=" + dir, "--record-baseline", "--reason=accepted"}, increased, &stdout, &stderr)
 	if err != nil || !strings.Contains(stdout.String(), "secrets: recorded 2 HISS-12 finding(s)") {
 		t.Fatalf("record increase with reason failed: err=%v stdout=%q stderr=%q", err, stdout.String(), stderr.String())
 	}

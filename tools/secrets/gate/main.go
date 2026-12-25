@@ -24,13 +24,8 @@ import (
 )
 
 const (
-	scanTimeout   = 12 * time.Minute // full history of every ref; see secretscan.ScanTimeout
-	defaultConfig = ".gitleaks.toml"
-	// logOpts reads full history and merge commits (#1237). Order
-	// engine-secretscan-foreign-remote-refs-20261025: read only the repository's
-	// own refs (branches, tags, origin); --all walked refs of other remotes.
-	logOpts = "--full-history --branches --tags --remotes=origin -m"
-
+	scanTimeout    = 12 * time.Minute // full history of every ref; see secretscan.ScanTimeout
+	defaultConfig  = ".gitleaks.toml"
 	exitPass       = 0
 	exitIncomplete = 2
 	exitFinding    = 3
@@ -41,6 +36,7 @@ func main() {
 	os.Exit(exitCode)
 }
 
+// runGate parses the gate options and reports the verdict for the selected repository.
 func runGate(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("secrets-gate", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -55,8 +51,7 @@ func runGate(args []string, stdout, stderr io.Writer) int {
 
 	entries, err := loadEnvironmentExceptions(time.Now())
 	if err != nil {
-		fmt.Fprintf(stderr, "secrets gate: invalid exceptions: %v\n", err)
-		return exitIncomplete
+		return writeGateStatus(stderr, exitIncomplete, "secrets gate: invalid exceptions: %v\n", err)
 	}
 
 	cfg := *configPath
@@ -69,8 +64,7 @@ func runGate(args []string, stdout, stderr io.Writer) int {
 
 	findings, err := executeGitleaks(ctx, *repoPath, cfg)
 	if err != nil {
-		fmt.Fprintf(stderr, "secrets gate: %v\n", err)
-		return exitIncomplete
+		return writeGateStatus(stderr, exitIncomplete, "secrets gate: %v\n", err)
 	}
 
 	today := Day(time.Now())
@@ -106,7 +100,31 @@ func loadEnvironmentExceptions(today time.Time) ([]Entry, error) {
 	return entries, nil
 }
 
-func executeGitleaks(ctx context.Context, dir, cfg string) (findings []Finding, err error) {
+// executeGitleaks uses the same object checks, control and completion proof as the engine.
+func executeGitleaks(ctx context.Context, dir, cfg string) ([]Finding, error) {
+	return ScanHistory(dir, gateGit(ctx), func(logOpts string, env []string) ([]Finding, error) {
+		return gateScan(ctx, dir, cfg, logOpts, env)
+	})
+}
+
+// gateGit retains the failing command's diagnostic without mixing it with object IDs.
+func gateGit(ctx context.Context) Git {
+	return func(dir, input string, args ...string) (string, error) {
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Dir = dir
+		cmd.Env = ScannerEnvironment(GitEnvironment())
+		cmd.Stdin = strings.NewReader(input)
+		out, err := cmd.Output()
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return "", fmt.Errorf("%w: %q", err, strings.TrimSpace(string(exit.Stderr)))
+		}
+		return strings.TrimSpace(string(out)), err
+	}
+}
+
+// gateScan runs the installed scanner and reads its private report.
+func gateScan(ctx context.Context, dir, cfg, logOpts string, env []string) (findings []Finding, err error) {
 	if _, err := exec.LookPath("gitleaks"); err != nil {
 		return nil, fmt.Errorf("gitleaks not found on PATH: %w", err)
 	}
@@ -121,11 +139,12 @@ func executeGitleaks(ctx context.Context, dir, cfg string) (findings []Finding, 
 	defer func() { err = errors.Join(err, os.Remove(reportPath)) }()
 
 	cmdArgs := []string{
-		"detect", "--no-banner", "--redact", "--config", cfg,
+		"git", "--no-banner", "--redact", "--config", cfg,
 		"--log-opts=" + logOpts, "--report-format", "json", "--report-path", reportPath,
 	}
 	cmd := exec.CommandContext(ctx, "gitleaks", cmdArgs...)
 	cmd.Dir = dir
+	cmd.Env = ScannerEnvironment(env)
 	out, runErr := cmd.CombinedOutput()
 
 	data, readErr := os.ReadFile(reportPath)
@@ -135,51 +154,53 @@ func executeGitleaks(ctx context.Context, dir, cfg string) (findings []Finding, 
 		}
 		return nil, fmt.Errorf("read gitleaks report: %w", readErr)
 	}
-	return parseGateReport(data, runErr, out)
+	return ParseScanReport(data, runErr, string(out))
 }
 
-func parseGateReport(data []byte, runErr error, out []byte) ([]Finding, error) {
-	trimmed := strings.TrimSpace(string(data))
-	if len(trimmed) == 0 {
-		if runErr != nil {
-			return nil, fmt.Errorf("gitleaks did not complete: %w: %s", runErr, out)
-		}
-		return nil, nil
+// writeGateStatus returns the requested status only if the final message reached its writer.
+func writeGateStatus(w io.Writer, status int, format string, args ...any) int {
+	if _, err := fmt.Fprintf(w, format, args...); err != nil {
+		return exitIncomplete
 	}
-	var findings []Finding
-	if err := json.Unmarshal(data, &findings); err != nil {
-		return nil, fmt.Errorf("unmarshal report JSON: %w", err)
-	}
-	if len(findings) == 0 && runErr != nil {
-		return nil, fmt.Errorf("gitleaks did not complete: %w: %s", runErr, out)
-	}
-	return findings, nil
+	return status
 }
 
+// reportGateResult reports allowed findings before the pass summary or failure details.
 func reportGateResult(res Result, stdout, stderr io.Writer) int {
 	for i := 0; i < len(res.Allowed) && i < MaxJudgedFindings; i++ {
 		f := res.Allowed[i]
-		fmt.Fprintf(stdout, "secrets: allowed: commit %s: %s:%d [%s] (%s)\n", f.Commit, f.File, f.StartLine, f.RuleID, f.Fingerprint)
+		if _, err := fmt.Fprintf(stdout, "secrets: allowed: commit %s: %s:%d [%s] (%s)\n", f.Commit, f.File, f.StartLine, f.RuleID, f.Fingerprint); err != nil {
+			return exitIncomplete
+		}
 	}
 	if !res.Failed() {
 		summary := formatGatePassSummary(len(res.Allowed))
-		fmt.Fprintf(stdout, "secrets: PASS: %s\n", summary)
-		return exitPass
+		return writeGateStatus(stdout, exitPass, "secrets: PASS: %s\n", summary)
 	}
+	return reportGateFailures(res, stderr)
+}
+
+// reportGateFailures reports blocking findings and unusable exceptions before the failure summary.
+func reportGateFailures(res Result, stderr io.Writer) int {
 	for i := 0; i < len(res.Blocking) && i < MaxJudgedFindings; i++ {
 		f := res.Blocking[i]
-		fmt.Fprintf(stderr, "secrets: finding: commit %s: %s:%d [%s] (%s)\n", f.Commit, f.File, f.StartLine, f.RuleID, f.Fingerprint)
+		if _, err := fmt.Fprintf(stderr, "secrets: finding: commit %s: %s:%d [%s] (%s)\n", f.Commit, f.File, f.StartLine, f.RuleID, f.Fingerprint); err != nil {
+			return exitIncomplete
+		}
 	}
 	for i := 0; i < len(res.Stale) && i < MaxJudgedEntries; i++ {
 		s := res.Stale[i]
-		fmt.Fprintf(stderr, "secrets: exceptions entry (path %s, rule %s): excuses no finding: remove it\n", s.Path, s.RuleID)
+		if _, err := fmt.Fprintf(stderr, "secrets: exceptions entry (path %s, rule %s): excuses no finding: remove it\n", s.Path, s.RuleID); err != nil {
+			return exitIncomplete
+		}
 	}
 	for i := 0; i < len(res.Expired) && i < MaxJudgedEntries; i++ {
 		e := res.Expired[i]
-		fmt.Fprintf(stderr, "secrets: exceptions entry (path %s, rule %s): expired on %s: remove or update it\n", e.Path, e.RuleID, e.Expires)
+		if _, err := fmt.Fprintf(stderr, "secrets: exceptions entry (path %s, rule %s): expired on %s: remove or update it\n", e.Path, e.RuleID, e.Expires); err != nil {
+			return exitIncomplete
+		}
 	}
-	fmt.Fprintf(stderr, "secrets: FAIL: %s\n", formatGateFailSummary(res))
-	return exitFinding
+	return writeGateStatus(stderr, exitFinding, "secrets: FAIL: %s\n", formatGateFailSummary(res))
 }
 
 func formatGatePassSummary(allowedCount int) string {

@@ -203,10 +203,19 @@ func TestGate_ExceptionsReasonPrefix_3D(t *testing.T) {
 
 }
 
+// TestGate_RefScoping_3D proves the gate scans detached HEAD and origin refs and ignores refs of foreign remotes.
 func TestGate_RefScoping_3D(t *testing.T) {
 	if _, err := exec.LookPath("gitleaks"); err != nil {
 		t.Skip("gitleaks not installed on PATH")
 	}
+	t.Run("detached HEAD included", func(t *testing.T) {
+		dir, leakHash := secrets.BuildDetachedHeadLeakRepo(t)
+		out, exitCode := runGateCLI(t, dir, "")
+		if exitCode != 3 || !strings.Contains(out, leakHash) {
+			t.Fatalf("detached HEAD: exit %d, want 3 naming %s: %s", exitCode, leakHash, out)
+		}
+	})
+
 	dir, leakHash := secrets.BuildForeignRemoteLeakRepo(t)
 
 	t.Run("foreign remote refs excluded", func(t *testing.T) {
@@ -227,4 +236,18 @@ func TestGate_RefScoping_3D(t *testing.T) {
 			t.Errorf("output missing leak commit hash %s: %s", leakHash, out)
 		}
 	})
+}
+
+// TestGate_IncompleteHistory checks exit 2 for missing objects and scanner diagnostics even after a zero scanner exit.
+func TestGate_IncompleteHistory(t *testing.T) {
+	for _, blobless := range []bool{false, true} {
+		dir, _ := secrets.BuildIncompleteHistory(t, blobless)
+		if out, code := runGateCLI(t, dir, ""); code != 2 || !strings.Contains(out, "git rev-list") {
+			t.Errorf("blobless=%t: exit %d, want incomplete object walk: %s", blobless, code, out)
+		}
+	}
+	secrets.InstallPartialScanner(t)
+	if out, code := runGateCLI(t, secrets.BuildCleanRepo(t), ""); code != 2 || !strings.Contains(out, "stderr is not empty") {
+		t.Errorf("scanner diagnostic: exit %d, want incomplete scan: %s", code, out)
+	}
 }

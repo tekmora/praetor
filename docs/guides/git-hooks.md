@@ -45,10 +45,46 @@ keeps current: `make sec`,
 `make vuln` and `make secrets` run exactly those versions through `go tool -modfile` (`make vuln`
 hands govulncheck to `praetorctl security govuln`, the
 [Go vulnerability gate](adoption-verification.md#go-vulnerabilities-and-the-openvex-document)), and
-`make secrets` hands gitleaks to `praetorctl security secrets` reading merge commits via `--log-opts="--full-history --branches --tags --remotes=origin -m"` (the repository's own branches, tags and `origin` remote refs; history fetched from any other remote belongs to that repository's own scan).
-In hosted CI, the secrets history scan runs as an emitted standalone gate:
-`go run -tags=secretsgate ./tools/secrets/gate`
-which executes the pinned gitleaks detector with `--log-opts="--full-history --branches --tags --remotes=origin -m"` (the repository's own branches, tags and `origin` remote refs; history fetched from any other remote belongs to that repository's own scan), reads HISS-12 exception entries from the `SECRETS_EXCEPTIONS` environment variable (a JSON list rendered by adopt from `.standards.yaml`), and judges findings with the shared rules package, exiting with status 3 on any finding not excused or any stale or expired entry. An entry's category is its `category` field or, when that is empty, a reason that opens with `category A`, `B`, `C` or `D`; the gate, the adoption renderer and `praetorctl audit` read it through the one parser `rules.ResolveCategory` (`tools/secrets/rules/rules.go`), so an entry the audit accepts is accepted by the gate.
+`make secrets` hands gitleaks to `praetorctl security secrets`. It also runs the
+`secretsgate`-tagged tests. Both the local and standalone scanners include merge
+patches, local branches, tags, `origin` and the checked-out `HEAD`, including a
+detached pull request merge commit. Only an unborn symbolic `HEAD` is omitted.
+Findings from other remotes belong to their own scans.
+
+Use a full checkout. A shallow repository, a missing tip or an incomplete
+`git rev-list --objects --missing=error --quiet --all` walk stops the check,
+recording and pruning. Fetch the missing history or repair the repository before retrying.
+The walk checks every ref, including foreign remotes, because they can keep a commit reachable.
+
+Each history scan reads a synthetic root commit from a temporary object database.
+The scanner must report its `generic-api-key` control and Git must report a successful
+`log` exit through Trace2. The control never becomes a ref or object in your repository.
+Custom scanner configurations must detect the control. The scanner uses plain patches
+with external diffs, text conversion and replacement objects disabled. It reads
+attributes from the control tree, which contains no `.gitattributes`.
+See `ScanHistory` in `tools/secrets/rules/rules.go`.
+
+`praetorctl security secrets --record-baseline` rechecks each disappearing
+HISS-12 finding against the original blob at its recorded path using the same rules.
+Only a successful file scan that detects its control and no longer matches the recorded
+rule can retire a reachable entry. A missing blob, inconsistent fingerprint, unreadable
+baseline or Git output above the 16 MiB per-stream limit stops recording.
+
+After a squash merge, restore the original ref if it should still be scanned.
+For an intentionally retired commit, review the fingerprint and run the following
+command from a Praetor source checkout.
+
+```bash
+go run ./tools/secrets/cmd/prune --path=/path/to/repository --prune='<fingerprint>' --reason='Branch squashed and original commit retired'
+```
+
+Pruning requires a nonblank reason and proof that no ref or `HEAD` reaches the commit.
+A reason cannot override missing commit IDs, ambiguous keys or current findings.
+The command prints the removed key and reason and leaves all other entries alone.
+
+In hosted CI, the standalone gate (`go run -tags=secretsgate ./tools/secrets/gate`)
+exits with status 2 when it cannot establish a complete scan.
+The gate reads HISS-12 exception entries from the `SECRETS_EXCEPTIONS` environment variable (a JSON list rendered by adopt from `.standards.yaml`) and judges findings with the shared rules package, exiting with status 3 on any finding not excused or any stale or expired entry. An entry's category is its `category` field or, when that is empty, a reason that opens with `category A`, `B`, `C` or `D`; the gate, the adoption renderer and `praetorctl audit` read it through the one parser `rules.ResolveCategory` (`tools/secrets/rules/rules.go`), so an entry the audit accepts is accepted by the gate.
 `go install -modfile=tools/go/go.mod golang.org/x/vuln/cmd/govulncheck github.com/securego/gosec/v2/cmd/gosec`
 writes their pinned binaries to `GOBIN`, or `GOPATH/bin` when `GOBIN` is unset
 (`go env GOBIN GOPATH` shows both). This directory must be on `PATH` for the hooks.

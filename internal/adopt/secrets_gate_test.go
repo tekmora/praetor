@@ -63,6 +63,7 @@ exceptions:
     expires: "2026-11-01"
 `
 
+// setupSecretsGateWorkflowFixture pairs an unmodified workflow with one HISS-12 exception.
 func setupSecretsGateWorkflowFixture(t *testing.T) (*adoptSession, string, string) {
 	t.Helper()
 	root := newTestRepo(t, "secrets-gate-workflow")
@@ -72,7 +73,7 @@ func setupSecretsGateWorkflowFixture(t *testing.T) (*adoptSession, string, strin
 	s.repoPath = root
 
 	wfDir := filepath.Join(root, ".github", "workflows")
-	if err := os.MkdirAll(wfDir, 0o755); err != nil {
+	if err := util.MkdirSecure(wfDir, util.SecureDirPerm); err != nil {
 		t.Fatal(err)
 	}
 	secFile := filepath.Join(wfDir, "security.yml")
@@ -135,6 +136,7 @@ func TestSecretsGate_NonGoRepo_Skips(t *testing.T) {
 	}
 }
 
+// TestSecretsGate_AdoptionBaseline_3D covers an absent scanner, a finding and a clean scan through mise.
 func TestSecretsGate_AdoptionBaseline_3D(t *testing.T) {
 	t.Run("missing gitleaks reports pinned version", func(t *testing.T) {
 		root := newTestRepo(t, "secrets-missing-gitleaks")
@@ -150,10 +152,9 @@ func TestSecretsGate_AdoptionBaseline_3D(t *testing.T) {
 		}
 	})
 	t.Run("gitleaks on PATH records HISS-12 baseline once", func(t *testing.T) {
-		root := newTestRepo(t, "secrets-with-gitleaks")
 		stubDir := t.TempDir()
-		script := "while [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--report-path\" ]; then\n    shift\n    printf '%s' '[{\"RuleID\":\"generic-api-key\",\"File\":\"creds.py\",\"StartLine\":5,\"Commit\":\"aaaa\",\"Secret\":\"SYNTH-NEVER-SAVE\",\"Fingerprint\":\"synth-adopt-fp\"}]' > \"$1\"\n    exit 1\n  fi\n  shift\ndone\nexit 0\n"
-		writeStub(t, stubDir, "gitleaks", script)
+		secretsassets.BuildHistoryScanner(t, stubDir, `[{"RuleID":"generic-api-key","File":"creds.py","StartLine":5,"Commit":"aaaa","Secret":"SYNTH-NEVER-SAVE","Fingerprint":"synth-adopt-fp"}]`)
+		root := newTestRepo(t, "secrets-with-gitleaks")
 		t.Setenv("PATH", stubDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 		s := familySession(t, false)
 		s.repoPath = root
@@ -176,6 +177,7 @@ func TestSecretsGate_AdoptionBaseline_3D(t *testing.T) {
 	t.Run("gitleaks as mise shim in isolated environment succeeds", testSecretsGate_MiseShimIsolated)
 }
 
+// testSecretsGate_MiseShimIsolated checks scanner resolution when adoption supplies a different home.
 func testSecretsGate_MiseShimIsolated(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink creation requires privileges on windows")
@@ -185,7 +187,7 @@ func testSecretsGate_MiseShimIsolated(t *testing.T) {
 	realDir := t.TempDir()
 	// Build the fakes before newTestRepo narrows PATH (hermeticPath): inside a git hook git
 	// resolves to its exec-path, whose directory holds no go command.
-	realGitleaks := testsupport.BuildFakeGitleaks(t, realDir)
+	realGitleaks := secretsassets.BuildHistoryScanner(t, realDir, "[]")
 	shimDir := t.TempDir()
 	miseBin := testsupport.BuildFakeMise(t, shimDir, normalHome, realGitleaks)
 	root := newTestRepo(t, "secrets-with-mise-shim")

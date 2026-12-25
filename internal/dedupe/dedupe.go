@@ -24,6 +24,7 @@ import (
 	"github.com/cordanaLLM/praetor/internal/hiss"
 	"github.com/cordanaLLM/praetor/internal/managedasset"
 	"github.com/cordanaLLM/praetor/internal/util"
+	"github.com/cordanaLLM/praetor/tools/secrets"
 )
 
 // JscpdVersion is the pinned jscpd version required for foreign clone detection.
@@ -551,11 +552,8 @@ func assignSprawlFunctions(fset *token.FileSet, node *ast.File, relPath string, 
 	}
 }
 
-// managedAsset reports whether relPath is an asset of a managed asset family
-// (internal/managedasset): a file adoption writes into another repository, which has no
-// internal/util, so the audited helpers cannot be called from it. The Go API compatibility
-// gate, tools/apicompat/gate/main.go, is such a standalone program; .golangci.yml exempts the
-// same file from the forbidigo rule this check mirrors.
+// managedAsset identifies standalone files emitted into repositories without internal/util.
+// The secrets gate publishes its inventory separately from the managed asset families.
 func managedAsset(relPath string) bool {
 	families := managedasset.Families()
 	for index := 0; index < len(families) && index < managedasset.MaxFamilies; index++ {
@@ -563,7 +561,7 @@ func managedAsset(relPath string) bool {
 			return true
 		}
 	}
-	return false
+	return slices.Contains(secrets.AssetPaths(), relPath)
 }
 
 // gitSprawlReplacement names the audited git entry points because no single one answers for

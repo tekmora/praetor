@@ -68,20 +68,21 @@ func findValueInSpecs(specs []ast.Spec, target string) (string, bool) {
 	return "", false
 }
 
+// parseGateLogOpts reads the literal from the emitted source, independent of the engine alias.
 func parseGateLogOpts(t *testing.T) string {
 	t.Helper()
-	src, err := secrets.Read(secrets.GateFile)
+	src, err := secrets.Read(secrets.RulesGenFile)
 	if err != nil {
 		t.Fatalf("read gate file: %v", err)
 	}
 	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, secrets.GateFile, src, 0)
+	f, err := parser.ParseFile(fset, secrets.RulesGenFile, src, 0)
 	if err != nil {
 		t.Fatalf("parse gate file: %v", err)
 	}
-	val, ok := findConstStringInAST(f, "logOpts")
+	val, ok := findConstStringInAST(f, "LogOpts")
 	if !ok {
-		t.Fatalf("logOpts string const not found (or not unquotable) in %s", secrets.GateFile)
+		t.Fatalf("logOpts string const not found (or not unquotable) in %s", secrets.RulesGenFile)
 	}
 	return val
 }

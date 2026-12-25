@@ -6,7 +6,6 @@ package secretscan
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -27,8 +26,8 @@ import (
 const maxReportBytes = 256 << 20
 
 const (
-	// ScanTimeout bounds one gitleaks run (HISS-02). The scan reads the full history of every
-	// branch, tag and origin ref (LogOpts), so it grows with the repository: this repository's CI
+	// ScanTimeout bounds one gitleaks run (HISS-02). The scan reads the full history of HEAD and
+	// every branch, tag and origin ref (LogOpts), so it grows with the repository: this repository's CI
 	// scan took 3m39s on 2026-11-10 and ran past the earlier five-minute bound on 2026-11-11 with
 	// the tool already built. Twelve minutes keeps the Standards job inside its 75-minute limit.
 	ScanTimeout = 12 * time.Minute
@@ -40,10 +39,8 @@ const (
 	BaselineFile = ".standards-baseline.json"
 	// BaselineRuleID is the rule identifier recorded for secret findings in the HISS-13 baseline.
 	BaselineRuleID = baseline.BaselineRuleID
-	// LogOpts are the log options reading full history and merge commits (#1237).
-	// Order engine-secretscan-foreign-remote-refs-20261025: read only the repository's
-	// own refs (branches, tags, origin); --all walked refs of other remotes.
-	LogOpts = "--full-history --branches --tags --remotes=origin -m"
+	// LogOpts is the shared history selection for an existing HEAD.
+	LogOpts = rules.LogOpts
 )
 
 // Runner runs one command in dir and returns its standard output; a failure's standard error
@@ -77,6 +74,7 @@ type Report struct {
 type RecordOptions struct {
 	Options
 	Reason     string
+	Prune      string
 	Repository string
 	CommitSHA  string
 }
@@ -333,6 +331,9 @@ func Check(ctx context.Context, opts Options) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := checkOmissions(ctx, opts, base.Infractions, findings); err != nil {
+		return nil, err
+	}
 	now := time.Now
 	if opts.Now != nil {
 		now = opts.Now
@@ -383,6 +384,7 @@ func UnexcusedSecretInfractions(ctx context.Context, opts Options) ([]baseline.I
 
 // RecordBaseline scans history with gitleaks and writes unexcused findings as HISS-12 entries in
 // .standards-baseline.json, keeping every non-HISS-12 entry and enforcing the HISS-13 ratchet.
+// Prune selects one proven unreachable allowance instead of replacing the scanned set.
 func RecordBaseline(ctx context.Context, opts RecordOptions) (*RecordResult, error) {
 	if ctx == nil {
 		return nil, errors.New("secretscan: context cannot be nil")
@@ -399,7 +401,11 @@ func RecordBaseline(ctx context.Context, opts RecordOptions) (*RecordResult, err
 	if err != nil {
 		return nil, err
 	}
-	return writeRecordedBaseline(baselinePath, previous, infractions, opts)
+	recorded, err := verifySecretRemovals(ctx, opts, previous.Infractions, infractions)
+	if err != nil {
+		return nil, fmt.Errorf("refusing to record %s: %w", baselinePath, err)
+	}
+	return writeRecordedBaseline(baselinePath, previous, recorded, opts)
 }
 
 func writeRecordedBaseline(path string, previous *baseline.Baseline, infractions []baseline.Infraction, opts RecordOptions) (*RecordResult, error) {
@@ -463,33 +469,67 @@ func createTempReportPath() (string, error) {
 	return reportPath, nil
 }
 
+// historyGit gives all plumbing commands isolated config and byte-exact stdin.
+func historyGit(ctx context.Context) rules.Git {
+	return func(dir, input string, args ...string) (string, error) {
+		isolated, err := util.WithGitProbeEnvironment(ctx)
+		if err != nil {
+			return "", err
+		}
+		isolated, err = util.WithCommandEnvironmentEntry(isolated, "LC_ALL", "C")
+		if err != nil {
+			return "", err
+		}
+		isolated, err = util.WithCommandStdin(isolated, []byte(input))
+		if err != nil {
+			return "", err
+		}
+		return util.RunGit(isolated, dir, util.GitProbeArgs(args...)...)
+	}
+}
+
+// runGitleaks puts plumbing, the child log and its control under one deadline.
 func runGitleaks(ctx context.Context, opts Options) ([]Finding, error) {
+	scanCtx, cancel := context.WithTimeout(ctx, ScanTimeout)
+	defer cancel()
+	return rules.ScanHistory(opts.Dir, historyGit(scanCtx), func(logOpts string, env []string) ([]Finding, error) {
+		return scanReport(scanCtx, opts, env, "git", "--log-opts="+logOpts)
+	})
+}
+
+// scanReport reads only a bounded JSON report. Neither patches nor findings belong in diagnostics.
+func scanReport(ctx context.Context, opts Options, env []string, mode ...string) (findings []Finding, err error) {
+	child := rules.ScannerEnvironment(env)
+	if len(opts.Scanner) > 1 && opts.Scanner[1] == "tool" {
+		// The pinned Go launcher also needs the toolchain and module caches.
+		for _, key := range []string{"HOME", "USERPROFILE", "GOCACHE", "GOPATH", "GOMODCACHE", "GOROOT", "GOTOOLCHAIN", "XDG_CACHE_HOME"} {
+			if value, ok := os.LookupEnv(key); ok {
+				child = append(child, key+"="+value)
+			}
+		}
+	}
+	ctx, err = util.WithCommandEnvironment(ctx, child)
+	if err != nil {
+		return nil, err
+	}
 	reportPath, err := createTempReportPath()
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		if rmErr := os.Remove(reportPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-			return
-		}
-	}()
-
-	cmdName, cmdArgs := buildGitleaksArgs(opts, reportPath)
-	scanCtx, cancel := context.WithTimeout(ctx, ScanTimeout)
-	defer cancel()
-
-	out, runErr := opts.Run(scanCtx, opts.Dir, cmdName, cmdArgs...)
+	defer func() { err = errors.Join(err, os.Remove(reportPath)) }()
+	cmdName, cmdArgs := buildGitleaksArgs(opts, reportPath, mode)
+	var diagnostic string
+	ctx = util.WithCommandStderr(ctx, func(data []byte) { diagnostic = string(data) })
+	out, runErr := opts.Run(ctx, opts.Dir, cmdName, cmdArgs...)
 	data, readErr := util.ReadFileLimited(reportPath, maxReportBytes)
 	if readErr != nil {
-		if runErr != nil {
-			return nil, fmt.Errorf("gitleaks scan failed: %w: %s", runErr, out)
-		}
-		return nil, fmt.Errorf("read gitleaks report: %w", readErr)
+		return nil, errors.Join(fmt.Errorf("read gitleaks report: %w", readErr), runErr)
 	}
-	return parseReport(data, runErr, out)
+	return rules.ParseScanReport(data, runErr, diagnostic+"\n"+out)
 }
 
-func buildGitleaksArgs(opts Options, reportPath string) (string, []string) {
+// buildGitleaksArgs shares the scanner, configuration and redaction policy across scan modes.
+func buildGitleaksArgs(opts Options, reportPath string, mode []string) (string, []string) {
 	cfg := opts.ConfigPath
 	if cfg == "" {
 		if _, err := os.Stat(filepath.Join(opts.Dir, DefaultConfig)); err == nil {
@@ -502,30 +542,13 @@ func buildGitleaksArgs(opts Options, reportPath string) (string, []string) {
 	}
 	cmdName := scanner[0]
 	cmdArgs := append([]string{}, scanner[1:]...)
-	cmdArgs = append(cmdArgs, "detect", "--no-banner", "--redact")
+	cmdArgs = append(cmdArgs, mode...)
+	cmdArgs = append(cmdArgs, "--no-banner", "--redact")
 	if cfg != "" {
 		cmdArgs = append(cmdArgs, "--config", cfg)
 	}
-	cmdArgs = append(cmdArgs, "--log-opts="+LogOpts, "--report-format", "json", "--report-path", reportPath)
+	cmdArgs = append(cmdArgs, "--report-format", "json", "--report-path", reportPath)
 	return cmdName, cmdArgs
-}
-
-func parseReport(data []byte, runErr error, out string) ([]Finding, error) {
-	trimmed := strings.TrimSpace(string(data))
-	if len(trimmed) == 0 {
-		if runErr != nil {
-			return nil, fmt.Errorf("gitleaks did not complete: %w: %s", runErr, out)
-		}
-		return nil, nil
-	}
-	var findings []Finding
-	if err := json.Unmarshal(data, &findings); err != nil {
-		return nil, fmt.Errorf("unmarshal gitleaks report: %w", err)
-	}
-	if len(findings) == 0 && runErr != nil {
-		return nil, fmt.Errorf("gitleaks did not complete: %w: %s", runErr, out)
-	}
-	return findings, nil
 }
 
 func judgeFindings(findings []Finding, entries []config.Exception, base *baseline.Baseline, dir string, today time.Time) *Report {

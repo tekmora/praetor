@@ -537,6 +537,9 @@ func RunCommand(ctx context.Context, dir string, name string, args ...string) (s
 	ctx, cancel := ensureDeadline(ctx, DefaultCommandTimeout)
 	defer cancel()
 	result, err := runBoundedCommand(ctx, dir, name, MaxCommandOutputBytes, commandStreams{}, args)
+	if observe, ok := ctx.Value(commandStderrKey{}).(func([]byte)); ok && observe != nil {
+		observe(result.Stderr)
+	}
 	stdout := strings.TrimSpace(string(result.Stdout))
 	if err != nil {
 		return stdout, withCommandDiagnostic(err, result.Stderr)

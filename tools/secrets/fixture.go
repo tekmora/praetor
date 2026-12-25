@@ -13,7 +13,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/cordanaLLM/praetor/internal/testsupport"
 	"github.com/cordanaLLM/praetor/internal/util"
+	"github.com/cordanaLLM/praetor/tools/secrets/rules"
 )
 
 type recipeConfig struct {
@@ -55,8 +57,11 @@ func runGitCommand(t testing.TB, dir string, args ...string) string {
 	return out
 }
 
+// initBaseRepo creates a temporary Git repository with isolated configuration and the fixture's Gitleaks rules.
 func initBaseRepo(t testing.TB) (string, recipeConfig) {
 	t.Helper()
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	recipe, err := loadRecipeConfig()
 	if err != nil {
 		t.Fatalf("load recipe: %v", err)
@@ -142,11 +147,11 @@ func BuildRepoWithFile(t testing.TB, gitleaksConfig []byte, relPath, content str
 	if err := os.WriteFile(filepath.Join(dir, ".gitleaks.toml"), gitleaksConfig, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	target := filepath.Join(dir, filepath.FromSlash(relPath))
-	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+	target := filepath.FromSlash(relPath)
+	if err := util.MkdirConfined(dir, filepath.Dir(target), util.SecureDirPerm); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(target, []byte(content), 0o600); err != nil {
+	if err := util.WriteFileConfined(dir, target, []byte(content), util.SecureFilePerm); err != nil {
 		t.Fatal(err)
 	}
 	runGitCommand(t, dir, "add", ".")
@@ -183,6 +188,15 @@ func BuildForeignRemoteLeakRepo(t testing.TB) (string, string) {
 	return dir, leakHash
 }
 
+// BuildDetachedHeadLeakRepo creates a repository with a leak reachable only from detached HEAD.
+func BuildDetachedHeadLeakRepo(t testing.TB) (string, string) {
+	t.Helper()
+	dir, leakHash := BuildForeignRemoteLeakRepo(t)
+	DeleteRef(t, dir, "refs/remotes/upstream/leak")
+	runGitCommand(t, dir, "checkout", "--quiet", "--detach", leakHash)
+	return dir, leakHash
+}
+
 // UpdateRef updates or creates a git ref in dir.
 func UpdateRef(t testing.TB, dir, ref, commit string) {
 	t.Helper()
@@ -212,4 +226,78 @@ func stringsTrim(s string) string {
 		s = s[:len(s)-1]
 	}
 	return s
+}
+
+// BuildIncompleteHistory leaves every commit reachable but makes a historical blob unavailable.
+func BuildIncompleteHistory(t testing.TB, blobless bool) (string, string) {
+	t.Helper()
+	dir, commit := BuildMergeLeakRepo(t)
+	if blobless {
+		runGitCommand(t, dir, "config", "uploadpack.allowFilter", "true")
+		clone := t.TempDir()
+		runGitCommand(t, dir, "clone", "--no-local", "--no-checkout", "--filter=blob:none", dir, clone)
+		runGitCommand(t, clone, "checkout", "HEAD", "--", ".gitleaks.toml")
+		runGitCommand(t, clone, "remote", "set-url", "origin", filepath.Join(clone, "missing"))
+		return clone, commit
+	}
+	blob := stringsTrim(runGitCommand(t, dir, "rev-parse", commit+":creds.py"))
+	path := filepath.Join(dir, ".git", "objects", blob[:2], blob[2:])
+	if err := os.Rename(path, path+".missing"); err != nil {
+		t.Fatal(err)
+	}
+	return dir, commit
+}
+
+// InstallPartialScanner simulates a successful gitleaks process reporting a failed git log only on stderr.
+func InstallPartialScanner(t testing.TB) {
+	t.Helper()
+	dir := t.TempDir()
+	testsupport.BuildExecutable(t, dir, "gitleaks", `package main
+import ("fmt"; "os")
+func main() {
+	for i := 1; i+1 < len(os.Args); i++ {
+		if os.Args[i] == "--report-path" {
+			if err := os.WriteFile(os.Args[i+1], []byte("[]"), 0600); err != nil { os.Exit(2) }
+			fmt.Fprintln(os.Stderr, "ERR stderr is not empty")
+			return
+		}
+	}
+	os.Exit(2)
+}`)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// ScannerExit supplies the process status of a stub scanner without parsing error strings.
+type ScannerExit int
+
+// ExitCode matches the status accessor on exec.ExitError.
+func (e ScannerExit) ExitCode() int { return int(e) }
+
+// Error renders the process status for diagnostics.
+func (e ScannerExit) Error() string { return fmt.Sprintf("exit status %d", e) }
+
+// BuildHistoryScanner builds a scanner fixture which reads the real log before reporting the control.
+func BuildHistoryScanner(t testing.TB, dir, report string) string {
+	t.Helper()
+	return testsupport.BuildExecutable(t, dir, "gitleaks", fmt.Sprintf(`package main
+import ("os";"os/exec";"strings";"encoding/json";"bytes")
+func main(){
+ if os.Getenv("LC_ALL")!="C"{os.Exit(2)}
+ var rows []map[string]any
+ if json.Unmarshal([]byte(%q),&rows)!=nil{os.Exit(2)}
+ for i,arg:=range os.Args{
+  if flags,ok:=strings.CutPrefix(arg,"--log-opts=");ok{
+   words:=strings.Fields(flags)
+   data,err:=exec.Command("git",append([]string{"log","-p","-U0"},words...)...).Output()
+   if err!=nil||len(words)<2||!bytes.Contains(data,[]byte(%q)){os.Exit(2)}
+   rows=append(rows,map[string]any{"Commit":words[len(words)-2],"File":%q,"RuleID":"generic-api-key","StartLine":1})
+  }
+  if arg=="--report-path"&&i+1<len(os.Args){
+   data,err:=json.Marshal(rows)
+   if err!=nil||os.WriteFile(os.Args[i+1],data,0600)!=nil{os.Exit(2)}
+   return
+  }
+ }
+ os.Exit(2)
+}`, report, rules.CanaryLine(), rules.CanaryFile))
 }
