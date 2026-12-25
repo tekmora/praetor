@@ -515,7 +515,7 @@ with no such lane ([Build-warnings gate](build-warnings.md),
 
 The release-token gate is the CLI's own too (`adopt.AuditReleaseToken`, run with the manifest's
 exceptions list): it fails a release-please step that takes its token from anything but an earlier,
-unconditional GitHub App token step of the same job, and skips a repository with no release-please
+unconditional GitHub App token step of the same job, but for the one shape with a fallback, and skips a repository with no release-please
 step ([Release token gate](release-token.md), `TestServerAuditRunsTheReleaseTokenGate` in
 `cmd/standards-mcp/audit_policy_test.go`). The release end-to-end evidence gate calls
 `release.AuditE2E` directly (`releaseE2EAuditGates` in `cmd/standards-mcp/audit_tools.go`),

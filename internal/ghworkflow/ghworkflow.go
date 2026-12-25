@@ -219,6 +219,16 @@ func NeverRuns(condition string) bool {
 	return closed && expression == "false"
 }
 
+// OptionalCallSecret reports whether the workflow runs only when another workflow calls it, and
+// declares the secret name with required: false. A secret that states nothing is read as not
+// declared optional.
+func (s *Spec) OptionalCallSecret(name string) bool {
+	secrets := util.YAMLMappingValue(onlyKey(&s.On, "workflow_call"), "secrets")
+	node := util.YAMLMappingValue(util.YAMLMappingValue(secrets, name), "required")
+	required := true
+	return node != nil && node.Tag == "!!bool" && node.Decode(&required) == nil && !required
+}
+
 // EnvValue returns the value the environment variable name has for a step, read from scopes in
 // the order GitHub applies them, the innermost first: the step's env:, its job's, then the
 // workflow's. set is false when no scope declares name. known is false when the scope that

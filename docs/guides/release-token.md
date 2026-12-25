@@ -2,7 +2,7 @@
 
 When GitHub Actions opens a pull request using the workflow's default `github.token` or `secrets.GITHUB_TOKEN`, GitHub does not emit new workflow trigger events for that pull request. A release pull request opened by `release-please` under the default workflow token therefore sits without required status checks, unable to trigger CI verification.
 
-The release-token gate fails any workflow step invoking `release-please` that does not source its token from a dedicated GitHub App token step. The gate is `adopt.AuditReleaseToken` in [`internal/adopt/release_token_audit.go`](https://github.com/cordanaLLM/praetor/blob/main/internal/adopt/release_token_audit.go) over the measurement in [`internal/forge/release_token.go`](https://github.com/cordanaLLM/praetor/blob/main/internal/forge/release_token.go). Both `praetorctl audit` and the MCP tool `standards_audit` run it.
+The release-token gate fails any workflow step invoking `release-please` that does not source its token from a dedicated GitHub App token step. One shape may fall back to the workflow token: [a reusable workflow with an optional key](#a-reusable-workflow-with-an-optional-key). The gate is `adopt.AuditReleaseToken` in [`internal/adopt/release_token_audit.go`](https://github.com/cordanaLLM/praetor/blob/main/internal/adopt/release_token_audit.go) over the measurement in [`internal/forge/release_token.go`](https://github.com/cordanaLLM/praetor/blob/main/internal/forge/release_token.go). Both `praetorctl audit` and the MCP tool `standards_audit` run it.
 
 ## Quick start
 
@@ -26,6 +26,69 @@ jobs:
           token: ${{ steps.app-token.outputs.token }}
 ```
 
+### A reusable workflow with an optional key
+
+A reusable workflow can serve callers that have no GitHub App. Their release runs on the workflow token, so the checks of the release pull request do not start by themselves. The gate accepts that when the workflow says so in the run log and a key that was passed still has to work:
+
+```yaml
+on:
+  workflow_call:
+    secrets:
+      RELEASE_APP_PRIVATE_KEY:
+        required: false
+jobs:
+  release:
+    runs-on: ubuntu-26.04
+    permissions:  # of the workflow token, for a caller without the key
+      contents: write
+      issues: write
+      pull-requests: write
+    env:
+      RELEASE_APP_KEY_SET: ${{ secrets.RELEASE_APP_PRIVATE_KEY != '' }}
+    steps:
+      - name: Mint the release token
+        if: env.RELEASE_APP_KEY_SET == 'true'
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510  # v3.3.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+      - name: Name the release token path
+        env:
+          RELEASE_APP_TOKEN_SET: ${{ steps.app-token.outputs.token != '' }}
+          RELEASE_APP_KEY_PASSED: ${{ secrets.RELEASE_APP_PRIVATE_KEY != '' }}
+        run: |
+          if [ "$RELEASE_APP_TOKEN_SET" = "true" ]; then
+            echo "release token: GitHub App installation token"
+          elif [ "$RELEASE_APP_KEY_PASSED" = "true" ]; then
+            echo "::error title=release token::the app key was passed and gave no token"
+            exit 1
+          else
+            echo "release token: GITHUB_TOKEN fallback, release pull request checks do not start by themselves"
+          fi
+      - uses: googleapis/release-please-action@v4
+        with:
+          token: ${{ steps.app-token.outputs.token || github.token }}
+```
+
+All of these have to hold; a finding names the first one that does not:
+
+- Every key in the file is a text of its own. YAML anchors, aliases and merge keys (`<<`) are not used, and no expression stands as the name of an input or a variable of the token step or the release-please step.
+- The workflow has no other key than `name`, `run-name`, `on`, `permissions`, `concurrency` and `jobs`. The job has none but `name`, `needs`, `if`, `permissions`, `runs-on`, `environment`, `concurrency`, `outputs`, `env`, `strategy`, `timeout-minutes`, `continue-on-error`, `services` and `steps`. So there is no `env` of the workflow, no `defaults` and no `container`, each of which can change the shell of a step.
+- `workflow_call` is the only trigger, and the secret of `private-key` is declared with `required: false`.
+- The token step sets `client-id` or `app-id`.
+- The token step runs on `env.<FLAG> == 'true'` alone. The `env` of the job holds that variable alone, set to `${{ secrets.<NAME> != '' }}` for the same secret, on one line and with nothing behind it. Its name is not `BASH_ENV`, `ENV` or `SHELLOPTS`. Variables for other steps stand on those steps.
+- The token step has no other key than `name`, `id`, `if`, `uses`, `with`, `env`, `timeout-minutes` and `continue-on-error`. With `background: true` the release would not wait for the token.
+- Neither the job nor the token step has a `continue-on-error` other than `false`, and the condition of the release-please step calls no status function: `success()`, `always()`, `failure()` or `cancelled()`. A key that was passed and cannot be used stops the run. With `success()` in a longer condition it would not, for GitHub then adds no check of its own.
+- The step "Name the release token path" stands between the token step and the release-please step, exactly as above, with your secret and the `id` of your token step. Its name, an `id`, `shell: bash` or `sh` and a `timeout-minutes` from 1 to 120, written as a number, are free. The script is compared as text, because one that is read for what it may print can be written to print something else.
+- The shell of that step is `bash` or `sh`: its own, or the default of a Linux or macOS runner of GitHub. A job whose `runs-on` is an expression, a label of your own or a runner group needs `shell: bash` or `sh` on that step.
+
+The step asks for the token and for the key itself, not for `<FLAG>`. So its line is right, and a key that was passed and gave no token stops the run, also when an earlier step changed `<FLAG>` through `GITHUB_ENV`.
+
+The audit finds mistakes in the workflow. It is no protection against a workflow that wants to hide its token: a step before this one can replace `bash` or set `BASH_ENV` through `GITHUB_ENV`, and no text of the workflow shows what that does.
+
+The token is exactly `steps.<id>.outputs.token || github.token`. The rules are the table `optionalKeyRules` in [`internal/forge/release_token_optional.go`](https://github.com/cordanaLLM/praetor/blob/main/internal/forge/release_token_optional.go), and [`release_token_optional_test.go`](https://github.com/cordanaLLM/praetor/blob/main/internal/forge/release_token_optional_test.go) holds the departures it was tried with.
+
 ### Exceptions
 
 If a repository cannot immediately adopt a GitHub App token, declare an entry in `.standards.yaml` under `exceptions:`. The gate enforces category C (a fixed 10-day rectification interval):
@@ -47,9 +110,9 @@ The entry excuses every release-please step in the named workflow. A live entry 
 Every workflow document under `.github/workflows` is parsed and checked:
 
 1. **Release-please step identification.** Any step whose `uses:` starts with `googleapis/release-please-action@` or `google-github-actions/release-please-action@` is evaluated.
-2. **Token expression.** `with.token` must be exactly one `${{ steps.<id>.outputs.token }}` expression (whitespace inside braces allowed). It must not contain `||` fallbacks or surrounding text. Default tokens (`${{ github.token }}` or `${{ secrets.GITHUB_TOKEN }}`) are refused.
+2. **Token expression.** `with.token` must be exactly one `${{ steps.<id>.outputs.token }}` expression (whitespace inside braces allowed). It must not contain surrounding text or a `||` fallback, except in [a reusable workflow with an optional key](#a-reusable-workflow-with-an-optional-key). Default tokens (`${{ github.token }}` or `${{ secrets.GITHUB_TOKEN }}`) are refused.
 3. **App token step placement.** An earlier step in the **same job** must declare `id: <id>` and `uses:` starting with `actions/create-github-app-token@`. Referencing a step in another job or a later step in the same job is refused.
-4. **Unconditional execution.** The app-token step must have no `if:` condition and no `continue-on-error:`. A skipped or forgiven token step yields an empty token, causing `release-please` to silently fall back to `github.token`.
+4. **Unconditional execution.** Outside that reusable shape the app-token step must have no `if:` condition and no `continue-on-error:`. A skipped or forgiven token step yields an empty token, causing `release-please` to silently fall back to `github.token`.
 5. **Secret and App identifiers.** The app-token step's `with.private-key` must be a single `${{ secrets.<NAME> }}` expression. The step must also set `client-id` or `app-id` to a non-empty value.
 6. **Skip condition.** A repository with no `release-please` step skips the gate with a `[SKIP]` report.
 
@@ -65,7 +128,7 @@ A failure names each workflow, job, step, and line where known:
 A pass reports the evaluated steps:
 
 ```text
-[PASS] Release token: 1 release-please step takes token from a GitHub App token step.
+[PASS] Release token: 1 release-please step takes its token as docs/guides/release-token.md asks.
 Read from the workflow files under .github/workflows; no release pull request was checked on the forge.
 ```
 
