@@ -136,7 +136,7 @@ func TestOfflineGoEnv_Boundary_EnvironmentContents(t *testing.T) {
 	}
 	required := map[string]string{
 		"GOENV": "off", "GOFLAGS": "", "GOPROXY": "off", "GOSUMDB": "off", "GOTOOLCHAIN": "local",
-		"GOWORK": "off", "PRAETOR_TESTSUPPORT_KEEP": "kept",
+		"GOWORK": "off", "PRAETOR_TESTSUPPORT_KEEP": "kept", goTelemetryChild: goTelemetryChildOff,
 	}
 	for key, want := range required {
 		if got, ok := set[key]; !ok || got != want {

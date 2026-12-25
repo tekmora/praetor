@@ -6,12 +6,17 @@ package testsupport
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cordanaLLM/praetor/internal/util"
 )
@@ -183,6 +188,7 @@ func TestHermeticGitEnv_Boundary_EnvironmentContents(t *testing.T) {
 		"GIT_CONFIG_KEY_1": "gc.auto", "GIT_CONFIG_VALUE_1": "0",
 		"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "", "PRAETOR_TESTSUPPORT_KEEP": "kept",
 		"GIT_AUTHOR_NAME": hermeticGitName, "GIT_COMMITTER_EMAIL": hermeticGitEmail,
+		goTelemetryChild: goTelemetryChildOff,
 	}
 	for key, want := range required {
 		if got, ok := set[key]; !ok || got != want {
@@ -197,6 +203,118 @@ func TestHermeticGitEnv_Boundary_EnvironmentContents(t *testing.T) {
 		if entry == "HOME="+set["HOME"] {
 			t.Errorf("two calls share one home %q", set["HOME"])
 		}
+	}
+}
+
+// TestHermeticGitEnv_Positive_GoStartsNoTelemetryChild looks for upload.token. The go command makes
+// that file before it starts its child, so the answer does not depend on when the child ends. The
+// second part drops the variable and finds the file, so the first part can fail.
+func TestHermeticGitEnv_Positive_GoStartsNoTelemetryChild(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("os.UserConfigDir is HOME/.config only on Linux")
+	}
+	requireGo(t)
+	t.Setenv("XDG_CONFIG_HOME", "")    // HOME/.config counts only when nothing names another folder
+	t.Setenv("TEST_TELEMETRY_DIR", "") // names the telemetry folder of the go command itself
+	home := t.TempDir()
+	env := append(HermeticGitEnv(t), "HOME="+home) // the last entry of a name wins
+	if goMakesUploadToken(t, home, env) {
+		t.Errorf("go starts a telemetry child although %s is set", noGoTelemetryChild)
+	}
+	control := controlHome(t)
+	env = append(HermeticGitEnv(t), "HOME="+control, goTelemetryChild+"=")
+	if !goMakesUploadToken(t, control, env) {
+		t.Errorf("without %s go makes no upload.token; the check above proves nothing", goTelemetryChild)
+	}
+}
+
+// goMakesUploadToken runs a short go command and reports whether it was about to start its child.
+func goMakesUploadToken(t *testing.T, home string, env []string) bool {
+	t.Helper()
+	if out, err := runTool(t, "go", home, env, "version"); err != nil {
+		t.Fatalf("go version: %v: %s", err, out)
+	}
+	_, err := os.Stat(filepath.Join(home, ".config", "go", "telemetry", "local", "upload.token"))
+	return err == nil
+}
+
+// controlHome returns a home for a go command that does start its telemetry child. The child runs in a session of its own
+// and outlives the command, so the cleanup waits until no process holds this home in its environment and kills those left
+// after ten seconds. The cleanup of t.TempDir removes the folder behind it. The child exists when the go command returns.
+func controlHome(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Cleanup(func() {
+		// Two empty looks in a row: one can miss a process that starts another and ends meanwhile.
+		for empty, round := 0, 0; empty < 2; round++ {
+			pids := processesWithHome(t, home)
+			empty++
+			if len(pids) > 0 {
+				empty = 0
+			}
+			if round >= 600 {
+				t.Errorf("processes %v still hold the home %s", pids, home)
+				return
+			}
+			for _, pid := range pids {
+				if process, err := os.FindProcess(pid); err == nil && round >= 500 {
+					t.Logf("telemetry child %d killed after ten seconds: %v", pid, process.Kill())
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	})
+	return home
+}
+
+// processesWithHome lists the processes whose environment names home, from /proc of Linux. A process that ended while it was
+// read, or that belongs to another user, is none of them.
+func processesWithHome(t *testing.T, home string) []int {
+	t.Helper()
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		t.Fatalf("list the processes: %v", err)
+	}
+	var pids []int
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		environ, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "environ"))
+		if err == nil && slices.Contains(strings.Split(string(environ), "\x00"), "HOME="+home) {
+			pids = append(pids, pid)
+		}
+	}
+	return pids
+}
+
+// TestControlHome_WaitsForAProcessThatOutlivesTheCommand starts a process in a session of its own that writes into the home
+// late, as a paused telemetry child does. The home has to be gone when the subtest that asked for it has ended.
+func TestControlHome_WaitsForAProcessThatOutlivesTheCommand(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the processes are read from /proc")
+	}
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skipf("requires setsid: %v", err)
+	}
+	var home string
+	t.Run("late writer", func(t *testing.T) {
+		home = controlHome(t)
+		// The command ends once the writer runs in its own session: the group of the command is killed behind it.
+		late := `setsid sh -c ': > "$HOME/started"; sleep 1; mkdir -p "$HOME/.config/go"; echo late > "$HOME/.config/go/late"' > /dev/null 2>&1 &
+while [ ! -e "$HOME/started" ] && kill -0 $!; do sleep 0.01; done`
+		env := []string{"HOME=" + home, "PATH=" + os.Getenv("PATH")}
+		if out, err := runTool(t, "sh", home, env, "-c", late); err != nil {
+			t.Fatalf("start the late writer: %v: %s", err, out)
+		}
+		if pids := processesWithHome(t, home); len(pids) == 0 {
+			t.Fatal("the late writer is not seen, so the wait below proves nothing")
+		}
+	})
+	time.Sleep(1200 * time.Millisecond)
+	if _, err := os.Lstat(home); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the home came back after the cleanup: %v", err)
 	}
 }
 

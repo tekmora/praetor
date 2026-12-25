@@ -20,11 +20,12 @@ import (
 // GOWORK=off ignores a workspace file above the fixture, GOFLAGS is empty, and GOENV=off keeps
 // the settings `go env -w` stored on this machine out. That last one is what makes the empty
 // GOFLAGS hold: the go command treats an empty variable as unset and falls back to that file.
+// The telemetry child stays off (goTelemetryChild), for a caller that sets a fresh home beside it.
 func OfflineGoEnv(t testing.TB) []string {
 	t.Helper()
 	moduleCache := t.TempDir()
 	inherited := os.Environ()
-	env := make([]string, 0, len(inherited)+7)
+	env := make([]string, 0, len(inherited)+8)
 	for _, entry := range inherited {
 		key, _, _ := strings.Cut(entry, "=")
 		if !strings.HasPrefix(strings.ToUpper(key), "GO") {
@@ -39,5 +40,6 @@ func OfflineGoEnv(t testing.TB) []string {
 		"GOTOOLCHAIN=local",
 		"GOWORK=off",
 		"GOMODCACHE="+moduleCache,
+		noGoTelemetryChild,
 	)
 }
