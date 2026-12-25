@@ -21,6 +21,8 @@ import (
 
 const (
 	maxJscpdReportBytes = 16 << 20
+	maxAcrossRoots      = 1000
+	maxForeignScanRoots = maxAcrossRoots + 1 // Include the main root, even when it sorts last.
 	maxForeignScanFiles = 100000
 	maxDuplicatePairs   = 100000
 	jscpdVersionTimeout = 10 * time.Second
@@ -92,18 +94,15 @@ func scanForeign(ctx context.Context, repoPath string, acrossRoots []string, sco
 	}
 	report.ForeignScanner = scanner
 
-	data, err := executeJscpd(ctx, repoPath, bin, files)
+	duplicates, err := executeJscpd(ctx, repoPath, bin, files, roots, report)
 	if err != nil {
 		return fmt.Errorf("execute jscpd: %w", err)
 	}
-	duplicates, err := parseJscpdReport(data)
-	if err != nil {
-		return fmt.Errorf("parse jscpd report: %w", err)
-	}
 	groups := mergeDuplicatePairs(duplicates, roots, mainAbs, isCrossRoot)
 	report.ForeignDuplicates = filterDuplicateGroups(groups, repoPath, isCrossRoot)
-	updateForeignScannedLanguages(files, report)
-	reconcileForeignUnscanned(report)
+	if len(report.ForeignSkippedInputs) != 0 {
+		report.ForeignScanner += " (skipped inputs: " + LanguageFileCounts(report.ForeignSkippedInputs) + ")"
+	}
 	return nil
 }
 
@@ -117,7 +116,7 @@ func normalizeScanRoots(repoPath string, acrossRoots []string) ([]rootMapping, s
 	roots := []rootMapping{mainMapping}
 	seen := map[string]bool{cleanMain: true}
 
-	for i := 0; i < len(acrossRoots) && i < 1000; i++ {
+	for i := 0; i < len(acrossRoots) && i < maxAcrossRoots; i++ {
 		r := acrossRoots[i]
 		absR, err := filepath.Abs(r)
 		if err != nil {
@@ -174,7 +173,7 @@ func appendForeignScope(root string, scope sourceScope, files []string, skipped 
 // collectAcrossRootsFiles appends each extra root's non-generated foreign files to files and adds the generated
 // files it left out to skipped.
 func collectAcrossRootsFiles(ctx context.Context, mainAbs string, roots []rootMapping, files []string, skipped int) ([]string, int, error) {
-	for i := 0; i < len(roots) && i < 1000; i++ {
+	for i := 0; i < len(roots) && i < maxForeignScanRoots; i++ {
 		r := roots[i]
 		if r.abs == mainAbs {
 			continue
@@ -214,7 +213,30 @@ func resolveJscpdBinary(ctx context.Context, dir string) (string, string, string
 	return bin, version, ""
 }
 
-func executeJscpd(ctx context.Context, dir, bin string, files []string) (reportData []byte, retErr error) {
+// canonicalJscpdRoots resolves each scan root once for both input paths. Keep the
+// lexical mappings intact for confined reads and direct-scan report handling.
+func canonicalJscpdRoots(ctx context.Context, roots []rootMapping) (map[string]string, error) {
+	resolved := make(map[string]string, len(roots))
+	for i := 0; i < len(roots) && i < maxForeignScanRoots; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		root := roots[i]
+		real, err := filepath.EvalSymlinks(root.abs)
+		if err != nil {
+			return nil, fmt.Errorf("resolve jscpd root %q: %w", root.abs, err)
+		}
+		resolved[root.raw] = real
+	}
+	return resolved, nil
+}
+
+// executeJscpd runs jscpd under a bounded timeout and restores direct-scan paths on mirrored duplicates.
+// It returns an error if temporary directory creation, input staging, or jscpd execution fails.
+func executeJscpd(ctx context.Context, dir, bin string, files []string, roots []rootMapping, report *DedupeReport) (_ []rawJscpdDuplicate, retErr error) {
+	scanCtx, cancel := context.WithTimeout(ctx, jscpdScanTimeout)
+	defer cancel()
+
 	tmpDir, err := os.MkdirTemp("", "praetor-jscpd-*")
 	if err != nil {
 		return nil, fmt.Errorf("create jscpd temp dir: %w", err)
@@ -225,6 +247,26 @@ func executeJscpd(ctx context.Context, dir, bin string, files []string) (reportD
 		}
 	}()
 
+	inputs, originals, err := jscpdInputs(scanCtx, tmpDir, files, roots, report)
+	if err != nil {
+		return nil, fmt.Errorf("prepare jscpd inputs: %w", err)
+	}
+	// With no explicit files jscpd would scan the entire working directory.
+	if len(inputs) == 0 {
+		return nil, nil
+	}
+	duplicates, err := runJscpd(scanCtx, dir, bin, tmpDir, inputs)
+	if err != nil {
+		return nil, err
+	}
+	restoreJscpdPaths(duplicates, originals)
+	updateForeignScannedLanguages(inputs, report)
+	return duplicates, nil
+}
+
+// runJscpd writes a temporary jscpd configuration, invokes the jscpd binary on inputs, and parses the generated JSON report.
+// It returns an error if directory setup, command execution, report reading, or report parsing fails.
+func runJscpd(ctx context.Context, dir, bin, tmpDir string, inputs []string) ([]rawJscpdDuplicate, error) {
 	outDir := filepath.Join(tmpDir, "out")
 	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- the jscpd output directory holds the report file, so it needs the owner execute bit; 0o700 is least privilege
 	if err := os.MkdirAll(outDir, 0o700); err != nil {
@@ -236,14 +278,9 @@ func executeJscpd(ctx context.Context, dir, bin string, files []string) (reportD
 		return nil, err
 	}
 
-	args := make([]string, 0, len(files)+3)
-	args = append(args, "-c", cfgPath, "-s")
-	args = append(args, files...)
+	args := append([]string{"-c", cfgPath, "-s"}, inputs...)
 
-	scanCtx, cancel := context.WithTimeout(ctx, jscpdScanTimeout)
-	defer cancel()
-
-	if _, err := util.RunCommandBytes(scanCtx, dir, bin, maxJscpdReportBytes, args...); err != nil {
+	if _, err := util.RunCommandBytes(ctx, dir, bin, maxJscpdReportBytes, args...); err != nil {
 		return nil, fmt.Errorf("run jscpd: %w", err)
 	}
 
@@ -252,7 +289,11 @@ func executeJscpd(ctx context.Context, dir, bin string, files []string) (reportD
 	if err != nil {
 		return nil, fmt.Errorf("read jscpd report: %w", err)
 	}
-	return data, nil
+	duplicates, err := parseJscpdReport(data)
+	if err != nil {
+		return nil, fmt.Errorf("parse jscpd report: %w", err)
+	}
+	return duplicates, nil
 }
 
 func writeJscpdConfig(path, outputDir string) error {
@@ -625,7 +666,7 @@ func formatHashLocationLine(loc FileLocation, mainAbs string, roots []rootMappin
 // relPathForGroupHash resolves an absolute file path to a root key and a slash-separated path relative to its enclosing repository root.
 func relPathForGroupHash(absName, mainAbs string, roots []rootMapping) (rootKey, rel string) {
 	absPath := filepath.Clean(absName)
-	for i := 0; i < len(roots) && i < 1000; i++ {
+	for i := 0; i < len(roots) && i < maxForeignScanRoots; i++ {
 		r := roots[i]
 		if absPath != r.abs && !strings.HasPrefix(absPath, r.abs+string(filepath.Separator)) {
 			continue
@@ -648,7 +689,7 @@ func hashLocationRoot(loc FileLocation, mainAbs string, roots []rootMapping) str
 	if loc.Root == "" {
 		return ""
 	}
-	for i := 0; i < len(roots) && i < 1000; i++ {
+	for i := 0; i < len(roots) && i < maxForeignScanRoots; i++ {
 		r := roots[i]
 		if r.raw != loc.Root {
 			continue
@@ -664,7 +705,7 @@ func hashLocationRoot(loc FileLocation, mainAbs string, roots []rootMapping) str
 // resolveFileLocation maps a scanner span to its root-relative path without reading source.
 func resolveFileLocation(file rawJscpdFile, roots []rootMapping, isCrossRoot bool) FileLocation {
 	absPath := filepath.Clean(file.Name)
-	for i := 0; i < len(roots) && i < 1000; i++ {
+	for i := 0; i < len(roots) && i < maxForeignScanRoots; i++ {
 		r := roots[i]
 		if absPath == r.abs || strings.HasPrefix(absPath, r.abs+string(filepath.Separator)) {
 			rel, err := filepath.Rel(r.abs, absPath)
@@ -761,21 +802,14 @@ func reconcileSkippedGeneratedUnscanned(scope sourceScope, report *DedupeReport)
 	}
 }
 
-// reconcileForeignUnscanned drops languages jscpd scanned from Unscanned so partial coverage
-// names only sources the foreign scan did not read.
-func reconcileForeignUnscanned(report *DedupeReport) {
-	if report.Unscanned == nil || report.ForeignScanned == nil {
-		return
+// skipForeignInput records omitted arguments. An alias of a covered target
+// adds no gap in language coverage.
+func (r *DedupeReport) skipForeignInput(path, reason string) {
+	if r.ForeignSkippedInputs == nil {
+		r.ForeignSkippedInputs = make(map[string]int)
 	}
-	for lang, scanned := range report.ForeignScanned {
-		remain, ok := report.Unscanned[lang]
-		if !ok {
-			continue
-		}
-		if remain <= scanned {
-			delete(report.Unscanned, lang)
-			continue
-		}
-		report.Unscanned[lang] = remain - scanned
+	r.ForeignSkippedInputs[reason]++
+	if lang := foreignSourceLanguage(path); lang != "" && reason != "duplicate target" {
+		r.Unscanned[lang]++
 	}
 }

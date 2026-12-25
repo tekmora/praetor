@@ -95,10 +95,12 @@ type DedupeReport struct {
 	ForeignDuplicates []DuplicateGroup `json:"foreign_duplicates,omitempty"`
 	// ForeignExcepted holds foreign groups fully excused by live HISS-19 exceptions.
 	ForeignExcepted []DuplicateGroup `json:"foreign_excepted,omitempty"`
-	// ForeignScanner records the name and version of the foreign scanner when executed.
+	// ForeignScanner names the scanner and version, followed by any input omissions.
 	ForeignScanner string `json:"foreign_scanner,omitempty"`
 	// ForeignSkipped records why the foreign scan was skipped, if applicable.
 	ForeignSkipped string `json:"foreign_skipped,omitempty"`
+	// ForeignSkippedInputs counts omitted arguments by reason, including redundant aliases.
+	ForeignSkippedInputs map[string]int `json:"foreign_skipped_inputs,omitempty"`
 	// ForeignScanned counts source files per language scanned by the foreign scanner.
 	ForeignScanned map[string]int `json:"foreign_scanned,omitempty"`
 }

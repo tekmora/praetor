@@ -1670,7 +1670,9 @@ func harnessAdditionsFixture(t *testing.T, harness, eol string) (edited string, 
 		}
 		lines = append(lines, line)
 	}
+	// REUSE-IgnoreStart
 	preamble := "<!-- SPDX-FileCopyrightText: 2026 Example Maintainers -->" + eol + "<!-- SPDX-License-Identifier: MIT -->" + eol + eol
+	// REUSE-IgnoreEnd
 	tail := harnessSeparator + "\n# Repository Rules\n\nKeep this.\n"
 	return preamble + strings.TrimSpace(strings.Join(lines, "\n")) + "\n" + tail, own
 }
@@ -1698,9 +1700,11 @@ func TestAdopt_AgentsMD_ForceKeepsRepositoryAdditions(t *testing.T) {
 	}
 	assertNoIssues(t, rep)
 	content := mustRead(t, agents)
+	// REUSE-IgnoreStart
 	if !strings.HasPrefix(content, "<!-- SPDX-FileCopyrightText: 2026 Example Maintainers -->\n<!-- SPDX-License-Identifier: MIT -->\n\n<!-- markdownlint-capture -->\n<!-- markdownlint-disable MD013 -->\n") {
 		t.Errorf("the preamble must stay above the harness start line:\n%s", content)
 	}
+	// REUSE-IgnoreEnd
 	if !strings.HasSuffix(content, "\n---\n\n# Repository Rules\n\nKeep this.\n") {
 		t.Errorf("the repository instructions must stay below the harness:\n%s", content)
 	}
@@ -1756,9 +1760,11 @@ func TestAdopt_AgentsMD_ForceKeepsCRLFPreamble(t *testing.T) {
 			}
 			assertNoIssues(t, rep)
 			content := mustRead(t, agents)
+			// REUSE-IgnoreStart
 			if !strings.HasPrefix(content, "<!-- SPDX-FileCopyrightText: 2026 Example Maintainers -->\r\n<!-- SPDX-License-Identifier: MIT -->\r\n\r\n<!-- markdownlint-capture -->\r\n<!-- markdownlint-disable MD013 -->\r\n") {
 				t.Errorf("the CRLF preamble must stay above the harness:\n%q", content[:min(len(content), 200)])
 			}
+			// REUSE-IgnoreEnd
 			if strings.Count(content, "\n") != strings.Count(content, "\r\n") || !strings.Contains(content, own[1]+"\r\n") {
 				t.Errorf("the refreshed file must keep CRLF throughout and the escaped-pipe row as written")
 			}
@@ -1802,9 +1808,11 @@ func TestAdopt_AgentsMD_ForceReplacesRenamedHarnessTitle(t *testing.T) {
 			t.Errorf("%q occurs %d times, want %d:\n%s", want, got, count, content)
 		}
 	}
+	// REUSE-IgnoreStart
 	if !strings.HasPrefix(content, "<!-- SPDX-FileCopyrightText: 2026 Example Maintainers -->\n<!-- SPDX-License-Identifier: MIT -->\n\n<!-- markdownlint-capture -->\n<!-- markdownlint-disable MD013 -->\n"+title+"\n") {
 		t.Errorf("the preamble must stay directly above the regenerated harness:\n%s", content)
 	}
+	// REUSE-IgnoreEnd
 	if detail := findActionDetail(rep.ActionDetails, agentsFile); !hasAction(rep, agentsFile, actionReplace) || !strings.Contains(detail, `"# Our Agent Rules"`) {
 		t.Errorf("the renamed title must be quoted in a replace entry, got %q", detail)
 	}
