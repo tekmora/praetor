@@ -211,7 +211,10 @@ func TestMeasureBuildWarnings_GoLanesFollowTheVetStep(t *testing.T) {
 func TestMeasureBuildWarnings_Boundary_NoLanes(t *testing.T) {
 	steps := "      - run: go install golang.org/x/tools/cmd/goimports@v0.40.0\n" +
 		"      - run: go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.6.0 run\n" +
-		"      - run: go run tools/apicompat/gate/main.go -base=\"$BASE\"\n" +
+		"      - run: |\n          base=\"${BASE:-$MERGE_GROUP_BASE}\"\n" +
+		"          if [ -z \"$base\" ] && [ \"$GITHUB_EVENT_NAME\" != push ]; then\n" +
+		"            echo \"::error::The $GITHUB_EVENT_NAME event names no base\" \\\n              \"revision\"\n" +
+		"            exit 1\n          fi\n          go run tools/apicompat/gate/main.go -base=\"$base\"\n" +
 		"      - run: gcc --version && clang-format -i src/a.c && clang-tidy src/a.c\n" +
 		"      - run: cmake --version; cmake -E make_directory build\n" +
 		"      - run: echo cargo build\n" +

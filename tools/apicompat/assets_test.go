@@ -94,16 +94,28 @@ func TestWorkflowRunsTheGate(t *testing.T) {
 	if got := spec.Jobs["api-compatibility"].TimeoutMinutes.Value; got != strconv.Itoa(baseJobMinutes) {
 		t.Errorf("api-compatibility job timeout-minutes = %q, want %d", got, baseJobMinutes)
 	}
+	assertGateRun(t)
+}
+
+// assertGateRun checks the gate step's script and that both bases reach it through env.
+func assertGateRun(t *testing.T) {
+	t.Helper()
 	runs, err := forge.WorkflowRuns([]byte(Workflow))
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "go run " + Directory + "/" + GateFile + " -base=\"$BASE\""
-	if len(runs) != 2 || runs[0].Name != ghworkflow.HostedGateDraftStepName || runs[1].Script != want {
-		t.Fatalf("workflow runs %+v, want the draft step and the one gate step %q", runs, want)
+	want := "\ngo run " + Directory + "/" + GateFile + " -base=\"$base\""
+	if len(runs) != 2 || runs[0].Name != ghworkflow.HostedGateDraftStepName || !strings.HasSuffix(strings.TrimSpace(runs[1].Script), want) {
+		t.Fatalf("workflow runs %+v, want the draft step and the one gate step ending in %q", runs, want)
+	}
+	if strings.Contains(runs[1].Script, "${{") {
+		t.Fatalf("the gate step interpolates a GitHub expression into run: %q", runs[1].Script)
 	}
 	if !strings.Contains(Workflow, "BASE: ${{ github.event.pull_request.base.sha }}") {
 		t.Fatal("the pull request base does not reach the gate through env")
+	}
+	if !strings.Contains(Workflow, "MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}") {
+		t.Fatal("the merge group base does not reach the gate through env")
 	}
 }
 
@@ -252,13 +264,16 @@ func compareStepEnv(env map[string]string) error {
 	if got := env["BASE"]; got != "${{ github.event.pull_request.base.sha }}" {
 		return fmt.Errorf("compare step BASE = %v, want ${{ github.event.pull_request.base.sha }}", got)
 	}
+	if got := env["MERGE_GROUP_BASE"]; got != "${{ github.event.merge_group.base_sha }}" {
+		return fmt.Errorf("compare step MERGE_GROUP_BASE = %v, want ${{ github.event.merge_group.base_sha }}", got)
+	}
 	if got := env["TMPDIR"]; got != "${{ runner.temp }}" {
 		return fmt.Errorf("compare step TMPDIR = %v, want ${{ runner.temp }}", got)
 	}
 	return nil
 }
 
-// assertCompareStep requires the hosted compare step to carry BASE, GOTOOLCHAIN and TMPDIR (#1907).
+// assertCompareStep requires the hosted compare step to carry both bases, GOTOOLCHAIN and TMPDIR (#1907).
 func assertCompareStep(t *testing.T, step *ghworkflow.Step) {
 	t.Helper()
 	if step == nil {
@@ -306,8 +321,9 @@ func TestWorkflowToolchainConfiguration(t *testing.T) {
 func TestWorkflowCompareStepEnvNegative(t *testing.T) {
 	t.Parallel()
 	env := map[string]string{
-		"BASE":        "${{ github.event.pull_request.base.sha }}",
-		"GOTOOLCHAIN": "auto",
+		"BASE":             "${{ github.event.pull_request.base.sha }}",
+		"MERGE_GROUP_BASE": "${{ github.event.merge_group.base_sha }}",
+		"GOTOOLCHAIN":      "auto",
 	}
 	if err := compareStepEnv(env); err == nil || !strings.Contains(err.Error(), "TMPDIR") {
 		t.Fatalf("compareStepEnv = %v, want error naming TMPDIR", err)

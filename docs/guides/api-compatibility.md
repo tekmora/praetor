@@ -331,10 +331,27 @@ binary you built.
    `TestGate_Positive_ComparesNestedModulesWithoutTheRootVendorDirectory`,
    `TestGate_Boundary_VendorFreeCloneScope`).
 
-The base is `-base` when given; the workflow passes the pull request's base commit. Otherwise it
-is the newest root release tag, `vMAJOR.MINOR.PATCH` with no directory prefix and no pre-release
-suffix, merged into `HEAD`. A nested module's tag (`lib/v1.2.3`) is never selected. With neither,
-there is no published API, and the gate passes saying so; a push builds on that.
+The base is `-base` when given. Otherwise it is the newest root release tag,
+`vMAJOR.MINOR.PATCH` with no directory prefix and no pre-release suffix, merged into `HEAD`. A
+nested module's tag (`lib/v1.2.3`) is never selected. With neither, there is no published API, and
+the gate passes saying so; a push builds on that.
+
+The workflow passes the base by event (`TestCompareStepBasePerEvent` runs the step for each):
+
+| Event | Base |
+| :--- | :--- |
+| `pull_request` | the pull request's base commit (`github.event.pull_request.base.sha`) |
+| `merge_group` | the merge group's base commit (`github.event.merge_group.base_sha`) |
+| `push` | none: the newest root release tag |
+| any event but `push` that carries neither commit | none: the step fails, `The <event> event names no base revision` |
+
+An earlier Praetor wrote a step that read the pull request's base only. To move on, run
+`praetorctl adopt`: an unedited earlier `.github/workflows/praetor-api.yml` refreshes without
+`--force` (`TestPriorDigests` in `tools/apicompat/assets_test.go`). Where `.standards.lock` pins
+another engine version, plain adoption keeps the file (`matchesLockedEngine` in
+`internal/adopt/managed_family.go`); run
+`praetorctl adopt --force --lock-source-root=/path/to/praetor` with the checkout of the release that
+carries this step. Code that compares against the exported `apicompat.Workflow` sees the new text.
 
 ## Exit status and policy
 

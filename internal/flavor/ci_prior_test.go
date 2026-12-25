@@ -95,7 +95,13 @@ func ciWorkflowTemplate(flv flavor.Flavor) (flavor.TemplateItem, bool) {
 	return flavor.TemplateItem{}, false
 }
 
-// ciPriors returns the CI template a flavor scaffolds and the earlier texts of it, by fixture
+// wroteText reports whether flavor name wrote the frozen CI text. The two Rust flavors share a fixture directory,
+// and only the rust-library body runs cargo semver-checks, so that call tells their texts apart.
+func wroteText(name, text string) bool {
+	return ciWorkflowFlavors[name] != "rust" || strings.Contains(text, "cargo semver-checks") == (name == "rust-library")
+}
+
+// ciPriors returns the CI template a flavor scaffolds and the earlier texts that flavor wrote, by fixture
 // name, in LF.
 func ciPriors(t *testing.T, name string) (flavor.TemplateItem, map[string]string) {
 	t.Helper()
@@ -107,7 +113,9 @@ func ciPriors(t *testing.T, name string) (flavor.TemplateItem, map[string]string
 	if !ok {
 		t.Fatalf("%s scaffolds no CI workflow", name)
 	}
-	return tmpl, readPriorFixtures(t, path.Join(ciPriorFixtures, ciWorkflowFlavors[name]))
+	fixtures := readPriorFixtures(t, path.Join(ciPriorFixtures, ciWorkflowFlavors[name]))
+	maps.DeleteFunc(fixtures, func(_, text string) bool { return !wroteText(name, text) })
+	return tmpl, fixtures
 }
 
 // applyOver applies flavor name, without --force unless force, to a repository holding its
@@ -148,6 +156,10 @@ func TestCIWorkflowPriorTextsAreRecorded(t *testing.T) {
 			t.Fatalf("%s renders %s, not a template under templates/%s", name, tmpl.Source, dir)
 		}
 		assertPriorFixturesRecorded(t, tmpl.Prior, fixtures, path.Join(ciPriorFixtures, ciWorkflowFlavors[name]))
+		if sibling := tmpl.Sibling.Flavor; sibling != "" {
+			_, theirs := ciPriors(t, sibling)
+			assertPriorFixturesRecorded(t, tmpl.Sibling.Prior, theirs, path.Join(ciPriorFixtures, ciWorkflowFlavors[sibling]))
+		}
 		current := scaffoldInto(t, name, ciWorkflowPath)[ciWorkflowPath]
 		if _, known, _ := util.LookupCanonicalText([]byte(current), tmpl.Prior); known {
 			t.Errorf("%s records its current CI workflow rendering as an earlier text", name)
@@ -194,6 +206,77 @@ func TestCIWorkflowApply_Negative_KeepsAnEditedCopy(t *testing.T) {
 		report, got := applyOver(t, name, edited, true)
 		if want := scaffoldInto(t, name, ciWorkflowPath)[ciWorkflowPath]; got != want || !slices.Contains(report.CreatedTemplates, ciWorkflowPath) {
 			t.Errorf("%s --force over an edited copy: replaced %v, created %v", name, got == want, report.CreatedTemplates)
+		}
+	}
+}
+
+// rustFlavorChanges are the changes of flavor, from and to, between two CI bodies that check different things.
+var rustFlavorChanges = [][2]string{{"rust-library", "rust-systems"}, {"rust-systems", "rust-library"}}
+
+// Negative: every earlier CI text of one Rust flavor survives an apply of the other without --force, byte for byte
+// in either line-ending style, and the report names the flavor that wrote it and --force.
+func TestCIWorkflowApply_Negative_KeepsTheOtherRustFlavorsText(t *testing.T) {
+	for _, change := range rustFlavorChanges {
+		_, fixtures := ciPriors(t, change[0])
+		for _, fixture := range slices.Sorted(maps.Keys(fixtures)) {
+			for _, crlf := range []bool{false, true} {
+				label := fmt.Sprintf("%s %s (crlf %v)", change[0], fixture, crlf)
+				assertSiblingTextKept(t, change, label, util.RestoreLineEndings(fixtures[fixture], crlf))
+			}
+		}
+	}
+}
+
+// assertSiblingTextKept applies the target flavor of change over before, a text its source flavor wrote.
+func assertSiblingTextKept(t *testing.T, change [2]string, label, before string) {
+	t.Helper()
+	from, to := change[0], change[1]
+	report, got := applyOver(t, to, before, false)
+	if got != before || slices.Contains(report.RefreshedTemplates, ciWorkflowPath) || !slices.Contains(report.SkippedTemplates, ciWorkflowPath) {
+		t.Errorf("%s over %s: kept %v, refreshed %v, skipped %v", to, label, got == before, report.RefreshedTemplates, report.SkippedTemplates)
+	}
+	notes := strings.Join(report.Notes, "\n")
+	for _, want := range []string{ciWorkflowPath + " is kept", "--flavor=" + from, "--flavor=" + to + " --force"} {
+		if !strings.Contains(notes, want) {
+			t.Errorf("%s over %s: no note says %q: %q", to, label, want, notes)
+		}
+	}
+}
+
+// Positive: --force replaces the other flavor's earlier text. Boundary: that flavor's current rendering is kept as
+// before, and an edited copy of its earlier text is kept without a note, since it is no longer that text.
+func TestCIWorkflowApply_Boundary_ChangeOfRustFlavor(t *testing.T) {
+	for _, change := range rustFlavorChanges {
+		from, to := change[0], change[1]
+		_, fixtures := ciPriors(t, from)
+		earlier := fixtures[slices.Sorted(maps.Keys(fixtures))[0]]
+		wanted := scaffoldInto(t, to, ciWorkflowPath)[ciWorkflowPath]
+		if report, got := applyOver(t, to, earlier, true); got != wanted || !slices.Contains(report.CreatedTemplates, ciWorkflowPath) {
+			t.Errorf("%s --force over a %s text: replaced %v, created %v", to, from, got == wanted, report.CreatedTemplates)
+		}
+		current := scaffoldInto(t, from, ciWorkflowPath)[ciWorkflowPath]
+		for label, before := range map[string]string{"current": current, "edited earlier": earlier + "# tuned by the repository\n"} {
+			report, got := applyOver(t, to, before, false)
+			if notes := strings.Join(report.Notes, "\n"); got != before || strings.Contains(notes, ciWorkflowPath+" is kept: it holds") {
+				t.Errorf("%s over the %s %s text: kept %v, notes %q", to, label, from, got == before, notes)
+			}
+		}
+	}
+}
+
+// Two templates that render different bodies at one path record different earlier texts, across every registered
+// flavor, so no change of flavor replaces the other's file without --force.
+func TestFlavorsWithDifferentBodiesShareNoEarlierText(t *testing.T) {
+	sources := map[string]string{}
+	for _, flv := range flavor.List() {
+		for _, tmpl := range flv.RequiredTemplates() {
+			for digest := range tmpl.Prior {
+				key := tmpl.Path + " " + digest
+				if other, ok := sources[key]; ok && other != tmpl.Source {
+					t.Errorf("%s and %s both record the earlier text %s of %s", other, tmpl.Source, digest, tmpl.Path)
+				}
+				sources[key] = tmpl.Source
+			}
 		}
 	}
 }
