@@ -85,7 +85,8 @@ func readPyproject(repoPath string) (pyproject, error) {
 }
 
 // decodePyproject reads a pyproject.toml whose tables have the shape the format gives them. Any other
-// is an error, not a manifest without ruff: ruff also reads a tool that is an array.
+// is an error, not a manifest without ruff: ruff also reads a tool that is an array, and it refuses a
+// project whose tool.ruff is no table, which a ruff.toml written beside it would hide.
 func decodePyproject(data []byte) (pyproject, error) {
 	var document pyproject
 	// ruff reads past a byte-order mark, which the TOML decoder refuses.
@@ -97,6 +98,11 @@ func decodePyproject(data []byte) (pyproject, error) {
 			if _, table := value.(map[string]any); !table {
 				return nil, fmt.Errorf("parse %s: %s is no table", pyprojectFile, key)
 			}
+		}
+	}
+	if tool, ok := document["tool"].(map[string]any); ok && tool["ruff"] != nil {
+		if _, table := tool["ruff"].(map[string]any); !table {
+			return nil, fmt.Errorf("parse %s: tool.ruff is no table", pyprojectFile)
 		}
 	}
 	if project, ok := document["project"].(map[string]any); ok {
