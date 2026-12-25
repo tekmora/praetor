@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/util"
@@ -99,28 +101,174 @@ func TestSessionReservationLockDeadline(t *testing.T) {
 	}
 }
 
+// writeProc writes a fake /proc tree: path below root to content.
+func writeProc(root string, files map[string]string) error {
+	for name, data := range files {
+		path := filepath.Join(root, name)
+		// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a fake /proc directory needs the owner search bit to hold entries
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			return err
+		}
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// plantProc is writeProc for the setup of a test.
+func plantProc(t *testing.T, root string, files map[string]string) {
+	t.Helper()
+	if err := writeProc(root, files); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// sessionTree is the tree of a started session: pasta 10, bwrap 11 and the init 12, which is process 2 of the namespace.
+func sessionTree() map[string]string {
+	return map[string]string{
+		"10/task/10/children": "11", "11/status": "Name: bwrap\nNSpid:\t11\t1\n",
+		"11/task/11/children": "12", "12/status": "Name: init\nNSpid:\t12\t2\t1\n", "12/task/12/children": "",
+	}
+}
+
 // TestSessionChildrenWalk plants a process tree with namespace IDs and requires the matching init or an error for a missing match.
 func TestSessionChildrenWalk(t *testing.T) {
 	root := t.TempDir()
-	for _, item := range []struct{ path, data string }{
-		{"10/task/10/children", "11"}, {"11/status", "Name: bwrap\nNSpid:\t11\t1\n"},
-		{"11/task/11/children", "12"}, {"12/status", "Name: init\nNSpid:\t12\t2\t1\n"}, {"12/task/12/children", ""},
-	} {
-		path := filepath.Join(root, item.path)
-		// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a fake /proc directory needs the owner search bit to hold entries
-		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte(item.data), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	plantProc(t, root, sessionTree())
 	pid, err := findSessionInit(root, 10, 2)
 	if err != nil || pid != 12 {
 		t.Fatalf("walk: %d %v", pid, err)
 	}
 	if _, err := findSessionInit(root, 10, 3); err == nil || !strings.Contains(err.Error(), "no NSpid match") {
 		t.Fatalf("missing match: %v", err)
+	}
+}
+
+// TestSessionChildrenWalk_ProcessGone: a process that ended between the listing and its read is skipped on every level, the
+// one the walk starts from is needed, and any other failure of a read still ends the walk.
+func TestSessionChildrenWalk_ProcessGone(t *testing.T) {
+	for _, tc := range []struct {
+		name, refusal string
+		tree          map[string]string // laid over sessionTree
+	}{
+		{"first level, no status", "", map[string]string{"10/task/10/children": "13 11"}},
+		{"second level, no status", "", map[string]string{"11/task/11/children": "14 12"}},
+		{"status read, tasks gone", "", map[string]string{"10/task/10/children": "15 11", "15/status": "Name: sh\nNSpid:\t15\n"}},
+		{"thread gone", "", map[string]string{"11/task/16/comm": "bwrap"}},
+		{"nothing but ended processes", "no NSpid match", map[string]string{"10/task/10/children": "13 14"}},
+		{"status is no file", "session children walk", map[string]string{"10/task/10/children": "17 11", "17/status/x": ""}},
+		{"listed tasks are a file", "session children walk", map[string]string{"10/task/10/children": "18 11", "18/status": "Name: sh\nNSpid:\t18\n", "18/task": ""}},
+		{"listed children are a folder", "session children walk", map[string]string{"11/task/19/children/x": ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			tree := sessionTree()
+			maps.Copy(tree, tc.tree)
+			plantProc(t, root, tree)
+			pid, err := findSessionInit(root, 10, 2)
+			if tc.refusal == "" && (err != nil || pid != 12) {
+				t.Errorf("walk: %d %v", pid, err)
+			}
+			if tc.refusal != "" && (err == nil || !strings.Contains(err.Error(), tc.refusal)) {
+				t.Errorf("walk: %d %v, want %q", pid, err, tc.refusal)
+			}
+		})
+	}
+	if _, err := findSessionInit(t.TempDir(), 10, 2); !util.ProcessGone(err) {
+		t.Errorf("the process the walk starts from is gone: %v", err)
+	}
+}
+
+// TestThreadChildren_EndAfterListing holds the two ends apart that a read after the listing cannot tell: of a thread, which is skipped,
+// and of the process, which is reported as gone.
+func TestThreadChildren_EndAfterListing(t *testing.T) {
+	for _, tc := range []struct {
+		name, removed string
+		tree          map[string]string
+		want          []int
+		gone          bool
+	}{
+		{"process", "10", map[string]string{"10/task/10/children": "11", "10/task/16/children": ""}, nil, true},
+		{"every thread", "10/task/16", map[string]string{"10/task/16/children": "", "10/comm": "pasta"}, nil, false},
+		{"one thread of two", "10/task/16", map[string]string{"10/task/10/children": "11 12", "10/task/16/children": ""}, []int{11, 12}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			plantProc(t, root, tc.tree)
+			task := filepath.Join(root, "10", "task")
+			listed, err := os.ReadDir(task)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.RemoveAll(filepath.Join(root, tc.removed)); err != nil {
+				t.Fatal(err)
+			}
+			got, err := threadChildren(task, listed)
+			if util.ProcessGone(err) != tc.gone || (err != nil && !tc.gone) || !slices.Equal(got, tc.want) {
+				t.Errorf("children %v, error %v; want %v, gone %v", got, err, tc.want, tc.gone)
+			}
+		})
+	}
+}
+
+// TestOwnerIsStale: an owner that is absent, ended during the read or has another start tick is stale; an unread one is an error.
+func TestOwnerIsStale(t *testing.T) {
+	entry := sessionReservation{Owner: 7, OwnerStartTick: 100}
+	for _, tc := range []struct {
+		name  string
+		entry sessionReservation
+		start uint64
+		err   error
+		want  bool
+		fails bool
+	}{
+		{"absent", entry, 0, &os.PathError{Op: "open", Path: "/proc/7/stat", Err: syscall.ENOENT}, true, false},
+		{"ended during the read", entry, 0, &os.PathError{Op: "read", Path: "/proc/7/stat", Err: syscall.ESRCH}, true, false},
+		{"unread", entry, 0, &os.PathError{Op: "open", Path: "/proc/7/stat", Err: syscall.EACCES}, false, true},
+		{"alive", entry, 100, nil, false, false},
+		{"number used again", entry, 101, nil, true, false},
+		{"no recorded start", sessionReservation{Owner: 7}, 101, nil, false, false},
+	} {
+		got, err := ownerIsStale(tc.entry, tc.start, tc.err)
+		if got != tc.want || (err != nil) != tc.fails {
+			t.Errorf("%s: %v %v", tc.name, got, err)
+		}
+	}
+}
+
+// TestSessionChildrenWalk_ProcessEndsDuringWalk ends fifty listed processes one after another while the tree is walked, the
+// last listed one first, so the walk meets some that are there and some that are gone.
+func TestSessionChildrenWalk_ProcessEndsDuringWalk(t *testing.T) {
+	for range 40 {
+		root := t.TempDir()
+		tree := sessionTree()
+		var listed []string
+		for pid := range 50 {
+			name := strconv.Itoa(20 + pid)
+			listed = append(listed, name)
+			tree[name+"/status"] = "Name: sh\nNSpid:\t" + name + "\n"
+			tree[name+"/task/"+name+"/children"] = ""
+		}
+		tree["10/task/10/children"] = strings.Join(listed, " ") + " 11"
+		plantProc(t, root, tree)
+		started, ended := make(chan struct{}), make(chan error, 1)
+		go func() {
+			var errs error
+			close(started)
+			for _, name := range slices.Backward(listed) {
+				errs = errors.Join(errs, os.RemoveAll(filepath.Join(root, name)))
+			}
+			ended <- errs
+		}()
+		<-started
+		pid, err := findSessionInit(root, 10, 2)
+		if removeErr := <-ended; removeErr != nil {
+			t.Fatal(removeErr)
+		}
+		if err != nil || pid != 12 {
+			t.Fatalf("walk: %d %v", pid, err)
+		}
 	}
 }
 

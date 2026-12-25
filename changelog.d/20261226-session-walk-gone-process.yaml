@@ -1,0 +1,2 @@
+type: fixed
+title: 'A sandboxed race run no longer ends before its first test when a short-lived process exits while the sandbox looks for its init: `session children walk` skips a process that is gone by the time it is read'

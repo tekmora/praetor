@@ -7,10 +7,12 @@ package util
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -92,5 +94,25 @@ func checkProc(t *testing.T, what string, err error, wantErr string, got, want i
 	}
 	if err != nil || got != want {
 		t.Fatalf("%s: got (%d, %v), want %d", what, got, err, want)
+	}
+}
+
+// TestProcessGone: an absent procfs entry and a process reaped between open and read (ESRCH) both mean the process
+// exited; any other read failure stays an error.
+func TestProcessGone(t *testing.T) {
+	cases := []struct {
+		label string
+		err   error
+		gone  bool
+	}{
+		{"absent entry", fmt.Errorf("read stat: %w", os.ErrNotExist), true},
+		{"reaped during read", fmt.Errorf("read stat: %w", &os.PathError{Op: "read", Path: "/proc/1/stat", Err: syscall.ESRCH}), true},
+		{"permission denied", fmt.Errorf("read stat: %w", syscall.EACCES), false},
+		{"no error", nil, false},
+	}
+	for _, tc := range cases {
+		if got := ProcessGone(tc.err); got != tc.gone {
+			t.Errorf("%s: ProcessGone = %v, want %v", tc.label, got, tc.gone)
+		}
 	}
 }

@@ -8,10 +8,18 @@ package util
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 )
+
+// ProcessGone reports a procfs read of a process that has exited: the entry is absent, or the process was reaped
+// between open and read, which Linux reports as ESRCH.
+func ProcessGone(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
+}
 
 // procStatFields reads fields 3 onward, after the final parenthesis of the process name.
 func procStatFields(root string, pid int) ([]string, error) {
