@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cordanaLLM/praetor/internal/admission"
 	"github.com/cordanaLLM/praetor/internal/devcontainer"
 	"github.com/cordanaLLM/praetor/internal/lockdown"
 	"github.com/cordanaLLM/praetor/internal/testsupport"
@@ -50,6 +51,11 @@ var cachedGoToolchainPaths = sync.OnceValues(func() (goToolchainPaths, error) {
 func TestMain(m *testing.M) {
 	if code, served := serveTestExec(os.Args); served {
 		os.Exit(code)
+	}
+	// A test run inside an admitted push inherits its lease marker; the stage fixtures must not take that step's limits.
+	if err := os.Unsetenv(admission.LocalLeaseEnv); err != nil {
+		fmt.Fprintf(os.Stderr, "gating test setup: %v\n", err)
+		os.Exit(1)
 	}
 	if _, err := cachedGoToolchainPaths(); err != nil {
 		fmt.Fprintf(os.Stderr, "gating test setup: %v\n", err)

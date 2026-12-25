@@ -6,6 +6,7 @@ package gating
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/admission"
+	"github.com/cordanaLLM/praetor/internal/sentinel"
 )
 
 const (
@@ -93,30 +95,110 @@ func resolveRaceScope(ctx context.Context, cfg *stageConfig) (raceScopeConfig, e
 	return raceScopeConfig{useScope: true, limits: limits}, nil
 }
 
+// waitRaceAdmission holds the race stage until the host can take it: first by the limits of the admitted step it runs in, and
+// where no lease gives any, or no longer does, by the default capped by the host. The log says which, and why.
 func waitRaceAdmission(ctx context.Context, cfg *stageConfig) error {
 	if os.Getenv(GateAdmissionEnv) == "off" {
-		if _, err := fmt.Fprintf(cfg.admissionLogWriter(), "admission race: skipped (%s=off)\n", GateAdmissionEnv); err != nil {
-			return fmt.Errorf("admission race: write the log: %w", err)
-		}
-		return nil
+		return logRace(cfg, fmt.Sprintf("skipped (%s=off)", GateAdmissionEnv))
 	}
+	ctx, cancel := raceWaitBudget(ctx)
+	defer cancel()
 	first, err := cfg.hostReaderFunc()(ctx)
 	if err != nil {
 		return fmt.Errorf("admission race: read the host: %w", err)
 	}
 	policy := admission.HostCappedPolicy(first)
 	policy.Landing = admission.LandingEnvironment()
-	maxWait := TestStageTimeout
-	if deadline, ok := ctx.Deadline(); ok {
-		if left := time.Until(deadline); left > 0 {
-			maxWait = left
-		}
+	err = waitRaceByLease(ctx, cfg, policy)
+	var unusable raceLeaseError
+	if !errors.As(err, &unusable) {
+		return err
 	}
+	// This wait looks for no lease, so a new one in the slot of the holder that ended cannot change its limits.
+	if err := logRace(cfg, "host default limits: "+strings.ReplaceAll(unusable.Error(), "\n", "; ")); err != nil {
+		return err
+	}
+	return waitRace(ctx, cfg, policy, cfg.hostReaderFunc())
+}
+
+// raceWaitBudget gives both waits of the stage one deadline: the caller's, or TestStageTimeout from now without one.
+func raceWaitBudget(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, TestStageTimeout)
+}
+
+// raceLeaseError says why there is no admission lease the stage can wait by, or none any more.
+type raceLeaseError struct{ cause error }
+
+func (e raceLeaseError) Error() string { return e.cause.Error() }
+
+func (e raceLeaseError) Unwrap() error { return e.cause }
+
+// raceLease returns the limits beside the admission lease this process runs in, or a raceLeaseError. A lookup that the end of
+// ctx cut short says nothing about the lease, so it is an error of another kind.
+func raceLease(ctx context.Context) (admission.Policy, error) {
+	policy, err := admission.InheritedLocalPolicy(ctx, os.Getenv(admission.LocalLeaseEnv))
+	if err == nil {
+		return policy, nil
+	}
+	if ended := ctx.Err(); ended != nil {
+		return admission.Policy{}, fmt.Errorf("look up the admission lease: %w", ended)
+	}
+	return admission.Policy{}, raceLeaseError{cause: err}
+}
+
+// waitRaceByLease waits by the limits the admitted local step around this process was admitted under, taken from its
+// verified admission lease: by another limit an admitted push would wait a second time while it holds a builder slot. The
+// holder of the lease can end during the wait, and its slot goes to another step. So the lease is checked before every
+// reading and once more after the last one, and without it the wait ends with a raceLeaseError. host is the default of this
+// host, for Policy.Within.
+//
+// The other readers of that default take no lease's limits: the agent hook (internal/agenthook) judges a command before
+// any admission covers it and refuses instead of waiting, and a scheduled dogfood run (internal/dogfood) reports a held
+// host instead of waiting. Neither leaves a slot idle.
+func waitRaceByLease(ctx context.Context, cfg *stageConfig, host admission.Policy) error {
+	outer, err := raceLease(ctx)
+	if err != nil {
+		return fmt.Errorf("admission race: %w", err)
+	}
+	policy := host.Within(outer)
+	if err := logRace(cfg, "limits of the admitted step it runs in: "+policy.LimitsText()); err != nil {
+		return err
+	}
+	read := cfg.hostReaderFunc()
+	err = waitRace(ctx, cfg, policy, func(ctx context.Context) (sentinel.HostStats, error) {
+		if _, err := raceLease(ctx); err != nil {
+			return sentinel.HostStats{}, err
+		}
+		return read(ctx)
+	})
+	if err != nil {
+		return err
+	}
+	if _, err := raceLease(ctx); err != nil {
+		return fmt.Errorf("admission race: %w", err)
+	}
+	return nil
+}
+
+// logRace writes one line that says what the stage waits by, or that it does not wait.
+func logRace(cfg *stageConfig, note string) error {
+	if _, err := fmt.Fprintf(cfg.admissionLogWriter(), "admission race: %s\n", note); err != nil {
+		return fmt.Errorf("admission race: write the log: %w", err)
+	}
+	return nil
+}
+
+// waitRace waits until policy admits a reading of read, at most until the deadline of ctx.
+func waitRace(ctx context.Context, cfg *stageConfig, policy admission.Policy, read func(context.Context) (sentinel.HostStats, error)) error {
+	deadline, _ := ctx.Deadline()
 	waiter := admission.Waiter{
 		Policy:  policy,
-		MaxWait: maxWait,
+		MaxWait: time.Until(deadline),
 		Poll:    cfg.admissionPollDuration(),
-		Read:    cfg.hostReaderFunc(),
+		Read:    read,
 		Sleep:   cfg.admissionSleepFunc(),
 		Log:     cfg.admissionLogWriter(),
 	}

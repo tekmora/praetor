@@ -359,6 +359,51 @@ start tick in `/proc/<pid>/stat`. The directory lock keeps this check and stale-
 exclusive. When a holder exits, Linux releases its flock and the next reservation can
 reclaim the file.
 
+### The race stage of an admitted gate
+
+`praetorctl gate run` waits for memory, swap and load again before its race-detector tests. Inside a
+step admitted on the workstation it waits by the limits of that step, so an admitted push does not
+wait a second time, by another limit, while it holds a builder slot. It still waits while the host is
+past the limits below. They reach the stage like this:
+
+- The admission records its `--max-load`, `--min-available-gib`, `--min-swap-free-gib` and landing
+  mark in a `.policy` file beside its lease. Releasing the lease removes the file. A killed step leaves
+  it behind. The next local admission removes every such file without a lease before it records its own,
+  so killed steps do not add up: at most 257 of these files lie in a directory that takes 1024 entries.
+  An earlier build that shares the directory counts them and removes none
+  (`TestLimitRecordsOfKilledStepsDoNotAddUp`).
+- The stage takes them only from a verified lease, checked as for a nested `praetorctl admit`: the
+  process named in `PRAETOR_ADMIT_LOCAL_LEASE_PID` holds a live lease and is an ancestor of the gate.
+  No variable carries a limit.
+- The load limit is the step's, higher or lower than the default. Of each memory and swap bound the
+  lower one counts: the step's, or the default capped by the host (a quarter of its memory, half of
+  its swap).
+- A nested `praetorctl admit` keeps the lease of the outer step, so a gate inside it goes by the outer
+  limits. With `--max-load 10` outside and `--max-load 60` inside, a load average of 20 holds the stage.
+  The stage of a [landing step](#pushes-and-landings-go-first) goes by the number of running threads
+  where it can be read: with the same limits 20 threads hold it, and a load average of 20 does not.
+- Without a verified lease, with a lease of an earlier release or with a record that cannot be read,
+  the stage waits by the default capped by the host.
+- The stage checks the lease again at every reading and once more when its wait ends. If the holder has
+  ended meanwhile, its slot may belong to another step. The stage then waits by the default for what is
+  left of its time and takes no other lease. It does the same when a check cannot read the lease, for
+  example because another admission holds the lease directory.
+
+One line of the gate log says which limits apply, a second one if they change, and for the default why:
+
+```text
+admission race: limits of the admitted step it runs in: load 60.0, available 12.0 GiB, swap free 15.0 GiB, landing
+admission race: host default limits: no admission lease is named (PRAETOR_ADMIT_LOCAL_LEASE_PID is unset)
+```
+
+`TestRaceStageLease_OuterLimitsDecide`, `TestRaceStageLease_WithoutUsableLeaseKeepsTheDefault`,
+`TestRaceStageLease_HolderEndsDuringTheWait` and `TestRaceStageLease_OneDeadlineForBothWaits` replay
+these cases. The other readers of the host-capped default take no step's limits. The agent
+hook judges a command before it runs and refuses instead of waiting, and a scheduled dogfood run
+reports `host_held` instead of waiting, so neither leaves a slot idle. A gate on a remote executor
+finds no lease there and waits by that executor's default. A nested `praetorctl admit` judges by its
+own flags.
+
 ## Remote executor inventory
 
 The inventory is a regular file of at most 64 KiB holding 1–32 executors, in one of two forms.
