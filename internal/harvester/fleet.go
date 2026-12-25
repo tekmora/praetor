@@ -12,6 +12,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
+	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -20,7 +21,7 @@ const (
 	// governs. It is deliberately not tracked by the engine: organisation and repository
 	// names are operational data belonging to the operational fork, not to the public
 	// engine, and a public binary must not disclose a private repository's existence.
-	FleetTopologyFile = ".config/fleet-topology.yaml"
+	FleetTopologyFile = config.FleetTopologyFile
 
 	// maxFleetTopologyBytes bounds the read: the document is a short reference list, and
 	// an unbounded read of an operator-supplied file is an availability risk.

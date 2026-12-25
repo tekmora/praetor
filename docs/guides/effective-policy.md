@@ -358,6 +358,7 @@ Every string passes the literal rule shared with the MCP registry
 | `hooks.admission.max_jobs_divisor` | `3` (when `enforce: true`) | integer `>= 1`; caps `-j` / `--jobs` on heavy commands at `floor(cores / divisor)` |
 | `hooks.admission.commands` | `[]` | at most 32 RE2 shapes of up to 512 bytes, compiled at load, added to the built-in ones |
 | `hooks.worktrees.enforce` | `false` | boolean; `true` refuses `git worktree add <path>` outside `<dev root>/worktrees/<repository folder>-<topic>` and `<repository>/.claude/worktrees/<name>` ([worktree locations](agent-hooks.md#worktree-locations)) |
+| `hooks.controller_checkout` | empty (none) | clean absolute path; workstation layer only; the one checkout whose sessions may use a client's structured question tool. `workstation install` and `clients controller-env` render it as `PRAETOR_CONTROLLER_CHECKOUT` into the user-level settings of each client that documents an environment setting ([controller checkout](controller-checkout.md)) |
 | `hooks.python` | `[python3, python, [py, -3]]` | up to 8 candidates: a bare command, or a list of a command and up to 8 arguments; an absolute path only in the workstation layer |
 | `update.channel` | `push` | `push`; `release` is reserved until release artifacts ship |
 | `update.source` | `checkout` | `checkout`; `artifact` is reserved |

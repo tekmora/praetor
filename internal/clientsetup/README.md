@@ -16,6 +16,15 @@ Idempotent merges return the original bytes. JSON inputs must be strict JSON;
 JSONC comments, YAML aliases, duplicate keys and multiple documents are rejected
 explicitly. Do not silently convert an existing JSONC configuration to JSON.
 
+`PlanControllerEnv` is the one projection that writes an environment value: it merges
+`PRAETOR_CONTROLLER_CHECKOUT` into the `env` member of a client's user-level settings, for the
+clients whose documentation shows a user-level environment setting that reaches their hook
+processes (`ControllerEnvSupports`, today Claude Code only). Other members and variables keep
+their bytes, an equal value returns the original bytes, JSONC and duplicate keys are refused,
+and a client without such a setting returns `ErrEnvUnsupported` with its finding. The registry
+itself still holds no environment values. See the
+[controller checkout guide](../../docs/guides/controller-checkout.md).
+
 `PlanAGYPermissions` is the separate native-settings projection for AGY 1.2.7.
 It appends exact operator-declared `permissions.allow` rules, preserves unknown
 root and permission keys plus existing allow/ask/deny entries, and returns a
@@ -66,7 +75,9 @@ The [client bootstrap guide](../../docs/guides/client-bootstrap.md) holds the ta
 
 Bounds are 32 servers, 64 arguments per server, 4096 bytes per command/argument,
 256 KiB of registry values, 1 MiB of input configuration and 32 nesting levels.
-Candidates are bounded to 2 MiB; callers with a smaller file-write ceiling must
+Candidates are bounded to 2 MiB, except the controller-checkout environment candidate
+(`PlanControllerEnv`), which stays within the 1 MiB input limit so that a later plan can read it
+back; callers with a smaller file-write ceiling must
 reject larger candidates before mutation. Codex is the only native plan. It
 does not know current client state and therefore marks `Changed` true; inspect
 and compare that state before running its commands. These artifacts configure tool availability. They do not

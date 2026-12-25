@@ -129,6 +129,7 @@ nav:
           - Agent Lifecycle Coverage: guides/agent-lifecycle.md
           - Context Cache Bands: guides/context-cache-bands.md
           - Agent Hooks: guides/agent-hooks.md
+          - Controller Checkout: guides/controller-checkout.md
           - Issue Claims: guides/issue-claims.md
           - Client Bootstrap: guides/client-bootstrap.md
           - Client Schemas: guides/client-schemas.md

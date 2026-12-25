@@ -70,7 +70,13 @@ type DirSplit struct {
 // missing path (see DirectoryAbsent), and both are read here as "not there". Any other stat
 // error and an exhausted walk bound are errors.
 func SplitAtExistingDir(path string) (DirSplit, error) {
-	walk, err := walkToExistingAncestor(filepath.Clean(path), statMissingBelowFile)
+	return splitAtExistingDir(path, statMissingBelowFile)
+}
+
+// splitAtExistingDir is SplitAtExistingDir over the given stat, so a caller can bound each stat
+// by a context (OverlapsOnDisk).
+func splitAtExistingDir(path string, stat func(string) (fs.FileInfo, error)) (DirSplit, error) {
+	walk, err := walkToExistingAncestor(filepath.Clean(path), stat)
 	if err != nil {
 		return DirSplit{}, err
 	}

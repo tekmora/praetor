@@ -51,7 +51,7 @@ See [the interpreter the hooks run](git-hooks.md#the-interpreter-the-hooks-run);
 
 ```text
 praetorctl workstation install --source PATH [--bin-dir PATH] [--manifest PATH] [--if-stale]
-                                [--fleet-config PATH] [--workstation-config PATH]
+                                [--fleet-config PATH] [--workstation-config PATH] [--home PATH]
 ```
 
 | Flag | Meaning |
@@ -61,6 +61,7 @@ praetorctl workstation install --source PATH [--bin-dir PATH] [--manifest PATH] 
 | `--manifest` | Install manifest path. Default: the per-user configuration directory (below). |
 | `--fleet-config`, `--workstation-config` | Layered settings documents (see [effective policy](effective-policy.md#which-documents-the-hook-client-and-workstation-commands-use)). Loading one requires `--source` to be a governed checkout (it carries the `.standards.yaml` the loader reads). Neither is required: a plain `install --source .` never touches a settings document. |
 | `--if-stale` | Refresh an existing install only when it lags `--source`; otherwise install nothing and print why. See [Refresh a lagging install](#refresh-a-lagging-install). |
+| `--home` | Home directory the clients' user-level settings are resolved under for the controller-checkout step below. Default: `$HOME`. |
 
 Steps, in order (`internal/workstation/install.go`):
 
@@ -142,6 +143,17 @@ nothing and prints the first reason that failed:
 5. No tracked file is modified. Untracked files do not block a refresh, and they stay out
    of the build: the refresh builds a clean clone of HEAD (install step 4), so the refreshed
    install passes the [engine build check](#engine-build-check).
+
+Whenever the run reaches the operator settings (conditions 1 and 2 hold), a declared
+`hooks.controller_checkout` is also rendered into the clients' user-level settings, whether or
+not the install was stale, and the JSON object gains `controller_env`. A plain `install` does
+the same after it places the binaries. The step reads the declaration from the settings
+documents the manifest recorded, each pinned by its digest: after editing the workstation
+document, a refresh that relies on the manifest stops at the digest mismatch before the step
+and prints the repair, `workstation install --source PATH --workstation-config DOCUMENT`,
+which records the edited document and applies it. A settings file or folder of a client that
+is a symlink is never written through: the row is listed as `refused` with the manual step,
+and the install keeps its exit code. See [controller checkout](controller-checkout.md).
 
 A refresh installs into the manifest's `bin_dir` unless `--bin-dir` names another, and
 records the same settings documents again unless `--fleet-config` or `--workstation-config`

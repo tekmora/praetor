@@ -1,0 +1,2 @@
+type: added
+title: The question-tool hook refuses a session outside the checkout named by PRAETOR_CONTROLLER_CHECKOUT; hooks.controller_checkout declares it, and workstation install and clients controller-env render it into the Claude Code user settings, naming Codex, Gemini CLI, Antigravity and opencode as unsupported

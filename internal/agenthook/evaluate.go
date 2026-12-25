@@ -11,7 +11,7 @@ import (
 
 // Evaluation budgets (3.3 of the rollout spec), each inside its registration's own timeout
 // (registrations.go). Stop runs review, state and checkpoint under one outer deadline,
-// stopTotalBudget, each step also capped by its own budget; the question check performs no I/O.
+// stopTotalBudget, each step also capped by its own budget; the question check performs no I/O of its own.
 const (
 	preToolBudget     = 10 * time.Second
 	preEditBudget     = 10 * time.Second
@@ -87,10 +87,11 @@ func evaluate(ctx context.Context, dialect Dialect, row Registration, in Invocat
 // repository applies, since the refusal concerns the session role, not the repository.
 func judge(ctx context.Context, row Registration, canonical Canonical, in Invocation) Verdict {
 	if questionToolCall(row, canonical) {
-		// The question-tool rows exist only to refuse worker sessions; every other role keeps the
-		// tool as it was before the rows existed, so no environment or repository check runs for
-		// it (a controller session with LEFTHOOK=0 lost its question tool to Environment).
-		return evaluateWorkerQuestion(row, canonical, readSessionRole(in.Getenv))
+		// The question-tool rows exist only to refuse worker sessions and sessions outside the
+		// controller checkout (ControllerCheckoutEnv); every other call keeps the tool as it was
+		// before the rows existed, so no environment check runs for it (a controller session
+		// with LEFTHOOK=0 lost its question tool to Environment).
+		return evaluateQuestionTool(ctx, row, canonical, in)
 	}
 	root, verdict, ok := resolveGovernedRoot(ctx, row, canonical, in)
 	if !ok {
@@ -188,6 +189,9 @@ func dispatch(ctx context.Context, row Registration, canonical Canonical, root s
 		return evaluateAgentTraffic(ctx, row, canonical, root, in)
 	}
 	role := readSessionRole(in.Getenv)
+	if row.Event == EventStop {
+		role = confineSessionRole(ctx, role, root, in.Getenv)
+	}
 	if !checkpointWired(row.Client) {
 		if row.Event == EventStop {
 			return mergeStopChecks(evaluateStopQuestionForRole(row, canonical, role), evaluateStopReviewThreads(ctx, root))
@@ -299,7 +303,8 @@ func evaluateStop(ctx context.Context, row Registration, root string, canonical 
 }
 
 // evaluateStopWithRole runs every stop check on each pass: the prose-question check
-// (stop_question.go, no I/O), own PR reviews, the state ledger verify and the checkpoint (3.3: a stale or
+// (stop_question.go, no I/O of its own: role was settled before, outside a declared controller
+// checkout by a file identity stat in confineSessionRole), own PR reviews, the state ledger verify and the checkpoint (3.3: a stale or
 // unverifiable ledger blocks on its own, independent of whether a checkpoint is due). On the
 // first pass one deny lists each failing check, so the single continuation a block-once stop
 // grants is not spent on the question alone. On the repeated pass (StopActive) the question

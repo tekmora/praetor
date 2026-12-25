@@ -16,7 +16,7 @@ import (
 )
 
 const workstationUsage = "usage: workstation install --source PATH [--bin-dir PATH] [--manifest PATH] [--if-stale] " +
-	"[--fleet-config PATH] [--workstation-config PATH] | " +
+	"[--fleet-config PATH] [--workstation-config PATH] [--home PATH] | " +
 	"workstation status [--source PATH] [--bin-dir PATH] [--manifest PATH] [--home PATH]"
 
 // workstationTimeout bounds a workstation install or status run, including the build.
@@ -49,6 +49,7 @@ func runWorkstationInstall(ctx context.Context, args []string) error {
 	fleetConfig := fs.String("fleet-config", "", "Fleet settings document; recorded into the install manifest")
 	workstationConfig := fs.String("workstation-config", "", "Workstation settings document; recorded into the install manifest")
 	ifStale := fs.Bool("if-stale", false, "Refresh only an existing install that lags --source on the update branch; otherwise report why not")
+	home := fs.String("home", "", "Home directory the clients' user-level settings are resolved under for hooks.controller_checkout (default: $HOME)")
 	if _, err := parseInterspersed(fs, args); err != nil {
 		return err
 	}
@@ -56,7 +57,7 @@ func runWorkstationInstall(ctx context.Context, args []string) error {
 		return errors.New("workstation install accepts no positional arguments")
 	}
 	if *ifStale {
-		return runWorkstationRefresh(ctx, operatorSettingsFlags{fleet: *fleetConfig, workstation: *workstationConfig, manifest: *manifest}, *source, *binDir)
+		return runWorkstationRefresh(ctx, operatorSettingsFlags{fleet: *fleetConfig, workstation: *workstationConfig, manifest: *manifest}, *source, *binDir, *home)
 	}
 	opts, err := resolveInstallOptions(ctx, *source, *binDir, *manifest, *fleetConfig, *workstationConfig)
 	if err != nil {
@@ -66,7 +67,33 @@ func runWorkstationInstall(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	return printJSON(result)
+	return reportWorkstationInstall(ctx, result, operatorSettingsFlags{fleet: *fleetConfig, workstation: *workstationConfig}, *home)
+}
+
+// workstationInstallReport is an install result with the controller-environment step appended.
+type workstationInstallReport struct {
+	workstation.Result
+	ControllerEnv *controllerEnvReport `json:"controller_env,omitempty"`
+}
+
+// reportWorkstationInstall reconciles the declared controller checkout into the clients'
+// user-level settings (hooks.controller_checkout, reconcileControllerEnv) from the settings
+// the install just recorded, then prints the install result with that step's report. A
+// failed step prints its rows and returns the error, so the install never reads as clean. The
+// step runs under its own bound, not what the build left of the install's (controllerEnvStepContext):
+// the binaries are in place by then, and an expired install deadline must not turn the step into
+// a failure that touched nothing.
+func reportWorkstationInstall(ctx context.Context, result workstation.Result, flags operatorSettingsFlags, homeFlag string) error {
+	loadCtx, cancel := controllerEnvStepContext(ctx)
+	defer cancel()
+	_, settings, err := loadWorkstationSettings(loadCtx, flags, result.ManifestPath)
+	if err != nil {
+		return errors.Join(printJSON(result), fmt.Errorf("workstation install: load settings for the controller environment: %w", err))
+	}
+	report := workstationInstallReport{Result: result}
+	var reconcileErr error
+	report.ControllerEnv, reconcileErr = reconcileControllerEnv(ctx, settings, homeFlag, result.ManifestPath, time.Now())
+	return errors.Join(printJSON(report), reconcileErr)
 }
 
 func resolveInstallOptions(ctx context.Context, sourceFlag, binDirFlag, manifestFlag, fleetFlag, workstationFlag string) (workstation.Options, error) {

@@ -9,7 +9,9 @@ import (
 
 // Rule 4 of the agent harness (ask in a popup, never in prose) enforced at the stop event.
 // The check reads the final assistant message the client hands the stop hook, so it needs no
-// I/O and runs before any other stop check. The deny is block-once: a repeated stop
+// I/O of its own and runs before any other stop check. The session role it is judged under is
+// settled before it, and outside a declared controller checkout that settling compares
+// checkouts by file identity (confineSessionRole), a stat. The deny is block-once: a repeated stop
 // (stop_hook_active, agy's executionNum) is a stated skip, so a false positive costs one
 // extra turn and can never loop.
 //
@@ -76,11 +78,18 @@ func evaluateStopQuestionForRole(row Registration, canonical Canonical, role ses
 	return Verdict{Outcome: Deny, Reason: stopQuestionRefusal(tool, role)}
 }
 
-// stopQuestionRefusal renders the closing-question refusal for a worker or controller session.
+// stopQuestionRefusal renders the closing-question refusal for a worker, a session outside the
+// controller checkout, or a controller session. The first two name the ask channel, never the
+// question tool, which the pre-tool row refuses them.
 func stopQuestionRefusal(tool string, role sessionRole) string {
 	if role.worker {
 		return "[BLOCKED BY HISS] worker session (" + SessionRoleEnv + "=" + workerSessionRole +
 			"): final message asks operator in prose; send questions " + role.askChannel() +
+			", or restate without question mark"
+	}
+	if role.outside {
+		return "[BLOCKED BY HISS] checkout differs from " + ControllerCheckoutEnv +
+			": final message asks operator in prose; send questions " + role.lineChannel() +
 			", or restate without question mark"
 	}
 	return "[BLOCKED BY HISS] The final message asks the operator in prose. " +
