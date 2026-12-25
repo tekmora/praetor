@@ -413,8 +413,11 @@ If the SSH session ends without the step's exit status (for example SSH status 2
 exit 129, 130 or 143, a reset, or the pod gone), admit fails with `executor <name> lost the step
 mid-run (evicted or unreachable)` and does not rerun on its own. Pass `--fallback=local` to run the
 step on the workstation instead; the command prints the substitution on stderr. The remote session
-removes its working directory when it exits. Use named local mode for steps that require the
-workstation checkout or stdin.
+removes its working directory as it exits, also when its stderr is already closed; a session that is
+killed outright leaves the directory behind. A cancel kills the process group of the step only: a
+child that moved into a process group of its own, as a nested `timeout` does, keeps running on the
+executor until it ends. Use named local mode for steps that require the workstation checkout or
+stdin.
 
 ## Thresholds
 

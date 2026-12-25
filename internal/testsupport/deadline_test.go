@@ -79,3 +79,43 @@ func TestDeadlineContext(t *testing.T) {
 		t.Fatalf("after the test the context reports %v, want context.Canceled", err)
 	}
 }
+
+type eventDeadlineKey struct{}
+
+// Positive: Expire ends the context and everything derived from it with context.DeadlineExceeded.
+func TestEventDeadline_Positive(t *testing.T) {
+	ctx := NewEventDeadline(t.Context())
+	derived, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ctx.Expire()
+	<-ctx.Done()
+	<-derived.Done()
+	for name, err := range map[string]error{"context": ctx.Err(), "derived": derived.Err()} {
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("%s ended with %v, want context.DeadlineExceeded", name, err)
+		}
+	}
+}
+
+// Negative: without Expire the context is live, and it keeps the values of its parent.
+func TestEventDeadline_Negative(t *testing.T) {
+	ctx := NewEventDeadline(context.WithValue(t.Context(), eventDeadlineKey{}, "kept"))
+	select {
+	case <-ctx.Done():
+		t.Fatal("the context ended before Expire")
+	default:
+	}
+	if err, value := ctx.Err(), ctx.Value(eventDeadlineKey{}); err != nil || value != "kept" {
+		t.Fatalf("live context: Err %v, value %v", err, value)
+	}
+}
+
+// Boundary: a second Expire leaves the ended context as it is.
+func TestEventDeadline_Boundary(t *testing.T) {
+	ctx := NewEventDeadline(t.Context())
+	ctx.Expire()
+	ctx.Expire()
+	if err := ctx.Err(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("after two calls of Expire: %v", err)
+	}
+}

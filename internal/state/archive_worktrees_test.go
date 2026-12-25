@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/contextopt"
@@ -1031,8 +1032,47 @@ func main() { fmt.Print(strings.Repeat("worktree /repo/topic\n", %d)) }
 	assertIntegrityFile(t, open, body)
 }
 
-// TestArchiveStalledStatPreservesRows aborts at the deadline and refuses another outstanding lookup.
+// assertStalledLookupKeepsSlot refuses a second lookup while a stalled one runs. In a synctest bubble a deadline passes
+// only once every goroutine is blocked, so the second caller is waiting for the slot when its deadline passes.
+func assertStalledLookupKeepsSlot(t *testing.T) {
+	t.Helper()
+	// An earlier lookup frees the real slot as it returns: fill and drain it before the bubble puts another in place.
+	for range cap(archivePathSlot) {
+		archivePathSlot <- struct{}{}
+	}
+	for range cap(archivePathSlot) {
+		<-archivePathSlot
+	}
+	synctest.Test(t, func(t *testing.T) {
+		previous := archivePathSlot
+		// A bubble waits only on channels made in it. The new slot keeps the capacity of the real one.
+		archivePathSlot = make(chan struct{}, cap(previous))
+		release := make(chan struct{})
+		defer func() {
+			close(release)
+			synctest.Wait() // the stalled lookup frees its slot before the real one returns
+			archivePathSlot = previous
+		}()
+		first, stopFirst := context.WithTimeout(t.Context(), time.Second)
+		defer stopFirst()
+		_, err := boundedArchivePath(first, "stalled", func(string) (archivePath, error) { <-release; return archivePath{}, nil })
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("stalled lookup = %v", err)
+		}
+		second, stopSecond := context.WithTimeout(t.Context(), time.Second)
+		defer stopSecond()
+		var started atomic.Bool
+		_, err = boundedArchivePath(second, "second", func(string) (archivePath, error) { started.Store(true); return archivePath{}, nil })
+		if started.Load() || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("occupied stat slot: second lookup started %t, %v", started.Load(), err)
+		}
+	})
+}
+
+// TestArchiveStalledStatPreservesRows aborts at the deadline and refuses another outstanding lookup. No deadline here
+// runs on the host's clock: a loaded host can spend a fixed time before the event the deadline is about.
 func TestArchiveStalledStatPreservesRows(t *testing.T) {
+	assertStalledLookupKeepsSlot(t)
 	root, linked := archiveWorktreeFixture(t)
 	open := filepath.Join(root, WorkingDirName, openLedgerName)
 	body := fmt.Sprintf("- [x] path: %s | stalled\n", linked)
@@ -1040,35 +1080,29 @@ func TestArchiveStalledStatPreservesRows(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release)
 	ops := defaultArchiveWorktreeOps()
+	ctx := testsupport.NewEventDeadline(t.Context())
 	calls := 0
-	ops.inspect = func(ctx context.Context, path string) (archivePath, error) {
+	ops.inspect = func(lookupCtx context.Context, path string) (archivePath, error) {
 		calls++
 		if calls == 1 {
-			return inspectArchivePath(ctx, path)
+			return inspectArchivePath(lookupCtx, path)
 		}
-		return boundedArchivePath(ctx, path, func(string) (archivePath, error) { <-release; return archivePath{}, nil })
+		return boundedArchivePath(lookupCtx, path, func(string) (archivePath, error) {
+			ctx.Expire()
+			<-release
+			return archivePath{}, nil
+		})
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	count, err := archiveCompletedTasks(ctx, root, "fixture", ops)
+	// The minute is no part of the result: it fails a caller that waits for the stalled lookup instead of hanging.
+	var count int
+	err := testsupport.RunWithin(t, time.Minute, func() (err error) {
+		count, err = archiveCompletedTasks(ctx, root, "fixture", ops)
+		return err
+	})
 	if count != 0 || !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "inspect archive worktree") {
 		t.Fatalf("stalled stat = %d, %v", count, err)
 	}
-	if time.Since(start) > 2*time.Second {
-		t.Fatal("stalled stat exceeded bounded wait")
-	}
 	assertIntegrityFile(t, open, body)
-	second, stop := context.WithTimeout(t.Context(), 20*time.Millisecond)
-	defer stop()
-	var secondStarted atomic.Bool
-	_, err = boundedArchivePath(second, linked, func(string) (archivePath, error) { secondStarted.Store(true); return archivePath{}, nil })
-	if secondStarted.Load() {
-		t.Fatal("second stalled lookup started")
-	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("occupied stat slot = %v", err)
-	}
 }
 
 // TestArchiveManyWorktreesIndexesRows bounds work by unique paths plus listings, not rows times worktrees.

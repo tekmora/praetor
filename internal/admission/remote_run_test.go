@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cordanaLLM/praetor/internal/testsupport"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -91,6 +93,121 @@ kill -TERM "$parent"
 	}
 }
 
+// TestRemoteWorkspace_CancelDoesNotWaitForTheStep plants a wait for the lease watcher that returns only after the step
+// ended, as Bash did when the watcher's TERM interrupted the wait for the step. The step ignores TERM, so it runs on to
+// its end unless the cleanup sends KILL before it waits.
+func TestRemoteWorkspace_CancelDoesNotWaitForTheStep(t *testing.T) {
+	skipUnlessWorkspaceHost(t)
+	fixture := t.TempDir()
+	release, survived := filepath.Join(fixture, "release"), filepath.Join(fixture, "survived")
+	testsupport.MakeFIFO(t, release)
+	t.Setenv("FIXTURE_RELEASE", release)
+	t.Setenv("FIXTURE_SURVIVED", survived)
+	// The step holds the pipe before it cancels, so a release that reaches it alive is never lost.
+	runWorkspaceFixture(t, lostWatcherStatus+remoteWorkspaceScript,
+		`trap "" TERM; exec 8<>"$FIXTURE_RELEASE"; kill -TERM "$PPID"; read -r unused <&8; : > "$FIXTURE_SURVIVED"`)
+	if _, err := os.Stat(survived); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the step ran on after the cancel: %v", err)
+	}
+}
+
+// TestRemoteWorkspace_StepKeepsSIGPIPE requires SIGPIPE at its default in the step: a shell that ignored the signal would
+// pass that on, and a step that writes into a closed pipe would run on.
+func TestRemoteWorkspace_StepKeepsSIGPIPE(t *testing.T) {
+	eachWorkspaceShell(t, func(t *testing.T) {
+		if status := workspaceStatus(t, remoteWorkspaceScript, "kill -PIPE $$; exit 3", nil); status != 141 {
+			t.Fatalf("a step that signals itself with SIGPIPE ended with %d, want 141", status)
+		}
+	})
+}
+
+// TestRemoteWorkspace_ClosedStderrRemovesWorkspace closes the reading end of the wrapper's stderr, as a lost SSH session
+// does. Wherever the shell then has a message, before the step or after it, the workspace still goes and the exit status
+// is the one the wrapper gives with stderr open.
+func TestRemoteWorkspace_ClosedStderrRemovesWorkspace(t *testing.T) {
+	const folder, checkout = `cd -- "./$prefix"`, `git read-tree --reset -u "$tree"`
+	eachWorkspaceShell(t, func(t *testing.T) {
+		for _, tc := range []struct{ name, line, replacement, step string }{
+			{"refused working directory", folder, "cd -- ..", "exit 7"},
+			{"step folder not in the tree", folder, "cd -- ./absent", "exit 7"},
+			{"child killed before the step", checkout, "sh -c 'kill -KILL $$'", "exit 7"},
+			{"step end", "", "", "exit 7"},
+			{"signalled step", "", "", "kill -KILL $$"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				script := remoteWorkspaceScript
+				if tc.line != "" {
+					script = replaceWorkspaceLine(t, script, tc.line, tc.replacement)
+				}
+				want := workspaceStatus(t, script, tc.step, nil)
+				if got := workspaceStatus(t, script, tc.step, closedPipe(t)); got != want {
+					t.Fatalf("exit status %d with stderr closed, %d with it open", got, want)
+				}
+			})
+		}
+	})
+}
+
+// eachWorkspaceShell runs test with sh being dash and with sh being bash: an executor's sh is one of the two.
+func eachWorkspaceShell(t *testing.T, test func(t *testing.T)) {
+	t.Helper()
+	skipUnlessWorkspaceHost(t)
+	for _, name := range []string{"dash", "bash"} {
+		t.Run(name, func(t *testing.T) {
+			path, err := exec.LookPath(name)
+			if err != nil {
+				t.Skipf("local shell unavailable: %v", err)
+			}
+			bin := t.TempDir()
+			if err := os.Symlink(path, filepath.Join(bin, "sh")); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			test(t)
+		})
+	}
+}
+
+// workspaceStatus returns the exit status of a wrapper run that has to fail.
+func workspaceStatus(t *testing.T, script, step string, stderr io.Writer) int {
+	t.Helper()
+	_, err := runWorkspaceWrapper(t, script, step, stderr)
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		t.Fatalf("wrapper ended without an exit status: %v", err)
+	}
+	return exit.ExitCode()
+}
+
+// closedPipe returns the writing end of a pipe whose reading end is closed, as stderr is once SSH is gone.
+func closedPipe(t *testing.T) *os.File {
+	t.Helper()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := writer.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return writer
+}
+
+// lostWatcherStatus stands in for the shell's wait: waiting for the watcher first releases the step, if it still
+// lives, and returns only after it ended.
+const lostWatcherStatus = `wait() {
+    if [ "$1" = "$watcher" ] && [ -n "$runner" ]; then
+        echo release 1<>"$FIXTURE_RELEASE"
+        command wait "$runner" || :
+    fi
+    command wait "$@"
+}
+`
+
 // skipUnlessWorkspaceHost skips the full wrapper fixture off its executor platform. The wrapper targets
 // Linux executors with GNU coreutils and Bash (docs/guides/admission.md); BSD head refuses the zero-byte
 // bundle read (`head -c 0`), so the fixture runs on Linux only, and it needs sh on the PATH.
@@ -113,8 +230,19 @@ func replaceWorkspaceLine(t *testing.T, script, original, replacement string) st
 	return strings.Replace(script, original, replacement, 1)
 }
 
-// runWorkspaceFixture runs the real workspace wrapper with stub Git and a live stdin lease.
+// runWorkspaceFixture runs the wrapper for a step that is cancelled: exit status 143 and no output.
 func runWorkspaceFixture(t *testing.T, script, step string) {
+	t.Helper()
+	output, err := runWorkspaceWrapper(t, script, step, nil)
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 143 || output != "" {
+		t.Fatalf("workspace cancellation: %v, output %q", err, output)
+	}
+}
+
+// runWorkspaceWrapper runs the real workspace wrapper with stub Git and a live stdin lease and requires the workspace
+// gone. A nil stderr goes into the returned output.
+func runWorkspaceWrapper(t *testing.T, script, step string, stderr io.Writer) (string, error) {
 	t.Helper()
 	skipUnlessWorkspaceHost(t)
 	root, fixture := t.TempDir(), t.TempDir()
@@ -141,16 +269,16 @@ func runWorkspaceFixture(t *testing.T, script, step string) {
 		t.Fatal(err)
 	}
 	var output bytes.Buffer
-	err = util.RunCommandPassthrough(ctx, "", "sh", input, &output, &output, "-c", workspaceFixtureDriver,
+	if stderr == nil {
+		stderr = &output
+	}
+	err = util.RunCommandPassthrough(ctx, "", "sh", input, &output, stderr, "-c", workspaceFixtureDriver,
 		"driver", "git() { :; }\n"+script, "workspace", "fixture", root, "0", "sha1", "head", "tree", ".", "1", "1", writesWord(false),
 		"sh", "-c", step)
-	if files, err := os.ReadDir(root); err != nil || len(files) != 0 {
-		t.Fatalf("workspace was not cleaned: %v, %v", files, err)
+	if files, readErr := os.ReadDir(root); readErr != nil || len(files) != 0 {
+		t.Fatalf("workspace was not cleaned: %v, %v (wrapper: %v)", files, readErr, err)
 	}
-	var exit *exec.ExitError
-	if !errors.As(err, &exit) || exit.ExitCode() != 143 || output.Len() != 0 {
-		t.Fatalf("workspace cancellation: %v, output %q", err, output.String())
-	}
+	return output.String(), err
 }
 
 const workspaceFixtureDriver = `
