@@ -89,8 +89,10 @@ var flavorFixtures = map[string]map[string]string{
 // Go CI workflow, the one that ran on every draft, is still reported, so the pass is the shape's,
 // not a check that stopped reading ci.yml.
 func TestAdoptThenAuditReportsNoFlavorWorkflowTriggerFinding(t *testing.T) {
+	t.Parallel()
 	for flavorName, files := range flavorFixtures {
 		t.Run(flavorName, func(t *testing.T) {
+			t.Parallel()
 			root, _ := adoptedRepository(t, files)
 			if _, err := os.Stat(filepath.Join(root, ".github", "workflows", "ci.yml")); err != nil {
 				t.Fatalf("adoption wrote no CI workflow for %s: %v", flavorName, err)
@@ -100,9 +102,17 @@ func TestAdoptThenAuditReportsNoFlavorWorkflowTriggerFinding(t *testing.T) {
 			if strings.Contains(out, "[WARN] Workflow triggers") {
 				t.Fatalf("a fresh %s adoption reports a HISS-18 finding:\n%s", flavorName, out)
 			}
+			if flavorName == "go-service" {
+				assertEarlierGoWorkflowReported(t, root)
+			}
 		})
 	}
-	root, _ := adoptedRepository(t, flavorFixtures["go-service"])
+}
+
+// assertEarlierGoWorkflowReported writes an earlier rendering of the Go CI workflow into an adopted repository, whose
+// audit has to report it.
+func assertEarlierGoWorkflowReported(t *testing.T, root string) {
+	t.Helper()
 	fixtureRoot, err := os.OpenRoot(filepath.Join("..", "..", "internal", "flavor", "testdata", "ci-prior"))
 	if err != nil {
 		t.Fatalf("open CI prior fixtures: %v", err)
@@ -125,11 +135,9 @@ func TestAdoptThenAuditReportsNoFlavorWorkflowTriggerFinding(t *testing.T) {
 // audit fails.
 func auditOffline(t *testing.T, root string) string {
 	t.Helper()
-	out, err := captureStdout(t, func() error {
-		return dispatchCommand("audit", []string{"--config=" + filepath.Join(root, ".standards.yaml"), "--offline"})
-	})
-	if err != nil {
-		t.Fatalf("audit --offline of a fresh adoption failed: %v\n%s", err, out)
+	code, out := praetorctl(t, "audit", "--config="+filepath.Join(root, ".standards.yaml"), "--offline")
+	if code != 0 {
+		t.Fatalf("audit --offline of a fresh adoption: exit %d\n%s", code, out)
 	}
 	return out
 }

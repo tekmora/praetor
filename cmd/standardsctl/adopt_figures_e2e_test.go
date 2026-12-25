@@ -64,9 +64,23 @@ func runFigureEngine(t *testing.T, node, root, command string) (int, string) {
 // exit code and combined output.
 func runProcess(t *testing.T, dir, name string, arguments ...string) (int, string) {
 	t.Helper()
-	t.Setenv("GOCOVERDIR", t.TempDir())
+	return runProcessWith(t, dir, nil, name, arguments...)
+}
+
+// runProcessWith is runProcess with variables for the child alone, so that cases can run side by side.
+func runProcessWith(t *testing.T, dir string, variables map[string]string, name string, arguments ...string) (int, string) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), figureCommandTimeout)
 	defer cancel()
+	ctx, err := util.WithCommandEnvironmentEntry(ctx, "GOCOVERDIR", t.TempDir())
+	for variable, value := range variables {
+		if err == nil {
+			ctx, err = util.WithCommandEnvironmentEntry(ctx, variable, value)
+		}
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
 	res, err := util.RunCommandBytes(ctx, dir, name, util.MaxCommandOutputBytes, arguments...)
 	out := string(res.Stdout) + string(res.Stderr)
 	var exitErr *exec.ExitError
@@ -103,12 +117,23 @@ func TestAdoptProcessHelper(t *testing.T) {
 // through main, and returns its exit code and combined output.
 func praetorctl(t *testing.T, arguments ...string) (int, string) {
 	t.Helper()
+	return praetorctlAt(t, ".", arguments...)
+}
+
+// adoptProcesses holds a place for each praetorctl process that runs at the same time. Each is a build with the race
+// detector that adopts or audits a whole repository, so parallel tests share four of them on any host.
+var adoptProcesses = make(chan struct{}, 4)
+
+// praetorctlAt is praetorctl run in dir.
+func praetorctlAt(t *testing.T, dir string, arguments ...string) (int, string) {
+	t.Helper()
 	binary, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv(adoptProcessArgs, strings.Join(arguments, "\n"))
-	return runProcess(t, ".", binary, adoptProcessRun)
+	adoptProcesses <- struct{}{}
+	defer func() { <-adoptProcesses }()
+	return runProcessWith(t, dir, map[string]string{adoptProcessArgs: strings.Join(arguments, "\n")}, binary, adoptProcessRun)
 }
 
 // End to end through the praetorctl process and the adopted engine: adoption with the default
