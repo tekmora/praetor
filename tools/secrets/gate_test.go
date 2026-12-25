@@ -61,6 +61,27 @@ func TestGate_PlantedMergeOnly_3D(t *testing.T) {
 	}
 }
 
+// The hosted gate judges every repository shape of secrets.HeadCases as secretscan.Check does: exit 3 naming the planted commit, exit 0,
+// or exit 2 where HEAD cannot be resolved (#1749).
+func TestGate_HeadIsRead_3D(t *testing.T) {
+	if _, err := exec.LookPath("gitleaks"); err != nil {
+		t.Skip("gitleaks not installed on PATH")
+	}
+	exits := map[string]int{secrets.HeadFound: 3, secrets.HeadPass: 0, secrets.HeadIncomplete: 2}
+	for _, c := range secrets.HeadCases() {
+		t.Run(c.Name, func(t *testing.T) {
+			dir, leak := c.Build(t)
+			out, exitCode := runGateCLI(t, dir, "")
+			if want, known := exits[c.Want]; !known || exitCode != want {
+				t.Fatalf("exit code %d, want %s (%d). Output: %s", exitCode, c.Want, want, out)
+			}
+			if c.Want == secrets.HeadFound && !strings.Contains(out, leak) {
+				t.Fatalf("output does not name the planted commit %s: %s", leak, out)
+			}
+		})
+	}
+}
+
 // pinTable is the engine's pin table file the .gitleaks.toml allowlist names.
 const pinTable = "internal/forge/workflow_reusable_contexts.go"
 

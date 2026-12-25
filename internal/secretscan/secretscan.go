@@ -42,8 +42,10 @@ const (
 	BaselineRuleID = baseline.BaselineRuleID
 	// LogOpts are the log options reading full history and merge commits (#1237).
 	// Order engine-secretscan-foreign-remote-refs-20261025: read only the repository's
-	// own refs (branches, tags, origin); --all walked refs of other remotes.
-	LogOpts = "--full-history --branches --tags --remotes=origin -m"
+	// own refs (branches, tags, origin); --all walked refs of other remotes. Each run adds the
+	// commit of HEAD and "--" (logOptions). --ignore-missing skips a ref whose object is missing:
+	// without it git fails there, and gitleaks still exits 0 with nothing read.
+	LogOpts = "--ignore-missing --full-history --branches --tags --remotes=origin -m"
 )
 
 // Runner runs one command in dir and returns its standard output; a failure's standard error
@@ -474,10 +476,14 @@ func runGitleaks(ctx context.Context, opts Options) ([]Finding, error) {
 		}
 	}()
 
-	cmdName, cmdArgs := buildGitleaksArgs(opts, reportPath)
 	scanCtx, cancel := context.WithTimeout(ctx, ScanTimeout)
 	defer cancel()
 
+	head, err := headCommit(scanCtx, opts)
+	if err != nil {
+		return nil, fmt.Errorf("history not scanned, HEAD unresolved: %w", err)
+	}
+	cmdName, cmdArgs := buildGitleaksArgs(opts, reportPath, logOptions(head))
 	out, runErr := opts.Run(scanCtx, opts.Dir, cmdName, cmdArgs...)
 	data, readErr := util.ReadFileLimited(reportPath, maxReportBytes)
 	if readErr != nil {
@@ -489,7 +495,54 @@ func runGitleaks(ctx context.Context, opts Options) ([]Finding, error) {
 	return parseReport(data, runErr, out)
 }
 
-func buildGitleaksArgs(opts Options, reportPath string) (string, []string) {
+// headCommit returns the commit id of HEAD in opts.Dir, or "" when HEAD names a branch without a
+// commit. HEAD adds what only a detached checkout reaches, such as a commit pushed with "git push
+// origin HEAD:x" (#1749). The log options take the id, never the name: with a file, folder, tag or
+// branch called HEAD git fails or warns there, and gitleaks then exits 0 without reading on.
+//
+// git runs through opts.Run, in the environment of the gitleaks walk. util.ResolveGitCommit reads no
+// global configuration, so it refuses a checkout that only safe.directory there allows.
+func headCommit(ctx context.Context, opts Options) (string, error) {
+	ref, symbolic, err := askGit(ctx, opts, "symbolic-ref", "--quiet", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	if !symbolic {
+		ref = "HEAD" // detached: $GIT_DIR/HEAD holds the id and outranks any ref of that name
+	} else if _, born, err := askGit(ctx, opts, "show-ref", "--verify", "--quiet", ref); err != nil || !born {
+		return "", err
+	}
+	id, _, err := askGit(ctx, opts, "rev-parse", "--verify", ref+"^{commit}")
+	if err == nil && !util.ValidGitObjectID(id) {
+		err = fmt.Errorf("git names no commit for %s: %q", ref, id)
+	}
+	return id, err
+}
+
+// askGit runs one git read through opts.Run. yes is false when git answers with status 1, the "no"
+// of symbolic-ref and show-ref; every other failure is an error.
+func askGit(ctx context.Context, opts Options, args ...string) (out string, yes bool, err error) {
+	out, err = opts.Run(ctx, opts.Dir, "git", args...)
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+	}
+	return strings.TrimSpace(out), true, nil
+}
+
+// logOptions returns the --log-opts of one run: LogOpts, the commit of HEAD when it has one, and the
+// "--" that keeps a file or folder name from competing with a revision. gitleaks splits it on spaces.
+func logOptions(head string) string {
+	if head == "" {
+		return LogOpts + " --"
+	}
+	return LogOpts + " " + head + " --"
+}
+
+func buildGitleaksArgs(opts Options, reportPath, logOpts string) (string, []string) {
 	cfg := opts.ConfigPath
 	if cfg == "" {
 		if _, err := os.Stat(filepath.Join(opts.Dir, DefaultConfig)); err == nil {
@@ -506,7 +559,7 @@ func buildGitleaksArgs(opts Options, reportPath string) (string, []string) {
 	if cfg != "" {
 		cmdArgs = append(cmdArgs, "--config", cfg)
 	}
-	cmdArgs = append(cmdArgs, "--log-opts="+LogOpts, "--report-format", "json", "--report-path", reportPath)
+	cmdArgs = append(cmdArgs, "--log-opts="+logOpts, "--report-format", "json", "--report-path", reportPath)
 	return cmdName, cmdArgs
 }
 
