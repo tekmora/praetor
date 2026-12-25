@@ -55,7 +55,7 @@ func resolvedBatchFile(dir, path string) (string, bool) {
 		candidate = filepath.Join(dir, candidate)
 	}
 	resolved, err := exec.LookPath(candidate)
-	if err != nil || !isBatchFile(resolved) {
+	if err != nil || !IsBatchFile(resolved) {
 		return "", false
 	}
 	absolute, err := filepath.Abs(resolved)

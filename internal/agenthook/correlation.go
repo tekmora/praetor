@@ -81,19 +81,28 @@ func newCorrelationStore(ctx context.Context, root, override string) (correlatio
 		}
 		return correlationStore{dir: filepath.Clean(override)}, nil
 	}
-	result, err := util.RunGitProbe(ctx, root, maxRootBytes, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	commonDir, err := gitCommonDir(ctx, root)
 	if err != nil {
-		return correlationStore{}, fmt.Errorf("resolve shared Git directory: %w", err)
-	}
-	commonDir := strings.TrimSpace(string(result.Stdout))
-	if !filepath.IsAbs(commonDir) {
-		commonDir = filepath.Join(root, commonDir)
+		return correlationStore{}, err
 	}
 	dir, err := util.ConfinePath(commonDir, correlationDirRel)
 	if err != nil {
 		return correlationStore{}, fmt.Errorf("resolve correlation directory: %w", err)
 	}
 	return correlationStore{dir: dir}, nil
+}
+
+// gitCommonDir is the absolute Git directory every worktree of the repository at root shares.
+func gitCommonDir(ctx context.Context, root string) (string, error) {
+	result, err := util.RunGitProbe(ctx, root, maxRootBytes, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return "", fmt.Errorf("resolve shared Git directory: %w", err)
+	}
+	commonDir := strings.TrimSpace(string(result.Stdout))
+	if !filepath.IsAbs(commonDir) {
+		commonDir = filepath.Join(root, commonDir)
+	}
+	return filepath.Clean(commonDir), nil
 }
 
 // reserve stores the pending row of one gated dispatch. At MaxCorrelationEntries it evicts

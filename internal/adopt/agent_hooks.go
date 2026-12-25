@@ -21,8 +21,8 @@ import (
 // adoption writes nothing for them and says so.
 var pluginHookClients = [...]clientid.ID{clientid.AGY}
 
-// hookTarget is one selected client's hook file as adoption observed it, and the pre-tool
-// registration planned against it. unmergeable names why the file is left untouched instead;
+// hookTarget is one selected client's hook file as adoption observed it, and the engine
+// registrations planned against it. unmergeable names why the file is left untouched instead;
 // plan is nil then.
 type hookTarget struct {
 	file        agenthook.HookFile
@@ -32,12 +32,14 @@ type hookTarget struct {
 	unmergeable string
 }
 
-// reconcileAgentHooks registers the engine's pre-tool row (agenthook.Registration.Command,
-// ADR-0011 decision 1) in the native hook file of every agent client agent_clients selects, so
-// the command policy runs on every shell call of an adopted repository instead of only in a
-// scaffolded script nothing calls. A selected client without a native hook file, an unselected
-// client and a plugin-registered client each get a not-applicable entry naming the reason.
-// preflightAgentHooks has planned every selected file before the first step wrote anything.
+// reconcileAgentHooks registers the engine's pre-tool and compaction rows
+// (agenthook.Registration.Command, ADR-0011 decision 1) in the native hook file of every agent
+// client agent_clients selects, so the command policy runs on every shell call of an adopted
+// repository instead of only in a scaffolded script nothing calls, and a compaction keeps the
+// session's open tasks. An engine older than a row answers it with a stated skip. A selected
+// client without a native hook file, an unselected client and a plugin-registered client each
+// get a not-applicable entry naming the reason. preflightAgentHooks has planned every selected
+// file before the first step wrote anything.
 func reconcileAgentHooks(ctx context.Context, s *adoptSession) error {
 	selected, excluded, err := hookClientSelection(ctx, s.repoPath)
 	if err != nil {
@@ -104,7 +106,7 @@ func recordHookNotApplicable(s *adoptSession, client, reason string) {
 	s.report.recordNotApplicable(client, reason)
 }
 
-// reconcileClientHook plans the pre-tool registration of one selected client against its hook
+// reconcileClientHook plans the engine registrations of one selected client against its hook
 // file and publishes the plan unless the session is a dry run. The report entry is the same in
 // both: what the plan found or would write, or why the file is left untouched.
 func reconcileClientHook(ctx context.Context, s *adoptSession, client string) error {
@@ -123,7 +125,7 @@ func reconcileClientHook(ctx context.Context, s *adoptSession, client string) er
 	case target.unmergeable != "":
 		s.report.recordSkipped(file.Path, target.unmergeable)
 	case !target.plan.Changed:
-		s.report.recordReconciled(file.Path, "Pre-tool interceptor already registered: "+strings.Join(target.plan.Present, "; "))
+		s.report.recordReconciled(file.Path, registeredHooks+" already registered: "+strings.Join(target.plan.Present, "; "))
 	default:
 		backup, err := s.publishHookFile(ctx, target)
 		if err != nil {
@@ -134,12 +136,19 @@ func reconcileClientHook(ctx context.Context, s *adoptSession, client string) er
 	return nil
 }
 
-// duplicateHookWarning reports the handlers beyond the first that already serve a pre-tool hook
+// registeredHooks names what adoption registers in a client's hook file.
+const registeredHooks = "Pre-tool interceptor and compaction hooks"
+
+// adoptedEvents are the canonical events adoption registers, in the order it merges them.
+var adoptedEvents = [...]agenthook.Event{agenthook.EventPreTool, agenthook.EventPreCompact,
+	agenthook.EventPostCompact, agenthook.EventCompactRestore}
+
+// duplicateHookWarning reports the handlers beyond the first that already serve an engine hook
 // (clientjson.HookPlan.Duplicates), such as a run_shell_command entry beside a
 // ^run_shell_command$ one. An identical copy of the registered command line is redundant, and
 // whether it runs again is up to the client, since some run an identical handler only once. A
 // different command line, such as the skew guard beside the engine call, is a handler of its
-// own, so the client evaluates the policy again. Adoption never removes adopter entries, so it
+// own, so the client runs the evaluator again. Adoption never removes adopter entries, so it
 // only reports them.
 func duplicateHookWarning(s *adoptSession, rel string, plan *clientjson.HookPlan) {
 	if plan == nil || len(plan.Duplicates) == 0 {
@@ -158,14 +167,14 @@ func duplicateHookWarning(s *adoptSession, rel string, plan *clientjson.HookPlan
 		notes += "; redundant identical copy: " + strings.Join(copies, "; ")
 	}
 	if len(others) > 0 {
-		notes += "; different command line that evaluates the policy again: " + strings.Join(others, "; ")
+		notes += "; different command line that runs the evaluator again: " + strings.Join(others, "; ")
 	}
-	s.report.addWarning("%s: pre-tool interceptor registered more than once, first by %s%s; adoption leaves every entry in "+
-		"place, so remove the extra ones by hand", rel, strings.Join(plan.Present, "; "), notes)
+	s.report.addWarning("%s: engine hook registered more than once, first by %s%s; adoption leaves every entry in "+
+		"place, so remove the extra ones by hand", rel, strings.Join(plan.Doubled, "; "), notes)
 }
 
 // planHookTarget observes client's hook file through the confined read the root-pinned writers
-// make (contextopt.ObserveSnapshotIn) and plans the pre-tool registration against it. When the
+// make (contextopt.ObserveSnapshotIn) and plans the engine registrations against it. When the
 // plan changes an existing file, the backup root its prior bytes would be copied to is checked
 // too (checkBackupRoot), so whatever publishHookFile would refuse is refused here. A file the
 // client reads as JSONC but the strict merge refuses is left untouched: rewriting it would drop
@@ -177,7 +186,7 @@ func planHookTarget(ctx context.Context, root, client string, file agenthook.Hoo
 	if err != nil {
 		return hookTarget{}, fmt.Errorf("hook file %s: %w", file.Path, err)
 	}
-	hooks := preToolHooks(client, file)
+	hooks := adoptedHooks(client, file)
 	target.plan, err = clientjson.PlanHooks(ctx, target.before, hooks)
 	switch {
 	case err == nil:
@@ -185,7 +194,7 @@ func planHookTarget(ctx context.Context, root, client string, file agenthook.Hoo
 		target.plan, target.unmergeable = nil, unmergeableReason(client, hooks)
 		return target, nil
 	default:
-		return hookTarget{}, fmt.Errorf("register %s pre-tool hook in %s: %w", client, file.Path, err)
+		return hookTarget{}, fmt.Errorf("register %s hooks in %s: %w", client, file.Path, err)
 	}
 	if target.exists && target.plan.Changed {
 		if err := checkBackupRoot(ctx, root); err != nil {
@@ -201,14 +210,19 @@ func unmergeableReason(client string, hooks []clientjson.Hook) string {
 	for _, hook := range hooks {
 		entries = append(entries, fmt.Sprintf("%q under hooks.%s, matcher %q,", hook.Command, hook.Event, hook.Matcher))
 	}
-	return "Not strict JSON, and " + client + " reads comments a merge would drop: file left untouched, pre-tool " +
-		"interceptor not registered. Add " + strings.Join(entries, " and ") + " by hand"
+	return "Not strict JSON, and " + client + " reads comments a merge would drop: file left untouched, " +
+		"pre-tool interceptor and compaction hooks not registered. Add " + strings.Join(entries, " and ") + " by hand"
 }
 
-// preToolHooks turns the client's pre-tool registration rows into the handlers PlanHooks
-// merges, with the timeout in the unit of the client's hook file (agenthook.NativeHooks).
-func preToolHooks(client string, file agenthook.HookFile) []clientjson.Hook {
-	return agenthook.NativeHooks(client, file, agenthook.EventPreTool)
+// adoptedHooks turns the client's registration rows of the adopted events into the handlers
+// PlanHooks merges, with the timeout in the unit of the client's hook file
+// (agenthook.NativeHooks). A client without a row for an event gets none.
+func adoptedHooks(client string, file agenthook.HookFile) []clientjson.Hook {
+	var hooks []clientjson.Hook
+	for _, event := range adoptedEvents {
+		hooks = append(hooks, agenthook.NativeHooks(client, file, event)...)
+	}
+	return hooks
 }
 
 // publishHookFile keeps a backup of an existing hook file under the run's backup directory when
@@ -248,8 +262,8 @@ func (s *adoptSession) publishHookFile(ctx context.Context, target hookTarget) (
 func recordHookRegistration(s *adoptSession, rel string, existed bool, added []string, backup string) {
 	commands := strings.Join(added, "; ")
 	if !existed {
-		s.report.recordCreated(rel, "Registered pre-tool interceptor: "+commands)
+		s.report.recordCreated(rel, "Registered pre-tool interceptor and compaction hooks: "+commands)
 		return
 	}
-	s.report.recordReconciledAs(rel, actionMerge, "Registered pre-tool interceptor: "+commands+"; "+backup)
+	s.report.recordReconciledAs(rel, actionMerge, "Registered pre-tool interceptor and compaction hooks: "+commands+"; "+backup)
 }

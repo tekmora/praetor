@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/agenthook"
+	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -57,8 +59,8 @@ func runHook(args []string) error {
 	}
 	ctx, cancel := commandContext(hookTimeout)
 	defer cancel()
-	settings, settingsErr := defaultOperatorSettingsFlags().load(ctx)
-	policy, err := agenthook.BuildPolicy(settings.Hooks)
+	settings, settingsErr := loadHookSettings(ctx)
+	policy, err := hookPolicy(settings.Hooks, event)
 	if err != nil {
 		return err
 	}
@@ -72,6 +74,32 @@ func runHook(args []string) error {
 		SettingsError: settingsErr,
 	})
 	return writeHookResponse(os.Stdout, os.Stderr, response)
+}
+
+// hookPolicy compiles the command policy of the hooks section. A compaction event uses none
+// and never fails its client, so a section that does not compile leaves it the built-in one.
+func hookPolicy(hooks config.HookSettings, event string) (*agenthook.Policy, error) {
+	policy, err := agenthook.BuildPolicy(hooks)
+	if err != nil && agenthook.CompactionEvent(event) {
+		return agenthook.BuildPolicy(config.HookSettings{})
+	}
+	return policy, err
+}
+
+// loadHookSettings loads the selected operator settings and resolves a relative
+// hooks.compaction.instructions_file against the file that set it. One that cannot be resolved
+// stays relative, and the compaction hook states that it did not use it.
+func loadHookSettings(ctx context.Context) (config.OperatorSettings, error) {
+	policy, err := defaultOperatorSettingsFlags().loadPolicy(ctx)
+	if err != nil {
+		return config.OperatorSettings{}, err
+	}
+	settings := policy.OperatorSettings()
+	file := &settings.Hooks.Compaction.InstructionsFile
+	if resolved, resolveErr := policy.ResolveOperatorPath("hooks.compaction.instructions_file", *file); resolveErr == nil {
+		*file = resolved
+	}
+	return settings, nil
 }
 
 // runAdmissionCheckCommand is `praetorctl admission-check`, a command of its own so `hook` keeps

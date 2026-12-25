@@ -55,11 +55,15 @@ func Run(ctx context.Context, in Invocation) Response {
 	}
 	ctx, cancel := context.WithTimeout(ctx, budgetForRow(row))
 	defer cancel()
+	if CompactionEvent(in.Event) {
+		return runCompaction(ctx, dialect, row, in)
+	}
 	if dir := recordDirOf(in.Getenv); dir != "" && in.SettingsError == nil {
 		return recordAndAllow(ctx, dir, row, dialect, in)
 	}
 	canonical, verdict := evaluate(ctx, dialect, row, in)
-	return dialect.Encode(canonical, verdict)
+	verdict, notes := observeCompaction(ctx, row, canonical, verdict, in)
+	return stated(dialect.Encode(canonical, verdict), notes)
 }
 
 // recordDirOf reads RecordDirEnv without panicking on a nil Getenv (Invocation.Getenv

@@ -68,6 +68,8 @@ type Capability struct {
 	BriefCapture  TrafficCapability   `json:"brief_capture"`
 	ReturnCapture TrafficCapability   `json:"return_capture"`
 	RegisterGate  TrafficCapability   `json:"register_enforcement"`
+	// Compaction is what happens when the client compacts its context.
+	Compaction CompactionCapability `json:"compaction"`
 }
 
 type CapabilityReport struct {
@@ -118,7 +120,8 @@ func Capabilities(ctx context.Context) (*CapabilityReport, error) {
 		item := Capability{Client: client, Mode: spec.mode, RelativePath: spec.path, Documentation: spec.documentation,
 			Schema:       schemaPin(manifest, client),
 			Lifecycle:    LifecycleCapability{State: "unsupported", DefinitionPaths: []string{}, Activation: "unverified"},
-			BriefCapture: unavailable, ReturnCapture: unavailable, RegisterGate: unavailable}
+			BriefCapture: unavailable, ReturnCapture: unavailable, RegisterGate: unavailable,
+			Compaction: compactionCapability(client)}
 		if defined, ok := lifecycleDefinitions[client]; ok {
 			item.Lifecycle.State = "adapter-defined"
 			item.Lifecycle.DefinitionPaths = slices.Clone(defined)

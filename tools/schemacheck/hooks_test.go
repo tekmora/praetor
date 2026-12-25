@@ -19,6 +19,9 @@ var codexInputSchemas = map[string]string{
 	"PostToolUse":      "codex/hooks/post-tool-use.command.input.schema.json",
 	"Stop":             "codex/hooks/stop.command.input.schema.json",
 	"SubagentStop":     "codex/hooks/subagent-stop.command.input.schema.json",
+	"PreCompact":       "codex/hooks/pre-compact.command.input.schema.json",
+	"PostCompact":      "codex/hooks/post-compact.command.input.schema.json",
+	"SessionStart":     "codex/hooks/session-start.command.input.schema.json",
 }
 
 func hookFixture(t *testing.T, rel string) []byte {
@@ -33,7 +36,7 @@ func codexPayloads(t *testing.T) map[string][]byte {
 	t.Helper()
 	payloads := map[string][]byte{}
 	files, err := filepath.Glob(filepath.Join(repoRoot, "internal", "agenthook", "testdata", "codex-events", "*.json"))
-	if err != nil || len(files) != 5 {
+	if err != nil || len(files) != 8 {
 		t.Fatalf("codex-events fixtures: %v, %d files", err, len(files))
 	}
 	for _, file := range files {

@@ -3,6 +3,7 @@ package adopt
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -190,9 +191,10 @@ func TestReconcileAgentHooks_Positive_JoinsExactMatcherGroup(t *testing.T) {
 func TestReconcileAgentHooks_LiteralMatcherPerClient(t *testing.T) {
 	adapter := `{"type": "command", "command": "python3", "args": [".config/agent/hooks/block_evasion.py"]}`
 	s := hookSession(t, false)
-	served := `{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [` + adapter + `]}, ` + questionGroups[claudeHookFile] + `]}}`
+	served := withCompaction(t, claudeHookFile, `{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [`+adapter+`]}, `+questionGroups[claudeHookFile]+`]}}`)
 	joined := `{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "lint.sh"}]}]}}`
-	gemini := `{"hooks": {"BeforeTool": [{"matcher": "^run_shell_command$", "hooks": [` + adapter + `]}, ` + questionGroups[".gemini/settings.json"] + `]}}`
+	gemini := withCompaction(t, ".gemini/settings.json",
+		`{"hooks": {"BeforeTool": [{"matcher": "^run_shell_command$", "hooks": [`+adapter+`]}, `+questionGroups[".gemini/settings.json"]+`]}}`)
 	mustWrite(t, hookPath(s, claudeHookFile), served)
 	mustWrite(t, hookPath(s, ".codex/hooks.json"), joined)
 	mustWrite(t, hookPath(s, ".gemini/settings.json"), gemini)
@@ -240,6 +242,26 @@ var anchoredEngineFiles = map[string]string{
 	claudeHookFile:          `{"hooks": {"PreToolUse": [{"matcher": "^Bash$", "hooks": [{"type": "command", "command": "praetorctl hook claude pre-tool", "timeout": 15}]}, ` + questionGroups[claudeHookFile] + `]}}`,
 	".codex/hooks.json":     `{"hooks": {"PreToolUse": [{"matcher": "^Bash$", "hooks": [{"type": "command", "command": "praetorctl hook codex pre-tool", "timeout": 15}]}, ` + questionGroups[".codex/hooks.json"] + `]}}`,
 	".gemini/settings.json": `{"hooks": {"BeforeTool": [{"matcher": "^run_shell_command$", "hooks": [{"type": "command", "command": "praetorctl hook gemini pre-tool", "timeout": 15000}]}, ` + questionGroups[".gemini/settings.json"] + `]}}`,
+}
+
+// withCompaction adds the client's compaction rows to a hook file that has a hooks object, so
+// a file that already runs the pre-tool evaluator is wholly served and stays byte for byte.
+func withCompaction(t *testing.T, rel, content string) string {
+	t.Helper()
+	client := agentClientOf(rel)
+	file, ok := agenthook.NativeHookFile(client)
+	if !ok || !strings.Contains(content, `{"hooks": {`) {
+		t.Fatalf("%s: no hooks object to extend", rel)
+	}
+	members := ""
+	for _, row := range agenthook.Registrations(client) {
+		if !agenthook.CompactionEvent(string(row.Event)) {
+			continue
+		}
+		members += fmt.Sprintf(`%q: [{"matcher": %q, "hooks": [{"type": "command", "command": %q, "timeout": %d}]}], `,
+			row.NativeEvent, row.Matcher, row.Command(), int64(row.Timeout/file.TimeoutUnit))
+	}
+	return strings.Replace(content, `{"hooks": {`, `{"hooks": {`+members, 1)
 }
 
 // agentClientOf names the client whose hook file rel is.
@@ -307,18 +329,20 @@ func requireUntouchedHookFiles(t *testing.T, s *adoptSession, want map[string]st
 // earlier adoption wrote is recognised as well, since Gemini CLI runs it for that tool too.
 func TestReconcileAgentHooks_Positive_AnchoredEngineEntryPerClient(t *testing.T) {
 	s := hookSession(t, false)
+	anchored := map[string]string{}
 	for rel, content := range anchoredEngineFiles {
-		mustWrite(t, hookPath(s, rel), content)
+		anchored[rel] = withCompaction(t, rel, content)
+		mustWrite(t, hookPath(s, rel), anchored[rel])
 	}
 	if err := reconcileAgentHooks(context.Background(), s); err != nil {
 		t.Fatal(err)
 	}
-	requireUntouchedHookFiles(t, s, anchoredEngineFiles)
+	requireUntouchedHookFiles(t, s, anchored)
 	if len(s.report.Warnings) != 0 {
 		t.Fatalf("warnings %v", s.report.Warnings)
 	}
 	earlier := hookSession(t, false)
-	bare := map[string]string{".gemini/settings.json": strings.Replace(anchoredEngineFiles[".gemini/settings.json"], "^run_shell_command$", "run_shell_command", 1)}
+	bare := map[string]string{".gemini/settings.json": strings.Replace(anchored[".gemini/settings.json"], "^run_shell_command$", "run_shell_command", 1)}
 	mustWrite(t, hookPath(earlier, ".gemini/settings.json"), bare[".gemini/settings.json"])
 	if err := reconcileAgentHooks(context.Background(), earlier); err != nil {
 		t.Fatal(err)
@@ -335,7 +359,8 @@ func TestReconcileAgentHooks_Negative_ForeignGeminiEntriesKept(t *testing.T) {
 	lint := `{"type": "command", "command": "lint.sh", "timeout": 5000}`
 	engine := `{"type": "command", "command": "praetorctl hook gemini pre-tool", "timeout": 15000}`
 	foreignGroup := `{"matcher": "^read_file$", "hooks": [{"type": "command", "command": "audit.sh"}]}`
-	served := map[string]string{rel: `{"hooks": {"BeforeTool": [` + foreignGroup + `, {"matcher": "^run_shell_command$", "hooks": [` + lint + `, ` + engine + `]}, ` + questionGroups[rel] + `]}}`}
+	served := map[string]string{rel: withCompaction(t, rel, `{"hooks": {"BeforeTool": [`+foreignGroup+
+		`, {"matcher": "^run_shell_command$", "hooks": [`+lint+`, `+engine+`]}, `+questionGroups[rel]+`]}}`)}
 	s := hookSession(t, false)
 	mustWrite(t, hookPath(s, rel), served[rel])
 	if err := reconcileAgentHooks(context.Background(), s); err != nil {
@@ -363,21 +388,21 @@ func TestReconcileAgentHooks_Negative_ForeignGeminiEntriesKept(t *testing.T) {
 // registration and each further one in a warning; none is removed. The warning calls a copy of
 // the registered command line, the state an earlier release left beside an adopter's anchored
 // entry, redundant without claiming it runs twice, since Gemini CLI runs an identical command
-// once; only a different command line is said to evaluate the policy again.
+// once; only a different command line is said to run the evaluator again.
 func TestReconcileAgentHooks_Boundary_BareAndAnchoredGeminiEntries(t *testing.T) {
 	const rel = ".gemini/settings.json"
 	const engineLine, guardLine = "praetorctl hook gemini pre-tool", "python3 -B .config/agent/hooks/praetor_hook.py gemini pre-tool"
 	engine := `{"type": "command", "command": "` + engineLine + `", "timeout": 15000}`
 	guard := `{"type": "command", "command": "` + guardLine + `", "timeout": 15000}`
-	const prefix = rel + ": pre-tool interceptor registered more than once, first by " + engineLine
-	const copyNote, againNote = "; redundant identical copy: " + engineLine, "; different command line that evaluates the policy again: " + guardLine
+	const prefix = rel + ": engine hook registered more than once, first by " + engineLine
+	const copyNote, againNote = "; redundant identical copy: " + engineLine, "; different command line that runs the evaluator again: " + guardLine
 	for name, tc := range map[string]struct{ bare, want string }{
 		"identical copy":         {engine, prefix + copyNote + "; adoption leaves"},
 		"different command line": {guard, prefix + againNote + "; adoption leaves"},
 		"both":                   {engine + ", " + guard, prefix + copyNote + againNote + "; adoption leaves"},
 	} {
-		both := map[string]string{rel: `{"hooks": {"BeforeTool": [{"matcher": "^run_shell_command$", "hooks": [` + engine + `]},` +
-			` {"matcher": "run_shell_command", "hooks": [` + tc.bare + `]}, ` + questionGroups[rel] + `]}}`}
+		both := map[string]string{rel: withCompaction(t, rel, `{"hooks": {"BeforeTool": [{"matcher": "^run_shell_command$", "hooks": [`+engine+`]},`+
+			` {"matcher": "run_shell_command", "hooks": [`+tc.bare+`]}, `+questionGroups[rel]+`]}}`)}
 		for _, dryRun := range []bool{false, true} {
 			s := hookSession(t, dryRun)
 			mustWrite(t, hookPath(s, rel), both[rel])
@@ -403,6 +428,7 @@ func TestReconcileAgentHooks_Positive_ExistingEvaluatorIsNotDuplicated(t *testin
 		` "args": ["-B", "${CLAUDE_PROJECT_DIR}/.config/agent/hooks/command_guard.py"], "timeout": 15}]},` +
 		` {"matcher": "^AskUserQuestion$", "hooks": [{"type": "command", "command": ` +
 		`"python3 -B \"${CLAUDE_PROJECT_DIR}/.config/agent/hooks/praetor_hook.py\" claude pre-tool", "timeout": 15}]}]}}`
+	existing = withCompaction(t, claudeHookFile, existing)
 	mustWrite(t, hookPath(s, claudeHookFile), existing)
 	if err := reconcileAgentHooks(context.Background(), s); err != nil {
 		t.Fatal(err)

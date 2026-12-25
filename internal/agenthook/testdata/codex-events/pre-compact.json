@@ -1,0 +1,9 @@
+{
+  "cwd": "{repository}",
+  "model": "gpt-5-codex",
+  "session_id": "session-codex",
+  "transcript_path": null,
+  "turn_id": "turn-codex",
+  "hook_event_name": "PreCompact",
+  "trigger": "auto"
+}

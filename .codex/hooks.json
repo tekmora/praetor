@@ -71,6 +71,43 @@
           }
         ]
       }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B \"$(git rev-parse --show-toplevel)/.config/agent/hooks/praetor_hook.py\" codex pre-compact",
+            "commandWindows": "(for /f \"delims=\" %r in ('git rev-parse --show-toplevel') do @python3 -B \"%r/.config/agent/hooks/praetor_hook.py\" codex pre-compact) || exit 0",
+            "timeout": 25
+          }
+        ]
+      }
+    ],
+    "PostCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B \"$(git rev-parse --show-toplevel)/.config/agent/hooks/praetor_hook.py\" codex post-compact",
+            "commandWindows": "(for /f \"delims=\" %r in ('git rev-parse --show-toplevel') do @python3 -B \"%r/.config/agent/hooks/praetor_hook.py\" codex post-compact) || exit 0",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B \"$(git rev-parse --show-toplevel)/.config/agent/hooks/praetor_hook.py\" codex compact-restore",
+            "commandWindows": "(for /f \"delims=\" %r in ('git rev-parse --show-toplevel') do @python3 -B \"%r/.config/agent/hooks/praetor_hook.py\" codex compact-restore) || exit 0",
+            "timeout": 20
+          }
+        ]
+      }
     ]
   }
 }

@@ -582,6 +582,12 @@ of the worktree it runs in, not the main one. The ledger is never copied or link
 worktree: a symbolic link for `.workingdir` fails the audit by name, because git's ignore rule for
 a directory does not cover a link of that name.
 
+The [compaction hooks](agent-hooks.md#compaction) write one checkpoint per session into
+`.workingdir/checkpoints/` of that folder, after reading Git and `OPEN.md` as
+`state status` does (`InspectGit`, `ListTasksContext`). A checkpoint is neither a ledger nor
+a sidecar, so writing one does not stale the sync marker
+(`TestCheckpointDoesNotStaleTheLedger`, `internal/agenthook/compaction_test.go`).
+
 ## Persistence and failure handling
 
 Initialization and snapshots reuse the confined directory and file operations in

@@ -91,6 +91,7 @@ type HookSettings struct {
 	Admission     AdmissionSettings     `json:"admission,omitzero"`
 	Merge         MergeSettings         `json:"merge,omitzero"`
 	Worktrees     WorktreeSettings      `json:"worktrees,omitzero"`
+	Compaction    CompactionSettings    `json:"compaction,omitzero"`
 }
 
 // MergeSettings names the operator's merge helper. Empty leaves direct merges allowed.

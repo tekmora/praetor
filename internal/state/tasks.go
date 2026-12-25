@@ -60,6 +60,20 @@ func ListBacklogTasksContext(ctx context.Context, rootPath string) ([]TaskItem, 
 	return listLedgerTasks(ctx, rootPath, backlogLedgerName)
 }
 
+// OpenReadLimit is the size past which ListTasksContext refuses OPEN.md.
+const OpenReadLimit = maxLedgerBytes
+
+// ListTasksRecoveryContext is ListTasksContext for an OPEN.md past OpenReadLimit: it reads
+// within the recovery bound `state task archive` reads with, so a reader that must not drop
+// open rows still has them.
+func ListTasksRecoveryContext(ctx context.Context, rootPath string) ([]TaskItem, error) {
+	content, err := readArchiveOpen(ctx, filepath.Join(ledgerRoot(ctx, rootPath), WorkingDirName, openLedgerName))
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", openLedgerName, err)
+	}
+	return ledgerTasks(ctx, openLedgerName, content)
+}
+
 // listLedgerTasks reads one task ledger of the working directory; an absent ledger holds no row.
 func listLedgerTasks(ctx context.Context, rootPath, name string) ([]TaskItem, error) {
 	content, err := readTaskLedger(ctx, filepath.Join(ledgerRoot(ctx, rootPath), WorkingDirName, name))
@@ -69,7 +83,11 @@ func listLedgerTasks(ctx context.Context, rootPath, name string) ([]TaskItem, er
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", name, err)
 	}
+	return ledgerTasks(ctx, name, content)
+}
 
+// ledgerTasks parses the checkbox rows of one task ledger's bytes.
+func ledgerTasks(ctx context.Context, name string, content []byte) ([]TaskItem, error) {
 	parsed, err := parseLedgerTaskLines(ctx, name, strings.Split(string(content), "\n"))
 	if err != nil {
 		return nil, err

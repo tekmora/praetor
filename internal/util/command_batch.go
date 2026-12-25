@@ -31,9 +31,9 @@ const batchPercentGuard = "%%cd:~,"
 // backslash is safe unquoted: only a quote, which is refused, gives it meaning.
 const batchUnquoted = `#$*+-./:?@\_`
 
-// isBatchFile reports whether path names a Windows batch file, which CreateProcess starts
+// IsBatchFile reports whether path names a Windows batch file, which CreateProcess starts
 // through cmd.exe: its extension is .bat or .cmd in any case.
-func isBatchFile(path string) bool {
+func IsBatchFile(path string) bool {
 	ext := filepath.Ext(path)
 	return strings.EqualFold(ext, ".bat") || strings.EqualFold(ext, ".cmd")
 }

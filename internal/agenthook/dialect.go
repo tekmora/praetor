@@ -98,7 +98,15 @@ func (d Dialect) decodeNative(event Event, object map[string]json.RawMessage) (C
 	if err == nil && event == EventStop {
 		fillMainStop(d.payloadClient, &canonical, object)
 	}
+	if err == nil && compactionClients[d.Client].measuresFill && followsCompaction(event) {
+		canonical.Observed = observedInput(object)
+	}
 	return canonical, err
+}
+
+// followsCompaction reports the rows that can read the start fill of the last compaction.
+func followsCompaction(event Event) bool {
+	return event == EventPostTool || event == EventStop || event == EventPrompt
 }
 
 // continuedStop reports whether a stop or post-return payload says a stop hook already
