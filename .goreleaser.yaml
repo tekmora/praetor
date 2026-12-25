@@ -11,7 +11,7 @@ before:
   hooks:
     # The tag-derived version also stamps main.version below. The release commit sets the
     # shipped plugin's version (docs/guides/releasing.md); this only refuses another one.
-    - go run ./cmd/standardsctl release plugin-version --check --version={{.Version}}
+    - go run ./cmd/standardsctl release plugin-version --check --snapshot={{.IsSnapshot}} --version={{.Version}}
     # -diff reports an untidy go.mod or go.sum and writes neither.
     - go mod tidy -diff
     # The figure player archive adopters' documentation builds fetch (docs/adr/0021): the one

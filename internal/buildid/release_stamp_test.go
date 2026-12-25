@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -109,9 +110,9 @@ func (c releaseCheckout) commit(t *testing.T, tag string) {
 	c.must(t, "git", "tag", tag)
 }
 
-// runBeforeHooks runs .goreleaser.yaml's before hooks as GoReleaser does for version, and
-// returns the first failure.
-func (c releaseCheckout) runBeforeHooks(t *testing.T, version string) (string, error) {
+// runBeforeHooks runs .goreleaser.yaml's before hooks as GoReleaser does for version, with or
+// without its --snapshot, and returns the first failure.
+func (c releaseCheckout) runBeforeHooks(t *testing.T, version string, snapshot bool) (string, error) {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(c.dir, ".goreleaser.yaml"))
 	if err != nil {
@@ -129,8 +130,9 @@ func (c releaseCheckout) runBeforeHooks(t *testing.T, version string) (string, e
 	if len(hooks) == 0 || len(hooks) > maxBeforeHooks {
 		t.Fatalf(".goreleaser.yaml before.hooks = %d entries", len(hooks))
 	}
+	template := strings.NewReplacer("{{.Version}}", version, "{{.IsSnapshot}}", strconv.FormatBool(snapshot))
 	for i := 0; i < len(hooks) && i < maxBeforeHooks; i++ {
-		fields := strings.Fields(strings.ReplaceAll(hooks[i], "{{.Version}}", version))
+		fields := strings.Fields(template.Replace(hooks[i]))
 		if out, err := c.run(t, fields[0], fields[1:]...); err != nil {
 			return out, err
 		}
@@ -185,7 +187,7 @@ func TestReleaseBeforeHooks_Positive_BuildFromAnUnchangedCheckout(t *testing.T) 
 	checkout.must(t, "go", "run", "./cmd/standardsctl", "release", "plugin-version", "--version="+version)
 	checkout.commit(t, "v"+version)
 
-	if out, err := checkout.runBeforeHooks(t, version); err != nil {
+	if out, err := checkout.runBeforeHooks(t, version, false); err != nil {
 		t.Fatalf("before hooks: %v\n%s", err, out)
 	}
 	if status := checkout.must(t, "git", "status", "--porcelain", "--untracked-files=all"); status != "" {
@@ -209,17 +211,21 @@ func TestReleaseBeforeHooks_Positive_BuildFromAnUnchangedCheckout(t *testing.T) 
 }
 
 // Negative and Boundary (#2252): a release commit that still holds the development manifest is
-// refused by a hook that writes nothing, while a snapshot of it passes.
+// refused by a hook that writes nothing, also under a tag that ends like a snapshot, while a
+// snapshot of it passes.
 func TestReleaseBeforeHooks_NegativeBoundary_DevelopmentManifest(t *testing.T) {
 	requireGo(t)
 	checkout := newReleaseCheckout(t)
 	version := pluginRelease(t, checkout.dir)
 	checkout.commit(t, "v"+version)
 	for label, tc := range map[string]struct {
-		version string
-		refused bool
-	}{"release": {version, true}, "snapshot": {version + "-snapshot", false}} {
-		out, err := checkout.runBeforeHooks(t, tc.version)
+		version           string
+		snapshot, refused bool
+	}{
+		"release": {version, false, true}, "release tagged like a snapshot": {version + "-snapshot", false, true},
+		"snapshot": {version + "-snapshot", true, false},
+	} {
+		out, err := checkout.runBeforeHooks(t, tc.version, tc.snapshot)
 		if refused := err != nil; refused != tc.refused {
 			t.Errorf("%s: refused = %v, want %v\n%s", label, refused, tc.refused, out)
 		}

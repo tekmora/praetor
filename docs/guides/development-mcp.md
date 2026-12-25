@@ -807,11 +807,13 @@ build identities can be commit hashes and cannot supply a marketplace SemVer ver
 
 For release archives, the release commit writes the version with
 `praetorctl release plugin-version --version=X.Y.Z`, and `.goreleaser.yaml` runs the same
-command with `--check --version={{.Version}}` before the build. The writing form accepts the
-matching `X.Y.Z-dev` declaration or an exact rerun, refuses a missing, malformed or different
-release line before writing, preserves other manifest fields and verifies the written version.
+command with `--check --snapshot={{.IsSnapshot}} --version={{.Version}}` before the build. The
+writing form accepts the matching `X.Y.Z-dev` declaration or an exact rerun, refuses a missing,
+malformed or different release line before writing, preserves other manifest fields and
+verifies the written version.
 The checking form writes nothing, so Go stamps the binaries from an unchanged checkout: it
-accepts exactly the tag's version, or any `-dev` declaration for a snapshot. The release tag
+accepts exactly the tag's version, or any `-dev` declaration when GoReleaser builds a
+snapshot. A tag that only ends in `-snapshot` is a release like any other. The release tag
 supplies both this version and the binaries' `main.version`, which keeps the tag the source and
 avoids a second version configuration. When the manifest moves is described in
 [cutting a release](releasing.md#cutting-a-release). See `internal/compiler/plugin_version_test.go`

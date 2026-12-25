@@ -37,7 +37,7 @@ func TestPluginReleaseVersion_PositiveAndBoundary(t *testing.T) {
 func TestPluginReleaseVersion_Negative(t *testing.T) {
 	cases := [][]string{
 		{}, {"--unknown"}, {"--version=0.1.0", "extra"},
-		{"--root=" + t.TempDir(), "--version=0.1.0"},
+		{"--root=" + t.TempDir(), "--version=0.1.0"}, {"--snapshot", "--version=0.1.0"},
 	}
 	for i := 0; i < len(cases) && i < 8; i++ {
 		if err := runRelease(append([]string{"plugin-version"}, cases[i]...)); err == nil {
@@ -53,7 +53,13 @@ func TestPluginReleaseVersion_Check(t *testing.T) {
 	if err := runRelease([]string{"plugin-version", "--check", "--root=" + root, "--version=0.1.0"}); err == nil {
 		t.Error("the development manifest passed a release check")
 	}
-	if err := runRelease([]string{"plugin-version", "--check", "--root=" + root, "--version=0.1.0-snapshot"}); err != nil {
+	if err := runRelease([]string{"plugin-version", "--check", "--snapshot=false", "--root=" + root, "--version=0.1.0-snapshot"}); err == nil {
+		t.Error("a release tagged -snapshot passed over the development manifest")
+	}
+	if err := runRelease([]string{"plugin-version", "--snapshot", "--root=" + root, "--version=0.1.0"}); err == nil {
+		t.Error("--snapshot stamped the manifest")
+	}
+	if err := runRelease([]string{"plugin-version", "--check", "--snapshot=true", "--root=" + root, "--version=0.1.0-snapshot"}); err != nil {
 		t.Errorf("snapshot check: %v", err)
 	}
 	if data, err := os.ReadFile(path); err != nil || string(data) != `{"name":"praetor","version":"0.1.0-dev"}` {

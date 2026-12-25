@@ -130,7 +130,7 @@ func TestPluginVersion_ReleaseConfiguration(t *testing.T) {
 	if err := yaml.Unmarshal(data, &config); err != nil {
 		t.Fatal(err)
 	}
-	const hook = "go run ./cmd/standardsctl release plugin-version --check --version={{.Version}}"
+	const hook = "go run ./cmd/standardsctl release plugin-version --check --snapshot={{.IsSnapshot}} --version={{.Version}}"
 	if !slices.Contains(config.Before.Hooks, hook) {
 		t.Fatal("release no longer checks the plugin against the binaries' version source")
 	}
@@ -150,14 +150,17 @@ func TestPluginVersion_ReleaseConfiguration(t *testing.T) {
 func TestCheckPluginReleaseVersion_PositiveNegativeBoundary(t *testing.T) {
 	cases := []struct {
 		name, manifest, release, problem string
+		snapshot                         bool
 	}{
-		{"release committed", "0.1.0", "0.1.0", ""},
-		{"snapshot of the development line", "0.1.1-dev", "0.1.1-snapshot", ""},
-		{"snapshot below the development line", "0.1.0-dev", "0.0.1-snapshot", ""},
-		{"release still on the development line", "0.1.0-dev", "0.1.0", "release plugin-version --version=0.1.0"},
-		{"snapshot after a release without the next dev line", "0.1.0", "0.1.1-snapshot", "differs from release"},
-		{"release candidate from the development line", "0.1.0-dev", "0.1.0-rc.1", "differs from release"},
-		{"tag prefix", "0.1.0", "v0.1.0", "malformed release SemVer"},
+		{"release committed", "0.1.0", "0.1.0", "", false},
+		{"snapshot of the development line", "0.1.1-dev", "0.1.1-snapshot", "", true},
+		{"snapshot below the development line", "0.1.0-dev", "0.0.1-snapshot", "", true},
+		{"release tagged like a snapshot", "0.2.0-dev", "0.1.0-snapshot", "differs from release", false},
+		{"release tagged like a snapshot, committed", "0.1.0-snapshot", "0.1.0-snapshot", "", false},
+		{"release still on the development line", "0.1.0-dev", "0.1.0", "release plugin-version --version=0.1.0", false},
+		{"snapshot after a release without the next dev line", "0.1.0", "0.1.1-snapshot", "differs from release", true},
+		{"release candidate from the development line", "0.1.0-dev", "0.1.0-rc.1", "differs from release", false},
+		{"tag prefix", "0.1.0", "v0.1.0", "malformed release SemVer", true},
 	}
 	for i := 0; i < len(cases) && i < 16; i++ {
 		tc := cases[i]
@@ -165,7 +168,7 @@ func TestCheckPluginReleaseVersion_PositiveNegativeBoundary(t *testing.T) {
 			root := t.TempDir()
 			manifest := `{"version":"` + tc.manifest + `","name":"praetor"}`
 			writeRegisterFixture(t, root, PluginManifestRel, manifest)
-			err := CheckPluginReleaseVersion(t.Context(), root, tc.release)
+			err := CheckPluginReleaseVersion(t.Context(), root, tc.release, tc.snapshot)
 			if (tc.problem == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), tc.problem)) {
 				t.Errorf("CheckPluginReleaseVersion(%q over %q) = %v, want %q", tc.release, tc.manifest, err, tc.problem)
 			}

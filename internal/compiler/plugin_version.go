@@ -65,30 +65,26 @@ func developmentVersion(release semver.Version) string {
 	return fmt.Sprintf("%d.%d.%d-dev", release.Major, release.Minor, release.Patch)
 }
 
-// snapshotPrerelease is the pre-release .goreleaser.yaml's snapshot.version_template appends,
-// developmentPrerelease the one a manifest carries between releases.
-const (
-	snapshotPrerelease    = "snapshot"
-	developmentPrerelease = "dev"
-)
+// developmentPrerelease is the pre-release a manifest carries between releases.
+const developmentPrerelease = "dev"
 
 // CheckPluginReleaseVersion is the release hook's check, and it writes nothing: a hook that
 // rewrote the manifest before the build made Go stamp every binary vcs.modified=true (#2252).
 // The release commit already carries the version GoReleaser derives from its tag
 // (StampPluginReleaseVersion, run before the commit). A snapshot publishes nothing, so it is
 // also built from any development line, but not from a released version: the manifest moves to
-// the next "-dev" version after a release.
-func CheckPluginReleaseVersion(ctx context.Context, rootDir, releaseVersion string) error {
+// the next "-dev" version after a release. GoReleaser says whether it builds one; the version
+// does not, since a tag can end in "-snapshot" too.
+func CheckPluginReleaseVersion(ctx context.Context, rootDir, releaseVersion string, snapshot bool) error {
 	_, current, err := readPluginVersion(ctx, rootDir)
 	if err != nil {
 		return err
 	}
-	parsed, err := parseReleaseVersion(releaseVersion)
-	if err != nil {
+	if _, err := parseReleaseVersion(releaseVersion); err != nil {
 		return err
 	}
 	line, _ := semver.Parse(current) // readPluginVersion refused what does not parse.
-	if current == releaseVersion || (parsed.Prerelease == snapshotPrerelease && line.Prerelease == developmentPrerelease) {
+	if current == releaseVersion || (snapshot && line.Prerelease == developmentPrerelease) {
 		return nil
 	}
 	return fmt.Errorf("%s: version %q differs from release %q: set it in the release commit with "+

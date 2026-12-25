@@ -24,6 +24,7 @@ func runPluginReleaseVersion(args []string) error {
 	version := fs.String("version", "", "GoReleaser's tag-derived release version (required)")
 	root := fs.String("root", ".", "Repository containing the shipped plugin")
 	check := fs.Bool("check", false, "Write nothing; fail unless the manifest already carries the release version")
+	snapshot := fs.Bool("snapshot", false, "With --check: GoReleaser builds a snapshot, which any development version may lead to")
 	if _, err := parseInterspersed(fs, args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -33,8 +34,11 @@ func runPluginReleaseVersion(args []string) error {
 	if *version == "" || fs.NArg() != 0 {
 		return fmt.Errorf("plugin-version requires --version and accepts no positional arguments")
 	}
+	if *snapshot && !*check {
+		return fmt.Errorf("plugin-version takes --snapshot only with --check: a snapshot is never stamped")
+	}
 	if *check {
-		return compiler.CheckPluginReleaseVersion(ctx, *root, *version)
+		return compiler.CheckPluginReleaseVersion(ctx, *root, *version, *snapshot)
 	}
 	return compiler.StampPluginReleaseVersion(ctx, *root, *version)
 }
