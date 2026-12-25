@@ -26,8 +26,8 @@ import (
 
 const testGiB = 1 << 30
 
-func stubHost(availGiB, swapGiB uint64) func() (sentinel.HostStats, error) {
-	return func() (sentinel.HostStats, error) {
+func stubHost(availGiB, swapGiB uint64) func(context.Context) (sentinel.HostStats, error) {
+	return func(context.Context) (sentinel.HostStats, error) {
 		return sentinel.HostStats{
 			RAMTotalBytes:  64 * testGiB,
 			RAMFreeBytes:   availGiB * testGiB,
@@ -98,6 +98,32 @@ func scopeAdmissionPolicy(t *testing.T, availGiB, swapGiB uint64, cores int) *Po
 	return policy.WithAdmissionHost(stubHost(availGiB, swapGiB), cores).WithAdmissionPullRequests(repo, func(context.Context, PushTarget) ([]forge.PullRequestHead, error) {
 		return nil, nil
 	})
+}
+
+// TestIsolatedPush_GoesByRunningThreads: the assignment form of a push is held by the threads that run, like an admitted
+// push, and by memory.
+func TestIsolatedPush_GoesByRunningThreads(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		availGiB       uint64
+		running        float64
+		want           bool
+		reason, forbid string
+	}{
+		{"busy disks", 30, 1, true, "", ""}, {"busy threads", 30, 4000, false, "threads running", ""}, {"low memory", 1, 1, false, "available", "threads"},
+	} {
+		stats, err := stubHost(tc.availGiB, 80)(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		stats.CPULoadMeasured, stats.CPULoad1Min = true, 3000
+		stats.RunningMeasured, stats.RunningThreads = true, tc.running
+		pol := admissionPolicy(t).WithAdmissionHost(func(context.Context) (sentinel.HostStats, error) { return stats, nil }, 32)
+		v := pol.Command("PRAETOR_ADMIT=git-push git push")
+		if (v.Outcome == Allow) != tc.want || !strings.Contains(v.Reason, tc.reason) || (tc.forbid != "" && strings.Contains(v.Reason, tc.forbid)) {
+			t.Errorf("%s: %v %q", tc.name, v.Outcome, v.Reason)
+		}
+	}
 }
 
 // Positive: light commands, heavy steps run through praetorctl admit, and heavy words that are
@@ -695,7 +721,7 @@ func TestAdmission_ScopeFormAndMemoryReadings(t *testing.T) {
 	if v := lowMem.Command("praetorctl admit -- make"); v.Outcome != Allow {
 		t.Errorf("praetorctl admit under low memory refused: %s", v.Reason)
 	}
-	readFail := scopeAdmissionPolicy(t, 30, 80, 32).WithAdmissionHost(func() (sentinel.HostStats, error) {
+	readFail := scopeAdmissionPolicy(t, 30, 80, 32).WithAdmissionHost(func(context.Context) (sentinel.HostStats, error) {
 		return sentinel.HostStats{}, errors.New("procfs unavailable")
 	}, 32)
 	requireDeniedContaining(t, "failed host reading", readFail.Command(scopedMake), "procfs unavailable")
@@ -804,7 +830,7 @@ func TestAdmission_IsolatedPush_Negative(t *testing.T) {
 }
 
 func TestAdmission_IsolatedPush_HostReadings(t *testing.T) {
-	healthy, err := stubHost(30, 80)()
+	healthy, err := stubHost(30, 80)(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -824,7 +850,7 @@ func TestAdmission_IsolatedPush_HostReadings(t *testing.T) {
 			stats := healthy
 			stats.RAMFreeBytes, stats.SwapFreeBytes = tc.memory*testGiB, tc.swap*testGiB
 			stats.CPULoadMeasured, stats.CPULoad1Min = true, tc.load
-			policy := admissionPolicy(t).WithAdmissionHost(func() (sentinel.HostStats, error) {
+			policy := admissionPolicy(t).WithAdmissionHost(func(context.Context) (sentinel.HostStats, error) {
 				return stats, nil
 			}, 32)
 			v := policy.Command("PRAETOR_ADMIT=git-push git push")
@@ -843,7 +869,7 @@ func TestAdmission_IsolatedPush_HostReadings(t *testing.T) {
 }
 
 func TestAdmission_IsolatedPush_HostReadError(t *testing.T) {
-	policy := admissionPolicy(t).WithAdmissionHost(func() (sentinel.HostStats, error) {
+	policy := admissionPolicy(t).WithAdmissionHost(func(context.Context) (sentinel.HostStats, error) {
 		return sentinel.HostStats{}, errors.New("procfs unavailable")
 	}, 32)
 	requireDeniedContaining(t, "failed reading", policy.Command("PRAETOR_ADMIT=x git push"),

@@ -31,8 +31,13 @@ type Policy struct {
 	MinAvailableBytes uint64
 	// MinSwapFreeBytes is the least SwapFree the host must report, where swap is measured.
 	MinSwapFreeBytes uint64
-	// MaxLoad1 is the highest one-minute load average admitted, where the load is measured.
+	// MaxLoad1 is the highest one-minute load average admitted, and the highest number of threads that run
+	// or wait for a CPU, where these are measured.
 	MaxLoad1 float64
+	// Landing marks a step that pushes or lands a change (LandingStep). It is judged by the running threads
+	// alone, and it goes before every other step that waits for a local slot: work that is done holds up
+	// more than work that starts.
+	Landing bool
 }
 
 // DefaultPolicy is the fleet's memory rule (12 GiB available, 15 GiB swap free) and a load bound
@@ -74,11 +79,27 @@ func Judge(stats sentinel.HostStats, p Policy) Verdict {
 	if stats.SwapMeasured && stats.SwapFreeBytes < p.MinSwapFreeBytes {
 		return Verdict{Reason: fmt.Sprintf("swap free %.1f GiB < %.1f GiB", gibs(stats.SwapFreeBytes), gibs(p.MinSwapFreeBytes))}
 	}
-	if stats.CPULoadMeasured && p.MaxLoad1 > 0 && stats.CPULoad1Min > p.MaxLoad1 {
-		return Verdict{Reason: fmt.Sprintf("load %.1f > %.1f", stats.CPULoad1Min, p.MaxLoad1)}
+	if reason := busyCPU(stats, p); reason != "" {
+		return Verdict{Reason: reason}
 	}
 	return Verdict{Admit: true, Reason: fmt.Sprintf("available %.1f GiB, swap free %s, load %s",
 		gibs(stats.RAMFreeBytes), swapText(stats), loadText(stats))}
+}
+
+// busyCPU names the figure that keeps a step waiting for a CPU, or "". The load average holds a new build,
+// and a landing step only where nothing better was measured.
+func busyCPU(stats sentinel.HostStats, p Policy) string {
+	switch {
+	case p.MaxLoad1 <= 0:
+		return ""
+	case stats.RunningMeasured && stats.RunningThreads > p.MaxLoad1:
+		return fmt.Sprintf("%.0f threads running > %.1f", stats.RunningThreads, p.MaxLoad1)
+	case p.Landing && stats.RunningMeasured:
+		return ""
+	case stats.CPULoadMeasured && stats.CPULoad1Min > p.MaxLoad1:
+		return fmt.Sprintf("load %.1f > %.1f", stats.CPULoad1Min, p.MaxLoad1)
+	}
+	return ""
 }
 
 func gibs(b uint64) float64 { return float64(b) / gib }
@@ -100,7 +121,10 @@ func loadText(stats sentinel.HostStats) string {
 	if !stats.CPULoadMeasured {
 		return "unmeasured"
 	}
-	return fmt.Sprintf("%.1f", stats.CPULoad1Min)
+	if !stats.RunningMeasured {
+		return fmt.Sprintf("%.1f", stats.CPULoad1Min)
+	}
+	return fmt.Sprintf("%.1f, %.0f threads running", stats.CPULoad1Min, stats.RunningThreads)
 }
 
 // Waiter holds a step until the host admits it. Read and Sleep are the host; tests plant their
@@ -111,7 +135,7 @@ type Waiter struct {
 	MaxWait time.Duration
 	// Poll is the time between readings.
 	Poll  time.Duration
-	Read  func() (sentinel.HostStats, error)
+	Read  func(context.Context) (sentinel.HostStats, error)
 	Sleep func(context.Context, time.Duration) error
 	Log   io.Writer
 }
@@ -127,7 +151,7 @@ func (w Waiter) Wait(ctx context.Context, label string) (Verdict, error) {
 
 // readHost evaluates the host policy once, failing closed on a missing reading.
 func (w Waiter) readHost(ctx context.Context) (Verdict, error) {
-	stats, err := w.Read()
+	stats, err := w.Read(ctx)
 	if err != nil {
 		return Verdict{}, fmt.Errorf("host reading failed, refused: %w", err)
 	}
@@ -146,10 +170,7 @@ func (w Waiter) wait(ctx context.Context, label string, read func(context.Contex
 		}
 		current, err := read(ctx)
 		if err != nil {
-			if errors.Is(err, context.DeadlineExceeded) && verdict.Reason != "" {
-				return verdict, fmt.Errorf("admission %s: still held (%s): %w", label, verdict.Reason, err)
-			}
-			return current, fmt.Errorf("admission %s: %w", label, err)
+			return refusedReading(label, verdict, current, err)
 		}
 		verdict = current
 		if verdict.Admit {
@@ -160,6 +181,19 @@ func (w Waiter) wait(ctx context.Context, label string, read func(context.Contex
 		}
 	}
 	return verdict, fmt.Errorf("admission %s: more than %d readings, refused (%s)", label, maxPolls, verdict.Reason)
+}
+
+// refusedReading ends a wait whose reading current failed. A wait that ran out names what held the step: the reading
+// before, or this one when it was the first and used up the wait.
+func refusedReading(label string, before, current Verdict, err error) (Verdict, error) {
+	held := before
+	if held.Reason == "" && !current.Admit {
+		held = current
+	}
+	if errors.Is(err, context.DeadlineExceeded) && held.Reason != "" {
+		return held, fmt.Errorf("admission %s: still held (%s): %w", label, held.Reason, err)
+	}
+	return current, fmt.Errorf("admission %s: %w", label, err)
 }
 
 // admittedBeforeDeadline checks the clock as well as cancellation after the last I/O.
@@ -190,9 +224,17 @@ func (w Waiter) waitHeld(ctx context.Context, label string, verdict Verdict, dea
 	return fmt.Errorf("admission %s: still held after %s (%s), refused", label, w.MaxWait, verdict.Reason)
 }
 
-// HostReader reads the live host through internal/sentinel; path names the disk sentinel reads.
-func HostReader(path string) func() (sentinel.HostStats, error) {
-	return func() (sentinel.HostStats, error) { return sentinel.ReadHostStats(path) }
+// HostReader reads the live host through internal/sentinel; path names the disk sentinel reads. The count of
+// the running threads, the only part that takes time by itself, ends with its context.
+func HostReader(path string) func(context.Context) (sentinel.HostStats, error) {
+	return func(ctx context.Context) (sentinel.HostStats, error) {
+		stats, err := sentinel.ReadHostStats(path)
+		if err != nil {
+			return stats, err
+		}
+		stats.RunningThreads, stats.RunningMeasured = sentinel.RunningThreads(ctx)
+		return stats, nil
+	}
 }
 
 // SleepContext sleeps for d or until ctx ends.

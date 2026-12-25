@@ -78,7 +78,7 @@ func (w Waiter) WaitLocal(ctx context.Context, label string, limit int) (Verdict
 	// so joining never stretches the wait past MaxWait (TestLocalBuilderCap_LockDeadline).
 	ctx, cancel := context.WithTimeout(ctx, w.MaxWait)
 	defer cancel()
-	ticket, err := joinLocalQueue(ctx, time.Now(), limit)
+	ticket, err := joinLocalQueue(ctx, time.Now(), limit, w.Policy.Landing)
 	if err != nil {
 		return Verdict{}, nil, fmt.Errorf("admission %s: queue ticket: %w", label, err)
 	}

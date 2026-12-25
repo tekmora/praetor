@@ -1,11 +1,14 @@
 package sentinel
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 // =========================================================================
@@ -479,12 +482,13 @@ func TestReadMeminfoMemory_Positive_RealSourceStillParses(t *testing.T) {
 	}
 }
 
-// withLoadavg points loadavgPath at content, or at a missing file when content is empty.
+// withLoadavg points loadavgPath at content, or at a missing file when content is empty. No CPU time is told.
 func withLoadavg(t *testing.T, content string) {
 	t.Helper()
-	original := loadavgPath
-	t.Cleanup(func() { loadavgPath = original })
+	original, originalStat := loadavgPath, procStatPath
+	t.Cleanup(func() { loadavgPath, procStatPath = original, originalStat })
 	loadavgPath = filepath.Join(t.TempDir(), "loadavg")
+	procStatPath = filepath.Join(t.TempDir(), "stat")
 	if content == "" {
 		return
 	}
@@ -519,6 +523,99 @@ func TestReadHostCPULoad_Boundary_AbsentSourceIsUnmeasuredNotIdle(t *testing.T) 
 	if err != nil || measured || l1 != 0 || l5 != 0 || l15 != 0 {
 		t.Fatalf("an absent source was not reported as unmeasured: %v %v %v measured=%v err=%v", l1, l5, l15, measured, err)
 	}
+}
+
+// TestRunningThreads_3D: the mean of the readings, and no measurement without the field, with another shape or without the
+// source.
+func TestRunningThreads_3D(t *testing.T) {
+	for content, want := range map[string]float64{"50.80 49.0 48.0 23/9189 42\n": 22, "0 0 0 0/1 1": 0, "0 0 0 1/1 1": 0, "": -1, "1 2 3": -1, "1 2 3 x/4 5": -1, "1 2 3 4 5": -1, "1 2 3 -4/9 5": -1} {
+		withLoadavg(t, content)
+		if mean, measured := RunningThreads(t.Context()); measured != (want >= 0) || (measured && mean != want) {
+			t.Errorf("%q: %v, measured %v", content, mean, measured)
+		}
+	}
+	withLoadavg(t, "0 0 0 9/9 1")
+	later := loadavgPath + ".later"
+	if err := os.WriteFile(later, []byte("0 0 0 81/90 1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) { // each reading counts: three of the first value, the others of the second
+		time.AfterFunc(2*runningPause+1, func() { replaceLoadavg(t, later) })
+		start := time.Now()
+		mean, measured := RunningThreads(t.Context())
+		if want := (3*8.0 + 13*80) / 16; !measured || mean != want || time.Since(start) != 75*time.Millisecond {
+			t.Errorf("mean %v, want %v, measured %v after %s", mean, want, measured, time.Since(start))
+		}
+	})
+}
+
+// TestRunningThreads_LeavesNicedOnesOut: the mean is reduced by the share of the CPU time that niced threads had in
+// user mode while it was read, and stands as it is where that share is not known.
+func TestRunningThreads_LeavesNicedOnesOut(t *testing.T) {
+	const plenty = "cpu  1000 5000 700 9\ncpu0 1 1 1 1\n"
+	for name, tc := range map[string]struct {
+		before, after string
+		want          float64
+	}{
+		"three quarters are niced":        {plenty, "cpu  1006 5030 704 9\n", 20},
+		"the others work in the kernel":   {plenty, "cpu  1000 5010 710 9\n", 40},
+		"all are niced":                   {plenty, "cpu  1000 5030 700 90\n", 0},
+		"none is niced":                   {plenty, "cpu  1010 5000 707 9\n", 80},
+		"no time went by":                 {plenty, plenty, 80},
+		"the counter of niced went back":  {plenty, "cpu  1010 4000 700 9\n", 80},
+		"the counter of others went back": {plenty, "cpu  100 5030 700 9\n", 80},
+		"gone at the end":                 {plenty, "", 80},
+		"another line":                    {plenty, "intr 1010 5030 707\n", 80},
+		"no number":                       {plenty, "cpu  1010 5030 x\n", 80},
+		"too short":                       {plenty, "cpu  1010 5030\n", 80},
+		"unknown at the start":            {"", "cpu  1010 5030 700 9\n", 80},
+	} {
+		t.Run(name, func(t *testing.T) {
+			withLoadavg(t, "50 50 50 81/9000 1\n")
+			writePlanted(t, procStatPath, tc.before)
+			synctest.Test(t, func(t *testing.T) {
+				time.AfterFunc(runningPause, func() { writePlanted(t, procStatPath, tc.after) })
+				if mean, measured := RunningThreads(t.Context()); !measured || mean != tc.want {
+					t.Errorf("mean %v, want %v, measured %v", mean, tc.want, measured)
+				}
+			})
+		})
+	}
+}
+
+// writePlanted writes one planted file, or removes it when content is empty.
+func writePlanted(t *testing.T, path, content string) {
+	t.Helper()
+	if content == "" {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			t.Error(err)
+		}
+		return
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Error(err)
+	}
+}
+
+// replaceLoadavg puts the file later in the place of the planted loadavg.
+func replaceLoadavg(t *testing.T, later string) {
+	if err := os.Rename(later, loadavgPath); err != nil {
+		t.Error(err)
+	}
+}
+
+// TestRunningThreads_EndsWithItsContext: a reading never outlasts the wait it belongs to, and keeps what it read.
+func TestRunningThreads_EndsWithItsContext(t *testing.T) {
+	withLoadavg(t, "0 0 0 9/9 1")
+	synctest.Test(t, func(t *testing.T) {
+		const limit = 2*runningPause + 1
+		ctx, cancel := context.WithTimeout(t.Context(), limit)
+		defer cancel()
+		start := time.Now()
+		if mean, measured := RunningThreads(ctx); mean != 8 || !measured || time.Since(start) != limit {
+			t.Errorf("mean %v, measured %v after %s", mean, measured, time.Since(start))
+		}
+	})
 }
 
 const gib = uint64(1024 * 1024 * 1024)

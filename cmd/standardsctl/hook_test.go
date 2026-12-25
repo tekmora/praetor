@@ -266,7 +266,7 @@ func TestHookClaudeIsolatedPushAdmission(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	policy.WithAdmissionHost(func() (sentinel.HostStats, error) {
+	policy.WithAdmissionHost(func(context.Context) (sentinel.HostStats, error) {
 		return sentinel.HostStats{
 			RAMTotalBytes: 64 << 30, RAMFreeBytes: 30 << 30,
 			SwapMeasured: true, SwapTotalBytes: 100 << 30, SwapFreeBytes: 80 << 30,

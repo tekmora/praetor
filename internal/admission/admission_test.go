@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/sentinel"
@@ -156,10 +157,49 @@ func TestJudge_Boundary_EdgesAndUnmeasured(t *testing.T) {
 	}
 }
 
+// running adds a number of running threads to a reading.
+func running(stats sentinel.HostStats, threads float64) sentinel.HostStats {
+	stats.RunningThreads, stats.RunningMeasured = threads, true
+	return stats
+}
+
+// Positive, Negative and Boundary (order engine-admit-pushes-before-builds-20261225): a landing step is held by the
+// running threads, a build by either figure, and both by memory and swap.
+func TestJudge_LandingGoesByRunningThreads(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		stats          sentinel.HostStats
+		build, landing string
+	}{
+		{"busy disks", running(host(20, 50, 50), 20), "load 50.0 > 40.0", ""},
+		{"busy threads", running(host(20, 50, 50), 45), "45 threads running > 40.0", "45 threads running > 40.0"},
+		{"threads just started", running(host(20, 50, 10), 45), "45 threads running > 40.0", "45 threads running > 40.0"},
+		{"at the bound", running(host(20, 50, 40), 40), "", ""},
+		{"threads unread", host(20, 50, 50), "load 50.0 > 40.0", "load 50.0 > 40.0"},
+		{"low memory", running(host(8, 50, 10), 1), "available 8.0 GiB < 12.0 GiB", "available 8.0 GiB < 12.0 GiB"},
+		{"low swap", running(host(20, 4, 10), 1), "swap free 4.0 GiB < 15.0 GiB", "swap free 4.0 GiB < 15.0 GiB"},
+	} {
+		for landing, want := range map[bool]string{false: tc.build, true: tc.landing} {
+			p := policy
+			p.Landing = landing
+			if v := Judge(tc.stats, p); v.Admit != (want == "") || (want != "" && v.Reason != want) {
+				t.Errorf("%s, landing %v: %+v, want %q", tc.name, landing, v, want)
+			}
+			p.MaxLoad1 = 0
+			if v := Judge(tc.stats, p); v.Admit != (tc.stats.RAMFreeBytes >= p.MinAvailableBytes && tc.stats.SwapFreeBytes >= p.MinSwapFreeBytes) {
+				t.Errorf("%s, landing %v, no bound: %+v", tc.name, landing, v)
+			}
+		}
+	}
+	if v := Judge(running(host(20, 50, 9), 11), policy); !strings.HasSuffix(v.Reason, "load 9.0, 11 threads running") {
+		t.Errorf("the admission line does not name both figures: %q", v.Reason)
+	}
+}
+
 func waiter(readings []sentinel.HostStats, readErr error, maxWait time.Duration, log *bytes.Buffer) (Waiter, *int) {
 	calls := 0
 	return Waiter{Policy: policy, MaxWait: maxWait, Poll: time.Millisecond, Log: log,
-		Read: func() (sentinel.HostStats, error) {
+		Read: func(context.Context) (sentinel.HostStats, error) {
 			calls++
 			if readErr != nil {
 				return sentinel.HostStats{}, readErr
@@ -192,6 +232,27 @@ func TestWait_Negative_RefusedOnTimeoutAndReadError(t *testing.T) {
 	if _, err := w.Wait(context.Background(), "gate"); err == nil || !strings.Contains(err.Error(), "refused") || *calls != 1 {
 		t.Fatalf("a failed reading was not refused at once: %v after %d readings", err, *calls)
 	}
+}
+
+// Boundary: a first reading that uses up the wait still names what held the step.
+func TestWait_Boundary_FirstReadingUsesUpTheWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w, calls := waiter(nil, nil, time.Second, nil)
+		w.Read = func(ctx context.Context) (sentinel.HostStats, error) {
+			*calls++
+			<-ctx.Done()
+			return host(4, 50, 10), nil
+		}
+		start := time.Now()
+		_, err := w.Wait(t.Context(), "gate")
+		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "available 4.0 GiB") || time.Since(start) != time.Second || *calls != 1 {
+			t.Fatalf("%v after %s and %d readings", err, time.Since(start), *calls)
+		}
+		w.Read = func(ctx context.Context) (sentinel.HostStats, error) { <-ctx.Done(); return host(20, 50, 10), nil }
+		if _, err := w.Wait(t.Context(), "gate"); !errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "still held") {
+			t.Fatalf("a reading that would admit: %v", err)
+		}
+	})
 }
 
 // Boundary: a cancelled context ends the wait with the context's error.

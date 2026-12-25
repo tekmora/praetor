@@ -1432,7 +1432,7 @@ taken from the command:
 A `git push` has a second admitted form, `PRAETOR_ADMIT=<label> git push ...`, for a
 worktree-isolated Claude Code session, which refuses git named under a launcher such as
 `praetorctl admit`. The check reads the assignment only in front of that push and admits it
-against live memory, swap and load readings, refusing under pressure or when the readings
+against live readings of memory, swap and running threads, refusing under pressure or when the readings
 cannot be taken; the assignment admits no other shape and no other simple command
 ([worktree-isolated sessions](admission.md#worktree-isolated-sessions)). The refusal of a plain
 `git push` names both forms. Every admitted `git push` (`PRAETOR_ADMIT` and `praetorctl admit`

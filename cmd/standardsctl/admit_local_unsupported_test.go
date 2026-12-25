@@ -39,7 +39,7 @@ func TestLocalAdmitUnsupportedPlatform(t *testing.T) {
 // TestWaitLocalRefusesBeforeReading requires platform refusal to precede the first host poll.
 func TestWaitLocalRefusesBeforeReading(t *testing.T) {
 	reads := 0
-	waiter := admission.Waiter{Read: func() (sentinel.HostStats, error) {
+	waiter := admission.Waiter{Read: func(context.Context) (sentinel.HostStats, error) {
 		reads++
 		return sentinel.HostStats{}, errors.New("unexpected host poll")
 	}}

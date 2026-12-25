@@ -245,7 +245,9 @@ func clearLocalFixtureHeadroom() error {
 // readyLocalWaiter keeps host readings admissible so only the reservation can block.
 func readyLocalWaiter(wait time.Duration) admission.Waiter {
 	return admission.Waiter{MaxWait: wait, Poll: time.Millisecond, Log: io.Discard, Sleep: admission.SleepContext,
-		Read: func() (sentinel.HostStats, error) { return sentinel.HostStats{RAMTotalBytes: 1, RAMFreeBytes: 1}, nil }}
+		Read: func(context.Context) (sentinel.HostStats, error) {
+			return sentinel.HostStats{RAMTotalBytes: 1, RAMFreeBytes: 1}, nil
+		}}
 }
 
 // TestLocalBuilderCap_LockDeadline requires acquisition to stop at the earlier bound,
