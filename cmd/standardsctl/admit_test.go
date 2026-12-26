@@ -24,6 +24,7 @@ import (
 
 	"github.com/cordanaLLM/praetor/internal/admission"
 	"github.com/cordanaLLM/praetor/internal/hiss"
+	"github.com/cordanaLLM/praetor/internal/testsupport"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -240,15 +241,51 @@ func TestRunAdmit_RemoteSlowExecutorDoesNotBlockHealthy(t *testing.T) {
 	f.assertClean(t)
 }
 
+// TestRunAdmit_RemoteUnfitExecutorRefused refuses with status 69, at the first reading, where no listed executor has what a
+// step starts with: no step runs, and no status reads as the step's. An executor that has it takes the step.
+func TestRunAdmit_RemoteUnfitExecutorRefused(t *testing.T) {
+	f := newAdmitFixture(t)
+	f.inventory(t, "bare")
+	out, log, code := runAdmitCaptured(t, "--remote", "--wait", "5s", "--poll", "10ms", "--", "sh", "-c", "echo ran")
+	if code != 69 || out != "" || !strings.Contains(log, "REFUSED: the executor lacks a program every step needs: bare skipped") ||
+		!strings.Contains(log, "setsid (util-linux)") {
+		t.Fatalf("unfit executor: %d %q %q", code, out, log)
+	}
+	f.inventory(t, "bare", "best")
+	out, log, code = runAdmitCaptured(t, "--remote", "--", "sh", "-c", "echo ran")
+	if code != 0 || out != "ran\n" || !strings.Contains(log, "on best") {
+		t.Fatalf("a fit executor beside it: %d %q %q", code, out, log)
+	}
+	f.assertClean(t)
+}
+
 // TestRunAdmit_RemoteTimeoutCleansWorkspace proves that steps exceeding the admission timeout are killed with status 124 and their workspace is removed.
 func TestRunAdmit_RemoteTimeoutCleansWorkspace(t *testing.T) {
 	f := newAdmitFixture(t)
 	f.inventory(t, "best")
-	out, log, code := runAdmitCaptured(t, "--remote", "--timeout", "150ms", "--", "sh", "-c", "echo started; sleep 15")
+	countLimitFromReady(t, f.bin, filepath.Join(t.TempDir(), "ready"))
+	out, log, code := runAdmitCaptured(t, "--remote", "--timeout", "150ms", "--", "sh", "-c", `echo started; : >>"$FIXTURE_READY"; sleep 15`)
 	if code != 124 || out != "started\n" {
 		t.Fatalf("timeout: %d %q %q", code, out, log)
 	}
 	f.assertClean(t)
+}
+
+// countLimitFromReady puts the stand-in for bash into bin: the limit of a remote step then counts from the moment the file
+// ready exists, which the step makes itself, however slowly a busy host starts it. The step gets the environment the
+// fixture captured for admit, so the two names go in there. PATH must not hold an earlier stand-in: one test, one call.
+func countLimitFromReady(t *testing.T, bin, ready string) {
+	t.Helper()
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skipf("fake executor requires bash: %v", err)
+	}
+	writeAdmitExecutable(t, bin, "bash", testsupport.ReadyWatcherBash)
+	for name, value := range map[string]string{"FIXTURE_BASH": bash, "FIXTURE_READY": ready} {
+		if rootCtx, err = util.WithCommandEnvironmentEntry(rootCtx, name, value); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 // TestRunAdmit_RemoteBuildParallelism proves that build parallelism dynamically scales with concurrent executor leases and stale locks are pruned.
@@ -717,7 +754,7 @@ func newAdmitFixture(t *testing.T) admitFixture {
 	t.Helper()
 	clearToolVariables(t)
 	bin := admitStubTools(t)
-	for _, tool := range []string{"git", "timeout", "head", "mktemp"} {
+	for _, tool := range []string{"git", "timeout", "head", "mktemp", "setsid"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skipf("fake executor requires %s: %v", tool, err)
 		}
@@ -904,10 +941,13 @@ case "$command" in
             headroom) available=20971520; memmax=17179869184; memcur=10737418240 ;;
             unreadable-cgroup) memmax=__UNREADABLE__ ;;
             late-start|lease-eof) available=33554432; cpumax="1200000 100000" ;;
+            bare) available=33554432; cpumax="1200000 100000" ;;
             evict|term-evict|late-evict|bad-mem|max-mem|large-mem|missing-mem) cpumax="1200000 100000" ;;
             *) exit 99 ;;
         esac
         stub_probe "$load" "$available" "$memmax" "$memcur" "$cpumax" "$stall"
+        case "$host" in bare) echo 'setsid (util-linux)' ;; *) echo ;; esac
+        printf '__PRAETOR_CGROUP_END__\n'
         ;;
     *)
         memmax=` + admitMemoryMaxBytes + `

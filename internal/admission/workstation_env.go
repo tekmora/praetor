@@ -29,15 +29,18 @@ var (
 	makeNames = strings.Fields("MAKEFLAGS GNUMAKEFLAGS MAKEFILES")
 	toolNames = strings.Fields(`GO[A-Z0-9]* GO_EXTLINK_ENABLED CGO_* CARGO_* RUST* PYTHON* NODE_* npm_config_* PNPM_* CI
 		GCC* *FLAGS *FLAGS_* LDLIBS LOADLIBES CPATH COMPILER_PATH *INCLUDE_PATH *LIBRARY_PATH LD_* DYLD_* PKG_CONFIG*`)
-	// placeNames count for nothing: each only names a place for tools or caches or a proxy, or sets how much runs or what is
-	// printed, cached or reported. The FC_ names belong to fontconfig, which a desktop session exports, and not to FC, the
-	// Fortran compiler.
-	placeNames = strings.Fields(`GOPATH GOROOT GOBIN GOCACHE GOMODCACHE GOTMPDIR GOMAXPROCS GOMEMLIMIT GOGC GOPROXY GOSUMDB
-		GOPRIVATE GONOPROXY GONOSUMDB GOTELEMETRY GOTELEMETRYDIR GOTOOLCHAIN_INTERNAL_* GOLANGCI_LINT_CACHE
-		CARGO_HOME CARGO_TARGET_DIR CARGO_BUILD_JOBS CARGO_INCREMENTAL CARGO_HTTP_PROXY CARGO_TERM_* RUSTUP_HOME RUST_BACKTRACE
-		PYTHONDONTWRITEBYTECODE PYTHONUNBUFFERED PYTHONPYCACHEPREFIX
-		NODE_EXTRA_CA_CERTS npm_config_cache npm_config_proxy npm_config_https_proxy npm_config_noproxy PNPM_HOME
-		FC_DBG_MATCH_FILTER FC_DEBUG FC_FONTATIONS FC_LANG`)
+	// The names below count for nothing in the environment, sorted by the kind of value env may take along for them: a place for tools and
+	// caches, a switch or bound of how much runs or what is printed, a proxy, or a list of hosts and modules. The FC_ names belong to
+	// fontconfig and not to FC, the Fortran compiler. Chromium sets FC_FONTATIONS (content/app/content_main_runner_impl.cc), and an
+	// Electron program such as an editor hands it to its children.
+	folderNames = strings.Fields(`GOPATH GOROOT GOBIN GOCACHE GOMODCACHE GOTMPDIR GOTELEMETRYDIR GOLANGCI_LINT_CACHE CARGO_HOME
+		CARGO_TARGET_DIR RUSTUP_HOME PYTHONPYCACHEPREFIX NODE_EXTRA_CA_CERTS npm_config_cache PNPM_HOME`)
+	switchNames = strings.Fields(`GOMAXPROCS GOMEMLIMIT GOGC GOSUMDB GOTELEMETRY GOTOOLCHAIN_INTERNAL_* CARGO_BUILD_JOBS
+		CARGO_INCREMENTAL CARGO_TERM_* RUST_BACKTRACE PYTHONDONTWRITEBYTECODE PYTHONUNBUFFERED FC_DBG_MATCH_FILTER FC_DEBUG
+		FC_FONTATIONS FC_LANG`)
+	proxyNames = strings.Fields(`GOPROXY CARGO_HTTP_PROXY npm_config_proxy npm_config_https_proxy`)
+	hostNames  = strings.Fields(`GOPRIVATE GONOPROXY GONOSUMDB npm_config_noproxy`)
+	placeNames = slices.Concat(folderNames, switchNames, proxyNames, hostNames)
 )
 
 // parallelOnly finds a GOFLAGS or MAKEFLAGS that only bounds how much runs at once. Admission itself sets
