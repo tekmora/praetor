@@ -93,7 +93,7 @@ says so and installs nothing.
 
 - `go build` can leave an executable in the current directory, which the executor deletes after the step.
 - What a step reads cannot be told from its words: a Go test opens a file in `testdata`, a Make target includes `local.mk`. So one unstaged edit or one untracked file anywhere in the checkout keeps every step local. Files that Git ignores, also by your `core.excludesFile` at any level of the configuration, are not sent and not counted. Neither are line endings that `core.autocrlf` or `core.eol` changed on checkout: the executor gets those of the index.
-- A variable that sets up a build tool keeps every step local, since it is not sent and a test can start any of these tools. [These names](#variables-that-keep-a-step-local) count.
+- A variable that sets up a build tool keeps every step local, since it is not sent and a test can start any of these tools. [These names](#variables-that-keep-a-step-local) count, and the line names the first one it finds.
 - An executable bit or a symbolic link that differs from the index is an edit, also where `core.fileMode` or `core.symlinks` is off, except on Windows: the executor checks both out as staged.
 - The index or `HEAD` was written while Admission compared the checkout: what it compared is then not what it would send.
 - Git can skip edits to paths marked `assume-unchanged` or `skip-worktree`, so either flag keeps the step local.
@@ -145,6 +145,7 @@ printed, cached or reported:
 - `CARGO_HOME`, `CARGO_TARGET_DIR`, `CARGO_BUILD_JOBS`, `CARGO_INCREMENTAL`, `CARGO_HTTP_PROXY`, `CARGO_TERM_*`, `RUSTUP_HOME`, `RUST_BACKTRACE`
 - `PYTHONDONTWRITEBYTECODE`, `PYTHONUNBUFFERED`, `PYTHONPYCACHEPREFIX`
 - `NODE_EXTRA_CA_CERTS`, `npm_config_cache`, `npm_config_proxy`, `npm_config_https_proxy`, `npm_config_noproxy`, `PNPM_HOME`
+- `FC_DBG_MATCH_FILTER`, `FC_DEBUG`, `FC_FONTATIONS`, `FC_LANG`: fontconfig, not a Fortran compiler
 - `GOFLAGS=-p=N` and `MAKEFLAGS=-jN` with nothing else in them
 
 ### A step that writes into the checkout
