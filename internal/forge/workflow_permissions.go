@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -111,14 +112,9 @@ func auditWorkflowPullRequestPermissions(name string, data []byte) ([]PullReques
 		if len(reaching) == 0 {
 			continue
 		}
-		scopes := inherited
-		// A job's own permissions key configures that job's token by itself; the
-		// workflow-level value is not merged into it.
-		if own, declared := writeScopes(&job.Permissions); declared {
-			scopes = own
-		}
+		scopes := jobWriteScopes(&job.Permissions, inherited)
 		trigger := strings.Join(reaching, " and ")
-		for j := 0; j < len(scopes) && j < maxPermissionScopes; j++ {
+		for j := 0; j < len(scopes) && j < 2*maxPermissionScopes; j++ {
 			findings = append(findings, PullRequestPermissionFinding{
 				Workflow: name, Job: ids[i], Scope: scopes[j], Trigger: trigger})
 		}
@@ -126,27 +122,88 @@ func auditWorkflowPullRequestPermissions(name string, data []byte) ([]PullReques
 	return findings, nil
 }
 
+// jobWriteScopes replaces inherited scopes only for a fully readable declaration.
+// An uncertain override can still contain explicit writes of its own.
+func jobWriteScopes(node *yaml.Node, inherited []string) []string {
+	own, declared, valid := permissionWrites(node)
+	if declared && valid {
+		return own
+	}
+	scopes := slices.Clone(inherited)
+	for i := 0; i < len(own) && i < maxPermissionScopes; i++ {
+		if !slices.Contains(scopes, own[i]) {
+			scopes = append(scopes, own[i])
+		}
+	}
+	return scopes
+}
+
 // writeScopes returns the writable scopes a permissions node grants and whether the node
 // declares anything at all. An absent key inherits; an empty mapping grants nothing, which
 // is a declaration and not an inheritance.
 func writeScopes(permissions *yaml.Node) ([]string, bool) {
-	switch permissions.Kind {
-	case yaml.ScalarNode:
-		if permissions.Value == writeAllShorthand {
-			return []string{allScopes}, true
-		}
-		return nil, permissions.Value != ""
-	case yaml.MappingNode:
-		var scopes []string
-		for i := 0; i+1 < len(permissions.Content) && i < 2*maxPermissionScopes; i += 2 {
-			if permissions.Content[i+1].Value == writeLevel {
-				scopes = append(scopes, permissions.Content[i].Value)
-			}
-		}
-		return scopes, true
-	default:
-		return nil, false
+	scopes, declared, _ := permissionWrites(permissions)
+	return scopes, declared
+}
+
+// permissionWrites reports explicit writes even in a partially readable declaration.
+// Isolation also requires valid=true so an unknown grant cannot prove a restriction.
+func permissionWrites(node *yaml.Node) (scopes []string, declared, valid bool) {
+	if node == nil || node.Kind == 0 {
+		return nil, false, true
 	}
+	node, err := resolveAlias(node)
+	if err != nil {
+		return nil, true, false
+	}
+	if node.ShortTag() == "!!null" {
+		return nil, false, true
+	}
+	switch node.Kind {
+	case yaml.ScalarNode:
+		switch permissionLiteral(node) {
+		case "read-all":
+			return nil, true, true
+		case writeAllShorthand:
+			return []string{allScopes}, true, true
+		default:
+			return nil, true, false
+		}
+	case yaml.MappingNode:
+		return mappingWrites(node.Content)
+	default:
+		return nil, true, false
+	}
+}
+
+// mappingWrites reads literal scope and level pairs up to the shared scope bound.
+func mappingWrites(entries []*yaml.Node) (scopes []string, declared, valid bool) {
+	valid = len(entries)%2 == 0 && len(entries) <= 2*maxPermissionScopes
+	for i := 0; i+1 < len(entries) && i < 2*maxPermissionScopes; i += 2 {
+		scope := permissionLiteral(entries[i])
+		if scope == "" || scope == "<<" {
+			valid = false
+			continue
+		}
+		switch permissionLiteral(entries[i+1]) {
+		case writeLevel:
+			scopes = append(scopes, scope)
+		case "read", "none":
+			// Neither level grants a write.
+		default:
+			valid = false
+		}
+	}
+	return scopes, true, valid
+}
+
+// permissionLiteral normalises a literal permission string and rejects expressions.
+func permissionLiteral(node *yaml.Node) string {
+	node, err := resolveAlias(node)
+	if err != nil || node.Kind != yaml.ScalarNode || node.ShortTag() != "!!str" || strings.Contains(node.Value, "${{") {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(node.Value))
 }
 
 // reachingEvents returns, in the workflow's declaration order, the pull request events that

@@ -25,7 +25,7 @@ const supplyChainGate = "Supply chain (HISS-11)"
 const supplyChainScope = "Measured from the workflow files under .github/workflows; published attestations and signatures were not checked."
 
 // supplyChainGuide is the document that says how a release workflow reaches each level.
-const supplyChainGuide = "docs/guides/releasing.md"
+const supplyChainGuide = "https://github.com/tekmora/praetor/blob/main/docs/guides/releasing.md#level-3-workflow-grammar"
 
 // SupplyChainOptions is what AuditSupplyChain reads: the repository root, the resolved policy,
 // the manifest's exceptions list (the gate reads the entries of config.ExceptionRuleSupplyChain)
@@ -278,10 +278,16 @@ func slsaLevelShortfall(declared int, measured forge.ProvenanceMeasurement) stri
 func slsaLevelRemedy(declared int) string {
 	switch {
 	case declared >= forge.SLSABuildL3:
-		return "Level 3 needs the build and its provenance in an isolated reusable workflow: a reusable workflow of " +
-			"this repository whose job builds the artefacts and then runs actions/attest-build-provenance, or the SLSA " +
-			"GitHub generator (slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@<vX.Y.Z>); " +
-			"an attestation signed in the caller's build job, or over an artefact downloaded from another job, is Level 2."
+		return "Level 3 needs an isolated reusable workflow. Run the caller, uploader and signer without a matrix. " +
+			"Use GitHub-hosted runners for the build and a separate signing job. In the signer, run only actions/download-artifact " +
+			"and GitHub provenance actions pinned to full commit SHAs. Download one named artefact from the workflow's own " +
+			"build job (a direct needs dependency) into a subdirectory and attest only its files. " +
+			"Use explicit permissions to grant id-token: write and attestations: write to the caller and signer, " +
+			"withholding both at reusable workflow level and explicitly in every other job there. " +
+			"Keep all needs unconditional. Omit env, container, services, defaults, continue-on-error and if from the producer and its steps. " +
+			"Use the default bash shell. Follow the producer key, command and flag tables and action allow-list at " + supplyChainGuide + ". " +
+			"Disable setup caches (cache, package-manager-cache, cache-image, cache-binary). Build in a run script using listed commands and sign separately. " +
+			"Alternatively, call slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@<vX.Y.Z>."
 	case declared == forge.SLSABuildL2:
 		return "Level 2 needs provenance signed on the hosted runner, such as actions/attest-build-provenance in the release job."
 	default:
