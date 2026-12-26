@@ -35,9 +35,11 @@ var checkpointBundle = []string{
 	checkpointLauncher,
 }
 
-// vendoredScripts groups the bundle's Python files of a repository by their state.
+// vendoredScripts names the bundle's Python files a repository lacks and those that differ from
+// their verified source, and holds the text of every one it has.
 type vendoredScripts struct {
-	missing, current, other []string
+	missing, other []string
+	texts          [][]byte
 }
 
 // vendoredScriptsOf observes every Python file of the bundle, the evaluator and its helper first,
@@ -51,7 +53,7 @@ func vendoredScriptsOf(ctx context.Context, s *adoptSession, sources []checkpoin
 	}
 	var found vendoredScripts
 	for _, name := range names {
-		state, err := bundleFileStateOf(ctx, s, sources, name)
+		state, text, err := bundleFileStateOf(ctx, s, sources, name)
 		if err != nil {
 			return vendoredScripts{}, err
 		}
@@ -59,9 +61,10 @@ func vendoredScriptsOf(ctx context.Context, s *adoptSession, sources []checkpoin
 		case bundleFileMissing:
 			found.missing = append(found.missing, name)
 		case bundleFileCurrent:
-			found.current = append(found.current, name)
+			found.texts = append(found.texts, text)
 		case bundleFileOther:
 			found.other = append(found.other, name)
+			found.texts = append(found.texts, text)
 		}
 	}
 	return found, nil
@@ -78,8 +81,9 @@ func isBundleScript(rel string) bool {
 //
 //   - none differs: every gap is filled.
 //   - one differs while checkpoint.py or common.py is missing: refused.
-//   - one differs and a verified file imports a missing module: refused, because that module
-//     would come from another version than the file that differs.
+//   - one differs and a file of the repository, edited or not, imports a missing module: refused,
+//     because the evaluator cannot run without that module, and installed now it would come from
+//     another version than the file that differs.
 //   - one differs otherwise, an older pair without modules or a complete set: the Python files
 //     stay as they are and none is added. One script often changes alone.
 func vendoredHelperFits(ctx context.Context, s *adoptSession, sources []checkpointSource) ([]checkpointSource, error) {
@@ -90,7 +94,7 @@ func vendoredHelperFits(ctx context.Context, s *adoptSession, sources []checkpoi
 	if len(found.other) == 0 {
 		return sources, nil
 	}
-	if missing := neededMissingScript(found, sources); missing != "" {
+	if missing := neededMissingScript(found); missing != "" {
 		return nil, fmt.Errorf("%s is missing, and the kept %s differs from the verified source: "+
 			"restore both scripts from the same reviewed checkout, then adopt again", missing, found.other[0])
 	}
@@ -101,15 +105,15 @@ func vendoredHelperFits(ctx context.Context, s *adoptSession, sources []checkpoi
 }
 
 // neededMissingScript returns the first missing Python file the repository's evaluator cannot run
-// without: checkpoint.py or common.py, or a module a verified file of the repository imports. It
-// returns "" when there is none.
-func neededMissingScript(found vendoredScripts, sources []checkpointSource) string {
+// without: checkpoint.py or common.py, or a module one of its files imports. It returns "" when
+// there is none.
+func neededMissingScript(found vendoredScripts) string {
 	for _, missing := range found.missing {
 		if missing == checkpointScript || missing == checkpointCommon {
 			return missing
 		}
-		for _, source := range sources {
-			if slices.Contains(found.current, source.path) && importsBundleModule(source.data, missing) {
+		for _, text := range found.texts {
+			if importsBundleModule(text, missing) {
 				return missing
 			}
 		}

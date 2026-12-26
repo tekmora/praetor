@@ -200,24 +200,25 @@ const (
 	bundleFileOther                   // a different vendored text
 )
 
-// bundleFileStateOf compares the repository's copy of the bundle file rel with its source.
-func bundleFileStateOf(ctx context.Context, s *adoptSession, sources []checkpointSource, rel string) (bundleFileState, error) {
+// bundleFileStateOf compares the repository's copy of the bundle file rel with its source and
+// returns that copy's text, nil when the file is missing.
+func bundleFileStateOf(ctx context.Context, s *adoptSession, sources []checkpointSource, rel string) (bundleFileState, []byte, error) {
 	full, err := repoFile(s.repoPath, rel)
 	if err != nil {
-		return bundleFileOther, err
+		return bundleFileOther, nil, err
 	}
 	actual, exists, readErr := contextopt.ObserveSnapshot(ctx, full)
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return bundleFileOther, ctxErr
+		return bundleFileOther, nil, ctxErr
 	}
 	source := slices.IndexFunc(sources, func(candidate checkpointSource) bool { return candidate.path == rel })
 	if source < 0 {
-		return bundleFileOther, fmt.Errorf("%s is no file of the checkpoint bundle", rel)
+		return bundleFileOther, nil, fmt.Errorf("%s is no file of the checkpoint bundle", rel)
 	}
 	if readErr != nil {
-		return bundleFileOther, fmt.Errorf("cannot verify vendored %s: %q", rel, readErr.Error())
+		return bundleFileOther, nil, fmt.Errorf("cannot verify vendored %s: %q", rel, readErr.Error())
 	}
-	return bundleTextState(actual, exists, sources[source].data), nil
+	return bundleTextState(actual, exists, sources[source].data), actual, nil
 }
 
 // bundleTextState compares an observed file with its verified source.

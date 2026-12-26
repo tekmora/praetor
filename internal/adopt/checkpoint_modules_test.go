@@ -3,6 +3,7 @@ package adopt
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -103,6 +104,57 @@ func TestVendoredModules_NeededOneMissingIsRefused(t *testing.T) {
 	if got := missingBundleFiles(session, checkpointModulePaths()...); len(got) != len(checkpointModulePaths()) {
 		t.Errorf("only %q are missing, want no module installed", got)
 	}
+}
+
+// Negative: an edited script that alone imports a missing module cannot run either, whichever of
+// the two scripts it is and whether the import is its own or a shipped one: the run is refused,
+// names both files and installs nothing. Boundary: the same edited scripts beside a complete set
+// are kept, and an older pair that imports no module needs none.
+func TestVendoredModules_EditedImporterIsCounted(t *testing.T) {
+	complete := map[string]string{}
+	for _, rel := range checkpointBundle {
+		if isBundleScript(rel) {
+			complete[rel] = checkpointFixtureTexts[rel]
+		}
+	}
+	for _, tc := range []struct{ importer, module string }{
+		{checkpointCommon, checkpointCommonSession},
+		{checkpointScript, checkpointPublication},
+		{checkpointTree, checkpointBase},
+	} {
+		t.Run(filepath.Base(tc.importer), func(t *testing.T) {
+			module := strings.TrimSuffix(filepath.Base(tc.module), ".py")
+			kept := maps.Clone(complete)
+			kept[tc.importer] = "from " + module + " import VALUE\n# local change\n"
+			whole := checkpointSession(t, checkpointSourceFixture(t, true))
+			placeBundleFiles(t, whole, kept)
+			checkPreservedPair(t, whole, kept)
+
+			delete(kept, tc.module)
+			session := checkpointSession(t, checkpointSourceFixture(t, true))
+			placeBundleFiles(t, session, kept)
+			ready, err := reconcileCheckpointBundle(t.Context(), session, true)
+			if err == nil || ready {
+				t.Fatalf("ready=%v err=%v, want a refusal", ready, err)
+			}
+			for _, want := range []string{tc.module + " is missing", "the kept " + tc.importer} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q lacks %q", err, want)
+				}
+			}
+			absent := []string{tc.module, checkpointLauncher, checkpointPolicy}
+			if got := missingBundleFiles(session, absent...); len(got) != len(absent) {
+				t.Errorf("only %q are missing, want nothing installed", got)
+			}
+		})
+	}
+	older := map[string]string{
+		checkpointScript: checkpointFixtureTexts[checkpointScript] + olderBundleText,
+		checkpointCommon: checkpointFixtureTexts[checkpointCommon] + olderBundleText,
+	}
+	pair := checkpointSession(t, checkpointSourceFixture(t, true))
+	placeBundleFiles(t, pair, older)
+	checkPreservedPair(t, pair, older)
 }
 
 // Positive: a verified pair without modules gets all of them. Boundary: a complete set with one
