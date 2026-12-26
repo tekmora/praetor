@@ -226,9 +226,16 @@ func runRemoteAdmit(ctx, waitCtx context.Context, opts admitOptions, path string
 	return runAdmittedRemoteStep(ctx, waitCtx, opts, executor, info, verdict)
 }
 
+// unfitStatus is EX_UNAVAILABLE of sysexits.h: a program the service needs is not there.
+const unfitStatus = 69
+
 // waitStatus refuses with status 75 when no host was admitted or the wait budget ran out while the run
-// itself was not cancelled; any other error passes through.
+// itself was not cancelled, and with status 69 when no executor has what a step starts with; any other error
+// passes through.
 func waitStatus(ctx, waitCtx context.Context, err error) error {
+	if errors.Is(err, admission.ErrExecutorUnfit) {
+		return admitStatus(unfitStatus, err)
+	}
 	if ctx.Err() == nil && (errors.Is(err, admission.ErrNoExecutor) || waitCtx.Err() != nil ||
 		errors.Is(err, context.DeadlineExceeded)) {
 		return admitStatus(75, err)

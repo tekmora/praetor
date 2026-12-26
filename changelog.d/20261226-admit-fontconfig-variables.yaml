@@ -1,2 +1,2 @@
 type: fixed
-title: 'Known test steps leave a workstation with a desktop session again: `praetorctl admit` took `FC_FONTATIONS`, a variable of the font library, for a setting of the Fortran compiler `FC` and kept every step local. The line `may need the workstation` names the variable that keeps a step'
+title: 'Known test steps leave the workstation again when `FC_FONTATIONS` is set: Chromium sets this variable of the font library, and Electron programs such as editors hand it to their child processes. `praetorctl admit` took it for a setting of the Fortran compiler `FC` and kept every step local. The line `may need the workstation` names the variable that keeps a step'

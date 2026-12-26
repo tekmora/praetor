@@ -90,7 +90,7 @@ func TestToolVariable_Neighbours(t *testing.T) {
 		"PATH=/x": false, "LANG=C": false, "INCLUDE_PATHS=x": false, "MAKELEVEL=1": false, "CLAUDECODE=1": false, "NVCC_CCBIN=x": false, "cc=x": false, "HOST_NAME=x": false,
 		"GOFLAGS=-p=4": false, "GOFLAGS=-p=4 -tags=x": true, "MAKEFLAGS=-j4": false, "MAKEFLAGS=-j4 -k": true, "MAKEFLAGS=-j": true,
 		"LIBSQLITE3_FLAGS=x": true, "GO_LDFLAGS=x": true, "GO_TEST_FLAGS=x": true, "GO_INCLUDE_PATH=x": true, "GO=x": false, "GTK4_CFLAGS=x": true, "HDF5_INCLUDE_PATH=x": true, "libfoo_CFLAGS=x": true, "a/b_FLAGS=x": true,
-		"FC_FONTATIONS=1": false, "FC_DEBUG=4": false, "FC_LANG=de": false, "FC_x86_64=gfortran": true, "FC=gfortran": true, "HOST_FC=x": true, "FC_FONTATIONSX=1": true,
+		"FC_FONTATIONS=1": false, "FC_DEBUG=4": false, "FC_LANG=de": false, "FC_x86_64=gfortran": true, "FC=gfortran": true, "HOST_FC=x": true, "TARGET_FC=x": true, "FC_FONTATIONSX=1": true,
 		"CC_x86_64_unknown_linux_gnu=x": true, "HOST_CC=x": true, "TARGET_AR=x": true, "HOST_CFLAGS=": true, "CFLAGS_aarch64=x": true,
 		"NPM_CONFIG_REGISTRY=x": true, "Npm_Config_Cache=x": false, "pnpm_config_x=1": true, "pnpm_home=x": false, "RUSTC_WRAPPER=x": true, "PYTHONHASHSEED=1": true, "GOENV=off": true, "GO_EXTLINK_ENABLED=0": true,
 	} {
