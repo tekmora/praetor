@@ -18,7 +18,7 @@ type CatalogEntry struct {
 // catalogVerifiedOn is the date every entry below was last checked against upstream
 // (proxy.golang.org @latest for Go modules, the npm registry "latest" dist-tag for Node
 // packages). An entry re-checked on its own gets its own date instead.
-const catalogVerifiedOn = "2026-09-26"
+const catalogVerifiedOn = "2026-12-26"
 
 // maxCatalogAge bounds how long a FleetCatalog entry may go unverified. TestFleetCatalogVerified
 // fails once any entry's Verified date is older, so a stale pin becomes a scheduled refresh
@@ -32,22 +32,22 @@ var FleetCatalog = map[string]CatalogEntry{
 	"github.com/google/uuid":      {Version: "v1.6.0", Verified: catalogVerifiedOn},
 	"github.com/spf13/cobra":      {Version: "v1.10.2", Verified: catalogVerifiedOn},
 	"github.com/stretchr/testify": {Version: "v1.12.1", Verified: catalogVerifiedOn},
-	"golang.org/x/sync":           {Version: "v0.23.0", Verified: catalogVerifiedOn},
-	"golang.org/x/sys":            {Version: "v0.48.0", Verified: catalogVerifiedOn},
-	"golang.org/x/crypto":         {Version: "v0.57.0", Verified: catalogVerifiedOn},
-	"golang.org/x/text":           {Version: "v0.42.0", Verified: catalogVerifiedOn},
+	"golang.org/x/sync":           {Version: "v0.25.0", Verified: catalogVerifiedOn},
+	"golang.org/x/sys":            {Version: "v0.51.0", Verified: catalogVerifiedOn},
+	"golang.org/x/crypto":         {Version: "v0.62.0", Verified: catalogVerifiedOn},
+	"golang.org/x/text":           {Version: "v0.45.0", Verified: catalogVerifiedOn},
 	"google.golang.org/protobuf":  {Version: "v1.36.12", Verified: catalogVerifiedOn},
-	"google.golang.org/grpc":      {Version: "v1.84.0", Verified: catalogVerifiedOn},
+	"google.golang.org/grpc":      {Version: "v1.86.0", Verified: catalogVerifiedOn},
 	"go.uber.org/zap":             {Version: "v1.28.0", Verified: catalogVerifiedOn},
 	"github.com/sirupsen/logrus":  {Version: "v1.10.2", Verified: catalogVerifiedOn},
 
 	// Node / TypeScript / Svelte standards
-	"typescript":  {Version: "^7.0.2", Verified: catalogVerifiedOn},
-	"svelte":      {Version: "^5.57.1", Verified: catalogVerifiedOn},
-	"@types/node": {Version: "^26.6.3", Verified: catalogVerifiedOn},
-	"vite":        {Version: "^8.3.1", Verified: catalogVerifiedOn},
-	"prettier":    {Version: "^3.9.9", Verified: catalogVerifiedOn},
-	"eslint":      {Version: "^10.11.0", Verified: catalogVerifiedOn},
+	"typescript":  {Version: "^7.1.2", Verified: catalogVerifiedOn},
+	"svelte":      {Version: "^5.63.0", Verified: catalogVerifiedOn},
+	"@types/node": {Version: "^26.6.12", Verified: catalogVerifiedOn},
+	"vite":        {Version: "^8.4.5", Verified: catalogVerifiedOn},
+	"prettier":    {Version: "^3.10.3", Verified: catalogVerifiedOn},
+	"eslint":      {Version: "^10.17.0", Verified: catalogVerifiedOn},
 }
 
 // CatalogDrift is a dependency that differs from its FleetCatalog pin but is not an upgrade:
