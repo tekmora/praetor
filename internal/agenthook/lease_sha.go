@@ -102,7 +102,7 @@ func judgeSHAStatement(ctx context.Context, words []string, base string) (string
 		return "", ""
 	}
 	if name == "git" {
-		args, dir = gitSHAArguments(args, dir)
+		args, dir = gitSubcommand(args, dir)
 	}
 	for _, operand := range commandSHAOperands(name, args) {
 		if reason := resolveSHAOperand(ctx, dir, operand); reason != "" {
@@ -128,8 +128,8 @@ func shaRepositoryDirectory(raw, base string) string {
 	return filepath.Join(base, value)
 }
 
-// gitSHAArguments consumes Git global options and applies successive -C directories.
-func gitSHAArguments(args []string, dir string) ([]string, string) {
+// gitSubcommand consumes Git global options, applies successive -C directories and returns the arguments from the subcommand on.
+func gitSubcommand(args []string, dir string) ([]string, string) {
 	for i := 0; i < len(args); i++ {
 		option, value, next := directoryOption(args, i)
 		if !strings.HasPrefix(option, "-") {

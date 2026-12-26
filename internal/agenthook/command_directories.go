@@ -113,7 +113,7 @@ func envDirectories(words []string, start int, base string) (int, string, []comm
 	return i, base, targets
 }
 
-// directoryOption consumes option values so a -C inside a config or unset value stays data.
+// directoryOption consumes option values so a -C inside a config or unset value stays data. --working-directory is the one of systemd-run.
 func directoryOption(words []string, i int) (option, value string, next int) {
 	if strings.HasPrefix(words[i], "-C") && len(words[i]) > 2 {
 		return "-C", words[i][2:], i
@@ -123,7 +123,7 @@ func directoryOption(words []string, i int) (option, value string, next int) {
 		return option, value, i
 	}
 	switch option {
-	case "-C", "--git-dir", "--work-tree", "--chdir", "-c", "--config-env", "--namespace", "--attr-source", "-u", "--unset", "-a", "--argv0", "-S", "--split-string":
+	case "-C", "--git-dir", "--work-tree", "--chdir", "-c", "--config-env", "--namespace", "--attr-source", "-u", "--unset", "-a", "--argv0", "-S", "--split-string", "--working-directory":
 		if i+1 < len(words) {
 			return option, words[i+1], i + 1
 		}
