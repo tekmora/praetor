@@ -95,6 +95,24 @@ func TestIsolateUserConfig_Positive_GoCachesStayOutside(t *testing.T) {
 	}
 }
 
+// TestIsolateUserConfig_Positive_GoStartsNoTelemetryChild: a go command a test runs must not leave a
+// child behind that writes to the root while the cleanup removes it.
+func TestIsolateUserConfig_Positive_GoStartsNoTelemetryChild(t *testing.T) {
+	t.Setenv(goTelemetryChild, "")
+	_, cleanup, err := IsolateUserConfig()
+	if err != nil {
+		t.Fatalf("IsolateUserConfig: %v", err)
+	}
+	got := os.Getenv(goTelemetryChild)
+	cleanup()
+	if got != goTelemetryChildOff {
+		t.Errorf("%s = %q under isolation, want %q", goTelemetryChild, got, goTelemetryChildOff)
+	}
+	if now := os.Getenv(goTelemetryChild); now != "" {
+		t.Errorf("%s = %q after the cleanup, want the value before", goTelemetryChild, now)
+	}
+}
+
 // TestIsolateUserConfig_Boundary_CleanupRemovesReadOnlyTree: a read-only module-cache-like tree under
 // the root (the 2026-10-19 leak: 937 directories that os.RemoveAll left behind) is removed.
 func TestIsolateUserConfig_Boundary_CleanupRemovesReadOnlyTree(t *testing.T) {

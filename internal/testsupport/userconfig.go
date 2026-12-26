@@ -117,23 +117,21 @@ func restoreEnv(saved []savedEnv) error {
 
 func applyEnv(tmp string) ([]savedEnv, error) {
 	caches := goCaches()
-	saved := make([]savedEnv, 0, len(userConfigEnvKeys)+len(caches))
+	wanted := [][2]string{{goTelemetryChild, goTelemetryChildOff}} // no child writes to the home while it is removed
 	for _, k := range []string{"GOPATH", "GOMODCACHE", "GOCACHE"} {
-		dir, ok := caches[k]
-		if !ok {
-			continue
-		}
-		val, set := os.LookupEnv(k)
-		saved = append(saved, savedEnv{key: k, value: val, set: set})
-		if err := os.Setenv(k, dir); err != nil {
-			return saved, fmt.Errorf("setenv %s: %w", k, err)
+		if dir, ok := caches[k]; ok {
+			wanted = append(wanted, [2]string{k, dir})
 		}
 	}
 	for _, k := range userConfigEnvKeys {
-		val, ok := os.LookupEnv(k)
-		saved = append(saved, savedEnv{key: k, value: val, set: ok})
-		if err := os.Setenv(k, tmp); err != nil {
-			return saved, fmt.Errorf("setenv %s: %w", k, err)
+		wanted = append(wanted, [2]string{k, tmp})
+	}
+	saved := make([]savedEnv, 0, len(wanted))
+	for _, entry := range wanted {
+		val, set := os.LookupEnv(entry[0])
+		saved = append(saved, savedEnv{key: entry[0], value: val, set: set})
+		if err := os.Setenv(entry[0], entry[1]); err != nil {
+			return saved, fmt.Errorf("setenv %s: %w", entry[0], err)
 		}
 	}
 	return saved, nil
@@ -145,6 +143,7 @@ func applyEnv(tmp string) ([]savedEnv, error) {
 // function that removes the directory (read-only parts included) and restores previous environment
 // variable values, and any error encountered. The Go caches (GOPATH, GOMODCACHE, GOCACHE) stay where
 // they were, so a `go` command the test runs never fills the temporary directory with a module cache.
+// The go command starts no telemetry child, which would write to the directory while it is removed.
 func IsolateUserConfig() (string, func(), error) {
 	// A test binary re-run as a helper process (the signal tests) inherits the isolated root:
 	// it reuses it instead of creating a nested one that its killed process would leave behind

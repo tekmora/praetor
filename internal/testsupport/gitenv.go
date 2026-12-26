@@ -18,9 +18,19 @@ const (
 	hermeticGitEmail = "test@example.invalid"
 )
 
+// The variable goTelemetryChild with the value goTelemetryChildOff keeps the go command from starting its telemetry child.
+// With a home it has not seen, every go command starts one, and the child goes on after the
+// command has ended: it makes the home again that t.TempDir's cleanup is removing, and the test
+// fails with "directory not empty".
+const (
+	goTelemetryChild    = "GO_TELEMETRY_CHILD"
+	goTelemetryChildOff = "2"
+	noGoTelemetryChild  = goTelemetryChild + "=" + goTelemetryChildOff
+)
+
 // replacedByHermeticGitEnv names the non-Git variables HermeticGitEnv sets itself, so an
 // inherited copy is dropped instead of left beside the replacement.
-var replacedByHermeticGitEnv = map[string]bool{"HOME": true, "USERPROFILE": true}
+var replacedByHermeticGitEnv = map[string]bool{"HOME": true, "USERPROFILE": true, goTelemetryChild: true}
 
 // HermeticGitEnv returns an environment for fixture git commands that nothing outside the
 // fixture can configure, and a fresh empty home for each call.
@@ -45,13 +55,14 @@ var replacedByHermeticGitEnv = map[string]bool{"HOME": true, "USERPROFILE": true
 // Automatic maintenance is off as well. Git's own default, with no configuration at all,
 // makes every commit start a detached `git maintenance run --auto`, which takes
 // .git/objects/maintenance.lock after the commit has returned; when the test ends first,
-// t.TempDir's cleanup meets that lock file and fails with "directory not empty".
+// t.TempDir's cleanup meets that lock file and fails with "directory not empty". The telemetry
+// child of the go command does the same to the fresh home, so it is off too (goTelemetryChild).
 func HermeticGitEnv(t testing.TB) []string {
 	t.Helper()
 	home := t.TempDir()
 	ceiling := hermeticGitCeiling(t, home)
 	inherited := os.Environ()
-	env := make([]string, 0, len(inherited)+18)
+	env := make([]string, 0, len(inherited)+19)
 	for _, entry := range inherited {
 		key, _, _ := strings.Cut(entry, "=")
 		upper := strings.ToUpper(key)
@@ -72,6 +83,7 @@ func HermeticGitEnv(t testing.TB) []string {
 		"GIT_CEILING_DIRECTORIES="+ceiling,
 		"HOME="+home,
 		"USERPROFILE="+home,
+		noGoTelemetryChild,
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_ASKPASS=",
 		"GIT_AUTHOR_NAME="+hermeticGitName,
