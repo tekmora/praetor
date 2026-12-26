@@ -151,7 +151,7 @@ no finding:
   ([remote checkpoints](git-hooks.md#remote-checkpoints)). A push carries no pull request, so the
   draft step never stops that run. Beside a checkpoint's draft pull request it reports the same
   contexts as the draft run, and the checkpoint planner, which keeps the newest run of each job
-  (`_latest_runs` in `.config/lefthook/scripts/checkpoint.py`), reads the pair as draft pending
+  (`_latest_runs` in `.config/lefthook/scripts/checkpoint_publication.py`), reads the pair as draft pending
   or as the push run's own result (`test_review_checkpoint_push_run_beside_draft_run` in
   `.config/lefthook/scripts/test_checkpoint.py`). A matrix step that runs after a failure
   (`!cancelled()`) carries the draft term too. Every context the committed ruleset requires keeps

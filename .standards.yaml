@@ -94,13 +94,13 @@ exceptions:
     reason: "release provenance not yet built by an isolated Level 3 builder; the release job reaches Level 2 (#799)"
     expires: "2027-01-04"
   - rule: "S603"
-    path: ".config/lefthook/scripts/common.py"
+    path: ".config/lefthook/scripts/common_process.py"
     category: "D"
     reason: "category D: ruff S603 flags the one process start of the checkpoint hook scripts (_start); hook commands come from tracked hook code as an argument list with no shell, and the call carries the one dated noqa line (answer engine-ruff-s603-generic-launch-20261217)"
     entered: "2026-12-19"
     expires: "2027-04-18"
   - rule: "python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit"
-    path: ".config/lefthook/scripts/common.py"
+    path: ".config/lefthook/scripts/common_process.py"
     category: "D"
     reason: "category D: the Semgrep subprocess audit rule flags the one process start of the checkpoint hook scripts (_start); its argv comes from tracked hook code as a list with no shell, and the call carries the one dated nosemgrep comment (order engine-common-py-semgrep-audit-rule-20261224)"
     entered: "2026-12-24"
@@ -1256,7 +1256,7 @@ register:
   sources:
     expected: 309
     not_applicable: 143
-    sha256: "sha256:ae3782406401187736b99c2e1dce404308d3c696b925e93b07c8262c86bdb6b4"
+    sha256: "sha256:e766148710a830975c98adf25e30833b10850c919c51114762520282f396c457"
     inputs:
       - path: ".paperclip/harness.json"
         surface: prompts

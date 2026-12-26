@@ -338,8 +338,8 @@ and every job of `praetor.yml`, and fail when a program started by name is missi
 `BY_NAME` or the floors file, or is declared and no longer started. `sh` is declared because
 every job starts through it. A program added to a command table therefore fails the hook
 self-tests until it is declared, and then appears in this table. The cases read those two
-files and the policy's jobs; `checkpoint.py`, `sandbox.py` and `common.py` start `gh`,
-`docker` and `taskkill` on paths of their own, which the table does not cover.
+files and the policy's jobs; the modules of `checkpoint.py`, `sandbox.py` and
+`common_process.py` start `gh`, `docker` and `taskkill` on paths of their own, which the table does not cover.
 
 Asserted means the step checked the tool on that leg:
 
@@ -360,7 +360,7 @@ self-tests, guarded by a condition, or stops requiring `python`, `make` or `sh`.
 Reported, not asserted means the job does not install the tool, so the matrix does not depend
 on it; the step still prints its line, with the message a hook would give. A program the
 hooks start by name that is missing refuses the commit or push with the program named
-(`run` in `.config/lefthook/scripts/common.py`).
+(`run` in `.config/lefthook/scripts/common_process.py`).
 
 No leg installs `make`; each runs the one its image carries. On the Windows image
 (`windows-2025-vs2026`, measured at version 20260925.250) that is a copy of `mingw32-make`

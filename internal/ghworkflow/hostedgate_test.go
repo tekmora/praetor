@@ -298,7 +298,7 @@ func TestHostedGateFault_Negative(t *testing.T) {
 
 // Boundary: the rendered draft step folds its message into HostedGateDraftMessage, the text the
 // checkpoint planner matches, and the planner carries the same title and message
-// (.config/lefthook/scripts/checkpoint.py); neither carries a character a workflow command would
+// (.config/lefthook/scripts/checkpoint_base.py); neither carries a character a workflow command would
 // need escaped.
 func TestHostedGateDraftMarker_Boundary(t *testing.T) {
 	spec, err := Parse([]byte(hostedGateFixture))
@@ -312,7 +312,7 @@ func TestHostedGateDraftMarker_Boundary(t *testing.T) {
 	if strings.ContainsAny(HostedGateDraftTitle, ":,%\r\n") || strings.ContainsAny(HostedGateDraftMessage, "%\r\n") {
 		t.Fatal("the draft marker carries a character a workflow command escapes")
 	}
-	planner, err := os.ReadFile(filepath.Join("..", "..", ".config", "lefthook", "scripts", "checkpoint.py"))
+	planner, err := os.ReadFile(filepath.Join("..", "..", ".config", "lefthook", "scripts", "checkpoint_base.py"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -324,7 +324,7 @@ func TestHostedGateDraftMarker_Boundary(t *testing.T) {
 			strconv.Quote(" "+hostedGateDraftReady) + "\n)",
 	} {
 		if !strings.Contains(text, "\n"+lines+"\n") {
-			t.Errorf("checkpoint.py lacks the lines\n%s", lines)
+			t.Errorf("checkpoint_base.py lacks the lines\n%s", lines)
 		}
 	}
 }

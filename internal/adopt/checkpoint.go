@@ -26,10 +26,6 @@ const (
 	checkpointPolicy   = ".config/agent/checkpoint.json"
 )
 
-// checkpointBundle lists the files adoption copies from the verified source root, in the
-// order it installs them.
-var checkpointBundle = []string{checkpointScript, checkpointCommon, checkpointLauncher}
-
 var checkpointBranchPrefixes = []string{"checkpoint/", "audit/", "fix/", "feat/", "chore/", "docs/", "refactor/", "test/", "ci/"}
 
 type checkpointSource struct {
@@ -46,6 +42,7 @@ type checkpointSource struct {
 // recorded here (checkpoint_prior_test.go).
 var priorCheckpointDigests = map[string]map[string]string{
 	checkpointScript: {
+		"49402daddb0f98682d60de6a6be10a436dd265fded63289bab21b4de4f6543ff": "scripts split into modules below 500 lines of code",
 		"a7292df6ea8d0363a4e585c3fc3157024dec1d90bee3b996eb29c0f93780e385": "stop reads share one time budget and the report keeps what they found",
 		"f83bd89938ab00581becbc160d59c1df866f2bcf01f7ab4b8103a6dba05746a2": "checkpoint remote mismatch names the organization move repair",
 		"6d22fbcab1cdd08efcb0975ad0c09cfc46107346365e16a05e06b2ce9b565691": "complete emitted docstrings and explained empty handlers",
@@ -67,6 +64,7 @@ var priorCheckpointDigests = map[string]map[string]string{
 		"4d59e27c706b22d727038f98761485607de76e096822027b37506ccd9fe6074e": "checkpoint remote and base names judged by git check-ref-format",
 	},
 	checkpointCommon: {
+		"564d6b66ab96f0d0820344bbd2653c0474bffdfa0048099ce2fab6f2e4428fae": "scripts split into modules below 500 lines of code",
 		"d8fb517d19de74031ef5e8d30dc30631931266185af6e22068c0f10b3465d968": "worktree listing shares the caller budget and keeps what it found",
 		"92ac50ac2a6f94da0757fdd1a5b79c549ed3825e3ff9719aa74bcebd190cd86f": "own process result type and one suppressed process start under the Semgrep audit rule",
 		"8f10caa155782e97437f4e8ec5cc8932ca4b0a3c8d32c593b76a712e1460439b": "bounded hook cleanup preserves interrupts and reports tree kill failures",
@@ -97,6 +95,33 @@ var priorCheckpointDigests = map[string]map[string]string{
 		"8b6266ea16912a362c2e26d9a936887ca955ecf68f69744c935f2259d1a2c8dc": "proven interpreter candidates (#339)",
 		"28f19d46625ce26a3eeafd16d88abbc7fda68f46c677bcb6566cf8dc6c70f8fd": "drop Git repository selection before starting interpreter",
 		"577b85ce8fa4eb90aae8fa84b251ed828315baf5a20f5f249e346b74f49df622": "guards aligned as shfmt -i 2 -ci writes them",
+	},
+	checkpointCommonTools: {
+		"87787d4467caf5d1a73306ae28fef921a8d27f8e2a7c303336ba17808869f49e": "scripts split into modules below 500 lines of code",
+	},
+	checkpointCommonProcess: {
+		"3ebd3ae0c86effd79ee228fbe72e785f1293fabd2be98fd7ca2a9efb3a0fe1a4": "scripts split into modules below 500 lines of code",
+	},
+	checkpointCommonGitenv: {
+		"2633d97e2a94fe40fe3eaccc2ac7f2fa988cf262e7d179b7014589f48c9504d7": "scripts split into modules below 500 lines of code",
+	},
+	checkpointCommonSession: {
+		"0672d8b9b8e3c159a7769aeb30c4b940b034210956d2132a617c0353884138d1": "scripts split into modules below 500 lines of code",
+	},
+	checkpointBase: {
+		"09803adff4514b181988522686566ee4108cebe6d4e303490014fcf05b90917f": "scripts split into modules below 500 lines of code",
+	},
+	checkpointPolicyModule: {
+		"25e5297c5cac2480eb3c42f5bac0e694aac21775d5c2e4c5793692584d694500": "scripts split into modules below 500 lines of code",
+	},
+	checkpointTree: {
+		"ff2b92cb3d517cfefd53d6a8e786f5d9330a9e051d11524995a12d8d90cebf08": "scripts split into modules below 500 lines of code",
+	},
+	checkpointLanded: {
+		"090424a9d0aa5a2074176e6f42f82a60bb59d9c675e0cc94dfef8f4006d289c1": "scripts split into modules below 500 lines of code",
+	},
+	checkpointPublication: {
+		"38f98be962919a3b10f41710aa9bc410b0c531e003d48cfb50e8f4323779403a": "scripts split into modules below 500 lines of code",
 	},
 }
 
@@ -166,34 +191,6 @@ func installCheckpointSources(ctx context.Context, s *adoptSession, sources []ch
 	return nil
 }
 
-// vendoredHelperFits removes a complete, locally owned pair from the install plan.
-// Only filling a gap can introduce a version mismatch. One script often changes alone.
-func vendoredHelperFits(ctx context.Context, s *adoptSession, sources []checkpointSource) ([]checkpointSource, error) {
-	script, err := bundleFileStateOf(ctx, s, sources, checkpointScript)
-	if err != nil {
-		return nil, err
-	}
-	helper, err := bundleFileStateOf(ctx, s, sources, checkpointCommon)
-	if err != nil {
-		return nil, err
-	}
-	if script != bundleFileOther && helper != bundleFileOther {
-		return sources, nil
-	}
-	if script == bundleFileMissing || helper == bundleFileMissing {
-		missing, kept := checkpointScript, checkpointCommon
-		if helper == bundleFileMissing {
-			missing, kept = kept, missing
-		}
-		return nil, fmt.Errorf("%s is missing, and the kept %s differs from the verified source: "+
-			"restore both scripts from the same reviewed checkout, then adopt again", missing, kept)
-	}
-	s.report.addWarning("Kept checkpoint.py and common.py together. The pair differs from the verified source.")
-	return slices.DeleteFunc(slices.Clone(sources), func(source checkpointSource) bool {
-		return source.path == checkpointScript || source.path == checkpointCommon
-	}), nil
-}
-
 // bundleFileState says how a bundle file of the repository compares with its verified source.
 type bundleFileState int
 
@@ -252,7 +249,7 @@ func keptConfigOwnsCheckpoint(ctx context.Context, s *adoptSession) bool {
 }
 
 // maxCheckpointSources bounds a walk over the checkpoint bundle's files (HISS-02).
-const maxCheckpointSources = 8
+const maxCheckpointSources = 16
 
 // keptCheckpointSource returns the index of the first bundle file adoption keeps, or -1 when
 // there is none: a file that exists and holds neither its verified source nor an earlier Praetor

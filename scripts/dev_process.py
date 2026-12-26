@@ -27,7 +27,7 @@ def stop_process_group(process, grace=None):
     STOP_GRACE; an interrupted wait (Ctrl-C) kills the group at once and is re-raised. The caller
     reaps ``process``. POSIX-only, like the ``start_new_session`` children it stops.
 
-    The git hooks carry their own copy (.config/lefthook/scripts/common.py): they are copied
+    The git hooks carry their own copy (.config/lefthook/scripts/common_process.py): they are copied
     into adopting repositories as a self-contained set, and dev_repair.py runs from a snapshot of
     these scripts, so neither can import the other. The hooks start praetor through ``go run``
     and also wait for the rest of the group; these scripts start the praetor binary itself,

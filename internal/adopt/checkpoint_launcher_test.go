@@ -248,7 +248,18 @@ func TestVendoredHelper_UnreadablePair(t *testing.T) {
 	}
 }
 
-// Complete a verified half and preserve a complete older pair.
+// assertFilesKept reports each file below root whose text is no longer the one in kept.
+func assertFilesKept(t *testing.T, root string, kept map[string]string) {
+	t.Helper()
+	for file, text := range kept {
+		if got := mustRead(t, filepath.Join(root, filepath.FromSlash(file))); got != text {
+			t.Errorf("the vendored %s was replaced", file)
+		}
+	}
+}
+
+// Complete a verified half and preserve a complete older pair, which gets the launcher and no
+// module: its scripts import none, and a module of another version beside them would be a mix.
 func TestVendoredHelper_FittingOnesAreCompleted(t *testing.T) {
 	script, helper := checkpointFixtureTexts[checkpointScript]+olderBundleText, checkpointFixtureTexts[checkpointCommon]
 	for name, kept := range map[string]map[string]string{
@@ -262,13 +273,13 @@ func TestVendoredHelper_FittingOnesAreCompleted(t *testing.T) {
 			if ready, err := reconcileCheckpointBundle(t.Context(), session, true); err != nil || !ready {
 				t.Fatalf("ready=%v err=%v", ready, err)
 			}
-			for file, text := range kept {
-				if got := mustRead(t, filepath.Join(session.repoPath, filepath.FromSlash(file))); got != text {
-					t.Errorf("the vendored %s was replaced", file)
-				}
+			assertFilesKept(t, session.repoPath, kept)
+			var want []string
+			if name == "older pair" {
+				want = checkpointModulePaths()
 			}
-			if got := missingBundleFiles(session, checkpointBundle...); len(got) != 0 {
-				t.Errorf("not installed: %q", got)
+			if got := missingBundleFiles(session, checkpointBundle...); !slices.Equal(got, want) {
+				t.Errorf("not installed: %q, want %q", got, want)
 			}
 		})
 	}
