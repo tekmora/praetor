@@ -68,11 +68,18 @@ type StatusCheckRef struct {
 	IntegrationID int    `json:"integration_id,omitempty"`
 }
 
+// LegacyStatusCheck is one check of a legacy protection object. It names the GitHub App app_id
+// where a ruleset says integration_id; the number is the same (REST reference, read 2026-12-26).
+type LegacyStatusCheck struct {
+	Context string `json:"context"`
+	AppID   int    `json:"app_id"`
+}
+
 // LegacyStatusChecks is the status check requirement of a legacy protection object. GitHub
 // reports each check in Checks and, deprecated, by name in Contexts.
 type LegacyStatusChecks struct {
-	Contexts []string         `json:"contexts"`
-	Checks   []StatusCheckRef `json:"checks"`
+	Contexts []string            `json:"contexts"`
+	Checks   []LegacyStatusCheck `json:"checks"`
 }
 
 // LegacyBranchProtection is the part of the legacy branch protection object

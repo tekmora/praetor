@@ -1,0 +1,2 @@
+type: added
+title: '`overrides.branch_protection.status_context_apps` pins a single required status check to its own GitHub App, by known slug or integration id, while `status_checks_app` stays the default of every other check; the rendered ruleset, its audit, `plan --remote` and `sync --remote` follow it, an entry for a check the ruleset does not require is refused by name, and the live comparison now reads the App of a check in legacy branch protection from `app_id`'

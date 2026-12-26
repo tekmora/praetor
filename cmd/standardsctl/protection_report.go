@@ -48,7 +48,24 @@ func liveProtectionTarget(ctx context.Context, rootDir string, manifest *config.
 	if err != nil {
 		return protectionTarget{}, err
 	}
+	if policy, err = remotePinPolicy(ctx, rootDir, policy, contexts); err != nil {
+		return protectionTarget{}, fmt.Errorf("compare the branch protection of %s: %w", repository, err)
+	}
 	return protectionTarget{repository: repository, branch: branch, policy: policy, contexts: contexts}, nil
+}
+
+// remotePinPolicy is forge.RemoteBranchPolicy for the contexts a sync --remote requires. Only a
+// policy with status_context_apps entries needs the contexts of the committed ruleset beside
+// them, so the workflows are read a second time for that one alone.
+func remotePinPolicy(ctx context.Context, rootDir string, policy config.BranchProtectionPolicy, remote []string) (config.BranchProtectionPolicy, error) {
+	if len(policy.StatusContextApps) == 0 {
+		return policy, nil
+	}
+	local, err := forge.RequiredStatusContexts(ctx, rootDir, forge.ForMergeQueue(policy.MergeQueue), forge.WithDeclaredStatusContexts(policy.StatusContexts))
+	if err != nil {
+		return config.BranchProtectionPolicy{}, fmt.Errorf("discover the status checks of the committed ruleset: %w", err)
+	}
+	return forge.RemoteBranchPolicy(policy, remote, local)
 }
 
 // forgeReadError marks a compareLiveProtection failure in which the forge did not answer the read,

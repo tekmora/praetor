@@ -65,7 +65,9 @@ plumbing:
   - func: internal/config.ArchetypeControls.contribution
     role: copies one catalog layer's controls into its policy layer
   - func: internal/config.ArchetypeControls.validate
-    role: bounds counts and names; refuses branch_protection.review_mode
+    role: bounds counts; refuses branch_protection.review_mode
+  - func: internal/config.ArchetypeControls.validateNames
+    role: bounds the error-unwrap mode, feature list and linter names
   - func: internal/config.ResolvedPolicy.validateJoined
     role: bounds the joined linter and feature names
   - func: internal/config.Join
@@ -455,6 +457,9 @@ fields:
       - func: cmd/standardsctl.liveProtectionTarget
         kind: acts
         effect: compares live branch protection against the same declared context union
+      - func: cmd/standardsctl.remotePinPolicy
+        kind: acts
+        effect: includes declared contexts among those an app pin may name
       - func: cmd/standardsctl.pendingProtectionRenames
         kind: acts
         effect: retains declared contexts when reading landed workflow contexts
@@ -464,17 +469,36 @@ fields:
     refused_by: internal/config.ArchetypeControls.validate
     reason: Required status check app binding belongs to a repository; catalog layers cannot declare it.
     consumers:
-      - func: internal/forge.protectionDocument
+      - func: internal/config.BranchProtectionPolicy.StatusCheckPins
         kind: acts
-        effect: pins every rendered required status check to the app's integration_id when set
-      - func: internal/forge.ValidateRepositoryRuleset
-        kind: acts
-        effect: requires every status check in the committed ruleset to carry the declared app's integration_id
-      - func: internal/forge.EvaluateBranchProtectionWithRenames
-        kind: reports
         effect: >-
-          compares the integration_id of live required status checks on the default branch with the
-          declared app (plan --remote, sync --remote readback)
+          pins every required status check without a status_context_apps entry to the app's
+          integration_id, in the rendered ruleset, the committed ruleset's audit and the live
+          comparison
+  - key: branch_protection.status_context_apps
+    go: [BranchProtectionPolicy.StatusContextApps]
+    state: refused
+    refused_by: internal/config.ArchetypeControls.validate
+    reason: >-
+      The app that reports one required status check belongs to a repository; catalog layers
+      cannot declare it.
+    consumers:
+      - func: internal/config.BranchProtectionPolicy.StatusCheckPins
+        kind: acts
+        effect: >-
+          pins the named required status check to its own app's integration_id, in the rendered
+          ruleset, the committed ruleset's audit and the live comparison
+      - func: internal/config.BranchProtectionPolicy.UnrequiredContextApps
+        kind: acts
+        effect: names the entries whose context the ruleset does not require, which are refused
+      - func: internal/config.BranchProtectionPolicy.WithoutContextApps
+        kind: acts
+        effect: >-
+          drops the entry of a check a repository guard keeps out of the repository on the forge,
+          and one an earlier rendering did not have
+      - func: cmd/standardsctl.remotePinPolicy
+        kind: acts
+        effect: reads the committed ruleset's contexts beside the remote ones when an entry exists
   - key: branch_protection.review_mode
     go: [BranchProtectionPolicy.ReviewMode]
     state: refused
@@ -559,6 +583,10 @@ fields:
         kind: acts
         effect: >-
           compares the live branch protection with the merge_group selection
+      - func: cmd/standardsctl.remotePinPolicy
+        kind: acts
+        effect: >-
+          holds app pins to the merge_group selection of the committed ruleset
       - func: cmd/standardsctl.auditProtectionTarget
         kind: acts
         effect: >-
@@ -603,7 +631,7 @@ fields:
         effect: >-
           names a queue ruleset still on GitHub when the policy declares no
           queue
-      - func: internal/forge.protectionDocument
+      - func: internal/forge.renderedContexts
         kind: acts
         effect: >-
           drops the CodeQL default setup contexts from the required checks
@@ -627,7 +655,7 @@ fields:
         effect: >-
           renders a code_scanning rule for CodeQL under a merge queue, where
           default setup reports no status context for a merge group
-      - func: internal/forge.protectionDocument
+      - func: internal/forge.renderedContexts
         kind: acts
         effect: >-
           drops the CodeQL default setup contexts from the required checks

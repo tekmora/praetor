@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -88,6 +89,10 @@ type BranchProtectionPolicy struct {
 	// slug (for example "github-actions" -> integration_id 15368). Only the repository override
 	// may set it; omission leaves checks unpinned and preserves existing policy digests.
 	StatusChecksApp string `yaml:"status_checks_app,omitempty" json:",omitempty"`
+	// StatusContextApps pins single required status checks to a GitHub App of their own, such as a
+	// check a second App reports; StatusChecksApp stays the default of every other check. Only the
+	// repository override may set it; omission preserves existing policy digests.
+	StatusContextApps StatusContextApps `yaml:"status_context_apps,omitempty" json:",omitempty"`
 	// MergeQueue declares that the default branch merges through a GitHub merge queue (#893).
 	// The rendered ruleset then carries the merge_queue rule and requires only the status
 	// contexts of workflows that trigger on merge_group, the one event a group runs. It is a
@@ -113,7 +118,7 @@ var branchProtectionKeys = []string{
 	"enforce_linear_history", "require_signed_commits", "required_approving_reviewers",
 	"dismiss_stale_reviews", "review_mode", "merge_queue", "codeql_default_setup",
 	"allowed_merge_methods", "require_extra_approval_for_unattributed_changes",
-	"status_contexts", "status_checks_app",
+	"status_contexts", "status_checks_app", "status_context_apps",
 }
 
 // MergeMethod enum values supported by GitHub pull request rulesets.
@@ -129,7 +134,7 @@ var knownMergeMethods = map[string]bool{
 	MergeMethodRebase: true,
 }
 
-// Validate checks merge methods and repository-declared status contexts.
+// Validate checks merge methods, repository-declared status contexts and their App pins.
 func (b BranchProtectionPolicy) Validate() error {
 	if b.AllowedMergeMethods != nil {
 		if len(b.AllowedMergeMethods) == 0 {
@@ -147,7 +152,7 @@ func (b BranchProtectionPolicy) Validate() error {
 			seen[method] = true
 		}
 	}
-	return errors.Join(validateStatusContexts(b.StatusContexts), validateStatusChecksApp(b.StatusChecksApp))
+	return errors.Join(validateStatusContexts(b.StatusContexts), validateStatusChecksApp(b.StatusChecksApp), b.StatusContextApps.validate())
 }
 
 // Equal reports whether b and other declare identical branch protection settings.
@@ -156,6 +161,9 @@ func (b BranchProtectionPolicy) Equal(other BranchProtectionPolicy) bool {
 		return false
 	}
 	if !slices.Equal(b.AllowedMergeMethods, other.AllowedMergeMethods) || !slices.Equal(b.StatusContexts, other.StatusContexts) {
+		return false
+	}
+	if !maps.Equal(b.StatusContextApps, other.StatusContextApps) {
 		return false
 	}
 	return boolPointersEqual(b.RequireExtraApprovalForUnattributedChanges, other.RequireExtraApprovalForUnattributedChanges)
@@ -212,6 +220,7 @@ func validateBranchProtectionNodes(node *yaml.Node) (*yaml.Node, error) {
 	if err := errors.Join(
 		validateStatusContextNodes(policyMember(node, "status_contexts")),
 		validateStatusChecksAppNode(policyMember(node, "status_checks_app")),
+		validateStatusContextAppsNode(policyMember(node, "status_context_apps")),
 	); err != nil {
 		return nil, err
 	}
@@ -722,6 +731,7 @@ func joinBranchProtection(a, b BranchProtectionPolicy) BranchProtectionPolicy {
 		CodeQLDefaultSetup:         a.CodeQLDefaultSetup || b.CodeQLDefaultSetup,
 		StatusContexts:             slices.Clone(a.StatusContexts),
 		StatusChecksApp:            a.StatusChecksApp,
+		StatusContextApps:          maps.Clone(a.StatusContextApps),
 		AllowedMergeMethods:        joinAllowedMergeMethods(a.AllowedMergeMethods, b.AllowedMergeMethods),
 		RequireExtraApprovalForUnattributedChanges: joinExtraApproval(a.RequireExtraApprovalForUnattributedChanges, b.RequireExtraApprovalForUnattributedChanges),
 	}
@@ -789,6 +799,7 @@ func clonePolicy(p *ResolvedPolicy) *ResolvedPolicy {
 	clone.DevFeatures = append([]string(nil), p.DevFeatures...)
 	clone.BranchProtection.AllowedMergeMethods = slices.Clone(p.BranchProtection.AllowedMergeMethods)
 	clone.BranchProtection.StatusContexts = slices.Clone(p.BranchProtection.StatusContexts)
+	clone.BranchProtection.StatusContextApps = maps.Clone(p.BranchProtection.StatusContextApps)
 	if p.BranchProtection.RequireExtraApprovalForUnattributedChanges != nil {
 		val := *p.BranchProtection.RequireExtraApprovalForUnattributedChanges
 		clone.BranchProtection.RequireExtraApprovalForUnattributedChanges = &val
@@ -845,6 +856,9 @@ func (b *BranchProtectionPolicy) applyOverride(o *BranchProtectionPolicy) {
 	}
 	if o.StatusChecksApp != "" {
 		b.StatusChecksApp = o.StatusChecksApp
+	}
+	if o.StatusContextApps != nil {
+		b.StatusContextApps = maps.Clone(o.StatusContextApps)
 	}
 	if o.AllowedMergeMethods != nil {
 		b.AllowedMergeMethods = slices.Clone(o.AllowedMergeMethods)

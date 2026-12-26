@@ -302,16 +302,20 @@ func reconcileRemoteRuleset(ctx context.Context, gh *forge.GitHubDriver, rootDir
 	if err != nil {
 		return err
 	}
+	policy, err := forge.RemoteBranchPolicy(*in.policy, contexts, in.contexts)
+	if err != nil {
+		return fmt.Errorf("reconcile branch protection for %s: %w", repository, err)
+	}
 	gh.RulesetName = forge.RepositoryRulesetName
 	gh.ProtectedRefs = forge.RepositoryRulesetRefs(in.branch)
 	gh.RequiredStatusChecks = contexts
 	gh.StrictStatusChecks = true
-	target := protectionTarget{repository: repository, branch: in.branch, policy: *in.policy, contexts: contexts}
+	target := protectionTarget{repository: repository, branch: in.branch, policy: policy, contexts: contexts}
 	if _, err := reportLiveProtection(ctx, gh, target, "before this sync", true); err != nil {
 		return err
 	}
 	fmt.Printf("  [SYNC] Reconciling branch protection ruleset on GitHub for %s...\n", repository)
-	lowered, kept, err := gh.ReconcileProtectionReport(ctx, in.branch, in.policy)
+	lowered, kept, err := gh.ReconcileProtectionReport(ctx, in.branch, &policy)
 	printLoweredParameters(forge.RepositoryRulesetName, lowered)
 	printKeptParameters(forge.RepositoryRulesetName, kept)
 	if err != nil {
