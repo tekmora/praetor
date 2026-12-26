@@ -326,3 +326,49 @@ func TestScriptCeilingPlanted(t *testing.T) {
 		t.Errorf("a script as shipped before the split passes: %q", got)
 	}
 }
+
+// Positive: an older pair without modules, and a complete split set, hold every file their jobs
+// run. Negative: a missing imported module, launcher, policy or helper does not. Boundary: a
+// directory in place of a module nothing imports is refused.
+func TestCheckpointFilesPresent_NeedsWhatTheScriptsImport(t *testing.T) {
+	jobs := map[string]string{checkpointLauncher: "#!/bin/sh\n", checkpointPolicy: "{}\n"}
+	older := maps.Clone(jobs)
+	older[checkpointScript] = "import common\n"
+	older[checkpointCommon] = "import os\n"
+	split := maps.Clone(older)
+	split[checkpointCommon] = "from common_tools import HookError\n"
+	split[checkpointCommonTools] = "import os\n"
+	without := func(files map[string]string, rel string) map[string]string {
+		rest := maps.Clone(files)
+		delete(rest, rel)
+		return rest
+	}
+	for name, tc := range map[string]struct {
+		files map[string]string
+		want  bool
+	}{
+		"older pair":                 {older, true},
+		"split set":                  {split, true},
+		"imported module missing":    {without(split, checkpointCommonTools), false},
+		"older pair without helper":  {without(older, checkpointCommon), false},
+		"older pair without script":  {without(older, checkpointScript), false},
+		"older pair without starter": {without(older, checkpointLauncher), false},
+		"older pair without policy":  {without(older, checkpointPolicy), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			session := checkpointSession(t, "")
+			placeBundleFiles(t, session, tc.files)
+			if got := checkpointFilesPresent(t.Context(), session.repoPath); got != tc.want {
+				t.Errorf("present = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	session := checkpointSession(t, "")
+	placeBundleFiles(t, session, older)
+	if err := os.Mkdir(filepath.Join(session.repoPath, filepath.FromSlash(checkpointTree)), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if checkpointFilesPresent(t.Context(), session.repoPath) {
+		t.Error("a directory in place of a module passes, want a refusal")
+	}
+}

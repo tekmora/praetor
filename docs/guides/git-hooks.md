@@ -470,9 +470,14 @@ launcher installs no part of the bundle and enables no checkpoint job
 
 `checkpoint.py` and `common.py` hold the entry points and import the rest from modules beside
 them. An adopter's Codacy reports a file of 500 lines of code or more, and an adopter cannot
-change a file Praetor writes, so every Python script adoption writes stays below that number
-(`TestRenderedPythonScriptsFitTheCeiling` in `internal/adopt/checkpoint_modules_test.go`, which
-also names the one script still waiting for its split).
+change a file Praetor writes, so every Python script of the checkpoint bundle stays below that
+number (`TestRenderedPythonScriptsFitTheCeiling` in `internal/adopt/checkpoint_modules_test.go`).
+Adoption also writes `block_evasion.py`, which is still longer; the same test names it as the
+one exception.
+
+A repository that keeps an older `checkpoint.py` and `common.py` needs none of these modules.
+Adoption activates its Git hooks when every file the kept scripts import is there
+(`TestCheckpointFilesPresent_NeedsWhatTheScriptsImport`).
 
 | Module | Holds |
 |---|---|

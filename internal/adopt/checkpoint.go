@@ -400,13 +400,3 @@ func checkpointPolicyJSON(ctx context.Context, s *adoptSession) ([]byte, error) 
 	}{1, true, 30, 20, true, false, "origin", "main", s.identity.coordinate(), checkpointBranchPrefixes, false}
 	return json.MarshalIndent(policy, "", "  ")
 }
-
-func checkpointFilesPresent(root string) bool {
-	for _, name := range slices.Concat(checkpointBundle, []string{checkpointPolicy}) {
-		info, err := os.Lstat(filepath.Join(root, filepath.FromSlash(name)))
-		if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
-			return false
-		}
-	}
-	return true
-}

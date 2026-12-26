@@ -2281,7 +2281,7 @@ func (s *adoptSession) lefthookConfigIsPraetor(ctx context.Context) bool {
 		return false
 	}
 	match := matchCurrentLefthook(data, shape)
-	return match.exact && (!match.checkpoint || checkpointFilesPresent(s.repoPath))
+	return match.exact && (!match.checkpoint || checkpointFilesPresent(ctx, s.repoPath))
 }
 
 // resolveHooksDirForInstall asks git for the hooks directory. Without git on PATH it

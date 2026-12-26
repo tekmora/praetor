@@ -2,11 +2,17 @@ package adopt
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/cordanaLLM/praetor/internal/contextopt"
 )
 
 // The modules checkpoint.py and common.py import. Each script stays below the 500 lines of code
@@ -126,4 +132,32 @@ func neededMissingScript(found vendoredScripts) string {
 func importsBundleModule(text []byte, rel string) bool {
 	module := strings.TrimSuffix(path.Base(rel), path.Ext(rel))
 	return regexp.MustCompile(`(?m)^(?:from|import) ` + regexp.QuoteMeta(module) + `\b`).Match(text)
+}
+
+// checkpointFilesPresent reports whether the repository holds every file its checkpoint jobs run:
+// the launcher, the policy, checkpoint.py, common.py and each module one of its Python files
+// imports. A pair from before the split imports none, so it counts as whole without them. A bundle
+// file that is no regular file, or that cannot be read, counts as absent.
+func checkpointFilesPresent(ctx context.Context, root string) bool {
+	var found vendoredScripts
+	for _, name := range append(slices.Clone(checkpointBundle), checkpointPolicy) {
+		full := filepath.Join(root, filepath.FromSlash(name))
+		info, err := os.Lstat(full)
+		if errors.Is(err, fs.ErrNotExist) && isBundleScript(name) {
+			found.missing = append(found.missing, name)
+			continue
+		}
+		if err != nil || !info.Mode().IsRegular() {
+			return false
+		}
+		if !isBundleScript(name) {
+			continue
+		}
+		text, exists, err := contextopt.ObserveSnapshot(ctx, full)
+		if err != nil || !exists {
+			return false
+		}
+		found.texts = append(found.texts, text)
+	}
+	return neededMissingScript(found) == ""
 }
