@@ -116,8 +116,15 @@ const (
 	shellSplitString = "split"
 )
 
+// shellScanned is told of each counted step of the reader and its size. The size is one for a word asked whether it stands in front
+// of a command name ("front") and for a frame that closes ("close"). It is the bytes of the opening sign for a group or substitution
+// in the command list ("list"), and the bytes of the text for the other steps. It does nothing: only the tests of the reader's work
+// replace it.
+var shellScanned = func(string, int) {}
+
 // shellPrefixWord tells whether word stands in front of a command name: an assignment or a reserved word.
 func shellPrefixWord(word string) bool {
+	shellScanned("front", 1)
 	// -p stands there behind time.
 	return word == "{" || word == "time" || word == "-p" || assignmentWord.MatchString(word) || slices.Contains(admissionPrelude, word)
 }
@@ -548,6 +555,7 @@ func (l *commandList) begin(parent, pipe int, place *shellPlace) {
 
 // open enters a group or substitution; a substitution is a part of the word it stands in.
 func (l *commandList) open(kind int, sign string, start int) {
+	shellScanned("list", len(sign))
 	var place *shellPlace
 	if kind == shellTokenGroup {
 		l.endWord()
