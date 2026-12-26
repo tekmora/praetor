@@ -18,7 +18,10 @@ const (
 	engineMakefileIncludeLine = "-include " + engineMakefile
 	engineMakefileContent     = "# Praetor engine resolution; included by Makefiles to align $(PRAETORCTL) with the hook launcher (#906).\n" +
 		"ifneq ($(wildcard " + engineLauncherFile + "),)\n" +
-		"PRAETOR_ENGINE = $(eval PRAETOR_ENGINE := $(or $(shell sh " + engineLauncherFile + " --print-path),$(error praetor hooks: engine launcher failed to resolve praetorctl)))$(PRAETOR_ENGINE)\n" +
+		// GNU make §7.3: prefix MAKEFLAGS so an empty short-option group stays the first word.
+		"PRAETOR_ENGINE = $(eval PRAETOR_ENGINE := $(or $(shell sh " + engineLauncherFile + " --print-path)," +
+		"$(if $(findstring n,$(firstword -$(MAKEFLAGS)))," + util.PraetorCLI + ")," +
+		"$(error praetor hooks: engine launcher failed to resolve praetorctl)))$(PRAETOR_ENGINE)\n" +
 		"PRAETORCTL ?= $(PRAETOR_ENGINE)\n" +
 		"endif\n\n" +
 		"praetor_engine_goal := $(.DEFAULT_GOAL)\n" +
@@ -33,6 +36,7 @@ var priorEngineMakefileDigests = map[string]string{
 	"2665828e723edbad12d9195f1997e9b99bbd7754990bbf259d7f0b09503d24f6": "engine resolution and praetor-engine-path target (#906)",
 	"f8274873d3db269e3308ce3425cc049f08f9dfee5d91f29adf42e6e194b8b1d1": "fail-closed engine resolution guarding on launcher existence (#906)",
 	"0599c6a779e0f605cc29e5f331511f87262db68b0177c55db7898937d5b5be94": "default-goal preservation around praetor-engine-path target (#906)",
+	"3a7c7d95f48ed0a62c646f6b65042eeafae9c1dd905780f40683bacca6602b52": "print the CLI name on unresolved dry runs",
 }
 
 // reconcileEngineMakefile scaffolds the managed engine.mk file.
