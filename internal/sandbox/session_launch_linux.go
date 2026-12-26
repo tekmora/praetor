@@ -356,16 +356,21 @@ func hostSessionPID(ctx context.Context, pidfile string, target int) (int, error
 	return 0, errors.New("pasta pid: wait limit exceeded")
 }
 
-// findSessionInit walks at most three process-tree levels to find the init matching the reported namespace PID.
+// findSessionInit walks at most three process-tree levels to find the init matching the reported namespace PID. The tree
+// changes while it is read: a listed process that has ended by the time it is read is not the init and is skipped. Only
+// parent has to be there.
 func findSessionInit(root string, parent, target int) (int, error) {
 	current := []int{parent}
 	for depth := 0; depth < 3; depth++ {
-		next, err := sessionChildrenLevel(root, current)
+		next, err := sessionChildrenLevel(root, current, depth > 0)
 		if err != nil {
 			return 0, fmt.Errorf("session children walk: %w", err)
 		}
 		for _, pid := range next {
 			match, err := sessionPIDMatches(root, pid, target)
+			if util.ProcessGone(err) {
+				continue
+			}
 			if err != nil {
 				return 0, fmt.Errorf("session children walk: %w", err)
 			}
@@ -378,11 +383,15 @@ func findSessionInit(root string, parent, target int) (int, error) {
 	return 0, fmt.Errorf("session children walk: no NSpid match for %d", target)
 }
 
-// sessionChildrenLevel collects one process-tree level and rejects more than 64 children to bound the walk.
-func sessionChildrenLevel(root string, current []int) ([]int, error) {
+// sessionChildrenLevel collects one process-tree level and rejects more than 64 children to bound the walk. With listed,
+// current came from an earlier listing and a process of it that has ended has no children.
+func sessionChildrenLevel(root string, current []int, listed bool) ([]int, error) {
 	next := []int{}
 	for _, pid := range current {
 		children, err := procChildren(root, pid)
+		if listed && util.ProcessGone(err) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -421,21 +430,44 @@ func procChildren(root string, pid int) ([]int, error) {
 	if len(dirs) > 64 {
 		return nil, errors.New("task limit exceeded")
 	}
+	return threadChildren(task, dirs)
+}
+
+// threadChildren reads the children of the listed threads of one process. A thread that ended after the listing is skipped. When no
+// thread named a child and one had ended, the process has to be there still, so its own end is never read as "no children".
+func threadChildren(task string, dirs []os.DirEntry) ([]int, error) {
 	var children []int
+	ended := false
 	for _, dir := range dirs {
 		data, err := util.ReadFileLimited(filepath.Join(task, dir.Name(), "children"), 4096)
+		if util.ProcessGone(err) {
+			ended = true
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
-		for _, field := range strings.Fields(string(data)) {
-			child, err := strconv.Atoi(field)
-			if err != nil || child < 1 {
-				return nil, fmt.Errorf("invalid child pid %q", field)
-			}
-			children = append(children, child)
-			if len(children) > 64 {
-				return nil, errors.New("child limit exceeded")
-			}
+		if children, err = appendChildren(children, string(data)); err != nil {
+			return nil, err
+		}
+	}
+	if !ended || len(children) > 0 {
+		return children, nil
+	}
+	_, err := os.Stat(task)
+	return nil, err
+}
+
+// appendChildren adds the process numbers of one children file and refuses an invalid number and more than 64 in all.
+func appendChildren(children []int, data string) ([]int, error) {
+	for _, field := range strings.Fields(data) {
+		child, err := strconv.Atoi(field)
+		if err != nil || child < 1 {
+			return nil, fmt.Errorf("invalid child pid %q", field)
+		}
+		children = append(children, child)
+		if len(children) > 64 {
+			return nil, errors.New("child limit exceeded")
 		}
 	}
 	return children, nil

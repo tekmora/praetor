@@ -234,7 +234,12 @@ func pruneSessionRegistry(entries map[string]sessionReservation, now uint64) err
 // staleSessionOwner checks whether the recorded owner has exited or its PID was reused.
 func staleSessionOwner(entry sessionReservation) (bool, error) {
 	start, err := procStartTick("/proc", entry.Owner)
-	if errors.Is(err, os.ErrNotExist) {
+	return ownerIsStale(entry, start, err)
+}
+
+// ownerIsStale judges the answer to the read of the owner's start tick. An owner that ends during the read is as stale as an absent one.
+func ownerIsStale(entry sessionReservation, start uint64, err error) (bool, error) {
+	if util.ProcessGone(err) {
 		return true, nil
 	}
 	if err != nil {

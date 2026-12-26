@@ -13,16 +13,9 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"syscall"
 
 	"github.com/cordanaLLM/praetor/internal/util"
 )
-
-// processGone reports a procfs read of a process that has exited: the entry is absent, or the process was reaped
-// between open and read, which Linux reports as ESRCH.
-func processGone(err error) bool {
-	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
-}
 
 // localProcRoot is the procfs root the ancestry walk reads; tests point it at a fixture tree.
 var localProcRoot = "/proc"
@@ -32,7 +25,7 @@ func inheritedLocalLease(ctx context.Context, owner int) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, leaseIOTimeout)
 	defer cancel()
 	identity, err := localProcessIdentity(ctx, owner)
-	if processGone(err) {
+	if util.ProcessGone(err) {
 		return false, nil
 	}
 	if err != nil {
@@ -68,7 +61,7 @@ func localAncestor(ctx context.Context, owner int) (bool, error) {
 			return false, nil
 		}
 		parent, err := localParentPID(ctx, pid)
-		if processGone(err) {
+		if util.ProcessGone(err) {
 			// An intermediate ancestor exited: this process was reparented, so the owner is no longer above it.
 			return false, nil
 		}

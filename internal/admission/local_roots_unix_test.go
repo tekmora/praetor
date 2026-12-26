@@ -442,26 +442,6 @@ func TestAdmitExecutorLease_MkdirDeadline(t *testing.T) {
 	})
 }
 
-// TestProcessGone: an absent procfs entry and a process reaped between open and read (ESRCH) both mean the process
-// exited; any other read failure stays an error.
-func TestProcessGone(t *testing.T) {
-	cases := []struct {
-		label string
-		err   error
-		gone  bool
-	}{
-		{"absent entry", fmt.Errorf("read stat: %w", os.ErrNotExist), true},
-		{"reaped during read", fmt.Errorf("read stat: %w", &os.PathError{Op: "read", Path: "/proc/1/stat", Err: syscall.ESRCH}), true},
-		{"permission denied", fmt.Errorf("read stat: %w", syscall.EACCES), false},
-		{"no error", nil, false},
-	}
-	for _, tc := range cases {
-		if got := processGone(tc.err); got != tc.gone {
-			t.Errorf("%s: processGone = %v, want %v", tc.label, got, tc.gone)
-		}
-	}
-}
-
 // TestOpenLeaseRoots_RootBound_3D verifies the lease-root bound (HISS-02, Sourcery on PR 2105): maxLeaseRoots
 // directories open, one more is refused before any opens, and a scan or count over too many roots is refused.
 func TestOpenLeaseRoots_RootBound_3D(t *testing.T) {
