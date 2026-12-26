@@ -1,0 +1,2 @@
+type: fixed
+title: 'A cancelled remote `praetorctl admit` step ends at once: the executor kills the step before it waits for the lease watcher, so a lost watcher status no longer lets the step run to its end'

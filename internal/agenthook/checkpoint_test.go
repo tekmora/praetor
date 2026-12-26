@@ -371,23 +371,6 @@ func TestEvaluateStopHonoursStopActiveOnASecondPass(t *testing.T) {
 	}
 }
 
-// lookupContext is a context whose deadline passes when ended is closed, and not by a clock.
-type lookupContext struct {
-	context.Context
-	ended chan struct{}
-}
-
-func (c lookupContext) Done() <-chan struct{} { return c.ended }
-
-func (c lookupContext) Err() error {
-	select {
-	case <-c.ended:
-		return context.DeadlineExceeded
-	default:
-		return nil
-	}
-}
-
 // slowRootLookup replaces the workspace root lookup with one that outlasts every deadline, as a
 // loaded Windows runner's git rev-parse did (#1386), for the rest of the test. The context it
 // returns for a run ends when that run looks the root up. With a deadline of 100 ms a loaded host
@@ -396,15 +379,15 @@ func slowRootLookup(t *testing.T) func() context.Context {
 	t.Helper()
 	previous := resolveWorkspaceRoot
 	t.Cleanup(func() { resolveWorkspaceRoot = previous })
-	var ended chan struct{}
+	var deadline *testsupport.EventDeadline
 	resolveWorkspaceRoot = func(ctx context.Context, _ []string, _ string) (string, error) {
-		close(ended)
+		deadline.Expire()
 		<-ctx.Done()
 		return "", fmt.Errorf("resolve workspace root: exit status 1\n%w", ctx.Err())
 	}
 	return func() context.Context {
-		ended = make(chan struct{})
-		return lookupContext{t.Context(), ended}
+		deadline = testsupport.NewEventDeadline(t.Context())
+		return deadline
 	}
 }
 

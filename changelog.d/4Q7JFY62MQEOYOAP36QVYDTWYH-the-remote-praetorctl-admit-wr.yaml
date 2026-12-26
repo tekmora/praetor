@@ -1,0 +1,2 @@
+type: fixed
+title: The remote `praetorctl admit` wrapper no longer leaves its workspace on the executor when its stderr is closed under it; on a dash executor SIGPIPE ended it before the cleanup

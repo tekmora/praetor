@@ -6,6 +6,7 @@ package testsupport
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 )
@@ -44,4 +45,33 @@ func ContextDeadline(now, binary time.Time, ok bool) time.Time {
 		return now.Add(left / 2)
 	}
 	return binary.Add(-DeadlineMargin)
+}
+
+// EventDeadline is a context whose deadline passes when Expire is called, not when a clock says so. A test ends a
+// deadline on the event it is about, such as a lookup that started, so a loaded host cannot spend it earlier.
+type EventDeadline struct {
+	context.Context
+	once  sync.Once
+	ended chan struct{}
+}
+
+// NewEventDeadline returns an EventDeadline that keeps the values of parent.
+func NewEventDeadline(parent context.Context) *EventDeadline {
+	return &EventDeadline{Context: parent, ended: make(chan struct{})}
+}
+
+// Expire passes the deadline. Later calls change nothing.
+func (c *EventDeadline) Expire() { c.once.Do(func() { close(c.ended) }) }
+
+// Done returns the channel Expire closes.
+func (c *EventDeadline) Done() <-chan struct{} { return c.ended }
+
+// Err returns context.DeadlineExceeded once Expire was called, else nil.
+func (c *EventDeadline) Err() error {
+	select {
+	case <-c.ended:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
 }
