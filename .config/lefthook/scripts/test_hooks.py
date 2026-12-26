@@ -21,6 +21,10 @@ from unittest import mock
 
 import checks
 import common
+import common_process
+import common_session
+import common_tools
+from bundle_patch import patched
 from checks import (
     Command,
     HOOK_LINT_BIN_ENV,
@@ -252,7 +256,7 @@ def replaced_tree_kill(system_root=SYSTEM_ROOT, tree=None, error=None, path_pref
     answered with tree wrapped in _TreePopenDouble (or error), so Popen.__exit__ is exercised
     faithfully and a planted PATH entry never runs.
     """
-    requested, real_start = [], common._start
+    requested, real_start = [], common_process._start
 
     def start(args, **options):
         if args and args[0] == sys.executable:
@@ -271,9 +275,9 @@ def replaced_tree_kill(system_root=SYSTEM_ROOT, tree=None, error=None, path_pref
     if path_prefix is not None:
         env["PATH"] = f"{path_prefix}{os.pathsep}{env.get('PATH', '')}"
     with (
-        mock.patch("common.os", _WithoutProcessGroup()),
+        patched("common", "os", _WithoutProcessGroup()),
         mock.patch.dict(os.environ, env, clear=True),
-        mock.patch.object(common, "_start", side_effect=start),
+        patched("common", "_start", side_effect=start),
     ):
         yield requested
 
@@ -3810,9 +3814,9 @@ class SnapshotRefs(unittest.TestCase):
             )
             with (
                 self.subTest(count=count),
-                mock.patch.object(common, "MAX_SNAPSHOT_REFS", 2, create=True),
-                mock.patch("common.git", side_effect=[b"/source\n", refs]),
-                mock.patch("common.run", return_value=b"") as execute,
+                patched("common", "MAX_SNAPSHOT_REFS", 2, create=True),
+                patched("common", "git", side_effect=[b"/source\n", refs]),
+                patched("common", "run", return_value=b"") as execute,
             ):
                 common._export_commit(Path("/snapshot"), "HEAD", {})
                 updates = [
@@ -3839,9 +3843,9 @@ class SnapshotRefs(unittest.TestCase):
             for n in range(3)
         )
         with (
-            mock.patch.object(common, "MAX_SNAPSHOT_REFS", 2, create=True),
-            mock.patch("common.git", side_effect=[b"/source\n", refs]),
-            mock.patch("common.run", return_value=b"") as execute,
+            patched("common", "MAX_SNAPSHOT_REFS", 2, create=True),
+            patched("common", "git", side_effect=[b"/source\n", refs]),
+            patched("common", "run", return_value=b"") as execute,
             self.assertRaisesRegex(HookError, "2 remote-tracking refs"),
         ):
             common._export_commit(Path("/snapshot"), "HEAD", {})
@@ -3855,10 +3859,10 @@ class SnapshotRefs(unittest.TestCase):
                 run(["git", "init", "--quiet", str(repo)], env=clean_env())
             budget = common.HookBudget(10)
             with mock.patch.dict(os.environ, {"GIT_DIR": str(other / ".git")}):
-                for reader in (common._git_common_dir, common._listed_worktrees):
+                for reader in (common_session._git_common_dir, common_session._listed_worktrees):
                     with self.subTest(reader=reader.__name__):
                         result = reader(root, budget)
-                        if reader == common._git_common_dir:
+                        if reader == common_session._git_common_dir:
                             self.assertEqual(result, (root / ".git").resolve())
                         else:
                             self.assertEqual(
@@ -5816,7 +5820,7 @@ exit 1
             ):
                 started = time.monotonic()
                 with (
-                    mock.patch("common.os", _WithoutProcessGroup()),
+                    patched("common", "os", _WithoutProcessGroup()),
                     mock.patch.dict(os.environ, env, clear=True),
                     self.assertRaises(HookError) as raised,
                 ):
@@ -5866,7 +5870,7 @@ exit 1
                 env = {**os.environ, "SystemRoot": temp}
                 started = time.monotonic()
                 with (
-                    mock.patch("common.os", _WithoutProcessGroup()),
+                    patched("common", "os", _WithoutProcessGroup()),
                     mock.patch.dict(os.environ, env, clear=True),
                     self.assertRaises(HookError) as raised,
                 ):
@@ -5887,7 +5891,7 @@ exit 1
             with self.subTest(pid=bad):
                 proc = mock.Mock(pid=bad)
                 with replaced_tree_kill(SYSTEM_ROOT) as requested, self.assertRaises(HookError) as raised:
-                    common._kill_process_tree(proc, timeout=0.1)
+                    common_process._kill_process_tree(proc, timeout=0.1)
                 self.assertEqual(requested, [])
                 proc.kill.assert_not_called()
                 self.assertIn("PID", str(raised.exception))
@@ -5896,7 +5900,7 @@ exit 1
             valid_pid += 1
         valid_proc = mock.Mock(pid=valid_pid)
         with replaced_tree_kill(SYSTEM_ROOT) as requested:
-            common._kill_process_tree(valid_proc, timeout=0.1)
+            common_process._kill_process_tree(valid_proc, timeout=0.1)
         self.assertEqual(requested, [[TASKKILL_PATH, "/F", "/T", "/PID", str(valid_pid)]])
         valid_proc.kill.assert_called_once_with()
         # Windows os has no getpgrp; own-PID guard still rejects os.getpid() without AttributeError.
@@ -5904,16 +5908,16 @@ exit 1
         win_os.getpid.return_value = os.getpid()
         win_os.environ, win_os.pardir, win_os.sep = os.environ, os.pardir, os.sep
         own_proc = mock.Mock(pid=os.getpid())
-        with mock.patch("common.os", win_os), self.assertRaisesRegex(HookError, "PID"):
-            common._kill_process_tree(own_proc, timeout=0.1)
+        with patched("common", "os", win_os), self.assertRaisesRegex(HookError, "PID"):
+            common_process._kill_process_tree(own_proc, timeout=0.1)
         own_proc.kill.assert_not_called()
 
     def test_start_refuses_string_or_bytes_argv(self):
         """_start refuses str, bytes and bytearray instead of splitting them into characters."""
         for bad in ("git", "", b"git", b"", bytearray(b"git")):
-            for caller in (common._start, run, common.run_bounded):
+            for caller in (common_process._start, run, common.run_bounded):
                 with self.subTest(bad=bad, caller=caller.__name__), mock.patch.object(
-                    common.subprocess, "Popen"
+                    common_process.subprocess, "Popen"
                 ) as popen, self.assertRaisesRegex(HookError, "argv"):
                     caller(bad)
                 popen.assert_not_called()
@@ -5922,16 +5926,16 @@ exit 1
         """_start refuses empty argument sequences with HookError and keeps refusing shell=True."""
         for empty in ([], (), iter(())):
             with self.subTest(empty=type(empty).__name__), mock.patch.object(
-                common.subprocess, "Popen"
+                common_process.subprocess, "Popen"
             ) as popen, self.assertRaisesRegex(HookError, "empty"):
-                common._start(empty)
+                common_process._start(empty)
             popen.assert_not_called()
         for caller in (run, common.run_bounded):
             with self.subTest(caller=caller.__name__), self.assertRaisesRegex(HookError, "empty"):
                 caller([])
         with self.assertRaises(TypeError):
-            common._start([sys.executable, "-c", "pass"], shell=True)
-        with common._start((sys.executable, "-c", "pass")) as proc:
+            common_process._start([sys.executable, "-c", "pass"], shell=True)
+        with common_process._start((sys.executable, "-c", "pass")) as proc:
             self.assertEqual(proc.wait(timeout=5), 0)
 
     @unittest.skipUnless(hasattr(os, "killpg"), "Windows has no process group; _kill_bounded "
@@ -5947,7 +5951,7 @@ exit 1
             root = Path(temp)
             process = start_cli(self, root, FORWARDING_CLI, LOCK_HOLDING_COMMAND)
             try:
-                common._kill_bounded(process)
+                common_process._kill_bounded(process)
                 process.wait(timeout=5)
                 self.assertTrue((root / "cleaned").exists(), "the command never got the signal")
                 self.assertFalse((root / "lock").exists())
@@ -5958,10 +5962,10 @@ exit 1
     @unittest.skipUnless(hasattr(os, "killpg"), "Windows has no process group to signal")
     def test_stop_kills_a_group_that_outlasts_the_grace(self):
         with tempfile.TemporaryDirectory(prefix="praetor-stop-") as temp, \
-                mock.patch.object(common, "STOP_GRACE", 0.3):
+                patched("common", "STOP_GRACE", 0.3):
             process = start_cli(self, Path(temp), STUBBORN_CLI)
             started = time.monotonic()
-            common._kill_bounded(process)
+            common_process._kill_bounded(process)
             self.assertEqual(process.wait(timeout=5), -signal.SIGKILL)
             self.assertGreaterEqual(time.monotonic() - started, 0.3)
 
@@ -5980,7 +5984,7 @@ exit 1
             # A group already gone is not an error.
             stop_process_group(process)
         # Ctrl-C reaches the child as SIGINT, a timeout as SIGTERM.
-        with mock.patch("common._kill_bounded", wraps=common._kill_bounded) as stop:
+        with patched("common", "_kill_bounded", wraps=common_process._kill_bounded) as stop:
             with self.assertRaises(HookError):
                 run([sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.05)
             self.assertEqual(stop.call_args.args[1], signal.SIGTERM)
@@ -6420,8 +6424,8 @@ class HookToolRestores(unittest.TestCase):
                 path = root / module / "go.mod"
                 path.parent.mkdir(parents=True)
                 path.write_text("module fixture\n", encoding="utf-8")
-            quoted_root = common._shell_quote_path(root)
-            quoted_module = common._shell_quote_path(root / "tools/lefthook")
+            quoted_root = common_tools._shell_quote_path(root)
+            quoted_module = common_tools._shell_quote_path(root / "tools/lefthook")
             for tool, command in (
                 ("lefthook", f"go -C {quoted_module} install github.com/evilmartians/lefthook/v2"),
                 ("gosec", f"go -C {quoted_root} install -modfile=tools/go/go.mod github.com/securego/gosec/v2/cmd/gosec"),
@@ -6446,7 +6450,7 @@ class HookToolRestores(unittest.TestCase):
                 for tool in ("lefthook", "gosec", "govulncheck", "yamllint"):
                     with (
                         self.subTest(platform=platform, tool=tool),
-                        mock.patch("common.os", wraps=os) as platform_os,
+                        patched("common", "os", wraps=os) as platform_os,
                     ):
                         platform_os.name = platform
                         message = common.missing_tool_line(tool, root)
@@ -7243,10 +7247,10 @@ class HookStop(unittest.TestCase):
             calls.attach_mock(child.kill, "kill")
             with self.subTest(code=code, status=status), replaced_tree_kill(tree=tree):
                 if ok:
-                    common._kill_bounded(child, grace=0.1)
+                    common_process._kill_bounded(child, grace=0.1)
                 else:
                     with self.assertRaisesRegex(HookError, rf"taskkill.*{code}.*tree"):
-                        common._kill_bounded(child, grace=0.1)
+                        common_process._kill_bounded(child, grace=0.1)
                 child.kill.assert_called_once_with()
                 if code == 128:
                     self.assertEqual(calls.mock_calls, [
@@ -7264,7 +7268,7 @@ class HookStop(unittest.TestCase):
             tree.wait.return_value = code
             with self.subTest(code=code), replaced_tree_kill(tree=tree):
                 with self.assertRaises(HookError) as raised:
-                    common._stop_bounded(child, grace=0.1)
+                    common_process._stop_bounded(child, grace=0.1)
                 child.kill.assert_called_once_with()
                 child.wait.assert_called_once()
                 self.assertLessEqual(child.wait.call_args.kwargs["timeout"], 0.1)
@@ -7278,9 +7282,9 @@ class HookStop(unittest.TestCase):
         child.communicate = mock.Mock(side_effect=failure)
         collector = "_bounded_output_threaded" if os.name == "nt" else "_bounded_output"
         with (
-            mock.patch.object(common, "_start", return_value=child),
-            mock.patch.object(common, collector, side_effect=failure),
-            mock.patch.object(common, "_kill_bounded", side_effect=kill_error) as kill,
+            patched("common", "_start", return_value=child),
+            patched("common", collector, side_effect=failure),
+            patched("common", "_kill_bounded", side_effect=kill_error) as kill,
         ):
             yield kill
 
@@ -7337,7 +7341,7 @@ class HookStop(unittest.TestCase):
                 child = mock.Mock(stdin=mock.Mock(), stdout=mock.Mock(), stderr=mock.Mock(),
                                   _stdin_thread=threads[0], stdout_thread=threads[1], stderr_thread=threads[2])
                 started = time.monotonic()
-                common._close_pipes(child)
+                common_process._close_pipes(child)
                 self.assertLess(time.monotonic() - started, common.READER_JOIN_TIMEOUT + 1)
                 for name in ("stdin", "stdout", "stderr"):
                     self.assertEqual(getattr(child, name).close.called, name != open_pipe, (name, open_pipe))
@@ -7353,12 +7357,12 @@ class HookStop(unittest.TestCase):
 
     def test_wait_after_the_output_names_the_whole_limit(self):
         """A child that closes its output and stays is reported with the limit it was given, not with the rest of it."""
-        for collector in (common._bounded_output, common._bounded_output_threaded):
-            if collector is common._bounded_output and os.name == "nt":
+        for collector in (common_process._bounded_output, common_process._bounded_output_threaded):
+            if collector is common_process._bounded_output and os.name == "nt":
                 continue  # select() takes no pipes there
-            process = common._spawn_bounded([sys.executable, "-c", "import os, time; os.close(1); os.close(2); time.sleep(20)"], None, None)
+            process = common_process._spawn_bounded([sys.executable, "-c", "import os, time; os.close(1); os.close(2); time.sleep(20)"], None, None)
             with self.subTest(collector=collector.__name__), self.assertRaises((HookError, subprocess.TimeoutExpired)) as raised, \
-                    common._managed_child(process, 0.3):
+                    common_process._managed_child(process, 0.3):
                 collector(process, 1.5, 1024)
             self.assertRegex(str(raised.exception), r"\b1\.5 s")
             self.assertIsNotNone(process.poll())
@@ -7367,16 +7371,16 @@ class HookStop(unittest.TestCase):
         """The Windows collector names its readers to the cleanup; a survivor outside the group keeps the pipe."""
         holder = ("import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(6)'],"
                   " stdin=subprocess.DEVNULL, close_fds=False, start_new_session=True)")
-        process = common._spawn_bounded([sys.executable, "-c", holder], None, None)
+        process = common_process._spawn_bounded([sys.executable, "-c", holder], None, None)
         started = time.monotonic()
-        with self.assertRaisesRegex(HookError, "timed out"), common._managed_child(process, 0.3):
-            common._bounded_output_threaded(process, 1.5, 1024)
+        with self.assertRaisesRegex(HookError, "timed out"), common_process._managed_child(process, 0.3):
+            common_process._bounded_output_threaded(process, 1.5, 1024)
         self.assertLess(time.monotonic() - started, 5)
         self.assertTrue(process.stdout_thread.is_alive())
         self.assertFalse(process.stdout.closed)
         process.stdout_thread.join(20)
         process.stderr_thread.join(20)
-        common._close_pipes(process)
+        common_process._close_pipes(process)
         self.assertTrue(process.stdout.closed and process.stderr.closed)
 
     def test_first_error_stays_first_when_cleanup_fails(self):
@@ -7387,12 +7391,12 @@ class HookStop(unittest.TestCase):
         ):
             child = mock.Mock(pid=98765)
             child.wait.side_effect = subprocess.TimeoutExpired("child", 0.1)
-            with (self.subTest(primary=type(primary).__name__), mock.patch.object(common, "_kill_bounded"),
+            with (self.subTest(primary=type(primary).__name__), patched("common", "_kill_bounded"),
                   self.assertRaisesRegex(HookError, f"{text}; could not reap child PID 98765") as raised):
                 try:
                     raise primary
                 except (HookError, subprocess.TimeoutExpired):
-                    common._stop_bounded(child, grace=0.1)
+                    common_process._stop_bounded(child, grace=0.1)
             self.assertNotIn("secret", str(raised.exception))
 
     def test_interrupt_in_the_last_wait_keeps_the_kill_failure(self):
@@ -7401,9 +7405,9 @@ class HookStop(unittest.TestCase):
         interrupt = KeyboardInterrupt()
         child.wait.side_effect = interrupt
         log = io.StringIO()
-        with (mock.patch.object(common, "_kill_bounded", side_effect=HookError("taskkill exited 5")),
+        with (patched("common", "_kill_bounded", side_effect=HookError("taskkill exited 5")),
               contextlib.redirect_stderr(log), self.assertRaises(KeyboardInterrupt) as raised):
-            common._stop_bounded(child, grace=0.1)
+            common_process._stop_bounded(child, grace=0.1)
         self.assertIs(raised.exception, interrupt)
         self.assertIn("taskkill exited 5", log.getvalue() + str(getattr(interrupt, "__notes__", ())))
 
@@ -7436,11 +7440,11 @@ class HookStop(unittest.TestCase):
         child = mock.Mock(pid=98765)
         child.wait.side_effect = subprocess.TimeoutExpired("child", 0.1)
         with (
-            mock.patch.object(common, "_kill_bounded", side_effect=HookError("taskkill exited 5")),
+            patched("common", "_kill_bounded", side_effect=HookError("taskkill exited 5")),
             mock.patch.object(common.time, "monotonic", side_effect=[10, 10.15]),
             self.assertRaisesRegex(HookError, "taskkill exited 5.*PID 98765"),
         ):
-            common._stop_bounded(child, grace=0.1)
+            common_process._stop_bounded(child, grace=0.1)
         self.assertAlmostEqual(child.wait.call_args.kwargs["timeout"], 0.05)
 
     @unittest.skipUnless(hasattr(os, "killpg"), "POSIX TERM and SIGKILL")
@@ -7450,7 +7454,7 @@ class HookStop(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="praetor-pipes-") as temp:
             started = time.monotonic()
             with (
-                mock.patch.object(common, "_stop_bounded", wraps=common._stop_bounded) as stop,
+                patched("common", "_stop_bounded", wraps=common_process._stop_bounded) as stop,
                 self.assertRaisesRegex(HookError, "timed out"),
             ):
                 common.run_bounded([sys.executable, "-c", STUBBORN_CLI, temp],

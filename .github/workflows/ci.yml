@@ -12,7 +12,7 @@ name: CI Enforcement
 # request, so the draft step never stops it. Beside a checkpoint's draft pull request it reports
 # the same contexts as the draft run; the checkpoint planner keeps the newest run of each job and
 # reads the pair as draft pending or as the push run's own result (_latest_runs and
-# _draft_gate_checks in .config/lefthook/scripts/checkpoint.py).
+# _draft_gate_checks in .config/lefthook/scripts/checkpoint_publication.py).
 on:
   push:
     branches:

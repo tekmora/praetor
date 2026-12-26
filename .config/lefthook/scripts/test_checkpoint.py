@@ -19,7 +19,14 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
 import checkpoint
+import checkpoint_base
+import checkpoint_landed
+import checkpoint_policy
+import checkpoint_tree
 import common
+import common_process
+import common_session
+from bundle_patch import FAMILIES, patched, readers
 
 
 CONFIG = {
@@ -116,14 +123,14 @@ class RefNameTests(unittest.TestCase):
         env = git_fixture_env()
         env.update(GIT_TRACE="1", GIT_TRACE2_EVENT="1", GIT_TRACE_PERFORMANCE="1")
         with mock.patch.dict(os.environ, env, clear=True):
-            self.assertFalse(checkpoint._valid_ref_name("a.lock", remote=True))
-            self.assertFalse(checkpoint._valid_ref_name("controller..main"))
-            self.assertTrue(checkpoint._valid_ref_name("controller"))
+            self.assertFalse(checkpoint_base._valid_ref_name("a.lock", remote=True))
+            self.assertFalse(checkpoint_base._valid_ref_name("controller..main"))
+            self.assertTrue(checkpoint_base._valid_ref_name("controller"))
             self.assertEqual(os.environ["GIT_TRACE"], "1")
             for command in ("ls-remote", "rev-parse", "symbolic-ref", "show-ref"):
-                child = checkpoint._command_env(None, ["git", command])
+                child = checkpoint_base._command_env(None, ["git", command])
                 self.assertFalse(any(key.startswith("GIT_TRACE") for key in child))
-            self.assertEqual(checkpoint._command_env(None, ["git", "diff"])["GIT_TRACE"], "1")
+            self.assertEqual(checkpoint_base._command_env(None, ["git", "diff"])["GIT_TRACE"], "1")
 
     def test_oracle_raises_on_unexpected_git_failure(self):
         """The oracle reports a failing Git instead of counting it as a refusal."""
@@ -138,7 +145,7 @@ class RefNameTests(unittest.TestCase):
         """Every planted name gets the answer Git gives."""
         for name in (*REF_NAMES, "HEAD", "-controller", "@{-1}", "\u00a0release"):
             with self.subTest(name=name):
-                self.assertEqual(checkpoint._valid_ref_name(name), git_accepts(name))
+                self.assertEqual(checkpoint_base._valid_ref_name(name), git_accepts(name))
 
     def test_old_rule_disagreed_on_the_planted_names(self):
         """The replaced pattern fails exactly the names listed for it."""
@@ -150,8 +157,8 @@ class RefNameTests(unittest.TestCase):
         with self.assertRaisesRegex(
             checkpoint.CheckpointError, "checkpoint base is not a valid Git name"
         ):
-            checkpoint._validate_thresholds_and_refs(refused)
-        checkpoint._validate_thresholds_and_refs(dict(CONFIG, base="1.0+build"))
+            checkpoint_policy._validate_thresholds_and_refs(refused)
+        checkpoint_policy._validate_thresholds_and_refs(dict(CONFIG, base="1.0+build"))
 
     def test_policy_checks_remote_names_in_remote_tracking_refs(self):
         """HEAD and main. are valid remote names but invalid base names."""
@@ -159,20 +166,20 @@ class RefNameTests(unittest.TestCase):
         # It refused the second group. Checkpoint also refuses a leading dash.
         for name in ("HEAD", "main.", "release/v1", "1.0+build"):
             with self.subTest(remote=name):
-                checkpoint._validate_thresholds_and_refs(dict(CONFIG, remote=name))
+                checkpoint_policy._validate_thresholds_and_refs(dict(CONFIG, remote=name))
         for name in ("a.lock", "rel/.x", "main/", "a..b", "a//b", "-controller"):
             with self.subTest(remote=name), self.assertRaises(checkpoint.CheckpointError):
-                checkpoint._validate_thresholds_and_refs(dict(CONFIG, remote=name))
+                checkpoint_policy._validate_thresholds_and_refs(dict(CONFIG, remote=name))
         for name in ("HEAD", "main."):
             with self.subTest(base=name), self.assertRaises(checkpoint.CheckpointError):
-                checkpoint._validate_thresholds_and_refs(dict(CONFIG, base=name))
+                checkpoint_policy._validate_thresholds_and_refs(dict(CONFIG, base=name))
 
     def test_literal_refs_use_plain_check_with_no_output(self):
         """Bases are checked below refs/heads, remotes as a remote-tracking namespace."""
         for remote, ref in ((False, "refs/heads/topic"), (True, "refs/remotes/topic/x")):
-            with self.subTest(remote=remote), mock.patch.object(checkpoint, "_git") as run:
+            with self.subTest(remote=remote), patched("checkpoint", "_git") as run:
                 run.return_value = subprocess.CompletedProcess([], 0, b"", b"")
-                self.assertTrue(checkpoint._valid_ref_name("topic", remote=remote))
+                self.assertTrue(checkpoint_base._valid_ref_name("topic", remote=remote))
                 self.assertEqual(run.call_args.args[1:], ("check-ref-format", ref))
 
     def test_unexpected_ref_status_or_output_is_a_process_failure(self):
@@ -188,10 +195,10 @@ class RefNameTests(unittest.TestCase):
             result = subprocess.CompletedProcess([], code, out, err)
             with (
                 self.subTest(result=result),
-                mock.patch.object(checkpoint, "_git", return_value=result),
+                patched("checkpoint", "_git", return_value=result),
                 self.assertRaisesRegex(checkpoint.CheckpointError, f"check-ref-format exited {code}"),
             ):
-                checkpoint._valid_ref_name("topic")
+                checkpoint_base._valid_ref_name("topic")
 
     def test_surrogates_refused_even_when_filesystem_accepts_them(self):
         """Windows encodes lone surrogates, so the refusal cannot rely on os.fsencode."""
@@ -201,35 +208,35 @@ class RefNameTests(unittest.TestCase):
 
         with (
             mock.patch.object(os, "fsencode", side_effect=surrogatepass),
-            mock.patch.object(checkpoint, "_git") as run,
+            patched("checkpoint", "_git") as run,
         ):
             run.return_value = subprocess.CompletedProcess([], 0, b"", b"")
             for char in ("\ud800", "\udbff", "\udc00", "\udc7f", "\udd00", "\udfff"):
                 with self.subTest(char=ascii(char)):
-                    self.assertFalse(checkpoint._valid_ref_name("a" + char))
+                    self.assertFalse(checkpoint_base._valid_ref_name("a" + char))
             run.assert_not_called()
 
     def test_byte_escapes_are_refused_where_names_are_no_bytes(self):
         """Windows would replace the escape and ask Git about another ref."""
         with (
-            mock.patch.object(checkpoint, "POSIX", False),
-            mock.patch.object(checkpoint, "_git") as run,
+            patched("checkpoint", "POSIX", False),
+            patched("checkpoint", "_git") as run,
         ):
             run.return_value = subprocess.CompletedProcess([], 0, b"", b"")
             for name in ("release-\udc80", "release-\udcff"):
                 with self.subTest(name=ascii(name)):
-                    self.assertFalse(checkpoint._valid_ref_name(name))
+                    self.assertFalse(checkpoint_base._valid_ref_name(name))
             run.assert_not_called()
-            self.assertTrue(checkpoint._valid_ref_name("release-\u00e9"))
+            self.assertTrue(checkpoint_base._valid_ref_name("release-\u00e9"))
 
     def test_filesystem_encoding_failure_never_reaches_git(self):
         """A name the platform cannot encode is refused before Git starts."""
         error = UnicodeEncodeError("ascii", "é", 0, 1, "outside ASCII")
         with (
             mock.patch.object(os, "fsencode", side_effect=error),
-            mock.patch.object(checkpoint, "_git") as run,
+            patched("checkpoint", "_git") as run,
         ):
-            self.assertFalse(checkpoint._valid_ref_name("é", remote=True))
+            self.assertFalse(checkpoint_base._valid_ref_name("é", remote=True))
             run.assert_not_called()
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX byte arguments")
@@ -238,17 +245,17 @@ class RefNameTests(unittest.TestCase):
         for name in ("release-\udc80", "release-\udcff"):
             with self.subTest(name=ascii(name)), mock.patch.dict(os.environ, git_fixture_env(), clear=True):
                 self.assertTrue(git_accepts(name))
-                self.assertTrue(checkpoint._valid_ref_name(name))
+                self.assertTrue(checkpoint_base._valid_ref_name(name))
 
     def test_bounds(self):
         """Empty, long, non-text, option-like, HEAD and NUL names never reach Git."""
-        with mock.patch.object(checkpoint, "_git") as run:
+        with patched("checkpoint", "_git") as run:
             run.return_value = subprocess.CompletedProcess([], 0, b"", b"")
             for name in ("", "x" * 201, None, 7, "-controller", "HEAD", "a\0b"):
                 with self.subTest(name=name):
-                    self.assertFalse(checkpoint._valid_ref_name(name))
+                    self.assertFalse(checkpoint_base._valid_ref_name(name))
             run.assert_not_called()
-        self.assertTrue(checkpoint._valid_ref_name("x" * 200))
+        self.assertTrue(checkpoint_base._valid_ref_name("x" * 200))
 
 
 class CheckpointAdapterTests(unittest.TestCase):
@@ -316,9 +323,7 @@ class CheckpointAdapterTests(unittest.TestCase):
 class CheckpointTests(unittest.TestCase):
     def setUp(self):
         # The grants in these tests are counted with this reserve, on every platform.
-        grace = mock.patch.object(common, "CHECKPOINT_GRACE", 0.05)
-        grace.start()
-        self.addCleanup(grace.stop)
+        self.enterContext(patched("common", "CHECKPOINT_GRACE", 0.05))
         self.temp = tempfile.TemporaryDirectory(prefix="praetor-checkpoint-")
         self.root = Path(self.temp.name)
         self.external_paths = []
@@ -349,8 +354,8 @@ class CheckpointTests(unittest.TestCase):
             (subprocess.TimeoutExpired("git", 5, stderr=b"private command output"),
              "checkpoint command timed out after 5 s: git check-ref-format"),
         ):
-            with self.subTest(error=type(error).__name__), mock.patch.object(
-                common, "_spawn_bounded", side_effect=error
+            with self.subTest(error=type(error).__name__), patched(
+                "common", "_spawn_bounded", side_effect=error
             ):
                 result = checkpoint.inspect_checkpoint(self.root, "tool")
                 self.assertEqual(result["publication_status"], "error")
@@ -362,7 +367,7 @@ class CheckpointTests(unittest.TestCase):
         def earlier(args, cwd=None, *, timeout=10, max_output=1024, env=None, allowed=(0,)):
             self.fail("the old runner cannot capture ref diagnostics")
 
-        with mock.patch.object(checkpoint, "run_bounded", earlier):
+        with patched("checkpoint", "run_bounded", earlier):
             result = checkpoint.inspect_checkpoint(self.root, "stop")
             self.assertEqual(result["publication_status"], "error")
             self.assertIn("common.py", result["error"])
@@ -370,7 +375,7 @@ class CheckpointTests(unittest.TestCase):
             self.assertIn("adopt", result["error"])
             with self.assertRaisesRegex(checkpoint.CheckpointError, "common.py"):
                 checkpoint._git(self.root, "rev-parse", "HEAD")
-        self.assertTrue(checkpoint._valid_ref_name("controller"))
+        self.assertTrue(checkpoint_base._valid_ref_name("controller"))
 
     def test_name_check_ignores_malformed_script_checkout_config(self):
         """A broken configuration beside the script does not disturb the name check."""
@@ -378,18 +383,18 @@ class CheckpointTests(unittest.TestCase):
             git(checkout, "init", "-q")
             (Path(checkout) / ".git/config").write_text("[broken\n", encoding="utf-8")
             with (
-                mock.patch.object(checkpoint, "__file__", str(Path(checkout) / "checkpoint.py")),
+                patched("checkpoint", "__file__", str(Path(checkout) / "checkpoint.py")),
                 mock.patch.dict(os.environ, git_fixture_env(), clear=True),
             ):
-                self.assertTrue(checkpoint._valid_ref_name("controller"))
-                self.assertFalse(checkpoint._valid_ref_name("missing@{upstream}"))
+                self.assertTrue(checkpoint_base._valid_ref_name("controller"))
+                self.assertFalse(checkpoint_base._valid_ref_name("missing@{upstream}"))
 
     def test_name_check_failure_blocks_stop_with_first_error_line(self):
         """A failing name check keeps the stop due and shows only Git's first line."""
         failed = subprocess.CompletedProcess([], 128, b"", b"fatal: failure\nsecond line\n")
         output = io.StringIO()
         with (
-            mock.patch.object(checkpoint, "_git", return_value=failed),
+            patched("checkpoint", "_git", return_value=failed),
             contextlib.redirect_stdout(output),
         ):
             status = checkpoint.main(["--event", "stop", "--root", str(self.root), "--json"])
@@ -410,11 +415,11 @@ class CheckpointTests(unittest.TestCase):
         ):
             with (
                 self.subTest(enabled=enabled, status=answer.returncode),
-                mock.patch.object(checkpoint, "_git", return_value=answer),
+                patched("checkpoint", "_git", return_value=answer),
             ):
                 expected = self.assertRaises(checkpoint.CheckpointError) if stops else contextlib.nullcontext()
                 with expected:
-                    checkpoint._validate_thresholds_and_refs(dict(CONFIG, enabled=enabled))
+                    checkpoint_policy._validate_thresholds_and_refs(dict(CONFIG, enabled=enabled))
 
     def test_disabled_policy_without_name_answer_still_checks_linked_worktrees(self):
         """Stop names unfinished work of a linked worktree although no name check answers."""
@@ -430,7 +435,7 @@ class CheckpointTests(unittest.TestCase):
                 return subprocess.CompletedProcess([], 128, b"", b"fatal: failure\n")
             return original(root, *args, **kwargs)
 
-        with mock.patch.object(checkpoint, "_git", side_effect=fake):
+        with patched("checkpoint", "_git", side_effect=fake):
             result, _ = self.observe_worktrees()
         self.assertEqual(result["publication_status"], "disabled")
         self.assertEqual(result["unfinished_worktrees"][0]["path"], str(path.resolve()))
@@ -469,14 +474,14 @@ class CheckpointTests(unittest.TestCase):
 
     def inspect_with(self, answers):
         """Inspect the stop event; commands that start with one of these pairs get its text."""
-        original = checkpoint._run
+        original = checkpoint_base._run
 
         def fake(argv, root, **kwargs):
             """Answer a named command, run every other one."""
             answer = answers.get(tuple(argv[:2]))
             return original(argv, root, **kwargs) if answer is None else answer.encode()
 
-        with mock.patch.object(checkpoint, "_run", fake):
+        with patched("checkpoint", "_run", fake):
             return checkpoint.inspect_checkpoint(self.root, "stop")
 
     def observe_as_session(self, owned):
@@ -486,13 +491,13 @@ class CheckpointTests(unittest.TestCase):
         sessions_dir.mkdir(parents=True, exist_ok=True)
         record = json.dumps([str(path.resolve()) for path in owned])
         (sessions_dir / f"{session_hash}.json").write_text(record)
-        with mock.patch.dict(os.environ, {checkpoint.SESSION_ENV: session_hash}):
+        with mock.patch.dict(os.environ, {checkpoint_base.SESSION_ENV: session_hash}):
             return self.observe_worktrees()[0]
 
     def check_exhausted_budget(self, slow_git, seconds):
         """A judgement whose Git calls use up the budget reports an unverified state."""
-        with mock.patch.object(checkpoint, "run_bounded", slow_git):
-            _, reasons, kind = checkpoint._judge_worktree(
+        with patched("checkpoint", "run_bounded", slow_git):
+            _, reasons, kind = checkpoint_landed._judge_worktree(
                 self.root, {}, {}, self.root, common.HookBudget(seconds)
             )
         self.assertEqual(
@@ -515,7 +520,7 @@ class CheckpointTests(unittest.TestCase):
         return path
 
     def observe_worktrees(self, *, open_prs=None, fail_gh=False):
-        original = checkpoint._run
+        original = checkpoint_base._run
         calls = []
 
         def fake(argv, root, **kwargs):
@@ -526,13 +531,13 @@ class CheckpointTests(unittest.TestCase):
                 return json.dumps(open_prs or []).encode()
             return original(argv, root, **kwargs)
 
-        with mock.patch.object(checkpoint, "_run", side_effect=fake):
+        with patched("checkpoint", "_run", side_effect=fake):
             result = checkpoint.inspect_checkpoint(self.root, "stop")
         return result, calls
 
     def delayed_git(self, command, seconds):
         """Delay one Git command in a child, retaining real cleanup and timeout behavior."""
-        spawn = common._spawn_bounded
+        spawn = common_process._spawn_bounded
 
         def delay(args, cwd, env):
             """Keep the current checkout fast when simulating slow linked diffs."""
@@ -541,7 +546,7 @@ class CheckpointTests(unittest.TestCase):
                 return spawn([sys.executable, "-B", "-c", driver, *args], cwd, env)
             return spawn(args, cwd, env)
 
-        return mock.patch.object(common, "_spawn_bounded", delay)
+        return patched("common", "_spawn_bounded", delay)
 
     def slow_listing(self, seconds, delay=1.5):
         """Exercise a slow worktree listing under the specified grant."""
@@ -556,7 +561,7 @@ class CheckpointTests(unittest.TestCase):
         paths = [self.add_linked_worktree(f"checkpoint/worker-{i}") for i in range(3)]
         for path in paths:
             (path / "dirty").touch()
-        linked, active = {path.resolve() for path in paths}, checkpoint.run_bounded
+        linked, active = {path.resolve() for path in paths}, checkpoint_base.run_bounded
         for grant in (False, True):
             limits, ceiling = [], ROOMY_GRANT if grant else 5
 
@@ -568,13 +573,13 @@ class CheckpointTests(unittest.TestCase):
 
             with self.subTest(grant=grant), contextlib.ExitStack() as stack:
                 if grant:
-                    env = {checkpoint.BUDGET_ENV: str(ROOMY_GRANT)}
+                    env = {checkpoint_base.BUDGET_ENV: str(ROOMY_GRANT)}
                     stack.enter_context(mock.patch.dict(os.environ, env))
                 else:
-                    stack.enter_context(mock.patch.object(checkpoint, "WORKTREE_CHECK_BUDGET", ceiling))
-                stack.enter_context(mock.patch.object(checkpoint, "run_bounded", record))
+                    stack.enter_context(patched("checkpoint", "WORKTREE_CHECK_BUDGET", ceiling))
+                stack.enter_context(patched("checkpoint", "run_bounded", record))
                 # The shared deadline has to end a diff, not the cap of one command.
-                stack.enter_context(mock.patch.object(checkpoint, "TIMEOUT", PAST_GRANT))
+                stack.enter_context(patched("checkpoint", "TIMEOUT", PAST_GRANT))
                 stack.enter_context(self.delayed_git(["git", "diff"], PAST_GRANT))
                 trace = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
                 start = time.monotonic()
@@ -595,12 +600,12 @@ class CheckpointTests(unittest.TestCase):
 
     def test_partial_report_fits_adapter(self):
         """A long path and a full set of findings must fit the fallback protocol."""
-        result = dict(actions=[*checkpoint.PUBLIC_ACTIONS, checkpoint.PUSH_ACTION])
+        result = dict(actions=[*checkpoint.PUBLIC_ACTIONS, checkpoint_base.PUSH_ACTION])
         records = [({"path": "deep/" * 250 + str(i), "branch": "topic"}, [checkpoint.BUDGET_REASON])
                    for i in range(25)]
-        with mock.patch.object(checkpoint, "_bounded_worktree_records", return_value=(records, "failed", 3)):
+        with patched("checkpoint", "_bounded_worktree_records", return_value=(records, "failed", 3)):
             checkpoint._add_unfinished_worktrees(self.root, CONFIG, result)
-        budget = checkpoint._StopBudget(1)
+        budget = checkpoint_base._StopBudget(1)
         budget.phase = "checkout stability"
         with mock.patch.object(checkpoint._STOP, "budget", budget):
             checkpoint._report_failure(result, common.HookError("timed out"))
@@ -614,7 +619,7 @@ class CheckpointTests(unittest.TestCase):
         """Even a stalled final check cannot hide a dirty linked checkout."""
         path = self.add_linked_worktree()
         (path / "dirty").touch()
-        with mock.patch.object(checkpoint, "_validate_stability", side_effect=common.HookError("timed out")):
+        with patched("checkpoint", "_validate_stability", side_effect=common.HookError("timed out")):
             result = checkpoint.inspect_checkpoint(self.root, "stop")
         self.assertNotIn("error", result)
         self.assertTrue(result["due"])
@@ -625,7 +630,7 @@ class CheckpointTests(unittest.TestCase):
         """A disabled policy reports an unread worktree and enforces it no more than a dirty one."""
         self.write_config(dict(CONFIG, enabled=False))
         self.add_linked_worktree()
-        with mock.patch.object(common, "MAX_WORKTREES", 1):
+        with patched("common", "MAX_WORKTREES", 1):
             result = checkpoint.inspect_checkpoint(self.root, "stop")
         self.assertEqual((result["enabled"], result["due"]), (False, True))
         self.assertIn("1 unread", result["actions"][0])
@@ -642,9 +647,9 @@ class CheckpointTests(unittest.TestCase):
 
         with (
             mock.patch.object(time, "monotonic", return_value=100) as clock,
-            mock.patch.dict(os.environ, {checkpoint.BUDGET_ENV: "2.0"}),
-            mock.patch.object(checkpoint, "_judge_worktree_candidates", return_value=judged),
-            mock.patch.object(checkpoint, "_pull_request_states", expired),
+            mock.patch.dict(os.environ, {checkpoint_base.BUDGET_ENV: "2.0"}),
+            patched("checkpoint", "_judge_worktree_candidates", return_value=judged),
+            patched("checkpoint", "_pull_request_states", expired),
         ):
             result = checkpoint.inspect_checkpoint(self.root, "stop")
         self.assertNotIn("error", result)
@@ -662,7 +667,7 @@ class CheckpointTests(unittest.TestCase):
 
         with (
             mock.patch.object(time, "monotonic", return_value=100) as clock,
-            mock.patch.object(checkpoint, "run_bounded", late),
+            patched("checkpoint", "run_bounded", late),
             self.assertRaises(checkpoint._BudgetExhausted),
         ):
             checkpoint._git(self.root, "diff", budget=common.HookBudget(1))
@@ -670,7 +675,7 @@ class CheckpointTests(unittest.TestCase):
     @unittest.skipUnless(hasattr(os, "killpg"), "POSIX process groups")
     def test_stubborn_diff_leaves_report_time(self):
         """A Git process ignoring SIGTERM must be gone before the outer deadline."""
-        spawn = common._spawn_bounded
+        spawn = common_process._spawn_bounded
         groups = []
 
         def stubborn(args, cwd, env):
@@ -683,8 +688,8 @@ class CheckpointTests(unittest.TestCase):
             return child
 
         with (
-            mock.patch.object(common, "_spawn_bounded", stubborn),
-            mock.patch.dict(os.environ, {checkpoint.BUDGET_ENV: "3"}),
+            patched("common", "_spawn_bounded", stubborn),
+            mock.patch.dict(os.environ, {checkpoint_base.BUDGET_ENV: "3"}),
         ):
             start = time.monotonic()
             result = checkpoint.inspect_checkpoint(self.root, "stop")
@@ -694,7 +699,7 @@ class CheckpointTests(unittest.TestCase):
         self.assertLess(elapsed, 3.2)
         self.assertEqual(len(groups), 1)
         # macOS answers EPERM, not ESRCH, for a group that holds nothing but a dead process.
-        self.assertFalse(common._signal_group(groups[0], 0), "the stubborn process still runs")
+        self.assertFalse(common_process._signal_group(groups[0], 0), "the stubborn process still runs")
 
     def test_stop_preparation_uses_grant(self):
         """The native bridge passes the grant through without creating ownership data."""
@@ -702,11 +707,11 @@ class CheckpointTests(unittest.TestCase):
             payload = io.BytesIO(b'{"session_id":"fixture"}')
             with (
                 self.subTest(grant=value),
-                mock.patch.dict(os.environ, {checkpoint.BUDGET_ENV: value}),
+                mock.patch.dict(os.environ, {checkpoint_base.BUDGET_ENV: value}),
                 mock.patch.object(sys, "stdin", mock.Mock(buffer=payload)),
-                mock.patch.object(checkpoint, "prepare_checkpoint_session",
+                patched("checkpoint", "prepare_checkpoint_session",
                                   wraps=common.prepare_checkpoint_session) as prepare,
-                mock.patch.object(common, "run_bounded", side_effect=AssertionError("started Git")),
+                patched("common", "run_bounded", side_effect=AssertionError("started Git")),
                 contextlib.redirect_stdout(io.StringIO()),
             ):
                 self.assertEqual(checkpoint.main(["--event", "stop", "--prepare-session"]), 0)
@@ -725,7 +730,7 @@ class CheckpointTests(unittest.TestCase):
         ):
             ADAPTER.checkpoint("stop", budget=common.HookBudget(7))
         options = run.call_args.kwargs
-        grant = float(options["env"].get(checkpoint.BUDGET_ENV, 0))
+        grant = float(options["env"].get(checkpoint_base.BUDGET_ENV, 0))
         self.assertTrue(0 < grant < options["timeout"] <= 7, options["timeout"])
         self.assertEqual(options["env"].get(DEADLINE_ENV), str(100000 + int(grant * 1000)))
 
@@ -733,14 +738,14 @@ class CheckpointTests(unittest.TestCase):
         """One process supplies every worktree field even with several candidates."""
         self.add_linked_worktree()
         self.add_linked_worktree("checkpoint/second")
-        with mock.patch.object(common, "_spawn_bounded", wraps=common._spawn_bounded) as start:
+        with patched("common", "_spawn_bounded", wraps=common_process._spawn_bounded) as start:
             result, _ = self.observe_worktrees()
         self.assertNotIn("error", result)
         self.assertEqual(sum(call.args[0][:3] == ["git", "worktree", "list"] for call in start.call_args_list), 1)
 
     def test_partial_pair_missing_listing_has_a_repair(self):
         """Refuse the older helper explicitly even if every other API is present."""
-        with mock.patch.object(common, "listed_worktrees"):
+        with patched("common", "listed_worktrees"):
             del common.listed_worktrees
             result = checkpoint.inspect_checkpoint(self.root, "stop")
         self.assertIn("listed_worktrees", result["error"])
@@ -763,7 +768,7 @@ class CheckpointTests(unittest.TestCase):
 
     def assert_unknown_ownership(self, session):
         """A missing observation keeps recent unfinished work visible at stop."""
-        with mock.patch.dict(os.environ, {checkpoint.SESSION_ENV: session}):
+        with mock.patch.dict(os.environ, {checkpoint_base.SESSION_ENV: session}):
             result, _ = self.observe_worktrees()
         self.assertNotIn("error", result)
         self.assertTrue(result["due"])
@@ -772,7 +777,7 @@ class CheckpointTests(unittest.TestCase):
     def test_missing_session_record_owns_nothing(self):
         """A valid session with no record owns none of the recent dirty worktrees."""
         (self.add_linked_worktree() / "dirty").touch()
-        with mock.patch.dict(os.environ, {checkpoint.SESSION_ENV: common.session_hash_for("new")}):
+        with mock.patch.dict(os.environ, {checkpoint_base.SESSION_ENV: common.session_hash_for("new")}):
             result, _ = self.observe_worktrees()
         self.assertNotIn("error", result)
         self.assertFalse(result["due"])
@@ -830,7 +835,7 @@ class CheckpointTests(unittest.TestCase):
         """An interrupted recording cannot masquerade as an untouched session."""
         payload = {"session_id": "interrupted", "tool_input": {"path": str(self.root)}}
         with (
-            mock.patch.object(common, "_touched_paths", side_effect=KeyboardInterrupt),
+            patched("common", "_touched_paths", side_effect=KeyboardInterrupt),
             self.assertRaises(KeyboardInterrupt),
         ):
             common.record_tool_worktrees(payload, self.root, common.HookBudget(5))
@@ -856,7 +861,7 @@ class CheckpointTests(unittest.TestCase):
         """A recorder that starts and ends while another one lists loses nothing of either."""
         paths = [self.add_linked_worktree(), self.add_linked_worktree("checkpoint/second")]
         first, second = (str(path.resolve()) for path in paths)
-        record, listing = self.session_record("overlap"), common._touched_paths
+        record, listing = self.session_record("overlap"), common_session._touched_paths
         seen = []
 
         def overlapped(payload, root, budget):
@@ -867,7 +872,7 @@ class CheckpointTests(unittest.TestCase):
                 seen.append(common.session_worktrees(record))
             return listing(payload, root, budget)
 
-        with mock.patch.object(common, "_touched_paths", side_effect=overlapped):
+        with patched("common", "_touched_paths", side_effect=overlapped):
             self.record_tool("overlap", first)
         self.assertEqual(seen, ["running", None])
         self.assertEqual(common.session_worktrees(record), {first, second})
@@ -886,7 +891,7 @@ class CheckpointTests(unittest.TestCase):
         marks = record.with_suffix(".d")
         marker = next(marks.glob("*.json"))
         self.assertEqual(len(common.session_worktrees(record)), 1)
-        with mock.patch.object(common, "MAX_WORKTREES", 0):
+        with patched("common", "MAX_WORKTREES", 0):
             self.assertIsNone(common.session_worktrees(record))
         for text in ("", "[]", "{"):
             marker.write_text(text)
@@ -925,8 +930,8 @@ class CheckpointTests(unittest.TestCase):
             clock = mock.Mock(wraps=time, sleep=mock.Mock())
             with (
                 self.subTest(name=name),
-                mock.patch.object(common, "_write_session_record", side_effect=refuse),
-                mock.patch.object(common, "time", clock),
+                patched("common", "_write_session_record", side_effect=refuse),
+                patched("common", "time", clock),
             ):
                 if refusals < common.LIST_ATTEMPTS:
                     self.record_tool("waits", path)
@@ -943,7 +948,7 @@ class CheckpointTests(unittest.TestCase):
 
     def refused_list(self):
         """Every replacement of a session list fails for good, as with a list Windows keeps open."""
-        write = common._write_session_json
+        write = common_session._write_session_json
 
         def refuse(sessions_dir, target, value):
             """Refuse the list; a marker lies one folder below it and is written."""
@@ -951,7 +956,7 @@ class CheckpointTests(unittest.TestCase):
                 raise PermissionError("list stays")
             return write(sessions_dir, target, value)
 
-        return mock.patch.object(common, "_write_session_json", refuse)
+        return patched("common", "_write_session_json", refuse)
 
     def released_evaluator(self):
         """The evaluator of the last release, as an older linked checkout carries it."""
@@ -1000,7 +1005,7 @@ class CheckpointTests(unittest.TestCase):
         """No list is written over a gap: a recorder that did not end stays visible."""
         older, foreign = self.checkouts_beside_foreign_work()
         with (
-            mock.patch.object(common, "_touched_paths", side_effect=KeyboardInterrupt),
+            patched("common", "_touched_paths", side_effect=KeyboardInterrupt),
             self.assertRaises(KeyboardInterrupt),
         ):
             self.record_tool("missed", foreign)
@@ -1053,7 +1058,7 @@ class CheckpointTests(unittest.TestCase):
     def test_older_linked_evaluator_gets_no_session_while_ownership_is_unknown(self):
         """An earlier tool wrote the list. It lacks what a later observation did not finish."""
         older, _, first, owned = self.session_in_older_checkout()
-        evaluator, listing, answers = self.released_evaluator(), common._touched_paths, {}
+        evaluator, listing, answers = self.released_evaluator(), common_session._touched_paths, {}
 
         def stopping(*args):
             """Stop while the recorder still lists."""
@@ -1063,12 +1068,12 @@ class CheckpointTests(unittest.TestCase):
         for route in ("killed", "running", "damaged"):
             self.record_tool(route, first)
         with (
-            mock.patch.object(common, "_touched_paths", side_effect=KeyboardInterrupt),
+            patched("common", "_touched_paths", side_effect=KeyboardInterrupt),
             self.assertRaises(KeyboardInterrupt),
         ):
             self.record_tool("killed", owned)
         answers["killed"] = self.stop_through_adapter(older, "killed", evaluator)
-        with mock.patch.object(common, "_touched_paths", side_effect=stopping):
+        with patched("common", "_touched_paths", side_effect=stopping):
             self.record_tool("running", owned, seconds=60)
         with self.refused_list(), self.assertRaises(PermissionError):
             self.record_tool("damaged", owned)
@@ -1089,7 +1094,7 @@ class CheckpointTests(unittest.TestCase):
             self.record_tool("kept", owned)
         record = self.session_record("kept")
         before = (record.read_bytes(), record.stat().st_mtime_ns)
-        with mock.patch.object(common, "_write_session_json", side_effect=AssertionError("a stop wrote")):
+        with patched("common", "_write_session_json", side_effect=AssertionError("a stop wrote")):
             answer = self.stop_through_adapter(older, "kept", self.released_evaluator())
         self.assert_stop_names_unknown_ownership(answer, owned)
         self.assertEqual((record.read_bytes(), record.stat().st_mtime_ns), before)
@@ -1119,7 +1124,7 @@ class CheckpointTests(unittest.TestCase):
         """Stop, and let a recorder of the last release add path right after read number `after` of
         the list. Returns the answer and whether the preparation read the list that often."""
         released, evaluator = self.released_common(), self.released_evaluator()
-        read, reads = common._read_session_record, []
+        read, reads = common_session._read_session_record, []
 
         def reading(record_file):
             """Read, then let the whole earlier recorder run."""
@@ -1130,7 +1135,7 @@ class CheckpointTests(unittest.TestCase):
                 released.record_tool_worktrees(payload, self.root.resolve(), released.HookBudget(60))
             return found
 
-        with mock.patch.object(common, "_read_session_record", reading):
+        with patched("common", "_read_session_record", reading):
             answer = self.stop_through_adapter(checkout, session_id, evaluator)
         return answer, len(reads) >= after
 
@@ -1170,7 +1175,7 @@ class CheckpointTests(unittest.TestCase):
                 answers[0] = self.stop_through_adapter(older, "overlap", self.released_evaluator())
             return write(sessions_dir, record_file, paths)
 
-        with mock.patch.object(common, "_write_session_record", overtaken):
+        with patched("common", "_write_session_record", overtaken):
             self.record_tool("overlap", first)
         self.assertNotIn(str(owned.resolve()), json.loads(self.session_record("overlap").read_text()))
         self.assert_stop_names_unknown_ownership(answers[0], owned)
@@ -1193,16 +1198,16 @@ class CheckpointTests(unittest.TestCase):
         older, _, first, owned = self.session_in_older_checkout()
         self.record_tool("killed", first)
         with (
-            mock.patch.object(common, "_touched_paths", side_effect=KeyboardInterrupt),
+            patched("common", "_touched_paths", side_effect=KeyboardInterrupt),
             self.assertRaises(KeyboardInterrupt),
         ):
             self.record_tool("killed", owned)
         evaluator = self.released_evaluator()
         for name, preset in self.inherited_values("killed").items():
-            with self.subTest(preset=name), mock.patch.dict(os.environ, {checkpoint.SESSION_ENV: preset}):
+            with self.subTest(preset=name), mock.patch.dict(os.environ, {checkpoint_base.SESSION_ENV: preset}):
                 answer = self.stop_through_adapter(older, "killed", evaluator)
                 self.assert_stop_names_unknown_ownership(answer, owned)
-                self.assertEqual(self.job_env.get(checkpoint.SESSION_ENV), "")
+                self.assertEqual(self.job_env.get(checkpoint_base.SESSION_ENV), "")
 
     def test_a_failed_preparation_or_a_missing_id_gets_no_inherited_session(self):
         """In the adapter's own checkout as in an older one."""
@@ -1216,11 +1221,11 @@ class CheckpointTests(unittest.TestCase):
                 for checkout, evaluator in routes:
                     with (
                         self.subTest(preset=name, case=case, checkout=checkout.name),
-                        mock.patch.dict(os.environ, {checkpoint.SESSION_ENV: preset}),
+                        mock.patch.dict(os.environ, {checkpoint_base.SESSION_ENV: preset}),
                         context,
                     ):
                         answer = self.stop_through_adapter(checkout, session, evaluator)
-                        self.assertEqual(self.job_env.get(checkpoint.SESSION_ENV), "")
+                        self.assertEqual(self.job_env.get(checkpoint_base.SESSION_ENV), "")
                         self.assert_stop_names_unknown_ownership(answer, owned)
 
     def test_an_accepted_session_replaces_an_inherited_one(self):
@@ -1228,9 +1233,9 @@ class CheckpointTests(unittest.TestCase):
         older, foreign, _, owned = self.session_in_older_checkout()
         self.record_tool("accepted", owned)
         for name, preset in self.inherited_values("fails").items():
-            with self.subTest(preset=name), mock.patch.dict(os.environ, {checkpoint.SESSION_ENV: preset}):
+            with self.subTest(preset=name), mock.patch.dict(os.environ, {checkpoint_base.SESSION_ENV: preset}):
                 reason = self.stop_through_adapter(older, "accepted", self.released_evaluator())["reason"]
-                self.assertEqual(self.job_env.get(checkpoint.SESSION_ENV), common.session_hash_for("accepted"))
+                self.assertEqual(self.job_env.get(checkpoint_base.SESSION_ENV), common.session_hash_for("accepted"))
                 self.assertIn(str(owned.resolve()), reason)
                 self.assertNotIn(str(foreign.resolve()), reason)
 
@@ -1328,7 +1333,7 @@ class CheckpointTests(unittest.TestCase):
         for step, ends in (("_mark_worktrees", False), ("_list_marked_worktrees", True)):
             with (
                 self.subTest(step=step),
-                mock.patch.object(common, step, side_effect=KeyboardInterrupt),
+                patched("common", step, side_effect=KeyboardInterrupt),
                 self.assertRaises(KeyboardInterrupt),
             ):
                 self.record_tool(step, owned)
@@ -1340,7 +1345,7 @@ class CheckpointTests(unittest.TestCase):
         """The limit bounds what a stop judges. A call over it leaves no gap that stays for good."""
         paths = [self.add_linked_worktree(), self.add_linked_worktree("checkpoint/second")]
         record, beyond = self.session_record("overflow"), str(paths[1].resolve())
-        with mock.patch.object(common, "MAX_WORKTREES", 1):
+        with patched("common", "MAX_WORKTREES", 1):
             self.assertEqual(len(common.listed_worktrees(self.root, common.HookBudget(10)).unread), 2)
             self.record_tool("overflow", paths[1])
             self.assertEqual(common.session_worktrees(record), {beyond})
@@ -1350,7 +1355,7 @@ class CheckpointTests(unittest.TestCase):
     def test_a_listing_over_the_byte_bound_leaves_ownership_unknown(self):
         """What a call did not list stays unknown: no later call can tell what that one touched."""
         path = self.add_linked_worktree()
-        with mock.patch.object(common, "SESSION_INPUT_LIMIT", 16), self.assertRaises(common.HookError):
+        with patched("common", "SESSION_INPUT_LIMIT", 16), self.assertRaises(common.HookError):
             self.record_tool("cut", path)
         self.assert_recorder_did_not_end("cut")
         self.record_tool("cut", path)
@@ -1360,7 +1365,7 @@ class CheckpointTests(unittest.TestCase):
         """Beyond the limit only possible work of this session, a gate and unnamed paths stay."""
         judged, beyond = self.add_linked_worktree(), self.add_linked_worktree("checkpoint/second")
         cases = (("nothing", [], None), ("judged", [judged], None), ("beyond", [beyond], 1))
-        with mock.patch.object(common, "MAX_WORKTREES", 2):
+        with patched("common", "MAX_WORKTREES", 2):
             for name, owned, unread in cases:
                 with self.subTest(owned=name):
                     result = self.observe_as_session(owned)
@@ -1375,10 +1380,10 @@ class CheckpointTests(unittest.TestCase):
         """The gate path alone keeps an unread scratch checkout due, whoever started it."""
         gate = {"path": str(self.root / ".standards" / "worktrees" / "gate-2147483647-1")}
         other = {"path": str(self.root / "other")}
-        self.assertEqual(checkpoint._possibly_owned([gate, other], set(), set()), [gate])
+        self.assertEqual(checkpoint_tree._possibly_owned([gate, other], set(), set()), [gate])
         for owned in (None, {"/elsewhere"}):
             with self.subTest(owned=owned):
-                left = checkpoint._possibly_owned([gate, other], set(), owned)
+                left = checkpoint_tree._possibly_owned([gate, other], set(), owned)
                 self.assertEqual(left, [gate, other])
 
     def test_scan_deadline_between_candidates_keeps_the_rest_unread(self):
@@ -1392,7 +1397,7 @@ class CheckpointTests(unittest.TestCase):
             budget.expires = 0
             return True
 
-        with mock.patch.object(checkpoint, "_unfinished_candidate", side_effect=spend):
+        with patched("checkpoint", "_unfinished_candidate", side_effect=spend):
             candidates, unread = checkpoint._recent_unnamed_worktrees(
                 self.root, self.root / ".git", checkpoint._open_worktrees(""), budget
             )
@@ -1403,8 +1408,8 @@ class CheckpointTests(unittest.TestCase):
     def unread_without_time(self, listed, owned):
         """The worktrees named as unread when no time was left to look at any of the listed ones."""
         with (
-            mock.patch.object(common, "listed_worktrees", return_value=listed),
-            mock.patch.object(checkpoint, "_resolve_worktrees", return_value=[]),
+            patched("common", "listed_worktrees", return_value=listed),
+            patched("checkpoint", "_resolve_worktrees", return_value=[]),
         ):
             candidates, unread = checkpoint._recent_unnamed_worktrees(
                 self.root, self.root / ".git", checkpoint._open_worktrees(""), common.HookBudget(30), owned
@@ -1439,7 +1444,7 @@ class CheckpointTests(unittest.TestCase):
                     stack.enter_context(mock.patch.object(os, "killpg", create=True))
                 if not groups and hasattr(os, "killpg"):
                     del os.killpg
-                spec = importlib.util.spec_from_file_location("common_copy", common.__file__)
+                spec = importlib.util.spec_from_file_location("common_copy", common_session.__file__)
                 loaded = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(loaded)
                 self.assertEqual(loaded.CHECKPOINT_GRACE, expected)
@@ -1468,9 +1473,9 @@ class CheckpointTests(unittest.TestCase):
             for limit in (None, 825):
                 with self.subTest(limit=limit), contextlib.ExitStack() as stack:
                     if limit:
-                        stack.enter_context(mock.patch.object(common, "MAX_WORKTREES", limit))
-                    stack.enter_context(mock.patch.object(common, "run_bounded", return_value=listing))
-                    judge = stack.enter_context(mock.patch.object(checkpoint, "_judge_worktree", side_effect=self.synthetic_judge))
+                        stack.enter_context(patched("common", "MAX_WORKTREES", limit))
+                    stack.enter_context(patched("common", "run_bounded", return_value=listing))
+                    judge = stack.enter_context(patched("checkpoint", "_judge_worktree", side_effect=self.synthetic_judge))
                     start = time.monotonic()
                     result = checkpoint.inspect_checkpoint(self.root, "stop")
                     elapsed = time.monotonic() - start
@@ -1490,7 +1495,7 @@ class CheckpointTests(unittest.TestCase):
         """Both callers see the same bounded records, including the final unterminated one."""
         raw = (b"worktree /a b\0HEAD head\0branch refs/heads/x\0\0"
                b"worktree /b\0detached\0prunable reason\0\0worktree /c\0bare")
-        with mock.patch.object(common, "run_bounded", return_value=raw):
+        with patched("common", "run_bounded", return_value=raw):
             budget = common.HookBudget(5)
             entries = common.listed_worktrees(self.root, budget)
             self.assertEqual(entries, [
@@ -1498,7 +1503,7 @@ class CheckpointTests(unittest.TestCase):
                 {"path": "/b", "detached": True, "prunable": True},
                 {"path": "/c", "bare": True},
             ])
-            with mock.patch.object(common, "MAX_WORKTREES", 2):
+            with patched("common", "MAX_WORKTREES", 2):
                 self.assertEqual(common.listed_worktrees(self.root, budget), entries[:2])
 
     def test_slow_listing_within_stop_budget(self):
@@ -1517,7 +1522,7 @@ class CheckpointTests(unittest.TestCase):
             with self.subTest(native=native), mock.patch.dict(os.environ):
                 if native:
                     os.environ[DEADLINE_ENV] = str(time.time_ns() // 1_000_000 + ROOMY_GRANT * 1000)
-                    os.environ[checkpoint.SESSION_ENV] = "0123456789abcdef"
+                    os.environ[checkpoint_base.SESSION_ENV] = "0123456789abcdef"
                 trace = io.StringIO()
                 with contextlib.redirect_stderr(trace):
                     start = time.monotonic()
@@ -1537,7 +1542,7 @@ class CheckpointTests(unittest.TestCase):
             with (
                 self.subTest(raw=raw),
                 mock.patch.dict(os.environ, {"PRAETOR_CHECKPOINT_BUDGET": raw}),
-                mock.patch.object(common, "_spawn_bounded", side_effect=AssertionError("started Git")),
+                patched("common", "_spawn_bounded", side_effect=AssertionError("started Git")),
             ):
                 result = checkpoint.inspect_checkpoint(self.root, "stop")
                 self.assertEqual(result["publication_status"], "error")
@@ -1549,8 +1554,8 @@ class CheckpointTests(unittest.TestCase):
             with (
                 self.subTest(deadline=raw),
                 mock.patch.object(time, "time_ns", return_value=100_000_000_000),
-                mock.patch.dict(os.environ, {checkpoint.BUDGET_ENV: "3", DEADLINE_ENV: raw}),
-                mock.patch.object(common, "_spawn_bounded", side_effect=AssertionError("started Git")),
+                mock.patch.dict(os.environ, {checkpoint_base.BUDGET_ENV: "3", DEADLINE_ENV: raw}),
+                patched("common", "_spawn_bounded", side_effect=AssertionError("started Git")),
             ):
                 result = checkpoint.inspect_checkpoint(self.root, "stop")
                 self.assertIn(DEADLINE_ENV, result["error"])
@@ -1560,7 +1565,7 @@ class CheckpointTests(unittest.TestCase):
         for raw, expected in (("103000", 2.4), ("101500", 0.9)):
             with (
                 self.subTest(deadline=raw),
-                mock.patch.dict(os.environ, {checkpoint.BUDGET_ENV: "3", DEADLINE_ENV: raw}),
+                mock.patch.dict(os.environ, {checkpoint_base.BUDGET_ENV: "3", DEADLINE_ENV: raw}),
                 mock.patch.object(time, "time_ns", return_value=100_000_000_000) as wall,
                 mock.patch.object(time, "monotonic", return_value=50) as clock,
             ):
@@ -1587,7 +1592,7 @@ class CheckpointTests(unittest.TestCase):
         """A duration-only caller still bounds configuration, workers and final stability."""
         self.add_linked_worktree()
         seen = []
-        active = checkpoint.run_bounded
+        active = checkpoint_base.run_bounded
 
         def record(args, *, timeout, capture_result=False, **kwargs):
             """Observe each effective timeout and its end at the process boundary."""
@@ -1599,12 +1604,12 @@ class CheckpointTests(unittest.TestCase):
         grant, caps = 2 * ROOMY_GRANT, 60
         with (
             mock.patch.dict(os.environ, {"PRAETOR_CHECKPOINT_BUDGET": str(grant)}),
-            mock.patch.object(checkpoint, "TIMEOUT", caps),
-            mock.patch.object(checkpoint, "REF_CHECK_TIMEOUT", caps),
-            mock.patch.object(checkpoint, "WORKTREE_CHECK_BUDGET", caps),
-            mock.patch.object(checkpoint, "run_bounded", record),
-            mock.patch.object(common, "run_bounded", record),
-            mock.patch.object(checkpoint, "_landed", return_value=True),
+            patched("checkpoint", "TIMEOUT", caps),
+            patched("checkpoint", "REF_CHECK_TIMEOUT", caps),
+            patched("checkpoint", "WORKTREE_CHECK_BUDGET", caps),
+            patched("checkpoint", "run_bounded", record),
+            patched("common", "run_bounded", record),
+            patched("checkpoint", "_landed", return_value=True),
         ):
             os.environ.pop(DEADLINE_ENV, None)
             result = checkpoint.inspect_checkpoint(self.root, "stop")
@@ -1628,10 +1633,10 @@ class CheckpointTests(unittest.TestCase):
         for branch, held in (("fix/a.b", True), ("fix/a", False), ("a.b", False),
                              ("topic+é", True), ("topic+é2", False)):
             with self.subTest(branch=branch):
-                self.assertEqual(checkpoint._held_name(names, "branches", branch), held)
-        self.assertTrue(checkpoint._held_path(names, "/tmp/two words"))
-        self.assertFalse(checkpoint._held_path(names, "/tmp/two word"))
-        self.assertTrue(checkpoint._held_name(names, "directories", "dir-x"))
+                self.assertEqual(checkpoint_tree._held_name(names, "branches", branch), held)
+        self.assertTrue(checkpoint_tree._held_path(names, "/tmp/two words"))
+        self.assertFalse(checkpoint_tree._held_path(names, "/tmp/two word"))
+        self.assertTrue(checkpoint_tree._held_name(names, "directories", "dir-x"))
 
     def test_open_ledger_opened_once_per_stop(self):
         """Multiple candidates share one bounded OPEN.md read."""
@@ -1659,7 +1664,7 @@ class CheckpointTests(unittest.TestCase):
         """The listing can update the index after stop began."""
         path = self.add_linked_worktree()
         (path / "dirty").touch()
-        admin = checkpoint._gitdir(path, self.root / ".git")
+        admin = checkpoint_tree._gitdir(path, self.root / ".git")
         now = int(time.time()) + 60
         os.utime(admin / "index", (now, now))
         original = Path.stat
@@ -1721,13 +1726,13 @@ class CheckpointTests(unittest.TestCase):
         self.assertNotIn(checkpoint.OWNERSHIP_UNKNOWN_REASON, result["unfinished_worktrees"][0]["reasons"])
 
     def test_gate_pid_reused_by_other_process_is_not_skipped(self):
-        self.assertFalse(checkpoint._live_gate_pid(os.getpid()))
+        self.assertFalse(checkpoint_tree._live_gate_pid(os.getpid()))
         path = self.root / ".standards/worktrees" / f"gate-{os.getpid()}-1"
-        self.assertEqual(checkpoint._gate_scratch_pid(path, {self.root}), os.getpid())
-        self.assertFalse(checkpoint._is_gate_scratch(path, {self.root}))
-        self.assertEqual(checkpoint._gate_scratch_pid(path / "nested", {self.root}), os.getpid())
-        self.assertIsNone(checkpoint._gate_scratch_pid(path, {self.root / "foreign"}))
-        self.assertIsNone(checkpoint._gate_scratch_pid(path.parent / "gate-x", {self.root}))
+        self.assertEqual(checkpoint_tree._gate_scratch_pid(path, {self.root}), os.getpid())
+        self.assertFalse(checkpoint_tree._is_gate_scratch(path, {self.root}))
+        self.assertEqual(checkpoint_tree._gate_scratch_pid(path / "nested", {self.root}), os.getpid())
+        self.assertIsNone(checkpoint_tree._gate_scratch_pid(path, {self.root / "foreign"}))
+        self.assertIsNone(checkpoint_tree._gate_scratch_pid(path.parent / "gate-x", {self.root}))
 
     def test_stop_dead_gate_scratch_worktree_blocks_even_when_unowned(self):
         (self.root / ".gitignore").write_text("/.standards/worktrees/\n")
@@ -1745,7 +1750,7 @@ class CheckpointTests(unittest.TestCase):
         sessions_dir = (self.root / ".git" / "praetor-checkpoint" / "sessions").resolve()
         sessions_dir.mkdir(parents=True, exist_ok=True)
         (sessions_dir / f"{session_hash}.json").write_text(json.dumps([]))
-        with mock.patch.dict(os.environ, {checkpoint.SESSION_ENV: session_hash}):
+        with mock.patch.dict(os.environ, {checkpoint_base.SESSION_ENV: session_hash}):
             result, _ = self.observe_worktrees()
         self.assertTrue(result["due"])
         self.assertIn("gate owner pid 2147483647 is not a live praetorctl gate run",
@@ -1755,7 +1760,7 @@ class CheckpointTests(unittest.TestCase):
         path = self.add_linked_worktree()
         (path / "public.txt").write_text("unfinished\n")
         with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop(checkpoint.SESSION_ENV, None)
+            os.environ.pop(checkpoint_base.SESSION_ENV, None)
             result, _ = self.observe_worktrees()
         self.assertTrue(result["due"])
         self.assertIn(checkpoint.OWNERSHIP_UNKNOWN_REASON, result["unfinished_worktrees"][0]["reasons"])
@@ -1878,9 +1883,9 @@ class CheckpointTests(unittest.TestCase):
         # reproduce the failure deterministically while keeping real content checks.
         marks = [("MERGED", "1" * 40, "a\x00b"), ("MERGED", "2" * 40, "controller")]
         path = self.external_paths[-1]
-        with mock.patch.object(checkpoint, "_git", wraps=checkpoint._git) as calls:
+        with patched("checkpoint", "_git", wraps=checkpoint._git) as calls:
             budget = common.HookBudget(checkpoint.WORKTREE_CHECK_BUDGET)
-            self.assertTrue(checkpoint._landed_by_pull_request(path, CONFIG, marks, budget))
+            self.assertTrue(checkpoint_landed._landed_by_pull_request(path, CONFIG, marks, budget))
         self.assertTrue(any("refs/heads/controller" in call.args for call in calls.call_args_list))
         self.assertFalse(any("a\x00b" in arg for call in calls.call_args_list for arg in call.args[1:]))
 
@@ -1893,19 +1898,19 @@ class CheckpointTests(unittest.TestCase):
             # Run inside a repository so Git would try to resolve upstream shorthand.
             with (
                 self.subTest(bad=ascii(bad)),
-                mock.patch.object(checkpoint, "__file__", str(self.root / "checkpoint.py")),
+                patched("checkpoint", "__file__", str(self.root / "checkpoint.py")),
                 mock.patch.dict(os.environ, git_fixture_env(), clear=True),
             ):
                 self.assertFalse(git_accepts(bad))
                 self.assertTrue(
-                    checkpoint._landed_by_pull_request(self.external_paths[-1], CONFIG, marks, budget)
+                    checkpoint_landed._landed_by_pull_request(self.external_paths[-1], CONFIG, marks, budget)
                 )
-        self.assertTrue(checkpoint._valid_ref_name("a\x80b"))
+        self.assertTrue(checkpoint_base._valid_ref_name("a\x80b"))
 
     def test_merged_base_name_check_timeout_keeps_stop_due(self):
         """A name check that times out leaves the worktree unfinished."""
         self.landed_elsewhere(base_line="landed\n")
-        spawn = common._spawn_bounded
+        spawn = common_process._spawn_bounded
 
         def timeout_controller(args, *rest):
             """Time out only the name check of the merged base."""
@@ -1913,7 +1918,7 @@ class CheckpointTests(unittest.TestCase):
                 raise subprocess.TimeoutExpired(args, 5)
             return spawn(args, *rest)
 
-        with mock.patch.object(common, "_spawn_bounded", side_effect=timeout_controller) as run:
+        with patched("common", "_spawn_bounded", side_effect=timeout_controller) as run:
             result, _ = self.observe_worktrees(open_prs=[self.merged_row("1" * 40)])
         self.assertIn(["git", "check-ref-format", "refs/heads/controller"],
                       [call.args[0] for call in run.call_args_list])
@@ -1926,16 +1931,16 @@ class CheckpointTests(unittest.TestCase):
         (self.root / head).write_text("a path, not a commit\n")
         result = checkpoint.inspect_checkpoint(self.root, "stop")
         self.assertNotIn("error", result)
-        self.assertEqual(checkpoint._rev_list_count(self.root, head), 0)
+        self.assertEqual(checkpoint_base._rev_list_count(self.root, head), 0)
 
     def test_unencodable_merged_base_does_not_hide_later_landing(self):
         """A base that cannot be encoded is skipped; the next merged base still proves the landing."""
         self.landed_elsewhere(base_line="landed\n")
         marks = [("MERGED", "1" * 40, "\ud800"), ("MERGED", "2" * 40, "controller")]
         budget = common.HookBudget(checkpoint.WORKTREE_CHECK_BUDGET)
-        with mock.patch.object(checkpoint, "_git", wraps=checkpoint._git) as calls:
+        with patched("checkpoint", "_git", wraps=checkpoint._git) as calls:
             self.assertTrue(
-                checkpoint._landed_by_pull_request(
+                checkpoint_landed._landed_by_pull_request(
                     self.external_paths[-1], CONFIG, marks, budget
                 )
             )
@@ -1964,11 +1969,11 @@ class CheckpointTests(unittest.TestCase):
             with self.subTest(target=target):
                 if target:
                     git(self.root, "update-ref", ref, target)
-                with mock.patch.object(
-                    checkpoint, "_git", wraps=checkpoint._git
+                with patched(
+                    "checkpoint", "_git", wraps=checkpoint._git
                 ) as calls:
                     self.assertEqual(
-                        checkpoint._content_in_base(self.root, cfg, budget), landed
+                        checkpoint_landed._content_in_base(self.root, cfg, budget), landed
                     )
                 for call in calls.call_args_list:
                     if call.args[1] in {"merge-base", "diff", "read-tree", "apply"}:
@@ -1984,9 +1989,9 @@ class CheckpointTests(unittest.TestCase):
         marks = [("MERGED", "1" * 40, "release/\u00e9"), ("MERGED", "2" * 40, "controller")]
         for order in (marks, marks[::-1]):
             budget = common.HookBudget(checkpoint.WORKTREE_CHECK_BUDGET)
-            self.assertTrue(checkpoint._landed_by_pull_request(path, CONFIG, order, budget))
+            self.assertTrue(checkpoint_landed._landed_by_pull_request(path, CONFIG, order, budget))
         budget = common.HookBudget(checkpoint.WORKTREE_CHECK_BUDGET)
-        self.assertFalse(checkpoint._landed_by_pull_request(path, CONFIG, marks[:1], budget))
+        self.assertFalse(checkpoint_landed._landed_by_pull_request(path, CONFIG, marks[:1], budget))
         real = checkpoint._git
 
         def broken(root, *args, **kwargs):
@@ -1995,9 +2000,9 @@ class CheckpointTests(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 128, b"", b"fatal: bad object\n")
             return real(root, *args, **kwargs)
 
-        with mock.patch.object(checkpoint, "_git", side_effect=broken):
+        with patched("checkpoint", "_git", side_effect=broken):
             budget = common.HookBudget(checkpoint.WORKTREE_CHECK_BUDGET)
-            self.assertFalse(checkpoint._landed_by_pull_request(path, CONFIG, marks[1:], budget))
+            self.assertFalse(checkpoint_landed._landed_by_pull_request(path, CONFIG, marks[1:], budget))
 
     def test_fetch_during_the_pull_request_check_is_not_verified(self):
         """A tracking ref that moves between the counts leaves the worktree unfinished."""
@@ -2007,7 +2012,7 @@ class CheckpointTests(unittest.TestCase):
         for moved in (branch, "main"):
             for name in (branch, "main"):
                 git(self.root, "update-ref", f"refs/remotes/origin/{name}", head)
-            real = checkpoint._rev_list_count
+            real = checkpoint_base._rev_list_count
 
             def fetch(path, *refs, moved=moved, **kwargs):
                 """Move one tracking ref while the commits are counted."""
@@ -2016,26 +2021,26 @@ class CheckpointTests(unittest.TestCase):
 
             budget = common.HookBudget(checkpoint.WORKTREE_CHECK_BUDGET)
             cfg = dict(CONFIG, remote="origin", base="main")
-            self.assertFalse(checkpoint._worktree_base_ahead(self.root, cfg, budget))
+            self.assertFalse(checkpoint_tree._worktree_base_ahead(self.root, cfg, budget))
             with (
                 self.subTest(moved=moved),
-                mock.patch.object(checkpoint, "_rev_list_count", side_effect=fetch),
+                patched("checkpoint", "_rev_list_count", side_effect=fetch),
                 self.assertRaisesRegex(checkpoint.CheckpointError, "moved during the worktree check"),
             ):
-                checkpoint._worktree_base_ahead(self.root, cfg, budget)
+                checkpoint_tree._worktree_base_ahead(self.root, cfg, budget)
 
     def test_head_moved_after_its_merged_pull_request_matched_is_no_proof(self):
         """A merged pull request proves the HEAD it carried, not a commit made after the match."""
         head, marks = "1" * 40, [("MERGED", "1" * 40, "controller")]
         budget = common.HookBudget(checkpoint.WORKTREE_CHECK_BUDGET)
         for answers, landed in (([head, head], True), ([head, "2" * 40], False)):
-            with mock.patch.object(checkpoint, "_resolve_ref", side_effect=answers):
-                self.assertIs(checkpoint._landed_by_pull_request(self.root, CONFIG, marks, budget), landed)
+            with patched("checkpoint", "_resolve_ref", side_effect=answers):
+                self.assertIs(checkpoint_landed._landed_by_pull_request(self.root, CONFIG, marks, budget), landed)
 
     def test_base_moved_during_the_landing_check_is_no_proof(self):
         """A fetched revert of the landed change leaves the worktree unfinished."""
         self.landed_elsewhere(base_line="landed\n")
-        path, real = self.external_paths[-1], checkpoint._reverse_applies
+        path, real = self.external_paths[-1], checkpoint_landed._reverse_applies
         ref = "refs/remotes/origin/controller"
         landed = git(path, "rev-parse", ref).stdout.decode().strip()
         marks = [("MERGED", "2" * 40, "controller")]
@@ -2045,15 +2050,15 @@ class CheckpointTests(unittest.TestCase):
             git(path, "update-ref", ref, f"{landed}~1")
             return real(*args)
 
-        with mock.patch.object(checkpoint, "_reverse_applies", side_effect=fetch) as late:
+        with patched("checkpoint", "_reverse_applies", side_effect=fetch) as late:
             budget = common.HookBudget(checkpoint.WORKTREE_CHECK_BUDGET)
-            self.assertFalse(checkpoint._landed_by_pull_request(path, CONFIG, marks, budget))
+            self.assertFalse(checkpoint_landed._landed_by_pull_request(path, CONFIG, marks, budget))
         late.assert_called_once()
 
     def test_commit_made_during_the_landing_check_is_no_proof(self):
         """The proof covers the commit it read; a newer HEAD leaves the worktree unfinished."""
         self.landed_elsewhere(base_line="landed\n")
-        path, real = self.external_paths[-1], checkpoint._reverse_applies
+        path, real = self.external_paths[-1], checkpoint_landed._reverse_applies
         marks = [("MERGED", "2" * 40, "controller")]
 
         def advance(*args):
@@ -2064,10 +2069,10 @@ class CheckpointTests(unittest.TestCase):
             return real(*args)
 
         budget = common.HookBudget(checkpoint.WORKTREE_CHECK_BUDGET)
-        self.assertTrue(checkpoint._landed_by_pull_request(path, CONFIG, marks, budget))
-        with mock.patch.object(checkpoint, "_reverse_applies", side_effect=advance) as late:
+        self.assertTrue(checkpoint_landed._landed_by_pull_request(path, CONFIG, marks, budget))
+        with patched("checkpoint", "_reverse_applies", side_effect=advance) as late:
             budget = common.HookBudget(checkpoint.WORKTREE_CHECK_BUDGET)
-            self.assertFalse(checkpoint._landed_by_pull_request(path, CONFIG, marks, budget))
+            self.assertFalse(checkpoint_landed._landed_by_pull_request(path, CONFIG, marks, budget))
         late.assert_called_once()
 
     def test_first_diff_exhausts_budget_and_stops_judgement(self):
@@ -2122,17 +2127,17 @@ class CheckpointTests(unittest.TestCase):
         with mock.patch.dict(os.environ, dict(git_fixture_env(), GIT_TRACE="1"), clear=True):
             budget = common.HookBudget(checkpoint.WORKTREE_CHECK_BUDGET)
             path = self.external_paths[-1]
-            self.assertTrue(checkpoint._landed_by_pull_request(path, CONFIG, marks, budget))
+            self.assertTrue(checkpoint_landed._landed_by_pull_request(path, CONFIG, marks, budget))
 
     def test_expired_merged_base_budget_starts_no_git(self):
         """An expired budget starts no process."""
         marks = [("MERGED", "1" * 40, "controller")]
-        with mock.patch.object(common, "_spawn_bounded") as spawn:
+        with patched("common", "_spawn_bounded") as spawn:
             budget = common.HookBudget(0)
             with self.assertRaisesRegex(
                 checkpoint._BudgetExhausted, "budget exhausted"
             ):
-                checkpoint._landed_by_pull_request(self.root, CONFIG, marks, budget)
+                checkpoint_landed._landed_by_pull_request(self.root, CONFIG, marks, budget)
             spawn.assert_not_called()
 
     def test_reverse_patch_draws_from_same_budget_with_per_command_cap(self):
@@ -2146,11 +2151,11 @@ class CheckpointTests(unittest.TestCase):
 
         with (
             mock.patch.object(time, "monotonic", return_value=100) as clock,
-            mock.patch.object(checkpoint, "run_bounded", git_step),
+            patched("checkpoint", "run_bounded", git_step),
         ):
-            cap = checkpoint.LANDED_CHECK_TIMEOUT
+            cap = checkpoint_base.LANDED_CHECK_TIMEOUT
             budget = common.HookBudget(cap + 0.25)
-            self.assertTrue(checkpoint._reverse_applies(self.root, "base", b"patch", budget))
+            self.assertTrue(checkpoint_landed._reverse_applies(self.root, "base", b"patch", budget))
         self.assertEqual(calls, [("read-tree", cap), ("apply", 0.375)])
 
     def test_merged_base_spends_only_remaining_worktree_time(self):
@@ -2179,11 +2184,11 @@ class CheckpointTests(unittest.TestCase):
         judged = ([(entry, reasons)], [(entry, reasons, "landed")])
         with (
             mock.patch.object(time, "monotonic", return_value=100) as clock,
-            mock.patch.object(checkpoint, "_git_common_dir", return_value=self.root),
-            mock.patch.object(checkpoint, "_recent_unnamed_worktrees", return_value=([], [])),
-            mock.patch.object(checkpoint, "_judge_worktree_candidates", return_value=judged),
-            mock.patch.object(checkpoint, "_pull_request_states", side_effect=listing),
-            mock.patch.object(checkpoint, "run_bounded", slow_git),
+            patched("checkpoint", "_git_common_dir", return_value=self.root),
+            patched("checkpoint", "_recent_unnamed_worktrees", return_value=([], [])),
+            patched("checkpoint", "_judge_worktree_candidates", return_value=judged),
+            patched("checkpoint", "_pull_request_states", side_effect=listing),
+            patched("checkpoint", "run_bounded", slow_git),
         ):
             unfinished, _, _ = checkpoint._unfinished_worktree_records(self.root, CONFIG)
         self.assertEqual(
@@ -2258,7 +2263,7 @@ class CheckpointTests(unittest.TestCase):
         git(pushed, "commit", "-q", "-m", "pushed")
         git(pushed, "push", "-q", "-u", "origin", "checkpoint/pushed")
         git(pushed, "fetch", "-q", "origin")
-        original, probed = checkpoint._run, []
+        original, probed = checkpoint_base._run, []
 
         def fake_run(argv, root, **kwargs):
             if argv[:3] == ["gh", "pr", "list"]:
@@ -2270,7 +2275,7 @@ class CheckpointTests(unittest.TestCase):
                 return json.dumps(rows).encode()
             return original(argv, root, **kwargs)
 
-        with mock.patch.object(checkpoint, "_run", side_effect=fake_run):
+        with patched("checkpoint", "_run", side_effect=fake_run):
             result = checkpoint.inspect_checkpoint(self.root, "stop")
         self.assertEqual(probed[0], "checkpoint/pushed")
         flagged = {item["branch"] for item in result.get("unfinished_worktrees", [])}
@@ -2290,7 +2295,7 @@ class CheckpointTests(unittest.TestCase):
         for field, value in (("baseRefName", 7), ("headRefOid", None)):
             row = {"headRefName": "x", "state": "MERGED", field: value}
             with self.assertRaises(checkpoint.CheckpointError, msg=field):
-                checkpoint._pull_request_rows(json.dumps([row]), "listing")
+                checkpoint_landed._pull_request_rows(json.dumps([row]), "listing")
 
     def test_stop_worktree_commit_without_remote_blocks(self):
         path = self.add_linked_worktree()
@@ -2330,7 +2335,7 @@ class CheckpointTests(unittest.TestCase):
         self.add_remote()
         self.publish_orphan()
         attempts = [0]
-        original = checkpoint._run
+        original = checkpoint_base._run
 
         def fake_run(argv, root, **kwargs):
             if argv[:3] == ["gh", "pr", "list"] and "--head" not in argv:
@@ -2340,7 +2345,7 @@ class CheckpointTests(unittest.TestCase):
                 return json.dumps([{"headRefName": "checkpoint/orphan", "state": "MERGED"}]).encode()
             return original(argv, root, **kwargs)
 
-        with mock.patch.object(checkpoint, "_run", side_effect=fake_run), mock.patch.object(
+        with patched("checkpoint", "_run", side_effect=fake_run), mock.patch.object(
             checkpoint.time, "sleep"
         ) as sleep_mock:
             result = checkpoint.inspect_checkpoint(self.root, "stop")
@@ -2361,14 +2366,14 @@ class CheckpointTests(unittest.TestCase):
             git(path, "commit", "-q", "-m", f"published {i}")
             git(path, "push", "-q", "-u", "origin", f"checkpoint/orphan-{i}")
             git(path, "fetch", "-q", "origin")
-        original = checkpoint._run
+        original = checkpoint_base._run
 
         def fake_run(argv, root, **kwargs):
             if argv[:3] == ["gh", "pr", "list"] and "--head" not in argv:
                 raise checkpoint.CheckpointError("listing failed permanently")
             return original(argv, root, **kwargs)
 
-        with mock.patch.object(checkpoint, "_run", side_effect=fake_run), mock.patch.object(
+        with patched("checkpoint", "_run", side_effect=fake_run), mock.patch.object(
             checkpoint.time, "sleep"
         ):
             result = checkpoint.inspect_checkpoint(self.root, "stop")
@@ -2383,12 +2388,12 @@ class CheckpointTests(unittest.TestCase):
 
     def test_stop_worktree_pr_listing_spent_deadline_no_retry_sleep(self):
         cfg = {"enabled": True, "repository": "acme/demo"}
-        with mock.patch.object(
-            checkpoint,
+        with patched(
+            "checkpoint",
             "_run",
             side_effect=checkpoint.CheckpointError("listing deadline error"),
         ), mock.patch.object(checkpoint.time, "sleep") as sleep_mock:
-            states, error = checkpoint._list_pull_requests(
+            states, error = checkpoint_landed._list_pull_requests(
                 self.root, cfg, deadline=time.monotonic() + 0.5
             )
         self.assertFalse(any(call.args and call.args[0] in (1, 2) for call in sleep_mock.call_args_list))
@@ -2399,7 +2404,7 @@ class CheckpointTests(unittest.TestCase):
         """A failing single lookup keeps its branch unverified and due."""
         self.add_remote()
         self.publish_orphan()
-        original = checkpoint._run
+        original = checkpoint_base._run
 
         def fake_run(argv, root, **kwargs):
             if argv[:3] == ["gh", "pr", "list"]:
@@ -2408,7 +2413,7 @@ class CheckpointTests(unittest.TestCase):
                 return b"[]"
             return original(argv, root, **kwargs)
 
-        with mock.patch.object(checkpoint, "_run", side_effect=fake_run):
+        with patched("checkpoint", "_run", side_effect=fake_run):
             result = checkpoint.inspect_checkpoint(self.root, "stop")
         self.assertTrue(result["due"])
         self.assertEqual(len(result["unfinished_worktrees"]), 1)
@@ -2418,7 +2423,7 @@ class CheckpointTests(unittest.TestCase):
         path = self.add_linked_worktree()
         (path / "public.txt").write_text("unfinished\n")
         gitdir = Path(git(path, "rev-parse", "--absolute-git-dir").stdout.decode().strip())
-        old = time.time() - checkpoint.WORKTREE_ACTIVITY_WINDOW - 10
+        old = time.time() - checkpoint_base.WORKTREE_ACTIVITY_WINDOW - 10
         for item in (gitdir / "HEAD", gitdir / "index", gitdir / "logs" / "HEAD", gitdir):
             if item.exists():
                 os.utime(item, (old, old))
@@ -2509,17 +2514,17 @@ class CheckpointTests(unittest.TestCase):
 
     def test_text_readers_keep_whitespace_and_reject_truncation(self):
         """Only Git's final newline is removed; a cut or repeated record is refused."""
-        with mock.patch.object(checkpoint, "_git", return_value=b" address \n"):
+        with patched("checkpoint", "_git", return_value=b" address \n"):
             self.assertEqual(checkpoint._remote_url(self.root, "origin"), " address ")
         path = self.root / "folder \u00a0"
-        with mock.patch.object(
-            checkpoint, "_git", return_value=os.fsencode(path) + b"\n"
+        with patched(
+            "checkpoint", "_git", return_value=os.fsencode(path) + b"\n"
         ):
             self.assertEqual(checkpoint._git_common_dir(self.root), path.resolve())
         for raw in (b"", b"address", b"address\n\n", b"a\0b\n"):
             with (
                 self.subTest(raw=raw),
-                mock.patch.object(checkpoint, "_git", return_value=raw),
+                patched("checkpoint", "_git", return_value=raw),
                 self.assertRaisesRegex(
                     checkpoint.CheckpointError, "git remote get-url"
                 ),
@@ -2530,7 +2535,7 @@ class CheckpointTests(unittest.TestCase):
         """A failing show-ref is an error, not a repository without commits."""
         failed = subprocess.CompletedProcess([], 128, b"", b"fatal: bad config\n")
         with (
-            mock.patch.object(checkpoint, "_git", return_value=failed),
+            patched("checkpoint", "_git", return_value=failed),
             self.assertRaisesRegex(
                 checkpoint.CheckpointError, "git show-ref exited 128"
             ),
@@ -2551,29 +2556,29 @@ class CheckpointTests(unittest.TestCase):
 
             with (
                 self.subTest(oid=raw),
-                mock.patch.object(checkpoint, "run_bounded", answer),
+                patched("checkpoint", "run_bounded", answer),
                 self.assertRaisesRegex(checkpoint.CheckpointError, "git show-ref"),
             ):
                 checkpoint._verified_head(self.root)
         for raw in (b"+1\n", b" 1\n", b"1\n\n", b"1", b"1_0\n", b"9" * 5000 + b"\n"):
             with (
                 self.subTest(count=raw),
-                mock.patch.object(checkpoint, "_git", return_value=raw),
+                patched("checkpoint", "_git", return_value=raw),
                 self.assertRaisesRegex(checkpoint.CheckpointError, "git rev-list"),
             ):
-                checkpoint._rev_list_count(self.root, "--remotes")
+                checkpoint_base._rev_list_count(self.root, "--remotes")
         for raw in (b"false \n", b"false", b"FALSE\n", b"0\n"):
             with (
                 self.subTest(flag=raw),
-                mock.patch.object(checkpoint, "_git", side_effect=[b"", raw]),
+                patched("checkpoint", "_git", side_effect=[b"", raw]),
                 self.assertRaisesRegex(checkpoint.CheckpointError, "git rev-parse"),
             ):
                 checkpoint._branch_publication(self.root, "a" * 40, "b" * 40)
         for raw in (b"1 0\n", b"1\t0", b"1\t0\n\n", b"1\t+0\n"):
             with (
                 self.subTest(pair=raw),
-                mock.patch.object(
-                    checkpoint, "_git", side_effect=[b"", b"false\n", raw]
+                patched(
+                    "checkpoint", "_git", side_effect=[b"", b"false\n", raw]
                 ),
                 self.assertRaisesRegex(checkpoint.CheckpointError, "git rev-list"),
             ):
@@ -2588,18 +2593,15 @@ class CheckpointTests(unittest.TestCase):
 
     def test_publish_false_does_not_query_network(self):
         (self.root / "public.txt").write_text("change\n")
-        original = checkpoint._run
+        original = checkpoint_base._run
         calls = []
 
         def capture(argv, root, **kwargs):
             calls.append(argv)
             return original(argv, root, **kwargs)
 
-        checkpoint._run = capture
-        try:
+        with patched("checkpoint", "_run", capture):
             result = checkpoint.inspect_checkpoint(self.root, "stop")
-        finally:
-            checkpoint._run = original
         self.assertEqual(result["publication_status"], "not_due")
         self.assertFalse(any(argv[:2] == ["gh", "pr"] for argv in calls))
         self.assertFalse(any("ls-remote" in argv for argv in calls))
@@ -2634,7 +2636,7 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(result["publication_status"], "due_push")
         self.assertFalse(result["commit_due"])
         self.assertTrue(result["due"])
-        self.assertEqual(result["actions"], [checkpoint.PUSH_ACTION])
+        self.assertEqual(result["actions"], [checkpoint_base.PUSH_ACTION])
 
     def test_clean_pushed_exact_pr_is_present(self):
         """A pull request on the exact pushed head satisfies the publication."""
@@ -2671,7 +2673,7 @@ class CheckpointTests(unittest.TestCase):
         return tip
 
     def observe_remote(self, base, remote):
-        original = checkpoint._run
+        original = checkpoint_base._run
         before = git(self.root, "show-ref").stdout
 
         def fake(argv, root, **kwargs):
@@ -2682,7 +2684,7 @@ class CheckpointTests(unittest.TestCase):
                 self.fail("PR lookup is disabled in this fixture")
             return original(argv, root, **kwargs)
 
-        with mock.patch.object(checkpoint, "_run", side_effect=fake):
+        with patched("checkpoint", "_run", side_effect=fake):
             result = checkpoint.inspect_checkpoint(self.root, "stop")
         self.assertEqual(git(self.root, "show-ref").stdout, before)
         self.assertFalse(result["commit_due"])
@@ -2699,7 +2701,7 @@ class CheckpointTests(unittest.TestCase):
                 result = self.observe_remote(base, remote)
                 self.assertEqual(result["publication_status"], status, result)
                 self.assertEqual(result["due"], status != "pushed")
-                self.assertEqual(checkpoint.PUSH_ACTION in result["actions"], status == "due_push")
+                self.assertEqual(checkpoint_base.PUSH_ACTION in result["actions"], status == "due_push")
                 if status in {"remote_ahead", "diverged"}:
                     self.assertIn("reconcile", " ".join(result["actions"]))
 
@@ -2709,7 +2711,7 @@ class CheckpointTests(unittest.TestCase):
         result = self.observe_remote(head, ahead)
         self.assertEqual(result["publication_status"], "remote_ahead", result)
         self.assertTrue(result["due"])
-        self.assertNotIn(checkpoint.PUSH_ACTION, result["actions"])
+        self.assertNotIn(checkpoint_base.PUSH_ACTION, result["actions"])
         self.assertEqual(self.observe_remote(head, None)["publication_status"], "not_ahead")
         self.assertEqual(self.observe_remote(head, head)["publication_status"], "not_ahead")
 
@@ -2718,12 +2720,12 @@ class CheckpointTests(unittest.TestCase):
         result = self.observe_remote(base, "f" * 40)
         self.assertEqual(result["publication_status"], "error", result)
         self.assertIn("live branch object is unavailable", result["error"])
-        self.assertNotIn(checkpoint.PUSH_ACTION, result["actions"])
+        self.assertNotIn(checkpoint_base.PUSH_ACTION, result["actions"])
         (self.root / ".git" / "shallow").write_text(head + "\n")
         result = self.observe_remote(base, base)
         self.assertEqual(result["publication_status"], "error", result)
         self.assertIn("shallow", result["error"])
-        self.assertNotIn(checkpoint.PUSH_ACTION, result["actions"])
+        self.assertNotIn(checkpoint_base.PUSH_ACTION, result["actions"])
 
     def test_unborn_branch_requests_initial_commit(self):
         git(self.root, "switch", "--orphan", "checkpoint/initial")
@@ -2787,7 +2789,7 @@ class CheckpointTests(unittest.TestCase):
         git(self.root, "commit", "-q", "-m", "publication fixture")
         head = git(self.root, "rev-parse", "HEAD").stdout.decode().strip()
         base = git(self.root, "rev-parse", "HEAD~1").stdout.decode().strip()
-        original = checkpoint._run
+        original = checkpoint_base._run
         valid = {"number": 7, "url": "https://github.com/acme/demo/pull/7", "isDraft": True,
                  "headRefOid": head, "headRefName": "checkpoint/test", "baseRefName": "main"}
         cases = [([], "due_draft_pr"), ([{**valid, "headRefOid": base}], "error"),
@@ -2801,32 +2803,32 @@ class CheckpointTests(unittest.TestCase):
                 if argv[:2] == ["gh", "pr"]:
                     return json.dumps(prs).encode()
                 return original(argv, root, **kwargs)
-            with self.subTest(prs=prs), mock.patch.object(checkpoint, "_run", side_effect=fake):
+            with self.subTest(prs=prs), patched("checkpoint", "_run", side_effect=fake):
                 result = checkpoint.inspect_checkpoint(self.root, "stop")
                 self.assertEqual(result["publication_status"], status)
                 if status == "due_draft_pr":
                     self.assertTrue(result["due"])
-                    self.assertEqual(result["actions"], [checkpoint.PR_ACTION])
+                    self.assertEqual(result["actions"], [checkpoint_base.PR_ACTION])
         def denied(argv, root, **kwargs):
             if "ls-remote" in argv:
                 raise checkpoint.CheckpointError("authentication failed")
             return original(argv, root, **kwargs)
-        with mock.patch.object(checkpoint, "_run", side_effect=denied):
+        with patched("checkpoint", "_run", side_effect=denied):
             self.assertIn("authentication failed", checkpoint.inspect_checkpoint(self.root, "stop")["error"])
 
     def test_remote_ref_and_object_validation(self):
         head = git(self.root, "rev-parse", "HEAD").stdout.decode().strip()
         for raw in (b"malformed\n", f"{head}\trefs/heads/main\n".encode() * 2):
-            with mock.patch.object(checkpoint, "_git", return_value=raw):
+            with patched("checkpoint", "_git", return_value=raw):
                 with self.assertRaises(checkpoint.CheckpointError):
                     checkpoint._remote_refs(self.root, CONFIG, "checkpoint/test")
-        with mock.patch.object(checkpoint, "_remote_url", return_value="https://github.com/acme/demo"), \
-                mock.patch.object(checkpoint, "_remote_refs", return_value=(
+        with patched("checkpoint", "_remote_url", return_value="https://github.com/acme/demo"), \
+                patched("checkpoint", "_remote_refs", return_value=(
                     {"refs/heads/main": "f" * 40}, "refs/heads/checkpoint/test", "refs/heads/main")):
             with self.assertRaisesRegex(checkpoint.CheckpointError, "fetch the configured remote"):
                 checkpoint._publication(self.root, CONFIG, "checkpoint/test", head)
-        self.assertIsNotNone(checkpoint.OID.fullmatch("a" * 64))
-        self.assertIsNone(checkpoint.OID.fullmatch("a" * 41))
+        self.assertIsNotNone(checkpoint_base.OID.fullmatch("a" * 64))
+        self.assertIsNone(checkpoint_base.OID.fullmatch("a" * 41))
 
     def test_remote_refs_preserve_git_name_bytes(self):
         """Git advertises non-ASCII whitespace as part of the name."""
@@ -2845,7 +2847,7 @@ class CheckpointTests(unittest.TestCase):
         oid = b"a" * 40
         cfg = dict(CONFIG, base="release-\udcff")
         raw = oid + b"\trefs/heads/release-\xff\n"
-        with mock.patch.object(checkpoint, "_git", return_value=raw):
+        with patched("checkpoint", "_git", return_value=raw):
             refs, _, base = checkpoint._remote_refs(self.root, cfg, "topic")
         self.assertEqual(refs[base], oid.decode())
 
@@ -2856,13 +2858,13 @@ class CheckpointTests(unittest.TestCase):
         for raw in (oid + b" " + ref + b"\n", oid + b"\t\t" + ref + b"\n",
                     b"z" * 40 + b"\t" + ref + b"\n", record * 2, record + b"\n",
                     record[:-1], record.replace(b"main", b"other")):
-            with self.subTest(raw=raw), mock.patch.object(checkpoint, "_git", return_value=raw):
+            with self.subTest(raw=raw), patched("checkpoint", "_git", return_value=raw):
                 with self.assertRaises(checkpoint.CheckpointError):
                     checkpoint._remote_refs(self.root, CONFIG, "topic")
         tail = oid + b"\trefs/heads/archive/refs/heads/main\n"
         for raw, expected in ((b"", {}), (record, {"refs/heads/main": oid.decode()}), (tail, {}),
                               (tail + record, {"refs/heads/main": oid.decode()})):
-            with mock.patch.object(checkpoint, "_git", return_value=raw):
+            with patched("checkpoint", "_git", return_value=raw):
                 self.assertEqual(checkpoint._remote_refs(self.root, CONFIG, "topic")[0], expected)
 
     def test_remote_refs_skip_names_that_only_end_like_the_request(self):
@@ -2892,7 +2894,7 @@ class CheckpointTests(unittest.TestCase):
         """A malformed record is no tail match, although its text ends like a request."""
         raw = b"1" * 40 + b"\trefs/heads/a\tb/refs/heads/main\n"
         with (
-            mock.patch.object(checkpoint, "_git", return_value=raw),
+            patched("checkpoint", "_git", return_value=raw),
             self.assertRaisesRegex(checkpoint.CheckpointError, "malformed"),
         ):
             checkpoint._remote_refs(self.root, dict(CONFIG, base="main"), "topic")
@@ -2902,7 +2904,7 @@ class CheckpointTests(unittest.TestCase):
         nested, oid = b"refs/heads/checkpoint/refs/heads/main", b"1" * 40
         raw = b"".join(oid + b"\t" + name + b"\n" for name in (nested, b"refs/heads/main", nested))
         with (
-            mock.patch.object(checkpoint, "_git", return_value=raw),
+            patched("checkpoint", "_git", return_value=raw),
             self.assertRaisesRegex(checkpoint.CheckpointError, "duplicate refs"),
         ):
             checkpoint._remote_refs(self.root, dict(CONFIG, base="main"), "checkpoint/refs/heads/main")
@@ -2920,7 +2922,7 @@ class CheckpointTests(unittest.TestCase):
         """Observe a review; annotations is the GraphQL check-run answer, by default none."""
         if annotations is None:
             annotations = self.check_runs()
-        original = checkpoint._run
+        original = checkpoint_base._run
         pr = {"number": 7, "url": "https://github.com/acme/demo/pull/7", "isDraft": True,
               "headRefOid": head, "headRefName": "checkpoint/test", "baseRefName": "main",
               "statusCheckRollup": checks, **overrides}
@@ -2938,7 +2940,7 @@ class CheckpointTests(unittest.TestCase):
                 return annotations if isinstance(annotations, bytes) else json.dumps(annotations).encode()
             return original(argv, root, **kwargs)
 
-        with mock.patch.object(checkpoint, "_run", side_effect=fake):
+        with patched("checkpoint", "_run", side_effect=fake):
             return checkpoint.inspect_checkpoint(self.root, "stop")
 
     def test_present_pr_requires_exact_head_checks_when_configured(self):
@@ -2954,7 +2956,7 @@ class CheckpointTests(unittest.TestCase):
                 self.assertEqual(result["review_head"], head)
                 self.assertEqual(result["due"], status != "passed")
                 self.assertFalse(result["commit_due"])
-                self.assertNotIn(checkpoint.PUSH_ACTION, result["actions"])
+                self.assertNotIn(checkpoint_base.PUSH_ACTION, result["actions"])
         result = self.observe_review(head, base, [{**check, "conclusion": "SUCCESS"}], headRefOid=base)
         self.assertEqual(result["publication_status"], "error")
         self.assertNotEqual(result["review_status"], "passed")
@@ -3015,7 +3017,7 @@ class CheckpointTests(unittest.TestCase):
                 self.assertEqual(result["review_status"], "failed", result)
                 self.assertTrue(result["due"])
 
-    DRAFT_NOTE = {"title": checkpoint.DRAFT_GATE_TITLE, "message": checkpoint.DRAFT_GATE_MESSAGE}
+    DRAFT_NOTE = {"title": checkpoint_base.DRAFT_GATE_TITLE, "message": checkpoint_base.DRAFT_GATE_MESSAGE}
     EXIT_NOTE = {"title": "", "message": "Process completed with exit code 1."}
 
     @staticmethod
@@ -3046,7 +3048,7 @@ class CheckpointTests(unittest.TestCase):
         failed = {"__typename": "CheckRun", "name": "gate", "status": "COMPLETED",
                   "conclusion": "FAILURE"}
         other_title = {**self.DRAFT_NOTE, "title": "Gate not run"}
-        other_message = {**self.DRAFT_NOTE, "message": checkpoint.DRAFT_GATE_MESSAGE + " "}
+        other_message = {**self.DRAFT_NOTE, "message": checkpoint_base.DRAFT_GATE_MESSAGE + " "}
         cases = (
             ("exit annotation only", self.check_runs(("gate", [self.EXIT_NOTE]))),
             ("other title", self.check_runs(("gate", [other_title]))),
@@ -3114,11 +3116,11 @@ class CheckpointTests(unittest.TestCase):
         head, base = self.review_fixture()
         failed = {"__typename": "CheckRun", "name": "gate", "status": "COMPLETED",
                   "conclusion": "FAILURE"}
-        at_bound = self.check_runs(("gate", [self.EXIT_NOTE] * (checkpoint.MAX_DRAFT_ANNOTATIONS - 1)
+        at_bound = self.check_runs(("gate", [self.EXIT_NOTE] * (checkpoint_base.MAX_DRAFT_ANNOTATIONS - 1)
                                     + [self.DRAFT_NOTE]))
         result = self.observe_review(head, base, [failed], annotations=at_bound)
         self.assertEqual(result["review_status"], "draft_pending", result)
-        over = self.check_runs(("gate", [self.DRAFT_NOTE] * (checkpoint.MAX_DRAFT_ANNOTATIONS + 1)))
+        over = self.check_runs(("gate", [self.DRAFT_NOTE] * (checkpoint_base.MAX_DRAFT_ANNOTATIONS + 1)))
         invalid = (b"not json", {}, {"data": {"repository": None}},
                    {"data": {"repository": {"object": {"checkSuites": {"nodes": [{}]}}}}},
                    self.check_runs((None, [self.DRAFT_NOTE])), over)
@@ -3131,9 +3133,9 @@ class CheckpointTests(unittest.TestCase):
     def test_review_bounds_and_malformed_responses_fail_closed(self):
         head, base = self.review_fixture()
         passed = {"__typename": "StatusContext", "context": "gate", "state": "SUCCESS"}
-        valid = self.observe_review(head, base, [passed] * (checkpoint.MAX_CHECKS - 1))
+        valid = self.observe_review(head, base, [passed] * (checkpoint_base.MAX_CHECKS - 1))
         self.assertEqual(valid["review_status"], "passed", valid)
-        invalid = (None, {}, [passed] * checkpoint.MAX_CHECKS, [None],
+        invalid = (None, {}, [passed] * checkpoint_base.MAX_CHECKS, [None],
                    [{**passed, "state": []}], [{**passed, "state": "NEW_UNKNOWN"}],
                    [{"__typename": "CheckRun", "name": "gate", "status": []}],
                    [{"__typename": "CheckRun", "name": "gate", "status": "IN_PROGRESS",
@@ -3165,7 +3167,7 @@ class CheckpointTests(unittest.TestCase):
         fork = self.remote_commit("remote-fork", base)
         git(self.root, "switch", "-q", "main")
         git(self.root, "merge", "--ff-only", "checkpoint/test")
-        original = checkpoint._run
+        original = checkpoint_base._run
         cases = ((head, "base_current"), (base, "base_local_ahead"),
                  (future, "base_remote_ahead"), (fork, "base_diverged"))
         for remote, status in cases:
@@ -3175,11 +3177,11 @@ class CheckpointTests(unittest.TestCase):
                 if argv[:2] == ["gh", "pr"]:
                     self.fail("base reconciliation must not query or create a PR")
                 return original(argv, root, **kwargs)
-            with self.subTest(status=status), mock.patch.object(checkpoint, "_run", side_effect=fake):
+            with self.subTest(status=status), patched("checkpoint", "_run", side_effect=fake):
                 result = checkpoint.inspect_checkpoint(self.root, "stop")
                 self.assertEqual(result["publication_status"], status, result)
                 self.assertEqual(result["due"], status != "base_current")
-                self.assertNotIn(checkpoint.PUSH_ACTION, result["actions"])
+                self.assertNotIn(checkpoint_base.PUSH_ACTION, result["actions"])
 
     def inspect_with_env(self, **updates):
         env = {
@@ -3310,7 +3312,7 @@ class ConfigValueTests(unittest.TestCase):
 
             def read():
                 """Ask Git the way the transport check does."""
-                return checkpoint._config_value(
+                return checkpoint_base._config_value(
                     checkpoint._git(root, "config", "--null", "--get", "credential.helper", ref_check=True))
 
             self.assertIsNone(read())
@@ -3322,7 +3324,7 @@ class ConfigValueTests(unittest.TestCase):
         """A cut value, two values or a failing Git are errors, not a missing helper."""
         for code, out, err in ((0, b"store", b""), (0, b"", b""), (0, b"a\0b\0", b""), (1, b"", b"fatal\n"), (128, b"", b"fatal\n")):
             with self.subTest(code=code, out=out), self.assertRaises(checkpoint.CheckpointError):
-                checkpoint._config_value(subprocess.CompletedProcess([], code, out, err))
+                checkpoint_base._config_value(subprocess.CompletedProcess([], code, out, err))
 
 
 class PolicyRoot(unittest.TestCase):
@@ -3361,7 +3363,7 @@ class PolicyDescriptors(PolicyRoot):
             opened.append(real_open(path, flags, *args, **kwargs))
             return opened[-1]
 
-        with mock.patch.object(checkpoint.os, "open", counted_open):
+        with mock.patch.object(checkpoint_base.os, "open", counted_open):
             try:
                 result = reader(self.root)
             except (OSError, checkpoint.CheckpointError) as error:
@@ -3381,29 +3383,29 @@ class PolicyDescriptors(PolicyRoot):
         return True
 
     @unittest.skipUnless(
-        checkpoint.DESCRIPTOR_RELATIVE,
+        checkpoint_policy.DESCRIPTOR_RELATIVE,
         "this platform has no descriptor-relative opens; its reader is the checked one",
     )
     def test_positive_relative_reader_closes_each_component_and_the_policy(self):
-        result, opened = self.read(checkpoint._policy_bytes_relative)
+        result, opened = self.read(checkpoint_policy._policy_bytes_relative)
         self.assertEqual(result, json.dumps(CONFIG).encode())
-        self.assertEqual(len(opened), len(checkpoint.POLICY_PARTS) + 2)
+        self.assertEqual(len(opened), len(checkpoint_policy.POLICY_PARTS) + 2)
 
     @unittest.skipUnless(
-        checkpoint.DESCRIPTOR_RELATIVE,
+        checkpoint_policy.DESCRIPTOR_RELATIVE,
         "this platform has no descriptor-relative opens; its reader is the checked one",
     )
     def test_negative_a_failing_later_open_closes_every_earlier_descriptor(self):
-        for fail_at in range(1, len(checkpoint.POLICY_PARTS) + 2):
+        for fail_at in range(1, len(checkpoint_policy.POLICY_PARTS) + 2):
             with self.subTest(fail_at=fail_at):
-                result, opened = self.read(checkpoint._policy_bytes_relative, fail_at=fail_at)
+                result, opened = self.read(checkpoint_policy._policy_bytes_relative, fail_at=fail_at)
                 self.assertIsInstance(result, PermissionError)
                 self.assertEqual(len(opened), fail_at)
 
     def test_boundary_a_policy_that_cannot_be_wrapped_or_found_leaves_nothing_open(self):
-        readers = [checkpoint._policy_bytes_checked]
-        if checkpoint.DESCRIPTOR_RELATIVE:
-            readers.append(checkpoint._policy_bytes_relative)
+        readers = [checkpoint_policy._policy_bytes_checked]
+        if checkpoint_policy.DESCRIPTOR_RELATIVE:
+            readers.append(checkpoint_policy._policy_bytes_relative)
         self.policy.unlink()
         for reader in readers:
             with self.subTest(reader=reader.__name__, policy="absent"):
@@ -3424,7 +3426,7 @@ class CheckedPolicyRead(PolicyRoot):
     """
 
     def test_positive_reads_the_policy_bytes(self):
-        self.assertEqual(checkpoint._policy_bytes_checked(self.root), json.dumps(CONFIG).encode())
+        self.assertEqual(checkpoint_policy._policy_bytes_checked(self.root), json.dumps(CONFIG).encode())
 
     def test_negative_links_and_misplaced_components_are_refused(self):
         outside = self.root / "outside.json"
@@ -3432,31 +3434,31 @@ class CheckedPolicyRead(PolicyRoot):
         self.policy.unlink()
         self.policy.symlink_to(outside)
         with self.assertRaises(OSError):
-            checkpoint._policy_bytes_checked(self.root)
+            checkpoint_policy._policy_bytes_checked(self.root)
         self.policy.unlink()
         relocated = self.root / "relocated"
         self.agent.rename(relocated)
         self.agent.symlink_to(relocated, target_is_directory=True)
         with self.assertRaises(OSError):
-            checkpoint._policy_bytes_checked(self.root)
+            checkpoint_policy._policy_bytes_checked(self.root)
         self.agent.unlink()
         self.agent.write_text("not a directory")
         with self.assertRaises(NotADirectoryError):
-            checkpoint._policy_bytes_checked(self.root)
+            checkpoint_policy._policy_bytes_checked(self.root)
 
     def test_boundary_absence_size_and_replacement(self):
         self.policy.write_bytes(b" " * checkpoint.MAX_OUTPUT)
-        self.assertEqual(len(checkpoint._policy_bytes_checked(self.root)), checkpoint.MAX_OUTPUT)
+        self.assertEqual(len(checkpoint_policy._policy_bytes_checked(self.root)), checkpoint.MAX_OUTPUT)
         self.policy.write_bytes(b" " * (checkpoint.MAX_OUTPUT + 1))
         with self.assertRaisesRegex(checkpoint.CheckpointError, "regular file"):
-            checkpoint._policy_bytes_checked(self.root)
+            checkpoint_policy._policy_bytes_checked(self.root)
         other = os.stat(self.root)
-        with mock.patch.object(checkpoint.os, "fstat", return_value=other):
+        with mock.patch.object(checkpoint_base.os, "fstat", return_value=other):
             with self.assertRaisesRegex(checkpoint.CheckpointError, "replaced"):
-                checkpoint._policy_bytes_checked(self.root)
+                checkpoint_policy._policy_bytes_checked(self.root)
         self.policy.unlink()
-        self.assertIsNone(checkpoint._policy_bytes_checked(self.root))
-        self.assertIsNone(checkpoint._policy_bytes_checked(self.root / "absent"))
+        self.assertIsNone(checkpoint_policy._policy_bytes_checked(self.root))
+        self.assertIsNone(checkpoint_policy._policy_bytes_checked(self.root / "absent"))
 
 
 # The statements that set the time limit of the worktree listing, as source. A change to one of them shows
@@ -3488,9 +3490,15 @@ LISTING_NAMES = {
 }
 
 
+def bundle_source(family):
+    """Return the text of the script family names, followed by the text of its modules."""
+    texts = [(Path(__file__).parent / f"{name}.py").read_text(encoding="utf-8") for name in FAMILIES[family]]
+    return "\n".join(texts)
+
+
 def listing_limit(planner, shared):
-    """Read `LISTING_LIMIT` off the source of checkpoint.py and common.py. A statement counts with the innermost
-    function around it; `rebound` names a function on the path that sets one of its limit names again."""
+    """Read `LISTING_LIMIT` off the sources of checkpoint.py and common.py with their modules. A
+    statement counts with the innermost function around it; `rebound` names a function on the path that sets one of its limit names again."""
     found = {key: [] for key in LISTING_LIMIT}
     for source in (planner, shared):
         tree = ast.parse(source)
@@ -3525,8 +3533,8 @@ def listing_limit(planner, shared):
 class ListingLimit(unittest.TestCase):
     """The stop listing takes the shared deadline and no limit of its own at the places `LISTING_LIMIT` names."""
 
-    planner = (Path(__file__).parent / "checkpoint.py").read_text(encoding="utf-8")
-    shared = (Path(__file__).parent / "common.py").read_text(encoding="utf-8")
+    planner = bundle_source("checkpoint")
+    shared = bundle_source("common")
 
     def test_listing_takes_the_shared_deadline_alone(self):
         """Positive: the shipped scripts hold the one path of the limit."""
@@ -3572,6 +3580,79 @@ MINIMAL_PYTHON_MODULES = frozenset(
 )
 
 
+def facade_patches(source):
+    """Return "line: call" of every mock.patch in source that names a global of a bundle module.
+
+    Such a patch reaches one module. `patched` reaches each one that reads the name, and refuses
+    a name none reads."""
+    modules = {name for family in FAMILIES.values() for name in family}
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Call) or not node.args:
+            continue
+        call, target = ast.unparse(node.func), node.args[0]
+        if call.endswith("patch.object") or call in ("setattr", "mock.patch.multiple"):
+            single = isinstance(target, ast.Name) and target.id in modules
+        else:
+            parts = str(target.value).split(".") if isinstance(target, ast.Constant) else []
+            single = call.endswith("patch") and len(parts) == 2 and parts[0] in modules
+        if single:
+            found.append(f"{node.lineno}: {ast.unparse(node)}")
+    return found
+
+
+class BundlePatch(unittest.TestCase):
+    """A test replaces a name of the checkpoint scripts where their code reads it."""
+
+    def test_the_suites_patch_no_single_bundle_module(self):
+        """Positive: every suite that patches the scripts does so through `patched`."""
+        for path in (
+            Path(__file__),
+            Path(__file__).with_name("test_hooks.py"),
+            Path(__file__).with_name("test_spelling.py"),
+        ):
+            with self.subTest(suite=path.name):
+                self.assertEqual(facade_patches(path.read_text(encoding="utf-8")), [])
+
+    def test_a_patch_on_one_module_is_found(self):
+        """Negative: each form that binds a global of one bundle module is reported. Boundary: a
+        patch on a module the scripts share with everyone, as common.os.replace, is not."""
+        for planted in (
+            'mock.patch.object(common, "run_bounded")',
+            'mock.patch.object(checkpoint_base, "_git", return_value=b"")',
+            'mock.patch("common.git")',
+            'setattr(checkpoint, "_run", None)',
+        ):
+            with self.subTest(planted=planted):
+                self.assertEqual(facade_patches(planted), ["1: " + ast.unparse(ast.parse(planted))])
+        self.assertEqual(facade_patches('mock.patch.object(common.os, "replace")'), [])
+        self.assertEqual(facade_patches('mock.patch("common.os.replace")'), [])
+
+    def test_patched_reaches_every_reader_and_restores_it(self):
+        """Positive: all modules that read a name see the one replacement, and get their own back."""
+        modules = readers("checkpoint", "_git")
+        self.assertGreater(len(modules), 1)
+        shipped = checkpoint_base._git
+        with patched("checkpoint", "_git", return_value=b"x") as replacement:
+            self.assertTrue(all(module._git is replacement for module in modules))
+        self.assertTrue(all(module._git is shipped for module in modules))
+
+    def test_patched_reaches_a_name_read_as_an_attribute(self):
+        """Boundary: common.py only hands CHECKPOINT_GRACE on, but the checkpoint modules read
+        it there, so its binding is replaced beside the one common_session.py reads."""
+        with patched("common", "CHECKPOINT_GRACE", 7):
+            self.assertEqual((common.CHECKPOINT_GRACE, common_session.CHECKPOINT_GRACE), (7, 7))
+        self.assertNotEqual(common.CHECKPOINT_GRACE, 7)
+
+    def test_patched_refuses_a_name_no_module_reads(self):
+        """Negative: a name the scripts only hand on, or do not have, cannot be replaced."""
+        with self.assertRaisesRegex(AssertionError, "reads no_such_name"):
+            with patched("common", "no_such_name"):
+                self.fail("the patch was applied")
+        self.assertTrue(hasattr(common_process, "run_bounded"))
+        self.assertNotIn(common_process, readers("common", "run_bounded"))
+
+
 class MinimalPythonBundle(unittest.TestCase):
     """The checkpoint bundle imports only modules python3-minimal provides, and runs its checks
     in parallel without concurrent.futures."""
@@ -3600,10 +3681,10 @@ class MinimalPythonBundle(unittest.TestCase):
                 found |= {alias.name.split(".")[0] for alias in node.names}
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
                 found.add(node.module.split(".")[0])
-        return found - {"checkpoint", "common"}
+        return found - set(FAMILIES["checkpoint"]) - set(FAMILIES["common"])
 
     def test_bundle_imports_only_minimal_python_modules(self):
-        for name in ("checkpoint.py", "common.py"):
+        for name in (f"{module}.py" for family in FAMILIES.values() for module in family):
             with self.subTest(name=name):
                 extra = self.bundle_imports(name) - MINIMAL_PYTHON_MODULES
                 self.assertFalse(extra, f"{name} imports modules python3-minimal lacks: {sorted(extra)}")
@@ -3631,9 +3712,9 @@ class MinimalPythonBundle(unittest.TestCase):
             return value * 2
 
         items = list(range(25))
-        self.assertEqual(checkpoint._ordered_map(double, items), [value * 2 for value in items])
-        self.assertLessEqual(len(set(seen)), checkpoint.WORKTREE_CHECK_WORKERS)
-        self.assertEqual(checkpoint._ordered_map(double, []), [])
+        self.assertEqual(checkpoint_landed._ordered_map(double, items), [value * 2 for value in items])
+        self.assertLessEqual(len(set(seen)), checkpoint_base.WORKTREE_CHECK_WORKERS)
+        self.assertEqual(checkpoint_landed._ordered_map(double, []), [])
 
     def test_ordered_map_raises_the_first_failure(self):
         def fail_on_three(value):
@@ -3642,7 +3723,7 @@ class MinimalPythonBundle(unittest.TestCase):
             return value
 
         with self.assertRaisesRegex(ValueError, "three"):
-            checkpoint._ordered_map(fail_on_three, list(range(6)))
+            checkpoint_landed._ordered_map(fail_on_three, list(range(6)))
 
 
 class CapturedResult(unittest.TestCase):
@@ -3688,20 +3769,20 @@ class ThreadedBoundedOutput(unittest.TestCase):
     def test_positive_collects_both_streams(self):
         """Keep stdout and stderr distinct when both fit the limit."""
         process = self.start("import os; os.write(1, b'pass'); os.write(2, b'note')")
-        self.assertEqual(common._bounded_output_threaded(process, 10, 8), (b"pass", b"note"))
+        self.assertEqual(common_process._bounded_output_threaded(process, 10, 8), (b"pass", b"note"))
 
     def test_negative_limit_and_deadline_are_raised_while_running(self):
         process = self.start("import os, time; os.write(1, b'x' * 4096); time.sleep(30)")
         with self.assertRaisesRegex(common.HookError, "byte limit"):
-            common._bounded_output_threaded(process, 10, 1024)
+            common_process._bounded_output_threaded(process, 10, 1024)
         process = self.start("import time; time.sleep(30)")
         with self.assertRaisesRegex(common.HookError, "timed out"):
-            common._bounded_output_threaded(process, 0.2, 1024)
+            common_process._bounded_output_threaded(process, 0.2, 1024)
 
     def test_boundary_output_exactly_at_the_limit_is_accepted(self):
         """Accept two streams that together fill the output limit exactly."""
         process = self.start("import os; os.write(1, b'x' * 512); os.write(2, b'y' * 512)")
-        self.assertEqual(common._bounded_output_threaded(process, 10, 1024), (b"x" * 512, b"y" * 512))
+        self.assertEqual(common_process._bounded_output_threaded(process, 10, 1024), (b"x" * 512, b"y" * 512))
 
 
 if __name__ == "__main__":

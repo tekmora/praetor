@@ -1961,7 +1961,7 @@ stop check runs, and no separate switch exists. Fixtures for every case and clie
 `internal/agenthook/stop_question_test.go`.
 
 The Go post-tool and stop hooks reuse the Python adapter's session recorder through
-`checkpoint.py --prepare-session`. The shared helpers in `common.py` hash the
+`checkpoint.py --prepare-session`. The shared helpers in `common_session.py` hash the
 payload's session ID to the first 16 hexadecimal SHA-256 characters, record touched
 linked worktrees under the Git common directory (one marker file each, and a bounded
 JSON list for earlier releases), and return only that hash. Go passes it as `PRAETOR_CHECKPOINT_SESSION`

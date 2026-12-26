@@ -19,7 +19,7 @@ import (
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
-// The session records that .config/lefthook/scripts/common.py writes below the Git common
+// The session records that .config/lefthook/scripts/common_session.py writes below the Git common
 // directory, and its bounds on them.
 const (
 	checkpointSessionsDir = "praetor-checkpoint/sessions"

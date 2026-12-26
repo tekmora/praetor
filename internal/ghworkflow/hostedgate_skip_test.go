@@ -90,7 +90,7 @@ func TestRenderDraftSkipNegative(t *testing.T) {
 
 // Boundary: the result job's draft step prints the error annotation the checkpoint planner reads
 // as draft pending, with exactly the title and message of the fail-closed draft step, so a draft
-// reads as draft pending in either shape (.config/lefthook/scripts/checkpoint.py).
+// reads as draft pending in either shape (.config/lefthook/scripts/checkpoint_publication.py).
 func TestRenderDraftSkip_Boundary_CarriesTheDraftMarker(t *testing.T) {
 	rendered, _, err := RenderDraftSkip(hostedGateFixture)
 	if err != nil {

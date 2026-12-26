@@ -1,32 +1,32 @@
 == empty
 gitignore ok "# BEGIN praetor private artifacts (praetorctl adopt)\n.workingdir/\n.workingdir2/\n/.standards/worktrees/\n/.agents/mcp_config.json\n/.standards/cache/\n/.claude/settings.local.json\n/.standards-receipt.json\n/.codacy/\n.github/instructions/codacy.instructions.md\n.cursor/rules/codacy.mdc\n# END praetor private artifacts\n"
-formatter documentation=true ok 2491 bytes sha256:92bd9f9588431146166cf8d6df6ad5195915feedb397c5a077165888161faeca
+formatter documentation=true ok 2900 bytes sha256:3b116864954e1c5fde4ed808bef8c1bf186e484345e9b9ac2f67bb5f813c9df8
 verify formatter documentation=true error .prettierignore managed artifact block is stale
-formatter documentation=false ok 1642 bytes sha256:a04ff63fb9cc387d026567d23b4a66a2e23d1fc0b51a9b7eeb7349ab6bd8754e
+formatter documentation=false ok 2051 bytes sha256:64d0444d77e5b5733cf22e406067b301d7cc22d7642fa84a6955bb64ac508acf
 verify formatter documentation=false error .prettierignore managed artifact block is stale
 == operator text
 gitignore ok "dist/\ncoverage/\n\n# BEGIN praetor private artifacts (praetorctl adopt)\n.workingdir/\n.workingdir2/\n/.standards/worktrees/\n/.agents/mcp_config.json\n/.standards/cache/\n/.claude/settings.local.json\n/.standards-receipt.json\n/.codacy/\n.github/instructions/codacy.instructions.md\n.cursor/rules/codacy.mdc\n# END praetor private artifacts\n"
-formatter documentation=true ok 2508 bytes sha256:6d3e67cdd2ab1d9988ddec02d72d9094a5883b25f43620ce0189af8465f303e2
+formatter documentation=true ok 2917 bytes sha256:ff8c330a9ee2496f8eaa7e1a4a4fab06fe8cf5ab5e617937e2f971321a92ad67
 verify formatter documentation=true error .prettierignore managed artifact block is stale
-formatter documentation=false ok 1659 bytes sha256:7c707f07e7d5f564e36053c32c1e205724ab3594d1b6c9dd7591cc3252eb2f01
+formatter documentation=false ok 2068 bytes sha256:ba80030f4fab5cee662fe5d44f6fdf981c8d7ccecbd5e7790932f9662de1096e
 verify formatter documentation=false error .prettierignore managed artifact block is stale
 == operator text without final newline
 gitignore ok "dist/\n\n# BEGIN praetor private artifacts (praetorctl adopt)\n.workingdir/\n.workingdir2/\n/.standards/worktrees/\n/.agents/mcp_config.json\n/.standards/cache/\n/.claude/settings.local.json\n/.standards-receipt.json\n/.codacy/\n.github/instructions/codacy.instructions.md\n.cursor/rules/codacy.mdc\n# END praetor private artifacts\n"
-formatter documentation=true ok 2498 bytes sha256:fb72d65b2fb2f67dc3c3f521512eb34a478e0e10e06529a7cdfefc132bb3e261
+formatter documentation=true ok 2907 bytes sha256:5e30293994e39a6e67dc16977a8dee09148e583825257281fbd81bd1ddec74d4
 verify formatter documentation=true error .prettierignore managed artifact block is stale
-formatter documentation=false ok 1649 bytes sha256:08b5194cbea1e4cc06041ce0bb06f203395d816e21067bf25433118b5ecc8c95
+formatter documentation=false ok 2058 bytes sha256:9cb0663d98b16581496ca57d4704c25c49179202e9c1a844c4bbefb4fb701b99
 verify formatter documentation=false error .prettierignore managed artifact block is stale
 == blank lines only
 gitignore ok "# BEGIN praetor private artifacts (praetorctl adopt)\n.workingdir/\n.workingdir2/\n/.standards/worktrees/\n/.agents/mcp_config.json\n/.standards/cache/\n/.claude/settings.local.json\n/.standards-receipt.json\n/.codacy/\n.github/instructions/codacy.instructions.md\n.cursor/rules/codacy.mdc\n# END praetor private artifacts\n"
-formatter documentation=true ok 2491 bytes sha256:92bd9f9588431146166cf8d6df6ad5195915feedb397c5a077165888161faeca
+formatter documentation=true ok 2900 bytes sha256:3b116864954e1c5fde4ed808bef8c1bf186e484345e9b9ac2f67bb5f813c9df8
 verify formatter documentation=true error .prettierignore managed artifact block is stale
-formatter documentation=false ok 1642 bytes sha256:a04ff63fb9cc387d026567d23b4a66a2e23d1fc0b51a9b7eeb7349ab6bd8754e
+formatter documentation=false ok 2051 bytes sha256:64d0444d77e5b5733cf22e406067b301d7cc22d7642fa84a6955bb64ac508acf
 verify formatter documentation=false error .prettierignore managed artifact block is stale
 == CRLF
 gitignore ok "dist/\r\ncoverage/\r\n\r\n# BEGIN praetor private artifacts (praetorctl adopt)\r\n.workingdir/\r\n.workingdir2/\r\n/.standards/worktrees/\r\n/.agents/mcp_config.json\r\n/.standards/cache/\r\n/.claude/settings.local.json\r\n/.standards-receipt.json\r\n/.codacy/\r\n.github/instructions/codacy.instructions.md\r\n.cursor/rules/codacy.mdc\r\n# END praetor private artifacts\r\n"
-formatter documentation=true ok 2596 bytes sha256:3ce25d7e7bea96bc5c893616811bba92a4896be6344709a22a7500cdbd8852c8
+formatter documentation=true ok 3014 bytes sha256:3d55562b0dfbf76229ea629145d365abc41f0376d9e03cce5badac8cedf0741c
 verify formatter documentation=true error .prettierignore managed artifact block is stale
-formatter documentation=false ok 1724 bytes sha256:30b87bafbbf0afd036aff0959e15c08e41a5844d6e159002e970ef1c6d632fe1
+formatter documentation=false ok 2142 bytes sha256:57f0f4d02da78b8bc02452499bbf6dbef05fca0b7a0df0aa1ff44162607cf969
 verify formatter documentation=false error .prettierignore managed artifact block is stale
 == mixed endings
 gitignore error .gitignore line endings are inconsistent: text contains mixed LF and CRLF line endings
@@ -36,69 +36,69 @@ formatter documentation=false error .prettierignore line endings are inconsisten
 verify formatter documentation=false error .prettierignore line endings are inconsistent: text contains mixed LF and CRLF line endings
 == legacy unmarked rule
 gitignore ok "node_modules/\n/.workingdir/\n/.workingdir2/\n\n# BEGIN praetor private artifacts (praetorctl adopt)\n.workingdir/\n.workingdir2/\n/.standards/worktrees/\n/.agents/mcp_config.json\n/.standards/cache/\n/.claude/settings.local.json\n/.standards-receipt.json\n/.codacy/\n.github/instructions/codacy.instructions.md\n.cursor/rules/codacy.mdc\n# END praetor private artifacts\n"
-formatter documentation=true ok 2535 bytes sha256:03beed0dfdc7603cdf67f62e34ab1d998cdfb53cd06731577a19f45600f940df
+formatter documentation=true ok 2944 bytes sha256:b639de3e942ed31cfa846fa1027f24025f79ff22ff95e332daa7110935623874
 verify formatter documentation=true error .prettierignore managed artifact block is stale
-formatter documentation=false ok 1686 bytes sha256:cf5e68852443f4360b284a7413f295ad35a83b95302aae6a2fc17f6ed12b62fb
+formatter documentation=false ok 2095 bytes sha256:9bb8fc6f55d13494aacb2c7edf15dd9b80e9276534a4bad29c5939acff8460e5
 verify formatter documentation=false error .prettierignore managed artifact block is stale
 == git block alone
 gitignore ok "# BEGIN praetor private artifacts (praetorctl adopt)\n.workingdir/\n.workingdir2/\n/.standards/worktrees/\n/.agents/mcp_config.json\n/.standards/cache/\n/.claude/settings.local.json\n/.standards-receipt.json\n/.codacy/\n.github/instructions/codacy.instructions.md\n.cursor/rules/codacy.mdc\n# END praetor private artifacts\n"
-formatter documentation=true ok 2804 bytes sha256:85f38ca65e40f869389ebfbe0b321e08eac61c078ea5e3488288c56b20b267b9
+formatter documentation=true ok 3213 bytes sha256:22a7a5888aca473e15128496bae5e2457c0dc60b7bc5e84213bf361b9efb41ee
 verify formatter documentation=true error .prettierignore managed artifact block is stale
-formatter documentation=false ok 1955 bytes sha256:32ab29c3a860cf66f3114a106f660c6e82d88147b173e74de1e046cfe5d1845c
+formatter documentation=false ok 2364 bytes sha256:ea59765c1aa9697351b2bfe456ecc16301d1947a72151b8539023d731cafd541
 verify formatter documentation=false error .prettierignore managed artifact block is stale
 == formatter block alone
-gitignore ok 2804 bytes sha256:99401ed9b490f8c9b24b84c3e5252477b926b60707a01b2fdde5e7d8c2f6ca38
-formatter documentation=true ok 2491 bytes sha256:92bd9f9588431146166cf8d6df6ad5195915feedb397c5a077165888161faeca
+gitignore ok 3213 bytes sha256:a27203ec1058e8a40acc79ae44cbcbcc2078cf1b790acfc774210fd6fa25b3ff
+formatter documentation=true ok 2900 bytes sha256:3b116864954e1c5fde4ed808bef8c1bf186e484345e9b9ac2f67bb5f813c9df8
 verify formatter documentation=true ok ""
-formatter documentation=false ok 1642 bytes sha256:a04ff63fb9cc387d026567d23b4a66a2e23d1fc0b51a9b7eeb7349ab6bd8754e
+formatter documentation=false ok 2051 bytes sha256:64d0444d77e5b5733cf22e406067b301d7cc22d7642fa84a6955bb64ac508acf
 verify formatter documentation=false error .prettierignore managed artifact block is stale
 == operator text above formatter block
-gitignore ok 2811 bytes sha256:6ecbbcfb23107db068f40346f771313e7aacb4e88f1b450409cf4d4a51ec90d3
-formatter documentation=true ok 2498 bytes sha256:fb72d65b2fb2f67dc3c3f521512eb34a478e0e10e06529a7cdfefc132bb3e261
+gitignore ok 3220 bytes sha256:8a2452dbd786a8b60cc65ea985305780d6ff10ed4ee9f1cc2b0f96b5327b776d
+formatter documentation=true ok 2907 bytes sha256:5e30293994e39a6e67dc16977a8dee09148e583825257281fbd81bd1ddec74d4
 verify formatter documentation=true ok ""
-formatter documentation=false ok 1649 bytes sha256:08b5194cbea1e4cc06041ce0bb06f203395d816e21067bf25433118b5ecc8c95
+formatter documentation=false ok 2058 bytes sha256:9cb0663d98b16581496ca57d4704c25c49179202e9c1a844c4bbefb4fb701b99
 verify formatter documentation=false error .prettierignore managed artifact block is stale
 == git block mid file
 gitignore ok "a/\nb/\n\n# BEGIN praetor private artifacts (praetorctl adopt)\n.workingdir/\n.workingdir2/\n/.standards/worktrees/\n/.agents/mcp_config.json\n/.standards/cache/\n/.claude/settings.local.json\n/.standards-receipt.json\n/.codacy/\n.github/instructions/codacy.instructions.md\n.cursor/rules/codacy.mdc\n# END praetor private artifacts\n"
-formatter documentation=true ok 2810 bytes sha256:7b6c6221530230a23a70606b522d16185cf9686ac2d91a28c24ed7d10c0f065d
+formatter documentation=true ok 3219 bytes sha256:df5aaa5ea59c5c189e5ef382261be295fe4c9bdf5253536a0a144274631b93ca
 verify formatter documentation=true error .prettierignore managed artifact block is stale
-formatter documentation=false ok 1961 bytes sha256:b1afa04199f0f2f88543101e89319991b86b11a394764451cf2a36413c0e36b1
+formatter documentation=false ok 2370 bytes sha256:fbcf43f7802bd725881f694ce8ea80ede4deda182319aeda961625e33d0513b6
 verify formatter documentation=false error .prettierignore managed artifact block is stale
 == formatter block mid file
-gitignore ok 2810 bytes sha256:350ee8b22c4795d08677ecc0e59a742bbf68d3f3615868c1359f54952ec38832
-formatter documentation=true ok 2498 bytes sha256:d3ca57e819e2578398e5f743ff29de3e345f0174d9118ca66ea26ce52a0685b0
+gitignore ok 3219 bytes sha256:4a1579c5f380bb5d00a1a587e896e3d7b2608a3f2e7ec05fa4a32ee1eca6ab6b
+formatter documentation=true ok 2907 bytes sha256:a00d14c1155b7f3030c86f6a1e38db430ba0c0f9c77846297332d18bc8726eee
 verify formatter documentation=true error .prettierignore managed artifact block is stale
-formatter documentation=false ok 1649 bytes sha256:20f2eee7ce74488346c78a56cb85185c860659108e0aa9edd539ce938e143372
+formatter documentation=false ok 2058 bytes sha256:e5bff31622e4b9f881a20602193f214c8968592d4bac3e86710f89757721f97f
 verify formatter documentation=false error .prettierignore managed artifact block is stale
 == git block twice
 gitignore error .gitignore contains duplicate managed markers
-formatter documentation=true ok 3116 bytes sha256:31353a838f0baf009e9ddd14ef33a2c1b63be6e7a934f65d0231eecd898bba4d
+formatter documentation=true ok 3525 bytes sha256:22aee374ab6c9353637416fc966136ebe33f26ccd8b754e106b8f0dfd12fe52d
 verify formatter documentation=true error .prettierignore managed artifact block is stale
-formatter documentation=false ok 2267 bytes sha256:ffa826386120fe4dcb59ab39c16a329feb9ce6a3be3d2af7da83d7a1b343398e
+formatter documentation=false ok 2676 bytes sha256:07b7771262ab68e42c6b860e68be0a1d6a94520fa029e733586e88afebdffcf5
 verify formatter documentation=false error .prettierignore managed artifact block is stale
 == formatter block twice
-gitignore ok 5295 bytes sha256:cdbe851c808b81779bea2072a00735dee042e12f9970b90c0f368de07cd03a1a
+gitignore ok 6113 bytes sha256:b5a3bb3b3651038eef4d79056e918782f8fa2b384e5a047cd9862e47a9fcf979
 formatter documentation=true error .prettierignore contains duplicate or nested managed blocks
 verify formatter documentation=true error .prettierignore contains duplicate or nested managed blocks
 formatter documentation=false error .prettierignore contains duplicate or nested managed blocks
 verify formatter documentation=false error .prettierignore contains duplicate or nested managed blocks
 == git begin nested
 gitignore error .gitignore contains duplicate managed markers
-formatter documentation=true ok 2857 bytes sha256:a41e716c450bd34249ed6577482331e96b9da5622ff9c7adc9866ecdbcf94646
+formatter documentation=true ok 3266 bytes sha256:e4f9d33ae659839d709c07ddedc3938254065f69e3c16fb42b0c80034c897467
 verify formatter documentation=true error .prettierignore managed artifact block is stale
-formatter documentation=false ok 2008 bytes sha256:3cde531b162c099476df85249e0bb2a63ace584575b3a854fb964e76f348ff30
+formatter documentation=false ok 2417 bytes sha256:b922eee42601bc823f90a7428a04a012e5a1a140282fe7bd7c0df78583b2acb8
 verify formatter documentation=false error .prettierignore managed artifact block is stale
 == formatter begin nested
-gitignore ok 2857 bytes sha256:9e4e90daff6a5e15e9de381344ece046c8f85b037fe7f65eee4b726187714795
+gitignore ok 3266 bytes sha256:5edc038a5df658699464e7e14e8835459a59435f06e2c3e3bb4b375e9f3a714b
 formatter documentation=true error .prettierignore contains duplicate or nested managed blocks
 verify formatter documentation=true error .prettierignore contains duplicate or nested managed blocks
 formatter documentation=false error .prettierignore contains duplicate or nested managed blocks
 verify formatter documentation=false error .prettierignore contains duplicate or nested managed blocks
 == git unterminated
 gitignore error .gitignore contains an unterminated managed block
-formatter documentation=true ok 2551 bytes sha256:03641f88f6084b52637fd5aeef331abc305deb084763565a627ed0072a1b926d
+formatter documentation=true ok 2960 bytes sha256:d13820be435d289055ee23248589c0e6f18944ea10fe60bf95b58ef3d2c65e6f
 verify formatter documentation=true error .prettierignore managed artifact block is stale
-formatter documentation=false ok 1702 bytes sha256:290afcdf577c335eb779f77ff60cffa3c2c356dc57d1789c11c19ddcc6f417f1
+formatter documentation=false ok 2111 bytes sha256:4c33ad3b8710e9f0ded721dc9e3c84dc6a85f57dbb12aad4be9c3b395974d949
 verify formatter documentation=false error .prettierignore managed artifact block is stale
 == formatter unterminated
 gitignore ok "a/\n# BEGIN praetor-managed artifacts (praetorctl adopt)\nb/\n\n# BEGIN praetor private artifacts (praetorctl adopt)\n.workingdir/\n.workingdir2/\n/.standards/worktrees/\n/.agents/mcp_config.json\n/.standards/cache/\n/.claude/settings.local.json\n/.standards-receipt.json\n/.codacy/\n.github/instructions/codacy.instructions.md\n.cursor/rules/codacy.mdc\n# END praetor private artifacts\n"
@@ -108,9 +108,9 @@ formatter documentation=false error .prettierignore contains an unterminated man
 verify formatter documentation=false error .prettierignore contains an unterminated managed block
 == git unmatched end
 gitignore error .gitignore contains an unmatched managed end marker
-formatter documentation=true ok 2527 bytes sha256:01265d966c4f5b6459bdd8f8ef2f105f41d5f7fd3dc3f620192f39dd9ebef3a1
+formatter documentation=true ok 2936 bytes sha256:ef9a490a93f726bb626c16f5ddf5fa52dbc6340a833af21f0de3891277003aa0
 verify formatter documentation=true error .prettierignore managed artifact block is stale
-formatter documentation=false ok 1678 bytes sha256:efbc7a6903e8ecfd3d806d82d70e1bf82caf2b0169e65082de1c525ee7db4686
+formatter documentation=false ok 2087 bytes sha256:12927682b399d4edc909d370a004809bbf328396a359d849bd401ae1a3250f02
 verify formatter documentation=false error .prettierignore managed artifact block is stale
 == formatter unmatched end
 gitignore ok "a/\n# END praetor-managed artifacts\n\n# BEGIN praetor private artifacts (praetorctl adopt)\n.workingdir/\n.workingdir2/\n/.standards/worktrees/\n/.agents/mcp_config.json\n/.standards/cache/\n/.claude/settings.local.json\n/.standards-receipt.json\n/.codacy/\n.github/instructions/codacy.instructions.md\n.cursor/rules/codacy.mdc\n# END praetor private artifacts\n"
@@ -120,9 +120,9 @@ formatter documentation=false error .prettierignore contains an unmatched manage
 verify formatter documentation=false error .prettierignore contains an unmatched managed end marker
 == git indented marker
 gitignore error .gitignore contains a non-canonical managed marker at line 2
-formatter documentation=true ok 2550 bytes sha256:584bfbb61a9db3ef95e2658794457276648c1d0e953d9b81a7da08046167ee77
+formatter documentation=true ok 2959 bytes sha256:8a5961e83c27a51d9aa209486cf28ca6b76dcb5450f15465bed2f2620dbf5473
 verify formatter documentation=true error .prettierignore managed artifact block is stale
-formatter documentation=false ok 1701 bytes sha256:590bd2dccff771518ab2050e8cf9863662b8ec83f7006a0dc839e359363b4845
+formatter documentation=false ok 2110 bytes sha256:4025086cf2ba1f39fa4c3a2a9fb625d8590ad871ebbf9339d54cf50f678c0a55
 verify formatter documentation=false error .prettierignore managed artifact block is stale
 == formatter indented marker
 gitignore ok "a/\n# END praetor-managed artifacts \n\n# BEGIN praetor private artifacts (praetorctl adopt)\n.workingdir/\n.workingdir2/\n/.standards/worktrees/\n/.agents/mcp_config.json\n/.standards/cache/\n/.claude/settings.local.json\n/.standards-receipt.json\n/.codacy/\n.github/instructions/codacy.instructions.md\n.cursor/rules/codacy.mdc\n# END praetor private artifacts\n"
@@ -132,9 +132,9 @@ formatter documentation=false error .prettierignore contains a non-canonical man
 verify formatter documentation=false error .prettierignore contains a non-canonical managed marker at line 2
 == at line bound
 gitignore ok 8503 bytes sha256:5fa6d7202d243a9cadf6f9da4ea78d3707f6f3bb79af3526e943fbe80ffed075
-formatter documentation=true ok 10682 bytes sha256:da744e3be5620ee97b9ed4d315c6ef1f0802ac9968b38140fd567473e086d989
+formatter documentation=true ok 11091 bytes sha256:d01008d570bc7ee2327b0acc0310d06d626de9f4ab7b2c1ab075e2119010898a
 verify formatter documentation=true error .prettierignore managed artifact block is stale
-formatter documentation=false ok 9833 bytes sha256:955551c91255e039e230db59fe9fcc0787e64291cded480e113a51e2ec1103e0
+formatter documentation=false ok 10242 bytes sha256:0d2968ccab5c74b927e4b5bf7a03d0e0f37d90c4f915b851d8e3f8a92e6926cb
 verify formatter documentation=false error .prettierignore managed artifact block is stale
 == above line bound
 gitignore error .gitignore exceeds 4096 lines

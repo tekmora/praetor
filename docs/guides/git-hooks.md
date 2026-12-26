@@ -115,7 +115,7 @@ The linked-worktree scan gets up to 22 seconds within that deadline. It leaves 0
 for checkout stability and 0.5 seconds to report. Each deadline includes up to 0.05 seconds
 to stop a child and another 0.05 seconds to reap it; on Windows, where `taskkill.exe` has to
 start first, both are 0.5 seconds (`CHECKPOINT_GRACE`). A timeout names the step, the limit
-and up to four command words (`run_bounded` in `.config/lefthook/scripts/common.py`).
+and up to four command words (`run_bounded` in `.config/lefthook/scripts/common_process.py`).
 
 One `git worktree list --porcelain -z` supplies the scan. Within the 1 MiB output limit,
 the evaluator checks up to 1,024 entries. It counts and names unread worktrees when
@@ -140,12 +140,14 @@ invalid configured name and skips an invalid merged base. Any output or other ex
 means the check failed. Ref checks and reads ignore Git trace variables.
 The planner compares the ref names from `git ls-remote` byte for byte, including nonbreaking
 spaces. Each Git call that checks whether a change landed uses the remaining worktree budget.
-If time runs out, the worktree stays unfinished. See `_landed_by_pull_request` and
-`_remote_refs` in `.config/lefthook/scripts/checkpoint.py`.
+If time runs out, the worktree stays unfinished. See `_landed_by_pull_request`
+in `.config/lefthook/scripts/checkpoint_landed.py` and `_remote_refs` in
+`checkpoint_publication.py` beside it.
 
 `make verify-all` also runs `make hooks-lint` (`scripts/test_emitted_hook_lint.py`). It lints
-the Praetor-owned canonical hook sources: `.config/lefthook/scripts/checkpoint.py` and
-`common.py`, which adoption copies into a repository, and `.config/lefthook/praetor.yml`, the
+the Praetor-owned canonical hook sources: `.config/lefthook/scripts/checkpoint.py`,
+`common.py` and the modules both import ([below](#the-modules-of-the-checkpoint-scripts)), which
+adoption copies into a repository, and `.config/lefthook/praetor.yml`, the
 vendorable canonical policy. Adoption does not write `praetor.yml`; an adopter vendors it by
 hand with its scripts and extends it from their own `lefthook.yml`, as
 `.config/lefthook/README.md` describes. These files must pass the linters an adopter's own
@@ -159,7 +161,7 @@ Audit holds an adopter's copies byte-equal, so an adopter cannot fix a finding i
 held to black, flake8, yamllint, `ruff check` and `ruff format --check` (Python), gofmt, gofumpt
 and `go vet` (Go) and shellcheck (shell); the policy is in the script's docstring and in the
 [figures guide](figures.md#locked-assets-and-linters). The checkpoint scripts adoption copies are
-held to ruff S603 and S607 as well (`common.py` also to `RUF100` without `S`), with no
+held to ruff S603 and S607 as well (all but `checkpoint_landed.py` also to `RUF100` without `S`), with no
 configuration, as an adopter's rules read them, and to one program start with one Semgrep
 suppression on it ([below](#the-hook-scripts-themselves-run-on-windows)).
 
@@ -326,7 +328,7 @@ praetor hooks: hadolint is required (.config/lefthook/tool-floors.txt, any versi
 ```
 
 Each refusal keeps the requirement first and appends a `Restore:` line from the shared
-`missing_tool_line` helper in `.config/lefthook/scripts/common.py`. Its restore table covers
+`missing_tool_line` helper in `.config/lefthook/scripts/common_tools.py`. Its restore table covers
 linters without Go module pins:
 
 | Tool | Restore guidance |
@@ -446,7 +448,7 @@ themselves; see [agent hooks](agent-hooks.md).
 
 The `lefthook.yml` that `praetorctl adopt` writes starts its two checkpoint jobs through the
 same launcher. Adoption copies `.config/lefthook/python.sh` from the `--lock-source-root`
-bundle with the checkpoint scripts (`checkpointBundle` in `internal/adopt/checkpoint.go`), and
+bundle with the checkpoint scripts (`checkpointBundle` in `internal/adopt/checkpoint_modules.go`), and
 each job runs `sh .config/lefthook/python.sh -B .config/lefthook/scripts/checkpoint.py ...`
 (`lefthookPythonCommand` in `internal/adopt/hooks.go`).
 
@@ -463,6 +465,29 @@ on the next adoption from a source bundle, and the launcher is installed in the 
 (`TestAdopt_Boundary_Python3ByNameRenderingMigratesToTheLauncher`). A source root without the
 launcher installs no part of the bundle and enables no checkpoint job
 (`TestCheckpointLauncher_Negative_SourceWithoutItInstallsNothing`).
+
+### The modules of the checkpoint scripts
+
+`checkpoint.py` and `common.py` hold the entry points and import the rest from modules beside
+them. An adopter's Codacy reports a file of 500 lines of code or more, and an adopter cannot
+change a file Praetor writes, so every Python script adoption writes stays below that number
+(`TestRenderedPythonScriptsFitTheCeiling` in `internal/adopt/checkpoint_modules_test.go`, which
+also names the one script still waiting for its split).
+
+| Module | Holds |
+|---|---|
+| `common_tools.py` | the hook error and the restore line for a missing tool |
+| `common_process.py` | the one process start, its limits and how it is stopped |
+| `common_gitenv.py` | the environment a Git call gets |
+| `common_session.py` | which session touched which linked worktree |
+| `checkpoint_base.py` | the planner's bounded Git and forge calls |
+| `checkpoint_policy.py` | reading and checking the policy |
+| `checkpoint_tree.py` | the dirty state and the linked worktrees |
+| `checkpoint_landed.py` | whether a branch has landed |
+| `checkpoint_publication.py` | the remote, the pull request and its checks |
+
+Adoption installs all of them with the two scripts, each before the file that imports it
+(`checkpointBundle` in `internal/adopt/checkpoint_modules.go`).
 
 If adoption stops between script updates, the planner can report that `common.py` lacks
 `capture_result`. Resolve the original write error and rerun `praetorctl adopt` with the same
@@ -1001,7 +1026,9 @@ scripts belong to that vendored bundle and are never refreshed
 (`TestReconcileEvasionHook_Boundary_VendoredPriorKeptAndUnreadableUnverified`,
 `TestReconcileCheckpointBundle_Boundary_VendoredPriorScriptKept`,
 `TestAdopt_Boundary_CanonicalLefthookKeepsEarlierCheckpoint`). Adoption fills a missing
-`checkpoint.py` or `common.py` only if its partner is missing or matches the verified source.
+`checkpoint.py` or `common.py` only if its partner is missing or matches the verified source, and
+a module only beside scripts that import it and match that source
+(`TestVendoredModules_GapsAreFilledAndEditsKept`, `TestVendoredModules_NeededOneMissingIsRefused`).
 When the missing file would sit beside a different version, adoption refuses the
 installation before writing any bundle file. Restore both scripts from the same
 reviewed checkout and rerun adoption (`TestVendoredHelper_RefusesMixedPair`).
@@ -1150,7 +1177,7 @@ push rather than running the gate under a guessed bound. The deadline itself is 
 [adoption verification](adoption-verification.md#the-whole-runs-deadline).
 
 When that bound expires, or Ctrl-C interrupts the push, the hook stops the gate before it kills
-it. `stop_process_group` in [`common.py`](https://github.com/cordanaLLM/praetor/blob/main/.config/lefthook/scripts/common.py) sends the
+it. `stop_process_group` in [`common_process.py`](https://github.com/cordanaLLM/praetor/blob/main/.config/lefthook/scripts/common_process.py) sends the
 child's process group SIGTERM (SIGINT for Ctrl-C), waits up to `STOP_GRACE` (10 seconds) for every
 member to exit, and only then sends SIGKILL; a second Ctrl-C during the wait kills at once. A
 group id of 1 or less, a non-integer (a test double's pid reads as 1) or the hook's own group is
@@ -1188,7 +1215,7 @@ one-off setting cannot change the bytes a gate checks. Commit-time exports keep
 `GIT_INDEX_FILE`, `GIT_DIR` and `GIT_WORK_TREE` as Git set them, so
 `git commit -a` and `git commit -- <path>` are checked against the index they
 record, not the stale `.git/index`. Ref-backed snapshots use a fully clean
-environment. `.config/lefthook/scripts/common.py` (`index_env`, `clean_env`)
+environment. `.config/lefthook/scripts/common_gitenv.py` (`index_env`, `clean_env`)
 implements this, and `.config/lefthook/scripts/test_hooks.py` covers both paths.
 
 After reviewing and staging your work, run `praetorctl state sync .`, then
@@ -1579,7 +1606,7 @@ CLI had already started:
   3.14.0, a write to a child's stdin has no limit on Windows; that is `subprocess`, not the hook.
   The hook does not name a grandchild that survives this way; the error names the command that ran
   out of time.
-- **Stopping a bounded command that forked.** When a command exceeds a limit, `common.py`
+- **Stopping a bounded command that forked.** When a command exceeds a limit, `common_process.py`
   signals the whole process group on POSIX. If a child ignores the signal and holds the pipes
   open, the hook sends `SIGKILL` after the grace period
   (`test_term_ignoring_child_holds_pipes_until_killed` in `test_hooks.py`).
@@ -1602,15 +1629,15 @@ CLI had already started:
   If cleanup follows a `KeyboardInterrupt` or `SystemExit`, the hook re-raises the original
   exception. It adds the cleanup failure as a note to an interrupt, and writes it to stderr for
   an exit and on Python 3.10 (`test_interrupt_precedes_cleanup_failure`).
-- **One process start in the checkpoint scripts.** Every process `common.py` and `checkpoint.py`
-  start goes through `_start` in `common.py`, an argument list from tracked hook code with no
+- **One process start in the checkpoint scripts.** Every process `common.py`, `checkpoint.py` and
+  their modules start goes through `_start` in `common_process.py`, an argument list from tracked hook code with no
   shell. An adopter whose ruff selects the S rules reads S603 on that one call, which carries
   `# noqa: S603, E501, RUF100` with the date the engine's exceptions list records
   (`.standards.yaml`, rule `S603`), and S607 on none; including `RUF100` keeps the directive clean
   for an adopter whose ruff selects `RUF100` without `S`. Ruff reports another start under S603
   where its argument list is not made of literals alone, and under S607 where the path is partial.
   `scripts/test_emitted_hook_lint.py` holds the checkpoint scripts to S603 and S607, and
-  `common.py` to `RUF100`.
+  all but `checkpoint_landed.py` to `RUF100`.
 
   Semgrep's registry rule
   `python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit`

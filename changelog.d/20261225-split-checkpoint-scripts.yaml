@@ -1,0 +1,2 @@
+type: fixed
+title: 'The checkpoint scripts adoption writes are split into modules below 500 lines of code each, so an adopter''s Codacy no longer reports `checkpoint.py` and `common.py` for their size; adoption installs and refreshes the modules with them'

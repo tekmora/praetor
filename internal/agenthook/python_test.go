@@ -243,7 +243,7 @@ func TestCheckpointFailureReasonMarker(t *testing.T) {
 	}
 }
 
-// TestCheckpointCommandTimeout checks that common.py's run_bounded names the command and the limit
+// TestCheckpointCommandTimeout checks that common_process.py's run_bounded names the command and the limit
 // when a command outlives its timeout.
 func TestCheckpointCommandTimeout(t *testing.T) {
 	argv, err := ResolveInterpreter(os.Getenv, [][]string{{"python3"}, {"python"}})
@@ -253,28 +253,28 @@ func TestCheckpointCommandTimeout(t *testing.T) {
 	// Plain attribute swaps, no unittest: the gate's toolchain container ships a Python without it.
 	const script = `import sys
 sys.path.insert(0, sys.argv[1])
-import common
+import common_process
 args = [sys.executable, "-c", "import time; time.sleep(10)", "x" * 1000]
 def wait_expired(*_args, **_kwargs):
-    raise common.subprocess.TimeoutExpired(args, 0.001)
-original = common._bounded_output
+    raise common_process.subprocess.TimeoutExpired(args, 0.001)
+original = common_process._bounded_output
 for mode in ("native", "threaded", "wait"):
     target = original
     if mode == "threaded":
-        target = common._bounded_output_threaded
+        target = common_process._bounded_output_threaded
     if mode == "wait":
         target = wait_expired
-    common._bounded_output = target
+    common_process._bounded_output = target
     try:
-        common.run_bounded(args, timeout=0.1)
-    except common.HookError as error:
+        common_process.run_bounded(args, timeout=0.1)
+    except common_process.HookError as error:
         print(mode + ": " + str(error))
     else:
         raise SystemExit("sleeping command unexpectedly succeeded")
     finally:
-        common._bounded_output = original
+        common_process._bounded_output = original
 # Binary write: print() in text mode ends lines with CRLF on Windows, and run_bounded returns raw bytes.
-if common.run_bounded([sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'ok\\n')"], timeout=10) != b"ok\n":
+if common_process.run_bounded([sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'ok\\n')"], timeout=10) != b"ok\n":
     raise SystemExit("successful command changed")
 `
 	output, err := util.RunCommand(t.Context(), "", argv[0], "-B", "-c", script,

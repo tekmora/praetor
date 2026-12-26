@@ -8,7 +8,7 @@ import "syscall"
 // parent-death signal the command could inherit (command_parent_death_linux.go). A supervisor
 // that ends praetor with SIGKILL leaves its commands running, so the supervisors in this
 // repository send a catchable signal first and wait before they kill
-// (.config/lefthook/scripts/common.py stop_process_group).
+// (.config/lefthook/scripts/common_process.py stop_process_group).
 const parentDeathSignal syscall.Signal = 0
 
 // commandSysProcAttr starts a command as the leader of a process group of its own.

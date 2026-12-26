@@ -20,9 +20,18 @@ import (
 // an earlier release left behind. TestCurrentCheckpointDigests_Boundary_MatchShippedBundle
 // fails until a changed script is recorded in both.
 var currentCheckpointDigests = map[string]string{
-	checkpointScript:   "a7292df6ea8d0363a4e585c3fc3157024dec1d90bee3b996eb29c0f93780e385",
-	checkpointCommon:   "d8fb517d19de74031ef5e8d30dc30631931266185af6e22068c0f10b3465d968",
-	checkpointLauncher: "577b85ce8fa4eb90aae8fa84b251ed828315baf5a20f5f249e346b74f49df622",
+	checkpointScript:        "49402daddb0f98682d60de6a6be10a436dd265fded63289bab21b4de4f6543ff",
+	checkpointCommon:        "564d6b66ab96f0d0820344bbd2653c0474bffdfa0048099ce2fab6f2e4428fae",
+	checkpointLauncher:      "577b85ce8fa4eb90aae8fa84b251ed828315baf5a20f5f249e346b74f49df622",
+	checkpointCommonTools:   "87787d4467caf5d1a73306ae28fef921a8d27f8e2a7c303336ba17808869f49e",
+	checkpointCommonProcess: "3ebd3ae0c86effd79ee228fbe72e785f1293fabd2be98fd7ca2a9efb3a0fe1a4",
+	checkpointCommonGitenv:  "2633d97e2a94fe40fe3eaccc2ac7f2fa988cf262e7d179b7014589f48c9504d7",
+	checkpointCommonSession: "0672d8b9b8e3c159a7769aeb30c4b940b034210956d2132a617c0353884138d1",
+	checkpointBase:          "09803adff4514b181988522686566ee4108cebe6d4e303490014fcf05b90917f",
+	checkpointPolicyModule:  "25e5297c5cac2480eb3c42f5bac0e694aac21775d5c2e4c5793692584d694500",
+	checkpointTree:          "ff2b92cb3d517cfefd53d6a8e786f5d9330a9e051d11524995a12d8d90cebf08",
+	checkpointLanded:        "090424a9d0aa5a2074176e6f42f82a60bb59d9c675e0cc94dfef8f4006d289c1",
+	checkpointPublication:   "38f98be962919a3b10f41710aa9bc410b0c531e003d48cfb50e8f4323779403a",
 }
 
 // AuditCheckpointBundle returns one warning line per checkpoint bundle file of the repository
