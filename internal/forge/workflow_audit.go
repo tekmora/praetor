@@ -28,6 +28,10 @@ type WorkflowAccess struct {
 	MissingToken string
 }
 
+// noForgeLogin is the reason of a reader that found no token at all. An audit of a committed ruleset takes a call at a reviewed commit that it could
+// not read for that reason from the file, as it does offline (UnreadCalls). Every other reason of a reader stays a refusal.
+const noForgeLogin = "no forge token: set GITHUB_TOKEN or GH_TOKEN, or sign in with gh"
+
 // Open returns a driver or the reason the read was refused. A temporary login
 // refusal is a skip for live Actions checks, but cannot supply required contexts.
 func (a WorkflowAccess) Open(ctx context.Context) (driver *GitHubDriver, reason string, skipped bool) {
@@ -41,7 +45,7 @@ func (a WorkflowAccess) Open(ctx context.Context) (driver *GitHubDriver, reason 
 		return nil, "forge not read, skipped: gh refused the token read: " + refusal, true
 	case token == "":
 		if a.MissingToken == "" {
-			a.MissingToken = "no forge token: set GITHUB_TOKEN or GH_TOKEN, or sign in with gh"
+			a.MissingToken = noForgeLogin
 		}
 		return nil, a.MissingToken, false
 	default:
@@ -68,24 +72,30 @@ func UseWorkflowReader(open func(context.Context) (*GitHubDriver, string)) {
 	processReader.Store(&open)
 }
 
-// WorkflowOfflineError says that the required checks of a repository cannot be told offline: a job calls a workflow at a commit the engine does not
-// hold. A writer refuses. An audit of a committed ruleset takes the checks of that call from the ruleset and compares the rest (UnreadCalls).
-type WorkflowOfflineError struct{ Detail string }
+// WorkflowOfflineError says that the required checks of a repository cannot be told without a forge read that is not made: a job calls a workflow at a
+// commit the engine holds no mirror of, and the audit is offline or, at a reviewed commit, has no token. A writer refuses. An audit of a committed
+// ruleset takes the checks of that call from the ruleset and compares the rest (UnreadCalls).
+type WorkflowOfflineError struct {
+	Detail     string
+	noToken    bool   // the audit meant to read and found no token: a call the ruleset names no check of stays refused
+	unverified string // the call, when nobody reviewed its commit: the audit names it in a line of its own
+}
 
 // Error names the call and why it was not read.
 func (e *WorkflowOfflineError) Error() string { return e.Detail }
 
-// UnreadCalls lets an audit compare a committed ruleset offline although a job calls a workflow it may not read. The checks of such a call are those
-// the ruleset requires under the calling job's name ("<caller> / ..."). They are the only part taken from the file: every other part is rendered as
-// always and compared by ValidateRepositoryRuleset. One value serves one comparison.
+// UnreadCalls lets an audit compare a committed ruleset offline, or without a forge token, although a job calls a workflow it does not read. The
+// checks of such a call are those the ruleset requires under the calling job's name ("<caller> / ..."). They are the only part taken from the file:
+// every other part is rendered as always and compared by ValidateRepositoryRuleset. One value serves one comparison.
 type UnreadCalls struct {
-	committed []string     // status contexts the committed ruleset requires
-	taken     []string     // those accepted without a comparison
-	refusals  []string     // one per call not read
-	unmatched []string     // calling jobs under whose name the ruleset requires nothing
-	outside   []string     // checks required under the name of a call not read in a workflow a merge queue leaves out
-	unasked   []string     // one per such call
-	audit     *UnreadCalls // on a probe, the value it reports to
+	committed  []string     // status contexts the committed ruleset requires
+	taken      []string     // those accepted without a comparison
+	refusals   []string     // one per call not read
+	unmatched  []string     // calling jobs under whose name the ruleset requires nothing
+	unverified []string     // calls not read whose commit nobody reviewed
+	outside    []string     // checks required under the name of a call not read in a workflow a merge queue leaves out
+	unasked    []string     // one per such call
+	audit      *UnreadCalls // on a probe, the value it reports to
 }
 
 // NewUnreadCalls reads the checks of the committed ruleset. A document that cannot be read requires none, and Validate then refuses it.
@@ -102,10 +112,12 @@ func WithUnreadCalls(unread *UnreadCalls) ContextOption {
 	return func(o *contextOptions) { o.unread = unread }
 }
 
-// take returns, for a call refused offline, the committed checks under each job that makes it; on a probe it returns none and reports them to the
-// audit. Any other error stays an error.
+// take returns, for a call not read offline or for want of a token, the committed checks under each job that makes it; on a probe it returns none and
+// reports them to the audit. Without a token, a call of a job the ruleset names no check of keeps its refusal, in a workflow a merge queue leaves out
+// too. Any other error stays an error.
 func (u *UnreadCalls) take(callers []string, refusal error) ([]string, error) {
-	if _, offline := errors.AsType[*WorkflowOfflineError](refusal); u == nil || !offline {
+	unreadable, ok := errors.AsType[*WorkflowOfflineError](refusal)
+	if u == nil || !ok {
 		return nil, refusal
 	}
 	var found, unmatched []string
@@ -117,23 +129,45 @@ func (u *UnreadCalls) take(callers []string, refusal error) ([]string, error) {
 		}
 		found = appendNewContexts(found, under)
 	}
+	if unreadable.noToken && len(unmatched) > 0 {
+		return nil, refusal
+	}
 	if u.audit != nil {
-		u.audit.leaveOut(found, refusal)
+		u.audit.leaveOut(found, unreadable)
 		return nil, nil
 	}
+	u.name(unreadable)
 	u.refusals = appendNewContexts(u.refusals, []string{refusal.Error()})
 	u.unmatched = appendNewContexts(u.unmatched, unmatched)
 	u.taken = appendNewContexts(u.taken, found)
 	return found, nil
 }
 
-// leaveOut records the checks the ruleset requires under the name of a call not read in a workflow a merge queue leaves out, if there are any.
-func (u *UnreadCalls) leaveOut(checks []string, refusal error) {
+// leaveOut names a call not read in a workflow a merge queue leaves out when nobody reviewed its commit, and records the checks the ruleset requires
+// under its name, if there are any.
+func (u *UnreadCalls) leaveOut(checks []string, call *WorkflowOfflineError) {
+	u.name(call)
 	if len(checks) == 0 {
 		return
 	}
 	u.outside = appendNewContexts(u.outside, checks)
-	u.unasked = appendNewContexts(u.unasked, []string{refusal.Error()})
+	u.unasked = appendNewContexts(u.unasked, []string{call.Error()})
+}
+
+// name records a call not read whose commit nobody reviewed.
+func (u *UnreadCalls) name(call *WorkflowOfflineError) {
+	if call.unverified != "" {
+		u.unverified = appendNewContexts(u.unverified, []string{call.unverified})
+	}
+}
+
+// NotVerified names the calls not read at a commit nobody reviewed, "" when there is none. It is a line of its own beside NotCompared: an offline
+// audit passes such a call, and cannot tell its commit from one of a fork.
+func (u *UnreadCalls) NotVerified() string {
+	if u == nil || len(u.unverified) == 0 {
+		return ""
+	}
+	return commitNotVerified + ": " + strings.Join(u.unverified, "; ")
 }
 
 // probe is for the walk over the workflows a merge queue leaves out, whose checks become findings. A call not read gives none there: the checks

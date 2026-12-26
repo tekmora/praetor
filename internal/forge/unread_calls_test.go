@@ -28,13 +28,19 @@ func unreadCallWorkflow(name string) string {
 // compareOffline runs one offline comparison of the ruleset that lists checks with the workflows of root.
 func compareOffline(t *testing.T, root string, checks []string, opts ...ContextOption) (*UnreadCalls, error) {
 	t.Helper()
+	return compareUnread(WithOfflineWorkflowAudit(t.Context(), "--offline"), t, root, checks, opts...)
+}
+
+// compareUnread compares the ruleset that lists checks with the workflows of root under the audit of ctx, calls it does not read included.
+func compareUnread(ctx context.Context, t *testing.T, root string, checks []string, opts ...ContextOption) (*UnreadCalls, error) {
+	t.Helper()
 	policy := config.DefaultPolicy().BranchProtection
 	data, err := RenderRepositoryRuleset("main", policy, checks)
 	if err != nil {
 		t.Fatal(err)
 	}
 	unread := NewUnreadCalls(data)
-	contexts, err := RequiredStatusContexts(WithOfflineWorkflowAudit(t.Context(), "--offline"), root, append(opts, WithUnreadCalls(unread))...)
+	contexts, err := RequiredStatusContexts(ctx, root, append(opts, WithUnreadCalls(unread))...)
 	if err != nil {
 		return unread, err
 	}
@@ -138,13 +144,18 @@ func TestUnreadCallsKeepRepeatedChecks(t *testing.T) {
 }
 
 // TestUnreadCallsBehindAMergeQueue: a workflow the queue leaves out renders none of its checks, and its call costs nothing while the ruleset
-// requires none of them.
+// requires none of them; a call at a commit nobody reviewed is named all the same.
 func TestUnreadCallsBehindAMergeQueue(t *testing.T) {
 	root := triggerRepository(t, map[string]string{"ci.yml": unreadCallWorkflow("Licence"),
 		"gate.yml": "on: [pull_request, merge_group]\njobs:\n  gate:\n    name: Gate\n    runs-on: x\n    steps: [{run: make}]\n"})
 	unread, err := compareOffline(t, root, []string{"Gate"}, ForMergeQueue(true))
 	if err != nil || unread.NotCompared() != "" {
 		t.Fatalf("a call outside the queue counted as uncompared: %v, %q", err, unread.NotCompared())
+	}
+	queued := NewUnreadCalls([]byte(`{"rules":[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"Gate"}]}}]}`))
+	if _, err := MergeQueueFindings(WithOfflineWorkflowAudit(t.Context(), "--offline"), root, nil, WithUnreadCalls(queued)); err != nil ||
+		queued.NotCompared() != "" || !strings.HasPrefix(queued.NotVerified(), commitNotVerified) {
+		t.Fatalf("a call at a commit nobody reviewed is not named: %v, %q, %q", err, queued.NotCompared(), queued.NotVerified())
 	}
 }
 

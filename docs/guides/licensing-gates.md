@@ -117,11 +117,53 @@ skipped. Behind a merge queue, the check that a merge group reports every
 required check also leaves such a call out and names it in that line: another job of
 the same name may report the check (`TestQueueFindingsLeaveOutCallsNotRead`).
 The pre-commit hook audits offline, so such a call does not block a commit.
-The pre-push hook and the hosted check audit online and compare all of it.
+The pre-push hook and the hosted check audit online and compare all of it where
+they have a forge token.
+
+An online `praetorctl audit` or `standards_audit` without a forge token (no
+`GITHUB_TOKEN`, no `GH_TOKEN`, and a GitHub CLI that is absent or says it has no
+login) cannot read the commit, and without a read nobody can tell a commit of the
+workflow repository from one of a fork. It goes by the engine's list of reviewed
+commits (`reviewedWorkflowCommits` in `internal/forge/workflow_reviewed.go`), the
+commits whose file someone has read: each current pin, and the former licence pin
+`5a2700ef`.
+
+- A call at a reviewed commit that is no pin takes its checks from the ruleset file
+  and names them, the call and the missing token in the `[SKIP]` line
+  (`TestAuditHoristesWithoutToken`).
+- A call at any other commit is a finding, `commit not verified, needs token`,
+  whether or not the ruleset lists its check
+  (`TestAuditHoristesWithoutTokenRefusals`).
+- A call the ruleset names no check of is refused, in a workflow that a merge queue
+  leaves out too, and so is a repository without the ruleset file
+  (`TestUnreadCallsWithoutToken`, `TestUnreadCallsWithoutTokenBehindAMergeQueue`).
+
+For a repository that calls a shared workflow this means: at an engine pin, such as
+`e429c986` for the licence gate, it passes without a token. Moved past the engine's
+list before its engine is, it is red in a job without a token, until the engine lists
+the commit or the job gets one (`GH_TOKEN`). With a token the file is read, so a
+renamed job is reported (`TestAuditHoristesTokenFindsChangedName`). A `gh` that fails
+for another reason, such as an expired token, is not a missing token: its line is the
+refusal (`TestResolveAuthTokenRefusal_TempFailNamesTheReason`). Commands that write a
+ruleset refuse every unread call, a reviewed one too, so a repository still at
+`5a2700ef` needs a token to sync or adopt.
+
+An `--offline` audit passes a call at a commit nobody reviewed, as it cannot read any
+commit, and names it in a `[SKIP]` line of its own, `commit not verified, needs token`
+(`TestAuditHoristesOfflineNamesCommitsNotReviewed`, `TestUnreadCallsNameCommitsNotReviewed`).
+
+Praetor's own `renovate.json` raises the five pins to the head of `main`, as the
+callers' Renovate raises theirs (`TestRenovateRaisesTheWorkflowPins`). Renovate reads no
+job name. CI skips the test jobs on the bot's own pull request, so a step of the
+required `DCO 1.1 & REUSE Compliance Gate`, which runs there, checks that every pin is
+on the list (`TestPinnedWorkflowCommitsAreReviewed`,
+`TestComplianceRunsTheReviewedCommitTest`). It stays red until someone has read each
+raised file, carried its inputs and job names into the embedded definition and added
+the commit to the list.
 
 The file must require at least one check under each such job name, so that a removed
 status rule fails offline too. A job in a workflow that a merge queue leaves out needs
-none. A called workflow whose jobs all run conditionally
+none offline; without a token it needs one too. A called workflow whose jobs all run conditionally
 reports no required check, which an offline audit cannot tell from a removed rule: it
 fails there. None of the five workflows above has that shape at its engine pin.
 
