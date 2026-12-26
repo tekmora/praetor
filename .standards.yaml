@@ -1256,7 +1256,7 @@ register:
   sources:
     expected: 307
     not_applicable: 143
-    sha256: "sha256:bf14d9e2ed938570fabe00626d99c26a3a877df100b840f2f29066c35761d012"
+    sha256: "sha256:0111ee801f8b17f863f6954c28e2f88b3c735b256e024068f0005fdff7eda3c9"
     inputs:
       - path: ".paperclip/harness.json"
         surface: prompts
