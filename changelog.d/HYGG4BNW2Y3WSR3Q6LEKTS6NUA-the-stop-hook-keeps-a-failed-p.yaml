@@ -1,0 +1,2 @@
+type: fixed
+title: The stop hook keeps a failed pull request review read blocking until that pull request is read successfully, even when a later retry hits a GitHub rate limit.

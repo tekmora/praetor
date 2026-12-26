@@ -51,6 +51,7 @@ type stopReviewReadError struct {
 	err, diagnostic, joined error
 	limited                 *forge.ErrRateLimited
 	tries                   int
+	number                  int
 }
 
 type stopReviewResult struct {
@@ -183,8 +184,11 @@ func readStopReviews(ctx context.Context, reader forge.ReviewReader, repo string
 // readStopReviewsResult marks incomplete reads explicitly so they never replace a completed cache (#1894).
 func readStopReviewsResult(ctx, inventoryCtx context.Context, reader forge.ReviewReader, repo string, now time.Time) stopReviewResult {
 	prefix := fmt.Sprintf("Own pull request review inventory not read in %s: ", repo)
-	numbers, inventory := retryStopReviewRead(inventoryCtx, prefix, func(ctx context.Context) ([]int, error) {
-		return reader.OwnOpen(ctx, repo)
+	var numbers []int
+	inventory := retryStopReviewRead(inventoryCtx, prefix, nil, func(ctx context.Context) (map[int]forge.ReviewSnapshot, error) {
+		var err error
+		numbers, err = reader.OwnOpen(ctx, repo)
+		return nil, err
 	})
 	if inventory.class != reviewSuccess {
 		return stopReviewResult{read: inventory, verdict: inventory.diagnostic}
@@ -195,13 +199,13 @@ func readStopReviewsResult(ctx, inventoryCtx context.Context, reader forge.Revie
 	batchCtx, cancel := context.WithTimeout(ctx, stopReviewBatchBudget(len(numbers)))
 	defer cancel()
 	snapshots := make(map[int]forge.ReviewSnapshot, len(numbers))
-	_, batch := retryStopReviewRead(batchCtx, stopReviewBatchPrefix, func(ctx context.Context) (map[int]forge.ReviewSnapshot, error) {
+	batch := retryStopReviewRead(batchCtx, stopReviewBatchPrefix, numbers, func(ctx context.Context) (map[int]forge.ReviewSnapshot, error) {
 		latest, err := reader.ReadBatch(ctx, repo, numbers)
 		maps.Copy(snapshots, latest)
 		if err == nil {
 			err = ctx.Err()
 		}
-		return snapshots, err
+		return latest, err
 	})
 	if err := batchCtx.Err(); err != nil && batch.diagnostic.Outcome == Allow {
 		batch.diagnostic = mergeStopChecks(batch.diagnostic, Verdict{Outcome: Deny, Reason: stopReviewBatchPrefix + err.Error()})
@@ -222,17 +226,20 @@ const stopReviewBatchPrefix = "Own pull request review batch failed: "
 
 // walkStopReviewReadErrors carries each path's diagnostic and rate metadata to bounded leaves.
 // A false result means unchecked nodes remain.
-func walkStopReviewReadErrors(err error, visit func(stopReviewReadError)) bool {
+func walkStopReviewReadErrors(err error, missing []int, visit func(stopReviewReadError)) bool {
 	pending := []stopReviewReadError{{err: err}}
 	for checked := 0; checked < maxStopReviewReadErrors && len(pending) > 0; checked++ {
 		next := pending[0]
 		pending = pending[1:]
+		if checked > 0 {
+			missing = nil // Only the root join corresponds to the inventory.
+		}
 		if next.err == nil {
 			continue
 		}
 		if joined, ok := next.err.(interface{ Unwrap() []error }); ok {
 			var complete bool
-			pending, complete = appendStopReviewReadChildren(pending, next, joined.Unwrap())
+			pending, complete = appendStopReviewReadChildren(pending, next, joined.Unwrap(), missing)
 			if !complete {
 				return false
 			}
@@ -249,16 +256,17 @@ func walkStopReviewReadErrors(err error, visit func(stopReviewReadError)) bool {
 	return len(pending) == 0
 }
 
-// selectDiagnostic keeps the wrapper chain on this branch. Only a command exit
-// owns the command wrapper outside cleanup joins. Replace the embedded join with
-// that exit so the wrapper's PR name and stderr survive without sibling messages.
+// selectDiagnostic keeps the operation prefix for every branch of a cleanup
+// join. Only the command exit inherits stderr and rate metadata after the join.
 func (read *stopReviewReadError) selectDiagnostic() {
 	if read.joined != nil {
 		if _, exit := read.err.(interface{ ExitCode() int }); exit {
 			read.diagnostic = errors.New(strings.Replace(read.diagnostic.Error(), read.joined.Error(), read.err.Error(), 1))
 			return
 		}
-		read.diagnostic, read.joined, read.limited = nil, nil, nil
+		prefix, _, _ := strings.Cut(read.diagnostic.Error(), read.joined.Error())
+		read.diagnostic = errors.New(prefix + read.err.Error())
+		read.joined, read.limited = nil, nil
 	}
 	if read.diagnostic == nil {
 		read.diagnostic = read.err
@@ -269,15 +277,18 @@ func (read *stopReviewReadError) selectDiagnostic() {
 }
 
 // appendStopReviewReadChildren preserves path metadata while bounding joined-child expansion.
-func appendStopReviewReadChildren(pending []stopReviewReadError, parent stopReviewReadError, children []error) ([]stopReviewReadError, bool) {
+func appendStopReviewReadChildren(pending []stopReviewReadError, parent stopReviewReadError, children []error, missing []int) ([]stopReviewReadError, bool) {
 	if len(children) > maxStopReviewReadErrors-len(pending) {
 		return pending, false
 	}
 	if parent.diagnostic != nil && parent.joined == nil {
 		parent.joined = parent.err
 	}
-	for _, child := range children {
+	for i, child := range children {
 		next := parent
+		if len(missing) == len(children) {
+			next.number = missing[i]
+		}
 		next.err = child
 		pending = append(pending, next)
 	}
@@ -297,21 +308,34 @@ func stopReviewLeafFailure(read stopReviewReadError, class stopReviewReadClass, 
 		}
 		return Verdict{Outcome: Deny, Reason: prefix + reason}
 	}
+	return Verdict{Outcome: Allow, Notice: read.budgetNotice()}
+}
+
+// budgetNotice retains the affected operation beside the GitHub budget or refusal.
+func (read stopReviewReadError) budgetNotice() string {
 	limited := read.limited
-	var cause error = limited
-	if read.joined != nil {
-		cause = read.diagnostic
-	}
-	notice := "review inventory deferred: GitHub rate limited: " + cause.Error()
-	if limited.Bucket != "" && limited.Remaining != "" && limited.Limit != "" {
+	const prefix = "review inventory deferred: GitHub rate limited: "
+	if limited != nil && limited.Bucket != "" && limited.Remaining != "" && limited.Limit != "" {
 		reset := limited.Reset
 		if reset == "" {
 			reset = "unknown"
 		}
-		notice = fmt.Sprintf("review inventory deferred: %s %s of %s, reset %s",
-			limited.Bucket, limited.Remaining, limited.Limit, reset)
+		return fmt.Sprintf("review inventory deferred: %s %s of %s, reset %s%s",
+			limited.Bucket, limited.Remaining, limited.Limit, reset, read.budgetOperation())
 	}
-	return Verdict{Outcome: Allow, Notice: notice}
+	if limited == nil || read.joined != nil {
+		return prefix + read.diagnostic.Error()
+	}
+	return prefix + limited.Error() + read.budgetOperation()
+}
+
+// budgetOperation retains the PR path when the notice replaces a command with budget metadata.
+func (read stopReviewReadError) budgetOperation() string {
+	if read.number == 0 {
+		return ""
+	}
+	path, _, _ := strings.Cut(read.diagnostic.Error(), ": "+read.err.Error())
+	return " (" + path + ")"
 }
 
 // stopReviewBatchDenies retains known findings while the shared scanner tracks completeness (#1894).

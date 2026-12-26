@@ -1,11 +1,13 @@
 package forge
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -44,6 +46,8 @@ type ReviewSnapshot struct {
 
 // ReviewReader is shared by the background wait and stop evaluator.
 // ReadBatch returns complete thread snapshots by number; absent entries are unread.
+// Per-PR failures are joined in request order, one child for each absent entry.
+// A failure of the batch request itself has no per-PR children.
 type ReviewReader interface {
 	OwnOpen(context.Context, string) ([]int, error)
 	ReadBatch(context.Context, string, []int) (map[int]ReviewSnapshot, error)
@@ -94,9 +98,38 @@ func (r GHReviewReader) call(ctx context.Context, args ...string) ([]byte, error
 		result, err = util.RunCommandBytes(ctx, r.Dir, "gh", util.MaxCommandOutputBytes, args...)
 	}
 	if err != nil {
-		return nil, classifyGHError(fmt.Errorf("gh review read: %w: %s", err, util.BodyPreview(result.Stderr)), result.Stderr)
+		diagnostic := fmt.Errorf("gh review read: %w", err)
+		if preview := reviewErrorPreview(result.Stderr); preview != "" {
+			diagnostic = fmt.Errorf("gh review read: %w: %s", err, preview)
+		}
+		return nil, classifyGHError(diagnostic, result.Stderr)
 	}
 	return result.Stdout, nil
+}
+
+// ReviewKeyringLocked identifies the guard's unlock instructions on exit 75.
+const ReviewKeyringLocked = "gh_guard: keyring locked:"
+
+var reviewRateStatement = regexp.MustCompile(`(?i)api rate limit already exceeded|secondary rate limit`)
+
+// ReviewRateLimitStated distinguishes GitHub's explicit refusal from a local exit 75.
+func ReviewRateLimitStated(diagnostic string) bool {
+	return reviewRateStatement.MatchString(diagnostic)
+}
+
+// reviewErrorPreview keeps a refusal visible even after warnings fill the bounded preview.
+func reviewErrorPreview(stderr []byte) string {
+	if i := bytes.Index(stderr, []byte(ReviewKeyringLocked)); i >= 0 {
+		return util.BodyPreview(stderr[i:])
+	}
+	if match := reviewRateStatement.FindIndex(stderr); match != nil && match[1] > util.MaxErrorBodyPreview {
+		start := bytes.LastIndexByte(stderr[:match[0]], '\n') + 1
+		if match[1]-start > util.MaxErrorBodyPreview {
+			start = match[0]
+		}
+		return util.BodyPreview(stderr[start:])
+	}
+	return util.BodyPreview(stderr)
 }
 
 // OwnOpen selects the authenticated gh user's open PRs. The extra item detects
