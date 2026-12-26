@@ -4,6 +4,6 @@
   "private": true,
   "description": "The devcontainer CLI the Praetor gate builds a repository's devcontainer with",
   "dependencies": {
-    "@devcontainers/cli": "0.89.0"
+    "@devcontainers/cli": "0.93.0"
   }
 }
