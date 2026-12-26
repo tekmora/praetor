@@ -182,6 +182,8 @@ list by `TestFlavorTable_MatchesTheBuiltinFlavors` in `internal/flavor/flavor_ta
 | `agentic-autonomous` | `framework` | never detected; select it by name |
 
 Rust adopters also satisfy the [declared minimum compiler check](rust-flavors.md).
+A repository that changes between the two Rust flavors keeps the earlier CI workflow of the other one
+until you replace it ([the CI workflow after a change of flavor](rust-flavors.md#the-ci-workflow-after-a-change-of-flavor)).
 
 When your repository matches no row, adoption still succeeds: it scaffolds no flavor templates and
 prints a "Not applicable" warning that names `praetorctl flavor apply --flavor=<name>`. `flavor

@@ -60,8 +60,10 @@ const (
 // on the same head commit.
 //
 // A pull request compares its base commit with the merge commit the checkout action checks
-// out; a push compares HEAD with the newest root release tag, and passes saying so while there
-// is none. fetch-depth 0 fetches every commit and tag that comparison may name. setup-go
+// out, and a merge group the group's base commit with the group's head. A push names no base:
+// it compares HEAD with the newest root release tag, and passes saying so while there is none.
+// Any other event without a base fails by name, so no run compares against an empty one by
+// accident. fetch-depth 0 fetches every commit and tag that comparison may name. setup-go
 // pins stable so the gate runs on every runner without relying on a pre-installed toolchain
 // or assuming a root go.mod exists. Because setup-go exports GOTOOLCHAIN=local unconditionally,
 // the compare step sets GOTOOLCHAIN: auto in its environment so a module go or toolchain
@@ -127,11 +129,20 @@ jobs:
             gobuild-${{ runner.os }}-${{ runner.arch }}-api-compatibility-
       # yamllint enable rule:line-length
       - name: Compare the API of every Go module` + ghworkflow.HostedGateStepIf + `
+        shell: bash
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
+          MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
           GOTOOLCHAIN: auto
           TMPDIR: ${{ runner.temp }}
-        run: go run tools/apicompat/gate/main.go -base="$BASE"
+        run: |
+          base="${BASE:-$MERGE_GROUP_BASE}"
+          if [ -z "$base" ] && [ "$GITHUB_EVENT_NAME" != push ]; then
+            echo "::error::The $GITHUB_EVENT_NAME event names no base" \
+              "revision; the API was not compared."
+            exit 1
+          fi
+          go run tools/apicompat/gate/main.go -base="$base"
 `
 
 // priorDigests maps the SHA-256 of every text an earlier Praetor shipped at one of the family's
@@ -214,6 +225,10 @@ var priorDigests = map[string]string{
 	// The standard and draft skip workflows with a 60-minute job timeout.
 	"eac9e468a3d39856bd1150977195458b9c5578662a9c7ae3b43c5ee1e56763c7": WorkflowFile,
 	"deb24884572be4e7607813569a8ca971aaa6919e1980f278b39e5b4d4a07868f": WorkflowFile,
+	// The standard and draft skip workflows that read the base of a pull request only, so that a
+	// merge queue run compared against the newest release tag.
+	"9296452b929449882bab8d6abc81ecff863e48194e0c1670f654e939bb007c02": WorkflowFile,
+	"e42687b0e9eecbdd50b6443c67ec8529227d2d4414c1f87ac519182952eada46": WorkflowFile,
 }
 
 var assetNames = [...]string{GateFile, PlaceholderFile}

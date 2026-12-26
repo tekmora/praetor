@@ -371,6 +371,7 @@ func applySingleTemplate(ctx context.Context, repoPath string, tmpl TemplateItem
 	case outcome == templateSkipped:
 		report.SkippedTemplates = append(report.SkippedTemplates, tmpl.Path)
 		report.noteRefusedFile(repoPath, tmpl, run, tmpl.Path)
+		report.noteSiblingText(ctx, repoPath, tmpl)
 	case outcome == templateRefreshed:
 		report.RefreshedTemplates = append(report.RefreshedTemplates, tmpl.Path)
 	case outcome == templateCovered:
@@ -391,6 +392,18 @@ func (r *ApplyReport) noteRefusedFile(repoPath string, tmpl TemplateItem, run te
 	if run.audited && !TemplateSatisfied(repoPath, tmpl) {
 		r.Notes = append(r.Notes, fmt.Sprintf("%s is kept, but the flavor audit does not accept it for %s", kept, tmpl.Path))
 	}
+}
+
+// noteSiblingText says that the file apply kept is an earlier text of another flavor (TemplateItem.Sibling), which
+// only that flavor refreshes, and names both ways out.
+func (r *ApplyReport) noteSiblingText(ctx context.Context, repoPath string, tmpl TemplateItem) {
+	if !holdsEarlierText(ctx, repoPath, tmpl.Path, tmpl.Sibling.Prior) {
+		return
+	}
+	r.Notes = append(r.Notes, fmt.Sprintf("%[1]s is kept: it holds an earlier text of flavor %[2]s, "+
+		"whose checks differ from those of %[3]s. Refresh it with praetorctl flavor apply --flavor=%[2]s, "+
+		"or replace it with praetorctl flavor apply --flavor=%[3]s --force, which overwrites the other "+
+		"scaffolds too", tmpl.Path, tmpl.Sibling.Flavor, r.Flavor))
 }
 
 // scaffoldTemplate writes one template unless it is covered, owned by another command,
@@ -537,23 +550,23 @@ func withheldOverFile(ctx context.Context, repoPath string, tmpl TemplateItem, f
 	if outcome != templateUnmet || force || !TemplateSatisfied(repoPath, tmpl) {
 		return outcome, note, vars
 	}
-	if holdsEarlierText(ctx, repoPath, tmpl) {
+	if holdsEarlierText(ctx, repoPath, tmpl.Path, tmpl.Prior) {
 		return templateUnmet, "the earlier Praetor text there is kept: " + note, vars
 	}
 	return templateSkipped, "", vars
 }
 
-// holdsEarlierText reports whether the file at the template's path holds one of its earlier
-// texts (TemplateItem.Prior), as planTargetWrite recognises one.
-func holdsEarlierText(ctx context.Context, repoPath string, tmpl TemplateItem) bool {
-	if len(tmpl.Prior) == 0 {
+// holdsEarlierText reports whether the file at the template path rel holds one of the earlier texts prior
+// names (TemplateItem.Prior or Sibling.Prior), as planTargetWrite recognises one.
+func holdsEarlierText(ctx context.Context, repoPath, rel string, prior map[string]string) bool {
+	if len(prior) == 0 {
 		return false
 	}
-	target, err := readTemplateTarget(ctx, filepath.Join(repoPath, tmpl.Path), tmpl.Path, false)
+	target, err := readTemplateTarget(ctx, filepath.Join(repoPath, rel), rel, false)
 	if err != nil || !target.exists {
 		return false
 	}
-	_, known, _ := util.LookupCanonicalText(target.before, tmpl.Prior)
+	_, known, _ := util.LookupCanonicalText(target.before, prior)
 	return known
 }
 

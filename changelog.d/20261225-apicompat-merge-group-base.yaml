@@ -1,0 +1,3 @@
+type: fixed
+title: "Compare against the merge group's base commit in a merge queue run, and let neither Rust flavor replace an earlier CI workflow of the other without `--force`"
+breaking: true

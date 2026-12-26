@@ -487,6 +487,9 @@ func (f *AgenticAutonomousFlavor) RequiredToolchains() []ToolchainItem {
 // one-line change (#67).
 const rustLibraryFlavorName = "rust-library"
 
+// rustSystemsFlavorName is the identifier of the flavor the library one is built on.
+const rustSystemsFlavorName = "rust-systems"
+
 // --- Rust Library Flavor ---
 
 // RustLibraryFlavor implements library-client for Cargo workspaces of library crates. A Cargo
@@ -518,7 +521,7 @@ func (f *RustLibraryFlavor) RequiredToolchains() []ToolchainItem {
 
 type RustSystemsFlavor struct{}
 
-func (f *RustSystemsFlavor) Name() string        { return "rust-systems" }
+func (f *RustSystemsFlavor) Name() string        { return rustSystemsFlavorName }
 func (f *RustSystemsFlavor) Description() string { return "Rust CLI, Systems Engine, or Daemon" }
 func (f *RustSystemsFlavor) HISSProfile() string { return "native-gpu-systems" }
 
@@ -540,7 +543,11 @@ func (f *RustSystemsFlavor) RequiredTemplates() []TemplateItem {
 			Prior:    priorRustfmtDigests,
 		},
 		{Path: "clippy.toml", Description: "Rust AST and idiomatic static linting configuration", Source: "rust/clippy.toml.tmpl", Validator: assignsTOMLKey},
-		{Path: ".github/workflows/ci.yml", Description: "Continuous integration cargo build, test, and clippy", Source: "rust/ci-rust.yml.tmpl", Validator: validWorkflow, Prior: priorRustCIDigests},
+		{
+			Path: ".github/workflows/ci.yml", Description: "Continuous integration cargo build, test, and clippy",
+			Source: "rust/ci-rust.yml.tmpl", Validator: validWorkflow, Prior: priorRustCIDigests,
+			Sibling: SiblingTexts{Flavor: rustLibraryFlavorName, Prior: priorRustLibraryCIDigests},
+		},
 	}
 }
 

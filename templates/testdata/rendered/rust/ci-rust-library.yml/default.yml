@@ -92,10 +92,16 @@ jobs:
         env:
           BASELINE_REV: >-
             ${{ github.event.pull_request.base.sha
+                || github.event.merge_group.base_sha
                 || github.event.before }}
         run: |
           case "$BASELINE_REV" in
             ""|0000000000000000000000000000000000000000)
+              if [ "$GITHUB_EVENT_NAME" != push ]; then
+                echo "::error::The $GITHUB_EVENT_NAME event names no base" \
+                  "revision; the API was not compared."
+                exit 1
+              fi
               echo "::notice::No baseline revision; API compatibility skipped"
               exit 0
               ;;
