@@ -326,3 +326,35 @@ func TestBoundedSourceReport(t *testing.T) {
 		t.Fatalf("empty report rendered %q", got)
 	}
 }
+
+// TestCavemanCheckListsSkippedShellCalls: a shell call whose output is not linted is named
+// with its line and reason, for a directory argument and for a declared contract.
+func TestCavemanCheckListsSkippedShellCalls(t *testing.T) {
+	root := t.TempDir()
+	writeFixtureFile(t, root, ".standards.yaml", "version: 1\n")
+	writeFixtureFile(t, root, "hooks/check.sh", "printf 'blocked: %s\\n' \"$cmd\" >&2\nx=$(printf '%s' \"$y\")\n")
+	out, err := runCavemanCLI(t, "", "check", "--root="+root, "--surface=hooks", filepath.Join(root, "hooks"))
+	if err != nil || strings.Count(out, ": PASS ") != 1 || strings.Count(out, ": SKIPPED ") != 1 ||
+		!strings.Contains(out, "hooks/check.sh:2: SKIPPED source_selector=shell-skipped:000 ") ||
+		!strings.Contains(out, "applicability=not_applicable:command-substitution") {
+		t.Fatalf("directory check: err=%v\n%s", err, out)
+	}
+
+	input := config.RegisterSourceInput{Path: "hooks/check.sh", Surface: config.SurfaceHooks,
+		Kind: "message", Format: config.SourceFormatShell}
+	coverage, err := cavemansource.ExtractInputs(context.Background(), root, []config.RegisterSourceInput{input})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFixtureFile(t, root, ".standards.yaml", fmt.Sprintf("version: 1\nregister:\n  sources:\n    expected: 1\n"+
+		"    not_applicable: 1\n    sha256: %q\n    inputs:\n      - path: hooks/check.sh\n        surface: hooks\n"+
+		"        kind: message\n        format: shell\n", coverage.SHA256))
+	env := initGitFixture(t, root)
+	if output, err := runFixtureGit(t, root, env, "add", "-A"); err != nil {
+		t.Fatalf("git add: %v\n%s", err, output)
+	}
+	out, err = runCavemanCLI(t, "", "check", "--root="+root, "--configured-sources")
+	if err != nil || !strings.Contains(out, "hooks/check.sh:2: SKIPPED ") {
+		t.Fatalf("configured check: err=%v\n%s", err, out)
+	}
+}

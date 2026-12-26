@@ -132,8 +132,12 @@ type shellCodeView struct {
 	// open are the positions in expansions that still wait for their closing sign, the innermost last.
 	open    []int
 	origins []shellSourceOrigin
-	// data goes on from line to line of one command context.
+	// data goes on from line to line of one command context, as do scope and pipe.
 	data shellDataWords
+	// scope and pipe serve a script reading: the substitution of this context, and a pipe
+	// that waits for its command.
+	scope int
+	pipe  bool
 }
 
 // expand records the expansion that starts at the end of the source read so far.
@@ -184,6 +188,8 @@ type shellCodeWords struct {
 	views     []*shellCodeView
 	commands  []ShellCodeCommand
 	arguments [][]ShellArgument
+	// script, when set, collects the commands for ReadShellScript instead of arguments.
+	script    *shellScriptReading
 	limit     int
 	overBound bool
 }
@@ -218,7 +224,11 @@ func (w *shellCodeWords) opened(raw string, offset int) {
 func (w *shellCodeWords) token(raw, code string, before *shellFrame, lexer *shellLexer, depth, line, offset int) {
 	if len(lexer.stack) > depth && shellReadsCommands(lexer.top()) {
 		w.opened(raw, offset)
-		w.views = append(w.views, &shellCodeView{line: line})
+		view := &shellCodeView{line: line}
+		if w.script != nil {
+			view.scope = w.script.open(w.views[len(w.views)-1].scope, raw)
+		}
+		w.views = append(w.views, view)
 		return
 	}
 	last := len(w.views) - 1
@@ -272,7 +282,8 @@ func (w *shellCodeWords) newline(nextLine, offset int, commands bool) {
 	}
 	last := len(w.views) - 1
 	w.flush(w.views[last])
-	w.views[last] = &shellCodeView{line: nextLine, data: w.views[last].data}
+	done := w.views[last]
+	w.views[last] = &shellCodeView{line: nextLine, data: done.data, scope: done.scope, pipe: done.pipe}
 	for _, view := range w.views[:last] {
 		view.write("\n", "", offset)
 	}
@@ -283,6 +294,10 @@ func (w *shellCodeWords) flush(view *shellCodeView) {
 	commands := splitShellCommandsBounded(view.code.String(), w.limit, w.arguments != nil)
 	if len(commands) > w.limit {
 		w.overBound = true
+		return
+	}
+	if w.script != nil {
+		w.script.add(view, commands)
 		return
 	}
 	if w.arguments != nil {
@@ -350,27 +365,38 @@ func (v *shellCodeView) arguments(cmd shellCmd) []ShellArgument {
 
 // argumentText reads the quotes and escapes of the word start..end and writes each outermost expansion as one mark or number.
 func (v *shellCodeView) argumentText(start, end int) ShellArgument {
-	first := sort.Search(len(v.expansions), func(i int) bool { return v.expansions[i].start >= start })
 	source := v.source.String()
 	var word strings.Builder
 	var kept keptWord
 	at, substituted := start, false
+	for _, span := range v.outermost(start, end) {
+		value, quote, empties := shellExpansionText(source[span[0]:span[1]])
+		kept.literal(source[at:span[0]])
+		kept.expansion(source[span[0]:span[1]], empties)
+		substituted = substituted || !quote
+		word.WriteString(v.spelling(at, span[0]) + value)
+		at = span[1]
+	}
+	kept.literal(source[at:end])
+	word.WriteString(v.spelling(at, end))
+	return ShellArgument{Text: word.String(), Vanishes: !kept.stays, Substituted: substituted}
+}
+
+// outermost returns the start and end of each expansion of the word start..end that stands in
+// no other expansion.
+func (v *shellCodeView) outermost(start, end int) [][2]int {
+	first := sort.Search(len(v.expansions), func(i int) bool { return v.expansions[i].start >= start })
+	var found [][2]int
+	at := start
 	for i := first; i < len(v.expansions) && v.expansions[i].start < end; i++ {
 		span := v.expansions[i]
 		if span.start < at {
 			continue // inside the expansion before it
 		}
-		until := min(max(span.end, span.start+1), end)
-		value, quote, empties := shellExpansionText(source[span.start:until])
-		kept.literal(source[at:span.start])
-		kept.expansion(source[span.start:until], empties)
-		substituted = substituted || !quote
-		word.WriteString(v.spelling(at, span.start) + value)
-		at = until
+		at = min(max(span.end, span.start+1), end)
+		found = append(found, [2]int{span.start, at})
 	}
-	kept.literal(source[at:end])
-	word.WriteString(v.spelling(at, end))
-	return ShellArgument{Text: word.String(), Vanishes: !kept.stays, Substituted: substituted}
+	return found
 }
 
 // shellList is an expansion that can be no word at all between double quotes: the arguments, an array, the keys of one, the names with a prefix

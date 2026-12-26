@@ -1,0 +1,3 @@
+type: fixed
+title: Reading a shell source for the text register takes two parentheses inside [[ ]] as grouping when the script cannot be read otherwise and the [[ starts a command of its line, so a hook with a regular expression such as ^((v)?[0-9]+)$ can be bound; the HISS scanner and the command guards read shell as before
+issue: '#774'

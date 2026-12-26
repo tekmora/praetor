@@ -1,0 +1,3 @@
+type: added
+title: 'register.sources reads shell hooks that print runtime values: a static printf format with quoted variables is linted with {value} placeholders, and a call whose output is no agent text is listed with its reason; a printf format escape now reads as bash reads it (\0123 is a newline and 3), so a declared digest over such a format changes'
+issue: '#774'

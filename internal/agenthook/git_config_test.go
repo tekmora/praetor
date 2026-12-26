@@ -142,6 +142,11 @@ var incidentSpellings = []string{
 	"signing=$(git config commit.gpgsign gpg.format)",
 	"{ git config commit.gpgsign gpg.format; }",
 	"for r in a b; do git config commit.gpgsign gpg.format; done",
+	// a shift behind a [[ that opens no test starts no document, so the lines below it run
+	"echo [[ x && ((1<<EOF))\ngit config commit.gpgsign gpg.format\nEOF",
+	"[[ -n $( ((1<<EOF)) ) ]]\ngit config commit.gpgsign gpg.format\nEOF",
+	"shopt -s expand_aliases\nalias '[['=:\n[[ x && ((1<<EOF))\ngit config commit.gpgsign gpg.format\nEOF",
+	"${x:-\n} [[ a && ((1<<EOF))\ngit config commit.gpgsign gpg.format\nEOF",
 }
 
 // TestGitConfigWriteOfASettingNameRefused: every spelling of the incident call is refused and both keys are named.
