@@ -1,6 +1,7 @@
 package adopt
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -216,8 +217,8 @@ func writtenPythonScripts(t *testing.T) map[string]string {
 		}
 		data, readErr := os.ReadFile(file)
 		rel, relErr := filepath.Rel(root, file)
-		if readErr != nil || relErr != nil {
-			return fmt.Errorf("read %s: %v, %v", file, readErr, relErr)
+		if failed := errors.Join(readErr, relErr); failed != nil {
+			return fmt.Errorf("read %s: %w", file, failed)
 		}
 		texts[filepath.ToSlash(rel)] = string(data)
 		return nil
