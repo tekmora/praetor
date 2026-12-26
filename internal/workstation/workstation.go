@@ -2,9 +2,10 @@
 //
 // SPDX-License-Identifier: EUPL-1.2
 
-// Package workstation implements `praetorctl workstation install` and `status`: building
+// Package workstation implements `praetorctl workstation install`, `status` and `backups`: building
 // this engine's binaries (binaryNames) from a configured checkout and placing them atomically
-// in a bin directory, and reporting what is installed there.
+// in a bin directory, reporting what is installed there, and removing the backups of earlier
+// installs.
 //
 // It is the Go port of scripts/dev_install.py's install logic (HISS-19: dev_install.py now
 // calls this package through the CLI instead of reimplementing it) plus a writer for the

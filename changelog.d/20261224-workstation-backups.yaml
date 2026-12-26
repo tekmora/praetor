@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: fixed
+title: praetorctl workstation install keeps the newest three backup directories and the one the install manifest names, and removes older ones. praetorctl workstation backups lists them, and removes the older ones with --remove. Backups of failed installs do not count among the three. An install whose manifest cannot be written now puts the old binaries back, as every other failure does. A clean-up that fails after a complete install is reported as cleanup_problem and does not fail it.
+breaking: false

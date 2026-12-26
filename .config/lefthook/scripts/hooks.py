@@ -878,7 +878,8 @@ def refresh_install():
     kept serving stale agent context after main moved. The engine decides whether to rebuild
     (`workstation install --if-stale`, internal/workstation/refresh.go): only an existing
     install, only from a checkout of its own module on the update branch, only forward and only
-    from a clean tree. A skip prints nothing; a rebuild prints one line.
+    from a clean tree. A skip prints nothing; a rebuild prints one line, one more when older backups
+    could not be removed and one more when the clean-up after the install failed.
     """
     run([make_program(), "--no-print-directory", "-s", "hook-cli"], capture=False)
     report = json.loads(run([praetorctl_path(), "workstation", "install", "--source", os.getcwd(),
@@ -887,6 +888,13 @@ def refresh_install():
         raise HookError("workstation install --if-stale returned an invalid result")
     if report["refreshed"]:
         print(f"engine install: refreshed; {report.get('reason', '')}.")
+        install = report.get("install") or {}
+        problem = install.get("backup_problem")
+        if problem:
+            print(f"engine install: older backups stay: {'; '.join(str(problem).splitlines())}")
+        problem = install.get("cleanup_problem")
+        if problem:
+            print(f"engine install: clean-up failed: {'; '.join(str(problem).splitlines())}")
     elif report.get("commits_behind", 0) > 0:
         head = git("rev-parse", "--short", "HEAD").decode().strip()
         print(f"engine install: NOT refreshed, {report['commits_behind']} commits behind {head}: "

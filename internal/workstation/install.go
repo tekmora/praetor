@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/config"
@@ -58,13 +59,20 @@ func (o Options) resolved() Options {
 type Result struct {
 	Manifest     config.InstallManifest `json:"manifest"`
 	ManifestPath string                 `json:"manifest_path"`
+	// RemovedBackups counts the older backup folders this install removed.
+	RemovedBackups int `json:"removed_backups,omitempty"`
+	// BackupProblem says why backup folders could not be read or removed. The install is complete.
+	BackupProblem string `json:"backup_problem,omitempty"`
+	// CleanupProblem says why the scratch clone or the installation lock stayed. The install is complete.
+	CleanupProblem string `json:"cleanup_problem,omitempty"`
 }
 
 // Install builds every binary in binaryNames from Checkout and places them atomically in
 // BinDir, then writes the install manifest. It holds the exclusive bin-directory lock for
-// its whole run: a concurrent install or update is refused (ErrLockHeld), never merged. A
-// build or placement failure restores every target this run already touched from a backup
-// taken before anything was written.
+// its whole run: a concurrent install or update is refused (ErrLockHeld), never merged. Any
+// failure restores every target this run already touched from a backup taken before anything
+// was written, and marks that backup as one of a failed install (undoInstall). What fails to
+// be cleaned up after a complete install is reported in the result, not as an error.
 func Install(ctx context.Context, opts Options) (result Result, err error) {
 	if ctx == nil {
 		return Result{}, errors.New("workstation: install requires a context")
@@ -83,12 +91,20 @@ func Install(ctx context.Context, opts Options) (result Result, err error) {
 	if err != nil {
 		return Result{}, err
 	}
-	defer func() {
-		if relErr := release(); relErr != nil {
-			err = errors.Join(err, relErr)
-		}
-	}()
+	defer func() { lateProblem(&result, &err, release()) }()
 	return install(ctx, opts)
+}
+
+// lateProblem files the error of a step that runs after the install. After a complete install it is reported
+// beside the result and the install counts; after a failed one it is part of the error.
+func lateProblem(result *Result, err *error, late error) {
+	switch {
+	case late == nil:
+	case *err != nil:
+		*err = errors.Join(*err, late)
+	default:
+		result.CleanupProblem = strings.TrimPrefix(result.CleanupProblem+"\n"+late.Error(), "\n")
+	}
 }
 
 func validateInstallOptions(opts Options) (Options, error) {
@@ -105,7 +121,7 @@ func validateInstallOptions(opts Options) (Options, error) {
 }
 
 // install builds from a prepared source and places the binaries. A scratch clone that cannot
-// be removed afterwards is reported in the returned error beside the result.
+// be removed afterwards is filed by lateProblem.
 func install(ctx context.Context, opts Options) (result Result, err error) {
 	states, err := inspectTargets(opts.GOOS, opts.BinDir)
 	if err != nil {
@@ -115,14 +131,21 @@ func install(ctx context.Context, opts Options) (result Result, err error) {
 	if err != nil {
 		return Result{}, err
 	}
-	defer func() { err = errors.Join(err, source.cleanup()) }()
+	defer func() { lateProblem(&result, &err, source.cleanup()) }()
 	var backupDir string
+	var done []string
+	// The one exit of a failed install, whatever failed from here on.
+	defer func() {
+		if err != nil {
+			err = undoInstall(opts, backupDir, states, done, err)
+		}
+	}()
 	if !allAbsent(states) {
 		if backupDir, err = backupTargets(opts.GOOS, opts.BinDir, states); err != nil {
 			return Result{}, err
 		}
 	}
-	digests, err := placeAll(ctx, opts, source.dir, states, backupDir)
+	digests, err := placeAll(ctx, opts, source.dir, states, &done)
 	if err != nil {
 		return Result{}, err
 	}
@@ -130,12 +153,18 @@ func install(ctx context.Context, opts Options) (result Result, err error) {
 	if err != nil {
 		return Result{}, err
 	}
-	return Result{Manifest: manifest, ManifestPath: opts.ManifestPath}, nil
+	result = Result{Manifest: manifest, ManifestPath: opts.ManifestPath}
+	backups, pruneErr := pruneBackups(ctx, opts.BinDir, backupDir)
+	result.RemovedBackups = backupReport(opts.BinDir, backups).Removed
+	if pruneErr != nil {
+		result.BackupProblem = pruneErr.Error()
+	}
+	return result, nil
 }
 
 // placeAll builds each binary from source into a scratch directory, then swaps it and its
-// alias into binDir in turn. Any failure rolls back everything this call already placed.
-func placeAll(ctx context.Context, opts Options, source string, states map[string]targetState, backupDir string) (map[string]string, error) {
+// alias into binDir in turn. Every target it changed is added to done, for a rollback.
+func placeAll(ctx context.Context, opts Options, source string, states map[string]targetState, done *[]string) (map[string]string, error) {
 	buildDir, err := os.MkdirTemp("", "praetor-workstation-build-")
 	if err != nil {
 		return nil, fmt.Errorf("workstation: create build directory: %w", err)
@@ -143,22 +172,21 @@ func placeAll(ctx context.Context, opts Options, source string, states map[strin
 	defer os.RemoveAll(buildDir) //nolint:errcheck // best-effort scratch cleanup; the binaries are already placed by the time this runs
 
 	digests := make(map[string]string, len(binaryNames))
-	var done []string
 	for _, name := range binaryNames {
-		digest, placeErr := placeOne(ctx, opts, source, name, buildDir, states)
+		digest, placeErr := placeOne(ctx, opts, source, name, buildDir, states, done)
 		if placeErr != nil {
-			return nil, rollbackAndWrap(opts, backupDir, states, done, placeErr)
+			return nil, placeErr
 		}
 		digests[name] = digest
-		done = append(done, targetsOf(name)...)
 	}
 	return digests, nil
 }
 
 // placeOne builds one binary from source, hashes it and swaps it in plus its alias when it
 // has one: a symlink to the binary, or on Windows a copy of it, since Windows creates a
-// symlink only with Developer Mode or elevation (#208).
-func placeOne(ctx context.Context, opts Options, source, name, buildDir string, states map[string]targetState) (string, error) {
+// symlink only with Developer Mode or elevation (#208). Each target it changed is added to done (swapTarget), so
+// a rollback restores a binary whose alias then fails as well.
+func placeOne(ctx context.Context, opts Options, source, name, buildDir string, states map[string]targetState, done *[]string) (string, error) {
 	built := filepath.Join(buildDir, targetFileName(opts.GOOS, name))
 	if err := opts.Build(ctx, source, name, built); err != nil {
 		return "", fmt.Errorf("workstation: build %s: %w", name, err)
@@ -171,7 +199,7 @@ func placeOne(ctx context.Context, opts Options, source, name, buildDir string, 
 	if err != nil {
 		return "", err
 	}
-	if err := stageAndSwap(opts.GOOS, opts.BinDir, name, func(path string) error {
+	if err := swapTarget(opts, name, done, func(path string) error {
 		return copyFileMode(built, path, mode)
 	}); err != nil {
 		return "", err
@@ -180,7 +208,7 @@ func placeOne(ctx context.Context, opts Options, source, name, buildDir string, 
 	if !ok {
 		return digest, nil
 	}
-	if err := stageAndSwap(opts.GOOS, opts.BinDir, alias, func(path string) error {
+	if err := swapTarget(opts, alias, done, func(path string) error {
 		if opts.GOOS == goosWindows {
 			return copyFileMode(built, path, mode)
 		}
@@ -189,6 +217,20 @@ func placeOne(ctx context.Context, opts Options, source, name, buildDir string, 
 		return "", err
 	}
 	return digest, nil
+}
+
+// swapTarget places one target and adds it to done when it changed. A swap that fails leaves the old target in
+// place, and a rollback that would write it again could fail for the same reason, such as a full disk. Only on
+// Windows may the old file be moved aside by then: a target that is gone has changed.
+func swapTarget(opts Options, name string, done *[]string, write func(path string) error) error {
+	err := stageAndSwap(opts.GOOS, opts.BinDir, name, write)
+	if err != nil {
+		if _, gone := os.Lstat(filepath.Join(opts.BinDir, targetFileName(opts.GOOS, name))); !errors.Is(gone, os.ErrNotExist) {
+			return err
+		}
+	}
+	*done = append(*done, name)
+	return err
 }
 
 // installMode computes the permission ceiling for name: the built binary's own mode
@@ -224,15 +266,21 @@ func installMode(built os.FileMode, name string, states map[string]targetState) 
 	return mode, nil
 }
 
-func rollbackAndWrap(opts Options, backupDir string, states map[string]targetState, done []string, cause error) error {
-	failures := restoreFromBackup(opts.GOOS, opts.BinDir, backupDir, states, done)
-	if len(failures) > 0 {
-		return fmt.Errorf("workstation: install failed: %w; rollback also failed: %v; backup kept at %s", cause, failures, backupDir)
+// undoInstall restores what a failed install placed and marks its backup with how that ended, so that the folder
+// does not count among the newest. backupDir is "" for an install that had nothing to back up.
+func undoInstall(opts Options, backupDir string, states map[string]targetState, done []string, cause error) error {
+	marker, outcome := rolledBackMarker, "rolled back"
+	if failures := restoreFromBackup(opts.GOOS, opts.BinDir, backupDir, states, done); len(failures) > 0 {
+		marker, outcome = rollbackFailedMarker, fmt.Sprintf("rollback also failed: %v", failures)
 	}
-	if backupDir != "" {
-		return fmt.Errorf("workstation: install failed: %w; rolled back; backup kept at %s", cause, backupDir)
+	if backupDir == "" {
+		return fmt.Errorf("workstation: install failed: %w; %s", cause, outcome)
 	}
-	return fmt.Errorf("workstation: install failed: %w; rolled back", cause)
+	err := fmt.Errorf("workstation: install failed: %w; %s; backup kept at %s", cause, outcome, backupDir)
+	if markErr := os.WriteFile(filepath.Join(backupDir, marker), nil, 0o600); markErr != nil {
+		return errors.Join(err, fmt.Errorf("workstation: mark the backup of the failed install: %w", markErr))
+	}
+	return err
 }
 
 // engineCommit reads checkout's exact HEAD commit; config.WriteInstallManifest's own

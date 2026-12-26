@@ -2,7 +2,7 @@
 
 `praetorctl workstation` is the one engine command a workstation runs to install and
 inspect this engine, on every operating system (`cmd/standardsctl/workstation.go`,
-`internal/workstation/`). `install` and `status` ship now; `update`, `rollback` and
+`internal/workstation/`). `install`, `status` and `backups` ship now; `update`, `rollback` and
 `schedule render` are a later change (W2, W3) and are not implemented yet.
 
 ## Quick start
@@ -87,11 +87,40 @@ Steps, in order (`internal/workstation/install.go`):
    rename a new file onto one that is memory-mapped for execution — the running
    `praetorctl` itself — so there the previous file is renamed aside first, freeing the
    name, before the new one takes it (`swapInto`, `internal/workstation/binaries.go`).
-   Every build/placement failure restores everything this run already touched from the
-   backup.
+   Every failure from here on, the manifest of step 5 included, restores everything this run
+   already touched from the backup, a binary whose alias could not be placed included.
 5. **Manifest.** The install manifest (below) is written, recording the built commit,
    each binary's digest, the previous install when there was one, and which settings
    documents (if any) were used.
+
+6. **Trim the backups.** The newest three backup directories of installs that did not fail stay, and
+   so does the one the manifest names. Older ones are removed (`pruneBackups`,
+   `internal/workstation/backups.go`). Any other directory stays: one whose name is not
+   `.praetor-workstation-backup-` and a number, a link, an empty one, one dated in the future, one that
+   holds anything but installed binaries, their aliases and the markers below, and on Linux and macOS
+   one of another user. Directories are told apart by their name, never by their content: one of another
+   name is neither listed nor touched, and two backups with the same bytes count as two. A directory
+   that cannot be read or removed is reported as `backup_problem`, and the install still counts.
+   `removed_backups` counts those that went.
+
+**A failed install** removes no directory. Whatever fails once the backup directory exists (the copy
+into it, the build, a swap, a settings document, the manifest), the install puts back what it had
+placed and writes an empty marker file into its own backup: `install-rolled-back` when every target
+is as it was before, so the installed binaries and the manifest still agree, and
+`install-rollback-failed` when one could not be restored. A first install has no backup and removes
+what it had placed. A directory with a marker never counts among the newest three, so failed
+installs do not push the backup of a complete one out. The next complete install removes a
+rolled-back one; one whose rollback failed stays until someone removes it by hand. A marker is taken
+at its word, whoever wrote it: put `install-rolled-back` into a backup by hand and the next complete
+install removes that directory, the one the manifest names now included, since that install names
+its own. A marker that cannot be written is part of the error of the install, and that directory
+counts like any other backup. So does the backup of an install that was killed or interrupted, which
+runs none of this and leaves the lock of step 1 behind.
+
+**Clean-up.** The scratch clone of step 4 is removed and the lock of step 1 released at the end. When
+one of them fails after a complete install, the command still exits 0, and its report names the
+problem as `cleanup_problem`. A lock that stayed refuses the next install until someone removes that
+directory. After a failed install the same problem is part of its error.
 
 An installed binary's existing file permissions are never silently widened: if a target
 was already chmod'd non-executable, the next install keeps it that way and refuses
@@ -114,6 +143,22 @@ Prints one JSON object (`internal/workstation/status.go`):
 | `commits_behind` | How many commits `--source`'s HEAD is ahead of the installed `engine_commit`: `0` at HEAD. Omitted when `--source` is not given, and when the installed commit is not an ancestor of HEAD or not in the checkout at all (`workstation.InstallLag`, `internal/workstation/refresh.go`). |
 | `lock_held` | Whether an installation lock is currently held in the bin directory (`--bin-dir`, or the manifest's own `bin_dir` when not given). Status never takes the lock itself. |
 | `clients` | Per-client configuration-root presence, resolved through C1 (`internal/clientsetup/roots.go`, `clientsetup.Root`). Every known client has a root entry; a client whose resolution fails, for example a relocation variable naming a missing directory, reports a stated reason instead of a false negative; `--home` selects a foreign home directory for this resolution, the same override `harvest bundle --home` uses. |
+
+## `workstation backups`
+
+```text
+praetorctl workstation backups [--manifest PATH] [--remove]
+```
+
+Prints one JSON object with every directory that has the name of a backup, beside the installed
+binaries and newest first: its path, the time of its newest file, the size of its files, and under
+`keep` why it stays. For a directory that is no backup, the time is its own and the size is left out.
+An entry without `keep` can go, the backup of a rolled-back install among them; one whose rollback
+failed says so under `keep`. `removable` and `removable_bytes` sum those up. Nothing is removed
+without `--remove`, which takes the installation lock, reads the manifest under it and removes these. The entries it removed say `removed`, summed up in `removed`
+and `removed_bytes`. More than 10,000 such directories are refused. Each backup holds one full set
+of binaries, about 100 MB on Linux and more on Windows, where an alias is a copy. Installs before this rule
+kept every one of them.
 
 ## Refresh a lagging install
 
@@ -151,7 +196,10 @@ rebuild, `install` (the same report `install` prints).
 
 This repository's `post-merge` hook runs it after every merge
 (`refresh_install` in `.config/lefthook/scripts/hooks.py`, see [Git hooks](git-hooks.md)): a
-skip prints nothing, a rebuild prints one line. A native scheduler can run the same command.
+skip prints nothing, a rebuild prints one line. The line
+`engine install: older backups stay: <reason>` follows when the report holds a `backup_problem`, and
+`engine install: clean-up failed: <reason>` when it holds a `cleanup_problem`.
+A native scheduler can run the same command.
 
 When a refresh is refused while the install is behind the checkout HEAD—such as when
 tracked files in the checkout are modified—`refresh_install` prints a one-line warning

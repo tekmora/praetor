@@ -17,9 +17,10 @@ import (
 
 const workstationUsage = "usage: workstation install --source PATH [--bin-dir PATH] [--manifest PATH] [--if-stale] " +
 	"[--fleet-config PATH] [--workstation-config PATH] | " +
-	"workstation status [--source PATH] [--bin-dir PATH] [--manifest PATH] [--home PATH]"
+	"workstation status [--source PATH] [--bin-dir PATH] [--manifest PATH] [--home PATH] | " +
+	"workstation backups [--manifest PATH] [--remove]"
 
-// workstationTimeout bounds a workstation install or status run, including the build.
+// workstationTimeout bounds a workstation install, status or backups run, including the build.
 const workstationTimeout = 5 * time.Minute
 
 func runWorkstation(args []string) error {
@@ -33,6 +34,8 @@ func runWorkstation(args []string) error {
 		return runWorkstationInstall(ctx, args[1:])
 	case "status":
 		return runWorkstationStatus(ctx, args[1:])
+	case "backups":
+		return runWorkstationBackups(ctx, args[1:])
 	case "help", "-h", "--help":
 		fmt.Println(workstationUsage)
 		return nil
