@@ -26,6 +26,9 @@ const (
 	maxRemoteArgs        = 256
 )
 
+// ErrCheckoutChanged refuses an automatic step whose checkout no longer holds what the bundle holds.
+var ErrCheckoutChanged = errors.New("the checkout changed while the step waited for an executor")
+
 // RunRemote runs a noninteractive step in a disposable executor workspace. The SSH input
 // carries the source bundle and stays open as a lease until the command ends. When ctx is
 // canceled first, the lease closes before the command ends: the executor sees EOF, stops
@@ -44,9 +47,25 @@ func RunRemote(ctx context.Context, executor Executor, step Step, timeout time.D
 	}()
 	snapshot, err := bundleSnapshot(ctx, bundle)
 	if err != nil {
-		return 0, fmt.Errorf("executor %s: prepare Git snapshot: %w", executor.Name, err)
+		return 0, preparationFailure(executor.Name, step.Automatic, err)
+	}
+	if step.Automatic {
+		// The first answer came before the wait for an executor. This one holds for the bundle itself.
+		if now, _, ok := automaticSnapshot(ctx, step.Argv); !ok || !now.sameRevision(snapshot) {
+			return 0, ErrCheckoutChanged
+		}
 	}
 	return runRemoteSnapshot(ctx, executor, step, snapshot, bundle, timeout, jobs, memoryMaxBytes)
+}
+
+// preparationFailure names a snapshot that could not be made. For a step sent without being asked, a
+// checkout that no longer gives one is a changed checkout, so the step runs on the workstation.
+func preparationFailure(executor string, automatic bool, err error) error {
+	var invalid invalidCheckout
+	if automatic && errors.As(err, &invalid) {
+		return fmt.Errorf("%w: %w", ErrCheckoutChanged, err)
+	}
+	return fmt.Errorf("executor %s: prepare Git snapshot: %w", executor, err)
 }
 
 // validateRemoteRun validates executor configuration, arguments, limits, and timeout durations prior to execution.
@@ -75,6 +94,11 @@ type gitSnapshot struct {
 	size                             int64
 }
 
+// sameRevision reports whether two readings hold one HEAD and one staged tree.
+func (snapshot gitSnapshot) sameRevision(other gitSnapshot) bool {
+	return snapshot.head == other.head && snapshot.tree == other.tree
+}
+
 // bundleSnapshot creates a Git bundle stream containing HEAD and index objects for remote transmission.
 func bundleSnapshot(ctx context.Context, bundle *os.File) (gitSnapshot, error) {
 	ctx, cancel := context.WithTimeout(ctx, snapshotTimeout)
@@ -83,18 +107,22 @@ func bundleSnapshot(ctx context.Context, bundle *os.File) (gitSnapshot, error) {
 	if err != nil {
 		return gitSnapshot{}, err
 	}
-	stderr, err := util.RunCommandStream(ctx, "", "git", nil, bundle, 4096,
-		"--no-lazy-fetch", "--no-replace-objects", "-c", "pack.threads=1", "-c", "pack.windowMemory=64m",
+	ctx, err = util.WithGitProbeEnvironment(ctx)
+	if err != nil {
+		return gitSnapshot{}, err
+	}
+	args := util.GitProbeArgs("-c", "pack.threads=1", "-c", "pack.windowMemory=64m",
 		"bundle", "create", "--quiet", "-", "HEAD", snapshot.tree)
+	stderr, err := util.RunCommandStream(ctx, "", "git", nil, bundle, 4096, args...)
 	if err != nil {
 		return gitSnapshot{}, util.CommandDiagnostic(err, stderr)
 	}
-	ref, err := util.RunGit(ctx, "", "bundle", "list-heads", bundle.Name(), "HEAD")
+	ref, err := util.RunGit(ctx, "", util.GitProbeArgs("bundle", "list-heads", bundle.Name(), "HEAD")...)
 	if err != nil {
 		return gitSnapshot{}, err
 	}
 	if ref != snapshot.head+" HEAD" {
-		return gitSnapshot{}, errors.New("HEAD changed while preparing the bundle")
+		return gitSnapshot{}, invalidCheckout{errors.New("HEAD changed while preparing the bundle")}
 	}
 	snapshot.size, err = bundle.Seek(0, io.SeekEnd)
 	if err != nil {
@@ -106,22 +134,25 @@ func bundleSnapshot(ctx context.Context, bundle *os.File) (gitSnapshot, error) {
 
 // readSnapshot reads Git commit and tree identifiers along with prefix path and object format information.
 func readSnapshot(ctx context.Context) (gitSnapshot, error) {
-	head, err := util.RunGit(ctx, "", "--no-lazy-fetch", "--no-replace-objects", "rev-parse", "--verify", "HEAD^{commit}")
+	head, err := util.ResolveGitCommit(ctx, "", "HEAD")
 	if err != nil {
 		return gitSnapshot{}, err
 	}
-	tree, err := util.RunGit(ctx, "", "--no-lazy-fetch", "write-tree")
+	if !util.ValidGitObjectID(head) {
+		return gitSnapshot{}, invalidCheckout{errors.New("HEAD does not resolve to a commit")}
+	}
+	tree, err := snapshotTree(ctx)
 	if err != nil {
 		return gitSnapshot{}, err
 	}
-	if !util.ValidGitObjectID(head) || !util.ValidGitObjectID(tree) || len(head) != len(tree) {
-		return gitSnapshot{}, errors.New("invalid HEAD or index object ID from git")
+	if !util.ValidGitObjectID(tree) || len(head) != len(tree) {
+		return gitSnapshot{}, errors.New("invalid index object ID from git")
 	}
 	format := "sha1"
 	if len(head) == 64 {
 		format = "sha256"
 	}
-	out, err := util.RunGitBytes(ctx, "", 8192, "rev-parse", "--show-prefix")
+	out, err := util.RunGitProbe(ctx, "", 8192, "rev-parse", "--show-prefix")
 	if err != nil {
 		return gitSnapshot{}, util.CommandDiagnostic(err, out.Stderr)
 	}
@@ -207,16 +238,28 @@ func remoteCommand(executor Executor, step Step, snapshot gitSnapshot, timeout t
 		// A shell sets the variable: env would take a program whose path holds "=" for another assignment.
 		stepArgs = append(stepArgs, "sh", "-c", "export "+LandingEnv+`=1; exec "$@"`, "praetor-admit")
 	}
+	if nodeStep(step.Argv) {
+		stepArgs = append(stepArgs, "sh", "-c", nodePackages, "praetor-admit-packages")
+	}
 	stepArgs = append(stepArgs, step.Argv...)
 	args := []string{"timeout", "--kill-after=15s", timeoutSeconds(timeout + remoteOverhead), "sh", "-c", remoteWorkspaceScript,
 		"praetor-admit", executor.Name, executor.WorkspaceRoot, strconv.FormatInt(snapshot.size, 10), snapshot.objectFormat,
 		snapshot.head, snapshot.tree, snapshot.prefix, strconv.FormatUint(memoryMaxBytes, 10),
-		strconv.Itoa(jobs)}
+		strconv.Itoa(jobs), writesWord(step.Automatic)}
 	args = append(args, stepArgs...)
 	for i := 0; i < len(args) && i < maxRemoteArgs+40; i++ {
 		args[i] = util.QuotePOSIXShellArg(args[i])
 	}
 	return strings.Join(args, " ")
+}
+
+// writesWord tells the workspace script what a step that writes into the checkout means: a step sent
+// without being asked fails, one sent with --remote is told.
+func writesWord(automatic bool) string {
+	if automatic {
+		return "refuse"
+	}
+	return "report"
 }
 
 // timeoutSeconds formats a time.Duration as a fractional seconds string suitable for the timeout command.
@@ -231,6 +274,8 @@ set -eu
 umask 077
 execname=$1 root=$2 size=$3 format=$4 head=$5 tree=$6 prefix=$7 want=$8 jobs=$9
 shift 9
+writes=$1
+shift
 bundle_fail() {
     head -c "$size" >/dev/null 2>&1 || :
 }
@@ -290,12 +335,31 @@ physical=$(pwd -P)
 git init -q --template= --object-format="$format"
 head -c "$size" | git bundle unbundle - >/dev/null
 git update-ref --no-deref HEAD "$head"
+# This folder, the root of the checkout, stays private. What comes into it and the step get the usual mask.
+umask 022
 git read-tree --reset -u "$tree"
 cd -- "./$prefix"
 case $(pwd -P)/ in
     "$physical/"*) ;;
     *) echo 'working directory escapes the remote workspace' >&2; exit 1 ;;
 esac
+# Nothing written here goes back. The checkout is listed before the step and after it, and only the difference
+# counts, so a file Git converted on its way here is no write. A listing is a tree of the files as they are,
+# unconverted, made in a repository of its own, which no flag, setting or exclude of the clone reaches. Files
+# that a .gitignore of the checkout names are caches and build output.
+check="$physical/.git/praetor-admit-check"
+as_is() {
+    git --git-dir="$check" --work-tree="$physical" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.autocrlf=false \
+        -c core.fileMode=true -c core.symlinks=true -c core.excludesFile=/dev/null "$@"
+}
+listing() {
+    as_is read-tree "$tree" && as_is -C "$physical" add --all >/dev/null 2>&1 && as_is write-tree
+}
+git init -q --bare --template= --object-format="$format" "$check"
+mkdir -p "$check/info" "$check/objects/info"
+printf '%s\n' "$physical/.git/objects" >"$check/objects/info/alternates"
+echo '* -text !eol -ident -filter !working-tree-encoding' >"$check/info/attributes"
+before=$(listing </dev/null) || before=
 exec 3<&0
 parent=$$
 export MAKEFLAGS=-j"$jobs" GOMAXPROCS="$jobs"
@@ -314,6 +378,14 @@ if [ -n "$stopping" ]; then cleanup "$stopping"; fi
 rc=0
 wait "$runner" || rc=$?
 runner=
+changed=unreadable
+if [ -n "$before" ] && after=$(listing); then
+    changed=$(as_is diff-tree -r --name-only --no-renames "$before" "$after") || changed=unreadable
+fi
+if [ -n "$changed" ]; then
+    echo "executor $execname: the step wrote into the checkout ($(printf '%s\n' "$changed" | grep -c '') files), and nothing written here comes back; run it with --local" >&2
+    if [ "$writes" = refuse ] && [ "$rc" -eq 0 ]; then rc=1; fi
+fi
 printf 'praetor-admit-step-complete %s\n' "$rc" >&2
 exit "$rc"
 `

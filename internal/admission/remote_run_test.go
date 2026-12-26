@@ -142,7 +142,7 @@ func runWorkspaceFixture(t *testing.T, script, step string) {
 	}
 	var output bytes.Buffer
 	err = util.RunCommandPassthrough(ctx, "", "sh", input, &output, &output, "-c", workspaceFixtureDriver,
-		"driver", "git() { :; }\n"+script, "workspace", "fixture", root, "0", "sha1", "head", "tree", ".", "1", "1",
+		"driver", "git() { :; }\n"+script, "workspace", "fixture", root, "0", "sha1", "head", "tree", ".", "1", "1", writesWord(false),
 		"sh", "-c", step)
 	if files, err := os.ReadDir(root); err != nil || len(files) != 0 {
 		t.Fatalf("workspace was not cleaned: %v, %v", files, err)

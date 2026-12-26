@@ -8,8 +8,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -66,19 +68,125 @@ func TestRemoteExecutorHeadroom_Positive_CgroupCapsMemAvailable(t *testing.T) {
 	stats := sentinel.HostStats{RAMFreeBytes: 20 * gib}
 	maxBytes := []byte(strconv.FormatUint(16*gib, 10))
 	cur := []byte(strconv.FormatUint(10*gib, 10))
-	got, err := remoteExecutorHeadroom("home", stats, maxBytes, cur)
+	got, err := remoteExecutorHeadroom("home", stats, maxBytes, cur, nil)
 	if err != nil || got != 6*gib {
 		t.Fatalf("headroom = %d err %v", got, err)
+	}
+}
+
+// TestRemoteExecutorHeadroom_FileCacheIsFree takes the counters of an idle executor that refused every step on 2026-12-17:
+// 12.7 of 24 GiB in use, 47 MiB of it by processes. What the kernel holds is the rest of memory.current.
+func TestRemoteExecutorHeadroom_FileCacheIsFree(t *testing.T) {
+	const limit, current, inactive = 25769803776, 13655150592, 12636270592
+	idle := "anon 49500160\nfile 12757032960\nkernel 848617472\nsock 0\ninactive_file 12636270592\nactive_file 120762368\nworkingset_refault_file 7\n"
+	for _, tc := range []struct {
+		name, stat string
+		want       uint64
+	}{
+		{"warm cache", idle, limit - current + inactive},
+		{"compressed swap is in the kernel's part", idle + "zswap 4096\n", limit - current + inactive},
+		{"hugetlb pages are in memory.current alone", strings.Replace(idle, "kernel 848617472", "kernel 48617472", 1) + "hugetlb 800000000\n", limit - current + inactive},
+		{"the sum grew after memory.current was read", strings.Replace(idle, "anon 49500160", "anon 1049500160", 1), limit - current + inactive - 1000000000},
+		{"more cache than anything holds", strings.Replace(idle, "inactive_file 12636270592", "inactive_file 99999999999999", 1), limit},
+		{"no counter of the kernel", strings.Replace(idle, "kernel 848617472\n", "", 1), limit - current},
+		{"only another counter of that end", strings.Replace(idle, "\ninactive_file", "\nworkingset_inactive_file", 1), limit - current},
+		{"unreadable file", "__MISSING__\n", limit - current},
+		{"malformed counter", strings.Replace(idle, "sock 0", "sock -1", 1), limit - current},
+		{"counter no pod can hold", strings.Replace(idle, "anon 49500160", "anon 18446744073709551615", 1), limit - current},
+		{"empty", "", limit - current},
+	} {
+		stats := sentinel.HostStats{RAMFreeBytes: 60 * gib}
+		got, err := remoteExecutorHeadroom("home", stats, []byte("25769803776\n"), []byte("13655150592\n"), []byte(tc.stat))
+		if err != nil || got != tc.want {
+			t.Errorf("%s: headroom %d, want %d (%v)", tc.name, got, tc.want, err)
+		}
+	}
+}
+
+// plantCache puts a cat in front of the real one that moves the inactive file cache of the pod once, after the nth
+// read of memory.current or memory.stat. A negative nth never moves it.
+func plantCache(t *testing.T, used, from, to uint64, nth int) {
+	t.Helper()
+	real, err := exec.LookPath("cat")
+	if err != nil {
+		t.Skipf("requires cat: %v", err)
+	}
+	cgroup, next, bin := t.TempDir(), t.TempDir(), t.TempDir()
+	for dir, inactive := range map[string]uint64{cgroup: from, next: to} {
+		for name, text := range map[string]string{
+			"memory.max": strconv.FormatUint(16*gib, 10), "memory.current": strconv.FormatUint(used+inactive, 10),
+			"memory.stat": fmt.Sprintf("anon %d\nfile %d\nkernel 0\nsock 0\ninactive_file %d", used, inactive, inactive), "cpu.max": "400000 100000",
+			"cpu.pressure": "some avg10=0.00 avg60=0.00 avg300=0.00 total=0",
+		} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(text+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	quoted := util.QuotePOSIXShellArg
+	script := "#!/bin/sh\ncase $1 in\n/proc/loadavg) echo '1 0 0 1/10 1' ;;\n" +
+		"/proc/meminfo) printf 'MemTotal: 67108864 kB\\nMemAvailable: 33554432 kB\\nSwapTotal: 0 kB\\nSwapFree: 0 kB\\n' ;;\n" +
+		"*) " + quoted(real) + " \"$@\" || exit\n    case $1 in */memory.current | */memory.stat)\n        echo x >> " + quoted(filepath.Join(bin, "reads")) +
+		"\n        if [ \"$(wc -l < " + quoted(filepath.Join(bin, "reads")) + ")\" -eq " + strconv.Itoa(nth) + " ]; then cp " +
+		quoted(next) + "/* " + quoted(cgroup) + "/; fi ;;\n    esac ;;\nesac\n"
+	// nosemgrep: go_file-permissions_rule-fileperm, go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a stub run through PATH needs the owner execute bit
+	if err := os.WriteFile(filepath.Join(bin, "cat"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("PRAETOR_ADMIT_CGROUP_DIR", cgroup)
+}
+
+// probedHeadroom runs the probe an executor runs and reads its answer as admission does.
+func probedHeadroom(t *testing.T) uint64 {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	out, err := util.RunCommandBytes(ctx, "", "sh", 64<<10, "-c", remoteProbeCommand())
+	if err != nil {
+		t.Fatalf("probe: %v %s", err, out.Stderr)
+	}
+	sections, err := parseRemoteProbeSections(out.Stdout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reading := readingFromSections(Executor{Name: "home", Cores: listCores(4)}, sections)
+	if reading.err != nil {
+		t.Fatal(reading.err)
+	}
+	return reading.stats.RAMFreeBytes
+}
+
+// TestRemoteProbe_CacheMovesBetweenReads holds 4.25 GiB of a 16 GiB pod by processes while the file cache grows or
+// shrinks by half a GiB between two reads of the probe. Neither may show more room than the processes leave, and a cache
+// that stands still is credited in full.
+func TestRemoteProbe_CacheMovesBetweenReads(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the probe runs in the Linux pod of an executor")
+	}
+	const used, half = 17 * gib / 4, gib / 2
+	for _, move := range []struct {
+		name     string
+		from, to uint64
+	}{{"grows", 0, half}, {"shrinks", half, 0}, {"stands", half, half}} {
+		for nth := 1; nth <= 3; nth++ {
+			t.Run(move.name+" after read "+strconv.Itoa(nth), func(t *testing.T) {
+				plantCache(t, used, move.from, move.to, nth)
+				if got := probedHeadroom(t); got > 16*gib-used || got < 16*gib-used-half || (move.from == move.to && got != 16*gib-used) {
+					t.Errorf("headroom %d, the pod has %d", got, uint64(16*gib-used))
+				}
+			})
+		}
 	}
 }
 
 // TestRemoteExecutorHeadroom_Negative_UnreadableCgroup proves that missing or unlimited cgroup memory values produce an error.
 func TestRemoteExecutorHeadroom_Negative_UnreadableCgroup(t *testing.T) {
 	stats := sentinel.HostStats{RAMFreeBytes: 20 * gib}
-	if _, err := remoteExecutorHeadroom("home", stats, []byte("__MISSING__"), []byte("0")); err == nil {
+	if _, err := remoteExecutorHeadroom("home", stats, []byte("__MISSING__"), []byte("0"), nil); err == nil {
 		t.Fatal("unreadable memory.max accepted")
 	}
-	if _, err := remoteExecutorHeadroom("home", stats, []byte("max"), []byte("max")); err == nil {
+	if _, err := remoteExecutorHeadroom("home", stats, []byte("max"), []byte("max"), nil); err == nil {
 		t.Fatal("unlimited memory.current accepted")
 	}
 }

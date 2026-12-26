@@ -1414,6 +1414,11 @@ with nothing in its place. Quotes are read, and a blank inside a word is an unde
 | `docker build`, `podman build`, `buildah bud` | image builds |
 | `bazel build`, `bazel test`, `gradle`, `mvn` | other build tools |
 
+The hook requires admission for every Make target. Once admitted, the command follows
+the [remote routing rules](admission.md#where-a-step-runs). For example, `make test lint`
+can run remotely, while `make verify-all` stays on the workstation by default because
+its receipt certifies the current checkout.
+
 The `gate verify`, `gate deadline` and `gate keygen` subcommands read or print only.
 
 `hooks.admission.commands` adds RE2 patterns, for example `'^just build( |$)'`. These patterns

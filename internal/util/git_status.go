@@ -61,7 +61,7 @@ func GitWorkingTreeChanges(ctx context.Context, dir string, timeout time.Duratio
 		return nil, err
 	}
 	scope := append([]string{"--", ":/"}, pathspec...)
-	statusArgs := append(globalExcludesArgs(probeCtx, dir), "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none")
+	statusArgs := append(GitGlobalExcludesArgs(probeCtx, dir), "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none")
 	status, err := RunGitTreeProbe(probeCtx, dir, MaxCommandOutputBytes, timeout, append(statusArgs, scope...)...)
 	if err != nil {
 		return nil, fmt.Errorf("git status in %s: %w", dir, withCommandDiagnostic(err, status.Stderr))
@@ -83,8 +83,22 @@ func RunGitTreeProbe(ctx context.Context, dir string, maxBytes int, timeout time
 	return RunGitProbeWithin(ctx, dir, maxBytes, timeout, argv...)
 }
 
-// GitFilterOption adjusts which configuration RefuseGitStatusFilters reads.
-type GitFilterOption func(*gitFilterProbe)
+// gitFilterQuery is what RefuseGitStatusFilters asks: which keys define a driver, and of which view of the
+// configuration.
+type gitFilterQuery struct {
+	probe gitFilterProbe
+	keys  string
+}
+
+// GitFilterOption adjusts which configuration and which drivers RefuseGitStatusFilters reads.
+type GitFilterOption func(*gitFilterQuery)
+
+// WithSmudgeFilters makes RefuseGitStatusFilters refuse a smudge command as well. A status does not run it,
+// but a checkout did: the file in the working tree is what it wrote, git can report that file as unchanged,
+// and a checkout elsewhere without the driver writes what the index holds.
+func WithSmudgeFilters() GitFilterOption {
+	return func(query *gitFilterQuery) { query.keys = checkoutFilterKeys }
+}
 
 // WithEffectiveGitConfig makes RefuseGitStatusFilters read filter drivers and the filter
 // attribute as a git command run under ctx's command environment does -- the global and system
@@ -98,7 +112,7 @@ type GitFilterOption func(*gitFilterProbe)
 // filter, or a global attr.tree, can hide a selection RunGitProbe still makes. A caller that
 // also probes through RunGitProbe runs the default check as well.
 func WithEffectiveGitConfig() GitFilterOption {
-	return func(probe *gitFilterProbe) { *probe = effectiveGitProbe }
+	return func(query *gitFilterQuery) { query.probe = effectiveGitProbe }
 }
 
 // RefuseGitStatusFilters fails with ErrGitStatusFilters when a clean or process filter that
@@ -115,17 +129,17 @@ func WithEffectiveGitConfig() GitFilterOption {
 // all (#640). Any failure to read the configuration or the attributes is an error, never an
 // all-clear.
 func RefuseGitStatusFilters(ctx context.Context, dir string, opts ...GitFilterOption) error {
-	probe := gitFilterProbe(RunGitProbe)
+	query := gitFilterQuery{probe: RunGitProbe, keys: statusFilterKeys}
 	for _, opt := range opts {
 		if opt != nil {
-			opt(&probe)
+			opt(&query)
 		}
 	}
-	keys, err := configuredStatusFilters(ctx, probe, dir)
+	keys, err := configuredStatusFilters(ctx, query, dir)
 	if err != nil || len(keys) == 0 {
 		return err
 	}
-	selected, err := selectedFilterDrivers(ctx, probe, dir)
+	selected, err := selectedFilterDrivers(ctx, query.probe, dir)
 	if err != nil {
 		return err
 	}
@@ -206,26 +220,19 @@ func hiddenIndexEntries(out []byte) []string {
 	return hidden
 }
 
-// globalExcludesArgs points the sealed status probe at the caller's global excludes file, so
-// the probe treats as ignored exactly what a plain `git status` does. Git resolves
-// core.excludesFile from the global config and otherwise falls back to
-// $XDG_CONFIG_HOME/git/ignore or ~/.config/git/ignore; the probe's sealed environment
-// (GIT_CONFIG_GLOBAL=/dev/null, no HOME) removes both, so a file only the user's global
-// ignore hides (.DS_Store, .idea/) would read as an untracked change. The path is resolved
-// here from the caller's environment and passed explicitly. This widens nothing: the
-// repository-local .git/info/exclude is already honoured inside the probe.
-func globalExcludesArgs(ctx context.Context, dir string) []string {
-	path := configuredGlobalExcludes(ctx, dir)
+// GitGlobalExcludesArgs returns the arguments that point a sealed probe at the caller's excludes
+// file, so the probe treats as ignored exactly what a plain `git status` does. Git resolves
+// core.excludesFile from every level of the configuration, the repository's before the user's, and
+// otherwise falls back to $XDG_CONFIG_HOME/git/ignore or ~/.config/git/ignore; the probe's sealed
+// environment (GIT_CONFIG_GLOBAL=/dev/null, XDG_CONFIG_HOME naming nothing) removes the user's
+// setting and the default, so a file only the user's ignore hides (.DS_Store, .idea/) would read as
+// an untracked change. The path is resolved here from the caller's environment and passed
+// explicitly. This widens nothing: the repository-local .git/info/exclude is already honoured
+// inside the probe.
+func GitGlobalExcludesArgs(ctx context.Context, dir string) []string {
+	path := configuredExcludes(ctx, dir)
 	if path == "" {
-		home := os.Getenv("HOME")
-		if home == "" {
-			// Git for Windows falls back to %USERPROFILE%, which os.UserHomeDir returns. No
-			// home directory at all means no default excludes file, which is what git sees too.
-			if userHome, err := os.UserHomeDir(); err == nil {
-				home = userHome
-			}
-		}
-		path = defaultGlobalExcludes(os.Getenv("XDG_CONFIG_HOME"), home)
+		path = GitUserFileDefault("ignore")
 	}
 	if path == "" {
 		return nil
@@ -237,23 +244,37 @@ func globalExcludesArgs(ctx context.Context, dir string) []string {
 	return []string{"-c", "core.excludesFile=" + path}
 }
 
-// configuredGlobalExcludes reads core.excludesFile from the caller's global git config,
-// expanded by git itself (--path). It returns "" when the key is unset or git fails.
-func configuredGlobalExcludes(ctx context.Context, dir string) string {
-	out, err := RunGit(ctx, dir, "config", "--global", "--path", "--get", "core.excludesFile")
+// configuredExcludes reads the core.excludesFile in force in dir under the caller's environment, includes
+// followed and a tilde expanded by git itself (--path). It returns "" when the key is unset or git fails.
+func configuredExcludes(ctx context.Context, dir string) string {
+	out, err := RunGit(ctx, dir, "config", "--path", "--get", "core.excludesFile")
 	if err != nil {
 		return ""
 	}
 	return strings.TrimSpace(out)
 }
 
-// defaultGlobalExcludes is git's fallback location for the global excludes file.
-func defaultGlobalExcludes(xdgConfigHome, home string) string {
+// GitUserFileDefault is where git looks for a file of the user, such as ignore or attributes, when no
+// setting names another, under the environment of this process. It returns "" without a home.
+func GitUserFileDefault(name string) string {
+	home := os.Getenv("HOME")
+	if home == "" {
+		// Git for Windows falls back to %USERPROFILE%, which os.UserHomeDir returns. No home
+		// directory at all means no default file, which is what git sees too.
+		if userHome, err := os.UserHomeDir(); err == nil {
+			home = userHome
+		}
+	}
+	return defaultGitUserFile(name, os.Getenv("XDG_CONFIG_HOME"), home)
+}
+
+// defaultGitUserFile is git's fallback location for name under its folder of the user's configuration.
+func defaultGitUserFile(name, xdgConfigHome, home string) string {
 	if xdgConfigHome != "" {
-		return filepath.Join(xdgConfigHome, "git", "ignore")
+		return filepath.Join(xdgConfigHome, "git", name)
 	}
 	if home != "" {
-		return filepath.Join(home, ".config", "git", "ignore")
+		return filepath.Join(home, ".config", "git", name)
 	}
 	return ""
 }

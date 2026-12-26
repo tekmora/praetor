@@ -65,7 +65,7 @@ func TestUnsupportedLocalMarkerAllowsRemoteSelection(t *testing.T) {
 	t.Setenv(admitBuilderLimitEnv, "1")
 	t.Setenv(admitLocalLeaseEnv, strconv.Itoa(os.Getppid()))
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-	err := runAdmit([]string{"--", "true"})
+	err := runAdmit([]string{"--remote", "--", "true"})
 	if err == nil || !strings.Contains(err.Error(), inventory) {
 		t.Fatalf("expected inventory lookup, got %v", err)
 	}

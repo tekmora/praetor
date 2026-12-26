@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"time"
 )
 
@@ -63,14 +64,22 @@ func RunGitProbeWithin(ctx context.Context, dir string, maxBytes int, timeout ti
 }
 
 // WithGitProbeEnvironment returns ctx carrying the command environment every read-only git
-// inspection runs under: no system or global configuration, no attribute file, no prompt, no
-// optional locks, no replace objects and no lazy fetch. A streaming inspection that cannot use
-// RunGitProbe's collected output takes the same environment from here.
+// inspection runs under: no system or global configuration, no system or user attribute file, no
+// prompt, no optional locks, no replace objects and no lazy fetch. A streaming inspection that cannot
+// use RunGitProbe's collected output takes the same environment from here.
+//
+// HOME is passed on except on Windows: git expands a tilde in a path of the repository's own settings
+// while it reads them, and without HOME every inspection of such a repository failed. So that HOME
+// brings no default ignore or attributes file of the user with it, XDG_CONFIG_HOME names nothing.
 func WithGitProbeEnvironment(ctx context.Context) (context.Context, error) {
-	return WithCommandEnvironment(ctx, []string{
+	environment := []string{
 		"PATH=" + os.Getenv("PATH"), "LANG=C.UTF-8", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull,
 		"GIT_ATTR_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "GIT_NO_REPLACE_OBJECTS=1", "GIT_NO_LAZY_FETCH=1",
-	})
+	}
+	if home := os.Getenv("HOME"); home != "" && runtime.GOOS != "windows" {
+		environment = append(environment, "HOME="+home, "XDG_CONFIG_HOME="+os.DevNull)
+	}
+	return WithCommandEnvironment(ctx, environment)
 }
 
 // GitProbeArgs prefixes a git inspection's arguments with the command-line overrides that

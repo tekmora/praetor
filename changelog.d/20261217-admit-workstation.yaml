@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: added
+title: praetorctl admit sends known test steps to a remote executor by itself when the checkout holds exactly what is staged and Git has nothing outside the snapshot that changes a file or the history. Go, Cargo, Make, unittest and the check scripts of npm and pnpm are on the list, and the executor installs the locked Node packages first. A step it sent by itself fails there when it writes into the checkout, and runs on the workstation when the checkout gives no snapshot any more. A memory scope in front is read through only with listed options and values, so a slice, a swap bound, a task or CPU quota or a MemoryMax below --memory-max keeps the step local. Every other step, also a listed one in a checkout with an unstaged or untracked file, stays local and is named, where an executor list sent every step before. --remote sends such a step, so pass it, without --fallback=local, to keep sending a step that is not on the list. --remote refuses a scope with a bound an executor does not hold.
+breaking: true

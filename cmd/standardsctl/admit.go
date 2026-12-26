@@ -19,7 +19,7 @@ import (
 )
 
 // admitUsage is the usage line `admit` prints on a malformed call.
-const admitUsage = "usage: praetorctl admit [--local] [--landing] [--max-local-builders N] [--fallback MODE] [--label L] [--memory-high 16G] [--memory-max 24G] [--memory-swap-max 4G] [--min-available-gib 12] " +
+const admitUsage = "usage: praetorctl admit [--local | --remote] [--landing] [--max-local-builders N] [--fallback MODE] [--label L] [--memory-high 16G] [--memory-max 24G] [--memory-swap-max 4G] [--min-available-gib 12] " +
 	"[--min-swap-free-gib 15] [--max-load N] [--wait 6h] [--timeout 6h] -- <command> [args...]"
 
 const admitExecutorEnv = "PRAETOR_ADMIT_EXECUTOR"
@@ -38,7 +38,9 @@ type admitOptions struct {
 	wait, poll   time.Duration
 	timeout      time.Duration
 	argv         []string
+	remoteArgv   []string // argv without the memory scope in front, for an executor
 	local        bool
+	remote       bool
 	defaultLoad  bool
 	builderLimit string
 	fallbackMode string
@@ -53,25 +55,89 @@ func runAdmit(args []string) error {
 	if err != nil {
 		return err
 	}
-	mode := os.Getenv(admitExecutorEnv)
-	local := opts.local || mode == "local"
-	if !local && mode != "" {
-		return fmt.Errorf("invalid %s=%q, use local or leave it unset", admitExecutorEnv, mode)
+	if err := opts.selectMode(os.Getenv(admitExecutorEnv)); err != nil {
+		return err
 	}
 	ctx := rootContext()
 	waitCtx, cancel := context.WithTimeout(ctx, opts.wait)
 	defer cancel()
 	nested, err := admission.InheritedLocalLease(waitCtx, os.Getenv(admitLocalLeaseEnv))
 	if err != nil {
-		if !local && waitCtx.Err() != nil {
-			return remoteWaitStatus(ctx, waitCtx, err)
+		if waitCtx.Err() != nil {
+			return waitStatus(ctx, waitCtx, err)
 		}
 		return fmt.Errorf("admit: inspect inherited local lease: %w", err)
 	}
-	if nested || local {
+	if opts.local || (nested && !opts.remote) {
 		return runLocalAdmit(ctx, waitCtx, opts, nested)
 	}
-	return runRemoteAdmit(ctx, waitCtx, opts, os.Getenv(admitExecutorsEnv))
+	return routeAdmit(ctx, waitCtx, opts, os.Getenv(admitExecutorsEnv))
+}
+
+// selectMode gives explicit flags precedence over the environment.
+func (o *admitOptions) selectMode(mode string) error {
+	switch {
+	case o.local && o.remote:
+		return admitStatus(2, errors.New("--local and --remote are mutually exclusive"))
+	case o.local || o.remote:
+	case mode == "local":
+		o.local = true
+	case mode != "":
+		return fmt.Errorf("invalid %s=%q, use local or leave it unset", admitExecutorEnv, mode)
+	}
+	if o.remote && o.fallbackMode != "" {
+		return admitStatus(2, errors.New("--remote cannot be combined with --fallback=local"))
+	}
+	return nil
+}
+
+// routeAdmit decides once, before reading an executor inventory or starting a step. A scope that bounds the
+// step in a way an executor would not keeps it here, and --remote cannot send it.
+func routeAdmit(ctx, waitCtx context.Context, opts admitOptions, path string) error {
+	podBytes, err := admission.LimitsMemoryMaxBytes(opts.limits)
+	if err != nil {
+		return err
+	}
+	step, unkept := admission.UnscopedStep(opts.argv), admission.UnenforcedScopeLimit(opts.argv, podBytes)
+	var why string
+	switch {
+	case unkept != "":
+		why = "the scope sets " + unkept + ", which an executor does not enforce"
+		if opts.remote {
+			return admitStatus(2, errors.New("--remote: "+why))
+		}
+	case !opts.remote:
+		why = keptHere(waitCtx, step)
+	}
+	if why == "" {
+		opts.remoteArgv = step
+		return runRemoteAdmit(ctx, waitCtx, opts, path)
+	}
+	if err := waitCtx.Err(); err != nil {
+		return waitStatus(ctx, waitCtx, err)
+	}
+	if _, err := fmt.Fprintf(os.Stderr, "may need the workstation: %s; %s\n", logWord(admission.StepName(step)), why); err != nil {
+		return err
+	}
+	return runLocalAdmit(ctx, waitCtx, opts, false)
+}
+
+// keptHere says why a step nobody sent with --remote stays on the workstation, or returns "".
+func keptHere(ctx context.Context, step []string) string {
+	send, outside := admission.AutomaticRemote(ctx, step)
+	if send {
+		return ""
+	}
+	if outside != "" {
+		outside = logWord(outside) + "; " // a name in it can come from a file of the user
+	}
+	return outside + "pass --remote to send it"
+}
+
+// logWord keeps caller-supplied names and diagnostics on one terminal-safe line.
+func logWord(word string) string {
+	quoted := strconv.Quote(word)
+	return quoted[1 : len(quoted)-1]
 }
 
 // runLocalAdmit waits for local host admission and holds the slot until the step exits.
@@ -97,10 +163,10 @@ func runLocalAdmit(ctx, waitCtx context.Context, opts admitOptions, nested bool)
 		}
 	}
 	if err != nil {
-		return err
+		return waitStatus(ctx, waitCtx, err)
 	}
 	if err := waitCtx.Err(); err != nil {
-		return fmt.Errorf("admission %s: %w", label, err)
+		return waitStatus(ctx, waitCtx, fmt.Errorf("admission %s: %w", label, err))
 	}
 	if err := logAdmitted(label, verdict); err != nil {
 		return err
@@ -149,20 +215,20 @@ func runRemoteAdmit(ctx, waitCtx context.Context, opts admitOptions, path string
 	}
 	remaining, err := remainingWait(waitCtx)
 	if err != nil {
-		return remoteWaitStatus(ctx, waitCtx, err)
+		return waitStatus(ctx, waitCtx, err)
 	}
 	waiter := admission.RemoteWaiter{Executors: executors, Policy: opts.policy, MaxWait: remaining, Poll: opts.poll,
 		DefaultLoad: opts.defaultLoad, Log: os.Stderr}
 	executor, info, verdict, err := waiter.Wait(waitCtx, opts.label)
 	if err != nil {
-		return remoteWaitStatus(ctx, waitCtx, err)
+		return waitStatus(ctx, waitCtx, err)
 	}
 	return runAdmittedRemoteStep(ctx, waitCtx, opts, executor, info, verdict)
 }
 
-// remoteWaitStatus refuses with status 75 when no executor was admitted or the wait budget ran out while the run
+// waitStatus refuses with status 75 when no host was admitted or the wait budget ran out while the run
 // itself was not cancelled; any other error passes through.
-func remoteWaitStatus(ctx, waitCtx context.Context, err error) error {
+func waitStatus(ctx, waitCtx context.Context, err error) error {
 	if ctx.Err() == nil && (errors.Is(err, admission.ErrNoExecutor) || waitCtx.Err() != nil ||
 		errors.Is(err, context.DeadlineExceeded)) {
 		return admitStatus(75, err)
@@ -192,14 +258,14 @@ func remainingWait(waitCtx context.Context) (time.Duration, error) {
 func runAdmittedRemoteStep(ctx, waitCtx context.Context, opts admitOptions, executor admission.Executor, info admission.RemoteAdmitInfo, verdict admission.Verdict) (resultErr error) {
 	concurrent, releaseLease, err := admitExecutorLease(waitCtx, executor.Name, 0)
 	if err != nil {
-		return remoteWaitStatus(ctx, waitCtx, err)
+		return waitStatus(ctx, waitCtx, err)
 	}
 	defer func() {
 		resultErr = errors.Join(resultErr, releaseLease())
 	}()
 	// The budget can run out while the reservation closes its roots; nothing starts after it.
 	if _, err := remainingWait(waitCtx); err != nil {
-		return remoteWaitStatus(ctx, waitCtx, err)
+		return waitStatus(ctx, waitCtx, err)
 	}
 	info.Concurrent = concurrent
 	info.Jobs = admission.StepParallelismJobs(info.Cores, concurrent)
@@ -210,12 +276,17 @@ func runAdmittedRemoteStep(ctx, waitCtx context.Context, opts admitOptions, exec
 	if err != nil {
 		return err
 	}
-	step := admission.DefaultStep(opts.label, opts.argv, opts.limits)
+	if opts.remote {
+		if _, err := fmt.Fprintln(os.Stderr, admission.RemoteSummary(ctx)); err != nil {
+			return err
+		}
+	}
+	step := admission.DefaultStep(opts.label, opts.remoteArgv, opts.limits)
 	step.Landing = opts.policy.Landing
+	step.Automatic = !opts.remote
 	code, err := admission.RunRemote(ctx, executor, step, opts.timeout, info.Jobs, memoryMax)
-	if errors.Is(err, admission.ErrExecutorLost) && opts.fallbackMode == "local" {
-		if _, werr := fmt.Fprintf(os.Stderr, "%s admission fallback: running on local after executor %s lost the step mid-run\n",
-			time.Now().Format("15:04:05"), executor.Name); werr != nil {
+	if reason := rerunHere(err, opts.fallbackMode, executor.Name); reason != "" {
+		if _, werr := fmt.Fprintf(os.Stderr, "%s admission fallback: running on local after %s\n", time.Now().Format("15:04:05"), reason); werr != nil {
 			return werr
 		}
 		fallbackCtx, fallbackCancel := context.WithTimeout(ctx, opts.wait)
@@ -223,6 +294,17 @@ func runAdmittedRemoteStep(ctx, waitCtx context.Context, opts admitOptions, exec
 		return errors.Join(releaseLease(), runLocalAdmit(ctx, fallbackCtx, opts, false))
 	}
 	return admitStatus(code, err)
+}
+
+// rerunHere returns why the workstation has to run the step after all, or "".
+func rerunHere(err error, fallback, executor string) string {
+	switch {
+	case errors.Is(err, admission.ErrCheckoutChanged):
+		return "the checkout changed while the step waited"
+	case errors.Is(err, admission.ErrExecutorLost) && fallback == "local":
+		return "executor " + executor + " lost the step mid-run"
+	}
+	return ""
 }
 
 // logAdmitted writes the local admission timestamp, label, and verdict reason to standard error.
@@ -257,7 +339,8 @@ func admitStatus(code int, err error) error {
 func parseAdmit(args []string) (admitOptions, error) {
 	fs := flag.NewFlagSet("admit", flag.ContinueOnError)
 	label := fs.String("label", "", "name of the step in admission lines and its scope (default: the command's name)")
-	local := fs.Bool("local", false, "run on the workstation explicitly; otherwise use "+admitExecutorsEnv)
+	local := fs.Bool("local", false, "run on the workstation explicitly")
+	remote := fs.Bool("remote", false, "require a remote executor even for an unknown kind of step")
 	landing := fs.Bool("landing", false, "the step pushes or lands a change: it goes before builds and is judged by the running threads (git push, git commit and gh pr merge are known)")
 	limitText := fs.String("max-local-builders", localBuilderDefault(), "maximum concurrent local builders (default from "+admitBuilderLimitEnv+")")
 	fallback := fs.String("fallback", "", "when a remote executor loses a step mid-run, run on the workstation if MODE is local")
@@ -287,15 +370,16 @@ func parseAdmit(args []string) (admitOptions, error) {
 		return admitOptions{}, fmt.Errorf("--fallback %q is invalid, use local", *fallback)
 	}
 	opts := admitOptions{label: *label, policy: policy, limits: admission.Limits{MemoryHigh: *high, MemoryMax: *limit, MemorySwapMax: *swapMax},
-		builderLimit: *limitText, wait: *wait, poll: *poll, timeout: *timeout, argv: argv, local: *local, defaultLoad: true, fallbackMode: *fallback}
+		builderLimit: *limitText, wait: *wait, poll: *poll, timeout: *timeout, argv: argv, local: *local, remote: *remote, defaultLoad: true, fallbackMode: *fallback}
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "max-load" {
 			opts.defaultLoad = false
 		}
 	})
 	if opts.label == "" {
-		opts.label = argv[0]
+		opts.label = admission.StepName(admission.UnscopedStep(argv))
 	}
+	opts.label = logWord(opts.label)
 	return opts, opts.validate()
 }
 

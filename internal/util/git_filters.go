@@ -13,6 +13,9 @@ import (
 // checkout.
 const statusFilterKeys = `^filter\..*\.(clean|process)$`
 
+// checkoutFilterKeys adds the smudge command (WithSmudgeFilters).
+const checkoutFilterKeys = `^filter\..*\.(clean|smudge|process)$`
+
 // maxCheckAttrRecords permits three attributes for each of 200,000 scoped paths.
 const maxCheckAttrRecords = 600000
 
@@ -28,12 +31,12 @@ func effectiveGitProbe(ctx context.Context, dir string, maxBytes int, args ...st
 	return runGitInspection(ctx, dir, maxBytes, GitProbeTimeout, args...)
 }
 
-// configuredStatusFilters returns the clean and process keys dir's configuration defines, as
-// probe reads it. The keys are sorted and unique, since a key set in more than one file is
+// configuredStatusFilters returns the driver keys of the query that dir's configuration defines, as
+// its probe reads it. The keys are sorted and unique, since a key set in more than one file is
 // listed once per file.
-func configuredStatusFilters(ctx context.Context, probe gitFilterProbe, dir string) ([]string, error) {
-	answer, runErr := probe(ctx, dir, maxGitFilterConfigBytes,
-		"config", "-z", "--name-only", "--get-regexp", statusFilterKeys)
+func configuredStatusFilters(ctx context.Context, query gitFilterQuery, dir string) ([]string, error) {
+	answer, runErr := query.probe(ctx, dir, maxGitFilterConfigBytes,
+		"config", "-z", "--name-only", "--get-regexp", query.keys)
 	result, status, err := gitAnswerStatus(answer, runErr, maxGitFilterConfigBytes)
 	if err != nil {
 		return nil, fmt.Errorf("inspect git filters in %s: %w", dir, withCommandDiagnostic(err, result.Stderr))

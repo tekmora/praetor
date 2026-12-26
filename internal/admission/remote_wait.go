@@ -234,8 +234,8 @@ func probeExecutor(ctx context.Context, e Executor) executorReading {
 	return readingFromSections(e, sections)
 }
 
-// readingFromSections turns the probe sections (load, meminfo, memory.max, memory.current, cpu.max, cpu.pressure)
-// into one executor reading; an unreadable cgroup counter fails closed by name.
+// readingFromSections turns the probe sections (load, meminfo, memory.max, memory.current, cpu.max, cpu.pressure,
+// memory.stat) into one executor reading; an unreadable counter of the middle four fails closed by name.
 func readingFromSections(e Executor, sections [][]byte) executorReading {
 	for _, section := range sections[2:6] {
 		if bytes.Contains(section, []byte("__MISSING__")) {
@@ -250,7 +250,7 @@ func readingFromSections(e Executor, sections [][]byte) executorReading {
 	if err != nil {
 		return executorReading{err: err}
 	}
-	headroom, err := remoteExecutorHeadroom(e.Name, stats, sections[2], sections[3])
+	headroom, err := remoteExecutorHeadroom(e.Name, stats, sections[2], sections[3], sections[6])
 	if err != nil {
 		return executorReading{err: err}
 	}

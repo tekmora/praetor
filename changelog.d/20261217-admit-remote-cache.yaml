@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: fixed
+title: praetorctl admit no longer counts the inactive file cache of a remote executor as used memory. An idle executor with warm build caches accepts steps again.
+breaking: false
