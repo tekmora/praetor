@@ -394,11 +394,18 @@ post-commit hook's text becomes `post-commit sync`. One rendered entry is bounde
 `state sync` keeps `STATE.md` bounded without a manual step
 (`internal/state/state_rotate.go`). While the log holds at most 200 entries and at most
 256 KiB, sync only appends. Once either trigger is crossed, the same sync moves the
-oldest entries into a new file beside the ledger, `.workingdir/STATE.history-<UTC
+oldest entries into `.workingdir/archive/STATE.history-<UTC
 timestamp>.md`, and keeps the newest 100 entries (at most 128 KiB of them), then appends
 its own entry. That entry names the archive, for example
-`- sync; archived 101 entries to STATE.history-20260926T101500.123456789Z.md | …`, and
+`- sync; archived 101 entries to archive/STATE.history-20260926T101500.123456789Z.md | …`, and
 `praetorctl state sync` prints the same.
+
+Run `praetorctl state history [dir|--dir=.]` to find published files in both
+`.workingdir/archive/` and the legacy top level of `.workingdir/`. Paths are relative
+to the checkout that owns the ledger, which the command identifies for linked worktrees.
+Archives already on disk stay where they were published. The inventory includes complete
+archives from rotations whose final `STATE.md` replacement failed, so archived entries
+may also appear in the live ledger or in an archive from a retry.
 
 - Only whole entries move, oldest first, as one contiguous run copied byte for byte;
   the preamble before the first entry stays. An entry larger than the 128 KiB keep bound
