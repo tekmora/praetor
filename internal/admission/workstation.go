@@ -70,7 +70,7 @@ func StepName(argv []string) string {
 // or one submodule keeps it here, whatever the program is: what a step reads cannot be told from its
 // words, and the executor would judge another state without a word. A variable that sets up a tool
 // keeps it here too, since the executor does not get it. So does a HEAD or an index that moves while
-// the checkout is compared, and Git state outside the snapshot, which why then names.
+// the checkout is compared, and Git state outside the snapshot. why names the variable or that state.
 func AutomaticRemote(ctx context.Context, argv []string) (send bool, why string) {
 	_, why, send = automaticSnapshot(ctx, argv)
 	return send, why
@@ -84,8 +84,11 @@ func automaticSnapshot(ctx context.Context, argv []string) (gitSnapshot, string,
 		return gitSnapshot{}, "", false
 	}
 	paths, ok := rule.operands(args)
-	if !ok || toolVariable(os.Environ()) != "" {
+	if !ok {
 		return gitSnapshot{}, "", false
+	}
+	if name := toolVariable(os.Environ()); name != "" {
+		return gitSnapshot{}, "the variable " + name + " is set here, which an executor does not get", false
 	}
 	ctx, cancel := context.WithTimeout(ctx, snapshotTimeout)
 	defer cancel()

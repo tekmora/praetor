@@ -63,10 +63,16 @@ func clearToolVariables(t *testing.T) {
 // assertWorkstationRoute stops both paths before execution, even for an unexpected route.
 func assertWorkstationRoute(t *testing.T, step, localName string) {
 	t.Helper()
+	assertWorkstationReason(t, step, localName, "")
+}
+
+// assertWorkstationReason is assertWorkstationRoute for a step whose line has to say why it stays.
+func assertWorkstationReason(t *testing.T, step, localName, why string) {
+	t.Helper()
 	out, log, code := runAdmitCaptured(t, append([]string{"--max-local-builders=0", "--"}, strings.Fields(step)...)...)
 	want := "missing-inventory.json"
 	if localName != "" {
-		want = "may need the workstation: " + localName + "; pass --remote to send it\n"
+		want = "may need the workstation: " + localName + "; " + why + "pass --remote to send it\n"
 	}
 	if code != 1 || out != "" || !strings.Contains(log, want) || strings.Contains(log, "canary") {
 		t.Errorf("%s: want %q, got %d %q %q", step, want, code, out, log)
@@ -148,7 +154,7 @@ func TestAdmitWorkstationUnknown(t *testing.T) {
 }
 
 // TestAdmitWorkstationVariables keeps a step here when a variable sets up a tool, whatever the program of
-// the step: a package script can start go. One that names a place or bounds how much runs does not.
+// the step: a package script can start go. The line names it. One that names a place or bounds how much runs keeps nothing here.
 func TestAdmitWorkstationVariables(t *testing.T) {
 	workstationFixture(t)
 	for _, tc := range []struct{ name, value, step, local string }{
@@ -157,17 +163,18 @@ func TestAdmitWorkstationVariables(t *testing.T) {
 		{"GOFLAGS", "-tags=canary", "npm test", "npm test"}, {"GOFLAGS", "-tags=canary", "python3 tools/test_one.py", "python3"}, {"CC", "", "make test", "make"}, {"PYTHON", "", "make test", "make"},
 		{"CFLAGS", "-DCANARY", "make test", "make"}, {"LDLIBS", "-lcanary", "make test", "make"}, {"CC_x86_64_unknown_linux_gnu", "canary", "cargo test", "cargo test"},
 		{"PKG_CONFIG_PATH", "/canary", "go test", "go test"}, {"CPLUS_INCLUDE_PATH", "/canary", "go test", "go test"}, {"CI", "true", "npm test", "npm test"}, {"CIRCLE", "x", "npm test", ""},
-		{"RUSTFLAGS", "", "cargo test", "cargo test"}, {"RUSTFLAGS", "", "make test", "make"}, {"npm_config_canary", "", "npm test", "npm test"}, {"MAKEFLAGS", "", "make test", ""},
+		{"RUSTFLAGS", "", "cargo test", "cargo test"}, {"RUSTFLAGS", "", "make test", "make"}, {"npm_config_engine_strict", "", "npm test", "npm test"}, {"MAKEFLAGS", "", "make test", ""},
 		{"NODE_PATH", "/canary", "npm test", "npm test"}, {"npm_config_https_proxy", "canary", "npm test", ""}, {"CARGO_HTTP_PROXY", "canary", "cargo test", ""},
 		{"GOTMPDIR", "/canary", "go test", ""}, {"GOMAXPROCS", "2", "make test", ""}, {"GOEXPERIMENT", "canary", "make test", "make"}, {"CC", "canary", "go test", "go test"},
 		{"RUSTFLAGS", "canary", "cargo check", "cargo check"}, {"RUST_BACKTRACE", "1", "cargo check", ""}, {"CARGO_BUILD_TARGET", "canary", "cargo test", "cargo test"},
 		{"PYTHONPATH", "canary", "python3 tools/test_one.py", "python3"}, {"PYTHONUNBUFFERED", "1", "python3 tools/test_one.py", ""},
-		{"NODE_ENV", "canary", "npm test", "npm test"}, {"npm_config_canary", "x", "pnpm test", "pnpm test"}, {"npm_config_cache", "/canary", "npm test", ""},
+		{"NODE_ENV", "canary", "npm test", "npm test"}, {"npm_config_engine_strict", "x", "pnpm test", "pnpm test"}, {"npm_config_cache", "/canary", "npm test", ""},
 		{"MAKEFLAGS", "-- X=canary", "make lint", "make"}, {"MAKEFLAGS", "-j6", "make lint", ""}, {"MAKEFLAGS", "-j6 -- X=canary", "make lint", "make"}, {"MAKEFLAGS", "-- X=canary", "go test", "go test"}, {"PRAETOR_CANARY", "x", "go test", ""}, {"GO_CANARY", "x", "go test", ""},
+		{"FC_FONTATIONS", "1", "go vet ./...", ""}, {"FC_x86_64", "gfortran", "go vet ./...", "go vet"},
 	} {
 		t.Run(tc.name+"="+tc.value+" "+tc.step, func(t *testing.T) {
 			t.Setenv(tc.name, tc.value)
-			assertWorkstationRoute(t, tc.step, tc.local)
+			assertWorkstationReason(t, tc.step, tc.local, "the variable "+tc.name+" is set here, which an executor does not get; ")
 		})
 	}
 }

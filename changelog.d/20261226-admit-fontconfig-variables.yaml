@@ -1,0 +1,2 @@
+type: fixed
+title: 'Known test steps leave a workstation with a desktop session again: `praetorctl admit` took `FC_FONTATIONS`, a variable of the font library, for a setting of the Fortran compiler `FC` and kept every step local. The line `may need the workstation` names the variable that keeps a step'
