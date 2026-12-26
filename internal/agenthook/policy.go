@@ -823,6 +823,7 @@ func (s *shellSpans) maskWord(word string, end int) {
 
 // noteWord keeps the words of the command, without redirected files and descriptor numbers.
 func (s *shellSpans) noteWord(word string, end int) {
+	shellScanned("word", len(word))
 	descriptor := allDigits(word) && end < len(s.command) && strings.IndexByte("<>", s.command[end]) >= 0
 	if !s.redirectData && !descriptor && (len(s.spanWords) > 0 || !shellPrefixWord(word)) {
 		s.spanWords = append(s.spanWords, word)
@@ -903,6 +904,7 @@ func (s *shellSpans) openExecution(closer byte, width int) bool {
 
 // closeFrame retains executable bodies for independent, iterative command scanning.
 func (s *shellSpans) closeFrame() {
+	shellScanned("close", 1)
 	// The substitution can end before its document starts.
 	s.raw = s.raw || slices.ContainsFunc(s.documents, func(document shellDocument) bool { return document.depth == len(s.stack) })
 	if len(s.stack) == s.executionDepth {
@@ -976,6 +978,7 @@ func (s *shellSpans) comment() bool {
 // documentData excludes body text while keeping executable expansions available to policy.
 func (s *shellSpans) documentData(document shellDocument, start int) {
 	body := s.command[start:s.position]
+	shellScanned("document", len(body))
 	s.mask(start, s.position)
 	s.blank(start, s.position, ' ')
 	s.bodies = append(s.bodies, shellBody{document.opener, start, s.closing, document.expandable})
@@ -1004,6 +1007,7 @@ func (s *shellSpans) singleQuote() bool {
 		s.err = fmt.Errorf("invalid shell command: unbalanced quote")
 		return false
 	}
+	shellScanned("quote", end+2)
 	s.uncertain = s.uncertain || strings.ContainsAny(s.command[s.position:s.position+end+2], "\r\n")
 	s.blank(s.position+1, s.position+end+1, '_')
 	s.position += end + 2

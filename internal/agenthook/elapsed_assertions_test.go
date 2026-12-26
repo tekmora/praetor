@@ -30,11 +30,7 @@ func TestCorrelationElapsedAssertions(t *testing.T) {
 		t.Fatalf("enumerate package tests: %v (%d paths)", err, len(paths))
 	}
 	// Exceptions are keyed by file:function, explain why wall time is required and name the day they were added and expire.
-	allow := map[string]string{
-		"shell_consumers_test.go:TestShellReaderLongCommandBound": "a walk that rescans the words of a command shows only as time: " +
-			"the quadratic one took 81 s on this command, against a bound of 2 s, one minute under the race detector " +
-			"(category D, added 2026-12-25, expires 2027-04-24)",
-	}
+	allow := map[string]string{}
 	for key, reason := range allow {
 		if err := timingExceptionLive(reason, time.Now()); err != nil {
 			t.Errorf("timing exception %s: %v", key, err)
