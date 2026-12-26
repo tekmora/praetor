@@ -1,0 +1,275 @@
+package adopt
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// checkpointModulePaths returns the bundle's Python files beside checkpoint.py and common.py, in
+// install order.
+func checkpointModulePaths() []string {
+	return slices.DeleteFunc(slices.Clone(checkpointBundle), func(rel string) bool {
+		return !isBundleScript(rel) || rel == checkpointScript || rel == checkpointCommon
+	})
+}
+
+// Boundary: every loop over the bundle stops at maxCheckpointSources, so a longer bundle would
+// lose its last files without a word.
+func TestCheckpointBundle_FitsItsBound(t *testing.T) {
+	if len(checkpointBundle) > maxCheckpointSources {
+		t.Fatalf("the bundle holds %d files, the loops over it stop at %d", len(checkpointBundle), maxCheckpointSources)
+	}
+	if modules := checkpointModulePaths(); len(modules) != len(checkpointBundle)-3 {
+		t.Fatalf("modules = %q", modules)
+	}
+}
+
+// Positive: the bundle holds every sibling its files import, each before the file that imports
+// it, so an interrupted installation leaves no script that names a missing module.
+func TestCheckpointBundle_HoldsEveryImportInOrder(t *testing.T) {
+	siblings, err := filepath.Glob(filepath.Join("..", "..", ".config", "lefthook", "scripts", "*.py"))
+	if err != nil || len(siblings) < len(checkpointModulePaths()) {
+		t.Fatalf("siblings = %q: %v", siblings, err)
+	}
+	for position, rel := range checkpointBundle {
+		if !isBundleScript(rel) {
+			continue
+		}
+		text := []byte(shippedCheckpointText(t, rel))
+		for _, sibling := range siblings {
+			imported := ".config/lefthook/scripts/" + filepath.Base(sibling)
+			if !importsBundleModule(text, imported) {
+				continue
+			}
+			if at := slices.Index(checkpointBundle, imported); at < 0 || at > position {
+				t.Errorf("%s imports %s, which the bundle holds at %d, not before %d", rel, imported, at, position)
+			}
+		}
+	}
+}
+
+// Negative: a longer name, an indented line and a mention in a comment are no import. Positive:
+// both import forms are.
+func TestImportsBundleModule(t *testing.T) {
+	for text, want := range map[string]bool{
+		"from common_tools import HookError\n":    true,
+		"import os\nimport common_tools\n":        true,
+		"from common_tools_extra import x\n":      false,
+		"# from common_tools import HookError\n":  false,
+		"    import common_tools\n":               false,
+		"import common\nfrom common import run\n": false,
+	} {
+		if got := importsBundleModule([]byte(text), checkpointCommonTools); got != want {
+			t.Errorf("%q: imports = %v, want %v", text, got, want)
+		}
+	}
+}
+
+// vendoredModuleSession places kept files of a bundle whose checkpoint.py imports the policy
+// module in a vendored repository.
+func vendoredModuleSession(t *testing.T, kept map[string]string) (*adoptSession, string) {
+	t.Helper()
+	source := checkpointSourceFixture(t, true)
+	script := "from checkpoint_policy import POLICY\n"
+	mustWrite(t, filepath.Join(source, filepath.FromSlash(checkpointScript)), script)
+	session := checkpointSession(t, source)
+	placeBundleFiles(t, session, kept)
+	return session, script
+}
+
+// Negative: a verified checkpoint.py that imports a missing module cannot run, and the module
+// would be of another version than the common.py that differs: nothing is installed, and the
+// error names both files.
+func TestVendoredModules_NeededOneMissingIsRefused(t *testing.T) {
+	kept := map[string]string{
+		checkpointScript: "from checkpoint_policy import POLICY\n",
+		checkpointCommon: checkpointFixtureTexts[checkpointCommon] + olderBundleText,
+	}
+	session, _ := vendoredModuleSession(t, kept)
+	ready, err := reconcileCheckpointBundle(t.Context(), session, true)
+	if err == nil || ready {
+		t.Fatalf("ready=%v err=%v, want a refusal", ready, err)
+	}
+	for _, want := range []string{checkpointPolicyModule + " is missing", "the kept " + checkpointCommon} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q lacks %q", err, want)
+		}
+	}
+	if got := missingBundleFiles(session, checkpointModulePaths()...); len(got) != len(checkpointModulePaths()) {
+		t.Errorf("only %q are missing, want no module installed", got)
+	}
+}
+
+// Positive: a verified pair without modules gets all of them. Boundary: a complete set with one
+// edited module is kept as it is, with one note.
+func TestVendoredModules_GapsAreFilledAndEditsKept(t *testing.T) {
+	session, script := vendoredModuleSession(t, map[string]string{
+		checkpointScript: "from checkpoint_policy import POLICY\n",
+		checkpointCommon: checkpointFixtureTexts[checkpointCommon],
+	})
+	if ready, err := reconcileCheckpointBundle(t.Context(), session, true); err != nil || !ready {
+		t.Fatalf("ready=%v err=%v", ready, err)
+	}
+	if got := missingBundleFiles(session, checkpointBundle...); len(got) != 0 {
+		t.Errorf("not installed: %q", got)
+	}
+	kept := map[string]string{checkpointScript: script}
+	for _, rel := range checkpointBundle {
+		if isBundleScript(rel) && rel != checkpointScript {
+			kept[rel] = checkpointFixtureTexts[rel]
+		}
+	}
+	kept[checkpointTree] += "# local change\n"
+	edited, _ := vendoredModuleSession(t, kept)
+	checkPreservedPair(t, edited, kept)
+}
+
+// Positive: without a vendored policy an unedited earlier pair, which has no modules, is renewed
+// to the full bundle without --force. Negative: an edited module keeps the bundle and is named.
+func TestReconcileCheckpointBundle_ModulesFollowTheBundle(t *testing.T) {
+	session := checkpointSession(t, checkpointSourceFixture(t, true))
+	placeBundleFiles(t, session, map[string]string{
+		checkpointScript: firstPriorCheckpointText(t, checkpointScript),
+		checkpointCommon: firstPriorCheckpointText(t, checkpointCommon),
+	})
+	if ready, err := reconcileCheckpointBundle(t.Context(), session, false); err != nil || !ready {
+		t.Fatalf("ready=%v err=%v", ready, err)
+	}
+	for _, rel := range checkpointBundle {
+		if got := mustRead(t, filepath.Join(session.repoPath, filepath.FromSlash(rel))); got != checkpointFixtureTexts[rel] {
+			t.Errorf("%s is not the verified source: %q", rel, got)
+		}
+	}
+	edited := checkpointSession(t, checkpointSourceFixture(t, true))
+	edited.opts.Force = true
+	placeBundleFiles(t, edited, map[string]string{
+		checkpointScript: firstPriorCheckpointText(t, checkpointScript), checkpointBase: "VALUE = 'edited'\n",
+	})
+	ready, err := reconcileCheckpointBundle(t.Context(), edited, false)
+	if err == nil || ready || !strings.Contains(err.Error(), checkpointBase+" differs") {
+		t.Fatalf("ready=%v err=%v, want the edited module named", ready, err)
+	}
+}
+
+// scriptLineCeiling is the most lines of code a Python script adoption writes may hold: an
+// adopter's Codacy reports a file of 500, and the adopter cannot change a file Praetor writes.
+const scriptLineCeiling = 499
+
+// scriptsOverCeiling names each script that does not fit yet with the most lines it may hold.
+// The number may only fall; an entry whose script fits is refused.
+var scriptsOverCeiling = map[string]int{
+	// Split by the block_evasion slice of engine-codacy-split-sequence-20261222.
+	evasionHookFile: 1552,
+}
+
+// pythonCodeLines counts the lines of a Python text that are neither blank nor a comment alone.
+// Lizard, which Codacy runs, counts the same lines, docstrings included.
+func pythonCodeLines(text string) int {
+	count := 0
+	for _, line := range strings.Split(text, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" && !strings.HasPrefix(trimmed, "#") {
+			count++
+		}
+	}
+	return count
+}
+
+// ceilingFindings returns one line per script of texts that breaks the ceiling or its entry in
+// over, and per entry without a script.
+func ceilingFindings(texts map[string]string, over map[string]int) []string {
+	var findings []string
+	for rel, text := range texts {
+		lines, bound := pythonCodeLines(text), scriptLineCeiling
+		if held, ok := over[rel]; ok {
+			if lines <= scriptLineCeiling {
+				findings = append(findings, fmt.Sprintf("%s fits with %d lines: remove its entry", rel, lines))
+			}
+			bound = held
+		}
+		if lines > bound {
+			findings = append(findings, fmt.Sprintf("%s holds %d lines of code, limit %d", rel, lines, bound))
+		}
+	}
+	for rel := range over {
+		if _, ok := texts[rel]; !ok {
+			findings = append(findings, rel+" is no script adoption writes: remove its entry")
+		}
+	}
+	slices.Sort(findings)
+	return findings
+}
+
+// writtenPythonScripts returns the text of every Python script adoption writes, read from the
+// tree the emitted adopter checks scan.
+func writtenPythonScripts(t *testing.T) map[string]string {
+	t.Helper()
+	root := emittedAdopterTree(t)
+	texts := map[string]string{}
+	err := filepath.WalkDir(root, func(file string, entry os.DirEntry, err error) error {
+		if err != nil || entry.IsDir() || filepath.Ext(file) != ".py" {
+			return err
+		}
+		data, readErr := os.ReadFile(file)
+		rel, relErr := filepath.Rel(root, file)
+		if readErr != nil || relErr != nil {
+			return fmt.Errorf("read %s: %v, %v", file, readErr, relErr)
+		}
+		texts[filepath.ToSlash(rel)] = string(data)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return texts
+}
+
+// Positive: every Python script adoption writes fits the ceiling or holds its named entry.
+func TestRenderedPythonScriptsFitTheCeiling(t *testing.T) {
+	texts := writtenPythonScripts(t)
+	for _, rel := range checkpointBundle {
+		if _, ok := texts[rel]; isBundleScript(rel) && !ok {
+			t.Errorf("%s is not measured", rel)
+		}
+	}
+	for _, finding := range ceilingFindings(texts, scriptsOverCeiling) {
+		t.Error(finding)
+	}
+}
+
+// Negative: 500 lines, a script past its entry, an entry whose script fits, an entry without a
+// script and both scripts as shipped before the split are reported. Boundary: 499 lines beside
+// blank and comment lines pass.
+func TestScriptCeilingPlanted(t *testing.T) {
+	lines := func(count int) string { return "# note\n\n" + strings.Repeat("VALUE = 1\n", count) }
+	for _, tc := range []struct {
+		name  string
+		texts map[string]string
+		over  map[string]int
+		want  []string
+	}{
+		{"fits", map[string]string{"a.py": lines(499)}, nil, nil},
+		{"one over", map[string]string{"a.py": lines(500)}, nil, []string{"a.py holds 500 lines of code, limit 499"}},
+		{"held", map[string]string{"a.py": lines(600)}, map[string]int{"a.py": 600}, nil},
+		{"grown", map[string]string{"a.py": lines(601)}, map[string]int{"a.py": 600}, []string{"a.py holds 601 lines of code, limit 600"}},
+		{"settled", map[string]string{"a.py": lines(499)}, map[string]int{"a.py": 600}, []string{"a.py fits with 499 lines: remove its entry"}},
+		{"gone", nil, map[string]int{"a.py": 600}, []string{"a.py is no script adoption writes: remove its entry"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ceilingFindings(tc.texts, tc.over); !slices.Equal(got, tc.want) {
+				t.Errorf("findings = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	before := map[string]string{
+		checkpointScript: mustRead(t, filepath.Join(checkpointFixtureDir(checkpointScript), "stop-shares.checkpoint.py.txt")),
+		checkpointCommon: mustRead(t, filepath.Join(checkpointFixtureDir(checkpointCommon), "stop-shares.common.py.txt")),
+	}
+	if got := ceilingFindings(before, nil); len(got) != len(before) {
+		t.Errorf("a script as shipped before the split passes: %q", got)
+	}
+}

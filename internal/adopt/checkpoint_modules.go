@@ -1,0 +1,125 @@
+package adopt
+
+import (
+	"context"
+	"fmt"
+	"path"
+	"regexp"
+	"slices"
+	"strings"
+)
+
+// The modules checkpoint.py and common.py import. Each script stays below the 500 lines of code
+// an adopter's Codacy allows per file, which the adopter cannot change in a file Praetor writes
+// (TestRenderedPythonScriptsFitTheCeiling).
+const (
+	checkpointCommonTools   = ".config/lefthook/scripts/common_tools.py"
+	checkpointCommonProcess = ".config/lefthook/scripts/common_process.py"
+	checkpointCommonGitenv  = ".config/lefthook/scripts/common_gitenv.py"
+	checkpointCommonSession = ".config/lefthook/scripts/common_session.py"
+	checkpointBase          = ".config/lefthook/scripts/checkpoint_base.py"
+	checkpointPolicyModule  = ".config/lefthook/scripts/checkpoint_policy.py"
+	checkpointTree          = ".config/lefthook/scripts/checkpoint_tree.py"
+	checkpointLanded        = ".config/lefthook/scripts/checkpoint_landed.py"
+	checkpointPublication   = ".config/lefthook/scripts/checkpoint_publication.py"
+)
+
+// checkpointBundle lists the files adoption copies from the verified source root, in the order it
+// installs them: each file after the modules it imports, so an interrupted run leaves no script
+// that names a missing module.
+var checkpointBundle = []string{
+	checkpointCommonTools, checkpointCommonProcess, checkpointCommonGitenv, checkpointCommonSession,
+	checkpointCommon,
+	checkpointBase, checkpointPolicyModule, checkpointTree, checkpointLanded, checkpointPublication,
+	checkpointScript,
+	checkpointLauncher,
+}
+
+// vendoredScripts groups the bundle's Python files of a repository by their state.
+type vendoredScripts struct {
+	missing, current, other []string
+}
+
+// vendoredScriptsOf observes every Python file of the bundle, the evaluator and its helper first,
+// so a file that cannot be read is reported under the name an operator knows.
+func vendoredScriptsOf(ctx context.Context, s *adoptSession, sources []checkpointSource) (vendoredScripts, error) {
+	names := []string{checkpointScript, checkpointCommon}
+	for _, name := range checkpointBundle {
+		if isBundleScript(name) && !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	var found vendoredScripts
+	for _, name := range names {
+		state, err := bundleFileStateOf(ctx, s, sources, name)
+		if err != nil {
+			return vendoredScripts{}, err
+		}
+		switch state {
+		case bundleFileMissing:
+			found.missing = append(found.missing, name)
+		case bundleFileCurrent:
+			found.current = append(found.current, name)
+		case bundleFileOther:
+			found.other = append(found.other, name)
+		}
+	}
+	return found, nil
+}
+
+// isBundleScript reports whether the bundle file at rel is a Python file. The launcher is not:
+// it imports nothing, so it never mixes versions with the others.
+func isBundleScript(rel string) bool {
+	return path.Ext(rel) == ".py"
+}
+
+// vendoredHelperFits decides which bundle files a vendored repository still needs. Only filling a
+// gap can introduce a version mismatch, so the plan depends on the Python files that differ:
+//
+//   - none differs: every gap is filled.
+//   - one differs while checkpoint.py or common.py is missing: refused.
+//   - one differs and a verified file imports a missing module: refused, because that module
+//     would come from another version than the file that differs.
+//   - one differs otherwise, an older pair without modules or a complete set: the Python files
+//     stay as they are and none is added. One script often changes alone.
+func vendoredHelperFits(ctx context.Context, s *adoptSession, sources []checkpointSource) ([]checkpointSource, error) {
+	found, err := vendoredScriptsOf(ctx, s, sources)
+	if err != nil {
+		return nil, err
+	}
+	if len(found.other) == 0 {
+		return sources, nil
+	}
+	if missing := neededMissingScript(found, sources); missing != "" {
+		return nil, fmt.Errorf("%s is missing, and the kept %s differs from the verified source: "+
+			"restore both scripts from the same reviewed checkout, then adopt again", missing, found.other[0])
+	}
+	s.report.addWarning("Kept checkpoint.py and common.py together. The pair differs from the verified source.")
+	return slices.DeleteFunc(slices.Clone(sources), func(source checkpointSource) bool {
+		return isBundleScript(source.path)
+	}), nil
+}
+
+// neededMissingScript returns the first missing Python file the repository's evaluator cannot run
+// without: checkpoint.py or common.py, or a module a verified file of the repository imports. It
+// returns "" when there is none.
+func neededMissingScript(found vendoredScripts, sources []checkpointSource) string {
+	for _, missing := range found.missing {
+		if missing == checkpointScript || missing == checkpointCommon {
+			return missing
+		}
+		for _, source := range sources {
+			if slices.Contains(found.current, source.path) && importsBundleModule(source.data, missing) {
+				return missing
+			}
+		}
+	}
+	return ""
+}
+
+// importsBundleModule reports whether the Python text imports the bundle module at rel by an
+// import line of its own, the one form the bundle's files use.
+func importsBundleModule(text []byte, rel string) bool {
+	module := strings.TrimSuffix(path.Base(rel), path.Ext(rel))
+	return regexp.MustCompile(`(?m)^(?:from|import) ` + regexp.QuoteMeta(module) + `\b`).Match(text)
+}

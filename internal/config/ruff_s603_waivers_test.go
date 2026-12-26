@@ -1023,7 +1023,7 @@ func TestTrackedRuffS603PathsKeepsBackslashNames(t *testing.T) {
 // Negative: a tracked Python file holding two noqa S603 waivers fails even when a live S603
 // exception entry exists for its path; each entry authorizes a single waived process start.
 func TestRuffS603SecondWaiverInOneFileFails(t *testing.T) {
-	const commonPy = ".config/lefthook/scripts/common.py"
+	const commonPy = ".config/lefthook/scripts/common_process.py"
 	twoWaivers := ruffS603WaiverLine + "y = g()  # noqa: S603, RUF100 2026-12-19\n"
 	root := ruffS603RepoWith(t, [][2]string{{commonPy, twoWaivers}})
 	waived := ruffS603ScanWaived(t, root)

@@ -17,9 +17,18 @@ import (
 
 // checkpointFixtureTexts are stand-in texts for every file of the checkpoint bundle.
 var checkpointFixtureTexts = map[string]string{
-	checkpointScript:   "#!/usr/bin/env python3\nprint('shared')\n",
-	checkpointCommon:   "class HookError(Exception):\n    pass\n",
-	checkpointLauncher: "#!/bin/sh\nexec python3 \"$@\"\n",
+	checkpointScript:        "#!/usr/bin/env python3\nprint('shared')\n",
+	checkpointCommon:        "class HookError(Exception):\n    pass\n",
+	checkpointLauncher:      "#!/bin/sh\nexec python3 \"$@\"\n",
+	checkpointCommonTools:   "VALUE = 1\n",
+	checkpointCommonProcess: "VALUE = 2\n",
+	checkpointCommonGitenv:  "VALUE = 3\n",
+	checkpointCommonSession: "VALUE = 4\n",
+	checkpointBase:          "VALUE = 5\n",
+	checkpointPolicyModule:  "VALUE = 6\n",
+	checkpointTree:          "VALUE = 7\n",
+	checkpointLanded:        "VALUE = 8\n",
+	checkpointPublication:   "VALUE = 9\n",
 }
 
 // writeCheckpointBundle writes a stand-in for every file of the checkpoint bundle under root.

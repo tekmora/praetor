@@ -33,6 +33,7 @@ SCOPE_SPEC.loader.exec_module(SCOPE)
 PLANNER_SPEC = importlib.util.spec_from_file_location("checkpoint_planner", ROOT / ".config/lefthook/scripts/checkpoint.py")
 PLANNER = importlib.util.module_from_spec(PLANNER_SPEC)
 PLANNER_SPEC.loader.exec_module(PLANNER)
+from bundle_patch import patched  # noqa: E402
 # Every child this suite starts goes through the harness driver's run_child: a child that a
 # signal ends is started once more, and both attempts are reported with the child's path
 # and version (#809).
@@ -139,7 +140,7 @@ class CheckpointRemote(unittest.TestCase):
             for posix in (True, False):
                 with (
                     self.subTest(remote=remote, posix=posix),
-                    mock.patch.object(PLANNER, "POSIX", posix),
+                    patched("checkpoint", "POSIX", posix),
                     self.assertRaises(PLANNER.CheckpointError) as failure,
                 ):
                     PLANNER._validate_remote(
@@ -176,7 +177,7 @@ class MissingHookTools(unittest.TestCase):
         self.assertIn("lefthook not found on PATH", diagnostic.getvalue())
         self.assertIn("Restore: go -C", diagnostic.getvalue())
         self.assertNotIn("[Errno 2]", diagnostic.getvalue())
-        with mock.patch("common._spawn_bounded", side_effect=error):
+        with patched("common", "_spawn_bounded", side_effect=error):
             for job in (ADAPTER.verify_state, lambda: ADAPTER.checkpoint("tool")):
                 with self.assertRaisesRegex(ADAPTER.HookError, "Restore: go -C"):
                     job()
@@ -1026,14 +1027,13 @@ class NativeLefthook(unittest.TestCase):
 
     def test_session_root_refuses_to_guess_when_git_cannot_answer_in_time(self):
         worktree = self.linked_worktree(self.root / ".claude/worktrees/agent/tree")
-        common = sys.modules[ADAPTER.session_root.__module__]
         with self.assertRaisesRegex(ADAPTER.HookError, "budget spent"):
             ADAPTER.session_root(self.root, str(worktree), ADAPTER.HookBudget(0))
-        stalled = mock.patch.object(common, "run_bounded",
+        stalled = patched("common", "run_bounded",
                                     side_effect=ADAPTER.HookError("checkpoint command timed out"))
         with stalled, self.assertRaisesRegex(ADAPTER.HookError, "timed out"):
             ADAPTER.session_root(self.root, str(worktree), ADAPTER.HookBudget(10))
-        with mock.patch.object(common, "run_bounded", return_value=b"one line\n"), \
+        with patched("common", "run_bounded", return_value=b"one line\n"), \
                 self.assertRaisesRegex(ADAPTER.HookError, "no checkout identity"):
             ADAPTER.session_root(self.root, str(worktree), ADAPTER.HookBudget(10))
 
@@ -1301,7 +1301,7 @@ class NativeLefthook(unittest.TestCase):
         _write_session_record(sessions, record, {"/existing"})
         previous = record.read_bytes()
         with (
-            mock.patch("common.MAX_RECORD_BYTES", 16),
+            patched("common", "MAX_RECORD_BYTES", 16),
             self.assertRaisesRegex(ValueError, "exceeds byte bound"),
         ):
             _write_session_record(sessions, record, {"/" + "a" * 16})

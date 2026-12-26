@@ -29,6 +29,24 @@ func seedCheckpointScript(t *testing.T, root, text string) {
 	writeTestFixtureFile(t, checkpointScript(root, "checkpoint.py"), text)
 }
 
+// seedCheckpointModules copies every shipped common and checkpoint module beside the evaluator.
+func seedCheckpointModules(t *testing.T, root string) {
+	t.Helper()
+	for _, pattern := range []string{"common*.py", "checkpoint_*.py"} {
+		found, err := filepath.Glob(filepath.Join("..", "..", checkpointScriptDir, pattern))
+		if err != nil || len(found) < 5 {
+			t.Fatalf("%s matches %q: %v", pattern, found, err)
+		}
+		for _, file := range found {
+			data, readErr := os.ReadFile(file)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			writeTestFixtureFile(t, checkpointScript(root, filepath.Base(file)), string(data))
+		}
+	}
+}
+
 func TestCheckpointSessionPreparationValidatesHashAndFailsClosed(t *testing.T) {
 	root := repository(t, true)
 	seedCheckpointScript(t, root, loadShippedCheckpointScript(t))
@@ -181,18 +199,14 @@ func TestCheckpointSessionPreparation_CurrentEvaluatorFlowsHash(t *testing.T) {
 // .config/lefthook/scripts/test_checkpoint.py: a test of this package may not fail on elapsed time.
 func TestStopCheckpointSlowStartup(t *testing.T) {
 	root := repository(t, true)
-	common, err := os.ReadFile(filepath.Join("..", "..", checkpointScriptDir, "common.py"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeTestFixtureFile(t, checkpointScript(root, "common.py"), string(common))
-	const slowListing = `import common, sys
-spawn = common._spawn_bounded
+	seedCheckpointModules(t, root)
+	const slowListing = `import common_process, sys
+spawn = common_process._spawn_bounded
 def delayed(args, cwd, env):
     if args[:3] == ["git", "worktree", "list"]:
         args = [sys.executable, "-B", "-c", "import time; time.sleep(20)"]
     return spawn(args, cwd, env)
-common._spawn_bounded = delayed
+common_process._spawn_bounded = delayed
 `
 	// The script itself starts late: a launcher in front of it would end first, or leave the script behind, where only one process is stopped.
 	seedCheckpointScript(t, root, "import time; time.sleep(1.5)\n"+slowListing+loadShippedCheckpointScript(t))

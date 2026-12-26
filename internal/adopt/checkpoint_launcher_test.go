@@ -248,7 +248,8 @@ func TestVendoredHelper_UnreadablePair(t *testing.T) {
 	}
 }
 
-// Complete a verified half and preserve a complete older pair.
+// Complete a verified half and preserve a complete older pair, which gets the launcher and no
+// module: its scripts import none, and a module of another version beside them would be a mix.
 func TestVendoredHelper_FittingOnesAreCompleted(t *testing.T) {
 	script, helper := checkpointFixtureTexts[checkpointScript]+olderBundleText, checkpointFixtureTexts[checkpointCommon]
 	for name, kept := range map[string]map[string]string{
@@ -267,8 +268,12 @@ func TestVendoredHelper_FittingOnesAreCompleted(t *testing.T) {
 					t.Errorf("the vendored %s was replaced", file)
 				}
 			}
-			if got := missingBundleFiles(session, checkpointBundle...); len(got) != 0 {
-				t.Errorf("not installed: %q", got)
+			var want []string
+			if name == "older pair" {
+				want = checkpointModulePaths()
+			}
+			if got := missingBundleFiles(session, checkpointBundle...); !slices.Equal(got, want) {
+				t.Errorf("not installed: %q, want %q", got, want)
 			}
 		})
 	}
