@@ -82,9 +82,10 @@ func evaluate(ctx context.Context, dialect Dialect, row Registration, in Invocat
 	return canonical, verdict
 }
 
-// judge resolves the governed root, checks the environment and dispatches the event. A worker
-// session's question-tool call and closing prose question are refused even where no governed
-// repository applies, since the refusal concerns the session role, not the repository.
+// judge refuses a worker session's question-tool call and closing prose question even where no
+// governed repository applies, since the refusal concerns the session role, not the repository;
+// then it checks operator title limits everywhere, resolves the governed root, checks the
+// environment and dispatches the event.
 func judge(ctx context.Context, row Registration, canonical Canonical, in Invocation) Verdict {
 	if questionToolCall(row, canonical) {
 		// The question-tool rows exist only to refuse worker sessions; every other role keeps the
@@ -92,6 +93,25 @@ func judge(ctx context.Context, row Registration, canonical Canonical, in Invoca
 		// it (a controller session with LEFTHOOK=0 lost its question tool to Environment).
 		return evaluateWorkerQuestion(row, canonical, readSessionRole(in.Getenv))
 	}
+	if row.Event != EventPreTool {
+		return judgeWorkspace(ctx, row, canonical, in)
+	}
+	title := evaluatePRTitleLimits(ctx, canonical, in)
+	if title.Outcome != Allow {
+		return title
+	}
+	verdict := judgeWorkspace(ctx, row, canonical, in)
+	switch verdict.Outcome {
+	case Skip:
+		verdict.Reason = appendLaneNotice(title.Notice, verdict.Reason)
+	case Allow:
+		verdict.Notice = appendLaneNotice(title.Notice, verdict.Notice)
+	}
+	return verdict
+}
+
+// judgeWorkspace applies checkout governance, environment checks and event policy.
+func judgeWorkspace(ctx context.Context, row Registration, canonical Canonical, in Invocation) Verdict {
 	root, verdict, ok := resolveGovernedRoot(ctx, row, canonical, in)
 	if !ok {
 		if verdict.Outcome == Deny {
