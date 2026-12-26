@@ -760,6 +760,7 @@ writes any (`TestAdoptionScaffoldTable_MatchesTheStepChain` in
 | `readme` | the governance block in an existing `README.md` |
 | `reuse-gate` | `.github/workflows/reuse.yml`, where the root carries `REUSE.toml` or `.reuse/dep5` |
 | `working-dir-and-flavor` | the private `.workingdir/` ledger, the detected flavor's templates ([flavors](guides/onboarding.md#flavors)), and `.gosec.json` whenever git tracks a `go.mod` |
+| `rule-arrivals` | dated `exceptions` entries in `.standards.yaml` for rules newer than the previous engine pin, and removal of those whose files pass ([rules that arrive with a pin update](#rules-that-arrive-with-a-pin-update)) |
 | `branch-ruleset` | `.github/rulesets/main.json`, the branch ruleset with required status checks and automatic Copilot review of drafts and pushes |
 | `labels` | `.config/labels.yaml`, the label taxonomy |
 | `paperclip` | `.paperclip/harness.json` and `.paperclip/rules.md` |
@@ -983,6 +984,96 @@ manifest already declares, renewed or narrowed by hand, or expired, stands witho
 workflow runs the linter (`syncDeclaredLintersExceptions` and `withSupplyChainException` in
 `internal/adopt`, `TestAdopt_Readoption_RecordsTheSupplyChainGap`,
 `TestAdopt_DeclaredLintersReAdoptKeepsExpiredEntry`).
+
+### Rules that arrive with a pin update
+
+An update of the engine pin can bring a rule that needs a judgment. Adoption does not decide it,
+but dates it, so the repository is not refused on the day of the update
+([ADR-0023](adr/0023-dated-arrival-of-new-rules.md)). On the update branch run:
+
+```bash
+praetorctl adopt --lock-source-root=<engine checkout at the new pin>
+```
+
+The `rule-arrivals` step compares the previous pin with the rules of the arrival register,
+`internal/rulearrival/arrivals.yaml` in the engine checkout. The previous pin is the one at the
+merge base of `HEAD` with the default branch; `--from-engine=<commit or tag>` names another one.
+For each file that fails a newer rule, adoption adds an entry to `exceptions`:
+
+```yaml
+exceptions:
+  - rule: "test-timeout"
+    path: ".github/workflows/ci.yml"
+    reason: "rule test-timeout-verifiable arrived with the engine pin update: ..."
+    expires: "2027-01-05"
+    category: "C"
+    entered: "2026-12-26"
+    arrived: "test-timeout-verifiable"
+    sha256: "<digest of the file on the day of the update>"
+```
+
+The window covers what the former engine pin accepted, for the file as it was on the day of the
+update. An entry holds that file's SHA-256, line endings normalised and engine pin values
+blanked. Once anything else in the file changes, the window is void and the rule is in force, so
+nothing new gets in under it. The scan the former
+engines ran (each line naming `go test`, each `-timeout` on it) stays a judge: what it refuses, a
+stated timeout above the 30-minute bound or one it cannot read, no arrival entry excuses, and
+adoption dates no such file unless an ordinary entry excepts that finding. What that scan did not
+judge, the window covers, a switched-off deadline included. An ordinary entry excuses long
+timeouts and no unverifiable call. One file may hold one of each.
+
+| State | Audit result |
+| :-- | :-- |
+| the rule is new, adoption ran, the file fails it | `[WARN] ... before <date>, after which this fails`, exit 0 |
+| the day after `expires` | fails: the entry is expired |
+| the file changed beyond its engine pin since the day of the update | fails: the window is void |
+| the former scan refuses a line of a failing file | no window covers that line: adoption dates the file only under an ordinary entry for it |
+| the pin moved, adoption did not run | fails, naming the adoption command; adoption dates a file only when the former pin did not hold the rule yet |
+| no entry can name the file (`*`, `?`, `[`, `]` or a backslash in its name) | fails; adoption writes no entry and says to rename it |
+| the previous pin already held the rule | fails, no entry |
+| the file is fixed inside the window | passes with a warning; the next adoption removes the entry |
+
+A later pin update keeps the window and its date, because the digest leaves out a declared engine
+commit and the commit and version comment of an engine `uses:` ref; any other change voids it, one
+made with the pin included. Adoption never renews the digest of an entry it wrote.
+
+The window counts from the day of the adopter's own update, however late: `entered` is the day of
+the adoption run (UTC), `expires` at most one category interval later, and a second run keeps both.
+Every audit refuses, naming the arrival, an `entered` day later than today, an `expires` more than
+the interval after `entered` and a date it cannot read. A hand-written `arrived` entry has the same
+power as any other reviewed exception: it is bounded by these dates, not by the pin it followed.
+
+A previous pin that the engine checkout does not hold, as in a shallow clone of the engine, is
+refused by name. In a shallow clone of the adopter the merge base may be missing, and adoption
+says so. A stale `origin/<default branch>` gives an older previous pin, so adoption names the ref
+it read; run `git fetch` first.
+
+After a pin update that was merged without adoption, the previous pin reads as the new one: the
+audit names no command then, and adoption says only that the previous pin held the rule. Name the
+engine pinned before that merge:
+
+```bash
+praetorctl adopt --lock-source-root=<engine checkout> --from-engine=<engine pinned before the merge>
+```
+
+The step needs the engine checkout, and `--lock-source-root` also verifies `.standards.lock`
+against that checkout's catalog. When a declared profile or facet text changed its values since
+the lock was written, adoption refuses and names the re-pin: run
+`praetorctl profile set --lock-source-root=<engine checkout>`, then adopt again
+(`lockMismatchRemedy` in `internal/adopt/lock.go`). Adoption without a source keeps the
+repository's own catalog and passes, but opens no window and says so.
+
+**Upgrade note:** an engine from before the `arrived` key refuses a manifest that holds it:
+
+```text
+yaml: unmarshal errors:
+  line <n>: field arrived not found in type config.Exception
+```
+
+Run adoption with the engine the repository pins. To go back to an older engine, delete the entries
+that hold `arrived` from `.standards.yaml` in the same change that moves the pin back. An engine
+from before the rule then passes; one that has the rule without this key fails those files until
+they are fixed.
 
 ### The baseline on a re-adoption
 

@@ -4,7 +4,6 @@
 package adopt
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -19,11 +18,8 @@ import (
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
-// Match the launcher's line-leading declarations, including shell assignments. Restrict
-// rewrites to commit ids; release tags and moving branches belong to the adopter.
-const workflowPinPattern = `(?m)^[\t ]*(%s)[\t ]*[:=][\t ]*["']?(?<currentDigest>%s)["']?[\t ]*(#[^\r\n]*)?\r?$`
-
-var workflowPinDeclaration = regexp.MustCompile(fmt.Sprintf(workflowPinPattern, "PRAETOR_COMMIT|PRAETOR_REF", `[0-9a-fA-F]{7,40}`))
+// Restrict rewrites to commit ids; release tags and moving branches belong to the adopter.
+const workflowPinPattern = ghworkflow.EnginePinPattern
 
 var fullEngineCommit = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
@@ -99,24 +95,13 @@ func workflowEnginePinPaths(entries []os.DirEntry) ([]string, error) {
 	return paths, nil
 }
 
-// launcherReadsPin reports whether the hook engine launcher takes ref, declared under name, as a pin: it notes and ignores a
-// PRAETOR_COMMIT that is no full lower-case commit id (declared_pins in engineLauncherTemplate).
-func launcherReadsPin(name, ref string) bool {
-	return name != "PRAETOR_COMMIT" || len(ref) == 40 && fullOrShortCommit.MatchString(ref) && ref == strings.ToLower(ref)
-}
-
-// workflowPinsIn locates PRAETOR_COMMIT and PRAETOR_REF declarations and byte offsets in workflow content.
+// workflowPinsIn locates the declarations ghworkflow.EnginePins finds in workflow content.
 func workflowPinsIn(rel string, data []byte) []workflowEnginePin {
-	pins := []workflowEnginePin{}
-	matches := workflowPinDeclaration.FindAllSubmatchIndex(data, -1)
-	for i := 0; i < len(matches) && i < contextopt.MaxSourceBytes; i++ {
-		m := matches[i]
-		name, sha := string(data[m[2]:m[3]]), string(data[m[4]:m[5]])
-		if !launcherReadsPin(name, sha) {
-			continue
-		}
-		pins = append(pins, workflowEnginePin{file: rel, name: name, sha: sha,
-			line: bytes.Count(data[:m[0]], []byte("\n")) + 1, start: m[4], end: m[5], data: data})
+	found := ghworkflow.EnginePins(data)
+	pins := make([]workflowEnginePin, 0, len(found))
+	for i := 0; i < len(found) && i < contextopt.MaxSourceBytes; i++ {
+		pin := found[i]
+		pins = append(pins, workflowEnginePin{file: rel, name: pin.Name, sha: pin.SHA, line: pin.Line, start: pin.Start, end: pin.End, data: data})
 	}
 	return pins
 }

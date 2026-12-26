@@ -88,6 +88,7 @@ type namedStep struct {
 // locks its files while the facet is declared, so a decline would leave audit failing.
 var mandatoryArtifacts = map[string]string{
 	"manifest":               "the manifest is what records the declaration itself",
+	ruleArrivalsStep:         "it dates the rules a pin update brings; without it audit refuses them at once",
 	"lockfile":               "the lockfile is what pins the policies the manifest names",
 	"baseline":               "every later audit compares against the baseline",
 	"documentation-gate":     "remove the docs:seo-portal facet instead; it converges every documentation surface",

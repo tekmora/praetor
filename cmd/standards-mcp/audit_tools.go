@@ -120,6 +120,9 @@ func (s *Server) auditGates(p auditPaths, effective *config.EffectivePolicy) []a
 		func(ctx context.Context) (string, error) {
 			return forge.AuditTestTimeouts(ctx, forge.TestTimeoutOptions{
 				Root: s.rootDir, Exceptions: manifest.Exceptions, Today: time.Now(),
+				PinUpdateHint: func(ctx context.Context) string {
+					return adopt.PinUpdateHint(ctx, s.rootDir, manifest, config.ExceptionRuleTestTimeout)
+				},
 			})
 		},
 		// The CLI audit's HISS-10 build-warnings gate (#816).

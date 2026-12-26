@@ -51,7 +51,7 @@ func runAdopt(args []string) error {
 	dryRun := fs.Bool("dry-run", false, "Simulate adoption without writing files")
 	force := fs.Bool("force", false, adopt.ForceContract+". --force needs --lock-source-root, --dry-run included")
 	baselineFlags := registerAdoptBaselineFlags(fs)
-	lockSource := fs.String("lock-source-root", "", devcontainer.SourceRootForms+" with validated pins and local archetypes for missing lockfiles"+devcontainer.SourceRootGitNote)
+	lockSource, fromEngine := registerAdoptSourceFlags(fs)
 	allMissing := fs.Bool("all-missing", false, "Adopt all detected unmanaged repositories under --dev-dir")
 	devDir := fs.String("dev-dir", "", "Root directory scanned by --all-missing "+devRootUsageDefault)
 	path := fs.String("path", ".", "Target repository path to adopt")
@@ -88,6 +88,7 @@ func runAdopt(args []string) error {
 	opts.Facets = splitCommaList(*facets)
 	opts.SetFacets = flagWasSet(fs, "facets")
 	opts.VerificationLimits = limitFlags.limits()
+	opts.FromEngine = *fromEngine
 
 	report, err := adopt.Adopt(ctx, opts)
 	if report != nil {
@@ -105,6 +106,15 @@ func runAdopt(args []string) error {
 func newCommandAdoptOptions(source string, dryRun, force bool) adopt.AdoptOptions {
 	return adopt.AdoptOptions{LockSourceRoot: source, DryRun: dryRun, Force: force, Engine: runningBuild(),
 		Collaborators: adoptCollaborators, DecisionMCPReconcile: adoptclients.ReconcileAsDecided}
+}
+
+// registerAdoptSourceFlags adds the engine sources of an adoption: the one it renders from and the
+// one the repository ran before.
+func registerAdoptSourceFlags(fs *flag.FlagSet) (lockSource, fromEngine *string) {
+	lockSource = fs.String("lock-source-root", "", devcontainer.SourceRootForms+" with validated pins and local archetypes for missing lockfiles"+devcontainer.SourceRootGitNote)
+	fromEngine = fs.String("from-engine", "", "Engine commit or tag the repository ran before this update: a rule newer than it gets "+
+		"a dated exceptions entry instead of failing at once (default: the pin at the merge base with the default branch). Needs --lock-source-root")
+	return lockSource, fromEngine
 }
 
 // adoptBaselineFlags holds adopt's baseline flags. --record-baseline records a first baseline and

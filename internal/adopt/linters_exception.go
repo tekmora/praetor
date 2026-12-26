@@ -97,10 +97,16 @@ func (s *adoptSession) syncDeclaredLintersExceptions(ctx context.Context, full s
 	if bytes.Equal(data, updated) {
 		return nil
 	}
+	return s.publishManifestExceptions(ctx, full, data, updated)
+}
+
+// publishManifestExceptions writes the manifest with its new exceptions list, or plans it in a
+// dry run; either way the session's policy is the one of the new manifest afterwards.
+func (s *adoptSession) publishManifestExceptions(ctx context.Context, full string, expected, updated []byte) error {
 	if s.opts.DryRun {
 		return s.applyDryRunManifestExceptions(ctx, updated)
 	}
-	return s.applyLiveManifestExceptions(ctx, full, data, updated)
+	return s.applyLiveManifestExceptions(ctx, full, expected, updated)
 }
 
 func (s *adoptSession) readManifestData(ctx context.Context, full string) ([]byte, error) {

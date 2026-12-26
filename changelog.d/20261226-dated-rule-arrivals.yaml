@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: added
+title: "praetorctl adopt, run on an engine pin update branch, dates a rule that needs a judgment instead of leaving it to refuse the repository: for each file that fails a rule newer than the previous pin it writes an exceptions entry, the audit warns with its date and fails after it, and --from-engine names the previous pin. The window counts from the day of that run, however late the update, and covers what the former pin accepted, for each file as it was then: a later move of the engine pin keeps it, any other change voids it. Without the adopt run the audit fails and names the command; adoption dates a file only when the engine pinned before did not hold the rule yet. Upgrade note: an engine from before the new arrived key refuses a manifest that holds it."

@@ -651,6 +651,9 @@ func auditWorkflowTriggers(ctx context.Context, manifest *config.Manifest, rootD
 func auditTestTimeouts(ctx context.Context, manifest *config.Manifest, rootDir string) error {
 	out, err := forge.AuditTestTimeouts(ctx, forge.TestTimeoutOptions{
 		Root: rootDir, Exceptions: manifest.Exceptions, Today: time.Now(),
+		PinUpdateHint: func(ctx context.Context) string {
+			return adopt.PinUpdateHint(ctx, rootDir, manifest, config.ExceptionRuleTestTimeout)
+		},
 	})
 	if err != nil {
 		return err

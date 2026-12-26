@@ -5,6 +5,7 @@
 package config
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	"github.com/cordanaLLM/praetor/internal/ghworkflow"
 	"github.com/cordanaLLM/praetor/internal/hiss"
 	"github.com/cordanaLLM/praetor/internal/hisscatalog"
+	"github.com/cordanaLLM/praetor/internal/rulearrival"
 	"github.com/cordanaLLM/praetor/internal/util"
 	"github.com/cordanaLLM/praetor/tools/secrets/rules"
 )
@@ -207,6 +209,14 @@ type Exception struct {
 	Expires     string   `yaml:"expires" json:"expires"`
 	Category    string   `yaml:"category,omitempty" json:"category,omitempty"`
 	Entered     string   `yaml:"entered,omitempty" json:"entered,omitempty"`
+	// Arrived names the row of the arrival register (internal/rulearrival) the entry was written
+	// for: a rule newer than the engine pinned before, dated on the day praetorctl adopt ran. An
+	// engine from before the field refuses it.
+	Arrived string `yaml:"arrived,omitempty" json:"arrived,omitempty"`
+	// SHA256 is the digest of an arrival entry's file on the day of the update
+	// with its engine pin values blanked (ghworkflow.WindowDigest): the window holds while the rest
+	// of the file is that text.
+	SHA256 string `yaml:"sha256,omitempty" json:"sha256,omitempty"`
 }
 
 // Target returns the path, glob or tool the entry names.
@@ -421,13 +431,14 @@ func ValidateExceptions(entries []Exception, today time.Time) error {
 	if len(entries) > MaxExceptions {
 		return fmt.Errorf("exceptions has %d entries; maximum is %d", len(entries), MaxExceptions)
 	}
-	seen := make(map[[8]string]int, len(entries))
+	seen := make(map[[9]string]int, len(entries))
 	for index := 0; index < len(entries) && index < MaxExceptions; index++ {
 		entry := entries[index]
 		if problem := entry.problem(today); problem != "" {
 			return fmt.Errorf("exceptions[%d] %s", index, problem)
 		}
-		key := [8]string{entry.Rule, entry.Path, entry.Glob, entry.Function, entry.Tool, entry.Fingerprint, entry.Lines, entry.GHSA}
+		// An arrival entry and an ordinary one may name one file: they excuse different findings.
+		key := [9]string{entry.Rule, entry.Path, entry.Glob, entry.Function, entry.Tool, entry.Fingerprint, entry.Lines, entry.GHSA, entry.Arrived}
 		if first, repeated := seen[key]; repeated {
 			return fmt.Errorf("exceptions[%d] repeats exceptions[%d] (rule %s, %s)", index, first, entry.Rule, entry.Target())
 		}
@@ -465,7 +476,71 @@ func (e Exception) problem(today time.Time) string {
 	if problem := exceptionReasonProblem(e.Reason); problem != "" {
 		return "reason " + problem
 	}
-	return exceptionCategoryExpiryProblem(e, today)
+	return cmp.Or(e.arrivedProblem(today), exceptionCategoryExpiryProblem(e, today))
+}
+
+// arrivedProblem refuses an arrival entry that is not bounded: an id the register holds no row of,
+// another rule, a category longer than the row's, no digest of its file and days that do not bound
+// its window.
+func (e Exception) arrivedProblem(today time.Time) string {
+	if e.Arrived == "" {
+		if e.SHA256 != "" {
+			return "sha256 is only valid for an arrived entry"
+		}
+		return ""
+	}
+	row, err := rulearrival.Find(e.Arrived)
+	if err != nil {
+		return fmt.Sprintf("arrived %q: %v (%s)", e.Arrived, err, rulearrival.Path)
+	}
+	if row.Rule != e.Rule {
+		return fmt.Sprintf("arrived %q is an arrival of rule %s, not of %s", e.Arrived, row.Rule, e.Rule)
+	}
+	days, known := rules.CategoryDays(e.Category)
+	if !known || days > row.Days() {
+		return fmt.Sprintf("arrived %q: rule %s has category %s in %s; set category %s with expires at most %d days after entered, "+
+			"or delete the entry and fix the file", e.Arrived, row.Rule, row.Category, rulearrival.Path, row.Category, row.Days())
+	}
+	if !sha256Pattern.MatchString(e.SHA256) {
+		return fmt.Sprintf("arrived %q requires sha256, the digest of the file on the day of the update: 64 lower-case hexadecimal characters", e.Arrived)
+	}
+	return e.arrivedDaysProblem(days, today)
+}
+
+// arrivedDaysProblem refuses, naming the arrival, a window that does not start by today and end
+// within days of its start. Both days compare in UTC, so one manifest reads alike on every machine.
+func (e Exception) arrivedDaysProblem(days int, today time.Time) string {
+	entered, err := time.Parse(ExceptionDateLayout, e.Entered)
+	if err != nil {
+		return fmt.Sprintf("arrived %q requires entered, the day the window started, as YYYY-MM-DD; got %q", e.Arrived, e.Entered)
+	}
+	if entered.After(ExceptionDay(today.UTC())) {
+		return fmt.Sprintf("arrived %q: entered %s is later than today (UTC)", e.Arrived, e.Entered)
+	}
+	expires, err := time.Parse(ExceptionDateLayout, e.Expires)
+	if err != nil {
+		return fmt.Sprintf("arrived %q: expires %q must be a YYYY-MM-DD date", e.Arrived, e.Expires)
+	}
+	if last := entered.AddDate(0, 0, days); expires.After(last) {
+		return fmt.Sprintf("arrived %q: expires %s is more than %d days after entered %s; the last day allowed is %s",
+			e.Arrived, e.Expires, days, e.Entered, last.Format(ExceptionDateLayout))
+	}
+	return ""
+}
+
+// ArrivalNotice is the deadline of a live arrival entry as a gate prints it under its warning:
+// the days left, the wanted change and the day after which the gate fails.
+func (e Exception) ArrivalNotice(today time.Time) string {
+	change := e.Reason
+	if row, err := rulearrival.Find(e.Arrived); err == nil {
+		change = row.Change
+	}
+	left := "unreadable last day"
+	if days, err := e.DaysLeft(today); err == nil {
+		left = FormatDaysLeft(days)
+	}
+	return fmt.Sprintf("rule %s arrived with an engine pin update (%s): %s before %s, after which this fails",
+		e.Arrived, left, change, e.Expires)
 }
 
 // moduleTargetProblem checks the module-specific target rules in their validation order.
@@ -648,8 +723,8 @@ func (e Exception) declaredLintersTargetProblem() string {
 // rule one hook script each, shell-unread one script or workflow.
 var pathOnlyRules = []string{ExceptionRuleSupplyChain, ExceptionRuleRuffS603, ExceptionRuleSemgrepSubprocessAudit, ExceptionRuleShellUnread}
 
-// exceptionCanName reports whether the path of an entry can name the repository file rel.
-func exceptionCanName(rel string) bool {
+// ExceptionCanName reports whether the path of an entry can name the repository file rel.
+func ExceptionCanName(rel string) bool {
 	return ValidRepositoryPath(rel) && !strings.ContainsAny(rel, globCharacters)
 }
 
@@ -663,7 +738,7 @@ func (e Exception) pathOrGlobTargetProblem() string {
 		return "must name exactly one of path and glob"
 	}
 	if e.Path != "" {
-		if !exceptionCanName(e.Path) {
+		if !ExceptionCanName(e.Path) {
 			return fmt.Sprintf("path %q must be one clean repository-relative file path of at most %d bytes, without glob characters",
 				e.Path, maxRepositoryPath)
 		}

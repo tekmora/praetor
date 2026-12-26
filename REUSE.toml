@@ -161,6 +161,18 @@ SPDX-FileCopyrightText = [
 ]
 SPDX-License-Identifier = "BSD-2-Clause-Patent"
 
+# The upgrade replay fixture is an archive of a repository an earlier engine adopted: beside EUPL-1.2
+# files it holds the register skills adapted from MIT-licensed upstreams, with their licence texts.
+[[annotations]]
+path = ["cmd/standardsctl/testdata/upgrade-7512d898/repository.tar.gz"]
+precedence = "override"
+SPDX-FileCopyrightText = [
+  "2026 Lusoris <lusoris@proton.me>",
+  "2026 Julius Brussee",
+  "2026 Ayoub Ghriss",
+]
+SPDX-License-Identifier = "EUPL-1.2 AND MIT"
+
 # Vendored OpenSSF Best Practices criteria from https://github.com/coreinfrastructure/best-practices-badge
 # at commit 8b3a2889e3af (criteria/criteria.yml and criteria/baseline_criteria.yml).
 [[annotations]]

@@ -86,9 +86,19 @@ func rawTestCandidate(script string) []int {
 	return match[4:6]
 }
 
+// errUnverifiable marks a candidate the gate could not check in a file it read as a whole: an
+// arrival entry may date it.
+var errUnverifiable = errors.New("unverifiable test invocation")
+
 // unverifiableTestInvocation names one candidate that could not be checked against the duration policy.
 func unverifiableTestInvocation(file string, line int, reason string) error {
-	return fmt.Errorf("[FAIL] %s: %s:%d unverifiable test invocation: %s", testTimeoutGate, file, line, reason)
+	return fmt.Errorf("[FAIL] %s: %s:%d %w: %s", testTimeoutGate, file, line, errUnverifiable, reason)
+}
+
+// unreadTestInvocation reports, in the same words, a candidate in a file the gate could not read
+// as a whole. Nothing dates it: nothing says what the file holds.
+func unreadTestInvocation(file string, line int, reason string) error {
+	return errors.New(unverifiableTestInvocation(file, line, reason).Error())
 }
 
 // refuse reports a raw candidate at its physical line, even when no command could be parsed.

@@ -218,6 +218,7 @@ nav:
           - ADR-0019 Released Surfaces Verified from Shipped Artefacts: adr/0019-released-surfaces-verified-from-shipped-artefacts.md
           - ADR-0020 Forge App Installation Tokens: adr/0020-forge-app-installation-tokens.md
           - ADR-0021 Figure Player as Release Asset: adr/0021-figure-player-as-release-asset.md
+          - ADR-0023 Dated Arrival of New Rules: adr/0023-dated-arrival-of-new-rules.md
   - Reference:
       - API & CLI Reference: wiki/API-Reference.md
       - Wiki Portal: wiki/Home.md

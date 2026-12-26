@@ -29,6 +29,7 @@ This directory documents all significant architectural and design decisions gove
 | **[ADR-0019](0019-released-surfaces-verified-from-shipped-artefacts.md)** | Released Surfaces Verified from Shipped Artefacts | **Accepted** | 2026-10-21 |
 | **[ADR-0020](0020-forge-app-installation-tokens.md)** | Forge App Installation Tokens | **Proposed** | 2026-10-21 |
 | **[ADR-0021](0021-figure-player-as-release-asset.md)** | Figure Player Bundle as an Engine Release Asset | **Accepted** | 2026-10-18 |
+| **[ADR-0023](0023-dated-arrival-of-new-rules.md)** | Rules That Arrive With a Pin Update Are Dated in the Adopter | **Accepted** | 2026-12-26 |
 
 ---
 

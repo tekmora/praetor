@@ -596,7 +596,7 @@ then the directory name. The match is exact and ignores case (`IsDotGitHubReposi
 
 `adoption.decline` in `.standards.yaml` lists adoption steps a repository keeps for itself.
 Adoption skips each one and reports it `declined`. `manifest`, `lockfile`, `baseline`,
-`documentation-gate` and `asdecided` cannot be declined: adoption refuses the list before its first write
+`documentation-gate`, `asdecided` and `rule-arrivals` cannot be declined: adoption refuses the list before its first write
 (`mandatoryArtifacts` in
 [`internal/adopt/declined.go`](https://github.com/cordanaLLM/praetor/blob/main/internal/adopt/declined.go)).
 Every other step has an audit contract in the same file (`declineContracts`). Every audit gate
