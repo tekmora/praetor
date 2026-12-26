@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cordanaLLM/praetor/internal/adopt"
 	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/dedupe"
 )
@@ -96,6 +97,7 @@ func runDedupeScan(args []string) error {
 	report, err := dedupe.ScanRepoWithOptions(ctx, dedupe.ScanOptions{
 		RepoPath:    dir,
 		AcrossRoots: acrossFlags,
+		Managed:     engineTexts(ctx, dir),
 	})
 	if err != nil {
 		return fmt.Errorf("dedupe scan failed: %w", err)
@@ -104,6 +106,17 @@ func runDedupeScan(args []string) error {
 		return printDedupeJSON(report)
 	}
 	return printDedupeReport(dir, report)
+}
+
+// engineTexts returns the check for engine texts in the repository (adopt.EngineTexts). When it cannot be resolved the scan goes on without it,
+// says so on stderr, and counts those files as the repository's own.
+func engineTexts(ctx context.Context, dir string) func(string, []byte) (bool, string, error) {
+	check, err := adopt.EngineTexts(ctx, dir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[WARN] dedupe scan: the files adoption writes count as the repository's own: %v\n", err)
+		return nil
+	}
+	return check
 }
 
 // printDedupeJSON prints report as JSON and returns the same verdict the text form does, so
@@ -147,6 +160,8 @@ func printDedupeReport(dir string, report *dedupe.DedupeReport) error {
 	printDuplicateBlocks(report.Duplicates)
 	printExceptedBlocks("Excepted Duplicate Function Blocks", report.Excepted)
 	printExceptedBlocks("Excepted Foreign Duplicate Blocks", report.ForeignExcepted)
+	printExceptedBlocks("Duplicate Function Blocks in Files the Engine Writes, Fixed There", report.Managed)
+	printExceptedBlocks("Foreign Duplicate Blocks in Files the Engine Writes, Fixed There", report.ForeignManaged)
 	printForeignDuplicates(report)
 	printSprawlInfractions(report.SprawlItems)
 	printStaleExceptions(report.StaleExceptions)
@@ -172,6 +187,7 @@ func printDedupeNotApplicableReport(report *dedupe.DedupeReport) error {
 	printDedupeForeignScannerLine(report)
 	printForeignDuplicates(report)
 	printExceptedBlocks("Excepted Foreign Duplicate Blocks", report.ForeignExcepted)
+	printExceptedBlocks("Foreign Duplicate Blocks in Files the Engine Writes, Fixed There", report.ForeignManaged)
 	printStaleExceptions(report.StaleExceptions)
 	printNotCheckedExceptions(report.NotCheckedExceptions)
 	if dedupeNotApplicableNeedsVerdict(report) {
@@ -225,7 +241,7 @@ func printForeignDuplicates(report *dedupe.DedupeReport) {
 	for i, d := range report.ForeignDuplicates {
 		fmt.Printf("  [%d] %s, %d lines (hash: %s):\n", i+1, d.Language, d.LOC, d.Hash)
 		for _, loc := range d.Locations {
-			location := formatDedupeLocation(loc)
+			location := formatDedupeLocation(loc) + engineNote(loc)
 			if loc.Expired != "" {
 				fmt.Printf("      - %s (root: %s; its %s exception expired on %s)\n", location, loc.Root, config.ExceptionRuleDedupe, loc.Expired)
 				continue
@@ -253,13 +269,21 @@ func printDuplicateBlocks(duplicates []dedupe.DuplicateGroup) {
 		fmt.Printf("  [%d] %d lines (hash: %s):\n", i+1, d.LOC, d.Hash)
 		for _, loc := range d.Locations {
 			if loc.Expired != "" {
-				fmt.Printf("      - %s:%d in %s() (its %s exception expired on %s)\n",
-					loc.Path, loc.Line, loc.FuncName, config.ExceptionRuleDedupe, loc.Expired)
+				fmt.Printf("      - %s:%d in %s()%s (its %s exception expired on %s)\n",
+					loc.Path, loc.Line, loc.FuncName, engineNote(loc), config.ExceptionRuleDedupe, loc.Expired)
 			} else {
-				fmt.Printf("      - %s:%d in %s()\n", loc.Path, loc.Line, loc.FuncName)
+				fmt.Printf("      - %s:%d in %s()%s\n", loc.Path, loc.Line, loc.FuncName, engineNote(loc))
 			}
 		}
 	}
+}
+
+// engineNote is what a location says about the engine's text in its file (dedupe.FileLocation.EngineNote), bracketed.
+func engineNote(loc dedupe.FileLocation) string {
+	if loc.EngineNote == "" {
+		return ""
+	}
+	return " [" + loc.EngineNote + "]"
 }
 
 // printExceptedBlocks prints clone locations and their active exception entries.
@@ -272,9 +296,9 @@ func printExceptedBlocks(title string, excepted []dedupe.DuplicateGroup) {
 		fmt.Printf("  [%d] %d lines (hash: %s):\n", i+1, d.LOC, d.Hash)
 		for _, loc := range d.Locations {
 			if loc.FuncName == "" {
-				fmt.Printf("      - %s\n", formatDedupeLocation(loc))
+				fmt.Printf("      - %s%s\n", formatDedupeLocation(loc), engineNote(loc))
 			} else {
-				fmt.Printf("      - %s:%d in %s()\n", loc.Path, loc.Line, loc.FuncName)
+				fmt.Printf("      - %s:%d in %s()%s\n", loc.Path, loc.Line, loc.FuncName, engineNote(loc))
 			}
 		}
 		for _, exc := range d.Exceptions {

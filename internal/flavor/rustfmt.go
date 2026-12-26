@@ -37,6 +37,18 @@ const maxMemberMatches = 16 * maxCargoMembers
 // a value is written into rustfmt.toml; any other is left to Cargo, which rejects it.
 var rustEdition = regexp.MustCompile(`^[0-9]{4}$`)
 
+// cargoEditions are the editions Cargo accepts, the values rustfmtVariants renders rustfmt.toml with.
+var cargoEditions = []string{"2015", "2018", "2021", "2024"}
+
+// rustfmtVariants lists the config without an edition and one for each Cargo edition (rustfmtFacts).
+func rustfmtVariants() []templates.Context {
+	variants := []templates.Context{{}}
+	for _, edition := range cargoEditions {
+		variants = append(variants, templates.Context{RustEdition: edition})
+	}
+	return variants
+}
+
 // priorRustfmtDigests are the digests (util.CanonicalTextDigest) of every rustfmt.toml earlier
 // releases scaffolded, keyed to what produced them. Both named one edition whatever the crates
 // declared (#567), so an unedited copy is refreshed to the rendering this release derives from

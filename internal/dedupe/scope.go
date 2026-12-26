@@ -75,6 +75,12 @@ func foreignSourceLanguage(path string) string {
 	return ""
 }
 
+// ScansSource reports whether the duplicate scan reads the file at the slash-separated repository path rel: program source or a workflow
+// definition outside the paths the scanners skip. A file it does not read is in no duplicate group.
+func ScansSource(rel string) bool {
+	return !hiss.ShouldIgnorePath(rel) && sourceLanguageOf(rel) != ""
+}
+
 // SourceLanguageCounts counts the source files of the repository at repoPath per
 // util.SourceLanguage name, over the inventory the dedupe scan reads (sourceFiles): Go
 // production source under "go", every other language's source under its own name, and the

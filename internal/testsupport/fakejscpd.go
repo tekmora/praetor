@@ -155,12 +155,24 @@ func jscpdScanPaths(args []string) map[string]struct{} {
 	for i := 0; i < len(args); i++ {
 		if args[i] == "-s" {
 			for j := i + 1; j < len(args); j++ {
-				paths[filepath.Clean(args[j])] = struct{}{}
+				paths[fakeJscpdRealName(args[j])] = struct{}{}
 			}
 			break
 		}
 	}
 	return paths
+}
+
+// fakeJscpdRealName is name with every link on its way resolved. A relative name, or one that names no file, is only cleaned.
+func fakeJscpdRealName(name string) string {
+	if !filepath.IsAbs(name) {
+		return filepath.Clean(name)
+	}
+	resolved, err := filepath.EvalSymlinks(name)
+	if err != nil {
+		return filepath.Clean(name)
+	}
+	return resolved
 }
 
 type fakeJscpdReportWire struct {
@@ -182,8 +194,9 @@ type fakeJscpdFileWire struct {
 	End   int    `json:"end"`
 }
 
-// filterFakeJscpdReport keeps the canned duplicate pairs whose both files are in allowed; with no allowed set,
-// a report lacking a duplicates array, or an unreadable report it returns data unchanged.
+// filterFakeJscpdReport keeps the canned duplicate pairs whose both files are in allowed, and names each file by its real path, as the pinned
+// detector does: a canned name and an argument that reach one file through different links match. With no allowed set, a report lacking a
+// duplicates array, or an unreadable report it returns data unchanged.
 func filterFakeJscpdReport(data []byte, allowed map[string]struct{}) []byte {
 	if len(allowed) == 0 {
 		return data
@@ -195,10 +208,11 @@ func filterFakeJscpdReport(data []byte, allowed map[string]struct{}) []byte {
 	filtered := make([]fakeJscpdDuplicateWire, 0, len(rep.Duplicates))
 	for i := 0; i < len(rep.Duplicates); i++ {
 		d := rep.Duplicates[i]
-		if _, ok := allowed[filepath.Clean(d.FirstFile.Name)]; !ok {
+		d.FirstFile.Name, d.SecondFile.Name = fakeJscpdRealName(d.FirstFile.Name), fakeJscpdRealName(d.SecondFile.Name)
+		if _, ok := allowed[d.FirstFile.Name]; !ok {
 			continue
 		}
-		if _, ok := allowed[filepath.Clean(d.SecondFile.Name)]; !ok {
+		if _, ok := allowed[d.SecondFile.Name]; !ok {
 			continue
 		}
 		filtered = append(filtered, d)

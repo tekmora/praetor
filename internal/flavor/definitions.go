@@ -103,6 +103,7 @@ func (f *GoServiceFlavor) RequiredTemplates() []TemplateItem {
 			Source:      "go/security-go.yml.tmpl",
 			Validator:   validWorkflow,
 			Resolve:     securityWorkflowFacts,
+			Variants:    securityWorkflowVariants(),
 			Prior:       priorGoSecurityDigests,
 		},
 		// Multi-stage: a golang builder compiles the binary a distroless runtime copies, so
@@ -534,8 +535,9 @@ func (f *RustSystemsFlavor) RequiredTemplates() []TemplateItem {
 			Validator:   assignsTOMLKey,
 			// The edition is the one every crate of the workspace is on, so rustfmt run directly
 			// agrees with cargo fmt (#567).
-			Resolve: rustfmtFacts,
-			Prior:   priorRustfmtDigests,
+			Resolve:  rustfmtFacts,
+			Variants: rustfmtVariants(),
+			Prior:    priorRustfmtDigests,
 		},
 		{Path: "clippy.toml", Description: "Rust AST and idiomatic static linting configuration", Source: "rust/clippy.toml.tmpl", Validator: assignsTOMLKey},
 		{Path: ".github/workflows/ci.yml", Description: "Continuous integration cargo build, test, and clippy", Source: "rust/ci-rust.yml.tmpl", Validator: validWorkflow, Prior: priorRustCIDigests},
@@ -596,6 +598,7 @@ func (f *TypeScriptNodeFlavor) RequiredTemplates() []TemplateItem {
 			// or the lockfile implies, and runs the test script; without both that job fails on
 			// every run.
 			Resolve:   nodeCIRequirement,
+			Variants:  nodeCIVariants(),
 			Validator: validWorkflow,
 			Prior:     priorNodeCIDigests,
 		},
@@ -687,6 +690,7 @@ func (f *MobileFlutterFlavor) RequiredTemplates() []TemplateItem {
 			// The body includes a lint package's rule set only where pubspec.yaml declares that
 			// package; flutter analyze fails on an include pub cannot resolve.
 			Resolve:   dartAnalysisFacts,
+			Variants:  dartAnalysisVariants(),
 			Validator: validYAMLMapping,
 		},
 		{Path: ".github/workflows/ci.yml", Description: "Flutter test and build validation matrix", Source: "flutter/ci-flutter.yml.tmpl", Validator: validWorkflow, Prior: priorFlutterCIDigests},

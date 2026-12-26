@@ -72,7 +72,7 @@ func scanForeign(ctx context.Context, repoPath string, acrossRoots []string, sco
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	roots, mainAbs, isCrossRoot, err := normalizeScanRoots(repoPath, acrossRoots)
+	roots, mainAbs, isCrossRoot, err := normalizeScanRoots(ctx, repoPath, acrossRoots)
 	if err != nil {
 		return fmt.Errorf("normalize scan roots: %w", err)
 	}
@@ -107,23 +107,24 @@ func scanForeign(ctx context.Context, repoPath string, acrossRoots []string, sco
 	return nil
 }
 
-func normalizeScanRoots(repoPath string, acrossRoots []string) ([]rootMapping, string, bool, error) {
-	absRepo, err := filepath.Abs(repoPath)
+// normalizeScanRoots resolves the scanned roots once, each to an absolute path without links. The detector reports files by their real
+// path, so the file list it is given and the mapping of its report back onto a root both start from that form: a repository reached through
+// a linked parent directory maps like any other.
+func normalizeScanRoots(ctx context.Context, repoPath string, acrossRoots []string) ([]rootMapping, string, bool, error) {
+	cleanMain, err := util.ResolveExistingPath(ctx, repoPath)
 	if err != nil {
 		return nil, "", false, fmt.Errorf("resolve repo root %q: %w", repoPath, err)
 	}
-	cleanMain := filepath.Clean(absRepo)
 	mainMapping := rootMapping{raw: repoPath, abs: cleanMain}
 	roots := []rootMapping{mainMapping}
 	seen := map[string]bool{cleanMain: true}
 
 	for i := 0; i < len(acrossRoots) && i < 1000; i++ {
 		r := acrossRoots[i]
-		absR, err := filepath.Abs(r)
+		cleanR, err := util.ResolveExistingPath(ctx, r)
 		if err != nil {
 			return nil, "", false, fmt.Errorf("resolve across root %q: %w", r, err)
 		}
-		cleanR := filepath.Clean(absR)
 		if !seen[cleanR] {
 			seen[cleanR] = true
 			roots = append(roots, rootMapping{raw: r, abs: cleanR})
@@ -703,16 +704,46 @@ func filterDuplicateGroups(groups []DuplicateGroup, mainRoot string, isCrossRoot
 	return filtered
 }
 
-// classifyForeignDuplicates partitions foreign duplicate groups in a report into ForeignDuplicates or ForeignExcepted based on active exceptions.
-func classifyForeignDuplicates(mainRoot string, exceptions []config.Exception, today time.Time, used []bool, report *DedupeReport) {
+// classifyDuplicates moves the native and foreign duplicate groups that lie only in engine text to Managed and ForeignManaged
+// (managedTexts.split), after classifyForeignDuplicates has set the excepted foreign groups aside.
+func classifyDuplicates(exceptions []config.Exception, today time.Time, used []bool, managed *managedTexts, report *DedupeReport) error {
+	var err error
+	if report.Duplicates, report.Managed, err = managed.split(report.Duplicates, report); err != nil {
+		return err
+	}
+	return classifyForeignDuplicates(exceptions, today, used, managed, report)
+}
+
+// classifyForeignDuplicates partitions the foreign duplicate groups of a report: ForeignExcepted by active exceptions, ForeignManaged when
+// every location lies in engine text (managedTexts.split), ForeignDuplicates otherwise.
+func classifyForeignDuplicates(exceptions []config.Exception, today time.Time, used []bool, managed *managedTexts, report *DedupeReport) error {
 	groups := report.ForeignDuplicates
-	report.ForeignDuplicates = nil
+	open := make([]DuplicateGroup, 0, len(groups))
 	for i := 0; i < len(groups) && i < maxDuplicatePairs; i++ {
-		group, allExcepted := classifyDuplicateGroup(groups[i], mainRoot, exceptions, today, used, true)
+		group, allExcepted := classifyDuplicateGroup(groups[i], managed.root, exceptions, today, used, true)
 		if allExcepted {
 			report.ForeignExcepted = append(report.ForeignExcepted, group)
 		} else {
-			report.ForeignDuplicates = append(report.ForeignDuplicates, group)
+			open = append(open, group)
+		}
+	}
+	var err error
+	report.ForeignDuplicates, report.ForeignManaged, err = managed.split(open, report)
+	return err
+}
+
+// nameExpiredEntries records as stale each expired entry over a group moved to Managed or ForeignManaged. The group needs no entry, and an expired one
+// excuses nothing, so it fails the scan like any entry without a finding instead of staying in the manifest unread.
+func nameExpiredEntries(group DuplicateGroup, report *DedupeReport) {
+	for i := 0; i < len(group.Locations) && i < maxDuplicatePairs; i++ {
+		loc := group.Locations[i]
+		if loc.Expired == "" {
+			continue
+		}
+		stale := fmt.Sprintf("exceptions entry %s (%s, fingerprint %s): expired on %s, and the duplicate under it is in files the engine writes; remove the entry",
+			loc.Path, config.ExceptionRuleDedupe, loc.expiredFingerprint, loc.Expired)
+		if !slices.Contains(report.StaleExceptions, stale) {
+			report.StaleExceptions = append(report.StaleExceptions, stale)
 		}
 	}
 }

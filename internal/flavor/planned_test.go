@@ -6,9 +6,11 @@ package flavor_test
 
 import (
 	"context"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/cordanaLLM/praetor/internal/flavor"
@@ -130,5 +132,156 @@ func TestPlannedWorkflows_Positive_TheProfileDecidesTheFlavor(t *testing.T) {
 		if got := plannedPaths(t, repo, profile); len(got) != 0 {
 			t.Errorf("profile %q planned %q", profile, got)
 		}
+	}
+}
+
+// renderedTexts returns what RenderedTemplates lists for repo adopted under profile, the distinct renderings of each path.
+func renderedTexts(t *testing.T, repo, profile string) map[string][]string {
+	t.Helper()
+	rendered, err := flavor.RenderedTemplates(t.Context(), repo, profile)
+	if err != nil {
+		t.Fatalf("RenderedTemplates: %v", err)
+	}
+	texts := make(map[string][]string, len(rendered))
+	for _, template := range rendered {
+		if slices.Contains(texts[template.Path], template.Content) {
+			t.Errorf("%s: one rendering is listed twice", template.Path)
+		}
+		texts[template.Path] = append(texts[template.Path], template.Content)
+	}
+	return texts
+}
+
+// TestRenderedTemplates_Positive: every template an apply creates is listed with the bytes apply writes, workflow or not, also when the file
+// there differs.
+func TestRenderedTemplates_Positive(t *testing.T) {
+	repo := repoWithFiles(t, map[string]string{"go.mod": "module example.com/svc\n", "cmd/svc/main.go": "package main\n"})
+	report, err := flavor.ApplyFlavor(t.Context(), repo, "go-service", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	texts := renderedTexts(t, repo, "framework")
+	if len(report.CreatedTemplates) < 3 {
+		t.Fatalf("apply created %q", report.CreatedTemplates)
+	}
+	for _, rel := range report.CreatedTemplates {
+		written, err := os.ReadFile(filepath.Join(repo, filepath.FromSlash(rel)))
+		if err != nil || !slices.Contains(texts[rel], string(written)) {
+			t.Errorf("%s: apply wrote bytes that are not rendered (%v)", rel, err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, filepath.FromSlash(rel)), []byte("own\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if again := renderedTexts(t, repo, "framework"); !maps.EqualFunc(again, texts, slices.Equal[[]string]) {
+		t.Errorf("edited files changed the rendering list: %d paths, want %d", len(again), len(texts))
+	}
+}
+
+// earlierFacts is one template rendered from facts a repository had before and no longer has.
+type earlierFacts struct {
+	name, flavor, profile, path string
+	before, after               map[string]string
+}
+
+// earlierFactCases changes one fact behind each body that branches on the repository.
+func earlierFactCases() []earlierFacts {
+	const security, ci = ".github/workflows/security.yml", ".github/workflows/ci.yml"
+	const goMod, main = "module example.com/svc\n", "package main\n"
+	tools := "module example.com/tools\n\ntool (\n\tgithub.com/securego/gosec/v2/cmd/gosec\n\tgithub.com/zricethezav/gitleaks/v8\n" +
+		"\tgolang.org/x/vuln/cmd/govulncheck\n)\n"
+	service := map[string]string{"go.mod": goMod, "cmd/svc/main.go": main}
+	declared := map[string]string{"go.mod": goMod, "cmd/svc/main.go": main, "tools/go/go.mod": tools}
+	npm := map[string]string{"package.json": `{"name":"x","scripts":{"test":"vitest"}}`, "package-lock.json": npmLock}
+	pnpm := map[string]string{"package.json": npm["package.json"], "pnpm-lock.yaml": "lockfileVersion: '9.0'\n"}
+	yarn := map[string]string{"package.json": npm["package.json"], "yarn.lock": "# yarn lockfile v1\n"}
+	yarnLint := map[string]string{"package.json": `{"name":"x","scripts":{"test":"vitest","lint":"eslint ."}}`, "yarn.lock": yarn["yarn.lock"]}
+	linted := map[string]string{"pubspec.yaml": "name: app\ndev_dependencies:\n  flutter_lints: ^6.0.0\n"}
+	crate := func(edition string) map[string]string {
+		return map[string]string{"Cargo.toml": "[package]\nname = \"w\"\nversion = \"0.1.0\"\n" + edition, "src/main.rs": "fn main() {}\n"}
+	}
+	return []earlierFacts{
+		{"scanners declared", "go-service", "framework", security, service, declared},
+		{"scanners dropped", "go-service", "framework", security, declared, service},
+		{"service turned library", "go-service", "framework", security, service, map[string]string{"go.mod": goMod, "internal/lib.go": "package lib\n"}},
+		{"service no flavor matches any more", "go-service", "app-service", security, service, map[string]string{"go.mod": goMod}},
+		{"npm to pnpm", "typescript-node", "app-service", ci, npm, pnpm},
+		{"lockfile dropped", "typescript-node", "app-service", ci, npm, map[string]string{"package.json": npm["package.json"]}},
+		{"yarn gains a lint script", "typescript-node", "app-service", ci, yarn, yarnLint},
+		{"lint package dropped", "mobile-flutter", "app-service", "analysis_options.yaml", linted, map[string]string{"pubspec.yaml": "name: app\n"}},
+		{"edition raised", "rust-systems", "native-gpu-systems", "rustfmt.toml", crate("edition = \"2021\"\n"), crate("edition = \"2024\"\n")},
+		{"edition dropped", "rust-systems", "native-gpu-systems", "rustfmt.toml", crate("edition = \"2018\"\n"), crate("")},
+	}
+}
+
+// TestRenderedTemplates_Positive_KnowsEarlierFacts: what an apply wrote before a fact changed is still listed for the changed repository.
+func TestRenderedTemplates_Positive_KnowsEarlierFacts(t *testing.T) {
+	for _, tc := range earlierFactCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			before := gitRepoWithFiles(t, tc.before)
+			if _, err := flavor.ApplyFlavor(t.Context(), before, tc.flavor, false); err != nil {
+				t.Fatal(err)
+			}
+			written, err := os.ReadFile(filepath.Join(before, filepath.FromSlash(tc.path)))
+			if err != nil {
+				t.Fatalf("apply wrote no %s: %v", tc.path, err)
+			}
+			texts := renderedTexts(t, gitRepoWithFiles(t, tc.after), tc.profile)
+			if !slices.Contains(texts[tc.path], string(written)) {
+				t.Errorf("%s: the earlier rendering is not among the %d listed", tc.path, len(texts[tc.path]))
+			}
+			if slices.Contains(texts[tc.path], string(written)+"# own line\n") {
+				t.Errorf("%s: an edited copy is listed", tc.path)
+			}
+		})
+	}
+}
+
+// TestRenderedTemplates_Negative: a profile no flavor implements lists nothing, and a nil context is an error.
+func TestRenderedTemplates_Negative(t *testing.T) {
+	service := repoWithFiles(t, map[string]string{"go.mod": "module example.com/svc\n", "cmd/svc/main.go": "package main\n"})
+	for _, profile := range []string{"", "web-package", "no-such-profile"} {
+		if got := renderedTexts(t, service, profile); len(got) != 0 {
+			t.Errorf("profile %q renders %d templates", profile, len(got))
+		}
+	}
+	var nilContext context.Context
+	if _, err := flavor.RenderedTemplates(nilContext, t.TempDir(), "framework"); err == nil {
+		t.Error("nil context must be an error")
+	}
+}
+
+// TestRenderedTemplates_Boundary: a repository no flavor matches any more still lists its profile's scaffolds, a template another command
+// produces is left out, and a withheld body that branches on the repository is listed in every variant.
+func TestRenderedTemplates_Boundary(t *testing.T) {
+	bare := renderedTexts(t, repoWithFiles(t, map[string]string{"README.md": "# none\n"}), "framework")
+	if _, ok := bare[".standards.yaml"]; ok || len(bare[".github/workflows/security.yml"]) != 2 {
+		t.Errorf("no flavor matching renders %d paths, want both security scans and no manifest", len(bare))
+	}
+	node := renderedTexts(t, repoWithFiles(t, map[string]string{"package.json": `{"name":"x","scripts":{"test":"vitest"}}`}), "app-service")
+	jobs := 0
+	for _, body := range node[nodeCIPath] {
+		if strings.Contains(body, "Check for package.json") {
+			jobs++
+		}
+	}
+	if jobs != 11 || len(node["tsconfig.json"]) != 1 {
+		t.Errorf("node without a lockfile lists %d Node jobs and %d tsconfig.json, want 11 and 1", jobs, len(node["tsconfig.json"]))
+	}
+}
+
+// TestRenderedTemplates_Boundary_PinAndIdentity: a pinned flavor outside the profile is read too, and where no flavor of the profile matches the
+// bodies still render the repository's own owner and name.
+func TestRenderedTemplates_Boundary_PinAndIdentity(t *testing.T) {
+	const scaffold = ".gitleaks.toml"
+	pinned := repoWithFiles(t, map[string]string{".standards.yaml": manifestWithPins("library-client", "flavors:\n  - name: native-gpu-systems\n")})
+	if got := renderedTexts(t, pinned, "library-client"); len(got[scaffold]) != 1 {
+		t.Errorf("pinned flavor outside the profile: %d renderings of %s, want 1", len(got[scaffold]), scaffold)
+	}
+	bare := gitRepoWithFiles(t, map[string]string{"README.md": "# none\n"})
+	runFixtureGit(t, bare, "remote", "add", "origin", "https://github.com/acme/widget.git")
+	got := renderedTexts(t, bare, "native-gpu-systems")[scaffold]
+	if len(got) != 1 || !strings.Contains(got[0], "acme/widget") {
+		t.Errorf("no flavor matching: %s does not name the remote's owner and name: %d renderings", scaffold, len(got))
 	}
 }

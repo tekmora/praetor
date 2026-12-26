@@ -58,6 +58,20 @@ func nodeCIRequirement(ctx context.Context, repoPath string) (templates.Context,
 	return templates.Context{Node: node}, ""
 }
 
+// nodeCIVariants lists every package manager with every combination of the facts the Yarn job branches on, so each job nodeCIRequirement can
+// select has its rendering.
+func nodeCIVariants() []templates.Context {
+	managers := nodemanifest.Managers()
+	variants := make([]templates.Context, 0, 8*len(managers))
+	for _, manager := range managers {
+		for flags := range 8 {
+			node := templates.NodeContext{Manager: string(manager), YarnBerry: flags&4 != 0, Lint: flags&2 != 0, Build: flags&1 != 0}
+			variants = append(variants, templates.Context{Node: node})
+		}
+	}
+	return variants
+}
+
 // resolveNodeManager returns the package manager the job installs with, or why none can.
 //
 // A declared manager needs its own lockfile in CI's checkout; a lockfile of another manager

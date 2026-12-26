@@ -55,6 +55,12 @@ type TemplateItem struct {
 	// what the file leaves to the repository (ApplyReport.Notes).
 	Notes func(repoPath string) []string `json:"-"`
 
+	// Variants lists the facts the branches of the body read: one templates.Context for each combination of the values Resolve can hand it,
+	// every other field empty. RenderedTemplates renders each of them, so a scaffold written before a fact of the repository changed is still
+	// known as the engine's text. A body reading a fact no variant varies fails TestTemplateVariantsCoverEveryFact. A value no list can hold,
+	// such as the owner, the name or the UI routes, has none.
+	Variants []templates.Context `json:"-"`
+
 	// Prior maps the digest (util.CanonicalTextDigest) of every text an earlier release
 	// scaffolded at Path to what produced it. A file at Path holding one of them, in one
 	// consistent line-ending style, is Praetor output nobody edited: flavor apply refreshes it
