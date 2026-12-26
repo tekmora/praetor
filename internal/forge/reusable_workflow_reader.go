@@ -50,7 +50,7 @@ func validateReusableWorkflowCoordinates(owner, repo, path, sha string) (string,
 
 // ReusableWorkflowAt fetches a reusable workflow from GitHub through GET /repos/{owner}/{repo}/contents/{path}?ref={sha}.
 // Order: engine-hiss18-cross-repo-reusable-20261027.
-func (g *GitHubDriver) ReusableWorkflowAt(ctx context.Context, owner, repo, path, sha string) (workflowBytes []byte, err error) {
+func (g *GitHubDriver) ReusableWorkflowAt(ctx context.Context, owner, repo, path, sha string) ([]byte, error) {
 	if ctx == nil {
 		return nil, errors.New("reusable workflow: context required")
 	}
@@ -58,43 +58,45 @@ func (g *GitHubDriver) ReusableWorkflowAt(ctx context.Context, owner, repo, path
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, reusableWorkflowTimeout)
-	defer cancel()
-
 	reqPath := fmt.Sprintf("/repos/%s/%s/contents/%s?ref=%s",
 		url.PathEscape(owner), url.PathEscape(repo), escapedPath, url.QueryEscape(sha))
+	return g.rawFile(ctx, fmt.Sprintf("reusable workflow %s/%s/%s@%s", owner, repo, path, sha), reqPath)
+}
+
+// rawFile reads one file from reqPath, a path of the contents endpoint, within reusableWorkflowTimeout. what names the
+// file in an error.
+func (g *GitHubDriver) rawFile(ctx context.Context, what, reqPath string) (body []byte, err error) {
+	ctx, cancel := context.WithTimeout(ctx, reusableWorkflowTimeout)
+	defer cancel()
 	resp, err := g.openRequest(ctx, http.MethodGet, reqPath, nil, "application/vnd.github.raw+json")
 	if err != nil {
-		return nil, fmt.Errorf("reusable workflow %s/%s/%s@%s: %w", owner, repo, path, sha, err)
+		return nil, fmt.Errorf("%s: %w", what, err)
 	}
 	defer func() {
 		if closeErr := resp.Body.Close(); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("reusable workflow: close body: %w", closeErr))
+			err = errors.Join(err, fmt.Errorf("%s: close body: %w", what, closeErr))
 		}
 	}()
-	return readReusableWorkflowResponse(resp, owner, repo, path, sha)
+	return readRawFile(resp, what)
 }
 
-// readReusableWorkflowResponse reads and checks the response bytes, enforcing the 256 KiB bound.
-func readReusableWorkflowResponse(resp *http.Response, owner, repo, path, sha string) ([]byte, error) {
+// readRawFile reads and checks the response bytes, enforcing the 256 KiB bound.
+func readRawFile(resp *http.Response, what string) ([]byte, error) {
 	if resp.StatusCode == http.StatusNotFound {
-		return nil, fmt.Errorf("reusable workflow %s/%s/%s@%s: %w; verify the file exists at this commit and is readable", owner, repo, path, sha, ErrRepositoryNotVisible)
+		return nil, fmt.Errorf("%s: %w; verify the file exists there and is readable", what, ErrRepositoryNotVisible)
 	}
 	if resp.ContentLength > maxReusableWorkflowBytes {
-		return nil, fmt.Errorf("reusable workflow %s/%s/%s@%s: content length %d exceeds %d bytes",
-			owner, repo, path, sha, resp.ContentLength, maxReusableWorkflowBytes)
+		return nil, fmt.Errorf("%s: content length %d exceeds %d bytes", what, resp.ContentLength, maxReusableWorkflowBytes)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxReusableWorkflowBytes)+1))
 	if err != nil {
-		return nil, fmt.Errorf("reusable workflow %s/%s/%s@%s: read: %w", owner, repo, path, sha, err)
+		return nil, fmt.Errorf("%s: read: %w", what, err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("reusable workflow %s/%s/%s@%s: HTTP %d: %s",
-			owner, repo, path, sha, resp.StatusCode, util.BodyPreview(body))
+		return nil, fmt.Errorf("%s: HTTP %d: %s", what, resp.StatusCode, util.BodyPreview(body))
 	}
 	if len(body) > maxReusableWorkflowBytes {
-		return nil, fmt.Errorf("reusable workflow %s/%s/%s@%s: response body exceeds %d bytes",
-			owner, repo, path, sha, maxReusableWorkflowBytes)
+		return nil, fmt.Errorf("%s: response body exceeds %d bytes", what, maxReusableWorkflowBytes)
 	}
 	return body, nil
 }

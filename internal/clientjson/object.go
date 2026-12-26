@@ -88,6 +88,31 @@ func ReplaceMember(raw []byte, name string, value jsontext.Value) ([]byte, error
 	return nil, fmt.Errorf("%w: %q", errNoMember, name)
 }
 
+// RemoveMember returns raw, the text of one JSON object, without its top-level member called name and the comma
+// that separated it. Every other byte stays as written. raw must be one valid JSON object that holds the member.
+func RemoveMember(raw []byte, name string) ([]byte, error) {
+	if !jsontext.Value(raw).IsValid() {
+		return nil, errNotObject
+	}
+	object, ends, err := decodeMembers(raw)
+	if err != nil {
+		return nil, err
+	}
+	for i, member := range object {
+		if member.Name != name {
+			continue
+		}
+		from, to := bytes.IndexByte(raw, '{')+1, ends[i]
+		if i > 0 {
+			from = ends[i-1]
+		} else if len(object) > 1 {
+			to += bytes.IndexByte(raw[to:], ',') + 1
+		}
+		return append(bytes.Clone(raw[:from]), raw[to:]...), nil
+	}
+	return nil, fmt.Errorf("%w: %q", errNoMember, name)
+}
+
 // formatAppendedMember splices a new key-value pair immediately before the closing brace at close.
 func formatAppendedMember(raw []byte, close int, hasMembers bool, name string, value jsontext.Value) ([]byte, error) {
 	key, marshalErr := json.Marshal(name)
@@ -136,7 +161,7 @@ func AppendMember(raw []byte, name string, value jsontext.Value) ([]byte, error)
 	return nil, errNotObject
 }
 
-// errNoMember refuses a ReplaceMember of a member the object does not hold.
+// errNoMember refuses a ReplaceMember or RemoveMember of a member the object does not hold.
 var errNoMember = errors.New("JSON object has no such member")
 
 // Get returns the value of the member called name.
