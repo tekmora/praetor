@@ -89,7 +89,7 @@ func inspectSymlink(path, expected string) (targetState, error) {
 // scripts/dev_install.py's prepare_backup: a failure during backup itself leaves every
 // target untouched. Call it only when at least one target is not targetAbsent.
 func backupTargets(goos, binDir string, states map[string]targetState) (backupDir string, err error) {
-	backupDir, err = os.MkdirTemp(binDir, ".praetor-workstation-backup-")
+	backupDir, err = os.MkdirTemp(binDir, backupPrefix)
 	if err != nil {
 		return "", fmt.Errorf("workstation: create backup directory: %w", err)
 	}

@@ -72,6 +72,11 @@ type TemplateItem struct {
 	// named one edition for every crate (priorRustfmtDigests, #567).
 	Prior map[string]string `json:"-"`
 
+	// Sibling names another flavor that scaffolds a body of its own at Path, and the earlier texts that one
+	// wrote. They are not in Prior, because the two bodies check different things: apply without --force
+	// keeps a file holding one, and a note names that flavor and --force.
+	Sibling SiblingTexts `json:"-"`
+
 	// AltPaths lists equally valid alternatives to Path. A repository satisfies the
 	// template when Path or any AltPath is present, and scaffolding is skipped in that
 	// case. This exists because ecosystems rename their configuration without changing
@@ -95,6 +100,14 @@ type TemplateItem struct {
 	// satisfied by a regular file alone. Presence used to be the whole check, so the
 	// comment-only placeholder the scaffolder wrote scored the template compliant.
 	Validator func(content []byte) bool `json:"-"`
+}
+
+// SiblingTexts are the earlier texts another flavor's body left at a template's path (TemplateItem.Sibling).
+type SiblingTexts struct {
+	// Flavor is the name of the flavor that wrote them.
+	Flavor string
+	// Prior is that flavor's TemplateItem.Prior at the same path.
+	Prior map[string]string
 }
 
 // ConfigSearch is the list of file names a tool looks for, in the order it looks, reading the

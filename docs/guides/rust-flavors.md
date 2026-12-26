@@ -41,3 +41,22 @@ Implementation: `internal/adopt/rust_msrv.go`, `internal/adopt/rust_msrv_workflo
 `internal/adopt/repository_checks_test.go` and `internal/adopt/rust_msrv_test.go`.
 Cargo documents the declaration in [Rust version](https://doc.rust-lang.org/cargo/reference/rust-version.html);
 rustup documents pin selection in [Overrides](https://rust-lang.github.io/rustup/overrides.html).
+
+## The CI workflow after a change of flavor
+
+Both flavors write `.github/workflows/ci.yml`, and only the `rust-library` one runs
+`cargo semver-checks`. A plain apply or adoption refreshes an unedited earlier workflow only for the
+flavor that wrote it. The other flavor keeps the file and says so (adoption reports a warning), so a
+change of flavor never replaces the workflow on its own.
+
+To move on, pick one:
+
+- `praetorctl flavor apply --flavor=<flavor that wrote the file>` refreshes it.
+- Removing the file and applying the new flavor writes that flavor's workflow and keeps the other
+  files.
+- `praetorctl flavor apply --flavor=<new flavor> --force` replaces it, and overwrites the other
+  scaffolds too.
+
+`TestCIWorkflowApply_Negative_KeepsTheOtherRustFlavorsText` replays every earlier text of each
+flavor against the other (`internal/flavor/ci_prior_test.go`; the lists are in
+`internal/flavor/ci_prior.go`).

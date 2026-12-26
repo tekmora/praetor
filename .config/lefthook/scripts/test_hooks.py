@@ -6096,6 +6096,21 @@ class InstallRefresh(unittest.TestCase):
         self.assertEqual(engine.args[0][1:], ["workstation", "install", "--source", os.getcwd(), "--if-stale"])
         self.assertEqual(engine.kwargs["timeout"], hooks.WORKSTATION_REFRESH_TIMEOUT)
 
+    def test_rebuilt_install_names_a_backup_problem(self):
+        _, out = self.refresh(b'{"refreshed":true,"reason":"behind","install":{"backup_problem":"no right to read\\nno right to write"}}')
+        self.assertEqual(out, "engine install: refreshed; behind.\n"
+                              "engine install: older backups stay: no right to read; no right to write\n")
+
+    def test_rebuilt_install_names_a_cleanup_problem(self):
+        _, out = self.refresh(b'{"refreshed":true,"reason":"behind","install":{"cleanup_problem":"clone stays\\nlock stays"}}')
+        self.assertEqual(out, "engine install: refreshed; behind.\n"
+                              "engine install: clean-up failed: clone stays; lock stays\n")
+        _, out = self.refresh(b'{"refreshed":true,"reason":"behind",'
+                              b'"install":{"backup_problem":"one stays","cleanup_problem":"lock stays"}}')
+        self.assertEqual(out, "engine install: refreshed; behind.\n"
+                              "engine install: older backups stay: one stays\n"
+                              "engine install: clean-up failed: lock stays\n")
+
     def test_invalid_engine_answer_is_an_error(self):
         for answer in (b"[]", b'{"refreshed":"yes"}', b"{}"):
             with self.subTest(answer=answer), self.assertRaisesRegex(HookError, "invalid result"):

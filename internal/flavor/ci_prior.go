@@ -24,17 +24,23 @@ var (
 		"cfe4c9e934d122e5588bde13252a1c17cb92c4231bf3528778134c0ec3dbad98": "the first embedded Go CI job, an unquoted 'on' key (#463)",
 		"68921b5bd34b95510d973496d267ddf900709afe0c56ecd9938d785e823f6072": "the Go CI job on every push to main and every draft pull request (#520 to #817)",
 	}
-	// priorRustCIDigests are the earlier texts of rust/ci-rust.yml.tmpl.
+	// priorRustCIDigests are the earlier texts of rust/ci-rust.yml.tmpl, which rust-systems scaffolds, and
+	// priorRustLibraryCIDigests those of rust/ci-rust-library.yml.tmpl, which rust-library scaffolds. A text is
+	// Praetor output only for the flavor that wrote it (TemplateItem.Sibling): the library workflow compares
+	// the API and the systems one does not, so one shared list let a change of flavor drop that check.
 	priorRustCIDigests = map[string]string{
 		"940945bdac05878eea19b71d9195ae65b5f6e50854fb46c12028d3ec6110dff9": "the Rust CI job before digest-pinned actions (#1409)",
-		"ede39f6eba831f60960f6b5dcaea27bf272b11fcc35cfad4a29c068bf9fc8934": "the Rust library CI job before digest-pinned actions (#1409)",
 		"cf0289a07c9b5582a011331843e0fbfad4a5e9690ce6d0028a4b463f0eb35e16": "the Rust CI job before review runs shared the pull request group",
-		"33dad5b393d8a5a5f74a04fdea3094ec7ac95c38d09adcb22135a20a24a8e528": "the Rust library CI job before review runs shared the pull request group",
 		"bfb0f936c69a1f111d346859ffeb77abfbdc0d1d5762e3042ba437bc9ab80681": "the Rust CI job before its concurrency group",
 		"06f6c49b38af50835f7c93678828d94e1a84a7d1a99a3523d576157912c57410": "the Rust CI job before its Cargo.toml manifest guard",
 		"f66a2652591c6a3a1236a581b1d23dc92110d7d8b2f9164e4b8d0846c10357a4": "the first embedded Rust CI job, an unquoted 'on' key (#463)",
 		"b850058606140c1e50ef0b27ba7f94c73d77ef3fb53b0c39b7f716fc6f5f517a": "the Rust CI job on every push to main and every draft pull request (#520 to #817)",
 		"6f52fae7deba2f315727c6dab6051c8168b110852878394f903788079b15b32c": "the Rust CI job with build warnings as errors (#816)",
+	}
+	priorRustLibraryCIDigests = map[string]string{
+		"ede39f6eba831f60960f6b5dcaea27bf272b11fcc35cfad4a29c068bf9fc8934": "the Rust library CI job before digest-pinned actions (#1409)",
+		"33dad5b393d8a5a5f74a04fdea3094ec7ac95c38d09adcb22135a20a24a8e528": "the Rust library CI job before review runs shared the pull request group",
+		"05dcbcf25ec18118897fa9aa9d9946e8b102bc3bee41a39a0a1c409cf5b0067e": "the Rust library CI job before the merge group baseline",
 	}
 	// priorFlutterCIDigests are the earlier texts of flutter/ci-flutter.yml.tmpl.
 	priorFlutterCIDigests = map[string]string{

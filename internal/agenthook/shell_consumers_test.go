@@ -10,10 +10,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/cordanaLLM/praetor/internal/testsupport"
 	"github.com/cordanaLLM/praetor/internal/util"
@@ -208,24 +208,74 @@ func TestParityShellInputRandomCommands(t *testing.T) {
 	}
 }
 
-// shellLongCommand is 240 KB of assignments and parentheses beside a document.
-func shellLongCommand() string {
-	return "git commit -m x\ncat <<'E'\nx\nE\n" + strings.Repeat("a=1 ", 30000) + strings.Repeat("( ) ", 30000)
+// shellLongCommand is a document, then words assignments and as many pairs of parentheses: 240 KB at 30,000 words.
+func shellLongCommand(words int) string {
+	return "git commit -m x\ncat <<'E'\nx\nE\n" + strings.Repeat("a=1 ", words) + strings.Repeat("( ) ", words)
 }
 
-// TestShellReaderLongCommandBound holds the built-in policy to one pass over the words of a long command. The walk once read the
-// words in front of a command again at every parenthesis and took 81 s for a command of this shape.
-func TestShellReaderLongCommandBound(t *testing.T) {
-	command := shellLongCommand()
-	builtin := policy(t)
-	start := time.Now()
-	verdict := builtin.Command(command)
-	took := time.Since(start)
-	t.Logf("%d bytes judged in %v", len(command), took)
-	if verdict.Outcome != Allow {
-		t.Fatalf("outcome %v: %s", verdict.Outcome, verdict.Reason)
+// TestShellReaderLongCommandAllowed reads a command of 240 KB whole and allows it: every one of its groups is opened. No clock
+// bounds it; TestShellReaderWorkBound holds the reader's work.
+func TestShellReaderLongCommandAllowed(t *testing.T) {
+	const words = 30000
+	read, _ := shellWork(t, policy(t), shellLongCommand(words))
+	if read["list"] != words {
+		t.Errorf("%d of %d groups opened: the command is not read whole", read["list"], words)
 	}
-	if took > shellLongCommandLimit {
-		t.Errorf("%d bytes took %v, bound %v", len(command), took, shellLongCommandLimit)
+}
+
+// shellWorkCommand gives every counted step of the reader words to read: a long document, many short ones, words in front of
+// a command, groups, substitutions and quoted texts.
+func shellWorkCommand(words int) string {
+	return "git commit -m x\ncat <<'E'\n" + strings.Repeat("x ", 4*words) + "\nE\n" + strings.Repeat("cat <<'E'\nx\nE\n", words/8) +
+		strings.Repeat("a=1 ", words) + strings.Repeat("( ) ", words) + "\necho" + strings.Repeat(" $(a) 'b c'", words)
+}
+
+// shellWork judges a command that the built-in policy allows. It returns what each counted step of the reader read
+// (shellScanned) and the bytes allocated meanwhile. Both are work, so a slow or loaded machine does not change them. It
+// replaces a package variable and reads the allocations of the whole process, so no test that calls it runs in parallel.
+func shellWork(t *testing.T, builtin *Policy, command string) (map[string]int, uint64) {
+	t.Helper()
+	ctx := testsupport.DeadlineContext(t)
+	read, before := map[string]int{}, shellScanned
+	shellScanned = func(step string, size int) { read[step] += size }
+	defer func() { shellScanned = before }()
+	var first, last runtime.MemStats
+	runtime.ReadMemStats(&first)
+	verdict := builtin.CommandIn(ctx, command, "")
+	runtime.ReadMemStats(&last)
+	if verdict.Outcome != Allow {
+		t.Fatalf("%d bytes: outcome %v: %s", len(command), verdict.Outcome, verdict.Reason)
+	}
+	return read, last.TotalAlloc - first.TotalAlloc
+}
+
+// TestShellReaderWorkBound holds the reader's work on shellWorkCommand to growth with the length of that command, not with its
+// square: at four times the words it may cost at most five times as much in each counted step and in bytes allocated. The walk
+// once read the words in front of a command again at every parenthesis and took 81 s for 30,000 words.
+//
+// Counted are the words asked in front of a command and the closings of a frame, each as one, and the bytes of the opening signs of
+// groups and substitutions in the command list, of the words of the walk, of single-quoted texts and of here-document bodies.
+// Other commands are not judged: the search for a git call reads the text in front of each am and commit again. That search has
+// no count, nor have comments, escapes and double-quoted texts, redirections and delimiter lines, the queue of nested texts, the
+// walks that sum up the command list and the rules themselves; a read added there that allocates nothing is not seen.
+func TestShellReaderWorkBound(t *testing.T) {
+	const words = 250
+	builtin := policy(t)
+	builtin.CommandIn(testsupport.DeadlineContext(t), shellWorkCommand(words), "") // what a first run sets up is not measured
+	short, shortBytes := shellWork(t, builtin, shellWorkCommand(words))
+	long, longBytes := shellWork(t, builtin, shellWorkCommand(4*words))
+	for _, step := range []string{"front", "word", "list", "close", "quote", "document"} {
+		t.Logf("%s: %d read at %d words, %d at %d", step, short[step], words, long[step], 4*words)
+		if short[step] < words/8 {
+			t.Errorf("%s: %d read at %d words: the step is not counted", step, short[step], words)
+		}
+		if long[step] > 5*short[step] {
+			t.Errorf("%s: read grew from %d to %d for four times the command: the step reads again", step, short[step], long[step])
+		}
+	}
+	t.Logf("allocated: %d bytes at %d words, %d at %d", shortBytes, words, longBytes, 4*words)
+	if longBytes > 5*shortBytes {
+		t.Errorf("allocations grew from %d to %d bytes for four times the command: the reader builds from the same text again",
+			shortBytes, longBytes)
 	}
 }

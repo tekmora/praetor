@@ -105,11 +105,12 @@ func rustLibraryToolchains() []ToolchainItem {
 	})
 }
 
-// rustLibraryCITemplate is the library CI workflow. It shares the rust-systems prior digests, so
-// an unedited rust-systems workflow an earlier adoption wrote is replaced rather than kept.
+// rustLibraryCITemplate is the library CI workflow. It refreshes only the earlier texts of its own body: a
+// rust-systems workflow is kept and named, as that body is by rust-systems (TemplateItem.Sibling).
 func rustLibraryCITemplate() TemplateItem {
 	return TemplateItem{
 		Path: ".github/workflows/ci.yml", Description: "Rust library CI with API compatibility checks",
-		Source: "rust/ci-rust-library.yml.tmpl", Validator: validWorkflow, Prior: priorRustCIDigests,
+		Source: "rust/ci-rust-library.yml.tmpl", Validator: validWorkflow, Prior: priorRustLibraryCIDigests,
+		Sibling: SiblingTexts{Flavor: rustSystemsFlavorName, Prior: priorRustCIDigests},
 	}
 }

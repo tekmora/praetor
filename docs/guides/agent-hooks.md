@@ -1096,7 +1096,13 @@ CI re-runs the commit checks on every pull request
 adopted interceptor. `TestEmittedEvasionSegmentMutants` plants the defects that
 `internal/adopt/evasion_heredoc_test.go` and `evasion_hook_test.go` list, one at a time.
 `TestPythonGuardCarriesTheShellInputLists` holds the lists and patterns of the two readers equal,
-and `TestShellReaderLongCommandBound` bounds the reading of a long command.
+`TestShellReaderLongCommandAllowed` reads a command of 240 KB whole, and
+`TestShellReaderWorkBound` judges one command at two lengths: long and many here-documents, words in front of a command, groups,
+substitutions and single-quoted texts. What the reader allocates for that command and what six counted steps do (words in front of
+a command, words of the walk, list openings, frame closings, single-quoted texts, here-document bodies) may grow with its length,
+not with its square. The test says nothing about other commands: the search for a `git` call reads the text in front of each `am`
+and `commit` again. That search, double-quoted texts, comments, escapes, redirections, delimiter lines, the queue of nested
+texts, the walks over the command list and the rules have no count.
 
 ### Where the rules live
 

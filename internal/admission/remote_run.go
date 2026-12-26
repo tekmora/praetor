@@ -304,13 +304,17 @@ cleanup() {
     trap '' HUP INT TERM
     trap - EXIT
     rc=$1
+    # Kill the step before waiting for any child. The watcher signals and exits, and Bash can then lose its status:
+    # waiting for it returns only once the step ended.
+    if [ -n "$runner" ]; then
+        kill -TERM "-$runner" "$runner" 2>/dev/null || :
+        kill -KILL "-$runner" "$runner" 2>/dev/null || :
+    fi
     if [ -n "$watcher" ]; then
         kill -KILL "$watcher" 2>/dev/null || :
         wait "$watcher" 2>/dev/null || :
     fi
     if [ -n "$runner" ]; then
-        kill -TERM "-$runner" "$runner" 2>/dev/null || :
-        kill -KILL "-$runner" "$runner" 2>/dev/null || :
         wait "$runner" 2>/dev/null || :
     fi
     if ! rm -rf -- "$run"; then
@@ -330,6 +334,9 @@ trap 'cleanup "$?"' EXIT
 trap 'stop 129' HUP
 trap 'stop 130' INT
 trap 'stop 143' TERM
+# A handler, not an ignore: a write to a closed stderr then fails instead of ending this shell, so the EXIT trap still
+# removes the workspace, and every command, the step too, gets SIGPIPE at its default.
+trap ':' PIPE
 cd -- "$run"
 physical=$(pwd -P)
 git init -q --template= --object-format="$format"
@@ -383,9 +390,9 @@ if [ -n "$before" ] && after=$(listing); then
     changed=$(as_is diff-tree -r --name-only --no-renames "$before" "$after") || changed=unreadable
 fi
 if [ -n "$changed" ]; then
-    echo "executor $execname: the step wrote into the checkout ($(printf '%s\n' "$changed" | grep -c '') files), and nothing written here comes back; run it with --local" >&2
+    echo "executor $execname: the step wrote into the checkout ($(printf '%s\n' "$changed" | grep -c '') files), and nothing written here comes back; run it with --local" >&2 || :
     if [ "$writes" = refuse ] && [ "$rc" -eq 0 ]; then rc=1; fi
 fi
-printf 'praetor-admit-step-complete %s\n' "$rc" >&2
+printf 'praetor-admit-step-complete %s\n' "$rc" >&2 || :
 exit "$rc"
 `

@@ -49,7 +49,7 @@ func TestRenderWorkflow_Positive_InstallStepRunsBeforeTheChecker(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(runs) != 3 || runs[0].Name != ghworkflow.HostedGateDraftStepName || runs[1].Name != InstallStepName ||
-		runs[2].Script != "go run "+Directory+"/"+GateFile+" -base=\"$BASE\"" {
+		!strings.HasSuffix(strings.TrimSpace(runs[2].Script), "\ngo run "+Directory+"/"+GateFile+" -base=\"$base\"") {
 		t.Fatalf("workflow runs %+v, want the draft step, the install step, then the gate", runs)
 	}
 	wantScript := "sudo apt-get update\nsudo apt-get install -y --no-install-recommends \\\n  libudev-dev \\\n  libopenal-dev \\\n  g++-14"
@@ -70,7 +70,8 @@ func TestRenderWorkflow_Positive_InstallStepRunsBeforeTheChecker(t *testing.T) {
 // Boundary: no packages and no exceptions render the locked bytes, so the empty-settings rendering
 // equals the current base rendering; a nil and an empty list are the same. The previous base
 // renderings (digest f7e57ed8, before the compare step set GOTOOLCHAIN: auto; digest b1b8cda8,
-// before review runs shared the pull request's concurrency group) stay reachable as priors.
+// before review runs shared the pull request's concurrency group; digest 9296452b, before the
+// compare step read the base of a merge group) stay reachable as priors.
 func TestRenderWorkflow_Boundary_EmptySettingsKeepTheBytes(t *testing.T) {
 	for _, settings := range []Settings{{}, {SystemPackages: []string{}}, {Exceptions: []ModuleException{}}} {
 		if got := mustRender(t, settings); got != Workflow {
@@ -78,7 +79,7 @@ func TestRenderWorkflow_Boundary_EmptySettingsKeepTheBytes(t *testing.T) {
 		}
 	}
 	digest, _, err := util.CanonicalTextDigest([]byte(Workflow))
-	if err != nil || digest != "9296452b929449882bab8d6abc81ecff863e48194e0c1670f654e939bb007c02" {
+	if err != nil || digest != "fe903638d21ff37b653b51c38f83d7bf06f7e2d714dd4308e81e909ac1d3a503" {
 		t.Fatalf("Workflow digest = %s (%v): the default rendering is no longer byte-identical to the shipped text", digest, err)
 	}
 }

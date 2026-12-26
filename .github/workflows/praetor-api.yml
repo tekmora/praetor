@@ -69,8 +69,17 @@ jobs:
       # yamllint enable rule:line-length
       - name: Compare the API of every Go module
         if: github.event.pull_request.draft != true
+        shell: bash
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
+          MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
           GOTOOLCHAIN: auto
           TMPDIR: ${{ runner.temp }}
-        run: go run tools/apicompat/gate/main.go -base="$BASE"
+        run: |
+          base="${BASE:-$MERGE_GROUP_BASE}"
+          if [ -z "$base" ] && [ "$GITHUB_EVENT_NAME" != push ]; then
+            echo "::error::The $GITHUB_EVENT_NAME event names no base" \
+              "revision; the API was not compared."
+            exit 1
+          fi
+          go run tools/apicompat/gate/main.go -base="$base"
