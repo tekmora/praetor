@@ -114,8 +114,9 @@ policy the same run prints 27 characters.
 
 Contracts that read this output are unaffected. The native adapters in
 `.config/agent/hooks/` look for their markers at the start of a line of job output,
-and job output is exactly what `execution_out` keeps. A failing job still prints its own
-diagnostic and is named on the `✗` line. `colors: false` also exports
+with only blanks before it (Lefthook 2.3.0 and newer indent job output by two
+spaces), and job output is exactly what `execution_out` keeps. A failing job still
+prints its own diagnostic and is named on the `✗` line. `colors: false` also exports
 `NO_COLOR=true` to jobs, so tools that honour it stop coloring their output.
 
 To see Lefthook's own reporting while debugging, override the list for one run,

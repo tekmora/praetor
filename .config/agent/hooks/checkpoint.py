@@ -11,6 +11,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / ".config/lefthook/scripts"))
+# Appended, not inserted: this folder has a checkpoint.py and a checkpoint_scope.py of its own,
+# and ``import checkpoint`` must keep finding the evaluators in the scripts folder.
+sys.path.append(str(ROOT / ".config/agent/hooks"))
+from command_guard import marker_rows
 from common import (
     MAX_ACTION_LENGTH,
     MAX_CHECKPOINT_ACTIONS,
@@ -54,14 +58,11 @@ ANSWERED = threading.Lock()
 
 def _job_report(raw, marker, job):
     """Read the single execution result among the shared job's output lines."""
-    rows = [
-        line.removeprefix(marker)
-        for line in raw.decode().splitlines()
-        if line.startswith(marker)
-    ]
+    raw.decode()  # Output that is no UTF-8 text stays refused, wherever the bytes sit.
+    rows = marker_rows(raw, marker.encode())
     if len(rows) != 1:
         raise ValueError(f"shared {job} job returned no unique execution result")
-    return json.loads(rows[0])
+    return json.loads(rows[0].decode())
 
 
 def verify_state(root=ROOT, budget=None):
