@@ -242,23 +242,25 @@ func createExecutorLease(ctx context.Context, name string, root *os.Root, sessio
 	}
 	// The release outlives root, which its caller closes, so it removes by path like the lease itself.
 	sidecarPath := filepath.Join(root.Name(), sessionSidecar(ownName))
+	policyPath := filepath.Join(root.Name(), leasePolicySidecar(ownName))
 	var once sync.Once
 	var releaseErr error
 	release := func() error {
 		once.Do(func() {
-			removeErr := os.Remove(ownPath)
-			if errors.Is(removeErr, os.ErrNotExist) {
-				removeErr = nil
-			}
-			sidecarErr := os.Remove(sidecarPath)
-			if errors.Is(sidecarErr, os.ErrNotExist) {
-				sidecarErr = nil
-			}
-			releaseErr = errors.Join(removeErr, sidecarErr, unlock())
+			releaseErr = errors.Join(removePathIfPresent(ownPath), removePathIfPresent(sidecarPath),
+				removePathIfPresent(policyPath), unlock())
 		})
 		return releaseErr
 	}
 	return ownName, release, nil
+}
+
+// removePathIfPresent removes path; a path already gone is no error.
+func removePathIfPresent(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // removeIfPresent removes name from root; a name already gone is no error.
@@ -402,8 +404,8 @@ func peerExecutorLeaseNames(ctx context.Context, name, ownName string, root *os.
 	return peers, nil
 }
 
-// reapOrphanSidecars removes local session sidecars whose lease is gone: a released binary that reaps a stale lease
-// leaves its sidecar behind (CodeRabbit on PR 2105: orphans fill the directory cap). The caller holds the directory
+// reapOrphanSidecars removes local session and limit sidecars whose lease is gone: a released binary that reaps a stale
+// lease leaves its sidecar behind (CodeRabbit on PR 2105: orphans fill the directory cap). The caller holds the directory
 // lock, under which every lease and its sidecar is published; each owner is checked by name, so a capped listing never
 // removes a sidecar whose owner it did not list. Waiting tickets carry their session in their name and have no sidecar.
 func reapOrphanSidecars(root *os.Root, entries []os.DirEntry) ([]os.DirEntry, error) {
@@ -425,12 +427,16 @@ func reapOrphanSidecars(root *os.Root, entries []os.DirEntry) ([]os.DirEntry, er
 	return kept, nil
 }
 
-// orphanSidecar reports whether name is a session sidecar whose lease (.lock) is absent.
+// orphanSidecar reports whether name is a session or limit sidecar whose lease (.lock) is absent.
 func orphanSidecar(root *os.Root, name string) (bool, error) {
-	if !strings.HasSuffix(name, sessionSidecarSuffix) {
+	stem, sidecar := strings.CutSuffix(name, sessionSidecarSuffix)
+	if !sidecar {
+		stem, sidecar = strings.CutSuffix(name, leasePolicySuffix)
+	}
+	if !sidecar {
 		return false, nil
 	}
-	_, err := root.Lstat(strings.TrimSuffix(name, sessionSidecarSuffix) + ".lock")
+	_, err := root.Lstat(stem + ".lock")
 	if errors.Is(err, os.ErrNotExist) {
 		return true, nil
 	}
@@ -457,7 +463,7 @@ func scanExecutorLeaseEntries(ctx context.Context, name string, root *os.Root) (
 		listed := len(entries)
 		kept, err := reapOrphanSidecars(root, slices.Clone(entries))
 		if err != nil {
-			return nil, fmt.Errorf("executor %s: remove orphan session sidecar: %w", name, err)
+			return nil, fmt.Errorf("executor %s: remove orphan lease sidecar: %w", name, err)
 		}
 		if !full {
 			return kept, nil
@@ -513,7 +519,8 @@ func probeExecutorLease(ctx context.Context, name string, root *os.Root, entryNa
 	if errors.Is(removeErr, os.ErrNotExist) {
 		removeErr = nil
 	}
-	if err := errors.Join(removeErr, removeIfPresent(root, sessionSidecar(entryName)), unlock()); err != nil {
+	if err := errors.Join(removeErr, removeIfPresent(root, sessionSidecar(entryName)),
+		removeIfPresent(root, leasePolicySidecar(entryName)), unlock()); err != nil {
 		return false, fmt.Errorf("executor %s: remove stale lease %s: %w", name, entryName, err)
 	}
 	return false, nil
