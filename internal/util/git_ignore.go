@@ -13,7 +13,7 @@ import (
 // maxGitIgnoreQueryPaths bounds one GitIgnoredPaths query (HISS-02).
 const maxGitIgnoreQueryPaths = 4096
 
-// maxGitTrackedQueryPaths bounds one GitUntrackedPaths query, whose paths are arguments and so
+// maxGitTrackedQueryPaths bounds one GitUntrackedPaths or GitUnchangedSince query, whose paths are arguments and so
 // must stay well inside the shortest platform command-line limit (HISS-02, HISS-21).
 const maxGitTrackedQueryPaths = 64
 

@@ -54,6 +54,8 @@ type Report struct {
 	PromptValidation              *config.EmissionValidation `json:"prompt_validation,omitempty"`
 	RequestInstructionsValidation *config.EmissionValidation `json:"request_instructions_validation,omitempty"`
 	SummaryValidation             *config.EmissionValidation `json:"summary_validation,omitempty"`
+	// Unproven names the verified cases of the report this read could not prove (dogfood.RepairPlan).
+	Unproven []dogfood.RepairUnprovenCase `json:"unproven,omitempty"`
 }
 
 type generator func(context.Context, ProviderConfig, string) (*Proposal, error)
@@ -161,7 +163,7 @@ func prepare(ctx context.Context, configPath, reportPath, boundary string) (*adm
 		return nil, err
 	}
 	settings.digest = bytesSHA([]byte(settings.digest + policyHash))
-	result := &Report{Version: 1, Status: "blocked", SourceSHA: settings.config.SourceSHA, ConfigSHA256: settings.digest, StateDir: settings.config.StateDir, ChangedFiles: []string{}, Jobs: []JobStatus{}}
+	result := &Report{Version: 1, Status: "blocked", SourceSHA: settings.config.SourceSHA, ConfigSHA256: settings.digest, StateDir: settings.config.StateDir, ChangedFiles: []string{}, Jobs: []JobStatus{}, Unproven: plan.Unproven}
 	return &admission{settings: settings, plan: plan, report: result}, nil
 }
 

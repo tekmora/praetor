@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -228,17 +229,28 @@ func auditBaselineRatchetWithPolicy(ctx context.Context, root, baselinePath stri
 
 	current := hiss.ConvertToBaseline(scanRep.Violations)
 
+	// The CLI audit's verdict on touched shell units no rule ran over; this tool takes no change set, so the uncommitted
+	// changes of the tree are judged.
+	unread, err := config.JudgeUnreadShellInWorktree(ctx, root, scanRep.Unread, policy.ManifestExceptions(), time.Now())
+	if err != nil {
+		return "", fmt.Errorf("[FAIL] Invariant audit failed: %w", err)
+	}
+
 	ratchet := baseline.EvaluateRatchet(base, current, nil)
 	if !ratchet.Passed {
 		// Attributed as the CLI audit attributes it, so a finding in code unchanged since the
 		// baseline's commit is not reported as introduced (#599).
 		hiss.AttributeRatchet(ctx, root, baselinePath, scanOpts, base, current, ratchet)
-		return "", fmt.Errorf("[FAIL] %s", ratchet.Summary())
+		return "", errors.Join(fmt.Errorf("[FAIL] %s", ratchet.Summary()), unread.Err())
+	}
+	if err := unread.Err(); err != nil {
+		return "", err
 	}
 	verdict := fmt.Sprintf("[PASS] Technical debt baseline verified: %d recorded legacy infractions; HISS scan found %d active violations within the baselined limit. %s",
 		base.Count(), ratchet.CurrentCount, scanRep.CoverageEvidence())
 	verdict += fmt.Sprintf(" %s: %d active infractions within %d recorded.", baselinePath, ratchet.CurrentCount, base.Count())
 	lines := append([]string{verdict}, scanRep.Complexity.Lines()...)
+	lines = append(lines, unread.Notices...)
 	if warning != "" {
 		lines = append(lines, "[WARN] "+warning)
 	}

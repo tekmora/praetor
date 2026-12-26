@@ -139,6 +139,10 @@ const ExceptionRuleRuffS603 = "S603"
 // entry for a path without such a comment is stale and fails too.
 const ExceptionRuleSemgrepSubprocessAudit = "python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit"
 
+// ExceptionRuleShellUnread is the rule of the unread touched shell gate (JudgeUnreadShell): an entry names one shell script or
+// workflow file, by path, whose shell units no shell rule runs over. Without a live entry, touching such a file fails.
+const ExceptionRuleShellUnread = "shell-unread"
+
 // exceptionRules lists rules an exceptions entry may name. HISS IDs come from the single HISS
 // registry; the other entries are the non-HISS gates that read this list.
 var exceptionRules = append(hisscatalog.RuleIDs(),
@@ -146,7 +150,7 @@ var exceptionRules = append(hisscatalog.RuleIDs(),
 	ExceptionRuleRootLicenseNotice, ExceptionRuleReuseAnnotationOrder, ExceptionRuleDeclaredLinters, ExceptionRuleReleaseToken, ExceptionRuleTestTimeout, ExceptionRuleJobTimeout, ExceptionRuleMutants,
 	ExceptionRuleBacklogCapsDefects, ExceptionRuleBacklogCapsTasks, ExceptionRuleBacklogCapsQuestions, ExceptionRuleBacklogCapsForgeAlerts,
 	ExceptionRuleCodespell, ExceptionRuleGosec, ExceptionRuleNodeAudit, ExceptionRuleUILatencySource, ExceptionRuleGoTestNetns,
-	ExceptionRuleRuffS603, ExceptionRuleSemgrepSubprocessAudit,
+	ExceptionRuleRuffS603, ExceptionRuleSemgrepSubprocessAudit, ExceptionRuleShellUnread,
 )
 
 // workflowRuleExamples maps workflow-scoped rules to the example workflow a refusal names.
@@ -190,19 +194,19 @@ const globCharacters = "*?[]\\"
 // entry; an expired entry excuses nothing, so the gate fails on its files as if the entry were
 // missing (AGENTS.md rule 14).
 type Exception struct {
-	Rule        string   `yaml:"rule"`
-	GosecRules  []string `yaml:"gosec_rules,omitempty"`
-	GHSA        string   `yaml:"ghsa,omitempty"`
-	Path        string   `yaml:"path,omitempty"`
-	Glob        string   `yaml:"glob,omitempty"`
-	Function    string   `yaml:"function,omitempty"`
-	Tool        string   `yaml:"tool,omitempty"`
-	Fingerprint string   `yaml:"fingerprint,omitempty"`
-	Lines       string   `yaml:"lines,omitempty"`
-	Reason      string   `yaml:"reason"`
-	Expires     string   `yaml:"expires"`
-	Category    string   `yaml:"category,omitempty"`
-	Entered     string   `yaml:"entered,omitempty"`
+	Rule        string   `yaml:"rule" json:"rule"`
+	GosecRules  []string `yaml:"gosec_rules,omitempty" json:"gosec_rules,omitempty"`
+	GHSA        string   `yaml:"ghsa,omitempty" json:"ghsa,omitempty"`
+	Path        string   `yaml:"path,omitempty" json:"path,omitempty"`
+	Glob        string   `yaml:"glob,omitempty" json:"glob,omitempty"`
+	Function    string   `yaml:"function,omitempty" json:"function,omitempty"`
+	Tool        string   `yaml:"tool,omitempty" json:"tool,omitempty"`
+	Fingerprint string   `yaml:"fingerprint,omitempty" json:"fingerprint,omitempty"`
+	Lines       string   `yaml:"lines,omitempty" json:"lines,omitempty"`
+	Reason      string   `yaml:"reason" json:"reason"`
+	Expires     string   `yaml:"expires" json:"expires"`
+	Category    string   `yaml:"category,omitempty" json:"category,omitempty"`
+	Entered     string   `yaml:"entered,omitempty" json:"entered,omitempty"`
 }
 
 // Target returns the path, glob or tool the entry names.
@@ -305,6 +309,14 @@ func ExceptionsFor(entries []Exception, rule string) []Exception {
 		}
 	}
 	return selected
+}
+
+// ManifestExceptions returns the exceptions list of the policy's manifest, nil for a nil policy or one without a manifest.
+func (p *EffectivePolicy) ManifestExceptions() []Exception {
+	if p == nil || p.Manifest == nil {
+		return nil
+	}
+	return p.Manifest.Exceptions
 }
 
 // ExceptionFor returns what entries, the entries of one rule, say about the slash-separated
@@ -633,8 +645,13 @@ func (e Exception) declaredLintersTargetProblem() string {
 // pathOnlyRules are the rules whose entry names one file by path, never a glob: the gate reads
 // each file's entry on its own, so one glob entry would excuse every file it matches under one
 // reason and one expiry. HISS-11 names one release workflow, S603 and the Semgrep subprocess audit
-// rule one hook script each.
-var pathOnlyRules = []string{ExceptionRuleSupplyChain, ExceptionRuleRuffS603, ExceptionRuleSemgrepSubprocessAudit}
+// rule one hook script each, shell-unread one script or workflow.
+var pathOnlyRules = []string{ExceptionRuleSupplyChain, ExceptionRuleRuffS603, ExceptionRuleSemgrepSubprocessAudit, ExceptionRuleShellUnread}
+
+// exceptionCanName reports whether the path of an entry can name the repository file rel.
+func exceptionCanName(rel string) bool {
+	return ValidRepositoryPath(rel) && !strings.ContainsAny(rel, globCharacters)
+}
 
 // pathOrGlobTargetProblem checks that path and glob are mutually exclusive and well-formed,
 // enforcing single-file path targets on HISS scanner entries and the pathOnlyRules.
@@ -646,7 +663,7 @@ func (e Exception) pathOrGlobTargetProblem() string {
 		return "must name exactly one of path and glob"
 	}
 	if e.Path != "" {
-		if !ValidRepositoryPath(e.Path) || strings.ContainsAny(e.Path, globCharacters) {
+		if !exceptionCanName(e.Path) {
 			return fmt.Sprintf("path %q must be one clean repository-relative file path of at most %d bytes, without glob characters",
 				e.Path, maxRepositoryPath)
 		}

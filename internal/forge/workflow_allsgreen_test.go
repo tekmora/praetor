@@ -4,6 +4,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // allsGreenUses pins re-actors/alls-green by a full commit SHA, as a step the file can judge names it.
@@ -138,6 +140,10 @@ func TestAllsGreenNames_Boundary_ListBound(t *testing.T) {
 	tooMany := strings.Repeat("a,", maxJobsPerFile) + "a"
 	if _, read := allsGreenNames(tooMany); read {
 		t.Fatalf("a list past %d names must not be read", maxJobsPerFile)
+	}
+	// util.SplitCSV refuses this one, so no part of it is taken for the list.
+	if names, read := allsGreenNames(strings.Repeat("a,", util.MaxCSVFields) + "a"); read || names != nil {
+		t.Fatalf("a list past the reader's bound must not be read: %d names, %v", len(names), read)
 	}
 	if names, read := allsGreenNames(strings.Repeat("a,", maxJobsPerFile-1) + "a"); !read || len(names) != maxJobsPerFile {
 		t.Fatalf("a list of %d names must be read: %v, %v", maxJobsPerFile, names, read)

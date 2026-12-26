@@ -50,6 +50,12 @@ func main() {
 		token = os.Getenv(authTokenEnv)
 	}
 
+	allowedOrigins, err := util.SplitCSV(*origins)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to initialize standards-mcp server: --allowed-origins: %v\n", err)
+		os.Exit(1)
+	}
+
 	server, err := NewServerWithOptions(ServerOptions{
 		RootDir:               *rootDir,
 		Version:               serverVersion,
@@ -58,7 +64,7 @@ func main() {
 		AllowRemoteBenchmarks: *allowRemote,
 		AuditOffline:          *auditOffline,
 		AuthToken:             token,
-		AllowedOrigins:        util.SplitCSV(*origins),
+		AllowedOrigins:        allowedOrigins,
 		ToolsMode:             *toolsMode,
 	})
 	if err != nil {

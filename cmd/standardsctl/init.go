@@ -39,6 +39,11 @@ func runInit(args []string) error {
 		return fmt.Errorf("init accepts no positional arguments, got %q", fs.Args())
 	}
 
+	facetList, err := util.SplitCSV(*facets)
+	if err != nil {
+		return fmt.Errorf("--facets: %w", err)
+	}
+
 	if err := ensureManifestAbsent(*outputPath); err != nil {
 		return err
 	}
@@ -54,7 +59,7 @@ func runInit(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := createInitialManifest(*outputPath, *profile, util.SplitCSV(*facets), identity); err != nil {
+	if err := createInitialManifest(*outputPath, *profile, facetList, identity); err != nil {
 		return err
 	}
 	if err := initBaselineAndLockfile(rootDir); err != nil {

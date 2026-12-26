@@ -323,6 +323,10 @@ func runFlavors(args []string) error {
 		return err
 	}
 	action := positionalAt(positional, 0, "plan")
+	selected, err := util.SplitCSV(*selection)
+	if err != nil {
+		return fmt.Errorf("--flavor: %w", err)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), flavorsCommandTimeout)
 	defer cancel()
@@ -331,7 +335,6 @@ func runFlavors(args []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to load flavors config: %w", err)
 	}
-	selected := util.SplitCSV(*selection)
 	if unknown := flavors.UnknownFlavors(cfg, selected); len(unknown) > 0 {
 		return fmt.Errorf("--flavor names undeclared flavor(s): %s", strings.Join(unknown, ", "))
 	}

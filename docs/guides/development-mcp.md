@@ -469,6 +469,12 @@ so a finding in code unchanged since then is tagged as coming from a changed che
 ([A HISS rejection names the violations](adoption-verification.md#a-hiss-rejection-names-the-violations)).
 The tool takes no listing flag; `praetorctl baseline --verify --all-violations` prints every
 violation.
+A shell script or `run:` block that no rule ran over fails the tool as it fails `praetorctl audit`,
+under the same `shell-unread` exceptions. The tool takes no change set, so it judges the uncommitted
+changes of the served tree and every unread unit whose file `HEAD` does not hold as it lies on disk,
+never a committed one
+([A touched shell unit that was not read](adoption-verification.md#a-touched-shell-unit-that-was-not-read),
+`TestServerAuditRefusesTouchedUnreadShell` in `cmd/standards-mcp/audit_unread_test.go`).
 README presentation findings never share the HISS baseline: the tool's README gate reads
 `.readme-baseline.json` on its own, and with that file absent and enforcement off it reports the
 findings as measured, never as a ratchet pass. `standards_adopt` reports one verdict per baseline

@@ -10,8 +10,10 @@ import (
 	"time"
 )
 
-// LoadRepairReport reads exactly one bounded, stable, symlink-free report file.
-// Referenced sources, logs and checkout paths are never opened.
+// LoadRepairReport reads exactly one bounded, stable, symlink-free report file. Referenced sources and logs are never opened.
+// A retained checkout is opened for one thing: a case that records shell-unread entries has them held against the manifest
+// committed at its source commit (repairDeclaredUnread). It is opened only below the folder of the report file. A report with a
+// failed case loads although such a manifest cannot be read; PlanRepairs names that case as unproven.
 func LoadRepairReport(ctx context.Context, path string) (_ *SuiteReport, err error) {
 	if ctx == nil {
 		return nil, errors.New("repair report requires a context")
@@ -38,7 +40,8 @@ func LoadRepairReport(ctx context.Context, path string) (_ *SuiteReport, err err
 	if err != nil {
 		return nil, err
 	}
-	if _, err := validateRepairReport(ctx, report); err != nil {
+	report.retained = filepath.Dir(absolute)
+	if _, _, err := validateRepairReport(ctx, report); err != nil {
 		return nil, err
 	}
 	return report, nil

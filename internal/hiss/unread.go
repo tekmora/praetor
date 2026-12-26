@@ -6,7 +6,10 @@ package hiss
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
+
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // A shell script or sh/bash run: block that was not read has no finding and is counted as unscanned. This file names such a unit,
@@ -15,7 +18,7 @@ import (
 
 // UnreadUnit is one shell script, one sh or bash run: block, or one workflow that no shell rule ran over.
 type UnreadUnit struct {
-	// Path is the file, relative to the scan root.
+	// Path is the file, relative to the scan root, with slashes on every platform.
 	Path string `json:"path"`
 	// Line is the line of the file the cause starts on, 0 where it has none.
 	Line int `json:"line,omitempty"`
@@ -27,7 +30,7 @@ type UnreadUnit struct {
 const (
 	causeNUL        = "holds a NUL byte"
 	causeExpression = "run: block with a ${{ that no }} closes"
-	causeWorkflow   = "workflow that cannot be parsed, so none of its run: blocks is read"
+	causeWorkflow   = "workflow the parser refuses (%s), so none of its run: blocks is read"
 	causeBlockCount = "run: block past the number one workflow is scanned for"
 )
 
@@ -43,9 +46,20 @@ var openSpanNames = map[shellContext]string{
 	shellArithCommand:   "(( arithmetic",
 }
 
-// noteUnread lists one unit that no shell rule ran over.
+// noteUnread lists one unit that no shell rule ran over. The path is recorded with slashes, so that a report saved on one
+// platform names the same file on another; a backslash of a Unix file name is no separator and stays.
 func (r *ScanReport) noteUnread(path string, line int, cause string) {
-	r.Unread = append(r.Unread, UnreadUnit{Path: path, Line: line, Cause: cause})
+	r.Unread = append(r.Unread, UnreadUnit{Path: filepath.ToSlash(path), Line: line, Cause: cause})
+}
+
+// maxWorkflowReasonBytes bounds the parser's reason inside a cause (HISS-02).
+const maxWorkflowReasonBytes = 200
+
+// workflowCause names why a workflow was not read, with the parser's reason on one line: a syntax fault, or a bound such as its
+// number of jobs or of the steps of one job.
+func workflowCause(err error) string {
+	reason := util.TruncateExcerpt(strings.Join(strings.Fields(err.Error()), " "), maxWorkflowReasonBytes)
+	return fmt.Sprintf(causeWorkflow, strings.ToValidUTF8(reason, ""))
 }
 
 // runBlockBound returns why a run: block is not read whatever its text says, or "" when it is read.

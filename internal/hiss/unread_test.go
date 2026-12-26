@@ -5,8 +5,8 @@
 package hiss
 
 import (
+	"errors"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -14,18 +14,15 @@ import (
 	"github.com/cordanaLLM/praetor/internal/ghworkflow"
 )
 
-// unreadOf scans the planted files and returns the units no shell rule ran over, with slashes in their paths.
+// unreadOf scans the planted files and returns the units no shell rule ran over, as the scan records them: the tests name their
+// paths with slashes, so on Windows they fail on a scan that records a separator of the platform.
 func unreadOf(t *testing.T, files map[string]string) []UnreadUnit {
 	t.Helper()
 	root := t.TempDir()
 	for rel, source := range files {
 		writeFixture(t, root, rel, source)
 	}
-	units := scanFixture(t, root, ScanOptions{}).Unread
-	for i := range units {
-		units[i].Path = filepath.ToSlash(units[i].Path)
-	}
-	return units
+	return scanFixture(t, root, ScanOptions{}).Unread
 }
 
 // declinedForm is the cause of a script the lexer gives up on.
@@ -115,6 +112,27 @@ func TestScan_Negative_UnreadCauses(t *testing.T) {
 	}
 }
 
+// workflowOfJobs is a valid workflow of count jobs.
+func workflowOfJobs(count int) string {
+	var workflow strings.Builder
+	workflow.WriteString("on: push\njobs:\n")
+	for i := range count {
+		fmt.Fprintf(&workflow, "  j%d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n", i)
+	}
+	return workflow.String()
+}
+
+// A valid workflow at the job bound is read; the reason of one that is not read stays on one bounded line.
+func TestWorkflowCause_Boundary_JobBoundAndOneLine(t *testing.T) {
+	if got := unreadOf(t, map[string]string{".github/workflows/ci.yml": workflowOfJobs(ghworkflow.MaxJobsPerFile)}); len(got) != 0 {
+		t.Errorf("at the bound: %+v", got)
+	}
+	got := workflowCause(errors.New("first\n  second " + strings.Repeat("x", 2*maxWorkflowReasonBytes)))
+	if strings.ContainsRune(got, '\n') || !strings.Contains(got, "(first second x") || len(got) > len(causeWorkflow)+maxWorkflowReasonBytes+32 {
+		t.Errorf("cause %q", got)
+	}
+}
+
 // A unit that a bound of the scan keeps out is listed at the line of its run: key or of its NUL byte.
 func TestScan_Boundary_UnreadByBound(t *testing.T) {
 	const head = "on: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - shell: bash\n"
@@ -130,7 +148,13 @@ func TestScan_Boundary_UnreadByBound(t *testing.T) {
 		{"unclosed expression later in a block", ".github/workflows/ci.yml",
 			head + "        run: |\n          echo a\n          echo ${{ x\n", causeExpression, 7},
 		{"long block", ".github/workflows/ci.yml", long, "run: block over 65536 bytes", 7},
-		{"workflow that does not parse", ".github/workflows/ci.yml", "on: [\n", causeWorkflow, 0},
+		{"workflow that does not parse", ".github/workflows/ci.yml", "on: [\n",
+			fmt.Sprintf(causeWorkflow, "parse workflow: yaml: line 1: did not find expected node content"), 0},
+		{"one job past the bound", ".github/workflows/ci.yml", workflowOfJobs(ghworkflow.MaxJobsPerFile + 1),
+			fmt.Sprintf(causeWorkflow, "workflow exceeds 64 jobs"), 0},
+		{"one step past the bound", ".github/workflows/ci.yml",
+			head + strings.Repeat("      - run: echo ok\n", ghworkflow.MaxStepsPerJob),
+			fmt.Sprintf(causeWorkflow, "workflow job j exceeds 128 steps"), 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := unreadOf(t, map[string]string{tc.rel: tc.source})

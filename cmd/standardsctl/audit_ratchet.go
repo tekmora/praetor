@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -12,15 +11,12 @@ import (
 
 	"github.com/cordanaLLM/praetor/internal/adopt"
 	"github.com/cordanaLLM/praetor/internal/baseline"
+	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/hiss"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 const (
-	// maxTouchedFiles bounds the change set considered by the touched-file clean rule.
-	maxTouchedFiles = 10000
-	// maxNamedUnread bounds the touched units not read that one audit names (HISS-02).
-	maxNamedUnread = 20
 	// maxStaleFlag names the audit flag that bounds stale baseline entries (#349).
 	maxStaleFlag = "max-stale-baseline-entries"
 )
@@ -50,40 +46,17 @@ func auditRatchetPassed(ctx context.Context, opts *auditOptions, base *baseline.
 	return auditBaselineGrowth(ctx, opts, base)
 }
 
-// reportUnreadTouched names each touched unit that no shell rule ran over (hiss.UnreadUnit), with its line and cause, up to
-// maxNamedUnread, and counts the rest. It changes no verdict. It returns how many entries of the change set hold such a unit,
-// which the verdict line must not call clean.
-func reportUnreadTouched(unread []hiss.UnreadUnit, touched []string) int {
-	changed := make(map[string]bool, len(touched))
-	for _, path := range touched {
-		changed[baseline.NormalizePath(path)] = true
+// unreadChangeSet is the change set unread units are held against: the --touched list as given, else what Git lists and the files
+// of the units that are not shown unchanged since HEAD or the merge base of --base (config.UnreadShellChangeSet).
+func unreadChangeSet(ctx context.Context, opts *auditOptions, unread []hiss.UnreadUnit, touched []string) ([]string, error) {
+	if len(opts.touched) > 0 {
+		return touched, nil
 	}
-	held, units := make(map[string]bool), 0
-	for _, unit := range unread {
-		path := baseline.NormalizePath(unit.Path)
-		if !changed[path] {
-			continue
-		}
-		held[path], units = true, units+1
-		if units > maxNamedUnread {
-			continue
-		}
-		place := path
-		if unit.Line > 0 {
-			place = fmt.Sprintf("%s:%d", path, unit.Line)
-		}
-		fmt.Printf("[UNSCANNED] touched %s: %s; no shell rule ran over it, so it is not verified.\n", place, unit.Cause)
+	changed, err := config.UnreadShellChangeSet(ctx, opts.rootDir, opts.baseRef, unread, touched)
+	if err != nil {
+		return nil, fmt.Errorf("[FAIL] %w", err)
 	}
-	if units > maxNamedUnread {
-		fmt.Printf("[UNSCANNED] %d more touched unit(s) not read.\n", units-maxNamedUnread)
-	}
-	files := 0
-	for _, path := range touched {
-		if held[baseline.NormalizePath(path)] {
-			files++
-		}
-	}
-	return files
+	return changed, nil
 }
 
 // touchedSummary words the change set of the verdict line: the files judged clean and, apart from them, those with a unit that
@@ -131,138 +104,25 @@ func describeRejection(ctx context.Context, root, baselinePath string, scanOpts 
 
 // resolveTouchedFiles returns the change set the touched-file clean rule applies to,
 // relative to the audited root: the --touched list when given, otherwise the files git
-// reports as changed (uncommitted changes plus, when --base is set, everything on HEAD
-// since the merge base with that ref). Outside a git repository the change set is empty
-// unless --base was requested, which then fails.
+// reports as changed (util.GitChangeSet).
 func resolveTouchedFiles(ctx context.Context, opts *auditOptions) ([]string, error) {
 	if len(opts.touched) > 0 {
 		return cleanTouched(opts.touched), nil
 	}
 
-	topLevel, err := gitTopLevel(ctx, opts.rootDir)
+	touched, err := util.GitChangeSet(ctx, opts.rootDir, opts.baseRef)
 	if err != nil {
-		if opts.baseRef != "" {
-			return nil, fmt.Errorf("[FAIL] --base=%s requires a git repository at %s: %w", opts.baseRef, opts.rootDir, err)
-		}
-		return nil, nil
-	}
-
-	changed, err := gitChangedFiles(ctx, opts.rootDir, opts.baseRef)
-	if err != nil {
-		return nil, err
-	}
-	return relativizeTouched(opts.rootDir, topLevel, changed)
-}
-
-// gitTopLevel returns the working tree root of the repository containing dir.
-func gitTopLevel(ctx context.Context, dir string) (string, error) {
-	out, err := util.RunGit(ctx, dir, "rev-parse", "--show-toplevel")
-	if err != nil {
-		return "", fmt.Errorf("git rev-parse --show-toplevel in %s: %w", dir, err)
-	}
-	return strings.TrimSpace(out), nil
-}
-
-// gitHasCommits reports whether HEAD resolves to a commit (false on an unborn branch).
-func gitHasCommits(ctx context.Context, dir string) bool {
-	_, err := util.RunGit(ctx, dir, "rev-parse", "--verify", "--quiet", "HEAD")
-	return err == nil
-}
-
-// gitChangedFiles lists files changed in the working tree versus HEAD and, when baseRef
-// is set, on HEAD since its merge base with baseRef. Paths are relative to the git root.
-func gitChangedFiles(ctx context.Context, dir, baseRef string) ([]string, error) {
-	if !gitHasCommits(ctx, dir) {
-		// An unborn branch has nothing to diff against; every file is new by definition
-		// and the baseline count rule still applies.
-		return nil, nil
-	}
-
-	diffs := [][]string{{"diff", "--name-only", "-z", "HEAD"}}
-	if baseRef != "" {
-		if err := requireBaseCommit(ctx, dir, baseRef); err != nil {
-			return nil, err
-		}
-		diffs = append(diffs, []string{"diff", "--name-only", "-z", baseRef + "...HEAD"})
-	}
-
-	seen := make(map[string]struct{})
-	var files []string
-	for i := 0; i < len(diffs); i++ {
-		// NUL-separated, so git quotes no name.
-		out, err := util.RunGitBytes(ctx, dir, util.MaxCommandOutputBytes, diffs[i]...)
-		if err != nil {
-			return nil, fmt.Errorf("[FAIL] git %s failed: %w: %s", strings.Join(diffs[i], " "), err, bytes.TrimSpace(out.Stderr))
-		}
-		names := strings.Split(string(out.Stdout), "\x00")
-		for j := 0; j < len(names) && j < maxTouchedFiles; j++ {
-			if _, dup := seen[names[j]]; dup || names[j] == "" {
-				continue
-			}
-			seen[names[j]] = struct{}{}
-			files = append(files, names[j])
-		}
-	}
-	return files, nil
-}
-
-// requireBaseCommit refuses a --base value that is not a safe argument or does not resolve to a
-// commit in dir, naming the value and the reason.
-func requireBaseCommit(ctx context.Context, dir, baseRef string) error {
-	if err := util.ValidateExecArg(baseRef); err != nil {
-		return fmt.Errorf("[FAIL] invalid --base value: %w", err)
-	}
-	commit, err := util.ResolveGitCommit(ctx, dir, baseRef)
-	if err != nil {
-		return fmt.Errorf("[FAIL] base ref %q in %s: %w", baseRef, dir, err)
-	}
-	if commit == "" {
-		return fmt.Errorf("[FAIL] base ref %q does not resolve to a commit in %s", baseRef, dir)
-	}
-	return nil
-}
-
-// relativizeTouched converts git-root-relative paths into paths relative to the audited
-// root, dropping files outside that root (they are not part of the scan).
-func relativizeTouched(rootDir, topLevel string, files []string) ([]string, error) {
-	absRoot, err := resolveAbsolute(rootDir)
-	if err != nil {
-		return nil, fmt.Errorf("[FAIL] resolve audited root %s: %w", rootDir, err)
-	}
-	absTop, err := resolveAbsolute(topLevel)
-	if err != nil {
-		return nil, fmt.Errorf("[FAIL] resolve git root %s: %w", topLevel, err)
-	}
-
-	touched := make([]string, 0, len(files))
-	for i := 0; i < len(files) && i < maxTouchedFiles; i++ {
-		rel, relErr := filepath.Rel(absRoot, filepath.Join(absTop, filepath.FromSlash(files[i])))
-		if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			continue
-		}
-		touched = append(touched, rel)
+		return nil, fmt.Errorf("[FAIL] %w", err)
 	}
 	return touched, nil
 }
 
-// resolveAbsolute returns the symlink-resolved absolute form of path.
-func resolveAbsolute(path string) (string, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
-	}
-	resolved, err := filepath.EvalSymlinks(abs)
-	if err != nil {
-		return "", err
-	}
-	return resolved, nil
-}
-
-// cleanTouched normalises an explicit --touched list to cleaned, OS-native relative paths.
+// cleanTouched normalises an explicit --touched list to cleaned, OS-native relative paths. The list was held to its bound where
+// it was read (util.SplitCSV).
 func cleanTouched(raw []string) []string {
 	touched := make([]string, 0, len(raw))
-	for i := 0; i < len(raw) && i < maxTouchedFiles; i++ {
-		trimmed := strings.TrimSpace(raw[i])
+	for _, name := range raw {
+		trimmed := strings.TrimSpace(name)
 		if trimmed == "" {
 			continue
 		}
@@ -280,7 +140,7 @@ func auditBaselineGrowth(ctx context.Context, opts *auditOptions, current *basel
 	if opts.baseRef == "" {
 		return nil
 	}
-	topLevel, err := gitTopLevel(ctx, opts.rootDir)
+	topLevel, err := util.GitTopLevel(ctx, opts.rootDir)
 	if err != nil {
 		return fmt.Errorf("[FAIL] --base=%s requires a git repository: %w", opts.baseRef, err)
 	}
@@ -325,7 +185,7 @@ func auditGolangciBaselineGrowth(ctx context.Context, opts *auditOptions) error 
 	if opts.baseRef == "" {
 		return nil
 	}
-	topLevel, err := gitTopLevel(ctx, opts.rootDir)
+	topLevel, err := util.GitTopLevel(ctx, opts.rootDir)
 	if err != nil {
 		return fmt.Errorf("[FAIL] --base=%s requires a git repository: %w", opts.baseRef, err)
 	}
@@ -404,7 +264,7 @@ func readBaselineAtRef(ctx context.Context, dir, ref, rel string) (content strin
 // gitRelativePath returns path relative to the git root in slash form, as `git show
 // <ref>:<path>` expects, refusing paths outside the repository.
 func gitRelativePath(topLevel, path string) (string, error) {
-	absTop, err := resolveAbsolute(topLevel)
+	absTop, err := util.ResolveAbsolutePath(topLevel)
 	if err != nil {
 		return "", err
 	}

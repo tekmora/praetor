@@ -96,7 +96,9 @@ func allsGreenNames(value any) ([]string, bool) {
 	if !isText || strings.Contains(text, expressionOpen) {
 		return nil, false
 	}
-	names, read := util.SplitCSV(text), strings.Count(text, ",") < maxJobsPerFile
+	// A list SplitCSV refuses holds far more commas than a workflow has jobs, so it is unreadable either way.
+	names, err := util.SplitCSV(text)
+	read := err == nil && strings.Count(text, ",") < maxJobsPerFile
 	if json.Valid([]byte(text)) {
 		names = nil
 		err := json.Unmarshal([]byte(text), &names)

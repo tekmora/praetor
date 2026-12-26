@@ -81,6 +81,50 @@ func (s GitMetadataState) Indeterminate() bool {
 // A .git directory git does not accept (no objects/ or refs/, or an unusable HEAD) is
 // skipped here too, although HasValidGitRepo still calls a HEAD-only one Live.
 func GitWorktreePresent(ctx context.Context, path string) (bool, error) {
+	return walkGitAncestors(ctx, path, func(_ string, entry gitEntry) (bool, error) { return entry.stopsWalk, nil })
+}
+
+// gitRepositoryClaimed returns the .git by which path or a parent of it holds what git init or git worktree writes, "" for none:
+// a .git that git stops at (GitWorktreePresent), or a .git directory with objects/ or refs/ that git passes over, as it does one
+// whose HEAD is broken. A caller asks it after git named no repository, to tell a damaged one from none. The path is resolved
+// first, as git reads the directory a symbolic link names.
+func gitRepositoryClaimed(ctx context.Context, path string) (claimant string, err error) {
+	resolved, err := ResolveAbsolutePath(path)
+	if err != nil {
+		return "", fmt.Errorf("resolve %s: %w", path, err)
+	}
+	_, err = walkGitAncestors(ctx, resolved, func(gitPath string, entry gitEntry) (bool, error) {
+		claimed, claimErr := entry.stopsWalk, error(nil)
+		if !claimed && entry.state != GitMetadataAbsent {
+			claimed, claimErr = holdsGitStore(gitPath)
+		}
+		if claimed {
+			claimant = gitPath
+		}
+		return claimed, claimErr
+	})
+	return claimant, err
+}
+
+// holdsGitStore reports whether the .git directory at gitPath holds objects/ or refs/.
+func holdsGitStore(gitPath string) (bool, error) {
+	for _, name := range []string{"objects", "refs"} {
+		info, err := os.Stat(filepath.Join(gitPath, name))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return false, fmt.Errorf("stat git %s: %w", name, err)
+		}
+		if info.IsDir() {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// walkGitAncestors reports whether claims accepts the .git entry of path or of a parent of it, nearest first.
+func walkGitAncestors(ctx context.Context, path string, claims func(gitPath string, entry gitEntry) (bool, error)) (bool, error) {
 	abs, err := validateWorktreeRoot(ctx, path)
 	if err != nil {
 		return false, err
@@ -89,12 +133,13 @@ func GitWorktreePresent(ctx context.Context, path string) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		entry, err := inspectGitEntry(filepath.Join(abs, ".git"), true)
+		gitPath := filepath.Join(abs, ".git")
+		entry, err := inspectGitEntry(gitPath, true)
 		if err != nil {
 			return false, err
 		}
-		if entry.stopsWalk {
-			return true, nil
+		if claimed, err := claims(gitPath, entry); err != nil || claimed {
+			return claimed, err
 		}
 		parent := filepath.Dir(abs)
 		if parent == abs {

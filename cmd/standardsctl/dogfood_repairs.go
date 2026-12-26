@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/cordanaLLM/praetor/internal/dogfood"
@@ -65,14 +66,19 @@ func runDogfoodRepairPlan(ctx context.Context, args []string) error {
 	if err := dogfood.SaveRepairPlan(ctx, *directory, plan); err != nil {
 		return errors.Join(planErr, err)
 	}
-	summary := struct {
-		Status        string  `json:"status"`
-		Jobs          int     `json:"jobs"`
-		EstimatedCost float64 `json:"estimated_cost"`
-		ReportSHA256  string  `json:"report_sha256"`
-	}{plan.Status, len(plan.Jobs), plan.EstimatedCost, plan.ReportSHA256}
-	if err := json.NewEncoder(os.Stdout).Encode(summary); err != nil {
+	if err := writeRepairSummary(os.Stdout, plan); err != nil {
 		return errors.Join(planErr, fmt.Errorf("write repair summary: %w", err))
 	}
 	return planErr
+}
+
+// writeRepairSummary writes what dogfood repairs says of a saved plan on one line, the cases it could not prove among it.
+func writeRepairSummary(out io.Writer, plan *dogfood.RepairPlan) error {
+	return json.NewEncoder(out).Encode(struct {
+		Status        string                       `json:"status"`
+		Jobs          int                          `json:"jobs"`
+		EstimatedCost float64                      `json:"estimated_cost"`
+		ReportSHA256  string                       `json:"report_sha256"`
+		Unproven      []dogfood.RepairUnprovenCase `json:"unproven,omitempty"`
+	}{plan.Status, len(plan.Jobs), plan.EstimatedCost, plan.ReportSHA256, plan.Unproven})
 }

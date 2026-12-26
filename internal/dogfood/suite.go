@@ -61,6 +61,9 @@ type SuiteReport struct {
 	Verified     bool              `json:"verified"`
 	Cases        []SuiteCase       `json:"cases"`
 	Scope        string            `json:"scope"`
+	// retained is the folder a retained checkout of this report may be read below: the one the report was loaded from, or the
+	// run directory of the suite that produced it. It is never serialized, so a report cannot name it.
+	retained string
 }
 
 // RunSuite validates every declaration before creating evidence. Plan records
@@ -91,7 +94,7 @@ func RunSuite(ctx context.Context, opts SuiteOptions) (*SuiteReport, error) {
 		return nil, err
 	}
 	report := &SuiteReport{Version: 1, Options: opts, InputLimits: limits, ConfigSHA256: sum, Engine: suiteEngine(opts.Engine), StartedAt: time.Now().UTC(), Status: "planned",
-		Cases: suiteCases(config), Scope: "Plan validates declarations only. Verify checks Praetor public adoption stability and complete observed-event ingestion/replay; no upstream application tests, verified-fact extraction, provider dispatch or promotion"}
+		retained: opts.ArtifactDir, Cases: suiteCases(config), Scope: "Plan validates declarations only. Verify checks Praetor public adoption stability and complete observed-event ingestion/replay; no upstream application tests, verified-fact extraction, provider dispatch or promotion"}
 	if err := savePublicJSON(filepath.Join(opts.ArtifactDir, "plan.json"), report); err != nil {
 		return report, err
 	}
