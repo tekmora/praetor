@@ -497,6 +497,10 @@ content differs from the ruleset the declared policy renders for the repository'
 default branch (`forge.ValidateRepositoryRuleset`, branch from
 `forge.RepositoryDefaultBranch`), matching CLI behavior with byte-for-byte verdict
 parity (`cmd/standards-mcp/audit_branch_ruleset_test.go`).
+A ruleset it cannot check in full, such as under `-audit-offline` a call of a shared
+workflow at a commit the engine does not list, comes with `[SKIP]` lines, and the
+summary counts that gate as skipped, `branch protection: not checked in full`, not as
+passed (`TestServerAuditHoristes`; [licensing gates](licensing-gates.md)).
 
 The context, label taxonomy and hook configuration gates read `adoption.decline` through the
 reader the CLI gates use, `adopt.AuditDecline`, and the label and hook gates are the CLI's own

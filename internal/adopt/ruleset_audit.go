@@ -54,16 +54,20 @@ func AuditBranchProtectionWithPolicy(ctx context.Context, manifest *config.Manif
 	return fmt.Sprintf("[PASS] Branch protection & merge ruleset %s verified.%s", rulesetFile, notes.String()), nil
 }
 
-// rulesetSkipPrefix starts the line of a ruleset audit that left required checks uncompared.
+// rulesetSkipPrefix starts each line of a ruleset audit that could not check something: checks not compared, or a commit nobody reviewed.
 const rulesetSkipPrefix = "[SKIP] Branch protection ruleset "
 
 // RulesetSkipLine is the line of a ruleset audit that could not check something because a call was not read offline (UnreadCalls.NotCompared), ""
-// when it checked all. The commit hook audits offline; the push hook and the hosted check read the called workflow and compare.
+// when it checked all. A line of its own names the calls whose commit nobody reviewed (UnreadCalls.NotVerified), also when every check was compared.
+// The commit hook audits offline; the push hook and the hosted check read the called workflow and compare.
 func RulesetSkipLine(unread *forge.UnreadCalls) string {
-	if gap := unread.NotCompared(); gap != "" {
-		return rulesetSkipPrefix + rulesetFile + ": " + gap
+	var lines []string
+	for _, gap := range [...]string{unread.NotCompared(), unread.NotVerified()} {
+		if gap != "" {
+			lines = append(lines, rulesetSkipPrefix+rulesetFile+": "+gap)
+		}
 	}
-	return ""
+	return strings.Join(lines, "\n")
 }
 
 // RulesetSkipped reports whether line, as an audit gate returns it, is that of RulesetSkipLine: such a gate is not counted as passed.

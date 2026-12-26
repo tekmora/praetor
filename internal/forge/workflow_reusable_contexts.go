@@ -34,8 +34,8 @@ const (
 	// PluranoHoristesLicenceAction is the reusable workflow path called in plurano-owned repositories.
 	PluranoHoristesLicenceAction = "plurano/horistes/.github/workflows/licence.yml"
 	// PluranoHoristesLicenceWorkflowSHA is the commit SHA of plurano/horistes .github/workflows/licence.yml
-	// pinned in the hosted REUSE gate for plurano-owned repositories (read 2026-10-19).
-	PluranoHoristesLicenceWorkflowSHA = "5a2700ef8898bc377f0f9d13d5c95abf54f0fa4c"
+	// pinned in the hosted REUSE gate for plurano-owned repositories (read 2026-12-26).
+	PluranoHoristesLicenceWorkflowSHA = "e429c986e0a0b9db975894f63936cb8e72fc2eed"
 	// PluranoHoristesSecretScanAction is the reusable workflow path called for secret scanning in plurano-owned repositories.
 	PluranoHoristesSecretScanAction = "plurano/horistes/.github/workflows/secret-scan.yml" // #nosec G101 -- a workflow path; "Secret" names the scan, no credential
 	// PluranoHoristesSecretScanWorkflowSHA is the commit SHA of plurano/horistes .github/workflows/secret-scan.yml
@@ -66,7 +66,7 @@ type pinnedReusableWorkflow struct {
 }
 
 // horistesLicenceWorkflowYAML mirrors plurano/horistes .github/workflows/licence.yml at
-// PluranoHoristesLicenceWorkflowSHA (read 2026-10-19), limited to inputs and the job name
+// PluranoHoristesLicenceWorkflowSHA (read 2026-12-26), limited to inputs and the job name
 // needed to compute check contexts.
 const horistesLicenceWorkflowYAML = `on:
   workflow_call:
@@ -256,15 +256,15 @@ func (c calledWorkflows) foreignSibling(call reusableCall, name string) (*resolv
 	return c.verifiedSpec(call.job, pin)
 }
 
-// externalSpec admits only known external workflows. Embedded job definitions
-// describe one file and cannot establish the contents of another file.
+// externalSpec admits only known external workflows. An embedded job definition serves the commits listed as reviewed for its workflow
+// (reviewedWorkflowCommits) and cannot establish the contents of another file or commit.
 func (c calledWorkflows) externalSpec(job, uses string) (*resolvedWorkflow, error) {
 	pin, pinned := util.ParseSHAPin(uses)
 	entry, known := knownPinnedExternalWorkflows[pin.Action]
 	if !pinned || !known {
 		return nil, unsupportedWorkflow(job, uses)
 	}
-	if pin.SHA != entry.sha {
+	if !reviewedWorkflowCommit(pin) {
 		return c.verifiedSpec(job, pin)
 	}
 	if spec, ok := c.parsed[uses]; ok {
@@ -303,9 +303,13 @@ func (c calledWorkflows) verifiedSpec(job string, pin util.PinnedAction) (*resol
 	}
 	spec, reason := c.resolve(pin)
 	if spec == nil {
-		refusal := fmt.Sprintf("job %q calls %s@%s: %q", job, pin.Action, pin.SHA, reason)
+		call := fmt.Sprintf("job %q calls %s@%s", job, pin.Action, pin.SHA)
+		refusal := fmt.Sprintf("%s: %q", call, reason)
 		if c.offline {
-			return nil, &WorkflowOfflineError{refusal}
+			return nil, &WorkflowOfflineError{Detail: refusal, call: call}
+		}
+		if reason == noForgeLogin {
+			refusal += "; " + commitNotVerified
 		}
 		return nil, errors.New(refusal)
 	}

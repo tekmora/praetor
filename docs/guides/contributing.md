@@ -178,7 +178,9 @@ account `renovate[bot]` opened it. Each of these jobs leads its condition with
 | `.github/workflows/pages.yml` | `Build Documentation Site (canonical repository only)` |
 
 - `DCO 1.1 & REUSE Compliance Gate`, `Release & Bot Configuration Validation` and
-  `Documentation Governance` still run on the Renovate pull request.
+  `Documentation Governance` still run on the Renovate pull request. The first also
+  checks that a raised shared workflow pin has been read
+  ([Licensing gates](licensing-gates.md)).
 - A person's pull request from a branch named `renovate/...` runs every job, and so does a pull
   request the app opens from any other branch (`TestRenovateSkipRequiresTheRenovateAuthor` in
   `internal/forge/workflow_guard_test.go`).

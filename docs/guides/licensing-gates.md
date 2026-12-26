@@ -90,8 +90,8 @@ runs (`forge.UseWorkflowReader`, `TestDispatchGivesEveryCommandTheReader`,
 
 For the five known `plurano/horistes` workflows (`licence.yml`, `secret-scan.yml`,
 `release-please.yml`, `hook-copy.yml` and `workflow-check.yml`), each engine pin
-has an embedded job definition. Any other full SHA requires a forge read.
-Praetor compares that commit with the workflow repository's default branch and
+has an embedded job definition, which also serves the former commits listed below.
+Any other full SHA requires a forge read. Praetor compares that commit with the workflow repository's default branch and
 reads the file only for an `identical` or `behind` result. Every nested
 `./.github/workflows/...` call uses the repository and commit of the workflow
 containing it, following [GitHub's reuse rule](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#calling-a-reusable-workflow).
@@ -105,25 +105,47 @@ reads, and read only after `origin` names the repository of the manifest. The re
 reader never consults the CLI login (`TestRulesAuditRemoteReadsWithItsFlags`,
 `TestRemoteReaderChecksOrigin`).
 
-`praetorctl audit --offline` and the MCP server's `-audit-offline` can expand engine
-pins only. For any other commit, the checks of that call are the ones the ruleset file
-requires under the calling job's name (`<job> / ...`). The audit takes those from the
-file without comparing them and names them, with the call, in a `[SKIP]` line. It
-compares every other part of the file as always: valid JSON, enforcement, the rules,
-bypass actors, merge queue, declared checks and the checks of all other jobs
-(`TestAuditHoristesOfflineRuleset`, `TestUnreadCallsComparison`). The order of the
-listed checks is not compared in that case, and the MCP audit counts the gate as
-skipped. Behind a merge queue, the check that a merge group reports every
-required check also leaves such a call out and names it in that line: another job of
-the same name may report the check (`TestQueueFindingsLeaveOutCallsNotRead`).
-The pre-commit hook audits offline, so such a call does not block a commit.
-The pre-push hook and the hosted check audit online and compare all of it.
+The definition serves every commit the engine lists as reviewed
+(`reviewedWorkflowCommits` in `internal/forge/workflow_reviewed.go`): each pin, and
+the former licence pin `5a2700ef`. A commit is listed after someone has read the file
+at it and found its inputs and job names in the definition. A listed commit needs no
+forge read, so an audit without a token, an offline audit, the merge queue check and
+the commands that write a ruleset treat it as they treat the pin
+(`TestAuditHoristesFormerPinFindsChangedRoot`,
+`TestAuditHoristesFormerPinFindsDeclaredQueueCheck`,
+`TestAuditHoristesFormerPinAcceptsQueueOmission`).
 
-The file must require at least one check under each such job name, so that a removed
-status rule fails offline too. A job in a workflow that a merge queue leaves out needs
-none. A called workflow whose jobs all run conditionally
-reports no required check, which an offline audit cannot tell from a removed rule: it
-fails there. None of the five workflows above has that shape at its engine pin.
+A call at any other commit needs a forge read, and commands that write a ruleset
+refuse it without one. An online `praetorctl audit` or `standards_audit` without a
+forge token (no `GITHUB_TOKEN`, no `GH_TOKEN`, and a GitHub CLI that is absent or says
+it has no login) refuses it as `commit not verified, needs token`, since a commit of a
+fork looks the same without a read (`TestAuditHoristesWithoutTokenRefusals`). So a
+repository that moves past the list before its engine does is red in a job without a
+token. A `gh` that fails in another way, or prints no token, is not a missing login:
+its line is the refusal (`TestResolveAuthTokenRefusal_TempFailNamesTheReason`).
+
+`praetorctl audit --offline` and the MCP server's `-audit-offline` accept such a call
+only where the ruleset file requires a check under the calling job's name
+(`<job> / ...`), or where a merge queue leaves its workflow out. The audit takes those
+checks from the file without comparing them, names them with the call in a `[SKIP]`
+line and the commit in a second one, and compares the rest as always
+(`TestAuditHoristesOfflineRuleset`, `TestUnreadCallsComparison`,
+`TestAuditHoristesOfflineNamesCommitsNotReviewed`). It does not compare the order of
+the listed checks then, the MCP audit counts the gate as skipped, and the merge group
+check leaves the call out (`TestQueueFindingsLeaveOutCallsNotRead`). The pre-commit
+hook audits offline, so such a call does not block a commit; the pre-push hook and the
+hosted check read the workflow. A called workflow whose jobs all run conditionally
+reports no required check, so an offline audit fails there; none of the five above has
+that shape at its pin.
+
+Praetor's own `renovate.json` raises the five pins to the head of `main`, as the
+callers' Renovate raises theirs (`TestRenovateRaisesTheWorkflowPins`). CI skips the
+test jobs on the bot's pull request, so a step of the required
+`DCO 1.1 & REUSE Compliance Gate`, which runs there, checks that every pin is listed
+(`TestPinnedWorkflowCommitsAreReviewed`, `TestComplianceRunsTheReviewedCommitTest`).
+It stays red until someone has read each raised file, carried its inputs and job names
+into the definition, listed the commit and dropped each listed commit whose file
+differs from the definition.
 
 Caller inputs still determine names such as `Licence / REUSE lint (src)`.
 A new or renamed required job needs a matching entry in
