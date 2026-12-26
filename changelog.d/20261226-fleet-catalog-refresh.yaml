@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@proton.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: changed
+title: "The versions that praetorctl bump unify raises dependencies to were checked against the Go module proxy and the npm registry on 2026-12-26. Eleven moved, among them golang.org/x/crypto to v0.62.0, google.golang.org/grpc to v1.86.0, typescript to ^7.1.2 and vite to ^8.4.5."
