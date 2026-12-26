@@ -39,7 +39,7 @@ const (
 	// pluranoHoristesLicenceAction is the reusable workflow path called in plurano-owned repositories.
 	pluranoHoristesLicenceAction = forge.PluranoHoristesLicenceAction
 	// pluranoHoristesLicenceWorkflowSHA is the commit SHA of plurano/horistes .github/workflows/licence.yml
-	// pinned in the hosted REUSE gate for plurano-owned repositories (read 2026-10-19).
+	// pinned in the hosted REUSE gate for plurano-owned repositories (read 2026-12-26).
 	pluranoHoristesLicenceWorkflowSHA = forge.PluranoHoristesLicenceWorkflowSHA
 	// pluranoHoristesPinBranch labels the pin: the branch its commit comes from.
 	pluranoHoristesPinBranch = forge.PluranoHoristesPinBranch

@@ -117,6 +117,16 @@
       "matchStrings": ["\"repo\": \"(?<depName>[A-Za-z0-9._/-]+)\",\\s*\"pin_kind\": \"commit\",\\s*\"branch\": \"(?<currentValue>[^\"]+)\",\\s*\"pin\": \"(?<currentDigest>[0-9a-f]{40})\""],
       "packageNameTemplate": "https://github.com/{{{depName}}}",
       "datasourceTemplate": "git-refs"
+    },
+    {
+      "customType": "regex",
+      "description": "Shared workflows the engine mirrors: the five plurano/horistes commit pins in internal/forge/workflow_reusable_contexts.go, raised to the head of main as the callers' github-actions manager raises theirs. Renovate reads no job name. CI skips the test jobs on the bot's own pull request, so a step of the Compliance job, which runs there, runs TestPinnedWorkflowCommitsAreReviewed: it and the takeover pull request are red until someone has read each raised workflow file, carried its inputs and job names into the mirror with the read date and added the commit to reviewedWorkflowCommits (docs/guides/licensing-gates.md). A caller that moves first is red until then in a job without a forge token.",
+      "managerFilePatterns": ["/^internal/forge/workflow_reusable_contexts\\.go$/"],
+      "matchStrings": ["PluranoHoristes[A-Za-z]+WorkflowSHA = \"(?<currentDigest>[0-9a-f]{40})\""],
+      "currentValueTemplate": "main",
+      "depNameTemplate": "plurano/horistes",
+      "packageNameTemplate": "https://github.com/plurano/horistes",
+      "datasourceTemplate": "git-refs"
     }
   ],
   "pip-compile": {
@@ -283,6 +293,13 @@
       "matchFileNames": ["console/package.json"],
       "matchPackageNames": ["typescript"],
       "allowedVersions": "<7.0.0"
+    },
+    {
+      "description": "Shared workflow pins of the engine: a commit of a branch carries no release date, so the preset's three-day minimum release age would hold the update for ever. A branch of their own, because the Compliance job of the bot's pull request and the takeover pull request stay red until someone has read the raised workflow files.",
+      "matchDatasources": ["git-refs"],
+      "matchPackageNames": ["https://github.com/plurano/horistes"],
+      "minimumReleaseAge": null,
+      "groupName": "shared horistes workflow pins"
     }
   ]
 }

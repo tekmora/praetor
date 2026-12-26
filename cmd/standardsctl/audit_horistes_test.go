@@ -169,9 +169,15 @@ func offlineFixture(t *testing.T, ref string) string {
 // offlineAudit runs the ruleset gate and the documentation gate offline on offlineFixture after change.
 func offlineAudit(t *testing.T, ref string, change func(root string)) (string, error) {
 	t.Helper()
+	return rulesetGates(t, true, ref, change)
+}
+
+// rulesetGates runs the ruleset gate and the documentation gate on offlineFixture after change.
+func rulesetGates(t *testing.T, offline bool, ref string, change func(root string)) (string, error) {
+	t.Helper()
 	root := offlineFixture(t, ref)
 	change(root)
-	ctx := workflowAuditContext(t.Context(), true)
+	ctx := workflowAuditContext(t.Context(), offline)
 	policy := &config.ResolvedPolicy{BranchProtection: config.DefaultPolicy().BranchProtection}
 	policy.BranchProtection.EnforceLinearHistory = true
 	return captureStdout(t, func() error {
@@ -186,7 +192,7 @@ func TestAuditHoristesOffline(t *testing.T) {
 	const skip = "[SKIP] Branch protection ruleset .github/rulesets/main.json: required checks not compared with the policy: [\"" + offlineCheck + "\"]"
 	nothing := func(string) {}
 	out, err := offlineAudit(t, horistesCaller, func(root string) { listCallCheck(t, root) })
-	if err != nil || strings.Count(out, skip) != 2 || strings.Count(out, "job \"lint\" calls "+horistesCaller) != 2 || !strings.Contains(out, "rerun without --offline") {
+	if err != nil || strings.Count(out, skip) != 2 || strings.Count(out, "job \"lint\" calls "+horistesCaller+": ") != 2 || !strings.Contains(out, "rerun without --offline") {
 		t.Fatalf("a commit is blocked, or the gap has no name: %v\n%s", err, out)
 	}
 	if out, err := offlineAudit(t, forge.PluranoHoristesLicenceAction+"@"+forge.PluranoHoristesLicenceWorkflowSHA, nothing); err == nil || strings.Contains(out, "[SKIP]") {
@@ -219,7 +225,7 @@ func listCallCheck(t *testing.T, root string) {
 }
 
 // TestAuditHoristesOfflineBehindAMergeQueue: offline, the queue check still runs. A call in a workflow the queue leaves out costs nothing
-// while the ruleset requires none of its checks. One that nothing else declares or reports is refused, and one that a queued job of the same name
+// but the line that names its commit while the ruleset requires none of its checks. One that nothing else declares or reports is refused, and one that a queued job of the same name
 // or the policy accounts for passes with a [SKIP] line.
 func TestAuditHoristesOfflineBehindAMergeQueue(t *testing.T) {
 	root := t.TempDir()
@@ -239,7 +245,9 @@ func TestAuditHoristesOfflineBehindAMergeQueue(t *testing.T) {
 		})
 		return err
 	}
-	if err := audit("Gate"); err != nil || strings.Contains(said, "[SKIP]") {
+	// Nobody reviewed the commit of the call, so one [SKIP] line names it, and no line says that a check was not compared.
+	if err := audit("Gate"); err != nil || strings.Count(said, "[SKIP]") != 1 || !strings.Contains(said, `commit not verified, needs token: job "lint"`) ||
+		strings.Contains(said, "not compared") {
 		t.Fatalf("the queued check alone: %v, %q", err, said)
 	}
 	mustErrContain(t, audit("Gate", offlineCheck), "does not match the declared policy")

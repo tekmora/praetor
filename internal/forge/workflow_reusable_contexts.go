@@ -34,8 +34,8 @@ const (
 	// PluranoHoristesLicenceAction is the reusable workflow path called in plurano-owned repositories.
 	PluranoHoristesLicenceAction = "plurano/horistes/.github/workflows/licence.yml"
 	// PluranoHoristesLicenceWorkflowSHA is the commit SHA of plurano/horistes .github/workflows/licence.yml
-	// pinned in the hosted REUSE gate for plurano-owned repositories (read 2026-10-19).
-	PluranoHoristesLicenceWorkflowSHA = "5a2700ef8898bc377f0f9d13d5c95abf54f0fa4c"
+	// pinned in the hosted REUSE gate for plurano-owned repositories (read 2026-12-26).
+	PluranoHoristesLicenceWorkflowSHA = "e429c986e0a0b9db975894f63936cb8e72fc2eed"
 	// PluranoHoristesSecretScanAction is the reusable workflow path called for secret scanning in plurano-owned repositories.
 	PluranoHoristesSecretScanAction = "plurano/horistes/.github/workflows/secret-scan.yml" // #nosec G101 -- a workflow path; "Secret" names the scan, no credential
 	// PluranoHoristesSecretScanWorkflowSHA is the commit SHA of plurano/horistes .github/workflows/secret-scan.yml
@@ -66,7 +66,7 @@ type pinnedReusableWorkflow struct {
 }
 
 // horistesLicenceWorkflowYAML mirrors plurano/horistes .github/workflows/licence.yml at
-// PluranoHoristesLicenceWorkflowSHA (read 2026-10-19), limited to inputs and the job name
+// PluranoHoristesLicenceWorkflowSHA (read 2026-12-26), limited to inputs and the job name
 // needed to compute check contexts.
 const horistesLicenceWorkflowYAML = `on:
   workflow_call:
@@ -303,13 +303,27 @@ func (c calledWorkflows) verifiedSpec(job string, pin util.PinnedAction) (*resol
 	}
 	spec, reason := c.resolve(pin)
 	if spec == nil {
-		refusal := fmt.Sprintf("job %q calls %s@%s: %q", job, pin.Action, pin.SHA, reason)
-		if c.offline {
-			return nil, &WorkflowOfflineError{refusal}
-		}
-		return nil, errors.New(refusal)
+		return nil, c.unreadRefusal(job, pin, reason)
 	}
 	return &resolvedWorkflow{spec, pin}, nil
+}
+
+// unreadRefusal says why a call was not read. Offline, or without a forge token at a reviewed commit, an audit of a committed ruleset may take the
+// checks of the call from the ruleset (WorkflowOfflineError). Without a token a call at any other commit is refused: a commit of a fork looks alike.
+func (c calledWorkflows) unreadRefusal(job string, pin util.PinnedAction, reason string) error {
+	call := fmt.Sprintf("job %q calls %s@%s", job, pin.Action, pin.SHA)
+	refusal := fmt.Sprintf("%s: %q", call, reason)
+	reviewed, noToken := reviewedWorkflowCommit(pin), reason == noForgeLogin
+	switch {
+	case noToken && !reviewed:
+		return errors.New(refusal + "; " + commitNotVerified)
+	case c.offline && !reviewed:
+		return &WorkflowOfflineError{Detail: refusal, unverified: call}
+	case c.offline || noToken:
+		return &WorkflowOfflineError{Detail: refusal, noToken: noToken}
+	default:
+		return errors.New(refusal)
+	}
 }
 
 // reusableCall is one call still to expand: the contexts of the job that makes it, the

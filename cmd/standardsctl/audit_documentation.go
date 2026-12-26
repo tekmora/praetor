@@ -696,8 +696,9 @@ func auditManagedGitIgnoreBlock(ctx context.Context, rootDir string) (string, er
 
 // auditDocumentationHostedWiring checks that the hosted documentation workflows report their
 // contexts and, unless declined, that the ruleset is the one protection renders for the
-// repository's default branch (forge.RepositoryDefaultBranch) and those contexts. Offline, the
-// checks of a call it may not read are taken from the file (forge.UnreadCalls) and named.
+// repository's default branch (forge.RepositoryDefaultBranch) and those contexts. Offline or
+// without a forge token, the checks of a call it does not read are taken from the file
+// (forge.UnreadCalls) and named.
 func auditDocumentationHostedWiring(
 	ctx context.Context, manifest *config.Manifest, protection config.BranchProtectionPolicy, rootDir string, rulesetDeclined bool,
 ) error {

@@ -816,9 +816,10 @@ const TempFailExit = 75
 const maxRefusalBytes = 4096
 
 // ResolveAuthTokenRefusal resolves a token as ResolveAuthTokenContext does, and when the gh
-// CLI exits TempFailExit it also returns that refusal's first standard error line, so the
-// caller reports a skip naming the reason rather than a missing token or a deadline error. A
-// lookup that fails any other way returns no refusal.
+// CLI fails for another reason than having no login it also returns that reason, so the
+// caller reports it rather than a missing token or a deadline error: the first standard error
+// line of gh, or a line that says how gh ended when it printed none (lookupRefusal). No token
+// and no refusal means no login: gh is absent or says so.
 func ResolveAuthTokenRefusal(ctx context.Context, explicitToken string) (token, refusal string) {
 	if explicitToken != "" {
 		return explicitToken, ""
@@ -834,21 +835,37 @@ func ResolveAuthTokenRefusal(ctx context.Context, explicitToken string) (token, 
 	if err == nil {
 		return strings.TrimSpace(string(result.Stdout)), ""
 	}
-	return "", tempFailRefusal(err, result.Stderr)
+	return "", lookupRefusal(err, result.Stderr)
 }
 
-// tempFailRefusal is the first standard error line of a command that exited TempFailExit, or a
-// line naming the exit status when it printed none; "" for any other failure.
-func tempFailRefusal(err error, stderr []byte) string {
-	var exit *exec.ExitError
-	if !errors.As(err, &exit) || exit.ExitCode() != TempFailExit {
+// ghNoLogin is what gh auth token writes to standard error when no login holds a token: "no
+// oauth token found for <host>" (cli/cli, pkg/cmd/auth/token, read 2026-12-26).
+const ghNoLogin = "no oauth token"
+
+// lookupRefusal says why a gh that failed gave no token. It is "" only for a gh that is not
+// installed and for an exit 1 that says ghNoLogin: an audit takes that for a missing login and
+// may go on in part, so a lookup that failed in any other way must not look like it.
+func lookupRefusal(err error, stderr []byte) string {
+	if errors.Is(err, exec.ErrNotFound) {
 		return ""
 	}
 	first, _, _ := strings.Cut(strings.TrimSpace(string(stderr)), "\n")
-	if first = strings.TrimSpace(first); first != "" {
+	first = strings.TrimSpace(first)
+	var exit *exec.ExitError
+	switch {
+	case !errors.As(err, &exit):
+		return "gh could not be run or did not answer: " + err.Error()
+	case exit.ExitCode() == 1 && strings.Contains(string(stderr), ghNoLogin):
+		return ""
+	case first != "":
 		return first
+	case exit.ExitCode() == TempFailExit:
+		return fmt.Sprintf("gh exited %d (temporary failure) and named no reason", TempFailExit)
+	case exit.ExitCode() < 0:
+		return "gh ended without an exit status (" + exit.Error() + ") and named no reason"
+	default:
+		return fmt.Sprintf("gh exited %d and named no reason", exit.ExitCode())
 	}
-	return fmt.Sprintf("gh exited %d (temporary failure) and named no reason", TempFailExit)
 }
 
 // commandEnvironmentKey scopes subprocess environment to one operation tree.
