@@ -92,6 +92,10 @@ func ValidatePRChecklistWithPolicy(prBody string, policy ReceiptPolicy) (*PRChec
 	return ValidatePRChecklistWithPolicyContext(ctx, prBody, policy)
 }
 
+// ValidatePRChecklistWithPolicyContext validates the PR body checklist, hard-wrap,
+// attribution, reference, and receipt-fence rules against policy, bounded by ctx.
+// It fails closed on empty bodies, bodies exceeding MaxPRLinesLimit, or any missing or
+// invalid checklist, attribution, reference, or Ed25519 receipt requirement.
 func ValidatePRChecklistWithPolicyContext(ctx context.Context, prBody string, policy ReceiptPolicy) (*PRChecklistResult, error) {
 	if strings.TrimSpace(prBody) == "" {
 		return &PRChecklistResult{
@@ -108,6 +112,8 @@ func ValidatePRChecklistWithPolicyContext(ctx context.Context, prBody string, po
 	res := &PRChecklistResult{}
 	scanChecklistLines(lines, res)
 	res.Errors = append(res.Errors, BodyHardWrapFindings(prBody)...)
+	attrErrors, _ := attributionErrors(ctx, prBody, pullRequestBody)
+	res.Errors = append(res.Errors, attrErrors...)
 	res.Errors = append(res.Errors, ForeignReferenceFindings(prBody, "pull request body", policy.ClosingReferences.OwnOrganizations)...)
 	closingErrors, closingWarnings := closingReferenceFindings(ctx, strings.Join(lines, "\n"), "pull request body", policy.ClosingReferences)
 	res.Errors = append(res.Errors, closingErrors...)
@@ -425,16 +431,16 @@ func AnalyzeCommitWithPolicy(ctx context.Context, message string, closingPolicy 
 
 	header, _, _ := strings.Cut(trimmed, "\n")
 	header = strings.TrimSuffix(header, "\r")
+	attrErrors, attrLines := attributionErrors(ctx, message, commitMessage)
+	redactSubject := slices.Contains(attrLines, firstNonEmptyLineNumber(message))
 
 	res := &CommitAnalysis{Valid: true}
-	if reason := commitSubjectError(header); reason != "" {
+	if reason := commitSubjectErrorFor(header, redactSubject); reason != "" {
 		res.Errors = append(res.Errors, reason)
 	}
 	res.Errors = append(res.Errors, commitBodyWidthErrors(message)...)
 	res.Errors = append(res.Errors, ForeignReferenceFindings(message, "commit message", closingPolicy.OwnOrganizations)...)
-	if attrErrors := commitAttributionErrors(trimmed); len(attrErrors) > 0 {
-		res.Errors = append(res.Errors, attrErrors...)
-	}
+	res.Errors = append(res.Errors, attrErrors...)
 	closingErrors, closingWarnings := closingReferenceFindings(ctx, trimmed, "commit message", closingPolicy)
 	res.Errors = append(res.Errors, closingErrors...)
 	res.Warnings = append(res.Warnings, closingWarnings...)
