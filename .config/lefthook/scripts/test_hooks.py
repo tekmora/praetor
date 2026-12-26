@@ -1735,7 +1735,7 @@ print("fixture hook self-tests passed")
         with mock.patch("hooks.cli") as run_cli:
             hooks.check_docstring_range("base-sha", "head-sha")
         run_cli.assert_called_once_with([
-            "docstrings", "check", "--base=base-sha", "--head=head-sha",
+            "docstrings", "check", "--base=base-sha", "--head=head-sha", "--own-functions",
         ])
         for base in (None, ""):
             with self.subTest(base=base), mock.patch("hooks.cli") as run_cli, \

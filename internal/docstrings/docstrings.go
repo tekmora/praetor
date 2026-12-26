@@ -26,7 +26,6 @@ const (
 	maxCommentBlockLines = 256
 	maxPythonHeaderLines = 32
 	maxPythonScanLines   = 256
-	gitReadTimeout       = 15 * time.Second
 )
 
 type docStyle int
@@ -37,6 +36,9 @@ const (
 	docStylePythonBody
 	docStyleShellAbove
 )
+
+// gitReadTimeout limits one git read. It is a variable for the tests of a slow remote.
+var gitReadTimeout = 15 * time.Second
 
 var languageDocStyles = map[string]docStyle{
 	"go":            docStyleCommentAbove,
@@ -57,9 +59,14 @@ var languageDocStyles = map[string]docStyle{
 
 // Options configures a diff-scoped docstring coverage check.
 type Options struct {
-	RepoDir           string
-	BaseRef           string
-	HeadRef           string
+	RepoDir string
+	BaseRef string
+	HeadRef string
+	// LandedMerge names what the range holds from a merge of the default branch (the function of that name). A function of HeadRef
+	// then counts only when its text is the work of the branch (checkLanded), so the branch is not charged for what the merge brought.
+	// The changed lines since BaseRef apply when it is nil or returns the zero value, and when the compared files cannot be read, which
+	// Report.Note says. Check does not call it when the mode is off.
+	LandedMerge       func() Landed
 	ThresholdOverride *int
 }
 
@@ -79,6 +86,10 @@ type Report struct {
 	Mode      string              `json:"mode"`
 	Passed    bool                `json:"passed"`
 	Uncovered []UncoveredFunction `json:"uncovered,omitempty"`
+	// Note names why the functions of a merge of the default branch count, when the range holds one that could not be compared.
+	Note string `json:"note,omitempty"`
+	// Declined names the changed files that their scanner declined (hiss.ErrScanDeclined): none of their functions is counted.
+	Declined []string `json:"declined,omitempty"`
 }
 
 // Check evaluates diff-scoped docstring coverage against the merge base.
@@ -102,13 +113,32 @@ func Check(ctx context.Context, opts Options) (*Report, error) {
 		finalizeReport(rep)
 		return rep, nil
 	}
+	var note string
+	if opts.LandedMerge != nil {
+		if landed := opts.LandedMerge(); landed.Old != "" {
+			rep, err := checkLanded(ctx, repoDir, opts.HeadRef, landed, cfg)
+			if err == nil {
+				return rep, nil
+			}
+			note = err.Error() // a context that is done fails the count of changed lines too
+		}
+	}
+	rep, err := checkChangedLines(ctx, repoDir, cfg, opts)
+	if err == nil {
+		rep.Note = note
+	}
+	return rep, err
+}
+
+// checkChangedLines counts every function that overlaps a line changed since the base of opts.
+func checkChangedLines(ctx context.Context, repoDir string, cfg Config, opts Options) (*Report, error) {
 	baseRef := opts.BaseRef
 	if baseRef == "" {
 		resolved, _, err := DefaultBaseRef(ctx, repoDir, defaultRemoteName)
 		if err != nil {
 			return nil, err
 		}
-		baseRef = resolved
+		baseRef = DefaultRef{Name: resolved}.tracking()
 	}
 	diffHead := opts.HeadRef
 	if diffHead == "" {
@@ -182,6 +212,11 @@ func evaluateSingleFile(ctx context.Context, repoDir, headRef, rel string, fileR
 		return nil
 	}
 	functions, err := hiss.ExtractFileFunctions(rel, data)
+	if errors.Is(err, hiss.ErrScanDeclined) {
+		// A minified bundle or a script the scanner misreads refuses no push, and the report does not pass it off as read.
+		rep.Declined = append(rep.Declined, rel)
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("extract functions from %s: %w", rel, err)
 	}
@@ -199,17 +234,18 @@ func recordFunctionCoverage(src *Source, functions []hiss.FunctionSpan, fileRang
 		if !overlapsRanges(fn, fileRanges) {
 			continue
 		}
-		rep.Counted++
-		if src.HasDocstring(fn) {
-			rep.Covered++
-		} else {
-			rep.Uncovered = append(rep.Uncovered, UncoveredFunction{
-				Path: src.rel,
-				Line: fn.Start,
-				Name: fn.Name,
-			})
-		}
+		rep.count(src.rel, fn.Name, fn.Start, src.HasDocstring(fn))
 	}
+}
+
+// count records one function of the range, as covered when it has a docstring.
+func (r *Report) count(path, name string, line int, documented bool) {
+	r.Counted++
+	if documented {
+		r.Covered++
+		return
+	}
+	r.Uncovered = append(r.Uncovered, UncoveredFunction{Path: path, Line: line, Name: name})
 }
 
 // finalizeReport computes the final coverage percentage and pass/fail verdict.
@@ -331,6 +367,8 @@ type Source struct {
 	style docStyle
 	lines []string
 	code  []string
+	// literal tells for each line of code whether a literal stands behind the code that is left (hiss.CodeLines).
+	literal []bool
 }
 
 // NewSource splits data into lines and resolves the docstring convention of rel.
@@ -342,7 +380,7 @@ func NewSource(rel string, data []byte) *Source {
 func (s *Source) HasDocstring(fn hiss.FunctionSpan) bool {
 	switch s.style {
 	case docStyleCommentAbove:
-		return hasCommentAbove(s.lines, fn.Start) || s.hasCommentAboveSignature(util.SourceLanguage(s.rel), fn.Start)
+		return hasCommentAbove(s.lines, fn.Start) || s.hasCommentAboveSignature(fn.Start)
 	case docStylePythonBody:
 		return hasPythonDocstring(s.lines, fn.Start, fn.End)
 	case docStyleShellAbove:
@@ -355,9 +393,15 @@ func (s *Source) HasDocstring(fn hiss.FunctionSpan) bool {
 // codeLines returns the lines of the source without literals and comments.
 func (s *Source) codeLines() []string {
 	if s.code == nil {
-		s.code = hiss.CodeLines(s.rel, s.lines)
+		s.code, s.literal = hiss.CodeLines(s.rel, s.lines)
 	}
 	return s.code
+}
+
+// endsOnLiteral tells whether a literal is the last thing on line, counted from 1.
+func (s *Source) endsOnLiteral(line int) bool {
+	s.codeLines()
+	return s.literal[line-1]
 }
 
 // hasCommentAbove checks for a //, ///, /* */, or /** */ comment ending directly above startLine,
@@ -388,10 +432,7 @@ func commentEndsAt(lines []string, idx int) bool {
 	if strings.HasPrefix(above, "//") {
 		return true
 	}
-	if strings.HasSuffix(above, "*/") {
-		return hasBlockCommentStart(lines, idx)
-	}
-	return false
+	return blockCommentStart(lines, idx) >= 0
 }
 
 // isAttributeOrDecorator reports whether a trimmed line is an attribute or decorator annotation.
@@ -405,19 +446,26 @@ func isAttributeOrDecorator(trimmed string) bool {
 		strings.HasPrefix(trimmed, "__attribute__")
 }
 
-// hasBlockCommentStart verifies that a line ending with */ belongs to a standalone /* or /** comment block.
-func hasBlockCommentStart(lines []string, endIdx int) bool {
+// blockCommentStart returns the index of the line that opens the standalone /* or /** comment block ending with */ on the line with index
+// endIdx, and -1 when none ends there.
+func blockCommentStart(lines []string, endIdx int) int {
+	if !strings.HasSuffix(strings.TrimSpace(lines[endIdx]), "*/") {
+		return -1
+	}
 	minIdx := max(0, endIdx-maxCommentBlockLines)
 	for i := endIdx; i >= minIdx; i-- {
 		trimmed := strings.TrimSpace(lines[i])
 		if i < endIdx && strings.Contains(trimmed, "*/") {
-			return false
+			return -1
 		}
 		if strings.Contains(trimmed, "/*") {
-			return strings.HasPrefix(trimmed, "/*")
+			if strings.HasPrefix(trimmed, "/*") {
+				return i
+			}
+			return -1
 		}
 	}
-	return false
+	return -1
 }
 
 // hasShellCommentAbove checks for a # comment line (excluding shebangs) directly above startLine.
