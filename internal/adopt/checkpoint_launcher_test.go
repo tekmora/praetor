@@ -288,3 +288,33 @@ func TestVendoredHelper_FittingOnesAreCompleted(t *testing.T) {
 		})
 	}
 }
+
+// Negative: an older source root without any common_*.py or checkpoint_*.py module is refused,
+// names the missing file, and installs no part of the bundle.
+func TestCheckpointLauncher_Negative_SourceWithoutModuleInstallsNothing(t *testing.T) {
+	modules := slices.DeleteFunc(slices.Clone(checkpointBundle), func(rel string) bool {
+		return !isBundleScript(rel) || slices.Contains([]string{checkpointScript, checkpointCommon}, rel)
+	})
+	if len(modules) == 0 {
+		t.Fatal("checkpointBundle lists no common_*.py or checkpoint_*.py modules")
+	}
+	for _, missing := range modules {
+		t.Run(filepath.Base(missing), func(t *testing.T) {
+			source := checkpointSourceFixture(t, true)
+			if err := os.Remove(filepath.Join(source, filepath.FromSlash(missing))); err != nil {
+				t.Fatal(err)
+			}
+			session := checkpointSession(t, source)
+			ready, err := reconcileCheckpointBundle(t.Context(), session, false)
+			if err == nil || ready || !strings.Contains(err.Error(), "checkpoint source "+missing) {
+				t.Fatalf("ready=%v err=%v, want the missing %s named", ready, err, missing)
+			}
+			installed := append(slices.Clone(checkpointBundle), checkpointPolicy)
+			if at := slices.IndexFunc(installed, func(name string) bool {
+				return fileExists(filepath.Join(session.repoPath, filepath.FromSlash(name)))
+			}); at >= 0 {
+				t.Errorf("%s was installed from a bundle without %s", installed[at], missing)
+			}
+		})
+	}
+}

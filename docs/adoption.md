@@ -1491,15 +1491,18 @@ Loaded remotely, the action has no `.git`, so a forced run first checks out prae
   as soon as it appears. Re-adoption restores the same mode on a matching script and
   preserves its checkout line endings (`TestAdopt_CheckpointSourceModes`).
   Issue 2073 tracks the remaining checkpoint filesystem work.
-- **Checkpoint script versions.** A `praetorctl` binary installs and audits the checkpoint scripts
-  only from a Praetor checkout that holds every file the binary knows, so pass the checkout of the
-  release the binary comes from as `--lock-source-root`. An older checkout without the
+- **Checkpoint script versions.** A `praetorctl` binary installs the checkpoint scripts only from a
+  Praetor checkout that holds every file the binary knows, so pass the checkout of the release the
+  binary comes from as `--lock-source-root`. `praetorctl audit` compares with the running release's
+  digests by default and reads a checkout only when `--catalog-root` selects one, which must then
+  hold every file too (`AuditCheckpointBundle` in `internal/adopt/checkpoint_audit.go`,
+  `TestAuditCheckpointBundle_AfterAdoptFromSelectedSource`). An older checkout without the
   `common_*.py` and `checkpoint_*.py` modules is refused, and nothing is installed from it
-  (`TestCheckpointLauncher_Negative_SourceWithoutItInstallsNothing`). To upgrade, take the binary
-  and the checkout of the same newer release and adopt again. To go back, use the older binary with
-  its own checkout and restore `.config/lefthook/` from the commit that held the older scripts:
-  adoption keeps scripts that a newer release wrote. Modules left behind are harmless, because only
-  the ones the kept scripts import are required
+  (`TestCheckpointLauncher_Negative_SourceWithoutModuleInstallsNothing`). To upgrade, take the
+  binary and the checkout of the same newer release and adopt again. To go back, use the older
+  binary with its own checkout and restore `.config/lefthook/` from the commit that held the older
+  scripts: adoption keeps scripts that a newer release wrote. Modules left behind are harmless,
+  because only the ones the kept scripts import are required
   (`TestCheckpointFilesPresent_NeedsWhatTheScriptsImport`).
 - **Files the repository ignores.** Once every step has run, adoption asks git whether the
   repository's own ignore rules exclude any file it created, verified, merged or replaced

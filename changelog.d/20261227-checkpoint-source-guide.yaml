@@ -1,0 +1,2 @@
+type: fixed
+title: 'The adoption guide says when a Praetor checkout is needed for the checkpoint scripts: installing them needs one, while `praetorctl audit` compares with the running release unless `--catalog-root` selects a checkout'
