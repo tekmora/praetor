@@ -441,9 +441,11 @@ that also names a derived check produces one required check (`TestStatusContexts
 also reports for each merge group; explicit declarations remain required after workflow filtering.
 `praetorctl sync` writes the union to the branch ruleset (`TestSyncDeclaredStatusContexts`).
 
+#### Required checks from one app
+
 `overrides.branch_protection.status_checks_app` pins every required status check in the rendered
 repository ruleset (`.github/rulesets/main.json` and `praetorctl sync --remote`) to one GitHub
-App by adding `"integration_id"` to each entry (`forge.RenderRepositoryRuleset`,
+App by adding `"integration_id"` to each entry that has no app of its own (`forge.RenderRepositoryRuleset`,
 `TestRenderRepositoryRuleset_Positive_StatusChecksAppGithubActionsPinsEveryCheck`). The slug
 table (`config.StatusChecksAppIntegrationID` in `internal/config/status_contexts.go`) maps
 `github-actions` to `15368` (`GET apps/github-actions`); an unknown slug fails manifest
@@ -455,6 +457,69 @@ evaluation (`forge.EvaluateBranchProtection`) both check `integration_id` when t
 (`TestValidateRepositoryRuleset_StatusChecksApp_Negative_MissingOrWrongIntegrationIDNamesContext`,
 `TestEvaluateBranchProtection_StatusChecksApp_PositiveAndNegativeDrift`). Only the repository may
 declare this key; profiles and facets reject it (`TestStatusChecksApp_Negative_RepositoryOnly`).
+
+#### One check from another app
+
+`overrides.branch_protection.status_context_apps` pins a single required status check to its own
+GitHub App. Use it when one check comes from a second App, for example a secret scan that a
+repository's own App reports, while GitHub Actions reports the rest. It maps the check's context to
+the App, given as a known slug or as the App's integration id:
+
+```yaml
+overrides:
+  branch_protection:
+    status_contexts:
+      - Secret scan
+    status_checks_app: github-actions
+    status_context_apps:
+      Secret scan: 123456
+```
+
+The rendered ruleset then requires `Secret scan` from App `123456` and every other check from
+GitHub Actions. Without `status_checks_app` the other checks stay unpinned
+(`TestRenderRepositoryRuleset_StatusContextApps_Positive`).
+
+- **Finding the id.** The id is the field `id` of `GET https://api.github.com/apps/<slug>`
+  ([REST reference](https://docs.github.com/en/rest/apps/apps#get-an-app)). The only slug praetor
+  knows is `github-actions`. Any other slug is refused with this hint, because the manifest is read
+  without a network call. Write the id as a plain number: zero, a negative or fractional number and
+  a number in quotes are refused (`TestStatusContextApps_Negative_NamedReasons`).
+- **The context must be required.** An entry for a context the ruleset does not require is refused
+  by name, so a renamed job cannot lose its App unnoticed
+  (`TestRenderRepositoryRuleset_StatusContextApps_Negative`). A check that a repository guard skips
+  in an operational fork is left out of the ruleset on GitHub together with its entry
+  (`TestSync_Remote_StatusContextApps_GuardedCheck`).
+- **Bounds.** At most 256 entries, with the same limits on each context as `status_contexts`. Only
+  the repository may declare the key (`TestStatusContextApps_Negative_RepositoryOnly`).
+- **Audit.** The committed ruleset fails when a check carries another App than declared, and when a
+  pin is missing or sits on another check
+  (`TestValidateRepositoryRuleset_StatusContextApps_Negative`). The live comparison reports a pinned
+  check as missing, with the id it needs, unless a ruleset or the legacy branch protection requires
+  it from that App (`TestEvaluateBranchProtection_StatusContextApps`). Neither audit compares a pin
+  when `adoption.decline` names `branch-ruleset`, or when the effective policy asks for neither
+  linear history nor signed commits. The audit then prints that the ruleset is declined or not
+  required; check the pin on GitHub yourself.
+- **Applying it.** `praetorctl sync` validates an existing `.github/rulesets/main.json` and never
+  rewrites it. After changing a pin, remove the file and run `praetorctl sync`, or re-adopt with
+  `--force`. Only the first way works when `adoption.decline` names `branch-ruleset`: adoption then
+  leaves the file alone. Use it too when the effective policy asks for neither linear history nor
+  signed commits: `--force` can then keep the old file. `praetorctl sync --remote` then writes the
+  declared ids to GitHub. It keeps the App of a live check that the manifest does not pin, so clear
+  a pin you removed on GitHub by hand (`TestMergeRuleset_StatusContextApps`).
+- **Pinning a check GitHub already requires.** The live audit of the pull request that adds the pin
+  fails until GitHub requires the check from that App. Its advice to sync from the default branch
+  does not help here, because that branch does not hold the pin yet. Run `praetorctl sync --remote`
+  from the branch of the pull request instead, once its workflows add no check the default branch
+  lacks: a sync also makes those required. Run no sync from the default branch until the pull
+  request has landed. With `status_checks_app` declared there, such a sync writes that App back to
+  the check.
+- **Where the App has to report.** The pin holds on every branch the main ruleset names, the
+  default branch and each `lts-*` branch. An `lts` branch that the live ruleset excludes by its own
+  name, say `refs/heads/lts-1`, has no pin: a sync keeps that exclusion, so look for one first. A
+  sync removes an exclusion of the default branch or of the whole pattern `refs/heads/lts-*`. It
+  proves that GitHub stored the App, not that the App reports. Look for its check on a pull request
+  to each of these branches first, and on a merge group where the default branch has a merge queue.
+  Otherwise their pull requests wait for a check that never comes, until you take the pin back.
 
 ### Review mode
 

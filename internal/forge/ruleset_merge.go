@@ -458,7 +458,7 @@ func jsonInteger(value any) (int64, error) {
 }
 
 // unionStatusChecks keeps every live required check, integration binding included, overlays
-// a desired integration_id when the policy pins required checks to an app, and appends each
+// the desired integration_id of each check the policy pins to an app, and appends each
 // desired context the live rule does not require yet.
 func unionStatusChecks(liveRaw, desiredRaw any) ([]any, error) {
 	live, err := objectList(liveRaw, "required_status_checks", maxRulesetContexts)

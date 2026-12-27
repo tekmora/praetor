@@ -27,10 +27,14 @@ func StatusChecksAppIntegrationID(slug string) (int, error) {
 	}
 	id, ok := statusChecksAppIDs[slug]
 	if !ok {
-		known := slices.Sorted(maps.Keys(statusChecksAppIDs))
-		return 0, fmt.Errorf("status_checks_app %q is unknown (known slugs: %s)", slug, strings.Join(known, ", "))
+		return 0, fmt.Errorf("status_checks_app %q is unknown (known slugs: %s)", slug, knownStatusChecksApps())
 	}
 	return id, nil
+}
+
+// knownStatusChecksApps lists the slugs of statusChecksAppIDs for an error message.
+func knownStatusChecksApps() string {
+	return strings.Join(slices.Sorted(maps.Keys(statusChecksAppIDs)), ", ")
 }
 
 func validateStatusChecksAppNode(node *yaml.Node) error {

@@ -79,7 +79,7 @@ type liveEnforcement struct {
 	deletionBlocked, forcePushBlocked    liveFlag
 	reviews                              liveCount
 	checks                               map[string][]string
-	integrationID                        int
+	pins                                 config.StatusCheckPins
 }
 
 // pullRequestParameters are the pull_request rule parameters the declared policy sets.
@@ -94,13 +94,16 @@ type statusCheckParameters struct {
 	RequiredStatusChecks []StatusCheckRef `json:"required_status_checks"`
 }
 
-// collectEnforcement joins every rule and the legacy protection object of live.
+// collectEnforcement joins every rule and the legacy protection object of live, whichever GitHub
+// App a required status check is bound to.
 func collectEnforcement(live *LiveBranchProtection) (*liveEnforcement, error) {
-	return collectEnforcementWithApp(live, 0)
+	return collectEnforcementWithPins(live, config.StatusCheckPins{})
 }
 
-func collectEnforcementWithApp(live *LiveBranchProtection, integrationID int) (*liveEnforcement, error) {
-	e := &liveEnforcement{checks: map[string][]string{}, integrationID: integrationID}
+// collectEnforcementWithPins is collectEnforcement that counts a pinned status check only where
+// it is bound to its own GitHub App.
+func collectEnforcementWithPins(live *LiveBranchProtection, pins config.StatusCheckPins) (*liveEnforcement, error) {
+	e := &liveEnforcement{checks: map[string][]string{}, pins: pins}
 	if len(live.Rules) > maxBranchRules {
 		return nil, fmt.Errorf("branch %s carries more than %d active rules", live.Branch, maxBranchRules)
 	}
@@ -179,9 +182,11 @@ func (e *liveEnforcement) addReviews(count int, dismissStale, codeOwner bool, by
 	}
 }
 
-// addCheck records that by requires the status check when its integration_id matches.
+// addCheck records that by requires the status check, unless the context is pinned to another
+// integration_id than the check carries. A check no pin covers counts whatever App it is bound to.
 func (e *liveEnforcement) addCheck(check StatusCheckRef, by string) {
-	if check.Context != "" && (e.integrationID == 0 || check.IntegrationID == e.integrationID) {
+	want := e.pins.IntegrationID(check.Context)
+	if check.Context != "" && (want == 0 || check.IntegrationID == want) {
 		e.checks[check.Context] = appendMissing(e.checks[check.Context], []string{by})
 	}
 }
@@ -217,7 +222,7 @@ func (e *liveEnforcement) addLegacyStatusChecks(c *LegacyStatusChecks, by string
 		e.addCheck(StatusCheckRef{Context: c.Contexts[i]}, by)
 	}
 	for i := 0; i < len(c.Checks) && i < maxRulesetContexts; i++ {
-		e.addCheck(c.Checks[i], by)
+		e.addCheck(StatusCheckRef{Context: c.Checks[i].Context, IntegrationID: c.Checks[i].AppID}, by)
 	}
 }
 
@@ -237,7 +242,9 @@ func decodeRuleParameters(raw json.RawMessage, out any) error {
 // (RenderRepositoryRuleset): pull requests with the effective approving review count and
 // code-owner review (config.BranchProtectionPolicy.EffectiveReviewRequirements), stale review
 // dismissal, signed commits, linear history, deletion and force pushes blocked, and the
-// required status checks contexts. Every mechanism counts, since GitHub enforces their union;
+// required status checks contexts, each from the GitHub App it is pinned to
+// (config.BranchProtectionPolicy.StatusCheckPins). A pin outside contexts is not compared: the
+// caller refuses it (RemoteBranchPolicy). Every mechanism counts, since GitHub enforces their union;
 // a branch nothing protects is drift on every declared property, never an error. When the
 // repository has the ruleset praetor writes, its enforcement is compared too
 // (rulesetEnforcementFinding).
@@ -256,14 +263,14 @@ func EvaluateBranchProtectionWithRenames(policy config.BranchProtectionPolicy, c
 	if err != nil {
 		return nil, fmt.Errorf("evaluate branch protection: %w", err)
 	}
-	integrationID, err := config.StatusChecksAppIntegrationID(policy.StatusChecksApp)
+	pins, err := policy.StatusCheckPins()
 	if err != nil {
 		return nil, fmt.Errorf("evaluate branch protection: %w", err)
 	}
 	if len(contexts) > maxRulesetContexts {
 		return nil, fmt.Errorf("evaluate branch protection: required status checks exceed %d contexts", maxRulesetContexts)
 	}
-	e, err := collectEnforcementWithApp(live, integrationID)
+	e, err := collectEnforcementWithPins(live, renamedPins(pins, contexts, renames))
 	if err != nil {
 		return nil, fmt.Errorf("evaluate branch protection: %w", err)
 	}
@@ -280,7 +287,7 @@ func EvaluateBranchProtectionWithRenames(policy config.BranchProtectionPolicy, c
 		flagFinding("Linear history", policy.EnforceLinearHistory, e.linearHistory),
 		flagFinding("Deletion blocked", true, e.deletionBlocked),
 		flagFinding("Force pushes blocked", true, e.forcePushBlocked),
-		checksFindingWithRenames(contexts, e.checks, renames),
+		checksFindingWithRenames(contexts, e.checks, renames, pins),
 	}
 	if finding, compared := rulesetEnforcementFinding(live); compared {
 		findings = append(findings, finding)
@@ -295,18 +302,18 @@ func EvaluateBranchProtectionWithRenames(policy config.BranchProtectionPolicy, c
 
 // checksFindingWithRenames retains the declared names while reporting a single pending rename.
 // A removed old requirement never covers a new check; neither does a still-declared old name.
-func checksFindingWithRenames(contexts []string, live map[string][]string, renames []StatusContextRename) ProtectionFinding {
+func checksFindingWithRenames(contexts []string, live map[string][]string, renames []StatusContextRename, pins config.StatusCheckPins) ProtectionFinding {
 	if len(renames) != 1 {
-		return checksFinding(contexts, live)
+		return checksFinding(contexts, live, pins)
 	}
 	rename := renames[0]
 	if len(live[rename.Old]) == 0 || len(live[rename.New]) > 0 ||
 		!slices.Contains(contexts, rename.New) || slices.Contains(contexts, rename.Old) {
-		return checksFinding(contexts, live)
+		return checksFinding(contexts, live, pins)
 	}
 	aliased := maps.Clone(live)
 	aliased[rename.New] = live[rename.Old]
-	finding := checksFinding(contexts, aliased)
+	finding := checksFinding(contexts, aliased, pins)
 	finding.Live += fmt.Sprintf("; pending required status check rename: %q -> %q", rename.Old, rename.New)
 	if finding.Verdict == ProtectionEnforced {
 		finding.Verdict = ProtectionPending
@@ -376,13 +383,14 @@ func countFinding(property string, declared int, declaredText string, live liveC
 
 // checksFinding compares the required status checks: every declared context must be required
 // by some mechanism. A live check the declaration does not list is not judged here; sync
-// --remote reports the checks it leaves off itself.
-func checksFinding(contexts []string, live map[string][]string) ProtectionFinding {
+// --remote reports the checks it leaves off itself. A missing pinned check is named with the
+// integration_id it lacks, since the branch may require the context from another App.
+func checksFinding(contexts []string, live map[string][]string, pins config.StatusCheckPins) ProtectionFinding {
 	var missing, by []string
 	for i := 0; i < len(contexts) && i < maxRulesetContexts; i++ {
 		mechanisms, required := live[contexts[i]]
 		if !required {
-			missing = append(missing, contexts[i])
+			missing = append(missing, missingCheck(contexts[i], pins))
 			continue
 		}
 		by = appendMissing(by, mechanisms)
@@ -403,6 +411,14 @@ func checksFinding(contexts []string, live map[string][]string) ProtectionFindin
 		finding.Verdict = ProtectionNotRequired
 	}
 	return finding
+}
+
+// missingCheck names a required status check the branch lacks, with the App it is pinned to.
+func missingCheck(check string, pins config.StatusCheckPins) string {
+	if pins.IntegrationID(check) == 0 {
+		return check
+	}
+	return check + " (integration_id " + strconv.Itoa(pins.IntegrationID(check)) + ")"
 }
 
 // ProtectionDrifts returns the properties of findings the branch does not enforce as declared.

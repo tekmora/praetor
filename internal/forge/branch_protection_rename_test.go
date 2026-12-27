@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/cordanaLLM/praetor/internal/config"
 )
 
 func TestStatusCheckRenameAllowance(t *testing.T) {
@@ -30,7 +32,7 @@ func TestStatusCheckRenameAllowance(t *testing.T) {
 		{"multiple windows", []string{"New"}, map[string][]string{"Old": {"ruleset"}}, []StatusContextRename{rename, {Old: "Other", New: "Another"}}, ProtectionDrift},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			finding := checksFindingWithRenames(tc.declared, tc.live, tc.renames)
+			finding := checksFindingWithRenames(tc.declared, tc.live, tc.renames, config.StatusCheckPins{})
 			if finding.Verdict != tc.want {
 				t.Fatalf("finding = %+v, want %s", finding, tc.want)
 			}

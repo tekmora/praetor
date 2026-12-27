@@ -180,6 +180,7 @@ var archetypeKeyProbes = map[string]string{
 	"branch_protection.merge_queue": "true", "branch_protection.codeql_default_setup": "true",
 	"branch_protection.status_contexts":       "[gate]",
 	"branch_protection.status_checks_app":     "github-actions",
+	"branch_protection.status_context_apps":   "{gate: 7}",
 	"branch_protection.allowed_merge_methods": "[squash]", "branch_protection.require_extra_approval_for_unattributed_changes": "true",
 	"supply_chain.slsa_level": "2", "supply_chain.enforce_cosign": "true", "supply_chain.require_sbom": "true",
 	"release_test_levels": "[unit]",
@@ -210,6 +211,7 @@ var repositoryOnlyKeys = map[string]bool{
 	"branch_protection.codeql_default_setup": true,
 	"branch_protection.status_contexts":      true,
 	"branch_protection.status_checks_app":    true,
+	"branch_protection.status_context_apps":  true,
 }
 
 // ArchetypeKeys lists the closed schema with sections spelled dotted and never bare, and

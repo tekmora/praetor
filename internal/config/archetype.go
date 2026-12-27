@@ -176,6 +176,9 @@ func (c ArchetypeControls) validate() error {
 	if c.BranchProtection.StatusChecksApp != "" {
 		return errors.New("branch_protection.status_checks_app is a repository-only setting")
 	}
+	if c.BranchProtection.StatusContextApps != nil {
+		return errors.New("branch_protection.status_context_apps is a repository-only setting")
+	}
 	if c.BranchProtection.ReviewMode != "" {
 		return errors.New("branch_protection.review_mode is a repository-only setting")
 	}
@@ -188,6 +191,11 @@ func (c ArchetypeControls) validate() error {
 	if err := c.BranchProtection.Validate(); err != nil {
 		return err
 	}
+	return c.validateNames()
+}
+
+// validateNames bounds the declared error-unwrap mode, DevContainer features and linter names.
+func (c ArchetypeControls) validateNames() error {
 	if !c.ErrorUnwraps.known() {
 		return fmt.Errorf("unsupported error_unwraps mode %q", c.ErrorUnwraps)
 	}

@@ -87,7 +87,7 @@ func TestEvaluateBranchProtection_Negative_LegacyProtectionDrifts(t *testing.T) 
 		RequiredPullRequestReviews: &LegacyPullRequestReviews{DismissStaleReviews: true},
 		RequiredSignatures:         &EnabledSetting{Enabled: false},
 		RequiredLinearHistory:      &EnabledSetting{Enabled: true},
-		RequiredStatusChecks:       &LegacyStatusChecks{Contexts: []string{"Lint"}, Checks: []StatusCheckRef{{Context: "CI"}}},
+		RequiredStatusChecks:       &LegacyStatusChecks{Contexts: []string{"Lint"}, Checks: []LegacyStatusCheck{{Context: "CI"}}},
 	}}
 	findings, err := EvaluateBranchProtection(declaredHighSecurity(), []string{"CI", "Lint"}, live)
 	if err != nil {
@@ -249,7 +249,7 @@ func TestEvaluateBranchProtection_Boundary_ManagedRulesetAbsentOrUnreported(t *t
 		Branch: "main", RulesetNames: map[int]string{3: "operator-ruleset"},
 		RulesetEnforcement: map[int]string{3: "disabled"}, Legacy: &LegacyBranchProtection{
 			RequiredPullRequestReviews: &LegacyPullRequestReviews{RequiredApprovingReviewCount: 1, RequireCodeOwnerReviews: true},
-			RequiredStatusChecks:       &LegacyStatusChecks{Checks: []StatusCheckRef{{Context: "CI"}}},
+			RequiredStatusChecks:       &LegacyStatusChecks{Checks: []LegacyStatusCheck{{Context: "CI"}}},
 		},
 	}
 	policy := config.BranchProtectionPolicy{RequiredApprovingReviewers: 1}

@@ -276,12 +276,17 @@ func addPriorBranches(priors map[string]string, baseline RulesetBaseline, curren
 // addPriorRuleset adds to priors, under label, the digest of the ruleset baseline's policy and
 // contexts render for branch, unless that rendering is current or cannot be rendered. It also
 // adds the rendering as Praetor rendered it before the copilot_code_review rule was added (#1825).
+//
+// A status_context_apps entry the baseline's contexts lack is left out: a run on them refused it,
+// so the file was rendered before the entry was declared.
 func addPriorRuleset(priors map[string]string, branch string, baseline RulesetBaseline, current []byte, label string) {
+	required := renderedContexts(baseline.Policy, baseline.Contexts)
+	policy := baseline.Policy.WithoutContextApps(baseline.Policy.UnrequiredContextApps(required))
 	addPriorRendering(priors, current, label, func() ([]byte, error) {
-		return RenderRepositoryRuleset(branch, baseline.Policy, baseline.Contexts)
+		return RenderRepositoryRuleset(branch, policy, baseline.Contexts)
 	})
 	addPriorRendering(priors, current, label+", before the Copilot code review rule was added", func() ([]byte, error) {
-		return RenderRepositoryRulesetPriorToCopilot(branch, baseline.Policy, baseline.Contexts)
+		return RenderRepositoryRulesetPriorToCopilot(branch, policy, baseline.Contexts)
 	})
 }
 
@@ -344,12 +349,12 @@ func ValidateRepositoryRuleset(data []byte, branch string, policy config.BranchP
 	if err != nil {
 		return err
 	}
-	integrationID, err := config.StatusChecksAppIntegrationID(policy.StatusChecksApp)
+	pins, err := policy.StatusCheckPins()
 	if err != nil {
 		return err
 	}
-	if integrationID > 0 {
-		if err := validateRulesetStatusChecksApp(data, integrationID, policy.StatusChecksApp); err != nil {
+	if pins.Declared() {
+		if err := validateRulesetCheckPins(data, pins); err != nil {
 			return err
 		}
 	}
@@ -363,7 +368,9 @@ func ValidateRepositoryRuleset(data []byte, branch string, policy config.BranchP
 	return nil
 }
 
-func validateRulesetStatusChecksApp(data []byte, integrationID int, appSlug string) error {
+// validateRulesetCheckPins names the first required status check of a committed ruleset bound to
+// another GitHub App than pins declares for its context, or bound although none is declared.
+func validateRulesetCheckPins(data []byte, pins config.StatusCheckPins) error {
 	ruleset, err := parseStatusRuleset(data)
 	if err != nil {
 		return err
@@ -374,9 +381,9 @@ func validateRulesetStatusChecksApp(data []byte, integrationID int, appSlug stri
 		}
 		checks := ruleset.Rules[i].Parameters.RequiredStatusChecks
 		for j := 0; j < len(checks) && j < maxRulesetContexts; j++ {
-			if checks[j].IntegrationID != integrationID {
-				return fmt.Errorf("%w: required status check %q has integration_id %d, want %d (%s)",
-					ErrRulesetDrift, checks[j].Context, checks[j].IntegrationID, integrationID, appSlug)
+			if checks[j].IntegrationID != pins.IntegrationID(checks[j].Context) {
+				return fmt.Errorf("%w: required status check %q has integration_id %d, want %s",
+					ErrRulesetDrift, checks[j].Context, checks[j].IntegrationID, pins.Describe(checks[j].Context))
 			}
 		}
 	}
@@ -419,26 +426,28 @@ func rulesetBypassActors(policy config.BranchProtectionPolicy) []map[string]any 
 }
 
 // protectionDocument is protectionRuleset without its bypass actors: the name, target,
-// enforcement, refs and rules. When policy.StatusChecksApp is set, every required status check
-// carries its numeric integration_id from GET apps/<slug> (config.StatusChecksAppIntegrationID).
+// enforcement, refs and rules. A required status check carries the integration_id of the GitHub
+// App policy pins its context to (config.BranchProtectionPolicy.StatusCheckPins), and a pinned
+// context the ruleset does not require is refused.
 func protectionDocument(name string, refs []string, policy config.BranchProtectionPolicy, contexts []string, strict bool) (map[string]any, error) {
 	reviewCount, requireCodeOwner, err := policy.EffectiveReviewRequirements()
 	if err != nil {
 		return nil, err
 	}
-	integrationID, err := config.StatusChecksAppIntegrationID(policy.StatusChecksApp)
+	pins, err := policy.StatusCheckPins()
 	if err != nil {
 		return nil, err
 	}
 	if err := validateRulesetInputs(contexts); err != nil {
 		return nil, err
 	}
-	rules := protectionRules(policy, reviewCount, requireCodeOwner)
-	if policy.MergeQueue && policy.CodeQLDefaultSetup {
-		contexts = slices.DeleteFunc(slices.Clone(contexts), IsDefaultSetupContext)
+	contexts = renderedContexts(policy, contexts)
+	if err := requirePinnedContexts(policy, contexts); err != nil {
+		return nil, err
 	}
+	rules := protectionRules(policy, reviewCount, requireCodeOwner)
 	if len(contexts) > 0 {
-		rules = append(rules, requiredStatusChecksRule(contexts, strict, integrationID))
+		rules = append(rules, requiredStatusChecksRule(contexts, strict, pins))
 	}
 	return map[string]any{
 		"name": name, "target": "branch", "enforcement": rulesetEnforcementActive,
@@ -447,12 +456,13 @@ func protectionDocument(name string, refs []string, policy config.BranchProtecti
 	}, nil
 }
 
-func requiredStatusChecksRule(contexts []string, strict bool, integrationID int) map[string]any {
+// requiredStatusChecksRule requires contexts, each bound to the GitHub App pins declares for it.
+func requiredStatusChecksRule(contexts []string, strict bool, pins config.StatusCheckPins) map[string]any {
 	checks := make([]map[string]any, 0, len(contexts))
 	for i := 0; i < len(contexts) && i < maxRulesetContexts; i++ {
 		check := map[string]any{"context": contexts[i]}
-		if integrationID > 0 {
-			check["integration_id"] = integrationID
+		if id := pins.IntegrationID(contexts[i]); id > 0 {
+			check["integration_id"] = id
 		}
 		checks = append(checks, check)
 	}
