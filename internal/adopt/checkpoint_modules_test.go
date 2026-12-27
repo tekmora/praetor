@@ -42,9 +42,10 @@ func TestCheckpointBundle_HoldsEveryImportInOrder(t *testing.T) {
 			continue
 		}
 		text := []byte(shippedCheckpointText(t, rel))
+		modules := importedModules(text)
 		for _, sibling := range siblings {
 			imported := ".config/lefthook/scripts/" + filepath.Base(sibling)
-			if !importsBundleModule(text, imported) {
+			if !slices.Contains(modules, moduleName(imported)) {
 				continue
 			}
 			if at := slices.Index(checkpointBundle, imported); at < 0 || at > position {
@@ -54,19 +55,34 @@ func TestCheckpointBundle_HoldsEveryImportInOrder(t *testing.T) {
 	}
 }
 
-// Negative: a longer name and a mention in a comment are no import. Positive: both import forms
-// are. Boundary: an import inside a function or a condition is one too.
-func TestImportsBundleModule(t *testing.T) {
+// Negative: a longer name and a mention in a comment or a string are no import. Positive: both
+// import forms are, at every place of a list. Boundary: an import inside a function, after a
+// colon, over two lines or beside a string without an end is one too.
+func TestImportedModules(t *testing.T) {
 	for text, want := range map[string]bool{
-		"from common_tools import HookError\n":    true,
-		"import os\nimport common_tools\n":        true,
-		"from common_tools_extra import x\n":      false,
-		"# from common_tools import HookError\n":  false,
-		"    import common_tools\n":               true,
-		"\tfrom  common_tools import HookError\n": true,
-		"import common\nfrom common import run\n": false,
+		"from common_tools import HookError\n":                                       true,
+		"import os\nimport common_tools\n":                                           true,
+		"from common_tools_extra import x\n":                                         false,
+		"# from common_tools import HookError\n":                                     false,
+		"    import common_tools\n":                                                  true,
+		"\tfrom  common_tools import HookError\n":                                    true,
+		"import common\nfrom common import run\n":                                    false,
+		"import os, common_tools\n":                                                  true,
+		"import os as o, common_tools as c\n":                                        true,
+		"import os, common_tools_extra\n":                                            false,
+		"import os; import common_tools\n":                                           true,
+		"try: import common_tools\n":                                                 true,
+		"import os, \\\n    common_tools\n":                                          true,
+		"import os, \\\r\n    common_tools\r\n":                                      true,
+		"import common_tools.part\n":                                                 true,
+		"import os  # , common_tools\n":                                              false,
+		"def f():\n    \"\"\"Example:\n    from common_tools import x\n    \"\"\"\n": false,
+		"TEXT = '''\nimport common_tools\n'''\n":                                     false,
+		"TEXT = \"# '''\"\nimport common_tools\n":                                    true,
+		"\"\"\"Note \\\"\"\" more\nimport common_tools\n\"\"\"\nimport os\n":         false,
+		"import common_tools\nTEXT = '''no end\n":                                    true,
 	} {
-		if got := importsBundleModule([]byte(text), checkpointCommonTools); got != want {
+		if got := slices.Contains(importedModules([]byte(text)), moduleName(checkpointCommonTools)); got != want {
 			t.Errorf("%q: imports = %v, want %v", text, got, want)
 		}
 	}
@@ -118,7 +134,8 @@ func TestVendoredModules_NeededOneMissingIsRefused(t *testing.T) {
 // Negative: an edited script that alone imports a missing module cannot run either, whichever of
 // the two scripts it is and whether the import is its own or a shipped one: the run is refused,
 // names both files and installs nothing. Boundary: the same edited scripts beside a complete set
-// are kept, and an older pair that imports no module needs none.
+// are kept, and an older pair that imports no module needs none, not even for a module left behind
+// that imports one.
 func TestVendoredModules_EditedImporterIsCounted(t *testing.T) {
 	complete := map[string]string{}
 	for _, rel := range checkpointBundle {
@@ -126,6 +143,9 @@ func TestVendoredModules_EditedImporterIsCounted(t *testing.T) {
 			complete[rel] = checkpointFixtureTexts[rel]
 		}
 	}
+	complete[checkpointScript] = "import checkpoint_tree\n"
+	source := checkpointSourceFixture(t, true)
+	mustWrite(t, filepath.Join(source, filepath.FromSlash(checkpointScript)), complete[checkpointScript])
 	for _, tc := range []struct{ importer, module string }{
 		{checkpointCommon, checkpointCommonSession},
 		{checkpointScript, checkpointPublication},
@@ -135,12 +155,12 @@ func TestVendoredModules_EditedImporterIsCounted(t *testing.T) {
 			module := strings.TrimSuffix(filepath.Base(tc.module), ".py")
 			kept := maps.Clone(complete)
 			kept[tc.importer] = "from " + module + " import VALUE\n# local change\n"
-			whole := checkpointSession(t, checkpointSourceFixture(t, true))
+			whole := checkpointSession(t, source)
 			placeBundleFiles(t, whole, kept)
 			checkPreservedPair(t, whole, kept)
 
 			delete(kept, tc.module)
-			session := checkpointSession(t, checkpointSourceFixture(t, true))
+			session := checkpointSession(t, source)
 			placeBundleFiles(t, session, kept)
 			checkRefusedBundle(t, session, []string{tc.module, checkpointLauncher, checkpointPolicy},
 				tc.module+" is missing", "the kept "+tc.importer)
@@ -153,6 +173,10 @@ func TestVendoredModules_EditedImporterIsCounted(t *testing.T) {
 	pair := checkpointSession(t, checkpointSourceFixture(t, true))
 	placeBundleFiles(t, pair, older)
 	checkPreservedPair(t, pair, older)
+	older[checkpointLanded] = "from checkpoint_tree import VALUE\n"
+	rolledBack := checkpointSession(t, checkpointSourceFixture(t, true))
+	placeBundleFiles(t, rolledBack, older)
+	checkPreservedPair(t, rolledBack, older)
 }
 
 // Positive: a verified pair without modules gets all of them. Boundary: a complete set with one
@@ -326,7 +350,7 @@ func TestScriptCeilingPlanted(t *testing.T) {
 }
 
 // Positive: an older pair without modules, and a complete split set, hold every file their jobs
-// run. Negative: a missing imported module, launcher, policy or helper does not. Boundary: a
+// run, and a module left behind by a rollback asks for nothing. Negative: a missing imported module, launcher, policy or helper does not. Boundary: a
 // directory in place of a module counts as absent, so it is refused only when a script imports it.
 func TestCheckpointFilesPresent_NeedsWhatTheScriptsImport(t *testing.T) {
 	jobs := map[string]string{checkpointLauncher: "#!/bin/sh\n", checkpointPolicy: "{}\n"}
@@ -340,6 +364,12 @@ func TestCheckpointFilesPresent_NeedsWhatTheScriptsImport(t *testing.T) {
 	directory[checkpointTree+"/inside.txt"] = "makes the module path a directory\n"
 	needed := maps.Clone(directory)
 	needed[checkpointCommon] = "from checkpoint_tree import dirty\n"
+	leftover := maps.Clone(older)
+	leftover[checkpointLanded] = "from checkpoint_tree import dirty\n"
+	reached := maps.Clone(leftover)
+	reached[checkpointScript] = "import common, checkpoint_landed\n"
+	listed := maps.Clone(older)
+	listed[checkpointCommon] = "import os, common_tools\n"
 	without := func(files map[string]string, rel string) map[string]string {
 		rest := maps.Clone(files)
 		delete(rest, rel)
@@ -351,6 +381,9 @@ func TestCheckpointFilesPresent_NeedsWhatTheScriptsImport(t *testing.T) {
 	}{
 		"older pair":                 {older, true},
 		"split set":                  {split, true},
+		"leftover module":            {leftover, true},
+		"missing through a module":   {reached, false},
+		"missing from a list":        {listed, false},
 		"directory, not imported":    {directory, true},
 		"directory, imported":        {needed, false},
 		"imported module missing":    {without(split, checkpointCommonTools), false},

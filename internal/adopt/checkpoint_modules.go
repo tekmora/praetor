@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/cordanaLLM/praetor/internal/cavemansource"
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 )
 
@@ -42,10 +43,10 @@ var checkpointBundle = []string{
 }
 
 // vendoredScripts names the bundle's Python files a repository lacks and those that differ from
-// their verified source, and holds the text of every one it has.
+// their verified source, and holds the text of every one it has by its path.
 type vendoredScripts struct {
 	missing, other []string
-	texts          [][]byte
+	texts          map[string][]byte
 }
 
 // vendoredScriptsOf observes every Python file of the bundle, the evaluator and its helper first,
@@ -57,7 +58,7 @@ func vendoredScriptsOf(ctx context.Context, s *adoptSession, sources []checkpoin
 			names = append(names, name)
 		}
 	}
-	var found vendoredScripts
+	found := vendoredScripts{texts: map[string][]byte{}}
 	for _, name := range names {
 		state, text, err := bundleFileStateOf(ctx, s, sources, name)
 		if err != nil {
@@ -67,10 +68,10 @@ func vendoredScriptsOf(ctx context.Context, s *adoptSession, sources []checkpoin
 		case bundleFileMissing:
 			found.missing = append(found.missing, name)
 		case bundleFileCurrent:
-			found.texts = append(found.texts, text)
+			found.texts[name] = text
 		case bundleFileOther:
 			found.other = append(found.other, name)
-			found.texts = append(found.texts, text)
+			found.texts[name] = text
 		}
 	}
 	return found, nil
@@ -87,9 +88,9 @@ func isBundleScript(rel string) bool {
 //
 //   - none differs: every gap is filled.
 //   - one differs while checkpoint.py or common.py is missing: refused.
-//   - one differs and a file of the repository, edited or not, imports a missing module: refused,
-//     because the evaluator cannot run without that module, and installed now it would come from
-//     another version than the file that differs.
+//   - one differs and the evaluator, edited or not, reaches a missing module by its imports:
+//     refused, because it cannot run without that module, and installed now the module would come
+//     from another version than the file that differs.
 //   - one differs otherwise, an older pair without modules or a complete set: the Python files
 //     stay as they are and none is added. One script often changes alone.
 func vendoredHelperFits(ctx context.Context, s *adoptSession, sources []checkpointSource) ([]checkpointSource, error) {
@@ -112,36 +113,65 @@ func vendoredHelperFits(ctx context.Context, s *adoptSession, sources []checkpoi
 }
 
 // neededMissingScript returns the first missing Python file the repository's evaluator cannot run
-// without: checkpoint.py or common.py, or a module one of its files imports. It returns "" when
-// there is none.
+// without: checkpoint.py or common.py, or a module that these two import, directly or through
+// another module. It returns "" when there is none. A file that neither of them reaches, such as
+// one left behind by a rollback, asks for nothing.
 func neededMissingScript(found vendoredScripts) string {
-	for _, missing := range found.missing {
-		if missing == checkpointScript || missing == checkpointCommon {
-			return missing
+	needed := []string{checkpointScript, checkpointCommon}
+	for at := 0; at < len(needed) && at < len(checkpointBundle); at++ {
+		if slices.Contains(found.missing, needed[at]) {
+			return needed[at]
 		}
-		for _, text := range found.texts {
-			if importsBundleModule(text, missing) {
-				return missing
+		imported := importedModules(found.texts[needed[at]])
+		for _, name := range checkpointBundle {
+			if isBundleScript(name) && !slices.Contains(needed, name) && slices.Contains(imported, moduleName(name)) {
+				needed = append(needed, name)
 			}
 		}
 	}
 	return ""
 }
 
-// importsBundleModule reports whether the Python text imports the bundle module at rel by a line
-// that starts with that import. The bundle's files import at the top level; an edited file may
-// import inside a function or a condition, so an indented line counts too.
-func importsBundleModule(text []byte, rel string) bool {
-	module := strings.TrimSuffix(path.Base(rel), path.Ext(rel))
-	return regexp.MustCompile(`(?m)^[ \t]*(?:from|import)[ \t]+` + regexp.QuoteMeta(module) + `\b`).Match(text)
+// moduleName returns the name a Python file imports the bundle file at rel by.
+func moduleName(rel string) string {
+	return strings.TrimSuffix(path.Base(rel), path.Ext(rel))
+}
+
+// pythonImport matches one import statement: the module after "from", or the list after "import".
+// A statement starts a line, or follows a colon or a semicolon.
+var pythonImport = regexp.MustCompile(`(?m)(?:^|[;:])[ \t]*(?:from[ \t]+(\w+)|import[ \t]+([^;\n]+))`)
+
+// importedModules returns the top-level name of every module the Python text imports, at any
+// indentation. Text in strings and comments is no import. In a text whose string has no end,
+// which Python cannot run either, strings and comments count too.
+func importedModules(text []byte) []string {
+	code, err := cavemansource.PythonCode(string(text))
+	if err != nil {
+		code = string(text)
+	}
+	code = strings.NewReplacer("\r\n", "\n", "\\\r\n", " ", "\\\n", " ").Replace(code)
+	var modules []string
+	for _, statement := range pythonImport.FindAllStringSubmatch(code, -1) {
+		if statement[1] != "" {
+			modules = append(modules, statement[1])
+			continue
+		}
+		for _, entry := range strings.Split(statement[2], ",") {
+			if words := strings.Fields(entry); len(words) > 0 {
+				name, _, _ := strings.Cut(words[0], ".")
+				modules = append(modules, name)
+			}
+		}
+	}
+	return modules
 }
 
 // checkpointFilesPresent reports whether the repository holds every file its checkpoint jobs run:
-// the launcher, the policy, checkpoint.py, common.py and each module one of its Python files
+// the launcher, the policy, checkpoint.py, common.py and each module these two reach by their
 // imports. A pair from before the split imports none, so it counts as whole without them. A bundle
 // file that is no regular file counts as absent. One that cannot be read fails the check.
 func checkpointFilesPresent(ctx context.Context, root string) bool {
-	var found vendoredScripts
+	found := vendoredScripts{texts: map[string][]byte{}}
 	for _, name := range append(slices.Clone(checkpointBundle), checkpointPolicy) {
 		full := filepath.Join(root, filepath.FromSlash(name))
 		info, err := os.Lstat(full)
@@ -160,7 +190,7 @@ func checkpointFilesPresent(ctx context.Context, root string) bool {
 		if err != nil || !exists {
 			return false
 		}
-		found.texts = append(found.texts, text)
+		found.texts[name] = text
 	}
 	return neededMissingScript(found) == ""
 }
