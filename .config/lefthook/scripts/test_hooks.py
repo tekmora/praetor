@@ -650,7 +650,8 @@ class PushedReceipt(unittest.TestCase):
                 mock.patch("checks.run", return_value=b""), \
                 mock.patch("checks.run_full_gate", return_value=False) as gate, \
                 mock.patch("sys.stdout", new_callable=io.StringIO) as output:
-            hooks.check_pushed_snapshot(self.head, self.parent, "strict", ["value.txt"])
+            with hooks.snapshot(self.head) as directory:
+                hooks.check_pushed_snapshot(self.head, self.parent, "strict", ["value.txt"], directory)
             files.assert_called_once()
             modules.assert_called_once()
             self.assertEqual(auxiliary.call_count, 3 if packages else 2)
@@ -711,7 +712,8 @@ class PushedReceipt(unittest.TestCase):
                 mock.patch("hooks.file_checks") as files, \
                 mock.patch("hooks.checkpoint_checks") as checkpoint, \
                 mock.patch("hooks.verified_pushed_receipt") as receipt:
-            hooks.check_pushed_snapshot(self.head, self.parent, "checkpoint", ["value.txt"])
+            with hooks.snapshot(self.head) as directory:
+                hooks.check_pushed_snapshot(self.head, self.parent, "checkpoint", ["value.txt"], directory)
             files.assert_called_once()
             checkpoint.assert_called_once()
             receipt.assert_not_called()
@@ -819,6 +821,98 @@ class PushedReceipt(unittest.TestCase):
         with mock.patch("hooks.snapshot", side_effect=ignored_input):
             self.check_snapshot(reused=False)
 
+    def test_stale_tracking_tip_cannot_hide_new_ref_from_scanner(self):
+        """A usable receipt and stale tracking tip must not suppress the real history scan."""
+        destination = self.repo / ".git/destination.git"
+        self.git("clone", "--bare", "--quiet", ".", str(destination))
+        self.git("--git-dir", str(destination), "update-ref", "refs/heads/main", self.parent)
+        self.git("remote", "add", "origin", str(destination))
+        self.git("update-ref", "refs/remotes/origin/main", self.head)
+        marker_commit = self.head
+        pin_fixture_scanner(self.repo)
+        (self.repo / ".gitleaks.toml").write_text(
+            '[[rules]]\nid="marker"\ndescription="inert test"\nregex="h[e]ad"\n', encoding="utf-8")
+        (self.repo / "value.txt").write_text("parent\n", encoding="utf-8")
+        self.git("add", "go.mod", "tools/go", ".gitleaks.toml", "value.txt")
+        self.git("commit", "-qm", "chore: pin scanner policy")
+        self.head = self.git("rev-parse", "HEAD").decode().strip()
+        self.git("update-ref", "refs/remotes/origin/main", self.head)
+        self.receipt = self.receipt.parent / (self.head + ".json")
+        self.mint()
+        self.check_snapshot(reused=True)
+        (self.repo / ".gitleaks.toml").write_text(
+            '[[rules]]\nid="ignored"\ndescription="inert test"\nregex="unmatched"\n', encoding="utf-8")
+        protocol = f"HEAD {self.head} refs/heads/new {'0' * 40}\n"
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(contextlib.chdir(self.repo))
+            stack.enter_context(mock.patch.dict(os.environ, self.env, clear=True))
+            stack.enter_context(mock.patch("hooks.sys.stdin", io.StringIO(protocol)))
+            stack.enter_context(mock.patch("hooks.praetorctl_path", return_value=str(self.binary)))
+            for name in ("guard", "verify_live_state", "check_private_history", "check_refactor_range",
+                         "check_docstring_range", "check_merge_range", "check_commit_message_range",
+                         "check_signature_range", "check_whitespace_range"):
+                stack.enter_context(mock.patch("hooks." + name))
+            snapshot_check = stack.enter_context(mock.patch("hooks.check_pushed_snapshot"))
+            with self.assertRaisesRegex(HookError, "exited 3"):
+                pre_push("origin")
+            snapshot_check.assert_not_called()
+            # The same marker is now exclusively in the advertised history.
+            self.git("--git-dir", str(destination), "update-ref", "refs/heads/main", marker_commit)
+            scanned = stack.enter_context(mock.patch("hooks.check_outgoing_secrets", wraps=hooks.check_outgoing_secrets))
+            with mock.patch("hooks.sys.stdin", io.StringIO(protocol)):
+                pre_push("origin")
+            scanned.assert_called_once_with(marker_commit, self.head, mock.ANY)
+            snapshot_check.assert_not_called()
+
+    def test_outgoing_secrets_checked_before_empty_diff_or_receipt(self):
+        """A new ref, a fast-forward and a checkpoint with no net diff all need the history check."""
+        for destination, old, base in (("main", self.parent, self.parent), ("new", "0" * 40, None),
+                                       ("checkpoint/test", "0" * 40, self.parent)):
+            protocol = f"HEAD {self.head} refs/heads/{destination} {old}\n"
+            with self.subTest(destination=destination), contextlib.ExitStack() as stack:
+                stack.enter_context(contextlib.chdir(self.repo))
+                stack.enter_context(mock.patch.dict(os.environ, self.env, clear=True))
+                stack.enter_context(mock.patch("hooks.sys.stdin", io.StringIO(protocol)))
+                stack.enter_context(mock.patch("hooks.push_base", return_value=base))
+                for name in ("guard", "verify_live_state", "check_private_history", "check_refactor_range",
+                             "check_docstring_range", "check_merge_range", "check_commit_message_range",
+                             "check_signature_range", "check_whitespace_range", "changed", "paths"):
+                    stack.enter_context(mock.patch("hooks." + name, return_value=[]))
+                scan = stack.enter_context(mock.patch("hooks.check_outgoing_secrets", side_effect=HookError("blocked")))
+                with self.assertRaisesRegex(HookError, "blocked"):
+                    pre_push("origin")
+                scan.assert_called_once_with(None if old == "0" * 40 else old, self.head, mock.ANY)
+
+    def test_multi_ref_before_source_checks(self):
+        """A finding on a later update stops the whole push before any source checks."""
+        protocol = (f"HEAD {self.head} refs/heads/one {self.parent}\n"
+                    f"HEAD {self.head} refs/heads/duplicate {self.parent}\n"
+                    f"HEAD {self.head} refs/heads/two {'0' * 40}\n")
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(contextlib.chdir(self.repo))
+            stack.enter_context(mock.patch.dict(os.environ, self.env, clear=True))
+            stack.enter_context(mock.patch("hooks.sys.stdin", io.StringIO(protocol)))
+            stack.enter_context(mock.patch("hooks.push_base", return_value=self.parent))
+            for name in ("guard", "verify_live_state", "check_private_history", "check_docstring_range",
+                         "check_merge_range", "check_commit_message_range", "check_signature_range",
+                         "check_whitespace_range"):
+                stack.enter_context(mock.patch("hooks." + name))
+            scan = stack.enter_context(mock.patch("hooks.check_outgoing_secrets", side_effect=[None, HookError("blocked")]))
+            source = stack.enter_context(mock.patch("hooks.check_pushed_snapshot"))
+            refactor = stack.enter_context(mock.patch("hooks.check_refactor_range"))
+            with self.assertRaisesRegex(HookError, "blocked"):
+                pre_push("origin")
+            self.assertEqual([call.args[0] for call in scan.call_args_list], [self.parent, None])
+            source.assert_not_called()
+            refactor.assert_not_called()
+            scan.reset_mock(side_effect=True)
+            with mock.patch("hooks.sys.stdin", io.StringIO(protocol)):
+                pre_push("origin")
+            self.assertEqual([call.args[0] for call in scan.call_args_list], [self.parent, None])
+            source.assert_called_once()
+            refactor.assert_called_once_with(self.parent, self.head)
+
+
     def test_pre_push_whitespace_preserves_crlf_and_refuses_trailing_spaces(self):
         """Raw CRLF passes; a space before either LF or CRLF fails before snapshot checks."""
         for content, refused in ((b"clean CRLF\r\n", False),
@@ -836,6 +930,7 @@ class PushedReceipt(unittest.TestCase):
                     stack.enter_context(mock.patch.dict(os.environ, self.env, clear=True))
                     stack.enter_context(mock.patch("hooks.sys.stdin", io.StringIO(protocol)))
                     for name in ("guard", "verify_live_state", "check_private_history",
+                                 "check_outgoing_secrets",
                                  "check_refactor_range", "check_docstring_range", "check_merge_range",
                                  "check_commit_message_range", "check_signature_range"):
                         stack.enter_context(mock.patch("hooks." + name))
@@ -869,14 +964,25 @@ class PushedReceipt(unittest.TestCase):
                     for name in ("guard", "verify_live_state", "check_refactor_range",
                                  "check_docstring_range", "check_merge_range", "check_signature_range"):
                         stack.enter_context(mock.patch("hooks." + name))
+                    scan = stack.enter_context(mock.patch("hooks.check_outgoing_secrets"))
                     private = stack.enter_context(mock.patch("hooks.check_private_history"))
                     messages = stack.enter_context(mock.patch("hooks.check_commit_message_range"))
                     snapshot_check = stack.enter_context(mock.patch("hooks.check_pushed_snapshot"))
                     with self.assertRaisesRegex(HookError, diagnostic):
                         pre_push("origin")
+                    scan.assert_called_once_with(base, head, mock.ANY)
                     private.assert_called_once_with(head, base)
                     messages.assert_called_once_with(base, head, remote="origin")
                     snapshot_check.assert_not_called()
+
+
+def pin_fixture_scanner(repo):
+    """Include the pinned scanner in the pushed snapshot as well as the checkout."""
+    (repo / "go.mod").write_text("module example.test/fixture\n", encoding="utf-8")
+    tools = repo / "tools/go"
+    tools.mkdir(parents=True)
+    for name in ("go.mod", "go.sum"):
+        shutil.copyfile(ROOT / "tools/go" / name, tools / name)
 
 
 class GitHooks(unittest.TestCase):
@@ -907,6 +1013,7 @@ class GitHooks(unittest.TestCase):
             (self.repo / f".config/lefthook/scripts/{self_test}").write_text(
                 'print("fixture hook self-tests passed")\n', newline="\n")
         (self.repo / "README.md").write_text("# Fixture\n", newline="\n")
+        pin_fixture_scanner(self.repo)
         for name, content in initial_files:
             self.write(name, content, stage=False)
         command(self.repo, "git", "add", ".")
@@ -1065,6 +1172,7 @@ class GitHooks(unittest.TestCase):
         command(external, "git", "init", "-q", "-b", "main")
         command(external, "git", "config", "user.name", "External Fixture")
         command(external, "git", "config", "user.email", "external@example.test")
+        pin_fixture_scanner(external)
         if old_topic:
             (external / "README.md").write_text("# Earlier public baseline\n")
             command(external, "git", "add", ".")

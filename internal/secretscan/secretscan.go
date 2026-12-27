@@ -466,31 +466,222 @@ func createTempReportPath() (string, error) {
 }
 
 func runGitleaks(ctx context.Context, opts Options) ([]Finding, error) {
-	reportPath, err := createTempReportPath()
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		if rmErr := os.Remove(reportPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-			return
-		}
-	}()
-
 	scanCtx, cancel := context.WithTimeout(ctx, ScanTimeout)
 	defer cancel()
-
 	head, err := headCommit(scanCtx, opts)
 	if err != nil {
 		return nil, fmt.Errorf("history not scanned, HEAD unresolved: %w", err)
 	}
-	cmdName, cmdArgs := buildGitleaksArgs(opts, reportPath, logOptions(head))
+	return scanLog(scanCtx, opts, logOptions(head), false)
+}
+
+// Outgoing counts findings on every commit introduced by a push, including
+// merge diffs. An empty base scans the entire ancestry of the named head.
+// Neither command diagnostics nor finding fields leave this boundary.
+func Outgoing(ctx context.Context, opts Options, base, head string) (int, error) {
+	if ctx == nil || opts.Run == nil || opts.Dir == "" || !util.ValidGitObjectID(head) ||
+		(base != "" && !util.ValidGitObjectID(base)) {
+		return 0, errors.New("invalid outgoing scan inputs")
+	}
+	env, err := util.WithCommandEnvironmentEntry(ctx, "GIT_NO_REPLACE_OBJECTS", "1")
+	if err != nil {
+		return 0, errors.New("cannot isolate outgoing history")
+	}
+	scanCtx, cancel := context.WithTimeout(env, ScanTimeout)
+	defer cancel()
+	if err := verifyOutgoingEndpoints(scanCtx, opts, base, head); err != nil {
+		return 0, err
+	}
+	scope := head
+	if base != "" {
+		scope = base + ".." + head
+	}
+	if err := verifyOutgoingRange(scanCtx, opts, scope); err != nil {
+		return 0, err
+	}
+	return outgoingLog(scanCtx, opts, scope)
+}
+
+// verifyOutgoingEndpoints rejects blobs and trees that rev-list can silently ignore.
+func verifyOutgoingEndpoints(ctx context.Context, opts Options, base, head string) error {
+	for _, id := range []string{base, head} {
+		if id == "" {
+			continue
+		}
+		kind, err := opts.Run(ctx, opts.Dir, "git", "cat-file", "-t", id)
+		if err != nil || strings.TrimSpace(kind) != "commit" {
+			return errors.New("outgoing endpoint is not a commit")
+		}
+	}
+	return nil
+}
+
+// Gitleaks 8.30.1 logs and discards a failed git log wait. Check the
+// exit of that same process, without running a second patch walk.
+func outgoingLog(scanCtx context.Context, opts Options, scope string) (count int, err error) {
+	trace, err := createTempReportPath()
+	if err != nil {
+		return 0, errors.New("cannot record outgoing traversal")
+	}
+	defer func() {
+		if removeErr := os.Remove(trace); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			count, err = 0, errors.New("cannot clean outgoing traversal record")
+		}
+	}()
+	watched, err := util.WithCommandEnvironmentEntry(scanCtx, "GIT_TRACE2_EVENT", trace)
+	if err != nil {
+		return 0, errors.New("cannot verify outgoing traversal")
+	}
+	// A bare -m inherits log.diffMerges, which may suppress all merge patches.
+	// A path attribute must not hide a text file or transform it before scanning.
+	options := "--full-history --root --no-color --diff-merges=separate --text --no-textconv --no-ext-diff " + scope + " --"
+	findings, err := scanLog(watched, opts, options, true)
+	if err != nil || !successfulPatchWalk(trace, options, opts.Dir) {
+		return 0, errors.New("outgoing scan incomplete")
+	}
+	return len(findings), nil
+}
+
+// successfulPatchWalk joins the command, working tree and exit by Git's session ID.
+// Ignore other Git processes (for instance module metadata lookups).
+func successfulPatchWalk(path, options, dir string) bool {
+	data, err := util.ReadFileLimited(path, 2<<20)
+	if err != nil {
+		return false
+	}
+	return verifyPatchTrace(string(data), options, dir)
+}
+
+type patchEvent struct {
+	Event    string   `json:"event"`
+	ID       string   `json:"sid"`
+	Args     []string `json:"argv"`
+	Code     *int     `json:"code"`
+	Worktree string   `json:"worktree"`
+}
+
+// decode rejects malformed trace records or an absent process identifier.
+func (event *patchEvent) decode(line string) bool {
+	return json.Unmarshal([]byte(line), event) == nil && event.ID != ""
+}
+
+// verifyPatchTrace requires a unique scan with a successful exit in the expected directory.
+func verifyPatchTrace(data, options, dir string) bool {
+	var session, worktree string
+	var completed bool
+	for line := range strings.SplitSeq(strings.TrimSpace(data), "\n") {
+		var event patchEvent
+		if !event.decode(line) {
+			return false
+		}
+		switch {
+		case event.Event == "start" && patchArguments(event.Args, options):
+			if session != "" {
+				return false
+			}
+			session = event.ID
+		case event.Event == "def_repo" && session == event.ID:
+			worktree = event.Worktree
+		case event.Event == "exit" && session == event.ID:
+			completed = cleanPatchExit(event.Code, worktree, dir)
+		}
+	}
+	return completed
+}
+
+// cleanPatchExit checks the actual checkout even when Git resolves a symlink.
+func cleanPatchExit(code *int, worktree, dir string) bool {
+	if code == nil || *code != 0 || !filepath.IsAbs(worktree) {
+		return false
+	}
+	actual, err := os.Stat(worktree)
+	if err != nil {
+		return false
+	}
+	expected, err := os.Stat(dir)
+	return err == nil && os.SameFile(actual, expected)
+}
+
+// patchArguments recognizes the exact log invocation of the pinned scanner.
+func patchArguments(args []string, options string) bool {
+	return len(args) > 3 && args[1] == "-C" && args[2] == "." && strings.Join(args[3:], " ") == "log -p -U0 "+options
+}
+
+// verifyOutgoingRange refuses unresolvable revisions and missing ancestry.
+func verifyOutgoingRange(ctx context.Context, opts Options, scope string) error {
+	// A scanner can return a successful empty report after a failed git log.
+	// Require Git to resolve the actual range first, even for an empty update.
+	roots, err := opts.Run(ctx, opts.Dir, "git", "rev-list", "--count", "--max-parents=0", scope, "--")
+	if err != nil {
+		return errors.New("cannot read outgoing commits")
+	}
+	// In a shallow checkout a grafted boundary looks like a root. A
+	// bounded range above that boundary is still safe to walk.
+	if strings.TrimSpace(roots) != "0" {
+		shallow, err := opts.Run(ctx, opts.Dir, "git", "rev-parse", "--is-shallow-repository")
+		if err != nil || strings.TrimSpace(shallow) != "false" {
+			return errors.New("cannot verify outgoing roots without complete history")
+		}
+	}
+	return nil
+}
+
+// completedOutgoingScan accepts only clean and configured finding exits.
+func completedOutgoingScan(err error) bool {
+	if err == nil {
+		return true
+	}
+	// The runner joins process, timeout, output-limit and cleanup errors.
+	// A finding exit is conclusive only when it is the sole leaf.
+	for range 16 {
+		var joined interface{ Unwrap() []error }
+		if !errors.As(err, &joined) {
+			var exit *exec.ExitError
+			return errors.As(err, &exit) && exit.ExitCode() == 3
+		}
+		children := joined.Unwrap()
+		if len(children) != 1 {
+			return false
+		}
+		err = children[0]
+	}
+	return false
+}
+
+// removeScanReport reports cleanup failures without exposing a local path.
+func removeScanReport(path string, verdict *error) {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		*verdict = errors.Join(*verdict, errors.New("cannot clean scanner report"))
+	}
+}
+
+// scanLog invokes the scanner and parses its bounded report.
+func scanLog(scanCtx context.Context, opts Options, logOpts string, outgoing bool) (findings []Finding, err error) {
+	reportPath, err := createTempReportPath()
+	if err != nil {
+		return nil, err
+	}
+	defer removeScanReport(reportPath, &err)
+
+	cmdName, cmdArgs := buildGitleaksArgs(opts, reportPath, logOpts)
+	if outgoing {
+		// Gitleaks writes even a partial report on failure (exit 1).
+		// Give completed scans with findings a distinct exit status.
+		cmdArgs = append(cmdArgs, "--exit-code=3")
+	}
 	out, runErr := opts.Run(scanCtx, opts.Dir, cmdName, cmdArgs...)
+	if outgoing && !completedOutgoingScan(runErr) {
+		return nil, errors.New("outgoing scan failed")
+	}
 	data, readErr := util.ReadFileLimited(reportPath, maxReportBytes)
 	if readErr != nil {
 		if runErr != nil {
 			return nil, fmt.Errorf("gitleaks scan failed: %w: %s", runErr, out)
 		}
 		return nil, fmt.Errorf("read gitleaks report: %w", readErr)
+	}
+	if outgoing && !strings.HasPrefix(strings.TrimSpace(string(data)), "[") {
+		return nil, errors.New("missing findings array")
 	}
 	return parseReport(data, runErr, out)
 }

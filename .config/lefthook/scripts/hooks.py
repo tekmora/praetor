@@ -224,42 +224,95 @@ def pre_push(remote):
         verify_live_state()
     if not updates:
         print("Push: no new commits (empty input or ref deletion)")
-    checked = set()
+    targets, histories = push_targets(remote, updates)
+    # A single head needs just one export. For distinct heads release each
+    # export immediately so a batch cannot fill the host's temporary storage.
+    if len(histories) > 1:
+        for head, bases in histories.items():
+            with snapshot(head) as directory:
+                for history in bases:
+                    check_outgoing_secrets(history, head, directory)
+        histories.clear()
+    for (head, base, mode), destination in targets.items():
+        with snapshot(head) as directory:
+            for history in histories.pop(head, ()):
+                check_outgoing_secrets(history, head, directory)
+            check_push_target(remote, destination, head, base, mode, directory)
+
+
+def push_targets(remote, updates):
+    """Resolve each destination once before running checks."""
+    targets, histories = {}, {}
     for _, local, destination, old in updates:
         mode = push_check_mode(destination)
-        head = git("rev-parse", "--verify", local + "^{commit}").decode().strip()
+        head = git("--no-replace-objects", "rev-parse", "--verify", local + "^{commit}").decode().strip()
         base = push_base(head, old, remote, mode == "checkpoint")
         if base:
             kind = run(["git", "cat-file", "--batch-check=%(objecttype)"], data=(base + "\n").encode())
             if kind.strip().endswith(b" missing"):
                 print(f"push baseline: {base[:12]}; local status: unavailable; scope: full tree.")
                 base = None
+        history_base = outgoing_base(remote, old)
+        histories.setdefault(head, {})[history_base] = None
         key = (head, base, mode)
-        if key in checked:
-            continue
-        checked.add(key)
-        check_private_history(head, base)
-        names = changed(base, head) if base else paths(git("ls-tree", "-r", "--name-only", "-z", head))
-        # Say what is being scanned and which base produced it. A scope that is wrong because the
-        # base is wrong otherwise surfaces only as whatever the scanner does when handed too much
-        # work -- in #113 that was semgrep-core exhausting the host memlock limit and reporting an
-        # allocation failure, which points at memory, the kernel and semgrep, and never at the
-        # scope. One line here is the difference between a five-minute diagnosis and an hour.
-        print(f"Push scope: {len(names)} file(s) versus "
-              f"{base[:12] if base else 'the full tree'}")
-        check_refactor_range(base, head)
-        check_docstring_range(base, head)
-        check_merge_range(base, head)
-        check_commit_message_range(base, head, remote=remote)
-        check_signature_range(base, head, remote=remote)
-        check_whitespace_range(base, head)
-        if not names:
-            continue
-        check_pushed_snapshot(head, base, mode, names)
-        if mode == "checkpoint":
-            print(f"WIP checkpoint: {destination}; local file/build/race checks passed. "
-                  "Full CI diagnostics remain required; no release receipt issued.")
-        print(f"Push: {head[:12]} checked ({len(names)} changed paths)")
+        targets.setdefault(key, destination)
+    return targets, histories
+
+
+def check_push_target(remote, destination, head, base, mode, directory):
+    """Run source checks only after every outgoing history passed."""
+    check_private_history(head, base)
+    names = changed(base, head) if base else paths(git("ls-tree", "-r", "--name-only", "-z", head))
+    # Say what is being scanned and which base produced it. A scope that is wrong because the
+    # base is wrong otherwise surfaces only as whatever the scanner does when handed too much
+    # work -- in #113 that was semgrep-core exhausting the host memlock limit and reporting an
+    # allocation failure, which points at memory, the kernel and semgrep, and never at the
+    # scope. One line here is the difference between a five-minute diagnosis and an hour.
+    print(f"Push scope: {len(names)} file(s) versus "
+          f"{base[:12] if base else 'the full tree'}")
+    check_refactor_range(base, head)
+    check_docstring_range(base, head)
+    check_merge_range(base, head)
+    check_commit_message_range(base, head, remote=remote)
+    check_signature_range(base, head, remote=remote)
+    check_whitespace_range(base, head)
+    if not names:
+        return
+    check_pushed_snapshot(head, base, mode, names, directory)
+    if mode == "checkpoint":
+        print(f"WIP checkpoint: {destination}; local file/build/race checks passed. "
+              "Full CI diagnostics remain required; no release receipt issued.")
+    print(f"Push: {head[:12]} checked ({len(names)} changed paths)")
+
+
+def outgoing_base(remote, old):
+    """Trust the destination's advertised commits, never local tracking refs."""
+    try:
+        if set(old) == {"0"}:
+            targets = git("remote", "get-url", "--push", "--all", "--", remote).splitlines()
+            if len(targets) != 1:
+                return None
+            advertised = git("ls-remote", "--", os.fsdecode(targets[0]), "HEAD").split()
+            if len(advertised) != 2 or advertised[1] != b"HEAD":
+                return None
+            old = advertised[0].decode("ascii")
+        if not re.fullmatch(r"[a-fA-F0-9]{40}(?:[a-fA-F0-9]{24})?", old):
+            return None
+        return git("--no-replace-objects", "rev-parse", "--verify", old + "^{commit}").decode().strip()
+    except (HookError, UnicodeError):
+        # Lookup errors may name a credential-bearing URL. Scan all ancestry.
+        return None
+
+
+def check_outgoing_secrets(base, head, directory):
+    """Scan all outgoing commits before expensive builds, even with no net change."""
+    args = [praetorctl_path(), "security", "secrets", "--push-head=" + head]
+    if base:
+        args.append("--push-base=" + base)
+    else:
+        print("Outgoing secrets: no verified destination base, checking all ancestors.")
+    args.extend(["--", "go", "tool", "-modfile=tools/go/go.mod", "gitleaks"])
+    run(args, cwd=directory, env=clean_env(), capture=False, timeout=840)
 
 
 def check_refactor_range(base, head):
@@ -767,20 +820,19 @@ def check_commits(base):
           "conflict marker")
 
 
-def check_pushed_snapshot(head, base, mode, names):
+def check_pushed_snapshot(head, base, mode, names, directory):
     """Run file and source checks on the exported pushed head; a verified receipt for it skips only the gate run."""
-    with snapshot(head) as directory:
-        file_checks(directory, names)
-        if mode == "checkpoint":
-            checkpoint_checks(directory, names)
-        else:
-            gated = source_checks(directory, names, base=base,
-                                  receipt_check=lambda packages: verified_pushed_receipt(directory, head, packages))
-            if gated:
-                preserve_receipt(directory, head)
-            if os.environ.get("PRAETOR_HOOK_SANDBOX") == "1":
-                run([sys.executable, ".config/lefthook/scripts/sandbox.py", head], timeout=2400,
-                    capture=False)
+    file_checks(directory, names)
+    if mode == "checkpoint":
+        checkpoint_checks(directory, names)
+    else:
+        gated = source_checks(directory, names, base=base,
+                              receipt_check=lambda packages: verified_pushed_receipt(directory, head, packages))
+        if gated:
+            preserve_receipt(directory, head)
+        if os.environ.get("PRAETOR_HOOK_SANDBOX") == "1":
+            run([sys.executable, ".config/lefthook/scripts/sandbox.py", head], timeout=2400,
+                capture=False)
 
 
 def verified_pushed_receipt(directory, head, packages):
