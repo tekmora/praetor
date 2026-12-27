@@ -495,12 +495,17 @@ GitHub Actions. Without `status_checks_app` the other checks stay unpinned
   pin is missing or sits on another check
   (`TestValidateRepositoryRuleset_StatusContextApps_Negative`). The live comparison reports a pinned
   check as missing, with the id it needs, unless a ruleset or the legacy branch protection requires
-  it from that App (`TestEvaluateBranchProtection_StatusContextApps`).
+  it from that App (`TestEvaluateBranchProtection_StatusContextApps`). Neither audit compares a pin
+  when `adoption.decline` names `branch-ruleset`, or when the effective policy asks for neither
+  linear history nor signed commits. The audit then prints that the ruleset is declined or not
+  required; check the pin on GitHub yourself.
 - **Applying it.** `praetorctl sync` validates an existing `.github/rulesets/main.json` and never
   rewrites it. After changing a pin, remove the file and run `praetorctl sync`, or re-adopt with
-  `--force`. `praetorctl sync --remote` then writes the declared ids to GitHub. It keeps the App of
-  a live check that the manifest does not pin, so clear a pin you removed on GitHub by hand
-  (`TestMergeRuleset_StatusContextApps`).
+  `--force`. Only the first way works when `adoption.decline` names `branch-ruleset`: adoption then
+  leaves the file alone. Use it too when the effective policy asks for neither linear history nor
+  signed commits: `--force` can then keep the old file. `praetorctl sync --remote` then writes the
+  declared ids to GitHub. It keeps the App of a live check that the manifest does not pin, so clear
+  a pin you removed on GitHub by hand (`TestMergeRuleset_StatusContextApps`).
 - **Pinning a check GitHub already requires.** The live audit of the pull request that adds the pin
   fails until GitHub requires the check from that App. Its advice to sync from the default branch
   does not help here, because that branch does not hold the pin yet. Run `praetorctl sync --remote`
@@ -509,10 +514,12 @@ GitHub Actions. Without `status_checks_app` the other checks stay unpinned
   request has landed. With `status_checks_app` declared there, such a sync writes that App back to
   the check.
 - **Where the App has to report.** The pin holds on every branch the main ruleset names, the
-  default branch and each `lts-*` branch. A sync proves that GitHub stored the App, not that the
-  App reports. Look for its check on a pull request to each of these branches first, and on a
-  merge group where the default branch has a merge queue. Otherwise their pull requests wait for a
-  check that never comes, until you take the pin back.
+  default branch and each `lts-*` branch. An `lts` branch that the live ruleset excludes by its own
+  name, say `refs/heads/lts-1`, has no pin: a sync keeps that exclusion, so look for one first. A
+  sync removes an exclusion of the default branch or of the whole pattern `refs/heads/lts-*`. It
+  proves that GitHub stored the App, not that the App reports. Look for its check on a pull request
+  to each of these branches first, and on a merge group where the default branch has a merge queue.
+  Otherwise their pull requests wait for a check that never comes, until you take the pin back.
 
 ### Review mode
 
