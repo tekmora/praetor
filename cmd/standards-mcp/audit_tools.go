@@ -73,7 +73,7 @@ func (s *Server) runAuditGates(ctx context.Context, p auditPaths) *mcp.ToolResul
 			return mcpComposedErrorResult(report.Text())
 		}
 		if adopt.RulesetSkipped(line) {
-			skipped = "; skipped: 1 (branch protection: compared in part, see [SKIP] line)"
+			skipped = "; skipped: 1 (branch protection: not checked in full, see [SKIP] line)"
 			continue
 		}
 		passed++

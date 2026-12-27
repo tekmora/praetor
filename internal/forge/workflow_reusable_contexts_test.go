@@ -305,7 +305,7 @@ func TestReusableCallContexts_PinnedExternalWorkflowRejectsOtherSources(t *testi
 	otherSHACaller := "on:\n  pull_request:\njobs:\n  licence:\n    name: Licence\n" +
 		"    uses: " + PluranoHoristesLicenceAction + "@" + otherSHA + "\n"
 	_, err = reusableContexts(t, map[string]string{"reuse.yml": otherSHACaller})
-	if err == nil || !strings.Contains(err.Error(), "only the engine pin "+PluranoHoristesLicenceWorkflowSHA+" (forge.PluranoHoristesLicenceWorkflowSHA) can be checked offline") {
+	if err == nil || !strings.Contains(err.Error(), "only a commit the engine lists can be checked offline, such as its pin "+PluranoHoristesLicenceWorkflowSHA+" (forge.PluranoHoristesLicenceWorkflowSHA)") {
 		t.Fatalf("horistes at another SHA: err = %v, want offline pin instruction", err)
 	}
 }
@@ -398,7 +398,7 @@ func TestReusableCallContexts_PinnedExternalSecretScanRejectsOtherSources(t *tes
 	otherSHACaller := "on:\n  pull_request:\njobs:\n  secrets:\n    name: Secrets\n" +
 		"    uses: " + PluranoHoristesSecretScanAction + "@" + otherSHA + "\n"
 	_, err := reusableContexts(t, map[string]string{"secrets.yml": otherSHACaller})
-	if err == nil || !strings.Contains(err.Error(), "only the engine pin "+PluranoHoristesSecretScanWorkflowSHA+" (forge.PluranoHoristesSecretScanWorkflowSHA) can be checked offline") {
+	if err == nil || !strings.Contains(err.Error(), "only a commit the engine lists can be checked offline, such as its pin "+PluranoHoristesSecretScanWorkflowSHA+" (forge.PluranoHoristesSecretScanWorkflowSHA)") {
 		t.Fatalf("secret scan at another SHA: err = %v, want offline pin instruction", err)
 	}
 
@@ -489,7 +489,7 @@ func TestReusableCallContexts_PinnedExternalReleasePleaseRejectsOtherSources(t *
 	otherSHACaller := "on:\n  pull_request:\njobs:\n  release:\n    name: Release\n" +
 		"    uses: " + PluranoHoristesReleasePleaseAction + "@" + otherSHA + "\n"
 	_, err := reusableContexts(t, map[string]string{"release.yml": otherSHACaller})
-	if err == nil || !strings.Contains(err.Error(), "only the engine pin "+PluranoHoristesReleasePleaseWorkflowSHA+" (forge.PluranoHoristesReleasePleaseWorkflowSHA) can be checked offline") {
+	if err == nil || !strings.Contains(err.Error(), "only a commit the engine lists can be checked offline, such as its pin "+PluranoHoristesReleasePleaseWorkflowSHA+" (forge.PluranoHoristesReleasePleaseWorkflowSHA)") {
 		t.Fatalf("release please at another SHA: err = %v, want offline pin instruction", err)
 	}
 
@@ -582,7 +582,7 @@ func TestReusableCallContexts_PinnedExternalHookCopyRejectsOtherSources(t *testi
 	otherSHACaller := "on:\n  pull_request:\njobs:\n  hooks:\n    name: Hooks\n" +
 		"    uses: " + PluranoHoristesHookCopyAction + "@" + otherSHA + "\n"
 	_, err := reusableContexts(t, map[string]string{"hooks.yml": otherSHACaller})
-	if err == nil || !strings.Contains(err.Error(), "only the engine pin "+PluranoHoristesHookCopyWorkflowSHA+" (forge.PluranoHoristesHookCopyWorkflowSHA) can be checked offline") {
+	if err == nil || !strings.Contains(err.Error(), "only a commit the engine lists can be checked offline, such as its pin "+PluranoHoristesHookCopyWorkflowSHA+" (forge.PluranoHoristesHookCopyWorkflowSHA)") {
 		t.Fatalf("hook copy at another SHA: err = %v, want offline pin instruction", err)
 	}
 
@@ -719,7 +719,7 @@ func TestReusableCallContexts_PinnedExternalWorkflowCheckRejectsOtherSources(t *
 	otherSHACaller := "on:\n  pull_request:\njobs:\n  workflows:\n    name: Workflows\n" +
 		"    uses: " + PluranoHoristesWorkflowCheckAction + "@" + otherSHA + "\n"
 	_, err := reusableContexts(t, map[string]string{"workflows.yml": otherSHACaller})
-	if err == nil || !strings.Contains(err.Error(), "only the engine pin "+PluranoHoristesWorkflowCheckWorkflowSHA+" (forge.PluranoHoristesWorkflowCheckWorkflowSHA) can be checked offline") {
+	if err == nil || !strings.Contains(err.Error(), "only a commit the engine lists can be checked offline, such as its pin "+PluranoHoristesWorkflowCheckWorkflowSHA+" (forge.PluranoHoristesWorkflowCheckWorkflowSHA)") {
 		t.Fatalf("workflow check at another SHA: err = %v, want offline pin instruction", err)
 	}
 
@@ -792,7 +792,11 @@ func TestEmbeddedWorkflowRefusesNestedCall(t *testing.T) {
 		sha:  rawForgeSHA,
 		yaml: "on: workflow_call\njobs:\n  nested: {uses: ./.github/workflows/licence.yml}\n",
 	}
-	t.Cleanup(func() { delete(knownPinnedExternalWorkflows, action) })
+	reviewedWorkflowCommits[action] = []string{rawForgeSHA}
+	t.Cleanup(func() {
+		delete(knownPinnedExternalWorkflows, action)
+		delete(reviewedWorkflowCommits, action)
+	})
 	_, err := reusableContexts(t, map[string]string{
 		"ci.yml":      "on: pull_request\njobs:\n  lint:\n    uses: " + action + "@" + rawForgeSHA + "\n",
 		"licence.yml": licenceCalled,

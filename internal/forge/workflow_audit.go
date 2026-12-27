@@ -28,6 +28,10 @@ type WorkflowAccess struct {
 	MissingToken string
 }
 
+// noForgeLogin is the reason of a reader that found no token at all. The refusal of a call it could not read for that reason says that the commit is
+// not verified.
+const noForgeLogin = "no forge token: set GITHUB_TOKEN or GH_TOKEN, or sign in with gh"
+
 // Open returns a driver or the reason the read was refused. A temporary login
 // refusal is a skip for live Actions checks, but cannot supply required contexts.
 func (a WorkflowAccess) Open(ctx context.Context) (driver *GitHubDriver, reason string, skipped bool) {
@@ -41,7 +45,7 @@ func (a WorkflowAccess) Open(ctx context.Context) (driver *GitHubDriver, reason 
 		return nil, "forge not read, skipped: gh refused the token read: " + refusal, true
 	case token == "":
 		if a.MissingToken == "" {
-			a.MissingToken = "no forge token: set GITHUB_TOKEN or GH_TOKEN, or sign in with gh"
+			a.MissingToken = noForgeLogin
 		}
 		return nil, a.MissingToken, false
 	default:
@@ -69,8 +73,11 @@ func UseWorkflowReader(open func(context.Context) (*GitHubDriver, string)) {
 }
 
 // WorkflowOfflineError says that the required checks of a repository cannot be told offline: a job calls a workflow at a commit the engine does not
-// hold. A writer refuses. An audit of a committed ruleset takes the checks of that call from the ruleset and compares the rest (UnreadCalls).
-type WorkflowOfflineError struct{ Detail string }
+// list. A writer refuses. An audit of a committed ruleset takes the checks of that call from the ruleset and compares the rest (UnreadCalls).
+type WorkflowOfflineError struct {
+	Detail string
+	call   string // the call without the reason: the audit names it in a line of its own, since nobody reviewed its commit
+}
 
 // Error names the call and why it was not read.
 func (e *WorkflowOfflineError) Error() string { return e.Detail }
@@ -79,13 +86,14 @@ func (e *WorkflowOfflineError) Error() string { return e.Detail }
 // the ruleset requires under the calling job's name ("<caller> / ..."). They are the only part taken from the file: every other part is rendered as
 // always and compared by ValidateRepositoryRuleset. One value serves one comparison.
 type UnreadCalls struct {
-	committed []string     // status contexts the committed ruleset requires
-	taken     []string     // those accepted without a comparison
-	refusals  []string     // one per call not read
-	unmatched []string     // calling jobs under whose name the ruleset requires nothing
-	outside   []string     // checks required under the name of a call not read in a workflow a merge queue leaves out
-	unasked   []string     // one per such call
-	audit     *UnreadCalls // on a probe, the value it reports to
+	committed  []string     // status contexts the committed ruleset requires
+	taken      []string     // those accepted without a comparison
+	refusals   []string     // one per call not read
+	unmatched  []string     // calling jobs under whose name the ruleset requires nothing
+	unverified []string     // calls not read whose commit nobody reviewed
+	outside    []string     // checks required under the name of a call not read in a workflow a merge queue leaves out
+	unasked    []string     // one per such call
+	audit      *UnreadCalls // on a probe, the value it reports to
 }
 
 // NewUnreadCalls reads the checks of the committed ruleset. A document that cannot be read requires none, and Validate then refuses it.
@@ -105,7 +113,8 @@ func WithUnreadCalls(unread *UnreadCalls) ContextOption {
 // take returns, for a call refused offline, the committed checks under each job that makes it; on a probe it returns none and reports them to the
 // audit. Any other error stays an error.
 func (u *UnreadCalls) take(callers []string, refusal error) ([]string, error) {
-	if _, offline := errors.AsType[*WorkflowOfflineError](refusal); u == nil || !offline {
+	unread, offline := errors.AsType[*WorkflowOfflineError](refusal)
+	if u == nil || !offline {
 		return nil, refusal
 	}
 	var found, unmatched []string
@@ -118,22 +127,33 @@ func (u *UnreadCalls) take(callers []string, refusal error) ([]string, error) {
 		found = appendNewContexts(found, under)
 	}
 	if u.audit != nil {
-		u.audit.leaveOut(found, refusal)
+		u.audit.leaveOut(found, unread)
 		return nil, nil
 	}
+	u.unverified = appendNewContexts(u.unverified, []string{unread.call})
 	u.refusals = appendNewContexts(u.refusals, []string{refusal.Error()})
 	u.unmatched = appendNewContexts(u.unmatched, unmatched)
 	u.taken = appendNewContexts(u.taken, found)
 	return found, nil
 }
 
-// leaveOut records the checks the ruleset requires under the name of a call not read in a workflow a merge queue leaves out, if there are any.
-func (u *UnreadCalls) leaveOut(checks []string, refusal error) {
+// leaveOut names a call not read in a workflow a merge queue leaves out, and records the checks the ruleset requires under its name, if there are any.
+func (u *UnreadCalls) leaveOut(checks []string, call *WorkflowOfflineError) {
+	u.unverified = appendNewContexts(u.unverified, []string{call.call})
 	if len(checks) == 0 {
 		return
 	}
 	u.outside = appendNewContexts(u.outside, checks)
-	u.unasked = appendNewContexts(u.unasked, []string{refusal.Error()})
+	u.unasked = appendNewContexts(u.unasked, []string{call.Error()})
+}
+
+// NotVerified names the calls not read, each at a commit nobody reviewed, "" when there is none. It is a line of its own beside NotCompared: an
+// offline audit passes such a call, and cannot tell its commit from one of a fork.
+func (u *UnreadCalls) NotVerified() string {
+	if u == nil || len(u.unverified) == 0 {
+		return ""
+	}
+	return commitNotVerified + ": " + strings.Join(u.unverified, "; ")
 }
 
 // probe is for the walk over the workflows a merge queue leaves out, whose checks become findings. A call not read gives none there: the checks
@@ -224,7 +244,7 @@ type calleeResult struct {
 }
 
 // WithWorkflowAudit shares verified callees across the checks of one audit. The opener
-// supplies a driver or a refusal only when a known workflow differs from its engine pin.
+// supplies a driver or a refusal only when a call of a known workflow is at a commit the engine does not list.
 // A nil opener keeps the audit offline.
 func WithWorkflowAudit(ctx context.Context, open func(context.Context) (*GitHubDriver, string)) context.Context {
 	if open == nil {
@@ -249,7 +269,7 @@ func offlineWorkflowReason(pin util.PinnedAction, reason string) string {
 	if !known {
 		return reason
 	}
-	return fmt.Sprintf("%s; only the engine pin %s (%s) can be checked offline", reason, entry.sha, entry.pinName)
+	return fmt.Sprintf("%s; only a commit the engine lists can be checked offline, such as its pin %s (%s)", reason, entry.sha, entry.pinName)
 }
 
 // auditCalledWorkflows binds lookups to the discovery deadline, including committed workflows.

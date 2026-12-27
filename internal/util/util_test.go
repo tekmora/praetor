@@ -3,6 +3,7 @@ package util
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1302,9 +1303,98 @@ func writeGHStub(t *testing.T, script string) {
 	t.Setenv("GH_TOKEN", "")
 }
 
+// TestResolveAuthTokenRefusal_LookupThatNeverAnswered: a gh that is not installed is no login; one that cannot start and one that gives no answer in
+// time are failed lookups.
+func TestResolveAuthTokenRefusal_LookupThatNeverAnswered(t *testing.T) {
+	if os.PathSeparator == '\\' {
+		t.Skip("POSIX shell stub required")
+	}
+	const failed = "gh could not be run or did not answer: "
+	t.Run("not installed", func(t *testing.T) {
+		writeGHStub(t, "")
+		if err := os.Remove(filepath.Join(os.Getenv("PATH"), "gh")); err != nil {
+			t.Fatal(err)
+		}
+		if token, refusal := ResolveAuthTokenRefusal(t.Context(), ""); token != "" || refusal != "" {
+			t.Fatalf("token %q refusal %q, want neither", token, refusal)
+		}
+	})
+	t.Run("cannot start", func(t *testing.T) {
+		writeGHStub(t, "#!/no/such/interpreter\n")
+		if token, refusal := ResolveAuthTokenRefusal(t.Context(), ""); token != "" || !strings.HasPrefix(refusal, failed) {
+			t.Fatalf("token %q refusal %q, want a failed lookup", token, refusal)
+		}
+	})
+	t.Run("two errors stay one line", func(t *testing.T) {
+		joined := errors.Join(context.DeadlineExceeded, errors.New("wait: gone"))
+		if got := lookupRefusal(joined, nil); got != failed+"context deadline exceeded; wait: gone" {
+			t.Fatalf("refusal %q", got)
+		}
+	})
+	t.Run("no answer in time", func(t *testing.T) {
+		writeGHStub(t, "#!/bin/sh\nwhile :; do :; done\n")
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		if token, refusal := ResolveAuthTokenRefusal(ctx, ""); token != "" || !strings.HasSuffix(refusal, "; "+context.DeadlineExceeded.Error()) {
+			t.Fatalf("token %q refusal %q, want a failed lookup that names the deadline", token, refusal)
+		}
+	})
+}
+
+// TestResolveAuthTokenRefusal_NoLoginWhileTheOutputIsOpen: gh says it has no login and exits 1, and a process it started
+// keeps the output open. A deadline that passes meanwhile makes it a failed lookup. Without one gh has answered.
+func TestResolveAuthTokenRefusal_NoLoginWhileTheOutputIsOpen(t *testing.T) {
+	if os.PathSeparator == '\\' {
+		t.Skip("POSIX shell stub required")
+	}
+	stub := func(seconds string) {
+		writeGHStub(t, "#!/bin/sh\n/bin/sleep "+seconds+" &\necho '"+ghNoLogin+" found for github.com' >&2\nexit 1\n")
+	}
+	t.Run("past the deadline", func(t *testing.T) {
+		stub("1")
+		ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+		defer cancel()
+		// A slow host may end the shell itself at the deadline: the parts around it differ then, the deadline is named all the same.
+		if token, refusal := ResolveAuthTokenRefusal(ctx, ""); token != "" || !strings.Contains(refusal, "; "+context.DeadlineExceeded.Error()) {
+			t.Fatalf("token %q refusal %q, want a failed lookup that names the deadline", token, refusal)
+		}
+	})
+	t.Run("with time left", func(t *testing.T) {
+		stub("10")
+		if token, refusal := ResolveAuthTokenRefusal(t.Context(), ""); token != "" || refusal != "" {
+			t.Fatalf("token %q refusal %q, want neither", token, refusal)
+		}
+	})
+}
+
+// TestLookupRefusal_NoLoginIsTheWholeError: an exit 1 that says ghNoLogin is no login by itself, also behind the
+// one-part join of the command runner, and a failed lookup beside any second error.
+func TestLookupRefusal_NoLoginIsTheWholeError(t *testing.T) {
+	if os.PathSeparator == '\\' {
+		t.Skip("POSIX shell stub required")
+	}
+	exit := exec.CommandContext(t.Context(), "/bin/sh", "-c", "exit 1").Run()
+	said := []byte(ghNoLogin + " found for github.com\n")
+	for _, alone := range []error{exit, errors.Join(exit), errors.Join(errors.Join(exit, nil), nil)} {
+		if got := lookupRefusal(alone, said); got != "" {
+			t.Errorf("exit alone: refusal %q, want none", got)
+		}
+	}
+	for _, second := range []error{context.DeadlineExceeded, context.Canceled, &OutputLimitError{Limit: 1}, errors.New("kill: refused")} {
+		for _, joined := range []error{errors.Join(exit, second), errors.Join(second, exit), fmt.Errorf("%w: %w", second, exit)} {
+			got := lookupRefusal(joined, said)
+			if !strings.Contains(got, second.Error()) || !strings.HasSuffix(got, "; it said: "+ghNoLogin+" found for github.com") {
+				t.Errorf("beside %v: refusal %q, want one that names it and what gh said", second, got)
+			}
+		}
+	}
+}
+
 // Positive, negative and boundary: a gh that exits 75 (EX_TEMPFAIL) is a refusal named by its
 // first standard error line, returned at once rather than after the deadline; a gh that exits
-// 75 silently still names the exit; any other failure is no refusal; a token wins.
+// 75 silently still names the exit. Every other failure is a refusal too, a silent one, one
+// ended by a signal, a gh that cannot start and an exit 0 without a token included, unless
+// gh says it has no login; a token wins.
 func TestResolveAuthTokenRefusal_TempFailNamesTheReason(t *testing.T) {
 	if os.PathSeparator == '\\' {
 		t.Skip("POSIX shell stub required")
@@ -1314,7 +1404,16 @@ func TestResolveAuthTokenRefusal_TempFailNamesTheReason(t *testing.T) {
 	}{
 		{"guard refusal", "#!/bin/sh\necho '" + keyringRefusalLine + "' >&2\necho second line >&2\nexit 75\n", "", keyringRefusalLine},
 		{"silent temporary failure", "#!/bin/sh\nexit 75\n", "", "gh exited 75 (temporary failure) and named no reason"},
-		{"other failure", "#!/bin/sh\necho 'not logged in' >&2\nexit 1\n", "", ""},
+		{"no login", "#!/bin/sh\necho 'no oauth token found for github.com' >&2\nexit 1\n", "", ""},
+		{"no login behind a notice", "#!/bin/sh\necho 'notice' >&2\necho 'no oauth token found for github.com' >&2\nexit 1\n", "", ""},
+		{"expired token", "#!/bin/sh\necho 'the token for github.com has expired' >&2\nexit 1\n", "", "the token for github.com has expired"},
+		{"silent failure", "#!/bin/sh\nexit 1\n", "", "gh exited 1 and named no reason"},
+		{"other status", "#!/bin/sh\necho 'boom' >&2\nexit 2\n", "", "boom"},
+		{"other status, silent", "#!/bin/sh\nexit 4\n", "", "gh exited 4 and named no reason"},
+		{"no login said with another status", "#!/bin/sh\necho 'no oauth token found for github.com' >&2\nexit 2\n", "", "no oauth token found for github.com"},
+		{"ended by a signal", "#!/bin/sh\nkill -9 $$\n", "", "gh ended without an exit status (signal: killed) and named no reason"},
+		{"exit 0 without output", "#!/bin/sh\nexit 0\n", "", "gh exited 0 and printed no token"},
+		{"exit 0 with blank output", "#!/bin/sh\nprintf '  \\n\\n'\n", "", "gh exited 0 and printed no token"},
 		{"token", "#!/bin/sh\necho gh-cli-token\n", "gh-cli-token", ""},
 	}
 	for _, tc := range cases {
