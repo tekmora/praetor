@@ -338,6 +338,8 @@ func TestCheckpointFilesPresent_NeedsWhatTheScriptsImport(t *testing.T) {
 	split := maps.Clone(older)
 	split[checkpointCommon] = "from common_tools import HookError\n"
 	split[checkpointCommonTools] = "import os\n"
+	directory := maps.Clone(older)
+	directory[checkpointTree+"/inside.txt"] = "makes the module path a directory\n"
 	without := func(files map[string]string, rel string) map[string]string {
 		rest := maps.Clone(files)
 		delete(rest, rel)
@@ -349,6 +351,7 @@ func TestCheckpointFilesPresent_NeedsWhatTheScriptsImport(t *testing.T) {
 	}{
 		"older pair":                 {older, true},
 		"split set":                  {split, true},
+		"directory as a module":      {directory, false},
 		"imported module missing":    {without(split, checkpointCommonTools), false},
 		"older pair without helper":  {without(older, checkpointCommon), false},
 		"older pair without script":  {without(older, checkpointScript), false},
@@ -362,13 +365,5 @@ func TestCheckpointFilesPresent_NeedsWhatTheScriptsImport(t *testing.T) {
 				t.Errorf("present = %v, want %v", got, tc.want)
 			}
 		})
-	}
-	session := checkpointSession(t, "")
-	placeBundleFiles(t, session, older)
-	if err := os.Mkdir(filepath.Join(session.repoPath, filepath.FromSlash(checkpointTree)), 0o750); err != nil {
-		t.Fatal(err)
-	}
-	if checkpointFilesPresent(t.Context(), session.repoPath) {
-		t.Error("a directory in place of a module passes, want a refusal")
 	}
 }

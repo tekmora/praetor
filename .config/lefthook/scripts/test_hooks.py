@@ -252,7 +252,7 @@ def replaced_tree_kill(system_root=SYSTEM_ROOT, tree=None, error=None, path_pref
     """Run a hook step where no process group exists and SystemRoot names the system folder.
 
     The sleeping test child (sys.executable) starts for real so the direct kill underneath
-    reaps it; every other process start common._start is asked for is recorded in requested and
+    reaps it; every other process start common_process._start is asked for is recorded in requested and
     answered with tree wrapped in _TreePopenDouble (or error), so Popen.__exit__ is exercised
     faithfully and a planted PATH entry never runs.
     """
@@ -285,7 +285,7 @@ def replaced_tree_kill(system_root=SYSTEM_ROOT, tree=None, error=None, path_pref
 class _WithoutProcessGroup:
     """``os`` as Windows presents it: everything except ``killpg``.
 
-    common._kill_bounded selects its branch on ``hasattr(os, "killpg")``, so this makes the
+    common_process._kill_bounded selects its branch on ``hasattr(os, "killpg")``, so this makes the
     non-POSIX branch reachable from a POSIX host instead of leaving it to the one platform
     that cannot run the rest of this suite yet.
     """
