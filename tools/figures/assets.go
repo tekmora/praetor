@@ -228,6 +228,9 @@ var priorDigests = map[string]string{
 	"9b6023d769b0afa2e157ce58412390aab9e45c5418c97e7bd00a41bf2f8c112f": Directory + "/third_party/interfig/VENDOR.md",
 	// astro.mjs while the setup hook tested the promise of resolveLockedPlayer for being there.
 	"3ee224e817ef4ac89bfa8234a02284392746fcbd2063acfaf9c05277a4ba7dfd": Directory + "/astro.mjs",
+	// mkdocs_hook.py while _build_assets used global assignment and redirect_request took six
+	// positional arguments (ruff PLW0603, PLR0917).
+	"9b0dd3b173f21786a2bb929ec3a62160392685d10f388d6164ca916484625547": Directory + "/mkdocs_hook.py",
 }
 
 //go:embed core.mjs checks.mjs build.mjs types.ts third_party/interfig/vendor.json third_party/interfig/VENDOR.md third_party/interfig/upstream/LICENSE third_party/interfig/upstream/src/svg.ts third_party/interfig/upstream/src/geometry.ts third_party/interfig/upstream/src/model.ts figures.css mkdocs_hook.py astro.mjs serve.mjs eslint.figures.mjs README.md
