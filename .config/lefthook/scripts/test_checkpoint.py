@@ -323,7 +323,10 @@ class CheckpointAdapterTests(unittest.TestCase):
 class CheckpointTests(unittest.TestCase):
     def setUp(self):
         # The grants in these tests are counted with this reserve, on every platform.
-        self.enterContext(patched("common", "CHECKPOINT_GRACE", 0.05))
+        # enterContext needs Python 3.11; the scripts support 3.10.
+        grace = patched("common", "CHECKPOINT_GRACE", 0.05)
+        grace.__enter__()
+        self.addCleanup(grace.__exit__, None, None, None)
         self.temp = tempfile.TemporaryDirectory(prefix="praetor-checkpoint-")
         self.root = Path(self.temp.name)
         self.external_paths = []

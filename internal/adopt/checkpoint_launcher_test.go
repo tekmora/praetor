@@ -154,7 +154,7 @@ func TestVendoredHelper_OlderOneStopsANewEvaluator(t *testing.T) {
 	if err == nil || ready {
 		t.Fatalf("ready=%v err=%v, want a refusal", ready, err)
 	}
-	for _, want := range []string{checkpointScript + " is missing", "the kept " + checkpointCommon, "restore both"} {
+	for _, want := range []string{checkpointScript + " is missing", "the kept " + checkpointCommon, "restore the checkpoint scripts and their modules"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q lacks %q", err, want)
 		}
@@ -218,10 +218,14 @@ func checkPreservedPair(t *testing.T, session *adoptSession, kept map[string]str
 	if ready, err := reconcileCheckpointBundle(t.Context(), session, true); !ready || err != nil {
 		t.Fatalf("complete pair: ready=%v err=%v", ready, err)
 	}
-	if len(session.report.Warnings) != 1 || !hasWarningContaining(session.report, "checkpoint.py and common.py") {
+	if len(session.report.Warnings) != 1 || !hasWarningContaining(session.report, "Kept the checkpoint scripts together") {
 		t.Errorf("want one pair status note, got %q", session.report.Warnings)
 	}
 	for name, text := range kept {
+		source := mustRead(t, filepath.Join(session.opts.LockSourceRoot, filepath.FromSlash(name)))
+		if edited := text != source; hasWarningContaining(session.report, name) != edited {
+			t.Errorf("%s: edited=%t, note %q", name, edited, session.report.Warnings)
+		}
 		if got := mustRead(t, filepath.Join(session.repoPath, name)); got != text {
 			t.Errorf("changed %s", name)
 		}

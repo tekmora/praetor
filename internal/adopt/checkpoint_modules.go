@@ -102,9 +102,10 @@ func vendoredHelperFits(ctx context.Context, s *adoptSession, sources []checkpoi
 	}
 	if missing := neededMissingScript(found); missing != "" {
 		return nil, fmt.Errorf("%s is missing, and the kept %s differs from the verified source: "+
-			"restore both scripts from the same reviewed checkout, then adopt again", missing, found.other[0])
+			"restore the checkpoint scripts and their modules from the same reviewed checkout, then adopt again", missing, found.other[0])
 	}
-	s.report.addWarning("Kept checkpoint.py and common.py together. The pair differs from the verified source.")
+	s.report.addWarning("Kept the checkpoint scripts together. These differ from the verified source: %s.",
+		strings.Join(found.other, ", "))
 	return slices.DeleteFunc(slices.Clone(sources), func(source checkpointSource) bool {
 		return isBundleScript(source.path)
 	}), nil
