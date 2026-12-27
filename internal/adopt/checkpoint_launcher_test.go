@@ -26,7 +26,7 @@ func TestCheckpointLauncher_Positive_InstalledWithTheBundle(t *testing.T) {
 	if got := mustRead(t, installed); got != checkpointFixtureTexts[checkpointLauncher] {
 		t.Fatalf("installed launcher = %q, want the source's", got)
 	}
-	if !checkpointFilesPresent(session.repoPath) {
+	if !checkpointFilesPresent(t.Context(), session.repoPath) {
 		t.Fatal("a complete bundle is not reported present")
 	}
 	mustWrite(t, installed, crlfText(checkpointFixtureTexts[checkpointLauncher]))
@@ -36,7 +36,7 @@ func TestCheckpointLauncher_Positive_InstalledWithTheBundle(t *testing.T) {
 	if err := os.Remove(installed); err != nil {
 		t.Fatal(err)
 	}
-	if checkpointFilesPresent(session.repoPath) {
+	if checkpointFilesPresent(t.Context(), session.repoPath) {
 		t.Fatal("a bundle without its launcher is reported present, so jobs that call it would be activated")
 	}
 }
@@ -154,7 +154,7 @@ func TestVendoredHelper_OlderOneStopsANewEvaluator(t *testing.T) {
 	if err == nil || ready {
 		t.Fatalf("ready=%v err=%v, want a refusal", ready, err)
 	}
-	for _, want := range []string{checkpointScript + " is missing", "the kept " + checkpointCommon, "restore both"} {
+	for _, want := range []string{checkpointScript + " is missing", "the kept " + checkpointCommon, "restore the checkpoint scripts and their modules"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q lacks %q", err, want)
 		}
@@ -218,10 +218,14 @@ func checkPreservedPair(t *testing.T, session *adoptSession, kept map[string]str
 	if ready, err := reconcileCheckpointBundle(t.Context(), session, true); !ready || err != nil {
 		t.Fatalf("complete pair: ready=%v err=%v", ready, err)
 	}
-	if len(session.report.Warnings) != 1 || !hasWarningContaining(session.report, "checkpoint.py and common.py") {
+	if len(session.report.Warnings) != 1 || !hasWarningContaining(session.report, "Kept the checkpoint scripts together") {
 		t.Errorf("want one pair status note, got %q", session.report.Warnings)
 	}
 	for name, text := range kept {
+		source := mustRead(t, filepath.Join(session.opts.LockSourceRoot, filepath.FromSlash(name)))
+		if edited := text != source; hasWarningContaining(session.report, name) != edited {
+			t.Errorf("%s: edited=%t, note %q", name, edited, session.report.Warnings)
+		}
 		if got := mustRead(t, filepath.Join(session.repoPath, name)); got != text {
 			t.Errorf("changed %s", name)
 		}
@@ -248,7 +252,18 @@ func TestVendoredHelper_UnreadablePair(t *testing.T) {
 	}
 }
 
-// Complete a verified half and preserve a complete older pair.
+// assertFilesKept reports each file below root whose text is no longer the one in kept.
+func assertFilesKept(t *testing.T, root string, kept map[string]string) {
+	t.Helper()
+	for file, text := range kept {
+		if got := mustRead(t, filepath.Join(root, filepath.FromSlash(file))); got != text {
+			t.Errorf("the vendored %s was replaced", file)
+		}
+	}
+}
+
+// Complete a verified half and preserve a complete older pair, which gets the launcher and no
+// module: its scripts import none, and a module of another version beside them would be a mix.
 func TestVendoredHelper_FittingOnesAreCompleted(t *testing.T) {
 	script, helper := checkpointFixtureTexts[checkpointScript]+olderBundleText, checkpointFixtureTexts[checkpointCommon]
 	for name, kept := range map[string]map[string]string{
@@ -262,13 +277,13 @@ func TestVendoredHelper_FittingOnesAreCompleted(t *testing.T) {
 			if ready, err := reconcileCheckpointBundle(t.Context(), session, true); err != nil || !ready {
 				t.Fatalf("ready=%v err=%v", ready, err)
 			}
-			for file, text := range kept {
-				if got := mustRead(t, filepath.Join(session.repoPath, filepath.FromSlash(file))); got != text {
-					t.Errorf("the vendored %s was replaced", file)
-				}
+			assertFilesKept(t, session.repoPath, kept)
+			var want []string
+			if name == "older pair" {
+				want = checkpointModulePaths()
 			}
-			if got := missingBundleFiles(session, checkpointBundle...); len(got) != 0 {
-				t.Errorf("not installed: %q", got)
+			if got := missingBundleFiles(session, checkpointBundle...); !slices.Equal(got, want) {
+				t.Errorf("not installed: %q, want %q", got, want)
 			}
 		})
 	}

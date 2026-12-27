@@ -447,6 +447,34 @@ func skipPythonString(text string, start int) (int, error) {
 	return end + width, nil
 }
 
+// PythonCode returns the Python text with every string literal emptied and every comment removed,
+// so a search over the result finds code only. Line breaks outside strings stay. A string without
+// an end is an error.
+func PythonCode(text string) (string, error) {
+	var out strings.Builder
+	for index := 0; index < len(text); {
+		switch {
+		case pythonStringAt(text, index):
+			end, err := skipPythonString(text, index)
+			if err != nil {
+				return "", err
+			}
+			out.WriteString(`""`)
+			index = end
+		case text[index] == '#':
+			length := strings.IndexByte(text[index:], '\n')
+			if length < 0 {
+				return out.String(), nil
+			}
+			index += length
+		default:
+			out.WriteByte(text[index])
+			index++
+		}
+	}
+	return out.String(), nil
+}
+
 func pythonStringDelimiter(text string, index int) (byte, int, error) {
 	if index >= len(text) || (text[index] != '\'' && text[index] != '"') {
 		return 0, 0, errors.New("expected Python string literal")

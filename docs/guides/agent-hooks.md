@@ -110,7 +110,7 @@ What this means in practice:
   `test_registered_file_guard_matches_the_checkout_by_identity_not_spelling` in
   `scripts/test_checkpoint_hooks.py`).
 
-When `lefthook` is missing from `PATH`, the command guard and checkpoint adapter refuse the call with exit 2 and name the missing tool: `Praetor: lefthook not found on PATH`. The diagnostic includes `Restore: go -C <repo>/tools/lefthook install github.com/evilmartians/lefthook/v2` and `read-back: lefthook version`; the install uses the pin in `tools/lefthook/go.mod`. If that pin file is absent, the diagnostic names the file to inspect instead. The shared diagnostic lives in `.config/lefthook/scripts/common.py`; `scripts/test_checkpoint_hooks.py` exercises an empty `PATH` and a successful stub.
+When `lefthook` is missing from `PATH`, the command guard and checkpoint adapter refuse the call with exit 2 and name the missing tool: `Praetor: lefthook not found on PATH`. The diagnostic includes `Restore: go -C <repo>/tools/lefthook install github.com/evilmartians/lefthook/v2` and `read-back: lefthook version`; the install uses the pin in `tools/lefthook/go.mod`. If that pin file is absent, the diagnostic names the file to inspect instead. The shared diagnostic lives in `.config/lefthook/scripts/common_tools.py`; `scripts/test_checkpoint_hooks.py` exercises an empty `PATH` and a successful stub.
 
 ## Claude Code cloud sessions
 
@@ -1961,7 +1961,7 @@ stop check runs, and no separate switch exists. Fixtures for every case and clie
 `internal/agenthook/stop_question_test.go`.
 
 The Go post-tool and stop hooks reuse the Python adapter's session recorder through
-`checkpoint.py --prepare-session`. The shared helpers in `common.py` hash the
+`checkpoint.py --prepare-session`. The shared helpers in `common_session.py` hash the
 payload's session ID to the first 16 hexadecimal SHA-256 characters, record touched
 linked worktrees under the Git common directory (one marker file each, and a bounded
 JSON list for earlier releases), and return only that hash. Go passes it as `PRAETOR_CHECKPOINT_SESSION`

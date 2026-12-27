@@ -83,15 +83,16 @@ func TestCheckpointBundle_HISS08_Negative(t *testing.T) {
 	assertKillpgViolation(t, report.Violations, 117)
 }
 
-// TestCheckpointBundle_HISS08_Boundary proves the repository's own common.py scanned directly
+// TestCheckpointBundle_HISS08_Boundary proves the repository's own common_process.py, which holds the
+// guarded group signal, scanned directly
 // passes HISS-08 without violations.
 func TestCheckpointBundle_HISS08_Boundary(t *testing.T) {
-	data, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(checkpointCommon)))
+	data, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(checkpointCommonProcess)))
 	if err != nil {
-		t.Fatalf("read %s: %v", checkpointCommon, err)
+		t.Fatalf("read %s: %v", checkpointCommonProcess, err)
 	}
 	root := t.TempDir()
-	mustWrite(t, filepath.Join(root, filepath.FromSlash(checkpointCommon)), string(data))
+	mustWrite(t, filepath.Join(root, filepath.FromSlash(checkpointCommonProcess)), string(data))
 	report, err := hiss.Scan(t.Context(), root, hiss.ScanOptions{})
 	if err != nil {
 		t.Fatalf("scan: %v", err)

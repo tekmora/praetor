@@ -19,7 +19,7 @@ import (
 // parentDeathEnv gives the helper's command the parent-death signal praetor gives it.
 const parentDeathEnv = "PRAETOR_COMMAND_PARENT_DEATH=1"
 
-// A supervisor such as .config/lefthook/scripts/common.py used to end praetor with SIGKILL on
+// A supervisor such as .config/lefthook/scripts/common_process.py used to end praetor with SIGKILL on
 // praetor's process group. Nothing can catch or forward that signal, and the command's group
 // of its own is not in praetor's, so the command used to run on after praetor died.
 func TestRunCommand_Positive_KilledParentGroupEndsCommand(t *testing.T) {

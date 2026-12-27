@@ -128,7 +128,7 @@ const (
 	hostedGateDraftReady  = "It runs when the pull request is marked ready for review."
 	// HostedGateDraftMessage is the message of the draft step's error annotation and its step
 	// summary line. The checkpoint planner reads a failed check carrying exactly this title and
-	// message on a draft as draft pending (.config/lefthook/scripts/checkpoint.py).
+	// message on a draft as draft pending (.config/lefthook/scripts/checkpoint_publication.py).
 	HostedGateDraftMessage = hostedGateDraftReason + " " + hostedGateDraftReady
 	// The three lines of the draft step's script.
 	hostedGateDraftAnnotate = `echo "::error title=$TITLE::$MESSAGE"`

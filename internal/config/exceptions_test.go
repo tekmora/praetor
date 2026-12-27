@@ -1252,7 +1252,7 @@ func TestValidateExceptionsSemgrepSubprocessAudit(t *testing.T) {
 	today := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
 	valid := Exception{
 		Rule:     ExceptionRuleSemgrepSubprocessAudit,
-		Path:     ".config/lefthook/scripts/common.py",
+		Path:     ".config/lefthook/scripts/common_process.py",
 		Reason:   "the hook scripts' one process start carries the dated suppression",
 		Category: "D",
 		Entered:  "2026-12-24",
@@ -1269,7 +1269,7 @@ func TestValidateExceptionsSemgrepSubprocessAudit(t *testing.T) {
 	}
 
 	globbed := valid
-	globbed.Path, globbed.Glob = "", "**/common.py"
+	globbed.Path, globbed.Glob = "", "**/common_process.py"
 	if err := ValidateExceptions([]Exception{globbed}, today); err == nil || !strings.Contains(err.Error(), "must name one file by path, not a glob") {
 		t.Fatalf("glob exception accepted: %v", err)
 	}

@@ -46,7 +46,7 @@ successful check, no failed or pending checks, and success for every configured
 `required_checks` name. Optional skipped/neutral jobs are reported separately;
 they cannot satisfy a required name. A re-run of a job supersedes its earlier run on the
 same head, as GitHub judges it: within one workflow, only the run of a job with the latest
-`startedAt` counts (`_latest_runs` in `.config/lefthook/scripts/checkpoint.py`). Otherwise
+`startedAt` counts (`_latest_runs` in `.config/lefthook/scripts/checkpoint_publication.py`). Otherwise
 duplicate names never hide a failure: two workflows sharing a job name, status contexts, and
 runs without a workflow name or start time are all judged.
 
@@ -58,7 +58,7 @@ draft, the planner reads the annotations of the head commit's failed check runs
 with one `gh api graphql` query and counts a failed check as `draft_pending`, not
 `failed`, only when every failed run of that name carries exactly that title and
 message (`DRAFT_GATE_TITLE` and `DRAFT_GATE_MESSAGE` in
-`.config/lefthook/scripts/checkpoint.py`, held to `internal/ghworkflow/hostedgate.go`
+`.config/lefthook/scripts/checkpoint_base.py`, held to `internal/ghworkflow/hostedgate.go`
 by `TestHostedGateDraftMarker_Boundary`). Any other conclusion, annotation or
 unmarked run, and the same marker on a pull request that is not a draft, stay
 `failed`. `draft_pending` keeps the work `due`: it says the draft has not run its
@@ -91,7 +91,7 @@ standards, compliance and security gates. Local-only repositories perform no
 remote check requests.
 
 On stop, the evaluator checks linked worktrees. The Go hook and native Python adapter
-share the session helpers in `.config/lefthook/scripts/common.py` and write an
+share the session helpers in `.config/lefthook/scripts/common_session.py` and write an
 ownership record on tool events (`PostToolUse`, `AfterTool`) into `<git common
 dir>/praetor-checkpoint/sessions/<sha256(session_id)[:16]>.json`, recording worktrees
 whose resolved paths are named as whole paths or entered via `EnterWorktree`. On
@@ -265,7 +265,7 @@ before the checkpoint branch requirement, because a job never publishes from its
 result carries `deferred: true`, the reason, and `publication_status: deferred_detached_job`. The
 agent adapter prints the reason as a message that does not block. The `agent-state-stop` job above
 still runs first, so a broken or missing ledger still blocks
-(`_detached_job_deferral` in `.config/lefthook/scripts/checkpoint.py`;
+(`_detached_job_deferral` in `.config/lefthook/scripts/checkpoint_publication.py`;
 `test_detached_job_without_ssh_transport_or_forge_token_defers`,
 `test_detached_job_with_ssh_transport_keeps_commit_due` and
 `test_detached_job_with_forge_token_keeps_commit_due` in

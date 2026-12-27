@@ -113,6 +113,8 @@ RUFF_HOOK_PLR_IGNORE = ("PLR0913", "PLR2004")
 # copies (order engine-amussis-emitted-files-gates-20261218).
 RUFF_PROCESS_RULES = ("S603", "S607")
 CHECKPOINT_SCRIPTS = ".config/lefthook/scripts/"
+# The one checkpoint script that starts a program.
+CHECKPOINT_START = CHECKPOINT_SCRIPTS + "common_process.py"
 # The dated S603 waiver a planted source carries, joined at run time: the S603 exception reader
 # (internal/config/ruff_s603_waivers_test.go) reads tracked text, and a literal of the comment
 # form here would need an exceptions entry for this file.
@@ -170,6 +172,15 @@ EMITTED_CONSTANTS = (
     ("internal/adopt/checkpoint.go", "checkpointScript", ""),
     ("internal/adopt/checkpoint.go", "checkpointCommon", ""),
     ("internal/adopt/checkpoint.go", "checkpointLauncher", ""),
+    ("internal/adopt/checkpoint_modules.go", "checkpointCommonTools", ""),
+    ("internal/adopt/checkpoint_modules.go", "checkpointCommonProcess", ""),
+    ("internal/adopt/checkpoint_modules.go", "checkpointCommonGitenv", ""),
+    ("internal/adopt/checkpoint_modules.go", "checkpointCommonSession", ""),
+    ("internal/adopt/checkpoint_modules.go", "checkpointBase", ""),
+    ("internal/adopt/checkpoint_modules.go", "checkpointPolicyModule", ""),
+    ("internal/adopt/checkpoint_modules.go", "checkpointTree", ""),
+    ("internal/adopt/checkpoint_modules.go", "checkpointLanded", ""),
+    ("internal/adopt/checkpoint_modules.go", "checkpointPublication", ""),
     ("internal/adopt/lefthook_identity.go", "canonicalLefthookPolicy", ""),
     ("internal/adopt/hooks.go", "lefthookFile", RENDERED),
     ("internal/adopt/hooks.go", "evasionHookFile", RENDERED),
@@ -511,8 +522,7 @@ class LintCase(unittest.TestCase):
         self.assertEqual(code, 0, f"{name} rejected {sorted(files)}:\n{output}")
 
     def assertCheckpointProcessPolicy(self, files):
-        expected = {CHECKPOINT_SCRIPTS + "checkpoint.py": 0,
-                    CHECKPOINT_SCRIPTS + "common.py": 1}
+        expected = {path: int(path == CHECKPOINT_START) for path in checkpoint_paths()}
         self.assertEqual(sorted(files), sorted(expected))
         actual = {path: s603_waiver_count(text) for path, text in files.items()}
         self.assertEqual(actual, expected,
@@ -521,25 +531,38 @@ class LintCase(unittest.TestCase):
 
     def assertCheckpointStartPolicy(self, files):
         """The checkpoint scripts hold one program start that `program_starts` sees, in _start of
-        common.py, and the suppression word on its line alone, which is the one constant. A
+        common_process.py, and the suppression word on its line alone, which is the one constant. A
         carriage return that ends no CRLF is refused first: Python ends the line there, Semgrep
         does not."""
-        checkpoint = CHECKPOINT_SCRIPTS + "checkpoint.py"
-        common = CHECKPOINT_SCRIPTS + "common.py"
+        others = {path: [] for path in checkpoint_paths() if path != CHECKPOINT_START}
         self.assertEqual([path for path, text in files.items() if "\r" in text], [],
                          "checkpoint script holds a lone carriage return")
         self.assertEqual({path: program_starts(text) for path, text in files.items()},
-                         {checkpoint: [], common: ["_start: subprocess.Popen"]},
+                         {**others, CHECKPOINT_START: ["_start: subprocess.Popen"]},
                          "checkpoint program start drifted")
         self.assertEqual({path: semgrep_word_lines(text) for path, text in files.items()},
-                         {checkpoint: [], common: [(number, SEMGREP_START_LINE) for number
-                                                   in program_start_lines(files[common])]},
+                         {**others, CHECKPOINT_START: [
+                             (number, SEMGREP_START_LINE)
+                             for number in program_start_lines(files[CHECKPOINT_START])]},
                          "checkpoint Semgrep suppression drifted")
 
     def assertLintFails(self, name, files, expected, **options):
         code, output = self.lint(name, files, **options)
         self.assertNotEqual(code, 0, f"{name} accepted {sorted(files)}")
         self.assertIn(expected, output)
+
+
+def checkpoint_paths():
+    """Return the adopted paths of the Python scripts of the checkpoint bundle."""
+    return [path for path in emitted_sources() if path.startswith(CHECKPOINT_SCRIPTS)
+            and path.endswith(".py")]
+
+
+def planted_scripts(start, checkpoint="VALUE = 1\n"):
+    """Return {path: text} of a planted checkpoint bundle: start as the script that starts
+    programs, checkpoint as checkpoint.py, and a script without either rule's subject elsewhere."""
+    return {**dict.fromkeys(checkpoint_paths(), "VALUE = 1\n"),
+            CHECKPOINT_START: start, CHECKPOINT_SCRIPTS + "checkpoint.py": checkpoint}
 
 
 def registry_assets(go):
@@ -604,12 +627,13 @@ class EmittedSourcesTest(LintCase):
         self.assertCheckpointStartPolicy(self.checkpoint_scripts())
 
     def test_ruff_ruf100_accepts_checkpoint_common(self):
-        """Positive: common.py and block_evasion.py pass ruff RUF100 when S is not selected.
-        checkpoint.py keeps a lone BLE001 noqa outside this slice."""
+        """Positive: the checkpoint scripts and block_evasion.py pass ruff RUF100 when S is not
+        selected. checkpoint_landed.py keeps a lone BLE001 noqa outside this slice."""
         files = {path: text for path, text in self.hooks((".py",)).items()
-                 if not path.endswith("checkpoint.py")}
-        self.assertEqual(sorted(files), [".config/agent/hooks/block_evasion.py",
-                                         CHECKPOINT_SCRIPTS + "common.py"])
+                 if path != CHECKPOINT_SCRIPTS + "checkpoint_landed.py"}
+        self.assertEqual(sorted(files), sorted(
+            {".config/agent/hooks/block_evasion.py", *checkpoint_paths()}
+            - {CHECKPOINT_SCRIPTS + "checkpoint_landed.py"}))
         self.assertLintPasses("ruff-ruf100", files)
 
 
@@ -736,27 +760,27 @@ class PolicyFixtureTest(LintCase):
                f"    return subprocess.Popen(args){PLANTED_S603_WAIVER}\n")
         ble_only = "VALUE = 1  #" + " noqa: BLE001\n"
         self.assertCheckpointProcessPolicy(
-            {CHECKPOINT_SCRIPTS + "checkpoint.py": ble_only,
-             CHECKPOINT_SCRIPTS + "common.py": one})
-        for bad_checkpoint, bad_common in (
+            planted_scripts(one, ble_only))
+        for bad_checkpoint, bad_start in (
             ("VALUE = 1\n", two),
             (one, one),
             ("VALUE = 1\n", one + "VALUE = 2  #" + " noqa\n"),
             ("VALUE = 1\n", "#" + " ruff: ignore[S603]\n" + one),
         ):
-            with self.subTest(checkpoint=bad_checkpoint, common=bad_common), \
+            with self.subTest(checkpoint=bad_checkpoint, start=bad_start), \
                     self.assertRaisesRegex(AssertionError, "S603 waiver"):
-                self.assertCheckpointProcessPolicy(
-                    {CHECKPOINT_SCRIPTS + "checkpoint.py": bad_checkpoint,
-                     CHECKPOINT_SCRIPTS + "common.py": bad_common})
+                self.assertCheckpointProcessPolicy(planted_scripts(bad_start, bad_checkpoint))
 
-    def assertStartPolicyFails(self, expected, common, checkpoint="VALUE = 1\n"):
-        with self.assertRaisesRegex(AssertionError, expected):
-            self.assertCheckpointStartPolicy({CHECKPOINT_SCRIPTS + "checkpoint.py": checkpoint,
-                                              CHECKPOINT_SCRIPTS + "common.py": common})
+    def assertStartPolicyFails(self, expected, start, other="VALUE = 1\n"):
+        """Assert that start as common_process.py fails, with other in turn as each other script."""
+        rest = [path for path in checkpoint_paths() if path != CHECKPOINT_START]
+        for path in rest if other != "VALUE = 1\n" else rest[:1]:
+            with self.assertRaisesRegex(AssertionError, expected):
+                self.assertCheckpointStartPolicy(
+                    {**planted_scripts(start), path: other})
 
     def test_checkpoint_start_policy_rejects_a_second_start(self):
-        """Negative: a second start through subprocess or os fails, in either script, with a
+        """Negative: a second start through subprocess or os fails, in any script, with a
         literal program or not, named without a call or behind an aliased or from import; so do a
         result object of subprocess, an import of asyncio, importlib, multiprocessing or pty, and
         __import__. Boundary: the exception classes and constants of subprocess start nothing."""
@@ -764,8 +788,7 @@ class PolicyFixtureTest(LintCase):
         boundary = ("\n\ndef stop(argv):\n    error = subprocess.CalledProcessError(1, argv)\n"
                     "    return error, subprocess.SubprocessError(), subprocess.PIPE\n")
         self.assertCheckpointStartPolicy(
-            {CHECKPOINT_SCRIPTS + "checkpoint.py": "VALUE = 1\n",
-             CHECKPOINT_SCRIPTS + "common.py": PLANTED_ONE_START + boundary})
+            planted_scripts(PLANTED_ONE_START + boundary))
         for extra in (
             "def again(argv):\n    return subprocess.Popen(argv)\n",
             "def again():\n    return subprocess.run([\"git\"], check=False)\n",
@@ -789,7 +812,7 @@ class PolicyFixtureTest(LintCase):
         self.assertStartPolicyFails(drift, "VALUE = 1\n")
 
     def test_checkpoint_start_policy_rejects_any_other_suppression(self):
-        """Negative: the word on a second line in any form, in either script, and any change of
+        """Negative: the word on a second line in any form, in any script, and any change of
         the one line: a further or another rule, in front of the named one, in the reason or
         behind a second comment, bare, without its reason, or moved off the call."""
         drift = "Semgrep suppression drifted"
@@ -834,7 +857,7 @@ class PolicyFixtureTest(LintCase):
 
     def test_checkpoint_start_policy_rejects_a_lone_carriage_return(self):
         """Negative: Semgrep reads the suppression on past a carriage return, so a further rule
-        behind it is refused, in either script, also as `hook_files` reads it from disk. Boundary:
+        behind it is refused, in any script, also as `hook_files` reads it from disk. Boundary:
         CRLF line ends read as LF."""
         lone = "lone carriage return"
         joined = PLANTED_ONE_START.replace("\n        argv", "\r        argv  # , some.unrelated.rule")

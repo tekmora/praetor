@@ -494,7 +494,7 @@ hooks-test:
 	python3 -B scripts/test_praetor_hook.py
 	python3 -B scripts/test_cloud_bootstrap.py
 
-# The canonical hook sources (checkpoint.py and common.py, which adoption copies, and the
+# The canonical hook sources (checkpoint.py, common.py and their modules, which adoption copies, and the
 # vendorable praetor.yml) must pass black, flake8 and yamllint as an adopter's hooks run
 # them, and so must the renderings of the hook templates adoption writes (lefthook.yml,
 # block_evasion.py, committed under internal/adopt/testdata/emitted). Every managed asset

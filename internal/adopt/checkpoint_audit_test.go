@@ -7,6 +7,7 @@ package adopt
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -99,6 +100,10 @@ func TestAuditCheckpointBundle_AfterAdoptFromSelectedSource(t *testing.T) {
 	source := newAdoptLockSource(t)
 	for _, rel := range checkpointBundle {
 		text := firstPriorCheckpointText(t, rel)
+		if slices.Contains(checkpointModulePaths(), rel) {
+			// The modules have no earlier release; any other text stands for one.
+			text = shippedCheckpointText(t, rel) + "# earlier source\n"
+		}
 		if rel == checkpointLauncher {
 			text = mustRead(t, filepath.Join(checkpointFixtureDir(rel), "proven-339.python.sh"))
 		}
@@ -113,7 +118,9 @@ func TestAuditCheckpointBundle_AfterAdoptFromSelectedSource(t *testing.T) {
 	if err != nil || len(lines) != 0 {
 		t.Fatalf("freshly adopted source bundle warned: %q / %v", lines, err)
 	}
-	if lines := auditCheckpointLines(t, repo); len(lines) != len(checkpointBundle) {
+	// The running release knows an earlier text of the evaluator, its helper and the launcher.
+	// The modules have none, so their other texts count as edited copies and get no line.
+	if lines := auditCheckpointLines(t, repo); len(lines) != len(checkpointBundle)-len(checkpointModulePaths()) {
 		t.Fatalf("running-release comparison lost stale warnings: %q", lines)
 	}
 	if err := os.Remove(filepath.Join(source, filepath.FromSlash(checkpointCommon))); err != nil {
@@ -142,11 +149,11 @@ func TestCurrentCheckpointDigests_Boundary_MatchShippedBundle(t *testing.T) {
 }
 
 func TestAuditCheckpointBundle_SourceRemedy(t *testing.T) {
-	source := checkpointAuditRepo(t, map[string]string{
-		checkpointScript:   shippedCheckpointText(t, checkpointScript),
-		checkpointCommon:   shippedCheckpointText(t, checkpointCommon),
-		checkpointLauncher: shippedCheckpointText(t, checkpointLauncher),
-	})
+	shipped := map[string]string{}
+	for _, rel := range checkpointBundle {
+		shipped[rel] = shippedCheckpointText(t, rel)
+	}
+	source := checkpointAuditRepo(t, shipped)
 	edited := shippedCheckpointText(t, checkpointCommon) + "# local edit\n"
 	commonLF, _ := util.NormalizeLineEndings(shippedCheckpointText(t, checkpointCommon))
 	mixed := crlfText(commonLF) + "# local edit\n"
