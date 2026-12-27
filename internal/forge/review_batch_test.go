@@ -209,8 +209,8 @@ func TestReviewBatchTruncatedThreadsUseRead(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || len(result[7].Threads) != 101 || calls.Load() != 3 {
-				t.Fatalf("fallback incomplete: threads=%d calls=%d err=%v", len(result[7].Threads), calls.Load(), err)
+			if err != nil || len(result[7].Threads) != 101 || result[7].HeadRefName != "fix/fixture" || calls.Load() != 3 {
+				t.Fatalf("fallback incomplete: threads=%d branch=%q calls=%d err=%v", len(result[7].Threads), result[7].HeadRefName, calls.Load(), err)
 			}
 		})
 	}
@@ -223,6 +223,9 @@ func reviewBatchFallbackRun(t *testing.T, failure string, calls *atomic.Int32, c
 		call := calls.Add(1)
 		if call == 1 {
 			return reviewBatchFixture(t, []int{7}, true), nil
+		}
+		if !strings.Contains(strings.Join(args, " "), "headRefOid headRefName") {
+			t.Error("the read of one pull request does not ask for its head branch")
 		}
 		if failure == "command" {
 			return nil, errors.New("planted fallback failure")
