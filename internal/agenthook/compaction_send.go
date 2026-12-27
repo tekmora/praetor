@@ -56,9 +56,11 @@ func (p pendingLine) givenUp() bool { return p.Tries >= maxSendTries && p.Starte
 // needsSlot protects unseen lines and outstanding attempts. A displayed line with
 // no configured command can yield its slot under pressure. Until then, setting a
 // command still lets the next event send it.
-func (p pendingLine) needsSlot() bool {
+func (p pendingLine) needsSlot() bool { return !p.Shown || !p.finished() }
+
+func (p pendingLine) finished() bool {
 	unconfigured := p.Tries == 0 && p.Started.IsZero() && p.Cause == unsetCommandCause
-	return !p.Shown || (!p.givenUp() && !unconfigured)
+	return p.givenUp() || unconfigured
 }
 
 // giveUp closes a line after its last try: what an event returns gets it again, with why.
@@ -231,8 +233,14 @@ func (c compactionCall) releaseClaim(ctx context.Context, line string, claimedAt
 // an observed row lists it.
 func (c compactionCall) settle(ctx context.Context, result *compactionResult) {
 	c.flush(ctx, result)
-	if compactionClients[c.client].tellsUser {
-		result.lines = append(result.lines, c.takeLines(ctx, result, pendingLine.givenUp)...)
+	if traits := compactionClients[c.client]; traits.tellsUser {
+		wanted := pendingLine.givenUp
+		// An automatic Gemini check has no matching restore event on which
+		// to display an alert when no delivery command is configured.
+		if traits.manualOnly && c.input.Trigger != manualTrigger {
+			wanted = pendingLine.finished
+		}
+		result.lines = append(result.lines, c.takeLines(ctx, result, wanted)...)
 	}
 }
 
@@ -291,7 +299,9 @@ func (r *compactionRecord) outcome(line string, sendErr error) bool {
 // stateUnsent states each new pending line while no command is set; it stays pending.
 func (c compactionCall) stateUnsent(ctx context.Context, result *compactionResult) {
 	var stated []string
-	err := c.store.update(ctx, func(record *compactionRecord) bool {
+	// Use the same write floor as checkLedger so a spent event cannot leave
+	// the queued line without its delivery status.
+	err := c.store.keep(ctx, func(record *compactionRecord) bool {
 		stated = stated[:0]
 		for i := range record.Loop.Pending {
 			if record.Loop.Pending[i].Cause == "" {

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/cordanaLLM/praetor/internal/strictjson"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -101,12 +102,19 @@ func scanStartSample(ctx context.Context, data []byte, session string) startSamp
 
 // next is the sample after one more row.
 func (s startSample) next(line []byte, session string) startSample {
-	if !bytes.Contains(line, []byte(compactBoundary)) && !bytes.Contains(line, []byte(`"usage"`)) {
+	// Validate every complete envelope, even after measurement. An escaped
+	// JSON key or a changed field type must not hide a different session.
+	if len(bytes.TrimSpace(line)) == 0 {
 		return s
 	}
+	// Match the usage decoder's name folding so duplicate or escaped keys
+	// cannot overwrite session identity before we compare it.
+	if err := strictjson.Validate(line, strictjson.Options{MaxBytes: maxTranscriptTailBytes, MaxDepth: 64}); err != nil {
+		return unavailableSample("invalid transcript JSON")
+	}
 	var envelope transcriptEnvelope
-	if json.Unmarshal(line, &envelope) != nil {
-		return s
+	if json.Unmarshal(line, &envelope) != nil || envelope.Type == "" {
+		return unavailableSample("unreadable transcript envelope")
 	}
 	if envelope.foreignTo(session) {
 		return unavailableSample("the transcript row belongs to another session")

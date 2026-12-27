@@ -422,7 +422,9 @@ reason for each `unenforced` one (`internal/clientsetup/compaction.go`).
 
 Gemini CLI runs `PreCompress` before every turn's compression check, whether or not it then
 compresses (`chatCompressionService.ts`, `v0.66.0`), and has no event afterwards. An
-automatic `PreCompress` therefore only refreshes the checkpoint.
+automatic `PreCompress` therefore refreshes the checkpoint without marking tasks for
+restore. If no escalation command is configured, that event shows the ledger warning
+once (`TestGeminiAutoAlertReleasesItsSlot`).
 
 A manual `/compress` stores a restore mark in the session's record, and the next turn returns
 the tasks on that mark. Where the state folder takes no write (read-only, full disk), the mark

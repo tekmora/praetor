@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/config"
+	"github.com/cordanaLLM/praetor/internal/state"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -177,5 +178,92 @@ func TestEscalateRejectsResolvedBatchFile(t *testing.T) {
 	}
 	if err := escalate(t.Context(), []string{name}, "notice"); err == nil || err.Error() != "escalate_command requires a directly executable program" {
 		t.Fatalf("batch file not refused before execution: %v", err)
+	}
+}
+
+// TestGeminiAutoAlertReleasesItsSlot verifies a silent turn never has to
+// restore open tasks to acknowledge the automatic compression warning.
+func TestGeminiAutoAlertReleasesItsSlot(t *testing.T) {
+	root := compactionRepository(t)
+	writeFile(t, filepath.Join(root, ".workingdir", "OPEN.md"), strings.Repeat("ledger row\n", 100000))
+	settings := config.CompactionSettings{}
+	fields := map[string]any{"hook_event_name": "PreCompress", "trigger": "auto"}
+	response := compact(t, "gemini", "pre-compact", root, settings, fields)
+	requireText(t, "automatic warning", string(response.Stdout), []string{`"systemMessage"`, "-ledger-limit-"}, nil)
+	record := storedRecord(t, root)
+	if record.Loop.Restore || len(record.Loop.Pending) != 1 || record.Loop.Pending[0].needsSlot() {
+		t.Fatalf("displayed line still reserves a slot: %+v", record.Loop)
+	}
+	again := compact(t, "gemini", "pre-compact", root, settings, fields)
+	if len(again.Stdout) != 0 {
+		t.Fatalf("repeated automatic warning: %s", again.Stdout)
+	}
+}
+
+// TestMalformedFirstEnvelopeEndsSample stops an unrelated later request
+// from masquerading as the first request after a compaction.
+func TestMalformedFirstEnvelopeEndsSample(t *testing.T) {
+	bad := strings.Replace(usageRow(false, 5, 0, 0), "false", `"false"`, 1)
+	rows := []string{boundaryRow("first", 100), bad, usageRow(false, 70, 0, 0)}
+	sample := scanStartSample(t.Context(), []byte(strings.Join(rows, "\n")), compactionSession)
+	if sample.state != sampleUnavailable {
+		t.Fatalf("counted later usage after invalid envelope: %+v", sample)
+	}
+	rows = append(rows, boundaryRow("second", 100), usageRow(false, 20, 0, 0))
+	sample = scanStartSample(t.Context(), []byte(strings.Join(rows, "\n")), compactionSession)
+	if sample.state != sampleMeasured || sample.start != 20 {
+		t.Fatalf("next boundary failed to recover: %+v", sample)
+	}
+}
+
+// TestGeminiWarningAfterBudgetUsesDeliveryFloor keeps the user notification
+// and its acknowledgement on the same bounded write path as the ledger.
+func TestGeminiWarningAfterBudgetUsesDeliveryFloor(t *testing.T) {
+	root := compactionRepository(t)
+	store, err := openCompactionStore(t.Context(), root, compactionSession, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := compactionCall{client: "gemini", root: root, store: store,
+		input: compactionInput{Trigger: "auto", Session: compactionSession}}
+	spent, cancel := context.WithCancel(t.Context())
+	cancel()
+	var result compactionResult
+	call.checkLedger(spent, compactionCheckpoint{LedgerBytes: state.OpenReadLimit + 1}, &result)
+	call.settle(spent, &result)
+	result.placeLines()
+	lines := storedRecord(t, root).Loop.Pending
+	if !strings.Contains(result.warning, "-ledger-limit-") || len(lines) != 1 || lines[0].needsSlot() {
+		t.Fatalf("warning %q, pending %+v", result.warning, lines)
+	}
+}
+
+// TestRenamedUsageStopsTheFirstSample verifies that the reader checks the
+// envelope before assuming that no request took place.
+func TestRenamedUsageStopsTheFirstSample(t *testing.T) {
+	renamed := strings.Replace(usageRow(false, 5, 0, 0), "usage", "usage_v2", 1)
+	rows := []string{boundaryRow("first", 100), renamed, usageRow(false, 70, 0, 0)}
+	sample := scanStartSample(t.Context(), []byte(strings.Join(rows, "\n")), compactionSession)
+	if sample.state != sampleUnavailable {
+		t.Fatalf("counted later usage after invalid request: %+v", sample)
+	}
+}
+
+// TestForeignUsageAfterFirstRequestInvalidatesSample protects attribution
+// after a valid sample, until the next boundary starts a new measurement.
+func TestForeignUsageAfterFirstRequestInvalidatesSample(t *testing.T) {
+	foreign := strings.Replace(usageRow(false, 20, 0, 0), "{", `{"sessionId":"another",`, 1)
+	for _, last := range []string{
+		foreign,
+		strings.Replace(foreign, "false", `"false"`, 1),
+		strings.Replace(foreign, "usage", `\u0075sage`, 1),
+		strings.Replace(foreign, `"another"`, `"another","session\u0049d":"`+compactionSession+`"`, 1),
+		strings.Replace(foreign, `"another"`, `"another","SESSIONID":"`+compactionSession+`"`, 1),
+	} {
+		rows := []string{boundaryRow("first", 100), usageRow(false, 70, 0, 0), last}
+		sample := scanStartSample(t.Context(), []byte(strings.Join(rows, "\n")), compactionSession)
+		if sample.state != sampleUnavailable {
+			t.Errorf("kept a sample from a mixed transcript: %+v", sample)
+		}
 	}
 }
