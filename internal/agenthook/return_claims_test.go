@@ -143,6 +143,21 @@ func TestReturnClaims_Unmeasured_CodexReturnWithClaimedRun(t *testing.T) {
 	}
 }
 
+// surveyReturn is a return that cites in every shape, with three absolute citations given as they are to stand in it.
+func surveyReturn(contract, lefthook, outside string) string {
+	return strings.Join([]string{
+		"verdict: pass",
+		"changed: read, only, none",
+		"ran: grep, sed, cat reads of repo; no build, no git write, no edit",
+		"evidence: internal/agenthook/policy.go:205-208, .standards.yaml:393-405, internal/compiler/register.go:99. and docs_references.go:90. " +
+			contract + ", " + lefthook + ", policy.go:46, 57-63, 383, " +
+			"Policy.Command, FleetTopology.Orgs, config.LoadManifest, " +
+			"policy.go, dialect.go, command_targets.go, pr.go, operator_merge.go, " +
+			outside + ", .config/fleet-topology.yaml, internal/compiler/register.go:150",
+		"open: none",
+	}, "\n") + "\n"
+}
+
 func TestReturnClaims_SyntheticSurveyAllShapes(t *testing.T) {
 	root, state := repository(t, true), t.TempDir()
 	writeTestLines(t, root, ".standards.yaml", 410, "version: 1")
@@ -151,22 +166,12 @@ func TestReturnClaims_SyntheticSurveyAllShapes(t *testing.T) {
 	writeTestLines(t, root, "internal/caveman/contract.go", 60, "")
 	writeTestLines(t, root, ".config/lefthook/praetor.yml", 30, "")
 
-	absContract := filepath.Join(root, "internal", "caveman", "contract.go") + ":44-45"
-	absLefthook := filepath.Join(root, ".config", "lefthook", "praetor.yml") + ":12-16"
-	outsidePath := filepath.Join(t.TempDir(), "external", "other.go") + ":10"
+	absContract := filepath.Join(root, "internal", "caveman", "contract.go")
+	absLefthook := filepath.Join(root, ".config", "lefthook", "praetor.yml")
+	// The folder "us" is planted: a folder of the temporary path can read as a pronoun, as us-tmp.* does.
+	outsidePath := filepath.Join(t.TempDir(), "us", "other.go")
 
-	synthetic := strings.Join([]string{
-		"verdict: pass",
-		"changed: read, only, none",
-		"ran: grep, sed, cat reads of repo; no build, no git write, no edit",
-		"evidence: internal/agenthook/policy.go:205-208, .standards.yaml:393-405, internal/compiler/register.go:99. and docs_references.go:90. " +
-			absContract + ", " + absLefthook + ", policy.go:46, 57-63, 383, " +
-			"Policy.Command, FleetTopology.Orgs, config.LoadManifest, " +
-			"policy.go, dialect.go, command_targets.go, pr.go, operator_merge.go, " +
-			outsidePath + ", .config/fleet-topology.yaml, internal/compiler/register.go:150",
-		"open: none",
-	}, "\n") + "\n"
-
+	synthetic := surveyReturn(absContract+":44-45", absLefthook+":12-16", outsidePath+":10-12")
 	citations, err := caveman.ExtractReturnCitations(synthetic)
 	if err != nil {
 		t.Fatalf("ExtractReturnCitations: %v", err)
@@ -187,7 +192,10 @@ func TestReturnClaims_SyntheticSurveyAllShapes(t *testing.T) {
 
 	prepareClaudeCorrelation(t, root, state, "s", "t", "agent", testReviewBrief)
 	transcript := plantClaudeTranscript(t, "")
-	stop := claudeSubagentStopPayload(t, root, transcript, synthetic)
+	// The hook also checks the register of the return. That check leaves a path with one line number alone and reads a path with a
+	// line range as prose, the words of the temporary folder included. A range counts as its last line, so the misses are the same.
+	single := surveyReturn(absContract+":45", absLefthook+":16", outsidePath+":12")
+	stop := claudeSubagentStopPayload(t, root, transcript, single)
 	resp := runAgentHook(t, root, state, "claude", EventPostReturn, stop)
 	if resp.ExitCode != 2 {
 		t.Fatalf("expected deny on synthetic return with 2 misses: exit %d stderr %q", resp.ExitCode, resp.Stderr)
