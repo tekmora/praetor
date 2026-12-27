@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: fixed
+title: "`standardsctl audit` as a remote `praetorctl admit` step no longer refuses a repository on `github.com` that leaves `repository.forge` undeclared: admit sends the forge kind that the origin remote names, and never its address. Any other host, and a checkout without an origin remote, still gets the refusal that asks for `repository.forge`"

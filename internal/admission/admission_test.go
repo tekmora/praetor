@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -93,8 +94,12 @@ func TestRemoteReadings_RequireMeasuredThresholds(t *testing.T) {
 	}
 }
 
-// TestMain lets the test binary re-run itself as a memory hog for the planted spike.
+// TestMain lets the test binary re-run itself as a memory hog for the planted spike, and as a step that asks for a forge.
 func TestMain(m *testing.M) {
+	if folder := os.Getenv(forgeProbeEnv); folder != "" {
+		fmt.Println(forgeAnswer(context.Background(), folder))
+		os.Exit(0)
+	}
 	if os.Getenv(hogEnv) == "1" {
 		hog := make([]byte, 1<<30)
 		for i := 0; i < len(hog); i += 4096 {
