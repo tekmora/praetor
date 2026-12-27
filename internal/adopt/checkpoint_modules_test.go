@@ -83,6 +83,24 @@ func vendoredModuleSession(t *testing.T, kept map[string]string) (*adoptSession,
 	return session, script
 }
 
+// checkRefusedBundle requires that reconciling session is refused with an error holding every
+// want, and that none of the absent files was installed.
+func checkRefusedBundle(t *testing.T, session *adoptSession, absent []string, want ...string) {
+	t.Helper()
+	ready, err := reconcileCheckpointBundle(t.Context(), session, true)
+	if err == nil || ready {
+		t.Fatalf("ready=%v err=%v, want a refusal", ready, err)
+	}
+	for _, text := range want {
+		if !strings.Contains(err.Error(), text) {
+			t.Errorf("error %q lacks %q", err, text)
+		}
+	}
+	if got := missingBundleFiles(session, absent...); len(got) != len(absent) {
+		t.Errorf("only %q are missing, want nothing installed", got)
+	}
+}
+
 // Negative: a verified checkpoint.py that imports a missing module cannot run, and the module
 // would be of another version than the common.py that differs: nothing is installed, and the
 // error names both files.
@@ -92,18 +110,8 @@ func TestVendoredModules_NeededOneMissingIsRefused(t *testing.T) {
 		checkpointCommon: checkpointFixtureTexts[checkpointCommon] + olderBundleText,
 	}
 	session, _ := vendoredModuleSession(t, kept)
-	ready, err := reconcileCheckpointBundle(t.Context(), session, true)
-	if err == nil || ready {
-		t.Fatalf("ready=%v err=%v, want a refusal", ready, err)
-	}
-	for _, want := range []string{checkpointPolicyModule + " is missing", "the kept " + checkpointCommon} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("error %q lacks %q", err, want)
-		}
-	}
-	if got := missingBundleFiles(session, checkpointModulePaths()...); len(got) != len(checkpointModulePaths()) {
-		t.Errorf("only %q are missing, want no module installed", got)
-	}
+	checkRefusedBundle(t, session, checkpointModulePaths(),
+		checkpointPolicyModule+" is missing", "the kept "+checkpointCommon)
 }
 
 // Negative: an edited script that alone imports a missing module cannot run either, whichever of
@@ -133,19 +141,8 @@ func TestVendoredModules_EditedImporterIsCounted(t *testing.T) {
 			delete(kept, tc.module)
 			session := checkpointSession(t, checkpointSourceFixture(t, true))
 			placeBundleFiles(t, session, kept)
-			ready, err := reconcileCheckpointBundle(t.Context(), session, true)
-			if err == nil || ready {
-				t.Fatalf("ready=%v err=%v, want a refusal", ready, err)
-			}
-			for _, want := range []string{tc.module + " is missing", "the kept " + tc.importer} {
-				if !strings.Contains(err.Error(), want) {
-					t.Errorf("error %q lacks %q", err, want)
-				}
-			}
-			absent := []string{tc.module, checkpointLauncher, checkpointPolicy}
-			if got := missingBundleFiles(session, absent...); len(got) != len(absent) {
-				t.Errorf("only %q are missing, want nothing installed", got)
-			}
+			checkRefusedBundle(t, session, []string{tc.module, checkpointLauncher, checkpointPolicy},
+				tc.module+" is missing", "the kept "+tc.importer)
 		})
 	}
 	older := map[string]string{
