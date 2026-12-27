@@ -19,13 +19,16 @@ import (
 // codeRabbitFile has managed review defaults; adoption.decline: [coderabbit] keeps the entire file.
 const codeRabbitFile = ".coderabbit.yaml"
 
+// codeRabbitSummary keeps automated summaries out of PR bodies that trigger edited workflows.
+const codeRabbitSummary = "high_level_summary_in_walkthrough"
+
 // codeRabbitConfig is the v2 configuration created where the repository has none.
 // Schema: https://coderabbit.ai/integrations/schema.v2.json defines
 // reviews.path_instructions[].path and .instructions as required strings;
 // instructions has maxLength 20000. The catch-all entry accepts CI evidence.
 const codeRabbitConfig = "# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json\n" +
 	"---\nreviews:\n  auto_review:\n    drafts: true\n    base_branches:\n      - .*\n" +
-	"  path_instructions:\n    - path: \"**\"\n      instructions: |-\n" +
+	"  " + codeRabbitSummary + ": true\n  path_instructions:\n    - path: \"**\"\n      instructions: |-\n" +
 	"        Use the CI verification job as evidence for `make verify-all`.\n" +
 	"        Find it in .github/workflows by its step running `make verify-all`.\n" +
 	"        A green run of that job on the pull request head satisfies a request\n" +
@@ -42,7 +45,7 @@ func reconcileCodeRabbit(ctx context.Context, s *adoptSession) error {
 	}
 	if !exists {
 		_, err := s.scaffoldFile(ctx, scaffold{rel: codeRabbitFile, perm: filePerm, content: []byte(codeRabbitConfig),
-			created:  "Enabled CodeRabbit auto-review of drafts on every base branch and CI evidence guidance",
+			created:  "Enabled CodeRabbit draft review on every base branch, walkthrough summaries and CI evidence guidance",
 			verified: "CodeRabbit auto-review and CI evidence guidance configured"})
 		return err
 	}
@@ -55,7 +58,7 @@ func reconcileCodeRabbit(ctx context.Context, s *adoptSession) error {
 		return nil
 	}
 	return publishAdoptionMerge(ctx, s, codeRabbitFile, data, merged,
-		"Managed draft and all-base auto-review; added CI evidence guidance unless global instructions exist; user instructions and comments kept; decline coderabbit to opt out")
+		"Managed draft and all-base auto-review, defaulted summaries to the walkthrough and kept existing summary and instruction choices")
 }
 
 // mergeCodeRabbit manages auto-review defaults and adds global guidance only when absent.
@@ -65,7 +68,7 @@ func mergeCodeRabbit(ctx context.Context, data []byte) ([]byte, error) {
 		return nil, fmt.Errorf("read CodeRabbit line endings: %w", err)
 	}
 	output := []byte(text)
-	for _, key := range [3]string{"drafts", "base_branches", "path_instructions"} {
+	for _, key := range [...]string{"drafts", "base_branches", codeRabbitSummary, "path_instructions"} {
 		output, err = setCodeRabbitKey(ctx, output, key)
 		if err != nil {
 			return nil, err
@@ -117,6 +120,15 @@ func codeRabbitKeyValue(key string, old *yaml.Node) (*yaml.Node, bool, error) {
 	value := &yaml.Node{}
 	if old != nil {
 		*value = *old
+	}
+	if key == codeRabbitSummary {
+		if old == nil {
+			return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "true"}, true, nil
+		}
+		if old.Kind != yaml.ScalarNode || old.Tag != "!!bool" {
+			return nil, false, fmt.Errorf("reviews.%s must be a boolean", key)
+		}
+		return old, false, nil
 	}
 	if key == "drafts" {
 		return codeRabbitDraftValue(old, value)
@@ -176,7 +188,7 @@ func codeRabbitDraftValue(old, value *yaml.Node) (*yaml.Node, bool, error) {
 // codeRabbitKeyLocation returns the parent node and managed path for one review setting.
 func codeRabbitKeyLocation(root *yaml.Node, key string) (*yaml.Node, []string) {
 	reviews := util.YAMLMappingValue(root, "reviews")
-	if key == "path_instructions" {
+	if key == "path_instructions" || key == codeRabbitSummary {
 		return reviews, []string{"reviews", key}
 	}
 	return util.YAMLMappingValue(reviews, "auto_review"), []string{"reviews", "auto_review", key}
