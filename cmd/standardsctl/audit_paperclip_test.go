@@ -125,24 +125,28 @@ func TestAuditPaperclip_Boundary_OwnedAbsentRulesAndUndeclaredForge(t *testing.T
 }
 
 // TestAuditPaperclip_ForgeOfARemoteWorkspace: in the workspace of a remote step the audit compares the harness for the forge kind
-// admission wrote down there. Without a kind it asks for repository.forge, and so it does in a checkout with the kind.
+// admission wrote down there. Without a kind it asks for repository.forge, and so it does beside a tag and on a branch in the main worktree, which it names.
 func TestAuditPaperclip_ForgeOfARemoteWorkspace(t *testing.T) {
-	const required = "[FAIL] Paperclip harness synthesis: paperclip: harness push protocol: repository.forge required"
+	const failure, required = "[FAIL] Paperclip harness synthesis: paperclip: harness push protocol: ", "repository.forge required"
 	f := newAuditFixture(t)
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	writeFixtureFile(t, f.dir, ".standards.yaml", strings.Replace(fixtureManifest("acme", "widgets", false), "  forge: \"github\"\n", "", 1))
 	testsupport.MakeRemoteWorkspace(t, f.dir, config.RemoteWorkspaceKey)
 	_, err := f.audit(t)
-	mustErrContain(t, err, required)
+	mustErrContain(t, err, failure+required)
 	testsupport.RunFixtureGit(t, f.dir, []string{"config", config.WorkspaceForgeKey, "github"})
 	out, err := f.audit(t)
 	if err != nil {
 		t.Fatalf("audit in the workspace: %v\n%s", err, out)
 	}
 	mustContain(t, out, "[PASS] Paperclip agent runtime harness verified (acme/widgets")
-	testsupport.RunFixtureGit(t, f.dir, []string{"branch", "main"})
+	testsupport.RunFixtureGit(t, f.dir, []string{"tag", "v1"})
 	_, err = f.audit(t)
-	mustErrContain(t, err, required)
+	mustErrContain(t, err, failure+"this repository names itself the workspace of a remote step (git setting praetor.remoteWorkspace), "+
+		"but it holds refs/tags/v1, so the forge kind written into it does not count: "+required)
+	testsupport.RunFixtureGit(t, f.dir, []string{"tag", "-d", "v1"}, []string{"checkout", "-q", "-b", "wt/x"})
+	_, err = f.audit(t)
+	mustErrContain(t, err, "but HEAD is on refs/heads/wt/x, so the forge kind written into it does not count: "+required)
 }
 
 // withVerification rewrites the audit fixture's manifest to declare the verification section.

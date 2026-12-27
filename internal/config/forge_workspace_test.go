@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/cordanaLLM/praetor/internal/testsupport"
+	"github.com/cordanaLLM/praetor/internal/worktree"
 )
 
 // forgeWorkspace is stepWorkspace with kind written down under WorkspaceForgeKey, and then with an origin remote remote, "" for
@@ -98,6 +99,8 @@ func TestAuditedForge_Negative_SettingsByHand(t *testing.T) {
 		{"new repository", nil},
 		{"on a branch", [][]string{commit}},
 		{"on no branch", [][]string{commit, {"checkout", "-q", "--detach"}}},
+		{"on a branch named like that of a stage", [][]string{commit, {"checkout", "-q", "-b", worktree.BranchPrefix + "x"}}},
+		{"on the only branch, named like that of a stage", [][]string{commit, {"branch", "-m", worktree.BranchPrefix + "x"}}},
 	} {
 		repo := identityRepo(t, "kit", "", forgeManifest(""))
 		testsupport.RunFixtureGit(t, repo, tc.commands...)
@@ -112,6 +115,33 @@ func TestAuditedForge_Negative_SettingsByHand(t *testing.T) {
 	}
 	if got, err := AuditedRepositoryForge(workspaceContext(t), stepWorkspace(t, "")); !errors.Is(err, ErrForgeUndeclared) {
 		t.Errorf("workspace, no kind: %q, %v, want ErrForgeUndeclared", got, err)
+	}
+}
+
+// Negative: once a step made a branch, a tag or a stash or added a remote on another host, the refusal says so and names no address
+// of a remote but the host of origin. A workspace that got no kind has the plain refusal, since nothing there keeps one from counting.
+func TestAuditedForge_Negative_RefusalNamesTheCause(t *testing.T) {
+	for _, tc := range []struct {
+		cause   string
+		command []string
+	}{
+		{"it holds refs/heads/main", []string{"branch", "main"}},
+		{"HEAD is on refs/heads/main", []string{"checkout", "-q", "-b", "main"}},
+		{"it holds refs/tags/v1", []string{"tag", "v1"}},
+		{"it holds refs/stash", []string{"update-ref", "refs/stash", "HEAD"}},
+		{"remote.upstream.url names another host", []string{"remote", "add", "upstream", "https://planted-user:planted-password@code.example.org/acme/kit.git"}},
+	} {
+		repo := forgeWorkspace(t, "", "", "github")
+		testsupport.RunFixtureGit(t, repo, tc.command)
+		want := namesItself + tc.cause + ", so the forge kind written into it does not count: " + ErrForgeUndeclared.Error() + ": "
+		_, err := AuditedRepositoryForge(workspaceContext(t), repo)
+		if !errors.Is(err, ErrForgeUndeclared) || !strings.HasPrefix(err.Error(), want) || strings.Contains(err.Error(), "planted") {
+			t.Errorf("%v: %v, want %q", tc.command, err, want)
+		}
+		testsupport.RunFixtureGit(t, repo, []string{"config", "--unset", WorkspaceForgeKey})
+		if _, err := AuditedRepositoryForge(workspaceContext(t), repo); !errors.Is(err, ErrForgeUndeclared) || strings.Contains(err.Error(), namesItself) {
+			t.Errorf("%v without a kind: %v, want the plain refusal", tc.command, err)
+		}
 	}
 }
 

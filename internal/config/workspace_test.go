@@ -15,6 +15,7 @@ import (
 
 	"github.com/cordanaLLM/praetor/internal/testsupport"
 	"github.com/cordanaLLM/praetor/internal/util"
+	"github.com/cordanaLLM/praetor/internal/worktree"
 )
 
 // stepWorkspace is a repository as identityRepo makes it, left as admission leaves the workspace of a remote step. Then
@@ -68,40 +69,90 @@ func TestRemoteWorkspace_Positive(t *testing.T) {
 	repo := stepWorkspace(t, "", []string{"commit", "-q", "--allow-empty", "-m", "of the step"}, []string{"remote", "add", "copy", "/srv/acme/kit.git"},
 		[]string{"worktree", "add", "-q", "--detach", linked})
 	for _, dir := range []string{repo, linked, filepath.Join(repo, ".git", "..")} {
-		if got, err := RemoteWorkspace(workspaceContext(t), dir); err != nil || !got {
+		if got, _, err := RemoteWorkspace(workspaceContext(t), dir); err != nil || !got {
 			t.Errorf("%s: %t, %v, want the workspace of a remote step", dir, got, err)
 		}
 	}
 }
 
-// Negative: the setting written by hand where a branch, a tag, another ref or a remote elsewhere is, or where HEAD is on a
-// branch, as in every checkout on a workstation, does not count. Nor does a workspace without the setting or with another value.
-func TestRemoteWorkspace_Negative_Checkout(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		commands [][]string
-	}{
-		{"on a branch", [][]string{{"checkout", "-q", "-b", "main"}}},
-		{"new repository, on a branch without a commit", [][]string{{"symbolic-ref", "HEAD", "refs/heads/main"}}},
-		{"on no branch beside a branch", [][]string{{"branch", "main"}}},
-		{"on no branch beside a branch of a remote", [][]string{{"update-ref", "refs/remotes/origin/main", "HEAD"}}},
-		{"on no branch beside a tag", [][]string{{"tag", "v1"}}},
-		{"origin elsewhere", [][]string{{"remote", "add", "origin", "https://code.example.org/acme/kit.git"}}},
-		{"second remote elsewhere", [][]string{
+// Positive: while a gate runs in the workspace, the worktree of its stage is on a branch the gate made. Both folders stay the
+// workspace of a remote step there, and an audit in the stage finds the forge.
+func TestRemoteWorkspace_Positive_StageOfAGate(t *testing.T) {
+	repo := stepWorkspace(t, "", []string{"config", WorkspaceForgeKey, "github"})
+	ctx := workspaceContext(t)
+	stage, err := worktree.NewManager(repo).Create(ctx, "gate-test", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{repo, stage.Path} {
+		if got, reason, err := RemoteWorkspace(ctx, dir); err != nil || !got || reason != "" {
+			t.Errorf("%s: %t, %q, %v, want the workspace of a remote step", dir, got, reason, err)
+		}
+		if got, err := AuditedRepositoryForge(ctx, dir); err != nil || got != ForgeGitHub {
+			t.Errorf("%s: %q, %v, want github", dir, got, err)
+		}
+	}
+}
+
+// workspaceMark is a workspace of a remote step after commands, with reason, which keeps it from counting: "" for none to give.
+type workspaceMark struct {
+	name, reason string
+	commands     [][]string
+	folder       string // the worktree that is asked, "" for the main one
+}
+
+// workspaceMarks are the states of TestRemoteWorkspace_Negative_Checkout.
+func workspaceMarks() []workspaceMark {
+	const elsewhere, stage = " names another host", "refs/heads/" + worktree.BranchPrefix + "gate-test"
+	addStage := []string{"worktree", "add", "-q", "-b", worktree.BranchPrefix + "gate-test", "linked"}
+	return []workspaceMark{
+		{"on a branch", "HEAD is on refs/heads/main", [][]string{{"checkout", "-q", "-b", "main"}}, ""},
+		{"new repository, on a branch without a commit", "HEAD is on refs/heads/main", [][]string{{"symbolic-ref", "HEAD", "refs/heads/main"}}, ""},
+		{"on no branch beside a branch", "it holds refs/heads/main", [][]string{{"branch", "main"}}, ""},
+		{"on no branch beside a branch of a remote", "it holds refs/remotes/origin/main", [][]string{{"update-ref", "refs/remotes/origin/main", "HEAD"}}, ""},
+		{"on no branch beside a tag", "it holds refs/tags/v1", [][]string{{"tag", "v1"}}, ""},
+		{"on no branch beside a kept stash", "it holds refs/stash", [][]string{{"update-ref", "refs/stash", "HEAD"}}, ""},
+		{"on the only branch, named like that of a stage", "HEAD is on " + stage, [][]string{{"checkout", "-q", "-b", worktree.BranchPrefix + "gate-test"}}, ""},
+		{"on a branch without a commit beside the one of a stage", "HEAD is on refs/heads/main", [][]string{{"branch", worktree.BranchPrefix + "gate-test"}, {"symbolic-ref", "HEAD", "refs/heads/main"}}, ""},
+		{"on no branch beside the one of a stage and a tag behind it", "it holds refs/tags/v1", [][]string{{"branch", worktree.BranchPrefix + "gate-test"}, {"tag", "v1"}}, ""},
+		{"on no branch beside one that ends like that of a stage", "it holds refs/heads/topic/wt/gate-test", [][]string{{"branch", "topic/" + worktree.BranchPrefix + "gate-test"}}, ""},
+		{"on no branch beside one that starts almost like that of a stage", "it holds refs/heads/wtx", [][]string{{"branch", "wtx"}}, ""},
+		{"stage beside a branch", "it holds refs/heads/main", [][]string{addStage, {"branch", "main"}}, "linked"},
+		{"stage beside a remote elsewhere", "remote.origin.url" + elsewhere, [][]string{addStage, {"remote", "add", "origin", "https://code.example.org/acme/kit.git"}}, "linked"},
+		{"stage beside a main worktree on the branch of another", "HEAD is on refs/heads/wt/other", [][]string{{"checkout", "-q", "-b", worktree.BranchPrefix + "other"}, addStage}, "linked"},
+		{"linked worktree on another branch", "HEAD is on refs/heads/topic", [][]string{{"worktree", "add", "-q", "-b", "topic", "linked"}}, "linked"},
+		{"origin elsewhere", "remote.origin.url" + elsewhere, [][]string{{"remote", "add", "origin", "https://code.example.org/acme/kit.git"}}, ""},
+		{"second remote elsewhere", "remote.upstream.url" + elsewhere, [][]string{
 			{"remote", "add", "origin", "/srv/acme/kit.git"},
 			{"remote", "add", "upstream", "git@code.example.org:acme/kit.git"},
-		}},
-		{"remote on this host that pushes elsewhere", [][]string{
+		}, ""},
+		{"remote on this host that pushes elsewhere", "remote.origin.pushurl" + elsewhere, [][]string{
 			{"remote", "add", "origin", "/srv/acme/kit.git"},
 			{"remote", "set-url", "--push", "origin", "ssh://git@code.example.org/acme/kit.git"},
-		}},
-		{"no setting", [][]string{{"config", "--unset", RemoteWorkspaceKey}}},
-		{"setting says false", [][]string{{"config", RemoteWorkspaceKey, "false"}}},
-		{"setting without a value", [][]string{{"config", RemoteWorkspaceKey, ""}}},
-	} {
+		}, ""},
+		{"no setting", "", [][]string{{"config", "--unset", RemoteWorkspaceKey}}, ""},
+		{"setting says false", "", [][]string{{"config", RemoteWorkspaceKey, "false"}}, ""},
+		{"setting without a value", "", [][]string{{"config", RemoteWorkspaceKey, ""}}, ""},
+		{"setting of one worktree", "", [][]string{
+			{"config", "--unset", RemoteWorkspaceKey},
+			{"config", "extensions.worktreeConfig", "true"},
+			{"config", "--worktree", RemoteWorkspaceKey, "true"},
+		}, ""},
+	}
+}
+
+// Negative: the setting written by hand where a branch, a tag, another ref or a remote elsewhere is, or where HEAD is on a
+// branch, as in every checkout on a workstation, does not count, and the reason names what is there and no address. Nor does a
+// workspace without the setting, with another value or with one for this worktree alone, which has no reason to give.
+func TestRemoteWorkspace_Negative_Checkout(t *testing.T) {
+	for _, tc := range workspaceMarks() {
 		t.Run(tc.name, func(t *testing.T) {
-			if got, err := RemoteWorkspace(workspaceContext(t), stepWorkspace(t, "", tc.commands...)); err != nil || got {
-				t.Errorf("%t, %v, want no workspace of a remote step", got, err)
+			want := tc.reason
+			if want != "" {
+				want = namesItself + want
+			}
+			if got, reason, err := RemoteWorkspace(workspaceContext(t), filepath.Join(stepWorkspace(t, "", tc.commands...), tc.folder)); err != nil || got || reason != want {
+				t.Errorf("%t, %q, %v, want no workspace of a remote step and the reason %q", got, reason, err, want)
 			}
 		})
 	}
@@ -126,8 +177,8 @@ func TestRemoteWorkspace_Negative_SettingFromOutside(t *testing.T) {
 			if read, err := util.RunGit(ctx, repo, "config", "--get", RemoteWorkspaceKey); err != nil || read != "true" {
 				t.Fatalf("git reads %q, %v, so the case shows nothing", read, err)
 			}
-			if got, err := RemoteWorkspace(ctx, repo); err != nil || got {
-				t.Errorf("%t, %v, want no workspace of a remote step", got, err)
+			if got, reason, err := RemoteWorkspace(ctx, repo); err != nil || got || reason != "" {
+				t.Errorf("%t, %q, %v, want no workspace of a remote step", got, reason, err)
 			}
 		})
 	}
@@ -139,19 +190,19 @@ func TestRemoteWorkspace_Boundary_RootAndInputs(t *testing.T) {
 	repo := stepWorkspace(t, "")
 	writePolicyFile(t, repo, "below/file", "")
 	for _, dir := range []string{filepath.Join(repo, "below"), t.TempDir()} {
-		if got, err := RemoteWorkspace(workspaceContext(t), dir); err != nil || got {
+		if got, _, err := RemoteWorkspace(workspaceContext(t), dir); err != nil || got {
 			t.Errorf("%s: %t, %v, want no workspace of a remote step", dir, got, err)
 		}
 	}
-	if got, err := RemoteWorkspace(nil, repo); err == nil || got { //nolint:staticcheck // a nil context is the refused input
+	if got, _, err := RemoteWorkspace(nil, repo); err == nil || got { //nolint:staticcheck // a nil context is the refused input
 		t.Errorf("a nil context: %t, %v", got, err)
 	}
-	if got, err := RemoteWorkspace(workspaceContext(t), filepath.Join(repo, "absent")); err == nil || got {
+	if got, _, err := RemoteWorkspace(workspaceContext(t), filepath.Join(repo, "absent")); err == nil || got {
 		t.Errorf("a folder that is not there: %t, %v", got, err)
 	}
 	ctx, cancel := context.WithCancel(workspaceContext(t))
 	cancel()
-	if got, err := RemoteWorkspace(ctx, repo); err == nil || got {
+	if got, _, err := RemoteWorkspace(ctx, repo); err == nil || got {
 		t.Errorf("a cancelled read: %t, %v", got, err)
 	}
 }
@@ -160,9 +211,16 @@ func TestRemoteWorkspace_Boundary_RootAndInputs(t *testing.T) {
 func TestRemoteWorkspace_UnansweredRead(t *testing.T) {
 	refuse := gitRefusing(t)
 	repo := stepWorkspace(t, "")
-	for _, word := range []string{"--show-scope", "--show-prefix", "symbolic-ref", "for-each-ref", "--get-regexp"} {
+	testsupport.RunFixtureGit(t, repo, []string{"worktree", "add", "-q", "-b", worktree.BranchPrefix + "gate-test", "linked"})
+	main, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, word := range []string{
+		"--show-scope", "--show-prefix", "symbolic-ref", "for-each-ref", "--get-regexp", "--git-common-dir", "--git-dir=" + filepath.Join(main, ".git"),
+	} {
 		refuse(word)
-		if got, err := RemoteWorkspace(workspaceContext(t), repo); err == nil || got || !strings.Contains(err.Error(), "planted refusal") {
+		if got, _, err := RemoteWorkspace(workspaceContext(t), filepath.Join(repo, "linked")); err == nil || got || !strings.Contains(err.Error(), "planted refusal") {
 			t.Errorf("git refuses %s: %t, %v", word, got, err)
 		}
 	}
@@ -177,7 +235,7 @@ func TestPathOnThisHost(t *testing.T) {
 	}
 	for _, address := range []string{
 		"git://code.example.org/kit.git", "https://code.example.org/acme/kit.git", "ssh://git@code.example.org:22/kit.git", "git@code.example.org:kit.git",
-		"code.example.org:kit", "FILE:///srv/kit.git", "ext::sh -c kit", "ftp://code.example.org/kit",
+		"code.example.org:kit", "file:/srv/acme/kit.git", "file:kit.git", "FILE:///srv/kit.git", "ext::sh -c kit", "ftp://code.example.org/kit",
 	} {
 		if pathOnThisHost(address) {
 			t.Errorf("%q is read as a path on this host", address)

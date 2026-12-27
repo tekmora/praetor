@@ -20,13 +20,14 @@ const workspaceProbeEnv = "PRAETOR_TEST_WORKSPACE_FOLDER"
 
 // workspaceAnswer is config.RemoteWorkspace of folder as a word.
 func workspaceAnswer(ctx context.Context, folder string) string {
-	switch remote, err := config.RemoteWorkspace(ctx, folder); {
+	switch inside, reason, err := config.RemoteWorkspace(ctx, folder); {
 	case err != nil:
 		return "error: " + err.Error()
-	case remote:
+	case inside:
 		return "workspace"
+	default:
+		return "checkout" + reason
 	}
-	return "checkout"
 }
 
 // TestRunRemote_WorkspaceNamesItself asks in the workspace of a step and in the checkout it was made of. Only the first is the
