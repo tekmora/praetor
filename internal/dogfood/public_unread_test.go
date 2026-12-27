@@ -65,17 +65,13 @@ func unreadManifest(entered time.Time, paths ...string) string {
 
 // unreadReport is a suite report of one verified public case whose checkout holds two scripts no shell rule reads: run.sh, which
 // its committed manifest waives from entered on, and gate.sh, which it does not. With changed, run.sh is among the changed files
-// of every attempt and was judged under the waiver.
+// of every attempt and was judged under the waiver. The loop runs once per manifest and package run (sharedLoopTemplate); every
+// caller judges, and may damage, its own copy of the checkout with its git objects.
 func unreadReport(t *testing.T, entered time.Time, changed bool) *SuiteReport {
 	t.Helper()
-	opts, _ := publicLoopFixture(t, map[string]string{
+	loop := copyLoopTemplate(t, sharedLoopTemplate(t, map[string]string{
 		".standards.yaml": unreadManifest(entered, "run.sh"), "run.sh": unreadGate, "gate.sh": unreadGate,
-	})
-	opts.Apply = true
-	loop, err := RunPublicLoop(t.Context(), opts)
-	if err != nil || !loop.Verified {
-		t.Fatalf("adoption with unread scripts: %v (%+v)", err, loop)
-	}
+	}))
 	item := &loop.Results[0]
 	anchor := publicPolicyAnchor{Policy: item.Plan.EffectivePolicy, Scan: item.OriginalScan}
 	for i := range item.Attempts {
@@ -83,10 +79,11 @@ func unreadReport(t *testing.T, entered time.Time, changed bool) *SuiteReport {
 		if changed {
 			attempt.ChangedFiles = append(attempt.ChangedFiles, "run.sh")
 		}
-		attempt.Verification, err = verifyPublicCheckout(t.Context(), item.Checkout, anchor, attempt.ChangedFiles)
+		check, err := verifyPublicCheckout(t.Context(), item.Checkout, anchor, attempt.ChangedFiles)
 		if err != nil {
 			t.Fatalf("live verdict under the waiver: %v", err)
 		}
+		attempt.Verification = check
 	}
 	item.RequestedSHA = item.SourceSHA
 	pinned := item.Repository + "#" + item.SourceSHA

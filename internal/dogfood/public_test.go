@@ -20,6 +20,7 @@ import (
 func TestRunPublicLoopAppliesAndRechecksImmutableFixture(t *testing.T) {
 	opts, sha := publicLoopFixture(t)
 	opts.Apply = true
+	opts.SourceRoot = sourceCheckout(t)
 	report, err := RunPublicLoop(context.Background(), opts)
 	if err != nil {
 		t.Fatalf("public loop failed: %v (%+v)", err, report)
@@ -50,6 +51,7 @@ func TestRunPublicLoopAppliesAndRechecksImmutableFixture(t *testing.T) {
 	if contents := publicRead(t, filepath.Join(result.Checkout, "fixture.go")); contents != "package fixture\n" {
 		t.Fatal("upstream source changed")
 	}
+	requireSameAdoption(t, opts, result.Checkout)
 }
 
 func TestRunPublicLoopDryRunIsOnlyPlanned(t *testing.T) {
@@ -170,6 +172,8 @@ func TestPublicEvidenceFailurePreservesApplyError(t *testing.T) {
 	}
 }
 
+// publicLoopFixture is a run over a new upstream of one commit that holds fixture.go and extraFiles, adopting from sourceFixture,
+// and the name of that commit.
 func publicLoopFixture(t *testing.T, extraFiles ...map[string]string) (PublicLoopOptions, string) {
 	t.Helper()
 	return publicLoopFixtureWith(t, false, extraFiles...)
@@ -210,11 +214,8 @@ func publicLoopFixtureWith(t *testing.T, blockEvidence bool, extraFiles ...map[s
 	if err != nil {
 		t.Fatal(err)
 	}
+	source := sourceFixture(t)
 	installPublicGitFixture(t, git, fixture, blockEvidence)
-	source, err := filepath.Abs("../..")
-	if err != nil {
-		t.Fatal(err)
-	}
 	return PublicLoopOptions{Repositories: []string{"https://github.com/spf13/cobra"}, SourceRoot: source, ArtifactDir: filepath.Join(t.TempDir(), "evidence")}, strings.TrimSpace(sha)
 }
 

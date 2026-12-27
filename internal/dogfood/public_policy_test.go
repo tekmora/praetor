@@ -22,11 +22,14 @@ func publicPolicyFunction(lines int) string {
 
 // adoptedPolicyFixture returns a verified public-loop report for a fixture whose manifest sets
 // max_func_loc to limit and whose one function spans lines, with the anchor its checks run
-// against. The loop runs once per argument pair and package run (sharedPolicyTemplate); every
+// against. The loop runs once per argument pair and package run (sharedLoopTemplate); every
 // caller gets its own copy of the retained checkout and of the report, so it may change either.
 func adoptedPolicyFixture(t *testing.T, limit, lines int) (*PublicLoopReport, publicPolicyAnchor) {
 	t.Helper()
-	report := copyPolicyTemplate(t, sharedPolicyTemplate(t, limit, lines))
+	manifest := fmt.Sprintf("version: 1\nrepository:\n  owner: example\n  name: fixture\nprofiles: [framework]\noverrides:\n  complexity:\n    max_func_loc: %d\n", limit)
+	report := copyLoopTemplate(t, sharedLoopTemplate(t, map[string]string{
+		"fixture.go": publicPolicyFunction(lines), ".standards.yaml": manifest,
+	}))
 	item := report.Results[0]
 	return report, publicPolicyAnchor{Policy: item.Plan.EffectivePolicy, Scan: item.OriginalScan}
 }
