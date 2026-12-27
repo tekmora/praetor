@@ -119,8 +119,8 @@ def _stop_budget():
         common, "CHECKPOINT_GRACE"
     ):
         raise CheckpointError(
-            "common.py lacks bounded listed_worktrees. Restore checkpoint.py and "
-            "common.py from the same reviewed checkout."
+            "common.py lacks bounded listed_worktrees. Restore the checkpoint "
+            "scripts and their modules from the same reviewed checkout."
         )
     raw = os.environ.get(BUDGET_ENV, str(STOP_SECONDS))
     try:
@@ -180,8 +180,9 @@ def _require_capture_result():
     """Reject partial adoptions with an older common.py before starting a command."""
     if "capture_result" not in (run_bounded.__kwdefaults__ or {}):
         raise HookError(
-            "common.py lacks run_bounded capture_result. Restore both scripts "
-            "from the same reviewed checkout before running praetorctl adopt."
+            "common.py lacks run_bounded capture_result. Restore the checkpoint "
+            "scripts and their modules from the same reviewed checkout before "
+            "running praetorctl adopt."
         )
 
 

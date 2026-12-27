@@ -1031,12 +1031,12 @@ scripts belong to that vendored bundle and are never refreshed
 (`TestReconcileEvasionHook_Boundary_VendoredPriorKeptAndUnreadableUnverified`,
 `TestReconcileCheckpointBundle_Boundary_VendoredPriorScriptKept`,
 `TestAdopt_Boundary_CanonicalLefthookKeepsEarlierCheckpoint`). Adoption fills a missing
-`checkpoint.py` or `common.py` only if its partner is missing or matches the verified source, and
-a module only beside scripts that import it and match that source
+`checkpoint.py` or `common.py` only if every checkpoint script and module present matches the
+verified source, and a module only beside scripts that import it and match that source
 (`TestVendoredModules_GapsAreFilledAndEditsKept`, `TestVendoredModules_NeededOneMissingIsRefused`).
 When the missing file would sit beside a different version, adoption refuses the
-installation before writing any bundle file. Restore both scripts from the same
-reviewed checkout and rerun adoption (`TestVendoredHelper_RefusesMixedPair`).
+installation before writing any bundle file. Restore the checkpoint scripts and their
+modules from the same reviewed checkout and rerun adoption (`TestVendoredHelper_RefusesMixedPair`).
 A script that is no readable regular file, a symlink for example, is refused as well,
 because nothing can compare it. When both scripts can be read, adoption keeps them
 together and reports one note if either differs from the source. It still installs a missing launcher and local

@@ -109,7 +109,7 @@ var priorCheckpointDigests = map[string]map[string]string{
 		"0672d8b9b8e3c159a7769aeb30c4b940b034210956d2132a617c0353884138d1": "scripts split into modules below 500 lines of code",
 	},
 	checkpointBase: {
-		"09803adff4514b181988522686566ee4108cebe6d4e303490014fcf05b90917f": "scripts split into modules below 500 lines of code",
+		"a7d2b43730c01b5fe71d1016a6e2a186302cbf60d1692f27e8e1ad64a7186b56": "scripts split into modules below 500 lines of code",
 	},
 	checkpointPolicyModule: {
 		"25e5297c5cac2480eb3c42f5bac0e694aac21775d5c2e4c5793692584d694500": "scripts split into modules below 500 lines of code",
