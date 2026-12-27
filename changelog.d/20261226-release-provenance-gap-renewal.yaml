@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@proton.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: changed
+title: "The repository's own HISS-11 exception for the release workflow is renewed until 2027-04-25. Praetor's release provenance stays at SLSA Build Level 2 until the release build moves to the SLSA generator or an isolated reusable workflow."
+issue: "#799"
+breaking: false

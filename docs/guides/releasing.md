@@ -302,8 +302,10 @@ in the exceptions list of `.standards.yaml`, the one per-file exception list
 exceptions:
   - rule: "HISS-11"
     path: ".github/workflows/release-binaries.yml"
-    reason: "release provenance not yet built by an isolated Level 3 builder; the release job reaches Level 2 (#799)"
-    expires: "2027-01-04"
+    category: "D"
+    reason: "category D: the release provenance is signed in the job that runs the build, so the release reaches SLSA Build Level 2, not the declared 3; Level 3 needs signing that the build steps cannot reach, through the SLSA generator or an isolated reusable workflow that builds and attests. Next step: move the release build there and prove it on a release run (#799)"
+    entered: "2026-12-26"
+    expires: "2027-04-25"
 ```
 
 `path` names the workflow the measurement read, the one the failure line names; with no workflow
@@ -313,7 +315,7 @@ every exceptions entry (`config.ValidateExceptions`): one workflow file directly
 gate prints the declared and measured values with the entry's reason and expiry and passes:
 
 ```text
-[PASS] Supply chain (HISS-11): declared gap, excepted until 2027-01-04 by the exceptions entry (rule HISS-11, .github/workflows/release-binaries.yml): release provenance not yet built by an isolated Level 3 builder; the release job reaches Level 2 (#799)
+[PASS] Supply chain (HISS-11): declared gap, excepted until 2027-04-25 by the exceptions entry (rule HISS-11, .github/workflows/release-binaries.yml): category D: the release provenance is signed in the job that runs the build, so the release reaches SLSA Build Level 2, not the declared 3; Level 3 needs signing that the build steps cannot reach, through the SLSA generator or an isolated reusable workflow that builds and attests. Next step: move the release build there and prove it on a release run (#799)
   - policy declares SLSA Build Level 3 but the workflows reach Level 2 (.github/workflows/release-binaries.yml). Level 3 needs ...
 ```
 
