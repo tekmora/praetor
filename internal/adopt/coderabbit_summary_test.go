@@ -13,7 +13,7 @@ import (
 func TestCodeRabbitSummaryPlacement(t *testing.T) {
 	const key = "high_level_summary_in_walkthrough"
 	const start = "inheritance: true\nreviews:\n  finishing_touches: {autofix: {enabled: false}}\n"
-	for _, choice := range []string{"", "true", "false"} {
+	for _, choice := range []string{"", "true", "false", "!!bool true", "!!bool false"} {
 		initial, want := start, "  "+key+": true"
 		if choice != "" {
 			want = "  " + key + ": " + choice + " # user choice"
@@ -34,7 +34,7 @@ func TestCodeRabbitSummaryPlacement(t *testing.T) {
 func TestCodeRabbitInvalidSummaryPlacement(t *testing.T) {
 	const key = "high_level_summary_in_walkthrough"
 	const start = "reviews:\n"
-	for _, invalid := range []string{"'false'", "null", "[]", "{}"} {
+	for _, invalid := range []string{"'false'", "null", "[]", "{}", "!!bool garbage", "!!bool 0"} {
 		if _, err := mergeCodeRabbit(t.Context(), []byte(start+"  "+key+": "+invalid+"\n")); err == nil || !strings.Contains(err.Error(), key) {
 			t.Errorf("expected a summary placement error for %q, got %v", invalid, err)
 		}

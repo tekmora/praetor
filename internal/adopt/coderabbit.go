@@ -128,6 +128,10 @@ func codeRabbitKeyValue(key string, old *yaml.Node) (*yaml.Node, bool, error) {
 		if old.Kind != yaml.ScalarNode || old.Tag != "!!bool" {
 			return nil, false, fmt.Errorf("reviews.%s must be a boolean", key)
 		}
+		var choice bool
+		if err := old.Decode(&choice); err != nil {
+			return nil, false, fmt.Errorf("reviews.%s must be a boolean: %w", key, err)
+		}
 		return old, false, nil
 	}
 	if key == "drafts" {
