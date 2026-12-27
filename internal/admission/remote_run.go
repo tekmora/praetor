@@ -436,6 +436,7 @@ trap ':' PIPE
 cd -- "$run"
 physical=$(pwd -P)
 git init -q --template= --object-format="$format"
+git config ` + config.RemoteWorkspaceKey + ` true
 head -c "$size" | git bundle unbundle - >/dev/null
 git update-ref --no-deref HEAD "$head"
 # This folder, the root of the checkout, stays private. What comes into it and the step get the usual mask.

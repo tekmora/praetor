@@ -7,93 +7,133 @@ package config
 import (
 	"context"
 	"errors"
-	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/cordanaLLM/praetor/internal/testsupport"
-	"github.com/cordanaLLM/praetor/internal/util"
 )
 
-// forgeWorkspace is a repository as identityRepo makes it, with kind written down under WorkspaceForgeKey.
+// forgeWorkspace is stepWorkspace with kind written down under WorkspaceForgeKey, and then with an origin remote remote, "" for
+// none, as a step can add one.
 func forgeWorkspace(t *testing.T, remote, declared, kind string) string {
 	t.Helper()
-	repo := identityRepo(t, "kit", remote, forgeManifest(declared))
-	if _, err := util.RunGit(t.Context(), repo, "config", WorkspaceForgeKey, kind); err != nil {
-		t.Fatal(err)
+	repo := stepWorkspace(t, declared, []string{"config", WorkspaceForgeKey, kind})
+	if remote != "" {
+		testsupport.RunFixtureGit(t, repo, []string{"remote", "add", "origin", remote})
 	}
 	return repo
 }
 
-// Positive: without a network origin remote the kind written down answers, also in a linked worktree of the workspace.
-func TestWorkspaceForge_Positive_AnswersWithoutOrigin(t *testing.T) {
-	for _, remote := range []string{"", "/srv/acme/kit.git"} {
+// Positive: in the workspace of a remote step the kind written down answers an audit, also beside an origin remote on this host
+// and in a linked worktree. ResolveRepositoryForge and OriginForge, which writers and admission ask, never follow it.
+func TestAuditedForge_Positive_AnswersInTheWorkspace(t *testing.T) {
+	ctx := workspaceContext(t)
+	for _, remote := range []string{"", "/srv/acme/kit.git", "../kit.git", "file:///srv/acme/kit.git"} {
 		for _, forge := range forges {
 			repo := forgeWorkspace(t, remote, "", string(forge))
-			if got, err := ResolveRepositoryForge(t.Context(), repo); err != nil || got != forge {
+			if got, err := AuditedRepositoryForge(ctx, repo); err != nil || got != forge {
 				t.Errorf("remote %q, kind %s: %q, %v", remote, forge, got, err)
+			}
+			if got, err := ResolveRepositoryForge(ctx, repo); !errors.Is(err, ErrForgeUndeclared) {
+				t.Errorf("remote %q, kind %s: a writer follows the setting: %q, %v", remote, forge, got, err)
+			}
+			if got, err := OriginForge(ctx, repo); !errors.Is(err, ErrForgeUndeclared) {
+				t.Errorf("remote %q, kind %s: admission would send the setting: %q, %v", remote, forge, got, err)
 			}
 		}
 	}
 	repo := forgeWorkspace(t, "", "", "github")
 	linked := filepath.Join(t.TempDir(), "linked")
-	testsupport.RunFixtureGit(t, repo, []string{"commit", "-q", "--allow-empty", "-m", "fixture"}, []string{"worktree", "add", "-q", linked})
-	if got, err := ResolveRepositoryForge(t.Context(), linked); err != nil || got != ForgeGitHub {
+	testsupport.RunFixtureGit(t, repo, []string{"worktree", "add", "-q", "--detach", linked})
+	if got, err := AuditedRepositoryForge(ctx, linked); err != nil || got != ForgeGitHub {
 		t.Errorf("linked worktree: %q, %v", got, err)
 	}
 }
 
-// Negative: a declaration and a network origin remote come first, a kind of no known name is refused by the name of the
-// setting, and a setting outside the repository's own configuration does not count.
-func TestWorkspaceForge_Negative_NeverOverrules(t *testing.T) {
-	if got, err := ResolveRepositoryForge(t.Context(), forgeWorkspace(t, "", "forgejo", "github")); err != nil || got != ForgeForgejo {
+// Negative: a declaration and the host of the origin remote come first, a kind of no known name is refused by the name of the
+// setting, and a manifest that cannot be read stays an error.
+func TestAuditedForge_Negative_NeverOverrules(t *testing.T) {
+	ctx := workspaceContext(t)
+	if got, err := AuditedRepositoryForge(ctx, forgeWorkspace(t, "", "forgejo", "github")); err != nil || got != ForgeForgejo {
 		t.Errorf("declared forgejo: %q, %v", got, err)
 	}
-	if got, err := ResolveRepositoryForge(t.Context(), forgeWorkspace(t, "https://github.com/acme/kit.git", "", "forgejo")); err != nil || got != ForgeGitHub {
+	if got, err := AuditedRepositoryForge(ctx, forgeWorkspace(t, "https://github.com/acme/kit.git", "", "forgejo")); err != nil || got != ForgeGitHub {
 		t.Errorf("github.com origin: %q, %v", got, err)
 	}
-	if got, err := ResolveRepositoryForge(t.Context(), forgeWorkspace(t, "https://code.example.org/acme/kit.git", "", "github")); !errors.Is(err, ErrForgeUndeclared) {
-		t.Errorf("unknown origin host: %q, %v, want ErrForgeUndeclared", got, err)
-	}
 	for _, kind := range []string{"gitea", "GitHub", ""} {
-		_, err := ResolveRepositoryForge(t.Context(), forgeWorkspace(t, "", "", kind))
+		_, err := AuditedRepositoryForge(ctx, forgeWorkspace(t, "", "", kind))
 		if err == nil || errors.Is(err, ErrForgeUndeclared) || !strings.Contains(err.Error(), WorkspaceForgeKey) {
 			t.Errorf("kind %q: %v, want a refusal naming %s", kind, err, WorkspaceForgeKey)
 		}
 	}
-	settings := t.TempDir()
-	writePolicyFile(t, settings, "gitconfig", "[praetor]\n\tworkspaceForge = github\n")
-	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(settings, "gitconfig"))
-	if got, err := ResolveRepositoryForge(t.Context(), identityRepo(t, "kit", "", forgeManifest(""))); !errors.Is(err, ErrForgeUndeclared) {
-		t.Errorf("setting of the user: %q, %v, want ErrForgeUndeclared", got, err)
+	broken := forgeWorkspace(t, "", "", "github")
+	writePolicyFile(t, broken, ManifestFileName, "repository: [\n")
+	if got, err := AuditedRepositoryForge(ctx, broken); err == nil || errors.Is(err, ErrForgeUndeclared) {
+		t.Errorf("broken manifest: %q, %v", got, err)
+	}
+}
+
+// Negative: an origin remote that names a host leaves the forge to the manifest, also when its path has no owner and so names no
+// repository.
+func TestAuditedForge_Negative_OriginOnAnotherHost(t *testing.T) {
+	for _, remote := range []string{
+		"git://code.example.org/kit.git", "ssh://git@code.example.org/kit.git", "git@code.example.org:kit.git", "https://code.example.org/kit",
+		"https://code.example.org/acme/kit.git", "git://github.com/kit.git",
+	} {
+		if got, err := AuditedRepositoryForge(workspaceContext(t), forgeWorkspace(t, remote, "", "github")); !errors.Is(err, ErrForgeUndeclared) {
+			t.Errorf("%s: %q, %v, want ErrForgeUndeclared", remote, got, err)
+		}
+	}
+}
+
+// Negative: both settings written by hand in a checkout on a workstation name no forge. Neither does a kind in the configuration
+// of the user, nor a workspace without one.
+func TestAuditedForge_Negative_SettingsByHand(t *testing.T) {
+	commit := []string{"commit", "-q", "--allow-empty", "-m", "fixture"}
+	for _, tc := range []struct {
+		name     string
+		commands [][]string
+	}{
+		{"new repository", nil},
+		{"on a branch", [][]string{commit}},
+		{"on no branch", [][]string{commit, {"checkout", "-q", "--detach"}}},
+	} {
+		repo := identityRepo(t, "kit", "", forgeManifest(""))
+		testsupport.RunFixtureGit(t, repo, tc.commands...)
+		testsupport.RunFixtureGit(t, repo, []string{"config", RemoteWorkspaceKey, "true"}, []string{"config", WorkspaceForgeKey, "github"})
+		if got, err := AuditedRepositoryForge(workspaceContext(t), repo); !errors.Is(err, ErrForgeUndeclared) {
+			t.Errorf("%s: %q, %v, want ErrForgeUndeclared", tc.name, got, err)
+		}
+	}
+	file := writePolicyFile(t, t.TempDir(), "gitconfig", "[praetor]\n\tworkspaceForge = github\n")
+	if got, err := AuditedRepositoryForge(workspaceContext(t, "GIT_CONFIG_GLOBAL="+filepath.ToSlash(file)), stepWorkspace(t, "")); !errors.Is(err, ErrForgeUndeclared) {
+		t.Errorf("workspace, kind of the user: %q, %v, want ErrForgeUndeclared", got, err)
+	}
+	if got, err := AuditedRepositoryForge(workspaceContext(t), stepWorkspace(t, "")); !errors.Is(err, ErrForgeUndeclared) {
+		t.Errorf("workspace, no kind: %q, %v, want ErrForgeUndeclared", got, err)
 	}
 }
 
 // Boundary: the kind holds for the root of the workspace and for no folder below it. A folder that is no repository has no
 // kind, and a read that was cancelled is no answer.
-func TestWorkspaceForge_Boundary_RootOnly(t *testing.T) {
+func TestAuditedForge_Boundary_RootOnly(t *testing.T) {
 	repo := forgeWorkspace(t, "", "", "github")
 	below := filepath.Join(repo, "below")
 	writePolicyFile(t, repo, "below/.standards.yaml", forgeManifest(""))
-	if got, err := ResolveRepositoryForge(t.Context(), below); !errors.Is(err, ErrForgeUndeclared) {
+	ctx := workspaceContext(t)
+	if got, err := AuditedRepositoryForge(ctx, below); !errors.Is(err, ErrForgeUndeclared) {
 		t.Errorf("folder below: %q, %v, want ErrForgeUndeclared", got, err)
 	}
-	if got, err := ResolveRepositoryForge(t.Context(), filepath.Join(below, "..")); err != nil || got != ForgeGitHub {
+	if got, err := AuditedRepositoryForge(ctx, filepath.Join(below, "..")); err != nil || got != ForgeGitHub {
 		t.Errorf("root by way of a folder: %q, %v", got, err)
 	}
-	ctx, err := util.WithCommandEnvironment(t.Context(), testsupport.HermeticGitEnv(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, err := ResolveRepositoryForge(ctx, t.TempDir()); !errors.Is(err, ErrForgeUndeclared) {
+	if got, err := AuditedRepositoryForge(ctx, t.TempDir()); !errors.Is(err, ErrForgeUndeclared) {
 		t.Errorf("no repository: %q, %v, want ErrForgeUndeclared", got, err)
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	cancel()
-	if got, err := ResolveRepositoryForge(ctx, repo); err == nil || errors.Is(err, ErrForgeUndeclared) {
+	if got, err := AuditedRepositoryForge(ctx, repo); err == nil || errors.Is(err, ErrForgeUndeclared) {
 		t.Errorf("cancelled read: %q, %v", got, err)
 	}
 }
@@ -116,26 +156,13 @@ func TestOriginForge_ReadsNoManifest(t *testing.T) {
 	}
 }
 
-// A read of the setting that git does not answer is an error and never "no kind": git before 2.26 knows no --show-scope.
-func TestWorkspaceForge_UnansweredRead(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the stand-in for git is a shell script")
-	}
-	git, err := exec.LookPath("git")
-	if err != nil {
-		t.Skipf("git unavailable: %v", err)
-	}
+// A read of a setting that git does not answer is an error and never "no kind": git before 2.26 knows no --show-scope.
+func TestAuditedForge_UnansweredRead(t *testing.T) {
+	refuse := gitRefusing(t)
 	repo := forgeWorkspace(t, "", "", "github")
-	path := os.Getenv("PATH")
-	for _, refused := range []string{"--show-scope", "--show-prefix"} {
-		bin := t.TempDir()
-		stub := writePolicyFile(t, bin, "git", "#!/bin/sh\ncase \" $* \" in *\" "+refused+" \"*) echo planted refusal >&2; exit 129 ;; esac\nexec '"+git+"' \"$@\"\n")
-		// nosemgrep: go_file-permissions_rule-fileperm, go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a stub run through PATH needs the owner execute bit
-		if err := os.Chmod(stub, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		t.Setenv("PATH", bin+string(os.PathListSeparator)+path)
-		if got, err := ResolveRepositoryForge(t.Context(), repo); err == nil || errors.Is(err, ErrForgeUndeclared) || !strings.Contains(err.Error(), "planted refusal") {
+	for _, refused := range []string{RemoteWorkspaceKey, WorkspaceForgeKey, "--show-prefix"} {
+		refuse(refused)
+		if got, err := AuditedRepositoryForge(workspaceContext(t), repo); err == nil || errors.Is(err, ErrForgeUndeclared) || !strings.Contains(err.Error(), "planted refusal") {
 			t.Errorf("git refuses %s: %q, %v", refused, got, err)
 		}
 	}

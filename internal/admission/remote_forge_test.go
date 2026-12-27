@@ -36,9 +36,9 @@ exec sh -c "$command"
 `
 )
 
-// forgeAnswer is the forge of folder as config.ResolveRepositoryForge gives it, or refusedForge for its named refusal.
+// forgeAnswer is the forge of folder as config.AuditedRepositoryForge gives it, or refusedForge for its named refusal.
 func forgeAnswer(ctx context.Context, folder string) string {
-	forge, err := config.ResolveRepositoryForge(ctx, folder)
+	forge, err := config.AuditedRepositoryForge(ctx, folder)
 	switch {
 	case errors.Is(err, config.ErrForgeUndeclared):
 		return refusedForge
@@ -227,6 +227,50 @@ func TestRunRemote_ForgeOfAnotherCheckoutInside(t *testing.T) {
 				t.Fatalf("here %q, on the executor %q, want %q and %q: %v\n%s", run.own, answer, tc.own, tc.want, run.err, run.all)
 			}
 		})
+	}
+}
+
+// TestRunRemote_ForgeSettingsByHandStay writes both settings of a workspace into a checkout without an origin. The checkout gets
+// the refusal it got before and none is sent, so the executor refuses too. The last case has all marks of a workspace, and not
+// even then does admission take the kind from the setting.
+func TestRunRemote_ForgeSettingsByHandStay(t *testing.T) {
+	byHand := [][]string{{"config", config.RemoteWorkspaceKey, "true"}, {"config", config.WorkspaceForgeKey, "github"}}
+	for _, tc := range []struct {
+		name, origin, own string
+		commands          [][]string
+	}{
+		{"on a branch", "", refusedForge, nil},
+		{"on a branch, origin on another host", unknownOrigin, refusedForge, nil},
+		{"on no branch", "", refusedForge, [][]string{{"checkout", "-q", "--detach"}}},
+		{"like a workspace", "", "github", [][]string{{"branch", "-m", "fixture"}, {"checkout", "-q", "--detach"}, {"branch", "-q", "-D", "fixture"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := runForge(t, forgeCheckout(t, "", tc.origin, append(tc.commands, byHand...)...), "", ".", os.Args[0])
+			if answer := strings.TrimSuffix(run.said, "\n"); run.err != nil || run.own != tc.own || answer != refusedForge {
+				t.Fatalf("here %q, on the executor %q, want %q and %q: %v\n%s", run.own, answer, tc.own, refusedForge, run.err, run.all)
+			}
+			if strings.Contains(run.sent, config.WorkspaceForgeKey) {
+				t.Errorf("a setting written by hand was sent:\n%s", run.sent)
+			}
+		})
+	}
+}
+
+// TestRunRemote_ForgeOfAnOriginTheStepAdds: beside an origin remote on another host, with or without an owner in its path, the
+// kind of the checkout no longer answers. A path on the executor names no host, so it leaves the kind as it is.
+func TestRunRemote_ForgeOfAnOriginTheStepAdds(t *testing.T) {
+	checkout := forgeCheckout(t, "", githubOrigin)
+	for _, tc := range []struct{ origin, want string }{
+		{"git://code.example.org/kit.git", refusedForge},
+		{"git@code.example.org:kit.git", refusedForge},
+		{unknownOrigin, refusedForge},
+		{"/srv/acme/kit.git", "github"},
+		{"file:///srv/acme/kit.git", "github"},
+	} {
+		run := runForge(t, checkout, "", ".", "sh", "-c", `git remote add origin "$1" && "$2"`, "origin", tc.origin, os.Args[0])
+		if answer := strings.TrimSuffix(run.said, "\n"); run.err != nil || answer != tc.want {
+			t.Errorf("%s: %q, want %q: %v\n%s", tc.origin, answer, tc.want, run.err, run.all)
+		}
 	}
 }
 

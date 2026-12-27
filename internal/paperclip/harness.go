@@ -118,6 +118,14 @@ func SynthesizeHarness(ctx context.Context, repoPath string, facts hisscatalog.F
 	return SynthesizeHarnessOver(ctx, repoPath, facts, nil)
 }
 
+// SynthesizeHarnessToAudit is SynthesizeHarness for the audit, which compares the harness and writes
+// none: in the workspace of a remote step the push rows follow the forge kind admission wrote down
+// there (config.AuditedRepositoryForge). Whatever writes a harness follows the manifest and the origin
+// remote alone, so the bytes it binds and the bytes it writes cannot differ by such a setting.
+func SynthesizeHarnessToAudit(ctx context.Context, repoPath string, facts hisscatalog.Facts) (*Harness, string, error) {
+	return synthesizeHarness(ctx, repoPath, facts, nil, config.AuditedRepositoryForge)
+}
+
 // SynthesizeHarnessOver is SynthesizeHarness for a caller that installs the register skills
 // named in pending before the harness lands, such as adoption, whose manifest step binds the
 // harness before its agent-harness step installs them: each counts as carried. The contract's
@@ -128,6 +136,13 @@ func SynthesizeHarness(ctx context.Context, repoPath string, facts hisscatalog.F
 // says the directive names no skill in its place and why (harnessAbsentSkills); the caller
 // reports it, since the harness differs from the one a readable skill would give.
 func SynthesizeHarnessOver(ctx context.Context, repoPath string, facts hisscatalog.Facts, pending []string) (*Harness, string, error) {
+	return synthesizeHarness(ctx, repoPath, facts, pending, config.ResolveRepositoryForge)
+}
+
+// synthesizeHarness is SynthesizeHarnessOver with the push rows of the forge resolveForge answers.
+func synthesizeHarness(ctx context.Context, repoPath string, facts hisscatalog.Facts, pending []string,
+	resolveForge func(ctx context.Context, repo string) (config.Forge, error),
+) (*Harness, string, error) {
 	if ctx == nil {
 		return nil, "", fmt.Errorf("paperclip: context cannot be nil")
 	}
@@ -135,7 +150,7 @@ func SynthesizeHarnessOver(ctx context.Context, repoPath string, facts hisscatal
 	if err != nil {
 		return nil, "", err
 	}
-	forge, err := config.ResolveRepositoryForge(ctx, repoPath)
+	forge, err := resolveForge(ctx, repoPath)
 	if err != nil {
 		return nil, "", fmt.Errorf("paperclip: harness push protocol: %w", err)
 	}

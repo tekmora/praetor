@@ -94,8 +94,13 @@ func TestRemoteReadings_RequireMeasuredThresholds(t *testing.T) {
 	}
 }
 
-// TestMain lets the test binary re-run itself as a memory hog for the planted spike, and as a step that asks for a forge.
+// TestMain lets the test binary re-run itself as a memory hog for the planted spike, and as a step that asks for a forge
+// or for its workspace.
 func TestMain(m *testing.M) {
+	if folder := os.Getenv(workspaceProbeEnv); folder != "" {
+		fmt.Println(workspaceAnswer(context.Background(), folder))
+		os.Exit(0)
+	}
 	if folder := os.Getenv(forgeProbeEnv); folder != "" {
 		fmt.Println(forgeAnswer(context.Background(), folder))
 		os.Exit(0)

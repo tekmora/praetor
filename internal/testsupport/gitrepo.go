@@ -47,6 +47,15 @@ func RunFixtureGit(t testing.TB, dir string, commands ...[]string) string {
 	return runFixtureGitCommands(t, dir, commands)
 }
 
+// MakeRemoteWorkspace commits what the repository dir holds and leaves it as admission leaves the
+// workspace of a remote step (internal/admission/remote_run.go): HEAD names that commit and no branch,
+// the branch it was on is gone, and the setting key says true. Another ref of dir stays.
+func MakeRemoteWorkspace(t testing.TB, dir, key string) {
+	t.Helper()
+	branch := runFixtureGitCommands(t, dir, [][]string{{"add", "."}, {"commit", "--quiet", "--allow-empty", "-m", "workspace"}, {"symbolic-ref", "HEAD"}})
+	runFixtureGitCommands(t, dir, [][]string{{"checkout", "--quiet", "--detach"}, {"update-ref", "-d", branch}, {"config", key, "true"}})
+}
+
 // runFixtureGitCommands runs each of commands in dir through util.RunGit under HermeticGitEnv,
 // each bounded by fixtureGitTimeout, and returns the output of the last one. It skips the test
 // when git is not installed and fails it at the first command git fails.

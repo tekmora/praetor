@@ -39,7 +39,7 @@ func auditPaperclipSynthesis(ctx context.Context, rootDir string, limits *adopt.
 	for _, warning := range warnings {
 		fmt.Printf("[WARN] Paperclip harness facts: %s\n", warning)
 	}
-	expected, substitution, err := paperclip.SynthesizeHarness(ctx, rootDir, facts)
+	expected, substitution, err := paperclip.SynthesizeHarnessToAudit(ctx, rootDir, facts)
 	if err != nil {
 		return "", fmt.Errorf("[FAIL] Paperclip harness synthesis: %w", err)
 	}
