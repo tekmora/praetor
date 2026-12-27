@@ -77,7 +77,7 @@ func evaluateStopReviewThreads(ctx context.Context, root string) Verdict {
 	if verdict, hit := loadStopReviewCache(ctx, cachePath, repo, head, now); hit {
 		return verdict
 	}
-	result := readStopReviewsResult(ctx, inventoryCtx, stopReviewReader(root), repo, now)
+	result := readStopReviewsResult(ctx, inventoryCtx, stopReviewReader(root), readStopReviewOwner(inventoryCtx, root, repo), repo, now)
 	verdict := result.verdict
 	if !result.complete {
 		if result.read.class == reviewOrdinary && verdict.Notice == "" {
@@ -177,11 +177,11 @@ func stopReviewBatchBudget(count int) time.Duration {
 func readStopReviews(ctx context.Context, reader forge.ReviewReader, repo string, now time.Time) Verdict {
 	inventoryCtx, cancel := context.WithTimeout(ctx, stopReviewBudget)
 	defer cancel()
-	return readStopReviewsResult(ctx, inventoryCtx, reader, repo, now).verdict
+	return readStopReviewsResult(ctx, inventoryCtx, reader, stopReviewOwner{}, repo, now).verdict
 }
 
 // readStopReviewsResult marks incomplete reads explicitly so they never replace a completed cache (#1894).
-func readStopReviewsResult(ctx, inventoryCtx context.Context, reader forge.ReviewReader, repo string, now time.Time) stopReviewResult {
+func readStopReviewsResult(ctx, inventoryCtx context.Context, reader forge.ReviewReader, owner stopReviewOwner, repo string, now time.Time) stopReviewResult {
 	prefix := fmt.Sprintf("Own pull request review inventory not read in %s: ", repo)
 	numbers, inventory := retryStopReviewRead(inventoryCtx, prefix, func(ctx context.Context) ([]int, error) {
 		return reader.OwnOpen(ctx, repo)
@@ -207,14 +207,14 @@ func readStopReviewsResult(ctx, inventoryCtx context.Context, reader forge.Revie
 		batch.diagnostic = mergeStopChecks(batch.diagnostic, Verdict{Outcome: Deny, Reason: stopReviewBatchPrefix + err.Error()})
 		batch.class, batch.err = reviewOrdinary, err
 	}
-	denies, complete, known, deferred := stopReviewBatchFindings(repo, numbers, snapshots, now, batch.diagnostic.Notice != "")
+	denies, complete, known, deferred := stopReviewBatchFindings(owner, repo, numbers, snapshots, now, batch.diagnostic.Notice != "")
 	if len(deferred) > 0 {
 		batch.diagnostic.Notice = appendLaneNotice(batch.diagnostic.Notice, "unread: "+strings.Join(deferred, ", "))
 	}
 	if !complete && batch.class == reviewSuccess {
 		batch.class, batch.err = reviewOrdinary, errors.New("review batch incomplete")
 	}
-	return stopReviewResult{verdict: mergeStopChecks(joinReviewDenies(denies), batch.diagnostic),
+	return stopReviewResult{verdict: mergeStopChecks(joinReviewDenies(denies), Verdict{Outcome: Allow, Notice: known.Notice}, batch.diagnostic),
 		complete: complete && batch.class == reviewSuccess, read: batch, known: known}
 }
 
@@ -316,14 +316,15 @@ func stopReviewLeafFailure(read stopReviewReadError, class stopReviewReadClass, 
 
 // stopReviewBatchDenies retains known findings while the shared scanner tracks completeness (#1894).
 func stopReviewBatchDenies(repo string, numbers []int, snapshots map[int]forge.ReviewSnapshot, now time.Time, deferUnread bool) []Verdict {
-	denies, _, _, _ := stopReviewBatchFindings(repo, numbers, snapshots, now, deferUnread)
+	denies, _, _, _ := stopReviewBatchFindings(stopReviewOwner{}, repo, numbers, snapshots, now, deferUnread)
 	return denies
 }
 
 // stopReviewBatchFindings reports known threads and unread snapshots without caching partial results (#1894).
-func stopReviewBatchFindings(repo string, numbers []int, snapshots map[int]forge.ReviewSnapshot, now time.Time, deferUnread bool) ([]Verdict, bool, Verdict, []string) {
+func stopReviewBatchFindings(owner stopReviewOwner, repo string, numbers []int, snapshots map[int]forge.ReviewSnapshot, now time.Time, deferUnread bool) ([]Verdict, bool, Verdict, []string) {
 	var denies []Verdict
 	var unread, deferred []string
+	var foreign string
 	complete := true
 	for _, number := range numbers {
 		snapshot, ok := snapshots[number]
@@ -338,12 +339,16 @@ func stopReviewBatchFindings(repo string, numbers []int, snapshots map[int]forge
 			continue
 		}
 		if snapshot.State == "OPEN" {
-			if verdict := stopReviewVerdict(repo, snapshot, now); verdict.Outcome == Deny {
+			verdict := owner.verdict(repo, snapshot, now)
+			foreign = appendLaneNotice(foreign, verdict.Notice)
+			if verdict.Outcome == Deny {
 				denies = append(denies, verdict)
 			}
 		}
 	}
+	owner.explain(denies)
 	known := joinReviewDenies(denies)
+	known.Notice = foreign
 	if len(unread) > 0 {
 		denies = append(denies, Verdict{Outcome: Deny, Reason: "Own pull request review state not read for " +
 			strings.Join(unread, ", ") + " within the stop budget"})
@@ -367,7 +372,7 @@ func stopReviewVerdict(repo string, snapshot forge.ReviewSnapshot, now time.Time
 		return Verdict{Outcome: Allow}
 	}
 	return Verdict{Outcome: Deny, Reason: fmt.Sprintf("Own pull request %s#%d has %d unresolved review thread(s), oldest %s (%s): "+
-		"take them as your next unit now: fix through a lane, reply with the evidence, resolve; no controller order is needed.",
+		stopReviewInstruction,
 		repo, snapshot.Number, len(threads), forge.ReviewAge(now, oldest), strings.Join(threads, ", "))}
 }
 

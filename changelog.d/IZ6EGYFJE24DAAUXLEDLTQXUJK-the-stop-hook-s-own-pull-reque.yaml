@@ -1,0 +1,3 @@
+type: fixed
+title: The stop hook's own pull request review check blocks only for pull requests whose head branch exists in the checkout; open review threads on the account's other pull requests are a notice.
+issue: '#2319'
