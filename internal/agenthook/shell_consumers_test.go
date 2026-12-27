@@ -224,10 +224,39 @@ func TestShellReaderLongCommandAllowed(t *testing.T) {
 }
 
 // shellWorkCommand gives every counted step of the reader words to read: a long document, many short ones, words in front of
-// a command, groups, substitutions and quoted texts.
+// a command, groups, substitutions, quoted texts and words "am".
 func shellWorkCommand(words int) string {
 	return "git commit -m x\ncat <<'E'\n" + strings.Repeat("x ", 4*words) + "\nE\n" + strings.Repeat("cat <<'E'\nx\nE\n", words/8) +
-		strings.Repeat("a=1 ", words) + strings.Repeat("( ) ", words) + "\necho" + strings.Repeat(" $(a) 'b c'", words)
+		strings.Repeat("a=1 ", words) + strings.Repeat("( ) ", words) + "\necho" + strings.Repeat(" $(a) 'b c' am", words)
+}
+
+// shellGitCall puts a command behind one that calls git, which has the reader ask for a git call at each later "am" and "commit".
+func shellGitCall(rest string) string { return "git commit -m x; " + rest }
+
+// shellWorkShape is one form of a command: most is what a count may grow by for four times the words.
+type shellWorkShape struct {
+	name    string
+	most    int
+	command func(words int) string
+}
+
+// shellWorkShapes are the commands TestShellReaderWorkBound judges at two lengths. The first gives every counted step words to
+// read. The others ask for a git call at many words: in one command and in many, at "am" and at "commit", with and without a call
+// at the end, and behind a first word longer than all the rest. most is what a count may grow by for four times the words: the
+// end of a git call is found by halving, which adds a logarithm to the others.
+var shellWorkShapes = []shellWorkShape{
+	{"every step", 5, shellWorkCommand},
+	{"am words", 6, func(words int) string { return shellGitCall("echo" + strings.Repeat(" am", 4*words)) }},
+	{"am words, then a call", 6, func(words int) string { return shellGitCall("echo" + strings.Repeat(" am", 4*words) + " git am") }},
+	{"commit words", 6, func(words int) string { return shellGitCall("echo" + strings.Repeat(" commit", 2*words)) }},
+	{"am commands", 6, func(words int) string { return shellGitCall(strings.Repeat("echo am;", words)) }},
+	{"commit commands", 6, func(words int) string { return shellGitCall(strings.Repeat("echo commit;", words)) }},
+	{"long first word, am", 6, func(words int) string {
+		return shellGitCall(strings.Repeat("p", 8*words) + strings.Repeat(" am", words))
+	}},
+	{"long first word, commit", 6, func(words int) string {
+		return shellGitCall(strings.Repeat("p", 8*words) + strings.Repeat(" commit", words))
+	}},
 }
 
 // shellWork judges a command that the built-in policy allows. It returns what each counted step of the reader read
@@ -249,33 +278,61 @@ func shellWork(t *testing.T, builtin *Policy, command string) (map[string]int, u
 	return read, last.TotalAlloc - first.TotalAlloc
 }
 
-// TestShellReaderWorkBound holds the reader's work on shellWorkCommand to growth with the length of that command, not with its
-// square: at four times the words it may cost at most five times as much in each counted step and in bytes allocated. The walk
-// once read the words in front of a command again at every parenthesis and took 81 s for 30,000 words.
+// TestShellReaderWorkBound holds the reader's work on shellWorkShapes to growth with the length of a command, not with its
+// square: at four times the words, where a square costs sixteen times, a command may cost at most its most times as much in each
+// counted step, and shellWorkCommand in bytes allocated too. The walk once read the words in front of a command again at every
+// parenthesis and took 81 s for 30,000 words. The search for a git call once read the command up to every "am" and "commit", and
+// the name of the program at each, minutes for 128 KB.
 //
 // Counted are the words asked in front of a command and the closings of a frame, each as one, and the bytes of the opening signs of
-// groups and substitutions in the command list, of the words of the walk, of single-quoted texts and of here-document bodies.
-// Other commands are not judged: the search for a git call reads the text in front of each am and commit again. That search has
-// no count, nor have comments, escapes and double-quoted texts, redirections and delimiter lines, the queue of nested texts, the
-// walks that sum up the command list and the rules themselves; a read added there that allocates nothing is not seen.
+// groups and substitutions in the command list, of the words of the walk, of single-quoted texts, of here-document bodies, of the
+// command text searched for a git call ("commit") and of the words read for the name of a program ("program"). Commands of other
+// shapes are not judged. Comments, escapes and double-quoted texts, redirections and delimiter lines, the queue of nested texts,
+// the walks that sum up the command list and the rules themselves have no count; a read added there that allocates nothing is not
+// seen.
 func TestShellReaderWorkBound(t *testing.T) {
 	const words = 250
 	builtin := policy(t)
 	builtin.CommandIn(testsupport.DeadlineContext(t), shellWorkCommand(words), "") // what a first run sets up is not measured
-	short, shortBytes := shellWork(t, builtin, shellWorkCommand(words))
-	long, longBytes := shellWork(t, builtin, shellWorkCommand(4*words))
-	for _, step := range []string{"front", "word", "list", "close", "quote", "document"} {
-		t.Logf("%s: %d read at %d words, %d at %d", step, short[step], words, long[step], 4*words)
-		if short[step] < words/8 {
-			t.Errorf("%s: %d read at %d words: the step is not counted", step, short[step], words)
+	for i, shape := range shellWorkShapes {
+		counted, least := []string{"commit", "program"}, 1
+		if i == 0 {
+			counted, least = []string{"front", "word", "list", "close", "quote", "document", "commit", "program"}, words/8
 		}
-		if long[step] > 5*short[step] {
-			t.Errorf("%s: read grew from %d to %d for four times the command: the step reads again", step, short[step], long[step])
+		short, shortBytes := shellWork(t, builtin, shape.command(words))
+		long, longBytes := shellWork(t, builtin, shape.command(4*words))
+		checkShellCounted(t, shape.name, counted, least, short)
+		checkShellGrowth(t, shape, words, short, long)
+		// The git call shapes allocate so little that a regular expression machine built anew moves their ratio past the bound.
+		if i > 0 {
+			continue
+		}
+		t.Logf("%s: allocated %d bytes at %d words, %d at %d", shape.name, shortBytes, words, longBytes, 4*words)
+		if longBytes > uint64(shape.most)*shortBytes {
+			t.Errorf("%s: allocations grew from %d to %d bytes for four times the command: the reader builds from the same text again",
+				shape.name, shortBytes, longBytes)
 		}
 	}
-	t.Logf("allocated: %d bytes at %d words, %d at %d", shortBytes, words, longBytes, 4*words)
-	if longBytes > 5*shortBytes {
-		t.Errorf("allocations grew from %d to %d bytes for four times the command: the reader builds from the same text again",
-			shortBytes, longBytes)
+}
+
+// checkShellCounted reports each step of counted that read fewer than least: a step without a count proves nothing.
+func checkShellCounted(t *testing.T, name string, counted []string, least int, read map[string]int) {
+	t.Helper()
+	for _, step := range counted {
+		if read[step] < least {
+			t.Errorf("%s: %s: %d read, want at least %d: the step is not counted", name, step, read[step], least)
+		}
+	}
+}
+
+// checkShellGrowth reports each step whose count grew past the most of shape from words to four times words.
+func checkShellGrowth(t *testing.T, shape shellWorkShape, words int, short, long map[string]int) {
+	t.Helper()
+	for _, step := range []string{"front", "word", "list", "close", "quote", "document", "commit", "program"} {
+		t.Logf("%s: %s: %d read at %d words, %d at %d", shape.name, step, short[step], words, long[step], 4*words)
+		if long[step] > shape.most*short[step] {
+			t.Errorf("%s: %s: read grew from %d to %d for four times the command: the step reads again", shape.name, step,
+				short[step], long[step])
+		}
 	}
 }

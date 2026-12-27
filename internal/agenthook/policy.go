@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"regexp/syntax"
 	"slices"
+	"sort"
 	"strings"
 
 	"github.com/cordanaLLM/praetor/internal/config"
@@ -93,8 +95,8 @@ func rulePrefix(invariant, message string) string {
 }
 
 // ScanBoundRefusal is the refusal of a command over the scan bounds of the Python adapters
-// (MaxScanChars, MaxScanLineChars). The Go policy scans any length in linear time and never
-// prints it; the Python guard and the rendered interceptor do, before any rule runs.
+// (MaxScanChars, MaxScanLineChars). The Go policy has no scan bound, its rules do not backtrack,
+// and it never prints it; the Python guard and the rendered interceptor do, before any rule runs.
 func ScanBoundRefusal() string {
 	return refusal("HISS", fmt.Sprintf("command exceeds scan bound: at most %d characters, %d per line; "+
 		"split command or write long content to file first", MaxScanChars, MaxScanLineChars))
@@ -418,10 +420,16 @@ type shellSpans struct {
 	skeleton []byte
 	bodies   []shellBody
 	closing  int
-	// spanWords are the words of the command being read, without redirected files.
+	// spanWords are the words of the command being read, without redirected files. program is the name the first of them
+	// gives, once named says that it was read (programName).
 	spanWords []string
+	program   string
+	named     bool
 	// direct says that git itself runs the subcommand.
 	direct bool
+	// callEnd is where the first call of git in the command being read ends, zero while none is found; callFree is how far
+	// that command was searched without one (callsGit).
+	callEnd, callFree int
 }
 
 // newShellSpans starts a walk over command. holdsDocument is decided here, once: knownStart asks for it at every index and
@@ -835,13 +843,53 @@ func (s *shellSpans) enterGitCommand(word string, end int) {
 	if s.gitCommand != "" || word != "commit" && word != "am" {
 		return
 	}
-	if slices.Contains(shellReaders, shellProgramName(s.spanWords)) {
+	if slices.Contains(shellReaders, s.programName()) {
 		return
 	}
-	if shellCommitPattern.MatchString(joinLineContinuations(s.command[s.start:end])) {
+	if s.callsGit(end) {
 		s.gitCommand = word
-		s.direct = strings.TrimLeft(shellProgramName(s.spanWords), `\`) == "git"
+		s.direct = strings.TrimLeft(s.programName(), `\`) == "git"
 	}
+}
+
+// programName is shellProgramName of the command being read, read once: the first word kept names the program and no later word
+// changes it, while the walk asks at every "am" and "commit". Read at each of them, a long first word took 2m38s for 128 KB.
+func (s *shellSpans) programName() string {
+	if !s.named && len(s.spanWords) > 0 {
+		s.program, s.named = shellProgramName(s.spanWords), true
+	}
+	return s.program
+}
+
+// callsGit tells whether shellCommitPattern matches in the command being read, up to end, which is the end of a word. A match
+// stays one when the text goes on behind a word, so one search answers many words: a miss is searched twice as far as asked,
+// and the end of the first match is found once, by halving. A search up to every "am" and "commit" grew with the square of
+// their number: 24 KB of such words took 9.5 s, the hook's budget is 10 s.
+func (s *shellSpans) callsGit(end int) bool {
+	if s.callEnd == 0 && end > s.callFree {
+		ahead := s.wordCut(min(len(s.command), s.start+2*(end-s.start)))
+		if !s.matchesCommit(ahead) {
+			s.callFree = ahead
+			return false
+		}
+		s.callEnd = s.wordCut(s.start + sort.Search(ahead-s.start, func(i int) bool { return s.matchesCommit(s.wordCut(s.start + i)) }))
+	}
+	return s.callEnd > 0 && end >= s.callEnd
+}
+
+// matchesCommit searches the command being read, from its start to cut, for shellCommitPattern.
+func (s *shellSpans) matchesCommit(cut int) bool {
+	shellScanned("commit", cut-s.start)
+	return shellCommitPattern.MatchString(joinLineContinuations(s.command[s.start:cut]))
+}
+
+// wordCut returns the first place from at on where a cut ends no word early: the end of the command, or in front of a byte that
+// \b takes for no part of a word.
+func (s *shellSpans) wordCut(at int) int {
+	for at < len(s.command) && syntax.IsWordChar(rune(s.command[at])) {
+		at++
+	}
+	return at
 }
 
 // dataOffset identifies an entire data operand or the value attached to its option.
@@ -1022,7 +1070,7 @@ func (s *shellSpans) split(end, next int) {
 		return
 	}
 	part := string(s.judged[s.start:end])
-	if !slices.Contains(shellReaders, shellProgramName(s.spanWords)) {
+	if !slices.Contains(shellReaders, s.programName()) {
 		s.whole = s.whole || s.uncertain && shellCommitPattern.MatchString(joinLineContinuations(part))
 	}
 	s.parts = append(s.parts, shellSpan{part, readOnlyVetoPattern.MatchString(s.command[s.start:end])})
@@ -1032,7 +1080,8 @@ func (s *shellSpans) split(end, next int) {
 	s.argumentsUncertain = false
 	s.commandWordSeen = false
 	s.gitCommand = ""
-	s.spanWords = nil
+	s.callEnd, s.callFree = 0, 0
+	s.spanWords, s.program, s.named = nil, "", false
 }
 
 // redirection retains descriptor duplication and document openers in their owning span.

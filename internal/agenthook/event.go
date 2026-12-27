@@ -62,7 +62,8 @@ const (
 // timeout, and a client that lets a timed-out hook through turns the stall into an evasion.
 // The adapters refuse a command over either bound instead of scanning it, and never
 // truncate one: a truncated scan allows what lies past the cut. Within both bounds the
-// slowest rule stays under a second. RE2 is linear, so the Go policy has no such bound.
+// slowest rule stays under a second. RE2 does not backtrack, so the Go policy has no such bound;
+// TestShellReaderWorkBound bounds the work of its own shell reader for the command shapes it builds.
 const (
 	MaxScanChars     = 64 << 10
 	MaxScanLineChars = 2 << 10

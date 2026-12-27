@@ -1097,12 +1097,13 @@ adopted interceptor. `TestEmittedEvasionSegmentMutants` plants the defects that
 `internal/adopt/evasion_heredoc_test.go` and `evasion_hook_test.go` list, one at a time.
 `TestPythonGuardCarriesTheShellInputLists` holds the lists and patterns of the two readers equal,
 `TestShellReaderLongCommandAllowed` reads a command of 240 KB whole, and
-`TestShellReaderWorkBound` judges one command at two lengths: long and many here-documents, words in front of a command, groups,
-substitutions and single-quoted texts. What the reader allocates for that command and what six counted steps do (words in front of
-a command, words of the walk, list openings, frame closings, single-quoted texts, here-document bodies) may grow with its length,
-not with its square. The test says nothing about other commands: the search for a `git` call reads the text in front of each `am`
-and `commit` again. That search, double-quoted texts, comments, escapes, redirections, delimiter lines, the queue of nested
-texts, the walks over the command list and the rules have no count.
+`TestShellReaderWorkBound` judges commands of a few shapes at two lengths: here-documents, words in front of a command, groups,
+substitutions and single-quoted texts, and many words `am` or `commit` in one command, in many and behind a long first word. What
+eight counted steps do for them (words in front of a command, words of the walk, list openings, frame closings, single-quoted
+texts, here-document bodies, the command text searched for a `git` call, words read for the name of a program), and what the reader
+allocates for the first of them, may grow with the length of a command, not with its square. The test says nothing about other
+commands. Double-quoted texts, comments, escapes, redirections, delimiter lines, the queue of nested texts, the walks over the
+command list and the rules have no count.
 
 ### Where the rules live
 
@@ -1278,9 +1279,11 @@ runs and the earlier cubic find rule; each costs over 200 passes and fails the b
 `test_guard_answers_the_slowest_admitted_commands_inside_the_bound` in
 `.config/lefthook/scripts/test_hooks.py` holds praetor's guard under 5 s of child CPU time per
 shape, the option chain included; on Windows, which reports no child CPU time, it measures
-wall clock against 8 s instead. The Go policy uses RE2, which is linear, and has
-no such bound; `TestPythonGuardCarriesTheScanBounds` keeps praetor's guard on the same
-numbers.
+wall clock against 8 s instead. The Go policy has no such bound: its rules are RE2, which
+does not backtrack. Its shell reader is Go code of its own, and no test proves it linear for
+every command. `TestShellReaderWorkBound` holds its work for
+the shapes it builds. `TestPythonGuardCarriesTheScanBounds` keeps praetor's guard on the
+same numbers.
 
 All three engines refuse in the same words. `internal/agenthook/policy.go` holds the one
 wording source: a rule match prints `BuiltinRule.RefusalPrefix` followed by the rule's

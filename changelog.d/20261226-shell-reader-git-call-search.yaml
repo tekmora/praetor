@@ -1,0 +1,2 @@
+type: fixed
+title: 'The command policy no longer takes seconds for a long command with many words `am` or `commit`: at each of them it searched the command up to that word for a call of git and read the name of the program again, 9 s for 32 KB and 33 s behind a long first word, under 1 s now. Verdicts are unchanged'
