@@ -54,15 +54,16 @@ func TestCheckpointBundle_HoldsEveryImportInOrder(t *testing.T) {
 	}
 }
 
-// Negative: a longer name, an indented line and a mention in a comment are no import. Positive:
-// both import forms are.
+// Negative: a longer name and a mention in a comment are no import. Positive: both import forms
+// are. Boundary: an import inside a function or a condition is one too.
 func TestImportsBundleModule(t *testing.T) {
 	for text, want := range map[string]bool{
 		"from common_tools import HookError\n":    true,
 		"import os\nimport common_tools\n":        true,
 		"from common_tools_extra import x\n":      false,
 		"# from common_tools import HookError\n":  false,
-		"    import common_tools\n":               false,
+		"    import common_tools\n":               true,
+		"\tfrom  common_tools import HookError\n": true,
 		"import common\nfrom common import run\n": false,
 	} {
 		if got := importsBundleModule([]byte(text), checkpointCommonTools); got != want {
@@ -326,7 +327,7 @@ func TestScriptCeilingPlanted(t *testing.T) {
 
 // Positive: an older pair without modules, and a complete split set, hold every file their jobs
 // run. Negative: a missing imported module, launcher, policy or helper does not. Boundary: a
-// directory in place of a module nothing imports is refused.
+// directory in place of a module counts as absent, so it is refused only when a script imports it.
 func TestCheckpointFilesPresent_NeedsWhatTheScriptsImport(t *testing.T) {
 	jobs := map[string]string{checkpointLauncher: "#!/bin/sh\n", checkpointPolicy: "{}\n"}
 	older := maps.Clone(jobs)
@@ -337,6 +338,8 @@ func TestCheckpointFilesPresent_NeedsWhatTheScriptsImport(t *testing.T) {
 	split[checkpointCommonTools] = "import os\n"
 	directory := maps.Clone(older)
 	directory[checkpointTree+"/inside.txt"] = "makes the module path a directory\n"
+	needed := maps.Clone(directory)
+	needed[checkpointCommon] = "from checkpoint_tree import dirty\n"
 	without := func(files map[string]string, rel string) map[string]string {
 		rest := maps.Clone(files)
 		delete(rest, rel)
@@ -348,7 +351,8 @@ func TestCheckpointFilesPresent_NeedsWhatTheScriptsImport(t *testing.T) {
 	}{
 		"older pair":                 {older, true},
 		"split set":                  {split, true},
-		"directory as a module":      {directory, false},
+		"directory, not imported":    {directory, true},
+		"directory, imported":        {needed, false},
 		"imported module missing":    {without(split, checkpointCommonTools), false},
 		"older pair without helper":  {without(older, checkpointCommon), false},
 		"older pair without script":  {without(older, checkpointScript), false},

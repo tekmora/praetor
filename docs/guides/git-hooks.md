@@ -480,7 +480,7 @@ Adoption activates its Git hooks when every file the kept scripts import is ther
 (`TestCheckpointFilesPresent_NeedsWhatTheScriptsImport`).
 
 | Module | Holds |
-|---|---|
+| --- | --- |
 | `common_tools.py` | the hook error and the restore line for a missing tool |
 | `common_process.py` | the one process start, its limits and how it is stopped |
 | `common_gitenv.py` | the environment a Git call gets |

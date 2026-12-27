@@ -128,23 +128,25 @@ func neededMissingScript(found vendoredScripts) string {
 	return ""
 }
 
-// importsBundleModule reports whether the Python text imports the bundle module at rel by an
-// import line of its own, the one form the bundle's files use.
+// importsBundleModule reports whether the Python text imports the bundle module at rel by a line
+// that starts with that import. The bundle's files import at the top level; an edited file may
+// import inside a function or a condition, so an indented line counts too.
 func importsBundleModule(text []byte, rel string) bool {
 	module := strings.TrimSuffix(path.Base(rel), path.Ext(rel))
-	return regexp.MustCompile(`(?m)^(?:from|import) ` + regexp.QuoteMeta(module) + `\b`).Match(text)
+	return regexp.MustCompile(`(?m)^[ \t]*(?:from|import)[ \t]+` + regexp.QuoteMeta(module) + `\b`).Match(text)
 }
 
 // checkpointFilesPresent reports whether the repository holds every file its checkpoint jobs run:
 // the launcher, the policy, checkpoint.py, common.py and each module one of its Python files
 // imports. A pair from before the split imports none, so it counts as whole without them. A bundle
-// file that is no regular file, or that cannot be read, counts as absent.
+// file that is no regular file counts as absent. One that cannot be read fails the check.
 func checkpointFilesPresent(ctx context.Context, root string) bool {
 	var found vendoredScripts
 	for _, name := range append(slices.Clone(checkpointBundle), checkpointPolicy) {
 		full := filepath.Join(root, filepath.FromSlash(name))
 		info, err := os.Lstat(full)
-		if errors.Is(err, fs.ErrNotExist) && isBundleScript(name) {
+		absent := errors.Is(err, fs.ErrNotExist) || (err == nil && !info.Mode().IsRegular())
+		if absent && isBundleScript(name) {
 			found.missing = append(found.missing, name)
 			continue
 		}
