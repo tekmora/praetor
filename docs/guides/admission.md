@@ -27,13 +27,14 @@ for remote runs. Select the workstation explicitly with `--local` or `PRAETOR_AD
 
 Admission sends a step automatically only when every word matches the tables below, the checkout holds
 exactly what is staged, and Git here has nothing that the executor would miss. Use the plain program
-name. Paths to programs, wrappers, assignments, shells and unknown words keep the step local. One
-wrapper is read through: `systemd-run --user --scope` with nothing but the options of the second table.
-On an executor the pod sets the limit and no user manager runs, so the step starts there without the
-scope. A step with a `$` stays local unless the scope has `--expand-environment=no`:
-`systemd-run` would replace the variable first. If the step comes back to the workstation, it runs in
-its scope. For example, `go test -c` prints
-`may need the workstation: go test; pass --remote to send it`.
+name. Paths to programs, assignments, shells, shell strings, `bash FILE` and unknown words keep the
+step local. Some words in front are read through: a memory scope, and behind it the
+[wrappers](#wrappers-in-front-of-the-command) `nice`, `ionice`, `timeout` and `env`. The scope is
+`systemd-run --user --scope` with nothing but the options of the second table. On an executor the pod
+sets the limit and no user manager runs, so the step starts there without the scope. A step with a `$`
+stays local unless the scope has `--expand-environment=no`: `systemd-run` would replace the variable
+first. If the step comes back to the workstation, it runs in its scope. For example, `go test -c` prints
+`may need the workstation: go test; its words are not all on the list; pass --remote to send it`.
 
 | Command | Accepted words after the command |
 | :--- | :--- |
@@ -48,6 +49,52 @@ its scope. For example, `go test -c` prints
 | `python3 -m unittest` | Dotted test names and tracked test files, or `discover`, alone or with tracked folders. `-v`, `-q`, `-f`, `-b` and their long forms. With a value in the next word, `-s`, `-t`, `-p`, `-k`. |
 | `python3 FILE.py` | No further words, for a file named `test_*.py` or `*_test.py` |
 | `make` | One or more of `test`, `lint`, `vet`, `check`, `unit`, `fmt-check`. Optional `-j`, `-jN` for positive N, `-s`, `-k`. |
+
+### A folder in front
+
+`go -C DIR` stands in front of `test`, `vet` and `list`, as in `go -C internal/admission test ./`. `DIR` is a
+folder of the staged tree, written from the current folder, without `..` and not through a symbolic
+link. Package patterns are seen from `DIR`. `make -C DIR`, `make --directory DIR` and
+`make --directory=DIR` stand in front of the targets in the same way, from the checkout root, when the
+first of `GNUmakefile`, `makefile` and `Makefile` in `DIR` is a tracked regular file. The step runs on
+the executor in the same words. Every other form, such as `go test -C DIR`, `go -C=DIR test` or
+`make -CDIR`, stays local.
+
+### Wrappers in front of the command
+
+| Wrapper | Accepted words behind it, before the command |
+| :--- | :--- |
+| `nice` | none, `-n N` or `-N`, with N from 0 to 19 |
+| `ionice` | `-c N -n N` in this order, with class 2 or 3 and level 0 to 7 |
+| `timeout` | one duration such as `300`, `1.5h` or `10m`, and no option |
+| `env` | one or more `NAME=VALUE` words, and no option |
+
+A memory scope stands outside them. Behind it the wrappers stand in any order, at most four. `env`
+takes only the names that [keep nothing local](#variables-that-keep-a-step-local), with
+`GOFLAGS=-p=N` and `MAKEFLAGS=-jN` in that exact form. The words of a step show in the process list of
+an executor, so each name takes only a value of its kind. An empty value is taken for every kind.
+
+| Names | Accepted value |
+| :--- | :--- |
+| places of tools and caches, such as `GOCACHE` or `CARGO_HOME` | a path of letters, digits, spaces and `. _ + - / :` |
+| switches and bounds, such as `GOGC` or `CARGO_TERM_COLOR` | at most 24 letters, digits and `. _ , -` |
+| `GOPROXY`, `CARGO_HTTP_PROXY`, `npm_config_proxy`, `npm_config_https_proxy` | entries separated by `,` or `\|`, each a host such as `off` or `direct`, at will with `http://`, `https://`, `socks5://` or `socks5h://` in front and `:port` and `/path` behind |
+| `GOPRIVATE`, `GONOPROXY`, `GONOSUMDB`, `npm_config_noproxy` | host and module patterns of letters, digits and `. * _ , : / -` |
+
+So a URL with a user or a password in it, such as `https://user:password@host`, keeps the step local, as
+does a name that holds `token`, `password`, `secret`, `key` or `auth`. The line gives the name and never
+the value. A token written into the path of a URL cannot be told from a path. A value goes along as
+written: a path of the workstation in it names the same path on the executor, and `MAKEFLAGS=-jN` takes
+the place of the job count Admission sets there.
+
+On the executor the step runs with the same words. Where the executor has no `nice` or `ionice`, the
+step runs without that one, and a line on standard error names it. `timeout` has to be there, since the
+remote command runs the step under it. A `timeout` among the words ends the step with status 124 there
+as it does here. The
+[limit of admission, a cancel and a lost connection](#remote-executor-inventory) reach the processes
+under such a `timeout` too.
+
+### Options of a memory scope
 
 The scope is read through with these options and values only:
 
@@ -90,6 +137,12 @@ scripts. The time counts against `--timeout`. A failed install ends the step wit
 says so and installs nothing.
 
 ### Why a step stayed on the workstation
+
+The line `may need the workstation` gives one reason, such as a command no rule lists, words that are
+not on the list, a path or folder outside the checkout or written with `..` or as an absolute path, a
+file where only a folder is taken, the number of unstaged and untracked files, an index flag, a
+submodule, a variable, or Git state outside the snapshot. Behind the name of the program
+it repeats no word of the step except the name of a variable.
 
 - `go build` can leave an executable in the current directory, which the executor deletes after the step.
 - What a step reads cannot be told from its words: a Go test opens a file in `testdata`, a Make target includes `local.mk`. So one unstaged edit or one untracked file anywhere in the checkout keeps every step local. Files that Git ignores, also by your `core.excludesFile` at any level of the configuration, are not sent and not counted. Neither are line endings that `core.autocrlf` or `core.eol` changed on checkout: the executor gets those of the index.
@@ -165,7 +218,8 @@ behind. Counts are `unknown` if Git cannot complete a bounded listing, and the u
 `unknown` if an index flag hides paths. A snapshot refusal stops an explicit remote run.
 Use `--local` for steps that need workstation credentials, unstaged edits or
 persistent output. Neither mode changes the words of the step or inserts `env` before an
-assignment; on an executor a plain memory scope in front of it is left out. Combining `--remote` with `--local` or `--fallback=local` is an error.
+assignment; on an executor a plain memory scope in front of it is left out, and so is a `nice` or
+`ionice` the executor lacks, with a line that names it. Combining `--remote` with `--local` or `--fallback=local` is an error.
 
 ## Workstation admission
 
@@ -363,8 +417,8 @@ and `ssh_user` is the SSH account. `workspace_root` is an existing, writable abs
 directory below `/`. `memory_gib` is a positive integer; when present, `cores` is a positive integer used with
 the pod cgroup. `cpu-offload` is the supported class. Home executors run in a pod whose cgroup
 is the memory barrier: the pod carries a small CPU request, a memory limit equal to the step's
-`MemoryMax`, and an `emptyDir` workspace. The executor needs a POSIX login shell, Bash, Git and
-GNU coreutils over SSH. Without a `knownHosts` line its SSH host key must already be trusted by the
+`MemoryMax`, and an `emptyDir` workspace. The executor needs a POSIX login shell, Bash, Git, GNU
+coreutils 8.31 or later and `setsid` of util-linux over SSH. Without a `knownHosts` line its SSH host key must already be trusted by the
 workstation.
 
 Admission reads `/proc/loadavg`, `/proc/meminfo`, and the pod cgroup counters under
@@ -415,10 +469,23 @@ exit 129, 130 or 143, a reset, or the pod gone), admit fails with `executor <nam
 mid-run (evicted or unreachable)` and does not rerun on its own. Pass `--fallback=local` to run the
 step on the workstation instead; the command prints the substitution on stderr. The remote session
 removes its working directory as it exits, also when its stderr is already closed; a session that is
-killed outright leaves the directory behind. A cancel kills the process group of the step only: a
-child that moved into a process group of its own, as a nested `timeout` does, keeps running on the
-executor until it ends. Use named local mode for steps that require the workstation checkout or
-stdin.
+killed outright leaves the directory behind.
+
+At `--timeout` every process of the step gets TERM, and what still runs gets KILL 5 seconds later. Admit
+then reports status 124, or 137 after a KILL. A cancel and a lost connection send TERM and KILL at once.
+The step runs in a session of its own, which `setsid` opens. Its processes are those of that session,
+also one in a process group of its own, as under a `timeout` among the words, and one whose parent has
+ended, and every process below one of them. Each is known by its number and its start, so a number that
+went to another process since is not signalled for it. Before the KILL the executor stops what runs and
+lists it again until two listings in a row find nothing new, at most 64 times. A process that opened a
+session of its own and whose parent ended before the first listing, as a daemon does, keeps running on
+the executor until it ends. The step starts with SIGINT and SIGQUIT at their defaults, which `env` of
+the executor sets.
+
+Admission asks each listed executor for `setsid` and for an `env` that takes `--default-signal`, with
+its readings. An executor that lacks one is skipped. When every listed executor does, `admit` refuses
+at once with status 69 and starts no step.
+Use named local mode for steps that require the workstation checkout or stdin.
 
 ## Thresholds
 
@@ -433,7 +500,8 @@ stdin.
 | `--timeout` | `6h` | longest the step runs once admitted |
 
 A host exactly at a threshold is admitted. A local or remote admission that exhausts
-`--wait` returns 75 without starting the step. A failed local reading refuses the step at once.
+`--wait` returns 75 without starting the step. A list of executors of which none has what a step
+starts with returns 69 ([remote executors](#remote-executor-inventory)). A failed local reading refuses the step at once.
 
 ## Scope limits
 

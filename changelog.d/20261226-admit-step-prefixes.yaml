@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: added
+title: "`praetorctl admit` also sends a known step by itself when `go -C DIR`, `make -C DIR`, `nice`, `ionice`, `timeout` or `env NAME=VALUE` stand in front of it, in the forms the admission guide lists; `env` takes only names of places of tools and caches, of switches and parallel limits, of proxies and of host lists, each with a value of its kind, so a URL with a user or password in it stays. Where an executor lacks `nice` or `ionice`, the step runs without it and says so. The line `may need the workstation` now gives the reason for every step that stays"

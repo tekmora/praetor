@@ -21,6 +21,8 @@ const (
 	snapshotTimeout   = 5 * time.Minute
 	remoteOverhead    = snapshotTimeout + 30*time.Second
 	remoteCancelGrace = 2 * time.Second
+	// maxReadLimit bounds the limit the read of the workspace script waits for, past any step and within what it takes.
+	maxReadLimit = 1e9 * time.Second
 	// MaxRemoteStepTimeout leaves room for transfer and cleanup in a Go duration.
 	MaxRemoteStepTimeout = time.Duration(1<<63-1) - remoteOverhead - time.Second
 	maxRemoteArgs        = 256
@@ -233,24 +235,29 @@ func closeLease(lease *os.File) error {
 
 // remoteCommand formats the POSIX shell invocation for setting up and running the remote workspace step.
 func remoteCommand(executor Executor, step Step, snapshot gitSnapshot, timeout time.Duration, jobs int, memoryMaxBytes uint64) string {
-	stepArgs := []string{"timeout", "--kill-after=5s", timeoutSeconds(timeout)}
-	if step.Landing {
-		// A shell sets the variable: env would take a program whose path holds "=" for another assignment.
-		stepArgs = append(stepArgs, "sh", "-c", "export "+LandingEnv+`=1; exec "$@"`, "praetor-admit")
-	}
-	if nodeStep(step.Argv) {
-		stepArgs = append(stepArgs, "sh", "-c", nodePackages, "praetor-admit-packages")
-	}
-	stepArgs = append(stepArgs, step.Argv...)
 	args := []string{"timeout", "--kill-after=15s", timeoutSeconds(timeout + remoteOverhead), "sh", "-c", remoteWorkspaceScript,
 		"praetor-admit", executor.Name, executor.WorkspaceRoot, strconv.FormatInt(snapshot.size, 10), snapshot.objectFormat,
 		snapshot.head, snapshot.tree, snapshot.prefix, strconv.FormatUint(memoryMaxBytes, 10),
-		strconv.Itoa(jobs), writesWord(step.Automatic)}
-	args = append(args, stepArgs...)
-	for i := 0; i < len(args) && i < maxRemoteArgs+40; i++ {
-		args[i] = util.QuotePOSIXShellArg(args[i])
+		strconv.Itoa(jobs), writesWord(step.Automatic), limitSeconds(timeout)}
+	args = append(args, remoteStepWords(step)...)
+	for i, arg := range args { // every word: one left unquoted is read by the shell of the executor
+		args[i] = util.QuotePOSIXShellArg(arg)
 	}
 	return strings.Join(args, " ")
+}
+
+// remoteStepWords is the command the workspace script starts, in a session of its own.
+func remoteStepWords(step Step) []string {
+	if !step.Landing {
+		return executorStep(step.Argv)
+	}
+	// A shell sets the variable: env would take a program whose path holds "=" for another assignment.
+	return append([]string{"sh", "-c", "export " + LandingEnv + `=1; exec "$@"`, "praetor-admit"}, executorStep(step.Argv)...)
+}
+
+// limitSeconds is the limit of a step as the workspace script waits for it: at least a millisecond, since read takes 0 for no wait.
+func limitSeconds(d time.Duration) string {
+	return strconv.FormatFloat(min(max(d, time.Millisecond), maxReadLimit).Seconds(), 'f', 3, 64)
 }
 
 // writesWord tells the workspace script what a step that writes into the checkout means: a step sent
@@ -274,8 +281,8 @@ set -eu
 umask 077
 execname=$1 root=$2 size=$3 format=$4 head=$5 tree=$6 prefix=$7 want=$8 jobs=$9
 shift 9
-writes=$1
-shift
+writes=$1 limit=$2
+shift 2
 bundle_fail() {
     head -c "$size" >/dev/null 2>&1 || :
 }
@@ -299,16 +306,98 @@ if [ "$have" != "$want" ]; then
     exit 1
 fi
 run=$(mktemp -d -- "$root/praetor-admit.XXXXXXXXXX")
-watcher= runner= starting= stopping=
+watcher= runner= born= starting= stopping= ran= forced= grace=0
+# Reads the stat of process $1 into $fields, the words behind its name: state, parent, group, session and, as the 20th, the start.
+# A name can hold line ends and ")", so the last line counts and what follows its last ")". Fails when the process is gone.
+stat_of() {
+    fields=
+    { while IFS= read -r line; do fields=${line##*) }; done <"/proc/$1/stat"; } 2>/dev/null
+    [ -n "$fields" ]
+}
+# When process $1 started, into $born: with its number that names one process, since a number is used again once its process ended.
+born_of() {
+    born=
+    if stat_of "$1"; then
+        set -- $fields
+        born=${20}
+    fi
+}
+# Whether process $1 is listed, as the one it is now.
+listed() {
+    case $known in *" $1:"*) ;; *) return 1 ;; esac
+    stat_of "$1" || return 1
+    set -- "$1" $fields
+    case $known in *" $1:${21} "*) ;; *) return 1 ;; esac
+}
+# Lists what runs of the step into $running, in one pass over /proc: the runner, every process of its session, and every process
+# below one listed before, each known by number and start. setsid gives the step that session. A timeout among its words changes
+# the process group only, and a parent that ends changes neither; a process that opened a session of its own is found below its
+# parent, in this pass or a later one. Fails when nothing is listed.
+step_running() {
+    running= session=$runner
+    if stat_of "$runner"; then
+        set -- $fields
+        if [ "${20}" != "$born" ]; then session=; fi # the number is another process now, and so would be its session
+    fi
+    for stat in /proc/[0-9]*/stat; do
+        pid=${stat%/stat} pid=${pid#/proc/}
+        stat_of "$pid" || continue
+        set -- $fields
+        case $1 in [ZX]*) continue ;; esac
+        case $known in
+            *" $pid:${20} "*) ;;
+            *)
+                if [ "$4" != "$session" ]; then
+                    listed "$2" || continue
+                fi
+                known="$known$pid:${20} "
+                ;;
+        esac
+        running="$running $pid"
+    done
+    [ -n "$running" ]
+}
+# Ends the step with every process of it: TERM first, then KILL for what still runs $grace seconds later. A process born while a
+# listing reads /proc is not in it, and its parent can be gone before the listing reads it. So nothing runs only when the next
+# listing says so too.
+end_step() {
+    known=" $runner:$born "
+    if step_running; then kill -TERM $running 2>/dev/null || :; fi
+    if [ "$grace" -gt 0 ]; then
+        last=$(($(date +%s) + grace))
+        while { step_running || step_running; } && [ "$(date +%s)" -le "$last" ]; do
+            sleep 0.2
+        done
+    fi
+    # A stopped process starts no other. So what runs is stopped and listed again until two listings in a row find nothing new,
+    # at most 64 times, and then killed.
+    stopped= same=0 rounds=0
+    while [ "$same" -lt 2 ] && [ "$rounds" -lt 64 ]; do
+        rounds=$((rounds + 1))
+        step_running || :
+        if [ "$running" = "$stopped" ]; then
+            same=$((same + 1))
+        else
+            same=0 stopped=$running
+            if [ -n "$running" ]; then kill -STOP $running 2>/dev/null || :; fi
+        fi
+    done
+    if [ -n "$running" ]; then
+        forced=yes
+        kill -KILL $running 2>/dev/null || :
+    fi
+}
+# The one way out for the limit, a cancel, a lost connection and the end of the step.
 cleanup() {
-    trap '' HUP INT TERM
+    trap '' HUP INT TERM ALRM
     trap - EXIT
     rc=$1
     # Kill the step before waiting for any child. The watcher signals and exits, and Bash can then lose its status:
     # waiting for it returns only once the step ended.
     if [ -n "$runner" ]; then
-        kill -TERM "-$runner" "$runner" 2>/dev/null || :
-        kill -KILL "-$runner" "$runner" 2>/dev/null || :
+        end_step
+        # As timeout reports a step at its limit: 124, and 137 once KILL was needed.
+        if [ "$grace" -gt 0 ] && [ -n "$forced" ]; then rc=137; fi
     fi
     if [ -n "$watcher" ]; then
         kill -KILL "$watcher" 2>/dev/null || :
@@ -334,6 +423,8 @@ trap 'cleanup "$?"' EXIT
 trap 'stop 129' HUP
 trap 'stop 130' INT
 trap 'stop 143' TERM
+# The limit of the step: five seconds between TERM and KILL, where a cancel and a lost connection give none.
+trap '[ -n "$ran" ] || { grace=5; stop 124; }' ALRM
 # A handler, not an ignore: a write to a closed stderr then fails instead of ending this shell, so the EXIT trap still
 # removes the workspace, and every command, the step too, gets SIGPIPE at its default.
 trap ':' PIPE
@@ -370,20 +461,23 @@ before=$(listing </dev/null) || before=
 exec 3<&0
 parent=$$
 export MAKEFLAGS=-j"$jobs" GOMAXPROCS="$jobs"
-starting=yes
-( IFS= read -r unused <&3 || kill -TERM "$parent" ) &
-watcher=$!
-starting=
-if [ -n "$stopping" ]; then cleanup "$stopping"; fi
-# The idle lease becomes readable on EOF, even if the watcher has not run yet.
+# The idle lease becomes readable on EOF, also when that came before the watcher runs.
 bash -c 'if read -t 0; then exit 143; fi' <&3 || cleanup "$?"
 starting=yes
-"$@" </dev/null 3<&- &
+# A shell starts a background command with SIGINT and SIGQUIT ignored, which the step would keep, so env sets both back. The sh
+# behind it takes the words: env would read a program whose path holds "=" as an assignment.
+setsid env --default-signal=INT,QUIT sh -c 'exec "$@"' praetor-admit-step "$@" </dev/null 3<&- &
 runner=$!
+born_of "$runner"
+# The watcher reports the end of the lease, or the limit, which counts from here.
+bash -c 'rc=0; IFS= read -r -t "$1" unused || rc=$?; if [ "$rc" -gt 128 ]; then kill -ALRM "$2"; else kill -TERM "$2"; fi' \
+    praetor-admit-watch "$limit" "$parent" <&3 &
+watcher=$!
 starting=
 if [ -n "$stopping" ]; then cleanup "$stopping"; fi
 rc=0
 wait "$runner" || rc=$?
+ran=yes
 runner=
 changed=unreadable
 if [ -n "$before" ] && after=$(listing); then

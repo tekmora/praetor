@@ -69,12 +69,11 @@ printf 'remote cleanup complete\n' >&2
 func TestRemoteWorkspace_LeaseEOFInCheckoutPreventsLaunch(t *testing.T) {
 	script := replaceWorkspaceLine(t, remoteWorkspaceScript, `git read-tree --reset -u "$tree"`,
 		"exec </dev/null")
-	script = replaceWorkspaceLine(t, script, `( IFS= read -r unused <&3 || kill -TERM "$parent" ) &`,
-		`( sleep 1; IFS= read -r unused <&3 || kill -TERM "$parent" ) &`)
-	script = replaceWorkspaceLine(t, script, `"$@" </dev/null 3<&- &
-runner=$!`, `sleep 0.1
-"$@" </dev/null 3<&- &
-runner=$!
+	script = replaceWorkspaceLine(t, script, "setsid env ", "sleep 0.1\nsetsid env ")
+	script = replaceWorkspaceLine(t, script, `bash -c 'rc=0; IFS= read`, `bash -c 'sleep 1; rc=0; IFS= read`)
+	script = replaceWorkspaceLine(t, script, `runner=$!
+born_of "$runner"`, `runner=$!
+born_of "$runner"
 sleep 0.1`)
 	runWorkspaceFixture(t, script, "echo 'step started'; exec sleep 10")
 }
@@ -274,7 +273,7 @@ func runWorkspaceWrapper(t *testing.T, script, step string, stderr io.Writer) (s
 	}
 	err = util.RunCommandPassthrough(ctx, "", "sh", input, &output, stderr, "-c", workspaceFixtureDriver,
 		"driver", "git() { :; }\n"+script, "workspace", "fixture", root, "0", "sha1", "head", "tree", ".", "1", "1", writesWord(false),
-		"sh", "-c", step)
+		limitSeconds(time.Minute), "sh", "-c", step)
 	if files, readErr := os.ReadDir(root); readErr != nil || len(files) != 0 {
 		t.Fatalf("workspace was not cleaned: %v, %v (wrapper: %v)", files, readErr, err)
 	}

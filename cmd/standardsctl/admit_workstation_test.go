@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -33,6 +34,8 @@ func workstationFixture(t *testing.T) admitFixture {
 	t.Chdir("..")
 	writeFixtureFile(t, ".", "Makefile", "test:\n")
 	writeFixtureFile(t, ".", "pkg/main.go", "package pkg\n")
+	writeFixtureFile(t, ".", "nested/Makefile", "test:\n")
+	writeFixtureFile(t, ".", "nested/inner/main.go", "package inner\n")
 	writeFixtureFile(t, ".", "package.json", `{"scripts":{"test":"vitest run","check":"svelte-check","lint":"eslint .","format:check":"prettier --check ."}}`)
 	for _, name := range []string{"package-lock.json", "pnpm-lock.yaml", "tools/test_one.py", "tools/one_test.py", "tools/one.py"} {
 		writeFixtureFile(t, ".", name, "")
@@ -66,23 +69,64 @@ func assertWorkstationRoute(t *testing.T, step, localName string) {
 	assertWorkstationReason(t, step, localName, "")
 }
 
-// assertWorkstationReason is assertWorkstationRoute for a step whose line has to say why it stays.
+// stayLine is the line of a step that stays: it names the step and why.
+var stayLine = regexp.MustCompile(`may need the workstation: [^;\n]*; [^\n]+; pass --remote to send it\n`)
+
+// assertWorkstationReason is assertWorkstationRoute for a step whose line has to give the reason why.
 func assertWorkstationReason(t *testing.T, step, localName, why string) {
 	t.Helper()
-	out, log, code := runAdmitCaptured(t, append([]string{"--max-local-builders=0", "--"}, strings.Fields(step)...)...)
+	assertWorkstationArgv(t, strings.Fields(step), localName, why)
+}
+
+// assertWorkstationArgv is assertWorkstationReason for words that can hold spaces. An empty why takes any reason.
+func assertWorkstationArgv(t *testing.T, argv []string, localName, why string) {
+	t.Helper()
+	out, log, code := runAdmitCaptured(t, append([]string{"--max-local-builders=0", "--"}, argv...)...)
 	want := "missing-inventory.json"
 	if localName != "" {
-		want = "may need the workstation: " + localName + "; " + why + "pass --remote to send it\n"
+		want = "may need the workstation: " + localName + "; "
+		if why != "" {
+			want += why + "; pass --remote to send it\n"
+		}
 	}
-	if code != 1 || out != "" || !strings.Contains(log, want) || strings.Contains(log, "canary") {
-		t.Errorf("%s: want %q, got %d %q %q", step, want, code, out, log)
+	if code != 1 || out != "" || !strings.Contains(log, want) || localName != "" && !stayLine.MatchString(log) || strings.Contains(log, "canary") {
+		t.Errorf("%q: want %q, got %d %q %q", argv, want, code, out, log)
 	}
+}
+
+// wordForm is a step that leaves, and its unlisted neighbour with the name the line gives it.
+type wordForm struct{ accepted, local, name string }
+
+// prefixForms pairs each form with a folder or a wrapper in front with an unlisted neighbour.
+var prefixForms = []wordForm{
+	{"go -C nested test ./inner/", "go -C nested build ./inner/", "go"},
+	{"go -C nested vet ./...", "go -C nested vet ./tools", "go vet"}, // patterns are seen from the folder
+	{"go -C ./nested/ list -deps ./inner", "go -C=nested list", "go"},
+	{"make -C nested test", "make -Cnested test", "make"},
+	{"make --directory=nested test", "make --directory=pkg test", "make"}, // pkg has no makefile
+	{"make --directory nested test", "make -C nested verify-all", "make"},
+	{"env GOCACHE=/nowhere go test ./pkg", "env GOOS=canary go test ./pkg", "env"},
+	{"env GOFLAGS=-p=4 MAKEFLAGS=-j2 make test", "env MAKEFLAGS=-k make test", "env"},
+	{"env FC_DEBUG=1 npm_config_cache=/nowhere npm test", "env npm_config_userconfig=/canary npm test", "env"},
+	{"nice go test ./pkg", "nice --adjustment=5 go test ./pkg", "nice"},
+	{"nice -n 19 go vet", "nice -n -1 go vet", "nice"},
+	{"nice -5 cargo test", "nice -20 cargo test", "nice"},
+	{"ionice -c 3 -n 7 make test", "ionice -c 1 -n 7 make test", "ionice"},
+	{"ionice -c 2 -n 0 make test", "ionice -c 3 make test", "ionice"},
+	{"timeout 300 python3 -m unittest", "timeout -k 5 300 python3 -m unittest", "timeout"},
+	{"timeout 1.5h npm test", "timeout 1h30m npm test", "timeout"},
+	{"systemd-run --user --scope -p MemoryHigh=8G nice -n 5 ionice -c 2 -n 4 timeout 10m env GOGC=50 go -C nested test ./inner",
+		"nice -n 5 systemd-run --user --scope -p MemoryHigh=8G go test", "systemd-run"},
+	{"timeout 5 env GOGC=50 nice ionice -c 3 -n 7 go test", "nice nice nice nice nice go test", "nice"}, // four wrappers, then five
+	{"nice gofmt -l pkg/main.go", "nice bash canary", "bash"},
+	{"timeout 5 go test", "timeout 5 /usr/bin/go test", "go"},
+	{"env GOGC=50 golangci-lint run", "env GOGC=50 sh -c canary", "sh"},
 }
 
 // TestAdmitWorkstationWords pairs each automatic command with an unlisted neighbour.
 func TestAdmitWorkstationWords(t *testing.T) {
 	workstationFixture(t)
-	for _, tc := range []struct{ accepted, local, name string }{
+	for _, tc := range append([]wordForm{
 		{"go test -race -count=1 --run=X -skip Y -short -timeout 1m -v -p 2 -parallel 2 -tags a -failfast -json -shuffle on -bench X -benchtime 1s -benchmem ./...", "go test -coverprofile=c.out ./...", "go test"},
 		{"go test ./... -run X", "go test -args x", "go test"},
 		{"go vet -tags=a ./pkg", "go vet -fix ./...", "go vet"}, {"go vet ./...", "go vet -json ./...", "go vet"},
@@ -105,13 +149,13 @@ func TestAdmitWorkstationWords(t *testing.T) {
 		{"python3 -m unittest discover -s ./ -t .", "python3 -m unittest discover -s tools -t /", "python3"},
 		{"python3 -B tools/test_one.py", "python3 -B tools/one.py", "python3"},
 		{"python3 tools/one_test.py", "python3 tools/one_test.py --write", "python3"},
-		{"make -j4 test lint", "make -C dir test", "make"},
+		{"make -j4 test lint", "make -C dir test", "make"}, // no folder dir
 		{"systemd-run --user --scope --quiet --expand-environment=no -p MemoryHigh=8G -p MemoryMax=32G go test ./...",
 			"systemd-run --user --scope -p MemoryHigh=8G go test -c", "go test"},
 		{"systemd-run --scope --user -q --collect --property=CPUWeight=99 --unit=u-1 --nice=5 -pMemorySwapMax=infinity -- make test",
 			"systemd-run --user --scope make verify-all", "make"},
 		{"make -s -k -j vet check unit fmt-check", "make --directory=dir test", "make"},
-	} {
+	}, prefixForms...) {
 		assertWorkstationRoute(t, tc.accepted, "")
 		assertWorkstationRoute(t, tc.local, tc.name)
 	}
@@ -122,7 +166,7 @@ func TestAdmitWorkstationUnknown(t *testing.T) {
 	workstationFixture(t)
 	for _, tc := range []struct{ step, name string }{
 		{"go test -c", "go test"}, {"go test -run", "go test"}, {"go test ./... -args canary", "go test"},
-		{"go -C dir vet", "go"}, {"GOFLAGS=x go test", "assignment"}, {"env go test", "env"}, {"env --", "env"},
+		{"go -C dir vet", "go vet"}, {"GOFLAGS=x go test", "assignment"}, {"env go test", "env"}, {"env --", "env"},
 		{"make test X=1", "make"}, {"make -Cdir test", "make"}, {"make -j", "make"}, {"make", "make"},
 		{"./script.sh", "script.sh"}, {"gosec ./...", "gosec"}, {"govulncheck ./...", "govulncheck"}, {"staticcheck ./...", "staticcheck"}, {"/usr/bin/go test ./...", "go"}, {"unknown canary", "unknown"},
 		{"go test ./../canary", "go test"}, {"go test /canary", "go test"}, {"go test ./missing", "go test"},
@@ -174,7 +218,7 @@ func TestAdmitWorkstationVariables(t *testing.T) {
 	} {
 		t.Run(tc.name+"="+tc.value+" "+tc.step, func(t *testing.T) {
 			t.Setenv(tc.name, tc.value)
-			assertWorkstationReason(t, tc.step, tc.local, "the variable "+tc.name+" is set here, which an executor does not get; ")
+			assertWorkstationReason(t, tc.step, tc.local, "the variable "+tc.name+" is set here, which an executor does not get")
 		})
 	}
 }
@@ -187,6 +231,35 @@ func TestAdmitWorkstationRandom(t *testing.T) {
 		assertWorkstationRoute(t, "go test -"+word+" ./...", "go test")
 		assertWorkstationRoute(t, "go test ./... "+word, "go test")
 		assertWorkstationRoute(t, "make test -j4"+word, "make")
+	}
+}
+
+// TestAdmitWorkstationRandomAround puts a word no list holds at every place of an accepted form: an option, an
+// operand or an assignment. Such a step never leaves.
+func TestAdmitWorkstationRandomAround(t *testing.T) {
+	workstationFixture(t)
+	for i, form := range []string{
+		"go test ./pkg", "go -C nested test ./inner/", "make --directory=nested test", "make -C nested test -j4",
+		"env GOCACHE=/nowhere GOFLAGS=-p=2 go vet ./pkg", "nice -n 5 ionice -c 2 -n 4 timeout 10m gofmt -l pkg/main.go",
+		"systemd-run --user --scope -p MemoryHigh=8G nice -5 go list ./pkg",
+	} {
+		assertWorkstationRoute(t, form, "")
+		assertNeverLeaves(t, i, strings.Fields(form))
+	}
+}
+
+// assertNeverLeaves inserts three shapes of a word made from form and place at each place of words.
+func assertNeverLeaves(t *testing.T, form int, words []string) {
+	t.Helper()
+	for place := range len(words) + 1 {
+		word := fmt.Sprintf("canary%x", sha256.Sum256([]byte{byte(form), byte(place)}))[:16]
+		for _, shape := range []string{"-" + word, word + "~", word + "~=1"} {
+			argv := slices.Insert(slices.Clone(words), place, shape)
+			out, log, code := runAdmitCaptured(t, append([]string{"--max-local-builders=0", "--"}, argv...)...)
+			if code != 1 || out != "" || !stayLine.MatchString(log) || strings.Contains(log, "missing-inventory.json") {
+				t.Errorf("%q left or gave no reason: %d %q %q", argv, code, out, log)
+			}
+		}
 	}
 }
 

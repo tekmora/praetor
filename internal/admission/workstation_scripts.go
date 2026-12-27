@@ -95,7 +95,9 @@ func (tree stagedTree) regularFile(name string) bool {
 // step. The install scripts of packages stay off. A folder without the lockfile, which only an
 // explicit --remote can name, is said and gets no packages.
 const nodePackages = `
-case $1 in
+manager=$1
+shift
+case $manager in
 npm) lock=package-lock.json install='npm ci --ignore-scripts --no-audit --no-fund' ;;
 *) lock=pnpm-lock.yaml install='pnpm install --frozen-lockfile --ignore-scripts' ;;
 esac

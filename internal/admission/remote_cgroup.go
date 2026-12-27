@@ -166,22 +166,27 @@ func memoryInUse(current uint64, memoryStat []byte) uint64 {
 // compressed swap (zswap) too.
 var memoryUseCounters = []string{"anon", "file", "kernel", "sock", "inactive_file"}
 
-// remoteProbeCommand constructs the shell command for reading load, memory, and cgroup metrics on a remote host.
+// lackingPrograms names, on one line, what the remote workspace script starts a step with and the executor does not have.
+const lackingPrograms = `lacking=; command -v setsid >/dev/null 2>&1 || lacking="setsid (util-linux)"; ` +
+	`env --default-signal=INT,QUIT true 2>/dev/null || lacking="$lacking env --default-signal (GNU coreutils 8.31)"; echo "$lacking"; `
+
+// remoteProbeCommand constructs the shell command for reading load, memory, and cgroup metrics on a remote host, and the
+// programs it lacks.
 func remoteProbeCommand() string {
 	return "timeout --kill-after=1s 2s sh -c '" +
 		`cgroup=${PRAETOR_ADMIT_CGROUP_DIR:-/sys/fs/cgroup}; ` +
 		`for f in /proc/loadavg /proc/meminfo "$cgroup/memory.max" "$cgroup/memory.current" "$cgroup/cpu.max" "$cgroup/cpu.pressure" "$cgroup/memory.stat"; do` +
 		` cat "$f" 2>/dev/null || echo __MISSING__; echo ` + cgroupSectionEnd +
-		` done'`
+		` done; ` + lackingPrograms + `echo ` + cgroupSectionEnd + `'`
 }
 
 // parseRemoteProbeSections splits probe output into sections for load, memory, and cgroup metrics.
 func parseRemoteProbeSections(out []byte) ([][]byte, error) {
 	chunks := bytes.Split(out, []byte(cgroupSectionEnd))
-	if len(chunks) < 8 {
+	if len(chunks) < 9 {
 		return nil, errorsMissing("remote probe output too short")
 	}
-	return chunks[:7], nil
+	return chunks[:8], nil
 }
 
 // parseCPUPressureSome reads the "some avg10=" share (percent of wall time some task of the pod waited for CPU) from

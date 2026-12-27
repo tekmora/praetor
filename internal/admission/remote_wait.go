@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +23,9 @@ const executorProbeTimeout = 2 * time.Second
 
 // ErrNoExecutor identifies a transient refusal after the executor readings were exhausted.
 var ErrNoExecutor = errors.New("no remote executor admitted")
+
+// ErrExecutorUnfit identifies an executor that lacks a program every step starts with. Waiting does not change that.
+var ErrExecutorUnfit = errors.New("the executor lacks a program every step needs")
 
 // RemoteWaiter applies the admission policy to the live readings of a configured executor list.
 type RemoteWaiter struct {
@@ -50,7 +54,8 @@ func (w RemoteWaiter) Wait(ctx context.Context, label string) (Executor, RemoteA
 	defer cancel()
 	var last string
 	for range maxPolls {
-		selected, info, verdict, skipped := w.choose(probeExecutors(waitCtx, w.Executors))
+		readings := probeExecutors(waitCtx, w.Executors)
+		selected, info, verdict, skipped := w.choose(readings)
 		last = strings.Join(skipped, "; ")
 		if err := ctx.Err(); err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
@@ -58,6 +63,10 @@ func (w RemoteWaiter) Wait(ctx context.Context, label string) (Executor, RemoteA
 				return Executor{}, RemoteAdmitInfo{}, Verdict{}, noExecutorError(ctx, label, last)
 			}
 			return Executor{}, RemoteAdmitInfo{}, Verdict{}, fmt.Errorf("admission %s: %w", label, err)
+		}
+		if unfit(readings) {
+			return Executor{}, RemoteAdmitInfo{}, Verdict{}, fmt.Errorf("admission %s: REFUSED: %w: %s; run it with --local or install what is named",
+				label, ErrExecutorUnfit, last)
 		}
 		if verdict.Admit {
 			return selected, info, verdict, logExecutorWait(w.Log, label, last)
@@ -70,6 +79,11 @@ func (w RemoteWaiter) Wait(ctx context.Context, label string) (Executor, RemoteA
 		}
 	}
 	return Executor{}, RemoteAdmitInfo{}, Verdict{}, noExecutorError(ctx, label, last)
+}
+
+// unfit reports that no executor of readings can run a step, however long admission waits.
+func unfit(readings []executorReading) bool {
+	return !slices.ContainsFunc(readings, func(reading executorReading) bool { return !errors.Is(reading.err, ErrExecutorUnfit) })
 }
 
 // noExecutorError refuses with ErrNoExecutor and the skip reasons, keeping the caller's context error as a second cause
@@ -235,8 +249,12 @@ func probeExecutor(ctx context.Context, e Executor) executorReading {
 }
 
 // readingFromSections turns the probe sections (load, meminfo, memory.max, memory.current, cpu.max, cpu.pressure,
-// memory.stat) into one executor reading; an unreadable counter of the middle four fails closed by name.
+// memory.stat, lacking programs) into one executor reading; a lacking program and an unreadable counter of the middle
+// four fail closed by name.
 func readingFromSections(e Executor, sections [][]byte) executorReading {
+	if lacking := strings.TrimSpace(string(sections[7])); lacking != "" {
+		return executorReading{err: fmt.Errorf("executor %s: %w: %s", e.Name, ErrExecutorUnfit, lacking)}
+	}
 	for _, section := range sections[2:6] {
 		if bytes.Contains(section, []byte("__MISSING__")) {
 			return executorReading{err: fmt.Errorf("executor %s: pod cgroup counters unreadable", e.Name)}

@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: fixed
+title: "At `--timeout`, on a cancel and on a lost connection a remote `praetorctl admit` step now also ends the processes under a `timeout` of its own or in another process group, which ran on and kept printing; one that opened a session of its own and lost its parent first, as a daemon does, keeps running. At `--timeout` they get TERM, and KILL 5 seconds later. The step starts with SIGINT and SIGQUIT at their defaults. An executor needs `setsid` of util-linux and `env` of GNU coreutils 8.31 or later; where no listed executor has them, admit refuses with status 69"
