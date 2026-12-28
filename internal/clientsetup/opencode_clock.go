@@ -70,6 +70,7 @@ const compaction = async (event, payload) => {
     if (!stdout.trim()) return event === "compact-restore" ? null : "";
     const parsed = JSON.parse(stdout);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    if (event === "compact-restore" && parsed.restoreSkipped === true && Object.keys(parsed).length === 1) return "";
     if (parsed.additionalContext === undefined) return event === "compact-restore" ? null : "";
     if (event === "compact-restore" && !String(parsed.additionalContext ?? "").trim()) return null;
     return typeof parsed.additionalContext === "string" ? parsed.additionalContext : null;

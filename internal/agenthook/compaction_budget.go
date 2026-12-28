@@ -114,6 +114,22 @@ func (r *compactionRecord) countStart(sample startSample, settings config.Compac
 		r.Loop.Run, settings.StartFillPercent, r.Loop.StartFill)
 }
 
+// observedSample leaves a later checkpoint or marker for a current observer.
+// The store can retry an update against a replacement checkpoint.
+func (c compactionCall) observedSample(ctx context.Context, point *compactionCheckpoint, final bool) (startSample, bool) {
+	if !final && point != nil {
+		if taken, err := time.Parse(time.RFC3339, point.Time); err == nil && taken.After(c.now) {
+			return startSample{}, false
+		}
+	}
+	sample := readStartSample(ctx, c.input.Transcript, c.input.Session)
+	current := sample.during(point, c.now)
+	if !final && (sample.marked.After(c.now) || (sample.partial && current.state == sampleUnavailable)) {
+		return startSample{}, false
+	}
+	return current, true
+}
+
 // measureStart reads the fill the last compaction in the transcript started with and raises
 // the line when the run of high starts is complete.
 func (c compactionCall) measureStart(ctx context.Context, result *compactionResult, final bool) {
@@ -123,15 +139,15 @@ func (c compactionCall) measureStart(ctx context.Context, result *compactionResu
 		if record.Loop.Compactions == 0 || !record.Loop.Measure {
 			return false // no compaction is waiting to have its start fill read
 		}
-		sample := readStartSample(ctx, c.input.Transcript, c.input.Session)
-		if !final && sample.partial && sample.during(record.Checkpoint, c.now).state == sampleUnavailable {
+		sample, ok := c.observedSample(ctx, record.Checkpoint, final)
+		if !ok {
 			return false
 		}
 		take := record.applySample
 		if final {
 			take = record.finishSample
 		}
-		reason, changed := take(sample.during(record.Checkpoint, c.now), c.settings)
+		reason, changed := take(sample, c.settings)
 		if reason != "" {
 			line = record.queue(reasonStartFill, func() string { return c.line(*record, reason) })
 		}

@@ -373,8 +373,10 @@ session.
 ### Turn it on
 
 [`praetorctl adopt`](#the-adopted-interceptor) registers the rows for Claude Code, Codex and
-Gemini CLI. An engine older than the rows answers them with a stated skip
-([Rollout](#rollout-engine-skew-never-blocks-a-client)). Two clients need one more step:
+Gemini CLI. Adopted hooks call the engine directly. Its `unsupportedResponse`
+returns a stated skip for a newer event on these clients
+(`TestRunSkipsAnEventNewerThanTheEngine`). The [tracked launcher](#rollout-engine-skew-never-blocks-a-client)
+also probes for support before calling the engine. Two clients need one more step:
 
 - **Codex** skips a new or changed hook until you trust it. Open `/hooks` in the Codex CLI,
   review the three compaction hooks and trust them
@@ -384,12 +386,20 @@ Gemini CLI. An engine older than the rows answers them with a stated skip
   (`internal/clientsetup/opencode_clock.go`) renders one with the handlers; no command
   installs it, and adoption installs none. An empty restore can mean the
   hook skipped a call. The next request retries it without reusing old tasks.
+  If a file or link occupies the checkpoints directory, the engine signals a
+  final skip for that compaction so later requests avoid repeated lookups.
 
 Upgrade the engine used by every client and admission job before adding
 `hooks.compaction` to an [operator settings](effective-policy.md) document.
 Older engines reject the entire document when they encounter the new key.
 Before rolling back, remove that section from each settings layer, verify
 ordinary guarded calls and admission, then restore the older engine.
+If the older engine predates the stated skip for unknown events, remove the
+adopted compaction registrations before switching to it.
+
+Claude Code and Codex acknowledge restored tasks and notices only after the
+session start response has been written. An interrupted write leaves the saved
+tasks available to a retry (`TestSessionStartKeepsUndeliveredTasks`).
 
 To send the line to a controller, set a command in an
 [operator settings](effective-policy.md) document. It runs with no shell, `{line}` is

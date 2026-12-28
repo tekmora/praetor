@@ -27,6 +27,9 @@ import (
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
+// errCheckpointEntry identifies a conflicting entry that retrying this restore cannot repair.
+var errCheckpointEntry = errors.New("the checkpoints entry is not a folder")
+
 // One record per session, <ledger root>/.workingdir/checkpoints/<sha256(session id)[:16]>.json,
 // owner-only, published through the compare-and-swap writer the state ledger uses.
 const (
@@ -127,7 +130,7 @@ func openCompactionStore(ctx context.Context, root, session string, create bool)
 	store := compactionStore{repo: location.RepoDir, shared: location.IsLinked, ledger: filepath.Join(location.WorkingDir, "OPEN.md"),
 		dir: dir, path: filepath.Join(dir, sessionHash(session)+".json")}
 	if info, err := os.Lstat(dir); err == nil && !info.IsDir() {
-		return compactionStore{}, errors.New("the checkpoints entry is not a folder")
+		return compactionStore{}, errCheckpointEntry
 	}
 	if !create {
 		return store, nil
@@ -399,7 +402,13 @@ func (s compactionStore) apply(ctx context.Context, change func(*compactionRecor
 	var failure error
 	for attempt := 0; attempt < compactionAttempts && ctx.Err() == nil; attempt++ {
 		data, exists, err := s.observe(ctx)
-		if err != nil {
+		switch {
+		case errors.Is(err, contextopt.ErrSnapshotChanged):
+			// A writer swapped the regular file before we could read it.
+			// Spend one of the same bounded attempts on a fresh observation.
+			failure = err
+			continue
+		case err != nil:
 			return fmt.Errorf("read the compaction record: %w", err)
 		}
 		record, unusable := decodeCompactionRecord(data, exists)

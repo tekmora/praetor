@@ -290,8 +290,11 @@ func snapshotRootCopy(ctx context.Context, root *os.Root, name string, dst io.Wr
 		return 0, err
 	}
 	linked, err := root.Lstat(name)
-	if err != nil || !os.SameFile(before, linked) {
+	if err != nil || !linked.Mode().IsRegular() {
 		return 0, errors.Join(fmt.Errorf("source replaced during snapshot"), err)
+	}
+	if !os.SameFile(before, linked) {
+		return 0, fmt.Errorf("source replaced during snapshot: %w", ErrSnapshotChanged)
 	}
 	return size, nil
 }
@@ -331,8 +334,11 @@ func stableCopy(ctx context.Context, dst io.Writer, file *os.File, before os.Fil
 	if err != nil {
 		return 0, err
 	}
-	if !os.SameFile(before, opened) || !opened.Mode().IsRegular() {
+	if !opened.Mode().IsRegular() {
 		return 0, fmt.Errorf("source changed while opening")
+	}
+	if !os.SameFile(before, opened) {
+		return 0, fmt.Errorf("source changed while opening: %w", ErrSnapshotChanged)
 	}
 	count, err := io.Copy(dst, io.LimitReader(contextReader{ctx, file}, limit+1))
 	if err != nil {

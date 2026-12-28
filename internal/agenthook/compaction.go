@@ -7,6 +7,7 @@ package agenthook
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -86,10 +87,11 @@ type compactionCall struct {
 // message for the user of a client whose pre-compact output is one, and the lines stated on
 // stderr.
 type compactionResult struct {
-	afterWrite func() error
-	text       string
-	warning    string
-	notes      []string
+	restoreSkipped bool
+	afterWrite     func() error
+	text           string
+	warning        string
+	notes          []string
 	// lines are operator lines the event returns itself.
 	lines []pendingLine
 	// rules is the leading part of text that gives way when the answer is over the cap.
@@ -226,6 +228,7 @@ func prepareStore(ctx context.Context, root, session string, result *compactionR
 	}
 	result.note("compaction state unavailable: %v", err)
 	if store, err = openCompactionStore(ctx, root, session, false); err != nil {
+		result.restoreSkipped = errors.Is(err, errCheckpointEntry)
 		result.note("compaction hook skipped: %v", err)
 		return compactionStore{}, false, false
 	}
@@ -497,33 +500,31 @@ func (c compactionCall) returnState(ctx context.Context, live compactionCheckpoi
 	traits := compactionClients[c.client]
 	view := restoreView{path: c.store.path, shared: c.store.shared, live: live, carried: result.lines}
 	var generation restoreEpoch
-	deferDelivery := traits.restorePerTurn || c.client == "opencode"
 	var marked bool
 	result.lines = nil
 	err := c.store.keep(ctx, func(record *compactionRecord) bool {
 		view.take(record, time.Now())
 		view.current = view.current && c.fresh(traits, view.saved)
 		generation = record.epoch()
-		marked = record.Loop.Restore
-		if deferDelivery {
-			return false
+		if traits.restoreOnStart {
+			// Protect an interrupted delivery from retention and report write
+			// failures in the response. Only the writer consumes its contents.
+			record.Loop.Restore = view.needsAcknowledgment(false)
+			record.Loop.Measure = traits.measuresFill
 		}
-		view.acknowledge(record)
-		record.Loop.Measure = traits.measuresFill
-		record.Loop.Restore = false
-		return true
+		marked = record.Loop.Restore
+		return traits.restoreOnStart
 	})
 	if err != nil {
 		result.note("compaction record not updated: %v", err)
 		view.unwritable(err)
-	} else if deferDelivery && view.needsAcknowledgment(marked) && c.ownsRestore(view.saved, generation) {
+	} else if view.needsAcknowledgment(marked) && c.ownsRestore(view.saved, generation) {
 		result.afterWrite = func() error {
 			return c.store.keep(ctx, func(record *compactionRecord) bool {
 				if record.Loop.Restore != marked || record.epoch() != generation {
 					return false
 				}
 				view.acknowledge(record)
-				record.Loop.Measure = traits.measuresFill
 				record.Loop.Restore = false
 				return true
 			})
@@ -567,6 +568,8 @@ func (d Dialect) encodeCompaction(event Event, result compactionResult) Response
 	switch {
 	case result.warning != "":
 		response = userMessage(result.warning)
+	case event == EventCompactRestore && d.Client == "opencode" && result.restoreSkipped:
+		response.Stdout = []byte("{\"restoreSkipped\":true}\n")
 	case result.text == "":
 	case event == EventPreCompact && d.Client != "opencode":
 		response.Stdout = []byte(result.text + "\n")

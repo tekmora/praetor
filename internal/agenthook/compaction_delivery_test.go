@@ -301,10 +301,24 @@ func TestCompactionRestoreKeepsTasksWithLongPaths(t *testing.T) {
 
 // An interrupted writer leaves the manual restore available to the next turn.
 func TestGeminiRestoreSurvivesInterruptedWriter(t *testing.T) {
+	checkInterruptedRestore(t, "gemini", map[string]any{"hook_event_name": "BeforeAgent", "prompt": "first"})
+}
+
+// TestSessionStartKeepsUndeliveredTasks leaves an interrupted restore available to its retry.
+func TestSessionStartKeepsUndeliveredTasks(t *testing.T) {
+	for _, client := range []string{"claude", "codex"} {
+		t.Run(client, func(t *testing.T) {
+			checkInterruptedRestore(t, client, map[string]any{"hook_event_name": "SessionStart", "source": "compact"})
+		})
+	}
+}
+
+// checkInterruptedRestore stops a real handler before stdout and retries through the writer.
+func checkInterruptedRestore(t *testing.T, client string, turn map[string]any) {
+	t.Helper()
 	root := compactionRepository(t, plantedTask)
 	settings := config.CompactionSettings{}
-	fields := map[string]any{"hook_event_name": "PreCompress", "trigger": "manual"}
-	compact(t, "gemini", "pre-compact", root, settings, fields)
+	compact(t, client, "pre-compact", root, settings, map[string]any{"trigger": "manual"})
 	writeFile(t, filepath.Join(root, ".workingdir", "OPEN.md"), "# Open\n\n```\n")
 	store, err := openCompactionStore(t.Context(), root, compactionSession, true)
 	if err != nil {
@@ -317,23 +331,29 @@ func TestGeminiRestoreSurvivesInterruptedWriter(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	turn := map[string]any{"hook_event_name": "BeforeAgent", "prompt": "next"}
-	payload := map[string]any{"session_id": compactionSession, "cwd": root,
-		"hook_event_name": "BeforeAgent", "prompt": "first"}
+	interruptRestore(t, client, root, turn)
+	_, text := delivered(t, compact(t, client, "compact-restore", root, settings, turn))
+	requireRestoredTask(t, root, text)
+	after := storedRecord(t, root)
+	if !strings.Contains(text, "retry this notice") || !strings.Contains(text, "retry this alert") ||
+		len(after.Loop.Notices) != 0 || !after.Checkpoint.Used || after.Loop.Restore || after.Loop.Measure != (client == "claude") {
+		t.Fatalf("notice not delivered exactly once: %s", text)
+	}
+}
+
+// interruptRestore verifies the prepared response has not acknowledged the stored data.
+func interruptRestore(t *testing.T, client, root string, turn map[string]any) {
+	t.Helper()
+	turn["session_id"], turn["cwd"] = compactionSession, root
 	undelivered := Run(t.Context(), Invocation{
-		Client: "gemini", Event: "compact-restore", Stdin: strings.NewReader(string(commandPayload(t, payload))),
+		Client: client, Event: "compact-restore", Stdin: strings.NewReader(string(commandPayload(t, turn))),
+		Now:    func() time.Time { return time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC) },
 		Getenv: noEnvironment, WorkDir: root, Policy: policy(t),
 	})
 	before := storedRecord(t, root)
 	if len(undelivered.Stdout) == 0 || !before.Loop.Restore || before.Checkpoint.Used ||
 		len(before.Loop.Pending) != 1 || before.Loop.Pending[0].Shown {
 		t.Fatal("the restore was consumed before the response was written")
-	}
-	_, text := delivered(t, compact(t, "gemini", "compact-restore", root, settings, turn))
-	requireRestoredTask(t, root, text)
-	if !strings.Contains(text, "retry this notice") || !strings.Contains(text, "retry this alert") ||
-		len(storedRecord(t, root).Loop.Notices) != 0 {
-		t.Fatalf("notice not delivered exactly once: %s", text)
 	}
 }
 

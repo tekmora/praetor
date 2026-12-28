@@ -97,6 +97,7 @@ func TestRestoreReadsTheLiveLedgerWithoutACheckpointFolder(t *testing.T) {
 			root := compactionRepository(t, plantedTask)
 			outside := t.TempDir()
 			occupy(t, filepath.Join(root, ".workingdir", "checkpoints"), outside)
+			requireFinalRestoreSkip(t, root)
 			for _, event := range []string{"pre-compact", "post-compact", "compact-restore"} {
 				response := compact(t, "claude", event, root, config.CompactionSettings{}, restoreFields)
 				requireText(t, event, string(response.Stderr), []string{"compaction hook skipped"}, nil)
@@ -108,6 +109,15 @@ func TestRestoreReadsTheLiveLedgerWithoutACheckpointFolder(t *testing.T) {
 				t.Fatalf("%v %v", entries, err)
 			}
 		})
+	}
+}
+
+// requireFinalRestoreSkip verifies the plugin can distinguish an occupied path from a retry.
+func requireFinalRestoreSkip(t *testing.T, root string) {
+	t.Helper()
+	skip := compact(t, "opencode", "compact-restore", root, config.CompactionSettings{}, nil)
+	if strings.TrimSpace(string(skip.Stdout)) != `{"restoreSkipped":true}` {
+		t.Fatalf("permanent skip did not end the plugin retry: %s", skip)
 	}
 }
 

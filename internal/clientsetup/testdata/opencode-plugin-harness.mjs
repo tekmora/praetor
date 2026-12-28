@@ -127,6 +127,15 @@ const retried = message("m4", "four");
 await transform([retried]);
 assert.equal(calls.filter((call) => call.event === "compact-restore").length, afterEmptyCalls + 1, "retry skipped restore");
 assert.equal(tasks(retried), 1, "tasks return once the skipped hook recovers");
+await hooks.event({ event: { type: "session.compacted", properties: { sessionID: "s1" } } });
+restoreOutput = '{"restoreSkipped":true}';
+await transform([message("final", "permanent skip")]);
+const terminal = calls.filter((call) => call.event === "compact-restore").length;
+restoreOutput = undefined;
+const later = message("later", "still skipped");
+await transform([later]);
+assert.equal(tasks(later), 0, "permanent skip attached stale tasks");
+assert.equal(calls.filter((call) => call.event === "compact-restore").length, terminal, "permanent skip retried");
 // A child session is a subagent's: no hook runs for it.
 const before = calls.length;
 const child = { context: [] };

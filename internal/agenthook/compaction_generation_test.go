@@ -28,6 +28,40 @@ func generationCall(t *testing.T, client string) compactionCall {
 		store: store, settings: config.CompactionSettings{}.Effective(), now: time.Now(), folder: true}
 }
 
+// TestOlderObservationLeavesNewMeasurement pauses a reader across a checkpoint replacement.
+func TestOlderObservationLeavesNewMeasurement(t *testing.T) {
+	call := generationCall(t, "claude")
+	call.now = time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	call.settings.WindowTokens = 100
+	transcript := &claudeTranscript{t: t, path: filepath.Join(t.TempDir(), compactionSession+".jsonl")}
+	call.input.Transcript = transcript.path
+	call.preCompact(t.Context(), &compactionResult{})
+	if err := call.store.update(t.Context(), func(record *compactionRecord) bool {
+		record.Loop.Run, record.Loop.Measure = 2, true
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stale := call
+	stale.now = call.now.Add(-time.Millisecond)
+	for _, moment := range []string{"before transcript", "after marker"} {
+		stale.measureStart(t.Context(), &compactionResult{}, false)
+		if loop := storedRecord(t, call.root).Loop; !loop.Measure || loop.Run != 2 {
+			t.Fatalf("%s: an old observer consumed the new sample: %+v", moment, loop)
+		}
+		if moment == "before transcript" {
+			stale.now = call.now // checkpoint is visible now, marker still lies ahead
+			call.now = call.now.Add(time.Second)
+			marker := strings.Replace(boundaryRow("current", 100), "10:00:00", "10:00:01", 1)
+			transcript.add(marker, usageRow(false, 90, 0, 0))
+		}
+	}
+	call.measureStart(t.Context(), &compactionResult{}, false)
+	if loop := storedRecord(t, call.root).Loop; loop.Measure || loop.Run != 3 || len(loop.Pending) != 1 {
+		t.Fatalf("the current observer missed the high start: %+v", loop)
+	}
+}
+
 // TestGeminiRecoveryHasNoGap interrupts the hook immediately after maintenance.
 func TestGeminiRecoveryHasNoGap(t *testing.T) {
 	call := generationCall(t, "gemini")
