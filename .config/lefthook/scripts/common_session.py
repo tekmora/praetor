@@ -341,7 +341,7 @@ def _touched_paths(payload, root, budget):
     tool_name, tool_input = _extract_tool_info(payload)
     strings = _extract_strings(tool_input)
     worktrees = listed_worktrees(root, budget)
-    touched = set()
+    touched = {}
     # The limit bounds what a stop judges, not what a call records. The listing is complete up
     # to its byte bound, and a call that gave up at the limit left a gap in its observation.
     for entry in (*worktrees, *worktrees.unread):
@@ -353,7 +353,7 @@ def _touched_paths(payload, root, budget):
         if resolved == root:
             continue
         if _is_worktree_touched(resolved, tool_name, tool_input, strings):
-            touched.add(str(resolved))
+            touched[str(resolved)] = resolved.stat()
     budget.timeout(SESSION_GIT_TIMEOUT)
     return touched
 
@@ -411,14 +411,14 @@ def _retry_marker(marks, payload, root, touched=None):
     return marks / f"{PENDING_PREFIX}retry-{digest}"
 
 
-def _failed_mark_set(marks, touched, budget):
+def _failed_mark_set(marks, touched, budget, *, refresh=False):
     """Bind the marker to the exact worktree instances discovered by this writer."""
     # Once discovery succeeded, a complete replay of the same ownership set is enough,
     # even if the command itself was opaque. Do not retain the command or its output.
     identities = []
     for path in sorted(touched):
         budget.timeout(SESSION_GIT_TIMEOUT)
-        info = Path(path).stat()
+        info = Path(path).stat() if refresh else touched[path]
         identities.append((path, info.st_dev, info.st_ino))
     digest = hashlib.sha256(json.dumps(identities).encode()).hexdigest()
     return marks / f"{PENDING_PREFIX}marks-{digest}"
@@ -439,7 +439,7 @@ def _record_markers(record_file, pending, payload, root, budget):
         raise
     try:
         _mark_worktrees(record_file.parent, record_file, touched)
-        if _failed_mark_set(pending.parent, touched, budget) != failed:
+        if _failed_mark_set(pending.parent, touched, budget, refresh=True) != failed:
             raise OSError("worktree identity changed while recording markers")
         failed.unlink(missing_ok=True)
         if retry is not None and retry == _retry_marker(
@@ -447,7 +447,7 @@ def _record_markers(record_file, pending, payload, root, budget):
         ):
             retry.unlink(missing_ok=True)
         try:
-            _list_marked_worktrees(record_file.parent, record_file, touched)
+            _list_marked_worktrees(record_file.parent, record_file, set(touched))
         finally:
             pending.unlink()
     except (HookError, OSError, RuntimeError, KeyboardInterrupt):

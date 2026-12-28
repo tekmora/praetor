@@ -927,6 +927,28 @@ class CheckpointTests(unittest.TestCase):
         self.record_tool("moved", tree)
         self.assert_recorder_did_not_end("moved")
 
+    def test_retry_replacement_after_discovery(self):
+        """A changed path between discovery and the first mark keeps the old observation."""
+        tree = self.add_linked_worktree()
+        moved = tree.with_name(tree.name + "-moved")
+        self.external_paths.append(moved)
+        discover = common_session._touched_paths
+
+        def discover_and_replace(*args):
+            touched = discover(*args)
+            git(self.root, "worktree", "move", str(tree), str(moved))
+            git(self.root, "worktree", "add", "--detach", str(tree), "HEAD")
+            return touched
+
+        with (
+            patched("common", "_touched_paths", side_effect=discover_and_replace),
+            patched("common", "_mark_worktrees", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            self.record_tool("after", tree)
+        self.record_tool("after", tree)
+        self.assert_recorder_did_not_end("after")
+
     def test_retry_replacement_during_marking(self):
         """A replacement after discovery cannot acknowledge a failed mark for the old tree."""
         tree = self.add_linked_worktree()

@@ -384,13 +384,26 @@ func finishQuotedShellWord(value string, end int, decoded string) (shellWord, in
 	return shellWord{value: decoded, quoted: true}, end + 1, nil
 }
 
+// plainHereDoc accepts a single cat command with an optional stderr redirect.
+// A pipeline or another command on this line could change or add output.
+func plainHereDoc(before, after string) bool {
+	switch strings.TrimSpace(before) {
+	case "cat", "cat >&2", "cat 1>&2":
+		rest := strings.TrimSpace(after)
+		return rest == "" || rest == ">&2" || rest == "1>&2" || strings.HasPrefix(rest, "#")
+	}
+	return false
+}
+
 func extractHereDoc(lines []string, start int, declaration string, marker int) (string, int, error) {
-	token := strings.TrimSpace(declaration[marker+2:])
-	stripTabs := strings.HasPrefix(token, "-")
-	token = strings.TrimSpace(strings.TrimPrefix(token, "-"))
-	delimiter, quoted, _, err := util.ShellHereDocDelimiter(token)
+	word, stripTabs := strings.CutPrefix(declaration[marker+2:], "-")
+	token := strings.TrimLeft(word, " \t")
+	delimiter, quoted, width, err := util.ShellHereDocDelimiter(token)
 	if err != nil {
 		return "", start, err
+	}
+	if !plainHereDoc(declaration[:marker], token[width:]) {
+		return "", start, errors.New("unsupported heredoc command or additional output")
 	}
 	body := []string{}
 	for index := start + 1; index < len(lines); index++ {

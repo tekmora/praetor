@@ -1628,3 +1628,27 @@ func TestExtractShellEmptyDelimiter(t *testing.T) {
 		}
 	}
 }
+
+// A spaced hyphen is part of the word. Compound commands cannot silently drop output.
+func TestExtractShellDeclarationBounds(t *testing.T) {
+	for _, script := range []string{
+		"cat << -''\n\n-\n",
+		"cat <<''; echo 'first'\n\necho 'second'\n",
+		"echo 'first'; cat <<''\n\necho 'second'\n",
+		"cat <<'' | printf 'first'\n\n",
+		"cat <<'' <<EOF\n\nhello\nEOF\n",
+	} {
+		if _, err := extractShell(discoveredInput{}, script); err == nil {
+			t.Errorf("accepted unsupported declaration %q", script)
+		}
+	}
+	for _, script := range []string{
+		"cat << -END\n\tword\n-END\n",
+		"cat << '' # operator comment\n\tword\n\n",
+	} {
+		got, err := extractShell(discoveredInput{}, script)
+		if err != nil || len(got) != 1 || got[0].Text != "\tword\n" {
+			t.Errorf("%q: got %+v, %v", script, got, err)
+		}
+	}
+}
