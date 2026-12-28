@@ -59,8 +59,13 @@ func presentationLines(lines []util.ReadmeLine) []presentationLine {
 	refs := collectImageReferences(clean)
 	for i := 0; i < len(clean) && i < MaxLines; i++ {
 		raw := view[i].imageLine(lines, clean, i)
-		if lines[i].Heading == 2 {
-			view[i].heading, view[i].isH2 = sectionHeading(strings.TrimSpace(raw))
+		if lines[i].Heading == 2 && strings.TrimSpace(raw) != "" {
+			// Goldmark already resolved the level, including Setext headings.
+			view[i].isH2 = true
+			view[i].heading = strings.TrimSpace(raw)
+			if title, atx := sectionHeading(view[i].heading); atx {
+				view[i].heading = title
+			}
 		}
 		view[i].parse(raw, refs)
 		i = view[i].last

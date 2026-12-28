@@ -182,8 +182,8 @@ func withoutGenerated(content string, first, last int, migrate bool) (string, bo
 	return strings.Join(trimSeparator(kept), "\n"), hasCustomBadge(source)
 }
 
-// hasCustomBadge joins visible lines only where an image or its link spans
-// a soft break. The original source may also contain a literal example.
+// hasCustomBadge joins visible lines of one paragraph or layout block.
+// Raw HTML layouts have no image nodes, even when alt text wraps.
 func hasCustomBadge(lines []util.ReadmeLine) bool {
 	var span []string
 	last := -1
@@ -192,7 +192,8 @@ func hasCustomBadge(lines []util.ReadmeLine) bool {
 			last = max(last, image.Last)
 		}
 		span = append(span, line.VisibleText())
-		if i < last {
+		continues := line.Paragraph != 0 && i+1 < len(lines) && lines[i+1].Paragraph == line.Paragraph
+		if i < last || continues {
 			continue
 		}
 		if customBadge.MatchString(strings.Join(span, "\n")) {
