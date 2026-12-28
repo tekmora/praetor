@@ -127,7 +127,7 @@ Contributors who installed `@nizos/probity` globally on their `PATH` may substit
      `internal/forge/pr.go`): run `praetorctl gate run --path=.` on a clean checkout of the
      pushed head, then replace the fenced `receipt` block with the new `.standards-receipt.json`.
      Editing the body rechecks the receipt and documentation drift in
-     `.github/workflows/ci.yml`. It leaves tests on the same commit running.
+     `.github/workflows/pull-request-governance.yml`. It leaves tests on the same commit running.
    - All 11 required status checks in `.github/rulesets/main.json` must pass before merge:
      `Release & Bot Configuration Validation`, `Documentation Preset Builds`,
      `Standards & Invariant Verification Gate`, `DCO 1.1 & REUSE Compliance Gate`,

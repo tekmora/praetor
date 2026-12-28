@@ -51,9 +51,6 @@
       "parameters": {
         "required_status_checks": [
           {
-            "context": "Release \u0026 Bot Configuration Validation"
-          },
-          {
             "context": "Documentation Preset Builds"
           },
           {
@@ -79,6 +76,9 @@
           },
           {
             "context": "Documentation Governance"
+          },
+          {
+            "context": "Release \u0026 Bot Configuration Validation"
           },
           {
             "context": "Go Vulnerability \u0026 AST Security Scan"

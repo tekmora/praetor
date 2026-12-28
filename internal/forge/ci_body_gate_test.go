@@ -21,37 +21,43 @@ import (
 // TestBodyGateTriggers keeps edits away from the long-running checks.
 func TestBodyGateTriggers(t *testing.T) {
 	workflows, _ := engineWorkflows(t)
-	const file = "ci.yml"
-	spec, err := ghworkflow.Parse(workflows[file])
-	if err != nil {
-		t.Fatalf("parse %s: %v", file, err)
-	}
-	var events map[string]struct {
-		Types    []string
-		Branches []string
-	}
-	if err := spec.On.Decode(&events); err != nil {
-		t.Fatal(err)
-	}
-	want := []string{"opened", "synchronize", "reopened", "ready_for_review", "edited"}
-	if !slices.Equal(events["pull_request"].Types, want) || !slices.Equal(events["pull_request"].Branches, []string{"main", "lts-*"}) {
-		t.Errorf("%s: wrong pull request events: %+v", file, events["pull_request"])
-	}
-	if !slices.Equal(events["merge_group"].Types, []string{"checks_requested"}) ||
-		!slices.Equal(events["push"].Branches, []string{"main", "lts-*", "checkpoint/**"}) {
-		t.Errorf("%s: queue or checkpoint triggers missing", file)
+	for _, file := range []string{"ci.yml", "pull-request-governance.yml"} {
+		spec, err := ghworkflow.Parse(workflows[file])
+		if err != nil {
+			t.Fatalf("parse %s: %v", file, err)
+		}
+		var events map[string]struct {
+			Types    []string
+			Branches []string
+		}
+		if err := spec.On.Decode(&events); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"opened", "synchronize", "reopened", "ready_for_review", "edited"}
+		if file == "pull-request-governance.yml" {
+			if len(spec.Jobs) != 1 {
+				t.Fatal("extra jobs on body edits")
+			}
+		}
+		if !slices.Equal(events["pull_request"].Types, want) || !slices.Equal(events["pull_request"].Branches, []string{"main", "lts-*"}) {
+			t.Errorf("%s: wrong pull request events: %+v", file, events["pull_request"])
+		}
+		if !slices.Equal(events["merge_group"].Types, []string{"checks_requested"}) ||
+			!slices.Equal(events["push"].Branches, []string{"main", "lts-*", "checkpoint/**"}) {
+			t.Errorf("%s: queue or checkpoint triggers missing", file)
+		}
 	}
 }
 
 // TestBodyGateHeadBinding checks that current PR text and its exact head feed both validators.
 func TestBodyGateHeadBinding(t *testing.T) {
 	workflows, _ := engineWorkflows(t)
-	body, err := ghworkflow.Parse(workflows["ci.yml"])
+	body, err := ghworkflow.Parse(workflows["pull-request-governance.yml"])
 	if err != nil {
 		t.Fatal(err)
 	}
 	job := body.Jobs["config-validation"]
-	if job.Name != "Release & Bot Configuration Validation" || job.If != "" {
+	if len(body.Jobs) != 1 || job.Name != "Release & Bot Configuration Validation" || job.If != "" {
 		t.Fatalf("expected the required configuration job, got %q", job.Name)
 	}
 	var commands []string
@@ -122,7 +128,7 @@ func bodyGateReader(t *testing.T) string {
 		}
 	}
 	workflows, _ := engineWorkflows(t)
-	spec, err := ghworkflow.Parse(workflows["ci.yml"])
+	spec, err := ghworkflow.Parse(workflows["pull-request-governance.yml"])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,9 +149,6 @@ func TestBodyGateRetarget(t *testing.T) {
 		t.Fatal(err)
 	}
 	for id, job := range spec.Jobs {
-		if id == "config-validation" {
-			continue
-		}
 		if !strings.HasPrefix(job.Name, ghworkflow.TextEditName) || !strings.HasSuffix(job.If, ghworkflow.TextEditSkip) {
 			t.Errorf("job %s can shadow a code check", id)
 		}
@@ -163,9 +166,6 @@ func TestBodyGatePartialGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	for id, job := range spec.Jobs {
-		if id == "config-validation" {
-			continue
-		}
 		if codeCheckJobs(&spec).Jobs[id].Name == job.Name {
 			t.Fatalf("unrecognized check %s", id)
 		}
@@ -231,4 +231,49 @@ func TestBodyGateMixedCoverage(t *testing.T) {
 	if err != nil || len(jobs["harness"]) == 0 || len(jobs["verify"]) == 0 {
 		t.Fatalf("mixed guards dropped an independent check: %v, %v", jobs, err)
 	}
+}
+
+// TestBodyGateOwnership keeps the required context unambiguous and its own pin covered.
+func TestBodyGateOwnership(t *testing.T) {
+	workflows, _ := engineWorkflows(t)
+	const body = "pull-request-governance.yml"
+	if !ownsBodyGate(workflows) {
+		t.Fatal("expected one independent configuration gate with both workflow paths")
+	}
+	workflows["duplicate.yml"] = workflows[body]
+	if ownsBodyGate(workflows) {
+		t.Fatal("accepted a duplicate required job")
+	}
+	delete(workflows, "duplicate.yml")
+	workflows[body] = []byte(strings.ReplaceAll(string(workflows[body]), " .github/workflows/"+body, ""))
+	if ownsBodyGate(workflows) {
+		t.Fatal("accepted a changed job that leaves a Renovate pin update unchecked")
+	}
+}
+
+// ownsBodyGate checks the configuration job and every possible second publisher.
+func ownsBodyGate(workflows map[string][]byte) bool {
+	found := false
+	for file, data := range workflows {
+		spec, err := ghworkflow.Parse(data)
+		if err != nil {
+			return false
+		}
+		for id, job := range spec.Jobs {
+			if job.Name != "Release & Bot Configuration Validation" {
+				continue
+			}
+			if file != "pull-request-governance.yml" || id != "config-validation" || found {
+				return false
+			}
+			found = slices.ContainsFunc(job.Steps, coversConfigurationPins)
+		}
+	}
+	return found
+}
+
+// coversConfigurationPins checks the actual configuration filter, including its own workflow.
+func coversConfigurationPins(step ghworkflow.Step) bool {
+	return step.ID == "changed" && step.Uses == "./.github/actions/changed-paths" &&
+		step.With["paths"] == ".goreleaser.yaml renovate.json .github/workflows/ci.yml .github/workflows/pull-request-governance.yml"
 }
