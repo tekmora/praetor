@@ -243,6 +243,7 @@ REDIRECTORS = frozenset("alias coproc exec function hash".split())
 # A document inside a substitution is data only where the substitution is one whole operand of such
 # an option of git or gh. $_ would hand that operand to the next command.
 MESSAGE_OPTION = re.compile(r"-[A-Za-z]*m|--(?:message|body|notes|title)=?")
+OPTION_END = re.compile(r"""["'\\]*-["'\\]*-["'\\]*""")
 FILE_OPTION = re.compile(r"-[A-Za-z]*F|--(?:body-file|notes-file)=?")
 LAST_ARGUMENT = re.compile(r"\$\{?_(?:[^A-Za-z0-9_]|$)")
 # What eval can define or redirect; a variable or substitution hides which.
@@ -331,9 +332,7 @@ def command_word(words):
 def program(words):
     """The base name of the program, empty for a name that a substitution builds."""
     word = command_word(words)[0]
-    if "$(" in word or "\x60" in word:
-        return ""
-    return word.rsplit("/", 1)[-1]
+    return "" if "$(" in word or "\x60" in word else word.rsplit("/", 1)[-1]
 
 
 def prefix_word(word):
@@ -399,8 +398,9 @@ def adjacent(words):
     return ((words[i - 1], words[i]) for i in range(1, len(words)))
 
 
-def positionals(args):
+def positionals(name, args):
     """Yield command words, skipping options and global option values."""
+    args = map(unquote, args) if name == "gh" else args
     for before, arg in adjacent(["", *args]):
         if not arg.startswith("-") and before not in GLOBAL_VALUE_OPTIONS:
             yield arg
@@ -413,10 +413,10 @@ def unquote(s):
 
 def long_file_option(name, words):
     """Return the message file flag accepted by this gh subcommand."""
-    if name != "gh" or any(unquote(arg) == "--" for arg in words):
+    if name != "gh" or any(map(OPTION_END.fullmatch, words)):
         return ""
     after = command_word(words)[1] + 1
-    args = positionals(map(unquote, words[after:]))
+    args = positionals(name, words[after:])
     group, action = next(args, ""), next(args, "")
     if group == "release" and action in ("create", "edit"):
         return "--notes-file"
@@ -439,7 +439,7 @@ def reads_data(words):
         return False
     if name in DATA_SUBCOMMANDS:
         alias = any("alias." in arg for arg in args)
-        return not alias and next(positionals(args), "") in DATA_SUBCOMMANDS[name]
+        return not alias and next(positionals(name, args), "") in DATA_SUBCOMMANDS[name]
     return name in DATA_PROGRAMS or INTERPRETER.fullmatch(name) is not None
 
 
@@ -716,7 +716,7 @@ class CommandList:
             if prefix_word(text):
                 simple.keyword &= text in PREFIX_WORDS
                 return
-        if simple.sends and unquote(text) == "--":
+        if simple.sends and OPTION_END.fullmatch(text):
             simple.file_option = ""
         simple.words.append(text)
 

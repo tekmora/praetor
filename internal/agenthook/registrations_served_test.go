@@ -26,7 +26,6 @@ func TestServedBy_Positive_EngineCallSkewGuardAndAdapters(t *testing.T) {
 		`python3 -B "${CLAUDE_PROJECT_DIR}/.config/agent/hooks/praetor_hook.py" claude pre-tool`,
 		"python3 -B ${CLAUDE_PROJECT_DIR}/.config/agent/hooks/command_guard.py",
 		`python3 -B "$(git rev-parse --show-toplevel)/.config/agent/hooks/codex_pre_tool.py"`,
-		"python3 .config/agent/hooks/block_evasion.py",
 	} {
 		if !claude.ServedBy(line) {
 			t.Errorf("%q does not serve %+v", line, claude)
@@ -47,6 +46,7 @@ func TestServedBy_Negative_OtherRowsAndLookalikes(t *testing.T) {
 		"praetorctl audit claude pre-tool",
 		"echo hook claude pre-tool",
 		"python3 my_command_guard.py",
+		"python3 .config/agent/hooks/block_evasion.py",
 		"python3 praetor_hook.py gemini pre-tool",
 	} {
 		if claude.ServedBy(line) {

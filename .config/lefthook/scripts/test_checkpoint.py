@@ -856,6 +856,52 @@ class CheckpointTests(unittest.TestCase):
             {str(owned.resolve()), str(other.resolve())},
         )
 
+    def test_retry_failed_cleanup(self):
+        """One failed unlink must not turn a finished writer into a permanent owner."""
+        tree = self.add_linked_worktree()
+        unlink = Path.unlink
+        for kind in ("marks", "retry", "live"):
+            with self.subTest(kind=kind):
+                session = "retry-cleanup-" + kind
+                with (
+                    patched("common", "_touched_paths", side_effect=TimeoutError),
+                    self.assertRaises(TimeoutError),
+                ):
+                    self.record_tool(session, tree)
+
+                def fail_once(path, *args, **kwargs):
+                    prefix = common_session.PENDING_PREFIX
+                    if path.name.startswith(prefix):
+                        suffix = path.name[len(prefix):]
+                        key = suffix.partition("-")[0]
+                        if kind == (key if key in ("marks", "retry") else "live"):
+                            raise PermissionError("marker cleanup")
+                    return unlink(path, *args, **kwargs)
+
+                with mock.patch.object(Path, "unlink", fail_once), self.assertRaises(PermissionError):
+                    self.record_tool(session, tree)
+                self.assertIsNone(common.session_worktrees(self.session_record(session)))
+                self.record_tool(session, tree)
+                self.assertEqual(
+                    common.session_worktrees(self.session_record(session)),
+                    {str(tree.resolve())},
+                )
+
+    def test_retry_rejects_replaced_tree(self):
+        """A new worktree at the previous path cannot cover the one that moved."""
+        tree = self.add_linked_worktree()
+        moved = tree.with_name(tree.name + "-moved")
+        self.external_paths.append(moved)
+        with (
+            patched("common", "_mark_worktrees", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            self.record_tool("moved", tree)
+        git(self.root, "worktree", "move", str(tree), str(moved))
+        git(self.root, "worktree", "add", "--detach", str(tree), "HEAD")
+        self.record_tool("moved", tree)
+        self.assert_recorder_did_not_end("moved")
+
     def test_retry_refuses_prefix_only_worktree(self):
         """A sibling's name must not establish ownership through a prefix match."""
         tree = self.add_linked_worktree()

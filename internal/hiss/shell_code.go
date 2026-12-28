@@ -91,6 +91,10 @@ func (r *shellCodeReader) read(emit func(int, string)) {
 		start := r.physical
 		if len(r.lex.bodies) > 0 {
 			line := r.lines[start]
+			// Split retains an EOF slot for line numbering. It is not a blank line.
+			if line.raw == "" && start+1 == len(r.lines) {
+				break
+			}
 			r.lex.bodyLine(line.raw, line.spliced)
 			r.finishLine()
 		} else {

@@ -120,8 +120,9 @@ A failed observation can leave a retry marker. A successful retry clears it in t
   the same tool input, checkout, resolved target, device and inode under the same listing
   limit. The resolved target must be inside a linked worktree marked by the retry.
   A different worktree with a matching text prefix does not qualify.
-- If discovery succeeded but marking failed, a later observation must mark the entire
-  same set of worktrees.
+- If discovery succeeded but marking or cleanup failed, a later observation must
+  mark the entire same set of worktrees. Paths, devices and inodes must match.
+  A different worktree at the previous path cannot clear the retry marker.
 
 Only digests go into retry names. The recorder never saves command text. A killed
 recorder that could not record a retry, an opaque command that failed during discovery,

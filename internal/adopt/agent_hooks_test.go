@@ -181,12 +181,8 @@ func TestReconcileAgentHooks_Positive_JoinsExactMatcherGroup(t *testing.T) {
 	}
 }
 
-// Positive and negative, per client: Claude Code and Codex read the literal Bash as the exact
-// tool ^Bash$ selects, so an adopter group Bash that runs the adopted interceptor serves the
-// row and the file stays byte for byte as it was, and a Bash group without it takes the
-// engine call instead of a second group. Gemini CLI tests every matcher as an unanchored
-// regular expression; its row is ^run_shell_command$, so an adopter group of that matcher
-// running the interceptor serves it and the file stays as it was.
+// A shell-only guard is retained alongside the native policy in the existing matcher.
+// A second adoption must not register the engine twice.
 func TestReconcileAgentHooks_LiteralMatcherPerClient(t *testing.T) {
 	adapter := `{"type": "command", "command": "python3", "args": [".config/agent/hooks/block_evasion.py"]}`
 	s := hookSession(t, false)
@@ -199,21 +195,22 @@ func TestReconcileAgentHooks_LiteralMatcherPerClient(t *testing.T) {
 	if err := reconcileAgentHooks(context.Background(), s); err != nil {
 		t.Fatal(err)
 	}
-	if got := mustRead(t, hookPath(s, claudeHookFile)); got != served {
-		t.Fatalf("served Claude Code file rewritten:\n%s", got)
+	if err := reconcileAgentHooks(context.Background(), s); err != nil {
+		t.Fatal(err)
 	}
-	if action, ok := actionOf(s.report, claudeHookFile); !ok || action.Action != actionReconcile || !strings.Contains(action.Details, "block_evasion.py") {
-		t.Fatalf("claude report = %+v", action)
-	}
-	codex := []byte(mustRead(t, hookPath(s, ".codex/hooks.json")))
-	if handlers := registeredHandlers(t, codex, "PreToolUse", "Bash"); len(handlers) != 2 || handlers[1]["command"] != "praetorctl hook codex pre-tool" {
-		t.Fatalf("codex handler not joined to the Bash group:\n%s", codex)
-	}
-	if got := registeredHandlers(t, codex, "PreToolUse", "^Bash$"); len(got) != 0 {
-		t.Fatalf("codex got a second group for Bash:\n%s", codex)
-	}
-	if got := mustRead(t, hookPath(s, ".gemini/settings.json")); got != gemini {
-		t.Fatalf("served Gemini CLI file rewritten:\n%s", got)
+	for _, row := range []struct{ file, event, matcher, client, first string }{
+		{claudeHookFile, "PreToolUse", "Bash", "claude", "python3"},
+		{".codex/hooks.json", "PreToolUse", "Bash", "codex", "lint.sh"},
+		{".gemini/settings.json", "BeforeTool", "^run_shell_command$", "gemini", "python3"},
+	} {
+		data := []byte(mustRead(t, hookPath(s, row.file)))
+		handlers := registeredHandlers(t, data, row.event, row.matcher)
+		if len(handlers) != 2 || handlers[0]["command"] != row.first || handlers[1]["command"] != "praetorctl hook "+row.client+" pre-tool" {
+			t.Errorf("%s: expected original handler and one native policy:\n%s", row.file, data)
+		}
+		if row.matcher == "Bash" && len(registeredHandlers(t, data, row.event, "^Bash$")) != 0 {
+			t.Errorf("%s: duplicate Bash group", row.file)
+		}
 	}
 }
 

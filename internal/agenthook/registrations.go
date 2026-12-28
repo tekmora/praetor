@@ -77,10 +77,10 @@ var commandLineSeparators = strings.NewReplacer(`"`, " ", "'", " ", `\`, "/")
 
 // skewGuardScript is the base name of the skew guard (Command); preToolAdapters are the base
 // names of the Python pre-tool adapters that preceded the engine call: this repository's
-// command guards and the interceptor adoption scaffolds.
+// command guards. The adopted block_evasion.py covers shell checks only.
 const skewGuardScript = "praetor_hook.py"
 
-var preToolAdapters = []string{"command_guard.py", "codex_pre_tool.py", "block_evasion.py"}
+var preToolAdapters = []string{"command_guard.py", "codex_pre_tool.py"}
 
 // HookFile is where a native client reads the hook registrations of a repository, the unit the
 // timeout field of a registration counts in there, whether the client strips comments before

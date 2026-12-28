@@ -1589,3 +1589,21 @@ func TestExtractInputsWithDocumentsByteBoundary(t *testing.T) {
 		t.Fatalf("%d-byte document accepted: %v", contextopt.MaxSourceBytes+1, err)
 	}
 }
+
+// Extraction preserves zero bytes, an empty body line, and a nonempty body.
+func TestExtractShellEmptyDelimiter(t *testing.T) {
+	for _, body := range []string{"", "body\n"} {
+		open := "cat <<''\n" + body
+		if _, err := extractShell(discoveredInput{}, open); err == nil {
+			t.Errorf("accepted missing empty terminator in %q", open)
+		}
+		got, err := extractShell(discoveredInput{}, open+"\n")
+		if err != nil || len(got) != 1 || got[0].Text != body {
+			t.Errorf("wanted %q, got %+v, %v", body, got, err)
+		}
+	}
+	got, err := extractShell(discoveredInput{}, "cat <<EOF\n\nEOF\n")
+	if err != nil || len(got) != 1 || got[0].Text != "\n" {
+		t.Errorf("lost one blank line: %+v, %v", got, err)
+	}
+}

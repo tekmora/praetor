@@ -15,7 +15,7 @@ type shellWord struct {
 }
 
 func extractShell(item discoveredInput, text string) ([]Source, error) {
-	lines := strings.Split(normalizeNewlines(text), "\n")
+	lines := strings.Split(strings.TrimSuffix(normalizeNewlines(text), "\n"), "\n")
 	sources := []Source{}
 	for index := 0; index < len(lines); index++ {
 		source, end, err := extractShellLine(item, lines, index)
@@ -396,7 +396,10 @@ func extractHereDoc(lines []string, start int, declaration string, marker int) (
 			compare = strings.TrimLeft(compare, "\t")
 		}
 		if compare == delimiter {
-			text := strings.Join(body, "\n") + "\n"
+			text := strings.Join(body, "\n")
+			if len(body) != 0 {
+				text += "\n"
+			}
 			if !quoted && strings.ContainsAny(text, "$`\\") {
 				return "", start, errors.New("interpolated heredoc is unsupported")
 			}

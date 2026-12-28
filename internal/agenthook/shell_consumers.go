@@ -74,6 +74,7 @@ var (
 	// A document inside a substitution is data only where the substitution is one whole operand of such an option of git or gh.
 	// $_ would hand that operand to the next command.
 	shellMessageOption = regexp.MustCompile(`^(?:-[A-Za-z]*m|--(?:message|body|notes|title)=?)$`)
+	shellOptionEnd     = regexp.MustCompile(`^["'\\]*-["'\\]*-["'\\]*$`)
 	shellFileOption    = regexp.MustCompile(`^(?:-[A-Za-z]*F|--(?:body-file|notes-file)=?)$`)
 	shellLastArgument  = regexp.MustCompile(`\$\{?_(?:[^A-Za-z0-9_]|$)`)
 	// shellDefines is what eval can define or redirect; a variable or substitution hides which.
@@ -241,16 +242,24 @@ func shellUnwrapped(words []string) []string {
 	return words
 }
 
-// shellSubcommand returns the first word of git or gh that is no option and no value of a global option.
-func shellSubcommand(args []string) string {
-	before := ""
+// shellPositionals finds the group and action, skipping flags and their global values.
+func shellPositionals(name string, args []string) [2]string {
+	var pair [2]string
+	before, count := "", 0
 	for _, arg := range args {
+		if name == "gh" {
+			arg = unquoteTarget(arg)
+		}
 		if !strings.HasPrefix(arg, "-") && !slices.Contains(shellGlobalValueOptions, before) {
-			return arg
+			pair[count] = arg
+			count++
+			if count == len(pair) {
+				break
+			}
 		}
 		before = arg
 	}
-	return ""
+	return pair
 }
 
 // shellRunsWhatItReads tells whether an option has a listed program run another program.
@@ -273,7 +282,7 @@ func shellReadsData(words []string) bool {
 	}
 	if subcommands, ok := shellDataSubcommands[name]; ok {
 		alias := slices.ContainsFunc(args, func(arg string) bool { return strings.Contains(arg, "alias.") })
-		return !alias && slices.Contains(subcommands, shellSubcommand(args))
+		return !alias && slices.Contains(subcommands, shellPositionals(name, args)[0])
 	}
 	return slices.Contains(shellDataPrograms, name) || shellInterpreterPattern.MatchString(name)
 }
@@ -669,15 +678,11 @@ func (l *commandList) takesMessage(place *shellPlace) bool {
 func shellLongFileOption(name string, words []string) string {
 	_, at := shellCommandWord(words)
 	args := words[at+1:]
-	if name != "gh" || slices.ContainsFunc(args, func(word string) bool { return unquoteTarget(word) == "--" }) {
+	if name != "gh" || slices.ContainsFunc(args, shellOptionEnd.MatchString) {
 		return ""
 	}
-	group, next, ok := nextGHPositional(args, 0)
-	action, _, found := nextGHPositional(args, next)
-	if !ok || !found {
-		return ""
-	}
-	return shellMessageFileFlag(group, action)
+	pair := shellPositionals(name, args)
+	return shellMessageFileFlag(pair[0], pair[1])
 }
 
 // shellMessageFileFlag returns the long option offered by this GitHub CLI action.
@@ -736,7 +741,7 @@ func (l *commandList) keep(text string) {
 			return
 		}
 	}
-	if simple.sends && unquoteTarget(text) == "--" {
+	if simple.sends && shellOptionEnd.MatchString(text) {
 		simple.fileOption = ""
 	}
 	simple.words = append(simple.words, text)

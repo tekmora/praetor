@@ -425,20 +425,30 @@ def _record_markers(record_file, pending, payload, root, budget):
         raise
     # Once discovery succeeded, a complete replay of the same ownership set is enough,
     # even if the command itself was opaque. Do not retain the command or its output.
-    digest = hashlib.sha256(json.dumps(sorted(touched)).encode()).hexdigest()
+    identities = []
+    for path in sorted(touched):
+        budget.timeout(SESSION_GIT_TIMEOUT)
+        info = Path(path).stat()
+        identities.append((path, info.st_dev, info.st_ino))
+    digest = hashlib.sha256(json.dumps(identities).encode()).hexdigest()
     failed = pending.parent / f"{PENDING_PREFIX}marks-{digest}"
     try:
         _mark_worktrees(record_file.parent, record_file, touched)
+        failed.unlink(missing_ok=True)
+        if retry is not None and retry == _retry_marker(
+            pending.parent, payload, root, touched
+        ):
+            retry.unlink(missing_ok=True)
+        try:
+            _list_marked_worktrees(record_file.parent, record_file, touched)
+        finally:
+            pending.unlink()
     except (HookError, OSError, RuntimeError, KeyboardInterrupt):
+        # A writer that has stopped after discovery can always be replayed by set.
+        # This includes a transient failure to remove a completed marker.
         with contextlib.suppress(OSError):
             pending.replace(failed)
         raise
-    failed.unlink(missing_ok=True)
-    if retry is not None and retry == _retry_marker(
-        pending.parent, payload, root, touched
-    ):
-        retry.unlink(missing_ok=True)
-    return touched
 
 
 def record_tool_worktrees(payload, root, budget):
@@ -459,11 +469,7 @@ def record_tool_worktrees(payload, root, budget):
     # a copy of the markers.
     handle, pending = tempfile.mkstemp(prefix=PENDING_PREFIX, dir=marks)
     os.close(handle)
-    touched = _record_markers(record_file, Path(pending), payload, root, budget)
-    try:
-        _list_marked_worktrees(sessions_dir, record_file, touched)
-    finally:
-        Path(pending).unlink()
+    _record_markers(record_file, Path(pending), payload, root, budget)
 
 
 def list_for_other_checkout(root, session_hash, budget):

@@ -1227,9 +1227,10 @@ Matcher equivalence follows each client's own matcher reading (`HookFile.ExactLi
 | Codex | ASCII letters, digits, `_`, `\|` only: exact names; anything else: unanchored `regex::Regex` (`codex-rs/hooks/src/events/common.rs`, `matches_matcher`, `rust-v0.145.0`) | same tool |
 | Gemini CLI | every matcher: `new RegExp(matcher).test(toolName)`, unanchored (`packages/core/src/hooks/hookPlanner.ts`, `matchesToolName`, `v0.61.0`) | different: `run_shell_command` also selects any tool whose name contains it |
 
-So for Claude Code and Codex an adopter's `Bash` group that runs `block_evasion.py` serves
-the `^Bash$` row, and a `Bash` group without an evaluator takes the engine call instead of a
-second group. NAME must be a nonempty run of ASCII letters, digits and `_`: `Ba.h` and
+For Claude Code and Codex, adoption adds the native engine call to an existing `Bash`
+group when it lacks a full evaluator. It preserves any `block_evasion.py` handler there.
+That interceptor checks shell commands. The native policy also inspects text submitted
+to the forge. Running adoption again keeps one native handler in the same group. NAME must be a nonempty run of ASCII letters, digits and `_`: `Ba.h` and
 `^Ba.h$` stay apart, as do `^$` and the absent matcher
 (`TestPlanHooks_Positive_LiteralAndAnchoredNameAreOneSelection`,
 `TestPlanHooks_Negative_OnlyTheAnchoredLiteralIsEquivalent`,
