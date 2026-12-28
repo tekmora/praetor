@@ -117,12 +117,12 @@ func unquotedMetacharacter(text string) string {
 // Batch files are the .bat and .cmd extensions in any case, nothing else.
 func TestIsBatchFile_PositiveNegativeBoundary(t *testing.T) {
 	for _, name := range []string{"pnpm.cmd", "PNPM.CMD", "x.Bat", "a.b.bat"} {
-		if !isBatchFile(name) {
+		if !IsBatchFile(name) {
 			t.Errorf("%q is a batch file", name)
 		}
 	}
 	for _, name := range []string{"pnpm", "pnpm.exe", "pnpm.cmdx", "x.bat.exe", ".bat.ps1", ""} {
-		if isBatchFile(name) {
+		if IsBatchFile(name) {
 			t.Errorf("%q is not a batch file", name)
 		}
 	}

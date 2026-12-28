@@ -12,8 +12,9 @@ import (
 )
 
 const (
-	// MaxHooks bounds the handlers one plan registers.
-	MaxHooks = 16
+	// MaxHooks bounds the handlers one plan registers. One client's registration rows together
+	// are 19 for Claude Code, so a plan of all of them fits with room.
+	MaxHooks = 32
 	// MaxHookGroups bounds the matcher groups one native event may hold; a longer list is
 	// refused rather than scanned in part, since a registration past the cut would be missed.
 	MaxHookGroups = 256
@@ -47,8 +48,11 @@ type HookPlan struct {
 	// only on a client that does not merge identical handlers, a different command line runs the
 	// hook's evaluator a second time. The plan leaves them in place.
 	Duplicates []string
-	Changed    bool
-	Content    []byte
+	// Doubled are the lines of Present that a line of Duplicates stands beside, each once, so a
+	// plan of several hooks can name the doubled registration alone.
+	Doubled []string
+	Changed bool
+	Content []byte
 }
 
 type hookHandler struct {
@@ -109,6 +113,9 @@ func planHook(plan *HookPlan, events Object, hook Hook) (Object, error) {
 			plan.Present = append(plan.Present, lines[0])
 		}
 		plan.Duplicates = append(plan.Duplicates, lines[1:]...)
+		if len(lines) > 1 && !slices.Contains(plan.Doubled, lines[0]) {
+			plan.Doubled = append(plan.Doubled, lines[0])
+		}
 		return events, nil
 	}
 	groups, err = appendHandler(groups, hook)
@@ -217,16 +224,22 @@ var matchAllMatchers = [...]string{"", "*", ".*"}
 // reverse does not hold for the latter, so there a ^NAME$ group does not cover a bare NAME
 // hook. A matcher that is present but not a string covers nothing.
 func coversMatcher(group Object, hook Hook) bool {
+	matcher, valid := groupMatcher(group)
+	return valid && (sameSelection(matcher, hook.Matcher, hook.ExactLiteral) || anchors(hook.Matcher, matcher) ||
+		slices.Contains(matchAllMatchers[:], matcher))
+}
+
+// groupMatcher distinguishes the default selection from an invalid matcher.
+func groupMatcher(group Object) (string, bool) {
 	raw, ok := group.Get("matcher")
 	if !ok {
-		return true
+		return "", true
 	}
-	var matcher string
-	if err := json.Unmarshal(raw, &matcher); err != nil {
-		return false
+	var matcher *string
+	if err := json.Unmarshal(raw, &matcher); err != nil || matcher == nil {
+		return "", false
 	}
-	return sameSelection(matcher, hook.Matcher, hook.ExactLiteral) || anchors(hook.Matcher, matcher) ||
-		slices.Contains(matchAllMatchers[:], matcher)
+	return *matcher, true
 }
 
 // anchoredLiteral matches ^NAME$ where NAME is a nonempty run of ASCII letters, digits and _,
@@ -293,7 +306,7 @@ func commandLine(handler Object) string {
 
 // appendHandler adds hook's handler to the first group whose matcher selects the same tools as
 // hook.Matcher (sameSelection) and whose hooks member is a list, or appends a new group holding
-// only that handler.
+// only that handler within MaxHookGroups.
 func appendHandler(groups []jsontext.Value, hook Hook) ([]jsontext.Value, error) {
 	handler, err := json.Marshal(hookHandler{Type: "command", Command: hook.Command, Timeout: hook.Timeout})
 	if err != nil {
@@ -301,7 +314,11 @@ func appendHandler(groups []jsontext.Value, hook Hook) ([]jsontext.Value, error)
 	}
 	for i, raw := range groups {
 		group, err := DecodeObject(raw)
-		if err != nil || !sameSelection(stringMember(group, "matcher"), hook.Matcher, hook.ExactLiteral) {
+		if err != nil {
+			continue
+		}
+		matcher, valid := groupMatcher(group)
+		if !valid || !sameSelection(matcher, hook.Matcher, hook.ExactLiteral) {
 			continue
 		}
 		extended, ok := appendToList(group, handler)
@@ -312,6 +329,9 @@ func appendHandler(groups []jsontext.Value, hook Hook) ([]jsontext.Value, error)
 			return nil, err
 		}
 		return groups, nil
+	}
+	if len(groups) >= MaxHookGroups {
+		return nil, fmt.Errorf("hooks.%s exceeds %d matcher groups", hook.Event, MaxHookGroups)
 	}
 	fresh, err := json.Marshal(hookGroup{Matcher: hook.Matcher, Hooks: []jsontext.Value{handler}})
 	if err != nil {

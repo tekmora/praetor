@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/agenthook"
+	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -51,14 +53,15 @@ const hookTimeout = 2 * time.Minute
 // and the manifest apply here; audit and gate deliberately never read operator settings
 // (install_manifest.go).
 func runHook(args []string) error {
+	started := time.Now()
 	client, event := "", ""
 	if len(args) == 2 {
 		client, event = args[0], args[1]
 	}
 	ctx, cancel := commandContext(hookTimeout)
 	defer cancel()
-	settings, settingsErr := defaultOperatorSettingsFlags().load(ctx)
-	policy, err := agenthook.BuildPolicy(settings.Hooks)
+	settings, settingsErr := loadHookSettings(ctx)
+	policy, err := hookPolicy(settings.Hooks, event)
 	if err != nil {
 		return err
 	}
@@ -67,11 +70,38 @@ func runHook(args []string) error {
 		workDir = ""
 	}
 	response := agenthook.Run(ctx, agenthook.Invocation{
+		Now:    func() time.Time { return started },
 		Client: client, Event: event, Stdin: os.Stdin, Getenv: os.Getenv, WorkDir: workDir,
 		Policy: policy, Settings: settings.Hooks, IssueClaims: hookIssueClaims(settings.Forge),
 		SettingsError: settingsErr,
 	})
 	return writeHookResponse(os.Stdout, os.Stderr, response)
+}
+
+// hookPolicy compiles the command policy of the hooks section. A compaction event uses none
+// and never fails its client, so a section that does not compile leaves it the built-in one.
+func hookPolicy(hooks config.HookSettings, event string) (*agenthook.Policy, error) {
+	policy, err := agenthook.BuildPolicy(hooks)
+	if err != nil && agenthook.CompactionEvent(event) {
+		return agenthook.BuildPolicy(config.HookSettings{})
+	}
+	return policy, err
+}
+
+// loadHookSettings loads the selected operator settings and resolves a relative
+// hooks.compaction.instructions_file against the file that set it. One that cannot be resolved
+// stays relative, and the compaction hook states that it did not use it.
+func loadHookSettings(ctx context.Context) (config.OperatorSettings, error) {
+	policy, err := defaultOperatorSettingsFlags().loadPolicy(ctx)
+	if err != nil {
+		return config.OperatorSettings{}, err
+	}
+	settings := policy.OperatorSettings()
+	file := &settings.Hooks.Compaction.InstructionsFile
+	if resolved, resolveErr := policy.ResolveOperatorPath("hooks.compaction.instructions_file", *file); resolveErr == nil {
+		*file = resolved
+	}
+	return settings, nil
 }
 
 // runAdmissionCheckCommand is `praetorctl admission-check`, a command of its own so `hook` keeps
@@ -116,12 +146,21 @@ func writeAdmissionRefusal(stderr io.Writer, reason string) error {
 // bytes cannot be delivered is a failure, so silence is never read as a delivered allow.
 func writeHookResponse(stdout, stderr io.Writer, response agenthook.Response) error {
 	_, diagnosticErr := stderr.Write(response.Stderr)
-	_, responseErr := stdout.Write(response.Stdout)
+	n, responseErr := stdout.Write(response.Stdout)
+	if responseErr == nil && n != len(response.Stdout) {
+		responseErr = io.ErrShortWrite
+	}
 	if response.ExitCode != 0 {
 		return exitStatusError{code: response.ExitCode}
 	}
 	if err := errors.Join(diagnosticErr, responseErr); err != nil {
 		return fmt.Errorf("write hook response: %w", err)
+	}
+	if response.AfterWrite != nil && n > 0 {
+		if err := response.AfterWrite(); err != nil {
+			_, diagnosticErr = fmt.Fprintf(stderr, "restore acknowledgment failed, tasks may repeat: %v\n", err)
+			return diagnosticErr
+		}
 	}
 	return nil
 }

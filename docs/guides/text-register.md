@@ -425,8 +425,9 @@ matcher that covers the dispatch tool. A file that is absent or does not parse a
 JSON proves no registration. `compile-context` and `adopt` both read it, so the block an
 adopted repository receives verifies without a manual edit
 (`TestLoadRegisterBlockFollowsDispatchHook`, `TestAdoptRegisterBlockFollowsDispatchHook`).
-Adoption registers only the pre-tool row. The dispatch gate also binds dispatch receipts and
-returns through their own rows, so an operator registers it deliberately
+Adoption registers no `pre-dispatch` row: it adds the pre-tool and
+[compaction](agent-hooks.md#compaction) rows. The dispatch gate also binds dispatch receipts
+and returns through their own rows, so an operator registers it deliberately
 ([agent hooks](agent-hooks.md)); until then, the block does not claim it.
 
 ## Caveman: the internal form

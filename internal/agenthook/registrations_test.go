@@ -23,12 +23,16 @@ func TestRegistrationsPerClient(t *testing.T) {
 	for client, events := range map[string][]Event{
 		"claude": {EventPrompt, EventPreTool, EventPreTool, EventPreEdit, EventPostTool, EventStop, EventPreDispatch, EventDispatchReceipt,
 			EventDispatchAbort, EventDispatchAbort, EventPreHandback, EventHandbackReceipt, EventHandbackAbort,
-			EventHandbackAbort, EventPostReturn, EventSubagentStart},
-		"codex":    {EventPrompt, EventPreTool, EventPreTool, EventPostTool, EventStop, EventPreDispatch, EventPostReturn}, // no pre-edit row: measured fact, section 1
-		"gemini":   {EventPrompt, EventPreTool, EventPreTool, EventPreEdit, EventPostTool, EventStop, EventPreDispatch},
+			EventHandbackAbort, EventPostReturn, EventSubagentStart, EventPreCompact, EventPostCompact, EventCompactRestore},
+		// no pre-edit row: measured fact, section 1
+		"codex": {EventPrompt, EventPreTool, EventPreTool, EventPostTool, EventStop, EventPreDispatch, EventPostReturn,
+			EventPreCompact, EventPostCompact, EventCompactRestore},
+		// Gemini CLI has no event after a compression.
+		"gemini": {EventPrompt, EventPreTool, EventPreTool, EventPreEdit, EventPostTool, EventStop, EventPreDispatch,
+			EventPreCompact, EventCompactRestore},
 		"lefthook": {EventPreTool, EventEnvironment}, // checkpoint rows land in H4
 		"agy":      {EventPrompt, EventPreTool, EventPreDispatch, EventStop},
-		"opencode": {EventPrompt, EventPostTool},
+		"opencode": {EventPrompt, EventPostTool, EventPreCompact, EventPostCompact, EventCompactRestore},
 	} {
 		rows := Registrations(client)
 		if len(rows) != len(events) {
@@ -129,9 +133,9 @@ type nativeGroup struct {
 	} `json:"hooks"`
 }
 
-// TestRegistrationTableMatchesTheTrackedClientFiles replays each agent-text row against
-// the tracked files clients read. Legacy command/checkpoint rows remain on their existing
-// adapters; #415 owns only subagent brief, receipt and return registrations.
+// TestRegistrationTableMatchesTheTrackedClientFiles replays each agent-text and compaction
+// row against the tracked files clients read. Legacy command/checkpoint rows remain on their
+// existing adapters.
 func TestRegistrationTableMatchesTheTrackedClientFiles(t *testing.T) {
 	for client, file := range map[string]struct {
 		path string
@@ -151,7 +155,7 @@ func TestRegistrationTableMatchesTheTrackedClientFiles(t *testing.T) {
 			t.Fatalf("%s: %v", file.path, err)
 		}
 		for _, row := range Registrations(client) {
-			if !agentTrafficEvent(row.Event) {
+			if !launcherOnly(row.Event) {
 				continue
 			}
 			if !groupsHold(document.Hooks[row.NativeEvent], row, file.unit) {
@@ -159,6 +163,12 @@ func TestRegistrationTableMatchesTheTrackedClientFiles(t *testing.T) {
 			}
 		}
 	}
+}
+
+// launcherOnly reports the events no Python adapter ever served: their tracked rows exist
+// only as engine calls through the launcher.
+func launcherOnly(event Event) bool {
+	return agentTrafficEvent(event) || CompactionEvent(string(event))
 }
 
 // TestTrackedRegistrationsNameOnlyEngineRows is the reverse of the table-to-file check: every
@@ -528,7 +538,7 @@ func launcherTimeoutProblems(run, probe time.Duration) []string {
 func launcherRows() []Registration {
 	var rows []Registration
 	for _, row := range registrationTable {
-		if agentTrafficEvent(row.Event) && strings.Contains(trackedCommand(row), "praetor_hook.py") {
+		if launcherOnly(row.Event) && strings.Contains(trackedCommand(row), "praetor_hook.py") {
 			rows = append(rows, row)
 		}
 	}
@@ -566,6 +576,48 @@ func TestLauncherTimeoutsOutwaitEngineBudgets(t *testing.T) {
 	} {
 		if problems := launcherTimeoutProblems(tc.run, probe); (len(problems) == 0) != tc.pass {
 			t.Errorf("run timeout %s: problems %q, want pass=%t", tc.run, problems, tc.pass)
+		}
+	}
+}
+
+// compactionTimeoutProblems lists compaction launcher rows whose client timeout cannot cover
+// both launcher probes, the event's engine budget, one recordFloor write and the startup margin.
+func compactionTimeoutProblems(probe time.Duration, rows []Registration) []string {
+	var problems []string
+	for _, row := range rows {
+		if !CompactionEvent(string(row.Event)) {
+			continue
+		}
+		need := launcherCandidates*probe + budgetFor(row.Event) + recordFloor + launcherTimingMargin
+		if row.Timeout < need {
+			problems = append(problems, fmt.Sprintf("%s %s: timeout %s is below %s", row.Client, row.Event, row.Timeout, need))
+		}
+	}
+	return problems
+}
+
+// TestCompactionTimeoutsIncludeLauncherProbes pins every native compaction row's timeout above
+// two launcher probes plus its engine budget and cleanup headroom, and rejects the former values.
+func TestCompactionTimeoutsIncludeLauncherProbes(t *testing.T) {
+	probe := launcherSeconds(t, "PROBE_TIMEOUT")
+	if problems := compactionTimeoutProblems(probe, launcherRows()); len(problems) != 0 {
+		t.Fatalf("compaction row timeouts: %q", problems)
+	}
+	for _, tc := range []struct {
+		event   Event
+		timeout time.Duration
+		pass    bool
+	}{
+		{EventPreCompact, preCompactTimeout, true},
+		{EventPreCompact, 15 * time.Second, false},
+		{EventPostCompact, postCompactTimeout, true},
+		{EventPostCompact, 10 * time.Second, false},
+		{EventCompactRestore, compactRestoreTimeout, true},
+		{EventCompactRestore, 15 * time.Second, false},
+	} {
+		got := compactionTimeoutProblems(probe, []Registration{{Client: "claude", Event: tc.event, Timeout: tc.timeout}})
+		if (len(got) == 0) != tc.pass {
+			t.Errorf("%s at %s: problems %q, want pass=%t", tc.event, tc.timeout, got, tc.pass)
 		}
 	}
 }

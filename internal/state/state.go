@@ -37,6 +37,9 @@ type StateSnapshot struct {
 	ArchivedEntries int `json:"archived_entries,omitempty"`
 	// HistoryArchive names the working-directory file that received the rotated entries.
 	HistoryArchive string `json:"history_archive,omitempty"`
+	// DirtyPaths holds one porcelain status row per dirty path. It is for in-process readers
+	// and is not part of the serialized snapshot.
+	DirtyPaths []string `json:"-"`
 }
 
 // SyncState captures git HEAD and updates STATE.md with a session activity entry. Once
@@ -80,6 +83,34 @@ func SyncState(ctx context.Context, rootPath string, sessionSummary string) (*St
 // Roots outside a worktree are explicitly marked not_repository; failures in an
 // existing worktree are errors rather than fabricated clean snapshots.
 func InspectState(ctx context.Context, rootPath string) (*StateSnapshot, error) {
+	snap, err := InspectGit(ctx, rootPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := populateLedgerSnapshot(ctx, ledgerRoot(ctx, rootPath), snap); err != nil {
+		return nil, err
+	}
+	return snap, nil
+}
+
+// InspectHead reads the branch and HEAD of the worktree at rootPath and nothing else: what a
+// caller records when the status walk of InspectGit fails or takes too long.
+func InspectHead(ctx context.Context, rootPath string) (branch, head string, err error) {
+	if ctx == nil {
+		return "", "", fmt.Errorf("state inspection requires a context")
+	}
+	if branch, err = stateGitString(ctx, rootPath, "branch", "--show-current"); err != nil {
+		return "", "", fmt.Errorf("read state Git branch: %w", err)
+	}
+	if head, err = stateGitHead(ctx, rootPath); err != nil {
+		return "", "", fmt.Errorf("read state Git HEAD: %w", err)
+	}
+	return branch, head, nil
+}
+
+// InspectGit is the Git side of InspectState alone: branch, HEAD and dirty paths. A caller
+// that must record them even when the task ledger cannot be read uses it.
+func InspectGit(ctx context.Context, rootPath string) (*StateSnapshot, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("state inspection requires a context")
 	}
@@ -88,9 +119,6 @@ func InspectState(ctx context.Context, rootPath string) (*StateSnapshot, error) 
 	}
 	snap := &StateSnapshot{RepoPath: rootPath, LastUpdated: time.Now().UTC()}
 	if err := populateGitSnapshot(ctx, rootPath, snap); err != nil {
-		return nil, err
-	}
-	if err := populateLedgerSnapshot(ctx, ledgerRoot(ctx, rootPath), snap); err != nil {
 		return nil, err
 	}
 	return snap, nil
@@ -127,7 +155,8 @@ func populateGitSnapshot(ctx context.Context, rootPath string, snap *StateSnapsh
 	}
 	snap.Clean = status == ""
 	if !snap.Clean {
-		snap.DirtyCount = len(strings.Split(status, "\n"))
+		snap.DirtyPaths = strings.Split(status, "\n")
+		snap.DirtyCount = len(snap.DirtyPaths)
 	}
 	return nil
 }

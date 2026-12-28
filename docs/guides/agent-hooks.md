@@ -180,21 +180,32 @@ described under [Rollout](#rollout-engine-skew-never-blocks-a-client).
 | `claude` | `handback-abort` | `PermissionDenied` | `^SubagentHandback$` | 15 s | `praetorctl hook claude handback-abort` |
 | `claude` | `post-return` | `SubagentStop` | `^.+$` | 60 s | `praetorctl hook claude post-return` |
 | `claude` | `subagent-start` | `SubagentStart` | `^.+$` | 15 s | `praetorctl hook claude subagent-start` |
+| `claude` | `pre-compact` | `PreCompact` | none | 25 s | `praetorctl hook claude pre-compact` |
+| `claude` | `post-compact` | `PostCompact` | none | 20 s | `praetorctl hook claude post-compact` |
+| `claude` | `compact-restore` | `SessionStart` | `compact` | 20 s | `praetorctl hook claude compact-restore` |
 | `codex` | `pre-tool` | `PreToolUse` | `^Bash$` | 15 s | `praetorctl hook codex pre-tool` |
 | `codex` | `post-tool` | `PostToolUse` | none | 60 s | `praetorctl hook codex post-tool` |
 | `codex` | `stop` | `Stop` | none | 90 s | `praetorctl hook codex stop` |
 | `codex` | `pre-dispatch` | `PreToolUse` | `^spawn_agent$` | 15 s | `praetorctl hook codex pre-dispatch` |
 | `codex` | `post-return` | `SubagentStop` | none | 60 s | `praetorctl hook codex post-return` |
+| `codex` | `pre-compact` | `PreCompact` | none | 25 s | `praetorctl hook codex pre-compact` |
+| `codex` | `post-compact` | `PostCompact` | none | 20 s | `praetorctl hook codex post-compact` |
+| `codex` | `compact-restore` | `SessionStart` | `compact` | 20 s | `praetorctl hook codex compact-restore` |
 | `gemini` | `pre-tool` | `BeforeTool` | `^run_shell_command$` | 15 s (written as ms) | `praetorctl hook gemini pre-tool` |
 | `gemini` | `pre-edit` | `BeforeTool` | `^(replace\|write_file)$` | 15 s (written as ms) | `praetorctl hook gemini pre-edit` |
 | `gemini` | `post-tool` | `AfterTool` | none | 60 s (written as ms) | `praetorctl hook gemini post-tool` |
 | `gemini` | `stop` | `AfterAgent` | none | 90 s (written as ms) | `praetorctl hook gemini stop` |
 | `gemini` | `pre-dispatch` | `BeforeTool` | `^invoke_agent$` | 15 s (written as ms) | `praetorctl hook gemini pre-dispatch` |
+| `gemini` | `pre-compact` | `PreCompress` | none | 25 s (written as ms) | `praetorctl hook gemini pre-compact` |
+| `gemini` | `compact-restore` | `BeforeAgent` | none | 20 s (written as ms) | `praetorctl hook gemini compact-restore` |
 | `lefthook` | `pre-tool` | job `agent-pre-tool` | none | none | `praetorctl hook lefthook pre-tool` |
 | `lefthook` | `environment` | job `pre-rebase` | none | none | `praetorctl hook lefthook environment` |
 | `agy` | `pre-tool` | `PreToolUse` | `*` | 30 s | `praetorctl hook agy pre-tool` |
 | `agy` | `pre-dispatch` | `PreToolUse` | `invoke_subagent` | 30 s | `praetorctl hook agy pre-dispatch` |
 | `agy` | `stop` | `Stop` | none | 30 s | `praetorctl hook agy stop` |
+| `opencode` | `pre-compact` | plugin `experimental.session.compacting` | none | none | `praetorctl hook opencode pre-compact` |
+| `opencode` | `post-compact` | plugin, `session.compacted` event | none | none | `praetorctl hook opencode post-compact` |
+| `opencode` | `compact-restore` | plugin `messages.transform` | none | none | `praetorctl hook opencode compact-restore` |
 
 Claude Code (2.1.314 and later) also runs the `^Bash$` pre-tool row on the shell command a
 `Monitor` call starts. The claude dialect reads that command from the Monitor payload's
@@ -334,6 +345,308 @@ exit code; carried as context, it passed as a silent allow (#1386,
 lookup that the deadline ends is the evaluator's timeout at post-tool, a stated skip
 (`checkpoint due-status unavailable`), while pre-tool stays fail-closed on the same lookup
 (`TestRunPostToolRootLookupPastTheDeadline`).
+
+## Compaction
+
+When a client compacts its context, a summary replaces the conversation. Three events keep
+the open tasks across that step and report a session that no longer fits its window:
+
+1. `pre-compact` saves a checkpoint and, where the client takes them, prints rules for the
+   summary.
+2. `post-compact` checks the summary against its size budget.
+3. `compact-restore` reads the task ledger again and returns the open tasks to the context as
+   a few lines.
+
+None of them blocks a compaction or fails its client: every answer is exit 0, and every
+failure is a line on stderr (`TestCompactionNeverFailsItsClient`,
+`TestCompactionPanicIsAStatedLine`). A repository without `.standards.yaml` or without a
+`.workingdir/` state folder is a stated skip.
+
+A subagent's compaction is not the session's: it is not counted and writes nothing, where the
+client tells the two apart. Claude Code marks it with `agent_id`. The opencode plugin asks for
+the session's `parentID`, which a child session has and a fork does not, and runs no hook for a
+child (`TestOpenCodePluginRunsTheCompactionHandlers`); a session it cannot read counts as a
+main one, and it says so. Codex and Gemini CLI document no such field on their compaction
+events (read 2026-12-25), so a subagent compaction whose hooks run there counts for the
+session.
+
+### Turn it on
+
+[`praetorctl adopt`](#the-adopted-interceptor) registers the rows for Claude Code, Codex and
+Gemini CLI. Adopted hooks call the engine directly. Its `unsupportedResponse`
+returns a stated skip for a newer event on these clients
+(`TestRunSkipsAnEventNewerThanTheEngine`). The [tracked launcher](#rollout-engine-skew-never-blocks-a-client)
+also probes for support before calling the engine. Two clients need one more step:
+
+- **Codex** skips a new or changed hook until you trust it. Open `/hooks` in the Codex CLI,
+  review the three compaction hooks and trust them
+  ([Codex hooks, "Review and trust hooks"](https://learn.chatgpt.com/docs/hooks), read
+  2026-12-25). Until then Codex skips them, and warns at startup that hooks need review.
+- **opencode** takes hooks from a plugin. `RenderOpenCodeClockPlugin`
+  (`internal/clientsetup/opencode_clock.go`) renders one with the handlers; no command
+  installs it, and adoption installs none. An empty restore can mean the
+  hook skipped a call. The next request retries it without reusing old tasks.
+  If a file or link occupies the checkpoints directory, the engine signals a
+  final skip for that compaction so later requests avoid repeated lookups.
+
+Upgrade the engine used by every client and admission job before adding
+`hooks.compaction` to an [operator settings](effective-policy.md) document.
+Older engines reject the entire document when they encounter the new key.
+Before rolling back, remove that section from each settings layer, verify
+ordinary guarded calls and admission, then restore the older engine.
+If the older engine predates the stated skip for unknown events, remove the
+adopted compaction registrations before switching to it.
+
+Claude Code and Codex acknowledge restored tasks and notices only after the
+session start response has been written. An interrupted write leaves the saved
+tasks available to a retry (`TestSessionStartKeepsUndeliveredTasks`).
+
+To send the line to a controller, set a command in an
+[operator settings](effective-policy.md) document. It runs with no shell, `{line}` is
+replaced by the line, and it runs in your home folder, so name a script by its full path (a
+full path is accepted in the workstation layer only). The command is never read from a
+repository's `.standards.yaml`: a cloned repository cannot make the hook run anything.
+Use a directly executable program. A Windows batch file requires a shell, so the hook
+rejects both explicit `.bat` and `.cmd` names and commands that resolve to those files.
+
+```yaml
+hooks:
+  compaction:
+    escalate_command: [notify-controller, --text, "{line}"]
+```
+
+### What each client gets
+
+`praetorctl clients capabilities` reports these parts per client under `compaction`, with the
+reason for each `unenforced` one (`internal/clientsetup/compaction.go`).
+
+| Client | Checkpoint | Summary rules | Tasks return | Summary budget | Start fill |
+| :-- | :-- | :-- | :-- | :-- | :-- |
+| Claude Code | yes | yes | yes | yes | yes |
+| Codex | yes | unenforced: no hook sets them | yes | unenforced: no summary in the payload | unenforced |
+| Gemini CLI | yes | unenforced | only after a manual `/compress`, with a writable state folder | unenforced | unenforced |
+| opencode | with the plugin | with the plugin | with the plugin | with the plugin | unenforced |
+| Cursor | no row: its `preCompact` only observes and can tell the user ([hooks](https://cursor.com/docs/hooks)) | | | | |
+| Copilot CLI | no row: its `preCompact` documents no output ([hooks reference](https://docs.github.com/en/copilot/reference/hooks-reference)) | | | | |
+| Antigravity (`agy`), Cline | no: the client has no compaction event | | | | |
+| Continue, Kilo | no: event not verified, no row | | | | |
+
+Gemini CLI runs `PreCompress` before every turn's compression check, whether or not it then
+compresses (`chatCompressionService.ts`, `v0.66.0`), and has no event afterwards. An
+automatic `PreCompress` therefore refreshes the checkpoint without marking tasks for
+restore. If no escalation command is configured, that event shows the ledger warning
+once (`TestGeminiAutoAlertReleasesItsSlot`).
+
+A manual `/compress` stores a restore mark in the session's record. The next turn returns the
+tasks, notices and pending alerts. The hook marks them as delivered only after writing the
+full response. If the ledger is unreadable, a retry can still use the saved tasks. An interruption
+before that acknowledgment can repeat tasks on the following turn. The hook cannot tell
+whether the client processed the bytes after accepting them
+(`TestGeminiRestoreSurvivesInterruptedWriter`).
+
+Where the state folder takes no write (read-only, full disk), the mark
+is not stored, there is no second store, and no tasks come back. The compression itself then
+shows you a `FACT <repository>-restore-unmarked-<hash>` line that names the ledger
+(`TestGeminiNamesACompressionThatReturnsNoTasks`). The same happens while another process
+holds the folder lock through the whole `PreCompress` hook
+(`TestGeminiNamesALockedCompressionThatReturnsNoTasks`). A mark stored before the folder stopped
+taking writes cannot be cleared, so the tasks then return on every turn. Claude Code, Codex
+and opencode read the ledger at the restore and need no mark.
+
+For Cursor, Windsurf and Copilot praetor writes context files and no hooks, and the engine
+has no hook dialect for them (documentation read 2026-12-25). Claude Code's hook files are
+also read by some other clients, Copilot CLI among them, whose payloads then meet the `claude`
+rows; a payload without the expected members is a stated skip.
+
+The opencode plugin keeps the returned tasks in every model request until the next
+compaction, since a request's added text is not stored. After a plugin restart, a retained
+assistant summary for that session triggers a fresh restore. Without that summary the
+plugin waits for the next compaction event. A late reply from an earlier compaction
+cannot replace the current tasks. The plugin gives each checkpoint a random identifier.
+The engine stores its hash and checks it before marking the restore as delivered.
+After a restart the plugin can still read a saved snapshot without consuming it
+(`TestOpenCodeSupersededCheckpoint` and `TestOpenCodePluginRunsTheCompactionHandlers`,
+which needs `node`).
+
+### Checkpoint
+
+One file per session, `checkpoints/<hash of the session id>.json` in the state folder the
+hook's worktree uses: its own `.workingdir/` when it has one, else, for a linked worktree, the
+main worktree's (`state.ResolveWorkingDir`). The task rows come from the `OPEN.md` of that
+folder, so a linked worktree with a state folder of its own returns its own rows and not the
+main ledger's (`TestALinkedWorktreeRestoresTheLedgerItUses`). Each owner-only file holds
+up to 64 KiB. When all 64 slots are full, a new session replaces the oldest readable
+record without a pending restore, notice or message. A line shown after the last failed
+try or with no command configured can yield its slot. Lines that still have a retry or
+have not been shown keep theirs (`TestPruneReleasesOnlyFinishedCompactionLines`).
+If no record qualifies, the hook
+reports the failed write and preserves the outstanding work
+(`TestCompactionPrunePreservesPendingDelivery`). The file holds the branch,
+the head commit, up to 50 dirty paths, the open task rows, the transcript path, the time and
+the loop state. The session id is not a field of its own; the transcript path contains it
+where the client names the transcript after the session, as Claude Code does. Git and the
+ledger are read as `praetorctl state status` reads them, so a repository whose tracked files
+use a clean filter, such as Git LFS, gets no dirty paths, with a note.
+
+The task rows are the open rows of `.workingdir/OPEN.md` that name a branch or worktree
+folder of this session: the current branch, the linked worktree the hook runs in, and the
+worktrees the checkpoint session record lists or marks with a file of their own
+(`TestRestoreReturnsThisSessionsRows`, `TestRestoreReadsTheWorktreeMarkers`). With none, the
+newest five rows are taken and the restore text says they are not session-specific. `main` and
+`master` never count as names.
+
+The restore text stays under 2000 characters, shows at most `restore_max_rows` rows (10
+unless set, 25 at most; never more than five where no row names the session), quotes each row
+on one line under a note that rows are data and not instructions, and names the checkpoint file and
+the full list (`TestRestoreTextStaysInsideTheBound`). Lines not sent have their own share of
+that text, at most 800 characters, before any task row: each listed line is in it, a long one
+cut at its end with its cause kept. The task rows take what is left, and the label counts the
+rows cut to fit (`TestRestoreSharesItsTextBetweenLinesAndRows`,
+`TestALineSurvivesFullSessionRows`, `TestALineSurvivesARefusedRecordWrite`).
+
+The summary rules, their line break and what praetor appends to them stay within 10000
+characters, the most Claude Code takes of one answer. Where appended text does not fit, the
+rules are cut and stderr says so (`TestPreCompactAnswerStaysInsideTheCap`).
+
+The restore reads the live ledger and Git. Only the opencode plugin supplies a shared
+identifier for its checkpoint and restore. The text dates the last unused
+snapshot and offers its rows only when the ledger cannot be read and the record can
+be updated. Immediate restores also require a snapshot no more than 30 minutes old.
+An automatic Gemini compression check preserves any pending manual snapshot.
+A checkpoint that cannot be written is named
+in the summary rules (Claude Code, opencode) or in a message to you (Codex, Gemini CLI), and
+again in the restore text while the record takes no write
+(`TestRestoreReadsTheLiveLedgerAfterAFailedWrite`,
+`TestASecondRestoreNamesTheCheckpointAsEarlier`). Where no `checkpoints/` folder is there and
+none can be made, the restore still reads the ledger. Where that name is taken by a file or a
+link, every compaction hook skips the repository, the restore included: no checkpoint, no
+summary rules, no tasks and no line, and stderr says so
+(`TestRestoreReadsTheLiveLedgerWithoutACheckpointFolder`).
+The ledger is read before any wait for the folder lock, so a lock another process holds costs
+the record write and not the tasks, and the text says why the record was not written
+(`TestRestoreReturnsTheTasksWhileTheFolderLockIsHeld`).
+A record that cannot be read (not a regular file, over 64 KiB, not text, not a record) is
+replaced, and called replaced only after the new one is written
+(`TestUnreadableRecordIsReplaced`,
+`TestAnUnreadableRecordIsCalledReplacedOnlyAfterTheWrite`). Where the cleanup does not get the
+folder lock in time, the next write replaces a record that is text and no record, and says so
+the same way (`TestAWriteOverAnUnreadableRecordNamesIt`,
+`TestAFailedWriteLeavesTheUnreadableRecord`). One that is no regular file or not
+text stays until a later cleanup gets the lock, and one over 64 KiB that still reads as a
+record is replaced without that note. Staged copies that failed writes left are removed
+(`TestStagedCopiesDoNotPileUp`). On Gemini CLI the turn that finds an
+unreadable record returns the tasks, since the restore mark was in it
+(`TestADamagedRecordReturnsTheGeminiTasks`).
+
+### Budget and loop
+
+Two conditions raise a line, each once per session record. A lost, replaced or pruned
+record can raise it again. The examples below use the defaults. The values in
+`hooks.compaction` replace those thresholds.
+
+- **Summary too long**: more than 16000 characters (Unicode code points). 16000 passes,
+  16001 raises it (`TestSummaryBudgetBoundary`).
+- **Compaction loop**: three compactions in a row whose first request fills more than 60
+  percent of the compaction window. A start at 60 percent or below resets the count
+  (`TestStartFillRunRaisesAtTheThirdHighStart`), and so does a start that cannot be read or
+  has no window to be measured against (`TestAStartPushedOutOfTheTailEndsTheRun`,
+  `TestAnUnreadStartEndsTheRun`).
+
+A third line reports a task ledger over its 1 MiB read limit. The recovery reader can
+still return rows up to 8 MiB (`TestLedgerOverTheReadLimitRaisesANamedLine`).
+Above 8 MiB, both restore and `state task archive` fail to read the ledger. First make
+a private backup of `OPEN.md`, then move completed rows to a private archive by hand
+until the file fits the recovery limit. Keep open tasks in the active file.
+
+```text
+FACT <repository>-ledger-limit-<hash>: OPEN.md is <n> bytes, over its 1048576 byte read limit; run praetorctl state task archive | session: <client>-<repository> | ledger: <path>
+```
+
+```text
+FACT <repository>-compact-loop-<hash>: session <client>-<repository> needs fresh session | reason: summary 16882 > 16000 | compactions: 3 | checkpoint: <path>
+```
+
+A line goes out once in a normal run. A hook killed after delivery, a clock stepped back or an
+outcome the record does not take repeats it, three tries at most
+(`TestADeliveredLineIsRemovedAndNotRunAgain`,
+`TestAClockSteppedBackRepeatsALineThreeRunsAtMost`). The line is stored as pending before the
+command starts and removed after the command ends with exit status 0, and each try is written
+into the record before its command starts:
+
+- An event that finds a try running starts none
+  (`TestAnOverlappingEventStartsNoSecondCommand`). A try without a stored outcome, as a killed
+  hook leaves it, counts as running for 4 seconds
+  (`TestAStartedTryBlocksUntilItsWindowEnds`).
+- Where the record takes no write, no command starts. The line is on stderr and in what the
+  event answers (`TestARecordThatTakesNoWriteStartsNoCommand`). Claude Code drops what a
+  `PostCompact` hook answers ([hooks reference](https://code.claude.com/docs/en/hooks), read
+  2026-12-25) and the opencode plugin reads nothing there, so a summary line raised at that
+  moment reaches stderr only.
+- A failed try is repeated at a later event, three tries in all. After the third no command
+  starts for the line again, so a command that hangs delays three events at most
+  (`TestAFailingLineGetsThreeTriesAndOneGiveUp`). The line is then shown again, marked as
+  given up: by the compaction event itself on Codex and Gemini CLI, which show you its
+  message, otherwise by the next restore, prompt or post-tool row
+  (`TestAGivenUpLineIsShownOnlyWhereTheClientShowsIt`).
+
+On Unix the command has 2 seconds before the hook asks its process group to stop.
+The hook kills that group 1 second later if necessary. On Windows the deadline kills
+the direct child immediately. Descendants can remain running.
+
+A try starts only where the event has those 3 seconds and half a second to store the outcome left,
+so a command never holds `post-compact` past 5 seconds of its 20-second limit
+(`TestAStubbornCommandIsKilledAfterTheKillDelay` for the kill delay,
+`TestACommandFitsIntoPostCompact` for the sum); otherwise the line stays for the next event
+(`TestPostCompactStartsNoCommandItCannotFinish`). A folder lock another process holds uses up
+the event's time (4.5 seconds for `post-compact`, 5 for `compact-restore`, 10 for
+`pre-compact`), and all later record writes share one extra half second. The command's
+output is discarded. The
+record, stderr and the context hold the exit status and nothing it printed
+(`TestUnsentLineSurvivesAStubbornCommand`, `TestCommandThatLeavesAChild`,
+`TestCommandOutputNeverLeaves`).
+
+A line not sent goes into the context once in a normal run. The restore text lists two such
+lines at most; a further one comes with the next prompt or post-tool row, or the next restore
+(`TestOnlyAListedLineCountsAsShown`, `TestALineTheContextGotIsNotRepeated`). A line cut to fit
+counts as shown (`TestCutLinesCountAsShown`). A post-tool answer that the environment check
+denies carries no context, so its line is not marked shown and comes with a later row
+(`TestADeniedPostToolKeepsTheLine`); the stop row takes no line (`TestAStopRowTakesNoLine`).
+While the record takes no write nothing can be
+marked as shown, so a line can appear again, and the restore then lists up to three, one for
+each reason, since no later event could tell which one is left. Claude Code does
+not document whether `PostCompact` runs before or after the `compact` session start, so a
+line can arrive with the next engine prompt or post-tool row, or with the next compaction's
+restore text.
+
+The window is `window_tokens` when set, else the token count the client reported before that
+compaction; the line names which. The count before a manual compaction is what the session
+held, not a window: it is measured against the last automatic compaction's count, and cannot
+be measured when there was none (`TestManualCompactionAtLowFillRaisesNothing`,
+`TestAManualStartIsMeasuredAgainstTheAutomaticWindow`). Claude Code declares its transcript
+format internal. The transcript filename must match the session id plus `.jsonl`.
+The marker and the first usage row must carry the session's `sessionId`.
+The marker timestamp must fall between the saved checkpoint and the
+measurement. Missing or conflicting evidence invalidates the sample.
+The reader takes only a fixed list of members from the last 4 MiB. Any other shape is
+recorded as `unavailable`, never as zero
+(`TestUnreadableTranscriptIsUnavailableNeverZero`). It is read at the first engine `prompt`,
+`post-tool` or `stop` row after the compaction. Adoption registers none of those, so in an
+adopted repository it is read at the next `pre-compact`, and the loop line arrives one
+compaction later (`TestStartFillReadAtTheNextCompaction`).
+
+### Settings
+
+All keys are under `hooks.compaction` in an operator settings document.
+
+| Key | Default | Accepted values |
+| :-- | :-- | :-- |
+| `instructions_file` | empty (built-in rules) | path of a text file of at most 9999 characters, absolute or relative to the file that sets it |
+| `summary_max_chars` | `16000` | 1 to 1000000 |
+| `start_fill_percent` | `60` | 1 to 100 |
+| `consecutive` | `3` | 1 to 100 |
+| `window_tokens` | `0` (the client's count) | 0 to 100000000 |
+| `restore_max_rows` | `10` | 1 to 25 |
+| `escalate_command` | `[]` (run nothing) | a bare command name or a full path, then up to 15 literal arguments, one of them containing `{line}` |
 
 ## Subagent text register gate
 
@@ -1163,8 +1476,8 @@ committed; if that text is an earlier rendering, run `adopt` afterwards to refre
 `internal/adopt/evasion_publish_windows_test.go`).
 
 Adoption also registers the engine's own pre-tool call, `praetorctl hook <client> pre-tool`
-(ADR-0011 decision 1), and no other row, in the hook file of every agent client that
-`agent_clients` selects:
+(ADR-0011 decision 1), and the [compaction](#compaction) rows, in the hook file of every agent
+client that `agent_clients` selects:
 `.claude/settings.json`, `.codex/hooks.json` and `.gemini/settings.json`, with the matcher
 and the timeout unit of the registration row (`agenthook.NativeHookFile`,
 `internal/agenthook/registrations.go`). The `agent-hooks` step
@@ -1632,6 +1945,8 @@ any registered client and event, writes its raw bounded stdin verbatim to one ne
 under that directory instead of judging it, then answers a neutral allow in the client's
 own dialect. `environment` reads no stdin, so a recorded `environment` call writes
 nothing. A read or write failure denies closed rather than silently dropping the payload.
+The [compaction](#compaction) events are the exception: they never block, so they state the
+failure on stderr and exit 0.
 
 Each file is named `<client>-<event>-<UTC timestamp>-<random suffix>.json` and written
 `0600` (owner read-write only); the directory is created `0700` if it does not exist. The
@@ -1907,8 +2222,8 @@ no-engine stop fallback all run the same adapter `.config/agent/hooks/checkpoint
 see `checkpoint-cadence.md`, "Agent activation and failure handling")
 (`TestTrackedStopRegistrationReachesTheEngine`, `TestRegisteredStopCommandDeniesAClosingQuestion`).
 A repository that adopted Praetor does not get the stop rows yet: adoption registers
-pre-tool rows only (`internal/adopt/agent_hooks.go`, `NativeHooks(..., EventPreTool)`), so
-there the engine answers the call correctly and no client makes it (see
+the pre-tool and [compaction](#compaction) rows and no other (`internal/adopt/agent_hooks.go`,
+`adoptedEvents`), so there the engine answers the call correctly and no client makes it (see
 [Not in this change](#not-in-this-change)). `agy` registers through its plugin and has no
 message to judge.
 

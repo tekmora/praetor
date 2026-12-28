@@ -77,11 +77,19 @@ func forEachClaudeTranscriptLine(ctx context.Context, data []byte, visit func([]
 	return nil
 }
 
-// The harvester cannot be imported here: its compiler dependency imports agenthook.
-// Reuse strictjson for validation and decode only this receipt's token projection.
-func addClaudeUsage(total *int64, raw []byte) error {
+// claudeInputKeys are the usage counts that make up a request's input; claudeTokenKeys add
+// what it answered.
+var (
+	claudeInputKeys = [...]string{"input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"}
+	claudeTokenKeys = [...]string{"input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"}
+)
+
+// decodeClaudeRow validates one transcript row and answers its type and the usage of its
+// message, nil where it carries none. The harvester cannot be imported here: its compiler
+// dependency imports agenthook, so strictjson validates and only this projection is decoded.
+func decodeClaudeRow(raw []byte) (string, map[string]json.RawMessage, error) {
 	if err := strictjson.Validate(raw, strictjson.Options{MaxBytes: maxClaudeTranscriptLineBytes, MaxDepth: 64}); err != nil {
-		return fmt.Errorf("validate Claude usage row: %w", err)
+		return "", nil, fmt.Errorf("validate Claude usage row: %w", err)
 	}
 	var record struct {
 		Type    string `json:"type"`
@@ -90,16 +98,25 @@ func addClaudeUsage(total *int64, raw []byte) error {
 		} `json:"message"`
 	}
 	if err := json.Unmarshal(raw, &record); err != nil {
-		return fmt.Errorf("decode Claude usage row: %w", err)
+		return "", nil, fmt.Errorf("decode Claude usage row: %w", err)
 	}
-	if record.Type != "assistant" || record.Message == nil {
-		return nil
+	if record.Message == nil {
+		return record.Type, nil, nil
 	}
-	return addClaudeTokens(total, record.Message.Usage)
+	return record.Type, record.Message.Usage, nil
 }
 
-func addClaudeTokens(total *int64, usage map[string]json.RawMessage) error {
-	for _, key := range []string{"input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"} {
+func addClaudeUsage(total *int64, raw []byte) error {
+	kind, usage, err := decodeClaudeRow(raw)
+	if err != nil || kind != "assistant" {
+		return err
+	}
+	return addClaudeTokens(total, usage, claudeTokenKeys[:]...)
+}
+
+// addClaudeTokens adds the counts of keys usage carries, inside the outcome bound.
+func addClaudeTokens(total *int64, usage map[string]json.RawMessage, keys ...string) error {
+	for _, key := range keys {
 		var tokens int64
 		if raw, found := usage[key]; found {
 			if err := json.Unmarshal(raw, &tokens); err != nil {

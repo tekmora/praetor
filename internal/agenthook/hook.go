@@ -38,8 +38,15 @@ type Invocation struct {
 	// IssueClaims reads the live claim on an issue a brief names (#937). Nil means no lookup
 	// is wired, which refuses every brief that names an issue.
 	IssueClaims IssueClaimLookup
-	// Now supplies local wall-clock time for context-only events; nil uses time.Now.
+	// Now supplies the invocation time. Run samples it once before reading stdin.
+	// A caller that loads settings first can pass its earlier start time.
 	Now func() time.Time
+}
+
+// freezeClock binds a payload to the invocation before a slow input can reorder events.
+func (in *Invocation) freezeClock() {
+	started := hookTime(in.Now)
+	in.Now = func() time.Time { return started }
 }
 
 // Run serves one hook call: parse, read, decode, resolve, judge, encode. It never
@@ -55,11 +62,16 @@ func Run(ctx context.Context, in Invocation) Response {
 	}
 	ctx, cancel := context.WithTimeout(ctx, budgetForRow(row))
 	defer cancel()
+	if CompactionEvent(in.Event) {
+		return runCompaction(ctx, dialect, row, in)
+	}
+	in.freezeClock()
 	if dir := recordDirOf(in.Getenv); dir != "" && in.SettingsError == nil {
 		return recordAndAllow(ctx, dir, row, dialect, in)
 	}
 	canonical, verdict := evaluate(ctx, dialect, row, in)
-	return dialect.Encode(canonical, verdict)
+	verdict, notes := observeCompaction(ctx, row, canonical, verdict, in)
+	return stated(dialect.Encode(canonical, verdict), notes)
 }
 
 // recordDirOf reads RecordDirEnv without panicking on a nil Getenv (Invocation.Getenv

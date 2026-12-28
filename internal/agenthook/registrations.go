@@ -130,6 +130,15 @@ func NativeHookFile(client string) (HookFile, bool) {
 // start-up room, so the launcher's stated fallback lands before the client gives up.
 const stopTimeout = 90 * time.Second
 
+// Compaction hook registration timeouts: each covers the launcher's two 5 s probes, the
+// event's engine budget (preCompactBudget, postCompactBudget, compactRestoreBudget) and
+// 5 s of start-up and record-write headroom.
+const (
+	preCompactTimeout     = 25 * time.Second
+	postCompactTimeout    = 20 * time.Second
+	compactRestoreTimeout = 20 * time.Second
+)
+
 // registrationTable is the support matrix of the entrypoint. A pair without a row is
 // rejected before any input is read. The checkpoint rows (pre-edit, post-tool, stop) reach
 // the native clients only (H2); Lefthook keeps its H1 rows until its jobs are re-pointed at
@@ -175,6 +184,12 @@ var registrationTable = []Registration{
 	// projection for a read-only agent type (code.claude.com/docs/en/hooks, SubagentStart).
 	// The matcher selects a nonempty agent_type, as the SubagentStop row does.
 	{Client: "claude", Event: EventSubagentStart, NativeEvent: "SubagentStart", Matcher: "^.+$", Timeout: 15 * time.Second},
+	// The compaction rows (order engine-pre-compact-hook-20261225), read 2026-12-25:
+	// code.claude.com/docs/en/hooks (PreCompact stdout is the summary instructions; PostCompact
+	// carries compact_summary; SessionStart source "compact").
+	{Client: "claude", Event: EventPreCompact, NativeEvent: "PreCompact", Timeout: preCompactTimeout},
+	{Client: "claude", Event: EventPostCompact, NativeEvent: "PostCompact", Timeout: postCompactTimeout},
+	{Client: "claude", Event: EventCompactRestore, NativeEvent: "SessionStart", Matcher: "compact", Timeout: compactRestoreTimeout},
 	{Client: "codex", Event: EventPrompt, NativeEvent: "UserPromptSubmit", Timeout: 15 * time.Second},
 	{Client: "codex", Event: EventPreTool, NativeEvent: "PreToolUse", Matcher: "^Bash$", Timeout: 15 * time.Second},
 	{Client: "codex", Event: EventPreTool, NativeEvent: "PreToolUse", Matcher: "^request_user_input$", Timeout: 15 * time.Second},
@@ -182,6 +197,11 @@ var registrationTable = []Registration{
 	{Client: "codex", Event: EventStop, NativeEvent: "Stop", Timeout: stopTimeout},
 	{Client: "codex", Event: EventPreDispatch, NativeEvent: "PreToolUse", Matcher: "^spawn_agent$", Timeout: 15 * time.Second},
 	{Client: "codex", Event: EventPostReturn, NativeEvent: "SubagentStop", Timeout: 60 * time.Second},
+	// Codex takes no summary instructions from a hook and its PostCompact carries no summary
+	// (internal/clientschema/upstream/codex/hooks, rust-v0.166.0).
+	{Client: "codex", Event: EventPreCompact, NativeEvent: "PreCompact", Timeout: preCompactTimeout},
+	{Client: "codex", Event: EventPostCompact, NativeEvent: "PostCompact", Timeout: postCompactTimeout},
+	{Client: "codex", Event: EventCompactRestore, NativeEvent: "SessionStart", Matcher: "compact", Timeout: compactRestoreTimeout},
 	{Client: "gemini", Event: EventPrompt, NativeEvent: "BeforeAgent", Timeout: 15 * time.Second},
 	{Client: "gemini", Event: EventPreTool, NativeEvent: "BeforeTool", Matcher: "^run_shell_command$", Timeout: 15 * time.Second},
 	{Client: "gemini", Event: EventPreTool, NativeEvent: "BeforeTool", Matcher: "^ask_user$", Timeout: 15 * time.Second},
@@ -189,6 +209,12 @@ var registrationTable = []Registration{
 	{Client: "gemini", Event: EventPostTool, NativeEvent: "AfterTool", Timeout: 60 * time.Second},
 	{Client: "gemini", Event: EventStop, NativeEvent: "AfterAgent", Timeout: stopTimeout},
 	{Client: "gemini", Event: EventPreDispatch, NativeEvent: "BeforeTool", Matcher: "^invoke_agent$", Timeout: 15 * time.Second},
+	// Gemini CLI has no event after a compression and no compression session source. Its
+	// PreCompress runs before every turn's compression check (google-gemini/gemini-cli v0.66.0,
+	// packages/core/src/context/chatCompressionService.ts, compress), so only a manual one
+	// counts and returns the tasks, at the next BeforeAgent.
+	{Client: "gemini", Event: EventPreCompact, NativeEvent: "PreCompress", Timeout: preCompactTimeout},
+	{Client: "gemini", Event: EventCompactRestore, NativeEvent: "BeforeAgent", Timeout: compactRestoreTimeout},
 	{Client: "lefthook", Event: EventPreTool, NativeEvent: "agent-pre-tool"},
 	{Client: "lefthook", Event: EventEnvironment, NativeEvent: "pre-rebase"},
 	// agy: NativeEvent and Timeout are docs-confirmed (Hook Spec Fields; "Execution
@@ -208,6 +234,11 @@ var registrationTable = []Registration{
 	// post-tool, preserving the same clock builder as command-hook clients.
 	{Client: "opencode", Event: EventPrompt, NativeEvent: "messages.transform"},
 	{Client: "opencode", Event: EventPostTool, NativeEvent: "messages.transform"},
+	// anomalyco/opencode v1.18.7, packages/plugin/src/index.ts: experimental.session.compacting,
+	// the session.compacted event, and messages.transform for the restore.
+	{Client: "opencode", Event: EventPreCompact, NativeEvent: "experimental.session.compacting"},
+	{Client: "opencode", Event: EventPostCompact, NativeEvent: "session.compacted"},
+	{Client: "opencode", Event: EventCompactRestore, NativeEvent: "messages.transform"},
 }
 
 // Registrations returns a copy of the rows of one client, in table order. An unknown

@@ -110,8 +110,8 @@ func TestPlanHooks_Boundary_IdempotentAndGroupBound(t *testing.T) {
 	groups := func(n int) []byte {
 		return []byte(`{"hooks": {"PreToolUse": [` + strings.TrimSuffix(strings.Repeat(`{"matcher": "x", "hooks": []},`, n), ",") + `]}}`)
 	}
-	if _, err := PlanHooks(t.Context(), groups(MaxHookGroups), []Hook{bashHook}); err != nil {
-		t.Fatalf("%d groups: %v", MaxHookGroups, err)
+	if _, err := PlanHooks(t.Context(), groups(MaxHookGroups-1), []Hook{bashHook}); err != nil {
+		t.Fatalf("%d groups plus one: %v", MaxHookGroups-1, err)
 	}
 	if _, err := PlanHooks(t.Context(), groups(MaxHookGroups+1), []Hook{bashHook}); err == nil {
 		t.Fatalf("%d groups accepted", MaxHookGroups+1)
@@ -119,6 +119,29 @@ func TestPlanHooks_Boundary_IdempotentAndGroupBound(t *testing.T) {
 	odd, err := PlanHooks(t.Context(), []byte(`{"hooks": {"PreToolUse": [7, {"matcher": "^Bash$", "hooks": "x"}]}}`), []Hook{bashHook})
 	if err != nil || !odd.Changed || !strings.Contains(string(odd.Content), "7,") {
 		t.Fatalf("odd entries plan %+v, %v", odd, err)
+	}
+}
+
+// TestPlanHooks_Boundary_GroupLimitRejectsOverflow: appending a 257th group is refused before
+// encoding, while joining an existing matching group at MaxHookGroups succeeds and re-plans.
+func TestPlanHooks_Boundary_GroupLimitRejectsOverflow(t *testing.T) {
+	nonMatching := `{"hooks": {"SessionStart": [` +
+		strings.TrimSuffix(strings.Repeat(`{"matcher": "startup", "hooks": []},`, MaxHookGroups), ",") + `]}}`
+	compactHook := Hook{Event: "SessionStart", Matcher: "compact", Command: "engine hook compact-restore", Timeout: 20, ExactLiteral: true}
+	if _, err := PlanHooks(t.Context(), []byte(nonMatching), []Hook{compactHook}); err == nil ||
+		!strings.Contains(err.Error(), "hooks.SessionStart exceeds 256 matcher groups") {
+		t.Fatalf("257th group error = %v", err)
+	}
+	matchingAtBound := `{"hooks": {"SessionStart": [` +
+		strings.Repeat(`{"matcher": "startup", "hooks": []},`, MaxHookGroups-1) +
+		`{"matcher": "compact", "hooks": [{"type": "command", "command": "audit.sh"}]}]}}`
+	joined, err := PlanHooks(t.Context(), []byte(matchingAtBound), []Hook{compactHook})
+	if err != nil || !joined.Changed {
+		t.Fatalf("join 256th matching group: %+v, %v", joined, err)
+	}
+	again, err := PlanHooks(t.Context(), joined.Content, []Hook{compactHook})
+	if err != nil || again.Changed {
+		t.Fatalf("re-plan 256 groups: %+v, %v", again, err)
 	}
 }
 
@@ -294,12 +317,39 @@ func TestPlanHooks_Boundary_DuplicateServingHandlers(t *testing.T) {
 		}
 		if plan.Changed || string(plan.Content) != tc.existing || len(plan.Added) != 0 ||
 			len(plan.Present) != 1 || plan.Present[0] != hook.Command ||
-			len(plan.Duplicates) != 1 || !strings.HasSuffix(plan.Duplicates[0], tc.duplicate) {
+			len(plan.Duplicates) != 1 || !strings.HasSuffix(plan.Duplicates[0], tc.duplicate) ||
+			len(plan.Doubled) != 1 || plan.Doubled[0] != hook.Command {
 			t.Fatalf("%s: plan %+v", name, plan)
 		}
 	}
+	// Of two served hooks only the doubled one is named in Doubled, and none when nothing is.
+	other := Hook{Event: "PostCompact", Command: "engine hook post-compact"}
+	both := `{"hooks": {"PreToolUse": [{"matcher": "^run_shell_command$", "hooks": [` + engine + `, ` + engine + `]}],` +
+		` "PostCompact": [{"hooks": [{"type": "command", "command": "engine hook post-compact"}]}]}}`
+	two, err := PlanHooks(t.Context(), []byte(both), []Hook{hook, other})
+	if err != nil || len(two.Present) != 2 || len(two.Doubled) != 1 || two.Doubled[0] != hook.Command {
+		t.Fatalf("one doubled hook of two: %v %+v", err, two)
+	}
 	plan, err := PlanHooks(t.Context(), []byte(groupDocument("Bash", lintHandler)), []Hook{bashHook})
-	if err != nil || !plan.Changed || strings.Count(string(plan.Content), `"matcher"`) != 2 || len(plan.Duplicates) != 0 {
+	if err != nil || !plan.Changed || strings.Count(string(plan.Content), `"matcher"`) != 2 || len(plan.Duplicates) != 0 || len(plan.Doubled) != 0 {
 		t.Fatalf("regex client joined a covering bare group: %v\n%s", err, plan.Content)
+	}
+}
+
+func TestPlanHooksEmptyMatcherSkipsMalformedGroup(t *testing.T) {
+	hook := Hook{Event: "PreCompact", Command: "engine hook pre-compact", Timeout: 25, ExactLiteral: true}
+	for _, matcher := range []string{"7", "null", "[]", "false"} {
+		input := []byte(`{"hooks":{"PreCompact":[{"matcher":` + matcher + `,"hooks":[]}]}}`)
+		plan, err := PlanHooks(t.Context(), input, []Hook{hook})
+		if err != nil || !plan.Changed {
+			t.Fatalf("%s: first adoption: %v", matcher, err)
+		}
+		again, err := PlanHooks(t.Context(), plan.Content, []Hook{hook})
+		if err != nil || again.Changed {
+			t.Errorf("%s: duplicate on second adoption %s: %v", matcher, again.Content, err)
+		}
+		if strings.Count(string(plan.Content), `"hooks"`) != 3 {
+			t.Errorf("%s: missing independent group: %s", matcher, plan.Content)
+		}
 	}
 }

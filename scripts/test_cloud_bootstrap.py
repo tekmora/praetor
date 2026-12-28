@@ -192,11 +192,20 @@ class CloudBootstrap(unittest.TestCase):
             self.assertIsNone(BOOTSTRAP.target_dir("/usr/local/bin"), "a read-only directory is never used")
 
     def test_registered_for_claude_session_start_only(self):
+        """Check startup and resume bootstrap once while compaction restores the ledger."""
         hooks = json.loads((ROOT / ".claude/settings.json").read_text(encoding="utf-8"))["hooks"]
         groups = hooks["SessionStart"]
-        self.assertEqual(len(groups), 1)
-        self.assertEqual(groups[0]["matcher"], "startup|resume")
-        action = groups[0]["hooks"][0]
+        self.assertCountEqual([group["matcher"] for group in groups], ["startup|resume", "compact"])
+        actions = {group["matcher"]: group["hooks"] for group in groups}
+        self.assertEqual(len(actions["startup|resume"]), 1)
+        self.assertEqual(len(actions["compact"]), 1)
+        self.assertEqual(actions["compact"][0]["command"],
+                         'python3 -B "${CLAUDE_PROJECT_DIR}/.config/agent/hooks/praetor_hook.py" claude compact-restore')
+        action = actions["startup|resume"][0]
+        registrations = [(event, group["matcher"]) for event, entries in hooks.items()
+                         for group in entries for hook in group["hooks"]
+                         if SCRIPT.name in " ".join([hook["command"], *hook.get("args", [])])]
+        self.assertEqual(registrations, [("SessionStart", "startup|resume")])
         self.assertEqual([action["command"], *action["args"]],
                          ["python3", "-B", "${CLAUDE_PROJECT_DIR}/.config/agent/hooks/cloud_bootstrap.py"])
         self.assertGreaterEqual(action["timeout"], BOOTSTRAP.BOOTSTRAP_LIMIT + 2)

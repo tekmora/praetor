@@ -358,6 +358,7 @@ Every string passes the literal rule shared with the MCP registry
 | `hooks.admission.max_jobs_divisor` | `3` (when `enforce: true`) | integer `>= 1`; caps `-j` / `--jobs` on heavy commands at `floor(cores / divisor)` |
 | `hooks.admission.commands` | `[]` | at most 32 RE2 shapes of up to 512 bytes, compiled at load, added to the built-in ones |
 | `hooks.worktrees.enforce` | `false` | boolean; `true` refuses `git worktree add <path>` outside `<dev root>/worktrees/<repository folder>-<topic>` and `<repository>/.claude/worktrees/<name>` ([worktree locations](agent-hooks.md#worktree-locations)) |
+| `hooks.compaction.*` | see [compaction settings](agent-hooks.md#settings) | the summary budget, the compaction loop limits and the command that takes the line |
 | `hooks.python` | `[python3, python, [py, -3]]` | up to 8 candidates: a bare command, or a list of a command and up to 8 arguments; an absolute path only in the workstation layer |
 | `update.channel` | `push` | `push`; `release` is reserved until release artifacts ship |
 | `update.source` | `checkout` | `checkout`; `artifact` is reserved |

@@ -141,9 +141,9 @@ type harnessFacts struct {
 	coverage *hisscoverage.Catalog
 	// register is the text register block compile-context splices for this repository
 	// (compiler.LoadRegisterBlock): the manifest's register policy, and the dispatch hook
-	// sentence only where a pre-dispatch hook is registered. Adoption registers only the
-	// pre-tool row, so the agent-hooks step that runs later cannot change it. Empty renders the
-	// block of a repository with no manifest policy and no dispatch hook.
+	// sentence only where a pre-dispatch hook is registered. Adoption registers no
+	// pre-dispatch row, so the agent-hooks step that runs later cannot change it. Empty renders
+	// the block of a repository with no manifest policy and no dispatch hook.
 	register string
 }
 
