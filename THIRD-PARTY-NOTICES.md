@@ -93,7 +93,8 @@ The binaries link every module `go.mod` requires.
 | `github.com/santhosh-tekuri/jsonschema/v6` | v6.0.3 | Apache-2.0 | none stated in the upstream `LICENSE` |
 | `github.com/yuin/goldmark` | v1.8.8 | MIT | `Copyright (c) 2019 Yusuke Inuzuka` |
 | `go.yaml.in/yaml/v3` | v3.0.5 | MIT AND Apache-2.0 | `Copyright (c) 2006-2010 Kirill Simonov`, `Copyright (c) 2006-2011 Kirill Simonov`, `Copyright (c) 2011-2019 Canonical Ltd` |
-| `golang.org/x/text` | v0.42.0 | BSD-3-Clause | `Copyright 2009 The Go Authors` |
+| `golang.org/x/net` | v0.65.0 | BSD-3-Clause | `Copyright 2009 The Go Authors` |
+| `golang.org/x/text` | v0.45.0 | BSD-3-Clause | `Copyright 2009 The Go Authors` |
 
 <!-- REUSE-IgnoreEnd -->
 

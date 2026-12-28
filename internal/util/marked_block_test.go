@@ -101,9 +101,38 @@ func TestParseReadmeHTMLRanges(t *testing.T) {
 			t.Fatalf("line %d: %+v", i, line)
 		}
 	}
-	want := ReadmeImage{Source: link, HTML: tag, Last: 7}
+	want := ReadmeImage{Source: link, HTML: tag, Alt: "Release", Destination: "v.png", Last: 7}
 	if images := view[5].Images; len(images) != 1 || images[0] != want {
 		t.Fatalf("images = %+v, want %+v", images, want)
+	}
+}
+
+// TestReadmeHTMLImages checks source offsets independently of decoded attribute values.
+func TestReadmeHTMLImages(t *testing.T) {
+	const prefix = "π <!-- <img src='comment'> --><a title='<img src=fake>'>"
+	const tag = "<IMG title='a > b' ALT='A &amp; B' SRC='a&amp;b' src='other' />"
+	count := 0
+	for start, image := range ReadmeHTMLImages(prefix + tag + "</a></img><img") {
+		count++
+		if start != len(prefix) || image.Source != tag || image.HTML != tag || image.Alt != "A & B" || image.Destination != "a&b" {
+			t.Fatalf("image at %d: %+v", start, image)
+		}
+	}
+	if count != 1 {
+		t.Fatalf("got %d images, want one", count)
+	}
+}
+
+// TestParseReadmeNestedPre distinguishes real tags from quoted and commented text.
+func TestParseReadmeNestedPre(t *testing.T) {
+	lines := []string{
+		"<div title='<pre>'>", "<!-- <pre> -->", "visible",
+		"<PRE", " class='π'>", "  sample  ", "</pre>", "visible", "</div>",
+	}
+	for i, line := range ParseReadme(lines) {
+		if line.Code != (i >= 3 && i <= 6) || line.Original != lines[i] || line.Text != lines[i] {
+			t.Fatalf("line %d: %+v", i, line)
+		}
 	}
 }
 

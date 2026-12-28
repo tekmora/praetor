@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 var (
@@ -16,7 +18,6 @@ var (
 	imgHeightStyleRe   = regexp.MustCompile(`(?i)(?:^|[\s"';])height\s*:\s*([0-9]+)px`)
 	heroWidthPercentRe = regexp.MustCompile(`(?i)(?:width\s*=\s*["']100%["']|width\s*:\s*100%)`)
 	htmlCommentRe      = regexp.MustCompile(`<!--\s*(.*?)\s*-->`)
-	openImageRe        = regexp.MustCompile(`(?i)<img\b[^>]*$`)
 )
 
 func headerTagDelta(s string) int {
@@ -43,17 +44,17 @@ func wrappedHeaderEnd(lines []presentationLine, start, limit int) int {
 // such as images inside a raw HTML layout block.
 func htmlImageEnd(lines []string, start int) int {
 	line := lines[start]
-	if len(line) > 4096 || !openImageRe.MatchString(line) {
+	if len(line) > 4096 || !strings.Contains(strings.ToLower(line), "<img") {
 		return start
 	}
-	end := min(len(lines)-1, start+16)
-	for j := start + 1; j <= end; j++ {
-		before, _, closed := strings.Cut(lines[j], ">")
-		if strings.Contains(before, "<") {
-			return start
+	end := min(len(lines), start+17)
+	for offset, image := range util.ReadmeHTMLImages(strings.Join(lines[start:end], "\n")) {
+		if offset >= len(line) {
+			break
 		}
-		if closed {
-			return j
+		// An unfinished opener must not absorb a tag on a subsequent line.
+		if image.Last > 0 && !strings.Contains(image.Source[len(line)-offset:], "<") {
+			return start + image.Last
 		}
 	}
 	return start

@@ -168,11 +168,11 @@ func withoutGenerated(content string, first, last int, migrate bool) (string, bo
 	if !migrate {
 		return strings.Join(lines, "\n"), false
 	}
-	source := util.ParseReadme(lines)
+	source := util.ParseReadmeRemovingLinks(lines, legacyBadge.MatchString)
 	lines = reduceLegacySections(lines, source)
 	if len(lines) != len(source) {
 		// Removing a section can change both line indexes and list boundaries.
-		source = util.ParseReadme(lines)
+		source = util.ParseReadmeRemovingLinks(lines, legacyBadge.MatchString)
 	}
 	kept, removed := removeLegacyBadges(lines, source)
 	if removed {

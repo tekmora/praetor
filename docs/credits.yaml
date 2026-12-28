@@ -236,6 +236,20 @@ entries:
     use: "Statically linked into every binary"
     paths:
       - "go.mod"
+  - name: "Go HTML tokenizer"
+    url: "https://pkg.go.dev/golang.org/x/net/html"
+    detail: "(`golang.org/x/net` v0.65.0)"
+    section: "shipped"
+    kind: "dependency"
+    relation: "shipped"
+    license: "BSD-3-Clause"
+    notice: "© 2009 The Go Authors"
+    use: "Reads image attributes and protects preformatted examples in READMEs"
+    paths:
+      - "go.mod"
+      - "internal/util/readme_markdown.go"
+    packages:
+      - "go:golang.org/x/net"
   - name: "go-toml v2 (Go TOML parser; pronounced go tee-oh-em-el)"
     url: "https://github.com/pelletier/go-toml"
     detail: "(`github.com/pelletier/go-toml/v2` v2.4.3)"

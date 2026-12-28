@@ -118,6 +118,7 @@ The `adhd-format` skill and `social-text`, which inherits from it, are adapted f
 | Project | Use | Kind and relation | License |
 | :-- | :-- | :-- | :-- |
 | [Go](https://go.dev) standard library and runtime | Statically linked into every binary | dependency, shipped | BSD-3-Clause, © 2009 The Go Authors |
+| [Go HTML tokenizer](https://pkg.go.dev/golang.org/x/net/html) (`golang.org/x/net` v0.65.0) | Reads image attributes and protects preformatted examples in READMEs | dependency, shipped | BSD-3-Clause, © 2009 The Go Authors |
 | [go-toml v2 (Go TOML parser; pronounced go tee-oh-em-el)](https://github.com/pelletier/go-toml) (`github.com/pelletier/go-toml/v2` v2.4.3) | Parses Cargo.toml, pyproject.toml, REUSE.toml and other TOML configuration | dependency, shipped | MIT, © 2021–2023 Thomas Pelletier |
 | [goldmark (Markdown parser for Go, pronounced gold-mark)](https://github.com/yuin/goldmark) (`github.com/yuin/goldmark` v1.8.8) | Distinguishes README examples from the badges and sections Praetor checks or updates | dependency, shipped | MIT, © 2019 Yusuke Inuzuka |
 | [go-yaml v3](https://github.com/yaml/go-yaml) (`go.yaml.in/yaml/v3` v3.0.5) | YAML decoding and encoding; the only Go module the binaries link | dependency, shipped | MIT AND Apache-2.0, MIT for the files ported from libyaml, © 2006–2011 Kirill Simonov; Apache-2.0 for the rest, © 2011–2019 Canonical Ltd |

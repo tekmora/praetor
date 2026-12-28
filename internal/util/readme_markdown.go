@@ -6,13 +6,14 @@ package util
 
 import (
 	"bytes"
-	"regexp"
+	"iter"
 	"sort"
 	"strings"
 
 	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/parser"
 	"github.com/yuin/goldmark/text"
+	"golang.org/x/net/html"
 )
 
 // ReadmeLine retains the original source for exact comparisons. Text masks
@@ -35,29 +36,113 @@ type ReadmeFence struct {
 
 // ReadmeImage records the image destination and its source through line Last
 // (zero-based). The source includes a link whose only child is the image.
-// For a linked HTML image, HTML holds just the tag that supplies its attributes.
+// HTML retains the original image tag alongside its decoded alt and src values.
 type ReadmeImage struct {
-	Source, Destination, HTML string
-	Last                      int
+	Source, Destination, HTML, Alt string
+	Last                           int
 }
 
-var readmeImageTag = regexp.MustCompile(`(?i)^<img(?:\s|/?>)`)
+// ReadmeHTMLImages yields each image's byte offset and original tag. Last is
+// relative to the tag's opening line until placed in the document.
+func ReadmeHTMLImages(source string) iter.Seq2[int, ReadmeImage] {
+	return func(yield func(int, ReadmeImage) bool) {
+		for tag := range readmeHTMLTags(source, "img") {
+			if tag.closing {
+				continue
+			}
+			raw := source[tag.start:tag.end]
+			image := ReadmeImage{
+				Source: raw, HTML: raw, Last: strings.Count(raw, "\n"),
+				Destination: tag.attribute("src"), Alt: tag.attribute("alt"),
+			}
+			if !yield(tag.start, image) {
+				return
+			}
+		}
+	}
+}
+
+type readmeHTMLTag struct {
+	start, end int
+	closing    bool
+	attrs      []html.Attribute
+}
+
+func (tag readmeHTMLTag) attribute(name string) string {
+	for _, attr := range tag.attrs {
+		if attr.Key == name {
+			return attr.Val
+		}
+	}
+	return ""
+}
+
+// readmeHTMLTags yields named tags in source order. Raw lengths must be read
+// before Token normalizes names, newlines and character references.
+func readmeHTMLTags(source, name string) iter.Seq[readmeHTMLTag] {
+	return func(yield func(readmeHTMLTag) bool) {
+		z := html.NewTokenizer(strings.NewReader(source))
+		for pos := 0; pos < len(source); {
+			kind := z.Next()
+			if kind == html.ErrorToken {
+				return
+			}
+			start := pos
+			pos += len(z.Raw())
+			if kind != html.StartTagToken && kind != html.SelfClosingTagToken && kind != html.EndTagToken {
+				continue
+			}
+			token := z.Token()
+			if token.Data == name && !yield(readmeHTMLTag{start, pos, kind == html.EndTagToken, token.Attr}) {
+				return
+			}
+		}
+	}
+}
 
 // readmeSource maps Goldmark byte positions to the original line indexes.
 type readmeSource struct {
-	lines  []ReadmeLine
-	starts []int
-	source string
-	masked []byte
+	lines     []ReadmeLine
+	starts    []int
+	source    string
+	masked    []byte
+	preEnd    int
+	projected []ReadmeLine
 }
 
 // ParseReadme projects Goldmark's source ranges onto the caller's bounded lines.
 // All parser state belongs to this document. The input remains untouched.
 func ParseReadme(lines []string) []ReadmeLine {
+	return parseReadme(lines, nil)
+}
+
+// ParseReadmeRemovingLinks accounts for indented code exposed by replacing
+// standalone links with blank lines. Goldmark measures indentation in context,
+// including list offsets. The projected breaks are conditional until the inline
+// parser reaches each link outside a code span.
+func ParseReadmeRemovingLinks(lines []string, remove func(string) bool) []ReadmeLine {
+	var projected []string
+	for i := 0; i+1 < len(lines); i++ {
+		if !MarkdownIndentedCode(lines[i+1]) || !remove(lines[i]) {
+			continue
+		}
+		if projected == nil {
+			projected = append([]string(nil), lines...)
+		}
+		projected[i] = ""
+	}
+	if projected == nil {
+		return ParseReadme(lines)
+	}
+	return parseReadme(lines, ParseReadme(projected))
+}
+
+func parseReadme(lines []string, projected []ReadmeLine) []ReadmeLine {
 	doc := &readmeSource{
-		lines:  make([]ReadmeLine, len(lines)),
-		starts: make([]int, len(lines)),
-		source: strings.Join(lines, "\n"),
+		lines:     make([]ReadmeLine, len(lines)),
+		starts:    make([]int, len(lines)),
+		source:    strings.Join(lines, "\n"),
+		projected: projected,
 	}
 	doc.masked = []byte(doc.source)
 	for i := 1; i < len(lines); i++ {
@@ -130,13 +215,57 @@ func (b readmeHTMLBlock) Open(parent ast.Node, r text.Reader, pc parser.Context)
 func (b readmeHTMLBlock) Close(node ast.Node, r text.Reader, pc parser.Context) {
 	b.BlockParser.Close(node, r, pc)
 	block, ok := node.(*ast.HTMLBlock)
-	if !ok || block.HTMLBlockType != ast.HTMLBlockType1 {
+	if !ok {
 		return
 	}
-	b.doc.markCodeLines(block.Lines())
-	if block.HasClosure() {
-		b.doc.lines[b.doc.lineAt(block.ClosureLine.Start)].Code = true
+	lines := block.Lines()
+	switch block.HTMLBlockType {
+	case ast.HTMLBlockType1:
+		b.doc.markCodeLines(lines)
+		if block.HasClosure() {
+			b.doc.lines[b.doc.lineAt(block.ClosureLine.Start)].Code = true
+		}
+	case ast.HTMLBlockType6, ast.HTMLBlockType7:
+		b.doc.markNestedPre(lines.At(0).Start, lines.At(lines.Len()-1).Stop)
 	}
+}
+
+// A layout block ends at a blank line even when a nested pre is still open.
+// Follow only that open element beyond the block, skipping the covered bytes
+// when Goldmark later reports another layout block in the same example.
+func (d *readmeSource) markNestedPre(start, end int) {
+	start = max(start, d.preEnd)
+	if start >= end {
+		return
+	}
+	for tag := range readmeHTMLTags(d.source[start:end], "pre") {
+		if tag.closing || start+tag.start < d.preEnd {
+			continue
+		}
+		// Start just after the opener so a comment or quoted attribute crossing a
+		// blank line cannot supply a false closing tag.
+		body := start + tag.end
+		d.preEnd = body + preClosure(d.source[body:])
+		last := d.lineAt(d.preEnd - 1)
+		for i := d.lineAt(start + tag.start); i <= last; i++ {
+			d.lines[i].Code = true
+		}
+	}
+}
+
+func preClosure(source string) int {
+	depth := 1
+	for tag := range readmeHTMLTags(source, "pre") {
+		if tag.closing {
+			depth--
+		} else {
+			depth++
+		}
+		if depth == 0 {
+			return tag.end
+		}
+	}
+	return len(source)
 }
 
 // readmeBlock observes list items and code after Goldmark resolves indentation.
@@ -191,6 +320,9 @@ type readmeInline struct {
 // Parse keeps inline code visible but inert and records images at their opening delimiter.
 func (p readmeInline) Parse(parent ast.Node, r text.Reader, pc parser.Context) ast.Node {
 	_, start := r.Position()
+	if p.doc.projected != nil && p.doc.exposedCode(start.Start) {
+		return nil
+	}
 	node := p.InlineParser.Parse(parent, r, pc)
 	_, end := r.Position()
 	switch n := node.(type) {
@@ -214,6 +346,23 @@ func (p readmeInline) Parse(parent ast.Node, r text.Reader, pc parser.Context) a
 	return node
 }
 
+// A span consumes its contents before the link parser can see the opening
+// bracket. Only a live link makes the following indented run literal, so its
+// backticks cannot mask a later link or change how subsequent spans pair.
+func (d *readmeSource) exposedCode(offset int) bool {
+	i := d.lineAt(offset)
+	if d.lines[i].Code {
+		return true
+	}
+	if offset != d.starts[i] || d.projected[i].Original != "" {
+		return false
+	}
+	for j := i + 1; j < len(d.lines) && d.projected[j].Code && MarkdownIndentedCode(d.projected[j].Original); j++ {
+		d.lines[j].Code = true
+	}
+	return false
+}
+
 // includeImageLink records the full link span for a Markdown or raw HTML image.
 // A label with any other content must remain visible to the prose checks.
 func (d *readmeSource) includeImageLink(link *ast.Link, end int) {
@@ -229,11 +378,12 @@ func (d *readmeSource) includeImageLink(link *ast.Link, end int) {
 	case *ast.RawHTML:
 		segments := image.Segments
 		tag := d.source[segments.At(0).Start:segments.At(segments.Len()-1).Stop]
-		if readmeImageTag.MatchString(tag) {
+		for _, parsed := range ReadmeHTMLImages(tag) {
+			parsed.Source = d.source[link.Pos():end]
+			parsed.Last = d.lineAt(end - 1)
 			line := &d.lines[d.lineAt(link.Pos())]
-			line.Images = append(line.Images, ReadmeImage{
-				Source: d.source[link.Pos():end], HTML: tag, Last: d.lineAt(end - 1),
-			})
+			line.Images = append(line.Images, parsed)
+			break
 		}
 	}
 }

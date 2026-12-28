@@ -36,15 +36,13 @@ var (
 	// Permit one balanced parenthetical label such as (unreleased) in badge URLs.
 	// Match the image alone so its outer link cannot affect classification.
 	imageRe = regexp.MustCompile(`(?i)!\[([^\]]*)\]` +
-		`(?:\(\s*<?((?:[^\s()<>]|\([^\s()<>]*\))+)>?(?:\s+["'][^"']*["'])?\s*\)|\[([^\]]*)\])?|<img\b[^>]*>`)
+		`(?:\(\s*<?((?:[^\s()<>]|\([^\s()<>]*\))+)>?(?:\s+["'][^"']*["'])?\s*\)|\[([^\]]*)\])?`)
 	// imageRefRe allows an empty remainder when the destination follows on the next line.
 	imageRefRe = regexp.MustCompile(`^ {0,3}\[([^\[\]]+)\]:[ \t]*(.*)$`)
 	// refTargetRe requires a complete destination and optional title. A following
 	// image or definition must remain available to the scanner.
 	refTargetRe = regexp.MustCompile(`^(<[^<>\s]+>|(?:[^\s()<>\[\]]|\([^\s()<>]*\))+)` +
 		`(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^()]*\)))?[ \t]*$`)
-	imageSrcRe   = regexp.MustCompile(`(?i)\ssrc\s*=\s*["']?([^\s"'<>]+)`)
-	imageAltRe   = regexp.MustCompile(`(?i)\salt\s*=\s*["']?([^"'>]+)`)
 	badgeStyleRe = regexp.MustCompile(`(?:^|&)style=for-the-badge(?:&|$)`)
 	badgePathRe  = regexp.MustCompile(`(?i)/(?:badge/|github/(?:v/)?)([^/?#-]+)`)
 	layoutTagRe  = regexp.MustCompile(`(?i)</?(?:header|div|p|picture|source|br)\b[^>]*>`)
@@ -239,6 +237,18 @@ func (line *presentationLine) imageMatches(text string) []imageMatch {
 
 // appendFallbackImages confines each fallback match to a gap between parsed images.
 func appendFallbackImages(matches []imageMatch, text string, offset int) []imageMatch {
+	pos := 0
+	if strings.Contains(text, "<") {
+		for start, image := range util.ReadmeHTMLImages(text) {
+			matches = appendMarkdownImages(matches, text[pos:start], offset+pos)
+			pos = start + len(image.Source)
+			matches = append(matches, imageMatch{offset + start, offset + pos, image})
+		}
+	}
+	return appendMarkdownImages(matches, text[pos:], offset+pos)
+}
+
+func appendMarkdownImages(matches []imageMatch, text string, offset int) []imageMatch {
 	for _, pair := range imageRe.FindAllStringIndex(text, -1) {
 		matches = append(matches, imageMatch{start: offset + pair[0], end: offset + pair[1]})
 	}
@@ -256,7 +266,7 @@ func (line *presentationLine) stripImages(text string, refs map[string]string) s
 		if src == "" {
 			continue
 		}
-		if !hasBadgeStyle(src) {
+		if !hasBadgeStyle(src, span.image.HTML != "") {
 			line.figure = true
 		} else if len(line.badges) < 4 {
 			// Four images already prove overflow, even on one line.
@@ -297,12 +307,14 @@ func outerLinkLength(tail string) int {
 	return closeAt + 1
 }
 
-// hasBadgeStyle reports whether an image source query string contains a recognized badge style after
-// stripping fragments and decoding HTML ampersands.
-func hasBadgeStyle(src string) bool {
+// HTML tokenization already decoded character references in the attribute.
+func hasBadgeStyle(src string, decoded bool) bool {
 	target, _, _ := strings.Cut(src, "#")
 	_, query, _ := strings.Cut(target, "?")
-	return badgeStyleRe.MatchString(strings.ReplaceAll(query, "&amp;", "&"))
+	if !decoded {
+		query = strings.ReplaceAll(query, "&amp;", "&")
+	}
+	return badgeStyleRe.MatchString(query)
 }
 
 // imageAttribute returns the first capture of an image pattern, or an empty string on a miss.
@@ -317,10 +329,7 @@ func imageAttribute(re *regexp.Regexp, text string) string {
 // reference-style Markdown images through the refs map.
 func imageSource(image string, parsed util.ReadmeImage, refs map[string]string) (alt, src string) {
 	if parsed.HTML != "" {
-		image = parsed.HTML
-	}
-	if strings.HasPrefix(image, "<") {
-		return imageAttribute(imageAltRe, image), imageAttribute(imageSrcRe, image)
+		return parsed.Alt, parsed.Destination
 	}
 	if parsed.Destination != "" {
 		// A parsed link can surround the image. Only the image supplies the subject.

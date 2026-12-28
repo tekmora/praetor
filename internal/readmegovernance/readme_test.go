@@ -196,6 +196,34 @@ func TestReconcileNegativeRejectsInvalidAndMalformedInputs(t *testing.T) {
 
 const legacyHISS16Badge = "[![HISS-16 Compliant](https://img.shields.io/badge/Standards-HISS--16%20Compliant-brightgreen)](AGENTS.md)"
 
+// TestReconcileExposedBadges checks the first output, including the exact surviving examples.
+func TestReconcileExposedBadges(t *testing.T) {
+	const badge = legacyHISS16Badge + "\n"
+	const example = "    `example\n" + badge + "    end`\n"
+	const literal = "Show `example\n" + badge + "end` here.  \n"
+	const indentedClosing = "Show `example\n" + badge + "    end` here.  \n"
+	for _, tc := range []struct{ name, input, want string }{
+		{"indented opener", badge + example, "    `example\n\n    end`\n"},
+		{"continued prose", badge + "    `start\ntext\n" + badge + "    end`\n", "    `start\ntext\n\n    end`\n"},
+		{"inline example", badge + literal, literal},
+		{"protected break", badge + indentedClosing, indentedClosing},
+		{"new pairing", badge + "    `code\n" + literal, "    `code\n" + literal},
+		{"list continuation", "- Item\n" + badge + example, "- Item\n\n" + example},
+		{"chain", badge + strings.Repeat(example, 32) + literal,
+			strings.Repeat("    `example\n\n    end`\n", 32) + literal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, changed, err := Reconcile(tc.input, State{})
+			if err != nil || !changed || StripBlock(got) != tc.want || !strings.Contains(got, hissBadgeImage) {
+				t.Fatalf("migration = %q, changed=%v err=%v", got, changed, err)
+			}
+			if err := Verify(got, State{}); err != nil {
+				t.Fatalf("first reconciliation did not verify: %v", err)
+			}
+		})
+	}
+}
+
 // TestReconcileLegacyBadgeBeforeCustom checks the block boundary left by migration.
 func TestReconcileLegacyBadgeBeforeCustom(t *testing.T) {
 	const custom = "[![HISS policy](https://img.shields.io/badge/Custom-HISS-blue)](policy.md)  \n"
@@ -614,6 +642,9 @@ func TestReconcilePreformattedExamples(t *testing.T) {
 	for _, body := range []string{
 		"<pre>\n~~~markdown\n" + markers + "~~~\n</pre>\n",
 		"<PRE class=\"sample\">\nπ  \n\n" + markers + legacyHISS16Badge + "\n</PRE>\n",
+		"<div>\n<pre>\n~~~markdown\n" + markers + "~~~\n</pre>\n</div>\n",
+		"<div><PRE title='a > b'>\nπ  \n\n" + markers + legacyHISS16Badge + "\n</PRE></div>\n",
+		"<div><pre>\n<!-- sample\n\n</pre> -->\n" + markers + "</pre></div>\n",
 	} {
 		for _, input := range []string{body, body + previousBlock + "\n"} {
 			got, changed, err := Reconcile(input, State{})
@@ -641,6 +672,7 @@ func TestReconcileFooterDiscovery(t *testing.T) {
 	}{
 		{previousBlock + "\n\n~~~markdown\n", ErrMissing},
 		{previousBlock + "\n\n<pre>\n", ErrMissing},
+		{previousBlock + "\n\n<div><pre>\n", ErrMissing},
 		{previousBlock + "\n\n# Demo\n\n   ~~~\n", ErrMissing},
 		{previousBlock + "\n\n   ```go\n", ErrMissing},
 		{previousBlock + "\n\n~~~\n    ~~~\n", ErrMissing},

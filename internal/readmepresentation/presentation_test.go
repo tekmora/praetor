@@ -177,6 +177,25 @@ func TestTopBadgeSubjectsAndContinuity(t *testing.T) {
 	checkFirstScreen(t, strings.Replace(header, "![Checks]", "    \n\t\n![Checks]", 1), "", 0)
 }
 
+// TestLinkedHTMLBadgeAttributes checks both HTML anchors and Markdown image links.
+func TestLinkedHTMLBadgeAttributes(t *testing.T) {
+	const prefix = testsupport.ReadmeHeader + "## Usage\n\n"
+	for _, image := range []string{
+		`<a href="report"><img alt="Security" title="Previous src=old.png" src="security.png?style=for-the-badge"></a>`,
+		`<a href="report"><IMG title="a > b" SRC='s.png?x=1&amp;style=for-the-badge' /></a>`,
+		"<a href='report'><img title='a > b'\n src='s.png?style=for-the-badge'></a>",
+		`[<img title="Previous src=old.png" src="s.png?style=for-the-badge">](report)`,
+	} {
+		checkFirstScreen(t, prefix+image, RuleIDBadgeBlock, strings.Count(prefix, "\n")+1)
+	}
+	checkFirstScreen(t, prefix+`<a href="report"><img title=" src=s?style=for-the-badge" src="figure.png"></a>`, "", 0)
+	checkFirstScreen(t, prefix+`<img src="figure.png?x=1&amp;amp;style=for-the-badge">`, "", 0)
+	checkFirstScreen(t, prefix+"<img\n<img src='s?style=for-the-badge'>", RuleIDBadgeBlock, strings.Count(prefix, "\n")+2)
+	header := strings.Split(testsupport.ReadmeHeader, "\n")
+	header[4] = `[<img title=" alt=Security" alt="Release" src="v.png?style=for-the-badge">](releases)`
+	checkFirstScreen(t, strings.Join(header, "\n"), "", 0)
+}
+
 // TestBadgeInlineCode keeps visible code beside real badges while ignoring images inside spans.
 func TestBadgeInlineCode(t *testing.T) {
 	const header = testsupport.ReadmeHeader
