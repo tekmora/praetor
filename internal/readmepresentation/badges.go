@@ -29,6 +29,8 @@ type presentationLine struct {
 	isH2     bool
 }
 
+const anchorOpen = `<a(?:\s[^>]*)?>`
+
 var (
 	// Shortcut images omit the destination and use their alt text as the reference label.
 	// Permit one balanced parenthetical label such as (unreleased) in badge URLs.
@@ -45,7 +47,9 @@ var (
 	imageAltRe   = regexp.MustCompile(`(?i)\salt\s*=\s*["']?([^"'>]+)`)
 	badgeStyleRe = regexp.MustCompile(`(?:^|&)style=for-the-badge(?:&|$)`)
 	badgePathRe  = regexp.MustCompile(`(?i)/(?:badge/|github/(?:v/)?)([^/?#-]+)`)
-	layoutTagRe  = regexp.MustCompile(`(?i)</?(?:header|div|p|picture|source|br|a)\b[^>]*>`)
+	layoutTagRe  = regexp.MustCompile(`(?i)</?(?:header|div|p|picture|source|br)\b[^>]*>`)
+	emptyLinkRe  = regexp.MustCompile(`(?i)` + anchorOpen + `\s*</a\s*>`)
+	anchorLineRe = regexp.MustCompile(`(?i)^` + anchorOpen + `$`)
 	htmlComments = util.CommentSyntax{Block: [][2]string{{"<!--", "-->"}}}
 )
 
@@ -64,24 +68,42 @@ func presentationLines(lines []util.ReadmeLine) []presentationLine {
 		view[i].parse(raw, refs)
 		i = view[i].last
 	}
+	stripWrappedImageLinks(view)
 	return view
+}
+
+// stripWrappedImageLinks handles anchors on separate lines. After image removal
+// any intervening prose breaks the pair and keeps the link visible to README-02.
+func stripWrappedImageLinks(lines []presentationLine) {
+	open := -1
+	for i, line := range lines {
+		if line.text == "" {
+			continue
+		}
+		if open >= 0 && strings.EqualFold(line.text, "</a>") {
+			lines[open].text, lines[i].text = "", ""
+		}
+		open = -1
+		if anchorLineRe.MatchString(line.text) {
+			open = i
+		}
+	}
 }
 
 // imageLine joins the lines consumed by a parsed image, its link or an HTML image tag.
 // The opening line owns the finding and the final line sets the header boundary.
 func (line *presentationLine) imageLine(lines []util.ReadmeLine, clean []string, start int) string {
-	raw, end := collectImgLine(clean, start, len(clean)-1)
-	line.last = end
+	line.last = start
 	for i := start; i <= line.last && i < len(lines); i++ {
 		for _, image := range lines[i].Images {
 			line.images = append(line.images, image)
 			line.last = max(line.last, image.Last)
 		}
+		if i == line.last {
+			line.last = htmlImageEnd(clean, i)
+		}
 	}
-	if line.last > end {
-		raw += "\n" + strings.Join(clean[end+1:line.last+1], "\n")
-	}
-	return raw
+	return strings.Join(clean[start:line.last+1], "\n")
 }
 
 // collectImageReferences keeps the first definition for each label. A destination
@@ -185,29 +207,32 @@ func (line *presentationLine) visibleProse(text string, refs map[string]string) 
 	if strings.Contains(text, "![") || strings.Contains(strings.ToLower(text), "<img") {
 		text = line.stripImages(text, refs)
 	}
-	return layoutTagRe.ReplaceAllString(text, "")
+	// Removing an image leaves an empty anchor. Keep links around prose
+	// visible to plainSentence just like Markdown links.
+	text = layoutTagRe.ReplaceAllString(text, "")
+	return emptyLinkRe.ReplaceAllString(text, "")
 }
 
 // imageMatch locates an image in visible prose after comments have been removed.
 type imageMatch struct {
 	start, end int
-	dest       string
+	image      util.ReadmeImage
 }
 
-// imageMatches prefers complete Goldmark images. HTML, unresolved references and
+// imageMatches prefers complete Goldmark images. Unresolved references and
 // images embedded in raw HTML blocks still need the existing source fallback.
 func (line *presentationLine) imageMatches(text string) []imageMatch {
 	var matches []imageMatch
 	pos := 0
 	for _, image := range line.images {
 		offset := strings.Index(text[pos:], image.Source)
-		if offset < 0 || image.Destination == "" {
+		if offset < 0 || (image.Destination == "" && image.HTML == "") {
 			continue
 		}
 		start := pos + offset
 		matches = appendFallbackImages(matches, text[pos:start], pos)
 		pos = start + len(image.Source)
-		matches = append(matches, imageMatch{start, pos, image.Destination})
+		matches = append(matches, imageMatch{start, pos, image})
 	}
 	return appendFallbackImages(matches, text[pos:], pos)
 }
@@ -227,7 +252,7 @@ func (line *presentationLine) stripImages(text string, refs map[string]string) s
 	matches := line.imageMatches(text)
 	for i, span := range matches {
 		start, end := span.start, span.end
-		alt, src := imageSource(text[start:end], span.dest, refs)
+		alt, src := imageSource(text[start:end], span.image, refs)
 		if src == "" {
 			continue
 		}
@@ -290,13 +315,16 @@ func imageAttribute(re *regexp.Regexp, text string) string {
 
 // imageSource returns the alt text and source of a Markdown or HTML image and resolves
 // reference-style Markdown images through the refs map.
-func imageSource(image, destination string, refs map[string]string) (alt, src string) {
+func imageSource(image string, parsed util.ReadmeImage, refs map[string]string) (alt, src string) {
+	if parsed.HTML != "" {
+		image = parsed.HTML
+	}
 	if strings.HasPrefix(image, "<") {
 		return imageAttribute(imageAltRe, image), imageAttribute(imageSrcRe, image)
 	}
-	if destination != "" {
+	if parsed.Destination != "" {
 		// A parsed link can surround the image. Only the image supplies the subject.
-		return imageAttribute(imageRe, image), destination
+		return imageAttribute(imageRe, image), parsed.Destination
 	}
 	m := imageRe.FindStringSubmatch(image)
 	if m[2] != "" {

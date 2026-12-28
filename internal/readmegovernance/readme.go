@@ -122,13 +122,13 @@ func Reconcile(content string, state State) (string, bool, error) {
 	}
 	cleaned, custom := withoutGenerated(content, first, last, true)
 	out := insertManagedBlock(cleaned, renderBlock(state, custom))
-	// The footer must still be discoverable within the scan budget and outside code fences.
+	// The footer must still be discoverable within the scan budget and outside literal blocks.
 	start, _, err := util.FindMarkdownBlock(out, Start, End)
 	if err != nil {
 		return "", false, fmt.Errorf("render README governance markers: %w", err)
 	}
 	if start < 0 {
-		return "", false, fmt.Errorf("README governance markers inside an unclosed code fence: %w", ErrMissing)
+		return "", false, fmt.Errorf("README governance markers inside an unclosed code fence or HTML block: %w", ErrMissing)
 	}
 	out = util.RestoreLineEndings(out, crlf)
 	return out, out != original, nil

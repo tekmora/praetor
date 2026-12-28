@@ -45,6 +45,7 @@ func TestPresentationFirstScreen(t *testing.T) {
 		{"release link around language", intro + "[![Release](https://img.shields.io/badge/Python-3.14-blue?style=for-the-badge)](releases)" + checks + licence, RuleIDBadgeBlock, 3},
 		{"project release", intro + "[![Release](https://img.shields.io/github/v/release/acme/widgets?style=for-the-badge)](releases)" + checks + licence, "", 0},
 		{"linked html", intro + version + checks + "<a href=\"/LICENSE\">" + licence + "</a>", "", 0},
+		{"wrapped licence", intro + version + checks + "\n<a href=\"/LICENSE\">\n" + licence + "\n</a>", "", 0},
 		{"banner below title", "# Tools\n<img src='banner.png' height='120'>\nBuild tools.\n" + badges, "", 0},
 		{"linked banner", "[![Banner](header.png)](home)\n" + intro + badges, "", 0},
 		{"html", "<header>\n<h1>Tools</h1>\n<p>Build tools.</p>\n<p>" + badges + "</p>\n</header>", "", 0},
@@ -94,6 +95,25 @@ func TestTaglineListItems(t *testing.T) {
 	}
 }
 
+// TestTaglineHTMLLinks distinguishes linked prose from layout and image links.
+func TestTaglineHTMLLinks(t *testing.T) {
+	const sentence = "Widgets builds small tools."
+	for _, linked := range []string{
+		`<a href="docs/">` + sentence + "</a>",
+		`Widgets builds <a href="docs/">small tools</a>.`,
+		`<p><A href="docs/">` + sentence + "</A></p>",
+		"<a href=\"docs/\">\n" + sentence + "\n</a>",
+	} {
+		checkFirstScreen(t, strings.Replace(testsupport.ReadmeHeader, sentence, linked, 1), RuleIDTagline, 3)
+	}
+	for _, plain := range []string{
+		"<p>" + sentence + "</p>",
+		`<a href="docs/"><img src="banner.png"></a>` + "\n" + sentence,
+	} {
+		checkFirstScreen(t, strings.Replace(testsupport.ReadmeHeader, sentence, plain, 1), "", 0)
+	}
+}
+
 // TestMultilineBadgeLinks keeps the enclosing link separate from visible prose.
 func TestMultilineBadgeLinks(t *testing.T) {
 	for _, target := range []string{"(\n  releases)", "(releases\n  \"Release notes\")", "(\n  releases\n)"} {
@@ -122,11 +142,18 @@ func TestTopBadgeLinkParentheses(t *testing.T) {
 	html[4] = `[<img alt="Release" src="v.png?style=for-the-badge">](releases)`
 	htmlHeader := strings.Join(html, "\n")
 	checkFirstScreen(t, strings.Replace(htmlHeader, "<img alt", "<img\n    alt", 1), "", 0)
+	multiline := strings.Replace(htmlHeader, "(releases)", "(\n  releases)", 1)
+	checkFirstScreen(t, strings.Replace(multiline, "<img alt", "<IMG\n    alt", 1), "", 0)
+	checkFirstScreen(t, strings.Replace(multiline, ">]", "> notes]", 1), RuleIDBadgeBlock, 5)
 	for _, tc := range []struct {
 		target, rule string
 		line         int
 	}{
 		{"(releases)", "", 0},
+		{"(\n  releases)", "", 0},
+		{"(releases\n  \"Release notes\")", "", 0},
+		{"(\n  releases", RuleIDBadgeBlock, 5},
+		{"(\n  releases) notes", RuleIDBadgeBlock, 5},
 		{"(docs/Releases_(stable).md)", "", 0},
 		{"(docs/Releases_(stable).md", RuleIDBadgeBlock, 5},
 		{"(docs/Releases_(stable).md) notes", RuleIDBadgeBlock, 5},

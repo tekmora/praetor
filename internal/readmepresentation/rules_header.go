@@ -39,30 +39,24 @@ func wrappedHeaderEnd(lines []presentationLine, start, limit int) int {
 	return limit - 1
 }
 
-// collectImgLine returns a possibly joined HTML image tag starting at start by appending following
-// lines until a closing angle bracket, the header end, or sixteen extra lines.
-func collectImgLine(lines []string, start, headerEnd int) (string, int) {
+// htmlImageEnd bounds the lookahead for tags without a parsed image span,
+// such as images inside a raw HTML layout block.
+func htmlImageEnd(lines []string, start int) int {
 	line := lines[start]
 	if len(line) > 4096 || !openImageRe.MatchString(line) {
-		return line, start
+		return start
 	}
-	var b strings.Builder
-	b.WriteString(line)
-	end := min(headerEnd, min(len(lines)-1, start+16))
-	j := start
-	for j < end {
-		j++
-		b.WriteByte(' ')
-		b.WriteString(lines[j])
+	end := min(len(lines)-1, start+16)
+	for j := start + 1; j <= end; j++ {
 		before, _, closed := strings.Cut(lines[j], ">")
 		if strings.Contains(before, "<") {
-			return line, start
+			return start
 		}
 		if closed {
-			return b.String(), j
+			return j
 		}
 	}
-	return line, start
+	return start
 }
 
 // checkHeroBanner reports a finding when an HTML image in the header range declares a height above

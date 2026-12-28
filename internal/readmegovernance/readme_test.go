@@ -608,8 +608,27 @@ func TestReconcileListExamples(t *testing.T) {
 	}
 }
 
+// TestReconcilePreformattedExamples keeps literal markers separate from a real footer.
+func TestReconcilePreformattedExamples(t *testing.T) {
+	const markers = Start + "\nKeep this example.\n" + End + "\n"
+	for _, body := range []string{
+		"<pre>\n~~~markdown\n" + markers + "~~~\n</pre>\n",
+		"<PRE class=\"sample\">\nπ  \n\n" + markers + legacyHISS16Badge + "\n</PRE>\n",
+	} {
+		for _, input := range []string{body, body + previousBlock + "\n"} {
+			got, changed, err := Reconcile(input, State{})
+			if err != nil || !changed || StripBlock(got) != body {
+				t.Fatalf("adopting %q: got %q, changed=%v err=%v", input, got, changed, err)
+			}
+			if err := Verify(got, State{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
 // TestReconcileFooterDiscovery preserves quoted markers and rejects a footer that
-// the next reconciliation could not find outside a fence or within the line budget.
+// the next reconciliation could not find outside a literal block or within the line budget.
 func TestReconcileFooterDiscovery(t *testing.T) {
 	const example = "# Demo\n\n~~~markdown\n" + Start + "\n" + End + "\n~~~\n"
 	got, _, err := Reconcile(previousBlock+"\n\n"+example, State{})
@@ -621,6 +640,7 @@ func TestReconcileFooterDiscovery(t *testing.T) {
 		want  error
 	}{
 		{previousBlock + "\n\n~~~markdown\n", ErrMissing},
+		{previousBlock + "\n\n<pre>\n", ErrMissing},
 		{previousBlock + "\n\n# Demo\n\n   ~~~\n", ErrMissing},
 		{previousBlock + "\n\n   ```go\n", ErrMissing},
 		{previousBlock + "\n\n~~~\n    ~~~\n", ErrMissing},

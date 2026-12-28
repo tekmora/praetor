@@ -89,6 +89,24 @@ func TestParseReadmeSource(t *testing.T) {
 	}
 }
 
+// TestParseReadmeHTMLRanges checks the closing line and both nested byte ranges.
+func TestParseReadmeHTMLRanges(t *testing.T) {
+	const tag = "<IMG\n  alt='Release' src='v.png'>"
+	const link = "[" + tag + "](\n  releases)"
+	const content = "<pre>\n" + testBlockStart + "\n</pre>\n" + testBlockEnd + "\n\nπ " + link + " tail"
+	lines := strings.Split(content, "\n")
+	view := ParseReadme(lines)
+	for i, line := range view {
+		if line.Code != (i < 3) || line.Original != lines[i] || line.Text != lines[i] {
+			t.Fatalf("line %d: %+v", i, line)
+		}
+	}
+	want := ReadmeImage{Source: link, HTML: tag, Last: 7}
+	if images := view[5].Images; len(images) != 1 || images[0] != want {
+		t.Fatalf("images = %+v, want %+v", images, want)
+	}
+}
+
 // TestParseReadmeBoundary covers an empty input, literal images and an open fence at EOF.
 func TestParseReadmeBoundary(t *testing.T) {
 	if got := ParseReadme(nil); len(got) != 0 {

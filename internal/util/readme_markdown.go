@@ -6,6 +6,7 @@ package util
 
 import (
 	"bytes"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -34,10 +35,13 @@ type ReadmeFence struct {
 
 // ReadmeImage records the image destination and its source through line Last
 // (zero-based). The source includes a link whose only child is the image.
+// For a linked HTML image, HTML holds just the tag that supplies its attributes.
 type ReadmeImage struct {
-	Source, Destination string
-	Last                int
+	Source, Destination, HTML string
+	Last                      int
 }
+
+var readmeImageTag = regexp.MustCompile(`(?i)^<img(?:\s|/?>)`)
 
 // readmeSource maps Goldmark byte positions to the original line indexes.
 type readmeSource struct {
@@ -81,7 +85,7 @@ func (d *readmeSource) parse() {
 		case parser.NewListItemParser():
 			blocks[i].Value = readmeBlock{parser.NewListItemParser(), d}
 		case parser.NewHTMLBlockParser():
-			blocks[i].Value = readmeHTMLBlock{parser.NewHTMLBlockParser()}
+			blocks[i].Value = readmeHTMLBlock{parser.NewHTMLBlockParser(), d}
 		}
 	}
 	inlines := parser.DefaultInlineParsers()
@@ -105,7 +109,10 @@ func (d *readmeSource) lineAt(offset int) int {
 
 // readmeHTMLBlock lets the inline parser see a comment opener after a soft
 // break. Otherwise a line beginning with <!-- can interrupt a paired code span.
-type readmeHTMLBlock struct{ parser.BlockParser }
+type readmeHTMLBlock struct {
+	parser.BlockParser
+	doc *readmeSource
+}
 
 // Open defers only paragraph-continuation comments to the inline parsers.
 func (b readmeHTMLBlock) Open(parent ast.Node, r text.Reader, pc parser.Context) (ast.Node, parser.State) {
@@ -116,6 +123,20 @@ func (b readmeHTMLBlock) Open(parent ast.Node, r text.Reader, pc parser.Context)
 		}
 	}
 	return b.BlockParser.Open(parent, r, pc)
+}
+
+// Close protects literal HTML blocks such as <pre>. Goldmark stores their
+// closing line separately. Comments and layout blocks remain visible.
+func (b readmeHTMLBlock) Close(node ast.Node, r text.Reader, pc parser.Context) {
+	b.BlockParser.Close(node, r, pc)
+	block, ok := node.(*ast.HTMLBlock)
+	if !ok || block.HTMLBlockType != ast.HTMLBlockType1 {
+		return
+	}
+	b.doc.markCodeLines(block.Lines())
+	if block.HasClosure() {
+		b.doc.lines[b.doc.lineAt(block.ClosureLine.Start)].Code = true
+	}
 }
 
 // readmeBlock observes list items and code after Goldmark resolves indentation.
@@ -152,8 +173,12 @@ func (b readmeBlock) Close(node ast.Node, r text.Reader, pc parser.Context) {
 		open.Fence.Language = MarkdownFenceLanguage(string(fence.Language(r.Source())), "")
 		open.Fence.Lines = segments.Len()
 	}
+	b.doc.markCodeLines(segments)
+}
+
+func (d *readmeSource) markCodeLines(segments *text.Segments) {
 	for i := 0; i < segments.Len(); i++ {
-		b.doc.lines[b.doc.lineAt(segments.At(i).Start)].Code = true
+		d.lines[d.lineAt(segments.At(i).Start)].Code = true
 	}
 }
 
@@ -189,17 +214,28 @@ func (p readmeInline) Parse(parent ast.Node, r text.Reader, pc parser.Context) a
 	return node
 }
 
-// includeImageLink extends the just-parsed image through its enclosing link.
+// includeImageLink records the full link span for a Markdown or raw HTML image.
 // A label with any other content must remain visible to the prose checks.
 func (d *readmeSource) includeImageLink(link *ast.Link, end int) {
-	image, ok := link.FirstChild().(*ast.Image)
-	if !ok || link.ChildCount() != 1 {
+	if link.ChildCount() != 1 {
 		return
 	}
-	images := d.lines[d.lineAt(image.Pos())].Images
-	last := &images[len(images)-1]
-	last.Source = d.source[link.Pos():end]
-	last.Last = d.lineAt(end - 1)
+	switch image := link.FirstChild().(type) {
+	case *ast.Image:
+		images := d.lines[d.lineAt(image.Pos())].Images
+		last := &images[len(images)-1]
+		last.Source = d.source[link.Pos():end]
+		last.Last = d.lineAt(end - 1)
+	case *ast.RawHTML:
+		segments := image.Segments
+		tag := d.source[segments.At(0).Start:segments.At(segments.Len()-1).Stop]
+		if readmeImageTag.MatchString(tag) {
+			line := &d.lines[d.lineAt(link.Pos())]
+			line.Images = append(line.Images, ReadmeImage{
+				Source: d.source[link.Pos():end], HTML: tag, Last: d.lineAt(end - 1),
+			})
+		}
+	}
 }
 
 // CloseBlock forwards the link parser's cleanup of unresolved labels.
