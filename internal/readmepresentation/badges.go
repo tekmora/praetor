@@ -15,21 +15,20 @@ import (
 // Keep source indexes even when a fence, a comment or a multiline image
 // occupies several lines. README-03 shares this view with README-01 and -02.
 type presentationLine struct {
-	raw      string
-	text     string
-	heading  string
-	last     int
-	group    int
-	badges   []int
-	images   []util.ReadmeImage
-	figure   bool
-	code     bool
-	listItem bool
-	managed  bool
-	isH2     bool
+	raw       string
+	text      string
+	heading   string
+	last      int
+	group     int
+	badges    []int
+	images    []util.ReadmeImage
+	figure    bool
+	code      bool
+	paragraph int
+	pTags     int
+	managed   bool
+	isH2      bool
 }
-
-const anchorOpen = `<a(?:\s[^>]*)?>`
 
 var (
 	// Shortcut images omit the destination and use their alt text as the reference label.
@@ -45,9 +44,6 @@ var (
 		`(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^()]*\)))?[ \t]*$`)
 	badgeStyleRe = regexp.MustCompile(`(?:^|&)style=for-the-badge(?:&|$)`)
 	badgePathRe  = regexp.MustCompile(`(?i)/(?:badge/|github/(?:v/)?)([^/?#-]+)`)
-	layoutTagRe  = regexp.MustCompile(`(?i)</?(?:header|div|p|picture|source|br)\b[^>]*>`)
-	emptyLinkRe  = regexp.MustCompile(`(?i)` + anchorOpen + `\s*</a\s*>`)
-	anchorLineRe = regexp.MustCompile(`(?i)^` + anchorOpen + `$`)
 	htmlComments = util.CommentSyntax{Block: [][2]string{{"<!--", "-->"}}}
 )
 
@@ -66,26 +62,49 @@ func presentationLines(lines []util.ReadmeLine) []presentationLine {
 		view[i].parse(raw, refs)
 		i = view[i].last
 	}
-	stripWrappedImageLinks(view)
+	stripEmptyAnchors(view, clean)
 	return view
 }
 
-// stripWrappedImageLinks handles anchors on separate lines. After image removal
-// any intervening prose breaks the pair and keeps the link visible to README-02.
-func stripWrappedImageLinks(lines []presentationLine) {
-	open := -1
+// stripEmptyAnchors pairs tags after image removal, including openers and
+// closing tags split across lines. Keep linked prose and unmatched tags.
+func stripEmptyAnchors(lines []presentationLine, scratch []string) {
+	hasTags := false
 	for i, line := range lines {
-		if line.text == "" {
+		scratch[i] = line.text
+		hasTags = hasTags || strings.Contains(line.text, "<")
+	}
+	if !hasTags {
+		return
+	}
+	text := maskEmptyAnchors(strings.Join(scratch, "\n"))
+	start := 0
+	for i := range lines {
+		end := start + len(lines[i].text)
+		lines[i].text = strings.TrimSpace(text[start:end])
+		start = end + 1
+	}
+}
+
+func maskEmptyAnchors(source string) string {
+	var open util.ReadmeHTMLTag
+	masked := []byte(source)
+	for tag := range util.ReadmeHTMLTags(source) {
+		if tag.Name != "a" {
 			continue
 		}
-		if open >= 0 && strings.EqualFold(line.text, "</a>") {
-			lines[open].text, lines[i].text = "", ""
+		if !tag.Closing {
+			open = tag
+			continue
 		}
-		open = -1
-		if anchorLineRe.MatchString(line.text) {
-			open = i
+		if open.End > 0 && strings.TrimSpace(source[open.End:tag.Start]) == "" {
+			for i := open.Start; i < tag.End; i++ {
+				masked[i] = ' '
+			}
 		}
+		open = util.ReadmeHTMLTag{}
 	}
+	return string(masked)
 }
 
 // imageLine joins the lines consumed by a parsed image, its link or an HTML image tag.
@@ -134,10 +153,10 @@ func collectImageReferences(lines []string) map[string]string {
 
 // source keeps code blocks out of comment state and records live control comments.
 func (line *presentationLine) source(source util.ReadmeLine, comment string) (string, string) {
-	line.listItem = source.ListItem
-	raw := source.Text
-	if source.Code {
-		line.code = true
+	line.paragraph = source.Paragraph
+	line.code = source.Code
+	raw := source.VisibleText()
+	if raw == "" {
 		return "", comment
 	}
 	if comment == "" {
@@ -145,7 +164,7 @@ func (line *presentationLine) source(source util.ReadmeLine, comment string) (st
 			return raw, ""
 		}
 		line.group, _ = parseBadgeGroup(stripInlineCode(raw))
-		line.managed = strings.TrimSpace(raw) == readmegovernance.Start
+		line.managed = !source.Code && strings.TrimSpace(raw) == readmegovernance.Start
 	}
 	return presentationText(raw, comment)
 }
@@ -205,10 +224,26 @@ func (line *presentationLine) visibleProse(text string, refs map[string]string) 
 	if strings.Contains(text, "![") || strings.Contains(strings.ToLower(text), "<img") {
 		text = line.stripImages(text, refs)
 	}
-	// Removing an image leaves an empty anchor. Keep links around prose
-	// visible to plainSentence just like Markdown links.
-	text = layoutTagRe.ReplaceAllString(text, "")
-	return emptyLinkRe.ReplaceAllString(text, "")
+	if !strings.Contains(text, "<") {
+		return text
+	}
+	var visible strings.Builder
+	pos := 0
+	for tag := range util.ReadmeHTMLTags(text) {
+		switch tag.Name {
+		case "p":
+			if !tag.Closing {
+				line.pTags++
+			}
+		case "header", "div", "picture", "source", "br":
+		default:
+			continue
+		}
+		visible.WriteString(text[pos:tag.Start])
+		pos = tag.End
+	}
+	visible.WriteString(text[pos:])
+	return visible.String()
 }
 
 // imageMatch locates an image in visible prose after comments have been removed.

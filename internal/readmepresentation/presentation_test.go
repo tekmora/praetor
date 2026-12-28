@@ -83,6 +83,28 @@ func TestPresentationFirstScreen(t *testing.T) {
 	checkFooterBadges(t, body, extra)
 }
 
+// TestTaglineParagraph allows a soft wrap only within one opening paragraph.
+func TestTaglineParagraph(t *testing.T) {
+	const sentence = "Widgets builds small tools."
+	for _, split := range []string{
+		"Widgets builds\n\n### small tools.",
+		"Widgets builds\n### small tools.",
+		"Widgets builds\n\nsmall tools.",
+		"Widgets builds\n\n> small tools.",
+		"Widgets builds\n\n---\n\nsmall tools.",
+		"Widgets builds\nsmall tools.\n===",
+		"<p>Widgets builds</p>\n<p>small tools.</p>",
+		"<p>Widgets builds</p><p>small tools.</p>",
+	} {
+		checkFirstScreen(t, strings.Replace(testsupport.ReadmeHeader, sentence, split, 1), RuleIDTagline, 3)
+	}
+	paragraphs := "<p>\nWidgets builds\n</p>\n<p>\nsmall tools.\n</p>"
+	checkFirstScreen(t, strings.Replace(testsupport.ReadmeHeader, sentence, paragraphs, 1), RuleIDTagline, 4)
+	for _, wrapped := range []string{"Widgets builds\nsmall tools.", "Widgets builds\n#1 tools.", "<p>Widgets builds\nsmall tools.</p>"} {
+		checkFirstScreen(t, strings.Replace(testsupport.ReadmeHeader, sentence, wrapped, 1), "", 0)
+	}
+}
+
 // TestTaglineListItems distinguishes list markers from punctuation in prose.
 func TestTaglineListItems(t *testing.T) {
 	const sentence = "Widgets builds small tools."
@@ -175,6 +197,43 @@ func TestTopBadgeSubjectsAndContinuity(t *testing.T) {
 		checkFirstScreen(t, split, RuleIDBadgeBlock, 5)
 	}
 	checkFirstScreen(t, strings.Replace(header, "![Checks]", "    \n\t\n![Checks]", 1), "", 0)
+}
+
+// TestBadgePreformattedRanges counts images outside each literal span on its source line.
+func TestBadgePreformattedRanges(t *testing.T) {
+	const prefix = testsupport.ReadmeHeader + "## Usage\n\n"
+	const badge = `<img src="security.svg?style=for-the-badge">`
+	for _, example := range []string{
+		"<pre>demo</pre>",
+		"<PRE title='a > b'>\n" + badge + "\n</PRE>",
+		"<div><pre>\n\n" + badge + "\n</pre></div>",
+		"<pre><!-- </pre> -->" + badge + "</pre>",
+		"<pre>demo</pre><pre>" + badge + "</pre>",
+		"Example <pre>" + badge + "</pre>",
+	} {
+		checkFirstScreen(t, prefix+example, "", 0)
+		checkFirstScreen(t, prefix+example+badge, RuleIDBadgeBlock, strings.Count(prefix+example, "\n")+1)
+	}
+	checkFirstScreen(t, prefix+"<div>"+badge+"<pre>demo</pre></div>", RuleIDBadgeBlock, strings.Count(prefix, "\n")+1)
+}
+
+// TestBadgeAnchorRanges keeps prose visible even when the opener contains a quoted delimiter.
+func TestBadgeAnchorRanges(t *testing.T) {
+	const open = `<a href="ci" title="a > b">`
+	const image = `<img alt="Checks" src="ci.svg?style=for-the-badge">`
+	lines := strings.Split(testsupport.ReadmeHeader, "\n")
+	for _, linked := range []string{
+		open + image + "</a>",
+		open + "\n" + image + "\n</a>",
+		"<A title='π > β'\n href='ci'>" + image + "</A>",
+	} {
+		lines[5] = linked
+		checkFirstScreen(t, strings.Join(lines, "\n"), "", 0)
+	}
+	for _, linked := range []string{open + image + " notes</a>", open + image, open + image + "</a> notes"} {
+		lines[5] = linked
+		checkFirstScreen(t, strings.Join(lines, "\n"), RuleIDBadgeBlock, 6)
+	}
 }
 
 // TestLinkedHTMLBadgeAttributes checks both HTML anchors and Markdown image links.

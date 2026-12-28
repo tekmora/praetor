@@ -17,14 +17,25 @@ import (
 )
 
 // ReadmeLine retains the original source for exact comparisons. Text masks
-// markup in inline code at the same byte offsets for structural checks.
+// inline markup and preformatted spans on mixed lines at the same byte offsets.
+// Code protects whole lines, including mixed lines, from destructive rewrites.
+// Paragraph identifies a top-level paragraph or HTML layout block, zero otherwise.
 type ReadmeLine struct {
-	Original string
-	Text     string
-	Code     bool
-	ListItem bool
-	Fence    *ReadmeFence
-	Images   []ReadmeImage
+	Original  string
+	Text      string
+	Code      bool
+	Paragraph int
+	Fence     *ReadmeFence
+	Images    []ReadmeImage
+	mixed     bool
+}
+
+// VisibleText exposes only the nonliteral parts of a protected line.
+func (line ReadmeLine) VisibleText() string {
+	if line.Code && !line.mixed {
+		return ""
+	}
+	return line.Text
 }
 
 // ReadmeFence describes a fence on its opening line. Lines excludes delimiters.
@@ -46,29 +57,31 @@ type ReadmeImage struct {
 // relative to the tag's opening line until placed in the document.
 func ReadmeHTMLImages(source string) iter.Seq2[int, ReadmeImage] {
 	return func(yield func(int, ReadmeImage) bool) {
-		for tag := range readmeHTMLTags(source, "img") {
-			if tag.closing {
+		for tag := range ReadmeHTMLTags(source) {
+			if tag.Name != "img" || tag.Closing {
 				continue
 			}
-			raw := source[tag.start:tag.end]
+			raw := source[tag.Start:tag.End]
 			image := ReadmeImage{
 				Source: raw, HTML: raw, Last: strings.Count(raw, "\n"),
 				Destination: tag.attribute("src"), Alt: tag.attribute("alt"),
 			}
-			if !yield(tag.start, image) {
+			if !yield(tag.Start, image) {
 				return
 			}
 		}
 	}
 }
 
-type readmeHTMLTag struct {
-	start, end int
-	closing    bool
+// ReadmeHTMLTag identifies a tag by its normalized name and original byte range.
+type ReadmeHTMLTag struct {
+	Start, End int
+	Name       string
+	Closing    bool
 	attrs      []html.Attribute
 }
 
-func (tag readmeHTMLTag) attribute(name string) string {
+func (tag ReadmeHTMLTag) attribute(name string) string {
 	for _, attr := range tag.attrs {
 		if attr.Key == name {
 			return attr.Val
@@ -77,10 +90,10 @@ func (tag readmeHTMLTag) attribute(name string) string {
 	return ""
 }
 
-// readmeHTMLTags yields named tags in source order. Raw lengths must be read
+// ReadmeHTMLTags yields tags in source order. Raw lengths must be read
 // before Token normalizes names, newlines and character references.
-func readmeHTMLTags(source, name string) iter.Seq[readmeHTMLTag] {
-	return func(yield func(readmeHTMLTag) bool) {
+func ReadmeHTMLTags(source string) iter.Seq[ReadmeHTMLTag] {
+	return func(yield func(ReadmeHTMLTag) bool) {
 		z := html.NewTokenizer(strings.NewReader(source))
 		for pos := 0; pos < len(source); {
 			kind := z.Next()
@@ -93,7 +106,7 @@ func readmeHTMLTags(source, name string) iter.Seq[readmeHTMLTag] {
 				continue
 			}
 			token := z.Token()
-			if token.Data == name && !yield(readmeHTMLTag{start, pos, kind == html.EndTagToken, token.Attr}) {
+			if !yield(ReadmeHTMLTag{start, pos, token.Data, kind == html.EndTagToken, token.Attr}) {
 				return
 			}
 		}
@@ -106,7 +119,7 @@ type readmeSource struct {
 	starts    []int
 	source    string
 	masked    []byte
-	preEnd    int
+	html      []text.Segment
 	projected []ReadmeLine
 }
 
@@ -149,10 +162,15 @@ func parseReadme(lines []string, projected []ReadmeLine) []ReadmeLine {
 		doc.starts[i] = doc.starts[i-1] + len(lines[i-1]) + 1
 	}
 	doc.parse()
+	doc.maskPreformatted()
 	masked := string(doc.masked)
 	for i, start := range doc.starts {
-		doc.lines[i].Original = lines[i]
-		doc.lines[i].Text = masked[start : start+len(lines[i])]
+		line := &doc.lines[i]
+		line.Original = lines[i]
+		line.Text = masked[start : start+len(lines[i])]
+		if line.mixed && strings.TrimSpace(line.Text) == "" {
+			line.Text, line.mixed = line.Original, false
+		}
 	}
 	return doc.lines
 }
@@ -167,8 +185,6 @@ func (d *readmeSource) parse() {
 			blocks[i].Value = readmeBlock{parser.NewCodeBlockParser(), d}
 		case parser.NewFencedCodeBlockParser():
 			blocks[i].Value = readmeBlock{parser.NewFencedCodeBlockParser(), d}
-		case parser.NewListItemParser():
-			blocks[i].Value = readmeBlock{parser.NewListItemParser(), d}
 		case parser.NewHTMLBlockParser():
 			blocks[i].Value = readmeHTMLBlock{parser.NewHTMLBlockParser(), d}
 		}
@@ -180,11 +196,35 @@ func (d *readmeSource) parse() {
 			inlines[i].Value = readmeInline{parser.NewLinkParser(), d}
 		case parser.NewCodeSpanParser():
 			inlines[i].Value = readmeInline{parser.NewCodeSpanParser(), d}
+		case parser.NewRawHTMLParser():
+			inlines[i].Value = readmeInline{parser.NewRawHTMLParser(), d}
 		}
 	}
 	p := parser.NewParser(parser.WithBlockParsers(blocks...), parser.WithInlineParsers(inlines...),
 		parser.WithParagraphTransformers(parser.DefaultParagraphTransformers()...))
-	p.Parse(text.NewReader([]byte(d.source)))
+	root := p.Parse(text.NewReader([]byte(d.source)))
+	block := root.FirstChild()
+	for id := 1; id <= root.ChildCount(); id++ {
+		d.markParagraph(block, id)
+		block = block.NextSibling()
+	}
+}
+
+// Only direct children can provide opening prose. A list or quote may itself
+// contain paragraphs, and a setext heading may have started as one.
+func (d *readmeSource) markParagraph(block ast.Node, id int) {
+	if !ast.IsParagraph(block) && !readmeLayout(block) {
+		return
+	}
+	lines := block.Lines()
+	for i := 0; i < lines.Len(); i++ {
+		d.lines[d.lineAt(lines.At(i).Start)].Paragraph = id
+	}
+}
+
+func readmeLayout(block ast.Node) bool {
+	layout, ok := block.(*ast.HTMLBlock)
+	return ok && (layout.HTMLBlockType == ast.HTMLBlockType6 || layout.HTMLBlockType == ast.HTMLBlockType7)
 }
 
 // lineAt returns the line containing a byte in the source.
@@ -210,65 +250,80 @@ func (b readmeHTMLBlock) Open(parent ast.Node, r text.Reader, pc parser.Context)
 	return b.BlockParser.Open(parent, r, pc)
 }
 
-// Close protects literal HTML blocks such as <pre>. Goldmark stores their
-// closing line separately. Comments and layout blocks remain visible.
+// Close includes the separately stored closure line in the tokenizer's input.
 func (b readmeHTMLBlock) Close(node ast.Node, r text.Reader, pc parser.Context) {
 	b.BlockParser.Close(node, r, pc)
 	block, ok := node.(*ast.HTMLBlock)
 	if !ok {
 		return
 	}
-	lines := block.Lines()
-	switch block.HTMLBlockType {
-	case ast.HTMLBlockType1:
-		b.doc.markCodeLines(lines)
+	if block.HTMLBlockType == ast.HTMLBlockType1 || readmeLayout(block) {
+		lines := block.Lines()
+		end := lines.At(lines.Len() - 1).Stop
 		if block.HasClosure() {
-			b.doc.lines[b.doc.lineAt(block.ClosureLine.Start)].Code = true
+			end = block.ClosureLine.Stop
 		}
-	case ast.HTMLBlockType6, ast.HTMLBlockType7:
-		b.doc.markNestedPre(lines.At(0).Start, lines.At(lines.Len()-1).Stop)
+		first := lines.At(0)
+		b.doc.html = append(b.doc.html, first.WithStop(end))
 	}
 }
 
-// A layout block ends at a blank line even when a nested pre is still open.
-// Follow only that open element beyond the block, skipping the covered bytes
-// when Goldmark later reports another layout block in the same example.
-func (d *readmeSource) markNestedPre(start, end int) {
-	start = max(start, d.preEnd)
-	if start >= end {
-		return
-	}
-	for tag := range readmeHTMLTags(d.source[start:end], "pre") {
-		if tag.closing || start+tag.start < d.preEnd {
+// Goldmark parses blocks before inlines. Visit their HTML in source order so
+// a literal element crossing a blank line protects all intervening blocks.
+func (d *readmeSource) maskPreformatted() {
+	sort.Slice(d.html, func(i, j int) bool { return d.html[i].Start < d.html[j].Start })
+	end := 0
+	for _, span := range d.html {
+		if span.Stop <= end {
 			continue
 		}
-		// Start just after the opener so a comment or quoted attribute crossing a
-		// blank line cannot supply a false closing tag.
-		body := start + tag.end
-		d.preEnd = body + preClosure(d.source[body:])
-		last := d.lineAt(d.preEnd - 1)
-		for i := d.lineAt(start + tag.start); i <= last; i++ {
-			d.lines[i].Code = true
+		start := max(end, span.Start)
+		for tag := range ReadmeHTMLTags(d.source[start:span.Stop]) {
+			open := start + tag.Start
+			if open < end || tag.Closing || !literalElement(tag.Name) {
+				continue
+			}
+			end = open + literalEnd(d.source[open:], tag.Name)
+			d.maskLiteral(open, end)
 		}
 	}
 }
 
-func preClosure(source string) int {
-	depth := 1
-	for tag := range readmeHTMLTags(source, "pre") {
-		if tag.closing {
-			depth--
-		} else {
-			depth++
+// Start at the opener to preserve raw-text tokenizer state. Only a confirmed
+// literal element can extend the scan beyond its Goldmark block.
+func literalEnd(source, name string) int {
+	depth := 0
+	for tag := range ReadmeHTMLTags(source) {
+		if tag.Name != name {
+			continue
 		}
+		if !tag.Closing {
+			depth++
+			continue
+		}
+		depth--
 		if depth == 0 {
-			return tag.end
+			return tag.End
 		}
 	}
 	return len(source)
 }
 
-// readmeBlock observes list items and code after Goldmark resolves indentation.
+func literalElement(name string) bool {
+	return name == "pre" || name == "script" || name == "style" || name == "textarea"
+}
+
+func (d *readmeSource) maskLiteral(start, end int) {
+	last := d.lineAt(end - 1)
+	for i := d.lineAt(start); i <= last; i++ {
+		d.lines[i].Code, d.lines[i].mixed = true, true
+	}
+	for i := start; i < end; i++ {
+		d.masked[i] = ' '
+	}
+}
+
+// readmeBlock observes code after Goldmark resolves indentation.
 type readmeBlock struct {
 	parser.BlockParser
 	doc *readmeSource
@@ -285,14 +340,10 @@ func (b readmeBlock) Continue(node ast.Node, r text.Reader, pc parser.Context) p
 	return state
 }
 
-// Close marks list openers and every line of a code block, even at EOF.
+// Close marks every line of a code block, even at EOF.
 func (b readmeBlock) Close(node ast.Node, r text.Reader, pc parser.Context) {
 	b.BlockParser.Close(node, r, pc)
 	open := &b.doc.lines[b.doc.lineAt(node.Pos())]
-	if _, item := node.(*ast.ListItem); item {
-		open.ListItem = true
-		return
-	}
 	open.Code = true
 	segments := node.Lines()
 	if fence, ok := node.(*ast.FencedCodeBlock); ok {
@@ -326,6 +377,10 @@ func (p readmeInline) Parse(parent ast.Node, r text.Reader, pc parser.Context) a
 	node := p.InlineParser.Parse(parent, r, pc)
 	_, end := r.Position()
 	switch n := node.(type) {
+	case *ast.RawHTML:
+		segments := n.Segments
+		first := segments.At(0)
+		p.doc.html = append(p.doc.html, first.WithStop(segments.At(segments.Len()-1).Stop))
 	case *ast.CodeSpan:
 		for i := start.Start; i < end.Start; i++ {
 			switch p.doc.masked[i] {

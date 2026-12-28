@@ -142,6 +142,32 @@ func nextHeaderText(lines []presentationLine, from, limit int) int {
 	return limit
 }
 
+// plainParagraph permits soft wraps within one top-level block. Goldmark
+// keeps consecutive HTML paragraphs in a single layout block.
+func plainParagraph(lines []presentationLine) bool {
+	if len(lines) == 0 || lines[0].paragraph == 0 {
+		return false
+	}
+	var text strings.Builder
+	// The first visible line may already be inside a <p> opened above it.
+	newParagraph := lines[0].pTags > 1
+	for i, line := range lines {
+		if line.code {
+			return false
+		}
+		newParagraph = newParagraph || (i > 0 && line.pTags > 0)
+		if line.text == "" {
+			continue
+		}
+		if newParagraph || line.paragraph != lines[0].paragraph {
+			return false
+		}
+		text.WriteString(line.text)
+		text.WriteByte(' ')
+	}
+	return plainSentence(strings.TrimSpace(text.String()))
+}
+
 // checkTagline requires a plain one-sentence tagline after a project title and before the top badge
 // block.
 func checkTagline(lines []presentationLine, first, start int, relPath string, findings *[]Finding) {
@@ -149,14 +175,7 @@ func checkTagline(lines []presentationLine, first, start int, relPath string, fi
 	report := first
 	if title < start && projectTitle(lines[title].text) {
 		report = nextHeaderText(lines, title+1, start)
-		var text strings.Builder
-		listItem := false
-		for i := report; i < start && i < MaxLines; i++ {
-			listItem = listItem || lines[i].listItem
-			text.WriteString(lines[i].text)
-			text.WriteByte(' ')
-		}
-		if !listItem && plainSentence(strings.TrimSpace(text.String())) {
+		if plainParagraph(lines[report:start]) {
 			return
 		}
 	}

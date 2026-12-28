@@ -658,6 +658,32 @@ func TestReconcilePreformattedExamples(t *testing.T) {
 	}
 }
 
+// TestReconcileMixedPre keeps complete source lines while counting only visible custom badges.
+func TestReconcileMixedPre(t *testing.T) {
+	const custom = "[![HISS policy](https://img.shields.io/badge/Custom-HISS-blue)](policy.md)"
+	for _, tc := range []struct {
+		body    string
+		managed bool
+	}{
+		{"<pre>" + custom + "</pre>", true},
+		{"<pre>demo</pre>" + custom, false},
+		{"<div>" + custom + "<pre>demo</pre></div>", false},
+		{"<div><pre>\n\n" + legacyHISS16Badge + "\n</pre>" + custom + "</div>", false},
+		{"<pre>demo</pre>" + legacyHISS16Badge, false},
+		{"<pre>demo</pre>" + Start + "\nKeep this.\n<pre>demo</pre>" + End, true},
+		{"<pre><!-- </pre> -->\n" + legacyHISS16Badge + "\n</pre> tail", true},
+	} {
+		body := tc.body + "  \n"
+		got, changed, err := Reconcile(body, State{})
+		if err != nil || !changed || StripBlock(got) != body || strings.Contains(got, hissBadgeImage) != tc.managed {
+			t.Fatalf("adopting %q: got %q, changed=%v err=%v", body, got, changed, err)
+		}
+		if err := Verify(got, State{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // TestReconcileFooterDiscovery preserves quoted markers and rejects a footer that
 // the next reconciliation could not find outside a literal block or within the line budget.
 func TestReconcileFooterDiscovery(t *testing.T) {

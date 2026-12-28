@@ -107,6 +107,21 @@ func TestParseReadmeHTMLRanges(t *testing.T) {
 	}
 }
 
+// TestParseReadmeMixedHTML protects source bytes while exposing both sides of each example.
+func TestParseReadmeMixedHTML(t *testing.T) {
+	const literal = "<PRE title='π > β'><pre>demo</pre></PRE>"
+	const suffix = "<img src='shown'>"
+	lines := []string{"π " + literal + suffix, "", "<pre>", "hidden", "</pre>" + suffix}
+	view := ParseReadme(lines)
+	for i, want := range []string{
+		"π " + strings.Repeat(" ", len(literal)) + suffix, "", "", "", "      " + suffix,
+	} {
+		if view[i].Original != lines[i] || view[i].Code != (i != 1) || view[i].VisibleText() != want {
+			t.Fatalf("line %d: %+v, want visible %q", i, view[i], want)
+		}
+	}
+}
+
 // TestReadmeHTMLImages checks source offsets independently of decoded attribute values.
 func TestReadmeHTMLImages(t *testing.T) {
 	const prefix = "π <!-- <img src='comment'> --><a title='<img src=fake>'>"

@@ -180,7 +180,7 @@ func withoutGenerated(content string, first, last int, migrate bool) (string, bo
 		source = util.ParseReadme(kept)
 	}
 	custom := slices.ContainsFunc(source, func(line util.ReadmeLine) bool {
-		return !line.Code && customBadge.MatchString(line.Text)
+		return customBadge.MatchString(line.VisibleText())
 	})
 	return strings.Join(trimSeparator(kept), "\n"), custom
 }
