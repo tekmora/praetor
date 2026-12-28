@@ -176,8 +176,8 @@ func (c *bodyScanContext) finishFence() {
 }
 
 // step checks a non-code source line for governance, headings and figures.
-func (c *bodyScanContext) step(line string, idx int) {
-	unquoted := stripBlockquote(line)
+func (c *bodyScanContext) step(line util.ReadmeLine, idx int) {
+	unquoted := stripBlockquote(line.Text)
 	trimmed := strings.TrimSpace(unquoted)
 	if advanceCommentState(trimmed, &c.inComment) || trimmed == "" {
 		return
@@ -188,6 +188,10 @@ func (c *bodyScanContext) step(line string, idx int) {
 	if idx > c.headerLimit {
 		clean := stripInlineComments(unquoted)
 		checkSvgBelowHeader(c.rootDir, stripInlineCode(clean), c.relPath, idx+1, c.findings)
+		if line.Original != line.Text {
+			original := line.Original[len(line.Text)-len(unquoted):]
+			clean = removeInlineComments(unquoted, original)
+		}
 		checkSectionHeading(clean, idx+1, c.relPath, c.secState, c.findings, c.infos)
 	}
 }
@@ -206,7 +210,7 @@ func scanBodyLines(rootDir, relPath string, lines []util.ReadmeLine, headerLimit
 		if line.Fence != nil {
 			ctx.checkFence(lines, i)
 		} else if !line.Code {
-			ctx.step(line.Text, i)
+			ctx.step(line, i)
 		}
 	}
 }

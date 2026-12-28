@@ -174,21 +174,31 @@ func withoutGenerated(content string, first, last int, migrate bool) (string, bo
 		// Removing a section can change both line indexes and list boundaries.
 		source = util.ParseReadme(lines)
 	}
+	kept, removed := removeLegacyBadges(lines, source)
+	if removed {
+		// Replacing a badge with a blank can expose code without changing the line count.
+		source = util.ParseReadme(kept)
+	}
+	custom := slices.ContainsFunc(source, func(line util.ReadmeLine) bool {
+		return !line.Code && customBadge.MatchString(line.Text)
+	})
+	return strings.Join(trimSeparator(kept), "\n"), custom
+}
+
+func removeLegacyBadges(lines []string, source []util.ReadmeLine) ([]string, bool) {
 	kept := lines[:0]
-	var custom bool
+	removed := false
 	for i := 0; i < len(lines); {
 		line := lines[i]
-		if !source[i].Code {
-			if legacyBadge.MatchString(line) && line == source[i].Text {
-				kept, i = joinAcrossRemoval(kept, lines, i+1)
-				continue
-			}
-			custom = custom || customBadge.MatchString(source[i].Text)
+		if !source[i].Code && line == source[i].Text && legacyBadge.MatchString(line) {
+			removed = true
+			kept, i = joinAcrossRemoval(kept, lines, i+1)
+			continue
 		}
 		kept = append(kept, line)
 		i++
 	}
-	return strings.Join(trimSeparator(kept), "\n"), custom
+	return kept, removed
 }
 
 // joinAcrossRemoval leaves one blank line between surviving blocks. At EOF

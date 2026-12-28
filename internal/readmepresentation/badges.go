@@ -15,17 +15,18 @@ import (
 // Keep source indexes even when a fence, a comment or a multiline image
 // occupies several lines. README-03 shares this view with README-01 and -02.
 type presentationLine struct {
-	raw     string
-	text    string
-	heading string
-	last    int
-	group   int
-	badges  []int
-	images  []util.ReadmeImage
-	figure  bool
-	code    bool
-	managed bool
-	isH2    bool
+	raw      string
+	text     string
+	heading  string
+	last     int
+	group    int
+	badges   []int
+	images   []util.ReadmeImage
+	figure   bool
+	code     bool
+	listItem bool
+	managed  bool
+	isH2     bool
 }
 
 var (
@@ -66,7 +67,7 @@ func presentationLines(lines []util.ReadmeLine) []presentationLine {
 	return view
 }
 
-// imageLine joins only the lines consumed by a parsed image or an HTML image tag.
+// imageLine joins the lines consumed by a parsed image, its link or an HTML image tag.
 // The opening line owns the finding and the final line sets the header boundary.
 func (line *presentationLine) imageLine(lines []util.ReadmeLine, clean []string, start int) string {
 	raw, end := collectImgLine(clean, start, len(clean)-1)
@@ -113,6 +114,7 @@ func collectImageReferences(lines []string) map[string]string {
 
 // source keeps code blocks out of comment state and records live control comments.
 func (line *presentationLine) source(source util.ReadmeLine, comment string) (string, string) {
+	line.listItem = source.ListItem
 	raw := source.Text
 	if source.Code {
 		line.code = true
@@ -239,7 +241,7 @@ func (line *presentationLine) stripImages(text string, refs map[string]string) s
 		if i+1 < len(matches) {
 			limit = matches[i+1].start
 		}
-		if start > pos && text[start-1] == '[' {
+		if start > pos && text[start] != '[' && text[start-1] == '[' {
 			if n := outerLinkLength(text[end:limit]); n > 0 {
 				start--
 				end += n
@@ -292,10 +294,11 @@ func imageSource(image, destination string, refs map[string]string) (alt, src st
 	if strings.HasPrefix(image, "<") {
 		return imageAttribute(imageAltRe, image), imageAttribute(imageSrcRe, image)
 	}
-	m := imageRe.FindStringSubmatch(image)
 	if destination != "" {
-		return m[1], destination
+		// A parsed link can surround the image. Only the image supplies the subject.
+		return imageAttribute(imageRe, image), destination
 	}
+	m := imageRe.FindStringSubmatch(image)
 	if m[2] != "" {
 		return m[1], m[2]
 	}

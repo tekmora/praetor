@@ -82,6 +82,39 @@ func TestPresentationFirstScreen(t *testing.T) {
 	checkFooterBadges(t, body, extra)
 }
 
+// TestTaglineListItems distinguishes list markers from punctuation in prose.
+func TestTaglineListItems(t *testing.T) {
+	const sentence = "Widgets builds small tools."
+	for _, marker := range []string{"+ ", "+\t", "   - ", "* ", "1) ", "42) ", "Widgets builds\n+ "} {
+		doc := strings.Replace(testsupport.ReadmeHeader, sentence, marker+sentence, 1)
+		checkFirstScreen(t, doc, RuleIDTagline, 3)
+	}
+	for _, prose := range []string{"+Widgets builds small tools.", "C++ builds tools.", "Widgets builds\n2) small tools."} {
+		checkFirstScreen(t, strings.Replace(testsupport.ReadmeHeader, sentence, prose, 1), "", 0)
+	}
+}
+
+// TestMultilineBadgeLinks keeps the enclosing link separate from visible prose.
+func TestMultilineBadgeLinks(t *testing.T) {
+	for _, target := range []string{"(\n  releases)", "(releases\n  \"Release notes\")", "(\n  releases\n)"} {
+		doc := strings.Replace(testsupport.ReadmeHeader, "(releases)", target, 1)
+		checkFirstScreen(t, doc, "", 0)
+		checkFirstScreen(t, strings.Replace(doc, target, target+" notes", 1), RuleIDBadgeBlock, 5)
+	}
+	for _, suffix := range []string{"](\n  releases", " notes](\n  releases)"} {
+		doc := strings.Replace(testsupport.ReadmeHeader, "](releases)", suffix, 1)
+		checkFirstScreen(t, doc, RuleIDBadgeBlock, 5)
+	}
+}
+
+// TestHeadingCodeIdentity compares literal punctuation while ignoring real comments.
+func TestHeadingCodeIdentity(t *testing.T) {
+	const first = testsupport.ReadmeHeader + "## `a < b`\n"
+	checkFirstScreen(t, first+"## `a > b`\n", "", 0)
+	checkFirstScreen(t, first+"## `a < b` <!-- note -->\n", RuleIDSections, strings.Count(first, "\n")+1)
+	checkFirstScreen(t, testsupport.ReadmeHeader+"## `<!-- one -->`\n## `<!-- two -->`\n", "", 0)
+}
+
 // TestTopBadgeLinkParentheses checks links around Markdown and HTML images
 // and keeps incomplete destinations and trailing text visible.
 func TestTopBadgeLinkParentheses(t *testing.T) {

@@ -124,7 +124,7 @@ func projectTitle(text string) bool {
 // plainSentence reports whether text is a single unmarked sentence that ends at the last character
 // and contains a letter.
 func plainSentence(text string) bool {
-	if strings.ContainsAny(text, "*_[]<>`") || strings.HasPrefix(text, "- ") || strings.HasPrefix(text, "#") {
+	if strings.ContainsAny(text, "*_[]<>`") || strings.HasPrefix(text, "#") {
 		return false
 	}
 	ends := sentenceEndRe.FindAllStringIndex(text, 2)
@@ -150,11 +150,13 @@ func checkTagline(lines []presentationLine, first, start int, relPath string, fi
 	if title < start && projectTitle(lines[title].text) {
 		report = nextHeaderText(lines, title+1, start)
 		var text strings.Builder
+		listItem := false
 		for i := report; i < start && i < MaxLines; i++ {
+			listItem = listItem || lines[i].listItem
 			text.WriteString(lines[i].text)
 			text.WriteByte(' ')
 		}
-		if plainSentence(strings.TrimSpace(text.String())) {
+		if !listItem && plainSentence(strings.TrimSpace(text.String())) {
 			return
 		}
 	}

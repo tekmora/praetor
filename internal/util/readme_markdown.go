@@ -14,13 +14,15 @@ import (
 	"github.com/yuin/goldmark/text"
 )
 
-// ReadmeLine describes one physical source line. Text is for inspection only.
-// It conceals markup in inline code while preserving byte offsets and visible prose.
+// ReadmeLine retains the original source for exact comparisons. Text masks
+// markup in inline code at the same byte offsets for structural checks.
 type ReadmeLine struct {
-	Text   string
-	Code   bool
-	Fence  *ReadmeFence
-	Images []ReadmeImage
+	Original string
+	Text     string
+	Code     bool
+	ListItem bool
+	Fence    *ReadmeFence
+	Images   []ReadmeImage
 }
 
 // ReadmeFence describes a fence on its opening line. Lines excludes delimiters.
@@ -30,8 +32,8 @@ type ReadmeFence struct {
 	Closed   bool
 }
 
-// ReadmeImage records the source and resolved destination of an image starting
-// on this line. Last is the zero-based line containing the end of the image.
+// ReadmeImage records the image destination and its source through line Last
+// (zero-based). The source includes a link whose only child is the image.
 type ReadmeImage struct {
 	Source, Destination string
 	Last                int
@@ -60,6 +62,7 @@ func ParseReadme(lines []string) []ReadmeLine {
 	doc.parse()
 	masked := string(doc.masked)
 	for i, start := range doc.starts {
+		doc.lines[i].Original = lines[i]
 		doc.lines[i].Text = masked[start : start+len(lines[i])]
 	}
 	return doc.lines
@@ -72,9 +75,11 @@ func (d *readmeSource) parse() {
 	for i, entry := range blocks {
 		switch entry.Value {
 		case parser.NewCodeBlockParser():
-			blocks[i].Value = readmeCodeBlock{parser.NewCodeBlockParser(), d}
+			blocks[i].Value = readmeBlock{parser.NewCodeBlockParser(), d}
 		case parser.NewFencedCodeBlockParser():
-			blocks[i].Value = readmeCodeBlock{parser.NewFencedCodeBlockParser(), d}
+			blocks[i].Value = readmeBlock{parser.NewFencedCodeBlockParser(), d}
+		case parser.NewListItemParser():
+			blocks[i].Value = readmeBlock{parser.NewListItemParser(), d}
 		case parser.NewHTMLBlockParser():
 			blocks[i].Value = readmeHTMLBlock{parser.NewHTMLBlockParser()}
 		}
@@ -113,14 +118,14 @@ func (b readmeHTMLBlock) Open(parent ast.Node, r text.Reader, pc parser.Context)
 	return b.BlockParser.Open(parent, r, pc)
 }
 
-// readmeCodeBlock observes code after Goldmark has resolved list and quote indentation.
-type readmeCodeBlock struct {
+// readmeBlock observes list items and code after Goldmark resolves indentation.
+type readmeBlock struct {
 	parser.BlockParser
 	doc *readmeSource
 }
 
 // Continue records explicit fence closers, which are absent from the node's lines.
-func (b readmeCodeBlock) Continue(node ast.Node, r text.Reader, pc parser.Context) parser.State {
+func (b readmeBlock) Continue(node ast.Node, r text.Reader, pc parser.Context) parser.State {
 	state := b.BlockParser.Continue(node, r, pc)
 	if _, fenced := node.(*ast.FencedCodeBlock); fenced && state == parser.Close {
 		line, _ := r.Position()
@@ -130,10 +135,14 @@ func (b readmeCodeBlock) Continue(node ast.Node, r text.Reader, pc parser.Contex
 	return state
 }
 
-// Close includes the opener and every content line, including an unterminated example.
-func (b readmeCodeBlock) Close(node ast.Node, r text.Reader, pc parser.Context) {
+// Close marks list openers and every line of a code block, even at EOF.
+func (b readmeBlock) Close(node ast.Node, r text.Reader, pc parser.Context) {
 	b.BlockParser.Close(node, r, pc)
 	open := &b.doc.lines[b.doc.lineAt(node.Pos())]
+	if _, item := node.(*ast.ListItem); item {
+		open.ListItem = true
+		return
+	}
 	open.Code = true
 	segments := node.Lines()
 	if fence, ok := node.(*ast.FencedCodeBlock); ok {
@@ -174,8 +183,23 @@ func (p readmeInline) Parse(parent ast.Node, r text.Reader, pc parser.Context) a
 			Destination: string(n.Destination),
 			Last:        p.doc.lineAt(end.Start - 1),
 		})
+	case *ast.Link:
+		p.doc.includeImageLink(n, end.Start)
 	}
 	return node
+}
+
+// includeImageLink extends the just-parsed image through its enclosing link.
+// A label with any other content must remain visible to the prose checks.
+func (d *readmeSource) includeImageLink(link *ast.Link, end int) {
+	image, ok := link.FirstChild().(*ast.Image)
+	if !ok || link.ChildCount() != 1 {
+		return
+	}
+	images := d.lines[d.lineAt(image.Pos())].Images
+	last := &images[len(images)-1]
+	last.Source = d.source[link.Pos():end]
+	last.Last = d.lineAt(end - 1)
 }
 
 // CloseBlock forwards the link parser's cleanup of unresolved labels.

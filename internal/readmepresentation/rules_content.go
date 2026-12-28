@@ -14,7 +14,6 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/cordanaLLM/praetor/internal/readmegovernance"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -41,10 +40,23 @@ func stripBlockquote(line string) string {
 }
 
 func stripInlineComments(line string) string {
-	if !strings.Contains(line, "<!--") {
-		return line
+	return removeInlineComments(line, line)
+}
+
+// removeInlineComments locates comments outside code on the masked line and
+// copies the same byte ranges from the original to preserve literal punctuation.
+func removeInlineComments(masked, original string) string {
+	if !strings.Contains(masked, "<!--") {
+		return original
 	}
-	return htmlCommentRe.ReplaceAllString(line, "")
+	var out strings.Builder
+	pos := 0
+	for _, span := range htmlCommentRe.FindAllStringIndex(masked, -1) {
+		out.WriteString(original[pos:span[0]])
+		pos = span[1]
+	}
+	out.WriteString(original[pos:])
+	return out.String()
 }
 
 func stripInlineCode(line string) string {
@@ -250,11 +262,7 @@ func sectionHeading(trimmed string) (string, bool) {
 
 // checkSectionHeading reports duplicate or misordered sections and flags the first H2 after governance.
 func checkSectionHeading(line string, lineNum int, relPath string, state *sectionState, findings, infos *[]Finding) {
-	trimmed := strings.TrimSpace(line)
-	if strings.Contains(trimmed, readmegovernance.Start) {
-		state.governanceSeen = true
-	}
-	clean, ok := sectionHeading(trimmed)
+	clean, ok := sectionHeading(strings.TrimSpace(line))
 	if !ok {
 		return
 	}

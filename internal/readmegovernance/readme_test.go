@@ -196,6 +196,31 @@ func TestReconcileNegativeRejectsInvalidAndMalformedInputs(t *testing.T) {
 
 const legacyHISS16Badge = "[![HISS-16 Compliant](https://img.shields.io/badge/Standards-HISS--16%20Compliant-brightgreen)](AGENTS.md)"
 
+// TestReconcileLegacyBadgeBeforeCustom checks the block boundary left by migration.
+func TestReconcileLegacyBadgeBeforeCustom(t *testing.T) {
+	const custom = "[![HISS policy](https://img.shields.io/badge/Custom-HISS-blue)](policy.md)  \n"
+	for _, tc := range []struct {
+		indent  string
+		managed bool
+	}{
+		{"   ", false},
+		{"    ", true},
+		{"\t", true},
+	} {
+		input := "Intro.  \n" + legacyHISS16Badge + "\n" + tc.indent + custom
+		got, changed, err := Reconcile(input, State{})
+		if err != nil || !changed || StripBlock(got) != "Intro.  \n\n"+tc.indent+custom {
+			t.Fatalf("migration for %q: got %q, changed=%v err=%v", tc.indent, got, changed, err)
+		}
+		if strings.Contains(got, hissBadgeImage) != tc.managed {
+			t.Fatalf("managed badge for %q: got %q", tc.indent, got)
+		}
+		if err := Verify(got, State{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // TestReconcileLegacyBadgeBeforeBlock keeps one separator and the original code indentation.
 func TestReconcileLegacyBadgeBeforeBlock(t *testing.T) {
 	for _, tc := range []struct{ padding, separator, code string }{
