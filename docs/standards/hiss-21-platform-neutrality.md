@@ -105,11 +105,15 @@ read-only inspection and defer writes. Both jobs use the same inline steps, with
 to pull requests, checks and statuses. Neither checks out PR code.
 
 The 15-minute schedule lists open PRs by descending creation time. Completed check runs
-and non-pending statuses matching `ReviewHoldBots`, plus manual dispatches, can release
+and non-pending statuses matching `ReviewHoldBots`, plus dispatches with empty inputs, can release
 answered holds across the same list. Each collection is bounded at 20 pages of 100 items.
 A full final page fails closed, so a complete scan covers at most 1,999 PRs within the
 15-minute job timeout. It can release one held run per PR, but makes at most one cancelled
 restart request in total. Only schedules and writable single-PR reviews can recover cancellations.
+
+A [targeted dispatch](../guides/workflow-triggers.md) requires both `pull_request_number`
+and `expected_head_sha`. It selects only that open, ready head for a review hold check.
+An incomplete pair fails before the job lists any pull requests.
 
 For each PR the scan selects the newest `portability.yml` pull request run on the head.
 It matches the PR number or, for an empty association list, the head repository and SHA.

@@ -13,6 +13,15 @@ on:
   schedule:
     - cron: '*/15 * * * *'
   workflow_dispatch:
+    inputs:
+      pull_request_number:
+        description: Pull request number. Leave both fields empty to scan all open pulls.
+        required: false
+        type: string
+      expected_head_sha:
+        description: Full lowercase commit SHA for the selected pull request.
+        required: false
+        type: string
 permissions: {actions: read, pull-requests: read, checks: read, statuses: read}
 jobs:
   release:
@@ -214,11 +223,14 @@ jobs:
             HOLD_CAUSE="workflow run read failed: pull request $PR_NUMBER"
             runs=$(review_pages "repos/$GITHUB_REPOSITORY/actions/workflows/portability.yml/runs?event=pull_request&head_sha=$HEAD_SHA" workflow_runs)
             run="$REVIEW_TMP/run.json"
-            jq --binary -c --arg head "$HEAD_SHA" --arg repo "$HEAD_REPO" --argjson number "$PR_NUMBER" '
+            # Rank all matching runs before checking exclusive ownership. A newer
+            # ambiguous run must never expose an older held run to a targeted retry.
+            jq --binary -c --arg head "$HEAD_SHA" --arg repo "$HEAD_REPO" --argjson number "$PR_NUMBER" --argjson targeted "$targeted" '
               [.[] | select(.head_sha == $head and .event == "pull_request") |
                 select(any(.pull_requests[]; .number == $number) or
                   (.pull_requests == [] and $repo != "" and .head_repository.full_name == $repo))] |
-              max_by(.run_number) // {}' "$runs" > "$run"
+              (max_by(.run_number) | select(($targeted | not) or
+                ((.pull_requests | length) == 1 and .pull_requests[0].number == $number))) // {}' "$runs" > "$run"
             # Busy runs keep their held steps. Every scheduled pass rescans open PRs,
             # so defer them until completion without cancelling another active leg.
             if [[ $(jq --binary -r '.status' "$run") != completed ]]; then exit 0; fi
@@ -258,16 +270,46 @@ jobs:
             require_current_attempt
             restart_run
           )
+          # A dispatch with no inputs keeps the manual full scan. A malformed
+          # target must never turn a single-pull request into that wider operation.
+          dispatch_pulls() {
+            local target number sha
+            HOLD_CAUSE='expected a pull request number and a full lowercase head SHA'
+            target=$(jq --binary -er '
+              (if has("inputs") then .inputs else {} end) |
+              if type != "object" or (keys - ["pull_request_number", "expected_head_sha"] | length) != 0
+              then error("invalid input object") else . end |
+              (if has("pull_request_number") then .pull_request_number else "" end) as $number |
+              (if has("expected_head_sha") then .expected_head_sha else "" end) as $head |
+              if $number == "" and $head == "" then "all"
+              elif ($number | test("^[1-9][0-9]{0,9}\\z")) and ($head | test("^[0-9a-f]{40}\\z"))
+              then $number + ":" + $head else error("invalid target") end' "$GITHUB_EVENT_PATH")
+            HOLD_CAUSE='open pull request read failed'
+            if [[ "$target" == all ]]; then list_open_pulls; return; fi
+            targeted=true
+            number=${target%:*}
+            sha=${target#*:}
+            prs="$REVIEW_TMP/dispatch-pr.json"
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$number" |
+              jq --binary -ce --argjson number "$number" --arg head "$sha" '
+                if .number != $number or (.head.sha | type) != "string" then error("invalid pull response")
+                else [. | select(.state == "open" and .draft == false and .head.sha == $head)] end' > "$prs"
+          }
+          list_open_pulls() {
+            prs=$(review_pages "repos/$GITHUB_REPOSITORY/pulls?state=open&sort=created&direction=desc" '')
+          }
           HOLD_CAUSE='open pull request read failed'
           recover=false
+          targeted=false
           case "$GITHUB_EVENT_NAME" in
+            workflow_dispatch) dispatch_pulls ;;
             pull_request_review|pull_request_review_comment)
               recover=true
               prs="$REVIEW_TMP/event-pr.json"
               jq --binary -ce '[.pull_request | select(.number | type == "number")] | select(length == 1)' "$GITHUB_EVENT_PATH" > "$prs" ;;
             *)
               if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then recover=true; fi
-              prs=$(review_pages "repos/$GITHUB_REPOSITORY/pulls?state=open&sort=created&direction=desc" '') ;;
+              list_open_pulls ;;
           esac
           pr_count=$(jq --binary 'length' "$prs")
           read_failed=0

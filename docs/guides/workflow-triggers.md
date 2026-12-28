@@ -179,6 +179,15 @@ attempt 1, even if no job started. The PR must be open, ready for review and fre
 conflicts. If GitHub is still computing mergeability, the next scan checks again. A run whose
 hold step failed can still be released on every qualifying PR in the scan.
 
+After resolving the last thread, a maintainer can dispatch `review-hold-release.yml`
+on the default branch. Set `pull_request_number` and `expected_head_sha` to the PR
+number and its full lowercase commit SHA. The job checks only that pull request.
+It ignores stale heads, closed pulls and drafts, and rechecks the head before a
+rerun. A targeted dispatch only retries a failure caused by the review hold, and only
+when GitHub links the run to that single pull request. A fork and commit alone
+cannot distinguish two pull requests against different base branches.
+Leaving both inputs empty scans all open pull requests.
+
 A review or review comment checks only its own PR.
 [GitHub selects the workflow at the event ref](https://docs.github.com/en/actions/concepts/workflows-and-actions/workflows).
 [Reviews](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_review)
