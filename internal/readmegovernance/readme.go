@@ -168,14 +168,15 @@ func withoutGenerated(content string, first, last int, migrate bool) (string, bo
 	if !migrate {
 		return strings.Join(lines, "\n"), false
 	}
+	lines = reduceLegacySections(lines)
 	kept := lines[:0]
 	var fence util.MarkdownFence
 	var custom bool
 	for i := 0; i < len(lines); {
 		line := lines[i]
 		if !fence.Inside(strings.TrimSpace(line)) {
-			if count := legacyPrefix(lines[i:]); count > 0 {
-				kept, i = joinAcrossRemoval(kept, lines, i+count)
+			if legacyBadge.MatchString(line) {
+				kept, i = joinAcrossRemoval(kept, lines, i+1)
 				continue
 			}
 			custom = custom || customBadge.MatchString(line)
@@ -212,32 +213,58 @@ var legacySections = [][]string{
 	strings.Split(strings.Trim(legacyGovernanceHISS16, "\n"), "\n"),
 }
 
-// legacyPrefix recognizes a complete generated section before removing individual
-// badges, so a Markdown separator cannot split consecutive prose or table lines.
-func legacyPrefix(lines []string) int {
-	if legacyBadge.MatchString(lines[0]) {
-		return 1
-	}
-	for _, section := range legacySections {
-		if lines[0] != section[0] {
+// reduceLegacySections folds complete sections into separators as their final
+// rows arrive. The retained lines and heading offsets are bounded by the input.
+// Keep standalone badges until matching finishes so they cannot split prose.
+func reduceLegacySections(lines []string) []string {
+	kept := lines[:0]
+	var headings []int
+	var fence util.MarkdownFence
+	for i := 0; i < len(lines); {
+		line := lines[i]
+		i++
+		kept = append(kept, line)
+		if fence.Inside(strings.TrimSpace(line)) {
 			continue
 		}
-		if n := matchLegacySection(lines, section); n > 0 {
-			return n
+		if line == legacySections[0][0] {
+			headings = append(headings, len(kept)-1)
+			continue
+		}
+		section := legacySectionEnding(line)
+		if section == nil || len(headings) == 0 {
+			continue
+		}
+		start := headings[len(headings)-1]
+		// Each final row occurs only at the end of its template. A mismatch
+		// rules out this heading too, so no later row rescans the candidate.
+		headings = headings[:len(headings)-1]
+		if matchLegacySection(kept[start:], section) {
+			kept, i = joinAcrossRemoval(kept[:start], lines, i)
 		}
 	}
-	return 0
+	return kept
+}
+
+// legacySectionEnding identifies the shipped template by its distinct final row.
+func legacySectionEnding(line string) []string {
+	for _, section := range legacySections {
+		if line == section[len(section)-1] {
+			return section
+		}
+	}
+	return nil
 }
 
 // matchLegacySection skips only standalone generated badges between exact template
 // lines. A badge in a paragraph break can have a blank separator on either side.
-func matchLegacySection(lines, section []string) int {
-	i := 1 // legacyPrefix already matched the heading.
+func matchLegacySection(lines, section []string) bool {
+	i := 1 // reduceLegacySections already matched the heading.
 	for _, want := range section[1:] {
 		if want == "" {
 			i = legacySeparatorEnd(lines, i)
 			if i < 0 {
-				return 0
+				return false
 			}
 			continue
 		}
@@ -245,11 +272,11 @@ func matchLegacySection(lines, section []string) int {
 			i++
 		}
 		if i == len(lines) || lines[i] != want {
-			return 0
+			return false
 		}
 		i++
 	}
-	return i
+	return i == len(lines)
 }
 
 // legacySeparatorEnd accepts one exact blank line or the separator that removing

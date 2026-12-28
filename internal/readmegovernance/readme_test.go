@@ -241,6 +241,35 @@ func TestReconcileMarkdownJoin(t *testing.T) {
 	}
 }
 
+// TestReconcileNestedLegacySections checks that removing inner sections exposes
+// exact outer sections in the same pass, while edited and fenced text survives.
+func TestReconcileNestedLegacySections(t *testing.T) {
+	inner := strings.Trim(legacyGovernanceCurrent, "\n")
+	nested := strings.Replace(legacyGovernanceHISS16, "\n\nThis repository", "\n"+inner+"\nThis repository", 1)
+	deeper := strings.Replace(nested, "\n\n| Gate", "\n"+inner+"\n| Gate", 1)
+	withBadge := strings.Replace(nested, "\nand modernized", "\n"+legacyHISS16Badge+"\nand modernized", 1)
+	edited := strings.Replace(nested, "HISS-16", "local policy", 1)
+	wantEdited := strings.Replace(legacyGovernanceHISS16, "HISS-16", "local policy", 1)
+	for _, tc := range []struct{ name, input, want string }{
+		{"nested", nested, "\n"},
+		{"three levels", deeper, "\n"},
+		{"badge inside nested prose", withBadge, "\n"},
+		{"edited outer", edited, wantEdited},
+		{"fenced example", "\n\n~~~md" + nested + "~~~\n", "\n\n~~~md" + nested + "~~~\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, _, err := Reconcile("# Demo"+tc.input+"\n    example\n", State{})
+			want := "# Demo" + tc.want + "\n    example\n\n" + Start + "\n"
+			if err != nil || !strings.HasPrefix(got, want) {
+				t.Fatalf("reconciled %q, want prefix %q, err=%v", got, want, err)
+			}
+			if err := Verify(got, State{}); err != nil {
+				t.Fatalf("first reconciliation did not verify: %v", err)
+			}
+		})
+	}
+}
+
 // TestReconcilePreservesEditedLegacyProse keeps a near match even when a standalone
 // generated badge separates the two prose lines.
 func TestReconcilePreservesEditedLegacyProse(t *testing.T) {
@@ -270,6 +299,7 @@ func TestReconcilePreservesUserLinksAndImages(t *testing.T) {
 	}
 }
 
+// TestReconcileBoundaryPreservesCustomBadgeAndMigratesLegacyOutput keeps a linked user badge through adoption.
 func TestReconcileBoundaryPreservesCustomBadgeAndMigratesLegacyOutput(t *testing.T) {
 	custom := "[![HISS policy](https://img.shields.io/badge/Custom-HISS-blue)](policy.md)"
 	input := custom + "\n" + legacyHISS16Badge + legacyGovernanceHISS16 + "\nHuman tail.\n"
@@ -297,6 +327,7 @@ func TestReconcileBoundaryPreservesCustomBadgeAndMigratesLegacyOutput(t *testing
 	}
 }
 
+// TestReconcileBoundaryMigratesEveryShippedFalseComplianceBadge checks all shipped legacy badges.
 func TestReconcileBoundaryMigratesEveryShippedFalseComplianceBadge(t *testing.T) {
 	cases := map[string]string{
 		"hiss-16": legacyHISS16Badge + legacyGovernanceHISS16,

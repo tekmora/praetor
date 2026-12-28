@@ -52,9 +52,9 @@ func checkFirstScreenLayout(lines []string, relPath string, findings *[]Finding)
 	return headerEnd
 }
 
-// breaksBadgeBlock reports visible content that separates badges, including fenced examples.
+// breaksBadgeBlock reports visible content that separates badges, including code blocks.
 func (line *presentationLine) breaksBadgeBlock() bool {
-	return line.text != "" || line.figure || line.fenced
+	return line.text != "" || line.figure || line.code
 }
 
 // topBadgeRange returns the first and last lines of the opening badge block.

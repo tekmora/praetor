@@ -79,18 +79,26 @@ func TestPresentationFirstScreen(t *testing.T) {
 	checkFooterBadges(t, body, extra)
 }
 
-// TestTopBadgeLinkParentheses accepts balanced destinations and keeps trailing text visible.
+// TestTopBadgeLinkParentheses checks links around Markdown and HTML images
+// and keeps incomplete destinations and trailing text visible.
 func TestTopBadgeLinkParentheses(t *testing.T) {
+	html := strings.Split(testsupport.ReadmeHeader, "\n")
+	html[4] = `[<img alt="Release" src="v.png?style=for-the-badge">](releases)`
+	htmlHeader := strings.Join(html, "\n")
+	checkFirstScreen(t, strings.Replace(htmlHeader, "<img alt", "<img\n    alt", 1), "", 0)
 	for _, tc := range []struct {
 		target, rule string
 		line         int
 	}{
+		{"(releases)", "", 0},
 		{"(docs/Releases_(stable).md)", "", 0},
 		{"(docs/Releases_(stable).md", RuleIDBadgeBlock, 5},
 		{"(docs/Releases_(stable).md) notes", RuleIDBadgeBlock, 5},
 	} {
-		doc := strings.Replace(testsupport.ReadmeHeader, "(releases)", tc.target, 1)
-		checkFirstScreen(t, doc, tc.rule, tc.line)
+		for _, header := range []string{testsupport.ReadmeHeader, htmlHeader} {
+			doc := strings.Replace(header, "(releases)", tc.target, 1)
+			checkFirstScreen(t, doc, tc.rule, tc.line)
+		}
 	}
 }
 
@@ -99,8 +107,34 @@ func TestTopBadgeSubjectsAndContinuity(t *testing.T) {
 	const header = testsupport.ReadmeHeader
 	checkFirstScreen(t, strings.Replace(header, "checks-passing-green", "Go-1.27-blue", 1), RuleIDBadgeBlock, 6)
 	checkFirstScreen(t, strings.Replace(header, "licence-MIT-blue", "Go-1.27-blue", 1), RuleIDBadgeBlock, 7)
-	split := strings.Replace(header, "![Checks]", "~~~sh\necho hello\n~~~\n![Checks]", 1)
-	checkFirstScreen(t, split, RuleIDBadgeBlock, 5)
+	for _, code := range []string{"~~~sh\necho hello\n~~~", "\n    echo hello\n", "\n\techo hello\n", "\n>     echo hello\n"} {
+		split := strings.Replace(header, "![Checks]", code+"\n![Checks]", 1)
+		checkFirstScreen(t, split, RuleIDBadgeBlock, 5)
+	}
+	checkFirstScreen(t, strings.Replace(header, "![Checks]", "    \n\t\n![Checks]", 1), "", 0)
+}
+
+// TestStatusCodeAndComments distinguishes literal delimiters from real comments
+// on either side of code spans and across line boundaries.
+func TestStatusCodeAndComments(t *testing.T) {
+	const prefix = testsupport.ReadmeHeader + "## Status\n"
+	const status = prefix + "![Security](security.png?style=for-the-badge)\n\n"
+	const usage = "\n\n## Usage\nRun it.\n"
+	line := strings.Count(prefix, "\n") + 1
+	checkFirstScreen(t, status+"## <!-- hidden --> `Usage`\n", RuleIDBadgeBlock, line)
+	for _, sample := range []string{
+		"Use `<!--` to start a comment.",
+		"Use ``a ` <!--`` and `-->`.",
+		"`<!--`<!-- hidden -->`<!--`",
+		"<!-- hidden\n-->`<!--`",
+		"<!-- hidden ` -->`<!--`",
+		"    <!--",
+	} {
+		checkFirstScreen(t, status+sample+usage, RuleIDBadgeBlock, line)
+	}
+	for _, sample := range []string{"`<!--`<!-- hidden", "`-->`<!-- hidden", "Use `literal <!-- hidden"} {
+		checkFirstScreen(t, status+sample+usage+"-->\n", "", 0)
+	}
 }
 
 // TestStatusSectionBoundaries checks which headings end a Status section containing extra badges.

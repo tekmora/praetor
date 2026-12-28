@@ -22,7 +22,7 @@ type presentationLine struct {
 	group   int
 	badges  []int
 	figure  bool
-	fenced  bool
+	code    bool
 	managed bool
 	isH2    bool
 }
@@ -42,8 +42,8 @@ var (
 	htmlComments = util.CommentSyntax{Block: [][2]string{{"<!--", "-->"}}}
 )
 
-// presentationLines builds a per-line presentation view of a README while skipping fenced code
-// outside comments and recording badge groups and managed governance starts.
+// presentationLines builds a per-line presentation view of a README while skipping code
+// blocks outside comments and recording badge groups and managed governance starts.
 func presentationLines(lines []string) []presentationLine {
 	view := make([]presentationLine, len(lines))
 	clean := make([]string, len(lines))
@@ -51,15 +51,7 @@ func presentationLines(lines []string) []presentationLine {
 	var fence util.MarkdownFence
 	var comment string
 	for i, line := range lines {
-		if comment == "" && fence.Inside(strings.TrimSpace(stripBlockquote(line))) {
-			view[i].fenced = true
-			continue
-		}
-		if comment == "" {
-			view[i].group, _ = parseBadgeGroup(line)
-			view[i].managed = strings.TrimSpace(line) == readmegovernance.Start
-		}
-		clean[i], comment = util.StripComments(line, htmlComments, comment)
+		clean[i], comment = view[i].source(line, &fence, comment)
 		if m := imageRefRe.FindStringSubmatch(clean[i]); m != nil {
 			key := strings.ToLower(m[1])
 			if refs[key] == "" {
@@ -69,6 +61,11 @@ func presentationLines(lines []string) []presentationLine {
 		}
 	}
 	for i := 0; i < len(clean) && i < MaxLines; i++ {
+		unquoted := stripBlockquote(clean[i])
+		if leadingSpaces(unquoted) > 3 {
+			view[i].code = strings.TrimSpace(unquoted) != ""
+			continue
+		}
 		raw, end := collectImgLine(clean, i, len(clean)-1)
 		view[i].last = end
 		view[i].parse(raw, refs)
@@ -77,12 +74,64 @@ func presentationLines(lines []string) []presentationLine {
 	return view
 }
 
+// source preserves indented lines for multiline image tags but keeps their
+// literal delimiters out of the fence, comment and badge group state.
+func (line *presentationLine) source(raw string, fence *util.MarkdownFence, comment string) (string, string) {
+	if comment == "" {
+		unquoted := stripBlockquote(raw)
+		if !fence.Open() && leadingSpaces(unquoted) > 3 {
+			return raw, ""
+		}
+		if fence.Inside(strings.TrimSpace(unquoted)) {
+			line.code = true
+			return "", ""
+		}
+		if !strings.Contains(raw, "<!--") {
+			return raw, ""
+		}
+		line.group, _ = parseBadgeGroup(stripInlineCode(raw))
+		line.managed = strings.TrimSpace(raw) == readmegovernance.Start
+	}
+	return presentationText(raw, comment)
+}
+
+// presentationText preserves paired code spans as visible text. A comment
+// that starts first owns all backticks through its closing delimiter.
+func presentationText(raw, open string) (string, string) {
+	if !strings.Contains(raw, "`") {
+		return util.StripComments(raw, htmlComments, open)
+	}
+	var text strings.Builder
+	for pos := 0; pos < len(raw); {
+		spans := util.MarkdownCodeSpans(raw[pos:], 1)
+		if len(spans) == 0 {
+			tail, closer := util.StripComments(raw[pos:], htmlComments, open)
+			text.WriteString(tail)
+			return text.String(), closer
+		}
+		// Include the opening run so StripComments keeps whitespace before it.
+		body, end := pos+spans[0].Start+spans[0].Run, pos+spans[0].End
+		prefix, closer := util.StripComments(raw[pos:body], htmlComments, open)
+		text.WriteString(prefix)
+		open = ""
+		if closer != "" {
+			offset := strings.Index(raw[body:], closer)
+			if offset < 0 {
+				return text.String(), closer
+			}
+			text.WriteByte(' ')
+			pos = body + offset + len(closer)
+			continue
+		}
+		text.WriteString(raw[body:end])
+		pos = end
+	}
+	return text.String(), open
+}
+
 // parse fills a presentation line from raw text by detecting level-two headings and classifying
 // images as figures or badges using reference links.
 func (line *presentationLine) parse(raw string, refs map[string]string) {
-	if leadingSpaces(stripBlockquote(raw)) > 3 {
-		return // Indented code, including examples inside blockquotes.
-	}
 	line.raw = raw
 	line.heading, line.isH2 = sectionHeading(strings.TrimSpace(raw))
 	text := raw
@@ -114,7 +163,7 @@ func (line *presentationLine) stripImages(text string, refs map[string]string) s
 		if i+1 < len(matches) {
 			limit = matches[i+1][0]
 		}
-		if start > pos && text[start-1] == '[' && image[0] == '!' {
+		if start > pos && text[start-1] == '[' {
 			if n := outerLinkLength(text[end:limit]); n > 0 {
 				start--
 				end += n
