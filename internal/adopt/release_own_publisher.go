@@ -8,6 +8,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/forge"
@@ -35,12 +37,51 @@ func AuditOwnReleasePublisher(ctx context.Context, root string) (string, error) 
 	if len(configs) == 0 {
 		return skipReleaseOwnNoConfig, nil
 	}
-	publishers, err := forge.MeasureReleasePublishers(ctx, root)
+	prefix := simpleReleasePrefix(configs)
+	publishers, separate, err := forge.MeasureReleasePublishersForPrefix(ctx, root, prefix)
 	if err != nil {
 		return "", fmt.Errorf("[FAIL] %s: %w", releaseOwnPublisherRule, err)
+	}
+	if len(publishers) == 0 && len(separate) != 0 {
+		return fmt.Sprintf("[PASS] %s: release-please component %q is disjoint from publishing workflow(s): %s.",
+			releaseOwnPublisherRule, prefix, strings.Join(separate, ", ")), nil
 	}
 	if len(publishers) == 0 {
 		return skipReleaseOwnNoPublisher, nil
 	}
 	return judgeOwnReleaseConfigs(configs, publishers)
+}
+
+var componentTagName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
+
+// simpleReleasePrefix accepts only an explicit component in a single simple root
+// package. Unknown strategies, plugins and config overrides retain the normal gate.
+func simpleReleasePrefix(configs map[string][]byte) string {
+	if len(configs) != 1 {
+		return ""
+	}
+	config, err := decodeReleaseConfig(configs["release-please-config.json"])
+	if err != nil {
+		return ""
+	}
+	delete(config, "$schema")
+	packages, _ := config["packages"].(map[string]any)
+	if len(config) != 1 || len(packages) != 1 {
+		return ""
+	}
+	pkg, _ := packages["."].(map[string]any)
+	component, _ := pkg["component"].(string)
+	if pkg["release-type"] != "simple" || pkg["include-component-in-tag"] != true ||
+		pkg["package-name"] != component || !componentTagName.MatchString(component) {
+		return ""
+	}
+	for key := range pkg {
+		switch key {
+		case "release-type", "component", "package-name", "include-component-in-tag",
+			"version-file", "changelog-path", "bump-minor-pre-major":
+		default:
+			return ""
+		}
+	}
+	return component
 }
