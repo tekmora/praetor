@@ -279,3 +279,53 @@ func TestStateSyncRejectsHiddenIndexFlagsAndSubmodules(t *testing.T) {
 	_, err = SyncState(t.Context(), root, "nested worktree unsupported")
 	requireErrorContains(t, err, `submodule worktree "module"`)
 }
+
+// TestStateSyncBinaryDiffIdentity checks both sides of the index. The probe must keep
+// the full blob name without serializing an applicable binary patch into the ledger input.
+func TestStateSyncBinaryDiffIdentity(t *testing.T) {
+	for _, staged := range []bool{false, true} {
+		label := "unstaged diff"
+		if staged {
+			label = "staged diff"
+		}
+		t.Run(label, func(t *testing.T) {
+			root := syncFixture(t)
+			write := func(content string) {
+				t.Helper()
+				writeIntegrityFile(t, filepath.Join(root, "tracked.txt"), content)
+				if staged {
+					stateFixtureGit(t, root, "add", "tracked.txt")
+				}
+			}
+			write("\x00one")
+			checkBinaryDiffProbe(t, root, label)
+			if _, err := SyncState(t.Context(), root, label); err != nil {
+				t.Fatal(err)
+			}
+			if err := VerifyStateSync(t.Context(), root); err != nil {
+				t.Fatal(err)
+			}
+			write("\x00two")
+			if err := VerifyStateSync(t.Context(), root); err == nil {
+				t.Fatal("same-size binary change left state current")
+			}
+		})
+	}
+}
+
+// checkBinaryDiffProbe requires the exact tracked blob identity without a binary payload.
+func checkBinaryDiffProbe(t *testing.T, root, label string) {
+	t.Helper()
+	oid := strings.TrimSpace(stateFixtureGit(t, root, "hash-object", "tracked.txt"))
+	for _, probe := range stateGitProbes("available") {
+		if probe.label != label {
+			continue
+		}
+		output, err := runSyncProbe(t.Context(), root, probe, 1)
+		if err != nil || !strings.Contains(output, ".."+oid) || strings.Contains(output, "GIT binary patch") {
+			t.Fatalf("want full object name without patch payload, got %q: %v", output, err)
+		}
+		return
+	}
+	t.Fatalf("missing probe %s", label)
+}
