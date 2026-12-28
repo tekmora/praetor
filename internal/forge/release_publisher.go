@@ -35,8 +35,9 @@ func MeasureReleasePublishersForPrefix(ctx context.Context, repoPath, prefix str
 		return nil, nil, fmt.Errorf("read release publishers: %w", err)
 	}
 	var publishers, separate []string
+	scope := publisherScope{prefix: prefix}
 	for i := 0; i < len(files) && i < ghworkflow.MaxFiles; i++ {
-		scope := publisherScope{prefix: prefix}
+		scope.disjoint = false
 		publishes, err := scope.workflowPublishesRelease(files[i].Data)
 		if err != nil {
 			return nil, nil, fmt.Errorf("workflow %s/%s: %w", ghworkflow.Dir, files[i].Name, err)
@@ -47,12 +48,17 @@ func MeasureReleasePublishersForPrefix(ctx context.Context, repoPath, prefix str
 			separate = append(separate, ghworkflow.Dir+"/"+files[i].Name)
 		}
 	}
+	if !scope.rootSelected || scope.ambiguous {
+		return append(publishers, separate...), nil, nil
+	}
 	return publishers, separate, nil
 }
 
 type publisherScope struct {
-	prefix   string
-	disjoint bool
+	prefix       string
+	disjoint     bool
+	rootSelected bool
+	ambiguous    bool
 }
 
 // workflowPublishesRelease checks executable steps rather than names, comments or printed text.
@@ -99,6 +105,10 @@ func (scope *publisherScope) jobPublishesRelease(job ghworkflow.Job) (bool, erro
 
 // stepPublishesRelease checks scripts even after ruling out an action with a disjoint tag.
 func (scope *publisherScope) stepPublishesRelease(condition string, step ghworkflow.Step) (bool, error) {
+	if scope.prefix != "" && isReleasePleaseStep(strings.ToLower(step.Uses)) {
+		scope.ambiguous = scope.ambiguous || scope.rootSelected || !selectsRootReleaseConfig(step)
+		scope.rootSelected = true
+	}
 	publishes, err := actionPublishesRelease(step)
 	if err != nil {
 		return false, err
@@ -110,6 +120,24 @@ func (scope *publisherScope) stepPublishesRelease(condition string, step ghworkf
 		scope.disjoint = true
 	}
 	return scriptPublishesRelease(step.Run)
+}
+
+// selectsRootReleaseConfig ties the component proof to the configuration the action reads.
+func selectsRootReleaseConfig(step ghworkflow.Step) bool {
+	action, pin, _ := strings.Cut(step.Uses, "@")
+	if action != "googleapis/release-please-action" || !fullCommitSHA.MatchString(pin) ||
+		step.With["config-file"] != "release-please-config.json" ||
+		step.With["manifest-file"] != ".release-please-manifest.json" {
+		return false
+	}
+	for key := range step.With {
+		switch key {
+		case "token", "config-file", "manifest-file":
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 var (
@@ -124,7 +152,12 @@ func (scope publisherScope) separateTag(condition string, step ghworkflow.Step) 
 	if scope.prefix == "" || action != "softprops/action-gh-release" || !fullCommitSHA.MatchString(pin) {
 		return false
 	}
-	raw, isString := step.With["tag_name"].(string)
+	return guardedOutput(scope.prefix, condition, step.With["tag_name"])
+}
+
+// guardedOutput accepts only the exact job output checked by the job condition.
+func guardedOutput(prefix, condition string, input any) bool {
+	raw, isString := input.(string)
 	if !isString {
 		return false
 	}
@@ -137,7 +170,7 @@ func (scope publisherScope) separateTag(condition string, step ghworkflow.Step) 
 	if !ok || match == nil || match[1] != value {
 		return false
 	}
-	return disjointPrefixes(scope.prefix, match[2])
+	return disjointPrefixes(prefix, match[2])
 }
 
 // disjointPrefixes compares both prefix directions because Actions string comparisons ignore case.
