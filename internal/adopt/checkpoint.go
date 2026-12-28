@@ -106,7 +106,7 @@ var priorCheckpointDigests = map[string]map[string]string{
 		"2633d97e2a94fe40fe3eaccc2ac7f2fa988cf262e7d179b7014589f48c9504d7": "scripts split into modules below 500 lines of code",
 	},
 	checkpointCommonSession: {
-		"b3298c9b5a230e3975b40803096e378728c4c1470fd7f651db7d7e1b975b604c": "retry a failed observation of the same absolute path",
+		"738a0412ddf0b7ce597a2d89074ab461c38406fdd8b999b68bfb50502974adf6": "retry a failed observation of the same absolute path",
 		"0672d8b9b8e3c159a7769aeb30c4b940b034210956d2132a617c0353884138d1": "scripts split into modules below 500 lines of code",
 	},
 	checkpointBase: {

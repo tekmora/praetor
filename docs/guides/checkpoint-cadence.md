@@ -129,6 +129,13 @@ A failed observation can leave a retry marker. A successful retry clears it in t
 If input traversal reaches its node limit with values left to inspect, the recorder
 keeps ownership unknown. A partial set of matches cannot clear that observation.
 
+Before clearing a failed observation, the recorder writes a `bound-` file for each
+recovered checkout. Its name binds the path to the device and inode observed during
+discovery. Stop checks those identities again when reading the session. Replacing
+a checkout during publication or before Stop leaves ownership unknown. The normal
+path markers and list stay readable. Older marker readers cannot verify the extra
+files and fall back to recent activity. These files count toward the marker limit.
+
 Only digests go into retry names. The recorder never saves command text. A killed
 recorder that could not record a retry, an opaque command that failed during discovery,
 or an unmatched retry keeps ownership unknown. A stop then checks recent activity.

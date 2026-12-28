@@ -260,11 +260,23 @@ def _marks_of(record_file):
     return record_file.with_suffix(".d")
 
 
+def _bound_name(path, info):
+    """Keep distinct checkouts at one path from overwriting each other's retry evidence."""
+    data = json.dumps([path, info.st_dev, info.st_ino]).encode()
+    return "bound-" + hashlib.sha256(data).hexdigest()
+
+
 def _marked_path(marker):
     """The worktree one marker names. OSError or ValueError when it cannot be read."""
     with marker.open("rb") as stream:
         raw = stream.read(MAX_RECORD_BYTES + 1)
     path = json.loads(raw) if len(raw) <= MAX_RECORD_BYTES else None
+    if marker.name.startswith("bound-"):
+        if not isinstance(path, list) or len(path) != 1 or not isinstance(path[0], str):
+            raise ValueError("invalid retry evidence")
+        path = path[0]
+        if marker.name != _bound_name(path, Path(path).stat()):
+            raise ValueError("retried worktree identity changed")
     if not isinstance(path, str):
         raise ValueError(f"{marker.name}: the marker names no worktree")
     return path
@@ -435,6 +447,21 @@ def _failed_mark_set(marks, touched, budget, *, refresh=False):
     return marks / f"{PENDING_PREFIX}marks-{digest}"
 
 
+def _acknowledge_retry(marker, touched, budget):
+    """Persist the checked identities before retiring an actual failed observation."""
+    try:
+        marker.stat()
+    except FileNotFoundError:
+        return
+    for path, info in touched.items():
+        budget.timeout(SESSION_GIT_TIMEOUT)
+        bound = marker.parent / _bound_name(path, info)
+        # Older Python readers refuse non-string marks. The Go adapter withholds
+        # list-only handoffs on non-JSON filenames. Neither can verify the identity.
+        _write_session_json(marker.parent.parent, bound, [path])
+    marker.unlink(missing_ok=True)
+
+
 def _record_markers(record_file, pending, payload, root, budget):
     """Only a recorder that has stopped writing can yield its pending marker to an exact retry."""
     retry = _retry_marker(pending.parent, payload, root)
@@ -452,11 +479,11 @@ def _record_markers(record_file, pending, payload, root, budget):
         _mark_worktrees(record_file.parent, record_file, touched)
         if _failed_mark_set(pending.parent, touched, budget, refresh=True) != failed:
             raise OSError("worktree identity changed while recording markers")
-        failed.unlink(missing_ok=True)
+        _acknowledge_retry(failed, touched, budget)
         if retry is not None and retry == _retry_marker(
             pending.parent, payload, root, touched
         ):
-            retry.unlink(missing_ok=True)
+            _acknowledge_retry(retry, touched, budget)
         try:
             _list_marked_worktrees(record_file.parent, record_file, set(touched))
         finally:

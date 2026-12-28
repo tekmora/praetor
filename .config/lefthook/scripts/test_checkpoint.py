@@ -863,8 +863,9 @@ class CheckpointTests(unittest.TestCase):
         for kind in ("marks", "retry", "live"):
             with self.subTest(kind=kind):
                 session = "retry-cleanup-" + kind
+                failure = "_mark_worktrees" if kind == "marks" else "_touched_paths"
                 with (
-                    patched("common", "_touched_paths", side_effect=TimeoutError),
+                    patched("common", failure, side_effect=TimeoutError),
                     self.assertRaises(TimeoutError),
                 ):
                     self.record_tool(session, tree)
@@ -965,6 +966,81 @@ class CheckpointTests(unittest.TestCase):
         self.assert_recorder_did_not_end("overflow")
         with self.assertRaisesRegex(common.HookError, "node limit"):
             common_session._extract_strings(payload["tool_input"])
+
+    def test_retry_replacement_at_publication(self):
+        """A moved checkout must remain visible after the last identity sample."""
+        self.check_retry_handoff("publication")
+
+    def test_retry_evidence_failure_keeps_ownership_unknown(self):
+        """A missing proof cannot retire the original pending observation."""
+        tree = self.add_linked_worktree()
+        record = self.session_record("proof")
+        with (
+            patched("common", "_touched_paths", side_effect=TimeoutError),
+            self.assertRaises(TimeoutError),
+        ):
+            self.record_tool("proof", tree)
+        write = common_session._write_session_json
+
+        def refuse_proof(folder, target, value):
+            """Allow the path marker and fail only the identity receipt."""
+            if target.name.startswith("bound-"):
+                raise PermissionError("identity receipt")
+            return write(folder, target, value)
+
+        with (
+            patched("common", "_write_session_json", side_effect=refuse_proof),
+            self.assertRaisesRegex(PermissionError, "identity receipt"),
+        ):
+            self.record_tool("proof", tree)
+        self.assertIsNone(common.session_worktrees(record))
+        self.record_tool("proof", tree)
+        self.assertEqual(common.session_worktrees(record), {str(tree.resolve())})
+        proof = next(record.with_suffix(".d").glob("bound-*"))
+        proof.write_text(json.dumps(str(tree.resolve())))
+        self.assertIsNone(common.session_worktrees(record))
+
+    def test_retry_replacement_before_consumption(self):
+        """An old path in the compatibility list does not prove a retry is still valid."""
+        self.check_retry_handoff("consumption")
+
+    def check_retry_handoff(self, stage):
+        """Swap the tree either while publishing or after publication, before the next stop."""
+        tree = self.add_linked_worktree()
+        moved = tree.with_name(tree.name + "-moved")
+        self.external_paths.append(moved)
+        (tree / "unfinished").write_text("dirty")
+        with (
+            patched("common", "_mark_worktrees", side_effect=PermissionError),
+            self.assertRaises(PermissionError),
+        ):
+            self.record_tool(stage, tree)
+
+        def transfer():
+            git(self.root, "worktree", "move", str(tree), str(moved))
+            git(self.root, "worktree", "add", "--detach", str(tree), "HEAD")
+
+        publish = common_session._list_marked_worktrees
+
+        def publish_after_transfer(*args):
+            transfer()
+            publish(*args)
+
+        record = self.session_record(stage)
+        if stage == "publication":
+            with patched("common", "_list_marked_worktrees", side_effect=publish_after_transfer):
+                self.record_tool(stage, tree)
+        else:
+            self.record_tool(stage, tree)
+            self.assertEqual(common.session_worktrees(record), {str(tree.resolve())})
+            transfer()
+        self.assertTrue((moved / "unfinished").is_file())
+        self.assertIsNone(common.session_worktrees(record))
+        self.assertFalse(common.list_for_other_checkout(
+            self.root, common.session_hash_for(stage), common.HookBudget(5)
+        ))
+        self.record_tool(stage, tree)
+        self.assertIsNone(common.session_worktrees(record))
 
     def test_retry_replacement_during_matching(self):
         """A newly installed tree must not supply the identity of the path just matched."""
