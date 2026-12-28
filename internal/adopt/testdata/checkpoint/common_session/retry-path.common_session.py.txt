@@ -194,7 +194,7 @@ def _path_matches(resolved_path_str, text):
         try:
             resolved_relative_to(candidate, resolved_path_str)
             return True
-        except (OSError, RuntimeError, ValueError):
+        except ValueError:
             continue
     return False
 
@@ -348,10 +348,11 @@ def _touched_paths(payload, root, budget):
     # to its byte bound, and a call that gave up at the limit left a gap in its observation.
     for entry in (*worktrees, *worktrees.unread):
         budget.timeout(SESSION_GIT_TIMEOUT)
-        try:
-            resolved = Path(entry["path"]).resolve(strict=True)
-        except (OSError, RuntimeError):
+        # Only Git can establish that a listed path has no checkout to judge.
+        # A local resolution failure must never certify a partial match set.
+        if entry.get("bare") or entry.get("prunable"):
             continue
+        resolved = Path(entry["path"]).resolve(strict=True)
         if resolved == root:
             continue
         before = resolved.stat()

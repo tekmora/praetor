@@ -927,6 +927,28 @@ class CheckpointTests(unittest.TestCase):
         self.record_tool("moved", tree)
         self.assert_recorder_did_not_end("moved")
 
+    def test_retry_unreadable_worktree(self):
+        """A missing resolution must not authorize recovery for a strict subset of the input."""
+        tree = self.add_linked_worktree()
+        other = self.add_linked_worktree("checkpoint/unreadable").resolve()
+        payload = {"session_id": "unreadable", "tool_input": {"files": [str(tree), str(other)]}}
+        resolve = Path.resolve
+
+        def transient(path, *args, **kwargs):
+            """Fail strict worktree discovery while keeping Git and non-strict probes intact."""
+            if kwargs.get("strict") and path == other:
+                raise PermissionError("transient worktree error")
+            return resolve(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(Path, "resolve", transient),
+            patched("common", "_mark_worktrees", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            common.record_tool_worktrees(payload, self.root, common.HookBudget(5))
+        self.record_tool("unreadable", tree)
+        self.assert_recorder_did_not_end("unreadable")
+
     def test_retry_incomplete_discovery(self):
         """One overlooked worktree must prevent a later partial observation from succeeding."""
         tree = self.add_linked_worktree()

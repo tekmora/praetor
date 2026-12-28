@@ -37,6 +37,11 @@ func extractShellLine(item discoveredInput, lines []string, index int) (*Source,
 		return nil, index, nil
 	}
 	if marker := shellOperatorIndex(line, "<<"); marker >= 0 {
+		// A backslash-newline pair can turn an apparent command into an argument.
+		// A leading # on the preceding physical line can itself be part of a word.
+		if index > 0 && util.EndsWithUnescapedBackslash(lines[index-1]) {
+			return nil, index, fmt.Errorf("caveman source %s line %d: continued heredoc command is unsupported", item.path, index+1)
+		}
 		value, end, err := extractHereDoc(lines, index, line, marker)
 		if err != nil {
 			return nil, 0, fmt.Errorf("caveman source %s line %d: heredoc output unverified: %w", item.path, index+1, err)
@@ -395,19 +400,8 @@ func plainHereDoc(before, after string) bool {
 	return false
 }
 
-// continuesShellLine detects a backslash-newline pair that can turn a command into an argument.
-func continuesShellLine(line string) bool {
-	if strings.HasPrefix(strings.TrimSpace(line), "#") {
-		return false
-	}
-	return (len(line)-len(strings.TrimRight(line, `\`)))%2 != 0
-}
-
 // extractHereDoc reads one supported declaration through its physical closing line.
 func extractHereDoc(lines []string, start int, declaration string, marker int) (string, int, error) {
-	if start > 0 && continuesShellLine(lines[start-1]) {
-		return "", start, errors.New("continued heredoc command is unsupported")
-	}
 	word, stripTabs := strings.CutPrefix(declaration[marker+2:], "-")
 	token := strings.TrimLeft(word, " \t")
 	delimiter, quoted, width, err := util.ShellHereDocDelimiter(token)
