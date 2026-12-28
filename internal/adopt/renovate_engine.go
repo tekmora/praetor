@@ -25,10 +25,14 @@ const renovateEngineDescription = "praetor-managed engine: updates arrive in one
 // renovateEngineNames lists the package names the managed engine rule excludes: the Go module and its
 // subpaths, the tool package, and the forge repository under its current and its former owner.
 func renovateEngineNames() []string {
+	return append(formerEngineNames(), movedEngineNames()...)
+}
+
+// formerEngineNames are the names of the engine before it moved to its present forge owner.
+func formerEngineNames() []string {
 	return []string{
 		gomanifest.EngineModulePath, gomanifest.EngineModulePath + "/**", engineToolPackage,
 		formerEngineForgeRepository, formerEngineForgeRepository + "/**",
-		engineForgeRepository, engineForgeRepository + "/**",
 	}
 }
 
@@ -42,7 +46,7 @@ func engineRepository(ctx context.Context, root string) (bool, error) {
 }
 
 // AuditRenovateEngineBumps verifies engine suppression through adoption's config discovery, and that the workflow pin
-// manager there holds what running, the auditing engine, writes (auditRenovatePinRule).
+// manager there holds what running, the auditing engine, writes (renovateCase.judge).
 func AuditRenovateEngineBumps(ctx context.Context, root string, running buildid.Identity) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, contextopt.MaxDuration)
 	defer cancel()
@@ -71,14 +75,7 @@ func AuditRenovateEngineBumps(ctx context.Context, root string, running buildid.
 		}
 		data, _ = object.Get("renovate")
 	}
-	_, changed, err := mergeRenovateEngineRule(ctx, data)
-	if err != nil {
-		return "", fmt.Errorf("[FAIL] renovate-engine-bumps: %s: %w", rel, err)
-	}
-	if changed {
-		return renovateEngineMissing(ctx, rel, data, renovateEngineNow())
-	}
-	return auditRenovatePinRule(ctx, s, rel, data, running)
+	return auditRenovateEntries(ctx, s, rel, data, running)
 }
 
 // renovateEngineGraceUntil ends the grace for a managed engine rule that covers the former engine identity but
@@ -95,15 +92,16 @@ func movedEngineNames() []string {
 	return []string{engineForgeRepository, engineForgeRepository + "/**"}
 }
 
-// renovateEngineMissing reports an engine rule that does not cover every engine name: a warning while only the
-// moved names are missing before the grace ends, otherwise the failure that names the full entry.
-func renovateEngineMissing(ctx context.Context, rel string, data []byte, now time.Time) (string, error) {
+// renovateEngineMissing names an engine rule that does not cover every engine name, and whether that fails: not while
+// only the moved names are missing before the grace ends.
+func renovateEngineMissing(ctx context.Context, rel string, data []byte, now time.Time) (string, bool) {
 	uncovered, err := renovateEngineUncovered(ctx, data)
 	if err == nil && len(uncovered) > 0 && now.Before(renovateEngineGraceUntil) && onlyMovedEngineNames(uncovered) {
-		return fmt.Sprintf("[WARN] renovate-engine-bumps: %s covers the former engine identity but not %v; run praetorctl adopt before %s, after which this fails",
-			rel, uncovered, renovateEngineGraceUntil.Format(time.DateOnly)), nil
+		return fmt.Sprintf("%s covers the former engine identity but not %v; this fails after %s",
+			rel, uncovered, renovateEngineGraceUntil.Format(time.DateOnly)), false
 	}
-	return "", fmt.Errorf("[FAIL] renovate-engine-bumps: %s missing effective packageRules entry %q: matchPackageNames=%v, enabled=false; run praetorctl adopt", rel, renovateEngineDescription, renovateEngineNames())
+	return fmt.Sprintf("%s missing effective packageRules entry %q: matchPackageNames=%v, enabled=false", rel,
+		renovateEngineDescription, renovateEngineNames()), true
 }
 
 // onlyMovedEngineNames reports whether every uncovered name is one the move added.
@@ -135,36 +133,6 @@ func renovateEngineUncovered(ctx context.Context, data []byte) ([]string, error)
 		return nil, err
 	}
 	return uncoveredRenovateValues(rules, renovateEngineNames(), "matchPackageNames"), nil
-}
-
-// mergeRenovateAdoptionRules orchestrates adoption rules, engine bumps disablement, and workflow pin managers into Renovate configuration.
-func mergeRenovateAdoptionRules(ctx context.Context, s *adoptSession, data []byte, paths []string) ([]byte, []string, bool, error) {
-	merged, declared, changed, err := mergeRenovateRule(ctx, data, paths)
-	if err != nil {
-		return nil, nil, false, err
-	}
-	engine, err := engineRepository(ctx, s.repoPath)
-	if err != nil {
-		return nil, nil, false, err
-	}
-	if engine {
-		return merged, declared, changed, nil
-	}
-	if !changed {
-		merged = data
-	}
-	next, engineChanged, err := mergeRenovateEngineRule(ctx, merged)
-	if err != nil {
-		return nil, nil, false, err
-	}
-	if engineChanged {
-		merged = next
-	}
-	next, pinChanged, err := mergeEnginePin(ctx, s, merged)
-	if err != nil {
-		return nil, nil, false, err
-	}
-	return next, declared, changed || engineChanged || pinChanged, nil
 }
 
 // mergeEnginePin adds the workflow pin manager, which follows the engine's default branch.
@@ -208,6 +176,15 @@ func mergeRenovateEngineRule(ctx context.Context, data []byte) ([]byte, bool, er
 	return []byte(util.RestoreLineEndings(string(encoded), crlf)), true, nil
 }
 
+// renderRenovateEngineRule is the packageRules entry that turns updates of the engine packages off.
+func renderRenovateEngineRule() (jsontext.Value, error) {
+	raw, err := json.Marshal(renovateRule{Description: renovateEngineDescription, MatchPackageNames: renovateEngineNames()}, json.Deterministic(true))
+	if err != nil {
+		return nil, fmt.Errorf("render engine Renovate rule: %w", err)
+	}
+	return raw, nil
+}
+
 // withRenovateEngineRule appends or updates the packageRule entry that disables engine package updates.
 func withRenovateEngineRule(rules []jsontext.Value) ([]jsontext.Value, bool, error) {
 	found, err := findRenovateRule(rules, renovateEngineDescription, "packageRules")
@@ -222,9 +199,9 @@ func withRenovateEngineRule(rules []jsontext.Value) ([]jsontext.Value, bool, err
 	if covered {
 		return rules, false, nil
 	}
-	raw, err := json.Marshal(renovateRule{Description: renovateEngineDescription, MatchPackageNames: renovateEngineNames()}, json.Deterministic(true))
+	raw, err := renderRenovateEngineRule()
 	if err != nil {
-		return nil, false, fmt.Errorf("render engine Renovate rule: %w", err)
+		return nil, false, err
 	}
 	next := append([]jsontext.Value(nil), rules...)
 	if found >= 0 {

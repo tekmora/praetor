@@ -613,12 +613,13 @@ func auditBranchProtectionAndSupplyChain(ctx context.Context, manifest *config.M
 	return nil
 }
 
-// workflowAuditContext gives all ruleset checks the same per-audit workflow cache.
+// workflowAuditContext gives all ruleset checks the same per-audit workflow cache, and a read without a login the
+// endpoint of the login.
 func workflowAuditContext(ctx context.Context, offline bool) context.Context {
 	if offline {
 		return forge.WithWorkflowAudit(ctx, nil)
 	}
-	return forge.WithWorkflowAudit(ctx, workflowAccess().Reader)
+	return forge.WithPublicEndpoint(forge.WithWorkflowAudit(ctx, workflowAccess().Reader), actionsForgeEndpoint)
 }
 
 // auditWorkflowTriggers prints the HISS-18 workflow trigger check the MCP standards_audit runs

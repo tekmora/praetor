@@ -143,6 +143,10 @@ const ExceptionRuleSemgrepSubprocessAudit = "python.lang.security.audit.dangerou
 // workflow file, by path, whose shell units no shell rule runs over. Without a live entry, touching such a file fails.
 const ExceptionRuleShellUnread = "shell-unread"
 
+// ExceptionRuleRenovateBumps is the rule of the Renovate audit gate (renovate-engine-bumps): an entry names one Renovate
+// configuration whose findings the adopter keeps on purpose.
+const ExceptionRuleRenovateBumps = "renovate-engine-bumps"
+
 // exceptionRules lists rules an exceptions entry may name. HISS IDs come from the single HISS
 // registry; the other entries are the non-HISS gates that read this list.
 var exceptionRules = append(hisscatalog.RuleIDs(),
@@ -150,7 +154,7 @@ var exceptionRules = append(hisscatalog.RuleIDs(),
 	ExceptionRuleRootLicenseNotice, ExceptionRuleReuseAnnotationOrder, ExceptionRuleDeclaredLinters, ExceptionRuleReleaseToken, ExceptionRuleTestTimeout, ExceptionRuleJobTimeout, ExceptionRuleMutants,
 	ExceptionRuleBacklogCapsDefects, ExceptionRuleBacklogCapsTasks, ExceptionRuleBacklogCapsQuestions, ExceptionRuleBacklogCapsForgeAlerts,
 	ExceptionRuleCodespell, ExceptionRuleGosec, ExceptionRuleNodeAudit, ExceptionRuleUILatencySource, ExceptionRuleGoTestNetns,
-	ExceptionRuleRuffS603, ExceptionRuleSemgrepSubprocessAudit, ExceptionRuleShellUnread,
+	ExceptionRuleRuffS603, ExceptionRuleSemgrepSubprocessAudit, ExceptionRuleShellUnread, ExceptionRuleRenovateBumps,
 )
 
 // workflowRuleExamples maps workflow-scoped rules to the example workflow a refusal names.

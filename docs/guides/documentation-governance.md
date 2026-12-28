@@ -755,6 +755,8 @@ tells the adopter's Renovate to leave the managed files alone
   indentation. An entry already equal in value, however formatted, leaves the
   file untouched, so a formatter and adoption do not take turns rewriting it
   (`TestRenovatePinRepairKeepsAdopterFormat`).
+- The entry is adoption's: a rewrite replaces it, and the report line names each path or package it
+  no longer lists. Keep your own in an entry with another description.
 - A file it cannot read or rewrite without risking the adopter's settings is
   reported with the entry to add by hand and left byte for byte, and adoption
   goes on with its other steps: a symbolic link, a directory or other
@@ -762,7 +764,10 @@ tells the adopter's Renovate to leave the managed files alone
   `.json5` name, comments or trailing commas in a `.json` file, mixed line
   endings, a `packageRules` that is not an array, two managed entries, a
   `packageRules` already holding 1024 entries without the managed one, and
-  configuration in the `renovate` member of `package.json`.
+  configuration in the `renovate` member of `package.json`. Beside the shared
+  preset, a file that is not strict JSON, or whose `packageRules` or
+  `customManagers` is not a list, is reported with no step, in the audit's words
+  ([how the audit says to repair](#how-the-audit-says-to-repair)).
 - The entry lists the managed files of every family an active facet enables:
   the documentation families under `docs:seo-portal` and the
   [Go API compatibility gate](api-compatibility.md) under `api:public-contract`, in a
@@ -1230,7 +1235,8 @@ The same gate judges the workflow pin manager that adoption adds beside that ent
 configuration holds the manager, it has to match what the auditing engine writes; audit
 names the file, each member that differs, with both values where they are plain strings, and the
 repair. A repository whose pins are all proven to be other engine builds than the auditing one gets
-a `[WARN]` instead, since nothing in it changed. A configuration without the manager is not judged.
+a `[WARN]` instead, since nothing in it changed. A configuration without the manager is not judged,
+except one that names the shared preset below.
 
 Discovery and rewrite safety follow the existing `renovate-ignore` rules above. A
 configuration that requires manual editing receives the entries to add. After editing,
@@ -1239,3 +1245,230 @@ run `praetorctl audit`; `TestRenovateEngineAdoptionReadback` and
 write/readback and unsafe paths. See Renovate's
 [`packageRules` documentation](https://docs.renovatebot.com/configuration-options/#packagerules)
 for rule order and matching semantics.
+
+### Leave shared entries to the preset
+
+Horistes (Greek for the boundary commissioner who fixes limits, pronounced ho-RIS-tees) is the
+repository `plurano/horistes`. Its `default.json` is a Renovate preset for many repositories. A
+repository that extends it can leave the three entries of adoption to it, so one change of the
+preset reaches it without a pull request.
+
+#### The form in which the preset counts
+
+The preset counts for one plain form of a configuration. Adoption and audit do not model how
+Renovate merges presets, rules and settings, so anything outside the form counts as not checked
+(`TestSharedPresetPlainForm`, `TestSharedPresetPlainFormProperty`):
+
+- The configuration is one strict JSON object.
+- Its members are those of `internal/adopt/renovate_preset_members.go`, each with a value of its
+  shape: `$schema`, `description`, `extends`, `packageRules` and `customManagers`; the settings of
+  pull requests, branches, commits, schedules, release age and version ranges; `configMigration`,
+  `constraints`, `customDatasources`, `dependencyDashboard`, `hostRules` without `enabled`,
+  `lockFileMaintenance`, `logLevelRemap`, `osvVulnerabilityAlerts`, `registryAliases`;
+  `vulnerabilityAlerts` whose own `packageRules` turn nothing on; `forkProcessing` as `enabled` or
+  `auto`; `enabledManagers` as a list that keeps `custom.regex` and `github-actions`; and the
+  settings of one manager (such as `github-actions`, `gomod` or `pip-compile`) with `enabled`,
+  `description`, `managerFilePatterns` and `vulnerabilityAlerts` alone. `ignorePresets` and
+  `ignorePaths` are not among them, whatever they hold (`TestSharedPresetMembers`).
+- `extends` is a list of strings that holds `github>plurano/horistes` itself, not a branch or tag
+  (`#main`) and not another preset of the repository (`:settings-sync`).
+- No name in `extends` takes arguments, so none holds `(`.
+- Behind `github>plurano/horistes` stand only `:dependencyDashboard`, `:gitSignOff`,
+  `:semanticCommits`, `docker:pinDigests` or `helpers:pinGitHubActionDigests`.
+- For the two `packageRules` entries, each entry of `packageRules` holds only `description`,
+  `enabled: false`, `allowedVersions`, `automerge`, `groupName`, `groupSlug`, `minimumReleaseAge`,
+  `prBodyNotes`, `schedule`, `matchDatasources`, `matchDepTypes`, `matchFileNames`, `matchManagers`,
+  `matchPackageNames`, `matchRepositories` and `matchUpdateTypes`, each with a value of its usual
+  kind.
+
+A configuration that names `plurano/horistes` in `extends` and is outside the form keeps its
+entries, and adoption writes what it writes without the preset. One line names the
+first thing outside the form, in the adoption report and in the audit. In text that is not strict
+JSON the name counts wherever it stands. A rule outside the last point leaves the pins with the
+preset and takes the two `packageRules` entries from it.
+
+#### What adoption writes and removes
+
+Where the preset counts and has the whole effect of the entry this run would write, adoption writes
+none and removes each copy of it: an entry equal to that one, or to what an earlier release wrote in
+its place, as a JSON value, whatever the order of its members (`TestSharedPresetRemovesCopies`,
+`TestSharedPresetEarlierTexts`). Earlier releases wrote a pin manager that followed `HEAD` or named
+the former forge address, an engine entry with the former names alone, and a managed-files entry
+with the paths of that run, so any list of paths a release managed counts. An earlier managed-files
+entry that lists a managed path the preset does not turn off goes too, for adoption would drop that
+path without the preset as well; the report names it, and the audit does not call such an entry a
+copy (`TestSharedPresetEarlierFilesEntryBeyondThePreset`).
+
+| Entry | The preset has its effect when |
+| --- | --- |
+| Managed files (`packageRules`) | it disables Renovate for every path the entry would list |
+| Engine packages (`packageRules`) | it disables every engine package name |
+| Workflow engine pins (`customManagers`) | one of its managers equals the one adoption writes, for the branch `main` |
+
+There, an entry under adoption's description that no release wrote is edited: it stays as it is, and
+a line names it (`TestSharedPresetEditedEntriesStay`). Where the audit fails over such an entry, its
+repair takes the entry out (below).
+A pin manager that follows another branch than the engine's default one is named the same way where
+the preset carries the manager for that default branch.
+
+The preset gives the pin manager for the branch `main` alone: where a repository holds no manager,
+the audit, which has no engine checkout, takes that branch. Under another default branch of the
+engine adoption keeps the manager or writes it (`TestSharedPresetEngineBranch`).
+
+Which preset rules count is a closed list (`TestSharedPresetClosedList`):
+
+- A rule disables only as a plain rule: `matchFileNames` or `matchPackageNames`, `enabled: false`,
+  at most a `description`, and at most a `matchRepositories` that excludes by name.
+- Such a `matchRepositories` holds only entries of the form `!owner/name` or `!owner/*`, none of
+  which names the repository of the `origin` remote, letter case ignored as Renovate ignores it.
+  Where the name is unknown, or an entry has another form (a positive entry, a regular expression,
+  another glob), the rule does not count (`TestSharedPresetMatchRepositories`).
+- A later rule takes that back, unless it holds only the members listed for `packageRules` above.
+  One that is outside them by `enabled: true` alone takes nothing back where it selects other names
+  or paths only.
+- The preset's own `extends` is not read: Renovate
+  [gives it lower precedence](https://docs.renovatebot.com/config-overview/) than the file's
+  settings.
+
+The report line names each removed entry.
+
+The preset is public. Adoption and audit read `default.json` on its default branch with the forge
+login where there is one, and without a login otherwise (`TestSharedPresetReadWithoutLogin`). While
+a read fails, adoption adds what is missing as without the preset, rewrites what an earlier release
+wrote, leaves each edited entry as it is, names it, and warns (`TestSharedPresetUnread`,
+`TestSharedPresetEditedEntriesUnread`, `TestSharedPresetUnreadNamesEditedEntries`). Without a login GitHub limits the reads per address, so give
+CI a `GITHUB_TOKEN`. An answer that is not one JSON object, one with text behind the object included,
+is a read that failed. A `standards-mcp` server started with `-audit-offline` reads no preset: its
+`standards_adopt` adds each entry as without it, and `praetorctl adopt` removes those copies again.
+Until then the online audit reports them: it fails them where the checkout holds the default branch
+of `origin` and that branch has no entry of adoption's in their place, and warns otherwise.
+
+For a file adoption does not write (JSONC, JSON5 or `package.json`), it names each missing entry
+with the text to add by hand, the pin manager under `customManagers` (`TestSharedPresetByHand`,
+`TestSharedPresetByHandJSON5`). Beside the shared preset its advice also names the entries of
+adoption's to remove (`TestSharedPresetAdviceByHand`), and for a file it cannot rewrite as it stands
+it says what the audit says (`TestSharedPresetCommentedSaysTheSame`). A preset that was not read is
+said there too, also where no entry is missing (`TestSharedPresetByHandUnreadNothingMissing`).
+
+#### What the audit says
+
+The `renovate-engine-bumps` audit gate counts an entry the preset has the effect of as if it stood
+in the repository (`TestSharedPresetAudit`):
+
+- It reports each copy beside the preset, an earlier release's text among them. A copy fails where
+  the default branch of `origin` holds no entry of adoption's in its place yet. Otherwise it is a
+  `[WARN]`: the preset can start to carry an entry at any time, which changes nothing in the
+  repository. In a checkout without that branch the line says that this was not checked. For a file
+  adoption does not write, it says to remove the copy by hand.
+- A configuration that names the preset needs each of the three entries from itself or from a preset
+  that counts. It fails and names what neither gives, so a preset that drops a rule or the manager,
+  or one that cannot be read, passes no missing entry (`TestSharedPresetUnreadMissingEntry`). The
+  managed-files entry is needed only where a managed path is left that no rule of the repository
+  disables.
+- One message names every finding and one repair for all of them (below).
+- `--offline` asks for no preset. Every generated pre-commit hook audits this way, so a missing
+  entry is a `[WARN]` that names it there, where the preset could carry it; the pre-push hook and CI
+  audit online.
+- Where `adoption.decline` names `renovate-ignore`, adoption writes and removes nothing, and the
+  audit judges the configuration as one without the preset, reads nothing and says so
+  (`TestSharedPresetDeclinedStep`).
+
+#### How the audit says to repair
+
+Every failure, and every warning about an entry the configuration holds, ends in one repair. The
+message names the entries to remove, by array and description: those its findings are about and any
+that stands twice, which adoption refuses. An offline warning about an entry the preset could carry
+has no repair, since nothing is known to be wrong. A warning behind the `[INFO]` line of a declared
+exception names no repair either, a copy among them.
+
+What follows the removal is what adoption's own writing makes of the text without those entries,
+which the audit asks it without publishing anything (`TestRenovateRepairFollowed` does each of these
+on the file):
+
+- it would write something: `remove the entries named above from <file>, then run praetorctl adopt`;
+- it would write nothing, as beside a preset that carries what was removed: `remove the entries
+  named above from <file>; nothing has to take their place`;
+- it does not write the file: `to repair by hand, for praetorctl adopt does not write <file>
+  (<reason>)`, with the step by hand.
+
+The reasons for the last are:
+
+- a file name adoption does not write (`.jsonc`, `.json5`, `package.json`): remove the named entries
+  by hand and add those `praetorctl adopt` lists;
+- `adoption.decline` names `renovate-ignore`: remove the named entries and add the current ones by
+  hand;
+- a text adoption cannot rewrite, with its own reason, such as a text that is not one strict JSON
+  object, mixed line endings, a `packageRules` or `customManagers` that is no list, more than 1024
+  entries in one of them or a result over 1 MiB: change that first.
+- managed paths that cannot be read beside a preset that is judged, with that error: change that
+  first. The findings stay as they are, and a line says that the managed-files entry was not judged;
+  without a finding the error is the answer. Beside any other configuration the audit asks for no
+  managed path (`TestSharedPresetUnreadablePaths`).
+
+An edit the adopter made on purpose goes with its entry. Keep it under another description, or
+declare an exception: an entry of `exceptions` in `.standards.yaml` with rule
+`renovate-engine-bumps` and the file as `path`. While it holds, the gate prints the failures on an
+`[INFO]` line, keeps the warnings and the note about the preset behind it, and passes
+(`TestSharedPresetDeclaredException`).
+
+In these states adoption writes:
+
+- Preset not read: adoption writes each missing entry into the file itself, and the audit reports
+  these as copies once the preset is read.
+- Configuration outside the plain form: adoption writes each missing entry into the file itself.
+- No engine checkout: adoption writes the pin manager for `main`; where the engine's default branch
+  is another, run it with `--lock-source-root` naming a clone of the engine.
+- The engine's own repository: the audit skips it (`[SKIP]`), and adoption writes the managed-files
+  entry alone.
+
+`TestRenovateRepairMatrix` judges 28,148 distinct inputs, a configuration together with what stands
+beside it: eight ways the managed-files entry and the engine entry each can stand and ten the pin
+manager, among them a manager on another branch with a former address or a changed pattern, with own
+entries before adoption's, in reverse order and among own rules that turn updates on again; with a
+preset that carries the entries, one that does not, one unread and an offline audit, the first also
+with a setting outside the form; in a file adoption writes, run from an engine checkout on `main`,
+on another branch or from none, in a file it does not write and with `renovate-ignore` declined.
+Where the message says to remove the named entries, doing so passes, after `praetorctl adopt` where
+it says to run it, and a second adoption changes nothing. Every other failing input gets the
+sentence that adoption does not write the file; where `praetorctl adopt` lists entries for one,
+removing the named ones and adding those passes. The whole matrix takes one to three minutes on a
+build machine; under the race detector the test takes every 31st input. It works on the text alone;
+the other tests named here read and write files.
+
+The matrix does not cover:
+
+- a file with comments or duplicate members, which gets no command (above);
+- the engine's own repository (`TestSharedPresetEngineRepositoryAdvice` pins adoption's advice
+  there);
+- a preset that carries only some of the entries, a setting outside the form other than
+  `ignorePaths`, own rules or managers other than the few above, and a configuration near the bound
+  of 1024 entries.
+
+With the preset as `plurano/horistes` holds it at `643a32b`, adoption leaves it the pins and, where
+every entry of `packageRules` is in the form, the engine packages. It has the DevContainer paths
+alone of the managed files, so the managed-files entry stays whole wherever another file is managed
+(`internal/adopt/testdata/shared-preset/main.json`).
+`internal/adopt/testdata/shared-preset/default.json` holds what it needs for all three
+(`TestSharedPresetFixtures`): a plain rule for every other file the engine writes.
+
+#### Limits
+
+- A configuration that reaches the preset only through another preset it extends is treated as one
+  that does not name it.
+- The audit takes an entry under adoption's description for the managed files as given and does not
+  read its paths.
+- The listed Renovate presets were read in Renovate 45.53.0; a later release can change them.
+- A `packageRules` entry outside the form takes the two `packageRules` entries from the preset and
+  leaves it the pin manager. A setting outside the form takes all three, even where Renovate would
+  leave the entries alone; `ignorePaths` is one, since it can hide the workflow files from the pin
+  manager.
+- The audit has no engine checkout, and asks adoption what it writes for `main`. Under another
+  default branch of the engine run `praetorctl adopt --lock-source-root` after the removal, also
+  where the message names no command. For a file adoption does not write, `praetorctl adopt` lists
+  the pin manager for the engine's default branch where a checkout records it, and for `main`
+  otherwise.
+- Renovate reads the preset when it runs, and the configuration names it without a revision. A change
+  of the preset that drops a rule or the manager therefore reaches Renovate before any audit of a
+  repository. The next online audit fails and names what is missing, and `praetorctl adopt` writes it
+  back (`TestSharedPresetAudit`, `TestRenovateRepairMatrix`). Where that audit is a required check, no
+  pull request merges there until then, the bot's own included.

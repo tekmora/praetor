@@ -5,6 +5,7 @@ package adopt
 
 import (
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -181,8 +182,9 @@ func checkPinnedElsewhere(t *testing.T, files map[string]string, running buildid
 	if warn != (err == nil) || warn != strings.HasPrefix(line, "[WARN] ") {
 		t.Fatalf("line=%q err=%v, want warning %t", line, err, warn)
 	}
-	if warn && (!strings.Contains(line, currentPinAddress) || !strings.Contains(line, "nothing here changed")) {
-		t.Errorf("warning lacks the wanted value or its reason: %s", line)
+	if warn && (!strings.Contains(line, currentPinAddress) || !strings.Contains(line, "nothing here changed") ||
+		!strings.Contains(line, foundPin+removeThenAdopt)) {
+		t.Errorf("warning lacks the wanted value, its reason or the repair: %s", line)
 	}
 }
 
@@ -233,19 +235,28 @@ func TestRenovatePinAuditDeclinedStep(t *testing.T) {
 	}
 }
 
-// TestRenovatePinAuditRepairOfAFileAdoptionLeavesAlone: with the managed-files entry doubled adoption touches nothing, so the
-// audit must not send anyone there.
-func TestRenovatePinAuditRepairOfAFileAdoptionLeavesAlone(t *testing.T) {
+// TestRenovatePinAuditRemovesDoubledEntries: with the managed-files entry doubled adoption touches nothing, so the repair
+// takes the doubled entries out before it sends anyone there, and then passes.
+func TestRenovatePinAuditRemovesDoubledEntries(t *testing.T) {
 	entry := `{"description": "` + renovateRuleDescription + `", "matchFileNames": ["a"], "enabled": false},`
 	root := t.TempDir()
-	mustWrite(t, filepath.Join(root, "renovate.json"), strings.Replace(stalePinDocument, `"packageRules": [`, `"packageRules": [`+entry+entry, 1))
+	path := filepath.Join(root, "renovate.json")
+	mustWrite(t, path, strings.Replace(stalePinDocument, `"packageRules": [`, `"packageRules": [`+entry+entry, 1))
 	_, err := AuditRenovateEngineBumps(t.Context(), root, runningEngine)
-	if err == nil || strings.Contains(err.Error(), "run praetorctl adopt") || !strings.Contains(err.Error(), "by hand, set packageNameTemplate to") ||
-		!strings.Contains(err.Error(), "two entries") {
+	if err == nil {
+		t.Fatal("a differing pin rule passed")
+	}
+	named := namedIn(err.Error(), "; found in renovate.json: ")
+	if !slices.Equal(named["packageRules"], []string{renovateRuleDescription}) ||
+		!slices.Equal(named["customManagers"], []string{renovatePinDescription}) || !strings.Contains(err.Error(), removeThenAdopt) {
 		t.Fatalf("%v", err)
 	}
-	if set := strings.Contains(err.Error(), "currentValueTemplate to"); !set {
-		t.Errorf("the second value is missing: %v", err)
+	mustWrite(t, path, string(edit(t, []byte(mustRead(t, path)), named, "")))
+	if err := reconcileRenovateIgnore(t.Context(), &adoptSession{repoPath: root, report: &AdoptReport{}}); err != nil {
+		t.Fatal(err)
+	}
+	if line, err := AuditRenovateEngineBumps(t.Context(), root, runningEngine); err != nil {
+		t.Errorf("%s %v", line, err)
 	}
 }
 
@@ -263,10 +274,12 @@ func TestRenovatePinAuditJudgesOnlyItsRule(t *testing.T) {
 		{"a branch the entry already follows", "renovate.json", strings.Replace(healthy, `"main"`, `"trunk"`, 1), false, []string{"[PASS]"}},
 		{"no manager", "renovate.json", healthy[:strings.Index(healthy, `,
 	"customManagers"`)] + "\n}\n", false, []string{"[PASS]"}},
-		{"package.json", "package.json", `{"renovate":` + stalePinDocument + `}`, true, []string{"set packageNameTemplate to"}},
+		{"package.json", "package.json", `{"renovate":` + stalePinDocument + `}`, true,
+			[]string{"praetorctl adopt does not write package.json"}},
 		{"missing and added members", "renovate.jsonc", strings.Replace(healthy, `"depNameTemplate"`, `"depName"`, 1), true,
-			[]string{"depNameTemplate is missing", "depName is not written by the engine", "replace the entry with"}},
-		{"only another member in a file adoption leaves alone", "renovate.jsonc", strings.Replace(healthy, "{40}", "{39}", 1), true, []string{"replace the entry with"}},
+			[]string{"depNameTemplate is missing", "depName is not written by the engine", "praetorctl adopt does not write renovate.jsonc"}},
+		{"only another member in a file adoption leaves alone", "renovate.jsonc", strings.Replace(healthy, "{40}", "{39}", 1), true,
+			[]string{"praetorctl adopt does not write renovate.jsonc"}},
 		{"another list", "renovate.json", strings.Replace(healthy, `"versions.txt"`, `"v"`, 1), false, []string{"[PASS]"}},
 		{"changed pattern", "renovate.json", strings.Replace(healthy, "{40}", "{39}", 1), true, []string{"matchStrings differs"}},
 		{"doubled entry", "renovate.json", strings.Replace(healthy, `{"customType": "regex", "description": "adopter's own \u003cmanager\u003e",`,
