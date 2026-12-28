@@ -939,7 +939,8 @@ The parser reads text as data in these forms:
 
 - a here-document whose delimiter is one bare word of letters, digits, `.`, `_` and `-`, the
   same word behind a backslash, or one quoted word without `$`, backquotes, quotes and
-  backslashes, with a closing line that is the same for every shell. Behind a bare delimiter a
+  backslashes. An empty quoted delimiter ends at the first blank line. The closing line must
+  be the same for every shell. Behind a bare delimiter a
   line that ends in a backslash is joined with the next one before it is compared, as Bash does,
   and a command behind that closing line is read as a command;
 - `$(...)`, `<(...)` and backquotes, but no here-document inside backquotes;
@@ -1066,6 +1067,13 @@ whole substitution is one operand of:
 - `-m`, also bundled as in `-am` or attached as in `-m"$(...)"`, `--message`, `--body`,
   `--notes` or `--title` of `git` or `gh`, with `$(...)` in double quotes;
 - `-F` of `git` or `gh`, with `<(...)`.
+- `--body-file` of `gh issue` and `gh pr` for creation, editing and comments, and for
+  pull request reviews and merges. Release creation and editing use `--notes-file`.
+  These options take the entire `<(...)` as the next word or after `=`. A repository
+  selector can precede the action. The option terminator `--` ends recognition.
+
+The independent forge-text check still needs to read the submitted text. Use a regular
+file or standard input when it cannot inspect a process substitution.
 
 Everywhere else the text is read as commands: a variable, `+=`, `export`, `declare`, `set --`,
 `printf -v`, an array, an argument of another program, `eval`. What a later command does with

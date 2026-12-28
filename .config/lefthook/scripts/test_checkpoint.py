@@ -856,6 +856,19 @@ class CheckpointTests(unittest.TestCase):
             {str(owned.resolve()), str(other.resolve())},
         )
 
+    def test_retry_refuses_prefix_only_worktree(self):
+        tree = self.add_linked_worktree()
+        sibling = tree.with_name(tree.name + " notes")
+        sibling.mkdir()
+        self.external_paths.append(sibling)
+        with (
+            patched("common", "_touched_paths", side_effect=TimeoutError),
+            self.assertRaises(TimeoutError),
+        ):
+            self.record_tool("sibling", sibling)
+        self.record_tool("sibling", sibling)
+        self.assert_recorder_did_not_end("sibling")
+
     def test_retry_does_not_finish_live_observation(self):
         """The same input can run concurrently in two recorders."""
         record, listing = self.session_record("same"), common_session._touched_paths

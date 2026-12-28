@@ -118,7 +118,8 @@ A failed observation can leave a retry marker. A successful retry clears it in t
 
 - If discovery failed on a single absolute `path` or `file_path`, the retry must identify
   the same tool input, checkout, resolved target, device and inode under the same listing
-  limit. The target must still identify a linked worktree.
+  limit. The resolved target must be inside a linked worktree marked by the retry.
+  A different worktree with a matching text prefix does not qualify.
 - If discovery succeeded but marking failed, a later observation must mark the entire
   same set of worktrees.
 

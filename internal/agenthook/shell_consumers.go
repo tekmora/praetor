@@ -669,13 +669,22 @@ func (l *commandList) takesMessage(place *shellPlace) bool {
 func shellLongFileOption(name string, words []string) string {
 	_, at := shellCommandWord(words)
 	args := words[at+1:]
-	if name == "gh" && len(args) >= 2 {
-		if (args[0] == "pr" || args[0] == "issue") && (args[1] == "create" || args[1] == "edit" || args[1] == "comment") {
-			return "--body-file"
-		}
-		if args[0] == "release" && (args[1] == "create" || args[1] == "edit") {
-			return "--notes-file"
-		}
+	if name != "gh" || slices.ContainsFunc(args, func(word string) bool { return shellBare(word) == "--" }) {
+		return ""
+	}
+	group, next, ok := nextGHPositional(args, 0)
+	action, _, found := nextGHPositional(args, next)
+	if !ok || !found {
+		return ""
+	}
+	if group == "release" && (action == "create" || action == "edit") {
+		return "--notes-file"
+	}
+	if group == "pr" && (action == "merge" || action == "review") {
+		return "--body-file"
+	}
+	if (group == "pr" || group == "issue") && (action == "create" || action == "edit" || action == "comment") {
+		return "--body-file"
 	}
 	return ""
 }
@@ -715,6 +724,9 @@ func (l *commandList) keep(text string) {
 			simple.keyword = simple.keyword && !assignmentWord.MatchString(text)
 			return
 		}
+	}
+	if simple.sends && shellBare(text) == "--" {
+		simple.fileOption = ""
 	}
 	simple.words = append(simple.words, text)
 }

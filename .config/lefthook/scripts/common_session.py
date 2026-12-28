@@ -386,7 +386,7 @@ def _list_marked_worktrees(sessions_dir, record_file, touched):
             time.sleep(LIST_PAUSE)
 
 
-def _retry_marker(marks, payload, root):
+def _retry_marker(marks, payload, root, touched=None):
     """Fingerprint a single absolute path. Never persist tool text, nor retry an opaque command."""
     name, data = _extract_tool_info(payload)
     if not isinstance(data, dict) or len(data) != 1 or name == "EnterWorktree":
@@ -399,6 +399,11 @@ def _retry_marker(marks, payload, root):
         resolved = Path(target).resolve(strict=True)
         info = resolved.stat()
     except (OSError, RuntimeError, ValueError):
+        return None
+    # A tool string can also name an unrelated prefix before a space.
+    if touched is not None and not any(
+        resolved.is_relative_to(tree) for tree in touched
+    ):
         return None
     identity = (str(resolved), info.st_dev, info.st_ino)
     proof = [str(root), name, data, identity, SESSION_INPUT_LIMIT]
@@ -429,10 +434,8 @@ def _record_markers(record_file, pending, payload, root, budget):
             pending.replace(failed)
         raise
     failed.unlink(missing_ok=True)
-    if (
-        retry is not None
-        and touched
-        and retry == _retry_marker(pending.parent, payload, root)
+    if retry is not None and retry == _retry_marker(
+        pending.parent, payload, root, touched
     ):
         retry.unlink(missing_ok=True)
     return touched

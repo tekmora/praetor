@@ -399,12 +399,11 @@ def adjacent(words):
     return ((words[i - 1], words[i]) for i in range(1, len(words)))
 
 
-def subcommand(args):
-    """The first word of git or gh that is no option and no value of a global option."""
+def positionals(args):
+    """Yield command words, skipping options and global option values."""
     for before, arg in adjacent(["", *args]):
         if not arg.startswith("-") and before not in GLOBAL_VALUE_OPTIONS:
-            return arg
-    return ""
+            yield arg
 
 
 def reads_data(words):
@@ -420,7 +419,7 @@ def reads_data(words):
         return False
     if name in DATA_SUBCOMMANDS:
         alias = any("alias." in arg for arg in args)
-        return not alias and subcommand(args) in DATA_SUBCOMMANDS[name]
+        return not alias and next(positionals(args), "") in DATA_SUBCOMMANDS[name]
     return name in DATA_PROGRAMS or INTERPRETER.fullmatch(name) is not None
 
 
@@ -684,23 +683,23 @@ class CommandList:
             if simple.sends:
                 simple.file_option = self.long_file_option(name, words)
         if simple.sends and option is FILE_OPTION and before.startswith("--"):
-            option_name = before.removesuffix("=")
-            return (
-                before.endswith("=") == attached and simple.file_option == option_name
-            )
+            expected = simple.file_option + ("=" if attached else "")
+            return before == expected
         return simple.sends
 
     @staticmethod
     def long_file_option(name, words):
-        """Name the message file option of an explicit receiver."""
+        if name != "gh" or any(bare(arg) == "--" for arg in words):
+            return ""
         after = command_word(words)[1] + 1
-        args = words[after:]
-        if name == "gh" and len(args) >= 2:
-            if args[0] in ("pr", "issue") and args[1] in ("create", "edit", "comment"):
-                return "--body-file"
-            if args[0] == "release" and args[1] in ("create", "edit"):
-                return "--notes-file"
-        return ""
+        args = positionals(words[after:])
+        group, action = next(args, ""), next(args, "")
+        if group == "release" and action in ("create", "edit"):
+            return "--notes-file"
+        if group == "pr" and action in ("merge", "review"):
+            return "--body-file"
+        actions = ("create", "edit", "comment")
+        return "--body-file" if group in ("pr", "issue") and action in actions else ""
 
     def keep(self, text):
         """Add a word from the program on; reserved words in front of it open or close."""
@@ -712,6 +711,8 @@ class CommandList:
             if prefix_word(text):
                 simple.keyword &= text in PREFIX_WORDS
                 return
+        if simple.sends and bare(text) == "--":
+            simple.file_option = ""
         simple.words.append(text)
 
     def separate(self, kind, sign):
