@@ -126,12 +126,14 @@ Contributors who installed `@nizos/probity` globally on their `PATH` may substit
      body. `forge validate-pr` then refuses it and names the recovery (`receiptRecovery` in
      `internal/forge/pr.go`): run `praetorctl gate run --path=.` on a clean checkout of the
      pushed head, then replace the fenced `receipt` block with the new `.standards-receipt.json`.
-     Editing the body re-runs the gate, since `.github/workflows/ci.yml` triggers on `edited`.
-   - All 9 required status checks in `.github/rulesets/main.json` must pass before merge:
+     Editing the body rechecks the receipt and documentation drift in
+     `.github/workflows/pull-request-governance.yml`. It leaves tests on the same commit running.
+   - All 11 required status checks in `.github/rulesets/main.json` must pass before merge:
      `Release & Bot Configuration Validation`, `Documentation Preset Builds`,
      `Standards & Invariant Verification Gate`, `DCO 1.1 & REUSE Compliance Gate`,
      `Platform Neutrality (Linux)`, `Platform Neutrality (macOS)`,
-     `Platform Neutrality (Windows)`, `Documentation Governance`, and
+     `Platform Neutrality (Windows)`, `Documentation Governance`,
+     `Review gate`, `Go API Compatibility`, and
      `Go Vulnerability & AST Security Scan`.
 
 ### The standards gate in CI

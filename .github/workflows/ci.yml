@@ -1,10 +1,10 @@
 name: CI Enforcement
+run-name: ${{ github.event_name == 'pull_request' && format('CI PR {0} from {1} to {2}', github.event.pull_request.number, github.event.pull_request.head.repo.id, github.base_ref) || github.ref_name }}
 
 # The hosted gate shape (internal/ghworkflow/hostedgate.go, docs/guides/workflow-triggers.md): a
 # pull request runs on every activity that can change what merges. Every job a pull request starts
 # fails a draft in its first step instead of running its work, and runs once the draft is marked
-# ready (ready_for_review). edited stays: the governance checklist step reads the pull request
-# body, so a body edit is an activity that changes the verdict.
+# ready (ready_for_review). pull-request-governance.yml validates mutable pull request text separately.
 #
 # A push runs on the protected branches (the default branch and the lts-* branches the ruleset
 # protects) and on checkpoint/** branches: their pre-push policy is lighter because this run is
@@ -20,7 +20,7 @@ on:
       - 'lts-*'
       - 'checkpoint/**'
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, edited]
+    types: [opened, synchronize, reopened, ready_for_review]
     branches:
       - main
       - 'lts-*'
@@ -154,43 +154,6 @@ jobs:
             exit 1
           fi
           echo "Linear history verified: zero merge commits."
-
-      # The gate runs unconditionally: an empty PR body is the one input the validator
-      # treats as a hard failure, so skipping the step for it would disable the gate
-      # exactly where it matters. The body is passed through the environment, never
-      # interpolated into the shell script.
-      - name: Validate PR Governance Checklist & Exit-0 Receipts
-        if: github.event_name == 'pull_request'
-        env:
-          PR_BODY: ${{ github.event.pull_request.body }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          printf '%s' "$PR_BODY" > "$RUNNER_TEMP/pr_body.txt"
-          go run ./cmd/standardsctl forge validate-pr \
-            --config=.standards.yaml \
-            --head-sha="$PR_HEAD_SHA" \
-            "$RUNNER_TEMP/pr_body.txt"
-
-      # Backported from a downstream adopter's blocking gate.
-      # compile-context --verify proves the agent instructions stay in sync with AGENTS.md, and
-      # docs sync harvests dependency documentation; neither checks whether this repository's own
-      # docs still describe what its code does. Nothing did, so documentation drifted silently.
-      # The surfaces are the docs_surfaces of .standards.yaml, the same declaration an adopter
-      # writes, and the check is the one adopters run (docs/guides/documentation-drift.md). The
-      # body is passed through the environment into a file, never interpolated into the script.
-      - name: Documentation Drift (user-discoverable surfaces)
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_BODY: ${{ github.event.pull_request.body }}
-        run: |
-          git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "${BASE_SHA}"
-          git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "${HEAD_SHA}"
-          printf '%s' "$PR_BODY" > "$RUNNER_TEMP/docs_drift_body.txt"
-          go run ./cmd/standardsctl docs references --path=. \
-            --base="$BASE_SHA" --head="$HEAD_SHA" \
-            --pr-body-file="$RUNNER_TEMP/docs_drift_body.txt"
 
       # #61: a commit made with its hooks skipped (a core.hooksPath override, --no-verify) carries
       # no proof that they ran, so these two steps re-run over every commit of the pull request
@@ -549,84 +512,6 @@ jobs:
         run: |
           echo "::error::a part of the gate failed, was cancelled or did not run"
           exit 1
-
-  # The release pipeline and the update bot are configured in files that nothing else
-  # compiles or executes, so a key that a tool stopped accepting rots silently until a
-  # release or a bot run fails. Both validators are run against the files themselves.
-  # Linux-only by nature: they are CI configuration checks, not a gate over host
-  # behaviour, so there is nothing for a macOS or Windows runner to prove (HISS-21).
-  # Unlike the parts of the standards gate it also runs on Renovate pull requests: it runs no tool unless one of
-  # the files changed, and Renovate's configuration migration pull request edits renovate.json.
-  config-validation:
-    name: Release & Bot Configuration Validation
-    runs-on: ubuntu-26.04
-    timeout-minutes: 10
-
-    steps:
-      # The hosted gate's draft step (see the harness job).
-      - name: Stop on a draft pull request
-        if: github.event.pull_request.draft == true
-        shell: bash
-        env:
-          TITLE: Gate not run on a draft
-          MESSAGE: >-
-            The gate did not run because the pull request is a draft.
-            It runs when the pull request is marked ready for review.
-        run: |
-          echo "::error title=$TITLE::$MESSAGE"
-          echo "$MESSAGE" >> "$GITHUB_STEP_SUMMARY"
-          exit 1
-
-      - name: Checkout Source Code
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
-
-      - name: Detect Configuration Changes
-        id: changed
-        uses: ./.github/actions/changed-paths
-        with:
-          paths: ".goreleaser.yaml renovate.json .github/workflows/ci.yml"
-
-      - name: Validate GoReleaser Configuration
-        if: steps.changed.outputs.run == 'true'
-        uses: goreleaser/goreleaser-action@v7
-        with:
-          distribution: goreleaser
-          version: '~> v2'
-          args: check
-
-      - name: Setup Node Toolchain
-        if: steps.changed.outputs.run == 'true'
-        uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-
-      # --strict fails on a configuration the bot would silently migrate, which is how a
-      # renamed option is caught: without it the validator reports the migration and still
-      # exits 0.
-      # --no-global validates renovate.json as repository config. A file named on the
-      # command line is otherwise read as global self-hosted config, which accepts
-      # global-only options (allowedCommands, onboarding) that the hosted bot rejects.
-      # The validator is pinned to an exact release, and Renovate moves the pin (the regex manager
-      # for this file in renovate.json), so a release that cannot be installed fails on its own
-      # pull request. A floating major broke every pull request that touched renovate.json when
-      # renovate 44.131.1 picked up a dependency npm cannot resolve (#709). npm names no cause
-      # for that failure, so a failed install prints the end of npm's debug log.
-      - name: Install The Pinned Renovate Validator
-        if: steps.changed.outputs.run == 'true'
-        env:
-          RENOVATE_VERSION: '44.198.0'
-        run: |
-          if ! npm install --no-audit --no-fund --prefix "$RUNNER_TEMP/renovate" "renovate@${RENOVATE_VERSION}"; then
-            tail -n 40 "$HOME"/.npm/_logs/*-debug-0.log
-            exit 1
-          fi
-
-      - name: Validate Renovate Configuration
-        if: steps.changed.outputs.run == 'true'
-        run: '"$RUNNER_TEMP/renovate/node_modules/.bin/renovate-config-validator" --strict --no-global renovate.json'
 
   # Both documentation presets ship to adopters, and nothing else builds them: before this
   # job the Starlight preset had never been built in CI and the MkDocs preset only on
