@@ -165,11 +165,15 @@ func TestBodyGateIdentity(t *testing.T) {
 		if err := step.Env.Decode(&env); err != nil {
 			t.Fatal(err)
 		}
+		if !strings.Contains(env["HISTORY_QUERY"], "timelineItems(last:1,itemTypes:[BASE_REF_CHANGED_EVENT])") {
+			t.Fatal("missing most recent retarget query")
+		}
 		for name, value := range map[string]string{
-			"PR_NUMBER":   "github.event.pull_request.number",
-			"PR_HEAD_SHA": "github.event.pull_request.head.sha",
-			"HEAD_REPO":   "github.event.pull_request.head.repo.id",
-			"BASE_REF":    "github.base_ref",
+			"PR_NUMBER":    "github.event.pull_request.number",
+			"PR_HEAD_SHA":  "github.event.pull_request.head.sha",
+			"BASE_CHANGED": "github.event.changes.base != null",
+			"HEAD_REPO":    "github.event.pull_request.head.repo.id",
+			"BASE_REF":     "github.base_ref",
 		} {
 			if env[name] != "${{ "+value+" }}" {
 				t.Errorf("unbound %s", name)
@@ -183,8 +187,9 @@ func TestBodyGateIdentity(t *testing.T) {
 // TestBodyGateRetarget checks the actual edit guard, including a fork with no linked PRs.
 func TestBodyGateRetarget(t *testing.T) {
 	reader := bodyGateReader(t, "code-run")
-	const fixture = `GITHUB_REPOSITORY=owner/repo PR_NUMBER=7 PR_HEAD_SHA=current HEAD_REPO=99 BASE_REF=main
+	const fixture = `GITHUB_REPOSITORY=owner/repo PR_NUMBER=7 PR_HEAD_SHA=current HEAD_REPO=99 BASE_REF=main BASE_CHANGED=false HISTORY_QUERY=query
 gh() {
+  if [[ "$1 $2" == "api graphql" ]]; then cat history; return; fi
   case "$*" in
     "api repos/owner/repo/actions/workflows/ci.yml") echo '{"id":12,"path":".github/workflows/ci.yml"}' ;;
     "api repos/owner/repo/actions/workflows/12/runs?event=pull_request&head_sha=current&per_page=100") cat response ;;
@@ -192,7 +197,7 @@ gh() {
   esac
 }
 `
-	const good = `{"workflow_id":12,"path":".github/workflows/ci.yml","run_number":4,"event":"pull_request","head_sha":"current","head_repository":{"id":99},"display_title":"CI PR 7 from 99 to main","status":"completed","conclusion":"success","pull_requests":[]}`
+	const good = `{"created_at":"2026-01-02T03:04:05Z","workflow_id":12,"path":".github/workflows/ci.yml","run_number":4,"event":"pull_request","head_sha":"current","head_repository":{"id":99},"display_title":"CI PR 7 from 99 to main","status":"completed","conclusion":"success","pull_requests":[]}`
 	const running = `"status":"in_progress","conclusion":null`
 	dir := t.TempDir()
 	for _, tc := range []struct {
@@ -220,9 +225,28 @@ gh() {
 		if err := os.WriteFile(filepath.Join(dir, "response"), []byte(response), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := util.RunCommand(t.Context(), dir, "bash", "-c", fixture+reader); (err == nil) != tc.allow {
-			t.Errorf("run %s: %v", tc.run, err)
-		}
+		checkTargetRun(t, dir, fixture+reader, "[]", tc.allow)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "response"), []byte(`{"total_count":1,"workflow_runs":[`+good+`]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checkTargetRun(t, dir, strings.Replace(fixture, "BASE_CHANGED=false", "BASE_CHANGED=true", 1)+reader, "[]", false)
+	checkTargetRun(t, dir, fixture+reader, `[{"createdAt":"2026-01-02T03:04:04Z"}]`, true)
+	checkTargetRun(t, dir, fixture+reader, `[{"createdAt":"2026-01-02T03:04:05Z"}]`, false)
+	checkTargetRun(t, dir, fixture+reader, `[{"createdAt":"2026-01-02T03:04:06Z"}]`, false)
+	checkTargetRun(t, dir, fixture+reader, "[{}]", false)
+	checkTargetRun(t, dir, fixture+reader, "null", false)
+}
+
+// checkTargetRun checks the most recent retarget, including a round trip back to the original branch.
+func checkTargetRun(t *testing.T, dir, script, nodes string, allow bool) {
+	t.Helper()
+	history := `{"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":` + nodes + `}}}}}`
+	if err := os.WriteFile(filepath.Join(dir, "history"), []byte(history), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := util.RunCommand(t.Context(), dir, "bash", "-c", script); (err == nil) != allow {
+		t.Errorf("expected allow=%v for retargets %s: %v", allow, nodes, err)
 	}
 }
 

@@ -152,7 +152,8 @@ no finding:
   Title and description edits leave the original code checks running. The configuration
   check verifies that the latest code run matches the pull request, source repository,
   exact commit and target branch. After changing the target, reopen the pull request
-  or push a new signed commit to run the checks against that branch.
+  or push a new signed commit to run the checks against that branch. Returning to the
+  previous target also needs a run created after the most recent branch change.
   Both `ci.yml` and `pull-request-governance.yml` run on pushes to
   `checkpoint/**`, the hosted run behind the lighter checkpoint pre-push policy
   ([remote checkpoints](git-hooks.md#remote-checkpoints)). A push carries no pull request, so the

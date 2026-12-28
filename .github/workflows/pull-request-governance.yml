@@ -59,11 +59,34 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HISTORY_QUERY: |
+            query($owner:String!,$name:String!,$number:Int!) {
+              repository(owner:$owner,name:$name) {
+                pullRequest(number:$number) {
+                  timelineItems(last:1,itemTypes:[BASE_REF_CHANGED_EVENT]) {
+                    nodes { ... on BaseRefChangedEvent { createdAt } }
+                  }
+                }
+              }
+            }
+          BASE_CHANGED: ${{ github.event.changes.base != null }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.id }}
           BASE_REF: ${{ github.base_ref }}
         shell: bash
         run: |
           set -euo pipefail
+          # Returning to the original branch must not revive its old checks.
+          # Compare immutable creation times. Retrying an old run is insufficient.
+          if [[ "$BASE_CHANGED" != false ]]; then
+            echo "::error::After retargeting, reopen the pull request or push a signed commit."
+            exit 1
+          fi
+          changed=$(gh api graphql -F owner="${GITHUB_REPOSITORY%/*}" -F name="${GITHUB_REPOSITORY##*/}" -F number="$PR_NUMBER" \
+            -f query="$HISTORY_QUERY" | jq -er '
+              select(.errors == null) | .data.repository.pullRequest.timelineItems.nodes
+              | if . == [] then 0
+                elif type == "array" and length == 1 then .[0].createdAt | fromdateiso8601
+                else error("Unreadable target history") end')
           workflows="repos/$GITHUB_REPOSITORY/actions/workflows"
           workflow=$(gh api "$workflows/ci.yml" |
             jq -er 'select(.path == ".github/workflows/ci.yml") | .id | numbers | select(. > 0)')
@@ -72,12 +95,13 @@ jobs:
           title="CI PR $PR_NUMBER from $HEAD_REPO to $BASE_REF"
           if ! gh api "$workflows/$workflow/runs?event=pull_request&head_sha=$PR_HEAD_SHA&per_page=100" |
             jq -e --arg title "$title" --arg sha "$PR_HEAD_SHA" --argjson workflow "$workflow" \
-              --argjson repo "$HEAD_REPO" --argjson pr "$PR_NUMBER" '
+              --argjson changed "$changed" --argjson repo "$HEAD_REPO" --argjson pr "$PR_NUMBER" '
               select(.total_count > 0 and .total_count == (.workflow_runs | length))
               | .workflow_runs
               | select(all(.[]; (.run_number | type) == "number"))
               | group_by(.run_number) | last | select(length == 1) | first
               | .workflow_id == $workflow and .path == ".github/workflows/ci.yml"
+                and (.created_at | fromdateiso8601) > $changed
                 and .event == "pull_request" and .head_sha == $sha and .head_repository.id == $repo
                 and .display_title == $title and (.pull_requests | type) == "array"
                 and (.pull_requests == [] or (.pull_requests | map(.number)) == [$pr])
