@@ -41,16 +41,23 @@ type earlierEntry struct {
 	written, edited string
 }
 
+// historicalEngineEntries reconstructs the two age-free selectors as earlier releases wrote them.
+func historicalEngineEntries(t *testing.T) (previous, former string) {
+	t.Helper()
+	previous = edited(t, writtenEngineEntry, `"minimumReleaseAge": "7 days",
+      `, "")
+	former = edited(t, previous, `"cordanaLLM/praetor/**",
+        "tekmora/praetor",
+        "tekmora/praetor/**"`, `"cordanaLLM/praetor/**"`)
+	return previous, former
+}
+
 // earlierEntries pairs each historical generated entry with an adopter edit that must survive.
 func earlierEntries(t *testing.T) []earlierEntry {
 	t.Helper()
 	former := edited(t, writtenPinEntry, currentPinAddress, formerPinAddress)
 	head := edited(t, former, `"currentValueTemplate": "main"`, `"currentValueTemplate": "HEAD"`)
-	previous := edited(t, writtenEngineEntry, `"minimumReleaseAge": "7 days",
-      `, "")
-	engine := edited(t, previous, `"cordanaLLM/praetor/**",
-        "tekmora/praetor",
-        "tekmora/praetor/**"`, `"cordanaLLM/praetor/**"`)
+	previous, engine := historicalEngineEntries(t)
 	fewer := edited(t, writtenFilesEntry, `".devcontainer/devcontainer.json",
         `, "")
 	retired := edited(t, writtenFilesEntry, `".devcontainer/Dockerfile.praetor"`,

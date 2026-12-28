@@ -1323,6 +1323,8 @@ Which preset rules count is a closed list (`TestSharedPresetClosedList`):
 
 - A rule disables only as a plain rule: `matchFileNames` or `matchPackageNames`, `enabled: false`,
   at most a `description`, and at most a `matchRepositories` that excludes by name.
+  A `matchPackageNames` rule may also set `minimumReleaseAge` to exactly `7 days`.
+  This exception does not apply to file selectors.
 - Such a `matchRepositories` holds only entries of the form `!owner/name` or `!owner/*`, none of
   which names the repository of the `origin` remote, letter case ignored as Renovate ignores it.
   Where the name is unknown, or an entry has another form (a positive entry, a regular expression,

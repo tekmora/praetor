@@ -206,7 +206,7 @@ func TestRenovateEngineEquivalentRulesTogether(t *testing.T) {
 // TestRenovateEngineReleaseAge checks fresh adoption, migration and a second run.
 func TestRenovateEngineReleaseAge(t *testing.T) {
 	const age = `"minimumReleaseAge": "7 days"`
-	previous := strings.Replace(writtenEngineEntry, age+",\n      ", "", 1)
+	previous, _ := historicalEngineEntries(t)
 	for _, tc := range []struct{ name, input string }{
 		{"new", "{}"},
 		{"previous", `{"packageRules":[` + previous + `]}`},
@@ -243,8 +243,7 @@ func TestRenovateEngineAgeCannotReplaceDisable(t *testing.T) {
 // TestRenovateEnginePreviousAgeAudit keeps previous output valid until readoption.
 func TestRenovateEnginePreviousAgeAudit(t *testing.T) {
 	root := t.TempDir()
-	previous := edited(t, writtenEngineEntry, `"minimumReleaseAge": "7 days",
-      `, "")
+	previous, _ := historicalEngineEntries(t)
 	mustWrite(t, filepath.Join(root, "renovate.json"), `{"packageRules":[`+previous+`]}`)
 	line, err := AuditRenovateEngineBumps(t.Context(), root, buildid.Identity{})
 	checkRepositoryVerdict(t, line, err, false, "renovate-engine-bumps")

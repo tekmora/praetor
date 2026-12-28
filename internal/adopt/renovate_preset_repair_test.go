@@ -178,9 +178,7 @@ func matrixStates(t *testing.T) (files, engine, pins []entryState) {
 	files = statesOf(t, writtenFilesEntry, edited(t, writtenFilesEntry, `".devcontainer/devcontainer.json",`, ""),
 		edited(t, writtenFilesEntry, dockerfile, dockerfile+`, "tools/own/package.json"`),
 		edited(t, writtenFilesEntry, dockerfile, `"tools/own/package.json"`), labelled(writtenFilesEntry), enabling(writtenFilesEntry))
-	former := edited(t, writtenEngineEntry, `"cordanaLLM/praetor/**",
-        "tekmora/praetor",
-        "tekmora/praetor/**"`, `"cordanaLLM/praetor/**"`)
+	_, former := historicalEngineEntries(t)
 	engine = statesOf(t, writtenEngineEntry, former,
 		edited(t, writtenEngineEntry, `"tekmora/praetor/**"`, `"tekmora/praetor/**", "acme/own-tool"`),
 		edited(t, writtenEngineEntry, `"tekmora/praetor/**"`, `"acme/own-tool"`), labelled(writtenEngineEntry), enabling(writtenEngineEntry))
@@ -990,4 +988,17 @@ func TestSharedPresetOfflineOutsideForm(t *testing.T) {
 	ignoring := strings.Replace(document, "{\n", "{\n  \"ignorePaths\": [\"vendor/**\"],\n", 1)
 	line, err = AuditRenovateEngineBumps(offline, presetHistory(t, "renovate.json", ignoring, ignoring), runningEngine)
 	checkVerdict(t, line, err, "[FAIL]", []string{pinEntryName, "ignorePaths"})
+}
+
+// TestSharedPresetRepairHistory keeps the historical selector independent of later schema additions.
+func TestSharedPresetRepairHistory(t *testing.T) {
+	_, engine, _ := matrixStates(t)
+	index := slices.IndexFunc(engine, func(state entryState) bool { return state.name == "earlier" })
+	if index < 0 || len(engine[index].entries) != 1 {
+		t.Fatal("repair matrix must contain one historical engine rule")
+	}
+	entry := engine[index].entries[0]
+	if strings.Contains(entry, "minimumReleaseAge") || strings.Contains(entry, "tekmora/praetor") {
+		t.Fatalf("former-name rule acquired a later field or name: %s", entry)
+	}
 }
