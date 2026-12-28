@@ -6,11 +6,9 @@ package ghworkflow
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -281,7 +279,7 @@ func TestReviewHoldOpenThreadPlanted(t *testing.T) {
 // reviewFixtureStub replaces gh entirely; only jq and Bash execute real parsing.
 const reviewFixtureStub = `#!/usr/bin/env bash
 set -euo pipefail
-MSYS2_ARG_CONV_EXCL='*' jq --binary -cn --args '$ARGS.positional' -- "$@" >> "$FIXTURE_DIR/calls"
+printf '%s\0' "$#" "$@" >> "$FIXTURE_DIR/calls"
 if [[ "$1 $2" == 'run rerun' ]]; then
   if [[ -f "$FIXTURE_DIR/refusal" ]]; then cat "$FIXTURE_DIR/refusal" >&2; exit 1; fi
   if [[ -f "$FIXTURE_DIR/read-only" ]]; then
@@ -388,16 +386,17 @@ func assertReviewCalls(t *testing.T, dir string, want [][]string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var got [][]string
-	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
-		var args []string
-		if err := json.Unmarshal([]byte(line), &args); err != nil {
-			t.Fatal(err)
+	var frames strings.Builder
+	for _, args := range want {
+		frames.WriteString(strconv.Itoa(len(args)))
+		frames.WriteByte(0)
+		for _, arg := range args {
+			frames.WriteString(arg)
+			frames.WriteByte(0)
 		}
-		got = append(got, args)
 	}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("gh argv=%q; want %q", got, want)
+	if string(data) != frames.String() {
+		t.Errorf("gh argv frames=%q; want %q", data, want)
 	}
 }
 
@@ -1435,7 +1434,7 @@ func TestReviewReleaseCancelledRefusal(t *testing.T) {
 			t.Errorf("refusal %q: %v %s", tc.message, err, out)
 		}
 		calls, readErr := readReviewFixture(t, dir, "calls")
-		if readErr != nil || strings.Count(string(calls), `"rerun"`) != 1 {
+		if readErr != nil || strings.Count(string(calls), "\x00rerun\x00") != 1 {
 			t.Errorf("expected a single attempt, got %s %v", calls, readErr)
 		}
 	}
@@ -1462,7 +1461,7 @@ func TestReviewReleaseExpiredScans(t *testing.T) {
 		assertReviewReleasePass(t, dir, "schedule", "")
 	}
 	calls, err := readReviewFixture(t, dir, "calls")
-	if err != nil || strings.Contains(string(calls), `"rerun"`) {
+	if err != nil || strings.Contains(string(calls), "\x00rerun\x00") {
 		t.Fatalf("expired rerun attempted: %s %v", calls, err)
 	}
 }
@@ -1485,4 +1484,19 @@ func TestReviewReleaseRefusalEscaping(t *testing.T) {
 	if err == nil || !strings.Contains(out, "unexpected refusal%0A::notice::") || strings.Contains(out, "\n::notice::") {
 		t.Fatalf("expected escaped failure, got %q %v", out, err)
 	}
+}
+
+// TestReviewArgumentFrames protects exact Bash argv boundaries without an external logger.
+func TestReviewArgumentFrames(t *testing.T) {
+	dir := reviewFixtures(t)
+	const script = "gh api graphql '' $'two\\nlines' ' * ' -- >/dev/null\ngh api graphql '3' >/dev/null"
+	if _, err := runReviewScript(t, dir, script); err != nil {
+		t.Fatal(err)
+	}
+	data, err := readReviewFixture(t, dir, "calls")
+	const frames = "6\x00api\x00graphql\x00\x00two\nlines\x00 * \x00--\x003\x00api\x00graphql\x003\x00"
+	if err != nil || string(data) != frames {
+		t.Fatalf("argument boundaries: %q, %v", data, err)
+	}
+	assertReviewCalls(t, dir, [][]string{{"api", "graphql", "", "two\nlines", " * ", "--"}, {"api", "graphql", "3"}})
 }
