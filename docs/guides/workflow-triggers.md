@@ -183,7 +183,9 @@ After resolving the last thread, a maintainer can dispatch `review-hold-release.
 on the default branch. Set `pull_request_number` and `expected_head_sha` to the PR
 number and its full lowercase commit SHA. The job checks only that pull request.
 It ignores stale heads, closed pulls and drafts, and rechecks the head before a
-rerun. A targeted dispatch only retries a failure caused by the review hold.
+rerun. A targeted dispatch only retries a failure caused by the review hold, and only
+when GitHub links the run to that single pull request. A fork and commit alone
+cannot distinguish two pull requests against different base branches.
 Leaving both inputs empty scans all open pull requests.
 
 A review or review comment checks only its own PR.

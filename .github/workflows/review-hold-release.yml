@@ -223,10 +223,13 @@ jobs:
             HOLD_CAUSE="workflow run read failed: pull request $PR_NUMBER"
             runs=$(review_pages "repos/$GITHUB_REPOSITORY/actions/workflows/portability.yml/runs?event=pull_request&head_sha=$HEAD_SHA" workflow_runs)
             run="$REVIEW_TMP/run.json"
-            jq --binary -c --arg head "$HEAD_SHA" --arg repo "$HEAD_REPO" --argjson number "$PR_NUMBER" '
+            # A fork can open multiple pull requests for one commit. A targeted
+            # release requires positive evidence that this run belongs to it alone.
+            jq --binary -c --arg head "$HEAD_SHA" --arg repo "$HEAD_REPO" --argjson number "$PR_NUMBER" --argjson targeted "$targeted" '
               [.[] | select(.head_sha == $head and .event == "pull_request") |
-                select(any(.pull_requests[]; .number == $number) or
-                  (.pull_requests == [] and $repo != "" and .head_repository.full_name == $repo))] |
+                select(if $targeted then (.pull_requests | length) == 1 and .pull_requests[0].number == $number
+                  else any(.pull_requests[]; .number == $number) or
+                    (.pull_requests == [] and $repo != "" and .head_repository.full_name == $repo) end)] |
               max_by(.run_number) // {}' "$runs" > "$run"
             # Busy runs keep their held steps. Every scheduled pass rescans open PRs,
             # so defer them until completion without cancelling another active leg.
@@ -283,6 +286,7 @@ jobs:
               then $number + ":" + $head else error("invalid target") end' "$GITHUB_EVENT_PATH")
             HOLD_CAUSE='open pull request read failed'
             if [[ "$target" == all ]]; then list_open_pulls; return; fi
+            targeted=true
             number=${target%:*}
             sha=${target#*:}
             prs="$REVIEW_TMP/dispatch-pr.json"
@@ -296,6 +300,7 @@ jobs:
           }
           HOLD_CAUSE='open pull request read failed'
           recover=false
+          targeted=false
           case "$GITHUB_EVENT_NAME" in
             workflow_dispatch) dispatch_pulls ;;
             pull_request_review|pull_request_review_comment)

@@ -98,3 +98,25 @@ func TestReviewDispatchHeadRace(t *testing.T) {
 		t.Errorf("head changed before rerun: %q %v", data, err)
 	}
 }
+
+// TestReviewDispatchAmbiguousRun rejects runs that the selected head shares with a different pull request.
+func TestReviewDispatchAmbiguousRun(t *testing.T) {
+	sha := strings.Repeat("a", 40)
+	for _, refs := range []string{"[]", `[{"number":2}]`, `[{"number":1},{"number":2}]`} {
+		t.Run(refs, func(t *testing.T) {
+			dir := reviewFixtures(t)
+			prepareTargetedReview(t, dir, sha)
+			writeReviewFixture(t, dir, "current-pr.json", fmt.Sprintf(
+				`{"number":1,"state":"open","draft":false,"head":{"sha":%q,"repo":{"full_name":"fixture/fork"}}}`, sha))
+			writeReviewFixture(t, dir, "event.json", fmt.Sprintf(
+				`{"inputs":{"pull_request_number":"1","expected_head_sha":%q}}`, sha))
+			runs := strings.Replace(reviewForkRun("fixture/fork", sha), `"pull_requests":[]`, `"pull_requests":`+refs, 1)
+			writeReviewFixture(t, dir, "runs.json", runs)
+			out, err := runReviewScript(t, dir, "GITHUB_EVENT_NAME=workflow_dispatch\n"+reviewHoldReleaseScript)
+			if err != nil {
+				t.Fatalf("dispatch: %s %v", out, err)
+			}
+			checkDispatchCalls(t, dir, false)
+		})
+	}
+}
