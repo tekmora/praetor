@@ -272,7 +272,8 @@ func TestRepairReplaysExpiredUnreadWaiver(t *testing.T) {
 // The recorded decision sits in the report it is checked in, so its entries are held against the manifest committed at the source
 // commit: an entry added for a changed unread script excuses nothing, whatever the report or the working tree say.
 func TestRepairRefusesUndeclaredUnreadWaiver(t *testing.T) {
-	report := waivedUnreadReport(t)
+	entered := time.Now()
+	report := unreadReport(t, entered, true)
 	forged := edits(changedToo(t, "gate.sh"), addedEntry(t, "gate.sh"))
 	if _, err := loadEditedReport(t, report, changedToo(t, "gate.sh")); err == nil ||
 		!strings.Contains(err.Error(), "Unread shell: touched gate.sh:3: ") {
@@ -287,7 +288,7 @@ func TestRepairRefusesUndeclaredUnreadWaiver(t *testing.T) {
 	refused("added live entry", "does not declare", forged)
 	refused("reworded reason", "does not declare", eachDecision(t, func(_, entry map[string]any) { entry["reason"] = "other words" }))
 	checkout := report.Cases[0].Public.Results[0].Checkout
-	both := unreadManifest(time.Now(), "run.sh", "gate.sh")
+	both := unreadManifest(entered, "run.sh", "gate.sh")
 	publicWrite(t, filepath.Join(checkout, ".standards.yaml"), both, 0o600)
 	refused("entry added to the working tree too", "does not declare", forged)
 	replaceCommittedManifest(t, checkout, both)
@@ -318,9 +319,14 @@ func replaceCommittedManifest(t *testing.T, checkout, text string) {
 
 // The recorded decision is evidence like the rest of the report: a list or a day that does not hold up is refused.
 func TestRepairRefusesTamperedUnreadDecision(t *testing.T) {
-	report := waivedUnreadReport(t)
+	// Use the original manifest date even when adoption crosses midnight.
+	// A second clock read could turn the altered dates back into the real ones.
 	today := time.Now()
+	report := unreadReport(t, today, true)
 	day := func(offset int) string { return today.AddDate(0, 0, offset).Format(time.DateOnly) }
+	otherDays := eachDecision(t, func(_, entry map[string]any) {
+		entry["entered"], entry["expires"] = day(-1), day(2)
+	})
 	for _, test := range []struct {
 		name string
 		want string
@@ -333,9 +339,8 @@ func TestRepairRefusesTamperedUnreadDecision(t *testing.T) {
 				}
 			}},
 		{"entry of another file", "excuses nothing", eachDecision(t, func(_, entry map[string]any) { entry["path"] = "other.sh" })},
-		{"entry with other days", "does not declare", eachDecision(t, func(_, entry map[string]any) {
-			entry["entered"], entry["expires"] = day(-1), day(2)
-		})},
+		{"entry with other days", "does not declare", otherDays},
+		{"entry after midnight", "does not declare", edits(datedOn(t, today.AddDate(0, 0, 1)), otherDays)},
 		{"added entry", "excuses nothing", addedEntry(t, "other.sh")},
 		{"entry that excuses nothing", "excuses nothing", func(_ map[string]any, attempts []map[string]any) {
 			for _, attempt := range attempts {
@@ -445,7 +450,8 @@ func TestRepairReadsNoCheckoutForAnEntryThatMatchesNothing(t *testing.T) {
 // The manifest is the one of the source commit. HEAD of the retained checkout moved after the run changes nothing: a commit that
 // declares another entry adds none, and one that drops the recorded entry takes none away.
 func TestRepairReadsManifestAtSourceCommitNotHead(t *testing.T) {
-	report := waivedUnreadReport(t)
+	entered := time.Now()
+	report := unreadReport(t, entered, true)
 	checkout := report.Cases[0].Public.Results[0].Checkout
 	forged := edits(changedToo(t, "gate.sh"), addedEntry(t, "gate.sh"))
 	commit := func(manifest string) {
@@ -454,11 +460,11 @@ func TestRepairReadsManifestAtSourceCommitNotHead(t *testing.T) {
 		fixtureGit(t, checkout, "add", ".standards.yaml")
 		fixtureGit(t, checkout, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--no-gpg-sign", "-m", "moved")
 	}
-	commit(unreadManifest(time.Now(), "run.sh", "gate.sh"))
+	commit(unreadManifest(entered, "run.sh", "gate.sh"))
 	if _, err := loadEditedReport(t, report, forged); err == nil || !strings.Contains(err.Error(), "does not declare") {
 		t.Errorf("entry that HEAD declares and the source commit does not: %v", err)
 	}
-	commit(unreadManifest(time.Now(), "gate.sh"))
+	commit(unreadManifest(entered, "gate.sh"))
 	if _, err := loadBesideRun(t, report, marshalReport(t, report)); err != nil {
 		t.Errorf("entry that the source commit declares and HEAD no longer does: %v", err)
 	}
