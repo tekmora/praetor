@@ -79,6 +79,21 @@ func TestPresentationFirstScreen(t *testing.T) {
 	checkFooterBadges(t, body, extra)
 }
 
+// TestTopBadgeLinkParentheses accepts balanced destinations and keeps trailing text visible.
+func TestTopBadgeLinkParentheses(t *testing.T) {
+	for _, tc := range []struct {
+		target, rule string
+		line         int
+	}{
+		{"(docs/Releases_(stable).md)", "", 0},
+		{"(docs/Releases_(stable).md", RuleIDBadgeBlock, 5},
+		{"(docs/Releases_(stable).md) notes", RuleIDBadgeBlock, 5},
+	} {
+		doc := strings.Replace(testsupport.ReadmeHeader, "(releases)", tc.target, 1)
+		checkFirstScreen(t, doc, tc.rule, tc.line)
+	}
+}
+
 // TestTopBadgeSubjectsAndContinuity rejects misleading labels and code between badges.
 func TestTopBadgeSubjectsAndContinuity(t *testing.T) {
 	const header = testsupport.ReadmeHeader

@@ -161,30 +161,29 @@ func Verify(content string, state State) error {
 // generated lines. Only blank lines touching a removal or the new footer are replaced.
 func withoutGenerated(content string, first, last int, migrate bool) (string, bool) {
 	lines := strings.Split(content, "\n")
+	if first >= 0 {
+		head, next := joinAcrossRemoval(lines[:first], lines, last+1)
+		lines = append(head, lines[next:]...)
+	}
+	if !migrate {
+		return strings.Join(lines, "\n"), false
+	}
 	kept := lines[:0]
 	var fence util.MarkdownFence
 	var custom bool
 	for i := 0; i < len(lines); {
-		if i == first {
-			kept, i = joinAcrossRemoval(kept, lines, last+1)
-			continue
-		}
 		line := lines[i]
+		if !fence.Inside(strings.TrimSpace(line)) {
+			if count := legacyPrefix(lines[i:]); count > 0 {
+				kept, i = joinAcrossRemoval(kept, lines, i+count)
+				continue
+			}
+			custom = custom || customBadge.MatchString(line)
+		}
 		kept = append(kept, line)
 		i++
-		if !migrate || fence.Inside(strings.TrimSpace(line)) {
-			continue
-		}
-		if count := legacySuffix(kept); count > 0 {
-			kept, i = joinAcrossRemoval(kept[:len(kept)-count], lines, i)
-		} else if customBadge.MatchString(line) {
-			custom = true
-		}
 	}
-	if migrate {
-		kept = trimSeparator(kept)
-	}
-	return strings.Join(kept, "\n"), custom
+	return strings.Join(trimSeparator(kept), "\n"), custom
 }
 
 // joinAcrossRemoval leaves one blank line between surviving blocks. At EOF
@@ -213,18 +212,63 @@ var legacySections = [][]string{
 	strings.Split(strings.Trim(legacyGovernanceHISS16, "\n"), "\n"),
 }
 
-// legacySuffix matches complete generated lines after earlier removals have joined
-// the section, so a badge inside a legacy section disappears in the same pass.
-func legacySuffix(lines []string) int {
-	if legacyBadge.MatchString(lines[len(lines)-1]) {
+// legacyPrefix recognizes a complete generated section before removing individual
+// badges, so a Markdown separator cannot split consecutive prose or table lines.
+func legacyPrefix(lines []string) int {
+	if legacyBadge.MatchString(lines[0]) {
 		return 1
 	}
 	for _, section := range legacySections {
-		if len(lines) >= len(section) && slices.Equal(lines[len(lines)-len(section):], section) {
-			return len(section)
+		if lines[0] != section[0] {
+			continue
+		}
+		if n := matchLegacySection(lines, section); n > 0 {
+			return n
 		}
 	}
 	return 0
+}
+
+// matchLegacySection skips only standalone generated badges between exact template
+// lines. A badge in a paragraph break can have a blank separator on either side.
+func matchLegacySection(lines, section []string) int {
+	i := 1 // legacyPrefix already matched the heading.
+	for _, want := range section[1:] {
+		if want == "" {
+			i = legacySeparatorEnd(lines, i)
+			if i < 0 {
+				return 0
+			}
+			continue
+		}
+		for i < len(lines) && legacyBadge.MatchString(lines[i]) {
+			i++
+		}
+		if i == len(lines) || lines[i] != want {
+			return 0
+		}
+		i++
+	}
+	return i
+}
+
+// legacySeparatorEnd accepts one exact blank line or the separator that removing
+// a generated badge would leave. Extra user-authored blank lines stay significant.
+func legacySeparatorEnd(lines []string, start int) int {
+	i := start
+	badge := false
+	for i < len(lines) {
+		if legacyBadge.MatchString(lines[i]) {
+			badge = true
+		} else if strings.Trim(lines[i], " \t") != "" {
+			break
+		}
+		i++
+	}
+	if badge || (i == start+1 && lines[start] == "") {
+		return i
+	}
+	return -1
 }
 
 // Reference labels of the block's badge links. Markdown reference labels are document-wide,

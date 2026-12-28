@@ -284,6 +284,38 @@ func TestAdoptForceRelocatesGovernanceBlockAfterH1ToEnd(t *testing.T) {
 	}
 }
 
+// TestAdoptBaselinesStatusBeforeRelocatedFooter checks the first snapshot against the
+// README an enforced audit reads after adoption moves the managed block past Usage.
+func TestAdoptBaselinesStatusBeforeRelocatedFooter(t *testing.T) {
+	const status = testCompliantHeader + "## Status\n\n" +
+		"![Security](https://img.shields.io/badge/security-ok-blue?style=for-the-badge)\n"
+	const usage = "## Usage\n\nRun it.\n"
+	repo := newTestRepo(t, "readme-status")
+	opts := AdoptOptions{LockSourceRoot: newAdoptLockSource(t), Path: repo}
+	if _, err := adoptOrStep(t, opts, false, reconcileManifest); err != nil {
+		t.Fatal(err)
+	}
+	enableReadmePresentationGate(t, repo)
+	path := filepath.Join(repo, readmeFile)
+	mustWrite(t, path, status+"\n"+previousRelativeBlock+"\n\n"+usage)
+	opts.RecordBaseline = true
+	if _, err := Adopt(t.Context(), opts); err != nil {
+		t.Fatal(err)
+	}
+	assertReadmeFooter(t, mustRead(t, path), status+"\n"+usage)
+	base, err := baseline.LoadBaseline(filepath.Join(repo, ".readme-baseline.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(base.Infractions) != 1 || base.Infractions[0].RuleID != readmepresentation.RuleIDBadgeBlock ||
+		base.Infractions[0].LineNumber != strings.Count(status, "\n") {
+		t.Fatalf("expected one finding on the security badge, got %+v", base.Infractions)
+	}
+	if _, err := readmepresentation.Audit(t.Context(), readmepresentation.Options{Root: repo, Baseline: base, Enforce: true}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestAdoptForcePreservesStandaloneFooterCRLF exercises a README whose only evidence
 // of the line ending convention is inside the block that adoption refreshes.
 func TestAdoptForcePreservesStandaloneFooterCRLF(t *testing.T) {

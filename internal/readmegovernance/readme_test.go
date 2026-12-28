@@ -217,11 +217,13 @@ func TestReconcileLegacyBadgeBeforeBlock(t *testing.T) {
 func TestReconcileMarkdownJoin(t *testing.T) {
 	heading, body, _ := strings.Cut(strings.TrimLeft(legacyGovernanceHISS16, "\n"), "\n\n")
 	interrupted := heading + "\n\n" + legacyHISS16Badge + "\n\n" + body
+	splitProse := strings.Replace(legacyGovernanceHISS16, "\nand modernized", "\n"+legacyHISS16Badge+"\nand modernized", 1)
 	for _, tc := range []struct{ name, input, want string }{
 		{"indented code", "Intro.\n" + previousBlock + "\n    example\n", "Intro.\n\n    example\n"},
 		{"paragraphs", "Intro.  \n" + previousBlock + "\nNext line.\n", "Intro.  \n\nNext line.\n"},
 		{"legacy badge", "# Demo\n\n" + legacyHISS16Badge + "\n\nHuman text.\n", "# Demo\n\nHuman text.\n"},
 		{"badge inside legacy section", "# Demo\n\n" + interrupted + "\nHuman text.\n", "# Demo\n\nHuman text.\n"},
+		{"badge between legacy prose lines", "# Demo" + splitProse + "\nHuman text.\n", "# Demo\n\nHuman text.\n"},
 		{"padded join", "Intro.  \n \t\n" + previousBlock + "\n\t\n\texample\n", "Intro.  \n\n\texample\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -236,6 +238,18 @@ func TestReconcileMarkdownJoin(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+// TestReconcilePreservesEditedLegacyProse keeps a near match even when a standalone
+// generated badge separates the two prose lines.
+func TestReconcilePreservesEditedLegacyProse(t *testing.T) {
+	edited := strings.Replace(legacyGovernanceHISS16, "and modernized", "and locally adapted", 1)
+	input := "# Demo" + strings.Replace(edited, "\nand locally", "\n"+legacyHISS16Badge+"\nand locally", 1)
+	want := "# Demo" + strings.Replace(edited, "\nand locally", "\n\nand locally", 1)
+	got, _, err := Reconcile(input, State{})
+	if err != nil || !strings.HasPrefix(got, want+"\n"+Start+"\n") {
+		t.Fatalf("edited section changed: %q, err=%v", got, err)
 	}
 }
 

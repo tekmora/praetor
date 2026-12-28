@@ -906,12 +906,29 @@ func (s *adoptSession) enforceReadmePresentation() (bool, error) {
 	return config.ReadmePresentationEnforced(s.repoPath)
 }
 
+// scanReadmeBaselineFindings measures the README the next audit will see. Moving a
+// mid-document footer can expose sections after an otherwise trailing Status block.
 func (s *adoptSession) scanReadmeBaselineFindings(ctx context.Context, previous *baseline.Baseline) ([]readmepresentation.Finding, error) {
 	enforce, err := s.enforceReadmePresentation()
 	if err != nil {
 		return nil, err
 	}
-	return readmepresentation.ScanBaselineFindings(ctx, s.repoPath, previous, enforce)
+	if s.declines("readme") || (!enforce && (previous == nil || previous.Absent)) {
+		return readmepresentation.ScanBaselineFindings(ctx, s.repoPath, previous, enforce)
+	}
+	full, err := repoFile(s.repoPath, readmeFile)
+	if err != nil {
+		return nil, err
+	}
+	content, changed, err := s.planReadme(ctx, full)
+	if err != nil && !errors.Is(err, errReadmeIdentityUnset) {
+		return nil, err
+	}
+	if changed {
+		return readmepresentation.CheckContent(s.repoPath, readmeFile, content)
+	}
+	// Missing identity, missing file or unchanged footer. The README step writes nothing.
+	return readmepresentation.CheckFile(ctx, s.repoPath, readmeFile)
 }
 
 // recordFirstBaseline scans the repository and records its first baseline at full. A scan that

@@ -30,10 +30,9 @@ type presentationLine struct {
 var (
 	// Shortcut images omit the destination and use their alt text as the reference label.
 	// Permit one balanced parenthetical label such as (unreleased) in badge URLs.
-	// Consume an optional outer link without using it to classify the image.
-	imageRe = regexp.MustCompile(`(?i)\[?!\[([^\]]*)\]` +
-		`(?:\(\s*<?((?:[^\s()<>]|\([^\s()<>]*\))+)>?(?:\s+["'][^"']*["'])?\s*\)|\[([^\]]*)\])?` +
-		`(?:\](?:\([^)]*\)|\[[^\]]*\]))?|<img\b[^>]*>`)
+	// Match the image alone so its outer link cannot affect classification.
+	imageRe = regexp.MustCompile(`(?i)!\[([^\]]*)\]` +
+		`(?:\(\s*<?((?:[^\s()<>]|\([^\s()<>]*\))+)>?(?:\s+["'][^"']*["'])?\s*\)|\[([^\]]*)\])?|<img\b[^>]*>`)
 	imageRefRe   = regexp.MustCompile(`^ {0,3}\[([^\]]+)\]:\s*<?([^>\s]+)`)
 	imageSrcRe   = regexp.MustCompile(`(?i)\ssrc\s*=\s*["']?([^\s"'<>]+)`)
 	imageAltRe   = regexp.MustCompile(`(?i)\salt\s*=\s*["']?([^"'>]+)`)
@@ -88,21 +87,62 @@ func (line *presentationLine) parse(raw string, refs map[string]string) {
 	line.heading, line.isH2 = sectionHeading(strings.TrimSpace(raw))
 	text := raw
 	if strings.Contains(text, "![") || strings.Contains(strings.ToLower(text), "<img") {
-		text = imageRe.ReplaceAllStringFunc(stripInlineCode(text), func(image string) string {
-			alt, src := imageSource(image, refs)
-			if src == "" {
-				return image // An unresolved shortcut is literal text.
-			}
-			if !hasBadgeStyle(src) {
-				line.figure = true
-			} else if len(line.badges) < 4 {
-				// Four images already prove overflow, even on one line.
-				line.badges = append(line.badges, badgeRank(alt, src))
-			}
-			return ""
-		})
+		text = line.stripImages(stripInlineCode(text), refs)
 	}
 	line.text = strings.TrimSpace(layoutTagRe.ReplaceAllString(text, ""))
+}
+
+// stripImages classifies resolved images and leaves literal shortcuts and surrounding text visible.
+func (line *presentationLine) stripImages(text string, refs map[string]string) string {
+	var visible strings.Builder
+	pos := 0
+	matches := imageRe.FindAllStringIndex(text, -1)
+	for i, span := range matches {
+		image := text[span[0]:span[1]]
+		alt, src := imageSource(image, refs)
+		if src == "" {
+			continue
+		}
+		if !hasBadgeStyle(src) {
+			line.figure = true
+		} else if len(line.badges) < 4 {
+			// Four images already prove overflow, even on one line.
+			line.badges = append(line.badges, badgeRank(alt, src))
+		}
+		start, end := span[0], span[1]
+		limit := len(text)
+		if i+1 < len(matches) {
+			limit = matches[i+1][0]
+		}
+		if start > pos && text[start-1] == '[' && image[0] == '!' {
+			if n := outerLinkLength(text[end:limit]); n > 0 {
+				start--
+				end += n
+			}
+		}
+		visible.WriteString(text[pos:start])
+		pos = end
+	}
+	visible.WriteString(text[pos:])
+	return visible.String()
+}
+
+// outerLinkLength consumes a complete reference or inline link suffix up to the next image.
+// EnclosedParens returns the entire remainder for an unmatched opening, which must stay visible.
+func outerLinkLength(tail string) int {
+	if strings.HasPrefix(tail, "][") {
+		if end := strings.IndexByte(tail[2:], ']'); end >= 0 {
+			return end + 3
+		}
+	}
+	if !strings.HasPrefix(tail, "](") {
+		return 0
+	}
+	closeAt := 2 + len(util.EnclosedParens(tail, 1))
+	if closeAt == len(tail) {
+		return 0
+	}
+	return closeAt + 1
 }
 
 // hasBadgeStyle reports whether an image source query string contains a recognized badge style after
