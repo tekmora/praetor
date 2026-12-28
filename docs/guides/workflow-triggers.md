@@ -148,9 +148,11 @@ no finding:
   draft step. Their schedule, dispatch and protected-branch push triggers stay.
   `pull-request-governance.yml` runs the required **Release & Bot Configuration Validation** check.
   On a pull request it reads the current text for the event head, validates the signed
-  receipt and checks documentation drift. On title or description edits to an open, ready pull
-  request, the code workflow skips its jobs under distinct names and leaves the original
-  checks running. A change to the target branch still starts a fresh code run.
+  receipt and checks documentation drift.
+  Title and description edits leave the original code checks running. The configuration
+  check verifies that the latest code run matches the pull request, source repository,
+  exact commit and target branch. After changing the target, reopen the pull request
+  or push a new signed commit to run the checks against that branch.
   Both `ci.yml` and `pull-request-governance.yml` run on pushes to
   `checkpoint/**`, the hosted run behind the lighter checkpoint pre-push policy
   ([remote checkpoints](git-hooks.md#remote-checkpoints)). A push carries no pull request, so the

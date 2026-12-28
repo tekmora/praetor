@@ -1,12 +1,10 @@
 name: CI Enforcement
+run-name: ${{ github.event_name == 'pull_request' && format('CI PR {0} from {1} to {2}', github.event.pull_request.number, github.event.pull_request.head.repo.id, github.base_ref) || github.ref_name }}
 
 # The hosted gate shape (internal/ghworkflow/hostedgate.go, docs/guides/workflow-triggers.md): a
 # pull request runs on every activity that can change what merges. Every job a pull request starts
 # fails a draft in its first step instead of running its work, and runs once the draft is marked
 # ready (ready_for_review). pull-request-governance.yml validates mutable pull request text separately.
-# Only known metadata edits skip code jobs. Retargeting must still run them. The
-# name prefix keeps skipped checks from shadowing real results on the same head.
-# The separate concurrency group lets in-flight code checks finish.
 #
 # A push runs on the protected branches (the default branch and the lts-* branches the ruleset
 # protects) and on checkpoint/** branches: their pre-push policy is lighter because this run is
@@ -22,7 +20,7 @@ on:
       - 'lts-*'
       - 'checkpoint/**'
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, edited]
+    types: [opened, synchronize, reopened, ready_for_review]
     branches:
       - main
       - 'lts-*'
@@ -34,7 +32,7 @@ concurrency:
   # gets its own group and is never cancelled, so every main commit gets its verdict (#1566:
   # a run per merge cancelled the 60 to 100 minute Windows job of the commit before).
   group: >-
-    ${{ github.workflow }}-${{ github.event.action == 'edited' && !github.event.pull_request.draft && !github.event.changes.base && (github.event.changes.body || github.event.changes.title) && 'text-' || '' }}${{ github.event.pull_request.number ||
+    ${{ github.workflow }}-${{ github.event.pull_request.number ||
     github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -48,14 +46,14 @@ jobs:
   # them ran once and that the merged coverage meets the floor. The job verify below is the
   # required check over all three.
   harness:
-    name: ${{ github.event.action == 'edited' && !github.event.pull_request.draft && !github.event.changes.base && (github.event.changes.body || github.event.changes.title) && 'Metadata only - ' || '' }}Verification Harness
+    name: Verification Harness
     # Skipped on a Renovate pull request, one the Renovate app (renovate[bot]) opened from a
     # renovate/ branch: the update is taken over on a signed-off branch whose own pull request runs
     # this job, and a rebase of every open Renovate branch would otherwise fill every runner. A
     # person's pull request from a branch named renovate/... runs it. github.head_ref is empty on
     # push, so push runs are unchanged. The skip keeps the check required (renovateBranchSkip in
     # internal/forge/workflow_guard.go).
-    if: "!(startsWith(github.head_ref, 'renovate/') && github.event.pull_request.user.login == 'renovate[bot]') && !(github.event.action == 'edited' && !github.event.pull_request.draft && !github.event.changes.base && (github.event.changes.body || github.event.changes.title))"
+    if: "!(startsWith(github.head_ref, 'renovate/') && github.event.pull_request.user.login == 'renovate[bot]')"
     runs-on: ubuntu-26.04
     # Keep a finite bound with headroom for normal runner variance. The job has outgrown its
     # limit three times: at 14-15 minutes it was cancelled during cache cleanup at a 15-minute
@@ -309,8 +307,8 @@ jobs:
   # their tests and takes its share (tools/testshard), so no list of names is written by hand.
   # strategy.job-total is the shard count: a change to the matrix alone changes it.
   race-shard:
-    name: ${{ github.event.action == 'edited' && !github.event.pull_request.draft && !github.event.changes.base && (github.event.changes.body || github.event.changes.title) && 'Metadata only - ' || '' }}Go Race Tests (shard ${{ matrix.shard }})
-    if: "!(startsWith(github.head_ref, 'renovate/') && github.event.pull_request.user.login == 'renovate[bot]') && !(github.event.action == 'edited' && !github.event.pull_request.draft && !github.event.changes.base && (github.event.changes.body || github.event.changes.title))"
+    name: Go Race Tests (shard ${{ matrix.shard }})
+    if: "!(startsWith(github.head_ref, 'renovate/') && github.event.pull_request.user.login == 'renovate[bot]')"
     runs-on: ubuntu-26.04
     # Above the 30 minutes go test allows one package, so that go names the test that hung.
     timeout-minutes: 45
@@ -391,12 +389,12 @@ jobs:
   # Every test go test -list names for the sharded packages ran in exactly one shard, and the
   # statement coverage of the harness and all shards together meets the floor.
   coverage:
-    name: ${{ github.event.action == 'edited' && !github.event.pull_request.draft && !github.event.changes.base && (github.event.changes.body || github.event.changes.title) && 'Metadata only - ' || '' }}Go Test Count And Coverage Floor
+    name: Go Test Count And Coverage Floor
     needs: [harness, race-shard]
     # !cancelled() keeps this job running after a part that stopped, so that it reports a draft
     # instead of being skipped, which a check reads as success; the step behind the draft step
     # then ends it.
-    if: "!(startsWith(github.head_ref, 'renovate/') && github.event.pull_request.user.login == 'renovate[bot]') && !cancelled() && !(github.event.action == 'edited' && !github.event.pull_request.draft && !github.event.changes.base && (github.event.changes.body || github.event.changes.title))"
+    if: "!(startsWith(github.head_ref, 'renovate/') && github.event.pull_request.user.login == 'renovate[bot]') && !cancelled()"
     runs-on: ubuntu-26.04
     timeout-minutes: 20
 
@@ -488,9 +486,9 @@ jobs:
   # a change does not need still runs and skips its heavy steps (ci filter), so a part that was
   # skipped did not run, and one that did not succeed means the gate did not pass.
   verify:
-    name: ${{ github.event.action == 'edited' && !github.event.pull_request.draft && !github.event.changes.base && (github.event.changes.body || github.event.changes.title) && 'Metadata only - ' || '' }}Standards & Invariant Verification Gate
+    name: Standards & Invariant Verification Gate
     needs: [harness, race-shard, coverage]
-    if: "!(startsWith(github.head_ref, 'renovate/') && github.event.pull_request.user.login == 'renovate[bot]') && always() && !(github.event.action == 'edited' && !github.event.pull_request.draft && !github.event.changes.base && (github.event.changes.body || github.event.changes.title))"
+    if: "!(startsWith(github.head_ref, 'renovate/') && github.event.pull_request.user.login == 'renovate[bot]') && always()"
     runs-on: ubuntu-26.04
     timeout-minutes: 5
 
@@ -535,9 +533,9 @@ jobs:
   # the same resolution; the audit is platform-neutral Go whose tests run in the verify
   # job (HISS-21).
   docs-presets:
-    name: ${{ github.event.action == 'edited' && !github.event.pull_request.draft && !github.event.changes.base && (github.event.changes.body || github.event.changes.title) && 'Metadata only - ' || '' }}Documentation Preset Builds
+    name: Documentation Preset Builds
     # Skipped on a Renovate pull request for the reason the harness job states.
-    if: "!(startsWith(github.head_ref, 'renovate/') && github.event.pull_request.user.login == 'renovate[bot]') && !(github.event.action == 'edited' && !github.event.pull_request.draft && !github.event.changes.base && (github.event.changes.body || github.event.changes.title))"
+    if: "!(startsWith(github.head_ref, 'renovate/') && github.event.pull_request.user.login == 'renovate[bot]')"
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     env:

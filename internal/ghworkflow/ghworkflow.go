@@ -71,8 +71,6 @@ type RunDefaults struct {
 // repository ("./.github/workflows/<file>") or "<owner>/<repo>/.github/workflows/<file>@<ref>".
 // Env is raw for the reason Step.Env is.
 type Job struct {
-	// SkipsTextEdit retains the guard after check discovery resolves a dynamic job name.
-	SkipsTextEdit   bool           `yaml:"-"`
 	Name            string         `yaml:"name"`
 	Uses            string         `yaml:"uses"`
 	With            map[string]any `yaml:"with"`

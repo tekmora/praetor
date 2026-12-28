@@ -12,6 +12,7 @@ on:
     branches: [main, 'lts-*', 'checkpoint/**']
 
 permissions:
+  actions: read
   contents: read
   pull-requests: read
 
@@ -48,6 +49,44 @@ jobs:
           echo "::error title=$TITLE::$MESSAGE"
           echo "$MESSAGE" >> "$GITHUB_STEP_SUMMARY"
           exit 1
+
+      # An edited run in ci.yml would replace the required suite even if every
+      # job skipped. Keep that suite intact and check its target separately.
+      - name: Confirm the code run targets this pull request
+        id: code-run
+        if: github.event_name == 'pull_request' && github.event.action == 'edited'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.id }}
+          BASE_REF: ${{ github.base_ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          workflows="repos/$GITHUB_REPOSITORY/actions/workflows"
+          workflow=$(gh api "$workflows/ci.yml" |
+            jq -er 'select(.path == ".github/workflows/ci.yml") | .id | numbers | select(. > 0)')
+          # Fork runs can lack pull_requests. The run name records the original
+          # target, PR and source repository even after a base branch change.
+          title="CI PR $PR_NUMBER from $HEAD_REPO to $BASE_REF"
+          if ! gh api "$workflows/$workflow/runs?event=pull_request&head_sha=$PR_HEAD_SHA&per_page=100" |
+            jq -e --arg title "$title" --arg sha "$PR_HEAD_SHA" --argjson workflow "$workflow" \
+              --argjson repo "$HEAD_REPO" --argjson pr "$PR_NUMBER" '
+              select(.total_count > 0 and .total_count == (.workflow_runs | length))
+              | .workflow_runs
+              | select(all(.[]; (.run_number | type) == "number"))
+              | group_by(.run_number) | last | select(length == 1) | first
+              | .workflow_id == $workflow and .path == ".github/workflows/ci.yml"
+                and .event == "pull_request" and .head_sha == $sha and .head_repository.id == $repo
+                and .display_title == $title and (.pull_requests | type) == "array"
+                and (.pull_requests == [] or (.pull_requests | map(.number)) == [$pr])
+                and (if .status == "completed" then .conclusion == "success"
+                     else .conclusion == null and (.status == "queued" or .status == "in_progress") end)
+              ' > /dev/null; then
+            echo "::error::No matching active or successful CI run. After retargeting, reopen the pull request or push a signed commit."
+            exit 1
+          fi
 
       # Renovate branches retain their configuration checks. Only the signed
       # takeover branch receives the receipt and documentation requirements.

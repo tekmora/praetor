@@ -195,12 +195,8 @@ func checkEngineWorkflowConcurrency(t *testing.T, workflows fs.FS, name string) 
 	if util.YAMLMappingValue(&spec.On, "pull_request") == nil {
 		return
 	}
-	expected := HostedGateConcurrencyGroup
-	if name == "ci.yml" {
-		expected = TextEditConcurrencyGroup
-	}
-	if got := scalarValue(&spec.Concurrency, "group"); got != expected {
-		t.Errorf("group = %q, want %q", got, expected)
+	if got := scalarValue(&spec.Concurrency, "group"); got != HostedGateConcurrencyGroup {
+		t.Errorf("group = %q, want %q", got, HostedGateConcurrencyGroup)
 	}
 	for _, event := range [...]string{"pull_request_review", "pull_request_review_comment"} {
 		if util.YAMLMappingValue(&spec.On, event) != nil {

@@ -5,6 +5,7 @@
 package forge
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,8 +34,9 @@ func TestBodyGateTriggers(t *testing.T) {
 		if err := spec.On.Decode(&events); err != nil {
 			t.Fatal(err)
 		}
-		want := []string{"opened", "synchronize", "reopened", "ready_for_review", "edited"}
+		want := []string{"opened", "synchronize", "reopened", "ready_for_review"}
 		if file == "pull-request-governance.yml" {
+			want = append(want, "edited")
 			if len(spec.Jobs) != 1 {
 				t.Fatal("extra jobs on body edits")
 			}
@@ -84,7 +86,7 @@ func TestBodyGateHeadBinding(t *testing.T) {
 // TestBodyGateCurrentText runs the workflow reader with a fixture forge response.
 // An old event payload, a retargeted pull or a failed read must never certify a new head.
 func TestBodyGateCurrentText(t *testing.T) {
-	reader := bodyGateReader(t)
+	reader := bodyGateReader(t, "proof")
 	const fixture = `gh() { test "$*" = "api repos/owner/repo/pulls/7" || return 1; cat response; }
 GITHUB_REPOSITORY=owner/repo PR_NUMBER=7 PR_HEAD_SHA=current BASE_REF=main RUNNER_TEMP=.
 `
@@ -117,7 +119,7 @@ GITHUB_REPOSITORY=owner/repo PR_NUMBER=7 PR_HEAD_SHA=current BASE_REF=main RUNNE
 }
 
 // bodyGateReader returns the live workflow step after checking its Linux dependencies.
-func bodyGateReader(t *testing.T) string {
+func bodyGateReader(t *testing.T, id string) string {
 	t.Helper()
 	if runtime.GOOS != "linux" {
 		t.Skip("the workflow runs on Linux")
@@ -133,7 +135,7 @@ func bodyGateReader(t *testing.T) string {
 		t.Fatal(err)
 	}
 	for _, step := range spec.Jobs["config-validation"].Steps {
-		if step.ID == "proof" {
+		if step.ID == id {
 			return step.Run
 		}
 	}
@@ -141,50 +143,85 @@ func bodyGateReader(t *testing.T) string {
 	return ""
 }
 
-// TestBodyGateRetarget keeps the full run on a base change, including edits that also changed text.
-func TestBodyGateRetarget(t *testing.T) {
+// TestBodyGateIdentity checks the event and the values passed to the live shell guard.
+func TestBodyGateIdentity(t *testing.T) {
 	workflows, _ := engineWorkflows(t)
-	spec, err := ghworkflow.Parse(workflows["ci.yml"])
+	const title = "format('CI PR {0} from {1} to {2}', github.event.pull_request.number, github.event.pull_request.head.repo.id, github.base_ref)"
+	if !strings.Contains(string(workflows["ci.yml"]), "run-name: ${{ github.event_name == 'pull_request' && "+title+" || github.ref_name }}") {
+		t.Fatal("missing PR, fork or base in the native run name")
+	}
+	spec, err := ghworkflow.Parse(workflows["pull-request-governance.yml"])
 	if err != nil {
 		t.Fatal(err)
 	}
-	for id, job := range spec.Jobs {
-		if !strings.HasPrefix(job.Name, ghworkflow.TextEditName) || !strings.HasSuffix(job.If, ghworkflow.TextEditSkip) {
-			t.Errorf("job %s can shadow a code check", id)
+	for _, step := range spec.Jobs["config-validation"].Steps {
+		if step.ID != "code-run" {
+			continue
 		}
+		if step.If != "github.event_name == 'pull_request' && github.event.action == 'edited'" {
+			t.Fatal("every edit requires code-run proof")
+		}
+		var env map[string]string
+		if err := step.Env.Decode(&env); err != nil {
+			t.Fatal(err)
+		}
+		for name, value := range map[string]string{
+			"PR_NUMBER":   "github.event.pull_request.number",
+			"PR_HEAD_SHA": "github.event.pull_request.head.sha",
+			"HEAD_REPO":   "github.event.pull_request.head.repo.id",
+			"BASE_REF":    "github.base_ref",
+		} {
+			if env[name] != "${{ "+value+" }}" {
+				t.Errorf("unbound %s", name)
+			}
+		}
+		return
 	}
-	if !strings.Contains(ghworkflow.TextEdit, "!github.event.changes.base") {
-		t.Fatal("retargets must run code checks")
-	}
+	t.Fatal("missing native run proof")
 }
 
-// TestBodyGatePartialGuard prevents a skipped job from masking a required check.
-func TestBodyGatePartialGuard(t *testing.T) {
-	workflows, _ := engineWorkflows(t)
-	spec, err := ghworkflow.Parse(workflows["ci.yml"])
-	if err != nil {
-		t.Fatal(err)
-	}
-	for id, job := range spec.Jobs {
-		if codeCheckJobs(&spec).Jobs[id].Name == job.Name {
-			t.Fatalf("unrecognized check %s", id)
+// TestBodyGateRetarget checks the actual edit guard, including a fork with no linked PRs.
+func TestBodyGateRetarget(t *testing.T) {
+	reader := bodyGateReader(t, "code-run")
+	const fixture = `GITHUB_REPOSITORY=owner/repo PR_NUMBER=7 PR_HEAD_SHA=current HEAD_REPO=99 BASE_REF=main
+gh() {
+  case "$*" in
+    "api repos/owner/repo/actions/workflows/ci.yml") echo '{"id":12,"path":".github/workflows/ci.yml"}' ;;
+    "api repos/owner/repo/actions/workflows/12/runs?event=pull_request&head_sha=current&per_page=100") cat response ;;
+    *) return 1 ;;
+  esac
+}
+`
+	const good = `{"workflow_id":12,"path":".github/workflows/ci.yml","run_number":4,"event":"pull_request","head_sha":"current","head_repository":{"id":99},"display_title":"CI PR 7 from 99 to main","status":"completed","conclusion":"success","pull_requests":[]}`
+	const running = `"status":"in_progress","conclusion":null`
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		run   string
+		allow bool
+	}{
+		{good, true},
+		{strings.Replace(good, `"status":"completed","conclusion":"success"`, running, 1), true},
+		{strings.Replace(good, "[]", `[{"number":7}]`, 1), true},
+		{strings.Replace(good, "[]", `[{"number":8}]`, 1), false},
+		{strings.Replace(good, "main", "lts-old", 1), false},
+		{strings.Replace(good, "PR 7", "PR 8", 1), false},
+		{strings.Replace(good, "current", "old", 1), false},
+		{strings.Replace(good, "pull_request", "push", 1), false},
+		{strings.Replace(good, "12", "13", 1), false},
+		{strings.Replace(good, "99", "100", 1), false},
+		{strings.Replace(good, "success", "failure", 1), false},
+		{"{}", false},
+		{"", false},
+		{good + "," + good, false},
+		{good + "," + strings.NewReplacer("success", "failure", "4", "5").Replace(good), false},
+	} {
+		count := 1 + strings.Count(tc.run, "},{")
+		response := fmt.Sprintf(`{"total_count":%d,"workflow_runs":[%s]}`, count, tc.run)
+		if err := os.WriteFile(filepath.Join(dir, "response"), []byte(response), 0o600); err != nil {
+			t.Fatal(err)
 		}
-		for _, field := range []string{"name", "guard", "extra"} {
-			changed := job
-			switch field {
-			case "name":
-				changed.Name = strings.TrimPrefix(job.Name, ghworkflow.TextEditName)
-			case "guard":
-				changed.If = strings.TrimSuffix(job.If, ghworkflow.TextEditSkip)
-			case "extra":
-				changed.If = "false || " + job.If
-			}
-			spec.Jobs[id] = changed
-			got := codeCheckJobs(&spec).Jobs[id]
-			if got.Name != changed.Name || got.If != changed.If {
-				t.Errorf("normalized %s with invalid %s", id, field)
-			}
-			spec.Jobs[id] = job
+		if _, err := util.RunCommand(t.Context(), dir, "bash", "-c", fixture+reader); (err == nil) != tc.allow {
+			t.Errorf("run %s: %v", tc.run, err)
 		}
 	}
 }
@@ -210,26 +247,6 @@ func TestBodyGateRuleset(t *testing.T) {
 	}
 	if err := ValidateRepositoryRuleset(stored, "main", policy.BranchProtection, contexts); err != nil {
 		t.Fatalf("ruleset for %v: %v", contexts, err)
-	}
-}
-
-// TestBodyGateMixedCoverage requires every dependency that runs while the aggregate skips.
-func TestBodyGateMixedCoverage(t *testing.T) {
-	workflows, _ := engineWorkflows(t)
-	spec, err := ghworkflow.Parse(workflows["ci.yml"])
-	if err != nil {
-		t.Fatal(err)
-	}
-	harness := spec.Jobs["harness"]
-	harness.Name = strings.TrimPrefix(harness.Name, ghworkflow.TextEditName)
-	harness.If = strings.TrimSuffix(harness.If, ghworkflow.TextEditSkip)
-	spec.Jobs["harness"] = harness
-	if !provenDraftStepAggregate(codeCheckJobs(&spec), "verify") {
-		t.Error("text edits on ready pulls cannot change the draft proof")
-	}
-	jobs, err := provenContextJobs(&spec, "tekmora/praetor", calledWorkflows{}, nil)
-	if err != nil || len(jobs["harness"]) == 0 || len(jobs["verify"]) == 0 {
-		t.Fatalf("mixed guards dropped an independent check: %v, %v", jobs, err)
 	}
 }
 

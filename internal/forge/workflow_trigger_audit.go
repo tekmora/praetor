@@ -532,18 +532,17 @@ func heldOnDraft(h draftHandling) bool {
 // callees holds every workflow of the repository by file name, for a job that calls one
 // (workOnDraft).
 func (w *triggerWorkflow) draftDecisions(callees map[string]*workflowSpec) (map[string]jobDecision, []string) {
-	spec := codeCheckJobs(&w.spec)
-	ids := sortedJobIDs(spec.Jobs)
+	ids := sortedJobIDs(w.spec.Jobs)
 	work := make(map[string]draftHandling, len(ids))
-	proven := provenDraftSkips(spec)
+	proven := provenDraftSkips(&w.spec)
 	for i := 0; i < len(ids) && i < maxJobsPerFile; i++ {
-		job := spec.Jobs[ids[i]]
+		job := w.spec.Jobs[ids[i]]
 		work[ids[i]] = workOnDraft(&job, callees)
 		if proven[ids[i]] {
 			work[ids[i]] = draftProvenSkip
 		}
 	}
-	return jobDraftDecisions(spec.Jobs, ids, work)
+	return jobDraftDecisions(w.spec.Jobs, ids, work)
 }
 
 // jobDraftDecisions decides each of jobs, whose IDs ids lists in name order, once: in needs order

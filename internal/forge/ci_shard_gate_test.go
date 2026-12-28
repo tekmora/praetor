@@ -38,7 +38,7 @@ func engineCI(t *testing.T) workflowSpec {
 	if err != nil {
 		t.Fatalf("parse ci.yml: %v", err)
 	}
-	return *codeCheckJobs(&spec)
+	return spec
 }
 
 // ciGateGap says how the gate job of spec could pass while a part did not succeed, or "".

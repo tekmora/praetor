@@ -358,35 +358,6 @@ func workflowContextJobs(data []byte, identity string, called calledWorkflows, o
 	return jobs, nil
 }
 
-// codeCheckJobs resolves the paired metadata guard on the runs that verify code.
-// Neither a skip alone nor a dynamic name alone certifies a required context.
-func codeCheckJobs(spec *workflowSpec) *workflowSpec {
-	var resolved *workflowSpec
-	for id, job := range spec.Jobs {
-		name, named := strings.CutPrefix(job.Name, ghworkflow.TextEditName)
-		condition, guarded := strings.CutSuffix(job.If, ghworkflow.TextEditSkip)
-		if !named || !guarded || name == "" {
-			continue
-		}
-		switch condition {
-		case renovateBranchSkip, renovateBranchSkip + " && always()", renovateBranchSkip + " && !cancelled()":
-		default:
-			continue
-		}
-		if resolved == nil {
-			clone := *spec
-			clone.Jobs = maps.Clone(spec.Jobs)
-			resolved = &clone
-		}
-		job.Name, job.If, job.SkipsTextEdit = name, condition, true
-		resolved.Jobs[id] = job
-	}
-	if resolved == nil {
-		return spec
-	}
-	return resolved
-}
-
 // provenContextJobs retains independent proofs for the trigger audit even when
 // another job cannot be expanded. Ruleset and rename callers require a complete
 // inventory through workflowContextJobs, or name what is left out through omit.
@@ -394,7 +365,6 @@ func provenContextJobs(spec *workflowSpec, identity string, called calledWorkflo
 	if len(spec.Jobs) > maxJobsPerFile {
 		return nil, fmt.Errorf("workflow exceeds %d jobs", maxJobsPerFile)
 	}
-	spec = codeCheckJobs(spec)
 	ids := sortedJobIDs(spec.Jobs)
 	covered := aggregateCoveredJobs(spec, ids, jobCheckContexts)
 	contexts := make(map[string][]string)

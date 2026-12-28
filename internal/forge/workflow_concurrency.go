@@ -126,12 +126,7 @@ func sharedPRGroup(group *yaml.Node, event string) (shared, known bool) {
 		return false, false
 	}
 	shared, known = true, true
-	// The extra text prefix only splits PR edits into a separate group.
-	value := group.Value
-	if value == ghworkflow.TextEditConcurrencyGroup {
-		value = ghworkflow.HostedGateConcurrencyGroup
-	}
-	rest := groupField.ReplaceAllStringFunc(value, func(field string) string {
+	rest := groupField.ReplaceAllStringFunc(group.Value, func(field string) string {
 		expr, _ := ghworkflow.UnwrapExpression(field)
 		same, understood := sharedGroupField(expr, event)
 		shared = shared && same
