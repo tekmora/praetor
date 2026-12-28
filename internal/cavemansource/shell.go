@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/cordanaLLM/praetor/internal/hiss"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -15,10 +16,15 @@ type shellWord struct {
 }
 
 func extractShell(item discoveredInput, text string) ([]Source, error) {
-	lines := strings.Split(strings.TrimSuffix(normalizeNewlines(text), "\n"), "\n")
+	text = normalizeNewlines(text)
+	lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+	var code []string
+	if strings.Contains(text, "\\\n") {
+		code, _ = hiss.ShellCode(text, len(lines)+1)
+	}
 	sources := []Source{}
 	for index := 0; index < len(lines); index++ {
-		source, end, err := extractShellLine(item, lines, index)
+		source, end, err := extractShellLine(item, lines, code, index)
 		if err != nil {
 			return nil, err
 		}
@@ -31,15 +37,23 @@ func extractShell(item discoveredInput, text string) ([]Source, error) {
 	return sources, nil
 }
 
-func extractShellLine(item discoveredInput, lines []string, index int) (*Source, int, error) {
+// continuedDeclaration asks the shared lexer whether this line has its own command.
+// A backslash inside a comment never joins the following line. Fail closed if the
+// lexer could not read a potential splice.
+func continuedDeclaration(lines, code []string, index int) bool {
+	if index == 0 || !util.EndsWithUnescapedBackslash(lines[index-1]) {
+		return false
+	}
+	return index >= len(code) || strings.TrimSpace(code[index]) == ""
+}
+
+func extractShellLine(item discoveredInput, lines, code []string, index int) (*Source, int, error) {
 	line := strings.TrimSpace(lines[index])
 	if line == "" || strings.HasPrefix(line, "#") {
 		return nil, index, nil
 	}
 	if marker := shellOperatorIndex(line, "<<"); marker >= 0 {
-		// A backslash-newline pair can turn an apparent command into an argument.
-		// A leading # on the preceding physical line can itself be part of a word.
-		if index > 0 && util.EndsWithUnescapedBackslash(lines[index-1]) {
+		if continuedDeclaration(lines, code, index) {
 			return nil, index, fmt.Errorf("caveman source %s line %d: continued heredoc command is unsupported", item.path, index+1)
 		}
 		value, end, err := extractHereDoc(lines, index, line, marker)

@@ -1645,6 +1645,8 @@ func TestExtractShellDeclarationBounds(t *testing.T) {
 		}
 	}
 	for _, script := range []string{
+		"# comment " + "\\" + "\ncat <<EOF\n\tword\nEOF\n",
+		": # inline " + "\\" + "\ncat <<''\n\tword\n\n",
 		"cat << -END\n\tword\n-END\n",
 		"cat << '' # operator comment\n\tword\n\n",
 	} {
