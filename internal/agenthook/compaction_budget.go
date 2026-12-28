@@ -182,6 +182,10 @@ func (c compactionCall) checkLedger(ctx context.Context, point compactionCheckpo
 	// keep, not update: where waits for the folder lock used the budget up, the line is still
 	// queued and, unstored, returned.
 	err := c.store.keep(ctx, func(record *compactionRecord) bool {
+		if c.superseded(record.Checkpoint) {
+			queued = ""
+			return false
+		}
 		queued = record.queue(reasonLedger, func() string { return line })
 		return queued != ""
 	})

@@ -452,7 +452,7 @@ func TestClaimPreservesCommandReserve(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	call := compactionCall{client: "claude", root: root, settings: settings.Effective(), store: store}
+	call := compactionCall{client: "claude", root: root, settings: settings.Effective(), store: store, now: compactionTestTime()}
 	release := holdFolderLock(t, store.dir)
 	timer := time.AfterFunc(2800*time.Millisecond, release)
 	defer timer.Stop()
@@ -493,7 +493,7 @@ func TestClaimWindowStartsAfterFolderLockWait(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	call := compactionCall{client: "claude", root: root, settings: settings.Effective(), store: store}
+	call := compactionCall{client: "claude", root: root, settings: settings.Effective(), store: store, now: compactionTestTime()}
 	release := holdFolderLock(t, store.dir)
 	timer := time.AfterFunc(sendWindow+200*time.Millisecond, release)
 	defer timer.Stop()

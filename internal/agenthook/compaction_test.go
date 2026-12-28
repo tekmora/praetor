@@ -156,7 +156,7 @@ func compact(t *testing.T, client, event, root string, settings config.Compactio
 	response := Run(context.Background(), Invocation{
 		Client: client, Event: event, Stdin: bytes.NewReader(commandPayload(t, payload)),
 		Getenv: noEnvironment, WorkDir: root, Policy: policy(t), Settings: config.HookSettings{Compaction: settings},
-		Now: func() time.Time { return time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC) },
+		Now: compactionTestTime,
 	})
 	if response.AfterWrite != nil && len(response.Stdout) > 0 {
 		if err := response.AfterWrite(); err != nil {
@@ -167,6 +167,11 @@ func compact(t *testing.T, client, event, root string, settings config.Compactio
 		t.Fatalf("%s %s must never fail its client: %s", client, event, response)
 	}
 	return response
+}
+
+// compactionTestTime keeps direct callbacks on the same clock as the test client.
+func compactionTestTime() time.Time {
+	return time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
 }
 
 func recordPath(root string) string {

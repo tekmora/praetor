@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,6 +27,70 @@ func generationCall(t *testing.T, client string) compactionCall {
 	}
 	return compactionCall{root: root, client: client, input: compactionInput{Session: compactionSession, Trigger: "manual"},
 		store: store, settings: config.CompactionSettings{}.Effective(), now: time.Now(), folder: true}
+}
+
+// delayedHookInput advances the test clock as the client starts supplying input.
+type delayedHookInput struct {
+	*strings.Reader
+	started atomic.Bool
+}
+
+// Read places a checkpoint publication between invocation and payload decoding.
+func (d *delayedHookInput) Read(p []byte) (int, error) {
+	d.started.Store(true)
+	return d.Reader.Read(p)
+}
+
+// TestCompactionInvocationClock simulates a newer checkpoint published while stdin was blocked.
+func TestCompactionInvocationClock(t *testing.T) {
+	for _, event := range []string{"pre-compact", "compact-restore", "post-compact"} {
+		t.Run(event, func(t *testing.T) {
+			checkDelayedInput(t, event)
+		})
+	}
+}
+
+// checkDelayedInput requires the pending measurement and messages to survive a late payload.
+func checkDelayedInput(t *testing.T, event string) {
+	t.Helper()
+	latest := generationCall(t, "claude")
+	latest.preCompact(t.Context(), &compactionResult{})
+	if err := latest.store.update(t.Context(), func(record *compactionRecord) bool {
+		record.notice("newer notice")
+		record.Loop.Summary = "newer summary"
+		record.Loop.Pending = []pendingLine{{Line: "newer alert"}}
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before := storedRecord(t, latest.root)
+	response := delayedCompaction(t, latest, event)
+	after := storedRecord(t, latest.root)
+	if before.epoch() != after.epoch() || after.Loop.Summary != before.Loop.Summary ||
+		len(after.Loop.Pending) != 1 || after.Loop.Pending[0].Cause != "" ||
+		strings.Contains(string(response.Stdout), "newer") || strings.Contains(string(response.Stderr), "newer") {
+		t.Fatalf("delayed event crossed generations: %+v, %s", after.Loop, response)
+	}
+	if event == "compact-restore" && !strings.Contains(string(response.Stdout), plantedTask) {
+		t.Fatal("delayed restore lost live tasks")
+	}
+}
+
+// delayedCompaction runs the real entry point, with stdin arriving after the checkpoint.
+func delayedCompaction(t *testing.T, latest compactionCall, event string) Response {
+	t.Helper()
+	payload := commandPayload(t, map[string]any{"session_id": compactionSession, "cwd": latest.root,
+		"source": "compact", "trigger": "manual", "compact_summary": "old"})
+	input := &delayedHookInput{Reader: strings.NewReader(string(payload))}
+	return Run(t.Context(), Invocation{
+		Client: "claude", Event: event, Stdin: input, Getenv: noEnvironment, WorkDir: latest.root, Policy: policy(t),
+		Now: func() time.Time {
+			if input.started.Load() {
+				return latest.now.Add(time.Second)
+			}
+			return latest.now.Add(-time.Second)
+		},
+	})
 }
 
 // TestOlderObservationLeavesNewMeasurement pauses a reader across a checkpoint replacement.

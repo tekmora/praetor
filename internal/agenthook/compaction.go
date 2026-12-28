@@ -166,6 +166,7 @@ func runCompaction(ctx context.Context, dialect Dialect, row Registration, in In
 			response = dialect.encodeCompaction(row.Event, result)
 		}
 	}()
+	in.freezeClock()
 	// A lock held across cleanup and publication must leave time for the
 	// read-only recovery path to explain whether the tasks can return.
 	// Post-compact has no such read. Let it wait for the full event
@@ -392,6 +393,12 @@ func (c compactionCall) predates(saved *compactionCheckpoint) bool {
 	return err == nil && taken.After(c.now)
 }
 
+// superseded protects both delivery and pending alerts. A restarted OpenCode
+// plugin with no token can read the fallback, but still cannot acknowledge it.
+func (c compactionCall) superseded(saved *compactionCheckpoint) bool {
+	return c.predates(saved) || (c.input.CompactionID != "" && !c.canAcknowledge(saved))
+}
+
 // saveCheckpoint keeps a pending manual checkpoint across automatic compression checks.
 func (c compactionCall) saveCheckpoint(ctx context.Context, checkpoint compactionCheckpoint, counts bool) error {
 	traits := compactionClients[c.client]
@@ -516,7 +523,7 @@ func (c compactionCall) returnState(ctx context.Context, live compactionCheckpoi
 	var marked bool
 	result.lines = nil
 	err := c.store.keep(ctx, func(record *compactionRecord) bool {
-		if c.predates(record.Checkpoint) {
+		if c.superseded(record.Checkpoint) {
 			// A retry may have populated the view from an earlier generation.
 			// Keep only this call's live ledger and independently carried lines.
 			view.take(&compactionRecord{}, time.Now())

@@ -347,7 +347,7 @@ func interruptRestore(t *testing.T, client, root string, turn map[string]any) {
 	turn["session_id"], turn["cwd"] = compactionSession, root
 	undelivered := Run(t.Context(), Invocation{
 		Client: client, Event: "compact-restore", Stdin: strings.NewReader(string(commandPayload(t, turn))),
-		Now:    func() time.Time { return time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC) },
+		Now:    compactionTestTime,
 		Getenv: noEnvironment, WorkDir: root, Policy: policy(t),
 	})
 	before := storedRecord(t, root)
@@ -536,8 +536,21 @@ func TestOpenCodeSupersededCheckpoint(t *testing.T) {
 	settings := config.CompactionSettings{}
 	latest := map[string]any{"compaction_id": "B"}
 	compact(t, "opencode", "pre-compact", root, settings, latest)
+	store, err := openCompactionStore(t.Context(), root, compactionSession, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.update(t.Context(), func(record *compactionRecord) bool {
+		record.notice("newer notice")
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
 	writeFile(t, filepath.Join(root, ".workingdir", "OPEN.md"), "# Open\n\n```\n")
-	compact(t, "opencode", "compact-restore", root, settings, map[string]any{"compaction_id": "A"})
+	old := compact(t, "opencode", "compact-restore", root, settings, map[string]any{"compaction_id": "A"})
+	if text := openCodeContext(t, old); strings.Contains(text, "newer notice") || strings.Contains(text, plantedTask) {
+		t.Fatal("superseded restore returned a newer notice or saved task")
+	}
 	if storedRecord(t, root).Checkpoint.Used {
 		t.Fatal("superseded restore consumed the newer checkpoint")
 	}
@@ -546,7 +559,11 @@ func TestOpenCodeSupersededCheckpoint(t *testing.T) {
 	if storedRecord(t, root).Checkpoint.Used {
 		t.Fatal("plugin restart without a token consumed the newer checkpoint")
 	}
-	requireRestoredTask(t, root, openCodeContext(t, compact(t, "opencode", "compact-restore", root, settings, latest)))
+	current := openCodeContext(t, compact(t, "opencode", "compact-restore", root, settings, latest))
+	requireRestoredTask(t, root, current)
+	if !strings.Contains(current, "newer notice") {
+		t.Fatal("current restore lost its notice")
+	}
 	if !storedRecord(t, root).Checkpoint.Used {
 		t.Fatal("current restore did not acknowledge the checkpoint")
 	}

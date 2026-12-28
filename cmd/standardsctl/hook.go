@@ -53,6 +53,7 @@ const hookTimeout = 2 * time.Minute
 // and the manifest apply here; audit and gate deliberately never read operator settings
 // (install_manifest.go).
 func runHook(args []string) error {
+	started := time.Now()
 	client, event := "", ""
 	if len(args) == 2 {
 		client, event = args[0], args[1]
@@ -69,6 +70,7 @@ func runHook(args []string) error {
 		workDir = ""
 	}
 	response := agenthook.Run(ctx, agenthook.Invocation{
+		Now:    func() time.Time { return started },
 		Client: client, Event: event, Stdin: os.Stdin, Getenv: os.Getenv, WorkDir: workDir,
 		Policy: policy, Settings: settings.Hooks, IssueClaims: hookIssueClaims(settings.Forge),
 		SettingsError: settingsErr,

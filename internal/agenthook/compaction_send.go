@@ -150,6 +150,9 @@ func (c compactionCall) peekClaim(claimCtx context.Context) (string, bool, error
 	if err != nil {
 		return "", false, fmt.Errorf("read the compaction record: %w", err)
 	}
+	if c.superseded(preview.Checkpoint) {
+		return "", false, nil
+	}
 	line, changed := preview.claim(time.Now())
 	return line, changed, nil
 }
@@ -194,6 +197,9 @@ func (c compactionCall) publishClaim(ctx, claimCtx context.Context, fallback str
 		return fallback, time.Time{}, true, false, fmt.Errorf("read the compaction record: %w", err)
 	}
 	record, unusable := decodeCompactionRecord(data, exists)
+	if c.superseded(record.Checkpoint) {
+		return "", time.Time{}, false, false, nil
+	}
 	claimedAt := time.Now()
 	line, changed := record.claim(claimedAt)
 	if !changed {
@@ -264,6 +270,9 @@ func (c compactionCall) takeLines(ctx context.Context, result *compactionResult,
 	var lines []pendingLine
 	err := c.store.keep(ctx, func(record *compactionRecord) bool {
 		lines = lines[:0]
+		if c.superseded(record.Checkpoint) {
+			return false
+		}
 		for i := range record.Loop.Pending {
 			if entry := &record.Loop.Pending[i]; !entry.Shown && wanted(*entry) {
 				lines = append(lines, *entry)
@@ -317,6 +326,9 @@ func (c compactionCall) stateUnsent(ctx context.Context, result *compactionResul
 	// the queued line without its delivery status.
 	err := c.store.keep(ctx, func(record *compactionRecord) bool {
 		stated = stated[:0]
+		if c.superseded(record.Checkpoint) {
+			return false
+		}
 		for i := range record.Loop.Pending {
 			if record.Loop.Pending[i].Cause == "" {
 				record.Loop.Pending[i].Cause = unsetCommandCause
