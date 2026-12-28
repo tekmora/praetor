@@ -22,14 +22,15 @@ import (
 // Paragraph identifies a top-level paragraph or HTML layout block, zero otherwise.
 // Heading is the level at the start of a top-level heading, zero otherwise.
 type ReadmeLine struct {
-	Original  string
-	Text      string
-	Code      bool
-	Paragraph int
-	Heading   int
-	Fence     *ReadmeFence
-	Images    []ReadmeImage
-	mixed     bool
+	Original   string
+	Text       string
+	Code       bool
+	Paragraph  int
+	Heading    int
+	HeadingEnd int // Last source line of the title, excluding any Setext underline.
+	Fence      *ReadmeFence
+	Images     []ReadmeImage
+	mixed      bool
 }
 
 // VisibleText exposes only the nonliteral parts of a protected line.
@@ -216,7 +217,11 @@ func (d *readmeSource) parse() {
 // A setext heading may have started as a paragraph.
 func (d *readmeSource) markBlock(block ast.Node, id int) {
 	if heading, ok := block.(*ast.Heading); ok {
-		d.lines[d.lineAt(heading.Pos())].Heading = heading.Level
+		line := &d.lines[d.lineAt(heading.Pos())]
+		line.Heading = heading.Level
+		if title := heading.Lines(); title.Len() > 0 {
+			line.HeadingEnd = d.lineAt(title.At(title.Len() - 1).Start)
+		}
 		return
 	}
 	if !ast.IsParagraph(block) && !readmeLayout(block) {
@@ -454,4 +459,40 @@ func (p readmeInline) CloseBlock(parent ast.Node, r text.Reader, pc parser.Conte
 	if closer, ok := p.InlineParser.(parser.CloseBlocker); ok {
 		closer.CloseBlock(parent, r, pc)
 	}
+}
+
+var htmlComments = CommentSyntax{Block: [][2]string{{"<!--", "-->"}}}
+
+// ReadmePresentationText preserves paired code spans as visible text. A comment
+// that starts first owns all backticks through its closing delimiter.
+func ReadmePresentationText(raw, open string) (string, string) {
+	if !strings.Contains(raw, "`") {
+		return StripComments(raw, htmlComments, open)
+	}
+	var text strings.Builder
+	for pos := 0; pos < len(raw); {
+		spans := MarkdownCodeSpans(raw[pos:], 1)
+		if len(spans) == 0 {
+			tail, closer := StripComments(raw[pos:], htmlComments, open)
+			text.WriteString(tail)
+			return text.String(), closer
+		}
+		// Include the opening run so StripComments keeps whitespace before it.
+		body, end := pos+spans[0].Start+spans[0].Run, pos+spans[0].End
+		prefix, closer := StripComments(raw[pos:body], htmlComments, open)
+		text.WriteString(prefix)
+		open = ""
+		if closer != "" {
+			offset := strings.Index(raw[body:], closer)
+			if offset < 0 {
+				return text.String(), closer
+			}
+			text.WriteByte(' ')
+			pos = body + offset + len(closer)
+			continue
+		}
+		text.WriteString(raw[body:end])
+		pos = end
+	}
+	return text.String(), open
 }

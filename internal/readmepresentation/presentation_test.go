@@ -360,6 +360,7 @@ func TestStatusSectionBoundaries(t *testing.T) {
 	line := strings.Count(prefix, "\n") + 1
 	checkFirstScreen(t, prefix+extra+"\n##\tUsage\nMore.\n", RuleIDBadgeBlock, line)
 	checkFirstScreen(t, prefix+extra+"\n\nUsage\n-----\n\nRun it.\n", RuleIDBadgeBlock, line)
+	checkFirstScreen(t, prefix+extra+"\n\nStandards\nand Governance\n--------------\n", "", 0)
 	checkFirstScreen(t, testsupport.ReadmeHeader+"Status\n------\n\n"+extra+"\n", "", 0)
 	checkFirstScreen(t, prefix+extra+"\n  ##\tUsage ###\nMore.\n", RuleIDBadgeBlock, line)
 	checkFirstScreen(t, prefix+extra+"\n##\nMore.\n", RuleIDBadgeBlock, line)

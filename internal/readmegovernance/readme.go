@@ -186,12 +186,15 @@ func withoutGenerated(content string, first, last int, migrate bool) (string, bo
 // Raw HTML layouts have no image nodes, even when alt text wraps.
 func hasCustomBadge(lines []util.ReadmeLine) bool {
 	var span []string
+	var comment string
 	last := -1
 	for i, line := range lines {
 		for _, image := range line.Images {
 			last = max(last, image.Last)
 		}
-		span = append(span, line.VisibleText())
+		visible, next := util.ReadmePresentationText(line.VisibleText(), comment)
+		comment = next
+		span = append(span, visible)
 		continues := line.Paragraph != 0 && i+1 < len(lines) && lines[i+1].Paragraph == line.Paragraph
 		if i < last || continues {
 			continue

@@ -676,6 +676,7 @@ func TestReconcileMixedPre(t *testing.T) {
 		{"<pre>demo</pre>" + custom, false},
 		{"<div>" + custom + "<pre>demo</pre></div>", false},
 		{"<div>" + multiline + "<pre>demo</pre></div>", false},
+		{"<div><!-- " + multiline + " --></div>", true},
 		{"<div><pre>" + multiline + "</pre></div>", true},
 		{"<div><pre>\n\n" + legacyHISS16Badge + "\n</pre>" + custom + "</div>", false},
 		{"<pre>demo</pre>" + legacyHISS16Badge, false},

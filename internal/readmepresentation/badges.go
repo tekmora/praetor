@@ -44,7 +44,6 @@ var (
 		`(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^()]*\)))?[ \t]*$`)
 	badgeStyleRe = regexp.MustCompile(`(?:^|&)style=for-the-badge(?:&|$)`)
 	badgePathRe  = regexp.MustCompile(`(?i)/(?:badge/|github/(?:v/)?)([^/?#-]+)`)
-	htmlComments = util.CommentSyntax{Block: [][2]string{{"<!--", "-->"}}}
 )
 
 // presentationLines builds a per-line presentation view of a README while skipping code
@@ -65,6 +64,8 @@ func presentationLines(lines []util.ReadmeLine) []presentationLine {
 			view[i].heading = strings.TrimSpace(raw)
 			if title, atx := sectionHeading(view[i].heading); atx {
 				view[i].heading = title
+			} else if end := lines[i].HeadingEnd; end > i {
+				view[i].heading = strings.Join(strings.Fields(strings.Join(clean[i:end+1], " ")), " ")
 			}
 		}
 		view[i].parse(raw, refs)
@@ -174,41 +175,7 @@ func (line *presentationLine) source(source util.ReadmeLine, comment string) (st
 		line.group, _ = parseBadgeGroup(stripInlineCode(raw))
 		line.managed = !source.Code && strings.TrimSpace(raw) == readmegovernance.Start
 	}
-	return presentationText(raw, comment)
-}
-
-// presentationText preserves paired code spans as visible text. A comment
-// that starts first owns all backticks through its closing delimiter.
-func presentationText(raw, open string) (string, string) {
-	if !strings.Contains(raw, "`") {
-		return util.StripComments(raw, htmlComments, open)
-	}
-	var text strings.Builder
-	for pos := 0; pos < len(raw); {
-		spans := util.MarkdownCodeSpans(raw[pos:], 1)
-		if len(spans) == 0 {
-			tail, closer := util.StripComments(raw[pos:], htmlComments, open)
-			text.WriteString(tail)
-			return text.String(), closer
-		}
-		// Include the opening run so StripComments keeps whitespace before it.
-		body, end := pos+spans[0].Start+spans[0].Run, pos+spans[0].End
-		prefix, closer := util.StripComments(raw[pos:body], htmlComments, open)
-		text.WriteString(prefix)
-		open = ""
-		if closer != "" {
-			offset := strings.Index(raw[body:], closer)
-			if offset < 0 {
-				return text.String(), closer
-			}
-			text.WriteByte(' ')
-			pos = body + offset + len(closer)
-			continue
-		}
-		text.WriteString(raw[body:end])
-		pos = end
-	}
-	return text.String(), open
+	return util.ReadmePresentationText(raw, comment)
 }
 
 // parse classifies images as figures or badges and retains the surrounding prose.
