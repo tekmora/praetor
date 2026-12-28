@@ -3,6 +3,8 @@
 #
 # SPDX-License-Identifier: EUPL-1.2
 
+set -euo pipefail
+
 # Sourced by the matrix after its main selection. Use the caller's show
 # function to append every stream, even after an earlier selection failed.
 adopt=${1:?}
