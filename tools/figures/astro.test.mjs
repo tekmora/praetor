@@ -826,6 +826,9 @@ test('readPlayerLock refuses a stalled regular-file read with TimeoutError', { t
   const lockPath = join(dir, 'player.lock.json');
   write(lockPath, '{}');
   const open = fsPromises.open.bind(fsPromises);
+  // The deadline covers open and stat too. Advance it only once the stream
+  // is being read, even when the filesystem takes longer than 20 ms.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   let signal;
   let stream;
   let handle;
@@ -833,7 +836,10 @@ test('readPlayerLock refuses a stalled regular-file read with TimeoutError', { t
     handle = await open(...args);
     t.mock.method(handle, 'createReadStream', (options) => {
       signal = options.signal;
-      stream = new Readable({ read() {}, signal });
+      stream = new Readable({
+        signal,
+        read() { t.mock.timers.tick(20); },
+      });
       return stream;
     });
     return handle;
