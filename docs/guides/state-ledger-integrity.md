@@ -425,9 +425,13 @@ The binding is the SHA-256 of one JSON array that `stateBinding` in
 1. the label `praetor-state:v1`, the canonical root, the Git state, branch and HEAD;
 2. each ledger name with the SHA-256 of its bytes, then each sidecar that exists;
 3. the output of six Git probes (`stateGitProbes`): HEAD, the index listing
-   (`ls-files -v --stage -z`), status, the staged and the unstaged binary diff, and the
+   (`ls-files -v --stage -z`), status, the staged and unstaged diffs with full blob IDs, and the
    untracked listing (`ls-files --others --exclude-standard -z`);
 4. one record per untracked path, in the order git lists them.
+
+Git reports both full object IDs for a binary change. The binding therefore detects
+a same-size replacement without buffering a binary patch. If a binary change was
+already present at upgrade, run `praetorctl state sync .` once to refresh the marker.
 
 The marker is the SHA-256 of that binding, a NUL byte and the `STATE.md` bytes before the
 marker (`stateLogHash`). The same inputs always give the same marker. Each untracked

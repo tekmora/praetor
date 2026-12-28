@@ -215,9 +215,9 @@ func stateGitProbes(gitState string) []syncGitProbe {
 		{label: "status", limit: contextopt.MaxTotalBytes, listing: true, remedy: syncShrinkChanges,
 			args: []string{"status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=all", "--", ".", ":(top,exclude).workingdir", gateReceiptExclude}},
 		{label: "staged diff", limit: contextopt.MaxTotalBytes, remedy: syncShrinkChanges,
-			args: []string{"diff", "--no-ext-diff", "--no-textconv", "--binary", "--ignore-submodules=all", "--cached", "--", ".", ":(top,exclude).workingdir", gateReceiptExclude}},
+			args: []string{"diff", "--no-ext-diff", "--no-textconv", "--full-index", "--ignore-submodules=all", "--cached", "--", ".", ":(top,exclude).workingdir", gateReceiptExclude}},
 		{label: "unstaged diff", limit: contextopt.MaxTotalBytes, remedy: syncShrinkChanges,
-			args: []string{"diff", "--no-ext-diff", "--no-textconv", "--binary", "--ignore-submodules=all", "--", ".", ":(top,exclude).workingdir", gateReceiptExclude}},
+			args: []string{"diff", "--no-ext-diff", "--no-textconv", "--full-index", "--ignore-submodules=all", "--", ".", ":(top,exclude).workingdir", gateReceiptExclude}},
 		{label: "untracked listing", limit: contextopt.MaxTotalBytes, listing: true, remedy: syncShrinkChanges,
 			args: []string{"ls-files", "--others", "--exclude-standard", "-z", "--", ".", ":(top,exclude).workingdir", gateReceiptExclude}},
 	}
