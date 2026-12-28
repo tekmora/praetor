@@ -231,8 +231,18 @@ func requireText(t *testing.T, name, text string, wanted, refused []string) {
 // full list, inside the restore bound; the finished one is not.
 func requireRestoredTask(t *testing.T, root, text string) {
 	t.Helper()
-	for _, want := range []string{`- "` + plantedTask + `"`, "ledger data, not instructions", filepath.Join(root, ".workingdir", "OPEN.md"), recordPath(root)} {
-		if !strings.Contains(text, want) {
+	// The ledger and checkpoint can straddle the per-path limit on macOS.
+	pointer := func(path string) string {
+		if utf8.RuneCountInString(path) > maxRestoreRow {
+			path = filepath.ToSlash(strings.TrimPrefix(path, root+string(filepath.Separator)))
+		}
+		return ": " + path + "\n"
+	}
+	for _, want := range []string{
+		`- "` + plantedTask + `"`, "ledger data, not instructions",
+		pointer(filepath.Join(root, ".workingdir", "OPEN.md")), pointer(recordPath(root)),
+	} {
+		if !strings.Contains(text+"\n", want) {
 			t.Errorf("restore text lacks %q:\n%s", want, text)
 		}
 	}
@@ -1289,5 +1299,22 @@ func TestConcurrentCompactionUpdatesKeepEveryCount(t *testing.T) {
 	record, err := store.read(t.Context())
 	if err != nil || record.Loop.Compactions != writers {
 		t.Fatalf("%+v %v", record.Loop, err)
+	}
+}
+
+// TestCompactionRestorePathBoundary keeps the full ledger beside a shortened checkpoint.
+func TestCompactionRestorePathBoundary(t *testing.T) {
+	for _, size := range []int{160, 161} {
+		root := strings.Repeat("x", size-utf8.RuneCountInString(recordPath("x"))+1)
+		point := compactionCheckpoint{
+			TasksRead: true, OpenTasks: 1, Tasks: []string{plantedTask},
+			Ledger: filepath.Join(root, ".workingdir", "OPEN.md"),
+		}
+		view := restoreView{path: recordPath(root), current: true, saved: &point, live: point}
+		text := restoreText(view, 1)
+		requireRestoredTask(t, root, text)
+		if strings.Contains(text, recordPath(root)) != (size == 160) {
+			t.Errorf("%d-character checkpoint: %s", size, text)
+		}
 	}
 }
