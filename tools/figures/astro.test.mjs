@@ -838,6 +838,7 @@ test('readPlayerLock refuses a stalled regular-file read with TimeoutError', { t
       signal = options.signal;
       stream = new Readable({
         signal,
+        /** Simulate a stalled read after the stream has attached its abort listener. */
         read() { t.mock.timers.tick(20); },
       });
       return stream;
