@@ -143,7 +143,7 @@ func TestReturnClaims_Unmeasured_CodexReturnWithClaimedRun(t *testing.T) {
 	}
 }
 
-// surveyReturn is a return that cites in every shape, with three absolute citations given as they are to stand in it.
+// surveyReturn cites local files and an absolute path outside the repository.
 func surveyReturn(contract, lefthook, outside string) string {
 	return strings.Join([]string{
 		"verdict: pass",
@@ -158,6 +158,8 @@ func surveyReturn(contract, lefthook, outside string) string {
 	}, "\n") + "\n"
 }
 
+// TestReturnClaims_SyntheticSurveyAllShapes checks the same two misses in
+// the citation reader and the hook, including when TMPDIR contains spaces.
 func TestReturnClaims_SyntheticSurveyAllShapes(t *testing.T) {
 	root, state := repository(t, true), t.TempDir()
 	writeTestLines(t, root, ".standards.yaml", 410, "version: 1")
@@ -166,12 +168,19 @@ func TestReturnClaims_SyntheticSurveyAllShapes(t *testing.T) {
 	writeTestLines(t, root, "internal/caveman/contract.go", 60, "")
 	writeTestLines(t, root, ".config/lefthook/praetor.yml", 30, "")
 
-	absContract := filepath.Join(root, "internal", "caveman", "contract.go")
-	absLefthook := filepath.Join(root, ".config", "lefthook", "praetor.yml")
-	// The folder "us" is planted: a folder of the temporary path can read as a pronoun, as us-tmp.* does.
-	outsidePath := filepath.Join(t.TempDir(), "us", "other.go")
+	// Evidence tokens end at whitespace. Keep the temporary path out of
+	// the text, and exercise the absolute in-tree paths directly below.
+	const contract, lefthook = "internal/caveman/contract.go", ".config/lefthook/praetor.yml"
+	for path, line := range map[string]int{contract: 45, lefthook: 16} {
+		citation := caveman.ReturnCitation{Path: filepath.Join(root, path), Line: line}
+		if miss := checkCitation(t.Context(), root, citation); miss != "" {
+			t.Fatal(miss)
+		}
+	}
+	// Keep the planted pronoun outside the root, even on a spaced TMPDIR.
+	outsidePath := filepath.Join(filepath.VolumeName(root)+string(filepath.Separator), "us", "other.go")
 
-	synthetic := surveyReturn(absContract+":44-45", absLefthook+":12-16", outsidePath+":10-12")
+	synthetic := surveyReturn(contract+":44-45", lefthook+":12-16", outsidePath+":10-12")
 	citations, err := caveman.ExtractReturnCitations(synthetic)
 	if err != nil {
 		t.Fatalf("ExtractReturnCitations: %v", err)
@@ -194,7 +203,7 @@ func TestReturnClaims_SyntheticSurveyAllShapes(t *testing.T) {
 	transcript := plantClaudeTranscript(t, "")
 	// The hook also checks the register of the return. That check leaves a path with one line number alone and reads a path with a
 	// line range as prose, the words of the temporary folder included. A range counts as its last line, so the misses are the same.
-	single := surveyReturn(absContract+":45", absLefthook+":16", outsidePath+":12")
+	single := surveyReturn(contract+":45", lefthook+":16", outsidePath+":12")
 	stop := claudeSubagentStopPayload(t, root, transcript, single)
 	resp := runAgentHook(t, root, state, "claude", EventPostReturn, stop)
 	if resp.ExitCode != 2 {
