@@ -426,6 +426,8 @@ func TestSharedPresetClosedList(t *testing.T) {
 		rules, kept  []string
 	}{
 		{"unchanged", fixture, nil, none},
+		{"age on all selectors", every(`"minimumReleaseAge": "7 days"`), nil, []string{files}},
+		{"different age on all selectors", every(`"minimumReleaseAge": "6 days"`), nil, both},
 		{"a rule with a schedule", every(`"schedule": ["before 3am"]`), nil, both},
 		{"a rule for some repositories", every(`"matchRepositories": ["acme/*"]`), nil, both},
 		{"later enabled for everything", last(`{"matchPackageNames": ["*"], "enabled": true}`), nil, both},
