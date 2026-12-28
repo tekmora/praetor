@@ -661,10 +661,17 @@ func TestReconcilePreformattedExamples(t *testing.T) {
 // TestReconcileMixedPre keeps complete source lines while counting only visible custom badges.
 func TestReconcileMixedPre(t *testing.T) {
 	const custom = "[![HISS policy](https://img.shields.io/badge/Custom-HISS-blue)](policy.md)"
+	multiline := strings.Replace(custom, "HISS policy", "HISS\npolicy", 1)
 	for _, tc := range []struct {
 		body    string
 		managed bool
 	}{
+		{multiline, false},
+		{multiline + " <pre>demo</pre>", false},
+		{"<pre>" + multiline + "</pre>", true},
+		{"Example <pre>" + multiline + "</pre> tail", true},
+		{"~~~md\n" + multiline + "\n~~~", true},
+		{"`" + multiline + "`", true},
 		{"<pre>" + custom + "</pre>", true},
 		{"<pre>demo</pre>" + custom, false},
 		{"<div>" + custom + "<pre>demo</pre></div>", false},

@@ -217,6 +217,21 @@ func TestBadgePreformattedRanges(t *testing.T) {
 	checkFirstScreen(t, prefix+"<div>"+badge+"<pre>demo</pre></div>", RuleIDBadgeBlock, strings.Count(prefix, "\n")+1)
 }
 
+// TestBodySVGPreformattedRanges checks both sides of a literal span on the same line.
+func TestBodySVGPreformattedRanges(t *testing.T) {
+	const prefix = testsupport.ReadmeHeader + "## Usage\n\n"
+	const wide = "![Wide](docs/assets/wide-figure.svg)"
+	line := strings.Count(prefix, "\n") + 1
+	for _, body := range []string{wide + " <pre>demo</pre>", "<pre>demo</pre> " + wide} {
+		got, err := CheckContent("testdata", FileName, prefix+body)
+		if err != nil || len(got) != 1 || got[0].RuleID != RuleIDDiagrams || got[0].Line != line ||
+			!strings.Contains(got[0].Message, "exceeds column limit") {
+			t.Fatalf("expected wide SVG at line %d for %q, got %v, err=%v", line, body, got, err)
+		}
+	}
+	checkFirstScreen(t, prefix+"Example <pre>"+wide+"</pre>", "", 0)
+}
+
 // TestBadgeAnchorRanges keeps prose visible even when the opener contains a quoted delimiter.
 func TestBadgeAnchorRanges(t *testing.T) {
 	const open = `<a href="ci" title="a > b">`
@@ -327,6 +342,15 @@ func TestStatusCodeAndComments(t *testing.T) {
 	for _, sample := range []string{"`<!--`<!-- hidden", "`-->`<!-- hidden", "Use `literal <!-- hidden"} {
 		checkFirstScreen(t, status+sample+usage+"-->\n", "", 0)
 	}
+}
+
+// TestStatusParagraphContinuation distinguishes an indented soft wrap from a new section.
+func TestStatusParagraphContinuation(t *testing.T) {
+	const prefix = testsupport.ReadmeHeader + "## Usage\n\nExample output\n"
+	const extra = "![Security](security.png?style=for-the-badge)"
+	checkFirstScreen(t, prefix+"    ## Status\n"+extra, RuleIDBadgeBlock, strings.Count(prefix, "\n")+2)
+	checkFirstScreen(t, prefix+"   ## Status\n"+extra, "", 0)
+	checkFirstScreen(t, prefix+"    ## Status\n\n## Status\n"+extra, "", 0)
 }
 
 // TestStatusSectionBoundaries checks which headings end a Status section containing extra badges.

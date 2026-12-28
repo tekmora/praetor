@@ -175,9 +175,9 @@ func (c *bodyScanContext) finishFence() {
 	c.mermaidFrontmatter.Reset()
 }
 
-// step checks a non-code source line for governance, headings and figures.
+// step checks visible spans for governance, headings and figures.
 func (c *bodyScanContext) step(line util.ReadmeLine, idx int) {
-	unquoted := stripBlockquote(line.Text)
+	unquoted := stripBlockquote(line.VisibleText())
 	trimmed := strings.TrimSpace(unquoted)
 	if advanceCommentState(trimmed, &c.inComment) || trimmed == "" {
 		return
@@ -185,15 +185,19 @@ func (c *bodyScanContext) step(line util.ReadmeLine, idx int) {
 	if strings.Contains(trimmed, readmegovernance.Start) {
 		c.secState.governanceSeen = true
 	}
-	if idx > c.headerLimit {
-		clean := stripInlineComments(unquoted)
-		checkSvgBelowHeader(c.rootDir, stripInlineCode(clean), c.relPath, idx+1, c.findings)
-		if line.Original != line.Text {
-			original := line.Original[len(line.Text)-len(unquoted):]
-			clean = removeInlineComments(unquoted, original)
-		}
-		checkSectionHeading(clean, idx+1, c.relPath, c.secState, c.findings, c.infos)
+	if idx <= c.headerLimit {
+		return
 	}
+	clean := stripInlineComments(unquoted)
+	checkSvgBelowHeader(c.rootDir, stripInlineCode(clean), c.relPath, idx+1, c.findings)
+	if line.Heading != 2 {
+		return
+	}
+	if !line.Code && line.Original != line.Text {
+		original := line.Original[len(line.Text)-len(unquoted):]
+		clean = removeInlineComments(unquoted, original)
+	}
+	checkSectionHeading(clean, idx+1, c.relPath, c.secState, c.findings, c.infos)
 }
 
 // scanBodyLines shares source positions and literal ranges with the header checks.
@@ -209,7 +213,7 @@ func scanBodyLines(rootDir, relPath string, lines []util.ReadmeLine, headerLimit
 	for i, line := range lines {
 		if line.Fence != nil {
 			ctx.checkFence(lines, i)
-		} else if !line.Code {
+		} else {
 			ctx.step(line, i)
 		}
 	}

@@ -20,11 +20,13 @@ import (
 // inline markup and preformatted spans on mixed lines at the same byte offsets.
 // Code protects whole lines, including mixed lines, from destructive rewrites.
 // Paragraph identifies a top-level paragraph or HTML layout block, zero otherwise.
+// Heading is the level at the start of a top-level heading, zero otherwise.
 type ReadmeLine struct {
 	Original  string
 	Text      string
 	Code      bool
 	Paragraph int
+	Heading   int
 	Fence     *ReadmeFence
 	Images    []ReadmeImage
 	mixed     bool
@@ -205,14 +207,18 @@ func (d *readmeSource) parse() {
 	root := p.Parse(text.NewReader([]byte(d.source)))
 	block := root.FirstChild()
 	for id := 1; id <= root.ChildCount(); id++ {
-		d.markParagraph(block, id)
+		d.markBlock(block, id)
 		block = block.NextSibling()
 	}
 }
 
-// Only direct children can provide opening prose. A list or quote may itself
-// contain paragraphs, and a setext heading may have started as one.
-func (d *readmeSource) markParagraph(block ast.Node, id int) {
+// Only direct children can provide opening prose or delimit README sections.
+// A setext heading may have started as a paragraph.
+func (d *readmeSource) markBlock(block ast.Node, id int) {
+	if heading, ok := block.(*ast.Heading); ok {
+		d.lines[d.lineAt(heading.Pos())].Heading = heading.Level
+		return
+	}
 	if !ast.IsParagraph(block) && !readmeLayout(block) {
 		return
 	}

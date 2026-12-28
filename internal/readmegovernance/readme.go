@@ -179,10 +179,28 @@ func withoutGenerated(content string, first, last int, migrate bool) (string, bo
 		// Replacing a badge with a blank can expose code without changing the line count.
 		source = util.ParseReadme(kept)
 	}
-	custom := slices.ContainsFunc(source, func(line util.ReadmeLine) bool {
-		return customBadge.MatchString(line.VisibleText())
-	})
-	return strings.Join(trimSeparator(kept), "\n"), custom
+	return strings.Join(trimSeparator(kept), "\n"), hasCustomBadge(source)
+}
+
+// hasCustomBadge joins visible lines only where an image or its link spans
+// a soft break. The original source may also contain a literal example.
+func hasCustomBadge(lines []util.ReadmeLine) bool {
+	var span []string
+	last := -1
+	for i, line := range lines {
+		for _, image := range line.Images {
+			last = max(last, image.Last)
+		}
+		span = append(span, line.VisibleText())
+		if i < last {
+			continue
+		}
+		if customBadge.MatchString(strings.Join(span, "\n")) {
+			return true
+		}
+		span = span[:0]
+	}
+	return false
 }
 
 func removeLegacyBadges(lines []string, source []util.ReadmeLine) ([]string, bool) {

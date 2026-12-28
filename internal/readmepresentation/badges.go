@@ -59,6 +59,9 @@ func presentationLines(lines []util.ReadmeLine) []presentationLine {
 	refs := collectImageReferences(clean)
 	for i := 0; i < len(clean) && i < MaxLines; i++ {
 		raw := view[i].imageLine(lines, clean, i)
+		if lines[i].Heading == 2 {
+			view[i].heading, view[i].isH2 = sectionHeading(strings.TrimSpace(raw))
+		}
 		view[i].parse(raw, refs)
 		i = view[i].last
 	}
@@ -203,11 +206,9 @@ func presentationText(raw, open string) (string, string) {
 	return text.String(), open
 }
 
-// parse fills a presentation line from raw text by detecting level-two headings and classifying
-// images as figures or badges using reference links.
+// parse classifies images as figures or badges and retains the surrounding prose.
 func (line *presentationLine) parse(raw string, refs map[string]string) {
 	line.raw = raw
-	line.heading, line.isH2 = sectionHeading(strings.TrimSpace(raw))
 	var text strings.Builder
 	pos := 0
 	for _, span := range util.MarkdownCodeSpans(raw, len(raw)) {
