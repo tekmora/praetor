@@ -27,8 +27,8 @@ which stays on screen below it) or, when all is well, when the producer generate
 {:else if slot.data}
 	<p class="meta">
 		Generated {formatUtc(slot.data.generated_at)}{#if slot.loading}<span>
-				· refreshing</span
-			>{/if}
+				· refreshing
+			</span>{/if}
 	</p>
 {/if}
 

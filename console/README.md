@@ -27,7 +27,7 @@ Without the service, on a static deployment or after a withdrawal, the files dec
 
 On the Decisions tab a change of the data does not leave the keyboard behind (`src/lib/view/keep-focus.ts`). When an update removes, moves or disables the focused element, the focus goes to the first of these that can take it: the element itself, the jump target of the same name, the status line of its row, the Dismiss button now in its place, the notice area (only when it lists an ended answer, which the sign-in rejection notice alone is not, and the element was not one of its buttons), the list heading and, last, the notice area again. Focus that you moved or dropped yourself stays where it is.
 
-Use Node.js 24 or newer and pnpm 10.28.0. From `console/`:
+Use Node.js 24 or newer and pnpm 12.30.1. From `console/`:
 
 ```bash
 pnpm install --frozen-lockfile

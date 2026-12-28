@@ -95,8 +95,9 @@ filtered by class, goal, status and repository and by the search box.
 					<span class="title">{f.title}</span>
 					<span class="meta">
 						<span>Score {f.score}</span><span>{f.status}</span>
-						{#if f.class}<span>{f.class}</span>{/if}{#if f.goal}<span>{f.goal}</span
-							>{/if}
+						{#if f.class}<span>{f.class}</span>{/if}{#if f.goal}<span>
+								{f.goal}
+							</span>{/if}
 					</span>
 				</li>
 			{:else}

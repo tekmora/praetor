@@ -201,3 +201,39 @@ func TestNodeAnalyzer_FIFO(t *testing.T) {
 		t.Fatal("expected an error reading a FIFO manifest, got nil")
 	}
 }
+
+// readCatalogFixture reads a package.json that names a pnpm catalog, beside the given lockfile text.
+func readCatalogFixture(t *testing.T, lock string) (string, error) {
+	t.Helper()
+	tempDir := t.TempDir()
+	writeFixture(t, tempDir, "package.json", `{"dependencies":{"svelte":"catalog:shared"}}`)
+	if lock != "" {
+		writeFixture(t, tempDir, "pnpm-lock.yaml", lock)
+	}
+	manifest, err := readPackageJSON(filepath.Join(tempDir, "package.json"))
+	return manifest.Dependencies["svelte"], err
+}
+
+// A range that names a pnpm catalog is read from the lockfile beside package.json. Without that
+// file the range stays as declared.
+func TestNodeAnalyzerReadsCatalogRanges(t *testing.T) {
+	const entry = "catalogs:\n  shared:\n    svelte: {specifier: 5.63.0, version: 5.63.0}\n"
+	for name, tc := range map[string]struct{ lock, want string }{
+		"from the lock": {lock: entry, want: "5.63.0"},
+		"no lock":       {want: "catalog:shared"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got, err := readCatalogFixture(t, tc.lock); err != nil || got != tc.want {
+				t.Fatalf("svelte = %q, err = %v; want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
+// A lockfile that lacks the catalog entry is an error, never a guess.
+func TestNodeAnalyzerRefusesAnUnknownCatalogEntry(t *testing.T) {
+	const want = `no entry for svelte in catalog "shared"`
+	if _, err := readCatalogFixture(t, "catalogs: {}\n"); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("err = %v, want %q", err, want)
+	}
+}

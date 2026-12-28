@@ -71,7 +71,9 @@ func (a *NodeAnalyzer) Analyze(ctx context.Context, repoPath string, target Targ
 }
 
 // readPackageJSON reads the package.json at pkgPath through the one package.json reader
-// (nodemanifest.ParseManifest).
+// (nodemanifest.ParseManifest). A range that names a pnpm catalog is replaced by the range
+// pnpm-lock.yaml records, the package's own or its workspace's (nodemanifest.ReadPnpmLock). A
+// repository without that lockfile states no version for it, so the range stays as declared.
 func readPackageJSON(pkgPath string) (nodemanifest.Manifest, error) {
 	// #nosec G304 -- pkgPath is filepath.Join(repoPath, "package.json") for a repository
 	// the caller already selected; the filename is a constant, not user input.
@@ -82,6 +84,19 @@ func readPackageJSON(pkgPath string) (nodemanifest.Manifest, error) {
 	pkg, err := nodemanifest.ParseManifest(data)
 	if err != nil {
 		return nodemanifest.Manifest{}, fmt.Errorf("failed to parse %q: %w", pkgPath, err)
+	}
+	if !pkg.UsesCatalogs() {
+		return pkg, nil
+	}
+	lock, exists, err := nodemanifest.ReadPnpmLock(filepath.Dir(pkgPath))
+	if err != nil {
+		return nodemanifest.Manifest{}, fmt.Errorf("failed to read the lockfile of %q: %w", pkgPath, err)
+	}
+	if !exists {
+		return pkg, nil
+	}
+	if pkg, err = nodemanifest.ResolveCatalogs(pkg, lock); err != nil {
+		return nodemanifest.Manifest{}, fmt.Errorf("failed to resolve the catalogs of %q: %w", pkgPath, err)
 	}
 	return pkg, nil
 }

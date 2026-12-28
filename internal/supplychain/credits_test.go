@@ -248,7 +248,10 @@ func TestCreditsNameConsolePackagesAtManifestVersions(t *testing.T) {
 		t.Fatal(err)
 	}
 	sources := UpstreamCreditSources{
-		Credits: listed, ManifestTexts: map[string]string{consoleManifestFile: string(readRepoFile(t, consoleManifestFile))},
+		Credits: listed, ManifestTexts: map[string]string{
+			consoleManifestFile: string(readRepoFile(t, consoleManifestFile)),
+			consoleLockFile:     string(readRepoFile(t, consoleLockFile)),
+		},
 	}
 	if err := CheckCredits(string(readRepoFile(t, AcknowledgementsFile)), checkoutNoticeSources(t), sources); err != nil {
 		t.Fatal(err)

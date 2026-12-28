@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/cordanaLLM/praetor/internal/compiler"
 	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/contextopt"
+	"github.com/cordanaLLM/praetor/internal/nodemanifest"
 )
 
 // CheckUpstreamCredits is the credits gate. It holds docs/credits.yaml (AcknowledgementsList) to the
@@ -59,7 +61,8 @@ type UpstreamCreditSources struct {
 	// that is no file in the repository is absent.
 	PathTexts map[string]string
 	// ManifestTexts holds, case kept, the text of each named manifest whose pins the credits
-	// compare exactly (console/package.json when the list names it); PathTexts folds case.
+	// compare exactly (console/package.json when the list names it, with the pnpm-lock.yaml beside
+	// it, which holds the versions of its catalog pins); PathTexts folds case.
 	ManifestTexts map[string]string
 	// Today is the day exceptions expire against.
 	Today time.Time
@@ -142,7 +145,8 @@ func readCreditExceptions(ctx context.Context, root string) ([]config.Exception,
 
 // readCreditPathTexts reads every path the credits list names below root and returns each
 // file's text lower-cased, plus the case-kept text of the console manifest whose pins the
-// credits compare exactly; a path that is no file is left out of both.
+// credits compare exactly and, when it names a pnpm catalog, of its lockfile. A path that is no
+// file is left out of both.
 func readCreditPathTexts(ctx context.Context, root string, credits Credits) (map[string]string, map[string]string, error) {
 	texts, manifests := map[string]string{}, map[string]string{}
 	for _, rel := range creditPaths(credits) {
@@ -158,7 +162,35 @@ func readCreditPathTexts(ctx context.Context, root string, credits Credits) (map
 			manifests[rel] = string(data)
 		}
 	}
+	if err := addConsoleLock(root, manifests); err != nil {
+		return nil, nil, err
+	}
 	return texts, manifests, nil
+}
+
+// addConsoleLock adds the text of the console's lockfile to manifests when the console manifest
+// there names a pnpm catalog, whose versions only the lockfile states. A list that names no console
+// manifest needs no lockfile.
+func addConsoleLock(root string, manifests map[string]string) error {
+	text, named := manifests[consoleManifestFile]
+	if !named {
+		return nil
+	}
+	manifest, err := nodemanifest.ParseManifest([]byte(text))
+	if err != nil {
+		return fmt.Errorf("parse %s: %w", consoleManifestFile, err)
+	}
+	if !manifest.UsesCatalogs() {
+		return nil
+	}
+	lock, exists, err := nodemanifest.ReadPnpmLock(filepath.Join(root, filepath.Dir(consoleManifestFile)))
+	if err != nil {
+		return fmt.Errorf("read the lockfile for the pins of %s: %w", consoleManifestFile, err)
+	}
+	if exists {
+		manifests[consoleLockFile] = string(lock)
+	}
+	return nil
 }
 
 // creditPaths lists, sorted and once each, the paths of every entry, original and download.

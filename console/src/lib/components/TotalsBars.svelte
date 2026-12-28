@@ -21,12 +21,12 @@ the bars are decoration for sighted readers and the list reads the same without 
 
 <ul class="totals" aria-label="Plan graph totals">
 	{#each rows as row (row.key)}
-		{@const nodeShare = totalNodes > 0 ? row.nodes / totalNodes : 0}
-		{@const unitShare = totalUnits > 0 ? row.units / totalUnits : 0}
-		{@const nodePct = totalNodes > 0 ? Math.round(nodeShare * 100) : 0}
-		{@const unitPct = totalUnits > 0 ? Math.round(unitShare * 100) : 0}
-		{@const nodeWidth = nodeShare * 100}
-		{@const unitWidth = unitShare * 100}
+		{const nodeShare = $derived(totalNodes > 0 ? row.nodes / totalNodes : 0)}
+		{const unitShare = $derived(totalUnits > 0 ? row.units / totalUnits : 0)}
+		{const nodePct = $derived(totalNodes > 0 ? Math.round(nodeShare * 100) : 0)}
+		{const unitPct = $derived(totalUnits > 0 ? Math.round(unitShare * 100) : 0)}
+		{const nodeWidth = $derived(nodeShare * 100)}
+		{const unitWidth = $derived(unitShare * 100)}
 		<li>
 			<span class="name">{row.key}</span>
 			<div class="bars">
@@ -67,10 +67,10 @@ the bars are decoration for sighted readers and the list reads the same without 
 					/>
 				</svg>
 			</div>
-			<span class="num"
-				>{row.nodes} of {totalNodes} nodes ({nodePct} %) · {row.units} of {totalUnits} units ({unitPct}
-				%)</span
-			>
+			<span class="num">
+				{row.nodes} of {totalNodes} nodes ({nodePct} %) · {row.units} of {totalUnits} units ({unitPct}
+				%)
+			</span>
 		</li>
 	{/each}
 </ul>

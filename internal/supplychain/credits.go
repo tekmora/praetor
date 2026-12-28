@@ -27,6 +27,9 @@ const AcknowledgementsFile = "docs/credits.md"
 // consoleManifestFile is the source of the console's exact dependency pins.
 const consoleManifestFile = "console/package.json"
 
+// consoleLockFile gives the version of a console pin that names a pnpm catalog.
+const consoleLockFile = "console/" + nodemanifest.PnpmLockFile
+
 // creditsPlayerAnchor marks that row: the player it names as the packages' use.
 var creditsPlayerAnchor = "`" + figureassets.PlayerDirectory + "/player.js`"
 
@@ -35,8 +38,8 @@ var creditsPlayerAnchor = "`" + figureassets.PlayerDirectory + "/player.js`"
 // (figurePlayerRows, the rows RenderNotices writes into NoticesFile). A dependency bump moves the
 // lock, the rebuilt player's license file and the notices together; this holds the hand-written
 // credits row to the same sources, so it cannot keep naming the outgoing versions. Console
-// entries in upstream must name their packages at the pins console/package.json declares;
-// entries without version text need no version claim.
+// entries in upstream must name their packages at the pins console/package.json declares,
+// directly or through a pnpm catalog; entries without version text need no version claim.
 func CheckCredits(credits string, sources NoticeSources, upstream UpstreamCreditSources) error {
 	components, err := figurePlayerRows(sources.FigureLicenses, sources.FigureLock)
 	if err != nil {
@@ -70,6 +73,9 @@ func checkConsoleCreditVersions(sources UpstreamCreditSources) error {
 	manifest, err := nodemanifest.ParseManifest([]byte(sources.ManifestTexts[consoleManifestFile]))
 	if err != nil {
 		return fmt.Errorf("parse %s for credits: %w", consoleManifestFile, err)
+	}
+	if manifest, err = nodemanifest.ResolveCatalogs(manifest, []byte(sources.ManifestTexts[consoleLockFile])); err != nil {
+		return fmt.Errorf("resolve the catalogs of %s for credits: %w", consoleManifestFile, err)
 	}
 	pins := map[string]string{}
 	for _, group := range manifest.Groups() {
