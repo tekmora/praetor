@@ -410,6 +410,7 @@ class Hook(unittest.TestCase):
 
     @contextlib.contextmanager
     def _player_download(self):
+        """Yield a fresh player lock and a mock download of its matching archive."""
         raw, digest = self.make_player_archive()
         with tempfile.TemporaryDirectory() as directory:
             lock = self.use_absent_local_player(Path(directory))
@@ -422,6 +423,7 @@ class Hook(unittest.TestCase):
                 yield lock, download
 
     def test_available_archive_links_loader_and_downloads_once_per_build(self):
+        """Each build links the loader and fetches the player only once."""
         try:
             import mkdocs  # noqa: F401 - on_config builds MkDocs' own script value
         except ImportError:
@@ -667,6 +669,7 @@ class Hook(unittest.TestCase):
             )
 
     def _assert_css_only_with_warning(self) -> str:
+        """Check that only CSS ships and return the single warning for inspection."""
         with self.assertLogs("mkdocs.plugins.praetor_figures", level="WARNING") as logs:
             published = mkdocs_hook.published_files()
         self.assertEqual(published, [(mkdocs_hook.CSS_URI, mkdocs_hook.CSS_FILE)])
@@ -674,6 +677,7 @@ class Hook(unittest.TestCase):
         return logs.output[0]
 
     def test_missing_lock_warns_and_publishes_no_player(self):
+        """A missing lock keeps static figures available and warns the author."""
         with tempfile.TemporaryDirectory() as directory:
             self.use_absent_local_player(Path(directory))
             warning = self._assert_css_only_with_warning()
@@ -1057,6 +1061,7 @@ class Hook(unittest.TestCase):
                     mkdocs_hook.published_files()
 
     def test_lock_404_download_error_warns_and_publishes_no_player(self):
+        """A missing release names the version and HTTP status in the warning."""
         def raise_404(url, timeout=0):
             raise HTTPError(url, 404, "Not Found", hdrs=None, fp=None)
 
