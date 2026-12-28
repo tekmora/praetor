@@ -175,7 +175,7 @@ func (line *presentationLine) source(source util.ReadmeLine, comment string) (st
 		line.group, _ = parseBadgeGroup(stripInlineCode(raw))
 		line.managed = !source.Code && strings.TrimSpace(raw) == readmegovernance.Start
 	}
-	return util.ReadmePresentationText(raw, comment)
+	return source.PresentationText(comment)
 }
 
 // parse classifies images as figures or badges and retains the surrounding prose.

@@ -43,8 +43,9 @@ func StripLineComment(line, marker string) string {
 // marker opens a comment running to the end of the line; each Block pair opens a comment with
 // its first string and closes it with its second, on the same line or a later one.
 type CommentSyntax struct {
-	Line  []string
-	Block [][2]string
+	Line            []string
+	Block           [][2]string
+	EscapeBlockOpen bool // An odd run of backslashes escapes a block opener in Markdown.
 }
 
 // StripComments returns one line of code without its comments, and the closer of a block
@@ -100,6 +101,9 @@ func commentAt(line string, pos int, syntax CommentSyntax) (int, string, bool) {
 	rest := line[pos:]
 	for _, pair := range syntax.Block {
 		if pair[0] != "" && strings.HasPrefix(rest, pair[0]) {
+			if syntax.EscapeBlockOpen && EndsWithUnescapedBackslash(line[:pos]) {
+				continue
+			}
 			return len(pair[0]), pair[1], false
 		}
 	}

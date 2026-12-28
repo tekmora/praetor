@@ -31,6 +31,7 @@ type ReadmeLine struct {
 	Fence      *ReadmeFence
 	Images     []ReadmeImage
 	mixed      bool
+	layout     bool
 }
 
 // VisibleText exposes only the nonliteral parts of a protected line.
@@ -229,7 +230,9 @@ func (d *readmeSource) markBlock(block ast.Node, id int) {
 	}
 	lines := block.Lines()
 	for i := 0; i < lines.Len(); i++ {
-		d.lines[d.lineAt(lines.At(i).Start)].Paragraph = id
+		line := &d.lines[d.lineAt(lines.At(i).Start)]
+		line.Paragraph = id
+		line.layout = readmeLayout(block)
 	}
 }
 
@@ -463,23 +466,29 @@ func (p readmeInline) CloseBlock(parent ast.Node, r text.Reader, pc parser.Conte
 
 var htmlComments = CommentSyntax{Block: [][2]string{{"<!--", "-->"}}}
 
-// ReadmePresentationText preserves paired code spans as visible text. A comment
+// PresentationText preserves paired code spans as visible text. A comment
 // that starts first owns all backticks through its closing delimiter.
-func ReadmePresentationText(raw, open string) (string, string) {
+func (line ReadmeLine) PresentationText(open string) (string, string) {
+	raw := line.VisibleText()
+	if !strings.Contains(raw, "<!--") && open == "" {
+		return raw, ""
+	}
+	syntax := htmlComments
+	syntax.EscapeBlockOpen = !line.layout
 	if !strings.Contains(raw, "`") {
-		return StripComments(raw, htmlComments, open)
+		return StripComments(raw, syntax, open)
 	}
 	var text strings.Builder
 	for pos := 0; pos < len(raw); {
 		spans := MarkdownCodeSpans(raw[pos:], 1)
 		if len(spans) == 0 {
-			tail, closer := StripComments(raw[pos:], htmlComments, open)
+			tail, closer := StripComments(raw[pos:], syntax, open)
 			text.WriteString(tail)
 			return text.String(), closer
 		}
 		// Include the opening run so StripComments keeps whitespace before it.
 		body, end := pos+spans[0].Start+spans[0].Run, pos+spans[0].End
-		prefix, closer := StripComments(raw[pos:body], htmlComments, open)
+		prefix, closer := StripComments(raw[pos:body], syntax, open)
 		text.WriteString(prefix)
 		open = ""
 		if closer != "" {

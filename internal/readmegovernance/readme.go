@@ -192,7 +192,7 @@ func hasCustomBadge(lines []util.ReadmeLine) bool {
 		for _, image := range line.Images {
 			last = max(last, image.Last)
 		}
-		visible, next := util.ReadmePresentationText(line.VisibleText(), comment)
+		visible, next := line.PresentationText(comment)
 		comment = next
 		span = append(span, visible)
 		continues := line.Paragraph != 0 && i+1 < len(lines) && lines[i+1].Paragraph == line.Paragraph
