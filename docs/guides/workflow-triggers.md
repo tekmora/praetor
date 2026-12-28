@@ -196,7 +196,10 @@ when GitHub links the run to that single pull request. A fork and commit alone
 cannot distinguish two pull requests against different base branches.
 Leaving both inputs empty scans all open pull requests.
 
-A review or review comment checks only its own PR.
+Submitting or dismissing a review checks only that pull request. A new inline
+comment can arrive with a review submission. The submission starts the check
+once. Editing or deleting a comment still starts a separate check. An inline
+comment without a review submission waits for the next trigger.
 [GitHub selects the workflow at the event ref](https://docs.github.com/en/actions/concepts/workflows-and-actions/workflows).
 [Reviews](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_review)
 and [review comments](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_review_comment)
