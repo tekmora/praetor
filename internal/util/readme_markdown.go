@@ -1,0 +1,186 @@
+// SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+//
+// SPDX-License-Identifier: EUPL-1.2
+
+package util
+
+import (
+	"bytes"
+	"sort"
+	"strings"
+
+	"github.com/yuin/goldmark/ast"
+	"github.com/yuin/goldmark/parser"
+	"github.com/yuin/goldmark/text"
+)
+
+// ReadmeLine describes one physical source line. Text is for inspection only.
+// It conceals markup in inline code while preserving byte offsets and visible prose.
+type ReadmeLine struct {
+	Text   string
+	Code   bool
+	Fence  *ReadmeFence
+	Images []ReadmeImage
+}
+
+// ReadmeFence describes a fence on its opening line. Lines excludes delimiters.
+type ReadmeFence struct {
+	Language string
+	Lines    int
+	Closed   bool
+}
+
+// ReadmeImage records the source and resolved destination of an image starting
+// on this line. Last is the zero-based line containing the end of the image.
+type ReadmeImage struct {
+	Source, Destination string
+	Last                int
+}
+
+// readmeSource maps Goldmark byte positions to the original line indexes.
+type readmeSource struct {
+	lines  []ReadmeLine
+	starts []int
+	source string
+	masked []byte
+}
+
+// ParseReadme projects Goldmark's source ranges onto the caller's bounded lines.
+// All parser state belongs to this document. The input remains untouched.
+func ParseReadme(lines []string) []ReadmeLine {
+	doc := &readmeSource{
+		lines:  make([]ReadmeLine, len(lines)),
+		starts: make([]int, len(lines)),
+		source: strings.Join(lines, "\n"),
+	}
+	doc.masked = []byte(doc.source)
+	for i := 1; i < len(lines); i++ {
+		doc.starts[i] = doc.starts[i-1] + len(lines[i-1]) + 1
+	}
+	doc.parse()
+	masked := string(doc.masked)
+	for i, start := range doc.starts {
+		doc.lines[i].Text = masked[start : start+len(lines[i])]
+	}
+	return doc.lines
+}
+
+// parse observes the reader where Goldmark nodes omit source ends. Replace
+// the corresponding default instances in place to retain their priorities.
+func (d *readmeSource) parse() {
+	blocks := parser.DefaultBlockParsers()
+	for i, entry := range blocks {
+		switch entry.Value {
+		case parser.NewCodeBlockParser():
+			blocks[i].Value = readmeCodeBlock{parser.NewCodeBlockParser(), d}
+		case parser.NewFencedCodeBlockParser():
+			blocks[i].Value = readmeCodeBlock{parser.NewFencedCodeBlockParser(), d}
+		case parser.NewHTMLBlockParser():
+			blocks[i].Value = readmeHTMLBlock{parser.NewHTMLBlockParser()}
+		}
+	}
+	inlines := parser.DefaultInlineParsers()
+	for i, entry := range inlines {
+		switch entry.Value {
+		case parser.NewLinkParser():
+			inlines[i].Value = readmeInline{parser.NewLinkParser(), d}
+		case parser.NewCodeSpanParser():
+			inlines[i].Value = readmeInline{parser.NewCodeSpanParser(), d}
+		}
+	}
+	p := parser.NewParser(parser.WithBlockParsers(blocks...), parser.WithInlineParsers(inlines...),
+		parser.WithParagraphTransformers(parser.DefaultParagraphTransformers()...))
+	p.Parse(text.NewReader([]byte(d.source)))
+}
+
+// lineAt returns the line containing a byte in the source.
+func (d *readmeSource) lineAt(offset int) int {
+	return sort.SearchInts(d.starts, offset+1) - 1
+}
+
+// readmeHTMLBlock lets the inline parser see a comment opener after a soft
+// break. Otherwise a line beginning with <!-- can interrupt a paired code span.
+type readmeHTMLBlock struct{ parser.BlockParser }
+
+// Open defers only paragraph-continuation comments to the inline parsers.
+func (b readmeHTMLBlock) Open(parent ast.Node, r text.Reader, pc parser.Context) (ast.Node, parser.State) {
+	if ast.IsParagraph(pc.LastOpenedBlock().Node) {
+		line, _ := r.PeekLine()
+		if bytes.HasPrefix(bytes.TrimLeft(line, " \t"), []byte("<!--")) {
+			return nil, parser.NoChildren
+		}
+	}
+	return b.BlockParser.Open(parent, r, pc)
+}
+
+// readmeCodeBlock observes code after Goldmark has resolved list and quote indentation.
+type readmeCodeBlock struct {
+	parser.BlockParser
+	doc *readmeSource
+}
+
+// Continue records explicit fence closers, which are absent from the node's lines.
+func (b readmeCodeBlock) Continue(node ast.Node, r text.Reader, pc parser.Context) parser.State {
+	state := b.BlockParser.Continue(node, r, pc)
+	if _, fenced := node.(*ast.FencedCodeBlock); fenced && state == parser.Close {
+		line, _ := r.Position()
+		b.doc.lines[line].Code = true
+		b.doc.lines[b.doc.lineAt(node.Pos())].Fence = &ReadmeFence{Closed: true}
+	}
+	return state
+}
+
+// Close includes the opener and every content line, including an unterminated example.
+func (b readmeCodeBlock) Close(node ast.Node, r text.Reader, pc parser.Context) {
+	b.BlockParser.Close(node, r, pc)
+	open := &b.doc.lines[b.doc.lineAt(node.Pos())]
+	open.Code = true
+	segments := node.Lines()
+	if fence, ok := node.(*ast.FencedCodeBlock); ok {
+		if open.Fence == nil {
+			open.Fence = &ReadmeFence{}
+		}
+		open.Fence.Language = MarkdownFenceLanguage(string(fence.Language(r.Source())), "")
+		open.Fence.Lines = segments.Len()
+	}
+	for i := 0; i < segments.Len(); i++ {
+		b.doc.lines[b.doc.lineAt(segments.At(i).Start)].Code = true
+	}
+}
+
+// readmeInline observes complete spans before the reader advances to the next token.
+type readmeInline struct {
+	parser.InlineParser
+	doc *readmeSource
+}
+
+// Parse keeps inline code visible but inert and records images at their opening delimiter.
+func (p readmeInline) Parse(parent ast.Node, r text.Reader, pc parser.Context) ast.Node {
+	_, start := r.Position()
+	node := p.InlineParser.Parse(parent, r, pc)
+	_, end := r.Position()
+	switch n := node.(type) {
+	case *ast.CodeSpan:
+		for i := start.Start; i < end.Start; i++ {
+			switch p.doc.masked[i] {
+			case '`', '<', '>', '!', '[', ']':
+				p.doc.masked[i] = '*'
+			}
+		}
+	case *ast.Image:
+		line := &p.doc.lines[p.doc.lineAt(n.Pos())]
+		line.Images = append(line.Images, ReadmeImage{
+			Source:      p.doc.source[n.Pos():end.Start],
+			Destination: string(n.Destination),
+			Last:        p.doc.lineAt(end.Start - 1),
+		})
+	}
+	return node
+}
+
+// CloseBlock forwards the link parser's cleanup of unresolved labels.
+func (p readmeInline) CloseBlock(parent ast.Node, r text.Reader, pc parser.Context) {
+	if closer, ok := p.InlineParser.(parser.CloseBlocker); ok {
+		closer.CloseBlock(parent, r, pc)
+	}
+}

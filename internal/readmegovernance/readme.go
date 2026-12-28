@@ -168,18 +168,22 @@ func withoutGenerated(content string, first, last int, migrate bool) (string, bo
 	if !migrate {
 		return strings.Join(lines, "\n"), false
 	}
-	lines = reduceLegacySections(lines)
+	source := util.ParseReadme(lines)
+	lines = reduceLegacySections(lines, source)
+	if len(lines) != len(source) {
+		// Removing a section can change both line indexes and list boundaries.
+		source = util.ParseReadme(lines)
+	}
 	kept := lines[:0]
-	var fence util.MarkdownFence
 	var custom bool
 	for i := 0; i < len(lines); {
 		line := lines[i]
-		if trimmed := util.MarkdownBlockLine(line); !fence.Inside(trimmed) && trimmed != "" {
-			if legacyBadge.MatchString(line) {
+		if !source[i].Code {
+			if legacyBadge.MatchString(line) && line == source[i].Text {
 				kept, i = joinAcrossRemoval(kept, lines, i+1)
 				continue
 			}
-			custom = custom || customBadge.MatchString(line)
+			custom = custom || customBadge.MatchString(source[i].Text)
 		}
 		kept = append(kept, line)
 		i++
@@ -216,15 +220,14 @@ var legacySections = [][]string{
 // reduceLegacySections folds complete sections into separators as their final
 // rows arrive. The retained lines and heading offsets are bounded by the input.
 // Keep standalone badges until matching finishes so they cannot split prose.
-func reduceLegacySections(lines []string) []string {
+func reduceLegacySections(lines []string, source []util.ReadmeLine) []string {
 	kept := lines[:0]
 	var headings []int
-	var fence util.MarkdownFence
 	for i := 0; i < len(lines); {
 		line := lines[i]
 		i++
 		kept = append(kept, line)
-		if fence.Inside(util.MarkdownBlockLine(line)) {
+		if source[i-1].Code {
 			continue
 		}
 		if line == legacySections[0][0] {

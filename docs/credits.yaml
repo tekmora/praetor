@@ -249,6 +249,20 @@ entries:
       - "go.mod"
     packages:
       - "go:github.com/pelletier/go-toml/v2"
+  - name: "goldmark (Markdown parser for Go, pronounced gold-mark)"
+    url: "https://github.com/yuin/goldmark"
+    detail: "(`github.com/yuin/goldmark` v1.8.8)"
+    section: "shipped"
+    kind: "dependency"
+    relation: "shipped"
+    license: "MIT"
+    notice: "© 2019 Yusuke Inuzuka"
+    use: "Distinguishes README examples from the badges and sections Praetor checks or updates"
+    paths:
+      - "go.mod"
+      - "internal/util/readme_markdown.go"
+    packages:
+      - "go:github.com/yuin/goldmark"
   - name: "go-yaml v3"
     url: "https://github.com/yaml/go-yaml"
     detail: "(`go.yaml.in/yaml/v3` v3.0.5)"

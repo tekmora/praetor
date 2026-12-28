@@ -21,6 +21,7 @@ type presentationLine struct {
 	last    int
 	group   int
 	badges  []int
+	images  []util.ReadmeImage
 	figure  bool
 	code    bool
 	managed bool
@@ -49,27 +50,37 @@ var (
 
 // presentationLines builds a per-line presentation view of a README while skipping code
 // blocks outside comments and recording badge groups and managed governance starts.
-func presentationLines(lines []string) []presentationLine {
+func presentationLines(lines []util.ReadmeLine) []presentationLine {
 	view := make([]presentationLine, len(lines))
 	clean := make([]string, len(lines))
-	var fence util.MarkdownFence
 	var comment string
 	for i, line := range lines {
-		clean[i], comment = view[i].source(line, &fence, comment)
+		clean[i], comment = view[i].source(line, comment)
 	}
 	refs := collectImageReferences(clean)
 	for i := 0; i < len(clean) && i < MaxLines; i++ {
-		unquoted := stripBlockquote(clean[i])
-		if util.MarkdownIndentedCode(unquoted) {
-			view[i].code = strings.TrimSpace(unquoted) != ""
-			continue
-		}
-		raw, end := collectImgLine(clean, i, len(clean)-1)
-		view[i].last = end
+		raw := view[i].imageLine(lines, clean, i)
 		view[i].parse(raw, refs)
-		i = end
+		i = view[i].last
 	}
 	return view
+}
+
+// imageLine joins only the lines consumed by a parsed image or an HTML image tag.
+// The opening line owns the finding and the final line sets the header boundary.
+func (line *presentationLine) imageLine(lines []util.ReadmeLine, clean []string, start int) string {
+	raw, end := collectImgLine(clean, start, len(clean)-1)
+	line.last = end
+	for i := start; i <= line.last && i < len(lines); i++ {
+		for _, image := range lines[i].Images {
+			line.images = append(line.images, image)
+			line.last = max(line.last, image.Last)
+		}
+	}
+	if line.last > end {
+		raw += "\n" + strings.Join(clean[end+1:line.last+1], "\n")
+	}
+	return raw
 }
 
 // collectImageReferences keeps the first definition for each label. A destination
@@ -100,16 +111,15 @@ func collectImageReferences(lines []string) map[string]string {
 	return refs
 }
 
-// source preserves indented lines for multiline image tags but keeps their
-// literal delimiters out of the fence, comment and badge group state.
-func (line *presentationLine) source(raw string, fence *util.MarkdownFence, comment string) (string, string) {
+// source keeps code blocks out of comment state and records live control comments.
+func (line *presentationLine) source(source util.ReadmeLine, comment string) (string, string) {
+	raw := source.Text
+	if source.Code {
+		line.code = true
+		return "", comment
+	}
 	if comment == "" {
-		trimmed := util.MarkdownBlockLine(stripBlockquote(raw))
-		if fence.Inside(trimmed) {
-			line.code = true
-			return "", ""
-		}
-		if trimmed == "" || !strings.Contains(raw, "<!--") {
+		if !strings.Contains(raw, "<!--") {
 			return raw, ""
 		}
 		line.group, _ = parseBadgeGroup(stripInlineCode(raw))
@@ -176,14 +186,46 @@ func (line *presentationLine) visibleProse(text string, refs map[string]string) 
 	return layoutTagRe.ReplaceAllString(text, "")
 }
 
+// imageMatch locates an image in visible prose after comments have been removed.
+type imageMatch struct {
+	start, end int
+	dest       string
+}
+
+// imageMatches prefers complete Goldmark images. HTML, unresolved references and
+// images embedded in raw HTML blocks still need the existing source fallback.
+func (line *presentationLine) imageMatches(text string) []imageMatch {
+	var matches []imageMatch
+	pos := 0
+	for _, image := range line.images {
+		offset := strings.Index(text[pos:], image.Source)
+		if offset < 0 || image.Destination == "" {
+			continue
+		}
+		start := pos + offset
+		matches = appendFallbackImages(matches, text[pos:start], pos)
+		pos = start + len(image.Source)
+		matches = append(matches, imageMatch{start, pos, image.Destination})
+	}
+	return appendFallbackImages(matches, text[pos:], pos)
+}
+
+// appendFallbackImages confines each fallback match to a gap between parsed images.
+func appendFallbackImages(matches []imageMatch, text string, offset int) []imageMatch {
+	for _, pair := range imageRe.FindAllStringIndex(text, -1) {
+		matches = append(matches, imageMatch{start: offset + pair[0], end: offset + pair[1]})
+	}
+	return matches
+}
+
 // stripImages classifies resolved images and leaves literal shortcuts and surrounding text visible.
 func (line *presentationLine) stripImages(text string, refs map[string]string) string {
 	var visible strings.Builder
 	pos := 0
-	matches := imageRe.FindAllStringIndex(text, -1)
+	matches := line.imageMatches(text)
 	for i, span := range matches {
-		image := text[span[0]:span[1]]
-		alt, src := imageSource(image, refs)
+		start, end := span.start, span.end
+		alt, src := imageSource(text[start:end], span.dest, refs)
 		if src == "" {
 			continue
 		}
@@ -193,10 +235,9 @@ func (line *presentationLine) stripImages(text string, refs map[string]string) s
 			// Four images already prove overflow, even on one line.
 			line.badges = append(line.badges, badgeRank(alt, src))
 		}
-		start, end := span[0], span[1]
 		limit := len(text)
 		if i+1 < len(matches) {
-			limit = matches[i+1][0]
+			limit = matches[i+1].start
 		}
 		if start > pos && text[start-1] == '[' {
 			if n := outerLinkLength(text[end:limit]); n > 0 {
@@ -247,11 +288,14 @@ func imageAttribute(re *regexp.Regexp, text string) string {
 
 // imageSource returns the alt text and source of a Markdown or HTML image and resolves
 // reference-style Markdown images through the refs map.
-func imageSource(image string, refs map[string]string) (alt, src string) {
+func imageSource(image, destination string, refs map[string]string) (alt, src string) {
 	if strings.HasPrefix(image, "<") {
 		return imageAttribute(imageAltRe, image), imageAttribute(imageSrcRe, image)
 	}
 	m := imageRe.FindStringSubmatch(image)
+	if destination != "" {
+		return m[1], destination
+	}
 	if m[2] != "" {
 		return m[1], m[2]
 	}

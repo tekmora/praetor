@@ -18,7 +18,7 @@ var (
 )
 
 // checkFirstScreenLayout checks the introduction and badge groups and returns the header boundary.
-func checkFirstScreenLayout(lines []string, relPath string, findings *[]Finding) int {
+func checkFirstScreenLayout(lines []util.ReadmeLine, relPath string, findings *[]Finding) int {
 	view := presentationLines(lines)
 	first, limit := -1, len(view)
 	for i, line := range view {

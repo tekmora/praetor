@@ -563,6 +563,26 @@ func TestReconcileIndentedFences(t *testing.T) {
 	}
 }
 
+// TestReconcileListExamples verifies the original bytes survive adoption and footer removal.
+func TestReconcileListExamples(t *testing.T) {
+	const example = "  " + Start + "\n  Keep this example.\n  " + End + "\n"
+	for _, body := range []string{
+		"- Example\n\n    ~~~markdown\n" + example + "    ~~~\n",
+		"- Outer\n  - Inner\n\n      ```md\n    " + Start + "\n    Keep this.\n    " + End + "\n      ```\n",
+		"- Example\n\n      " + Start + "\n      Keep this.\n      " + End + "\n",
+		"    " + Start + "\n    Top-level example.\n    " + End + "\n",
+		"- Example\n\n    ~~~md\n  " + legacyHISS16Badge + "\n    ~~~\n",
+	} {
+		got, changed, err := Reconcile(body, State{})
+		if err != nil || !changed || StripBlock(got) != body || !strings.Contains(got, hissBadgeRef) {
+			t.Fatalf("adopting %q: got %q, changed=%v err=%v", body, got, changed, err)
+		}
+		if err := Verify(got, State{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // TestReconcileFooterDiscovery preserves quoted markers and rejects a footer that
 // the next reconciliation could not find outside a fence or within the line budget.
 func TestReconcileFooterDiscovery(t *testing.T) {

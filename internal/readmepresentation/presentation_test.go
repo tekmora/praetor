@@ -143,6 +143,28 @@ func TestPresentationFenceIndentation(t *testing.T) {
 	}
 }
 
+// TestMultilineInlineBadges reports the image opener, including inside a link or list.
+func TestMultilineInlineBadges(t *testing.T) {
+	const prefix = testsupport.ReadmeHeader + "## Usage\n\n"
+	const dest = "https://img.shields.io/badge/security-ok-blue?style=for-the-badge"
+	const image = "![Security](\n  " + dest + ")"
+	line := strings.Count(prefix, "\n") + 1
+	for _, sample := range []string{image, "[" + image + "](report)", "![Security](\n    <" + dest + ">\n  \"report\")"} {
+		checkFirstScreen(t, prefix+sample, RuleIDBadgeBlock, line)
+	}
+	checkFirstScreen(t, prefix+"- Example\n\n    "+image, RuleIDBadgeBlock, line+2)
+	checkFirstScreen(t, prefix+"Use `literal\ncode` "+image+" `after`", RuleIDBadgeBlock, line+1)
+	for _, sample := range []string{
+		"    " + image, "- Example\n\n    ~~~md\n  " + image + "\n  ~~~",
+		"- Outer\n  - Inner\n\n        ![Security](" + dest + ")",
+		"<!--\n" + image + "\n-->", "Use `this\n" + image + "` here.",
+		"[Security](\n  " + dest + ")", "![Security](\n\n" + dest + ")",
+	} {
+		checkFirstScreen(t, prefix+sample, "", 0)
+	}
+	checkFirstScreen(t, strings.Replace(testsupport.ReadmeHeader, "![Checks](", "![Checks](\n  ", 1), "", 0)
+}
+
 // TestStatusCodeAndComments distinguishes literal delimiters from real comments
 // on either side of code spans and across line boundaries.
 func TestStatusCodeAndComments(t *testing.T) {
@@ -153,6 +175,9 @@ func TestStatusCodeAndComments(t *testing.T) {
 	checkFirstScreen(t, status+"## <!-- hidden --> `Usage`\n", RuleIDBadgeBlock, line)
 	for _, sample := range []string{
 		"Use `<!--` to start a comment.",
+		"Use `the delimiter\n<!--` here.",
+		"Use ``the ` delimiter\n<!--`` here.",
+		"Use `the delimiter\n<!--` here. <!-- hidden -->",
 		"Use ``a ` <!--`` and `-->`.",
 		"`<!--`<!-- hidden -->`<!--`",
 		"<!-- hidden\n-->`<!--`",
