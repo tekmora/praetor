@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -381,10 +382,16 @@ func newDevcontainerExec(ctx context.Context, repoDir string, img devcontainer.I
 // GOPATH below it, overriding an image's shared /go; GOFLAGS (containerGoFlags); the gate off, so a
 // gate a test starts inside never looks for a runtime there; and each forwardedEnv variable the
 // host sets, read through lookup, even when set empty, since an empty GOPROXY or NO_PROXY is a
-// setting too.
+// setting too. Only an explicit positive GOMAXPROCS overrides the image's CPU budget.
 func containerEnv(home string, lookup func(string) (string, bool)) []string {
-	env := make([]string, 0, 4+len(forwardedEnv))
+	env := make([]string, 0, 5+len(forwardedEnv))
 	env = append(env, "HOME="+home, "GOPATH="+filepath.Join(home, "go"), "GOFLAGS="+containerGoFlags(lookup), DevcontainerEnv+"=off")
+	// Match the Go runtime's signed 32-bit startup parser, including its positive-only check.
+	if value, ok := lookup("GOMAXPROCS"); ok {
+		if n, err := strconv.ParseInt(value, 10, 32); err == nil && n > 0 {
+			env = append(env, "GOMAXPROCS="+value)
+		}
+	}
 	for i := 0; i < len(forwardedEnv); i++ {
 		if value, ok := lookup(forwardedEnv[i]); ok {
 			env = append(env, forwardedEnv[i]+"="+value)
