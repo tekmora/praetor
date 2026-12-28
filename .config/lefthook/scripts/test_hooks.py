@@ -831,8 +831,8 @@ class PushedReceipt(unittest.TestCase):
         marker_commit = self.head
         pin_fixture_scanner(self.repo)
         (self.repo / ".gitleaks.toml").write_text(
-            '[[rules]]\nid="marker"\ndescription="inert test"\nregex="h[e]ad"\n', encoding="utf-8")
-        (self.repo / "value.txt").write_text("parent\n", encoding="utf-8")
+            '[[rules]]\nid="marker"\ndescription="inert test"\nregex="h[e]ad"\n', encoding="utf-8", newline="\n")
+        (self.repo / "value.txt").write_text("parent\n", encoding="utf-8", newline="\n")
         self.git("add", "go.mod", "tools/go", ".gitleaks.toml", "value.txt")
         self.git("commit", "-qm", "chore: pin scanner policy")
         self.head = self.git("rev-parse", "HEAD").decode().strip()
@@ -841,7 +841,7 @@ class PushedReceipt(unittest.TestCase):
         self.mint()
         self.check_snapshot(reused=True)
         (self.repo / ".gitleaks.toml").write_text(
-            '[[rules]]\nid="ignored"\ndescription="inert test"\nregex="unmatched"\n', encoding="utf-8")
+            '[[rules]]\nid="ignored"\ndescription="inert test"\nregex="unmatched"\n', encoding="utf-8", newline="\n")
         protocol = f"HEAD {self.head} refs/heads/new {'0' * 40}\n"
         with contextlib.ExitStack() as stack:
             stack.enter_context(contextlib.chdir(self.repo))
@@ -978,7 +978,7 @@ class PushedReceipt(unittest.TestCase):
 
 def pin_fixture_scanner(repo):
     """Include the pinned scanner in the pushed snapshot as well as the checkout."""
-    (repo / "go.mod").write_text("module example.test/fixture\n", encoding="utf-8")
+    (repo / "go.mod").write_text("module example.test/fixture\n", encoding="utf-8", newline="\n")
     tools = repo / "tools/go"
     tools.mkdir(parents=True)
     for name in ("go.mod", "go.sum"):
@@ -7570,6 +7570,24 @@ class HookStop(unittest.TestCase):
             self.assertLess(time.monotonic() - started, 2 * grace + 1)
             self.assertTrue((Path(temp) / "ready").exists())
             self.assertEqual(stop.call_args.args[0].returncode, -signal.SIGKILL)
+
+
+class ScannerFixtureFiles(unittest.TestCase):
+    """Keep the fixture valid for an unborn index on every host."""
+
+    def test_scanner_module_uses_lf_with_windows_text_defaults(self):
+        """Simulate Windows text translation before Git checks the staged module."""
+        write = Path.write_text
+
+        def windows_write(path, data, **kwargs):
+            """Use CRLF unless the fixture requests a specific line ending."""
+            kwargs.setdefault("newline", "\r\n")
+            return write(path, data, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(Path, "write_text", windows_write):
+            repo = Path(tmp)
+            pin_fixture_scanner(repo)
+            self.assertEqual((repo / "go.mod").read_bytes(), b"module example.test/fixture\n")
 
 
 if __name__ == "__main__":
