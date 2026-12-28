@@ -411,6 +411,19 @@ def _retry_marker(marks, payload, root, touched=None):
     return marks / f"{PENDING_PREFIX}retry-{digest}"
 
 
+def _failed_mark_set(marks, touched, budget):
+    """Bind the marker to the exact worktree instances discovered by this writer."""
+    # Once discovery succeeded, a complete replay of the same ownership set is enough,
+    # even if the command itself was opaque. Do not retain the command or its output.
+    identities = []
+    for path in sorted(touched):
+        budget.timeout(SESSION_GIT_TIMEOUT)
+        info = Path(path).stat()
+        identities.append((path, info.st_dev, info.st_ino))
+    digest = hashlib.sha256(json.dumps(identities).encode()).hexdigest()
+    return marks / f"{PENDING_PREFIX}marks-{digest}"
+
+
 def _record_markers(record_file, pending, payload, root, budget):
     """Only a recorder that has stopped writing can yield its pending marker to an exact retry."""
     retry = _retry_marker(pending.parent, payload, root)
@@ -423,15 +436,7 @@ def _record_markers(record_file, pending, payload, root, budget):
             with contextlib.suppress(OSError):
                 pending.replace(retry)
         raise
-    # Once discovery succeeded, a complete replay of the same ownership set is enough,
-    # even if the command itself was opaque. Do not retain the command or its output.
-    identities = []
-    for path in sorted(touched):
-        budget.timeout(SESSION_GIT_TIMEOUT)
-        info = Path(path).stat()
-        identities.append((path, info.st_dev, info.st_ino))
-    digest = hashlib.sha256(json.dumps(identities).encode()).hexdigest()
-    failed = pending.parent / f"{PENDING_PREFIX}marks-{digest}"
+    failed = _failed_mark_set(pending.parent, touched, budget)
     try:
         _mark_worktrees(record_file.parent, record_file, touched)
         failed.unlink(missing_ok=True)
