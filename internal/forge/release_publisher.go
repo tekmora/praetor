@@ -86,17 +86,7 @@ func (scope *publisherScope) jobPublishesRelease(job ghworkflow.Job) (bool, erro
 		if ghworkflow.NeverRuns(step.If) {
 			continue
 		}
-		publishes, err := actionPublishesRelease(step)
-		if err != nil {
-			return false, fmt.Errorf("step %d: %w", i+1, err)
-		}
-		if publishes {
-			if !scope.separateTag(job.If, step) {
-				return true, nil
-			}
-			scope.disjoint = true
-		}
-		publishes, err = scriptPublishesRelease(step.Run)
+		publishes, err := scope.stepPublishesRelease(job.If, step)
 		if err != nil {
 			return false, fmt.Errorf("step %d: %w", i+1, err)
 		}
@@ -105,6 +95,20 @@ func (scope *publisherScope) jobPublishesRelease(job ghworkflow.Job) (bool, erro
 		}
 	}
 	return false, nil
+}
+
+func (scope *publisherScope) stepPublishesRelease(condition string, step ghworkflow.Step) (bool, error) {
+	publishes, err := actionPublishesRelease(step)
+	if err != nil {
+		return false, err
+	}
+	if publishes {
+		if !scope.separateTag(condition, step) {
+			return true, nil
+		}
+		scope.disjoint = true
+	}
+	return scriptPublishesRelease(step.Run)
 }
 
 var (
@@ -119,7 +123,10 @@ func (scope publisherScope) separateTag(condition string, step ghworkflow.Step) 
 	if scope.prefix == "" || action != "softprops/action-gh-release" || !fullCommitSHA.MatchString(pin) {
 		return false
 	}
-	raw, _ := step.With["tag_name"].(string)
+	raw, isString := step.With["tag_name"].(string)
+	if !isString {
+		return false
+	}
 	value, ok := ghworkflow.UnwrapExpression(raw)
 	if !ok || !strings.HasPrefix(raw, "${{") || !tagOutput.MatchString(value) {
 		return false
@@ -129,6 +136,10 @@ func (scope publisherScope) separateTag(condition string, step ghworkflow.Step) 
 	if !ok || match == nil || match[1] != value {
 		return false
 	}
-	left, right := strings.ToLower(scope.prefix), strings.ToLower(match[2])
+	return disjointPrefixes(scope.prefix, match[2])
+}
+
+func disjointPrefixes(a, b string) bool {
+	left, right := strings.ToLower(a), strings.ToLower(b)
 	return !strings.HasPrefix(left, right) && !strings.HasPrefix(right, left)
 }

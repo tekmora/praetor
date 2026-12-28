@@ -65,13 +65,20 @@ func simpleReleasePrefix(configs map[string][]byte) string {
 		return ""
 	}
 	delete(config, "$schema")
-	packages, _ := config["packages"].(map[string]any)
-	if len(config) != 1 || len(packages) != 1 {
+	packages, ok := config["packages"].(map[string]any)
+	if !ok || len(config) != 1 || len(packages) != 1 {
 		return ""
 	}
-	pkg, _ := packages["."].(map[string]any)
-	component, _ := pkg["component"].(string)
-	if pkg["release-type"] != "simple" || pkg["include-component-in-tag"] != true ||
+	pkg, ok := packages["."].(map[string]any)
+	if !ok {
+		return ""
+	}
+	return simplePackageComponent(pkg)
+}
+
+func simplePackageComponent(pkg map[string]any) string {
+	component, named := pkg["component"].(string)
+	if !named || pkg["release-type"] != "simple" || pkg["include-component-in-tag"] != true ||
 		pkg["package-name"] != component || !componentTagName.MatchString(component) {
 		return ""
 	}
