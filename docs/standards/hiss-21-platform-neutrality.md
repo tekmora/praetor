@@ -141,7 +141,7 @@ Committed copies are checked against their renderers by `TestReviewHoldRendering
 `TestReviewHoldCounter` / `TestReviewHoldRelease` execute the actual Bash and jq against API
 fixtures without accessing the forge.
 
-Linux, macOS and the first Windows shard source [the shared selection script](../../.github/scripts/portability_isolated.sh)
+Linux, macOS and the first Windows shard source `.github/scripts/portability_isolated.sh`
 after the main package list. It runs the selected adoption tests and both halves of the CLI
 suite with `-count=1`. This avoids hashing those suites' test inputs after a pass. The main
 package list still uses cached test results, and every selection can reuse compiled packages.

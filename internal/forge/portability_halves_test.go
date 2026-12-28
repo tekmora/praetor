@@ -68,21 +68,18 @@ func stepHalvesProblem(step, pkg, half string) string {
 	if !ok {
 		return "unreadable shell run script or shell reader bound"
 	}
-	for _, args := range []string{
-		`"${packages[@]##-*}"`,
-		`"${adopt##-*}"`,
-		`-run "$` + half + `" "${` + pkg + `##-*}"`,
-		`-skip "$` + half + `" "${` + pkg + `##-*}"`,
+	const isolated = "go test -json -count=1 -timeout 30m "
+	for _, want := range []string{
+		`go test -json -timeout 30m "${packages[@]##-*}" > "$RUNNER_TEMP/run-1.json" 2>&1`,
+		isolated + `"${adopt##-*}" >"$RUNNER_TEMP/run-2.json" 2>&1`,
+		isolated + `-run "$` + half + `" "${` + pkg + `##-*}" >"$RUNNER_TEMP/run-3.json" 2>&1`,
+		isolated + `-skip "$` + half + `" "${` + pkg + `##-*}" >"$RUNNER_TEMP/run-4.json" 2>&1`,
 	} {
-		want := `go test -json -count=1 -timeout 30m ` + args
-		if args == `"${packages[@]##-*}"` {
-			want = `go test -json -timeout 30m ` + args
-		}
 		expected := strings.Fields(want)
 		count := 0
 		for _, command := range source.Commands {
 			words := command.Words
-			if halvesCommandHasPrefix(expected, len(words), func(i int) string { return words[i].Text }) {
+			if halvesCommandMatches(expected, len(words), func(i int) string { return words[i].Text }) {
 				count++
 			}
 		}
@@ -96,14 +93,14 @@ func stepHalvesProblem(step, pkg, half string) string {
 	return ""
 }
 
-// halvesCommandHasPrefix compares the expected words with the start of a command.
-func halvesCommandHasPrefix(expected []string, wordCount int, wordAt func(int) string) bool {
+// halvesCommandMatches requires the exact arguments, including the output redirections.
+func halvesCommandMatches(expected []string, wordCount int, wordAt func(int) string) bool {
 	// Admit the literal command wrapper, not arbitrary prefixes or its options.
 	start := 0
 	if wordCount > 0 && wordAt(0) == "command" {
 		start = 1
 	}
-	if wordCount-start < len(expected) {
+	if wordCount-start != len(expected) {
 		return false
 	}
 	for i, word := range expected {
@@ -117,15 +114,15 @@ func halvesCommandHasPrefix(expected []string, wordCount int, wordAt func(int) s
 // TestPortability_CommentCannotSupplyPackageSelection verifies that commented-out or echoed go test invocations are not counted as package-selecting commands by stepHalvesProblem.
 func TestPortability_CommentCannotSupplyPackageSelection(t *testing.T) {
 	const head = `go test -json -count=1 -timeout 30m`
-	const main = `go test -json -timeout 30m "${packages[@]##-*}"`
-	const adopt = head + ` "${adopt##-*}"`
+	const main = `go test -json -timeout 30m "${packages[@]##-*}" > "$RUNNER_TEMP/run-1.json" 2>&1`
+	const adopt = head + ` "${adopt##-*}" >"$RUNNER_TEMP/run-2.json" 2>&1`
 	step := strings.Join([]string{
 		`cli_half='^TestA$'`,
 		`grep -v -e "$cli" input`,
 		main,
 		adopt,
-		head + ` -run "$cli_half" "${cli##-*}"`,
-		head + ` -skip "$cli_half" "${cli##-*}"`,
+		head + ` -run "$cli_half" "${cli##-*}" >"$RUNNER_TEMP/run-3.json" 2>&1`,
+		head + ` -skip "$cli_half" "${cli##-*}" >"$RUNNER_TEMP/run-4.json" 2>&1`,
 	}, "\n")
 	if problem := stepHalvesProblem(step, "cli", "cli_half"); problem != "" {
 		t.Fatalf("valid step: %s", problem)
@@ -190,6 +187,8 @@ func TestPortability_LongestPackageRunsInHalves(t *testing.T) {
 func TestPortability_Negative_PlantedHalvesAreRefused(t *testing.T) {
 	step := readPortabilitySelections(t)
 	planted := map[string]string{
+		"trailing timeout":      strings.Replace(step, `"${adopt##-*}" >`, `"${adopt##-*}" -timeout=45m >`, 1),
+		"trailing count":        strings.Replace(step, `"${cli##-*}" >`, `"${cli##-*}" -count=2 >`, 1),
 		"cached result":         strings.Replace(step, " -count=1 ", " ", 1),
 		"no -skip half":         strings.Replace(step, `-skip "$cli_half"`, `-run "$cli_half"`, 1),
 		"package in main run":   strings.Replace(step, ` -e "$cli"`, "", 1),
