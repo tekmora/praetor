@@ -263,6 +263,7 @@ func sectionHeading(trimmed string) (string, bool) {
 	return util.MarkdownHeadingText(trimmed)
 }
 
+// checkSectionHeading reports duplicate or misordered sections and flags the first H2 after governance.
 func checkSectionHeading(line string, lineNum int, relPath string, state *sectionState, findings, infos *[]Finding) {
 	trimmed := strings.TrimSpace(line)
 	if strings.Contains(trimmed, readmegovernance.Start) {

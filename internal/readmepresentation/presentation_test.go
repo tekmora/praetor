@@ -79,6 +79,16 @@ func TestPresentationFirstScreen(t *testing.T) {
 	checkFooterBadges(t, body, extra)
 }
 
+// TestTopBadgeSubjectsAndContinuity rejects misleading labels and code between badges.
+func TestTopBadgeSubjectsAndContinuity(t *testing.T) {
+	const header = testsupport.ReadmeHeader
+	checkFirstScreen(t, strings.Replace(header, "checks-passing-green", "Go-1.27-blue", 1), RuleIDBadgeBlock, 6)
+	checkFirstScreen(t, strings.Replace(header, "licence-MIT-blue", "Go-1.27-blue", 1), RuleIDBadgeBlock, 7)
+	split := strings.Replace(header, "![Checks]", "~~~sh\necho hello\n~~~\n![Checks]", 1)
+	checkFirstScreen(t, split, RuleIDBadgeBlock, 5)
+}
+
+// TestStatusSectionBoundaries checks which headings end a Status section containing extra badges.
 func TestStatusSectionBoundaries(t *testing.T) {
 	const extra = "![Security](https://img.shields.io/badge/security-ok-blue?style=for-the-badge)"
 	const prefix = testsupport.ReadmeHeader + "## Status\n"

@@ -215,6 +215,7 @@ func buildPortal(t *testing.T, root, mkdocs, readme string) (string, error) {
 	return string(append(res.Stdout, res.Stderr...)), err
 }
 
+// TestReconcileRendersIndentedCode checks that MkDocs renders the example after footer relocation.
 func TestReconcileRendersIndentedCode(t *testing.T) {
 	mkdocs, err := exec.LookPath("mkdocs")
 	if err != nil {

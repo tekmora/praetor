@@ -22,6 +22,7 @@ type presentationLine struct {
 	group   int
 	badges  []int
 	figure  bool
+	fenced  bool
 	managed bool
 	isH2    bool
 }
@@ -52,6 +53,7 @@ func presentationLines(lines []string) []presentationLine {
 	var comment string
 	for i, line := range lines {
 		if comment == "" && fence.Inside(strings.TrimSpace(stripBlockquote(line))) {
+			view[i].fenced = true
 			continue
 		}
 		if comment == "" {
@@ -137,13 +139,8 @@ func imageSource(image string, refs map[string]string) (alt, src string) {
 	return m[1], refs[strings.ToLower(key)]
 }
 
-// A release label in alt text can describe an opaque image, but cannot
-// override a badge path that displays a different subject, such as Go.
+// badgeRank uses alt text only when the image path supplies no badge subject.
 func badgeRank(alt, src string) int {
-	rank, _ := matchNamedBadgeGroup(strings.ToLower(strings.TrimSpace(alt)))
-	if rank > 1 {
-		return rank
-	}
 	path, _, _ := strings.Cut(src, "?")
 	if strings.Contains(path, "/github/actions/workflow/status/") {
 		return 2
@@ -153,8 +150,8 @@ func badgeRank(alt, src string) int {
 	case "v":
 		return 1
 	case "":
-		return rank
+		label = strings.ToLower(strings.TrimSpace(alt))
 	}
-	rank, _ = matchNamedBadgeGroup(label)
+	rank, _ := matchNamedBadgeGroup(label)
 	return rank
 }

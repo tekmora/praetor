@@ -165,22 +165,21 @@ func withoutGenerated(content string, first, last int, migrate bool) (string, bo
 	var fence util.MarkdownFence
 	var custom bool
 	for i := 0; i < len(lines); {
-		count := 0
-		switch {
-		case i == first:
-			count = last - first + 1
-		case migrate && !fence.Inside(strings.TrimSpace(lines[i])):
-			count = legacySpan(lines[i:])
-			if count == 0 && customBadge.MatchString(lines[i]) {
-				custom = true
-			}
-		}
-		if count == 0 {
-			kept = append(kept, lines[i])
-			i++
+		if i == first {
+			kept, i = joinAcrossRemoval(kept, lines, last+1)
 			continue
 		}
-		kept, i = joinAcrossRemoval(kept, lines, i+count)
+		line := lines[i]
+		kept = append(kept, line)
+		i++
+		if !migrate || fence.Inside(strings.TrimSpace(line)) {
+			continue
+		}
+		if count := legacySuffix(kept); count > 0 {
+			kept, i = joinAcrossRemoval(kept[:len(kept)-count], lines, i)
+		} else if customBadge.MatchString(line) {
+			custom = true
+		}
 	}
 	if migrate {
 		kept = trimSeparator(kept)
@@ -214,13 +213,14 @@ var legacySections = [][]string{
 	strings.Split(strings.Trim(legacyGovernanceHISS16, "\n"), "\n"),
 }
 
-// legacySpan matches only complete generated lines, never part of a user's paragraph.
-func legacySpan(lines []string) int {
-	if legacyBadge.MatchString(lines[0]) {
+// legacySuffix matches complete generated lines after earlier removals have joined
+// the section, so a badge inside a legacy section disappears in the same pass.
+func legacySuffix(lines []string) int {
+	if legacyBadge.MatchString(lines[len(lines)-1]) {
 		return 1
 	}
 	for _, section := range legacySections {
-		if len(lines) >= len(section) && slices.Equal(lines[:len(section)], section) {
+		if len(lines) >= len(section) && slices.Equal(lines[len(lines)-len(section):], section) {
 			return len(section)
 		}
 	}

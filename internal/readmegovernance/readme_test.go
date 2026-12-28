@@ -213,11 +213,15 @@ func TestReconcileLegacyBadgeBeforeBlock(t *testing.T) {
 	}
 }
 
+// TestReconcileMarkdownJoin checks Markdown boundaries and verifies the first reconciliation.
 func TestReconcileMarkdownJoin(t *testing.T) {
+	heading, body, _ := strings.Cut(strings.TrimLeft(legacyGovernanceHISS16, "\n"), "\n\n")
+	interrupted := heading + "\n\n" + legacyHISS16Badge + "\n\n" + body
 	for _, tc := range []struct{ name, input, want string }{
 		{"indented code", "Intro.\n" + previousBlock + "\n    example\n", "Intro.\n\n    example\n"},
 		{"paragraphs", "Intro.  \n" + previousBlock + "\nNext line.\n", "Intro.  \n\nNext line.\n"},
 		{"legacy badge", "# Demo\n\n" + legacyHISS16Badge + "\n\nHuman text.\n", "# Demo\n\nHuman text.\n"},
+		{"badge inside legacy section", "# Demo\n\n" + interrupted + "\nHuman text.\n", "# Demo\n\nHuman text.\n"},
 		{"padded join", "Intro.  \n \t\n" + previousBlock + "\n\t\n\texample\n", "Intro.  \n\n\texample\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -235,6 +239,7 @@ func TestReconcileMarkdownJoin(t *testing.T) {
 	}
 }
 
+// TestReconcilePreservesUserLinksAndImages protects inline content and fenced badge examples.
 func TestReconcilePreservesUserLinksAndImages(t *testing.T) {
 	for _, line := range []string{
 		"[HISS-16 Compliant](AGENTS.md)",

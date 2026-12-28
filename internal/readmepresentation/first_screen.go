@@ -52,8 +52,12 @@ func checkFirstScreenLayout(lines []string, relPath string, findings *[]Finding)
 	return headerEnd
 }
 
-// topBadgeRange returns the start index and last line of the opening badge block and stops when later
-// lines contain text or a figure.
+// breaksBadgeBlock reports visible content that separates badges, including fenced examples.
+func (line *presentationLine) breaksBadgeBlock() bool {
+	return line.text != "" || line.figure || line.fenced
+}
+
+// topBadgeRange returns the first and last lines of the opening badge block.
 func topBadgeRange(lines []presentationLine) (int, int) {
 	start, end := -1, -1
 	for i, line := range lines {
@@ -62,7 +66,7 @@ func topBadgeRange(lines []presentationLine) (int, int) {
 				start = i
 			}
 			end = line.last
-		} else if start >= 0 && (line.text != "" || line.figure) {
+		} else if start >= 0 && line.breaksBadgeBlock() {
 			break
 		}
 	}
@@ -87,13 +91,12 @@ func checkTopBadges(lines []presentationLine, start, end int, relPath string, fi
 	}
 }
 
-// invalidTopBadgeLine returns the first line in the top badge range that contains text or a figure or
-// whose badge ranks are not the required sequence of one, two, and five.
+// invalidTopBadgeLine finds interruptions and deviations from the required badge order.
 func invalidTopBadgeLine(lines []presentationLine, start, end int) int {
 	want := [...]int{1, 2, 5}
 	count := 0
 	for i := start; i <= end && i < MaxLines; i++ {
-		if lines[i].text != "" || lines[i].figure {
+		if lines[i].breaksBadgeBlock() {
 			return i
 		}
 		for _, rank := range lines[i].badges {
