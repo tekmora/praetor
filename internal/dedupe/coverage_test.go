@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/cordanaLLM/praetor/internal/dedupe"
+	"github.com/cordanaLLM/praetor/internal/testsupport"
 )
 
 // #161: in a polyglot repository with a small Go module the scan read only the Go files and
@@ -19,10 +20,10 @@ import (
 
 const polyglotGoSource = "package tooling\n\nfunc Add(a, b int) int {\n\treturn a + b\n}\n"
 
+// setPinnedJscpdStub selects the pinned fake scanner with an empty report.
 func setPinnedJscpdStub(t *testing.T) {
 	t.Helper()
-	t.Setenv("PRAETOR_TEST_FAKE_JSCPD", "1")
-	t.Setenv("PRAETOR_JSCPD_BIN", os.Args[0])
+	testsupport.UseFakeJscpd(t, "")
 	t.Setenv("PRAETOR_TEST_FAKE_JSCPD_REPORT_CONTENT", `{"duplicates":[]}`)
 }
 
@@ -103,8 +104,7 @@ func TestScanRepo_Positive_JVMAndModuleSourcesMakeTheVerdictPartial(t *testing.T
 // TestScanRepo_Positive_ForeignScannedLeavesVerdictPartial pins that foreign source files scanned by jscpd produce an applicable, passing, and non-partial report.
 func TestScanRepo_Positive_ForeignScannedLeavesVerdictPartial(t *testing.T) {
 	if os.Getenv("PRAETOR_JSCPD_BIN") == "" {
-		t.Setenv("PRAETOR_TEST_FAKE_JSCPD", "1")
-		t.Setenv("PRAETOR_JSCPD_BIN", os.Args[0])
+		testsupport.UseFakeJscpd(t, "")
 		t.Setenv("PRAETOR_TEST_FAKE_JSCPD_REPORT_CONTENT", `{"duplicates":[]}`)
 	}
 	dir := t.TempDir()

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -828,8 +827,7 @@ func TestRunDedupeScan_Negative_PlantedRustForeignDuplicateFails(t *testing.T) {
 	canned := fmt.Sprintf(`{"duplicates":[{"format":"rust","lines":12,"tokens":60,
 		"firstFile":{"name":%q,"start":1,"end":12},
 		"secondFile":{"name":%q,"start":1,"end":12}}]}`, lib, util)
-	t.Setenv("PRAETOR_TEST_FAKE_JSCPD", "1")
-	t.Setenv("PRAETOR_JSCPD_BIN", os.Args[0])
+	testsupport.UseFakeJscpd(t, "")
 	t.Setenv("PRAETOR_TEST_FAKE_JSCPD_REPORT_CONTENT", canned)
 
 	out, err := captureStdout(t, func() error { return runDedupeScan([]string{dir}) })
@@ -847,8 +845,7 @@ func TestRunDedupeScan_Positive_PlantedRustForeignDuplicateExcepted(t *testing.T
 	canned := fmt.Sprintf(`{"duplicates":[{"format":"rust","lines":12,"tokens":60,"fragment":"fn shared_impl() {}",
 		"firstFile":{"name":%q,"start":1,"end":12},
 		"secondFile":{"name":%q,"start":1,"end":12}}]}`, lib, util)
-	t.Setenv("PRAETOR_TEST_FAKE_JSCPD", "1")
-	t.Setenv("PRAETOR_JSCPD_BIN", os.Args[0])
+	testsupport.UseFakeJscpd(t, "")
 	t.Setenv("PRAETOR_TEST_FAKE_JSCPD_REPORT_CONTENT", canned)
 	unguarded, err := dedupe.ScanRepoWithOptions(t.Context(), dedupe.ScanOptions{RepoPath: dir})
 	if err != nil || len(unguarded.ForeignDuplicates) != 1 {
@@ -885,8 +882,7 @@ func TestRunDedupeScan_Negative_GoFreeForeignDuplicateFailsTextAndJSON(t *testin
 	canned := fmt.Sprintf(`{"duplicates":[{"format":"rust","lines":12,"tokens":60,"fragment":"fn shared_impl() {}",
 		"firstFile":{"name":%q,"start":1,"end":12},
 		"secondFile":{"name":%q,"start":1,"end":12}}]}`, lib, util)
-	t.Setenv("PRAETOR_TEST_FAKE_JSCPD", "1")
-	t.Setenv("PRAETOR_JSCPD_BIN", os.Args[0])
+	testsupport.UseFakeJscpd(t, "")
 	t.Setenv("PRAETOR_TEST_FAKE_JSCPD_REPORT_CONTENT", canned)
 
 	out, textErr := captureStdout(t, func() error { return runDedupeScan([]string{dir}) })
@@ -936,8 +932,7 @@ func TestRunDedupeScan_EngineWrittenFile_3D(t *testing.T) {
 	script := readFixtureFile(t, filepath.Join("..", ".."), rel)
 	dir := dedupeFixtureDir(t, "main.go", "package main\nfunc main() {}\n")
 	planted := writeFixtureFile(t, dir, rel, script)
-	t.Setenv("PRAETOR_TEST_FAKE_JSCPD", "1")
-	t.Setenv("PRAETOR_JSCPD_BIN", os.Args[0])
+	testsupport.UseFakeJscpd(t, "")
 	t.Setenv("PRAETOR_TEST_FAKE_JSCPD_REPORT_CONTENT", fmt.Sprintf(`{"duplicates":[{"format":"python","lines":12,"tokens":60,
 		"firstFile":{"name":%q,"start":1,"end":12},
 		"secondFile":{"name":%q,"start":30,"end":41}}]}`, planted, planted))

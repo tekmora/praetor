@@ -1867,6 +1867,7 @@ func TestScanRepo_ScopedExceptions(t *testing.T) {
 	}
 }
 
+// scopedExceptionFixture creates separate clone groups in the same file for exception matching.
 func scopedExceptionFixture(t *testing.T, foreign bool) (string, string, []dedupe.DuplicateGroup) {
 	t.Helper()
 	root, path := t.TempDir(), "clones.go"
@@ -1891,8 +1892,7 @@ func two(n int) int {
 		canned := fmt.Sprintf(`{"duplicates":[
 {"format":"python","lines":7,"tokens":50,"firstFile":{"name":%q,"start":1,"end":7},"secondFile":{"name":%q,"start":10,"end":16}},
 {"format":"python","lines":7,"tokens":50,"firstFile":{"name":%q,"start":30,"end":36},"secondFile":{"name":%q,"start":50,"end":56}}]}`, file, file, file, file)
-		t.Setenv("PRAETOR_TEST_FAKE_JSCPD", "1")
-		t.Setenv("PRAETOR_JSCPD_BIN", os.Args[0])
+		testsupport.UseFakeJscpd(t, "")
 		t.Setenv("PRAETOR_TEST_FAKE_JSCPD_REPORT_CONTENT", canned)
 	}
 	report, err := dedupe.ScanRepoWithOptions(t.Context(), dedupe.ScanOptions{RepoPath: root})
