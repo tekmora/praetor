@@ -10,6 +10,7 @@ import (
 	"testing"
 )
 
+// TestDisjointReleaseTags keeps overlaps and ambiguous dispatch inputs under the normal gate.
 func TestDisjointReleaseTags(t *testing.T) {
 	const config = `{"packages":{".":{"release-type":"simple","component":"nucleus","package-name":"nucleus","include-component-in-tag":true}}}`
 	const workflow = `on:

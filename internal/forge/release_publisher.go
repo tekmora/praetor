@@ -97,6 +97,7 @@ func (scope *publisherScope) jobPublishesRelease(job ghworkflow.Job) (bool, erro
 	return false, nil
 }
 
+// stepPublishesRelease checks scripts even after ruling out an action with a disjoint tag.
 func (scope *publisherScope) stepPublishesRelease(condition string, step ghworkflow.Step) (bool, error) {
 	publishes, err := actionPublishesRelease(step)
 	if err != nil {
@@ -139,6 +140,7 @@ func (scope publisherScope) separateTag(condition string, step ghworkflow.Step) 
 	return disjointPrefixes(scope.prefix, match[2])
 }
 
+// disjointPrefixes compares both prefix directions because Actions string comparisons ignore case.
 func disjointPrefixes(a, b string) bool {
 	left, right := strings.ToLower(a), strings.ToLower(b)
 	return !strings.HasPrefix(left, right) && !strings.HasPrefix(right, left)

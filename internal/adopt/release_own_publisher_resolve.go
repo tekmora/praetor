@@ -114,6 +114,7 @@ func releaseBooleanValue(config map[string]any, key string, inherited bool) (boo
 	return result, nil
 }
 
+// decodeReleaseConfig applies the same size, depth and duplicate-key limits to both release checks.
 func decodeReleaseConfig(data []byte) (map[string]any, error) {
 	var config map[string]any
 	if len(data) == 0 {

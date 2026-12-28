@@ -76,6 +76,7 @@ func simpleReleasePrefix(configs map[string][]byte) string {
 	return simplePackageComponent(pkg)
 }
 
+// simplePackageComponent requires a literal component and rejects unrecognized package options.
 func simplePackageComponent(pkg map[string]any) string {
 	component, named := pkg["component"].(string)
 	if !named || pkg["release-type"] != "simple" || pkg["include-component-in-tag"] != true ||
