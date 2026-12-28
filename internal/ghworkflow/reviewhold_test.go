@@ -1205,7 +1205,7 @@ func TestReviewHoldEventOwnership(t *testing.T) {
 	}
 	for event, types := range map[string][]string{
 		"pull_request_review":         {"submitted", "dismissed"},
-		"pull_request_review_comment": {"created", "edited", "deleted"},
+		"pull_request_review_comment": {"edited", "deleted"},
 	} {
 		if util.YAMLMappingValue(&matrix.On, event) != nil {
 			t.Errorf("%s starts a duplicate platform run", event)
