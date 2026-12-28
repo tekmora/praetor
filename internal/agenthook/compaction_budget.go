@@ -117,14 +117,12 @@ func (r *compactionRecord) countStart(sample startSample, settings config.Compac
 // observedSample leaves a later checkpoint or marker for a current observer.
 // The store can retry an update against a replacement checkpoint.
 func (c compactionCall) observedSample(ctx context.Context, point *compactionCheckpoint, final bool) (startSample, bool) {
-	if !final && point != nil {
-		if taken, err := time.Parse(time.RFC3339, point.Time); err == nil && taken.After(c.now) {
-			return startSample{}, false
-		}
+	if c.predates(point) {
+		return startSample{}, false
 	}
 	sample := readStartSample(ctx, c.input.Transcript, c.input.Session)
 	current := sample.during(point, c.now)
-	if !final && (sample.marked.After(c.now) || (sample.partial && current.state == sampleUnavailable)) {
+	if sample.marked.After(c.now) || (!final && sample.partial && current.state == sampleUnavailable) {
 		return startSample{}, false
 	}
 	return current, true

@@ -62,6 +62,70 @@ func TestOlderObservationLeavesNewMeasurement(t *testing.T) {
 	}
 }
 
+// completeDelivery acknowledges a successfully written response when the hook requested it.
+func completeDelivery(t *testing.T, result compactionResult) {
+	t.Helper()
+	if result.afterWrite != nil {
+		if err := result.afterWrite(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestSessionStartBeforeNewCheckpoint interleaves a restore and a later checkpoint publication.
+func TestSessionStartBeforeNewCheckpoint(t *testing.T) {
+	for _, client := range []string{"claude", "codex"} {
+		t.Run(client, func(t *testing.T) {
+			earlier := generationCall(t, client)
+			live := earlier.checkpoint(t.Context())
+			current := earlier
+			current.now = earlier.now.Add(time.Second)
+			current.preCompact(t.Context(), &compactionResult{})
+			if err := current.store.update(t.Context(), func(record *compactionRecord) bool {
+				record.notice("newer notice")
+				return true
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var result compactionResult
+			earlier.returnState(t.Context(), live, &result)
+			completeDelivery(t, result)
+			got := storedRecord(t, current.root)
+			if got.Checkpoint.Used || len(got.Loop.Notices) != 1 || strings.Contains(result.text, "newer notice") {
+				t.Fatal("an older restore consumed or returned a later notice")
+			}
+			if !strings.Contains(result.text, plantedTask) {
+				t.Fatal("the older restore lost its live ledger")
+			}
+		})
+	}
+}
+
+// TestDelayedCompactionLeavesNewCheckpoint replays old pre and post events against a later epoch.
+func TestDelayedCompactionLeavesNewCheckpoint(t *testing.T) {
+	current := generationCall(t, "claude")
+	current.preCompact(t.Context(), &compactionResult{})
+	if err := current.store.update(t.Context(), func(record *compactionRecord) bool {
+		record.Loop.Run, record.Loop.Measure, record.Loop.Summary = 2, true, "latest"
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before := storedRecord(t, current.root)
+	old := current
+	old.now = current.now.Add(-time.Millisecond)
+	old.preCompact(t.Context(), &compactionResult{})
+	after := storedRecord(t, current.root)
+	if after.epoch() != before.epoch() || !after.Loop.Measure || after.Loop.Run != 2 {
+		t.Errorf("delayed pre-compaction replaced the checkpoint or measurement: %+v", after)
+	}
+	old.input.Summary = "outdated"
+	old.postCompact(t.Context(), &compactionResult{})
+	if got := storedRecord(t, current.root).Loop.Summary; got != "latest" {
+		t.Errorf("delayed summary changed the newer measurement: %s", got)
+	}
+}
+
 // TestGeminiRecoveryHasNoGap interrupts the hook immediately after maintenance.
 func TestGeminiRecoveryHasNoGap(t *testing.T) {
 	call := generationCall(t, "gemini")
@@ -87,11 +151,7 @@ func TestGeminiDelayedGeneration(t *testing.T) {
 	newer.preCompact(t.Context(), &compactionResult{})
 	var result compactionResult
 	c.returnState(t.Context(), live, &result)
-	if result.afterWrite != nil {
-		if err := result.afterWrite(); err != nil {
-			t.Fatal(err)
-		}
-	}
+	completeDelivery(t, result)
 	if !storedRecord(t, c.root).Loop.Restore {
 		t.Fatal("older restore acknowledged a later compression")
 	}

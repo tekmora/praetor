@@ -382,10 +382,23 @@ func (c compactionCall) preCompact(ctx context.Context, result *compactionResult
 	c.settle(ctx, result)
 }
 
+// predates reports whether a newer checkpoint appeared while this event was in flight.
+// Check inside each update callback so a retry sees the replacement generation.
+func (c compactionCall) predates(saved *compactionCheckpoint) bool {
+	if saved == nil {
+		return false
+	}
+	taken, err := time.Parse(time.RFC3339, saved.Time)
+	return err == nil && taken.After(c.now)
+}
+
 // saveCheckpoint keeps a pending manual checkpoint across automatic compression checks.
 func (c compactionCall) saveCheckpoint(ctx context.Context, checkpoint compactionCheckpoint, counts bool) error {
 	traits := compactionClients[c.client]
 	return c.store.keep(ctx, func(record *compactionRecord) bool {
+		if c.predates(record.Checkpoint) {
+			return false
+		}
 		if !counts && record.Loop.Restore {
 			return false // an automatic check cannot replace a pending manual checkpoint
 		}
@@ -455,7 +468,7 @@ func (c compactionCall) postCompact(ctx context.Context, result *compactionResul
 	line, checked := "", false
 	err := c.store.keep(ctx, func(record *compactionRecord) bool {
 		checked, line = true, ""
-		if !c.canAcknowledge(record.Checkpoint) {
+		if c.predates(record.Checkpoint) || !c.canAcknowledge(record.Checkpoint) {
 			return false
 		}
 		record.Loop.Summary, record.Loop.Measure = size, compactionClients[c.client].measuresFill
@@ -503,6 +516,13 @@ func (c compactionCall) returnState(ctx context.Context, live compactionCheckpoi
 	var marked bool
 	result.lines = nil
 	err := c.store.keep(ctx, func(record *compactionRecord) bool {
+		if c.predates(record.Checkpoint) {
+			// A retry may have populated the view from an earlier generation.
+			// Keep only this call's live ledger and independently carried lines.
+			view.take(&compactionRecord{}, time.Now())
+			marked = false
+			return false
+		}
 		view.take(record, time.Now())
 		view.current = view.current && c.fresh(traits, view.saved)
 		generation = record.epoch()
