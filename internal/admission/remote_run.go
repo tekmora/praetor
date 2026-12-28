@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -48,6 +49,9 @@ func RunRemote(ctx context.Context, executor Executor, step Step, timeout time.D
 		resultErr = errors.Join(resultErr, bundle.Close(), os.Remove(bundle.Name()))
 	}()
 	snapshot, err := bundleSnapshot(ctx, bundle)
+	if err == nil {
+		snapshot.forge, err = checkoutForge(ctx)
+	}
 	if err != nil {
 		return 0, preparationFailure(executor.Name, step.Automatic, err)
 	}
@@ -94,6 +98,7 @@ func validateRemoteRun(executor Executor, step Step, timeout time.Duration, jobs
 type gitSnapshot struct {
 	head, tree, objectFormat, prefix string
 	size                             int64
+	forge                            config.Forge // the kind the origin remote names, "" for none
 }
 
 // sameRevision reports whether two readings hold one HEAD and one staged tree.
@@ -239,7 +244,7 @@ func remoteCommand(executor Executor, step Step, snapshot gitSnapshot, timeout t
 		"praetor-admit", executor.Name, executor.WorkspaceRoot, strconv.FormatInt(snapshot.size, 10), snapshot.objectFormat,
 		snapshot.head, snapshot.tree, snapshot.prefix, strconv.FormatUint(memoryMaxBytes, 10),
 		strconv.Itoa(jobs), writesWord(step.Automatic), limitSeconds(timeout)}
-	args = append(args, remoteStepWords(step)...)
+	args = append(args, forgeWords(snapshot.forge, remoteStepWords(step))...)
 	for i, arg := range args { // every word: one left unquoted is read by the shell of the executor
 		args[i] = util.QuotePOSIXShellArg(arg)
 	}
@@ -431,6 +436,7 @@ trap ':' PIPE
 cd -- "$run"
 physical=$(pwd -P)
 git init -q --template= --object-format="$format"
+git config ` + config.RemoteWorkspaceKey + ` true
 head -c "$size" | git bundle unbundle - >/dev/null
 git update-ref --no-deref HEAD "$head"
 # This folder, the root of the checkout, stays private. What comes into it and the step get the usual mask.

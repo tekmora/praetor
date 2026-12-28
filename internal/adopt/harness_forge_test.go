@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/cordanaLLM/praetor/internal/config"
+	"github.com/cordanaLLM/praetor/internal/testsupport"
 )
 
 const (
@@ -74,6 +75,35 @@ func TestAdoptHarness_Negative_UndeclaredForgeWritesNoHarness(t *testing.T) {
 	}
 	if !reportNames(report, manifestFile, config.ForgeKey+" is undeclared") {
 		t.Fatalf("the manifest note must say why register.sources is unbound: %+v", report.ActionDetails)
+	}
+}
+
+// Negative: adoption takes the forge from the manifest and the origin remote alone. In the workspace of a remote step the plan
+// that binds register.sources and the plan that writes the harness are the same, whatever kind is written down there and also when
+// it changes between them, and a whole run writes no harness and names repository.forge.
+func TestAdoptHarness_Negative_WorkspaceForgeIsNotRead(t *testing.T) {
+	repo := newTestRepo(t, "widget")
+	mustWrite(t, filepath.Join(repo, "go.mod"), "module example.com/widget\n\ngo 1.27\n")
+	mustWrite(t, filepath.Join(repo, manifestFile), "version: 1\nrepository:\n  owner: acme\n  name: widget\nprofiles:\n  - framework\n")
+	writeOriginRemote(t, repo, "/srv/acme/widget.git")
+	testsupport.MakeRemoteWorkspace(t, repo, config.RemoteWorkspaceKey)
+	opts := sourceAdoptOptions(t, repo, false)
+	s := &adoptSession{repoPath: repo, repoName: "widget", arch: "framework", report: &AdoptReport{}, verification: registerTestPlan(), opts: opts}
+	for _, kind := range []string{"forgejo", "github"} {
+		testsupport.RunFixtureGit(t, repo, []string{"config", config.WorkspaceForgeKey, kind})
+		if forge, err := config.AuditedRepositoryForge(t.Context(), repo); err != nil || string(forge) != kind {
+			t.Fatalf("an audit reads %q, %v, so the case shows nothing", forge, err)
+		}
+		if plan, err := planHarness(t.Context(), s); err != nil || !plan.forgeUndeclared() || !plan.absent() || plan.data != nil {
+			t.Fatalf("kind %s: plan %+v, %v, want none for want of a forge", kind, plan, err)
+		}
+	}
+	report, err := Adopt(t.Context(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fileExists(filepath.Join(repo, paperclipFile)) || !reportNames(report, paperclipFile, config.ForgeKey) {
+		t.Fatalf("no harness may be written, and the skip must name %s: %+v", config.ForgeKey, report.ActionDetails)
 	}
 }
 

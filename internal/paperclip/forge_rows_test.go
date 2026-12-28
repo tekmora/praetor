@@ -100,6 +100,25 @@ func TestSynthesizeHarness_Negative_UndeclaredForgeRefused(t *testing.T) {
 	}
 }
 
+// SynthesizeHarnessToAudit follows the forge kind of the workspace of a remote step, and the synthesis of a writer refuses there as
+// in every repository that leaves the forge open. In a checkout with the kind written by hand both refuse.
+func TestSynthesizeHarnessToAudit_WorkspaceForge(t *testing.T) {
+	repo := forgeRepo(t, "", "/srv/acme/widget.git")
+	testsupport.MakeRemoteWorkspace(t, repo, config.RemoteWorkspaceKey)
+	testsupport.RunFixtureGit(t, repo, []string{"config", config.WorkspaceForgeKey, "forgejo"})
+	harness, _, err := SynthesizeHarnessToAudit(t.Context(), repo, unknownFacts)
+	if err != nil || harness.AGitPushFormat != agitPushFormat || harness.PushFormat != "" {
+		t.Fatalf("audit in the workspace: %+v, %v, want the push of Forgejo", harness, err)
+	}
+	if harness, _, err := SynthesizeHarness(t.Context(), repo, unknownFacts); !errors.Is(err, config.ErrForgeUndeclared) {
+		t.Fatalf("a writer follows the setting: %+v, %v", harness, err)
+	}
+	testsupport.RunFixtureGit(t, repo, []string{"branch", "main"})
+	if harness, _, err := SynthesizeHarnessToAudit(t.Context(), repo, unknownFacts); !errors.Is(err, config.ErrForgeUndeclared) {
+		t.Fatalf("audit in a checkout: %+v, %v", harness, err)
+	}
+}
+
 // Boundary: a GitHub harness an earlier release wrote with the AGit push is unmodified earlier
 // output, refreshed by adopt, and so is one written before the repository declared another
 // forge; one hand-edited push row stays operator-owned, and GitHub and GitLab share one row.

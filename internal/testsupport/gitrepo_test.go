@@ -130,3 +130,36 @@ func TestRunFixtureGit_Boundary_NoCommandsReturnEmpty(t *testing.T) {
 		t.Fatalf("RunFixtureGit with no commands returned %q", out)
 	}
 }
+
+// Positive: the repository holds its files in one commit that HEAD names, no ref, and the setting. Boundary: a tag stays.
+// Negative: a repository whose HEAD is on no branch is refused by git and fails the test.
+func TestMakeRemoteWorkspace_3D(t *testing.T) {
+	requireGit(t)
+	dir := t.TempDir()
+	InitGitRepoWithOrigin(t, dir, "")
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("a\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	MakeRemoteWorkspace(t, dir, "praetor.fixture")
+	if got := RunFixtureGit(t, dir, []string{"rev-parse", "--abbrev-ref", "HEAD"}); got != "HEAD" {
+		t.Errorf("HEAD is on %q, want no branch", got)
+	}
+	if got := RunFixtureGit(t, dir, []string{"for-each-ref"}); got != "" {
+		t.Errorf("refs %q, want none", got)
+	}
+	if got := RunFixtureGit(t, dir, []string{"ls-tree", "--name-only", "HEAD"}); got != "a.txt" {
+		t.Errorf("the commit holds %q, want a.txt", got)
+	}
+	if got := RunFixtureGit(t, dir, []string{"config", "--local", "--get", "praetor.fixture"}); got != "true" {
+		t.Errorf("setting %q, want true", got)
+	}
+	message := runRecorded(t, func(tb testing.TB) { MakeRemoteWorkspace(tb, dir, "praetor.fixture") })
+	if !strings.Contains(message, "testsupport: git [symbolic-ref HEAD]") {
+		t.Errorf("a HEAD on no branch was not reported: %q", message)
+	}
+	RunFixtureGit(t, dir, []string{"tag", "kept"}, []string{"checkout", "--quiet", "-b", "again"})
+	MakeRemoteWorkspace(t, dir, "praetor.fixture")
+	if got := RunFixtureGit(t, dir, []string{"for-each-ref", "--format=%(refname)"}); got != "refs/tags/kept" {
+		t.Errorf("refs %q, want the tag alone", got)
+	}
+}

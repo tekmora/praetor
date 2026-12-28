@@ -3028,11 +3028,15 @@ Its source is
     merge request opens from that branch. An undeclared forge is GitHub when the `origin` remote
     names `github.com`. Any other host, or no network remote, names no forge kind by itself, so
     adoption writes no harness and names the key, `praetorctl paperclip harness` refuses, and the
-    audit fails until `.standards.yaml` declares it
+    audit fails until `.standards.yaml` declares it. In the workspace of a
+    [remote step](admission.md), which has no `origin` remote, the audit alone takes the forge kind
+    Admission read from the `origin` remote of the checkout (`config.AuditedRepositoryForge` in
+    `internal/config/workspace.go`)
     (`TestForge_Boundary_DefaultOnlyForGitHubHost`, `TestSynthesizeHarness_Positive_ForgeSelectsPushRows`,
     `TestSynthesizeHarness_Negative_UndeclaredForgeRefused`,
     `TestAdoptHarness_Negative_UndeclaredForgeWritesNoHarness`,
-    `TestAdoptHarness_Boundary_EarlierAGitHarnessRefreshed`).
+    `TestAdoptHarness_Boundary_EarlierAGitHarnessRefreshed`,
+    `TestAuditPaperclip_ForgeOfARemoteWorkspace`, `TestAdoptHarness_Negative_WorkspaceForgeIsNotRead`).
 
 `praetorctl audit` compares the harness with this release's synthesis for the repository's facts,
 the ones `praetorctl paperclip harness` reads, under the same discovery bounds: the

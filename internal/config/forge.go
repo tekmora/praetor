@@ -102,9 +102,8 @@ func RepositoryForge(declared Forge, host string) (Forge, error) {
 }
 
 // ResolveRepositoryForge resolves the forge of the checkout at repo: the manifest's
-// repository.forge, else the origin remote's host through RepositoryForge. A manifest that
-// cannot be read or parsed and a remote read git did not answer are errors, as in
-// ResolveRepositoryIdentity.
+// repository.forge, else what OriginForge reads. A manifest that cannot be read or parsed and a
+// read git did not answer are errors, as in ResolveRepositoryIdentity.
 func ResolveRepositoryForge(ctx context.Context, repo string) (Forge, error) {
 	if err := requireIdentityInputs(ctx, repo); err != nil {
 		return "", err
@@ -115,6 +114,15 @@ func ResolveRepositoryForge(ctx context.Context, repo string) (Forge, error) {
 	}
 	if metadata.Forge != "" {
 		return RepositoryForge(metadata.Forge, "")
+	}
+	return OriginForge(ctx, repo)
+}
+
+// OriginForge is the forge of the checkout at repo without its manifest: the origin remote's host
+// through RepositoryForge, whose error wraps ErrForgeUndeclared when no network origin remote names one.
+func OriginForge(ctx context.Context, repo string) (Forge, error) {
+	if err := requireIdentityInputs(ctx, repo); err != nil {
+		return "", err
 	}
 	remote, err := util.ReadOriginRemote(ctx, repo)
 	if err != nil && !errors.Is(err, util.ErrRepoIdentityUnresolved) {
