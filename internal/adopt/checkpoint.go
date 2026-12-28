@@ -121,6 +121,7 @@ var priorCheckpointDigests = map[string]map[string]string{
 		"090424a9d0aa5a2074176e6f42f82a60bb59d9c675e0cc94dfef8f4006d289c1": "scripts split into modules below 500 lines of code",
 	},
 	checkpointPublication: {
+		"e785978a672d56366d5b36bf42a742a0da78cf94dfd67237a171baea4ae4036e": "optional shlex import at module scope for adopter Ruff PLC0415",
 		"38f98be962919a3b10f41710aa9bc410b0c531e003d48cfb50e8f4323779403a": "scripts split into modules below 500 lines of code",
 	},
 }

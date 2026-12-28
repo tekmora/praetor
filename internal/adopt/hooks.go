@@ -889,9 +889,14 @@ def unwrapped(words):
     return words
 
 
+def adjacent(words):
+    """Pair each word after the first with its predecessor."""
+    return ((words[i - 1], words[i]) for i in range(1, len(words)))
+
+
 def subcommand(args):
     """The first word of git or gh that is no option and no value of a global option."""
-    for before, arg in zip([""] + args, args):
+    for before, arg in adjacent(["", *args]):
         if not arg.startswith("-") and before not in GLOBAL_VALUE_OPTIONS:
             return arg
     return ""
@@ -916,13 +921,10 @@ def reads_data(words):
 
 def ends_options(words):
     """Tell whether -- ends the options of git: behind a word that takes no value."""
-    for before, word in zip(words, words[1:]):
+    for before, word in adjacent(words):
         if word == "--":
-            value = before.startswith("-") and not any(
-                sign in before for sign in "=\"'"
-            )
-            value = value and not NO_VALUE.fullmatch(before)
-            if not value:
+            value = before.startswith("-") and not any(c in before for c in "=\"'")
+            if not value or NO_VALUE.fullmatch(before):
                 return True
     return False
 
@@ -930,7 +932,7 @@ def ends_options(words):
 def replace_mark(options):
     """With xargs -I the input only replaces a mark; nothing when the input is appended."""
     mark = ""
-    for word, following in zip(options, options[1:] + [""]):
+    for word, following in adjacent([*options, ""]):
         found = XARGS_REPLACE.match(word)
         if found:
             mark = found[1] or (following if word.endswith("I") else "{}")
@@ -942,7 +944,7 @@ def replace_mark(options):
 
 def replaced_in_data(mark, operands):
     """Tell whether mark stands in message and file operands alone, up to the end of options."""
-    for before, word in zip(operands, operands[1:]):
+    for before, word in adjacent(operands):
         if word == "--" and ends_options([before, word]):
             break
         data = word.startswith(("-m", "-F", "--message=", "--file="))
@@ -2165,6 +2167,7 @@ func warnPreservedCheckpoint(s *adoptSession, ready, written bool) {
 // TestPriorEvasionHookDigests_Boundary_CurrentRenderingRecorded fails until a changed rendering
 // is recorded here, so the next release still refreshes it (evasion_prior_test.go).
 var priorEvasionHookDigests = map[string]string{
+	"be2d36c9749f175e61c335a872397d86b42d7e63dc855f6155bd113c19ed2bf3": "bounded adjacent word pairs for adopter Ruff B905",
 	"bb69bf46b42d714492ea798530d67319c963ab75aa26bddf61a09acaa921b778": "a shell form that the reader does not know adds the raw text to what the skip flag rule judges",
 	"6c6f93592ceb1781566f9862c45fc645c59bf8d232074797c1f27ffd3d67691c": "refuse commit/am argument lists with runtime splitting",
 	"07b82432098bf77cfbaa590d926183831786af235b577a2a8ca9f9d1e68056aa": "splitting Git option values retain uncertainty before the subcommand",
