@@ -408,11 +408,8 @@ class Hook(unittest.TestCase):
                 )
                 self.assertEqual(download.call_count, int(bool(release)))
 
-    def test_available_archive_links_loader_and_downloads_once_per_build(self):
-        try:
-            import mkdocs  # noqa: F401 - on_config builds MkDocs' own script value
-        except ImportError:
-            self.skipTest("mkdocs is not installed; the hook runs only inside MkDocs")
+    @contextlib.contextmanager
+    def _player_download(self):
         raw, digest = self.make_player_archive()
         with tempfile.TemporaryDirectory() as directory:
             lock = self.use_absent_local_player(Path(directory))
@@ -422,33 +419,40 @@ class Hook(unittest.TestCase):
                 "urlopen",
                 side_effect=lambda *args, **kwargs: self.fake_response(raw),
             ) as download:
-                for build in range(2):
-                    config = mkdocs_hook.on_config(
-                        {"extra_css": [], "extra_javascript": []}
-                    )
-                    self.assertEqual(download.call_count, build + 1)
-                    self.assertEqual(
-                        [str(script) for script in config["extra_javascript"]],
-                        [mkdocs_hook.LOADER_URI],
-                    )
-                    files = _Files(
-                        [
-                            mkdocs_hook.CSS_URI,
-                            *[
-                                f"{mkdocs_hook.PLAYER_URI}/{name}"
-                                for name in mkdocs_hook.EXPECTED_PLAYER_FILES
-                            ],
-                        ]
-                    )
-                    with self.assertLogs(
-                        "mkdocs.plugins.praetor_figures", level="WARNING"
-                    ):
-                        mkdocs_hook.on_files(files, config)
-                    self.assertEqual(download.call_count, build + 1)
+                yield lock, download
+
+    def test_available_archive_links_loader_and_downloads_once_per_build(self):
+        try:
+            import mkdocs  # noqa: F401 - on_config builds MkDocs' own script value
+        except ImportError:
+            self.skipTest("mkdocs is not installed; the hook runs only inside MkDocs")
+        with self._player_download() as (_, download):
+            for build in range(2):
+                config = mkdocs_hook.on_config(
+                    {"extra_css": [], "extra_javascript": []}
+                )
+                self.assertEqual(download.call_count, build + 1)
+                self.assertEqual(
+                    [str(script) for script in config["extra_javascript"]],
+                    [mkdocs_hook.LOADER_URI],
+                )
+                files = _Files(
+                    [
+                        mkdocs_hook.CSS_URI,
+                        *[
+                            f"{mkdocs_hook.PLAYER_URI}/{name}"
+                            for name in mkdocs_hook.EXPECTED_PLAYER_FILES
+                        ],
+                    ]
+                )
+                with self.assertLogs(
+                    "mkdocs.plugins.praetor_figures", level="WARNING"
+                ):
+                    mkdocs_hook.on_files(files, config)
+                self.assertEqual(download.call_count, build + 1)
 
     def test_build_asset_cache_stays_isolated_across_builds(self):
         """Cached assets apply only to the config on_config resolved them for."""
-        raw, digest = self.make_player_archive()
         all_uris = [
             mkdocs_hook.CSS_URI,
             *(
@@ -456,48 +460,41 @@ class Hook(unittest.TestCase):
                 for name in mkdocs_hook.EXPECTED_PLAYER_FILES
             ),
         ]
-        with tempfile.TemporaryDirectory() as directory:
-            lock = self.use_absent_local_player(Path(directory))
-            write(lock, json.dumps({"release": "v1.4.0", "sha256": digest}))
-            with mock.patch.object(
-                mkdocs_hook,
-                "urlopen",
-                side_effect=lambda *args, **kwargs: self.fake_response(raw),
-            ) as download:
-                config_a = mkdocs_hook.on_config(
-                    {"extra_css": [], "extra_javascript": [mkdocs_hook.LOADER_URI]}
-                )
-                self.assertEqual(download.call_count, 1)
-                self.assertEqual(config_a["extra_javascript"], [mkdocs_hook.LOADER_URI])
+        with self._player_download() as (lock, download):
+            config_a = mkdocs_hook.on_config(
+                {"extra_css": [], "extra_javascript": [mkdocs_hook.LOADER_URI]}
+            )
+            self.assertEqual(download.call_count, 1)
+            self.assertEqual(config_a["extra_javascript"], [mkdocs_hook.LOADER_URI])
 
-                write(lock, json.dumps({"release": ""}))
-                with self.assertLogs(
-                    "mkdocs.plugins.praetor_figures", level="WARNING"
-                ) as unconfigured_logs:
-                    mkdocs_hook.on_files(_Files(all_uris), {})
-                self.assertEqual(len(unconfigured_logs.output), 1)
+            write(lock, json.dumps({"release": ""}))
+            with self.assertLogs(
+                "mkdocs.plugins.praetor_figures", level="WARNING"
+            ) as unconfigured_logs:
+                mkdocs_hook.on_files(_Files(all_uris), {})
+            self.assertEqual(len(unconfigured_logs.output), 1)
 
-                with self.assertLogs(
-                    "mkdocs.plugins.praetor_figures", level="WARNING"
-                ) as config_a_logs:
-                    mkdocs_hook.on_files(_Files(all_uris), config_a)
-                self.assertEqual(len(config_a_logs.output), len(all_uris))
-                self.assertEqual(download.call_count, 1)
+            with self.assertLogs(
+                "mkdocs.plugins.praetor_figures", level="WARNING"
+            ) as config_a_logs:
+                mkdocs_hook.on_files(_Files(all_uris), config_a)
+            self.assertEqual(len(config_a_logs.output), len(all_uris))
+            self.assertEqual(download.call_count, 1)
 
-                config_b = mkdocs_hook.on_config(
-                    {"extra_css": [], "extra_javascript": [mkdocs_hook.LOADER_URI]}
-                )
-                self.assertEqual(config_b["extra_javascript"], [])
-                with self.assertLogs(
-                    "mkdocs.plugins.praetor_figures", level="WARNING"
-                ) as config_b_logs:
-                    mkdocs_hook.on_files(_Files(all_uris), config_b)
-                self.assertEqual(len(config_b_logs.output), 1)
-                with self.assertLogs(
-                    "mkdocs.plugins.praetor_figures", level="WARNING"
-                ) as stale_a_logs:
-                    mkdocs_hook.on_files(_Files(all_uris), config_a)
-                self.assertEqual(len(stale_a_logs.output), 1)
+            config_b = mkdocs_hook.on_config(
+                {"extra_css": [], "extra_javascript": [mkdocs_hook.LOADER_URI]}
+            )
+            self.assertEqual(config_b["extra_javascript"], [])
+            with self.assertLogs(
+                "mkdocs.plugins.praetor_figures", level="WARNING"
+            ) as config_b_logs:
+                mkdocs_hook.on_files(_Files(all_uris), config_b)
+            self.assertEqual(len(config_b_logs.output), 1)
+            with self.assertLogs(
+                "mkdocs.plugins.praetor_figures", level="WARNING"
+            ) as stale_a_logs:
+                mkdocs_hook.on_files(_Files(all_uris), config_a)
+            self.assertEqual(len(stale_a_logs.output), 1)
 
     def test_a_site_build_renders_figures_and_publishes_the_stylesheet_and_the_player(
         self,
@@ -669,16 +666,18 @@ class Hook(unittest.TestCase):
                 logs.output[0],
             )
 
+    def _assert_css_only_with_warning(self) -> str:
+        with self.assertLogs("mkdocs.plugins.praetor_figures", level="WARNING") as logs:
+            published = mkdocs_hook.published_files()
+        self.assertEqual(published, [(mkdocs_hook.CSS_URI, mkdocs_hook.CSS_FILE)])
+        self.assertEqual(len(logs.output), 1)
+        return logs.output[0]
+
     def test_missing_lock_warns_and_publishes_no_player(self):
         with tempfile.TemporaryDirectory() as directory:
             self.use_absent_local_player(Path(directory))
-            with self.assertLogs(
-                "mkdocs.plugins.praetor_figures", level="WARNING"
-            ) as logs:
-                published = mkdocs_hook.published_files()
-            self.assertEqual(published, [(mkdocs_hook.CSS_URI, mkdocs_hook.CSS_FILE)])
-            self.assertEqual(len(logs.output), 1)
-            self.assertIn("player.lock.json is missing", logs.output[0])
+            warning = self._assert_css_only_with_warning()
+            self.assertIn("player.lock.json is missing", warning)
 
     def test_lock_repository_over_plain_http_is_refused(self):
         with self.assertRaises(mkdocs_hook.CheckError):
@@ -1076,17 +1075,12 @@ class Hook(unittest.TestCase):
                     }
                 ),
             )
-            with self.assertLogs(
-                "mkdocs.plugins.praetor_figures", level="WARNING"
-            ) as logs:
-                published = mkdocs_hook.published_files()
-            self.assertEqual(published, [(mkdocs_hook.CSS_URI, mkdocs_hook.CSS_FILE)])
-            self.assertEqual(len(logs.output), 1)
-            self.assertIn("v1.4.0", logs.output[0])
-            self.assertIn("404", logs.output[0])
+            warning = self._assert_css_only_with_warning()
+            self.assertIn("v1.4.0", warning)
+            self.assertIn("404", warning)
             self.assertIn(
                 "has no release; figures render as SVG (no interactive player)",
-                logs.output[0],
+                warning,
             )
 
 
