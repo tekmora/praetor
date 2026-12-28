@@ -927,6 +927,32 @@ class CheckpointTests(unittest.TestCase):
         self.record_tool("moved", tree)
         self.assert_recorder_did_not_end("moved")
 
+    def test_retry_replacement_during_marking(self):
+        """A replacement after discovery cannot acknowledge a failed mark for the old tree."""
+        tree = self.add_linked_worktree()
+        moved = tree.with_name(tree.name + "-moved")
+        self.external_paths.append(moved)
+        mark = common_session._mark_worktrees
+
+        def replace_and_mark(*args):
+            git(self.root, "worktree", "move", str(tree), str(moved))
+            git(self.root, "worktree", "add", "--detach", str(tree), "HEAD")
+            return mark(*args)
+
+        with (
+            patched("common", "_mark_worktrees", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            self.record_tool("during", tree)
+        with (
+            patched("common", "_mark_worktrees", side_effect=replace_and_mark),
+            self.assertRaisesRegex(OSError, "worktree identity changed"),
+        ):
+            self.record_tool("during", tree)
+        self.assert_recorder_did_not_end("during")
+        self.record_tool("during", tree)
+        self.assert_recorder_did_not_end("during")
+
     def test_retry_refuses_prefix_only_worktree(self):
         """A sibling's name must not establish ownership through a prefix match."""
         tree = self.add_linked_worktree()

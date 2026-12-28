@@ -74,10 +74,8 @@ var (
 	// A document inside a substitution is data only where the substitution is one whole operand of such an option of git or gh.
 	// $_ would hand that operand to the next command.
 	shellMessageOption = regexp.MustCompile(`^(?:-[A-Za-z]*m|--(?:message|body|notes|title)=?)$`)
-	// Two literal hyphens, separately or jointly quoted, with optional empty fragments.
-	shellOptionEnd    = regexp.MustCompile(`^(?:(?:''|"")*(?:'--'|"--"|(?:\\?-|'-'|"-")(?:''|"")*(?:\\?-|'-'|"-"))(?:''|"")*)$`)
-	shellFileOption   = regexp.MustCompile(`^(?:-[A-Za-z]*F|--(?:body-file|notes-file)=?)$`)
-	shellLastArgument = regexp.MustCompile(`\$\{?_(?:[^A-Za-z0-9_]|$)`)
+	shellFileOption    = regexp.MustCompile(`^(?:-[A-Za-z]*F)$`)
+	shellLastArgument  = regexp.MustCompile(`\$\{?_(?:[^A-Za-z0-9_]|$)`)
 	// shellDefines is what eval can define or redirect; a variable or substitution hides which.
 	shellDefines = regexp.MustCompile(`\([ \t]*\)|\balias\b|\bfunction\b|\bexec\b|[$\x60]`)
 	// shellEscaped matches the backslashes that the shell takes out behind a bare delimiter, before the receiver reads. A shell that
@@ -243,24 +241,16 @@ func shellUnwrapped(words []string) []string {
 	return words
 }
 
-// shellPositionals finds the group and action, skipping flags and their global values.
-func shellPositionals(name string, args []string) [2]string {
-	var pair [2]string
-	before, count := "", 0
+// shellSubcommand returns the first word of git or gh that is no option and no value of a global option.
+func shellSubcommand(args []string) string {
+	before := ""
 	for _, arg := range args {
-		if name == "gh" {
-			arg = unquoteTarget(arg)
-		}
 		if !strings.HasPrefix(arg, "-") && !slices.Contains(shellGlobalValueOptions, before) {
-			pair[count] = arg
-			count++
-			if count == len(pair) {
-				break
-			}
+			return arg
 		}
 		before = arg
 	}
-	return pair
+	return ""
 }
 
 // shellRunsWhatItReads tells whether an option has a listed program run another program.
@@ -283,7 +273,7 @@ func shellReadsData(words []string) bool {
 	}
 	if subcommands, ok := shellDataSubcommands[name]; ok {
 		alias := slices.ContainsFunc(args, func(arg string) bool { return strings.Contains(arg, "alias.") })
-		return !alias && slices.Contains(subcommands, shellPositionals(name, args)[0])
+		return !alias && slices.Contains(subcommands, shellSubcommand(args))
 	}
 	return slices.Contains(shellDataPrograms, name) || shellInterpreterPattern.MatchString(name)
 }
@@ -438,7 +428,6 @@ type shellSimple struct {
 	// place is the substitution the command stands in; asked and sends hold whether git or gh takes messages here.
 	place        *shellPlace
 	asked, sends bool
-	fileOption   string
 }
 
 // shellPlace is a substitution: where it starts and ends, and whether a message option takes it as an operand.
@@ -662,48 +651,10 @@ func (l *commandList) takesMessage(place *shellPlace) bool {
 		return false
 	}
 	simple := &l.all[l.current]
-	attached := before != ""
-	if !attached && len(simple.words) > 0 {
+	if before == "" && len(simple.words) > 0 {
 		before = simple.words[len(simple.words)-1]
 	}
-	if !option.MatchString(before) || !simple.sendsMessages() {
-		return false
-	}
-	if option == shellFileOption && strings.HasPrefix(before, "--") {
-		return strings.HasSuffix(before, "=") == attached && simple.fileOption == strings.TrimSuffix(before, "=")
-	}
-	return true
-}
-
-// shellLongFileOption names the message file option of an explicit receiver.
-func shellLongFileOption(name string, words []string) string {
-	_, at := shellCommandWord(words)
-	args := words[at+1:]
-	if name != "gh" || slices.ContainsFunc(args, shellOptionEnd.MatchString) {
-		return ""
-	}
-	pair := shellPositionals(name, args)
-	return shellMessageFileFlag(pair[0], pair[1])
-}
-
-// shellMessageFileFlag returns the long option offered by this GitHub CLI action.
-func shellMessageFileFlag(group, action string) string {
-	switch group {
-	case "release":
-		if action == "create" || action == "edit" {
-			return "--notes-file"
-		}
-	case "pr":
-		if action == "merge" || action == "review" {
-			return "--body-file"
-		}
-		fallthrough
-	case "issue":
-		if slices.Contains([]string{"create", "edit", "comment"}, action) {
-			return "--body-file"
-		}
-	}
-	return ""
+	return option.MatchString(before) && simple.sendsMessages()
 }
 
 // sendsMessages tells once per command whether it is git or gh behind a subcommand that reads data: unwrapping reads all words.
@@ -712,9 +663,6 @@ func (s *shellSimple) sendsMessages() bool {
 		words := shellUnwrapped(s.words)
 		name := strings.TrimLeft(shellProgramName(words), `\`)
 		s.asked, s.sends = true, (name == "git" || name == "gh") && shellReadsData(words)
-		if s.sends {
-			s.fileOption = shellLongFileOption(name, words)
-		}
 	}
 	return s.sends
 }
@@ -741,9 +689,6 @@ func (l *commandList) keep(text string) {
 			simple.keyword = simple.keyword && !assignmentWord.MatchString(text)
 			return
 		}
-	}
-	if simple.sends && shellOptionEnd.MatchString(text) {
-		simple.fileOption = ""
 	}
 	simple.words = append(simple.words, text)
 }

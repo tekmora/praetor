@@ -410,11 +410,18 @@ func mergeCheckPrePushCommand() string {
 // within the 35 lines the strictest public dogfood policy allows (checkpoint_loc_test.go).
 const blockEvasionTemplate = `#!/usr/bin/env python3
 # SPDX-License-Identifier: EUPL-1.2
-"""PreToolUse shell command policy, written by praetorctl adopt.
+"""Agent PreToolUse evasion interceptor (HISS), written by praetorctl adopt.
 
-Pass tool_input.command as JSON on stdin or the command as arguments. Invalid input
-and blocked calls return exit 2. Wire this in the agent harness so a skipped Git hook
-cannot hide a command. Configure additional rules in hooks.command_policy.deny.
+Wire this script as a PreToolUse hook of the agent harness's shell tool. The harness passes
+the pending tool call as one JSON object on stdin with the shell command at
+tool_input.command; a command may instead be passed as arguments. Exit code 2 blocks the
+call and returns the reason to the agent. Input of any other shape is refused, not allowed.
+
+The rules and their refusals are the engine's built-in command policy (internal/agenthook),
+rendered at adoption; operator rules belong in hooks.command_policy.deny of .standards.yaml.
+
+A git hook cannot observe --no-verify because git skips hooks entirely, so this script
+is deliberately not part of lefthook.yml.
 """
 
 import json
@@ -639,23 +646,6 @@ def scan_body(text, short_pattern):
         return [(text, True)], []
 
 
-def walk_spans(command, short_pattern, *, document):
-    """Scan once and check that all pending constructs have closed."""
-    spans = CommandSpans(command, short_pattern)
-    step = spans.document_step if document else spans.step
-    for _ in range(len(command)):
-        if spans.position >= len(command):
-            break
-        step()
-    if not document:
-        spans.split(len(command), len(command))
-    if spans.stack:
-        raise ValueError("invalid shell command: unbalanced shell stack")
-    if spans.documents:
-        raise ValueError("invalid shell command: unterminated here-document")
-    return spans
-
-
 def scan_shell_input(source, short_pattern):
     """Choose command parsing or executable extraction from document data."""
     command, kind = source
@@ -663,7 +653,15 @@ def scan_shell_input(source, short_pattern):
         return scan_command_spans(command, short_pattern)
     if kind == BODY:
         return scan_body(command, short_pattern)
-    spans = walk_spans(command, short_pattern, document=True)
+    spans = CommandSpans(command, short_pattern)
+    for _ in range(len(command)):
+        if spans.position >= len(command):
+            break
+        spans.document_step()
+    if spans.stack:
+        raise ValueError("invalid shell command: unbalanced shell stack")
+    if spans.documents:
+        raise ValueError("invalid shell command: unterminated here-document")
     spans.nested.extend((execution, SHELL) for execution in spans.word_executions)
     return spans.raw_text(), spans.nested
 
@@ -672,7 +670,16 @@ def scan_command_spans(command, short_pattern):
     """Mask data operands while collecting executable message substitutions."""
     if not commit_command(command, short_pattern):
         return [(command, bool(re.search(READ_ONLY_VETO, command)))], []
-    spans = walk_spans(command, short_pattern, document=False)
+    spans = CommandSpans(command, short_pattern)
+    for _ in range(len(command)):
+        if spans.position >= len(command):
+            break
+        spans.step()
+    spans.split(len(command), len(command))
+    if spans.stack:
+        raise ValueError("invalid shell command: unbalanced shell stack")
+    if spans.documents:
+        raise ValueError("invalid shell command: unterminated here-document")
     if spans.whole:
         spans.parts = [("".join(spans.judged), True)]
     spans.nested.extend(spans.document_commands())
@@ -731,10 +738,7 @@ REDIRECTORS = frozenset("alias coproc exec function hash".split())
 # A document inside a substitution is data only where the substitution is one whole operand of such
 # an option of git or gh. $_ would hand that operand to the next command.
 MESSAGE_OPTION = re.compile(r"-[A-Za-z]*m|--(?:message|body|notes|title)=?")
-OPTION_END = re.compile(
-    r"""(?:''|"")*(?:'--'|"--"|(?:\\?-|'-'|"-")(?:''|"")*(?:\\?-|'-'|"-"))(?:''|"")*"""
-)
-FILE_OPTION = re.compile(r"-[A-Za-z]*F|--(?:body-file|notes-file)=?")
+FILE_OPTION = re.compile(r"-[A-Za-z]*F")
 LAST_ARGUMENT = re.compile(r"\$\{?_(?:[^A-Za-z0-9_]|$)")
 # What eval can define or redirect; a variable or substitution hides which.
 DEFINES = re.compile(r"\([ \t]*\)|\balias\b|\bfunction\b|\bexec\b|[$\x60]")
@@ -773,7 +777,18 @@ WRAPPERS = {
     "chrt": (),
     "command": (),
     "env": ("-u", "--unset", "-C", "--chdir", "-a", "--argv0"),
-    "ionice": tuple("-c --class -n --classdata -p --pid -P --pgid -u --uid".split()),
+    "ionice": (
+        "-c",
+        "--class",
+        "-n",
+        "--classdata",
+        "-p",
+        "--pid",
+        "-P",
+        "--pgid",
+        "-u",
+        "--uid",
+    ),
     "nice": ("-n", "--adjustment"),
     "nohup": (),
     "setsid": (),
@@ -811,7 +826,9 @@ def command_word(words):
 def program(words):
     """The base name of the program, empty for a name that a substitution builds."""
     word = command_word(words)[0]
-    return "" if "$(" in word or "\x60" in word else word.rsplit("/", 1)[-1]
+    if "$(" in word or "\x60" in word:
+        return ""
+    return word.rsplit("/", 1)[-1]
 
 
 def prefix_word(word):
@@ -877,32 +894,12 @@ def adjacent(words):
     return ((words[i - 1], words[i]) for i in range(1, len(words)))
 
 
-def positionals(name, args):
-    """Yield command words, skipping options and global option values."""
-    args = map(unquote, args) if name == "gh" else args
+def subcommand(args):
+    """The first word of git or gh that is no option and no value of a global option."""
     for before, arg in adjacent(["", *args]):
         if not arg.startswith("-") and before not in GLOBAL_VALUE_OPTIONS:
-            yield arg
-
-
-def unquote(s):
-    """Remove one matching pair of outer quotes, preserving any path."""
-    return s[1:-1] if len(s) >= 2 and s[0] in ("'", '"') and s[-1] == s[0] else s
-
-
-def long_file_option(name, words):
-    """Return the message file flag accepted by this gh subcommand."""
-    if name != "gh" or any(map(OPTION_END.fullmatch, words)):
-        return ""
-    after = command_word(words)[1] + 1
-    args = positionals(name, words[after:])
-    group, action = next(args, ""), next(args, "")
-    if group == "release" and action in ("create", "edit"):
-        return "--notes-file"
-    if group == "pr" and action in ("merge", "review"):
-        return "--body-file"
-    actions = ("create", "edit", "comment")
-    return "--body-file" if group in ("pr", "issue") and action in actions else ""
+            return arg
+    return ""
 
 
 def reads_data(words):
@@ -918,7 +915,7 @@ def reads_data(words):
         return False
     if name in DATA_SUBCOMMANDS:
         alias = any("alias." in arg for arg in args)
-        return not alias and next(positionals(name, args), "") in DATA_SUBCOMMANDS[name]
+        return not alias and subcommand(args) in DATA_SUBCOMMANDS[name]
     return name in DATA_PROGRAMS or INTERPRETER.fullmatch(name) is not None
 
 
@@ -1033,11 +1030,15 @@ class SimpleCommand:
         # keyword says that a reserved word can still follow: no assignment or redirection yet.
         self.words, self.nested, self.keyword = [], nested, True
         # The substitution the command stands in, and whether it is git or gh that takes messages.
-        self.place = self.sends = self.file_option = None
+        self.place = self.sends = None
 
 
 class CommandList:
-    """Split the unquoted shell syntax into commands, pipelines and substitutions."""
+    """Split the skeleton of a command into simple commands, pipelines and substitutions.
+
+    The skeleton is the command with quoted text, comments and here-documents blanked and joined
+    lines marked, so every sign left in it is a sign of the shell.
+    """
 
     def __init__(self, command, skeleton):
         """Read every command and note which pipelines read data alone."""
@@ -1171,7 +1172,6 @@ class CommandList:
             quote = first - 1
             before, option = self.command[start:quote], MESSAGE_OPTION
         simple = self.all[self.current]
-        attached = bool(before)
         before = before or "".join(simple.words[-1:])
         if not whole or option.fullmatch(before) is None:
             return False
@@ -1179,10 +1179,6 @@ class CommandList:
             words = unwrapped(simple.words)
             name = program(words).lstrip("\\")
             simple.sends = name in ("git", "gh") and reads_data(words)
-            simple.file_option = long_file_option(name, words)
-        if simple.sends and option is FILE_OPTION and before.startswith("--"):
-            expected = simple.file_option + ("=" if attached else "")
-            return before == expected
         return simple.sends
 
     def keep(self, text):
@@ -1195,8 +1191,6 @@ class CommandList:
             if prefix_word(text):
                 simple.keyword &= text in PREFIX_WORDS
                 return
-        if simple.sends and OPTION_END.fullmatch(text):
-            simple.file_option = ""
         simple.words.append(text)
 
     def separate(self, kind, sign):
@@ -1251,7 +1245,13 @@ class CommandList:
 
 
 class CommandSpans:
-    """Check raw text too when bounded shell parsing leaves an ambiguous expansion."""
+    """Walk raw shell spans with bounded frames and here-document body lines.
+
+    The patterns below list the expansions and arithmetic that this reader knows. At another one,
+    and where a line, a document or a substitution can end elsewhere, the walk goes on and the
+    rule judges the text as it stands as well (raw), so this can only add a refusal. An unknown
+    delimiter is refused. A sign without a pattern is read as a plain one.
+    """
 
     nesting_limit = 16
     here_line_limit = 256
@@ -1728,7 +1728,11 @@ class CommandSpans:
         return True
 
     def newline(self):
-        """Consume documents at their opening depth, flagging ambiguous quote boundaries."""
+        """Consume bounded document bodies before ending an outer command.
+
+        A document that waits outside the innermost double quotes starts behind them. For one that
+        waits at another depth beside this line the shells differ.
+        """
         depth = len(self.stack)
         quote = max((i for i, ch in enumerate(self.stack) if ch == '"'), default=-1)
         self.raw |= any(quote < doc[3] != depth for doc in self.documents)
@@ -1751,7 +1755,12 @@ class CommandSpans:
         return True
 
     def document_ends(self, line, joined, document):
-        """Compare joined lines and flag ambiguous continuations and closing parentheses."""
+        """Compare a logical line with the delimiter; doubt an end that not all shells read alike.
+
+        Behind a bare delimiter Bash joins a line that ends in a backslash before it compares;
+        behind a quoted one the joined line is the line itself. Bash also ends a document inside
+        a substitution at a line with a parenthesis behind the delimiter.
+        """
         delimiter, tabs = document[:2]
         if tabs:
             line, joined = line.lstrip("\t"), joined.lstrip("\t")
@@ -2158,7 +2167,7 @@ func warnPreservedCheckpoint(s *adoptSession, ready, written bool) {
 // TestPriorEvasionHookDigests_Boundary_CurrentRenderingRecorded fails until a changed rendering
 // is recorded here, so the next release still refreshes it (evasion_prior_test.go).
 var priorEvasionHookDigests = map[string]string{
-	"4608336f5b236d0004e8c9568a8abeafa30f1d17cd8252633d22ecaeb27859fc": "explicit long message file options and quoted blank delimiters",
+	"ba882e5c76d982587ad27786621ce263441e76da2cbb088267f9051835a8c713": "quoted blank delimiters",
 	"be2d36c9749f175e61c335a872397d86b42d7e63dc855f6155bd113c19ed2bf3": "bounded adjacent word pairs for adopter Ruff B905",
 	"bb69bf46b42d714492ea798530d67319c963ab75aa26bddf61a09acaa921b778": "a shell form that the reader does not know adds the raw text to what the skip flag rule judges",
 	"6c6f93592ceb1781566f9862c45fc645c59bf8d232074797c1f27ffd3d67691c": "refuse commit/am argument lists with runtime splitting",

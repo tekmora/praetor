@@ -1590,20 +1590,41 @@ func TestExtractInputsWithDocumentsByteBoundary(t *testing.T) {
 	}
 }
 
-// Extraction preserves zero bytes, an empty body line, and a nonempty body.
+// Empty documents emit no message. A following output and genuine blank lines remain visible.
 func TestExtractShellEmptyDelimiter(t *testing.T) {
 	for _, body := range []string{"", "body\n"} {
 		open := "cat <<''\n" + body
 		if _, err := extractShell(discoveredInput{}, open); err == nil {
 			t.Errorf("accepted missing empty terminator in %q", open)
 		}
-		got, err := extractShell(discoveredInput{}, open+"\n")
-		if err != nil || len(got) != 1 || got[0].Text != body {
-			t.Errorf("wanted %q, got %+v, %v", body, got, err)
-		}
 	}
-	got, err := extractShell(discoveredInput{}, "cat <<EOF\n\nEOF\n")
-	if err != nil || len(got) != 1 || got[0].Text != "\n" {
-		t.Errorf("lost one blank line: %+v, %v", got, err)
+	for _, tc := range []struct{ script, want string }{
+		{"cat <<EOF\nEOF\n", ""},
+		{"cat <<''\n\n", ""},
+		{"cat <<EOF\n\nEOF\n", "\n"},
+		{"cat <<-''\n\tword\n\t\n", "word\n"},
+		{"cat <<-EOF\n\tword\n\tEOF\n", "word\n"},
+		{"cat <<EOF\n\tword\nEOF\n", "\tword\n"},
+	} {
+		root := t.TempDir()
+		writeSourceFile(t, root, "hooks/check.sh", tc.script+"echo 'hello'\n")
+		result, err := ExtractInputs(context.Background(), root, []config.RegisterSourceInput{
+			sourceInput("hooks/check.sh", config.SourceFormatShell, ""),
+		})
+		if err != nil {
+			t.Errorf("%q: %v", tc.script, err)
+			continue
+		}
+		got := result.Sources
+		if tc.want != "" {
+			if len(got) != 2 || got[0].Text != tc.want {
+				t.Errorf("%q: want %q, got %+v", tc.script, tc.want, got)
+				continue
+			}
+			got = got[1:]
+		}
+		if len(got) != 1 || got[0].Text != "hello\n" {
+			t.Errorf("%q: lost following output: %+v", tc.script, got)
+		}
 	}
 }

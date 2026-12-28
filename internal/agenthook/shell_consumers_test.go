@@ -75,7 +75,7 @@ for name, pattern in guard["RUNNING_OPTIONS"].items():
     lists["running options of " + name] = [pattern.pattern]
 for name in ("SHELL_TOKEN", "ARITHMETIC", "CONDITION", "REDEFINES_GIT", "INTERPRETER", "ASSIGNMENT",
              "LAST_ARGUMENT", "DEFINES", "XARGS_REPLACE", "XARGS_APPEND", "SCRIPT_OPTION", "TAKES_VALUE",
-             "MESSAGE_OPTION", "FILE_OPTION", "OPTION_END", "ESCAPED", "NO_VALUE", "XARGS_TAKES"):
+             "MESSAGE_OPTION", "FILE_OPTION", "ESCAPED", "NO_VALUE", "XARGS_TAKES"):
     lists[name] = [guard[name].pattern]
 lists["WAY_OUT"] = [guard["WAY_OUT"]]
 json.dump(lists, sys.stdout)
@@ -101,7 +101,6 @@ func shellInputPatterns() map[string][]string {
 		"XARGS_REPLACE": unanchored(shellXargsReplace, false), "INTERPRETER": unanchored(shellInterpreterPattern, true),
 		"XARGS_APPEND": unanchored(shellXargsAppend, true), "SCRIPT_OPTION": unanchored(shellScriptOption, true),
 		"TAKES_VALUE": unanchored(shellTakesValue, true), "MESSAGE_OPTION": unanchored(shellMessageOption, true),
-		"OPTION_END":  unanchored(shellOptionEnd, true),
 		"FILE_OPTION": unanchored(shellFileOption, true), "ESCAPED": {shellEscaped.String()},
 		"NO_VALUE": unanchored(shellNoValue, true), "XARGS_TAKES": unanchored(shellXargsTakes, true), "WAY_OUT": {skipFlagWayOut},
 	}

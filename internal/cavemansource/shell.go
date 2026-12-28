@@ -41,6 +41,10 @@ func extractShellLine(item discoveredInput, lines []string, index int) (*Source,
 		if err != nil {
 			return nil, 0, fmt.Errorf("caveman source %s line %d: heredoc output unverified: %w", item.path, index+1, err)
 		}
+		// A zero-byte body emits no message. Preserve the source line of the next one.
+		if value == "" {
+			return nil, end, nil
+		}
 		source := sourceFrom(item, value, fmt.Sprintf("heredoc:%d", index+1), index+2)
 		return &source, end, nil
 	}
@@ -405,7 +409,7 @@ func extractHereDoc(lines []string, start int, declaration string, marker int) (
 			}
 			return text, index, nil
 		}
-		body = append(body, line)
+		body = append(body, compare)
 	}
 	return "", start, errors.New("unterminated heredoc")
 }

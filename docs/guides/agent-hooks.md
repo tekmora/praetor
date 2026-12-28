@@ -1067,13 +1067,10 @@ whole substitution is one operand of:
 - `-m`, also bundled as in `-am` or attached as in `-m"$(...)"`, `--message`, `--body`,
   `--notes` or `--title` of `git` or `gh`, with `$(...)` in double quotes;
 - `-F` of `git` or `gh`, with `<(...)`.
-- `--body-file` of `gh issue` and `gh pr` for creation, editing and comments, and for
-  pull request reviews and merges. Release creation and editing use `--notes-file`.
-  These options take the entire `<(...)` as the next word or after `=`. A repository
-  selector can precede the action. The option terminator `--` ends recognition.
 
-The independent forge-text check still needs to read the submitted text. Use a regular
-file or standard input when it cannot inspect a process substitution.
+Use regular files with `gh --body-file` and `gh --notes-file`. A process substitution
+for either long option receives the normal shell checks even if the native forge-text
+handler has yet to be installed. The native handler must be able to read the submitted text.
 
 Everywhere else the text is read as commands: a variable, `+=`, `export`, `declare`, `set --`,
 `printf -v`, an array, an argument of another program, `eval`. What a later command does with

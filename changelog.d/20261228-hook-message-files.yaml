@@ -1,2 +1,2 @@
 type: fixed
-title: 'Recognize GitHub CLI message files and quoted empty here-document delimiters, and recover failed worktree observations on a matching retry.'
+title: 'Recognize quoted empty here-document delimiters and recover failed worktree observations on a matching retry.'

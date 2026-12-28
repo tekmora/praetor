@@ -439,6 +439,8 @@ def _record_markers(record_file, pending, payload, root, budget):
         raise
     try:
         _mark_worktrees(record_file.parent, record_file, touched)
+        if _failed_mark_set(pending.parent, touched, budget) != failed:
+            raise OSError("worktree identity changed while recording markers")
         failed.unlink(missing_ok=True)
         if retry is not None and retry == _retry_marker(
             pending.parent, payload, root, touched
