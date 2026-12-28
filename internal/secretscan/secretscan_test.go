@@ -50,6 +50,153 @@ func defaultOptions(dir string) secretscan.Options {
 	}
 }
 
+// TestOutgoingHistory proves that a clean tip cannot hide a merge-only
+// finding, and that unrelated local refs stay outside the proposed update.
+func TestOutgoingHistory(t *testing.T) {
+	if _, err := exec.LookPath("gitleaks"); err != nil {
+		t.Skip("requires gitleaks")
+	}
+	dir, merge := secrets.BuildMergeLeakRepo(t)
+	opts := defaultOptions(dir)
+	resolve := func(ref string) string {
+		t.Helper()
+		out, err := util.RunCommand(t.Context(), dir, "git", "rev-parse", "--verify", ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(out)
+	}
+	tip, parent := resolve("HEAD"), resolve(merge+"^")
+	if _, err := util.RunGit(t.Context(), dir, "config", "log.diffMerges", "off"); err != nil {
+		t.Fatal(err)
+	}
+	tree, blob := resolve("HEAD^{tree}"), resolve("HEAD:.gitleaks.toml")
+	for _, tc := range []struct {
+		base, head       string
+		finding, invalid bool
+	}{
+		{"", tip, true, false},
+		{parent, tip, true, false},
+		{merge, tip, false, false},
+		{"", parent, false, false},
+		{"", "HEAD", false, true},
+		{"", blob, false, true},
+		{"", tree, false, true},
+		{blob, parent, false, true},
+		{tree, parent, false, true},
+		{"--all", tip, false, true},
+		{"", strings.Repeat("f", 40), false, true},
+	} {
+		count, err := secretscan.Outgoing(t.Context(), opts, tc.base, tc.head)
+		if (err != nil) != tc.invalid || (count > 0) != tc.finding {
+			t.Errorf("%s..%s: %d findings, error %v", tc.base, tc.head, count, err)
+		}
+	}
+	// A shallow boundary can hide the merge, even when rev-list succeeds.
+	if err := os.WriteFile(filepath.Join(dir, ".git", "shallow"), []byte(tip+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := secretscan.Outgoing(t.Context(), opts, "", tip); err == nil {
+		t.Error("certified an incomplete history without a trusted base")
+	}
+	if _, err := secretscan.Outgoing(t.Context(), opts, parent, tip); err == nil {
+		t.Error("certified a range that crosses a shallow boundary")
+	}
+	if _, err := secretscan.Outgoing(t.Context(), opts, tip, tip); err != nil {
+		t.Errorf("empty update above a shallow boundary: %v", err)
+	}
+}
+
+// TestOutgoingRootAndReplacement keeps the original pushed root visible
+// even when local history presentation hides or replaces it.
+func TestOutgoingRootAndReplacement(t *testing.T) {
+	if _, err := exec.LookPath("gitleaks"); err != nil {
+		t.Skip("requires gitleaks")
+	}
+	dir, root := secrets.BuildOrdinaryLeakRepo(t)
+	git := func(args ...string) string {
+		t.Helper()
+		out, err := util.RunGit(t.Context(), dir, args...)
+		if err != nil {
+			t.Fatal("fixture git command failed")
+		}
+		return strings.TrimSpace(out)
+	}
+	git("rm", "-rq", "--", ".", ":(exclude).gitleaks.toml")
+	git("commit", "-qm", "remove fixture")
+	head := git("rev-parse", "HEAD")
+	git("config", "log.showRoot", "false")
+	assertFinding := func(label string) {
+		t.Helper()
+		count, err := secretscan.Outgoing(t.Context(), defaultOptions(dir), "", head)
+		if err != nil || count == 0 {
+			t.Errorf("%s: missed original root, error %v", label, err)
+		}
+	}
+	assertFinding("hidden root")
+	attrs := filepath.Join(dir, ".git", "info", "attributes")
+	if err := os.WriteFile(attrs, []byte("* -diff\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertFinding("marked binary")
+	if err := os.Remove(attrs); err != nil {
+		t.Fatal(err)
+	}
+	git("config", "color.diff", "always")
+	assertFinding("forced color")
+	git("config", "color.diff", "false")
+	git("config", "log.showRoot", "true")
+	clean := git("commit-tree", "HEAD^{tree}", "-m", "clean root")
+	git("replace", root, clean)
+	assertFinding("replacement")
+}
+
+// TestOutgoingPatchReadFailsClosed permits rev-list but breaks Git's patch walk.
+func TestOutgoingPatchReadFailsClosed(t *testing.T) {
+	if _, err := exec.LookPath("gitleaks"); err != nil {
+		t.Skip("requires gitleaks")
+	}
+	dir, root := secrets.BuildOrdinaryLeakRepo(t)
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	// Invalid log.date fails inside Git after Trace2 has recorded the
+	// correct arguments. The second case never starts Git at all.
+	testsupport.BuildExecutable(t, bin, "git", `package main
+import (
+	"context"
+	"os"
+	"os/exec"
+	"slices"
+	"time"
+)
+func main() {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Getenv("FIXTURE_GIT"), os.Args[1:]...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if slices.Contains(os.Args[1:], "log") {
+		if os.Getenv("FIXTURE_MISSING_TRACE") == "1" { os.Exit(19) }
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=log.date", "GIT_CONFIG_VALUE_0=not-a-date")
+	}
+	if err := cmd.Run(); err != nil { os.Exit(1) }
+}
+`)
+	t.Setenv("FIXTURE_GIT", realGit)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if _, err := util.RunGit(t.Context(), dir, "rev-list", "--count", root); err != nil {
+		t.Fatal("fixture must permit commit enumeration")
+	}
+	for _, missing := range []string{"0", "1"} {
+		t.Setenv("FIXTURE_MISSING_TRACE", missing)
+		if _, err := secretscan.Outgoing(t.Context(), defaultOptions(dir), "", root); err == nil {
+			t.Errorf("a failed patch walk certified the outgoing history, missing trace %s", missing)
+		}
+	}
+}
+
 func checkPlantedMergeWithoutM(t *testing.T, dir string) {
 	t.Helper()
 	oldOpts := defaultOptions(dir)

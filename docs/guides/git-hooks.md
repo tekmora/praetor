@@ -32,6 +32,22 @@ line-local `codespell:ignore` comments. Vendored hook policies enable this check
 when their repository supplies `.codespellrc`; an enabled check fails if codespell
 is missing or older than 2.4.3. Regression coverage: `.config/lefthook/scripts/test_spelling.py`.
 
+Before building, this repository checks each pushed commit range with the gitleaks
+version pinned in `tools/go/go.mod`. The scan includes checkpoint pushes, merge
+diffs and commits that introduced a secret and removed it again before the tip.
+Existing refs use the destination's previous commit. For a new ref the hook
+asks the push destination for its current HEAD. If it cannot verify the base,
+it scans the pushed commit and all its ancestors. Local replacement objects
+and Git's root display and color settings do not change the scan.
+The scanner reads its module pin, configuration and ignore file from the
+pushed snapshot. Local edits cannot change which findings it reports.
+
+Fetch full history if a shallow checkout prevents verification of a root.
+The hook prints only a finding count. An incomplete scan stops the push
+even if the scanner wrote a partial report. The hook checks the exit of
+the scanner's Git process using a temporary Git Trace2 event file. CI
+still scans all refs.
+
 Strict source pushes also require `gosec`, `govulncheck` and `semgrep`. Pushes touching nested tool
 modules (`tools/*/go.mod` or `go.sum`) also scan those directories with Trivy at CI severity
 (`HIGH,CRITICAL`), skipping with a stated notice when Trivy is not installed. Golangci-lint runs

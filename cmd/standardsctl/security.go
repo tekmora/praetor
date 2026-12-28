@@ -78,6 +78,8 @@ func runSecuritySecrets(args []string, run govuln.Runner, stdout, stderr io.Writ
 	fs.SetOutput(stderr)
 	repoPath := fs.String("path", ".", "Root of the repository to scan; its .standards.yaml names the exceptions")
 	configPath := fs.String("config", "", "Path to .gitleaks.toml configuration (default is <path>/.gitleaks.toml)")
+	pushHead := fs.String("push-head", "", "Scan outgoing commits up to this full commit ID")
+	pushBase := fs.String("push-base", "", "Exclude commits reachable from this full base ID, only with --push-head")
 	recordBaseline := fs.Bool("record-baseline", false, "Record current unexcused secret findings as HISS-12 entries in .standards-baseline.json")
 	reason := fs.String("reason", "", "Rationale stored in .standards-baseline.json when --record-baseline raises the count")
 	scanner, err := parseInterspersed(fs, args)
@@ -95,6 +97,13 @@ func runSecuritySecrets(args []string, run govuln.Runner, stdout, stderr io.Writ
 		Scanner:    scanner,
 		Run:        secretscan.Runner(run),
 	}
+	outgoing, err := outgoingFlags(fs, *pushHead, *pushBase, *recordBaseline)
+	if err != nil {
+		return securitySecretsUsageError(stderr, err)
+	}
+	if outgoing {
+		return reportOutgoing(ctx, opts, *pushBase, *pushHead, stdout, stderr)
+	}
 	if *recordBaseline {
 		return runSecuritySecretsRecord(ctx, opts, *reason, stdout, stderr)
 	}
@@ -103,6 +112,42 @@ func runSecuritySecrets(args []string, run govuln.Runner, stdout, stderr io.Writ
 		return writeWithStatus(stderr, fmt.Sprintf("secrets: no verdict: %v\n", err), secretsIncompleteExit)
 	}
 	return reportSecrets(report, stdout, stderr)
+}
+
+// outgoingFlags distinguishes an omitted base from an empty argument.
+func outgoingFlags(fs *flag.FlagSet, head, base string, record bool) (bool, error) {
+	var headSet, baseSet bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "push-head":
+			headSet = true
+		case "push-base":
+			baseSet = true
+		}
+	})
+	switch {
+	case !headSet && !baseSet:
+		return false, nil
+	case head == "":
+		return false, errors.New("outgoing scans need a nonempty --push-head")
+	case baseSet && base == "":
+		return false, errors.New("omit --push-base to check all ancestors")
+	case record:
+		return false, errors.New("outgoing scans cannot record baselines")
+	}
+	return true, nil
+}
+
+// reportOutgoing discloses only the count. Even a path can contain credentials.
+func reportOutgoing(ctx context.Context, opts secretscan.Options, base, head string, stdout, stderr io.Writer) error {
+	count, err := secretscan.Outgoing(ctx, opts, base, head)
+	if err != nil {
+		return writeWithStatus(stderr, "secrets: no verdict: "+err.Error()+"\n", secretsIncompleteExit)
+	}
+	if count != 0 {
+		return writeWithStatus(stderr, fmt.Sprintf("secrets: %d outgoing finding(s), inspect before pushing\n", count), secretsFindingExit)
+	}
+	return writeWithStatus(stdout, "secrets: outgoing commits passed\n", 0)
 }
 
 func runSecuritySecretsRecord(ctx context.Context, opts secretscan.Options, reason string, stdout, stderr io.Writer) error {

@@ -21,6 +21,7 @@ import (
 	"github.com/cordanaLLM/praetor/internal/ghworkflow"
 	"github.com/cordanaLLM/praetor/internal/govuln"
 	"github.com/cordanaLLM/praetor/internal/testsupport"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // govulnStream reads one of govulncheck v1.8.0's recorded streams (internal/govuln/testdata/scan).
@@ -556,6 +557,8 @@ func TestSecuritySecrets_Negative_UsageErrorExitsTwo(t *testing.T) {
 	cases := map[string][]string{
 		"unknown flag":               {"secrets", "--bogus-flag"},
 		"reason without record flag": {"secrets", "--reason=why"},
+		"record outgoing range":      {"secrets", "--push-head=" + stubHeadCommit, "--record-baseline"},
+		"base without head":          {"secrets", "--push-base=" + stubHeadCommit},
 	}
 	for name, args := range cases {
 		var stdout, stderr bytes.Buffer
@@ -628,5 +631,113 @@ func assertSecuritySecretsBaselineVerdicts(t *testing.T, dir, oneFinding string,
 	err = dispatchSecurity([]string{"secrets", "--path=" + dir, "--record-baseline", "--reason=accepted"}, runReport(twoFindings, errors.New("exit 1")), &stdout, &stderr)
 	if err != nil || !strings.Contains(stdout.String(), "secrets: recorded 2 HISS-12 finding(s)") {
 		t.Fatalf("record increase with reason failed: err=%v stdout=%q stderr=%q", err, stdout.String(), stderr.String())
+	}
+}
+
+// TestSecurityOutgoingEmptyFlagsRefuseOrdinaryScan prevents a mode fallback.
+func TestSecurityOutgoingEmptyFlagsRefuseOrdinaryScan(t *testing.T) {
+	for _, args := range [][]string{{"secrets", "--push-head="}, {"secrets", "--push-base="},
+		{"secrets", "--push-head=" + strings.Repeat("a", 40), "--push-base="},
+		{"secrets", "--push-head=", "--record-baseline"}} {
+		var output bytes.Buffer
+		run := func(context.Context, string, string, ...string) (string, error) {
+			t.Fatal("invalid outgoing arguments launched a scan")
+			return "", nil
+		}
+		if err := dispatchSecurity(args, run, &output, &output); exitCode(err) != secretsIncompleteExit {
+			t.Fatalf("invalid outgoing arguments: exit %d", exitCode(err))
+		}
+	}
+}
+
+// fixturePatchWalk runs Git on the empty range supplied to the fixture scanner.
+func fixturePatchWalk(t *testing.T, ctx context.Context, dir string, args []string) {
+	t.Helper()
+	if !slices.Contains(args, "--redact") || !slices.Contains(args, "--report-path") {
+		t.Fatal("scanner invoked without redaction or report")
+	}
+	for _, arg := range args {
+		if opts, ok := strings.CutPrefix(arg, "--log-opts="); ok {
+			logArgs := append([]string{"-C", ".", "log", "-p", "-U0"}, strings.Fields(opts)...)
+			if _, err := util.RunCommand(ctx, dir, "git", logArgs...); err != nil {
+				t.Fatal("fixture patch walk failed")
+			}
+			return
+		}
+	}
+	t.Fatal("missing patch arguments")
+}
+
+// TestOutgoingRejectsAnotherClone binds the patch walk to the verified checkout.
+func TestOutgoingRejectsAnotherClone(t *testing.T) {
+	repo, clone := t.TempDir(), t.TempDir()
+	head := strings.TrimSpace(testsupport.RunFixtureGit(t, repo, []string{"init", "-q"},
+		[]string{"-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "fixture"},
+		[]string{"rev-parse", "HEAD"}))
+	testsupport.RunFixtureGit(t, repo, []string{"clone", "--quiet", "--no-checkout", ".", clone})
+	stub := stubSecretsReportRunner("[]", nil)
+	run := func(ctx context.Context, dir, name string, args ...string) (string, error) {
+		if name == "git" {
+			return util.RunCommand(ctx, dir, name, args...)
+		}
+		fixturePatchWalk(t, ctx, clone, args)
+		return stub(ctx, dir, name, args...)
+	}
+	var output bytes.Buffer
+	err := dispatchSecurity([]string{"secrets", "--path=" + repo, "--push-head=" + head}, run, &output, &output)
+	if exitCode(err) != secretsIncompleteExit {
+		t.Fatalf("another clone certified the push: exit %d", exitCode(err))
+	}
+}
+
+// TestSecurityOutgoingNeverEchoesScannerOutput exercises both a clean and a
+// blocking report, a broken scanner and an empty report left by a failed scan.
+func TestSecurityOutgoingNeverEchoesScannerOutput(t *testing.T) {
+	const canary = "inert-private-output"
+	repo := t.TempDir()
+	head := strings.TrimSpace(testsupport.RunFixtureGit(t, repo, []string{"init", "-q"},
+		[]string{"-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "fixture"},
+		[]string{"rev-parse", "HEAD"}))
+	tool := testsupport.BuildExecutable(t, t.TempDir(), "finding", `package main
+import "os"
+func main() { os.Exit(3) }
+`)
+	_, finding := util.RunCommand(t.Context(), repo, tool)
+	if finding == nil {
+		t.Fatal("missing finding exit")
+	}
+	const found = `[{"RuleID":"test","File":"inert-private-output","StartLine":1,"Secret":"inert-private-output"}]`
+	broken := errors.New(canary)
+	for _, tc := range []struct {
+		report     string
+		scannerErr error
+		want       int
+	}{
+		{"[]", nil, 0},
+		{found, nil, secretsFindingExit},
+		{found, finding, secretsFindingExit},
+		{found, errors.Join(finding, context.DeadlineExceeded), secretsIncompleteExit},
+		{found, errors.Join(errors.New("cleanup"), finding), secretsIncompleteExit},
+		{`[{"RuleID":"test","File":"inert-private-output"}]`, broken, secretsIncompleteExit},
+		{"[]", broken, secretsIncompleteExit},
+		{"", nil, secretsIncompleteExit},
+		{"null", nil, secretsIncompleteExit},
+		{"{", broken, secretsIncompleteExit},
+	} {
+		stub := stubSecretsReportRunner(tc.report, tc.scannerErr)
+		run := func(ctx context.Context, dir, name string, args ...string) (string, error) {
+			if name == "git" {
+				return util.RunCommand(ctx, dir, name, args...)
+			}
+			fixturePatchWalk(t, ctx, dir, args)
+			_, err := stub(ctx, dir, name, args...)
+			return canary, err
+		}
+		var output bytes.Buffer
+		args := []string{"secrets", "--path=" + repo, "--push-head=" + head, "--push-base=" + head}
+		err := dispatchSecurity(args, run, &output, &output)
+		if exitCode(err) != tc.want || strings.Contains(output.String(), canary) {
+			t.Errorf("scan exit=%d, want %d, output redacted=%t", exitCode(err), tc.want, !strings.Contains(output.String(), canary))
+		}
 	}
 }

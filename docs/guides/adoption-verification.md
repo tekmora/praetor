@@ -2914,6 +2914,13 @@ Its source is
     fallback pre-commit hook, which runs `compile-context --verify` and `audit --offline` alone,
     so the lefthook stages are not credited.
 
+  Praetor's [own pre-push hook](git-hooks.md) also checks outgoing history before
+  building. To check a specific commit and all its ancestors, pass its full commit
+  ID to `praetorctl security secrets --push-head=<commit>`. Add
+  `--push-base=<previous-commit>` to exclude history already reachable from the
+  destination. This range check reports a count and leaves the full history
+  check in place.
+
   A check is also language-bound (`Rule.AdoptedFor` in
   [`internal/hisscatalog/adopted.go`](https://github.com/cordanaLLM/praetor/blob/main/internal/hisscatalog/adopted.go)):
   the harness credits the audit's HISS scan in Go, Rust, Python and C/C++ sources only, and each
