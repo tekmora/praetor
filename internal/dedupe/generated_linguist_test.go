@@ -63,8 +63,7 @@ func useFakeJscpdDupPair(t *testing.T, root string, pairs [][2]string) {
 			jsonString(filepath.Join(root, pair[0])), jsonString(filepath.Join(root, pair[1])))
 	}
 	b.WriteString(`]}`)
-	t.Setenv("PRAETOR_TEST_FAKE_JSCPD", "1")
-	t.Setenv("PRAETOR_JSCPD_BIN", os.Args[0])
+	testsupport.UseFakeJscpd(t, "")
 	t.Setenv("PRAETOR_TEST_FAKE_JSCPD_REPORT_CONTENT", b.String())
 }
 

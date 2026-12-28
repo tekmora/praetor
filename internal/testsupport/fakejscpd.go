@@ -39,6 +39,12 @@ const (
 // package's TestMain calls RunFakeJscpdIfRequested.
 func UseFakeJscpd(t testing.TB, version string) {
 	t.Helper()
+	// The fake exits synchronously after each version check and scan. Avoid
+	// the race runtime exit sleep in these children only. Preserve custom
+	// race settings, including an explicit exit delay.
+	if os.Getenv("GORACE") == "" {
+		t.Setenv("GORACE", "atexit_sleep_ms=0")
+	}
 	t.Setenv(FakeJscpdEnv, "1")
 	t.Setenv(jscpdBinaryEnv, os.Args[0])
 	t.Setenv(FakeJscpdVersionEnv, version)

@@ -90,3 +90,24 @@ func TestRunFakeJscpd_Boundary_OversizedReportAndUse(t *testing.T) {
 			jscpdBinaryEnv, os.Getenv(jscpdBinaryEnv), FakeJscpdVersionEnv, os.Getenv(FakeJscpdVersionEnv))
 	}
 }
+
+// TestUseFakeJscpdRaceOptions checks the fake subprocess default, an explicit override and cleanup.
+func TestUseFakeJscpdRaceOptions(t *testing.T) {
+	const explicit = "halt_on_error=1 atexit_sleep_ms=23"
+	for _, tc := range []struct{ name, host, want string }{
+		{"default", "", "atexit_sleep_ms=0"},
+		{"explicit", explicit, explicit},
+		{"other flags", "history_size=2", "history_size=2"},
+	} {
+		t.Setenv("GORACE", tc.host)
+		t.Run(tc.name, func(t *testing.T) {
+			UseFakeJscpd(t, "")
+			if got := os.Getenv("GORACE"); got != tc.want {
+				t.Fatalf("fake race options = %q, want %q", got, tc.want)
+			}
+		})
+		if got := os.Getenv("GORACE"); got != tc.host {
+			t.Fatalf("race options after cleanup = %q, want %q", got, tc.host)
+		}
+	}
+}
