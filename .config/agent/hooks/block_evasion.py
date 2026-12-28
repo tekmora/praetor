@@ -243,7 +243,9 @@ REDIRECTORS = frozenset("alias coproc exec function hash".split())
 # A document inside a substitution is data only where the substitution is one whole operand of such
 # an option of git or gh. $_ would hand that operand to the next command.
 MESSAGE_OPTION = re.compile(r"-[A-Za-z]*m|--(?:message|body|notes|title)=?")
-OPTION_END = re.compile(r"""["'\\]*-["'\\]*-["'\\]*""")
+OPTION_END = re.compile(
+    r"""(?:''|"")*(?:'--'|"--"|(?:\\?-|'-'|"-")(?:''|"")*(?:\\?-|'-'|"-"))(?:''|"")*"""
+)
 FILE_OPTION = re.compile(r"-[A-Za-z]*F|--(?:body-file|notes-file)=?")
 LAST_ARGUMENT = re.compile(r"\$\{?_(?:[^A-Za-z0-9_]|$)")
 # What eval can define or redirect; a variable or substitution hides which.
@@ -283,18 +285,7 @@ WRAPPERS = {
     "chrt": (),
     "command": (),
     "env": ("-u", "--unset", "-C", "--chdir", "-a", "--argv0"),
-    "ionice": (
-        "-c",
-        "--class",
-        "-n",
-        "--classdata",
-        "-p",
-        "--pid",
-        "-P",
-        "--pgid",
-        "-u",
-        "--uid",
-    ),
+    "ionice": tuple("-c --class -n --classdata -p --pid -P --pgid -u --uid".split()),
     "nice": ("-n", "--adjustment"),
     "nohup": (),
     "setsid": (),

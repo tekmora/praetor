@@ -429,6 +429,7 @@ def _record_markers(record_file, pending, payload, root, budget):
     retry = _retry_marker(pending.parent, payload, root)
     try:
         touched = _touched_paths(payload, root, budget)
+        failed = _failed_mark_set(pending.parent, touched, budget)
     except (HookError, OSError, RuntimeError, KeyboardInterrupt):
         if retry is not None and retry == _retry_marker(pending.parent, payload, root):
             # Leave the original marker on an I/O failure. Each writer owns a unique live
@@ -436,7 +437,6 @@ def _record_markers(record_file, pending, payload, root, budget):
             with contextlib.suppress(OSError):
                 pending.replace(retry)
         raise
-    failed = _failed_mark_set(pending.parent, touched, budget)
     try:
         _mark_worktrees(record_file.parent, record_file, touched)
         failed.unlink(missing_ok=True)

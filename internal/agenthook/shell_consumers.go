@@ -74,9 +74,10 @@ var (
 	// A document inside a substitution is data only where the substitution is one whole operand of such an option of git or gh.
 	// $_ would hand that operand to the next command.
 	shellMessageOption = regexp.MustCompile(`^(?:-[A-Za-z]*m|--(?:message|body|notes|title)=?)$`)
-	shellOptionEnd     = regexp.MustCompile(`^["'\\]*-["'\\]*-["'\\]*$`)
-	shellFileOption    = regexp.MustCompile(`^(?:-[A-Za-z]*F|--(?:body-file|notes-file)=?)$`)
-	shellLastArgument  = regexp.MustCompile(`\$\{?_(?:[^A-Za-z0-9_]|$)`)
+	// Two literal hyphens, separately or jointly quoted, with optional empty fragments.
+	shellOptionEnd    = regexp.MustCompile(`^(?:(?:''|"")*(?:'--'|"--"|(?:\\?-|'-'|"-")(?:''|"")*(?:\\?-|'-'|"-"))(?:''|"")*)$`)
+	shellFileOption   = regexp.MustCompile(`^(?:-[A-Za-z]*F|--(?:body-file|notes-file)=?)$`)
+	shellLastArgument = regexp.MustCompile(`\$\{?_(?:[^A-Za-z0-9_]|$)`)
 	// shellDefines is what eval can define or redirect; a variable or substitution hides which.
 	shellDefines = regexp.MustCompile(`\([ \t]*\)|\balias\b|\bfunction\b|\bexec\b|[$\x60]`)
 	// shellEscaped matches the backslashes that the shell takes out behind a bare delimiter, before the receiver reads. A shell that

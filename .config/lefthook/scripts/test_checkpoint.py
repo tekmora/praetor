@@ -887,6 +887,31 @@ class CheckpointTests(unittest.TestCase):
                     {str(tree.resolve())},
                 )
 
+    def test_retry_identity_collection(self):
+        """A transient identity read can be retried only for a proven single path."""
+        tree = self.add_linked_worktree()
+        for error in (TimeoutError, PermissionError):
+            session = error.__name__
+            with (
+                patched("common", "_failed_mark_set", side_effect=error),
+                self.assertRaises(error),
+            ):
+                self.record_tool(session, tree)
+            self.assert_recorder_did_not_end(session)
+            self.record_tool(session, tree)
+            self.assertEqual(
+                common.session_worktrees(self.session_record(session)),
+                {str(tree.resolve())},
+            )
+        payload = {"session_id": "opaque", "tool_input": {"files": [str(tree)]}}
+        with (
+            patched("common", "_failed_mark_set", side_effect=PermissionError),
+            self.assertRaises(PermissionError),
+        ):
+            common.record_tool_worktrees(payload, self.root, common.HookBudget(5))
+        common.record_tool_worktrees(payload, self.root, common.HookBudget(5))
+        self.assert_recorder_did_not_end("opaque")
+
     def test_retry_rejects_replaced_tree(self):
         """A new worktree at the previous path cannot cover the one that moved."""
         tree = self.add_linked_worktree()
