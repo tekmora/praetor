@@ -27,14 +27,9 @@ func releasePackagesSkipGitHub(data []byte) error {
 
 // resolveOwnReleasePackages validates package settings and returns the accepted forms used.
 func resolveOwnReleasePackages(data []byte) (string, error) {
-	var config map[string]any
-	if len(data) == 0 {
-		return "", errors.New("release-please configuration missing; a version manifest cannot declare skip-github-release")
-	}
-	if err := strictjson.Decode(data, &config, strictjson.Options{
-		MaxBytes: contextopt.MaxSourceBytes, MaxDepth: 64, Names: strictjson.ExactNames,
-	}); err != nil {
-		return "", fmt.Errorf("read release-please configuration: %w", err)
+	config, err := decodeReleaseConfig(data)
+	if err != nil {
+		return "", err
 	}
 	defaults, err := resolveReleaseSettings(config, releaseSettings{})
 	if err != nil {
@@ -117,4 +112,18 @@ func releaseBooleanValue(config map[string]any, key string, inherited bool) (boo
 		return false, fmt.Errorf("%s must be a boolean", key)
 	}
 	return result, nil
+}
+
+// decodeReleaseConfig applies the same size, depth and duplicate-key limits to both release checks.
+func decodeReleaseConfig(data []byte) (map[string]any, error) {
+	var config map[string]any
+	if len(data) == 0 {
+		return nil, errors.New("release-please configuration missing; a version manifest cannot declare skip-github-release")
+	}
+	if err := strictjson.Decode(data, &config, strictjson.Options{
+		MaxBytes: contextopt.MaxSourceBytes, MaxDepth: 64, Names: strictjson.ExactNames,
+	}); err != nil {
+		return nil, fmt.Errorf("read release-please configuration: %w", err)
+	}
+	return config, nil
 }
