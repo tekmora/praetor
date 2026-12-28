@@ -669,7 +669,7 @@ func (l *commandList) takesMessage(place *shellPlace) bool {
 func shellLongFileOption(name string, words []string) string {
 	_, at := shellCommandWord(words)
 	args := words[at+1:]
-	if name != "gh" || slices.ContainsFunc(args, func(word string) bool { return shellBare(word) == "--" }) {
+	if name != "gh" || slices.ContainsFunc(args, func(word string) bool { return unquoteTarget(word) == "--" }) {
 		return ""
 	}
 	group, next, ok := nextGHPositional(args, 0)
@@ -736,7 +736,7 @@ func (l *commandList) keep(text string) {
 			return
 		}
 	}
-	if simple.sends && shellBare(text) == "--" {
+	if simple.sends && unquoteTarget(text) == "--" {
 		simple.fileOption = ""
 	}
 	simple.words = append(simple.words, text)
